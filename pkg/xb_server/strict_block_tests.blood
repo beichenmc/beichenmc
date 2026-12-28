@@ -1,0 +1,74 @@
+namespace xb_server
+
+test "strict writes neither start gravity nor wake unsupported neighbours" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let transport = hub.share()
+    provide { std.sys.MemFs, xb_plugins.HotLoader.Noop, xb_net.NetTransport.Loopback(transport) } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        let upper = xb_math.BlockPos.new(3, 202, 3)
+        let sand = srv.stage6.blocks.ids.sand
+        assert admin_test_command(mut srv, 0u64, "setblock 3 202 3 sand strict").starts_with("Changed the block")
+        assert srv.world.get_block(upper) == sand
+        assert admin_test_command(mut srv, 0u64, "fill 3 201 3 4 201 3 stone strict") == "Successfully filled 2 block(s)"
+        assert admin_test_command(mut srv, 0u64, "setblock 3 201 3 air strict").starts_with("Changed the block")
+        assert srv.world.get_block(upper) == sand
+        assert srv.stage6.falling_blocks.is_empty()
+        let _ = admin_test_command(mut srv, 0u64, "setblock 3 201 3 stone")
+        let _ = admin_test_command(mut srv, 0u64, "fill 3 201 3 3 201 3 air")
+        assert srv.world.get_block(upper) == srv.stage6.blocks.ids.air
+        assert srv.stage6.falling_blocks.len() == 1u64
+    }
+    std.sync.Shared.release_mutex(move transport)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "filtered strict fill skips on-place ticks and retains unmatched block entities" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let transport = hub.share()
+    provide { std.sys.MemFs, xb_plugins.HotLoader.Noop, xb_net.NetTransport.Loopback(transport) } {
+        let (ok, srv) = ou_setup_server()
+        assert ok
+        // The observer fixture seeds the world registry, but Brigadier validates
+        // both the setblock state and the fill predicate against its own schema.
+        assert xb_commands.ocm_merge_blocks_json(mut srv.stage7.cmd_regs, """
+        {"blocks":[{"name":"minecraft:barrel","property_keys":["open"],"property_values":[["false","true"]]}]}
+        """)
+        let left = xb_math.BlockPos.new(3, 201, 3)
+        let right = left.offset(1, 0, 0)
+        assert admin_test_command(mut srv, 0u64, "fill 3 201 3 4 201 3 barrel strict") == "Successfully filled 2 block(s)"
+        assert admin_test_command(mut srv, 0u64, "setblock 3 201 3 barrel[open=true] strict").starts_with("Changed the block")
+        assert s6_prop_value(srv, srv.world.get_block(left), "open") == .Some("true")
+        assert s6_prop_value(srv, srv.world.get_block(right), "open") == .Some("false")
+        assert srv.stage6.block_entities.get_view(left).is_some()
+        let cmd = "fill 3 201 3 4 201 3 fire replace barrel[open=true] strict"
+        assert admin_test_command(mut srv, 0u64, cmd) == "Successfully filled 1 block(s)"
+        assert s6_state_name_is(srv, srv.world.get_block(left), "minecraft:fire")
+        assert !srv.stage6.fire_tick_due.contains(left.pack_long())
+        assert srv.stage6.block_entities.get_view(left).is_none()
+        assert srv.stage6.block_entities.get_view(right).is_some()
+        assert admin_test_command(mut srv, 0u64, cmd) == "No blocks were filled"
+        assert admin_test_command(mut srv, 0u64, "setblock 4 201 3 fire").starts_with("Changed the block")
+        assert srv.stage6.fire_tick_due.contains(right.pack_long())
+    }
+    std.sync.Shared.release_mutex(move transport)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "strict is terminal and filtered fill has a limited suffix grammar" {
+    for suffix in ["destroy", "outline", "hollow", "strict"] {
+        let parsed = try xb_commands.parse_command("fill 0 0 0 1 1 1 stone replace dirt $suffix")
+        assert parsed.is_ok()
+    }
+    for line in [
+        "setblock 0 0 0 stone keep strict",
+        "setblock 0 0 0 stone strict destroy",
+        "fill 0 0 0 1 1 1 stone strict dirt",
+        "fill 0 0 0 1 1 1 stone keep strict",
+        "fill 0 0 0 1 1 1 stone replace dirt keep",
+        "fill 0 0 0 1 1 1 stone replace dirt outline strict",
+        "fill 0 0 0 1 1 1 stone replace barrel[open=true]strict",
+    ] {
+        let parsed = try xb_commands.parse_command(line)
+        assert parsed.is_err()
+    }
+}

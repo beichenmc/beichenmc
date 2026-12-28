@@ -1,0 +1,343 @@
+/// Tests for `shutdown_plugin_data`: durable KV save/delete persistence on unload,
+/// skipping non-durable actions, failed-unload isolation, empty-manager flush, and
+/// unload-before-close ordering using concrete `HotLoader` and `MemFs` layers.
+namespace xb_server
+
+priv struct ShutdownMockState {
+    events: Vec<str>,
+    last_err: str,
+}
+
+priv fn new_shutdown_mock_state() -> ShutdownMockState {
+    ShutdownMockState {
+        events: [],
+        last_err: "",
+    }
+}
+
+priv layer ShutdownMockLoader(
+    st: std.sync.Shared<std.sync.Mutex<ShutdownMockState>>,
+): xb_plugins.HotLoader {
+    fn open(path: str) -> u64 {
+        if path == "alpha.so" {
+            101u64
+        } else if path == "beta.so" {
+            102u64
+        } else if path == "fail.so" {
+            103u64
+        } else {
+            0u64
+        }
+    }
+    fn abi_version(_lib: u64) -> u32 { xb_api.HOT_ABI_VERSION }
+    fn resolve_on_event(lib: u64) -> u64 { lib }
+    fn invoke_on_event(fn_ptr: u64, ctx_handle: u64) -> i32 {
+        std.hot.with_box_mut<xb_api.HotPluginContext, i32>(ctx_handle) { mut ctx =>
+            if ctx.event_kind != xb_api.HOT_EVENT_UNLOAD {
+                return xb_api.HOT_RET_ALLOW
+            }
+            let pname = xb_api.own_str(ctx.plugin_name)
+            std.sync.Shared.with_mutex(st) { mut s =>
+                s.events.push("unload:$pname")
+            }
+            if fn_ptr == 101u64 {
+                ctx.actions.push(.SavePluginData {
+                    plugin_name: "alpha",
+                    key: "score",
+                    value: "42",
+                })
+                ctx.actions.push(.SavePluginData {
+                    plugin_name: "alpha",
+                    key: "temp",
+                    value: "old",
+                })
+                ctx.actions.push(.DeletePluginData {
+                    plugin_name: "alpha",
+                    key: "temp",
+                })
+                ctx.actions.push(.Broadcast {
+                    text: "ignored-during-shutdown",
+                })
+                xb_api.HOT_RET_ALLOW
+            } else if fn_ptr == 102u64 {
+                ctx.actions.push(.DeletePluginData {
+                    plugin_name: "beta",
+                    key: "obsolete",
+                })
+                xb_api.HOT_RET_ALLOW
+            } else if fn_ptr == 103u64 {
+                std.sync.Shared.with_mutex(st) { mut s =>
+                    s.last_err = "simulated unload failure"
+                }
+                ctx.actions.push(.SavePluginData {
+                    plugin_name: "fail",
+                    key: "bad",
+                    value: "must_not_persist",
+                })
+                -1i32
+            } else {
+                xb_api.HOT_RET_ALLOW
+            }
+        }
+    }
+    fn invoke_unguarded(_fn_ptr: u64, _ctx_handle: u64) -> i32 { xb_api.HOT_RET_ALLOW }
+    fn close(lib: u64) -> i32 {
+        std.sync.Shared.with_mutex(st) { mut s =>
+            s.events.push("close:$lib")
+        }
+        0i32
+    }
+    fn last_error() -> str {
+        std.sync.Shared.with_mutex(st) { mut s =>
+            xb_api.own_str(s.last_err)
+        }
+    }
+}
+
+priv fn index_of_event(events: [str], needle: str) -> Option<u64> {
+    for i in 0..events.len() {
+        if events[i] == needle {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn read_persisted_kv_file(
+    work_dir: str,
+    plugin_name: str,
+) -> Option<Map<str, str>> needs { std.sys.Fs } {
+    let .Some(fpath) = plugin_data_file_path(work_dir, plugin_name) else { return .None }
+    let exists = try {
+        std.sys.Fs.exists(fpath)?
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !exists {
+        return .None
+    }
+    try {
+        let raw = std.sys.Fs.read_text(fpath)?
+        .Some(parse_kv_map(raw))
+    } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => .None,
+    }
+}
+
+test "plugin shutdown: persists durable unload kv actions, skips non-durable actions, closes after unload" {
+    let st = std.sync.Shared.new_mutex(new_shutdown_mock_state())
+    let st_lay = st.share()
+    provide { std.sys.MemFs, ShutdownMockLoader(st_lay) } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        let work_dir = xb_api.own_str(srv.config.work_dir)
+        assert srv.hot_plugins.load_plugin("alpha", "alpha.so", 1u64, 0u64) is .Ok(_)
+        assert srv.hot_plugins.load_plugin("beta", "beta.so", 1u64, 0u64) is .Ok(_)
+
+        let seed: Map<str, str> = Map.new()
+        seed.insert("keep", "yes")
+        seed.insert("obsolete", "gone")
+        srv.hot_plugins.preload_plugin_data("beta", move seed)
+
+        shutdown_plugin_data(mut srv)
+
+        assert srv.hot_plugins.is_empty()
+        assert srv.hot_plugins.dirty_persisted_plugins.is_empty()
+        assert srv.logs.is_empty()
+
+        let .Some(alpha_kv) = read_persisted_kv_file(work_dir, "alpha") else {
+            assert false
+            return
+        }
+        assert alpha_kv.lookup("score") is .Some(score) && score == "42"
+        assert alpha_kv.lookup("temp") is .None
+
+        let .Some(beta_kv) = read_persisted_kv_file(work_dir, "beta") else {
+            assert false
+            return
+        }
+        assert beta_kv.lookup("keep") is .Some(keep) && keep == "yes"
+        assert beta_kv.lookup("obsolete") is .None
+
+        std.sync.Shared.with_mutex(st) { mut s =>
+            let .Some(ua) = index_of_event(s.events.view_of(), "unload:alpha") else {
+                assert false
+                return
+            }
+            let .Some(ca) = index_of_event(s.events.view_of(), "close:101") else {
+                assert false
+                return
+            }
+            let .Some(ub) = index_of_event(s.events.view_of(), "unload:beta") else {
+                assert false
+                return
+            }
+            let .Some(cb) = index_of_event(s.events.view_of(), "close:102") else {
+                assert false
+                return
+            }
+            assert ua < ca
+            assert ub < cb
+        }
+    }
+    std.sync.Shared.release_mutex(move st_lay)
+    std.sync.Shared.release_mutex(move st)
+}
+
+test "plugin shutdown: failed unload drops its actions, still closes handle, and flushes valid plugins" {
+    let st = std.sync.Shared.new_mutex(new_shutdown_mock_state())
+    let st_lay = st.share()
+    provide { std.sys.MemFs, ShutdownMockLoader(st_lay) } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        let work_dir = xb_api.own_str(srv.config.work_dir)
+        assert srv.hot_plugins.load_plugin("fail", "fail.so", 1u64, 0u64) is .Ok(_)
+        assert srv.hot_plugins.load_plugin("alpha", "alpha.so", 1u64, 0u64) is .Ok(_)
+
+        shutdown_plugin_data(mut srv)
+
+        assert srv.hot_plugins.is_empty()
+        assert srv.hot_plugins.dirty_persisted_plugins.is_empty()
+
+        assert read_persisted_kv_file(work_dir, "fail") is .None
+        let .Some(alpha_kv) = read_persisted_kv_file(work_dir, "alpha") else {
+            assert false
+            return
+        }
+        assert alpha_kv.lookup("score") is .Some(score) && score == "42"
+
+        std.sync.Shared.with_mutex(st) { mut s =>
+            let .Some(uf) = index_of_event(s.events.view_of(), "unload:fail") else {
+                assert false
+                return
+            }
+            let .Some(cf) = index_of_event(s.events.view_of(), "close:103") else {
+                assert false
+                return
+            }
+            let .Some(ua) = index_of_event(s.events.view_of(), "unload:alpha") else {
+                assert false
+                return
+            }
+            let .Some(ca) = index_of_event(s.events.view_of(), "close:101") else {
+                assert false
+                return
+            }
+            assert uf < cf
+            assert ua < ca
+            assert s.last_err == "simulated unload failure"
+        }
+    }
+    std.sync.Shared.release_mutex(move st_lay)
+    std.sync.Shared.release_mutex(move st)
+}
+
+test "plugin shutdown: empty plugin manager flushes pre-existing dirty data without invoking loader" {
+    let st = std.sync.Shared.new_mutex(new_shutdown_mock_state())
+    let st_lay = st.share()
+    provide { std.sys.MemFs, ShutdownMockLoader(st_lay) } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        let work_dir = xb_api.own_str(srv.config.work_dir)
+        srv.hot_plugins.record_persisted_kv("preexisting", "k", "v")
+
+        shutdown_plugin_data(mut srv)
+
+        assert srv.hot_plugins.is_empty()
+        assert srv.hot_plugins.dirty_persisted_plugins.is_empty()
+
+        let .Some(pre_kv) = read_persisted_kv_file(work_dir, "preexisting") else {
+            assert false
+            return
+        }
+        assert pre_kv.lookup("k") is .Some(val) && val == "v"
+
+        std.sync.Shared.with_mutex(st) { mut s =>
+            assert s.events.is_empty()
+        }
+    }
+    std.sync.Shared.release_mutex(move st_lay)
+    std.sync.Shared.release_mutex(move st)
+}
+
+test "plugin kv flush: failed atomic write retains dirty entry, diagnoses once, leaves no stage dir, and succeeds on retry" {
+    provide { std.sys.MemFs } {
+        let cfg = ServerConfig.default()
+        cfg.work_dir = "/kv_flush_retry_file"
+        let srv = ServerState.minimal(move cfg)
+        let work_dir = xb_api.own_str(srv.config.work_dir)
+        let data_dir = std.path.join(work_dir, "plugins_data")
+        let alpha_path = std.path.join(data_dir, "alpha.kv")
+        std.sys.Fs.make_dir_all(alpha_path)?
+
+        srv.hot_plugins.record_persisted_kv("alpha", "score", "42")
+        srv.hot_plugins.record_persisted_kv("beta", "mode", "uhc")
+
+        flush_dirty_plugin_data(mut srv)
+
+        assert srv.hot_plugins.dirty_persisted_plugins.contains("alpha")
+        assert !srv.hot_plugins.dirty_persisted_plugins.contains("beta")
+        assert srv.logs.len() == 1u64
+        let .Some(beta_kv) = read_persisted_kv_file(work_dir, "beta") else {
+            assert false
+            return
+        }
+        assert beta_kv.lookup("mode") is .Some(mode) && mode == "uhc"
+        let alpha_st = std.sys.Fs.lstat(alpha_path)?
+        assert alpha_st.kind is .Dir
+        let listing = std.sys.Fs.list_lossless(data_dir)?
+        for i in 0u64..listing.entries.len() {
+            assert !listing.entries[i].name.starts_with(PF_STAGE_PREFIX)
+        }
+
+        std.sys.Fs.remove_tree(alpha_path)?
+        flush_dirty_plugin_data(mut srv)
+
+        assert srv.hot_plugins.dirty_persisted_plugins.is_empty()
+        assert srv.logs.len() == 1u64
+        let .Some(alpha_kv) = read_persisted_kv_file(work_dir, "alpha") else {
+            assert false
+            return
+        }
+        assert alpha_kv.lookup("score") is .Some(score) && score == "42"
+        let .Some(beta_kv2) = read_persisted_kv_file(work_dir, "beta") else {
+            assert false
+            return
+        }
+        assert beta_kv2.lookup("mode") is .Some(mode2) && mode2 == "uhc"
+    }
+}
+
+test "plugin kv flush: directory failure retains all dirty entries, diagnoses once, and succeeds on retry" {
+    provide { std.sys.MemFs } {
+        let cfg = ServerConfig.default()
+        cfg.work_dir = "/kv_flush_retry_dir"
+        let srv = ServerState.minimal(move cfg)
+        let work_dir = xb_api.own_str(srv.config.work_dir)
+        let data_dir = std.path.join(work_dir, "plugins_data")
+        std.sys.Fs.make_dir_all(work_dir)?
+        std.sys.write_text(data_dir, "blocker")?
+
+        srv.hot_plugins.record_persisted_kv("alpha", "k1", "v1")
+        srv.hot_plugins.record_persisted_kv("beta", "k2", "v2")
+
+        flush_dirty_plugin_data(mut srv)
+
+        assert srv.hot_plugins.dirty_persisted_plugins.contains("alpha")
+        assert srv.hot_plugins.dirty_persisted_plugins.contains("beta")
+        assert srv.logs.len() == 1u64
+
+        std.sys.Fs.remove(data_dir)?
+        flush_dirty_plugin_data(mut srv)
+
+        assert srv.hot_plugins.dirty_persisted_plugins.is_empty()
+        assert srv.logs.len() == 1u64
+        let .Some(alpha_kv) = read_persisted_kv_file(work_dir, "alpha") else {
+            assert false
+            return
+        }
+        assert alpha_kv.lookup("k1") is .Some(v1) && v1 == "v1"
+        let .Some(beta_kv) = read_persisted_kv_file(work_dir, "beta") else {
+            assert false
+            return
+        }
+        assert beta_kv.lookup("k2") is .Some(v2) && v2 == "v2"
+    }
+}

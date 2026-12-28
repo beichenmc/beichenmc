@@ -32,8 +32,24 @@
  *     or credentials.  Sensitive buffers are cleansed with OPENSSL_cleanse.
  */
 
+#if !defined(_WIN32)
 #define _POSIX_C_SOURCE 200809L
+#endif
 #define OPENSSL_API_COMPAT 0x30000000L
+
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#include <windows.h>
+#include <wincrypt.h>
+#include <process.h>
+#endif
 
 #include <openssl/bio.h>
 #include <openssl/crypto.h>
@@ -43,6 +59,83 @@
 #include <openssl/x509.h>
 #include <openssl/x509_vfy.h>
 #include <openssl/x509v3.h>
+
+#ifdef _WIN32
+#include <errno.h>
+#include <limits.h>
+#include <stdatomic.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+
+#define strcasecmp _stricmp
+#define strncasecmp _strnicmp
+
+typedef SOCKET xb_sock_t;
+#define XB_INVALID_SOCK INVALID_SOCKET
+#define xb_sock_valid(s) ((s) != INVALID_SOCKET)
+#define xb_sock_close(s) closesocket(s)
+
+typedef SRWLOCK xb_mutex_t;
+#define XB_MUTEX_INITIALIZER SRWLOCK_INIT
+typedef CONDITION_VARIABLE xb_cond_t;
+typedef HANDLE xb_thread_t;
+
+static void xb_mutex_lock(xb_mutex_t *mu) {
+    AcquireSRWLockExclusive(mu);
+}
+
+static void xb_mutex_unlock(xb_mutex_t *mu) {
+    ReleaseSRWLockExclusive(mu);
+}
+
+static void xb_cond_signal(xb_cond_t *cond) {
+    WakeConditionVariable(cond);
+}
+
+static void xb_cond_broadcast(xb_cond_t *cond) {
+    WakeAllConditionVariable(cond);
+}
+
+static void xb_cond_wait(xb_cond_t *cond, xb_mutex_t *mu) {
+    (void)SleepConditionVariableSRW(cond, mu, INFINITE, 0);
+}
+
+static void xb_cond_destroy(xb_cond_t *cond) {
+    (void)cond;
+}
+
+static int xb_thread_join(xb_thread_t th) {
+    if (!th) {
+        return -1;
+    }
+    DWORD w = WaitForSingleObject(th, INFINITE);
+    (void)CloseHandle(th);
+    return (w == WAIT_OBJECT_0) ? 0 : -1;
+}
+
+static INIT_ONCE g_wsa_once = INIT_ONCE_STATIC_INIT;
+static int g_wsa_ok = 0;
+
+static BOOL CALLBACK xb_wsa_init_cb(PINIT_ONCE once, PVOID param, PVOID *ctx) {
+    (void)once;
+    (void)param;
+    (void)ctx;
+    WSADATA wsa;
+    if (WSAStartup(MAKEWORD(2, 2), &wsa) == 0) {
+        g_wsa_ok = 1;
+    }
+    return TRUE;
+}
+
+static int xb_wsa_ensure(void) {
+    (void)InitOnceExecuteOnce(&g_wsa_once, xb_wsa_init_cb, NULL, NULL);
+    return g_wsa_ok;
+}
+
+#else
 
 #include <arpa/inet.h>
 #include <errno.h>
@@ -62,12 +155,58 @@
 #include <time.h>
 #include <unistd.h>
 
+typedef int xb_sock_t;
+#define XB_INVALID_SOCK (-1)
+#define xb_sock_valid(s) ((s) >= 0)
+#define xb_sock_close(s) close(s)
+
+typedef pthread_mutex_t xb_mutex_t;
+#define XB_MUTEX_INITIALIZER PTHREAD_MUTEX_INITIALIZER
+typedef pthread_cond_t xb_cond_t;
+typedef pthread_t xb_thread_t;
+
+static void xb_mutex_lock(xb_mutex_t *mu) {
+    pthread_mutex_lock(mu);
+}
+
+static void xb_mutex_unlock(xb_mutex_t *mu) {
+    pthread_mutex_unlock(mu);
+}
+
+static void xb_cond_signal(xb_cond_t *cond) {
+    (void)pthread_cond_signal(cond);
+}
+
+static void xb_cond_broadcast(xb_cond_t *cond) {
+    (void)pthread_cond_broadcast(cond);
+}
+
+static void xb_cond_wait(xb_cond_t *cond, xb_mutex_t *mu) {
+    (void)pthread_cond_wait(cond, mu);
+}
+
+static void xb_cond_destroy(xb_cond_t *cond) {
+    (void)pthread_cond_destroy(cond);
+}
+
+static int xb_thread_join(xb_thread_t th) {
+    return pthread_join(th, NULL);
+}
+
+static int xb_wsa_ensure(void) {
+    return 1;
+}
+
+#endif
+
 #define XB_MODE_GET  0
 #define XB_MODE_POST 1
 
-#define XB_MAX_URL            2048u
-#define XB_MAX_PATH           2048u
-#define XB_MAX_POST_BODY      262144u
+#define XB_MAX_URL                 2048u
+#define XB_MAX_PATH                2048u
+#define XB_MAX_DNS_HOST            253u
+#define XB_MAX_SERVICE_HEADER_NAME 128u
+#define XB_MAX_POST_BODY           262144u
 #define XB_MAX_AUTH_HEADER    2048u
 #define XB_MAX_GET_LIMIT      134217728u /* 128 MiB (fits 64,187,408-byte jar) */
 #define XB_GET_INIT_CAP       65536u
@@ -89,10 +228,12 @@
 #define XB_CONNECT_TIMEOUT_MS   5000u
 #define XB_HANDSHAKE_TIMEOUT_MS 10000u
 #define XB_IO_IDLE_TIMEOUT_MS   15000u
-#define XB_GET_DEADLINE_MS      120000u
-#define XB_POST_DEADLINE_MS     10000u
-#define XB_SHUTDOWN_GRACE_MS    1000u
-#define XB_SHUTDOWN_WAIT_MS     5000u
+#define XB_GET_DEADLINE_MS         120000u
+#define XB_POST_DEADLINE_MS        10000u
+#define XB_EXCHANGE_MIN_TIMEOUT_MS 1u
+#define XB_EXCHANGE_MAX_TIMEOUT_MS 15000u
+#define XB_SHUTDOWN_GRACE_MS       1000u
+#define XB_SHUTDOWN_WAIT_MS        5000u
 
 /* Negative failure codes emitted by poll_status (0 = empty, 100..599 = HTTP). */
 #define XB_ERR_INVALID   (-1)
@@ -113,6 +254,25 @@ static uint64_t xb_min_u64(uint64_t a, uint64_t b) {
 }
 
 static int xb_now_ms(uint64_t *out) {
+#ifdef _WIN32
+    LARGE_INTEGER freq;
+    LARGE_INTEGER counter;
+    if (!QueryPerformanceFrequency(&freq) || freq.QuadPart <= 0) {
+        return 0;
+    }
+    if (!QueryPerformanceCounter(&counter) || counter.QuadPart < 0) {
+        return 0;
+    }
+    uint64_t f = (uint64_t)freq.QuadPart;
+    uint64_t c = (uint64_t)counter.QuadPart;
+    uint64_t sec = c / f;
+    uint64_t rem = c % f;
+    if (sec > (UINT64_MAX - 1000u) / 1000u) {
+        return 0;
+    }
+    *out = sec * 1000u + (rem * 1000u) / f;
+    return 1;
+#else
     struct timespec ts;
     if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) {
         return 0;
@@ -126,6 +286,7 @@ static int xb_now_ms(uint64_t *out) {
     }
     *out = sec * 1000u + (uint64_t)ts.tv_nsec / 1000000u;
     return 1;
+#endif
 }
 
 static uint64_t xb_deadline_after(uint64_t now_ms, uint64_t delta_ms) {
@@ -135,22 +296,29 @@ static uint64_t xb_deadline_after(uint64_t now_ms, uint64_t delta_ms) {
     return now_ms + delta_ms;
 }
 
-static int xb_refresh_idle_deadline(uint64_t overall_deadline_ms, uint64_t *out) {
+static int xb_refresh_idle_deadline_ms(uint64_t overall_deadline_ms,
+                                       uint64_t idle_timeout_ms,
+                                       uint64_t *out) {
     uint64_t now = 0;
     if (!xb_now_ms(&now) || now >= overall_deadline_ms) {
         return 0;
     }
-    *out = xb_min_u64(overall_deadline_ms, xb_deadline_after(now, XB_IO_IDLE_TIMEOUT_MS));
+    *out = xb_min_u64(overall_deadline_ms, xb_deadline_after(now, idle_timeout_ms));
     return 1;
 }
 
+#if !defined(_WIN32) && defined(__linux__)
 static void xb_timespec_from_ms(uint64_t ms, struct timespec *ts) {
     ts->tv_sec = (time_t)(ms / 1000u);
     ts->tv_nsec = (long)((ms % 1000u) * 1000000u);
 }
+#endif
 
-static int xb_cond_init_monotonic(pthread_cond_t *cond) {
-#if defined(__linux__)
+static int xb_cond_init_monotonic(xb_cond_t *cond) {
+#ifdef _WIN32
+    InitializeConditionVariable(cond);
+    return 1;
+#elif defined(__linux__)
     pthread_condattr_t attr;
     if (pthread_condattr_init(&attr) != 0) {
         return 0;
@@ -164,13 +332,21 @@ static int xb_cond_init_monotonic(pthread_cond_t *cond) {
 #endif
 }
 
-static int xb_cond_timedwait_deadline(pthread_cond_t *cond, pthread_mutex_t *mu,
+static int xb_cond_timedwait_deadline(xb_cond_t *cond, xb_mutex_t *mu,
                                       uint64_t mono_deadline_ms) {
     uint64_t now = 0;
     if (!xb_now_ms(&now) || now >= mono_deadline_ms) {
         return ETIMEDOUT;
     }
-#if defined(__linux__)
+#ifdef _WIN32
+    uint64_t rem_ms = mono_deadline_ms - now;
+    DWORD wait_ms = (rem_ms > (uint64_t)(INFINITE - 1u)) ? (DWORD)(INFINITE - 1u) : (DWORD)rem_ms;
+    if (SleepConditionVariableSRW(cond, mu, wait_ms, 0)) {
+        return 0;
+    }
+    DWORD err = GetLastError();
+    return (err == ERROR_TIMEOUT) ? ETIMEDOUT : EINVAL;
+#elif defined(__linux__)
     struct timespec ts;
     xb_timespec_from_ms(mono_deadline_ms, &ts);
     return pthread_cond_timedwait(cond, mu, &ts);
@@ -204,12 +380,19 @@ static int xb_cond_timedwait_deadline(pthread_cond_t *cond, pthread_mutex_t *mu,
 /* ------------------------------------------------------------------------- */
 
 typedef struct XbSigpipeGuard {
+#ifdef _WIN32
+    int active;
+#else
     sigset_t old_mask;
     int active;
     int was_pending;
+#endif
 } XbSigpipeGuard;
 
 static void xb_sigpipe_enter(XbSigpipeGuard *g) {
+#ifdef _WIN32
+    g->active = 0;
+#else
     g->active = 0;
     g->was_pending = 0;
     sigset_t block;
@@ -223,9 +406,13 @@ static void xb_sigpipe_enter(XbSigpipeGuard *g) {
     if (sigpending(&pending) == 0 && sigismember(&pending, SIGPIPE) == 1) {
         g->was_pending = 1;
     }
+#endif
 }
 
 static void xb_sigpipe_leave(XbSigpipeGuard *g) {
+#ifdef _WIN32
+    (void)g;
+#else
     if (!g->active) {
         return;
     }
@@ -247,6 +434,7 @@ static void xb_sigpipe_leave(XbSigpipeGuard *g) {
     }
     (void)pthread_sigmask(SIG_SETMASK, &g->old_mask, NULL);
     g->active = 0;
+#endif
 }
 
 static void xb_write_err(uint8_t *err_out, size_t err_cap, const char *msg) {
@@ -273,6 +461,99 @@ static int xb_exact_eq(const uint8_t *p, size_t len, const char *lit) {
         return 0;
     }
     return memcmp(p, lit, llen) == 0;
+}
+
+static void xb_write_i32_le(uint8_t *out, size_t cap, int32_t v) {
+    if (!out || cap < 4u) {
+        return;
+    }
+    uint32_t u = (uint32_t)v;
+    out[0] = (uint8_t)(u & 0xffu);
+    out[1] = (uint8_t)((u >> 8) & 0xffu);
+    out[2] = (uint8_t)((u >> 16) & 0xffu);
+    out[3] = (uint8_t)((u >> 24) & 0xffu);
+}
+
+static int xb_is_allowed_host_slice(const uint8_t *host, size_t host_len,
+                                    int allow_get, int allow_post) {
+    if (!host || host_len == 0u || host_len >= 64u) {
+        return 0;
+    }
+    if (allow_get &&
+        (xb_exact_eq(host, host_len, "piston-meta.mojang.com") ||
+         xb_exact_eq(host, host_len, "piston-data.mojang.com"))) {
+        return 1;
+    }
+    if (allow_post &&
+        (xb_exact_eq(host, host_len, "discord.com") ||
+         xb_exact_eq(host, host_len, "discordapp.com"))) {
+        return 1;
+    }
+    return 0;
+}
+
+static int xb_is_discord_host(const char *host) {
+    if (!host) {
+        return 0;
+    }
+    size_t host_len = strnlen(host, 64u);
+    return xb_is_allowed_host_slice((const uint8_t *)host, host_len, 0, 1);
+}
+
+static int xb_validate_dns_host_slice(const uint8_t *host, size_t host_len) {
+    if (!host || host_len == 0u || host_len > XB_MAX_DNS_HOST) {
+        return 0;
+    }
+    if (host[0] == '.' || host[host_len - 1u] == '.') {
+        return 0;
+    }
+    size_t label_start = 0u;
+    size_t label_count = 0u;
+    for (size_t i = 0u; i < host_len; i++) {
+        uint8_t c = host[i];
+        if (c == '.') {
+            size_t llen = i - label_start;
+            if (llen == 0u || llen > 63u) {
+                return 0;
+            }
+            if (host[label_start] == '-' || host[i - 1u] == '-') {
+                return 0;
+            }
+            label_count++;
+            label_start = i + 1u;
+        } else if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-')) {
+            return 0;
+        }
+    }
+    size_t last_len = host_len - label_start;
+    if (last_len == 0u || last_len > 63u) {
+        return 0;
+    }
+    if (host[label_start] == '-' || host[host_len - 1u] == '-') {
+        return 0;
+    }
+    label_count++;
+    if (label_count < 2u) {
+        return 0;
+    }
+    if (host[label_start] < 'a' || host[label_start] > 'z') {
+        return 0;
+    }
+    if (host_len >= 10u && memcmp(host + (host_len - 10u), ".localhost", 10u) == 0) {
+        return 0;
+    }
+    if (host_len >= 5u && memcmp(host + (host_len - 5u), ".arpa", 5u) == 0) {
+        return 0;
+    }
+    return 1;
+}
+
+static int xb_validate_dns_host_cstr(const char *host) {
+    if (!host) {
+        return 0;
+    }
+    size_t host_len = strnlen(host, XB_MAX_DNS_HOST + 1u);
+    return xb_validate_dns_host_slice((const uint8_t *)host, host_len);
 }
 
 static int xb_parse_url(const uint8_t *url, size_t url_len, int mode,
@@ -323,14 +604,9 @@ static int xb_parse_url(const uint8_t *url, size_t url_len, int mode,
     }
     const uint8_t *host = url + 8u;
     size_t host_len = host_end - 8u;
-    int allowed = 0;
-    if (mode == XB_MODE_GET) {
-        allowed = xb_exact_eq(host, host_len, "piston-meta.mojang.com") ||
-                  xb_exact_eq(host, host_len, "piston-data.mojang.com");
-    } else if (mode == XB_MODE_POST) {
-        allowed = xb_exact_eq(host, host_len, "discord.com") ||
-                  xb_exact_eq(host, host_len, "discordapp.com");
-    }
+    int allowed = xb_is_allowed_host_slice(host, host_len,
+                                           mode == XB_MODE_GET,
+                                           mode == XB_MODE_POST);
     if (!allowed || host_len == 0u || host_len >= 64u) {
         return 0;
     }
@@ -383,7 +659,7 @@ typedef struct XbGetSlot {
     uint8_t used;
 } XbGetSlot;
 
-static pthread_mutex_t g_handle_mu = PTHREAD_MUTEX_INITIALIZER;
+static xb_mutex_t g_handle_mu = XB_MUTEX_INITIALIZER;
 static XbGetSlot g_get_slots[XB_MAX_GET_HANDLES];
 static uint32_t g_get_gen = 1u;
 
@@ -392,7 +668,7 @@ static uint64_t xb_get_handle_add(XbGetBuf *buf) {
         return 0u;
     }
     uint64_t out = 0u;
-    pthread_mutex_lock(&g_handle_mu);
+    xb_mutex_lock(&g_handle_mu);
     for (size_t i = 0u; i < XB_MAX_GET_HANDLES; i++) {
         if (!g_get_slots[i].used) {
             uint32_t g = g_get_gen + 1u;
@@ -407,7 +683,7 @@ static uint64_t xb_get_handle_add(XbGetBuf *buf) {
             break;
         }
     }
-    pthread_mutex_unlock(&g_handle_mu);
+    xb_mutex_unlock(&g_handle_mu);
     return out;
 }
 
@@ -432,18 +708,18 @@ static XbGetSlot *xb_get_slot_locked(uint64_t handle) {
 
 int64_t xb_http_tls_get_len(uint64_t handle) {
     int64_t len = -1;
-    pthread_mutex_lock(&g_handle_mu);
+    xb_mutex_lock(&g_handle_mu);
     XbGetSlot *slot = xb_get_slot_locked(handle);
     if (slot && slot->buf->len <= (size_t)INT64_MAX) {
         len = (int64_t)slot->buf->len;
     }
-    pthread_mutex_unlock(&g_handle_mu);
+    xb_mutex_unlock(&g_handle_mu);
     return len;
 }
 
 int64_t xb_http_tls_get_copy(uint64_t handle, uint8_t *out, size_t cap) {
     int64_t ret = -1;
-    pthread_mutex_lock(&g_handle_mu);
+    xb_mutex_lock(&g_handle_mu);
     XbGetSlot *slot = xb_get_slot_locked(handle);
     if (slot) {
         XbGetBuf *buf = slot->buf;
@@ -454,20 +730,20 @@ int64_t xb_http_tls_get_copy(uint64_t handle, uint8_t *out, size_t cap) {
             ret = (int64_t)buf->len;
         }
     }
-    pthread_mutex_unlock(&g_handle_mu);
+    xb_mutex_unlock(&g_handle_mu);
     return ret;
 }
 
 int32_t xb_http_tls_get_free(uint64_t handle) {
     XbGetBuf *buf = NULL;
-    pthread_mutex_lock(&g_handle_mu);
+    xb_mutex_lock(&g_handle_mu);
     XbGetSlot *slot = xb_get_slot_locked(handle);
     if (slot) {
         buf = slot->buf;
         slot->buf = NULL;
         slot->used = 0u;
     }
-    pthread_mutex_unlock(&g_handle_mu);
+    xb_mutex_unlock(&g_handle_mu);
     if (buf) {
         free(buf->data);
         buf->data = NULL;
@@ -494,7 +770,7 @@ typedef struct XbResolvedAddrs {
 } XbResolvedAddrs;
 
 typedef struct XbDnsJob {
-    char host[64];
+    char host[XB_MAX_DNS_HOST + 1u];
     char port[16];
     XbResolvedAddrs result;
     int done;
@@ -502,8 +778,8 @@ typedef struct XbDnsJob {
     int refs;
 } XbDnsJob;
 
-static pthread_mutex_t g_dns_mu = PTHREAD_MUTEX_INITIALIZER;
-static pthread_cond_t g_dns_cond;
+static xb_mutex_t g_dns_mu = XB_MUTEX_INITIALIZER;
+static xb_cond_t g_dns_cond;
 static int g_dns_cond_init = 0;
 static size_t g_dns_active = 0u;
 
@@ -526,13 +802,13 @@ static void *xb_dns_thread_main(void *arg) {
                 continue;
             }
             memcpy(&local.addrs[local.count], ai->ai_addr, (size_t)ai->ai_addrlen);
-            local.lens[local.count] = ai->ai_addrlen;
+            local.lens[local.count] = (socklen_t)ai->ai_addrlen;
             local.count++;
         }
         freeaddrinfo(res);
     }
 
-    pthread_mutex_lock(&g_dns_mu);
+    xb_mutex_lock(&g_dns_mu);
     job->result = local;
     job->ok = local.count > 0u ? 1 : 0;
     job->done = 1;
@@ -541,8 +817,8 @@ static void *xb_dns_thread_main(void *arg) {
     }
     job->refs--;
     int do_free = (job->refs == 0);
-    (void)pthread_cond_broadcast(&g_dns_cond);
-    pthread_mutex_unlock(&g_dns_mu);
+    xb_cond_broadcast(&g_dns_cond);
+    xb_mutex_unlock(&g_dns_mu);
 
     if (do_free) {
         free(job);
@@ -550,12 +826,19 @@ static void *xb_dns_thread_main(void *arg) {
     return NULL;
 }
 
+#ifdef _WIN32
+static unsigned __stdcall xb_dns_thread_proc(void *arg) {
+    (void)xb_dns_thread_main(arg);
+    return 0;
+}
+#endif
+
 static void xb_dns_broadcast_stop(void) {
-    pthread_mutex_lock(&g_dns_mu);
+    xb_mutex_lock(&g_dns_mu);
     if (g_dns_cond_init) {
-        (void)pthread_cond_broadcast(&g_dns_cond);
+        xb_cond_broadcast(&g_dns_cond);
     }
-    pthread_mutex_unlock(&g_dns_mu);
+    xb_mutex_unlock(&g_dns_mu);
 }
 
 /* Returns 0 on success, XB_ERR_DNS on failure/timeout/saturation,
@@ -564,11 +847,14 @@ static int xb_resolve_bounded(const char *host, uint16_t port,
                               uint64_t dns_deadline_ms, int wake_on_stop,
                               XbResolvedAddrs *out) {
     memset(out, 0, sizeof(*out));
+    if (!xb_wsa_ensure()) {
+        return XB_ERR_DNS;
+    }
     XbDnsJob *job = (XbDnsJob *)calloc(1u, sizeof(*job));
     if (!job) {
         return XB_ERR_INVALID;
     }
-    size_t hlen = strlen(host);
+    size_t hlen = strnlen(host, sizeof(job->host));
     if (hlen == 0u || hlen >= sizeof(job->host)) {
         free(job);
         return XB_ERR_INVALID;
@@ -581,35 +867,44 @@ static int xb_resolve_bounded(const char *host, uint16_t port,
     }
     job->refs = 2;
 
-    pthread_mutex_lock(&g_dns_mu);
+    xb_mutex_lock(&g_dns_mu);
     if (!g_dns_cond_init) {
         if (!xb_cond_init_monotonic(&g_dns_cond)) {
-            pthread_mutex_unlock(&g_dns_mu);
+            xb_mutex_unlock(&g_dns_mu);
             free(job);
             return XB_ERR_INVALID;
         }
         g_dns_cond_init = 1;
     }
     if (wake_on_stop && atomic_load(&g_stop_atomic)) {
-        pthread_mutex_unlock(&g_dns_mu);
+        xb_mutex_unlock(&g_dns_mu);
         free(job);
         return XB_ERR_SHUTDOWN;
     }
     if (g_dns_active >= XB_MAX_DNS_THREADS) {
-        pthread_mutex_unlock(&g_dns_mu);
+        xb_mutex_unlock(&g_dns_mu);
         free(job);
         return XB_ERR_DNS;
     }
 
+#ifdef _WIN32
+    uintptr_t th = _beginthreadex(NULL, 0, xb_dns_thread_proc, job, 0, NULL);
+    if (th == 0) {
+        xb_mutex_unlock(&g_dns_mu);
+        free(job);
+        return XB_ERR_DNS;
+    }
+    (void)CloseHandle((HANDLE)th);
+#else
     pthread_attr_t attr;
     if (pthread_attr_init(&attr) != 0) {
-        pthread_mutex_unlock(&g_dns_mu);
+        xb_mutex_unlock(&g_dns_mu);
         free(job);
         return XB_ERR_DNS;
     }
     if (pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED) != 0) {
         (void)pthread_attr_destroy(&attr);
-        pthread_mutex_unlock(&g_dns_mu);
+        xb_mutex_unlock(&g_dns_mu);
         free(job);
         return XB_ERR_DNS;
     }
@@ -617,10 +912,11 @@ static int xb_resolve_bounded(const char *host, uint16_t port,
     int cr = pthread_create(&th, &attr, xb_dns_thread_main, job);
     (void)pthread_attr_destroy(&attr);
     if (cr != 0) {
-        pthread_mutex_unlock(&g_dns_mu);
+        xb_mutex_unlock(&g_dns_mu);
         free(job);
         return XB_ERR_DNS;
     }
+#endif
     g_dns_active++;
 
     int rc = XB_ERR_DNS;
@@ -651,7 +947,7 @@ static int xb_resolve_bounded(const char *host, uint16_t port,
     }
     job->refs--;
     int do_free = (job->refs == 0);
-    pthread_mutex_unlock(&g_dns_mu);
+    xb_mutex_unlock(&g_dns_mu);
     if (do_free) {
         free(job);
     }
@@ -663,9 +959,9 @@ static int xb_resolve_bounded(const char *host, uint16_t port,
 /* ------------------------------------------------------------------------- */
 
 /* Returns 1 ready, 0 timeout, -1 socket error, XB_ERR_SHUTDOWN on wake stop. */
-static int xb_poll_fd(int fd, short events, int wake_fd, uint64_t deadline_ms) {
+static int xb_poll_fd(xb_sock_t fd, short events, xb_sock_t wake_fd, uint64_t deadline_ms) {
     for (;;) {
-        if (wake_fd >= 0 && atomic_load(&g_stop_atomic)) {
+        if (xb_sock_valid(wake_fd) && atomic_load(&g_stop_atomic)) {
             return XB_ERR_SHUTDOWN;
         }
         uint64_t now = 0;
@@ -674,12 +970,45 @@ static int xb_poll_fd(int fd, short events, int wake_fd, uint64_t deadline_ms) {
         }
         uint64_t rem = deadline_ms - now;
         int timeout = rem > 1000u ? 1000 : (int)rem;
+#ifdef _WIN32
+        WSAPOLLFD pfds[2];
+        ULONG nfds = 1u;
+        pfds[0].fd = fd;
+        pfds[0].events = events;
+        pfds[0].revents = 0;
+        if (xb_sock_valid(wake_fd)) {
+            pfds[1].fd = wake_fd;
+            pfds[1].events = POLLIN;
+            pfds[1].revents = 0;
+            nfds = 2u;
+        }
+        int r = WSAPoll(pfds, nfds, timeout);
+        if (r > 0) {
+            if (xb_sock_valid(wake_fd) && (pfds[1].revents != 0 || atomic_load(&g_stop_atomic))) {
+                return XB_ERR_SHUTDOWN;
+            }
+            if (pfds[0].revents & POLLNVAL) {
+                return -1;
+            }
+            if (pfds[0].revents & (POLLERR | POLLHUP | events)) {
+                return 1;
+            }
+            continue;
+        }
+        if (r == 0) {
+            continue;
+        }
+        if (WSAGetLastError() == WSAEINTR) {
+            continue;
+        }
+        return -1;
+#else
         struct pollfd pfds[2];
         nfds_t nfds = 1u;
         pfds[0].fd = fd;
         pfds[0].events = events;
         pfds[0].revents = 0;
-        if (wake_fd >= 0) {
+        if (xb_sock_valid(wake_fd)) {
             pfds[1].fd = wake_fd;
             pfds[1].events = POLLIN;
             pfds[1].revents = 0;
@@ -687,7 +1016,7 @@ static int xb_poll_fd(int fd, short events, int wake_fd, uint64_t deadline_ms) {
         }
         int r = poll(pfds, nfds, timeout);
         if (r > 0) {
-            if (wake_fd >= 0 && (pfds[1].revents != 0 || atomic_load(&g_stop_atomic))) {
+            if (xb_sock_valid(wake_fd) && (pfds[1].revents != 0 || atomic_load(&g_stop_atomic))) {
                 return XB_ERR_SHUTDOWN;
             }
             if (pfds[0].revents & POLLNVAL) {
@@ -705,22 +1034,28 @@ static int xb_poll_fd(int fd, short events, int wake_fd, uint64_t deadline_ms) {
             continue;
         }
         return -1;
+#endif
     }
 }
 
-static int xb_set_nonblocking(int fd) {
+static int xb_set_nonblocking(xb_sock_t fd) {
+#ifdef _WIN32
+    u_long mode = 1;
+    return ioctlsocket(fd, FIONBIO, &mode) == 0 ? 0 : -1;
+#else
     int flags = fcntl(fd, F_GETFL, 0);
     if (flags < 0) {
         return -1;
     }
     return fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+#endif
 }
 
-static int xb_tcp_connect_addrs(const XbResolvedAddrs *addrs, int wake_fd,
-                                uint64_t connect_deadline_ms, int *out_fd) {
-    *out_fd = -1;
+static int xb_tcp_connect_addrs(const XbResolvedAddrs *addrs, xb_sock_t wake_fd,
+                                uint64_t connect_deadline_ms, xb_sock_t *out_fd) {
+    *out_fd = XB_INVALID_SOCK;
     for (size_t i = 0u; i < addrs->count; i++) {
-        if (wake_fd >= 0 && atomic_load(&g_stop_atomic)) {
+        if (xb_sock_valid(wake_fd) && atomic_load(&g_stop_atomic)) {
             return XB_ERR_SHUTDOWN;
         }
         uint64_t now = 0;
@@ -728,12 +1063,20 @@ static int xb_tcp_connect_addrs(const XbResolvedAddrs *addrs, int wake_fd,
             return XB_ERR_CONNECT;
         }
         const struct sockaddr *sa = (const struct sockaddr *)&addrs->addrs[i];
-        int s = socket(sa->sa_family, SOCK_STREAM | SOCK_CLOEXEC, IPPROTO_TCP);
-        if (s < 0) {
+#ifdef _WIN32
+        xb_sock_t s = socket(sa->sa_family, SOCK_STREAM, IPPROTO_TCP);
+        if (!xb_sock_valid(s)) {
             continue;
         }
+        (void)SetHandleInformation((HANDLE)s, HANDLE_FLAG_INHERIT, 0);
+#else
+        xb_sock_t s = socket(sa->sa_family, SOCK_STREAM | SOCK_CLOEXEC, IPPROTO_TCP);
+        if (!xb_sock_valid(s)) {
+            continue;
+        }
+#endif
         if (xb_set_nonblocking(s) != 0) {
-            close(s);
+            xb_sock_close(s);
             continue;
         }
         int r = connect(s, sa, addrs->lens[i]);
@@ -741,22 +1084,31 @@ static int xb_tcp_connect_addrs(const XbResolvedAddrs *addrs, int wake_fd,
             *out_fd = s;
             return 0;
         }
+#ifdef _WIN32
+        int werr = WSAGetLastError();
+        if (werr == WSAEWOULDBLOCK || werr == WSAEINPROGRESS) {
+#else
         if (errno == EINPROGRESS) {
+#endif
             int w = xb_poll_fd(s, POLLOUT, wake_fd, connect_deadline_ms);
             if (w == XB_ERR_SHUTDOWN) {
-                close(s);
+                xb_sock_close(s);
                 return XB_ERR_SHUTDOWN;
             }
             if (w > 0) {
                 int soerr = 0;
                 socklen_t slen = (socklen_t)sizeof(soerr);
+#ifdef _WIN32
+                if (getsockopt(s, SOL_SOCKET, SO_ERROR, (char *)&soerr, &slen) == 0 && soerr == 0) {
+#else
                 if (getsockopt(s, SOL_SOCKET, SO_ERROR, &soerr, &slen) == 0 && soerr == 0) {
+#endif
                     *out_fd = s;
                     return 0;
                 }
             }
         }
-        close(s);
+        xb_sock_close(s);
     }
     return XB_ERR_CONNECT;
 }
@@ -791,16 +1143,53 @@ static int xb_configure_trust_store(SSL_CTX *ctx) {
         }
         return 1;
     }
+#ifdef _WIN32
+    HCERTSTORE hstore = CertOpenSystemStoreW(0, L"ROOT");
+    if (!hstore) {
+        return 0;
+    }
+    X509_STORE *store = SSL_CTX_get_cert_store(ctx);
+    if (!store) {
+        (void)CertCloseStore(hstore, 0);
+        return 0;
+    }
+    int cert_count = 0;
+    PCCERT_CONTEXT pctx = NULL;
+    while ((pctx = CertEnumCertificatesInStore(hstore, pctx)) != NULL) {
+        if (!pctx->pbCertEncoded || pctx->cbCertEncoded == 0) {
+            continue;
+        }
+        const unsigned char *der = (const unsigned char *)pctx->pbCertEncoded;
+        X509 *cert = d2i_X509(NULL, &der, (long)pctx->cbCertEncoded);
+        if (!cert) {
+            ERR_clear_error();
+            continue;
+        }
+        if (X509_STORE_add_cert(store, cert) == 1) {
+            cert_count++;
+        } else {
+            ERR_clear_error();
+        }
+        X509_free(cert);
+    }
+    (void)CertCloseStore(hstore, 0);
+    if (cert_count == 0) {
+        ERR_clear_error();
+        return 0;
+    }
+    return 1;
+#else
     if (SSL_CTX_set_default_verify_paths(ctx) != 1) {
         ERR_clear_error();
         return 0;
     }
     return 1;
+#endif
 }
 
-static int xb_ssl_connect_wait(SSL *ssl, int fd, int wake_fd, uint64_t hs_deadline_ms) {
+static int xb_ssl_connect_wait(SSL *ssl, xb_sock_t fd, xb_sock_t wake_fd, uint64_t hs_deadline_ms) {
     for (;;) {
-        if (wake_fd >= 0 && atomic_load(&g_stop_atomic)) {
+        if (xb_sock_valid(wake_fd) && atomic_load(&g_stop_atomic)) {
             return XB_ERR_SHUTDOWN;
         }
         int r = SSL_connect(ssl);
@@ -828,12 +1217,25 @@ static int xb_ssl_connect_wait(SSL *ssl, int fd, int wake_fd, uint64_t hs_deadli
 }
 
 static int xb_connect_tls(const char *logical_host, uint16_t loopback_port,
-                          int wake_fd, uint64_t overall_deadline_ms,
-                          SSL_CTX **out_ctx, SSL **out_ssl, int *out_fd,
+                          xb_sock_t wake_fd, uint64_t overall_deadline_ms,
+                          SSL_CTX **out_ctx, SSL **out_ssl, xb_sock_t *out_fd,
                           const char **err_msg) {
     *out_ctx = NULL;
     *out_ssl = NULL;
-    *out_fd = -1;
+    *out_fd = XB_INVALID_SOCK;
+    if (!xb_wsa_ensure()) {
+        *err_msg = "winsock init failed";
+        return XB_ERR_CONNECT;
+    }
+    if (loopback_port > 0u) {
+        if (!xb_is_discord_host(logical_host)) {
+            *err_msg = "loopback override rejected for host";
+            return XB_ERR_INVALID;
+        }
+    } else if (!xb_validate_dns_host_cstr(logical_host)) {
+        *err_msg = "invalid dns host";
+        return XB_ERR_INVALID;
+    }
 
     SSL_CTX *ctx = SSL_CTX_new(TLS_client_method());
     if (!ctx) {
@@ -880,7 +1282,7 @@ static int xb_connect_tls(const char *logical_host, uint16_t loopback_port,
         }
         uint64_t dns_deadline = xb_min_u64(overall_deadline_ms,
                                            xb_deadline_after(now, XB_DNS_TIMEOUT_MS));
-        int wake_on_stop = (wake_fd >= 0);
+        int wake_on_stop = xb_sock_valid(wake_fd);
         int drc = xb_resolve_bounded(logical_host, 443u, dns_deadline, wake_on_stop, &addrs);
         if (drc != 0) {
             SSL_CTX_free(ctx);
@@ -897,26 +1299,34 @@ static int xb_connect_tls(const char *logical_host, uint16_t loopback_port,
     }
     uint64_t connect_deadline = xb_min_u64(overall_deadline_ms,
                                            xb_deadline_after(now, XB_CONNECT_TIMEOUT_MS));
-    int fd = -1;
+    xb_sock_t fd = XB_INVALID_SOCK;
     int crc = xb_tcp_connect_addrs(&addrs, wake_fd, connect_deadline, &fd);
-    if (crc != 0 || fd < 0) {
+    if (crc != 0 || !xb_sock_valid(fd)) {
         SSL_CTX_free(ctx);
         *err_msg = (crc == XB_ERR_SHUTDOWN) ? "request aborted" : "tcp connect failed";
         return (crc == XB_ERR_SHUTDOWN) ? XB_ERR_SHUTDOWN : XB_ERR_CONNECT;
     }
+#ifdef _WIN32
+    if ((uint64_t)fd > (uint64_t)INT_MAX) {
+        xb_sock_close(fd);
+        SSL_CTX_free(ctx);
+        *err_msg = "tls fd range error";
+        return XB_ERR_TLS;
+    }
+#endif
 
     SSL *ssl = SSL_new(ctx);
     if (!ssl) {
         ERR_clear_error();
-        close(fd);
+        xb_sock_close(fd);
         SSL_CTX_free(ctx);
         *err_msg = "tls session init failed";
         return XB_ERR_TLS;
     }
-    if (SSL_set_fd(ssl, fd) != 1) {
+    if (SSL_set_fd(ssl, (int)fd) != 1) {
         ERR_clear_error();
         SSL_free(ssl);
-        close(fd);
+        xb_sock_close(fd);
         SSL_CTX_free(ctx);
         *err_msg = "tls fd attach failed";
         return XB_ERR_TLS;
@@ -926,7 +1336,7 @@ static int xb_connect_tls(const char *logical_host, uint16_t loopback_port,
         SSL_set1_host(ssl, logical_host) != 1) {
         ERR_clear_error();
         SSL_free(ssl);
-        close(fd);
+        xb_sock_close(fd);
         SSL_CTX_free(ctx);
         *err_msg = "tls host verification setup failed";
         return XB_ERR_TLS;
@@ -934,7 +1344,7 @@ static int xb_connect_tls(const char *logical_host, uint16_t loopback_port,
 
     if (!xb_now_ms(&now) || now >= overall_deadline_ms) {
         SSL_free(ssl);
-        close(fd);
+        xb_sock_close(fd);
         SSL_CTX_free(ctx);
         *err_msg = "tls handshake deadline exceeded";
         return XB_ERR_TLS;
@@ -944,7 +1354,7 @@ static int xb_connect_tls(const char *logical_host, uint16_t loopback_port,
     int hrc = xb_ssl_connect_wait(ssl, fd, wake_fd, hs_deadline);
     if (hrc != 0) {
         SSL_free(ssl);
-        close(fd);
+        xb_sock_close(fd);
         SSL_CTX_free(ctx);
         *err_msg = (hrc == XB_ERR_SHUTDOWN) ? "request aborted" : "tls handshake or verify failed";
         return hrc;
@@ -952,7 +1362,7 @@ static int xb_connect_tls(const char *logical_host, uint16_t loopback_port,
     if (SSL_get_verify_result(ssl) != X509_V_OK) {
         ERR_clear_error();
         SSL_free(ssl);
-        close(fd);
+        xb_sock_close(fd);
         SSL_CTX_free(ctx);
         *err_msg = "tls certificate verification failed";
         return XB_ERR_TLS;
@@ -961,7 +1371,7 @@ static int xb_connect_tls(const char *logical_host, uint16_t loopback_port,
     if (!peer) {
         ERR_clear_error();
         SSL_free(ssl);
-        close(fd);
+        xb_sock_close(fd);
         SSL_CTX_free(ctx);
         *err_msg = "missing peer certificate";
         return XB_ERR_TLS;
@@ -974,16 +1384,17 @@ static int xb_connect_tls(const char *logical_host, uint16_t loopback_port,
     return 0;
 }
 
-static int xb_ssl_write_all(SSL *ssl, int fd, int wake_fd,
+static int xb_ssl_write_all(SSL *ssl, xb_sock_t fd, xb_sock_t wake_fd,
                             uint64_t overall_deadline_ms,
+                            uint64_t idle_timeout_ms,
                             const uint8_t *buf, size_t len) {
     size_t off = 0u;
     uint64_t idle_deadline = 0u;
-    if (!xb_refresh_idle_deadline(overall_deadline_ms, &idle_deadline)) {
+    if (!xb_refresh_idle_deadline_ms(overall_deadline_ms, idle_timeout_ms, &idle_deadline)) {
         return XB_ERR_IO;
     }
     while (off < len) {
-        if (wake_fd >= 0 && atomic_load(&g_stop_atomic)) {
+        if (xb_sock_valid(wake_fd) && atomic_load(&g_stop_atomic)) {
             return XB_ERR_SHUTDOWN;
         }
         size_t chunk = len - off;
@@ -993,7 +1404,8 @@ static int xb_ssl_write_all(SSL *ssl, int fd, int wake_fd,
         int r = SSL_write(ssl, buf + off, (int)chunk);
         if (r > 0) {
             off += (size_t)r;
-            if (off < len && !xb_refresh_idle_deadline(overall_deadline_ms, &idle_deadline)) {
+            if (off < len &&
+                !xb_refresh_idle_deadline_ms(overall_deadline_ms, idle_timeout_ms, &idle_deadline)) {
                 return XB_ERR_IO;
             }
             continue;
@@ -1025,9 +1437,10 @@ static int xb_ssl_write_all(SSL *ssl, int fd, int wake_fd,
 
 typedef struct XbReader {
     SSL *ssl;
-    int fd;
-    int wake_fd;
+    xb_sock_t fd;
+    xb_sock_t wake_fd;
     uint64_t overall_deadline_ms;
+    uint64_t idle_timeout_ms;
     const uint8_t *init;
     size_t init_len;
     size_t init_pos;
@@ -1040,11 +1453,12 @@ typedef struct XbReader {
  * or negative XB_ERR_* code on error/timeout/shutdown. */
 static int xb_reader_fill(XbReader *r) {
     uint64_t idle_deadline = 0u;
-    if (!xb_refresh_idle_deadline(r->overall_deadline_ms, &idle_deadline)) {
+    uint64_t idle_ms = (r->idle_timeout_ms > 0u) ? r->idle_timeout_ms : XB_IO_IDLE_TIMEOUT_MS;
+    if (!xb_refresh_idle_deadline_ms(r->overall_deadline_ms, idle_ms, &idle_deadline)) {
         return XB_ERR_IO;
     }
     for (;;) {
-        if (r->wake_fd >= 0 && atomic_load(&g_stop_atomic)) {
+        if (xb_sock_valid(r->wake_fd) && atomic_load(&g_stop_atomic)) {
             return XB_ERR_SHUTDOWN;
         }
         int n = SSL_read(r->ssl, r->buf, (int)sizeof(r->buf));
@@ -1254,13 +1668,14 @@ typedef struct XbHttpHead {
     size_t header_end;
 } XbHttpHead;
 
-static int xb_http_read_headers(SSL *ssl, int fd, int wake_fd,
+static int xb_http_read_headers(SSL *ssl, xb_sock_t fd, xb_sock_t wake_fd,
                                 uint64_t overall_deadline_ms,
+                                uint64_t idle_timeout_ms,
                                 uint8_t *hdr, XbHttpHead *out) {
     memset(out, 0, sizeof(*out));
     size_t hdr_len = 0u;
     uint64_t idle_deadline = 0u;
-    if (!xb_refresh_idle_deadline(overall_deadline_ms, &idle_deadline)) {
+    if (!xb_refresh_idle_deadline_ms(overall_deadline_ms, idle_timeout_ms, &idle_deadline)) {
         return XB_ERR_IO;
     }
 
@@ -1286,7 +1701,7 @@ static int xb_http_read_headers(SSL *ssl, int fd, int wake_fd,
             if (hdr_len >= XB_MAX_HTTP_HEADER) {
                 return XB_ERR_HTTP;
             }
-            if (wake_fd >= 0 && atomic_load(&g_stop_atomic)) {
+            if (xb_sock_valid(wake_fd) && atomic_load(&g_stop_atomic)) {
                 return XB_ERR_SHUTDOWN;
             }
             size_t want = XB_MAX_HTTP_HEADER - hdr_len;
@@ -1296,7 +1711,7 @@ static int xb_http_read_headers(SSL *ssl, int fd, int wake_fd,
             int n = SSL_read(ssl, hdr + hdr_len, (int)want);
             if (n > 0) {
                 hdr_len += (size_t)n;
-                if (!xb_refresh_idle_deadline(overall_deadline_ms, &idle_deadline)) {
+                if (!xb_refresh_idle_deadline_ms(overall_deadline_ms, idle_timeout_ms, &idle_deadline)) {
                     return XB_ERR_IO;
                 }
                 continue;
@@ -1718,7 +2133,7 @@ uint64_t xb_http_tls_get_begin(const uint8_t *url, size_t url_len,
 
     SSL_CTX *ctx = NULL;
     SSL *ssl = NULL;
-    int fd = -1;
+    xb_sock_t fd = XB_INVALID_SOCK;
     uint8_t *hdr = NULL;
     char *req = NULL;
     uint8_t *body = NULL;
@@ -1727,7 +2142,7 @@ uint64_t xb_http_tls_get_begin(const uint8_t *url, size_t url_len,
     int clean_done = 0;
 
     const char *conn_err = "tls connect failed";
-    if (xb_connect_tls(host, 0u, -1, overall_deadline, &ctx, &ssl, &fd, &conn_err) != 0) {
+    if (xb_connect_tls(host, 0u, XB_INVALID_SOCK, overall_deadline, &ctx, &ssl, &fd, &conn_err) != 0) {
         xb_write_err(err_out, err_cap, conn_err);
         goto done;
     }
@@ -1751,7 +2166,8 @@ uint64_t xb_http_tls_get_begin(const uint8_t *url, size_t url_len,
         xb_write_err(err_out, err_cap, "request formatting failed");
         goto done;
     }
-    if (xb_ssl_write_all(ssl, fd, -1, overall_deadline, (const uint8_t *)req, (size_t)rn) != 0) {
+    if (xb_ssl_write_all(ssl, fd, XB_INVALID_SOCK, overall_deadline, XB_IO_IDLE_TIMEOUT_MS,
+                         (const uint8_t *)req, (size_t)rn) != 0) {
         xb_write_err(err_out, err_cap, "https request write failed");
         goto done;
     }
@@ -1762,7 +2178,7 @@ uint64_t xb_http_tls_get_begin(const uint8_t *url, size_t url_len,
         goto done;
     }
     XbHttpHead head;
-    int hrc = xb_http_read_headers(ssl, fd, -1, overall_deadline, hdr, &head);
+    int hrc = xb_http_read_headers(ssl, fd, XB_INVALID_SOCK, overall_deadline, XB_IO_IDLE_TIMEOUT_MS, hdr, &head);
     if (hrc != 0) {
         xb_write_err(err_out, err_cap,
                      (hrc == XB_ERR_IO) ? "https header read timeout or error"
@@ -1780,7 +2196,7 @@ uint64_t xb_http_tls_get_begin(const uint8_t *url, size_t url_len,
     memset(&reader, 0, sizeof(reader));
     reader.ssl = ssl;
     reader.fd = fd;
-    reader.wake_fd = -1;
+    reader.wake_fd = XB_INVALID_SOCK;
     reader.overall_deadline_ms = overall_deadline;
     reader.init = hdr + head.header_end;
     reader.init_len = head.hdr_len - head.header_end;
@@ -1820,12 +2236,364 @@ done:
     if (ctx) {
         SSL_CTX_free(ctx);
     }
-    if (fd >= 0) {
-        close(fd);
+    if (xb_sock_valid(fd)) {
+        xb_sock_close(fd);
     }
     free(hdr);
     free(req);
     free(body);
+    xb_sigpipe_leave(&sg);
+    return handle;
+}
+
+/* ------------------------------------------------------------------------- */
+/* Short synchronous TLS HTTP/1.1 service exchange (operator-pinned host)    */
+/* ------------------------------------------------------------------------- */
+
+static int xb_hex_nibble(uint8_t c) {
+    if (c >= '0' && c <= '9') {
+        return (int)(c - '0');
+    }
+    if (c >= 'A' && c <= 'F') {
+        return (int)(c - 'A' + 10);
+    }
+    if (c >= 'a' && c <= 'f') {
+        return (int)(c - 'a' + 10);
+    }
+    return -1;
+}
+
+static int xb_is_bad_dot_segment(const uint8_t *path, size_t start, size_t end) {
+    size_t seg_len = end - start;
+    if (seg_len == 1u && path[start] == '.') {
+        return 1;
+    }
+    if (seg_len == 2u && path[start] == '.' && path[start + 1u] == '.') {
+        return 1;
+    }
+    if (seg_len >= 2u && path[start] == '.' && path[start + 1u] == ';') {
+        return 1;
+    }
+    if (seg_len >= 3u && path[start] == '.' && path[start + 1u] == '.' && path[start + 2u] == ';') {
+        return 1;
+    }
+    return 0;
+}
+
+static int xb_validate_service_path(const uint8_t *path, size_t path_len) {
+    if (!path || path_len == 0u || path_len > XB_MAX_PATH || path[0] != '/') {
+        return 0;
+    }
+    int in_query = 0;
+    size_t seg_start = 1u;
+    size_t i = 1u;
+    while (i < path_len) {
+        uint8_t c = path[i];
+        if (c < 0x21u || c > 0x7eu || c == '\\' || c == '#') {
+            return 0;
+        }
+        if (!in_query) {
+            if (c == '?') {
+                if (xb_is_bad_dot_segment(path, seg_start, i)) {
+                    return 0;
+                }
+                in_query = 1;
+                i++;
+            } else if (c == '/') {
+                if (i == seg_start || xb_is_bad_dot_segment(path, seg_start, i)) {
+                    return 0;
+                }
+                seg_start = i + 1u;
+                i++;
+            } else if (c == '%') {
+                if (i + 2u >= path_len) {
+                    return 0;
+                }
+                int hi = xb_hex_nibble(path[i + 1u]);
+                int lo = xb_hex_nibble(path[i + 2u]);
+                if (hi < 0 || lo < 0) {
+                    return 0;
+                }
+                uint8_t dec = (uint8_t)((hi << 4) | lo);
+                if (dec <= 0x20u || dec >= 0x7fu || dec == '#' || dec == '%' ||
+                    dec == '.' || dec == '/' || dec == '?' || dec == '\\') {
+                    return 0;
+                }
+                i += 3u;
+            } else {
+                i++;
+            }
+        } else {
+            if (c == '%') {
+                if (i + 2u >= path_len) {
+                    return 0;
+                }
+                int hi = xb_hex_nibble(path[i + 1u]);
+                int lo = xb_hex_nibble(path[i + 2u]);
+                if (hi < 0 || lo < 0) {
+                    return 0;
+                }
+                uint8_t dec = (uint8_t)((hi << 4) | lo);
+                if (dec == 0u || dec == '\n' || dec == '\r') {
+                    return 0;
+                }
+                i += 3u;
+            } else {
+                i++;
+            }
+        }
+    }
+    if (!in_query && xb_is_bad_dot_segment(path, seg_start, path_len)) {
+        return 0;
+    }
+    return 1;
+}
+
+static int xb_validate_service_header_name(const uint8_t *name, size_t name_len) {
+    if (!name || name_len < 3u || name_len > XB_MAX_SERVICE_HEADER_NAME) {
+        return 0;
+    }
+    if ((name[0] != 'X' && name[0] != 'x') || name[1] != '-') {
+        return 0;
+    }
+    for (size_t i = 2u; i < name_len; i++) {
+        if (!xb_is_tchar(name[i])) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static int xb_validate_service_header_value(const uint8_t *val, size_t val_len) {
+    if (!val || val_len == 0u || val_len > XB_MAX_AUTH_HEADER) {
+        return 0;
+    }
+    for (size_t i = 0u; i < val_len; i++) {
+        uint8_t c = val[i];
+        /* Safe visible ASCII only: no whitespace, controls, non-ASCII, or markup. */
+        if (c < 0x21u || c > 0x7eu || c == '<' || c == '>') {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+/* Performs one short verified TLS 1.2/1.3 HTTP/1.1 GET or POST exchange to an
+ * operator-pinned bare DNS hostname on port 443 (no loopback/test override, no
+ * redirect following).  `timeout_ms` must be in 1..15000 and bounds both the
+ * overall monotonic deadline and per-step I/O progress timeout.  Writes the
+ * four little-endian bytes of the actual HTTP status (100..599) into `code_out`
+ * and returns a non-zero GET handle (including for empty 204 responses) to be
+ * read via `get_len`/`get_copy` and freed via `get_free`.  On failure writes a
+ * negative XB_ERR_* code (when `code_out` has >= 4 bytes) and returns 0. */
+uint64_t xb_http_tls_service_exchange(const uint8_t *host, size_t host_len,
+                                      const uint8_t *method, size_t method_len,
+                                      const uint8_t *path, size_t path_len,
+                                      const uint8_t *header_name, size_t header_name_len,
+                                      const uint8_t *header_value, size_t header_value_len,
+                                      const uint8_t *body, size_t body_len,
+                                      uint32_t timeout_ms,
+                                      uint8_t *code_out, size_t code_cap) {
+    if (!code_out || code_cap < 4u) {
+        return 0u;
+    }
+    xb_write_i32_le(code_out, code_cap, XB_ERR_INVALID);
+
+    if (timeout_ms < XB_EXCHANGE_MIN_TIMEOUT_MS || timeout_ms > XB_EXCHANGE_MAX_TIMEOUT_MS) {
+        return 0u;
+    }
+    if (!xb_validate_dns_host_slice(host, host_len)) {
+        return 0u;
+    }
+    int is_post = 0;
+    if (xb_exact_eq(method, method_len, "GET")) {
+        is_post = 0;
+    } else if (xb_exact_eq(method, method_len, "POST")) {
+        is_post = 1;
+    } else {
+        return 0u;
+    }
+    if (!xb_validate_service_path(path, path_len)) {
+        return 0u;
+    }
+    if (!xb_validate_service_header_name(header_name, header_name_len) ||
+        !xb_validate_service_header_value(header_value, header_value_len)) {
+        return 0u;
+    }
+    if ((!is_post && body_len > 0u) || body_len > XB_MAX_POST_BODY || (body_len > 0u && !body)) {
+        return 0u;
+    }
+
+    char host_s[XB_MAX_DNS_HOST + 1u];
+    char path_s[XB_MAX_PATH + 1u];
+    char hdr_name_s[XB_MAX_SERVICE_HEADER_NAME + 1u];
+    char hdr_val_s[XB_MAX_AUTH_HEADER + 1u];
+    memcpy(host_s, host, host_len);
+    host_s[host_len] = '\0';
+    memcpy(path_s, path, path_len);
+    path_s[path_len] = '\0';
+    memcpy(hdr_name_s, header_name, header_name_len);
+    hdr_name_s[header_name_len] = '\0';
+    memcpy(hdr_val_s, header_value, header_value_len);
+    hdr_val_s[header_value_len] = '\0';
+
+    uint64_t now = 0u;
+    if (!xb_now_ms(&now)) {
+        OPENSSL_cleanse(path_s, path_len);
+        OPENSSL_cleanse(hdr_name_s, header_name_len);
+        OPENSSL_cleanse(hdr_val_s, header_value_len);
+        return 0u;
+    }
+    uint64_t progress_ms = (uint64_t)timeout_ms;
+    uint64_t overall_deadline = xb_deadline_after(now, progress_ms);
+
+    XbSigpipeGuard sg;
+    xb_sigpipe_enter(&sg);
+
+    SSL_CTX *ctx = NULL;
+    SSL *ssl = NULL;
+    xb_sock_t fd = XB_INVALID_SOCK;
+    char *req_hdr = NULL;
+    size_t req_hdr_cap = 0u;
+    uint8_t *resp_hdr = NULL;
+    uint8_t *resp_body = NULL;
+    size_t resp_body_len = 0u;
+    uint64_t handle = 0u;
+    int32_t err_code = XB_ERR_INVALID;
+    int clean_done = 0;
+
+    const char *conn_err = NULL;
+    int crc = xb_connect_tls(host_s, 0u, XB_INVALID_SOCK, overall_deadline, &ctx, &ssl, &fd, &conn_err);
+    if (crc != 0) {
+        err_code = crc;
+        goto done;
+    }
+
+    char cl_line[48];
+    cl_line[0] = '\0';
+    if (is_post) {
+        int cn = snprintf(cl_line, sizeof(cl_line), "Content-Length: %zu\r\n", body_len);
+        if (cn <= 0 || (size_t)cn >= sizeof(cl_line)) {
+            goto done;
+        }
+    }
+
+    req_hdr_cap = method_len + path_len + host_len + header_name_len + header_value_len + 256u;
+    req_hdr = (char *)malloc(req_hdr_cap);
+    if (!req_hdr) {
+        goto done;
+    }
+    int hn = snprintf(req_hdr, req_hdr_cap,
+                      "%s %s HTTP/1.1\r\n"
+                      "Host: %s\r\n"
+                      "User-Agent: xbeichen\r\n"
+                      "Accept: application/json, */*\r\n"
+                      "Accept-Encoding: identity\r\n"
+                      "%s%s"
+                      "%s: %s\r\n"
+                      "Connection: close\r\n\r\n",
+                      is_post ? "POST" : "GET", path_s, host_s,
+                      is_post ? "Content-Type: application/json\r\n" : "",
+                      cl_line,
+                      hdr_name_s, hdr_val_s);
+    if (hn <= 0 || (size_t)hn >= req_hdr_cap) {
+        goto done;
+    }
+
+    int wrc = xb_ssl_write_all(ssl, fd, XB_INVALID_SOCK, overall_deadline, progress_ms,
+                               (const uint8_t *)req_hdr, (size_t)hn);
+    if (wrc != 0) {
+        err_code = wrc;
+        goto done;
+    }
+    if (is_post && body_len > 0u && body != NULL) {
+        wrc = xb_ssl_write_all(ssl, fd, XB_INVALID_SOCK, overall_deadline, progress_ms, body, body_len);
+        if (wrc != 0) {
+            err_code = wrc;
+            goto done;
+        }
+    }
+
+    resp_hdr = (uint8_t *)malloc(XB_MAX_HTTP_HEADER + 1u);
+    if (!resp_hdr) {
+        goto done;
+    }
+    XbHttpHead head;
+    int hrc = xb_http_read_headers(ssl, fd, XB_INVALID_SOCK, overall_deadline, progress_ms, resp_hdr, &head);
+    if (hrc != 0) {
+        err_code = hrc;
+        goto done;
+    }
+    if (head.status < 100 || head.status > 599) {
+        err_code = XB_ERR_HTTP;
+        goto done;
+    }
+
+    XbReader reader;
+    memset(&reader, 0, sizeof(reader));
+    reader.ssl = ssl;
+    reader.fd = fd;
+    reader.wake_fd = XB_INVALID_SOCK;
+    reader.overall_deadline_ms = overall_deadline;
+    reader.idle_timeout_ms = progress_ms;
+    reader.init = resp_hdr + head.header_end;
+    reader.init_len = head.hdr_len - head.header_end;
+
+    int brc = xb_http_read_body(&reader, &head, XB_MAX_POST_BODY, 1, &resp_body, &resp_body_len);
+    if (brc != 0) {
+        err_code = brc;
+        goto done;
+    }
+    clean_done = 1;
+
+    XbGetBuf *gb = (XbGetBuf *)calloc(1u, sizeof(*gb));
+    if (!gb) {
+        goto done;
+    }
+    gb->data = resp_body;
+    gb->len = resp_body_len;
+    resp_body = NULL;
+    handle = xb_get_handle_add(gb);
+    if (handle == 0u) {
+        if (gb->data) {
+            OPENSSL_cleanse(gb->data, gb->len);
+            free(gb->data);
+        }
+        free(gb);
+        goto done;
+    }
+    xb_write_i32_le(code_out, code_cap, (int32_t)head.status);
+
+done:
+    if (handle == 0u) {
+        xb_write_i32_le(code_out, code_cap, err_code);
+    }
+    if (ssl) {
+        if (clean_done && !SSL_in_init(ssl)) {
+            (void)SSL_shutdown(ssl);
+        }
+        SSL_free(ssl);
+    }
+    if (ctx) {
+        SSL_CTX_free(ctx);
+    }
+    if (xb_sock_valid(fd)) {
+        xb_sock_close(fd);
+    }
+    if (req_hdr) {
+        OPENSSL_cleanse(req_hdr, req_hdr_cap);
+        free(req_hdr);
+    }
+    OPENSSL_cleanse(path_s, path_len);
+    OPENSSL_cleanse(hdr_name_s, header_name_len);
+    OPENSSL_cleanse(hdr_val_s, header_value_len);
+    free(resp_hdr);
+    if (resp_body) {
+        if (resp_body_len > 0u) {
+            OPENSSL_cleanse(resp_body, resp_body_len);
+        }
+        free(resp_body);
+    }
     xb_sigpipe_leave(&sg);
     return handle;
 }
@@ -1845,18 +2613,18 @@ typedef struct XbPostJob {
     uint16_t loopback_port;
 } XbPostJob;
 
-static pthread_mutex_t g_mu = PTHREAD_MUTEX_INITIALIZER;
-static pthread_cond_t g_cond;
-static pthread_cond_t g_drain_cond;
+static xb_mutex_t g_mu = XB_MUTEX_INITIALIZER;
+static xb_cond_t g_cond;
+static xb_cond_t g_drain_cond;
 static int g_cond_init = 0;
 
-static pthread_t g_worker;
+static xb_thread_t g_worker;
 static int g_started = 0;
 static int g_shutting_down = 0;
 static int g_stop = 0;
 static int g_in_flight = 0;
-static int g_wake_r = -1;
-static int g_wake_w = -1;
+static xb_sock_t g_wake_r = XB_INVALID_SOCK;
+static xb_sock_t g_wake_w = XB_INVALID_SOCK;
 
 static XbPostJob g_jobs[XB_QUEUE_CAP];
 static size_t g_job_head = 0u;
@@ -1898,10 +2666,63 @@ static void xb_status_push_locked(int32_t status) {
     g_st_count++;
 }
 
-static int xb_make_wake_pipe(int fds[2]) {
+static int xb_make_wake_pipe(xb_sock_t fds[2]) {
+    fds[0] = XB_INVALID_SOCK;
+    fds[1] = XB_INVALID_SOCK;
+#ifdef _WIN32
+    if (!xb_wsa_ensure()) {
+        return 0;
+    }
+    xb_sock_t listener = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (!xb_sock_valid(listener)) {
+        return 0;
+    }
+    (void)SetHandleInformation((HANDLE)listener, HANDLE_FLAG_INHERIT, 0);
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = 0;
+    if (bind(listener, (const struct sockaddr *)&addr, (int)sizeof(addr)) != 0 ||
+        listen(listener, 1) != 0) {
+        xb_sock_close(listener);
+        return 0;
+    }
+    int addrlen = (int)sizeof(addr);
+    if (getsockname(listener, (struct sockaddr *)&addr, &addrlen) != 0) {
+        xb_sock_close(listener);
+        return 0;
+    }
+    xb_sock_t client = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (!xb_sock_valid(client)) {
+        xb_sock_close(listener);
+        return 0;
+    }
+    (void)SetHandleInformation((HANDLE)client, HANDLE_FLAG_INHERIT, 0);
+    if (connect(client, (const struct sockaddr *)&addr, (int)sizeof(addr)) != 0) {
+        xb_sock_close(client);
+        xb_sock_close(listener);
+        return 0;
+    }
+    xb_sock_t server = accept(listener, NULL, NULL);
+    xb_sock_close(listener);
+    if (!xb_sock_valid(server)) {
+        xb_sock_close(client);
+        return 0;
+    }
+    (void)SetHandleInformation((HANDLE)server, HANDLE_FLAG_INHERIT, 0);
+    if (xb_set_nonblocking(server) != 0 || xb_set_nonblocking(client) != 0) {
+        xb_sock_close(server);
+        xb_sock_close(client);
+        return 0;
+    }
+    fds[0] = server;
+    fds[1] = client;
+    return 1;
+#else
     if (pipe(fds) != 0) {
-        fds[0] = -1;
-        fds[1] = -1;
+        fds[0] = XB_INVALID_SOCK;
+        fds[1] = XB_INVALID_SOCK;
         return 0;
     }
     for (int i = 0; i < 2; i++) {
@@ -1911,18 +2732,23 @@ static int xb_make_wake_pipe(int fds[2]) {
             fdfl < 0 || fcntl(fds[i], F_SETFD, fdfl | FD_CLOEXEC) != 0) {
             close(fds[0]);
             close(fds[1]);
-            fds[0] = -1;
-            fds[1] = -1;
+            fds[0] = XB_INVALID_SOCK;
+            fds[1] = XB_INVALID_SOCK;
             return 0;
         }
     }
     return 1;
+#endif
 }
 
-static void xb_write_wake_byte(int fd) {
-    if (fd < 0) {
+static void xb_write_wake_byte(xb_sock_t fd) {
+    if (!xb_sock_valid(fd)) {
         return;
     }
+#ifdef _WIN32
+    char b = 1;
+    (void)send(fd, &b, 1, 0);
+#else
     XbSigpipeGuard sg;
     xb_sigpipe_enter(&sg);
     uint8_t b = 1u;
@@ -1932,9 +2758,10 @@ static void xb_write_wake_byte(int fd) {
     } while (r < 0 && errno == EINTR);
     (void)r;
     xb_sigpipe_leave(&sg);
+#endif
 }
 
-static int32_t xb_execute_post(const XbPostJob *job, int wake_r) {
+static int32_t xb_execute_post(const XbPostJob *job, xb_sock_t wake_r) {
     uint64_t now = 0u;
     if (!xb_now_ms(&now)) {
         return XB_ERR_INVALID;
@@ -1943,7 +2770,7 @@ static int32_t xb_execute_post(const XbPostJob *job, int wake_r) {
 
     SSL_CTX *ctx = NULL;
     SSL *ssl = NULL;
-    int fd = -1;
+    xb_sock_t fd = XB_INVALID_SOCK;
     char *req_hdr = NULL;
     size_t req_hdr_cap = 0u;
     uint8_t *resp_hdr = NULL;
@@ -1995,14 +2822,14 @@ static int32_t xb_execute_post(const XbPostJob *job, int wake_r) {
         goto done;
     }
 
-    int wrc = xb_ssl_write_all(ssl, fd, wake_r, overall_deadline,
+    int wrc = xb_ssl_write_all(ssl, fd, wake_r, overall_deadline, XB_IO_IDLE_TIMEOUT_MS,
                                (const uint8_t *)req_hdr, (size_t)hn);
     if (wrc != 0) {
         status_out = wrc;
         goto done;
     }
     if (job->body_len > 0u && job->body != NULL) {
-        wrc = xb_ssl_write_all(ssl, fd, wake_r, overall_deadline,
+        wrc = xb_ssl_write_all(ssl, fd, wake_r, overall_deadline, XB_IO_IDLE_TIMEOUT_MS,
                                (const uint8_t *)job->body, job->body_len);
         if (wrc != 0) {
             status_out = wrc;
@@ -2016,7 +2843,7 @@ static int32_t xb_execute_post(const XbPostJob *job, int wake_r) {
         goto done;
     }
     XbHttpHead head;
-    int hrc = xb_http_read_headers(ssl, fd, wake_r, overall_deadline, resp_hdr, &head);
+    int hrc = xb_http_read_headers(ssl, fd, wake_r, overall_deadline, XB_IO_IDLE_TIMEOUT_MS, resp_hdr, &head);
     if (hrc != 0) {
         status_out = hrc;
         goto done;
@@ -2050,8 +2877,8 @@ done:
     if (ctx) {
         SSL_CTX_free(ctx);
     }
-    if (fd >= 0) {
-        close(fd);
+    if (xb_sock_valid(fd)) {
+        xb_sock_close(fd);
     }
     if (req_hdr) {
         OPENSSL_cleanse(req_hdr, req_hdr_cap);
@@ -2067,12 +2894,12 @@ static void *xb_worker_main(void *arg) {
     xb_sigpipe_enter(&sg);
 
     for (;;) {
-        pthread_mutex_lock(&g_mu);
+        xb_mutex_lock(&g_mu);
         while (g_job_count == 0u && !g_stop) {
-            (void)pthread_cond_wait(&g_cond, &g_mu);
+            xb_cond_wait(&g_cond, &g_mu);
         }
         if (g_stop) {
-            pthread_mutex_unlock(&g_mu);
+            xb_mutex_unlock(&g_mu);
             break;
         }
         XbPostJob job = g_jobs[g_job_head];
@@ -2080,24 +2907,31 @@ static void *xb_worker_main(void *arg) {
         g_job_head = (g_job_head + 1u) % XB_QUEUE_CAP;
         g_job_count--;
         g_in_flight = 1;
-        int wake_r = g_wake_r;
-        pthread_mutex_unlock(&g_mu);
+        xb_sock_t wake_r = g_wake_r;
+        xb_mutex_unlock(&g_mu);
 
         int32_t st = xb_execute_post(&job, wake_r);
         xb_job_free(&job);
 
-        pthread_mutex_lock(&g_mu);
+        xb_mutex_lock(&g_mu);
         xb_status_push_locked(st);
         g_in_flight = 0;
         if (g_shutting_down && g_job_count == 0u) {
-            (void)pthread_cond_broadcast(&g_drain_cond);
+            xb_cond_broadcast(&g_drain_cond);
         }
-        pthread_mutex_unlock(&g_mu);
+        xb_mutex_unlock(&g_mu);
     }
 
     xb_sigpipe_leave(&sg);
     return NULL;
 }
+
+#ifdef _WIN32
+static unsigned __stdcall xb_worker_thread_proc(void *arg) {
+    (void)xb_worker_main(arg);
+    return 0;
+}
+#endif
 
 int32_t xb_http_tls_submit(const uint8_t *url, size_t url_len,
                            const uint8_t *json_body, size_t body_len,
@@ -2155,30 +2989,30 @@ int32_t xb_http_tls_submit(const uint8_t *url, size_t url_len,
     }
     job.loopback_port = (uint16_t)loopback_port;
 
-    pthread_mutex_lock(&g_mu);
+    xb_mutex_lock(&g_mu);
     if (g_shutting_down || g_job_count >= XB_QUEUE_CAP) {
-        pthread_mutex_unlock(&g_mu);
+        xb_mutex_unlock(&g_mu);
         xb_job_free(&job);
         return 0;
     }
     if (!g_started) {
         if (!g_cond_init) {
             if (!xb_cond_init_monotonic(&g_cond)) {
-                pthread_mutex_unlock(&g_mu);
+                xb_mutex_unlock(&g_mu);
                 xb_job_free(&job);
                 return 0;
             }
             if (!xb_cond_init_monotonic(&g_drain_cond)) {
-                (void)pthread_cond_destroy(&g_cond);
-                pthread_mutex_unlock(&g_mu);
+                xb_cond_destroy(&g_cond);
+                xb_mutex_unlock(&g_mu);
                 xb_job_free(&job);
                 return 0;
             }
             g_cond_init = 1;
         }
-        int pfds[2] = {-1, -1};
+        xb_sock_t pfds[2] = {XB_INVALID_SOCK, XB_INVALID_SOCK};
         if (!xb_make_wake_pipe(pfds)) {
-            pthread_mutex_unlock(&g_mu);
+            xb_mutex_unlock(&g_mu);
             xb_job_free(&job);
             return 0;
         }
@@ -2186,40 +3020,54 @@ int32_t xb_http_tls_submit(const uint8_t *url, size_t url_len,
         g_wake_w = pfds[1];
         g_stop = 0;
         atomic_store(&g_stop_atomic, 0);
-        if (pthread_create(&g_worker, NULL, xb_worker_main, NULL) != 0) {
-            close(g_wake_r);
-            close(g_wake_w);
-            g_wake_r = -1;
-            g_wake_w = -1;
-            pthread_mutex_unlock(&g_mu);
+#ifdef _WIN32
+        uintptr_t th = _beginthreadex(NULL, 0, xb_worker_thread_proc, NULL, 0, NULL);
+        if (th == 0) {
+            xb_sock_close(g_wake_r);
+            xb_sock_close(g_wake_w);
+            g_wake_r = XB_INVALID_SOCK;
+            g_wake_w = XB_INVALID_SOCK;
+            xb_mutex_unlock(&g_mu);
             xb_job_free(&job);
             return 0;
         }
+        g_worker = (HANDLE)th;
+#else
+        if (pthread_create(&g_worker, NULL, xb_worker_main, NULL) != 0) {
+            xb_sock_close(g_wake_r);
+            xb_sock_close(g_wake_w);
+            g_wake_r = XB_INVALID_SOCK;
+            g_wake_w = XB_INVALID_SOCK;
+            xb_mutex_unlock(&g_mu);
+            xb_job_free(&job);
+            return 0;
+        }
+#endif
         g_started = 1;
     }
 
     g_jobs[g_job_tail] = job;
     g_job_tail = (g_job_tail + 1u) % XB_QUEUE_CAP;
     g_job_count++;
-    (void)pthread_cond_signal(&g_cond);
-    pthread_mutex_unlock(&g_mu);
+    xb_cond_signal(&g_cond);
+    xb_mutex_unlock(&g_mu);
     return 1;
 }
 
 int32_t xb_http_tls_poll_status(void) {
     int32_t st = 0;
-    pthread_mutex_lock(&g_mu);
+    xb_mutex_lock(&g_mu);
     if (g_st_count > 0u) {
         st = g_statuses[g_st_head];
         g_st_head = (g_st_head + 1u) % XB_STATUS_CAP;
         g_st_count--;
     }
-    pthread_mutex_unlock(&g_mu);
+    xb_mutex_unlock(&g_mu);
     return st;
 }
 
 int32_t xb_http_tls_shutdown(void) {
-    pthread_mutex_lock(&g_mu);
+    xb_mutex_lock(&g_mu);
     if (g_shutting_down) {
         uint64_t now = 0u;
         if (g_cond_init && xb_now_ms(&now)) {
@@ -2231,11 +3079,11 @@ int32_t xb_http_tls_shutdown(void) {
                 }
             }
         }
-        pthread_mutex_unlock(&g_mu);
+        xb_mutex_unlock(&g_mu);
         return 0;
     }
     if (!g_started) {
-        pthread_mutex_unlock(&g_mu);
+        xb_mutex_unlock(&g_mu);
         return 0;
     }
 
@@ -2257,14 +3105,14 @@ int32_t xb_http_tls_shutdown(void) {
     g_stop = 1;
     atomic_store(&g_stop_atomic, 1);
     xb_write_wake_byte(g_wake_w);
-    (void)pthread_cond_broadcast(&g_cond);
-    pthread_t th = g_worker;
-    pthread_mutex_unlock(&g_mu);
+    xb_cond_broadcast(&g_cond);
+    xb_thread_t th = g_worker;
+    xb_mutex_unlock(&g_mu);
 
     xb_dns_broadcast_stop();
-    (void)pthread_join(th, NULL);
+    (void)xb_thread_join(th);
 
-    pthread_mutex_lock(&g_mu);
+    xb_mutex_lock(&g_mu);
     while (g_job_count > 0u) {
         XbPostJob leftover = g_jobs[g_job_head];
         memset(&g_jobs[g_job_head], 0, sizeof(g_jobs[g_job_head]));
@@ -2274,20 +3122,20 @@ int32_t xb_http_tls_shutdown(void) {
     }
     g_job_head = 0u;
     g_job_tail = 0u;
-    if (g_wake_r >= 0) {
-        close(g_wake_r);
-        g_wake_r = -1;
+    if (xb_sock_valid(g_wake_r)) {
+        xb_sock_close(g_wake_r);
+        g_wake_r = XB_INVALID_SOCK;
     }
-    if (g_wake_w >= 0) {
-        close(g_wake_w);
-        g_wake_w = -1;
+    if (xb_sock_valid(g_wake_w)) {
+        xb_sock_close(g_wake_w);
+        g_wake_w = XB_INVALID_SOCK;
     }
     g_started = 0;
     g_in_flight = 0;
     g_stop = 0;
     atomic_store(&g_stop_atomic, 0);
     g_shutting_down = 0;
-    (void)pthread_cond_broadcast(&g_drain_cond);
-    pthread_mutex_unlock(&g_mu);
+    xb_cond_broadcast(&g_drain_cond);
+    xb_mutex_unlock(&g_mu);
     return 0;
 }

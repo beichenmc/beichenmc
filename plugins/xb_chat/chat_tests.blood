@@ -1,8 +1,8 @@
 /// Unit and VM-fuzz tests for `xb_chat`.
 namespace xb_chat
 
-test "abi_version matches HOT_ABI_VERSION" {
-    assert abi_version() == xb_api.HOT_ABI_VERSION
+test "abi_version matches HOT_ABI_VERSION_SCHEMA" {
+    assert abi_version() == xb_api.HOT_ABI_VERSION_SCHEMA
 }
 
 test "load initializes default format and reload preserves overrides" {
@@ -15,6 +15,7 @@ test "load initializes default format and reload preserves overrides" {
     assert ctx.flags.lookup(FLAG_COLOR_IN_CHAT) is .Some(c) && !c
 
     // Override via /chat format and /chat disable, then reload.
+    ctx.flags.insert(xb_api.own_str("${xb_api.HOST_PERM_FLAG_PREFIX}$PERM_TEAMMSG_NODE"), true)
     ctx.prepare_event(xb_api.HOT_EVENT_COMMAND, 1u64, 1u64)
     ctx.actor_name = "Admin"
     ctx.actor_op_level = 4u8
@@ -101,16 +102,28 @@ test "team prefix routing and /chat toggle modes" {
     let ctx = xb_api.HotPluginContext.new("xb_chat")
     ctx.prepare_event(xb_api.HOT_EVENT_LOAD, 0u64, 2u64)
     assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+    assert ctx.command_schema() is .Some(schema)
+        && schema.contains("\"command-permissions\"")
+        && schema.contains("\"command-permission-op\":2")
+        && schema.contains("\"chat\":{\"op\":2}")
+        && schema.contains("\"autoteamchat:chat\":{\"op\":2}")
+        && schema.contains("minecraft.command.teammsg")
+        && !schema.contains("\"aliases\"")
+        && !schema.contains("\"sub\":[")
+        && !schema.contains("\"permission\":")
+        && !schema.contains("\"type\":\"literal\"")
+        && !schema.contains("\"options\":")
 
-    // Leading @ routes to team chat.
+    // Leading @ cancels public broadcast so outsiders never receive the body (D5-TEAM-CHAT-01/02).
     ctx.prepare_event(xb_api.HOT_EVENT_CHAT_FORMAT, 1u64, 2u64)
     ctx.actor_id = 1u64
     ctx.actor_name = "Alice"
     ctx.text_arg = "@rush mid"
-    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
-    assert ctx.reply_text == "[Team] Alice: rush mid"
+    assert handle_event(mut ctx) == xb_api.HOT_RET_CANCEL
+    assert ctx.cancel_event
+    assert ctx.reply_text.is_empty()
 
-    // Bare @ cancels with usage notice.
+    // Bare @ cancels with incorrect argument notice.
     ctx.prepare_event(xb_api.HOT_EVENT_CHAT_FORMAT, 2u64, 2u64)
     ctx.actor_id = 1u64
     ctx.actor_name = "Alice"
@@ -119,10 +132,12 @@ test "team prefix routing and /chat toggle modes" {
     assert ctx.cancel_event
     assert ctx.actions.len() == 1
 
-    // /chat team toggles mode on via /autoteamchat:chat alias too.
+    // Explicit permission grant toggles mode on via /autoteamchat:chat alias too.
+    ctx.flags.insert(xb_api.own_str("${xb_api.HOST_PERM_FLAG_PREFIX}$PERM_TEAMMSG_NODE"), true)
     ctx.prepare_event(xb_api.HOT_EVENT_COMMAND, 3u64, 2u64)
     ctx.actor_id = 1u64
     ctx.actor_name = "Alice"
+    ctx.actor_op_level = 2u8
     ctx.text_arg = "/autoteamchat:chat team"
     assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
     assert ctx.handled_command
@@ -132,13 +147,15 @@ test "team prefix routing and /chat toggle modes" {
     ctx.actor_id = 1u64
     ctx.actor_name = "Alice"
     ctx.text_arg = "on my way"
-    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
-    assert ctx.reply_text == "[Team] Alice: on my way"
+    assert handle_event(mut ctx) == xb_api.HOT_RET_CANCEL
+    assert ctx.cancel_event
+    assert ctx.reply_text.is_empty()
 
     // /chat global returns to normal chat.
     ctx.prepare_event(xb_api.HOT_EVENT_COMMAND, 5u64, 2u64)
     ctx.actor_id = 1u64
     ctx.actor_name = "Alice"
+    ctx.actor_op_level = 2u8
     ctx.text_arg = "/chat global"
     assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
     assert ctx.handled_command
@@ -154,6 +171,7 @@ test "team prefix routing and /chat toggle modes" {
     // Bare /chat flips mode on; quit clears it.
     ctx.prepare_event(xb_api.HOT_EVENT_COMMAND, 7u64, 2u64)
     ctx.actor_name = "Alice"
+    ctx.actor_op_level = 2u8
     ctx.text_arg = "/chat"
     assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
     assert is_team_chat_enabled(ctx, "Alice")
@@ -185,6 +203,7 @@ test "anti-spam cooldown throttles rapid messages for non-ops" {
     ctx.prepare_event(xb_api.HOT_EVENT_LOAD, 0u64, 2u64)
     assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
 
+    ctx.flags.insert(xb_api.own_str("${xb_api.HOST_PERM_FLAG_PREFIX}$PERM_TEAMMSG_NODE"), true)
     ctx.prepare_event(xb_api.HOT_EVENT_COMMAND, 1u64, 2u64)
     ctx.actor_name = "Admin"
     ctx.actor_op_level = 4u8
@@ -228,8 +247,9 @@ test "non-ops cannot override chat format or toggle enable" {
     ctx.actor_name = "Guest"
     ctx.actor_op_level = 0u8
     ctx.text_arg = "/chat format hacked"
-    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+    assert handle_event(mut ctx) == xb_api.HOT_RET_CANCEL
     assert ctx.handled_command
+    assert ctx.cancel_event
     assert ctx.reply_text.contains("permission")
     assert ctx.kv.get_view(KEY_FORMAT) is .Some(f) && f == DEFAULT_FORMAT
 
@@ -237,10 +257,94 @@ test "non-ops cannot override chat format or toggle enable" {
     ctx.actor_name = "Guest"
     ctx.actor_op_level = 0u8
     ctx.text_arg = "/chat disable"
-    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+    assert handle_event(mut ctx) == xb_api.HOT_RET_CANCEL
     assert ctx.handled_command
+    assert ctx.cancel_event
     assert ctx.reply_text.contains("permission")
     assert is_plugin_enabled(ctx)
+}
+
+test "d5 non-op chat team denied and no-team auto-reverts" {
+    let ctx = xb_api.HotPluginContext.new("xb_chat")
+    ctx.prepare_event(xb_api.HOT_EVENT_LOAD, 0u64, 2u64)
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+
+    // D5-NONOP-CHAT-01 / xb_chat.03: ordinary player denied /chat team.
+    ctx.prepare_event(xb_api.HOT_EVENT_COMMAND, 1u64, 2u64)
+    ctx.actor_id = 1u64
+    ctx.actor_name = "Guest"
+    ctx.actor_op_level = 0u8
+    ctx.text_arg = "/chat team"
+    assert handle_event(mut ctx) == xb_api.HOT_RET_CANCEL
+    assert ctx.handled_command && ctx.cancel_event
+    assert ctx.reply_text.contains("permission")
+    assert !is_team_chat_enabled(ctx, "Guest")
+
+    // Explicit deny beats op level, and op without explicit grant is also denied.
+    ctx.prepare_event(xb_api.HOT_EVENT_COMMAND, 2u64, 2u64)
+    ctx.actor_id = 1u64
+    ctx.actor_name = "DeniedOp"
+    ctx.actor_op_level = 4u8
+    ctx.flags.insert(xb_api.own_str("${xb_api.HOST_PERM_FLAG_PREFIX}$PERM_TEAMMSG_NODE"), false)
+    ctx.text_arg = "/chat team"
+    assert handle_event(mut ctx) == xb_api.HOT_RET_CANCEL
+    assert ctx.handled_command && ctx.cancel_event
+    assert ctx.reply_text.contains("permission")
+    assert !is_team_chat_enabled(ctx, "DeniedOp")
+    let _ = ctx.flags.remove("${xb_api.HOST_PERM_FLAG_PREFIX}$PERM_TEAMMSG_NODE")
+
+    ctx.prepare_event(xb_api.HOT_EVENT_COMMAND, 2u64, 2u64)
+    ctx.actor_id = 1u64
+    ctx.actor_name = "ImplicitOp"
+    ctx.actor_op_level = 4u8
+    ctx.text_arg = "/chat team"
+    assert handle_event(mut ctx) == xb_api.HOT_RET_CANCEL
+    assert ctx.handled_command && ctx.cancel_event
+    assert ctx.reply_text.contains("permission")
+    assert !is_team_chat_enabled(ctx, "ImplicitOp")
+    assert !can_use_teammsg_cmd(ctx)
+
+    // Explicit grant allows non-op sender to enter team mode.
+    ctx.flags.insert(xb_api.own_str("${xb_api.HOST_PERM_FLAG_PREFIX}$PERM_TEAMMSG_NODE"), true)
+    ctx.kv.insert(xb_api.own_str("host.team:granted"), xb_api.own_str("red"))
+    ctx.prepare_event(xb_api.HOT_EVENT_COMMAND, 2u64, 2u64)
+    ctx.actor_id = 3u64
+    ctx.actor_name = "Granted"
+    ctx.actor_op_level = 0u8
+    ctx.text_arg = "/chat team"
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+    assert is_team_chat_enabled(ctx, "Granted")
+    assert can_use_teammsg_cmd(ctx)
+    let _ = ctx.flags.remove("${xb_api.HOST_PERM_FLAG_PREFIX}$PERM_TEAMMSG_NODE")
+
+    // xb_chat.04: toggled team mode auto-reverts when host confirms sender has no team.
+    ctx.flags.insert(xb_api.own_str("teamchat:alice"), true)
+    ctx.kv.insert(xb_api.own_str("host.team:alice"), xb_api.own_str(""))
+    ctx.prepare_event(xb_api.HOT_EVENT_CHAT_FORMAT, 3u64, 2u64)
+    ctx.actor_id = 2u64
+    ctx.actor_name = "Alice"
+    ctx.text_arg = "back in public"
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+    assert !is_team_chat_enabled(ctx, "Alice")
+    assert ctx.reply_text == "Alice: back in public"
+    assert !ctx.reply_text.contains("[Team]")
+    assert ctx.actions.len() == 1
+
+    // D5-TEAM-CHAT-01: @ prefix without a team cancels with no outsider leak.
+    ctx.prepare_event(xb_api.HOT_EVENT_CHAT_FORMAT, 4u64, 2u64)
+    ctx.actor_id = 2u64
+    ctx.actor_name = "Alice"
+    ctx.text_arg = "@team_ping_noteam"
+    assert handle_event(mut ctx) == xb_api.HOT_RET_CANCEL
+    assert ctx.cancel_event && ctx.reply_text.is_empty()
+
+    // HOT_EVENT_PLAYER_CHAT also cancels @ prefix before broadcast.
+    ctx.prepare_event(xb_api.HOT_EVENT_PLAYER_CHAT, 5u64, 2u64)
+    ctx.actor_id = 2u64
+    ctx.actor_name = "Alice"
+    ctx.text_arg = "@secret plan"
+    assert handle_event(mut ctx) == xb_api.HOT_RET_CANCEL
+    assert ctx.cancel_event && ctx.reply_text.is_empty()
 }
 
 priv fn fuzz_ascii_msg(ops: [u8]) -> str {
@@ -284,9 +388,17 @@ priv fn run_chat_fuzz(ops: [u8]) -> (u64, u64, u64) {
         } else if code == 1u64 {
             ctx.prepare_event(xb_api.HOT_EVENT_COMMAND, step + 1u64, 2u64)
             ctx.actor_name = "Alice"
+            ctx.actor_op_level = 2u8
             ctx.text_arg = "/chat"
-            assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
-            assert ctx.handled_command
+            if (ops[step] & 1u8) == 0u8 {
+                let _ = ctx.flags.remove("${xb_api.HOST_PERM_FLAG_PREFIX}$PERM_TEAMMSG_NODE")
+                assert handle_event(mut ctx) == xb_api.HOT_RET_CANCEL
+                assert ctx.handled_command && ctx.cancel_event
+            } else {
+                ctx.flags.insert(xb_api.own_str("${xb_api.HOST_PERM_FLAG_PREFIX}$PERM_TEAMMSG_NODE"), true)
+                assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+                assert ctx.handled_command
+            }
         } else if code == 2u64 {
             ctx.prepare_event(xb_api.HOT_EVENT_RELOAD, step + 1u64, 2u64)
             assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW

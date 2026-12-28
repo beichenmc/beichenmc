@@ -1,0 +1,403 @@
+/// Generic privilege-checked host bridge for `xb_invwatch` commands.
+///
+/// Keeps `plugin_bridge.blood` small and guarantees strict guest isolation:
+/// - Only the `xb_invwatch` plugin context receives target snapshots, typed
+///   `plugin_stack_encode` stacks, or transient `exempt:*`/`bypass:*`/`edit:*` flags.
+/// - Unauthorized callers never trigger snapshot or typed-stack injection.
+/// - Self-inspection (`/invsee <self>`) never injects snapshot or typed-stack data.
+/// - Transient `stack:*`, `exempt:*`, `bypass:*`, and `edit:*` entries are scrubbed
+///   immediately after command dispatch finishes.
+/// - Online enderchest mutations (`endergive`/`enderclear`/`enderclone`) are
+///   synchronized back into `srv.ender_chests`.
+namespace xb_server
+
+pub const INVWATCH_PLUGIN_NAME: str = "xb_invwatch"
+
+pub struct InvWatchCmdGuard {
+    pub active: bool,
+    pub ctx_handle: u64,
+    pub kv_keys: Vec<str>,
+    pub flag_keys: Vec<str>,
+    pub sync_ender_targets: Vec<(u64, str)>,
+}
+
+priv fn invwatch_guard_empty() -> InvWatchCmdGuard {
+    InvWatchCmdGuard {
+        active: false,
+        ctx_handle: 0u64,
+        kv_keys: [],
+        flag_keys: [],
+        sync_ender_targets: [],
+    }
+}
+
+priv struct InvWatchParsedCmd {
+    pub kind: str,
+    pub is_ender: bool,
+    pub arg0: str,
+    pub arg1: str,
+}
+
+priv fn invwatch_classify_cmd(raw_cmd: str) -> Option<InvWatchParsedCmd> {
+    let trimmed = raw_cmd.trim()
+    let raw = if trimmed.starts_with("/") {
+        trimmed[1..trimmed.len()].trim()
+    } else {
+        trimmed
+    }
+    if raw.is_empty() {
+        return .None
+    }
+    let toks = split_ws_tokens(raw)
+    if toks.is_empty() {
+        return .None
+    }
+    let label = ascii_lower_str(toks[0])
+    let (kind, is_ender) = if label == "invsee" || label == "inv" || label == "isee" || label == "inventorysee" {
+        ("open", false)
+    } else if label == "endersee" || label == "esee" || label == "enderchestsee" {
+        ("open", true)
+    } else if label == "invgive" || label == "igive" || label == "inventorygive" {
+        ("give", false)
+    } else if label == "endergive" || label == "egive" || label == "enderchestgive" {
+        ("give", true)
+    } else if label == "invclear" || label == "iclear" || label == "inventoryclear" {
+        ("clear", false)
+    } else if label == "enderclear" || label == "eclear" || label == "enderchestclear" {
+        ("clear", true)
+    } else if label == "invclone" || label == "iclone" || label == "inventoryclone" {
+        ("clone", false)
+    } else if label == "enderclone" || label == "eclone" || label == "enderchestclone" {
+        ("clone", true)
+    } else {
+        return .None
+    }
+    let arg0 = if toks.len() >= 2u64 { xb_api.own_str(toks[1]) } else { "" }
+    let arg1 = if toks.len() >= 3u64 { xb_api.own_str(toks[2]) } else { "" }
+    .Some(InvWatchParsedCmd { kind, is_ender, arg0, arg1 })
+}
+
+priv fn invwatch_find_ctx_handle(srv: ServerState) -> Option<u64> {
+    for i in 0u64..srv.hot_plugins.entries.len() {
+        let e = srv.hot_plugins.entries[i]
+        if !e.quarantined && e.name == INVWATCH_PLUGIN_NAME {
+            return .Some(e.ctx_handle)
+        }
+    }
+    .None
+}
+
+/// Checks an explicit permission verdict without op fallback (matches Rust `exempted`).
+priv fn invwatch_explicit_perm(
+    srv: ServerState,
+    name: str,
+    uuid: str,
+    node: str,
+) -> Option<bool> {
+    if srv.hot_plugins.lookup_player_snapshot(name, uuid, node) is .Some(v) {
+        return .Some(v)
+    }
+    if srv.hot_plugins.lookup_permission_grant(name, uuid, node) is .Some(v) {
+        return .Some(v)
+    }
+    perm_lookup_plugin_perm_nodes(srv.plugin_perm_nodes, name, uuid, node)
+}
+
+/// Returns `true` only if `target` has an explicit `true` exemption node.
+priv fn invwatch_target_exempt(
+    srv: ServerState,
+    name: str,
+    uuid: str,
+    is_ender: bool,
+) -> bool {
+    let scoped = if is_ender { "invseeplusplus.exempt.endersee" } else { "invseeplusplus.exempt.invsee" }
+    if invwatch_explicit_perm(srv, name, uuid, scoped) is .Some(true) {
+        return true
+    }
+    if invwatch_explicit_perm(srv, name, uuid, "invseeplusplus.exempt") is .Some(true) {
+        return true
+    }
+    false
+}
+
+/// Resolves the first explicit permission verdict across `(primary, fallback)`,
+/// otherwise falls back to unified op/permission check.
+priv fn invwatch_actor_allowed(
+    mut srv: ServerState,
+    actor: xb_plugins.HotActorMeta,
+    primary: str,
+    fallback: str,
+) -> bool needs { xb_plugins.HotLoader } {
+    if !primary.is_empty() {
+        if invwatch_explicit_perm(srv, actor.actor_name, actor.actor_uuid, primary) is .Some(v) {
+            return v
+        }
+    }
+    if !fallback.is_empty() {
+        if invwatch_explicit_perm(srv, actor.actor_name, actor.actor_uuid, fallback) is .Some(v) {
+            return v
+        }
+    }
+    let (allowed, _) = check_plugin_permission_unified(
+        mut srv,
+        actor.actor_id,
+        actor.actor_name,
+        actor.actor_uuid,
+        primary,
+    )
+    allowed
+}
+
+priv fn invwatch_required_node(parsed: InvWatchParsedCmd) -> (str, str) {
+    if parsed.kind == "open" {
+        if parsed.is_ender { ("invseeplusplus.endersee.view", "invseeplusplus.view") }
+        else { ("invseeplusplus.invsee.view", "invseeplusplus.view") }
+    } else if parsed.kind == "give" {
+        if parsed.is_ender { ("invseeplusplus.give.enderchest", "") }
+        else { ("invseeplusplus.give.inventory", "") }
+    } else if parsed.kind == "clear" {
+        if parsed.is_ender { ("invseeplusplus.clear.enderchest", "") }
+        else { ("invseeplusplus.clear.inventory", "") }
+    } else {
+        if parsed.is_ender { ("invseeplusplus.clone.enderchest", "") }
+        else { ("invseeplusplus.clone.inventory", "") }
+    }
+}
+
+priv fn invwatch_serialize_ender(srv: ServerState, chest: xb_menu.EnderChestContainer) -> str {
+    let b = std.bytes.Bytes.with_capacity(96u64)
+    b.push_str("sel=0")
+    for slot in 0u64..chest.slots.len() {
+        let st = chest.slots[slot]
+        if xb_menu.is_empty(st) {
+            continue
+        }
+        let name = item_name_by_id(srv, st.item_id)
+        b.push_str(";")
+        b.push_u64(slot)
+        b.push_str(":")
+        if !name.is_empty() {
+            b.push_str(name)
+        } else {
+            b.push_u64(st.item_id.to_u64())
+        }
+        b.push_str(":")
+        b.push_u64(st.count.to_u64())
+        b.push_str(":")
+        b.push_u64(st.damage.to_u64())
+        b.push_str(":")
+        b.push_u64(st.max_damage.to_u64())
+    }
+    b.into_str_lossy()
+}
+
+priv fn invwatch_sync_ender_from_snap(
+    mut srv: ServerState,
+    tconn: u64,
+    serialized: str,
+) {
+    let chest = xb_menu.EnderChestContainer.new()
+    let parts = serialized.split(";")
+    for i in 0u64..parts.len() {
+        let part = parts[i].trim()
+        if part.is_empty() || part.starts_with("sel=") {
+            continue
+        }
+        let fields = part.split(":")
+        let n = fields.len()
+        if n < 5u64 {
+            continue
+        }
+        let .Some(slot) = parse_u64_safe(fields[0]) else { continue }
+        if slot >= 27u64 {
+            continue
+        }
+        let .Some(count) = parse_u64_safe(fields[n - 3u64]) else { continue }
+        if count == 0u64 {
+            continue
+        }
+        let .Some(dmg) = parse_u64_safe(fields[n - 2u64]) else { continue }
+        let .Some(max_dmg) = parse_u64_safe(fields[n - 1u64]) else { continue }
+        let item_parts: Vec<str> = []
+        for j in 1u64..(n - 3u64) {
+            item_parts.push(xb_api.own_str(fields[j]))
+        }
+        let item_name = std.text.join(item_parts, ":")
+        let clamped_count: u8 = if count > 99u64 { 99u8 } else { count.to_u8() }
+        if new_item_stack_by_name(srv, item_name, clamped_count) is .Some(st) {
+            st.damage = if dmg > 65535u64 { 65535u16 } else { dmg.to_u16() }
+            st.max_damage = if max_dmg > 65535u64 { 65535u16 } else { max_dmg.to_u16() }
+            chest.slots[slot] = move st
+        }
+    }
+    srv.ender_chests.insert(tconn, move chest)
+}
+
+priv fn invwatch_inject_target(
+    mut srv: ServerState,
+    mut guard: InvWatchCmdGuard,
+    parsed: InvWatchParsedCmd,
+    actor_id: u64,
+    target_arg: str,
+) {
+    if target_arg.is_empty() {
+        return
+    }
+    let .Some(tconn) = find_conn_by_name(srv, target_arg) else {
+        return
+    }
+    let .Some(ts) = srv.sessions.get_view(tconn) else {
+        return
+    }
+    let target_name = xb_api.own_str(ts.name)
+    let target_uuid = ts.uuid.to_dashed_str()
+    let target_lower = ascii_lower_str(target_name)
+    let is_exempt = invwatch_target_exempt(srv, target_name, target_uuid, parsed.is_ender)
+    let exempt_key = if parsed.is_ender {
+        xb_api.own_str("exempt:ec:$target_lower")
+    } else {
+        xb_api.own_str("exempt:inv:$target_lower")
+    }
+    guard.flag_keys.push(xb_api.own_str(exempt_key))
+    std.hot.with_box_mut<xb_api.HotPluginContext, ()>(guard.ctx_handle) { mut ctx =>
+        ctx.flags.insert(move exempt_key, is_exempt)
+        ctx.flags.insert(xb_api.own_str("online:$target_lower"), true)
+        ctx.counters.insert(xb_api.own_str("id:$target_lower"), tconn.cast_signed())
+        ctx.kv.insert(xb_api.own_str("display:$target_lower"), xb_api.own_str(target_name))
+    }
+
+    // Never expose snapshot or typed stacks on self-inspection /invsee.
+    if parsed.kind == "open" && !parsed.is_ender && tconn == actor_id {
+        return
+    }
+
+    if parsed.is_ender {
+        let chest_snap = match srv.ender_chests.get_view(tconn) {
+            .Some(ch) => invwatch_serialize_ender(srv, ch),
+            .None => "sel=0",
+        }
+        let encoded_slots: Vec<(str, str)> = []
+        if srv.ender_chests.get_view(tconn) is .Some(ch) {
+            for slot in 0u64..ch.slots.len() {
+                if !xb_menu.is_empty(ch.slots[slot]) {
+                    if plugin_stack_encode(srv, ch.slots[slot]) is .Some(enc) && !enc.is_empty() {
+                        let sk = xb_api.own_str("stack:ec:$target_lower:$slot")
+                        guard.kv_keys.push(xb_api.own_str(sk))
+                        encoded_slots.push((move sk, move enc))
+                    }
+                }
+            }
+        }
+        std.hot.with_box_mut<xb_api.HotPluginContext, ()>(guard.ctx_handle) { mut ctx =>
+            ctx.kv.insert(xb_api.own_str("ec:$target_lower"), xb_api.own_str(chest_snap))
+            for i in 0u64..encoded_slots.len() {
+                let (sk, enc) = encoded_slots[i]
+                ctx.kv.insert(xb_api.own_str(sk), xb_api.own_str(enc))
+            }
+        }
+        if parsed.kind != "open" {
+            guard.sync_ender_targets.push((tconn, move target_lower))
+        }
+        return
+    }
+
+    let inv_snap = serialize_inventory_snap(srv, ts.inventory)
+    let encoded_slots: Vec<(str, str)> = []
+    for slot in 0u64..ts.inventory.slots.len() {
+        let st = ts.inventory.slots[slot]
+        if !xb_menu.is_empty(st) {
+            if plugin_stack_encode(srv, st) is .Some(enc) && !enc.is_empty() {
+                let sk = xb_api.own_str("stack:inv:$target_lower:$slot")
+                guard.kv_keys.push(xb_api.own_str(sk))
+                encoded_slots.push((move sk, move enc))
+            }
+        }
+    }
+    std.hot.with_box_mut<xb_api.HotPluginContext, ()>(guard.ctx_handle) { mut ctx =>
+        ctx.kv.insert(xb_api.own_str("inv:$target_lower"), xb_api.own_str(inv_snap))
+        for i in 0u64..encoded_slots.len() {
+            let (sk, enc) = encoded_slots[i]
+            ctx.kv.insert(xb_api.own_str(sk), xb_api.own_str(enc))
+        }
+    }
+}
+
+/// Prepares `xb_invwatch`'s context with authorized target snapshots, typed stacks,
+/// and explicit exempt/bypass/edit flags. Touches no other plugin context.
+pub fn invwatch_prepare_command(
+    mut srv: ServerState,
+    actor: xb_plugins.HotActorMeta,
+    cmd: str,
+) -> InvWatchCmdGuard needs { xb_plugins.HotLoader } {
+    let .Some(parsed) = invwatch_classify_cmd(cmd) else {
+        return invwatch_guard_empty()
+    }
+    let .Some(ctx_handle) = invwatch_find_ctx_handle(srv) else {
+        return invwatch_guard_empty()
+    }
+    let (req_primary, req_fallback) = invwatch_required_node(parsed)
+    if !invwatch_actor_allowed(mut srv, actor, req_primary, req_fallback) {
+        return invwatch_guard_empty()
+    }
+    let guard = InvWatchCmdGuard {
+        active: true,
+        ctx_handle,
+        kv_keys: [],
+        flag_keys: [],
+        sync_ender_targets: [],
+    }
+    let actor_lower = ascii_lower_str(actor.actor_name.trim())
+    if !actor_lower.is_empty() {
+        let bypass_node = if parsed.is_ender { "invseeplusplus.bypass-exempt.endersee" } else { "invseeplusplus.bypass-exempt.invsee" }
+        let edit_node = if parsed.is_ender { "invseeplusplus.endersee.edit" } else { "invseeplusplus.invsee.edit" }
+        let has_bypass = invwatch_actor_allowed(mut srv, actor, bypass_node, "invseeplusplus.bypass-exempt")
+        let can_edit = invwatch_actor_allowed(mut srv, actor, edit_node, "invseeplusplus.edit")
+        let bkey = if parsed.is_ender { xb_api.own_str("bypass:ec:$actor_lower") } else { xb_api.own_str("bypass:inv:$actor_lower") }
+        let ekey = if parsed.is_ender { xb_api.own_str("edit:ec:$actor_lower") } else { xb_api.own_str("edit:inv:$actor_lower") }
+        guard.flag_keys.push(xb_api.own_str(bkey))
+        guard.flag_keys.push(xb_api.own_str(ekey))
+        std.hot.with_box_mut<xb_api.HotPluginContext, ()>(ctx_handle) { mut ctx =>
+            ctx.flags.insert(move bkey, has_bypass)
+            ctx.flags.insert(move ekey, can_edit)
+        }
+    }
+    invwatch_inject_target(mut srv, mut guard, parsed, actor.actor_id, parsed.arg0)
+    if parsed.kind == "clone" && !parsed.arg1.is_empty() {
+        invwatch_inject_target(mut srv, mut guard, parsed, actor.actor_id, parsed.arg1)
+    }
+    guard
+}
+
+/// Syncs online enderchest mutations (if any) back to `srv.ender_chests` and scrubs
+/// all transient `stack:*`, `exempt:*`, `bypass:*`, and `edit:*` keys from `xb_invwatch`.
+pub fn invwatch_finish_command(
+    mut srv: ServerState,
+    guard: InvWatchCmdGuard,
+    handled: bool,
+) {
+    if !guard.active {
+        return
+    }
+    if handled {
+        for i in 0u64..guard.sync_ender_targets.len() {
+            let (tconn, target_lower) = guard.sync_ender_targets[i]
+            let snap_opt: Option<str> = std.hot.with_box<xb_api.HotPluginContext, Option<str>>(guard.ctx_handle) { ctx =>
+                match ctx.kv.get_view("ec:$target_lower") {
+                    .Some(s) => .Some(xb_api.own_str(s)),
+                    .None => .None,
+                }
+            }
+            if snap_opt is .Some(snap) {
+                invwatch_sync_ender_from_snap(mut srv, tconn, snap)
+            }
+        }
+    }
+    std.hot.with_box_mut<xb_api.HotPluginContext, ()>(guard.ctx_handle) { mut ctx =>
+        for i in 0u64..guard.kv_keys.len() {
+            let _ = ctx.kv.remove(guard.kv_keys[i])
+        }
+        for i in 0u64..guard.flag_keys.len() {
+            let _ = ctx.flags.remove(guard.flag_keys[i])
+        }
+    }
+}

@@ -1,0 +1,1009 @@
+#!/usr/bin/env bash
+# Unified BeichenMC Linux launcher (Bash 5.1+).
+# Roles: --standalone (default), --backend, --proxy (direct exec of adjacent binaries).
+set -euo pipefail
+
+if (( BASH_VERSINFO[0] < 5 || (BASH_VERSINFO[0] == 5 && BASH_VERSINFO[1] < 1) )); then
+    printf 'beichenmc: Bash 5.1+ is required (found %s)\n' "${BASH_VERSION:-unknown}" >&2
+    exit 1
+fi
+
+die() { printf 'beichenmc: %s\n' "$1" >&2; exit "${2:-2}"; }
+log() { printf '[beichenmc] %s\n' "$1" >&2; }
+has_ctrl() { local LC_ALL=C; [[ $1 == *[[:cntrl:]]* ]]; }
+
+usage() {
+    printf '%s\n' \
+        'Usage:' \
+        '  ./beichenmc [--standalone] [standalone options] [-- <backend args>]' \
+        '  ./beichenmc --backend [xbeichen args...]' \
+        '  ./beichenmc --proxy [xbeichen_proxy args...]' \
+        '  ./beichenmc -h | --help' \
+        '' \
+        'Roles (BEICHEN_EDGE_GATE=1 selects --standalone, =0 selects --backend when omitted):' \
+        '  --standalone               Supervise xbeichen_proxy + loopback xbeichen (default)' \
+        '  --backend                  Exec adjacent xbeichen directly with unchanged native CLI' \
+        '  --proxy                    Exec adjacent xbeichen_proxy directly with unchanged native CLI' \
+        '' \
+        'Standalone options:' \
+        '  --work-dir DIR             Working directory for eula.txt, secret, proxy.toml (default: .)' \
+        '  --vanilla-data DIR         Runtime data dir (default: <work-dir>/vanilla-data)' \
+        '  --bind IPV4                Public proxy IPv4 bind address (default: 0.0.0.0)' \
+        '  --port INT                 Public proxy TCP port 1..65535 (default: 25565)' \
+        '  --backend-port INT         Loopback 127.0.0.1 backend port 1..65535 (default: 25566)' \
+        '  --online-mode true|false   Proxy auth mode (default: true; false only with --bind 127.0.0.1)' \
+        '  --config FILE              Optional operator server.toml passed to xbeichen' \
+        '  --proxy-config FILE        Optional operator-owned proxy TOML (never overwritten)' \
+        '  --accept-eula              Explicitly signal preexisting Minecraft EULA agreement' \
+        '  --check-config             Validate config and BEICHEN_STANDALONE_* handshake and exit' \
+        '  -- <backend args>          Safe xbeichen args (no bind/port/forwarding/secret/online/role flags)' \
+        '' \
+        'Signals (standalone): SIGTERM/SIGINT stop both, SIGHUP reloads proxy, SIGUSR2 restarts backend.' \
+        'No native Bedrock is bundled; run operator-supplied Java Geyser via ./beichenmc-geyser.'
+}
+
+self=${BASH_SOURCE[0]}
+[[ $self == */* ]] || self="./$self"
+src_dir=${self%/*}
+[[ -n $src_dir ]] || src_dir=/
+bin_dir=
+caller_pwd=
+
+resolve_bin_dir() {
+    bin_dir=$(unset CDPATH; cd -P -- "$src_dir" && pwd -P) || die "cannot resolve launcher directory" 1
+}
+
+resolve_caller_pwd() {
+    caller_pwd=$(pwd) || die "cannot resolve current working directory" 1
+}
+
+require_bin() {
+    local p
+    if [[ $bin_dir == / ]]; then p="/$1"; else p="$bin_dir/$1"; fi
+    [[ ! -L $p && -f $p && -x $p ]] || die "missing adjacent executable: $p" 127
+    printf '%s\n' "$p"
+}
+
+valid_ipv4() {
+    local LC_ALL=C ip=$1 o
+    local -a parts
+    [[ $ip =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]] || return 1
+    IFS=. read -r -a parts <<<"$ip"
+    (( ${#parts[@]} == 4 )) || return 1
+    for o in "${parts[@]}"; do
+        [[ ${#o} -eq 1 || $o != 0* ]] || return 1
+        (( 10#$o <= 255 )) || return 1
+    done
+}
+
+valid_port() {
+    local LC_ALL=C
+    [[ $1 =~ ^[1-9][0-9]{0,4}$ ]] && (( 10#$1 <= 65535 ))
+}
+
+valid_uint() {
+    local LC_ALL=C
+    [[ $1 =~ ^[0-9]+$ ]]
+}
+
+abs_path() {
+    local p=$1
+    if [[ $p == /* ]]; then printf '%s\n' "$p"; else printf '%s/%s\n' "$caller_pwd" "$p"; fi
+}
+
+canon_dir() {
+    local p
+    p=$(abs_path "$1")
+    (unset CDPATH; cd -P -- "$p" && pwd -P)
+}
+
+canon_file_path() {
+    local p dir base
+    p=$(abs_path "$1")
+    while [[ $p != / && $p == */ ]]; do p=${p%/}; done
+    dir=${p%/*}
+    [[ -n $dir ]] || dir=/
+    base=${p##*/}
+    if [[ -d $dir ]]; then
+        dir=$(unset CDPATH; cd -P -- "$dir" && pwd -P) || return 1
+    fi
+    if [[ $dir == / ]]; then printf '/%s\n' "$base"; else printf '%s/%s\n' "$dir" "$base"; fi
+}
+
+toml_escape() {
+    local s=$1
+    s=${s//\\/\\\\}
+    s=${s//\"/\\\"}
+    printf '%s' "$s"
+}
+
+# Global state for cleanup and supervision traps.
+cleanup_tmp=
+supervising=0
+shutting_down=0
+backend_pid=
+proxy_pid=
+exit_code=0
+wait_rc=0
+have_fd3=0
+backend_ready_timeout=30
+backend_exit_status=0
+
+pid_live() {
+    local pid=${1-} stat_line=
+    [[ -n $pid ]] && kill -0 "$pid" 2>/dev/null || return 1
+    if [[ -r /proc/$pid/stat ]]; then
+        if IFS= read -r stat_line 2>/dev/null <"/proc/$pid/stat"; then
+            stat_line=${stat_line##*) }
+            [[ ${stat_line:0:1} != Z && ${stat_line:0:1} != X ]]
+            return
+        fi
+        kill -0 "$pid" 2>/dev/null || return 1
+    fi
+    return 0
+}
+
+pid_owns_listening_port() {
+    local pid=${1-} port=${2-} want_port local_addr state inode fd target
+    local slot rem_addr queue tr retrnsmt uid timeout rest
+    [[ -n $pid && -n $port && -d /proc/$pid/fd && -r /proc/net/tcp ]] || return 1
+    want_port=$(printf '%04X' "$port" 2>/dev/null) || return 1
+    while read -r slot local_addr rem_addr state queue tr retrnsmt uid timeout inode rest; do
+        [[ ${local_addr,,} == "0100007f:${want_port,,}" && ${state,,} == 0a ]] || continue
+        [[ $inode =~ ^[0-9]+$ ]] || continue
+        for fd in /proc/"$pid"/fd/*; do
+            target=$(readlink -- "$fd" 2>/dev/null) || continue
+            if [[ $target == "socket:[$inode]" ]]; then return 0; fi
+        done
+    done </proc/net/tcp
+    return 1
+}
+
+wait_pid() {
+    local pid=${1-}
+    [[ -n $pid ]] || return 0
+    while :; do
+        wait_rc=0
+        wait "$pid" || wait_rc=$?
+        # A trapped signal interrupts wait without collecting the child.
+        (( wait_rc > 128 )) && kill -0 "$pid" 2>/dev/null || break
+    done
+}
+
+stop_pid() {
+    local pid=${1-} i=0
+    [[ -n $pid ]] || return 0
+    # on_term already signalled both children; don't double-signal a graceful stop.
+    if (( ! shutting_down )); then kill -TERM "$pid" 2>/dev/null || true; fi
+    while (( i < 100 )) && pid_live "$pid"; do
+        sleep 0.1 2>/dev/null || sleep 1 || true
+        i=$((i + 1))
+    done
+    if pid_live "$pid"; then
+        log "pid=$pid did not exit after SIGTERM; sending SIGKILL"
+        kill -KILL "$pid" 2>/dev/null || true
+    fi
+    wait_pid "$pid"
+}
+
+cleanup_exit() {
+    local rc=$?
+    if [[ -n $cleanup_tmp ]]; then rm -f -- "$cleanup_tmp" 2>/dev/null || true; fi
+    if (( supervising )); then
+        if [[ -n $proxy_pid ]]; then stop_pid "$proxy_pid"; proxy_pid=; fi
+        if [[ -n $backend_pid ]]; then stop_pid "$backend_pid"; backend_pid=; fi
+    fi
+    return "$rc"
+}
+
+# Installs a new regular file atomically without overwriting any existing entry or symlink.
+install_new_file() {
+    local dest=$1 mode=$2 dir=$3 content=$4 tmp
+    [[ $dir == / ]] && dir=
+    tmp=$(mktemp "$dir/.beichenmc.XXXXXX") || return 1
+    cleanup_tmp=$tmp
+    if ! (umask 077 && printf '%s' "$content" >"$tmp" && chmod "$mode" -- "$tmp"); then
+        rm -f -- "$tmp"
+        cleanup_tmp=
+        return 1
+    fi
+    if ! ln -- "$tmp" "$dest" 2>/dev/null; then
+        rm -f -- "$tmp"
+        cleanup_tmp=
+        return 2
+    fi
+    rm -f -- "$tmp"
+    cleanup_tmp=
+    return 0
+}
+
+eula_file_accepted() {
+    local LC_ALL=C path=$1 line key val accepted=0
+    while IFS= read -r line || [[ -n $line ]]; do
+        line=${line%$'\r'}
+        line=${line#"${line%%[![:space:]]*}"}
+        line=${line%"${line##*[![:space:]]}"}
+        [[ -z $line || $line == \#* || $line != *=* ]] && continue
+        key=${line%%=*}
+        val=${line#*=}
+        key=${key%"${key##*[![:space:]]}"}
+        val=${val#"${val%%[![:space:]]*}"}
+        if [[ ${key,,} == eula ]]; then
+            if [[ ${val,,} == true ]]; then accepted=1; else accepted=0; fi
+        fi
+    done <"$path"
+    (( accepted ))
+}
+
+check_eula_readonly_path() {
+    local eula_path=$1
+    [[ ! -L $eula_path ]] || die "refusing symlink EULA file: $eula_path" 2
+    if [[ ! -e $eula_path ]]; then
+        die "EULA not accepted: missing $eula_path. Create it with eula=true (or pass --accept-eula) after agreeing to https://aka.ms/MinecraftEULA." 2
+    fi
+    [[ -f $eula_path && -r $eula_path ]] || die "unreadable EULA file: $eula_path" 2
+    if ! eula_file_accepted "$eula_path"; then
+        die "EULA not accepted: set eula=true in $eula_path (or pass --accept-eula) after agreeing to https://aka.ms/MinecraftEULA." 2
+    fi
+}
+
+check_or_create_eula() {
+    local eula_path rc=0
+    if [[ $work_dir == / ]]; then eula_path=/eula.txt; else eula_path="$work_dir/eula.txt"; fi
+    if (( accept_eula )); then
+        return 0
+    fi
+    if (( check_config )); then
+        check_eula_readonly_path "$eula_path"
+        return 0
+    fi
+    [[ ! -L $eula_path ]] || die "refusing symlink EULA file: $eula_path" 2
+    if [[ ! -e $eula_path ]]; then
+        local tmpl=$'# By changing the setting below to TRUE you are indicating your agreement to Mojang\'s Minecraft EULA (https://aka.ms/MinecraftEULA).\neula=false\n'
+        install_new_file "$eula_path" 0644 "$work_dir" "$tmpl" || rc=$?
+        if (( rc == 1 )); then die "failed to write $eula_path" 1; fi
+        if (( rc == 2 )); then
+            die "EULA not accepted: $eula_path already exists or could not be created. Set eula=true in it (or pass --accept-eula) after agreeing to https://aka.ms/MinecraftEULA." 2
+        fi
+        die "EULA not accepted: created $eula_path. Set eula=true in it (or pass --accept-eula) after agreeing to https://aka.ms/MinecraftEULA." 2
+    fi
+    [[ -f $eula_path && -r $eula_path ]] || die "unreadable EULA file: $eula_path" 2
+    if ! eula_file_accepted "$eula_path"; then
+        die "EULA not accepted: set eula=true in $eula_path (or pass --accept-eula) after agreeing to https://aka.ms/MinecraftEULA." 2
+    fi
+}
+
+preflight_backend_eula() {
+    local need_eula=1 has_accept=0 target_dir=. skip_next=0 raw dir_resolved eula_path
+    while (( $# > 0 )); do
+        raw=$1
+        shift
+        if (( skip_next )); then
+            skip_next=0
+            continue
+        fi
+        case $raw in
+            --) break ;;
+            -h|--help) need_eula=0; break ;;
+            --generate-config|--extract|--extract-eula) need_eula=0 ;;
+            --accept-eula) has_accept=1 ;;
+            --work-dir)
+                if (( $# > 0 )); then target_dir=$1; shift; else target_dir=; fi
+                ;;
+            --work-dir=*) target_dir=${raw#*=} ;;
+            --config|--vanilla-data|--out|--jar|--hot-standby|--bind|--port|--rcon-port|--rcon-password|\
+            --forwarding|--velocity-secret|--velocity-secret-file|--world-dir|--generator|--worldgen|\
+            --seed|--dimension|--view-distance|--simulation-distance|--difficulty|--gamemode|--pvp|\
+            --online-mode|--white-list|--spawn-protection|--paper-per-player-mob-spawns|\
+            --paper-shield-blocking-delay|--paper-allow-player-cramming-damage|--motd|--compression|\
+            --max-players|--threads|--max-ticks|--plugin|--plugin-dir|--native-plugin-dir|\
+            --native-plugin|--profiler-port|--replay-dir|--http-test-loopback)
+                skip_next=1
+                ;;
+        esac
+    done
+    (( need_eula && ! has_accept )) || return 0
+    [[ -n $target_dir ]] || die "EULA not accepted: invalid empty --work-dir" 2
+    resolve_caller_pwd
+    if [[ -d $target_dir ]]; then
+        dir_resolved=$(canon_dir "$target_dir") || dir_resolved=$(abs_path "$target_dir")
+    else
+        dir_resolved=$(abs_path "$target_dir")
+    fi
+    while [[ $dir_resolved != / && $dir_resolved == */ ]]; do dir_resolved=${dir_resolved%/}; done
+    if [[ $dir_resolved == / ]]; then eula_path=/eula.txt; else eula_path="$dir_resolved/eula.txt"; fi
+    check_eula_readonly_path "$eula_path"
+}
+
+preflight_proxy_eula() {
+    local need_eula=1 has_accept=0 cfg_path= skip_next=0 raw env_eula resolved proxy_dir eula_path
+    env_eula=${BEICHEN_ACCEPT_EULA-}
+    case ${env_eula,,} in
+        1|true|yes) has_accept=1 ;;
+    esac
+    while (( $# > 0 )); do
+        raw=$1
+        shift
+        if (( skip_next )); then
+            skip_next=0
+            continue
+        fi
+        case $raw in
+            --) break ;;
+            -h|--help) need_eula=0; break ;;
+            --generate-config|--generate-gate-config) need_eula=0 ;;
+            --accept-eula) has_accept=1 ;;
+            --config|-c)
+                if (( $# > 0 )); then cfg_path=$1; shift; else cfg_path=; fi
+                ;;
+            --config=*|-c=*) cfg_path=${raw#*=} ;;
+            --data-dir) skip_next=1 ;;
+        esac
+    done
+    (( need_eula && ! has_accept )) || return 0
+    resolve_caller_pwd
+    if [[ -n $cfg_path ]]; then
+        resolved=$(canon_file_path "$cfg_path") || resolved=$(abs_path "$cfg_path")
+        proxy_dir=${resolved%/*}
+        proxy_dir=${proxy_dir:-/}
+    else
+        proxy_dir=$caller_pwd
+    fi
+    if [[ $proxy_dir == / ]]; then eula_path=/eula.txt; else eula_path="$proxy_dir/eula.txt"; fi
+    check_eula_readonly_path "$eula_path"
+}
+
+validate_secret_file() {
+    local LC_ALL=C path=$1 mode sz trimmed_len
+    [[ ! -L $path && -f $path && -r $path ]] || die "forwarding secret must be a readable regular non-symlink file: $path" 2
+    read -r mode sz < <(stat -c '%a %s' -- "$path") || die "cannot stat forwarding secret: $path" 1
+    [[ $mode =~ ^[0-7]+$ && $sz =~ ^[0-9]+$ ]] || die "invalid metadata for forwarding secret: $path" 1
+    if (( sz < 16 || sz > 4096 )); then
+        die "forwarding secret size out of bounds (expected 16..4096 bytes): $path" 2
+    fi
+    trimmed_len=$(LC_ALL=C tr -d '\r\n' <"$path" | wc -c)
+    trimmed_len=${trimmed_len//[[:space:]]/}
+    if ! valid_uint "$trimmed_len" || (( 10#$trimmed_len < 16 )); then
+        die "forwarding secret is too short (minimum 16 bytes): $path" 2
+    fi
+    if grep -qiF '__SET_ON_DEPLOY__' -- "$path"; then
+        die "forwarding secret must not use placeholder value: $path" 2
+    fi
+    if (( (8#$mode & 077) != 0 )); then
+        die "forwarding secret must be owner-only (0600): $path has permissive mode $mode" 2
+    fi
+}
+
+ensure_secret_file() {
+    local path=$1 tmp dir_prefix=$work_dir
+    [[ ! -L $path ]] || die "refusing symlink forwarding secret: $path" 2
+    if [[ ! -e $path ]]; then
+        if (( check_config )); then
+            die "missing forwarding secret: $path (start standalone once or create a 0600 secret file)" 2
+        fi
+        command -v openssl >/dev/null 2>&1 || die "openssl is required to generate $path" 1
+        [[ $dir_prefix == / ]] && dir_prefix=
+        tmp=$(mktemp "$dir_prefix/.forwarding.secret.XXXXXX") || die "cannot create temp secret file in $work_dir" 1
+        cleanup_tmp=$tmp
+        if ! (umask 077 && chmod 600 -- "$tmp" && openssl rand -hex 32 | tr -d '\r\n' >"$tmp" && [[ -s $tmp ]]); then
+            die "failed to generate forwarding secret" 1
+        fi
+        if ln -- "$tmp" "$path" 2>/dev/null; then
+            rm -f -- "$tmp"
+            cleanup_tmp=
+            log "generated forwarding secret at $path (mode 0600)"
+        else
+            rm -f -- "$tmp"
+            cleanup_tmp=
+            [[ ! -L $path && -f $path ]] || die "failed to install forwarding secret at $path" 1
+        fi
+    fi
+    validate_secret_file "$path"
+}
+
+ensure_proxy_config() {
+    local path=$1 escaped_secret content rc=0
+    [[ ! -L $path ]] || die "refusing symlink proxy config: $path" 2
+    if [[ -e $path ]]; then
+        [[ -f $path && -r $path ]] || die "proxy config must be a readable regular file: $path" 2
+        return 0
+    fi
+    if (( proxy_config_explicit || check_config )); then
+        die "proxy config not found: $path" 2
+    fi
+    escaped_secret=$(toml_escape "$secret_file")
+    printf -v content '%s\n' \
+        "bind = \"${bind_ip}:${port}\"" \
+        'motd = "BeichenMC"' \
+        'show-max-players = 100' \
+        "online-mode = ${online_mode}" \
+        'force-key-authentication = false' \
+        'player-info-forwarding-mode = "modern"' \
+        "forwarding-secret-file = \"${escaped_secret}\"" \
+        '' \
+        '[servers]' \
+        "standalone = \"127.0.0.1:${backend_port}\"" \
+        'try = ["standalone"]' \
+        '' \
+        '[advanced]' \
+        'compression-threshold = 256' \
+        'login-ratelimit = 3000' \
+        'connection-timeout = 5000' \
+        'read-timeout = 30000' \
+        '' \
+        '[via]' \
+        'enabled = true' \
+        'min-protocol = 763' \
+        'max-protocol = 779' \
+        'default-backend-protocol = 779' \
+        '' \
+        '[via.backend-protocols]' \
+        'standalone = 779' \
+        '' \
+        '[auth]' \
+        'mode = "disabled"' \
+        '' \
+        '[bans]' \
+        'enabled = false' \
+        '' \
+        '[skins]' \
+        'enabled = false' \
+        '' \
+        '[luckperms]' \
+        'enabled = false' \
+        '' \
+        '[antibot]' \
+        'enabled = false' \
+        '' \
+        '[limbo]' \
+        'enabled = false' \
+        '' \
+        '[telemetry]' \
+        'tcp-info-enabled = false'
+    install_new_file "$path" 0600 "$work_dir" "$content" || rc=$?
+    if (( rc == 0 )); then
+        log "generated proxy config at $path"
+    elif (( rc == 2 )); then
+        [[ ! -L $path && -f $path && -r $path ]] || die "failed to install proxy config at $path" 1
+    else
+        die "failed to write proxy config at $path" 1
+    fi
+}
+
+check_direct_role_conflict() {
+    local role_flag=$1 arg skip_next=0
+    shift
+    for arg in "$@"; do
+        if (( skip_next )); then
+            skip_next=0
+            continue
+        fi
+        case $arg in
+            --) break ;;
+            --standalone|--backend|--proxy)
+                if [[ $arg != "$role_flag" ]]; then
+                    die "conflicting role flags: $role_flag and $arg (specify at most one of --standalone, --backend, --proxy)" 2
+                fi
+                die "duplicate role flag: $arg (specify at most one of --standalone, --backend, --proxy)" 2
+                ;;
+            --standalone=*|--backend=*|--proxy=*)
+                die "conflicting role option: ${arg%%=*} does not accept a value and cannot follow $role_flag" 2
+                ;;
+            --work-dir|--vanilla-data|--data-dir|--config|--proxy-config|--bind|--port|--backend-port|\
+            --online-mode|--forwarding|--velocity-secret|--velocity-secret-file|--world-dir|--generator|\
+            --worldgen|--seed|--dimension|--view-distance|--simulation-distance|--difficulty|--gamemode|\
+            --pvp|--white-list|--spawn-protection|--motd|--compression|--max-players|--threads|--max-ticks|\
+            --plugin|--plugin-dir|--native-plugin-dir|--native-plugin|--rcon-port|--rcon-password|\
+            --profiler-port|--replay-dir|--out|--jar|--control-fd|--takeover-fd)
+                skip_next=1
+                ;;
+        esac
+    done
+}
+
+# --- Role dispatch -----------------------------------------------------------
+role=
+role_explicit=0
+first_role_flag=
+while (( $# > 0 )); do
+    case $1 in
+        --standalone|--backend|--proxy)
+            new_role=${1#--}
+            if (( role_explicit )); then
+                if [[ $new_role != "$role" ]]; then
+                    die "conflicting role flags: $first_role_flag and $1 (specify at most one of --standalone, --backend, --proxy)" 2
+                fi
+                die "duplicate role flag: $1 (specify at most one of --standalone, --backend, --proxy)" 2
+            fi
+            role=$new_role
+            first_role_flag=$1
+            role_explicit=1
+            shift
+            ;;
+        --standalone=*|--backend=*|--proxy=*)
+            die "${1%%=*} does not accept a value" 2
+            ;;
+        -h|--help)
+            if (( ! role_explicit )); then
+                usage
+                exit 0
+            fi
+            break
+            ;;
+        -h=*|--help=*)
+            if (( ! role_explicit )); then
+                die "${1%%=*} does not accept a value" 2
+            fi
+            break
+            ;;
+        *)
+            break
+            ;;
+    esac
+done
+
+if [[ -z $role ]]; then
+    case ${BEICHEN_EDGE_GATE-1} in
+        ''|1|true|TRUE|yes|YES) role=standalone ;;
+        0|false|FALSE|no|NO) role=backend ;;
+        *) die "invalid BEICHEN_EDGE_GATE value (expected 1|true|yes or 0|false|no)" 2 ;;
+    esac
+fi
+
+if [[ $role == backend ]]; then
+    check_direct_role_conflict "--backend" "$@"
+    preflight_backend_eula "$@"
+    resolve_bin_dir
+    backend_bin=$(require_bin xbeichen)
+    exec "$backend_bin" "$@"
+elif [[ $role == proxy ]]; then
+    check_direct_role_conflict "--proxy" "$@"
+    preflight_proxy_eula "$@"
+    resolve_bin_dir
+    proxy_bin=$(require_bin xbeichen_proxy)
+    exec "$proxy_bin" "$@"
+fi
+
+# --- Standalone argument parsing --------------------------------------------
+work_dir=.
+vanilla_data=
+vanilla_data_explicit=0
+bind_ip=0.0.0.0
+port=25565
+backend_port=25566
+online_mode=true
+server_config=
+proxy_config=
+proxy_config_explicit=0
+accept_eula=0
+check_config=0
+backend_extra=()
+
+seen_work_dir=0; seen_bind=0; seen_port=0; seen_backend_port=0
+seen_online=0; seen_config=0; seen_proxy_config=0; seen_vanilla=0
+
+take_opt_val() {
+    local flag=$1 has_eq=$2 inline=$3
+    if (( has_eq )); then
+        opt_val=$inline
+        opt_shift=1
+    elif (( remaining >= 2 )); then
+        opt_val=$next_arg
+        opt_shift=2
+        [[ $opt_val != -* ]] || die "$flag requires a value (got $opt_val)"
+    else
+        die "$flag requires a value"
+    fi
+    [[ -n $opt_val ]] && ! has_ctrl "$opt_val" || die "invalid value for $flag"
+}
+
+while (( $# > 0 )); do
+    raw=$1
+    if [[ $raw == -- ]]; then
+        shift
+        break
+    fi
+    flag=$raw inline= has_eq=0
+    if [[ $raw == *=* ]]; then
+        flag=${raw%%=*}
+        inline=${raw#*=}
+        has_eq=1
+    fi
+    remaining=$#
+    next_arg=${2-}
+    case $flag in
+        -h|--help)
+            (( ! has_eq )) || die "$flag does not accept a value"
+            usage; exit 0 ;;
+        --accept-eula)
+            (( ! has_eq )) || die "$flag does not accept a value"
+            accept_eula=1; shift ;;
+        --check-config)
+            (( ! has_eq )) || die "$flag does not accept a value"
+            check_config=1; shift ;;
+        --work-dir)
+            (( ! seen_work_dir )) || die "duplicate $flag"
+            take_opt_val "$flag" "$has_eq" "$inline"
+            work_dir=$opt_val; seen_work_dir=1; shift "$opt_shift" ;;
+        --vanilla-data)
+            (( ! seen_vanilla )) || die "duplicate $flag"
+            take_opt_val "$flag" "$has_eq" "$inline"
+            vanilla_data=$opt_val; vanilla_data_explicit=1; seen_vanilla=1; shift "$opt_shift" ;;
+        --bind)
+            (( ! seen_bind )) || die "duplicate $flag"
+            take_opt_val "$flag" "$has_eq" "$inline"
+            bind_ip=$opt_val; seen_bind=1; shift "$opt_shift" ;;
+        --port)
+            (( ! seen_port )) || die "duplicate $flag"
+            take_opt_val "$flag" "$has_eq" "$inline"
+            port=$opt_val; seen_port=1; shift "$opt_shift" ;;
+        --backend-port)
+            (( ! seen_backend_port )) || die "duplicate $flag"
+            take_opt_val "$flag" "$has_eq" "$inline"
+            backend_port=$opt_val; seen_backend_port=1; shift "$opt_shift" ;;
+        --online-mode)
+            (( ! seen_online )) || die "duplicate $flag"
+            take_opt_val "$flag" "$has_eq" "$inline"
+            online_mode=${opt_val,,}; seen_online=1; shift "$opt_shift" ;;
+        --config)
+            (( ! seen_config )) || die "duplicate $flag"
+            take_opt_val "$flag" "$has_eq" "$inline"
+            server_config=$opt_val; seen_config=1; shift "$opt_shift" ;;
+        --proxy-config)
+            (( ! seen_proxy_config )) || die "duplicate $flag"
+            take_opt_val "$flag" "$has_eq" "$inline"
+            proxy_config=$opt_val; proxy_config_explicit=1; seen_proxy_config=1; shift "$opt_shift" ;;
+        --standalone|--backend|--proxy)
+            (( ! has_eq )) || die "$flag does not accept a value"
+            if (( role_explicit )); then
+                if [[ $flag != "--$role" ]]; then
+                    die "conflicting role flags: $first_role_flag and $flag (specify at most one of --standalone, --backend, --proxy)" 2
+                fi
+                die "duplicate role flag: $flag (specify at most one of --standalone, --backend, --proxy)" 2
+            fi
+            die "role flag $flag must be placed first (cannot combine with standalone options)" 2 ;;
+        --backend-bind|--forwarding|--velocity-secret|--velocity-secret-file|\
+        --generate-config|--generate-gate-config|--extract|--extract-eula|\
+        --supervise|--supervised|--no-supervise|--worker|--control-fd|--takeover-fd|--hot-standby|\
+        --out|--jar|--http-test-loopback)
+            die "option $flag is not permitted in standalone mode" 2 ;;
+        *)
+            if has_ctrl "$flag"; then die "unknown standalone option contains control characters"; fi
+            if (( has_eq )); then die "unknown standalone option: $flag=<redacted>"; else die "unknown standalone option: $flag"; fi ;;
+    esac
+done
+
+# Validate safe backend passthrough flags after `--`.
+while (( $# > 0 )); do
+    raw=$1
+    flag=$raw inline= has_eq=0
+    if [[ $raw == *=* ]]; then
+        flag=${raw%%=*}
+        inline=${raw#*=}
+        has_eq=1
+    fi
+    case $flag in
+        --world-dir|--generator|--worldgen|--seed|--dimension|--view-distance|--simulation-distance|\
+        --difficulty|--gamemode|--pvp|--white-list|--spawn-protection|\
+        --paper-per-player-mob-spawns|--paper-shield-blocking-delay|--paper-allow-player-cramming-damage|\
+        --motd|--compression|--max-players|--threads|--max-ticks|--plugin|--plugin-dir|\
+        --native-plugin-dir|--native-plugin|--rcon-port|--profiler-port|--replay-dir)
+            if (( has_eq )); then
+                val=$inline; shift
+            elif (( $# >= 2 )); then
+                val=$2; shift 2
+            else
+                die "backend arg $flag requires a value"
+            fi
+            if has_ctrl "$val" || { [[ -z $val && $flag != --motd ]]; }; then
+                die "invalid value for backend arg $flag"
+            fi
+            if (( ! has_eq )) && [[ $val == --* || $val == -nogui ]]; then
+                die "backend arg $flag cannot consume flag $val as its value (use ${flag}=${val} if literal)"
+            fi
+            if (( has_eq )); then backend_extra+=("${flag}=${val}"); else backend_extra+=("$flag" "$val"); fi ;;
+        --tui|--enable-demo-static|--native-plugins|--profiler|nogui|--nogui|-nogui)
+            (( ! has_eq )) || die "backend flag $flag does not accept a value"
+            backend_extra+=("$flag"); shift ;;
+        --rcon-password)
+            die "pass RCON password via --config server.toml, not command-line arguments" ;;
+        --bind|--port|--backend-bind|--backend-port|--forwarding|--velocity-secret|--velocity-secret-file|\
+        --online-mode|--work-dir|--config|--proxy-config|--vanilla-data|--accept-eula|\
+        --standalone|--backend|--proxy|--supervise|--supervised|--no-supervise|--worker|\
+        --control-fd|--takeover-fd|--hot-standby|--generate-config|--generate-gate-config|\
+        --extract|--extract-eula|--out|--jar|--http-test-loopback|-h|--help)
+            die "backend arg $flag is not permitted in standalone passthrough" ;;
+        *)
+            if has_ctrl "$flag"; then die "disallowed backend arg contains control characters"; fi
+            if (( has_eq )); then die "disallowed backend arg: $flag=<redacted>"; else die "disallowed backend arg: $flag"; fi ;;
+    esac
+done
+
+valid_ipv4 "$bind_ip" || die "invalid --bind IPv4 address: $bind_ip"
+valid_port "$port" || die "invalid --port (expected 1..65535): $port"
+valid_port "$backend_port" || die "invalid --backend-port (expected 1..65535): $backend_port"
+(( 10#$port != 10#$backend_port )) || die "--port and --backend-port must differ (self-loop)"
+if [[ $online_mode != true && $online_mode != false ]]; then
+    die "invalid --online-mode (expected true or false)"
+fi
+if [[ $online_mode == false && $bind_ip != 127.0.0.1 ]]; then
+    die "--online-mode false is only allowed with --bind 127.0.0.1"
+fi
+
+# Standalone never auto-restarts a lost child; reject attempts to enable respawn.
+case ${BEICHEN_GATE_BACKEND_RESPAWN-0} in
+    0|false|FALSE|no|NO) ;;
+    *) die "auto-restart is disabled by supervision policy (BEICHEN_GATE_BACKEND_RESPAWN must be 0)" 2 ;;
+esac
+
+resolve_caller_pwd
+trap cleanup_exit EXIT
+
+# Resolve work-dir and optional paths against caller cwd (never mutating disk on --check-config).
+while [[ $work_dir != / && $work_dir == */ ]]; do work_dir=${work_dir%/}; done
+if (( check_config )); then
+    [[ -d $work_dir ]] || die "work-dir not found: $work_dir" 2
+else
+    mkdir -p -- "$work_dir" || die "cannot create work-dir: $work_dir" 1
+fi
+work_dir=$(canon_dir "$work_dir") || die "cannot resolve work-dir: $work_dir" 1
+
+if (( vanilla_data_explicit )); then
+    [[ -d $vanilla_data ]] || die "vanilla-data directory not found: $vanilla_data" 2
+    vanilla_data=$(canon_dir "$vanilla_data") || die "cannot resolve vanilla-data: $vanilla_data" 1
+else
+    if [[ $work_dir == / ]]; then vanilla_data=/vanilla-data; else vanilla_data="$work_dir/vanilla-data"; fi
+fi
+
+if [[ -n $server_config ]]; then
+    [[ $server_config != */ ]] || die "--config must name a file: $server_config" 2
+    server_config=$(canon_file_path "$server_config") || die "cannot resolve --config: $server_config" 1
+    [[ ! -L $server_config && -f $server_config && -r $server_config ]] || die "--config must be a readable regular non-symlink file: $server_config" 2
+fi
+
+if [[ $work_dir == / ]]; then secret_file=/forwarding.secret; else secret_file="$work_dir/forwarding.secret"; fi
+if (( proxy_config_explicit )); then
+    [[ $proxy_config != */ ]] || die "--proxy-config must name a file: $proxy_config" 2
+    proxy_config=$(canon_file_path "$proxy_config") || die "cannot resolve --proxy-config: $proxy_config" 1
+else
+    if [[ $work_dir == / ]]; then proxy_config=/proxy.toml; else proxy_config="$work_dir/proxy.toml"; fi
+fi
+
+has_ctrl "$secret_file" && die "secret file path contains control characters" 2
+has_ctrl "$proxy_config" && die "proxy config path contains control characters" 2
+
+# Validate EULA (read-only on --check-config) and read-only config preconditions before checking binaries.
+check_or_create_eula
+# The proxy resolves its own acceptance beside its configuration. Reject a
+# separate unaccepted root before starting either child or writing a secret.
+proxy_dir=${proxy_config%/*}
+proxy_dir=${proxy_dir:-/}
+if (( ! accept_eula )) && [[ $proxy_dir != "$work_dir" ]]; then
+    proxy_terms=${proxy_dir%/}/eula.txt
+    check_eula_readonly_path "$proxy_terms"
+fi
+if (( check_config )); then
+    ensure_secret_file "$secret_file"
+    ensure_proxy_config "$proxy_config"
+fi
+
+resolve_bin_dir
+backend_bin=$(require_bin xbeichen)
+proxy_bin=$(require_bin xbeichen_proxy)
+
+if (( ! check_config )); then
+    ensure_secret_file "$secret_file"
+    ensure_proxy_config "$proxy_config"
+fi
+
+run_proxy_check() {
+    BEICHEN_STANDALONE_BIND="${bind_ip}:${port}" \
+    BEICHEN_STANDALONE_BACKEND="127.0.0.1:${backend_port}" \
+    BEICHEN_STANDALONE_SECRET_FILE="$secret_file" \
+    BEICHEN_STANDALONE_ONLINE="$online_mode" \
+        "$proxy_bin" --config "$proxy_config" --data-dir "$vanilla_data" --check-config
+}
+
+if (( check_config )); then
+    run_proxy_check || die "proxy configuration check failed for $proxy_config" 1
+    exit 0
+fi
+run_proxy_check >/dev/null || die "proxy configuration check failed for $proxy_config" 1
+
+# Build child commands. The authorized work-dir eula.txt covers the default
+# proxy config dir; only an explicit operator --accept-eula is forwarded.
+backend_cmd=("$backend_bin"
+    --work-dir "$work_dir"
+    --bind 127.0.0.1
+    --port "$backend_port"
+    --forwarding modern
+    --velocity-secret-file "$secret_file"
+    --online-mode false)
+if [[ -n $server_config ]]; then backend_cmd+=(--config "$server_config"); fi
+if (( vanilla_data_explicit )) || [[ -e $vanilla_data ]]; then backend_cmd+=(--vanilla-data "$vanilla_data"); fi
+if (( accept_eula )); then backend_cmd+=(--accept-eula); fi
+if (( ${#backend_extra[@]} )); then backend_cmd+=("${backend_extra[@]}"); fi
+
+proxy_cmd=("$proxy_bin" --config "$proxy_config" --data-dir "$vanilla_data")
+if (( accept_eula )); then
+    proxy_cmd+=(--accept-eula)
+fi
+
+# --- Child supervision -------------------------------------------------------
+supervising=1
+# Only the stdin duplication persists, not the closed-stdin diagnostic redirect.
+if { exec 3<&0; } 2>/dev/null; then have_fd3=1; fi
+
+start_backend() {
+    if (( have_fd3 )); then
+        "${backend_cmd[@]}" <&3 3<&- &
+    else
+        "${backend_cmd[@]}" </dev/null 3<&- &
+    fi
+    backend_pid=$!
+    if (( shutting_down )); then kill -TERM "$backend_pid" 2>/dev/null || true; fi
+    log "backend started pid=$backend_pid addr=127.0.0.1:${backend_port}"
+}
+
+start_proxy() {
+    BEICHEN_STANDALONE_BIND="${bind_ip}:${port}" \
+    BEICHEN_STANDALONE_BACKEND="127.0.0.1:${backend_port}" \
+    BEICHEN_STANDALONE_SECRET_FILE="$secret_file" \
+    BEICHEN_STANDALONE_ONLINE="$online_mode" \
+        "${proxy_cmd[@]}" </dev/null 3<&- &
+    proxy_pid=$!
+    if (( shutting_down )); then kill -TERM "$proxy_pid" 2>/dev/null || true; fi
+    log "proxy started pid=$proxy_pid bind=${bind_ip}:${port} config=$proxy_config"
+}
+
+# Wait until this launcher's backend process owns the loopback listener.
+# An unrelated local process bound to backend_port must never satisfy readiness.
+wait_backend_ready() {
+    local waited=0 max_ticks
+    max_ticks=$(( backend_ready_timeout * 10 ))
+    backend_exit_status=0
+    while (( ! shutting_down )); do
+        if ! pid_live "$backend_pid"; then
+            wait_pid "$backend_pid"
+            backend_exit_status=$wait_rc
+            backend_pid=
+            return 1
+        fi
+        if pid_owns_listening_port "$backend_pid" "$backend_port"; then
+            log "backend ready pid=$backend_pid addr=127.0.0.1:${backend_port}"
+            return 0
+        fi
+        if (( waited >= max_ticks )); then
+            backend_exit_status=1
+            log "backend did not listen on 127.0.0.1:${backend_port} within ${backend_ready_timeout}s"
+            return 1
+        fi
+        sleep 0.1 2>/dev/null || true
+        waited=$((waited + 1))
+    done
+    return 2
+}
+
+on_term() {
+    if (( shutting_down )); then
+        log "second termination signal; force-killing children"
+        if [[ -n $proxy_pid ]]; then kill -KILL "$proxy_pid" 2>/dev/null || true; fi
+        if [[ -n $backend_pid ]]; then kill -KILL "$backend_pid" 2>/dev/null || true; fi
+        return 0
+    fi
+    shutting_down=1
+    log "termination signal; stopping proxy and backend"
+    if [[ -n $proxy_pid ]]; then kill -TERM "$proxy_pid" 2>/dev/null || true; fi
+    if [[ -n $backend_pid ]]; then kill -TERM "$backend_pid" 2>/dev/null || true; fi
+    return 0
+}
+
+on_hup() {
+    if (( ! shutting_down )) && [[ -n $proxy_pid ]]; then
+        log "SIGHUP; forwarding reload to proxy pid=$proxy_pid"
+        kill -HUP "$proxy_pid" 2>/dev/null || true
+    fi
+    return 0
+}
+
+on_usr2() {
+    if (( ! shutting_down )) && [[ -n $backend_pid ]]; then
+        log "SIGUSR2; forwarding restart to backend pid=$backend_pid"
+        kill -USR2 "$backend_pid" 2>/dev/null || true
+    fi
+    return 0
+}
+
+trap on_term TERM INT
+trap on_hup HUP
+trap on_usr2 USR2
+
+if (( ! shutting_down )); then
+    start_backend
+    ready_rc=0
+    wait_backend_ready || ready_rc=$?
+    if (( ready_rc != 0 && ! shutting_down )); then
+        exit_code=$backend_exit_status
+        if (( exit_code == 0 )); then exit_code=1; fi
+        log "backend failed before becoming healthy (status=$exit_code); not starting proxy and not restarting"
+        if [[ -n $backend_pid ]]; then stop_pid "$backend_pid"; backend_pid=; fi
+    elif (( ready_rc == 0 && ! shutting_down )); then
+        start_proxy
+    fi
+fi
+
+while :; do
+    if (( shutting_down )); then
+        if [[ -n $proxy_pid ]]; then stop_pid "$proxy_pid"; proxy_pid=; fi
+        if [[ -n $backend_pid ]]; then stop_pid "$backend_pid"; backend_pid=; fi
+        exit_code=0
+        break
+    fi
+    if [[ -n $proxy_pid ]] && ! pid_live "$proxy_pid"; then
+        wait_pid "$proxy_pid"
+        proxy_pid=
+        if (( shutting_down )); then continue; fi
+        exit_code=$wait_rc
+        if (( exit_code == 0 )); then exit_code=1; fi
+        log "proxy exited unexpectedly status=$wait_rc; stopping backend"
+        if [[ -n $backend_pid ]]; then stop_pid "$backend_pid"; backend_pid=; fi
+        if (( shutting_down )); then exit_code=0; fi
+        break
+    fi
+    if [[ -n $backend_pid ]] && ! pid_live "$backend_pid"; then
+        wait_pid "$backend_pid"
+        backend_pid=
+        if (( shutting_down )); then continue; fi
+        exit_code=$wait_rc
+        if (( exit_code == 0 )); then exit_code=1; fi
+        log "backend exited unexpectedly status=$wait_rc; stopping proxy"
+        if [[ -n $proxy_pid ]]; then stop_pid "$proxy_pid"; proxy_pid=; fi
+        if (( shutting_down )); then exit_code=0; fi
+        break
+    fi
+    pids=()
+    if [[ -n $proxy_pid ]]; then pids+=("$proxy_pid"); fi
+    if [[ -n $backend_pid ]]; then pids+=("$backend_pid"); fi
+    (( ${#pids[@]} > 0 )) || break
+    wait_rc=0
+    wait -n -p exited_pid "${pids[@]}" || wait_rc=$?
+    # Bash unsets the -p variable on interruption. Recheck both children:
+    # a signal or a child exiting before wait registered it can race this call.
+    if [[ -z ${exited_pid-} ]]; then
+        if (( shutting_down || wait_rc > 128 )); then continue; fi
+        if (( wait_rc == 127 )); then
+            for pid in "${pids[@]}"; do
+                pid_live "$pid" || continue 2
+            done
+        fi
+        die "wait failed without identifying a child (status=$wait_rc)" 1
+    fi
+    if [[ $exited_pid == "$proxy_pid" ]]; then
+        proxy_pid=
+        if (( shutting_down )); then
+            if [[ -n $backend_pid ]]; then stop_pid "$backend_pid"; backend_pid=; fi
+            exit_code=0
+            break
+        fi
+        exit_code=$wait_rc
+        if (( exit_code == 0 )); then exit_code=1; fi
+        log "proxy exited unexpectedly status=$wait_rc; stopping backend"
+        if [[ -n $backend_pid ]]; then stop_pid "$backend_pid"; backend_pid=; fi
+        if (( shutting_down )); then exit_code=0; fi
+        break
+    else
+        backend_pid=
+        if (( shutting_down )); then continue; fi
+        exit_code=$wait_rc
+        if (( exit_code == 0 )); then exit_code=1; fi
+        log "backend exited unexpectedly status=$wait_rc; stopping proxy"
+        if [[ -n $proxy_pid ]]; then stop_pid "$proxy_pid"; proxy_pid=; fi
+        if (( shutting_down )); then exit_code=0; fi
+        break
+    fi
+done
+
+if (( have_fd3 )); then exec 3<&-; fi
+if (( shutting_down )); then exit_code=0; fi
+log "exiting status=$exit_code"
+exit "$exit_code"

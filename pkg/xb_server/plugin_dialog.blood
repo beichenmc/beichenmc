@@ -1,0 +1,1040 @@
+/// MC 26.4 (protocol 779) dialog JSON encoder, per-actor owner-sensitive session
+/// tracking, and safe `custom_click_action` routing to hot-reload plugins.
+///
+/// Guarantees:
+/// - `send_hot_dialog` emits genuine `PLAY_CB_SHOW_DIALOG` registry ref or inline
+///   NBT packets (never raw JSON chat substitutes).
+/// - `handle_hot_dialog_click` enforces active session, button membership, loaded
+///   owner liveness, strict payload validation, and targeted `HOT_EVENT_DIALOG_RESPONSE`
+///   delivery via `HotPluginManager.dispatch_targeted_event`; it never executes native,
+///   built-in, RCON, or console commands from click data.
+namespace xb_server
+
+priv enum ParsedHotDialog {
+    RegistryRef(str)
+    Inline {
+        tag: xb_nbt.NbtTag,
+        actions: Map<str, HotDialogActionBinding>,
+        input_keys: Set<str>,
+        after_action: u8,
+    }
+}
+
+priv fn dialog_parse_plain_message(obj: view std.json.Value, depth: u32) -> Result<xb_nbt.NbtCompound, str> {
+    if !obj.is_object() {
+        return .Err("plain_message must be an object")
+    }
+    let contents = dialog_req_text_field(obj, "contents", depth + 1u32)?
+    let width = dialog_opt_i32_range(obj, "width", 200, 1, 1024)?
+    let c = xb_nbt.NbtCompound.new()
+    c.insert("contents", move contents)
+    if width != 200 {
+        c.put_int("width", width)
+    }
+    .Ok(move c)
+}
+
+priv fn dialog_parse_body_entry(v: view std.json.Value, depth: u32) -> Result<xb_nbt.NbtCompound, str> {
+    if !v.is_object() {
+        return .Err("dialog body entry must be an object")
+    }
+    let raw_type = dialog_req_str(v, "type", false, false)?
+    let ty = dialog_norm_id(raw_type)?
+    if ty == "minecraft:plain_message" {
+        let c = dialog_parse_plain_message(v, depth)?
+        c.put_str("type", "minecraft:plain_message")
+        return .Ok(move c)
+    }
+    if ty == "minecraft:item" {
+        let .Some(item_v) = v.get_view("item") else {
+            return .Err("item body missing 'item'")
+        }
+        let item = dialog_parse_item_template(item_v, depth + 1u32)?
+        let show_decorations = dialog_opt_bool(v, "show_decorations", true)?
+        let show_tooltip = dialog_opt_bool(v, "show_tooltip", true)?
+        let width = dialog_opt_i32_range(v, "width", 16, 1, 256)?
+        let height = dialog_opt_i32_range(v, "height", 16, 1, 256)?
+        let c = xb_nbt.NbtCompound.new()
+        c.put_compound("item", move item)
+        if v.get_view("description") is .Some(dv) {
+            let desc = dialog_parse_plain_message(dv, depth + 1u32)?
+            c.put_compound("description", move desc)
+        }
+        if !show_decorations {
+            c.put_bool("show_decorations", false)
+        }
+        if !show_tooltip {
+            c.put_bool("show_tooltip", false)
+        }
+        if width != 16 {
+            c.put_int("width", width)
+        }
+        if height != 16 {
+            c.put_int("height", height)
+        }
+        c.put_str("type", "minecraft:item")
+        return .Ok(move c)
+    }
+    .Err("unsupported dialog body type '$ty'")
+}
+
+priv fn dialog_parse_body_field(obj: view std.json.Value, depth: u32) -> Result<Option<xb_nbt.NbtTag>, str> {
+    let .Some(bv) = obj.get_view("body") else {
+        return .Ok(.None)
+    }
+    if bv.is_object() {
+        let one = dialog_parse_body_entry(bv, depth + 1u32)?
+        return .Ok(.Some(.Compound(move one)))
+    }
+    match bv {
+        .List { items } => {
+            if items.len() == 0u64 {
+                return .Ok(.None)
+            }
+            if items.len() > DIALOG_MAX_LIST_LEN {
+                return .Err("dialog body list exceeds max length")
+            }
+            if items.len() == 1u64 {
+                let one = dialog_parse_body_entry(items[0u64], depth + 1u32)?
+                return .Ok(.Some(.Compound(move one)))
+            }
+            let out = xb_nbt.NbtList.with_capacity(items.len())
+            for i in 0..items.len() {
+                let entry = dialog_parse_body_entry(items[i], depth + 1u32)?
+                out.push(.Compound(move entry))
+            }
+            .Ok(.Some(.List(move out)))
+        },
+        _ => .Err("dialog body must be object or array"),
+    }
+}
+
+priv fn dialog_parse_single_option_entry(v: view std.json.Value, depth: u32) -> Result<xb_nbt.NbtCompound, str> {
+    if v.as_str() is .Some(raw_id) {
+        if raw_id.is_empty() || dialog_str_has_ctrl(raw_id, false) {
+            return .Err("invalid single_option entry id")
+        }
+        let ec = xb_nbt.NbtCompound.new()
+        ec.put_str("id", xb_api.own_str(raw_id))
+        return .Ok(move ec)
+    }
+    if !v.is_object() {
+        return .Err("single_option entry must be string or object")
+    }
+    let id = dialog_req_str(v, "id", false, false)?
+    let initial = dialog_opt_bool(v, "initial", false)?
+    let ec = xb_nbt.NbtCompound.new()
+    ec.put_str("id", move id)
+    if dialog_opt_text_field(v, "display", depth + 1u32)? is .Some(disp) {
+        ec.insert("display", move disp)
+    }
+    if initial {
+        ec.put_bool("initial", true)
+    }
+    .Ok(move ec)
+}
+
+priv fn dialog_parse_input_entry(
+    v: view std.json.Value,
+    depth: u32,
+    mut input_keys: Set<str>,
+) -> Result<xb_nbt.NbtCompound, str> {
+    if !v.is_object() {
+        return .Err("dialog input must be an object")
+    }
+    let key = dialog_req_str(v, "key", false, false)?
+    if input_keys.contains(key) {
+        return .Err("duplicate dialog input key '$key'")
+    }
+    let raw_type = dialog_req_str(v, "type", false, false)?
+    let ty = dialog_norm_id(raw_type)?
+    let c = xb_nbt.NbtCompound.new()
+    c.put_str("key", key.clone())
+
+    if ty == "minecraft:boolean" {
+        let label = dialog_req_text_field(v, "label", depth + 1u32)?
+        let initial = dialog_opt_bool(v, "initial", false)?
+        let on_true = dialog_opt_str_default(v, "on_true", "true", false)?
+        let on_false = dialog_opt_str_default(v, "on_false", "false", false)?
+        c.insert("label", move label)
+        if initial {
+            c.put_bool("initial", true)
+        }
+        if on_true != "true" {
+            c.put_str("on_true", move on_true)
+        }
+        if on_false != "false" {
+            c.put_str("on_false", move on_false)
+        }
+        c.put_str("type", "minecraft:boolean")
+    } else if ty == "minecraft:text" {
+        let width = dialog_opt_i32_range(v, "width", 200, 1, 1024)?
+        let label = dialog_req_text_field(v, "label", depth + 1u32)?
+        let label_visible = dialog_opt_bool(v, "label_visible", true)?
+        let initial = dialog_opt_str_default(v, "initial", "", true)?
+        let max_length = dialog_opt_i32_range(v, "max_length", 32, 1, 65535)?
+        if width != 200 {
+            c.put_int("width", width)
+        }
+        c.insert("label", move label)
+        if !label_visible {
+            c.put_bool("label_visible", false)
+        }
+        if !initial.is_empty() {
+            c.put_str("initial", move initial)
+        }
+        if max_length != 32 {
+            c.put_int("max_length", max_length)
+        }
+        if v.get_view("multiline") is .Some(mv) {
+            if !mv.is_object() {
+                return .Err("text input multiline must be an object")
+            }
+            let mc = xb_nbt.NbtCompound.new()
+            if mv.get_view("max_lines") is .Some(_) {
+                let max_lines = dialog_req_i32_range(mv, "max_lines", 1, 1024)?
+                mc.put_int("max_lines", max_lines)
+            }
+            if mv.get_view("height") is .Some(_) {
+                let height = dialog_req_i32_range(mv, "height", 1, 512)?
+                mc.put_int("height", height)
+            }
+            c.put_compound("multiline", move mc)
+        }
+        c.put_str("type", "minecraft:text")
+    } else if ty == "minecraft:single_option" {
+        let width = dialog_opt_i32_range(v, "width", 200, 1, 1024)?
+        let label = dialog_req_text_field(v, "label", depth + 1u32)?
+        let label_visible = dialog_opt_bool(v, "label_visible", true)?
+        let .Some(ov) = v.get_view("options") else {
+            return .Err("single_option input missing 'options'")
+        }
+        let opts = xb_nbt.NbtList.new()
+        match ov {
+            .List { items } => {
+                if items.len() == 0u64 || items.len() > DIALOG_MAX_LIST_LEN {
+                    return .Err("single_option options length out of range")
+                }
+                for i in 0..items.len() {
+                    let ec = dialog_parse_single_option_entry(items[i], depth + 1u32)?
+                    opts.push(.Compound(move ec))
+                }
+            },
+            _ => return .Err("single_option options must be an array"),
+        }
+        if width != 200 {
+            c.put_int("width", width)
+        }
+        c.put_list("options", move opts)
+        c.insert("label", move label)
+        if !label_visible {
+            c.put_bool("label_visible", false)
+        }
+        c.put_str("type", "minecraft:single_option")
+    } else if ty == "minecraft:number_range" {
+        let width = dialog_opt_i32_range(v, "width", 200, 1, 1024)?
+        let label = dialog_req_text_field(v, "label", depth + 1u32)?
+        let label_format = dialog_opt_str_default(v, "label_format", "options.generic_value", false)?
+        let start = dialog_req_f32(v, "start")?
+        let end = dialog_req_f32(v, "end")?
+        let initial_opt = dialog_opt_f32(v, "initial")?
+        let step_opt = dialog_opt_f32(v, "step")?
+        if step_opt is .Some(st) {
+            if st <= 0.0f32 {
+                return .Err("number_range step must be positive")
+            }
+        }
+        if width != 200 {
+            c.put_int("width", width)
+        }
+        c.insert("label", move label)
+        if label_format != "options.generic_value" {
+            c.put_str("label_format", move label_format)
+        }
+        c.put_float("start", start)
+        c.put_float("end", end)
+        if initial_opt is .Some(init_val) {
+            c.put_float("initial", init_val)
+        }
+        if step_opt is .Some(st) {
+            c.put_float("step", st)
+        }
+        c.put_str("type", "minecraft:number_range")
+    } else {
+        return .Err("unsupported dialog input type '$ty'")
+    }
+    let _ = input_keys.insert(move key)
+    .Ok(move c)
+}
+
+priv fn dialog_record_action_binding(
+    mut actions: Map<str, HotDialogActionBinding>,
+    owner: str,
+    action_id: str,
+    is_dynamic: bool,
+    static_payload: str,
+    allowed_keys: Set<str>,
+    allow_overwrite: bool,
+) {
+    if !allow_overwrite && actions.contains(action_id) {
+        return
+    }
+    actions.insert(
+        xb_api.own_str(action_id),
+        HotDialogActionBinding {
+            action_id: xb_api.own_str(action_id),
+            owner: xb_api.own_str(owner),
+            is_dynamic,
+            static_payload: xb_api.own_str(static_payload),
+            allowed_keys: dialog_clone_str_set(allowed_keys),
+        },
+    )
+}
+
+priv fn dialog_parse_action(
+    v: view std.json.Value,
+    owner: str,
+    depth: u32,
+    mut actions: Map<str, HotDialogActionBinding>,
+    mut input_keys: Set<str>,
+) -> Result<xb_nbt.NbtCompound, str> {
+    if depth > DIALOG_MAX_DEPTH {
+        return .Err("dialog action nesting limit exceeded")
+    }
+    if !v.is_object() {
+        return .Err("dialog action must be an object")
+    }
+    let raw_type = dialog_req_str(v, "type", false, false)?
+    let ty = dialog_norm_id(raw_type)?
+    let c = xb_nbt.NbtCompound.new()
+    if ty == "minecraft:open_url" {
+        let url = dialog_req_str(v, "url", false, false)?
+        if !dialog_is_safe_url(url) {
+            return .Err("unsafe open_url target")
+        }
+        c.put_str("url", move url)
+        c.put_str("type", "minecraft:open_url")
+    } else if ty == "minecraft:run_command" {
+        let cmd = dialog_req_str(v, "command", false, false)?
+        c.put_str("command", move cmd)
+        c.put_str("type", "minecraft:run_command")
+    } else if ty == "minecraft:suggest_command" {
+        let cmd = dialog_req_str(v, "command", false, false)?
+        c.put_str("command", move cmd)
+        c.put_str("type", "minecraft:suggest_command")
+    } else if ty == "minecraft:change_page" {
+        let page = dialog_req_i32_range(v, "page", 1, 2147483647)?
+        c.put_int("page", page)
+        c.put_str("type", "minecraft:change_page")
+    } else if ty == "minecraft:copy_to_clipboard" {
+        let val = dialog_req_str(v, "value", true, true)?
+        c.put_str("value", move val)
+        c.put_str("type", "minecraft:copy_to_clipboard")
+    } else if ty == "minecraft:show_dialog" {
+        let .Some(dv) = v.get_view("dialog") else {
+            return .Err("show_dialog action missing 'dialog'")
+        }
+        if dv.as_str() is .Some(raw_id) {
+            let nid = dialog_norm_id(raw_id)?
+            c.put_str("dialog", move nid)
+        } else if dv.is_object() {
+            let nested_actions: Map<str, HotDialogActionBinding> = Map.new()
+            let nested_keys: Set<str> = Set.new()
+            let (nested_tag, _) = dialog_parse_inline_obj(
+                dv,
+                owner,
+                depth + 1u32,
+                mut nested_actions,
+                mut nested_keys,
+            )?
+            let akeys = nested_actions.keys_view()
+            for ai in 0..akeys.len() {
+                if nested_actions.get_view(akeys[ai]) is .Some(b) {
+                    dialog_record_action_binding(
+                        mut actions,
+                        b.owner,
+                        b.action_id,
+                        b.is_dynamic,
+                        b.static_payload,
+                        b.allowed_keys,
+                        false,
+                    )
+                }
+            }
+            dialog_merge_str_set(mut input_keys, nested_keys)
+            c.insert("dialog", move nested_tag)
+        } else {
+            return .Err("show_dialog 'dialog' must be id string or object")
+        }
+        c.put_str("type", "minecraft:show_dialog")
+    } else if ty == "minecraft:custom" {
+        let raw_id = dialog_req_str(v, "id", false, false)?
+        let nid = dialog_norm_id(raw_id)?
+        c.put_str("id", nid.clone())
+        let static_snbt = ""
+        if v.get_view("payload") is .Some(pv) {
+            let ptag = dialog_json_to_nbt(pv, depth + 1u32)?
+            static_snbt = xb_nbt.to_snbt_sorted(xb_nbt.clone_tag(ptag))
+            c.insert("payload", move ptag)
+        }
+        c.put_str("type", "minecraft:custom")
+        dialog_record_action_binding(mut actions, owner, nid, false, static_snbt, Set.new(), true)
+    } else if ty == "minecraft:dynamic/run_command" {
+        let tmpl = dialog_req_str(v, "template", false, false)?
+        c.put_str("template", move tmpl)
+        c.put_str("type", "minecraft:dynamic/run_command")
+    } else if ty == "minecraft:dynamic/custom" {
+        let raw_id = dialog_req_str(v, "id", false, false)?
+        let nid = dialog_norm_id(raw_id)?
+        c.put_str("id", nid.clone())
+        let allowed_keys: Set<str> = Set.new()
+        if v.get_view("additions") is .Some(av) {
+            let ac = dialog_json_to_compound(av, depth + 1u32)?
+            let ak = ac.keys_view()
+            for i in 0..ak.len() {
+                let _ = allowed_keys.insert(xb_api.own_str(ak[i]))
+            }
+            c.put_compound("additions", move ac)
+        }
+        c.put_str("type", "minecraft:dynamic/custom")
+        dialog_record_action_binding(mut actions, owner, nid, true, "", allowed_keys, true)
+    } else {
+        return .Err("unsupported dialog action type '$ty'")
+    }
+    .Ok(move c)
+}
+
+priv fn dialog_parse_button(
+    v: view std.json.Value,
+    owner: str,
+    depth: u32,
+    mut actions: Map<str, HotDialogActionBinding>,
+    mut input_keys: Set<str>,
+) -> Result<(xb_nbt.NbtCompound, bool, i32, bool), str> {
+    if !v.is_object() {
+        return .Err("dialog button must be an object")
+    }
+    let label = dialog_req_text_field(v, "label", depth + 1u32)?
+    let tooltip_opt = dialog_opt_text_field(v, "tooltip", depth + 1u32)?
+    let width = dialog_opt_i32_range(v, "width", 150, 1, 1024)?
+    let has_tooltip = tooltip_opt.is_some()
+    let has_action = false
+    let c = xb_nbt.NbtCompound.new()
+    c.insert("label", move label)
+    if tooltip_opt is .Some(tt) {
+        c.insert("tooltip", move tt)
+    }
+    if width != 150 {
+        c.put_int("width", width)
+    }
+    if v.get_view("action") is .Some(av) {
+        let ac = dialog_parse_action(av, owner, depth + 1u32, mut actions, mut input_keys)?
+        c.put_compound("action", move ac)
+        has_action = true
+    }
+    .Ok((move c, has_tooltip, width, has_action))
+}
+
+priv fn dialog_parse_holderset(
+    v: view std.json.Value,
+    owner: str,
+    depth: u32,
+    mut actions: Map<str, HotDialogActionBinding>,
+    mut input_keys: Set<str>,
+) -> Result<xb_nbt.NbtTag, str> {
+    if v.as_str() is .Some(s) {
+        if s.trim().starts_with("#") {
+            let tref = dialog_is_valid_tag_ref(s)?
+            return .Ok(.String(move tref))
+        }
+        let nid = dialog_norm_id(s)?
+        let out = xb_nbt.NbtList.with_capacity(1u64)
+        out.push(.String(move nid))
+        return .Ok(.List(move out))
+    }
+    if v.is_object() {
+        let (inline_tag, _) = dialog_parse_inline_obj(v, owner, depth + 1u32, mut actions, mut input_keys)?
+        let out = xb_nbt.NbtList.with_capacity(1u64)
+        out.push(move inline_tag)
+        return .Ok(.List(move out))
+    }
+    match v {
+        .List { items } => {
+            if items.len() > DIALOG_MAX_LIST_LEN {
+                return .Err("dialog_list dialogs exceeds max length")
+            }
+            let out = xb_nbt.NbtList.with_capacity(items.len())
+            for i in 0..items.len() {
+                if items[i].as_str() is .Some(s) {
+                    let nid = dialog_norm_id(s)?
+                    out.push(.String(move nid))
+                } else if items[i].is_object() {
+                    let (inline_tag, _) = dialog_parse_inline_obj(
+                        items[i],
+                        owner,
+                        depth + 1u32,
+                        mut actions,
+                        mut input_keys,
+                    )?
+                    out.push(move inline_tag)
+                } else {
+                    return .Err("dialog_list entry must be id string or dialog object")
+                }
+            }
+            .Ok(.List(move out))
+        },
+        _ => .Err("dialog_list dialogs must be tag string, id, object, or array"),
+    }
+}
+
+priv fn dialog_parse_inline_obj(
+    obj: view std.json.Value,
+    owner: str,
+    depth: u32,
+    mut actions: Map<str, HotDialogActionBinding>,
+    mut input_keys: Set<str>,
+) -> Result<(xb_nbt.NbtTag, u8), str> {
+    if depth > DIALOG_MAX_DEPTH {
+        return .Err("dialog nesting limit exceeded")
+    }
+    if !obj.is_object() {
+        return .Err("dialog must be a JSON object")
+    }
+    let raw_type = dialog_req_str(obj, "type", false, false)?
+    let ty = dialog_norm_id(raw_type)?
+    let title = dialog_req_text_field(obj, "title", depth + 1u32)?
+    let ext_title = dialog_opt_text_field(obj, "external_title", depth + 1u32)?
+    let can_close = dialog_opt_bool(obj, "can_close_with_escape", true)?
+    let pause = dialog_opt_bool(obj, "pause", true)?
+    let after_str = dialog_opt_str_default(obj, "after_action", "close", false)?
+    let after_code: u8 = if after_str == "close" {
+        0u8
+    } else if after_str == "none" {
+        1u8
+    } else if after_str == "wait_for_response" {
+        2u8
+    } else {
+        return .Err("invalid after_action '$after_str'")
+    }
+
+    let c = xb_nbt.NbtCompound.new()
+    c.insert("title", move title)
+    if ext_title is .Some(et) {
+        c.insert("external_title", move et)
+    }
+    if !can_close {
+        c.put_bool("can_close_with_escape", false)
+    }
+    if !pause {
+        c.put_bool("pause", false)
+    }
+    if after_code != 0u8 {
+        c.put_str("after_action", move after_str)
+    }
+    if dialog_parse_body_field(obj, depth)? is .Some(body_tag) {
+        c.insert("body", move body_tag)
+    }
+    if obj.get_view("inputs") is .Some(iv) {
+        match iv {
+            .List { items } => {
+                if items.len() > DIALOG_MAX_LIST_LEN {
+                    return .Err("dialog inputs exceeds max length")
+                }
+                if items.len() > 0u64 {
+                    let inputs = xb_nbt.NbtList.with_capacity(items.len())
+                    for i in 0..items.len() {
+                        let ic = dialog_parse_input_entry(items[i], depth + 1u32, mut input_keys)?
+                        inputs.push(.Compound(move ic))
+                    }
+                    c.put_list("inputs", move inputs)
+                }
+            },
+            _ => return .Err("dialog inputs must be an array"),
+        }
+    }
+
+    if ty == "minecraft:notice" {
+        if obj.get_view("action") is .Some(av) {
+            let (btn, has_tt, width, has_act) = dialog_parse_button(av, owner, depth + 1u32, mut actions, mut input_keys)?
+            let is_default = !has_act && width == 150 && !has_tt
+            if !is_default {
+                c.put_compound("action", move btn)
+            }
+        }
+        c.put_str("type", "minecraft:notice")
+    } else if ty == "minecraft:confirmation" {
+        let .Some(yv) = obj.get_view("yes") else {
+            return .Err("confirmation dialog missing 'yes'")
+        }
+        let .Some(nv) = obj.get_view("no") else {
+            return .Err("confirmation dialog missing 'no'")
+        }
+        let (yes_btn, _, _, _) = dialog_parse_button(yv, owner, depth + 1u32, mut actions, mut input_keys)?
+        let (no_btn, _, _, _) = dialog_parse_button(nv, owner, depth + 1u32, mut actions, mut input_keys)?
+        c.put_compound("yes", move yes_btn)
+        c.put_compound("no", move no_btn)
+        c.put_str("type", "minecraft:confirmation")
+    } else if ty == "minecraft:multi_action" {
+        let .Some(av) = obj.get_view("actions") else {
+            return .Err("multi_action dialog missing 'actions'")
+        }
+        let btns = xb_nbt.NbtList.new()
+        match av {
+            .List { items } => {
+                if items.len() > DIALOG_MAX_LIST_LEN {
+                    return .Err("multi_action actions exceeds max length")
+                }
+                for i in 0..items.len() {
+                    let (btn, _, _, _) = dialog_parse_button(items[i], owner, depth + 1u32, mut actions, mut input_keys)?
+                    btns.push(.Compound(move btn))
+                }
+            },
+            _ => return .Err("multi_action actions must be an array"),
+        }
+        c.put_list("actions", move btns)
+        if obj.get_view("exit_action") is .Some(ev) {
+            let (ebtn, _, _, _) = dialog_parse_button(ev, owner, depth + 1u32, mut actions, mut input_keys)?
+            c.put_compound("exit_action", move ebtn)
+        }
+        let columns = dialog_opt_i32_range(obj, "columns", 2, 1, 64)?
+        if columns != 2 {
+            c.put_int("columns", columns)
+        }
+        c.put_str("type", "minecraft:multi_action")
+    } else if ty == "minecraft:server_links" {
+        if obj.get_view("exit_action") is .Some(ev) {
+            let (ebtn, _, _, _) = dialog_parse_button(ev, owner, depth + 1u32, mut actions, mut input_keys)?
+            c.put_compound("exit_action", move ebtn)
+        }
+        let columns = dialog_opt_i32_range(obj, "columns", 2, 1, 64)?
+        let button_width = dialog_opt_i32_range(obj, "button_width", 150, 1, 1024)?
+        if columns != 2 {
+            c.put_int("columns", columns)
+        }
+        if button_width != 150 {
+            c.put_int("button_width", button_width)
+        }
+        c.put_str("type", "minecraft:server_links")
+    } else if ty == "minecraft:dialog_list" {
+        let .Some(dv) = obj.get_view("dialogs") else {
+            return .Err("dialog_list dialog missing 'dialogs'")
+        }
+        let dtag = dialog_parse_holderset(dv, owner, depth + 1u32, mut actions, mut input_keys)?
+        c.insert("dialogs", move dtag)
+        if obj.get_view("exit_action") is .Some(ev) {
+            let (ebtn, _, _, _) = dialog_parse_button(ev, owner, depth + 1u32, mut actions, mut input_keys)?
+            c.put_compound("exit_action", move ebtn)
+        }
+        let columns = dialog_opt_i32_range(obj, "columns", 2, 1, 64)?
+        let button_width = dialog_opt_i32_range(obj, "button_width", 150, 1, 1024)?
+        if columns != 2 {
+            c.put_int("columns", columns)
+        }
+        if button_width != 150 {
+            c.put_int("button_width", button_width)
+        }
+        c.put_str("type", "minecraft:dialog_list")
+    } else {
+        return .Err("unsupported dialog type '$ty'")
+    }
+    let ordered = extra_dialog_reorder_tag(.Compound(move c))
+    .Ok((move ordered, after_code))
+}
+
+priv fn parse_hot_dialog_json(owner: str, raw_json: str) -> Result<ParsedHotDialog, str> {
+    let trimmed = raw_json.trim()
+    if trimmed.is_empty() || trimmed.len() > DIALOG_MAX_JSON_BYTES {
+        return .Err("dialog JSON empty or too large")
+    }
+    let doc_opt: Option<std.json.Value> = try {
+        .Some(std.json.Value.parse(trimmed)?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    let .Some(doc) = doc_opt else {
+        return .Err("malformed dialog JSON")
+    }
+    if doc.as_str() is .Some(ref_id) {
+        let nid = dialog_norm_id(ref_id)?
+        return .Ok(.RegistryRef(move nid))
+    }
+    if !doc.is_object() {
+        return .Err("dialog JSON must be string reference or object")
+    }
+    if doc.get_view("type").is_none() && doc.get_view("title").is_none() {
+        if doc.get_view("dialog") is .Some(dv) {
+            if dv.as_str() is .Some(ref_id) {
+                let nid = dialog_norm_id(ref_id)?
+                return .Ok(.RegistryRef(move nid))
+            }
+        }
+        if doc.get_view("id") is .Some(iv) {
+            if iv.as_str() is .Some(ref_id) {
+                let nid = dialog_norm_id(ref_id)?
+                return .Ok(.RegistryRef(move nid))
+            }
+        }
+    }
+    let actions: Map<str, HotDialogActionBinding> = Map.new()
+    let input_keys: Set<str> = Set.new()
+    let (tag, after_action) = dialog_parse_inline_obj(doc, owner, 0u32, mut actions, mut input_keys)?
+    .Ok(.Inline { tag: move tag, actions: move actions, input_keys: move input_keys, after_action })
+}
+
+priv fn dialog_owner_gen(srv: ServerState, owner: str) -> Option<u64> {
+    if owner.is_empty() || !xb_plugins.is_safe_plugin_name(owner) {
+        return .None
+    }
+    if !srv.hot_plugins.runtime_owner_loaded(owner) {
+        return .None
+    }
+    let summaries = srv.hot_plugins.list_summaries()
+    for i in 0..summaries.len() {
+        if summaries[i].name == owner {
+            if summaries[i].quarantined {
+                return .None
+            }
+            let rev = (summaries[i].revision & 0x7FFF_FFFFu64) + 1u64
+            let rel = summaries[i].reload_count & 0xFFFF_FFFFu64
+            return .Some((rev << 32u64) | rel)
+        }
+    }
+    .None
+}
+
+priv fn dialog_session_expected_gen(
+    srv: ServerState,
+    owner: str,
+    actions: Map<str, HotDialogActionBinding>,
+) -> u64 {
+    if !owner.is_empty() {
+        return dialog_owner_gen(srv, owner) ?? std.u64.MAX
+    }
+    let akeys = actions.keys_view()
+    if akeys.is_empty() {
+        return 0u64
+    }
+    let seen_ns = ""
+    let multi = false
+    for i in 0..akeys.len() {
+        let ns = dialog_id_namespace(akeys[i])
+        if ns.is_empty() {
+            return std.u64.MAX
+        }
+        if seen_ns.is_empty() {
+            seen_ns = ns
+        } else if seen_ns != ns {
+            multi = true
+        }
+    }
+    if multi {
+        return 0u64
+    }
+    dialog_owner_gen(srv, seen_ns) ?? std.u64.MAX
+}
+
+priv fn dialog_belongs_to(session: HotDialogSession, owner: str) -> bool {
+    if !session.owner.is_empty() { return session.owner == owner }
+    let ids = session.actions.keys_view()
+    for i in 0u64..ids.len() {
+        if session.actions.get_view(ids[i]) is .Some(action) {
+            if action.owner == owner { return true }
+            if action.owner.is_empty() && dialog_id_namespace(ids[i]) == owner { return true }
+        }
+    }
+    false
+}
+
+/// Bind all outstanding work to one plugin generation. Invalidation only
+/// happens on a successful replacement (or a completed unload).
+pub fn forget_plugin_session_state(mut srv: ServerState, owner: str) {
+    mode_windows_forget_owner(mut srv, owner)
+    world_edit_reset_owner(mut srv, owner)
+    http_forget_owner(mut srv, owner)
+    if srv.hot_plugins.runtime_owner_loaded(owner) {
+        plugin_service_owner_loaded(mut srv, owner)
+    }
+    if srv.extra.dialog_sessions.is_empty() { return }
+    let targets: Vec<u64> = []
+    let keys = srv.extra.dialog_sessions.keys_view()
+    for i in 0u64..keys.len() {
+        if srv.extra.dialog_sessions.get_view(keys[i]) is .Some(session) {
+            if dialog_belongs_to(session, owner) { targets.push(keys[i]) }
+        }
+    }
+    for target in move targets { clear_hot_dialog_session(mut srv, target) }
+}
+
+/// Clears any pending dialog click session for `target`.
+pub fn clear_hot_dialog_session(mut srv: ServerState, target: u64) {
+    let _ = srv.extra.dialog_sessions.remove(target)
+}
+
+/// Sends a protocol 779 `ClientboundShowDialogPacket` from JSON with an explicit verified owner.
+/// Returns `true` when a genuine dialog packet was encoded and sent.
+pub fn send_hot_dialog_for_owner(
+    mut srv: ServerState,
+    owner: str,
+    target: u64,
+    json: str,
+) -> bool needs { xb_net.NetTransport } {
+    if target == 0u64 || !srv.play_conns.contains(target) {
+        return false
+    }
+    let owner_gen: u64 = 0u64
+    if !owner.is_empty() {
+        let .Some(g) = dialog_owner_gen(srv, owner) else {
+            srv.log_line("dialog send rejected: owner '$owner' is not loaded")
+            return false
+        }
+        owner_gen = g
+    }
+    let parsed = match parse_hot_dialog_json(owner, json) {
+        .Ok(p) => move p,
+        .Err(reason) => {
+            srv.log_line("dialog send rejected: $reason")
+            return false
+        },
+    }
+    match move parsed {
+        .RegistryRef(nid) => {
+            let idx_opt = srv.synced_registries.entry_index("minecraft:dialog", nid.clone())
+            let .Some(idx) = idx_opt else {
+                srv.log_line("dialog send rejected: unknown registry entry '$nid'")
+                return false
+            }
+            srv.writer.clear()
+            xb_proto.encode_cb_show_dialog_ref(idx.cast_signed(), mut srv.writer)
+            let ok = send_packet_from_writer(mut srv, xb_net.ConnId { raw: target }, xb_proto.PLAY_CB_SHOW_DIALOG)
+            if ok {
+                let _ = srv.extra.dialog_sessions.remove(target)
+            }
+            ok
+        },
+        .Inline { tag, actions, input_keys, after_action } => {
+            srv.writer.clear()
+            xb_proto.encode_cb_show_dialog_inline(tag, mut srv.writer)
+            let ok = send_packet_from_writer(mut srv, xb_net.ConnId { raw: target }, xb_proto.PLAY_CB_SHOW_DIALOG)
+            if ok {
+                let _ = srv.extra.dialog_sessions.remove(target)
+                let sess_gen = if !owner.is_empty() {
+                    owner_gen
+                } else {
+                    dialog_session_expected_gen(srv, owner, actions)
+                }
+                srv.extra.dialog_sessions.insert(
+                    target,
+                    HotDialogSession {
+                        owner: xb_api.own_str(owner),
+                        actions: move actions,
+                        input_keys: move input_keys,
+                        after_action,
+                        seq: sess_gen,
+                    },
+                )
+            }
+            ok
+        },
+    }
+}
+
+/// Contract entry point from `contracts2.txt`: sends a valid protocol 779 dialog from JSON.
+pub fn send_hot_dialog(
+    mut srv: ServerState,
+    target: u64,
+    json: str,
+) needs { xb_net.NetTransport } {
+    let _ = send_hot_dialog_for_owner(mut srv, "", target, json)
+}
+
+priv fn dialog_decode_payload_nbt(payload: [u8]) -> Result<Option<xb_nbt.NbtTag>, str> {
+    if payload.len() > DIALOG_MAX_JSON_BYTES {
+        return .Err("dialog payload too large")
+    }
+    if payload.is_empty() {
+        return .Ok(.None)
+    }
+    let dec: Result<(xb_nbt.NbtTag, u64), str> = try {
+        let acc = xb_nbt.Accounter.with_depth(xb_nbt.DEFAULT_QUOTA, DIALOG_MAX_DEPTH)
+        .Ok(xb_nbt.decode_network_tag(payload, 0u64, mut acc)?)
+    } catch {
+        err => {
+            let _ = err
+            .Err("malformed dialog NBT payload")
+        },
+    }
+    let (tag, consumed) = dec?
+    if consumed != payload.len() {
+        return .Err("trailing bytes in dialog NBT payload")
+    }
+    match move tag {
+        .End => .Ok(.None),
+        other => .Ok(.Some(move other)),
+    }
+}
+
+priv fn dialog_sanitize_click_payload(
+    is_dynamic: bool,
+    static_payload: str,
+    input_keys: Set<str>,
+    allowed_keys: Set<str>,
+    raw_payload: [u8],
+) -> Result<str, str> {
+    let tag_opt = dialog_decode_payload_nbt(raw_payload)?
+    if !is_dynamic {
+        let .Some(got) = tag_opt else {
+            return .Ok(xb_api.own_str(static_payload))
+        }
+        if static_payload.is_empty() {
+            return .Err("unexpected payload for static custom action")
+        }
+        if xb_nbt.to_snbt_sorted(got) != static_payload {
+            return .Err("static custom action payload mismatch")
+        }
+        return .Ok(xb_api.own_str(static_payload))
+    }
+    let .Some(got_tag) = tag_opt else {
+        return .Ok("{}")
+    }
+    let comp = match move got_tag {
+        .Compound(c) => move c,
+        _ => return .Err("dynamic custom action payload must be compound"),
+    }
+    let keys = comp.keys_view()
+    if keys.len() > DIALOG_MAX_OBJ_KEYS {
+        return .Err("dialog payload exceeds max keys")
+    }
+    let clean = xb_nbt.NbtCompound.with_capacity(keys.len())
+    for i in 0..keys.len() {
+        let k = keys[i]
+        if !input_keys.contains(k) && !allowed_keys.contains(k) {
+            return .Err("unexpected dialog payload key '$k'")
+        }
+        if comp.get_cloned(k) is .Some(v) {
+            clean.insert(xb_api.own_str(k), move v)
+        }
+    }
+    .Ok(xb_nbt.to_snbt_sorted(.Compound(move clean)))
+}
+
+/// Validates and delivers a `ServerboundCustomClickActionPacket` (play id 68) response
+/// for `conn_raw` strictly against the active dialog session and loaded owning plugin.
+/// Decodes `payload` strictly as an optional rootless network NBT tag (no UTF-8 guessing)
+/// and dispatches `HOT_EVENT_DIALOG_RESPONSE` directly to `eff_owner` via
+/// `HotPluginManager.dispatch_targeted_event` with no command fallback.
+pub fn handle_hot_dialog_click(
+    mut srv: ServerState,
+    conn_raw: u64,
+    id: str,
+    payload: [u8],
+) -> bool needs { xb_net.NetTransport, xb_plugins.HotLoader } {
+    if conn_raw == 0u64 || !srv.play_conns.contains(conn_raw) || !srv.sessions.contains(conn_raw) {
+        return false
+    }
+    let norm_id = match dialog_norm_id(id) {
+        .Ok(nid) => move nid,
+        .Err(_) => return false,
+    }
+    if norm_id.len() > xb_plugins.MAX_TARGETED_CHANNEL_BYTES {
+        srv.log_line("dialog click rejected for actor=$conn_raw id='$norm_id': action id exceeds targeted event limit")
+        return false
+    }
+    let has_session = false
+    let session_owner = ""
+    let binding_owner = ""
+    let is_dynamic = false
+    let static_payload = ""
+    let after_action: u8 = 0u8
+    let expected_gen: u64 = 0u64
+    let input_keys: Set<str> = Set.new()
+    let allowed_keys: Set<str> = Set.new()
+    if srv.extra.dialog_sessions.get_view(conn_raw) is .Some(sess) {
+        if sess.actions.get_view(norm_id) is .Some(binding) {
+            has_session = true
+            session_owner = xb_api.own_str(sess.owner)
+            binding_owner = xb_api.own_str(binding.owner)
+            is_dynamic = binding.is_dynamic
+            static_payload = xb_api.own_str(binding.static_payload)
+            after_action = sess.after_action
+            expected_gen = sess.seq
+            input_keys = dialog_clone_str_set(sess.input_keys)
+            allowed_keys = dialog_clone_str_set(binding.allowed_keys)
+        }
+    }
+    if !has_session {
+        return false
+    }
+    if !session_owner.is_empty() && !binding_owner.is_empty() && binding_owner != session_owner {
+        clear_hot_dialog_session(mut srv, conn_raw)
+        return false
+    }
+
+    let explicit_owner = if !binding_owner.is_empty() {
+        binding_owner
+    } else {
+        session_owner
+    }
+    let eff_owner = if !explicit_owner.is_empty() {
+        explicit_owner
+    } else {
+        dialog_id_namespace(norm_id)
+    }
+    let .Some(cur_gen) = dialog_owner_gen(srv, eff_owner) else {
+        clear_hot_dialog_session(mut srv, conn_raw)
+        return false
+    }
+    if expected_gen != 0u64 && cur_gen != expected_gen {
+        srv.log_line("dialog click rejected for actor=$conn_raw id='$norm_id': owner '$eff_owner' generation changed")
+        clear_hot_dialog_session(mut srv, conn_raw)
+        return false
+    }
+
+    let clean_payload = match dialog_sanitize_click_payload(
+        is_dynamic,
+        static_payload,
+        input_keys,
+        allowed_keys,
+        payload,
+    ) {
+        .Ok(p) => move p,
+        .Err(reason) => {
+            srv.log_line("dialog click rejected for actor=$conn_raw id='$norm_id': $reason")
+            return false
+        },
+    }
+    if clean_payload.len() > xb_plugins.MAX_TARGETED_TEXT_BYTES {
+        srv.log_line("dialog click rejected for actor=$conn_raw id='$norm_id': payload exceeds targeted event limit")
+        return false
+    }
+
+    refresh_plugin_actor_if_loaded(mut srv, conn_raw)
+    let .Some(actor_meta) = build_actor_meta_by_conn(srv, conn_raw) else {
+        return false
+    }
+
+    if after_action != 1u8 {
+        let _ = srv.extra.dialog_sessions.remove(conn_raw)
+    }
+
+    let actions = take_actions_buf(mut srv)
+    let delivered = srv.hot_plugins.dispatch_targeted_event(
+        srv.tick,
+        srv.play_conns.len(),
+        actor_meta,
+        eff_owner,
+        xb_api.HOT_EVENT_DIALOG_RESPONSE,
+        "",
+        norm_id,
+        clean_payload,
+        mut actions,
+    )
+    if !delivered {
+        restore_actions_buf(mut srv, move actions)
+        return false
+    }
+    if !actions.is_empty() {
+        apply_plugin_actions_with_guard(mut srv, actions.view_of(), .DenyAll)
+    }
+    restore_actions_buf(mut srv, move actions)
+    true
+}

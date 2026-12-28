@@ -781,6 +781,15 @@ test "play_clientbound_packet_roundtrips" {
     assert SystemChat.decode(mut r25)? == schat && r25.is_empty()
 
     w.clear()
+    let named_team = TextComponent.translatable("chat.square_brackets", [TextComponent.colored("Archive", "blue")])
+    let count = TextComponent.translatable("commands.team.list.teams.success", [TextComponent.plain("1"), move named_team])
+    count.extra.push(TextComponent.plain("!"))
+    let translated = SystemChat { content: move count, overlay: false }
+    translated.encode(mut w)?
+    let tr = PacketReader.new(w.view_of())
+    assert SystemChat.decode(mut tr)? == translated && tr.is_empty()
+
+    w.clear()
     let te = TeleportEntity {
         id: 88,
         change: PositionMoveRotation { x: 1.0, y: 2.0, z: 3.0, dx: 0.0, dy: 0.0, dz: 0.0, y_rot: 0.0, x_rot: 0.0 },
@@ -2079,4 +2088,113 @@ test "commands_packet_roundtrip" {
     assert back.entries[3].suggestion_literals[1] == "two"
     assert back.entries[4].parser_id == 58
     assert back.entries[4].props.len() == 5u64 && back.entries[4].props[1] == 1u8
+}
+
+priv fn assert_bytes_eq(got: [u8], expected: [u8]) {
+    assert got.len() == expected.len()
+    for i in 0..expected.len() {
+        assert got[i] == expected[i]
+    }
+}
+
+test "consumable_wire_protocol_779_reference_fixtures" {
+    let items: Option<view xb_data.ItemRegistry> = .None
+    let blocks: Option<view xb_data.BlockRegistry> = .None
+    let synced: Option<view xb_synced_reg.SyncedRegistries> = .None
+
+    // Hand-encoded default consumable: 1.6f32, anim=eat(1),
+    // mandatory inline SoundEvent("minecraft:entity.generic.eat", None),
+    // has_consume_particles=true, effects=[].
+    let default_wire: Vec<u8> = [
+        0x3f, 0xcc, 0xcc, 0xcd,
+        0x01,
+        0x00, 0x1c,
+        0x6d, 0x69, 0x6e, 0x65, 0x63, 0x72, 0x61, 0x66, 0x74, 0x3a,
+        0x65, 0x6e, 0x74, 0x69, 0x74, 0x79, 0x2e,
+        0x67, 0x65, 0x6e, 0x65, 0x72, 0x69, 0x63, 0x2e,
+        0x65, 0x61, 0x74,
+        0x00,
+        0x01,
+        0x00,
+    ]
+    let default_tag = cw_snbt("{}")?
+    let .Some(default_enc) = encode_component_value(COMP_CONSUMABLE, xb_nbt.clone_tag(default_tag), items, blocks, synced) else {
+        assert false
+        return
+    }
+    assert_bytes_eq(default_enc.view_of(), default_wire.view_of())
+    let r_def = PacketReader.new(default_wire.view_of())
+    let default_dec = decode_component_value(COMP_CONSUMABLE, mut r_def, items, blocks, synced)?
+    assert r_def.is_empty()
+    assert xb_nbt.eq_tag(default_dec, default_tag)
+
+    // Hand-encoded custom consumable: 2.0f32, anim=drink(2),
+    // mandatory inline SoundEvent("minecraft:entity.generic.drink", Some(12.0f32)),
+    // has_consume_particles=false, effects=[clear_all_effects(2)].
+    let custom_wire: Vec<u8> = [
+        0x40, 0x00, 0x00, 0x00,
+        0x02,
+        0x00, 0x1e,
+        0x6d, 0x69, 0x6e, 0x65, 0x63, 0x72, 0x61, 0x66, 0x74, 0x3a,
+        0x65, 0x6e, 0x74, 0x69, 0x74, 0x79, 0x2e,
+        0x67, 0x65, 0x6e, 0x65, 0x72, 0x69, 0x63, 0x2e,
+        0x64, 0x72, 0x69, 0x6e, 0x6b,
+        0x01,
+        0x41, 0x40, 0x00, 0x00,
+        0x00,
+        0x01, 0x02,
+    ]
+    let custom_tag = cw_snbt("{consume_seconds:2.0f,animation:\"drink\",sound:{sound_id:\"minecraft:entity.generic.drink\",range:12.0f},has_consume_particles:0b,on_consume_effects:[{type:\"minecraft:clear_all_effects\"}]}")?
+    let .Some(custom_enc) = encode_component_value(COMP_CONSUMABLE, xb_nbt.clone_tag(custom_tag), items, blocks, synced) else {
+        assert false
+        return
+    }
+    assert_bytes_eq(custom_enc.view_of(), custom_wire.view_of())
+    let r_cust = PacketReader.new(custom_wire.view_of())
+    let custom_dec = decode_component_value(COMP_CONSUMABLE, mut r_cust, items, blocks, synced)?
+    assert r_cust.is_empty()
+    assert xb_nbt.eq_tag(custom_dec, custom_tag)
+
+    // Hand-encoded registry-referenced sound: 1.6f32, anim=eat(1),
+    // SoundEvent reference id=5 (wire VarInt 6), has_consume_particles=true, effects=[].
+    let ref_wire: Vec<u8> = [
+        0x3f, 0xcc, 0xcc, 0xcd,
+        0x01,
+        0x06,
+        0x01,
+        0x00,
+    ]
+    let ref_tag = cw_snbt("{sound:5}")?
+    let .Some(ref_enc) = encode_component_value(COMP_CONSUMABLE, xb_nbt.clone_tag(ref_tag), items, blocks, synced) else {
+        assert false
+        return
+    }
+    assert_bytes_eq(ref_enc.view_of(), ref_wire.view_of())
+    let r_ref = PacketReader.new(ref_wire.view_of())
+    let ref_dec = decode_component_value(COMP_CONSUMABLE, mut r_ref, items, blocks, synced)?
+    assert r_ref.is_empty()
+    assert xb_nbt.eq_tag(ref_dec, ref_tag)
+
+    // Legacy optional-bool prefix before SoundEvent must fail decode.
+    let legacy_wire: Vec<u8> = [
+        0x3f, 0xcc, 0xcc, 0xcd,
+        0x01,
+        0x01,
+        0x00, 0x1c,
+        0x6d, 0x69, 0x6e, 0x65, 0x63, 0x72, 0x61, 0x66, 0x74, 0x3a,
+        0x65, 0x6e, 0x74, 0x69, 0x74, 0x79, 0x2e,
+        0x67, 0x65, 0x6e, 0x65, 0x72, 0x69, 0x63, 0x2e,
+        0x65, 0x61, 0x74,
+        0x00,
+        0x01,
+        0x00,
+    ]
+    let r_bad = PacketReader.new(legacy_wire.view_of())
+    let bad_ok: bool = try {
+        let _ = decode_component_value(COMP_CONSUMABLE, mut r_bad, items, blocks, synced)?
+        true
+    } catch {
+        err => { let _ = err; false }
+    }
+    assert !bad_ok
 }

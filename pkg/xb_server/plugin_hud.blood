@@ -1,0 +1,771 @@
+/// Rich-text HUD wire senders for plugin messages, actionbar, titles, bossbars,
+/// teams, and menu slots. Encodes all text through `plugin_text_component_nbt` so
+/// opt-in marked markup reaches clients intact while unmarked text stays literal.
+/// Plugin bossbars and teams live solely in `srv.hot_plugins` so `stage7.scoreboard`
+/// flushes and persistence never overwrite styled packets or store raw markup.
+namespace xb_server
+
+priv fn send_writer_to_opt(
+    mut srv: ServerState,
+    target_opt: Option<u64>,
+    packet_id: i32,
+) needs { xb_net.NetTransport } {
+    match target_opt {
+        .Some(cid) => {
+            if srv.play_conns.contains(cid) {
+                let _ = send_packet_from_writer(mut srv, xb_net.ConnId { raw: cid }, packet_id)
+            }
+        },
+        .None => {
+            if !srv.play_conns.is_empty() {
+                broadcast_all_play(mut srv, packet_id)
+            }
+        },
+    }
+}
+
+priv fn send_styled_writer_to_target(
+    mut srv: ServerState,
+    target: u64,
+    packet_id: i32,
+) needs { xb_net.NetTransport } {
+    if target == 0u64 {
+        if srv.play_conns.is_empty() { return }
+        let buf = std.mem.replace(mut srv.tx_buf, std.bytes.Bytes.new())
+        buf.clear()
+        xb_compat.encode_varint(packet_id.cast_unsigned(), mut buf)
+        buf.push_bytes(srv.writer.view_of())
+        let conns = snapshot_play_conns(srv)
+        for i in 0..conns.len() {
+            let _ = send_raw_packet(mut srv, xb_net.ConnId { raw: conns[i] }, buf.view_of())
+        }
+        srv.tx_buf = move buf
+    } else if srv.play_conns.contains(target) {
+        let _ = send_packet_from_writer(mut srv, xb_net.ConnId { raw: target }, packet_id)
+    }
+}
+
+priv fn send_text_packet_to_target(
+    mut srv: ServerState,
+    target: u64,
+    packet_id: i32,
+    text: str,
+) needs { xb_net.NetTransport } {
+    srv.writer.clear()
+    let enc_ok = try {
+        srv.writer.write_nbt_network_tag(plugin_text_component_nbt(text))?
+        true
+    } catch {
+        err => {
+            srv.log_line("plugin text packet encode error: ${std.text.show(err)}")
+            false
+        },
+    }
+    if !enc_ok { return }
+    send_styled_writer_to_target(mut srv, target, packet_id)
+}
+
+priv fn send_plugin_system_chat(
+    mut srv: ServerState,
+    target: u64,
+    text: str,
+    overlay: bool,
+) needs { xb_net.NetTransport } {
+    srv.writer.clear()
+    let enc_ok = try {
+        srv.writer.write_nbt_network_tag(plugin_text_component_nbt(text))?
+        srv.writer.write_bool(overlay)
+        true
+    } catch {
+        err => {
+            srv.log_line("plugin system chat encode error: ${std.text.show(err)}")
+            false
+        },
+    }
+    if !enc_ok { return }
+    send_styled_writer_to_target(mut srv, target, xb_proto.PLAY_CB_SYSTEM_CHAT)
+}
+
+priv fn send_boss_event_to_target(
+    mut srv: ServerState,
+    target: u64,
+) needs { xb_net.NetTransport } {
+    if target == 0u64 {
+        if !srv.play_conns.is_empty() {
+            broadcast_all_play(mut srv, PLAY_CB_BOSS_EVENT_ID)
+        }
+    } else if srv.play_conns.contains(target) {
+        let _ = send_packet_from_writer(mut srv, xb_net.ConnId { raw: target }, PLAY_CB_BOSS_EVENT_ID)
+    }
+}
+
+priv fn send_menu_slot_pkt(
+    mut srv: ServerState,
+    to_conn: xb_net.ConnId,
+    cid: i32,
+    state_id: i32,
+    slot: i16,
+    stack: xb_proto.WireItemStack,
+) needs { xb_net.NetTransport } {
+    srv.writer.clear()
+    xb_proto.ContainerSetSlot {
+        container_id: cid,
+        state_id,
+        slot,
+        stack: wire_stack_clone(stack),
+    }.encode(mut srv.writer)
+    let _ = send_packet_from_writer(mut srv, to_conn, xb_proto.PLAY_CB_CONTAINER_SET_SLOT)
+}
+
+priv fn bossbar_wire_uuid(scope_target: u64, bar_id: str) -> xb_proto.Uuid {
+    xb_proto.Uuid.offline_player("xb_boss:$scope_target:$bar_id")
+}
+
+priv fn clamp_bossbar_progress_finite(p: f32) -> f32 {
+    if !std.f32.is_finite(p) || p <= 0.0f32 {
+        0.0f32
+    } else if p >= 1.0f32 {
+        1.0f32
+    } else {
+        p
+    }
+}
+
+priv fn send_bossbar_add_pkt_checked(
+    mut srv: ServerState,
+    scope_target: u64,
+    dest_opt: Option<u64>,
+    bar_id: str,
+    title: str,
+    progress: f32,
+    color: u8,
+    style: u8,
+) -> bool needs { xb_net.NetTransport } {
+    let uid = bossbar_wire_uuid(scope_target, bar_id)
+    let clamped_p = clamp_bossbar_progress_finite(progress)
+    let c: i32 = if color <= 6u8 { color.to_i32() } else { 0 }
+    let st: i32 = if style <= 4u8 { style.to_i32() } else { 0 }
+    srv.writer.clear()
+    srv.writer.write_uuid(uid)
+    srv.writer.write_varint(0)
+    let enc_ok = try {
+        srv.writer.write_nbt_network_tag(plugin_text_component_nbt(title))?
+        true
+    } catch {
+        err => {
+            srv.log_line("plugin bossbar add encode error: ${std.text.show(err)}")
+            false
+        },
+    }
+    if !enc_ok { return false }
+    srv.writer.write_f32_be(clamped_p)
+    srv.writer.write_varint(c)
+    srv.writer.write_varint(st)
+    srv.writer.write_u8(0u8)
+    send_writer_to_opt(mut srv, dest_opt, PLAY_CB_BOSS_EVENT_ID)
+    true
+}
+
+priv fn send_bossbar_add_pkt(
+    mut srv: ServerState,
+    scope_target: u64,
+    dest_opt: Option<u64>,
+    bar_id: str,
+    title: str,
+    progress: f32,
+    color: u8,
+    style: u8,
+) needs { xb_net.NetTransport } {
+    let _ = send_bossbar_add_pkt_checked(mut srv, scope_target, dest_opt, bar_id, title, progress, color, style)
+}
+
+priv fn send_bossbar_update_pkts_checked(
+    mut srv: ServerState,
+    target: u64,
+    bar_id: str,
+    prev_opt: Option<xb_plugins.HostBossBar>,
+    title: str,
+    progress: f32,
+    color: u8,
+    style: u8,
+) -> bool needs { xb_net.NetTransport } {
+    let uid = bossbar_wire_uuid(target, bar_id)
+    let clamped_p = clamp_bossbar_progress_finite(progress)
+    let clamped_c: u8 = if color <= 6u8 { color } else { 0u8 }
+    let clamped_s: u8 = if style <= 4u8 { style } else { 0u8 }
+    let send_progress = match prev_opt {
+        .Some(p) => clamp_bossbar_progress_finite(p.progress) != clamped_p,
+        .None => true,
+    }
+    let send_title = match prev_opt {
+        .Some(p) => !plugin_text_component_eq(p.title, title),
+        .None => true,
+    }
+    let send_style = match prev_opt {
+        .Some(p) => (if p.color <= 6u8 { p.color } else { 0u8 }) != clamped_c
+            || (if p.style <= 4u8 { p.style } else { 0u8 }) != clamped_s,
+        .None => true,
+    }
+    if send_progress {
+        // UpdateProgress (action 2)
+        srv.writer.clear()
+        srv.writer.write_uuid(uid)
+        srv.writer.write_varint(2)
+        srv.writer.write_f32_be(clamped_p)
+        send_boss_event_to_target(mut srv, target)
+    }
+    let title_ok = true
+    if send_title {
+        // UpdateName (action 3)
+        srv.writer.clear()
+        srv.writer.write_uuid(uid)
+        srv.writer.write_varint(3)
+        let enc_ok = try {
+            srv.writer.write_nbt_network_tag(plugin_text_component_nbt(title))?
+            true
+        } catch {
+            err => {
+                srv.log_line("plugin bossbar name encode error: ${std.text.show(err)}")
+                false
+            },
+        }
+        if enc_ok {
+            send_boss_event_to_target(mut srv, target)
+        } else {
+            title_ok = false
+        }
+    }
+    if send_style {
+        // UpdateStyle (action 4)
+        srv.writer.clear()
+        srv.writer.write_uuid(uid)
+        srv.writer.write_varint(4)
+        srv.writer.write_varint(clamped_c.to_i32())
+        srv.writer.write_varint(clamped_s.to_i32())
+        send_boss_event_to_target(mut srv, target)
+    }
+    title_ok
+}
+
+priv fn send_bossbar_update_pkts(
+    mut srv: ServerState,
+    target: u64,
+    bar_id: str,
+    prev_opt: Option<xb_plugins.HostBossBar>,
+    title: str,
+    progress: f32,
+    color: u8,
+    style: u8,
+) needs { xb_net.NetTransport } {
+    let _ = send_bossbar_update_pkts_checked(mut srv, target, bar_id, prev_opt, title, progress, color, style)
+}
+
+priv fn send_bossbar_remove_pkt(
+    mut srv: ServerState,
+    target: u64,
+    bar_id: str,
+) needs { xb_net.NetTransport } {
+    let uid = bossbar_wire_uuid(target, bar_id)
+    srv.writer.clear()
+    srv.writer.write_uuid(uid)
+    srv.writer.write_varint(1)
+    send_boss_event_to_target(mut srv, target)
+}
+
+priv fn apply_plugin_set_bossbar(
+    mut srv: ServerState,
+    target: u64,
+    bar_id: str,
+    title: str,
+    progress: f32,
+    color: u8,
+    style: u8,
+) needs { xb_net.NetTransport } {
+    if target != 0u64 && !srv.play_conns.contains(target) {
+        return
+    }
+    let clamped_p = clamp_bossbar_progress_finite(progress)
+    let clamped_c: u8 = if color <= 6u8 { color } else { 0u8 }
+    let clamped_s: u8 = if style <= 4u8 { style } else { 0u8 }
+    let key = "${target}:$bar_id"
+    let prev_opt: Option<xb_plugins.HostBossBar> = match srv.hot_plugins.bossbars.get_view(key) {
+        .Some(bb) => .Some(clone_host_bossbar(bb)),
+        .None => .None,
+    }
+    let existed = prev_opt.is_some()
+    let unchanged = match prev_opt {
+        .Some(p) => plugin_text_component_eq(p.title, title)
+            && clamp_bossbar_progress_finite(p.progress) == clamped_p
+            && (if p.color <= 6u8 { p.color } else { 0u8 }) == clamped_c
+            && (if p.style <= 4u8 { p.style } else { 0u8 }) == clamped_s,
+        .None => false,
+    }
+    if unchanged {
+        return
+    }
+    if !existed {
+        let dest_opt: Option<u64> = if target == 0u64 { .None } else { .Some(target) }
+        if send_bossbar_add_pkt_checked(mut srv, target, dest_opt, bar_id, title, clamped_p, clamped_c, clamped_s) {
+            srv.hot_plugins.bossbars.insert(
+                xb_api.own_str(key),
+                xb_plugins.HostBossBar {
+                    bar_id: xb_api.own_str(bar_id),
+                    target,
+                    title: xb_api.own_str(title),
+                    progress: clamped_p,
+                    color: clamped_c,
+                    style: clamped_s,
+                },
+            )
+        }
+    } else {
+        let prev_title = match prev_opt {
+            .Some(p) => xb_api.own_str(p.title),
+            .None => xb_api.own_str(""),
+        }
+        let title_ok = send_bossbar_update_pkts_checked(mut srv, target, bar_id, prev_opt, title, clamped_p, clamped_c, clamped_s)
+        let stored_title = if title_ok { xb_api.own_str(title) } else { move prev_title }
+        srv.hot_plugins.bossbars.insert(
+            xb_api.own_str(key),
+            xb_plugins.HostBossBar {
+                bar_id: xb_api.own_str(bar_id),
+                target,
+                title: move stored_title,
+                progress: clamped_p,
+                color: clamped_c,
+                style: clamped_s,
+            },
+        )
+    }
+}
+
+priv fn apply_plugin_remove_bossbar(
+    mut srv: ServerState,
+    target: u64,
+    bar_id: str,
+) needs { xb_net.NetTransport } {
+    let key = "${target}:$bar_id"
+    let existed = srv.hot_plugins.bossbars.remove(key).is_some()
+    if existed {
+        send_bossbar_remove_pkt(mut srv, target, bar_id)
+    }
+}
+
+priv fn normalize_team_color(color: u8) -> u8 {
+    if color <= 15u8 { color } else { 16u8 }
+}
+
+priv fn normalize_team_nametag_vis(vis: u8) -> u8 {
+    if vis <= 3u8 { vis } else { 0u8 }
+}
+
+priv fn normalize_team_flags(flags: u8) -> u8 {
+    flags & 3u8
+}
+
+priv fn dedup_team_members(members: [str]) -> Vec<str> {
+    let seen: Set<str> = Set.new()
+    let out: Vec<str> = Vec.with_capacity(members.len())
+    for i in 0u64..members.len() {
+        let m = members[i]
+        if seen.insert(xb_api.own_str(m)) {
+            out.push(xb_api.own_str(m))
+        }
+    }
+    out
+}
+
+priv fn str_slice_contains(xs: [str], needle: str) -> bool {
+    for i in 0u64..xs.len() {
+        if xs[i] == needle {
+            return true
+        }
+    }
+    false
+}
+
+priv fn host_team_member_sets_eq(a: [str], b: [str]) -> bool {
+    for i in 0u64..a.len() {
+        if !str_slice_contains(b, a[i]) {
+            return false
+        }
+    }
+    for i in 0u64..b.len() {
+        if !str_slice_contains(a, b[i]) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn host_team_meta_eq(a: xb_plugins.HostTeamMeta, b: xb_plugins.HostTeamMeta) -> bool {
+    if a.team_name != b.team_name
+        || normalize_team_color(a.color) != normalize_team_color(b.color)
+        || normalize_team_nametag_vis(a.nametag_vis) != normalize_team_nametag_vis(b.nametag_vis)
+        || normalize_team_flags(a.friendly_flags) != normalize_team_flags(b.friendly_flags)
+        || !plugin_text_component_eq(a.display_name, b.display_name)
+        || !plugin_text_component_eq(a.prefix, b.prefix)
+        || !plugin_text_component_eq(a.suffix, b.suffix)
+    {
+        return false
+    }
+    host_team_member_sets_eq(a.members.view_of(), b.members.view_of())
+}
+
+priv fn hud_viewer_op_level(srv: ServerState, viewer_cid: u64) -> u8 {
+    match srv.sessions.get_view(viewer_cid) {
+        .Some(vs) => ac_op_level(srv, vs),
+        .None => 0u8,
+    }
+}
+
+priv fn hud_vanished_conn_for_name(srv: ServerState, member_name: str) -> Option<u64> {
+    if srv.vanished_players.is_empty() {
+        return .None
+    }
+    let vkeys = srv.vanished_players.keys_view()
+    for i in 0u64..vkeys.len() {
+        let vcid = vkeys[i]
+        if srv.sessions.get_view(vcid) is .Some(vs) {
+            if ac_eq_ignore_case(vs.name, member_name) {
+                return .Some(vcid)
+            }
+        }
+    }
+    .None
+}
+
+priv fn hud_team_has_vanished_member(srv: ServerState, members: [str]) -> bool {
+    if srv.vanished_players.is_empty() {
+        return false
+    }
+    for i in 0u64..members.len() {
+        if hud_vanished_conn_for_name(srv, members[i]).is_some() {
+            return true
+        }
+    }
+    false
+}
+
+priv fn hud_filter_team_members_for_viewer(
+    srv: ServerState,
+    viewer_cid: u64,
+    members: [str],
+) -> Vec<str> {
+    let viewer_op = hud_viewer_op_level(srv, viewer_cid)
+    let out: Vec<str> = Vec.with_capacity(members.len())
+    for i in 0u64..members.len() {
+        let m = members[i]
+        match hud_vanished_conn_for_name(srv, m) {
+            .Some(vcid) => {
+                if list_player_visible(srv, .Some(viewer_cid), viewer_op, vcid) {
+                    out.push(xb_api.own_str(m))
+                }
+            },
+            .None => out.push(xb_api.own_str(m)),
+        }
+    }
+    out
+}
+
+priv fn hud_encode_team_meta_body(
+    mut srv: ServerState,
+    team: xb_plugins.HostTeamMeta,
+) -> Option<xb_proto.PacketWriter> {
+    let meta = xb_proto.PacketWriter.with_capacity(64u64)
+    let enc_ok = try {
+        meta.write_nbt_network_tag(plugin_text_component_nbt(team.display_name))?
+        meta.write_nbt_network_tag(plugin_text_component_nbt(team.prefix))?
+        meta.write_nbt_network_tag(plugin_text_component_nbt(team.suffix))?
+        true
+    } catch {
+        err => {
+            srv.log_line("plugin team meta encode error: ${std.text.show(err)}")
+            false
+        },
+    }
+    if !enc_ok {
+        return .None
+    }
+    meta.write_varint(normalize_team_nametag_vis(team.nametag_vis).to_i32())
+    meta.write_varint(0)
+    let norm_color = normalize_team_color(team.color)
+    if norm_color <= 15u8 {
+        meta.write_bool(true)
+        meta.write_varint(norm_color.to_i32())
+    } else {
+        meta.write_bool(false)
+    }
+    meta.write_i8(normalize_team_flags(team.friendly_flags).to_i8())
+    .Some(move meta)
+}
+
+priv fn send_team_remove_to_opt(
+    mut srv: ServerState,
+    target_opt: Option<u64>,
+    team_name: str,
+) needs { xb_net.NetTransport } {
+    srv.writer.clear()
+    srv.writer.write_str(team_name)
+    srv.writer.write_i8(1i8) // Remove has no metadata or member count.
+    send_writer_to_opt(mut srv, target_opt, PLAY_CB_SET_PLAYER_TEAM_ID)
+}
+
+priv fn send_team_meta_to_opt_with_body(
+    mut srv: ServerState,
+    target_opt: Option<u64>,
+    team_name: str,
+    meta_bytes: [u8],
+    members: [str],
+    remove_first: bool,
+) needs { xb_net.NetTransport } {
+    if remove_first {
+        send_team_remove_to_opt(mut srv, target_opt, team_name)
+    }
+    srv.writer.clear()
+    srv.writer.write_str(team_name)
+    srv.writer.write_i8(0i8)
+    srv.writer.write_bytes(meta_bytes)
+    srv.writer.write_varint(members.len().to_i32())
+    for mi in 0u64..members.len() {
+        srv.writer.write_str(members[mi])
+    }
+    send_writer_to_opt(mut srv, target_opt, PLAY_CB_SET_PLAYER_TEAM_ID)
+}
+
+priv fn send_team_meta_encoded(
+    mut srv: ServerState,
+    target_opt: Option<u64>,
+    team: xb_plugins.HostTeamMeta,
+    meta_bytes: [u8],
+    remove_first: bool,
+) needs { xb_net.NetTransport } {
+    if !hud_team_has_vanished_member(srv, team.members.view_of()) {
+        send_team_meta_to_opt_with_body(
+            mut srv,
+            target_opt,
+            team.team_name,
+            meta_bytes,
+            team.members.view_of(),
+            remove_first,
+        )
+        return
+    }
+    match target_opt {
+        .Some(cid) => {
+            if srv.play_conns.contains(cid) {
+                let vis_members = hud_filter_team_members_for_viewer(srv, cid, team.members.view_of())
+                send_team_meta_to_opt_with_body(
+                    mut srv,
+                    .Some(cid),
+                    team.team_name,
+                    meta_bytes,
+                    vis_members.view_of(),
+                    remove_first,
+                )
+            }
+        },
+        .None => {
+            let conns = snapshot_play_conns(srv)
+            for ci in 0u64..conns.len() {
+                let vcid = conns[ci]
+                let vis_members = hud_filter_team_members_for_viewer(srv, vcid, team.members.view_of())
+                send_team_meta_to_opt_with_body(
+                    mut srv,
+                    .Some(vcid),
+                    team.team_name,
+                    meta_bytes,
+                    vis_members.view_of(),
+                    remove_first,
+                )
+            }
+        },
+    }
+}
+
+priv fn send_team_meta_pkt(
+    mut srv: ServerState,
+    target_opt: Option<u64>,
+    team: xb_plugins.HostTeamMeta,
+    remove_first: bool,
+) needs { xb_net.NetTransport } {
+    let .Some(meta) = hud_encode_team_meta_body(mut srv, team) else {
+        return
+    }
+    send_team_meta_encoded(mut srv, target_opt, team, meta.view_of(), remove_first)
+}
+
+priv fn send_team_leave_to_opt(
+    mut srv: ServerState,
+    target_opt: Option<u64>,
+    team_name: str,
+    members: [str],
+) needs { xb_net.NetTransport } {
+    if members.is_empty() {
+        return
+    }
+    srv.writer.clear()
+    srv.writer.write_str(team_name)
+    srv.writer.write_i8(4i8) // Leave has no metadata.
+    srv.writer.write_varint(members.len().to_i32())
+    for mi in 0u64..members.len() {
+        srv.writer.write_str(members[mi])
+    }
+    send_writer_to_opt(mut srv, target_opt, PLAY_CB_SET_PLAYER_TEAM_ID)
+}
+
+priv fn hud_write_team_visibility(
+    mut writer: xb_proto.PacketWriter,
+    team: xb_plugins.HostTeamMeta,
+    name: str,
+    visible: bool,
+) -> bool {
+    let count = 0i32
+    let first = 0u64
+    for i in 0..team.members.len() {
+        if ac_eq_ignore_case(team.members[i], name) {
+            if count == 0 { first = i }
+            count += 1
+        }
+    }
+    if count == 0 { return false }
+    writer.clear()
+    writer.write_str(team.team_name)
+    writer.write_i8(if visible { 3i8 } else { 4i8 })
+    writer.write_varint(count)
+    writer.write_str(team.members[first])
+    if count > 1 {
+        for i in (first + 1u64)..team.members.len() {
+            if ac_eq_ignore_case(team.members[i], name) {
+                writer.write_str(team.members[i])
+            }
+        }
+    }
+    true
+}
+
+priv fn hud_team_sync_visibility(
+    mut srv: ServerState,
+    viewer: u64,
+    target: u64,
+    visible: bool,
+) needs { xb_net.NetTransport } {
+    if viewer == target || srv.hot_plugins.team_sent.is_empty() { return }
+    let name = match srv.sessions.get_view(target) {
+        .Some(s) => s.name.clone(),
+        .None => return,
+    }
+    for i in 0..srv.hot_plugins.team_metas.len() {
+        let changed = {
+            let key = srv.hot_plugins.team_metas.keys_view()[i]
+            if !srv.hot_plugins.team_sent.contains(key) { continue }
+            let .Some(team) = srv.hot_plugins.team_metas.get_view(key) else { continue }
+            hud_write_team_visibility(mut srv.writer, team, name, visible)
+        }
+        if changed {
+            send_writer_to_opt(mut srv, .Some(viewer), PLAY_CB_SET_PLAYER_TEAM_ID)
+        }
+    }
+}
+
+priv fn evict_members_from_other_teams(
+    mut srv: ServerState,
+    keep_team: str,
+    new_members: [str],
+) needs { xb_net.NetTransport } {
+    if new_members.is_empty() || srv.hot_plugins.team_metas.is_empty() {
+        return
+    }
+    let other_names: Vec<str> = []
+    let tkeys = srv.hot_plugins.team_metas.keys_view()
+    for i in 0u64..tkeys.len() {
+        if tkeys[i] != keep_team {
+            other_names.push(xb_api.own_str(tkeys[i]))
+        }
+    }
+    for i in 0u64..other_names.len() {
+        let oname = other_names[i]
+        let removed: Vec<str> = []
+        let kept: Vec<str> = []
+        if srv.hot_plugins.team_metas.get_view(oname) is .Some(ot) {
+            for mi in 0u64..ot.members.len() {
+                let m = ot.members[mi]
+                if str_slice_contains(new_members, m) {
+                    removed.push(xb_api.own_str(m))
+                } else {
+                    kept.push(xb_api.own_str(m))
+                }
+            }
+        }
+        if !removed.is_empty() {
+            if srv.hot_plugins.team_metas.remove(oname) is .Some(ot) {
+                ot.members = move kept
+                srv.hot_plugins.team_metas.insert(xb_api.own_str(oname), move ot)
+            }
+            if srv.hot_plugins.team_sent.contains(oname) {
+                if !hud_team_has_vanished_member(srv, removed.view_of()) {
+                    send_team_leave_to_opt(mut srv, .None, oname, removed.view_of())
+                } else {
+                    let conns = snapshot_play_conns(srv)
+                    for ci in 0u64..conns.len() {
+                        let vcid = conns[ci]
+                        let vis_removed = hud_filter_team_members_for_viewer(srv, vcid, removed.view_of())
+                        if !vis_removed.is_empty() {
+                            send_team_leave_to_opt(mut srv, .Some(vcid), oname, vis_removed.view_of())
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn apply_plugin_set_team_meta(
+    mut srv: ServerState,
+    team_name: str,
+    display_name: str,
+    prefix: str,
+    suffix: str,
+    color: u8,
+    nametag_vis: u8,
+    friendly_flags: u8,
+    members: [str],
+) needs { xb_net.NetTransport } {
+    let owned_members = dedup_team_members(members)
+    let tm = xb_plugins.HostTeamMeta {
+        team_name: xb_api.own_str(team_name),
+        display_name: xb_api.own_str(display_name),
+        prefix: xb_api.own_str(prefix),
+        suffix: xb_api.own_str(suffix),
+        color: normalize_team_color(color),
+        nametag_vis: normalize_team_nametag_vis(nametag_vis),
+        friendly_flags: normalize_team_flags(friendly_flags),
+        members: move owned_members,
+    }
+    let already = srv.hot_plugins.team_sent.contains(team_name)
+    if already {
+        if srv.hot_plugins.team_metas.get_view(team_name) is .Some(prev) {
+            if host_team_meta_eq(prev, tm) {
+                return
+            }
+        }
+    }
+    let .Some(meta) = hud_encode_team_meta_body(mut srv, tm) else {
+        return
+    }
+    evict_members_from_other_teams(mut srv, team_name, tm.members.view_of())
+    send_team_meta_encoded(mut srv, .None, tm, meta.view_of(), already)
+    srv.hot_plugins.team_metas.insert(xb_api.own_str(team_name), move tm)
+    let _ = srv.hot_plugins.team_sent.insert(xb_api.own_str(team_name))
+}
+
+priv fn apply_plugin_remove_team(
+    mut srv: ServerState,
+    team_name: str,
+) needs { xb_net.NetTransport } {
+    let had_meta = srv.hot_plugins.team_metas.remove(team_name).is_some()
+    let had_sent = srv.hot_plugins.team_sent.remove(team_name)
+    if had_meta || had_sent {
+        send_team_remove_to_opt(mut srv, .None, team_name)
+    }
+}

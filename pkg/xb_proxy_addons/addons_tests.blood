@@ -1,0 +1,319 @@
+/// Targeted tests for addon policy logic.
+namespace xb_proxy_addons
+
+test "antibot enforces ping-before-join, per-ip cap, and CIDR blocking" {
+    let cfg = AntiBotConfig.new()
+    cfg.max_per_ip = 2
+    cfg.ping_before_join = true
+    cfg.ping_ttl_secs = 60
+    cfg.blocked_ips = ["198.51.100.0/24", "203.0.113.9"]
+    let fw = AntiBotFirewall.new(cfg)
+
+    assert fw.try_accept("198.51.100.7", 1000) is .Some(RejectReason.BlockedIp)
+    assert fw.try_accept("203.0.113.9", 1000) is .Some(RejectReason.BlockedIp)
+    assert fw.try_accept("10.0.0.1", 1000) is .None
+    assert fw.try_accept("10.0.0.1", 1001) is .None
+    assert fw.try_accept("10.0.0.1", 1002) is .Some(RejectReason.PerIpConcurrentCap)
+    assert fw.check_login_allowed("10.0.0.1", 1000) is .Some(RejectReason.PingRequired)
+    fw.record_status_ping("10.0.0.1", 1000)
+    assert fw.check_login_allowed("10.0.0.1", 1500) is .None
+    assert fw.check_login_allowed("10.0.0.1", 70000) is .Some(RejectReason.PingRequired)
+    assert fw.check_login_ratelimit("10.0.0.1", 2000, 3000) is .None
+    assert fw.check_login_ratelimit("10.0.0.1", 4000, 3000) is .Some(RejectReason.LoginCooldown)
+    fw.release("10.0.0.1")
+    assert fw.active_connections() == 1
+}
+
+test "plhide blacklist and whitelist matching" {
+    let cfg = PlHideConfig.disabled()
+    cfg.enabled = true
+    cfg.mode = "blacklist"
+    cfg.commands = ["plugins", "ver", "luckperms*"]
+    assert is_command_blocked("/plugins", cfg, false)
+    assert is_command_blocked("ver", cfg, false)
+    assert is_command_blocked("/luckperms user", cfg, false)
+    assert !is_command_blocked("/spawn", cfg, false)
+    assert !is_command_blocked("/plugins", cfg, true)
+
+    cfg.mode = "whitelist"
+    cfg.commands = ["spawn", "hub"]
+    assert is_command_blocked("/plugins", cfg, false)
+    assert !is_command_blocked("/spawn now", cfg, false)
+}
+
+test "commands dispatch returns structured actions" {
+    let ctx = CommandContext {
+        sender: "Alice",
+        is_console: true,
+        current_server: "lobby",
+        servers: ["lobby", "survival"],
+        players: ["Alice", "Bob"],
+        via_min: 763,
+        via_max: 779,
+    }
+    let r1 = dispatch("/server survival", ctx)
+    assert r1.handled && r1.switch_target == "survival"
+    let r2 = dispatch("kick Bob griefing", ctx)
+    assert r2.handled && r2.kick_target == "Bob" && r2.kick_reason == "griefing"
+    let r3 = dispatch("stop", ctx)
+    assert r3.handled && r3.stop
+    let r_end = dispatch("end", ctx)
+    assert r_end.handled && r_end.stop
+    let r_shutdown = dispatch("shutdown", ctx)
+    assert r_shutdown.handled && r_shutdown.stop
+    let r4 = dispatch("not_a_proxy_command", ctx)
+    assert !r4.handled
+    assert is_proxy_command("server")
+    assert !is_proxy_command("stop")
+    assert !is_proxy_command("end")
+    assert !is_proxy_command("shutdown")
+
+    let r_send = dispatch("/send Alice survival", ctx)
+    assert r_send.handled && r_send.send_target == "Alice" && r_send.send_server == "survival"
+    assert r_send.switch_target == "" && r_send.notify_target == "" && r_send.notify_target_msg == ""
+    let r_send_all = dispatch("/send all SURVIVAL", ctx)
+    assert r_send_all.handled && r_send_all.send_target == "all" && r_send_all.send_server == "survival"
+    let r_send_cur = dispatch("/send current lobby", ctx)
+    assert r_send_cur.handled && r_send_cur.send_target == "current" && r_send_cur.send_server == "lobby"
+    let r_send_msg = dispatch("/send Alice hello there", ctx)
+    assert r_send_msg.handled && r_send_msg.send_target == "" && r_send_msg.send_server == ""
+    assert r_send_msg.notify_target == "" && r_send_msg.notify_target_msg == ""
+
+    let player_ctx = CommandContext {
+        sender: "Alice",
+        is_console: false,
+        current_server: "lobby",
+        servers: ["lobby", "survival"],
+        players: ["Alice", "Bob"],
+        via_min: 763,
+        via_max: 779,
+    }
+    let p_stop = dispatch("/stop", player_ctx)
+    assert !p_stop.handled && !p_stop.stop
+    let p_end = dispatch("/end", player_ctx)
+    assert !p_end.handled && !p_end.stop
+    let p_shutdown = dispatch("/shutdown", player_ctx)
+    assert !p_shutdown.handled && !p_shutdown.stop
+}
+
+test "permissions JSON parser grants wildcard and denies others" {
+    let json = "{\"default_group\":\"default\",\"groups\":{\"default\":[\"beichen.proxy.server\"],\"admin\":[\"*\"]},\"users\":{\"Alice\":[\"group:admin\"],\"Bob\":[\"beichen.proxy.hub\"]}}"
+    let store = PermissionStore.from_json(true, json)
+    assert store.has_permission("Alice", "beichen.proxy.kick")
+    assert store.has_permission("Bob", "beichen.proxy.hub")
+    assert !store.has_permission("Bob", "beichen.proxy.kick")
+    assert store.has_permission("Carol", "beichen.proxy.server")
+    assert !store.has_permission("Carol", "beichen.proxy.kick")
+    let disabled = PermissionStore.new(false, "default")
+    assert !disabled.has_permission("Carol", "anything")
+    assert disabled.check_permission("Carol", "anything") is .None
+}
+
+test "telemetry client meta round trips and rejects tampering" {
+    provide { xb_ossl.Ossl } {
+    let secret = std.bytes.of_str("proxy-telemetry-secret")
+    let meta = ClientMeta { protocol_version: 769, is_bedrock: false, translator_kind: TRANSLATOR_KIND_BEICHEN_VIA }
+    let wire_opt = encode_client_meta(meta, secret.view_of())
+    let .Some(wire) = wire_opt else { assert false; return }
+    assert wire.len() == 23
+    let back = decode_and_verify_client_meta(wire.view_of(), secret.view_of())
+    let .Some(m) = back else { assert false; return }
+    assert m.protocol_version == 769 && !m.is_bedrock && m.translator_kind == TRANSLATOR_KIND_BEICHEN_VIA
+    let bad = std.bytes.of_str("wrong-secret")
+    assert decode_and_verify_client_meta(wire.view_of(), bad.view_of()) is .None
+    wire[3] = wire[3] ^ 1u8
+    assert decode_and_verify_client_meta(wire.view_of(), secret.view_of()) is .None
+
+    }
+}
+
+test "moderation duration parsing and formatting handle edge cases" {
+    assert parse_duration_ms("30s") is .Some(30_000i64)
+    assert parse_duration_ms("10m") is .Some(600_000i64)
+    assert parse_duration_ms("2h") is .Some(7_200_000i64)
+    assert parse_duration_ms("7d") is .Some(604_800_000i64)
+    assert parse_duration_ms("1w") is .Some(604_800_000i64)
+    assert parse_duration_ms("1d12h") is .Some(129_600_000i64)
+    assert parse_duration_ms("2H30M15S") is .Some(9_015_000i64)
+    assert parse_duration_ms("") is .None
+    assert parse_duration_ms("0s") is .None
+    assert parse_duration_ms("-5m") is .None
+    assert parse_duration_ms("10") is .None
+    assert parse_duration_ms("10x") is .None
+    assert parse_duration_ms("999999999w") is .None
+    assert format_duration_ms(0i64) == "permanent"
+    assert format_duration_ms(500i64) == "1s"
+    assert format_duration_ms(600_000i64) == "10m"
+    assert format_duration_ms(129_600_000i64) == "1d 12h"
+}
+
+test "moderation store enforces bans, ipbans, mutes, expiry, and JSON round trip" {
+    let s = ModerationStore.new(true)
+    let now = 1_700_000_000_000i64
+    let _ = s.tempban("Target", "203.0.113.10", "Staff1", 600_000i64, "griefing", now)
+    assert s.check_ban("target", "", now + 1000i64) is .Some(_)
+    assert s.check_ban("target", "", now + 600_000i64) is .None
+    let _ = s.ban("Target2", "203.0.113.11", now, "Staff1", "cheats")
+    let _ = s.ipban("AltUser", "198.51.100.5", now, "Staff1", "evading")
+    let _ = s.tempmute("Speaker", "Staff1", 300_000i64, "spam", now)
+    let _ = s.warn("Speaker", "Staff1", "be nice", now)
+    let _ = s.kick("Speaker", "Staff1", "calm down", now)
+
+    let json_opt = s.take_dirty_json()
+    let .Some(json) = json_opt else { assert false; return }
+    assert s.take_dirty_json() is .None
+
+    let loaded = ModerationStore.from_json(true, json)
+    assert loaded.check_ban("Target2", "", now + 1000i64) is .Some(_)
+    assert loaded.check_ban("Unknown", "198.51.100.5", now + 1000i64) is .Some(_)
+    assert loaded.check_ban("AltUser", "", now + 1000i64) is .Some(_)
+    assert loaded.check_mute("speaker", now + 1000i64) is .Some(_)
+    assert loaded.check_mute("speaker", now + 300_000i64) is .None
+    assert loaded.unban("198.51.100.5", "Staff2", now + 2000i64)
+    assert loaded.check_ban("AltUser", "198.51.100.5", now + 3000i64) is .None
+    assert loaded.unban("Target2", "Staff2", now + 2000i64)
+    assert loaded.check_ban("Target2", "", now + 3000i64) is .None
+
+    let summary = loaded.check_summary("Speaker", now + 500_000i64)
+    assert summary.len() == 4 && summary[3].contains("Warnings: 1")
+    let hist = loaded.history_lines("Speaker", 10u64, now + 500_000i64)
+    assert hist.len() == 4 && hist[1].contains("kick")
+
+    let broken = ModerationStore.from_json(true, "{bad json")
+    assert broken.records.len() == 0
+}
+
+test "moderation commands never broadcast globally and use staff_notify" {
+    let ctx = CommandContext {
+        sender: "Staff1",
+        is_console: false,
+        current_server: "lobby",
+        servers: ["lobby"],
+        players: ["Staff1", "Staff2", "Target", "Regular"],
+        via_min: 763,
+        via_max: 779,
+    }
+    let cmds = [
+        "/tempban Target 10m test",
+        "/ban Target permanent test",
+        "/ipban 198.51.100.7 alt",
+        "/unban Target",
+        "/pardon Target",
+        "/mute Target spam",
+        "/tempmute Target 5m spam",
+        "/unmute Target",
+        "/warn Target behave",
+        "/kick Target bye",
+    ]
+    for i in 0..cmds.len() {
+        let r = dispatch(cmds[i], ctx)
+        assert r.handled
+        assert r.broadcast == ""
+        assert r.staff_notify_perm.starts_with("ab.notify.")
+        assert r.staff_notify_msg.len() > 0
+        assert r.mod_action.len() > 0
+    }
+    let rc = dispatch("/check Target", ctx)
+    assert rc.handled && rc.broadcast == "" && rc.staff_notify_msg == "" && rc.mod_action == "check"
+    let rh = dispatch("/history Target", ctx)
+    assert rh.handled && rh.broadcast == "" && rh.staff_notify_msg == "" && rh.mod_action == "history"
+    let ra = dispatch("/alert global_ping", ctx)
+    assert ra.handled && ra.broadcast == "global_ping" && ra.staff_notify_msg == ""
+}
+
+test "permissions staff group, inheritance cycles, and notify fail-closed" {
+    let json = "{\"default_group\":\"default\",\"groups\":{\"default\":[\"beichen.proxy.server\"],\"helper\":[\"group:default\",\"ab.notify.warn\"],\"staff\":[\"group:helper\",\"beichen.mod.tempban\",\"beichen.mod.kick\",\"beichen.mod.notify\"],\"loop_a\":[\"group:loop_b\",\"beichen.mod.check\"],\"loop_b\":[\"group:loop_a\",\"beichen.mod.history\"]},\"users\":{\"Staff1\":[\"group:staff\"],\"Staff2\":[\"ab.notify.tempban\"],\"Helper\":[\"group:helper\"],\"Looper\":[\"group:loop_a\"],\"Regular\":[\"group:default\"]}}"
+    let store = PermissionStore.from_json(true, json)
+    assert store.has_command_permission("Staff1", "tempban")
+    assert store.has_command_permission("Staff1", "kick")
+    assert store.has_notify_permission("Staff1", "ab.notify.tempban")
+    assert store.has_notify_permission("Staff2", "ab.notify.tempban")
+    assert !store.has_notify_permission("Staff2", "ab.notify.kick")
+    assert store.has_notify_permission("Helper", "ab.notify.warn")
+    assert !store.has_notify_permission("Regular", "ab.notify.tempban")
+    assert !store.has_notify_permission("Regular", "ab.notify.kick")
+    assert !store.has_command_permission("Regular", "tempban")
+    assert !store.has_command_permission("Regular", "kick")
+    assert store.has_command_permission("Looper", "check")
+    assert store.has_command_permission("Looper", "history")
+    assert !store.has_command_permission("Looper", "ban")
+
+    let disabled = PermissionStore.new(false, "default")
+    assert !disabled.has_notify_permission("Regular", "ab.notify.tempban")
+    assert !disabled.has_command_permission("Regular", "tempban")
+}
+
+test "hub and lobby dispatch pass through when empty, single, or already at hub" {
+    let empty_ctx = CommandContext {
+        sender: "Alice",
+        is_console: false,
+        current_server: "lobby",
+        servers: [],
+        players: ["Alice"],
+        via_min: 763,
+        via_max: 779,
+    }
+    assert !dispatch("/hub", empty_ctx).handled
+    assert !dispatch("/lobby", empty_ctx).handled
+
+    let single_ctx = CommandContext {
+        sender: "Alice",
+        is_console: false,
+        current_server: "game",
+        servers: ["lobby"],
+        players: ["Alice"],
+        via_min: 763,
+        via_max: 779,
+    }
+    assert !dispatch("/hub", single_ctx).handled
+    assert !dispatch("/lobby", single_ctx).handled
+
+    let at_hub_ctx = CommandContext {
+        sender: "Alice",
+        is_console: false,
+        current_server: "HUB2",
+        servers: ["hub2", "old_lobby"],
+        players: ["Alice"],
+        via_min: 763,
+        via_max: 779,
+    }
+    assert !dispatch("/hub", at_hub_ctx).handled
+    assert !dispatch("/lobby", at_hub_ctx).handled
+
+    let reversed_ctx = CommandContext {
+        sender: "Alice",
+        is_console: false,
+        current_server: "old_lobby",
+        servers: ["", "Hub2", "old_lobby"],
+        players: ["Alice"],
+        via_min: 763,
+        via_max: 779,
+    }
+    let r_hub = dispatch("/hub", reversed_ctx)
+    assert r_hub.handled && r_hub.switch_target == "Hub2"
+    let r_lobby = dispatch("/lobby", reversed_ctx)
+    assert r_lobby.handled && r_lobby.switch_target == "Hub2"
+
+    let console_empty = CommandContext {
+        sender: "CONSOLE",
+        is_console: true,
+        current_server: "hub2",
+        servers: ["", "  "],
+        players: [],
+        via_min: 763,
+        via_max: 779,
+    }
+    assert !dispatch("hub", console_empty).handled
+
+    let console_ctx = CommandContext {
+        sender: "CONSOLE",
+        is_console: true,
+        current_server: "hub2",
+        servers: ["hub2", "old_lobby"],
+        players: ["Alice"],
+        via_min: 763,
+        via_max: 779,
+    }
+    let r_con = dispatch("hub", console_ctx)
+    assert r_con.handled && r_con.switch_target == "hub2"
+}

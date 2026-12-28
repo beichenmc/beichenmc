@@ -105,6 +105,9 @@ pub const FALLBACK_CHAINMAIL_BOOTS: u32 = 153u32
 pub const FALLBACK_TURTLE_HELMET: u32 = 154u32
 pub const FALLBACK_GOLDEN_SWORD: u32 = 155u32
 pub const FALLBACK_GOLDEN_AXE: u32 = 156u32
+pub const FALLBACK_WRITABLE_BOOK: u32 = 157u32
+pub const FALLBACK_WRITTEN_BOOK: u32 = 158u32
+pub const FALLBACK_WIND_CHARGE: u32 = 159u32
 
 // ---------------------------------------------------------------------------
 // Item registry & fallback resolution
@@ -201,6 +204,9 @@ priv fn fallback_item_id_by_name(name: str) -> Option<u32> {
         "turtle_helmet" => .Some(FALLBACK_TURTLE_HELMET),
         "golden_sword" => .Some(FALLBACK_GOLDEN_SWORD),
         "golden_axe" => .Some(FALLBACK_GOLDEN_AXE),
+        "writable_book" => .Some(FALLBACK_WRITABLE_BOOK),
+        "written_book" => .Some(FALLBACK_WRITTEN_BOOK),
+        "wind_charge" => .Some(FALLBACK_WIND_CHARGE),
         _ => .None,
     }
 }
@@ -291,6 +297,9 @@ priv fn fallback_item_name_by_id(id: u32) -> str {
         FALLBACK_TURTLE_HELMET => "minecraft:turtle_helmet",
         FALLBACK_GOLDEN_SWORD => "minecraft:golden_sword",
         FALLBACK_GOLDEN_AXE => "minecraft:golden_axe",
+        FALLBACK_WRITABLE_BOOK => "minecraft:writable_book",
+        FALLBACK_WRITTEN_BOOK => "minecraft:written_book",
+        FALLBACK_WIND_CHARGE => "minecraft:wind_charge",
         _ => "",
     }
 }
@@ -307,8 +316,8 @@ priv fn fallback_max_stack(name: str) -> u8 {
         | "iron_helmet" | "iron_chestplate" | "iron_leggings" | "iron_boots"
         | "diamond_helmet" | "diamond_chestplate" | "diamond_leggings" | "diamond_boots"
         | "netherite_helmet" | "netherite_chestplate" | "netherite_leggings" | "netherite_boots"
-        | "turtle_helmet" => 1u8,
-        "ender_pearl" => 16u8,
+        | "turtle_helmet" | "writable_book" => 1u8,
+        "ender_pearl" | "written_book" => 16u8,
         "honey_bottle" => 16u8,
         "milk_bucket" | "mushroom_stew" | "rabbit_stew" | "beetroot_soup" | "suspicious_stew" => 1u8,
         _ => 64u8,
@@ -559,13 +568,14 @@ priv fn send_set_cursor_item(
     send_packet_from_writer(mut srv, conn_id, xb_proto.PLAY_CB_SET_CURSOR_ITEM)
 }
 
-priv fn send_update_mob_effect(
+priv fn send_update_mob_effect_with_blend(
     mut srv: ServerState,
     conn_id: xb_net.ConnId,
     entity_id: i32,
     inst: xb_player.EffectInstance,
+    blend: bool,
 ) -> bool needs { xb_net.NetTransport } {
-    let flags: u8 = xb_proto.MOB_EFFECT_BLEND
+    let flags: u8 = if blend { xb_proto.MOB_EFFECT_BLEND } else { 0u8 }
     if inst.ambient { flags = flags | xb_proto.MOB_EFFECT_AMBIENT }
     if inst.show_particles { flags = flags | xb_proto.MOB_EFFECT_VISIBLE }
     if inst.show_icon { flags = flags | xb_proto.MOB_EFFECT_SHOW_ICON }
@@ -578,6 +588,15 @@ priv fn send_update_mob_effect(
         flags,
     }.encode(mut srv.writer)
     send_packet_from_writer(mut srv, conn_id, xb_proto.PLAY_CB_UPDATE_MOB_EFFECT)
+}
+
+priv fn send_update_mob_effect(
+    mut srv: ServerState,
+    conn_id: xb_net.ConnId,
+    entity_id: i32,
+    inst: xb_player.EffectInstance,
+) -> bool needs { xb_net.NetTransport } {
+    send_update_mob_effect_with_blend(mut srv, conn_id, entity_id, inst, true)
 }
 
 priv fn send_remove_mob_effect(
@@ -594,10 +613,11 @@ priv fn send_remove_mob_effect(
     send_packet_from_writer(mut srv, conn_id, xb_proto.PLAY_CB_REMOVE_MOB_EFFECT)
 }
 
-priv fn send_player_abilities_for_mode(
+priv fn send_player_abilities_state(
     mut srv: ServerState,
     conn_id: xb_net.ConnId,
     mode: xb_player.GameMode,
+    flying: bool,
 ) -> bool needs { xb_net.NetTransport } {
     let invuln = mode.is_invulnerable()
     let fly = mode.allows_flying()
@@ -605,13 +625,25 @@ priv fn send_player_abilities_for_mode(
     srv.writer.clear()
     xb_proto.PlayerAbilities {
         invulnerable: invuln,
-        flying: false,
+        flying: fly && flying,
         can_fly: fly,
         instabuild: insta,
         flying_speed: 0.05,
         walking_speed: 0.1,
     }.encode(mut srv.writer)
     send_packet_from_writer(mut srv, conn_id, xb_proto.PLAY_CB_PLAYER_ABILITIES)
+}
+
+priv fn send_player_abilities_for_mode(
+    mut srv: ServerState,
+    conn_id: xb_net.ConnId,
+    mode: xb_player.GameMode,
+) -> bool needs { xb_net.NetTransport } {
+    let flying = mode == .Spectator || match srv.sessions.get_view(conn_id.raw) {
+        .Some(ps) => ps.flying && mode.allows_flying(),
+        .None => false,
+    }
+    send_player_abilities_state(mut srv, conn_id, mode, flying)
 }
 
 pub fn broadcast_all_play(
@@ -697,12 +729,60 @@ priv fn broadcast_writer_except(
     srv.tx_buf = move buf
 }
 
-priv fn broadcast_remove_entities_except(
+// Both player types fire from the same unit aim vector. Apply spread before
+// scaling by draw speed, then inherit the shooter's motion.
+priv fn launch_arrow_velocity(
+    mut rng: xb_rng.XoroshiroRandom, mut proj: xb_combat.Projectile,
+    speed: f32, vx: f64, vy: f64, vz: f64, grounded: bool,
+) {
+    let len = (proj.vx * proj.vx + proj.vy * proj.vy + proj.vz * proj.vz).sqrt()
+    let spread = 0.0172275f64
+    proj.vx = (proj.vx / len + (rng.next_double() - rng.next_double()) * spread) * speed.to_f64()
+    proj.vy = (proj.vy / len + (rng.next_double() - rng.next_double()) * spread) * speed.to_f64()
+    proj.vz = (proj.vz / len + (rng.next_double() - rng.next_double()) * spread) * speed.to_f64()
+    if std.f64.is_finite(vx) && std.f64.is_finite(vy) && std.f64.is_finite(vz) {
+        proj.vx += vx
+        if !grounded { proj.vy += vy }
+        proj.vz += vz
+    }
+}
+
+// Item handlers own their session while mutating it. Put it back for the
+// synchronous spawn scan: the launcher is both a viewer and a tracked player.
+priv fn launch_player_projectile(
     mut srv: ServerState,
-    entity_id: i32,
-    exclude_conn_raw: u64,
-) needs { xb_net.NetTransport } {
-    tr_remove_entity(mut srv, entity_id)
+    move s: Session,
+    move proj: xb_combat.Projectile,
+    type_id: i32,
+) -> Option<Session> needs { xb_net.NetTransport } {
+    let cid = s.conn_id.raw
+    srv.sessions.insert(cid, move s)
+    launch_projectile_wire(mut srv, move proj, type_id)
+    srv.sessions.remove(cid)
+}
+
+priv fn launch_player_extra(
+    mut srv: ServerState,
+    move s: Session,
+    kind: str,
+    y: f64,
+    move nbt: xb_nbt.NbtCompound,
+) -> Option<Session> needs { xb_net.NetTransport } {
+    let cid = s.conn_id.raw
+    let x = s.x
+    let z = s.z
+    srv.sessions.insert(cid, move s)
+    let previous = srv.stage8.pending_dim
+    srv.stage8.pending_dim = s8_dim_to_u8(stage10_player_dim(srv.stage10, cid))
+    let payload: Option<xb_nbt.NbtCompound> = .Some(move nbt)
+    let res = s8_summon_extra(mut srv, kind, x, y, z, payload)
+    srv.stage8.pending_dim = previous
+    if res is .Ok(_) && srv.stage8.last_summon_eid > 0i32 && kind != "minecraft:wind_charge" {
+        if payload is .Some(saved) {
+            srv.stage7.extra_summon_nbt.insert(srv.stage8.last_summon_eid.cast_unsigned(), move saved)
+        }
+    }
+    srv.sessions.remove(cid)
 }
 
 priv fn launch_projectile_wire(
@@ -748,12 +828,12 @@ priv fn launch_projectile_wire(
         item_count: 0u8,
         pickup_delay: 0u16,
     })
-    let proj_dim = srv.stage8.pending_dim
+    let proj_dim = pd_entity_world_u8(srv, owner_id)
     tr_note_table_entity(mut srv, eid, proj_dim, entity_type_id)
     send_entity_motion_all(mut srv, eid, pvx, pvy, pvz)
     tr_reconcile_all_now(mut srv)
     tr_mark_all_scan_now(mut srv)
-    game_event_dispatch(mut srv, srv.active_dim, GE_PROJECTILE_SHOOT, px, py, pz, owner_id)
+    game_event_dispatch(mut srv, proj_dim, GE_PROJECTILE_SHOOT, px, py, pz, owner_id)
     srv.projectiles.push(move proj)
 }
 
@@ -815,28 +895,6 @@ priv fn parse_gamemode(raw: str) -> Option<xb_player.GameMode> {
     }
 }
 
-priv fn parse_damage_kind(raw: str) -> xb_combat.DamageKind {
-    let n = if raw.starts_with("minecraft:") { raw[10..raw.len()] } else { raw }
-    match n {
-        "player_attack" => .PlayerAttack,
-        "arrow" => .Arrow,
-        "trident" => .Trident,
-        "magic" => .Magic,
-        "fall" => .Fall,
-        "fire" => .Fire,
-        "lava" => .Lava,
-        "void" | "out_of_world" => .Void,
-        "starve" => .Starve,
-        "wither" => .Wither,
-        "poison" => .Poison,
-        "kinetic" => .Kinetic,
-        "explosion" => .Explosion,
-        "ender_pearl" => .EnderPearl,
-        "freeze" => .Freeze,
-        _ => .Generic,
-    }
-}
-
 priv fn damage_type_wire_id(srv: ServerState, kind: xb_combat.DamageKind) -> i32 {
     let name = match kind {
         .PlayerAttack => "minecraft:player_attack",
@@ -854,11 +912,20 @@ priv fn damage_type_wire_id(srv: ServerState, kind: xb_combat.DamageKind) -> i32
         .Poison => "minecraft:magic",
         .Kinetic => "minecraft:fly_into_wall",
         .Explosion => "minecraft:explosion",
-        .EnderPearl => "minecraft:fall",
+        .EnderPearl => "minecraft:ender_pearl",
         .Generic => "minecraft:generic",
         .Freeze => "minecraft:freeze",
     }
-    (srv.synced_registries.entry_index("minecraft:damage_type", name) ?? 0u32).cast_signed()
+    if srv.synced_registries.entry_index("minecraft:damage_type", name) is .Some(id) {
+        return id.cast_signed()
+    }
+    if kind == .EnderPearl {
+        if srv.synced_registries.entry_index("minecraft:damage_type", "minecraft:fall") is .Some(fall) {
+            return fall.cast_signed()
+        }
+        return (srv.synced_registries.entry_index("minecraft:damage_type", "minecraft:generic") ?? 0u32).cast_signed()
+    }
+    0
 }
 
 priv fn armor_profile_for_session(srv: ServerState, s: Session) -> xb_combat.ArmorProfile {
@@ -896,6 +963,11 @@ priv fn armor_profile_for_damage(
             0.0,
         ).to_f32()
         kb_res += ebr
+    }
+    if kind != .Explosion {
+        kb_res += attr_effective_for_session(srv, s, "knockback_resistance", AttrSyncSpec {
+            fallback_id: 20, default_base: 0.0, min_val: 0.0, max_val: 1.0, creative_bonus: 0.0, creative_kind: 0u8,
+        }).to_f32()
     }
     let kb_clamped = if kb_res < 0.0f32 { 0.0f32 } else if kb_res > 1.0f32 { 1.0f32 } else { kb_res }
     xb_combat.ArmorProfile.new(armor, toughness, kb_clamped, res_lvl, epf)
@@ -1094,15 +1166,12 @@ pub fn on_player_enter_play_pvp(
     let _ = send_container_content(mut srv, s.conn_id, s.inventory)
     let _ = send_set_held_slot(mut srv, s.conn_id, s.inventory.selected.to_i8())
     let _ = send_player_attributes_full(mut srv, s.conn_id, s)
-    let _ = send_set_time(
-        mut srv,
-        s.conn_id,
-        srv.stage7.world_time.world_age,
-        srv.stage7.world_time.day_time,
-        srv.hot_plugins.world_gamerule_bool(srv.hot_plugins.player_world_of(s.conn_id.raw), "doDaylightCycle", srv.stage7.gamerules.do_daylight_cycle),
-    )
     let _ = send_set_experience(mut srv, s.conn_id, s.xp_progress, s.xp_level, s.xp_total)
     broadcast_player_metadata_full(mut srv, s)
+    if s.vitals.gamemode == .Spectator {
+        s.flying = true
+        let _ = gm_send_flags_update(mut srv, mut s, true)
+    }
     // Trackers are reconciled after session insert (`tr_mark_all_scan_now`), where
     // `tr_send_add` delivers `AddEntity` -> metadata -> attributes -> equipment in order.
 }
@@ -1212,11 +1281,151 @@ priv fn apply_totem_save_to_session(
     flush_player_metadata_if_dirty(mut srv, mut s)
 }
 
+/// Applies an intentional staff or plugin game-mode change, finalizing any
+/// active temporary mode window first so creative items and prior state cannot
+/// leak across the transition, while still emitting client/observer updates.
+pub fn set_session_game_mode_safe(
+    mut srv: ServerState,
+    mut s: Session,
+    gm: xb_player.GameMode,
+) needs { xb_net.NetTransport } {
+    let prev_mode = s.vitals.gamemode
+    let prev_flying = s.flying
+    let saved_before = mode_window_saved_mode(srv, s)
+    if prev_mode != .Creative && saved_before == prev_mode {
+        set_session_game_mode(mut srv, mut s, gm)
+        return
+    }
+    let eq_before = capture_player_equipment_if_observed(srv, s)
+    mode_window_finalize(mut srv, mut s)
+    let finalized_mode = s.vitals.gamemode
+    let finalized_flying = s.flying
+    // Restore pre-finalize mode/flight briefly so `set_session_game_mode`
+    // emits full client, tab-list, ability, and observer updates for `gm`.
+    s.vitals.gamemode = prev_mode
+    s.flying = prev_flying
+    set_session_game_mode(mut srv, mut s, gm)
+    if gm == prev_mode {
+        let eff_flying = gm == .Spectator || (s.flying && gm.allows_flying())
+        s.flying = eff_flying
+        if finalized_mode != prev_mode || finalized_flying != prev_flying {
+            let _ = send_player_abilities_state(mut srv, s.conn_id, gm, eff_flying)
+        }
+    }
+    let _ = xb_menu.bump_state(mut s.inventory)
+    let _ = send_container_content(mut srv, s.conn_id, s.inventory)
+    let _ = send_set_cursor_item(mut srv, s.conn_id, s.inventory.cursor)
+    if s.open_container_id != 0 {
+        let _ = wi_send_open_content(mut srv, mut s)
+    }
+    broadcast_player_equipment_diff_snap(mut srv, s, eq_before.view_of())
+    sync_player_attributes_if_changed(mut srv, mut s)
+    flush_player_metadata_if_dirty(mut srv, mut s)
+}
+
+priv fn send_combat_kill(mut srv: ServerState, conn: xb_net.ConnId, eid: i32, screen: xb_proto.TextComponent) needs { xb_net.NetTransport } {
+    srv.writer.clear()
+    let enc_ok = try {
+        xb_proto.PlayerCombatKill {
+            player_id: eid,
+            message: screen.clone(),
+        }.encode(mut srv.writer)?
+        true
+    } catch {
+        err => {
+            srv.log_line("combat kill encode error: ${std.text.show(err)}")
+            false
+        },
+    }
+    if enc_ok {
+        let _ = send_packet_from_writer(mut srv, conn, xb_proto.PLAY_CB_PLAYER_COMBAT_KILL)
+    }
+}
+
 pub fn handle_player_death(
     mut srv: ServerState,
     mut s: Session,
     death_msg: str,
 ) needs { xb_net.NetTransport } {
+    let component = combat_death_component(srv, s, "generic", -1, -1)
+    handle_player_death_with_killer(mut srv, mut s, death_msg, 0u64, "", component)
+}
+
+priv fn combat_death_component(
+    srv: ServerState, s: Session, cause: str, causing: i32, direct: i32,
+) -> xb_proto.TextComponent {
+    let source = if causing >= 0 { causing } else { direct }
+    let player = srv.entity_to_conn.lookup(source)
+    let key = match cause {
+        "player_attack" | "mob_attack" | "mob_attack_no_aggro" => if player.is_some() { "player" } else { "mob" },
+        "generic_kill" => "genericKill",
+        "out_of_world" | "void" => "outOfWorld",
+        "in_fire" => "inFire",
+        "on_fire" => "onFire",
+        "hot_floor" => "hotFloor",
+        "fly_into_wall" => "flyIntoWall",
+        "in_wall" => "inWall",
+        "sweet_berry_bush" => "sweetBerryBush",
+        "player_explosion" => "explosion.player",
+        "indirect_magic" => "indirectMagic",
+        "sonic_boom" => "sonic_boom",
+        "poison" => "magic",
+        _ => cause,
+    }
+    let args: Vec<xb_proto.TextComponent> = [xb_proto.TextComponent.plain(s.name)]
+    let suffix = ""
+    if player is .Some(cid) && srv.sessions.get_view(cid) is .Some(killer) {
+        args.push(xb_proto.TextComponent.plain(killer.name))
+        let slot = slot_for_hand(killer, 0)
+        if killer.inventory.slots[slot].components.get_str("minecraft:custom_name") is .Some(name) && !name.is_empty() {
+            suffix = ".item"
+            args.push(xb_proto.TextComponent.translatable("chat.square_brackets", [xb_proto.TextComponent.plain(name)]))
+        }
+    } else if source >= 0 {
+        let id = entity_type_name_for_stat(srv, source)
+        if id.starts_with("minecraft:") {
+            let path = id[10..id.len()]
+            args.push(xb_proto.TextComponent.translatable("entity.minecraft.$path", []))
+        }
+    } else if srv.extra.combat_windows.lookup(s.conn_id.raw) is .Some(window)
+        && window.last_player >= 0 && srv.tick <= window.last_player_tick + 100u64 {
+        let name = player_name_for_entity(srv, window.last_player)
+        if !name.is_empty() {
+            args.push(xb_proto.TextComponent.plain(name))
+            suffix = ".player"
+        }
+    }
+    xb_proto.TextComponent.translatable("death.attack.${key}${suffix}", args)
+}
+
+priv fn handle_player_death_with_killer(
+    mut srv: ServerState,
+    mut s: Session,
+    death_msg: str,
+    killer_conn: u64,
+    killer_name: str,
+    move component: xb_proto.TextComponent,
+) needs { xb_net.NetTransport } {
+    let mode_before_finalize = s.vitals.gamemode
+    let flying_before_finalize = s.flying
+    if mode_before_finalize == .Creative || mode_window_saved_mode(srv, s) != mode_before_finalize {
+        let eq_before_finalize = capture_player_equipment_if_observed(srv, s)
+        mode_window_finalize(mut srv, mut s)
+        let restored_mode = s.vitals.gamemode
+        let restored_flying = restored_mode == .Spectator || (s.flying && restored_mode.allows_flying())
+        s.flying = restored_flying
+        if restored_mode != mode_before_finalize || restored_flying != flying_before_finalize {
+            let _ = send_player_abilities_state(mut srv, s.conn_id, restored_mode, restored_flying)
+            if restored_mode != mode_before_finalize {
+                broadcast_game_mode(mut srv, s)
+                srv.writer.clear()
+                xb_proto.GameEvent { event: 3u8, param: restored_mode.to_wire_u8().to_f32() }.encode(mut srv.writer)
+                let _ = send_packet_from_writer(mut srv, s.conn_id, xb_proto.PLAY_CB_GAME_EVENT)
+            }
+            sync_player_attributes_if_changed(mut srv, mut s)
+        }
+        broadcast_player_equipment_diff_snap(mut srv, s, eq_before_finalize.view_of())
+    }
     if s.inventory.sleeping {
         wi_stop_sleeping(mut srv, mut s, true, true)
     }
@@ -1228,8 +1437,11 @@ pub fn handle_player_death(
     stats_set_custom(mut srv, s.name, "minecraft:time_since_death", 0)
     s.vitals.health = 0.0f32
     s.vitals.absorption = 0.0f32
+    s.vitals.fire_ticks = 0
     s.vitals.dead = true
-    s.last_death = .Some((srv.active_dim, xb_math.BlockPos.new(floor_to_i32(s.x), floor_to_i32(s.y), floor_to_i32(s.z))))
+    let death_dim_enum = stage10_player_dim(srv.stage10, s.conn_id.raw)
+    let death_dim = s8_dim_to_u8(death_dim_enum)
+    s.last_death = .Some((death_dim, xb_math.BlockPos.new(floor_to_i32(s.x), floor_to_i32(s.y), floor_to_i32(s.z))))
     s.shield_blocking = false
     s.is_using_item = false
     s.use_item_ticks_remaining = 0
@@ -1263,95 +1475,38 @@ pub fn handle_player_death(
     } else {
         ""
     }
-    if srv.stage7.gamerules.keep_inventory {
-        let overflow = xb_menu.return_cursor_and_craft_grid_or_drop(mut s.inventory)
-        for elem in mut overflow {
-            let ov = std.mem.replace(mut elem, xb_menu.ItemStack.empty())
-            let _ = throw_item(mut srv, s, move ov)
-        }
-    } else if !srv.hot_plugins.is_empty() && s.vitals.gamemode != .Spectator {
-        let dropped = xb_menu.drop_all_on_death(mut s.inventory)
-        let kept_drops: Vec<xb_menu.ItemStack> = []
-        for i in 0..dropped.len() {
-            let d_stack = std.mem.replace(mut dropped[i], xb_menu.ItemStack.empty())
-            if xb_menu.level_of(d_stack, "minecraft:vanishing_curse") > 0 {
-                continue
-            }
-            if !xb_menu.is_empty(d_stack) {
-                kept_drops.push(move d_stack)
-            }
-        }
-        srv.pending_death_items.insert(s.conn_id.raw, PendingDeathLoot {
-            items: move kept_drops,
-            x: s.x,
-            y: s.y,
-            z: s.z,
-            dim: srv.active_dim,
-        })
-    } else {
-        let dropped = xb_menu.drop_all_on_death(mut s.inventory)
-        for i in 0..dropped.len() {
-            let d_stack = std.mem.replace(mut dropped[i], xb_menu.ItemStack.empty())
-            if xb_menu.level_of(d_stack, "minecraft:vanishing_curse") > 0 {
-                continue
-            }
-            let _ = scatter_item(mut srv, s, move d_stack)
-        }
-    }
-    let reward = if srv.stage7.gamerules.keep_inventory || s.vitals.gamemode == .Spectator {
-        0
-    } else if s.xp_level >= 15 {
-        100
-    } else {
-        s.xp_level * 7
-    }
-    srv.stage8.dying_player_xp = reward
-    let eaten = game_event_dispatch_death(mut srv, srv.active_dim, GE_ENTITY_DIE, s.x, s.y, s.z, s.entity_id)
-    srv.stage8.dying_player_xp = 0
-    if !eaten {
-        spawn_xp_orbs(mut srv, s.x, s.y, s.z, reward)
-    }
-    broadcast_remove_entities_except(mut srv, s.entity_id, s.conn_id.raw)
+    let keep_inv = pvp_world_keep_inventory(srv, death_dim_enum)
+    let show_death_msgs = pvp_world_show_death_messages(srv, death_dim_enum)
+    pvp_apply_death_drops_and_xp(mut srv, mut s, death_dim, keep_inv)
 
     let _ = send_set_health(mut srv, s.conn_id, s.vitals)
     let _ = send_container_content(mut srv, s.conn_id, s.inventory)
-    srv.writer.clear()
-    let enc_ok = try {
-        xb_proto.PlayerCombatKill {
-            player_id: s.entity_id,
-            message: xb_proto.TextComponent.plain(if srv.stage7.gamerules.show_death_messages { death_msg } else { "" }),
-        }.encode(mut srv.writer)?
-        true
-    } catch {
-        err => {
-            srv.log_line("combat kill encode error: ${std.text.show(err)}")
-            false
-        },
+    let screen = if show_death_msgs { component.clone() } else { xb_proto.TextComponent.plain("") }
+    if srv.hot_plugins.is_empty() {
+        send_combat_kill(mut srv, s.conn_id, s.entity_id, screen)
     }
-    if enc_ok {
-        let _ = send_packet_from_writer(mut srv, s.conn_id, xb_proto.PLAY_CB_PLAYER_COMBAT_KILL)
-    }
-    if srv.stage7.gamerules.show_death_messages {
-        broadcast_system_chat(mut srv, death_msg, .None, false)
+    if show_death_msgs {
+        broadcast_death_message(mut srv, s.conn_id.raw, s.name, move component)
     }
     srv.log_line(death_msg)
     if !srv.hot_plugins.is_empty() {
+        let (safe_kconn, safe_kname) = sanitize_deferred_death_killer(s.conn_id.raw, killer_conn, killer_name)
         srv.pending_plugin_events.push(.PlayerDeath {
             conn_raw: s.conn_id.raw,
             name: s.name.clone(),
             uuid: s.uuid.to_dashed_str(),
             detail: death_msg.clone(),
             inv_snap: pre_death_inv_snap,
+            killer_conn: safe_kconn,
+            screen: .Some((s.entity_id, screen)),
+            killer_name: safe_kname,
         })
     }
 }
 
 /// `last_death_global` for a player still in the session table.
 pub fn last_death_of(srv: ServerState, conn_raw: u64) -> Option<xb_proto.GlobalPos> {
-    match srv.sessions.get_view(conn_raw) {
-        .Some(s) => last_death_global(s),
-        .None => .None,
-    }
+    dt_last_death_of(srv, conn_raw)
 }
 
 /// The last death as the client's recovery compass wants it.
@@ -1369,12 +1524,23 @@ pub fn handle_player_respawn(
     if !s.vitals.dead {
         return
     }
-    if !srv.stage7.gamerules.keep_inventory && s.vitals.gamemode != .Spectator {
-        s.xp_level = 0
-        s.xp_progress = 0.0f32
-        s.xp_total = 0
-        s.score = 0
+    mode_window_finalize(mut srv, mut s)
+    // Slot zero is a derived preview, not property. Hand back each actual
+    // menu input at the death location, even when inventory retention is on.
+    let previous_dim = srv.stage8.pending_dim
+    srv.stage8.pending_dim = s8_dim_to_u8(stage10_player_dim(srv.stage10, s.conn_id.raw))
+    let cursor = std.mem.replace(mut s.inventory.cursor, xb_menu.ItemStack.empty())
+    if !xb_menu.is_empty(cursor) { let _ = throw_item(mut srv, s, move cursor) }
+    xb_menu.clear_stack(mut s.inventory.slots[0])
+    for i in 1u64..xb_menu.SLOT_ARMOR_START {
+        let input = std.mem.replace(mut s.inventory.slots[i], xb_menu.ItemStack.empty())
+        if !xb_menu.is_empty(input) { let _ = throw_item(mut srv, s, move input) }
     }
+    srv.stage8.pending_dim = previous_dim
+    // Keep the body tracked until respawn. Invalidate the old pose before moving
+    // worlds; the scan after reinsertion emits the new absolute spawn even when still.
+    tr_remove_entity(mut srv, s.entity_id)
+    let _ = srv.extra.combat_windows.remove(s.conn_id.raw)
     // Respawning moves the player between dimensions.
     dim_leave(mut srv)
     let prev_dim = stage10_player_dim(srv.stage10, s.conn_id.raw)
@@ -1383,48 +1549,41 @@ pub fn handle_player_respawn(
         xb_proto.SetCamera { entity_id: s.entity_id }.encode(mut srv.writer)
         let _ = send_packet_from_writer(mut srv, s.conn_id, xb_proto.PLAY_CB_SET_CAMERA)
     }
-    if prev_dim != .Overworld {
+    let had_rp = srv.stage7.respawn_points.contains(s.conn_id.raw)
+    let (rdim, rx, ry, rz, ryaw, missing) = dt_resolve_player_respawn(mut srv, s.conn_id.raw, true)
+    let to_dim = if had_rp && !missing { rdim } else { xb_survival.SurvivalDim.Overworld }
+    let (rsx, rsy, rsz) = if had_rp && !missing {
+        (rx, ry, rz)
+    } else {
+        default_player_spawn_pos(mut srv, .Overworld, s.vitals.gamemode)
+    }
+    let rsyaw = if had_rp && !missing { ryaw } else { 0.0f32 }
+    if prev_dim != to_dim {
         spectator_on_target_gone(mut srv, s.entity_id)
     }
-    let _ = srv.stage10.player_dims.remove(s.conn_id.raw)
-    srv.stage10.portal_tracker.reset_entity(s.entity_id.cast_unsigned())
-    let (def_x, def_y, def_z) = default_player_spawn_pos(mut srv, .Overworld, s.vitals.gamemode)
-    let rsx = def_x
-    let rsy = def_y
-    let rsz = def_z
-    let rsyaw = 0.0f32
-    if srv.stage7.respawn_points.lookup(s.conn_id.raw) is .Some(rp) {
-        let bed = xb_math.BlockPos.new(rp.1, rp.2, rp.3)
-        let bed_state = dim_get_block(srv, s8_dim_to_u8(rp.0), bed)
-        let bed_name = s6_block_name_for_state(srv, bed_state)
-        if bed_name.ends_with("_bed") {
-            let facing_opt = s6_prop_value(srv, bed_state, "facing")
-            let facing = match facing_opt {
-                .Some(f) => match f {
-                    "north" => xb_math.Direction.North,
-                    "south" => xb_math.Direction.South,
-                    "west" => xb_math.Direction.West,
-                    "east" => xb_math.Direction.East,
-                    _ => xb_math.Direction.North,
-                },
-                .None => xb_math.Direction.North,
-            }
-            let stand = wi_bed_stand_pos(srv, bed, facing, rp.4)
-            rsx = stand.0
-            rsy = stand.1
-            rsz = stand.2
-            rsyaw = rp.4
-        } else if srv.stage7.respawn_forced.contains(s.conn_id.raw)
-            || bed_name.ends_with("_respawn_anchor")
-        {
-            rsx = rp.1.to_f64() + 0.5
-            rsy = rp.2.to_f64()
-            rsz = rp.3.to_f64() + 0.5
-            rsyaw = rp.4
-        }
+    // A death Respawn drops the client's chunks and tracked entities even
+    // when the new level and chunk center are unchanged.
+    dim_stop_streams(mut srv, s.conn_id.raw)
+    chunk_batch_reset_window(mut srv, s.conn_id.raw)
+    tr_forget_conn(mut srv, s.conn_id.raw)
+    if to_dim == .Overworld {
+        let _ = srv.stage10.player_dims.remove(s.conn_id.raw)
+    } else {
+        srv.stage10.player_dims.insert(s.conn_id.raw, to_dim)
     }
+    if to_dim is .Custom(_) {
+        srv.hot_plugins.player_worlds.insert(s.conn_id.raw, xb_api.own_str(managed_name(srv, to_dim)))
+    } else {
+        sync_player_world_for_dim(mut srv, s.conn_id.raw, to_dim)
+    }
+    srv.stage10.portal_tracker.reset_entity(s.entity_id.cast_unsigned())
+    let cleared_on_respawn: Vec<xb_player.EffectKind> = []
+    xb_player.active_kinds(s.vitals.effects, mut cleared_on_respawn)
     let body = xb_player.PlayerBody.new(rsx, rsy, rsz)
     xb_player.respawn(mut s.vitals, mut body, rsx, rsy, rsz)
+    for i in 0..cleared_on_respawn.len() {
+        let _ = send_remove_mob_effect(mut srv, s.conn_id, s.entity_id, cleared_on_respawn[i])
+    }
     s.x = body.x
     s.y = body.y
     s.z = body.z
@@ -1444,21 +1603,16 @@ pub fn handle_player_respawn(
     s.item_cooldowns.clear()
     s.sprinting = false
     s.sneaking = false
+    s.flying = s.vitals.gamemode == .Spectator
     s.fall_distance = 0.0
     clear_owned_pearls(mut srv, s.entity_id)
     sync_session_to_entity_table(mut srv, s)
+    players_cache_update_pose(mut srv.players_cache, s.conn_id.raw, s.x, s.y, s.z, s.yaw, s.pitch, true)
 
-    let spawn_cpos = xb_math.BlockPos.new(
-        floor_to_i32(srv.spawn_x),
-        floor_to_i32(srv.spawn_y),
-        floor_to_i32(srv.spawn_z),
-    ).chunk_pos()
-    s10_reset_streamer_center(mut srv, s.conn_id.raw, spawn_cpos)
-
-    let (respawn_dim_key, respawn_dim_type_id): (str, u32) = if srv.stage9.enabled {
+    let (respawn_dim_key, respawn_dim_type_id): (str, u32) = if to_dim == .Overworld && srv.stage9.enabled {
         s9_login_dim_info(srv.stage9)
     } else {
-        ("minecraft:overworld", srv.overworld_dim_type_id)
+        (managed_key(srv, to_dim).clone(), s10_dim_type_id(srv.stage10, to_dim))
     }
     srv.writer.clear()
     xb_proto.Respawn {
@@ -1467,20 +1621,21 @@ pub fn handle_player_respawn(
             dimension: respawn_dim_key,
             game_type: s.vitals.gamemode.to_wire_u8().to_i32(),
             previous_game_type: .None,
-            is_flat: !srv.stage9.enabled,
-            last_death_location: last_death_global(s),
+            is_flat: s10_dim_is_flat(srv, to_dim),
+            last_death_location: dt_last_death_global(srv, s),
             portal_cooldown: 0,
-            sea_level: if srv.stage9.enabled { srv.stage9.dim.sea_level() } else { -63 },
+            sea_level: s10_dim_sea_level(srv, to_dim),
         },
         data_to_keep: 0u8,
     }.encode(mut srv.writer)
     let _ = send_packet_from_writer(mut srv, s.conn_id, xb_proto.PLAY_CB_RESPAWN)
-
-    let tid = srv.next_teleport_id
-    srv.next_teleport_id += 1
-    if srv.next_teleport_id <= 0 {
-        srv.next_teleport_id = 1
+    if missing {
+        srv.writer.clear()
+        xb_proto.GameEvent { event: DT_GAME_EVENT_NO_RESPAWN_BLOCK, param: 0.0f32 }.encode(mut srv.writer)
+        let _ = send_packet_from_writer(mut srv, s.conn_id, xb_proto.PLAY_CB_GAME_EVENT)
     }
+
+    let tid = dt_next_teleport_id(mut srv)
     srv.writer.clear()
     xb_proto.PlayerPosition {
         teleport_id: tid,
@@ -1493,34 +1648,48 @@ pub fn handle_player_respawn(
     }.encode(mut srv.writer)
     let _ = send_packet_from_writer(mut srv, s.conn_id, xb_proto.PLAY_CB_PLAYER_POSITION)
 
-    if prev_dim != .Overworld {
-        s10_send_dim_chunks(mut srv, s.conn_id, .Overworld, srv.spawn_x, srv.spawn_z)
-    }
-
+    dt_send_level_info_at(mut srv, s.conn_id, to_dim, s.x, s.y, s.z, s.yaw, s.pitch)
+    s10_send_dim_chunks(mut srv, s.conn_id, to_dim, s.x, s.z)
     let _ = send_player_abilities_for_mode(mut srv, s.conn_id, s.vitals.gamemode)
-    let _ = send_set_health(mut srv, s.conn_id, s.vitals)
-    let _ = send_container_content(mut srv, s.conn_id, s.inventory)
+    let _ = send_rich_container_content(mut srv, s.conn_id, s.inventory)
     let _ = send_set_held_slot(mut srv, s.conn_id, s.inventory.selected.to_i8())
     let _ = send_player_attributes_full(mut srv, s.conn_id, s)
-    let _ = send_set_time(
-        mut srv,
-        s.conn_id,
-        srv.stage7.world_time.world_age,
-        srv.stage7.world_time.day_time,
-        srv.hot_plugins.world_gamerule_bool(srv.hot_plugins.player_world_of(s.conn_id.raw), "doDaylightCycle", srv.stage7.gamerules.do_daylight_cycle),
-    )
+    let _ = send_set_health(mut srv, s.conn_id, s.vitals)
     let _ = send_set_experience(mut srv, s.conn_id, s.xp_progress, s.xp_level, s.xp_total)
-    tr_reconcile_all_now(mut srv)
     tr_mark_all_scan_now(mut srv)
     broadcast_player_metadata_full(mut srv, s)
-    // Trackers were removed at death (`tr_remove_entity`); `tr_mark_all_scan_now`
-    // delivers `AddEntity` -> metadata -> attributes -> equipment on the next scan.
+    if s.vitals.gamemode == .Spectator {
+        let _ = gm_send_flags_update(mut srv, mut s, true)
+    }
     if !srv.hot_plugins.is_empty() {
         srv.pending_plugin_events.push(.PlayerRespawn {
             conn_raw: s.conn_id.raw,
             name: s.name.clone(),
             uuid: s.uuid.to_dashed_str(),
         })
+    }
+}
+
+priv fn damage_kind_commit_cause(kind: xb_combat.DamageKind) -> str {
+    match kind {
+        .PlayerAttack => "player_attack",
+        .Spear => "spear",
+        .Arrow => "arrow",
+        .Trident => "trident",
+        .Magic => "magic",
+        .Fall => "fall",
+        .Fire => "in_fire",
+        .OnFire => "on_fire",
+        .Lava => "lava",
+        .Void => "out_of_world",
+        .Starve => "starve",
+        .Wither => "wither",
+        .Poison => "poison",
+        .Kinetic => "fly_into_wall",
+        .Explosion => "explosion",
+        .EnderPearl => "ender_pearl",
+        .Freeze => "freeze",
+        .Generic => "generic",
     }
 }
 
@@ -1535,11 +1704,81 @@ priv fn apply_hurt_resolution_to_session(
     hurt_yaw: f32,
     death_msg: str,
 ) needs { xb_net.NetTransport } {
+    let commit_melee = (kind == .PlayerAttack || kind == .Spear) && cause_eid >= 0 && cause_eid != s.entity_id
+    apply_hurt_resolution_with_commit(
+        mut srv,
+        mut s,
+        res,
+        kind,
+        cause_eid,
+        direct_eid,
+        src_pos,
+        hurt_yaw,
+        death_msg,
+        damage_kind_commit_cause(kind),
+        commit_melee,
+    )
+}
+
+priv fn apply_hurt_resolution_with_commit(
+    mut srv: ServerState,
+    mut s: Session,
+    res: xb_combat.DamageResolution,
+    kind: xb_combat.DamageKind,
+    cause_eid: i32,
+    direct_eid: i32,
+    src_pos: Option<xb_proto.WireVec3>,
+    hurt_yaw: f32,
+    death_msg: str,
+    commit_cause: str,
+    commit_melee: bool,
+) needs { xb_net.NetTransport } {
+    apply_hurt_resolution_with_direct(
+        mut srv,
+        mut s,
+        res,
+        kind,
+        cause_eid,
+        direct_eid,
+        src_pos,
+        hurt_yaw,
+        death_msg,
+        commit_cause,
+        commit_cause,
+        commit_melee,
+    )
+}
+
+priv fn apply_hurt_resolution_with_direct(
+    mut srv: ServerState,
+    mut s: Session,
+    res: xb_combat.DamageResolution,
+    kind: xb_combat.DamageKind,
+    cause_eid: i32,
+    direct_eid: i32,
+    src_pos: Option<xb_proto.WireVec3>,
+    hurt_yaw: f32,
+    death_msg: str,
+    commit_cause: str,
+    direct_kind: str,
+    commit_melee: bool,
+) needs { xb_net.NetTransport } {
+    let commit_absorbed: f32 = 0.0f32
+    let commit_health_dmg: f32 = 0.0f32
     if res.applied || res.blocked_by_shield {
         let old_abs = s.vitals.absorption
-        let absorbed = if old_abs > res.new_absorption { old_abs - res.new_absorption } else { 0.0f32 }
+        let cur_abs = if old_abs > 0.0f32 && std.f32.is_finite(old_abs) { old_abs } else { 0.0f32 }
+        let absorbed = if res.totem_triggered {
+            std.f32.min(cur_abs, res.final_damage)
+        } else if cur_abs > res.new_absorption {
+            cur_abs - res.new_absorption
+        } else {
+            0.0f32
+        }
         let abs_i = (absorbed * 10.0 + 0.5).floor().to_i32()
         let health_dmg = if res.final_damage > absorbed { res.final_damage - absorbed } else { 0.0f32 }
+        commit_absorbed = absorbed
+        commit_health_dmg = health_dmg
         let dmg = (health_dmg * 10.0 + 0.5).floor().to_i32()
         if res.applied && dmg > 0 {
             award_custom_holder_amount(mut srv, s.name, "minecraft:damage_taken", dmg)
@@ -1632,11 +1871,6 @@ priv fn apply_hurt_resolution_to_session(
             },
             .None => "minecraft:item.shield.break",
         }
-        if kind != .Spear {
-            srv.writer.clear()
-            xb_proto.EntityEvent { entity_id: s.entity_id, event_id: xb_proto.ENTITY_EVENT_SHIELD_BLOCK }.encode(mut srv.writer)
-            tr_broadcast_to_trackers_and_conn(mut srv, s.entity_id, s.conn_id.raw, xb_proto.PLAY_CB_ENTITY_EVENT)
-        }
         broadcast_sound(mut srv, block_snd, xb_proto.SOUND_SRC_PLAYERS, s.x, s.y, s.z, 1.0f32, 1.0f32, .None)
         if res.shield_disabled {
             s.shield_blocking = false
@@ -1656,6 +1890,27 @@ priv fn apply_hurt_resolution_to_session(
             xb_proto.EntityEvent { entity_id: s.entity_id, event_id: xb_proto.ENTITY_EVENT_SHIELD_BREAK }.encode(mut srv.writer)
             tr_broadcast_to_trackers_and_conn(mut srv, s.entity_id, s.conn_id.raw, xb_proto.PLAY_CB_ENTITY_EVENT)
         }
+        if srv.hot_plugins.observing_damage {
+            let rec_attacker = if cause_eid >= 0 && cause_eid != s.entity_id {
+                find_conn_by_entity_id(srv, cause_eid) ?? 0u64
+            } else {
+                0u64
+            }
+            queue_plugin_damage_allowed(
+                mut srv,
+                s.conn_id.raw,
+                rec_attacker,
+                commit_cause,
+                direct_kind,
+                direct_eid,
+                commit_melee,
+                true,
+                false,
+                commit_health_dmg,
+                commit_absorbed,
+                s.vitals.health,
+            )
+        }
         return
     }
     if !res.applied {
@@ -1667,22 +1922,69 @@ priv fn apply_hurt_resolution_to_session(
     s.hurt_invuln_ticks = res.new_invuln_ticks
     s.last_hurt_raw = res.new_last_hurt_raw
 
+    if !res.died {
+        let previous_dim = srv.stage8.pending_dim
+        srv.stage8.pending_dim = s8_dim_to_u8(stage10_player_dim(srv.stage10, s.conn_id.raw))
+        broadcast_sound(mut srv, "minecraft:entity.player.hurt", xb_proto.SOUND_SRC_PLAYERS, s.x, s.y, s.z, 1.0f32, 1.0f32, .Some(s.conn_id.raw))
+        srv.stage8.pending_dim = previous_dim
+    }
+    // Notify the victim once on combat-window entry from real nonzero damage.
+    combat_send_enter_if_victim_hit(mut srv, s.conn_id, s, commit_health_dmg, cause_eid)
+
+    // Vanilla 26.4.1 `LivingEntity.hurtServer` emits `broadcastDamageEvent` (CB26)
+    // before `dealDefaultKnockback` -> `ServerPlayer.indicateDamage` (CB44).
+    combat_send_damage_event(mut srv, s.entity_id, s.conn_id.raw, kind, commit_cause, direct_kind, cause_eid, direct_eid, src_pos)
+
     if kind != .Spear && cause_eid >= 0 {
-        srv.writer.clear()
-        xb_proto.HurtAnimation { entity_id: s.entity_id, yaw: hurt_yaw }.encode(mut srv.writer)
-        tr_broadcast_to_trackers_and_conn(mut srv, s.entity_id, s.conn_id.raw, xb_proto.PLAY_CB_HURT_ANIMATION)
+        let eff_hurt_yaw = match src_pos {
+            .Some(sp) => {
+                let dx = sp.x - s.x
+                let dz = sp.z - s.z
+                if dx * dx + dz * dz > 1.0e-8 {
+                    xb_math.wrap_degrees_f32((xb_ai.atan2(dz, dx) * xb_ai.RAD_TO_DEG_F64 - s.yaw.to_f64()).to_f32())
+                } else {
+                    hurt_yaw
+                }
+            },
+            .None => hurt_yaw,
+        }
+        // `ServerPlayer.indicateDamage` sends CB44 strictly to the victim's own connection.
+        combat_send_victim_hurt_animation(mut srv, s.conn_id, s.entity_id, eff_hurt_yaw)
     }
 
-    let dtype_id = damage_type_wire_id(srv, kind)
-    srv.writer.clear()
-    xb_proto.DamageEvent {
-        entity_id: s.entity_id,
-        source_type: dtype_id,
-        source_cause_id: cause_eid,
-        source_direct_id: direct_eid,
-        source_position: src_pos,
-    }.encode(mut srv.writer)
-    tr_broadcast_to_trackers_and_conn(mut srv, s.entity_id, s.conn_id.raw, xb_proto.PLAY_CB_DAMAGE_EVENT)
+    if srv.hot_plugins.observing_damage {
+        let rec_attacker = if cause_eid >= 0 && cause_eid != s.entity_id {
+            find_conn_by_entity_id(srv, cause_eid) ?? 0u64
+        } else {
+            0u64
+        }
+        // Enqueued before totem/death transitions so listeners see post-veto receipt first.
+        queue_plugin_damage_allowed(
+            mut srv,
+            s.conn_id.raw,
+            rec_attacker,
+            commit_cause,
+            direct_kind,
+            direct_eid,
+            commit_melee,
+            false,
+            res.died && !res.totem_triggered,
+            commit_health_dmg,
+            commit_absorbed,
+            res.new_health,
+        )
+        if commit_health_dmg > 0.0f32 || commit_absorbed > 0.0f32 {
+            plugin_damage_committed(
+                mut srv,
+                s.conn_id.raw,
+                rec_attacker,
+                commit_cause,
+                commit_melee,
+                commit_health_dmg,
+                commit_absorbed,
+            )
+        }
+    }
 
     if res.totem_triggered {
         apply_totem_save_to_session(mut srv, mut s)
@@ -1729,11 +2031,16 @@ priv fn apply_hurt_resolution_to_session(
                 }
             }
         }
-        handle_player_death(mut srv, mut s, death_msg)
+        let (killer_conn, killer_name) = resolve_player_killer(srv, s.conn_id.raw, s.entity_id, cause_eid, direct_eid)
+        let component = combat_death_component(srv, s, commit_cause, cause_eid, direct_eid)
+        handle_player_death_with_killer(mut srv, mut s, death_msg, killer_conn, killer_name, component)
         return
     }
     s.vitals.health = res.new_health
     s.vitals.absorption = res.new_absorption
+    if s.vitals.absorption <= 0.0f32 && commit_absorbed > 0.0f32 {
+        remove_effect_from_session(mut srv, mut s, .Absorption)
+    }
     sync_session_to_entity_table(mut srv, s)
     let _ = send_set_health(mut srv, s.conn_id, s.vitals)
     flush_player_metadata_if_dirty(mut srv, mut s)
@@ -1761,7 +2068,7 @@ priv fn apply_potion_to_session(
     power: f32,
     splash: bool,
     source_eid: i32,
-) needs { xb_net.NetTransport } {
+) needs { xb_net.NetTransport, xb_plugins.HotLoader } {
     let pid = if pot_id == 0u8 { xb_menu.POTION_HEALING } else { pot_id }
     let st = potion_stack_for_id(srv, pid)
     apply_potion_contents_to_session_from(mut srv, mut s, st, power, splash, source_eid)
@@ -1770,159 +2077,8 @@ priv fn apply_potion_to_session(
 priv fn finish_consumable_use(
     mut srv: ServerState,
     mut s: Session,
-) -> str needs { xb_net.NetTransport } {
+) -> str needs { xb_net.NetTransport, xb_plugins.HotLoader } {
     complete_consumable_use(mut srv, mut s, true)
-}
-
-priv fn apply_melee_durability(
-    mut srv: ServerState,
-    mut att_s: Session,
-    mut tgt_s: Session,
-    sel: u64,
-    res: xb_combat.DamageResolution,
-    raw_damage: f32,
-) needs { xb_net.NetTransport } {
-    if res.blocked_by_shield || !res.applied {
-        return
-    }
-    if att_s.vitals.gamemode == .Survival && sel < att_s.inventory.slots.len() {
-        let ws = att_s.inventory.slots[sel]
-        if !xb_menu.is_empty(ws) && ws.max_damage > 0u16 {
-            let before_w = xb_menu.clone_stack(ws)
-            let broke = cf_damage_item_slot_session(mut srv, mut att_s, sel, 1u16)
-            if !eq_stacks_equal(before_w, att_s.inventory.slots[sel]) {
-                let _ = xb_menu.bump_state(mut att_s.inventory)
-                let updated = xb_menu.clone_stack(att_s.inventory.slots[sel])
-                let _ = send_container_slot(mut srv, att_s.conn_id, att_s.inventory.state_id, sel.to_i16(), updated)
-                broadcast_player_equipment_slot(mut srv, att_s, sel)
-            }
-            if broke {
-                sync_player_attributes_if_changed(mut srv, mut att_s)
-            }
-        }
-    }
-    if tgt_s.vitals.gamemode == .Survival {
-        let arm_f = std.f32.max(1.0f32, xb_math.floor_f32(raw_damage / 4.0f32).to_f32())
-        let arm_dmg = if arm_f > 65535.0f32 { 65535u16 } else { arm_f.to_u16() }
-        let eq_before = capture_player_equipment_if_observed(srv, tgt_s)
-        let any = false
-        let changed_slots: Vec<u64> = []
-        for slot in xb_menu.SLOT_ARMOR_START..=xb_menu.SLOT_ARMOR_END {
-            let as_st = tgt_s.inventory.slots[slot]
-            if !xb_menu.is_empty(as_st) && as_st.max_damage > 0u16 {
-                let before_a = xb_menu.clone_stack(as_st)
-                let _ = cf_damage_item_slot_session(mut srv, mut tgt_s, slot, arm_dmg)
-                if !eq_stacks_equal(before_a, tgt_s.inventory.slots[slot]) {
-                    changed_slots.push(slot)
-                    any = true
-                }
-            }
-        }
-        if any {
-            let _ = xb_menu.bump_state(mut tgt_s.inventory)
-            for ci in 0..changed_slots.len() {
-                let slot = changed_slots[ci]
-                let upd = xb_menu.clone_stack(tgt_s.inventory.slots[slot])
-                let _ = send_container_slot(mut srv, tgt_s.conn_id, tgt_s.inventory.state_id, slot.to_i16(), upd)
-            }
-            broadcast_player_equipment_diff_snap(mut srv, tgt_s, eq_before.view_of())
-            sync_player_attributes_if_changed(mut srv, mut tgt_s)
-        }
-    }
-}
-
-priv fn apply_sweep_to_others(
-    mut srv: ServerState,
-    attacker_conn_raw: u64,
-    tgt_conn_raw: u64,
-    att_eid: i32,
-    att_x: f64,
-    att_z: f64,
-    tgt_x: f64,
-    tgt_y: f64,
-    tgt_z: f64,
-    sweep_damage: f32,
-    att_name: str,
-) needs { xb_net.NetTransport } {
-    if sweep_damage <= 0.0f32 {
-        return
-    }
-    let ids = snapshot_play_conns(srv)
-    for i in 0..ids.len() {
-        let cid = ids[i]
-        if cid == attacker_conn_raw || cid == tgt_conn_raw {
-            continue
-        }
-        let in_range = false
-        if srv.sessions.get_view(cid) is .Some(p) {
-            if p.vitals.dead || p.vitals.gamemode == .Spectator {
-                continue
-            }
-            let dx = p.x - tgt_x
-            let dy = p.y - tgt_y
-            let dz = p.z - tgt_z
-            in_range = dx * dx + dz * dz <= 1.0 && dy >= -1.0 && dy <= 2.0
-        }
-        if !in_range {
-            continue
-        }
-        let .Some(vs) = srv.sessions.remove(cid) else { continue }
-        let hurt = session_hurt_state(srv, vs)
-        let armor = armor_profile_for_damage(srv, vs, .PlayerAttack)
-        let res = xb_combat.apply_hurt_with_iframes(hurt, sweep_damage, .PlayerAttack, armor, .None)
-        let vname = vs.name.clone()
-        if res.applied && res.knockback_allowed {
-            let kb_resist = xb_math.clamp_finite_f32(armor.knockback_resistance, 0.0f32, 1.0f32)
-            let kb_scale = (1.0f32 - kb_resist).to_f64()
-            if kb_scale > 0.0 {
-                let ddx = vs.x - att_x
-                let ddz = vs.z - att_z
-                let d2 = ddx * ddx + ddz * ddz
-                let strength = xb_combat.BASE_KNOCKBACK_STRENGTH * kb_scale
-                let kvx = vs.vel_x * 0.5 + (if d2 > 1.0e-8 { (ddx / d2.sqrt()) * strength } else { 0.0 })
-                let kvz = vs.vel_z * 0.5 + (if d2 > 1.0e-8 { (ddz / d2.sqrt()) * strength } else { 0.0 })
-                let kvy = living_knockback_y(vs.on_ground, vs.vel_y, strength)
-                vs.vel_x = kvx
-                vs.vel_y = kvy
-                vs.vel_z = kvz
-                send_entity_motion_all(mut srv, vs.entity_id, kvx, kvy, kvz)
-            }
-        }
-        apply_hurt_resolution_to_session(
-            mut srv,
-            mut vs,
-            res,
-            .PlayerAttack,
-            att_eid,
-            att_eid,
-            .Some(xb_proto.WireVec3 { x: att_x, y: tgt_y, z: att_z }),
-            0.0f32,
-            "$vname was slain by $att_name",
-        )
-        srv.sessions.insert(cid, move vs)
-    }
-    let mob_targets: Vec<u32> = []
-    {
-        let v = srv.stage8.mobs.hot.view_of()
-        let n = srv.stage8.mobs.hot.len()
-        for idx in 0..n {
-            if !v.alive[idx] {
-                continue
-            }
-            let dx = v.x[idx] - tgt_x
-            let dy = v.y[idx] - tgt_y
-            let dz = v.z[idx] - tgt_z
-            if dx * dx + dz * dz <= 1.5 && dy >= -1.0 && dy <= 2.0 {
-                mob_targets.push(v.entity_id[idx])
-            }
-        }
-    }
-    for i in 0..mob_targets.len() {
-        let meid = mob_targets[i]
-        let _ = hurt_mob(mut srv, meid, MobHit {
-            amount: sweep_damage, kind: .PlayerAttack, attacker: att_eid, direct: att_eid, from_x: att_x, from_z: att_z,
-        })
-    }
 }
 
 priv fn find_conn_by_entity_id(srv: ServerState, entity_id: i32) -> Option<u64> {
@@ -1975,20 +2131,19 @@ pub fn handle_set_carried_item_pkt(
     slot_i16: i16,
 ) needs { xb_net.NetTransport } {
     let .Some(s) = srv.sessions.remove(conn_raw) else { return }
-    if s.vitals.dead {
+    // Reasserting the held slot before an attack is not a weapon switch.
+    if s.vitals.dead || slot_i16 < 0i16 || slot_i16 > 8i16 || s.inventory.selected == slot_i16.to_u8() {
         srv.sessions.insert(conn_raw, move s)
         return
     }
-    let clamped = if slot_i16 < 0i16 { 0u8 } else if slot_i16 > 8i16 { 8u8 } else { slot_i16.to_u8() }
     let prev_sel_idx = xb_menu.selected_slot_index(s.inventory)
     let prev_main = xb_menu.clone_stack(s.inventory.slots[prev_sel_idx])
-    let _ = xb_menu.select_hotbar(mut s.inventory, clamped)
+    let _ = xb_menu.select_hotbar(mut s.inventory, slot_i16.to_u8())
     let new_sel_idx = xb_menu.selected_slot_index(s.inventory)
     s.is_using_item = false
     s.shield_blocking = false
     s.use_item_ticks_remaining = 0
     s.use_item_elapsed = 0
-    combat_send_enter_if_started(mut srv, s.conn_id, s)
     s.ticks_since_attack = 0u32
     cancel_shield_if_missing(srv, mut s)
     sync_session_to_entity_table(mut srv, s)
@@ -2011,8 +2166,7 @@ pub fn handle_player_command_pkt(
         return
     }
     if action == xb_proto.PLAYER_CMD_START_SPRINTING {
-        let can = s.vitals.gamemode == .Creative || xb_player.can_sprint(s.vitals.food)
-        s.sprinting = can
+        s.sprinting = pvp_can_sprint(s)
     } else if action == xb_proto.PLAYER_CMD_STOP_SPRINTING {
         s.sprinting = false
     } else if action == xb_proto.PLAYER_CMD_STOP_SLEEPING {
@@ -2036,17 +2190,13 @@ pub fn handle_player_input_pkt(
         return
     }
     s.sneaking = (flags & xb_proto.INPUT_SHIFT) != 0u8
-    let want_sprint = (flags & xb_proto.INPUT_SPRINT) != 0u8
-    let can_sprint = s.vitals.gamemode == .Creative || xb_player.can_sprint(s.vitals.food)
-    s.sprinting = want_sprint && can_sprint
+    pvp_enforce_sprint_rules(mut s)
     let is_sneaking = s.sneaking
-    if is_sneaking {
-        let _ = srv.mounted_seats.remove(conn_raw)
-    }
     sync_session_to_entity_table(mut srv, s)
     flush_player_metadata_if_dirty(mut srv, mut s)
     srv.sessions.insert(conn_raw, move s)
     if is_sneaking {
+        seat_wire_clear_for_conn(mut srv, conn_raw)
         let _ = spectator_clear_camera(mut srv, conn_raw, false)
     }
 }
@@ -2055,7 +2205,7 @@ pub fn handle_player_action_pkt(
     mut srv: ServerState,
     conn_raw: u64,
     action: i32,
-) needs { xb_net.NetTransport } {
+) needs { xb_net.NetTransport, xb_plugins.HotLoader } {
     let .Some(s) = srv.sessions.remove(conn_raw) else { return }
     if s.vitals.dead || s.vitals.gamemode == .Spectator {
         srv.sessions.insert(conn_raw, move s)
@@ -2068,6 +2218,7 @@ pub fn handle_player_action_pkt(
             award_item_dropped_holder(mut srv, s.name, item_name_by_id(srv, dropped.item_id), dropped.count.to_i32())
             award_custom_holder(mut srv, s.name, "minecraft:drop")
             let deid = throw_item(mut srv, s, move dropped)
+            observer_swing(mut srv, s.entity_id, 0)
             set_ground_item_thrower(mut srv, deid, s.entity_id)
             let _ = xb_menu.bump_state(mut s.inventory)
             did_drop = true
@@ -2103,7 +2254,8 @@ pub fn handle_player_action_pkt(
         handle_stab(mut srv, mut s, conn_raw)
     } else if action == xb_proto.PLAYER_ACTION_RELEASE_USE_ITEM || action == xb_proto.PLAYER_ACTION_CANCEL_USE_ITEM {
         if action == xb_proto.PLAYER_ACTION_RELEASE_USE_ITEM && s.is_using_item {
-            release_using_item_action(mut srv, mut s)
+            let .Some(back) = release_using_item_action(mut srv, move s) else { return }
+            s = move back
         }
         s.is_using_item = false
         s.shield_blocking = false
@@ -2214,23 +2366,23 @@ priv fn damage_weapon_unbreaking(
 
 priv fn release_using_item_action(
     mut srv: ServerState,
-    mut s: Session,
-) needs { xb_net.NetTransport } {
+    move s: Session,
+) -> Option<Session> needs { xb_net.NetTransport } {
     let use_slot = slot_for_hand(s, s.use_item_hand)
     if use_slot >= s.inventory.slots.len() {
-        return
+        return .Some(move s)
     }
     let weapon = xb_menu.clone_stack(s.inventory.slots[use_slot])
     let use_name = item_name_by_id(srv, weapon.item_id)
     if use_name == "minecraft:bow" {
         let power = xb_combat.bow_charge_power(s.use_item_elapsed.to_u32())
         if power < 0.1 {
-            return
+            return .Some(move s)
         }
         let creative = s.vitals.gamemode == .Creative
         let ammo_slot_opt = find_ammo_slot(srv, s.inventory, false)
         if ammo_slot_opt.is_none() && !creative {
-            return
+            return .Some(move s)
         }
         let ammo = match ammo_slot_opt {
             .Some(sl) => xb_menu.clone_stack(s.inventory.slots[sl]),
@@ -2260,29 +2412,17 @@ priv fn release_using_item_action(
             s.z,
             s.yaw,
             s.pitch,
-            power * 3.0,
+            1.0,
             power_lvl,
             punch_lvl,
             is_crit,
             flags,
         )
-        {
-            let rx = s.pitch * xb_math.DEG_TO_RAD
-            let ry = -s.yaw * xb_math.DEG_TO_RAD
-            let ux = xb_math.sin_f32(ry).to_f64() * xb_math.cos_f32(rx).to_f64()
-            let uy = -xb_math.sin_f32(rx).to_f64()
-            let uz = xb_math.cos_f32(ry).to_f64() * xb_math.cos_f32(rx).to_f64()
-            let sp = 0.0172275f64
-            let tx = (srv.stage8.rng.next_double() - srv.stage8.rng.next_double()) * sp
-            let ty = (srv.stage8.rng.next_double() - srv.stage8.rng.next_double()) * sp
-            let tz = (srv.stage8.rng.next_double() - srv.stage8.rng.next_double()) * sp
-            let spd = power * 3.0
-            proj.vx = (ux + tx) * spd
-            proj.vy = (uy + ty) * spd
-            proj.vz = (uz + tz) * spd
-        }
+        launch_arrow_velocity(mut srv.stage8.rng, mut proj, power.to_f32() * 3.0f32,
+            s.vel_x, s.vel_y, s.vel_z, s.on_ground)
         let bow_carrier = srv.next_entity_id
-        launch_projectile_wire(mut srv, move proj, DEFAULT_ARROW_ENTITY_TYPE_ID)
+        let .Some(back) = launch_player_projectile(mut srv, move s, move proj, DEFAULT_ARROW_ENTITY_TYPE_ID) else { return .None }
+        s = move back
         srv.stage8.projectile_weapons.insert(bow_carrier, xb_menu.clone_stack(weapon))
         let shot_pitch = 1.0f32 / (srv.stage8.rng.next_float() * 0.4f32 + 1.2f32) + power.to_f32() * 0.5f32
         broadcast_sound(mut srv, "minecraft:entity.arrow.shoot", xb_proto.SOUND_SRC_PLAYERS, s.x, s.y + 1.0, s.z, 1.0f32, shot_pitch, .None)
@@ -2302,7 +2442,7 @@ priv fn release_using_item_action(
         let _ = damage_weapon_unbreaking(mut srv, mut s, use_slot, unbreaking)
     } else if use_name == "minecraft:trident" {
         if s.use_item_elapsed < TRIDENT_THROW_TICKS {
-            return
+            return .Some(move s)
         }
         let riptide = xb_menu.enchant_level_named(weapon, "minecraft:riptide").to_i32()
         if riptide > 0 {
@@ -2312,7 +2452,7 @@ priv fn release_using_item_action(
             let passenger = srv.mounted_seats.contains(s.conn_id.raw)
                 || srv.stage8.rider_vehicle.contains(s.entity_id)
             if !((in_water || raining) && !passenger) {
-                return
+                return .Some(move s)
             }
             let strength = 0.75f32 * (riptide.to_f32() + 1.0f32)
             let launch = riptide_launch(s.yaw, s.pitch, strength)
@@ -2324,11 +2464,7 @@ priv fn release_using_item_action(
                 s.y += 1.2
                 s.on_ground = false
                 sync_session_to_entity_table(mut srv, s)
-                let tid = srv.next_teleport_id
-                srv.next_teleport_id += 1
-                if srv.next_teleport_id <= 0 {
-                    srv.next_teleport_id = 1
-                }
+                let tid = dt_next_teleport_id(mut srv)
                 srv.writer.clear()
                 xb_proto.PlayerPosition {
                     teleport_id: tid,
@@ -2352,7 +2488,7 @@ priv fn release_using_item_action(
             award_item_used_holder(mut srv, s.name, "minecraft:trident")
             let unbreaking = xb_menu.enchant_level_named(weapon, "minecraft:unbreaking")
             let _ = damage_weapon_unbreaking(mut srv, mut s, use_slot, unbreaking)
-            return
+            return .Some(move s)
         }
         // Thrown trident (Loyalty/Channeling/Impaling handled by the Stage 8
         // projectile tick).
@@ -2375,11 +2511,9 @@ priv fn release_using_item_action(
         nbt.put_int_array("Owner", move owner_arr)
         let item_tpl = stack_to_template_nbt_for_trident(srv, weapon)
         nbt.put_compound("item", move item_tpl)
-        let keep_nbt = xb_nbt.clone_compound(nbt)
-        let tres = s8_summon_extra(mut srv, "minecraft:trident", s.x, s.y + PLAYER_EYE_HEIGHT, s.z, .Some(move nbt))
-        if tres is .Ok(_) && srv.stage8.last_summon_eid > 0i32 {
-            srv.stage7.extra_summon_nbt.insert(srv.stage8.last_summon_eid.cast_unsigned(), keep_nbt)
-        }
+        let throw_y = s.y + PLAYER_EYE_HEIGHT
+        let .Some(back) = launch_player_extra(mut srv, move s, "minecraft:trident", throw_y, move nbt) else { return .None }
+        s = move back
         broadcast_sound(mut srv, "minecraft:item.trident.throw", xb_proto.SOUND_SRC_PLAYERS, s.x, s.y + 1.0, s.z, 1.0f32, 1.0f32, .None)
         award_item_used_holder(mut srv, s.name, "minecraft:trident")
         if s.vitals.gamemode == .Survival {
@@ -2391,17 +2525,18 @@ priv fn release_using_item_action(
             sync_player_attributes_if_changed(mut srv, mut s)
         }
     }
+    .Some(move s)
 }
 
 /// Fires a loaded crossbow (right click while `charged_projectiles` is present).
 priv fn fire_crossbow_action(
     mut srv: ServerState,
-    mut s: Session,
+    move s: Session,
     use_slot: u64,
     weapon: xb_menu.ItemStack,
-) needs { xb_net.NetTransport } {
+) -> Option<Session> needs { xb_net.NetTransport } {
     if !crossbow_has_charged(srv, weapon) {
-        return
+        return .Some(move s)
     }
     {
         let creative = s.vitals.gamemode == .Creative
@@ -2414,7 +2549,7 @@ priv fn fire_crossbow_action(
                 .None => if creative { .Some(virtual_arrow(srv)) } else { .None },
             }
         }
-        let .Some(ammo) = ammo_opt else { return }
+        let .Some(ammo) = ammo_opt else { return .Some(move s) }
         let ammo_name = ammo_stack_name(srv, ammo)
         let multishot = xb_menu.enchant_level_named(weapon, "minecraft:multishot")
         let piercing = xb_menu.enchant_level_named(weapon, "minecraft:piercing")
@@ -2440,12 +2575,12 @@ priv fn fire_crossbow_action(
             fm.push(.Double(fdy * 1.6))
             fm.push(.Double(fdz * 1.6))
             fnbt.put_list("Motion", move fm)
-            fnbt.put_int("LifeTime", 20i32)
+            fnbt.put_bool("ShotAtAngle", true)
+            fnbt.put_int("FireworkOwner", s.entity_id)
+            fnbt.put_int("LifeTime", firework_lifetime(mut srv, ammo))
             fnbt.put_compound("item", stack_to_template_nbt_pub(srv, ammo))
-            let fres = s8_summon_extra(mut srv, "minecraft:firework_rocket", s.x, arrow_y, s.z, .Some(xb_nbt.clone_compound(fnbt)))
-            if fres is .Ok(_) && srv.stage8.last_summon_eid > 0i32 {
-                srv.stage7.extra_summon_nbt.insert(srv.stage8.last_summon_eid.cast_unsigned(), fnbt)
-            }
+            let .Some(back) = launch_player_extra(mut srv, move s, "minecraft:firework_rocket", arrow_y, move fnbt) else { return .None }
+            s = move back
             broadcast_sound(mut srv, "minecraft:item.crossbow.shoot", xb_proto.SOUND_SRC_PLAYERS, s.x, s.y + 1.0, s.z, 1.0f32, 1.0f32, .None)
         }
         let shot_count = if is_firework { 0i32 } else if multishot > 0u8 { 3i32 } else { 1i32 }
@@ -2468,30 +2603,17 @@ priv fn fire_crossbow_action(
                 s.z,
                 s.yaw + angle_offset,
                 s.pitch,
-                3.15,
+                1.0,
                 power_lvl,
                 punch_lvl,
-                false,
+                true,
                 flags,
             )
-            {
-                let rx = s.pitch * xb_math.DEG_TO_RAD
-                let ry = -(s.yaw + angle_offset) * xb_math.DEG_TO_RAD
-                let ux = xb_math.sin_f32(ry).to_f64() * xb_math.cos_f32(rx).to_f64()
-                let uy = -xb_math.sin_f32(rx).to_f64()
-                let uz = xb_math.cos_f32(ry).to_f64() * xb_math.cos_f32(rx).to_f64()
-                let sp = 0.0172275f64
-                let tx = (srv.stage8.rng.next_double() - srv.stage8.rng.next_double()) * sp
-                let ty = (srv.stage8.rng.next_double() - srv.stage8.rng.next_double()) * sp
-                let tz = (srv.stage8.rng.next_double() - srv.stage8.rng.next_double()) * sp
-                let spd = 3.15
-                proj0.vx = (ux + tx) * spd
-                proj0.vy = (uy + ty) * spd
-                proj0.vz = (uz + tz) * spd
-            }
+            launch_arrow_velocity(mut srv.stage8.rng, mut proj0, 3.15f32, 0.0, 0.0, 0.0, true)
             proj0.pierce_level = piercing
             let xbow_carrier = srv.next_entity_id
-            launch_projectile_wire(mut srv, move proj0, DEFAULT_ARROW_ENTITY_TYPE_ID)
+            let .Some(back) = launch_player_projectile(mut srv, move s, move proj0, DEFAULT_ARROW_ENTITY_TYPE_ID) else { return .None }
+            s = move back
             srv.stage8.projectile_weapons.insert(xbow_carrier, xb_menu.clone_stack(weapon))
             let pitch = if i == 0 {
                 1.0f32
@@ -2514,6 +2636,7 @@ priv fn fire_crossbow_action(
         let _ = piercing
         let _ = damage_weapon_unbreaking(mut srv, mut s, use_slot, unbreaking)
     }
+    .Some(move s)
 }
 
 priv fn stack_to_template_nbt_for_trident(srv: ServerState, stack: xb_menu.ItemStack) -> xb_nbt.NbtCompound {
@@ -2624,7 +2747,7 @@ pub fn handle_use_item_pkt(
     hand: i32,
     y_rot: f32,
     x_rot: f32,
-) needs { xb_net.NetTransport } {
+) needs { xb_net.NetTransport, xb_plugins.HotLoader } {
     let .Some(s) = srv.sessions.remove(conn_raw) else { return }
     if s.vitals.dead || s.vitals.gamemode == .Spectator || (hand != 0 && hand != 1) {
         srv.sessions.insert(conn_raw, move s)
@@ -2644,7 +2767,7 @@ pub fn handle_use_item_pkt(
     let is_creative = s.vitals.gamemode == .Creative
 
     if item_name == "minecraft:fishing_rod" {
-        let _ = s10_fishing_rod_use(mut srv, mut s, slot_idx, hand)
+        if s10_fishing_rod_use(mut srv, mut s, slot_idx, hand) { observer_swing(mut srv, s.entity_id, hand) }
     } else if item_name == "minecraft:ender_eye" {
         if item_cooldown_active(s, "minecraft:ender_eye") {
             // no group cooldown for eyes; cooldown only for chorus; keep gate for use_cooldown if any
@@ -2657,7 +2780,7 @@ pub fn handle_use_item_pkt(
     } else if start_item_use(mut srv, mut s, hand, slot_idx, item_name, held_stack) {
         // Consumables, spyglass, goat horn and bundles started.
     } else if equippable_of(srv, held_stack) is .Some(eq) && eq.swappable {
-        let _ = use_equippable_item(mut srv, mut s, hand, slot_idx, held_stack)
+        if use_equippable_item(mut srv, mut s, hand, slot_idx, held_stack) { observer_swing(mut srv, s.entity_id, hand) }
     } else if blocks_attacks_of(srv, held_stack).is_some() {
         if s.shield_cooldown_ticks == 0u16 && !item_cooldown_active(s, "minecraft:shield") {
             s.is_using_item = true
@@ -2701,7 +2824,8 @@ pub fn handle_use_item_pkt(
         }
     } else if item_name == "minecraft:crossbow" {
         if crossbow_has_charged(srv, held_stack) {
-            fire_crossbow_action(mut srv, mut s, slot_idx, held_stack)
+            let .Some(back) = fire_crossbow_action(mut srv, move s, slot_idx, held_stack) else { return }
+            s = move back
             sync_session_to_entity_table(mut srv, s)
             flush_player_metadata_if_dirty(mut srv, mut s)
         } else if is_creative || find_ammo_slot(srv, s.inventory, true).is_some() {
@@ -2729,7 +2853,7 @@ pub fn handle_use_item_pkt(
                     .EnderPearl,
                     s.entity_id,
                     s.x,
-                    s.y + PLAYER_EYE_HEIGHT,
+                    s.y + PLAYER_EYE_HEIGHT - 0.1,
                     s.z,
                     s.yaw,
                     s.pitch,
@@ -2739,7 +2863,9 @@ pub fn handle_use_item_pkt(
                     false,
                     0u8,
                 )
-                launch_projectile_wire(mut srv, move proj, DEFAULT_ENDER_PEARL_ENTITY_TYPE_ID)
+                let .Some(back) = launch_player_projectile(mut srv, move s, move proj, DEFAULT_ENDER_PEARL_ENTITY_TYPE_ID) else { return }
+                s = move back
+                observer_swing(mut srv, s.entity_id, hand)
                 broadcast_sound(mut srv, "minecraft:entity.ender_pearl.throw", xb_proto.SOUND_SRC_NEUTRAL, s.x, s.y + 1.0, s.z, 1.0f32, 1.0f32, .None)
                 if !is_creative {
                     let _ = xb_menu.bump_state(mut s.inventory)
@@ -2772,14 +2898,10 @@ pub fn handle_use_item_pkt(
                 nbt.put_list("Rotation", move rot)
                 nbt.put_double("acceleration_power", 0.0)
                 nbt.put_int("User", s.entity_id)
-                let _ = s8_summon_extra(
-                    mut srv,
-                    "minecraft:wind_charge",
-                    s.x,
-                    s.y + PLAYER_EYE_HEIGHT - 0.1,
-                    s.z,
-                    .Some(move nbt),
-                )
+                let throw_y = s.y + PLAYER_EYE_HEIGHT - 0.1
+                let .Some(back) = launch_player_extra(mut srv, move s, "minecraft:wind_charge", throw_y, move nbt) else { return }
+                s = move back
+                observer_swing(mut srv, s.entity_id, hand)
                 broadcast_sound(mut srv, "minecraft:entity.wind_charge.throw", xb_proto.SOUND_SRC_NEUTRAL, s.x, s.y + 1.0, s.z, 0.5f32, 1.0f32, .None)
                 if !is_creative {
                     let _ = xb_menu.bump_state(mut s.inventory)
@@ -2813,7 +2935,9 @@ pub fn handle_use_item_pkt(
                 false,
                 pot_id,
             )
-            launch_projectile_wire(mut srv, move proj, DEFAULT_SPLASH_POTION_ENTITY_TYPE_ID)
+            let .Some(back) = launch_player_projectile(mut srv, move s, move proj, DEFAULT_SPLASH_POTION_ENTITY_TYPE_ID) else { return }
+            s = move back
+                observer_swing(mut srv, s.entity_id, hand)
             broadcast_sound(mut srv, "minecraft:entity.splash_potion.throw", xb_proto.SOUND_SRC_NEUTRAL, s.x, s.y + 1.0, s.z, 1.0f32, 1.0f32, .None)
             if !is_creative {
                 let _ = xb_menu.bump_state(mut s.inventory)
@@ -2829,7 +2953,7 @@ pub fn handle_use_item_pkt(
         || item_name == "minecraft:experience_bottle" {
         let _ = throw_simple_projectile(mut srv, mut s, hand, slot_idx, item_name)
     } else if item_name == "minecraft:firework_rocket" {
-        let _ = use_firework_rocket_air(mut srv, mut s, hand, slot_idx, held_stack)
+        if use_firework_rocket_air(mut srv, mut s, hand, slot_idx, held_stack) { observer_swing(mut srv, s.entity_id, hand) }
     } else if item_name == "minecraft:map" {
         // `MapItem.use`: allocate a map centered on the player and turn the empty map into it.
         let filled_opt = new_item_stack_by_name(srv, "minecraft:filled_map", 1u8)
@@ -2916,7 +3040,7 @@ priv fn apply_tipped_arrow_to_mob(mut srv: ServerState, ueid: u32, pot_id: u8) n
         } else {
             let scaled = xb_math.floor_f32(fx.duration.to_f32() * 0.125f32)
             let dur = if scaled < 1 { 1 } else { scaled }
-            smp_apply_effect_to_entity(mut srv, ueid.cast_signed(), kind, amp_i32.to_u8(), dur)
+            smp_apply_effect_to_mob(mut srv, ueid.cast_signed(), kind, amp_i32.to_u8(), dur)
         }
     }
 }
@@ -2938,7 +3062,7 @@ pub fn handle_container_click_pkt(
     mut srv: ServerState,
     conn_raw: u64,
     pkt: xb_proto.ContainerClick,
-) needs { xb_net.NetTransport } {
+) needs { xb_net.NetTransport, xb_plugins.HotLoader } {
     let .Some(s) = srv.sessions.remove(conn_raw) else { return }
     if s.vitals.dead || s.vitals.gamemode == .Spectator {
         srv.sessions.insert(conn_raw, move s)
@@ -2946,7 +3070,7 @@ pub fn handle_container_click_pkt(
     }
     if pkt.container_id != 0 {
         srv.sessions.insert(conn_raw, move s)
-        let _ = handle_open_container_click(mut srv, conn_raw, pkt)
+        menu_forward_open_click(mut srv, conn_raw, pkt)
         return
     }
     let .Some(mode) = wire_click_mode(pkt.container_input) else {
@@ -2960,7 +3084,6 @@ pub fn handle_container_click_pkt(
     for ci in 0..xb_menu.INV_SLOT_COUNT {
         click_before_slots.push(xb_menu.clone_stack(s.inventory.slots[ci]))
     }
-    let click_before_carried = xb_menu.clone_stack(s.inventory.cursor)
     let click_state_before = s.inventory.state_id
     let did_change = false
     if pkt.slot_num == 0i16 {
@@ -2986,7 +3109,6 @@ pub fn handle_container_click_pkt(
                                     let _ = throw_item(mut srv, s, move left)
                                 }
                             }
-                            let _ = xb_menu.next_state_id(mut s.inventory)
                             did_change = true
                         }
                     }
@@ -3017,7 +3139,6 @@ pub fn handle_container_click_pkt(
                                         let _ = throw_item(mut srv, s, move left)
                                     }
                                 }
-                                let _ = xb_menu.next_state_id(mut s.inventory)
                                 did_change = true
                             } else {
                                 crafting = false
@@ -3053,7 +3174,6 @@ pub fn handle_container_click_pkt(
                                         let _ = throw_item(mut srv, s, move left)
                                     }
                                 }
-                                let _ = xb_menu.next_state_id(mut s.inventory)
                                 did_change = true
                             }
                         }
@@ -3071,6 +3191,7 @@ pub fn handle_container_click_pkt(
             s.vitals.gamemode == .Creative,
         )
         let oc_changed = outcome.changed
+        if !outcome.drops.is_empty() { observer_swing(mut srv, s.entity_id, 0) }
         for elem in mut outcome.drops {
             let drop_st = std.mem.replace(mut elem.stack, xb_menu.ItemStack.empty())
             let deid = throw_item(mut srv, s, move drop_st)
@@ -3089,311 +3210,19 @@ pub fn handle_container_click_pkt(
         sync_player_attributes_if_changed(mut srv, mut s)
         flush_player_metadata_if_dirty(mut srv, mut s)
     }
-    let click_full_resync = pkt.state_id != click_state_before
+    // Inventory operations have local mutation counters; the menu counter
+    // advances only for slot/content packets that the client actually sees.
+    s.inventory.state_id = click_state_before
     click_inventory_corrections(
         mut srv,
         s.conn_id,
         pkt,
         click_before_slots,
-        click_before_carried,
-        s.inventory,
-        click_full_resync,
+        mut s.inventory,
+        pkt.state_id != click_state_before,
     )
     srv.sessions.insert(conn_raw, move s)
     adv_on_inventory_changed(mut srv, conn_raw, -1i64)
-}
-
-pub fn handle_attack_pkt(
-    mut srv: ServerState,
-    attacker_conn_raw: u64,
-    target_entity_id: i32,
-) needs { xb_net.NetTransport } {
-    if damage_mob_from_player_attack(mut srv, attacker_conn_raw, target_entity_id) {
-        return
-    }
-    if srv.sessions.get_view(attacker_conn_raw) is .Some(att_check) {
-        let sel_chk = xb_menu.selected_slot_index(att_check.inventory)
-        if sel_chk < att_check.inventory.slots.len() {
-            let st_chk = xb_menu.clone_stack(att_check.inventory.slots[sel_chk])
-            if is_piercing_weapon(srv, st_chk) {
-                return
-            }
-            let w_chk = weapon_stats_of(srv, st_chk)
-            let tks = if att_check.ticks_since_attack > 2147483647u32 { 2147483647i32 } else { att_check.ticks_since_attack.to_i32() }
-            if cannot_attack_with_item(
-                minimum_attack_charge(srv, st_chk),
-                tks,
-                5i32,
-                attack_strength_delay(w_chk.attack_speed.to_f64()),
-            ) {
-                return
-            }
-        }
-    }
-    let .Some(target_conn_raw) = find_conn_by_entity_id(srv, target_entity_id) else { return }
-    if target_conn_raw == attacker_conn_raw {
-        return
-    }
-    let .Some(att_s) = srv.sessions.remove(attacker_conn_raw) else { return }
-    let .Some(tgt_s) = srv.sessions.remove(target_conn_raw) else {
-        srv.sessions.insert(attacker_conn_raw, move att_s)
-        return
-    }
-    if att_s.vitals.dead || tgt_s.vitals.dead
-        || att_s.vitals.gamemode == .Spectator || tgt_s.vitals.gamemode == .Spectator {
-        srv.sessions.insert(attacker_conn_raw, move att_s)
-        srv.sessions.insert(target_conn_raw, move tgt_s)
-        return
-    }
-    let dx = tgt_s.x - att_s.x
-    let dy = tgt_s.y - att_s.y
-    let dz = tgt_s.z - att_s.z
-    if dx * dx + dy * dy + dz * dz > PLAYER_ATTACK_REACH * PLAYER_ATTACK_REACH {
-        srv.sessions.insert(attacker_conn_raw, move att_s)
-        srv.sessions.insert(target_conn_raw, move tgt_s)
-        return
-    }
-    broadcast_swing(mut srv, att_s.entity_id, 0, .Some(attacker_conn_raw))
-    let pvp_att = srv.hot_plugins.world_gamerule_bool(srv.hot_plugins.player_world_of(attacker_conn_raw), "pvp", srv.stage7.gamerules.pvp)
-    let pvp_tgt = srv.hot_plugins.world_gamerule_bool(srv.hot_plugins.player_world_of(target_conn_raw), "pvp", srv.stage7.gamerules.pvp)
-    if !pvp_att || !pvp_tgt {
-        srv.sessions.insert(attacker_conn_raw, move att_s)
-        srv.sessions.insert(target_conn_raw, move tgt_s)
-        return
-    }
-    if srv.stage7.scoreboard.team_of(att_s.name) is .Some(ta) {
-        if srv.stage7.scoreboard.team_of(tgt_s.name) is .Some(tb) && ta == tb {
-            let ff = match srv.stage7.scoreboard.get_team_view(ta) {
-                .Some(tv) => tv.friendly_fire,
-                .None => true,
-            }
-            if !ff {
-                srv.sessions.insert(attacker_conn_raw, move att_s)
-                srv.sessions.insert(target_conn_raw, move tgt_s)
-                return
-            }
-        }
-    }
-
-    let sel = xb_menu.selected_slot_index(att_s.inventory)
-    let weapon_stack = xb_menu.clone_stack(att_s.inventory.slots[sel])
-    let weapon_name = item_name_by_id(srv, weapon_stack.item_id)
-    let weapon = weapon_stats_of(srv, weapon_stack)
-    let att_feet = block_name_at(srv, att_s.x, att_s.y + 0.1, att_s.z)
-    let att_eyes = block_name_at(srv, att_s.x, att_s.y + PLAYER_EYE_HEIGHT, att_s.z)
-    let in_water = att_feet.contains("water") || att_eyes.contains("water")
-    let on_ladder = att_feet.contains("ladder") || att_feet.contains("vine")
-    let slow_falling = xb_player.has(att_s.vitals.effects, .SlowFalling)
-    let eff_fall = if slow_falling { 0.0 } else { att_s.fall_distance }
-
-    let reg = srv.stage7.loot_reg.enchantments
-    let weapon_magic = weapon_damage_bonus(reg, weapon_stack, 0u8)
-    let weapon_fall_bonus = mace_attack_bonus(
-        reg,
-        weapon_name,
-        weapon_stack,
-        eff_fall,
-        slow_falling,
-    )
-    let weapon_breach = weapon_armor_effectiveness(reg, weapon_stack)
-    let att_state = xb_combat.AttackerState {
-        x: att_s.x,
-        y: att_s.y,
-        z: att_s.z,
-        yaw: att_s.yaw,
-        vx: att_s.vx_horiz,
-        vz: att_s.vz_horiz,
-        on_ground: att_s.on_ground,
-        fall_distance: eff_fall,
-        sprinting: att_s.sprinting,
-        in_water,
-        on_ladder,
-        blind: xb_player.has(att_s.vitals.effects, .Blindness),
-        ticks_since_last_attack: att_s.ticks_since_attack,
-        weapon,
-        sharpness_level: 0u8,
-        knockback_level: xb_menu.enchant_level(weapon_stack, .Knockback),
-        fire_aspect_level: xb_menu.enchant_level(weapon_stack, .FireAspect),
-        sweeping_level: xb_menu.enchant_level(weapon_stack, .SweepingEdge),
-        strength_bonus: xb_player.strength_bonus(att_s.vitals.effects),
-        weakness_penalty: xb_player.weakness_penalty(att_s.vitals.effects),
-        enchant_bonus: weapon_magic,
-        fall_bonus: weapon_fall_bonus,
-    }
-    let tgt_hurt = session_hurt_state(srv, tgt_s)
-    tgt_hurt.shield_blocking = session_shield_blocks(srv, tgt_s, .PlayerAttack, att_s.x, att_s.z)
-    let tgt_armor = armor_profile_for_damage(srv, tgt_s, .PlayerAttack)
-    tgt_armor.armor_effectiveness_bonus = weapon_breach
-    let tgt_state = xb_combat.TargetState {
-        entity_id: tgt_s.entity_id,
-        x: tgt_s.x,
-        y: tgt_s.y,
-        z: tgt_s.z,
-        yaw: tgt_s.yaw,
-        hurt: tgt_hurt,
-        armor: tgt_armor,
-        blocks: session_blocks_attacks(srv, tgt_s, .PlayerAttack),
-    }
-
-    let melee = xb_combat.resolve_melee_attack(att_state, tgt_state)
-    let is_crit = melee.is_crit && !slow_falling
-    combat_send_enter_if_started(mut srv, att_s.conn_id, att_s)
-    att_s.ticks_since_attack = 0u32
-    if melee.sprint_cleared {
-        att_s.sprinting = false
-    }
-    if melee.fire_ticks > 0u32 {
-        let bt = attr_value_with_base(srv, tgt_s, "minecraft:burning_time", 1.0)
-        let nf = (melee.fire_ticks.to_f64() * bt).floor().to_i32()
-        if nf < 1 {
-            nf = 1
-        }
-        if nf > tgt_s.vitals.fire_ticks {
-            tgt_s.vitals.fire_ticks = nf
-        }
-    }
-    let att_eid = att_s.entity_id
-    let att_name = att_s.name.clone()
-    let att_x = att_s.x
-    let att_y = att_s.y
-    let att_z = att_s.z
-    let att_pos = xb_proto.WireVec3 { x: att_x, y: att_y, z: att_z }
-    let att_yaw = att_s.yaw
-    let tgt_name = tgt_s.name.clone()
-    let tgt_eid = tgt_s.entity_id
-    let tgt_x = tgt_s.x
-    let tgt_y = tgt_s.y
-    let tgt_z = tgt_s.z
-
-    apply_melee_durability(mut srv, mut att_s, mut tgt_s, sel, melee.resolution, melee.raw_damage)
-    if melee.resolution.applied && !att_s.vitals.gamemode.is_invulnerable() {
-        xb_player.add_exhaustion(mut att_s.vitals.food, ATTACK_EXHAUSTION)
-    }
-
-    if melee.resolution.blocked_by_shield {
-        let b10 = (melee.raw_damage * 10.0f32 + 0.5f32).floor().to_i32()
-        if b10 > 0 {
-            award_custom_holder_amount(mut srv, tgt_name, "minecraft:damage_blocked_by_shield", b10)
-        }
-        let (ux, uz) = xb_combat.shield_kb_vector(att_x, att_z, tgt_x, tgt_z)
-        let kvx = ux * 0.5
-        let kvz = uz * 0.5
-        tgt_s.vel_x = kvx
-        tgt_s.vel_y = 0.0
-        tgt_s.vel_z = kvz
-        send_entity_motion_all(mut srv, tgt_eid, kvx, 0.0, kvz)
-    } else if melee.resolution.knockback_allowed {
-        let kb_resist = xb_math.clamp_finite_f32(tgt_armor.knockback_resistance, 0.0f32, 1.0f32)
-        let kb_scale = (1.0f32 - kb_resist).to_f64()
-        if kb_scale > 0.0 {
-            let base_str = xb_combat.BASE_KNOCKBACK_STRENGTH * kb_scale
-            let kvy = living_knockback_y(tgt_s.on_ground, tgt_s.vel_y, base_str)
-            let extra_lvl = att_state.knockback_level.to_f64() + (if melee.sprint_cleared { 1.0 } else { 0.0 })
-            if extra_lvl > 0.0 {
-                kvy = living_knockback_y(
-                    tgt_s.on_ground,
-                    kvy,
-                    extra_lvl * xb_combat.ENCHANT_KNOCKBACK_PER_LEVEL * kb_scale,
-                )
-            }
-            let kvx = tgt_s.vel_x * 0.5 + melee.kb_vx
-            let kvz = tgt_s.vel_z * 0.5 + melee.kb_vz
-            tgt_s.vel_x = kvx
-            tgt_s.vel_y = kvy
-            tgt_s.vel_z = kvz
-            send_entity_motion_all(mut srv, tgt_eid, kvx, kvy, kvz)
-        }
-    }
-
-    if melee.resolution.applied && is_crit {
-        srv.writer.clear()
-        xb_proto.Animate { entity_id: tgt_eid, action: xb_proto.ANIMATE_CRIT }.encode(mut srv.writer)
-        tr_broadcast_to_trackers_and_conn(mut srv, tgt_eid, tgt_s.conn_id.raw, xb_proto.PLAY_CB_ANIMATE)
-    }
-    let sweep_active = melee.resolution.applied && melee.is_sweep
-    if melee.sprint_cleared {
-        broadcast_sound(mut srv, "minecraft:entity.player.attack.knockback", xb_proto.SOUND_SRC_PLAYERS, att_x, att_y, att_z, 1.0f32, 1.0f32, .None)
-    } else if melee.resolution.applied && is_crit {
-        broadcast_sound(mut srv, "minecraft:entity.player.attack.crit", xb_proto.SOUND_SRC_PLAYERS, att_x, att_y, att_z, 1.0f32, 1.0f32, .None)
-    } else if sweep_active {
-        broadcast_sound(mut srv, "minecraft:entity.player.attack.sweep", xb_proto.SOUND_SRC_PLAYERS, att_x, att_y, att_z, 1.0f32, 1.0f32, .None)
-    } else if melee.damage_scale > 0.9f32 {
-        broadcast_sound(mut srv, "minecraft:entity.player.attack.strong", xb_proto.SOUND_SRC_PLAYERS, att_x, att_y, att_z, 1.0f32, 1.0f32, .None)
-    } else {
-        broadcast_sound(mut srv, "minecraft:entity.player.attack.weak", xb_proto.SOUND_SRC_PLAYERS, att_x, att_y, att_z, 1.0f32, 1.0f32, .None)
-    }
-    if melee.resolution.applied && !melee.resolution.died {
-        broadcast_sound(mut srv, "minecraft:entity.player.hurt", xb_proto.SOUND_SRC_PLAYERS, tgt_x, tgt_y, tgt_z, 1.0f32, 1.0f32, .None)
-    } else if !melee.resolution.blocked_by_shield && !melee.resolution.applied {
-        broadcast_sound(mut srv, "minecraft:entity.player.attack.nodamage", xb_proto.SOUND_SRC_PLAYERS, att_x, att_y, att_z, 1.0f32, 1.0f32, .None)
-    }
-    if sweep_active {
-        apply_sweep_to_others(
-            mut srv,
-            attacker_conn_raw,
-            target_conn_raw,
-            att_eid,
-            att_x,
-            att_z,
-            tgt_x,
-            tgt_y,
-            tgt_z,
-            melee.sweep_damage,
-            att_name,
-        )
-    }
-
-    apply_hurt_resolution_to_session(
-        mut srv,
-        mut tgt_s,
-        melee.resolution,
-        .PlayerAttack,
-        att_eid,
-        att_eid,
-        .Some(att_pos),
-        att_yaw,
-        "$tgt_name was slain by $att_name",
-    )
-    if melee.resolution.applied {
-        adv_on_player_hurt_entity_session(mut srv, att_s, tgt_eid, .PlayerAttack, melee.raw_damage, melee.resolution.final_damage, melee.resolution.blocked_by_shield, att_eid, att_eid)
-        if melee.resolution.died {
-            adv_on_player_killed_entity_session(mut srv, att_s, tgt_eid, .PlayerAttack, att_eid, att_eid)
-        }
-    }
-    if melee.resolution.applied && !melee.resolution.blocked_by_shield {
-        let th_slot: Vec<u64> = Vec.with_capacity(1)
-        th_slot.push(0u64)
-        let th_dmg = roll_thorns(mut srv, mut tgt_s, mut th_slot)
-        if th_dmg > 0.0f32 {
-            broadcast_sound(mut srv, "minecraft:enchant.thorns.hit", xb_proto.SOUND_SRC_PLAYERS, tgt_s.x, tgt_s.y, tgt_s.z, 1.0f32, 1.0f32, .None)
-            let th_hurt = session_hurt_state(srv, att_s)
-            let th_res = xb_combat.apply_hurt_with_iframes(th_hurt, th_dmg, .Generic, xb_combat.ArmorProfile.empty(), .None)
-            if th_res.applied {
-                let aname = att_s.name.clone()
-                apply_hurt_resolution_to_session(
-                    mut srv,
-                    mut att_s,
-                    th_res,
-                    .Generic,
-                    tgt_eid,
-                    tgt_eid,
-                    .None,
-                    0.0f32,
-                    "$aname was pricked to death",
-                )
-            }
-        }
-    }
-    post_piercing_attack(mut srv, mut att_s, sel)
-    let wind_mul = wind_burst_multiplier(reg, weapon_stack)
-    if wind_mul > 0.0f32 && eff_fall >= 1.5 {
-        wind_burst_explosion(mut srv, att_eid, att_s.x, att_s.y, att_s.z, wind_mul)
-    }
-    sync_session_to_entity_table(mut srv, att_s)
-    flush_player_metadata_if_dirty(mut srv, mut att_s)
-    flush_player_metadata_if_dirty(mut srv, mut tgt_s)
-    srv.sessions.insert(attacker_conn_raw, move att_s)
-    srv.sessions.insert(target_conn_raw, move tgt_s)
 }
 
 pub fn handle_client_command_pkt(
@@ -3410,23 +3239,29 @@ pub fn handle_client_command_pkt(
     if action != xb_proto.CLIENT_CMD_PERFORM_RESPAWN {
         return
     }
+    if dt_perform_credits_respawn(mut srv, conn_raw) {
+        return
+    }
     let .Some(s) = srv.sessions.remove(conn_raw) else { return }
     handle_player_respawn(mut srv, mut s)
     srv.sessions.insert(conn_raw, move s)
 }
 
+/// Returns false when a listener removed the player during landing.
 pub fn update_player_move_and_fall(
     mut srv: ServerState,
     mut s: Session,
     prev_y: f64,
     prev_on_ground: bool,
-) needs { xb_net.NetTransport } {
+) -> bool needs { xb_net.NetTransport, xb_plugins.HotLoader } {
     let prev_fall_distance = s.fall_distance
     let env = player_env_flags(srv, s.x, s.y, s.z)
     let in_water = env.in_water_body || env.in_water_eyes
     let has_sf = xb_player.has(s.vitals.effects, .SlowFalling)
     let fall_mult = fall_damage_multiplier_for_env(env, s.sneaking)
+    let flying_exempt = s.flying && !srv.stage8.rider_vehicle.contains(s.entity_id)
     let exempt = s.vitals.gamemode.is_invulnerable()
+        || flying_exempt
         || in_water
         || has_sf
         || env.on_climbable
@@ -3434,7 +3269,7 @@ pub fn update_player_move_and_fall(
         || fall_mult <= 0.0f32
     xb_player.reset_fall_distance_if_exempt(
         mut s.vitals,
-        s.vitals.gamemode.is_invulnerable(),
+        s.vitals.gamemode.is_invulnerable() || flying_exempt,
         in_water,
         has_sf,
     )
@@ -3450,36 +3285,23 @@ pub fn update_player_move_and_fall(
         } else if s.on_ground && !prev_on_ground && s.fall_distance > 0.0 {
             let fd = s.fall_distance
             s.fall_distance = 0.0
-            let eff_fall_damage = srv.hot_plugins.world_gamerule_bool(
-                srv.hot_plugins.player_world_of(s.conn_id.raw),
-                "fallDamage",
-                srv.stage7.gamerules.fall_damage,
-            )
-            if eff_fall_damage {
-                let jump_levels = match xb_player.amplifier_of(s.vitals.effects, .JumpBoost) {
-                    .Some(amp) => amp.to_f64() + 1.0,
-                    .None => 0.0,
-                }
-                let raw = xb_math.ceil_f64(fd - 3.0 - jump_levels)
-                if raw > 0 {
-                    let dmg = raw.to_f32() * fall_mult
-                    if dmg > 0.0f32 {
-                        let hurt = session_hurt_state(srv, s)
-                        let armor = armor_profile_for_damage(srv, s, .Fall)
-                        let res = xb_combat.apply_hurt_with_iframes(hurt, dmg, .Fall, armor, .None)
-                        if res.applied {
-                            broadcast_sound(mut srv, "minecraft:entity.player.hurt", xb_proto.SOUND_SRC_PLAYERS, s.x, s.y, s.z, 1.0f32, 1.0f32, .None)
-                        }
+            let jump_levels = match xb_player.amplifier_of(s.vitals.effects, .JumpBoost) {
+                .Some(amp) => amp.to_f64() + 1.0,
+                .None => 0.0,
+            }
+            let raw = xb_math.ceil_f64(fd - 3.0 - jump_levels)
+            if raw > 0 {
+                let .Some(dmg) = environmental_damage_amount(
+                    mut srv, mut s, .Fall, "fall", raw.to_f32() * fall_mult,
+                ) else { return false }
+                if dmg > 0.0f32 {
+                    let hurt = session_hurt_state(srv, s)
+                    let armor = armor_profile_for_damage(srv, s, .Fall)
+                    let res = xb_combat.apply_hurt_with_iframes(hurt, dmg, .Fall, armor, .None)
+                    if res.applied {
                         let pname = s.name.clone()
                         apply_hurt_resolution_to_session(
-                            mut srv,
-                            mut s,
-                            res,
-                            .Fall,
-                            -1,
-                            -1,
-                            .None,
-                            0.0f32,
+                            mut srv, mut s, res, .Fall, -1, -1, .None, 0.0f32,
                             "$pname hit the ground too hard",
                         )
                     }
@@ -3498,6 +3320,7 @@ pub fn update_player_move_and_fall(
     adv_on_move_fall_session(mut srv, s, prev_fall_distance, prev_on_ground)
     sync_session_to_entity_table(mut srv, s)
     flush_player_metadata_if_dirty(mut srv, mut s)
+    true
 }
 
 // ---------------------------------------------------------------------------
@@ -3510,7 +3333,7 @@ pub fn update_player_move_and_fall(
 pub fn pickup_nearby_items_for_conn(
     mut srv: ServerState,
     conn_raw: u64,
-) needs { xb_net.NetTransport } {
+) needs { xb_net.NetTransport, xb_plugins.HotLoader } {
     pickup_nearby_items_for_conn_inner(mut srv, conn_raw, true)
 }
 
@@ -3518,7 +3341,7 @@ priv fn pickup_nearby_items_for_conn_inner(
     mut srv: ServerState,
     conn_raw: u64,
     defer_after_xp_orbs: bool,
-) needs { xb_net.NetTransport } {
+) needs { xb_net.NetTransport, xb_plugins.HotLoader } {
     if srv.ground_stacks.is_empty() {
         return
     }
@@ -3539,13 +3362,13 @@ priv fn pickup_nearby_items_for_conn_inner(
     )
     srv.spatial.query_aabb(srv.entities, q, s.entity_id, mut cands)
 
+    let pdim = s8_dim_to_u8(stage10_player_dim(srv.stage10, conn_raw))
     let has_blocking_orb = false
     let oldest_orb_age = 0u32
     let oldest_orb_eid = 0i32
     if defer_after_xp_orbs && !srv.stage8.xp_orbs.is_empty() {
         let orb_delay = srv.stage8.player_pickup_delay.lookup(s.entity_id) ?? 0u8
         if orb_delay == 0u8 {
-            let pdim = s8_dim_to_u8(stage10_player_dim(srv.stage10, conn_raw))
             let on = srv.stage8.xp_orbs.len()
             for oi in 0..on {
                 let orb = srv.stage8.xp_orbs[oi]
@@ -3614,6 +3437,10 @@ priv fn pickup_nearby_items_for_conn_inner(
             continue
         }
         let item_eid = v.entity_id[idx]
+        // The entity broad phase spans levels; an overlapping drop is only
+        // collectible by a player in the same dimension.
+        if (srv.stage8.tracking.item_dims.lookup(item_eid) ?? 0u8) != pdim { continue }
+        if !give_item_target_allows_player(srv, item_eid, s.uuid) { continue }
         let item_age = v.age_ticks[idx]
         let thrower_eid = v.owner_entity_id[idx]
         if has_blocking_orb {
@@ -3625,26 +3452,49 @@ priv fn pickup_nearby_items_for_conn_inner(
             }
         }
         let .Some(stack) = srv.ground_stacks.remove(item_eid) else { continue }
+        let before = stack.count
+        let picked_item_id = stack.item_id
+        let picked_name = item_name_by_id(srv, stack.item_id)
+        if !srv.hot_plugins.is_empty() {
+            let (dec, s_next) = pickup_dispatch_attempt_for_stack(
+                mut srv, conn_raw, move s, stack, picked_item_id, picked_name, before.to_i64(),
+            )
+            let .Some(sn) = s_next else {
+                srv.ground_stacks.insert(item_eid, move stack)
+                cands.clear()
+                srv.pickup_candidates_buf = move cands
+                return
+            }
+            s = move sn
+            if dec is .Cancel { .. } {
+                srv.ground_stacks.insert(item_eid, move stack)
+                continue
+            }
+        }
         if !snap_taken {
             snap_taken = true
-            let span = xb_menu.SLOT_HOTBAR_END - xb_menu.SLOT_MAIN_START + 1u64
-            before_slots = Vec.with_capacity(span)
-            for si in xb_menu.SLOT_MAIN_START..=xb_menu.SLOT_HOTBAR_END {
-                before_slots.push((s.inventory.slots[si].item_id, s.inventory.slots[si].count))
-            }
+            before_slots = inventory_insert_snapshot(s.inventory)
             let sel_now = xb_menu.selected_slot_index(s.inventory)
             if sel_now < s.inventory.slots.len() {
                 before_main = xb_menu.clone_stack(s.inventory.slots[sel_now])
             }
         }
-        let before = stack.count
-        let picked_name = item_name_by_id(srv, stack.item_id)
         let picked_stack = xb_menu.clone_stack(stack)
         let rem = xb_menu.give_item(mut s.inventory, move stack)
         let picked = before - rem.count
         if picked > 0u8 {
             changed_inv = true
             award_item_picked_up_holder(mut srv, s.name, picked_name, picked.to_i32())
+            if srv.hot_plugins.observing_commits && item_eid > 0 {
+                queue_plugin_item_pickup(
+                    mut srv,
+                    conn_raw,
+                    pdim,
+                    item_eid.cast_unsigned(),
+                    picked_item_id.cast_signed(),
+                    picked.to_i32(),
+                )
+            }
             if thrower_eid >= 0 && thrower_eid != s.entity_id {
                 if find_conn_by_entity_id(srv, thrower_eid) is .Some(oraw) {
                     adv_on_picked_up_item(mut srv, oraw, xb_menu.clone_stack(picked_stack), true, s.entity_id, false)
@@ -3658,19 +3508,9 @@ priv fn pickup_nearby_items_for_conn_inner(
                 amount: picked.to_i32(),
             }.encode(mut srv.writer)
             tr_broadcast_to_trackers_and_conn(mut srv, item_eid, s.conn_id.raw, xb_proto.PLAY_CB_TAKE_ITEM_ENTITY)
-            broadcast_sound(
-                mut srv,
-                "minecraft:entity.item.pickup",
-                xb_proto.SOUND_SRC_PLAYERS,
-                s.x,
-                s.y + 0.5,
-                s.z,
-                0.2f32,
-                1.0f32,
-                .None,
-            )
         }
         if xb_menu.is_empty(rem) {
+            give_clear_item_target(mut srv, item_eid)
             let _ = srv.entities.despawn(h)
             srv.spatial.remove(slot)
             srv.tracker.forget_entity(item_eid)
@@ -3707,6 +3547,9 @@ priv fn pickup_nearby_items_for_conn_inner(
         }
     }
     srv.sessions.insert(conn_raw, move s)
+    if changed_inv {
+        adv_after_insert(mut srv, conn_raw, before_slots.view_of())
+    }
 }
 
 priv fn spawn_stuck_arrow_extra(
@@ -3759,61 +3602,19 @@ priv fn spawn_stuck_arrow_extra(
     }
 }
 
-priv fn step_projectiles_tick(mut srv: ServerState) needs { xb_net.NetTransport } {
+priv fn step_projectiles_tick(mut srv: ServerState) needs { std.sys.Fs, xb_net.NetTransport, xb_plugins.HotLoader } {
     if srv.projectiles.is_empty() {
         return
     }
-    // Build hitbox snapshot of live players once per tick when projectiles exist.
-    let ids = snapshot_play_conns(srv)
-    let hitboxes: Vec<xb_combat.TargetHitbox> = Vec.with_capacity(ids.len())
-    for i in 0..ids.len() {
-        if srv.sessions.get_view(ids[i]) is .Some(p) {
-            if !p.vitals.dead {
-                hitboxes.push(xb_combat.TargetHitbox.new(
-                    p.entity_id,
-                    xb_math.Aabb.new(
-                        p.x - xb_player.PLAYER_HALF_WIDTH,
-                        p.y,
-                        p.z - xb_player.PLAYER_HALF_WIDTH,
-                        p.x + xb_player.PLAYER_HALF_WIDTH,
-                        p.y + xb_player.PLAYER_HEIGHT,
-                        p.z + xb_player.PLAYER_HALF_WIDTH,
-                    ),
-                ))
-            }
-        }
-    }
-
-    // Include live Stage 8 mobs so arrows can hit mobs too.
-    {
-        let v = srv.stage8.mobs.hot.view_of()
-        let n = srv.stage8.mobs.hot.len()
-        for idx in 0..n {
-            if !v.alive[idx] {
-                continue
-            }
-            let .Some(mk) = xb_mobs.MobKind.from_id(v.kind_id[idx]) else { continue }
-            let spec = xb_mobs.mob_spec(mk)
-            let hw = spec.width * 0.5
-            hitboxes.push(xb_combat.TargetHitbox.new(
-                v.entity_id[idx].cast_signed(),
-                xb_math.Aabb.new(
-                    v.x[idx] - hw,
-                    v.y[idx],
-                    v.z[idx] - hw,
-                    v.x[idx] + hw,
-                    v.y[idx] + spec.height,
-                    v.z[idx] + hw,
-                ),
-            ))
-        }
-    }
+    // Group live player/mob hitboxes by their authoritative world once per tick.
+    let hit_snapshot = pd_snapshot_world_hitboxes(srv)
 
     let projs = std.mem.replace(mut srv.projectiles, [])
     let alive_projs: Vec<xb_combat.Projectile> = []
     for i in 0..projs.len() {
         let proj = projs[i]
         let ox = proj.x
+        let oy = proj.y
         let oz = proj.z
         let carrier_opt = find_projectile_carrier(srv, proj)
         let carrier_eid: i32 = if carrier_opt is .Some(cslot0) {
@@ -3821,21 +3622,18 @@ priv fn step_projectiles_tick(mut srv: ServerState) needs { xb_net.NetTransport 
         } else {
             -1i32
         }
-        // A projectile flies in its owner's dimension.
-        let away = match find_conn_by_entity_id(srv, proj.owner_id) {
-            .Some(owner_raw) => dim_enter(mut srv, stage10_player_dim(srv.stage10, owner_raw)),
-            .None => false,
-        }
-        let p_dim = srv.active_dim
-        let hit = {
-            let shapes_opt: Option<view xb_data.CollisionShapes> = match srv.block_registry {
-                .Some(reg) => .Some(reg.shapes),
-                .None => .None,
-            }
-            xb_combat.step_projectile(mut proj, srv.world, hitboxes.view_of(), shapes_opt)
-        }
+        // The projectile stays in its carrier's launch world, falling back to its
+        // owner's authoritative world when carrierless; cross-world hitboxes are
+        // excluded before nearest-hit selection.
+        let world_dim = pd_projectile_world_u8(srv, proj.owner_id, carrier_eid)
+        let away = dim_enter(mut srv, dim_of_code(world_dim))
+        let p_dim = world_dim
+        let hit = pd_step_projectile_in_world(mut srv, mut proj, hit_snapshot, world_dim)
         if away {
             dim_leave(mut srv)
+        }
+        if pvp_pearl_try_portal_transfer(mut srv, p_dim, proj, ox, oy, oz, hit, carrier_opt, carrier_eid) {
+            continue
         }
         if hit.kind != xb_combat.HitKind.None {
             let proj_src: i32 = if carrier_opt is .Some(cslot) {
@@ -3855,50 +3653,7 @@ priv fn step_projectiles_tick(mut srv: ServerState) needs { xb_net.NetTransport 
                 }
             }
             if proj.kind == xb_combat.ProjectileKind.EnderPearl {
-                if find_conn_by_entity_id(srv, proj.owner_id) is .Some(owner_raw) {
-                    if srv.sessions.remove(owner_raw) is .Some(owner_s) {
-                        if !owner_s.vitals.dead {
-                            owner_s.x = hit.hit_x
-                            owner_s.y = hit.hit_y
-                            owner_s.z = hit.hit_z
-                            owner_s.fall_distance = 0.0
-                            sync_session_to_entity_table(mut srv, owner_s)
-                            let tid = srv.next_teleport_id
-                            srv.next_teleport_id += 1
-                            if srv.next_teleport_id <= 0 {
-                                srv.next_teleport_id = 1
-                            }
-                            srv.writer.clear()
-                            xb_proto.PlayerPosition {
-                                teleport_id: tid,
-                                change: xb_proto.PositionMoveRotation {
-                                    x: owner_s.x, y: owner_s.y, z: owner_s.z,
-                                    dx: 0.0, dy: 0.0, dz: 0.0,
-                                    y_rot: owner_s.yaw, x_rot: owner_s.pitch,
-                                },
-                                relatives: 0,
-                            }.encode(mut srv.writer)
-                            let _ = send_packet_from_writer(mut srv, owner_s.conn_id, xb_proto.PLAY_CB_PLAYER_POSITION)
-                            broadcast_sound(mut srv, "minecraft:entity.enderman.teleport", xb_proto.SOUND_SRC_NEUTRAL, owner_s.x, owner_s.y, owner_s.z, 1.0f32, 1.0f32, .None)
-                            let hurt = session_hurt_state(srv, owner_s)
-                            let armor = armor_profile_for_damage(srv, owner_s, .EnderPearl)
-                            let res = xb_combat.apply_hurt_with_iframes(hurt, hit.ender_pearl_damage, .EnderPearl, armor, .None)
-                            let oname = owner_s.name.clone()
-                            apply_hurt_resolution_to_session(
-                                mut srv,
-                                mut owner_s,
-                                res,
-                                .EnderPearl,
-                                -1,
-                                -1,
-                                .None,
-                                0.0f32,
-                                "$oname hit the ground too hard",
-                            )
-                        }
-                        srv.sessions.insert(owner_raw, move owner_s)
-                    }
-                }
+                pvp_pearl_on_impact(mut srv, proj.owner_id, p_dim, ox, oy, oz)
             } else if proj.kind == xb_combat.ProjectileKind.Arrow
                 || proj.kind == xb_combat.ProjectileKind.CrossbowBolt
                 || proj.kind == xb_combat.ProjectileKind.Trident {
@@ -3911,15 +3666,113 @@ priv fn step_projectiles_tick(mut srv: ServerState) needs { xb_net.NetTransport 
                 let tipped_pid = if arrow_like { meta_flags & 0x3Fu8 } else { 0u8 }
                 let impaling_level = if proj.kind == xb_combat.ProjectileKind.Trident { proj.power_level } else { 0u8 }
                 if hit.kind == xb_combat.HitKind.Entity {
+                    let proj_direct_kind: str = if dk == .Trident {
+                        "trident"
+                    } else if spectral_arrow {
+                        "spectral_arrow"
+                    } else {
+                        "arrow"
+                    }
                     let hit_player = find_conn_by_entity_id(srv, hit.entity_id)
+                    let proj_owner_conn: u64 = find_conn_by_entity_id(srv, proj.owner_id) ?? 0u64
                     if hit_player is .Some(tgt_raw) {
+                        let (hit_pname, hit_not_spec) = match srv.sessions.get_view(tgt_raw) {
+                            .Some(ps) => (ps.name.clone(), ps.vitals.gamemode != .Spectator),
+                            .None => ("", false),
+                        }
+                        if hit_not_spec {
+                            queue_plugin_projectile_hit(
+                                mut srv,
+                                proj_owner_conn,
+                                p_dim,
+                                carrier_eid,
+                                proj_direct_kind,
+                                tgt_raw,
+                                hit_pname,
+                                hit.entity_id,
+                                "player",
+                                hit.hit_x,
+                                hit.hit_y,
+                                hit.hit_z,
+                            )
+                        }
+                        let owner_conn_opt = find_conn_by_entity_id(srv, proj.owner_id)
+                        let pvp_ok = match owner_conn_opt {
+                            .Some(owner_raw) => owner_raw == tgt_raw || pvp_players_can_fight(srv, owner_raw, tgt_raw),
+                            .None => true,
+                        }
+                        if pvp_ok {
+                        let proj_cause: str = if dk == .Trident { "trident" } else { "arrow" }
+                        let eff_damage: f32 = hit.damage
+                        let preflight_ok = true
+                        if !srv.hot_plugins.is_empty() {
+                            let can_dispatch = false
+                            if srv.sessions.get_view(tgt_raw) is .Some(tgt_v) {
+                                can_dispatch = !tgt_v.vitals.dead
+                                    && tgt_v.vitals.gamemode != .Spectator
+                                    && !tgt_v.vitals.gamemode.is_invulnerable()
+                                    && tgt_v.entity_id == hit.entity_id
+                                    && s8_dim_to_u8(stage10_player_dim(srv.stage10, tgt_raw)) == world_dim
+                                    && std.f32.is_finite(eff_damage)
+                                    && eff_damage > 0.0f32
+                                    && (tgt_v.hurt_invuln_ticks <= xb_combat.INVULN_THRESHOLD_TICKS || eff_damage > tgt_v.last_hurt_raw)
+                            }
+                            if !can_dispatch {
+                                preflight_ok = false
+                            } else {
+                                let owner_conn_raw: u64 = owner_conn_opt ?? 0u64
+                                let owner_name: str = if owner_conn_raw != 0u64 {
+                                    match srv.sessions.get_view(owner_conn_raw) {
+                                        .Some(os) => os.name.clone(),
+                                        .None => "",
+                                    }
+                                } else {
+                                    ""
+                                }
+                                let direct_src_pf = if carrier_eid >= 0 { carrier_eid } else { proj.owner_id }
+                                let (decision, edited) = dispatch_plugin_combat_event_with_direct(
+                                    mut srv,
+                                    xb_api.HOT_EVENT_PLAYER_DAMAGE,
+                                    tgt_raw,
+                                    owner_conn_raw,
+                                    owner_name,
+                                    eff_damage.to_f64(),
+                                    proj_cause,
+                                    proj_direct_kind,
+                                    direct_src_pf,
+                                )
+                                if decision is .Cancel { .. } {
+                                    preflight_ok = false
+                                } else {
+                                    let ed_f32 = edited.to_f32()
+                                    if !std.f32.is_finite(ed_f32) || ed_f32 <= 0.0f32 {
+                                        preflight_ok = false
+                                    } else {
+                                        eff_damage = ed_f32
+                                    }
+                                }
+                            }
+                        }
+                        if preflight_ok {
+                        let play_hit_sound = false
                         if srv.sessions.remove(tgt_raw) is .Some(tgt_s) {
+                            let pvp_ok_after = match find_conn_by_entity_id(srv, proj.owner_id) {
+                                .Some(owner_raw2) => owner_raw2 == tgt_raw || pvp_players_can_fight(srv, owner_raw2, tgt_raw),
+                                .None => true,
+                            }
+                            if tgt_s.vitals.dead
+                                || tgt_s.vitals.gamemode == .Spectator
+                                || tgt_s.entity_id != hit.entity_id
+                                || s8_dim_to_u8(stage10_player_dim(srv.stage10, tgt_raw)) != world_dim
+                                || !pvp_ok_after {
+                                srv.sessions.insert(tgt_raw, move tgt_s)
+                            } else {
                             let hurt = session_hurt_state(srv, tgt_s)
                             let armor = armor_profile_for_damage(srv, tgt_s, dk)
                             let shield_ok = session_shield_blocks(srv, tgt_s, dk, ox, oz)
                             let shield_ctx: xb_combat.ShieldContext = if shield_ok { .FrontalBlock } else { .None }
                             let blocks = session_blocks_attacks(srv, tgt_s, dk)
-                            let res = xb_combat.apply_hurt_with_iframes_blocks(hurt, hit.damage, dk, armor, blocks, shield_ctx)
+                            let res = xb_combat.apply_hurt_with_iframes_blocks(hurt, eff_damage, dk, armor, blocks, shield_ctx)
                             if res.applied && res.knockback_allowed && !res.died {
                                 let kb_resist = xb_math.clamp_finite_f32(armor.knockback_resistance, 0.0f32, 1.0f32)
                                 let kb_scale = (1.0f32 - kb_resist).to_f64()
@@ -3963,12 +3816,9 @@ priv fn step_projectiles_tick(mut srv: ServerState) needs { xb_net.NetTransport 
                             if res.applied && burning_arrow && !res.died && tgt_s.vitals.fire_ticks < 100 {
                                 tgt_s.vitals.fire_ticks = 100
                             }
-                            if res.applied && !res.died {
-                                broadcast_sound(mut srv, "minecraft:entity.player.hurt", xb_proto.SOUND_SRC_PLAYERS, tgt_s.x, tgt_s.y, tgt_s.z, 1.0f32, 1.0f32, .None)
-                            }
                             let tname = tgt_s.name.clone()
                             let direct_src = if carrier_eid >= 0 { carrier_eid } else { proj.owner_id }
-                            apply_hurt_resolution_to_session(
+                            apply_hurt_resolution_with_direct(
                                 mut srv,
                                 mut tgt_s,
                                 res,
@@ -3978,6 +3828,9 @@ priv fn step_projectiles_tick(mut srv: ServerState) needs { xb_net.NetTransport 
                                 .Some(xb_proto.WireVec3 { x: hit.hit_x, y: hit.hit_y, z: hit.hit_z }),
                                 0.0f32,
                                 "$tname was shot",
+                                proj_cause,
+                                proj_direct_kind,
+                                false,
                             )
                             if res.applied && !res.died && !res.totem_triggered && !tgt_s.vitals.dead {
                                 if spectral_arrow {
@@ -3988,13 +3841,42 @@ priv fn step_projectiles_tick(mut srv: ServerState) needs { xb_net.NetTransport 
                                     apply_potion_contents_to_session_from(mut srv, mut tgt_s, arrow_st, 1.0f32, false, proj.owner_id)
                                 }
                             }
+                            play_hit_sound = res.applied || res.blocked_by_shield
                             flush_player_metadata_if_dirty(mut srv, mut tgt_s)
                             srv.sessions.insert(tgt_raw, move tgt_s)
+                            }
                         }
-                        broadcast_sound(mut srv, "minecraft:entity.arrow.hit_player", xb_proto.SOUND_SRC_PLAYERS, hit.hit_x, hit.hit_y, hit.hit_z, 1.0f32, 1.0f32, .None)
+                        if play_hit_sound && arrow_like && proj_owner_conn != 0u64 && proj_owner_conn != tgt_raw {
+                            srv.writer.clear()
+                            xb_proto.GameEvent { event: 6u8, param: 0.0f32 }.encode(mut srv.writer)
+                            let _ = send_packet_from_writer(mut srv, xb_net.ConnId { raw: proj_owner_conn }, xb_proto.PLAY_CB_GAME_EVENT)
+                        }
+                        }
+                        }
+                    } else if srv.virtual_players.entries.contains(hit.entity_id) {
+                        let _ = pe_hit_virtual(mut srv, hit.entity_id, proj.owner_id, carrier_eid, proj_direct_kind,
+                            dk, hit.damage, burning_arrow, hit.hit_x, hit.hit_y, hit.hit_z, proj.vx, proj.vz)
                     } else {
                         let mob_eid = hit.entity_id.cast_unsigned()
                         if srv.stage8.mobs.contains(mob_eid) {
+                            let hit_mob_kind = match srv.stage8.mobs.kind_of(mob_eid) {
+                                .Some(hmk) => xb_mobs.mob_spec(hmk).registry_name.clone(),
+                                .None => "minecraft:mob",
+                            }
+                            queue_plugin_projectile_hit(
+                                mut srv,
+                                proj_owner_conn,
+                                p_dim,
+                                carrier_eid,
+                                proj_direct_kind,
+                                0u64,
+                                "",
+                                hit.entity_id,
+                                hit_mob_kind,
+                                hit.hit_x,
+                                hit.hit_y,
+                                hit.hit_z,
+                            )
                             if enderman_is_kind(srv, mob_eid) {
                                 enderman_on_projectile_hit(mut srv, mob_eid)
                             } else {
@@ -4105,35 +3987,7 @@ priv fn step_projectiles_tick(mut srv: ServerState) needs { xb_net.NetTransport 
                 }
             } else if proj.kind == xb_combat.ProjectileKind.SplashPotion {
                 et_bottle_shatters(mut srv, hit.hit_x, hit.hit_y, hit.hit_z, proj.potion_effect_id)
-                let cands = std.mem.replace(mut srv.pickup_candidates_buf, [])
-                cands.clear()
-                srv.spatial.query_sphere(srv.entities, hit.hit_x, hit.hit_y, hit.hit_z, 4.0, -1, mut cands)
-                for j in 0..cands.len() {
-                    let slot = cands[j]
-                    let idx = slot.to_u64()
-                    let v = srv.entities.rows.view_of()
-                    if !v.alive[idx] || v.kind[idx] != xb_entity.EntityKind.Player {
-                        continue
-                    }
-                    let peid = v.entity_id[idx]
-                    if find_conn_by_entity_id(srv, peid) is .Some(pc_raw) {
-                        if srv.sessions.remove(pc_raw) is .Some(p) {
-                            if !p.vitals.dead {
-                                let dx = p.x - hit.hit_x
-                                let dy = (p.y + 0.9) - hit.hit_y
-                                let dz = p.z - hit.hit_z
-                                let dist = (dx * dx + dy * dy + dz * dz).sqrt()
-                                let atten = xb_combat.splash_potion_attenuation(dist)
-                                if atten > 0.0f32 {
-                                    apply_potion_to_session(mut srv, mut p, proj.potion_effect_id, atten, true, proj.owner_id)
-                                }
-                            }
-                            srv.sessions.insert(pc_raw, move p)
-                        }
-                    }
-                }
-                cands.clear()
-                srv.pickup_candidates_buf = move cands
+                vp_splash_potion_on_impact(mut srv, proj.owner_id, p_dim, hit.hit_x, hit.hit_y, hit.hit_z, proj.potion_effect_id)
             }
             if !proj.alive && carrier_eid > 0 {
                 let _ = srv.stage8.projectile_weapons.remove(carrier_eid)
@@ -4159,7 +4013,7 @@ priv fn step_projectiles_tick(mut srv: ServerState) needs { xb_net.NetTransport 
 
 /// Per-tick Stage 5 gameplay step: timers, vitals diff-before-send, SIMD SoA entity physics,
 /// projectile stepping, and O(nearby) dropped-item pickup.
-pub fn tick_pvp_entities(mut srv: ServerState) needs { std.sys.Fs, xb_net.NetTransport } {
+pub fn tick_pvp_entities(mut srv: ServerState) needs { std.sys.Fs, xb_net.NetTransport, xb_plugins.HotLoader } {
     tick_players(mut srv)
     tick_mob_charges(mut srv)
     let ids = std.mem.replace(mut srv.play_cids_buf, [])
@@ -4219,7 +4073,7 @@ pub fn tick_pvp_entities(mut srv: ServerState) needs { std.sys.Fs, xb_net.NetTra
                 continue
             }
             let slot = idx.to_u32()
-            if v.age_ticks[idx] >= ITEM_DESPAWN_TICKS {
+            if v.age_ticks[idx].cast_signed() >= ITEM_DESPAWN_TICKS.cast_signed() {
                 despawn_slots.push(slot)
             } else {
                 let _ = srv.spatial.update(slot, v.x[idx], v.z[idx])
@@ -4235,6 +4089,7 @@ pub fn tick_pvp_entities(mut srv: ServerState) needs { std.sys.Fs, xb_net.NetTra
                     srv.spatial.remove(slot)
                     srv.tracker.forget_entity(eid)
                     let _ = srv.ground_stacks.remove(eid)
+                    give_clear_item_target(mut srv, eid)
                     removed_ids.push(eid)
                 }
             }
@@ -4255,13 +4110,14 @@ pub fn tick_pvp_entities(mut srv: ServerState) needs { std.sys.Fs, xb_net.NetTra
 }
 
 /// One tick of every player: timers, effects, vitals and what they stand in. Runs in frozen worlds too.
-pub fn tick_players(mut srv: ServerState) needs { std.sys.Fs, xb_net.NetTransport } {
+pub fn tick_players(mut srv: ServerState) needs { std.sys.Fs, xb_net.NetTransport, xb_plugins.HotLoader } {
     let ids = std.mem.replace(mut srv.play_cids_buf, [])
     fill_play_conns_buf(srv.play_conns, mut ids)
     let exp_buf = std.mem.replace(mut srv.expired_effects_buf, [])
     for i in 0..ids.len() {
         let cid = ids[i]
         let .Some(s) = srv.sessions.remove(cid) else { continue }
+        s.player_ticks += 1u64
         // This player's blocks are those of their own dimension.
         let pdim = stage10_player_dim(srv.stage10, cid)
         let in_dim = dim_enter(mut srv, pdim)
@@ -4332,38 +4188,10 @@ pub fn tick_players(mut srv: ServerState) needs { std.sys.Fs, xb_net.NetTranspor
         }
 
         if !s.vitals.dead {
-            let (in_water, in_water_eyes, feet_cauldron, fire_want) = session_cached_block_flags(srv, mut s, s8_dim_to_u8(pdim))
-            if feet_cauldron && s.vitals.fire_ticks > 0 {
-                let cpos = xb_math.BlockPos.new(floor_to_i32(s.x), floor_to_i32(s.y + 0.1), floor_to_i32(s.z))
-                let cstate = srv.world.get_block(cpos)
-                let cname = s6_block_name_for_state(srv, cstate)
-                if cname == "minecraft:water_cauldron" || cname == "minecraft:powder_snow_cauldron" {
-                    let fill = s6_prop_i32(srv, cstate, "level")
-                    let top = (6.0 + 3.0 * fill.to_f64()) / 16.0
-                    if s.y < cpos.y.to_f64() + top && s.y + 1.8 > cpos.y.to_f64() {
-                        let next = fill - 1
-                        if next <= 0 {
-                            if wi_cauldron_state(srv, "minecraft:cauldron", 0) is .Some(new_st) {
-                                wi_set_block_state(mut srv, cpos, new_st)
-                            }
-                        } else if wi_cauldron_state(srv, "minecraft:water_cauldron", next) is .Some(new_st) {
-                            wi_set_block_state(mut srv, cpos, new_st)
-                        }
-                        s.blk_cache_valid = false
-                        srv.block_mutation_epoch += 1u64
-                        s.vitals.fire_ticks = 0
-                        broadcast_sound(mut srv, "minecraft:entity.generic.extinguish_fire", xb_proto.SOUND_SRC_NEUTRAL, s.x, s.y, s.z, 1.0f32, 1.0f32, .None)
-                    }
-                }
-            }
-            if in_water && s.vitals.fire_ticks > 0 {
-                s.vitals.fire_ticks = 0
-                broadcast_sound(mut srv, "minecraft:entity.generic.extinguish_fire", xb_proto.SOUND_SRC_NEUTRAL, s.x, s.y, s.z, 1.0f32, 1.0f32, .None)
-            } else if !in_water && fire_want > 0 && !s.vitals.gamemode.is_invulnerable() {
-                if s.vitals.fire_ticks < fire_want {
-                    s.vitals.fire_ticks = fire_want
-                }
-            }
+            // Player fire/lava/campfire/powder-snow/cauldron/rain contact and
+            // `fire_ticks` countdown run once per tick in `fp_tick_players`
+            // (called from `step_stage6_tick`). Do not run legacy string-based
+            // `session_cached_block_flags` / `fire_want` rewrites here.
 
             if s.is_using_item {
                 let held_slot = if s.use_item_hand == 1 { xb_menu.SLOT_OFFHAND } else { s.use_item_slot.to_u64() }
@@ -4512,7 +4340,7 @@ pub fn tick_players(mut srv: ServerState) needs { std.sys.Fs, xb_net.NetTranspor
             let prev_hp = s.vitals.health
             let prev_abs = s.vitals.absorption
             let prev_food = s.vitals.food.food
-            let prev_sat = s.vitals.food.saturation
+            let was_unsaturated = s.vitals.food.saturation == 0.0f32
             let sent_hurt_health = false
             if xb_player.get_effect(s.vitals.effects, .InstantHealth) is .Some(inst) {
                 let heal = xb_player.apply_instant_health_or_damage(.InstantHealth, inst.amplifier.to_i32(), false)
@@ -4523,17 +4351,26 @@ pub fn tick_players(mut srv: ServerState) needs { std.sys.Fs, xb_net.NetTranspor
                 let _ = send_remove_mob_effect(mut srv, s.conn_id, s.entity_id, .InstantHealth)
             }
             exp_buf.clear()
+            let in_water_eyes = fp_eye_in_water(srv, s.x, s.y + fp_player_eye_height(s), s.z)
             let protected_air = xb_player.has(s.vitals.effects, .WaterBreathing)
                 || xb_player.has(s.vitals.effects, .ConduitPower)
             let air_before = s.vitals.air_supply
             let drown_before = s.vitals.drown_timer
             let respiration_skip = in_water_eyes && !protected_air
                 && respiration_skips_air_loss(mut srv, s)
-            let eff_natural_regen = srv.hot_plugins.world_gamerule_bool(
-                srv.hot_plugins.player_world_of(s.conn_id.raw),
-                "naturalRegeneration",
-                srv.stage7.gamerules.natural_regeneration,
-            )
+            let eff_natural_regen = pvp_world_natural_regen(srv, pdim)
+            if eff_natural_regen && srv.difficulty == xb_player.DIFFICULTY_PEACEFUL {
+                if s.player_ticks % 20u64 == 0u64 {
+                    if s.vitals.health > 0.0f32 && s.vitals.health < s.vitals.max_health {
+                        s.vitals.health = std.f32.min(s.vitals.health + 1.0f32, s.vitals.max_health)
+                    }
+                    if s.vitals.food.saturation < 20.0f32 { s.vitals.food.saturation += 1.0f32 }
+                }
+                if s.player_ticks % 10u64 == 0u64 && s.vitals.food.food < 20 { s.vitals.food.food += 1 }
+            }
+            // Preserve `fire_ticks`: `fp_tick_player` owns the single canonical
+            // countdown and periodic `.OnFire` damage per tick.
+            let saved_fire_ticks = s.vitals.fire_ticks
             let v_out = xb_player.tick_vitals_deferred(
                 mut s.vitals,
                 xb_player.VitalsTickInput {
@@ -4543,6 +4380,7 @@ pub fn tick_players(mut srv: ServerState) needs { std.sys.Fs, xb_net.NetTranspor
                 },
                 mut exp_buf,
             )
+            s.vitals.fire_ticks = saved_fire_ticks
             if protected_air && in_water_eyes {
                 s.vitals.air_supply = air_before
                 s.vitals.drown_timer = 0u32
@@ -4578,102 +4416,100 @@ pub fn tick_players(mut srv: ServerState) needs { std.sys.Fs, xb_net.NetTranspor
                 }
             }
             for j in 0..exp_buf.len() {
-                let _ = send_remove_mob_effect(mut srv, s.conn_id, s.entity_id, exp_buf[j])
-            }
-            let poison_hit = false
-            if v_out.pending_poison > 0.0f32 && !s.vitals.gamemode.is_invulnerable() && s.vitals.health > 1.0f32 {
-                let capped = std.f32.min(v_out.pending_poison, s.vitals.health - 1.0f32)
-                if capped > 0.0f32 {
-                    s.vitals.health = std.f32.max(1.0f32, s.vitals.health - capped)
-                    poison_hit = true
+                if xb_player.get_effect(s.vitals.effects, exp_buf[j]) is .Some(active) {
+                    let _ = send_update_mob_effect_with_blend(mut srv, s.conn_id, s.entity_id, active, false)
+                } else {
+                    let _ = send_remove_mob_effect(mut srv, s.conn_id, s.entity_id, exp_buf[j])
                 }
             }
-            if poison_hit {
+            pvp_enforce_sprint_rules(mut s)
+            if pvp_apply_pending_poison(mut srv, mut s, v_out.pending_poison) {
                 sent_hurt_health = true
-                let dtype_id = damage_type_wire_id(srv, .Poison)
-                srv.writer.clear()
-                xb_proto.DamageEvent {
-                    entity_id: s.entity_id,
-                    source_type: dtype_id,
-                    source_cause_id: -1,
-                    source_direct_id: -1,
-                    source_position: .None,
-                }.encode(mut srv.writer)
-                tr_broadcast_to_trackers_and_conn(mut srv, s.entity_id, s.conn_id.raw, xb_proto.PLAY_CB_DAMAGE_EVENT)
-                broadcast_sound(mut srv, "minecraft:entity.player.hurt", xb_proto.SOUND_SRC_PLAYERS, s.x, s.y, s.z, 1.0f32, 1.0f32, .None)
-                sync_session_to_entity_table(mut srv, s)
-                let _ = send_set_health(mut srv, s.conn_id, s.vitals)
             }
             if !s.vitals.dead && v_out.pending_wither > 0.0f32 {
-                let hurt = session_hurt_state(srv, s)
-                let armor = armor_profile_for_damage(srv, s, .Wither)
-                let res = xb_combat.apply_hurt_with_iframes(hurt, v_out.pending_wither, .Wither, armor, .None)
-                if res.applied {
-                    sent_hurt_health = true
-                    if !res.died {
-                        broadcast_sound(mut srv, "minecraft:entity.player.hurt", xb_proto.SOUND_SRC_PLAYERS, s.x, s.y, s.z, 1.0f32, 1.0f32, .None)
+                let .Some(w_dmg) = environmental_damage_amount(
+                    mut srv, mut s, .Wither, "wither", v_out.pending_wither,
+                ) else {
+                    if in_dim { dim_leave(mut srv) }
+                    continue
+                }
+                if w_dmg > 0.0f32 {
+                    let hurt = session_hurt_state(srv, s)
+                    let armor = armor_profile_for_damage(srv, s, .Wither)
+                    let res = xb_combat.apply_hurt_with_iframes(hurt, w_dmg, .Wither, armor, .None)
+                    if res.applied {
+                        sent_hurt_health = true
+                        let pname = s.name.clone()
+                        apply_hurt_resolution_to_session(mut srv, mut s, res, .Wither, -1, -1, .None, 0.0f32, "$pname withered away")
                     }
-                    let pname = s.name.clone()
-                    apply_hurt_resolution_to_session(mut srv, mut s, res, .Wither, -1, -1, .None, 0.0f32, "$pname withered away")
                 }
             }
             if !s.vitals.dead && v_out.pending_starve > 0.0f32 {
-                let hurt = session_hurt_state(srv, s)
-                let armor = armor_profile_for_damage(srv, s, .Starve)
-                let res = xb_combat.apply_hurt_with_iframes(hurt, v_out.pending_starve, .Starve, armor, .None)
-                if res.applied {
-                    sent_hurt_health = true
-                    if !res.died {
-                        broadcast_sound(mut srv, "minecraft:entity.player.hurt", xb_proto.SOUND_SRC_PLAYERS, s.x, s.y, s.z, 1.0f32, 1.0f32, .None)
-                    }
-                    let pname = s.name.clone()
-                    apply_hurt_resolution_to_session(mut srv, mut s, res, .Starve, -1, -1, .None, 0.0f32, "$pname starved to death")
+                let .Some(st_dmg) = environmental_damage_amount(
+                    mut srv, mut s, .Starve, "starve", v_out.pending_starve,
+                ) else {
+                    if in_dim { dim_leave(mut srv) }
+                    continue
                 }
-            }
-            if !s.vitals.dead && v_out.pending_fire > 0.0f32 && srv.stage7.gamerules.fire_damage {
-                let hurt = session_hurt_state(srv, s)
-                let armor = armor_profile_for_damage(srv, s, .OnFire)
-                let res = xb_combat.apply_hurt_with_iframes(hurt, v_out.pending_fire, .OnFire, armor, .None)
-                if res.applied {
-                    sent_hurt_health = true
-                    if !res.died {
-                        broadcast_sound(mut srv, "minecraft:entity.player.hurt", xb_proto.SOUND_SRC_PLAYERS, s.x, s.y, s.z, 1.0f32, 1.0f32, .None)
+                if st_dmg > 0.0f32 {
+                    let hurt = session_hurt_state(srv, s)
+                    let armor = armor_profile_for_damage(srv, s, .Starve)
+                    let res = xb_combat.apply_hurt_with_iframes(hurt, st_dmg, .Starve, armor, .None)
+                    if res.applied {
+                        sent_hurt_health = true
+                        let pname = s.name.clone()
+                        apply_hurt_resolution_to_session(mut srv, mut s, res, .Starve, -1, -1, .None, 0.0f32, "$pname starved to death")
                     }
-                    let pname = s.name.clone()
-                    apply_hurt_resolution_to_session(mut srv, mut s, res, .OnFire, -1, -1, .None, 0.0f32, "$pname burned to death")
                 }
             }
             if !s.vitals.dead && v_out.pending_drown > 0.0f32 && srv.stage7.gamerules.drowning_damage {
-                let hurt = session_hurt_state(srv, s)
-                let armor = armor_profile_for_damage(srv, s, .Generic)
-                let res = xb_combat.apply_hurt_with_iframes(hurt, v_out.pending_drown, .Generic, armor, .None)
-                if res.applied {
-                    sent_hurt_health = true
-                    if !res.died {
-                        broadcast_sound(mut srv, "minecraft:entity.player.hurt", xb_proto.SOUND_SRC_PLAYERS, s.x, s.y, s.z, 1.0f32, 1.0f32, .None)
+                let .Some(dr_dmg) = environmental_damage_amount(
+                    mut srv, mut s, .Generic, "drown", v_out.pending_drown,
+                ) else {
+                    if in_dim { dim_leave(mut srv) }
+                    continue
+                }
+                if dr_dmg > 0.0f32 {
+                    let hurt = session_hurt_state(srv, s)
+                    let armor = armor_profile_for_damage(srv, s, .Generic)
+                    let res = xb_combat.apply_hurt_with_iframes(hurt, dr_dmg, .Generic, armor, .None)
+                    if res.applied {
+                        sent_hurt_health = true
+                        let pname = s.name.clone()
+                        apply_hurt_resolution_with_commit(mut srv, mut s, res, .Generic, -1, -1, .None, 0.0f32, "$pname drowned", "drown", false)
                     }
-                    let pname = s.name.clone()
-                    apply_hurt_resolution_to_session(mut srv, mut s, res, .Generic, -1, -1, .None, 0.0f32, "$pname drowned")
                 }
             }
             if !s.vitals.dead && s.y < VOID_Y_LIMIT && (srv.tick % 10u64) == 0u64 {
-                let hurt = session_hurt_state(srv, s)
-                let armor = armor_profile_for_damage(srv, s, .Void)
-                let res = xb_combat.apply_hurt_with_iframes(hurt, 4.0f32, .Void, armor, .None)
-                if res.applied {
-                    sent_hurt_health = true
-                    let pname = s.name.clone()
-                    apply_hurt_resolution_to_session(mut srv, mut s, res, .Void, -1, -1, .None, 0.0f32, "$pname fell out of the world")
+                let .Some(vd_dmg) = environmental_damage_amount(
+                    mut srv, mut s, .Void, "out_of_world", 4.0f32,
+                ) else {
+                    if in_dim { dim_leave(mut srv) }
+                    continue
+                }
+                if vd_dmg > 0.0f32 {
+                    let hurt = session_hurt_state(srv, s)
+                    let armor = armor_profile_for_damage(srv, s, .Void)
+                    let res = xb_combat.apply_hurt_with_iframes(hurt, vd_dmg, .Void, armor, .None)
+                    if res.applied {
+                        sent_hurt_health = true
+                        let pname = s.name.clone()
+                        apply_hurt_resolution_to_session(mut srv, mut s, res, .Void, -1, -1, .None, 0.0f32, "$pname fell out of the world")
+                    }
                 }
             }
-            if !s.vitals.dead && !sent_hurt_health && (s.vitals.health != prev_hp
-                || s.vitals.absorption != prev_abs
-                || s.vitals.food.food != prev_food
-                || s.vitals.food.saturation != prev_sat) {
-                sync_session_to_entity_table(mut srv, s)
-                let _ = send_set_health(mut srv, s.conn_id, s.vitals)
+            if !s.vitals.dead && !sent_hurt_health {
+                let health_changed = s.vitals.health != prev_hp
+                if health_changed || s.vitals.absorption != prev_abs {
+                    sync_session_to_entity_table(mut srv, s)
+                }
+                // During a tick, saturation alone only dirties the wire state at zero crossings.
+                if health_changed || s.vitals.food.food != prev_food
+                    || (s.vitals.food.saturation == 0.0f32) != was_unsaturated {
+                    let _ = send_set_health(mut srv, s.conn_id, s.vitals)
+                }
             }
-        } else if srv.stage7.gamerules.do_immediate_respawn {
+        } else if effective_world_immediate_respawn(srv, pdim) {
             handle_player_respawn(mut srv, mut s)
         }
         let dt_x = s.x - s.last_tick_x
@@ -4769,7 +4605,11 @@ pub fn tick_players(mut srv: ServerState) needs { std.sys.Fs, xb_net.NetTranspor
         sync_player_attributes_if_changed(mut srv, mut s)
         flush_player_metadata_if_dirty(mut srv, mut s)
         flush_player_equipment_if_dirty(mut srv, s)
+        let flush_dig = !s.dig_active && (s.dig_face & DP_DELAYED_FLAG) != 0u8 && s.dig_expected_ticks == -1
         srv.sessions.insert(cid, move s)
+        if flush_dig {
+            dp_flush_ready_delayed_dig(mut srv, cid)
+        }
         if in_dim {
             dim_leave(mut srv)
         }
@@ -4847,18 +4687,9 @@ pub fn handle_pvp_rcon_command(
         let .Some(s) = srv.sessions.remove(conn_raw) else {
             return .Some("Player not found: ${toks[1]}")
         }
-        s.vitals.gamemode = mode
-        let _ = send_player_abilities_for_mode(mut srv, s.conn_id, mode)
-    broadcast_game_mode(mut srv, s)
-        srv.writer.clear()
-        xb_proto.GameEvent { event: 3u8, param: mode.to_wire_u8().to_f32() }.encode(mut srv.writer)
-        let _ = send_packet_from_writer(mut srv, s.conn_id, xb_proto.PLAY_CB_GAME_EVENT)
-        sync_player_attributes_if_changed(mut srv, mut s)
-        flush_player_metadata_if_dirty(mut srv, mut s)
+        set_session_game_mode_safe(mut srv, mut s, mode)
         let pname = s.name.clone()
-        let self_eid = s.entity_id
         srv.sessions.insert(conn_raw, move s)
-        spectator_on_gamemode_change(mut srv, conn_raw, self_eid, mode)
         return .Some("Gamemode $pname=${gamemode_name(mode)}")
     }
     if trimmed == "xgive" || trimmed.starts_with("xgive ") {
@@ -5066,7 +4897,12 @@ pub fn handle_pvp_rcon_command(
         let .Some(amount) = parse_f32_arg(toks[2]) else {
             return .Some("Invalid amount: ${toks[2]}")
         }
-        let kind: xb_combat.DamageKind = if toks.len() == 4 { parse_damage_kind(toks[3]) } else { .Generic }
+        let cause = if toks.len() == 4 { strip_mc_name(toks[3]) } else { "generic" }
+        let kind: xb_combat.DamageKind = match cause {
+            "poison" => .Poison,
+            "kinetic" => .Kinetic,
+            _ => s7_damage_kind(cause),
+        }
         let .Some(conn_raw) = find_conn_by_name(srv, toks[1]) else {
             return .Some("Player not found: ${toks[1]}")
         }
@@ -5075,19 +4911,10 @@ pub fn handle_pvp_rcon_command(
         }
         let hurt = session_hurt_state(srv, s)
         let armor = armor_profile_for_damage(srv, s, kind)
-        let res = xb_combat.apply_hurt_with_iframes(hurt, amount, kind, armor, .None)
+        let scaled = s8_source_player_damage(srv, amount, kind, -1i32, cause)
+        let res = xb_combat.apply_hurt_with_iframes(hurt, scaled, kind, armor, .None)
         let pname = s.name.clone()
-        apply_hurt_resolution_to_session(
-            mut srv,
-            mut s,
-            res,
-            kind,
-            -1,
-            -1,
-            .None,
-            0.0f32,
-            "$pname died",
-        )
+        apply_hurt_resolution_with_commit(mut srv, mut s, res, kind, -1, -1, .None, 0.0f32, "$pname died", cause, false)
         let final_hp = s.vitals.health
         let tot_s = if res.totem_triggered { "true" } else { "false" }
         let dead_s = if s.vitals.dead { "true" } else { "false" }

@@ -1,0 +1,328 @@
+/// Tests for vehicle hit/destroy routing through `s8_vehicle_apply_hit`.
+namespace xb_server
+
+priv fn find_vehicle_id(srv: ServerState, kind: xb_mobs.MobKind, vname: str) -> u32 {
+    let v = srv.stage8.mobs.hot.view_of()
+    for i in 0..srv.stage8.mobs.hot.len() {
+        let eid = v.entity_id[i]
+        if v.alive[i] && v.kind_id[i] == kind.to_id() {
+            if vname.is_empty() {
+                return eid
+            }
+            match srv.stage8.vehicle_kinds.lookup(eid) {
+                .Some(n) => if n == vname { return eid },
+                .None => {},
+            }
+        }
+    }
+    0u32
+}
+
+test "vehicle_hit_without_destruction_skips_living_hurt_and_drops" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        srv.stage7.gamerules.do_mob_spawning = false
+        let alice = join_offline_player(mut srv, hub, "Alice")
+        let _ = drain_s2c(hub, alice)
+
+        let _ = handle_rcon_command(mut srv, "summon minecraft:oak_boat 1.5 -60 0.5")
+        let boat_id = find_vehicle_id(srv, .Boat, "minecraft:oak_boat")
+        assert(boat_id > 0u32)
+
+        if srv.sessions.remove(alice.raw) is .Some(s) {
+            s.ticks_since_attack = 20u32
+            srv.sessions.insert(alice.raw, move s)
+        }
+        let (prev_dmg, prev_hp) = preview_mob_damage(srv, boat_id, 2.0f32, .PlayerAttack)
+        assert(prev_dmg == 2.0f32)
+        assert(prev_hp == 1.0f32)
+
+        let _ = drain_s2c(hub, alice)
+        handle_attack_pkt(mut srv, alice.raw, boat_id.cast_signed())
+        let frames = drain_s2c(hub, alice)
+
+        assert(srv.stage8.mobs.contains(boat_id))
+        assert(srv.ground_stacks.is_empty())
+        assert(!srv.stage8.mob_last_player_hurt.contains(boat_id))
+        assert(s5_count_pkt(frames.view_of(), xb_proto.PLAY_CB_REMOVE_ENTITIES) == 0u64)
+        assert(s5_count_pkt(frames.view_of(), xb_proto.PLAY_CB_DAMAGE_EVENT) == 0u64)
+        assert(s5_count_pkt(frames.view_of(), xb_proto.PLAY_CB_SET_ENTITY_MOTION) == 0u64)
+        assert(s5_count_pkt(frames.view_of(), xb_proto.PLAY_CB_SET_ENTITY_DATA) >= 1u64)
+        match srv.stage8.vehicle_state.get_view(boat_id) {
+            .Some(st) => {
+                assert(st.hurt_time > 0)
+                assert(st.hurt_damage > 0.0f32)
+            },
+            .None => assert(false),
+        }
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "vehicle_immediate_second_hit_bypasses_living_iframes" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        srv.stage7.gamerules.do_mob_spawning = false
+        let alice = join_offline_player(mut srv, hub, "Alice")
+        let alice_eid = match srv.sessions.get_view(alice.raw) {
+            .Some(s) => s.entity_id,
+            .None => 0,
+        }
+        let _ = handle_rcon_command(mut srv, "summon minecraft:oak_boat 1.5 -60 0.5")
+        let boat_id = find_vehicle_id(srv, .Boat, "minecraft:oak_boat")
+        assert(boat_id > 0u32)
+
+        let r1 = hurt_mob(mut srv, boat_id, MobHit {
+            amount: 1.0f32, kind: .PlayerAttack, attacker: alice_eid, direct: alice_eid, from_x: 0.0, from_z: 0.0,
+        })
+        assert(r1.applied && !r1.died && r1.drops == 0u64)
+        let dmg1 = match srv.stage8.vehicle_state.get_view(boat_id) {
+            .Some(st) => st.hurt_damage,
+            .None => 0.0f32,
+        }
+
+        // Immediate second hit with zero ticks elapsed must accumulate instead of hitting i-frames.
+        let r2 = hurt_mob(mut srv, boat_id, MobHit {
+            amount: 1.0f32, kind: .PlayerAttack, attacker: alice_eid, direct: alice_eid, from_x: 0.0, from_z: 0.0,
+        })
+        assert(r2.applied && !r2.died && r2.drops == 0u64)
+        let dmg2 = match srv.stage8.vehicle_state.get_view(boat_id) {
+            .Some(st) => st.hurt_damage,
+            .None => 0.0f32,
+        }
+        assert(dmg2 > dmg1)
+        assert(srv.stage8.mobs.contains(boat_id))
+
+        // Back-to-back bare-hand attack packets also bypass living i-frames.
+        let _ = drain_s2c(hub, alice)
+        handle_attack_pkt(mut srv, alice.raw, boat_id.cast_signed())
+        let dmg3 = match srv.stage8.vehicle_state.get_view(boat_id) {
+            .Some(st) => st.hurt_damage,
+            .None => 0.0f32,
+        }
+        assert(!srv.stage8.mobs.contains(boat_id) || dmg3 > dmg2)
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "vehicle_denied_hits_and_creative_invulnerable_override" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        srv.stage7.gamerules.do_mob_spawning = false
+        let alice = join_offline_player(mut srv, hub, "Alice")
+        let alice_eid = match srv.sessions.get_view(alice.raw) {
+            .Some(s) => s.entity_id,
+            .None => 0,
+        }
+        let _ = handle_rcon_command(mut srv, "summon minecraft:minecart 1.5 -60 0.5")
+        let cart_id = find_vehicle_id(srv, .Minecart, "minecraft:minecart")
+        assert(cart_id > 0u32)
+        let cart_eid = cart_id.cast_signed()
+
+        // Invulnerable vehicle denies survival hits and reports 0 preview damage.
+        let _ = srv.stage7.entity_invulnerable.insert(cart_eid)
+        let (inv_dmg, inv_hp) = preview_mob_damage(srv, cart_id, 5.0f32, .PlayerAttack)
+        assert(inv_dmg == 0.0f32 && inv_hp == 1.0f32)
+        let r_inv = hurt_mob(mut srv, cart_id, MobHit {
+            amount: 50.0f32, kind: .PlayerAttack, attacker: alice_eid, direct: alice_eid, from_x: 0.0, from_z: 0.0,
+        })
+        assert(!r_inv.applied && !r_inv.died && srv.stage8.mobs.contains(cart_id))
+        let _ = drain_s2c(hub, alice)
+        handle_attack_pkt(mut srv, alice.raw, cart_eid)
+        assert(srv.stage8.mobs.contains(cart_id))
+        assert(srv.ground_stacks.is_empty())
+        let _ = srv.stage7.entity_invulnerable.remove(cart_eid)
+
+        // Zero-damage hit denied in survival.
+        let r_zero = hurt_mob(mut srv, cart_id, MobHit {
+            amount: 0.0f32, kind: .PlayerAttack, attacker: alice_eid, direct: alice_eid, from_x: 0.0, from_z: 0.0,
+        })
+        assert(!r_zero.applied && !r_zero.died && srv.stage8.mobs.contains(cart_id))
+
+        // Spectator attacker denied.
+        if srv.sessions.remove(alice.raw) is .Some(s) {
+            s.vitals.gamemode = .Spectator
+            srv.sessions.insert(alice.raw, move s)
+        }
+        let r_spec = hurt_mob(mut srv, cart_id, MobHit {
+            amount: 50.0f32, kind: .PlayerAttack, attacker: alice_eid, direct: alice_eid, from_x: 0.0, from_z: 0.0,
+        })
+        assert(!r_spec.applied && !r_spec.died && srv.stage8.mobs.contains(cart_id))
+        handle_attack_pkt(mut srv, alice.raw, cart_eid)
+        assert(srv.stage8.mobs.contains(cart_id))
+
+        // Out-of-range survival attack denied.
+        if srv.sessions.remove(alice.raw) is .Some(s) {
+            s.vitals.gamemode = .Survival
+            srv.sessions.insert(alice.raw, move s)
+        }
+        let _ = handle_rcon_command(mut srv, "summon minecraft:oak_boat 12.0 -60 0.5")
+        let far_id = find_vehicle_id(srv, .Boat, "minecraft:oak_boat")
+        assert(far_id > 0u32)
+        handle_attack_pkt(mut srv, alice.raw, far_id.cast_signed())
+        assert(srv.stage8.mobs.contains(far_id))
+        let far_dmg = match srv.stage8.vehicle_state.get_view(far_id) {
+            .Some(st) => st.hurt_damage,
+            .None => 0.0f32,
+        }
+        assert(far_dmg == 0.0f32)
+
+        // Creative indirect zero-damage hit does not discard; direct creative attack overrides invulnerable.
+        if srv.sessions.remove(alice.raw) is .Some(s) {
+            s.vitals.gamemode = .Creative
+            srv.sessions.insert(alice.raw, move s)
+        }
+        let _ = srv.stage7.entity_invulnerable.insert(cart_eid)
+        let r_indir = hurt_mob(mut srv, cart_id, MobHit {
+            amount: 0.0f32, kind: .Generic, attacker: alice_eid, direct: 9999, from_x: 0.0, from_z: 0.0,
+        })
+        assert(!r_indir.applied && !r_indir.died && srv.stage8.mobs.contains(cart_id))
+        handle_attack_pkt(mut srv, alice.raw, cart_eid)
+        assert(!srv.stage8.mobs.contains(cart_id))
+        assert(srv.ground_stacks.is_empty())
+        assert(!srv.stage7.entity_invulnerable.contains(cart_eid))
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "vehicle_destroy_survival_cleans_up_without_double_drop_or_mob_rewards" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        srv.stage7.gamerules.do_mob_spawning = false
+        let alice = join_offline_player(mut srv, hub, "Alice")
+        let alice_eid = match srv.sessions.get_view(alice.raw) {
+            .Some(s) => s.entity_id,
+            .None => 0,
+        }
+        let _ = handle_rcon_command(mut srv, "summon minecraft:chest_minecart 1.5 -60 0.5")
+        let _ = handle_rcon_command(mut srv, "summon minecraft:cow 1.5 -60 0.5")
+        let cart_id = find_vehicle_id(srv, .Minecart, "minecraft:chest_minecart")
+        let cow_id = find_vehicle_id(srv, .Cow, "")
+        assert(cart_id > 0u32 && cow_id > 0u32)
+        let cart_eid = cart_id.cast_signed()
+        let cow_eid = cow_id.cast_signed()
+
+        srv.stage8.rider_vehicle.insert(cow_eid, cart_id)
+        srv.stage8.vehicle_passengers.insert(cart_id, [cow_eid])
+        let cart_tags: Set<str> = Set.new()
+        let _ = cart_tags.insert("tagged_cart")
+        srv.stage7.entity_tags.insert(cart_eid, move cart_tags)
+        match srv.stage7.entity_tags.get_view(cart_eid) {
+            .Some(tset) => assert(tset.contains("tagged_cart")),
+            .None => assert(false),
+        }
+        let _ = srv.stage7.entity_no_ai.insert(cart_eid)
+
+        let has_diamond = false
+        if new_item_stack_by_name(srv, "minecraft:diamond", 1u8) is .Some(stk) {
+            let items: Vec<xb_menu.ItemStack> = [move stk]
+            srv.stage6.cart_items.insert(cart_eid, move items)
+            has_diamond = true
+        }
+        let expected_drops: u64 = (if new_item_stack_by_name(srv, "minecraft:chest_minecart", 1u8).is_some() { 1u64 } else { 0u64 })
+            + (if has_diamond { 1u64 } else { 0u64 })
+
+        if srv.sessions.remove(alice.raw) is .Some(s) {
+            let opened = menu_vehicle_open(mut srv, mut s, cart_eid, 27u64)
+            assert(opened)
+            assert(s.open_container_id != 0 && s.open_container_kind == OPEN_CONT_VEHICLE)
+            srv.sessions.insert(alice.raw, move s)
+        }
+
+        let _ = drain_s2c(hub, alice)
+        let r = hurt_mob(mut srv, cart_id, MobHit {
+            amount: 50.0f32, kind: .PlayerAttack, attacker: alice_eid, direct: alice_eid, from_x: 0.0, from_z: 0.0,
+        })
+        let frames = drain_s2c(hub, alice)
+
+        assert(r.applied && r.died && r.remaining_hp == 0.0f32)
+        assert(r.drops == expected_drops)
+        assert(srv.ground_stacks.len() == expected_drops)
+        assert(!srv.stage8.mobs.contains(cart_id))
+        assert(srv.stage8.mobs.contains(cow_id))
+        assert(!srv.stage8.rider_vehicle.contains(cow_eid))
+        assert(!srv.stage8.vehicle_passengers.contains(cart_id))
+        assert(!srv.stage8.vehicle_state.contains(cart_id))
+        assert(!srv.stage8.vehicle_kinds.contains(cart_id))
+        assert(!srv.stage6.cart_items.contains(cart_eid))
+        assert(!srv.stage8.last_sent_pos.contains(cart_id))
+        assert(!srv.stage8.last_sent_on_fire.contains(cart_id))
+        assert(!srv.stage7.entity_tags.contains(cart_eid))
+        assert(!srv.stage7.entity_no_ai.contains(cart_eid))
+        assert(!srv.stage8.mob_last_player_hurt.contains(cart_id))
+        assert(s5_count_pkt(frames.view_of(), xb_proto.PLAY_CB_REMOVE_ENTITIES) >= 1u64)
+        assert(s5_count_pkt(frames.view_of(), xb_proto.PLAY_CB_DAMAGE_EVENT) == 0u64)
+        match srv.sessions.get_view(alice.raw) {
+            .Some(s) => assert(s.open_container_id == 0 && s.open_container_kind == OPEN_CONT_NONE && s.open_container_pos == 0i64),
+            .None => assert(false),
+        }
+
+        // Repeating finish_mob_death must not double-drop or recreate state.
+        let dup = finish_mob_death(mut srv, cart_id, .Minecart, (1.5, -60.0, 0.5), .PlayerAttack, alice_eid, alice_eid, 5u32, [])
+        assert(dup == 0u64)
+        assert(srv.ground_stacks.len() == expected_drops)
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "vehicle_destroy_creative_drops_only_contents_and_closes_menu" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        srv.stage7.gamerules.do_mob_spawning = false
+        let alice = join_offline_player(mut srv, hub, "Alice")
+        let _ = handle_rcon_command(mut srv, "summon minecraft:chest_minecart 1.5 -60 0.5")
+        let _ = handle_rcon_command(mut srv, "summon minecraft:cow 1.5 -60 0.5")
+        let cart_id = find_vehicle_id(srv, .Minecart, "minecraft:chest_minecart")
+        let cow_id = find_vehicle_id(srv, .Cow, "")
+        assert(cart_id > 0u32 && cow_id > 0u32)
+        let cart_eid = cart_id.cast_signed()
+        let cow_eid = cow_id.cast_signed()
+
+        srv.stage8.rider_vehicle.insert(cow_eid, cart_id)
+        srv.stage8.vehicle_passengers.insert(cart_id, [cow_eid])
+        if new_item_stack_by_name(srv, "minecraft:diamond", 1u8) is .Some(stk) {
+            let items: Vec<xb_menu.ItemStack> = [move stk]
+            srv.stage6.cart_items.insert(cart_eid, move items)
+        }
+        if srv.sessions.remove(alice.raw) is .Some(s) {
+            s.vitals.gamemode = .Creative
+            let opened = menu_vehicle_open(mut srv, mut s, cart_eid, 27u64)
+            assert(opened)
+            srv.sessions.insert(alice.raw, move s)
+        }
+
+        let _ = drain_s2c(hub, alice)
+        handle_attack_pkt(mut srv, alice.raw, cart_eid)
+        assert(!srv.stage8.mobs.contains(cart_id))
+        assert(srv.stage8.mobs.contains(cow_id))
+        assert(!srv.stage8.rider_vehicle.contains(cow_eid))
+        assert(!srv.stage8.vehicle_passengers.contains(cart_id))
+        assert(!srv.stage6.cart_items.contains(cart_eid))
+        assert srv.ground_stacks.len() == 1u64
+        for key in srv.ground_stacks.keys_view() {
+            let .Some(stack) = srv.ground_stacks.get_view(key) else { assert false; continue }
+            assert stack.count == 1u8
+            assert new_item_stack_by_name(srv, "minecraft:diamond", 1u8) is .Some(expected) && stack.item_id == expected.item_id
+        }
+        match srv.sessions.get_view(alice.raw) {
+            .Some(s) => assert(s.open_container_id == 0 && s.open_container_kind == OPEN_CONT_NONE && s.open_container_pos == 0i64),
+            .None => assert(false),
+        }
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}

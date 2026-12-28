@@ -21,6 +21,35 @@ priv fn send_plugin_msg(
     handle_event(mut ctx)
 }
 
+priv struct VoiceSessionAction {
+    pub uuid: Vec<u8>,
+    pub bind_ip: str,
+    pub port: i32,
+    pub payload: Vec<u8>,
+}
+
+priv fn find_voice_session_action(actions: [xb_api.PluginAction], target_id: u64) -> Option<VoiceSessionAction> {
+    for a in actions {
+        if a is .VoiceSession { owner, target, uuid, bind_ip, port, payload } && target == target_id {
+            assert owner == "xb_voice"
+            return .Some(VoiceSessionAction {
+                uuid: xb_api.own_bytes(uuid.view_of()),
+                bind_ip: xb_api.own_str(bind_ip),
+                port,
+                payload: xb_api.own_bytes(payload.view_of()),
+            })
+        }
+    }
+    .None
+}
+
+priv fn assert_zero_secret_prefix(raw: [u8]) {
+    assert raw.len() >= SECRET_LEN
+    for i in 0..SECRET_LEN {
+        assert raw[i] == 0u8
+    }
+}
+
 priv fn find_plugin_action(actions: [xb_api.PluginAction], target_id: u64, ch: str) -> Option<Vec<u8>> {
     for a in actions {
         if a is .SendPluginMessage { target, channel, payload } && target == target_id && channel == ch {
@@ -30,8 +59,72 @@ priv fn find_plugin_action(actions: [xb_api.PluginAction], target_id: u64, ch: s
     .None
 }
 
-test "abi_version matches HOT_ABI_VERSION" {
-    assert abi_version() == xb_api.HOT_ABI_VERSION
+test "D7-VOICE-REGISTER advertises exact voicechat channels on join and reconnect" {
+    let ctx = xb_api.HotPluginContext.new("xb_voice")
+    let expected = std.bytes.Bytes.with_capacity(112)
+    expected.push_str("voicechat:request_secret")
+    expected.push_byte(0u8)
+    expected.push_str("voicechat:update_state")
+    expected.push_byte(0u8)
+    expected.push_str("voicechat:create_group")
+    expected.push_byte(0u8)
+    expected.push_str("voicechat:set_group")
+    expected.push_byte(0u8)
+    expected.push_str("voicechat:leave_group")
+    let expected_vec = std.bytes.Bytes.into_vec(move expected)
+    assert expected_vec.len() == 112
+    assert expected_vec[expected_vec.len() - 1] != 0u8
+    assert minecraft_register_payload() == expected_vec
+
+    // Zero actor_id emits no registration packet.
+    ctx.prepare_event(xb_api.HOT_EVENT_PLAYER_JOIN, 1, 0)
+    ctx.actor_id = 0u64
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+    assert ctx.actions.is_empty()
+
+    // Initial join advertises exact NUL-separated channels via minecraft:register.
+    ctx.prepare_event(xb_api.HOT_EVENT_PLAYER_JOIN, 2, 1)
+    ctx.actor_id = 7u64
+    ctx.actor_name = "Alice"
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+    assert ctx.actions.len() == 1
+    let .Some(reg_raw) = find_plugin_action(ctx.actions.view_of(), 7u64, CH_REGISTER) else {
+        assert false
+        return
+    }
+    assert reg_raw == expected_vec
+
+    // Quit and reconnect re-advertises the exact same minecraft:register payload.
+    ctx.prepare_event(xb_api.HOT_EVENT_PLAYER_QUIT, 3, 1)
+    ctx.actor_id = 7u64
+    ctx.actor_name = "Alice"
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+
+    ctx.prepare_event(xb_api.HOT_EVENT_PLAYER_JOIN, 4, 1)
+    ctx.actor_id = 7u64
+    ctx.actor_name = "Alice"
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+    assert ctx.actions.len() == 1
+    let .Some(rejoin_raw) = find_plugin_action(ctx.actions.view_of(), 7u64, CH_REGISTER) else {
+        assert false
+        return
+    }
+    assert rejoin_raw == expected_vec
+
+    // Compat 19 remains rejected and compat 20 emits VoiceSession after join advertisement.
+    let req_19 = encode_request_secret(19i32)
+    assert send_plugin_msg(mut ctx, 5, 7u64, "Alice", "", CH_REQUEST_SECRET, req_19.view_of()) == xb_api.HOT_RET_ALLOW
+    assert find_voice_session_action(ctx.actions.view_of(), 7u64).is_none()
+    assert find_plugin_action(ctx.actions.view_of(), 7u64, CH_SECRET).is_none()
+
+    let req_20 = encode_request_secret(20i32)
+    assert send_plugin_msg(mut ctx, 6, 7u64, "Alice", "", CH_REQUEST_SECRET, req_20.view_of()) == xb_api.HOT_RET_ALLOW
+    assert find_voice_session_action(ctx.actions.view_of(), 7u64).is_some()
+    assert find_plugin_action(ctx.actions.view_of(), 7u64, CH_SECRET).is_none()
+}
+
+test "abi_version matches HOT_ABI_VERSION_SCHEMA" {
+    assert abi_version() == xb_api.HOT_ABI_VERSION_SCHEMA
 }
 
 test "request_secret to secret binary handshake round-trip" {
@@ -46,11 +139,20 @@ test "request_secret to secret binary handshake round-trip" {
 
     assert send_plugin_msg(mut ctx, 10, 1u64, "Alice", alice_uuid, CH_REQUEST_SECRET, req.view_of()) == xb_api.HOT_RET_ALLOW
 
-    let .Some(secret_raw) = find_plugin_action(ctx.actions.view_of(), 1u64, CH_SECRET) else {
+    assert find_plugin_action(ctx.actions.view_of(), 1u64, CH_SECRET).is_none()
+    let .Some(vs) = find_voice_session_action(ctx.actions.view_of(), 1u64) else {
         assert false
         return
     }
-    let decoded = decode_secret(secret_raw.view_of()) catch {
+    let .Some(parsed_alice) = Uuid128.parse(alice_uuid) else {
+        assert false
+        return
+    }
+    assert vs.uuid == parsed_alice.to_bytes()
+    assert vs.bind_ip == "0.0.0.0"
+    assert vs.port == DEFAULT_UDP_PORT
+    assert_zero_secret_prefix(vs.payload.view_of())
+    let decoded = decode_secret(vs.payload.view_of()) catch {
         _e => {
             assert false
             return
@@ -84,34 +186,133 @@ test "request_secret to secret binary handshake round-trip" {
     assert !states[0].disconnected
     assert states[0].group.is_none()
 
-    // Determinism check: identical inputs produce identical secret bytes.
+    // Template payload carries 16 zero placeholder bytes for host CSPRNG fill.
     let ctx2 = xb_api.HotPluginContext.new("xb_voice")
-    assert send_plugin_msg(mut ctx2, 10, 1u64, "Alice", alice_uuid, CH_REQUEST_SECRET, req.view_of()) == xb_api.HOT_RET_ALLOW
-    let .Some(secret_raw2) = find_plugin_action(ctx2.actions.view_of(), 1u64, CH_SECRET) else {
+    assert send_plugin_msg(mut ctx2, 99, 1u64, "Alice", alice_uuid, CH_REQUEST_SECRET, req.view_of()) == xb_api.HOT_RET_ALLOW
+    let .Some(vs2) = find_voice_session_action(ctx2.actions.view_of(), 1u64) else {
         assert false
         return
     }
-    assert secret_raw == secret_raw2
+    assert_zero_secret_prefix(vs2.payload.view_of())
+    assert vs2.payload == vs.payload
+    assert vs2.uuid == vs.uuid
+    assert vs2.bind_ip == vs.bind_ip
+    assert vs2.port == vs.port
 }
 
 test "incompatible compat version is rejected" {
     let ctx = xb_api.HotPluginContext.new("xb_voice")
-    let req_old = encode_request_secret(17i32)
-    assert send_plugin_msg(mut ctx, 1, 1u64, "Alice", "", CH_REQUEST_SECRET, req_old.view_of()) == xb_api.HOT_RET_ALLOW
-    assert find_plugin_action(ctx.actions.view_of(), 1u64, CH_SECRET).is_none()
-    assert load_player_state(ctx, 1u64).is_none()
-    assert ctx.actions.len() == 1
-    assert ctx.actions[0] is .SendMessage { target, text } && target == 1u64 && text.contains("Incompatible")
+    for bad_ver in [17i32, 18i32, 19i32, 99i32] {
+        let req_bad = encode_request_secret(bad_ver)
+        assert send_plugin_msg(mut ctx, bad_ver.to_u64(), 1u64, "Alice", "", CH_REQUEST_SECRET, req_bad.view_of()) == xb_api.HOT_RET_ALLOW
+        assert find_voice_session_action(ctx.actions.view_of(), 1u64).is_none()
+        assert find_plugin_action(ctx.actions.view_of(), 1u64, CH_SECRET).is_none()
+        assert load_player_state(ctx, 1u64).is_none()
+        assert ctx.actions.len() == 1
+        assert ctx.actions[0] is .SendMessage { target, text } && target == 1u64 && text.contains("mismatch")
+    }
 
-    let req_new = encode_request_secret(99i32)
-    assert send_plugin_msg(mut ctx, 2, 1u64, "Alice", "", CH_REQUEST_SECRET, req_new.view_of()) == xb_api.HOT_RET_ALLOW
+    // Only compat v20 is accepted.
+    let req_20 = encode_request_secret(20i32)
+    assert send_plugin_msg(mut ctx, 200, 1u64, "Alice", "", CH_REQUEST_SECRET, req_20.view_of()) == xb_api.HOT_RET_ALLOW
+    assert find_voice_session_action(ctx.actions.view_of(), 1u64).is_some()
     assert find_plugin_action(ctx.actions.view_of(), 1u64, CH_SECRET).is_none()
-    assert load_player_state(ctx, 1u64).is_none()
+}
 
-    // Compat v18 (min supported) is accepted.
-    let req_18 = encode_request_secret(18i32)
-    assert send_plugin_msg(mut ctx, 3, 1u64, "Alice", "", CH_REQUEST_SECRET, req_18.view_of()) == xb_api.HOT_RET_ALLOW
-    assert find_plugin_action(ctx.actions.view_of(), 1u64, CH_SECRET).is_some()
+test "D5-VOICE-01 configured port 27590 from voicechat-server.properties" {
+    let ctx = xb_api.HotPluginContext.new("xb_voice")
+    let props = "# test config\nport=27590\nmax_voice_distance=64.0\nwhisper_distance_multiplier=0.25\ncodec=AUDIO\nmtu_size=1200\nkeep_alive=1500\nenable_groups=false\nvoice_host=voice.example.test\nallow_recording=false\n"
+    ctx.persisted_data.insert(xb_api.own_str(CONFIG_ASSET_KEY), xb_api.own_str(props))
+
+    let req = encode_request_secret(COMPAT_VERSION)
+    assert send_plugin_msg(mut ctx, 1, 1u64, "Alice", "11111111-2222-4333-8444-555555555555", CH_REQUEST_SECRET, req.view_of()) == xb_api.HOT_RET_ALLOW
+    assert find_plugin_action(ctx.actions.view_of(), 1u64, CH_SECRET).is_none()
+    let .Some(vs) = find_voice_session_action(ctx.actions.view_of(), 1u64) else {
+        assert false
+        return
+    }
+    assert vs.port == 27590i32
+    assert vs.bind_ip == "0.0.0.0"
+    assert_zero_secret_prefix(vs.payload.view_of())
+    let decoded = decode_secret(vs.payload.view_of()) catch {
+        _e => {
+            assert false
+            return
+        }
+    }
+    assert decoded.server_port == 27590i32
+    assert decoded.codec == .Audio
+    assert decoded.mtu_size == 1200i32
+    assert decoded.voice_chat_distance == 64.0
+    assert decoded.keep_alive == 1500i32
+    assert !decoded.groups_enabled
+    assert decoded.voice_host == "voice.example.test"
+    assert !decoded.allow_recording
+
+    let cfg = load_voice_config(ctx)
+    assert cfg.whisper_distance == 16.0
+
+    ctx.prepare_event(xb_api.HOT_EVENT_COMMAND, 2, 1)
+    ctx.actor_id = 1u64
+    ctx.text_arg = "/voicechat status"
+    assert handle_event(mut ctx) == xb_api.HOT_RET_CANCEL
+    assert ctx.reply_text.contains("port=27590")
+}
+
+test "D5-VOICE-01 voicechat test requires admin permission" {
+    let ctx = xb_api.HotPluginContext.new("xb_voice")
+    let req = encode_request_secret(COMPAT_VERSION)
+    let _ = send_plugin_msg(mut ctx, 1, 1u64, "Alice", "", CH_REQUEST_SECRET, req.view_of())
+    let _ = send_plugin_msg(mut ctx, 2, 2u64, "Bob", "", CH_REQUEST_SECRET, req.view_of())
+
+    // Non-admin gets explicit permission denial for bare and targeted /voicechat test.
+    ctx.prepare_event(xb_api.HOT_EVENT_COMMAND, 3, 2)
+    ctx.actor_id = 1u64
+    ctx.actor_op_level = 0u8
+    ctx.text_arg = "/voicechat test Bob"
+    assert handle_event(mut ctx) == xb_api.HOT_RET_CANCEL
+    assert ctx.reply_text.contains("permission")
+
+    ctx.prepare_event(xb_api.HOT_EVENT_COMMAND, 4, 2)
+    ctx.actor_id = 1u64
+    ctx.actor_op_level = 0u8
+    ctx.text_arg = "/voicechat test"
+    assert handle_event(mut ctx) == xb_api.HOT_RET_CANCEL
+    assert ctx.reply_text.contains("permission")
+
+    // Admin sees usage on bare /voicechat test and result with player arg.
+    ctx.prepare_event(xb_api.HOT_EVENT_COMMAND, 5, 2)
+    ctx.actor_id = 1u64
+    ctx.actor_op_level = 2u8
+    ctx.text_arg = "/voicechat test"
+    assert handle_event(mut ctx) == xb_api.HOT_RET_CANCEL
+    assert ctx.reply_text.contains("Usage:")
+
+    ctx.prepare_event(xb_api.HOT_EVENT_COMMAND, 6, 2)
+    ctx.actor_id = 1u64
+    ctx.actor_op_level = 2u8
+    ctx.text_arg = "/voicechat test Bob"
+    assert handle_event(mut ctx) == xb_api.HOT_RET_CANCEL
+    assert ctx.reply_text.contains("Test Bob:")
+}
+
+test "command schema registers voicechat with permission defaults" {
+    let ctx = xb_api.HotPluginContext.new("xb_voice")
+    ctx.prepare_event(xb_api.HOT_EVENT_LOAD, 0, 0)
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+    let .Some(schema) = ctx.command_schema() else {
+        assert false
+        return
+    }
+    assert schema == COMMAND_SCHEMA_JSON
+    assert schema.contains("\"game\":false")
+    assert schema.contains("\"voicechat\":{\"op\":0}")
+    assert schema.contains("\"voicechat.speak\":\"true\"")
+    assert schema.contains("\"voicechat.listen\":\"true\"")
+    assert schema.contains("\"voicechat.groups\":\"true\"")
+    assert schema.contains("\"voicechat.admin\":\"op\"")
+    assert !schema.contains("\"subcommands\"")
+    assert !schema.contains("\"literal\"")
 }
 
 test "player state update and states list round-trip" {
@@ -367,6 +568,7 @@ test "voicechat commands help status list create leave test" {
     // /voicechat test Bob (Alice in Isolated -> normal=false, whisper=false)
     ctx.prepare_event(xb_api.HOT_EVENT_COMMAND, 7, 2)
     ctx.actor_id = 1u64
+    ctx.actor_op_level = 2u8
     ctx.text_arg = "/voicechat test Bob"
     assert handle_event(mut ctx) == xb_api.HOT_RET_CANCEL
     assert ctx.reply_text.contains("normal=false")
@@ -382,6 +584,7 @@ test "voicechat commands help status list create leave test" {
     // Now Alice & Bob are both ungrouped at distance 30 -> normal=true, whisper=false!
     ctx.prepare_event(xb_api.HOT_EVENT_COMMAND, 9, 2)
     ctx.actor_id = 1u64
+    ctx.actor_op_level = 2u8
     ctx.text_arg = "/voicechat test Bob"
     assert handle_event(mut ctx) == xb_api.HOT_RET_CANCEL
     assert ctx.reply_text.contains("normal=true")
@@ -454,4 +657,140 @@ test "fuzz untrusted voicechat plugin messages zero panics" (seed: u64, mut rand
         let _ = try { decode_secret(payload.view_of())? }
     }
     assert ctx.events_handled == count
+}
+
+priv fn find_voice_state_action(actions: [xb_api.PluginAction], target_id: u64) -> Option<VoiceStateCtrl> {
+    for a in actions {
+        if a is .VoiceSession { owner, target, uuid: _, bind_ip, port, payload }
+            && target == target_id
+            && bind_ip == VOICE_CTRL_STATE_IP
+        {
+            assert owner == "xb_voice"
+            assert port == 0i32
+            return decode_voice_state_ctrl(payload.view_of())
+        }
+    }
+    .None
+}
+
+test "voice routing state updates emit on handshake, mute, and group changes" {
+    let ctx = xb_api.HotPluginContext.new("xb_voice")
+    let props = "port=27590\nmax_voice_distance=60.0\nwhisper_distance=18.0\n"
+    ctx.persisted_data.insert(xb_api.own_str(CONFIG_ASSET_KEY), xb_api.own_str(props))
+
+    // Initial handshake emits initial VoiceStateCtrl with configured distances and no group.
+    let req = encode_request_secret(COMPAT_VERSION)
+    let _ = send_plugin_msg(mut ctx, 1, 1u64, "Alice", "11111111-2222-4333-8444-555555555555", CH_REQUEST_SECRET, req.view_of())
+    let .Some(init_ctrl) = find_voice_state_action(ctx.actions.view_of(), 1u64) else {
+        assert false
+        return
+    }
+    assert !init_ctrl.disabled
+    assert !init_ctrl.disconnected
+    assert init_ctrl.group_id.is_none()
+    assert init_ctrl.group_type == .Normal
+    assert init_ctrl.max_voice_distance == 60.0
+    assert init_ctrl.whisper_distance == 18.0
+    assert init_ctrl.broadcast_range == -1.0
+    assert init_ctrl.keep_alive_ms == DEFAULT_KEEP_ALIVE_MS
+    assert !init_ctrl.spectator_interaction
+    assert init_ctrl.allow_pings
+
+    // Mute/disconnect update forwards flags.
+    let mute_raw = encode_update_state(UpdateStatePayload { disabled: true, disconnected: true })
+    let _ = send_plugin_msg(mut ctx, 2, 1u64, "Alice", "", CH_UPDATE_STATE, mute_raw.view_of())
+    let .Some(mute_ctrl) = find_voice_state_action(ctx.actions.view_of(), 1u64) else {
+        assert false
+        return
+    }
+    assert mute_ctrl.disabled
+    assert mute_ctrl.disconnected
+    assert mute_ctrl.group_id.is_none()
+
+    // Unmute (v20 1-byte) clears disabled and disconnected.
+    let unmute_raw = encode_update_state_v20(false)
+    let _ = send_plugin_msg(mut ctx, 3, 1u64, "Alice", "", CH_UPDATE_STATE, unmute_raw.view_of())
+    let .Some(unmute_ctrl) = find_voice_state_action(ctx.actions.view_of(), 1u64) else {
+        assert false
+        return
+    }
+    assert !unmute_ctrl.disabled
+    assert !unmute_ctrl.disconnected
+
+    // Creating an Isolated group forwards group_id and group_type.
+    let create_raw = encode_create_group("IsoSquad", .None, .Isolated)
+    let _ = send_plugin_msg(mut ctx, 4, 1u64, "Alice", "", CH_CREATE_GROUP, create_raw.view_of())
+    let .Some(grp_ctrl) = find_voice_state_action(ctx.actions.view_of(), 1u64) else {
+        assert false
+        return
+    }
+    let .Some(gid) = grp_ctrl.group_id else {
+        assert false
+        return
+    }
+    assert grp_ctrl.group_type == .Isolated
+
+    // Leaving the group clears group_id and resets group_type to Normal.
+    let _ = send_plugin_msg(mut ctx, 5, 1u64, "Alice", "", CH_LEAVE_GROUP, [])
+    let .Some(left_ctrl) = find_voice_state_action(ctx.actions.view_of(), 1u64) else {
+        assert false
+        return
+    }
+    assert left_ctrl.group_id.is_none()
+    assert left_ctrl.group_type == .Normal
+
+    // Re-requesting secret preserves an existing group in the emitted initial state.
+    let g_open_raw = encode_create_group("KeepOpen", .None, .Open)
+    let _ = send_plugin_msg(mut ctx, 6, 1u64, "Alice", "", CH_CREATE_GROUP, g_open_raw.view_of())
+    let _ = send_plugin_msg(mut ctx, 7, 1u64, "Alice", "11111111-2222-4333-8444-555555555555", CH_REQUEST_SECRET, req.view_of())
+    let .Some(re_ctrl) = find_voice_state_action(ctx.actions.view_of(), 1u64) else {
+        assert false
+        return
+    }
+    assert re_ctrl.group_id.is_some()
+    assert re_ctrl.group_type == .Open
+    assert re_ctrl.group_id != .Some(gid)
+
+    // Strict decoder rejects bad length, magic, version, flags, group_type, non-zero empty group, and bad distance.
+    let valid = encode_voice_state_ctrl(VoiceStateCtrl {
+        disabled: false,
+        disconnected: false,
+        group_id: .None,
+        group_type: .Normal,
+        max_voice_distance: 48.0,
+        whisper_distance: 24.0,
+        broadcast_range: -1.0,
+        keep_alive_ms: 1000,
+        spectator_interaction: false,
+        allow_pings: true,
+    })
+    assert valid.len() == VOICE_CTRL_STATE_LEN
+    assert decode_voice_state_ctrl(valid.view_of()).is_some()
+    assert decode_voice_state_ctrl(valid.view_of()[0..51]).is_none()
+
+    let bad_magic = xb_api.own_bytes(valid.view_of())
+    bad_magic[0] = 0u8
+    assert decode_voice_state_ctrl(bad_magic.view_of()).is_none()
+
+    let bad_ver = xb_api.own_bytes(valid.view_of())
+    bad_ver[4] = 2u8
+    assert decode_voice_state_ctrl(bad_ver.view_of()).is_none()
+
+    let bad_flags = xb_api.own_bytes(valid.view_of())
+    bad_flags[5] = 0x80u8
+    assert decode_voice_state_ctrl(bad_flags.view_of()).is_none()
+
+    let bad_gtype = xb_api.own_bytes(valid.view_of())
+    bad_gtype[6] = 3u8
+    assert decode_voice_state_ctrl(bad_gtype.view_of()).is_none()
+
+    let bad_empty_grp = xb_api.own_bytes(valid.view_of())
+    bad_empty_grp[8] = 1u8
+    assert decode_voice_state_ctrl(bad_empty_grp.view_of()).is_none()
+
+    let bad_dist = xb_api.own_bytes(valid.view_of())
+    for i in 24u64..32u64 {
+        bad_dist[i] = 0u8
+    }
+    assert decode_voice_state_ctrl(bad_dist.view_of()).is_none()
 }

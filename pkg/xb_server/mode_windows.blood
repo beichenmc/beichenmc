@@ -1,0 +1,582 @@
+/// Owner-scoped temporary creative game-mode leases stored on `ServerState.mode_windows`.
+///
+/// Tracks the player's connection ID, UUID, pre-grant mode/flight state, and per-owner
+/// expiry tick + item allowlist so overlapping owners preserve the true prior mode,
+/// slot reuse never crosses identities, staff/death non-creative mode changes are not
+/// overridden, and unowned creative mode is left untouched.
+namespace xb_server
+
+pub const MODE_WINDOW_MAX_TICKS: u64 = 1200u64
+
+priv struct OwnerModeLease {
+    owner: str,
+    expiry_tick: u64,
+    allowed_items: Vec<str>,
+    revoked: bool,
+}
+
+priv struct TargetModeWindow {
+    conn_id: u64,
+    uuid: xb_proto.Uuid,
+    saved_mode: xb_player.GameMode,
+    saved_flying: bool,
+    needs_sweep: bool,
+    leases: Vec<OwnerModeLease>,
+}
+
+/// Server-owned lease table backing `ServerState.mode_windows`.
+pub struct ModeWindows {
+    priv targets: Map<u64, TargetModeWindow>,
+    priv by_owner: Map<str, Vec<u64>>,
+    priv due_buf: Vec<u64>,
+    priv stale_buf: Vec<u64>,
+}
+
+/// Creates an empty `ModeWindows` lease table.
+pub fn ModeWindows.new() -> ModeWindows {
+    ModeWindows {
+        targets: Map.new(),
+        by_owner: Map.new(),
+        due_buf: Vec.with_capacity(8u64),
+        stale_buf: Vec.with_capacity(8u64),
+    }
+}
+
+priv fn mw_expiry_tick(now: u64, ticks: u64) -> u64 {
+    if ticks >= std.u64.MAX - now {
+        std.u64.MAX
+    } else {
+        now + ticks
+    }
+}
+
+priv fn mw_str_vec_contains(items: [str], needle: str) -> bool {
+    for i in 0u64..items.len() {
+        if items[i] == needle {
+            return true
+        }
+    }
+    false
+}
+
+priv fn mw_str_set_eq(a: [str], b: [str]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0u64..a.len() {
+        if !mw_str_vec_contains(b, a[i]) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn mw_sanitize_allowlist(raw: [str]) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(raw.len())
+    for i in 0u64..raw.len() {
+        let item = raw[i].trim()
+        if !item.is_empty() && !mw_str_vec_contains(out.view_of(), item) {
+            out.push(xb_api.own_str(item))
+        }
+    }
+    out
+}
+
+priv fn mw_union_allowlists(leases: [OwnerModeLease]) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0u64..leases.len() {
+        for j in 0u64..leases[i].allowed_items.len() {
+            let item = leases[i].allowed_items[j]
+            if !item.is_empty() && !mw_str_vec_contains(out.view_of(), item) {
+                out.push(xb_api.own_str(item))
+            }
+        }
+    }
+    out
+}
+
+priv fn mw_exit_allowlist(leases: [OwnerModeLease], now_tick: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let has_active = false
+    for i in 0u64..leases.len() {
+        if !leases[i].revoked && now_tick < leases[i].expiry_tick {
+            has_active = true
+            break
+        }
+    }
+    if !has_active {
+        return mw_union_allowlists(leases)
+    }
+    for i in 0u64..leases.len() {
+        if !leases[i].revoked && now_tick < leases[i].expiry_tick {
+            for j in 0u64..leases[i].allowed_items.len() {
+                let item = leases[i].allowed_items[j]
+                if !item.is_empty() && !mw_str_vec_contains(out.view_of(), item) {
+                    out.push(xb_api.own_str(item))
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn mw_index_add(mut mw: ModeWindows, owner: str, cid: u64) {
+    let list = match mw.by_owner.remove(owner) {
+        .Some(v) => v,
+        .None => Vec.with_capacity(4u64),
+    }
+    for i in 0u64..list.len() {
+        if list[i] == cid {
+            mw.by_owner.insert(xb_api.own_str(owner), move list)
+            return
+        }
+    }
+    list.push(cid)
+    mw.by_owner.insert(xb_api.own_str(owner), move list)
+}
+
+priv fn mw_index_remove(mut mw: ModeWindows, owner: str, cid: u64) {
+    let .Some(list) = mw.by_owner.remove(owner) else { return }
+    let n = list.len()
+    for i in 0u64..n {
+        if list[i] == cid {
+            let last = n - 1u64
+            if i != last {
+                list[i] = list[last]
+            }
+            let _ = list.pop() catch { NotFound { .. } => 0u64 }
+            break
+        }
+    }
+    if !list.is_empty() {
+        mw.by_owner.insert(xb_api.own_str(owner), move list)
+    }
+}
+
+priv fn mw_unlink_all_owners(mut mw: ModeWindows, leases: [OwnerModeLease], cid: u64) {
+    for i in 0u64..leases.len() {
+        mw_index_remove(mut mw, leases[i].owner, cid)
+    }
+}
+
+priv fn mw_drop_entry(mut mw: ModeWindows, cid: u64) {
+    if mw.targets.remove(cid) is .Some(entry) {
+        mw_unlink_all_owners(mut mw, entry.leases.view_of(), cid)
+    }
+}
+
+priv fn mw_sync_inventory(mut srv: ServerState, mut s: Session) needs { xb_net.NetTransport } {
+    if s.open_container_id == 0i32 || !wi_send_open_content(mut srv, mut s) {
+        let _ = send_container_content(mut srv, s.conn_id, s.inventory)
+    }
+    let _ = send_set_cursor_item(mut srv, s.conn_id, s.inventory.cursor)
+}
+
+priv fn mw_restore_mode_online(
+    mut srv: ServerState,
+    mut s: Session,
+    saved_mode: xb_player.GameMode,
+    saved_flying: bool,
+) needs { xb_net.NetTransport } {
+    if s.vitals.gamemode == .Creative {
+        set_session_game_mode(mut srv, mut s, saved_mode)
+        let want_flying = saved_mode == .Spectator || (saved_flying && saved_mode.allows_flying())
+        if s.flying != want_flying {
+            s.flying = want_flying
+            let _ = send_player_abilities_state(mut srv, s.conn_id, saved_mode, s.flying)
+        }
+    }
+}
+
+/// Reconciles one leased target connection against expiration, explicit revocation
+/// (`force_revoke_owner != ""`), identity mismatch, death, and external mode changes.
+priv fn mw_reconcile_target(
+    mut srv: ServerState,
+    cid: u64,
+    now_tick: u64,
+    force_revoke_owner: str,
+) needs { xb_net.NetTransport } {
+    let .Some(entry) = srv.mode_windows.targets.remove(cid) else { return }
+    if !srv.play_conns.contains(cid) {
+        mw_unlink_all_owners(mut srv.mode_windows, entry.leases.view_of(), cid)
+        return
+    }
+    let .Some(s) = srv.sessions.remove(cid) else {
+        mw_unlink_all_owners(mut srv.mode_windows, entry.leases.view_of(), cid)
+        return
+    }
+    if s.uuid != entry.uuid || s.phase != .Play {
+        srv.sessions.insert(cid, move s)
+        mw_unlink_all_owners(mut srv.mode_windows, entry.leases.view_of(), cid)
+        return
+    }
+    if s.vitals.dead || s.vitals.gamemode != .Creative {
+        mw_unlink_all_owners(mut srv.mode_windows, entry.leases.view_of(), cid)
+        let exit_allow = mw_exit_allowlist(entry.leases.view_of(), now_tick)
+        let swept = mode_window_sweep(mut srv, mut s, exit_allow.view_of())
+        if s.vitals.dead && s.vitals.gamemode == .Creative {
+            mw_restore_mode_online(mut srv, mut s, entry.saved_mode, entry.saved_flying)
+        }
+        if swept {
+            mw_sync_inventory(mut srv, mut s)
+        }
+        srv.sessions.insert(cid, move s)
+        return
+    }
+
+    let old_leases = std.mem.replace(mut entry.leases, [])
+    let kept: Vec<OwnerModeLease> = Vec.with_capacity(old_leases.len())
+    let removed: Vec<OwnerModeLease> = []
+    let has_force = !force_revoke_owner.is_empty()
+    for lease in move old_leases {
+        let revoking = has_force && lease.owner == force_revoke_owner
+        if revoking || lease.revoked || now_tick >= lease.expiry_tick {
+            mw_index_remove(mut srv.mode_windows, lease.owner, cid)
+            removed.push(move lease)
+        } else {
+            kept.push(move lease)
+        }
+    }
+
+    if removed.is_empty() && !entry.needs_sweep {
+        entry.leases = move kept
+        srv.sessions.insert(cid, move s)
+        srv.mode_windows.targets.insert(cid, move entry)
+        return
+    }
+
+    if !kept.is_empty() {
+        entry.leases = move kept
+        entry.needs_sweep = false
+        let active_allow = mw_union_allowlists(entry.leases.view_of())
+        let swept = mode_window_sweep(mut srv, mut s, active_allow.view_of())
+        if swept {
+            mw_sync_inventory(mut srv, mut s)
+        }
+        srv.sessions.insert(cid, move s)
+        srv.mode_windows.targets.insert(cid, move entry)
+        return
+    }
+
+    let exit_allow = mw_exit_allowlist(removed.view_of(), now_tick)
+    let swept = mode_window_sweep(mut srv, mut s, exit_allow.view_of())
+    mw_restore_mode_online(mut srv, mut s, entry.saved_mode, entry.saved_flying)
+    if swept {
+        mw_sync_inventory(mut srv, mut s)
+    }
+    srv.sessions.insert(cid, move s)
+}
+
+priv fn mw_revoke_owner_on_target(
+    mut srv: ServerState,
+    owner: str,
+    cid: u64,
+) needs { xb_net.NetTransport } {
+    let has_owner = false
+    let stale = false
+    if srv.mode_windows.targets.get_view(cid) is .Some(entry) {
+        for i in 0u64..entry.leases.len() {
+            if entry.leases[i].owner == owner {
+                has_owner = true
+                break
+            }
+        }
+        if !has_owner {
+            if !srv.play_conns.contains(cid) {
+                stale = true
+            } else if srv.sessions.get_view(cid) is .Some(s) {
+                if s.uuid != entry.uuid || s.phase != .Play {
+                    stale = true
+                }
+            } else {
+                stale = true
+            }
+        }
+    } else {
+        return
+    }
+    if stale {
+        mw_drop_entry(mut srv.mode_windows, cid)
+        return
+    }
+    if !has_owner {
+        return
+    }
+    mw_reconcile_target(mut srv, cid, srv.tick, owner)
+}
+
+priv fn mw_revoke_all_for_owner(
+    mut srv: ServerState,
+    owner: str,
+) needs { xb_net.NetTransport } {
+    let cids: Vec<u64> = []
+    if srv.mode_windows.by_owner.get_view(owner) is .Some(list) {
+        for i in 0u64..list.len() {
+            cids.push(list[i])
+        }
+    }
+    for i in 0u64..cids.len() {
+        mw_revoke_owner_on_target(mut srv, owner, cids[i])
+    }
+}
+
+/// Applies an owner-scoped timed creative window grant (`1..=1200` ticks) or revoke
+/// (`ticks == 0`; `target == 0` only valid with `ticks == 0` to revoke all owner leases).
+/// Invalid arguments, unavailable/dead targets, and unowned creative mode are ignored.
+pub fn mode_window_action(
+    mut srv: ServerState,
+    owner: str,
+    target: u64,
+    ticks: u64,
+    allowed_items: [str],
+) needs { xb_net.NetTransport } {
+    if !xb_plugins.is_safe_plugin_name(owner) {
+        return
+    }
+    if ticks == 0u64 {
+        if target == 0u64 {
+            mw_revoke_all_for_owner(mut srv, owner)
+        } else {
+            mw_revoke_owner_on_target(mut srv, owner, target)
+        }
+        return
+    }
+    if target == 0u64 || ticks > MODE_WINDOW_MAX_TICKS {
+        return
+    }
+    if !srv.play_conns.contains(target) {
+        return
+    }
+    let .Some(s) = srv.sessions.remove(target) else { return }
+    if s.phase != .Play || s.vitals.dead {
+        srv.sessions.insert(target, move s)
+        return
+    }
+
+    let now = srv.tick
+    let clean_allow = mw_sanitize_allowlist(allowed_items)
+    let expiry = mw_expiry_tick(now, ticks)
+
+    if srv.mode_windows.targets.remove(target) is .Some(entry) {
+        if entry.uuid != s.uuid {
+            mw_unlink_all_owners(mut srv.mode_windows, entry.leases.view_of(), target)
+        } else if s.vitals.gamemode != .Creative {
+            mw_unlink_all_owners(mut srv.mode_windows, entry.leases.view_of(), target)
+            let exit_allow = mw_exit_allowlist(entry.leases.view_of(), now)
+            let exit_swept = mode_window_sweep(mut srv, mut s, exit_allow.view_of())
+            if exit_swept {
+                mw_sync_inventory(mut srv, mut s)
+            }
+        } else {
+            let old_leases = std.mem.replace(mut entry.leases, [])
+            let kept: Vec<OwnerModeLease> = Vec.with_capacity(old_leases.len() + 1u64)
+            let found_owner = false
+            let changed_policy = entry.needs_sweep
+            for lease in move old_leases {
+                if lease.owner == owner {
+                    found_owner = true
+                    if lease.revoked || !mw_str_set_eq(lease.allowed_items.view_of(), clean_allow.view_of()) {
+                        changed_policy = true
+                    }
+                } else if lease.revoked || now >= lease.expiry_tick {
+                    mw_index_remove(mut srv.mode_windows, lease.owner, target)
+                    changed_policy = true
+                } else {
+                    kept.push(move lease)
+                }
+            }
+            kept.push(OwnerModeLease {
+                owner: xb_api.own_str(owner),
+                expiry_tick: expiry,
+                allowed_items: move clean_allow,
+                revoked: false,
+            })
+            if !found_owner {
+                changed_policy = true
+                mw_index_add(mut srv.mode_windows, owner, target)
+            }
+            entry.leases = move kept
+            entry.needs_sweep = false
+            if changed_policy {
+                let active_allow = mw_union_allowlists(entry.leases.view_of())
+                let swept = mode_window_sweep(mut srv, mut s, active_allow.view_of())
+                if swept {
+                    mw_sync_inventory(mut srv, mut s)
+                }
+            }
+            srv.mode_windows.targets.insert(target, move entry)
+            srv.sessions.insert(target, move s)
+            return
+        }
+    }
+
+    // Never seize or sweep legitimate creative mode owned outside this lease table.
+    if s.vitals.gamemode == .Creative {
+        srv.sessions.insert(target, move s)
+        return
+    }
+
+    let saved_mode = s.vitals.gamemode
+    let saved_flying = s.flying
+    let uuid = s.uuid
+    let swept = mode_window_sweep(mut srv, mut s, clean_allow.view_of())
+    set_session_game_mode(mut srv, mut s, .Creative)
+    if swept {
+        mw_sync_inventory(mut srv, mut s)
+    }
+    let leases: Vec<OwnerModeLease> = [
+        OwnerModeLease {
+            owner: xb_api.own_str(owner),
+            expiry_tick: expiry,
+            allowed_items: move clean_allow,
+            revoked: false,
+        },
+    ]
+    srv.mode_windows.targets.insert(target, TargetModeWindow {
+        conn_id: target,
+        uuid,
+        saved_mode,
+        saved_flying,
+        needs_sweep: false,
+        leases: move leases,
+    })
+    mw_index_add(mut srv.mode_windows, owner, target)
+    srv.sessions.insert(target, move s)
+}
+
+/// Advances timed creative leases in `O(leases)` with zero steady-state heap allocations.
+pub fn mode_windows_tick(mut srv: ServerState) needs { xb_net.NetTransport } {
+    if srv.mode_windows.targets.is_empty() {
+        return
+    }
+    let due = std.mem.replace(mut srv.mode_windows.due_buf, [])
+    let stale = std.mem.replace(mut srv.mode_windows.stale_buf, [])
+    due.clear()
+    stale.clear()
+    let now = srv.tick
+    let keys = srv.mode_windows.targets.keys_view()
+    for i in 0u64..keys.len() {
+        let cid = keys[i]
+        let .Some(entry) = srv.mode_windows.targets.get_view(cid) else { continue }
+        if !srv.play_conns.contains(cid) {
+            stale.push(cid)
+            continue
+        }
+        let .Some(s) = srv.sessions.get_view(cid) else {
+            stale.push(cid)
+            continue
+        }
+        if s.uuid != entry.uuid || s.phase != .Play {
+            stale.push(cid)
+            continue
+        }
+        if s.vitals.dead || s.vitals.gamemode != .Creative || entry.needs_sweep {
+            due.push(cid)
+            continue
+        }
+        for j in 0u64..entry.leases.len() {
+            if entry.leases[j].revoked || now >= entry.leases[j].expiry_tick {
+                due.push(cid)
+                break
+            }
+        }
+    }
+    for i in 0u64..stale.len() {
+        mw_drop_entry(mut srv.mode_windows, stale[i])
+    }
+    for i in 0u64..due.len() {
+        mw_reconcile_target(mut srv, due[i], now, "")
+    }
+    due.clear()
+    stale.clear()
+    srv.mode_windows.due_buf = move due
+    srv.mode_windows.stale_buf = move stale
+}
+
+/// Marks every lease owned by `owner` as immediately expired without network I/O.
+/// The next `mode_windows_tick` (mandatory before the next play input) or
+/// `mode_window_finalize` completes sweeping, mode restoration, and client sync.
+pub fn mode_windows_forget_owner(mut srv: ServerState, owner: str) {
+    if !xb_plugins.is_safe_plugin_name(owner) {
+        return
+    }
+    let cids: Vec<u64> = []
+    if srv.mode_windows.by_owner.get_view(owner) is .Some(list) {
+        for i in 0u64..list.len() {
+            cids.push(list[i])
+        }
+    } else {
+        return
+    }
+    for i in 0u64..cids.len() {
+        let cid = cids[i]
+        let .Some(entry) = srv.mode_windows.targets.remove(cid) else { continue }
+        for j in 0u64..entry.leases.len() {
+            if entry.leases[j].owner == owner {
+                entry.leases[j].revoked = true
+                entry.leases[j].expiry_tick = 0u64
+                entry.needs_sweep = true
+            }
+        }
+        srv.mode_windows.targets.insert(cid, move entry)
+    }
+}
+
+/// Sweeps and restores `s.vitals.gamemode` and `s.flying` directly without network I/O
+/// for an already-extracted disconnected or deceased session.
+pub fn mode_window_finalize(mut srv: ServerState, mut s: Session) {
+    let cid = s.conn_id.raw
+    let .Some(entry) = srv.mode_windows.targets.remove(cid) else { return }
+    if entry.uuid != s.uuid {
+        let keep_entry = match srv.sessions.get_view(cid) {
+            .Some(live) => live.uuid == entry.uuid,
+            .None => false,
+        }
+        if keep_entry {
+            srv.mode_windows.targets.insert(cid, move entry)
+        } else {
+            mw_unlink_all_owners(mut srv.mode_windows, entry.leases.view_of(), cid)
+        }
+        return
+    }
+    mw_unlink_all_owners(mut srv.mode_windows, entry.leases.view_of(), cid)
+    let allow = mw_exit_allowlist(entry.leases.view_of(), srv.tick)
+    let _ = mode_window_sweep(mut srv, mut s, allow.view_of())
+    if s.vitals.gamemode == .Creative {
+        s.vitals.gamemode = entry.saved_mode
+        s.flying = entry.saved_mode == .Spectator || (entry.saved_flying && entry.saved_mode.allows_flying())
+    }
+}
+
+/// Returns the true mode to persist for `s`, substituting the pre-grant mode while `s`
+/// holds an active temporary creative lease matching its UUID.
+/// Temporary grants must not become permanent when the old process hands off
+/// a live connection. Restore and notify before exporting the session state.
+priv fn mode_windows_end_all(mut srv: ServerState) needs { xb_net.NetTransport } {
+    if srv.mode_windows.targets.is_empty() { return }
+    let owners: Vec<str> = []
+    let keys = srv.mode_windows.by_owner.keys_view()
+    for i in 0u64..keys.len() { owners.push(keys[i].clone()) }
+    for owner in move owners { mw_revoke_all_for_owner(mut srv, owner) }
+    mode_windows_tick(mut srv)
+}
+
+/// During an autosave a live window may not yet have reached its exit sweep.
+/// Apply its policy to the saved copy, without changing the open inventory.
+priv fn mode_window_save_policy(srv: ServerState, s: Session) -> Option<Vec<str>> {
+    if srv.mode_windows.targets.is_empty() { return .None }
+    let .Some(win) = srv.mode_windows.targets.get_view(s.conn_id.raw) else { return .None }
+    if win.uuid != s.uuid { return .None }
+    .Some(mw_exit_allowlist(win.leases.view_of(), srv.tick))
+}
+
+pub fn mode_window_saved_mode(srv: ServerState, s: Session) -> xb_player.GameMode {
+    if s.vitals.gamemode == .Creative {
+        if srv.mode_windows.targets.get_view(s.conn_id.raw) is .Some(entry) {
+            if entry.uuid == s.uuid {
+                return entry.saved_mode
+            }
+        }
+    }
+    s.vitals.gamemode
+}

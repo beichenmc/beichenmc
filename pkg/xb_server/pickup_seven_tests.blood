@@ -1,0 +1,221 @@
+/// Targeted regression tests for `HOT_EVENT_ITEM_PICKUP_ATTEMPT` pre-pickup
+/// actor metadata, session preservation, and `/give` delivery drop invariants.
+namespace xb_server
+
+test "pickup_seven: build_pickup_attempt_actor encodes event_stack and held_custom_id" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        srv.stage7.gamerules.do_mob_spawning = false
+        let player = join_offline_player(mut srv, hub, "ActorMeta")
+        let .Some(drop) = new_item_stack_by_name(srv, "minecraft:apple", 3u8) else { assert false; return }
+        let expected_enc = plugin_stack_encode(srv, drop) ?? ""
+        assert !expected_enc.is_empty()
+        assert expected_enc.starts_with("minecraft:apple|3|")
+
+        let .Some(actor) = build_pickup_attempt_actor(srv, player.raw, drop) else { assert false; return }
+        assert actor.actor_id == player.raw
+        assert actor.actor_name == "ActorMeta"
+        assert actor.event_stack == expected_enc
+        assert actor.held_custom_id.is_empty()
+
+        shutdown_plugins(mut srv)
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "pickup_seven: pickup_dispatch_attempt_for_stack preserves session when idle or empty" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        srv.stage7.gamerules.do_mob_spawning = false
+        let player = join_offline_player(mut srv, hub, "SessionKeep")
+        let .Some(s) = srv.sessions.remove(player.raw) else { assert false; return }
+        let .Some(drop) = new_item_stack_by_name(srv, "minecraft:diamond", 1u8) else { assert false; return }
+        let (dec, s_next) = pickup_dispatch_attempt_for_stack(
+            mut srv, player.raw, move s, drop, drop.item_id, "minecraft:diamond", 1i64,
+        )
+        assert dec is .Allow
+        let .Some(s_back) = s_next else { assert false; return }
+        assert s_back.name == "SessionKeep"
+        srv.sessions.insert(player.raw, move s_back)
+        assert srv.sessions.contains(player.raw)
+
+        shutdown_plugins(mut srv)
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "pickup_seven: give_delivery distinguishes transient delivered drops from overflow drops" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        srv.stage7.gamerules.do_mob_spawning = false
+        let player = join_offline_player(mut srv, hub, "Receiver")
+        let owner_eid = dk_eid_of(srv, player.raw)
+        let .Some(delivered_st) = new_item_stack_by_name(srv, "minecraft:apple", 1u8) else { assert false; return }
+        let .Some(overflow_st) = new_item_stack_by_name(srv, "minecraft:apple", 2u8) else { assert false; return }
+        assert give_max_allowed(delivered_st) == 6400u32
+
+        let delivered_eid = give_emit_delivered_drop(mut srv, 0u8, 0.5, 64.0, 0.5, move delivered_st)
+        let overflow_eid = give_emit_overflow_drop(mut srv, 0u8, owner_eid, 0.5, 64.0, 0.5, move overflow_st)
+        assert delivered_eid >= 0
+        assert overflow_eid >= 0
+        assert give_is_transient_drop(srv, delivered_eid)
+        assert !give_is_transient_drop(srv, overflow_eid)
+
+        shutdown_plugins(mut srv)
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "pickup_seven: give overflow target UUID blocks bystanders and allows owner" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        srv.stage7.gamerules.do_mob_spawning = false
+        let owner = join_offline_player(mut srv, hub, "Owner")
+        let bystander = join_offline_player(mut srv, hub, "Bystander")
+        let owner_eid = dk_eid_of(srv, owner.raw)
+
+        if srv.sessions.remove(owner.raw) is .Some(so) {
+            so.x = 0.5
+            so.y = 64.0
+            so.z = 0.5
+            so.vitals.gamemode = .Survival
+            so.vitals.dead = false
+            srv.sessions.insert(owner.raw, move so)
+        }
+        if srv.sessions.remove(bystander.raw) is .Some(sb) {
+            sb.x = 0.5
+            sb.y = 64.0
+            sb.z = 0.5
+            sb.vitals.gamemode = .Survival
+            sb.vitals.dead = false
+            srv.sessions.insert(bystander.raw, move sb)
+        }
+
+        let .Some(overflow_st) = new_item_stack_by_name(srv, "minecraft:apple", 3u8) else { assert false; return }
+        let ov_eid = give_emit_overflow_drop(mut srv, 0u8, owner_eid, 0.5, 64.0, 0.5, move overflow_st)
+        assert ov_eid >= 0
+        assert srv.ground_item_targets.contains(ov_eid)
+
+        // Bystander cannot pick up the targeted overflow drop.
+        pickup_nearby_items_for_conn_inner(mut srv, bystander.raw, false)
+        assert srv.ground_stacks.contains(ov_eid)
+        assert srv.ground_item_targets.contains(ov_eid)
+
+        // Owner picks it up and target map entry is cleaned up on despawn.
+        pickup_nearby_items_for_conn_inner(mut srv, owner.raw, false)
+        assert !srv.ground_stacks.contains(ov_eid)
+        assert !srv.ground_item_targets.contains(ov_eid)
+
+        shutdown_plugins(mut srv)
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "pickup_seven: different target UUIDs do not merge and absorb clears target" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        srv.stage7.gamerules.do_mob_spawning = false
+        let p1 = join_offline_player(mut srv, hub, "TargetOne")
+        let p2 = join_offline_player(mut srv, hub, "TargetTwo")
+        let p1_eid = dk_eid_of(srv, p1.raw)
+        let p2_eid = dk_eid_of(srv, p2.raw)
+
+        let .Some(st_a) = new_item_stack_by_name(srv, "minecraft:apple", 2u8) else { assert false; return }
+        let .Some(st_b) = new_item_stack_by_name(srv, "minecraft:apple", 2u8) else { assert false; return }
+        let .Some(st_u) = new_item_stack_by_name(srv, "minecraft:apple", 2u8) else { assert false; return }
+        let eid_a = give_emit_overflow_drop(mut srv, 0u8, p1_eid, 0.5, 64.0, 0.5, move st_a)
+        let eid_b = give_emit_overflow_drop(mut srv, 0u8, p2_eid, 0.5, 64.0, 0.5, move st_b)
+        let eid_u = spawn_ground_item(mut srv, 0.5, 64.0, 0.5, 0.0, 0.0, 0.0, move st_u, 0u16)
+
+        assert !give_same_item_target(srv, eid_a, eid_b)
+        assert !give_same_item_target(srv, eid_a, eid_u)
+        assert s8_joinable_counts(srv, eid_a, eid_b) == (0u8, 0u8)
+        assert s8_joinable_counts(srv, eid_a, eid_u) == (0u8, 0u8)
+
+        let .Some(st_a2) = new_item_stack_by_name(srv, "minecraft:apple", 1u8) else { assert false; return }
+        let eid_a2 = give_emit_overflow_drop(mut srv, 0u8, p1_eid, 0.5, 64.0, 0.5, move st_a2)
+        assert give_same_item_target(srv, eid_a, eid_a2)
+        assert s8_joinable_counts(srv, eid_a, eid_a2) == (2u8, 1u8)
+
+        s8_drop_absorbed_item(mut srv, eid_a2)
+        assert !srv.ground_item_targets.contains(eid_a2)
+        assert srv.ground_item_targets.contains(eid_a)
+
+        shutdown_plugins(mut srv)
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "pickup_seven: hot restart codec preserves ground_item_targets and prevents mixed merge" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        srv.stage7.gamerules.do_mob_spawning = false
+        let p1 = join_offline_player(mut srv, hub, "HotOne")
+        let p2 = join_offline_player(mut srv, hub, "HotTwo")
+        let p1_eid = dk_eid_of(srv, p1.raw)
+        let p2_eid = dk_eid_of(srv, p2.raw)
+
+        let .Some(st1) = new_item_stack_by_name(srv, "minecraft:apple", 2u8) else { assert false; return }
+        let .Some(st2) = new_item_stack_by_name(srv, "minecraft:apple", 2u8) else { assert false; return }
+        let eid1 = give_emit_overflow_drop(mut srv, 0u8, p1_eid, 0.5, 64.0, 0.5, move st1)
+        let eid2 = give_emit_overflow_drop(mut srv, 0u8, p2_eid, 0.5, 64.0, 0.5, move st2)
+
+        let buf = std.bytes.Bytes.new()
+        let ok = try {
+            put_ground_stacks(mut buf, srv)?
+            true
+        } catch { _ => { assert false; false } }
+        assert ok
+
+        srv.ground_stacks.clear()
+        srv.ground_item_targets.clear()
+        let r = hr_new(buf.view_of())
+        let ok_r = try {
+            read_ground_stacks(mut r, mut srv)?
+            true
+        } catch { _ => { assert false; false } }
+        assert ok_r
+        assert srv.ground_item_targets.contains(eid1)
+        assert srv.ground_item_targets.contains(eid2)
+        assert !give_same_item_target(srv, eid1, eid2)
+        assert s8_joinable_counts(srv, eid1, eid2) == (0u8, 0u8)
+
+        // Legacy untargeted format (no high-bit flag) loads cleanly with empty target map.
+        srv.ground_item_targets.clear()
+        let leg = std.bytes.Bytes.new()
+        let ok_l = try {
+            put_ground_stacks(mut leg, srv)?
+            true
+        } catch { _ => { assert false; false } }
+        assert ok_l
+        srv.ground_item_targets.insert(eid1, xb_proto.Uuid { hi: 1u64, lo: 2u64 })
+        let rl = hr_new(leg.view_of())
+        let ok_lr = try {
+            read_ground_stacks(mut rl, mut srv)?
+            true
+        } catch { _ => { assert false; false } }
+        assert ok_lr
+        assert srv.ground_item_targets.is_empty()
+
+        shutdown_plugins(mut srv)
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}

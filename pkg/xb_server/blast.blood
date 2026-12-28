@@ -35,6 +35,8 @@ pub struct Blast {
     pub touched_blocks: u32,
     pub style: BlastStyle,
     pub death_message: str,
+    /// Direct explosion source identity (e.g. `"tnt"`, `"end_crystal"`, `"bed"`).
+    pub direct_kind: str,
 }
 
 /// A mob killed by an explosion.
@@ -52,6 +54,7 @@ pub fn Blast.normal(dim: u8, x: f64, y: f64, z: f64, radius: f32) -> Blast {
         source: -1, attacker: -1, hurts: true, knockback: 1.0,
         breaks_blocks: true, causes_fire: false, drop_all: false, touched_blocks: 0u32,
         style: .Normal, death_message: "was blown up",
+        direct_kind: "",
     }
 }
 
@@ -63,7 +66,7 @@ struct BlastHit {
 
 const BLAST_PACKET_RANGE_SQ: f64 = 4096.0
 
-/// `.None` when the box is out of range. `aim_y` is the height the push aims at (the eyes).
+/// `.None` when the box is out of range or the dimension has no world. `aim_y` is the height the push aims at (the eyes).
 priv fn blast_hit(srv: ServerState, b: Blast, x: f64, y: f64, z: f64, half: f64, height: f64, aim_y: f64) -> Option<BlastHit> {
     let reach = b.radius.to_f64() * 2.0
     let dx = x - b.x
@@ -73,10 +76,12 @@ priv fn blast_hit(srv: ServerState, b: Blast, x: f64, y: f64, z: f64, half: f64,
     if far > 1.0 {
         return .None
     }
+    let .Some(world) = er_world(srv, b.dim) else { return .None }
     let seen = xb_survival.compute_entity_exposure(
-        er_world(srv, b.dim),
+        world,
         srv.stage6.blocks,
         srv.stage6.fluids.table,
+        match srv.block_registry { .Some(reg) => .Some(reg.shapes), .None => .None },
         xb_math.Vec3.new(b.x, b.y, b.z),
         xb_math.Aabb.new(x - half, y, z - half, x + half, y + height, z + half),
         srv.stage6.blocks.ids.air,
@@ -91,7 +96,7 @@ priv fn blast_hit(srv: ServerState, b: Blast, x: f64, y: f64, z: f64, half: f64,
     })
 }
 
-priv fn blast_mobs(mut srv: ServerState, b: Blast) -> Vec<BlastKill> needs { xb_net.NetTransport } {
+priv fn blast_mobs(mut srv: ServerState, b: Blast, eff_attacker: i32) -> Vec<BlastKill> needs { xb_net.NetTransport } {
     let hits: Vec<(u32, BlastHit)> = []
     {
         let v = srv.stage8.mobs.hot.view_of()
@@ -119,7 +124,7 @@ priv fn blast_mobs(mut srv: ServerState, b: Blast) -> Vec<BlastKill> needs { xb_
         let .Some(kind) = srv.stage8.mobs.kind_of(eid) else { continue }
         if b.hurts {
             let out = hurt_mob(mut srv, eid, MobHit {
-                amount: h.damage, kind: .Explosion, attacker: b.attacker, from_x: b.x, from_z: b.z,
+                amount: h.damage, kind: .Explosion, attacker: eff_attacker, direct: b.source, from_x: b.x, from_z: b.z,
             })
             if out.died {
                 kills.push(BlastKill { kind, x: mx, y: my, z: mz })
@@ -140,18 +145,30 @@ priv fn blast_mobs(mut srv: ServerState, b: Blast) -> Vec<BlastKill> needs { xb_
 }
 
 /// Projectiles, primed TNT, slimes, hangings and armour stands.
-priv fn blast_extras(mut srv: ServerState, b: Blast) needs { xb_net.NetTransport } {
+priv fn blast_extras(mut srv: ServerState, b: Blast, eff_attacker: i32) needs { xb_net.NetTransport } {
     let struck: Vec<(i32, u8, f32)> = []
     for i in 0..srv.stage8.extras.len() {
         let e = srv.stage8.extras[i]
-        if !e.alive || e.entity_id == b.source || e.dim != b.dim {
+        if !e.alive || e.entity_id == b.source || ir_extra_dim_u8(srv, e) != b.dim {
+            continue
+        }
+        if e.kind == S8_EXTRA_END_CRYSTAL {
+            // Exposure affects the amount, not whether an in-range crystal
+            // takes explosion damage. Do not start a recursive blast.
+            let dx = e.x - b.x
+            let dy = e.y - b.y
+            let dz = e.z - b.z
+            let reach = b.radius.to_f64() * 2.0
+            if b.hurts && dx * dx + dy * dy + dz * dz <= reach * reach && !crystal_invulnerable(srv, e.entity_id) {
+                discard_end_crystal(mut srv, i)
+            }
             continue
         }
         let (width, height) = s8_extra_dims(e.kind, e.size)
         // Primed TNT is pushed from its feet, everything else from its eyes.
         let aim = if e.kind == S8_EXTRA_TNT { e.y } else { e.y + height * 0.85 }
         if blast_hit(srv, b, e.x, e.y, e.z, width * 0.5, height, aim) is .Some(h) {
-            if !decor_is_kind(e.kind) && e.kind != S8_EXTRA_END_CRYSTAL {
+            if !decor_is_kind(e.kind) {
                 srv.stage8.extras[i].vx += h.push.x
                 srv.stage8.extras[i].vy += h.push.y
                 srv.stage8.extras[i].vz += h.push.z
@@ -161,16 +178,15 @@ priv fn blast_extras(mut srv: ServerState, b: Blast) needs { xb_net.NetTransport
             }
         }
     }
+    let att_conn = if eff_attacker > 0i32 { find_conn_by_entity_id(srv, eff_attacker) ?? 0u64 } else { 0u64 }
     for i in 0..struck.len() {
         let (eid, kind, damage) = struck[i]
-        if kind == S8_EXTRA_END_CRYSTAL {
-            decor_remove_extra(mut srv, eid)
-        } else if decor_is_kind(kind) {
+        if decor_is_kind(kind) {
             // A frame first loses its item, a stand first wobbles; an explosion does both at once.
-            let _ = decor_attack_entity(mut srv, 0u64, eid)
-            let _ = decor_attack_entity(mut srv, 0u64, eid)
+            let _ = decor_attack_entity(mut srv, att_conn, eid)
+            let _ = decor_attack_entity(mut srv, att_conn, eid)
         } else {
-            let _ = s8_damage_extra_entity(mut srv, eid, damage, .Explosion, 0u64, b.attacker)
+            let _ = s8_damage_extra_entity(mut srv, eid, damage, .Explosion, att_conn, eff_attacker)
         }
     }
 }
@@ -214,8 +230,9 @@ priv fn blast_items(mut srv: ServerState, b: Blast) {
 }
 
 /// Hurts and pushes the players; returns who was pushed how, for the packets.
-priv fn blast_players(mut srv: ServerState, b: Blast) -> Map<u64, xb_math.Vec3> needs { xb_net.NetTransport } {
+priv fn blast_players(mut srv: ServerState, b: Blast, eff_attacker: i32) -> Map<u64, xb_math.Vec3> needs { xb_net.NetTransport, xb_plugins.HotLoader } {
     let pushes: Map<u64, xb_math.Vec3> = Map.new()
+    let crystal_owner: Option<u64> = if b.direct_kind == "end_crystal" { find_conn_by_entity_id(srv, eff_attacker) } else { .None }
     let ids = snapshot_play_conns(srv)
     for i in 0..ids.len() {
         let cid = ids[i]
@@ -235,16 +252,28 @@ priv fn blast_players(mut srv: ServerState, b: Blast) -> Map<u64, xb_math.Vec3> 
             }
         }
         let .Some(h) = hit else { continue }
-        if b.hurts && mortal {
-            s8_apply_mob_damage_to_player(
-                mut srv, eid, h.damage, .Explosion, b.attacker,
+        let vetoed = false
+        let allow_damage = true
+        if crystal_owner is .Some(owner) && owner != cid && mortal {
+            let .Some(attacker) = srv.sessions.get_view(owner) else { continue }
+            let .Some(victim) = srv.sessions.get_view(cid) else { continue }
+            allow_damage = vp_pvp_and_team_allow_dim(srv, .Some(owner), attacker.name, .Some(cid), victim.name, b.dim)
+        }
+        if b.hurts && mortal && allow_damage {
+            let exp_direct = if !b.direct_kind.is_empty() { b.direct_kind } else { "explosion" }
+            let (_, was_vetoed) = s8_apply_mob_damage_to_player_direct_kind_checked(
+                mut srv, eid, h.damage, .Explosion, eff_attacker, b.source,
                 .Some(xb_proto.WireVec3 { x: b.x, y: b.y, z: b.z }),
-                false, false, b.death_message,
+                false, false, b.death_message, exp_direct,
             )
+            vetoed = was_vetoed
+        }
+        if vetoed {
+            continue
         }
         let .Some(s) = srv.sessions.remove(cid) else { continue }
         if mortal || !s.flying {
-            let keep = 1.0 - attr_value_with_base(srv, s, "minecraft:explosion_knockback_resistance", 0.0)
+            let keep = 1.0 - std.num.clamp(attr_value_with_base(srv, s, "minecraft:explosion_knockback_resistance", 0.0), 0.0, 1.0)
             let push = xb_math.Vec3.new(h.push.x * keep, h.push.y * keep, h.push.z * keep)
             s.on_ground = false
             pushes.insert(cid, push)
@@ -330,29 +359,32 @@ pub fn blast_flush_motion(mut srv: ServerState) needs { xb_net.NetTransport } {
         s.vel_z = sum.z
         srv.writer.clear()
         xb_proto.SetEntityMotion { id: s.entity_id, vx: s.vel_x, vy: s.vel_y, vz: s.vel_z }.encode(mut srv.writer)
-        tr_broadcast_to_trackers_and_conn(mut srv, s.entity_id, ids[i], xb_proto.PLAY_CB_SET_ENTITY_MOTION)
+        tr_broadcast_to_trackers(mut srv, s.entity_id, xb_proto.PLAY_CB_SET_ENTITY_MOTION)
         srv.sessions.insert(ids[i], move s)
     }
 }
 
 /// Hits everything alive or lying; returns the pushes of the players.
-priv fn blast_all(mut srv: ServerState, b: Blast) -> Map<u64, xb_math.Vec3> needs { xb_net.NetTransport } {
-    let _ = blast_mobs(mut srv, b)
-    blast_extras(mut srv, b)
+priv fn blast_all(mut srv: ServerState, b: Blast) -> Map<u64, xb_math.Vec3> needs { xb_net.NetTransport, xb_plugins.HotLoader } {
+    let eff_attacker = s8_resolve_attacker_eid(srv, b.attacker, b.source)
+    let _ = blast_mobs(mut srv, b, eff_attacker)
+    blast_extras(mut srv, b, eff_attacker)
     blast_items(mut srv, b)
-    blast_players(mut srv, b)
+    blast_players(mut srv, b, eff_attacker)
 }
 
 /// Runs the whole explosion and returns the mobs it killed.
-pub fn explode(mut srv: ServerState, b: Blast) -> Vec<BlastKill> needs { xb_net.NetTransport } {
+pub fn explode(mut srv: ServerState, b: Blast) -> Vec<BlastKill> needs { xb_net.NetTransport, xb_plugins.HotLoader } {
+    let eff_attacker = s8_resolve_attacker_eid(srv, b.attacker, b.source)
     game_event_dispatch(mut srv, b.dim, GE_EXPLODE, b.x, b.y, b.z, b.source)
     let kills: Vec<BlastKill> = []
     let pushes: Map<u64, xb_math.Vec3> = Map.new()
     if b.radius > 0.0f32 {
-        kills = blast_mobs(mut srv, b)
-        blast_extras(mut srv, b)
+        kills = blast_mobs(mut srv, b, eff_attacker)
+        blast_extras(mut srv, b, eff_attacker)
         blast_items(mut srv, b)
-        pushes = blast_players(mut srv, b)
+        pushes = blast_players(mut srv, b, eff_attacker)
+        blast_virtual_players(mut srv, b)
     }
     let blocks = if b.breaks_blocks {
         s6_apply_explosion_blocks(mut srv, b.dim, b.x, b.y, b.z, b.radius, b.source, b.causes_fire, b.drop_all)
@@ -364,10 +396,10 @@ pub fn explode(mut srv: ServerState, b: Blast) -> Vec<BlastKill> needs { xb_net.
 }
 
 /// A wind burst: pushes without hurting and works doors, trapdoors, gates, buttons, levers and candles.
-pub fn wind_burst(mut srv: ServerState, dim: u8, x: f64, y: f64, z: f64, radius: f32, source: i32, knockback: f64, style: BlastStyle) needs { xb_net.NetTransport } {
+pub fn wind_burst(mut srv: ServerState, dim: u8, x: f64, y: f64, z: f64, radius: f32, source: i32, knockback: f64, style: BlastStyle) needs { xb_net.NetTransport, xb_plugins.HotLoader } {
     let b = Blast.normal(dim, x, y, z, radius)
     b.source = source
-    b.attacker = source
+    b.attacker = s8_resolve_attacker_eid(srv, source, -1)
     b.hurts = false
     b.knockback = knockback
     b.breaks_blocks = false

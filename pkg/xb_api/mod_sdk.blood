@@ -9,6 +9,110 @@ namespace xb_api
 // Declarative custom content definitions (Phase 1 registration before freeze)
 // ---------------------------------------------------------------------------
 
+/// Status effect entry granted by suspicious-stew-like consumable custom items.
+@derive(Show)
+pub struct CustomStewEffect {
+    pub id: str,
+    pub duration: i32,
+}
+
+pub fn CustomStewEffect.new(id: str, duration: i32) -> CustomStewEffect {
+    CustomStewEffect {
+        id: own_str(id),
+        duration,
+    }
+}
+
+pub fn CustomStewEffect.own(effect: CustomStewEffect) -> CustomStewEffect {
+    CustomStewEffect {
+        id: own_str(effect.id),
+        duration: effect.duration,
+    }
+}
+
+fn own_stew_effects(items: [CustomStewEffect]) -> Vec<CustomStewEffect> {
+    let out: Vec<CustomStewEffect> = Vec.with_capacity(items.len())
+    for i in 0..items.len() {
+        out.push(CustomStewEffect.own(items[i]))
+    }
+    out
+}
+
+/// Typed status effect entry granted by `CustomConsumableDef`.
+@derive(Show)
+pub struct CustomConsumeEffect {
+    pub id: str,
+    pub duration: i32,
+    pub amplifier: u8 = 0u8,
+    pub ambient: bool = false,
+    pub show_particles: bool = true,
+    pub show_icon: bool = true,
+}
+
+pub fn CustomConsumeEffect.new(id: str, duration: i32) -> CustomConsumeEffect {
+    CustomConsumeEffect {
+        id: own_str(id),
+        duration,
+        amplifier: 0u8,
+        ambient: false,
+        show_particles: true,
+        show_icon: true,
+    }
+}
+
+pub fn CustomConsumeEffect.own(effect: CustomConsumeEffect) -> CustomConsumeEffect {
+    CustomConsumeEffect {
+        id: own_str(effect.id),
+        duration: effect.duration,
+        amplifier: effect.amplifier,
+        ambient: effect.ambient,
+        show_particles: effect.show_particles,
+        show_icon: effect.show_icon,
+    }
+}
+
+fn own_consume_effects(items: [CustomConsumeEffect]) -> Vec<CustomConsumeEffect> {
+    let out: Vec<CustomConsumeEffect> = Vec.with_capacity(items.len())
+    for i in 0..items.len() {
+        out.push(CustomConsumeEffect.own(items[i]))
+    }
+    out
+}
+
+/// Optional typed `minecraft:consumable` effective override on `CustomItemDef`.
+/// Replaces any vanilla base item's default `minecraft:consumable` component.
+@derive(Show)
+pub struct CustomConsumableDef {
+    pub consume_seconds: f32 = 1.6f32,
+    pub animation: str = "eat",
+    pub sound: str = "minecraft:entity.generic.eat",
+    pub has_consume_particles: bool = true,
+    pub probability: f32 = 1.0f32,
+    pub effects: Vec<CustomConsumeEffect> = [],
+}
+
+pub fn CustomConsumableDef.new(consume_seconds: f32) -> CustomConsumableDef {
+    CustomConsumableDef {
+        consume_seconds,
+        animation: own_str("eat"),
+        sound: own_str("minecraft:entity.generic.eat"),
+        has_consume_particles: true,
+        probability: 1.0f32,
+        effects: [],
+    }
+}
+
+pub fn CustomConsumableDef.own(def: CustomConsumableDef) -> CustomConsumableDef {
+    CustomConsumableDef {
+        consume_seconds: def.consume_seconds,
+        animation: own_str(def.animation),
+        sound: own_str(def.sound),
+        has_consume_particles: def.has_consume_particles,
+        probability: def.probability,
+        effects: own_consume_effects(def.effects.view_of()),
+    }
+}
+
 /// Custom item definition backed by a vanilla MC 26.4.1 base item and data components.
 @derive(Show)
 pub struct CustomItemDef {
@@ -29,6 +133,10 @@ pub struct CustomItemDef {
     pub equippable_slot: str,
     pub enchantment_glint: bool,
     pub custom_data_snbt: str,
+    pub rarity: str = "",
+    pub stew_effects: Vec<CustomStewEffect> = [],
+    pub always_edible: bool = false,
+    pub consumable: Option<CustomConsumableDef> = .None,
 }
 
 pub fn CustomItemDef.new(id: str, base_material: str, display_name: str) -> CustomItemDef {
@@ -50,6 +158,10 @@ pub fn CustomItemDef.new(id: str, base_material: str, display_name: str) -> Cust
         equippable_slot: "",
         enchantment_glint: false,
         custom_data_snbt: "",
+        rarity: "",
+        stew_effects: [],
+        always_edible: false,
+        consumable: .None,
     }
 }
 
@@ -72,6 +184,13 @@ pub fn CustomItemDef.own(def: CustomItemDef) -> CustomItemDef {
         equippable_slot: own_str(def.equippable_slot),
         enchantment_glint: def.enchantment_glint,
         custom_data_snbt: own_str(def.custom_data_snbt),
+        rarity: own_str(def.rarity),
+        stew_effects: own_stew_effects(def.stew_effects.view_of()),
+        always_edible: def.always_edible,
+        consumable: match def.consumable {
+            .Some(c) => .Some(CustomConsumableDef.own(c)),
+            .None => .None,
+        },
     }
 }
 
@@ -357,8 +476,77 @@ pub fn HotPluginContext.register_custom_item(mut ctx: HotPluginContext, def: Cus
     ctx.actions.push(.ModRegisterItem { def: CustomItemDef.own(def) })
 }
 
+pub const CUSTOM_RECIPE_KIND_REMOVE: str = "remove"
+pub const CUSTOM_RECIPE_KIND_ENABLE: str = "enable"
+pub const CUSTOM_RECIPE_KIND_DISABLE: str = "disable"
+const CUSTOM_RECIPE_OWNER_SEP: str = "@"
+
+/// Encodes an optional verified owner stamp onto `CustomRecipeDef.kind` without
+/// changing the ABI schema layout of `CustomRecipeDef`.
+pub fn encode_custom_recipe_owner_kind(kind: str, owner: str) -> str {
+    let (base, _) = split_custom_recipe_owner_kind(kind)
+    if owner.is_empty() {
+        return own_str(base)
+    }
+    let b = std.bytes.Bytes.with_capacity(base.len() + 1u64 + owner.len())
+    b.push_str(base)
+    b.push_str(CUSTOM_RECIPE_OWNER_SEP)
+    b.push_str(owner)
+    b.into_str_lossy()
+}
+
+/// Splits an encoded `CustomRecipeDef.kind` into `(base_kind, owner)`.
+pub fn split_custom_recipe_owner_kind(raw_kind: str) -> (str, str) {
+    let sep_opt: Option<u64> = try {
+        .Some(raw_kind.find(CUSTOM_RECIPE_OWNER_SEP)?)
+    } catch {
+        NotFound { .. } => .None,
+    }
+    match sep_opt {
+        .Some(idx) => (
+            own_str(raw_kind[0u64..idx]),
+            own_str(raw_kind[(idx + 1u64)..raw_kind.len()]),
+        ),
+        .None => (own_str(raw_kind), ""),
+    }
+}
+
 pub fn HotPluginContext.register_custom_recipe(mut ctx: HotPluginContext, def: CustomRecipeDef) {
     ctx.actions.push(.ModRegisterRecipe { def: CustomRecipeDef.own(def) })
+}
+
+/// Removes a live custom recipe owned by the calling plugin.
+pub fn HotPluginContext.remove_custom_recipe(mut ctx: HotPluginContext, id: str) {
+    ctx.actions.push(.ModRegisterRecipe {
+        def: CustomRecipeDef {
+            id: own_str(id),
+            kind: own_str(CUSTOM_RECIPE_KIND_REMOVE),
+            pattern: [],
+            ingredients: [],
+            result_item: "",
+            result_count: 0u8,
+            experience: 0.0f32,
+            cooking_ticks: 0u32,
+        },
+    })
+}
+
+/// Enables or disables a custom recipe owned by the calling plugin, or scopes a
+/// vanilla recipe suppression to the calling plugin.
+pub fn HotPluginContext.set_recipe_enabled(mut ctx: HotPluginContext, id: str, enabled: bool) {
+    let kind = if enabled { CUSTOM_RECIPE_KIND_ENABLE } else { CUSTOM_RECIPE_KIND_DISABLE }
+    ctx.actions.push(.ModRegisterRecipe {
+        def: CustomRecipeDef {
+            id: own_str(id),
+            kind: own_str(kind),
+            pattern: [],
+            ingredients: [],
+            result_item: "",
+            result_count: 0u8,
+            experience: 0.0f32,
+            cooking_ticks: 0u32,
+        },
+    })
 }
 
 pub fn HotPluginContext.register_custom_block(mut ctx: HotPluginContext, def: CustomBlockDef) {
@@ -424,6 +612,8 @@ pub fn HotPluginContext.register_mod_channel(mut ctx: HotPluginContext, channel:
     ctx.actions.push(.ModRegisterChannel { channel: own_str(channel) })
 }
 
+/// Give the registered item, or clear all stacks of this custom ID with count 0.
+/// The base material alone never identifies a stack for removal.
 pub fn HotPluginContext.emit_give_custom_item(
     mut ctx: HotPluginContext,
     target: u64,
@@ -624,6 +814,9 @@ test "Mod SDK defs and HotPluginContext registration and emit helpers" {
     let ctx = HotPluginContext.new("example_mod")
     ctx.register_custom_item(item)
     ctx.register_custom_recipe(recipe)
+    ctx.set_recipe_enabled("example:blood_blade_craft", false)
+    ctx.set_recipe_enabled("example:blood_blade_craft", true)
+    ctx.remove_custom_recipe("example:blood_blade_craft")
     ctx.register_custom_block(block)
     ctx.register_custom_entity(entity)
     ctx.register_custom_biome("example:crimson_vale", "{has_precipitation:1b}")
@@ -641,7 +834,78 @@ test "Mod SDK defs and HotPluginContext registration and emit helpers" {
     ctx.emit_send_mod_json(1u64, "example", "state", "{\"ok\":true}")
     ctx.emit_push_resource_pack(1u64, "https://example.invalid/pack.zip", "0123456789abcdef0123456789abcdef01234567", true, "Required pack")
 
-    assert ctx.actions.len() == 17u64
+    assert ctx.actions.len() == 20u64
     ctx.prepare_event(HOT_EVENT_MOD_FROZEN, 1u64, 1u64)
     assert ctx.actions.is_empty()
+}
+
+test "CustomItemDef rarity, stew_effects, and always_edible defaults and deep ownership" {
+    let base = CustomItemDef.new("example:soup", "minecraft:suspicious_stew", "Soup")
+    assert base.rarity.is_empty()
+    assert base.stew_effects.is_empty()
+    assert !base.always_edible
+
+    let rarity_src = own_str("epic_custom_rarity_tier_identifier")
+    let eff_src = own_str("minecraft:regeneration_long_effect_id")
+    base.rarity = own_str(rarity_src)
+    base.stew_effects.push(CustomStewEffect.new(eff_src, 160i32))
+    base.always_edible = true
+
+    let owned = CustomItemDef.own(base)
+    rarity_src.push("_mut")
+    eff_src.push("_mut")
+    base.rarity.push("_mut")
+    base.stew_effects.clear()
+    base.always_edible = false
+
+    assert owned.rarity == "epic_custom_rarity_tier_identifier"
+    assert owned.stew_effects.len() == 1u64
+    assert owned.stew_effects[0].id == "minecraft:regeneration_long_effect_id"
+    assert owned.stew_effects[0].duration == 160i32
+    assert owned.always_edible
+    assert owned.consumable.is_none()
+}
+
+test "CustomConsumableDef defaults and deep ownership" {
+    let anim_src = own_str("drink")
+    let snd_src = own_str("minecraft:entity.witch.drink_custom")
+    let eff_src = own_str("minecraft:regeneration")
+    let c = CustomConsumableDef.new(1.61f32)
+    c.animation = own_str(anim_src)
+    c.sound = own_str(snd_src)
+    c.has_consume_particles = false
+    c.probability = 0.75f32
+    let eff = CustomConsumeEffect.new(eff_src, 200i32)
+    eff.amplifier = 1u8
+    eff.ambient = false
+    eff.show_particles = false
+    eff.show_icon = true
+    c.effects.push(move eff)
+
+    let def = CustomItemDef.new("example:head", "minecraft:golden_apple", "Head")
+    def.consumable = .Some(move c)
+    let owned = CustomItemDef.own(def)
+
+    anim_src.push("_mut")
+    snd_src.push("_mut")
+    eff_src.push("_mut")
+    def.consumable = .None
+
+    let .Some(oc) = owned.consumable else {
+        assert false
+        return
+    }
+    assert oc.consume_seconds == 1.61f32
+    assert oc.animation == "drink"
+    assert oc.sound == "minecraft:entity.witch.drink_custom"
+    assert !oc.has_consume_particles
+    assert oc.probability == 0.75f32
+    assert oc.effects.len() == 1u64
+    let oe = oc.effects[0]
+    assert oe.id == "minecraft:regeneration"
+    assert oe.duration == 200i32
+    assert oe.amplifier == 1u8
+    assert !oe.ambient
+    assert !oe.show_particles
+    assert oe.show_icon
 }

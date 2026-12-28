@@ -1,0 +1,333 @@
+/// Focused edge tests for the player-report slice:
+/// - small fireball (`fire_charge`) block ignition gating on `mob_griefing` only for mob owners
+/// - small fireball player hit igniting only when damage actually applied
+/// - TNT-cart-style blast shield blocking angle (front blocked, rear unblocked)
+/// - suspicious stew effects applying regeneration, saturation, and instant health
+namespace xb_server
+
+test "small_fireball_fire_placement_respects_mob_griefing_only_for_mob_owners" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        srv.stage7.gamerules.mob_griefing = false
+        srv.stage7.gamerules.do_mob_spawning = false
+
+        let below = xb_math.BlockPos.new(4, -60, 0)
+        let fire_pos = xb_math.BlockPos.new(4, -59, 0)
+        let _ = srv.world.set_block(below, srv.stage6.blocks.ids.dirt)
+        let _ = srv.world.set_block(fire_pos, srv.stage6.blocks.ids.air)
+
+        // Ownerless fire charge (e.g. ominous spawner / dispenser) ignores mob_griefing=false.
+        s8_place_fireball_fire(mut srv, 0u8, fire_pos, 0i32)
+        assert(srv.world.get_block(fire_pos) == srv.stage6.blocks.ids.fire)
+
+        // Reset to air and spawn a mob owner; mob-owned small fireball obeys mob_griefing=false.
+        let _ = srv.world.set_block(fire_pos, srv.stage6.blocks.ids.air)
+        let mob_eid = srv.stage8.mobs.spawn_mob(.Blaze, 0.5, -60.0, 0.5)
+        s8_place_fireball_fire(mut srv, 0u8, fire_pos, mob_eid.cast_signed())
+        assert(srv.world.get_block(fire_pos) == srv.stage6.blocks.ids.air)
+
+        // With mob_griefing=true, the mob-owned small fireball ignites the block.
+        srv.stage7.gamerules.mob_griefing = true
+        s8_place_fireball_fire(mut srv, 0u8, fire_pos, mob_eid.cast_signed())
+        assert(srv.world.get_block(fire_pos) == srv.stage6.blocks.ids.fire)
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "small_fireball_strike_player_ignites_only_when_hurt_applies" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        srv.stage7.gamerules.do_mob_spawning = false
+        let alice = join_offline_player(mut srv, hub, "Alice")
+        let _ = drain_s2c(hub, alice)
+
+        let alice_eid = match srv.sessions.get_view(alice.raw) {
+            .Some(s) => s.entity_id,
+            .None => 0i32,
+        }
+        assert(alice_eid > 0i32)
+
+        // Creative player refuses damage and must not be ignited by a small fireball;
+        // fire_ticks stays at the re-armed -20 immunity window outside heat contact.
+        let _ = handle_rcon_command(mut srv, "xgamemode Alice creative")
+        s8_fireball_strike_player(mut srv, alice_eid, 0i32, 0.0, -59.0, 2.0, true)
+        if srv.sessions.get_view(alice.raw) is .Some(s) {
+            assert(s.vitals.fire_ticks == -20)
+            assert(s.vitals.health == 20.0f32)
+        } else {
+            assert(false)
+        }
+
+        // Survival player takes the 5.0 hit and is ignited for 100 ticks (5 seconds).
+        let _ = handle_rcon_command(mut srv, "xgamemode Alice survival")
+        s8_fireball_strike_player(mut srv, alice_eid, 0i32, 0.0, -59.0, 2.0, true)
+        if srv.sessions.get_view(alice.raw) is .Some(s) {
+            assert(s.vitals.health < 20.0f32)
+            assert(s.vitals.fire_ticks == 100)
+        } else {
+            assert(false)
+        }
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "tnt_cart_blast_shield_arc_blocks_front_and_allows_rear" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        srv.stage7.gamerules.do_mob_spawning = false
+        let alice = join_offline_player(mut srv, hub, "Alice")
+        let _ = handle_rcon_command(mut srv, "xgamemode Alice survival")
+        if srv.sessions.remove(alice.raw) is .Some(s) {
+            s.x = 0.5
+            s.y = -60.0
+            s.z = 0.5
+            // Facing South (+Z) toward the blast at z = 3.5.
+            s.yaw = 0.0f32
+            s.pitch = 0.0f32
+            s.vitals.health = 20.0f32
+            s.vitals.absorption = 0.0f32
+            s.inventory.slots[xb_menu.SLOT_OFFHAND] = xb_menu.ItemStack.new_tool(xb_menu.FALLBACK_SHIELD, 336u16)
+            s.is_using_item = true
+            s.shield_blocking = true
+            s.shield_cooldown_ticks = 0u16
+            s.use_item_hand = 1
+            s.use_item_slot = xb_menu.SLOT_OFFHAND.to_u8()
+            s.use_item_elapsed = 6
+            srv.sessions.insert(alice.raw, move s)
+        }
+        let _ = drain_s2c(hub, alice)
+
+        let front_blast = Blast.normal(0u8, 0.5, -60.0, 3.5, 4.0f32)
+        front_blast.source = 999999
+        front_blast.breaks_blocks = false
+        let _ = explode(mut srv, front_blast)
+        if srv.sessions.get_view(alice.raw) is .Some(s) {
+            assert(s.vitals.health == 20.0f32)
+            assert(s.inventory.slots[xb_menu.SLOT_OFFHAND].damage > 0u16)
+        } else {
+            assert(false)
+        }
+
+        // Turn away (facing North, -Z) so the same blast hits from behind and lands.
+        if srv.sessions.remove(alice.raw) is .Some(s) {
+            s.x = 0.5
+            s.y = -60.0
+            s.z = 0.5
+            s.yaw = 180.0f32
+            s.vitals.health = 20.0f32
+            s.vitals.absorption = 0.0f32
+            s.inventory.slots[xb_menu.SLOT_OFFHAND] = xb_menu.ItemStack.new_tool(xb_menu.FALLBACK_SHIELD, 336u16)
+            s.shield_blocking = true
+            s.shield_cooldown_ticks = 0u16
+            s.use_item_elapsed = 6
+            srv.sessions.insert(alice.raw, move s)
+        }
+        let rear_blast = Blast.normal(0u8, 0.5, -60.0, 3.5, 4.0f32)
+        rear_blast.source = 999998
+        rear_blast.breaks_blocks = false
+        let _ = explode(mut srv, rear_blast)
+        if srv.sessions.get_view(alice.raw) is .Some(s) {
+            assert(s.vitals.health < 20.0f32)
+        } else {
+            assert(false)
+        }
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "suspicious_stew_effects_apply_regeneration_saturation_and_instant_health" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        srv.stage7.gamerules.do_mob_spawning = false
+        let alice = join_offline_player(mut srv, hub, "Alice")
+        let _ = handle_rcon_command(mut srv, "xgamemode Alice survival")
+
+        let stew = xb_menu.ItemStack.new(1u32, 1u8, 1u8)
+        let fx_list = xb_nbt.NbtList.new()
+        let regen = xb_nbt.NbtCompound.new()
+        regen.put_str("id", "minecraft:regeneration")
+        regen.put_int("duration", 160)
+        fx_list.push(.Compound(move regen))
+        let sat = xb_nbt.NbtCompound.new()
+        sat.put_str("id", "minecraft:saturation")
+        sat.put_int("duration", 7)
+        fx_list.push(.Compound(move sat))
+        stew.components.insert("minecraft:suspicious_stew_effects", .List(move fx_list))
+
+        if srv.sessions.remove(alice.raw) is .Some(s) {
+            s.vitals.health = 10.0f32
+            s.vitals.food.food = 10
+            s.vitals.food.saturation = 0.0f32
+            apply_stew_effects(mut srv, mut s, stew)
+            if xb_player.get_effect(s.vitals.effects, .Regeneration) is .Some(r) {
+                assert(r.amplifier == 0u8)
+                assert(r.duration_ticks == 160)
+            } else {
+                assert(false)
+            }
+            if xb_player.get_effect(s.vitals.effects, .Saturation) is .Some(st) {
+                assert(st.amplifier == 0u8)
+                assert(st.duration_ticks == 7)
+            } else {
+                assert(false)
+            }
+            srv.sessions.insert(alice.raw, move s)
+        } else {
+            assert(false)
+        }
+
+        // Advance past the 7-tick saturation window and at least one 50-tick regeneration pulse.
+        for _ in 0..60 {
+            step_tick(mut srv, .None)
+        }
+        if srv.sessions.get_view(alice.raw) is .Some(s) {
+            assert(s.vitals.health > 10.0f32)
+            assert(s.vitals.food.food > 10)
+            assert(!xb_player.has(s.vitals.effects, .Saturation))
+        } else {
+            assert(false)
+        }
+
+        // Instant health stew applies immediately on consumption.
+        let ih_stew = xb_menu.ItemStack.new(1u32, 1u8, 1u8)
+        let ih_list = xb_nbt.NbtList.new()
+        let ih = xb_nbt.NbtCompound.new()
+        ih.put_str("id", "minecraft:instant_health")
+        ih_list.push(.Compound(move ih))
+        ih_stew.components.insert("minecraft:suspicious_stew_effects", .List(move ih_list))
+        if srv.sessions.remove(alice.raw) is .Some(s) {
+            s.vitals.health = 10.0f32
+            apply_stew_effects(mut srv, mut s, ih_stew)
+            assert(s.vitals.health == 14.0f32)
+            srv.sessions.insert(alice.raw, move s)
+        } else {
+            assert(false)
+        }
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "ominous_item_spawner_fire_charge_spawns_ownerless_and_ignites_after_discard" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        srv.stage7.gamerules.mob_griefing = false
+        srv.stage7.gamerules.do_mob_spawning = false
+
+        let items_json = """
+        {"items":[{"id":0,"name":"minecraft:air","class":"AirItem","max_stack_size":64,"components":"{}"},{"id":1,"name":"minecraft:fire_charge","class":"FireChargeItem","max_stack_size":64,"components":"{}"}]}
+        """
+        let ireg_opt: Option<xb_data.ItemRegistry> = try {
+            .Some(xb_data.ItemRegistry.parse(std.bytes.of_str(items_json).view_of(), "mem:items.json")?)
+        } catch {
+            err => { let _ = err; .None },
+        }
+        let .Some(ireg) = move ireg_opt else {
+            assert(false)
+            return
+        }
+        srv.item_components = load_item_components(ireg)
+        srv.item_registry = .Some(move ireg)
+
+        // 3x3 solid pad at y=-60 so Gaussian dispense jitter stays on target.
+        let dx: i32 = -1i32
+        while dx <= 1i32 {
+            let dz: i32 = -1i32
+            while dz <= 1i32 {
+                let _ = srv.world.set_block(xb_math.BlockPos.new(4i32 + dx, -60i32, dz), srv.stage6.blocks.ids.dirt)
+                let _ = srv.world.set_block(xb_math.BlockPos.new(4i32 + dx, -59i32, dz), srv.stage6.blocks.ids.air)
+                dz += 1i32
+            }
+            dx += 1i32
+        }
+
+        let .Some(fc_stack) = new_item_stack_by_name(srv, "minecraft:fire_charge", 1u8) else {
+            assert(false)
+            return
+        }
+        let after = 60i64
+        let spawner_eid = et_spawn_ominous(mut srv, 0u8, 4.5, -56.5, 0.5, fc_stack, after)
+        assert(spawner_eid > 0i32)
+
+        // Before `spawn_item_after_ticks`, the spawner stays alive and nothing is spawned.
+        for _ in 0u64..59u64 {
+            s8_tick_extras(mut srv)
+        }
+        let seen_spawner_before = false
+        let seen_fb_before = false
+        for i in 0..srv.stage8.extras.len() {
+            let ex = srv.stage8.extras[i]
+            if ex.alive && ex.entity_id == spawner_eid && ex.kind == S8_EXTRA_OMINOUS_ITEM_SPAWNER {
+                seen_spawner_before = true
+            }
+            if ex.alive && ex.kind == S8_EXTRA_SMALL_FIREBALL {
+                seen_fb_before = true
+            }
+        }
+        assert(seen_spawner_before)
+        assert(!seen_fb_before)
+
+        // On tick 60, `et_tick_ominous` spawns an ownerless small_fireball and discards itself.
+        s8_tick_extras(mut srv)
+        let seen_spawner_after = false
+        let fb_eid = 0i32
+        for i in 0..srv.stage8.extras.len() {
+            let ex = srv.stage8.extras[i]
+            if ex.alive && ex.entity_id == spawner_eid && ex.kind == S8_EXTRA_OMINOUS_ITEM_SPAWNER {
+                seen_spawner_after = true
+            }
+            if ex.alive && ex.kind == S8_EXTRA_SMALL_FIREBALL {
+                fb_eid = ex.entity_id
+            }
+        }
+        assert(!seen_spawner_after)
+        assert(fb_eid > 0i32)
+        let fb_meta = s8_extra_meta_of(srv, fb_eid, S8_EXTRA_SMALL_FIREBALL)
+        assert(fb_meta.owner_eid == 0i32)
+        assert(fb_meta.owner_hi == 0u64 && fb_meta.owner_lo == 0u64)
+
+        // Subsequent ticks advance the ownerless fireball until impact; it discards and
+        // ignites the struck pad even though `mob_griefing` is false.
+        for _ in 0u64..20u64 {
+            if srv.stage8.extras.is_empty() {
+                break
+            }
+            s8_tick_extras(mut srv)
+        }
+        let fb_still_alive = false
+        for i in 0..srv.stage8.extras.len() {
+            if srv.stage8.extras[i].alive && srv.stage8.extras[i].kind == S8_EXTRA_SMALL_FIREBALL {
+                fb_still_alive = true
+            }
+        }
+        assert(!fb_still_alive)
+        let ignited = false
+        dx = -1i32
+        while dx <= 1i32 {
+            let dz: i32 = -1i32
+            while dz <= 1i32 {
+                if srv.world.get_block(xb_math.BlockPos.new(4i32 + dx, -59i32, dz)) == srv.stage6.blocks.ids.fire {
+                    ignited = true
+                }
+                dz += 1i32
+            }
+            dx += 1i32
+        }
+        assert(ignited)
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}

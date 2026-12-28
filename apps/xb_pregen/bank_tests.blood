@@ -1,0 +1,559 @@
+/// Tests for Rust-compatible arena bank geometry, identity, verification, and manifests.
+namespace xb_pregen
+
+priv fn test_write_synthetic_chunk(
+    region_dir: str,
+    pos: xb_math.ChunkPos,
+    status: str,
+) needs { std.sys.Fs } fails { xb_anvil.AnvilError } {
+    let root = xb_nbt.NbtCompound.new()
+    root.put_int("DataVersion", BANK_DATA_VERSION)
+    root.put_int("xPos", pos.x)
+    root.put_int("yPos", -4)
+    root.put_int("zPos", pos.z)
+    root.put_str("status", status.clone())
+    xb_anvil.write_region_chunk_nbt(region_dir, pos, "", root, DETERMINISTIC_TIMESTAMP, xb_anvil.CODEC_ZLIB)?
+}
+
+priv fn test_is_lower_hex_32(s: str) -> bool {
+    if s.len() != 32u64 {
+        return false
+    }
+    for i in 0..32u64 {
+        let b = s.byte(i)
+        let ok = (b >= 48u8 && b <= 57u8) || (b >= 97u8 && b <= 102u8)
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+priv fn test_u64_hex16(v: u64) -> str {
+    let hex = "0123456789abcdef"
+    let out = std.bytes.Bytes.with_capacity(16u64)
+    for i in 0..16u64 {
+        let shift: u64 = (15u64 - i) * 4u64
+        out.push_byte(hex.byte((v >> shift) & 0x0Fu64))
+    }
+    out.to_str() ?? ""
+}
+
+test "bank cells use row-major grid, play/gen bounds, and overlap math" {
+    let cells = build_bank_cells(25u64, DEFAULT_PREGEN_RADIUS_BLOCKS)
+    assert cells.len() == 25u64
+
+    let c0 = cells[0]
+    assert c0.index == 0u64 && c0.col == 0 && c0.row == 0
+    assert c0.center_x == 0 && c0.center_z == 0
+    assert c0.play == xb_worldgen.PregenRect.new(-6, 6, -6, 6)
+    assert c0.play.count() == 169u64
+    assert c0.generation == xb_worldgen.PregenRect.new(-13, 13, -13, 13)
+    assert c0.generation.count() == 729u64
+
+    let c1 = cells[1]
+    assert c1.index == 1u64 && c1.col == 1 && c1.row == 0
+    assert c1.center_x == 200 && c1.center_z == 0
+    assert c1.generation == xb_worldgen.PregenRect.new(-1, 25, -13, 13)
+    assert c1.generation.count() == 729u64
+    assert c0.generation.contains(0, 0) && c1.generation.contains(0, 0)
+
+    let c23 = cells[23]
+    assert c23.col == 23 && c23.row == 0
+    assert c23.center_x == 4600 && c23.center_z == 0
+
+    let c24 = cells[24]
+    assert c24.col == 0 && c24.row == 1
+    assert c24.center_x == 0 && c24.center_z == 200
+    assert c24.generation == xb_worldgen.PregenRect.new(-13, 13, -1, 25)
+    assert c0.generation.contains(0, 13) && c24.generation.contains(0, 13)
+
+    // Two adjacent default cells overlap on 15x27 = 405 chunks -> 1053 distinct.
+    let distinct: Set<i64> = Set.new()
+    for ci in 0..2u64 {
+        let g = cells[ci].generation
+        loop (cz: i32 = g.z0) {
+            if cz > g.z1 { break }
+            loop (cx: i32 = g.x0) {
+                if cx > g.x1 { break }
+                let _ = distinct.insert(xb_math.ChunkPos.new(cx, cz).pack_long())
+                continue(cx + 1)
+            }
+            continue(cz + 1)
+        }
+    }
+    assert distinct.len() == 1053u64
+}
+
+test "worldgen salt precedence and one-way fingerprint" {
+    let s1 = xb_worldgen.WorldgenConfig.parse_salt("alpha-secret")
+    let s2 = xb_worldgen.WorldgenConfig.parse_salt("beta-secret")
+    assert s1 != 0u64 && s1 != s2
+
+    let from_env = resolve_worldgen_config(xb_worldgen.WorldgenProfile.Vanilla, .None, .Some("alpha-secret"))
+    assert from_env.is_salted() && from_env.seed_salt == s1
+
+    let cleared = resolve_worldgen_config(xb_worldgen.WorldgenProfile.Vanilla, .Some("0"), .Some("alpha-secret"))
+    assert !cleared.is_salted() && cleared.seed_salt == 0u64
+    assert worldgen_salt_fingerprint(cleared) == "0"
+
+    let override_cfg = resolve_worldgen_config(xb_worldgen.WorldgenProfile.Flat, .Some("beta-secret"), .Some("alpha-secret"))
+    assert override_cfg.profile == xb_worldgen.WorldgenProfile.Flat
+    assert override_cfg.seed_salt == s2
+
+    let fp1 = worldgen_salt_fingerprint(from_env)
+    let fp2 = worldgen_salt_fingerprint(override_cfg)
+    assert test_is_lower_hex_32(fp1)
+    assert test_is_lower_hex_32(fp2)
+    assert fp1 != fp2
+    assert !fp1.contains(test_u64_hex16(s1))
+}
+
+test "dedupe_cell_slots keeps first cell and aligns structure metadata" {
+    let written: Set<i64> = Set.new()
+    let _ = written.insert(xb_math.ChunkPos.new(0, 0).pack_long())
+
+    let slots: Vec<Option<xb_world_core.ChunkColumn>> = Vec.new()
+    slots.push(.Some(xb_world_core.ChunkColumn.empty(xb_math.ChunkPos.new(0, 0), -64, 1, 0u32)))
+    slots.push(.Some(xb_world_core.ChunkColumn.empty(xb_math.ChunkPos.new(1, 0), -64, 1, 0u32)))
+
+    let metas: Vec<Option<ChunkStructuresMeta>> = Vec.new()
+    metas.push(.Some(ChunkStructuresMeta { starts_ids: ["minecraft:village"], refs_ids: [], refs_packed: [] }))
+    metas.push(.Some(ChunkStructuresMeta { starts_ids: ["minecraft:ruined_portal"], refs_ids: [], refs_packed: [] }))
+
+    let fresh = dedupe_cell_slots(mut slots, mut metas, mut written)
+    assert fresh == 1u64
+    assert slots[0].is_none()
+    assert metas[0].is_none()
+    assert slots[1].is_some()
+    assert metas[1].is_some()
+    assert written.contains(xb_math.ChunkPos.new(1, 0).pack_long())
+}
+
+test "prepare_bank_output_dir guards existing output unless overwrite is set" {
+    provide { std.sys.MemFs() } {
+        std.sys.Fs.make_dir_all("/bank_empty") catch { _ => { assert false; return } }
+        assert prepare_bank_output_dir("/bank_empty", false) is .Ok(())
+
+        std.sys.Fs.make_dir_all("/bank_full/sub") catch { _ => { assert false; return } }
+        let sentinel = std.bytes.of_str("keep")
+        std.sys.Fs.write("/bank_full/sub/file.txt", sentinel) catch { _ => { assert false; return } }
+        assert prepare_bank_output_dir("/bank_full", false) is .Err(_)
+        assert std.sys.Fs.read_text("/bank_full/sub/file.txt")? == "keep"
+        assert prepare_bank_output_dir("/bank_full", true) is .Ok(())
+        let still_there = std.sys.Fs.exists("/bank_full") catch {
+            err => {
+                dbg(err)
+                true
+            },
+        }
+        assert !still_there
+    }
+}
+
+test "bank verification, manifests, and level.dat round-trip on MemFs" {
+    provide { std.sys.MemFs() } {
+        let out_dir = "/bank_rt"
+        let region_dir = "$out_dir/dimensions/minecraft/overworld/region"
+        xb_anvil.ensure_dir_all(region_dir) catch { _ => { assert false; return } }
+
+        let radius = 8
+        let cells = build_bank_cells(2u64, radius)
+        let written: Set<i64> = Set.new()
+        let region_groups: Map<i64, Vec<xb_anvil.RegionWriteEntry>> = Map.new()
+        for ci in 0..cells.len() {
+            let g = cells[ci].generation
+            loop (cz: i32 = g.z0) {
+                if cz > g.z1 { break }
+                loop (cx: i32 = g.x0) {
+                    if cx > g.x1 { break }
+                    let pos = xb_math.ChunkPos.new(cx, cz)
+                    let pkey = pos.pack_long()
+                    if !written.contains(pkey) {
+                        let _ = written.insert(pkey)
+                        let root = xb_nbt.NbtCompound.new()
+                        root.put_int("DataVersion", BANK_DATA_VERSION)
+                        root.put_int("xPos", cx)
+                        root.put_int("yPos", -4)
+                        root.put_int("zPos", cz)
+                        root.put_str("status", BANK_FULL_STATUS.clone())
+                        let raw = std.bytes.Bytes.new()
+                        xb_nbt.encode_named("", root, mut raw) catch { _ => { assert false; return } }
+                        let entry = xb_anvil.RegionWriteEntry.new(pos, std.bytes.Bytes.into_vec(move raw), 0u32, xb_anvil.CODEC_ZLIB)
+                        let (rx, rz) = xb_anvil.region_coords(pos)
+                        let rkey = xb_math.ChunkPos.new(rx, rz).pack_long()
+                        match region_groups.remove(rkey) {
+                            .Some(list) => {
+                                list.push(move entry)
+                                region_groups.insert(rkey, move list)
+                            },
+                            .None => {
+                                let list: Vec<xb_anvil.RegionWriteEntry> = Vec.with_capacity(64)
+                                list.push(move entry)
+                                region_groups.insert(rkey, move list)
+                            },
+                        }
+                    }
+                    continue(cx + 1)
+                }
+                continue(cz + 1)
+            }
+        }
+        let rkeys = region_groups.keys_view()
+        for ri in 0..rkeys.len() {
+            let rpos = xb_math.ChunkPos.unpack_long(rkeys[ri])
+            if region_groups.get_view(rkeys[ri]) is .Some(list) {
+                let _ = xb_anvil.write_region_batch_default(region_dir, rpos.x, rpos.z, list.view_of()) catch {
+                    _ => { assert false; return }
+                }
+            }
+        }
+
+        let ver = verify_bank_cells(region_dir, cells.view_of()) catch { _ => { assert false; return } }
+        assert ver.expected_distinct_gen == written.len()
+        assert ver.full_verified_distinct == written.len()
+        assert ver.cells.len() == 2u64
+        assert ver.cells[0].play.full == ver.cells[0].play.expected
+        assert ver.cells[0].generation.full == ver.cells[0].generation.expected
+        assert ver.cells[1].play.full == ver.cells[1].play.expected
+        assert ver.cells[1].generation.full == ver.cells[1].generation.expected
+
+        let cfg = resolve_worldgen_config(xb_worldgen.WorldgenProfile.Vanilla, .Some("bank-test-salt"), .None)
+        let times: Vec<BankCellTime> = [
+            BankCellTime { index: 0u64, batches: 1i64, add_s: "0.0", wait_s: "0.2", full: cells[0].generation.count() },
+            BankCellTime { index: 1u64, batches: 1i64, add_s: "0.0", wait_s: "0.1", full: written.len() - cells[0].generation.count() },
+        ]
+        let tsum = BankTimingSummary { boot_s: "0.001", finalize_s: "0.002", copy_s: "0.0", total_s: "0.3" }
+        write_bank_outputs(
+            out_dir,
+            20260930i64,
+            "minecraft:overworld",
+            cfg,
+            radius,
+            cells.view_of(),
+            ver,
+            times.view_of(),
+            tsum,
+        ) catch {
+            _ => { assert false; return }
+        }
+
+        let bank_text = std.sys.Fs.read_text("$out_dir/arena_bank.json") catch { _ => { assert false; return } }
+        let bank_cur = std.json.Cursor.new(bank_text)
+        let parsed_ok = try {
+            let _ = bank_cur.field("protocol_version")?.as_u64()?
+            let _ = bank_cur.field("pack_version_data")?
+            let _ = bank_cur.field("grid")?.field("step_blocks")?.as_u64()?
+            let chunks = bank_cur.field("chunks")?
+            assert chunks.field("expected_distinct_gen")?.as_u64()? == written.len()
+            assert chunks.field("full_verified_distinct")?.as_u64()? == written.len()
+            let _ = bank_cur.field("datapack")?
+            let _ = bank_cur.field("cell_times")?
+            let _ = bank_cur.field("timing_s")?.field("finalize")?
+            true
+        } catch {
+            err => {
+                dbg(err)
+                false
+            },
+        }
+        assert parsed_ok
+        assert bank_text.contains("\"cells\": [\n    {")
+        assert bank_text.contains("\"verified\": {")
+        assert bank_text.contains("\"level_name\": \"arena_world\"")
+
+        let wg_text = std.sys.Fs.read_text("$out_dir/beichen_worldgen.json") catch { _ => { assert false; return } }
+        let expected_fp = worldgen_salt_fingerprint(cfg)
+        assert wg_text.contains("\"version\": 1")
+        assert wg_text.contains("\"salt_fingerprint\": \"$expected_fp\"")
+        assert wg_text.contains("\"public_seed\": 20260930")
+
+        let ref_text = std.sys.Fs.read_text("$out_dir/worldgen_ref.json") catch { _ => { assert false; return } }
+        assert ref_text.contains("\"stage\": \"full\"")
+        assert ref_text.contains("\"settings\": \"minecraft:overworld\"")
+        assert ref_text.contains("\"rects\": [")
+
+        let ld_opt = xb_anvil.read_level_dat(out_dir) catch { _ => { assert false; return } }
+        let .Some(ld) = ld_opt else { assert false; return }
+        assert ld.level_name == "arena_world"
+        assert ld.seed == 20260930i64
+        assert ld.time == 6000i64
+        assert ld.day_time == 6000i64
+        assert ld.spawn_x == 0 && ld.spawn_y == 80 && ld.spawn_z == 0
+        assert ld.data_version == BANK_DATA_VERSION
+    }
+}
+
+test "verify_bank_cells detects non-full status and corrupt NBT framing" {
+    provide { std.sys.MemFs() } {
+        let region_dir = "/bank_bad/dimensions/minecraft/overworld/region"
+        xb_anvil.ensure_dir_all(region_dir) catch { _ => { assert false; return } }
+        test_write_synthetic_chunk(region_dir, xb_math.ChunkPos.new(0, 0), "minecraft:features") catch {
+            _ => { assert false; return }
+        }
+        let rect = xb_worldgen.PregenRect.new(0, 1, 0, 0)
+        let cell = BankCell {
+            index: 0u64,
+            col: 0,
+            row: 0,
+            center_x: 0,
+            center_z: 0,
+            play: rect,
+            generation: rect,
+        }
+        let cells: Vec<BankCell> = [cell]
+        let ver = verify_bank_cells(region_dir, cells.view_of()) catch { _ => { assert false; return } }
+        assert ver.expected_distinct_gen == 2u64
+        assert ver.full_verified_distinct == 0u64
+        assert ver.cells[0].generation.present == 1u64
+        assert ver.cells[0].generation.full == 0u64
+        assert ver.cells[0].generation.expected == 2u64
+
+        let bad_bytes: Vec<u8> = [10u8, 0u8, 0u8, 99u8]
+        let bad_rejected = try {
+            let _ = read_nbt_root_status(bad_bytes.view_of())?
+            false
+        } catch {
+            xb_anvil.AnvilError.InvalidSchema(_) => true,
+            other => { dbg(other); false },
+        }
+        assert bad_rejected
+
+        // A full status must not hide a missing root terminator on region read-back.
+        let root = xb_nbt.NbtCompound.new()
+        root.put_str("status", BANK_FULL_STATUS.clone())
+        let raw = std.bytes.Bytes.new()
+        xb_nbt.encode_named("", root, mut raw)?
+        let end = raw.len() - 1u64
+        raw.truncate(end)
+        let entries: Vec<xb_anvil.RegionWriteEntry> = [
+            xb_anvil.RegionWriteEntry.new(xb_math.ChunkPos.new(1, 0), std.bytes.Bytes.into_vec(move raw), 0u32, xb_anvil.CODEC_ZLIB),
+        ]
+        let _ = xb_anvil.write_region_batch_default(region_dir, 0, 0, entries.view_of())?
+        let corrupt_rejected = try {
+            let _ = verify_bank_cells(region_dir, cells.view_of())?
+            false
+        } catch {
+            xb_anvil.AnvilError.InvalidSchema(_) => true,
+            other => { dbg(other); false },
+        }
+        assert corrupt_rejected
+    }
+}
+
+priv fn test_byte_array_all(c: xb_nbt.NbtCompound, key: str, expected: i8) -> bool {
+    let .Some(arr) = c.get_byte_array(key) else { return false }
+    if arr.len() != xb_world_core.LIGHT_LAYER_BYTES {
+        return false
+    }
+    for i in 0..arr.len() {
+        if arr[i] != expected {
+            return false
+        }
+    }
+    true
+}
+
+test "encode_chunk_fast_nbt emits PostProcessing, canonical structures, and fallback OCEAN_FLOOR" {
+    let col = xb_world_core.ChunkColumn.empty(xb_math.ChunkPos.new(2, -3), 0, 2u64, 0u32)
+    let _ = col.set_block(1u64, 2, 3u64, 1u32)
+    let tbl = build_fast_nbt_table(.None, [])
+    let sc = new_fast_encode_scratch(0u64, 0u64)
+    let empty_lt = empty_chunk_light_layers(2u64)
+
+    encode_chunk_fast_nbt(col, empty_lt, .None, .None, tbl, mut sc)
+    let decoded = xb_nbt.decode_named(sc.raw.view_of()) catch {
+        err => {
+            dbg(err)
+            assert false
+            return
+        }
+    }
+    let root = decoded.root
+    let .Some(pp) = root.get_list("PostProcessing") else { assert false; return }
+    assert pp.len() == 2u64
+    for i in 0..2u64 {
+        match pp.get_view(i) {
+            .Some(.List(inner)) => assert inner.len() == 0u64,
+            _ => assert false,
+        }
+    }
+    let .Some(st) = root.get_compound("structures") else { assert false; return }
+    let .Some(starts) = st.get_compound("starts") else { assert false; return }
+    assert starts.len() == 0u64
+    let .Some(refs) = st.get_compound("References") else { assert false; return }
+    assert refs.len() == 0u64
+    assert !st.contains("references")
+
+    let .Some(hm) = root.get_compound("Heightmaps") else { assert false; return }
+    assert hm.get_long_array("WORLD_SURFACE").is_some()
+    assert hm.get_long_array("OCEAN_FLOOR").is_some()
+    assert hm.get_long_array("MOTION_BLOCKING").is_some()
+    assert hm.get_long_array("MOTION_BLOCKING_NO_LEAVES").is_some()
+
+    let sorted_keys = sort_structure_ref_keys(["minecraft:zeta", "minecraft:alpha", "minecraft:beta"])
+    assert sorted_keys.len() == 3u64
+    assert sorted_keys[0] == "minecraft:alpha"
+    assert sorted_keys[1] == "minecraft:beta"
+    assert sorted_keys[2] == "minecraft:zeta"
+
+    let meta = ChunkStructuresMeta {
+        starts_ids: ["minecraft:demo_start"],
+        refs_ids: ["minecraft:alpha", "minecraft:empty", "minecraft:zeta"],
+        refs_packed: [[11i64], [], [22i64]],
+    }
+    encode_chunk_fast_nbt(col, empty_lt, .Some(meta), .None, tbl, mut sc)
+    let decoded2 = xb_nbt.decode_named(sc.raw.view_of()) catch {
+        err => {
+            dbg(err)
+            assert false
+            return
+        }
+    }
+    let .Some(st2) = decoded2.root.get_compound("structures") else { assert false; return }
+    let .Some(starts2) = st2.get_compound("starts") else { assert false; return }
+    assert starts2.len() == 0u64
+    let .Some(refs2) = st2.get_compound("References") else { assert false; return }
+    assert refs2.len() == 2u64
+    assert refs2.get_long_array("minecraft:alpha").is_some()
+    assert refs2.get_long_array("minecraft:zeta").is_some()
+    assert !refs2.contains("minecraft:empty")
+    assert !st2.contains("references")
+}
+
+test "RawLightLayer writes Filled, DataZero, and Data while skipping Absent and Empty" {
+    let col = xb_world_core.ChunkColumn.empty(xb_math.ChunkPos.new(0, 0), 0, 2u64, 0u32)
+    let tbl = build_fast_nbt_table(.None, [])
+    let sc = new_fast_encode_scratch(0u64, 0u64)
+
+    let sky: Vec<RawLightLayer> = [
+        RawLightLayer { kind: LIGHT_KIND_FILLED, fill: 15u8, bytes: Vec.new() },
+        RawLightLayer { kind: LIGHT_KIND_FILLED, fill: 15u8, bytes: Vec.new() },
+        RawLightLayer { kind: LIGHT_KIND_DATA, fill: 0u8, bytes: xb_world_core.new_light_layer(0x77u8) },
+        RawLightLayer { kind: LIGHT_KIND_ABSENT, fill: 0u8, bytes: Vec.new() },
+    ]
+    let block: Vec<RawLightLayer> = [
+        RawLightLayer { kind: LIGHT_KIND_ABSENT, fill: 0u8, bytes: Vec.new() },
+        RawLightLayer { kind: LIGHT_KIND_DATA_ZERO, fill: 0u8, bytes: Vec.new() },
+        RawLightLayer { kind: LIGHT_KIND_EMPTY, fill: 0u8, bytes: Vec.new() },
+        RawLightLayer { kind: LIGHT_KIND_DATA, fill: 0u8, bytes: xb_world_core.new_light_layer(0x33u8) },
+    ]
+    let layers = ChunkLightLayers { sky, block }
+
+    encode_chunk_fast_nbt(col, layers, .None, .None, tbl, mut sc)
+    let decoded = xb_nbt.decode_named(sc.raw.view_of()) catch {
+        err => {
+            dbg(err)
+            assert false
+            return
+        }
+    }
+    let .Some(secs) = decoded.root.get_list("sections") else { assert false; return }
+    assert secs.len() == 4u64
+
+    let .Some(s_m1) = secs.get_compound(0u64) else { assert false; return }
+    let .Some(y_m1) = s_m1.get_byte("Y") else { assert false; return }
+    assert y_m1.to_i32() == -1
+    assert test_byte_array_all(s_m1, "SkyLight", -1i8)
+    assert !s_m1.contains("BlockLight")
+
+    let .Some(s_0) = secs.get_compound(1u64) else { assert false; return }
+    let .Some(y_0) = s_0.get_byte("Y") else { assert false; return }
+    assert y_0.to_i32() == 0
+    assert test_byte_array_all(s_0, "SkyLight", -1i8)
+    assert test_byte_array_all(s_0, "BlockLight", 0i8)
+
+    let .Some(s_1) = secs.get_compound(2u64) else { assert false; return }
+    let .Some(y_1) = s_1.get_byte("Y") else { assert false; return }
+    assert y_1.to_i32() == 1
+    assert test_byte_array_all(s_1, "SkyLight", 0x77i8)
+    assert !s_1.contains("BlockLight")
+
+    let .Some(s_2) = secs.get_compound(3u64) else { assert false; return }
+    let .Some(y_2) = s_2.get_byte("Y") else { assert false; return }
+    assert y_2.to_i32() == 2
+    assert !s_2.contains("SkyLight")
+    assert test_byte_array_all(s_2, "BlockLight", 0x33i8)
+    assert !raw_light_is_writable(RawLightLayer { kind: LIGHT_KIND_FILLED, fill: 0u8, bytes: Vec.new() })
+}
+
+test "encode_chunk_fast_nbt packs multi-biome section without overflowing biome words" {
+    let col = xb_world_core.ChunkColumn.empty(xb_math.ChunkPos.new(0, 0), 0, 1u64, 0u32)
+    let _ = col.sections[0].set_biome(0u64, 0u64, 0u64, 0u32)
+    let _ = col.sections[0].set_biome(1u64, 0u64, 0u64, 1u32)
+    let tbl = build_fast_nbt_table(.None, ["minecraft:plains", "minecraft:desert"])
+    let sc = new_fast_encode_scratch(0u64, 2u64)
+    let empty_lt = empty_chunk_light_layers(1u64)
+
+    encode_chunk_fast_nbt(col, empty_lt, .None, .None, tbl, mut sc)
+    let decoded = xb_nbt.decode_named(sc.raw.view_of()) catch {
+        err => {
+            dbg(err)
+            assert false
+            return
+        }
+    }
+    let .Some(secs) = decoded.root.get_list("sections") else { assert false; return }
+    assert secs.len() == 1u64
+    let .Some(s0) = secs.get_compound(0u64) else { assert false; return }
+    let .Some(biomes) = s0.get_compound("biomes") else { assert false; return }
+    let .Some(pal) = biomes.get_list("palette") else { assert false; return }
+    assert pal.len() == 2u64
+    let .Some(p0) = pal.get_str(0u64) else { assert false; return }
+    let .Some(p1) = pal.get_str(1u64) else { assert false; return }
+    assert p0 == "minecraft:plains" && p1 == "minecraft:desert"
+    let .Some(data) = biomes.get_long_array("data") else { assert false; return }
+    // MC 26.4 stores 4,096 per-block biome entries; 2 biomes (1 bit/entry) pack into 64 longs.
+    assert data.len() == 64u64
+    for i in 0..data.len() {
+        let want: i64 = if i == 0u64 || i == 4u64 || i == 8u64 || i == 12u64 {
+            0x00F000F000F000F0i64
+        } else {
+            0i64
+        }
+        assert data[i] == want
+    }
+}
+
+test "relight_world_region propagates block and sky light across chunk border and edge sections" {
+    let opacity = xb_light.LightOpacityTable.default_flat()
+    opacity.set_state_props(1u32, 0u8, 15u8, false)
+    opacity.set_state_props(2u32, 15u8, 0u8, true)
+
+    let c0 = xb_world_core.ChunkColumn.empty(xb_math.ChunkPos.new(0, 0), 0, 2u64, 0u32)
+    let c1 = xb_world_core.ChunkColumn.empty(xb_math.ChunkPos.new(1, 0), 0, 2u64, 0u32)
+    // Solid overhang near the east edge of chunk (0, 0); chunk (1, 0) stays open to sky.
+    for lx in 12u64..16u64 {
+        for lz in 6u64..11u64 {
+            let _ = c0.set_block(lx, 10, lz, 1u32)
+        }
+    }
+    // Block-light emitter on the east border of chunk (0, 0) plus bottom/top blocks for edge rows.
+    let _ = c0.set_block(15u64, 2, 8u64, 2u32)
+    let _ = c0.set_block(0u64, 0, 0u64, 1u32)
+    let _ = c0.set_block(1u64, 31, 1u64, 1u32)
+
+    let world = xb_world_core.WorldMap.new()
+    world.insert_chunk(move c0)
+    world.insert_chunk(move c1)
+    let positions: Vec<xb_math.ChunkPos> = [
+        xb_math.ChunkPos.new(0, 0),
+        xb_math.ChunkPos.new(1, 0),
+    ]
+    let lit = relight_world_region(
+        world,
+        positions.view_of(),
+        positions.view_of(),
+        0,
+        2u64,
+        true,
+        move opacity,
+    )
+    assert lit.len() == 2u64
+    assert lit[0].sky.len() == 4u64
+    assert lit[0].block.len() == 4u64
+    assert lit[1].block.len() == 4u64
+    assert raw_light_read_nibble(lit[1].block[1], 0u64, 2u64, 8u64) == 14u8
+    assert raw_light_read_nibble(lit[0].sky[1], 15u64, 9u64, 8u64) >= 14u8
+    assert raw_light_is_writable(lit[0].sky[3])
+}

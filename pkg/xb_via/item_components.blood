@@ -1,0 +1,2696 @@
+/// Shared data-component, directional dynamic-registry, profile, and
+/// `Slot`/`ItemStackTemplate` stream translators for Java protocols 763..779.
+namespace xb_via
+
+const MAX_ITEM_DEPTH: u64 = 52u64
+const MAX_UNTRUSTED_COMPONENT_BYTES: i32 = 262144i32
+const MAX_UNTRUSTED_PATCH_BYTES: u64 = 524288u64
+
+const LOCAL_REG_SOUND_EVENT: u32 = 3u32
+const LOCAL_REG_MAP_DECORATION_TYPE: u32 = 17u32
+
+fn ic_check_depth(depth: u64) -> Option<u64> {
+    if depth >= MAX_ITEM_DEPTH {
+        return .None
+    }
+    .Some(depth + 1u64)
+}
+
+fn ic_non_neg_f32(v: f32) -> bool {
+    std.f32.is_finite(v) && (std.f32.to_bits(v) & 0x8000_0000u32) == 0u32
+}
+
+fn ic_pos_f32(v: f32) -> bool {
+    std.f32.is_finite(v) && v > 0.0f32
+}
+
+fn ic_unit_f32(v: f32) -> bool {
+    ic_non_neg_f32(v) && v <= 1.0f32
+}
+
+fn ic_short_name(name: str) -> str {
+    std.text.strip_prefix(name, "minecraft:") catch { std.NotFound { .. } => name.clone() }
+}
+
+fn ic_char_count(s: str) -> u64 {
+    let n: u64 = 0u64
+    for _ in s.chars() {
+        n += 1u64
+    }
+    n
+}
+
+fn ic_is_non_network_synced_component(short: str) -> bool {
+    short == "recipes"
+        || short == "map_decorations"
+        || short == "container_loot"
+        || short == "lock"
+        || short == "debug_stick_state"
+        || short == "intangible_projectile"
+}
+
+fn ic_validate_untrusted_item_id(maps: Mappings, ver: u32, item_id: i32) -> Option<()> {
+    let len = maps.registry_len(REG_ITEM, ver)
+    if item_id <= 0i32 || item_id.to_u64() >= len {
+        return .None
+    }
+    .Some(())
+}
+
+/// Strict directional lookup over `ConfigState.dynamic_maps`.
+/// - `reverse == false` (S2C): `backend_id -> client_id`.
+/// - `reverse == true` (C2S): smallest `backend_id` whose mapped client ID equals `id`.
+/// Returns `.Some(id)` when `reg_name` is untracked, and `.None` when `id` is
+/// negative, out of bounds, or mapped to `-1`.
+pub fn dyn_map_id_strict(state: ConfigState, reverse: bool, reg_name: str, id: i32) -> Option<i32> {
+    if id < 0i32 {
+        return .None
+    }
+    for i in 0..state.dynamic_maps.len() {
+        if state.dynamic_maps[i].0 == reg_name {
+            let m = state.dynamic_maps[i].1
+            if !reverse {
+                if id.to_u64() >= m.len() {
+                    return .None
+                }
+                let mapped = m[id.to_u64()]
+                return if mapped < 0i32 { .None } else { .Some(mapped) }
+            }
+            for bid in 0..m.len() {
+                if m[bid] == id {
+                    return .Some(bid.to_i32())
+                }
+            }
+            return .None
+        }
+    }
+    .Some(id)
+}
+
+/// Non-strict directional lookup matching Rust `DynamicMapView::map_dynamic`.
+pub fn dyn_map_id(state: ConfigState, reverse: bool, reg_name: str, id: i32) -> i32 {
+    dyn_map_id_strict(state, reverse, reg_name, id) ?? 0i32
+}
+
+fn ic_canonical_key(key: str) -> str {
+    if key.contains(":") { key.clone() } else { "minecraft:$key" }
+}
+
+fn ic_resolve_synced_key_id(maps: Mappings, ver: u32, reg_name: str, key: str) -> Option<i32> {
+    let full = ic_canonical_key(key)
+    let idx = maps.synced_entry_index(ver, reg_name, full)?
+    .Some(idx.to_i32())
+}
+
+fn ic_resolve_enchantment_name(maps: Mappings, ver: u32, eid: i32) -> Option<str> {
+    if eid < 0i32 {
+        return .None
+    }
+    if ver <= P_1_20_5 {
+        maps.registry_name(REG_ENCHANTMENT, ver, eid)
+    } else {
+        maps.synced_entry_name(ver, "minecraft:enchantment", eid.to_u64())
+    }
+}
+
+fn ic_resolve_enchantment_id(maps: Mappings, ver: u32, name: str) -> Option<i32> {
+    if ver <= P_1_20_5 {
+        maps.registry_id_by_name(REG_ENCHANTMENT, ver, name)
+    } else {
+        ic_resolve_synced_key_id(maps, ver, "minecraft:enchantment", name)
+    }
+}
+
+fn ic_translate_sound_holder(
+    maps: Mappings,
+    mut r: Reader,
+    mut out: std.bytes.Bytes,
+    src: u32,
+    dst: u32,
+) -> Option<()> {
+    let raw = r.read_varint()?
+    if raw == 0i32 {
+        push_varint(mut out, 0)
+        copy_str(mut r, mut out, 32767u64)?
+        let has_range = r.read_bool()?
+        push_bool(mut out, has_range)
+        if has_range {
+            copy_bytes(mut r, mut out, 4u64)?
+        }
+        return .Some(())
+    }
+    if raw < 0i32 {
+        return .None
+    }
+    let id = raw - 1i32
+    if maps.map_registry(LOCAL_REG_SOUND_EVENT, src, dst, id) is .Some(mapped) {
+        if mapped >= 0i32 && mapped < 2147483647i32 {
+            push_varint(mut out, mapped + 1i32)
+            return .Some(())
+        }
+    }
+    push_varint(mut out, 0)
+    push_str(mut out, "minecraft:intentionally_empty")
+    push_bool(mut out, false)
+    .Some(())
+}
+
+fn ic_translate_id_set(
+    maps: Mappings,
+    mut r: Reader,
+    mut out: std.bytes.Bytes,
+    src: u32,
+    dst: u32,
+    has_kind: bool,
+    kind: u32,
+) -> Option<()> {
+    let tag_or_len = r.read_varint()?
+    if tag_or_len == 0i32 {
+        push_varint(mut out, 0)
+        copy_str(mut r, mut out, 32767u64)?
+        return .Some(())
+    }
+    if tag_or_len < 0i32 {
+        return .None
+    }
+    let count = tag_or_len - 1i32
+    if count > 65536i32 {
+        return .None
+    }
+    let mapped: Vec<i32> = Vec.with_capacity(count.to_u64())
+    for _ in 0..count.to_u64() {
+        let id = r.read_varint()?
+        if has_kind {
+            if maps.map_registry(kind, src, dst, id) is .Some(m) {
+                mapped.push(m)
+            }
+        } else {
+            mapped.push(id)
+        }
+    }
+    push_varint(mut out, mapped.len().to_i32() + 1i32)
+    for i in 0..mapped.len() {
+        push_varint(mut out, mapped[i])
+    }
+    .Some(())
+}
+
+fn ic_translate_dynamic_id_set(
+    mut r: Reader,
+    mut out: std.bytes.Bytes,
+    reg_name: str,
+    state: ConfigState,
+    reverse: bool,
+) -> Option<()> {
+    let tag_or_len = r.read_varint()?
+    if tag_or_len == 0i32 {
+        push_varint(mut out, 0)
+        copy_str(mut r, mut out, 32767u64)?
+        return .Some(())
+    }
+    if tag_or_len < 0i32 {
+        return .None
+    }
+    let count = tag_or_len - 1i32
+    if count > 65536i32 {
+        return .None
+    }
+    push_varint(mut out, tag_or_len)
+    for _ in 0..count.to_u64() {
+        let id = r.read_varint()?
+        push_varint(mut out, dyn_map_id(state, reverse, reg_name, id))
+    }
+    .Some(())
+}
+
+fn ic_strip_hash_prefix(s: str) -> str {
+    std.text.strip_prefix(s, "#") catch { std.NotFound { .. } => s.clone() }
+}
+
+fn ic_translate_tag_or_holder_set(
+    mut r: Reader,
+    mut out: std.bytes.Bytes,
+    src: u32,
+    dst: u32,
+    reg_name: str,
+    fallback_tag: str,
+    state: ConfigState,
+    reverse: bool,
+) -> Option<()> {
+    let src_hs = src >= P_26_1
+    let dst_hs = dst >= P_26_1
+    if src_hs && dst_hs {
+        return ic_translate_dynamic_id_set(mut r, mut out, reg_name, state, reverse)
+    }
+    if !src_hs && !dst_hs {
+        return copy_str(mut r, mut out, 32767u64)
+    }
+    if !src_hs && dst_hs {
+        let raw = r.read_str(32767u64)?
+        push_varint(mut out, 0)
+        push_str(mut out, ic_strip_hash_prefix(raw))
+        return .Some(())
+    }
+    let tag_or_len = r.read_varint()?
+    if tag_or_len == 0i32 {
+        let raw = r.read_str(32767u64)?
+        push_str(mut out, ic_strip_hash_prefix(raw))
+        return .Some(())
+    }
+    if tag_or_len < 0i32 {
+        return .None
+    }
+    let count = tag_or_len - 1i32
+    if count > 65536i32 {
+        return .None
+    }
+    for _ in 0..count.to_u64() {
+        let _ = r.read_varint()?
+    }
+    push_str(mut out, fallback_tag)
+    .Some(())
+}
+
+fn ic_read_damage_resistant_is_fire(mut r: Reader, src: u32) -> Option<bool> {
+    if src >= P_26_1 {
+        let tag_or_len = r.read_varint()?
+        if tag_or_len == 0i32 {
+            let tag = r.read_str(32767u64)?
+            return .Some(tag == "minecraft:is_fire" || tag == "#minecraft:is_fire")
+        }
+        if tag_or_len < 0i32 {
+            return .None
+        }
+        let count = tag_or_len - 1i32
+        if count > 65536i32 {
+            return .None
+        }
+        for _ in 0..count.to_u64() {
+            let _ = r.read_varint()?
+        }
+        .Some(false)
+    } else {
+        let tag = r.read_str(32767u64)?
+        .Some(tag == "minecraft:is_fire" || tag == "#minecraft:is_fire")
+    }
+}
+
+fn ic_read_profile_props(mut r: Reader) -> Option<Vec<(str, str, str, bool)>> {
+    let n = r.read_count(64u64)?
+    let out: Vec<(str, str, str, bool)> = Vec.with_capacity(n.to_u64())
+    for _ in 0..n.to_u64() {
+        let k = r.read_str(32767u64)?
+        let v = r.read_str(32767u64)?
+        let has_sig = r.read_bool()?
+        if has_sig {
+            let s = r.read_str(32767u64)?
+            out.push((k, v, s, true))
+        } else {
+            out.push((k, v, "", false))
+        }
+    }
+    .Some(out)
+}
+
+fn ic_write_profile_props(mut out: std.bytes.Bytes, props: Vec<(str, str, str, bool)>) {
+    push_varint(mut out, props.len().to_i32())
+    for i in 0..props.len() {
+        push_str(mut out, props[i].0)
+        push_str(mut out, props[i].1)
+        push_bool(mut out, props[i].3)
+        if props[i].3 {
+            push_str(mut out, props[i].2)
+        }
+    }
+}
+
+/// Shared `ResolvableProfile` (`1.21.9+`) <-> legacy `GameProfile` (`<= 1.21.8`)
+/// translator used by both entity metadata and `minecraft:profile`.
+fn ic_translate_resolvable_profile(
+    mut r: Reader,
+    mut out: std.bytes.Bytes,
+    src: u32,
+    dst: u32,
+) -> Option<()> {
+    let src_new = src >= P_1_21_9
+    let dst_new = dst >= P_1_21_9
+    if src_new {
+        let kind = r.read_varint()?
+        let has_name = false
+        let name = ""
+        let has_uuid = false
+        let uuid: Vec<u8> = []
+        if kind == 1i32 {
+            uuid = r.read_uuid_bytes()?
+            has_uuid = true
+            name = r.read_str(32767u64)?
+            has_name = true
+        } else {
+            if r.read_bool()? {
+                name = r.read_str(32767u64)?
+                has_name = true
+            }
+            if r.read_bool()? {
+                uuid = r.read_uuid_bytes()?
+                has_uuid = true
+            }
+        }
+        let props = ic_read_profile_props(mut r)?
+        let has_body = r.read_bool()?
+        let body = if has_body { r.read_str(32767u64)? } else { "" }
+        let has_cape = r.read_bool()?
+        let cape = if has_cape { r.read_str(32767u64)? } else { "" }
+        let has_elytra = r.read_bool()?
+        let elytra = if has_elytra { r.read_str(32767u64)? } else { "" }
+        let has_model = r.read_bool()?
+        let model = if has_model { r.read_varint()? } else { 0i32 }
+        if dst_new {
+            push_varint(mut out, kind)
+            if kind == 1i32 {
+                out.push_bytes(uuid.view_of())
+                push_str(mut out, name)
+            } else {
+                push_bool(mut out, has_name)
+                if has_name { push_str(mut out, name) }
+                push_bool(mut out, has_uuid)
+                if has_uuid { out.push_bytes(uuid.view_of()) }
+            }
+            ic_write_profile_props(mut out, props)
+            push_bool(mut out, has_body)
+            if has_body { push_str(mut out, body) }
+            push_bool(mut out, has_cape)
+            if has_cape { push_str(mut out, cape) }
+            push_bool(mut out, has_elytra)
+            if has_elytra { push_str(mut out, elytra) }
+            push_bool(mut out, has_model)
+            if has_model { push_varint(mut out, model) }
+        } else {
+            let safe = has_name && !name.is_empty() && ic_char_count(name) <= 16u64
+            push_bool(mut out, safe)
+            if safe { push_str(mut out, name) }
+            push_bool(mut out, has_uuid)
+            if has_uuid { out.push_bytes(uuid.view_of()) }
+            ic_write_profile_props(mut out, props)
+        }
+        return .Some(())
+    }
+    let has_name = r.read_bool()?
+    let name = if has_name { r.read_str(32767u64)? } else { "" }
+    let has_uuid = r.read_bool()?
+    let uuid: Vec<u8> = if has_uuid { r.read_uuid_bytes()? } else { [] }
+    let props = ic_read_profile_props(mut r)?
+    if dst_new {
+        if has_name && has_uuid && !name.is_empty() && ic_char_count(name) <= 16u64 {
+            push_varint(mut out, 1)
+            out.push_bytes(uuid.view_of())
+            push_str(mut out, name)
+        } else {
+            push_varint(mut out, 0)
+            push_bool(mut out, has_name)
+            if has_name { push_str(mut out, name) }
+            push_bool(mut out, has_uuid)
+            if has_uuid { out.push_bytes(uuid.view_of()) }
+        }
+        ic_write_profile_props(mut out, props)
+        push_bool(mut out, false)
+        push_bool(mut out, false)
+        push_bool(mut out, false)
+        push_bool(mut out, false)
+    } else {
+        push_bool(mut out, has_name)
+        if has_name { push_str(mut out, name) }
+        push_bool(mut out, has_uuid)
+        if has_uuid { out.push_bytes(uuid.view_of()) }
+        ic_write_profile_props(mut out, props)
+    }
+    .Some(())
+}
+
+fn ic_map_holder_id(h: i32, reg_name: str, state: ConfigState, reverse: bool) -> Option<i32> {
+    if h < 0i32 {
+        return .None
+    }
+    if h == 0i32 {
+        return .Some(0i32)
+    }
+    let mapped = dyn_map_id(state, reverse, reg_name, h - 1i32)
+    if mapped < 0i32 || mapped >= 2147483647i32 {
+        return .None
+    }
+    .Some(mapped + 1i32)
+}
+
+fn ic_translate_jukebox_holder(
+    maps: Mappings,
+    mut r: Reader,
+    mut out: std.bytes.Bytes,
+    src: u32,
+    dst: u32,
+    state: ConfigState,
+    reverse: bool,
+) -> Option<()> {
+    let h = r.read_varint()?
+    let mapped_h = ic_map_holder_id(h, "minecraft:jukebox_song", state, reverse)?
+    push_varint(mut out, mapped_h)
+    if h == 0i32 {
+        ic_translate_sound_holder(maps, mut r, mut out, src, dst)?
+        copy_text_nbt(mut r, mut out, src, dst)?
+        copy_bytes(mut r, mut out, 4u64)?
+        push_varint(mut out, r.read_varint()?)
+    }
+    .Some(())
+}
+
+fn ic_last_slash_segment(s: str) -> str {
+    let pos: u64 = 0u64
+    let found = false
+    for i in 0..s.len() {
+        if s.byte(i) == 47u8 {
+            pos = i
+            found = true
+        }
+    }
+    if !found {
+        return s.clone()
+    }
+    let next = pos + 1u64
+    if next >= s.len() {
+        return ""
+    }
+    s[next..]
+}
+
+fn ic_translate_trim_material_holder(
+    maps: Mappings,
+    mut r: Reader,
+    mut out: std.bytes.Bytes,
+    src: u32,
+    dst: u32,
+    state: ConfigState,
+    reverse: bool,
+) -> Option<()> {
+    let h = r.read_varint()?
+    let mapped_h = ic_map_holder_id(h, "minecraft:trim_material", state, reverse)?
+    push_varint(mut out, mapped_h)
+    if h == 0i32 {
+        let src_263 = src >= P_26_3
+        let dst_263 = dst >= P_26_3
+        let raw_id = r.read_str(32767u64)?
+        if src_263 && !dst_263 {
+            push_str(mut out, ic_last_slash_segment(raw_id))
+        } else if !src_263 && dst_263 && !raw_id.contains(":") {
+            push_str(mut out, "minecraft:trims/color_palettes/$raw_id")
+        } else {
+            push_str(mut out, raw_id)
+        }
+        let ing = if src <= P_1_21_4 {
+            let src_ing = r.read_varint()?
+            maps.map_registry(REG_ITEM, src, dst, src_ing) ?? 1i32
+        } else {
+            1i32
+        }
+        if dst <= P_1_21_4 {
+            push_varint(mut out, ing)
+        }
+        let model_idx = if src <= P_1_21_2 { r.read_f32()? } else { 0.0f32 }
+        if dst <= P_1_21_2 {
+            push_f32(mut out, model_idx)
+        }
+        let overrides: Vec<(str, str)> = []
+        if !src_263 {
+            let n = r.read_count(256u64)?
+            for _ in 0..n.to_u64() {
+                let k = r.read_str(32767u64)?
+                let v = r.read_str(32767u64)?
+                overrides.push((k, v))
+            }
+        }
+        if !dst_263 {
+            push_varint(mut out, overrides.len().to_i32())
+            for i in 0..overrides.len() {
+                push_str(mut out, overrides[i].0)
+                push_str(mut out, overrides[i].1)
+            }
+        }
+        copy_text_nbt(mut r, mut out, src, dst)?
+    }
+    .Some(())
+}
+
+fn ic_translate_trim_pattern_holder(
+    maps: Mappings,
+    mut r: Reader,
+    mut out: std.bytes.Bytes,
+    src: u32,
+    dst: u32,
+    state: ConfigState,
+    reverse: bool,
+) -> Option<()> {
+    let h = r.read_varint()?
+    let mapped_h = ic_map_holder_id(h, "minecraft:trim_pattern", state, reverse)?
+    push_varint(mut out, mapped_h)
+    if h == 0i32 {
+        copy_str(mut r, mut out, 32767u64)?
+        let tpl = if src <= P_1_21_4 {
+            let src_tpl = r.read_varint()?
+            maps.map_registry(REG_ITEM, src, dst, src_tpl) ?? 1i32
+        } else {
+            1i32
+        }
+        if dst <= P_1_21_4 {
+            push_varint(mut out, tpl)
+        }
+        copy_text_nbt(mut r, mut out, src, dst)?
+        push_bool(mut out, r.read_bool()?)
+    }
+    .Some(())
+}
+
+fn ic_translate_instrument_holder(
+    maps: Mappings,
+    mut r: Reader,
+    mut out: std.bytes.Bytes,
+    src: u32,
+    dst: u32,
+    state: ConfigState,
+    reverse: bool,
+) -> Option<()> {
+    let h = r.read_varint()?
+    let mapped_h = ic_map_holder_id(h, "minecraft:instrument", state, reverse)?
+    push_varint(mut out, mapped_h)
+    if h == 0i32 {
+        ic_translate_sound_holder(maps, mut r, mut out, src, dst)?
+        let use_dur = if src <= P_1_21 {
+            r.read_varint()?.to_f32() / 20.0f32
+        } else {
+            r.read_f32()?
+        }
+        let range = r.read_f32()?
+        let desc = std.bytes.Bytes.with_capacity(32u64)
+        if src >= P_1_21_2 {
+            copy_text_nbt(mut r, mut desc, src, dst)?
+        }
+        if dst <= P_1_21 {
+            push_varint(mut out, std.f32.round(use_dur * 20.0f32).to_i32())
+            push_f32(mut out, range)
+        } else {
+            push_f32(mut out, use_dur)
+            push_f32(mut out, range)
+            if desc.len() == 0u64 {
+                nbt_write(mut out, NbtVal.Str(""), true)
+            } else {
+                out.push_bytes(desc.view_of())
+            }
+        }
+    }
+    .Some(())
+}
+
+fn ic_copy_resolvable_scalar(mut r: Reader, mut out: std.bytes.Bytes) -> Option<()> {
+    let is_const = r.read_bool()?
+    push_bool(mut out, is_const)
+    if is_const {
+        copy_bytes(mut r, mut out, 4u64)?
+    } else {
+        copy_str(mut r, mut out, 32767u64)?
+    }
+    .Some(())
+}
+
+fn ic_copy_firework_explosion(mut r: Reader, mut out: std.bytes.Bytes) -> Option<()> {
+    push_varint(mut out, r.read_varint()?)
+    let nc = r.read_count(65536u64)?
+    push_varint(mut out, nc)
+    copy_bytes(mut r, mut out, nc.to_u64() * 4u64)?
+    let nf = r.read_count(65536u64)?
+    push_varint(mut out, nf)
+    copy_bytes(mut r, mut out, nf.to_u64() * 4u64)?
+    copy_bytes(mut r, mut out, 2u64)?
+    .Some(())
+}
+
+fn ic_copy_potion_detail(mut r: Reader, mut out: std.bytes.Bytes, depth: u64) -> Option<()> {
+    let next = ic_check_depth(depth)?
+    push_varint(mut out, r.read_varint()?)
+    push_varint(mut out, r.read_varint()?)
+    copy_bytes(mut r, mut out, 3u64)?
+    let has_hidden = r.read_bool()?
+    push_bool(mut out, has_hidden)
+    if has_hidden {
+        ic_copy_potion_detail(mut r, mut out, next)?
+    }
+    .Some(())
+}
+
+fn ic_translate_potion_effect(
+    maps: Mappings,
+    mut r: Reader,
+    mut out: std.bytes.Bytes,
+    src: u32,
+    dst: u32,
+    depth: u64,
+) -> Option<bool> {
+    let next = ic_check_depth(depth)?
+    let eid = r.read_varint()?
+    if maps.map_registry(REG_MOB_EFFECT, src, dst, eid) is .Some(mapped) {
+        push_varint(mut out, mapped)
+        ic_copy_potion_detail(mut r, mut out, next)?
+        .Some(true)
+    } else {
+        let sink = std.bytes.Bytes.with_capacity(16u64)
+        ic_copy_potion_detail(mut r, mut sink, next)?
+        .Some(false)
+    }
+}
+
+fn ic_translate_consume_effect(
+    maps: Mappings,
+    mut r: Reader,
+    mut out: std.bytes.Bytes,
+    src: u32,
+    dst: u32,
+    untrusted: bool,
+    depth: u64,
+) -> Option<()> {
+    let next = ic_check_depth(depth)?
+    let ty = r.read_varint()?
+    push_varint(mut out, ty)
+    if ty == 0i32 {
+        let n = r.read_count(1024u64)?
+        let effs = std.bytes.Bytes.with_capacity(32u64)
+        let kept: i32 = 0i32
+        for _ in 0..n.to_u64() {
+            let tmp = std.bytes.Bytes.with_capacity(24u64)
+            if ic_translate_potion_effect(maps, mut r, mut tmp, src, dst, next)? {
+                effs.push_bytes(tmp.view_of())
+                kept += 1i32
+            }
+        }
+        push_varint(mut out, kept)
+        out.push_bytes(effs.view_of())
+        let prob = r.read_f32()?
+        if untrusted && !ic_unit_f32(prob) {
+            return .None
+        }
+        push_f32(mut out, prob)
+    } else if ty == 1i32 {
+        ic_translate_id_set(maps, mut r, mut out, src, dst, true, REG_MOB_EFFECT)?
+    } else if ty == 2i32 {
+        // clear_all_effects: no payload
+    } else if ty == 3i32 {
+        let diameter = r.read_f32()?
+        if untrusted && !ic_pos_f32(diameter) {
+            return .None
+        }
+        let dir_particles = if src >= P_26_3 { r.read_bool()? } else { true }
+        push_f32(mut out, diameter)
+        if dst >= P_26_3 {
+            push_bool(mut out, dir_particles)
+        }
+    } else if ty == 4i32 {
+        ic_translate_sound_holder(maps, mut r, mut out, src, dst)?
+    }
+    .Some(())
+}
+
+fn ic_map_deco_known_in(ver: u32, canon: str) -> bool {
+    let s = ic_short_name(canon)
+    let is_base_27 = s == "player" || s == "frame" || s == "red_marker" || s == "blue_marker"
+        || s == "target_x" || s == "target_point" || s == "player_off_map"
+        || s == "player_off_limits" || s == "mansion" || s == "monument"
+        || s == "banner_white" || s == "banner_orange" || s == "banner_magenta"
+        || s == "banner_light_blue" || s == "banner_yellow" || s == "banner_lime"
+        || s == "banner_pink" || s == "banner_gray" || s == "banner_light_gray"
+        || s == "banner_cyan" || s == "banner_purple" || s == "banner_blue"
+        || s == "banner_brown" || s == "banner_green" || s == "banner_red"
+        || s == "banner_black" || s == "red_x"
+    if is_base_27 {
+        return true
+    }
+    let is_village = s == "village_desert" || s == "village_plains" || s == "village_savanna"
+        || s == "village_snowy" || s == "village_taiga" || s == "jungle_temple"
+        || s == "swamp_hut"
+    if is_village {
+        return true
+    }
+    if s == "trial_chambers" {
+        return ver >= P_1_21
+    }
+    if s == "abandoned_camp" || s == "ancient_city" || s == "desert_pyramid"
+        || s == "mineshaft" || s == "ocean_ruin_warm" {
+        return ver >= P_26_3
+    }
+    false
+}
+
+fn ic_translate_map_decorations_component(
+    maps: Mappings,
+    mut r: Reader,
+    mut out: std.bytes.Bytes,
+    src: u32,
+    dst: u32,
+) -> Option<()> {
+    if dst >= src {
+        return copy_nbt_ver(mut r, mut out, src, dst)
+    }
+    let tag = nbt_read(mut r, true)?
+    if nbt_comp_entries(tag.clone()) is .Some(root) {
+        let new_root: Vec<(str, NbtVal)> = Vec.with_capacity(root.len())
+        for i in 0..root.len() {
+            let key = root[i].0
+            let val = root[i].1
+            if nbt_comp_entries(val.clone()) is .Some(entry) {
+                let new_entry: Vec<(str, NbtVal)> = Vec.with_capacity(entry.len())
+                for j in 0..entry.len() {
+                    let ek = entry[j].0
+                    let ev = entry[j].1
+                    if ek == "type" {
+                        if nbt_as_str(ev.clone()) is .Some(ty) {
+                            let canon = ic_canonical_key(ty)
+                            let known = maps.registry_id_by_name(LOCAL_REG_MAP_DECORATION_TYPE, dst, canon) is .Some(_)
+                                || ic_map_deco_known_in(dst, canon)
+                            if known {
+                                new_entry.push((ek.clone(), NbtVal.Str(ty)))
+                            } else {
+                                new_entry.push((ek.clone(), NbtVal.Str("minecraft:target_x")))
+                            }
+                        } else {
+                            new_entry.push((ek.clone(), ev.clone()))
+                        }
+                    } else {
+                        new_entry.push((ek.clone(), ev.clone()))
+                    }
+                }
+                new_root.push((key.clone(), NbtVal.Comp(new_entry)))
+            } else {
+                new_root.push((key.clone(), val.clone()))
+            }
+        }
+        nbt_write(mut out, NbtVal.Comp(new_root), true)
+    } else {
+        nbt_write(mut out, tag, true)
+    }
+    .Some(())
+}
+
+fn ic_remap_item_predicate_id(maps: Mappings, raw: str, src: u32, dst: u32) -> str {
+    if raw.starts_with("#") || src == dst {
+        return raw.clone()
+    }
+    let full = ic_canonical_key(raw)
+    if maps.registry_id_by_name(REG_ITEM, src, full) is .Some(sid) {
+        if maps.map_registry(REG_ITEM, src, dst, sid) is .Some(did) {
+            if maps.registry_name(REG_ITEM, dst, did) is .Some(dname) {
+                return dname
+            }
+        }
+    }
+    raw.clone()
+}
+
+fn ic_rewrite_text_nbt_val(val: NbtVal, src: u32, dst: u32) -> NbtVal {
+    let tmp = std.bytes.Bytes.with_capacity(64u64)
+    nbt_write(mut tmp, val, true)
+    let tr = Reader.new(tmp.view_of())
+    let out = std.bytes.Bytes.with_capacity(64u64)
+    if copy_text_nbt(mut tr, mut out, src, dst) is .Some(()) {
+        let rr = Reader.new(out.view_of())
+        if nbt_read(mut rr, true) is .Some(v) {
+            return v
+        }
+    }
+    val.clone()
+}
+
+fn ic_json_quote_str(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 4u64)
+    let opts = std.json.PutStrOptions { escape_del: false, escape_non_ascii: false }
+    std.json.push_str_with(mut out, s, opts)
+    out.into_str_lossy()
+}
+
+fn ic_extract_lock_key_name(val: NbtVal, src: u32) -> str {
+    if nbt_as_str(val.clone()) is .Some(s) {
+        if src <= P_1_21_4 {
+            let parsed = json_text_to_nbt(s, src)
+            if nbt_as_str(parsed.clone()) is .Some(ps) {
+                return ps
+            }
+            if nbt_comp_lookup(parsed, "text") is .Some(tv) {
+                if nbt_as_str(tv) is .Some(ts) {
+                    return ts
+                }
+            }
+        }
+        return s
+    }
+    if nbt_comp_lookup(val, "text") is .Some(tv) {
+        if nbt_as_str(tv) is .Some(ts) {
+            return ts
+        }
+    }
+    ""
+}
+
+fn ic_translate_lock_component(
+    maps: Mappings,
+    mut r: Reader,
+    mut out: std.bytes.Bytes,
+    src: u32,
+    dst: u32,
+) -> Option<()> {
+    if src == dst {
+        return copy_nbt_ver(mut r, mut out, src, dst)
+    }
+    let src_pred = src >= P_1_21_2
+    let dst_pred = dst >= P_1_21_2
+    let tag = nbt_read(mut r, true)?
+    if src_pred && dst_pred {
+        if nbt_comp_entries(tag.clone()) is .Some(root) {
+            let new_root: Vec<(str, NbtVal)> = Vec.with_capacity(root.len())
+            for i in 0..root.len() {
+                let k = root[i].0
+                let v = root[i].1
+                if k == "items" {
+                    if nbt_as_str(v.clone()) is .Some(s) {
+                        new_root.push((k.clone(), NbtVal.Str(ic_remap_item_predicate_id(maps, s, src, dst))))
+                    } else if nbt_list_items(v.clone()) is .Some(xs) {
+                        let nx: Vec<NbtVal> = Vec.with_capacity(xs.len())
+                        for j in 0..xs.len() {
+                            if nbt_as_str(xs[j].clone()) is .Some(es) {
+                                nx.push(NbtVal.Str(ic_remap_item_predicate_id(maps, es, src, dst)))
+                            } else {
+                                nx.push(xs[j].clone())
+                            }
+                        }
+                        new_root.push((k.clone(), NbtVal.List(nx)))
+                    } else {
+                        new_root.push((k.clone(), v.clone()))
+                    }
+                } else if k == "components" {
+                    if nbt_comp_entries(v.clone()) is .Some(comps) {
+                        let nc: Vec<(str, NbtVal)> = Vec.with_capacity(comps.len())
+                        let did_rewrite = false
+                        for j in 0..comps.len() {
+                            let ck = comps[j].0
+                            let cv = comps[j].1
+                            if !did_rewrite && (ck == "minecraft:custom_name" || ck == "custom_name") {
+                                did_rewrite = true
+                                nc.push((ck.clone(), ic_rewrite_text_nbt_val(cv, src, dst)))
+                            } else {
+                                nc.push((ck.clone(), cv.clone()))
+                            }
+                        }
+                        new_root.push((k.clone(), NbtVal.Comp(nc)))
+                    } else {
+                        new_root.push((k.clone(), v.clone()))
+                    }
+                } else {
+                    new_root.push((k.clone(), v.clone()))
+                }
+            }
+            nbt_write(mut out, NbtVal.Comp(new_root), true)
+        } else {
+            nbt_write(mut out, tag, true)
+        }
+        return .Some(())
+    }
+    if !src_pred && !dst_pred {
+        nbt_write(mut out, tag, true)
+        return .Some(())
+    }
+    if !src_pred && dst_pred {
+        let pred: Vec<(str, NbtVal)> = []
+        if nbt_as_str(tag) is .Some(key) {
+            if !key.is_empty() {
+                let comps: Vec<(str, NbtVal)> = []
+                let name_val = if dst >= P_1_21_5 { key } else { ic_json_quote_str(key) }
+                comps.push(("minecraft:custom_name", NbtVal.Str(name_val)))
+                pred.push(("components", NbtVal.Comp(comps)))
+            }
+        }
+        nbt_write(mut out, NbtVal.Comp(pred), true)
+        return .Some(())
+    }
+    let extracted = ""
+    if nbt_comp_lookup(tag, "components") is .Some(comp_tag) {
+        let cname_opt = nbt_comp_lookup(comp_tag.clone(), "minecraft:custom_name")
+        let target_opt = if cname_opt is .Some(_) {
+            cname_opt
+        } else {
+            nbt_comp_lookup(comp_tag, "custom_name")
+        }
+        if target_opt is .Some(cv) {
+            extracted = ic_extract_lock_key_name(cv, src)
+        }
+    }
+    nbt_write(mut out, NbtVal.Str(extracted), true)
+    .Some(())
+}
+
+fn ic_translate_typed_entity_data(
+    maps: Mappings,
+    mut r: Reader,
+    mut out: std.bytes.Bytes,
+    src: u32,
+    dst: u32,
+    kind: u32,
+    fallback_name: str,
+) -> Option<()> {
+    let src_typed = src >= P_1_21_9
+    let dst_typed = dst >= P_1_21_9
+    if src_typed && dst_typed {
+        let id = r.read_varint()?
+        let fb = maps.registry_id_by_name(kind, dst, fallback_name) ?? 0i32
+        let mapped = maps.map_registry(kind, src, dst, id) ?? fb
+        push_varint(mut out, mapped)
+        return copy_nbt_ver(mut r, mut out, src, dst)
+    }
+    if !src_typed && !dst_typed {
+        return copy_nbt_ver(mut r, mut out, src, dst)
+    }
+    if src_typed && !dst_typed {
+        let id = r.read_varint()?
+        let dst_name = if maps.map_registry(kind, src, dst, id) is .Some(did) {
+            maps.registry_name(kind, dst, did) ?? fallback_name.clone()
+        } else {
+            fallback_name.clone()
+        }
+        let tag = nbt_read(mut r, true)?
+        if nbt_comp_entries(tag.clone()) is .Some(entries) {
+            let has_id = false
+            for i in 0..entries.len() {
+                if entries[i].0 == "id" {
+                    has_id = true
+                }
+            }
+            if !has_id {
+                entries.push(("id", NbtVal.Str(dst_name)))
+            }
+            nbt_write(mut out, NbtVal.Comp(entries), true)
+        } else {
+            nbt_write(mut out, tag, true)
+        }
+        return .Some(())
+    }
+    let tag = nbt_read(mut r, true)?
+    let raw_id = ""
+    let has_raw_id = false
+    let cleaned = if nbt_comp_entries(tag.clone()) is .Some(entries) {
+        let keep: Vec<(str, NbtVal)> = Vec.with_capacity(entries.len())
+        for i in 0..entries.len() {
+            if entries[i].0 == "id" {
+                if nbt_as_str(entries[i].1.clone()) is .Some(s) {
+                    raw_id = s
+                    has_raw_id = true
+                }
+            } else {
+                keep.push((entries[i].0.clone(), entries[i].1.clone()))
+            }
+        }
+        NbtVal.Comp(keep)
+    } else {
+        tag
+    }
+    let fb = maps.registry_id_by_name(kind, dst, fallback_name) ?? 0i32
+    let dst_id = fb
+    if has_raw_id {
+        let full = ic_canonical_key(raw_id)
+        if maps.registry_id_by_name(kind, src, full) is .Some(sid) {
+            if maps.map_registry(kind, src, dst, sid) is .Some(did) {
+                dst_id = did
+            } else if maps.registry_id_by_name(kind, dst, full) is .Some(did2) {
+                dst_id = did2
+            }
+        } else if maps.registry_id_by_name(kind, dst, full) is .Some(did3) {
+            dst_id = did3
+        }
+    }
+    push_varint(mut out, dst_id)
+    nbt_write(mut out, cleaned, true)
+    .Some(())
+}
+
+fn ic_is_rl_ns_byte(b: u8) -> bool {
+    (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8) || b == 95u8 || b == 45u8 || b == 46u8
+}
+
+fn ic_is_rl_path_byte(b: u8) -> bool {
+    ic_is_rl_ns_byte(b) || b == 47u8
+}
+
+fn ic_is_valid_rl(s: str) -> bool {
+    let colon: u64 = 0u64
+    let found = false
+    for i in 0..s.len() {
+        if s.byte(i) == 58u8 {
+            if !found {
+                colon = i
+                found = true
+            } else {
+                return false
+            }
+        }
+    }
+    if !found || colon == 0u64 || colon + 1u64 >= s.len() {
+        return false
+    }
+    for i in 0..colon {
+        if !ic_is_rl_ns_byte(s.byte(i)) { return false }
+    }
+    for i in (colon + 1u64)..s.len() {
+        if !ic_is_rl_path_byte(s.byte(i)) { return false }
+    }
+    true
+}
+
+fn ic_hex_nibble(b: u8) -> Option<u8> {
+    if b >= 48u8 && b <= 57u8 {
+        .Some(b - 48u8)
+    } else if b >= 97u8 && b <= 102u8 {
+        .Some(b - 97u8 + 10u8)
+    } else if b >= 65u8 && b <= 70u8 {
+        .Some(b - 65u8 + 10u8)
+    } else {
+        .None
+    }
+}
+
+fn ic_parse_mod_uuid_hex(mid: str) -> Option<Vec<u8>> {
+    let tail = std.text.strip_prefix(mid, "beichen:mod_") catch {
+        std.NotFound { .. } => { return .None },
+    }
+    let hex = ""
+    for i in 0..tail.len() {
+        let b = tail.byte(i)
+        if b != 45u8 {
+            if hex.len() >= 32u64 { return .None }
+            hex.push(tail[i..(i + 1u64)])
+        }
+    }
+    if hex.len() != 32u64 {
+        return .None
+    }
+    let out: Vec<u8> = Vec.with_capacity(16u64)
+    for i in 0..16u64 {
+        let hi = ic_hex_nibble(hex.byte(i * 2u64))?
+        let lo = ic_hex_nibble(hex.byte(i * 2u64 + 1u64))?
+        out.push((hi << 4u8) | lo)
+    }
+    .Some(out)
+}
+
+fn ic_sanitize_mod_id(mid: str) -> str {
+    let s = ""
+    for i in 0..mid.len() {
+        let b = mid.byte(i)
+        let lb = if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+        if ic_is_rl_path_byte(lb) {
+            let one: Vec<u8> = [lb]
+            s.push(std.text.from_utf8_slice(one.view_of()) ?? "_")
+        } else {
+            s.push("_")
+        }
+    }
+    if s.is_empty() {
+        "beichen:mod_attr"
+    } else {
+        "minecraft:$s"
+    }
+}
+
+fn ic_translate_block_predicate(
+    maps: Mappings,
+    mut r: Reader,
+    mut out: std.bytes.Bytes,
+    src: u32,
+    dst: u32,
+    untrusted: bool,
+    depth: u64,
+    state: ConfigState,
+    reverse: bool,
+) -> Option<()> {
+    let next = ic_check_depth(depth)?
+    let hb = r.read_bool()?
+    push_bool(mut out, hb)
+    if hb {
+        ic_translate_id_set(maps, mut r, mut out, src, dst, true, REG_BLOCK)?
+    }
+    let hp = r.read_bool()?
+    push_bool(mut out, hp)
+    if hp {
+        let n = r.read_count(256u64)?
+        push_varint(mut out, n)
+        for _ in 0..n.to_u64() {
+            copy_str(mut r, mut out, 32767u64)?
+            let exact = r.read_bool()?
+            push_bool(mut out, exact)
+            if exact {
+                copy_str(mut r, mut out, 32767u64)?
+            } else {
+                let has_min = false
+                let min_v = ""
+                let has_max = false
+                let max_v = ""
+                if src >= P_26_3 {
+                    has_min = r.read_bool()?
+                    if has_min { min_v = r.read_str(32767u64)? }
+                    has_max = r.read_bool()?
+                    if has_max { max_v = r.read_str(32767u64)? }
+                } else {
+                    min_v = r.read_str(32767u64)?
+                    has_min = true
+                    max_v = r.read_str(32767u64)?
+                    has_max = true
+                }
+                if dst >= P_26_3 {
+                    push_bool(mut out, has_min)
+                    if has_min { push_str(mut out, min_v) }
+                    push_bool(mut out, has_max)
+                    if has_max { push_str(mut out, max_v) }
+                } else {
+                    push_str(mut out, if has_min { min_v } else { "" })
+                    push_str(mut out, if has_max { max_v } else { "" })
+                }
+            }
+        }
+    }
+    let has_nbt = r.read_bool()?
+    push_bool(mut out, has_nbt)
+    if has_nbt {
+        copy_nbt_ver(mut r, mut out, src, dst)?
+    }
+    if src >= P_1_21_5 {
+        let dm = std.bytes.Bytes.with_capacity(32u64)
+        ic_translate_exact_component_matcher(
+            maps, mut r, mut dm, src, dst, untrusted, next, state, reverse,
+        )?
+        let np = r.read_count(512u64)?
+        let partials: Vec<i32> = Vec.with_capacity(np.to_u64())
+        for _ in 0..np.to_u64() {
+            partials.push(r.read_varint()?)
+        }
+        if dst >= P_1_21_5 {
+            out.push_bytes(dm.view_of())
+            push_varint(mut out, partials.len().to_i32())
+            for i in 0..partials.len() {
+                push_varint(mut out, partials[i])
+            }
+        }
+    } else if dst >= P_1_21_5 {
+        push_varint(mut out, 0)
+        push_varint(mut out, 0)
+    }
+    .Some(())
+}
+
+fn ic_variant_reg_for(short: str) -> Option<str> {
+    if short == "wolf/variant" { .Some("minecraft:wolf_variant") }
+    else if short == "wolf/sound_variant" { .Some("minecraft:wolf_sound_variant") }
+    else if short == "pig/variant" { .Some("minecraft:pig_variant") }
+    else if short == "pig/sound_variant" { .Some("minecraft:pig_sound_variant") }
+    else if short == "cow/variant" { .Some("minecraft:cow_variant") }
+    else if short == "cow/sound_variant" { .Some("minecraft:cow_sound_variant") }
+    else if short == "frog/variant" { .Some("minecraft:frog_variant") }
+    else if short == "cat/variant" { .Some("minecraft:cat_variant") }
+    else if short == "cat/sound_variant" { .Some("minecraft:cat_sound_variant") }
+    else if short == "chicken/sound_variant" { .Some("minecraft:chicken_sound_variant") }
+    else if short == "provides_pottery_pattern" { .Some("minecraft:decorated_pot_pattern") }
+    else if short == "block_transformer" { .Some("minecraft:block_transformer") }
+    else { .None }
+}
+
+fn ic_is_plain_varint_component(short: str) -> bool {
+    short == "max_stack_size" || short == "max_damage" || short == "damage"
+        || short == "rarity" || short == "repair_cost" || short == "enchantable"
+        || short == "map_id" || short == "map_post_processing"
+        || short == "ominous_bottle_amplifier" || short == "additional_trade_cost"
+        || short == "villager_food" || short == "base_color" || short == "dye"
+        || short == "villager/variant" || short == "wolf/collar"
+        || short == "fox/variant" || short == "salmon/size"
+        || short == "parrot/variant" || short == "tropical_fish/pattern"
+        || short == "tropical_fish/base_color" || short == "tropical_fish/pattern_color"
+        || short == "mooshroom/variant" || short == "rabbit/variant"
+        || short == "horse/variant" || short == "llama/variant"
+        || short == "axolotl/variant" || short == "cat/collar"
+        || short == "sheep/color" || short == "shulker/color"
+        || short == "cushion/color"
+}
+
+/// Translate one data-component value directly from `r` into `out` (callers pass a
+/// scratch buffer when discarding unmapped or skipped components). Returns
+/// `.Some(hide_tooltip_1214)`.
+fn ic_translate_single_component(
+    maps: Mappings,
+    short: str,
+    mut r: Reader,
+    mut out: std.bytes.Bytes,
+    src: u32,
+    dst: u32,
+    untrusted: bool,
+    depth: u64,
+    state: ConfigState,
+    reverse: bool,
+) -> Option<bool> {
+    let next = ic_check_depth(depth)?
+    if untrusted && ic_is_non_network_synced_component(short) {
+        return .None
+    }
+    let hide_1214 = false
+
+    if short == "creative_slot_lock" || short == "glider" || short == "hide_tooltip"
+        || short == "hide_additional_tooltip" || short == "waxed" || short == "fire_resistant" {
+        // unit components: zero wire bytes
+    } else if short == "unbreakable" {
+        let show = if src <= P_1_21_4 { r.read_bool()? } else { true }
+        if dst <= P_1_21_4 {
+            push_bool(mut out, show)
+        }
+    } else if short == "custom_name" || short == "item_name" {
+        copy_text_nbt(mut r, mut out, src, dst)?
+    } else if short == "custom_data" || short == "intangible_projectile"
+        || short == "debug_stick_state" || short == "bucket_entity_data"
+        || short == "recipes" || short == "container_loot" || short == "dispense_behavior" {
+        copy_nbt_ver(mut r, mut out, src, dst)?
+    } else if short == "map_decorations" {
+        ic_translate_map_decorations_component(maps, mut r, mut out, src, dst)?
+    } else if short == "lock" {
+        ic_translate_lock_component(maps, mut r, mut out, src, dst)?
+    } else if short == "entity_data" {
+        ic_translate_typed_entity_data(maps, mut r, mut out, src, dst, REG_ENTITY_TYPE, "minecraft:pig")?
+    } else if short == "block_entity_data" {
+        ic_translate_typed_entity_data(maps, mut r, mut out, src, dst, REG_BLOCK_ENTITY, "minecraft:chest")?
+    } else if ic_is_plain_varint_component(short) {
+        let v = r.read_varint()?
+        if untrusted {
+            if short == "max_stack_size" && (v < 1i32 || v > 99i32) { return .None }
+            if (short == "max_damage" || short == "villager_food") && v < 1i32 { return .None }
+            if (short == "damage" || short == "repair_cost") && v < 0i32 { return .None }
+            if short == "ominous_bottle_amplifier" && (v < 0i32 || v > 4i32) { return .None }
+        }
+        push_varint(mut out, v)
+    } else if ic_variant_reg_for(short) is .Some(reg_name) {
+        let v = r.read_varint()?
+        push_varint(mut out, dyn_map_id(state, reverse, reg_name, v))
+    } else if short == "chicken/variant" || short == "zombie_nautilus/variant" {
+        let reg_name = if short == "chicken/variant" {
+            "minecraft:chicken_variant"
+        } else {
+            "minecraft:zombie_nautilus_variant"
+        }
+        let src_either = src < P_26_1
+        let dst_either = dst < P_26_1
+        if src_either {
+            let has_holder = r.read_bool()?
+            if has_holder {
+                let id = r.read_varint()?
+                let mapped = dyn_map_id(state, reverse, reg_name, id)
+                if dst_either { push_bool(mut out, true) }
+                push_varint(mut out, mapped)
+            } else {
+                let key = r.read_str(32767u64)?
+                if dst_either {
+                    push_bool(mut out, false)
+                    push_str(mut out, key)
+                } else {
+                    push_varint(mut out, ic_resolve_synced_key_id(maps, dst, reg_name, key) ?? 0i32)
+                }
+            }
+        } else {
+            let id = r.read_varint()?
+            let mapped = dyn_map_id(state, reverse, reg_name, id)
+            if dst_either { push_bool(mut out, true) }
+            push_varint(mut out, mapped)
+        }
+    } else if short == "enchantment_glint_override" {
+        push_bool(mut out, r.read_bool()?)
+    } else if short == "potion_duration_scale" || short == "minimum_attack_charge" {
+        let f = r.read_f32()?
+        if untrusted {
+            if short == "minimum_attack_charge" && !ic_unit_f32(f) { return .None }
+            if short == "potion_duration_scale" && !ic_non_neg_f32(f) { return .None }
+        }
+        push_f32(mut out, f)
+    } else if short == "map_color" {
+        copy_bytes(mut r, mut out, 4u64)?
+    } else if short == "dyed_color" {
+        copy_bytes(mut r, mut out, 4u64)?
+        let show = if src <= P_1_21_4 { r.read_bool()? } else { true }
+        if dst <= P_1_21_4 { push_bool(mut out, show) }
+    } else if short == "item_model" || short == "tooltip_style" || short == "note_block_sound" {
+        copy_str(mut r, mut out, 32767u64)?
+    } else if short == "damage_resistant" {
+        ic_translate_tag_or_holder_set(
+            mut r, mut out, src, dst, "minecraft:damage_type", "minecraft:is_fire", state, reverse,
+        )?
+    } else if short == "provides_banner_patterns" {
+        ic_translate_tag_or_holder_set(
+            mut r, mut out, src, dst, "minecraft:banner_pattern", "minecraft:no_item_required", state, reverse,
+        )?
+    } else if short == "lore" {
+        let n = r.read_count(256u64)?
+        push_varint(mut out, n)
+        for _ in 0..n.to_u64() {
+            copy_text_nbt(mut r, mut out, src, dst)?
+        }
+    } else if short == "enchantments" || short == "stored_enchantments" {
+        let n = r.read_count(256u64)?
+        let entries: Vec<(i32, i32)> = Vec.with_capacity(n.to_u64())
+        let cross = (src <= P_1_20_5) != (dst <= P_1_20_5)
+        for _ in 0..n.to_u64() {
+            let eid = r.read_varint()?
+            let lvl = r.read_varint()?
+            let mapped_opt: Option<i32> = if cross {
+                if ic_resolve_enchantment_name(maps, src, eid) is .Some(nm) {
+                    ic_resolve_enchantment_id(maps, dst, nm)
+                } else {
+                    .None
+                }
+            } else if src <= P_1_20_5 {
+                maps.map_registry(REG_ENCHANTMENT, src, dst, eid)
+            } else {
+                dyn_map_id_strict(state, reverse, "minecraft:enchantment", eid)
+            }
+            if mapped_opt is .Some(meid) {
+                entries.push((meid, lvl))
+            }
+        }
+        let show = if src <= P_1_21_4 { r.read_bool()? } else { true }
+        push_varint(mut out, entries.len().to_i32())
+        for i in 0..entries.len() {
+            push_varint(mut out, entries[i].0)
+            push_varint(mut out, entries[i].1)
+        }
+        if dst <= P_1_21_4 { push_bool(mut out, show) }
+    } else if short == "can_place_on" || short == "can_break" {
+        let n = r.read_count(256u64)?
+        push_varint(mut out, n)
+        for _ in 0..n.to_u64() {
+            ic_translate_block_predicate(maps, mut r, mut out, src, dst, untrusted, next, state, reverse)?
+        }
+        let show = if src <= P_1_21_4 { r.read_bool()? } else { true }
+        if dst <= P_1_21_4 { push_bool(mut out, show) }
+    } else if short == "attribute_modifiers" {
+        let n = r.read_count(4096u64)?
+        let ids: Vec<i32> = Vec.with_capacity(n.to_u64())
+        let has_uuids: Vec<bool> = Vec.with_capacity(n.to_u64())
+        let uuids: Vec<Vec<u8>> = Vec.with_capacity(n.to_u64())
+        let mids: Vec<str> = Vec.with_capacity(n.to_u64())
+        let amts: Vec<f64> = Vec.with_capacity(n.to_u64())
+        let ops: Vec<i32> = Vec.with_capacity(n.to_u64())
+        let slots: Vec<i32> = Vec.with_capacity(n.to_u64())
+        let dts: Vec<i32> = Vec.with_capacity(n.to_u64())
+        let dnbts: Vec<Vec<u8>> = Vec.with_capacity(n.to_u64())
+        for _ in 0..n.to_u64() {
+            let attr_id = r.read_varint()?
+            let has_u = false
+            let u: Vec<u8> = []
+            let mod_id = ""
+            if src == P_1_20_5 {
+                u = r.read_uuid_bytes()?
+                has_u = true
+                mod_id = r.read_str(32767u64)?
+            } else {
+                mod_id = r.read_str(32767u64)?
+            }
+            let amount = r.read_f64()?
+            let op = r.read_varint()?
+            let slot = r.read_varint()?
+            let dt = 0i32
+            let dnbt_b = std.bytes.Bytes.with_capacity(0u64)
+            if src >= P_1_21_6 {
+                dt = r.read_varint()?
+                if dt == 2i32 {
+                    copy_text_nbt(mut r, mut dnbt_b, src, dst)?
+                }
+            }
+            if maps.map_registry(REG_ATTRIBUTE, src, dst, attr_id) is .Some(mapped_attr) {
+                let mapped_slot = if dst <= P_1_21_4 && slot >= 10i32 { 0i32 } else { slot }
+                ids.push(mapped_attr)
+                has_uuids.push(has_u)
+                uuids.push(u)
+                mids.push(mod_id)
+                amts.push(amount)
+                ops.push(op)
+                slots.push(mapped_slot)
+                dts.push(dt)
+                dnbts.push(finish(move dnbt_b))
+            }
+        }
+        let show = if src <= P_1_21_4 { r.read_bool()? } else { true }
+        push_varint(mut out, ids.len().to_i32())
+        for i in 0..ids.len() {
+            push_varint(mut out, ids[i])
+            if dst == P_1_20_5 {
+                if has_uuids[i] && uuids[i].len() == 16u64 {
+                    out.push_bytes(uuids[i].view_of())
+                } else if ic_parse_mod_uuid_hex(mids[i]) is .Some(pu) {
+                    out.push_bytes(pu.view_of())
+                } else {
+                    push_uuid_nil(mut out)
+                }
+                push_str(mut out, mids[i])
+            } else {
+                let out_id = if ic_is_valid_rl(mids[i]) {
+                    mids[i].clone()
+                } else if has_uuids[i] && uuids[i].len() == 16u64 {
+                    "beichen:mod_${uuid_simple_str(uuids[i])}"
+                } else {
+                    ic_sanitize_mod_id(mids[i])
+                }
+                push_str(mut out, out_id)
+            }
+            push_f64(mut out, amts[i])
+            push_varint(mut out, ops[i])
+            push_varint(mut out, slots[i])
+            if dst >= P_1_21_6 {
+                push_varint(mut out, dts[i])
+                if dts[i] == 2i32 {
+                    out.push_bytes(dnbts[i].view_of())
+                }
+            }
+        }
+        if dst <= P_1_21_4 { push_bool(mut out, show) }
+    } else if short == "custom_model_data" {
+        let src_int = src <= P_1_21_2
+        let dst_int = dst <= P_1_21_2
+        if src_int && dst_int {
+            push_varint(mut out, r.read_varint()?)
+        } else if src_int && !dst_int {
+            let v = r.read_varint()?
+            push_varint(mut out, 1)
+            push_f32(mut out, v.to_f32())
+            push_varint(mut out, 0)
+            push_varint(mut out, 0)
+            push_varint(mut out, 0)
+        } else if !src_int && dst_int {
+            let nf = r.read_count(65536u64)?
+            let first = 0i32
+            for i in 0..nf.to_u64() {
+                let f = r.read_f32()?
+                if i == 0u64 { first = f.to_i32() }
+            }
+            let nb = r.read_count(65536u64)?
+            let _ = r.read_bytes(nb.to_u64())?
+            let ns = r.read_count(65536u64)?
+            for _ in 0..ns.to_u64() { let _ = r.read_str(32767u64)? }
+            let nc = r.read_count(65536u64)?
+            let _ = r.read_bytes(nc.to_u64() * 4u64)?
+            push_varint(mut out, first)
+        } else {
+            let nf = r.read_count(65536u64)?
+            push_varint(mut out, nf)
+            copy_bytes(mut r, mut out, nf.to_u64() * 4u64)?
+            let nb = r.read_count(65536u64)?
+            push_varint(mut out, nb)
+            copy_bytes(mut r, mut out, nb.to_u64())?
+            let ns = r.read_count(65536u64)?
+            push_varint(mut out, ns)
+            for _ in 0..ns.to_u64() { copy_str(mut r, mut out, 32767u64)? }
+            let nc = r.read_count(65536u64)?
+            push_varint(mut out, nc)
+            copy_bytes(mut r, mut out, nc.to_u64() * 4u64)?
+        }
+    } else if short == "tooltip_display" {
+        let split_lines = if src >= P_26_4 { r.read_bool()? } else { true }
+        let hide = r.read_bool()?
+        let n = r.read_count(512u64)?
+        let hidden: Vec<i32> = Vec.with_capacity(n.to_u64())
+        for _ in 0..n.to_u64() {
+            let cid = r.read_varint()?
+            if maps.map_registry(REG_DATA_COMPONENT, src, dst, cid) is .Some(mcid) {
+                hidden.push(mcid)
+            }
+        }
+        if dst >= P_1_21_5 {
+            if dst >= P_26_4 { push_bool(mut out, split_lines) }
+            push_bool(mut out, hide)
+            push_varint(mut out, hidden.len().to_i32())
+            for i in 0..hidden.len() { push_varint(mut out, hidden[i]) }
+        }
+        hide_1214 = hide
+    } else if short == "food" {
+        let nutrition = r.read_varint()?
+        if untrusted && nutrition < 0i32 { return .None }
+        push_varint(mut out, nutrition)
+        copy_bytes(mut r, mut out, 5u64)?
+        let eat_seconds = if src <= P_1_21 { r.read_f32()? } else { 1.6f32 }
+        let converts = std.bytes.Bytes.with_capacity(0u64)
+        if src == P_1_21 && r.read_bool()? {
+            translate_slot_stream_with_cfg(maps, mut r, mut converts, src, dst, untrusted, next, state, reverse)?
+        }
+        let effs = std.bytes.Bytes.with_capacity(0u64)
+        let n_effs: i32 = 0i32
+        if src <= P_1_21 {
+            let ne = r.read_count(256u64)?
+            for _ in 0..ne.to_u64() {
+                let tmp = std.bytes.Bytes.with_capacity(24u64)
+                let kept = ic_translate_potion_effect(maps, mut r, mut tmp, src, dst, next)?
+                let prob = r.read_bytes(4u64)?
+                if kept {
+                    effs.push_bytes(tmp.view_of())
+                    effs.push_bytes(prob)
+                    n_effs += 1i32
+                }
+            }
+        }
+        if dst <= P_1_21 {
+            push_f32(mut out, eat_seconds)
+            if dst == P_1_21 {
+                if converts.len() == 0u64 {
+                    push_bool(mut out, false)
+                } else {
+                    push_bool(mut out, true)
+                    out.push_bytes(converts.view_of())
+                }
+            }
+            push_varint(mut out, n_effs)
+            out.push_bytes(effs.view_of())
+        }
+    } else if short == "consumable" {
+        let seconds = r.read_f32()?
+        if untrusted && !ic_non_neg_f32(seconds) { return .None }
+        push_f32(mut out, seconds)
+        let anim = r.read_varint()?
+        let mapped_anim = if (dst <= P_1_21_4 && anim >= 10i32) || (dst < P_1_21_11 && anim >= 11i32) {
+            0i32
+        } else {
+            anim
+        }
+        push_varint(mut out, mapped_anim)
+        ic_translate_sound_holder(maps, mut r, mut out, src, dst)?
+        push_bool(mut out, r.read_bool()?)
+        let n = r.read_count(256u64)?
+        push_varint(mut out, n)
+        for _ in 0..n.to_u64() {
+            ic_translate_consume_effect(maps, mut r, mut out, src, dst, untrusted, next)?
+        }
+    } else if short == "use_remainder" {
+        translate_item_template_or_slot_stream(
+            maps, mut r, mut out, src, dst, src >= P_26_1, dst >= P_26_1, untrusted, next, state, reverse,
+        )?
+    } else if short == "use_cooldown" {
+        let seconds = r.read_f32()?
+        if untrusted && !ic_pos_f32(seconds) { return .None }
+        push_f32(mut out, seconds)
+        let has = r.read_bool()?
+        push_bool(mut out, has)
+        if has { copy_str(mut r, mut out, 32767u64)? }
+    } else if short == "tool" {
+        let n = r.read_count(1024u64)?
+        push_varint(mut out, n)
+        for _ in 0..n.to_u64() {
+            ic_translate_id_set(maps, mut r, mut out, src, dst, true, REG_BLOCK)?
+            let hs = r.read_bool()?
+            push_bool(mut out, hs)
+            if hs {
+                let speed = r.read_f32()?
+                if untrusted && !ic_pos_f32(speed) { return .None }
+                push_f32(mut out, speed)
+            }
+            let hc = r.read_bool()?
+            push_bool(mut out, hc)
+            if hc { push_bool(mut out, r.read_bool()?) }
+        }
+        copy_bytes(mut r, mut out, 4u64)?
+        let dpb = r.read_varint()?
+        if untrusted && dpb < 0i32 { return .None }
+        push_varint(mut out, dpb)
+        let can_creative = if src >= P_1_21_5 { r.read_bool()? } else { true }
+        if dst >= P_1_21_5 { push_bool(mut out, can_creative) }
+    } else if short == "weapon" {
+        let dmg = r.read_varint()?
+        let disable = r.read_f32()?
+        if untrusted && (dmg < 0i32 || !ic_non_neg_f32(disable)) { return .None }
+        push_varint(mut out, dmg)
+        push_f32(mut out, disable)
+    } else if short == "use_effects" {
+        copy_bytes(mut r, mut out, 6u64)?
+    } else if short == "attack_range" {
+        copy_bytes(mut r, mut out, 24u64)?
+    } else if short == "equippable" {
+        let slot = r.read_varint()?
+        push_varint(mut out, if dst <= P_1_21_4 && slot >= 7i32 { 0i32 } else { slot })
+        ic_translate_sound_holder(maps, mut r, mut out, src, dst)?
+        let hm = r.read_bool()?
+        push_bool(mut out, hm)
+        if hm { copy_str(mut r, mut out, 32767u64)? }
+        let hc = r.read_bool()?
+        push_bool(mut out, hc)
+        if hc { copy_str(mut r, mut out, 32767u64)? }
+        let ha = r.read_bool()?
+        push_bool(mut out, ha)
+        if ha {
+            ic_translate_id_set(maps, mut r, mut out, src, dst, true, REG_ENTITY_TYPE)?
+        }
+        copy_bytes(mut r, mut out, 3u64)?
+        let equip_on_interact = if src >= P_1_21_5 { r.read_bool()? } else { false }
+        if dst >= P_1_21_5 { push_bool(mut out, equip_on_interact) }
+        let shearable = if src >= P_1_21_6 { r.read_bool()? } else { false }
+        let shear_sound = std.bytes.Bytes.with_capacity(0u64)
+        if src >= P_1_21_6 {
+            ic_translate_sound_holder(maps, mut r, mut shear_sound, src, dst)?
+        }
+        if dst >= P_1_21_6 {
+            push_bool(mut out, shearable)
+            if shear_sound.len() == 0u64 {
+                push_varint(mut out, 1)
+            } else {
+                out.push_bytes(shear_sound.view_of())
+            }
+        }
+    } else if short == "repairable" {
+        ic_translate_id_set(maps, mut r, mut out, src, dst, true, REG_ITEM)?
+    } else if short == "death_protection" {
+        let n = r.read_count(256u64)?
+        push_varint(mut out, n)
+        for _ in 0..n.to_u64() {
+            ic_translate_consume_effect(maps, mut r, mut out, src, dst, untrusted, next)?
+        }
+    } else if short == "blocks_attacks" {
+        let block_delay = r.read_f32()?
+        let disable_scale = r.read_f32()?
+        if untrusted && (!ic_non_neg_f32(block_delay) || !ic_non_neg_f32(disable_scale)) {
+            return .None
+        }
+        push_f32(mut out, block_delay)
+        push_f32(mut out, disable_scale)
+        let n = r.read_count(256u64)?
+        push_varint(mut out, n)
+        for _ in 0..n.to_u64() {
+            let angle = r.read_f32()?
+            if untrusted && !ic_pos_f32(angle) { return .None }
+            push_f32(mut out, angle)
+            let ht = r.read_bool()?
+            push_bool(mut out, ht)
+            if ht {
+                ic_translate_dynamic_id_set(mut r, mut out, "minecraft:damage_type", state, reverse)?
+            }
+            copy_bytes(mut r, mut out, 8u64)?
+        }
+        let threshold = r.read_f32()?
+        if untrusted && !ic_non_neg_f32(threshold) { return .None }
+        push_f32(mut out, threshold)
+        copy_bytes(mut r, mut out, 8u64)?
+        let hb = r.read_bool()?
+        push_bool(mut out, hb)
+        if hb {
+            ic_translate_tag_or_holder_set(
+                mut r, mut out, src, dst, "minecraft:damage_type", "minecraft:bypasses_shield", state, reverse,
+            )?
+        }
+        for _ in 0..2u64 {
+            let hs = r.read_bool()?
+            push_bool(mut out, hs)
+            if hs { ic_translate_sound_holder(maps, mut r, mut out, src, dst)? }
+        }
+    } else if short == "piercing_weapon" {
+        copy_bytes(mut r, mut out, 2u64)?
+        for _ in 0..2u64 {
+            let hs = r.read_bool()?
+            push_bool(mut out, hs)
+            if hs { ic_translate_sound_holder(maps, mut r, mut out, src, dst)? }
+        }
+    } else if short == "kinetic_weapon" {
+        let contact = r.read_varint()?
+        let delay = r.read_varint()?
+        if untrusted && (contact < 0i32 || delay < 0i32) { return .None }
+        push_varint(mut out, contact)
+        push_varint(mut out, delay)
+        for _ in 0..3u64 {
+            let hc = r.read_bool()?
+            push_bool(mut out, hc)
+            if hc {
+                let max_dur = r.read_varint()?
+                if untrusted && max_dur < 0i32 { return .None }
+                push_varint(mut out, max_dur)
+                copy_bytes(mut r, mut out, 8u64)?
+            }
+        }
+        copy_bytes(mut r, mut out, 8u64)?
+        for _ in 0..2u64 {
+            let hs = r.read_bool()?
+            push_bool(mut out, hs)
+            if hs { ic_translate_sound_holder(maps, mut r, mut out, src, dst)? }
+        }
+    } else if short == "swing_animation" || short == "attack_animation" || short == "interact_animation" {
+        let anim = r.read_varint()?
+        let dur = r.read_varint()?
+        if untrusted && dur < 0i32 { return .None }
+        push_varint(mut out, anim)
+        push_varint(mut out, dur)
+    } else if short == "damage_type" {
+        let src_either = src < P_26_1
+        let dst_either = dst < P_26_1
+        if !src_either && !dst_either {
+            push_varint(mut out, dyn_map_id(state, reverse, "minecraft:damage_type", r.read_varint()?))
+        } else if !src_either {
+            let mapped = dyn_map_id(state, reverse, "minecraft:damage_type", r.read_varint()?)
+            push_bool(mut out, true)
+            let wire = if mapped >= 0i32 && mapped < 2147483647i32 { mapped + 1i32 } else { 1i32 }
+            push_varint(mut out, wire)
+        } else {
+            let has_holder = r.read_bool()?
+            if has_holder {
+                let h = r.read_varint()?
+                if h == 0i32 {
+                    let inline_buf = std.bytes.Bytes.with_capacity(32u64)
+                    copy_str(mut r, mut inline_buf, 32767u64)?
+                    push_varint(mut inline_buf, r.read_varint()?)
+                    copy_bytes(mut r, mut inline_buf, 4u64)?
+                    push_varint(mut inline_buf, r.read_varint()?)
+                    push_varint(mut inline_buf, r.read_varint()?)
+                    if dst_either {
+                        push_bool(mut out, true)
+                        push_varint(mut out, 0)
+                        out.push_bytes(inline_buf.view_of())
+                    } else {
+                        push_varint(mut out, 0)
+                    }
+                } else if h < 0i32 {
+                    return .None
+                } else {
+                    let mapped_id = dyn_map_id(state, reverse, "minecraft:damage_type", h - 1i32)
+                    if dst_either {
+                        push_bool(mut out, true)
+                        let wire = if mapped_id >= 0i32 && mapped_id < 2147483647i32 { mapped_id + 1i32 } else { 1i32 }
+                        push_varint(mut out, wire)
+                    } else {
+                        push_varint(mut out, mapped_id)
+                    }
+                }
+            } else {
+                let key = r.read_str(32767u64)?
+                if dst_either {
+                    push_bool(mut out, false)
+                    push_str(mut out, key)
+                } else {
+                    push_varint(mut out, ic_resolve_synced_key_id(maps, dst, "minecraft:damage_type", key) ?? 0i32)
+                }
+            }
+        }
+    } else if short == "charged_projectiles" || short == "bundle_contents" {
+        let n = r.read_count(256u64)?
+        push_varint(mut out, n)
+        for _ in 0..n.to_u64() {
+            translate_item_template_or_slot_stream(
+                maps, mut r, mut out, src, dst, src >= P_26_1, dst >= P_26_1, untrusted, next, state, reverse,
+            )?
+        }
+    } else if short == "container" {
+        let n = r.read_count(256u64)?
+        push_varint(mut out, n)
+        for _ in 0..n.to_u64() {
+            translate_opt_template_or_slot_stream(
+                maps, mut r, mut out, src, dst, untrusted, next, state, reverse,
+            )?
+        }
+    } else if short == "potion_contents" {
+        let hp = r.read_bool()?
+        push_bool(mut out, hp)
+        if hp {
+            let pid = r.read_varint()?
+            push_varint(mut out, maps.map_registry(REG_POTION, src, dst, pid) ?? 0i32)
+        }
+        let hc = r.read_bool()?
+        push_bool(mut out, hc)
+        if hc { copy_bytes(mut r, mut out, 4u64)? }
+        let ne = r.read_count(1024u64)?
+        let effs = std.bytes.Bytes.with_capacity(32u64)
+        let kept: i32 = 0i32
+        for _ in 0..ne.to_u64() {
+            let tmp = std.bytes.Bytes.with_capacity(24u64)
+            if ic_translate_potion_effect(maps, mut r, mut tmp, src, dst, next)? {
+                effs.push_bytes(tmp.view_of())
+                kept += 1i32
+            }
+        }
+        push_varint(mut out, kept)
+        out.push_bytes(effs.view_of())
+        let has_cn = false
+        let cn = ""
+        if src >= P_1_21_2 {
+            has_cn = r.read_bool()?
+            if has_cn { cn = r.read_str(32767u64)? }
+        }
+        if dst >= P_1_21_2 {
+            push_bool(mut out, has_cn)
+            if has_cn { push_str(mut out, cn) }
+        }
+    } else if short == "suspicious_stew_effects" {
+        let n = r.read_count(256u64)?
+        let kept: Vec<(i32, i32)> = Vec.with_capacity(n.to_u64())
+        for _ in 0..n.to_u64() {
+            let eff = r.read_varint()?
+            let dur = r.read_varint()?
+            if maps.map_registry(REG_MOB_EFFECT, src, dst, eff) is .Some(m) {
+                kept.push((m, dur))
+            }
+        }
+        push_varint(mut out, kept.len().to_i32())
+        for i in 0..kept.len() {
+            push_varint(mut out, kept[i].0)
+            push_varint(mut out, kept[i].1)
+        }
+    } else if short == "writable_book_content" {
+        let n = r.read_count(256u64)?
+        push_varint(mut out, n)
+        for _ in 0..n.to_u64() {
+            copy_str(mut r, mut out, 32767u64)?
+            let hf = r.read_bool()?
+            push_bool(mut out, hf)
+            if hf { copy_str(mut r, mut out, 32767u64)? }
+        }
+    } else if short == "written_book_content" {
+        copy_str(mut r, mut out, 32767u64)?
+        let hft = r.read_bool()?
+        push_bool(mut out, hft)
+        if hft { copy_str(mut r, mut out, 32767u64)? }
+        copy_str(mut r, mut out, 32767u64)?
+        push_varint(mut out, r.read_varint()?)
+        let n = r.read_count(256u64)?
+        push_varint(mut out, n)
+        for _ in 0..n.to_u64() {
+            copy_text_nbt(mut r, mut out, src, dst)?
+            copy_opt_text_nbt(mut r, mut out, src, dst)?
+        }
+        push_bool(mut out, r.read_bool()?)
+    } else if short == "trim" {
+        ic_translate_trim_material_holder(maps, mut r, mut out, src, dst, state, reverse)?
+        ic_translate_trim_pattern_holder(maps, mut r, mut out, src, dst, state, reverse)?
+        let show = if src <= P_1_21_4 { r.read_bool()? } else { true }
+        if dst <= P_1_21_4 { push_bool(mut out, show) }
+    } else if short == "provides_trim_material" {
+        let src_either = src < P_26_1
+        let dst_either = dst < P_26_1
+        if src_either {
+            let hh = r.read_bool()?
+            if hh {
+                if dst_either { push_bool(mut out, true) }
+                ic_translate_trim_material_holder(maps, mut r, mut out, src, dst, state, reverse)?
+            } else {
+                let key = r.read_str(32767u64)?
+                if dst_either {
+                    push_bool(mut out, false)
+                    push_str(mut out, key)
+                } else {
+                    let res = if ic_resolve_synced_key_id(maps, dst, "minecraft:trim_material", key) is .Some(id) {
+                        id + 1i32
+                    } else {
+                        1i32
+                    }
+                    push_varint(mut out, res)
+                }
+            }
+        } else {
+            if dst_either { push_bool(mut out, true) }
+            ic_translate_trim_material_holder(maps, mut r, mut out, src, dst, state, reverse)?
+        }
+    } else if short == "instrument" {
+        let src_either = src >= P_1_21_5 && src < P_26_1
+        let dst_either = dst >= P_1_21_5 && dst < P_26_1
+        if src_either {
+            let hh = r.read_bool()?
+            if hh {
+                if dst_either { push_bool(mut out, true) }
+                ic_translate_instrument_holder(maps, mut r, mut out, src, dst, state, reverse)?
+            } else {
+                let key = r.read_str(32767u64)?
+                if dst_either {
+                    push_bool(mut out, false)
+                    push_str(mut out, key)
+                } else {
+                    let res = if ic_resolve_synced_key_id(maps, dst, "minecraft:instrument", key) is .Some(id) {
+                        id + 1i32
+                    } else {
+                        1i32
+                    }
+                    push_varint(mut out, res)
+                }
+            }
+        } else {
+            if dst_either { push_bool(mut out, true) }
+            ic_translate_instrument_holder(maps, mut r, mut out, src, dst, state, reverse)?
+        }
+    } else if short == "jukebox_playable" {
+        let src_either = src < P_26_1
+        let dst_either = dst < P_26_1
+        if src_either {
+            let hh = r.read_bool()?
+            if hh {
+                if dst_either { push_bool(mut out, true) }
+                ic_translate_jukebox_holder(maps, mut r, mut out, src, dst, state, reverse)?
+            } else {
+                let key = r.read_str(32767u64)?
+                if dst_either {
+                    push_bool(mut out, false)
+                    push_str(mut out, key)
+                } else {
+                    let res = if ic_resolve_synced_key_id(maps, dst, "minecraft:jukebox_song", key) is .Some(id) {
+                        id + 1i32
+                    } else {
+                        1i32
+                    }
+                    push_varint(mut out, res)
+                }
+            }
+        } else {
+            if dst_either { push_bool(mut out, true) }
+            ic_translate_jukebox_holder(maps, mut r, mut out, src, dst, state, reverse)?
+        }
+        let show = if src <= P_1_21_4 { r.read_bool()? } else { true }
+        if dst <= P_1_21_4 { push_bool(mut out, show) }
+    } else if short == "lodestone_tracker" {
+        let hg = r.read_bool()?
+        push_bool(mut out, hg)
+        if hg {
+            copy_str(mut r, mut out, 32767u64)?
+            copy_bytes(mut r, mut out, 8u64)?
+        }
+        push_bool(mut out, r.read_bool()?)
+    } else if short == "firework_explosion" {
+        ic_copy_firework_explosion(mut r, mut out)?
+    } else if short == "fireworks" {
+        push_varint(mut out, r.read_varint()?)
+        let n = r.read_count(256u64)?
+        push_varint(mut out, n)
+        for _ in 0..n.to_u64() {
+            ic_copy_firework_explosion(mut r, mut out)?
+        }
+    } else if short == "profile" {
+        ic_translate_resolvable_profile(mut r, mut out, src, dst)?
+    } else if short == "banner_patterns" {
+        let n = r.read_count(256u64)?
+        push_varint(mut out, n)
+        for _ in 0..n.to_u64() {
+            let h = r.read_varint()?
+            let mapped_h = ic_map_holder_id(h, "minecraft:banner_pattern", state, reverse)?
+            push_varint(mut out, mapped_h)
+            if h == 0i32 {
+                copy_str(mut r, mut out, 32767u64)?
+                copy_str(mut r, mut out, 32767u64)?
+            }
+            push_varint(mut out, r.read_varint()?)
+        }
+    } else if short == "pot_decorations" {
+        if src >= P_26_3 && dst >= P_26_3 {
+            for _ in 0..4u64 {
+                translate_opt_template_or_slot_stream(
+                    maps, mut r, mut out, src, dst, untrusted, next, state, reverse,
+                )?
+            }
+        } else if src < P_26_3 && dst < P_26_3 {
+            let n = r.read_count(64u64)?
+            push_varint(mut out, n)
+            for _ in 0..n.to_u64() {
+                let iid = r.read_varint()?
+                if untrusted { ic_validate_untrusted_item_id(maps, src, iid)? }
+                push_varint(mut out, maps.map_registry(REG_ITEM, src, dst, iid) ?? 1i32)
+            }
+        } else if src >= P_26_3 {
+            let ids: Vec<i32> = Vec.with_capacity(4u64)
+            for _ in 0..4u64 {
+                if r.read_bool()? {
+                    let iid = r.read_varint()?
+                    let cnt = r.read_varint()?
+                    if untrusted {
+                        ic_validate_untrusted_item_id(maps, src, iid)?
+                        if cnt < 1i32 || cnt > 99i32 { return .None }
+                    }
+                    let patch_sink = std.bytes.Bytes.with_capacity(0u64)
+                    ic_translate_component_patch(
+                        maps, mut r, mut patch_sink, src, dst, false, false, untrusted, next, state, reverse,
+                    )?
+                    if maps.map_registry(REG_ITEM, src, dst, iid) is .Some(m) {
+                        ids.push(m)
+                    }
+                }
+            }
+            push_varint(mut out, ids.len().to_i32())
+            for i in 0..ids.len() { push_varint(mut out, ids[i]) }
+        } else {
+            let n = r.read_count(64u64)?
+            let ids: Vec<i32> = Vec.with_capacity(n.to_u64())
+            for _ in 0..n.to_u64() {
+                let iid = r.read_varint()?
+                if untrusted { ic_validate_untrusted_item_id(maps, src, iid)? }
+                ids.push(maps.map_registry(REG_ITEM, src, dst, iid) ?? 1i32)
+            }
+            for i in 0..4u64 {
+                if i < ids.len() {
+                    push_bool(mut out, true)
+                    push_varint(mut out, ids[i])
+                    push_varint(mut out, 1)
+                    push_varint(mut out, 0)
+                    push_varint(mut out, 0)
+                } else {
+                    push_bool(mut out, false)
+                }
+            }
+        }
+    } else if short == "block_state" {
+        let n = r.read_count(1024u64)?
+        push_varint(mut out, n)
+        for _ in 0..n.to_u64() {
+            copy_str(mut r, mut out, 32767u64)?
+            copy_str(mut r, mut out, 32767u64)?
+        }
+    } else if short == "bees" {
+        let n = r.read_count(256u64)?
+        push_varint(mut out, n)
+        for _ in 0..n.to_u64() {
+            ic_translate_typed_entity_data(maps, mut r, mut out, src, dst, REG_ENTITY_TYPE, "minecraft:bee")?
+            push_varint(mut out, r.read_varint()?)
+            push_varint(mut out, r.read_varint()?)
+        }
+    } else if short == "sulfur_cube_content" {
+        translate_item_template_or_slot_stream(
+            maps, mut r, mut out, src, dst, true, true, untrusted, next, state, reverse,
+        )?
+    } else if short == "break_sound" {
+        ic_translate_sound_holder(maps, mut r, mut out, src, dst)?
+    } else if short == "mob_visibility" {
+        ic_translate_id_set(maps, mut r, mut out, src, dst, true, REG_ENTITY_TYPE)?
+        copy_bytes(mut r, mut out, 4u64)?
+    } else if short == "painting/variant" {
+        let h = r.read_varint()?
+        let mapped_h = ic_map_holder_id(h, "minecraft:painting_variant", state, reverse)?
+        push_varint(mut out, mapped_h)
+        if h == 0i32 {
+            push_varint(mut out, r.read_varint()?)
+            push_varint(mut out, r.read_varint()?)
+            copy_str(mut r, mut out, 32767u64)?
+            copy_opt_text_nbt(mut r, mut out, src, dst)?
+            copy_opt_text_nbt(mut r, mut out, src, dst)?
+        }
+    } else if short == "sign_text_front" || short == "sign_text_back" {
+        for _ in 0..4u64 { copy_text_nbt(mut r, mut out, src, dst)? }
+        let has_filt = r.read_bool()?
+        push_bool(mut out, has_filt)
+        if has_filt {
+            for _ in 0..4u64 { copy_text_nbt(mut r, mut out, src, dst)? }
+        }
+        push_varint(mut out, r.read_varint()?)
+        push_bool(mut out, r.read_bool()?)
+    } else if short == "compostable" {
+        ic_copy_resolvable_scalar(mut r, mut out)?
+    } else if short == "cooking_fuel" || short == "brewing_fuel" {
+        ic_copy_resolvable_scalar(mut r, mut out)?
+        ic_copy_resolvable_scalar(mut r, mut out)?
+    } else {
+        return .None
+    }
+    .Some(hide_1214)
+}
+
+fn ic_upsert_added(mut out_added: Vec<(i32, Vec<u8>)>, dcid: i32, move bytes: Vec<u8>) {
+    for i in 0..out_added.len() {
+        if out_added[i].0 == dcid {
+            out_added[i].1 = bytes
+            return
+        }
+    }
+    out_added.push((dcid, bytes))
+}
+
+fn ic_vec_i32_contains(xs: Vec<i32>, val: i32) -> bool {
+    for i in 0..xs.len() {
+        if xs[i] == val { return true }
+    }
+    false
+}
+
+fn ic_translate_component_patch(
+    maps: Mappings,
+    mut r: Reader,
+    mut out: std.bytes.Bytes,
+    src: u32,
+    dst: u32,
+    src_delim: bool,
+    dst_delim: bool,
+    untrusted: bool,
+    depth: u64,
+    state: ConfigState,
+    reverse: bool,
+) -> Option<()> {
+    let next = ic_check_depth(depth)?
+    let added_count = r.read_count(512u64)?
+    let removed_count = r.read_count(512u64)?
+    let out_added: Vec<(i32, Vec<u8>)> = Vec.with_capacity(added_count.to_u64())
+    let hide_tooltip_1214 = false
+    let saw_hide_tooltip_1215 = false
+    let saw_hide_additional_1215 = false
+    let total_bytes: u64 = 0u64
+
+    for _ in 0..added_count.to_u64() {
+        let cid = r.read_varint()?
+        let cname_opt = maps.registry_name(REG_DATA_COMPONENT, src, cid)
+        if untrusted && cname_opt is .None {
+            return .None
+        }
+        let cname = cname_opt ?? ""
+        let short = ic_short_name(cname)
+
+        if src <= P_1_21_4 && dst >= P_1_21_5 && short == "hide_tooltip" {
+            saw_hide_tooltip_1215 = true
+            if maps.registry_id_by_name(REG_DATA_COMPONENT, dst, "minecraft:tooltip_display") is .Some(td_id) {
+                let buf = std.bytes.Bytes.with_capacity(4u64)
+                if dst >= P_26_4 { push_bool(mut buf, true) }
+                push_bool(mut buf, true)
+                push_varint(mut buf, 0)
+                let bv = finish(move buf)
+                if untrusted {
+                    total_bytes += bv.len()
+                    if total_bytes > MAX_UNTRUSTED_PATCH_BYTES { return .None }
+                    ic_upsert_added(mut out_added, td_id, move bv)
+                } else {
+                    out_added.push((td_id, bv))
+                }
+            }
+            continue
+        }
+        if src <= P_1_21_4 && dst >= P_1_21_5 && short == "hide_additional_tooltip" {
+            saw_hide_additional_1215 = true
+            continue
+        }
+        if src <= P_1_21 && dst >= P_1_21_2 && short == "fire_resistant" {
+            if maps.registry_id_by_name(REG_DATA_COMPONENT, dst, "minecraft:damage_resistant") is .Some(dr_id) {
+                let buf = std.bytes.Bytes.with_capacity(24u64)
+                if dst >= P_26_1 { push_varint(mut buf, 0) }
+                push_str(mut buf, "minecraft:is_fire")
+                let bv = finish(move buf)
+                if untrusted {
+                    total_bytes += bv.len()
+                    if total_bytes > MAX_UNTRUSTED_PATCH_BYTES { return .None }
+                    ic_upsert_added(mut out_added, dr_id, move bv)
+                } else {
+                    out_added.push((dr_id, bv))
+                }
+            }
+            continue
+        }
+        if src >= P_1_21_2 && dst <= P_1_21 && short == "damage_resistant" {
+            let is_fire = if src_delim {
+                let comp_len = r.read_count(MAX_UNTRUSTED_COMPONENT_BYTES.to_u64())?
+                let raw = r.read_bytes(comp_len.to_u64())?
+                let cr = Reader.new(raw)
+                ic_read_damage_resistant_is_fire(mut cr, src)?
+            } else {
+                ic_read_damage_resistant_is_fire(mut r, src)?
+            }
+            if is_fire {
+                if maps.registry_id_by_name(REG_DATA_COMPONENT, dst, "minecraft:fire_resistant") is .Some(fr_id) {
+                    let empty_bv: Vec<u8> = []
+                    if untrusted {
+                        ic_upsert_added(mut out_added, fr_id, move empty_bv)
+                    } else {
+                        out_added.push((fr_id, empty_bv))
+                    }
+                }
+            }
+            continue
+        }
+        if !untrusted && short == "intangible_projectile" {
+            if src_delim {
+                let comp_len = r.read_count(MAX_UNTRUSTED_COMPONENT_BYTES.to_u64())?
+                let _ = r.read_bytes(comp_len.to_u64())?
+            }
+            continue
+        }
+
+        let mapped_cid = maps.map_registry(REG_DATA_COMPONENT, src, dst, cid)
+        let emit = mapped_cid is .Some(_)
+        let comp_buf = std.bytes.Bytes.with_capacity(if emit { 32u64 } else { 0u64 })
+        let keep_component = true
+        let extra_hide = false
+        if src_delim {
+            let comp_len = r.read_count(MAX_UNTRUSTED_COMPONENT_BYTES.to_u64())?
+            let raw = r.read_bytes(comp_len.to_u64())?
+            let cr = Reader.new(raw)
+            let res_opt = ic_translate_single_component(
+                maps, short, mut cr, mut comp_buf, src, dst, untrusted, next, state, reverse,
+            )
+            if res_opt is .Some(h) {
+                extra_hide = h
+            } else if !untrusted {
+                keep_component = false
+            } else {
+                return .None
+            }
+        } else {
+            extra_hide = ic_translate_single_component(
+                maps, short, mut r, mut comp_buf, src, dst, untrusted, next, state, reverse,
+            )?
+        }
+        if extra_hide {
+            hide_tooltip_1214 = true
+        }
+        let bv = finish(move comp_buf)
+        if untrusted {
+            total_bytes += bv.len()
+            if total_bytes > MAX_UNTRUSTED_PATCH_BYTES { return .None }
+        }
+        if keep_component {
+            if mapped_cid is .Some(dcid) {
+                if untrusted {
+                    ic_upsert_added(mut out_added, dcid, move bv)
+                } else {
+                    out_added.push((dcid, bv))
+                }
+            }
+        }
+    }
+
+    if hide_tooltip_1214 && dst <= P_1_21_4 {
+        if maps.registry_id_by_name(REG_DATA_COMPONENT, dst, "minecraft:hide_tooltip") is .Some(ht_id) {
+            let empty_bv: Vec<u8> = []
+            out_added.push((ht_id, empty_bv))
+        }
+    }
+
+    let out_removed: Vec<i32> = Vec.with_capacity(removed_count.to_u64())
+    for _ in 0..removed_count.to_u64() {
+        let cid = r.read_varint()?
+        if untrusted && maps.registry_name(REG_DATA_COMPONENT, src, cid) is .None {
+            return .None
+        }
+        if maps.map_registry(REG_DATA_COMPONENT, src, dst, cid) is .Some(dcid) {
+            if !untrusted || !ic_vec_i32_contains(out_removed, dcid) {
+                out_removed.push(dcid)
+            }
+        }
+    }
+
+    if saw_hide_additional_1215 && !saw_hide_tooltip_1215 && dst >= P_1_21_5 {
+        if maps.registry_id_by_name(REG_DATA_COMPONENT, dst, "minecraft:tooltip_display") is .Some(td_id) {
+            let comps: [str; 17] = [
+                "minecraft:banner_patterns",
+                "minecraft:bees",
+                "minecraft:block_entity_data",
+                "minecraft:block_state",
+                "minecraft:bundle_contents",
+                "minecraft:charged_projectiles",
+                "minecraft:container",
+                "minecraft:container_loot",
+                "minecraft:firework_explosion",
+                "minecraft:fireworks",
+                "minecraft:instrument",
+                "minecraft:map_id",
+                "minecraft:pot_decorations",
+                "minecraft:potion_contents",
+                "minecraft:written_book_content",
+                "minecraft:ominous_bottle_amplifier",
+                "minecraft:jukebox_playable",
+            ]
+            let hidden: Vec<i32> = Vec.with_capacity(17u64)
+            for i in 0..17u64 {
+                if maps.registry_id_by_name(REG_DATA_COMPONENT, dst, comps[i]) is .Some(dcid) {
+                    if !ic_vec_i32_contains(out_removed, dcid) {
+                        hidden.push(dcid)
+                    }
+                }
+            }
+            let buf = std.bytes.Bytes.with_capacity(2u64 + hidden.len() * 2u64)
+            if dst >= P_26_4 { push_bool(mut buf, true) }
+            push_bool(mut buf, false)
+            push_varint(mut buf, hidden.len().to_i32())
+            for i in 0..hidden.len() { push_varint(mut buf, hidden[i]) }
+            let bv = finish(move buf)
+            ic_upsert_added(mut out_added, td_id, move bv)
+        }
+    }
+
+    push_varint(mut out, out_added.len().to_i32())
+    push_varint(mut out, out_removed.len().to_i32())
+    for i in 0..out_added.len() {
+        push_varint(mut out, out_added[i].0)
+        if dst_delim {
+            let blen = out_added[i].1.len()
+            if blen > MAX_UNTRUSTED_COMPONENT_BYTES.to_u64() { return .None }
+            push_varint(mut out, blen.to_i32())
+        }
+        out.push_bytes(out_added[i].1.view_of())
+    }
+    for i in 0..out_removed.len() {
+        push_varint(mut out, out_removed[i])
+    }
+    .Some(())
+}
+
+fn ic_translate_exact_component_matcher(
+    maps: Mappings,
+    mut r: Reader,
+    mut out: std.bytes.Bytes,
+    src: u32,
+    dst: u32,
+    untrusted: bool,
+    depth: u64,
+    state: ConfigState,
+    reverse: bool,
+) -> Option<()> {
+    let next = ic_check_depth(depth)?
+    let count = r.read_count(512u64)?
+    let kept: Vec<(i32, Vec<u8>)> = Vec.with_capacity(count.to_u64())
+    for _ in 0..count.to_u64() {
+        let cid = r.read_varint()?
+        let cname_opt = maps.registry_name(REG_DATA_COMPONENT, src, cid)
+        if untrusted && cname_opt is .None {
+            return .None
+        }
+        let cname = cname_opt ?? ""
+        let short = ic_short_name(cname)
+        let mapped = maps.map_registry(REG_DATA_COMPONENT, src, dst, cid)
+        let buf = std.bytes.Bytes.with_capacity(if mapped is .Some(_) { 32u64 } else { 0u64 })
+        let _ = ic_translate_single_component(
+            maps, short, mut r, mut buf, src, dst, untrusted, next, state, reverse,
+        )?
+        if mapped is .Some(dcid) {
+            kept.push((dcid, finish(move buf)))
+        }
+    }
+    push_varint(mut out, kept.len().to_i32())
+    for i in 0..kept.len() {
+        push_varint(mut out, kept[i].0)
+        out.push_bytes(kept[i].1.view_of())
+    }
+    .Some(())
+}
+
+/// Single-pass `Slot` translator advancing `r` by the exact source wire length.
+fn translate_slot_stream_with_cfg(
+    maps: Mappings,
+    mut r: Reader,
+    mut out: std.bytes.Bytes,
+    src: u32,
+    dst: u32,
+    untrusted: bool,
+    depth: u64,
+    state: ConfigState,
+    reverse: bool,
+) -> Option<()> {
+    let next = ic_check_depth(depth)?
+    let src_comp = ver_has_data_components(src)
+    let dst_comp = ver_has_data_components(dst)
+    if !src_comp && !dst_comp {
+        return translate_legacy_to_legacy_stream(maps, mut r, mut out, src, dst, untrusted)
+    }
+    if !src_comp && dst_comp {
+        return translate_legacy_to_components_stream(
+            maps, mut r, mut out, src, dst, false, false, untrusted, next,
+        )
+    }
+    if src_comp && !dst_comp {
+        return translate_components_to_legacy_stream(
+            maps, mut r, mut out, src, dst, false, false, untrusted, next, state, reverse,
+        )
+    }
+    let count = r.read_varint()?
+    if count == 0i32 {
+        push_varint(mut out, 0)
+        return .Some(())
+    }
+    if count < 0i32 {
+        if untrusted { return .None }
+        push_varint(mut out, 0)
+        return .Some(())
+    }
+    if untrusted && count > 99i32 {
+        return .None
+    }
+    let src_item = r.read_varint()?
+    if untrusted { ic_validate_untrusted_item_id(maps, src, src_item)? }
+    let mapped_opt = maps.map_registry(REG_ITEM, src, dst, src_item)
+    let dst_item = if mapped_opt is .Some(m) {
+        if untrusted && m <= 0i32 { 1i32 } else { m }
+    } else {
+        1i32
+    }
+    push_varint(mut out, count)
+    push_varint(mut out, dst_item)
+    let src_delim = untrusted && src >= P_1_21_5
+    let dst_delim = untrusted && dst >= P_1_21_5
+    ic_translate_component_patch(
+        maps, mut r, mut out, src, dst, src_delim, dst_delim, untrusted, next, state, reverse,
+    )
+}
+
+/// Single-pass `Slot` / `ItemStackTemplate` translator advancing `r` cleanly.
+fn translate_item_template_or_slot_stream(
+    maps: Mappings,
+    mut r: Reader,
+    mut out: std.bytes.Bytes,
+    src: u32,
+    dst: u32,
+    src_template: bool,
+    dst_template: bool,
+    untrusted: bool,
+    depth: u64,
+    state: ConfigState,
+    reverse: bool,
+) -> Option<()> {
+    let next = ic_check_depth(depth)?
+    let src_comp = ver_has_data_components(src)
+    let dst_comp = ver_has_data_components(dst)
+    if !src_comp && !dst_comp {
+        return translate_legacy_to_legacy_stream(maps, mut r, mut out, src, dst, untrusted)
+    }
+    if !src_comp && dst_comp {
+        return translate_legacy_to_components_stream(
+            maps, mut r, mut out, src, dst, dst_template, false, untrusted, next,
+        )
+    }
+    if src_comp && !dst_comp {
+        return translate_components_to_legacy_stream(
+            maps, mut r, mut out, src, dst, src_template, false, untrusted, next, state, reverse,
+        )
+    }
+    let count = 0i32
+    let src_item = 0i32
+    if !src_template {
+        count = r.read_varint()?
+        if untrusted {
+            if count < 1i32 || count > 99i32 { return .None }
+        } else if count <= 0i32 {
+            if !dst_template {
+                push_varint(mut out, 0)
+            } else {
+                push_varint(mut out, 1)
+                push_varint(mut out, 1)
+                push_varint(mut out, 0)
+                push_varint(mut out, 0)
+            }
+            return .Some(())
+        }
+        src_item = r.read_varint()?
+    } else {
+        src_item = r.read_varint()?
+        let raw_count = r.read_varint()?
+        if untrusted {
+            if raw_count < 1i32 || raw_count > 99i32 { return .None }
+            count = raw_count
+        } else {
+            count = if raw_count < 1i32 { 1i32 } else { raw_count }
+        }
+    }
+    if untrusted { ic_validate_untrusted_item_id(maps, src, src_item)? }
+    let mapped = maps.map_registry(REG_ITEM, src, dst, src_item) ?? 1i32
+    let dst_item = if mapped < 1i32 { 1i32 } else { mapped }
+    if !dst_template {
+        push_varint(mut out, count)
+        push_varint(mut out, dst_item)
+    } else {
+        push_varint(mut out, dst_item)
+        push_varint(mut out, count)
+    }
+    ic_translate_component_patch(
+        maps, mut r, mut out, src, dst, false, false, untrusted, next, state, reverse,
+    )
+}
+
+/// Single-pass `Option<ItemStackTemplate>` (`26.1+`) <-> `Slot` (`<= 1.21.11`) translator.
+fn translate_opt_template_or_slot_stream(
+    maps: Mappings,
+    mut r: Reader,
+    mut out: std.bytes.Bytes,
+    src: u32,
+    dst: u32,
+    untrusted: bool,
+    depth: u64,
+    state: ConfigState,
+    reverse: bool,
+) -> Option<()> {
+    let next = ic_check_depth(depth)?
+    let src_tmpl = src >= P_26_1
+    let dst_tmpl = dst >= P_26_1
+    if !src_tmpl && !dst_tmpl {
+        return translate_slot_stream_with_cfg(maps, mut r, mut out, src, dst, untrusted, next, state, reverse)
+    }
+    if src_tmpl && dst_tmpl {
+        let present = r.read_bool()?
+        push_bool(mut out, present)
+        if present {
+            translate_item_template_or_slot_stream(
+                maps, mut r, mut out, src, dst, true, true, untrusted, next, state, reverse,
+            )?
+        }
+        return .Some(())
+    }
+    if src_tmpl && !dst_tmpl {
+        let present = r.read_bool()?
+        if !present {
+            push_varint(mut out, 0)
+            return .Some(())
+        }
+        return translate_item_template_or_slot_stream(
+            maps, mut r, mut out, src, dst, true, false, untrusted, next, state, reverse,
+        )
+    }
+    if !ver_has_data_components(src) {
+        let present = r.read_bool()?
+        push_bool(mut out, present)
+        if !present {
+            return .Some(())
+        }
+        let src_item = r.read_varint()?
+        if untrusted { ic_validate_untrusted_item_id(maps, src, src_item)? }
+        let count = r.read_i8()?.to_i32()
+        if untrusted && (count < 1i32 || count > 99i32) { return .None }
+        let nbt = nbt_read(mut r, ver_has_nameless_nbt(src))?
+        let synth = std.bytes.Bytes.with_capacity(64u64)
+        push_bool(mut synth, true)
+        push_varint(mut synth, src_item)
+        let cc = if count < 1i32 { 1i32 } else if count > 127i32 { 127i32 } else { count }
+        push_i8(mut synth, cc.to_i8())
+        nbt_write(mut synth, nbt, ver_has_nameless_nbt(src))
+        let sr = Reader.new(synth.view_of())
+        return translate_legacy_to_components_stream(
+            maps, mut sr, mut out, src, dst, true, false, untrusted, next,
+        )
+    }
+    let count = r.read_varint()?
+    if count == 0i32 {
+        push_bool(mut out, false)
+        return .Some(())
+    }
+    if count < 0i32 {
+        if untrusted { return .None }
+        push_bool(mut out, false)
+        return .Some(())
+    }
+    if untrusted && count > 99i32 { return .None }
+    let src_item = r.read_varint()?
+    if untrusted { ic_validate_untrusted_item_id(maps, src, src_item)? }
+    let mapped = maps.map_registry(REG_ITEM, src, dst, src_item) ?? 1i32
+    let dst_item = if mapped < 1i32 { 1i32 } else { mapped }
+    push_bool(mut out, true)
+    push_varint(mut out, dst_item)
+    push_varint(mut out, count)
+    ic_translate_component_patch(
+        maps, mut r, mut out, src, dst, false, false, untrusted, next, state, reverse,
+    )
+}
+
+pub fn translate_slot_with_cfg(
+    maps: Mappings,
+    body: [u8],
+    src: u32,
+    dst: u32,
+    state: ConfigState,
+) -> Option<Vec<u8>> {
+    translate_slot_directional(maps, body, src, dst, state, false)
+}
+
+pub fn translate_slot_directional(
+    maps: Mappings,
+    body: [u8],
+    src: u32,
+    dst: u32,
+    state: ConfigState,
+    reverse: bool,
+) -> Option<Vec<u8>> {
+    if src == dst {
+        let v: Vec<u8> = Vec.with_capacity(body.len())
+        v.push_bytes(body)
+        return .Some(v)
+    }
+    let r = Reader.new(body)
+    let out = std.bytes.Bytes.with_capacity(body.len() + 32u64)
+    translate_slot_stream_with_cfg(maps, mut r, mut out, src, dst, false, 0u64, state, reverse)?
+    .Some(finish(move out))
+}
+
+pub fn translate_untrusted_slot_with_cfg(
+    maps: Mappings,
+    body: [u8],
+    src: u32,
+    dst: u32,
+    state: ConfigState,
+    reverse: bool,
+) -> Option<Vec<u8>> {
+    let r = Reader.new(body)
+    let out = std.bytes.Bytes.with_capacity(body.len() + 32u64)
+    translate_slot_stream_with_cfg(maps, mut r, mut out, src, dst, true, 0u64, state, reverse)?
+    .Some(finish(move out))
+}
+
+pub fn translate_component_patch_with_cfg(
+    maps: Mappings,
+    body: [u8],
+    src: u32,
+    dst: u32,
+    state: ConfigState,
+    reverse: bool,
+) -> Option<Vec<u8>> {
+    let r = Reader.new(body)
+    let out = std.bytes.Bytes.with_capacity(body.len() + 32u64)
+    ic_translate_component_patch(maps, mut r, mut out, src, dst, false, false, false, 0u64, state, reverse)?
+    .Some(finish(move out))
+}
+
+pub fn translate_item_template_or_slot(
+    maps: Mappings,
+    body: [u8],
+    src: u32,
+    dst: u32,
+    src_template: bool,
+    dst_template: bool,
+    state: ConfigState,
+    reverse: bool,
+) -> Option<Vec<u8>> {
+    let r = Reader.new(body)
+    let out = std.bytes.Bytes.with_capacity(body.len() + 32u64)
+    translate_item_template_or_slot_stream(
+        maps, mut r, mut out, src, dst, src_template, dst_template, false, 0u64, state, reverse,
+    )?
+    .Some(finish(move out))
+}
+
+pub fn translate_opt_template_or_slot(
+    maps: Mappings,
+    body: [u8],
+    src: u32,
+    dst: u32,
+    state: ConfigState,
+    reverse: bool,
+) -> Option<Vec<u8>> {
+    let r = Reader.new(body)
+    let out = std.bytes.Bytes.with_capacity(body.len() + 32u64)
+    translate_opt_template_or_slot_stream(
+        maps, mut r, mut out, src, dst, false, 0u64, state, reverse,
+    )?
+    .Some(finish(move out))
+}
+
+pub fn translate_exact_component_matcher(
+    maps: Mappings,
+    body: [u8],
+    src: u32,
+    dst: u32,
+    state: ConfigState,
+    reverse: bool,
+) -> Option<Vec<u8>> {
+    let r = Reader.new(body)
+    let out = std.bytes.Bytes.with_capacity(body.len() + 32u64)
+    ic_translate_exact_component_matcher(maps, mut r, mut out, src, dst, false, 0u64, state, reverse)?
+    .Some(finish(move out))
+}

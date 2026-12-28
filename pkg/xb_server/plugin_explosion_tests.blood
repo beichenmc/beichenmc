@@ -1,0 +1,245 @@
+/// Direct tests for `plugin_explosion.blood` against realistic server sessions and dimensions.
+namespace xb_server
+
+priv fn pex_stage_player(
+    mut srv: ServerState,
+    cid: u64,
+    x: f64,
+    y: f64,
+    z: f64,
+    mode: xb_player.GameMode,
+    hp: f32,
+) {
+    if srv.sessions.remove(cid) is .Some(s) {
+        s.x = x
+        s.y = y
+        s.z = z
+        s.on_ground = true
+        s.flying = false
+        s.sneaking = false
+        s.vitals.gamemode = mode
+        s.vitals.dead = false
+        s.vitals.health = hp
+        s.vitals.max_health = 20.0f32
+        s.vitals.absorption = 0.0f32
+        sync_session_to_entity_table(mut srv, s)
+        srv.sessions.insert(cid, move s)
+    } else {
+        assert false
+    }
+}
+
+priv fn pex_decode_explode_pkts(pkts: [(i32, Vec<u8>)]) -> Vec<xb_proto.ExplodePacket> {
+    let out: Vec<xb_proto.ExplodePacket> = []
+    for i in 0u64..pkts.len() {
+        let (pid, payload) = pkts[i]
+        if pid == xb_proto.PLAY_CB_EXPLODE {
+            let dec: Option<xb_proto.ExplodePacket> = try {
+                let r = xb_proto.PacketReader.new(payload.view_of())
+                .Some(xb_proto.ExplodePacket.decode(mut r)?)
+            } catch {
+                xb_proto.ProtoError.UnexpectedEof | xb_proto.ProtoError.VarIntTooLong
+                    | xb_proto.ProtoError.StringTooLong | xb_proto.ProtoError.InvalidUtf8
+                    | xb_proto.ProtoError.InvalidPacketId(_) | xb_proto.ProtoError.PacketTooLarge
+                    | xb_proto.ProtoError.DecompressError | xb_proto.ProtoError.InvalidForwarding
+                    | xb_proto.ProtoError.Nbt(_) | xb_proto.ProtoError.InvalidData(_) => .None,
+            }
+            if dec is .Some(pkt) {
+                out.push(move pkt)
+            }
+        }
+    }
+    out
+}
+
+priv fn pex_decode_add_motion_pkts(pkts: [(i32, Vec<u8>)]) -> Vec<xb_proto.SetEntityMotion> {
+    let out: Vec<xb_proto.SetEntityMotion> = []
+    for i in 0u64..pkts.len() {
+        let (pid, payload) = pkts[i]
+        if pid == xb_proto.PLAY_CB_ADD_ENTITY_MOTION {
+            let dec: Option<xb_proto.SetEntityMotion> = try {
+                let r = xb_proto.PacketReader.new(payload.view_of())
+                .Some(xb_proto.SetEntityMotion.decode(mut r)?)
+            } catch {
+                xb_proto.ProtoError.UnexpectedEof | xb_proto.ProtoError.VarIntTooLong
+                    | xb_proto.ProtoError.StringTooLong | xb_proto.ProtoError.InvalidUtf8
+                    | xb_proto.ProtoError.InvalidPacketId(_) | xb_proto.ProtoError.PacketTooLarge
+                    | xb_proto.ProtoError.DecompressError | xb_proto.ProtoError.InvalidForwarding
+                    | xb_proto.ProtoError.Nbt(_) | xb_proto.ProtoError.InvalidData(_) => .None,
+            }
+            if dec is .Some(pkt) {
+                out.push(pkt)
+            }
+        }
+    }
+    out
+}
+
+test "plugin_explode rejects unknown or empty worlds, non-finite/out-of-bounds coords, and invalid power" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(lay), xb_plugins.HotLoader.Noop } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        let alice = join_offline_player(mut srv, hub, "Alice")
+        pex_stage_player(mut srv, alice.raw, 0.5, 64.0, 0.5, .Survival, 20.0f32)
+        let _ = test_drain_packets(hub, alice)
+
+        let nan64 = 0.0 / 0.0
+        let inf64 = 1.0 / 0.0
+        let nan32 = 0.0f32 / 0.0f32
+        let inf32 = 1.0f32 / 0.0f32
+
+        // Unknown and empty worlds never fall back to Overworld.
+        plugin_explode(mut srv, "", 0.5, 64.0, 2.5, 4.0f32, false, false)
+        plugin_explode(mut srv, "   ", 0.5, 64.0, 2.5, 4.0f32, false, false)
+        plugin_explode(mut srv, "missing_world", 0.5, 64.0, 2.5, 4.0f32, false, false)
+
+        // Non-finite and out-of-bounds coordinates are ignored.
+        plugin_explode(mut srv, "world", nan64, 64.0, 2.5, 4.0f32, false, false)
+        plugin_explode(mut srv, "world", 0.5, inf64, 2.5, 4.0f32, false, false)
+        plugin_explode(mut srv, "world", 0.5, 64.0, -inf64, 4.0f32, false, false)
+        plugin_explode(mut srv, "world", 30000001.0, 64.0, 2.5, 4.0f32, false, false)
+
+        // Non-positive and non-finite power values are ignored.
+        plugin_explode(mut srv, "world", 0.5, 64.0, 2.5, 0.0f32, false, false)
+        plugin_explode(mut srv, "world", 0.5, 64.0, 2.5, -4.0f32, false, false)
+        plugin_explode(mut srv, "world", 0.5, 64.0, 2.5, nan32, false, false)
+        plugin_explode(mut srv, "world", 0.5, 64.0, 2.5, inf32, false, false)
+
+        assert test_drain_packets(hub, alice).is_empty()
+        assert srv.stage8.blast_motion.is_empty()
+        assert srv.sessions.get_view(alice.raw) is .Some(s) && s.vitals.health == 20.0f32
+    }
+    std.sync.Shared.release_mutex(move lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "plugin_explode non-griefing power 4 applies damage and knockback without block/fire mutation or cross-dim bleed" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(lay), xb_plugins.HotLoader.Noop } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        assert managed_create(mut srv, "arena_exp", "normal", "void", 0i64)
+        let .Some(arena_dim) = managed_resolve(srv, "arena_exp") else {
+            assert false
+            return
+        }
+
+        let alice = join_offline_player(mut srv, hub, "Alice")
+        let bob = join_offline_player(mut srv, hub, "Bob")
+        pex_stage_player(mut srv, alice.raw, 0.5, 64.0, -2.5, .Survival, 20.0f32)
+        // Bob stands at the exact same XYZ in a different dimension.
+        pex_stage_player(mut srv, bob.raw, 0.5, 64.0, -2.5, .Survival, 20.0f32)
+        srv.stage10.player_dims.insert(bob.raw, arena_dim)
+
+        // Place stone behind the blast center so it is inside radius 4 without shielding Alice.
+        let stone_pos = xb_math.BlockPos.new(0, 64, 4)
+        let fire_pos = xb_math.BlockPos.new(0, 65, 4)
+        ensure_chunk_loaded(mut srv, stone_pos.chunk_pos())
+        let .Some(stone_state) = srv.stage6.blocks.default_state_of("minecraft:stone") else {
+            assert false
+            return
+        }
+        let air_state = srv.stage6.blocks.ids.air
+        assert srv.world.set_block_checked(stone_pos, stone_state)
+        assert srv.world.get_block(fire_pos) == air_state
+
+        let _ = test_drain_packets(hub, alice)
+        let _ = test_drain_packets(hub, bob)
+
+        plugin_explode(mut srv, "world", 0.5, 64.0, 2.5, 4.0f32, false, false)
+
+        // Alice takes real damage, receives knockback motion pushing away (-Z), and gets ExplodePacket with 0 broken blocks.
+        assert srv.sessions.get_view(alice.raw) is .Some(a1) && a1.vitals.health < 20.0f32 && !a1.on_ground
+        assert srv.stage8.blast_motion.lookup(alice.raw) is .Some(bm) && bm.z < 0.0
+        let a_pkts = test_drain_packets(hub, alice)
+        let exp_pkts = pex_decode_explode_pkts(a_pkts.view_of())
+        let mot_pkts = pex_decode_add_motion_pkts(a_pkts.view_of())
+        assert exp_pkts.len() == 1u64
+        assert exp_pkts[0].radius == 4.0f32
+        assert exp_pkts[0].block_count == 0
+        assert mot_pkts.len() == 1u64
+        assert mot_pkts[0].vz < 0.0
+
+        // Stone block and air above it remain unchanged.
+        assert srv.world.get_block(stone_pos) == stone_state
+        assert srv.world.get_block(fire_pos) == air_state
+
+        // Bob at the same XYZ in `arena_exp` is completely unaffected.
+        assert srv.sessions.get_view(bob.raw) is .Some(b1) && b1.vitals.health == 20.0f32 && b1.on_ground
+        assert srv.stage8.blast_motion.lookup(bob.raw).is_none()
+        assert test_drain_packets(hub, bob).is_empty()
+    }
+    std.sync.Shared.release_mutex(move lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "plugin_explode causes_fire without breaks_blocks leaves blocks and fire untouched" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(lay), xb_plugins.HotLoader.Noop } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        let alice = join_offline_player(mut srv, hub, "Alice")
+        pex_stage_player(mut srv, alice.raw, 0.5, 64.0, 0.5, .Survival, 20.0f32)
+
+        let stone_pos = xb_math.BlockPos.new(0, 64, 4)
+        let air_pos = xb_math.BlockPos.new(0, 65, 4)
+        ensure_chunk_loaded(mut srv, stone_pos.chunk_pos())
+        let .Some(stone_state) = srv.stage6.blocks.default_state_of("minecraft:stone") else {
+            assert false
+            return
+        }
+        let air_state = srv.stage6.blocks.ids.air
+        assert srv.world.set_block_checked(stone_pos, stone_state)
+        assert srv.world.get_block(air_pos) == air_state
+        let _ = test_drain_packets(hub, alice)
+
+        // Current engine constraint: `explode` only invokes `s6_apply_explosion_blocks` when `breaks_blocks` is true.
+        plugin_explode(mut srv, "world", 0.5, 64.0, 2.5, 4.0f32, true, false)
+
+        assert srv.sessions.get_view(alice.raw) is .Some(a1) && a1.vitals.health < 20.0f32
+        assert srv.world.get_block(stone_pos) == stone_state
+        assert srv.world.get_block(air_pos) == air_state
+        let exp_pkts = pex_decode_explode_pkts(test_drain_packets(hub, alice).view_of())
+        assert exp_pkts.len() == 1u64 && exp_pkts[0].block_count == 0
+    }
+    std.sync.Shared.release_mutex(move lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "plugin_explode scopes to managed dimension and clamps excessive finite power" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(lay), xb_plugins.HotLoader.Noop } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        assert managed_create(mut srv, "arena_cap", "normal", "void", 0i64)
+        let .Some(arena_dim) = managed_resolve(srv, "arena_cap") else {
+            assert false
+            return
+        }
+
+        let ow_player = join_offline_player(mut srv, hub, "OverworldP")
+        let ar_player = join_offline_player(mut srv, hub, "ArenaP")
+        pex_stage_player(mut srv, ow_player.raw, 0.5, 64.0, -27.5, .Survival, 20.0f32)
+        pex_stage_player(mut srv, ar_player.raw, 0.5, 64.0, -27.5, .Survival, 20.0f32)
+        srv.stage10.player_dims.insert(ar_player.raw, arena_dim)
+        let _ = test_drain_packets(hub, ow_player)
+        let _ = test_drain_packets(hub, ar_player)
+
+        // Excessive finite power clamps to PLUGIN_EXPLOSION_MAX_POWER and stays isolated to `arena_cap`.
+        plugin_explode(mut srv, "arena_cap", 0.5, 64.0, 2.5, 100.0f32, false, false)
+
+        assert srv.sessions.get_view(ar_player.raw) is .Some(ap) && ap.vitals.health < 20.0f32
+        assert srv.stage8.blast_motion.lookup(ar_player.raw) is .Some(bm) && bm.z < 0.0
+        let ar_pkts = pex_decode_explode_pkts(test_drain_packets(hub, ar_player).view_of())
+        assert ar_pkts.len() == 1u64
+        assert ar_pkts[0].radius == PLUGIN_EXPLOSION_MAX_POWER
+        assert ar_pkts[0].block_count == 0
+
+        assert srv.sessions.get_view(ow_player.raw) is .Some(op) && op.vitals.health == 20.0f32 && op.on_ground
+        assert srv.stage8.blast_motion.lookup(ow_player.raw).is_none()
+        assert test_drain_packets(hub, ow_player).is_empty()
+    }
+    std.sync.Shared.release_mutex(move lay)
+    std.sync.Shared.release_mutex(move hub)
+}

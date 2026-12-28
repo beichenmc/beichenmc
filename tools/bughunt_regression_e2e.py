@@ -207,8 +207,22 @@ def _load_block_state_map(vanilla_data: str) -> dict[int, str]:
     except Exception:
         return out
     if isinstance(raw, dict):
-        if "blocks" in raw and isinstance(raw["blocks"], dict):
-            raw = raw["blocks"]
+        blocks = raw.get("blocks")
+        if isinstance(blocks, list) and isinstance(raw.get("states"), list):
+            count = len(raw["states"])
+            for entry in blocks:
+                lo, hi = entry["state_min"], entry["state_max"]
+                if not 0 <= lo <= hi < count:
+                    raise ValueError(f"invalid state range for {entry['name']}: {lo}..{hi}")
+                name = entry["name"]
+                full_name = name if ":" in name else f"minecraft:{name}"
+                for sid in range(lo, hi + 1):
+                    out[sid] = full_name
+            if len(out) != count:
+                raise ValueError(f"block state map covers {len(out)} of {count} states")
+            return out
+        if isinstance(blocks, dict):
+            raw = blocks
         for name, entry in raw.items():
             if not isinstance(entry, dict):
                 continue

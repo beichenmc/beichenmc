@@ -1,0 +1,72 @@
+namespace xb_server
+
+test "TNT refusal preserves tools, charges and dispenser stacks; disabling after ignition still retires the fuse" {
+    let blocks = """
+    {"state_fields":["props","destroy_speed","explosion_resistance","light","light_damp","occludes","solid","blocks_motion","random_tick","air","replaceable","liquid","extra"],"shapes":[],"blocks":[
+    {"name":"minecraft:air","id":0,"friction":0.6,"speed_factor":1.0,"jump_factor":1.0,"explosion_resistance":0.0,"bounce_restitution":0.0,"property_keys":[],"property_values":[],"state_min":0,"state_max":0,"default_state":0,"has_block_entity":false},
+    {"name":"minecraft:tnt","id":1,"item":"minecraft:tnt","friction":0.6,"speed_factor":1.0,"jump_factor":1.0,"explosion_resistance":0.0,"bounce_restitution":0.0,"property_keys":[],"property_values":[],"state_min":1,"state_max":1,"default_state":1,"has_block_entity":false}],
+    "states":[[[],0.0,0.0,0,0,false,false,false,false,true,true,false,0],[[],0.0,0.0,0,15,true,true,true,false,false,false,false,1]]}
+    """
+    let items = """
+    {"items":[{"id":0,"name":"minecraft:air","class":"AirItem","max_stack_size":64,"components":"{}"},{"id":1,"name":"minecraft:tnt","class":"BlockItem","max_stack_size":64,"components":"{}"},{"id":2,"name":"minecraft:flint_and_steel","class":"FlintAndSteelItem","max_stack_size":1,"components":"{}"},{"id":3,"name":"minecraft:fire_charge","class":"FireChargeItem","max_stack_size":64,"components":"{}"}]}
+    """
+    let breg = xb_data.BlockRegistry.parse(std.bytes.of_str(blocks).view_of(), "mem:blocks.json") catch {
+        err => { let _ = err; assert false; return },
+    }
+    let ireg = xb_data.ItemRegistry.parse(std.bytes.of_str(items).view_of(), "mem:items.json") catch {
+        err => { let _ = err; assert false; return },
+    }
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let layer_hub = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(layer_hub), xb_plugins.HotLoader.Noop } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        let view_reg: Option<view xb_data.BlockRegistry> = .Some(breg)
+        srv.stage6 = Stage6State.new_seeded(view_reg, 0i64)
+        srv.block_registry = .Some(move breg)
+        srv.item_components = load_item_components(ireg)
+        srv.item_registry = .Some(move ireg)
+        let alice = join_offline_player(mut srv, hub, "Alice")
+        let pos = xb_math.BlockPos.new(2, 64, 2)
+        ensure_chunk_loaded(mut srv, pos.chunk_pos())
+        let _ = srv.world.set_block(pos, 1u32)
+        srv.stage7.gamerules.tnt_explodes = false
+        let tool = xb_menu.ItemStack.new(2u32, 1u8, 1u8)
+        tool.max_damage = 64u16
+        let dispenser = pos.offset(0, -1, 0)
+        let slots: Vec<xb_menu.ItemStack> = [xb_menu.ItemStack.new(1u32, 2u8, 64u8), xb_menu.clone_stack(tool)]
+        for i in 0..slots.len() {
+            let one = xb_menu.clone_stack(slots[i])
+            one.count = 1u8
+            assert s6_dispense_behaviour(mut srv, dispenser, .Up, mut slots, i, one)
+        }
+        assert slots[0].count == 2u8 && slots[1].damage == 0u16
+        projectile_hit_block(mut srv, pos, .Up, "minecraft:arrow", true)
+        if srv.sessions.remove(alice.raw) is .Some(s) {
+            s.vitals.gamemode = .Survival
+            let slot = xb_menu.selected_slot_index(s.inventory)
+            s.inventory.slots[slot] = move tool
+            assert !uo_try_flint(mut srv, mut s, uoi_make_uio(0, pos, 1, 1), slot, "minecraft:flint_and_steel", false)
+            assert s.inventory.slots[slot].damage == 0u16
+            s.inventory.slots[slot] = xb_menu.ItemStack.new(3u32, 2u8, 64u8)
+            assert !uo_try_flint(mut srv, mut s, uoi_make_uio(0, pos, 1, 2), slot, "minecraft:fire_charge", true)
+            assert s.inventory.slots[slot].count == 2u8
+            assert srv.world.get_block(pos) == 1u32 && srv.stage8.extras.is_empty()
+            srv.stage7.gamerules.tnt_explodes = true
+            assert uo_try_flint(mut srv, mut s, uoi_make_uio(0, pos, 1, 3), slot, "minecraft:fire_charge", true)
+            assert s.inventory.slots[slot].count == 1u8
+            assert srv.world.get_block(pos) == 0u32
+            assert srv.stage8.extras.len() == 1u64 && srv.stage8.extras[0].fuse == 80
+            srv.sessions.insert(alice.raw, move s)
+        } else {
+            assert false
+        }
+        srv.stage7.gamerules.tnt_explodes = false
+        let _ = srv.world.set_block(pos, 1u32)
+        let primed = srv.stage8.extras[0]
+        primed.fuse = 1
+        let spent = s8_tick_tnt(mut srv, mut primed)
+        assert !spent.alive && srv.world.get_block(pos) == 1u32
+    }
+    std.sync.Shared.release_mutex(move layer_hub)
+    std.sync.Shared.release_mutex(move hub)
+}

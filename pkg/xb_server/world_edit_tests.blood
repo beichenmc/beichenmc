@@ -1,0 +1,974 @@
+/// Deterministic tests for `world_edit_blocks.blood`, `world_edits.blood`,
+/// and named-world enforcement in `structure_place.blood`.
+/// Note: Tests are intentionally not executed in this edit-only assignment.
+namespace xb_server
+
+priv fn wet_setup_server() -> (bool, ServerState) {
+    let srv = ServerState.minimal(ServerConfig.default())
+    let blocks_json = """
+    {"state_fields":["props","destroy_speed","explosion_resistance","light","light_damp","occludes","solid","blocks_motion","random_tick","air","replaceable","liquid","extra"],"shapes":[],"blocks":[{"name":"minecraft:air","id":0,"friction":0.6,"speed_factor":1.0,"jump_factor":1.0,"explosion_resistance":0.0,"bounce_restitution":0.0,"property_keys":[],"property_values":[],"state_min":0,"state_max":0,"default_state":0,"has_block_entity":false},{"name":"minecraft:stone","id":1,"item":"minecraft:stone","friction":0.6,"speed_factor":1.0,"jump_factor":1.0,"explosion_resistance":6.0,"bounce_restitution":0.0,"property_keys":[],"property_values":[],"state_min":1,"state_max":1,"default_state":1,"has_block_entity":false},{"name":"minecraft:glowstone","id":2,"item":"minecraft:glowstone","friction":0.6,"speed_factor":1.0,"jump_factor":1.0,"explosion_resistance":0.3,"bounce_restitution":0.0,"property_keys":[],"property_values":[],"state_min":2,"state_max":2,"default_state":2,"has_block_entity":false},{"name":"minecraft:chest","id":3,"item":"minecraft:chest","friction":0.6,"speed_factor":1.0,"jump_factor":1.0,"explosion_resistance":2.5,"bounce_restitution":0.0,"property_keys":[],"property_values":[],"state_min":3,"state_max":3,"default_state":3,"has_block_entity":true},{"name":"minecraft:oak_stairs","id":4,"item":"minecraft:oak_stairs","friction":0.6,"speed_factor":1.0,"jump_factor":1.0,"explosion_resistance":3.0,"bounce_restitution":0.0,"property_keys":["facing","half"],"property_values":[["north","south","east","west"],["bottom","top"]],"state_min":4,"state_max":11,"default_state":4,"has_block_entity":false}],"states":[[[],0.0,0.0,0,0,false,false,false,false,true,true,false,0],[[],1.5,6.0,0,15,true,true,true,false,false,false,false,1],[[],0.3,0.3,15,15,true,true,true,false,false,false,false,2],[[],2.5,2.5,0,0,false,true,true,false,false,false,false,3],[["north","bottom"],2.0,3.0,0,0,false,true,true,false,false,false,false,4],[["north","top"],2.0,3.0,0,0,false,true,true,false,false,false,false,4],[["south","bottom"],2.0,3.0,0,0,false,true,true,false,false,false,false,4],[["south","top"],2.0,3.0,0,0,false,true,true,false,false,false,false,4],[["east","bottom"],2.0,3.0,0,0,false,true,true,false,false,false,false,4],[["east","top"],2.0,3.0,0,0,false,true,true,false,false,false,false,4],[["west","bottom"],2.0,3.0,0,0,false,true,true,false,false,false,false,4],[["west","top"],2.0,3.0,0,0,false,true,true,false,false,false,false,4]]}
+    """
+    let breg_opt: Option<xb_data.BlockRegistry> = try {
+        .Some(xb_data.BlockRegistry.parse(std.bytes.of_str(blocks_json).view_of(), "mem:we_blocks.json")?)
+    } catch {
+        err => { let _ = err; .None },
+    }
+    let .Some(breg) = move breg_opt else { return (false, move srv) }
+    let breg_view: Option<view xb_data.BlockRegistry> = .Some(breg)
+    let opacity = build_light_opacity(breg_view, 1u32, 1u32, 1u32)
+    srv.light = xb_light.LightEngine.new(srv.flat_spec.min_y, srv.flat_spec.section_count, true, move opacity)
+    srv.stage6 = Stage6State.new_seeded(breg_view, 0i64)
+    srv.block_registry = .Some(move breg)
+    (true, move srv)
+}
+
+priv fn wet_register_viewer(
+    mut srv: ServerState,
+    hub: std.sync.Shared<std.sync.Mutex<xb_net.LoopbackHub>>,
+    cpos: xb_math.ChunkPos,
+) -> xb_net.ConnId {
+    let conn = xb_net.client_connect(hub, "127.0.0.1:41001")
+    let _ = srv.play_conns.insert(conn.raw)
+    let entered: Vec<xb_math.ChunkPos> = []
+    srv.streamer.add_player(conn.raw, cpos, 1u8, mut entered)
+    let batch: Vec<xb_math.ChunkPos> = []
+    srv.streamer.pop_send_batch(conn.raw, 9u64, mut batch)
+    conn
+}
+
+test "we_parse_block_spec validates canonical names and full properties strictly" {
+    let (ok, srv) = wet_setup_server()
+    assert ok
+
+    assert we_parse_block_spec(srv, "minecraft:air") is .Ok(("minecraft:air", 0u32))
+    assert we_parse_block_spec(srv, "stone") is .Ok(("minecraft:stone", 1u32))
+    assert we_parse_block_spec(srv, "minecraft:stone[]") is .Ok(("minecraft:stone", 1u32))
+    assert we_parse_block_spec(srv, "oak_stairs[facing=east,half=top]") is .Ok(("minecraft:oak_stairs", 9u32))
+    assert we_parse_block_spec(srv, "minecraft:oak_stairs[facing=west,half=bottom]") is .Ok(("minecraft:oak_stairs", 10u32))
+    assert we_parse_block_spec(srv, "minecraft:oak_stairs[facing=east]") is .Ok(("minecraft:oak_stairs", 8u32))
+
+    // Reject unknown properties/values instead of falling back to default state.
+    assert we_parse_block_spec(srv, "minecraft:oak_stairs[facing=diagonal]").is_err()
+    assert we_parse_block_spec(srv, "minecraft:oak_stairs[bogus=true]").is_err()
+    assert we_parse_block_spec(srv, "minecraft:stone[facing=north]").is_err()
+    assert we_parse_block_spec(srv, "minecraft:oak_stairs[facing=north,facing=south]").is_err()
+    assert we_parse_block_spec(srv, "minecraft:oak_stairs[facing=north,]").is_err()
+    assert we_parse_block_spec(srv, "minecraft:oak_stairs[facing]").is_err()
+    assert we_parse_block_spec(srv, "minecraft:oak_stairs[facing=north").is_err()
+    assert we_parse_block_spec(srv, "minecraft:oak_stairs]").is_err()
+    assert we_parse_block_spec(srv, "minecraft:oak_stairs [facing=north]").is_err()
+    assert we_parse_block_spec(srv, "#minecraft:stairs").is_err()
+    assert we_parse_block_spec(srv, "minecraft:chest{Items:[]}").is_err()
+    assert we_parse_block_spec(srv, "1").is_err()
+    assert we_parse_block_spec(srv, "STONE").is_err()
+    assert we_parse_block_spec(srv, "").is_err()
+
+    // Without block_registry, plain canonical names work but explicit properties are rejected.
+    let minimal = ServerState.minimal(ServerConfig.default())
+    assert we_parse_block_spec(minimal, "minecraft:stone").is_ok()
+    assert we_parse_block_spec(minimal, "minecraft:oak_stairs[facing=east]").is_err()
+}
+
+test "we_apply_fill handles reversed bounds, diff-before-send, BE cleanup, light, and visible updates" {
+    let (ok, srv) = wet_setup_server()
+    assert ok
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let cpos = xb_math.ChunkPos.new(0, 0)
+        cmd_ensure_chunk_loaded(mut srv, .Overworld, cpos)
+        let viewer = wet_register_viewer(mut srv, hub, cpos)
+        let _ = test_drain_packets(hub, viewer)
+
+        // Single-cell glowstone fill emits BlockUpdate and raises block light.
+        let r1 = we_apply_fill(mut srv, .Overworld, 4, 20, 4, 4, 20, 4, "minecraft:glowstone")
+        assert r1 == .Ok(1u64)
+        assert srv.world.get_block(xb_math.BlockPos.new(4, 20, 4)) == 2u32
+        assert srv.light.block_light_at(xb_math.BlockPos.new(4, 20, 4)) == 15u8
+        assert srv.light.block_light_at(xb_math.BlockPos.new(5, 20, 4)) == 14u8
+        let p1 = test_drain_packets(hub, viewer)
+        assert test_count_pkt(p1.view_of(), xb_proto.PLAY_CB_BLOCK_UPDATE) == 1u64
+        assert test_count_pkt(p1.view_of(), xb_proto.PLAY_CB_LIGHT_UPDATE) >= 1u64
+
+        // Re-applying identical fill is a zero-change, zero-packet no-op.
+        let r_dup = we_apply_fill(mut srv, .Overworld, 4, 20, 4, 4, 20, 4, "minecraft:glowstone")
+        assert r_dup == .Ok(0u64)
+        assert test_drain_packets(hub, viewer).is_empty()
+
+        // Partial-dirty section (contains glowstone) clears light and emits SectionBlocksUpdate.
+        let r_sec = we_apply_fill(mut srv, .Overworld, 15, 31, 15, 0, 16, 0, "minecraft:stone")
+        assert r_sec == .Ok(4096u64)
+        assert srv.world.get_block(xb_math.BlockPos.new(4, 20, 4)) == 1u32
+        assert srv.light.block_light_at(xb_math.BlockPos.new(4, 20, 4)) == 0u8
+        if srv.world.get_chunk_view(cpos) is .Some(col) {
+            assert col.world_surface.first_available(0u64, 0u64) == 32
+        } else {
+            assert false
+        }
+        let p_sec = test_drain_packets(hub, viewer)
+        assert test_count_pkt(p_sec.view_of(), xb_proto.PLAY_CB_SECTION_BLOCKS_UPDATE) == 1u64
+        assert test_count_pkt(p_sec.view_of(), xb_proto.PLAY_CB_LIGHT_UPDATE) >= 1u64
+
+        // Untouched uniform-air section hits SingleValue fast path and uniform skip on repeat.
+        let r_fast = we_apply_fill(mut srv, .Overworld, 0, 32, 0, 15, 47, 15, "minecraft:stone")
+        assert r_fast == .Ok(4096u64)
+        if srv.world.get_chunk_view(cpos) is .Some(col2) {
+            assert col2.sections[6].blocks.single_value() == .Some(1u32)
+            assert col2.world_surface.first_available(0u64, 0u64) == 48
+        } else {
+            assert false
+        }
+        let p_fast = test_drain_packets(hub, viewer)
+        assert test_count_pkt(p_fast.view_of(), xb_proto.PLAY_CB_SECTION_BLOCKS_UPDATE) == 1u64
+        assert test_count_pkt(p_fast.view_of(), xb_proto.PLAY_CB_LIGHT_UPDATE) >= 1u64
+        assert we_apply_fill(mut srv, .Overworld, 0, 32, 0, 15, 47, 15, "minecraft:stone") == .Ok(0u64)
+        assert test_drain_packets(hub, viewer).is_empty()
+
+        // Silent removal of replaced block entities.
+        let chest_pos = xb_math.BlockPos.new(2, 50, 2)
+        let _ = srv.world.set_block_checked(chest_pos, 3u32)
+        srv.stage6.block_entities.insert(chest_pos, xb_block_entities.BlockEntity.Chest(xb_block_entities.ContainerBe.new()))
+        assert srv.stage6.block_entities.get_view(chest_pos).is_some()
+        assert we_apply_fill(mut srv, .Overworld, 2, 50, 2, 2, 50, 2, "minecraft:air") == .Ok(1u64)
+        assert srv.stage6.block_entities.get_view(chest_pos).is_none()
+
+        // Bounds, volume, and invalid-spec rejections leave world untouched.
+        assert we_apply_fill(mut srv, .Overworld, 0, -100, 0, 0, 0, 0, "minecraft:stone").is_err()
+        assert we_apply_fill(mut srv, .Overworld, 0, 0, 0, 64, 63, 64, "minecraft:stone").is_err()
+        assert we_apply_fill(mut srv, .Overworld, 3, 50, 3, 3, 50, 3, "minecraft:oak_stairs[bad=1]").is_err()
+        assert srv.world.get_block(xb_math.BlockPos.new(3, 50, 3)) == 0u32
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "we_apply_batch writes full states across chunks, deduplicates reverts, and fails atomically" {
+    let (ok, srv) = wet_setup_server()
+    assert ok
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let c0 = xb_math.ChunkPos.new(0, 0)
+        cmd_ensure_chunk_loaded(mut srv, .Overworld, c0)
+        let viewer = wet_register_viewer(mut srv, hub, c0)
+        let _ = test_drain_packets(hub, viewer)
+
+        let entries: Vec<xb_api.WorldEditBlock> = [
+            xb_api.WorldEditBlock { x: 1, y: 20, z: 1, block: "minecraft:oak_stairs[facing=east,half=top]" },
+            xb_api.WorldEditBlock { x: 1, y: 20, z: 1, block: "minecraft:oak_stairs[facing=west,half=bottom]" },
+            xb_api.WorldEditBlock { x: 18, y: 20, z: 2, block: "oak_stairs[facing=south,half=top]" },
+            // Reverted back to air in the same batch: net 0 change.
+            xb_api.WorldEditBlock { x: 2, y: 20, z: 2, block: "minecraft:stone" },
+            xb_api.WorldEditBlock { x: 2, y: 20, z: 2, block: "minecraft:air" },
+        ]
+        let res = we_apply_batch(mut srv, .Overworld, entries.view_of())
+        assert res == .Ok(2u64)
+        assert srv.world.get_block(xb_math.BlockPos.new(1, 20, 1)) == 10u32
+        assert srv.world.get_block(xb_math.BlockPos.new(18, 20, 2)) == 7u32
+        assert srv.world.get_block(xb_math.BlockPos.new(2, 20, 2)) == 0u32
+        let pkts = test_drain_packets(hub, viewer)
+        // Viewer radius=1 holds both (0,0) and (1,0), one BlockUpdate each.
+        assert test_count_pkt(pkts.view_of(), xb_proto.PLAY_CB_BLOCK_UPDATE) == 2u64
+
+        // Atomic failure: valid first entry must not be written when second entry is invalid.
+        let bad: Vec<xb_api.WorldEditBlock> = [
+            xb_api.WorldEditBlock { x: 5, y: 20, z: 5, block: "minecraft:stone" },
+            xb_api.WorldEditBlock { x: 6, y: 20, z: 5, block: "minecraft:oak_stairs[facing=invalid]" },
+        ]
+        assert we_apply_batch(mut srv, .Overworld, bad.view_of()).is_err()
+        assert srv.world.get_block(xb_math.BlockPos.new(5, 20, 5)) == 0u32
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "world_edit_queue and world_edit_flush preserve FIFO order and refuse unknown worlds" {
+    let (ok, srv) = wet_setup_server()
+    assert ok
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        world_edit_queue(mut srv, "test_owner", .Fill {
+            world: "world", x1: 0, y1: 10, z1: 0, x2: 1, y2: 10, z2: 1, block: "minecraft:stone",
+        })
+        let batch_blocks: Vec<xb_api.WorldEditBlock> = [
+            xb_api.WorldEditBlock { x: 0, y: 10, z: 0, block: "minecraft:oak_stairs[facing=east,half=top]" },
+        ]
+        world_edit_queue(mut srv, "test_owner", .Batch {
+            world: "world", blocks: move batch_blocks,
+        })
+        world_edit_queue(mut srv, "test_owner", .Fill {
+            world: "no_such_world", x1: 0, y1: 11, z1: 0, x2: 0, y2: 11, z2: 0, block: "minecraft:stone",
+        })
+        assert srv.world_edits.pending_len() == 3u64
+        world_edit_flush(mut srv)
+        assert srv.world_edits.pending_len() == 0u64
+        assert srv.world_edits.completed_ops == 2u64
+        assert srv.world_edits.failed_ops == 1u64
+        assert srv.world.get_block(xb_math.BlockPos.new(0, 10, 0)) == 9u32
+        assert srv.world.get_block(xb_math.BlockPos.new(1, 10, 1)) == 1u32
+        // Unknown world must never alias to primary Overworld.
+        assert srv.world.get_block(xb_math.BlockPos.new(0, 11, 0)) == 0u32
+
+        // plugin_place_structure refuses unknown and empty worlds without touching Overworld.
+        let e1 = plugin_place_structure(mut srv, "no_such_world", "minecraft:igloo", 0, 12, 0, "none")
+        assert e1.starts_with("Failed: unknown world")
+        let e2 = plugin_place_structure(mut srv, "", "minecraft:igloo", 0, 12, 0, "none")
+        assert e2.starts_with("Failed: unknown world")
+        assert srv.world.get_block(xb_math.BlockPos.new(0, 12, 0)) == 0u32
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+priv struct WetMockState {
+    next_lib: u64,
+    next_fn: u64,
+    kv_by_plugin: Map<str, Map<str, str>>,
+}
+
+priv fn WetMockState.new() -> WetMockState {
+    WetMockState {
+        next_lib: 200u64,
+        next_fn: 700u64,
+        kv_by_plugin: Map.new(),
+    }
+}
+
+priv layer HotLoader.WetMock(
+    st: std.sync.Shared<std.sync.Mutex<WetMockState>>,
+): xb_plugins.HotLoader {
+    fn open(_path: str) -> u64 {
+        std.sync.Shared.with_mutex(st) { mut s =>
+            let h = s.next_lib
+            s.next_lib += 1u64
+            h
+        }
+    }
+    fn abi_version(_lib: u64) -> u32 { xb_api.HOT_ABI_VERSION }
+    fn resolve_on_event(_lib: u64) -> u64 {
+        std.sync.Shared.with_mutex(st) { mut s =>
+            let f = s.next_fn
+            s.next_fn += 1u64
+            f
+        }
+    }
+    fn invoke_on_event(_fn_ptr: u64, ctx_handle: u64) -> i32 {
+        let (pname, ekind, snap) = std.hot.with_box<xb_api.HotPluginContext, (str, u32, Map<str, str>)>(ctx_handle) { ctx =>
+            let copy: Map<str, str> = Map.new()
+            let keys = ctx.kv.keys_view()
+            for i in 0u64..keys.len() {
+                if ctx.kv.lookup(keys[i]) is .Some(v) {
+                    copy.insert(xb_api.own_str(keys[i]), xb_api.own_str(v))
+                }
+            }
+            (xb_api.own_str(ctx.plugin_name), ctx.event_kind, move copy)
+        }
+        if ekind == xb_api.HOT_EVENT_TICK {
+            std.sync.Shared.with_mutex(st) { mut s =>
+                s.kv_by_plugin.insert(move pname, move snap)
+            }
+        }
+        xb_api.HOT_RET_ALLOW
+    }
+    fn invoke_unguarded(_fn_ptr: u64, _ctx_handle: u64) -> i32 { xb_api.HOT_RET_ALLOW }
+    fn close(_lib: u64) -> i32 { 0i32 }
+    fn last_error() -> str { "wet mock error" }
+}
+
+priv fn wet_kv_get(
+    mut srv: ServerState,
+    st: std.sync.Shared<std.sync.Mutex<WetMockState>>,
+    owner: str,
+    key: str,
+) -> Option<str> needs { xb_plugins.HotLoader } {
+    let acts: Vec<xb_api.PluginAction> = []
+    srv.hot_plugins.dispatch_tick(srv.tick, 0u64, mut acts)
+    std.sync.Shared.with_mutex(st) { mut s =>
+        match s.kv_by_plugin.get_view(owner) {
+            .Some(m) => m.lookup(key),
+            .None => .None,
+        }
+    }
+}
+
+priv fn wet_setup_plugin_server() -> (bool, ServerState) needs { std.sys.Fs } {
+    let (ok, srv) = wet_setup_server()
+    if !ok {
+        return (false, move srv)
+    }
+    srv.config.work_dir = "/wet_work"
+    srv.config.plugin_dir = .Some("/wet_plugins")
+    let dirs_ok = try {
+        std.sys.Fs.make_dir_all("/wet_plugins/alpha")?
+        std.sys.Fs.make_dir_all("/wet_plugins/beta")?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    (dirs_ok, move srv)
+}
+
+test "world_edit_queue handles PluginFile FIFO, owner isolation, errors, and receipt caps" {
+    let st = std.sync.Shared.new_mutex(WetMockState.new())
+    let st_lay = st.share()
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), HotLoader.WetMock(st_lay) } {
+        let (ok, srv) = wet_setup_plugin_server()
+        assert ok
+        assert srv.hot_plugins.load_plugin("alpha", "/mock/alpha.so", 1u64, 0u64).is_ok()
+        assert srv.hot_plugins.load_plugin("beta", "/mock/beta.so", 1u64, 0u64).is_ok()
+
+        world_edit_queue(mut srv, "alpha", .Fill {
+            world: "world", x1: 0, y1: 10, z1: 0, x2: 0, y2: 10, z2: 0, block: "minecraft:stone",
+        })
+        world_edit_queue(mut srv, "alpha", .PluginFile {
+            request: 1u64, op: "write", path: "a.txt", value: "hello\nworld",
+        })
+        world_edit_queue(mut srv, "alpha", .PluginFile {
+            request: 2u64, op: "read", path: "a.txt", value: "",
+        })
+        world_edit_queue(mut srv, "alpha", .PluginFile {
+            request: 3u64, op: "list", path: "", value: "",
+        })
+        world_edit_queue(mut srv, "alpha", .PluginFile {
+            request: 4u64, op: "bogus", path: "a.txt", value: "",
+        })
+        world_edit_queue(mut srv, "alpha", .PluginFile {
+            request: 5u64, op: "read", path: "../escape.txt", value: "",
+        })
+        world_edit_queue(mut srv, "alpha", .Fill {
+            world: "world", x1: 1, y1: 10, z1: 0, x2: 1, y2: 10, z2: 0, block: "minecraft:glowstone",
+        })
+        assert srv.world_edits.pending_len() == 7u64
+        world_edit_flush(mut srv)
+        assert srv.world_edits.pending_len() == 0u64
+        assert srv.world_edits.completed_ops == 5u64
+        assert srv.world_edits.failed_ops == 2u64
+        assert srv.world.get_block(xb_math.BlockPos.new(0, 10, 0)) == 1u32
+        assert srv.world.get_block(xb_math.BlockPos.new(1, 10, 0)) == 2u32
+        assert wet_kv_get(mut srv, st, "alpha", "host.file.1.result") == .Some("ok:")
+        assert wet_kv_get(mut srv, st, "alpha", "host.file.2.result") == .Some("ok:hello\nworld")
+        assert wet_kv_get(mut srv, st, "alpha", "host.file.3.result") == .Some("ok:a.txt")
+        assert wet_kv_get(mut srv, st, "alpha", "host.file.4.result").unwrap_or("").starts_with("error:")
+        assert wet_kv_get(mut srv, st, "alpha", "host.file.5.result").unwrap_or("").starts_with("error:")
+        // Normal world-edit ack is not clobbered by PluginFile receipts, and beta stays isolated.
+        assert wet_kv_get(mut srv, st, "alpha", "host.edit.world.result") == .Some("ok:1")
+        assert wet_kv_get(mut srv, st, "beta", "host.file.1.result").is_none()
+        assert wet_kv_get(mut srv, st, "beta", "host.file.2.result").is_none()
+
+        // Receipt ring eviction keeps per-owner runtime keys bounded.
+        let total = WORLD_EDIT_MAX_RECEIPTS_PER_OWNER + 2u64
+        for i in 0u64..total {
+            world_edit_queue(mut srv, "alpha", .PluginFile {
+                request: 100u64 + i, op: "list", path: "", value: "",
+            })
+        }
+        world_edit_flush(mut srv)
+        assert wet_kv_get(mut srv, st, "alpha", "host.file.100.result").is_none()
+        assert wet_kv_get(mut srv, st, "alpha", "host.file.${100u64 + total - 1u64}.result") == .Some("ok:a.txt")
+    }
+    std.sync.Shared.release_mutex(move st_lay)
+    std.sync.Shared.release_mutex(move st)
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "world_edit_queue validates LevelFiles, RollContainerLoot, RollPlayerLoot, costs, and bounded payloads" {
+    let st = std.sync.Shared.new_mutex(WetMockState.new())
+    let st_lay = st.share()
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), HotLoader.WetMock(st_lay) } {
+        let (ok, srv) = wet_setup_plugin_server()
+        assert ok
+        assert srv.hot_plugins.load_plugin("alpha", "/mock/alpha.so", 1u64, 0u64).is_ok()
+
+        assert we_op_world(.PluginFile { request: 1u64, op: "list", path: "", value: "" }) == ""
+        assert we_op_world(.LevelFiles { request: 1u64, op: "save", world: "arena", label: "s1" }) == "arena"
+        assert we_op_world(.RollContainerLoot { world: "arena", x: 0, y: 10, z: 0, table: "t", title: "" }) == "arena"
+        assert we_op_world(.RollPlayerLoot { request: 1u64, target: 7u64, table: "t", rolls: 2u32 }) == ""
+
+        assert we_op_cost_estimate(.PluginFile { request: 1u64, op: "write", path: "a", value: "abcd" }) == WE_COST_PLUGIN_FILE_BASE + 4u64
+        assert we_op_cost_estimate(.LevelFiles { request: 1u64, op: "list", world: "", label: "" }) == WE_COST_LEVEL_FILES
+        assert we_op_cost_estimate(.RollContainerLoot { world: "world", x: 0, y: 10, z: 0, table: "t", title: "" }) == WE_COST_ROLL_CONTAINER_LOOT
+        assert we_op_cost_estimate(.RollPlayerLoot { request: 1u64, target: 1u64, table: "t", rolls: 100u32 }) == WORLD_EDIT_MAX_PLAYER_LOOT_ROLLS.to_u64() * WE_COST_ROLL_PLAYER_LOOT_PER_ROLL
+
+        // Bounded OK payload validation rejects silent empty non-list results, NUL, and oversize.
+        assert we_validate_ok_payload("", true, "empty").is_ok()
+        assert we_validate_ok_payload("", false, "empty level files result") == .Err("empty level files result")
+        assert we_validate_ok_payload("a\0b", true, "empty") == .Err("invalid result payload")
+        let huge = std.bytes.Bytes.with_capacity(WORLD_EDIT_MAX_RESULT_BYTES + 1u64)
+        for _ in 0u64..(WORLD_EDIT_MAX_RESULT_BYTES + 1u64) {
+            huge.push_byte(97u8)
+        }
+        assert we_validate_ok_payload(huge.into_str_lossy(), true, "empty") == .Err("result exceeds limit")
+
+        world_edit_queue(mut srv, "alpha", .LevelFiles { request: 1u64, op: "list", world: "", label: "" })
+        world_edit_queue(mut srv, "alpha", .LevelFiles { request: 2u64, op: "bogus", world: "custom", label: "s1" })
+        world_edit_queue(mut srv, "alpha", .LevelFiles { request: 3u64, op: "save", world: "", label: "s1" })
+        world_edit_queue(mut srv, "alpha", .LevelFiles { request: 4u64, op: "save", world: "world", label: "s1" })
+        world_edit_queue(mut srv, "alpha", .RollContainerLoot {
+            world: "no_such_world", x: 0, y: 10, z: 0, table: "minecraft:chests/spawn_bonus_chest", title: "",
+        })
+        world_edit_queue(mut srv, "alpha", .RollContainerLoot {
+            world: "world", x: 0, y: 10, z: 0, table: "", title: "",
+        })
+        world_edit_queue(mut srv, "alpha", .RollPlayerLoot {
+            request: 10u64, target: 0u64, table: "minecraft:chests/spawn_bonus_chest", rolls: 1u32,
+        })
+        world_edit_queue(mut srv, "alpha", .RollPlayerLoot {
+            request: 11u64, target: 1u64, table: "", rolls: 1u32,
+        })
+        world_edit_queue(mut srv, "alpha", .RollPlayerLoot {
+            request: 12u64, target: 1u64, table: "minecraft:chests/spawn_bonus_chest", rolls: 0u32,
+        })
+        world_edit_queue(mut srv, "alpha", .RollPlayerLoot {
+            request: 13u64, target: 1u64, table: "minecraft:chests/spawn_bonus_chest", rolls: 65u32,
+        })
+        world_edit_flush(mut srv)
+        assert srv.world_edits.pending_len() == 0u64
+        assert srv.world_edits.completed_ops == 1u64
+        assert srv.world_edits.failed_ops == 9u64
+        assert wet_kv_get(mut srv, st, "alpha", "host.level.1.result") == .Some("ok:")
+        assert wet_kv_get(mut srv, st, "alpha", "host.level.2.result").unwrap_or("").starts_with("error:")
+        assert wet_kv_get(mut srv, st, "alpha", "host.level.3.result") == .Some("error:empty world name")
+        assert wet_kv_get(mut srv, st, "alpha", "host.level.4.result").unwrap_or("").starts_with("error:")
+        assert wet_kv_get(mut srv, st, "alpha", "host.edit.no_such_world.result").unwrap_or("").starts_with("error:")
+        assert wet_kv_get(mut srv, st, "alpha", "host.edit.world.result") == .Some("error:empty loot table")
+        assert wet_kv_get(mut srv, st, "alpha", "host.loot.10.result") == .Some("error:invalid target player")
+        assert wet_kv_get(mut srv, st, "alpha", "host.loot.11.result") == .Some("error:empty loot table")
+        assert wet_kv_get(mut srv, st, "alpha", "host.loot.12.result").unwrap_or("").starts_with("error:")
+        assert wet_kv_get(mut srv, st, "alpha", "host.loot.13.result").unwrap_or("").starts_with("error:")
+
+        // Cost-bounded drain runs 8 LevelFiles ops per flush (8 * 65536 == 524288) and defers the 9th.
+        for i in 0u64..9u64 {
+            world_edit_queue(mut srv, "alpha", .LevelFiles {
+                request: 20u64 + i, op: "list", world: "", label: "",
+            })
+        }
+        world_edit_flush(mut srv)
+        assert srv.world_edits.pending_len() == 1u64
+        world_edit_flush(mut srv)
+        assert srv.world_edits.pending_len() == 0u64
+        assert srv.world_edits.completed_ops == 10u64
+    }
+    std.sync.Shared.release_mutex(move st_lay)
+    std.sync.Shared.release_mutex(move st)
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "world_edit_queue handles queue full, bounded drain, stale owners, and schematic compatibility" {
+    let st = std.sync.Shared.new_mutex(WetMockState.new())
+    let st_lay = st.share()
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), HotLoader.WetMock(st_lay) } {
+        let (ok, srv) = wet_setup_plugin_server()
+        assert ok
+        assert srv.hot_plugins.load_plugin("alpha", "/mock/alpha.so", 1u64, 0u64).is_ok()
+
+        // Unsafe and unloaded owners are rejected without enqueueing.
+        world_edit_queue(mut srv, "", .PluginFile { request: 1u64, op: "list", path: "", value: "" })
+        world_edit_queue(mut srv, "../bad", .LevelFiles { request: 2u64, op: "list", world: "", label: "" })
+        world_edit_queue(mut srv, "ghost", .RollContainerLoot { world: "world", x: 0, y: 10, z: 0, table: "t", title: "" })
+        world_edit_queue(mut srv, "ghost", .RollPlayerLoot { request: 3u64, target: 1u64, table: "t", rolls: 1u32 })
+        assert srv.world_edits.pending_len() == 0u64
+        assert srv.world_edits.failed_ops == 4u64
+
+        // Fill queue to cap and verify queue-full receipts + bounded flush draining.
+        for i in 0u64..WORLD_EDIT_MAX_QUEUE {
+            world_edit_queue(mut srv, "alpha", .PluginFile {
+                request: i + 1u64, op: "list", path: "", value: "",
+            })
+        }
+        world_edit_queue(mut srv, "alpha", .PluginFile { request: 9001u64, op: "list", path: "", value: "" })
+        world_edit_queue(mut srv, "alpha", .LevelFiles { request: 9002u64, op: "list", world: "", label: "" })
+        world_edit_queue(mut srv, "alpha", .RollContainerLoot { world: "world", x: 0, y: 10, z: 0, table: "t", title: "" })
+        world_edit_queue(mut srv, "alpha", .RollPlayerLoot { request: 9003u64, target: 1u64, table: "t", rolls: 1u32 })
+        assert srv.world_edits.pending_len() == WORLD_EDIT_MAX_QUEUE
+        assert srv.world_edits.dropped_ops == 4u64
+        assert srv.world_edits.failed_ops == 8u64
+        assert wet_kv_get(mut srv, st, "alpha", "host.file.9001.result") == .Some("error:world edit queue full")
+        assert wet_kv_get(mut srv, st, "alpha", "host.level.9002.result") == .Some("error:world edit queue full")
+        assert wet_kv_get(mut srv, st, "alpha", "host.edit.world.result") == .Some("error:world edit queue full")
+        assert wet_kv_get(mut srv, st, "alpha", "host.loot.9003.result") == .Some("error:world edit queue full")
+        world_edit_flush(mut srv)
+        assert srv.world_edits.pending_len() == WORLD_EDIT_MAX_QUEUE - WORLD_EDIT_MAX_FLUSH_OPS
+        world_edit_flush(mut srv)
+        world_edit_flush(mut srv)
+        world_edit_flush(mut srv)
+        assert srv.world_edits.pending_len() == 0u64
+
+        // Queuing a Bake right after a PluginFile must not falsely mark PluginFile stale.
+        world_edit_queue(mut srv, "alpha", .PluginFile { request: 60u64, op: "write", path: "ok.txt", value: "hi" })
+        world_edit_queue(mut srv, "alpha", .Bake { world: "world", id: "slot1", relative_path: "a.schem", base_y: 20 })
+        world_edit_flush(mut srv)
+        assert wet_kv_get(mut srv, st, "alpha", "host.file.60.result") == .Some("ok:")
+
+        // Reload invalidates queued ops from the previous revision without executing side effects.
+        let failed_before_reload = srv.world_edits.failed_ops
+        let completed_before_reload = srv.world_edits.completed_ops
+        world_edit_queue(mut srv, "alpha", .PluginFile { request: 77u64, op: "write", path: "stale.txt", value: "no" })
+        world_edit_queue(mut srv, "alpha", .LevelFiles { request: 78u64, op: "list", world: "", label: "" })
+        world_edit_queue(mut srv, "alpha", .RollContainerLoot { world: "world", x: 0, y: 10, z: 0, table: "t", title: "" })
+        world_edit_queue(mut srv, "alpha", .RollPlayerLoot { request: 50u64, target: 1u64, table: "t", rolls: 1u32 })
+        assert srv.hot_plugins.reload_plugin("alpha", .None, 2u64, 0u64).is_ok()
+        world_edit_flush(mut srv)
+        assert srv.world_edits.failed_ops == failed_before_reload + 4u64
+        assert srv.world_edits.completed_ops == completed_before_reload
+        assert wet_kv_get(mut srv, st, "alpha", "host.file.77.result") == .Some("error:stale")
+        assert wet_kv_get(mut srv, st, "alpha", "host.level.78.result") == .Some("error:stale")
+        assert wet_kv_get(mut srv, st, "alpha", "host.edit.world.result") == .Some("error:stale")
+        assert wet_kv_get(mut srv, st, "alpha", "host.loot.50.result") == .Some("error:stale")
+        let stale_exists = try {
+            std.sys.Fs.exists("/wet_plugins/alpha/stale.txt")?
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        assert !stale_exists
+
+        // Unload drops queued ops silently without touching disk.
+        let failed_before_unload = srv.world_edits.failed_ops
+        world_edit_queue(mut srv, "alpha", .PluginFile { request: 80u64, op: "write", path: "gone.txt", value: "no" })
+        assert srv.hot_plugins.unload_plugin("alpha", 3u64, 0u64).is_ok()
+        world_edit_flush(mut srv)
+        assert srv.world_edits.failed_ops == failed_before_unload + 1u64
+        let gone_exists = try {
+            std.sys.Fs.exists("/wet_plugins/alpha/gone.txt")?
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        assert !gone_exists
+    }
+    std.sync.Shared.release_mutex(move st_lay)
+    std.sync.Shared.release_mutex(move st)
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "SweepEntities and DustParticle deep-copy in WorldEditOp.owned and resolve world" {
+    let raw_kinds: Vec<str> = ["minecraft:item", "minecraft:end_crystal", "minecraft:arrow"]
+    let sweep = xb_api.WorldEditOp.SweepEntities {
+        world: "world",
+        min_x: -10.0,
+        min_y: 60.0,
+        min_z: -10.0,
+        max_x: 10.0,
+        max_y: 80.0,
+        max_z: 10.0,
+        kinds: move raw_kinds,
+    }
+    let sweep_copy = xb_api.WorldEditOp.owned(sweep)
+    assert we_op_world(sweep_copy) == "world"
+    assert we_op_is_owner_gated(sweep_copy)
+    match sweep_copy {
+        .SweepEntities { kinds, .. } => {
+            assert kinds.len() == 3u64
+            assert kinds[0] == "minecraft:item"
+            assert kinds[1] == "minecraft:end_crystal"
+            assert kinds[2] == "minecraft:arrow"
+        },
+        _ => assert false,
+    }
+
+    let dust = xb_api.WorldEditOp.DustParticle {
+        world: "the_nether",
+        x: 1.5,
+        y: 66.0,
+        z: 2.5,
+        offset_x: 0.1f32,
+        offset_y: 0.8f32,
+        offset_z: 0.1f32,
+        speed: 0.0f32,
+        count: 2,
+        color: 0x00EF4444,
+        scale: 1.5f32,
+        long_distance: false,
+    }
+    let dust_copy = xb_api.WorldEditOp.owned(dust)
+    assert we_op_world(dust_copy) == "the_nether"
+    assert we_op_is_owner_gated(dust_copy)
+}
+
+priv fn wet_has_extra(srv: ServerState, eid: i32) -> bool {
+    for i in 0u64..srv.stage8.extras.len() {
+        let e = srv.stage8.extras[i]
+        if e.alive && e.entity_id == eid {
+            return true
+        }
+    }
+    false
+}
+
+test "SweepEntities filters kinds, reverses bounds, cleans stale state, and isolates worlds and players" {
+    let st = std.sync.Shared.new_mutex(WetMockState.new())
+    let st_lay = st.share()
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), HotLoader.WetMock(st_lay) } {
+        let (ok, srv) = wet_setup_plugin_server()
+        assert ok
+        let loaded = srv.hot_plugins.load_plugin("alpha", "/mock/alpha.so", 1u64, 0u64)
+        assert loaded.is_ok()
+
+        // Real player inside box must never be swept.
+        let p_in = xb_net.client_connect(hub, "127.0.0.1:46101")
+        ir_test_attach_player(mut srv, p_in, "ArenaPlayer", 1001, 0.5, 64.0, 0.5, .Survival)
+
+        // Matching entities inside Overworld box.
+        let (_, item_in) = set_test_spawn_item(mut srv, 0u8, 0.5, 64.0, 0.5, 1u32, 1u8)
+        let _ = ir_test_push_extra(mut srv, ir_test_extra(2002, S8_EXTRA_END_CRYSTAL, 0u8, 2.0, 64.0, 1.0, 0))
+        let _ = ir_test_push_extra(mut srv, ir_test_extra(2003, S8_EXTRA_ARROW, 0u8, -2.0, 65.0, 0.0, 0))
+
+        // Non-matching entity inside Overworld box (must survive filtered sweep).
+        let _ = ir_test_push_extra(mut srv, ir_test_extra(2004, S8_EXTRA_SNOWBALL, 0u8, 1.0, 64.0, 1.0, 0))
+
+        // Matching entity outside AABB (must survive).
+        let (_, item_out) = set_test_spawn_item(mut srv, 0u8, 50.0, 64.0, 50.0, 1u32, 1u8)
+
+        // Matching entity in another dimension at same coordinates (must survive).
+        let (_, item_nether) = set_test_spawn_item(mut srv, 1u8, 0.5, 64.0, 0.5, 1u32, 1u8)
+        let _ = ir_test_push_extra(mut srv, ir_test_extra(2007, S8_EXTRA_END_CRYSTAL, 1u8, 2.0, 64.0, 1.0, 0))
+
+        // Reversed bounds (max < min) still match `[ -5..5, 60..70, -5..5 ]`.
+        let filter: Vec<str> = ["minecraft:item", "end_crystal", "minecraft:arrow"]
+        world_edit_queue(mut srv, "alpha", .SweepEntities {
+            world: "world",
+            min_x: 5.0,
+            min_y: 70.0,
+            min_z: 5.0,
+            max_x: -5.0,
+            max_y: 60.0,
+            max_z: -5.0,
+            kinds: move filter,
+        })
+        world_edit_flush(mut srv)
+
+        assert wet_kv_get(mut srv, st, "alpha", "host.edit.world.result") == .Some("ok:3")
+        // Swept entities cleaned from paired tables and maps.
+        assert !srv.ground_stacks.contains(item_in)
+        assert !srv.stage8.entity_dims.contains(item_in)
+        assert !wet_has_extra(srv, 2002)
+        assert !srv.stage8.entity_dims.contains(2002)
+        assert !wet_has_extra(srv, 2003)
+        assert !srv.stage8.entity_dims.contains(2003)
+        // Player preserved.
+        assert srv.sessions.contains(p_in.raw)
+        // Unmatched kind, out-of-box, and other-dimension entities preserved.
+        assert wet_has_extra(srv, 2004)
+        assert srv.ground_stacks.contains(item_out)
+        assert srv.ground_stacks.contains(item_nether)
+        assert wet_has_extra(srv, 2007)
+        assert srv.stage8.entity_dims.contains(2007)
+
+        // Empty filter sweeps remaining non-player entity in Overworld box (snowball + XP orb)
+        // while keeping player, out-of-box item, and Nether entities.
+        srv.stage8.xp_orbs.push(S8XpOrb {
+            entity_id: 2008,
+            dim: 0u8,
+            x: 0.0,
+            y: 64.0,
+            z: 0.0,
+            vx: 0.0,
+            vy: 0.0,
+            vz: 0.0,
+            yaw: 0.0f32,
+            value: 5,
+            count: 1,
+            age: 0u32,
+            on_ground: true,
+            following: 0,
+            alive: true,
+        })
+        srv.stage8.entity_dims.insert(2008, 0u8)
+        let empty_filter: Vec<str> = []
+        world_edit_queue(mut srv, "alpha", .SweepEntities {
+            world: "world",
+            min_x: -5.0,
+            min_y: 60.0,
+            min_z: -5.0,
+            max_x: 5.0,
+            max_y: 70.0,
+            max_z: 5.0,
+            kinds: move empty_filter,
+        })
+        world_edit_flush(mut srv)
+
+        assert wet_kv_get(mut srv, st, "alpha", "host.edit.world.result") == .Some("ok:2")
+        assert !wet_has_extra(srv, 2004)
+        assert !srv.stage8.entity_dims.contains(2004)
+        assert !srv.stage8.entity_dims.contains(2008)
+        assert srv.sessions.contains(p_in.raw)
+        assert srv.ground_stacks.contains(item_out)
+        assert srv.ground_stacks.contains(item_nether)
+        assert wet_has_extra(srv, 2007)
+        assert srv.stage8.entity_dims.contains(2007)
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+    std.sync.Shared.release_mutex(move st_lay)
+    std.sync.Shared.release_mutex(move st)
+}
+
+test "SweepEntities and DustParticle reject invalid bounds, kinds, and unauthorized owners" {
+    let st = std.sync.Shared.new_mutex(WetMockState.new())
+    let st_lay = st.share()
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), HotLoader.WetMock(st_lay) } {
+        let (ok, srv) = wet_setup_plugin_server()
+        assert ok
+        let loaded = srv.hot_plugins.load_plugin("alpha", "/mock/alpha.so", 1u64, 0u64)
+        assert loaded.is_ok()
+
+        // Unloaded/unsafe owners rejected at dispatch and queue boundaries.
+        let before_failed = srv.world_edits.failed_ops
+        dispatch_world_edit_action(mut srv, "ghost", .DustParticle {
+            world: "world",
+            x: 0.0,
+            y: 64.0,
+            z: 0.0,
+            offset_x: 0.1f32,
+            offset_y: 0.1f32,
+            offset_z: 0.1f32,
+            speed: 0.0f32,
+            count: 1,
+            color: 0x00FF0000,
+            scale: 1.0f32,
+            long_distance: false,
+        })
+        dispatch_world_edit_action(mut srv, "../bad", .SweepEntities {
+            world: "world",
+            min_x: 0.0,
+            min_y: 60.0,
+            min_z: 0.0,
+            max_x: 1.0,
+            max_y: 65.0,
+            max_z: 1.0,
+            kinds: [],
+        })
+        assert srv.world_edits.pending_len() == 0u64
+        world_edit_queue(mut srv, "ghost", .SweepEntities {
+            world: "world",
+            min_x: 0.0,
+            min_y: 60.0,
+            min_z: 0.0,
+            max_x: 1.0,
+            max_y: 65.0,
+            max_z: 1.0,
+            kinds: [],
+        })
+        assert srv.world_edits.failed_ops == before_failed + 1u64
+
+        // Invalid sweep bounds, world, and kind id.
+        let f0: Vec<str> = []
+        world_edit_queue(mut srv, "alpha", .SweepEntities {
+            world: "no_such_world",
+            min_x: 0.0,
+            min_y: 60.0,
+            min_z: 0.0,
+            max_x: 1.0,
+            max_y: 65.0,
+            max_z: 1.0,
+            kinds: move f0,
+        })
+        let bad_kind: Vec<str> = ["minecraft:BAD KIND"]
+        world_edit_queue(mut srv, "alpha", .SweepEntities {
+            world: "world",
+            min_x: 0.0,
+            min_y: 60.0,
+            min_z: 0.0,
+            max_x: 1.0,
+            max_y: 65.0,
+            max_z: 1.0,
+            kinds: move bad_kind,
+        })
+        let f_nan: Vec<str> = []
+        world_edit_queue(mut srv, "alpha", .SweepEntities {
+            world: "world",
+            min_x: 0.0 / 0.0,
+            min_y: 60.0,
+            min_z: 0.0,
+            max_x: 1.0,
+            max_y: 65.0,
+            max_z: 1.0,
+            kinds: move f_nan,
+        })
+        // Invalid dust scale, count, and negative offset.
+        world_edit_queue(mut srv, "alpha", .DustParticle {
+            world: "world",
+            x: 0.0,
+            y: 64.0,
+            z: 0.0,
+            offset_x: 0.0f32,
+            offset_y: 0.0f32,
+            offset_z: 0.0f32,
+            speed: 0.0f32,
+            count: 2,
+            color: 0x00EF4444,
+            scale: 0.005f32,
+            long_distance: false,
+        })
+        world_edit_queue(mut srv, "alpha", .DustParticle {
+            world: "world",
+            x: 0.0,
+            y: 64.0,
+            z: 0.0,
+            offset_x: 0.0f32,
+            offset_y: 0.0f32,
+            offset_z: 0.0f32,
+            speed: 0.0f32,
+            count: 0,
+            color: 0x00EF4444,
+            scale: 1.5f32,
+            long_distance: false,
+        })
+        world_edit_queue(mut srv, "alpha", .DustParticle {
+            world: "world",
+            x: 0.0,
+            y: 64.0,
+            z: 0.0,
+            offset_x: -0.1f32,
+            offset_y: 0.0f32,
+            offset_z: 0.0f32,
+            speed: 0.0f32,
+            count: 1,
+            color: 0x00EF4444,
+            scale: 1.5f32,
+            long_distance: false,
+        })
+        world_edit_flush(mut srv)
+        assert srv.world_edits.completed_ops == 0u64
+        assert srv.world_edits.failed_ops == before_failed + 7u64
+
+        // Stale op dropped after plugin reload.
+        world_edit_queue(mut srv, "alpha", .DustParticle {
+            world: "world",
+            x: 0.0,
+            y: 64.0,
+            z: 0.0,
+            offset_x: 0.0f32,
+            offset_y: 0.0f32,
+            offset_z: 0.0f32,
+            speed: 0.0f32,
+            count: 1,
+            color: 0x00EF4444,
+            scale: 1.5f32,
+            long_distance: false,
+        })
+        let reloaded = srv.hot_plugins.reload_plugin("alpha", .None, 2u64, 0u64)
+        assert reloaded.is_ok()
+        world_edit_flush(mut srv)
+        assert wet_kv_get(mut srv, st, "alpha", "host.edit.world.result") == .Some("error:stale")
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+    std.sync.Shared.release_mutex(move st_lay)
+    std.sync.Shared.release_mutex(move st)
+}
+
+test "DustParticle encodes colored dust wire packet and isolates players by world and range" {
+    let st = std.sync.Shared.new_mutex(WetMockState.new())
+    let st_lay = st.share()
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), HotLoader.WetMock(st_lay) } {
+        let (ok, srv) = wet_setup_plugin_server()
+        assert ok
+        let loaded = srv.hot_plugins.load_plugin("alpha", "/mock/alpha.so", 1u64, 0u64)
+        assert loaded.is_ok()
+
+        let near = xb_net.client_connect(hub, "127.0.0.1:46201")
+        let far = xb_net.client_connect(hub, "127.0.0.1:46202")
+        let nether = xb_net.client_connect(hub, "127.0.0.1:46203")
+        ir_test_attach_player(mut srv, near, "NearPlayer", 3001, 4.5, 66.0, 4.5, .Survival)
+        ir_test_attach_player(mut srv, far, "FarPlayer", 3002, 48.5, 66.0, 4.5, .Survival)
+        ir_test_attach_player(mut srv, nether, "NetherPlayer", 3003, 4.5, 66.0, 4.5, .Survival)
+        srv.stage10.player_dims.insert(nether.raw, .Nether)
+
+        let _ = test_drain_packets(hub, near)
+        let _ = test_drain_packets(hub, far)
+        let _ = test_drain_packets(hub, nether)
+
+        // Short-range dust reaches only `near`.
+        world_edit_queue(mut srv, "alpha", .DustParticle {
+            world: "world",
+            x: 4.5,
+            y: 66.0,
+            z: 4.5,
+            offset_x: 0.1f32,
+            offset_y: 0.8f32,
+            offset_z: 0.1f32,
+            speed: 0.0f32,
+            count: 2,
+            color: 0x00EF4444,
+            scale: 1.5f32,
+            long_distance: false,
+        })
+        world_edit_flush(mut srv)
+        assert wet_kv_get(mut srv, st, "alpha", "host.edit.world.result") == .Some("ok:1")
+
+        let near_pkts = test_drain_packets(hub, near)
+        assert near_pkts.len() == 1u64
+        assert near_pkts[0].0 == PLAY_CB_LEVEL_PARTICLES
+        let decoded_ok = try {
+            let r = xb_proto.PacketReader.new(near_pkts[0].1.view_of())
+            let opts = xb_proto.ParticleOptionsWire.decode(mut r)?
+            assert opts.particle_type == xb_proto.PARTICLE_DUST
+            match opts.data {
+                .Dust { color, scale } => {
+                    assert color == 0x00EF4444
+                    assert scale == 1.5f32
+                },
+                _ => assert false,
+            }
+            assert r.read_bool()? == false
+            assert r.read_bool()? == false
+            assert r.read_f64_be()? == 4.5
+            assert r.read_f64_be()? == 66.0
+            assert r.read_f64_be()? == 4.5
+            assert r.read_f32_be()? == 0.1f32
+            assert r.read_f32_be()? == 0.8f32
+            assert r.read_f32_be()? == 0.1f32
+            assert r.read_f32_be()? == 0.0f32
+            assert r.read_f32_be()? == 0.0f32
+            assert r.read_f32_be()? == 0.0f32
+            assert r.read_varint()? == 2
+            assert r.read_varint()? == 0
+            true
+        } catch {
+            _ => { assert false; false },
+        }
+        assert decoded_ok
+        assert test_drain_packets(hub, far).is_empty()
+        assert test_drain_packets(hub, nether).is_empty()
+
+        // Long-distance dust reaches both `near` and `far`, still excludes `nether`.
+        world_edit_queue(mut srv, "alpha", .DustParticle {
+            world: "world",
+            x: 4.5,
+            y: 66.0,
+            z: 4.5,
+            offset_x: 0.1f32,
+            offset_y: 0.8f32,
+            offset_z: 0.1f32,
+            speed: 0.0f32,
+            count: 2,
+            color: 0x00EF4444,
+            scale: 1.5f32,
+            long_distance: true,
+        })
+        world_edit_flush(mut srv)
+        assert wet_kv_get(mut srv, st, "alpha", "host.edit.world.result") == .Some("ok:2")
+        assert test_drain_packets(hub, near).len() == 1u64
+        assert test_drain_packets(hub, far).len() == 1u64
+        assert test_drain_packets(hub, nether).is_empty()
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+    std.sync.Shared.release_mutex(move st_lay)
+    std.sync.Shared.release_mutex(move st)
+}

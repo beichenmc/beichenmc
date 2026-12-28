@@ -1,0 +1,2782 @@
+/// Generic hot-reload plugin command bridge matching BeichenMC's Rust command
+/// bridge: manifest JSON parsing via `std.json.Value.parse`, flat-arena caching
+/// (no repeated parse/clone across 700+ paths or per tick), root merge/replace,
+/// permission inheritance/defaults/op thresholds/explicit negations for viewer
+/// name & UUID, hidden commands, wire node emission, and filtered/deduped
+/// tab-completion suggestions with exact UTF-16 replacement ranges.
+namespace xb_server
+
+// ---------------------------------------------------------------------------
+// Permission model (mirrors beichen-state/src/permissions.rs & parser.rs)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub enum HotPermDefault {
+    True
+    False
+    Op
+}
+
+/// Reverse-indexed `[permissions]` inheritance graph (`child -> sorted deduped parents`),
+/// stored once per plugin so 700+ command paths never clone inheritance state.
+pub struct HotPermInheritance {
+    pub parents: Map<str, Vec<str>>,
+}
+
+pub fn HotPermInheritance.empty() -> HotPermInheritance {
+    HotPermInheritance { parents: Map.new() }
+}
+
+pub fn HotPermInheritance.is_empty(inh: HotPermInheritance) -> bool {
+    inh.parents.is_empty()
+}
+
+pub fn HotPermInheritance.from_children(children: Map<str, Vec<str>>) -> HotPermInheritance {
+    let parents: Map<str, Vec<str>> = Map.new()
+    let keys = children.keys_view()
+    for ki in 0..keys.len() {
+        let parent = keys[ki]
+        if children.get_view(parent) is .Some(kids) {
+            for j in 0..kids.len() {
+                let kid = kids[j]
+                if kid == parent {
+                    continue
+                }
+                let list: Vec<str> = []
+                if parents.remove(kid) is .Some(existing) {
+                    list = move existing
+                }
+                if !list.contains(parent) {
+                    list.push(xb_api.own_str(parent))
+                }
+                parents.insert(xb_api.own_str(kid), move list)
+            }
+        }
+    }
+    let pkeys = parents.keys_view()
+    let pkey_copy: Vec<str> = Vec.with_capacity(pkeys.len())
+    for i in 0..pkeys.len() {
+        pkey_copy.push(xb_api.own_str(pkeys[i]))
+    }
+    for i in 0..pkey_copy.len() {
+        let k = pkey_copy[i]
+        if parents.remove(k) is .Some(list) {
+            list.sort()
+            parents.insert(k.clone(), move list)
+        }
+    }
+    HotPermInheritance { parents }
+}
+
+/// Looks up an explicit permission override for `(viewer_name, viewer_uuid)` in
+/// `perm_nodes` (keyed by `hot_perm_node_key`). Checks canonical UUID forms
+/// first, then viewer name (exact, then lowercase), then `"*"`.
+priv fn hot_lookup_explicit_perm(
+    perm_nodes: Map<str, bool>,
+    viewer_name: str,
+    viewer_uuid_raw: str,
+    viewer_uuid_dashed: str,
+    viewer_uuid_norm: str,
+    viewer_name_lower: str,
+    node: str,
+) -> Option<bool> {
+    if perm_nodes.is_empty() {
+        return .None
+    }
+    if !viewer_uuid_raw.is_empty() {
+        if perm_nodes.lookup(hot_perm_node_key(viewer_uuid_raw, node)) is .Some(v) {
+            return .Some(v)
+        }
+    }
+    if !viewer_uuid_dashed.is_empty() && viewer_uuid_dashed != viewer_uuid_raw {
+        if perm_nodes.lookup(hot_perm_node_key(viewer_uuid_dashed, node)) is .Some(v) {
+            return .Some(v)
+        }
+    }
+    if !viewer_uuid_norm.is_empty()
+        && viewer_uuid_norm != viewer_uuid_raw
+        && viewer_uuid_norm != viewer_uuid_dashed {
+        if perm_nodes.lookup(hot_perm_node_key(viewer_uuid_norm, node)) is .Some(v) {
+            return .Some(v)
+        }
+    }
+    if !viewer_name.is_empty() {
+        if perm_nodes.lookup(hot_perm_node_key(viewer_name, node)) is .Some(v) {
+            return .Some(v)
+        }
+    }
+    if !viewer_name_lower.is_empty() && viewer_name_lower != viewer_name {
+        if perm_nodes.lookup(hot_perm_node_key(viewer_name_lower, node)) is .Some(v) {
+            return .Some(v)
+        }
+    }
+    perm_nodes.lookup(hot_perm_node_key("*", node))
+}
+
+priv fn hot_inheritance_grants(
+    inh: HotPermInheritance,
+    node: str,
+    perm_nodes: Map<str, bool>,
+    viewer_name: str,
+    viewer_uuid_raw: str,
+    viewer_uuid_dashed: str,
+    viewer_uuid_norm: str,
+    viewer_name_lower: str,
+) -> bool {
+    let .Some(first) = inh.parents.get_view(node) else {
+        return false
+    }
+    if first.is_empty() {
+        return false
+    }
+    let visited: Set<str> = Set.new()
+    let _ = visited.insert(xb_api.own_str(node))
+    let stack: Vec<str> = Vec.with_capacity(first.len())
+    for i in 0..first.len() {
+        stack.push(xb_api.own_str(first[i]))
+    }
+    while !stack.is_empty() {
+        let parent = stack.pop() catch { NotFound => break }
+        if !visited.insert(parent.clone()) {
+            continue
+        }
+        match hot_lookup_explicit_perm(
+            perm_nodes,
+            viewer_name,
+            viewer_uuid_raw,
+            viewer_uuid_dashed,
+            viewer_uuid_norm,
+            viewer_name_lower,
+            parent,
+        ) {
+            .Some(true) => return true,
+            .Some(false) => {
+                // Explicit denial prunes this branch: grandparents do not pass through.
+            },
+            .None => {
+                if inh.parents.get_view(parent) is .Some(grand) {
+                    for gi in 0..grand.len() {
+                        stack.push(xb_api.own_str(grand[gi]))
+                    }
+                }
+            },
+        }
+    }
+    false
+}
+
+/// One node entry inside a `[command-permissions]` rule with its cached manifest default.
+pub struct HotPermNodeRef {
+    pub node: str,
+    pub has_default: bool,
+    pub default: HotPermDefault,
+}
+
+/// One parsed `[command-permissions]` rule referencing its owning plugin's inheritance table.
+pub struct HotCommandPermRule {
+    pub path: Vec<str>,
+    pub nodes: Vec<HotPermNodeRef>,
+    pub parent: Option<str>,
+    pub op: u8,
+}
+
+/// Per-plugin permission tables and rules stored once per plugin inside `HotCommandRegistry`.
+pub struct HotCompiledPlugin {
+    pub name: str,
+    pub perm_defaults: Map<str, HotPermDefault>,
+    pub inheritance: HotPermInheritance,
+    pub perm_rules: Vec<HotCommandPermRule>,
+    pub denial_messages: Map<str, str>,
+}
+
+priv struct HotViewerIds {
+    name: str,
+    name_lower: str,
+    uuid_raw: str,
+    uuid_dashed: str,
+    uuid_norm: str,
+    op: u8,
+}
+
+priv fn make_viewer_ids(viewer_op: u8, viewer_name: str, viewer_uuid: str) -> HotViewerIds {
+    let name_trim = viewer_name.trim()
+    let name_lower = hot_ascii_lower_str(name_trim)
+    let uuid_trim = viewer_uuid.trim()
+    let uuid_norm = ac_uuid_norm(uuid_trim)
+    let uuid_dashed = if uuid_norm.len() == 32u64 {
+        "${uuid_norm[0u64..8u64]}-${uuid_norm[8u64..12u64]}-${uuid_norm[12u64..16u64]}-${uuid_norm[16u64..20u64]}-${uuid_norm[20u64..32u64]}"
+    } else {
+        hot_ascii_lower_str(uuid_trim)
+    }
+    HotViewerIds {
+        name: xb_api.own_str(name_trim),
+        name_lower,
+        uuid_raw: xb_api.own_str(uuid_trim),
+        uuid_dashed,
+        uuid_norm,
+        op: viewer_op,
+    }
+}
+
+/// Evaluates one `[command-permissions]` rule matching `beichen-commands/src/parser.rs`
+/// `plugin_permission_allows` + `beichen-state/src/permissions.rs` `permission_verdict_inherited`.
+pub fn hot_eval_permission_rule(
+    plugin: HotCompiledPlugin,
+    rule: HotCommandPermRule,
+    viewer_op: u8,
+    viewer_name: str,
+    viewer_uuid: str,
+    perm_nodes: Map<str, bool>,
+) -> bool {
+    let v = make_viewer_ids(viewer_op, viewer_name, viewer_uuid)
+    eval_perm_rule_with_ids(plugin, rule, v, perm_nodes)
+}
+
+priv fn eval_perm_rule_with_ids(
+    plugin: HotCompiledPlugin,
+    rule: HotCommandPermRule,
+    v: HotViewerIds,
+    perm_nodes: Map<str, bool>,
+) -> bool {
+    let op_ok = v.op >= rule.op
+    for i in 0..rule.nodes.len() {
+        let nr = rule.nodes[i]
+        let exact = hot_lookup_explicit_perm(
+            perm_nodes,
+            v.name,
+            v.uuid_raw,
+            v.uuid_dashed,
+            v.uuid_norm,
+            v.name_lower,
+            nr.node,
+        )
+        if exact.is_none() {
+            if rule.parent is .Some(pnode) {
+                exact = hot_lookup_explicit_perm(
+                    perm_nodes,
+                    v.name,
+                    v.uuid_raw,
+                    v.uuid_dashed,
+                    v.uuid_norm,
+                    v.name_lower,
+                    pnode,
+                )
+            }
+        }
+        let allowed = match exact {
+            .Some(b) => b,
+            .None => {
+                if hot_inheritance_grants(
+                    plugin.inheritance,
+                    nr.node,
+                    perm_nodes,
+                    v.name,
+                    v.uuid_raw,
+                    v.uuid_dashed,
+                    v.uuid_norm,
+                    v.name_lower,
+                ) {
+                    true
+                } else if nr.has_default {
+                    match nr.default {
+                        .True => true,
+                        .False => false,
+                        .Op => op_ok,
+                    }
+                } else {
+                    op_ok
+                }
+            },
+        }
+        if allowed {
+            return true
+        }
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// Compiled flat-arena command registry (cached across ticks & viewers)
+// ---------------------------------------------------------------------------
+
+/// One compiled node in `HotCommandRegistry`'s flat arena.
+pub struct HotCompiledNode {
+    pub kind: xb_proto.CmdNodeKind,
+    pub name: str,
+    pub executable: bool,
+    pub restricted: bool,
+    pub op: u8,
+    pub parser_id: i32,
+    pub props: Vec<u8>,
+    pub ask_server: bool,
+    pub plugin_idx: i64,
+    pub perm_rule_idx: i64,
+    pub denied_message: Option<str>,
+    pub children: Vec<u64>,
+    pub lit_map: Option<Map<str, u64>>,
+}
+
+/// One root entry registered across loaded plugins (first owning plugin wins).
+pub struct HotCompiledRoot {
+    pub name: str,
+    pub node_idx: u64,
+    pub plugin_idx: u64,
+    pub replaces_builtin: bool,
+    pub is_builtin: bool,
+    pub alias_target: str,
+    pub hidden_from_tree: bool,
+}
+
+/// Returns `true` when `name` is a registered plugin root marked hidden from
+/// command trees and suggestions via the owning manifest's `"hidden-roots"`.
+pub fn hot_is_hidden_root(reg: HotCommandRegistry, name: str) -> bool {
+    if reg.roots.is_empty() || name.is_empty() {
+        return false
+    }
+    let key = hot_unicode_lower_str(name)
+    let .Some(rpos) = reg.root_index.lookup(key) else {
+        return false
+    }
+    if rpos >= reg.roots.len() {
+        return false
+    }
+    reg.roots[rpos].hidden_from_tree
+}
+
+/// Cached, pre-parsed command registry across all loaded Tier-B plugins.
+/// Call `reg.sync(mgr)` before use: unchanged schemas return immediately with
+/// zero JSON parsing and zero schema cloning.
+pub struct HotCommandRegistry {
+    pub initialized: bool,
+    pub fingerprint: u64,
+    pub digests: Vec<xb_plugins.LoadedCommandSchemaDigest>,
+    pub plugins: Vec<HotCompiledPlugin>,
+    pub roots: Vec<HotCompiledRoot>,
+    pub root_index: Map<str, u64>,
+    pub nodes: Vec<HotCompiledNode>,
+    /// Same indices as `nodes`; compiled once, not rebuilt for each player command.
+    pub grammar: xb_commands.OcmTree,
+}
+
+/// Result of `filter_hot_suggestions`: UTF-16 replacement span + filtered deduped completions.
+@derive(Show)
+pub struct HotSuggestionReply {
+    pub start: i32,
+    pub length: i32,
+    pub suggestions: Vec<str>,
+}
+
+pub fn HotCommandRegistry.empty() -> HotCommandRegistry {
+    let root_node = HotCompiledNode {
+        kind: xb_proto.CmdNodeKind.Root,
+        name: "",
+        executable: false,
+        restricted: false,
+        op: 0u8,
+        parser_id: 0,
+        props: [],
+        ask_server: false,
+        plugin_idx: -1i64,
+        perm_rule_idx: -1i64,
+        denied_message: .None,
+        children: [],
+        lit_map: .None,
+    }
+    HotCommandRegistry {
+        initialized: false,
+        fingerprint: 0u64,
+        digests: [],
+        plugins: [],
+        roots: [],
+        root_index: Map.new(),
+        nodes: [move root_node],
+        grammar: xb_commands.OcmTree { nodes: [xb_commands.ocm_empty_node("", false)], ok: true },
+    }
+}
+
+pub fn HotCommandRegistry.is_empty(reg: HotCommandRegistry) -> bool {
+    reg.roots.is_empty()
+}
+
+priv fn digests_equal(
+    a: [xb_plugins.LoadedCommandSchemaDigest],
+    b: [xb_plugins.LoadedCommandSchemaDigest],
+) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        if a[i].plugin_name != b[i].plugin_name
+            || a[i].revision != b[i].revision
+            || a[i].len != b[i].len
+            || a[i].hash != b[i].hash {
+            return false
+        }
+    }
+    true
+}
+
+/// Synchronizes `reg` with `mgr`'s active command schemas. Returns `true` when
+/// the registry was rebuilt, or `false` on a zero-parse, zero-clone cache hit.
+pub fn HotCommandRegistry.sync(
+    mut reg: HotCommandRegistry,
+    mgr: xb_plugins.HotPluginManager,
+) -> bool {
+    let fp = mgr.command_schemas_fingerprint()
+    if reg.initialized && reg.fingerprint == fp {
+        let cur_digests = mgr.loaded_command_schema_digests()
+        if digests_equal(reg.digests.view_of(), cur_digests.view_of()) {
+            return false
+        }
+    }
+    let schemas = mgr.loaded_command_schemas()
+    let digests = mgr.loaded_command_schema_digests()
+    let rebuilt = compile_hot_command_registry(schemas.view_of())
+    rebuilt.initialized = true
+    rebuilt.fingerprint = fp
+    rebuilt.digests = move digests
+    reg = move rebuilt
+    true
+}
+
+/// One-shot effect-free builder from `HotPluginManager` (prefer `HotCommandRegistry.sync`
+/// on hot paths / repeated calls).
+pub fn build_hot_command_registry(mgr: xb_plugins.HotPluginManager) -> HotCommandRegistry {
+    let reg = HotCommandRegistry.empty()
+    let _ = reg.sync(mgr)
+    reg
+}
+
+// ---------------------------------------------------------------------------
+// Manifest JSON parsing & flat-arena compilation
+// ---------------------------------------------------------------------------
+
+priv struct ParsedSubDenial {
+    path: Vec<str>,
+    message: str,
+}
+
+priv struct ParsedCmdEntry {
+    name: str,
+    op: u8,
+    replaces_builtin: bool,
+    restricted: bool,
+    executable: bool,
+    denied: Option<str>,
+    aliases: Vec<str>,
+    literals: Vec<str>,
+    tree: Vec<HotManifestArg>,
+    subs: Vec<HotManifestSub>,
+    sub_denials: Vec<ParsedSubDenial>,
+}
+
+priv fn parse_perm_default_str(s: str) -> Option<HotPermDefault> {
+    let t = s.trim()
+    if t == "true" {
+        .Some(HotPermDefault.True)
+    } else if t == "false" {
+        .Some(HotPermDefault.False)
+    } else if t == "op" {
+        .Some(HotPermDefault.Op)
+    } else {
+        .None
+    }
+}
+
+priv fn parse_manifest_denied_str(v: view std.json.Value) -> Option<str> {
+    if hot_json_field_str(v, "denied") is .Some(msg)
+        && !msg.trim().is_empty() && msg.len() <= 512u64
+        && !msg.contains("\n") && !msg.contains("\r") {
+        .Some(move msg)
+    } else {
+        .None
+    }
+}
+
+priv fn parse_manifest_sub_denials(entry_v: view std.json.Value) -> Vec<ParsedSubDenial> {
+    let .Some(raw_subs) = entry_v.get_view("sub") else {
+        return []
+    }
+    let out: Vec<ParsedSubDenial> = []
+    match raw_subs {
+        .List { items } => {
+            for i in 0..items.len() {
+                let sv = items[i]
+                if !sv.is_object() {
+                    continue
+                }
+                let .Some(msg) = parse_manifest_denied_str(sv) else {
+                    continue
+                }
+                let .Some(path_raw) = hot_json_field_str(sv, "path") else {
+                    continue
+                }
+                let words = hot_split_unicode_ws(path_raw)
+                if words.is_empty() {
+                    continue
+                }
+                let valid_path = true
+                for wi in 0..words.len() {
+                    let w = words[wi]
+                    for c in w.chars() {
+                        if !hot_is_unicode_word_char(c, false) {
+                            valid_path = false
+                            break
+                        }
+                    }
+                    if !valid_path {
+                        break
+                    }
+                }
+                if valid_path {
+                    out.push(ParsedSubDenial { path: move words, message: move msg })
+                }
+            }
+        },
+        _ => {},
+    }
+    out
+}
+
+priv fn parse_manifest_permissions(
+    doc_v: view std.json.Value,
+) -> (Map<str, HotPermDefault>, HotPermInheritance, Map<str, str>) {
+    let denial_messages: Map<str, str> = Map.new()
+    let defaults: Map<str, HotPermDefault> = Map.new()
+    let children_map: Map<str, Vec<str>> = Map.new()
+    let .Some(perms_v) = doc_v.get_view("permissions") else {
+        return (defaults, HotPermInheritance.empty(), denial_messages)
+    }
+    match perms_v {
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                let .Some(node_name) = hot_normalize_perm_node(keys[i]) else {
+                    continue
+                }
+                let rv = values[i]
+                match rv {
+                    .Str { value } => {
+                        if parse_perm_default_str(value) is .Some(d) {
+                            defaults.insert(node_name, d)
+                        }
+                    },
+                    .Object { .. } => {
+                        let rejected = false
+                        if rv.get_view("default") is .Some(dv) {
+                            match dv {
+                                .Str { value } => {
+                                    match parse_perm_default_str(value) {
+                                        .Some(d) => defaults.insert(node_name.clone(), d),
+                                        .None => rejected = true,
+                                    }
+                                },
+                                _ => rejected = true,
+                            }
+                        }
+                        if rejected {
+                            continue
+                        }
+                        if parse_manifest_denied_str(rv) is .Some(msg) {
+                            denial_messages.insert(node_name.clone(), move msg)
+                        }
+                        if rv.get_view("children") is .Some(cv) {
+                            match cv {
+                                .List { items } => {
+                                    let list: Vec<str> = []
+                                    for ci in 0..items.len() {
+                                        let .Some(raw_k) = items[ci].as_str() else {
+                                            continue
+                                        }
+                                        let .Some(k) = hot_normalize_perm_node(raw_k) else {
+                                            continue
+                                        }
+                                        if k != node_name && !list.contains(k) {
+                                            list.push(move k)
+                                        }
+                                    }
+                                    if !list.is_empty() {
+                                        children_map.insert(node_name, move list)
+                                    }
+                                },
+                                _ => {},
+                            }
+                        }
+                    },
+                    _ => {},
+                }
+            }
+        },
+        _ => {},
+    }
+    let inh = HotPermInheritance.from_children(children_map)
+    (defaults, inh, denial_messages)
+}
+
+priv fn parse_manifest_command_permissions(
+    doc_v: view std.json.Value,
+    defaults: Map<str, HotPermDefault>,
+) -> Vec<HotCommandPermRule> {
+    let raw_cp = match doc_v.get_view("command-permissions") {
+        .Some(v) => v,
+        .None => match doc_v.get_view("command_permissions") {
+            .Some(v2) => v2,
+            .None => return [],
+        },
+    }
+    let op_raw: Option<view std.json.Value> = match doc_v.get_view("command-permission-op") {
+        .Some(v) => .Some(v),
+        .None => doc_v.get_view("command_permission_op"),
+    }
+    let default_op: u8 = match op_raw {
+        .Some(ov) => match hot_json_i64_strict(ov) {
+            .Some(n) if n >= 1i64 && n <= 4i64 => n.to_u8(),
+            _ => 1u8,
+        },
+        .None => 1u8,
+    }
+    let out: Vec<HotCommandPermRule> = []
+    match raw_cp {
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                let raw_words = hot_split_unicode_ws(keys[i])
+                if raw_words.is_empty() {
+                    continue
+                }
+                let words: Vec<str> = Vec.with_capacity(raw_words.len())
+                for wi in 0..raw_words.len() {
+                    words.push(hot_unicode_lower_str(raw_words[wi]))
+                }
+                let rv = values[i]
+                let node_names: Vec<str> = []
+                let parent_opt: Option<str> = .None
+                let valid = false
+                match rv {
+                    .Str { value } => {
+                        if hot_normalize_perm_node(value) is .Some(n) {
+                            node_names.push(move n)
+                            valid = true
+                        }
+                    },
+                    .List { items } => {
+                        valid = items.len() > 0u64
+                        for li in 0..items.len() {
+                            match items[li].as_str() {
+                                .Some(s) => {
+                                    if hot_normalize_perm_node(s) is .Some(n) {
+                                        node_names.push(move n)
+                                    } else {
+                                        valid = false
+                                        break
+                                    }
+                                },
+                                .None => {
+                                    valid = false
+                                    break
+                                },
+                            }
+                        }
+                    },
+                    .Object { .. } => {
+                        let nv = hot_json_field_str(rv, "node")
+                        let pv = hot_json_field_str(rv, "parent")
+                        if nv is .Some(ns) {
+                            if pv is .Some(ps) {
+                                if hot_normalize_perm_node(ns) is .Some(nn) {
+                                    if hot_normalize_perm_node(ps) is .Some(pn) {
+                                        node_names.push(move nn)
+                                        parent_opt = .Some(move pn)
+                                        valid = true
+                                    }
+                                }
+                            }
+                        }
+                    },
+                    _ => {},
+                }
+                if !valid || node_names.is_empty() {
+                    continue
+                }
+                let refs: Vec<HotPermNodeRef> = Vec.with_capacity(node_names.len())
+                for ni in 0..node_names.len() {
+                    let nn = node_names[ni]
+                    match defaults.lookup(nn) {
+                        .Some(d) => refs.push(HotPermNodeRef {
+                            node: xb_api.own_str(nn),
+                            has_default: true,
+                            default: d,
+                        }),
+                        .None => refs.push(HotPermNodeRef {
+                            node: xb_api.own_str(nn),
+                            has_default: false,
+                            default: HotPermDefault.Op,
+                        }),
+                    }
+                }
+                out.push(HotCommandPermRule {
+                    path: move words,
+                    nodes: move refs,
+                    parent: parent_opt,
+                    op: default_op,
+                })
+            }
+        },
+        _ => {},
+    }
+    out
+}
+
+priv fn parse_manifest_op_field(entry_v: view std.json.Value) -> u8 {
+    let .Some(ov) = entry_v.get_view("op") else {
+        return 0u8
+    }
+    match hot_json_i64_strict(ov) {
+        .Some(n) => {
+            if n < 0i64 {
+                0u8
+            } else if n > 4i64 {
+                4u8
+            } else {
+                n.to_u8()
+            }
+        },
+        .None => 0u8,
+    }
+}
+
+priv fn parse_manifest_replaces_field(entry_v: view std.json.Value) -> bool {
+    let rv = match entry_v.get_view("replaces-builtin") {
+        .Some(v) => v,
+        .None => match entry_v.get_view("replaces_builtin") {
+            .Some(v2) => v2,
+            .None => return false,
+        },
+    }
+    match rv {
+        .Bool { value } => value,
+        _ => false,
+    }
+}
+
+priv fn parse_manifest_bool_default(entry_v: view std.json.Value, key: str, default_val: bool) -> bool {
+    match entry_v.get_view(key) {
+        .Some(v) => match v {
+            .Bool { value } => value,
+            _ => default_val,
+        },
+        .None => default_val,
+    }
+}
+
+priv fn parse_manifest_hidden_roots(doc_v: view std.json.Value) -> Set<str> {
+    let out: Set<str> = Set.new()
+    let .Some(hv) = doc_v.get_view("hidden-roots") else {
+        return out
+    }
+    match hv {
+        .List { items } => {
+            for i in 0..items.len() {
+                let .Some(raw) = items[i].as_str() else {
+                    continue
+                }
+                if hot_validate_command_name(raw) is .Some(name) {
+                    let _ = out.insert(move name)
+                }
+            }
+        },
+        _ => {},
+    }
+    out
+}
+
+priv fn parse_manifest_literals_field(entry_v: view std.json.Value) -> Vec<str> {
+    let .Some(lv) = entry_v.get_view("literals") else {
+        return []
+    }
+    let out: Vec<str> = []
+    match lv {
+        .List { items } => {
+            for i in 0..items.len() {
+                let .Some(raw) = items[i].as_str() else {
+                    continue
+                }
+                let trimmed = raw.trim()
+                let slash_start: u64 = 0u64
+                while slash_start < trimmed.len() && trimmed.byte(slash_start) == 47u8 {
+                    slash_start += 1u64
+                }
+                let word = if slash_start > 0u64 {
+                    hot_unicode_lower_str(trimmed[slash_start..trimmed.len()])
+                } else {
+                    hot_unicode_lower_str(trimmed)
+                }
+                if !word.is_empty() && !out.contains(word) {
+                    out.push(move word)
+                }
+            }
+        },
+        _ => {},
+    }
+    out
+}
+
+priv fn parse_manifest_aliases_field(entry_v: view std.json.Value, self_name: str) -> Vec<str> {
+    let .Some(av) = entry_v.get_view("aliases") else {
+        return []
+    }
+    let out: Vec<str> = []
+    match av {
+        .List { items } => {
+            for i in 0..items.len() {
+                let .Some(raw) = items[i].as_str() else {
+                    continue
+                }
+                let trimmed = raw.trim()
+                let stripped: str = if trimmed.starts_with("/") {
+                    xb_api.own_str(trimmed[1u64..trimmed.len()])
+                } else {
+                    xb_api.own_str(trimmed)
+                }
+                let .Some(alias) = hot_validate_command_name(stripped) else {
+                    continue
+                }
+                if alias != self_name && !out.contains(alias) {
+                    out.push(move alias)
+                }
+            }
+        },
+        _ => {},
+    }
+    out
+}
+
+priv fn parse_cmd_object(name_raw: str, entry_v: view std.json.Value) -> Option<ParsedCmdEntry> {
+    if !entry_v.is_object() {
+        return .None
+    }
+    let .Some(name) = hot_validate_command_name(name_raw) else {
+        return .None
+    }
+    let op = parse_manifest_op_field(entry_v)
+    let replaces_builtin = parse_manifest_replaces_field(entry_v)
+    let restricted = parse_manifest_bool_default(entry_v, "restricted", false)
+    let executable = parse_manifest_bool_default(entry_v, "exec", true)
+    let denied = parse_manifest_denied_str(entry_v)
+    let aliases = parse_manifest_aliases_field(entry_v, name)
+    let literals = parse_manifest_literals_field(entry_v)
+    let (tree, _ok) = parse_hot_manifest_args(entry_v, false)
+    let subs = parse_hot_manifest_subs(entry_v)
+    let sub_denials = parse_manifest_sub_denials(entry_v)
+    .Some(ParsedCmdEntry {
+        name,
+        op,
+        replaces_builtin,
+        restricted,
+        executable,
+        denied,
+        aliases: move aliases,
+        literals: move literals,
+        tree: move tree,
+        subs: move subs,
+        sub_denials: move sub_denials,
+    })
+}
+
+priv fn hot_cmp_str_bytes(a: str, b: str) -> Ordering {
+    let al = a.len()
+    let bl = b.len()
+    let lim = if al < bl { al } else { bl }
+    for i in 0..lim {
+        let ca = a.byte(i)
+        let cb = b.byte(i)
+        if ca < cb {
+            return Ordering.Less
+        }
+        if ca > cb {
+            return Ordering.Greater
+        }
+    }
+    if al < bl {
+        Ordering.Less
+    } else if al > bl {
+        Ordering.Greater
+    } else {
+        Ordering.Equal
+    }
+}
+
+priv fn push_cmd_entry_dedup(
+    mut entries: Vec<ParsedCmdEntry>,
+    mut seen: Map<str, u64>,
+    move entry: ParsedCmdEntry,
+) {
+    if seen.lookup(entry.name) is .Some(idx) {
+        if entry.op > entries[idx].op {
+            entries[idx].op = entry.op
+        }
+        if entry.replaces_builtin {
+            entries[idx].replaces_builtin = true
+        }
+        if entry.restricted {
+            entries[idx].restricted = true
+        }
+        if entry.executable {
+            entries[idx].executable = true
+        }
+        if entries[idx].denied.is_none() && entry.denied is .Some(msg) {
+            entries[idx].denied = .Some(xb_api.own_str(msg))
+        }
+        for i in 0..entry.aliases.len() {
+            let alias = xb_api.own_str(entry.aliases[i])
+            if alias != entries[idx].name && !entries[idx].aliases.contains(alias) {
+                entries[idx].aliases.push(move alias)
+            }
+        }
+        for i in 0..entry.literals.len() {
+            let lit = xb_api.own_str(entry.literals[i])
+            if !entries[idx].literals.contains(lit) {
+                entries[idx].literals.push(move lit)
+            }
+        }
+        if !entry.tree.is_empty() {
+            let new_tree = std.mem.replace(mut entry.tree, [])
+            entries[idx].tree = move new_tree
+        }
+        if !entry.subs.is_empty() {
+            let incoming = std.mem.replace(mut entry.subs, [])
+            let rev: Vec<HotManifestSub> = Vec.with_capacity(incoming.len())
+            while !incoming.is_empty() {
+                let s = incoming.pop() catch { NotFound => break }
+                rev.push(move s)
+            }
+            while !rev.is_empty() {
+                let s = rev.pop() catch { NotFound => break }
+                entries[idx].subs.push(move s)
+            }
+        }
+        if !entry.sub_denials.is_empty() {
+            let incoming_d = std.mem.replace(mut entry.sub_denials, [])
+            let rev_d: Vec<ParsedSubDenial> = Vec.with_capacity(incoming_d.len())
+            while !incoming_d.is_empty() {
+                let sd = incoming_d.pop() catch { NotFound => break }
+                rev_d.push(move sd)
+            }
+            while !rev_d.is_empty() {
+                let sd = rev_d.pop() catch { NotFound => break }
+                entries[idx].sub_denials.push(move sd)
+            }
+        }
+        return
+    }
+    let idx = entries.len()
+    seen.insert(entry.name.clone(), idx)
+    entries.push(move entry)
+}
+
+priv fn parse_manifest_commands(doc_v: view std.json.Value) -> Vec<ParsedCmdEntry> {
+    let entries: Vec<ParsedCmdEntry> = []
+    let seen: Map<str, u64> = Map.new()
+
+    if doc_v.get_view("commands") is .Some(cmds_v) {
+        match cmds_v {
+            .List { items } => {
+                for i in 0..items.len() {
+                    let iv = items[i]
+                    match iv {
+                        .Str { value } => {
+                            if hot_validate_command_name(value) is .Some(name) {
+                                push_cmd_entry_dedup(mut entries, mut seen, ParsedCmdEntry {
+                                    name,
+                                    op: 0u8,
+                                    replaces_builtin: false,
+                                    restricted: false,
+                                    executable: true,
+                                    denied: .None,
+                                    aliases: [],
+                                    literals: [],
+                                    tree: [],
+                                    subs: [],
+                                    sub_denials: [],
+                                })
+                            }
+                        },
+                        .Object { .. } => {
+                            if hot_json_field_str(iv, "name") is .Some(nm) {
+                                if parse_cmd_object(nm, iv) is .Some(entry) {
+                                    push_cmd_entry_dedup(mut entries, mut seen, move entry)
+                                }
+                            }
+                        },
+                        _ => {},
+                    }
+                }
+            },
+            .Object { keys, values } => {
+                for i in 0..keys.len() {
+                    if parse_cmd_object(keys[i], values[i]) is .Some(entry) {
+                        push_cmd_entry_dedup(mut entries, mut seen, move entry)
+                    }
+                }
+            },
+            _ => {},
+        }
+    }
+
+    if doc_v.get_view("command") is .Some(cmd_v) {
+        match cmd_v {
+            .List { items } => {
+                for i in 0..items.len() {
+                    let iv = items[i]
+                    if hot_json_field_str(iv, "name") is .Some(nm) {
+                        if parse_cmd_object(nm, iv) is .Some(entry) {
+                            push_cmd_entry_dedup(mut entries, mut seen, move entry)
+                        }
+                    }
+                }
+            },
+            .Object { .. } => {
+                if hot_json_field_str(cmd_v, "name") is .Some(nm) {
+                    if parse_cmd_object(nm, cmd_v) is .Some(entry) {
+                        push_cmd_entry_dedup(mut entries, mut seen, move entry)
+                    }
+                }
+            },
+            _ => {},
+        }
+    }
+
+    if entries.len() <= 1u64 {
+        return entries
+    }
+    let names: Vec<str> = Vec.with_capacity(entries.len())
+    for i in 0..entries.len() {
+        names.push(entries[i].name.clone())
+    }
+    names.sort_by { a, b =>
+        hot_cmp_str_bytes(a, b)
+    }
+    let sorted: Vec<ParsedCmdEntry> = Vec.with_capacity(names.len())
+    for i in 0..names.len() {
+        if seen.lookup(names[i]) is .Some(idx) {
+            let moved = std.mem.replace(mut entries[idx], ParsedCmdEntry {
+                name: "",
+                op: 0u8,
+                replaces_builtin: false,
+                restricted: false,
+                executable: false,
+                denied: .None,
+                aliases: [],
+                literals: [],
+                tree: [],
+                subs: [],
+                sub_denials: [],
+            })
+            sorted.push(move moved)
+        }
+    }
+    sorted
+}
+
+priv fn bytes_equal(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn compiled_add_child_edge(mut reg: HotCommandRegistry, parent_idx: u64, child_idx: u64, is_lit: bool, lit_name: str) {
+    reg.nodes[parent_idx].children.push(child_idx)
+    if is_lit {
+        let len_now = reg.nodes[parent_idx].children.len()
+        let existing_map = std.mem.replace(mut reg.nodes[parent_idx].lit_map, .None)
+        let .Some(lm) = existing_map else {
+            if len_now >= 8u64 {
+                let lm: Map<str, u64> = Map.new()
+                for ci in 0..len_now {
+                    let c = reg.nodes[parent_idx].children[ci]
+                    if reg.nodes[c].kind == xb_proto.CmdNodeKind.Literal {
+                        lm.insert(reg.nodes[c].name.clone(), c)
+                    }
+                }
+                reg.nodes[parent_idx].lit_map = .Some(move lm)
+            }
+            return
+        }
+        lm.insert(xb_api.own_str(lit_name), child_idx)
+        reg.nodes[parent_idx].lit_map = .Some(move lm)
+    }
+}
+
+priv fn compiled_find_lit_child(reg: HotCommandRegistry, parent_idx: u64, word: str) -> Option<u64> {
+    if reg.nodes[parent_idx].lit_map is .Some(lm) {
+        return lm.lookup(word)
+    }
+    let kids = reg.nodes[parent_idx].children.view_of()
+    for i in 0..kids.len() {
+        let c = kids[i]
+        if reg.nodes[c].kind == xb_proto.CmdNodeKind.Literal && reg.nodes[c].name == word {
+            return .Some(c)
+        }
+    }
+    .None
+}
+
+priv fn compiled_find_lit_child_ic(reg: HotCommandRegistry, parent_idx: u64, word: str) -> Option<u64> {
+    let low = hot_unicode_lower_str(word)
+    if compiled_find_lit_child(reg, parent_idx, low) is .Some(idx) {
+        return .Some(idx)
+    }
+    let kids = reg.nodes[parent_idx].children.view_of()
+    for i in 0..kids.len() {
+        let c = kids[i]
+        if reg.nodes[c].kind == xb_proto.CmdNodeKind.Literal
+            && hot_eq_ignore_case_unicode(reg.nodes[c].name, word) {
+            return .Some(c)
+        }
+    }
+    .None
+}
+
+priv fn compiled_find_arg_child(
+    reg: HotCommandRegistry,
+    parent_idx: u64,
+    name: str,
+    parser_id: i32,
+    props: [u8],
+) -> Option<u64> {
+    let kids = reg.nodes[parent_idx].children.view_of()
+    for i in 0..kids.len() {
+        let c = kids[i]
+        if reg.nodes[c].kind == xb_proto.CmdNodeKind.Argument
+            && reg.nodes[c].name == name
+            && reg.nodes[c].parser_id == parser_id
+            && bytes_equal(reg.nodes[c].props.view_of(), props) {
+            return .Some(c)
+        }
+    }
+    .None
+}
+
+priv fn compiled_ensure_lit(
+    mut reg: HotCommandRegistry,
+    parent_idx: u64,
+    name: str,
+    op: u8,
+    executable: bool,
+    restricted: bool,
+    plugin_idx: u64,
+) -> u64 {
+    if compiled_find_lit_child(reg, parent_idx, name) is .Some(existing) {
+        if executable {
+            reg.nodes[existing].executable = true
+        }
+        if restricted {
+            reg.nodes[existing].restricted = true
+        }
+        return existing
+    }
+    let idx = reg.nodes.len()
+    reg.nodes.push(HotCompiledNode {
+        kind: xb_proto.CmdNodeKind.Literal,
+        name: xb_api.own_str(name),
+        executable,
+        restricted,
+        op,
+        parser_id: 0,
+        props: [],
+        ask_server: false,
+        plugin_idx: plugin_idx.to_i64(),
+        perm_rule_idx: -1i64,
+        denied_message: .None,
+        children: [],
+        lit_map: .None,
+    })
+    reg.grammar.nodes.push(xb_commands.ocm_empty_node(name, true))
+    compiled_add_child_edge(mut reg, parent_idx, idx, true, name)
+    idx
+}
+
+priv fn compiled_ensure_arg(
+    mut reg: HotCommandRegistry,
+    parent_idx: u64,
+    name: str,
+    kind: HotArgKind,
+    parser_id: i32,
+    move props: Vec<u8>,
+    ask_server: bool,
+    op: u8,
+    executable: bool,
+    restricted: bool,
+    plugin_idx: u64,
+) -> u64 {
+    if compiled_find_arg_child(reg, parent_idx, name, parser_id, props.view_of()) is .Some(existing) {
+        if executable {
+            reg.nodes[existing].executable = true
+        }
+        if restricted {
+            reg.nodes[existing].restricted = true
+        }
+        return existing
+    }
+    let idx = reg.nodes.len()
+    reg.nodes.push(HotCompiledNode {
+        kind: xb_proto.CmdNodeKind.Argument,
+        name: xb_api.own_str(name),
+        executable,
+        restricted,
+        op,
+        parser_id,
+        props: move props,
+        ask_server,
+        plugin_idx: plugin_idx.to_i64(),
+        perm_rule_idx: -1i64,
+        denied_message: .None,
+        children: [],
+        lit_map: .None,
+    })
+    reg.grammar.nodes.push(hot_arg_node(name, kind))
+    compiled_add_child_edge(mut reg, parent_idx, idx, false, "")
+    idx
+}
+
+priv fn compiled_has_greedy_child(reg: HotCommandRegistry, parent_idx: u64, greedy_id: i32) -> bool {
+    let kids = reg.nodes[parent_idx].children.view_of()
+    for i in 0..kids.len() {
+        let c = kids[i]
+        if reg.nodes[c].kind == xb_proto.CmdNodeKind.Argument && reg.nodes[c].parser_id == greedy_id {
+            return true
+        }
+    }
+    false
+}
+
+priv fn compiled_ensure_greedy_args(
+    mut reg: HotCommandRegistry,
+    parent_idx: u64,
+    op: u8,
+    plugin_idx: u64,
+) {
+    let greedy_id = xb_proto.command_argument_type_id("minecraft:greedy_string")
+    if compiled_has_greedy_child(reg, parent_idx, greedy_id) {
+        return
+    }
+    let empty_props: Vec<u8> = []
+    let _ = compiled_ensure_arg(
+        mut reg,
+        parent_idx,
+        "args",
+        .Greedy,
+        greedy_id,
+        move empty_props,
+        true,
+        op,
+        true,
+        false,
+        plugin_idx,
+    )
+}
+
+priv fn compiled_attach_arg_chain(
+    mut reg: HotCommandRegistry,
+    start_parent: u64,
+    op: u8,
+    plugin_idx: u64,
+    args: [HotManifestArg],
+) {
+    if args.is_empty() {
+        return
+    }
+    let parent = start_parent
+    let last = args.len() - 1u64
+    for i in 0..args.len() {
+        let a = args[i]
+        if a.optional {
+            // Optional argument allows executing at the immediately preceding node.
+            reg.nodes[parent].executable = true
+        }
+        let wire = encode_hot_arg_wire(a.kind)
+        let ask = if a.has_ask_override { a.ask_override } else { wire.ask_server }
+        let exec = a.executable || i == last
+        let node = compiled_ensure_arg(
+            mut reg,
+            parent,
+            a.name,
+            a.kind,
+            wire.parser_id,
+            move wire.props,
+            ask,
+            op,
+            exec,
+            a.restricted,
+            plugin_idx,
+        )
+        parent = node
+    }
+}
+
+priv fn hot_collect_builtin_roots() -> Set<str> {
+    let out: Set<str> = Set.new()
+    let spec = xb_commands.build_command_tree()
+    for i in 0..spec.children.len() {
+        if spec.children[i].kind == xb_commands.CommandNodeKind.Literal {
+            let name = hot_unicode_lower_str(spec.children[i].name)
+            if !name.is_empty() {
+                let _ = out.insert(move name)
+            }
+        }
+    }
+    let extras = xb_commands.extra_command_roots()
+    for i in 0..extras.len() {
+        let name = hot_unicode_lower_str(extras[i])
+        if !name.is_empty() {
+            let _ = out.insert(move name)
+        }
+    }
+    out
+}
+
+/// Parses and compiles a slice of loaded plugin command schema JSON payloads into
+/// a single flat-arena `HotCommandRegistry`. Invalid JSON entries are ignored safely.
+pub fn compile_hot_command_registry(schemas: [xb_plugins.LoadedCommandSchema]) -> HotCommandRegistry {
+    let reg = HotCommandRegistry.empty()
+    if schemas.is_empty() {
+        return reg
+    }
+    let builtin_roots = hot_collect_builtin_roots()
+    for si in 0..schemas.len() {
+        let s = schemas[si]
+        if s.schema_json.is_empty() {
+            continue
+        }
+        let doc_opt: Option<std.json.Value> = try {
+            .Some(std.json.Value.parse(s.schema_json)?)
+        } catch {
+            std.json.Bad { .. } => .None,
+        }
+        let .Some(doc) = doc_opt else {
+            continue
+        }
+        if !doc.is_object() {
+            continue
+        }
+        let plugin_name = if !s.plugin_name.is_empty() {
+            xb_api.own_str(s.plugin_name)
+        } else {
+            hot_json_field_str(doc, "plugin")
+                ?? hot_json_field_str(doc, "name")
+                ?? ""
+        }
+        let (perm_defaults, inheritance, denial_messages) = parse_manifest_permissions(doc)
+        let perm_rules = parse_manifest_command_permissions(doc, perm_defaults)
+        let hidden_roots = parse_manifest_hidden_roots(doc)
+        let cmd_entries = parse_manifest_commands(doc)
+        if cmd_entries.is_empty() {
+            continue
+        }
+        let plugin_idx = reg.plugins.len()
+        reg.plugins.push(HotCompiledPlugin {
+            name: move plugin_name,
+            perm_defaults,
+            inheritance,
+            perm_rules,
+            denial_messages,
+        })
+
+        let owned_roots: Set<str> = Set.new()
+        let replaced_roots: Set<str> = Set.new()
+        for ci in 0..cmd_entries.len() {
+            let entry = cmd_entries[ci]
+            // First plugin declaring a root keeps it (exact R parity).
+            if reg.root_index.contains(entry.name) {
+                continue
+            }
+            let is_builtin = builtin_roots.contains(entry.name)
+            if is_builtin && !entry.replaces_builtin {
+                // Builtin wins when replaces-builtin is not enabled; do not reserve
+                // `root_index` so a later plugin with replaces-builtin = true can merge.
+                continue
+            }
+            let merge_builtin = is_builtin && entry.replaces_builtin
+            let root_idx = compiled_ensure_lit(
+                mut reg,
+                0u64,
+                entry.name,
+                entry.op,
+                entry.executable,
+                entry.restricted,
+                plugin_idx,
+            )
+            let rpos = reg.roots.len()
+            reg.root_index.insert(entry.name.clone(), rpos)
+            reg.roots.push(HotCompiledRoot {
+                name: entry.name.clone(),
+                node_idx: root_idx,
+                plugin_idx,
+                replaces_builtin: entry.replaces_builtin,
+                is_builtin,
+                alias_target: "",
+                hidden_from_tree: hidden_roots.contains(entry.name),
+            })
+            let _ = owned_roots.insert(entry.name.clone())
+            if merge_builtin {
+                let _ = replaced_roots.insert(entry.name.clone())
+            }
+
+            if !entry.tree.is_empty() {
+                compiled_attach_arg_chain(mut reg, root_idx, entry.op, plugin_idx, entry.tree.view_of())
+            }
+            if merge_builtin {
+                for li in 0..entry.literals.len() {
+                    let lit_idx = compiled_ensure_lit(
+                        mut reg,
+                        root_idx,
+                        entry.literals[li],
+                        entry.op,
+                        true,
+                        false,
+                        plugin_idx,
+                    )
+                    compiled_ensure_greedy_args(mut reg, lit_idx, entry.op, plugin_idx)
+                }
+                let gate_only_builtin = entry.op > 0u8
+                    && entry.tree.is_empty()
+                    && entry.literals.is_empty()
+                    && entry.subs.is_empty()
+                if !gate_only_builtin {
+                    compiled_ensure_greedy_args(mut reg, root_idx, entry.op, plugin_idx)
+                }
+            } else if entry.tree.is_empty() {
+                compiled_ensure_greedy_args(mut reg, root_idx, entry.op, plugin_idx)
+            }
+
+            for sbi in 0..entry.subs.len() {
+                let sub = entry.subs[sbi]
+                let cur = root_idx
+                for wi in 0..sub.path.len() {
+                    let is_last_word = wi + 1u64 == sub.path.len()
+                    let word_exec = if is_last_word { sub.executable } else { false }
+                    let word_rest = if is_last_word { sub.restricted } else { false }
+                    cur = compiled_ensure_lit(
+                        mut reg,
+                        cur,
+                        sub.path[wi],
+                        entry.op,
+                        word_exec,
+                        word_rest,
+                        plugin_idx,
+                    )
+                }
+                if !sub.args.is_empty() {
+                    compiled_attach_arg_chain(mut reg, cur, entry.op, plugin_idx, sub.args.view_of())
+                }
+            }
+            if entry.denied is .Some(msg) && reg.nodes[root_idx].denied_message.is_none() {
+                reg.nodes[root_idx].denied_message = .Some(xb_api.own_str(msg))
+            }
+            for sdi in 0..entry.sub_denials.len() {
+                let sd = entry.sub_denials[sdi]
+                let cur = root_idx
+                let ok = true
+                for wi in 0..sd.path.len() {
+                    match compiled_find_lit_child(reg, cur, sd.path[wi]) {
+                        .Some(nxt) => cur = nxt,
+                        .None => {
+                            ok = false
+                            break
+                        },
+                    }
+                }
+                if ok && reg.nodes[cur].denied_message.is_none() {
+                    reg.nodes[cur].denied_message = .Some(xb_api.own_str(sd.message))
+                }
+            }
+        }
+
+        // Attach [command-permissions] rules to owned, unmerged literal paths (exact R parity).
+        let rule_count = reg.plugins[plugin_idx].perm_rules.len()
+        for ri in 0..rule_count {
+            let (found, at) = {
+                let path = reg.plugins[plugin_idx].perm_rules[ri].path.view_of()
+                if path.is_empty() {
+                    (false, 0u64)
+                } else {
+                    let root_name = path[0u64]
+                    if !owned_roots.contains(root_name) || replaced_roots.contains(root_name) {
+                        (false, 0u64)
+                    } else {
+                        let cur = 0u64
+                        let ok = true
+                        for wi in 0..path.len() {
+                            match compiled_find_lit_child(reg, cur, path[wi]) {
+                                .Some(nxt) => cur = nxt,
+                                .None => {
+                                    ok = false
+                                    break
+                                },
+                            }
+                        }
+                        (ok, cur)
+                    }
+                }
+            }
+            if found {
+                reg.nodes[at].perm_rule_idx = ri.to_i64()
+            }
+        }
+
+        // Register declared command aliases pointing at their canonical compiled root.
+        for ci in 0..cmd_entries.len() {
+            let entry = cmd_entries[ci]
+            if entry.aliases.is_empty() {
+                continue
+            }
+            let .Some(canon_rpos) = reg.root_index.lookup(entry.name) else {
+                continue
+            }
+            let canon_root = reg.roots[canon_rpos]
+            if canon_root.plugin_idx != plugin_idx {
+                continue
+            }
+            let canon_node_idx = canon_root.node_idx
+            let canon_op = reg.nodes[canon_node_idx].op
+            let canon_exec = reg.nodes[canon_node_idx].executable
+            let canon_rest = reg.nodes[canon_node_idx].restricted
+            let canon_perm = reg.nodes[canon_node_idx].perm_rule_idx
+            let canon_denied: Option<str> = match reg.nodes[canon_node_idx].denied_message {
+                .Some(m) => .Some(xb_api.own_str(m)),
+                .None => .None,
+            }
+            let canon_hidden = canon_root.hidden_from_tree
+            let canon_kids = reg.nodes[canon_node_idx].children.clone()
+            for ai in 0..entry.aliases.len() {
+                let alias_name = entry.aliases[ai]
+                if reg.root_index.contains(alias_name) {
+                    continue
+                }
+                let alias_is_builtin = builtin_roots.contains(alias_name)
+                if alias_is_builtin && !entry.replaces_builtin {
+                    continue
+                }
+                let alias_node_idx = compiled_ensure_lit(
+                    mut reg,
+                    0u64,
+                    alias_name,
+                    canon_op,
+                    canon_exec,
+                    canon_rest,
+                    plugin_idx,
+                )
+                reg.nodes[alias_node_idx].perm_rule_idx = canon_perm
+                if canon_denied is .Some(dm) && reg.nodes[alias_node_idx].denied_message.is_none() {
+                    reg.nodes[alias_node_idx].denied_message = .Some(xb_api.own_str(dm))
+                }
+                for ki in 0..canon_kids.len() {
+                    let kc = canon_kids[ki]
+                    let kn = reg.nodes[kc]
+                    let is_lit = kn.kind == xb_proto.CmdNodeKind.Literal
+                    let kname = if is_lit { kn.name.clone() } else { "" }
+                    compiled_add_child_edge(mut reg, alias_node_idx, kc, is_lit, kname)
+                }
+                let apos = reg.roots.len()
+                reg.root_index.insert(alias_name.clone(), apos)
+                reg.roots.push(HotCompiledRoot {
+                    name: alias_name.clone(),
+                    node_idx: alias_node_idx,
+                    plugin_idx,
+                    replaces_builtin: entry.replaces_builtin,
+                    is_builtin: alias_is_builtin,
+                    alias_target: entry.name.clone(),
+                    hidden_from_tree: canon_hidden || hidden_roots.contains(alias_name),
+                })
+            }
+        }
+    }
+    // Finalize after shared prefixes and optional tails have marked their parents executable.
+    for i in 0..reg.nodes.len() {
+        reg.grammar.nodes[i].executable = reg.nodes[i].executable
+        reg.grammar.nodes[i].level = reg.nodes[i].op
+        reg.grammar.nodes[i].children = reg.nodes[i].children.clone()
+    }
+    reg
+}
+
+// ---------------------------------------------------------------------------
+// Hidden paths & per-node visibility checks
+// ---------------------------------------------------------------------------
+
+priv fn hot_split_hidden_path(raw: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let cur = std.text.Builder.new()
+    let has_tok = false
+    let start: u64 = if raw.starts_with("/") { 1u64 } else { 0u64 }
+    let tail: view str = raw[start..raw.len()]
+    for c in tail.chars() {
+        if c == 47u32 || hot_is_unicode_whitespace(c) {
+            if has_tok {
+                out.push(cur.finish())
+                cur = std.text.Builder.new()
+                has_tok = false
+            }
+        } else {
+            let _ = cur.push_scalar(c)
+            has_tok = true
+        }
+    }
+    if has_tok {
+        out.push(cur.finish())
+    }
+    out
+}
+
+priv fn parse_hidden_paths(hidden_paths: [str]) -> Vec<Vec<str>> {
+    if hidden_paths.is_empty() {
+        return []
+    }
+    let out: Vec<Vec<str>> = Vec.with_capacity(hidden_paths.len())
+    for i in 0..hidden_paths.len() {
+        let raw = hidden_paths[i].trim()
+        if raw.is_empty() {
+            continue
+        }
+        let words = hot_split_hidden_path(raw)
+        if !words.is_empty() {
+            out.push(move words)
+        }
+    }
+    out
+}
+
+priv fn hidden_matches_words(hidden: [Vec<str>], words: [str]) -> bool {
+    if hidden.is_empty() || words.is_empty() {
+        return false
+    }
+    for i in 0..hidden.len() {
+        let p = hidden[i].view_of()
+        if p.is_empty() || words.len() < p.len() {
+            continue
+        }
+        let matched = true
+        for j in 0..p.len() {
+            let eq = if j == 0u64 {
+                hot_eq_ignore_case_unicode(p[j], words[j])
+            } else {
+                p[j] == words[j]
+            }
+            if !eq {
+                matched = false
+                break
+            }
+        }
+        if matched {
+            return true
+        }
+    }
+    false
+}
+
+priv fn hidden_visible_candidate(hidden: [Vec<str>], before: [str], candidate: str) -> bool {
+    if hidden.is_empty() {
+        return true
+    }
+    let cand_words = hot_split_unicode_ws(candidate)
+    if cand_words.is_empty() {
+        return true
+    }
+    let words: Vec<str> = Vec.with_capacity(before.len() + cand_words.len())
+    for i in 0..before.len() {
+        words.push(xb_api.own_str(before[i]))
+    }
+    for i in 0..cand_words.len() {
+        words.push(xb_api.own_str(cand_words[i]))
+    }
+    !hidden_matches_words(hidden, words.view_of())
+}
+
+priv fn compiled_node_usable_with_open(
+    reg: HotCommandRegistry,
+    node_idx: u64,
+    v: HotViewerIds,
+    perm_nodes: Map<str, bool>,
+    parent_open: bool,
+) -> (bool, bool) {
+    let n = reg.nodes[node_idx]
+    if n.perm_rule_idx >= 0i64 && n.plugin_idx >= 0i64 {
+        let pi = n.plugin_idx.to_u64()
+        let ri = n.perm_rule_idx.to_u64()
+        if pi < reg.plugins.len() && ri < reg.plugins[pi].perm_rules.len() {
+            let allowed = eval_perm_rule_with_ids(reg.plugins[pi], reg.plugins[pi].perm_rules[ri], v, perm_nodes)
+            return (allowed, allowed)
+        }
+    }
+    if n.op <= v.op || parent_open {
+        return (true, parent_open)
+    }
+    (false, false)
+}
+
+priv fn compiled_node_usable(
+    reg: HotCommandRegistry,
+    node_idx: u64,
+    v: HotViewerIds,
+    perm_nodes: Map<str, bool>,
+) -> bool {
+    compiled_node_usable_with_open(reg, node_idx, v, perm_nodes, false).0
+}
+
+/// Checks whether a completed literal path (`prefix_words` followed by `candidate_words`)
+/// is visible to the viewer under loaded plugin permissions (depth 0 matches Unicode
+/// case-insensitively, deeper literals match exactly, per `parser.rs`).
+pub fn hot_command_path_visible(
+    reg: HotCommandRegistry,
+    prefix_words: [str],
+    candidate_words: [str],
+    viewer_op: u8,
+    viewer_name: str,
+    viewer_uuid: str,
+    perm_nodes: Map<str, bool>,
+) -> bool {
+    let v = make_viewer_ids(viewer_op, viewer_name, viewer_uuid)
+    path_visible_with_ids(reg, prefix_words, candidate_words, v, perm_nodes)
+}
+
+priv fn path_visible_with_ids(
+    reg: HotCommandRegistry,
+    prefix_words: [str],
+    candidate_words: [str],
+    v: HotViewerIds,
+    perm_nodes: Map<str, bool>,
+) -> bool {
+    first_denied_literal(reg, prefix_words, candidate_words, v, perm_nodes).is_none()
+}
+
+priv fn first_denied_literal(
+    reg: HotCommandRegistry,
+    prefix_words: [str],
+    candidate_words: [str],
+    v: HotViewerIds,
+    perm_nodes: Map<str, bool>,
+) -> Option<u64> {
+    if reg.roots.is_empty() {
+        return .None
+    }
+    let at = 0u64
+    let depth: u64 = 0u64
+    let parent_open = false
+    for i in 0..prefix_words.len() {
+        let next_opt = if depth == 0u64 {
+            compiled_find_lit_child_ic(reg, at, prefix_words[i])
+        } else {
+            compiled_find_lit_child(reg, at, prefix_words[i])
+        }
+        let .Some(nxt) = next_opt else {
+            return .None
+        }
+        let (ok, next_open) = compiled_node_usable_with_open(reg, nxt, v, perm_nodes, parent_open)
+        if !ok {
+            return .Some(nxt)
+        }
+        parent_open = next_open
+        at = nxt
+        depth += 1u64
+    }
+    for i in 0..candidate_words.len() {
+        let next_opt = if depth == 0u64 {
+            compiled_find_lit_child_ic(reg, at, candidate_words[i])
+        } else {
+            compiled_find_lit_child(reg, at, candidate_words[i])
+        }
+        let .Some(nxt) = next_opt else {
+            return .None
+        }
+        let (ok, next_open) = compiled_node_usable_with_open(reg, nxt, v, perm_nodes, parent_open)
+        if !ok {
+            return .Some(nxt)
+        }
+        parent_open = next_open
+        at = nxt
+        depth += 1u64
+    }
+    .None
+}
+
+/// Opt-in feedback for a denied literal. An explicit literal `denied` message
+/// wins first (including op-gated and compound-rule paths); otherwise falls back
+/// to a single named permission's `denied` message when not op-hidden.
+/// Other hidden operator-only and compound paths retain unknown-command.
+priv fn hot_permission_denial(reg: HotCommandRegistry, idx: u64, op: u8) -> Option<str> {
+    let n = reg.nodes[idx]
+    if n.denied_message is .Some(msg) {
+        return .Some(xb_api.own_str(msg))
+    }
+    if n.op > op || n.plugin_idx < 0i64 || n.perm_rule_idx < 0i64 { return .None }
+    let owner = reg.plugins[n.plugin_idx.to_u64()]
+    let rule = owner.perm_rules[n.perm_rule_idx.to_u64()]
+    if rule.nodes.len() != 1u64 || rule.parent.is_some() { return .None }
+    owner.denial_messages.lookup(rule.nodes[0].node)
+}
+
+// A matched literal commits the parse to that branch, even when its parent
+// also has a greedy argument. Use the same walk and diagnostics as builtins.
+priv fn hot_command_syntax_error(
+    reg: HotCommandRegistry,
+    line: str,
+    op: u8,
+    regs: xb_commands.OcmRegs,
+    lang: xb_commands.OcmLang,
+) -> Option<(str, i64)> {
+    if xb_commands.ocm_parse_ok(reg.grammar, regs, line, op, lang) {
+        return .None
+    }
+    let (msg, cursor, key, _) = xb_commands.ocm_parse_failure_tr(reg.grammar, regs, line, op, lang)
+    // A server can run without the optional language report.
+    let text = if key == "command.unknown.command" {
+        rt_format_permission_error(false)
+    } else if key == "command.unknown.argument" || (!key.is_empty() && msg == key) {
+        "Incorrect argument for command"
+    } else {
+        msg
+    }
+    .Some((move text, cursor))
+}
+
+@derive(Copy, Eq, Show)
+priv enum HotCommandRoute {
+    Plugins,
+    Builtin,
+    Rejected,
+}
+
+// A usable literal commits the parse even if its trailing arguments are
+// invalid. A greedy plugin sibling must not catch errors on that branch.
+priv fn hot_builtin_literal(tree: xb_commands.OcmTree, words: [str], op: u8) -> bool {
+    if words.len() < 2u64 || tree.nodes.is_empty() { return false }
+    for root in tree.nodes[0].children.view_of() {
+        if !hot_eq_ignore_case_unicode(tree.nodes[root].name, words[0]) || !xb_commands.ocm_node_usable(tree, root, op) {
+            continue
+        }
+        let at = xb_commands.ocm_follow_redirect(tree, root)
+        for child in tree.nodes[at].children.view_of() {
+            if tree.nodes[child].is_literal && tree.nodes[child].name == words[1] {
+                return xb_commands.ocm_node_usable(tree, child, op)
+            }
+        }
+        break
+    }
+    false
+}
+
+priv fn hot_root_has_explicit_literals(reg: HotCommandRegistry, node_idx: u64) -> bool {
+    let kids = reg.nodes[node_idx].children.view_of()
+    for i in 0..kids.len() {
+        if reg.nodes[kids[i]].kind == xb_proto.CmdNodeKind.Literal {
+            return true
+        }
+    }
+    false
+}
+
+/// When a reachable non-root literal is denied without an explicit `denied`
+/// message, still report Brigadier's generic `"Incorrect argument for command"`
+/// for an unreachable trailing tail at the viewer's own op level (never
+/// elevating privilege or leaking hidden op-gated / sibling literals).
+priv fn hot_denied_unreachable_tail_error(
+    reg: HotCommandRegistry,
+    root_node_idx: u64,
+    denied_idx: u64,
+    line: str,
+    op: u8,
+    regs: xb_commands.OcmRegs,
+    lang: xb_commands.OcmLang,
+) -> Option<(str, i64)> {
+    if denied_idx == root_node_idx || reg.nodes[denied_idx].op > op {
+        return .None
+    }
+    let stripped_slash = line.starts_with("/")
+        && line.len() > 1u64
+        && !hot_starts_with_unicode_ws(line[1u64..line.len()])
+    let parse_line: str = if stripped_slash {
+        xb_api.own_str(line[1u64..line.len()])
+    } else {
+        xb_api.own_str(line)
+    }
+    if xb_commands.ocm_parse_ok(reg.grammar, regs, parse_line, op, lang) {
+        return .None
+    }
+    let (_, cursor, key, _) = xb_commands.ocm_parse_failure_tr(reg.grammar, regs, parse_line, op, lang)
+    if key == "command.unknown.argument" && cursor > 0i64 {
+        let adj_cursor = if stripped_slash { cursor + 1i64 } else { cursor }
+        .Some(("Incorrect argument for command", adj_cursor))
+    } else {
+        .None
+    }
+}
+
+priv fn hot_player_command_route(
+    mut srv: ServerState,
+    conn_id: xb_net.ConnId,
+    line: str,
+) -> HotCommandRoute needs { xb_net.NetTransport, xb_plugins.HotLoader } {
+    if srv.hot_plugins.is_empty() { return .Plugins }
+    let _ = perm_sync_command_registry(mut srv)
+    if srv.hot_command_registry.is_empty() { return .Plugins }
+    let words = hot_split_unicode_ws(line)
+    if words.is_empty() { return .Plugins }
+    let root = hot_unicode_lower_str(words[0])
+    // Also cover roots the plugin bridge would recognize after stripping a
+    // slash. Parse the original input, including that separator, below.
+    let route_words = words
+    let pos = srv.hot_command_registry.root_index.lookup(root)
+    if pos.is_none() && root.starts_with("/") {
+        let normalized = hot_split_unicode_ws(normalize_command(line))
+        if !normalized.is_empty() {
+            let norm_pos = srv.hot_command_registry.root_index.lookup(hot_unicode_lower_str(normalized[0]))
+            if norm_pos.is_some() {
+                pos = norm_pos
+                route_words = move normalized
+            }
+        }
+    }
+    let .Some(index) = pos else { return .Plugins }
+    let .Some(actor) = rt_player_actor(srv, conn_id.raw, false) else { return .Rejected }
+    let declared = srv.hot_command_registry.roots[index]
+    if declared.is_builtin {
+        // Explicit plugin literals override their handler; full-root
+        // `replaces-builtin` declarations with no child literals (such as
+        // decoy /ver or /version) route to plugins for all op levels.
+        let has_lits = hot_root_has_explicit_literals(srv.hot_command_registry, declared.node_idx)
+        let explicit = route_words.len() >= 2u64
+            && compiled_find_lit_child(srv.hot_command_registry, declared.node_idx, route_words[1]).is_some()
+        if (has_lits || !declared.replaces_builtin)
+            && !explicit
+            && (hot_builtin_literal(srv.stage7.cmd_tree, route_words.view_of(), actor.op_level)
+                || xb_commands.ocm_parse_ok(srv.stage7.cmd_tree, srv.stage7.cmd_regs, line, actor.op_level, srv.stage7.cmd_lang)) {
+            return .Builtin
+        }
+    }
+    let grants = perm_interactive_grants(mut srv, conn_id.raw, actor.name, actor.uuid)
+    let ids = make_viewer_ids(actor.op_level, actor.name, actor.uuid)
+    if first_denied_literal(srv.hot_command_registry, route_words.view_of(), [], ids, grants) is .Some(denied) {
+        let tail_err = hot_denied_unreachable_tail_error(
+            srv.hot_command_registry,
+            declared.node_idx,
+            denied,
+            line,
+            actor.op_level,
+            srv.stage7.cmd_regs,
+            srv.stage7.cmd_lang,
+        )
+        match move tail_err {
+            .Some((msg, cursor)) => {
+                rt_send_player_lines(mut srv, conn_id, line, msg, true, .Some(cursor.to_u64()))
+            },
+            .None => {
+                if hot_permission_denial(srv.hot_command_registry, denied, actor.op_level) is .Some(message) {
+                    let _ = send_system_chat(mut srv, conn_id, message, .Some("red"), false)
+                } else {
+                    rt_send_player_lines(mut srv, conn_id, line, rt_format_permission_error(false), true, .Some(0u64))
+                }
+            },
+        }
+        return .Rejected
+    }
+    // The full path's level was checked above; selector access alone can
+    // raise the parser level without opening another command to this player.
+    let op = if actor.op_level < 2u8 && line.contains("@") && cmd_actor_may_use_selectors(mut srv, .Some(conn_id.raw)) {
+        2u8
+    } else {
+        actor.op_level
+    }
+    // `first_denied_literal` already authorized every literal along `route_words`
+    // (including explicit permission grants above `op`). Raise the grammar parse
+    // level only to the max `op` of those authorized literals so syntax checking
+    // does not reject granted commands as unknown.
+    let parse_op = op
+    let walk_at = 0u64
+    let walk_depth: u64 = 0u64
+    for wi in 0..route_words.len() {
+        let nxt_opt = if walk_depth == 0u64 {
+            compiled_find_lit_child_ic(srv.hot_command_registry, walk_at, route_words[wi])
+        } else {
+            compiled_find_lit_child(srv.hot_command_registry, walk_at, route_words[wi])
+        }
+        let .Some(nxt) = nxt_opt else { break }
+        let node_op = srv.hot_command_registry.nodes[nxt].op
+        if node_op > parse_op {
+            parse_op = node_op
+        }
+        walk_at = nxt
+        walk_depth += 1u64
+    }
+    let .Some((msg, cursor)) = hot_command_syntax_error(
+        srv.hot_command_registry, line, parse_op, srv.stage7.cmd_regs, srv.stage7.cmd_lang,
+    ) else { return .Plugins }
+    let at: Option<u64> = if cursor < 0i64 { .None } else { .Some(cursor.to_u64()) }
+    rt_send_player_lines(mut srv, conn_id, line, msg, true, at)
+    .Rejected
+}
+
+// ---------------------------------------------------------------------------
+// Wire node emission: append_hot_command_nodes
+// ---------------------------------------------------------------------------
+
+priv fn clone_u8_vec(src: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(src.len())
+    if !src.is_empty() {
+        out.push_bytes(src)
+    }
+    out
+}
+
+priv fn wire_find_lit_child(tree: xb_proto.CommandsCb, parent_wire: u64, name: str) -> Option<i32> {
+    let kids = tree.entries[parent_wire].children.view_of()
+    for i in 0..kids.len() {
+        let ci = kids[i]
+        if ci < 0 || ci.to_u64() >= tree.entries.len() {
+            continue
+        }
+        let node = tree.entries[ci.to_u64()]
+        if node.kind == xb_proto.CmdNodeKind.Literal && node.name == name {
+            return .Some(ci)
+        }
+    }
+    .None
+}
+
+priv fn wire_find_arg_child(
+    tree: xb_proto.CommandsCb,
+    parent_wire: u64,
+    name: str,
+    parser_id: i32,
+    props: [u8],
+) -> Option<i32> {
+    let kids = tree.entries[parent_wire].children.view_of()
+    for i in 0..kids.len() {
+        let ci = kids[i]
+        if ci < 0 || ci.to_u64() >= tree.entries.len() {
+            continue
+        }
+        let node = tree.entries[ci.to_u64()]
+        if node.kind == xb_proto.CmdNodeKind.Argument
+            && node.name == name
+            && node.parser_id == parser_id
+            && bytes_equal(node.props.view_of(), props) {
+            return .Some(ci)
+        }
+    }
+    .None
+}
+
+priv fn emit_fresh_subtree(
+    mut tree: xb_proto.CommandsCb,
+    reg: HotCommandRegistry,
+    src_idx: u64,
+    v: HotViewerIds,
+    perm_nodes: Map<str, bool>,
+    hidden: [Vec<str>],
+    mut cur_path: Vec<str>,
+    force_root_restricted: bool,
+    parent_open: bool,
+) -> i32 {
+    let (ok, next_open) = compiled_node_usable_with_open(reg, src_idx, v, perm_nodes, parent_open)
+    if !ok {
+        return -1
+    }
+    let src = reg.nodes[src_idx]
+    let pushed_lit = false
+    if src.kind == xb_proto.CmdNodeKind.Literal {
+        cur_path.push(xb_api.own_str(src.name))
+        pushed_lit = true
+        if hidden_matches_words(hidden, cur_path.view_of()) {
+            cur_path.truncate(cur_path.len() - 1u64)
+            return -1
+        }
+    }
+
+    let emitted_children: Vec<i32> = []
+    let kids = src.children.view_of()
+    for i in 0..kids.len() {
+        let ci = emit_fresh_subtree(mut tree, reg, kids[i], v, perm_nodes, hidden, mut cur_path, false, next_open)
+        if ci >= 0 {
+            emitted_children.push(ci)
+        }
+    }
+    if pushed_lit {
+        cur_path.truncate(cur_path.len() - 1u64)
+    }
+    // Prune non-executable husks whose children were all filtered out.
+    if !src.executable && emitted_children.is_empty() {
+        return -1
+    }
+
+    let out_idx = tree.entries.len().to_i32()
+    tree.entries.push(xb_proto.CmdWireNode {
+        kind: src.kind,
+        name: xb_api.own_str(src.name),
+        executable: src.executable,
+        restricted: force_root_restricted || src.restricted,
+        redirect: -1,
+        parser_id: src.parser_id,
+        props: clone_u8_vec(src.props.view_of()),
+        suggestion: if src.kind == xb_proto.CmdNodeKind.Argument && src.ask_server { 0 } else { -1 },
+        suggestion_literals: [],
+        children: move emitted_children,
+    })
+    out_idx
+}
+
+priv fn merge_into_existing_wire(
+    mut tree: xb_proto.CommandsCb,
+    reg: HotCommandRegistry,
+    src_idx: u64,
+    dst_wire: u64,
+    v: HotViewerIds,
+    perm_nodes: Map<str, bool>,
+    hidden: [Vec<str>],
+    mut cur_path: Vec<str>,
+    parent_open: bool,
+) {
+    let src = reg.nodes[src_idx]
+    if src.executable {
+        tree.entries[dst_wire].executable = true
+    }
+    let kids = src.children.view_of()
+    for i in 0..kids.len() {
+        let k_idx = kids[i]
+        let (ok, child_open) = compiled_node_usable_with_open(reg, k_idx, v, perm_nodes, parent_open)
+        if !ok {
+            continue
+        }
+        let kn = reg.nodes[k_idx]
+        if kn.kind == xb_proto.CmdNodeKind.Literal {
+            cur_path.push(xb_api.own_str(kn.name))
+            let is_hidden = hidden_matches_words(hidden, cur_path.view_of())
+            cur_path.truncate(cur_path.len() - 1u64)
+            if is_hidden {
+                continue
+            }
+            if wire_find_lit_child(tree, dst_wire, kn.name) is .Some(existing_i) {
+                cur_path.push(xb_api.own_str(kn.name))
+                merge_into_existing_wire(
+                    mut tree,
+                    reg,
+                    k_idx,
+                    existing_i.to_u64(),
+                    v,
+                    perm_nodes,
+                    hidden,
+                    mut cur_path,
+                    child_open,
+                )
+                cur_path.truncate(cur_path.len() - 1u64)
+            } else {
+                let ci = emit_fresh_subtree(mut tree, reg, k_idx, v, perm_nodes, hidden, mut cur_path, false, child_open)
+                if ci >= 0 {
+                    tree.entries[dst_wire].children.push(ci)
+                }
+            }
+        } else if kn.kind == xb_proto.CmdNodeKind.Argument {
+            if wire_find_arg_child(tree, dst_wire, kn.name, kn.parser_id, kn.props.view_of()) is .Some(existing_i) {
+                // Preserve existing builtin suggestion provider when merging an argument node.
+                merge_into_existing_wire(
+                    mut tree,
+                    reg,
+                    k_idx,
+                    existing_i.to_u64(),
+                    v,
+                    perm_nodes,
+                    hidden,
+                    mut cur_path,
+                    child_open,
+                )
+            } else {
+                let ci = emit_fresh_subtree(mut tree, reg, k_idx, v, perm_nodes, hidden, mut cur_path, false, child_open)
+                if ci >= 0 {
+                    tree.entries[dst_wire].children.push(ci)
+                }
+            }
+        }
+    }
+}
+
+priv fn mark_hidden_wire_path(
+    entries: [xb_proto.CmdWireNode],
+    at: u64,
+    path: [str],
+    depth: u64,
+    mut skip: Vec<bool>,
+) {
+    if depth >= path.len() || at >= entries.len() {
+        return
+    }
+    let target = path[depth]
+    let kids = entries[at].children.view_of()
+    for j in 0..kids.len() {
+        let ci = kids[j]
+        if ci < 0 || ci.to_u64() >= entries.len() {
+            continue
+        }
+        let cu = ci.to_u64()
+        if entries[cu].kind != xb_proto.CmdNodeKind.Literal {
+            continue
+        }
+        let matched = if depth == 0u64 {
+            hot_eq_ignore_case_unicode(entries[cu].name, target)
+        } else {
+            entries[cu].name == target
+        }
+        if !matched {
+            continue
+        }
+        if depth + 1u64 == path.len() {
+            skip[cu] = true
+        } else {
+            mark_hidden_wire_path(entries, cu, path, depth + 1u64, mut skip)
+        }
+    }
+}
+
+/// Removes hidden literal paths and any alias whose redirect targets a hidden
+/// node, then compacts and remaps children and redirects (matching `viewer_hide::prune`).
+priv fn prune_wire_hidden_paths(mut tree: xb_proto.CommandsCb, hidden: [Vec<str>]) {
+    let n = tree.entries.len()
+    let root_i = tree.root_index
+    if n == 0u64 || hidden.is_empty() || root_i < 0 || root_i.to_u64() >= n {
+        return
+    }
+    let root = root_i.to_u64()
+    let skip: Vec<bool> = Vec.with_capacity(n)
+    for _ in 0..n {
+        skip.push(false)
+    }
+    for i in 0..hidden.len() {
+        let p = hidden[i].view_of()
+        if !p.is_empty() {
+            mark_hidden_wire_path(tree.entries.view_of(), root, p, 0u64, mut skip)
+        }
+    }
+    loop {
+        let changed = false
+        for i in 0..n {
+            let r = tree.entries[i].redirect
+            if i != root && !skip[i] && r >= 0 && r.to_u64() < n && skip[r.to_u64()] {
+                skip[i] = true
+                changed = true
+            }
+        }
+        if !changed {
+            break
+        }
+    }
+    let include: Vec<bool> = Vec.with_capacity(n)
+    for _ in 0..n {
+        include.push(false)
+    }
+    include[root] = true
+    let stack: Vec<u64> = [root]
+    while !stack.is_empty() {
+        let cur = stack.pop() catch { NotFound => break }
+        let ch = tree.entries[cur].children.view_of()
+        for j in 0..ch.len() {
+            let ci = ch[j]
+            if ci >= 0 && ci.to_u64() < n {
+                let cu = ci.to_u64()
+                if !skip[cu] && !include[cu] {
+                    include[cu] = true
+                    stack.push(cu)
+                }
+            }
+        }
+        let r = tree.entries[cur].redirect
+        if r >= 0 && r.to_u64() < n {
+            let ru = r.to_u64()
+            if !skip[ru] && !include[ru] {
+                include[ru] = true
+                stack.push(ru)
+            }
+        }
+    }
+    let remap: Vec<i32> = Vec.with_capacity(n)
+    let next_idx: i32 = 0i32
+    for i in 0..n {
+        if include[i] {
+            remap.push(next_idx)
+            next_idx += 1i32
+        } else {
+            remap.push(-1i32)
+        }
+    }
+    if next_idx.to_u64() == n {
+        return
+    }
+    let old_entries = std.mem.replace(mut tree.entries, [])
+    let out: Vec<xb_proto.CmdWireNode> = Vec.with_capacity(next_idx.to_u64())
+    for i in 0..n {
+        if !include[i] {
+            continue
+        }
+        let node = std.mem.replace(mut old_entries[i], xb_proto.CmdWireNode.new_root())
+        let new_ch: Vec<i32> = Vec.with_capacity(node.children.len())
+        for j in 0..node.children.len() {
+            let ci = node.children[j]
+            if ci >= 0 && ci.to_u64() < n {
+                let mi = remap[ci.to_u64()]
+                if mi >= 0 {
+                    new_ch.push(mi)
+                }
+            }
+        }
+        node.children = move new_ch
+        if node.redirect >= 0 && node.redirect.to_u64() < n {
+            node.redirect = remap[node.redirect.to_u64()]
+        } else {
+            node.redirect = -1
+        }
+        out.push(move node)
+    }
+    tree.entries = move out
+    tree.root_index = remap[root]
+}
+
+/// Appends/merges compiled hot-plugin command nodes into `tree` for a viewer.
+/// Performs zero JSON parsing and zero schema cloning.
+pub fn append_hot_command_nodes_from_registry(
+    mut tree: xb_proto.CommandsCb,
+    reg: HotCommandRegistry,
+    viewer_op: u8,
+    viewer_name: str,
+    viewer_uuid: str,
+    perm_nodes: Map<str, bool>,
+    hidden_paths: [str],
+) {
+    if tree.entries.is_empty() || (reg.roots.is_empty() && hidden_paths.is_empty()) {
+        return
+    }
+    let root_i = tree.root_index
+    if root_i < 0 || root_i.to_u64() >= tree.entries.len() {
+        return
+    }
+    let hidden = parse_hidden_paths(hidden_paths)
+    if reg.roots.is_empty() {
+        if !hidden.is_empty() {
+            prune_wire_hidden_paths(mut tree, hidden.view_of())
+        }
+        return
+    }
+    let wire_root = root_i.to_u64()
+    let v = make_viewer_ids(viewer_op, viewer_name, viewer_uuid)
+
+    let root_lookup: Map<str, i32> = Map.new()
+    let existing_kids = tree.entries[wire_root].children.view_of()
+    for i in 0..existing_kids.len() {
+        let ci = existing_kids[i]
+        if ci >= 0 && ci.to_u64() < tree.entries.len() {
+            let e = tree.entries[ci.to_u64()]
+            if e.kind == xb_proto.CmdNodeKind.Literal {
+                root_lookup.insert(hot_unicode_lower_str(e.name), ci)
+            }
+        }
+    }
+
+    let path_buf: Vec<str> = []
+    for pass in 0u64..2u64 {
+        for ri in 0..reg.roots.len() {
+            let r = reg.roots[ri]
+            let is_alias = !r.alias_target.is_empty()
+            if (pass == 0u64 && is_alias) || (pass == 1u64 && !is_alias) {
+                continue
+            }
+            if r.hidden_from_tree {
+                if (r.is_builtin && r.replaces_builtin) || root_lookup.contains(r.name) {
+                    hidden.push([xb_api.own_str(r.name)])
+                }
+                continue
+            }
+            let (root_ok, root_open) = compiled_node_usable_with_open(reg, r.node_idx, v, perm_nodes, false)
+            if !root_ok {
+                if r.is_builtin && r.replaces_builtin {
+                    hidden.push([xb_api.own_str(r.name)])
+                }
+                continue
+            }
+            path_buf.clear()
+            if root_lookup.lookup(r.name) is .Some(builtin_idx) {
+                if !r.replaces_builtin {
+                    // Builtin wins when replaces-builtin is not enabled.
+                    continue
+                }
+                path_buf.push(xb_api.own_str(r.name))
+                if hidden_matches_words(hidden.view_of(), path_buf.view_of()) {
+                    continue
+                }
+                if is_alias {
+                    let target_words: Vec<str> = [xb_api.own_str(r.alias_target)]
+                    if hidden_matches_words(hidden.view_of(), target_words.view_of()) {
+                        continue
+                    }
+                }
+                merge_into_existing_wire(
+                    mut tree,
+                    reg,
+                    r.node_idx,
+                    builtin_idx.to_u64(),
+                    v,
+                    perm_nodes,
+                    hidden.view_of(),
+                    mut path_buf,
+                    root_open,
+                )
+            } else {
+                if r.is_builtin && !r.replaces_builtin {
+                    // Builtin wins even when viewer_op filtered the builtin root out of `tree`.
+                    continue
+                }
+                if is_alias {
+                    let target_words: Vec<str> = [xb_api.own_str(r.alias_target)]
+                    if hidden_matches_words(hidden.view_of(), target_words.view_of()) {
+                        continue
+                    }
+                }
+                let force_root_restricted = r.is_builtin && r.replaces_builtin && xb_commands.command_root_level(r.name) > 0u8
+                if is_alias {
+                    let self_words: Vec<str> = [xb_api.own_str(r.name)]
+                    if hidden_matches_words(hidden.view_of(), self_words.view_of()) {
+                        continue
+                    }
+                    if root_lookup.lookup(r.alias_target) is .Some(target_wire_i) {
+                        let src_n = reg.nodes[r.node_idx]
+                        let alias_idx = tree.entries.len().to_i32()
+                        tree.entries.push(xb_proto.CmdWireNode {
+                            kind: xb_proto.CmdNodeKind.Literal,
+                            name: xb_api.own_str(r.name),
+                            executable: src_n.executable,
+                            restricted: force_root_restricted || src_n.restricted,
+                            redirect: target_wire_i,
+                            parser_id: 0,
+                            props: [],
+                            suggestion: -1,
+                            suggestion_literals: [],
+                            children: [],
+                        })
+                        tree.entries[wire_root].children.push(alias_idx)
+                        root_lookup.insert(r.name.clone(), alias_idx)
+                        continue
+                    }
+                }
+                let ci = emit_fresh_subtree(
+                    mut tree,
+                    reg,
+                    r.node_idx,
+                    v,
+                    perm_nodes,
+                    hidden.view_of(),
+                    mut path_buf,
+                    force_root_restricted,
+                    root_open,
+                )
+                if ci >= 0 {
+                    tree.entries[wire_root].children.push(ci)
+                    root_lookup.insert(r.name.clone(), ci)
+                }
+            }
+        }
+    }
+    if !hidden.is_empty() {
+        prune_wire_hidden_paths(mut tree, hidden.view_of())
+    }
+}
+
+
+
+// ---------------------------------------------------------------------------
+// Tab-completion filtering: filter_hot_suggestions
+// ---------------------------------------------------------------------------
+
+priv fn empty_suggestion_reply() -> HotSuggestionReply {
+    HotSuggestionReply { start: 0i32, length: 0i32, suggestions: [] }
+}
+
+priv fn find_last_ascii_space(s: str) -> i64 {
+    let last: i64 = -1i64
+    let n = s.len()
+    for i in 0..n {
+        if s.byte(i) == 32u8 {
+            last = i.to_i64()
+        }
+    }
+    last
+}
+
+/// Filter tree candidates before dispatch, using literal matching at the root
+/// and component matching for registry arguments.
+pub fn filter_hot_suggestions_from_registry(
+    reg: HotCommandRegistry,
+    command: str,
+    raw_matches: [str],
+    viewer_op: u8,
+    viewer_name: str,
+    viewer_uuid: str,
+    perm_nodes: Map<str, bool>,
+    hidden_paths: [str],
+) -> HotSuggestionReply {
+    filter_hot_matches(
+        reg, command, raw_matches, viewer_op, viewer_name, viewer_uuid, perm_nodes, hidden_paths, false,
+    )
+}
+
+priv fn filter_hot_matches(
+    reg: HotCommandRegistry,
+    command: str,
+    raw_matches: [str],
+    viewer_op: u8,
+    viewer_name: str,
+    viewer_uuid: str,
+    perm_nodes: Map<str, bool>,
+    hidden_paths: [str],
+    dispatched: bool,
+) -> HotSuggestionReply {
+    let slash_utf16: i32 = if command.starts_with("/") { 1i32 } else { 0i32 }
+    let line = if command.starts_with("/") {
+        command[1u64..command.len()]
+    } else {
+        command
+    }
+    // Leading whitespace (including non-ASCII NBSP) is never a valid command.
+    if hot_starts_with_unicode_ws(line) {
+        return empty_suggestion_reply()
+    }
+    // Multiple trailing separators stop Brigadier at an empty argument.
+    let trimmed_end_len = line.trim_end_view().len()
+    if line.len() - trimmed_end_len >= 2u64 {
+        return empty_suggestion_reply()
+    }
+
+    let last_sp = find_last_ascii_space(line)
+    let split_b: u64 = if last_sp >= 0i64 { last_sp.to_u64() + 1u64 } else { 0u64 }
+    let prefix = line[0u64..split_b]
+    let partial = line[split_b..line.len()]
+    let prefix_words = hot_split_unicode_ws(prefix)
+    let provider = dispatched && split_b != 0u64
+    let v = make_viewer_ids(viewer_op, viewer_name, viewer_uuid)
+    let hidden = parse_hidden_paths(hidden_paths)
+
+    if !path_visible_with_ids(reg, prefix_words.view_of(), [], v, perm_nodes) {
+        return empty_suggestion_reply()
+    }
+    if !line.is_empty() && !hot_ends_with_unicode_ws(line) {
+        let full_words = hot_split_unicode_ws(line)
+        if !path_visible_with_ids(reg, full_words.view_of(), [], v, perm_nodes) {
+            return empty_suggestion_reply()
+        }
+    }
+    if !prefix_words.is_empty() && hot_is_hidden_root(reg, prefix_words[0]) {
+        return empty_suggestion_reply()
+    }
+    if hidden_matches_words(hidden.view_of(), prefix_words.view_of()) {
+        return empty_suggestion_reply()
+    }
+
+    let seen: Set<str> = Set.new()
+    let out: Vec<str> = []
+    for i in 0..raw_matches.len() {
+        let cand = raw_matches[i]
+        if cand.is_empty() {
+            continue
+        }
+        // Providers replace the current argument, not necessarily with a
+        // prefix extension. Check the substituted path even for multiword text.
+        if !provider {
+            if cand == partial {
+                continue
+            }
+            if split_b == 0u64 {
+                if !hot_starts_with_ignore_case_unicode(cand, partial) {
+                    continue
+                }
+            } else if !vs_matches_sub_str(partial, cand) {
+                continue
+            }
+        }
+        if !hidden_visible_candidate(hidden.view_of(), prefix_words.view_of(), cand) {
+            continue
+        }
+        if !reg.roots.is_empty() {
+            let cand_words = hot_split_unicode_ws(cand)
+            if prefix_words.is_empty() && !cand_words.is_empty() && hot_is_hidden_root(reg, cand_words[0]) {
+                continue
+            }
+            if !path_visible_with_ids(reg, prefix_words.view_of(), cand_words.view_of(), v, perm_nodes) {
+                continue
+            }
+        }
+        if seen.insert(xb_api.own_str(cand)) {
+            out.push(xb_api.own_str(cand))
+        }
+    }
+
+    if out.is_empty() {
+        return empty_suggestion_reply()
+    }
+    if !provider {
+        out.sort_by { a, b =>
+            hot_cmp_ignore_case_utf16(a, b)
+        }
+    }
+    let (start_u16, len_u16) = hot_utf16_suggestion_span(line, split_b, slash_utf16)
+    HotSuggestionReply { start: start_u16, length: len_u16, suggestions: move out }
+}
+
+/// Tree seeds are already ranked before dispatch. Preserve the order returned
+/// by the plugin chain while applying viewer permissions and hidden paths.
+pub fn filter_hot_suggestions_with_cache(
+    mut cache: HotCommandRegistry,
+    mgr: xb_plugins.HotPluginManager,
+    command: str,
+    raw_matches: [str],
+    viewer_op: u8,
+    viewer_name: str,
+    viewer_uuid: str,
+    perm_nodes: Map<str, bool>,
+    hidden_paths: [str],
+) -> HotSuggestionReply {
+    let _ = cache.sync(mgr)
+    filter_hot_matches(
+        cache,
+        command,
+        raw_matches,
+        viewer_op,
+        viewer_name,
+        viewer_uuid,
+        perm_nodes,
+        hidden_paths,
+        !mgr.is_empty(),
+    )
+}
+
+/// Lists visible, non-hidden literal completions directly from `reg` at `command`'s
+/// cursor parent (for callers without a pre-populated suggestion list).
+pub fn suggest_hot_command_literals_from_registry(
+    reg: HotCommandRegistry,
+    command: str,
+    viewer_op: u8,
+    viewer_name: str,
+    viewer_uuid: str,
+    perm_nodes: Map<str, bool>,
+    hidden_paths: [str],
+) -> HotSuggestionReply {
+    let slash_utf16: i32 = if command.starts_with("/") { 1i32 } else { 0i32 }
+    let line = if command.starts_with("/") {
+        command[1u64..command.len()]
+    } else {
+        command
+    }
+    if hot_starts_with_unicode_ws(line) {
+        return empty_suggestion_reply()
+    }
+    let trimmed_end_len = line.trim_end_view().len()
+    if line.len() - trimmed_end_len >= 2u64 {
+        return empty_suggestion_reply()
+    }
+    let last_sp = find_last_ascii_space(line)
+    let split_b: u64 = if last_sp >= 0i64 { last_sp.to_u64() + 1u64 } else { 0u64 }
+    let prefix = line[0u64..split_b]
+    let partial = line[split_b..line.len()]
+    let prefix_words = hot_split_unicode_ws(prefix)
+    let before = hot_completed_words(line)
+    let v = make_viewer_ids(viewer_op, viewer_name, viewer_uuid)
+    let hidden = parse_hidden_paths(hidden_paths)
+    if !prefix_words.is_empty() && hot_is_hidden_root(reg, prefix_words[0]) {
+        return empty_suggestion_reply()
+    }
+    if hidden_matches_words(hidden.view_of(), before.view_of()) {
+        return empty_suggestion_reply()
+    }
+
+    let at = 0u64
+    for i in 0..prefix_words.len() {
+        let next_opt = if i == 0u64 {
+            compiled_find_lit_child_ic(reg, at, prefix_words[i])
+        } else {
+            compiled_find_lit_child(reg, at, prefix_words[i])
+        }
+        let .Some(nxt) = next_opt else {
+            return empty_suggestion_reply()
+        }
+        if !compiled_node_usable(reg, nxt, v, perm_nodes) {
+            return empty_suggestion_reply()
+        }
+        at = nxt
+    }
+
+    let seen: Set<str> = Set.new()
+    let out: Vec<str> = []
+    let kids = reg.nodes[at].children.view_of()
+    for i in 0..kids.len() {
+        let ci = kids[i]
+        let kn = reg.nodes[ci]
+        if kn.kind != xb_proto.CmdNodeKind.Literal {
+            continue
+        }
+        if at == 0u64 && hot_is_hidden_root(reg, kn.name) {
+            continue
+        }
+        if !compiled_node_usable(reg, ci, v, perm_nodes) {
+            continue
+        }
+        if !hot_starts_with_ignore_case_unicode(kn.name, partial) {
+            continue
+        }
+        if !partial.is_empty() && kn.name == partial {
+            continue
+        }
+        if !hidden_visible_candidate(hidden.view_of(), before.view_of(), kn.name) {
+            continue
+        }
+        if seen.insert(xb_api.own_str(kn.name)) {
+            out.push(xb_api.own_str(kn.name))
+        }
+    }
+    if out.is_empty() {
+        return empty_suggestion_reply()
+    }
+    out.sort_by { a, b =>
+        hot_cmp_ignore_case_utf16(a, b)
+    }
+    let (start_u16, len_u16) = hot_utf16_suggestion_span(line, split_b, slash_utf16)
+    HotSuggestionReply { start: start_u16, length: len_u16, suggestions: move out }
+}
+
+/// Resolves the safe owning plugin name when `raw_cmd` invokes a registered
+/// plugin reload subcommand (`/<root> reload ...`, including aliases).
+/// Returns `.None` for ordinary commands, unregistered roots, or unsafe owners.
+pub fn hot_reload_command_owner(reg: HotCommandRegistry, raw_cmd: str) -> Option<str> {
+    if reg.is_empty() {
+        return .None
+    }
+    let words = hot_split_unicode_ws(normalize_command(raw_cmd))
+    if words.len() < 2u64 {
+        return .None
+    }
+    if hot_unicode_lower_str(words[1]) != "reload" {
+        return .None
+    }
+    let root = hot_unicode_lower_str(words[0])
+    let .Some(rpos) = reg.root_index.lookup(root) else {
+        return .None
+    }
+    if rpos >= reg.roots.len() {
+        return .None
+    }
+    let declared = reg.roots[rpos]
+    if declared.plugin_idx >= reg.plugins.len() {
+        return .None
+    }
+    let owner = reg.plugins[declared.plugin_idx].name
+    if !xb_plugins.is_safe_plugin_name(owner) {
+        return .None
+    }
+    .Some(xb_api.own_str(owner))
+}

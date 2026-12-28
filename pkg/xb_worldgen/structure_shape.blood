@@ -1,0 +1,513 @@
+/// Worldgen `StructureTemplate` shape-pass tick scheduling matching Rust
+/// `worldgen/src/structure/template.rs` (`place_in_world` + `update_shape_at_edge`)
+/// and `beichen-world/src/worldgen_shape.rs` (`HostShapeUpdater` + `RegionShapeHost`).
+///
+/// Separate from later server `post_process_generation`: `RegionShapeHost` routes
+/// every falling/brushable `schedule_block_tick` into `pending_leaf_ticks`, preserving
+/// exact call order and duplicate multiplicity as `delay = 1, priority = 0`.
+namespace xb_worldgen
+
+/// Matches Rust `beichen-world/src/blocks/mod.rs` (`FALLING_NAMES`, `Brushable`,
+/// and `*_concrete_powder`) for blocks whose `updateShape` schedules a gravity tick.
+pub fn st_is_falling_or_brushable_name(name: str) -> bool {
+    name == "minecraft:sand"
+        || name == "minecraft:red_sand"
+        || name == "minecraft:gravel"
+        || name == "minecraft:suspicious_sand"
+        || name == "minecraft:suspicious_gravel"
+        || name == "minecraft:anvil"
+        || name == "minecraft:chipped_anvil"
+        || name == "minecraft:damaged_anvil"
+        || name == "minecraft:dragon_egg"
+        || name.ends_with("_concrete_powder")
+}
+
+/// Lexicographical `(x, y, z)` comparison matching Rust `cells.sort_unstable()`
+/// on `(i32, i32, i32)` inside `StructureTemplate::update_shape_at_edge`.
+priv fn st_cmp_cell_xyz(a: (i32, i32, i32), b: (i32, i32, i32)) -> Ordering {
+    if a.0 != b.0 {
+        return if a.0 < b.0 { .Less } else { .Greater }
+    }
+    if a.1 != b.1 {
+        return if a.1 < b.1 { .Less } else { .Greater }
+    }
+    if a.2 != b.2 {
+        return if a.2 < b.2 { .Less } else { .Greater }
+    }
+    .Equal
+}
+
+/// `Direction::VALUES` order matching Rust `worldgen/src/feature/mod.rs`:
+/// `[Down, Up, North, South, West, East]`.
+priv fn st_direction_values() -> [Direction; 6] {
+    [
+        Direction.Down,
+        Direction.Up,
+        Direction.North,
+        Direction.South,
+        Direction.West,
+        Direction.East,
+    ]
+}
+
+/// Returns `true` when `(wx, wy, wz)` is inside `r` and holds a falling/brushable block.
+priv fn st_cell_schedules_falling_tick(r: Region3x3, wx: i32, wy: i32, wz: i32) -> bool {
+    if !r.is_in_bounds(wx, wy, wz) {
+        return false
+    }
+    let st = r.get_block(wx, wy, wz)
+    let .Some(name) = gt_resolve_block_id(r, st) else { return false }
+    st_is_falling_or_brushable_name(name)
+}
+
+/// LiquidBlock checks for bubble columns only on updates from below.
+/// WorldGenRegion retains this as a block tick, even if a later piece overwrites it.
+priv fn st_bubble_tick(r: Region3x3, x: i32, y: i32, z: i32) -> bool {
+    if !r.is_in_bounds(x, y, z) || r.get_block(x, y, z) != r.resolver.blocks.water { return false }
+    let base = r.get_block(x, y - 1, z)
+    base == r.resolver.magma_block || base == r.resolver.blocks.soul_sand
+}
+
+/// Schedules worldgen `pending_leaf_ticks` (`delay = 1, priority = 0`, duplicates preserved)
+/// for a completed template placement's `placed_pos`:
+/// 1. `update_shape_at_edge`: sorted unique local cells, `Direction::VALUES` faces
+///    pointing outside `shape`; checks both `pos` and `neighbor` if in bounds.
+/// 2. `update_from_neighbour_shapes`: each `placed_pos` in placement order across
+///    all 6 faces in `UPDATE_SHAPE_ORDER` (`[West, East, North, South, Down, Up]`).
+/// Settle stairs at exposed horizontal edges before dependent fences query their collision faces.
+pub fn st_update_template_edges_and_ticks(
+    mut r: Region3x3,
+    canvas: ChunkCanvas,
+    placed_pos: [(i32, i32, i32)],
+) {
+    if placed_pos.is_empty() {
+        return
+    }
+    let min_x = placed_pos[0].0
+    let min_y = placed_pos[0].1
+    let min_z = placed_pos[0].2
+    for i in 1u64..placed_pos.len() {
+        let (wx, wy, wz) = placed_pos[i]
+        if wx < min_x { min_x = wx }
+        if wy < min_y { min_y = wy }
+        if wz < min_z { min_z = wz }
+    }
+
+    let shape_set: Set<i64> = Set.new()
+    let cells: Vec<(i32, i32, i32)> = Vec.with_capacity(placed_pos.len())
+    for i in 0u64..placed_pos.len() {
+        let (wx, wy, wz) = placed_pos[i]
+        let lx = wx - min_x
+        let ly = wy - min_y
+        let lz = wz - min_z
+        let key = xb_math.BlockPos.new(lx, ly, lz).pack_long()
+        if shape_set.insert(key) {
+            cells.push((lx, ly, lz))
+        }
+    }
+    cells.sort_by(st_cmp_cell_xyz)
+
+    // 1. StructureTemplate::update_shape_at_edge
+    let dirs = st_direction_values()
+    for ci in 0u64..cells.len() {
+        let (lx, ly, lz) = cells[ci]
+        let wx = min_x + lx
+        let wy = min_y + ly
+        let wz = min_z + lz
+        for di in 0u64..6u64 {
+            let d = dirs[di]
+            let nx = wx + d.step_x()
+            let ny = wy + d.step_y()
+            let nz = wz + d.step_z()
+            let nkey = xb_math.BlockPos.new(nx - min_x, ny - min_y, nz - min_z).pack_long()
+            if !shape_set.contains(nkey) {
+                if d.is_horizontal() {
+                    st_update_edge_stair(mut r, canvas, wx, wy, wz)
+                    st_update_edge_stair(mut r, canvas, nx, ny, nz)
+                }
+                if st_cell_schedules_falling_tick(r, wx, wy, wz) || (d == Direction.Down && st_bubble_tick(r, wx, wy, wz)) {
+                    let _ = r.schedule_leaf_tick(wx, wy, wz)
+                }
+                if st_cell_schedules_falling_tick(r, nx, ny, nz) || (d == Direction.Up && st_bubble_tick(r, nx, ny, nz)) {
+                    let _ = r.schedule_leaf_tick(nx, ny, nz)
+                }
+            }
+        }
+    }
+
+    // 2. Block.updateFromNeighbourShapes (6 faces in UPDATE_SHAPE_ORDER per placed block)
+    for pi in 0u64..placed_pos.len() {
+        let (wx, wy, wz) = placed_pos[pi]
+        if st_cell_schedules_falling_tick(r, wx, wy, wz) {
+            for _fi in 0u64..6u64 {
+                let _ = r.schedule_leaf_tick(wx, wy, wz)
+            }
+        } else if st_bubble_tick(r, wx, wy, wz) {
+            let _ = r.schedule_leaf_tick(wx, wy, wz)
+        }
+    }
+}
+
+priv fn st_prop_value(canvas: ChunkCanvas, state: u32, key: str) -> Option<str> {
+    if canvas.resolver.registry is .Some(reg) {
+        if reg.state_props(state) is .Some(props) {
+            for i in 0u64..props.len() {
+                if props[i].0 == key {
+                    return .Some(props[i].1.clone())
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn st_props_map(canvas: ChunkCanvas, state: u32) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    if canvas.resolver.registry is .Some(reg) {
+        if reg.state_props(state) is .Some(props) {
+            for i in 0u64..props.len() {
+                out.insert(props[i].0.clone(), props[i].1.clone())
+            }
+        }
+    }
+    out
+}
+
+priv fn st_horiz_same_axis(a: Direction, b: Direction) -> bool {
+    let a_ns = a == Direction.North || a == Direction.South
+    let b_ns = b == Direction.North || b == Direction.South
+    a_ns == b_ns
+}
+
+priv fn st_stair_can_take_shape(
+    r: Region3x3,
+    canvas: ChunkCanvas,
+    wx: i32,
+    wy: i32,
+    wz: i32,
+    facing: Direction,
+    half: str,
+    dir: Direction,
+) -> bool {
+    let nx = wx + dir.step_x()
+    let nz = wz + dir.step_z()
+    if !r.is_in_bounds(nx, wy, nz) {
+        return true
+    }
+    let nst = r.get_block(nx, wy, nz)
+    if !st_existing_block_name(canvas, nst).ends_with("_stairs") {
+        return true
+    }
+    let nf = Direction.from_name(st_prop_value(canvas, nst, "facing") ?? "north")
+    let nh = st_prop_value(canvas, nst, "half") ?? "bottom"
+    !(nf == facing && nh == half)
+}
+
+priv fn st_compute_stair_shape(
+    r: Region3x3,
+    canvas: ChunkCanvas,
+    wx: i32,
+    wy: i32,
+    wz: i32,
+    facing: Direction,
+    half: str,
+) -> str {
+    let bx = wx + facing.step_x()
+    let bz = wz + facing.step_z()
+    if r.is_in_bounds(bx, wy, bz) {
+        let behind = r.get_block(bx, wy, bz)
+        if st_existing_block_name(canvas, behind).ends_with("_stairs") {
+            let bh = st_prop_value(canvas, behind, "half") ?? "bottom"
+            if bh == half {
+                let bf = Direction.from_name(st_prop_value(canvas, behind, "facing") ?? facing.to_name())
+                if !st_horiz_same_axis(bf, facing)
+                    && st_stair_can_take_shape(r, canvas, wx, wy, wz, facing, half, bf.opposite())
+                {
+                    return if bf == facing.rotate_ccw() { "outer_left" } else { "outer_right" }
+                }
+            }
+        }
+    }
+    let opp = facing.opposite()
+    let fx = wx + opp.step_x()
+    let fz = wz + opp.step_z()
+    if r.is_in_bounds(fx, wy, fz) {
+        let front = r.get_block(fx, wy, fz)
+        if st_existing_block_name(canvas, front).ends_with("_stairs") {
+            let fh = st_prop_value(canvas, front, "half") ?? "bottom"
+            if fh == half {
+                let ff = Direction.from_name(st_prop_value(canvas, front, "facing") ?? facing.to_name())
+                if !st_horiz_same_axis(ff, facing)
+                    && st_stair_can_take_shape(r, canvas, wx, wy, wz, facing, half, ff)
+                {
+                    return if ff == facing.rotate_ccw() { "inner_left" } else { "inner_right" }
+                }
+            }
+        }
+    }
+    "straight"
+}
+
+priv fn st_dir_ordinal(d: Direction) -> u8 {
+    match d {
+        .Down => 0u8,
+        .Up => 1u8,
+        .North => 2u8,
+        .South => 3u8,
+        .West => 4u8,
+        .East => 5u8,
+    }
+}
+
+priv fn st_is_fence_connection_exception(name: str) -> bool {
+    name == "minecraft:barrier"
+        || name == "minecraft:carved_pumpkin"
+        || name == "minecraft:jack_o_lantern"
+        || name == "minecraft:melon"
+        || name == "minecraft:pumpkin"
+        || name.ends_with("_leaves")
+        || name.ends_with("shulker_box")
+}
+
+priv fn st_resolve_props_prefer_canvas(
+    r: Region3x3,
+    canvas: ChunkCanvas,
+    name: str,
+    props: Map<str, str>,
+) -> u32 {
+    if r.resolver.registry is .Some(_) {
+        return r.resolver.resolve_with_props(name, props)
+    }
+    if canvas.resolver.registry is .Some(_) {
+        return canvas.resolver.resolve_with_props(name, props)
+    }
+    r.resolver.resolve_with_props(name, props)
+}
+
+priv fn st_face_sturdy_prefer_canvas(
+    r: Region3x3,
+    canvas: ChunkCanvas,
+    state: u32,
+    dir: Direction,
+) -> bool {
+    let ord = st_dir_ordinal(dir)
+    if canvas.resolver.registry is .Some(reg) {
+        if reg.state_by_id(state) is .Some(sr) {
+            if reg.block_by_id(sr.block_id) is .Some(b) {
+                if b.name.ends_with("_leaves")
+                    || b.name == "minecraft:chorus_flower"
+                    || b.name.ends_with("_fence_gate") {
+                    return false
+                }
+                if b.name == "minecraft:soul_sand" || b.name == "minecraft:mud" {
+                    return true
+                }
+                if b.name == "minecraft:snow" {
+                    return ord == 0u8 || ft_block_prop_val_eq(reg, state, "layers", "8")
+                }
+                return ft_shape_face_full(reg.collision_boxes(state), ord)
+            }
+        }
+    }
+    ft_is_face_sturdy(r, state, ord)
+}
+
+priv fn st_wall_above_covers_dir(
+    r: Region3x3,
+    canvas: ChunkCanvas,
+    above_state: u32,
+    dir: Direction,
+) -> bool {
+    let (bx0, bz0, bx1, bz1): (f64, f64, f64, f64) = match dir {
+        .North => (7.0 / 16.0, 0.0, 9.0 / 16.0, 9.0 / 16.0),
+        .South => (7.0 / 16.0, 7.0 / 16.0, 9.0 / 16.0, 1.0),
+        .West => (0.0, 7.0 / 16.0, 9.0 / 16.0, 9.0 / 16.0),
+        _ => (7.0 / 16.0, 7.0 / 16.0, 1.0, 9.0 / 16.0),
+    }
+    let boxes_opt: Option<[xb_data.BlockBox]> = if canvas.resolver.registry is .Some(reg) {
+        .Some(reg.collision_boxes(above_state))
+    } else if r.resolver.registry is .Some(reg) {
+        .Some(reg.collision_boxes(above_state))
+    } else {
+        .None
+    }
+    let .Some(boxes) = boxes_opt else { return false }
+    if boxes.is_empty() {
+        return false
+    }
+    let steps: u64 = 16u64
+    for u in 0u64..steps {
+        let fx = bx0 + ((u.to_f64() + 0.5) / steps.to_f64()) * (bx1 - bx0)
+        for v in 0u64..steps {
+            let fz = bz0 + ((v.to_f64() + 0.5) / steps.to_f64()) * (bz1 - bz0)
+            let covered = false
+            for bi in 0u64..boxes.len() {
+                let b = boxes[bi]
+                if b.min_y == 0.0
+                    && b.min_x <= fx && fx <= b.max_x
+                    && b.min_z <= fz && fz <= b.max_z
+                {
+                    covered = true
+                    break
+                }
+            }
+            if !covered {
+                return false
+            }
+        }
+    }
+    true
+}
+
+priv fn st_wall_connects_to(
+    r: Region3x3,
+    canvas: ChunkCanvas,
+    nx: i32,
+    wy: i32,
+    nz: i32,
+    dir: Direction,
+) -> bool {
+    if !r.is_in_bounds(nx, wy, nz) {
+        return false
+    }
+    let nst = r.get_block(nx, wy, nz)
+    let nname = st_existing_block_name(canvas, nst)
+    if nname.ends_with("_wall") {
+        return true
+    }
+    if nname.ends_with("_fence_gate") {
+        let gf = Direction.from_name(st_prop_value(canvas, nst, "facing") ?? "north")
+        return !st_horiz_same_axis(gf, dir)
+    }
+    if nname == "minecraft:iron_bars"
+        || nname == "minecraft:glass_pane"
+        || nname.ends_with("_stained_glass_pane")
+    {
+        return true
+    }
+    if st_is_fence_connection_exception(nname) {
+        return false
+    }
+    st_face_sturdy_prefer_canvas(r, canvas, nst, dir.opposite())
+}
+
+priv fn st_fence_connects_to(
+    r: Region3x3,
+    canvas: ChunkCanvas,
+    fence_name: str,
+    nx: i32,
+    wy: i32,
+    nz: i32,
+    dir: Direction,
+) -> bool {
+    if !r.is_in_bounds(nx, wy, nz) {
+        return false
+    }
+    let nst = r.get_block(nx, wy, nz)
+    let nname = st_existing_block_name(canvas, nst)
+    if nname.ends_with("_fence") {
+        let self_nether = fence_name == "minecraft:nether_brick_fence"
+        let n_nether = nname == "minecraft:nether_brick_fence"
+        return self_nether == n_nether
+    }
+    if nname.ends_with("_fence_gate") {
+        let gf = Direction.from_name(st_prop_value(canvas, nst, "facing") ?? "north")
+        return !st_horiz_same_axis(gf, dir)
+    }
+    if st_is_fence_connection_exception(nname) {
+        return false
+    }
+    st_face_sturdy_prefer_canvas(r, canvas, nst, dir.opposite())
+}
+
+priv fn st_update_edge_stair(mut r: Region3x3, canvas: ChunkCanvas, wx: i32, wy: i32, wz: i32) {
+    if !r.is_in_bounds(wx, wy, wz) { return }
+    let st = r.get_block(wx, wy, wz)
+    let name = st_existing_block_name(canvas, st)
+    if name.ends_with("_stairs") {
+        st_settle_stair(mut r, canvas, wx, wy, wz, st, name)
+    }
+}
+
+priv fn st_settle_stair(mut r: Region3x3, canvas: ChunkCanvas, wx: i32, wy: i32, wz: i32, st: u32, name: str) {
+    let facing = Direction.from_name(st_prop_value(canvas, st, "facing") ?? "north")
+    let half = st_prop_value(canvas, st, "half") ?? "bottom"
+    let want_shape = st_compute_stair_shape(r, canvas, wx, wy, wz, facing, half)
+    let cur_shape = st_prop_value(canvas, st, "shape") ?? "straight"
+    if want_shape != cur_shape {
+        let props = st_props_map(canvas, st)
+        props.insert("shape", want_shape)
+        let next = st_resolve_props_prefer_canvas(r, canvas, name, props)
+        let _ = r.set_block_with_flags(wx, wy, wz, next, 2)
+    }
+}
+
+/// Applies Vanilla `StairBlock` shape, `FenceBlock` horizontal connection, and
+/// `WallBlock` side updates to placed template blocks inside `writable_area`
+/// (matching `StructureTemplate::place_in_world`).
+pub fn st_update_template_shapes_in_region(
+    mut r: Region3x3,
+    canvas: ChunkCanvas,
+    writable_area: BoundingBox,
+    placed_pos: [(i32, i32, i32)],
+) {
+    let hdirs: [Direction; 4] = [Direction.North, Direction.South, Direction.West, Direction.East]
+    for i in 0u64..placed_pos.len() {
+        let (wx, wy, wz) = placed_pos[i]
+        if !writable_area.is_inside(wx, wy, wz) || !r.is_in_bounds(wx, wy, wz) {
+            continue
+        }
+        let st = r.get_block(wx, wy, wz)
+        let name = st_existing_block_name(canvas, st)
+        if name.ends_with("_stairs") {
+            st_settle_stair(mut r, canvas, wx, wy, wz, st, name)
+        } else if name.ends_with("_fence") {
+            let props = st_props_map(canvas, st)
+            let changed = false
+            for di in 0u64..4u64 {
+                let d = hdirs[di]
+                let conn = st_fence_connects_to(r, canvas, name, wx + d.step_x(), wy, wz + d.step_z(), d)
+                let want = if conn { "true" } else { "false" }
+                let dname = d.to_name()
+                let cur = props.get_view(dname) ?? "false"
+                if cur != want {
+                    props.insert(dname, want)
+                    changed = true
+                }
+            }
+            if changed {
+                let next = st_resolve_props_prefer_canvas(r, canvas, name, props)
+                let _ = r.set_block_with_flags(wx, wy, wz, next, 2)
+            }
+        } else if name.ends_with("_wall") {
+            let props = st_props_map(canvas, st)
+            let above_state = if r.is_in_bounds(wx, wy + 1, wz) {
+                r.get_block(wx, wy + 1, wz)
+            } else {
+                r.resolver.blocks.air
+            }
+            let changed = false
+            for di in 0u64..4u64 {
+                let d = hdirs[di]
+                let conn = st_wall_connects_to(r, canvas, wx + d.step_x(), wy, wz + d.step_z(), d)
+                let want = if !conn {
+                    "none"
+                } else if st_wall_above_covers_dir(r, canvas, above_state, d) {
+                    "tall"
+                } else {
+                    "low"
+                }
+                let dname = d.to_name()
+                let cur = props.get_view(dname) ?? "none"
+                if cur != want {
+                    props.insert(dname, want)
+                    changed = true
+                }
+            }
+            if changed {
+                let next = st_resolve_props_prefer_canvas(r, canvas, name, props)
+                let _ = r.set_block_with_flags(wx, wy, wz, next, 2)
+            }
+        }
+    }
+}

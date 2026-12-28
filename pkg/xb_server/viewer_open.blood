@@ -1,0 +1,422 @@
+/// Read-only spectator block-container viewer open routing.
+///
+/// Mirrors Rust `ServerPlayerGameMode.useItemOn` -> `try_open_block_menu` for
+/// spectators before general build denial, without fabricating missing block
+/// entities, unpacking pending loot tables, advancing lid counters, emitting
+/// sounds/block events/game events, awarding stats, or allowing inventory edits.
+/// Operates on the caller's active world context (including `SurvivalDim.Custom`).
+namespace xb_server
+
+priv fn viewer_has_pending_loot(srv: ServerState, pos: xb_math.BlockPos) -> bool {
+    let raw_opt: Option<str> = match srv.stage6.block_entities.get_view(pos) {
+        .Some(.Chest(c)) => c.extra.get_str("LootTable"),
+        .Some(.Barrel(c)) => c.extra.get_str("LootTable"),
+        .Some(.ShulkerBox(c)) => c.extra.get_str("LootTable"),
+        .Some(.Hopper(h)) => h.extra.get_str("LootTable"),
+        .Some(.Dispenser(d)) => d.extra.get_str("LootTable"),
+        .Some(.Dropper(d)) => d.extra.get_str("LootTable"),
+        .Some(.Crafter(c)) => c.extra.get_str("LootTable"),
+        _ => .None,
+    }
+    match raw_opt {
+        .Some(table_id) => !table_id.is_empty(),
+        .None => false,
+    }
+}
+
+priv fn viewer_send_spectator_cant_open(
+    mut srv: ServerState,
+    conn_id: xb_net.ConnId,
+) needs { xb_net.NetTransport } {
+    let comp = xb_nbt.NbtCompound.new()
+    comp.put_str("translate", "container.spectatorCantOpen")
+    srv.writer.clear()
+    xb_proto.SetActionBarTextCb { text: xb_nbt.NbtTag.Compound(move comp) }.encode(mut srv.writer)
+    let _ = send_packet_from_writer(mut srv, conn_id, xb_proto.PLAY_CB_SET_ACTION_BAR_TEXT)
+}
+
+priv fn viewer_has_chest_be(srv: ServerState, pos: xb_math.BlockPos, block_name: str) -> bool {
+    let be_opt = srv.stage6.block_entities.get_view(pos)
+    if block_name == "minecraft:barrel" {
+        return be_opt is .Some(.Barrel(_))
+    }
+    be_opt is .Some(.Chest(_))
+}
+
+priv fn viewer_read_container_slots(
+    srv: ServerState,
+    pos: xb_math.BlockPos,
+    block_name: str,
+    want_len: u64,
+) -> Option<Vec<xb_menu.ItemStack>> {
+    let out: Vec<xb_menu.ItemStack> = Vec.with_capacity(want_len)
+    let matched = match srv.stage6.block_entities.get_view(pos) {
+        .Some(.Chest(c)) => {
+            if block_name != "minecraft:chest" && block_name != "minecraft:trapped_chest" {
+                false
+            } else {
+                for i in 0..c.slots.len() {
+                    if i < want_len {
+                        out.push(xb_menu.clone_stack(c.slots[i]))
+                    }
+                }
+                true
+            }
+        },
+        .Some(.Barrel(c)) => {
+            if block_name != "minecraft:barrel" {
+                false
+            } else {
+                for i in 0..c.slots.len() {
+                    if i < want_len {
+                        out.push(xb_menu.clone_stack(c.slots[i]))
+                    }
+                }
+                true
+            }
+        },
+        .Some(.ShulkerBox(c)) => {
+            let bare = strip_mc_prefix(block_name)
+            if bare != "shulker_box" && !bare.ends_with("_shulker_box") {
+                false
+            } else {
+                for i in 0..c.slots.len() {
+                    if i < want_len {
+                        out.push(xb_menu.clone_stack(c.slots[i]))
+                    }
+                }
+                true
+            }
+        },
+        .Some(.Hopper(h)) => {
+            if block_name != "minecraft:hopper" {
+                false
+            } else {
+                for i in 0..h.slots.len() {
+                    if i < want_len {
+                        out.push(xb_menu.clone_stack(h.slots[i]))
+                    }
+                }
+                true
+            }
+        },
+        .Some(.Dispenser(d)) => {
+            if block_name != "minecraft:dispenser" {
+                false
+            } else {
+                for i in 0..d.slots.len() {
+                    if i < want_len {
+                        out.push(xb_menu.clone_stack(d.slots[i]))
+                    }
+                }
+                true
+            }
+        },
+        .Some(.Dropper(d)) => {
+            if block_name != "minecraft:dropper" {
+                false
+            } else {
+                for i in 0..d.slots.len() {
+                    if i < want_len {
+                        out.push(xb_menu.clone_stack(d.slots[i]))
+                    }
+                }
+                true
+            }
+        },
+        _ => false,
+    }
+    if !matched {
+        return .None
+    }
+    while out.len() < want_len {
+        out.push(xb_menu.ItemStack.empty())
+    }
+    .Some(move out)
+}
+
+priv fn viewer_chest_partner(
+    srv: ServerState,
+    pos: xb_math.BlockPos,
+    state: u32,
+    block_name: str,
+) -> Option<(xb_math.BlockPos, xb_math.BlockPos)> {
+    if block_name != "minecraft:chest" && block_name != "minecraft:trapped_chest" {
+        return .None
+    }
+    let .Some((px, pz, pairlead)) = s6_chest_double_pair(srv, pos, state) else {
+        return .None
+    }
+    let partner = xb_math.BlockPos.new(px, pos.y, pz)
+    let other_state = srv.world.get_block(partner)
+    if s6_block_name_for_state(srv, other_state) != block_name {
+        return .None
+    }
+    let ty = s6_prop_value(srv, state, "type") ?? "single"
+    let facing = s6_prop_value(srv, state, "facing") ?? "north"
+    let oty = s6_prop_value(srv, other_state, "type") ?? "single"
+    let ofacing = s6_prop_value(srv, other_state, "facing") ?? "north"
+    if oty == "single" || oty == ty || ofacing != facing {
+        return .None
+    }
+    if !pairlead {
+        .Some((pos, partner))
+    } else {
+        .Some((partner, pos))
+    }
+}
+
+priv fn viewer_begin_open(
+    mut srv: ServerState,
+    mut s: Session,
+    kind: u8,
+    primary: xb_math.BlockPos,
+    aux_pos: i64,
+) -> i32 needs { xb_net.NetTransport } {
+    if s.open_container_id != 0 {
+        wi_close_open_container(mut srv, mut s, true)
+    }
+    let cid = menu_next_container_id(mut s)
+    let _ = xb_menu.next_state_id(mut s.inventory)
+    s.open_container_id = cid
+    s.open_container_content_hash = 0u64
+    s.open_container_content_state_id = 0
+    s.open_container_content_revision = 0u64
+    s.open_container_kind = kind
+    s.open_container_pos = primary.pack_long()
+    s.inventory.open_aux_pos = aux_pos
+    let keys: Vec<u64> = Vec.with_capacity(s.inventory.bundle_selected.len())
+    let bk = s.inventory.bundle_selected.keys_view()
+    for i in 0..bk.len() {
+        if bk[i] >= xb_menu.BUNDLE_SELECTED_KEY_LOCAL_BASE {
+            keys.push(bk[i])
+        }
+    }
+    for i in 0..keys.len() {
+        let _ = s.inventory.bundle_selected.remove(keys[i])
+    }
+    cid
+}
+
+priv fn viewer_send_top_content(
+    mut srv: ServerState,
+    mut s: Session,
+    cid: i32,
+    top: [xb_menu.ItemStack],
+) needs { xb_net.NetTransport } {
+    let items = wi_build_top_items(top, s.inventory)
+    let cursor = xb_menu.clone_stack(s.inventory.cursor)
+    let state_id = s.inventory.state_id
+    let _ = wi_send_content(mut srv, s.conn_id, cid, state_id, items.view_of(), cursor, -1, "", "")
+    s.open_container_content_hash = menu_content_hash(cid, items.view_of(), cursor, -1, "", "")
+    s.open_container_content_state_id = state_id
+    s.open_container_content_revision = srv.stage6.block_entities.content_revision
+}
+
+priv fn viewer_open_chest_or_barrel(
+    mut srv: ServerState,
+    mut s: Session,
+    block_name: str,
+    pos: xb_math.BlockPos,
+    state: u32,
+) -> bool needs { xb_net.NetTransport } {
+    if !viewer_has_chest_be(srv, pos, block_name) {
+        return false
+    }
+    let primary = pos
+    let secondary = pos
+    let is_double = false
+    if viewer_chest_partner(srv, pos, state, block_name) is .Some((left_pos, right_pos)) {
+        let other = if left_pos == pos { right_pos } else { left_pos }
+        if viewer_has_chest_be(srv, other, block_name) {
+            primary = left_pos
+            secondary = right_pos
+            is_double = true
+        }
+    }
+    if viewer_has_pending_loot(srv, primary)
+        || (is_double && viewer_has_pending_loot(srv, secondary))
+    {
+        viewer_send_spectator_cant_open(mut srv, s.conn_id)
+        return false
+    }
+    let .Some(top) = viewer_read_container_slots(srv, primary, block_name, 27u64) else {
+        return false
+    }
+    if is_double {
+        let .Some(aux_slots) = viewer_read_container_slots(srv, secondary, block_name, 27u64) else {
+            return false
+        }
+        for i in 0..aux_slots.len() {
+            top.push(xb_menu.clone_stack(aux_slots[i]))
+        }
+    }
+    let aux_long = if is_double { secondary.pack_long() } else { 0i64 }
+    let menu_type = if is_double { MENU_TYPE_GENERIC_9X6 } else { MENU_TYPE_GENERIC_9X3 }
+    let translate_key = if is_double {
+        "container.chestDouble"
+    } else if block_name == "minecraft:barrel" {
+        "container.barrel"
+    } else {
+        "container.chest"
+    }
+    let custom = menu_be_custom_name(srv, primary)
+    let cid = viewer_begin_open(mut srv, mut s, OPEN_CONT_CHEST, primary, aux_long)
+    if !menu_send_title_screen(mut srv, s.conn_id, cid, menu_type, custom, translate_key) {
+        return false
+    }
+    viewer_send_top_content(mut srv, mut s, cid, top.view_of())
+    true
+}
+
+priv fn viewer_open_block_inventory(
+    mut srv: ServerState,
+    mut s: Session,
+    block_name: str,
+    pos: xb_math.BlockPos,
+    kind: u8,
+    menu_type: i32,
+    slot_count: u64,
+    translate_key: str,
+) -> bool needs { xb_net.NetTransport } {
+    let .Some(top) = viewer_read_container_slots(srv, pos, block_name, slot_count) else {
+        return false
+    }
+    if viewer_has_pending_loot(srv, pos) {
+        viewer_send_spectator_cant_open(mut srv, s.conn_id)
+        return false
+    }
+    let custom = menu_be_custom_name(srv, pos)
+    let cid = viewer_begin_open(mut srv, mut s, kind, pos, 0i64)
+    if !menu_send_title_screen(mut srv, s.conn_id, cid, menu_type, custom, translate_key) {
+        return false
+    }
+    viewer_send_top_content(mut srv, mut s, cid, top.view_of())
+    true
+}
+
+priv fn viewer_open_furnace(
+    mut srv: ServerState,
+    mut s: Session,
+    block_name: str,
+    pos: xb_math.BlockPos,
+) -> bool needs { xb_net.NetTransport } {
+    let top: Vec<xb_menu.ItemStack> = Vec.with_capacity(3u64)
+    match srv.stage6.block_entities.get_view(pos) {
+        .Some(.Furnace(f)) => {
+            top.push(xb_menu.clone_stack(f.input))
+            top.push(xb_menu.clone_stack(f.fuel))
+            top.push(xb_menu.clone_stack(f.output))
+        },
+        _ => return false,
+    }
+    let (menu_type, translate_key) = if block_name == "minecraft:blast_furnace" {
+        (WI_MENU_BLAST_FURNACE, "container.blast_furnace")
+    } else if block_name == "minecraft:smoker" {
+        (WI_MENU_SMOKER, "container.smoker")
+    } else {
+        (WI_MENU_FURNACE, "container.furnace")
+    }
+    let custom = menu_be_custom_name(srv, pos)
+    let cid = viewer_begin_open(mut srv, mut s, OPEN_CONT_FURNACE, pos, 0i64)
+    if !menu_send_title_screen(mut srv, s.conn_id, cid, menu_type, custom, translate_key) {
+        return false
+    }
+    viewer_send_top_content(mut srv, mut s, cid, top.view_of())
+    wi_send_furnace_data_at(mut srv, s.conn_id, cid, pos)
+    true
+}
+
+priv fn viewer_open_brewing(
+    mut srv: ServerState,
+    mut s: Session,
+    pos: xb_math.BlockPos,
+) -> bool needs { xb_net.NetTransport } {
+    let top: Vec<xb_menu.ItemStack> = match srv.stage6.block_entities.get_view(pos) {
+        .Some(.BrewingStand(bs)) => wi_brewing_top_items(bs),
+        _ => return false,
+    }
+    let cid = viewer_begin_open(mut srv, mut s, OPEN_CONT_BREWING, pos, 0i64)
+    if !menu_send_title_screen(mut srv, s.conn_id, cid, WI_MENU_BREWING, "", "container.brewing") {
+        return false
+    }
+    viewer_send_top_content(mut srv, mut s, cid, top.view_of())
+    wi_send_brewing_data_at(mut srv, s.conn_id, cid, pos)
+    true
+}
+
+/// Opens a read-only container screen for a living spectator without mutating
+/// block entities, unpacking loot tables, changing lid counts, playing sounds,
+/// emitting container game events, or awarding stats.
+pub fn viewer_open_for_block(
+    mut srv: ServerState,
+    mut s: Session,
+    pos: xb_math.BlockPos,
+    state: u32,
+) -> bool needs { xb_net.NetTransport } {
+    if s.vitals.dead || s.vitals.gamemode != .Spectator {
+        return false
+    }
+    let block_name = s6_block_name_for_state(srv, state)
+    if block_name.is_empty() || block_name == "minecraft:air" {
+        return false
+    }
+    if block_name == "minecraft:chest"
+        || block_name == "minecraft:trapped_chest"
+        || block_name == "minecraft:barrel"
+    {
+        return viewer_open_chest_or_barrel(mut srv, mut s, block_name, pos, state)
+    }
+    let bare = strip_mc_prefix(block_name)
+    if bare == "shulker_box" || bare.ends_with("_shulker_box") {
+        return viewer_open_block_inventory(
+            mut srv,
+            mut s,
+            block_name,
+            pos,
+            OPEN_CONT_SHULKER,
+            MENU_TYPE_SHULKER,
+            27u64,
+            "container.shulkerBox",
+        )
+    }
+    if block_name == "minecraft:hopper" {
+        return viewer_open_block_inventory(
+            mut srv,
+            mut s,
+            block_name,
+            pos,
+            OPEN_CONT_HOPPER,
+            MENU_TYPE_HOPPER,
+            5u64,
+            "container.hopper",
+        )
+    }
+    if block_name == "minecraft:dispenser" || block_name == "minecraft:dropper" {
+        let key = if block_name == "minecraft:dropper" {
+            "container.dropper"
+        } else {
+            "container.dispenser"
+        }
+        return viewer_open_block_inventory(
+            mut srv,
+            mut s,
+            block_name,
+            pos,
+            OPEN_CONT_DISPENSER,
+            MENU_TYPE_GENERIC_3X3,
+            9u64,
+            key,
+        )
+    }
+    if block_name == "minecraft:furnace"
+        || block_name == "minecraft:blast_furnace"
+        || block_name == "minecraft:smoker"
+    {
+        return viewer_open_furnace(mut srv, mut s, block_name, pos)
+    }
+    if block_name == "minecraft:brewing_stand" {
+        return viewer_open_brewing(mut srv, mut s, pos)
+    }
+    false
+}

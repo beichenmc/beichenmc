@@ -1,0 +1,384 @@
+/// Hot-restart codec coverage for per-dragon state extensions.
+namespace xb_server
+
+priv fn dh_test_push_state(mut b: std.bytes.Bytes, key: u32, st: xb_mobs.DragonState) {
+    put_u32(mut b, key)
+    put_u64(mut b, st.age)
+    put_u32(mut b, st.ticks)
+    put_u32(mut b, st.flame_count)
+    put_i32(mut b, st.fireball_charge)
+    put_u32(mut b, st.attack_target)
+    put_i32(mut b, st.since_charge)
+    put_bool(mut b, st.clockwise)
+    put_bool(mut b, st.has_target)
+    put_f64(mut b, st.tx)
+    put_f64(mut b, st.ty)
+    put_f64(mut b, st.tz)
+    put_f32(mut b, st.yaw_accel)
+    put_f32(mut b, st.sitting_damage)
+    put_bool(mut b, st.first_tick)
+    put_bool(mut b, st.fight)
+    put_i32(mut b, st.crystal_count)
+    put_i32(mut b, st.podium_y)
+    put_bool(mut b, st.in_wall)
+    let path_len = st.path.len()
+    put_u32(mut b, path_len.to_u32())
+    for i in 0..path_len {
+        let (px, py, pz) = st.path[i]
+        put_i32(mut b, px)
+        put_i32(mut b, py)
+        put_i32(mut b, pz)
+    }
+    put_u64(mut b, st.path_index)
+    let node_len = st.nodes.len()
+    put_u32(mut b, node_len.to_u32())
+    for i in 0..node_len {
+        let (nx, ny, nz) = st.nodes[i]
+        put_i32(mut b, nx)
+        put_i32(mut b, ny)
+        put_i32(mut b, nz)
+    }
+    put_u32(mut b, st.node_mask)
+}
+
+priv fn dh_test_ext_header(count: u32) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    put_u32(mut b, DRAGON_HOT_EXT_MAGIC_LO)
+    put_u32(mut b, DRAGON_HOT_EXT_MAGIC_HI)
+    put_u32(mut b, DRAGON_HOT_EXT_VERSION)
+    put_u32(mut b, count)
+    b
+}
+
+priv fn dh_test_read_ext(mut srv: ServerState, raw: [u8]) -> Result<(), HotBridgeError> {
+    let r = hr_new(raw)
+    let res: Result<(), HotBridgeError> = try {
+        read_dragon_hot_ext(mut r, mut srv)?
+        .Ok(())
+    } catch {
+        e => .Err(e),
+    }
+    res
+}
+
+test "stage8 hot codec roundtrips in-flight attack and pre-takeoff dragon state" {
+    let srv = ServerState.minimal(ServerConfig.default())
+    let attacker = srv.stage8.mobs.spawn_mob(.EnderDragon, 1.5, 72.0, -3.5)
+    let zombie = srv.stage8.mobs.spawn_mob(.Zombie, 4.0, 65.0, 4.0)
+    let takeoff = srv.stage8.mobs.spawn_mob(.EnderDragon, -7.0, 70.0, 9.0)
+    srv.stage8.mobs.dragon_phase.insert(attacker, 1u8)
+    srv.stage8.mobs.dragon_phase.insert(takeoff, 4u8)
+
+    let a = xb_mobs.DragonState.new()
+    a.age = 500u64
+    a.ticks = 41u32
+    a.flame_count = 2u32
+    a.fireball_charge = 17i32
+    a.attack_target = 77u32
+    a.since_charge = 3i32
+    a.clockwise = true
+    a.has_target = true
+    a.tx = 12.5f64
+    a.ty = 75.5f64
+    a.tz = -4.25f64
+    a.yaw_accel = -0.25f32
+    a.sitting_damage = 0.0f32
+    a.first_tick = false
+    a.fight = true
+    a.crystal_count = 3i32
+    a.podium_y = 66i32
+    a.in_wall = false
+    a.path.push((1i32, 64i32, 1i32))
+    a.path.push((2i32, 65i32, 2i32))
+    a.path.push((3i32, 66i32, 3i32))
+    a.path_index = 1u64
+    a.nodes.push((10i32, 70i32, 10i32))
+    a.nodes.push((20i32, 71i32, 20i32))
+    a.node_mask = 3u32
+    srv.stage8.mobs.dragon_state.insert(attacker, move a)
+
+    let t = xb_mobs.DragonState.new()
+    t.age = 12u64
+    t.ticks = 1u32
+    t.flame_count = 1u32
+    t.fireball_charge = 0i32
+    t.attack_target = 0u32
+    t.since_charge = 0i32
+    t.clockwise = false
+    t.has_target = false
+    t.tx = -8.0f64
+    t.ty = 64.0f64
+    t.tz = 8.0f64
+    t.yaw_accel = 0.5f32
+    t.sitting_damage = 0.25f32
+    t.first_tick = true
+    t.fight = true
+    t.crystal_count = 0i32
+    t.podium_y = 66i32
+    t.in_wall = true
+    srv.stage8.mobs.dragon_state.insert(takeoff, move t)
+
+    let buf = std.bytes.Bytes.new()
+    let enc_ok = try {
+        put_stage8(mut buf, srv)?
+        true
+    } catch {
+        err => { let _ = err; false },
+    }
+    assert enc_ok
+    let view = buf.view_of()
+    let r = hr_new(view)
+    let srv2 = ServerState.minimal(ServerConfig.default())
+    let dec_ok = try {
+        read_stage8(mut r, mut srv2)?
+        true
+    } catch {
+        err => { let _ = err; false },
+    }
+    assert dec_ok
+    assert(hr_remaining(r) == 0u64)
+    assert(srv2.stage8.mobs.dragon_phase.lookup(attacker) == .Some(1u8))
+    assert(srv2.stage8.mobs.dragon_phase.lookup(takeoff) == .Some(4u8))
+    assert(!srv2.stage8.mobs.dragon_state.contains(zombie))
+    assert(srv2.stage8.mobs.dragon_state.len() == 2u64)
+
+    if srv2.stage8.mobs.dragon_state.get_view(attacker) is .Some(rs) {
+        assert(rs.age == 500u64)
+        assert(rs.ticks == 41u32)
+        assert(rs.flame_count == 2u32)
+        assert(rs.fireball_charge == 17i32)
+        assert(rs.attack_target == 77u32)
+        assert(rs.since_charge == 3i32)
+        assert(rs.clockwise)
+        assert(rs.has_target)
+        assert(rs.tx == 12.5f64 && rs.ty == 75.5f64 && rs.tz == -4.25f64)
+        assert(rs.yaw_accel == -0.25f32)
+        assert(rs.sitting_damage == 0.0f32)
+        assert(!rs.first_tick)
+        assert(rs.fight)
+        assert(rs.crystal_count == 3i32)
+        assert(rs.podium_y == 66i32)
+        assert(!rs.in_wall)
+        assert(rs.path.len() == 3u64)
+        let (px, py, pz) = rs.path[1]
+        assert(px == 2i32 && py == 65i32 && pz == 2i32)
+        assert(rs.path_index == 1u64)
+        assert(rs.nodes.len() == 2u64)
+        let (nx, ny, nz) = rs.nodes[1]
+        assert(nx == 20i32 && ny == 71i32 && nz == 20i32)
+        assert(rs.node_mask == 3u32)
+    } else {
+        assert false
+    }
+
+    if srv2.stage8.mobs.dragon_state.get_view(takeoff) is .Some(rs) {
+        assert(rs.age == 12u64)
+        assert(rs.ticks == 1u32)
+        assert(!rs.has_target)
+        assert(rs.yaw_accel == 0.5f32)
+        assert(rs.sitting_damage == 0.25f32)
+        assert(rs.first_tick)
+        assert(rs.in_wall)
+        assert(rs.path.is_empty())
+        assert(rs.nodes.is_empty())
+        assert(rs.path_index == 0u64)
+        assert(rs.node_mask == 0u32)
+    } else {
+        assert false
+    }
+}
+
+test "dragon hot extension is omitted when empty and legacy stage8 restores defaults" {
+    let srv = ServerState.minimal(ServerConfig.default())
+    let dragon = srv.stage8.mobs.spawn_mob(.EnderDragon, 2.0, 70.0, 2.0)
+    let zombie = srv.stage8.mobs.spawn_mob(.Zombie, 4.0, 65.0, 4.0)
+    srv.stage8.mobs.dragon_state.clear()
+    let empty_ext = std.bytes.Bytes.new()
+    let empty_ok = try {
+        put_dragon_hot_ext(mut empty_ext, srv)?
+        true
+    } catch {
+        err => { let _ = err; false },
+    }
+    assert(empty_ok && empty_ext.is_empty())
+
+    let buf = std.bytes.Bytes.new()
+    let enc_ok = try {
+        put_stage8(mut buf, srv)?
+        true
+    } catch {
+        err => { let _ = err; false },
+    }
+    assert enc_ok
+    let view = buf.view_of()
+    let r = hr_new(view)
+    let srv2 = ServerState.minimal(ServerConfig.default())
+    let dec_ok = try {
+        read_stage8(mut r, mut srv2)?
+        true
+    } catch {
+        err => { let _ = err; false },
+    }
+    assert dec_ok
+    assert(hr_remaining(r) == 0u64)
+    assert(srv2.stage8.mobs.dragon_phase.lookup(dragon) == .Some(0u8))
+    assert(!srv2.stage8.mobs.dragon_state.contains(zombie))
+    assert(srv2.stage8.mobs.dragon_state.len() == 1u64)
+    if srv2.stage8.mobs.dragon_state.get_view(dragon) is .Some(rs) {
+        assert(rs.age == 0u64)
+        assert(rs.ticks == 0u32)
+        assert(rs.first_tick)
+        assert(rs.podium_y == 66i32)
+        assert(rs.path.is_empty())
+        assert(rs.nodes.is_empty())
+        assert(rs.path_index == 0u64)
+        assert(rs.node_mask == 0u32)
+    } else {
+        assert false
+    }
+    assert(srv2.stage8.mobs.kind_of(zombie) == .Some(.Zombie))
+
+    let plain = ServerState.minimal(ServerConfig.default())
+    let z2 = plain.stage8.mobs.spawn_mob(.Zombie, 1.0, 64.0, 1.0)
+    let pbuf = std.bytes.Bytes.new()
+    let penc_ok = try {
+        put_stage8(mut pbuf, plain)?
+        true
+    } catch {
+        err => { let _ = err; false },
+    }
+    assert penc_ok
+    let pview = pbuf.view_of()
+    let pr = hr_new(pview)
+    let plain2 = ServerState.minimal(ServerConfig.default())
+    let pdec_ok = try {
+        read_stage8(mut pr, mut plain2)?
+        true
+    } catch {
+        err => { let _ = err; false },
+    }
+    assert pdec_ok
+    assert(hr_remaining(pr) == 0u64)
+    assert(plain2.stage8.mobs.dragon_state.is_empty())
+    assert(plain2.stage8.mobs.kind_of(z2) == .Some(.Zombie))
+}
+
+test "dragon hot codec drops stale and non-dragon state entries" {
+    let srv = ServerState.minimal(ServerConfig.default())
+    let dragon = srv.stage8.mobs.spawn_mob(.EnderDragon, 0.5, 70.0, 0.5)
+    let zombie = srv.stage8.mobs.spawn_mob(.Zombie, 2.5, 65.0, 2.5)
+    let live = xb_mobs.DragonState.new()
+    live.age = 7u64
+    live.ticks = 7u32
+    live.first_tick = false
+    srv.stage8.mobs.dragon_state.insert(dragon, move live)
+    let ghost = xb_mobs.DragonState.new()
+    ghost.age = 99u64
+    srv.stage8.mobs.dragon_state.insert(4242u32, move ghost)
+    let wrong_kind = xb_mobs.DragonState.new()
+    wrong_kind.age = 88u64
+    srv.stage8.mobs.dragon_state.insert(zombie, move wrong_kind)
+
+    let buf = std.bytes.Bytes.new()
+    let enc_ok = try {
+        put_stage8(mut buf, srv)?
+        true
+    } catch {
+        err => { let _ = err; false },
+    }
+    assert enc_ok
+    let view = buf.view_of()
+    let r = hr_new(view)
+    let srv2 = ServerState.minimal(ServerConfig.default())
+    let dec_ok = try {
+        read_stage8(mut r, mut srv2)?
+        true
+    } catch {
+        err => { let _ = err; false },
+    }
+    assert dec_ok
+    assert(!srv2.stage8.mobs.dragon_state.contains(4242u32))
+    assert(!srv2.stage8.mobs.dragon_state.contains(zombie))
+    assert(srv2.stage8.mobs.kind_of(zombie) == .Some(.Zombie))
+    assert(srv2.stage8.mobs.dragon_state.len() == 1u64)
+    if srv2.stage8.mobs.dragon_state.get_view(dragon) is .Some(rs) {
+        assert(rs.age == 7u64)
+        assert(rs.ticks == 7u32)
+        assert(!rs.first_tick)
+    } else {
+        assert false
+    }
+}
+
+test "dragon hot codec rejects corrupt extensions and oversized fields" {
+    let srv = ServerState.minimal(ServerConfig.default())
+    let dragon = srv.stage8.mobs.spawn_mob(.EnderDragon, 0.0, 70.0, 0.0)
+
+    let bad_ver = std.bytes.Bytes.new()
+    put_u32(mut bad_ver, DRAGON_HOT_EXT_MAGIC_LO)
+    put_u32(mut bad_ver, DRAGON_HOT_EXT_MAGIC_HI)
+    put_u32(mut bad_ver, 99u32)
+    put_u32(mut bad_ver, 0u32)
+    assert(dh_test_read_ext(mut srv, bad_ver.view_of()) == .Err(.BadVersion))
+
+    let trunc = dh_test_ext_header(1u32)
+    assert(dh_test_read_ext(mut srv, trunc.view_of()) == .Err(.Truncated))
+
+    let many = dh_test_ext_header(100_001u32)
+    assert(dh_test_read_ext(mut srv, many.view_of()) == .Err(.BadValue))
+
+    let dup = dh_test_ext_header(2u32)
+    let ds = xb_mobs.DragonState.new()
+    dh_test_push_state(mut dup, dragon, ds)
+    dh_test_push_state(mut dup, dragon, ds)
+    assert(dh_test_read_ext(mut srv, dup.view_of()) == .Err(.BadValue))
+
+    let inf_state = xb_mobs.DragonState.new()
+    inf_state.tx = std.f64.from_bits(0x7FF0000000000000u64)
+    let nonfinite = dh_test_ext_header(1u32)
+    dh_test_push_state(mut nonfinite, dragon, inf_state)
+    assert(dh_test_read_ext(mut srv, nonfinite.view_of()) == .Err(.BadValue))
+
+    let bad_idx_state = xb_mobs.DragonState.new()
+    bad_idx_state.path_index = 1u64
+    let bad_idx = dh_test_ext_header(1u32)
+    dh_test_push_state(mut bad_idx, dragon, bad_idx_state)
+    assert(dh_test_read_ext(mut srv, bad_idx.view_of()) == .Err(.BadValue))
+
+    let bad_mask_state = xb_mobs.DragonState.new()
+    bad_mask_state.nodes.push((0i32, 64i32, 0i32))
+    bad_mask_state.node_mask = 2u32
+    let bad_mask = dh_test_ext_header(1u32)
+    dh_test_push_state(mut bad_mask, dragon, bad_mask_state)
+    assert(dh_test_read_ext(mut srv, bad_mask.view_of()) == .Err(.BadValue))
+
+    let big_path_state = xb_mobs.DragonState.new()
+    for i in 0..65u64 {
+        big_path_state.path.push((i.to_i32(), 64i32, 0i32))
+    }
+    let big_path = dh_test_ext_header(1u32)
+    dh_test_push_state(mut big_path, dragon, big_path_state)
+    assert(dh_test_read_ext(mut srv, big_path.view_of()) == .Err(.BadValue))
+
+    let big_nodes_state = xb_mobs.DragonState.new()
+    for i in 0..25u64 {
+        big_nodes_state.nodes.push((i.to_i32(), 64i32, 0i32))
+    }
+    let big_nodes = dh_test_ext_header(1u32)
+    dh_test_push_state(mut big_nodes, dragon, big_nodes_state)
+    assert(dh_test_read_ext(mut srv, big_nodes.view_of()) == .Err(.BadValue))
+
+    let esrv = ServerState.minimal(ServerConfig.default())
+    let bad_dragon = esrv.stage8.mobs.spawn_mob(.EnderDragon, 0.0, 70.0, 0.0)
+    let inf_enc_state = xb_mobs.DragonState.new()
+    inf_enc_state.tx = std.f64.from_bits(0x7FF8000000000000u64)
+    esrv.stage8.mobs.dragon_state.insert(bad_dragon, move inf_enc_state)
+    let out = std.bytes.Bytes.new()
+    let enc_res: Result<(), HotBridgeError> = try {
+        put_dragon_hot_ext(mut out, esrv)?
+        .Ok(())
+    } catch {
+        e => .Err(e),
+    }
+    assert(enc_res == .Err(.BadValue))
+}

@@ -1,0 +1,230 @@
+/// Tests for primary-thread `SIGHUP`/`SIGINT`/`SIGTERM` watcher lifecycle,
+/// queue coalescing, stop signal teardown routing, `poll_fd` handling under
+/// `Signals.Test`, and end-to-end reload dispatch.
+namespace xb_proxy_core
+
+priv fn sr_make_state() -> ServerState {
+    let ab_cfg = xb_proxy_addons.AntiBotConfig.disabled()
+    let limbo_cfg = xb_proxy_addons.LimboConfig.disabled()
+    let plhide = xb_proxy_addons.PlHideConfig.disabled()
+    ServerState {
+        auth_next: 0u64,
+        auth_pending: Map.new(),
+        auth_registry: [],
+        listener_fd: -1,
+        poll: std.sys.test_poller(),
+        conns: Map.new(),
+        backend_to_client: Map.new(),
+        maps: .None,
+        firewall: xb_proxy_addons.AntiBotFirewall.new(ab_cfg),
+        perms: xb_proxy_addons.PermissionStore.defaults(),
+        skins: xb_proxy_addons.SkinService.new(false),
+        limbo: xb_proxy_addons.LimboGate.new(limbo_cfg),
+        plhide: plhide,
+        metrics: xb_proxy_addons.ProxyMetrics.new(),
+        favicon_b64: "",
+        ready: [],
+        console: ConsoleBuffer.new(),
+        console_watched: false,
+        stop: false,
+        metrics_fd: -1,
+        metrics_conns: Map.new(),
+        started_ms: 1_000u64,
+        seen_bus_version: 0u64,
+        pending_reloads: [],
+        reload_epoch: 0u64,
+        policy_generation: 1u64,
+        refreshed_generation: 1u64,
+        metrics_started: Map.new(),
+    }
+}
+
+priv fn sr_make_rt(move hub: std.sync.Shared<std.sync.Mutex<ProxyHub>>, move bus: std.sync.Shared<std.sync.Atomic<u64>>) -> SharedRuntime {
+    let mod_init = xb_proxy_addons.ModerationStore.from_json(false, "")
+    SharedRuntime {
+        mod_store: std.sync.Shared.new_mutex(move mod_init),
+        hub: move hub,
+        bus_version: move bus,
+        login_jobs: .None,
+        login_state: .None,
+        worker_id: 0u64,
+        worker_count: 2u64,
+        punishments_path: "",
+    }
+}
+
+test "open_reload_signal_watcher watches Hup, Int, Term and closes cleanly" {
+    provide { std.sys.Signals.Test, std.sys.Stdio.Null } {
+        let watcher = open_reload_signal_watcher()
+        assert watcher is .Some(_)
+        assert std.sys.Signals.TestControl.open_count() == 1u64
+        assert std.sys.Signals.TestControl.is_watching(std.sys.Signal.Hup)
+        assert std.sys.Signals.TestControl.is_watching(std.sys.Signal.Int)
+        assert std.sys.Signals.TestControl.is_watching(std.sys.Signal.Term)
+        assert !std.sys.Signals.TestControl.is_watching(std.sys.Signal.Quit)
+        assert !std.sys.Signals.TestControl.is_watching(std.sys.Signal.Usr1)
+        assert !std.sys.Signals.TestControl.is_watching(std.sys.Signal.Usr2)
+        close_reload_signal_watcher(move watcher)
+        assert std.sys.Signals.TestControl.open_count() == 0u64
+        assert !std.sys.Signals.TestControl.is_watching(std.sys.Signal.Hup)
+        assert !std.sys.Signals.TestControl.is_watching(std.sys.Signal.Int)
+        assert !std.sys.Signals.TestControl.is_watching(std.sys.Signal.Term)
+    }
+}
+
+test "drain_reload_signal queues one console reload on Hup and ignores non-stop signals" {
+    provide { std.sys.Signals.Test, std.sys.Stdio.Null, std.sys.Poll.Test, xb_ossl.Ossl } {
+        let state = sr_make_state()
+        let watcher = open_reload_signal_watcher()
+        assert watcher is .Some(_)
+        match move watcher {
+            .Some(w) => {
+                assert drain_reload_signal(mut state, w) is .Idle
+                assert state.pending_reloads.is_empty()
+                assert !state.stop
+
+                std.sys.Signals.TestControl.inject(std.sys.Signal.Quit)
+                std.sys.Signals.TestControl.inject(std.sys.Signal.Usr1)
+                assert drain_reload_signal(mut state, w) is .Idle
+                assert state.pending_reloads.is_empty()
+                assert !state.stop
+
+                std.sys.Signals.TestControl.inject(std.sys.Signal.Hup)
+                std.sys.Signals.TestControl.inject(std.sys.Signal.Hup)
+                assert drain_reload_signal(mut state, w) is .Queued
+                assert !state.stop
+                assert state.pending_reloads.len() == 1u64
+                assert state.pending_reloads[0].0 == -1 && state.pending_reloads[0].1 == ""
+                assert drain_reload_signal(mut state, w) is .Idle
+                close_reload_signal_watcher(.Some(move w))
+            },
+            .None => assert false,
+        }
+        std.sys.Poll.close(mut state.poll) ?? ()
+    }
+}
+
+test "drain_reload_signal stops cleanly on Term, Int, and Hup+Term without queuing reload" {
+    provide { std.sys.Signals.Test, std.sys.Stdio.Null, std.sys.Poll.Test, xb_ossl.Ossl } {
+        let state_term = sr_make_state()
+        let watcher_term = open_reload_signal_watcher()
+        assert watcher_term is .Some(_)
+        match move watcher_term {
+            .Some(w) => {
+                std.sys.Signals.TestControl.inject(std.sys.Signal.Term)
+                assert drain_reload_signal(mut state_term, w) is .Stop
+                assert state_term.stop
+                assert state_term.pending_reloads.is_empty()
+                assert drain_reload_signal(mut state_term, w) is .Idle
+                close_reload_signal_watcher(.Some(move w))
+            },
+            .None => assert false,
+        }
+        std.sys.Poll.close(mut state_term.poll) ?? ()
+
+        let state_int = sr_make_state()
+        let watcher_int = open_reload_signal_watcher()
+        assert watcher_int is .Some(_)
+        match move watcher_int {
+            .Some(w) => {
+                std.sys.Signals.TestControl.inject(std.sys.Signal.Int)
+                assert drain_reload_signal(mut state_int, w) is .Stop
+                assert state_int.stop
+                assert state_int.pending_reloads.is_empty()
+                assert drain_reload_signal(mut state_int, w) is .Idle
+                close_reload_signal_watcher(.Some(move w))
+            },
+            .None => assert false,
+        }
+        std.sys.Poll.close(mut state_int.poll) ?? ()
+
+        let state_both = sr_make_state()
+        let watcher_both = open_reload_signal_watcher()
+        assert watcher_both is .Some(_)
+        match move watcher_both {
+            .Some(w) => {
+                std.sys.Signals.TestControl.inject(std.sys.Signal.Hup)
+                std.sys.Signals.TestControl.inject(std.sys.Signal.Term)
+                assert drain_reload_signal(mut state_both, w) is .Stop
+                assert state_both.stop
+                assert state_both.pending_reloads.is_empty()
+                assert drain_reload_signal(mut state_both, w) is .Idle
+                close_reload_signal_watcher(.Some(move w))
+            },
+            .None => assert false,
+        }
+        std.sys.Poll.close(mut state_both.poll) ?? ()
+    }
+}
+
+test "register_reload_signal_fd handles absent fd and token is disjoint" {
+    let used_bits = LISTENER_TOKEN | CONSOLE_TOKEN | METRICS_LISTENER_TOKEN | BACKEND_BIT | METRICS_CONN_BIT
+    assert (RELOAD_SIGNAL_TOKEN & used_bits) == 0u64
+    assert RELOAD_SIGNAL_TOKEN != 0u64
+    assert RELOAD_SIGNAL_TOKEN != std.sys.WAKE_TOKEN.raw
+    assert RELOAD_SIGNAL_TOKEN != std.sys.WAKE_CHANNEL_TOKEN.raw
+
+    provide { std.sys.Signals.Test, std.sys.Stdio.Null, std.sys.Poll.Test } {
+        let poll = std.sys.test_poller()
+        let watcher = open_reload_signal_watcher()
+        assert watcher is .Some(_)
+        match move watcher {
+            .Some(w) => {
+                assert !register_reload_signal_fd(mut poll, w)
+                deregister_reload_signal_fd(mut poll, w)
+                assert std.sys.test_poll_count(poll) == 0u64
+                close_reload_signal_watcher(.Some(move w))
+            },
+            .None => assert false,
+        }
+        std.sys.Poll.close(mut poll) ?? ()
+    }
+}
+
+test "Hup drain drives process_pending_reloads and keeps epoch on invalid config" {
+    provide { std.sys.Signals.Test, std.sys.Stdio.Null, std.sys.MemFs, std.sys.Poll.Test, std.sys.Net.Live, xb_ossl.Ossl } {
+        let cfg_path = "conf/proxy.toml"
+        let secret = "0123456789abcdef0123456789abcdef"
+        write_mem_file("conf/forwarding.secret", "$secret\r\n")
+        let valid_v2 = "bind = \"0.0.0.0:25577\"\nmotd = \"<aqua>HupReloaded\"\nbrand-prefix = \"[NetA]\"\nshow-max-players = 100\nsample-players-in-ping = false\nonline-mode = false\nplayer-info-forwarding-mode = \"modern\"\nforwarding-secret-file = \"forwarding.secret\"\n[servers]\nlobby = \"127.0.0.1:25565\"\ntry = [\"lobby\"]\n"
+        write_mem_file(cfg_path, valid_v2)
+
+        let active_cfg = make_loaded_previous(cfg_path, "custom/data", secret)
+        let hub = std.sync.Shared.new_mutex(ProxyHub.new(2u64))
+        let bus = std.sync.Shared.new_atomic(0u64)
+        let rt = sr_make_rt(hub.share(), bus.share())
+        let state = sr_make_state()
+        let tcp_info_last: Map<i32, u64> = Map.new()
+        let watcher = open_reload_signal_watcher()
+        assert watcher is .Some(_)
+
+        match move watcher {
+            .Some(w) => {
+                std.sys.Signals.TestControl.inject(std.sys.Signal.Hup)
+                assert drain_reload_signal(mut state, w) is .Queued
+                process_pending_reloads(mut state, mut active_cfg, rt, mut tcp_info_last)
+                assert state.reload_epoch == 1u64
+                assert active_cfg.motd == "<aqua>HupReloaded"
+                let published_epoch = std.sync.Shared.with_mutex(rt.hub) { h => h.reload_epoch }
+                assert published_epoch == 1u64
+                let published_bus = std.sync.Shared.with(rt.bus_version) { a => a.load(std.sync.Ordering.Acquire) }
+                assert published_bus > 0u64
+
+                write_mem_file(cfg_path, "bind = \"0.0.0.0:25577\"\n[servers\n")
+                std.sys.Signals.TestControl.inject(std.sys.Signal.Hup)
+                assert drain_reload_signal(mut state, w) is .Queued
+                process_pending_reloads(mut state, mut active_cfg, rt, mut tcp_info_last)
+                assert state.reload_epoch == 1u64
+                assert active_cfg.motd == "<aqua>HupReloaded"
+                let failures = std.sync.Shared.with_mutex(rt.hub) { h => h.reload_failures }
+                assert failures == 1u64
+                close_reload_signal_watcher(.Some(move w))
+            },
+            .None => assert false,
+        }
+        std.sys.Poll.close(mut state.poll) ?? ()
+        SharedRuntime.release(move rt)
+        std.sync.Shared.release_mutex(move hub)
+        std.sync.Shared.release_atomic(move bus)
+    }
+}

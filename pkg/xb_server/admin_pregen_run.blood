@@ -1,0 +1,775 @@
+/// Bounded per-tick pregeneration runner: skips existing terrain via region
+/// header bitsets, generates missing chunks with real server worldgens, seeds
+/// chunk lighting, persists coalesced Anvil `.mca` batches atomically, and
+/// checkpoints unfinished progress without leaving unviewed chunks resident.
+namespace xb_server
+
+pub struct PregenTask {
+    pub dim: xb_survival.SurvivalDim,
+    pub dcode: u8,
+    pub world_key: str,
+    pub dim_path: str,
+    pub region_dir: str,
+    pub task_file: str,
+    pub legacy_task_file: str,
+    pub sel: PregenSelection,
+    pub walk: PregenWalk,
+    pub total: u64,
+    pub processed: u64,
+    pub persisted: u64,
+    pub skipped_existing: u64,
+    pub lanes: Vec<PregenLane>,
+    pub lane_idx: u64,
+    pub retry: Vec<xb_math.ChunkPos>,
+    pub retry_counts: Map<i64, u8>,
+    pub paused: bool,
+    pub exhausted: bool,
+    pub active_ms: u64,
+    pub last_unix_ms: i64,
+    pub last_report_unix_ms: i64,
+    pub last_checkpoint_processed: u64,
+    pub owner: Option<str>,
+    pub current: xb_math.ChunkPos,
+    pub has_current: bool,
+    priv region_cache: Map<i64, Vec<u64>>,
+}
+
+pub fn PregenTask.new(
+    target: PregenTarget,
+    sel: PregenSelection,
+    done: u64,
+    active_ms: u64,
+    move owner: Option<str>,
+    now_ms: i64,
+) -> PregenTask {
+    let walk = PregenWalk.new(sel.shape, sel.center_x, sel.center_z, sel.radius)
+    let raw_total = walk.total()
+    let total = if raw_total > 0u64 { raw_total } else { 1u64 }
+    let clamped_done = if done < total { done } else { total }
+    let base = walk.slot_at_ordinal(clamped_done)
+    let lanes: Vec<PregenLane> = Vec.with_capacity(1u64)
+    lanes.push(PregenLane { start: base, next: base, end: walk.slots })
+    let task_sel = PregenSelection {
+        world_key: target.world_key.clone(),
+        shape: sel.shape,
+        center_x: sel.center_x,
+        center_z: sel.center_z,
+        radius: sel.radius,
+    }
+    PregenTask {
+        dim: target.dim,
+        dcode: target.dcode,
+        world_key: target.world_key.clone(),
+        dim_path: target.dim_path.clone(),
+        region_dir: target.region_dir.clone(),
+        task_file: target.task_file.clone(),
+        legacy_task_file: target.legacy_task_file.clone(),
+        sel: task_sel,
+        walk,
+        total,
+        processed: clamped_done,
+        persisted: 0u64,
+        skipped_existing: 0u64,
+        lanes,
+        lane_idx: 0u64,
+        retry: Vec.new(),
+        retry_counts: Map.new(),
+        paused: false,
+        exhausted: base >= walk.slots,
+        active_ms,
+        last_unix_ms: now_ms,
+        last_report_unix_ms: now_ms,
+        last_checkpoint_processed: clamped_done,
+        owner,
+        current: xb_math.ChunkPos.new(0, 0),
+        has_current: false,
+        region_cache: Map.new(),
+    }
+}
+
+priv fn ap_build_lanes_from_saved(
+    walk: PregenWalk,
+    saved_ranges: [(u64, u64)],
+) -> Option<(Vec<PregenLane>, u64, bool)> {
+    let ranges: Vec<(u64, u64)> = Vec.with_capacity(saved_ranges.len())
+    for i in 0..saved_ranges.len() {
+        let (next_s, end_s) = saved_ranges[i]
+        if next_s > end_s || end_s > walk.slots {
+            return .None
+        }
+        ranges.push((next_s, end_s))
+    }
+    ranges.sort_by { a, b =>
+        if a.0 < b.0 {
+            Ordering.Less
+        } else if a.0 > b.0 {
+            Ordering.Greater
+        } else {
+            Ordering.Equal
+        }
+    }
+    for i in 1u64..ranges.len() {
+        if ranges[i - 1u64].1 > ranges[i].0 {
+            return .None
+        }
+    }
+    let lanes: Vec<PregenLane> = Vec.with_capacity(ranges.len() + 1u64)
+    let remaining: u64 = 0u64
+    for i in 0..ranges.len() {
+        let (next_s, end_s) = ranges[i]
+        if next_s < end_s {
+            remaining += walk.count_in_range(next_s, end_s)
+            lanes.push(PregenLane { start: next_s, next: next_s, end: end_s })
+        }
+    }
+    let total = walk.total()
+    let done = if total >= remaining { total - remaining } else { 0u64 }
+    let exhausted = lanes.is_empty()
+    if exhausted {
+        lanes.push(PregenLane { start: walk.slots, next: walk.slots, end: walk.slots })
+    }
+    .Some((lanes, done, exhausted))
+}
+
+pub fn PregenTask.from_saved(
+    target: PregenTarget,
+    move saved: PregenSavedTask,
+    now_ms: i64,
+) -> Option<PregenTask> {
+    let saved_chunks = saved.chunks
+    let saved_time_ms = saved.time_ms
+    let sel = PregenSelection {
+        world_key: target.world_key.clone(),
+        shape: saved.shape,
+        center_x: saved.center_x,
+        center_z: saved.center_z,
+        radius: saved.radius,
+    }
+    let built_opt: Option<(PregenWalk, Vec<PregenLane>, u64, bool)> = match saved.lanes {
+        .Some(raw_lanes) => {
+            let walk = PregenWalk.new(sel.shape, sel.center_x, sel.center_z, sel.radius)
+            let lane_res = ap_build_lanes_from_saved(walk, raw_lanes.view_of())
+            match move lane_res {
+                .Some((lanes, done, exhausted)) => .Some((walk, move lanes, done, exhausted)),
+                .None => .None,
+            }
+        },
+        .None => .None,
+    }
+    let saved_owner: Option<str> = move saved.owner
+    match move built_opt {
+        .Some((walk, lanes, done, exhausted)) => {
+            let raw_total = walk.total()
+            let total = if raw_total > 0u64 { raw_total } else { 1u64 }
+            let processed = if done < total { done } else { total }
+            .Some(PregenTask {
+                dim: target.dim,
+                dcode: target.dcode,
+                world_key: target.world_key.clone(),
+                dim_path: target.dim_path.clone(),
+                region_dir: target.region_dir.clone(),
+                task_file: target.task_file.clone(),
+                legacy_task_file: target.legacy_task_file.clone(),
+                sel,
+                walk,
+                total,
+                processed,
+                persisted: 0u64,
+                skipped_existing: 0u64,
+                lanes,
+                lane_idx: 0u64,
+                retry: Vec.new(),
+                retry_counts: Map.new(),
+                paused: false,
+                exhausted,
+                active_ms: saved_time_ms,
+                last_unix_ms: now_ms,
+                last_report_unix_ms: now_ms,
+                last_checkpoint_processed: processed,
+                owner: saved_owner,
+                current: xb_math.ChunkPos.new(0, 0),
+                has_current: false,
+                region_cache: Map.new(),
+            })
+        },
+        .None => .Some(PregenTask.new(target, sel, saved_chunks, saved_time_ms, move saved_owner, now_ms)),
+    }
+}
+
+pub fn PregenTask.target(task: PregenTask) -> PregenTarget {
+    PregenTarget {
+        dim: task.dim,
+        dcode: task.dcode,
+        world_key: task.world_key.clone(),
+        dim_path: task.dim_path.clone(),
+        region_dir: task.region_dir.clone(),
+        task_file: task.task_file.clone(),
+        legacy_task_file: task.legacy_task_file.clone(),
+        env: "",
+        generator: "",
+        seed: 0i64,
+    }
+}
+
+pub fn PregenTask.saved_lanes(task: PregenTask) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = Vec.with_capacity(task.lanes.len())
+    for i in 0..task.lanes.len() {
+        let lane = task.lanes[i]
+        let cursor = if lane.next < lane.start {
+            lane.start
+        } else if lane.next > lane.end {
+            lane.end
+        } else {
+            lane.next
+        }
+        for r in 0..task.retry.len() {
+            if task.walk.slot_of(task.retry[r]) is .Some(slot) {
+                if slot >= lane.start && slot < lane.end && slot < cursor {
+                    cursor = slot
+                }
+            }
+        }
+        if cursor < lane.end {
+            out.push((cursor, lane.end))
+        }
+    }
+    out.sort_by { a, b =>
+        if a.0 < b.0 {
+            Ordering.Less
+        } else if a.0 > b.0 {
+            Ordering.Greater
+        } else {
+            Ordering.Equal
+        }
+    }
+    out
+}
+
+pub fn PregenTask.resume_point(task: PregenTask) -> u64 {
+    let earliest = task.walk.slots
+    for i in 0..task.lanes.len() {
+        if task.lanes[i].next < earliest {
+            earliest = task.lanes[i].next
+        }
+    }
+    for r in 0..task.retry.len() {
+        if task.walk.slot_of(task.retry[r]) is .Some(slot) {
+            if slot < earliest {
+                earliest = slot
+            }
+        }
+    }
+    task.walk.ordinal_at(earliest)
+}
+
+pub fn PregenTask.to_saved(task: PregenTask, cancelled: bool) -> PregenSavedTask {
+    PregenSavedTask {
+        world: task.world_key.clone(),
+        cancelled,
+        center_x: task.sel.center_x,
+        center_z: task.sel.center_z,
+        radius: task.sel.radius,
+        shape: task.sel.shape,
+        chunks: task.resume_point(),
+        lanes: .Some(task.saved_lanes()),
+        time_ms: task.active_ms,
+        owner: match task.owner {
+            .Some(o) => .Some(o.clone()),
+            .None => .None,
+        },
+    }
+}
+
+pub fn PregenTask.update_line(task: PregenTask) -> str {
+    let secs = task.active_ms.to_f64() / 1000.0
+    let rate = if secs > 0.0 { task.processed.to_f64() / secs } else { 0.0 }
+    let shown = if task.processed < task.total { task.processed } else { task.total }
+    let remaining = if task.total > shown { (task.total - shown).to_f64() } else { 0.0 }
+    let eta = if rate > 0.0 { (remaining / rate).to_u64() } else { 0u64 }
+    let pct_str = rt_fmt_f64_2(ap_percent(shown, task.total))
+    let rate_str = rt_fmt_f64_2(rate)
+    "Tarea en curso para ${task.world_key}. Procesados: $shown chunks ($pct_str%), ETA: ${ap_hms(eta)}, Ritmo: $rate_str cps, Actual: ${task.current.x}, ${task.current.z}"
+}
+
+pub fn PregenTask.done_line(task: PregenTask) -> str {
+    let shown = if task.processed < task.total { task.processed } else { task.total }
+    "Tarea terminada para ${task.world_key}. Procesados: $shown chunks (100.00%), Tiempo total: ${ap_hms(task.active_ms / 1000u64)}"
+}
+
+priv fn ap_task_next_pos(mut task: PregenTask) -> Option<xb_math.ChunkPos> {
+    if (try task.retry.pop()).ok() is .Some(pos) {
+        return .Some(pos)
+    }
+    let n = task.lanes.len()
+    if n == 0u64 {
+        task.exhausted = true
+        return .None
+    }
+    for _ in 0..n {
+        let idx = task.lane_idx % n
+        task.lane_idx = (task.lane_idx + 1u64) % n
+        let lane_start = task.lanes[idx].start
+        let lane_next = task.lanes[idx].next
+        let lane_end = task.lanes[idx].end
+        if lane_next >= lane_end {
+            continue
+        }
+        if task.walk.next_in_range(lane_next, lane_end) is .Some((slot, pos)) {
+            let lane_slot = task.lanes.items.slice_mut(idx, idx + 1u64)
+            let _ = std.mem.replace(mut lane_slot[0], PregenLane {
+                start: lane_start,
+                next: slot + 1u64,
+                end: lane_end,
+            })
+            return .Some(pos)
+        } else {
+            let lane_slot = task.lanes.items.slice_mut(idx, idx + 1u64)
+            let _ = std.mem.replace(mut lane_slot[0], PregenLane {
+                start: lane_start,
+                next: lane_end,
+                end: lane_end,
+            })
+        }
+    }
+    task.exhausted = true
+    .None
+}
+
+priv fn ap_task_has_remaining(task: PregenTask) -> bool {
+    if !task.retry.is_empty() {
+        return true
+    }
+    for i in 0..task.lanes.len() {
+        if task.lanes[i].next < task.lanes[i].end {
+            return true
+        }
+    }
+    false
+}
+
+priv fn ap_region_has_chunk(
+    mut srv: ServerState,
+    mut task: PregenTask,
+    pos: xb_math.ChunkPos,
+) -> Result<bool, str> needs { std.sys.Fs } {
+    if task.dcode == 0u8 {
+        return try {
+            .Ok(anvil_region_cache_has_chunk(mut srv.anvil_region_cache, task.region_dir, pos)?)
+        } catch {
+            _ => .Err("region header probe failed at (${pos.x},${pos.z})"),
+        }
+    }
+    if task.region_cache.len() >= PREGEN_MAX_REGION_CACHE_ENTRIES {
+        let (rx, rz) = xb_anvil.region_coords(pos)
+        let rkey = xb_math.ChunkPos.new(rx, rz).pack_long()
+        if !task.region_cache.contains(rkey) {
+            task.region_cache = Map.new()
+        }
+    }
+    try {
+        .Ok(anvil_region_cache_has_chunk(mut task.region_cache, task.region_dir, pos)?)
+    } catch {
+        _ => .Err("region header probe failed at (${pos.x},${pos.z})"),
+    }
+}
+
+priv fn ap_mark_region_present(mut srv: ServerState, mut task: PregenTask, pos: xb_math.ChunkPos) {
+    if task.dcode == 0u8 {
+        anvil_region_cache_mark_present(mut srv.anvil_region_cache, pos)
+    } else {
+        anvil_region_cache_mark_present(mut task.region_cache, pos)
+    }
+}
+
+/// Populates chest markers into NBT block entities without leaking entries into `srv.stage6`.
+priv fn ap_export_chest_markers(
+    mut srv: ServerState,
+    pos: xb_math.ChunkPos,
+    seed: i64,
+    markers: [xb_worldgen.StructureChestMarker],
+) -> Vec<xb_nbt.NbtCompound> {
+    if markers.is_empty() {
+        return Vec.new()
+    }
+    let added: Vec<xb_math.BlockPos> = Vec.with_capacity(markers.len())
+    for i in 0..markers.len() {
+        let mp = markers[i].pos
+        if srv.stage6.block_entities.get_view(mp).is_none() {
+            added.push(mp)
+        }
+    }
+    if added.is_empty() {
+        return Vec.new()
+    }
+    let item_reg_view: Option<view xb_data.ItemRegistry> = match srv.item_registry {
+        .Some(ir) => .Some(ir),
+        .None => .None,
+    }
+    s9_populate_chest_markers(mut srv.stage6, srv.stage7.loot_reg, item_reg_view, seed, markers)
+    let exported = stage6_export_chunk_block_entities(srv, pos, [])
+    for i in 0..added.len() {
+        let _ = srv.stage6.block_entities.remove(added[i])
+    }
+    exported
+}
+
+priv fn ap_generate_nether_or_end(
+    mut srv: ServerState,
+    dcode: u8,
+    seed: i64,
+    pos: xb_math.ChunkPos,
+) -> Result<(xb_world_core.ChunkColumn, Vec<xb_nbt.NbtCompound>), str> {
+    let stored = if dcode == 1u8 {
+        std.mem.replace(mut srv.stage10.nether_gen, .None)
+    } else {
+        std.mem.replace(mut srv.stage10.end_gen, .None)
+    }
+    let gen = match move stored {
+        .Some(g) => move g,
+        .None => {
+            let .Some(reg) = srv.block_registry else {
+                return .Err("block registry missing for dimension generator")
+            }
+            let blocks = xb_worldgen.WorldgenBlocks.from_registry(reg)
+            let kind: xb_worldgen.DimensionKind = if dcode == 1u8 { .Nether } else { .TheEnd }
+            xb_worldgen.WorldGenerator.new(seed, kind, move blocks)
+        },
+    }
+    let gc = xb_worldgen.generate_chunk(gen, pos.x, pos.z)
+    let bes = ap_export_chest_markers(mut srv, pos, seed, gc.chest_markers.view_of())
+    let col = move gc.chunk
+    use_registry_biomes(mut col, srv.gen_biome_ids.view_of())
+    if dcode == 1u8 {
+        srv.stage10.nether_gen = .Some(move gen)
+    } else {
+        srv.stage10.end_gen = .Some(move gen)
+    }
+    .Ok((move col, move bes))
+}
+
+priv fn ap_generate_single_chunk(
+    mut srv: ServerState,
+    target: PregenTarget,
+    pos: xb_math.ChunkPos,
+) -> Result<(xb_world_core.ChunkColumn, Vec<xb_nbt.NbtCompound>), str> needs { std.sys.Fs } {
+    if target.dcode == 0u8 {
+        if !srv.stage9.enabled {
+            let col = xb_world_core.generate_flat_chunk(pos, srv.flat_spec)
+            col.dirty = false
+            return .Ok((move col, Vec.new()))
+        }
+        let gc_opt: Option<xb_worldgen.GeneratedChunk> = if srv.stage9.vanilla_gen.is_some() {
+            let vg_held = std.mem.replace(mut srv.stage9.vanilla_gen, .None)
+            match move vg_held {
+                .Some(vgen) => {
+                    let lc = match std.mem.replace(mut srv.stage9.live_cache, .None) {
+                        .Some(existing) => existing,
+                        .None => xb_worldgen.LiveTerrainCache.default(),
+                    }
+                    let scratch = xb_worldgen.VanillaChunkScratch.new(vgen.data)
+                    let generated = live_generate_vanilla_chunk_fs(mut vgen, mut lc, mut scratch, pos)
+                    srv.stage9.live_cache = .Some(move lc)
+                    srv.stage9.vanilla_gen = .Some(move vgen)
+                    .Some(move generated)
+                },
+                .None => .None,
+            }
+        } else if srv.stage9.gen is .Some(gen) {
+            .Some(xb_worldgen.generate_chunk(gen, pos.x, pos.z))
+        } else {
+            .None
+        }
+        let .Some(gc) = gc_opt else {
+            return .Err("El mundo minecraft:overworld no tiene generador de terreno; no se puede pregenerar.")
+        }
+        live_record_origin_spawn_y(mut srv.stage9, pos, gc.surface_y)
+        s9_trim_generated_block_palettes(mut gc.chunk)
+        let bes = ap_export_chest_markers(mut srv, pos, srv.stage9.seed, gc.chest_markers.view_of())
+        let col = move gc.chunk
+        s9_remap_chunk_biomes(mut col, srv.gen_biome_ids.view_of())
+        col.dirty = false
+        return .Ok((move col, move bes))
+    }
+    if target.dcode == 1u8 || target.dcode == 2u8 {
+        return ap_generate_nether_or_end(mut srv, target.dcode, target.seed, pos)
+    }
+    if target.generator == "void" {
+        let (min_y, sec_count, _, biome_id) = ml_env_bounds(srv, target.env)
+        let col = xb_world_core.generate_void_chunk(pos, min_y, sec_count, biome_id)
+        col.dirty = false
+        return .Ok((move col, Vec.new()))
+    }
+    if target.generator == "flat" {
+        let col = xb_world_core.generate_flat_chunk(pos, ml_generate_flat_spec(srv, target.env))
+        col.dirty = false
+        return .Ok((move col, Vec.new()))
+    }
+    if target.generator == "region" {
+        return .Err("El mundo ${target.world_key} usa regiones importadas de solo lectura.")
+    }
+    let stored = srv.stage10.managed_gens.remove(target.dcode)
+    let gen = match move stored {
+        .Some(g) => move g,
+        .None => {
+            let .Some(reg) = srv.block_registry else {
+                return .Err("El mundo ${target.world_key} no tiene generador de terreno; no se puede pregenerar.")
+            }
+            let blocks = xb_worldgen.WorldgenBlocks.from_registry(reg)
+            xb_worldgen.WorldGenerator.new(target.seed, ml_gen_dim_kind(target.env), move blocks)
+        },
+    }
+    let gc = xb_worldgen.generate_chunk(gen, pos.x, pos.z)
+    let bes = ap_export_chest_markers(mut srv, pos, target.seed, gc.chest_markers.view_of())
+    let col = move gc.chunk
+    use_registry_biomes(mut col, srv.gen_biome_ids.view_of())
+    col.dirty = false
+    srv.stage10.managed_gens.insert(target.dcode, move gen)
+    .Ok((move col, move bes))
+}
+
+priv fn ap_make_light_engine(srv: ServerState, target: PregenTarget) -> xb_light.LightEngine {
+    if target.dcode == 0u8 {
+        return s9_seed_light_engine(srv)
+    }
+    let reg: Option<view xb_data.BlockRegistry> = match srv.block_registry {
+        .Some(r) => .Some(r),
+        .None => .None,
+    }
+    let opacity = build_light_opacity(reg, srv.stage10.bedrock_state_id, 0u32, 0u32)
+    let (min_y, sec_count, has_sky, _) = ml_env_bounds(srv, target.env)
+    xb_light.LightEngine.new(min_y, sec_count, has_sky, move opacity)
+}
+
+priv fn ap_encode_lit_chunk(
+    srv: ServerState,
+    move col: xb_world_core.ChunkColumn,
+    block_entities: [xb_nbt.NbtCompound],
+    last_update: i64,
+    mut batch_world: xb_world_core.WorldMap,
+    mut batch_light: xb_light.LightEngine,
+) -> xb_nbt.NbtCompound {
+    let pos = col.pos
+    batch_world.insert_chunk(move col)
+    batch_light.init_chunk(batch_world, pos)
+    let light_opt: Option<xb_world_core.ChunkLightData> = match batch_light.get_chunk_light(pos) {
+        .Some(ld) => .Some(clone_chunk_light_data(ld)),
+        .None => .None,
+    }
+    let reg_view: Option<view xb_data.BlockRegistry> = match srv.block_registry {
+        .Some(r) => .Some(r),
+        .None => .None,
+    }
+    let root = match batch_world.get_chunk_view(pos) {
+        .Some(c) => match light_opt {
+            .Some(ld) => xb_anvil.encode_chunk_nbt(
+                c,
+                .Some(ld),
+                0i64,
+                last_update,
+                xb_anvil.DEFAULT_CHUNK_STATUS,
+                block_entities,
+                reg_view,
+                srv.biome_names.view_of(),
+            ),
+            .None => xb_anvil.encode_chunk_nbt(
+                c,
+                .None,
+                0i64,
+                last_update,
+                xb_anvil.DEFAULT_CHUNK_STATUS,
+                block_entities,
+                reg_view,
+                srv.biome_names.view_of(),
+            ),
+        },
+        .None => xb_nbt.NbtCompound.new(),
+    }
+    let _ = batch_world.unload_chunk(pos)
+    batch_light.unload_chunk(pos)
+    let _ = batch_light.take_dirty_chunks()
+    root
+}
+
+priv fn ap_requeue_failed_chunk(mut task: PregenTask, pos: xb_math.ChunkPos) -> bool {
+    let key = pos.pack_long()
+    let attempts = task.retry_counts.lookup(key) ?? 0u8
+    if attempts >= PREGEN_MAX_RETRIES_PER_CHUNK || task.retry.len() >= PREGEN_MAX_RETRY_QUEUE {
+        return false
+    }
+    task.retry_counts.insert(key, attempts + 1u8)
+    task.retry.push(pos)
+    true
+}
+
+/// Advances one task under global per-tick generation and probe budgets.
+/// Returns `(progress_line_opt, finished)`.
+pub fn ap_advance_task(
+    mut srv: ServerState,
+    mut task: PregenTask,
+    target: PregenTarget,
+    now_ms: i64,
+    mut gen_budget: u64,
+    mut probe_budget: u64,
+) -> (Option<str>, bool) needs { std.sys.Fs } {
+    if now_ms > 0i64 {
+        if task.last_unix_ms > 0i64 && now_ms >= task.last_unix_ms && !task.paused {
+            task.active_ms += (now_ms - task.last_unix_ms).to_u64()
+        }
+        task.last_unix_ms = now_ms
+        if task.last_report_unix_ms <= 0i64 {
+            task.last_report_unix_ms = now_ms
+        }
+    }
+    if task.paused {
+        return (.None, false)
+    }
+
+    let pending_writes: Vec<(xb_math.ChunkPos, xb_nbt.NbtCompound)> = Vec.new()
+    let pending_positions: Vec<xb_math.ChunkPos> = Vec.new()
+    let batch_world_opt: Option<xb_world_core.WorldMap> = .None
+    let batch_light_opt: Option<xb_light.LightEngine> = .None
+    let last_update = srv.initial_world_time + srv.tick.cast_signed()
+
+    while probe_budget > 0u64 && gen_budget > 0u64 {
+        let .Some(pos) = ap_task_next_pos(mut task) else {
+            break
+        }
+        probe_budget -= 1u64
+        task.current = pos
+        task.has_current = true
+
+        if persistence_is_unreadable(srv, task.dim, pos) {
+            srv.log_line("[Pregen] skipping unreadable chunk (${pos.x},${pos.z}) in ${task.world_key}")
+            task.processed += 1u64
+            task.skipped_existing += 1u64
+            continue
+        }
+        if dim_has_chunk(srv, task.dcode, pos) {
+            // Respect live resident chunks rather than regenerating over player state.
+            task.processed += 1u64
+            task.skipped_existing += 1u64
+            continue
+        }
+        match ap_region_has_chunk(mut srv, mut task, pos) {
+            .Ok(true) => {
+                // Respect existing terrain stored on disk without rewriting it.
+                task.processed += 1u64
+                task.skipped_existing += 1u64
+                continue
+            },
+            .Err(err) => {
+                srv.log_line("[Pregen] $err in ${task.world_key}; pausing to avoid overwriting existing region")
+                let _ = ap_requeue_failed_chunk(mut task, pos)
+                task.exhausted = false
+                task.paused = true
+                let _ = ap_save_task_file(target, task.to_saved(false))
+                break
+            },
+            .Ok(false) => {},
+        }
+
+        gen_budget -= 1u64
+        let gen_res = ap_generate_single_chunk(mut srv, target, pos)
+        match move gen_res {
+            .Err(err) => {
+                srv.log_line("[Pregen] generate error at (${pos.x},${pos.z}) in ${task.world_key}: $err")
+                if !ap_requeue_failed_chunk(mut task, pos) {
+                    task.paused = true
+                    let _ = ap_save_task_file(target, task.to_saved(false))
+                    break
+                }
+                task.exhausted = false
+            },
+            .Ok((col, bes)) => {
+                let bworld = match std.mem.replace(mut batch_world_opt, .None) {
+                    .Some(w) => move w,
+                    .None => xb_world_core.WorldMap.new(),
+                }
+                let blight = match std.mem.replace(mut batch_light_opt, .None) {
+                    .Some(l) => move l,
+                    .None => ap_make_light_engine(srv, target),
+                }
+                let root = ap_encode_lit_chunk(
+                    srv,
+                    move col,
+                    bes.view_of(),
+                    last_update,
+                    mut bworld,
+                    mut blight,
+                )
+                batch_world_opt = .Some(move bworld)
+                batch_light_opt = .Some(move blight)
+                pending_writes.push((pos, move root))
+                pending_positions.push(pos)
+            },
+        }
+    }
+
+    if !pending_writes.is_empty() {
+        let ts: u32 = if srv.tick > 0u64 { srv.tick.to_u32() } else { 1u32 }
+        match pb_write_region_nbt_batch(target.region_dir, pending_writes, ts) {
+            .Ok(_) => {
+                for i in 0..pending_positions.len() {
+                    let wp = pending_positions[i]
+                    ap_mark_region_present(mut srv, mut task, wp)
+                    let _ = task.retry_counts.remove(wp.pack_long())
+                }
+                let n_written = pending_positions.len()
+                task.processed += n_written
+                task.persisted += n_written
+            },
+            .Err(err) => {
+                srv.log_line("[Pregen] region persist failed for ${task.world_key}: $err; pausing task")
+                for i in 0..pending_positions.len() {
+                    let _ = ap_requeue_failed_chunk(mut task, pending_positions[i])
+                }
+                task.exhausted = false
+                task.paused = true
+                let _ = ap_save_task_file(target, task.to_saved(false))
+            },
+        }
+    }
+
+    if !ap_task_has_remaining(task) && !task.paused {
+        task.exhausted = true
+        return (.None, true)
+    }
+
+    if task.processed >= task.last_checkpoint_processed + PREGEN_CHECKPOINT_INTERVAL && !task.paused {
+        if ap_save_task_file(target, task.to_saved(false)) is .Ok(()) {
+            task.last_checkpoint_processed = task.processed
+        }
+    }
+
+    if !task.paused && now_ms > 0i64 && task.last_report_unix_ms > 0i64 {
+        if now_ms >= task.last_report_unix_ms && (now_ms - task.last_report_unix_ms).to_u64() >= PREGEN_PROGRESS_INTERVAL_MS {
+            task.last_report_unix_ms = now_ms
+            return (.Some(task.update_line()), false)
+        }
+    }
+    (.None, false)
+}
+
+pub fn ap_notify_owner(
+    mut srv: ServerState,
+    owner_opt: Option<str>,
+    line: str,
+) needs { xb_net.NetTransport } {
+    let .Some(owner) = owner_opt else {
+        return
+    }
+    let pids = snapshot_play_conns(srv)
+    let text = "[Pregen] $line"
+    let owner_low = xb_commands.ascii_lower_str(owner)
+    for i in 0..pids.len() {
+        let cid = pids[i]
+        let matches = match srv.sessions.get_view(cid) {
+            .Some(s) => xb_commands.ascii_lower_str(s.name) == owner_low,
+            .None => false,
+        }
+        if matches {
+            let _ = send_system_chat(mut srv, xb_net.ConnId { raw: cid }, text, .Some("aqua"), false)
+            return
+        }
+    }
+}

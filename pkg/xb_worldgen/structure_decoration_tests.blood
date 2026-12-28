@@ -1,0 +1,518 @@
+/// Focused unit tests for step-interleaved procedural structure decoration,
+/// shared `StructureRolls` streams, and full clipped mineshaft `cave_air`
+/// section count reconciliation across section boundaries.
+namespace xb_worldgen
+
+priv fn sd_test_fill_region_stone(mut r: Region3x3, y0: i32, y1: i32, state: u32) {
+    loop (wy: i32 = y0) {
+        if wy > y1 { break }
+        let rel_y = (wy - r.min_y).to_u64()
+        let si = rel_y >> 4
+        let ly = rel_y & 15
+        for lz in 0u64..16u64 {
+            for lx in 0u64..16u64 {
+                let _ = r.chunks[4].sections[si].set_block(lx, ly, lz, state)
+            }
+        }
+        continue(wy + 1)
+    }
+}
+
+priv fn sd_test_exact_counts(chunk: xb_world_core.ChunkColumn, resolver: BlockStateResolver, si: u64) -> (u16, u16) {
+    let non_empty: u16 = 0u16
+    let fluids: u16 = 0u16
+    for idx in 0u64..xb_world_core.BLOCK_SECTION_ENTRIES {
+        let st = chunk.sections[si].blocks.get_at(idx)
+        let flags = lr_block_flags(resolver, st)
+        if !flags.is_air {
+            non_empty += 1u16
+            if flags.has_fluid {
+                fluids += 1u16
+            }
+        }
+    }
+    (non_empty, fluids)
+}
+
+priv fn sd_test_pack_with_stronghold() -> StructureDataPack {
+    let base = ms_test_pack()
+    let sh = ms_test_sdef("minecraft:stronghold", StructureType.Stronghold, "strongholds", false)
+    let sh_idx = base.structures.len()
+    base.structures.push(sh)
+    base.structure_index_by_id.insert("minecraft:stronghold", sh_idx)
+    base
+}
+
+priv fn sd_test_add_simple_if_matching(
+    mut fpack: FeatureDataPack,
+    step: u64,
+    move id: str,
+    match_state: u32,
+    place_state: u32,
+    pos: xb_math.BlockPos,
+) {
+    let st_start = fpack.pred_arena.states.len().to_u32()
+    fpack.pred_arena.states.push(match_state)
+    let pred_idx = fpack.pred_arena.nodes.len().to_u32()
+    fpack.pred_arena.nodes.push(BlockPredicateNode.MatchingBlocks(0, 0, 0, st_start, 1u32))
+
+    let sp_idx = fpack.state_arena.push_simple(place_state)
+    let cf_idx = fpack.configured.len().to_u32()
+    fpack.configured.push(ConfiguredFeatureDef {
+        id: id.clone(),
+        kind_name: "minecraft:simple_block",
+        kind: ConfiguredFeatureKind.SimpleBlock(sp_idx),
+    })
+
+    let fix_start = fpack.fixed_positions.len().to_u32()
+    fpack.fixed_positions.push(pos)
+    let pf_idx = fpack.placed.len().to_u32()
+    fpack.placed.push(PlacedFeatureDef {
+        id,
+        feature_idx: cf_idx,
+        modifiers: [
+            PlacementModifier.FixedPlacement(fix_start, 1u32),
+            PlacementModifier.BlockPredicateFilter(pred_idx),
+        ],
+    })
+    fpack.step_features[step].push(pf_idx)
+    let wi = (pf_idx >> 6).to_u64()
+    let bit = 1u64 << (pf_idx & 63).to_u64()
+    if fpack.biome_feature_mask.len() == 0u64 {
+        fpack.biome_feature_mask.push([])
+    }
+    while fpack.biome_feature_mask[0].len() <= wi {
+        fpack.biome_feature_mask[0].push(0u64)
+    }
+    fpack.biome_feature_mask[0][wi] = fpack.biome_feature_mask[0][wi] | bit
+}
+
+test "decorate_with_structures runs each structure before its own step features" {
+    let resolver = ms_test_resolver()
+    let blocks = resolver.blocks.duplicate()
+    let cave_air = resolver.cave_air
+    let sand = resolver.resolve("minecraft:sand")
+    let oak_planks = resolver.resolve("minecraft:oak_planks")
+    let dark_oak_planks = resolver.resolve("minecraft:dark_oak_planks")
+    let spack = sd_test_pack_with_stronghold()
+
+    let fpack = FeatureDataPack.empty(resolver)
+    fpack.biome_slot_lut[BIOME_PLAINS.to_u64()] = 0
+    fpack.biome_id_to_slot.insert(BIOME_PLAINS, 0u32)
+
+    let probe_step2 = xb_math.BlockPos.new(4, 18, 4)
+    let probe_step3 = xb_math.BlockPos.new(5, 18, 4)
+    // Step 2 feature must see pre-mineshaft stone and place oak_planks.
+    sd_test_add_simple_if_matching(mut fpack, 2u64, "test:step2_stone", blocks.stone, oak_planks, probe_step2)
+    // Step 3 feature must see cave_air carved by step-3 mineshaft and place sand.
+    sd_test_add_simple_if_matching(mut fpack, 3u64, "test:step3_cave_air", cave_air, sand, probe_step3)
+    // Step 3 feature matching stone at the carved spot must NOT fire.
+    sd_test_add_simple_if_matching(mut fpack, 3u64, "test:step3_stone_blocked", blocks.stone, dark_oak_planks, xb_math.BlockPos.new(6, 18, 4))
+
+    let r = Region3x3.empty(0, 0, .Overworld, BIOME_PLAINS, resolver.clone())
+    sd_test_fill_region_stone(mut r, 10, 30, blocks.stone)
+    r.wg_world_surface = Vec.filled(2304u64, 31)
+    r.wg_ocean_floor = Vec.filled(2304u64, 31)
+    r.wg_snapshot_valid = true
+
+    let room = StructurePiece.new_procedural(
+        StructurePieceKind.MineshaftRoom,
+        BoundingBox.new(2, 16, 2, 8, 21, 8),
+        Rotation.None,
+        0,
+    )
+    let ms_start = StructureStart264 {
+        structure_id: "minecraft:mineshaft",
+        set_id: "minecraft:mineshafts",
+        structure_type: StructureType.Mineshaft,
+        origin_cx: 0,
+        origin_cz: 0,
+        bbox: room.bbox,
+        pieces: [move room],
+        terrain_adaptation: TerrainAdaptation.None,
+        liquid_settings: LiquidSettings.ApplyWaterlogging,
+    }
+    let starts: Vec<StructureStart264> = [move ms_start]
+    let dscratch = DecorationScratch.new()
+    let out = StructureDecorationOutput.new()
+    decorate_with_structures(
+        42i64,
+        .Overworld,
+        fpack,
+        resolver,
+        mut r,
+        mut dscratch,
+        false,
+        starts.view_of(),
+        spack,
+        mut out,
+    )
+
+    assert r.chunks[4].get_block(4u64, 18, 4u64) == oak_planks
+    assert r.chunks[4].get_block(5u64, 18, 4u64) == sand
+    assert r.chunks[4].get_block(6u64, 18, 4u64) == cave_air
+    assert out.placed_kinds.contains(StructureKind.Village)
+    assert out.chest_markers.is_empty()
+    assert r.get_heightmap(.WorldSurfaceWg, 4, 4) == 31
+    assert r.get_heightmap(.OceanFloorWg, 4, 4) == 31
+}
+
+test "decorate_with_structures matches apply_vanilla_decoration_with_scratch when starts empty" {
+    let resolver = ms_test_resolver()
+    let blocks = resolver.blocks.duplicate()
+    let spack = sd_test_pack_with_stronghold()
+    let fpack = FeatureDataPack.empty(resolver)
+    let r1 = Region3x3.empty(0, 0, .Overworld, BIOME_PLAINS, resolver.clone())
+    let r2 = Region3x3.empty(0, 0, .Overworld, BIOME_PLAINS, resolver.clone())
+    sd_test_fill_region_stone(mut r1, 10, 20, blocks.stone)
+    sd_test_fill_region_stone(mut r2, 10, 20, blocks.stone)
+    let ds1 = DecorationScratch.new()
+    let ds2 = DecorationScratch.new()
+    let empty_starts: Vec<StructureStart264> = []
+    let out = StructureDecorationOutput.new()
+
+    apply_vanilla_decoration_with_scratch(12345i64, .Overworld, fpack, resolver, mut r1, mut ds1, false)
+    decorate_with_structures(12345i64, .Overworld, fpack, resolver, mut r2, mut ds2, false, empty_starts.view_of(), spack, mut out)
+
+    assert out.placed_kinds.is_empty()
+    assert out.chest_markers.is_empty()
+    assert r1.modified_mask == r2.modified_mask
+    assert r1.chunks[4].sections[5u64].non_empty_block_count == r2.chunks[4].sections[5u64].non_empty_block_count
+}
+
+test "decorate_with_structures seeds stronghold chest with step5 StructureRolls stream" {
+    let resolver = ms_test_resolver()
+    let spack = sd_test_pack_with_stronghold()
+    let fpack = FeatureDataPack.empty(resolver)
+    let r = Region3x3.empty(0, 0, .Overworld, BIOME_PLAINS, resolver.clone())
+    let seed = 20260930i64
+
+    let sh_piece = StructurePiece.new_procedural(
+        StructurePieceKind.StrongholdCorridor,
+        BoundingBox.new(2, 16, 2, 6, 20, 8),
+        Rotation.None,
+        1,
+    )
+    let sh_start = StructureStart264 {
+        structure_id: "minecraft:stronghold",
+        set_id: "minecraft:strongholds",
+        structure_type: StructureType.Stronghold,
+        origin_cx: 0,
+        origin_cz: 0,
+        bbox: sh_piece.bbox,
+        pieces: [move sh_piece],
+        terrain_adaptation: TerrainAdaptation.None,
+        liquid_settings: LiquidSettings.ApplyWaterlogging,
+    }
+    let starts: Vec<StructureStart264> = [move sh_start]
+    let dscratch = DecorationScratch.new()
+    let out = StructureDecorationOutput.new()
+    decorate_with_structures(seed, .Overworld, fpack, resolver, mut r, mut dscratch, true, starts.view_of(), spack, mut out)
+
+    assert out.placed_kinds.len() == 1u64
+    assert out.placed_kinds[0] == StructureKind.Stronghold
+    assert out.chest_markers.len() == 1u64
+    let mpos = out.chest_markers[0].pos
+    let expected_rng = st_decoration_stream(seed, xb_math.ChunkPos.new(0, 0), 0, 5)
+    let expected_loot_seed = expected_rng.next_long()
+    let eidx = r.chunks[4].generated_entity_index(mpos) ?? 9999u64
+    assert eidx < r.chunks[4].generated_entities.len()
+    assert r.chunks[4].generated_entities[eidx].tag.get_long("LootTableSeed") == .Some(expected_loot_seed)
+}
+
+test "cave_air reconciliation covers staircase floor pillar and chain across sections" {
+    let resolver = ms_test_resolver()
+    let blocks = resolver.blocks.duplicate()
+    let spack = ms_test_pack()
+    let fence_id = resolver.resolve("minecraft:oak_fence")
+    let chunk = xb_world_core.ChunkColumn.empty(xb_math.ChunkPos.new(0, 0), -64, 24u64, BIOME_PLAINS)
+
+    // Solid stone around staircase straddling sections 4 (y=0..15) and 5 (y=16..31).
+    ms_test_fill_y(mut chunk, 12, 20, blocks.stone)
+    // Solid support stone at y=0 (section 4) for pillar-down and ceiling fence at y=34 (section 6) for chain-up.
+    ms_test_fill_y(mut chunk, 0, 0, blocks.stone)
+    let y34 = (34i32 + 64i32).to_u64()
+    let _ = chunk.sections[y34 >> 4].set_block(10u64, y34 & 15, 6u64, fence_id)
+    let _ = chunk.sections[y34 >> 4].set_block(12u64, y34 & 15, 6u64, fence_id)
+
+    let stairs = StructurePiece.new_procedural(
+        StructurePieceKind.MineshaftCorridor,
+        BoundingBox.new(1, 12, 1, 3, 19, 9),
+        Rotation.None,
+        2,
+    )
+    let crossing = StructurePiece.new_procedural(
+        StructurePieceKind.MineshaftCrossing,
+        BoundingBox.new(4, 16, 4, 8, 20, 8),
+        Rotation.None,
+        0,
+    )
+    let corr = StructurePiece.new_procedural(
+        StructurePieceKind.MineshaftCorridor,
+        BoundingBox.new(10, 16, 4, 12, 18, 13),
+        Rotation.Cw180,
+        0,
+    )
+    let start = StructureStart264 {
+        structure_id: "minecraft:mineshaft",
+        set_id: "minecraft:mineshafts",
+        structure_type: StructureType.Mineshaft,
+        origin_cx: 0,
+        origin_cz: 0,
+        bbox: BoundingBox.new(1, 12, 1, 12, 20, 13),
+        pieces: [move stairs, move crossing, move corr],
+        terrain_adaptation: TerrainAdaptation.None,
+        liquid_settings: LiquidSettings.ApplyWaterlogging,
+    }
+    let starts: Vec<StructureStart264> = [move start]
+    let (placed, _) = place_procedural_chunk_structures_with_loot(
+        resolver,
+        mut chunk,
+        starts.view_of(),
+        blocks,
+        .Some(spack),
+        777i64,
+    )
+    assert placed.contains(StructureKind.Village)
+
+    // Verify exact non_empty_block_count and fluid_count in sections 4, 5, and 6.
+    for si in 4u64..=6u64 {
+        let (want_ne, want_fl) = sd_test_exact_counts(chunk, resolver, si)
+        assert chunk.sections[si].non_empty_block_count == want_ne
+        assert chunk.sections[si].fluid_count == want_fl
+    }
+}
+
+priv fn sd_test_dummy_start(move id: str, ox: i32, oz: i32) -> StructureStart264 {
+    StructureStart264 {
+        structure_id: id,
+        set_id: "test:set",
+        structure_type: StructureType.Mineshaft,
+        origin_cx: ox,
+        origin_cz: oz,
+        bbox: BoundingBox.new(0, 0, 0, 1, 1, 1),
+        pieces: [],
+        terrain_adaptation: TerrainAdaptation.None,
+        liquid_settings: LiquidSettings.ApplyWaterlogging,
+    }
+}
+
+test "st_sort_step_start_indices sorts by structure_id then LongOpenHashSet order" {
+    let starts: Vec<StructureStart264> = [
+        sd_test_dummy_start("minecraft:mineshaft", 2, 3),
+        sd_test_dummy_start("minecraft:a_other_underground", 0, 0),
+        sd_test_dummy_start("minecraft:mineshaft", -1, 4),
+    ]
+    let idxs: Vec<u64> = [0u64, 1u64, 2u64]
+    st_sort_step_start_indices(mut idxs, starts.view_of())
+    assert idxs[0] == 1u64
+    let want_keys = st_long_open_hash_set_order([pack_chunk_pos(2, 3), pack_chunk_pos(-1, 4)])
+    assert pack_chunk_pos(starts[idxs[1]].origin_cx, starts[idxs[1]].origin_cz) == want_keys[0]
+    assert pack_chunk_pos(starts[idxs[2]].origin_cx, starts[idxs[2]].origin_cz) == want_keys[1]
+}
+
+test "ocean_ruin procedural chest uses piece.variant is_large and waterlogged" {
+    let resolver = ms_test_resolver()
+    let blocks = resolver.blocks.duplicate()
+    let water = resolver.resolve("minecraft:water")
+    let chunk = xb_world_core.ChunkColumn.empty(xb_math.ChunkPos.new(0, 0), -64, 24u64, BIOME_PLAINS)
+    let canvas = ChunkCanvas.new(chunk, blocks, resolver.clone())
+    // Water at (4, 65, 4) -> large ruin chest must be waterlogged=true with underwater_ruin_big.
+    let y65 = (65i32 + 64i32).to_u64()
+    let _ = chunk.sections[y65 >> 4].set_block(4u64, y65 & 15, 4u64, water)
+    let big_ruin = StructurePiece.new_procedural(
+        StructurePieceKind.OceanRuin,
+        BoundingBox.new(2, 64, 2, 6, 70, 6),
+        Rotation.None,
+        1,
+    )
+    let m_big: Vec<StructureChestMarker> = []
+    place_procedural_piece_in_chunk(mut chunk, canvas, big_ruin, "minecraft:ocean_ruin_cold", mut m_big)
+    assert m_big.len() == 1u64
+    assert m_big[0].loot_table == "minecraft:chests/underwater_ruin_big"
+
+    // Dry air at (10, 65, 10) -> small ruin chest must use underwater_ruin_small even for warm id.
+    let small_ruin = StructurePiece.new_procedural(
+        StructurePieceKind.OceanRuin,
+        BoundingBox.new(8, 64, 8, 12, 70, 12),
+        Rotation.None,
+        0,
+    )
+    let m_small: Vec<StructureChestMarker> = []
+    place_procedural_piece_in_chunk(mut chunk, canvas, small_ruin, "minecraft:ocean_ruin_warm", mut m_small)
+    assert m_small.len() == 1u64
+    assert m_small[0].loot_table == "minecraft:chests/underwater_ruin_small"
+}
+
+test "ruined_portal procedural fallback emits no synthetic chest" {
+    let resolver = ms_test_resolver()
+    let blocks = resolver.blocks.duplicate()
+    let chunk = xb_world_core.ChunkColumn.empty(xb_math.ChunkPos.new(0, 0), -64, 24u64, BIOME_PLAINS)
+    let canvas = ChunkCanvas.new(chunk, blocks, resolver.clone())
+    let rp = StructurePiece.new_procedural(
+        StructurePieceKind.RuinedPortal,
+        BoundingBox.new(2, 64, 2, 10, 72, 10),
+        Rotation.None,
+        0,
+    )
+    let markers: Vec<StructureChestMarker> = []
+    place_procedural_piece_in_chunk(mut chunk, canvas, rp, "minecraft:ruined_portal", mut markers)
+    assert markers.is_empty()
+}
+
+test "decorate_with_structures does not skip cached pool pieces and groups feature seeds" {
+    let resolver = ms_test_resolver()
+    let blocks = resolver.blocks.duplicate()
+    let stone = blocks.stone
+    let spack = sd_test_pack_with_stronghold()
+    // Register a cached 1x1x1 template for a pool piece.
+    let tpl_id = "test:pool_stone"
+    let pal: Vec<TemplatePaletteEntry> = [TemplatePaletteEntry { name: "minecraft:stone", props: Map.new(), state_id: stone }]
+    let tblocks: Vec<TemplateBlockInfo> = [TemplateBlockInfo {
+        x: 0,
+        y: 0,
+        z: 0,
+        palette_index: 0u32,
+        name: "minecraft:stone",
+        props: Map.new(),
+        state_id: stone,
+        has_nbt: false,
+        nbt: .None,
+    }]
+    let tpl = StructureTemplate {
+        id: tpl_id.clone(),
+        size_x: 1,
+        size_y: 1,
+        size_z: 1,
+        palette: pal,
+        extra_palettes: [],
+        blocks: tblocks,
+        entities: [],
+        jigsaw_blocks: [],
+    }
+    spack.template_cache.insert(tpl_id.clone(), tpl)
+
+    let pool_piece = StructurePiece.new_template(
+        tpl_id,
+        "",
+        BoundingBox.new(3, 20, 3, 3, 20, 3),
+        3,
+        20,
+        3,
+        Rotation.None,
+        Mirror.None,
+        Projection.Rigid,
+        0,
+    )
+    let st_pool = StructureStart264 {
+        structure_id: "minecraft:stronghold",
+        set_id: "minecraft:strongholds",
+        structure_type: StructureType.Stronghold,
+        origin_cx: 0,
+        origin_cz: 0,
+        bbox: pool_piece.bbox,
+        pieces: [move pool_piece],
+        terrain_adaptation: TerrainAdaptation.None,
+        liquid_settings: LiquidSettings.ApplyWaterlogging,
+    }
+    let fpack = FeatureDataPack.empty(resolver)
+    let r = Region3x3.empty(0, 0, .Overworld, BIOME_PLAINS, resolver.clone())
+    let dscratch = DecorationScratch.new()
+    let out = StructureDecorationOutput.new()
+    let starts: Vec<StructureStart264> = [move st_pool]
+    decorate_with_structures(42i64, .Overworld, fpack, resolver, mut r, mut dscratch, true, starts.view_of(), spack, mut out)
+
+    assert r.get_block(3, 20, 3) == stone
+    assert out.placed_kinds.contains(StructureKind.Stronghold)
+}
+
+@tag("vanilla")
+test "ocean_ruin warm region placement snaps Y and runs capped archaeology" {
+    let res = provide { std.sys.SystemFs } { try xb_data.BlockRegistry.load("vanilla-data") }
+    let .Ok(reg) = res else { assert false; return }
+    let resolver = BlockStateResolver.from_registry(move reg)
+    let blocks = resolver.blocks.duplicate()
+    let sand = resolver.resolve("minecraft:sand")
+    let water = resolver.resolve("minecraft:water")
+    let susp_sand = resolver.resolve("minecraft:suspicious_sand")
+    let spack = sd_test_pack_with_stronghold()
+    let tpl_id = "minecraft:underwater_ruin/test_warm"
+    let pal: Vec<TemplatePaletteEntry> = [TemplatePaletteEntry { name: "minecraft:sand", props: Map.new(), state_id: sand }]
+    let tblocks: Vec<TemplateBlockInfo> = []
+    for lx in 0i32..6i32 {
+        tblocks.push(TemplateBlockInfo {
+            x: lx,
+            y: 0,
+            z: 0,
+            palette_index: 0u32,
+            name: "minecraft:sand",
+            props: Map.new(),
+            state_id: sand,
+            has_nbt: false,
+            nbt: .None,
+        })
+    }
+    spack.template_cache.insert(tpl_id.clone(), StructureTemplate {
+        id: tpl_id.clone(),
+        size_x: 6,
+        size_y: 1,
+        size_z: 1,
+        palette: pal,
+        extra_palettes: [],
+        blocks: tblocks,
+        entities: [],
+        jigsaw_blocks: [],
+    })
+
+    let r = Region3x3.empty(0, 0, .Overworld, BIOME_PLAINS, resolver.clone())
+    sd_test_fill_region_stone(mut r, 38, 42, blocks.stone)
+    sd_test_fill_region_stone(mut r, 43, 62, water)
+    // Ocean floor at x=2 is higher (45), dipping to 42 elsewhere -> snaps to min_y_floor + 1 = 43.
+    let y43_rel = (43i32 - r.min_y).to_u64()
+    let y45_rel = (45i32 - r.min_y).to_u64()
+    let _ = r.chunks[4].sections[y43_rel >> 4].set_block(2u64, y43_rel & 15, 2u64, blocks.stone)
+    let _ = r.chunks[4].sections[(44i32 - r.min_y).to_u64() >> 4].set_block(2u64, (44i32 - r.min_y).to_u64() & 15, 2u64, blocks.stone)
+    let _ = r.chunks[4].sections[y45_rel >> 4].set_block(2u64, y45_rel & 15, 2u64, blocks.stone)
+    r.wg_world_surface = Vec.filled(2304u64, 63)
+    r.wg_ocean_floor = Vec.filled(2304u64, 43)
+    r.wg_ocean_floor[18 * 48 + 18] = 46
+    r.wg_snapshot_valid = true
+
+    let piece = StructurePiece.new_template(
+        tpl_id.clone(),
+        "",
+        BoundingBox.new(2, 90, 2, 7, 90, 2),
+        2,
+        90,
+        2,
+        Rotation.None,
+        Mirror.None,
+        Projection.Rigid,
+        0,
+    )
+    let writable = BoundingBox.new(0, -63, 0, 15, 319, 15)
+    let rolls = StructureRolls { seed: 42i64, streams: Map.new() }
+    let markers: Vec<StructureChestMarker> = []
+    st_place_cached_single_template_in_region(
+        mut r,
+        writable,
+        piece,
+        tpl_id,
+        spack,
+        "minecraft:ocean_ruin_warm",
+        2,
+        90,
+        2,
+        mut rolls,
+        mut markers,
+    )
+
+    let susp_count: i32 = 0
+    for wx in 2i32..8i32 {
+        let st = r.get_block(wx, 43, 2)
+        if st == susp_sand {
+            susp_count += 1
+        }
+    }
+    assert susp_count == 5
+}

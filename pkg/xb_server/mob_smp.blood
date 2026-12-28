@@ -38,7 +38,7 @@ pub const SMP_DOLPHIN_MAX_AIR: i32 = 4800i32
 pub const SMP_AXOLOTL_MAX_AIR: i32 = 6000i32
 
 /// Per-server SMP mob mechanics tick. Zero allocations when no relevant state exists.
-pub fn s8_smp_tick(mut srv: ServerState) needs { xb_net.NetTransport } {
+pub fn s8_smp_tick(mut srv: ServerState) needs { xb_net.NetTransport, xb_plugins.HotLoader } {
     // Fire ticks, rain/water dousing and helmet damping must be current before
     // the mob AI pass runs, so `MobWorld.fire_ticks` and `sun_protected` are ready.
     s8_smp_tick_mob_fire_support(mut srv)
@@ -210,7 +210,7 @@ pub fn smp_apply_effect_to_entity(
     kind: xb_player.EffectKind,
     amp: u8,
     duration: i32,
-) needs { xb_net.NetTransport } {
+) needs { xb_net.NetTransport, xb_plugins.HotLoader } {
     smp_apply_effect_to_entity_from(mut srv, target_eid, kind, amp, duration, -1i32)
 }
 
@@ -221,7 +221,7 @@ pub fn smp_apply_effect_to_entity_from(
     amp: u8,
     duration: i32,
     source_eid: i32,
-) needs { xb_net.NetTransport } {
+) needs { xb_net.NetTransport, xb_plugins.HotLoader } {
     if duration <= 0 {
         return
     }
@@ -234,8 +234,14 @@ pub fn smp_apply_effect_to_entity_from(
         }
         return
     }
+    smp_apply_effect_to_mob(mut srv, target_eid, kind, amp, duration)
+}
+
+priv fn smp_apply_effect_to_mob(
+    mut srv: ServerState, target_eid: i32, kind: xb_player.EffectKind, amp: u8, duration: i32,
+) {
     let ueid = target_eid.cast_unsigned()
-    if !srv.stage8.mobs.contains(ueid) {
+    if duration <= 0 || !srv.stage8.mobs.contains(ueid) {
         return
     }
     let es_opt = srv.stage8.mob_effects.remove(ueid)
@@ -522,11 +528,12 @@ priv fn s8_smp_tick_zombie_drown(mut srv: ServerState) needs { xb_net.NetTranspo
 priv fn smp_biome_snow_golem_melts(name: str) -> bool {
     let n = if name.starts_with("minecraft:") { name[10..name.len()].clone() } else { name.clone() }
     match n {
-        "snowy_plains" | "snowy_beach" | "snowy_slopes" | "snowy_taiga" | "ice_spikes"
-        | "frozen_river" | "frozen_ocean" | "frozen_peaks" | "grove" | "jagged_peaks"
-        | "deep_frozen_ocean" | "the_end" | "end_barrens" | "end_highlands"
-        | "end_midlands" | "small_end_islands" | "the_void" => false,
-        _ => true,
+        "badlands" | "eroded_badlands" | "wooded_badlands"
+        | "desert"
+        | "savanna" | "savanna_plateau" | "windswept_savanna"
+        | "nether_wastes" | "soul_sand_valley" | "crimson_forest"
+        | "warped_forest" | "basalt_deltas" => true,
+        _ => false,
     }
 }
 
@@ -802,7 +809,7 @@ priv fn smp_puffer_scary_player_near(srv: ServerState, mx: f64, my: f64, mz: f64
     false
 }
 
-priv fn s8_smp_tick_pufferfish(mut srv: ServerState) needs { xb_net.NetTransport } {
+priv fn s8_smp_tick_pufferfish(mut srv: ServerState) needs { xb_net.NetTransport, xb_plugins.HotLoader } {
     if srv.stage8.mobs.is_empty() {
         return
     }
@@ -885,16 +892,9 @@ priv fn s8_smp_tick_pufferfish(mut srv: ServerState) needs { xb_net.NetTransport
                 continue
             }
             let dmg = (1 + puff).to_f32()
-            let landed = s8_apply_mob_damage_to_player_ex(
-                mut srv,
-                mut_peid,
-                dmg,
-                .Generic,
-                ueid.cast_signed(),
-                .Some(xb_proto.WireVec3 { x: mx, y: my, z: mz }),
-                false,
-                false,
-                "was killed by a pufferfish",
+            let landed = s8_mob_melee_player(
+                mut srv, mut_peid, dmg, ueid.cast_signed(),
+                .Some(xb_proto.WireVec3 { x: mx, y: my, z: mz }), "was killed by a pufferfish",
             )
             if landed {
                 smp_apply_effect_to_entity(mut srv, mut_peid, .Poison, 0u8, 60 * puff)
@@ -1122,8 +1122,9 @@ priv fn s8_smp_tick_mob_effects(mut srv: ServerState) needs { xb_net.NetTranspor
                             if srv.stage8.mobs.despawn_mob(ueid) {
                                 if k_opt is .Some(dk) {
                                     s8_broadcast_mob_death(mut srv, ueid, dk, dx, dy, dz)
+                                } else {
+                                    s8_broadcast_mob_remove_at(mut srv, ueid, dx, dz)
                                 }
-                                s8_broadcast_mob_remove_at(mut srv, ueid, dx, dz)
                                 let _ = srv.stage8.last_sent_pos.remove(ueid)
                                 let _ = srv.stage8.last_sent_on_fire.remove(ueid)
                                 let empty_drops: Vec<xb_menu.ItemStack> = []
@@ -1472,6 +1473,7 @@ priv fn smp_tick_villagers(mut srv: ServerState) needs { xb_net.NetTransport } {
         if !nitwit {
             let vd_opt = srv.stage8.mobs.villagers.remove(ueid)
             if vd_opt is .Some(vd) {
+                let previous_profession = vd.profession
                 let newly_acquired = false
                 let did_restock = false
                 let job_valid = match vd.job_site {
@@ -1558,9 +1560,16 @@ priv fn smp_tick_villagers(mut srv: ServerState) needs { xb_net.NetTransport } {
                         }
                     }
                 }
-                // `ResetProfession`: no job site, no XP, level 1, no custom offers drops the profession.
-                if vd.job_site.is_none() && vd.profession != .None && vd.xp == 0u32
-                    && vd.level <= 1u8 && vd.offers.is_empty()
+                // `ResetProfession`: no job site, non-nitwit, no XP, level <= 1, and no used offers drops the profession.
+                let has_used_offer = false
+                for oi in 0..vd.offers.len() {
+                    if vd.offers[oi].uses > 0u32 {
+                        has_used_offer = true
+                        break
+                    }
+                }
+                if vd.job_site.is_none() && vd.profession != .None && vd.profession != .Nitwit
+                    && vd.xp == 0u32 && vd.level <= 1u8 && !has_used_offer
                     && !srv.stage7.entity_no_ai.contains(ueid.cast_signed())
                 {
                     vd.profession = .None
@@ -1571,7 +1580,11 @@ priv fn smp_tick_villagers(mut srv: ServerState) needs { xb_net.NetTransport } {
                     xb_mobs.add_villager_trading_gossip(mut vd, tpid, 2)
                     traded_tick = true
                 }
+                let changed_job = vd.profession != previous_profession
                 srv.stage8.mobs.villagers.insert(ueid, move vd)
+                if changed_job {
+                    s8_sync_villager_data(mut srv, ueid)
+                }
                 if did_restock || traded_tick {
                     trading_after_villager_restock(mut srv, ueid)
                 }
@@ -2442,9 +2455,8 @@ priv fn s8_smp_tick_zombie_villager(mut srv: ServerState) needs { xb_net.NetTran
         let _ = srv.stage8.mobs.effect_speed.remove(ueid)
         let _ = srv.stage8.mobs.effect_damage.remove(ueid)
         let _ = srv.stage8.mobs.effect_resist.remove(ueid)
-        s8_convert_mob_kind(mut srv, ueid, .Villager, true)
-        let _ = srv.stage8.mobs.villagers.remove(ueid)
         srv.stage8.mobs.villagers.insert(ueid, move vd)
+        s8_convert_mob_kind(mut srv, ueid, .Villager, true)
         if srv.stage7.adv_cure_cause.remove(ueid) is .Some(cook) {
             if srv.sessions.contains(cook) {
                 adv_on_cured_zombie_villager(mut srv, cook, ueid.cast_signed(), ueid.cast_signed())
@@ -2731,7 +2743,7 @@ priv fn s8_smp_tick_lightning(mut srv: ServerState) needs { xb_net.NetTransport 
     bolts.clear()
 }
 
-priv fn s8_smp_tick_wither(mut srv: ServerState) needs { xb_net.NetTransport } {
+priv fn s8_smp_tick_wither(mut srv: ServerState) needs { xb_net.NetTransport, xb_plugins.HotLoader } {
     wither_tick(mut srv)
 }
 
@@ -2762,7 +2774,7 @@ priv fn smp_apply_effect_to_players_near(
     amp: u8,
     duration: i32,
     only_if_absent: bool,
-) needs { xb_net.NetTransport } {
+) needs { xb_net.NetTransport, xb_plugins.HotLoader } {
     let r2 = radius * radius
     let ids = snapshot_play_conns(srv)
     for i in 0..ids.len() {
@@ -2792,7 +2804,7 @@ priv fn smp_apply_effect_to_players_near(
         } else {
             true
         }
-        if should_apply {
+        if should_apply && player_effect_allowed(mut srv, mut s, kind, amp) {
             let inst = xb_player.EffectInstance.new(kind, amp, duration)
             xb_player.apply(mut s.vitals.effects, inst)
             let _ = send_update_mob_effect(mut srv, s.conn_id, s.entity_id, inst)
@@ -2848,7 +2860,7 @@ priv fn smp_spawn_warden_near(mut srv: ServerState, pos: xb_math.BlockPos) -> bo
     false
 }
 
-priv fn s8_smp_tick_shriekers(mut srv: ServerState) needs { xb_net.NetTransport } {
+priv fn s8_smp_tick_shriekers(mut srv: ServerState) needs { xb_net.NetTransport, xb_plugins.HotLoader } {
     // 1. Advance active shriek timers.
     if !srv.stage8.shriekers.is_empty() {
         let keys = std.mem.replace(mut srv.stage8.smp_keys_buf, [])
@@ -3031,7 +3043,7 @@ priv fn s8_smp_tick_shriekers(mut srv: ServerState) needs { xb_net.NetTransport 
 // Elder guardian mining-fatigue curse
 // ---------------------------------------------------------------------------
 
-priv fn s8_smp_tick_elder_guardian(mut srv: ServerState) needs { xb_net.NetTransport } {
+priv fn s8_smp_tick_elder_guardian(mut srv: ServerState) needs { xb_net.NetTransport, xb_plugins.HotLoader } {
     if srv.stage8.mobs.is_empty() || (srv.tick % 20u64) != 0u64 {
         return
     }
@@ -3075,7 +3087,7 @@ priv fn s8_smp_tick_elder_guardian(mut srv: ServerState) needs { xb_net.NetTrans
 // Player armor effects: turtle shell grants Water Breathing out of water
 // ---------------------------------------------------------------------------
 
-priv fn s8_smp_tick_player_armor(mut srv: ServerState) needs { xb_net.NetTransport } {
+priv fn s8_smp_tick_player_armor(mut srv: ServerState) needs { xb_net.NetTransport, xb_plugins.HotLoader } {
     if srv.play_conns.is_empty() {
         return
     }
@@ -3101,7 +3113,8 @@ priv fn s8_smp_tick_player_armor(mut srv: ServerState) needs { xb_net.NetTranspo
         if head_slot < s.inventory.slots.len() {
             let name = item_name_by_id(srv, s.inventory.slots[head_slot].item_id)
             if name == "minecraft:turtle_helmet" {
-                if xb_player.get_effect(s.vitals.effects, .WaterBreathing) is .None {
+                if xb_player.get_effect(s.vitals.effects, .WaterBreathing) is .None
+                    && player_effect_allowed(mut srv, mut s, .WaterBreathing, 0u8) {
                     let inst = xb_player.EffectInstance.new(.WaterBreathing, 0u8, 200i32)
                     inst.show_particles = false
                     xb_player.apply(mut s.vitals.effects, inst)
@@ -3717,6 +3730,7 @@ pub fn s8_mob_damage_parity_adjust(
                 smp_extra_set_i32(mut srv, ueid, "ArmorCrack", crack.to_i32())
                 srv.stage8.passive_store.wolves.insert(ueid, w)
                 if broke {
+                    clear_wolf_body(mut srv, ueid)
                     if srv.stage8.mobs.pos_of(ueid) is .Some((wx, wy, wz)) {
                         broadcast_sound(mut srv, "minecraft:item.wolf_armor.break", xb_proto.SOUND_SRC_NEUTRAL, wx, wy, wz, 1.0f32, 1.0f32, .None)
                     }
@@ -4118,30 +4132,7 @@ pub fn s8_try_species_mob_interact(
             }
         }
     }
-    if kind == .Wolf {
-        if srv.stage8.passive_store.wolves.remove(mob_eid) is .Some(w0) {
-            let w = w0
-            if srv.stage8.mobs.tame_owners.contains(mob_eid) {
-                w.tamed = true
-            }
-            if held_name == "minecraft:wolf_armor" && xb_mobs.wolf_equip_armor(mut w) {
-                smp_extra_set_i32(mut srv, mob_eid, "ArmorDurability", w.armor_durability)
-                srv.stage8.passive_store.wolves.insert(mob_eid, w)
-                return true
-            }
-            if held_name == "minecraft:armadillo_scute" && xb_mobs.wolf_repair_armor_with_scute(mut w) {
-                smp_extra_set_i32(mut srv, mob_eid, "ArmorDurability", w.armor_durability)
-                srv.stage8.passive_store.wolves.insert(mob_eid, w)
-                return true
-            }
-            if held_name == "minecraft:shears" && xb_mobs.wolf_shear_armor(mut w) is .Some(_) {
-                smp_extra_set_i32(mut srv, mob_eid, "ArmorDurability", 0i32)
-                srv.stage8.passive_store.wolves.insert(mob_eid, w)
-                return true
-            }
-            srv.stage8.passive_store.wolves.insert(mob_eid, w)
-        }
-    }
+
     if kind == .Tadpole && held_name == "minecraft:slime_ball" {
         if srv.stage8.ambient_store.tadpoles.remove(mob_eid) is .Some(t0) {
             let t = t0
@@ -4213,92 +4204,6 @@ pub fn s8_ear_rcon_exec(mut srv: ServerState, toks: [str]) -> str {
     "Usage: s8_ear status | s8_ear check <eid> | s8_ear config <animals> <monsters> <raiders> <misc> <water> <villagers> <flying>"
 }
 
-/// Formats full live species state + EAR + Brain activity for `s8_mob_state <eid>`.
-pub fn s8_mob_state_report(srv: ServerState, eid: u32) -> str {
-    let .Some(kind) = srv.stage8.mobs.kind_of(eid) else {
-        return "No mob $eid"
-    }
-    let out = std.bytes.Bytes.with_capacity(256)
-    let tname = xb_mobs.mob_spec(kind).registry_name
-    let hp = srv.stage8.mobs.hp_of(eid) ?? 0.0f32
-    let max_hp: f32 = match srv.stage8.mobs.row_of(eid) {
-        .Some(r) => if r < srv.stage8.mobs.hot.len() { srv.stage8.mobs.hot.view_of().max_hp[r] } else { 0.0f32 },
-        .None => 0.0f32,
-    }
-    let ear_act = srv.stage8.ear.is_mob_active(eid.cast_signed())
-    let ear_ai = srv.stage8.ear.should_tick_ai(eid.cast_signed())
-    let farm = srv.stage8.ear_farm_marked.contains(eid)
-    out.push_str("mob_state id=$eid type=$tname hp=$hp max_hp=$max_hp ear_active=$ear_act ear_tick_ai=$ear_ai farm_marked=$farm")
-    if srv.stage8.passive_store.equines.get_view(eid) is .Some(g) {
-        out.push_str(" eq_max_hp=${g.max_hp} eq_speed=${g.movement_speed} eq_jump=${g.jump_strength} eq_color=${g.variant_color} eq_marking=${g.variant_marking}")
-    }
-    if srv.stage8.passive_store.camels.get_view(eid) is .Some(c) {
-        out.push_str(" camel_sitting=${c.sitting} camel_dashing=${c.dashing} camel_dash_cd=${c.dash_cooldown}")
-    }
-    if srv.stage8.passive_store.parrots.get_view(eid) is .Some(p) {
-        out.push_str(" parrot_tamed=${p.tamed} parrot_owner=${p.perched_owner_id} parrot_shoulder=${p.perched_shoulder}")
-    }
-    if srv.stage8.passive_store.cats.get_view(eid) is .Some(c) {
-        out.push_str(" cat_tamed=${c.tamed} cat_lying=${c.lying_on_owner} cat_gift_ready=${c.morning_gift_ready}")
-    }
-    if srv.stage8.passive_store.wolves.get_view(eid) is .Some(w) {
-        out.push_str(" wolf_variant=${w.variant} wolf_has_armor=${w.has_armor} wolf_armor_dur=${w.armor_durability} wolf_crack=${w.armor_crack_stage}")
-    }
-    if srv.stage8.passive_store.sheep.get_view(eid) is .Some(sh) {
-        out.push_str(" sheep_color=${sh.color}")
-    }
-    if srv.stage8.hostile_store.creakings.get_view(eid) is .Some(cr) {
-        let linked = cr.heart_pos.is_some()
-        out.push_str(" creaking_linked=$linked creaking_can_move=${cr.can_move} creaking_teardown=${cr.tearing_down} creaking_wobble=${cr.invuln_wobble_ticks}")
-    }
-    if srv.stage8.hostile_store.bogged.get_view(eid) is .Some(bg) {
-        out.push_str(" bogged_sheared=${bg.sheared}")
-    }
-    if srv.stage8.hostile_store.piglins.get_view(eid) is .Some(pg) {
-        out.push_str(" piglin_admire=${pg.admiring_ticks} piglin_zombify=${pg.zombify_ticks}")
-    }
-    if srv.stage8.ambient_store.bees.get_view(eid) is .Some(b) {
-        out.push_str(" bee_nectar=${b.has_nectar} bee_angry_target=${b.angry_target_id} bee_stung=${b.has_stung}")
-    }
-    if srv.stage8.ambient_store.armadillos.get_view(eid) is .Some(a) {
-        out.push_str(" armadillo_roll=${a.roll_state} armadillo_scute_time=${a.scute_time}")
-    }
-    if srv.stage8.ambient_store.tadpoles.get_view(eid) is .Some(t) {
-        out.push_str(" tadpole_age=${t.age_ticks}")
-    }
-    if srv.stage8.ambient_store.frogs.get_view(eid) is .Some(f) {
-        out.push_str(" frog_variant=${f.variant}")
-    }
-    if srv.stage8.ambient_store.sniffers.get_view(eid) is .Some(sn) {
-        out.push_str(" sniffer_phase=${sn.phase} sniffer_dig_cd=${sn.dig_cooldown}")
-    }
-    if srv.stage8.ambient_store.allays.get_view(eid) is .Some(al) {
-        out.push_str(" allay_held=${al.held_item_id} allay_dancing=${al.dancing} allay_dup_cd=${al.dup_cooldown}")
-    }
-    if srv.stage8.ambient_store.copper_golems.get_view(eid) is .Some(cg) {
-        out.push_str(" cg_ox=${cg.oxidation} cg_waxed=${cg.waxed} cg_next_weather=${cg.next_weather_tick}")
-    }
-    let resin = smp_extra_get_i32(srv, eid, "ResinPulses") ?? 0i32
-    if resin > 0i32 {
-        out.push_str(" resin_pulses=$resin")
-    }
-    let last_mimic = s8_extra_get_str(srv, eid, "LastMimic")
-    if !last_mimic.is_empty() {
-        out.push_str(" last_mimic=$last_mimic")
-    }
-    if srv.stage8.mobs.row_of(eid) is .Some(r) {
-        if r < srv.stage8.mobs.hot.len() {
-            let v = srv.stage8.mobs.hot.view_of()
-            if kind == .Creeper {
-                out.push_str(" creeper_fuse=${v.fuse_ticks[r]}")
-            }
-            if v.target_entity_id[r] != 0u32 {
-                out.push_str(" target=${v.target_entity_id[r]}")
-            }
-        }
-    }
-    out.to_str() ?? ""
-}
 
 /// Executes real server-side gameplay actions via `s8_mob_action <eid> <action> [args...]`.
 pub fn s8_mob_action_exec(mut srv: ServerState, toks: [str]) -> str needs { xb_net.NetTransport } {

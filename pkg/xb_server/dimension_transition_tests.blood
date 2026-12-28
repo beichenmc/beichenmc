@@ -1,0 +1,190 @@
+namespace xb_server
+
+test "Nether creation keeps both exit cells inside the reverse search square" {
+    let source = xb_math.BlockPos.new(1, 70, -1)
+    assert !dt_links_back(xb_math.BlockPos.new(15, 70, 0), 1, 0, source)
+    assert !dt_links_back(xb_math.BlockPos.new(0, 70, -17), 1, 0, source)
+    assert dt_links_back(xb_math.BlockPos.new(14, 70, -16), 1, 0, source)
+    assert dt_links_back(xb_math.BlockPos.new(-16, 70, 14), 0, 1, source)
+}
+
+test "Nether rule blocks entry without a ticket but does not strand a returning player" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        let alice = join_offline_player(mut srv, hub, "Alice")
+        let _ = drain_s2c(hub, alice)
+        srv.stage7.gamerules.allow_entering_nether_using_portals = false
+        let denied = s10_portal_transfer(mut srv, alice.raw, .Nether, false, false)
+        assert denied.starts_with("Error:")
+        assert stage10_player_dim(srv.stage10, alice.raw) == .Overworld
+        assert srv.stage10.portal_tickets.is_empty()
+        assert s5_count_pkt(drain_s2c(hub, alice).view_of(), xb_proto.PLAY_CB_RESPAWN) == 0u64
+        srv.stage7.gamerules.allow_entering_nether_using_portals = true
+        let entered = s10_portal_transfer(mut srv, alice.raw, .Nether, false, false)
+        assert entered.starts_with("Portal ")
+        assert stage10_player_dim(srv.stage10, alice.raw) == .Nether
+        let _ = drain_s2c(hub, alice)
+        srv.stage7.gamerules.allow_entering_nether_using_portals = false
+        let returned = s10_portal_transfer(mut srv, alice.raw, .Overworld, false, false)
+        assert returned.starts_with("Portal ")
+        assert stage10_player_dim(srv.stage10, alice.raw) == .Overworld
+        let packets = drain_s2c(hub, alice)
+        if ppd_last_respawn(packets.view_of()) is .Some(respawn) {
+            assert respawn.common.sea_level == 63
+            assert respawn.common.dimension == "minecraft:overworld"
+        } else {
+            assert false
+        }
+        assert ppd_count_full_chunk_pkts(packets.view_of()) > 0u64
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+priv fn dt_test_decode_effects(frames: [Vec<u8>]) -> Vec<xb_proto.UpdateMobEffect> {
+    let out: Vec<xb_proto.UpdateMobEffect> = []
+    for i in 0u64..frames.len() {
+        let dec: Option<xb_proto.UpdateMobEffect> = try {
+            let r = xb_proto.PacketReader.new(frames[i].view_of())
+            if r.read_varint()? == xb_proto.PLAY_CB_UPDATE_MOB_EFFECT {
+                .Some(xb_proto.UpdateMobEffect.decode(mut r)?)
+            } else {
+                .None
+            }
+        } catch {
+            xb_proto.ProtoError.UnexpectedEof | xb_proto.ProtoError.VarIntTooLong
+                | xb_proto.ProtoError.StringTooLong | xb_proto.ProtoError.InvalidUtf8
+                | xb_proto.ProtoError.InvalidPacketId(_) | xb_proto.ProtoError.PacketTooLarge
+                | xb_proto.ProtoError.DecompressError | xb_proto.ProtoError.InvalidForwarding
+                | xb_proto.ProtoError.Nbt(_) | xb_proto.ProtoError.InvalidData(_) => .None,
+        }
+        if dec is .Some(pkt) {
+            out.push(pkt)
+        }
+    }
+    out
+}
+
+test "End transfer resends active Luck once without blend flag and skips cleared Slow Falling" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        let b = join_offline_player(mut srv, hub, "ActorB")
+        let .Some(s0) = srv.sessions.get_view(b.raw) else {
+            assert false
+            return
+        }
+        let eid = s0.entity_id
+        let _ = drain_s2c(hub, b)
+
+        if srv.sessions.remove(b.raw) is .Some(s) {
+            xb_player.apply(mut s.vitals.effects, xb_player.EffectInstance {
+                kind: .Luck,
+                amplifier: 0u8,
+                duration_ticks: 2257,
+                ambient: false,
+                show_particles: false,
+                show_icon: true,
+            })
+            xb_player.apply(mut s.vitals.effects, xb_player.EffectInstance {
+                kind: .SlowFalling,
+                amplifier: 0u8,
+                duration_ticks: 600,
+                ambient: false,
+                show_particles: true,
+                show_icon: true,
+            })
+            let _ = xb_player.remove(mut s.vitals.effects, .SlowFalling)
+            srv.sessions.insert(b.raw, move s)
+        } else {
+            assert false
+        }
+
+        let reply = dt_portal_transfer(mut srv, b.raw, .TheEnd, false, false, .None)
+        assert reply.starts_with("Portal ")
+        assert stage10_player_dim(srv.stage10, b.raw) == .TheEnd
+
+        let pkts = drain_s2c(hub, b)
+        assert s5_count_pkt(pkts.view_of(), xb_proto.PLAY_CB_RESPAWN) == 1u64
+        let eff_pkts = dt_test_decode_effects(pkts.view_of())
+        assert eff_pkts.len() == 1u64
+        assert eff_pkts[0].entity_id == eid
+        assert eff_pkts[0].effect_id == xb_player.EffectKind.Luck.to_mc_id().cast_signed()
+        assert eff_pkts[0].amplifier == 0
+        assert eff_pkts[0].duration_ticks == 2257
+        assert eff_pkts[0].flags == xb_proto.MOB_EFFECT_SHOW_ICON
+
+        // Same-dimension End transfer must not respawn or duplicate/reset active Luck.
+        let same_ok = managed_transfer(mut srv, b.raw, .TheEnd, 100.5, 50.0, 0.5, 0.0f32, 0.0f32)
+        assert same_ok
+        let same_pkts = drain_s2c(hub, b)
+        assert s5_count_pkt(same_pkts.view_of(), xb_proto.PLAY_CB_RESPAWN) == 0u64
+        assert dt_test_decode_effects(same_pkts.view_of()).is_empty()
+        if srv.sessions.get_view(b.raw) is .Some(after) {
+            if xb_player.get_effect(after.vitals.effects, .Luck) is .Some(luck) {
+                assert luck.duration_ticks == 2257
+                assert luck.amplifier == 0u8
+                assert !luck.ambient
+                assert !luck.show_particles
+                assert luck.show_icon
+            } else {
+                assert false
+            }
+            assert xb_player.get_effect(after.vitals.effects, .SlowFalling).is_none()
+        } else {
+            assert false
+        }
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "managed_transfer cross-dimension resends active Luck without blend and preserves on same-coord" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        let b = join_offline_player(mut srv, hub, "ManagedB")
+        let .Some(s0) = srv.sessions.get_view(b.raw) else {
+            assert false
+            return
+        }
+        let eid = s0.entity_id
+        let _ = drain_s2c(hub, b)
+
+        if srv.sessions.remove(b.raw) is .Some(s) {
+            xb_player.apply(mut s.vitals.effects, xb_player.EffectInstance {
+                kind: .Luck,
+                amplifier: 0u8,
+                duration_ticks: 2400,
+                ambient: false,
+                show_particles: false,
+                show_icon: false,
+            })
+            srv.sessions.insert(b.raw, move s)
+        } else {
+            assert false
+        }
+
+        assert managed_transfer(mut srv, b.raw, .TheEnd, 0.5, 80.0, 0.5, 0.0f32, 0.0f32)
+        let cross_pkts = drain_s2c(hub, b)
+        assert s5_count_pkt(cross_pkts.view_of(), xb_proto.PLAY_CB_RESPAWN) == 1u64
+        let eff_pkts = dt_test_decode_effects(cross_pkts.view_of())
+        assert eff_pkts.len() == 1u64
+        assert eff_pkts[0].entity_id == eid
+        assert eff_pkts[0].effect_id == xb_player.EffectKind.Luck.to_mc_id().cast_signed()
+        assert eff_pkts[0].duration_ticks == 2400
+        assert eff_pkts[0].flags == 0u8
+
+        // Same-coordinate transfer inside End sends neither Respawn nor UpdateMobEffect.
+        assert managed_transfer(mut srv, b.raw, .TheEnd, 0.5, 80.0, 0.5, 0.0f32, 0.0f32)
+        let dup_pkts = drain_s2c(hub, b)
+        assert s5_count_pkt(dup_pkts.view_of(), xb_proto.PLAY_CB_RESPAWN) == 0u64
+        assert dt_test_decode_effects(dup_pkts.view_of()).is_empty()
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}

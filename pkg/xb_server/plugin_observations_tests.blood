@@ -1,0 +1,572 @@
+/// Unit tests for `plugin_observations.blood`.
+namespace xb_server
+
+priv fn obs_test_setup_server() -> (bool, ServerState) {
+    let srv = ServerState.minimal(ServerConfig.default())
+    let blocks_json = """
+    {"state_fields":["props","destroy_speed","explosion_resistance","light","light_damp","occludes","solid","blocks_motion","random_tick","air","replaceable","liquid","extra"],"shapes":[],"blocks":[{"name":"minecraft:air","id":0,"friction":0.6,"speed_factor":1.0,"jump_factor":1.0,"explosion_resistance":0.0,"bounce_restitution":0.0,"property_keys":[],"property_values":[],"state_min":0,"state_max":0,"default_state":0,"has_block_entity":false},{"name":"minecraft:stone","id":1,"item":"minecraft:stone","friction":0.6,"speed_factor":1.0,"jump_factor":1.0,"explosion_resistance":6.0,"bounce_restitution":0.0,"property_keys":[],"property_values":[],"state_min":1,"state_max":1,"default_state":1,"has_block_entity":false},{"name":"minecraft:chest","id":2,"item":"minecraft:chest","friction":0.6,"speed_factor":1.0,"jump_factor":1.0,"explosion_resistance":2.5,"bounce_restitution":0.0,"property_keys":["facing","type"],"property_values":[["north","south","east","west"],["single","left","right"]],"state_min":2,"state_max":13,"default_state":2,"has_block_entity":true},{"name":"minecraft:barrel","id":3,"item":"minecraft:barrel","friction":0.6,"speed_factor":1.0,"jump_factor":1.0,"explosion_resistance":2.5,"bounce_restitution":0.0,"property_keys":["open"],"property_values":[["false","true"]],"state_min":14,"state_max":15,"default_state":14,"has_block_entity":true}],"states":[[[],0.0,0.0,0,0,false,false,false,false,true,true,false,0],[[],1.5,6.0,0,15,true,true,true,false,false,false,false,1],[["north","single"],2.5,2.5,0,0,false,true,true,false,false,false,false,2],[["north","left"],2.5,2.5,0,0,false,true,true,false,false,false,false,2],[["north","right"],2.5,2.5,0,0,false,true,true,false,false,false,false,2],[["south","single"],2.5,2.5,0,0,false,true,true,false,false,false,false,2],[["south","left"],2.5,2.5,0,0,false,true,true,false,false,false,false,2],[["south","right"],2.5,2.5,0,0,false,true,true,false,false,false,false,2],[["east","single"],2.5,2.5,0,0,false,true,true,false,false,false,false,2],[["east","left"],2.5,2.5,0,0,false,true,true,false,false,false,false,2],[["east","right"],2.5,2.5,0,0,false,true,true,false,false,false,false,2],[["west","single"],2.5,2.5,0,0,false,true,true,false,false,false,false,2],[["west","left"],2.5,2.5,0,0,false,true,true,false,false,false,false,2],[["west","right"],2.5,2.5,0,0,false,true,true,false,false,false,false,2],[["false"],2.5,2.5,0,15,true,true,true,false,false,false,false,3],[["true"],2.5,2.5,0,15,true,true,true,false,false,false,false,3]]}
+    """
+    let items_json = """
+    {"items":[{"id":0,"name":"minecraft:air","class":"AirItem","max_stack_size":64,"components":"{}"},{"id":1,"name":"minecraft:diamond","class":"Item","max_stack_size":64,"components":"{}"},{"id":2,"name":"minecraft:iron_sword","class":"Item","max_stack_size":1,"components":"{}"}]}
+    """
+    let breg_opt: Option<xb_data.BlockRegistry> = try {
+        .Some(xb_data.BlockRegistry.parse(std.bytes.of_str(blocks_json).view_of(), "mem:obs_blocks.json")?)
+    } catch {
+        err => { let _ = err; .None },
+    }
+    let ireg_opt: Option<xb_data.ItemRegistry> = try {
+        .Some(xb_data.ItemRegistry.parse(std.bytes.of_str(items_json).view_of(), "mem:obs_items.json")?)
+    } catch {
+        err => { let _ = err; .None },
+    }
+    let .Some(breg) = move breg_opt else { return (false, move srv) }
+    let .Some(ireg) = move ireg_opt else { return (false, move srv) }
+    let breg_view: Option<view xb_data.BlockRegistry> = .Some(breg)
+    srv.stage6 = Stage6State.new_seeded(breg_view, 0i64)
+    srv.block_registry = .Some(move breg)
+    srv.item_registry = .Some(move ireg)
+    (true, move srv)
+}
+
+priv fn obs_test_add_player(mut srv: ServerState, id: u64, name: str) {
+    let s = Session.new(xb_net.ConnId { raw: id }, "127.0.0.1:41000")
+    s.name = name.clone()
+    s.phase = .Play
+    srv.sessions.insert(id, move s)
+    let _ = srv.play_conns.insert(id)
+}
+
+test "plugin observations stay idle when no watches are registered" {
+    let (ok, srv) = obs_test_setup_server()
+    assert ok
+    srv.tick = 42u64
+    let obs = xb_api.GameplayObservations.new()
+    obs.tick = 7u64
+    sample_plugin_observations(srv, mut obs)
+    assert obs.tick == 7u64
+    assert obs.players.is_empty()
+    assert obs.blocks.is_empty()
+}
+
+test "plugin observations track player vitals, darkness, inventory fingerprint, and availability" {
+    let (ok, srv) = obs_test_setup_server()
+    assert ok
+    let pid = 101u64
+    obs_test_add_player(mut srv, pid, "Observer")
+    assert managed_create(mut srv, "arena", "normal", "void", 0i64)
+    let .Some(arena_dim) = managed_resolve(srv, "arena") else {
+        assert false
+        return
+    }
+
+    let .Some(s) = srv.sessions.remove(pid) else { assert false; return }
+    s.vitals.health = 13.5f32
+    s.vitals.gamemode = .Adventure
+    xb_player.apply(mut s.vitals.effects, xb_player.EffectInstance.new(xb_player.EffectKind.Darkness, 0u8, 200))
+    s.inventory.selected = 0u8
+    s.inventory.state_id = 7
+    s.inventory.slots[xb_menu.SLOT_HOTBAR_START] = xb_menu.ItemStack.new(1u32, 4u8, 64u8)
+    srv.sessions.insert(pid, move s)
+
+    let obs = xb_api.GameplayObservations.new()
+    obs.players.push(xb_api.ObservedPlayer {
+        group: "team_a",
+        id: pid,
+        available: false,
+        world: "",
+        health: 0.0f32,
+        gamemode: 0u8,
+        inventory: "",
+        effects: [],
+        inventory_revision: 0u64,
+    })
+
+    srv.tick = 10u64
+    sample_plugin_observations(srv, mut obs)
+    assert obs.tick == 10u64
+    assert obs.players[0].group == "team_a"
+    assert obs.players[0].available
+    assert obs.players[0].world == "world"
+    assert obs.players[0].health == 13.5f32
+    assert obs.players[0].gamemode == 2u8
+    assert obs.players[0].effects.len() == 1u64
+    assert obs.players[0].effects[0] == "minecraft:darkness"
+    assert obs.players[0].inventory.contains("36:minecraft:diamond:4:0:0")
+    let rev_initial = obs.players[0].inventory_revision
+    assert rev_initial != 0u64
+
+    // Steady-state sample preserves baseline revision and effects.
+    srv.tick = 11u64
+    sample_plugin_observations(srv, mut obs)
+    assert obs.tick == 11u64
+    assert obs.players[0].inventory_revision == rev_initial
+    assert obs.players[0].effects.len() == 1u64
+    assert obs.players[0].effects[0] == "minecraft:darkness"
+
+    // Hand selection mutation with state_id unchanged updates revision and snapshot.
+    let .Some(s_sel) = srv.sessions.remove(pid) else { assert false; return }
+    s_sel.inventory.selected = 2u8
+    assert s_sel.inventory.state_id == 7
+    srv.sessions.insert(pid, move s_sel)
+    srv.tick = 12u64
+    sample_plugin_observations(srv, mut obs)
+    let rev_sel = obs.players[0].inventory_revision
+    assert rev_sel != rev_initial
+    assert obs.players[0].inventory.starts_with("sel=2;")
+
+    // Drop mutation (count decrement) with state_id unchanged updates revision and snapshot.
+    let .Some(s_drop) = srv.sessions.remove(pid) else { assert false; return }
+    s_drop.inventory.slots[xb_menu.SLOT_HOTBAR_START].count = 3u8
+    assert s_drop.inventory.state_id == 7
+    srv.sessions.insert(pid, move s_drop)
+    srv.tick = 13u64
+    sample_plugin_observations(srv, mut obs)
+    let rev_drop = obs.players[0].inventory_revision
+    assert rev_drop != rev_sel
+    assert obs.players[0].inventory.contains("36:minecraft:diamond:3:0:0")
+
+    // Chest transfer mutation (slot cleared) with state_id unchanged updates revision and snapshot.
+    let .Some(s_chest) = srv.sessions.remove(pid) else { assert false; return }
+    xb_menu.clear_stack(mut s_chest.inventory.slots[xb_menu.SLOT_HOTBAR_START])
+    assert s_chest.inventory.state_id == 7
+    srv.sessions.insert(pid, move s_chest)
+    srv.tick = 14u64
+    sample_plugin_observations(srv, mut obs)
+    let rev_chest = obs.players[0].inventory_revision
+    assert rev_chest != rev_drop
+    assert obs.players[0].inventory == "sel=2"
+
+    // Tool damage mutation with state_id unchanged updates revision and snapshot.
+    let .Some(s_dmg1) = srv.sessions.remove(pid) else { assert false; return }
+    let sword = xb_menu.ItemStack.new(2u32, 1u8, 1u8)
+    sword.damage = 5u16
+    sword.max_damage = 250u16
+    s_dmg1.inventory.slots[xb_menu.SLOT_HOTBAR_START] = move sword
+    srv.sessions.insert(pid, move s_dmg1)
+    srv.tick = 15u64
+    sample_plugin_observations(srv, mut obs)
+    let rev_dmg1 = obs.players[0].inventory_revision
+    assert rev_dmg1 != rev_chest
+    assert obs.players[0].inventory.contains("36:minecraft:iron_sword:1:5:250")
+
+    let .Some(s_dmg2) = srv.sessions.remove(pid) else { assert false; return }
+    s_dmg2.inventory.slots[xb_menu.SLOT_HOTBAR_START].damage = 6u16
+    assert s_dmg2.inventory.state_id == 7
+    srv.sessions.insert(pid, move s_dmg2)
+    srv.tick = 16u64
+    sample_plugin_observations(srv, mut obs)
+    let rev_dmg2 = obs.players[0].inventory_revision
+    assert rev_dmg2 != rev_dmg1
+    assert obs.players[0].inventory.contains("36:minecraft:iron_sword:1:6:250")
+
+    // Effect transitions and dimension names (vanilla + managed).
+    let .Some(s_eff) = srv.sessions.remove(pid) else { assert false; return }
+    let _ = xb_player.remove(mut s_eff.vitals.effects, xb_player.EffectKind.Darkness)
+    xb_player.apply(mut s_eff.vitals.effects, xb_player.EffectInstance.new(xb_player.EffectKind.Speed, 0u8, 100))
+    srv.sessions.insert(pid, move s_eff)
+    srv.stage10.player_dims.insert(pid, .Nether)
+    sample_plugin_observations(srv, mut obs)
+    assert obs.players[0].world == "minecraft:the_nether"
+    assert obs.players[0].effects.len() == 1u64
+    assert obs.players[0].effects[0] == "minecraft:speed"
+
+    srv.stage10.player_dims.insert(pid, arena_dim)
+    sample_plugin_observations(srv, mut obs)
+    assert obs.players[0].world == "arena"
+
+    // Dropping out of play_conns marks unavailable and invalidates baseline while keeping group.
+    let _ = srv.play_conns.remove(pid)
+    sample_plugin_observations(srv, mut obs)
+    assert obs.players[0].group == "team_a"
+    assert !obs.players[0].available
+    assert obs.players[0].world == ""
+    assert obs.players[0].health == 0.0f32
+    assert obs.players[0].gamemode == 0u8
+    assert obs.players[0].inventory == ""
+    assert obs.players[0].effects.is_empty()
+    assert obs.players[0].inventory_revision == 0u64
+
+    // Non-Play phase inside play_conns is also treated as unavailable.
+    let _ = srv.play_conns.insert(pid)
+    let .Some(s_cfg) = srv.sessions.remove(pid) else { assert false; return }
+    s_cfg.phase = .Configuration
+    srv.sessions.insert(pid, move s_cfg)
+    sample_plugin_observations(srv, mut obs)
+    assert !obs.players[0].available
+    assert obs.players[0].inventory_revision == 0u64
+
+    // Re-entering Play with empty inventory at selected=0 rebuilds a non-zero baseline.
+    let .Some(s_back) = srv.sessions.remove(pid) else { assert false; return }
+    s_back.phase = .Play
+    xb_menu.clear_stack(mut s_back.inventory.slots[xb_menu.SLOT_HOTBAR_START])
+    s_back.inventory.selected = 0u8
+    xb_player.clear(mut s_back.vitals.effects)
+    srv.sessions.insert(pid, move s_back)
+    sample_plugin_observations(srv, mut obs)
+    assert obs.players[0].available
+    assert obs.players[0].inventory_revision != 0u64
+    assert obs.players[0].inventory == "sel=0"
+    assert obs.players[0].effects.is_empty()
+}
+
+test "plugin observations resolve cross-dimension blocks, loaded air vs unknown, and properties" {
+    let (ok, srv) = obs_test_setup_server()
+    assert ok
+    assert managed_create(mut srv, "arena", "normal", "void", 0i64)
+    let .Some(arena_dim) = managed_resolve(srv, "arena") else {
+        assert false
+        return
+    }
+    let pos = xb_math.BlockPos.new(4, 64, 4)
+    let cp = pos.chunk_pos()
+
+    let _ = srv.world.get_or_generate_void(cp, xb_world_core.OVERWORLD_MIN_Y, xb_world_core.OVERWORLD_SECTIONS, srv.plains_biome_id)
+    let _ = srv.world.set_block(pos, 1u32)
+
+    let _ = srv.stage10.nether_world.get_or_generate_void(cp, S10_NETHER_MIN_Y, S10_NETHER_SECTIONS, srv.stage10.nether_wastes_biome_id)
+    let _ = srv.stage10.nether_world.set_block(pos, 2u32)
+
+    let _ = srv.stage10.end_world.get_or_generate_void(cp, S10_END_MIN_Y, S10_END_SECTIONS, srv.stage10.the_end_biome_id)
+    let _ = srv.stage10.end_world.set_block(pos, 14u32)
+
+    let entered = dim_enter(mut srv, arena_dim)
+    assert entered
+    let _ = srv.world.get_or_generate_void(cp, xb_world_core.OVERWORLD_MIN_Y, xb_world_core.OVERWORLD_SECTIONS, srv.plains_biome_id)
+    let _ = srv.world.set_block(pos, 0u32)
+    dim_leave(mut srv)
+
+    // Unknown state id inside a loaded chunk must not report minecraft:air.
+    let unknown_pos = xb_math.BlockPos.new(5, 64, 4)
+    let _ = srv.world.set_block(unknown_pos, 999u32)
+
+    let ow_chunks_before = srv.world.chunk_count()
+    let managed_before = srv.stage10.managed.len()
+
+    let obs = xb_api.GameplayObservations.new()
+    obs.blocks.push(xb_api.ObservedBlock { group: "g_ow", world: "world", x: 4, y: 64, z: 4, available: false, state_id: 0u32, block: "", properties: "" })
+    obs.blocks.push(xb_api.ObservedBlock { group: "g_n", world: "minecraft:the_nether", x: 4, y: 64, z: 4, available: false, state_id: 0u32, block: "", properties: "" })
+    obs.blocks.push(xb_api.ObservedBlock { group: "g_e", world: "minecraft:the_end", x: 4, y: 64, z: 4, available: false, state_id: 0u32, block: "", properties: "" })
+    obs.blocks.push(xb_api.ObservedBlock { group: "g_m", world: "arena", x: 4, y: 64, z: 4, available: false, state_id: 0u32, block: "", properties: "" })
+    obs.blocks.push(xb_api.ObservedBlock { group: "g_unl", world: "world", x: 400, y: 64, z: 400, available: false, state_id: 0u32, block: "", properties: "" })
+    obs.blocks.push(xb_api.ObservedBlock { group: "g_oob", world: "world", x: 4, y: 500, z: 4, available: false, state_id: 0u32, block: "", properties: "" })
+    obs.blocks.push(xb_api.ObservedBlock { group: "g_unk_w", world: "does_not_exist", x: 4, y: 64, z: 4, available: false, state_id: 0u32, block: "", properties: "" })
+    obs.blocks.push(xb_api.ObservedBlock { group: "g_unk_s", world: "world", x: 5, y: 64, z: 4, available: false, state_id: 0u32, block: "", properties: "" })
+
+    srv.tick = 20u64
+    sample_plugin_observations(srv, mut obs)
+    assert obs.tick == 20u64
+    assert srv.world.chunk_count() == ow_chunks_before
+    assert srv.stage10.managed.len() == managed_before
+
+    // Same xyz resolves independently per dimension.
+    assert obs.blocks[0].group == "g_ow"
+    assert obs.blocks[0].available && obs.blocks[0].state_id == 1u32
+    assert obs.blocks[0].block == "minecraft:stone" && obs.blocks[0].properties == ""
+
+    assert obs.blocks[1].group == "g_n"
+    assert obs.blocks[1].available && obs.blocks[1].state_id == 2u32
+    assert obs.blocks[1].block == "minecraft:chest" && obs.blocks[1].properties == "facing=north,type=single"
+
+    assert obs.blocks[2].group == "g_e"
+    assert obs.blocks[2].available && obs.blocks[2].state_id == 14u32
+    assert obs.blocks[2].block == "minecraft:barrel" && obs.blocks[2].properties == "open=false"
+
+    // Loaded air reports available=true with canonical minecraft:air.
+    assert obs.blocks[3].group == "g_m"
+    assert obs.blocks[3].available && obs.blocks[3].state_id == 0u32
+    assert obs.blocks[3].block == "minecraft:air" && obs.blocks[3].properties == ""
+
+    // Unloaded chunk, out-of-range Y, and unknown world stay unavailable and not air.
+    assert !obs.blocks[4].available && obs.blocks[4].block == "" && obs.blocks[4].properties == ""
+    assert !obs.blocks[5].available && obs.blocks[5].block == "" && obs.blocks[5].properties == ""
+    assert !obs.blocks[6].available && obs.blocks[6].block == "" && obs.blocks[6].properties == ""
+
+    // Unknown states retain their ID for diagnostics, but cannot count as a
+    // removed goal block: only a resolved replacement is available to plugins.
+    assert !obs.blocks[7].available && obs.blocks[7].state_id == 999u32
+    assert obs.blocks[7].block == "" && obs.blocks[7].properties == ""
+
+    // Mutating block state properties updates canonical k=v pairs cleanly without brackets.
+    let _ = srv.stage10.nether_world.set_block(pos, 5u32)
+    let _ = srv.stage10.end_world.set_block(pos, 15u32)
+    srv.tick = 21u64
+    sample_plugin_observations(srv, mut obs)
+    assert obs.tick == 21u64
+    assert obs.blocks[1].state_id == 5u32
+    assert obs.blocks[1].block == "minecraft:chest" && obs.blocks[1].properties == "facing=south,type=single"
+    assert obs.blocks[2].state_id == 15u32
+    assert obs.blocks[2].block == "minecraft:barrel" && obs.blocks[2].properties == "open=true"
+}
+
+test "plugin observations expose effect durations, amplifiers, infinite, cleared, and revision" {
+    let (ok, srv) = obs_test_setup_server()
+    assert ok
+    let pid = 202u64
+    obs_test_add_player(mut srv, pid, "EffectWatcher")
+
+    let .Some(s) = srv.sessions.remove(pid) else { assert false; return }
+    xb_player.apply(mut s.vitals.effects, xb_player.EffectInstance.new(xb_player.EffectKind.Invisibility, 255u8, 40))
+    srv.sessions.insert(pid, move s)
+
+    let obs = xb_api.GameplayObservations.new()
+    obs.players.push(xb_api.ObservedPlayer { group: "fx", id: pid })
+
+    sample_plugin_observations(srv, mut obs)
+    assert obs.players[0].available
+    assert obs.players[0].effect_details.len() == 1u64
+    assert obs.players[0].effect_details[0].id == "minecraft:invisibility"
+    assert obs.players[0].effect_details[0].amplifier == 255u8
+    assert obs.players[0].effect_details[0].duration_ticks == 40
+    assert !obs.players[0].effect_details[0].infinite
+    assert !obs.players[0].effects_cleared
+    let rev1 = obs.players[0].effects_revision
+    assert rev1 > 0u64
+
+    // Steady-state sample keeps revision stable.
+    sample_plugin_observations(srv, mut obs)
+    assert obs.players[0].effects_revision == rev1
+
+    // Duration change to infinite bumps revision and sets infinite=true.
+    let .Some(s2) = srv.sessions.remove(pid) else { assert false; return }
+    xb_player.apply(mut s2.vitals.effects, xb_player.EffectInstance.new(xb_player.EffectKind.Invisibility, 255u8, -1))
+    srv.sessions.insert(pid, move s2)
+    sample_plugin_observations(srv, mut obs)
+    assert obs.players[0].effects_revision > rev1
+    assert obs.players[0].effect_details[0].duration_ticks == -1
+    assert obs.players[0].effect_details[0].infinite
+    assert !obs.players[0].effects_cleared
+    let rev2 = obs.players[0].effects_revision
+
+    // Clearing all effects bumps revision and flips effects_cleared=true.
+    let .Some(s3) = srv.sessions.remove(pid) else { assert false; return }
+    xb_player.clear(mut s3.vitals.effects)
+    srv.sessions.insert(pid, move s3)
+    sample_plugin_observations(srv, mut obs)
+    assert obs.players[0].effects_revision > rev2
+    assert obs.players[0].effect_details.is_empty()
+    assert obs.players[0].effects.is_empty()
+    assert obs.players[0].effects_cleared
+}
+
+test "plugin observations track live tagged mob/boss health and max_health" {
+    let (ok, srv) = obs_test_setup_server()
+    assert ok
+    let eid = srv.stage8.mobs.spawn_mob(.Zombie, 10.0, 64.0, 10.0)
+    if srv.stage8.mobs.row_of(eid) is .Some(row) {
+        let v = srv.stage8.mobs.hot.view_of_mut()
+        v.max_hp[row] = 200.0f32
+        v.hp[row] = 200.0f32
+    }
+    let tags: Set<str> = Set.new()
+    let _ = tags.insert("goal_boss")
+    srv.stage7.entity_tags.insert(eid.cast_signed(), move tags)
+    srv.stage8.entity_dims.insert(eid.cast_signed(), 0u8)
+
+    let obs = xb_api.GameplayObservations.new()
+    obs.entities.push(xb_api.ObservedEntity { group: "boss", world: "world", tag: "goal_boss" })
+    obs.entities.push(xb_api.ObservedEntity { group: "wrong_world", world: "minecraft:the_end", tag: "goal_boss" })
+
+    sample_plugin_observations(srv, mut obs)
+    assert obs.entities[0].available
+    assert obs.entities[0].entity_id == eid.cast_signed()
+    assert obs.entities[0].health == 200.0f32
+    assert obs.entities[0].max_health == 200.0f32
+    assert !obs.entities[1].available
+    assert obs.entities[1].health == 0.0f32
+
+    // Damage updates live health sample; death clears availability.
+    if srv.stage8.mobs.row_of(eid) is .Some(row) {
+        let v = srv.stage8.mobs.hot.view_of_mut()
+        v.hp[row] = 135.5f32
+    }
+    sample_plugin_observations(srv, mut obs)
+    assert obs.entities[0].available
+    assert obs.entities[0].health == 135.5f32
+    assert obs.entities[0].max_health == 200.0f32
+
+    if srv.stage8.mobs.row_of(eid) is .Some(row) {
+        let v = srv.stage8.mobs.hot.view_of_mut()
+        v.alive[row] = false
+    }
+    sample_plugin_observations(srv, mut obs)
+    assert !obs.entities[0].available
+    assert obs.entities[0].health == 0.0f32
+    assert obs.entities[0].max_health == 0.0f32
+}
+
+priv struct ObsDamageCall {
+    actor_id: u64,
+    actor_name: str,
+    target_id: u64,
+    target_name: str,
+    cause: str,
+    hp_loss: f64,
+    absorbed: f32,
+    melee: i64,
+}
+
+priv struct ObsDamageMockState {
+    next_lib: u64,
+    next_fn: u64,
+    calls: Vec<ObsDamageCall>,
+}
+
+priv fn ObsDamageMockState.new() -> ObsDamageMockState {
+    ObsDamageMockState { next_lib: 8100u64, next_fn: 9100u64, calls: [] }
+}
+
+priv layer HotLoader.ObsDamageMock(
+    st: std.sync.Shared<std.sync.Mutex<ObsDamageMockState>>,
+): xb_plugins.HotLoader {
+    fn open(_path: str) -> u64 {
+        std.sync.Shared.with_mutex(st) { mut s =>
+            let h = s.next_lib
+            s.next_lib += 1u64
+            h
+        }
+    }
+    fn abi_version(_lib: u64) -> u32 { xb_api.HOT_ABI_VERSION }
+    fn resolve_on_event(_lib: u64) -> u64 {
+        std.sync.Shared.with_mutex(st) { mut s =>
+            let f = s.next_fn
+            s.next_fn += 1u64
+            f
+        }
+    }
+    fn invoke_on_event(_fn_ptr: u64, ctx_handle: u64) -> i32 {
+        std.hot.with_box_mut<xb_api.HotPluginContext, i32>(ctx_handle) { mut ctx =>
+            if ctx.event_kind == xb_api.HOT_EVENT_PLAYER_DAMAGE_COMMITTED {
+                let rec = ObsDamageCall {
+                    actor_id: ctx.actor_id,
+                    actor_name: xb_api.own_str(ctx.actor_name),
+                    target_id: ctx.target_id,
+                    target_name: xb_api.own_str(ctx.target_name),
+                    cause: xb_api.own_str(ctx.text_arg),
+                    hp_loss: ctx.float_arg,
+                    absorbed: ctx.damage_absorbed,
+                    melee: ctx.int_arg,
+                }
+                std.sync.Shared.with_mutex(st) { mut s =>
+                    s.calls.push(move rec)
+                }
+            }
+            xb_api.HOT_RET_ALLOW
+        }
+    }
+    fn invoke_unguarded(_fn_ptr: u64, _ctx_handle: u64) -> i32 { xb_api.HOT_RET_ALLOW }
+    fn close(_lib: u64) -> i32 { 0i32 }
+    fn last_error() -> str { "obs damage mock error" }
+}
+
+test "prepare_plugin_inputs tracks observe_damage without extra sampling and clears on unsubscribe" {
+    let st = std.sync.Shared.new_mutex(ObsDamageMockState.new())
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub), HotLoader.ObsDamageMock(st) } {
+        let (ok, srv) = obs_test_setup_server()
+        assert ok
+        srv.tick = 55u64
+        assert srv.hot_plugins.load_plugin("dmg_watch", "/tmp/obs_dmg.so", 1u64, 0u64).is_ok()
+        let h = srv.hot_plugins.entries[0].ctx_handle
+
+        // Unsubscribed slot leaves both flags false.
+        prepare_plugin_inputs(mut srv, 1000i64)
+        assert !srv.hot_plugins.observing_damage
+        assert !srv.hot_plugins.observing_commits
+
+        // observe_damage=true alone enables observing_damage without enabling observing_commits or sampling.
+        std.hot.with_box_mut<xb_api.HotPluginContext, ()>(h) { mut ctx =>
+            ctx.observations.observe_damage = true
+            ctx.observations.tick = 3u64
+        }
+        prepare_plugin_inputs(mut srv, 2000i64)
+        assert srv.hot_plugins.observing_damage
+        assert !srv.hot_plugins.observing_commits
+        std.hot.with_box<xb_api.HotPluginContext, ()>(h) { ctx =>
+            assert ctx.observations.observe_damage
+            assert ctx.observations.tick == 3u64
+        }
+
+        // Clearing observe_damage disables observing_damage on the next input exchange.
+        std.hot.with_box_mut<xb_api.HotPluginContext, ()>(h) { mut ctx =>
+            ctx.observations.observe_damage = false
+        }
+        prepare_plugin_inputs(mut srv, 3000i64)
+        assert !srv.hot_plugins.observing_damage
+        assert !srv.hot_plugins.observing_commits
+
+        srv.hot_plugins.close_all()
+    }
+    std.sync.Shared.release_mutex(move hub)
+    std.sync.Shared.release_mutex(move st)
+}
+
+test "plugin_damage_committed queues real loss only and resolves target name on drain" {
+    let st = std.sync.Shared.new_mutex(ObsDamageMockState.new())
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub), HotLoader.ObsDamageMock(st) } {
+        let (ok, srv) = obs_test_setup_server()
+        assert ok
+        obs_test_add_player(mut srv, 101u64, "Victim")
+        obs_test_add_player(mut srv, 202u64, "Attacker")
+        assert srv.hot_plugins.load_plugin("dmg_watch", "/tmp/obs_dmg.so", 1u64, 2u64).is_ok()
+        let h = srv.hot_plugins.entries[0].ctx_handle
+        std.hot.with_box_mut<xb_api.HotPluginContext, ()>(h) { mut ctx =>
+            ctx.observations.observe_damage = true
+        }
+
+        // Unsubscribed: real loss is not queued.
+        srv.hot_plugins.observing_damage = false
+        plugin_damage_committed(mut srv, 101u64, 202u64, "player", true, 5.0f32, 0.0f32)
+        assert srv.pending_plugin_events.is_empty()
+
+        // Subscribed: canceled, zero, and negative losses are skipped.
+        prepare_plugin_inputs(mut srv, 1000i64)
+        assert srv.hot_plugins.observing_damage
+        plugin_damage_committed(mut srv, 101u64, 202u64, "player", true, 0.0f32, 0.0f32)
+        plugin_damage_committed(mut srv, 101u64, 202u64, "player", true, -2.0f32, 0.0f32)
+        plugin_damage_committed(mut srv, 0u64, 202u64, "player", true, 4.0f32, 0.0f32)
+        assert srv.pending_plugin_events.is_empty()
+
+        // Real HP loss and absorption-only self-hit are queued (target name deferred until drain).
+        plugin_damage_committed(mut srv, 101u64, 202u64, "player", true, 4.5f32, 1.5f32)
+        plugin_damage_committed(mut srv, 101u64, 101u64, "fall", false, 0.0f32, 3.0f32)
+        assert srv.pending_plugin_events.len() == 2u64
+        match srv.pending_plugin_events[0] {
+            .Committed { actor, event } => {
+                assert actor == 101u64
+                assert event.target_id == 202u64
+                assert event.target_name.is_empty()
+            },
+            _ => assert false,
+        }
+
+        // Drain resolves attacker name after sessions are intact.
+        flush_pending_plugin_events(mut srv)
+        std.sync.Shared.with_mutex(st) { mut s =>
+            assert s.calls.len() == 2u64
+            assert s.calls[0].actor_id == 101u64 && s.calls[0].actor_name == "Victim"
+            assert s.calls[0].target_id == 202u64 && s.calls[0].target_name == "Attacker"
+            assert s.calls[0].cause == "player" && s.calls[0].melee == 1i64
+            assert s.calls[0].hp_loss == 4.5 && s.calls[0].absorbed == 1.5f32
+
+            assert s.calls[1].actor_id == 101u64 && s.calls[1].actor_name == "Victim"
+            assert s.calls[1].target_id == 0u64 && s.calls[1].target_name.is_empty()
+            assert s.calls[1].cause == "fall" && s.calls[1].melee == 0i64
+            assert s.calls[1].hp_loss == 0.0 && s.calls[1].absorbed == 3.0f32
+        }
+
+        // Disconnected attacker leaves target_name empty on drain.
+        plugin_damage_committed(mut srv, 101u64, 202u64, "arrow", false, 2.0f32, 0.0f32)
+        let _ = srv.sessions.remove(202u64)
+        flush_pending_plugin_events(mut srv)
+        std.sync.Shared.with_mutex(st) { mut s =>
+            assert s.calls.len() == 3u64
+            assert s.calls[2].target_id == 202u64 && s.calls[2].target_name.is_empty()
+            assert s.calls[2].cause == "arrow" && s.calls[2].melee == 0i64
+        }
+
+        srv.hot_plugins.close_all()
+    }
+    std.sync.Shared.release_mutex(move hub)
+    std.sync.Shared.release_mutex(move st)
+}

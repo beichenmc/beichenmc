@@ -1,0 +1,579 @@
+/// Focused persistence tests for world clocks, gamerules, world border lerp,
+/// forced chunk tickets, scheduled ticks, POI chunks, entities, and players.
+namespace xb_server
+
+test "world_clocks_preserve_day_time_independently_of_world_age_and_uuid_salt" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let cfg = ServerConfig.default()
+        cfg.world_dir = .Some("/tmp/xb_test_clocks")
+        let srv = ServerState.minimal(cfg.clone())
+        srv.anvil = .Some(xb_anvil.AnvilWorldStore.open("/tmp/xb_test_clocks") catch { _ => { assert(false); return } })
+        srv.stage7.world_time = xb_rules.WorldTime.new(42000i64, 1500i64)
+        srv.uuid_salt = 42000i64
+        assert(persistence_save_world_data(mut srv).is_ok())
+
+        let data = xb_anvil.read_saved_data("/tmp/xb_test_clocks", "data/minecraft/world_clocks.dat")
+        assert(data.is_some())
+        if data is .Some(d) {
+            if d.get_compound("minecraft:overworld") is .Some(ow) {
+                assert(ow.get_long("total_ticks") == .Some(1500i64))
+                assert(ow.get_cloned("partial_tick").is_none())
+                assert(ow.get_cloned("rate").is_none())
+                assert(ow.get_cloned("paused").is_none())
+            } else {
+                assert(false)
+            }
+            assert(d.get_compound("minecraft:the_end").is_some())
+        }
+
+        let srv2 = ServerState.minimal(cfg)
+        srv2.anvil = .Some(xb_anvil.AnvilWorldStore.open("/tmp/xb_test_clocks") catch { _ => { assert(false); return } })
+        srv2.stage7.world_time = xb_rules.WorldTime.new(42000i64, 0i64)
+        srv2.uuid_salt = 42000i64
+        srv2.level_dat.time = 42000i64
+        persistence_load_world_data(mut srv2)
+        assert(srv2.stage7.world_time.day_time == 1500i64)
+        assert(srv2.stage7.world_time.world_age == 42000i64)
+        assert(srv2.uuid_salt == 42000i64)
+        assert(srv2.level_dat.time == 42000i64)
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "gamerules_persist_all_fields_and_migrate_legacy_level_dat" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let dir = "/tmp/xb_test_gr_legacy"
+        let cfg = ServerConfig.default()
+        cfg.world_dir = .Some(dir.clone())
+        let store = xb_anvil.AnvilWorldStore.open(dir.clone()) catch { _ => { assert(false); return } }
+        let rules = xb_nbt.NbtCompound.new()
+        rules.put_str("doFireTick", "false")
+        rules.put_str("keepInventory", "true")
+        rules.put_str("randomTickSpeed", "9")
+        let ldata = xb_nbt.NbtCompound.new()
+        ldata.put_int("DataVersion", 4400i32)
+        ldata.put_compound("GameRules", move rules)
+        let root = xb_nbt.NbtCompound.new()
+        root.put_compound("Data", move ldata)
+        xb_anvil.write_named_gzip_atomic(std.path.join(dir, "level.dat"), "", root) catch { _ => { assert(false); return } }
+
+        let srv = ServerState.minimal(cfg.clone())
+        srv.anvil = .Some(move store)
+        persistence_load_world_data(mut srv)
+        assert(srv.stage7.gamerules.fire_spread_radius_around_player == 0i32)
+        assert(srv.stage7.gamerules.keep_inventory)
+        assert(srv.stage7.gamerules.random_tick_speed == 9i32)
+
+        srv.stage7.gamerules.tnt_explosion_drop_decay = true
+        srv.stage7.gamerules.block_explosion_drop_decay = false
+        srv.stage7.gamerules.mob_explosion_drop_decay = false
+        srv.stage7.gamerules.limited_crafting = true
+        srv.stage7.gamerules.max_block_modifications = 12345i32
+        srv.stage7.gamerules.max_snow_accumulation_height = 4i32
+        assert(persistence_save_world_data(mut srv).is_ok())
+
+        let srv2 = ServerState.minimal(cfg)
+        srv2.anvil = .Some(xb_anvil.AnvilWorldStore.open(dir) catch { _ => { assert(false); return } })
+        persistence_load_world_data(mut srv2)
+        assert(srv2.stage7.gamerules.tnt_explosion_drop_decay)
+        assert(!srv2.stage7.gamerules.block_explosion_drop_decay)
+        assert(!srv2.stage7.gamerules.mob_explosion_drop_decay)
+        assert(srv2.stage7.gamerules.limited_crafting)
+        assert(srv2.stage7.gamerules.max_block_modifications == 12345i32)
+        assert(srv2.stage7.gamerules.max_snow_accumulation_height == 4i32)
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "world_border_saves_live_lerp_size_and_keeps_static_border_static" {
+    let wb = xb_rules.WorldBorder.default()
+    wb.set_size(1000.0)
+    wb.start_lerp(200.0, 100u64, 10u64)
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        srv.tick = 60u64
+        srv.stage7.world_border = wb
+        let data = xb_nbt.NbtCompound.new()
+        pl_save_border_data(srv, mut data)
+        assert(data.get_double("size") == .Some(600.0))
+        assert(data.get_double("lerp_target") == .Some(200.0))
+        assert(data.get_long("lerp_time") == .Some(50i64))
+
+        let srv2 = ServerState.minimal(ServerConfig.default())
+        srv2.tick = 200u64
+        let static_nbt = xb_nbt.NbtCompound.new()
+        static_nbt.put_double("size", 500.0)
+        static_nbt.put_long("lerp_time", 0i64)
+        static_nbt.put_double("lerp_target", 9999.0)
+        pl_load_border(mut srv2, static_nbt)
+        assert(srv2.stage7.world_border.size == 500.0)
+        assert(srv2.stage7.world_border.target_size == 500.0)
+        assert(srv2.stage7.world_border.lerp_duration_ticks == 0u64)
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "chunk_tickets_preserve_foreign_entries_and_write_empty_store" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let dir = "/tmp/xb_test_tickets"
+        let layout = xb_anvil.WorldLayout.resolve(dir) catch { _ => { assert(false); return } }
+        layout.ensure_dirs() catch { _ => { assert(false); return } }
+        let foreign = xb_nbt.NbtCompound.new()
+        foreign.put_str("type", "minecraft:player")
+        foreign.put_int_array("chunk_pos", [1i32, 2i32])
+        foreign.put_int("level", 31i32)
+        let list = xb_nbt.NbtList.new()
+        list.push(.Compound(move foreign))
+        let existing = xb_nbt.NbtCompound.new()
+        existing.put_list("tickets", move list)
+        xb_anvil.write_saved_data_file(
+            std.path.join(layout.overworld.data_dir, "chunk_tickets.dat"),
+            move existing,
+            PB_DATA_VERSION,
+        ) catch { _ => { assert(false); return } }
+
+        let srv = ServerState.minimal(ServerConfig.default())
+        let fset: Set<i64> = Set.new()
+        let _ = fset.insert(xb_math.ChunkPos.new(3, 7).pack_long())
+        srv.stage7.forced_chunks.insert(0i64, move fset)
+        let nfset: Set<i64> = Set.new()
+        let _ = nfset.insert(xb_math.ChunkPos.new(-3, 1).pack_long())
+        srv.stage7.forced_chunks.insert(1i64, move nfset)
+        assert(pl_save_chunk_tickets(mut srv, layout).is_ok())
+
+        let srv2 = ServerState.minimal(ServerConfig.default())
+        pl_load_chunk_tickets(mut srv2, layout)
+        if srv2.stage7.forced_chunks.get_view(0i64) is .Some(s) {
+            assert(s.contains(xb_math.ChunkPos.new(3, 7).pack_long()))
+        } else {
+            assert(false)
+        }
+        if srv2.stage7.forced_chunks.get_view(1i64) is .Some(s) {
+            assert(s.contains(xb_math.ChunkPos.new(-3, 1).pack_long()))
+        } else {
+            assert(false)
+        }
+        srv2.stage7.forced_chunks.clear()
+        assert(pl_save_chunk_tickets(mut srv2, layout).is_ok())
+        let ow_after = xb_anvil.read_saved_data_file(std.path.join(layout.overworld.data_dir, "chunk_tickets.dat"))
+        assert(ow_after.is_some())
+        if ow_after is .Some(d) {
+            if d.get_list("tickets") is .Some(tlist) {
+                assert(tlist.len() == 1u64)
+            } else {
+                assert(false)
+            }
+        }
+        let end_after = xb_anvil.read_saved_data_file(std.path.join(layout.the_end.data_dir, "chunk_tickets.dat"))
+        assert(end_after.is_some())
+        if end_after is .Some(d) {
+            assert(d.get_list("tickets").is_none())
+        }
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "scheduled_ticks_stash_across_unload_and_preserve_fluid_order" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        srv.tick = 10u64
+        let cpos = xb_math.ChunkPos.new(2, 3)
+        let bp = xb_math.BlockPos.new(33, 64, 49)
+        let _ = srv.stage6.redstone.scheduler.schedule_raw(bp, 7u32, 10u64, 12u64, -2i8)
+        srv.stage6.fluids.schedule_tick(bp, xb_fluids.FluidKind.Water, 10u64)
+        stage6_unload_chunk(mut srv, cpos)
+        assert(srv.stage6.redstone.scheduler.is_empty())
+        assert(srv.stage6.fluids.pending_ticks() == 0u64)
+        assert(pl_restore_stashed_chunk_ticks(mut srv, cpos))
+        assert(srv.stage6.redstone.scheduler.len() == 1u64)
+        assert(srv.stage6.fluids.pending_ticks() == 1u64)
+        if srv.stage6.redstone.scheduler.peek_due(22u64) is .Some(t) {
+            assert(t.pos == bp)
+            assert(t.priority == -2i8)
+            assert(t.trigger_tick == 22u64)
+        } else {
+            assert(false)
+        }
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "poi_chunk_round_trip_omits_zero_free_tickets_and_keeps_nonzero" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let dir = "/tmp/xb_test_poi"
+        let layout = xb_anvil.WorldLayout.resolve(dir) catch { _ => { assert(false); return } }
+        layout.ensure_dirs() catch { _ => { assert(false); return } }
+        let srv = ServerState.minimal(ServerConfig.default())
+        let p_portal = xb_math.BlockPos.new(4, 70, 4)
+        let p_lectern = xb_math.BlockPos.new(8, 70, 4)
+        let cpos = xb_math.ChunkPos.new(0, 0)
+        pl_poi_set_record(mut srv, p_portal, 18u8, false)
+        pl_poi_set_record(mut srv, p_lectern, 9u8, false)
+        srv.stage6.poi_tickets.insert(p_lectern.pack_long(), 1i32)
+        assert(pl_poi_save_dirty_dim(mut srv, layout, 0u8, 1u32).is_ok())
+
+        let srv2 = ServerState.minimal(ServerConfig.default())
+        pl_poi_load_chunk(mut srv2, layout, 0u8, cpos)
+        if srv2.stage6.poi_records.get_view(cpos.pack_long()) is .Some(m) {
+            assert((m.lookup(p_portal.pack_long()) ?? 0u8) == 18u8)
+            assert((m.lookup(p_lectern.pack_long()) ?? 0u8) == 9u8)
+        } else {
+            assert(false)
+        }
+        assert((srv2.stage6.poi_tickets.lookup(p_lectern.pack_long()) ?? 0i32) == 1i32)
+        assert(!srv2.stage6.poi_tickets.contains(p_portal.pack_long()))
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "memory_player_round_trip_keeps_ender_items_frozen_and_flight" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        let cid = join_offline_player(mut srv, hub, "PersistMem")
+        let .Some(s) = srv.sessions.remove(cid.raw) else {
+            assert(false)
+            return
+        }
+        s.vitals.gamemode = .Creative
+        s.flying = true
+        s.ticks_frozen = 95u16
+        let chest = xb_menu.EnderChestContainer.new()
+        chest.slots[5] = xb_menu.ItemStack.new(1u32, 3u8, 64u8)
+        srv.ender_chests.insert(cid.raw, move chest)
+        let saved = xb_nbt.NbtCompound.new()
+        pb_build_player_root(srv, s, mut saved)
+        assert(saved.get_list("EnderItems").is_some())
+        if saved.get_list("EnderItems") is .Some(elist) {
+            assert(elist.len() == 1u64)
+        }
+        let uuid_str = s.uuid.to_dashed_str()
+        srv.player_data_memory.insert(uuid_str, move saved)
+        let _ = srv.ender_chests.remove(cid.raw)
+        s.flying = false
+        s.ticks_frozen = 0u16
+        persistence_load_player(mut srv, mut s)
+        assert(s.flying)
+        assert(s.ticks_frozen == 95u16)
+        assert(srv.ender_chests.get_view(cid.raw).is_some())
+        srv.sessions.insert(cid.raw, move s)
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "orb_nbt_saves_tags_and_duplicate_player_uuid_is_refused" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        let cid = join_offline_player(mut srv, hub, "UuidGuard")
+        let player_u = match srv.sessions.get_view(cid.raw) {
+            .Some(s) => s.uuid,
+            .None => { assert(false); return },
+        }
+        assert(pe_has_live_or_player_uuid(srv, player_u))
+        let tags: Set<str> = Set.new()
+        let _ = tags.insert("keep_orb")
+        srv.stage7.entity_tags.insert(777i32, move tags)
+        let orb = S8XpOrb {
+            entity_id: 777i32,
+            dim: 0u8,
+            x: 0.5,
+            y: -60.0,
+            z: 0.5,
+            vx: 0.0,
+            vy: 0.0,
+            vz: 0.0,
+            yaw: 0.0f32,
+            value: 5i32,
+            count: 1i32,
+            age: 3u32,
+            on_ground: true,
+            following: 0i32,
+            alive: true,
+        }
+        let nbt = pe_orb_nbt(srv, orb)
+        assert(nbt.get_list("Tags").is_some())
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "world_borders_roundtrip_per_dimension_custom_reslot_and_absent" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let dir = "/tmp/xb_test_dim_borders"
+        let cfg = ServerConfig.default()
+        cfg.world_dir = .Some(dir.clone())
+        let srv = ServerState.minimal(cfg.clone())
+        srv.anvil = .Some(xb_anvil.AnvilWorldStore.open(dir.clone()) catch { _ => { assert(false); return } })
+        srv.tick = 60u64
+        srv.stage7.world_border.center_x = 10.0
+        srv.stage7.world_border.center_z = -20.0
+        srv.stage7.world_border.set_size(800.0)
+        srv.stage7.world_border.warning_time = 240i32
+
+        assert(managed_create(mut srv, "arena", "normal", "void", 7i64))
+        let .Some(arena_dim) = managed_resolve(srv, "arena") else {
+            assert(false)
+            return
+        }
+        let arena_code: u8 = match arena_dim {
+            .Custom(c) => c,
+            _ => {
+                assert(false)
+                return
+            },
+        }
+        let nether_wb = xb_rules.WorldBorder.with_center_and_size(-5.0, 15.0, 1000.0)
+        nether_wb.start_lerp(200.0, 100u64, 10u64)
+        nether_wb.damage_per_block = 0.5
+        nether_wb.damage_safe_zone = 3.0
+        nether_wb.warning_blocks = 9i32
+        nether_wb.warning_time = 180i32
+        srv.stage7.world_borders.insert(1u8, move nether_wb)
+
+        let end_wb = xb_rules.WorldBorder.with_center_and_size(0.0, 0.0, 350.0)
+        end_wb.warning_time = 300i32
+        srv.stage7.world_borders.insert(2u8, move end_wb)
+
+        let arena_wb = xb_rules.WorldBorder.with_center_and_size(42.0, -42.0, 120.0)
+        arena_wb.start_lerp(220.0, 50u64, 40u64)
+        arena_wb.warning_time = 120i32
+        srv.stage7.world_borders.insert(arena_code, move arena_wb)
+
+        assert(persistence_save_world_data(mut srv).is_ok())
+
+        let layout = xb_anvil.WorldLayout.resolve(dir.clone()) catch { _ => { assert(false); return } }
+        assert(!layout.legacy_flat)
+        if xb_anvil.read_saved_data_file(std.path.join(layout.overworld.data_dir, "world_border.dat")) is .Some(od) {
+            assert(od.get_double("size") == .Some(800.0))
+            assert(od.get_int("warning_time") == .Some(240i32))
+            assert(od.get_compound("dimension_borders").is_none())
+        } else {
+            assert(false)
+        }
+        if xb_anvil.read_saved_data_file(std.path.join(layout.nether.data_dir, "world_border.dat")) is .Some(nd) {
+            assert(nd.get_double("size") == .Some(600.0))
+            assert(nd.get_double("lerp_target") == .Some(200.0))
+            assert(nd.get_long("lerp_time") == .Some(50i64))
+        } else {
+            assert(false)
+        }
+        if xb_anvil.read_saved_data_file(std.path.join(layout.the_end.data_dir, "world_border.dat")) is .Some(ed) {
+            assert(ed.get_double("size") == .Some(350.0))
+            assert(ed.get_long("lerp_time") == .Some(0i64))
+        } else {
+            assert(false)
+        }
+        let .Some(arena_dd) = ms_dim_dirs_for_name(dir.clone(), "arena") else {
+            assert(false)
+            return
+        }
+        if xb_anvil.read_saved_data_file(std.path.join(arena_dd.data_dir, "world_border.dat")) is .Some(ad) {
+            assert(ad.get_double("size") == .Some(160.0))
+            assert(ad.get_double("lerp_target") == .Some(220.0))
+            assert(ad.get_long("lerp_time") == .Some(30i64))
+        } else {
+            assert(false)
+        }
+
+        // Unregistered custom world on disk must be ignored safely.
+        let .Some(ghost_dd) = ms_dim_dirs_for_name(dir.clone(), "ghost") else {
+            assert(false)
+            return
+        }
+        let ghost_nbt = xb_nbt.NbtCompound.new()
+        ghost_nbt.put_double("size", 99.0)
+        xb_anvil.write_saved_data_file(
+            std.path.join(ghost_dd.data_dir, "world_border.dat"),
+            move ghost_nbt,
+            PB_DATA_VERSION,
+        ) catch { _ => { assert(false); return } }
+
+        let srv2 = ServerState.minimal(cfg.clone())
+        srv2.anvil = .Some(xb_anvil.AnvilWorldStore.open(dir.clone()) catch { _ => { assert(false); return } })
+        srv2.tick = 100u64
+        persistence_load_world_data(mut srv2)
+        assert(srv2.stage7.world_border.center_x == 10.0)
+        assert(srv2.stage7.world_border.center_z == -20.0)
+        assert(srv2.stage7.world_border.size == 800.0)
+        assert(srv2.stage7.world_border.warning_time == 240i32)
+        assert(!srv2.stage7.world_borders.contains(0u8))
+        assert(srv2.stage7.world_borders.len() == 3u64)
+        if srv2.stage7.world_borders.get_view(1u8) is .Some(nwb) {
+            assert(nwb.current_size(125u64) == 400.0)
+            assert(nwb.lerp_start_tick == 100u64)
+            assert(nwb.lerp_duration_ticks == 50u64)
+            assert(nwb.damage_per_block == 0.5)
+            assert(nwb.damage_safe_zone == 3.0)
+            assert(nwb.warning_blocks == 9i32)
+            assert(nwb.warning_time == 180i32)
+        } else {
+            assert(false)
+        }
+        if srv2.stage7.world_borders.get_view(2u8) is .Some(ewb) {
+            assert(ewb.size == 350.0)
+            assert(ewb.target_size == 350.0)
+            assert(ewb.lerp_duration_ticks == 0u64)
+            assert(ewb.warning_time == 300i32)
+        } else {
+            assert(false)
+        }
+        if srv2.stage7.world_borders.get_view(arena_code) is .Some(awb) {
+            assert(awb.center_x == 42.0)
+            assert(awb.center_z == -42.0)
+            assert(awb.current_size(115u64) == 190.0)
+            assert(awb.lerp_start_tick == 100u64)
+            assert(awb.lerp_duration_ticks == 30u64)
+            assert(awb.warning_time == 120i32)
+        } else {
+            assert(false)
+        }
+
+        // Re-slotted custom world loads by stable name, not prior numeric slot.
+        let srv3 = ServerState.minimal(cfg.clone())
+        srv3.anvil = .Some(xb_anvil.AnvilWorldStore.open(dir.clone()) catch { _ => { assert(false); return } })
+        srv3.tick = 200u64
+        assert(managed_create(mut srv3, "filler", "normal", "void", 1i64))
+        assert(managed_create(mut srv3, "arena", "normal", "void", 7i64))
+        let .Some(arena_dim3) = managed_resolve(srv3, "arena") else {
+            assert(false)
+            return
+        }
+        let arena_code3: u8 = match arena_dim3 {
+            .Custom(c) => c,
+            _ => {
+                assert(false)
+                return
+            },
+        }
+        assert(arena_code3 != arena_code)
+        persistence_load_world_data(mut srv3)
+        assert(!srv3.stage7.world_borders.contains(arena_code))
+        if srv3.stage7.world_borders.get_view(arena_code3) is .Some(awb3) {
+            assert(awb3.center_x == 42.0)
+            assert(awb3.lerp_start_tick == 200u64)
+            assert(awb3.lerp_duration_ticks == 30u64)
+        } else {
+            assert(false)
+        }
+
+        // Removing an existing dimension border resets its saved file instead of resurrecting it.
+        let _ = srv2.stage7.world_borders.remove(1u8)
+        assert(persistence_save_world_data(mut srv2).is_ok())
+        let srv4 = ServerState.minimal(cfg)
+        srv4.anvil = .Some(xb_anvil.AnvilWorldStore.open(dir) catch { _ => { assert(false); return } })
+        persistence_load_world_data(mut srv4)
+        if srv4.stage7.world_borders.get_view(1u8) is .Some(reset_wb) {
+            assert(reset_wb.size == xb_rules.WORLD_BORDER_MAX_SIZE)
+            assert(reset_wb.warning_time == 300i32)
+            assert(reset_wb.lerp_duration_ticks == 0u64)
+        } else {
+            assert(false)
+        }
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "world_borders_legacy_root_and_missing_warning_time_default" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let dir = "/tmp/xb_test_dim_borders_legacy"
+        let cfg = ServerConfig.default()
+        cfg.world_dir = .Some(dir.clone())
+        xb_anvil.ensure_dir_all(std.path.join(dir, "region")) catch { _ => { assert(false); return } }
+        let old_root = xb_nbt.NbtCompound.new()
+        old_root.put_double("size", 450.0)
+        old_root.put_long("lerp_time", 0i64)
+        xb_anvil.write_saved_data_file(
+            std.path.join(std.path.join(dir, "data/minecraft"), "world_border.dat"),
+            move old_root,
+            PB_DATA_VERSION,
+        ) catch { _ => { assert(false); return } }
+
+        let srv = ServerState.minimal(cfg.clone())
+        srv.anvil = .Some(xb_anvil.AnvilWorldStore.open(dir.clone()) catch { _ => { assert(false); return } })
+        srv.stage7.world_border.warning_time = 300i32
+        persistence_load_world_data(mut srv)
+        assert(srv.stage7.world_border.size == 450.0)
+        assert(srv.stage7.world_border.warning_time == 300i32)
+        assert(srv.stage7.world_border.lerp_duration_ticks == 0u64)
+        assert(srv.stage7.world_borders.is_empty())
+
+        // Legacy flat layout isolates Nether border under dimension_borders without colliding with root.
+        let nwb = xb_rules.WorldBorder.with_center_and_size(0.0, 0.0, 180.0)
+        nwb.warning_time = 210i32
+        srv.stage7.world_borders.insert(1u8, move nwb)
+        assert(persistence_save_world_data(mut srv).is_ok())
+
+        let srv2 = ServerState.minimal(cfg)
+        srv2.anvil = .Some(xb_anvil.AnvilWorldStore.open(dir.clone()) catch { _ => { assert(false); return } })
+        srv2.stage7.world_border.warning_time = 300i32
+        persistence_load_world_data(mut srv2)
+        assert(srv2.stage7.world_border.size == 450.0)
+        assert(srv2.stage7.world_border.warning_time == 300i32)
+        if srv2.stage7.world_borders.get_view(1u8) is .Some(loaded_nwb) {
+            assert(loaded_nwb.size == 180.0)
+            assert(loaded_nwb.warning_time == 210i32)
+        } else {
+            assert(false)
+        }
+
+        // Transitioning to non-flat layout falls back to legacy dimension_borders when dedicated file is missing.
+        let mig_dir = "/tmp/xb_test_dim_borders_mig"
+        let mig_cfg = ServerConfig.default()
+        mig_cfg.world_dir = .Some(mig_dir.clone())
+        xb_anvil.ensure_dir_all(std.path.join(mig_dir, "region")) catch { _ => { assert(false); return } }
+        xb_anvil.ensure_dir_all(std.path.join(mig_dir, "dimensions")) catch { _ => { assert(false); return } }
+        let legacy_nether = xb_nbt.NbtCompound.new()
+        legacy_nether.put_double("size", 275.0)
+        legacy_nether.put_long("lerp_time", -5i64)
+        let db = xb_nbt.NbtCompound.new()
+        db.put_compound("minecraft:the_nether", move legacy_nether)
+        let mig_root = xb_nbt.NbtCompound.new()
+        mig_root.put_compound("dimension_borders", move db)
+        xb_anvil.write_saved_data_file(
+            std.path.join(std.path.join(mig_dir, "data/minecraft"), "world_border.dat"),
+            move mig_root,
+            PB_DATA_VERSION,
+        ) catch { _ => { assert(false); return } }
+
+        let srv3 = ServerState.minimal(mig_cfg)
+        srv3.anvil = .Some(xb_anvil.AnvilWorldStore.open(mig_dir) catch { _ => { assert(false); return } })
+        persistence_load_world_data(mut srv3)
+        if srv3.stage7.world_borders.get_view(1u8) is .Some(mig_nwb) {
+            assert(mig_nwb.size == 275.0)
+            assert(mig_nwb.target_size == 275.0)
+            assert(mig_nwb.lerp_duration_ticks == 0u64)
+            assert(mig_nwb.warning_time == 300i32)
+        } else {
+            assert(false)
+        }
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}

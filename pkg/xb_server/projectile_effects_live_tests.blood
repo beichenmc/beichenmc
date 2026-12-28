@@ -1,0 +1,308 @@
+/// Deterministic unit tests for live projectile parity helpers: ray-box entry clipping,
+/// splash potion box scaling and knockback, shulker bullet break particles, arrow/TNT-cart
+/// entity-leg ordering, and arrow DamageEvent source semantics.
+namespace xb_server
+
+priv fn pe_test_near(a: f64, b: f64) -> bool {
+    (a - b).abs() < 1.0e-6
+}
+
+priv fn pe_test_read_varint(mut r: xb_proto.PacketReader) -> i32 {
+    try { r.read_varint()? } catch {
+        xb_proto.ProtoError.UnexpectedEof | xb_proto.ProtoError.VarIntTooLong
+            | xb_proto.ProtoError.StringTooLong | xb_proto.ProtoError.InvalidUtf8
+            | xb_proto.ProtoError.InvalidPacketId(_) | xb_proto.ProtoError.PacketTooLarge
+            | xb_proto.ProtoError.DecompressError | xb_proto.ProtoError.InvalidForwarding
+            | xb_proto.ProtoError.Nbt(_) | xb_proto.ProtoError.InvalidData(_) => -1,
+    }
+}
+
+priv fn pe_test_decode_damage_event(mut r: xb_proto.PacketReader) -> Option<xb_proto.DamageEvent> {
+    try { .Some(xb_proto.DamageEvent.decode(mut r)?) } catch {
+        xb_proto.ProtoError.UnexpectedEof | xb_proto.ProtoError.VarIntTooLong
+            | xb_proto.ProtoError.StringTooLong | xb_proto.ProtoError.InvalidUtf8
+            | xb_proto.ProtoError.InvalidPacketId(_) | xb_proto.ProtoError.PacketTooLarge
+            | xb_proto.ProtoError.DecompressError | xb_proto.ProtoError.InvalidForwarding
+            | xb_proto.ProtoError.Nbt(_) | xb_proto.ProtoError.InvalidData(_) => .None,
+    }
+}
+
+test "pe_segment_box_entry_t skips origin inside box and clips entry face" {
+    let b = xb_math.Aabb.new(-0.3, 0.0, -0.3, 0.3, 1.8, 0.3)
+    // Starting strictly inside the target box returns None (matches Aabb::clip).
+    assert pe_segment_box_entry_t(0.0, 0.25, 0.0, 3.0, 0.0, 0.0, b).is_none()
+    // Approaching from outside hits the west face at s = 0.7 / 2.0 = 0.35.
+    let hit = pe_segment_box_entry_t(-1.0, 0.5, 0.0, 2.0, 0.0, 0.0, b)
+    assert hit is .Some(s) && pe_test_near(s, 0.35)
+    // Segment stopping short of the box misses.
+    assert pe_segment_box_entry_t(-2.0, 0.5, 0.0, 1.0, 0.0, 0.0, b).is_none()
+}
+
+test "pe_splash_impact_box and pe_instant_potion_amount match box scaling rules" {
+    let pbox = pe_splash_impact_box(1.5, 201.0, 0.5)
+    let vbox = xb_math.Aabb.new(0.2, 201.0, 0.2, 0.8, 202.8, 0.8)
+    let dist_sq = pe_aabb_dist_sq(pbox, vbox)
+    assert pe_test_near(dist_sq, 0.575 * 0.575)
+    let scale = 1.0 - dist_sq.sqrt() / 4.0
+    assert pe_instant_potion_amount(scale, 1, false) == 10.0f32
+    assert pe_instant_potion_amount(1.0, 0, true) == 4.0f32
+    assert pe_instant_potion_amount(1.0, 1, true) == 8.0f32
+    assert pe_instant_potion_amount(1.0, 0, false) == 6.0f32
+    assert pe_instant_potion_amount(1.0, 1, false) == 12.0f32
+}
+
+priv fn pe_test_mark_chunk_sent(mut srv: ServerState, conn_raw: u64, cx: i32, cz: i32) {
+    if srv.streamer.get_player_view(conn_raw).is_none() {
+        let center = match srv.sessions.get_view(conn_raw) {
+            .Some(s) => xb_math.ChunkPos.new(xb_math.floor_f64(s.x) >> 4, xb_math.floor_f64(s.z) >> 4),
+            .None => xb_math.ChunkPos.new(cx, cz),
+        }
+        let vd = srv.config.view_distance
+        let entered: Vec<xb_math.ChunkPos> = []
+        srv.streamer.add_player(conn_raw, center, vd, mut entered)
+    }
+    let key = xb_math.ChunkPos.new(cx, cz).pack_long()
+    srv.streamer.restore_loaded_keys(conn_raw, [key])
+}
+
+test "pe_destroy_shulker_bullet removes bullet and emits crit particles and hurt sound" {
+    let cfg = ServerConfig.default()
+    let srv = ServerState.minimal(move cfg)
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_plugins.HotLoader.Noop, xb_net.NetTransport.Loopback(hub_lay) } {
+        let atk = xb_net.client_connect(hub, "127.0.0.1:45001")
+        ir_test_attach_player(mut srv, atk, "BulletTester", 10, 0.5, 64.0, 0.5, .Survival)
+        pe_test_mark_chunk_sent(mut srv, atk.raw, 0, 0)
+        let idx = ir_test_push_extra(mut srv, ir_test_extra(50, S8_EXTRA_SHULKER_BULLET, 0u8, 2.0, 65.0, 0.5, 0))
+        tr_reconcile_all_now(mut srv)
+        pe_destroy_shulker_bullet(mut srv, idx)
+        assert !srv.stage8.extras[idx].alive
+        let saw_crit = false
+        let saw_remove = false
+        loop {
+            let .Some(frame) = xb_net.client_recv_frame(hub, atk) else { break }
+            let r = xb_proto.PacketReader.new(frame.view_of())
+            let pkt_id = pe_test_read_varint(mut r)
+            if pkt_id == PLAY_CB_LEVEL_PARTICLES {
+                if pe_test_read_varint(mut r) == PE_PARTICLE_CRIT {
+                    saw_crit = true
+                }
+            } else if pkt_id == xb_proto.PLAY_CB_REMOVE_ENTITIES {
+                saw_remove = true
+            }
+        }
+        assert saw_crit
+        assert saw_remove
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "pe_arrow_entity_leg skips origin-inside player and sends DamageEvent without source_position" {
+    let cfg = ServerConfig.default()
+    let srv = ServerState.minimal(move cfg)
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_plugins.HotLoader.Noop, xb_net.NetTransport.Loopback(hub_lay) } {
+        let obs = xb_net.client_connect(hub, "127.0.0.1:45002")
+        ir_test_attach_player(mut srv, obs, "Observer", 11, -6.5, 64.0, 0.5, .Survival)
+        pe_test_mark_chunk_sent(mut srv, obs.raw, 0, 0)
+        match summon_mob_raw(mut srv, "minecraft:zombie", 0.5, 64.0, 0.5) {
+            .Ok(zpair) => {
+                let z_eid = zpair.1.cast_signed()
+                tr_reconcile_all_now(mut srv)
+                // Arrow starting inside observer's hitbox leaves without hitting observer.
+                let (h1, c1, p1) = pe_arrow_entity_leg(
+                    mut srv, 900, S8_EXTRA_ARROW, 0u8,
+                    -6.5, 64.25, 0.5,
+                    3.0, 0.0, 0.0,
+                    3.0, 0.0, 0.0,
+                    6.0f32, 0i32, false, 0u8, 0u8,
+                )
+                assert !h1 && !c1 && p1 == 0u8
+                // Subsequent segment strikes the zombie; DamageEvent carries no raw source_position.
+                let (h2, c2, _) = pe_arrow_entity_leg(
+                    mut srv, 900, S8_EXTRA_ARROW, 0u8,
+                    -0.5, 64.25, 0.5,
+                    3.0, 0.0, 0.0,
+                    3.0, 0.0, 0.0,
+                    6.0f32, 0i32, false, 0u8, 0u8,
+                )
+                assert h2 && c2
+                let saw_dmg = false
+                let src_pos_present = true
+                loop {
+                    let .Some(frame) = xb_net.client_recv_frame(hub, obs) else { break }
+                    let r = xb_proto.PacketReader.new(frame.view_of())
+                    if pe_test_read_varint(mut r) == xb_proto.PLAY_CB_DAMAGE_EVENT {
+                        if pe_test_decode_damage_event(mut r) is .Some(ev) && ev.entity_id == z_eid {
+                            saw_dmg = true
+                            src_pos_present = ev.source_position.is_some()
+                        }
+                    }
+                }
+                assert saw_dmg
+                assert !src_pos_present
+            },
+            .Err(_) => assert false,
+        }
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+struct PeFwDamageRec {
+    event_kind: u32,
+    direct_kind: str,
+    direct_eid: i32,
+    cause: str,
+}
+
+layer HotLoader.PeFireworkVeto(log: std.sync.Shared<std.sync.Mutex<Vec<PeFwDamageRec>>>): xb_plugins.HotLoader {
+    fn open(_path: str) -> u64 { 1u64 }
+    fn abi_version(_lib: u64) -> u32 { xb_api.HOT_ABI_VERSION }
+    fn resolve_on_event(_lib: u64) -> u64 { 1u64 }
+    fn invoke_on_event(_fn_ptr: u64, ctx_handle: u64) -> i32 {
+        std.hot.with_box_mut<xb_api.HotPluginContext, i32>(ctx_handle) { mut ctx =>
+            if ctx.event_kind == xb_api.HOT_EVENT_LOAD {
+                ctx.observations.observe_damage = true
+                return xb_api.HOT_RET_ALLOW
+            }
+            if ctx.event_kind == xb_api.HOT_EVENT_PLAYER_DAMAGE {
+                let dk = xb_api.own_str(ctx.entity_kind)
+                let deid = ctx.entity_id
+                let cause = xb_api.own_str(ctx.text_arg)
+                std.sync.Shared.with_mutex(log) { mut rows =>
+                    rows.push(PeFwDamageRec {
+                        event_kind: xb_api.HOT_EVENT_PLAYER_DAMAGE,
+                        direct_kind: dk,
+                        direct_eid: deid,
+                        cause,
+                    })
+                }
+                if ctx.entity_kind == "firework_rocket" {
+                    ctx.cancel_event = true
+                }
+                return xb_api.HOT_RET_ALLOW
+            }
+            if ctx.event_kind == xb_api.HOT_EVENT_PLAYER_DAMAGE_ALLOWED {
+                let dk = xb_api.own_str(ctx.entity_kind)
+                let deid = ctx.entity_id
+                let cause = xb_api.own_str(ctx.text_arg)
+                std.sync.Shared.with_mutex(log) { mut rows =>
+                    rows.push(PeFwDamageRec {
+                        event_kind: xb_api.HOT_EVENT_PLAYER_DAMAGE_ALLOWED,
+                        direct_kind: dk,
+                        direct_eid: deid,
+                        cause,
+                    })
+                }
+            }
+            xb_api.HOT_RET_ALLOW
+        }
+    }
+    fn invoke_unguarded(_fn_ptr: u64, _ctx_handle: u64) -> i32 { xb_api.HOT_RET_ALLOW }
+    fn close(_lib: u64) -> i32 { 0i32 }
+    fn last_error() -> str { "" }
+}
+
+test "s8_firework_explode cancels via HOT_EVENT_PLAYER_DAMAGE with firework_rocket source" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    let log = std.sync.Shared.new_mutex(Vec.new<PeFwDamageRec>())
+    let log_lay = log.share()
+    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs, HotLoader.PeFireworkVeto(log_lay), xb_net.NetTransport.Loopback(hub_lay) } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        srv.stage7.gamerules.do_mob_spawning = false
+        let (ld, _) = handle_rcon_command(mut srv, "xload pe_fw sim://pe_fw.so")
+        assert ld.contains("Loaded")
+
+        let alice = join_offline_player(mut srv, hub, "Alice")
+        let bob = join_offline_player(mut srv, hub, "Bob")
+        let _ = handle_rcon_command(mut srv, "xgamemode Bob survival")
+        let alice_eid = match srv.sessions.get_view(alice.raw) {
+            .Some(s) => s.entity_id,
+            .None => -1i32,
+        }
+        if srv.sessions.remove(bob.raw) is .Some(bs) {
+            bs.x = 0.5
+            bs.y = -60.0
+            bs.z = 0.5
+            bs.vitals.health = 20.0f32
+            srv.sessions.insert(bob.raw, move bs)
+        }
+        // Drain join traffic before firing the firework.
+        loop {
+            if xb_net.client_recv_frame(hub, bob).is_none() { break }
+        }
+
+        let fw_eid = srv.next_entity_id
+        srv.next_entity_id += 1
+        let fmeta = s8_extra_meta_default(S8_EXTRA_FIREWORK)
+        fmeta.owner_eid = alice_eid
+        s8_extra_meta_put(mut srv, fw_eid, fmeta)
+
+        let fw_nbt = xb_nbt.NbtCompound.new()
+        let item_nbt = xb_nbt.NbtCompound.new()
+        let comp_nbt = xb_nbt.NbtCompound.new()
+        let fw_comp = xb_nbt.NbtCompound.new()
+        let exps = xb_nbt.NbtList.new()
+        exps.push(.Compound(xb_nbt.NbtCompound.new()))
+        fw_comp.put_list("explosions", move exps)
+        comp_nbt.put_compound("minecraft:fireworks", move fw_comp)
+        item_nbt.put_compound("components", move comp_nbt)
+        fw_nbt.put_compound("item", move item_nbt)
+        srv.stage7.extra_summon_nbt.insert(fw_eid.cast_unsigned(), move fw_nbt)
+
+        let fw_ent = S8ExtraEntity {
+            entity_id: fw_eid,
+            kind: S8_EXTRA_FIREWORK,
+            dim: 0u8,
+            x: 0.5, y: -60.0, z: 0.5,
+            vx: 0.0, vy: 0.0, vz: 0.0,
+            yaw: 0.0f32, pitch: 0.0f32,
+            on_ground: false,
+            age: 1u32, fuse: 0, size: 0,
+            no_ai: false, in_ground: false, alive: true,
+        }
+
+        s8_firework_explode(mut srv, fw_ent)
+        flush_pending_plugin_events(mut srv)
+
+        // Vetoed firework leaves HP untouched and emits no damage packet or ALLOWED receipt.
+        assert srv.sessions.get_view(bob.raw) is .Some(b1) && b1.vitals.health == 20.0f32
+        let saw_dmg_pkt = false
+        loop {
+            let .Some(frame) = xb_net.client_recv_frame(hub, bob) else { break }
+            let r = xb_proto.PacketReader.new(frame.view_of())
+            if pe_test_read_varint(mut r) == xb_proto.PLAY_CB_DAMAGE_EVENT {
+                saw_dmg_pkt = true
+            }
+        }
+        assert !saw_dmg_pkt
+
+        let saw_preflight = false
+        let saw_allowed = false
+        std.sync.Shared.with_mutex(log) { rows =>
+            for i in 0..rows.len() {
+                if rows[i].event_kind == xb_api.HOT_EVENT_PLAYER_DAMAGE
+                    && rows[i].direct_kind == "firework_rocket"
+                    && rows[i].direct_eid == fw_eid
+                    && rows[i].cause == "explosion"
+                {
+                    saw_preflight = true
+                }
+                if rows[i].event_kind == xb_api.HOT_EVENT_PLAYER_DAMAGE_ALLOWED {
+                    saw_allowed = true
+                }
+            }
+        }
+        assert saw_preflight
+        assert !saw_allowed
+    }
+    std.sync.Shared.release_mutex(move log_lay)
+    std.sync.Shared.release_mutex(move log)
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}

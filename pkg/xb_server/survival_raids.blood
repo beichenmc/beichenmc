@@ -439,8 +439,48 @@ priv fn s10_count_end_crystals(srv: ServerState) -> u64 {
     count
 }
 
+/// First live EnderDragon hosted in the End dimension, or `-1` when none.
+priv fn s10_end_find_dragon(srv: ServerState) -> i32 {
+    let k = xb_mobs.MobKind.EnderDragon.to_id()
+    let len = srv.stage8.mobs.hot.len()
+    let v = srv.stage8.mobs.hot.view_of()
+    for i in 0..len {
+        if !v.alive[i] || v.kind_id[i] != k {
+            continue
+        }
+        let eid = v.entity_id[i].cast_signed()
+        if (srv.stage8.entity_dims.lookup(eid) ?? 0u8) == 2u8 {
+            return eid
+        }
+    }
+    -1i32
+}
+
+/// Keeps the fight dragon's per-entity state aligned with the Rust fight:
+/// fight association, live crystal count and the podium height above origin.
+priv fn s10_sync_end_dragon_state(mut srv: ServerState, eid: i32) {
+    if eid <= 0i32 {
+        return
+    }
+    let ueid = eid.cast_unsigned()
+    if !srv.stage8.mobs.contains(ueid) {
+        return
+    }
+    srv.stage8.entity_dims.insert(eid, 2u8)
+    let origin_y = s10_end_origin_y(mut srv)
+    let crystals = s10_count_end_crystals(srv).to_i32()
+    let st = match srv.stage8.mobs.dragon_state.remove(ueid) {
+        .Some(s) => s,
+        .None => xb_mobs.DragonState.new(),
+    }
+    st.fight = true
+    st.crystal_count = crystals
+    st.podium_y = origin_y + 4i32
+    srv.stage8.mobs.dragon_state.insert(ueid, move st)
+}
+
 /// The four crystals that summoned the dragon explode when it arrives.
-priv fn s10_consume_end_crystals(mut srv: ServerState) needs { xb_net.NetTransport } {
+priv fn s10_consume_end_crystals(mut srv: ServerState) needs { xb_net.NetTransport, xb_plugins.HotLoader } {
     let n = srv.stage8.extras.len()
     for i in 0..n {
         let e = srv.stage8.extras[i]
@@ -457,23 +497,45 @@ priv fn s10_consume_end_crystals(mut srv: ServerState) needs { xb_net.NetTranspo
             blast.source = e.entity_id
             blast.causes_fire = true
             blast.drop_all = crystal_drop_all
+            blast.direct_kind = "end_crystal"
             let _ = explode(mut srv, blast)
         }
     }
 }
 
-priv fn s10_spawn_end_dragon(mut srv: ServerState) needs { xb_net.NetTransport } {
+priv fn s10_spawn_end_dragon(mut srv: ServerState) -> i32 needs { std.sys.Fs, xb_net.NetTransport } {
+    // Ensure the origin column is resident so the dragon's ring/egg heightmap
+    // queries resolve and it does not stall above the podium.
+    dim_ensure_chunk(mut srv, 2u8, xb_math.ChunkPos.new(0i32, 0i32))
+    let adopted = s10_end_find_dragon(srv)
+    if adopted > 0i32 {
+        srv.stage10.end_dragon_eid = adopted
+        srv.stage10.end_dragon_killed = false
+        s10_sync_end_dragon_state(mut srv, adopted)
+        return adopted
+    }
+    let spawn_y = 128.0f64
     s8_sync_next_id_in(mut srv)
-    let eid = srv.stage8.mobs.spawn_mob_persistent(.EnderDragon, 0.5, 66.0, 0.5)
-    s8_sync_next_id_out(mut srv)
+    let eid = srv.stage8.mobs.spawn_mob_persistent(.EnderDragon, 0.0, spawn_y, 0.0)
+    let _ = srv.stage7.entity_no_ai.remove(eid.cast_signed())
     srv.stage8.entity_dims.insert(eid.cast_signed(), 2u8)
-    srv.stage8.last_sent_pos.insert(eid, (0.5, 66.0, 0.5))
-    s8_broadcast_mob_add(mut srv, eid, .EnderDragon, 0.5, 66.0, 0.5, 0.0f32, 0.0f32)
+    s8_sync_next_id_out(mut srv)
+    srv.stage8.last_sent_pos.insert(eid, (0.0, spawn_y, 0.0))
     srv.stage10.end_dragon_eid = eid.cast_signed()
     srv.stage10.end_dragon_killed = false
+    s10_sync_end_dragon_state(mut srv, eid.cast_signed())
+    s8_broadcast_mob_add(mut srv, eid, .EnderDragon, 0.0, spawn_y, 0.0, 0.0f32, 0.0f32)
+    eid.cast_signed()
 }
 
-priv fn s10_tick_end_fight(mut srv: ServerState) needs { std.sys.Fs, xb_net.NetTransport } {
+priv fn s10_tick_end_fight(mut srv: ServerState) needs { std.sys.Fs, xb_net.NetTransport, xb_plugins.HotLoader } {
+    if srv.stage10.end_dragon_eid > 0 {
+        let live_eid = srv.stage10.end_dragon_eid
+        if srv.stage8.mobs.contains(live_eid.cast_unsigned()) {
+            dim_ensure_chunk(mut srv, 2u8, xb_math.ChunkPos.new(0i32, 0i32))
+            s10_sync_end_dragon_state(mut srv, live_eid)
+        }
+    }
     if srv.play_conns.is_empty() || srv.stage10.player_dims.is_empty() {
         return
     }
@@ -488,8 +550,16 @@ priv fn s10_tick_end_fight(mut srv: ServerState) needs { std.sys.Fs, xb_net.NetT
     if !any_end {
         return
     }
+    dim_ensure_chunk(mut srv, 2u8, xb_math.ChunkPos.new(0i32, 0i32))
     if srv.stage10.end_dragon_eid > 0 {
         if !srv.stage8.mobs.contains(srv.stage10.end_dragon_eid.cast_unsigned()) {
+            let adopted = s10_end_find_dragon(srv)
+            if adopted > 0i32 {
+                srv.stage10.end_dragon_eid = adopted
+                srv.stage10.end_dragon_killed = false
+                s10_sync_end_dragon_state(mut srv, adopted)
+                return
+            }
             srv.stage10.end_dragon_eid = -1
             srv.stage10.end_dragon_killed = true
             srv.stage10.end_respawning = false
@@ -508,7 +578,19 @@ priv fn s10_tick_end_fight(mut srv: ServerState) needs { std.sys.Fs, xb_net.NetT
                 }
                 srv.stage10.end_egg_spawned = true
             }
+        } else {
+            let live_eid = srv.stage10.end_dragon_eid
+            s10_sync_end_dragon_state(mut srv, live_eid)
         }
+        return
+    }
+    let existing = s10_end_find_dragon(srv)
+    if existing > 0i32 {
+        srv.stage10.end_dragon_eid = existing
+        srv.stage10.end_dragon_killed = false
+        srv.stage10.end_respawning = false
+        srv.stage10.end_respawn_timer = 0u32
+        s10_sync_end_dragon_state(mut srv, existing)
         return
     }
     if srv.stage10.end_respawning {
@@ -523,8 +605,7 @@ priv fn s10_tick_end_fight(mut srv: ServerState) needs { std.sys.Fs, xb_net.NetT
             srv.stage10.end_respawn_timer = 0u32
             srv.stage10.end_dragon_killed = false
             s10_consume_end_crystals(mut srv)
-            s10_spawn_end_dragon(mut srv)
-            let dr_eid = srv.stage10.end_dragon_eid
+            let dr_eid = s10_spawn_end_dragon(mut srv)
             let dr_conns = snapshot_play_conns(srv)
             for di in 0..dr_conns.len() {
                 let dc = dr_conns[di]
@@ -545,7 +626,7 @@ priv fn s10_tick_end_fight(mut srv: ServerState) needs { std.sys.Fs, xb_net.NetT
         return
     }
     if srv.stage10.end_dragon_eid < 0 {
-        s10_spawn_end_dragon(mut srv)
+        let _ = s10_spawn_end_dragon(mut srv)
     }
 }
 

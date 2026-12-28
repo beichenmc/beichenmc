@@ -1,0 +1,741 @@
+/// Deterministic distribution, placement, waterlog, chunk-edge, and RNG-draw
+/// tests for MC 26.4.1 Vanilla speleothem / dripstone worldgen.
+namespace xb_worldgen
+
+priv fn ds_test_assert_msg(cond: bool, msg: str) {
+    if !cond {
+        let _ = dbg(msg.clone())
+        assert(false)
+    }
+}
+
+priv fn ds_test_stripped_resolver() -> BlockStateResolver {
+    let fb = WorldgenBlocks.default_fallback()
+    fb.air = 0u32
+    fb.stone = 1u32
+    fb.bedrock = 7u32
+    fb.dirt = 10u32
+    fb.water = 89u32
+    fb.lava = 105u32
+    fb.deepslate = 200u32
+    fb.packed_ice = 270u32
+    let res = BlockStateResolver.from_fallback(move fb)
+    res.cave_air = 894u32
+    res.void_air = 895u32
+    res.granite = 2u32
+    res.diorite = 4u32
+    res.andesite = 6u32
+    res.tuff = 250u32
+    res.calcite = 260u32
+    res.sulfur_block = 280u32
+    res.bee_nest = 281u32
+    res.cocoa = 282u32
+    res.seagrass = 290u32
+    res.kelp = 291u32
+    res.dripstone_block = 466u32
+    res.pointed_dripstone = 512u32
+    res
+}
+
+priv fn ds_test_make_region(biome_id: u32) -> Region3x3 {
+    Region3x3.empty(0, 0, .Overworld, biome_id, move ds_test_stripped_resolver())
+}
+
+priv fn ds_test_fill_box(
+    mut r: Region3x3,
+    x0: i32,
+    x1: i32,
+    y0: i32,
+    y1: i32,
+    z0: i32,
+    z1: i32,
+    state: u32,
+) {
+    loop (x: i32 = x0) {
+        if x > x1 { break }
+        loop (y: i32 = y0) {
+            if y > y1 { break }
+            loop (z: i32 = z0) {
+                if z > z1 { break }
+                let _ = r.set_block(x, y, z, state)
+                continue(z + 1)
+            }
+            continue(y + 1)
+        }
+        continue(x + 1)
+    }
+}
+
+priv fn ds_test_regions_equal(
+    a: Region3x3,
+    b: Region3x3,
+    x0: i32,
+    x1: i32,
+    y0: i32,
+    y1: i32,
+    z0: i32,
+    z1: i32,
+) -> bool {
+    loop (x: i32 = x0) {
+        if x > x1 { break }
+        loop (y: i32 = y0) {
+            if y > y1 { break }
+            loop (z: i32 = z0) {
+                if z > z1 { break }
+                if a.get_block(x, y, z) != b.get_block(x, y, z) {
+                    return false
+                }
+                continue(z + 1)
+            }
+            continue(y + 1)
+        }
+        continue(x + 1)
+    }
+    true
+}
+
+priv fn ds_test_dripstone_replaceable_tags(r: Region3x3) -> (BlockTagTable, Vec<BlockSetDef>, Vec<u32>) {
+    let tags = BlockTagTable.empty()
+    let ids: Vec<u32> = [
+        r.resolver.blocks.stone,
+        r.resolver.granite,
+        r.resolver.diorite,
+        r.resolver.andesite,
+        r.resolver.tuff,
+        r.resolver.blocks.deepslate - 1u32,
+        r.resolver.blocks.deepslate,
+        r.resolver.blocks.deepslate + 1u32,
+    ]
+    let tag_idx = tags.add_tag("minecraft:dripstone_replaceable_blocks", mut ids)
+    let block_sets: Vec<BlockSetDef> = [
+        BlockSetDef {
+            kind: .Tag,
+            tag_idx,
+            tag_name: "minecraft:dripstone_replaceable_blocks",
+            blocks_start: 0u32,
+            blocks_count: 0u32,
+        },
+    ]
+    let block_set_states: Vec<u32> = []
+    (tags, block_sets, block_set_states)
+}
+
+priv fn ds_test_empty_block_set() -> (BlockTagTable, Vec<BlockSetDef>, Vec<u32>) {
+    let tags = BlockTagTable.empty()
+    let block_sets: Vec<BlockSetDef> = [
+        BlockSetDef {
+            kind: .Empty,
+            tag_idx: 0u32,
+            tag_name: "",
+            blocks_start: 0u32,
+            blocks_count: 0u32,
+        },
+    ]
+    let block_set_states: Vec<u32> = []
+    (tags, block_sets, block_set_states)
+}
+
+priv fn ds_test_dripstone_cluster_config(mut arena: IntProviderArena, r: Region3x3) -> (SpeleothemConfigDef, SpeleothemClusterExtraDef) {
+    let height_ip = arena.push_uniform(3, 6)
+    let radius_ip = arena.push_uniform(2, 8)
+    let layer_ip = arena.push_uniform(2, 4)
+    let cfg = SpeleothemConfigDef {
+        base_block: r.resolver.dripstone_block,
+        pointed_block: r.resolver.pointed_dripstone,
+        radius_ip,
+        height_ip,
+        floor_to_ceiling_search_range: 12,
+        has_extra: true,
+        extra_idx: 0u32,
+    }
+    let extra = SpeleothemClusterExtraDef {
+        replaceable_set_idx: 0u32,
+        max_stalagmite_stalactite_height_diff: 1,
+        height_deviation: 3,
+        speleothem_block_layer_thickness_ip: layer_ip,
+        density: FloatProvider.Uniform(0.3f32, 0.7f32),
+        wetness: FloatProvider.ClampedNormal(0.1f32, 0.3f32, 0.1f32, 0.9f32),
+        chance_of_speleothem_at_max_distance_from_center: 0.1f32,
+        max_distance_from_edge_affecting_chance_of_speleothem: 3,
+        max_distance_from_center_affecting_height_bias: 8,
+        allow_water_placement: true,
+        placement_mode: .FloorAndCeiling,
+        base_block_transformer: .None,
+    }
+    (cfg, extra)
+}
+
+priv fn ds_test_large_dripstone_config(mut arena: IntProviderArena, r: Region3x3) -> (SpeleothemConfigDef, LargeSpeleothemExtraDef) {
+    let src_rad = arena.push_uniform(3, 19)
+    let rad_ip = arena.push_node(.Clamped(src_rad, 3, 16))
+    let height_ip = arena.push_const(1)
+    let cfg = SpeleothemConfigDef {
+        base_block: r.resolver.dripstone_block,
+        pointed_block: r.resolver.pointed_dripstone,
+        radius_ip: rad_ip,
+        height_ip,
+        floor_to_ceiling_search_range: 30,
+        has_extra: true,
+        extra_idx: 0u32,
+    }
+    let extra = LargeSpeleothemExtraDef {
+        replaceable_set_idx: 0u32,
+        height_scale: FloatProvider.Uniform(0.4f32, 2.0f32),
+        max_column_radius_to_cave_height_ratio: 0.33f32,
+        stalactite_bluntness: FloatProvider.Uniform(0.3f32, 0.9f32),
+        stalagmite_bluntness: FloatProvider.Uniform(0.4f32, 1.0f32),
+        wind_speed: FloatProvider.Uniform(0.0f32, 0.3f32),
+        min_radius_for_wind: 4,
+        min_bluntness_for_wind: 0.6f32,
+    }
+    (cfg, extra)
+}
+
+priv fn ds_test_rng(seed: i64) -> xb_rng.WorldgenRandom {
+    xb_rng.WorldgenRandom.new(xb_rng.RandomSource.xoroshiro(seed))
+}
+
+priv fn ds_test_is_pointed_dripstone_state(r: Region3x3, st: u32) -> bool {
+    let pd = r.resolver.pointed_dripstone
+    st >= pd - 5u32 && st <= pd + 14u32
+}
+
+priv fn ds_test_count_in_box(
+    r: Region3x3,
+    x0: i32,
+    x1: i32,
+    y0: i32,
+    y1: i32,
+    z0: i32,
+    z1: i32,
+    want_state: u32,
+    match_pointed: bool,
+) -> u64 {
+    let count: u64 = 0u64
+    loop (x: i32 = x0) {
+        if x > x1 { break }
+        loop (y: i32 = y0) {
+            if y > y1 { break }
+            loop (z: i32 = z0) {
+                if z > z1 { break }
+                let st = r.get_block(x, y, z)
+                if match_pointed {
+                    if ds_test_is_pointed_dripstone_state(r, st) {
+                        count += 1u64
+                    }
+                } else if st == want_state {
+                    count += 1u64
+                }
+                continue(z + 1)
+            }
+            continue(y + 1)
+        }
+        continue(x + 1)
+    }
+    count
+}
+
+test "speleothem column variants and height math" {
+    let line = ds_column_create(.None, .None)
+    assert(ds_column_floor(line) is .None)
+    assert(ds_column_ceiling(line) is .None)
+    assert(ds_column_height(line) is .None)
+
+    let ray_up = ds_column_create(.Some(5), .None)
+    assert(ds_column_floor(ray_up) == .Some(5))
+    assert(ds_column_ceiling(ray_up) is .None)
+    assert(ds_column_height(ray_up) is .None)
+
+    let ray_dn = ds_column_create(.None, .Some(12))
+    assert(ds_column_floor(ray_dn) is .None)
+    assert(ds_column_ceiling(ray_dn) == .Some(12))
+    assert(ds_column_height(ray_dn) is .None)
+
+    let rng_col = ds_column_create(.Some(4), .Some(14))
+    assert(ds_column_floor(rng_col) == .Some(4))
+    assert(ds_column_ceiling(rng_col) == .Some(14))
+    assert(ds_column_height(rng_col) == .Some(9))
+
+    assert(ds_get_speleothem_height(0.0, 0.0, 1.0, 0.5) == 0.0)
+    let h_center = ds_get_speleothem_height(0.0, 6.0, 1.2, 0.5)
+    let h_blunt = ds_get_speleothem_height(0.5, 6.0, 1.2, 0.5)
+    let h_mid = ds_get_speleothem_height(2.0, 6.0, 1.2, 0.5)
+    let h_edge = ds_get_speleothem_height(6.0, 6.0, 1.2, 0.5)
+    assert(h_center > 0.0)
+    assert(std.f64.to_bits(h_center) == std.f64.to_bits(h_blunt))
+    assert(h_center > h_mid)
+    assert(h_mid > h_edge)
+}
+
+test "ds_pointed_state stripped layout waterlog and icicle attached" {
+    let r = ds_test_make_region(BIOME_DRIPSTONE_CAVES)
+    assert(ds_is_mc264_stripped_layout(r))
+    let pd = r.resolver.pointed_dripstone
+    let ic = pd - 20u32
+    let sf = pd + 20u32
+
+    assert(ds_pointed_state(r, pd, true, 0u32, true, false) == 507u32)
+    assert(ds_pointed_state(r, pd, true, 1u32, false, false) == 512u32)
+    assert(ds_pointed_state(r, pd, false, 2u32, false, false) == 518u32)
+    assert(ds_pointed_state(r, pd, false, 3u32, true, false) == 521u32)
+    assert(ds_pointed_state(r, pd, false, 4u32, false, false) == 526u32)
+
+    assert(ds_pointed_state(r, ic, false, 4u32, false, true) == 486u32)
+    assert(ds_pointed_state(r, ic, false, 4u32, false, false) == 506u32)
+    assert(ds_pointed_state(r, sf, true, 1u32, false, false) == 532u32)
+
+    assert(ds_is_water_block(r, 89u32))
+    assert(ds_is_water_block(r, 104u32))
+    assert(!ds_is_water_block(r, 105u32))
+    assert(ds_is_water_fluid(r, 507u32))
+    assert(!ds_is_water_fluid(r, 508u32))
+    assert(ds_is_water_fluid(r, 467u32))
+    assert(!ds_is_water_fluid(r, 468u32))
+    assert(ds_is_water_fluid(r, r.resolver.seagrass))
+    assert(ds_is_water_fluid(r, r.resolver.kelp))
+    assert(ds_is_same_block(r, 199u32, r.resolver.blocks.deepslate))
+    assert(ds_is_same_block(r, 201u32, r.resolver.blocks.deepslate))
+}
+
+test "ds_sample_float_provider matches marsaglia polar and unguarded uniform" {
+    let r_c = ds_test_rng(77)
+    let c_val = ds_sample_float_provider(.Constant(0.42f32), mut r_c)
+    assert(std.f64.to_bits(c_val.to_f64()) == std.f64.to_bits(0.42f32.to_f64()))
+    assert(r_c.count == 0)
+
+    // Unguarded Uniform executes next_float even when hi < lo (matching Rust providers.rs).
+    let r_u1 = ds_test_rng(88)
+    let r_u2 = ds_test_rng(88)
+    let u_val = ds_sample_float_provider(.Uniform(2.0f32, 1.0f32), mut r_u1)
+    let u_ref = r_u2.next_float() * (1.0f32 - 2.0f32) + 2.0f32
+    assert(r_u1.count == 1)
+    assert(std.f64.to_bits(u_val.to_f64()) == std.f64.to_bits(u_ref.to_f64()))
+
+    // ClampedNormal must match Marsaglia polar ds_random_between_biased bit-for-bit.
+    let r_n1 = ds_test_rng(99)
+    let r_n2 = ds_test_rng(99)
+    let n_val = ds_sample_float_provider(.ClampedNormal(0.1f32, 0.3f32, 0.1f32, 0.9f32), mut r_n1)
+    let n_ref = ds_random_between_biased(mut r_n2, 0.1f32, 0.9f32, 0.1f32, 0.3f32)
+    assert(r_n1.count == r_n2.count)
+    assert(std.f64.to_bits(n_val.to_f64()) == std.f64.to_bits(n_ref.to_f64()))
+    assert(n_val >= 0.1f32 && n_val <= 0.9f32)
+
+    // Trapezoid consumes exactly two next_float draws.
+    let r_t1 = ds_test_rng(101)
+    let r_t2 = ds_test_rng(101)
+    let t_val = ds_sample_float_provider(.Trapezoid(1.0f32, 5.0f32, 2.0f32), mut r_t1)
+    let t_ref = 1.0f32 + r_t2.next_float() * 3.0f32 + r_t2.next_float() * 1.0f32
+    assert(r_t1.count == 2)
+    assert(std.f64.to_bits(t_val.to_f64()) == std.f64.to_bits(t_ref.to_f64()))
+}
+
+test "cluster with_extra matches legacy dripstone_cluster defaults and rng draws" {
+    let r1 = ds_test_make_region(BIOME_DRIPSTONE_CAVES)
+    let r2 = ds_test_make_region(BIOME_DRIPSTONE_CAVES)
+    let stone = r1.resolver.blocks.stone
+    let ds_blk = r1.resolver.dripstone_block
+
+    // Span chunk border x = 15/16 with floor at y = 3 and ceiling at y = 14.
+    ds_test_fill_box(mut r1, 4, 27, 0, 3, 0, 20, stone)
+    ds_test_fill_box(mut r1, 4, 27, 14, 17, 0, 20, stone)
+    ds_test_fill_box(mut r2, 4, 27, 0, 3, 0, 20, stone)
+    ds_test_fill_box(mut r2, 4, 27, 14, 17, 0, 20, stone)
+
+    let arena = IntProviderArena.new()
+    let (cfg, extra) = ds_test_dripstone_cluster_config(mut arena, r1)
+    let (tags, block_sets, block_set_states) = ds_test_dripstone_replaceable_tags(r1)
+    let origin = xb_math.BlockPos.new(15, 8, 10)
+    let rng1 = ds_test_rng(20260930)
+    let rng2 = ds_test_rng(20260930)
+
+    let p1 = ds_place_speleothem_cluster(mut r1, origin, cfg, arena, mut rng1)
+    let p2 = ds_place_speleothem_cluster_with_extra(mut r2, origin, cfg, extra, block_sets, block_set_states, tags, arena, mut rng2)
+    ds_test_assert_msg(p1 && p2, "expected dripstone cluster placement")
+    assert(rng1.count == rng2.count)
+    assert(r1.modified_blocks == r2.modified_blocks)
+    assert(r1.out_of_region_writes == 0u64)
+    assert(r2.out_of_region_writes == 0u64)
+    assert(ds_test_regions_equal(r1, r2, 4, 27, 0, 17, 0, 20))
+
+    let ds_c0 = ds_test_count_in_box(r2, 4, 15, 0, 17, 0, 20, ds_blk, false)
+    let ds_c1 = ds_test_count_in_box(r2, 16, 27, 0, 17, 0, 20, ds_blk, false)
+    let pd_total = ds_test_count_in_box(r2, 4, 27, 4, 13, 0, 20, 0u32, true)
+    ds_test_assert_msg(ds_c0 > 0u64 && ds_c1 > 0u64, "expected dripstone_block across chunk border")
+    ds_test_assert_msg(pd_total > 0u64, "expected pointed_dripstone placement")
+
+    // Open-sky probe: returns false and consumes exactly the 5 top-level provider draws.
+    let sky = ds_test_make_region(BIOME_DRIPSTONE_CAVES)
+    let rng_sky = ds_test_rng(20260930)
+    let rng_ref = ds_test_rng(20260930)
+    let _ = arena.sample(cfg.height_ip, mut rng_ref)
+    let _ = ds_sample_float_provider(extra.wetness, mut rng_ref)
+    let _ = ds_sample_float_provider(extra.density, mut rng_ref)
+    let _ = arena.sample(cfg.radius_ip, mut rng_ref)
+    let _ = arena.sample(cfg.radius_ip, mut rng_ref)
+    let sky_ok = ds_place_speleothem_cluster_with_extra(mut sky, origin, cfg, extra, block_sets, block_set_states, tags, arena, mut rng_sky)
+    assert(!sky_ok)
+    assert(rng_sky.count == rng_ref.count)
+    assert(sky.modified_blocks == 0u64)
+}
+
+test "cluster with_extra water pool and waterlogged stalagmite base" {
+    let found_wl = false
+    loop (seed: i64 = 1) {
+        if seed > 64 || found_wl { break }
+        let r = ds_test_make_region(BIOME_DRIPSTONE_CAVES)
+        let stone = r.resolver.blocks.stone
+        let pd = r.resolver.pointed_dripstone
+        ds_test_fill_box(mut r, 6, 10, 1, 4, 6, 10, stone)
+        ds_test_fill_box(mut r, 6, 10, 14, 16, 6, 10, stone)
+
+        let arena = IntProviderArena.new()
+        let cfg = SpeleothemConfigDef {
+            base_block: r.resolver.dripstone_block,
+            pointed_block: pd,
+            radius_ip: arena.push_const(0),
+            height_ip: arena.push_const(4),
+            floor_to_ceiling_search_range: 12,
+        }
+        let extra = SpeleothemClusterExtraDef {
+            replaceable_set_idx: 0u32,
+            max_stalagmite_stalactite_height_diff: 1,
+            height_deviation: 3,
+            speleothem_block_layer_thickness_ip: arena.push_const(2),
+            density: FloatProvider.Constant(1.0f32),
+            wetness: FloatProvider.Constant(1.0f32),
+            chance_of_speleothem_at_max_distance_from_center: 1.0f32,
+            max_distance_from_edge_affecting_chance_of_speleothem: 3,
+            max_distance_from_center_affecting_height_bias: 8,
+            allow_water_placement: true,
+            placement_mode: .FloorAndCeiling,
+            base_block_transformer: .None,
+        }
+        let (tags, block_sets, block_set_states) = ds_test_dripstone_replaceable_tags(r)
+        let rng = ds_test_rng(seed)
+        let ok = ds_place_speleothem_cluster_with_extra(mut r, xb_math.BlockPos.new(8, 8, 8), cfg, extra, block_sets, block_set_states, tags, arena, mut rng)
+        assert(ok)
+        let st4 = r.get_block(8, 4, 8)
+        if st4 != r.resolver.blocks.water {
+            ds_test_assert_msg(ds_test_is_pointed_dripstone_state(r, st4), "expected pointed_dripstone in pool")
+            // Waterlogged=true occupies even offsets from state_min (pd - 5).
+            assert(((st4 - (pd - 5u32)) & 1u32) == 0u32)
+            // Vertical direction=up occupies bit 1 == 0.
+            assert(((st4 - (pd - 5u32)) & 2u32) == 0u32)
+            found_wl = true
+        }
+        continue(seed + 1)
+    }
+    ds_test_assert_msg(found_wl, "expected at least one seed with waterlogged stalagmite base")
+}
+
+test "cluster with_extra icicle ceiling_only set_attached and empty replaceables" {
+    let r = ds_test_make_region(BIOME_ICE_CAVES)
+    let stone = r.resolver.blocks.stone
+    let ice = r.resolver.blocks.packed_ice
+    let ic = r.resolver.pointed_dripstone - 20u32
+    ds_test_fill_box(mut r, 4, 12, 1, 3, 4, 12, stone)
+    ds_test_fill_box(mut r, 4, 12, 12, 12, 4, 12, ice)
+    ds_test_fill_box(mut r, 4, 12, 13, 14, 4, 12, stone)
+
+    let arena = IntProviderArena.new()
+    let cfg = SpeleothemConfigDef {
+        base_block: ice,
+        pointed_block: ic,
+        radius_ip: arena.push_const(1),
+        height_ip: arena.push_const(4),
+        floor_to_ceiling_search_range: 12,
+    }
+    let extra = SpeleothemClusterExtraDef {
+        replaceable_set_idx: 0u32,
+        max_stalagmite_stalactite_height_diff: 1,
+        height_deviation: 3,
+        speleothem_block_layer_thickness_ip: arena.push_const(2),
+        density: FloatProvider.Constant(1.0f32),
+        wetness: FloatProvider.Constant(0.0f32),
+        chance_of_speleothem_at_max_distance_from_center: 1.0f32,
+        max_distance_from_edge_affecting_chance_of_speleothem: 3,
+        max_distance_from_center_affecting_height_bias: 8,
+        allow_water_placement: false,
+        placement_mode: .CeilingOnly,
+        base_block_transformer: .SetAttached,
+    }
+    let (tags, block_sets, block_set_states) = ds_test_empty_block_set()
+    let rng = ds_test_rng(55)
+    let ok = ds_place_speleothem_cluster_with_extra(mut r, xb_math.BlockPos.new(8, 8, 8), cfg, extra, block_sets, block_set_states, tags, arena, mut rng)
+    ds_test_assert_msg(ok, "expected icicle ceiling placement")
+
+    // Empty replaceables must leave stone untouched on both ceiling backing and floor.
+    assert(r.get_block(8, 13, 8) == stone)
+    assert(r.get_block(8, 3, 8) == stone)
+    // Ceiling-only must never place floor icicles.
+    assert(r.get_block(8, 4, 8) == r.resolver.blocks.air)
+
+    // Attached icicle bases live in [pd-45, pd-26] = [467, 486].
+    let attached_found = false
+    loop (x: i32 = 7) {
+        if x > 9 { break }
+        loop (z: i32 = 7) {
+            if z > 9 { break }
+            let st = r.get_block(x, 11, z)
+            if st != r.resolver.blocks.air {
+                ds_test_assert_msg(st >= 467u32 && st <= 486u32, "expected attached icicle base")
+                attached_found = true
+            }
+            continue(z + 1)
+        }
+        continue(x + 1)
+    }
+    ds_test_assert_msg(attached_found, "expected at least one attached icicle base")
+
+    // Water origin must be rejected when allow_water_placement is false (0 RNG draws).
+    let rw = ds_test_make_region(BIOME_ICE_CAVES)
+    let _ = rw.set_block(8, 8, 8, rw.resolver.blocks.water)
+    let rng_w = ds_test_rng(55)
+    assert(!ds_place_speleothem_cluster_with_extra(mut rw, xb_math.BlockPos.new(8, 8, 8), cfg, extra, block_sets, block_set_states, tags, arena, mut rng_w))
+    assert(rng_w.count == 0)
+}
+
+test "cluster with_extra custom block set and sulfur fallback fix" {
+    // Verify non-stripped fallback sulfur predicate accepts sulfur_block (130), not bee_nest/cocoa (131/132).
+    let fb_res = BlockStateResolver.from_fallback(move WorldgenBlocks.default_fallback())
+    let fb_r = Region3x3.empty(0, 0, .Overworld, BIOME_SULFUR_CAVES, move fb_res)
+    assert(ds_is_sulfur_spike_replaceable(fb_r, fb_r.resolver.sulfur_block))
+    assert(!ds_is_sulfur_spike_replaceable(fb_r, fb_r.resolver.bee_nest))
+    assert(!ds_is_sulfur_spike_replaceable(fb_r, fb_r.resolver.cocoa))
+
+    // Synthetic stripped layout with pointed_dripstone = 512 (< 6803) must not underflow.
+    let rs = ds_test_make_region(BIOME_SULFUR_CAVES)
+    assert(ds_is_sulfur_spike_replaceable(rs, rs.resolver.sulfur_block))
+    assert(!ds_is_sulfur_spike_replaceable(rs, rs.resolver.bee_nest))
+    assert(!ds_is_sulfur_spike_replaceable(rs, rs.resolver.cocoa))
+
+    // Explicit .Blocks BlockSetDef replaces calcite only and ignores stone.
+    let stone = rs.resolver.blocks.stone
+    let calcite = rs.resolver.calcite
+    let ds_blk = rs.resolver.dripstone_block
+    let _ = rs.set_block(8, 12, 8, calcite)
+    let _ = rs.set_block(8, 13, 8, calcite)
+    let _ = rs.set_block(8, 14, 8, stone)
+    let tags = BlockTagTable.empty()
+    let block_sets: Vec<BlockSetDef> = [
+        BlockSetDef {
+            kind: .Blocks,
+            tag_idx: 0u32,
+            tag_name: "",
+            blocks_start: 0u32,
+            blocks_count: 1u32,
+        },
+    ]
+    let block_set_states: Vec<u32> = [calcite]
+    let single_extra = SpeleothemSingleExtraDef {
+        base_block: ds_blk,
+        pointed_block: rs.resolver.pointed_dripstone,
+        replaceable_set_idx: 0u32,
+        chance_of_taller_generation: 0.0f32,
+        chance_of_directional_spread: 0.0f32,
+        chance_of_spread_radius2: 0.0f32,
+        chance_of_spread_radius3: 0.0f32,
+    }
+    let rng = ds_test_rng(12)
+    assert(ds_place_speleothem_feature_with_extra(mut rs, xb_math.BlockPos.new(8, 11, 8), single_extra, block_sets, block_set_states, tags, mut rng))
+    assert(rs.get_block(8, 12, 8) == ds_blk)
+    assert(rs.get_block(8, 14, 8) == stone)
+}
+
+test "large speleothem with_extra parity clamped radius embedding and chunk edge" {
+    // Reject caves shorter than 4 blocks with 0 RNG draws.
+    let r_short = ds_test_make_region(BIOME_DRIPSTONE_CAVES)
+    let stone = r_short.resolver.blocks.stone
+    let _ = r_short.set_block(8, 8, 8, stone)
+    let _ = r_short.set_block(8, 12, 8, stone)
+    let arena = IntProviderArena.new()
+    let (cfg, extra) = ds_test_large_dripstone_config(mut arena, r_short)
+    let (tags, block_sets, block_set_states) = ds_test_dripstone_replaceable_tags(r_short)
+    let rng_short = ds_test_rng(33)
+    assert(!ds_place_large_speleothem_with_extra(mut r_short, xb_math.BlockPos.new(8, 10, 8), cfg, extra, block_sets, block_set_states, tags, arena, mut rng_short))
+    assert(rng_short.count == 0)
+
+    // Parity across chunk edge x = 15/16 with Clamped(Uniform(3, 19), 3, 16) bounds.
+    let found_edge = false
+    loop (seed: i64 = 1) {
+        if seed > 48 || found_edge { break }
+        let r1 = ds_test_make_region(BIOME_DRIPSTONE_CAVES)
+        let r2 = ds_test_make_region(BIOME_DRIPSTONE_CAVES)
+        let ds_blk = r1.resolver.dripstone_block
+        ds_test_fill_box(mut r1, 0, 31, -10, 0, -4, 20, stone)
+        ds_test_fill_box(mut r1, 0, 31, 20, 30, -4, 20, stone)
+        ds_test_fill_box(mut r2, 0, 31, -10, 0, -4, 20, stone)
+        ds_test_fill_box(mut r2, 0, 31, 20, 30, -4, 20, stone)
+
+        let origin = xb_math.BlockPos.new(15, 10, 8)
+        let rng1 = ds_test_rng(seed)
+        let rng2 = ds_test_rng(seed)
+        let p1 = ds_place_large_speleothem(mut r1, origin, cfg, arena, mut rng1)
+        let p2 = ds_place_large_speleothem_with_extra(mut r2, origin, cfg, extra, block_sets, block_set_states, tags, arena, mut rng2)
+        assert(p1 == p2)
+        assert(rng1.count == rng2.count)
+        assert(r1.modified_blocks == r2.modified_blocks)
+        assert(r1.out_of_region_writes == 0u64)
+        assert(r2.out_of_region_writes == 0u64)
+        assert(ds_test_regions_equal(r1, r2, 0, 31, -10, 30, -4, 20))
+        if p2 {
+            let c0 = ds_test_count_in_box(r2, 0, 15, 1, 19, -4, 20, ds_blk, false)
+            let c1 = ds_test_count_in_box(r2, 16, 31, 1, 19, -4, 20, ds_blk, false)
+            if c0 > 0u64 && c1 > 0u64 {
+                found_edge = true
+            }
+        }
+        continue(seed + 1)
+    }
+    ds_test_assert_msg(found_edge, "expected large dripstone crossing chunk edge x = 15/16")
+
+    // large_icicle tag accepts calcite/packed_ice and rejects tuff.
+    let ri = ds_test_make_region(BIOME_ICE_CAVES)
+    let calcite = ri.resolver.calcite
+    let ice = ri.resolver.blocks.packed_ice
+    let tuff = ri.resolver.tuff
+    ds_test_fill_box(mut ri, 0, 31, -10, 0, -4, 20, calcite)
+    ds_test_fill_box(mut ri, 0, 31, 20, 30, -4, 20, ice)
+    let ic_tags = BlockTagTable.empty()
+    let ic_ids: Vec<u32> = [calcite, ice]
+    let ic_tag_idx = ic_tags.add_tag("minecraft:large_icicle_replaceable", mut ic_ids)
+    let ic_sets: Vec<BlockSetDef> = [
+        BlockSetDef {
+            kind: .Tag,
+            tag_idx: ic_tag_idx,
+            tag_name: "minecraft:large_icicle_replaceable",
+            blocks_start: 0u32,
+            blocks_count: 0u32,
+        },
+    ]
+    let ic_states: Vec<u32> = []
+    let ic_cfg = SpeleothemConfigDef {
+        base_block: ice,
+        pointed_block: ri.resolver.pointed_dripstone - 20u32,
+        radius_ip: cfg.radius_ip,
+        height_ip: cfg.height_ip,
+        floor_to_ceiling_search_range: 30,
+    }
+    let ic_rng = ds_test_rng(7)
+    let ic_ok = ds_place_large_speleothem_with_extra(mut ri, xb_math.BlockPos.new(12, 10, 8), ic_cfg, extra, ic_sets, ic_states, ic_tags, arena, mut ic_rng)
+    ds_test_assert_msg(ic_ok, "expected large_icicle placement on calcite/packed_ice")
+
+    let rt = ds_test_make_region(BIOME_ICE_CAVES)
+    ds_test_fill_box(mut rt, 0, 31, -10, 0, -4, 20, tuff)
+    ds_test_fill_box(mut rt, 0, 31, 20, 30, -4, 20, tuff)
+    let rt_rng = ds_test_rng(7)
+    assert(!ds_place_large_speleothem_with_extra(mut rt, xb_math.BlockPos.new(12, 10, 8), ic_cfg, extra, ic_sets, ic_states, ic_tags, arena, mut rt_rng))
+    assert(rt_rng.count == 0)
+}
+
+test "single speleothem with_extra height spread waterlog and rng order" {
+    let r1 = ds_test_make_region(BIOME_DRIPSTONE_CAVES)
+    let r2 = ds_test_make_region(BIOME_DRIPSTONE_CAVES)
+    let stone = r1.resolver.blocks.stone
+    let ds_blk = r1.resolver.dripstone_block
+    let pd = r1.resolver.pointed_dripstone
+
+    // Both ceiling (y = 11) and floor (y = 9) present: forces tip_direction next_bool draw.
+    ds_test_fill_box(mut r1, 6, 10, 11, 13, 6, 10, stone)
+    ds_test_fill_box(mut r1, 6, 10, 7, 9, 6, 10, stone)
+    ds_test_fill_box(mut r2, 6, 10, 11, 13, 6, 10, stone)
+    ds_test_fill_box(mut r2, 6, 10, 7, 9, 6, 10, stone)
+
+    let (tags, block_sets, block_set_states) = ds_test_dripstone_replaceable_tags(r1)
+    let extra = SpeleothemSingleExtraDef {
+        base_block: ds_blk,
+        pointed_block: pd,
+        replaceable_set_idx: 0u32,
+        chance_of_taller_generation: 0.2f32,
+        chance_of_directional_spread: 0.7f32,
+        chance_of_spread_radius2: 0.5f32,
+        chance_of_spread_radius3: 0.5f32,
+    }
+    let origin = xb_math.BlockPos.new(8, 10, 8)
+    let rng1 = ds_test_rng(20260930)
+    let rng2 = ds_test_rng(20260930)
+    assert(ds_place_speleothem_feature(mut r1, origin, ds_blk, pd, 0.2f32, 0.7f32, 0.5f32, 0.5f32, mut rng1))
+    assert(ds_place_speleothem_feature_with_extra(mut r2, origin, extra, block_sets, block_set_states, tags, mut rng2))
+    assert(rng1.count == rng2.count)
+    assert(ds_test_regions_equal(r1, r2, 5, 11, 6, 14, 5, 11))
+    assert(ds_test_is_pointed_dripstone_state(r2, r2.get_block(8, 10, 8)))
+
+    // Taller height=2 underwater produces waterlogged frustum (515) + tip (511).
+    let rw = ds_test_make_region(BIOME_DRIPSTONE_CAVES)
+    ds_test_fill_box(mut rw, 6, 10, 6, 8, 6, 10, stone)
+    let _ = rw.set_block(8, 9, 8, rw.resolver.blocks.water)
+    let _ = rw.set_block(8, 10, 8, rw.resolver.blocks.water)
+    let tall_extra = SpeleothemSingleExtraDef {
+        base_block: ds_blk,
+        pointed_block: pd,
+        replaceable_set_idx: 0u32,
+        chance_of_taller_generation: 1.0f32,
+        chance_of_directional_spread: 1.0f32,
+        chance_of_spread_radius2: 0.0f32,
+        chance_of_spread_radius3: 0.0f32,
+    }
+    let rng_w = ds_test_rng(19)
+    assert(ds_place_speleothem_feature_with_extra(mut rw, xb_math.BlockPos.new(8, 9, 8), tall_extra, block_sets, block_set_states, tags, mut rng_w))
+    assert(rw.get_block(8, 8, 8) == ds_blk)
+    assert(rw.get_block(8, 9, 8) == 515u32)
+    assert(rw.get_block(8, 10, 8) == 511u32)
+    // All 4 cardinal neighbors at y = 8 spread to dripstone_block.
+    assert(rw.get_block(8, 8, 7) == ds_blk)
+    assert(rw.get_block(9, 8, 8) == ds_blk)
+    assert(rw.get_block(8, 8, 9) == ds_blk)
+    assert(rw.get_block(7, 8, 8) == ds_blk)
+
+    // Non-base origin returns false with 0 RNG draws.
+    let re = ds_test_make_region(BIOME_DRIPSTONE_CAVES)
+    let rng_e = ds_test_rng(19)
+    assert(!ds_place_speleothem_feature_with_extra(mut re, origin, extra, block_sets, block_set_states, tags, mut rng_e))
+    assert(rng_e.count == 0)
+}
+
+test "cluster tip merge produces tip_merge state" {
+    let merged_found = false
+    loop (seed: i64 = 1) {
+        if seed > 128 || merged_found { break }
+        let r = ds_test_make_region(BIOME_DRIPSTONE_CAVES)
+        let stone = r.resolver.blocks.stone
+        let pd = r.resolver.pointed_dripstone
+        ds_test_fill_box(mut r, 6, 10, 1, 4, 6, 10, stone)
+        ds_test_fill_box(mut r, 6, 10, 9, 12, 6, 10, stone)
+
+        let arena = IntProviderArena.new()
+        let cfg = SpeleothemConfigDef {
+            base_block: r.resolver.dripstone_block,
+            pointed_block: pd,
+            radius_ip: arena.push_const(0),
+            height_ip: arena.push_const(5),
+            floor_to_ceiling_search_range: 12,
+        }
+        let extra = SpeleothemClusterExtraDef {
+            replaceable_set_idx: 0u32,
+            max_stalagmite_stalactite_height_diff: 1,
+            height_deviation: 3,
+            speleothem_block_layer_thickness_ip: arena.push_const(2),
+            density: FloatProvider.Constant(1.0f32),
+            wetness: FloatProvider.Constant(0.0f32),
+            chance_of_speleothem_at_max_distance_from_center: 1.0f32,
+            max_distance_from_edge_affecting_chance_of_speleothem: 3,
+            max_distance_from_center_affecting_height_bias: 8,
+            allow_water_placement: false,
+            placement_mode: .FloorAndCeiling,
+            base_block_transformer: .None,
+        }
+        let (tags, block_sets, block_set_states) = ds_test_dripstone_replaceable_tags(r)
+        let rng = ds_test_rng(seed)
+        let _ = ds_place_speleothem_cluster_with_extra(mut r, xb_math.BlockPos.new(8, 6, 8), cfg, extra, block_sets, block_set_states, tags, arena, mut rng)
+        loop (y: i32 = 5) {
+            if y > 8 { break }
+            let st = r.get_block(8, y, 8)
+            if st >= 507u32 && st <= 510u32 {
+                merged_found = true
+            }
+            continue(y + 1)
+        }
+        continue(seed + 1)
+    }
+    ds_test_assert_msg(merged_found, "expected tip_merge state in tight cave")
+}

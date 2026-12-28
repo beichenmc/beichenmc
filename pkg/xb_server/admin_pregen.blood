@@ -1,0 +1,457 @@
+/// Exact `PregenRuntime` contract fulfilling `/pregen` (alias `/pregenerate`)
+/// against real per-world selections, bounded tick execution, and Anvil storage.
+namespace xb_server
+
+pub struct AdminPregen {
+    pub selection: PregenSelection,
+    pub tasks: Vec<PregenTask>,
+    pub next_task: u64,
+}
+
+pub fn AdminPregen.new() -> AdminPregen {
+    AdminPregen {
+        selection: PregenSelection.default(),
+        tasks: Vec.new(),
+        next_task: 0u64,
+    }
+}
+
+priv fn ap_selection_summary(sel: PregenSelection) -> str {
+    "Pregeneración: mundo ${sel.world_key}, forma ${sel.shape.name()}, centro ${ap_fmt_coord(sel.center_x)}, ${ap_fmt_coord(sel.center_z)}, radio ${sel.radius}."
+}
+
+priv fn ap_has_task_for(tasks: [PregenTask], world_key: str) -> bool {
+    for i in 0..tasks.len() {
+        if tasks[i].world_key == world_key {
+            return true
+        }
+    }
+    false
+}
+
+priv fn ap_collect_loaded_dims(srv: ServerState) -> Vec<xb_survival.SurvivalDim> {
+    let dims: Vec<xb_survival.SurvivalDim> = Vec.with_capacity(3u64 + srv.stage10.managed.len())
+    dims.push(.Overworld)
+    dims.push(.Nether)
+    dims.push(.TheEnd)
+    let codes = srv.stage10.managed.keys_view()
+    for i in 0..codes.len() {
+        let code = codes[i]
+        if code >= MANAGED_SLOT_MIN && code <= MANAGED_SLOT_MAX {
+            dims.push(.Custom(code))
+        }
+    }
+    dims
+}
+
+priv fn ap_load_saved_tasks(
+    mut srv: ServerState,
+    only_dim: Option<xb_survival.SurvivalDim>,
+) needs { std.sys.Fs } {
+    let dims = match only_dim {
+        .Some(d) => {
+            let one: Vec<xb_survival.SurvivalDim> = Vec.with_capacity(1u64)
+            one.push(d)
+            one
+        },
+        .None => ap_collect_loaded_dims(srv),
+    }
+    let now_ms = srv.unix_millis
+    for i in 0..dims.len() {
+        if srv.admin_ops.pregen.tasks.len() >= PREGEN_MAX_ACTIVE_TASKS {
+            break
+        }
+        let dim = dims[i]
+        let target = match ap_resolve_target(srv, dim) {
+            .Ok(t) => t,
+            .Err(_) => continue,
+        }
+        if ap_has_task_for(srv.admin_ops.pregen.tasks.view_of(), target.world_key) {
+            continue
+        }
+        let .Some(saved) = ap_load_task_file(mut srv, target) else {
+            continue
+        }
+        if PregenTask.from_saved(target, move saved, now_ms) is .Some(task) {
+            srv.log_line("[Pregen] Resumed saved task for ${task.world_key}.")
+            srv.admin_ops.pregen.tasks.push(move task)
+        }
+    }
+}
+
+priv fn ap_matches_scope(task: PregenTask, only: Option<xb_survival.SurvivalDim>) -> bool {
+    match only {
+        .None => true,
+        .Some(dim) => task.dcode == ml_dim_code(dim),
+    }
+}
+
+priv fn ap_parse_optional_world(
+    srv: ServerState,
+    toks: [str],
+    raw_cmd: str,
+) -> Result<Option<xb_survival.SurvivalDim>, RuntimeCmdOutcome> {
+    if toks.len() == 1u64 {
+        return .Ok(.None)
+    }
+    if toks.len() == 2u64 {
+        let .Some(dim) = ap_resolve_world(srv, toks[1]) else {
+            return .Err(RuntimeCmdOutcome.error(ap_world_not_found(srv, toks[1])))
+        }
+        return .Ok(.Some(dim))
+    }
+    .Err(RuntimeCmdOutcome.syntax_error(raw_cmd, "Unknown or incomplete command. See below for error", 0u64))
+}
+
+priv fn ap_start_selection(
+    mut srv: ServerState,
+    actor: RuntimeActor,
+    world_dim: xb_survival.SurvivalDim,
+) -> RuntimeCmdOutcome needs { std.sys.Fs } {
+    let cx = srv.admin_ops.pregen.selection.center_x
+    let cz = srv.admin_ops.pregen.selection.center_z
+    let radius = srv.admin_ops.pregen.selection.radius
+    if ap_validate_center_f64(cx, cz) is .Err(e) {
+        return RuntimeCmdOutcome.error(e)
+    }
+    if ap_validate_radius_i64(radius.to_i64()) is .Err(e) {
+        return RuntimeCmdOutcome.error(e)
+    }
+    let target = match ap_resolve_target(srv, world_dim) {
+        .Ok(t) => t,
+        .Err(e) => return RuntimeCmdOutcome.error(e),
+    }
+    if ap_has_task_for(srv.admin_ops.pregen.tasks.view_of(), target.world_key) {
+        return RuntimeCmdOutcome.error("Ya existe una tarea para ${target.world_key}!")
+    }
+    if srv.admin_ops.pregen.tasks.len() >= PREGEN_MAX_ACTIVE_TASKS {
+        return RuntimeCmdOutcome.error(
+            "Ya hay el máximo de tareas activas ($PREGEN_MAX_ACTIVE_TASKS).",
+        )
+    }
+    let owner: Option<str> = if actor.is_console { .None } else { .Some(actor.name.clone()) }
+    let task = PregenTask.new(target, srv.admin_ops.pregen.selection, 0u64, 0u64, move owner, srv.unix_millis)
+    let summary = "[Pregen] Tarea iniciada en ${task.world_key}: región ${task.sel.shape.name()} con centro ${ap_fmt_coord(cx)}, ${ap_fmt_coord(cz)} y radio $radius. Iniciando pregeneración."
+    srv.admin_ops.pregen.tasks.push(move task)
+    RuntimeCmdOutcome.success(
+        summary,
+        false,
+    )
+}
+
+/// Executes `/pregen` (alias `/pregenerate`) with real selection, target checks,
+/// pause/resume/cancel persistence, and honest progress reporting.
+pub fn admin_pregen_command(
+    mut srv: ServerState,
+    actor: RuntimeActor,
+    raw_cmd: str,
+    raw_root: str,
+    rest: str,
+) -> RuntimeCmdOutcome needs { std.sys.Fs, xb_net.NetTransport, xb_plugins.HotLoader } {
+    if rest.is_empty() {
+        if rt_is_redirect_only_alias(raw_root) {
+            return RuntimeCmdOutcome.syntax_error(raw_cmd, "Unknown or incomplete command. See below for error", 0u64)
+        }
+        return RuntimeCmdOutcome.query("[Pregen] ${ap_selection_summary(srv.admin_ops.pregen.selection)}")
+    }
+    let toks = split_ws_tokens(rest)
+    if toks.is_empty() {
+        return RuntimeCmdOutcome.query("[Pregen] ${ap_selection_summary(srv.admin_ops.pregen.selection)}")
+    }
+    let sub = xb_commands.ascii_lower_str(toks[0])
+
+    if sub == "world" {
+        if toks.len() == 1u64 {
+            let key = managed_key(srv, actor.dim)
+            if key.is_empty() {
+                return RuntimeCmdOutcome.error(ap_world_not_found(srv, ""))
+            }
+            srv.admin_ops.pregen.selection.world_key = key.clone()
+            return RuntimeCmdOutcome.success("[Pregen] Mundo cambiado a $key.", false)
+        }
+        if toks.len() == 2u64 {
+            let .Some(dim) = ap_resolve_world(srv, toks[1]) else {
+                return RuntimeCmdOutcome.error(ap_world_not_found(srv, toks[1]))
+            }
+            let key = managed_key(srv, dim)
+            srv.admin_ops.pregen.selection.world_key = key.clone()
+            return RuntimeCmdOutcome.success("[Pregen] Mundo cambiado a $key.", false)
+        }
+        return RuntimeCmdOutcome.syntax_error(raw_cmd, "Unknown or incomplete command. See below for error", 0u64)
+    }
+
+    if sub == "center" {
+        if toks.len() != 3u64 {
+            return RuntimeCmdOutcome.syntax_error(raw_cmd, "Usage: /pregen center <x> <z>", 0u64)
+        }
+        let (cx, cz) = match ap_parse_center(toks[1], toks[2]) {
+            .Ok(pair) => pair,
+            .Err(e) => return RuntimeCmdOutcome.error(e),
+        }
+        srv.admin_ops.pregen.selection.center_x = cx
+        srv.admin_ops.pregen.selection.center_z = cz
+        return RuntimeCmdOutcome.success(
+            "[Pregen] Centro cambiado a ${ap_fmt_coord(cx)}, ${ap_fmt_coord(cz)}.",
+            false,
+        )
+    }
+
+    if sub == "radius" {
+        if toks.len() != 2u64 {
+            return RuntimeCmdOutcome.syntax_error(raw_cmd, "Usage: /pregen radius <blocks>", 0u64)
+        }
+        let blocks = match ap_parse_radius(toks[1]) {
+            .Ok(r) => r,
+            .Err(e) => return RuntimeCmdOutcome.error(e),
+        }
+        srv.admin_ops.pregen.selection.radius = blocks
+        return RuntimeCmdOutcome.success("[Pregen] Radio cambiado a $blocks.", false)
+    }
+
+    if sub == "shape" {
+        if toks.len() != 2u64 {
+            return RuntimeCmdOutcome.syntax_error(raw_cmd, "Usage: /pregen shape <square|circle>", 0u64)
+        }
+        let shape = match ap_parse_shape(toks[1]) {
+            .Ok(s) => s,
+            .Err(e) => return RuntimeCmdOutcome.error(e),
+        }
+        srv.admin_ops.pregen.selection.shape = shape
+        return RuntimeCmdOutcome.success("[Pregen] Forma cambiada a ${shape.name()}.", false)
+    }
+
+    if sub == "start" {
+        let nargs = toks.len() - 1u64
+        if nargs == 3u64 || nargs > 5u64 {
+            return RuntimeCmdOutcome.syntax_error(
+                raw_cmd,
+                "Usage: /pregen start [world] [shape] [centerX centerZ [radius]]",
+                0u64,
+            )
+        }
+        let world_dim: xb_survival.SurvivalDim = if nargs >= 1u64 {
+            let .Some(dim) = ap_resolve_world(srv, toks[1]) else {
+                return RuntimeCmdOutcome.error(ap_world_not_found(srv, toks[1]))
+            }
+            srv.admin_ops.pregen.selection.world_key = managed_key(srv, dim)
+            dim
+        } else {
+            let .Some(dim) = ap_resolve_world(srv, srv.admin_ops.pregen.selection.world_key) else {
+                return RuntimeCmdOutcome.error(ap_world_not_found(srv, srv.admin_ops.pregen.selection.world_key))
+            }
+            dim
+        }
+        if nargs >= 2u64 {
+            let shape = match ap_parse_shape(toks[2]) {
+                .Ok(s) => s,
+                .Err(e) => return RuntimeCmdOutcome.error(e),
+            }
+            srv.admin_ops.pregen.selection.shape = shape
+        }
+        if nargs >= 4u64 {
+            let (cx, cz) = match ap_parse_center(toks[3], toks[4]) {
+                .Ok(pair) => pair,
+                .Err(e) => return RuntimeCmdOutcome.error(e),
+            }
+            srv.admin_ops.pregen.selection.center_x = cx
+            srv.admin_ops.pregen.selection.center_z = cz
+        }
+        if nargs >= 5u64 {
+            let blocks = match ap_parse_radius(toks[5]) {
+                .Ok(r) => r,
+                .Err(e) => return RuntimeCmdOutcome.error(e),
+            }
+            srv.admin_ops.pregen.selection.radius = blocks
+        }
+        return ap_start_selection(mut srv, actor, world_dim)
+    }
+
+    if sub == "pause" {
+        let only = match ap_parse_optional_world(srv, toks.view_of(), raw_cmd) {
+            .Ok(o) => o,
+            .Err(outcome) => return outcome,
+        }
+        let lines: Vec<str> = Vec.new()
+        let tasks = std.mem.replace(mut srv.admin_ops.pregen.tasks, Vec.new())
+        for i in 0..tasks.len() {
+            if ap_matches_scope(tasks[i], only) {
+                tasks[i].paused = true
+                let t = tasks[i].target()
+                if ap_save_task_file(t, tasks[i].to_saved(false)) is .Err(e) {
+                    srv.log_line("[Pregen] $e")
+                }
+                lines.push("[Pregen] Tarea pausada para ${tasks[i].world_key}.")
+            }
+        }
+        srv.admin_ops.pregen.tasks = move tasks
+        if lines.is_empty() {
+            return RuntimeCmdOutcome.query("[Pregen] No hay tareas para pausar.")
+        }
+        return RuntimeCmdOutcome.success(std.text.join(lines, "\n"), false)
+    }
+
+    if sub == "continue" {
+        let only = match ap_parse_optional_world(srv, toks.view_of(), raw_cmd) {
+            .Ok(o) => o,
+            .Err(outcome) => return outcome,
+        }
+        ap_load_saved_tasks(mut srv, only)
+        let lines: Vec<str> = Vec.new()
+        for i in 0..srv.admin_ops.pregen.tasks.len() {
+            if ap_matches_scope(srv.admin_ops.pregen.tasks[i], only) {
+                srv.admin_ops.pregen.tasks[i].paused = false
+                srv.admin_ops.pregen.tasks[i].last_unix_ms = srv.unix_millis
+                lines.push("[Pregen] Continuando tarea para ${srv.admin_ops.pregen.tasks[i].world_key}. Continuando pregeneración.")
+            }
+        }
+        if lines.is_empty() {
+            return RuntimeCmdOutcome.query("[Pregen] No hay tareas para continuar.")
+        }
+        return RuntimeCmdOutcome.success(std.text.join(lines, "\n"), false)
+    }
+
+    if sub == "cancel" {
+        let only = match ap_parse_optional_world(srv, toks.view_of(), raw_cmd) {
+            .Ok(o) => o,
+            .Err(outcome) => return outcome,
+        }
+        let old_tasks = std.mem.replace(mut srv.admin_ops.pregen.tasks, Vec.new())
+        let kept: Vec<PregenTask> = Vec.new()
+        let cancelled_keys: Set<str> = Set.new()
+        let lines: Vec<str> = Vec.new()
+        for task in move old_tasks {
+            if ap_matches_scope(task, only) {
+                let t = task.target()
+                if ap_save_task_file(t, task.to_saved(true)) is .Err(e) {
+                    srv.log_line("[Pregen] $e")
+                }
+                let _ = cancelled_keys.insert(task.world_key.clone())
+                lines.push("[Pregen] Tarea cancelada para ${task.world_key}.")
+            } else {
+                kept.push(move task)
+            }
+        }
+        srv.admin_ops.pregen.tasks = move kept
+        let dims = match only {
+            .Some(d) => {
+                let one: Vec<xb_survival.SurvivalDim> = Vec.with_capacity(1u64)
+                one.push(d)
+                one
+            },
+            .None => ap_collect_loaded_dims(srv),
+        }
+        for i in 0..dims.len() {
+            let target = match ap_resolve_target(srv, dims[i]) {
+                .Ok(t) => t,
+                .Err(_) => continue,
+            }
+            if cancelled_keys.contains(target.world_key) {
+                continue
+            }
+            if ap_load_task_file(mut srv, target) is .Some(saved) {
+                saved.cancelled = true
+                if ap_save_task_file(target, saved) is .Err(e) {
+                    srv.log_line("[Pregen] $e")
+                }
+                lines.push("[Pregen] Tarea cancelada para ${target.world_key}.")
+            }
+        }
+        if lines.is_empty() {
+            return RuntimeCmdOutcome.query("[Pregen] No hay tareas para cancelar.")
+        }
+        return RuntimeCmdOutcome.success(std.text.join(lines, "\n"), false)
+    }
+
+    if sub == "progress" {
+        if toks.len() != 1u64 {
+            return RuntimeCmdOutcome.syntax_error(raw_cmd, "Unknown or incomplete command. See below for error", 0u64)
+        }
+        if srv.admin_ops.pregen.tasks.is_empty() {
+            return RuntimeCmdOutcome.query("[Pregen] No hay tareas en curso.")
+        }
+        let lines: Vec<str> = Vec.with_capacity(srv.admin_ops.pregen.tasks.len())
+        for i in 0..srv.admin_ops.pregen.tasks.len() {
+            lines.push("[Pregen] ${srv.admin_ops.pregen.tasks[i].update_line()}")
+        }
+        return RuntimeCmdOutcome.query(std.text.join(lines, "\n"))
+    }
+
+    RuntimeCmdOutcome.syntax_error(raw_cmd, "Unknown or incomplete command. See below for error", 0u64)
+}
+
+/// Runs one bounded tick of active pregeneration tasks across worlds in round-robin order.
+pub fn admin_pregen_tick(mut srv: ServerState) needs { std.sys.Fs, xb_net.NetTransport } {
+    let tasks = std.mem.replace(mut srv.admin_ops.pregen.tasks, Vec.new())
+    let count = tasks.len()
+    if count == 0u64 {
+        srv.admin_ops.pregen.tasks = move tasks
+        return
+    }
+    let fast = srv.play_conns.is_empty()
+    let gen_budget: u64 = if fast { PREGEN_FAST_CHUNKS_PER_TICK } else { PREGEN_MAX_CHUNKS_PER_TICK }
+    let probe_budget: u64 = if fast { PREGEN_FAST_PROBES_PER_TICK } else { PREGEN_MAX_PROBES_PER_TICK }
+    let now_ms = srv.unix_millis
+    let first = srv.admin_ops.pregen.next_task % count
+    let next_tasks: Vec<PregenTask> = Vec.with_capacity(count)
+    let ordered: Vec<PregenTask> = Vec.with_capacity(count)
+    let taken: Vec<Option<PregenTask>> = Vec.with_capacity(count)
+    for task in move tasks {
+        taken.push(.Some(move task))
+    }
+    for offset in 0..count {
+        let idx = (first + offset) % count
+        let slot = taken.items.slice_mut(idx, idx + 1u64)
+        if std.mem.replace(mut slot[0], .None) is .Some(t) {
+            ordered.push(move t)
+        }
+    }
+
+    for task in move ordered {
+        let target_res = ap_resolve_target(srv, task.dim)
+        let target = match move target_res {
+            .Ok(t) => t,
+            .Err(err) => {
+                srv.log_line("[Pregen] stopping task for ${task.world_key}: $err")
+                continue
+            },
+        }
+        if target.world_key != task.world_key {
+            srv.log_line("[Pregen] stopping task for ${task.world_key}: dimension slot now maps to ${target.world_key}")
+            continue
+        }
+        let (report_opt, finished) = ap_advance_task(
+            mut srv,
+            mut task,
+            target,
+            now_ms,
+            mut gen_budget,
+            mut probe_budget,
+        )
+        if report_opt is .Some(line) {
+            srv.log_line("[Pregen] $line")
+            let owner_copy: Option<str> = match task.owner {
+                .Some(o) => .Some(o.clone()),
+                .None => .None,
+            }
+            ap_notify_owner(mut srv, owner_copy, line)
+        }
+        if finished {
+            ap_remove_task_file(mut srv, target)
+            let done_line = task.done_line()
+            srv.log_line("[Pregen] $done_line")
+            let owner_copy: Option<str> = match task.owner {
+                .Some(o) => .Some(o.clone()),
+                .None => .None,
+            }
+            ap_notify_owner(mut srv, owner_copy, done_line)
+        } else {
+            next_tasks.push(move task)
+        }
+    }
+    srv.admin_ops.pregen.tasks = move next_tasks
+    srv.admin_ops.pregen.next_task = if srv.admin_ops.pregen.tasks.is_empty() {
+        0u64
+    } else {
+        (first + 1u64) % srv.admin_ops.pregen.tasks.len()
+    }
+}

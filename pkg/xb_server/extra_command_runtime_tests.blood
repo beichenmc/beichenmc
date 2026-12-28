@@ -1,0 +1,75 @@
+namespace xb_server
+
+test "datapack create requires an owner and publishes a disabled pack across world opens" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let layer = hub.share()
+    provide { std.sys.MemFs, xb_plugins.HotLoader.Noop, xb_net.NetTransport.Loopback(layer) } {
+        let srv = ac_test_server("/pack-tests", 1766620800i64, .None)
+        srv.config.world_dir = .Some("/pack-tests/world")
+        let (conn, uuid) = op_test_attach_player(mut srv, hub, "127.0.0.1:43302", "Operator", 17, 0u8)
+        assert access_op_add(mut srv, uuid.to_dashed_str(), "Operator", 3u8)
+        let create = "datapack create fresh \"A fresh pack\""
+        let _ = admin_test_command(mut srv, conn.raw, create)
+        let root = "/pack-tests/world/datapacks/fresh"
+        assert !extra_fs_exists(root)
+        assert admin_test_command(mut srv, 0, "datapack create ../escape 'bad'") == "Invalid characters in new pack name '../escape'"
+        assert admin_test_command(mut srv, 0, create) == "Created new empty pack with name 'fresh'"
+        assert extra_fs_exists("$root/data")
+        let meta = extra_read_text_opt("$root/pack.mcmeta") ?? ""
+        assert meta.contains("A fresh pack")
+        assert admin_test_command(mut srv, 0, create) == "Pack with name 'fresh' already exists"
+        let cfg = ServerConfig.default()
+        cfg.world_dir = .Some("/pack-tests/world")
+        let reopened = ServerState.minimal(move cfg)
+        extra_on_world_open(mut reopened)
+        assert admin_test_command(mut reopened, 0, "datapack list available").contains("fresh")
+        let _ = admin_test_command(mut reopened, 0, "datapack enable fresh")
+        extra_on_world_open(mut reopened)
+        assert admin_test_command(mut reopened, 0, "datapack list enabled").contains("fresh")
+    }
+    std.sync.Shared.release_mutex(move layer)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "loot replace applies successive stacks and clears only the remaining addressable range" {
+    let srv = ServerState.minimal(ServerConfig.default())
+    let pos = xb_math.BlockPos.new(1, 64, 1)
+    let chest = xb_block_entities.ContainerBe.new()
+    chest.slots[26] = xb_menu.ItemStack.new(1, 5, 64)
+    srv.stage6.block_entities.insert(pos, xb_block_entities.BlockEntity.Chest(move chest))
+    let drops: Vec<xb_menu.ItemStack> = [xb_menu.ItemStack.new(1, 2, 64), xb_menu.ItemStack.new(2, 3, 64)]
+    let used = extra_container_replace(mut srv, pos, "minecraft:chest", 24, 2147483671u64, drops.view_of())
+    let .Some(writes) = used else { assert false; return }
+    assert loot_write_reply(srv, writes, drops.view_of(), "") == "Dropped 3 items"
+    assert extra_container_replace(mut srv, pos, "minecraft:chest", 27, 27, drops.view_of()).is_none()
+    let .Some(.Chest(c)) = srv.stage6.block_entities.get_view(pos) else { assert false; return }
+    assert c.slots[24].count == 2 && c.slots[25].item_id == 2 && xb_menu.is_empty(c.slots[26])
+}
+
+test "loot replace skips slot gaps, counts empty writes and bounds owner supplied counts" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let layer = hub.share()
+    provide { std.sys.MemFs, xb_plugins.HotLoader.Noop, xb_net.NetTransport.Loopback(layer) } {
+        let srv = ac_test_server("/loot-tests", 1766620800i64, .None)
+        let (conn, _) = op_test_attach_player(mut srv, hub, "127.0.0.1:43303", "Operator", 17, 0u8)
+        let json = std.bytes.of_str("{\"pools\":[]}")
+        if xb_loot.parse_loot_table_json("test:empty", json.view_of()) is .Some(table) {
+            srv.stage7.loot_reg.insert(move table)
+        } else { assert false }
+        if srv.sessions.remove(conn.raw) is .Some(s) {
+            s.inventory.slots[xb_menu.SLOT_HOTBAR_START] = xb_menu.ItemStack.new(1, 3, 64)
+            srv.sessions.insert(conn.raw, move s)
+        } else { assert false }
+        let prefix = "loot replace entity Operator hotbar.0"
+        assert admin_test_command(mut srv, 0, "$prefix 0 loot test:empty") == "Dropped 0 items"
+        if srv.sessions.get_view(conn.raw) is .Some(s) {
+            assert s.inventory.slots[xb_menu.SLOT_HOTBAR_START].count == 3
+        } else { assert false }
+        assert admin_test_command(mut srv, 0, "$prefix 2147483647 loot test:empty") == "Dropped 74 items"
+        if srv.sessions.get_view(conn.raw) is .Some(s) {
+            assert xb_menu.is_empty(s.inventory.slots[xb_menu.SLOT_HOTBAR_START])
+        } else { assert false }
+    }
+    std.sync.Shared.release_mutex(move layer)
+    std.sync.Shared.release_mutex(move hub)
+}

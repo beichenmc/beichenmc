@@ -1,0 +1,204 @@
+/// Invariant unit tests for `dispatch_roll_container_loot_action`.
+namespace xb_server
+
+priv fn rcl_test_table(id: str) -> xb_loot.LootTable {
+    let diamond_funcs: Vec<xb_loot.LootFunction> = [
+        .SetCount { count: .Constant(3.0f32), add: false },
+    ]
+    let potion_funcs: Vec<xb_loot.LootFunction> = [
+        .SetPotion { potion_id: xb_loot.potion_name_to_id("minecraft:healing") },
+    ]
+    let pool1 = xb_loot.LootPool {
+        rolls: .Constant(1.0f32),
+        bonus_rolls: .Constant(0.0f32),
+        entries: [
+            .Item {
+                name: "minecraft:diamond",
+                weight: 1,
+                quality: 0,
+                conditions: [],
+                functions: move diamond_funcs,
+            },
+        ],
+        conditions: [],
+        functions: [],
+    }
+    let pool2 = xb_loot.LootPool {
+        rolls: .Constant(1.0f32),
+        bonus_rolls: .Constant(0.0f32),
+        entries: [
+            .Item {
+                name: "minecraft:potion",
+                weight: 1,
+                quality: 0,
+                conditions: [],
+                functions: move potion_funcs,
+            },
+        ],
+        conditions: [],
+        functions: [],
+    }
+    xb_loot.LootTable {
+        id: id.clone(),
+        pools: [move pool1, move pool2],
+        functions: [],
+        random_sequence: "",
+    }
+}
+
+priv fn rcl_test_empty_table(id: str) -> xb_loot.LootTable {
+    xb_loot.LootTable {
+        id: id.clone(),
+        pools: [],
+        functions: [],
+        random_sequence: "",
+    }
+}
+
+test "dispatch_roll_container_loot_action rejects unknown world, table, and bounds before mutation" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay) } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        srv.stage7.loot_reg.insert(rcl_test_table("minecraft:chests/test_crate"))
+        let pos = xb_math.BlockPos.new(4, 64, 4)
+        let rev0 = srv.stage6.block_entities.content_revision
+
+        assert dispatch_roll_container_loot_action(mut srv, "owner", "", 4, 64, 4, "chests/test_crate", "Crate") is .Err(_)
+        assert dispatch_roll_container_loot_action(mut srv, "owner", "no_such_world", 4, 64, 4, "chests/test_crate", "Crate") is .Err(_)
+        assert dispatch_roll_container_loot_action(mut srv, "owner", "world", 4, 64, 4, "", "Crate") is .Err(_)
+        assert dispatch_roll_container_loot_action(mut srv, "owner", "world", 4, 64, 4, "minecraft:chests/missing", "Crate") is .Err(_)
+        assert dispatch_roll_container_loot_action(mut srv, "owner", "world", 4, 1000, 4, "chests/test_crate", "Crate") is .Err(_)
+
+        assert srv.stage6.block_entities.get_view(pos).is_none()
+        assert srv.stage6.block_entities.content_revision == rev0
+        assert srv.active_dim == 0u8
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "dispatch_roll_container_loot_action preserves title, typed components, NBT, dirty state, comparator, and overflow count" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay) } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        srv.stage7.loot_reg.insert(rcl_test_table("minecraft:chests/test_crate"))
+        srv.stage7.loot_reg.insert(rcl_test_empty_table("minecraft:chests/empty_crate"))
+        let pos = xb_math.BlockPos.new(2, 64, 3)
+        let cpos = pos.chunk_pos()
+        let rev0 = srv.stage6.block_entities.content_revision
+
+        let res = dispatch_roll_container_loot_action(mut srv, "owner", "world", 2, 64, 3, "chests/test_crate", "Supply Crate")
+        assert res is .Ok(n) && n == 2u64
+        assert srv.stage6.block_entities.content_revision > rev0
+        assert srv.world.chunks.get_view(cpos.pack_long()) is .Some(col) && col.dirty
+
+        let diamond_id = xb_loot.fallback_item_id("minecraft:diamond")
+        let potion_id = xb_loot.fallback_item_id("minecraft:potion")
+        assert srv.stage6.block_entities.get_view(pos) is .Some(.Chest(c))
+            && c.custom_name == "Supply Crate"
+            && c.comparator_signal() > 0u8
+            && c.slots[0].item_id == diamond_id
+            && c.slots[0].count == 3u8
+            && c.slots[1].item_id == potion_id
+            && c.slots[1].count == 1u8
+            && c.slots[1].potion_id == xb_menu.potion_id_of("minecraft:healing")
+
+        let exported = srv.stage6.block_entities.export_chunk_nbt(cpos, .None)
+        assert exported.len() == 1u64
+        assert exported[0].get_str("CustomName") is .Some(cn) && cn == "Supply Crate"
+        if exported[0].get_list("Items") is .Some(items_nbt) {
+            assert items_nbt.len() == 2u64
+            let saw_potion_comp = false
+            if items_nbt.get_compound(1u64) is .Some(ic) {
+                if ic.get_compound("components") is .Some(comps) {
+                    if comps.get_compound("minecraft:potion_contents") is .Some(pc) {
+                        if pc.get_str("potion") is .Some(pn) && pn == "minecraft:healing" {
+                            saw_potion_comp = true
+                        }
+                    }
+                }
+            }
+            assert saw_potion_comp
+        } else {
+            assert false
+        }
+
+        // Empty title preserves existing custom name; empty table inserts zero stacks.
+        let res_empty = dispatch_roll_container_loot_action(mut srv, "owner", "world", 2, 64, 3, "minecraft:chests/empty_crate", "")
+        assert res_empty is .Ok(ne) && ne == 0u64
+        assert srv.stage6.block_entities.get_view(pos) is .Some(.Chest(c2))
+            && c2.custom_name == "Supply Crate"
+
+        // With 26 of 27 slots filled, rolling 2 stacks inserts only 1 and reports true count.
+        let full_pos = xb_math.BlockPos.new(6, 64, 6)
+        let full_chest = xb_block_entities.ContainerBe.new()
+        for si in 0..26u64 {
+            full_chest.slots[si] = xb_menu.ItemStack.new(diamond_id, 1u8, 64u8)
+        }
+        srv.stage6.block_entities.insert(full_pos, xb_block_entities.BlockEntity.Chest(move full_chest))
+        let res_cap = dispatch_roll_container_loot_action(mut srv, "owner", "world", 6, 64, 6, "chests/test_crate", "Nearly Full")
+        assert res_cap is .Ok(nc) && nc == 1u64
+        assert srv.stage6.block_entities.get_view(full_pos) is .Some(.Chest(c3))
+            && c3.custom_name == "Nearly Full"
+            && c3.slots[26].item_id == diamond_id
+            && c3.slots[26].count == 3u8
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "dispatch_roll_container_loot_action isolates managed dimensions and refreshes only active-dim viewers" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        srv.stage7.loot_reg.insert(rcl_test_table("minecraft:chests/test_crate"))
+        assert managed_create(mut srv, "arena_loot", "normal", "flat", 7i64)
+        let .Some(arena_dim) = managed_resolve(srv, "arena_loot") else {
+            assert false
+            return
+        }
+        let alice = join_offline_player(mut srv, hub, "Alice")
+        let bob = join_offline_player(mut srv, hub, "Bob")
+        let pos = xb_math.BlockPos.new(0, 64, 0)
+        let pkey = pos.pack_long()
+        if srv.sessions.remove(alice.raw) is .Some(sa) {
+            sa.open_container_id = 1
+            sa.open_container_kind = OPEN_CONT_CHEST
+            sa.open_container_pos = pkey
+            sa.inventory.open_aux_pos = 0i64
+            srv.sessions.insert(alice.raw, move sa)
+        }
+        apply_plugin_teleport_world(mut srv, bob.raw, "arena_loot", 0.5, -60.0, 0.5, 0.0f32, 0.0f32)
+        flush_pending_console_cmds(mut srv)
+        assert stage10_player_dim(srv.stage10, bob.raw) == arena_dim
+        if srv.sessions.remove(bob.raw) is .Some(sb) {
+            sb.open_container_id = 1
+            sb.open_container_kind = OPEN_CONT_CHEST
+            sb.open_container_pos = pkey
+            sb.inventory.open_aux_pos = 0i64
+            srv.sessions.insert(bob.raw, move sb)
+        }
+        let _ = test_drain_packets(hub, alice)
+        let _ = test_drain_packets(hub, bob)
+
+        let ow_res = dispatch_roll_container_loot_action(mut srv, "owner", "world", 0, 64, 0, "chests/test_crate", "OW Crate")
+        assert ow_res is .Ok(on) && on == 2u64
+        assert !test_drain_packets(hub, alice).is_empty()
+        assert test_drain_packets(hub, bob).is_empty()
+
+        let ar_res = dispatch_roll_container_loot_action(mut srv, "owner", "arena_loot", 0, 64, 0, "chests/test_crate", "Arena Crate")
+        assert ar_res is .Ok(an) && an == 2u64
+        assert srv.active_dim == 0u8
+        assert test_drain_packets(hub, alice).is_empty()
+        assert !test_drain_packets(hub, bob).is_empty()
+        assert srv.stage6.block_entities.get_view(pos) is .Some(.Chest(ow_c)) && ow_c.custom_name == "OW Crate"
+        assert dim_enter(mut srv, arena_dim)
+        assert srv.stage6.block_entities.get_view(pos) is .Some(.Chest(ar_c)) && ar_c.custom_name == "Arena Crate"
+        dim_leave(mut srv)
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}

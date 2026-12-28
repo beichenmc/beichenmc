@@ -1,0 +1,406 @@
+/// Regression tests for range-boundary re-entry, passenger-first bundle ordering,
+/// re-appearing riders on already-tracked vehicles, ACL vanish gating, mob equipment
+/// template preservation, post-despawn dying pose + zero health, and species metadata.
+namespace xb_server
+
+priv fn rr_bundles_balanced(frames: [Vec<u8>]) -> bool fails { xb_proto.ProtoError } {
+    let open = false
+    for i in 0..frames.len() {
+        let (pid, _) = read_pkt_id(frames[i].view_of())?
+        if pid == xb_proto.PLAY_CB_BUNDLE_DELIMITER {
+            open = !open
+        }
+    }
+    !open
+}
+
+priv fn rr_bundle_for_eid(frames: [Vec<u8>], want_eid: i32) -> (bool, Vec<i32>) fails { xb_proto.ProtoError } {
+    let in_bundle = false
+    let cur: Vec<i32> = []
+    let matched = false
+    for i in 0..frames.len() {
+        let (pid, r) = read_pkt_id(frames[i].view_of())?
+        if pid == xb_proto.PLAY_CB_BUNDLE_DELIMITER {
+            if in_bundle {
+                if matched {
+                    return (true, move cur)
+                }
+                cur.clear()
+                in_bundle = false
+            } else {
+                cur.clear()
+                matched = false
+                in_bundle = true
+            }
+        } else if in_bundle {
+            cur.push(pid)
+            if pid == xb_proto.PLAY_CB_ADD_ENTITY {
+                let add = xb_proto.AddEntity.decode(mut r)?
+                if add.id == want_eid {
+                    matched = true
+                }
+            }
+        }
+    }
+    (false, [])
+}
+
+priv fn rr_add_index(frames: [Vec<u8>], want_eid: i32) -> Option<u64> fails { xb_proto.ProtoError } {
+    for i in 0..frames.len() {
+        let (pid, r) = read_pkt_id(frames[i].view_of())?
+        if pid == xb_proto.PLAY_CB_ADD_ENTITY {
+            let add = xb_proto.AddEntity.decode(mut r)?
+            if add.id == want_eid {
+                return .Some(i)
+            }
+        }
+    }
+    .None
+}
+
+priv fn rr_has_remove(frames: [Vec<u8>], want_eid: i32) -> bool fails { xb_proto.ProtoError } {
+    for i in 0..frames.len() {
+        let (pid, r) = read_pkt_id(frames[i].view_of())?
+        if pid == xb_proto.PLAY_CB_REMOVE_ENTITIES {
+            let rem = xb_proto.RemoveEntities.decode(mut r)?
+            for j in 0..rem.entity_ids.len() {
+                if rem.entity_ids[j] == want_eid {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn rr_last_passengers(frames: [Vec<u8>], vehicle_eid: i32) -> Option<Vec<i32>> fails { xb_proto.ProtoError } {
+    let out: Option<Vec<i32>> = .None
+    for i in 0..frames.len() {
+        let (pid, r) = read_pkt_id(frames[i].view_of())?
+        if pid == xb_proto.PLAY_CB_SET_PASSENGERS {
+            let sp = xb_proto.SetPassengers.decode(mut r)?
+            if sp.vehicle_id == vehicle_eid {
+                out = .Some(move sp.passenger_ids)
+            }
+        }
+    }
+    out
+}
+
+priv fn rr_has_id(ids: [i32], want: i32) -> bool {
+    for i in 0..ids.len() {
+        if ids[i] == want {
+            return true
+        }
+    }
+    false
+}
+
+priv fn rr_set_range(mut srv: ServerState, type_id: i32, chunks: u32) {
+    let idx = type_id.to_u64()
+    while srv.stage8.entity_tracking_ranges.len() <= idx {
+        srv.stage8.entity_tracking_ranges.push(8u32)
+    }
+    srv.stage8.entity_tracking_ranges[idx] = chunks
+}
+
+priv fn rr_set_pos(mut srv: ServerState, conn_raw: u64, x: f64, y: f64, z: f64) {
+    if srv.sessions.remove(conn_raw) is .Some(ps) {
+        ps.x = x
+        ps.y = y
+        ps.z = z
+        srv.sessions.insert(conn_raw, move ps)
+    }
+}
+
+priv fn rr_mark_chunk(mut srv: ServerState, conn_raw: u64, cx: i32, cz: i32) {
+    let key = xb_math.ChunkPos.new(cx, cz).pack_long()
+    srv.streamer.restore_loaded_keys(conn_raw, [key])
+}
+
+priv fn rr_meta_for(frames: [Vec<u8>], want_eid: i32) -> Option<xb_proto.SetEntityData> fails { xb_proto.ProtoError } {
+    for i in 0..frames.len() {
+        let (pid, r) = read_pkt_id(frames[i].view_of())?
+        if pid == xb_proto.PLAY_CB_SET_ENTITY_DATA {
+            let md = xb_proto.SetEntityData.decode(mut r)?
+            if md.entity_id == want_eid {
+                return .Some(move md)
+            }
+        }
+    }
+    .None
+}
+
+test "re-entry after far teleport pairs mounted chain passengers-first with balanced bundles" {
+    let cfg = ServerConfig.default()
+    cfg.compression_threshold = -1
+    cfg.view_distance = 8u8
+    let srv = ServerState.minimal(move cfg)
+    srv.stage7.gamerules.do_mob_spawning = false
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    let err_seen = false
+    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs, xb_plugins.HotLoader.Noop, xb_net.NetTransport.Loopback(hub_lay) } {
+      try {
+        let rider = join_offline_player(mut srv, hub, "ReRider")
+        let watcher = join_offline_player(mut srv, hub, "ReWatch")
+        let rider_eid = match srv.sessions.get_view(rider.raw) { .Some(s) => s.entity_id, .None => 0i32 }
+        let horse_tid = s8_entity_type_id(srv.stage8, .Horse)
+        let pig_tid = s8_entity_type_id(srv.stage8, .Pig)
+        rr_set_range(mut srv, horse_tid, 4u32)
+        rr_set_range(mut srv, pig_tid, 4u32)
+        rr_set_range(mut srv, srv.player_entity_type_id, 12u32)
+        rr_set_pos(mut srv, rider.raw, 0.5, -60.0, 0.5)
+        rr_set_pos(mut srv, watcher.raw, 100.5, -60.0, 0.5)
+        rr_mark_chunk(mut srv, watcher.raw, 0, 0)
+
+        let horse_u = srv.stage8.mobs.spawn_mob(.Horse, 0.5, -60.0, 0.5)
+        let pig_u = srv.stage8.mobs.spawn_mob(.Pig, 0.5, -60.0, 0.5)
+        let horse_eid = horse_u.cast_signed()
+        let pig_eid = pig_u.cast_signed()
+        assert s8_mount_entity(mut srv, pig_eid, horse_eid)
+        assert s8_mount_entity(mut srv, rider_eid, pig_eid)
+
+        tr_reconcile_conn_now(mut srv, watcher.raw)
+        assert tr_is_tracked(srv, watcher.raw, horse_eid)
+        assert tr_is_tracked(srv, watcher.raw, pig_eid)
+        assert tr_is_tracked(srv, watcher.raw, rider_eid)
+
+        // Far teleport unpairs all three entities.
+        let _ = drain_s2c(hub, watcher)
+        rr_set_pos(mut srv, watcher.raw, 500.5, -60.0, 0.5)
+        tr_reconcile_conn_now(mut srv, watcher.raw)
+        let away = drain_s2c(hub, watcher)
+        assert !tr_is_tracked(srv, watcher.raw, horse_eid)
+        assert !tr_is_tracked(srv, watcher.raw, pig_eid)
+        assert !tr_is_tracked(srv, watcher.raw, rider_eid)
+        assert rr_has_remove(away.view_of(), horse_eid)?
+        assert rr_has_remove(away.view_of(), pig_eid)?
+        assert rr_has_remove(away.view_of(), rider_eid)?
+
+        // Re-entry at 100b pairs rider -> pig -> horse with SetPassengers and attributes.
+        rr_set_pos(mut srv, watcher.raw, 100.5, -60.0, 0.5)
+        tr_reconcile_conn_now(mut srv, watcher.raw)
+        let back = drain_s2c(hub, watcher)
+        assert tr_is_tracked(srv, watcher.raw, horse_eid)
+        assert tr_is_tracked(srv, watcher.raw, pig_eid)
+        assert tr_is_tracked(srv, watcher.raw, rider_eid)
+        assert rr_bundles_balanced(back.view_of())?
+        let ir = rr_add_index(back.view_of(), rider_eid)? ?? 999u64
+        let ip = rr_add_index(back.view_of(), pig_eid)? ?? 999u64
+        let ih = rr_add_index(back.view_of(), horse_eid)? ?? 999u64
+        assert ir < ip && ip < ih
+        let (fp, p_ids) = rr_bundle_for_eid(back.view_of(), pig_eid)?
+        let (fh, h_ids) = rr_bundle_for_eid(back.view_of(), horse_eid)?
+        assert fp && fh
+        assert rr_has_id(p_ids.view_of(), xb_proto.PLAY_CB_UPDATE_ATTRIBUTES)
+        assert rr_has_id(p_ids.view_of(), xb_proto.PLAY_CB_SET_PASSENGERS)
+        assert rr_has_id(h_ids.view_of(), xb_proto.PLAY_CB_UPDATE_ATTRIBUTES)
+        assert rr_has_id(h_ids.view_of(), xb_proto.PLAY_CB_SET_PASSENGERS)
+      } catch {
+          err => { let _ = err; err_seen = true },
+      }
+    }
+    assert !err_seen
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "unvanishing rider on tracked boat resends SetPassengers and honors ACL op level" {
+    let cfg = ServerConfig.default()
+    cfg.compression_threshold = -1
+    cfg.view_distance = 6u8
+    let srv = ServerState.minimal(move cfg)
+    srv.stage7.gamerules.do_mob_spawning = false
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    let err_seen = false
+    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs, xb_plugins.HotLoader.Noop, xb_net.NetTransport.Loopback(hub_lay) } {
+      try {
+        let rider = join_offline_player(mut srv, hub, "VanRider")
+        let viewer = join_offline_player(mut srv, hub, "LowView")
+        let mod_v = join_offline_player(mut srv, hub, "AclMod")
+        let rider_eid = match srv.sessions.get_view(rider.raw) { .Some(s) => s.entity_id, .None => 0i32 }
+        let mod_uuid = match srv.sessions.get_view(mod_v.raw) { .Some(s) => s.uuid.to_dashed_str(), .None => "" }
+        // Real ACL grants op level 2 even while session.op_level remains 0.
+        srv.access.loaded = true
+        srv.access.ops.push(AcOpEntry { raw: "", uuid: mod_uuid, name: "AclMod", level: 2u8, bypasses_player_limit: false })
+
+        let boat_u = srv.stage8.mobs.spawn_mob(.Boat, 0.5, -60.0, 0.5)
+        let boat_eid = boat_u.cast_signed()
+        assert s8_mount_entity(mut srv, rider_eid, boat_eid)
+        tr_reconcile_all_now(mut srv)
+        assert tr_is_tracked(srv, viewer.raw, boat_eid)
+        assert tr_is_tracked(srv, viewer.raw, rider_eid)
+        assert tr_is_tracked(srv, mod_v.raw, rider_eid)
+
+        // Vanish hides rider from LowView (boat remains tracked), keeps visible to AclMod.
+        let _ = drain_s2c(hub, viewer)
+        srv.vanished_players.insert(rider.raw, 2u8)
+        entity_tracking_tick(mut srv)
+        let hidden = drain_s2c(hub, viewer)
+        assert tr_is_tracked(srv, viewer.raw, boat_eid)
+        assert !tr_is_tracked(srv, viewer.raw, rider_eid)
+        assert rr_has_remove(hidden.view_of(), rider_eid)?
+        assert tr_is_tracked(srv, mod_v.raw, rider_eid)
+
+        // Unvanish re-pairs rider AND resends SetPassengers for already-tracked boat.
+        let _ = srv.vanished_players.remove(rider.raw)
+        entity_tracking_tick(mut srv)
+        let back = drain_s2c(hub, viewer)
+        assert tr_is_tracked(srv, viewer.raw, rider_eid)
+        assert rr_bundles_balanced(back.view_of())?
+        assert rr_add_index(back.view_of(), rider_eid)?.is_some()
+        let pass_opt = rr_last_passengers(back.view_of(), boat_eid)?
+        let pass = pass_opt ?? []
+        assert pass.len() == 1u64 && pass[0] == rider_eid
+      } catch {
+          err => { let _ = err; err_seen = true },
+      }
+    }
+    assert !err_seen
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "mob equipment preserves template stack, death sends zero health after despawn, and species meta matches NBT" {
+    let cfg = ServerConfig.default()
+    cfg.compression_threshold = -1
+    cfg.view_distance = 6u8
+    let srv = ServerState.minimal(move cfg)
+    srv.stage7.gamerules.do_mob_spawning = false
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    let err_seen = false
+    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs, xb_plugins.HotLoader.Noop, xb_net.NetTransport.Loopback(hub_lay) } {
+      try {
+        let viewer = join_offline_player(mut srv, hub, "MetaWatch")
+        let zombie_u = srv.stage8.mobs.spawn_mob(.Zombie, 1.5, -60.0, 0.5)
+        let znbt = xb_nbt.NbtCompound.new()
+        let eq = xb_nbt.NbtCompound.new()
+        let hand = xb_nbt.NbtCompound.new()
+        hand.put_str("id", "minecraft:arrow")
+        hand.put_int("count", 5i32)
+        eq.put_compound("mainhand", move hand)
+        znbt.put_compound("equipment", move eq)
+        srv.stage8.mob_nbt_extra.insert(zombie_u, move znbt)
+        let zeq = s8_make_mob_equipment(srv, zombie_u.cast_signed(), .Zombie, "")
+        assert zeq.entries.len() == 1u64
+        assert zeq.entries[0].stack.count == 5i32
+
+        let tad_u = srv.stage8.mobs.spawn_mob(.Tadpole, 2.5, -60.0, 0.5)
+        let tnbt = xb_nbt.NbtCompound.new()
+        tnbt.put_byte("AgeLocked", 1i8)
+        srv.stage8.mob_nbt_extra.insert(tad_u, move tnbt)
+
+        let panda_u = srv.stage8.mobs.spawn_mob(.Panda, 3.5, -60.0, 0.5)
+        let pnbt = xb_nbt.NbtCompound.new()
+        pnbt.put_int("UnhappyCounter", 40i32)
+        srv.stage8.mob_nbt_extra.insert(panda_u, move pnbt)
+
+        let cow_u = srv.stage8.mobs.spawn_mob(.Cow, 4.5, -60.0, 0.5)
+        let _ = drain_s2c(hub, viewer)
+        tr_reconcile_conn_now(mut srv, viewer.raw)
+        let pair_frames = drain_s2c(hub, viewer)
+
+        let .Some(tmd) = rr_meta_for(pair_frames.view_of(), tad_u.cast_signed())? else {
+            assert false
+            return
+        }
+        let tr = xb_proto.PacketReader.new(tmd.raw_entries.view_of())
+        let saw_locked = false
+        while !tr.is_empty() {
+            let idx = tr.read_u8()?
+            let ser = tr.read_varint()?
+            if idx == 17u8 && ser == 8i32 {
+                saw_locked = tr.read_bool()?
+            } else {
+                let (cont, _, _) = s8_meta_skip_and_is_default(.Tadpole, idx, ser, mut tr)?
+                assert cont
+            }
+        }
+        assert saw_locked
+
+        let .Some(pmd) = rr_meta_for(pair_frames.view_of(), panda_u.cast_signed())? else {
+            assert false
+            return
+        }
+        let pr = xb_proto.PacketReader.new(pmd.raw_entries.view_of())
+        let saw_unhappy = -1i32
+        while !pr.is_empty() {
+            let idx = pr.read_u8()?
+            let ser = pr.read_varint()?
+            if idx == 18u8 && ser == 1i32 {
+                saw_unhappy = pr.read_varint()?
+            } else {
+                let (cont, _, _) = s8_meta_skip_and_is_default(.Panda, idx, ser, mut pr)?
+                assert cont
+            }
+        }
+        assert saw_unhappy == 40i32
+
+        // Post-despawn death metadata must still include Pose.DYING and health 0.0.
+        assert srv.stage8.mobs.despawn_mob(cow_u)
+        s8_broadcast_mob_death(mut srv, cow_u, .Cow, 4.5, -60.0, 0.5)
+        let death_frames = drain_s2c(hub, viewer)
+        let .Some(cmd) = rr_meta_for(death_frames.view_of(), cow_u.cast_signed())? else {
+            assert false
+            return
+        }
+        let cr = xb_proto.PacketReader.new(cmd.raw_entries.view_of())
+        let saw_dying = false
+        let saw_zero_hp = false
+        while !cr.is_empty() {
+            let idx = cr.read_u8()?
+            let ser = cr.read_varint()?
+            if idx == xb_proto.META_POSE && ser == 20i32 {
+                saw_dying = cr.read_varint()? == xb_proto.POSE_DYING
+            } else if idx == xb_proto.META_LIVING_HEALTH && ser == xb_proto.META_SER_FLOAT {
+                saw_zero_hp = cr.read_f32_be()? <= 0.0f32
+            } else {
+                let (cont, _, _) = s8_meta_skip_and_is_default(.Cow, idx, ser, mut cr)?
+                assert cont
+            }
+        }
+        assert saw_dying && saw_zero_hp
+      } catch {
+          err => { let _ = err; err_seen = true },
+      }
+    }
+    assert !err_seen
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "tr_send_add returns false when player session is temporarily detached" {
+    let cfg = ServerConfig.default()
+    cfg.compression_threshold = -1
+    let srv = ServerState.minimal(move cfg)
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs, xb_plugins.HotLoader.Noop, xb_net.NetTransport.Loopback(hub_lay) } {
+        let p1 = join_offline_player(mut srv, hub, "DetViewer")
+        let p2 = join_offline_player(mut srv, hub, "DetTarget")
+        let p1_eid = match srv.sessions.get_view(p1.raw) { .Some(s) => s.entity_id, .None => 0i32 }
+        let .Some(detached) = srv.sessions.remove(p2.raw) else {
+            assert false
+            return
+        }
+        let cand = TrCandidate {
+            eid: detached.entity_id,
+            kind: TR_KIND_PLAYER,
+            type_id: srv.player_entity_type_id,
+            dim: 0u8,
+            x: detached.x,
+            z: detached.z,
+            aux: p2.raw,
+            flags: TR_FLAG_CAMERA_SELF,
+            vanish_see_level: 0u8,
+        }
+        let sent = tr_send_add(mut srv, p1.raw, p1_eid, cand)
+        assert !sent
+        srv.sessions.insert(p2.raw, move detached)
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}

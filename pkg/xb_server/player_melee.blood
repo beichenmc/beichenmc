@@ -1,0 +1,569 @@
+/// Player melee attack, sweeping edge, melee durability, and thorns reflection
+/// handlers extracted from `pvp_bridge.blood`.
+namespace xb_server
+
+priv fn apply_melee_durability(
+    mut srv: ServerState,
+    mut att_s: Session,
+    mut tgt_s: Session,
+    sel: u64,
+    res: xb_combat.DamageResolution,
+    raw_damage: f32,
+) needs { xb_net.NetTransport } {
+    if res.blocked_by_shield || !res.applied {
+        return
+    }
+    if att_s.vitals.gamemode == .Survival && sel < att_s.inventory.slots.len() {
+        let ws = att_s.inventory.slots[sel]
+        if !xb_menu.is_empty(ws) && ws.max_damage > 0u16 {
+            let before_w = xb_menu.clone_stack(ws)
+            let broke = cf_damage_item_slot_session(mut srv, mut att_s, sel, 1u16)
+            if !eq_stacks_equal(before_w, att_s.inventory.slots[sel]) {
+                let _ = xb_menu.bump_state(mut att_s.inventory)
+                let updated = xb_menu.clone_stack(att_s.inventory.slots[sel])
+                let _ = send_container_slot(mut srv, att_s.conn_id, att_s.inventory.state_id, sel.to_i16(), updated)
+                broadcast_player_equipment_slot(mut srv, att_s, sel)
+            }
+            if broke {
+                sync_player_attributes_if_changed(mut srv, mut att_s)
+            }
+        }
+    }
+    if tgt_s.vitals.gamemode == .Survival {
+        let arm_f = std.f32.max(1.0f32, xb_math.floor_f32(raw_damage / 4.0f32).to_f32())
+        let arm_dmg = if arm_f > 65535.0f32 { 65535u16 } else { arm_f.to_u16() }
+        let eq_before = capture_player_equipment_if_observed(srv, tgt_s)
+        let any = false
+        let changed_slots: Vec<u64> = []
+        for slot in xb_menu.SLOT_ARMOR_START..=xb_menu.SLOT_ARMOR_END {
+            let as_st = tgt_s.inventory.slots[slot]
+            if !xb_menu.is_empty(as_st) && as_st.max_damage > 0u16 {
+                let before_a = xb_menu.clone_stack(as_st)
+                let _ = cf_damage_item_slot_session(mut srv, mut tgt_s, slot, arm_dmg)
+                if !eq_stacks_equal(before_a, tgt_s.inventory.slots[slot]) {
+                    changed_slots.push(slot)
+                    any = true
+                }
+            }
+        }
+        if any {
+            let _ = xb_menu.bump_state(mut tgt_s.inventory)
+            for ci in 0..changed_slots.len() {
+                let slot = changed_slots[ci]
+                let upd = xb_menu.clone_stack(tgt_s.inventory.slots[slot])
+                let _ = send_container_slot(mut srv, tgt_s.conn_id, tgt_s.inventory.state_id, slot.to_i16(), upd)
+            }
+            broadcast_player_equipment_diff_snap(mut srv, tgt_s, eq_before.view_of())
+            sync_player_attributes_if_changed(mut srv, mut tgt_s)
+        }
+    }
+}
+
+priv fn apply_sweep_to_others(
+    mut srv: ServerState,
+    attacker_conn_raw: u64,
+    tgt_conn_raw: u64,
+    att_eid: i32,
+    att_x: f64,
+    att_z: f64,
+    tgt_x: f64,
+    tgt_y: f64,
+    tgt_z: f64,
+    sweep_damage: f32,
+    att_name: str,
+) needs { xb_net.NetTransport, xb_plugins.HotLoader } {
+    if !std.f32.is_finite(sweep_damage) || sweep_damage <= 0.0f32 {
+        return
+    }
+    let ids = snapshot_play_conns(srv)
+    for i in 0..ids.len() {
+        let cid = ids[i]
+        if cid == attacker_conn_raw || cid == tgt_conn_raw {
+            continue
+        }
+        let in_range = false
+        let target_eid = -1i32
+        let target_invuln = false
+        let target_iframe_ok = false
+        if srv.sessions.get_view(cid) is .Some(p) {
+            if p.vitals.dead || p.vitals.gamemode == .Spectator
+                || stage10_player_dim(srv.stage10, attacker_conn_raw) != stage10_player_dim(srv.stage10, cid)
+                || !pvp_players_can_fight(srv, attacker_conn_raw, cid) {
+                continue
+            }
+            let dx = p.x - tgt_x
+            let dy = p.y - tgt_y
+            let dz = p.z - tgt_z
+            in_range = dx * dx + dz * dz <= 1.0 && dy >= -1.0 && dy <= 2.0
+            target_eid = p.entity_id
+            target_invuln = p.vitals.gamemode.is_invulnerable()
+            target_iframe_ok = p.hurt_invuln_ticks <= xb_combat.INVULN_THRESHOLD_TICKS || sweep_damage > p.last_hurt_raw
+        }
+        if !in_range {
+            continue
+        }
+        let eff_sweep = sweep_damage
+        if !srv.hot_plugins.is_empty() && !target_invuln && target_iframe_ok {
+            let (sw_dec, sw_edited) = dispatch_plugin_combat_event_detailed(
+                mut srv, xb_api.HOT_EVENT_PLAYER_DAMAGE, cid, attacker_conn_raw,
+                att_name, eff_sweep.to_f64(), "player_attack",
+            )
+            if sw_dec is .Cancel { .. } {
+                continue
+            }
+            let sw_f32 = sw_edited.to_f32()
+            if !std.f32.is_finite(sw_f32) || sw_f32 <= 0.0f32 {
+                continue
+            }
+            eff_sweep = sw_f32
+        }
+        let .Some(vs) = srv.sessions.remove(cid) else { continue }
+        let cur_att_ok = match find_conn_by_entity_id(srv, att_eid) {
+            .Some(ac) => ac == attacker_conn_raw,
+            .None => false,
+        }
+        if vs.vitals.dead || vs.vitals.gamemode == .Spectator || vs.entity_id != target_eid
+            || stage10_player_dim(srv.stage10, attacker_conn_raw) != stage10_player_dim(srv.stage10, cid)
+            || !pvp_players_can_fight(srv, attacker_conn_raw, cid)
+            || !cur_att_ok {
+            srv.sessions.insert(cid, move vs)
+            continue
+        }
+        let hurt = session_hurt_state(srv, vs)
+        let armor = armor_profile_for_damage(srv, vs, .PlayerAttack)
+        let res = xb_combat.apply_hurt_with_iframes(hurt, eff_sweep, .PlayerAttack, armor, .None)
+        let vname = vs.name.clone()
+        if res.applied && res.knockback_allowed {
+            let kb_resist = xb_math.clamp_finite_f32(armor.knockback_resistance, 0.0f32, 1.0f32)
+            let kb_scale = (1.0f32 - kb_resist).to_f64()
+            if kb_scale > 0.0 {
+                let ddx = vs.x - att_x
+                let ddz = vs.z - att_z
+                let d2 = ddx * ddx + ddz * ddz
+                let strength = xb_combat.BASE_KNOCKBACK_STRENGTH * kb_scale
+                let kvx = vs.vel_x * 0.5 + (if d2 > 1.0e-8 { (ddx / d2.sqrt()) * strength } else { 0.0 })
+                let kvz = vs.vel_z * 0.5 + (if d2 > 1.0e-8 { (ddz / d2.sqrt()) * strength } else { 0.0 })
+                let kvy = living_knockback_y(vs.on_ground, vs.vel_y, strength)
+                vs.vel_x = kvx
+                vs.vel_y = kvy
+                vs.vel_z = kvz
+                send_entity_motion_all(mut srv, vs.entity_id, kvx, kvy, kvz)
+            }
+        }
+        apply_hurt_resolution_with_commit(
+            mut srv,
+            mut vs,
+            res,
+            .PlayerAttack,
+            att_eid,
+            att_eid,
+            .Some(xb_proto.WireVec3 { x: att_x, y: tgt_y, z: att_z }),
+            0.0f32,
+            "$vname was slain by $att_name",
+            "player_attack",
+            false,
+        )
+        srv.sessions.insert(cid, move vs)
+    }
+    let mob_targets: Vec<u32> = []
+    {
+        let v = srv.stage8.mobs.hot.view_of()
+        let n = srv.stage8.mobs.hot.len()
+        for idx in 0..n {
+            if !v.alive[idx] {
+                continue
+            }
+            let dx = v.x[idx] - tgt_x
+            let dy = v.y[idx] - tgt_y
+            let dz = v.z[idx] - tgt_z
+            if dx * dx + dz * dz <= 1.5 && dy >= -1.0 && dy <= 2.0 {
+                mob_targets.push(v.entity_id[idx])
+            }
+        }
+    }
+    for i in 0..mob_targets.len() {
+        let meid = mob_targets[i]
+        let _ = hurt_mob(mut srv, meid, MobHit {
+            amount: sweep_damage, kind: .PlayerAttack, attacker: att_eid, direct: att_eid, from_x: att_x, from_z: att_z,
+        })
+    }
+}
+
+priv fn apply_thorns_to_attacker(
+    mut srv: ServerState,
+    attacker_conn_raw: u64,
+    att_eid: i32,
+    defender_conn_raw: u64,
+    defender_eid: i32,
+    defender_name: str,
+    def_x: f64,
+    def_y: f64,
+    def_z: f64,
+    th_dmg: f32,
+) needs { xb_net.NetTransport, xb_plugins.HotLoader } {
+    if !std.f32.is_finite(th_dmg) || th_dmg <= 0.0f32 {
+        return
+    }
+    let eff_dmg = th_dmg
+    if !srv.hot_plugins.is_empty() {
+        let can_dispatch = false
+        if srv.sessions.get_view(attacker_conn_raw) is .Some(av) {
+            can_dispatch = !av.vitals.dead
+                && av.vitals.gamemode != .Spectator
+                && !av.vitals.gamemode.is_invulnerable()
+                && av.entity_id == att_eid
+                && stage10_player_dim(srv.stage10, attacker_conn_raw) == stage10_player_dim(srv.stage10, defender_conn_raw)
+                && (av.hurt_invuln_ticks <= xb_combat.INVULN_THRESHOLD_TICKS || eff_dmg > av.last_hurt_raw)
+        }
+        if !can_dispatch {
+            return
+        }
+        let (th_dec, th_edited) = dispatch_plugin_combat_event_detailed(
+            mut srv,
+            xb_api.HOT_EVENT_PLAYER_DAMAGE,
+            attacker_conn_raw,
+            defender_conn_raw,
+            defender_name,
+            eff_dmg.to_f64(),
+            "thorns",
+        )
+        if th_dec is .Cancel { .. } {
+            return
+        }
+        let th_f32 = th_edited.to_f32()
+        if !std.f32.is_finite(th_f32) || th_f32 <= 0.0f32 {
+            return
+        }
+        eff_dmg = th_f32
+    }
+    let .Some(att_s) = srv.sessions.remove(attacker_conn_raw) else { return }
+    if att_s.vitals.dead
+        || att_s.vitals.gamemode == .Spectator
+        || att_s.entity_id != att_eid
+        || stage10_player_dim(srv.stage10, attacker_conn_raw) != stage10_player_dim(srv.stage10, defender_conn_raw) {
+        srv.sessions.insert(attacker_conn_raw, move att_s)
+        return
+    }
+    let th_hurt = session_hurt_state(srv, att_s)
+    let th_res = xb_combat.apply_hurt_with_iframes(th_hurt, eff_dmg, .Generic, xb_combat.ArmorProfile.empty(), .None)
+    if th_res.applied {
+        broadcast_sound(mut srv, "minecraft:enchant.thorns.hit", xb_proto.SOUND_SRC_PLAYERS, def_x, def_y, def_z, 1.0f32, 1.0f32, .None)
+        let aname = att_s.name.clone()
+        apply_hurt_resolution_with_commit(
+            mut srv,
+            mut att_s,
+            th_res,
+            .Generic,
+            defender_eid,
+            defender_eid,
+            .None,
+            0.0f32,
+            "$aname was pricked to death",
+            "thorns",
+            false,
+        )
+    }
+    sync_session_to_entity_table(mut srv, att_s)
+    flush_player_metadata_if_dirty(mut srv, mut att_s)
+    srv.sessions.insert(attacker_conn_raw, move att_s)
+}
+
+pub fn handle_attack_pkt(
+    mut srv: ServerState,
+    attacker_conn_raw: u64,
+    target_entity_id: i32,
+) needs { xb_net.NetTransport, xb_plugins.HotLoader } {
+    if damage_mob_from_player_attack(mut srv, attacker_conn_raw, target_entity_id) {
+        return
+    }
+    let .Some(target_conn_raw) = find_conn_by_entity_id(srv, target_entity_id) else { return }
+    let .Some(source) = srv.sessions.get_view(attacker_conn_raw) else { return }
+    let .Some(victim) = srv.sessions.get_view(target_conn_raw) else { return }
+    let sel = xb_menu.selected_slot_index(source.inventory)
+    let .Some(weapon_stack) = source.inventory.slots.get_view(sel) else { return }
+    if !ir_can_attack_player(srv, source, attacker_conn_raw, victim, target_conn_raw, weapon_stack) { return }
+    let weapon = weapon_stats_of(srv, weapon_stack)
+    let tks = if source.ticks_since_attack > 2147483647u32 { 2147483647i32 } else { source.ticks_since_attack.to_i32() }
+    if cannot_attack_with_item(
+        minimum_attack_charge(srv, weapon_stack), tks, 5i32, attack_strength_delay(weapon.attack_speed.to_f64()),
+    ) { return }
+    let attacker_eid = source.entity_id
+    if !pvp_players_can_fight(srv, attacker_conn_raw, target_conn_raw) {
+        broadcast_swing(mut srv, attacker_eid, 0, .Some(attacker_conn_raw))
+        return
+    }
+    if srv.stage7.scoreboard.team_of(source.name) is .Some(ta) {
+        if srv.stage7.scoreboard.team_of(victim.name) is .Some(tb) && ta == tb {
+            if srv.stage7.scoreboard.get_team_view(ta) is .Some(tv) && !tv.friendly_fire {
+                broadcast_swing(mut srv, attacker_eid, 0, .Some(attacker_conn_raw))
+                return
+            }
+        }
+    }
+
+    let weapon_name = item_name_by_id(srv, weapon_stack.item_id)
+    let att_feet = block_name_at(srv, source.x, source.y + 0.1, source.z)
+    let att_eyes = block_name_at(srv, source.x, source.y + PLAYER_EYE_HEIGHT, source.z)
+    let in_water = att_feet.contains("water") || att_eyes.contains("water")
+    let on_ladder = att_feet.contains("ladder") || att_feet.contains("vine")
+    let slow_falling = xb_player.has(source.vitals.effects, .SlowFalling)
+    let eff_fall = if slow_falling { 0.0 } else { source.fall_distance }
+
+    let reg = srv.stage7.loot_reg.enchantments
+    let weapon_magic = weapon_damage_bonus(reg, weapon_stack, 0u8)
+    let weapon_fall_bonus = mace_attack_bonus(
+        reg,
+        weapon_name,
+        weapon_stack,
+        eff_fall,
+        slow_falling,
+    )
+    let weapon_breach = weapon_armor_effectiveness(reg, weapon_stack)
+    let att_state = xb_combat.AttackerState {
+        x: source.x,
+        y: source.y,
+        z: source.z,
+        yaw: source.yaw,
+        vx: source.vx_horiz,
+        vz: source.vz_horiz,
+        on_ground: source.on_ground,
+        fall_distance: eff_fall,
+        sprinting: source.sprinting,
+        in_water,
+        on_ladder,
+        blind: xb_player.has(source.vitals.effects, .Blindness),
+        ticks_since_last_attack: source.ticks_since_attack,
+        weapon,
+        sharpness_level: 0u8,
+        knockback_level: xb_menu.enchant_level(weapon_stack, .Knockback),
+        fire_aspect_level: xb_menu.enchant_level(weapon_stack, .FireAspect),
+        sweeping_level: xb_menu.enchant_level(weapon_stack, .SweepingEdge),
+        strength_bonus: xb_player.strength_bonus(source.vitals.effects),
+        weakness_penalty: xb_player.weakness_penalty(source.vitals.effects),
+        enchant_bonus: weapon_magic,
+        fall_bonus: weapon_fall_bonus,
+    }
+    let wind_mul = wind_burst_multiplier(reg, weapon_stack)
+    let swing = xb_combat.prepare_melee(att_state)
+    if !srv.hot_plugins.is_empty() && swing.raw_damage > 0.0f32 && !victim.vitals.gamemode.is_invulnerable() {
+        let attacker_name = source.name.clone()
+        let (decision, edited) = dispatch_plugin_combat_event_detailed(
+            mut srv, xb_api.HOT_EVENT_PLAYER_DAMAGE, target_conn_raw, attacker_conn_raw,
+            attacker_name, swing.raw_damage.to_f64(), "player_attack",
+        )
+        if decision is .Cancel { .. } { return }
+        let ed_f32 = edited.to_f32()
+        if !std.f32.is_finite(ed_f32) || ed_f32 <= 0.0f32 { return }
+        swing.raw_damage = ed_f32
+    }
+
+    // Listener actions can update or remove either participant. Detach only
+    // after dispatch so armor, shields and health reflect the current victim.
+    let .Some(att_s) = srv.sessions.remove(attacker_conn_raw) else { return }
+    let .Some(tgt_s) = srv.sessions.remove(target_conn_raw) else {
+        srv.sessions.insert(attacker_conn_raw, move att_s)
+        return
+    }
+    if att_s.entity_id != attacker_eid || tgt_s.entity_id != target_entity_id
+        || !pvp_players_can_fight(srv, attacker_conn_raw, target_conn_raw) {
+        srv.sessions.insert(attacker_conn_raw, move att_s)
+        srv.sessions.insert(target_conn_raw, move tgt_s)
+        return
+    }
+    if srv.stage7.scoreboard.team_of(att_s.name) is .Some(ta2) {
+        if srv.stage7.scoreboard.team_of(tgt_s.name) is .Some(tb2) && ta2 == tb2 {
+            if srv.stage7.scoreboard.get_team_view(ta2) is .Some(tv2) && !tv2.friendly_fire {
+                srv.sessions.insert(attacker_conn_raw, move att_s)
+                srv.sessions.insert(target_conn_raw, move tgt_s)
+                return
+            }
+        }
+    }
+    let post_reach_ok = false
+    if sel < att_s.inventory.slots.len() {
+        let post_ws = att_s.inventory.slots[sel]
+        post_reach_ok = ir_can_attack_player(srv, att_s, attacker_conn_raw, tgt_s, target_conn_raw, post_ws)
+    }
+    if !post_reach_ok {
+        srv.sessions.insert(attacker_conn_raw, move att_s)
+        srv.sessions.insert(target_conn_raw, move tgt_s)
+        return
+    }
+    broadcast_swing(mut srv, attacker_eid, 0, .Some(attacker_conn_raw))
+    let tgt_hurt = session_hurt_state(srv, tgt_s)
+    tgt_hurt.shield_blocking = session_shield_blocks(srv, tgt_s, .PlayerAttack, att_s.x, att_s.z)
+    let tgt_armor = armor_profile_for_damage(srv, tgt_s, .PlayerAttack)
+    tgt_armor.armor_effectiveness_bonus = weapon_breach
+    let tgt_state = xb_combat.TargetState {
+        entity_id: tgt_s.entity_id,
+        x: tgt_s.x,
+        y: tgt_s.y,
+        z: tgt_s.z,
+        yaw: tgt_s.yaw,
+        hurt: tgt_hurt,
+        armor: tgt_armor,
+        blocks: session_blocks_attacks(srv, tgt_s, .PlayerAttack),
+    }
+
+    let melee = xb_combat.resolve_prepared_melee(att_state, tgt_state, swing)
+    let is_crit = melee.is_crit && !slow_falling
+    att_s.ticks_since_attack = 0u32
+    if melee.sprint_cleared {
+        att_s.sprinting = false
+    }
+    if melee.resolution.applied && melee.fire_ticks > 0u32 {
+        let bt = attr_value_with_base(srv, tgt_s, "minecraft:burning_time", 1.0)
+        let nf = (melee.fire_ticks.to_f64() * bt).floor().to_i32()
+        if nf < 1 {
+            nf = 1
+        }
+        if nf > tgt_s.vitals.fire_ticks {
+            tgt_s.vitals.fire_ticks = nf
+        }
+    }
+    let att_eid = att_s.entity_id
+    let att_name = att_s.name.clone()
+    let att_x = att_s.x
+    let att_y = att_s.y
+    let att_z = att_s.z
+    let att_pos = xb_proto.WireVec3 { x: att_x, y: att_y, z: att_z }
+    let att_yaw = att_s.yaw
+    let tgt_name = tgt_s.name.clone()
+    let tgt_eid = tgt_s.entity_id
+    let tgt_x = tgt_s.x
+    let tgt_y = tgt_s.y
+    let tgt_z = tgt_s.z
+
+    apply_melee_durability(mut srv, mut att_s, mut tgt_s, sel, melee.resolution, melee.raw_damage)
+    if melee.resolution.applied && !att_s.vitals.gamemode.is_invulnerable() {
+        xb_player.add_exhaustion(mut att_s.vitals.food, ATTACK_EXHAUSTION)
+    }
+
+    if melee.resolution.blocked_by_shield {
+        let b10 = (melee.raw_damage * 10.0f32 + 0.5f32).floor().to_i32()
+        if b10 > 0 {
+            award_custom_holder_amount(mut srv, tgt_name, "minecraft:damage_blocked_by_shield", b10)
+        }
+        let (ux, uz) = xb_combat.shield_kb_vector(att_x, att_z, tgt_x, tgt_z)
+        let kvx = ux * 0.5
+        let kvz = uz * 0.5
+        tgt_s.vel_x = kvx
+        tgt_s.vel_y = 0.0
+        tgt_s.vel_z = kvz
+        send_entity_motion_all(mut srv, tgt_eid, kvx, 0.0, kvz)
+    } else if melee.resolution.knockback_allowed {
+        let kb_resist = xb_math.clamp_finite_f32(tgt_armor.knockback_resistance, 0.0f32, 1.0f32)
+        let kb_scale = (1.0f32 - kb_resist).to_f64()
+        if kb_scale > 0.0 {
+            let base_str = xb_combat.BASE_KNOCKBACK_STRENGTH * kb_scale
+            let kvy = living_knockback_y(tgt_s.on_ground, tgt_s.vel_y, base_str)
+            let extra_lvl = att_state.knockback_level.to_f64() + (if melee.sprint_cleared { 1.0 } else { 0.0 })
+            if extra_lvl > 0.0 {
+                kvy = living_knockback_y(
+                    tgt_s.on_ground,
+                    kvy,
+                    extra_lvl * xb_combat.ENCHANT_KNOCKBACK_PER_LEVEL * kb_scale,
+                )
+            }
+            let kvx = tgt_s.vel_x * 0.5 + melee.kb_vx
+            let kvz = tgt_s.vel_z * 0.5 + melee.kb_vz
+            tgt_s.vel_x = kvx
+            tgt_s.vel_y = kvy
+            tgt_s.vel_z = kvz
+            send_entity_motion_all(mut srv, tgt_eid, kvx, kvy, kvz)
+        }
+    }
+
+    if melee.resolution.applied && is_crit {
+        srv.writer.clear()
+        xb_proto.Animate { entity_id: tgt_eid, action: xb_proto.ANIMATE_CRIT }.encode(mut srv.writer)
+        tr_broadcast_to_trackers_and_conn(mut srv, tgt_eid, tgt_s.conn_id.raw, xb_proto.PLAY_CB_ANIMATE)
+    }
+    let sweep_active = melee.resolution.applied && melee.is_sweep
+    if melee.sprint_cleared {
+        broadcast_sound(mut srv, "minecraft:entity.player.attack.knockback", xb_proto.SOUND_SRC_PLAYERS, att_x, att_y, att_z, 1.0f32, 1.0f32, .None)
+    } else if melee.resolution.applied && is_crit {
+        broadcast_sound(mut srv, "minecraft:entity.player.attack.crit", xb_proto.SOUND_SRC_PLAYERS, att_x, att_y, att_z, 1.0f32, 1.0f32, .None)
+    } else if sweep_active {
+        broadcast_sound(mut srv, "minecraft:entity.player.attack.sweep", xb_proto.SOUND_SRC_PLAYERS, att_x, att_y, att_z, 1.0f32, 1.0f32, .None)
+    } else if melee.damage_scale > 0.9f32 {
+        broadcast_sound(mut srv, "minecraft:entity.player.attack.strong", xb_proto.SOUND_SRC_PLAYERS, att_x, att_y, att_z, 1.0f32, 1.0f32, .None)
+    } else {
+        broadcast_sound(mut srv, "minecraft:entity.player.attack.weak", xb_proto.SOUND_SRC_PLAYERS, att_x, att_y, att_z, 1.0f32, 1.0f32, .None)
+    }
+    if !melee.resolution.blocked_by_shield && !melee.resolution.applied {
+        broadcast_sound(mut srv, "minecraft:entity.player.attack.nodamage", xb_proto.SOUND_SRC_PLAYERS, att_x, att_y, att_z, 1.0f32, 1.0f32, .None)
+    }
+    if sweep_active {
+        apply_sweep_to_others(
+            mut srv,
+            attacker_conn_raw,
+            target_conn_raw,
+            att_eid,
+            att_x,
+            att_z,
+            tgt_x,
+            tgt_y,
+            tgt_z,
+            melee.sweep_damage,
+            att_name,
+        )
+    }
+
+    // The damage resolver needs the current attacking session for kill credit
+    // and the weapon component, before durability changes or destroys the item.
+    srv.sessions.insert(attacker_conn_raw, move att_s)
+    apply_hurt_resolution_to_session(
+        mut srv,
+        mut tgt_s,
+        melee.resolution,
+        .PlayerAttack,
+        att_eid,
+        att_eid,
+        .Some(att_pos),
+        att_yaw,
+        "$tgt_name was slain by $att_name",
+    )
+    let .Some(att_s) = srv.sessions.remove(attacker_conn_raw) else {
+        srv.sessions.insert(target_conn_raw, move tgt_s)
+        return
+    }
+    if melee.resolution.applied {
+        adv_on_player_hurt_entity_session(mut srv, att_s, tgt_eid, .PlayerAttack, melee.raw_damage, melee.resolution.final_damage, melee.resolution.blocked_by_shield, att_eid, att_eid)
+        if melee.resolution.died {
+            adv_on_player_killed_entity_session(mut srv, att_s, tgt_eid, .PlayerAttack, att_eid, att_eid)
+        }
+    }
+    let th_dmg: f32 = 0.0f32
+    let def_x = tgt_s.x
+    let def_y = tgt_s.y
+    let def_z = tgt_s.z
+    if melee.resolution.applied && !melee.resolution.blocked_by_shield {
+        let th_slot: Vec<u64> = Vec.with_capacity(1)
+        th_slot.push(0u64)
+        th_dmg = roll_thorns(mut srv, mut tgt_s, mut th_slot)
+    }
+    post_piercing_attack(mut srv, mut att_s, sel)
+    if melee.resolution.applied && wind_mul > 0.0f32 && eff_fall >= 1.5 {
+        wind_burst_explosion(mut srv, att_eid, att_s.x, att_s.y, att_s.z, wind_mul)
+    }
+    sync_session_to_entity_table(mut srv, att_s)
+    flush_player_metadata_if_dirty(mut srv, mut att_s)
+    flush_player_metadata_if_dirty(mut srv, mut tgt_s)
+    srv.sessions.insert(attacker_conn_raw, move att_s)
+    srv.sessions.insert(target_conn_raw, move tgt_s)
+    if th_dmg > 0.0f32 {
+        apply_thorns_to_attacker(
+            mut srv,
+            attacker_conn_raw,
+            att_eid,
+            target_conn_raw,
+            tgt_eid,
+            tgt_name,
+            def_x,
+            def_y,
+            def_z,
+            th_dmg,
+        )
+    }
+}

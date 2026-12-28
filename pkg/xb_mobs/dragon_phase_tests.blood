@@ -1,0 +1,444 @@
+/// Integration-style tests for the authoritative dragon phase dispatcher.
+namespace xb_mobs
+
+priv fn dpt_world_flat(height: u32) -> xb_world_core.WorldMap {
+    let world = xb_world_core.WorldMap.new()
+    let layers: Vec<xb_world_core.FlatLayer> = [
+        xb_world_core.FlatLayer.new(1u32, height),
+    ]
+    let spec = xb_world_core.FlatSpec.custom(0i32, 8u64, 0u32, move layers)
+    for cx in -4i32..=4i32 {
+        for cz in -4i32..=4i32 {
+            let _ = world.get_or_generate_flat(xb_math.ChunkPos.new(cx, cz), spec)
+        }
+    }
+    world
+}
+
+priv fn dpt_put_chunk(mut world: xb_world_core.WorldMap, cx: i32, cz: i32, height: u32) {
+    let layers: Vec<xb_world_core.FlatLayer> = [
+        xb_world_core.FlatLayer.new(1u32, height),
+    ]
+    let spec = xb_world_core.FlatSpec.custom(0i32, 8u64, 0u32, move layers)
+    let chunk = xb_world_core.generate_flat_chunk(xb_math.ChunkPos.new(cx, cz), spec)
+    world.insert_chunk(move chunk)
+}
+
+priv fn dpt_phase_changes(evs: MobTickEvents, eid: u32, want_phase: u8) -> u64 {
+    let n = 0u64
+    for i in 0..evs.events.len() {
+        if evs.events[i] is .DragonPhaseChanged { entity_id, phase } {
+            if entity_id == eid && phase == want_phase {
+                n += 1u64
+            }
+        }
+    }
+    n
+}
+
+priv fn dpt_breath_count(evs: MobTickEvents, eid: u32, want_end: bool) -> u64 {
+    let n = 0u64
+    for i in 0..evs.events.len() {
+        if evs.events[i] is .DragonBreath { entity_id, origin, end } {
+            if entity_id == eid && end == want_end {
+                let _ = origin
+                n += 1u64
+            }
+        }
+    }
+    n
+}
+
+test "dragon phase clocks are independent and hovering keeps its first target" {
+    let world = dpt_world_flat(64u32)
+    let state = DragonState.new()
+    let players: Vec<PlayerSnapshot> = []
+    let rng = xb_loot.LootRandom.new(11i64, 0i64)
+    let out1 = MobTickEvents.new()
+    let p1 = dragon_advance(
+        mut state,
+        10u8,
+        5u32,
+        1.0,
+        80.0,
+        2.0,
+        0.0f32,
+        world,
+        players.view_of(),
+        mut rng,
+        mut out1,
+    )
+    assert p1 == 10u8
+    assert state.age == 1u64
+    assert state.ticks == 1u32
+    assert state.has_target
+    assert state.tx == 1.0 && state.ty == 80.0 && state.tz == 2.0
+    assert out1.events.is_empty()
+
+    let out2 = MobTickEvents.new()
+    let p2 = dragon_advance(
+        mut state,
+        10u8,
+        5u32,
+        4.0,
+        82.0,
+        -3.0,
+        30.0f32,
+        world,
+        players.view_of(),
+        mut rng,
+        mut out2,
+    )
+    assert p2 == 10u8
+    assert state.age == 2u64
+    assert state.ticks == 2u32
+    assert state.tx == 1.0 && state.ty == 80.0 && state.tz == 2.0
+    assert out2.events.is_empty()
+}
+
+test "dragon sitting attack timer prefers the previous tick count and resets the phase clock" {
+    let world = dpt_world_flat(64u32)
+    let state = DragonState.new()
+    let players: Vec<PlayerSnapshot> = []
+    let rng = xb_loot.LootRandom.new(17i64, 0i64)
+    dragon_begin(mut state, 7u8)
+    for _ in 0u32..40u32 {
+        let out = MobTickEvents.new()
+        let ph = dragon_advance(
+            mut state,
+            7u8,
+            9u32,
+            0.5,
+            64.0,
+            0.5,
+            0.0f32,
+            world,
+            players.view_of(),
+            mut rng,
+            mut out,
+        )
+        assert ph == 7u8
+        assert out.events.is_empty()
+    }
+    assert state.age == 40u64
+    assert state.ticks == 40u32
+
+    let out = MobTickEvents.new()
+    let ph = dragon_advance(
+        mut state,
+        7u8,
+        9u32,
+        0.5,
+        64.0,
+        0.5,
+        0.0f32,
+        world,
+        players.view_of(),
+        mut rng,
+        mut out,
+    )
+    assert ph == 5u8
+    assert state.age == 41u64
+    assert state.ticks == 1u32
+    assert state.flame_count == 1u32
+    assert dpt_phase_changes(out, 9u32, 5u8) == 1u64
+}
+
+test "dragon strafe returns to holding when the attack target is lost" {
+    let world = dpt_world_flat(64u32)
+    let state = DragonState.new()
+    dragon_begin(mut state, 1u8)
+    state.attack_target = 77u32
+    let players: Vec<PlayerSnapshot> = []
+    let rng = xb_loot.LootRandom.new(19i64, 0i64)
+    let out = MobTickEvents.new()
+    let ph = dragon_advance(
+        mut state,
+        1u8,
+        9u32,
+        0.5,
+        64.0,
+        0.5,
+        0.0f32,
+        world,
+        players.view_of(),
+        mut rng,
+        mut out,
+    )
+    assert ph == 0u8
+    assert state.attack_target == 77u32
+    assert dpt_phase_changes(out, 9u32, 0u8) == 1u64
+
+    let dead_state = DragonState.new()
+    dragon_begin(mut dead_state, 1u8)
+    dead_state.attack_target = 77u32
+    let dead_players: Vec<PlayerSnapshot> = []
+    let dead = PlayerSnapshot.new(77u32, 5.5, 64.0, 0.5)
+    dead.alive = false
+    dead_players.push(dead)
+    let out2 = MobTickEvents.new()
+    let ph2 = dragon_advance(
+        mut dead_state,
+        1u8,
+        10u32,
+        0.5,
+        64.0,
+        0.5,
+        0.0f32,
+        world,
+        dead_players.view_of(),
+        mut rng,
+        mut out2,
+    )
+    assert ph2 == 0u8
+    assert dpt_phase_changes(out2, 10u32, 0u8) == 1u64
+}
+
+test "dragon interrupted scanning holds until the scan timeout then takes off" {
+    let world = dpt_world_flat(64u32)
+    let state = DragonState.new()
+    dragon_begin(mut state, 6u8)
+    let near: Vec<PlayerSnapshot> = [
+        PlayerSnapshot.new(31u32, 5.5, 64.0, 0.5),
+    ]
+    let gone: Vec<PlayerSnapshot> = []
+    let rng = xb_loot.LootRandom.new(23i64, 0i64)
+
+    for _ in 0u32..5u32 {
+        let out = MobTickEvents.new()
+        let ph = dragon_advance(
+            mut state,
+            6u8,
+            41u32,
+            0.5,
+            64.0,
+            0.5,
+            0.0f32,
+            world,
+            near.view_of(),
+            mut rng,
+            mut out,
+        )
+        assert ph == 6u8
+    }
+    for _ in 5u32..99u32 {
+        let out = MobTickEvents.new()
+        let ph = dragon_advance(
+            mut state,
+            6u8,
+            41u32,
+            0.5,
+            64.0,
+            0.5,
+            0.0f32,
+            world,
+            gone.view_of(),
+            mut rng,
+            mut out,
+        )
+        assert ph == 6u8
+    }
+    assert state.age == 99u64
+    assert state.ticks == 99u32
+
+    let out = MobTickEvents.new()
+    let ph = dragon_advance(
+        mut state,
+        6u8,
+        41u32,
+        0.5,
+        64.0,
+        0.5,
+        0.0f32,
+        world,
+        gone.view_of(),
+        mut rng,
+        mut out,
+    )
+    assert ph == 4u8
+    assert state.age == 100u64
+    assert dpt_phase_changes(out, 41u32, 4u8) == 1u64
+}
+
+test "dragon progresses from scanning to takeoff with no ring chunks and no player" {
+    let world = xb_world_core.WorldMap.new()
+    let state = DragonState.new()
+    dragon_begin(mut state, 6u8)
+    let players: Vec<PlayerSnapshot> = []
+    let rng = xb_loot.LootRandom.new(29i64, 0i64)
+    for _ in 0u32..99u32 {
+        let out = MobTickEvents.new()
+        let ph = dragon_advance(
+            mut state,
+            6u8,
+            43u32,
+            0.5,
+            66.0,
+            0.5,
+            0.0f32,
+            world,
+            players.view_of(),
+            mut rng,
+            mut out,
+        )
+        assert ph == 6u8
+    }
+    let out = MobTickEvents.new()
+    let ph = dragon_advance(
+        mut state,
+        6u8,
+        43u32,
+        0.5,
+        66.0,
+        0.5,
+        0.0f32,
+        world,
+        players.view_of(),
+        mut rng,
+        mut out,
+    )
+    assert ph == 4u8
+    assert dpt_phase_changes(out, 43u32, 4u8) == 1u64
+}
+
+test "dragon fourth flame exits to takeoff and spawns plus cleans the breath" {
+    let world = dpt_world_flat(64u32)
+    let state = DragonState.new()
+    state.flame_count = 3u32
+    dragon_begin(mut state, 5u8)
+    assert state.flame_count == 4u32
+    let players: Vec<PlayerSnapshot> = []
+    let rng = xb_loot.LootRandom.new(31i64, 0i64)
+    for tick in 1u32..=199u32 {
+        let out = MobTickEvents.new()
+        let ph = dragon_advance(
+            mut state,
+            5u8,
+            77u32,
+            0.5,
+            66.0,
+            0.5,
+            45.0f32,
+            world,
+            players.view_of(),
+            mut rng,
+            mut out,
+        )
+        assert ph == 5u8
+        if tick == 10u32 {
+            assert dpt_breath_count(out, 77u32, false) == 1u64
+            assert dpt_breath_count(out, 77u32, true) == 0u64
+        } else {
+            assert dpt_breath_count(out, 77u32, false) == 0u64
+        }
+    }
+    assert state.ticks == 199u32
+    let out = MobTickEvents.new()
+    let ph = dragon_advance(
+        mut state,
+        5u8,
+        77u32,
+        0.5,
+        66.0,
+        0.5,
+        45.0f32,
+        world,
+        players.view_of(),
+        mut rng,
+        mut out,
+    )
+    assert ph == 4u8
+    assert state.flame_count == 4u32
+    assert !state.first_tick
+    assert dpt_breath_count(out, 77u32, true) == 1u64
+    assert dpt_phase_changes(out, 77u32, 4u8) == 1u64
+}
+
+test "dragon landing retries missing chunks and enters scanning on arrival" {
+    let world = xb_world_core.WorldMap.new()
+    let state = DragonState.new()
+    dragon_begin(mut state, 3u8)
+    let players: Vec<PlayerSnapshot> = []
+    let rng = xb_loot.LootRandom.new(37i64, 0i64)
+    let out = MobTickEvents.new()
+    let ph = dragon_advance(
+        mut state,
+        3u8,
+        88u32,
+        0.5,
+        64.0,
+        0.5,
+        0.0f32,
+        world,
+        players.view_of(),
+        mut rng,
+        mut out,
+    )
+    assert ph == 3u8
+    assert !state.has_target
+    assert out.events.is_empty()
+
+    dpt_put_chunk(mut world, 0i32, 0i32, 64u32)
+    let out2 = MobTickEvents.new()
+    let ph2 = dragon_advance(
+        mut state,
+        3u8,
+        88u32,
+        0.5,
+        64.0,
+        0.5,
+        0.0f32,
+        world,
+        players.view_of(),
+        mut rng,
+        mut out2,
+    )
+    assert ph2 == 6u8
+    assert state.flame_count == 0u32
+    assert !state.has_target
+    assert dpt_phase_changes(out2, 88u32, 6u8) == 1u64
+}
+
+test "dragon strafe charges and fires one dragon fireball toward its target" {
+    let world = dpt_world_flat(64u32)
+    let state = DragonState.new()
+    dragon_begin(mut state, 1u8)
+    let players: Vec<PlayerSnapshot> = [
+        PlayerSnapshot.new(77u32, 0.5, 64.0, 10.5),
+    ]
+    state.attack_target = 77u32
+    let rng = xb_loot.LootRandom.new(41i64, 0i64)
+    let shots = 0u64
+    let final_phase = 1u8
+    for _ in 1u32..=8u32 {
+        let out = MobTickEvents.new()
+        let ph = dragon_advance(
+            mut state,
+            1u8,
+            55u32,
+            0.5,
+            64.0,
+            0.5,
+            180.0f32,
+            world,
+            players.view_of(),
+            mut rng,
+            mut out,
+        )
+        for i in 0..out.events.len() {
+            if out.events[i] is .DragonFireball { attacker_id, target_id, origin, target_pos } {
+                assert attacker_id == 55u32
+                assert target_id == 77u32
+                assert target_pos.2 == 10.5
+                let _ = origin
+                shots += 1u64
+            }
+        }
+        final_phase = ph
+        if ph == 0u8 {
+            break
+        }
+    }
+    assert shots == 1u64
+    assert final_phase == 0u8
+}

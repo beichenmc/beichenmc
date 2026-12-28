@@ -65,15 +65,22 @@ pub fn enderman_is_kind(srv: ServerState, ueid: u32) -> bool {
 }
 
 /// `WorldMap` holding dimension `dim` in the current active-dimension layout.
-priv fn er_world(srv: ServerState, dim: u8) -> view xb_world_core.WorldMap {
+priv fn er_world(srv: ServerState, dim: u8) -> Option<view xb_world_core.WorldMap> {
     if dim == srv.active_dim {
-        return srv.world
+        return .Some(srv.world)
     }
     let slot = if dim == 0u8 { srv.active_dim } else { dim }
     if slot == 1u8 {
-        srv.stage10.nether_world
+        .Some(srv.stage10.nether_world)
+    } else if slot == 2u8 {
+        .Some(srv.stage10.end_world)
+    } else if slot >= MANAGED_SLOT_MIN {
+        match srv.stage10.managed.get_view(slot) {
+            .Some(ml) => .Some(ml.world),
+            .None => .None,
+        }
     } else {
-        srv.stage10.end_world
+        .None
     }
 }
 
@@ -430,6 +437,9 @@ priv fn er_player_stares(
     gaze_y: f64,
     conn_raw: u64,
 ) -> bool {
+    if ml_dim_code(stage10_player_dim(srv.stage10, conn_raw)) != dim {
+        return false
+    }
     let px: f64 = 0.0
     let py: f64 = 0.0
     let pz: f64 = 0.0
@@ -472,8 +482,10 @@ priv fn er_player_stares(
     if dx * dx + dy * dy + dz * dz > 16384.0f64 {
         return false
     }
-    let world = er_world(srv, dim)
-    xb_ai.has_line_of_sight(world, srv.stage8.node_table, px, eye_y, pz, ex, gaze_y, ez)
+    match er_world(srv, dim) {
+        .Some(world) => xb_ai.has_line_of_sight(world, srv.stage8.node_table, px, eye_y, pz, ex, gaze_y, ez),
+        .None => false,
+    }
 }
 
 priv fn er_valid_player_session(srv: ServerState, target_id: u32, dim: u8) -> Option<u64> {
@@ -488,7 +500,7 @@ priv fn er_valid_player_session(srv: ServerState, target_id: u32, dim: u8) -> Op
     } else {
         return .None
     }
-    if s8_dim_to_u8(stage10_player_dim(srv.stage10, cid)) != dim {
+    if ml_dim_code(stage10_player_dim(srv.stage10, cid)) != dim {
         return .None
     }
     .Some(cid)
@@ -527,7 +539,7 @@ priv fn er_find_staring_player(
         let cd2: f64 = 0.0
         if srv.sessions.get_view(cid) is .Some(p) {
             if !p.vitals.dead && !p.vitals.gamemode.is_invulnerable() {
-                if s8_dim_to_u8(stage10_player_dim(srv.stage10, cid)) == dim {
+                if ml_dim_code(stage10_player_dim(srv.stage10, cid)) == dim {
                     if srv.stage8.rider_vehicle.lookup(p.entity_id) is .Some(vid) {
                         if vid == ueid {
                             continue
@@ -580,7 +592,7 @@ priv fn er_random_teleport_landing(
     let spec = xb_mobs.mob_spec(.Enderman)
     let w = spec.width
     let h = spec.height
-    let wb = srv.stage7.world_border
+    let wb = wb_for_dim(srv, dim_of_code(dim))
     let half = xb_rules.WorldBorder.current_size(wb, srv.tick) * 0.5
     let lim = 29999984.0f64
     let min_x = std.f64.max(wb.center_x - half, -lim)
@@ -597,7 +609,7 @@ priv fn er_random_teleport_landing(
     if !dim_has_chunk(srv, dim, chunk) {
         return .None
     }
-    let min_y = ns_min_y(dim)
+    let min_y = managed_height_bounds(srv, dim_of_code(dim)).0
     let landed = false
     let landing = xb_math.BlockPos.new(bx, by, bz)
     while by > min_y {
@@ -618,10 +630,15 @@ priv fn er_random_teleport_landing(
     if er_state_in_tag(srv, landing_state, ER_TELEPORT_AVOID_TAG) {
         return .None
     }
-    if xb_mobs.mob_box_collides(er_world(srv, dim), srv.stage8.node_table, cx, y, cz, w, h) {
-        return .None
+    let (world_ok, blocked) = match er_world(srv, dim) {
+        .Some(world) => (
+            true,
+            xb_mobs.mob_box_collides(world, srv.stage8.node_table, cx, y, cz, w, h)
+                || xb_mobs.mob_box_in_liquid(world, srv.stage8.node_table, cx, y, cz, w, h),
+        ),
+        .None => (false, true),
     }
-    if xb_mobs.mob_box_in_liquid(er_world(srv, dim), srv.stage8.node_table, cx, y, cz, w, h) {
+    if !world_ok || blocked {
         return .None
     }
     // No cell of the target box may sit in the avoidance tag.
@@ -857,7 +874,7 @@ priv fn er_cell_has_no_living_entity(srv: ServerState, dim: u8, ueid: u32, pos: 
             if p.vitals.dead {
                 continue
             }
-            if s8_dim_to_u8(stage10_player_dim(srv.stage10, cid)) != dim {
+            if ml_dim_code(stage10_player_dim(srv.stage10, cid)) != dim {
                 continue
             }
             let half = 0.3f64
@@ -907,6 +924,16 @@ priv fn er_set_block_world(
 ) -> bool needs { xb_net.NetTransport } {
     if dim == srv.active_dim {
         return set_block_and_propagate(mut srv, pos, state)
+    }
+    if dim >= MANAGED_SLOT_MIN {
+        let resume = dim_suspend(mut srv)
+        let ok = false
+        if dim_enter(mut srv, dim_of_code(dim)) {
+            ok = set_block_and_propagate(mut srv, pos, state)
+            dim_leave(mut srv)
+        }
+        dim_resume(mut srv, resume)
+        return ok
     }
     smp_set_block_dim(mut srv, dim, pos, state)
 }
@@ -960,20 +987,30 @@ priv fn er_take_leave_goals(mut srv: ServerState, ueid: u32, dim: u8, row: u64) 
         if !(below_top >= 1.0f32) {
             return
         }
-        if !xb_blocks.can_survive(er_world(srv, dim), srv.stage6.blocks, pos, carried) {
+        let can_place = match er_world(srv, dim) {
+            .Some(world) => xb_blocks.can_survive(world, srv.stage6.blocks, pos, carried),
+            .None => false,
+        }
+        if !can_place {
             return
         }
         if !er_cell_has_no_living_entity(srv, dim, ueid, pos) {
             return
         }
-        let placed = xb_blocks.update_shape(
-            er_world(srv, dim),
-            srv.stage6.blocks,
-            pos,
-            carried,
-            xb_math.Direction.Down,
-            below_st,
-        )
+        let placed_opt: Option<u32> = match er_world(srv, dim) {
+            .Some(world) => .Some(xb_blocks.update_shape(
+                world,
+                srv.stage6.blocks,
+                pos,
+                carried,
+                xb_math.Direction.Down,
+                below_st,
+            )),
+            .None => .None,
+        }
+        let .Some(placed) = placed_opt else {
+            return
+        }
         if er_state_is_air(srv, placed) {
             return
         }
@@ -1236,15 +1273,18 @@ priv fn er_post_one(mut srv: ServerState, ueid: u32) needs { xb_net.NetTransport
     // 1. Water/rain sensitivity (`LivingEntity.aiStep`): hurt 1 drown when in
     // water or rain; the hurt tail teleports 90% of the time.
     if srv.stage8.mobs.pos_of(ueid) is .Some(pos0) {
-        let in_water = xb_mobs.mob_box_in_water(
-            er_world(srv, dim),
-            srv.stage8.node_table,
-            pos0.0,
-            pos0.1,
-            pos0.2,
-            spec.width,
-            spec.height,
-        )
+        let in_water = match er_world(srv, dim) {
+            .Some(world) => xb_mobs.mob_box_in_water(
+                world,
+                srv.stage8.node_table,
+                pos0.0,
+                pos0.1,
+                pos0.2,
+                spec.width,
+                spec.height,
+            ),
+            .None => false,
+        }
         let in_rain = false
         if dim == 0u8 && srv.stage7.weather.raining {
             in_rain = er_can_see_sky(
@@ -1512,9 +1552,9 @@ priv fn sh_one(mut srv: ServerState, ueid: u32) needs { xb_net.NetTransport } {
         return
     }
     // `Shulker.teleportSomewhere`: 5 attempts in ±8 around the current cell.
-    let min_y = ns_min_y(dim)
+    let min_y = managed_height_bounds(srv, dim_of_code(dim)).0
     let spec = xb_mobs.mob_spec(.Shulker)
-    let wb = srv.stage7.world_border
+    let wb = wb_for_dim(srv, dim_of_code(dim))
     for _ in 0u64..5u64 {
         let ox = srv.stage8.rng.next_int_bounded(17) - 8i32
         let oy = srv.stage8.rng.next_int_bounded(17) - 8i32
@@ -1532,7 +1572,18 @@ priv fn sh_one(mut srv: ServerState, ueid: u32) needs { xb_net.NetTransport } {
         let cx = target.x.to_f64() + 0.5f64
         let cy = target.y.to_f64() + 1.0e-6f64
         let cz = target.z.to_f64() + 0.5f64
-        if xb_mobs.mob_box_collides(er_world(srv, dim), srv.stage8.node_table, cx, cy, cz, spec.width - 2.0e-6f64, spec.height - 2.0e-6f64) {
+        let (sh_world_ok, sh_collides) = match er_world(srv, dim) {
+            .Some(world) => (
+                true,
+                xb_mobs.mob_box_collides(world, srv.stage8.node_table, cx, cy, cz, spec.width - 2.0e-6f64, spec.height - 2.0e-6f64),
+            ),
+            .None => (false, true),
+        }
+        if !sh_world_ok {
+            srv.stage8.shulker_state.insert(ueid, st)
+            return
+        }
+        if sh_collides {
             continue
         }
         let face: u8 = 0u8

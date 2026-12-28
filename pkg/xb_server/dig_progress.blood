@@ -1,0 +1,1435 @@
+/// Vanilla MC 26.4 block-interaction reach, adventure/game-master restrictions,
+/// world-border guards, survival mining progress, delayed destroy, and ack/resync helpers.
+/// Integrated directly into `Session.dig_*`, `handle_player_dig_action`, `wi_tick_dig`,
+/// `handle_use_item_on_vanilla`, `handle_use_item_vanilla`, `handle_creative_slot_pkt`,
+/// and `use_on.blood` sign handlers.
+namespace xb_server
+
+/// `ServerPlayer.BLOCK_INTERACTION_DISTANCE_VERIFICATION_BUFFER`.
+pub const DP_BLOCK_INTERACTION_BUFFER: f64 = 1.0
+/// `SignBlockEntity.playerIsTooFarAwayToEdit` distance buffer beyond `block_interaction_range`.
+pub const DP_SIGN_EDITOR_DISTANCE_BUFFER: f64 = 4.0
+/// `ServerGamePacketListenerImpl.handleUseItemOn` strict hit-offset limit per axis.
+pub const DP_HIT_LOCATION_LIMIT: f64 = 1.0000001
+/// Creative mode `block_interaction_range` bonus (`ServerPlayer`).
+priv const DP_CREATIVE_BLOCK_RANGE_BONUS: f64 = 0.5
+priv const DP_MIN_SCALE: f64 = 0.0625
+priv const DP_MAX_SCALE: f64 = 16.0
+/// High bit of `Session.dig_face` marking a pending delayed destroy when `dig_active == false`.
+/// Stored in existing `Session.dig_*` fields (persisted by `hot_restart_codec.blood`).
+/// Note: `Session` holds one dig slot, so starting a new dig on a different block clears a
+/// prior delayed destroy overlay rather than tracking both concurrently.
+pub const DP_DELAYED_FLAG: u8 = 0x80u8
+priv const DP_FACE_MASK: u8 = 0x07u8
+/// Sentinel stored in `Session.dig_expected_ticks` when a delayed destroy reached >= 1.0
+/// while plugin/native break hooks are active and awaits a `HotLoader` caller flush.
+priv const DP_DELAYED_READY_HOOKS: i32 = -1
+/// Maximum Unicode code points allowed per sign line (`ServerboundSignUpdatePacket`).
+pub const DP_SIGN_MAX_LINE_CHARS: u64 = 384u64
+
+// ---------------------------------------------------------------------------
+// Attributes, pose-aware eye height, block extents reach, and world border
+// ---------------------------------------------------------------------------
+
+priv fn dp_has_attr_modifier(srv: ServerState, eid: i32, attr: str, mod_id: str) -> bool {
+    srv.stage7.attr_modifiers.contains(s7_attr_modifier_key(eid, attr, mod_id))
+}
+
+/// Evaluates `attr` using `default_val` when unset (unlike `s7_attr_default`, which
+/// returns `0.0` for attributes such as `block_break_speed`).
+pub fn dp_attr_value_with_default(
+    srv: ServerState,
+    eid: i32,
+    attr: str,
+    default_val: f64,
+) -> f64 {
+    let base = srv.stage7.player_attributes.lookup(s7_attr_key(eid, attr)) ?? default_val
+    let prefix = "${s7_attr_key(eid, attr)}|"
+    let keys = srv.stage7.attr_modifiers.keys_view()
+    let add_sum = 0.0
+    let mult_base = 0.0
+    let mult_total = 1.0
+    for i in 0..keys.len() {
+        let k = keys[i]
+        if k.starts_with(prefix) {
+            if srv.stage7.attr_modifiers.get_view(k) is .Some(pair) {
+                let op = pair.0.clone()
+                let amt = pair.1
+                if op == "add_value" {
+                    add_sum += amt
+                } else if op == "add_multiplied_base" {
+                    mult_base += amt
+                } else if op == "add_multiplied_total" {
+                    mult_total *= (1.0 + amt)
+                }
+            }
+        }
+    }
+    let val = ((base + add_sum) * (1.0 + mult_base)) * mult_total
+    if std.f64.is_finite(val) { val } else { default_val }
+}
+
+priv fn dp_pose_eye_height_base(pose: i32) -> f64 {
+    if pose == xb_proto.POSE_CROUCHING {
+        1.27
+    } else if pose == xb_proto.POSE_SLEEPING {
+        0.2
+    } else if pose == xb_proto.POSE_SWIMMING
+        || pose == xb_proto.POSE_SPIN_ATTACK
+        || pose == xb_proto.POSE_FALL_FLYING
+    {
+        0.4
+    } else {
+        1.62
+    }
+}
+
+pub fn dp_eye_height_for_fields(srv: ServerState, eid: i32, pose: i32) -> f64 {
+    let raw_scale = dp_attr_value_with_default(srv, eid, "scale", 1.0)
+    let scale = if !std.f64.is_finite(raw_scale) {
+        1.0
+    } else if raw_scale < DP_MIN_SCALE {
+        DP_MIN_SCALE
+    } else if raw_scale > DP_MAX_SCALE {
+        DP_MAX_SCALE
+    } else {
+        raw_scale
+    }
+    dp_pose_eye_height_base(pose) * scale
+}
+
+pub fn dp_eye_height(srv: ServerState, s: Session) -> f64 {
+    dp_eye_height_for_fields(srv, s.entity_id, compute_session_pose(s))
+}
+
+pub fn dp_block_interaction_range_for_fields(
+    srv: ServerState,
+    eid: i32,
+    gm: xb_player.GameMode,
+) -> f64 {
+    let range = dp_attr_value_with_default(srv, eid, "block_interaction_range", 4.5)
+    if range < 0.0 {
+        range = 0.0
+    }
+    if gm == .Creative
+        && !dp_has_attr_modifier(srv, eid, "block_interaction_range", "minecraft:creative_mode_block_range")
+        && !dp_has_attr_modifier(srv, eid, "block_interaction_range", "creative_mode_block_range")
+    {
+        range += DP_CREATIVE_BLOCK_RANGE_BONUS
+    }
+    range
+}
+
+pub fn dp_block_interaction_range(srv: ServerState, s: Session) -> f64 {
+    dp_block_interaction_range_for_fields(srv, s.entity_id, s.vitals.gamemode)
+}
+
+/// `new AABB(pos).distanceToSqr(eye) < (block_range + buffer)^2`.
+/// Strict `<` also rejects NaN/infinite coordinates.
+pub fn dp_within_block_range_raw(
+    ex: f64,
+    ey: f64,
+    ez: f64,
+    block_range: f64,
+    pos: xb_math.BlockPos,
+    buffer: f64,
+) -> bool {
+    let max_range = block_range + buffer
+    if !std.f64.is_finite(ex) || !std.f64.is_finite(ey) || !std.f64.is_finite(ez)
+        || !std.f64.is_finite(max_range) || max_range < 0.0
+    {
+        return false
+    }
+    let min_x = pos.x.to_f64()
+    let min_y = pos.y.to_f64()
+    let min_z = pos.z.to_f64()
+    let dx = std.f64.max(0.0, std.f64.max(min_x - ex, ex - (min_x + 1.0)))
+    let dy = std.f64.max(0.0, std.f64.max(min_y - ey, ey - (min_y + 1.0)))
+    let dz = std.f64.max(0.0, std.f64.max(min_z - ez, ez - (min_z + 1.0)))
+    dx * dx + dy * dy + dz * dz < max_range * max_range
+}
+
+pub fn dp_within_block_range_for_fields(
+    srv: ServerState,
+    eid: i32,
+    gm: xb_player.GameMode,
+    px: f64,
+    py: f64,
+    pz: f64,
+    pose: i32,
+    pos: xb_math.BlockPos,
+    buffer: f64,
+) -> bool {
+    let eye_h = dp_eye_height_for_fields(srv, eid, pose)
+    let block_range = dp_block_interaction_range_for_fields(srv, eid, gm)
+    dp_within_block_range_raw(px, py + eye_h, pz, block_range, pos, buffer)
+}
+
+pub fn dp_within_block_range(
+    srv: ServerState,
+    s: Session,
+    pos: xb_math.BlockPos,
+    buffer: f64,
+) -> bool {
+    dp_within_block_range_for_fields(
+        srv,
+        s.entity_id,
+        s.vitals.gamemode,
+        s.x,
+        s.y,
+        s.z,
+        compute_session_pose(s),
+        pos,
+        buffer,
+    )
+}
+
+/// Validates `ServerboundUseItemOn` cursor offsets are strictly within 1.0000001
+/// of the block center on every axis (rejecting NaN and infinities).
+pub fn dp_valid_hit_location(hit: xb_proto.BlockHitResult) -> bool {
+    let ox = (hit.cursor_x.to_f64() - 0.5).abs()
+    let oy = (hit.cursor_y.to_f64() - 0.5).abs()
+    let oz = (hit.cursor_z.to_f64() - 0.5).abs()
+    ox < DP_HIT_LOCATION_LIMIT && oy < DP_HIT_LOCATION_LIMIT && oz < DP_HIT_LOCATION_LIMIT
+}
+
+/// `WorldBorder.isWithinBounds(BlockPos)`: half-open `[min_x, max_x) x [min_z, max_z)`
+/// tested against the block's integer `(x, z)` corner (matching Rust `border.rs:233-241`).
+pub fn dp_world_border_contains_block(srv: ServerState, pos: xb_math.BlockPos) -> bool {
+    let wb = wb_for_dim(srv, s8_u8_to_dim(srv.active_dim))
+    let half = wb.current_size(srv.tick) * 0.5
+    let bx = pos.x.to_f64()
+    let bz = pos.z.to_f64()
+    bx >= (wb.center_x - half) && bx < (wb.center_x + half)
+        && bz >= (wb.center_z - half) && bz < (wb.center_z + half)
+}
+
+// ---------------------------------------------------------------------------
+// Permissions, restrictions, creative tool/slot rules, and adventure predicates
+// ---------------------------------------------------------------------------
+
+/// `Player.canUseGameMasterBlocks` block set (matches Rust `place.rs:323-334` and `xb_blocks`).
+pub fn dp_is_game_master_block(block_name: str) -> bool {
+    let n = strip_mc_prefix(block_name)
+    n == "command_block"
+        || n == "chain_command_block"
+        || n == "repeating_command_block"
+        || n == "structure_block"
+        || n == "jigsaw"
+        || n == "test_block"
+        || n == "test_instance_block"
+}
+
+pub fn dp_can_use_game_master_blocks(s: Session) -> bool {
+    s.op_level >= 2u8 && s.vitals.gamemode == .Creative
+}
+
+pub fn dp_may_build(s: Session) -> bool {
+    s.vitals.gamemode == .Survival || s.vitals.gamemode == .Creative
+}
+
+pub fn dp_has_any_hand_item(s: Session) -> bool {
+    let sel = xb_menu.selected_slot_index(s.inventory)
+    let main_has = sel < s.inventory.slots.len() && !xb_menu.is_empty(s.inventory.slots[sel])
+    let off_has = xb_menu.SLOT_OFFHAND < s.inventory.slots.len()
+        && !xb_menu.is_empty(s.inventory.slots[xb_menu.SLOT_OFFHAND])
+    main_has || off_has
+}
+
+priv fn dp_held_main_stack(s: Session) -> xb_menu.ItemStack {
+    let sel = xb_menu.selected_slot_index(s.inventory)
+    if sel < s.inventory.slots.len() {
+        xb_menu.clone_stack(s.inventory.slots[sel])
+    } else {
+        xb_menu.ItemStack.empty()
+    }
+}
+
+priv fn dp_held_main_name(srv: ServerState, stack: xb_menu.ItemStack) -> str {
+    if xb_menu.is_empty(stack) {
+        ""
+    } else {
+        item_name_by_id(srv, stack.item_id)
+    }
+}
+
+/// `Tool.canDestroyBlocksInCreative` from `minecraft:tool` (default `true`).
+/// Falls back to MC 26.4 creative-no-break weapons when `item_components` is unloaded.
+pub fn dp_can_destroy_in_creative(
+    srv: ServerState,
+    stack: xb_menu.ItemStack,
+    item_name: str,
+) -> bool {
+    if xb_menu.is_empty(stack) {
+        return true
+    }
+    if item_component_tag(srv, stack, "minecraft:tool") is .Some(tag) {
+        if tag is xb_nbt.NbtTag.Compound(tc) {
+            return match tc.get_view("can_destroy_blocks_in_creative") {
+                .Some(xb_nbt.NbtTag.Byte(b)) => b != 0i8,
+                .Some(xb_nbt.NbtTag.Int(i)) => i != 0,
+                .Some(xb_nbt.NbtTag.Short(sh)) => sh != 0i16,
+                _ => true,
+            }
+        }
+        return true
+    }
+    if srv.item_components.is_empty() {
+        let n = strip_mc_prefix(item_name)
+        if n.ends_with("_sword") || n == "trident" || n == "mace" {
+            return false
+        }
+    }
+    true
+}
+
+priv fn dp_block_entry_matches(
+    srv: ServerState,
+    entry: str,
+    block_name: str,
+    state_id: u32,
+) -> bool {
+    if entry.is_empty() {
+        return false
+    }
+    if entry.starts_with("#") {
+        let raw_tag = entry[1..entry.len()].clone()
+        let full_tag = if raw_tag.contains(":") { raw_tag } else { "minecraft:$raw_tag" }
+        if srv.tags is .Some(tags) {
+            let bid = srv.stage6.blocks.block_id_of_state(state_id)
+            return tags.tag_contains("minecraft:block", full_tag, bid)
+        }
+        return false
+    }
+    let want = if entry.contains(":") { entry.clone() } else { "minecraft:$entry" }
+    let have = if block_name.contains(":") { block_name.clone() } else { "minecraft:$block_name" }
+    want == have
+}
+
+priv fn dp_single_block_predicate_matches(
+    srv: ServerState,
+    pred: view xb_nbt.NbtCompound,
+    block_name: str,
+    state_id: u32,
+) -> bool {
+    let blocks_ok = match pred.get_view("blocks") {
+        .Some(xb_nbt.NbtTag.String(s)) => dp_block_entry_matches(srv, s.clone(), block_name, state_id),
+        .Some(xb_nbt.NbtTag.List(list)) => {
+            let matched = false
+            for i in 0..list.len() {
+                if list.get_str(i) is .Some(entry) {
+                    if dp_block_entry_matches(srv, entry, block_name, state_id) {
+                        matched = true
+                        break
+                    }
+                }
+            }
+            matched
+        },
+        .None => false,
+        _ => false,
+    }
+    if !blocks_ok {
+        return false
+    }
+    if pred.get_view("state") is .Some(xb_nbt.NbtTag.Compound(sc)) {
+        let keys = sc.keys_view()
+        for i in 0..keys.len() {
+            let k = keys[i]
+            let want_opt: Option<str> = match sc.get_view(k) {
+                .Some(xb_nbt.NbtTag.String(sv)) => .Some(sv.clone()),
+                .Some(xb_nbt.NbtTag.Int(iv)) => .Some("$iv"),
+                .Some(xb_nbt.NbtTag.Byte(bv)) => .Some(if bv != 0i8 { "true" } else { "false" }),
+                _ => .None,
+            }
+            let .Some(want) = want_opt else { return false }
+            let .Some(have) = s6_prop_value(srv, state_id, k) else { return false }
+            if have != want {
+                return false
+            }
+        }
+    }
+    true
+}
+
+priv fn dp_predicate_tag_matches(
+    srv: ServerState,
+    tag: xb_nbt.NbtTag,
+    block_name: str,
+    state_id: u32,
+) -> bool {
+    match tag {
+        xb_nbt.NbtTag.Compound(c) => {
+            if c.get_view("predicates") is .Some(xb_nbt.NbtTag.List(list)) {
+                for i in 0..list.len() {
+                    if list.get_view(i) is .Some(xb_nbt.NbtTag.Compound(p)) {
+                        if dp_single_block_predicate_matches(srv, p, block_name, state_id) {
+                            return true
+                        }
+                    }
+                }
+                return false
+            }
+            dp_single_block_predicate_matches(srv, c, block_name, state_id)
+        },
+        xb_nbt.NbtTag.List(list) => {
+            for i in 0..list.len() {
+                if list.get_view(i) is .Some(xb_nbt.NbtTag.Compound(p)) {
+                    if dp_single_block_predicate_matches(srv, p, block_name, state_id) {
+                        return true
+                    }
+                }
+            }
+            false
+        },
+        _ => false,
+    }
+}
+
+pub fn dp_adventure_predicate_matches(
+    srv: ServerState,
+    stack: xb_menu.ItemStack,
+    component_key: str,
+    block_name: str,
+    state_id: u32,
+) -> bool {
+    if xb_menu.is_empty(stack) {
+        return false
+    }
+    let .Some(tag) = item_component_tag(srv, stack, component_key) else {
+        return false
+    }
+    dp_predicate_tag_matches(srv, tag, block_name, state_id)
+}
+
+/// `Player.blockActionRestricted`: Spectator is always restricted; Survival/Creative
+/// are unrestricted; Adventure requires held main-hand `minecraft:can_break` match.
+pub fn dp_block_action_restricted(
+    srv: ServerState,
+    s: Session,
+    pos: xb_math.BlockPos,
+    state_id: u32,
+) -> bool {
+    let _ = pos
+    if s.vitals.gamemode == .Spectator {
+        return true
+    }
+    if dp_may_build(s) {
+        return false
+    }
+    let held = dp_held_main_stack(s)
+    let block_name = s6_block_name_for_state(srv, state_id)
+    !dp_adventure_predicate_matches(srv, held, "minecraft:can_break", block_name, state_id)
+}
+
+/// `Player.mayUseItemAt`: `mayBuild`, or `minecraft:can_place_on` matches clicked block.
+pub fn dp_may_use_item_at(
+    srv: ServerState,
+    s: Session,
+    stack: xb_menu.ItemStack,
+    clicked_pos: xb_math.BlockPos,
+    clicked_state: u32,
+) -> bool {
+    let _ = clicked_pos
+    if dp_may_build(s) {
+        return true
+    }
+    let block_name = s6_block_name_for_state(srv, clicked_state)
+    dp_adventure_predicate_matches(srv, stack, "minecraft:can_place_on", block_name, clicked_state)
+}
+
+/// Sanitizes an incoming `SetCreativeModeSlot` stack: rejects counts above the item's
+/// `max_stack_size` (capped at 99) and strips restricted NBT components for non-OP players.
+pub fn dp_validate_creative_stack(
+    srv: ServerState,
+    s: Session,
+    mut stack: xb_menu.ItemStack,
+) -> bool {
+    if xb_menu.is_empty(stack) {
+        return true
+    }
+    let max_allowed = menu_item_max_stack(srv, stack.item_id, 64u8)
+    if max_allowed > 99u8 {
+        max_allowed = 99u8
+    }
+    if max_allowed == 0u8 {
+        max_allowed = 1u8
+    }
+    if stack.count > max_allowed {
+        return false
+    }
+    if stack.max_stack > max_allowed {
+        stack.max_stack = max_allowed
+    }
+    if s.op_level < 2u8 {
+        let _ = stack.components.swap_remove("minecraft:entity_data")
+        let _ = stack.components.swap_remove("minecraft:block_entity_data")
+        let _ = stack.components.swap_remove("minecraft:custom_data")
+        let _ = stack.components.swap_remove("minecraft:bucket_entity_data")
+    }
+    true
+}
+
+/// Strips `§` (`U+00A7`), ASCII control bytes (`< 0x20`), and `0x7F`, and caps at `max_chars`
+/// Unicode scalar values without splitting multibyte UTF-8 sequences.
+pub fn dp_sanitize_sign_line(raw: str, max_chars: u64) -> str {
+    let n = raw.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0u64
+    let chars: u64 = 0u64
+    while i < n && chars < max_chars {
+        let b = raw.byte(i)
+        if b < 0x20u8 || b == 0x7Fu8 {
+            i += 1u64
+        } else if b == 0xC2u8 && i + 1u64 < n && raw.byte(i + 1u64) == 0xA7u8 {
+            i += 2u64
+        } else if (b & 0x80u8) == 0u8 {
+            out.push_byte(b)
+            i += 1u64
+            chars += 1u64
+        } else {
+            let seq_len: u64 = if (b & 0xE0u8) == 0xC0u8 {
+                2u64
+            } else if (b & 0xF0u8) == 0xE0u8 {
+                3u64
+            } else if (b & 0xF8u8) == 0xF0u8 {
+                4u64
+            } else {
+                1u64
+            }
+            if i + seq_len <= n {
+                for j in 0..seq_len {
+                    out.push_byte(raw.byte(i + j))
+                }
+                i += seq_len
+                chars += 1u64
+            } else {
+                break
+            }
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+// ---------------------------------------------------------------------------
+// Mining speed, destroy progress, tool wear, and packet ordering helpers
+// ---------------------------------------------------------------------------
+
+/// `(float)Math.pow(0.3, amplifier + 1)` (MC 26.3+ `Player.getDestroySpeed`).
+pub fn dp_mining_fatigue_scale(amplifier: i32) -> f32 {
+    if amplifier < 0 {
+        return 1.0f32
+    }
+    if amplifier >= 20 {
+        return 0.0f32
+    }
+    let res: f64 = 1.0
+    for _ in 0..(amplifier + 1) {
+        res *= 0.3f64
+    }
+    res.to_f32()
+}
+
+priv fn dp_base_destroy_speed(meta: xb_blocks.BlockMeta, tool: xb_blocks.ToolSpec) -> f32 {
+    if tool.kind != xb_blocks.ToolKind.Hand && tool.kind == meta.preferred_tool {
+        tool.tier.speed_multiplier()
+    } else if tool.kind == xb_blocks.ToolKind.Shears && meta.kind == xb_blocks.BlockKind.OakLeaves {
+        15.0f32
+    } else if tool.kind == xb_blocks.ToolKind.Sword && meta.kind == xb_blocks.BlockKind.OakLeaves {
+        1.5f32
+    } else {
+        1.0f32
+    }
+}
+
+priv fn dp_compound_f32(c: view xb_nbt.NbtCompound, key: str) -> Option<f32> {
+    let .Some(tag) = c.get_cloned(key) else { return .None }
+    let .Some(v) = xb_nbt.NbtTag.as_f64(tag) else { return .None }
+    .Some(v.to_f32())
+}
+
+priv fn dp_tool_rule_uses_tag(rc: view xb_nbt.NbtCompound) -> bool {
+    match rc.get_view("blocks") {
+        .Some(xb_nbt.NbtTag.String(s)) => s.clone().starts_with("#"),
+        .Some(xb_nbt.NbtTag.List(list)) => {
+            for i in 0..list.len() {
+                if list.get_str(i) is .Some(entry) {
+                    if entry.starts_with("#") {
+                        return true
+                    }
+                }
+            }
+            false
+        },
+        _ => false,
+    }
+}
+
+priv fn dp_tool_blocks_match(
+    srv: ServerState,
+    rc: view xb_nbt.NbtCompound,
+    block_name: str,
+    state_id: u32,
+) -> bool {
+    match rc.get_view("blocks") {
+        .Some(xb_nbt.NbtTag.String(s)) => dp_block_entry_matches(srv, s.clone(), block_name, state_id),
+        .Some(xb_nbt.NbtTag.List(list)) => {
+            for i in 0..list.len() {
+                if list.get_str(i) is .Some(entry) {
+                    if dp_block_entry_matches(srv, entry, block_name, state_id) {
+                        return true
+                    }
+                }
+            }
+            false
+        },
+        .Some(xb_nbt.NbtTag.IntArray(ids)) => {
+            let bid = srv.stage6.blocks.block_id_of_state(state_id).cast_signed()
+            for i in 0..ids.len() {
+                if ids[i] == bid {
+                    return true
+                }
+            }
+            false
+        },
+        _ => false,
+    }
+}
+
+priv fn dp_tool_mineable_tag(kind: xb_blocks.ToolKind) -> str {
+    match kind {
+        .Pickaxe => "minecraft:mineable/pickaxe",
+        .Axe => "minecraft:mineable/axe",
+        .Shovel => "minecraft:mineable/shovel",
+        .Hoe => "minecraft:mineable/hoe",
+        _ => "",
+    }
+}
+
+/// Vanilla `Tool.getMiningSpeed` (matches Rust `mc_loot::tool_mining_speed`):
+/// first matching `minecraft:tool` rule carrying `speed` wins, then
+/// `default_mining_speed` (default `1.0`). Falls back to `xb_blocks` metadata
+/// and `minecraft:mineable/*` tags when component rules are absent or block
+/// tags are unloaded.
+priv fn dp_tool_mining_speed(
+    srv: ServerState,
+    stack: xb_menu.ItemStack,
+    block_name: str,
+    state_id: u32,
+    meta: xb_blocks.BlockMeta,
+    tool: xb_blocks.ToolSpec,
+) -> f32 {
+    if !xb_menu.is_empty(stack) {
+        if item_component_tag(srv, stack, "minecraft:tool") is .Some(xb_nbt.NbtTag.Compound(tc)) {
+            let has_rules = false
+            let has_tag_rule = false
+            if tc.get_view("rules") is .Some(xb_nbt.NbtTag.List(rules)) {
+                has_rules = !rules.is_empty()
+                for i in 0..rules.len() {
+                    if rules.get_view(i) is .Some(xb_nbt.NbtTag.Compound(rc)) {
+                        if dp_compound_f32(rc, "speed") is .Some(sp) {
+                            if dp_tool_rule_uses_tag(rc) {
+                                has_tag_rule = true
+                            }
+                            if dp_tool_blocks_match(srv, rc, block_name, state_id) {
+                                return sp
+                            }
+                        }
+                    }
+                }
+            }
+            let has_tags = srv.tags.is_some()
+            if has_tags || !has_tag_rule {
+                if dp_compound_f32(tc, "default_mining_speed") is .Some(def_sp) {
+                    return def_sp
+                }
+                if has_rules {
+                    return 1.0f32
+                }
+            }
+        }
+    }
+    let base = dp_base_destroy_speed(meta, tool)
+    if base > 1.0f32 {
+        return base
+    }
+    let mine_tag = dp_tool_mineable_tag(tool.kind)
+    if !mine_tag.is_empty() {
+        if srv.tags is .Some(tags) {
+            let bid = srv.stage6.blocks.block_id_of_state(state_id)
+            if tags.tag_contains("minecraft:block", mine_tag, bid) {
+                return tool.tier.speed_multiplier()
+            }
+        }
+    }
+    base
+}
+
+priv fn dp_eye_in_water(srv: ServerState, s: Session) -> bool {
+    let eye_pos = xb_math.BlockPos.new(
+        xb_math.floor_f64(s.x),
+        xb_math.floor_f64(s.y + dp_eye_height(srv, s)),
+        xb_math.floor_f64(s.z),
+    )
+    let eye_state = srv.world.get_block(eye_pos)
+    let fs = srv.stage6.fluids.table.fluid_of(eye_state)
+    fs.kind == xb_fluids.FluidKind.Water && !fs.is_empty()
+}
+
+/// Exact Rust `Player.getDestroySpeed` / `BlockBehaviour.getDestroyProgress`.
+pub fn dp_destroy_progress(
+    srv: ServerState,
+    s: Session,
+    state_id: u32,
+    held_name: str,
+    held_stack: xb_menu.ItemStack,
+) -> f32 {
+    if state_id == 0u32 {
+        return 1.0f32
+    }
+    let block_name = s6_block_name_for_state(srv, state_id)
+    let meta = srv.stage6.blocks.meta(state_id)
+    if meta.hardness < 0.0f32 || wi_is_unbreakable_name(block_name) || dp_is_game_master_block(block_name) {
+        return 0.0f32
+    }
+    if meta.hardness == 0.0f32 {
+        return 1.0f32
+    }
+    let tool = wi_tool_spec(held_name, held_stack)
+    let speed = dp_tool_mining_speed(srv, held_stack, block_name, state_id, meta, tool)
+    if speed > 1.0f32 {
+        if tool.efficiency_lvl > 0u8 {
+            let el = tool.efficiency_lvl.to_f32()
+            speed += el * el + 1.0f32
+        }
+        let attr_eff = dp_attr_value_with_default(srv, s.entity_id, "mining_efficiency", 0.0)
+        if attr_eff != 0.0 {
+            speed += attr_eff.to_f32()
+        }
+    }
+    let haste_opt = xb_player.amplifier_of(s.vitals.effects, .Haste)
+    let conduit_opt = xb_player.amplifier_of(s.vitals.effects, .ConduitPower)
+    if haste_opt.is_some() || conduit_opt.is_some() {
+        let amp: i32 = 0
+        if haste_opt is .Some(ha) {
+            amp = ha.to_i32()
+        }
+        if conduit_opt is .Some(ca) {
+            if haste_opt.is_none() || ca.to_i32() > amp {
+                amp = ca.to_i32()
+            }
+        }
+        speed *= 1.0f32 + (amp + 1).to_f32() * 0.2f32
+    }
+    if xb_player.amplifier_of(s.vitals.effects, .MiningFatigue) is .Some(fa) {
+        speed *= dp_mining_fatigue_scale(fa.to_i32())
+    }
+    let break_speed_attr = dp_attr_value_with_default(srv, s.entity_id, "block_break_speed", 1.0)
+    speed *= break_speed_attr.to_f32()
+    if dp_eye_in_water(srv, s) {
+        let sub = dp_attr_value_with_default(srv, s.entity_id, "submerged_mining_speed", 0.2)
+        if has_aqua_affinity(srv, s)
+            && !dp_has_attr_modifier(srv, s.entity_id, "submerged_mining_speed", "minecraft:enchantment.aqua_affinity")
+            && !dp_has_attr_modifier(srv, s.entity_id, "submerged_mining_speed", "enchantment.aqua_affinity")
+        {
+            sub *= 5.0
+            if sub > 1.0 {
+                sub = 1.0
+            }
+        }
+        speed *= sub.to_f32()
+    }
+    if !s.on_ground {
+        speed /= 5.0f32
+    }
+    let divisor = if xb_blocks.can_harvest_drops(meta, tool.kind, tool.tier) {
+        30.0f32
+    } else {
+        100.0f32
+    }
+    speed / meta.hardness / divisor
+}
+
+pub fn dp_expected_ticks(progress: f32) -> i32 {
+    if progress <= 0.0f32 {
+        return 0
+    }
+    if progress >= 1.0f32 {
+        return 1
+    }
+    let ticks = xb_math.ceil_f64(1.0 / progress.to_f64() - 1.0e-6)
+    if ticks <= 1 { 1 } else { ticks }
+}
+
+priv fn dp_stage_from_progress(progress: f32) -> i32 {
+    let raw = (progress * 10.0f32).to_i32()
+    if raw < 0 { 0 } else if raw > 9 { 9 } else { raw }
+}
+
+pub fn dp_is_shears_zero_hardness_block(block_name: str) -> bool {
+    let n = strip_mc_prefix(block_name)
+    n == "tripwire" || n == "short_grass" || n == "tall_grass" || n == "fern"
+        || n == "large_fern" || n == "dead_bush" || n == "seagrass" || n == "tall_seagrass"
+        || n == "hanging_roots" || n == "nether_sprouts" || n == "twisting_vines"
+        || n == "twisting_vines_plant" || n == "weeping_vines" || n == "weeping_vines_plant"
+        || n == "cave_vines" || n == "cave_vines_plant" || n == "pale_hanging_moss"
+        || n == "bush" || n == "firefly_bush" || n == "short_dry_grass"
+        || n == "tall_dry_grass" || n == "leaf_litter"
+}
+
+pub fn dp_tool_damage_per_block(srv: ServerState, stack: xb_menu.ItemStack) -> u16 {
+    if item_component_tag(srv, stack, "minecraft:tool") is .Some(xb_nbt.NbtTag.Compound(tc)) {
+        let dmg: i32 = match tc.get_view("damage_per_block") {
+            .Some(xb_nbt.NbtTag.Int(v)) => v,
+            .Some(xb_nbt.NbtTag.Short(v)) => v.to_i32(),
+            .Some(xb_nbt.NbtTag.Byte(v)) => v.to_i32(),
+            _ => 1,
+        }
+        return if dmg <= 0 { 0u16 } else if dmg > 65535 { 65535u16 } else { dmg.to_u16() }
+    }
+    1u16
+}
+
+priv fn dp_is_double_half_block(block_name: str) -> bool {
+    let n = strip_mc_prefix(block_name)
+    n.ends_with("_door") || n == "sunflower" || n == "lilac" || n == "rose_bush"
+        || n == "peony" || n == "tall_grass" || n == "large_fern"
+        || n == "pitcher_plant" || n == "tall_seagrass"
+}
+
+priv fn dp_has_block_break_hook(srv: ServerState) -> bool {
+    !srv.hot_plugins.is_empty()
+        || (srv.native_host_box != 0u64
+            && (srv.native_events_mask & xb_native_abi.EVENT_MASK_BLOCK_BREAK) != 0u64)
+}
+
+priv fn dp_has_delayed_destroy(s: Session) -> bool {
+    !s.dig_active && (s.dig_face & DP_DELAYED_FLAG) != 0u8
+}
+
+priv fn dp_ack_if_nonneg(
+    mut srv: ServerState,
+    conn_id: xb_net.ConnId,
+    sequence: i32,
+) needs { xb_net.NetTransport } {
+    if sequence >= 0 {
+        let _ = send_block_changed_ack(mut srv, conn_id, sequence)
+    }
+}
+
+/// Immediately sends the authoritative block state at `pos` to `conn_id` so the
+/// client sees any rollback or update BEFORE `BlockChangedAck`.
+pub fn dp_send_block_update_to(
+    mut srv: ServerState,
+    conn_id: xb_net.ConnId,
+    pos: xb_math.BlockPos,
+) needs { xb_net.NetTransport } {
+    if srv.world.get_chunk_view(pos.chunk_pos()).is_some() {
+        let state_id = srv.world.get_block(pos)
+        srv.writer.clear()
+        xb_proto.BlockUpdate { pos, state_id }.encode(mut srv.writer)
+        let _ = send_packet_from_writer(mut srv, conn_id, xb_proto.PLAY_CB_BLOCK_UPDATE)
+    }
+}
+
+pub fn dp_clear_dig_cracks(mut srv: ServerState, mut s: Session) needs { xb_net.NetTransport } {
+    if s.dig_stage < 0 {
+        return
+    }
+    s.dig_stage = -1
+    broadcast_block_destruction(
+        mut srv,
+        s.entity_id,
+        xb_math.BlockPos.new(s.dig_x, s.dig_y, s.dig_z),
+        255u8,
+        .Some(s.conn_id.raw),
+    )
+}
+
+priv fn dp_clear_active_only(mut srv: ServerState, mut s: Session) needs { xb_net.NetTransport } {
+    if s.dig_active {
+        s.dig_active = false
+        s.dig_face = 0u8
+        dp_clear_dig_cracks(mut srv, mut s)
+    }
+}
+
+priv fn dp_clear_all_dig(mut srv: ServerState, mut s: Session) needs { xb_net.NetTransport } {
+    s.dig_active = false
+    s.dig_face = 0u8
+    s.dig_expected_ticks = 0
+    dp_clear_dig_cracks(mut srv, mut s)
+}
+
+/// `ServerPlayerGameMode.abortDestroyBlock`: clears only an active dig and both
+/// tracked and packet-position crack overlays. Any pending delayed destroy survives.
+priv fn dp_abort_destroy(
+    mut srv: ServerState,
+    mut s: Session,
+    pos: xb_math.BlockPos,
+) needs { xb_net.NetTransport } {
+    let had_active = s.dig_active
+    let old_pos = xb_math.BlockPos.new(s.dig_x, s.dig_y, s.dig_z)
+    if had_active {
+        s.dig_active = false
+        s.dig_face = 0u8
+        s.dig_stage = -1
+        broadcast_block_destruction(mut srv, s.entity_id, old_pos, 255u8, .Some(s.conn_id.raw))
+        if old_pos.x != pos.x || old_pos.y != pos.y || old_pos.z != pos.z {
+            broadcast_block_destruction(mut srv, s.entity_id, pos, 255u8, .Some(s.conn_id.raw))
+        }
+    } else if !dp_has_delayed_destroy(s) {
+        broadcast_block_destruction(mut srv, s.entity_id, pos, 255u8, .Some(s.conn_id.raw))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Break execution (shared by Creative, initial instant-break, STOP, delayed tick)
+// ---------------------------------------------------------------------------
+
+priv fn dp_finish_break_world(
+    mut srv: ServerState,
+    mut s: Session,
+    pos: xb_math.BlockPos,
+    old_state: u32,
+    block_name: str,
+    meta: xb_blocks.BlockMeta,
+    tool: xb_blocks.ToolSpec,
+    creative: bool,
+) needs { std.sys.Fs, xb_net.NetTransport } {
+    ensure_chunk_loaded(mut srv, pos.chunk_pos())
+    // A hook can finish the break itself, possibly installing another block.
+    // Complete the original block's bookkeeping without mining the replacement
+    // or adding vanilla drops to the listener's chosen loot.
+    let after_hooks = srv.world.get_block(pos)
+    if after_hooks != old_state {
+        stage6_on_block_mutated(mut srv, pos, old_state, after_hooks)
+        game_event_dispatch(
+            mut srv, srv.active_dim, GE_BLOCK_DESTROY,
+            pos.x.to_f64() + 0.5, pos.y.to_f64() + 0.5, pos.z.to_f64() + 0.5, s.entity_id,
+        )
+        wi_broadcast_break_event(mut srv, pos, old_state, block_name, s.conn_id.raw)
+        menu_block_disappeared(mut srv, pos, block_name)
+        if !creative { wi_mined_stats_and_wear(mut srv, mut s, block_name, meta, tool) }
+        dp_send_block_update_to(mut srv, s.conn_id, pos)
+        return
+    }
+    let eff_state = es_tripwire_dig_state(mut srv, s, pos)
+    let drop_state = wi_piston_prepare_break(mut srv, pos, eff_state)
+    let is_shulker = block_name.ends_with("_shulker_box") || block_name == "minecraft:shulker_box"
+    if is_shulker {
+        s6_break_shulker_box(mut srv, pos, eff_state, creative)
+    }
+    let be_nbt: Option<xb_nbt.NbtCompound> = if !creative { s6_capture_be_nbt(srv, pos) } else { .None }
+    let can_harvest = xb_blocks.can_harvest_drops(meta, tool.kind, tool.tier)
+    if dp_is_double_half_block(block_name)
+        && (creative || !can_harvest)
+        && s6_prop_value(srv, eff_state, "half") is .Some("upper")
+    {
+        let lower = pos.offset(0, -1, 0)
+        let lower_state = srv.world.get_block(lower)
+        if s6_block_name_for_state(srv, lower_state) == block_name
+            && s6_prop_value(srv, lower_state, "half") is .Some("lower")
+        {
+            if set_block_and_propagate(mut srv, lower, 0u32) {
+                stage6_on_block_mutated(mut srv, lower, lower_state, 0u32)
+            }
+        }
+    }
+    if set_block_and_propagate(mut srv, pos, 0u32) {
+        stage6_on_block_mutated(mut srv, pos, eff_state, 0u32)
+        game_event_dispatch(
+            mut srv,
+            srv.active_dim,
+            GE_BLOCK_DESTROY,
+            pos.x.to_f64() + 0.5,
+            pos.y.to_f64() + 0.5,
+            pos.z.to_f64() + 0.5,
+            s.entity_id,
+        )
+        wi_broadcast_break_event(mut srv, pos, eff_state, block_name, s.conn_id.raw)
+        menu_block_disappeared(mut srv, pos, block_name)
+        if !creative {
+            wi_dig_drop_and_tool_wear(mut srv, mut s, pos, eff_state, drop_state, meta, tool, be_nbt)
+        }
+    } else {
+        dp_send_block_update_to(mut srv, s.conn_id, pos)
+    }
+}
+
+priv fn dp_finish_break_world_tick(
+    mut srv: ServerState,
+    mut s: Session,
+    pos: xb_math.BlockPos,
+    old_state: u32,
+    block_name: str,
+    meta: xb_blocks.BlockMeta,
+    tool: xb_blocks.ToolSpec,
+) needs { xb_net.NetTransport } {
+    let eff_state = es_tripwire_dig_state(mut srv, s, pos)
+    let drop_state = wi_piston_prepare_break(mut srv, pos, eff_state)
+    let is_shulker = block_name.ends_with("_shulker_box") || block_name == "minecraft:shulker_box"
+    if is_shulker {
+        s6_break_shulker_box(mut srv, pos, eff_state, false)
+    }
+    let be_nbt = s6_capture_be_nbt(srv, pos)
+    let can_harvest = xb_blocks.can_harvest_drops(meta, tool.kind, tool.tier)
+    if dp_is_double_half_block(block_name)
+        && !can_harvest
+        && s6_prop_value(srv, eff_state, "half") is .Some("upper")
+    {
+        let lower = pos.offset(0, -1, 0)
+        let lower_state = srv.world.get_block(lower)
+        if s6_block_name_for_state(srv, lower_state) == block_name
+            && s6_prop_value(srv, lower_state, "half") is .Some("lower")
+        {
+            if set_block_and_propagate(mut srv, lower, 0u32) {
+                stage6_on_block_mutated(mut srv, lower, lower_state, 0u32)
+            }
+        }
+    }
+    if set_block_and_propagate(mut srv, pos, 0u32) {
+        stage6_on_block_mutated(mut srv, pos, eff_state, 0u32)
+        game_event_dispatch(
+            mut srv,
+            srv.active_dim,
+            GE_BLOCK_DESTROY,
+            pos.x.to_f64() + 0.5,
+            pos.y.to_f64() + 0.5,
+            pos.z.to_f64() + 0.5,
+            s.entity_id,
+        )
+        wi_broadcast_break_event(mut srv, pos, eff_state, block_name, s.conn_id.raw)
+        menu_block_disappeared(mut srv, pos, block_name)
+        wi_dig_drop_and_tool_wear(mut srv, mut s, pos, eff_state, drop_state, meta, tool, be_nbt)
+    } else {
+        dp_send_block_update_to(mut srv, s.conn_id, pos)
+    }
+}
+
+priv fn dp_break_block_with_hooks(
+    mut srv: ServerState,
+    move s: Session,
+    conn_raw: u64,
+    pos: xb_math.BlockPos,
+    old_state: u32,
+    held_name: str,
+    held_stack: xb_menu.ItemStack,
+    creative: bool,
+) -> Option<Session> needs { std.sys.Fs, xb_net.NetTransport, xb_plugins.HotLoader } {
+    if !dp_world_border_contains_block(srv, pos) {
+        dp_send_block_update_to(mut srv, s.conn_id, pos)
+        return .Some(move s)
+    }
+    let block_name = s6_block_name_for_state(srv, old_state)
+    let meta = srv.stage6.blocks.meta(old_state)
+    if !creative {
+        if dp_block_action_restricted(srv, s, pos, old_state)
+            || wi_is_unbreakable_name(block_name)
+            || dp_is_game_master_block(block_name)
+            || meta.hardness < 0.0f32
+        {
+            dp_send_block_update_to(mut srv, s.conn_id, pos)
+            return .Some(move s)
+        }
+    } else if dp_is_game_master_block(block_name) && !dp_can_use_game_master_blocks(s) {
+        dp_send_block_update_to(mut srv, s.conn_id, pos)
+        return .Some(move s)
+    }
+    let (s_opt, allowed) = wi_check_plugin_block_break(mut srv, move s, conn_raw, pos, old_state)
+    let .Some(s2) = s_opt else { return .None }
+    if !allowed {
+        return .Some(move s2)
+    }
+    let tool = wi_tool_spec(held_name, held_stack)
+    dp_finish_break_world(mut srv, mut s2, pos, old_state, block_name, meta, tool, creative)
+    .Some(move s2)
+}
+
+/// Flushes a delayed destroy that already reached full progress while plugin/native
+/// break hooks were loaded, preserving hook cancellation and rollback order.
+pub fn dp_flush_ready_delayed_dig(
+    mut srv: ServerState,
+    conn_raw: u64,
+) needs { std.sys.Fs, xb_net.NetTransport, xb_plugins.HotLoader } {
+    let .Some(s) = srv.sessions.remove(conn_raw) else { return }
+    if !dp_has_delayed_destroy(s) || s.dig_expected_ticks != DP_DELAYED_READY_HOOKS {
+        srv.sessions.insert(conn_raw, move s)
+        return
+    }
+    if s.vitals.dead || s.vitals.gamemode == .Creative || s.vitals.gamemode == .Spectator {
+        dp_clear_all_dig(mut srv, mut s)
+        srv.sessions.insert(conn_raw, move s)
+        return
+    }
+    let dpos = xb_math.BlockPos.new(s.dig_x, s.dig_y, s.dig_z)
+    let old_state = srv.world.get_block(dpos)
+    let held_stack = dp_held_main_stack(s)
+    let held_name = dp_held_main_name(srv, held_stack)
+    dp_clear_all_dig(mut srv, mut s)
+    if old_state == 0u32 {
+        srv.sessions.insert(conn_raw, move s)
+        return
+    }
+    let s_back = dp_break_block_with_hooks(
+        mut srv,
+        move s,
+        conn_raw,
+        dpos,
+        old_state,
+        held_name,
+        held_stack,
+        false,
+    )
+    if s_back is .Some(sf) {
+        srv.sessions.insert(conn_raw, move sf)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Per-tick active dig and delayed destroy progression (`wi_tick_dig`)
+// ---------------------------------------------------------------------------
+
+pub fn dp_tick_dig(mut srv: ServerState, mut s: Session) needs { xb_net.NetTransport } {
+    if s.vitals.gamemode == .Creative || s.vitals.dead {
+        if s.dig_active || dp_has_delayed_destroy(s) {
+            dp_clear_all_dig(mut srv, mut s)
+        } else {
+            dp_clear_dig_cracks(mut srv, mut s)
+        }
+        return
+    }
+    if !s.dig_active {
+        if !dp_has_delayed_destroy(s) {
+            dp_clear_dig_cracks(mut srv, mut s)
+            return
+        }
+        let dpos = xb_math.BlockPos.new(s.dig_x, s.dig_y, s.dig_z)
+        let state = srv.world.get_block(dpos)
+        if state == 0u32 {
+            dp_clear_all_dig(mut srv, mut s)
+            return
+        }
+        let block_name = s6_block_name_for_state(srv, state)
+        let meta = srv.stage6.blocks.meta(state)
+        if !dp_world_border_contains_block(srv, dpos)
+            || dp_block_action_restricted(srv, s, dpos, state)
+            || wi_is_unbreakable_name(block_name)
+            || dp_is_game_master_block(block_name)
+            || meta.hardness < 0.0f32
+        {
+            dp_clear_all_dig(mut srv, mut s)
+            dp_send_block_update_to(mut srv, s.conn_id, dpos)
+            return
+        }
+        let held_stack = dp_held_main_stack(s)
+        let held_name = dp_held_main_name(srv, held_stack)
+        let per_tick = dp_destroy_progress(srv, s, state, held_name, held_stack)
+        if per_tick <= 0.0f32 {
+            dp_clear_all_dig(mut srv, mut s)
+            dp_send_block_update_to(mut srv, s.conn_id, dpos)
+            return
+        }
+        let elapsed: i64 = if srv.tick >= s.dig_start_tick {
+            (srv.tick - s.dig_start_tick).to_i64()
+        } else {
+            0i64
+        }
+        let progress = per_tick * (elapsed + 1i64).to_f32()
+        if progress >= 1.0f32 {
+            if dp_has_block_break_hook(srv) {
+                s.dig_expected_ticks = DP_DELAYED_READY_HOOKS
+                return
+            }
+            dp_clear_all_dig(mut srv, mut s)
+            let tool = wi_tool_spec(held_name, held_stack)
+            dp_finish_break_world_tick(mut srv, mut s, dpos, state, block_name, meta, tool)
+            return
+        }
+        if s.dig_expected_ticks == DP_DELAYED_READY_HOOKS {
+            s.dig_expected_ticks = dp_expected_ticks(per_tick)
+        }
+        let stage = dp_stage_from_progress(progress)
+        if stage != s.dig_stage {
+            s.dig_stage = stage
+            broadcast_block_destruction(mut srv, s.entity_id, dpos, stage.to_u8(), .Some(s.conn_id.raw))
+        }
+        return
+    }
+    let pos = xb_math.BlockPos.new(s.dig_x, s.dig_y, s.dig_z)
+    let state = srv.world.get_block(pos)
+    if state == 0u32 {
+        dp_clear_all_dig(mut srv, mut s)
+        return
+    }
+    if !dp_world_border_contains_block(srv, pos) {
+        dp_clear_all_dig(mut srv, mut s)
+        dp_send_block_update_to(mut srv, s.conn_id, pos)
+        return
+    }
+    let held_stack = dp_held_main_stack(s)
+    let held_name = dp_held_main_name(srv, held_stack)
+    let per_tick = dp_destroy_progress(srv, s, state, held_name, held_stack)
+    let elapsed: i64 = if srv.tick >= s.dig_start_tick {
+        (srv.tick - s.dig_start_tick).to_i64()
+    } else {
+        0i64
+    }
+    let progress = per_tick * (elapsed + 1i64).to_f32()
+    let stage = dp_stage_from_progress(progress)
+    if stage != s.dig_stage {
+        s.dig_stage = stage
+        broadcast_block_destruction(mut srv, s.entity_id, pos, stage.to_u8(), .Some(s.conn_id.raw))
+    }
+    let event = if elapsed % 4i64 == 0i64 { 2020 } else { 2019 }
+    broadcast_level_event(mut srv, event, pos, (s.dig_face & DP_FACE_MASK).to_i32(), false, .None)
+}
+
+// ---------------------------------------------------------------------------
+// `ServerboundPlayerActionPacket` dig dispatch (`handle_player_dig_action`)
+// ---------------------------------------------------------------------------
+
+pub fn dp_handle_player_dig_action(
+    mut srv: ServerState,
+    conn_raw: u64,
+    pa: xb_proto.PlayerAction,
+) needs { std.sys.Fs, xb_net.NetTransport, xb_plugins.HotLoader } {
+    dp_flush_ready_delayed_dig(mut srv, conn_raw)
+    let .Some(s) = srv.sessions.remove(conn_raw) else { return }
+    let conn_id = s.conn_id
+    if s.vitals.dead || s.vitals.gamemode == .Spectator {
+        if s.dig_active || dp_has_delayed_destroy(s) {
+            dp_clear_all_dig(mut srv, mut s)
+        }
+        dp_ack_if_nonneg(mut srv, conn_id, pa.sequence)
+        srv.sessions.insert(conn_raw, move s)
+        return
+    }
+    let action = pa.action
+    let is_dig_action = action == xb_proto.PLAYER_ACTION_START_DESTROY_BLOCK
+        || action == xb_proto.PLAYER_ACTION_CHANGE_DESTROY_DIRECTION
+        || action == xb_proto.PLAYER_ACTION_ABORT_DESTROY_BLOCK
+        || action == xb_proto.PLAYER_ACTION_STOP_DESTROY_BLOCK
+    if is_dig_action && !dp_within_block_range(srv, s, pa.pos, DP_BLOCK_INTERACTION_BUFFER) {
+        if action == xb_proto.PLAYER_ACTION_ABORT_DESTROY_BLOCK && s.dig_active {
+            dp_abort_destroy(mut srv, mut s, pa.pos)
+        }
+        dp_ack_if_nonneg(mut srv, conn_id, pa.sequence)
+        srv.sessions.insert(conn_raw, move s)
+        return
+    }
+    if action == xb_proto.PLAYER_ACTION_CHANGE_DESTROY_DIRECTION {
+        if s.dig_active {
+            s.dig_face = pa.direction & DP_FACE_MASK
+        }
+        dp_ack_if_nonneg(mut srv, conn_id, pa.sequence)
+        srv.sessions.insert(conn_raw, move s)
+        return
+    }
+    if action == xb_proto.PLAYER_ACTION_ABORT_DESTROY_BLOCK {
+        dp_abort_destroy(mut srv, mut s, pa.pos)
+        dp_ack_if_nonneg(mut srv, conn_id, pa.sequence)
+        srv.sessions.insert(conn_raw, move s)
+        return
+    }
+    if action == xb_proto.PLAYER_ACTION_START_DESTROY_BLOCK {
+        if !dp_world_border_contains_block(srv, pa.pos) {
+            dp_send_block_update_to(mut srv, conn_id, pa.pos)
+            dp_ack_if_nonneg(mut srv, conn_id, pa.sequence)
+            srv.sessions.insert(conn_raw, move s)
+            return
+        }
+        let old_state = srv.world.get_block(pa.pos)
+        if old_state == 0u32 {
+            dp_clear_active_only(mut srv, mut s)
+            dp_ack_if_nonneg(mut srv, conn_id, pa.sequence)
+            srv.sessions.insert(conn_raw, move s)
+            return
+        }
+        let block_name = s6_block_name_for_state(srv, old_state)
+        let held_stack = dp_held_main_stack(s)
+        let held_name = dp_held_main_name(srv, held_stack)
+        if s.vitals.gamemode == .Creative {
+            if !dp_can_destroy_in_creative(srv, held_stack, held_name) {
+                dp_send_block_update_to(mut srv, conn_id, pa.pos)
+                dp_ack_if_nonneg(mut srv, conn_id, pa.sequence)
+                srv.sessions.insert(conn_raw, move s)
+                return
+            }
+            dp_clear_all_dig(mut srv, mut s)
+            let s_opt = dp_break_block_with_hooks(
+                mut srv,
+                move s,
+                conn_raw,
+                pa.pos,
+                old_state,
+                held_name,
+                held_stack,
+                true,
+            )
+            dp_ack_if_nonneg(mut srv, conn_id, pa.sequence)
+            if s_opt is .Some(s2) {
+                srv.sessions.insert(conn_raw, move s2)
+            }
+            return
+        }
+        let meta = srv.stage6.blocks.meta(old_state)
+        if dp_block_action_restricted(srv, s, pa.pos, old_state)
+            || wi_is_unbreakable_name(block_name)
+            || dp_is_game_master_block(block_name)
+            || meta.hardness < 0.0f32
+        {
+            dp_clear_active_only(mut srv, mut s)
+            dp_send_block_update_to(mut srv, conn_id, pa.pos)
+            dp_ack_if_nonneg(mut srv, conn_id, pa.sequence)
+            srv.sessions.insert(conn_raw, move s)
+            return
+        }
+        uo_attack_block(mut srv, s, pa.pos, old_state, uo_strip_mc(block_name))
+        if block_name == "minecraft:dragon_egg" {
+            dp_clear_active_only(mut srv, mut s)
+            dp_ack_if_nonneg(mut srv, conn_id, pa.sequence)
+            srv.sessions.insert(conn_raw, move s)
+            return
+        }
+        let state_now = srv.world.get_block(pa.pos)
+        if state_now == 0u32 {
+            dp_clear_active_only(mut srv, mut s)
+            dp_ack_if_nonneg(mut srv, conn_id, pa.sequence)
+            srv.sessions.insert(conn_raw, move s)
+            return
+        }
+        let progress = dp_destroy_progress(srv, s, state_now, held_name, held_stack)
+        if progress >= 1.0f32 {
+            dp_clear_all_dig(mut srv, mut s)
+            let s_opt = dp_break_block_with_hooks(
+                mut srv,
+                move s,
+                conn_raw,
+                pa.pos,
+                state_now,
+                held_name,
+                held_stack,
+                false,
+            )
+            dp_ack_if_nonneg(mut srv, conn_id, pa.sequence)
+            if s_opt is .Some(s2) {
+                srv.sessions.insert(conn_raw, move s2)
+            }
+            return
+        }
+        if progress > 0.0f32 {
+            if (s.dig_active || dp_has_delayed_destroy(s))
+                && (s.dig_x != pa.pos.x || s.dig_y != pa.pos.y || s.dig_z != pa.pos.z)
+            {
+                dp_clear_dig_cracks(mut srv, mut s)
+            }
+            let stage = dp_stage_from_progress(progress)
+            s.dig_active = true
+            s.dig_face = pa.direction & DP_FACE_MASK
+            s.dig_stage = stage
+            s.dig_x = pa.pos.x
+            s.dig_y = pa.pos.y
+            s.dig_z = pa.pos.z
+            s.dig_start_tick = srv.tick
+            s.dig_expected_ticks = dp_expected_ticks(progress)
+            broadcast_block_destruction(mut srv, s.entity_id, pa.pos, stage.to_u8(), .Some(conn_raw))
+        } else {
+            dp_clear_active_only(mut srv, mut s)
+            dp_send_block_update_to(mut srv, conn_id, pa.pos)
+        }
+        dp_ack_if_nonneg(mut srv, conn_id, pa.sequence)
+        srv.sessions.insert(conn_raw, move s)
+        return
+    }
+    if action == xb_proto.PLAYER_ACTION_STOP_DESTROY_BLOCK {
+        let same_pos = s.dig_active
+            && s.dig_x == pa.pos.x
+            && s.dig_y == pa.pos.y
+            && s.dig_z == pa.pos.z
+        if !same_pos {
+            dp_ack_if_nonneg(mut srv, conn_id, pa.sequence)
+            srv.sessions.insert(conn_raw, move s)
+            return
+        }
+        if !dp_world_border_contains_block(srv, pa.pos) {
+            dp_clear_all_dig(mut srv, mut s)
+            dp_send_block_update_to(mut srv, conn_id, pa.pos)
+            dp_ack_if_nonneg(mut srv, conn_id, pa.sequence)
+            srv.sessions.insert(conn_raw, move s)
+            return
+        }
+        let old_state = srv.world.get_block(pa.pos)
+        if old_state == 0u32 {
+            dp_clear_all_dig(mut srv, mut s)
+            dp_ack_if_nonneg(mut srv, conn_id, pa.sequence)
+            srv.sessions.insert(conn_raw, move s)
+            return
+        }
+        let block_name = s6_block_name_for_state(srv, old_state)
+        let meta = srv.stage6.blocks.meta(old_state)
+        if wi_is_unbreakable_name(block_name)
+            || dp_is_game_master_block(block_name)
+            || meta.hardness < 0.0f32
+        {
+            dp_clear_all_dig(mut srv, mut s)
+            dp_send_block_update_to(mut srv, conn_id, pa.pos)
+            dp_ack_if_nonneg(mut srv, conn_id, pa.sequence)
+            srv.sessions.insert(conn_raw, move s)
+            return
+        }
+        let held_stack = dp_held_main_stack(s)
+        let held_name = dp_held_main_name(srv, held_stack)
+        let per_tick = dp_destroy_progress(srv, s, old_state, held_name, held_stack)
+        let elapsed: i64 = if srv.tick >= s.dig_start_tick {
+            (srv.tick - s.dig_start_tick).to_i64()
+        } else {
+            0i64
+        }
+        let progress = per_tick * (elapsed + 1i64).to_f32()
+        if progress >= 0.7f32 {
+            dp_clear_all_dig(mut srv, mut s)
+            let creative = s.vitals.gamemode == .Creative
+            let s_opt = dp_break_block_with_hooks(
+                mut srv,
+                move s,
+                conn_raw,
+                pa.pos,
+                old_state,
+                held_name,
+                held_stack,
+                creative,
+            )
+            dp_ack_if_nonneg(mut srv, conn_id, pa.sequence)
+            if s_opt is .Some(s2) {
+                srv.sessions.insert(conn_raw, move s2)
+            }
+            return
+        }
+        // Early STOP (< 0.7): arm delayed destroy preserving `dig_start_tick` (elapsed-based, MH-095).
+        s.dig_active = false
+        s.dig_face = (s.dig_face & DP_FACE_MASK) | DP_DELAYED_FLAG
+        s.dig_expected_ticks = dp_expected_ticks(per_tick)
+        dp_ack_if_nonneg(mut srv, conn_id, pa.sequence)
+        srv.sessions.insert(conn_raw, move s)
+        return
+    }
+    dp_ack_if_nonneg(mut srv, conn_id, pa.sequence)
+    srv.sessions.insert(conn_raw, move s)
+}
+
+test "dp_world_border_uses_active_dimension_half_open_bounds" {
+    let cfg = ServerConfig.default()
+    let srv = ServerState.minimal(move cfg)
+    wb_store_dim(mut srv, s8_u8_to_dim(0u8), xb_rules.WorldBorder.with_center_and_size(0.0, 0.0, 2.0))
+    wb_store_dim(mut srv, s8_u8_to_dim(1u8), xb_rules.WorldBorder.with_center_and_size(0.0, 0.0, 6.0))
+    srv.active_dim = 0u8
+    assert dp_world_border_contains_block(srv, xb_math.BlockPos.new(-1, 64, 0))
+    assert !dp_world_border_contains_block(srv, xb_math.BlockPos.new(1, 64, 0))
+    srv.active_dim = 1u8
+    assert dp_world_border_contains_block(srv, xb_math.BlockPos.new(1, 64, 0))
+    assert dp_world_border_contains_block(srv, xb_math.BlockPos.new(-3, 64, 0))
+    assert !dp_world_border_contains_block(srv, xb_math.BlockPos.new(3, 64, 0))
+    srv.active_dim = 2u8
+    assert dp_world_border_contains_block(srv, xb_math.BlockPos.new(3, 64, 0))
+}

@@ -6,26 +6,86 @@ namespace xb_server
 // Entity state computation
 // ---------------------------------------------------------------------------
 
-pub fn compute_session_entity_flags(s: Session) -> u8 {
+priv fn compute_session_entity_flags_for(s: Session, swimming: bool) -> u8 {
     let f: u8 = 0u8
     if s.vitals.fire_ticks > 0 { f = f | xb_proto.ENTITY_FLAG_ON_FIRE }
     if s.sneaking { f = f | xb_proto.ENTITY_FLAG_SHIFT }
     if s.sprinting { f = f | xb_proto.ENTITY_FLAG_SPRINTING }
-    if xb_player.has(s.vitals.effects, .Invisibility) { f = f | xb_proto.ENTITY_FLAG_INVISIBLE }
+    if swimming { f = f | xb_proto.ENTITY_FLAG_SWIMMING }
+    if s.vitals.gamemode == .Spectator || xb_player.has(s.vitals.effects, .Invisibility) {
+        f = f | xb_proto.ENTITY_FLAG_INVISIBLE
+    }
     if xb_player.has(s.vitals.effects, .Glowing) { f = f | xb_proto.ENTITY_FLAG_GLOWING }
     f
 }
 
-pub fn compute_session_pose(s: Session) -> i32 {
+pub fn compute_session_entity_flags(s: Session) -> u8 {
+    compute_session_entity_flags_for(s, fp_session_is_swimming(s))
+}
+
+priv fn compute_session_pose_for(s: Session, swimming: bool) -> i32 {
     if s.vitals.dead {
         xb_proto.POSE_DYING
     } else if s.inventory.sleeping {
         xb_proto.POSE_SLEEPING
+    } else if swimming {
+        xb_proto.POSE_SWIMMING
     } else if s.sneaking {
         xb_proto.POSE_CROUCHING
     } else {
         xb_proto.POSE_STANDING
     }
+}
+
+priv fn fit_player_pose(srv: ServerState, s: Session, pose: i32) -> i32 {
+    if pose != xb_proto.POSE_STANDING && pose != xb_proto.POSE_CROUCHING { return pose }
+    if s.vitals.gamemode == .Spectator || srv.stage8.rider_vehicle.contains(s.entity_id) { return pose }
+    let dim = s8_dim_to_u8(stage10_player_dim(srv.stage10, s.conn_id.raw))
+    let head = xb_math.BlockPos.new(floor_to_i32(s.x), floor_to_i32(s.y + 1.0), floor_to_i32(s.z))
+    if dim_get_block(srv, dim, head) == 0u32 && s.y == s.y.floor() { return pose }
+    for h in [1.8f64, 1.5, 0.6] {
+        if h == 1.8 && pose == xb_proto.POSE_CROUCHING { continue }
+        let box = xb_math.Aabb.new(s.x - 0.2999999, s.y, s.z - 0.2999999, s.x + 0.2999999, s.y + h - 1.0e-7, s.z + 0.2999999)
+        if !s8_dim_box_collides(srv, dim, box) {
+            return if h == 1.8 { xb_proto.POSE_STANDING } else if h == 1.5 { xb_proto.POSE_CROUCHING } else { xb_proto.POSE_SWIMMING }
+        }
+    }
+    pose
+}
+
+pub fn compute_session_pose(s: Session) -> i32 {
+    compute_session_pose_for(s, fp_session_is_swimming(s))
+}
+
+/// Returns `true` when non-spectator session has visible-particle effects and all of them are ambient.
+pub fn compute_session_effect_ambience(s: Session) -> bool {
+    if s.vitals.gamemode == .Spectator {
+        return false
+    }
+    xb_player.all_visible_effects_ambient(s.vitals.effects)
+}
+
+/// Fills `out` with packed ARGB `minecraft:entity_effect` colours for a non-spectator
+/// session's visible-particle effects (empty for spectators, matching vanilla).
+pub fn compute_session_effect_particles(s: Session, mut out: Vec<i32>) {
+    if s.vitals.gamemode == .Spectator {
+        out.clear()
+        return
+    }
+    xb_player.visible_effect_particle_colors(s.vitals.effects, mut out)
+}
+
+priv fn effect_particles_eq(a: [i32], b: [i32]) -> bool {
+    let n = a.len()
+    if n != b.len() {
+        return false
+    }
+    for i in 0u64..n {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    true
 }
 
 priv fn session_sleeping_pos(s: Session) -> Option<xb_math.BlockPos> {
@@ -153,7 +213,7 @@ pub fn send_player_attributes_full(
     to_conn: xb_net.ConnId,
     s: Session,
 ) -> bool needs { xb_net.NetTransport } {
-    send_player_attributes_impl(mut srv, to_conn, s, true, false, false, false)
+    send_player_attributes_impl(mut srv, to_conn, s, true, false, false, false, true)
 }
 
 pub fn send_player_attributes_to(
@@ -161,7 +221,7 @@ pub fn send_player_attributes_to(
     to_conn: xb_net.ConnId,
     s: Session,
 ) -> bool needs { xb_net.NetTransport } {
-    send_player_attributes_impl(mut srv, to_conn, s, false, false, false, false)
+    send_player_attributes_impl(mut srv, to_conn, s, false, false, true, false, true)
 }
 
 priv fn ws_attack_speed(srv: ServerState, s: Session) -> f64 {
@@ -218,7 +278,27 @@ priv fn ws_attr_hash(srv: ServerState, s: Session) -> u64 {
     } else {
         attr_hash(srv, s)
     }
-    base_h ^ ms_base.to_bits().wrapping_mul(1099511628211u64)
+    let h = base_h ^ ms_base.to_bits().wrapping_mul(1099511628211u64)
+    if xb_player.amplifier_of(s.vitals.effects, .Speed) is .Some(amp) {
+        h = (h ^ (amp.to_u64() + 1u64)).wrapping_mul(1099511628211u64)
+    }
+    if xb_player.amplifier_of(s.vitals.effects, .Slowness) is .Some(amp) {
+        h = (h ^ ((amp.to_u64() + 1u64) << 16u64)).wrapping_mul(1099511628211u64)
+    }
+    if !srv.stage7.attr_modifiers.is_empty() {
+        let prefix = "${s7_attr_key(s.entity_id, "movement_speed")}|"
+        let keys = srv.stage7.attr_modifiers.keys_view()
+        for i in 0u64..keys.len() {
+            let k = keys[i]
+            if k.starts_with(prefix) {
+                if srv.stage7.attr_modifiers.get_view(k) is .Some(pair) {
+                    h = (h ^ pair.1.to_bits()).wrapping_mul(1099511628211u64)
+                    h = (h ^ pair.0.len()).wrapping_mul(1099511628211u64)
+                }
+            }
+        }
+    }
+    h
 }
 
 priv fn send_player_attributes_impl(
@@ -229,6 +309,7 @@ priv fn send_player_attributes_impl(
     force_atk: bool,
     force_hp: bool,
     force_speed: bool,
+    include_synced: bool,
 ) -> bool needs { xb_net.NetTransport } {
     let attack_speed = ws_attack_speed(srv, s)
     let atk_mods: Vec<xb_proto.AttributeModifierWire> = []
@@ -258,9 +339,22 @@ priv fn send_player_attributes_impl(
             op: 2,
         })
     }
-    let speed_ench = attr_modifier_list(srv, s, "minecraft:movement_speed")
-    for i in 0..speed_ench.len() {
-        speed_mods.push(speed_ench[i].clone())
+    if !srv.stage7.attr_modifiers.is_empty() {
+        let prefix = "${s7_attr_key(s.entity_id, "movement_speed")}|"
+        let plen = prefix.len()
+        let keys = srv.stage7.attr_modifiers.keys_view()
+        for i in 0..keys.len() {
+            let k = keys[i]
+            if k.starts_with(prefix) {
+                let mid = k[plen..k.len()].clone()
+                if !attr_has_mod_id(speed_mods.view_of(), mid) {
+                    let _ = attr_push_wire_mod_entry(srv, k, plen, "", "", mut speed_mods)
+                }
+            }
+        }
+    }
+    if ws_has_equipment_enchants(s) {
+        attr_append_ench_mods(srv, s, "minecraft:movement_speed", mut speed_mods)
     }
 
     let max_health = s.vitals.max_health.to_f64()
@@ -301,24 +395,10 @@ priv fn send_player_attributes_impl(
             modifiers: move speed_mods,
         })
     }
-    let s_burn = attr_snapshot(srv, s, "minecraft:burning_time", attr_id_or(srv, "minecraft:burning_time", 10), 1.0)
-    if !s_burn.modifiers.is_empty() { props.push(move s_burn) }
-    let s_exp = attr_snapshot(srv, s, "minecraft:explosion_knockback_resistance", attr_id_or(srv, "minecraft:explosion_knockback_resistance", 12), 0.0)
-    if !s_exp.modifiers.is_empty() { props.push(move s_exp) }
-    let s_mine = attr_snapshot(srv, s, "minecraft:mining_efficiency", attr_id_or(srv, "minecraft:mining_efficiency", 24), 0.0)
-    if !s_mine.modifiers.is_empty() { props.push(move s_mine) }
-    let s_mov = attr_snapshot(srv, s, "minecraft:movement_efficiency", attr_id_or(srv, "minecraft:movement_efficiency", 25), 0.0)
-    if !s_mov.modifiers.is_empty() { props.push(move s_mov) }
-    let s_oxy = attr_snapshot(srv, s, "minecraft:oxygen_bonus", attr_id_or(srv, "minecraft:oxygen_bonus", 28), 0.0)
-    if !s_oxy.modifiers.is_empty() { props.push(move s_oxy) }
-    let s_snk = attr_snapshot(srv, s, "minecraft:sneaking_speed", attr_id_or(srv, "minecraft:sneaking_speed", 31), 0.3)
-    if !s_snk.modifiers.is_empty() { props.push(move s_snk) }
-    let s_sub = attr_snapshot(srv, s, "minecraft:submerged_mining_speed", attr_id_or(srv, "minecraft:submerged_mining_speed", 34), 0.2)
-    if !s_sub.modifiers.is_empty() { props.push(move s_sub) }
-    let s_swp = attr_snapshot(srv, s, "minecraft:sweeping_damage_ratio", attr_id_or(srv, "minecraft:sweeping_damage_ratio", 35), 0.0)
-    if !s_swp.modifiers.is_empty() { props.push(move s_swp) }
-    let s_wat = attr_snapshot(srv, s, "minecraft:water_movement_efficiency", attr_id_or(srv, "minecraft:water_movement_efficiency", 37), 0.0)
-    if !s_wat.modifiers.is_empty() { props.push(move s_wat) }
+    ws_push_ench_attrs(srv, s, mut props)
+    if include_synced {
+        attr_push_nondefault_synced(srv, s, mut props)
+    }
 
     if props.is_empty() {
         return true
@@ -348,7 +428,7 @@ pub fn sync_player_attributes_if_changed(
     if !changed_atk && !changed_hp && !changed_hash {
         return
     }
-    let _ = send_player_attributes_impl(mut srv, s.conn_id, s, true, changed_atk, changed_hp, changed_hash)
+    let _ = send_player_attributes_impl(mut srv, s.conn_id, s, true, changed_atk, changed_hp, changed_hash, false)
     s.last_sent_attack_speed = attack_speed
     s.last_sent_max_health = max_health
     s.last_sent_attr_hash = hash
@@ -367,7 +447,11 @@ priv fn build_full_player_metadata(s: Session) -> xb_proto.SetEntityData {
     b.push_byte(xb_proto.META_LIVING_FLAGS, compute_session_living_flags(s))
     b.push_varint(xb_proto.META_TICKS_FROZEN, s.ticks_frozen.to_i32())
     b.push_float(xb_proto.META_LIVING_HEALTH, s.vitals.health)
-    b.push_byte(xb_proto.META_PLAYER_MAIN_HAND, s.main_hand)
+    let eff_particles: Vec<i32> = []
+    compute_session_effect_particles(s, mut eff_particles)
+    b.push_particles_entity_effect(xb_proto.META_EFFECT_PARTICLES, eff_particles.view_of())
+    b.push_bool(xb_proto.META_EFFECT_AMBIENCE, compute_session_effect_ambience(s))
+    b.push_humanoid_arm(xb_proto.META_PLAYER_MAIN_HAND, s.main_hand.to_i32())
     b.push_byte(xb_proto.META_PLAYER_SKIN_PARTS, s.skin_parts)
     b.push_float(xb_proto.META_PLAYER_ABSORPTION, s.vitals.absorption)
     b.push_varint(xb_proto.META_PLAYER_SCORE, s.score)
@@ -398,12 +482,18 @@ pub fn flush_player_metadata_if_dirty(
     mut s: Session,
 ) needs { xb_net.NetTransport } {
     let flags = compute_session_entity_flags(s)
-    let pose = compute_session_pose(s)
+    let pose = match seat_wire_pose_override(srv, s.conn_id.raw) {
+        .Some(ov) => ov,
+        .None => fit_player_pose(srv, s, compute_session_pose(s)),
+    }
     let sleeping_pos = session_sleeping_pos(s)
     let living = compute_session_living_flags(s)
     let air = s.vitals.air_supply
     let absorption = s.vitals.absorption
     let frozen = s.ticks_frozen
+    let eff_particles: Vec<i32> = []
+    compute_session_effect_particles(s, mut eff_particles)
+    let eff_ambience = compute_session_effect_ambience(s)
 
     let flags_dirty = flags != s.last_sent_entity_flags
     let pose_dirty = pose != s.last_sent_pose
@@ -412,7 +502,9 @@ pub fn flush_player_metadata_if_dirty(
     let air_dirty = air != s.last_sent_air
     let absorption_dirty = absorption != s.last_sent_absorption
     let frozen_dirty = frozen != s.last_sent_ticks_frozen
-    if !flags_dirty && !pose_dirty && !sleeping_dirty && !living_dirty && !air_dirty && !absorption_dirty && !frozen_dirty {
+    let particles_dirty = !effect_particles_eq(eff_particles.view_of(), s.last_sent_effect_particles.view_of())
+    let ambience_dirty = eff_ambience != s.last_sent_effect_ambience
+    if !flags_dirty && !pose_dirty && !sleeping_dirty && !living_dirty && !air_dirty && !absorption_dirty && !frozen_dirty && !particles_dirty && !ambience_dirty {
         return
     }
 
@@ -438,6 +530,12 @@ pub fn flush_player_metadata_if_dirty(
     if absorption_dirty {
         b.push_float(xb_proto.META_PLAYER_ABSORPTION, absorption)
     }
+    if particles_dirty {
+        b.push_particles_entity_effect(xb_proto.META_EFFECT_PARTICLES, eff_particles.view_of())
+    }
+    if ambience_dirty {
+        b.push_bool(xb_proto.META_EFFECT_AMBIENCE, eff_ambience)
+    }
     srv.writer.clear()
     b.finish(s.entity_id).encode(mut srv.writer)
     tr_broadcast_to_trackers_and_conn(mut srv, s.entity_id, s.conn_id.raw, xb_proto.PLAY_CB_SET_ENTITY_DATA)
@@ -449,6 +547,8 @@ pub fn flush_player_metadata_if_dirty(
     s.last_sent_air = air
     s.last_sent_absorption = absorption
     s.last_sent_ticks_frozen = frozen
+    s.last_sent_effect_particles = move eff_particles
+    s.last_sent_effect_ambience = eff_ambience
 }
 
 /// Converts an `xb_menu.ItemStack` into the unified component-aware wire stack:
@@ -466,34 +566,25 @@ pub fn to_wire_item_stack_named(
     if xb_menu.is_empty(st) {
         return xb_proto.WireItemStack.empty()
     }
-    let comps = xb_nbt.clone_compound(st.components)
-    if st.damage > 0u16 && !comps.contains("minecraft:damage") {
-        let _ = comps.remove("!minecraft:damage")
-        comps.put_int("minecraft:damage", st.damage.to_i32())
+    if st.components.is_empty()
+        && st.damage == 0u16
+        && st.enchants.is_empty()
+        && st.potion_id == 0u8
+        && custom_name.is_empty()
+    {
+        return xb_proto.WireItemStack.plain(st.count.to_i32(), st.item_id.cast_signed())
     }
-    let iname = item_name_by_id(srv, st.item_id)
-    let ench_key = if iname == "minecraft:enchanted_book" {
-        "minecraft:stored_enchantments"
-    } else {
-        "minecraft:enchantments"
-    }
-    if !st.enchants.is_empty() && !comps.contains(ench_key) {
-        let _ = comps.remove("!$ench_key")
-        let ec = xb_nbt.NbtCompound.new()
-        for i in 0..st.enchants.len() {
-            if st.enchants.get_view(i) is .Some(e) {
-                ec.put_int(e.name.clone(), e.level.to_i32())
-            }
-        }
-        comps.put_compound(ench_key.clone(), move ec)
-    }
-    if st.potion_id > 0u8 && !comps.contains("minecraft:potion_contents") {
-        let _ = comps.remove("!minecraft:potion_contents")
-        comps.put_int("minecraft:potion_contents", xb_menu.potion_protocol_id(st.potion_id))
-    }
+    let comps = ip_project_stack_components(srv, st, "")
     if !custom_name.is_empty() {
-        let _ = comps.remove("!minecraft:custom_name")
-        comps.insert("minecraft:custom_name", .String(custom_name.clone()))
+        let existing_is_structured = match comps.get_view("minecraft:custom_name") {
+            .Some(.Compound(_)) => true,
+            .Some(.List(_)) => true,
+            _ => false,
+        }
+        if !existing_is_structured {
+            let tag = anvil_wire_custom_name_tag(custom_name)
+            ip_set_component(mut comps, "minecraft:custom_name", move tag)
+        }
     }
     let items_v: Option<view xb_data.ItemRegistry> = match srv.item_registry {
         .Some(r) => .Some(r),
@@ -524,13 +615,9 @@ pub fn item_stack_from_wire(srv: ServerState, wire: xb_proto.WireItemStack) -> x
     if xb_proto.WireItemStack.is_empty(wire) {
         return xb_menu.ItemStack.empty()
     }
-    let iname = item_name_by_id(srv, wire.item_id.cast_unsigned())
-    let count = if wire.count > 255 {
-        255u8
-    } else {
-        wire.count.to_u8()
-    }
-    let st = menu_make_stack(srv, wire.item_id.cast_unsigned(), count)
+    let item_id = wire.item_id.cast_unsigned()
+    let iname = item_name_by_id(srv, item_id)
+    let st = menu_make_stack(srv, item_id, 1u8)
     if xb_menu.is_empty(st) {
         return xb_menu.ItemStack.empty()
     }
@@ -556,62 +643,21 @@ pub fn item_stack_from_wire(srv: ServerState, wire: xb_proto.WireItemStack) -> x
         } catch {
             err => { let _ = err; .None }
         }
-        if decoded is .Some(tag) {
-            wire_component_apply(mut st, r.id, tag, iname)
+        let .Some(tag) = decoded else {
+            continue
         }
+        ip_apply_wire_component(mut st, r.id, move tag, iname)
     }
     for i in 0..wire.removed.len() {
-        wire_component_remove(mut st, wire.removed[i])
+        ip_remove_wire_component(mut st, wire.removed[i], iname)
     }
-    xb_menu.extract_typed_item_components(mut st)
+    ip_extract_typed_components(mut st, iname)
+    let eff_cap = ip_effective_max_stack(st)
+    st.count = ip_clamp_u8_count(wire.count, eff_cap)
+    if st.count == 0u8 {
+        return xb_menu.ItemStack.empty()
+    }
     st
-}
-
-priv fn wire_component_apply(mut st: xb_menu.ItemStack, id: i32, move tag: xb_nbt.NbtTag, iname: str) {
-    if id == xb_proto.COMP_DAMAGE {
-        let d = match tag {
-            .Int(v) => v,
-            _ => 0i32,
-        }
-        if d <= 0 {
-            st.damage = 0u16
-        } else if d > 65535 {
-            st.damage = 65535u16
-        } else {
-            st.damage = d.to_u16()
-        }
-        return
-    }
-    let name = xb_proto.component_name_by_id(id)
-    if name.is_empty() {
-        return
-    }
-    if id == xb_proto.COMP_ENCHANTMENTS || id == xb_proto.COMP_STORED_ENCHANTMENTS {
-        st.components.insert("minecraft:$name", move tag)
-        xb_menu.extract_enchants_from_components(mut st)
-        return
-    }
-    if id == xb_proto.COMP_POTION_CONTENTS {
-        st.components.insert("minecraft:potion_contents", move tag)
-        return
-    }
-    let _ = iname
-    st.components.insert("minecraft:$name", move tag)
-}
-
-priv fn wire_component_remove(mut st: xb_menu.ItemStack, id: i32) {
-    let name = xb_proto.component_name_by_id(id)
-    if name.is_empty() {
-        return
-    }
-    if id == xb_proto.COMP_DAMAGE {
-        st.damage = 0u16
-    } else if id == xb_proto.COMP_ENCHANTMENTS || id == xb_proto.COMP_STORED_ENCHANTMENTS {
-        st.enchants.clear()
-    } else if id == xb_proto.COMP_POTION_CONTENTS {
-        st.potion_id = 0u8
-    }
-    st.components.insert("!minecraft:$name", .Compound(xb_nbt.NbtCompound.new()))
 }
 
 pub fn send_item_entity_metadata_to(
@@ -717,10 +763,7 @@ pub fn send_player_equipment_to(
 
 /// True when two inventory stacks produce the same `SetEquipment` wire entry.
 pub fn eq_stacks_equal(a: xb_menu.ItemStack, b: xb_menu.ItemStack) -> bool {
-    if xb_menu.is_empty(a) && xb_menu.is_empty(b) {
-        return true
-    }
-    a.count == b.count && xb_menu.can_stack_with(a, b)
+    ip_stacks_equal(a, b)
 }
 
 /// Maps a player inventory index to its `SetEquipment` slot ordinal, or `.None`.
@@ -996,7 +1039,7 @@ pub fn broadcast_sound(
         if exclude_conn is .Some(raw) && raw == cid {
             continue
         }
-        if dim != 0u8 && s8_dim_to_u8(stage10_player_dim(srv.stage10, cid)) != dim {
+        if s8_dim_to_u8(stage10_player_dim(srv.stage10, cid)) != dim {
             continue
         }
         // A session being handled right now is out of the map; it is the one making the sound.
@@ -1040,6 +1083,15 @@ pub fn send_sound_to(
     srv.writer.clear()
     pkt.encode(mut srv.writer)
     send_packet_from_writer(mut srv, to_conn, xb_proto.PLAY_CB_SOUND)
+}
+
+priv fn observer_swing(mut srv: ServerState, eid: i32, hand: i32) needs { xb_net.NetTransport } {
+    srv.writer.clear()
+    xb_proto.SwingAnimation {
+        entity_id: eid, hand, animation_type: xb_proto.SWING_ANIMATION_WHACK,
+        duration: xb_proto.SWING_ANIMATION_DEFAULT_DURATION,
+    }.encode(mut srv.writer)
+    tr_broadcast_to_trackers(mut srv, eid, xb_proto.PLAY_CB_SWING_ANIMATION)
 }
 
 pub fn broadcast_swing(
@@ -1163,7 +1215,7 @@ pub fn broadcast_level_event(
 // Time, experience, screens and containers
 // ---------------------------------------------------------------------------
 
-pub fn send_set_time(
+pub fn send_set_time_raw(
     mut srv: ServerState,
     to_conn: xb_net.ConnId,
     game_time: i64,
@@ -1185,6 +1237,17 @@ pub fn send_set_time(
     send_packet_from_writer(mut srv, to_conn, xb_proto.PLAY_CB_SET_TIME)
 }
 
+pub fn send_set_time(
+    mut srv: ServerState,
+    to_conn: xb_net.ConnId,
+    game_time: i64,
+    day_time: i64,
+    tick_day_time: bool,
+) -> bool needs { xb_net.NetTransport } {
+    let (eff_day, eff_tick) = world_climate_effective_time_args(srv, to_conn.raw, day_time, tick_day_time)
+    send_set_time_raw(mut srv, to_conn, game_time, eff_day, eff_tick)
+}
+
 pub fn send_set_experience(
     mut srv: ServerState,
     to_conn: xb_net.ConnId,
@@ -1197,7 +1260,7 @@ pub fn send_set_experience(
     send_packet_from_writer(mut srv, to_conn, xb_proto.PLAY_CB_SET_EXPERIENCE)
 }
 
-pub fn send_open_screen(
+priv fn send_plugin_open_screen(
     mut srv: ServerState,
     to_conn: xb_net.ConnId,
     container_id: i32,
@@ -1206,11 +1269,7 @@ pub fn send_open_screen(
 ) -> bool needs { xb_net.NetTransport } {
     srv.writer.clear()
     let enc_ok = try {
-        xb_proto.OpenScreen {
-            container_id,
-            menu_type,
-            title: xb_proto.TextComponent.plain(title),
-        }.encode(mut srv.writer)?
+        srv.writer.write_open_screen(container_id, menu_type, plugin_text_component_nbt(title))?
         true
     } catch {
         xb_proto.ProtoError.UnexpectedEof
@@ -1287,6 +1346,25 @@ pub fn send_rich_container_content(
     to_conn: xb_net.ConnId,
     inv: xb_menu.PlayerInventory,
 ) -> bool needs { xb_net.NetTransport } {
+    send_rich_container_content_impl(mut srv, to_conn, inv, false)
+}
+
+/// Sends a full `ContainerSetContent` packet for container 0 regardless of cached remote state
+/// (used on `state_id` mismatch resyncs).
+pub fn send_rich_container_content_force(
+    mut srv: ServerState,
+    to_conn: xb_net.ConnId,
+    inv: xb_menu.PlayerInventory,
+) -> bool needs { xb_net.NetTransport } {
+    send_rich_container_content_impl(mut srv, to_conn, inv, true)
+}
+
+priv fn send_rich_container_content_impl(
+    mut srv: ServerState,
+    to_conn: xb_net.ConnId,
+    inv: xb_menu.PlayerInventory,
+    force_full: bool,
+) -> bool needs { xb_net.NetTransport } {
     let items: Vec<xb_proto.WireItemStack> = Vec.with_capacity(xb_menu.INV_SLOT_COUNT)
     let preview = wire_craft_preview_2x2(srv.recipes, inv)
     items.push(to_wire_item_stack(srv, preview))
@@ -1294,14 +1372,14 @@ pub fn send_rich_container_content(
         items.push(to_wire_item_stack(srv, inv.slots[i]))
     }
     let carried = to_wire_item_stack(srv, inv.cursor)
-    let can_diff = match srv.menu_remote.get_view(to_conn.raw) {
+    let can_diff = !force_full && match srv.menu_remote.get_view(to_conn.raw) {
         .Some(r) => r.valid && r.container_id == 0 && r.slots.len() == items.len(),
         .None => false,
     }
     if can_diff {
         if srv.menu_remote.remove(to_conn.raw) is .Some(rstate) {
             for i in 0..items.len() {
-                if rstate.slots[i] != items[i] {
+                if !ip_wire_stacks_equal(rstate.slots[i], items[i]) {
                     srv.writer.clear()
                     xb_proto.ContainerSetSlot {
                         container_id: 0,
@@ -1310,19 +1388,15 @@ pub fn send_rich_container_content(
                         stack: wire_stack_clone(items[i]),
                     }.encode(mut srv.writer)
                     let _ = send_packet_from_writer(mut srv, to_conn, xb_proto.PLAY_CB_CONTAINER_SET_SLOT)
-                }
-            }
-            if rstate.cursor != carried {
-                srv.writer.clear()
-                xb_proto.SetCursorItem { contents: wire_stack_clone(carried) }.encode(mut srv.writer)
-                let _ = send_packet_from_writer(mut srv, to_conn, xb_proto.PLAY_CB_SET_CURSOR_ITEM)
-            }
-            for i in 0..items.len() {
-                if rstate.slots[i] != items[i] {
                     rstate.slots[i] = wire_stack_clone(items[i])
                 }
             }
-            rstate.cursor = wire_stack_clone(carried)
+            if !ip_wire_stacks_equal(rstate.cursor, carried) {
+                srv.writer.clear()
+                xb_proto.SetCursorItem { contents: wire_stack_clone(carried) }.encode(mut srv.writer)
+                let _ = send_packet_from_writer(mut srv, to_conn, xb_proto.PLAY_CB_SET_CURSOR_ITEM)
+                rstate.cursor = wire_stack_clone(carried)
+            }
             rstate.container_id = 0
             rstate.state_id = inv.state_id
             srv.menu_remote.insert(to_conn.raw, move rstate)
@@ -1345,6 +1419,83 @@ pub fn send_rich_container_content(
         menu_remote_store(mut srv, to_conn.raw, 0, inv.state_id, pkt.items.view_of(), pkt.carried)
     }
     send_packet_from_writer(mut srv, to_conn, xb_proto.PLAY_CB_CONTAINER_SET_CONTENT)
+}
+
+/// Syncs only one touched container-0 slot (plus optional 2x2 craft preview slot 0)
+/// and the cursor item when `menu_remote` is already primed for container 0, avoiding
+/// full 46-slot wire copies and duplicate cursor packets.
+pub fn sync_rich_container_slots_and_cursor(
+    mut srv: ServerState,
+    to_conn: xb_net.ConnId,
+    inv: xb_menu.PlayerInventory,
+    touched_slot: u64,
+    sync_preview: bool,
+) -> bool needs { xb_net.NetTransport } {
+    let can_diff = match srv.menu_remote.get_view(to_conn.raw) {
+        .Some(r) => r.valid && r.container_id == 0 && r.slots.len() == xb_menu.INV_SLOT_COUNT,
+        .None => false,
+    }
+    if !can_diff {
+        return send_rich_container_content_impl(mut srv, to_conn, inv, true)
+    }
+    let has_slot = touched_slot < xb_menu.INV_SLOT_COUNT
+    let slot_wire = if has_slot {
+        if touched_slot == 0u64 {
+            let preview = wire_craft_preview_2x2(srv.recipes, inv)
+            to_wire_item_stack(srv, preview)
+        } else {
+            to_wire_item_stack(srv, inv.slots[touched_slot])
+        }
+    } else {
+        xb_proto.WireItemStack.empty()
+    }
+    let has_preview = sync_preview && touched_slot != 0u64
+    let preview_wire = if has_preview {
+        let preview = wire_craft_preview_2x2(srv.recipes, inv)
+        to_wire_item_stack(srv, preview)
+    } else {
+        xb_proto.WireItemStack.empty()
+    }
+    let carried = to_wire_item_stack(srv, inv.cursor)
+    let .Some(rstate) = srv.menu_remote.remove(to_conn.raw) else {
+        return send_rich_container_content_impl(mut srv, to_conn, inv, true)
+    }
+    if has_preview {
+        if !ip_wire_stacks_equal(rstate.slots[0], preview_wire) {
+            srv.writer.clear()
+            xb_proto.ContainerSetSlot {
+                container_id: 0,
+                state_id: inv.state_id,
+                slot: 0i16,
+                stack: wire_stack_clone(preview_wire),
+            }.encode(mut srv.writer)
+            let _ = send_packet_from_writer(mut srv, to_conn, xb_proto.PLAY_CB_CONTAINER_SET_SLOT)
+            rstate.slots[0] = move preview_wire
+        }
+    }
+    if has_slot {
+        if !ip_wire_stacks_equal(rstate.slots[touched_slot], slot_wire) {
+            srv.writer.clear()
+            xb_proto.ContainerSetSlot {
+                container_id: 0,
+                state_id: inv.state_id,
+                slot: touched_slot.to_i16(),
+                stack: wire_stack_clone(slot_wire),
+            }.encode(mut srv.writer)
+            let _ = send_packet_from_writer(mut srv, to_conn, xb_proto.PLAY_CB_CONTAINER_SET_SLOT)
+            rstate.slots[touched_slot] = move slot_wire
+        }
+    }
+    if !ip_wire_stacks_equal(rstate.cursor, carried) {
+        srv.writer.clear()
+        xb_proto.SetCursorItem { contents: wire_stack_clone(carried) }.encode(mut srv.writer)
+        let _ = send_packet_from_writer(mut srv, to_conn, xb_proto.PLAY_CB_SET_CURSOR_ITEM)
+        rstate.cursor = move carried
+    }
+    rstate.container_id = 0
+    rstate.state_id = inv.state_id
+    srv.menu_remote.insert(to_conn.raw, move rstate)
+    true
 }
 
 pub fn send_rich_container_slot(
@@ -1429,16 +1580,14 @@ pub fn SbSentState.empty() -> SbSentState {
 /// the wire, collapsing a bare `{"text":"..."}` to an NBT string like vanilla.
 pub fn sb_text_nbt(raw: str) -> xb_nbt.NbtTag {
     let tag = xb_proto.cb_text_nbt(raw)
-    match tag {
+    match move tag {
         .Compound(c) => {
             if c.len() == 1u64 && c.contains("text") {
-                match c.get_str("text") {
-                    .Some(s) => .String(s),
-                    .None => .Compound(move c),
+                if c.get_str("text") is .Some(s) {
+                    return .String(s)
                 }
-            } else {
-                .Compound(move c)
             }
+            .Compound(move c)
         },
         other => other,
     }
@@ -1543,7 +1692,7 @@ priv fn sb_team_color_opt(color: str) -> Option<i32> {
     }
 }
 
-priv fn sb_team_params(t: SbTeamSent) -> xb_proto.TeamParametersCb {
+priv fn sb_team_params(t: view SbTeamSent) -> xb_proto.TeamParametersCb {
     let opts0 = if t.friendly_fire { 1i8 } else { 0i8 }
     let opts = if t.see_friendly_invisibles { opts0 | 2i8 } else { opts0 }
     xb_proto.TeamParametersCb {
@@ -1557,7 +1706,7 @@ priv fn sb_team_params(t: SbTeamSent) -> xb_proto.TeamParametersCb {
     }
 }
 
-priv fn sb_obj_cb(name: str, method: i8, o: SbObjSent) -> xb_proto.SetObjectiveCb {
+priv fn sb_obj_cb(name: str, method: i8, o: view SbObjSent) -> xb_proto.SetObjectiveCb {
     xb_proto.SetObjectiveCb {
         objective_name: name.clone(),
         method,
@@ -1590,7 +1739,7 @@ priv fn sb_send_set_objective(
     mut srv: ServerState,
     name: str,
     method: i8,
-    o: SbObjSent,
+    o: view SbObjSent,
     to_conn_raw: u64,
 ) needs { xb_net.NetTransport } {
     srv.writer.clear()
@@ -1645,7 +1794,7 @@ priv fn sb_send_team(
     sb_emit(mut srv, xb_proto.PLAY_CB_SET_PLAYER_TEAM, to_conn_raw)
 }
 
-priv fn sb_team_player_vec(t: SbTeamSent) -> Vec<str> {
+priv fn sb_team_player_vec(t: view SbTeamSent) -> Vec<str> {
     let out: Vec<str> = Vec.with_capacity(t.members.len())
     let mv = t.members.items_view()
     for i in 0..mv.len() {
@@ -1676,12 +1825,12 @@ priv fn sb_holder_has_any_score(sb: xb_rules.ScoreboardSystem, holder: str) -> b
     false
 }
 
-priv fn sb_obj_meta_differs(a: SbObjSent, b: SbObjSent) -> bool {
+priv fn sb_obj_meta_differs(a: view SbObjSent, b: view SbObjSent) -> bool {
     a.display_name != b.display_name || a.render_type != b.render_type
         || a.nf_kind != b.nf_kind || a.nf_raw != b.nf_raw
 }
 
-priv fn sb_team_params_differ(a: SbTeamSent, b: SbTeamSent) -> bool {
+priv fn sb_team_params_differ(a: view SbTeamSent, b: view SbTeamSent) -> bool {
     a.display_name != b.display_name || a.color != b.color
         || a.friendly_fire != b.friendly_fire
         || a.see_friendly_invisibles != b.see_friendly_invisibles
@@ -1732,14 +1881,7 @@ priv fn sb_diff_and_send(
             } else {
                 if tracked.remove(old_n) is .Some(_) {
                     if old.objectives.get_view(old_n) is .Some(om) {
-                        let rm_obj = SbObjSent {
-                            display_name: om.display_name.clone(),
-                            render_type: om.render_type,
-                            nf_kind: om.nf_kind,
-                            nf_raw: om.nf_raw.clone(),
-                            scores: Map.new(),
-                        }
-                        sb_send_set_objective(mut srv, old_n, 1i8, rm_obj, 0u64)
+                        sb_send_set_objective(mut srv, old_n, 1i8, om, 0u64)
                     }
                 }
             }
@@ -1753,19 +1895,7 @@ priv fn sb_diff_and_send(
             if new_was_tracked {
                 sb_send_display(mut srv, slot, new_n, 0u64)
             } else if cur.objectives.get_view(new_n) is .Some(cm) {
-                let obj_copy = SbObjSent {
-                    display_name: cm.display_name.clone(),
-                    render_type: cm.render_type,
-                    nf_kind: cm.nf_kind,
-                    nf_raw: cm.nf_raw.clone(),
-                    scores: Map.new(),
-                }
-                let scores_copy: Map<str, i32> = Map.new()
-                let sk = cm.scores.keys_view()
-                for j in 0..sk.len() {
-                    scores_copy.insert(sk[j].clone(), cm.scores.lookup(sk[j]) ?? 0)
-                }
-                sb_send_set_objective(mut srv, new_n, 0i8, obj_copy, 0u64)
+                sb_send_set_objective(mut srv, new_n, 0i8, cm, 0u64)
                 tracked.insert(new_n.clone(), SbObjSent {
                     display_name: cm.display_name.clone(),
                     render_type: cm.render_type,
@@ -1794,17 +1924,8 @@ priv fn sb_diff_and_send(
         let name = cur_okeys[i]
         if old.objectives.get_view(name) is .Some(om) {
             if cur.objectives.get_view(name) is .Some(cm) {
-                let om_meta = SbObjSent { display_name: om.display_name.clone(), render_type: om.render_type, nf_kind: om.nf_kind, nf_raw: om.nf_raw.clone(), scores: Map.new() }
-                let cm_meta = SbObjSent { display_name: cm.display_name.clone(), render_type: cm.render_type, nf_kind: cm.nf_kind, nf_raw: cm.nf_raw.clone(), scores: Map.new() }
-                if sb_obj_meta_differs(om_meta, cm_meta) {
-                    let chg = SbObjSent {
-                        display_name: cm.display_name.clone(),
-                        render_type: cm.render_type,
-                        nf_kind: cm.nf_kind,
-                        nf_raw: cm.nf_raw.clone(),
-                        scores: Map.new(),
-                    }
-                    sb_send_set_objective(mut srv, name, 2i8, chg, 0u64)
+                if sb_obj_meta_differs(om, cm) {
+                    sb_send_set_objective(mut srv, name, 2i8, cm, 0u64)
                 }
             }
         }
@@ -1859,61 +1980,15 @@ priv fn sb_diff_and_send(
             if old.teams.get_view(name) is .None {
                 sb_send_team(
                     mut srv,
-                    name.clone(),
+                    name,
                     0i8,
-                    .Some(sb_team_params(SbTeamSent {
-                        display_name: ct.display_name.clone(),
-                        color: ct.color.clone(),
-                        friendly_fire: ct.friendly_fire,
-                        see_friendly_invisibles: ct.see_friendly_invisibles,
-                        nametag_visibility: ct.nametag_visibility,
-                        death_message_visibility: ct.death_message_visibility,
-                        collision_rule: ct.collision_rule,
-                        prefix: ct.prefix.clone(),
-                        suffix: ct.suffix.clone(),
-                        members: Set.new(),
-                    })),
-                    sb_team_player_vec(SbTeamSent {
-                        display_name: ct.display_name.clone(),
-                        color: ct.color.clone(),
-                        friendly_fire: ct.friendly_fire,
-                        see_friendly_invisibles: ct.see_friendly_invisibles,
-                        nametag_visibility: ct.nametag_visibility,
-                        death_message_visibility: ct.death_message_visibility,
-                        collision_rule: ct.collision_rule,
-                        prefix: ct.prefix.clone(),
-                        suffix: ct.suffix.clone(),
-                        members: Set.new(),
-                    }),
+                    .Some(sb_team_params(ct)),
+                    sb_team_player_vec(ct),
                     0u64,
                 )
             } else if old.teams.get_view(name) is .Some(ot) {
-                let cp = SbTeamSent {
-                    display_name: ct.display_name.clone(),
-                    color: ct.color.clone(),
-                    friendly_fire: ct.friendly_fire,
-                    see_friendly_invisibles: ct.see_friendly_invisibles,
-                    nametag_visibility: ct.nametag_visibility,
-                    death_message_visibility: ct.death_message_visibility,
-                    collision_rule: ct.collision_rule,
-                    prefix: ct.prefix.clone(),
-                    suffix: ct.suffix.clone(),
-                    members: Set.new(),
-                }
-                let op = SbTeamSent {
-                    display_name: ot.display_name.clone(),
-                    color: ot.color.clone(),
-                    friendly_fire: ot.friendly_fire,
-                    see_friendly_invisibles: ot.see_friendly_invisibles,
-                    nametag_visibility: ot.nametag_visibility,
-                    death_message_visibility: ot.death_message_visibility,
-                    collision_rule: ot.collision_rule,
-                    prefix: ot.prefix.clone(),
-                    suffix: ot.suffix.clone(),
-                    members: Set.new(),
-                }
-                if sb_team_params_differ(op, cp) {
-                    sb_send_team(mut srv, name, 2i8, .Some(sb_team_params(cp)), [], 0u64)
+                if sb_team_params_differ(ot, ct) {
+                    sb_send_team(mut srv, name, 2i8, .Some(sb_team_params(ct)), [], 0u64)
                 }
                 let mv_new = ct.members.items_view()
                 for j in 0..mv_new.len() {
@@ -1985,14 +2060,7 @@ pub fn sb_send_join_state(
         }
         let _ = sent.insert(name.clone())
         if snap.objectives.get_view(name) is .Some(o) {
-            let obj_copy = SbObjSent {
-                display_name: o.display_name.clone(),
-                render_type: o.render_type,
-                nf_kind: o.nf_kind,
-                nf_raw: o.nf_raw.clone(),
-                scores: Map.new(),
-            }
-            sb_send_set_objective(mut srv, name, 0i8, obj_copy, conn_raw)
+            sb_send_set_objective(mut srv, name, 0i8, o, conn_raw)
             for s in 0..3i32 {
                 let sn = sb_slot_name(snap, s)
                 if !sn.is_empty() && sn == name {
@@ -2023,63 +2091,16 @@ pub fn chat_tag_plain(t: xb_nbt.NbtTag) -> str {
     }
 }
 
-/// Team-formatted player display component used as the chat-type `name`:
-/// `/tell <name> ` click, insertion, `show_entity` hover, team prefix/suffix/color.
-pub fn chat_player_display_tag(srv: ServerState, name: str, uuid: xb_proto.Uuid) -> xb_nbt.NbtTag {
-    let root = xb_nbt.NbtCompound.new()
-    let team_name_opt = srv.stage7.scoreboard.team_of(name)
-    if team_name_opt is .Some(tn) {
-        if srv.stage7.scoreboard.get_team_view(tn.clone()) is .Some(t) {
-            root.put_str("text", "")
-            if !t.color.is_empty() && t.color != "reset" {
-                root.put_str("color", t.color.clone())
-            }
-            let extras = xb_nbt.NbtList.new()
-            extras.push(sb_text_nbt(t.prefix.clone()))
-            extras.push(.String(name.clone()))
-            extras.push(sb_text_nbt(t.suffix.clone()))
-            root.put_list("extra", move extras)
-        } else {
-            root.put_str("text", name.clone())
-        }
-    } else {
-        root.put_str("text", name.clone())
-    }
-    let click = xb_nbt.NbtCompound.new()
-    click.put_str("action", "suggest_command")
-    click.put_str("command", "/tell $name ")
-    root.put_compound("click_event", move click)
-    root.put_str("insertion", name.clone())
-    let hover = xb_nbt.NbtCompound.new()
-    hover.put_str("action", "show_entity")
-    hover.put_str("id", "minecraft:player")
-    hover.put_str("name", name.clone())
-    let ua: Vec<i32> = Vec.with_capacity(4)
-    ua.push(((uuid.hi >> 32) & 0xFFFFFFFFu64).to_u32().cast_signed())
-    ua.push((uuid.hi & 0xFFFFFFFFu64).to_u32().cast_signed())
-    ua.push(((uuid.lo >> 32) & 0xFFFFFFFFu64).to_u32().cast_signed())
-    ua.push((uuid.lo & 0xFFFFFFFFu64).to_u32().cast_signed())
-    hover.put_int_array("uuid", move ua)
-    root.put_compound("hover_event", move hover)
-    .Compound(move root)
+/// Regular chat, emotes and announcements name the profile, not a clickable
+/// entity. Only team lines apply scoreboard styling to that name.
+pub fn chat_player_display_tag(_srv: ServerState, name: str, _uuid: xb_proto.Uuid) -> xb_nbt.NbtTag {
+    .String(name.clone())
 }
 
-/// `/teammsg` target: `[<team>]` with `/teammsg ` click and team hover.
+/// `/teammsg` targets the scoreboard key, not the configurable display label.
 pub fn chat_team_target_tag(team: view xb_rules.Team) -> xb_nbt.NbtTag {
-    let dtag = sb_text_nbt(team.display_name.clone())
-    let plain = chat_tag_plain(dtag)
-    let inner = xb_nbt.NbtCompound.new()
-    inner.put_str("text", plain.clone())
-    inner.put_str("insertion", plain.clone())
-    let ihov = xb_nbt.NbtCompound.new()
-    ihov.put_str("action", "show_text")
-    ihov.put_str("value", plain.clone())
-    inner.put_compound("hover_event", move ihov)
-    let with = xb_nbt.NbtList.new()
-    with.push(.Compound(move inner))
     let root = xb_nbt.NbtCompound.new()
-    root.put_str("translate", "chat.square_brackets")
-    root.put_list("with", move with)
+    root.put_str("text", "[${team.name}]")
     let click = xb_nbt.NbtCompound.new()
     click.put_str("action", "suggest_command")
     click.put_str("command", "/teammsg ")
@@ -2096,7 +2117,125 @@ pub fn chat_team_target_tag(team: view xb_rules.Team) -> xb_nbt.NbtTag {
     .Compound(move root)
 }
 
-/// Broadcasts a `DisguisedChat` to every Play connection.
+priv fn chat_styled_run(mut parts: xb_nbt.NbtList, style: xb_nbt.NbtCompound, text: str) {
+    if text.is_empty() { return }
+    if style.len() == 0 {
+        parts.push(.String(text.clone()))
+    } else {
+        let span = xb_nbt.clone_compound(style)
+        span.put_str("text", text.clone())
+        parts.push(.Compound(move span))
+    }
+}
+
+/// Read a trusted scoreboard colour (including &#RRGGBB and &x&R&R&G&G&B&B).
+priv fn chat_rgb(raw: str, at: u64, marker: u64) -> Option<(u64, str)> {
+    let pos = at + marker
+    let repeated = raw.byte(pos) != 35u8
+    let i = pos + 1
+    let rgb = 0u32
+    for _ in 0..6 {
+        if repeated {
+            if i + marker >= raw.len() || raw.byte(i) != raw.byte(at) { return .None }
+            if marker == 2 && raw.byte(i + 1) != 167u8 { return .None }
+            i += marker
+        }
+        if i >= raw.len() { return .None }
+        let .Some(digit) = mr_hex_digit(raw.byte(i)) else { return .None }
+        rgb = (rgb << 4u32) | digit
+        i += 1
+    }
+    .Some((i, xb_proto.StyledColor.from_rgb(rgb).to_nbt_str()))
+}
+
+/// The team's prefix and suffix share a running style, but neither the
+/// profile name nor the message body is a source of formatting codes.
+priv fn chat_team_affix(mut parts: xb_nbt.NbtList, mut style: xb_nbt.NbtCompound, raw: str) {
+    let start = 0u64
+    let i = 0u64
+    while i < raw.len() {
+        let marker = if raw.byte(i) == 38u8 { 1u64 }
+            else if raw.byte(i) == 194u8 && raw.byte(i + 1) == 167u8 { 2u64 }
+            else { i += 1; continue }
+        let pos = i + marker
+        if pos >= raw.len() { break }
+        let code = raw.byte(pos)
+        let lower = code | 32u8
+        let end = pos + 1
+        let color = ""
+        let decoration = ""
+        if mr_hex_digit(code) is .Some(idx) {
+            color = xb_proto.styled_named_color_name(idx.to_i8())
+        } else if code == 35u8 || lower == 120u8 {
+            let .Some((next, value)) = chat_rgb(raw, i, marker) else {
+                i = pos
+                continue
+            }
+            color = move value
+            end = next
+        } else {
+            decoration = match lower {
+                107u8 => "obfuscated",
+                108u8 => "bold",
+                109u8 => "strikethrough",
+                110u8 => "underlined",
+                111u8 => "italic",
+                114u8 => "",
+                _ => { i = pos; continue },
+            }
+        }
+        chat_styled_run(mut parts, style, raw[start..i])
+        if decoration.is_empty() {
+            style = xb_nbt.NbtCompound.new()
+            if !color.is_empty() { style.put_str("color", move color) }
+        } else {
+            style.put_byte(move decoration, 1i8)
+        }
+        i = end
+        start = i
+    }
+    chat_styled_run(mut parts, style, raw[start..raw.len()])
+}
+
+priv fn chat_team_sender(name: str, prefix: str, suffix: str, color: str) -> xb_nbt.NbtTag {
+    let parts = xb_nbt.NbtList.with_capacity(3)
+    let style = xb_nbt.NbtCompound.new()
+    chat_team_affix(mut parts, mut style, prefix)
+    chat_styled_run(mut parts, style, name)
+    chat_team_affix(mut parts, mut style, suffix)
+    let root = xb_nbt.NbtCompound.new()
+    root.put_str("text", "")
+    root.put_list("extra", move parts)
+    if !color.is_empty() && color != "reset" {
+        root.put_str("color", color.clone())
+    }
+    .Compound(move root)
+}
+
+priv fn chat_team_line(outgoing: bool, target: xb_nbt.NbtTag, move sender: xb_nbt.NbtTag, message: str) -> xb_nbt.NbtTag {
+    let args = xb_nbt.NbtList.with_capacity(3)
+    args.push(xb_nbt.clone_tag(target))
+    args.push(move sender)
+    args.push(.String(message.replace("§", "")))
+    let root = xb_nbt.NbtCompound.new()
+    root.put_str("translate", if outgoing { "chat.type.team.sent" } else { "chat.type.team.text" })
+    root.put_list("with", move args)
+    .Compound(move root)
+}
+
+/// Selector-enabled message arguments collect literal runs under an empty
+/// root even when the command contained no selectors.
+priv fn chat_command_literal(message: str) -> xb_nbt.NbtTag {
+    let parts = xb_nbt.NbtList.with_capacity(1)
+    parts.push(.String(message.clone()))
+    let root = xb_nbt.NbtCompound.new()
+    root.put_str("text", "")
+    root.put_list("extra", move parts)
+    .Compound(move root)
+}
+
+/// The dispatcher supplies the local registry slots: 4 for /say and 1
+/// for /me. Announcements are system chat; emotes use reference 6.
 pub fn chat_send_disguised_all(
     mut srv: ServerState,
     type_id: i32,
@@ -2105,10 +2244,16 @@ pub fn chat_send_disguised_all(
     target_tag: Option<xb_nbt.NbtTag>,
 ) needs { xb_net.NetTransport } {
     srv.writer.clear()
+    if type_id == 4 {
+        xb_proto.write_text_nbt(.String("[${chat_tag_plain(sender_tag)}] $message"), mut srv.writer)
+        srv.writer.write_bool(false)
+        broadcast_all_play(mut srv, xb_proto.PLAY_CB_SYSTEM_CHAT)
+        return
+    }
     xb_proto.DisguisedChatCb {
         message: .String(message.clone()),
         chat_type: xb_proto.ChatBoundFieldCb {
-            type_id,
+            type_id: if type_id == 1 { 6 } else { type_id },
             name: xb_nbt.clone_tag(sender_tag),
             target_name: match target_tag {
                 .Some(t) => .Some(xb_nbt.clone_tag(t)),
@@ -2119,7 +2264,8 @@ pub fn chat_send_disguised_all(
     broadcast_all_play(mut srv, xb_proto.PLAY_CB_DISGUISED_CHAT)
 }
 
-/// Sends a `DisguisedChat` to one connection.
+/// The caller has already selected the sender and teammates (local slots
+/// 6 and 5). Only direct messages use DisguisedChat here.
 pub fn chat_send_disguised_to(
     mut srv: ServerState,
     conn_raw: u64,
@@ -2128,19 +2274,23 @@ pub fn chat_send_disguised_to(
     sender_tag: xb_nbt.NbtTag,
     target_tag: Option<xb_nbt.NbtTag>,
 ) needs { xb_net.NetTransport } {
-    srv.writer.clear()
-    xb_proto.DisguisedChatCb {
-        message: .String(message.clone()),
-        chat_type: xb_proto.ChatBoundFieldCb {
-            type_id,
-            name: xb_nbt.clone_tag(sender_tag),
-            target_name: match target_tag {
-                .Some(t) => .Some(xb_nbt.clone_tag(t)),
-                .None => .None,
-            },
-        },
-    }.encode(mut srv.writer)
-    let _ = send_packet_from_writer(mut srv, xb_net.ConnId { raw: conn_raw }, xb_proto.PLAY_CB_DISGUISED_CHAT)
+    if type_id == 5 || type_id == 6 {
+        let .Some(target) = target_tag else { return }
+        let name = chat_tag_plain(sender_tag)
+        let .Some(key) = srv.stage7.scoreboard.team_of(name) else { return }
+        let .Some(team) = srv.stage7.scoreboard.get_team_view(key) else { return }
+        let sender = chat_team_sender(name, sb_component_plain(srv, team.prefix), sb_component_plain(srv, team.suffix), team.color)
+        let line = chat_team_line(type_id == 6, target, move sender, message)
+        srv.writer.clear()
+        xb_proto.write_text_nbt(line, mut srv.writer)
+        srv.writer.write_bool(false)
+        let _ = send_packet_from_writer(mut srv, xb_net.ConnId { raw: conn_raw }, xb_proto.PLAY_CB_SYSTEM_CHAT)
+        return
+    }
+    // Player-originated incoming whispers already carry reply events and
+    // use chat_send_disguised_tag_to directly. Console sources do not.
+    let body: xb_nbt.NbtTag = if type_id == 2 { chat_command_literal(message) } else { .String(message.clone()) }
+    chat_send_disguised_tag_to(mut srv, conn_raw, type_id, body, sender_tag, target_tag)
 }
 
 /// Incoming whisper message component with the click-to-reply affordance.
@@ -2298,6 +2448,33 @@ pub fn menu_remote_set_cursor(
     }
 }
 
+/// PlayerChatCb omits the optional render component. The live unsigned
+/// path includes it, mirroring the literal body without interpreting markup.
+priv fn chat_player_tail(
+    mut w: xb_proto.PacketWriter,
+    sender_uuid: xb_proto.Uuid,
+    sender_name: str,
+    content: str,
+    timestamp: i64,
+    salt: i64,
+) {
+    w.write_uuid(sender_uuid)
+    w.write_varint(0) // unsigned link
+    w.write_bool(false) // no signature
+    w.write_str(content)
+    w.write_i64_be(timestamp)
+    w.write_i64_be(salt)
+    w.write_varint(0) // empty last-seen list
+    w.write_bool(true)
+    xb_proto.write_text_nbt(.String(content.clone()), mut w)
+    w.write_varint(0) // pass-through filter
+    xb_proto.ChatBoundFieldCb {
+        type_id: 0,
+        name: .String(sender_name.clone()),
+        target_name: .None,
+    }.encode(mut w)
+}
+
 /// Broadcasts an unsigned `PlayerChat` (chat type 0) with per-receiver global index.
 pub fn chat_broadcast_player_chat(
     mut srv: ServerState,
@@ -2307,30 +2484,18 @@ pub fn chat_broadcast_player_chat(
     timestamp: i64,
     salt: i64,
 ) needs { xb_net.NetTransport } {
-    let name_tag = chat_player_display_tag(srv, sender_name, sender_uuid)
+    let tail = xb_proto.PacketWriter.with_capacity(48 + content.len() * 2 + sender_name.len())
+    chat_player_tail(mut tail, sender_uuid, sender_name, content, timestamp, salt)
     let conns = snapshot_play_conns(srv)
     for i in 0..conns.len() {
         let cid = conns[i]
-        let gi = 0
-        if srv.sessions.remove(cid) is .Some(s) {
-            gi = s.next_chat_index
-            s.next_chat_index = s.next_chat_index + 1
-            srv.sessions.insert(cid, move s)
-        }
+        let .Some(s) = srv.sessions.remove(cid) else { continue }
+        let gi = s.next_chat_index
+        s.next_chat_index = if gi == 2147483647i32 { -2147483648i32 } else { gi + 1 }
+        srv.sessions.insert(cid, move s)
         srv.writer.clear()
-        xb_proto.PlayerChatCb {
-            global_index: gi,
-            sender: sender_uuid,
-            index: 0,
-            content: content.clone(),
-            timestamp,
-            salt,
-            chat_type: xb_proto.ChatBoundFieldCb {
-                type_id: 0,
-                name: xb_nbt.clone_tag(name_tag),
-                target_name: .None,
-            },
-        }.encode(mut srv.writer)
+        srv.writer.write_varint(gi)
+        srv.writer.write_bytes(tail.view_of())
         let _ = send_packet_from_writer(mut srv, xb_net.ConnId { raw: cid }, xb_proto.PLAY_CB_PLAYER_CHAT)
     }
 }

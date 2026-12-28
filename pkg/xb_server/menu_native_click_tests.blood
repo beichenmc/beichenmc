@@ -1,0 +1,309 @@
+/// Regression tests for native779 open-menu `state_id=-1`/mismatch resyncs,
+/// `state_id` bumps, spectator non-mutative chest/barrel opens, and fallback book IDs.
+namespace xb_server
+
+priv fn mnc_block_reg_json() -> str {
+    """
+    {"state_fields":["props","destroy_speed","explosion_resistance","light","light_damp","occludes","solid","blocks_motion","random_tick","air","replaceable","liquid","extra"],"shapes":[],"blocks":[{"name":"minecraft:air","id":0,"friction":0.6,"speed_factor":1.0,"jump_factor":1.0,"explosion_resistance":0.0,"bounce_restitution":0.0,"property_keys":[],"property_values":[],"state_min":0,"state_max":0,"default_state":0,"has_block_entity":false},{"name":"minecraft:chest","id":1,"item":"minecraft:chest","friction":0.6,"speed_factor":1.0,"jump_factor":1.0,"explosion_resistance":2.5,"bounce_restitution":0.0,"property_keys":[],"property_values":[],"state_min":1,"state_max":1,"default_state":1,"has_block_entity":true},{"name":"minecraft:barrel","id":2,"item":"minecraft:barrel","friction":0.6,"speed_factor":1.0,"jump_factor":1.0,"explosion_resistance":2.5,"bounce_restitution":0.0,"property_keys":[],"property_values":[],"state_min":2,"state_max":2,"default_state":2,"has_block_entity":true},{"name":"minecraft:crafting_table","id":3,"item":"minecraft:crafting_table","friction":0.6,"speed_factor":1.0,"jump_factor":1.0,"explosion_resistance":2.5,"bounce_restitution":0.0,"property_keys":[],"property_values":[],"state_min":3,"state_max":3,"default_state":3,"has_block_entity":false},{"name":"minecraft:furnace","id":4,"item":"minecraft:furnace","friction":0.6,"speed_factor":1.0,"jump_factor":1.0,"explosion_resistance":3.5,"bounce_restitution":0.0,"property_keys":[],"property_values":[],"state_min":4,"state_max":4,"default_state":4,"has_block_entity":true}],"states":[[[],0.0,0.0,0,0,false,false,false,false,true,true,false,0],[[],2.5,2.5,0,0,false,true,true,false,false,false,false,0],[[],2.5,2.5,0,0,false,true,true,false,false,false,false,0],[[],2.5,2.5,0,0,false,true,true,false,false,false,false,0],[[],3.5,3.5,0,0,false,true,true,false,false,false,false,0]]}
+    """
+}
+
+priv fn mnc_setup_server() -> ServerState {
+    let srv = ServerState.minimal(ServerConfig.default())
+    let reg_opt: Option<xb_data.BlockRegistry> = try {
+        .Some(xb_data.BlockRegistry.parse(std.bytes.of_str(mnc_block_reg_json()).view_of(), "mem:mnc_blocks.json")?)
+    } catch {
+        err => { let _ = err; .None },
+    }
+    assert reg_opt.is_some()
+    srv.block_registry = move reg_opt
+    srv
+}
+
+priv fn mnc_decode_content(frames: [Vec<u8>]) -> Option<xb_proto.ContainerSetContent> {
+    for i in 0..frames.len() {
+        let res: Option<xb_proto.ContainerSetContent> = try {
+            let (pid, r) = read_pkt_id(frames[i].view_of())?
+            if pid == xb_proto.PLAY_CB_CONTAINER_SET_CONTENT {
+                .Some(xb_proto.ContainerSetContent.decode(mut r)?)
+            } else {
+                .None
+            }
+        } catch {
+            err => { let _ = err; .None },
+        }
+        if res is .Some(pkt) {
+            return .Some(move pkt)
+        }
+    }
+    .None
+}
+
+test "native_click_resync_crafting_slot37_and_furnace_slot30" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let srv = mnc_setup_server()
+        let alice = join_offline_player(mut srv, hub, "Alice")
+
+        // Crafting table: container=1, slot=37 (hotbar 0), mode=0, state_id=-1.
+        let tpos = xb_math.BlockPos.new(2, -60, 0)
+        ensure_chunk_loaded(mut srv, tpos.chunk_pos())
+        let _ = srv.world.set_block(tpos, 3u32)
+        let craft_cid = 0
+        let state_before_craft = 0
+        if srv.sessions.remove(alice.raw) is .Some(s) {
+            s.x = 2.5
+            s.y = -60.0
+            s.z = 2.5
+            s.inventory.slots[xb_menu.SLOT_HOTBAR_START] = xb_menu.ItemStack.new(xb_menu.FALLBACK_OAK_LOG, 4u8, 64u8)
+            assert wi_open_workstation(mut srv, mut s, "minecraft:crafting_table", tpos)
+            craft_cid = s.open_container_id
+            state_before_craft = s.inventory.state_id
+            srv.sessions.insert(alice.raw, move s)
+        }
+        assert craft_cid == 1
+        let _ = drain_s2c(hub, alice)
+
+        handle_container_click_pkt(mut srv, alice.raw, xb_proto.ContainerClick {
+            container_id: craft_cid,
+            state_id: -1,
+            slot_num: 37i16,
+            button_num: 0i8,
+            container_input: 0,
+            changed_slots: [],
+            carried_item: .Empty,
+        })
+        let cf = drain_s2c(hub, alice)
+        assert s5_count_pkt(cf.view_of(), xb_proto.PLAY_CB_CONTAINER_SET_CONTENT) == 1u64
+        assert s5_count_pkt(cf.view_of(), xb_proto.PLAY_CB_CONTAINER_SET_SLOT) == 0u64
+        let state_after_craft = 0
+        if srv.sessions.get_view(alice.raw) is .Some(sv) {
+            state_after_craft = sv.inventory.state_id
+            assert state_after_craft != state_before_craft
+            assert xb_menu.is_empty(sv.inventory.slots[xb_menu.SLOT_HOTBAR_START])
+            assert sv.inventory.cursor.item_id == xb_menu.FALLBACK_OAK_LOG
+            assert sv.inventory.cursor.count == 4u8
+        } else {
+            assert false
+        }
+        if mnc_decode_content(cf.view_of()) is .Some(c_pkt) {
+            assert c_pkt.container_id == craft_cid
+            assert c_pkt.state_id == state_after_craft
+            assert c_pkt.carried.count == 4
+        } else {
+            assert false
+        }
+
+        // No-op click with state_id=-1 still increments state_id and resyncs ContainerSetContent.
+        handle_container_click_pkt(mut srv, alice.raw, xb_proto.ContainerClick {
+            container_id: craft_cid,
+            state_id: -1,
+            slot_num: 38i16,
+            button_num: 0i8,
+            container_input: 0,
+            changed_slots: [],
+            carried_item: .Empty,
+        })
+        let cf_noop = drain_s2c(hub, alice)
+        assert s5_count_pkt(cf_noop.view_of(), xb_proto.PLAY_CB_CONTAINER_SET_CONTENT) == 1u64
+        if srv.sessions.get_view(alice.raw) is .Some(sv2) {
+            assert sv2.inventory.state_id != state_after_craft
+        } else {
+            assert false
+        }
+
+        // Close crafting table and open furnace as container=2 (or fresh player with container=1).
+        handle_container_close_pkt(mut srv, alice.raw, craft_cid)
+        let bob = join_offline_player(mut srv, hub, "Bob")
+        let fpos = xb_math.BlockPos.new(4, -60, 0)
+        ensure_chunk_loaded(mut srv, fpos.chunk_pos())
+        let _ = srv.world.set_block(fpos, 4u32)
+        srv.stage6.block_entities.insert(fpos, xb_block_entities.BlockEntity.Furnace(xb_block_entities.FurnaceBe.new(.Regular)))
+        let furn_cid = 0
+        let state_before_furn = 0
+        if srv.sessions.remove(bob.raw) is .Some(s) {
+            s.x = 4.5
+            s.y = -60.0
+            s.z = 2.5
+            s.inventory.slots[xb_menu.SLOT_HOTBAR_START] = xb_menu.ItemStack.new(xb_menu.FALLBACK_RAW_IRON, 2u8, 64u8)
+            assert wi_open_workstation(mut srv, mut s, "minecraft:furnace", fpos)
+            furn_cid = s.open_container_id
+            state_before_furn = s.inventory.state_id
+            srv.sessions.insert(bob.raw, move s)
+        }
+        assert furn_cid == 1
+        let _ = drain_s2c(hub, bob)
+
+        handle_container_click_pkt(mut srv, bob.raw, xb_proto.ContainerClick {
+            container_id: furn_cid,
+            state_id: -1,
+            slot_num: 30i16,
+            button_num: 0i8,
+            container_input: 0,
+            changed_slots: [],
+            carried_item: .Empty,
+        })
+        let ff = drain_s2c(hub, bob)
+        assert s5_count_pkt(ff.view_of(), xb_proto.PLAY_CB_CONTAINER_SET_CONTENT) == 1u64
+        assert s5_count_pkt(ff.view_of(), xb_proto.PLAY_CB_CONTAINER_SET_SLOT) == 0u64
+        let state_after_furn = 0
+        if srv.sessions.get_view(bob.raw) is .Some(sv) {
+            state_after_furn = sv.inventory.state_id
+            assert state_after_furn != state_before_furn
+            assert xb_menu.is_empty(sv.inventory.slots[xb_menu.SLOT_HOTBAR_START])
+            assert sv.inventory.cursor.item_id == xb_menu.FALLBACK_RAW_IRON
+            assert sv.inventory.cursor.count == 2u8
+        } else {
+            assert false
+        }
+        if mnc_decode_content(ff.view_of()) is .Some(f_pkt) {
+            assert f_pkt.container_id == furn_cid
+            assert f_pkt.state_id == state_after_furn
+            assert f_pkt.carried.count == 2
+        } else {
+            assert false
+        }
+
+        // Predicted state_id mismatch (state_before + 1) still forces full resync.
+        let predicted = xb_menu.advance_state_id(state_after_furn)
+        handle_container_click_pkt(mut srv, bob.raw, xb_proto.ContainerClick {
+            container_id: furn_cid,
+            state_id: predicted,
+            slot_num: 0i16,
+            button_num: 0i8,
+            container_input: 0,
+            changed_slots: [],
+            carried_item: .Empty,
+        })
+        let ff_pred = drain_s2c(hub, bob)
+        assert s5_count_pkt(ff_pred.view_of(), xb_proto.PLAY_CB_CONTAINER_SET_CONTENT) == 1u64
+        assert s5_count_pkt(ff_pred.view_of(), xb_proto.PLAY_CB_CONTAINER_SET_SLOT) == 0u64
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "spectator_non_mutative_chest_and_barrel_open" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let srv = mnc_setup_server()
+        assert resolve_item_id(srv, "minecraft:writable_book") == .Some(FALLBACK_WRITABLE_BOOK)
+        assert resolve_item_id(srv, "minecraft:written_book") == .Some(FALLBACK_WRITTEN_BOOK)
+        assert item_name_by_id(srv, FALLBACK_WRITABLE_BOOK) == "minecraft:writable_book"
+        assert item_name_by_id(srv, FALLBACK_WRITTEN_BOOK) == "minecraft:written_book"
+
+        let alice = join_offline_player(mut srv, hub, "Alice")
+        let cpos = xb_math.BlockPos.new(2, -60, 0)
+        let bpos = xb_math.BlockPos.new(3, -60, 0)
+        let lpos = xb_math.BlockPos.new(4, -60, 0)
+        let epos = xb_math.BlockPos.new(5, -60, 0)
+        let wpos = xb_math.BlockPos.new(6, -60, 0)
+        ensure_chunk_loaded(mut srv, cpos.chunk_pos())
+        let _ = srv.world.set_block(cpos, 1u32)
+        let _ = srv.world.set_block(bpos, 2u32)
+        let _ = srv.world.set_block(lpos, 1u32)
+        let _ = srv.world.set_block(epos, 1u32)
+        let _ = srv.world.set_block(wpos, 3u32)
+
+        let chest = xb_block_entities.ContainerBe.new()
+        chest.slots[0] = xb_menu.ItemStack.new(xb_menu.FALLBACK_DIAMOND, 3u8, 64u8)
+        srv.stage6.block_entities.insert(cpos, xb_block_entities.BlockEntity.Chest(move chest))
+
+        let barrel = xb_block_entities.ContainerBe.new()
+        barrel.slots[0] = xb_menu.ItemStack.new(xb_menu.FALLBACK_GOLD_INGOT, 5u8, 64u8)
+        srv.stage6.block_entities.insert(bpos, xb_block_entities.BlockEntity.Barrel(move barrel))
+
+        let loot_chest = xb_block_entities.ContainerBe.new()
+        loot_chest.extra.put_str("LootTable", "minecraft:chests/simple_dungeon")
+        srv.stage6.block_entities.insert(lpos, xb_block_entities.BlockEntity.Chest(move loot_chest))
+
+        let state_before = 0
+        if srv.sessions.remove(alice.raw) is .Some(s) {
+            s.x = 3.5
+            s.y = -60.0
+            s.z = 2.5
+            s.vitals.gamemode = .Spectator
+            state_before = s.inventory.state_id
+            srv.sessions.insert(alice.raw, move s)
+        }
+        let _ = drain_s2c(hub, alice)
+
+        // Chest opens non-mutatively (bumps state_id, no lid, no stats).
+        assert menu_open_for_block(mut srv, alice.raw, cpos, 1u32)
+        let f_chest = drain_s2c(hub, alice)
+        assert s5_count_pkt(f_chest.view_of(), xb_proto.PLAY_CB_OPEN_SCREEN) == 1u64
+        assert s5_count_pkt(f_chest.view_of(), xb_proto.PLAY_CB_CONTAINER_SET_CONTENT) == 1u64
+        assert srv.stage6.lid_counts.is_empty()
+        assert stats_get_custom(srv, "Alice", "minecraft:open_chest") == 0
+        let chest_state = 0
+        if srv.sessions.get_view(alice.raw) is .Some(sv) {
+            chest_state = sv.inventory.state_id
+            assert chest_state != state_before
+        } else {
+            assert false
+        }
+
+        // Direct click refuses mutation for spectator.
+        if srv.sessions.remove(alice.raw) is .Some(s) {
+            let cid = s.open_container_id
+            assert !menu_containers_click(mut srv, mut s, xb_proto.ContainerClick {
+                container_id: cid,
+                state_id: s.inventory.state_id,
+                slot_num: 0i16,
+                button_num: 0i8,
+                container_input: 0,
+                changed_slots: [],
+                carried_item: .Empty,
+            }, .Pickup, false)
+            srv.sessions.insert(alice.raw, move s)
+        }
+        if srv.stage6.block_entities.get_view(cpos) is .Some(.Chest(cv)) {
+            assert cv.slots[0].item_id == xb_menu.FALLBACK_DIAMOND
+            assert cv.slots[0].count == 3u8
+        } else {
+            assert false
+        }
+
+        // Barrel opens non-mutatively (replaces chest cleanly with one content sync, no lid, no stats).
+        assert menu_open_for_block(mut srv, alice.raw, bpos, 2u32)
+        let f_barrel = drain_s2c(hub, alice)
+        assert s5_count_pkt(f_barrel.view_of(), xb_proto.PLAY_CB_OPEN_SCREEN) == 1u64
+        assert s5_count_pkt(f_barrel.view_of(), xb_proto.PLAY_CB_CONTAINER_SET_CONTENT) == 1u64
+        assert s5_count_pkt(f_barrel.view_of(), xb_proto.PLAY_CB_CONTAINER_SET_SLOT) == 0u64
+        let barrel_cid = 0
+        let barrel_state = 0
+        if srv.sessions.get_view(alice.raw) is .Some(sv) {
+            barrel_cid = sv.open_container_id
+            barrel_state = sv.inventory.state_id
+            assert barrel_cid == 2
+            assert barrel_state != chest_state
+        } else {
+            assert false
+        }
+        if mnc_decode_content(f_barrel.view_of()) is .Some(b_pkt) {
+            assert b_pkt.container_id == barrel_cid
+            assert b_pkt.state_id == barrel_state
+            assert b_pkt.items.len() == 63u64
+            assert b_pkt.items[0].count == 5
+        } else {
+            assert false
+        }
+        assert srv.stage6.lid_counts.is_empty()
+        assert stats_get_custom(srv, "Alice", "minecraft:open_barrel") == 0
+
+        // Unpacked loot chest refused and LootTable untouched; missing BE refused without insert; workstation refused.
+        assert !menu_open_for_block(mut srv, alice.raw, lpos, 1u32)
+        if srv.stage6.block_entities.get_view(lpos) is .Some(.Chest(lv)) {
+            assert lv.extra.get_str("LootTable") == .Some("minecraft:chests/simple_dungeon")
+        } else {
+            assert false
+        }
+        assert !menu_open_for_block(mut srv, alice.raw, epos, 1u32)
+        assert srv.stage6.block_entities.get_view(epos).is_none()
+        assert !menu_open_for_block(mut srv, alice.raw, wpos, 3u32)
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}

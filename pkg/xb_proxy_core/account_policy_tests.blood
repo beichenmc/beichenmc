@@ -1,0 +1,339 @@
+/// Pure synthetic unit tests for self-service password replacement policy,
+/// read-only account summaries, job context validation, and targeted expiry
+/// of cached password authorizations. No database, network, or real account
+/// state is touched.
+namespace xb_proxy_core
+
+priv fn acct_policy_account(name: str, premium: bool, premium_id: str, password: str, registered: bool) -> LoginAccount {
+    LoginAccount {
+        name: name.clone(),
+        password: password.clone(),
+        premium: premium,
+        premium_id: premium_id.clone(),
+        ip: "203.0.113.8",
+        last_ms: 1_000i64,
+        session: true,
+        totp: "GEZDGNBVGY3TQOJQ",
+        floodgate: false,
+        registered: registered,
+    }
+}
+
+priv fn acct_policy_job(kind: str, name: str, id: str, password: str, confirm: str) -> LoginJob {
+    LoginJob {
+        token: 1u64,
+        worker: 0u64,
+        kind: kind.clone(),
+        name: name.clone(),
+        ip: "192.0.2.10",
+        password: password.clone(),
+        confirm: confirm.clone(),
+        id: id.clone(),
+        old_name: "",
+        now: 5_000i64,
+    }
+}
+
+priv fn acct_policy_config(mode: str) -> Config {
+    let cfg = Config.defaults()
+    cfg.auth_mode = mode.clone()
+    cfg.auth = LoginPolicy.new()
+    cfg
+}
+
+test "fresh password value uses registration policy rules without confirmation coupling" {
+    let p = LoginPolicy.new()
+    p.min_password_len = 6u64
+    p.max_password_len = 20u64
+    p.register_require_confirm = true
+    assert validate_password_value(p, "Alice", "secret123") == ""
+    assert validate_password_value(p, "Alice", "abc") != ""
+    assert validate_password_value(p, "Alice", "alice") != ""
+    assert validate_password_value(p, "Alice", "password") != ""
+    assert validate_password_value(p, "Alice", "123456789012345678901") != ""
+    assert validate_password_value(p, "Alice", "") != ""
+    // Registration still enforces its confirmation separately.
+    assert validate_new_password(p, "Alice", "secret123", "secret124") != ""
+    assert validate_new_password(p, "Alice", "secret123", "secret123") == ""
+}
+
+test "configured password hash schemes fail closed for unknown or plaintext values" {
+    assert is_safe_write_hash("auto")
+    assert is_safe_write_hash("authme_sha256")
+    assert is_safe_write_hash("bcrypt")
+    assert is_safe_write_hash("argon2id")
+    assert is_safe_write_hash("pbkdf2_sha256")
+    assert is_safe_write_hash(" Argon2id ")
+    assert !is_safe_write_hash("")
+    assert !is_safe_write_hash("plaintext")
+    assert !is_safe_write_hash("fastlogin")
+    assert !is_safe_write_hash("sha256")
+}
+
+test "self password replacement accepts only matching registered owner accounts" {
+    let p = LoginPolicy.new()
+    let uuid_a = "0123456789abcdef0123456789abcdef"
+    let uuid_b = "fedcba9876543210fedcba9876543210"
+    let empty = LoginAccount.empty()
+    let (a0, r0) = decide_change_password_account("hybrid", p, empty, "Alice", "")
+    assert a0 != "change" && r0.len() > 0u64
+    let (a1, _) = decide_change_password_account("hybrid", p, acct_policy_account("Alice", false, "", "", false), "Alice", "")
+    assert a1 != "change"
+    let (a2, _) = decide_change_password_account("hybrid", p, acct_policy_account("Alice", false, "", "hash", true), "Bob", "")
+    assert a2 != "change"
+    let cracked = acct_policy_account("Alice", false, "", "hash", true)
+    let (a3, _) = decide_change_password_account("hybrid", p, cracked, "alice", "")
+    assert a3 == "change"
+    let (a4, _) = decide_change_password_account("hybrid", p, cracked, "Alice", uuid_a)
+    assert a4 != "change"
+
+    // Premium accounts under auto-login never use local password replacement.
+    let premium = acct_policy_account("Alice", true, uuid_a, "hash", true)
+    p.auto_login_premium = true
+    let (a5, r5) = decide_change_password_account("hybrid", p, premium, "Alice", uuid_a)
+    assert a5 != "change" && r5.contains("official Minecraft")
+    p.auto_login_premium = false
+    let (a6, _) = decide_change_password_account("hybrid", p, premium, "Alice", uuid_a)
+    assert a6 == "change"
+    let (a7, _) = decide_change_password_account("hybrid", p, premium, "Alice", "")
+    assert a7 != "change"
+    let (a8, _) = decide_change_password_account("hybrid", p, premium, "Alice", uuid_b)
+    assert a8 != "change"
+    let (a9, _) = decide_change_password_account("offline", p, premium, "Alice", uuid_a)
+    assert a9 != "change"
+    let unbound_premium = acct_policy_account("Alice", true, "", "hash", true)
+    let (a10, _) = decide_change_password_account("hybrid", p, unbound_premium, "Alice", uuid_a)
+    assert a10 == "change"
+}
+
+test "account info output contains only the validated label and minimal flags" {
+    let acc = acct_policy_account("RealName", true, "0123456789abcdef0123456789abcdef", r"$SHA$deadbeef", true)
+    let msg = account_info_summary("Target", acc)
+    assert msg.contains("Account Target")
+    assert msg.contains("registered: yes")
+    assert msg.contains("premium: yes")
+    assert !msg.contains("RealName")
+    assert !msg.contains("203.0.113.8")
+    assert !msg.contains("0123456789abcdef0123456789abcdef")
+    assert !msg.contains("GEZDGNBVGY3TQOJQ")
+    assert !msg.contains(r"$SHA$deadbeef")
+    let unregistered_premium = acct_policy_account("NameFromDb", true, "0123456789abcdef0123456789abcdef", "", false)
+    let msg2 = account_info_summary("Target", unregistered_premium)
+    assert msg2.contains("registered: no") && msg2.contains("premium: yes")
+    assert !msg2.contains("NameFromDb")
+    let msg3 = account_info_summary("Ghost", LoginAccount.empty())
+    assert msg3 == "Account Ghost | registered: no | premium: no"
+}
+
+test "password change jobs refuse invalid context without touching account storage" {
+    provide { xb_ossl.Ossl } {
+        let svc = LoginService.new()
+        let cfg = acct_policy_config("hybrid")
+        let j_no_token = LoginJob { token: 0u64, worker: 0u64, kind: "change_password", name: "Alice", ip: "192.0.2.10", password: "OldPass123", confirm: "NewPass123", id: "", old_name: "", now: 5_000i64 }
+        assert auth_decide(mut svc, cfg, j_no_token).kind == "reject"
+
+        let j_bad_name = acct_policy_job("change_password", "x", "", "OldPass123", "NewPass123")
+        assert auth_decide(mut svc, cfg, j_bad_name).kind == "reject"
+
+        let j_bad_proof = acct_policy_job("change_password", "Alice", "not-a-proof", "OldPass123", "NewPass123")
+        assert auth_decide(mut svc, cfg, j_bad_proof).kind == "reject"
+
+        let j_bad_ip = LoginJob { token: 1u64, worker: 0u64, kind: "change_password", name: "Alice", ip: "", password: "OldPass123", confirm: "NewPass123", id: "", old_name: "", now: 5_000i64 }
+        assert auth_decide(mut svc, cfg, j_bad_ip).kind == "reject"
+
+        let cfg_fast = acct_policy_config("hybrid")
+        cfg_fast.auth.schema = "fastlogin"
+        let j = acct_policy_job("change_password", "Alice", "", "OldPass123", "NewPass123")
+        let ans_schema = auth_decide(mut svc, cfg_fast, j)
+        assert ans_schema.kind == "retry" && ans_schema.reason.contains("schema")
+
+        let cfg_hash = acct_policy_config("hybrid")
+        cfg_hash.auth.write_hash = "plaintext"
+        let j2 = acct_policy_job("change_password", "Alice", "", "OldPass123", "NewPass123")
+        let ans_hash = auth_decide(mut svc, cfg_hash, j2)
+        assert ans_hash.kind == "retry" && ans_hash.reason.contains("hash")
+
+        let j3 = acct_policy_job("change_password", "Alice", "", "OldPass123", "abc")
+        let ans_weak = auth_decide(mut svc, cfg, j3)
+        assert ans_weak.kind == "retry" && ans_weak.reason.contains("at least")
+
+        let j4 = acct_policy_job("change_password", "Alice", "", "", "NewPass123")
+        let ans_current_empty = auth_decide(mut svc, cfg, j4)
+        assert ans_current_empty.kind == "retry" && ans_current_empty.reason.contains("Current password")
+
+        cfg.auth.database = ""
+        let j5 = acct_policy_job("change_password", "Alice", "", "OldPass123", "NewPass123")
+        let ans_db = auth_decide(mut svc, cfg, j5)
+        assert ans_db.kind == "retry" && ans_db.reason.contains("database unavailable")
+        assert ans_db.name == "Alice" && ans_db.id == ""
+    }
+}
+
+test "account info refuses unverified jobs and preserves actor and proof" {
+    provide { xb_ossl.Ossl } {
+        let svc = LoginService.new()
+        let cfg = acct_policy_config("hybrid")
+        let uuid_a = "0123456789abcdef0123456789abcdef"
+        let j_no_token = LoginJob { token: 0u64, worker: 0u64, kind: "account_info", name: "Staff", ip: "192.0.2.10", password: "", confirm: "Target", id: uuid_a.clone(), old_name: "", now: 5_000i64 }
+        assert auth_decide(mut svc, cfg, j_no_token).kind == "reject"
+
+        let j_bad_proof = acct_policy_job("account_info", "Staff", "zz", "", "Target")
+        assert auth_decide(mut svc, cfg, j_bad_proof).kind == "reject"
+
+        let j_bad_target = acct_policy_job("account_info", "Staff", "", "", "bad target")
+        let ans_target = auth_decide(mut svc, cfg, j_bad_target)
+        assert ans_target.kind == "retry" && ans_target.reason.contains("Usage:")
+
+        let j_bad_schema = acct_policy_job("account_info", "Staff", uuid_a.clone(), "", "Target")
+        cfg.auth.schema = "unknown"
+        let ans_schema = auth_decide(mut svc, cfg, j_bad_schema)
+        assert ans_schema.kind == "retry" && ans_schema.reason.contains("schema")
+        cfg.auth.schema = "authme_fastlogin"
+
+        cfg.auth.database = ""
+        let j_ok_context = acct_policy_job("account_info", "Staff", uuid_a.clone(), "", "Target")
+        let ans = auth_decide(mut svc, cfg, j_ok_context)
+        assert ans.kind == "retry"
+        assert ans.name == "Staff" && ans.id == uuid_a
+        assert ans.reason.contains("database unavailable")
+    }
+}
+
+test "password change honors the brute-force IP gate before account lookup" {
+    provide { xb_ossl.Ossl } {
+        let svc = LoginService.new()
+        let cfg = acct_policy_config("hybrid")
+        svc.blocked_until.insert("192.0.2.10", 9_000i64)
+        let j = acct_policy_job("change_password", "Alice", "", "OldPass123", "NewPass123")
+        let ans = auth_decide(mut svc, cfg, j)
+        assert ans.kind == "retry"
+        assert ans.name == "Alice" && ans.id == "" && ans.reason.contains("Too many failed attempts.")
+    }
+}
+
+test "auth modes unavailable for password commands fail closed" {
+    provide { xb_ossl.Ossl } {
+        let svc = LoginService.new()
+        let cfg_off = acct_policy_config("disabled")
+        let j1 = acct_policy_job("change_password", "Alice", "", "OldPass123", "NewPass123")
+        assert auth_decide(mut svc, cfg_off, j1).kind == "reject"
+        let j2 = acct_policy_job("account_info", "Staff", "", "", "Target")
+        assert auth_decide(mut svc, cfg_off, j2).kind == "reject"
+
+        let cfg_online = acct_policy_config("online")
+        let j3 = acct_policy_job("change_password", "Alice", "", "OldPass123", "NewPass123")
+        assert auth_decide(mut svc, cfg_online, j3).kind == "reject"
+        let j4 = acct_policy_job("account_info", "Staff", "", "", "Target")
+        assert auth_decide(mut svc, cfg_online, j4).kind == "reject"
+    }
+}
+
+test "password change expiry removes only the changed account's cached authorizations" {
+    let svc = LoginService.new()
+    let uuid_a = "0123456789abcdef0123456789abcdef"
+    svc.pw_sessions.insert("0:1", PwSession {
+        lower_name: "alice",
+        canonical_name: "Alice",
+        ip: "192.0.2.10",
+        expected_hash: "old_hash",
+        auth_ms: 1_000i64,
+        expires_ms: 9_000i64,
+    })
+    svc.pw_sessions.insert("0:2", PwSession {
+        lower_name: "alice",
+        canonical_name: "Alice",
+        ip: "192.0.2.11",
+        expected_hash: "old_hash",
+        auth_ms: 1_000i64,
+        expires_ms: 9_000i64,
+    })
+    svc.pw_sessions.insert("0:3", PwSession {
+        lower_name: "bob",
+        canonical_name: "Bob",
+        ip: "192.0.2.12",
+        expected_hash: "bob_hash",
+        auth_ms: 1_000i64,
+        expires_ms: 9_000i64,
+    })
+    svc.pending_upgrades.insert("alice", PendingUpgrade {
+        canonical_name: "Alice",
+        expected_id: uuid_a.clone(),
+        expected_hash: "old_hash",
+        ip: "192.0.2.10",
+        created_ms: 1_000i64,
+        expires_ms: 9_000i64,
+    })
+    svc.pending_upgrades.insert("bob", PendingUpgrade {
+        canonical_name: "Bob",
+        expected_id: uuid_a.clone(),
+        expected_hash: "bob_hash",
+        ip: "192.0.2.12",
+        created_ms: 1_000i64,
+        expires_ms: 9_000i64,
+    })
+    svc.pending_auth.insert("0:4", PendingAuth {
+        mode: "login",
+        lower_name: "alice",
+        canonical_name: "Alice",
+        ip: "192.0.2.10",
+        expected_hash: "old_hash",
+        premium: false,
+        linking: false,
+        verified_id: "",
+        old_name: "",
+        expires_ms: 9_000i64,
+    })
+    svc.pending_auth.insert("0:5", PendingAuth {
+        mode: "login",
+        lower_name: "bob",
+        canonical_name: "Bob",
+        ip: "192.0.2.12",
+        expected_hash: "bob_hash",
+        premium: false,
+        linking: false,
+        verified_id: "",
+        old_name: "",
+        expires_ms: 9_000i64,
+    })
+    svc.pending_totp.insert("0:6", PendingTotp {
+        lower_name: "alice",
+        canonical_name: "Alice",
+        ip: "192.0.2.10",
+        expected_hash: "old_hash",
+        premium: false,
+        upgrade_from_password: false,
+        verified_id: "",
+        old_name: "",
+        expires_ms: 9_000i64,
+    })
+    svc.verified_proofs.insert("0:7", VerifiedProof {
+        lower_name: "alice",
+        canonical_name: "Alice",
+        ip: "192.0.2.10",
+        verified_id: uuid_a.clone(),
+        old_name: "",
+        linking: true,
+        expires_ms: 9_000i64,
+    })
+    svc.verified_proofs.insert("0:8", VerifiedProof {
+        lower_name: "bob",
+        canonical_name: "Bob",
+        ip: "192.0.2.12",
+        verified_id: uuid_a,
+        old_name: "",
+        linking: true,
+        expires_ms: 9_000i64,
+    })
+
+    expire_own_password_authorizations(mut svc, "alice")
+    assert !svc.pw_sessions.contains("0:1")
+    assert !svc.pw_sessions.contains("0:2")
+    assert svc.pw_sessions.contains("0:3")
+    assert !svc.pending_upgrades.contains("alice")
+    assert svc.pending_upgrades.contains("bob")
+    assert !svc.pending_auth.contains("0:4")
+    assert svc.pending_auth.contains("0:5")
+    assert !svc.pending_totp.contains("0:6")
+    assert !svc.verified_proofs.contains("0:7")
+    assert svc.verified_proofs.contains("0:8")
+}

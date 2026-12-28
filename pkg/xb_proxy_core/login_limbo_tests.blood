@@ -1,0 +1,420 @@
+/// Targeted unit tests for the isolated login limbo packet builders, command
+/// extraction, protocol 778/779 ID fallbacks, and state transitions.
+namespace xb_proxy_core
+
+priv fn drain_outbox_packets(mut c: ClientConn) -> Vec<(i32, Vec<u8>)> {
+    let out: Vec<(i32, Vec<u8>)> = []
+    loop {
+        let frame_opt = take_frame(mut c.outbox, c.compression)
+        let .Some(payload) = frame_opt else { break }
+        let .Some((id, at)) = packet_id_of(payload.view_of()) else {
+            assert false
+            break
+        }
+        out.push((id, copy_bytes(payload[at..payload.len()])))
+    }
+    out
+}
+
+priv fn make_chat_cmd_body(cmd: str) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(cmd.len() + 8)
+    write_string(mut b, cmd)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+test "limbo 778 packet id tables round-trip config and play packets" {
+    let cfg_s2c: Vec<u16> = [
+        LIMBO_CANON_CONFIG_S2C_CUSTOM_PAYLOAD,
+        LIMBO_CANON_CONFIG_S2C_DISCONNECT,
+        LIMBO_CANON_CONFIG_S2C_FINISH,
+        LIMBO_CANON_CONFIG_S2C_KEEPALIVE,
+        LIMBO_CANON_CONFIG_S2C_PING,
+        LIMBO_CANON_CONFIG_S2C_REGDATA,
+        LIMBO_CANON_CONFIG_S2C_ENABLED_FEATURES,
+        LIMBO_CANON_CONFIG_S2C_TAGS,
+        LIMBO_CANON_CONFIG_S2C_KNOWN,
+    ]
+    for i in 0..cfg_s2c.len() {
+        let canon = cfg_s2c[i]
+        let .Some(raw) = limbo_778_raw_id(1u8, true, canon) else { assert false; return }
+        let .Some(back) = limbo_778_canon_id(1u8, true, raw) else { assert false; return }
+        assert back == canon
+    }
+
+    let play_c2s: Vec<u16> = [
+        LIMBO_CANON_PLAY_C2S_ACCEPT_TP,
+        LIMBO_CANON_PLAY_C2S_CHAT_COMMAND,
+        LIMBO_CANON_PLAY_C2S_CHAT_COMMAND_SIGNED,
+        LIMBO_CANON_PLAY_C2S_CHAT,
+        LIMBO_CANON_PLAY_C2S_CLIENT_INFO,
+        LIMBO_CANON_PLAY_C2S_CONFIG_ACK,
+        LIMBO_CANON_PLAY_C2S_CUSTOM_PAYLOAD,
+        LIMBO_CANON_PLAY_C2S_KEEPALIVE,
+        LIMBO_CANON_PLAY_C2S_MOVE_POS,
+        LIMBO_CANON_PLAY_C2S_MOVE_POS_ROT,
+    ]
+    for i in 0..play_c2s.len() {
+        let canon = play_c2s[i]
+        let .Some(raw) = limbo_778_raw_id(2u8, false, canon) else { assert false; return }
+        let .Some(back) = limbo_778_canon_id(2u8, false, raw) else { assert false; return }
+        assert back == canon
+    }
+
+    // Without maps: 778 and 779 share 26.4/26.4.1 wire IDs; older and newer versions refuse.
+    assert limbo_resolve_send_id(.None, 1u8, true, 778, LIMBO_CANON_CONFIG_S2C_REGDATA) is .Some(7)
+    assert limbo_resolve_send_id(.None, 1u8, true, 779, LIMBO_CANON_CONFIG_S2C_REGDATA) is .Some(7)
+    assert limbo_resolve_send_id(.None, 1u8, true, 777, LIMBO_CANON_CONFIG_S2C_REGDATA) is .None
+    assert limbo_resolve_send_id(.None, 1u8, true, 780, LIMBO_CANON_CONFIG_S2C_REGDATA) is .None
+    assert limbo_resolve_canon_id(.None, 1u8, true, 779, 7) is .Some(LIMBO_CANON_CONFIG_S2C_REGDATA)
+    assert limbo_resolve_canon_id(.None, 1u8, true, 779, 3) is .Some(LIMBO_CANON_CONFIG_S2C_FINISH)
+    assert limbo_resolve_canon_id(.None, 1u8, true, 779, 11) is .None
+    assert limbo_resolve_canon_id(.None, 1u8, false, 779, 3) is .Some(LIMBO_CANON_CONFIG_C2S_FINISH)
+    assert limbo_resolve_canon_id(.None, 2u8, true, 779, 125) is .Some(LIMBO_CANON_PLAY_S2C_SYSTEM_CHAT)
+    assert limbo_resolve_canon_id(.None, 2u8, false, 779, 7) is .Some(LIMBO_CANON_PLAY_C2S_CHAT_COMMAND)
+    assert limbo_resolve_canon_id(.None, 2u8, false, 779, 9) is .Some(LIMBO_CANON_PLAY_C2S_CHAT)
+}
+
+test "limbo_block_pos_as_long matches Minecraft 26/26/12 bit layout" {
+    assert limbo_block_pos_as_long(0, 64, 0) == 64i64
+    assert limbo_block_pos_as_long(1, 0, 0) == (1u64 << 38u64).cast_signed()
+    assert limbo_block_pos_as_long(0, 0, 1) == (1u64 << 12u64).cast_signed()
+    assert limbo_block_pos_as_long(-1, -1, -1) == -1i64
+}
+
+test "limbo_build_spawn_pos_body switches wire layout at 1.21.9 (773)" {
+    let modern = limbo_build_spawn_pos_body(778, "minecraft:overworld", 0, 64, 0)
+    let .Some((dim, p1)) = read_string(modern.view_of(), 0, 64) else { assert false; return }
+    assert dim == "minecraft:overworld"
+    let .Some((pos, p2)) = read_i64_be(modern.view_of(), p1) else { assert false; return }
+    assert pos == 64i64
+    assert p2 + 8 == modern.len()
+
+    let legacy = limbo_build_spawn_pos_body(772, "minecraft:overworld", 0, 64, 0)
+    let .Some((lpos, lp1)) = read_i64_be(legacy.view_of(), 0) else { assert false; return }
+    assert lpos == 64i64
+    assert lp1 + 4 == legacy.len()
+}
+
+test "limbo_build_void_chunk_264 encodes 24 empty sections and 26-bit light masks" {
+    let chunk = limbo_build_void_chunk_264(-1, 1)
+    assert chunk.len() >= 8
+    let cx_u = (chunk[0].to_u32() << 24u32) | (chunk[1].to_u32() << 16u32) | (chunk[2].to_u32() << 8u32) | chunk[3].to_u32()
+    assert cx_u.cast_signed() == -1
+    let .Some((hm_count, p2)) = read_varint(chunk.view_of(), 8u64) else { assert false; return }
+    assert hm_count == 0
+    let .Some((sec_len, p3)) = read_varint(chunk.view_of(), p2) else { assert false; return }
+    assert sec_len == 192
+    let after_sec = p3 + sec_len.to_u64()
+    let .Some((be_count, p4)) = read_varint(chunk.view_of(), after_sec) else { assert false; return }
+    assert be_count == 0
+    let .Some((sky_len, p5)) = read_varint(chunk.view_of(), p4) else { assert false; return }
+    assert sky_len == 0
+    let .Some((blk_len, p6)) = read_varint(chunk.view_of(), p5) else { assert false; return }
+    assert blk_len == 0
+    let .Some((esky_len, p7)) = read_varint(chunk.view_of(), p6) else { assert false; return }
+    assert esky_len == 4
+    assert chunk[p7] == 0xFFu8 && chunk[p7 + 1] == 0xFFu8 && chunk[p7 + 2] == 0xFFu8 && chunk[p7 + 3] == 0x03u8
+    let .Some((eblk_len, p8)) = read_varint(chunk.view_of(), p7 + 4) else { assert false; return }
+    assert eblk_len == 4
+    assert chunk[p8] == 0xFFu8 && chunk[p8 + 1] == 0xFFu8 && chunk[p8 + 2] == 0xFFu8 && chunk[p8 + 3] == 0x03u8
+    let .Some((sky_arr, p9)) = read_varint(chunk.view_of(), p8 + 4) else { assert false; return }
+    let .Some((blk_arr, p10)) = read_varint(chunk.view_of(), p9) else { assert false; return }
+    assert sky_arr == 0 && blk_arr == 0 && p10 == chunk.len()
+}
+
+test "limbo_extract_command trims, strips slash, and rejects unsafe input" {
+    let .Some(c1) = limbo_extract_command(make_chat_cmd_body("login hunter2").view_of()) else { assert false; return }
+    assert c1 == "login hunter2"
+    let .Some(c2) = limbo_extract_command(make_chat_cmd_body("  /register pass1 pass1  ").view_of()) else { assert false; return }
+    assert c2 == "register pass1 pass1"
+    assert limbo_extract_command(make_chat_cmd_body("").view_of()) is .None
+    assert limbo_extract_command(make_chat_cmd_body("   /   ").view_of()) is .None
+    assert limbo_extract_command(make_chat_cmd_body("login bad\nline").view_of()) is .None
+    let del_cmd = std.bytes.Bytes.with_capacity(16)
+    write_varint(mut del_cmd, 5)
+    del_cmd.push_str("ab")
+    del_cmd.push_byte(127u8)
+    del_cmd.push_str("cd")
+    let del_vec = std.bytes.Bytes.into_vec(move del_cmd)
+    assert limbo_extract_command(del_vec.view_of()) is .None
+    let empty: Vec<u8> = Vec.new()
+    assert limbo_extract_command(empty.view_of()) is .None
+}
+
+test "limbo enter -> config ack -> play join -> command -> release on 26.4" {
+    provide { xb_ossl.Ossl } {
+    let cfg = Config.defaults()
+    cfg.limbo_brand = "TestAuth"
+    let reg_body = std.bytes.Bytes.with_capacity(32)
+    write_string(mut reg_body, "minecraft:dimension_type")
+    write_varint(mut reg_body, 0)
+    let regs: Vec<Vec<u8>> = []
+    regs.push(std.bytes.Bytes.into_vec(move reg_body))
+
+    let c = ClientConn.new(42, 1000)
+    c.proto = 778
+    c.auth.prompt = "password"
+
+    assert limbo_enter_with(.None, regs.view_of(), mut c, cfg, 1000)
+    assert c.phase == Phase.AuthConfig
+    assert c.backend_fd == 0
+    assert c.backend_phase == BackendPhase.None
+
+    let cfg_pkts = drain_outbox_packets(mut c)
+    assert cfg_pkts.len() == 4
+    assert cfg_pkts[0].0 == 1  // CustomPayload (brand)
+    assert cfg_pkts[1].0 == 13 // UpdateEnabledFeatures
+    assert cfg_pkts[2].0 == 7  // RegistryData
+    assert cfg_pkts[3].0 == 3  // FinishConfiguration
+
+    // Unauthorized config packet is absorbed without advancing phase.
+    let empty: Vec<u8> = Vec.new()
+    assert limbo_frame_with(.None, regs.view_of(), mut c, 0, empty.view_of(), 1010)
+    assert c.phase == Phase.AuthConfig
+
+    // FinishConfiguration ack enters AuthPlay and emits full join + 3x3 chunks + health + prompt.
+    assert limbo_frame_with(.None, regs.view_of(), mut c, 3, empty.view_of(), 1020)
+    assert c.phase == Phase.AuthPlay
+    assert c.backend_fd == 0
+
+    let play_pkts = drain_outbox_packets(mut c)
+    assert play_pkts.len() == 20 || play_pkts.len() == 21
+    assert play_pkts[0].0 == 51  // Login
+    assert play_pkts[1].0 == 11  // ChangeDifficulty
+    assert play_pkts[2].0 == 66  // PlayerAbilities
+    assert play_pkts[3].0 == 108 // SetHeldSlot
+    assert play_pkts[4].0 == 100 // SetDefaultSpawnPosition
+    assert play_pkts[5].0 == 74  // PlayerPosition
+    assert play_pkts[6].0 == 40  // GameEvent(13)
+    assert play_pkts[7].0 == 97  // SetChunkCacheCenter
+    assert play_pkts[8].0 == 13  // ChunkBatchStart
+    for ci in 0..9 {
+        assert play_pkts[9 + ci].0 == 47 // LevelChunkWithLight
+    }
+    assert play_pkts[18].0 == 12  // ChunkBatchFinished
+    assert play_pkts[19].0 == 107 // SetHealth
+    if play_pkts.len() == 21 {
+        assert play_pkts[20].0 == 125 // SystemChat (prompt)
+    }
+
+    // Plain chat is absorbed without echoing the secret text.
+    let secret_chat = make_chat_cmd_body("super-secret-password")
+    assert limbo_frame_with(.None, regs.view_of(), mut c, 9, secret_chat.view_of(), 1030)
+    let chat_reply = drain_outbox_packets(mut c)
+    if chat_reply.len() > 0 {
+        let s = std.text.from_utf8_slice(chat_reply[0].1.view_of()) ?? ""
+        assert !s.contains("super-secret-password")
+    }
+
+    // Valid command calls login_limbo_command and sets c.auth.command.
+    let cmd = make_chat_cmd_body("login secret123")
+    assert limbo_frame_with(.None, regs.view_of(), mut c, 7, cmd.view_of(), 1040)
+    assert c.auth.command == "login secret123"
+    assert c.phase == Phase.AuthPlay
+    assert c.backend_fd == 0
+
+    // Release emits StartConfiguration and moves to AuthExit.
+    assert limbo_release_with(.None, mut c)
+    assert c.phase == Phase.AuthExit
+    assert c.awaiting_config_ack
+    let rel_pkts = drain_outbox_packets(mut c)
+    assert rel_pkts.len() == 1 && rel_pkts[0].0 == 121
+    assert limbo_release_with(.None, mut c) // idempotent
+
+    }
+}
+
+test "limbo refuses cross-version enter without via mappings" {
+    provide { xb_ossl.Ossl } {
+    let cfg = Config.defaults()
+    let regs: Vec<Vec<u8>> = []
+    let c = ClientConn.new(99, 1000)
+    c.proto = 773
+    assert !limbo_enter_with(.None, regs.view_of(), mut c, cfg, 1000)
+    assert c.backend_fd == 0
+    assert c.outbox.len() == 0
+
+    }
+}
+
+test "limbo_message_with only sends in AuthPlay and handles 26.4.1 fallback ids" {
+    provide { xb_ossl.Ossl } {
+    let c = ClientConn.new(55, 1000)
+    c.proto = 779
+    c.phase = Phase.AuthConfig
+    assert !limbo_message_with(.None, mut c, "blocked in config")
+    assert c.outbox.len() == 0
+
+    c.phase = Phase.AuthPlay
+    assert limbo_message_with(.None, mut c, "please log in")
+    let pkts = drain_outbox_packets(mut c)
+    assert pkts.len() == 1 && pkts[0].0 == 125
+
+    }
+}
+
+test "limbo enter -> config ack -> play join -> release uses 26.4.1 wire ids without maps" {
+    provide { xb_ossl.Ossl } {
+    let cfg = Config.defaults()
+    cfg.limbo_brand = "TestAuth779"
+    let reg_body = std.bytes.Bytes.with_capacity(32)
+    write_string(mut reg_body, "minecraft:dimension_type")
+    write_varint(mut reg_body, 0)
+    let regs: Vec<Vec<u8>> = []
+    regs.push(std.bytes.Bytes.into_vec(move reg_body))
+
+    let c = ClientConn.new(79, 1000)
+    c.proto = 779
+    c.auth.prompt = "password"
+
+    assert limbo_enter_with(.None, regs.view_of(), mut c, cfg, 1000)
+    assert c.phase == Phase.AuthConfig
+    let cfg_pkts = drain_outbox_packets(mut c)
+    assert cfg_pkts.len() == 4
+    assert cfg_pkts[0].0 == 1  // CustomPayload (brand)
+    assert cfg_pkts[1].0 == 13 // UpdateEnabledFeatures
+    assert cfg_pkts[2].0 == 7  // RegistryData
+    assert cfg_pkts[3].0 == 3  // FinishConfiguration
+
+    let empty: Vec<u8> = Vec.new()
+    assert limbo_frame_with(.None, regs.view_of(), mut c, 3, empty.view_of(), 1020)
+    assert c.phase == Phase.AuthPlay
+    let play_pkts = drain_outbox_packets(mut c)
+    assert play_pkts.len() == 21
+    assert play_pkts[0].0 == 51  // Login
+    assert play_pkts[4].0 == 100 // SetDefaultSpawnPosition
+    assert play_pkts[19].0 == 107 // SetHealth
+    assert play_pkts[20].0 == 125 // SystemChat
+
+    assert limbo_release_with(.None, mut c)
+    assert c.phase == Phase.AuthExit
+    let rel_pkts = drain_outbox_packets(mut c)
+    assert rel_pkts.len() == 1 && rel_pkts[0].0 == 121 // StartConfiguration
+
+    }
+}
+
+test "limbo rejects expired deadline, clears stale command, and sends phase disconnect" {
+    provide { xb_ossl.Ossl } {
+    let cfg = Config.defaults()
+    let regs: Vec<Vec<u8>> = []
+    let empty: Vec<u8> = Vec.new()
+
+    // Expired deadline during AuthConfig emits Config Disconnect (id 2) on 779.
+    let c_cfg = ClientConn.new(80, 1000)
+    c_cfg.proto = 779
+    c_cfg.phase = Phase.AuthConfig
+    c_cfg.auth.deadline = 2000u64
+    c_cfg.auth.command = "stale"
+    assert !limbo_frame_with(.None, regs.view_of(), mut c_cfg, 3, empty.view_of(), 2000u64)
+    assert c_cfg.closing
+    assert c_cfg.phase == Phase.AuthConfig
+    assert c_cfg.auth.command == ""
+    let cfg_disc = drain_outbox_packets(mut c_cfg)
+    assert cfg_disc.len() == 1 && cfg_disc[0].0 == 2
+
+    // Expired deadline during AuthPlay emits Play Disconnect (id 33) on 778.
+    let c_play = ClientConn.new(81, 1000)
+    c_play.proto = 778
+    c_play.phase = Phase.AuthPlay
+    c_play.auth.deadline = 3000u64
+    c_play.auth.command = "stale"
+    let cmd = make_chat_cmd_body("login secret123")
+    assert !limbo_frame_with(.None, regs.view_of(), mut c_play, 7, cmd.view_of(), 3500u64)
+    assert c_play.closing
+    assert c_play.auth.command == ""
+    let play_disc = drain_outbox_packets(mut c_play)
+    assert play_disc.len() == 1 && play_disc[0].0 == 33
+
+    // Expired deadline on limbo_enter_with refuses entry and disconnects in LoginAck phase.
+    let c_ent = ClientConn.new(82, 1000)
+    c_ent.proto = 779
+    c_ent.phase = Phase.LoginAck
+    c_ent.auth.deadline = 1500u64
+    c_ent.auth.prompt = "password"
+    c_ent.auth.command = "stale"
+    assert !limbo_enter_with(.None, regs.view_of(), mut c_ent, cfg, 1500u64)
+    assert c_ent.closing
+    assert c_ent.auth.command == ""
+    let ent_disc = drain_outbox_packets(mut c_ent)
+    assert ent_disc.len() == 1 && ent_disc[0].0 == 2
+
+    // Already-admitted connection cannot re-enter limbo or buffer commands.
+    let c_adm = ClientConn.new(83, 1000)
+    c_adm.proto = 778
+    c_adm.auth.admitted = true
+    c_adm.auth.command = "stale"
+    assert !limbo_enter_with(.None, regs.view_of(), mut c_adm, cfg, 1000u64)
+    assert c_adm.auth.command == ""
+    assert c_adm.outbox.len() == 0
+
+    }
+}
+
+test "limbo refreshes reminder safely, suppresses empty prompt, and guards inflight/oversized commands" {
+    provide { xb_ossl.Ossl } {
+    let cfg = Config.defaults()
+    cfg.auth.reminder_interval_secs = std.u64.MAX
+    let regs: Vec<Vec<u8>> = []
+
+    // Huge reminder_interval_secs saturates cleanly without overflow trap.
+    let c_rem = ClientConn.new(84, 1000)
+    c_rem.proto = 778
+    c_rem.auth.prompt = "password"
+    c_rem.auth.command = "stale"
+    assert limbo_enter_with(.None, regs.view_of(), mut c_rem, cfg, 1000u64)
+    assert c_rem.auth.reminder == std.u64.MAX
+    assert c_rem.auth.command == ""
+
+    // Empty prompt emits no bogus /login message on AuthPlay join or plain chat.
+    let c_empty = ClientConn.new(85, 1000)
+    c_empty.proto = 779
+    c_empty.phase = Phase.AuthConfig
+    c_empty.auth.prompt = ""
+    let empty: Vec<u8> = Vec.new()
+    assert limbo_frame_with(.None, regs.view_of(), mut c_empty, 3, empty.view_of(), 1010u64)
+    let join_pkts = drain_outbox_packets(mut c_empty)
+    assert join_pkts.len() == 20
+    let chat = make_chat_cmd_body("hello")
+    assert limbo_frame_with(.None, regs.view_of(), mut c_empty, 9, chat.view_of(), 1020u64)
+    assert drain_outbox_packets(mut c_empty).len() == 0
+
+    // In-flight auth token ignores new commands and clears stale buffered command.
+    c_empty.auth.prompt = "password"
+    c_empty.auth.token = 99u64
+    c_empty.auth.command = "stale"
+    let cmd = make_chat_cmd_body("login secret123")
+    assert limbo_frame_with(.None, regs.view_of(), mut c_empty, 7, cmd.view_of(), 1030u64)
+    assert c_empty.auth.command == ""
+    assert drain_outbox_packets(mut c_empty).len() == 0
+
+    // Oversized command (513..=1024 bytes) notifies without echoing raw secret bytes.
+    c_empty.auth.token = 0u64
+    let long_pw = ""
+    for _ in 0..520u64 {
+        long_pw.push("x")
+    }
+    let long_cmd = make_chat_cmd_body("login $long_pw")
+    assert limbo_frame_with(.None, regs.view_of(), mut c_empty, 7, long_cmd.view_of(), 1040u64)
+    assert c_empty.auth.command == ""
+    let err_pkts = drain_outbox_packets(mut c_empty)
+    assert err_pkts.len() == 1 && err_pkts[0].0 == 125
+    let err_txt = std.text.from_utf8_slice(err_pkts[0].1.view_of()) ?? ""
+    assert !err_txt.contains("xxxxx")
+
+    // Release clears stale command, refuses out-of-range proto, and skips StartConfiguration on 763.
+    let c_bad = ClientConn.new(86, 1000)
+    c_bad.proto = 780
+    c_bad.phase = Phase.AuthPlay
+    assert !limbo_release_with(.None, mut c_bad)
+    let c_763 = ClientConn.new(87, 1000)
+    c_763.proto = 763
+    c_763.phase = Phase.AuthPlay
+    c_763.auth.command = "stale"
+    assert limbo_release_with(.None, mut c_763)
+    assert c_763.phase == Phase.AuthExit
+    assert !c_763.awaiting_config_ack
+    assert c_763.auth.command == ""
+
+    }
+}

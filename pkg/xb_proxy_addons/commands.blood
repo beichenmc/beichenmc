@@ -1,0 +1,1361 @@
+/// Proxy console / in-chat command dispatcher. Pure decision logic: the reactor
+/// applies `stop`, `reload`, `show_status`, `kick`, `switch`, `broadcast`, `refresh_skin`
+/// (`skin_op`/`skin_target`/`skin_value`), staff-only moderation notifications
+/// (`staff_notify_perm`/`staff_notify_msg`), and structured moderation actions
+/// (`mod_action`). No store mutations occur here.
+namespace xb_proxy_addons
+
+pub struct CommandContext {
+    pub sender: str
+    pub is_console: bool
+    pub current_server: str
+    pub servers: Vec<str>
+    pub players: Vec<str>
+    pub via_min: u32
+    pub via_max: u32
+}
+
+pub struct CommandResult {
+    pub handled: bool
+    pub reply: Vec<str>
+    pub stop: bool
+    pub reload: bool
+    pub show_status: bool
+    pub kick_target: str
+    pub kick_reason: str
+    pub switch_target: str
+    pub send_target: str
+    pub send_server: str
+    pub broadcast: str
+    pub refresh_skin: bool
+    pub skin_op: str
+    pub skin_target: str
+    pub skin_value: str
+    pub staff_notify_perm: str
+    pub staff_notify_msg: str
+    pub notify_target: str
+    pub notify_target_msg: str
+    pub mod_action: str
+    pub mod_target: str
+    pub mod_duration_ms: i64
+    pub mod_reason: str
+}
+
+pub fn CommandResult.none() -> CommandResult {
+    CommandResult {
+        handled: false,
+        reply: [],
+        stop: false,
+        reload: false,
+        show_status: false,
+        kick_target: "",
+        kick_reason: "",
+        switch_target: "",
+        send_target: "",
+        send_server: "",
+        broadcast: "",
+        refresh_skin: false,
+        skin_op: "",
+        skin_target: "",
+        skin_value: "",
+        staff_notify_perm: "",
+        staff_notify_msg: "",
+        notify_target: "",
+        notify_target_msg: "",
+        mod_action: "",
+        mod_target: "",
+        mod_duration_ms: 0i64,
+        mod_reason: "",
+    }
+}
+
+pub fn CommandResult.handled(move reply: Vec<str>) -> CommandResult {
+    CommandResult {
+        handled: true,
+        reply: reply,
+        stop: false,
+        reload: false,
+        show_status: false,
+        kick_target: "",
+        kick_reason: "",
+        switch_target: "",
+        send_target: "",
+        send_server: "",
+        broadcast: "",
+        refresh_skin: false,
+        skin_op: "",
+        skin_target: "",
+        skin_value: "",
+        staff_notify_perm: "",
+        staff_notify_msg: "",
+        notify_target: "",
+        notify_target_msg: "",
+        mod_action: "",
+        mod_target: "",
+        mod_duration_ms: 0i64,
+        mod_reason: "",
+    }
+}
+
+pub fn proxy_command_names() -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(41u64)
+    // Core proxy commands (matches Rust PROXY_COMMANDS + help/list/velocity aliases)
+    out.push("help")
+    out.push("list")
+    out.push("glist")
+    out.push("server")
+    out.push("hub")
+    out.push("lobby")
+    out.push("find")
+    out.push("send")
+    out.push("alert")
+    out.push("skin")
+    out.push("viaver")
+    out.push("viaversion")
+    out.push("vvbukkit")
+    out.push("proxy")
+    out.push("velocity")
+    // Moderation commands and aliases (matches Rust PROXY_COMMANDS + pardon alias)
+    out.push("ban")
+    out.push("tempban")
+    out.push("ipban")
+    out.push("banip")
+    out.push("tempipban")
+    out.push("mute")
+    out.push("tempmute")
+    out.push("warn")
+    out.push("tempwarn")
+    out.push("kick")
+    out.push("unban")
+    out.push("unipban")
+    out.push("pardon")
+    out.push("unmute")
+    out.push("unwarn")
+    out.push("check")
+    out.push("baninfo")
+    out.push("history")
+    out.push("warns")
+    out.push("banlist")
+    out.push("alts")
+    out.push("note")
+    out.push("notes")
+    out.push("delnote")
+    out.push("change-reason")
+    out.push("changereason")
+    out
+}
+
+pub fn is_proxy_command(name: str) -> bool {
+    let n = strip_command_namespace(name)
+    let names = proxy_command_names()
+    for i in 0..names.len() {
+        if names[i] == n {
+            return true
+        }
+    }
+    false
+}
+
+priv struct SilentArgs {
+    silent: bool
+    args: Vec<str>
+}
+
+/// Parses optional `-s` (silent) flag appearing at argument index 0 or 1.
+priv fn extract_silent_args(words: Vec<str>, start: u64) -> SilentArgs {
+    let silent = false
+    let args: Vec<str> = Vec.with_capacity(words.len())
+    for i in start..words.len() {
+        let rel = i - start
+        let tok = words[i]
+        if (rel == 0u64 || rel == 1u64) && std.text.eq_ignore_ascii_case(tok.clone(), "-s") {
+            silent = true
+        } else {
+            args.push(tok.clone())
+        }
+    }
+    SilentArgs { silent: silent, args: move args }
+}
+
+priv fn build_staff_notify(kind: str, actor: str, target: str, dur_ms: i64, reason: str, silent: bool) -> str {
+    let msg = format_staff_notify(kind, actor, target, dur_ms, reason)
+    if silent {
+        msg.push(" [silent]")
+    }
+    msg
+}
+
+priv fn cmd_all_ascii_digits(s: str) -> bool {
+    if s.is_empty() {
+        return false
+    }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < '0' || b > '9' {
+            return false
+        }
+    }
+    true
+}
+
+priv fn cmd_all_hex_digits(s: str) -> bool {
+    if s.is_empty() {
+        return false
+    }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let ok = (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+priv fn cmd_looks_dotted_numeric(s: str) -> bool {
+    if !s.contains(".") {
+        return false
+    }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if (b < '0' || b > '9') && b != '.' {
+            return false
+        }
+    }
+    true
+}
+
+priv fn cmd_malformed_ip_or_cidr(target: str) -> bool {
+    let looks_addr = target.contains("/") || target.contains(":") || cmd_looks_dotted_numeric(target)
+    looks_addr && !looks_like_ip_or_cidr(target)
+}
+
+priv fn cmd_malformed_ip(target: str) -> bool {
+    let looks_addr = target.contains("/") || target.contains(":") || cmd_looks_dotted_numeric(target)
+    looks_addr && !looks_like_ip(target)
+}
+
+priv fn cmd_parse_positive_id(raw: str) -> Option<str> {
+    let s = raw.trim()
+    let digits = if s.starts_with("#") { s[1u64..s.len()].clone() } else { s.clone() }
+    if !cmd_all_ascii_digits(digits) {
+        return .None
+    }
+    let val = try {
+        std.num.parse_u64(digits)?
+    } catch {
+        std.Malformed { .. } => return .None,
+        std.Overflow { .. } => return .None,
+    }
+    if val == 0u64 {
+        return .None
+    }
+    .Some("$val")
+}
+
+priv fn cmd_is_forbidden_skin_ip(ip: ParsedIp) -> bool {
+    if ip.is_v6 {
+        let s0 = (ip.w0 >> 16u32) & 0xFFFFu32
+        let s1 = ip.w0 & 0xFFFFu32
+        let is_loopback = ip.w0 == 0u32 && ip.w1 == 0u32 && ip.w2 == 0u32 && ip.w3 == 1u32
+        let is_unspec = ip.w0 == 0u32 && ip.w1 == 0u32 && ip.w2 == 0u32 && ip.w3 == 0u32
+        let is_multicast = (s0 & 0xFF00u32) == 0xFF00u32
+        let is_ula = (s0 & 0xFE00u32) == 0xFC00u32
+        let is_link_local = (s0 & 0xFFC0u32) == 0xFE80u32
+        let is_site_local = (s0 & 0xFFC0u32) == 0xFEC0u32
+        let is_discard = s0 == 0x0100u32 && s1 == 0u32 && ip.w1 == 0u32
+        is_loopback || is_unspec || is_multicast || is_ula || is_link_local || is_site_local || is_discard
+    } else {
+        let o0 = (ip.v4 >> 24u32) & 0xFFu32
+        let o1 = (ip.v4 >> 16u32) & 0xFFu32
+        o0 == 0u32
+            || o0 == 10u32
+            || (o0 == 100u32 && (o1 & 0xC0u32) == 64u32)
+            || o0 == 127u32
+            || (o0 == 169u32 && o1 == 254u32)
+            || (o0 == 172u32 && o1 >= 16u32 && o1 <= 31u32)
+            || (o0 == 192u32 && o1 == 168u32)
+            || (o0 == 198u32 && (o1 == 18u32 || o1 == 19u32))
+            || o0 >= 224u32
+    }
+}
+
+priv fn cmd_validate_skin_port(port_str: str) -> bool {
+    if port_str.is_empty() || port_str.len() > 5u64 || !cmd_all_ascii_digits(port_str) {
+        return false
+    }
+    if port_str.len() > 1u64 && port_str.byte(0u64) == '0' {
+        return false
+    }
+    let port = try {
+        std.num.parse_u64(port_str)?
+    } catch {
+        std.Malformed { .. } => return false,
+        std.Overflow { .. } => return false,
+    }
+    port >= 1u64 && port <= 65_535u64
+}
+
+priv fn cmd_find_byte(s: str, needle: u8, start: u64) -> Option<u64> {
+    for i in start..s.len() {
+        if s.byte(i) == needle {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn cmd_validate_skin_host_labels(host: str) -> bool {
+    if !host.contains(".") || host.starts_with(".") || host.contains("..") {
+        return false
+    }
+    let parts = host.split(".")
+    if parts.len() < 2u64 {
+        return false
+    }
+    for i in 0..parts.len() {
+        let lbl = parts[i]
+        if lbl.is_empty() || lbl.len() > 63u64 || lbl.starts_with("-") || lbl.ends_with("-") {
+            return false
+        }
+        for j in 0..lbl.len() {
+            let b = lbl.byte(j)
+            let ok = (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '-'
+            if !ok {
+                return false
+            }
+        }
+    }
+    let last = parts[parts.len() - 1u64]
+    if cmd_all_ascii_digits(last) {
+        return false
+    }
+    if last.starts_with("0x") && last.len() > 2u64 && cmd_all_hex_digits(last[2u64..last.len()].clone()) {
+        return false
+    }
+    true
+}
+
+/// Validates a `/skin url` argument strictly against private/local/reserved hosts
+/// without performing DNS or network I/O. Returns `.None` when syntactically valid.
+priv fn cmd_validate_skin_url(raw_url: str) -> Option<str> {
+    if raw_url.is_empty() {
+        return .Some("Invalid skin URL (must start with https:// or http://).")
+    }
+    for i in 0..raw_url.len() {
+        let b = raw_url.byte(i)
+        if b <= 0x20u8 || b == 0x7Fu8 {
+            return .Some("Invalid skin URL (contains whitespace or control characters).")
+        }
+    }
+    let lower = std.text.ascii_lower_str(raw_url)
+    let scheme_len = if lower.starts_with("https://") {
+        8u64
+    } else if lower.starts_with("http://") {
+        7u64
+    } else {
+        return .Some("Only http:// or https:// skin URLs are allowed.")
+    }
+    let rest = raw_url[scheme_len..raw_url.len()].clone()
+    let auth_end = rest.len()
+    for i in 0..rest.len() {
+        let b = rest.byte(i)
+        if b == '/' || b == '?' || b == '#' {
+            auth_end = i
+            break
+        }
+    }
+    let auth = rest[0u64..auth_end].clone()
+    if auth.is_empty() {
+        return .Some("Skin URL is missing a valid host.")
+    }
+    if auth.contains("@") {
+        return .Some("Skin URL must not contain embedded credentials.")
+    }
+    if auth.contains("\\") {
+        return .Some("Invalid host in skin URL.")
+    }
+    if auth.starts_with("[") {
+        let close_opt = cmd_find_byte(auth, ']', 1u64)
+        let .Some(close_idx) = close_opt else {
+            return .Some("Invalid IPv6 host in skin URL.")
+        }
+        let host = auth[1u64..close_idx].clone()
+        if close_idx + 1u64 < auth.len() {
+            if auth.byte(close_idx + 1u64) != ':' {
+                return .Some("Invalid host or port in skin URL.")
+            }
+            let port_str = auth[close_idx + 2u64..auth.len()].clone()
+            if !cmd_validate_skin_port(port_str) {
+                return .Some("Invalid port in skin URL.")
+            }
+        }
+        let .Some(ip) = parse_ip_addr(host) else {
+            return .Some("Invalid IPv6 host in skin URL.")
+        }
+        if cmd_is_forbidden_skin_ip(ip) {
+            return .Some("Private, local, or reserved skin URL host is not allowed.")
+        }
+        return .None
+    }
+    let host_raw = ""
+    let colon_opt = cmd_find_byte(auth, ':', 0u64)
+    if colon_opt is .Some(colon) {
+        host_raw = auth[0u64..colon].clone()
+        let port_str = auth[colon + 1u64..auth.len()].clone()
+        if port_str.contains(":") || !cmd_validate_skin_port(port_str) {
+            return .Some("Invalid host or port in skin URL.")
+        }
+    } else {
+        host_raw = auth.clone()
+    }
+    let host = std.text.ascii_lower_str(host_raw)
+    let host_end = host.len()
+    while host_end > 0u64 && host.byte(host_end - 1u64) == '.' {
+        host_end -= 1u64
+    }
+    let host_trimmed = host[0u64..host_end].clone()
+    if host_trimmed.is_empty() || host_trimmed.len() > 253u64 {
+        return .Some("Skin URL is missing a valid host.")
+    }
+    if host_trimmed == "localhost"
+        || host_trimmed.ends_with(".localhost")
+        || host_trimmed.ends_with(".local")
+        || host_trimmed.ends_with(".internal")
+    {
+        return .Some("Private, local, or reserved skin URL host is not allowed.")
+    }
+    if parse_ip_addr(host_trimmed) is .Some(ip) {
+        if cmd_is_forbidden_skin_ip(ip) {
+            return .Some("Private, local, or reserved skin URL host is not allowed.")
+        }
+        return .None
+    }
+    if !cmd_validate_skin_host_labels(host_trimmed) {
+        return .Some("Invalid host in skin URL.")
+    }
+    .None
+}
+
+priv fn skin_action_result(op: str, target: str, value: str) -> CommandResult {
+    let empty: Vec<str> = []
+    let res = CommandResult.handled(move empty)
+    res.refresh_skin = true
+    res.skin_op = op.clone()
+    res.skin_target = target.clone()
+    res.skin_value = value.clone()
+    res
+}
+
+priv fn cmd_skin_url_value(raw_url: str, words: Vec<str>, variant_idx: u64) -> Option<str> {
+    if words.len() <= variant_idx {
+        return .Some(raw_url.clone())
+    }
+    let v = std.text.ascii_lower_str(words[variant_idx])
+    if v == "slim" || v == "classic" {
+        return .Some("$raw_url $v")
+    }
+    .None
+}
+
+/// Checks separate `/skin` permissions matching the Rust proxy reference:
+/// explicit `set` or targeting another player requires admin skin permissions;
+/// self `url` requires url/skin permissions; self actions require basic skin permissions.
+pub fn can_use_skin_action(
+    perms: PermissionStore,
+    sender: str,
+    is_console: bool,
+    op: str,
+    target: str,
+    is_explicit_set: bool,
+) -> bool {
+    if is_console {
+        return true
+    }
+    if !perms.enabled {
+        return false
+    }
+    let is_other = !std.text.eq_ignore_ascii_case(target.trim().clone(), sender.trim().clone())
+    if is_explicit_set || is_other {
+        let admin_perms: Vec<str> = Vec.with_capacity(4u64)
+        admin_perms.push("skinsrestorer.admincommand.set")
+        admin_perms.push("skinsrestorer.admin")
+        admin_perms.push("beichen.proxy.skin.admin")
+        admin_perms.push("beichen.proxy.admin")
+        return perms.has_any_permission(sender, admin_perms)
+    }
+    let base_perms: Vec<str> = Vec.with_capacity(3u64)
+    base_perms.push("skinsrestorer.command.skin")
+    base_perms.push("skinsrestorer.player")
+    base_perms.push("beichen.proxy.skin")
+    if !perms.has_any_permission(sender, base_perms) {
+        return false
+    }
+    if op == "url" {
+        let url_perms: Vec<str> = Vec.with_capacity(4u64)
+        url_perms.push("skinsrestorer.command.url")
+        url_perms.push("skinsrestorer.command.skin")
+        url_perms.push("beichen.proxy.skin.url")
+        url_perms.push("beichen.proxy.skin")
+        return perms.has_any_permission(sender, url_perms)
+    }
+    true
+}
+
+/// Checks `/warns` permissions distinguishing own warnings from viewing another player.
+pub fn can_view_warns_target(perms: PermissionStore, sender: str, is_console: bool, target: str) -> bool {
+    if is_console {
+        return true
+    }
+    if !perms.enabled {
+        return false
+    }
+    if std.text.eq_ignore_ascii_case(target.trim().clone(), sender.trim().clone()) {
+        let own_perms: Vec<str> = Vec.with_capacity(5u64)
+        own_perms.push("ab.warns.own")
+        own_perms.push("ab.warns.other")
+        own_perms.push("ab.all")
+        own_perms.push("beichen.bans.warns")
+        own_perms.push("beichen.proxy.admin")
+        perms.has_any_permission(sender, own_perms)
+    } else {
+        let other_perms: Vec<str> = Vec.with_capacity(7u64)
+        other_perms.push("ab.warns.other")
+        other_perms.push("ab.all")
+        other_perms.push("libertybans.list.*")
+        other_perms.push("libertybans.*")
+        other_perms.push("beichen.bans.warns")
+        other_perms.push("beichen.bans.*")
+        other_perms.push("beichen.proxy.admin")
+        perms.has_any_permission(sender, other_perms)
+    }
+}
+
+/// Permission-aware wrapper around `dispatch` enforcing separate `/skin` and
+/// `/warns` target permissions without mutating stores or changing `CommandContext`.
+pub fn dispatch_with_permissions(line: str, ctx: CommandContext, perms: PermissionStore) -> CommandResult {
+    let raw = line.trim()
+    if raw.is_empty() {
+        return CommandResult.none()
+    }
+    let no_slash = if raw.starts_with("/") { raw[1..raw.len()].trim() } else { raw }
+    let words = split_ascii_words(no_slash)
+    if words.len() == 0u64 {
+        return CommandResult.none()
+    }
+    let raw_root = strip_command_namespace(words[0u64])
+    let canon = canonical_proxy_name(raw_root)
+    if ctx.is_console {
+        return dispatch(line, ctx)
+    }
+    let replies: Vec<str> = Vec.with_capacity(1u64)
+    if canon == "skin" {
+        let sub = if words.len() >= 2u64 { std.text.ascii_lower_str(words[1u64]) } else { "refresh" }
+        let is_explicit_set = sub == "set"
+        let check_op = if sub == "url" {
+            "url"
+        } else if sub == "clear" || sub == "reset" {
+            "clear"
+        } else if sub == "refresh" || sub == "update" {
+            "refresh"
+        } else {
+            "set"
+        }
+        let target = if (sub == "clear" || sub == "reset" || sub == "refresh" || sub == "update") && words.len() >= 3u64 {
+            words[2u64].clone()
+        } else if is_explicit_set && words.len() >= 3u64 {
+            words[2u64].clone()
+        } else {
+            ctx.sender.clone()
+        }
+        if !can_use_skin_action(perms, ctx.sender, false, check_op, target, is_explicit_set) {
+            let label = if is_explicit_set {
+                "/$raw_root set"
+            } else if sub == "url" {
+                "/$raw_root url"
+            } else if (sub == "clear" || sub == "reset" || sub == "refresh" || sub == "update") && !std.text.eq_ignore_ascii_case(target.trim().clone(), ctx.sender.trim().clone()) {
+                "/$raw_root $sub"
+            } else {
+                "/$raw_root"
+            }
+            replies.push("You do not have permission to use $label.")
+            return CommandResult.handled(move replies)
+        }
+        return dispatch(line, ctx)
+    }
+    if canon == "warns" {
+        let target = if words.len() >= 2u64 { words[1u64].clone() } else { ctx.sender.clone() }
+        if !can_view_warns_target(perms, ctx.sender, false, target) {
+            replies.push("You do not have permission to view warnings for $target.")
+            return CommandResult.handled(move replies)
+        }
+        return dispatch(line, ctx)
+    }
+    if is_proxy_command(raw_root) && !perms.has_command_permission(ctx.sender, raw_root) {
+        replies.push("You do not have permission to use /$raw_root.")
+        return CommandResult.handled(move replies)
+    }
+    let res = dispatch(line, ctx)
+    if res.reload {
+        let reload_perms: Vec<str> = Vec.with_capacity(2u64)
+        reload_perms.push("velocity.command.reload")
+        reload_perms.push("beichen.proxy.admin")
+        if !perms.has_any_permission(ctx.sender, reload_perms) {
+            replies.push("You do not have permission to use /$raw_root reload.")
+            return CommandResult.handled(move replies)
+        }
+    }
+    res
+}
+
+priv fn first_usable_server(servers: Vec<str>) -> Option<str> {
+    for i in 0..servers.len() {
+        let candidate = servers[i].trim().clone()
+        if !candidate.is_empty() {
+            return .Some(candidate)
+        }
+    }
+    .None
+}
+
+/// Return the hub backend name to switch to when `/hub` or `/lobby` should be
+/// handled by the proxy, or `.None` when the command must pass through to the
+/// current backend (at most one usable backend, or already at the hub
+/// case-insensitively).
+pub fn hub_target(servers: Vec<str>, current_server: str) -> Option<str> {
+    let first = ""
+    let count = usable_server_count(servers)
+    if count <= 1u64 {
+        return .None
+    }
+    if first_usable_server(servers) is .Some(candidate) {
+        first = candidate
+    }
+    if first.is_empty() {
+        return .None
+    }
+    if std.text.eq_ignore_ascii_case(first.clone(), current_server.trim().clone()) {
+        return .None
+    }
+    .Some(first)
+}
+
+pub fn dispatch(line: str, ctx: CommandContext) -> CommandResult {
+    let raw = line.trim()
+    if raw.is_empty() {
+        return CommandResult.none()
+    }
+    let no_slash = if raw.starts_with("/") { raw[1..raw.len()].trim() } else { raw }
+    let words = split_ascii_words(no_slash)
+    if words.len() == 0u64 {
+        return CommandResult.none()
+    }
+    let raw_root = strip_command_namespace(words[0u64])
+    let canon = canonical_proxy_name(raw_root)
+    let replies: Vec<str> = Vec.with_capacity(3u64)
+
+    if canon == "help" || (ctx.is_console && raw_root == "?") {
+        return CommandResult.handled(proxy_help_lines(ctx.is_console))
+    }
+    if canon == "list" {
+        if words.len() >= 2u64 && !std.text.eq_ignore_ascii_case(words[1u64].clone(), "all") {
+            let scoped_opt = find_server_name(ctx.servers, words[1u64])
+            let .Some(scoped_srv) = scoped_opt else {
+                replies.push("Unknown server: ${words[1u64]}")
+                return CommandResult.handled(move replies)
+            }
+            replies.push("Per-server /$raw_root filtering for $scoped_srv is unavailable without per-player server state (total online: ${ctx.players.len()}).")
+            return CommandResult.handled(move replies)
+        }
+        let listing = format_name_list(ctx.players, "none")
+        replies.push("Players online (${ctx.players.len()}): $listing")
+        return CommandResult.handled(move replies)
+    }
+    if canon == "server" {
+        if words.len() < 2u64 {
+            let listing = format_name_list(ctx.servers, "none")
+            if ctx.is_console {
+                replies.push("Available backends: $listing")
+            } else {
+                replies.push("Current server: ${ctx.current_server}")
+                replies.push("Available servers: $listing")
+            }
+            return CommandResult.handled(move replies)
+        }
+        let target_opt = find_server_name(ctx.servers, words[1u64])
+        let .Some(target) = target_opt else {
+            replies.push("Unknown server: ${words[1u64]}")
+            return CommandResult.handled(move replies)
+        }
+        if !ctx.is_console && std.text.eq_ignore_ascii_case(target.clone(), ctx.current_server.trim().clone()) {
+            replies.push("You are already connected to $target.")
+            return CommandResult.handled(move replies)
+        }
+        let res = CommandResult.handled(move replies)
+        res.switch_target = target.clone()
+        res.reply.push("Sending you to $target...")
+        return res
+    }
+    if canon == "hub" {
+        let target_opt = if ctx.is_console {
+            first_usable_server(ctx.servers)
+        } else {
+            hub_target(ctx.servers, ctx.current_server)
+        }
+        let .Some(target) = target_opt else {
+            return CommandResult.none()
+        }
+        let res = CommandResult.handled(move replies)
+        res.switch_target = target.clone()
+        res.reply.push("Sending you to $target...")
+        return res
+    }
+    if canon == "find" {
+        if words.len() < 2u64 {
+            replies.push(proxy_usage_for("find", raw_root))
+            return CommandResult.handled(move replies)
+        }
+        let matched_opt = find_player_name(ctx.players, words[1u64])
+        let .Some(matched) = matched_opt else {
+            replies.push("${words[1u64]} is not online.")
+            return CommandResult.handled(move replies)
+        }
+        replies.push("$matched is online on the proxy (server, protocol, and IP require live session metadata).")
+        return CommandResult.handled(move replies)
+    }
+    if canon == "send" {
+        if words.len() < 3u64 {
+            replies.push(proxy_usage_for("send", raw_root))
+            return CommandResult.handled(move replies)
+        }
+        let raw_target = words[1u64]
+        let raw_server = words[2u64]
+        let target_opt = find_server_name(ctx.servers, raw_server)
+        let .Some(target_server) = target_opt else {
+            replies.push("Unknown server: $raw_server")
+            return CommandResult.handled(move replies)
+        }
+        let target = if std.text.eq_ignore_ascii_case(raw_target.clone(), "all") {
+            "all"
+        } else if std.text.eq_ignore_ascii_case(raw_target.clone(), "current") {
+            "current"
+        } else {
+            find_player_name(ctx.players, raw_target) ?? raw_target.clone()
+        }
+        let res = CommandResult.handled(move replies)
+        res.send_target = target.clone()
+        res.reply.push("Sending $target to $target_server...")
+        res.send_server = move target_server
+        return res
+    }
+    if canon == "proxy" {
+        let sub = if words.len() >= 2u64 { std.text.ascii_lower_str(words[1u64]) } else { "status" }
+        if sub == "status" {
+            let res = CommandResult.handled(move replies)
+            res.show_status = true
+            return res
+        }
+        if sub == "info" || sub == "version" {
+            let srv_count = usable_server_count(ctx.servers)
+            replies.push("Proxy protocol window: ${ctx.via_min}..=${ctx.via_max} (servers: $srv_count, players: ${ctx.players.len()}).")
+            return CommandResult.handled(move replies)
+        }
+        if sub == "reload" {
+            let res = CommandResult.handled(move replies)
+            res.reload = true
+            return res
+        }
+        replies.push(proxy_usage_for("proxy", raw_root))
+        return CommandResult.handled(move replies)
+    }
+    if canon == "reload" {
+        if !ctx.is_console {
+            return CommandResult.none()
+        }
+        let res = CommandResult.handled(move replies)
+        res.reload = true
+        return res
+    }
+    if canon == "kick" {
+        let sa = extract_silent_args(words, 1u64)
+        if sa.args.len() < 1u64 {
+            replies.push(proxy_usage_for("kick", raw_root))
+            return CommandResult.handled(move replies)
+        }
+        let target = sa.args[0u64].clone()
+        let reason = if sa.args.len() > 1u64 { join_words_from(sa.args, 1u64) } else { "Kicked by an operator." }
+        let res = CommandResult.handled(move replies)
+        res.kick_target = target.clone()
+        res.kick_reason = reason.clone()
+        res.mod_action = "kick"
+        res.mod_target = target.clone()
+        res.mod_reason = reason.clone()
+        res.staff_notify_perm = notify_perm_for("kick")
+        res.staff_notify_msg = build_staff_notify("kick", ctx.sender, target, 0i64, reason, sa.silent)
+        res.reply.push("Kicked $target.")
+        return res
+    }
+    if canon == "ban" {
+        let sa = extract_silent_args(words, 1u64)
+        if sa.args.len() < 1u64 {
+            replies.push(proxy_usage_for("ban", raw_root))
+            return CommandResult.handled(move replies)
+        }
+        let target = sa.args[0u64].clone()
+        let reason = if sa.args.len() > 1u64 { join_words_from(sa.args, 1u64) } else { "Banned by an operator." }
+        let res = CommandResult.handled(move replies)
+        res.kick_target = target.clone()
+        res.kick_reason = "You are permanently banned from this proxy. Reason: $reason"
+        res.mod_action = "ban"
+        res.mod_target = target.clone()
+        res.mod_reason = reason.clone()
+        res.staff_notify_perm = notify_perm_for("ban")
+        res.staff_notify_msg = build_staff_notify("ban", ctx.sender, target, 0i64, reason, sa.silent)
+        res.reply.push("Banned $target.")
+        return res
+    }
+    if canon == "tempban" {
+        let sa = extract_silent_args(words, 1u64)
+        if sa.args.len() < 2u64 {
+            replies.push(proxy_usage_for("tempban", raw_root))
+            return CommandResult.handled(move replies)
+        }
+        let target = sa.args[0u64].clone()
+        let dur_opt = parse_duration_ms(sa.args[1u64])
+        let .Some(dur_ms) = dur_opt else {
+            replies.push("Invalid duration '${sa.args[1u64]}' (examples: 30s, 10m, 2h, 7d, 1d12h).")
+            return CommandResult.handled(move replies)
+        }
+        let dur_text = format_duration_ms(dur_ms)
+        let reason = if sa.args.len() > 2u64 { join_words_from(sa.args, 2u64) } else { "Temporarily banned by an operator." }
+        let res = CommandResult.handled(move replies)
+        res.kick_target = target.clone()
+        res.kick_reason = "You are temporarily banned from this proxy. Reason: $reason (Remaining: $dur_text)"
+        res.mod_action = "tempban"
+        res.mod_target = target.clone()
+        res.mod_duration_ms = dur_ms
+        res.mod_reason = reason.clone()
+        res.staff_notify_perm = notify_perm_for("tempban")
+        res.staff_notify_msg = build_staff_notify("tempban", ctx.sender, target, dur_ms, reason, sa.silent)
+        res.reply.push("Tempbanned $target for $dur_text.")
+        return res
+    }
+    if canon == "ipban" {
+        let sa = extract_silent_args(words, 1u64)
+        if sa.args.len() < 1u64 {
+            replies.push(proxy_usage_for("ipban", raw_root))
+            return CommandResult.handled(move replies)
+        }
+        let target = sa.args[0u64].clone()
+        let reason = if sa.args.len() > 1u64 { join_words_from(sa.args, 1u64) } else { "IP banned by an operator." }
+        let res = CommandResult.handled(move replies)
+        res.kick_target = target.clone()
+        res.kick_reason = "Your IP address is banned from this proxy. Reason: $reason (Duration: permanent)"
+        res.mod_action = "ipban"
+        res.mod_target = target.clone()
+        res.mod_reason = reason.clone()
+        res.staff_notify_perm = notify_perm_for("ipban")
+        res.staff_notify_msg = build_staff_notify("ipban", ctx.sender, target, 0i64, reason, sa.silent)
+        res.reply.push("IP-banned $target.")
+        return res
+    }
+    if canon == "tempipban" {
+        let sa = extract_silent_args(words, 1u64)
+        if sa.args.len() < 2u64 {
+            replies.push(proxy_usage_for("tempipban", raw_root))
+            return CommandResult.handled(move replies)
+        }
+        let target = sa.args[0u64].clone()
+        if cmd_malformed_ip_or_cidr(target) {
+            replies.push("Invalid IP or CIDR '$target'.")
+            return CommandResult.handled(move replies)
+        }
+        let dur_opt = parse_duration_ms(sa.args[1u64])
+        let .Some(dur_ms) = dur_opt else {
+            replies.push("Invalid duration '${sa.args[1u64]}' (examples: 30s, 10m, 2h, 7d, 1d12h).")
+            return CommandResult.handled(move replies)
+        }
+        let dur_text = format_duration_ms(dur_ms)
+        let reason = if sa.args.len() > 2u64 { join_words_from(sa.args, 2u64) } else { "Temporarily IP-banned by an operator." }
+        let res = CommandResult.handled(move replies)
+        res.kick_target = target.clone()
+        res.kick_reason = "Your IP address is banned from this proxy. Reason: $reason (Remaining: $dur_text)"
+        res.mod_action = "tempipban"
+        res.mod_target = target.clone()
+        res.mod_duration_ms = dur_ms
+        res.mod_reason = reason.clone()
+        res.staff_notify_perm = notify_perm_for("tempipban")
+        res.staff_notify_msg = build_staff_notify("tempipban", ctx.sender, target, dur_ms, reason, sa.silent)
+        res.reply.push("Temp-IP-banned $target for $dur_text.")
+        return res
+    }
+    if canon == "unban" {
+        if words.len() < 2u64 {
+            replies.push(proxy_usage_for("unban", raw_root))
+            return CommandResult.handled(move replies)
+        }
+        let target = words[1u64].clone()
+        let res = CommandResult.handled(move replies)
+        res.mod_action = "unban"
+        res.mod_target = target.clone()
+        res.staff_notify_perm = notify_perm_for("unban")
+        res.staff_notify_msg = build_staff_notify("unban", ctx.sender, target, 0i64, "", false)
+        res.reply.push("Unbanned $target.")
+        return res
+    }
+    if canon == "mute" {
+        let sa = extract_silent_args(words, 1u64)
+        if sa.args.len() < 1u64 {
+            replies.push(proxy_usage_for("mute", raw_root))
+            return CommandResult.handled(move replies)
+        }
+        let target = sa.args[0u64].clone()
+        let reason = if sa.args.len() > 1u64 { join_words_from(sa.args, 1u64) } else { "Muted by an operator." }
+        let res = CommandResult.handled(move replies)
+        res.mod_action = "mute"
+        res.mod_target = target.clone()
+        res.mod_reason = reason.clone()
+        res.notify_target = target.clone()
+        res.notify_target_msg = "You are permanently muted. Reason: $reason"
+        res.staff_notify_perm = notify_perm_for("mute")
+        res.staff_notify_msg = build_staff_notify("mute", ctx.sender, target, 0i64, reason, sa.silent)
+        res.reply.push("Muted $target.")
+        return res
+    }
+    if canon == "tempmute" {
+        let sa = extract_silent_args(words, 1u64)
+        if sa.args.len() < 2u64 {
+            replies.push(proxy_usage_for("tempmute", raw_root))
+            return CommandResult.handled(move replies)
+        }
+        let target = sa.args[0u64].clone()
+        let dur_opt = parse_duration_ms(sa.args[1u64])
+        let .Some(dur_ms) = dur_opt else {
+            replies.push("Invalid duration '${sa.args[1u64]}' (examples: 30s, 10m, 2h, 7d, 1d12h).")
+            return CommandResult.handled(move replies)
+        }
+        let dur_text = format_duration_ms(dur_ms)
+        let reason = if sa.args.len() > 2u64 { join_words_from(sa.args, 2u64) } else { "Temporarily muted by an operator." }
+        let res = CommandResult.handled(move replies)
+        res.mod_action = "tempmute"
+        res.mod_target = target.clone()
+        res.mod_duration_ms = dur_ms
+        res.mod_reason = reason.clone()
+        res.notify_target = target.clone()
+        res.notify_target_msg = "You are muted for $dur_text. Reason: $reason"
+        res.staff_notify_perm = notify_perm_for("tempmute")
+        res.staff_notify_msg = build_staff_notify("tempmute", ctx.sender, target, dur_ms, reason, sa.silent)
+        res.reply.push("Tempmuted $target for $dur_text.")
+        return res
+    }
+    if canon == "unmute" {
+        if words.len() < 2u64 {
+            replies.push(proxy_usage_for("unmute", raw_root))
+            return CommandResult.handled(move replies)
+        }
+        let target = words[1u64].clone()
+        let res = CommandResult.handled(move replies)
+        res.mod_action = "unmute"
+        res.mod_target = target.clone()
+        res.notify_target = target.clone()
+        res.notify_target_msg = "You have been unmuted."
+        res.staff_notify_perm = notify_perm_for("unmute")
+        res.staff_notify_msg = build_staff_notify("unmute", ctx.sender, target, 0i64, "", false)
+        res.reply.push("Unmuted $target.")
+        return res
+    }
+    if canon == "warn" {
+        let sa = extract_silent_args(words, 1u64)
+        if sa.args.len() < 2u64 {
+            replies.push(proxy_usage_for("warn", raw_root))
+            return CommandResult.handled(move replies)
+        }
+        let target = sa.args[0u64].clone()
+        let reason = join_words_from(sa.args, 1u64)
+        let res = CommandResult.handled(move replies)
+        res.mod_action = "warn"
+        res.mod_target = target.clone()
+        res.mod_reason = reason.clone()
+        res.notify_target = target.clone()
+        res.notify_target_msg = "You have been warned by ${ctx.sender}: $reason"
+        res.staff_notify_perm = notify_perm_for("warn")
+        res.staff_notify_msg = build_staff_notify("warn", ctx.sender, target, 0i64, reason, sa.silent)
+        res.reply.push("Warned $target.")
+        return res
+    }
+    if canon == "tempwarn" {
+        let sa = extract_silent_args(words, 1u64)
+        if sa.args.len() < 2u64 {
+            replies.push(proxy_usage_for("tempwarn", raw_root))
+            return CommandResult.handled(move replies)
+        }
+        let target = sa.args[0u64].clone()
+        let dur_opt = parse_duration_ms(sa.args[1u64])
+        let .Some(dur_ms) = dur_opt else {
+            replies.push("Invalid duration '${sa.args[1u64]}' (examples: 30s, 10m, 2h, 7d, 1d12h).")
+            return CommandResult.handled(move replies)
+        }
+        let dur_text = format_duration_ms(dur_ms)
+        let reason = if sa.args.len() > 2u64 { join_words_from(sa.args, 2u64) } else { "Temporarily warned by an operator." }
+        let res = CommandResult.handled(move replies)
+        res.mod_action = "tempwarn"
+        res.mod_target = target.clone()
+        res.mod_duration_ms = dur_ms
+        res.mod_reason = reason.clone()
+        res.notify_target = target.clone()
+        res.notify_target_msg = "You have been temporarily warned by ${ctx.sender} for $dur_text: $reason"
+        res.staff_notify_perm = notify_perm_for("tempwarn")
+        res.staff_notify_msg = build_staff_notify("tempwarn", ctx.sender, target, dur_ms, reason, sa.silent)
+        res.reply.push("Tempwarned $target for $dur_text.")
+        return res
+    }
+    if canon == "unwarn" {
+        if words.len() != 2u64 {
+            replies.push(proxy_usage_for("unwarn", raw_root))
+            return CommandResult.handled(move replies)
+        }
+        let raw_target = words[1u64].clone()
+        let target = if raw_target.starts_with("#") || raw_target.starts_with("-") || cmd_all_ascii_digits(raw_target) {
+            let id_opt = cmd_parse_positive_id(raw_target)
+            let .Some(id_str) = id_opt else {
+                replies.push("Invalid warning ID '$raw_target' (expected a positive numeric ID or player name).")
+                return CommandResult.handled(move replies)
+            }
+            id_str
+        } else {
+            raw_target
+        }
+        let res = CommandResult.handled(move replies)
+        res.mod_action = "unwarn"
+        res.mod_target = target.clone()
+        res.staff_notify_perm = notify_perm_for("unwarn")
+        res.staff_notify_msg = build_staff_notify("unwarn", ctx.sender, target, 0i64, "", false)
+        res.reply.push("Removed warning(s) for $target.")
+        return res
+    }
+    if canon == "check" {
+        if words.len() < 2u64 {
+            replies.push(proxy_usage_for("check", raw_root))
+            return CommandResult.handled(move replies)
+        }
+        let target = words[1u64].clone()
+        let res = CommandResult.handled(move replies)
+        res.mod_action = "check"
+        res.mod_target = target
+        return res
+    }
+    if canon == "history" {
+        if words.len() < 2u64 {
+            replies.push(proxy_usage_for("history", raw_root))
+            return CommandResult.handled(move replies)
+        }
+        let target = words[1u64].clone()
+        let res = CommandResult.handled(move replies)
+        res.mod_action = "history"
+        res.mod_target = target
+        return res
+    }
+    if canon == "warns" {
+        if words.len() > 2u64 {
+            replies.push(proxy_usage_for("warns", raw_root))
+            return CommandResult.handled(move replies)
+        }
+        let target = if words.len() >= 2u64 {
+            find_player_name(ctx.players, words[1u64]) ?? words[1u64].clone()
+        } else if !ctx.is_console && !ctx.sender.trim().is_empty() {
+            ctx.sender.trim().clone()
+        } else {
+            replies.push("Usage: /$raw_root <player>")
+            return CommandResult.handled(move replies)
+        }
+        let res = CommandResult.handled(move replies)
+        res.mod_action = "warns"
+        res.mod_target = target
+        return res
+    }
+    if canon == "banlist" {
+        if words.len() > 2u64 {
+            replies.push(proxy_usage_for("banlist", raw_root))
+            return CommandResult.handled(move replies)
+        }
+        let page = if words.len() == 2u64 {
+            let page_opt = cmd_parse_positive_id(words[1u64])
+            let .Some(page_str) = page_opt else {
+                replies.push("Invalid page '${words[1u64]}' (expected a positive integer).")
+                return CommandResult.handled(move replies)
+            }
+            page_str
+        } else {
+            "1"
+        }
+        let res = CommandResult.handled(move replies)
+        res.mod_action = "banlist"
+        res.mod_target = page
+        return res
+    }
+    if canon == "alts" {
+        if words.len() != 2u64 {
+            replies.push(proxy_usage_for("alts", raw_root))
+            return CommandResult.handled(move replies)
+        }
+        let target = words[1u64].clone()
+        if cmd_malformed_ip(target) {
+            replies.push("Invalid player or IP address '$target'.")
+            return CommandResult.handled(move replies)
+        }
+        let res = CommandResult.handled(move replies)
+        res.mod_action = "alts"
+        res.mod_target = target
+        return res
+    }
+    if canon == "note" {
+        if words.len() < 3u64 {
+            replies.push(proxy_usage_for("note", raw_root))
+            return CommandResult.handled(move replies)
+        }
+        let target = words[1u64].clone()
+        let text = join_words_from(words, 2u64)
+        let res = CommandResult.handled(move replies)
+        res.mod_action = "note"
+        res.mod_target = target.clone()
+        res.mod_reason = text
+        res.reply.push("Note added for $target.")
+        return res
+    }
+    if canon == "notes" {
+        if words.len() != 2u64 {
+            replies.push(proxy_usage_for("notes", raw_root))
+            return CommandResult.handled(move replies)
+        }
+        let target = words[1u64].clone()
+        let res = CommandResult.handled(move replies)
+        res.mod_action = "notes"
+        res.mod_target = target
+        return res
+    }
+    if canon == "delnote" {
+        if words.len() != 2u64 {
+            replies.push(proxy_usage_for("delnote", raw_root))
+            return CommandResult.handled(move replies)
+        }
+        let id_opt = cmd_parse_positive_id(words[1u64])
+        let .Some(id_str) = id_opt else {
+            replies.push("Invalid note ID '${words[1u64]}' (expected a positive integer).")
+            return CommandResult.handled(move replies)
+        }
+        let res = CommandResult.handled(move replies)
+        res.mod_action = "delnote"
+        res.mod_target = id_str.clone()
+        res.reply.push("Deleted note #$id_str.")
+        return res
+    }
+    if canon == "changereason" {
+        if words.len() < 3u64 {
+            replies.push(proxy_usage_for("changereason", raw_root))
+            return CommandResult.handled(move replies)
+        }
+        let id_opt = cmd_parse_positive_id(words[1u64])
+        let .Some(id_str) = id_opt else {
+            replies.push("Invalid punishment ID '${words[1u64]}' (expected a positive integer).")
+            return CommandResult.handled(move replies)
+        }
+        let new_reason = join_words_from(words, 2u64)
+        let res = CommandResult.handled(move replies)
+        res.mod_action = "changereason"
+        res.mod_target = id_str.clone()
+        res.mod_reason = new_reason
+        res.reply.push("Updated reason for #$id_str.")
+        return res
+    }
+    if canon == "alert" {
+        if words.len() < 2u64 {
+            replies.push(proxy_usage_for("alert", raw_root))
+            return CommandResult.handled(move replies)
+        }
+        let msg = join_words_from(words, 1u64)
+        let res = CommandResult.handled(move replies)
+        res.broadcast = msg
+        res.reply.push("Broadcast sent.")
+        return res
+    }
+    if canon == "stop" {
+        if !ctx.is_console {
+            return CommandResult.none()
+        }
+        let res = CommandResult.handled(move replies)
+        res.stop = true
+        res.reply.push("Stopping proxy...")
+        return res
+    }
+    if canon == "skin" {
+        if words.len() < 2u64 {
+            if ctx.is_console || ctx.sender.trim().is_empty() {
+                replies.push("Usage: /$raw_root set <player> <skin|clear|reset|url <https://...> [slim|classic]>")
+                return CommandResult.handled(move replies)
+            }
+            return skin_action_result("refresh", ctx.sender.trim().clone(), "")
+        }
+        let sub_raw = words[1u64]
+        let sub = std.text.ascii_lower_str(sub_raw)
+        if sub == "set" {
+            if words.len() < 4u64 {
+                replies.push("Usage: /$raw_root set <player> <skin|clear|reset|url <https://...> [slim|classic]>")
+                return CommandResult.handled(move replies)
+            }
+            let raw_target = words[2u64]
+            if !is_valid_skin_name(raw_target) {
+                replies.push("Invalid player name '$raw_target' (1-16 letters, digits, or _).")
+                return CommandResult.handled(move replies)
+            }
+            let target = find_player_name(ctx.players, raw_target) ?? raw_target.clone()
+            let spec_raw = words[3u64]
+            let spec = std.text.ascii_lower_str(spec_raw)
+            if spec == "clear" || spec == "reset" {
+                if words.len() != 4u64 {
+                    replies.push("Usage: /$raw_root set <player> <skin|clear|reset|url <https://...> [slim|classic]>")
+                    return CommandResult.handled(move replies)
+                }
+                return skin_action_result("clear", target, "")
+            }
+            if spec == "url" {
+                if words.len() < 5u64 || words.len() > 6u64 {
+                    replies.push("Usage: /$raw_root set <player> url <https://...> [slim|classic]")
+                    return CommandResult.handled(move replies)
+                }
+                let raw_url = words[4u64]
+                if cmd_validate_skin_url(raw_url) is .Some(err) {
+                    replies.push(err)
+                    return CommandResult.handled(move replies)
+                }
+                let val_opt = cmd_skin_url_value(raw_url, words, 5u64)
+                let .Some(val) = val_opt else {
+                    replies.push("Usage: /$raw_root set <player> url <https://...> [slim|classic]")
+                    return CommandResult.handled(move replies)
+                }
+                return skin_action_result("url", target, val)
+            }
+            if words.len() != 4u64 {
+                replies.push("Usage: /$raw_root set <player> <skin|clear|reset|url <https://...> [slim|classic]>")
+                return CommandResult.handled(move replies)
+            }
+            if !is_valid_skin_name(spec_raw) {
+                replies.push("Invalid skin name '$spec_raw' (1-16 letters, digits, or _).")
+                return CommandResult.handled(move replies)
+            }
+            return skin_action_result("set", target, spec_raw.clone())
+        }
+        if sub == "clear" || sub == "reset" {
+            if words.len() > 3u64 {
+                replies.push(if ctx.is_console { "Usage: /$raw_root clear <player>" } else { "Usage: /$raw_root clear [player]" })
+                return CommandResult.handled(move replies)
+            }
+            let target = if words.len() == 3u64 {
+                let raw_target = words[2u64]
+                if !is_valid_skin_name(raw_target) {
+                    replies.push("Invalid player name '$raw_target' (1-16 letters, digits, or _).")
+                    return CommandResult.handled(move replies)
+                }
+                find_player_name(ctx.players, raw_target) ?? raw_target.clone()
+            } else if !ctx.is_console && !ctx.sender.trim().is_empty() {
+                ctx.sender.trim().clone()
+            } else {
+                replies.push("Usage: /$raw_root clear <player>")
+                return CommandResult.handled(move replies)
+            }
+            return skin_action_result("clear", target, "")
+        }
+        if sub == "refresh" || sub == "update" {
+            if words.len() > 3u64 {
+                replies.push(if ctx.is_console { "Usage: /$raw_root refresh <player>" } else { "Usage: /$raw_root refresh [player]" })
+                return CommandResult.handled(move replies)
+            }
+            let target = if words.len() == 3u64 {
+                let raw_target = words[2u64]
+                if !is_valid_skin_name(raw_target) {
+                    replies.push("Invalid player name '$raw_target' (1-16 letters, digits, or _).")
+                    return CommandResult.handled(move replies)
+                }
+                find_player_name(ctx.players, raw_target) ?? raw_target.clone()
+            } else if !ctx.is_console && !ctx.sender.trim().is_empty() {
+                ctx.sender.trim().clone()
+            } else {
+                replies.push("Usage: /$raw_root refresh <player>")
+                return CommandResult.handled(move replies)
+            }
+            return skin_action_result("refresh", target, "")
+        }
+        if sub == "url" {
+            if ctx.is_console {
+                replies.push("Usage: /$raw_root set <player> url <https://...> [slim|classic]")
+                return CommandResult.handled(move replies)
+            }
+            if ctx.sender.trim().is_empty() || words.len() < 3u64 || words.len() > 4u64 {
+                replies.push("Usage: /$raw_root url <https://...> [slim|classic]")
+                return CommandResult.handled(move replies)
+            }
+            let raw_url = words[2u64]
+            if cmd_validate_skin_url(raw_url) is .Some(err) {
+                replies.push(err)
+                return CommandResult.handled(move replies)
+            }
+            let val_opt = cmd_skin_url_value(raw_url, words, 3u64)
+            let .Some(val) = val_opt else {
+                replies.push("Usage: /$raw_root url <https://...> [slim|classic]")
+                return CommandResult.handled(move replies)
+            }
+            return skin_action_result("url", ctx.sender.trim().clone(), val)
+        }
+        if ctx.is_console {
+            replies.push("Usage: /$raw_root set <player> <skin|clear|reset|url <https://...> [slim|classic]>")
+            return CommandResult.handled(move replies)
+        }
+        if words.len() != 2u64 || ctx.sender.trim().is_empty() {
+            replies.push(proxy_usage_for("skin", raw_root))
+            return CommandResult.handled(move replies)
+        }
+        if !is_valid_skin_name(sub_raw) {
+            replies.push("Invalid skin name '$sub_raw' (1-16 letters, digits, or _).")
+            return CommandResult.handled(move replies)
+        }
+        return skin_action_result("set", ctx.sender.trim().clone(), sub_raw.clone())
+    }
+    if canon == "viaver" {
+        if words.len() < 2u64 {
+            replies.push(proxy_usage_for("viaver", raw_root))
+            replies.push("Proxy protocol window: ${ctx.via_min}..=${ctx.via_max}")
+            return CommandResult.handled(move replies)
+        }
+        let sub = std.text.ascii_lower_str(words[1u64])
+        if sub != "list" {
+            replies.push(proxy_usage_for("viaver", raw_root))
+            return CommandResult.handled(move replies)
+        }
+        let has_scope = words.len() >= 3u64 && !std.text.eq_ignore_ascii_case(words[2u64].clone(), "all")
+        let scoped_srv = ""
+        if has_scope {
+            let found_opt = find_server_name(ctx.servers, words[2u64])
+            let .Some(found) = found_opt else {
+                replies.push("Unknown server: ${words[2u64]}")
+                return CommandResult.handled(move replies)
+            }
+            scoped_srv = found
+        }
+        if ctx.players.len() == 0u64 {
+            if has_scope {
+                replies.push("No players online on $scoped_srv.")
+            } else {
+                replies.push("No players online.")
+            }
+            return CommandResult.handled(move replies)
+        }
+        replies.push("Proxy protocol window: ${ctx.via_min}..=${ctx.via_max}")
+        if has_scope {
+            replies.push("Per-server client version listing for $scoped_srv is unavailable in this dispatch context.")
+        } else {
+            let listing = format_name_list(ctx.players, "none")
+            replies.push("Online players (${ctx.players.len()}): $listing (per-player client protocol versions are unavailable in this dispatch context).")
+        }
+        return CommandResult.handled(move replies)
+    }
+    CommandResult.none()
+}

@@ -1,0 +1,415 @@
+/// Immutable pre-baked schematic chunk templates built once off the stamp hot path
+/// and stamped by cloning full `ChunkColumn` palettes, heightmaps, lighting, and
+/// chunk-local block entities into any compatible resolved dimension.
+namespace xb_server
+
+/// One prepared chunk column at relative chunk offset `(rel_cx, rel_cz)`.
+priv struct PreparedChunk {
+    rel_cx: i32,
+    rel_cz: i32,
+    column: xb_world_core.ChunkColumn,
+    light: xb_world_core.ChunkLightData,
+    block_entities: Vec<xb_nbt.NbtCompound>,
+}
+
+/// Pre-baked schematic chunk columns, heights, lighting, and chunk-local block entities
+/// ready to stamp cleanly at any chunk-aligned world anchor `(x, z)`.
+pub struct PreparedTemplate {
+    priv min_y: i32,
+    priv section_count: u64,
+    priv has_skylight: bool,
+    priv width: i32,
+    priv height: i32,
+    priv length: i32,
+    priv width_chunks: i32,
+    priv depth_chunks: i32,
+    priv base_y: i32,
+    priv chunks: Vec<PreparedChunk>,
+    priv estimated_bytes: u64,
+}
+
+/// Returns the number of prepared chunk columns in `t`.
+pub fn template_chunks(t: PreparedTemplate) -> u64 {
+    t.chunks.len()
+}
+
+/// Returns the estimated heap backing bytes owned by `t`, including packed section
+/// arrays, light layers, heightmaps, and block-entity NBT payloads.
+pub fn template_bytes(t: PreparedTemplate) -> u64 {
+    t.estimated_bytes
+}
+
+priv fn sc_write_block_span(
+    mut col: xb_world_core.ChunkColumn,
+    si: u64,
+    ly: u64,
+    lz: u64,
+    x: u64,
+    chunk_end: u64,
+    row_off: u64,
+    palette: [ScPaletteEntry],
+    blocks: [u32],
+    air_flags: xb_world_core.BlockFlags,
+    direct_bits: u8,
+) {
+    let any_non_zero = !col.sections[si].blocks.is_single()
+        || (col.sections[si].blocks.single_value() ?? 0u32) != 0u32
+    if !any_non_zero {
+        for xi in x..chunk_end {
+            if palette[blocks[row_off + xi].to_u64()].state_id != 0u32 {
+                any_non_zero = true
+                break
+            }
+        }
+    }
+    if any_non_zero {
+        for xi in x..chunk_end {
+            let pe = palette[blocks[row_off + xi].to_u64()]
+            if pe.state_id != 0u32 {
+                let _ = col.sections[si].set_block_with_flags(
+                    xi & 15u64,
+                    ly,
+                    lz,
+                    pe.state_id,
+                    air_flags,
+                    pe.flags,
+                    direct_bits,
+                )
+            }
+        }
+    }
+}
+
+priv fn sc_write_col_biomes(
+    mut col: xb_world_core.ChunkColumn,
+    shape: ScTemplateShape,
+    bounds: ScDimBounds,
+    biome_ids: [u32],
+    biomes: [u32],
+    rel_cx: i32,
+    rel_cz: i32,
+    w_u64: u64,
+    mut cells: Vec<u32>,
+) {
+    for si in 0u64..bounds.section_count {
+        let sec_min_y = bounds.min_y + (si.to_i32() << 4i32)
+        let sec_max_y = sec_min_y + 15i32
+        if sec_max_y < shape.base_y || sec_min_y >= shape.base_y + shape.height {
+            continue
+        }
+        for i in 0u64..xb_world_core.BIOME_WIRE_ENTRIES {
+            cells[i] = bounds.default_biome
+        }
+        let any_diff = false
+        for by in 0i32..16i32 {
+            let wy = sec_min_y + by
+            let sy = sc_clamp_i32(wy - shape.base_y, 0i32, shape.height - 1i32).to_u64()
+            let by_off = by.to_u64() << 8u64
+            let sy_off = sy * shape.wl_u64
+            for bz in 0i32..16i32 {
+                let wz = rel_cz * 16i32 + bz
+                if wz >= shape.length {
+                    continue
+                }
+                let wz_u64 = wz.to_u64()
+                let bz_off = by_off | (bz.to_u64() << 4u64)
+                let row_off = if shape.biome_mode == 1u8 {
+                    wz_u64 * w_u64
+                } else {
+                    sy_off + wz_u64 * w_u64
+                }
+                for bx in 0i32..16i32 {
+                    let wx = rel_cx * 16i32 + bx
+                    if wx >= shape.width {
+                        continue
+                    }
+                    let b_idx = biomes[row_off + wx.to_u64()].to_u64()
+                    let bid = biome_ids[b_idx]
+                    if bid != bounds.default_biome {
+                        cells[bz_off | bx.to_u64()] = bid
+                        any_diff = true
+                    }
+                }
+            }
+        }
+        if any_diff {
+            col.sections[si].biomes = xb_world_core.BiomePalette.from_cells(cells.view_of())
+        }
+    }
+}
+
+priv fn sc_record_chunk_be(
+    mut idx_map: Map<i64, u64>,
+    mut list: Vec<xb_nbt.NbtCompound>,
+    local_key: i64,
+    move norm_be: xb_nbt.NbtCompound,
+) {
+    if idx_map.lookup(local_key) is .Some(slot) {
+        list[slot] = move norm_be
+    } else {
+        let slot = list.len()
+        list.push(move norm_be)
+        idx_map.insert(local_key, slot)
+    }
+}
+
+priv fn sc_build_template_columns(
+    shape: ScTemplateShape,
+    bounds: ScDimBounds,
+    palette: [ScPaletteEntry],
+    blocks: [u32],
+    biome_ids: [u32],
+    biomes: [u32],
+    direct_bits: u8,
+) -> Vec<xb_world_core.ChunkColumn> {
+    let wc = shape.width_chunks.to_u64()
+    let dc = shape.depth_chunks.to_u64()
+    let total_chunks = wc * dc
+    let cols: Vec<xb_world_core.ChunkColumn> = Vec.with_capacity(total_chunks)
+    for rel_cz in 0i32..shape.depth_chunks {
+        for rel_cx in 0i32..shape.width_chunks {
+            cols.push(xb_world_core.ChunkColumn.empty(
+                xb_math.ChunkPos.new(rel_cx, rel_cz),
+                bounds.min_y,
+                bounds.section_count,
+                bounds.default_biome,
+            ))
+        }
+    }
+
+    // Write blocks in flat YZX order (X fastest), skipping all-air runs on untouched sections.
+    let w_u64 = shape.width.to_u64()
+    let air_flags = xb_world_core.BlockFlags { is_air: true, has_fluid: false }
+    for y in 0i32..shape.height {
+        let wy = shape.base_y + y
+        let si = ((wy - bounds.min_y) >> 4i32).to_u64()
+        let ly = (wy & 15i32).to_u64()
+        let y_off = y.to_u64() * shape.wl_u64
+        for z in 0i32..shape.length {
+            let cz = (z >> 4i32).to_u64()
+            let lz = (z & 15i32).to_u64()
+            let row_off = y_off + z.to_u64() * w_u64
+            let x: u64 = 0u64
+            while x < w_u64 {
+                let cx = x >> 4u64
+                let chunk_end = sc_min_i32(((cx + 1u64) << 4u64).to_i32(), shape.width).to_u64()
+                let cidx = cz * wc + cx
+                sc_write_block_span(
+                    mut cols[cidx],
+                    si,
+                    ly,
+                    lz,
+                    x,
+                    chunk_end,
+                    row_off,
+                    palette,
+                    blocks,
+                    air_flags,
+                    direct_bits,
+                )
+                x = chunk_end
+            }
+        }
+    }
+
+    // Apply biomes at full 16x16x16 block resolution (MC 26.4).
+    if shape.biome_mode != 0u8 {
+        let cells: Vec<u32> = Vec.with_capacity(xb_world_core.BIOME_WIRE_ENTRIES)
+        for _ in 0u64..xb_world_core.BIOME_WIRE_ENTRIES {
+            cells.push(bounds.default_biome)
+        }
+        for rel_cz in 0i32..shape.depth_chunks {
+            for rel_cx in 0i32..shape.width_chunks {
+                let cidx = rel_cz.to_u64() * wc + rel_cx.to_u64()
+                sc_write_col_biomes(
+                    mut cols[cidx],
+                    shape,
+                    bounds,
+                    biome_ids,
+                    biomes,
+                    rel_cx,
+                    rel_cz,
+                    w_u64,
+                    mut cells,
+                )
+            }
+        }
+    }
+
+    // Prime all column heightmaps once after block writes complete.
+    for i in 0u64..cols.len() {
+        cols[i].recompute_heightmaps()
+    }
+    cols
+}
+
+/// Main-thread-owned immutable schematic bake input. Holds only resolved dimension
+/// settings, compact block/biome ids, the immutable light opacity projection, and the
+/// moved decode output; all full validation and geometry work happens in `bake_schematic_input`.
+pub struct SchematicBakeInput {
+    priv bounds: ScDimBounds,
+    priv shape: ScTemplateShape,
+    priv palette: Vec<ScPaletteEntry>,
+    priv biome_ids: Vec<u32>,
+    priv direct_bits: u8,
+    priv opacity: xb_light.LightOpacityTable,
+    priv source: TemplateSource,
+}
+
+/// Captures compact main-thread state for a schematic bake without allocating chunks,
+/// heightmaps, lighting, or normalized block entities. `srv` is left unmutated.
+pub fn capture_schematic_bake(
+    srv: ServerState,
+    dim: xb_survival.SurvivalDim,
+    base_y: i32,
+    move source: TemplateSource,
+) -> Result<SchematicBakeInput, str> {
+    let bounds = sc_dim_bounds(srv, dim)?
+    let shape = sc_validate_source_shape(source, base_y, bounds)?
+    let palette = sc_resolve_block_palette(srv, source.palette.view_of())?
+    let biome_ids: Vec<u32> = if shape.biome_mode != 0u8 {
+        let resolved = sc_resolve_biome_palette(srv.biome_names.view_of(), source.biome_palette.view_of())?
+        move resolved
+    } else {
+        []
+    }
+    let direct_bits = sc_block_direct_bits(srv)
+    let block_reg_view: Option<view xb_data.BlockRegistry> = match srv.block_registry {
+        .Some(reg) => .Some(reg),
+        .None => .None,
+    }
+    let opacity = build_light_opacity(
+        block_reg_view,
+        srv.stage10.bedrock_state_id,
+        DEFAULT_DIRT_STATE_ID,
+        DEFAULT_GRASS_STATE_ID,
+    )
+    .Ok(SchematicBakeInput {
+        bounds,
+        shape,
+        palette: move palette,
+        biome_ids: move biome_ids,
+        direct_bits,
+        opacity: move opacity,
+        source: move source,
+    })
+}
+
+/// Pure worker-thread transformation of a captured schematic into immutable chunk
+/// columns with exact block states, MC 26.4 block-resolution biomes, normalized block
+/// entities, heightmaps, lighting, and byte accounting. Uses no server state or host I/O.
+pub fn bake_schematic_input(move input: SchematicBakeInput) -> Result<PreparedTemplate, str> {
+    let SchematicBakeInput {
+        bounds,
+        shape,
+        palette,
+        biome_ids,
+        direct_bits,
+        opacity,
+        source,
+    } = move input
+    sc_validate_block_indices(source.blocks.view_of(), palette.len())?
+
+    if shape.biome_mode != 0u8 {
+        sc_validate_biome_indices(source.biomes.view_of(), biome_ids.len())?
+    }
+
+    let total_chunks = (shape.width_chunks.to_i64() * shape.depth_chunks.to_i64()).to_u64()
+    let chunk_bes: Vec<Vec<xb_nbt.NbtCompound>> = Vec.with_capacity(total_chunks)
+    let chunk_be_index: Vec<Map<i64, u64>> = Vec.with_capacity(total_chunks)
+    for _ in 0u64..total_chunks {
+        chunk_bes.push([])
+        chunk_be_index.push(Map.new())
+    }
+    for i in 0u64..source.block_entities.len() {
+        let (cidx, local_key, norm_be) = sc_normalize_block_entity(source.block_entities[i], shape)?
+        sc_record_chunk_be(mut chunk_be_index[cidx], mut chunk_bes[cidx], local_key, move norm_be)
+    }
+
+    let cols = sc_build_template_columns(
+        shape,
+        bounds,
+        palette.view_of(),
+        source.blocks.view_of(),
+        biome_ids.view_of(),
+        source.biomes.view_of(),
+        direct_bits,
+    )
+
+    // Bake sky + block light once across the entire multi-chunk template.
+    let temp_world = xb_world_core.WorldMap.new()
+    let chunk_positions: Vec<xb_math.ChunkPos> = Vec.with_capacity(total_chunks)
+    for col in move cols {
+        let cpos = col.pos
+        chunk_positions.push(cpos)
+        temp_world.insert_chunk(move col)
+    }
+    let light_eng = xb_light.LightEngine.new(bounds.min_y, bounds.section_count, bounds.has_skylight, move opacity)
+    for i in 0u64..chunk_positions.len() {
+        light_eng.init_chunk(temp_world, chunk_positions[i])
+    }
+    let _ = light_eng.run_updates(temp_world)
+
+    let light_sec_count = bounds.section_count + 2u64
+    let chunks: Vec<PreparedChunk> = Vec.with_capacity(total_chunks)
+    let estimated_bytes: u64 = 128u64
+    for i in 0u64..chunk_positions.len() {
+        let cpos = chunk_positions[i]
+        let .Some(col) = temp_world.unload_chunk(cpos) else {
+            return .Err("internal error extracting prepared chunk (${cpos.x},${cpos.z})")
+        }
+        let light = match light_eng.get_chunk_light(cpos) {
+            .Some(ld) => clone_chunk_light_data(ld),
+            .None => xb_world_core.ChunkLightData.empty(light_sec_count),
+        }
+        let bes = std.mem.replace(mut chunk_bes[i], [])
+        estimated_bytes = sc_add_sat(estimated_bytes, sc_estimate_chunk_bytes(col, light, bes.view_of()))
+        chunks.push(PreparedChunk {
+            rel_cx: cpos.x,
+            rel_cz: cpos.z,
+            column: move col,
+            light: move light,
+            block_entities: move bes,
+        })
+    }
+
+    .Ok(PreparedTemplate {
+        min_y: bounds.min_y,
+        section_count: bounds.section_count,
+        has_skylight: bounds.has_skylight,
+        width: shape.width,
+        height: shape.height,
+        length: shape.length,
+        width_chunks: shape.width_chunks,
+        depth_chunks: shape.depth_chunks,
+        base_y: shape.base_y,
+        chunks: move chunks,
+        estimated_bytes,
+    })
+}
+
+/// Validates and bakes `source` into immutable chunk columns with exact block states,
+/// MC 26.4 block-resolution biomes, normalized block entities, heightmaps, and lighting.
+/// Leaves `srv` completely unmutated on both success and failure.
+pub fn prepare_template(
+    srv: ServerState,
+    dim: xb_survival.SurvivalDim,
+    base_y: i32,
+    move source: TemplateSource,
+) -> Result<PreparedTemplate, str> {
+    let input = capture_schematic_bake(srv, dim, base_y, move source)?
+    bake_schematic_input(move input)
+}
+
+/// Stamps pre-baked template `t` into resolved dimension `dim` at chunk-aligned
+/// block coordinates `(x, z)`, returning the number of stamped chunks.
+/// Validates dimension, bounds, alignment, and template integrity before any swap or mutation.
+pub fn stamp_template(
+    mut srv: ServerState,
+    dim: xb_survival.SurvivalDim,
+    t: PreparedTemplate,
+    x: i32,
+    z: i32,
+) -> Result<u64, str> needs { std.sys.Fs, xb_net.NetTransport } {
+    sc_stamp_template_impl(mut srv, dim, t, x, z)
+}

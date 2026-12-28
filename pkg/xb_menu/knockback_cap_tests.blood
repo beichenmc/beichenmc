@@ -1,0 +1,193 @@
+/// Focused regression tests for Knockback II survival cap and enchantment
+/// registry index alignment in `xb_menu`.
+namespace xb_menu
+
+priv fn kb_test_items() -> xb_data.ItemRegistry {
+    let items_vec: Vec<xb_data.ItemRecord> = []
+    let by_name: Map<str, u32> = Map.new()
+    items_vec.push(xb_data.ItemRecord { id: 0u32, name: "minecraft:air", max_stack_size: 64u8, block_id: .None, components: "" })
+    by_name.insert("minecraft:air", 0u32)
+    items_vec.push(xb_data.ItemRecord {
+        id: 1u32,
+        name: "minecraft:diamond_sword",
+        max_stack_size: 1u8,
+        block_id: .None,
+        components: "{\"minecraft:max_damage\":1561,\"minecraft:damage\":0,\"minecraft:enchantable\":{\"value\":10},\"minecraft:repairable\":{\"items\":\"minecraft:diamond\"}}",
+    })
+    by_name.insert("minecraft:diamond_sword", 1u32)
+    items_vec.push(xb_data.ItemRecord {
+        id: 2u32,
+        name: "minecraft:enchanted_book",
+        max_stack_size: 1u8,
+        block_id: .None,
+        components: "{\"minecraft:stored_enchantments\":{}}",
+    })
+    by_name.insert("minecraft:enchanted_book", 2u32)
+    items_vec.push(xb_data.ItemRecord {
+        id: 3u32,
+        name: "minecraft:diamond",
+        max_stack_size: 64u8,
+        block_id: .None,
+        components: "",
+    })
+    by_name.insert("minecraft:diamond", 3u32)
+    xb_data.ItemRegistry { items: items_vec, by_name }
+}
+
+priv fn kb_test_tags() -> xb_data.TagRegistry {
+    let by_registry: Map<str, Map<str, xb_data.TagEntry>> = Map.new()
+    let item_tags: Map<str, xb_data.TagEntry> = Map.new()
+    let swords: Vec<u32> = [1u32]
+    item_tags.insert("minecraft:swords", me_make_tag_entry("minecraft:swords", swords.view_of()))
+    by_registry.insert("minecraft:item", move item_tags)
+    let ench_tags: Map<str, xb_data.TagEntry> = Map.new()
+    let in_table: Vec<u32> = [1u32]
+    ench_tags.insert("minecraft:in_enchanting_table", me_make_tag_entry("minecraft:in_enchanting_table", in_table.view_of()))
+    by_registry.insert("minecraft:enchantment", move ench_tags)
+    xb_data.TagRegistry { by_registry, total_tags: 2u64, total_members: 2u64 }
+}
+
+priv fn kb_test_synced() -> xb_synced_reg.SyncedRegistries fails { xb_synced_reg.SyncedError } {
+    let sr = xb_synced_reg.SyncedRegistries.minimal_overworld_fallback()
+    // Entry 0 has no NBT payload: previously dropped, shifting knockback (id 1)
+    // onto looting (id 2, max_level 3).
+    let _ = sr.upsert_entry_nbt("minecraft:enchantment", "minecraft:placeholder_empty", .None)?
+    let _ = sr.register_mod_enchantment(
+        "minecraft:knockback",
+        "{anvil_cost:2,max_cost:{base:55,per_level_above_first:20},max_level:2,min_cost:{base:5,per_level_above_first:20},slots:[\"mainhand\"],supported_items:\"#minecraft:swords\",weight:5}",
+    )?
+    let _ = sr.register_mod_enchantment(
+        "minecraft:looting",
+        "{anvil_cost:4,max_cost:{base:65,per_level_above_first:9},max_level:3,min_cost:{base:15,per_level_above_first:9},slots:[\"mainhand\"],supported_items:\"#minecraft:swords\",weight:2}",
+    )?
+    let _ = sr.register_mod_enchantment(
+        "minecraft:unbreaking",
+        "{anvil_cost:2,max_cost:{base:55,per_level_above_first:8},max_level:3,min_cost:{base:5,per_level_above_first:8},slots:[\"mainhand\"],supported_items:\"#minecraft:swords\",weight:5}",
+    )?
+    sr
+}
+
+test "load_from preserves enchantment indices when earlier entry lacks nbt" {
+    let sr = kb_test_synced()?
+    let items = kb_test_items()
+    let tags = kb_test_tags()
+    let reg = EnchantmentRegistry.load_from(sr, .Some(items), .Some(tags))
+
+    assert reg.id_of("minecraft:placeholder_empty") == .Some(0)
+    assert reg.id_of("minecraft:knockback") == .Some(1)
+    assert reg.id_of("minecraft:looting") == .Some(2)
+    assert reg.id_of("minecraft:unbreaking") == .Some(3)
+
+    let .Some(ph) = reg.def_at(0) else {
+        assert false
+        return
+    }
+    assert ph.max_level == 1 && ph.weight == 0
+    assert !reg.is_supported_item("minecraft:placeholder_empty", 1u32)
+
+    let .Some(kb) = reg.def_at(1) else {
+        assert false
+        return
+    }
+    assert kb.name == "minecraft:knockback" && kb.max_level == 2
+
+    let .Some(loot) = reg.def_at(2) else {
+        assert false
+        return
+    }
+    assert loot.name == "minecraft:looting" && loot.max_level == 3
+
+    // Tag id 1 must still resolve to knockback capped at II across enchanting and random loot.
+    let cands = reg.tag_enchantments("minecraft:in_enchanting_table")
+    assert cands.len() == 1u64 && cands[0] == 1
+    let avail = available_enchantment_results(reg, 60, 1u32, false, cands.view_of())
+    assert avail.len() == 1u64 && avail[0].id == 1 && avail[0].level == 2
+
+    for seed in 1i64..=32i64 {
+        let r = xb_rng.RandomSource.legacy(seed)
+        if enchant_randomly(reg, mut r, 1u32, false, cands.view_of(), true) is .Some(pick) {
+            assert pick.id == 1 && pick.level >= 1 && pick.level <= 2
+        }
+        let r2 = xb_rng.RandomSource.legacy(seed)
+        let sel = select_enchantment(reg, mut r2, 10, 1u32, false, 30, cands.view_of())
+        for j in 0..sel.len() {
+            assert sel[j].id == 1 && sel[j].level <= 2
+        }
+    }
+}
+
+test "anvil caps knockback combine at II and preserves custom knockback III" {
+    let sr = kb_test_synced()?
+    let items = kb_test_items()
+    let tags = kb_test_tags()
+    let reg = EnchantmentRegistry.load_from(sr, .Some(items), .Some(tags))
+
+    // Sword KB II + Sword KB II -> Sword KB II (never III).
+    let a = AnvilSession.new()
+    let s1 = ItemStack.new_tool(1u32, 1561u16)
+    set_enchant(mut s1, .Knockback, 2u8)
+    let s2 = ItemStack.new_tool(1u32, 1561u16)
+    set_enchant(mut s2, .Knockback, 2u8)
+    a.left = s1
+    a.right = s2
+    recompute_anvil_with_registries(mut a, reg, tags, items, "", false)
+    assert !is_empty(a.result)
+    assert enchant_level(a.result, .Knockback) == 2u8
+
+    // Sword KB II + Book KB II -> Sword KB II (never III).
+    let ab = AnvilSession.new()
+    let sb = ItemStack.new_tool(1u32, 1561u16)
+    set_enchant(mut sb, .Knockback, 2u8)
+    let bk = ItemStack.new(2u32, 1u8, 1u8)
+    set_enchant(mut bk, .Knockback, 2u8)
+    ab.left = sb
+    ab.right = bk
+    recompute_anvil_with_registries(mut ab, reg, tags, items, "", false)
+    assert !is_empty(ab.result)
+    assert enchant_level(ab.result, .Knockback) == 2u8
+
+    // Book KB II + Book KB II -> Book KB II (never III).
+    let bb = AnvilSession.new()
+    let bk1 = ItemStack.new(2u32, 1u8, 1u8)
+    set_enchant(mut bk1, .Knockback, 2u8)
+    let bk2 = ItemStack.new(2u32, 1u8, 1u8)
+    set_enchant(mut bk2, .Knockback, 2u8)
+    bb.left = bk1
+    bb.right = bk2
+    recompute_anvil_with_registries(mut bb, reg, tags, items, "", false)
+    assert !is_empty(bb.result)
+    assert enchant_level(bb.result, .Knockback) == 2u8
+
+    // Custom/command KB III sword stays KB III on rename.
+    let ren = AnvilSession.new()
+    let custom = ItemStack.new_tool(1u32, 1561u16)
+    set_enchant(mut custom, .Knockback, 3u8)
+    ren.left = custom
+    recompute_anvil_with_registries(mut ren, reg, tags, items, "Stick of Doom", false)
+    assert !is_empty(ren.result)
+    assert enchant_level(ren.result, .Knockback) == 3u8
+
+    // Custom/command KB III sword stays KB III on material repair.
+    let rep = AnvilSession.new()
+    let custom_dmg = ItemStack.new_tool(1u32, 1561u16)
+    custom_dmg.damage = 500u16
+    set_enchant(mut custom_dmg, .Knockback, 3u8)
+    rep.left = custom_dmg
+    rep.right = ItemStack.new(3u32, 1u8, 64u8)
+    recompute_anvil_with_registries(mut rep, reg, tags, items, "", false)
+    assert !is_empty(rep.result)
+    assert enchant_level(rep.result, .Knockback) == 3u8
+
+    // Custom/command KB III sword stays KB III when combining an unrelated enchant.
+    let mix = AnvilSession.new()
+    let custom_mix = ItemStack.new_tool(1u32, 1561u16)
+    set_enchant(mut custom_mix, .Knockback, 3u8)
+    let unb_bk = ItemStack.new(2u32, 1u8, 1u8)
+    set_enchant(mut unb_bk, .Unbreaking, 1u8)
+    mix.left = custom_mix
+    mix.right = unb_bk
+    recompute_anvil_with_registries(mut mix, reg, tags, items, "", false)
+    assert !is_empty(mix.result)
+    assert enchant_level(mix.result, .Knockback) == 3u8
+    assert enchant_level(mix.result, .Unbreaking) == 1u8
+}

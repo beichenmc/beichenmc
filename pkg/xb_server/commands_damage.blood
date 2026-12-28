@@ -1,0 +1,64 @@
+/// `/damage` command routing extracted from `commands_exec_bridge.blood`.
+/// Routes EnderDragon targets through `hurt_dragon_part(..., DRAGON_PART_NONE, ...)`
+/// so non-head `/damage` hits apply `amount / 4 + min(amount, 1)` and the `< 0.01`
+/// floor before entering `hurt_mob` / `damage_dragon` (which enforces the 20-tick
+/// hurt immunity window and player-or-explosion gate).
+namespace xb_server
+
+priv fn exec_s7_damage_routed(
+    mut srv: ServerState,
+    targets: xb_commands.EntitySelector,
+    amount: f32,
+    damage_type: Option<str>,
+    move by: Option<xb_commands.EntitySelector>,
+    move from: Option<xb_commands.EntitySelector>,
+    ctx: CmdExecCtx,
+) -> (str, bool) needs { xb_net.NetTransport, xb_plugins.HotLoader } {
+    if !std.f32.is_finite(amount) || amount <= 0.0f32 {
+        return ("Damage amount must be positive", false)
+    }
+    let eid = s7_single_source_entity(mut srv, targets, ctx) catch {
+        DataSourceError { message } => return (message, false),
+    }
+    let is_dragon = eid >= 0i32 && srv.stage8.mobs.kind_of(eid.cast_unsigned()) == .Some(.EnderDragon)
+    if !is_dragon {
+        return exec_s7_damage(mut srv, targets, amount, damage_type, move by, move from, ctx)
+    }
+    let cause = match damage_type {
+        .Some(raw) => if raw.starts_with("minecraft:") { raw[10..raw.len()].clone() } else { raw.clone() },
+        .None => "generic",
+    }
+    let kind = s7_damage_kind(cause)
+    let direct = match move by {
+        .Some(sel) => s7_single_source_entity(mut srv, sel, ctx) catch {
+            DataSourceError { message } => return (message, false),
+        },
+        .None => -1i32,
+    }
+    let attacker = match move from {
+        .Some(sel) => s7_single_source_entity(mut srv, sel, ctx) catch {
+            DataSourceError { message } => return (message, false),
+        },
+        .None => direct,
+    }
+    let name = s7_entity_display_name(srv, eid)
+    let .Some((mx, _, mz)) = srv.stage8.mobs.pos_of(eid.cast_unsigned()) else {
+        return ("Target is invulnerable to the given damage type", false)
+    }
+    // Matches Rust `damage_cmd` -> `hurt_dragon`: returns `accepted` (true for valid
+    // player-caused or explosion hits with scaled >= 0.01) even if `really_hurt` / `hurt_mob`
+    // dropped HP change on i-frames or fire immunity.
+    let landed = if srv.stage7.entity_invulnerable.contains(eid) {
+        false
+    } else {
+        hurt_dragon_part_ex(mut srv, eid.cast_unsigned(), DRAGON_PART_NONE, amount, kind, attacker, direct, mx, mz).accepted
+    }
+    if !landed {
+        return ("Target is invulnerable to the given damage type", false)
+    }
+    let shown = "$amount"
+    if !shown.contains(".") && !shown.contains("e") && !shown.contains("E") {
+        shown.push(".0")
+    }
+    ("Applied $shown damage to $name", true)
+}

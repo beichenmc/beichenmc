@@ -1,0 +1,679 @@
+/// Regression and parity tests for `live_region.blood` and reconciled
+/// `pregen_rect_vanilla_parallel` / live single-chunk / biome cache / spawn behavior.
+namespace xb_worldgen
+
+priv fn lrt_vanilla_root() -> str {
+    "vanilla-data"
+}
+
+priv fn lrt_test_resolver() -> BlockStateResolver {
+    BlockStateResolver.from_fallback(WorldgenBlocks.default_fallback())
+}
+
+priv fn lrt_reference_depth_y_grad(by: i32) -> f32 {
+    let clamped = if by < -64 { -64 } else if by > 320 { 320 } else { by }
+    let factor = (-1.5f32 - 1.5f32) / 384.0f32
+    1.5f32 + (clamped - (-64)).to_f32() * factor
+}
+
+test "deco_phase_order_covers_3x3_and_handles_negative_coords" {
+    let seen: [bool; 9] = [false; 9]
+    loop (dz: i32 = -1) {
+        if dz > 1 { break }
+        loop (dx: i32 = -1) {
+            if dx > 1 { break }
+            let p = deco_phase_of(dx, dz)
+            assert p >= 0 && p < 9
+            assert !seen[p.to_u64()]
+            seen[p.to_u64()] = true
+            continue(dx + 1)
+        }
+        continue(dz + 1)
+    }
+    for i in 0u64..9u64 {
+        assert seen[i]
+    }
+    // Negative wrap matches Euclidean mod 3 and `color_z * 3 + color_x`.
+    assert deco_phase_of(-3, -3) == 0
+    assert deco_phase_of(-1, -1) == 8
+    assert deco_phase_of(-2, 0) == 1
+    assert deco_phase_precedes(0, 0, -1, 0)
+    assert !deco_phase_precedes(-1, -1, 0, 0)
+}
+
+test "overworld_depth_gradient_zero_at_y128_avoids_cancellation" {
+    assert pg_overworld_depth_y_grad(128) == 0.0f32
+    let ys: [i32; 8] = [-100, -64, -6, 0, 32, 128, 320, 500]
+    for i in 0u64..8u64 {
+        let by = ys[i]
+        assert pg_overworld_depth_y_grad(by) == lrt_reference_depth_y_grad(by)
+    }
+    // Real failure control: at y=0, adding/subtracting 1.0f32 corrupts 0.05f32,
+    // while sampling at y=128 preserves exact offset bits.
+    let offset = 0.05f32
+    let via_y0 = (pg_overworld_depth_y_grad(0) + offset) - pg_overworld_depth_y_grad(0)
+    let via_y128 = pg_overworld_depth_y_grad(128) + offset
+    assert via_y128 == offset
+    assert via_y0 != offset
+}
+
+test "beardifier_grid_empty_when_unmatched_and_nonzero_on_rigid_overlap" {
+    let empty_starts: Vec<StructureStart264> = Vec.new()
+    let g_empty = build_beardifier_grid_for_chunk(0, 0, -64, 384, empty_starts.view_of())
+    assert !g_empty.active
+    assert g_empty.offsets.len() == 0u64
+
+    let bb = BoundingBox.new(4, 60, 4, 10, 68, 10)
+    let piece = StructurePiece.new_procedural(
+        StructurePieceKind.StrongholdRoom,
+        bb,
+        Rotation.None,
+        0,
+    )
+    let pieces: Vec<StructurePiece> = [piece]
+    let st = StructureStart264 {
+        structure_id: "minecraft:village_plains",
+        set_id: "minecraft:villages",
+        structure_type: StructureType.Jigsaw,
+        origin_cx: 0,
+        origin_cz: 0,
+        bbox: bb,
+        pieces,
+        terrain_adaptation: TerrainAdaptation.BeardThin,
+        liquid_settings: LiquidSettings.ApplyWaterlogging,
+    }
+    let starts: Vec<StructureStart264> = [st]
+
+    let g_far = build_beardifier_grid_for_chunk(5, 5, -64, 384, starts.view_of())
+    assert !g_far.active
+    assert g_far.offsets.len() == 0u64
+
+    let g_hit = build_beardifier_grid_for_chunk(0, 0, -64, 384, starts.view_of())
+    assert g_hit.active
+    let found_nonzero = false
+    for lx in 0i32..16i32 {
+        for lz in 0i32..16i32 {
+            for by in 52i32..76i32 {
+                if g_hit.at(lx, by, lz) != 0.0f32 {
+                    found_nonzero = true
+                    break
+                }
+            }
+            if found_nonzero { break }
+        }
+        if found_nonzero { break }
+    }
+    assert found_nonzero
+    assert g_hit.at(0, 250, 0) == 0.0f32
+}
+
+test "live_terrain_cache_bounds_proto_and_shell_memory" {
+    let cache = LiveTerrainCache.new(16u64, 64u64)
+    for cz in 0i32..10i32 {
+        for cx in 0i32..10i32 {
+            let ch = make_neighbor_placeholder(cx, cz, -64, 24u64, BIOME_PLAINS)
+            lr_store_base_chunk(mut cache, cx, cz, move ch, BIOME_PLAINS)
+            let _ = cache.deco_done.insert(lr_pack(cx, cz))
+            lr_evict_protos(mut cache, cx, cz, 2)
+            assert cache.chunk_count() <= 25u64
+        }
+    }
+    // Center of final eviction window must remain resident and decorated.
+    assert cache.chunks.contains(lr_pack(9, 9))
+    assert cache.deco_done.contains(lr_pack(9, 9))
+    // Far-away origin chunk must be evicted from both proto map and deco_done set.
+    assert !cache.chunks.contains(lr_pack(0, 0))
+    assert !cache.deco_done.contains(lr_pack(0, 0))
+
+    for idx in 0i32..90i32 {
+        lr_insert_starts_into_cache(mut cache, idx, 0, Vec.new())
+        lr_evict_shells(mut cache, idx, 0, 2)
+    }
+    assert cache.shell_count() <= 64u64
+}
+
+test "live_terrain_cache_rect_bounds_pin_needed_entries_and_evict_outside" {
+    let rect = PregenRect.new(0, 1, 0, 1)
+    let deco_bounds = rect.grow(1)
+    let base_bounds = rect.grow(2)
+    let shell_bounds = rect.grow(10)
+    let biome_bounds = rect.grow(3)
+    let cache = LiveTerrainCache.new_for_rect(16u64, 64u64, rect)
+    assert cache.requested_rect() == .Some(rect)
+
+    // Predecessor closure for (1, 1) must stay within `deco_bounds`, include
+    // strictly lower-phase conflicting passes outside `[0..=2, 0..=2]`, and be
+    // sorted strictly by `vanilla_deco_phase_precedes`.
+    let passes = lr_collect_deco_passes(cache, 1, 1)
+    let saw_outside_local = false
+    for i in 0..passes.len() {
+        let (px, pz) = passes[i]
+        assert deco_bounds.contains(px, pz)
+        if px < 0 || pz < 0 {
+            saw_outside_local = true
+        }
+        if i > 0u64 {
+            assert vanilla_deco_phase_precedes(passes[i - 1u64].0, passes[i - 1u64].1, px, pz)
+        }
+    }
+    assert saw_outside_local
+    // Verify a completed predecessor is never re-scheduled.
+    let done_key = lr_pack(0, -1)
+    let _ = cache.deco_done.insert(done_key)
+    let passes_after = lr_collect_deco_passes(cache, 1, 1)
+    for i in 0..passes_after.len() {
+        assert !(passes_after[i].0 == 0 && passes_after[i].1 == -1)
+    }
+
+    // Eviction must preserve every chunk and `deco_done` flag inside `base_bounds`
+    // while still evicting far-away entries outside `base_bounds`.
+    loop (cz: i32 = -5) {
+        if cz > 5 { break }
+        loop (cx: i32 = -5) {
+            if cx > 5 { break }
+            let ch = make_neighbor_placeholder(cx, cz, -64, 24u64, BIOME_PLAINS)
+            lr_store_base_chunk(mut cache, cx, cz, move ch, BIOME_PLAINS)
+            let _ = cache.deco_done.insert(lr_pack(cx, cz))
+            continue(cx + 1)
+        }
+        continue(cz + 1)
+    }
+    lr_evict_protos(mut cache, 0, 0, 2)
+    loop (cz: i32 = base_bounds.z0) {
+        if cz > base_bounds.z1 { break }
+        loop (cx: i32 = base_bounds.x0) {
+            if cx > base_bounds.x1 { break }
+            let k = lr_pack(cx, cz)
+            assert cache.chunks.contains(k)
+            assert cache.deco_done.contains(k)
+            continue(cx + 1)
+        }
+        continue(cz + 1)
+    }
+    assert !cache.chunks.contains(lr_pack(-5, -5))
+    assert !cache.chunks.contains(lr_pack(5, 5))
+    assert !cache.deco_done.contains(lr_pack(5, 5))
+
+    // Structure shells inside `shell_bounds` stay pinned; distant shells evict.
+    lr_insert_starts_into_cache(mut cache, 30, 0, Vec.new())
+    lr_insert_starts_into_cache(mut cache, shell_bounds.x0, shell_bounds.z0, Vec.new())
+    lr_insert_starts_into_cache(mut cache, shell_bounds.x1, shell_bounds.z1, Vec.new())
+    for idx in 0i32..70i32 {
+        lr_insert_starts_into_cache(mut cache, 40 + idx, 0, Vec.new())
+    }
+    lr_evict_shells(mut cache, 0, 0, 2)
+    assert cache.proc_starts_done.contains(lr_pack(shell_bounds.x0, shell_bounds.z0))
+    assert cache.proc_starts_done.contains(lr_pack(shell_bounds.x1, shell_bounds.z1))
+    assert !cache.proc_starts_done.contains(lr_pack(30, 0))
+
+    // Biome snapshots inside `biome_bounds` stay pinned; distant snaps evict.
+    loop (bz: i32 = -8) {
+        if bz > 8 { break }
+        loop (bx: i32 = -8) {
+            if bx > 8 { break }
+            lr_store_biome_snap_key(mut cache, lr_pack(bx, bz), ChunkBiomeSnapshot.empty(bx, bz, -64))
+            continue(bx + 1)
+        }
+        continue(bz + 1)
+    }
+    lr_evict_biome_snaps(mut cache, 0, 0, 2)
+    assert cache.biome_snaps.contains(lr_pack(biome_bounds.x0, biome_bounds.z0))
+    assert cache.biome_snaps.contains(lr_pack(biome_bounds.x1, biome_bounds.z1))
+    assert !cache.biome_snaps.contains(lr_pack(-8, -8))
+    assert !cache.biome_snaps.contains(lr_pack(8, 8))
+
+    // Clearing the rect pin restores ordinary bounded eviction.
+    cache.clear_requested_rect()
+    assert cache.requested_rect().is_none()
+    lr_evict_protos(mut cache, 20, 20, 2)
+    assert cache.chunk_count() <= cache.proto_capacity
+}
+
+@tag("vanilla")
+test "live_cache_matches_pregen_rect_and_spawn_y_regardless_of_order" {
+    let resolver = lrt_test_resolver()
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        try {
+            let seed = 20260930i64
+            let cfg = WorldgenConfig.vanilla()
+            let data = VanillaPipelineData.load(lrt_vanilla_root(), seed, DimensionKind.Overworld, cfg, move resolver)?
+            let blocks = data.blocks.duplicate()
+            let vgen = VanillaWorldGenerator.new(seed, DimensionKind.Overworld, cfg, data)
+            let rect = PregenRect.new(-1, 1, -1, 1)
+            let pcfg = PipelineConfig.new(seed, DimensionKind.Overworld, cfg, blocks, 1u64)
+            let batch = pregen_rect_vanilla_core(pcfg, vgen.data, rect)
+            assert batch.generated_count == 9u64
+            // Center chunk (0, 0) is index 4 in [-1..1, -1..1].
+            let ref_chunk = batch.chunks[4]
+            let ref_fp = fingerprint_chunk(ref_chunk.chunk)
+
+            // Forward order via LiveTerrainCache pinned to the same requested rect.
+            let cache_fwd = LiveTerrainCache.default_for_rect(rect)
+            let sc_fwd = VanillaChunkScratch.new(vgen.data)
+            let got_fwd = live_generate_chunk_vanilla_cached(vgen.data, seed, DimensionKind.Overworld, cfg, mut sc_fwd, mut cache_fwd, 0, 0)
+            assert got_fwd.fingerprint == ref_fp
+            assert got_fwd.surface_y[0] == ref_chunk.surface_y[0]
+            assert got_fwd.primary_biome == ref_chunk.primary_biome
+
+            // Reverse order via separate LiveTerrainCache pinned to the same requested rect.
+            let cache_rev = LiveTerrainCache.default_for_rect(rect)
+            let sc_rev = VanillaChunkScratch.new(vgen.data)
+            let _ = live_generate_chunk_vanilla_cached(vgen.data, seed, DimensionKind.Overworld, cfg, mut sc_rev, mut cache_rev, 1, 1)
+            let _ = live_generate_chunk_vanilla_cached(vgen.data, seed, DimensionKind.Overworld, cfg, mut sc_rev, mut cache_rev, -1, -1)
+            let got_rev = live_generate_chunk_vanilla_cached(vgen.data, seed, DimensionKind.Overworld, cfg, mut sc_rev, mut cache_rev, 0, 0)
+            assert got_rev.fingerprint == ref_fp
+            assert got_rev.surface_y[0] == ref_chunk.surface_y[0]
+            assert got_rev.primary_biome == ref_chunk.primary_biome
+
+            // Spawn Y from standalone helper matches pregen origin (0, 0) when dry.
+            let sp = find_safe_spawn_vanilla(vgen, 0, 0)
+            if ref_chunk.surface_y[0].to_i32() >= vgen.data.rs.sea_level {
+                assert sp.x == 0 && sp.z == 0
+                assert sp.y == ref_chunk.surface_y[0].to_i32() + 1
+            }
+        } catch {
+            _ => { assert false },
+        }
+    }
+}
+
+@tag("vanilla")
+test "live_singleton_matches_singleton_pregen" {
+    let resolver = lrt_test_resolver()
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        try {
+            let seed = 20260930i64
+            let cfg = WorldgenConfig.vanilla()
+            let data = VanillaPipelineData.load(lrt_vanilla_root(), seed, DimensionKind.Overworld, cfg, move resolver)?
+            let blocks = data.blocks.duplicate()
+            let vgen = VanillaWorldGenerator.new(seed, DimensionKind.Overworld, cfg, data)
+            let rect = PregenRect.new(0, 0, 0, 0)
+            let pcfg = PipelineConfig.new(seed, DimensionKind.Overworld, cfg, blocks, 1u64)
+            let batch = pregen_rect_vanilla_core(pcfg, vgen.data, rect)
+            assert batch.generated_count == 1u64
+            let ref_chunk = batch.chunks[0]
+            let ref_fp = fingerprint_chunk(ref_chunk.chunk)
+
+            let cache = LiveTerrainCache.default()
+            assert cache.requested_rect().is_none()
+            let sc = VanillaChunkScratch.new(vgen.data)
+            let got = live_generate_chunk_vanilla_cached(vgen.data, seed, DimensionKind.Overworld, cfg, mut sc, mut cache, 0, 0)
+            assert got.fingerprint == ref_fp
+            assert got.surface_y[0] == ref_chunk.surface_y[0]
+            assert got.primary_biome == ref_chunk.primary_biome
+        } catch {
+            _ => { assert false },
+        }
+    }
+}
+
+@tag("vanilla")
+test "biome_cache_matches_uncached_quarts_on_boundary_chunks" {
+    let resolver = lrt_test_resolver()
+    provide { std.sys.SystemFs } {
+        try {
+            let seed = 20260930i64
+            let data = VanillaPipelineData.load(lrt_vanilla_root(), seed, DimensionKind.Overworld, WorldgenConfig.vanilla(), move resolver)?
+            let coords: [(i32, i32); 3] = [(-6, -8), (2, -8), (8, -5)]
+            let cache = xb_worldgen_noise.DfEvalCache264.new(512)
+            for ci in 0u64..3u64 {
+                let (cx, cz) = coords[ci]
+                let ch = xb_world_core.ChunkColumn.empty(
+                    xb_math.ChunkPos.new(cx, cz),
+                    data.rs.min_y,
+                    (data.rs.height / 16).to_u64(),
+                    BIOME_PLAINS,
+                )
+                let cached_bsrc = data.biome_source.clone()
+                let _ = pg_populate_vanilla_biomes_cached(mut cached_bsrc, data.rs, mut ch, mut cache)
+                let ref_bsrc = data.biome_source.clone()
+                pg_reset_biome_cursor(mut ref_bsrc)
+                let min_qx = cx << 2
+                let min_qz = cz << 2
+                let min_qy = data.rs.min_y >> 2
+                for si in 0u64..ch.sections.len() {
+                    let base_qy = min_qy + (si.to_i32() << 2)
+                    for qx in 0u64..4u64 {
+                        for qy in 0u64..4u64 {
+                            for qz in 0u64..4u64 {
+                                let target = data.rs.sample_climate_quarts(min_qx + qx.to_i32(), base_qy + qy.to_i32(), min_qz + qz.to_i32())
+                                let want = biome_id_from_name(ref_bsrc.get_noise_biome_name_target(target))
+                                assert ch.sections[si].get_biome(qx, qy, qz) == want
+                            }
+                        }
+                    }
+                }
+            }
+        } catch {
+            _ => { assert false },
+        }
+    }
+}
+
+test "fallback_snowy_podzol_and_mycelium_do_not_collide_with_leaves" {
+    let r = lrt_test_resolver()
+    assert r.snowy_podzol == r.podzol
+    assert r.snowy_mycelium == r.mycelium
+    assert r.snowy_podzol != r.jungle_leaves
+    assert r.snowy_mycelium != r.acacia_leaves
+}
+
+priv fn lrt_prop_map(key: str, val: str) -> Map<str, str> {
+    let props: Map<str, str> = Map.new()
+    props.insert(key.clone(), val.clone())
+    props
+}
+
+test "deferred_post_processing_marks_survive_region_and_cache_clone_lifecycle" {
+    let pos = xb_math.ChunkPos.new(-1, 2)
+    let ch = xb_world_core.ChunkColumn.empty(pos, -64, 2u64, BIOME_PLAINS)
+    assert !ch.has_post_processing()
+    assert ch.post_processing.is_empty()
+
+    let p0 = xb_math.BlockPos.new(-16, -49, 32)
+    let p1 = xb_math.BlockPos.new(-15, -48, 35)
+    let p2 = xb_math.BlockPos.new(-1, -33, 47)
+    // Out-of-chunk X/Z and out-of-bounds Y must be ignored.
+    ch.mark_post_processing(xb_math.BlockPos.new(0, -49, 32))
+    ch.mark_post_processing(xb_math.BlockPos.new(-16, -49, 48))
+    ch.mark_post_processing_local(0u64, -65, 0u64)
+    ch.mark_post_processing_local(0u64, -32, 0u64)
+    assert !ch.has_post_processing()
+
+    // Record marks preserving duplicates and exact insertion order across sections.
+    ch.mark_post_processing(p0)
+    ch.mark_post_processing(p1)
+    ch.mark_post_processing(p0)
+    ch.mark_post_processing(p2)
+    assert ch.has_post_processing()
+    assert ch.post_processing.len() == 2u64
+    assert ch.post_processing[0].len() == 2u64
+    assert ch.post_processing[1].len() == 2u64
+    assert xb_world_core.unpack_post_processing_pos(pos, -64, 0u64, ch.post_processing[0][0]) == p0
+    assert xb_world_core.unpack_post_processing_pos(pos, -64, 0u64, ch.post_processing[0][1]) == p0
+    assert xb_world_core.unpack_post_processing_pos(pos, -64, 1u64, ch.post_processing[1][0]) == p1
+    assert xb_world_core.unpack_post_processing_pos(pos, -64, 1u64, ch.post_processing[1][1]) == p2
+
+    // Clone isolation: clearing a clone must not drop marks from the source column.
+    let copy = ch.clone()
+    assert copy.post_processing.len() == 2u64
+    copy.post_processing.clear()
+    assert !copy.has_post_processing()
+    assert ch.has_post_processing()
+    assert ch.post_processing[0].len() == 2u64
+    assert ch.post_processing[1].len() == 2u64
+
+    // Region3x3 round-trip moves ChunkColumn intact with marks unchanged.
+    let chunks: Vec<xb_world_core.ChunkColumn> = Vec.with_capacity(9)
+    for i in 0i32..4i32 {
+        chunks.push(make_neighbor_placeholder(pos.x + i % 3 - 1, pos.z + i / 3 - 1, -64, 2u64, BIOME_PLAINS))
+    }
+    chunks.push(move ch)
+    for i in 5i32..9i32 {
+        chunks.push(make_neighbor_placeholder(pos.x + i % 3 - 1, pos.z + i / 3 - 1, -64, 2u64, BIOME_PLAINS))
+    }
+    let r = Region3x3.from_chunks(pos.x, pos.z, move chunks, DimensionKind.Overworld, lrt_test_resolver())
+    let back = Region3x3.into_chunks(move r)
+    assert back[4].has_post_processing()
+    assert back[4].post_processing[0].len() == 2u64
+    assert back[4].post_processing[1].len() == 2u64
+    assert xb_world_core.unpack_post_processing_pos(pos, -64, 0u64, back[4].post_processing[0][1]) == p0
+    assert xb_world_core.unpack_post_processing_pos(pos, -64, 1u64, back[4].post_processing[1][0]) == p1
+    assert xb_world_core.unpack_post_processing_pos(pos, -64, 1u64, back[4].post_processing[1][1]) == p2
+
+    // LiveTerrainCache preserves marks and refuses to overwrite a resident chunk.
+    let cache = LiveTerrainCache.default()
+    let center = back[4].clone()
+    lr_store_base_chunk_with_wg(mut cache, pos.x, pos.z, move center, BIOME_PLAINS, [-64; 256], [-64; 256])
+    let replacement = make_neighbor_placeholder(pos.x, pos.z, -64, 2u64, BIOME_PLAINS)
+    lr_store_base_chunk_with_wg(mut cache, pos.x, pos.z, move replacement, BIOME_PLAINS, [-64; 256], [-64; 256])
+    let key = lr_pack(pos.x, pos.z)
+    let .Some(stored) = cache.chunks.get_view(key) else {
+        assert false
+        return
+    }
+    assert stored.has_post_processing()
+    assert stored.post_processing[0].len() == 2u64
+    assert stored.post_processing[1].len() == 2u64
+    assert xb_world_core.unpack_post_processing_pos(pos, -64, 1u64, stored.post_processing[1][1]) == p2
+}
+
+priv fn lrt_make_test_start(id: str, ox: i32, oz: i32, bb: BoundingBox) -> StructureStart264 {
+    let piece = StructurePiece.new_procedural(
+        StructurePieceKind.StrongholdRoom,
+        bb,
+        Rotation.None,
+        0,
+    )
+    let pieces: Vec<StructurePiece> = [piece]
+    StructureStart264 {
+        structure_id: id.clone(),
+        set_id: "minecraft:test",
+        structure_type: StructureType.Stronghold,
+        origin_cx: ox,
+        origin_cz: oz,
+        bbox: bb,
+        pieces,
+        terrain_adaptation: TerrainAdaptation.None,
+        liquid_settings: LiquidSettings.ApplyWaterlogging,
+    }
+}
+
+test "live_collect_starts_from_cache_orders_canonically_after_eviction" {
+    let bb = BoundingBox.new(0, 64, 0, 4, 68, 4)
+    let cache = LiveTerrainCache.new(16u64, 64u64)
+    let limit = cache.shell_capacity
+    lr_insert_starts_into_cache(mut cache, -20, -20, [lrt_make_test_start("minecraft:mineshaft", -20, -20, bb)])
+    // Fill the real shell budget; five in-range origins below then force
+    // exactly one swap removal, without relying on a sub-minimum capacity.
+    for i in 0u64..(limit - 5u64) {
+        lr_insert_starts_into_cache(mut cache, i.to_i32(), -21, Vec.new())
+    }
+    lr_insert_starts_into_cache(
+        mut cache,
+        0,
+        0,
+        [
+            lrt_make_test_start("minecraft:stronghold", 0, 0, bb),
+            lrt_make_test_start("minecraft:mineshaft", 0, 0, bb),
+        ],
+    )
+    lr_insert_starts_into_cache(mut cache, 3, -2, [lrt_make_test_start("minecraft:mineshaft", 3, -2, bb)])
+    lr_insert_starts_into_cache(mut cache, -1, 1, [lrt_make_test_start("minecraft:mineshaft", -1, 1, bb)])
+    lr_insert_starts_into_cache(mut cache, 1, 0, [lrt_make_test_start("minecraft:mineshaft", 1, 0, bb)])
+    lr_insert_starts_into_cache(mut cache, 2, 1, [lrt_make_test_start("minecraft:mineshaft", 2, 1, bb)])
+    // Evicting index 0 swaps `(2, 1)` to the front of `shell_order`.
+    lr_evict_shells(mut cache, 0, 0, 4)
+    assert cache.shell_count() == limit
+    assert !cache.proc_starts_done.contains(lr_pack(-20, -20))
+    let got = lr_collect_starts_from_cache(cache, -2, -2, 3, 2)
+    assert got.len() == 6u64
+    assert got[0].origin_cx == 3 && got[0].origin_cz == -2
+    assert got[1].origin_cx == 0 && got[1].origin_cz == 0 && got[1].structure_id == "minecraft:stronghold"
+    assert got[2].origin_cx == 0 && got[2].origin_cz == 0 && got[2].structure_id == "minecraft:mineshaft"
+    assert got[3].origin_cx == 1 && got[3].origin_cz == 0
+    assert got[4].origin_cx == -1 && got[4].origin_cz == 1
+    assert got[5].origin_cx == 2 && got[5].origin_cz == 1
+
+    let a: Vec<StructureStart264> = [
+        lrt_make_test_start("minecraft:mineshaft", 3, -2, bb),
+        lrt_make_test_start("minecraft:mineshaft", -1, 1, bb),
+    ]
+    let b: Vec<StructureStart264> = [
+        lrt_make_test_start("minecraft:mineshaft", 0, 0, bb),
+        lrt_make_test_start("minecraft:mineshaft", 2, 1, bb),
+    ]
+    let merged = lr_merge_sorted_starts(a.view_of(), b.view_of())
+    assert merged.len() == 4u64
+    assert merged[0].origin_cx == 3 && merged[0].origin_cz == -2
+    assert merged[1].origin_cx == 0 && merged[1].origin_cz == 0
+    assert merged[2].origin_cx == -1 && merged[2].origin_cz == 1
+    assert merged[3].origin_cx == 2 && merged[3].origin_cz == 1
+}
+
+test "ws_wg_refresh_detects_surface_extension_biomes_past_first_four_quarts" {
+    let ch = xb_world_core.ChunkColumn.empty(xb_math.ChunkPos.new(0, 0), 0, 1u64, BIOME_PLAINS)
+    assert !pg_chunk_needs_ws_wg_refresh(ch)
+
+    let desert = biome_id_from_name("minecraft:desert")
+    let _ = ch.sections[0].set_biome(2u64, 2u64, 3u64, desert)
+    assert !pg_chunk_needs_ws_wg_refresh(ch)
+
+    let _ = ch.sections[0].set_biome(2u64, 2u64, 3u64, BIOME_ERODED_BADLANDS)
+    assert pg_chunk_needs_ws_wg_refresh(ch)
+
+    let ch_fo = xb_world_core.ChunkColumn.empty(xb_math.ChunkPos.new(1, 0), 0, 1u64, BIOME_PLAINS)
+    let _ = ch_fo.sections[0].set_biome(1u64, 3u64, 2u64, BIOME_FROZEN_OCEAN)
+    assert pg_chunk_needs_ws_wg_refresh(ch_fo)
+
+    let ch_dfo = xb_world_core.ChunkColumn.empty(xb_math.ChunkPos.new(2, 0), 0, 1u64, BIOME_PLAINS)
+    let _ = ch_dfo.sections[0].set_biome(3u64, 1u64, 1u64, BIOME_DEEP_FROZEN_OCEAN)
+    assert pg_chunk_needs_ws_wg_refresh(ch_dfo)
+}
+
+test "stage8_procedural_placement_enforces_radius8_origin_window" {
+    let resolver = lrt_test_resolver()
+    let blocks = WorldgenBlocks.default_fallback()
+    let bb = BoundingBox.new(2, 64, 2, 6, 68, 6)
+    let ch = xb_world_core.ChunkColumn.empty(xb_math.ChunkPos.new(0, 0), 0, 6u64, BIOME_PLAINS)
+    let far_starts: Vec<StructureStart264> = [lrt_make_test_start("minecraft:stronghold", 9, 0, bb)]
+    let (placed_far, _) = pg_place_procedural_in_radius8(resolver, mut ch, far_starts.view_of(), blocks, .None, 0i64)
+    assert placed_far.is_empty()
+    assert ch.sections[4].non_empty_block_count == 0u16
+
+    let edge_starts: Vec<StructureStart264> = [lrt_make_test_start("minecraft:stronghold", 8, 0, bb)]
+    let (placed_edge, _) = pg_place_procedural_in_radius8(resolver, mut ch, edge_starts.view_of(), blocks, .None, 0i64)
+    assert !placed_edge.is_empty()
+}
+
+@tag("vanilla")
+test "live_finalize_and_structure_placement_defer_bubble_columns_and_preserve_marks" {
+    let loaded = provide { std.sys.SystemFs } { try xb_data.BlockRegistry.load(lrt_vanilla_root()) }
+    let .Ok(reg) = loaded else { assert false; return }
+    let resolver = BlockStateResolver.from_registry(reg)
+    let data_res = provide { std.sys.SystemFs } {
+        try VanillaPipelineData.load(
+            lrt_vanilla_root(),
+            0i64,
+            DimensionKind.Overworld,
+            WorldgenConfig.vanilla(),
+            move resolver,
+        )
+    }
+    let .Ok(data) = data_res else {
+        assert false
+        return
+    }
+    let water_src = data.blocks.water
+    let bubble_down: u32 = 0u32
+    let bubble_up: u32 = 0u32
+    let have_states = false
+    if data.resolver.registry is .Some(reg) {
+        water_src = reg.state_from_name_and_props("minecraft:water", lrt_prop_map("level", "0")) ?? data.blocks.water
+        if reg.state_from_name_and_props("minecraft:bubble_column", lrt_prop_map("drag", "true")) is .Some(bd) {
+            if reg.state_from_name_and_props("minecraft:bubble_column", lrt_prop_map("drag", "false")) is .Some(bu) {
+                bubble_down = bd
+                bubble_up = bu
+                have_states = true
+            }
+        }
+    }
+    assert have_states
+    assert bubble_down != bubble_up
+    assert water_src != bubble_down
+    assert water_src != bubble_up
+
+    let cp = xb_math.ChunkPos.new(0, 0)
+    let ch = xb_world_core.ChunkColumn.empty(cp, 0, 2u64, BIOME_PLAINS)
+    let _ = ch.set_block(0u64, 0, 0u64, data.resolver.magma_block)
+    let _ = ch.set_block(0u64, 1, 0u64, water_src)
+    let _ = ch.set_block(1u64, 0, 0u64, data.resolver.blocks.soul_sand)
+    let _ = ch.set_block(1u64, 1, 0u64, water_src)
+    let m0 = xb_math.BlockPos.new(0, 1, 0)
+    let m1 = xb_math.BlockPos.new(1, 1, 0)
+    ch.mark_post_processing(m0)
+    ch.mark_post_processing(m1)
+    ch.mark_post_processing(m0)
+    let nz0_before = ch.sections[0].non_empty_block_count
+    let fl0_before = ch.sections[0].fluid_count
+
+    // Cached finalization (both dirty heightmap pass and cached repeat hit)
+    // must leave water unresolved and return independent deep copies of marks.
+    let cache = LiveTerrainCache.default()
+    let key = lr_pack(0, 0)
+    lr_store_base_chunk_with_wg(mut cache, 0, 0, move ch, BIOME_PLAINS, [0; 256], [0; 256])
+    let _ = cache.struct_placed_done.insert(key)
+
+    let first = lr_finalize_chunk_from_cache(mut cache, data, DimensionKind.Overworld, 0i64, data.resolver, 0, 0)
+    assert first.chunk.get_block(0u64, 1, 0u64) == water_src
+    assert first.chunk.get_block(1u64, 1, 0u64) == water_src
+    assert first.chunk.sections[0].non_empty_block_count == nz0_before
+    assert first.chunk.sections[0].fluid_count == fl0_before
+    assert first.chunk.has_post_processing()
+    assert first.chunk.post_processing[0].len() == 3u64
+    assert xb_world_core.unpack_post_processing_pos(cp, 0, 0u64, first.chunk.post_processing[0][0]) == m0
+    assert xb_world_core.unpack_post_processing_pos(cp, 0, 0u64, first.chunk.post_processing[0][1]) == m1
+    assert xb_world_core.unpack_post_processing_pos(cp, 0, 0u64, first.chunk.post_processing[0][2]) == m0
+
+    // Mutating the returned copy must not alter the resident cached chunk.
+    first.chunk.post_processing.clear()
+    assert !first.chunk.has_post_processing()
+    let second = lr_finalize_chunk_from_cache(mut cache, data, DimensionKind.Overworld, 0i64, data.resolver, 0, 0)
+    assert second.chunk.get_block(0u64, 1, 0u64) == water_src
+    assert second.chunk.get_block(1u64, 1, 0u64) == water_src
+    assert second.chunk.has_post_processing()
+    assert second.chunk.post_processing[0].len() == 3u64
+    assert xb_world_core.unpack_post_processing_pos(cp, 0, 0u64, second.chunk.post_processing[0][0]) == m0
+    assert xb_world_core.unpack_post_processing_pos(cp, 0, 0u64, second.chunk.post_processing[0][1]) == m1
+    assert xb_world_core.unpack_post_processing_pos(cp, 0, 0u64, second.chunk.post_processing[0][2]) == m0
+
+    // Both cave-air and non-cave-air branches of `live_place_full_chunk_structures`
+    // must leave source water untouched and preserve existing marks.
+    let cave_bb = BoundingBox.new(6, 10, 6, 10, 14, 10)
+    let cave_starts: Vec<StructureStart264> = [lrt_make_test_start("minecraft:stronghold", 0, 0, cave_bb)]
+    let fort_bb = BoundingBox.new(6, 10, 6, 10, 16, 10)
+    let fort_piece = StructurePiece.new_procedural(
+        StructurePieceKind.FortressCorridor,
+        fort_bb,
+        Rotation.None,
+        0,
+    )
+    let fort_start = StructureStart264 {
+        structure_id: "minecraft:fortress",
+        set_id: "minecraft:test",
+        structure_type: StructureType.Fortress,
+        origin_cx: 0,
+        origin_cz: 0,
+        bbox: fort_bb,
+        pieces: [fort_piece],
+        terrain_adaptation: TerrainAdaptation.None,
+        liquid_settings: LiquidSettings.ApplyWaterlogging,
+    }
+    let fort_starts: Vec<StructureStart264> = [fort_start]
+    let (placed_cave, placed_fort) = provide { std.sys.SystemFs } {
+        let (pc, _) = live_place_full_chunk_structures(
+            mut data.structure_pack,
+            data.resolver.clone(),
+            mut second.chunk,
+            cave_starts.view_of(),
+            0i64,
+            data.blocks,
+            false,
+        )
+        let (pf, _) = live_place_full_chunk_structures(
+            mut data.structure_pack,
+            data.resolver.clone(),
+            mut second.chunk,
+            fort_starts.view_of(),
+            0i64,
+            data.blocks,
+            false,
+        )
+        (pc, pf)
+    }
+    assert !placed_cave.is_empty()
+    assert !placed_fort.is_empty()
+    assert second.chunk.get_block(0u64, 1, 0u64) == water_src
+    assert second.chunk.get_block(1u64, 1, 0u64) == water_src
+    assert second.chunk.post_processing[0].len() == 3u64
+}

@@ -1,0 +1,485 @@
+/// Deterministic in-memory tests for `plugin_services.blood`.
+/// Uses an attached `ServiceRelay` without starting a worker so zero network
+/// I/O or external calls ever occur; replies are injected directly.
+namespace xb_server
+
+priv struct ServiceMockState {
+    next_lib: u64,
+    next_fn: u64,
+    kv_by_plugin: Map<str, Map<str, str>>,
+    persisted_by_plugin: Map<str, Map<str, str>>,
+}
+
+priv fn ServiceMockState.new() -> ServiceMockState {
+    ServiceMockState {
+        next_lib: 300u64,
+        next_fn: 700u64,
+        kv_by_plugin: Map.new(),
+        persisted_by_plugin: Map.new(),
+    }
+}
+
+priv layer HotLoader.ServiceMock(
+    st: std.sync.Shared<std.sync.Mutex<ServiceMockState>>,
+): xb_plugins.HotLoader {
+    fn open(_path: str) -> u64 {
+        std.sync.Shared.with_mutex(st) { mut s =>
+            let h = s.next_lib
+            s.next_lib += 1u64
+            h
+        }
+    }
+    fn abi_version(_lib: u64) -> u32 { xb_api.HOT_ABI_VERSION }
+    fn resolve_on_event(_lib: u64) -> u64 {
+        std.sync.Shared.with_mutex(st) { mut s =>
+            let f = s.next_fn
+            s.next_fn += 1u64
+            f
+        }
+    }
+    fn invoke_on_event(_fn_ptr: u64, ctx_handle: u64) -> i32 {
+        let (pname, ekind, kv_copy, pers_copy) = std.hot.with_box<xb_api.HotPluginContext, (str, u32, Map<str, str>, Map<str, str>)>(ctx_handle) { ctx =>
+            let kv_snap: Map<str, str> = Map.new()
+            let kv_keys = ctx.kv.keys_view()
+            for i in 0u64..kv_keys.len() {
+                if ctx.kv.get_view(kv_keys[i]) is .Some(v) {
+                    kv_snap.insert(xb_api.own_str(kv_keys[i]), xb_api.own_str(v))
+                }
+            }
+            let pers_snap: Map<str, str> = Map.new()
+            let p_keys = ctx.persisted_data.keys_view()
+            for i in 0u64..p_keys.len() {
+                if ctx.persisted_data.get_view(p_keys[i]) is .Some(v) {
+                    pers_snap.insert(xb_api.own_str(p_keys[i]), xb_api.own_str(v))
+                }
+            }
+            (xb_api.own_str(ctx.plugin_name), ctx.event_kind, move kv_snap, move pers_snap)
+        }
+        if ekind == xb_api.HOT_EVENT_TICK {
+            std.sync.Shared.with_mutex(st) { mut s =>
+                s.kv_by_plugin.insert(pname.clone(), move kv_copy)
+                s.persisted_by_plugin.insert(move pname, move pers_copy)
+            }
+        }
+        xb_api.HOT_RET_ALLOW
+    }
+    fn invoke_unguarded(_fn_ptr: u64, _ctx_handle: u64) -> i32 { xb_api.HOT_RET_ALLOW }
+    fn close(_lib: u64) -> i32 { 0i32 }
+    fn last_error() -> str { "service mock error" }
+}
+
+priv fn svc_test_capture_kv(
+    mut srv: ServerState,
+    st: std.sync.Shared<std.sync.Mutex<ServiceMockState>>,
+    owner: str,
+    key: str,
+) -> (Option<str>, bool) needs { xb_plugins.HotLoader } {
+    let acts: Vec<xb_api.PluginAction> = []
+    srv.hot_plugins.dispatch_tick(srv.tick, 0u64, mut acts)
+    std.sync.Shared.with_mutex(st) { mut s =>
+        let val: Option<str> = match s.kv_by_plugin.get_view(owner) {
+            .Some(m) => m.lookup(key),
+            .None => .None,
+        }
+        let pers_empty = match s.persisted_by_plugin.get_view(owner) {
+            .Some(m) => m.is_empty(),
+            .None => true,
+        }
+        (val, pers_empty)
+    }
+}
+
+priv fn svc_test_big_body(byte_len: u64) -> str {
+    let chunk = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    let b = std.bytes.Bytes.with_capacity(byte_len)
+    let rem = byte_len
+    while rem >= 64u64 {
+        b.push_str(chunk)
+        rem -= 64u64
+    }
+    for _ in 0u64..rem {
+        b.push_byte(97u8)
+    }
+    b.into_str_lossy()
+}
+
+test "plugin services gate capability publishing and reject invalid, unconfigured, and unauthorized calls" {
+    let st = std.sync.Shared.new_mutex(ServiceMockState.new())
+    let st_lay = st.share()
+    provide { HotLoader.ServiceMock(st_lay) } {
+        let cfg = ServerConfig.default()
+        cfg.service_relay = 0u64
+        cfg.service_grants = [
+            xb_http_tls.ServiceGrant { owner: "alpha", service: "api", base_path: "/v1" },
+            xb_http_tls.ServiceGrant { owner: "beta", service: "metrics", base_path: "" },
+        ]
+        let srv = ServerState.minimal(move cfg)
+        assert srv.hot_plugins.load_plugin("alpha", "/mock/alpha.so", 1u64, 0u64).is_ok()
+        assert srv.hot_plugins.load_plugin("beta", "/mock/beta.so", 1u64, 0u64).is_ok()
+
+        // Without a live relay, publish_services emits no capability flags and requests fail -10.
+        publish_services(mut srv, "alpha")
+        let (en0, p0_empty) = svc_test_capture_kv(mut srv, st, "alpha", "host.service.api.enabled")
+        let (bp0, _) = svc_test_capture_kv(mut srv, st, "alpha", "host.service.api.base_path")
+        assert en0.is_none()
+        assert bp0.is_none()
+        assert p0_empty
+
+        apply_service_request(mut srv, "alpha", 1u64, "api", "GET", "/status", "", 1000u32)
+        assert srv.http_egress.services.inflight.is_empty()
+        let (r1, p1_empty) = svc_test_capture_kv(mut srv, st, "alpha", "host.service.1.result")
+        let (b1, _) = svc_test_capture_kv(mut srv, st, "alpha", "host.service.1.body")
+        assert r1 == .Some("-10")
+        assert b1 == .Some("")
+        assert p1_empty
+
+        // Attach a real relay (no worker thread, zero network traffic).
+        let relay = xb_http_tls.ServiceRelay.new()
+        let rkey = relay.attach()
+        assert rkey != 0u64
+        srv.config.service_relay = rkey
+
+        publish_services(mut srv, "alpha")
+        publish_services(mut srv, "beta")
+        let (a_en, _) = svc_test_capture_kv(mut srv, st, "alpha", "host.service.api.enabled")
+        let (a_bp, _) = svc_test_capture_kv(mut srv, st, "alpha", "host.service.api.base_path")
+        let (a_other, _) = svc_test_capture_kv(mut srv, st, "alpha", "host.service.metrics.enabled")
+        let (b_en, _) = svc_test_capture_kv(mut srv, st, "beta", "host.service.metrics.enabled")
+        let (b_bp, _) = svc_test_capture_kv(mut srv, st, "beta", "host.service.metrics.base_path")
+        let (b_api, _) = svc_test_capture_kv(mut srv, st, "beta", "host.service.api.enabled")
+        assert a_en == .Some("true")
+        assert a_bp == .Some("/v1")
+        assert a_other.is_none()
+        assert b_en == .Some("true")
+        assert b_bp == .Some("")
+        assert b_api.is_none()
+
+        // Cross-owner service, unconfigured service, invalid method/path, zero request, and unknown owner.
+        apply_service_request(mut srv, "alpha", 2u64, "metrics", "GET", "/m", "", 1000u32)
+        apply_service_request(mut srv, "alpha", 3u64, "other", "GET", "/x", "", 1000u32)
+        apply_service_request(mut srv, "alpha", 4u64, "api", "BADMETHOD", "/x", "", 1000u32)
+        apply_service_request(mut srv, "alpha", 5u64, "api", "GET", "http://evil.example/x", "", 1000u32)
+        apply_service_request(mut srv, "alpha", 0u64, "api", "GET", "/x", "", 1000u32)
+        apply_service_request(mut srv, "ghost", 6u64, "api", "GET", "/x", "", 1000u32)
+        apply_service_request(mut srv, "", 7u64, "api", "GET", "/x", "", 1000u32)
+        apply_service_request(mut srv, "../bad", 8u64, "api", "GET", "/x", "", 1000u32)
+        assert srv.http_egress.services.inflight.is_empty()
+
+        let (r2, _) = svc_test_capture_kv(mut srv, st, "alpha", "host.service.2.result")
+        let (r3, _) = svc_test_capture_kv(mut srv, st, "alpha", "host.service.3.result")
+        let (r4, _) = svc_test_capture_kv(mut srv, st, "alpha", "host.service.4.result")
+        let (r5, _) = svc_test_capture_kv(mut srv, st, "alpha", "host.service.5.result")
+        assert r2 == .Some("-1")
+        assert r3 == .Some("-1")
+        assert r4 == .Some("-1")
+        assert r5 == .Some("-1")
+
+        relay.close()
+        xb_http_tls.ServiceRelay.release(move relay, rkey)
+    }
+    std.sync.Shared.release_mutex(move st_lay)
+    std.sync.Shared.release_mutex(move st)
+}
+
+test "plugin services isolate owners, preserve HTTP errors, reject busy reuse, and avoid stale body or success" {
+    let st = std.sync.Shared.new_mutex(ServiceMockState.new())
+    let st_lay = st.share()
+    provide { HotLoader.ServiceMock(st_lay) } {
+        let cfg = ServerConfig.default()
+        cfg.service_grants = [
+            xb_http_tls.ServiceGrant { owner: "alpha", service: "api", base_path: "/v1" },
+            xb_http_tls.ServiceGrant { owner: "beta", service: "api", base_path: "/v2" },
+        ]
+        let srv = ServerState.minimal(move cfg)
+        assert srv.hot_plugins.load_plugin("alpha", "/mock/alpha.so", 1u64, 0u64).is_ok()
+        assert srv.hot_plugins.load_plugin("beta", "/mock/beta.so", 1u64, 0u64).is_ok()
+
+        let relay = xb_http_tls.ServiceRelay.new()
+        let rkey = relay.attach()
+        assert rkey != 0u64
+        srv.config.service_relay = rkey
+        publish_services(mut srv, "alpha")
+        publish_services(mut srv, "beta")
+
+        // Same request ID on distinct owners stays completely isolated.
+        apply_service_request(mut srv, "alpha", 1u64, "api", "POST", "/items", "{\"a\":1}", 2000u32)
+        apply_service_request(mut srv, "beta", 1u64, "api", "GET", "/items", "", 2000u32)
+        let .Some(ta1) = service_ticket_for(srv, "alpha", 1u64) else {
+            assert false
+            relay.close()
+            xb_http_tls.ServiceRelay.release(move relay, rkey)
+            return
+        }
+        let .Some(tb1) = service_ticket_for(srv, "beta", 1u64) else {
+            assert false
+            relay.close()
+            xb_http_tls.ServiceRelay.release(move relay, rkey)
+            return
+        }
+        assert ta1 != tb1
+
+        // Busy duplicate reuse is rejected without disturbing active ticket ta1.
+        apply_service_request(mut srv, "alpha", 1u64, "api", "GET", "/dup", "", 2000u32)
+        assert service_ticket_for(srv, "alpha", 1u64) == .Some(ta1)
+        let (busy_r, _) = svc_test_capture_kv(mut srv, st, "alpha", "host.service.1.result")
+        assert busy_r.is_none()
+
+        // Complete out of order (beta before alpha) and preserve HTTP 404 error body.
+        service_deliver_reply(mut srv, xb_http_tls.ServiceReply { ticket: tb1, code: 404i32, body: "{\"err\":\"missing\"}" })
+        service_deliver_reply(mut srv, xb_http_tls.ServiceReply { ticket: ta1, code: 200i32, body: "{\"ok\":true}" })
+        let (ar1, _) = svc_test_capture_kv(mut srv, st, "alpha", "host.service.1.result")
+        let (ab1, _) = svc_test_capture_kv(mut srv, st, "alpha", "host.service.1.body")
+        let (br1, _) = svc_test_capture_kv(mut srv, st, "beta", "host.service.1.result")
+        let (bb1, _) = svc_test_capture_kv(mut srv, st, "beta", "host.service.1.body")
+        assert ar1 == .Some("200")
+        assert ab1 == .Some("{\"ok\":true}")
+        assert br1 == .Some("404")
+        assert bb1 == .Some("{\"err\":\"missing\"}")
+
+        // Reusing alpha request 1 clears prior result and body while in flight, and negative failure drops body.
+        apply_service_request(mut srv, "alpha", 1u64, "api", "GET", "/again", "", 2000u32)
+        let (mid_r, _) = svc_test_capture_kv(mut srv, st, "alpha", "host.service.1.result")
+        let (mid_b, _) = svc_test_capture_kv(mut srv, st, "alpha", "host.service.1.body")
+        assert mid_r.is_none()
+        assert mid_b.is_none()
+        let .Some(ta1_b) = service_ticket_for(srv, "alpha", 1u64) else {
+            assert false
+            relay.close()
+            xb_http_tls.ServiceRelay.release(move relay, rkey)
+            return
+        }
+        service_deliver_reply(mut srv, xb_http_tls.ServiceReply { ticket: ta1_b, code: -7i32, body: "internal" })
+        let (neg_r, _) = svc_test_capture_kv(mut srv, st, "alpha", "host.service.1.result")
+        let (neg_b, _) = svc_test_capture_kv(mut srv, st, "alpha", "host.service.1.body")
+        assert neg_r == .Some("-7")
+        assert neg_b == .Some("")
+
+        // Prior 200 + body replaced cleanly on synchronous rejection (no orphaned body or stale success).
+        apply_service_request(mut srv, "alpha", 2u64, "api", "GET", "/ok", "", 2000u32)
+        let .Some(ta2) = service_ticket_for(srv, "alpha", 2u64) else {
+            assert false
+            relay.close()
+            xb_http_tls.ServiceRelay.release(move relay, rkey)
+            return
+        }
+        service_deliver_reply(mut srv, xb_http_tls.ServiceReply { ticket: ta2, code: 200i32, body: "{\"keep\":1}" })
+        apply_service_request(mut srv, "alpha", 2u64, "other", "GET", "/bad", "", 2000u32)
+        let (st_r, _) = svc_test_capture_kv(mut srv, st, "alpha", "host.service.2.result")
+        let (st_b, _) = svc_test_capture_kv(mut srv, st, "alpha", "host.service.2.body")
+        assert st_r == .Some("-1")
+        assert st_b == .Some("")
+
+        // Oversized reply body (> 256 KiB) normalized to negative failure and empty body.
+        apply_service_request(mut srv, "alpha", 3u64, "api", "GET", "/huge", "", 2000u32)
+        let .Some(ta3) = service_ticket_for(srv, "alpha", 3u64) else {
+            assert false
+            relay.close()
+            xb_http_tls.ServiceRelay.release(move relay, rkey)
+            return
+        }
+        let oversized = svc_test_big_body(SERVICE_MAX_BODY_BYTES + 1u64)
+        service_deliver_reply(mut srv, xb_http_tls.ServiceReply { ticket: ta3, code: 200i32, body: oversized })
+        let (ov_r, _) = svc_test_capture_kv(mut srv, st, "alpha", "host.service.3.result")
+        let (ov_b, _) = svc_test_capture_kv(mut srv, st, "alpha", "host.service.3.body")
+        assert ov_r == .Some("-1")
+        assert ov_b == .Some("")
+
+        // Closed relay fails newly submitted request with -11 and empty body; beta remains intact.
+        relay.close()
+        apply_service_request(mut srv, "alpha", 4u64, "api", "GET", "/closed", "", 2000u32)
+        let (cl_r, _) = svc_test_capture_kv(mut srv, st, "alpha", "host.service.4.result")
+        let (cl_b, _) = svc_test_capture_kv(mut srv, st, "alpha", "host.service.4.body")
+        let (br1_after, _) = svc_test_capture_kv(mut srv, st, "beta", "host.service.1.result")
+        let (bb1_after, _) = svc_test_capture_kv(mut srv, st, "beta", "host.service.1.body")
+        assert cl_r == .Some("-11")
+        assert cl_b == .Some("")
+        assert br1_after == .Some("404")
+        assert bb1_after == .Some("{\"err\":\"missing\"}")
+
+        xb_http_tls.ServiceRelay.release(move relay, rkey)
+    }
+    std.sync.Shared.release_mutex(move st_lay)
+    std.sync.Shared.release_mutex(move st)
+}
+
+test "plugin services drop stale replies across reload and unload-reload same revision, expire overdue, and bound storage" {
+    let st = std.sync.Shared.new_mutex(ServiceMockState.new())
+    let st_lay = st.share()
+    provide { HotLoader.ServiceMock(st_lay) } {
+        let cfg = ServerConfig.default()
+        cfg.service_grants = [
+            xb_http_tls.ServiceGrant { owner: "alpha", service: "api", base_path: "/v1" },
+            xb_http_tls.ServiceGrant { owner: "beta", service: "api", base_path: "/v1" },
+        ]
+        let srv = ServerState.minimal(move cfg)
+        assert srv.hot_plugins.load_plugin("alpha", "/mock/alpha.so", 1u64, 0u64).is_ok()
+        assert srv.hot_plugins.load_plugin("beta", "/mock/beta.so", 1u64, 0u64).is_ok()
+
+        let relay = xb_http_tls.ServiceRelay.new()
+        let rkey = relay.attach()
+        assert rkey != 0u64
+        srv.config.service_relay = rkey
+        publish_services(mut srv, "alpha")
+        publish_services(mut srv, "beta")
+
+        // Real reload lifecycle (rev 1 -> 2): forget drops old ticket and flags without disturbing beta.
+        apply_service_request(mut srv, "alpha", 1u64, "api", "GET", "/old1", "", 1000u32)
+        apply_service_request(mut srv, "beta", 1u64, "api", "GET", "/beta1", "", 1000u32)
+        let .Some(t_alpha_r1) = service_ticket_for(srv, "alpha", 1u64) else {
+            assert false
+            relay.close()
+            xb_http_tls.ServiceRelay.release(move relay, rkey)
+            return
+        }
+        let .Some(t_beta_1) = service_ticket_for(srv, "beta", 1u64) else {
+            assert false
+            relay.close()
+            xb_http_tls.ServiceRelay.release(move relay, rkey)
+            return
+        }
+        assert srv.hot_plugins.reload_plugin("alpha", .None, 2u64, 0u64).is_ok()
+        service_forget_owner(mut srv, "alpha")
+        let (cleared_en, _) = svc_test_capture_kv(mut srv, st, "alpha", "host.service.api.enabled")
+        assert cleared_en.is_none()
+        publish_services(mut srv, "alpha")
+        service_deliver_reply(mut srv, xb_http_tls.ServiceReply { ticket: t_alpha_r1, code: 200i32, body: "{\"stale\":1}" })
+        service_deliver_reply(mut srv, xb_http_tls.ServiceReply { ticket: t_beta_1, code: 200i32, body: "{\"beta\":1}" })
+        let (a_r1_after_reload, _) = svc_test_capture_kv(mut srv, st, "alpha", "host.service.1.result")
+        let (b_r1_after_reload, _) = svc_test_capture_kv(mut srv, st, "beta", "host.service.1.result")
+        assert a_r1_after_reload.is_none()
+        assert b_r1_after_reload == .Some("200")
+
+        // Unload -> load same revision (rev 1): stale ticket never lands on new generation.
+        apply_service_request(mut srv, "alpha", 1u64, "api", "GET", "/old2", "", 1000u32)
+        let .Some(t_alpha_old_gen) = service_ticket_for(srv, "alpha", 1u64) else {
+            assert false
+            relay.close()
+            xb_http_tls.ServiceRelay.release(move relay, rkey)
+            return
+        }
+        service_forget_owner(mut srv, "alpha")
+        assert srv.hot_plugins.unload_plugin("alpha", 3u64, 0u64).is_ok()
+        assert srv.hot_plugins.load_plugin("alpha", "/mock/alpha.so", 4u64, 0u64).is_ok()
+        publish_services(mut srv, "alpha")
+
+        service_deliver_reply(mut srv, xb_http_tls.ServiceReply { ticket: t_alpha_old_gen, code: 200i32, body: "{\"ghost\":1}" })
+        let (a_ghost, _) = svc_test_capture_kv(mut srv, st, "alpha", "host.service.1.result")
+        assert a_ghost.is_none()
+
+        apply_service_request(mut srv, "alpha", 1u64, "api", "GET", "/newgen", "", 1000u32)
+        let .Some(t_alpha_new_gen) = service_ticket_for(srv, "alpha", 1u64) else {
+            assert false
+            relay.close()
+            xb_http_tls.ServiceRelay.release(move relay, rkey)
+            return
+        }
+        assert t_alpha_new_gen != t_alpha_old_gen
+        service_deliver_reply(mut srv, xb_http_tls.ServiceReply { ticket: t_alpha_new_gen, code: 201i32, body: "{\"gen\":2}" })
+        service_deliver_reply(mut srv, xb_http_tls.ServiceReply { ticket: t_alpha_old_gen, code: 500i32, body: "{\"late\":1}" })
+        let (ng_r, _) = svc_test_capture_kv(mut srv, st, "alpha", "host.service.1.result")
+        let (ng_b, _) = svc_test_capture_kv(mut srv, st, "alpha", "host.service.1.body")
+        assert ng_r == .Some("201")
+        assert ng_b == .Some("{\"gen\":2}")
+
+        // Overdue inflight request expires with -12 and late reply cannot overwrite it.
+        apply_service_request(mut srv, "alpha", 2u64, "api", "GET", "/slow", "", 1000u32)
+        let .Some(t_slow) = service_ticket_for(srv, "alpha", 2u64) else {
+            assert false
+            relay.close()
+            xb_http_tls.ServiceRelay.release(move relay, rkey)
+            return
+        }
+        srv.tick += SERVICE_MAX_TIMEOUT_TICKS
+        pump_services(mut srv)
+        let (exp_r, _) = svc_test_capture_kv(mut srv, st, "alpha", "host.service.2.result")
+        let (exp_b, _) = svc_test_capture_kv(mut srv, st, "alpha", "host.service.2.body")
+        assert exp_r == .Some("-12")
+        assert exp_b == .Some("")
+        service_deliver_reply(mut srv, xb_http_tls.ServiceReply { ticket: t_slow, code: 200i32, body: "{\"too_late\":true}" })
+        let (exp_r2, _) = svc_test_capture_kv(mut srv, st, "alpha", "host.service.2.result")
+        let (exp_b2, _) = svc_test_capture_kv(mut srv, st, "alpha", "host.service.2.body")
+        assert exp_r2 == .Some("-12")
+        assert exp_b2 == .Some("")
+
+        // TTL expiry removes delivered ephemeral result and body keys.
+        srv.tick += SERVICE_RESULT_TTL_TICKS
+        pump_services(mut srv)
+        let (ttl_r, _) = svc_test_capture_kv(mut srv, st, "alpha", "host.service.2.result")
+        let (ttl_b, _) = svc_test_capture_kv(mut srv, st, "alpha", "host.service.2.body")
+        assert ttl_r.is_none()
+        assert ttl_b.is_none()
+
+        // Bounded delivered ring evicts oldest result and body keys.
+        for i in 10u64..(10u64 + SERVICE_MAX_DELIVERED + 5u64) {
+            apply_service_request(mut srv, "alpha", i, "other", "GET", "/x", "", 1000u32)
+        }
+        assert srv.http_egress.services.delivered.len() == SERVICE_MAX_DELIVERED
+        let (ev_r, _) = svc_test_capture_kv(mut srv, st, "alpha", "host.service.10.result")
+        let (ev_b, _) = svc_test_capture_kv(mut srv, st, "alpha", "host.service.10.body")
+        assert ev_r.is_none()
+        assert ev_b.is_none()
+
+        // Losing the relay clears published capability flags on next pump.
+        srv.config.service_relay = 0u64
+        pump_services(mut srv)
+        let (lost_en, _) = svc_test_capture_kv(mut srv, st, "alpha", "host.service.api.enabled")
+        let (lost_bp, _) = svc_test_capture_kv(mut srv, st, "alpha", "host.service.api.base_path")
+        assert lost_en.is_none()
+        assert lost_bp.is_none()
+
+        relay.close()
+        xb_http_tls.ServiceRelay.release(move relay, rkey)
+    }
+    std.sync.Shared.release_mutex(move st_lay)
+    std.sync.Shared.release_mutex(move st)
+}
+
+test "plugin services cap retained ephemeral body bytes and stay idle when unconfigured" {
+    let st = std.sync.Shared.new_mutex(ServiceMockState.new())
+    let st_lay = st.share()
+    provide { HotLoader.ServiceMock(st_lay) } {
+        let cfg = ServerConfig.default()
+        cfg.service_grants = [
+            xb_http_tls.ServiceGrant { owner: "alpha", service: "api", base_path: "/v1" },
+        ]
+        let srv = ServerState.minimal(move cfg)
+        pump_services(mut srv)
+        assert srv.http_egress.services.inflight.is_empty()
+        assert srv.http_egress.services.delivered.is_empty()
+
+        assert srv.hot_plugins.load_plugin("alpha", "/mock/alpha.so", 1u64, 0u64).is_ok()
+        let relay = xb_http_tls.ServiceRelay.new()
+        let rkey = relay.attach()
+        assert rkey != 0u64
+        srv.config.service_relay = rkey
+        publish_services(mut srv, "alpha")
+        pump_services(mut srv)
+        assert srv.http_egress.services.inflight.is_empty()
+
+        // Five 256 KiB bodies exceed the 1 MiB cap, evicting the oldest receipt and body.
+        let full_body = svc_test_big_body(SERVICE_MAX_BODY_BYTES)
+        for i in 1u64..=5u64 {
+            apply_service_request(mut srv, "alpha", i, "api", "GET", "/blob", "", 2000u32)
+            let .Some(t) = service_ticket_for(srv, "alpha", i) else {
+                assert false
+                relay.close()
+                xb_http_tls.ServiceRelay.release(move relay, rkey)
+                return
+            }
+            service_deliver_reply(mut srv, xb_http_tls.ServiceReply { ticket: t, code: 200i32, body: full_body.clone() })
+        }
+        assert srv.http_egress.services.delivered.len() == 4u64
+        assert srv.http_egress.services.delivered_bytes <= SERVICE_MAX_DELIVERED_BYTES
+        let (old_r, _) = svc_test_capture_kv(mut srv, st, "alpha", "host.service.1.result")
+        let (old_b, _) = svc_test_capture_kv(mut srv, st, "alpha", "host.service.1.body")
+        let (new_r, _) = svc_test_capture_kv(mut srv, st, "alpha", "host.service.5.result")
+        assert old_r.is_none()
+        assert old_b.is_none()
+        assert new_r == .Some("200")
+
+        relay.close()
+        xb_http_tls.ServiceRelay.release(move relay, rkey)
+    }
+    std.sync.Shared.release_mutex(move st_lay)
+    std.sync.Shared.release_mutex(move st)
+}

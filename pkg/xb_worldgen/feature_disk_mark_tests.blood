@@ -1,0 +1,185 @@
+/// Narrow tests for deferred post-processing marks emitted during actual
+/// placement of disk columns, lakes (air carve + barrier), and multiface growth.
+/// Pure package tests (`caps: []`).
+namespace xb_worldgen
+
+priv fn fdm_test_region() -> Region3x3 {
+    let resolver = BlockStateResolver.from_fallback(move WorldgenBlocks.default_fallback())
+    Region3x3.empty(0, 0, .Overworld, BIOME_PLAINS, move resolver)
+}
+
+priv fn fdm_solid_region(surface_y: i32, fill_block: u32) -> Region3x3 {
+    let r = fdm_test_region()
+    for ci in 0u64..r.chunks.len() {
+        for si in 0u64..r.chunks[ci].sections.len() {
+            let base_y = r.min_y + (si * 16u64).to_i32()
+            for ly in 0u64..16u64 {
+                let wy = base_y + ly.to_i32()
+                let st = if wy == r.min_y {
+                    r.resolver.blocks.bedrock
+                } else if wy <= surface_y {
+                    fill_block
+                } else {
+                    r.resolver.blocks.air
+                }
+                if st == r.resolver.blocks.air { continue }
+                for lz in 0u64..16u64 {
+                    for lx in 0u64..16u64 {
+                        let _ = r.chunks[ci].sections[si].set_block(lx, ly, lz, st)
+                    }
+                }
+            }
+        }
+        r.chunks[ci].recompute_heightmaps()
+    }
+    r
+}
+
+priv fn fdm_collect_marks(chunk: xb_world_core.ChunkColumn) -> Vec<xb_math.BlockPos> {
+    let out: Vec<xb_math.BlockPos> = []
+    if chunk.post_processing.is_empty() {
+        return out
+    }
+    for si in 0u64..chunk.post_processing.len() {
+        for mi in 0u64..chunk.post_processing[si].len() {
+            out.push(xb_world_core.unpack_post_processing_pos(chunk.pos, chunk.min_y, si, chunk.post_processing[si][mi]))
+        }
+    }
+    out
+}
+
+priv fn fdm_collect_all_marks(r: Region3x3) -> Vec<xb_math.BlockPos> {
+    let out: Vec<xb_math.BlockPos> = []
+    for ci in 0u64..r.chunks.len() {
+        let ch_marks = fdm_collect_marks(r.chunks[ci])
+        for i in 0u64..ch_marks.len() {
+            out.push(ch_marks[i])
+        }
+    }
+    out
+}
+
+test "disk_marks_above_each_run_cap_resets_on_gap_and_stops_at_air" {
+    let r = fdm_test_region()
+    let dirt = r.resolver.blocks.dirt
+    let sand = r.resolver.blocks.sand
+    let stone = r.resolver.blocks.stone
+    let pack = FeatureDataPack.empty(r.resolver)
+
+    let dirt_idx = pack.pred_arena.states.len().to_u32()
+    pack.pred_arena.states.push(dirt)
+    let target_pred = pack.pred_arena.push_node(.MatchingBlocks(0, 0, 0, dirt_idx, 1u32))
+    let sand_prov = pack.state_arena.push_simple(sand)
+    let rad_ip = pack.int_arena.push_const(0)
+
+    // Upper run at y=66..65 beneath stone caps at y=67..68, gap of stone at y=64,
+    // lower run at y=63..62. Only y=66 and y=63 should call mark_above_for_post_processing.
+    let _ = r.set_block(8, 68, 8, stone)
+    let _ = r.set_block(8, 67, 8, stone)
+    let _ = r.set_block(8, 66, 8, dirt)
+    let _ = r.set_block(8, 65, 8, dirt)
+    let _ = r.set_block(8, 64, 8, stone)
+    let _ = r.set_block(8, 63, 8, dirt)
+    let _ = r.set_block(8, 62, 8, dirt)
+    assert !r.chunks[4].has_post_processing()
+
+    let cfg = DiskConfigDef {
+        state_provider_idx: sand_prov,
+        target_pred_idx: target_pred,
+        radius_ip: rad_ip,
+        half_height: 2,
+    }
+    let rng = xb_rng.WorldgenRandom.new(xb_rng.RandomSource.legacy(1))
+    assert place_disk_feature_in_pack(pack, mut r, xb_math.BlockPos.new(8, 64, 8), cfg, mut rng)
+
+    assert r.get_block(8, 66, 8) == sand
+    assert r.get_block(8, 65, 8) == sand
+    assert r.get_block(8, 64, 8) == stone
+    assert r.get_block(8, 63, 8) == sand
+    assert r.get_block(8, 62, 8) == sand
+    assert r.get_block(8, 67, 8) == stone
+    assert r.get_block(8, 68, 8) == stone
+
+    let marks = fdm_collect_marks(r.chunks[4])
+    assert marks.len() == 4u64
+    assert marks[0] == xb_math.BlockPos.new(8, 67, 8)
+    assert marks[1] == xb_math.BlockPos.new(8, 68, 8)
+    assert marks[2] == xb_math.BlockPos.new(8, 64, 8)
+    assert marks[3] == xb_math.BlockPos.new(8, 65, 8)
+
+    // Gap of air at y=65 stops mark_above before stone at y=66.
+    let _ = r.set_block(10, 64, 10, dirt)
+    let _ = r.set_block(10, 66, 10, stone)
+    let cfg_air = DiskConfigDef {
+        state_provider_idx: sand_prov,
+        target_pred_idx: target_pred,
+        radius_ip: rad_ip,
+        half_height: 0,
+    }
+    let rng2 = xb_rng.WorldgenRandom.new(xb_rng.RandomSource.legacy(2))
+    assert place_disk_feature_in_pack(pack, mut r, xb_math.BlockPos.new(10, 64, 10), cfg_air, mut rng2)
+    assert r.get_block(10, 64, 10) == sand
+    assert fdm_collect_marks(r.chunks[4]).len() == 4u64
+}
+
+test "lake_marks_above_carved_air_and_placed_barrier_positions" {
+    let r_air = fdm_solid_region(64, WorldgenBlocks.default_fallback().stone)
+    let r_bar = fdm_solid_region(64, WorldgenBlocks.default_fallback().stone)
+    let water = r_air.resolver.blocks.water
+    let air = r_air.resolver.blocks.air
+    let cobble = r_bar.resolver.blocks.cobblestone
+    let cave_air = r_air.resolver.cave_air
+    let origin = xb_math.BlockPos.new(8, 56, 8)
+
+    let cfg_air = LakeConfigDef {
+        fluid_state: water,
+        barrier_state: air,
+    }
+    let cfg_bar = LakeConfigDef {
+        fluid_state: water,
+        barrier_state: cobble,
+    }
+    let rng_a = xb_rng.WorldgenRandom.new(xb_rng.RandomSource.legacy(12))
+    let rng_b = xb_rng.WorldgenRandom.new(xb_rng.RandomSource.legacy(12))
+    assert place_lake_feature(mut r_air, origin, cfg_air, mut rng_a)
+    assert place_lake_feature(mut r_bar, origin, cfg_bar, mut rng_b)
+
+    let marks_air = fdm_collect_all_marks(r_air)
+    let marks_bar = fdm_collect_all_marks(r_bar)
+    assert !marks_air.is_empty()
+    // Air carve only occurs at py >= 4 (wy >= 56), so mark_above only emits wy >= 57.
+    for i in 0u64..marks_air.len() {
+        let m = marks_air[i]
+        assert m.y >= 57
+        let below1 = r_air.get_block(m.x, m.y - 1, m.z)
+        let below2 = r_air.get_block(m.x, m.y - 2, m.z)
+        assert below1 == cave_air || below2 == cave_air
+    }
+
+    // Adding a solid barrier adds marks strictly beyond the air-only pass,
+    // including positions below y=57 directly above lower cobblestone barriers.
+    assert marks_bar.len() > marks_air.len()
+    let saw_lower_barrier_mark = false
+    for i in 0u64..marks_bar.len() {
+        let m = marks_bar[i]
+        if m.y < 57 {
+            let below1 = r_bar.get_block(m.x, m.y - 1, m.z)
+            let below2 = r_bar.get_block(m.x, m.y - 2, m.z)
+            assert below1 == cobble || below2 == cobble
+            saw_lower_barrier_mark = true
+        }
+    }
+    assert saw_lower_barrier_mark
+}
+
+test "multiface_growth_marks_placed_target_position" {
+    let r = fdm_solid_region(64, WorldgenBlocks.default_fallback().stone)
+    let gl = r.resolver.resolve("minecraft:glow_lichen")
+    let rng = xb_rng.WorldgenRandom.new(xb_rng.RandomSource.legacy(3))
+    assert place_multiface_growth_feature(mut r, xb_math.BlockPos.new(8, 65, 8), gl, 10, 0.0f32, mut rng)
+    assert r.get_block(8, 65, 8) == gl
+
+    let marks = fdm_collect_marks(r.chunks[4])
+    assert marks.len() == 1u64
+    assert marks[0] == xb_math.BlockPos.new(8, 65, 8)
+}

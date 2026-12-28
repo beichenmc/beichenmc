@@ -1,0 +1,58 @@
+namespace xb_server
+
+priv layer HotLoader.MeleeRules: xb_plugins.HotLoader {
+    fn open(_path: str) -> u64 { 1u64 }
+    fn abi_version(_lib: u64) -> u32 { xb_api.HOT_ABI_VERSION }
+    fn resolve_on_event(_lib: u64) -> u64 { 1u64 }
+    fn invoke_on_event(_fn_ptr: u64, ctx_handle: u64) -> i32 {
+        std.hot.with_box_mut<xb_api.HotPluginContext, i32>(ctx_handle) { mut ctx =>
+            if ctx.event_kind == xb_api.HOT_EVENT_PLAYER_DAMAGE && ctx.text_arg == "player_attack"
+                && ctx.actor_name == "Bob" && ctx.target_name == "Alice" && ctx.actor_id != ctx.target_id {
+                if ctx.channel == "minecraft:diamond_sword" {
+                    ctx.emit_set_health(ctx.actor_id, 16.0f32, 20)
+                    ctx.float_arg *= 0.5
+                } else {
+                    ctx.emit_set_health(ctx.actor_id, 18.0f32, 20)
+                    ctx.cancel_event = true
+                }
+            }
+            xb_api.HOT_RET_ALLOW
+        }
+    }
+    fn invoke_unguarded(_fn_ptr: u64, _ctx_handle: u64) -> i32 { xb_api.HOT_RET_ALLOW }
+    fn close(_lib: u64) -> i32 { 0i32 }
+    fn last_error() -> str { "" }
+}
+
+test "live melee filters illegal hits, preserves cancellation actions and resolves edited sword damage" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs, HotLoader.MeleeRules, xb_net.NetTransport.Loopback(hub_lay) } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        let (loaded, _) = handle_rcon_command(mut srv, "xload rules sim://rules.so")
+        assert loaded.contains("Loaded")
+        let alice = join_offline_player(mut srv, hub, "Alice")
+        let bob = join_offline_player(mut srv, hub, "Bob")
+        let _ = handle_rcon_command(mut srv, "xgamemode Bob survival")
+        let eid = match srv.sessions.get_view(bob.raw) {
+            .Some(s) => s.entity_id,
+            .None => 0,
+        }
+        assert eid > 0
+        srv.stage7.gamerules.pvp = false
+        s5_send_attack(hub, alice, eid)
+        step_tick(mut srv, .Some(0u64))
+        assert srv.sessions.get_view(bob.raw) is .Some(untouched) && untouched.vitals.health == 20.0f32
+        srv.stage7.gamerules.pvp = true
+        s5_send_attack(hub, alice, eid)
+        step_tick(mut srv, .Some(0u64))
+        assert srv.sessions.get_view(bob.raw) is .Some(cancelled) && cancelled.vitals.health == 18.0f32 && cancelled.hurt_invuln_ticks == 0u8
+        let _ = handle_rcon_command(mut srv, "xgive Alice minecraft:diamond_sword 1 36")
+        s5_send_attack(hub, alice, eid)
+        step_tick(mut srv, .Some(0u64))
+        assert srv.sessions.get_view(bob.raw) is .Some(hit) && hit.last_hurt_raw == 3.5f32 && hit.vitals.health == 12.5f32
+        shutdown_plugins(mut srv)
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}

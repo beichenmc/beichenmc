@@ -1,0 +1,120 @@
+/// Primary-thread `SIGHUP` (reload), `SIGINT`, and `SIGTERM` (clean shutdown)
+/// watcher helpers backed by `std.sys.Signals`.
+namespace xb_proxy_core
+
+/// Poll token bit 59, disjoint from `LISTENER_TOKEN` (63), `CONSOLE_TOKEN` (62),
+/// `BACKEND_BIT` (61), `METRICS_LISTENER_TOKEN` (60), `METRICS_CONN_BIT` (58),
+/// client fd tokens, and `std.sys.WAKE_*` tokens.
+pub const RELOAD_SIGNAL_TOKEN: u64 = 576_460_752_303_423_488u64
+
+@derive(Copy, Eq)
+pub enum ReloadSignalDrain {
+    Idle
+    Queued
+    Stop
+    Failed
+}
+
+/// Opens a primary-thread `SIGHUP`/`SIGINT`/`SIGTERM` watcher before spawning
+/// worker threads so forked workers inherit the blocked signal mask on Linux.
+pub fn open_reload_signal_watcher() -> Option<std.sys.SignalWatcher> needs { std.sys.Signals, std.sys.Stdio } {
+    let sigs: Vec<std.sys.Signal> = [std.sys.Signal.Hup, std.sys.Signal.Int, std.sys.Signal.Term]
+    try {
+        .Some(std.sys.Signals.open(sigs)?)
+    } catch {
+        err => {
+            std.sys.Stdio.eprintln("warning: failed to install SIGHUP/SIGINT/SIGTERM signal handler: $err")
+            .None
+        },
+    }
+}
+
+/// Closes an owned signal watcher on the primary thread after workers exit.
+pub fn close_reload_signal_watcher(move watcher: Option<std.sys.SignalWatcher>) needs { std.sys.Signals, std.sys.Stdio } {
+    match move watcher {
+        .Some(w) => {
+            try {
+                std.sys.Signals.close(move w)?
+            } catch {
+                err => {
+                    std.sys.Stdio.eprintln("warning: failed to close signal handler: $err")
+                },
+            }
+        },
+        .None => {},
+    }
+}
+
+/// Registers the watcher's pollable descriptor on `poll` when available.
+/// Returns `true` when registered for event-driven wakeups, or `false` when the
+/// active `Signals` layer has no kernel descriptor (such as `Signals.Test`) or
+/// registration fails.
+pub fn register_reload_signal_fd(mut poll: std.sys.Poller, watcher: view std.sys.SignalWatcher) -> bool needs { std.sys.Poll, std.sys.Signals, std.sys.Stdio } {
+    match std.sys.Signals.poll_fd(watcher) {
+        .Some(bfd) => {
+            try {
+                std.sys.Poll.register_fd(mut poll, bfd, std.sys.Token { raw: RELOAD_SIGNAL_TOKEN }, std.sys.Interest.of(.Readable))?
+                true
+            } catch {
+                err => {
+                    std.sys.Stdio.eprintln("warning: failed to register signal watcher on poller: $err")
+                    false
+                },
+            }
+        },
+        .None => false,
+    }
+}
+
+/// Deregisters the watcher's pollable descriptor from `poll` when present.
+pub fn deregister_reload_signal_fd(mut poll: std.sys.Poller, watcher: view std.sys.SignalWatcher) needs { std.sys.Poll, std.sys.Signals } {
+    if std.sys.Signals.poll_fd(watcher) is .Some(bfd) {
+        std.sys.Poll.deregister_fd(mut poll, bfd) ?? ()
+    }
+}
+
+/// Drains all pending signals from `watcher` without blocking: queues a single
+/// console reload request when at least one `SIGHUP` arrived (unless shutting
+/// down), and sets `state.stop` when `SIGINT` or `SIGTERM` arrived.
+pub fn drain_reload_signal(mut state: ServerState, watcher: std.sys.SignalWatcher) -> ReloadSignalDrain needs { std.sys.Signals, std.sys.Stdio } {
+    let saw_hup = false
+    let saw_stop = false
+    let failed = false
+    loop {
+        let sig_res: Result<Option<std.sys.Signal>, std.sys.IoError> = try {
+            .Ok(std.sys.Signals.try_recv(watcher)?)
+        } catch {
+            err => .Err(err),
+        }
+        match sig_res {
+            .Ok(opt) => {
+                let .Some(sig) = opt else { break }
+                if sig is .Hup {
+                    saw_hup = true
+                } else if sig is .Int || sig is .Term {
+                    saw_stop = true
+                }
+            },
+            .Err(err) => {
+                std.sys.Stdio.eprintln("warning: failed to read signal watcher: $err")
+                failed = true
+                break
+            },
+        }
+    }
+    if saw_stop {
+        state.stop = true
+        return .Stop
+    }
+    if saw_hup {
+        proxy_reload_requested(mut state, -1, "")
+    }
+    if failed {
+        return .Failed
+    }
+    if saw_hup {
+        .Queued
+    } else {
+        .Idle
+    }
+}

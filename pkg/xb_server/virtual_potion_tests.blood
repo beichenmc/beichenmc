@@ -1,0 +1,272 @@
+/// Focused tests for C-SDK-016 virtual player splash potions: real trajectory
+/// launch, single equipment consumption, world/dimension binding, owner-scoped
+/// AoE vs real players and bots, and removed-shooter isolation.
+namespace xb_server
+
+test "virtual bot splash potion launches real world-bound projectile and consumes once" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { xb_net.NetTransport.Loopback(hub_lay), HotLoader.VirtualPlayerMock } {
+        let (ok, srv) = wet_setup_server()
+        assert ok
+        assert srv.hot_plugins.load_plugin("vp1", "sim://vp1.so", srv.tick, srv.play_conns.len()) is .Ok(_)
+        virtual_apply(mut srv, "vp1", .Spawn {
+            key: "potter", name: "Potter", world: "world",
+            x: 0.0, y: 64.0, z: 0.0, yaw: 0.0f32, pitch: 90.0f32, health: 12.0f32, listed: false,
+        })
+        virtual_apply(mut srv, "vp1", .Equip {
+            key: "potter", slot: xb_api.VIRTUAL_SLOT_MAIN, item: "minecraft:splash_potion", count: 1i32,
+        })
+        virtual_apply(mut srv, "vp1", .SetSlotPotion {
+            target: "potter",
+            slot: xb_api.VIRTUAL_WIRE_HOTBAR_START,
+            potion: "minecraft:strong_healing",
+        })
+        if vp_entity_id_for(srv, "vp1", "potter") is .Some(eid) {
+            if srv.virtual_players.entries.get_view(eid) is .Some(vp_before) {
+                assert vp_before.equipment[0].count == 1u8
+                assert vp_before.inventory[xb_api.VIRTUAL_WIRE_HOTBAR_START.to_u64()].count == 1u8
+            } else {
+                assert false
+            }
+            let carrier_eid = srv.next_entity_id
+            virtual_apply(mut srv, "vp1", .UseItem { key: "potter", hand: 0u8 })
+            assert srv.projectiles.len() == 1u64
+            assert srv.projectiles[0].kind == .SplashPotion
+            assert srv.projectiles[0].owner_id == eid
+            assert srv.projectiles[0].potion_effect_id == xb_menu.POTION_HEALING_STRONG
+            assert srv.stage8.entity_dims.lookup(carrier_eid) is .Some(0u8)
+            assert srv.stage8.tracking.item_dims.lookup(carrier_eid) is .Some(0u8)
+            if srv.virtual_players.entries.get_view(eid) is .Some(vp_empty) {
+                assert xb_menu.is_empty(vp_empty.equipment[0])
+                assert xb_menu.is_empty(vp_empty.inventory[xb_api.VIRTUAL_WIRE_HOTBAR_START.to_u64()])
+            } else {
+                assert false
+            }
+
+            // Second use on the now-empty slot must not launch another projectile.
+            virtual_apply(mut srv, "vp1", .UseItem { key: "potter", hand: 0u8 })
+            assert srv.projectiles.len() == 1u64
+        } else {
+            assert false
+        }
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "virtual bot splash potion defaults empty potion_id to healing" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { xb_net.NetTransport.Loopback(hub_lay), HotLoader.VirtualPlayerMock } {
+        let (ok, srv) = wet_setup_server()
+        assert ok
+        assert srv.hot_plugins.load_plugin("vp1", "sim://vp1.so", srv.tick, srv.play_conns.len()) is .Ok(_)
+        virtual_apply(mut srv, "vp1", .Spawn {
+            key: "potter", name: "Potter", world: "world",
+            x: 0.0, y: 64.0, z: 0.0, yaw: 0.0f32, pitch: 90.0f32, health: 20.0f32, listed: false,
+        })
+        virtual_apply(mut srv, "vp1", .Equip {
+            key: "potter", slot: xb_api.VIRTUAL_SLOT_MAIN, item: "minecraft:splash_potion", count: 1i32,
+        })
+        virtual_apply(mut srv, "vp1", .UseItem { key: "potter", hand: 0u8 })
+        assert srv.projectiles.len() == 1u64
+        assert srv.projectiles[0].kind == .SplashPotion
+        assert srv.projectiles[0].potion_effect_id == xb_menu.POTION_HEALING
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "virtual bot splash potion AoE scopes by owner and world for bots and real players" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), HotLoader.VirtualPlayerMock } {
+        let (ok, srv) = wet_setup_server()
+        assert ok
+        assert srv.hot_plugins.load_plugin("vp1", "sim://vp1.so", srv.tick, srv.play_conns.len()) is .Ok(_)
+        assert srv.hot_plugins.load_plugin("vp2", "sim://vp2.so", srv.tick, srv.play_conns.len()) is .Ok(_)
+
+        // Same-owner shooter & ally in Overworld (dim 0).
+        virtual_apply(mut srv, "vp1", .Spawn {
+            key: "thrower", name: "Thrower", world: "world",
+            x: 0.0, y: 64.0, z: 0.0, yaw: 0.0f32, pitch: 90.0f32, health: 10.0f32, listed: false,
+        })
+        virtual_apply(mut srv, "vp1", .Spawn {
+            key: "ally", name: "Ally", world: "world",
+            x: 1.0, y: 64.0, z: 0.0, yaw: 0.0f32, pitch: 0.0f32, health: 10.0f32, listed: false,
+        })
+        // Different-owner bot at the exact same position in Overworld (must be ignored).
+        virtual_apply(mut srv, "vp2", .Spawn {
+            key: "other", name: "Other", world: "world",
+            x: 0.0, y: 64.0, z: 0.0, yaw: 0.0f32, pitch: 0.0f32, health: 10.0f32, listed: false,
+        })
+        // Same-owner bot moved to Nether (dim 1) at the same coordinates (must be ignored).
+        virtual_apply(mut srv, "vp1", .Spawn {
+            key: "nether_ally", name: "NetherAlly", world: "world",
+            x: 0.0, y: 64.0, z: 0.0, yaw: 0.0f32, pitch: 0.0f32, health: 10.0f32, listed: false,
+        })
+
+        if vp_entity_id_for(srv, "vp1", "thrower") is .Some(thrower_eid)
+            && vp_entity_id_for(srv, "vp1", "ally") is .Some(ally_eid)
+            && vp_entity_id_for(srv, "vp2", "other") is .Some(other_eid)
+            && vp_entity_id_for(srv, "vp1", "nether_ally") is .Some(nether_eid)
+        {
+            if srv.virtual_players.entries.remove(nether_eid) is .Some(vp_n) {
+                vp_n.dim = 1u8
+                srv.virtual_players.entries.insert(nether_eid, move vp_n)
+            }
+            srv.virtual_players.vp_dims.insert(nether_eid, 1u8)
+
+            // Real player in Overworld (dim 0) and real player in Nether (dim 1).
+            let c_ow_id = join_offline_player(mut srv, hub, "RealOW")
+            let c_nether_id = join_offline_player(mut srv, hub, "RealNether")
+            let c_ow = c_ow_id.raw
+            let c_nether = c_nether_id.raw
+            tv_set_pos(mut srv, c_ow, 0.0, 64.0, 0.0)
+            tv_set_pos(mut srv, c_nether, 0.0, 64.0, 0.0)
+            if srv.sessions.remove(c_ow) is .Some(p_ow) {
+                p_ow.vitals.health = 10.0f32
+                p_ow.vitals.max_health = 20.0f32
+                p_ow.vitals.dead = false
+                sync_session_to_entity_table(mut srv, p_ow)
+                srv.sessions.insert(c_ow, move p_ow)
+            } else {
+                assert false
+            }
+            if srv.sessions.remove(c_nether) is .Some(p_nether) {
+                p_nether.vitals.health = 10.0f32
+                p_nether.vitals.max_health = 20.0f32
+                p_nether.vitals.dead = false
+                sync_session_to_entity_table(mut srv, p_nether)
+                srv.sessions.insert(c_nether, move p_nether)
+            } else {
+                assert false
+            }
+            srv.stage10.player_dims.insert(c_nether, .Nether)
+
+            // End-to-end step_projectiles_tick: solid wall triggers splash collision & AoE.
+            let _ = srv.world.set_block(xb_math.BlockPos.new(0, 64, 0), 1u32)
+            virtual_apply(mut srv, "vp1", .Equip {
+                key: "thrower", slot: xb_api.VIRTUAL_SLOT_MAIN, item: "minecraft:splash_potion", count: 1i32,
+            })
+            virtual_apply(mut srv, "vp1", .SetSlotPotion {
+                target: "thrower",
+                slot: xb_api.VIRTUAL_WIRE_HOTBAR_START,
+                potion: "minecraft:strong_healing",
+            })
+            virtual_apply(mut srv, "vp1", .UseItem { key: "thrower", hand: 0u8 })
+            assert srv.projectiles.len() == 1u64
+            for _ in 0..20u64 {
+                if srv.projectiles.is_empty() {
+                    break
+                }
+                step_projectiles_tick(mut srv)
+            }
+            assert srv.projectiles.is_empty()
+
+            // Same-owner Overworld bots heal (ally slightly attenuated by distance 1.0).
+            if srv.virtual_players.entries.get_view(thrower_eid) is .Some(t) {
+                assert t.health > 10.0f32
+            } else {
+                assert false
+            }
+            if srv.virtual_players.entries.get_view(ally_eid) is .Some(a) {
+                assert a.health > 10.0f32 && a.health < 18.0f32
+            } else {
+                assert false
+            }
+            // Different-owner bot and Nether bot are untouched.
+            if srv.virtual_players.entries.get_view(other_eid) is .Some(o) {
+                assert o.health == 10.0f32
+            } else {
+                assert false
+            }
+            if srv.virtual_players.entries.get_view(nether_eid) is .Some(n) {
+                assert n.health == 10.0f32
+            } else {
+                assert false
+            }
+            // Real player in Overworld heals; real player in Nether does not.
+            if srv.sessions.get_view(c_ow) is .Some(ro) {
+                assert ro.vitals.health > 10.0f32
+            } else {
+                assert false
+            }
+            if srv.sessions.get_view(c_nether) is .Some(rn) {
+                assert rn.vitals.health == 10.0f32
+            } else {
+                assert false
+            }
+
+            // End-to-end step_projectiles_tick: direct virtual bot hitbox collision in mid-air heals ally.
+            let thrower_mid = thrower_eid
+            let _ = thrower_mid
+            virtual_apply(mut srv, "vp1", .Equip {
+                key: "thrower", slot: xb_api.VIRTUAL_SLOT_MAIN, item: "minecraft:splash_potion", count: 1i32,
+            })
+            virtual_apply(mut srv, "vp1", .SetSlotPotion {
+                target: "thrower",
+                slot: xb_api.VIRTUAL_WIRE_HOTBAR_START,
+                potion: "minecraft:swiftness",
+            })
+            if srv.virtual_players.entries.remove(thrower_eid) is .Some(tvp) {
+                tvp.yaw = -90.0f32
+                tvp.pitch = 0.0f32
+                srv.virtual_players.entries.insert(thrower_eid, move tvp)
+            }
+            virtual_apply(mut srv, "vp1", .UseItem { key: "thrower", hand: 0u8 })
+            assert srv.projectiles.len() == 1u64
+            for _ in 0..20u64 {
+                if srv.projectiles.is_empty() {
+                    break
+                }
+                step_projectiles_tick(mut srv)
+            }
+            assert srv.projectiles.is_empty()
+            if srv.virtual_players.entries.get_view(thrower_eid) is .Some(t2) {
+                assert xb_player.has(t2.effects, .Speed)
+            } else {
+                assert false
+            }
+            if srv.virtual_players.entries.get_view(ally_eid) is .Some(a2) {
+                assert xb_player.has(a2.effects, .Speed)
+            } else {
+                assert false
+            }
+            if srv.virtual_players.entries.get_view(other_eid) is .Some(o2) {
+                assert !xb_player.has(o2.effects, .Speed)
+            } else {
+                assert false
+            }
+            if srv.virtual_players.entries.get_view(nether_eid) is .Some(n2) {
+                assert !xb_player.has(n2.effects, .Speed)
+            } else {
+                assert false
+            }
+            if srv.sessions.get_view(c_ow) is .Some(ro2) {
+                assert xb_player.has(ro2.vitals.effects, .Speed)
+            } else {
+                assert false
+            }
+            if srv.sessions.get_view(c_nether) is .Some(rn2) {
+                assert !xb_player.has(rn2.vitals.effects, .Speed)
+            } else {
+                assert false
+            }
+
+            // Despawned bot shooter cannot buff other plugins' bots.
+            virtual_apply(mut srv, "vp1", .Remove { key: "thrower" })
+            vp_splash_potion_on_impact(mut srv, thrower_eid, 0u8, 0.0, 64.9, 0.0, xb_menu.POTION_REGENERATION)
+            if srv.virtual_players.entries.get_view(other_eid) is .Some(o3) {
+                assert !xb_player.has(o3.effects, .Regeneration)
+            } else {
+                assert false
+            }
+        } else {
+            assert false
+        }
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}

@@ -1,0 +1,1241 @@
+/// Static role/permission resolver loaded from a bounded JSON file
+/// (`permissions.json`) with fail-closed disabled behavior, cycle-safe `group:` /
+/// `group.` inheritance, `weight.<N>` precedence, explicit `-node` negation, and
+/// dot-boundary wildcard matching aligned with the Rust proxy.
+namespace xb_proxy_addons
+
+pub struct PermissionStore {
+    pub enabled: bool
+    pub default_group: str
+    priv groups: Map<str, Vec<str>>
+    priv users: Map<str, Vec<str>>
+}
+
+pub fn PermissionStore.defaults() -> PermissionStore {
+    let groups: Map<str, Vec<str>> = Map.new()
+    let def: Vec<str> = Vec.with_capacity(4u64)
+    def.push("beichen.proxy.server")
+    def.push("beichen.proxy.hub")
+    def.push("beichen.proxy.glist")
+    def.push("beichen.proxy.skin")
+    groups.insert("default", move def)
+
+    let admin: Vec<str> = Vec.with_capacity(1u64)
+    admin.push("*")
+    groups.insert("admin", move admin)
+    PermissionStore {
+        enabled: true,
+        default_group: "default",
+        groups: move groups,
+        users: Map.new(),
+    }
+}
+
+/// Empty permission store with no groups or users (fail-closed when no config is loaded).
+pub fn PermissionStore.empty(enabled: bool, default_group: str) -> PermissionStore {
+    let dg = std.text.ascii_lower_str(default_group.trim())
+    PermissionStore {
+        enabled: enabled,
+        default_group: if dg.is_empty() { "default" } else { dg },
+        groups: Map.new(),
+        users: Map.new(),
+    }
+}
+
+pub fn PermissionStore.new(enabled: bool, default_group: str) -> PermissionStore {
+    let s = PermissionStore.defaults()
+    s.enabled = enabled
+    let dg = std.text.ascii_lower_str(default_group.trim())
+    if !dg.is_empty() {
+        s.default_group = dg
+    }
+    s
+}
+
+pub fn PermissionStore.add_group(mut s: PermissionStore, group: str, perms: Vec<str>) {
+    let key = std.text.ascii_lower_str(group.trim())
+    if key.is_empty() {
+        return
+    }
+    s.groups.insert(key, perms.clone())
+}
+
+/// A UUID-isolated login must not inherit grants tied to an unrelated name.
+pub fn PermissionStore.has_named_user(s: PermissionStore, user: str) -> bool {
+    s.users.contains(std.text.ascii_lower_str(user.trim()))
+}
+
+pub fn PermissionStore.add_user(mut s: PermissionStore, user: str, perms: Vec<str>) {
+    let key = std.text.ascii_lower_str(user.trim())
+    if key.is_empty() {
+        return
+    }
+    let existing: Vec<str> = s.users.lookup(key.clone()) ?? []
+    for i in 0..perms.len() {
+        existing.push(perms[i].clone())
+    }
+    s.users.insert(key, move existing)
+}
+
+priv fn perm_contains_str(items: Vec<str>, target: str) -> bool {
+    for i in 0..items.len() {
+        if items[i] == target {
+            return true
+        }
+    }
+    false
+}
+
+priv struct PermEdge {
+    name: str
+    allow: bool
+}
+
+priv fn str_gt(a: str, b: str) -> bool {
+    let min_len = std.num.min(a.len(), b.len())
+    for i in 0..min_len {
+        let ba = a.byte(i)
+        let bb = b.byte(i)
+        if ba != bb {
+            return ba > bb
+        }
+    }
+    a.len() > b.len()
+}
+
+priv fn parse_group_name(node: str) -> Option<str> {
+    if node.starts_with("group:") || node.starts_with("group.") {
+        let g = node[6..node.len()].trim().clone()
+        if g.len() > 0u64 {
+            return .Some(g)
+        }
+    }
+    .None
+}
+
+priv fn parse_perm_node(raw: str) -> Option<PermEdge> {
+    let t = std.text.ascii_lower_str(raw.trim())
+    if t.is_empty() {
+        return .None
+    }
+    let allow = true
+    let body = t
+    if body.starts_with("-") {
+        allow = false
+        body = body[1..body.len()].trim().clone()
+    }
+    if body.is_empty() {
+        return .None
+    }
+    .Some(PermEdge { name: body, allow: allow })
+}
+
+priv fn record_parent_group(mut best: Map<str, bool>, name: str, allow: bool) {
+    match best.lookup(name) {
+        .Some(cur) => {
+            if !allow && cur {
+                best.insert(name.clone(), false)
+            }
+        },
+        .None => {
+            best.insert(name.clone(), allow)
+        },
+    }
+}
+
+/// Winning `group:`/`group.` parent edges within ONE holder (user or group).
+/// Expands shorthand before matching so `group.(a|b)` and `-group.(a|b)` behave
+/// like Rust. Explicit negation cancels an equal-rank grant regardless of order.
+priv fn winning_parent_groups(entries: Vec<str>) -> Vec<str> {
+    let best: Map<str, bool> = Map.new()
+    for i in 0..entries.len() {
+        if parse_perm_node(entries[i]) is .Some(edge) {
+            if edge.name.starts_with("r=") || find_byte(edge.name, '(', 0u64) is .None {
+                if parse_group_name(edge.name) is .Some(g) {
+                    record_parent_group(mut best, g, edge.allow)
+                }
+            } else {
+                let expanded = expand_shorthand(edge.name)
+                for ei in 0..expanded.len() {
+                    let item = expanded[ei].trim().clone()
+                    if parse_group_name(item) is .Some(g) {
+                        record_parent_group(mut best, g, edge.allow)
+                    }
+                }
+            }
+        }
+    }
+    let out: Vec<str> = Vec.with_capacity(best.len())
+    let keys = best.keys_view()
+    for i in 0..keys.len() {
+        if best.lookup(keys[i]) is .Some(true) {
+            out.push(keys[i].clone())
+        }
+    }
+    out
+}
+
+priv fn consider_weight_node(node: str, mut best: WeightAcc) {
+    if !node.starts_with("weight.") {
+        return
+    }
+    let w_str = node[7..node.len()].clone()
+    let parsed: Option<i64> = try {
+        .Some(std.num.parse_i64(w_str)?)
+    } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow { .. } => .None,
+    }
+    if parsed is .Some(w) {
+        if w >= -2_147_483_648i64 && w <= 2_147_483_647i64 {
+            if !best.saw || w > best.val {
+                best.val = w
+                best.saw = true
+            }
+        }
+    }
+}
+
+priv struct WeightAcc {
+    val: i64
+    saw: bool
+}
+
+priv fn perm_group_weight(s: PermissionStore, group: str) -> i64 {
+    let best = WeightAcc { val: 0i64, saw: false }
+    if s.groups.get_view(group) is .Some(perms) {
+        for i in 0..perms.len() {
+            if parse_perm_node(perms[i]) is .Some(edge) {
+                if edge.allow {
+                    if edge.name.starts_with("r=") || find_byte(edge.name, '(', 0u64) is .None {
+                        consider_weight_node(edge.name, mut best)
+                    } else {
+                        let expanded = expand_shorthand(edge.name)
+                        for ei in 0..expanded.len() {
+                            consider_weight_node(expanded[ei].trim().clone(), mut best)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    best.val
+}
+
+priv fn sort_groups_desc(mut names: Vec<str>, mut weights: Vec<i64>) {
+    let n = names.len()
+    let i = 1u64
+    while i < n {
+        let cur_name = names[i].clone()
+        let cur_w = weights[i]
+        let j = i
+        while j > 0u64 {
+            let prev_w = weights[j - 1u64]
+            let prev_name = names[j - 1u64]
+            let move_right = prev_w < cur_w || (prev_w == cur_w && str_gt(cur_name, prev_name))
+            if !move_right {
+                break
+            }
+            names[j] = prev_name.clone()
+            weights[j] = prev_w
+            j -= 1u64
+        }
+        names[j] = cur_name
+        weights[j] = cur_w
+        i += 1u64
+    }
+}
+
+/// Returns the user's effective groups including transitive `group:` / `group.`
+/// inheritance, sorted by descending `weight.<N>` (cycle-safe, bounded to 64 groups).
+pub fn PermissionStore.user_groups(s: PermissionStore, user: str) -> Vec<str> {
+    let key = std.text.ascii_lower_str(user.trim())
+    let out: Vec<str> = Vec.with_capacity(8u64)
+    let def_key = std.text.ascii_lower_str(s.default_group.trim())
+    if def_key.len() > 0u64 {
+        out.push(def_key)
+    }
+    if s.users.get_view(key) is .Some(entries) {
+        let parents = winning_parent_groups(entries)
+        for i in 0..parents.len() {
+            let g = parents[i]
+            if !perm_contains_str(out, g) && out.len() < 64u64 {
+                out.push(g.clone())
+            }
+        }
+    }
+    let head = 0u64
+    while head < out.len() && out.len() < 64u64 {
+        let gname = out[head].clone()
+        head += 1u64
+        if s.groups.get_view(gname) is .Some(perms) {
+            let parents = winning_parent_groups(perms)
+            for i in 0..parents.len() {
+                let parent = parents[i]
+                if !perm_contains_str(out, parent) && out.len() < 64u64 {
+                    out.push(parent.clone())
+                }
+            }
+        }
+    }
+    let weights: Vec<i64> = Vec.with_capacity(out.len())
+    for i in 0..out.len() {
+        weights.push(perm_group_weight(s, out[i]))
+    }
+    sort_groups_desc(mut out, mut weights)
+    out
+}
+
+priv struct RegexBudget {
+    left: u64
+}
+
+@derive(Copy)
+priv struct RegexAtom {
+    kind: u8
+    ch: u32
+    neg: bool
+    cls_start: u64
+    cls_end: u64
+}
+
+priv struct RegexPermNode {
+    pattern: str
+    allow: bool
+    holder_user: bool
+    weight: i64
+}
+
+priv struct EffectivePerms {
+    nodes: Map<str, bool>
+    ranks: Map<str, i64>
+    is_user_map: Map<str, bool>
+    regexes: Vec<RegexPermNode>
+}
+
+priv fn regex_find_matching_paren(pat: [u32], open: u64) -> Option<u64> {
+    let depth = 0u64
+    let i = open
+    while i < pat.len() {
+        let c = pat[i]
+        if c == 40u32 {
+            depth += 1u64
+        } else if c == 41u32 {
+            if depth > 0u64 {
+                depth -= 1u64
+            }
+            if depth == 0u64 {
+                return .Some(i)
+            }
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn regex_split_top_level_alts(pat: [u32], start_pos: u64, end_pos: u64) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = Vec.with_capacity(2u64)
+    let depth = 0u64
+    let seg_start = start_pos
+    let i = start_pos
+    while i < end_pos {
+        let c = pat[i]
+        if c == 40u32 {
+            depth += 1u64
+        } else if c == 41u32 {
+            if depth > 0u64 {
+                depth -= 1u64
+            }
+        } else if c == 124u32 && depth == 0u64 {
+            out.push((seg_start, i))
+            seg_start = i + 1u64
+        }
+        i += 1u64
+    }
+    out.push((seg_start, end_pos))
+    out
+}
+
+priv fn regex_parse_atom(pat: [u32], pi: u64) -> (u64, RegexAtom) {
+    let c = pat[pi]
+    if c == 46u32 {
+        return (pi + 1u64, RegexAtom { kind: 0u8, ch: 0u32, neg: false, cls_start: 0u64, cls_end: 0u64 })
+    }
+    if c == 92u32 && pi + 1u64 < pat.len() {
+        let next = pat[pi + 1u64]
+        if next == 100u32 {
+            return (pi + 2u64, RegexAtom { kind: 2u8, ch: 0u32, neg: false, cls_start: 0u64, cls_end: 0u64 })
+        }
+        if next == 119u32 {
+            return (pi + 2u64, RegexAtom { kind: 3u8, ch: 0u32, neg: false, cls_start: 0u64, cls_end: 0u64 })
+        }
+        return (pi + 2u64, RegexAtom { kind: 1u8, ch: next, neg: false, cls_start: 0u64, cls_end: 0u64 })
+    }
+    if c == 91u32 {
+        let end = pi + 1u64
+        if end < pat.len() && pat[end] == 94u32 {
+            end += 1u64
+        }
+        while end < pat.len() && pat[end] != 93u32 {
+            end += 1u64
+        }
+        if end < pat.len() {
+            let neg = pi + 1u64 < pat.len() && pat[pi + 1u64] == 94u32
+            let cls_start = if neg { pi + 2u64 } else { pi + 1u64 }
+            return (end + 1u64, RegexAtom { kind: 4u8, ch: 0u32, neg: neg, cls_start: cls_start, cls_end: end })
+        }
+        return (pi + 1u64, RegexAtom { kind: 1u8, ch: 91u32, neg: false, cls_start: 0u64, cls_end: 0u64 })
+    }
+    (pi + 1u64, RegexAtom { kind: 1u8, ch: c, neg: false, cls_start: 0u64, cls_end: 0u64 })
+}
+
+priv fn regex_atom_matches(pat: [u32], atom: RegexAtom, ch: u32) -> bool {
+    if atom.kind == 0u8 {
+        return true
+    }
+    if atom.kind == 1u8 {
+        return atom.ch == ch
+    }
+    if atom.kind == 2u8 {
+        return ch >= 48u32 && ch <= 57u32
+    }
+    if atom.kind == 3u8 {
+        return (ch >= 48u32 && ch <= 57u32)
+            || (ch >= 65u32 && ch <= 90u32)
+            || (ch >= 97u32 && ch <= 122u32)
+            || ch == 95u32
+    }
+    let hit = false
+    let i = atom.cls_start
+    while i < atom.cls_end {
+        if i + 2u64 < atom.cls_end && pat[i + 1u64] == 45u32 {
+            if ch >= pat[i] && ch <= pat[i + 2u64] {
+                hit = true
+                break
+            }
+            i += 3u64
+        } else {
+            if ch == pat[i] {
+                hit = true
+                break
+            }
+            i += 1u64
+        }
+    }
+    if atom.neg { !hit } else { hit }
+}
+
+priv fn regex_match_here(pat: [u32], pi: u64, txt: [u32], ti: u64, anchored_end: bool, mut budget: RegexBudget) -> bool {
+    if budget.left == 0u64 {
+        return false
+    }
+    budget.left -= 1u64
+    if pi >= pat.len() {
+        return !anchored_end || ti == txt.len()
+    }
+    if pat[pi] == 40u32 {
+        if regex_find_matching_paren(pat, pi) is .Some(close) {
+            let rest_pi = close + 1u64
+            let alts = regex_split_top_level_alts(pat, pi + 1u64, close)
+            for ai in 0u64..alts.len() {
+                let a_start = alts[ai].0
+                let a_end = alts[ai].1
+                let combined: Vec<u32> = Vec.with_capacity((a_end - a_start) + (pat.len() - rest_pi))
+                let k = a_start
+                while k < a_end {
+                    combined.push(pat[k])
+                    k += 1u64
+                }
+                let r = rest_pi
+                while r < pat.len() {
+                    combined.push(pat[r])
+                    r += 1u64
+                }
+                if regex_match_here(combined.view_of(), 0u64, txt, ti, anchored_end, mut budget) {
+                    return true
+                }
+            }
+            return false
+        }
+    }
+    let (atom_end, atom) = regex_parse_atom(pat, pi)
+    let quant = if atom_end < pat.len() { pat[atom_end] } else { 0u32 }
+    if quant == 42u32 {
+        let next_pi = atom_end + 1u64
+        let cur = ti
+        loop {
+            if regex_match_here(pat, next_pi, txt, cur, anchored_end, mut budget) {
+                return true
+            }
+            if cur < txt.len() && regex_atom_matches(pat, atom, txt[cur]) {
+                cur += 1u64
+            } else {
+                return false
+            }
+        }
+    }
+    if quant == 43u32 {
+        let next_pi = atom_end + 1u64
+        if ti >= txt.len() || !regex_atom_matches(pat, atom, txt[ti]) {
+            return false
+        }
+        let cur = ti + 1u64
+        loop {
+            if regex_match_here(pat, next_pi, txt, cur, anchored_end, mut budget) {
+                return true
+            }
+            if cur < txt.len() && regex_atom_matches(pat, atom, txt[cur]) {
+                cur += 1u64
+            } else {
+                return false
+            }
+        }
+    }
+    if quant == 63u32 {
+        let next_pi = atom_end + 1u64
+        if ti < txt.len() && regex_atom_matches(pat, atom, txt[ti]) {
+            if regex_match_here(pat, next_pi, txt, ti + 1u64, anchored_end, mut budget) {
+                return true
+            }
+        }
+        return regex_match_here(pat, next_pi, txt, ti, anchored_end, mut budget)
+    }
+    if ti < txt.len() && regex_atom_matches(pat, atom, txt[ti]) {
+        return regex_match_here(pat, atom_end, txt, ti + 1u64, anchored_end, mut budget)
+    }
+    false
+}
+
+priv fn perm_utf8_codepoints(s: str) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(s.len())
+    let i = 0u64
+    while i < s.len() {
+        let first = s.byte(i)
+        i += 1
+        if first < 0x80u8 {
+            out.push(first.to_u32())
+            continue
+        }
+        // str is valid UTF-8; each continuation contributes six more bits.
+        let mask: u8 = if first < 0xE0u8 { 0x1F } else if first < 0xF0u8 { 0x0F } else { 0x07 }
+        let cp = (first & mask).to_u32()
+        while i < s.len() && (s.byte(i) & 0xC0u8) == 0x80u8 {
+            cp = (cp << 6u32) | (s.byte(i) & 0x3Fu8).to_u32()
+            i += 1
+        }
+        out.push(cp)
+    }
+    out
+}
+
+/// Safe, backtracking-capped matcher for LuckPerms `r=<pattern>` nodes aligned
+/// with Rust (`^`, `$`, `.`, `.*`, `.+`, `?`, `\d`, `\w`, `\.`, `[abc]`/`[^a-z]`, `(a|b)`).
+priv fn regex_node_matches(pattern: str, text: str) -> bool {
+    let anchored_start = pattern.starts_with("^")
+    let anchored_end = pattern.ends_with("$")
+    let p_all = perm_utf8_codepoints(pattern)
+    let core_start = if anchored_start && p_all.len() > 0u64 { 1u64 } else { 0u64 }
+    let core_end = if anchored_end && p_all.len() > core_start { p_all.len() - 1u64 } else { p_all.len() }
+    let cv = p_all.view_of()[core_start..core_end]
+    let t_chars = perm_utf8_codepoints(text)
+    let tv = t_chars.view_of()
+    if anchored_start {
+        let budget = RegexBudget { left: 4096u64 }
+        return regex_match_here(cv, 0u64, tv, 0u64, anchored_end, mut budget)
+    }
+    let start = 0u64
+    while start <= tv.len() {
+        let budget = RegexBudget { left: 4096u64 }
+        if regex_match_here(cv, 0u64, tv, start, anchored_end, mut budget) {
+            return true
+        }
+        start += 1u64
+    }
+    false
+}
+
+test "inherited regex permissions count Unicode scalars and denied parents stay excluded" {
+    let store = PermissionStore.empty(true, "default")
+    store.add_group("default", ["group.reader", "-group:staff", "group.staff", "group.writer", "-group:writer"])
+    store.add_group("reader", ["r=^read[.]漢.$", "-r=^read[.]漢é$"])
+    store.add_group("staff", ["staff.manage"])
+    store.add_group("writer", ["write"])
+    assert store.has_permission("guest", "read.漢𐐀")
+    assert store.check_permission("guest", "read.漢é") is .Some(false)
+    assert !store.has_permission("guest", "read.漢ab")
+    assert !store.has_permission("guest", "staff.manage")
+    assert !store.has_permission("guest", "write")
+}
+
+priv fn offer_perm_verdict(
+    mut eff: EffectivePerms,
+    node: str,
+    allow: bool,
+    holder_user: bool,
+    weight: i64,
+) {
+    if node.starts_with("r=") {
+        eff.regexes.push(RegexPermNode {
+            pattern: node[2u64..node.len()].clone(),
+            allow: allow,
+            holder_user: holder_user,
+            weight: weight,
+        })
+        return
+    }
+    match eff.is_user_map.lookup(node.clone()) {
+        .Some(cur_user) => {
+            let cur_w = eff.ranks.lookup(node.clone()) ?? 0i64
+            let beats = (holder_user && !cur_user)
+                || (holder_user == cur_user && weight > cur_w)
+                || (holder_user == cur_user && weight == cur_w && !allow)
+            if beats {
+                eff.nodes.insert(node.clone(), allow)
+                eff.ranks.insert(node.clone(), weight)
+                eff.is_user_map.insert(node.clone(), holder_user)
+            }
+        },
+        .None => {
+            eff.nodes.insert(node.clone(), allow)
+            eff.ranks.insert(node.clone(), weight)
+            eff.is_user_map.insert(node.clone(), holder_user)
+        },
+    }
+}
+
+priv fn find_byte(s: str, needle: u8, start: u64) -> Option<u64> {
+    for i in start..s.len() {
+        if s.byte(i) == needle {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Expands LuckPerms shorthand nodes (`a.b.(c|d)` and numeric ranges `a.b.(1-3)`),
+/// matching Rust `expand_shorthand` and capped at 256 expansions.
+priv fn expand_shorthand(raw: str) -> Vec<str> {
+    let results: Vec<str> = Vec.with_capacity(1u64)
+    results.push(raw.clone())
+    for _ in 0..8u64 {
+        let next: Vec<str> = Vec.with_capacity(results.len())
+        let expanded_any = false
+        for ri in 0..results.len() {
+            let item = results[ri].clone()
+            let open_opt = find_byte(item, '(', 0u64)
+            let close_opt: Option<u64> = match open_opt {
+                .Some(open) => find_byte(item, ')', open + 1u64),
+                .None => .None,
+            }
+            if open_opt is .Some(open) {
+                if close_opt is .Some(close) {
+                    let prefix = item[0u64..open].clone()
+                    let inner = item[open + 1u64..close].clone()
+                    let suffix = item[close + 1u64..item.len()].clone()
+                    let parts = inner.split("|")
+                    expanded_any = true
+                    for pi in 0..parts.len() {
+                        if next.len() >= 256u64 {
+                            break
+                        }
+                        let part = parts[pi].clone()
+                        let dash_opt = find_byte(part, '-', 0u64)
+                        let ranged = false
+                        if dash_opt is .Some(dash) {
+                            if dash > 0u64 && dash + 1u64 < part.len() {
+                                let a_opt: Option<i64> = try {
+                                    .Some(std.num.parse_i64(part[0u64..dash].trim())?)
+                                } catch {
+                                    std.Malformed { .. } => .None,
+                                    std.Overflow { .. } => .None,
+                                }
+                                let b_opt: Option<i64> = try {
+                                    .Some(std.num.parse_i64(part[dash + 1u64..part.len()].trim())?)
+                                } catch {
+                                    std.Malformed { .. } => .None,
+                                    std.Overflow { .. } => .None,
+                                }
+                                if a_opt is .Some(start) {
+                                    if b_opt is .Some(end) {
+                                        if start >= -1_000_000i64 && end <= 1_000_000i64 && start <= end && (end - start) <= 64i64 {
+                                            ranged = true
+                                            let cur = start
+                                            while cur <= end && next.len() < 256u64 {
+                                                next.push("$prefix$cur$suffix")
+                                                cur += 1i64
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if !ranged && next.len() < 256u64 {
+                            next.push("$prefix$part$suffix")
+                        }
+                    }
+                    continue
+                }
+            }
+            if next.len() < 256u64 {
+                next.push(item)
+            }
+        }
+        results = move next
+        if !expanded_any {
+            break
+        }
+    }
+    results
+}
+
+priv fn offer_expanded_perm(
+    mut eff: EffectivePerms,
+    node: str,
+    allow: bool,
+    holder_user: bool,
+    weight: i64,
+) {
+    if node.starts_with("r=") || find_byte(node, '(', 0u64) is .None {
+        if parse_group_name(node) is .None {
+            offer_perm_verdict(mut eff, node, allow, holder_user, weight)
+        }
+        return
+    }
+    let expanded = expand_shorthand(node)
+    for i in 0..expanded.len() {
+        let item = expanded[i].trim().clone()
+        if !item.is_empty() && parse_group_name(item) is .None {
+            offer_perm_verdict(mut eff, item, allow, holder_user, weight)
+        }
+    }
+}
+
+priv fn resolve_effective_perms(s: PermissionStore, user: str) -> EffectivePerms {
+    let eff = EffectivePerms {
+        nodes: Map.new(),
+        ranks: Map.new(),
+        is_user_map: Map.new(),
+        regexes: [],
+    }
+
+    let groups = s.user_groups(user)
+    for g in 0..groups.len() {
+        let gname = groups[g]
+        let gw = perm_group_weight(s, gname)
+        if s.groups.get_view(gname) is .Some(perms) {
+            for i in 0..perms.len() {
+                if parse_perm_node(perms[i]) is .Some(edge) {
+                    offer_expanded_perm(mut eff, edge.name, edge.allow, false, gw)
+                }
+            }
+        }
+    }
+
+    let ukey = std.text.ascii_lower_str(user.trim())
+    if s.users.get_view(ukey) is .Some(entries) {
+        for i in 0..entries.len() {
+            if parse_perm_node(entries[i]) is .Some(edge) {
+                offer_expanded_perm(mut eff, edge.name, edge.allow, true, 0i64)
+            }
+        }
+    }
+    eff
+}
+
+priv fn lookup_perm_in_effective(eff: EffectivePerms, perm: str) -> Option<bool> {
+    let target = std.text.ascii_lower_str(perm.trim())
+    if target.is_empty() {
+        return .None
+    }
+    // 1. Exact match
+    if eff.nodes.lookup(target.clone()) is .Some(v) {
+        return .Some(v)
+    }
+    // 2. Dot-boundary prefix wildcards (`a.b.c.*` -> `a.b.*` -> `a.*`)
+    let parts = target.split(".")
+    if parts.len() > 1u64 {
+        let len = parts.len() - 1u64
+        while len >= 1u64 {
+            let pat = std.bytes.Bytes.with_capacity(target.len() + 2u64)
+            for p in 0..len {
+                if p > 0u64 {
+                    pat.push_byte('.')
+                }
+                pat.push_str(parts[p])
+            }
+            pat.push_str(".*")
+            let pat_str = pat.to_str() ?? ""
+            if eff.nodes.lookup(pat_str) is .Some(v) {
+                return .Some(v)
+            }
+            len -= 1u64
+        }
+    }
+    // 3. LuckPerms regex nodes (`r=<pattern>`): holder priority, deny on tie, then smallest pattern
+    if eff.regexes.len() > 0u64 {
+        let has_best = false
+        let best_user = false
+        let best_w = 0i64
+        let best_allow = true
+        let best_pat = ""
+        for ri in 0u64..eff.regexes.len() {
+            let rn = eff.regexes[ri]
+            if !regex_node_matches(rn.pattern, target) {
+                continue
+            }
+            let better = if !has_best {
+                true
+            } else if rn.holder_user != best_user {
+                rn.holder_user
+            } else if rn.weight != best_w {
+                rn.weight > best_w
+            } else if rn.allow != best_allow {
+                !rn.allow
+            } else {
+                str_gt(best_pat, rn.pattern)
+            }
+            if better {
+                has_best = true
+                best_user = rn.holder_user
+                best_w = rn.weight
+                best_allow = rn.allow
+                best_pat = rn.pattern.clone()
+            }
+        }
+        if has_best {
+            return .Some(best_allow)
+        }
+    }
+    // 4. Global wildcard `*`
+    eff.nodes.lookup("*")
+}
+
+/// Tristate permission evaluation aligned with Rust `PermissionService::check_permission`:
+/// - Returns `.None` when `enabled == false` (fail closed) or unset.
+/// - Holder order: user nodes > higher-weight group > lower-weight group; deny beats grant on tie.
+/// - Node order: exact > dot-boundary prefix wildcard (`a.b.*` longest first) > `r=<regex>` > global `*`.
+pub fn PermissionStore.check_permission(s: PermissionStore, user: str, perm: str) -> Option<bool> {
+    if !s.enabled {
+        return .None
+    }
+    if perm.trim().is_empty() {
+        return .None
+    }
+    let eff = resolve_effective_perms(s, user)
+    lookup_perm_in_effective(eff, perm)
+}
+
+/// Fails closed (`false`) when `enabled == false` so disabling permissions never grants access.
+pub fn PermissionStore.has_permission(s: PermissionStore, user: str, perm: str) -> bool {
+    match s.check_permission(user, perm) {
+        .Some(v) => v,
+        .None => false,
+    }
+}
+
+priv fn has_any_in_effective(eff: EffectivePerms, perms: Vec<str>) -> bool {
+    let allowed = false
+    for i in 0..perms.len() {
+        match lookup_perm_in_effective(eff, perms[i]) {
+            .Some(false) => return false,
+            .Some(true) => allowed = true,
+            .None => {},
+        }
+    }
+    allowed
+}
+
+/// Explicit negations deny even if another alias is granted.
+/// Resolves effective nodes once per call across all candidate aliases.
+pub fn PermissionStore.has_any_permission(s: PermissionStore, user: str, perms: Vec<str>) -> bool {
+    if !s.enabled || perms.is_empty() {
+        return false
+    }
+    let eff = resolve_effective_perms(s, user)
+    has_any_in_effective(eff, perms)
+}
+
+priv fn command_permission_nodes(raw: str, canon: str) -> Vec<str> {
+    let perms: Vec<str> = Vec.with_capacity(16u64)
+    if canon == "server" {
+        perms.push("beichen.proxy.server")
+        perms.push("velocity.command.server")
+        return perms
+    }
+    if canon == "hub" {
+        perms.push("beichen.proxy.hub")
+        return perms
+    }
+    if canon == "list" {
+        perms.push("beichen.proxy.glist")
+        perms.push("velocity.command.glist")
+        return perms
+    }
+    if canon == "help" {
+        perms.push("beichen.proxy.help")
+        perms.push("beichen.proxy.admin")
+        return perms
+    }
+    if canon == "skin" {
+        perms.push("beichen.proxy.skin")
+        perms.push("skinsrestorer.command.skin")
+        perms.push("skinsrestorer.player")
+        return perms
+    }
+    if canon == "viaver" {
+        perms.push("beichen.proxy.viaver")
+        perms.push("velocity.command.viaversion")
+        perms.push("viaversion.admin")
+        perms.push("beichen.proxy.admin")
+        return perms
+    }
+    if canon == "find" {
+        perms.push("beichen.proxy.find")
+        perms.push("velocity.command.find")
+        return perms
+    }
+    if canon == "send" {
+        perms.push("beichen.proxy.send")
+        perms.push("velocity.command.send")
+        return perms
+    }
+    if canon == "alert" {
+        perms.push("beichen.proxy.alert")
+        return perms
+    }
+    if canon == "proxy" {
+        perms.push("velocity.command.plugins")
+        perms.push("velocity.command.reload")
+        perms.push("beichen.proxy.admin")
+        return perms
+    }
+    if !is_mod_command(canon) {
+        return perms
+    }
+    perms.push("beichen.mod.$canon")
+    if raw != canon {
+        perms.push("beichen.mod.$raw")
+    }
+    if canon == "ban" {
+        perms.push("ab.ban.perma")
+        perms.push("ab.ban.*")
+        perms.push("ab.all")
+        perms.push("libertybans.ban.do.target.uuid")
+        perms.push("libertybans.ban.do.*")
+        perms.push("libertybans.ban.*")
+        perms.push("libertybans.*")
+        perms.push("beichen.bans.ban")
+        perms.push("beichen.bans.*")
+    } else if canon == "tempban" {
+        perms.push("ab.ban.temp")
+        perms.push("ab.ban.*")
+        perms.push("ab.all")
+        perms.push("libertybans.ban.do.target.uuid")
+        perms.push("libertybans.ban.do.*")
+        perms.push("libertybans.ban.*")
+        perms.push("libertybans.*")
+        perms.push("beichen.bans.tempban")
+        perms.push("beichen.bans.*")
+    } else if canon == "ipban" {
+        perms.push("ab.ipban.perma")
+        perms.push("ab.ipban.*")
+        perms.push("ab.ban.*")
+        perms.push("ab.all")
+        perms.push("libertybans.ban.do.target.ip")
+        perms.push("libertybans.ban.do.*")
+        perms.push("libertybans.ban.*")
+        perms.push("libertybans.*")
+        perms.push("beichen.bans.ipban")
+        perms.push("beichen.bans.*")
+    } else if canon == "tempipban" {
+        perms.push("ab.ipban.temp")
+        perms.push("ab.ipban.*")
+        perms.push("ab.ban.*")
+        perms.push("ab.all")
+        perms.push("libertybans.ban.do.target.ip")
+        perms.push("libertybans.ban.do.*")
+        perms.push("libertybans.ban.*")
+        perms.push("libertybans.*")
+        perms.push("beichen.bans.tempipban")
+        perms.push("beichen.bans.*")
+    } else if canon == "mute" {
+        perms.push("ab.mute.perma")
+        perms.push("ab.mute.*")
+        perms.push("ab.all")
+        perms.push("libertybans.mute.do.target.uuid")
+        perms.push("libertybans.mute.do.*")
+        perms.push("libertybans.mute.*")
+        perms.push("libertybans.*")
+        perms.push("beichen.bans.mute")
+        perms.push("beichen.bans.*")
+    } else if canon == "tempmute" {
+        perms.push("ab.mute.temp")
+        perms.push("ab.mute.*")
+        perms.push("ab.all")
+        perms.push("libertybans.mute.do.target.uuid")
+        perms.push("libertybans.mute.do.*")
+        perms.push("libertybans.mute.*")
+        perms.push("libertybans.*")
+        perms.push("beichen.bans.tempmute")
+        perms.push("beichen.bans.*")
+    } else if canon == "warn" {
+        perms.push("ab.warn.perma")
+        perms.push("ab.warn.*")
+        perms.push("ab.all")
+        perms.push("libertybans.warn.do.*")
+        perms.push("libertybans.warn.*")
+        perms.push("libertybans.*")
+        perms.push("beichen.bans.warn")
+        perms.push("beichen.bans.*")
+    } else if canon == "tempwarn" {
+        perms.push("ab.warn.temp")
+        perms.push("ab.warn.*")
+        perms.push("ab.all")
+        perms.push("libertybans.warn.do.*")
+        perms.push("libertybans.warn.*")
+        perms.push("libertybans.*")
+        perms.push("beichen.bans.tempwarn")
+        perms.push("beichen.bans.*")
+    } else if canon == "kick" {
+        perms.push("ab.kick.use")
+        perms.push("ab.kick.*")
+        perms.push("ab.all")
+        perms.push("libertybans.kick.do.*")
+        perms.push("libertybans.kick.*")
+        perms.push("libertybans.*")
+        perms.push("beichen.bans.kick")
+        perms.push("beichen.bans.*")
+    } else if canon == "unban" {
+        perms.push("ab.ban.undo")
+        perms.push("ab.ipban.undo")
+        perms.push("ab.undo.*")
+        perms.push("ab.all")
+        perms.push("libertybans.unban.*")
+        perms.push("libertybans.ban.undo.*")
+        perms.push("libertybans.ban.*")
+        perms.push("libertybans.*")
+        perms.push("beichen.bans.unban")
+        perms.push("beichen.bans.*")
+    } else if canon == "unmute" {
+        perms.push("ab.mute.undo")
+        perms.push("ab.undo.*")
+        perms.push("ab.all")
+        perms.push("libertybans.unmute.*")
+        perms.push("libertybans.mute.*")
+        perms.push("libertybans.*")
+        perms.push("beichen.bans.unmute")
+        perms.push("beichen.bans.*")
+    } else if canon == "unwarn" {
+        perms.push("ab.warn.undo")
+        perms.push("ab.undo.*")
+        perms.push("ab.all")
+        perms.push("libertybans.unwarn.*")
+        perms.push("libertybans.warn.*")
+        perms.push("libertybans.*")
+        perms.push("beichen.bans.unwarn")
+        perms.push("beichen.bans.*")
+    } else if canon == "check" {
+        perms.push("ab.check")
+        perms.push("ab.all")
+        perms.push("libertybans.list.*")
+        perms.push("libertybans.alts.*")
+        perms.push("libertybans.*")
+        perms.push("beichen.bans.check")
+        perms.push("beichen.bans.*")
+    } else if canon == "history" {
+        perms.push("ab.history")
+        perms.push("ab.all")
+        perms.push("libertybans.list.*")
+        perms.push("libertybans.*")
+        perms.push("beichen.bans.history")
+        perms.push("beichen.bans.*")
+    } else if canon == "warns" {
+        perms.push("ab.warns.own")
+        perms.push("ab.warns.other")
+        perms.push("ab.all")
+        perms.push("libertybans.list.*")
+        perms.push("libertybans.*")
+        perms.push("beichen.bans.warns")
+        perms.push("beichen.bans.*")
+    } else if canon == "banlist" {
+        perms.push("ab.banlist")
+        perms.push("ab.all")
+        perms.push("libertybans.list.*")
+        perms.push("libertybans.*")
+        perms.push("beichen.bans.banlist")
+        perms.push("beichen.bans.*")
+    } else if canon == "changereason" {
+        perms.push("ab.changereason")
+        perms.push("ab.all")
+        perms.push("libertybans.ban.*")
+        perms.push("libertybans.mute.*")
+        perms.push("libertybans.*")
+        perms.push("beichen.bans.changereason")
+        perms.push("beichen.bans.*")
+    } else if canon == "note" {
+        perms.push("ab.note.use")
+        perms.push("ab.all")
+        perms.push("libertybans.note")
+        perms.push("libertybans.*")
+        perms.push("beichen.bans.note")
+        perms.push("beichen.bans.*")
+    } else if canon == "notes" {
+        perms.push("ab.note.view")
+        perms.push("ab.check")
+        perms.push("ab.all")
+        perms.push("libertybans.note")
+        perms.push("libertybans.*")
+        perms.push("beichen.bans.note")
+        perms.push("beichen.bans.*")
+    } else if canon == "delnote" {
+        perms.push("ab.note.delete")
+        perms.push("ab.all")
+        perms.push("libertybans.note")
+        perms.push("libertybans.*")
+        perms.push("beichen.bans.note")
+        perms.push("beichen.bans.*")
+    } else if canon == "alts" {
+        perms.push("beichen.auth.accounts")
+        perms.push("authme.admin.accounts")
+        perms.push("authme.admin")
+        perms.push("libertybans.alts.view")
+        perms.push("libertybans.*")
+        perms.push("ab.check")
+        perms.push("ab.all")
+    }
+    perms.push("beichen.proxy.admin")
+    perms
+}
+
+/// Permission check for in-game proxy commands aligned with Rust:
+/// - Fails closed when permissions are disabled.
+/// - Restricts `stop`/`end`/`shutdown` to stdin console (always `false` in-game).
+/// - Strips leading `/` and namespace prefixes, honors aliases and explicit negations.
+/// - Exact alias negations (`-beichen.proxy.lobby`, `-beichen.proxy.list`) deny without granting alias-only access.
+pub fn PermissionStore.has_command_permission(s: PermissionStore, user: str, cmd: str) -> bool {
+    if !s.enabled {
+        return false
+    }
+    let raw = strip_command_namespace(cmd)
+    let canon = canonical_proxy_name(raw)
+    if canon.is_empty() || canon == "stop" {
+        return false
+    }
+    let perms = command_permission_nodes(raw, canon)
+    if perms.is_empty() {
+        return false
+    }
+    let eff = resolve_effective_perms(s, user)
+    if (canon == "hub" && raw != canon) || (canon == "list" && raw != "glist") {
+        if eff.nodes.lookup("beichen.proxy.$raw") is .Some(false) {
+            return false
+        }
+    }
+    has_any_in_effective(eff, perms)
+}
+
+/// Permission check for staff-only moderation notifications.
+/// Fails closed when permissions are disabled and honors explicit negations.
+pub fn PermissionStore.has_notify_permission(s: PermissionStore, user: str, notify_perm: str) -> bool {
+    if !s.enabled || notify_perm.trim().is_empty() {
+        return false
+    }
+    let perms: Vec<str> = Vec.with_capacity(4u64)
+    perms.push(notify_perm.trim().clone())
+    perms.push("beichen.mod.notify")
+    perms.push("ab.notify.*")
+    perms.push("beichen.proxy.admin")
+    s.has_any_permission(user, perms)
+}
+
+/// Parses a permissions JSON document:
+/// `{"default_group":"default","groups":{"admin":["*"]},"users":{"Alice":["perm"]}}`.
+/// Starts from an empty store so explicit overrides never inherit `defaults()` groups,
+/// and empty, malformed, or oversized input fails closed (no groups, no users).
+/// Call `PermissionStore.defaults()` or `PermissionStore.new(...)` for explicit default fallback.
+pub fn PermissionStore.from_json(enabled: bool, text: str) -> PermissionStore {
+    if text.len() == 0u64 || text.len() > 1_048_576u64 || text.trim().is_empty() {
+        return PermissionStore.empty(enabled, "default")
+    }
+    let store = PermissionStore.empty(enabled, "default")
+    let p = std.json.Pull.new(std.bytes.of_str(text).view_of())
+    let res: Option<()> = try {
+        p.enter_object()?
+        loop {
+            let key_opt = p.next_field_key()?
+            let .Some(key) = key_opt else { break }
+            let key_str = std.text.from_utf8_slice(key) ?? ""
+            if key_str == "default_group" {
+                let v_raw = p.read_str()?
+                let v = std.text.ascii_lower_str(v_raw.trim())
+                if v.len() > 0u64 && v.len() <= 64u64 {
+                    store.default_group = v
+                }
+            } else if key_str == "groups" {
+                let parsed_groups: Map<str, Vec<str>> = Map.new()
+                p.enter_object()?
+                loop {
+                    let gk = p.next_field_key()?
+                    let .Some(gkey) = gk else { break }
+                    let gkey_raw = std.text.from_utf8_slice(gkey) ?? ""
+                    let gname = std.text.ascii_lower_str(gkey_raw.trim())
+                    p.enter_array()?
+                    let perms: Vec<str> = Vec.with_capacity(8u64)
+                    loop {
+                        let kind = p.next_elem_kind()?
+                        if kind is .None {
+                            break
+                        }
+                        let item = p.read_str()?
+                        if item.len() <= 256u64 {
+                            perms.push(item)
+                        }
+                    }
+                    if gname.len() > 0u64 && gname.len() <= 64u64 {
+                        if parsed_groups.lookup(gname.clone()) is .Some(prev) {
+                            for pi in 0..perms.len() {
+                                prev.push(perms[pi].clone())
+                            }
+                            parsed_groups.insert(gname, move prev)
+                        } else {
+                            parsed_groups.insert(gname, move perms)
+                        }
+                    }
+                }
+                store.groups = move parsed_groups
+            } else if key_str == "users" {
+                p.enter_object()?
+                loop {
+                    let uk = p.next_field_key()?
+                    let .Some(ukey) = uk else { break }
+                    let uname = (std.text.from_utf8_slice(ukey) ?? "").trim().clone()
+                    p.enter_array()?
+                    let perms: Vec<str> = Vec.with_capacity(8u64)
+                    loop {
+                        let kind = p.next_elem_kind()?
+                        if kind is .None {
+                            break
+                        }
+                        let item = p.read_str()?
+                        if item.len() <= 256u64 {
+                            perms.push(item)
+                        }
+                    }
+                    if uname.len() > 0u64 && uname.len() <= 64u64 {
+                        store.add_user(uname, perms)
+                    }
+                }
+            } else {
+                p.skip_value()?
+            }
+        }
+        .Some(())
+    } catch {
+        std.json.Bad { .. } => .None
+    }
+    if res is .Some(()) {
+        store
+    } else {
+        PermissionStore.empty(enabled, "default")
+    }
+}

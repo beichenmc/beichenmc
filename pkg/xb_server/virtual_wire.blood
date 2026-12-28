@@ -1,0 +1,886 @@
+/// Real Minecraft 26.4 (protocol 778) wire encoders and watcher broadcasters
+/// for virtual players. All entity-bound updates route strictly to active watchers.
+namespace xb_server
+
+/// Computes base entity flags byte for metadata index 0.
+pub fn vp_entity_flags(vp: VirtualPlayerEntry) -> u8 {
+    let f: u8 = 0u8
+    if vp.fire_ticks > 0i32 { f = f | xb_proto.ENTITY_FLAG_ON_FIRE }
+    if vp.crouching { f = f | xb_proto.ENTITY_FLAG_SHIFT }
+    if vp.sprinting { f = f | xb_proto.ENTITY_FLAG_SPRINTING }
+    f
+}
+
+/// Computes pose ID for metadata index 6.
+pub fn vp_pose(vp: VirtualPlayerEntry) -> i32 {
+    if vp.dead || vp.health <= 0.0f32 {
+        xb_proto.POSE_DYING
+    } else if vp.crouching {
+        xb_proto.POSE_CROUCHING
+    } else {
+        xb_proto.POSE_STANDING
+    }
+}
+
+/// Computes living flags byte for metadata index 8.
+pub fn vp_living_flags(srv: ServerState, vp: VirtualPlayerEntry) -> u8 {
+    let f: u8 = 0u8
+    if vp.using_item {
+        f = f | xb_proto.LIVING_FLAG_USING
+        let main_shield = vp.equipment.len() > 0u64 && is_shield_stack(srv, vp.equipment[0])
+        let off_shield = vp.equipment.len() > 1u64 && is_shield_stack(srv, vp.equipment[1])
+        if !main_shield && off_shield {
+            f = f | xb_proto.LIVING_FLAG_OFFHAND
+        }
+    }
+    f
+}
+
+/// Builds a real `PlayerInfoEntry` for a virtual player profile.
+pub fn vp_make_profile_entry(vp: VirtualPlayerEntry) -> xb_proto.PlayerInfoEntry {
+    let disp: Option<xb_proto.TextComponent> = if vp.has_custom_display && !vp.display_name.is_empty() {
+        .Some(xb_proto.TextComponent.plain(vp.display_name))
+    } else {
+        .None
+    }
+    let props: Vec<xb_proto.ProfileProperty> = []
+    // Only attach signed texture properties; never emit unsigned or fabricated profiles.
+    if !vp.skin_value.is_empty() && !vp.skin_signature.is_empty() {
+        props.push(xb_proto.ProfileProperty {
+            name: "textures",
+            value: vp.skin_value.clone(),
+            signature: .Some(vp.skin_signature.clone()),
+        })
+    }
+    xb_proto.PlayerInfoEntry {
+        profile_id: vp.uuid,
+        name: vp.profile_name.clone(),
+        properties: move props,
+        game_mode: 0i32,
+        listed: vp.listed,
+        latency: 0i32,
+        display_name: move disp,
+        list_order: 0i32,
+        show_hat: true,
+    }
+}
+
+priv fn vp_profile_actions_mask() -> u8 {
+    xb_proto.PI_ADD_PLAYER
+        | xb_proto.PI_UPDATE_GAME_MODE
+        | xb_proto.PI_UPDATE_LISTED
+        | xb_proto.PI_UPDATE_LATENCY
+        | xb_proto.PI_UPDATE_DISPLAY_NAME
+        | xb_proto.PI_UPDATE_LIST_ORDER
+        | xb_proto.PI_UPDATE_HAT
+}
+
+priv fn vp_dim_of(srv: ServerState, eid: i32) -> Option<u8> {
+    if srv.virtual_players.entries.get_view(eid) is .Some(vp) {
+        return .Some(vp.dim)
+    }
+    srv.virtual_players.vp_dims.lookup(eid)
+}
+
+priv fn vp_viewer_matches_dim(srv: ServerState, conn_raw: u64, dim_opt: Option<u8>) -> bool {
+    if !srv.play_conns.contains(conn_raw) {
+        return false
+    }
+    let .Some(vp_dim) = dim_opt else {
+        return true
+    }
+    if !srv.sessions.contains(conn_raw) {
+        return false
+    }
+    s8_dim_to_u8(stage10_player_dim(srv.stage10, conn_raw)) == vp_dim
+}
+
+priv fn vp_has_eligible_watcher(srv: ServerState, eid: i32, dim_opt: Option<u8>) -> bool {
+    let .Some(w) = srv.virtual_players.vp_watchers.get_view(eid) else { return false }
+    let items = w.items_view()
+    for i in 0..items.len() {
+        if vp_viewer_matches_dim(srv, items[i], dim_opt) {
+            return true
+        }
+    }
+    false
+}
+
+/// Encodes `PlayerInfoUpdate` for `vp` into `srv.writer` and sends it to `conn_raw` once.
+pub fn vp_send_player_info_add_to(
+    mut srv: ServerState,
+    mut vp: VirtualPlayerEntry,
+    conn_raw: u64,
+) -> bool needs { xb_net.NetTransport } {
+    if vp.profile_sent_to.contains(conn_raw) {
+        return true
+    }
+    if !srv.play_conns.contains(conn_raw) {
+        return false
+    }
+    srv.writer.clear()
+    let entry = vp_make_profile_entry(vp)
+    let ok = try {
+        xb_proto.PlayerInfoUpdate {
+            actions_mask: vp_profile_actions_mask(),
+            entries: [move entry],
+        }.encode(mut srv.writer)?
+        true
+    } catch {
+        err => {
+            let _ = err
+            false
+        },
+    }
+    if !ok {
+        return false
+    }
+    let sent = send_packet_from_writer(mut srv, xb_net.ConnId { raw: conn_raw }, xb_proto.PLAY_CB_PLAYER_INFO_UPDATE)
+    if sent {
+        let _ = vp.profile_sent_to.insert(conn_raw)
+        let _ = srv.virtual_players.profile_conns.insert(conn_raw)
+    }
+    sent
+}
+
+/// Sends `PlayerInfoRemove` for `vp` to one viewer if it previously received the profile.
+pub fn vp_send_player_info_remove_to(
+    mut srv: ServerState,
+    mut vp: VirtualPlayerEntry,
+    conn_raw: u64,
+) needs { xb_net.NetTransport } {
+    if !vp.profile_sent_to.contains(conn_raw) {
+        return
+    }
+    if !srv.play_conns.contains(conn_raw) {
+        let _ = vp.profile_sent_to.remove(conn_raw)
+        return
+    }
+    srv.writer.clear()
+    xb_proto.PlayerInfoRemove { profile_ids: [vp.uuid] }.encode(mut srv.writer)
+    if send_packet_from_writer(mut srv, xb_net.ConnId { raw: conn_raw }, xb_proto.PLAY_CB_PLAYER_INFO_REMOVE) {
+        let _ = vp.profile_sent_to.remove(conn_raw)
+    }
+}
+
+/// Broadcasts `PlayerInfoUpdate` for a newly spawned listed virtual player to all current Play sessions.
+/// Non-listed virtual players receive `PlayerInfoUpdate` strictly per-viewer right before `AddEntity`.
+pub fn vp_broadcast_player_info_add(
+    mut srv: ServerState,
+    mut vp: VirtualPlayerEntry,
+) needs { xb_net.NetTransport } {
+    if !vp.listed || srv.play_conns.is_empty() {
+        return
+    }
+    srv.writer.clear()
+    let entry = vp_make_profile_entry(vp)
+    let ok = try {
+        xb_proto.PlayerInfoUpdate {
+            actions_mask: vp_profile_actions_mask(),
+            entries: [move entry],
+        }.encode(mut srv.writer)?
+        true
+    } catch {
+        err => {
+            let _ = err
+            false
+        },
+    }
+    if !ok {
+        return
+    }
+    let buf = std.mem.replace(mut srv.tx_buf, std.bytes.Bytes.new())
+    buf.clear()
+    xb_compat.encode_varint(xb_proto.PLAY_CB_PLAYER_INFO_UPDATE.cast_unsigned(), mut buf)
+    buf.push_bytes(srv.writer.view_of())
+    let conns = std.mem.replace(mut srv.virtual_players.conn_buf, [])
+    conns.clear()
+    {
+        let pv = srv.play_conns.items_view()
+        for i in 0..pv.len() {
+            conns.push(pv[i])
+        }
+    }
+    for i in 0..conns.len() {
+        let cid = conns[i]
+        if srv.sessions.contains(cid) && !vp.profile_sent_to.contains(cid) {
+            if send_raw_packet(mut srv, xb_net.ConnId { raw: cid }, buf.view_of()) {
+                let _ = vp.profile_sent_to.insert(cid)
+                let _ = srv.virtual_players.profile_conns.insert(cid)
+            }
+        }
+    }
+    conns.clear()
+    srv.virtual_players.conn_buf = move conns
+    srv.tx_buf = move buf
+}
+
+/// Broadcasts `PlayerInfoRemove` to every still-connected player who received the profile.
+pub fn vp_broadcast_player_info_remove(
+    mut srv: ServerState,
+    uuid: xb_proto.Uuid,
+    sent_to: Set<u64>,
+) needs { xb_net.NetTransport } {
+    if sent_to.is_empty() || srv.play_conns.is_empty() {
+        return
+    }
+    srv.writer.clear()
+    xb_proto.PlayerInfoRemove { profile_ids: [uuid] }.encode(mut srv.writer)
+    let buf = std.mem.replace(mut srv.tx_buf, std.bytes.Bytes.new())
+    buf.clear()
+    xb_compat.encode_varint(xb_proto.PLAY_CB_PLAYER_INFO_REMOVE.cast_unsigned(), mut buf)
+    buf.push_bytes(srv.writer.view_of())
+    let targets = sent_to.items_view()
+    for i in 0..targets.len() {
+        let cid = targets[i]
+        if srv.play_conns.contains(cid) {
+            let _ = send_raw_packet(mut srv, xb_net.ConnId { raw: cid }, buf.view_of())
+        }
+    }
+    srv.tx_buf = move buf
+}
+
+/// Computes equipment armor stats `(armor, toughness, knockback_resistance)` for slots 2..=5.
+pub fn vp_armor_totals(srv: ServerState, vp: VirtualPlayerEntry) -> (f32, f32, f32) {
+    let armor: f32 = 0.0f32
+    let toughness: f32 = 0.0f32
+    let kb_res: f32 = 0.0f32
+    for slot in 2u64..6u64 {
+        if slot < vp.equipment.len() {
+            let st = vp.equipment[slot]
+            if !xb_menu.is_empty(st) {
+                let (a, t, k) = xb_combat.armor_stats_by_name(item_name_by_id(srv, st.item_id))
+                armor += a
+                toughness += t
+                kb_res += k
+            }
+        }
+    }
+    let kb_clamped = xb_math.clamp_finite_f32(kb_res, 0.0f32, 1.0f32)
+    (armor, toughness, kb_clamped)
+}
+
+/// Computes effective main-hand weapon stats for a virtual player.
+pub fn vp_main_weapon_stats(srv: ServerState, vp: VirtualPlayerEntry) -> xb_combat.WeaponStats {
+    if vp.equipment.is_empty() || xb_menu.is_empty(vp.equipment[0]) {
+        return xb_combat.WeaponStats.fist()
+    }
+    weapon_stats_of(srv, vp.equipment[0])
+}
+
+priv fn vp_hash_mix(h: u64, bits: u64) -> u64 {
+    (h ^ bits).wrapping_mul(1099511628211u64)
+}
+
+/// Computes a deterministic hash over all attributes sent for a virtual player.
+pub fn vp_compute_attr_hash(srv: ServerState, vp: VirtualPlayerEntry) -> u64 {
+    let (armor, toughness, kb_res) = vp_armor_totals(srv, vp)
+    let atk_speed = vp_main_weapon_stats(srv, vp).attack_speed.to_f64()
+    let h: u64 = 1469598103934665603u64
+    h = vp_hash_mix(h, armor.to_f64().to_bits())
+    h = vp_hash_mix(h, toughness.to_f64().to_bits())
+    h = vp_hash_mix(h, kb_res.to_f64().to_bits())
+    h = vp_hash_mix(h, atk_speed.to_bits())
+    h = vp_hash_mix(h, vp.max_health.to_f64().to_bits())
+    vp_hash_mix(h, VP_DEFAULT_MOVE_SPEED.to_bits())
+}
+
+/// Builds verified MC 26.4 `UpdateAttributes` snapshots for a virtual player.
+pub fn vp_build_attributes(srv: ServerState, vp: VirtualPlayerEntry) -> Vec<xb_proto.AttributeSnapshot> {
+    let (armor, toughness, kb_res) = vp_armor_totals(srv, vp)
+    let atk_speed = vp_main_weapon_stats(srv, vp).attack_speed.to_f64()
+    let atk_mods: Vec<xb_proto.AttributeModifierWire> = []
+    if atk_speed != 4.0 {
+        atk_mods.push(xb_proto.AttributeModifierWire {
+            id: "minecraft:base_attack_speed",
+            amount: atk_speed - 4.0,
+            op: 0i32,
+        })
+    }
+    let props: Vec<xb_proto.AttributeSnapshot> = Vec.with_capacity(6)
+    props.push(xb_proto.AttributeSnapshot {
+        attr_id: attr_id_or(srv, "minecraft:armor", 1i32),
+        base: armor.to_f64(),
+        modifiers: [],
+    })
+    props.push(xb_proto.AttributeSnapshot {
+        attr_id: attr_id_or(srv, "minecraft:armor_toughness", 2i32),
+        base: toughness.to_f64(),
+        modifiers: [],
+    })
+    props.push(xb_proto.AttributeSnapshot {
+        attr_id: attr_id_or(srv, "minecraft:attack_speed", 5i32),
+        base: 4.0,
+        modifiers: move atk_mods,
+    })
+    props.push(xb_proto.AttributeSnapshot {
+        attr_id: attr_id_or(srv, "minecraft:knockback_resistance", 20i32),
+        // Equipment grants resistance in tenths. Widen the integral units,
+        // not the combat accumulator's binary32 approximation.
+        base: (kb_res * 10.0f32).to_f64() / 10.0,
+        modifiers: [],
+    })
+    props.push(xb_proto.AttributeSnapshot {
+        attr_id: attr_id_or(srv, "minecraft:max_health", 23i32),
+        base: vp.max_health.to_f64(),
+        modifiers: [],
+    })
+    props.push(xb_proto.AttributeSnapshot {
+        attr_id: attr_id_or(srv, "minecraft:movement_speed", 26i32),
+        base: VP_DEFAULT_MOVE_SPEED,
+        modifiers: [],
+    })
+    props
+}
+
+/// Builds full player metadata in strict ascending index order.
+pub fn vp_build_full_metadata(srv: ServerState, vp: VirtualPlayerEntry) -> xb_proto.SetEntityData {
+    let b = xb_proto.EntityDataBuilder.new()
+    b.push_byte(xb_proto.META_ENTITY_FLAGS, vp_entity_flags(vp))
+    b.push_varint(xb_proto.META_AIR_SUPPLY, VP_DEFAULT_AIR_SUPPLY)
+    b.push_pose(xb_proto.META_POSE, vp_pose(vp))
+    b.push_varint(xb_proto.META_TICKS_FROZEN, 0i32)
+    b.push_byte(xb_proto.META_LIVING_FLAGS, vp_living_flags(srv, vp))
+    b.push_float(xb_proto.META_LIVING_HEALTH, vp.health)
+    b.push_humanoid_arm(xb_proto.META_PLAYER_MAIN_HAND, VP_DEFAULT_MAIN_HAND.to_i32())
+    b.push_byte(xb_proto.META_PLAYER_SKIN_PARTS, VP_DEFAULT_SKIN_PARTS)
+    b.push_float(xb_proto.META_PLAYER_ABSORPTION, vp.absorption)
+    b.push_varint(xb_proto.META_PLAYER_SCORE, 0i32)
+    b.finish(vp.entity_id)
+}
+
+/// Builds non-empty equipment entries for initial pairing.
+pub fn vp_build_equipment_entries(srv: ServerState, vp: VirtualPlayerEntry) -> Vec<xb_proto.EquipmentEntry> {
+    let entries: Vec<xb_proto.EquipmentEntry> = Vec.with_capacity(VP_EQUIP_SLOT_COUNT)
+    for slot in 0u64..VP_EQUIP_SLOT_COUNT {
+        if slot < vp.equipment.len() && !xb_menu.is_empty(vp.equipment[slot]) {
+            entries.push(xb_proto.EquipmentEntry {
+                slot: slot.to_u8(),
+                stack: to_wire_item_stack(srv, vp.equipment[slot]),
+            })
+        }
+    }
+    entries
+}
+
+priv fn vp_broadcast_to_watchers_scoped(
+    mut srv: ServerState,
+    eid: i32,
+    dim_opt: Option<u8>,
+    packet_id: i32,
+) needs { xb_net.NetTransport } {
+    if !vp_has_eligible_watcher(srv, eid, dim_opt) {
+        return
+    }
+    let buf = std.mem.replace(mut srv.tx_buf, std.bytes.Bytes.new())
+    buf.clear()
+    xb_compat.encode_varint(packet_id.cast_unsigned(), mut buf)
+    buf.push_bytes(srv.writer.view_of())
+    let conns = std.mem.replace(mut srv.virtual_players.conn_buf, [])
+    conns.clear()
+    if srv.virtual_players.vp_watchers.get_view(eid) is .Some(w) {
+        let items = w.items_view()
+        for i in 0..items.len() {
+            conns.push(items[i])
+        }
+    }
+    for i in 0..conns.len() {
+        let cid = conns[i]
+        if vp_viewer_matches_dim(srv, cid, dim_opt) {
+            let _ = send_raw_packet(mut srv, xb_net.ConnId { raw: cid }, buf.view_of())
+        }
+    }
+    conns.clear()
+    srv.virtual_players.conn_buf = move conns
+    srv.tx_buf = move buf
+}
+
+/// Broadcasts the packet currently encoded in `srv.writer` strictly to same-level active watchers of `eid`.
+pub fn vp_broadcast_to_watchers(
+    mut srv: ServerState,
+    eid: i32,
+    packet_id: i32,
+) needs { xb_net.NetTransport } {
+    vp_broadcast_to_watchers_scoped(mut srv, eid, vp_dim_of(srv, eid), packet_id)
+}
+
+/// Broadcasts the packet in `srv.writer` to same-level watchers of `eid` and optionally one extra
+/// same-level connection (e.g. an attacker or target) without duplicates.
+pub fn vp_broadcast_to_watchers_and_conn(
+    mut srv: ServerState,
+    eid: i32,
+    extra_conn: Option<u64>,
+    packet_id: i32,
+) needs { xb_net.NetTransport } {
+    let dim_opt = vp_dim_of(srv, eid)
+    let has_extra = match extra_conn {
+        .Some(ec) => vp_viewer_matches_dim(srv, ec, dim_opt),
+        .None => false,
+    }
+    let has_watchers = vp_has_eligible_watcher(srv, eid, dim_opt)
+    if !has_watchers && !has_extra {
+        return
+    }
+    let buf = std.mem.replace(mut srv.tx_buf, std.bytes.Bytes.new())
+    buf.clear()
+    xb_compat.encode_varint(packet_id.cast_unsigned(), mut buf)
+    buf.push_bytes(srv.writer.view_of())
+    let conns = std.mem.replace(mut srv.virtual_players.conn_buf, [])
+    conns.clear()
+    let extra_sent = false
+    let extra_raw = extra_conn ?? 0u64
+    if srv.virtual_players.vp_watchers.get_view(eid) is .Some(w) {
+        let items = w.items_view()
+        for i in 0..items.len() {
+            let cid = items[i]
+            if has_extra && cid == extra_raw {
+                extra_sent = true
+            }
+            conns.push(cid)
+        }
+    }
+    for i in 0..conns.len() {
+        let cid = conns[i]
+        if vp_viewer_matches_dim(srv, cid, dim_opt) {
+            let _ = send_raw_packet(mut srv, xb_net.ConnId { raw: cid }, buf.view_of())
+        }
+    }
+    if has_extra && !extra_sent {
+        let _ = send_raw_packet(mut srv, xb_net.ConnId { raw: extra_raw }, buf.view_of())
+    }
+    conns.clear()
+    srv.virtual_players.conn_buf = move conns
+    srv.tx_buf = move buf
+}
+
+/// Sends a sound packet scoped strictly to watchers of `eid` (plus optional extra connection).
+pub fn vp_broadcast_sound(
+    mut srv: ServerState,
+    eid: i32,
+    extra_conn: Option<u64>,
+    sound_id: str,
+    x: f64,
+    y: f64,
+    z: f64,
+    volume: f32,
+    pitch: f32,
+) needs { xb_net.NetTransport } {
+    let holder = xb_proto.SoundEventHolder.inline(sound_id)
+    let pkt = xb_proto.SoundPacket.at(
+        move holder,
+        xb_proto.SOUND_SRC_PLAYERS,
+        x,
+        y,
+        z,
+        volume,
+        pitch,
+        sound_seed(srv),
+    )
+    srv.writer.clear()
+    pkt.encode(mut srv.writer)
+    vp_broadcast_to_watchers_and_conn(mut srv, eid, extra_conn, xb_proto.PLAY_CB_SOUND)
+}
+
+/// Sends a balanced spawn bundle (`AddEntity`, `SetEntityData`, `UpdateAttributes`,
+/// optional `SetEquipment`, `RotateHead`) to one newly tracking viewer.
+pub fn vp_send_spawn_bundle_to(
+    mut srv: ServerState,
+    conn_raw: u64,
+    mut vp: VirtualPlayerEntry,
+) -> bool needs { xb_net.NetTransport } {
+    if !vp_send_player_info_add_to(mut srv, mut vp, conn_raw) {
+        return false
+    }
+    let conn_id = xb_net.ConnId { raw: conn_raw }
+    let y_byte = xb_proto.pack_angle_byte(vp.yaw)
+    let x_byte = xb_proto.pack_angle_byte(vp.pitch)
+
+    srv.writer.clear()
+    if !send_packet_from_writer(mut srv, conn_id, xb_proto.PLAY_CB_BUNDLE_DELIMITER) {
+        if !vp.listed {
+            vp_send_player_info_remove_to(mut srv, mut vp, conn_raw)
+        }
+        return false
+    }
+
+    srv.writer.clear()
+    xb_proto.AddEntity {
+        id: vp.entity_id,
+        uuid: vp.uuid,
+        entity_type: srv.player_entity_type_id,
+        x: vp.x,
+        y: vp.y,
+        z: vp.z,
+        vx: 0.0,
+        vy: 0.0,
+        vz: 0.0,
+        x_rot: x_byte,
+        y_rot: y_byte,
+        y_head_rot: y_byte,
+        data: 0i32,
+    }.encode(mut srv.writer)
+    if !send_packet_from_writer(mut srv, conn_id, xb_proto.PLAY_CB_ADD_ENTITY) {
+        srv.writer.clear()
+        let _ = send_packet_from_writer(mut srv, conn_id, xb_proto.PLAY_CB_BUNDLE_DELIMITER)
+        if !vp.listed {
+            vp_send_player_info_remove_to(mut srv, mut vp, conn_raw)
+        }
+        return false
+    }
+
+    srv.writer.clear()
+    vp_build_full_metadata(srv, vp).encode(mut srv.writer)
+    let _ = send_packet_from_writer(mut srv, conn_id, xb_proto.PLAY_CB_SET_ENTITY_DATA)
+
+    let attrs = vp_build_attributes(srv, vp)
+    srv.writer.clear()
+    xb_proto.UpdateAttributes {
+        entity_id: vp.entity_id,
+        properties: move attrs,
+    }.encode(mut srv.writer)
+    let _ = send_packet_from_writer(mut srv, conn_id, xb_proto.PLAY_CB_UPDATE_ATTRIBUTES)
+
+    let eq_entries = vp_build_equipment_entries(srv, vp)
+    if !eq_entries.is_empty() {
+        srv.writer.clear()
+        let enc_ok = try {
+            xb_proto.SetEquipment {
+                entity_id: vp.entity_id,
+                entries: move eq_entries,
+            }.encode(mut srv.writer)?
+            true
+        } catch {
+            err => {
+                let _ = err
+                false
+            },
+        }
+        if enc_ok {
+            let _ = send_packet_from_writer(mut srv, conn_id, xb_proto.PLAY_CB_SET_EQUIPMENT)
+        }
+    }
+
+    srv.writer.clear()
+    xb_proto.RotateHead {
+        entity_id: vp.entity_id,
+        y_head_rot: y_byte,
+    }.encode(mut srv.writer)
+    let _ = send_packet_from_writer(mut srv, conn_id, xb_proto.PLAY_CB_ROTATE_HEAD)
+
+    srv.writer.clear()
+    if !send_packet_from_writer(mut srv, conn_id, xb_proto.PLAY_CB_BUNDLE_DELIMITER) {
+        vp_send_remove_entity_to(mut srv, conn_raw, vp.entity_id)
+        if !vp.listed {
+            vp_send_player_info_remove_to(mut srv, mut vp, conn_raw)
+        }
+        return false
+    }
+    true
+}
+
+/// Sends `RemoveEntities` for `eid` to one connected viewer.
+pub fn vp_send_remove_entity_to(
+    mut srv: ServerState,
+    conn_raw: u64,
+    eid: i32,
+) needs { xb_net.NetTransport } {
+    if !srv.play_conns.contains(conn_raw) {
+        return
+    }
+    srv.writer.clear()
+    xb_proto.RemoveEntities { entity_ids: [eid] }.encode(mut srv.writer)
+    let _ = send_packet_from_writer(mut srv, xb_net.ConnId { raw: conn_raw }, xb_proto.PLAY_CB_REMOVE_ENTITIES)
+}
+
+/// Broadcasts `RemoveEntities` for `eid` to all connected watchers of `eid` regardless of dimension.
+pub fn vp_broadcast_remove_entity(
+    mut srv: ServerState,
+    eid: i32,
+) needs { xb_net.NetTransport } {
+    srv.writer.clear()
+    xb_proto.RemoveEntities { entity_ids: [eid] }.encode(mut srv.writer)
+    vp_broadcast_to_watchers_scoped(mut srv, eid, .None, xb_proto.PLAY_CB_REMOVE_ENTITIES)
+}
+
+/// Diffs and broadcasts changed metadata fields in ascending index order.
+pub fn vp_broadcast_metadata_diff(
+    mut srv: ServerState,
+    mut vp: VirtualPlayerEntry,
+) needs { xb_net.NetTransport } {
+    let flags = vp_entity_flags(vp)
+    let pose = vp_pose(vp)
+    let living = vp_living_flags(srv, vp)
+    let hp = vp.health
+    let abs = vp.absorption
+
+    let d_flags = flags != vp.last_sent_entity_flags
+    let d_pose = pose != vp.last_sent_pose
+    let d_living = living != vp.last_sent_living_flags
+    let d_hp = hp != vp.last_sent_health
+    let d_abs = abs != vp.last_sent_absorption
+    if !d_flags && !d_pose && !d_living && !d_hp && !d_abs {
+        return
+    }
+
+    let b = xb_proto.EntityDataBuilder.new()
+    if d_flags { b.push_byte(xb_proto.META_ENTITY_FLAGS, flags) }
+    if d_pose { b.push_pose(xb_proto.META_POSE, pose) }
+    if d_living { b.push_byte(xb_proto.META_LIVING_FLAGS, living) }
+    if d_hp { b.push_float(xb_proto.META_LIVING_HEALTH, hp) }
+    if d_abs { b.push_float(xb_proto.META_PLAYER_ABSORPTION, abs) }
+    srv.writer.clear()
+    b.finish(vp.entity_id).encode(mut srv.writer)
+    vp_broadcast_to_watchers_scoped(mut srv, vp.entity_id, .Some(vp.dim), xb_proto.PLAY_CB_SET_ENTITY_DATA)
+
+    vp.last_sent_entity_flags = flags
+    vp.last_sent_pose = pose
+    vp.last_sent_living_flags = living
+    vp.last_sent_health = hp
+    vp.last_sent_absorption = abs
+}
+
+/// Broadcasts `UpdateAttributes` only when the virtual player's attribute snapshot hash changed.
+pub fn vp_broadcast_attributes_if_changed(
+    mut srv: ServerState,
+    mut vp: VirtualPlayerEntry,
+) needs { xb_net.NetTransport } {
+    let h = vp_compute_attr_hash(srv, vp)
+    if h == vp.last_sent_attr_hash {
+        return
+    }
+    let attrs = vp_build_attributes(srv, vp)
+    srv.writer.clear()
+    xb_proto.UpdateAttributes {
+        entity_id: vp.entity_id,
+        properties: move attrs,
+    }.encode(mut srv.writer)
+    vp_broadcast_to_watchers_scoped(mut srv, vp.entity_id, .Some(vp.dim), xb_proto.PLAY_CB_UPDATE_ATTRIBUTES)
+    vp.last_sent_attr_hash = h
+}
+
+/// Broadcasts one changed `SetEquipment` slot to watchers.
+pub fn vp_broadcast_equipment_slot(
+    mut srv: ServerState,
+    eid: i32,
+    wire_slot: u8,
+    move wire_stack: xb_proto.WireItemStack,
+) needs { xb_net.NetTransport } {
+    if !vp_has_eligible_watcher(srv, eid, vp_dim_of(srv, eid)) {
+        return
+    }
+    srv.writer.clear()
+    let enc_ok = try {
+        xb_proto.SetEquipment {
+            entity_id: eid,
+            entries: [xb_proto.EquipmentEntry { slot: wire_slot, stack: move wire_stack }],
+        }.encode(mut srv.writer)?
+        true
+    } catch {
+        err => {
+            let _ = err
+            false
+        },
+    }
+    if enc_ok {
+        vp_broadcast_to_watchers(mut srv, eid, xb_proto.PLAY_CB_SET_EQUIPMENT)
+    }
+}
+
+/// Broadcasts delta-quantized movement (1/4096 block steps) and head rotation to watchers.
+pub fn vp_broadcast_move(
+    mut srv: ServerState,
+    entity_id: i32,
+    x: f64,
+    y: f64,
+    z: f64,
+    yaw: f32,
+    pitch: f32,
+    on_ground: bool,
+    pos_changed: bool,
+    rot_changed: bool,
+    ground_changed: bool,
+) needs { xb_net.NetTransport } {
+    if !vp_has_eligible_watcher(srv, entity_id, vp_dim_of(srv, entity_id)) {
+        let _ = srv.player_move_base.remove(entity_id)
+        return
+    }
+    let qx = xb_math.floor_f64_i64(x * 4096.0 + 0.5)
+    let qy = xb_math.floor_f64_i64(y * 4096.0 + 0.5)
+    let qz = xb_math.floor_f64_i64(z * 4096.0 + 0.5)
+    let near = false
+    let step_x: i64 = 0
+    let step_y: i64 = 0
+    let step_z: i64 = 0
+    if srv.player_move_base.lookup(entity_id) is .Some((bx, by, bz, was_on_ground)) {
+        step_x = qx - bx
+        step_y = qy - by
+        step_z = qz - bz
+        near = was_on_ground == on_ground
+            && step_x >= -32768 && step_x <= 32767
+            && step_y >= -32768 && step_y <= 32767
+            && step_z >= -32768 && step_z <= 32767
+    }
+    srv.player_move_base.insert(entity_id, (qx, qy, qz, on_ground))
+    srv.writer.clear()
+    if !near {
+        xb_proto.EntityPositionSync {
+            id: entity_id,
+            position: xb_proto.PositionPath.Linear { x, y, z },
+            y_rot: yaw,
+            x_rot: pitch,
+            y_head_rot: yaw,
+            on_ground,
+        }.encode(mut srv.writer)
+        vp_broadcast_to_watchers(mut srv, entity_id, xb_proto.PLAY_CB_ENTITY_POSITION_SYNC)
+    } else if !pos_changed && (rot_changed || ground_changed) {
+        xb_proto.MoveEntityRot {
+            entity_id,
+            on_ground,
+            y_rot: xb_proto.pack_angle_byte(yaw),
+            x_rot: xb_proto.pack_angle_byte(pitch),
+        }.encode(mut srv.writer)
+        vp_broadcast_to_watchers(mut srv, entity_id, xb_proto.PLAY_CB_MOVE_ENTITY_ROT)
+    } else if rot_changed {
+        xb_proto.MoveEntityPosRot {
+            entity_id,
+            delta: .Linear { xa: step_x.to_i16(), ya: step_y.to_i16(), za: step_z.to_i16() },
+            y_rot: xb_proto.pack_angle_byte(yaw),
+            x_rot: xb_proto.pack_angle_byte(pitch),
+            on_ground,
+        }.encode(mut srv.writer)
+        vp_broadcast_to_watchers(mut srv, entity_id, xb_proto.PLAY_CB_MOVE_ENTITY_POS_ROT)
+    } else {
+        xb_proto.MoveEntityPos {
+            entity_id,
+            delta: .Linear { xa: step_x.to_i16(), ya: step_y.to_i16(), za: step_z.to_i16() },
+            on_ground,
+        }.encode(mut srv.writer)
+        vp_broadcast_to_watchers(mut srv, entity_id, xb_proto.PLAY_CB_MOVE_ENTITY_POS)
+    }
+    if rot_changed {
+        srv.writer.clear()
+        xb_proto.RotateHead {
+            entity_id,
+            y_head_rot: xb_proto.pack_angle_byte(yaw),
+        }.encode(mut srv.writer)
+        vp_broadcast_to_watchers(mut srv, entity_id, xb_proto.PLAY_CB_ROTATE_HEAD)
+    }
+}
+
+/// Broadcasts `SwingAnimation` for a virtual player strictly to watchers.
+pub fn vp_broadcast_swing(
+    mut srv: ServerState,
+    entity_id: i32,
+    hand: i32,
+) needs { xb_net.NetTransport } {
+    srv.writer.clear()
+    xb_proto.SwingAnimation {
+        entity_id,
+        hand,
+        animation_type: xb_proto.SWING_ANIMATION_WHACK,
+        duration: xb_proto.SWING_ANIMATION_DEFAULT_DURATION,
+    }.encode(mut srv.writer)
+    vp_broadcast_to_watchers(mut srv, entity_id, xb_proto.PLAY_CB_SWING_ANIMATION)
+}
+
+/// Broadcasts `SetEntityMotion` knockback velocity strictly to watchers.
+pub fn vp_broadcast_motion(
+    mut srv: ServerState,
+    entity_id: i32,
+    vx: f64,
+    vy: f64,
+    vz: f64,
+) needs { xb_net.NetTransport } {
+    srv.writer.clear()
+    xb_proto.SetEntityMotion { id: entity_id, vx, vy, vz }.encode(mut srv.writer)
+    vp_broadcast_to_watchers(mut srv, entity_id, xb_proto.PLAY_CB_SET_ENTITY_MOTION)
+}
+
+/// Broadcasts hurt animation, damage event, and optional crit/magic particles.
+pub fn vp_broadcast_hurt_feedback(
+    mut srv: ServerState,
+    victim_eid: i32,
+    attacker_conn: Option<u64>,
+    attacker_eid: i32,
+    attacker_x: f64,
+    attacker_y: f64,
+    attacker_z: f64,
+    attacker_yaw: f32,
+    is_crit: bool,
+    has_magic: bool,
+) needs { xb_net.NetTransport } {
+    srv.writer.clear()
+    xb_proto.HurtAnimation { entity_id: victim_eid, yaw: attacker_yaw }.encode(mut srv.writer)
+    vp_broadcast_to_watchers_and_conn(mut srv, victim_eid, attacker_conn, xb_proto.PLAY_CB_HURT_ANIMATION)
+
+    let dtype_id = damage_type_wire_id(srv, .PlayerAttack)
+    srv.writer.clear()
+    xb_proto.DamageEvent {
+        entity_id: victim_eid,
+        source_type: dtype_id,
+        source_cause_id: attacker_eid,
+        source_direct_id: attacker_eid,
+        source_position: .Some(xb_proto.WireVec3 { x: attacker_x, y: attacker_y, z: attacker_z }),
+    }.encode(mut srv.writer)
+    vp_broadcast_to_watchers_and_conn(mut srv, victim_eid, attacker_conn, xb_proto.PLAY_CB_DAMAGE_EVENT)
+
+    if is_crit {
+        srv.writer.clear()
+        xb_proto.Animate { entity_id: victim_eid, action: xb_proto.ANIMATE_CRIT }.encode(mut srv.writer)
+        vp_broadcast_to_watchers_and_conn(mut srv, victim_eid, attacker_conn, xb_proto.PLAY_CB_ANIMATE)
+    }
+    if has_magic {
+        srv.writer.clear()
+        xb_proto.Animate { entity_id: victim_eid, action: xb_proto.ANIMATE_MAGIC_CRIT }.encode(mut srv.writer)
+        vp_broadcast_to_watchers_and_conn(mut srv, victim_eid, attacker_conn, xb_proto.PLAY_CB_ANIMATE)
+    }
+}
+
+/// Broadcasts shield block sound and optional shield break entity event (status 30) and sound.
+/// Matches Vanilla 26.4.1 `BlocksAttacks.onBlocked`: no entity status 29.
+pub fn vp_broadcast_shield_feedback(
+    mut srv: ServerState,
+    victim_eid: i32,
+    attacker_conn: Option<u64>,
+    x: f64,
+    y: f64,
+    z: f64,
+    disabled: bool,
+) needs { xb_net.NetTransport } {
+    vp_broadcast_sound(mut srv, victim_eid, attacker_conn, "minecraft:item.shield.block", x, y, z, 1.0f32, 1.0f32)
+    if disabled {
+        srv.writer.clear()
+        xb_proto.EntityEvent { entity_id: victim_eid, event_id: xb_proto.ENTITY_EVENT_SHIELD_BREAK }.encode(mut srv.writer)
+        vp_broadcast_to_watchers_and_conn(mut srv, victim_eid, attacker_conn, xb_proto.PLAY_CB_ENTITY_EVENT)
+        vp_broadcast_sound(mut srv, victim_eid, attacker_conn, "minecraft:item.shield.break", x, y, z, 1.0f32, 1.0f32)
+    }
+}
+
+/// Broadcasts Totem of Undying entity event (35) and sound to watchers and optional extra connection.
+pub fn vp_broadcast_totem_feedback(
+    mut srv: ServerState,
+    victim_eid: i32,
+    extra_conn: Option<u64>,
+    x: f64,
+    y: f64,
+    z: f64,
+) needs { xb_net.NetTransport } {
+    srv.writer.clear()
+    xb_proto.EntityEvent { entity_id: victim_eid, event_id: xb_proto.ENTITY_EVENT_TOTEM }.encode(mut srv.writer)
+    vp_broadcast_to_watchers_and_conn(mut srv, victim_eid, extra_conn, xb_proto.PLAY_CB_ENTITY_EVENT)
+    vp_broadcast_sound(mut srv, victim_eid, extra_conn, "minecraft:item.totem.use", x, y, z, 1.0f32, 1.0f32)
+}
+
+/// Broadcasts death entity event and death sound strictly to watchers.
+pub fn vp_broadcast_death_feedback(
+    mut srv: ServerState,
+    victim_eid: i32,
+    x: f64,
+    y: f64,
+    z: f64,
+) needs { xb_net.NetTransport } {
+    srv.writer.clear()
+    xb_proto.EntityEvent { entity_id: victim_eid, event_id: xb_proto.ENTITY_EVENT_DEATH }.encode(mut srv.writer)
+    vp_broadcast_to_watchers(mut srv, victim_eid, xb_proto.PLAY_CB_ENTITY_EVENT)
+    vp_broadcast_sound(mut srv, victim_eid, .None, "minecraft:entity.player.death", x, y, z, 1.0f32, 1.0f32)
+}

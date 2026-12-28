@@ -180,6 +180,122 @@ pub struct ImbueRecipe {
     pub result_count: u8,
 }
 
+/// Component-aware ingredient matcher for dynamically registered custom recipes.
+pub struct CustomIngredient {
+    /// Allowed vanilla item IDs (resolved from item name or `#tag`).
+    pub item_ids: Vec<u32>,
+    /// Required `beichen:item_id` value inside `minecraft:custom_data` when non-empty.
+    pub custom_item_id: str,
+    /// When true, reject stacks that carry any `beichen:item_id` in `minecraft:custom_data`.
+    pub require_vanilla_only: bool,
+    /// Optional item tag name (e.g. `minecraft:planks`) for recipe book displays.
+    pub tag: str,
+}
+
+pub fn CustomIngredient.empty() -> CustomIngredient {
+    CustomIngredient {
+        item_ids: [],
+        custom_item_id: "",
+        require_vanilla_only: false,
+        tag: "",
+    }
+}
+
+pub fn clone_custom_ingredient(ing: CustomIngredient) -> CustomIngredient {
+    let ids: Vec<u32> = Vec.with_capacity(ing.item_ids.len())
+    for i in 0..ing.item_ids.len() {
+        ids.push(ing.item_ids[i])
+    }
+    CustomIngredient {
+        item_ids: move ids,
+        custom_item_id: ing.custom_item_id.clone(),
+        require_vanilla_only: ing.require_vanilla_only,
+        tag: ing.tag.clone(),
+    }
+}
+
+pub fn custom_ingredient_is_empty(ing: CustomIngredient) -> bool {
+    ing.item_ids.is_empty()
+}
+
+pub fn custom_ingredient_to_choice(ing: CustomIngredient) -> IngredientChoice {
+    let ids: Vec<u32> = Vec.with_capacity(ing.item_ids.len())
+    for i in 0..ing.item_ids.len() {
+        ids.push(ing.item_ids[i])
+    }
+    IngredientChoice { item_ids: move ids, tag: ing.tag.clone() }
+}
+
+priv fn stack_custom_item_id(stack: ItemStack) -> Option<str> {
+    if is_empty(stack) {
+        return .None
+    }
+    let .Some(.Compound(data)) = stack.components.get_view("minecraft:custom_data") else {
+        return .None
+    }
+    data.get_str("beichen:item_id")
+}
+
+pub fn custom_ingredient_matches(ing: CustomIngredient, stack: ItemStack) -> bool {
+    if is_empty(stack) || ing.item_ids.is_empty() {
+        return false
+    }
+    let id_ok = false
+    for i in 0..ing.item_ids.len() {
+        if ing.item_ids[i] == stack.item_id {
+            id_ok = true
+            break
+        }
+    }
+    if !id_ok {
+        return false
+    }
+    if !ing.custom_item_id.is_empty() {
+        return stack_custom_item_id(stack) == .Some(ing.custom_item_id.clone())
+    }
+    if ing.require_vanilla_only {
+        return stack_custom_item_id(stack).is_none()
+    }
+    true
+}
+
+/// Live custom crafting recipe entry stored directly in `RecipeBook`.
+/// Supports exact component-bearing result stacks and component-aware ingredients.
+pub struct CustomRecipeEntry {
+    pub id: str,
+    pub owner: str,
+    /// `"shaped"` or `"shapeless"`.
+    pub kind: str,
+    pub width: u64,
+    pub height: u64,
+    pub pattern: Vec<CustomIngredient>,
+    pub ingredients: Vec<CustomIngredient>,
+    pub result: ItemStack,
+    pub enabled: bool,
+}
+
+pub fn clone_custom_recipe_entry(entry: CustomRecipeEntry) -> CustomRecipeEntry {
+    let pat: Vec<CustomIngredient> = Vec.with_capacity(entry.pattern.len())
+    for i in 0..entry.pattern.len() {
+        pat.push(clone_custom_ingredient(entry.pattern[i]))
+    }
+    let ings: Vec<CustomIngredient> = Vec.with_capacity(entry.ingredients.len())
+    for i in 0..entry.ingredients.len() {
+        ings.push(clone_custom_ingredient(entry.ingredients[i]))
+    }
+    CustomRecipeEntry {
+        id: entry.id.clone(),
+        owner: entry.owner.clone(),
+        kind: entry.kind.clone(),
+        width: entry.width,
+        height: entry.height,
+        pattern: move pat,
+        ingredients: move ings,
+        result: clone_stack(entry.result),
+        enabled: entry.enabled,
+    }
+}
+
 /// Recipe metadata used by the recipe book (category/group/notification).
 pub struct RecipeMeta {
     pub category: str,
@@ -221,6 +337,12 @@ pub struct RecipeBook {
     pub item_unlocks: Map<u32, Vec<str>>,
     /// Single-source Vanilla 26.4.1 engine data loaded alongside the book (`.None` in fallback mode).
     pub engine: Option<RegData>,
+    /// Live dynamically registered custom crafting recipes (checked before vanilla).
+    pub custom_recipes: Vec<CustomRecipeEntry>,
+    /// Recipe IDs (vanilla or custom) disabled at runtime.
+    pub disabled_recipes: Set<str>,
+    /// Monotonic counter incremented on every live recipe mutation.
+    pub generation: u64,
 }
 
 pub fn RecipeBook.empty() -> RecipeBook {
@@ -250,7 +372,152 @@ pub fn RecipeBook.empty() -> RecipeBook {
         unlock_items: Map.new(),
         item_unlocks: Map.new(),
         engine: .None,
+        custom_recipes: [],
+        disabled_recipes: Set.new(),
+        generation: 0u64,
     }
+}
+
+/// Finds the index of a custom recipe entry by ID.
+pub fn RecipeBook.find_custom_recipe_by_id(book: RecipeBook, id: str) -> Option<u64> {
+    for i in 0..book.custom_recipes.len() {
+        if book.custom_recipes[i].id == id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Returns `true` when `id` is currently disabled (vanilla or custom).
+pub fn RecipeBook.is_recipe_disabled(book: RecipeBook, id: str) -> bool {
+    book.disabled_recipes.contains(id)
+}
+
+/// Inserts or replaces a live custom recipe entry, rebuilds recipe book displays,
+/// and bumps `book.generation`. Rejects empty IDs, empty results, and invalid shapes.
+pub fn RecipeBook.upsert_custom_recipe(mut book: RecipeBook, entry: CustomRecipeEntry) -> bool {
+    if entry.id.is_empty() || is_empty(entry.result) {
+        return false
+    }
+    if entry.kind == "shaped" {
+        if entry.width == 0u64 || entry.height == 0u64 || entry.width > 3u64 || entry.height > 3u64 {
+            return false
+        }
+        if entry.pattern.len() != entry.width * entry.height {
+            return false
+        }
+        let has_any = false
+        for i in 0..entry.pattern.len() {
+            if !custom_ingredient_is_empty(entry.pattern[i]) {
+                has_any = true
+                break
+            }
+        }
+        if !has_any {
+            return false
+        }
+    } else if entry.kind == "shapeless" {
+        if entry.ingredients.is_empty() || entry.ingredients.len() > 9u64 {
+            return false
+        }
+        for i in 0..entry.ingredients.len() {
+            if custom_ingredient_is_empty(entry.ingredients[i]) {
+                return false
+            }
+        }
+    } else {
+        return false
+    }
+    let id = entry.id.clone()
+    let owned = clone_custom_recipe_entry(entry)
+    let _ = book.disabled_recipes.remove(id)
+    if book.find_custom_recipe_by_id(id) is .Some(idx) {
+        book.custom_recipes[idx] = move owned
+    } else {
+        book.custom_recipes.push(move owned)
+    }
+    if !entry.enabled {
+        book.disabled_recipes.insert(id)
+    }
+    book.generation += 1u64
+    rb_build_displays(mut book)
+    true
+}
+
+/// Removes a custom recipe by ID, rebuilds recipe book displays, and bumps `book.generation`.
+pub fn RecipeBook.remove_custom_recipe(mut book: RecipeBook, id: str) -> bool {
+    let found = false
+    let kept: Vec<CustomRecipeEntry> = Vec.with_capacity(book.custom_recipes.len())
+    for i in 0..book.custom_recipes.len() {
+        let entry = book.custom_recipes[i]
+        if entry.id == id {
+            found = true
+        } else {
+            kept.push(clone_custom_recipe_entry(entry))
+        }
+    }
+    if !found {
+        return false
+    }
+    book.custom_recipes = move kept
+    let _ = book.disabled_recipes.remove(id)
+    book.generation += 1u64
+    rb_build_displays(mut book)
+    true
+}
+
+/// Enables or disables any recipe ID (vanilla or custom), rebuilds displays, and bumps generation.
+pub fn RecipeBook.set_recipe_enabled(mut book: RecipeBook, id: str, enabled: bool) -> bool {
+    if id.is_empty() {
+        return false
+    }
+    let changed = false
+    if book.find_custom_recipe_by_id(id) is .Some(idx) {
+        if book.custom_recipes[idx].enabled != enabled {
+            book.custom_recipes[idx].enabled = enabled
+            changed = true
+        }
+    }
+    if enabled {
+        if book.disabled_recipes.remove(id) {
+            changed = true
+        }
+    } else {
+        if book.disabled_recipes.insert(id.clone()) {
+            changed = true
+        }
+    }
+    if changed {
+        book.generation += 1u64
+        rb_build_displays(mut book)
+    }
+    changed
+}
+
+/// Removes all custom recipes owned by `owner`, returning the removed IDs.
+pub fn RecipeBook.remove_custom_recipes_by_owner(mut book: RecipeBook, owner: str) -> Vec<str> {
+    let removed: Vec<str> = []
+    if owner.is_empty() || book.custom_recipes.is_empty() {
+        return removed
+    }
+    let kept: Vec<CustomRecipeEntry> = Vec.with_capacity(book.custom_recipes.len())
+    for i in 0..book.custom_recipes.len() {
+        let entry = book.custom_recipes[i]
+        if entry.owner == owner {
+            removed.push(entry.id.clone())
+        } else {
+            kept.push(clone_custom_recipe_entry(entry))
+        }
+    }
+    if !removed.is_empty() {
+        for i in 0..removed.len() {
+            let _ = book.disabled_recipes.remove(removed[i])
+        }
+        book.custom_recipes = move kept
+        book.generation += 1u64
+        rb_build_displays(mut book)
+    }
+    removed
 }
 
 /// `Item.getCraftingRemainder`: five registered item properties
@@ -1445,9 +1712,117 @@ priv fn match_shapeless_backtrack(
     false
 }
 
-/// Matches a crafting grid (`width` x `height`). When `book.engine` is loaded,
-/// delegates directly to the single-source Vanilla 26.4.1 `menu_engine` matcher
-/// covering all 16 recipe kinds and component patches.
+priv fn custom_shaped_matches(
+    r: CustomRecipeEntry,
+    width: u64,
+    grid: [ItemStack],
+    min_x: u64,
+    min_y: u64,
+    mirror: bool,
+) -> bool {
+    for y in 0..r.height {
+        for x in 0..r.width {
+            let px = if mirror { r.width - 1 - x } else { x }
+            let ing = r.pattern[y * r.width + px]
+            let cell = grid[(min_y + y) * width + (min_x + x)]
+            if custom_ingredient_is_empty(ing) {
+                if !is_empty(cell) {
+                    return false
+                }
+            } else {
+                if !custom_ingredient_matches(ing, cell) {
+                    return false
+                }
+            }
+        }
+    }
+    true
+}
+
+priv fn match_custom_shapeless_backtrack(
+    ingredients: [CustomIngredient],
+    present: [ItemStack],
+    idx: u64,
+    mut used: Vec<bool>,
+) -> bool {
+    if idx == ingredients.len() {
+        return true
+    }
+    let ing = ingredients[idx]
+    for i in 0..present.len() {
+        if !used[i] && custom_ingredient_matches(ing, present[i]) {
+            used[i] = true
+            if match_custom_shapeless_backtrack(ingredients, present, idx + 1, mut used) {
+                return true
+            }
+            used[i] = false
+        }
+    }
+    false
+}
+
+/// Finds the first enabled custom recipe matching `grid`, checking component tags strictly.
+pub fn match_custom_recipe_idx(
+    book: RecipeBook,
+    width: u64,
+    height: u64,
+    grid: [ItemStack],
+) -> Option<u64> {
+    if book.custom_recipes.is_empty() || width == 0 || height == 0 || grid.len() < width * height {
+        return .None
+    }
+    let min_x = width
+    let max_x: u64 = 0
+    let min_y = height
+    let max_y: u64 = 0
+    let present: Vec<ItemStack> = []
+    for y in 0..height {
+        for x in 0..width {
+            let s = grid[y * width + x]
+            if !is_empty(s) {
+                if present.is_empty() || x < min_x { min_x = x }
+                if present.is_empty() || x > max_x { max_x = x }
+                if present.is_empty() || y < min_y { min_y = y }
+                if present.is_empty() || y > max_y { max_y = y }
+                present.push(clone_stack(s))
+            }
+        }
+    }
+    if present.is_empty() {
+        return .None
+    }
+    let box_w = max_x - min_x + 1
+    let box_h = max_y - min_y + 1
+    for i in 0..book.custom_recipes.len() {
+        let r = book.custom_recipes[i]
+        if !r.enabled || book.disabled_recipes.contains(r.id) || is_empty(r.result) {
+            continue
+        }
+        if r.kind == "shaped" {
+            if r.width == box_w && r.height == box_h {
+                if custom_shaped_matches(r, width, grid, min_x, min_y, false)
+                    || custom_shaped_matches(r, width, grid, min_x, min_y, true) {
+                    return .Some(i)
+                }
+            }
+        } else if r.kind == "shapeless" {
+            if r.ingredients.len() == present.len() {
+                let used: Vec<bool> = Vec.with_capacity(present.len())
+                for _ in 0..present.len() {
+                    used.push(false)
+                }
+                if match_custom_shapeless_backtrack(r.ingredients.view_of(), present.view_of(), 0, mut used) {
+                    return .Some(i)
+                }
+            }
+        }
+    }
+    .None
+}
+
+/// Matches a crafting grid (`width` x `height`). Enabled live custom recipes run first
+/// (with exact component-tagged outputs and ingredients), followed by vanilla recipes
+/// (respecting `book.disabled_recipes`).
 pub fn match_crafting_grid(
     book: RecipeBook,
     width: u64,
@@ -1457,6 +1832,13 @@ pub fn match_crafting_grid(
     if width == 0 || height == 0 || grid.len() < width * height {
         return .None
     }
+    if match_custom_recipe_idx(book, width, height, grid) is .Some(ci) {
+        let out = clone_stack(book.custom_recipes[ci].result)
+        if !is_empty(out) {
+            return .Some(move out)
+        }
+        return .None
+    }
     if book.engine is .Some(reg) {
         let raw: Vec<RStack> = Vec.with_capacity(width * height)
         for i in 0..(width * height) {
@@ -1464,7 +1846,10 @@ pub fn match_crafting_grid(
         }
         let .Some(input) = positioned_input(width, height, raw) else { return .None }
         let .Some(found) = find_crafting(input, reg) else { return .None }
-        let (_, res_r) = found
+        let (rid, res_r) = found
+        if book.disabled_recipes.contains(rid) {
+            return .None
+        }
         let out = me_rstack_to_item_stack(res_r, reg, .None)
         if is_empty(out) {
             return .None
@@ -1497,6 +1882,9 @@ pub fn match_crafting_grid(
 
     for i in 0..book.shaped.len() {
         let r = book.shaped[i]
+        if book.disabled_recipes.contains(r.id) {
+            continue
+        }
         if r.width == box_w && r.height == box_h {
             if shaped_matches(r, width, grid, min_x, min_y, false)
                 || shaped_matches(r, width, grid, min_x, min_y, true) {
@@ -1507,6 +1895,9 @@ pub fn match_crafting_grid(
 
     for i in 0..book.shapeless.len() {
         let r = book.shapeless[i]
+        if book.disabled_recipes.contains(r.id) {
+            continue
+        }
         if r.ingredients.len() == present.len() {
             let used: Vec<bool> = Vec.with_capacity(present.len())
             for _ in 0..present.len() {
@@ -1532,6 +1923,9 @@ pub fn match_crafting_id(
     if width == 0 || height == 0 || grid.len() < width * height {
         return .None
     }
+    if match_custom_recipe_idx(book, width, height, grid) is .Some(ci) {
+        return .Some(book.custom_recipes[ci].id.clone())
+    }
     if book.engine is .Some(reg) {
         let raw: Vec<RStack> = Vec.with_capacity(width * height)
         for i in 0..(width * height) {
@@ -1540,6 +1934,9 @@ pub fn match_crafting_id(
         let .Some(input) = positioned_input(width, height, raw) else { return .None }
         let .Some(found) = find_crafting(input, reg) else { return .None }
         let (rid, _) = found
+        if book.disabled_recipes.contains(rid) {
+            return .None
+        }
         return .Some(rid)
     }
     let min_x = width
@@ -1566,6 +1963,9 @@ pub fn match_crafting_id(
     let box_h = max_y - min_y + 1
     for i in 0..book.shaped.len() {
         let r = book.shaped[i]
+        if book.disabled_recipes.contains(r.id) {
+            continue
+        }
         if r.width == box_w && r.height == box_h {
             if shaped_matches(r, width, grid, min_x, min_y, false)
                 || shaped_matches(r, width, grid, min_x, min_y, true) {
@@ -1575,6 +1975,9 @@ pub fn match_crafting_id(
     }
     for i in 0..book.shapeless.len() {
         let r = book.shapeless[i]
+        if book.disabled_recipes.contains(r.id) {
+            continue
+        }
         if r.ingredients.len() == present.len() {
             let used: Vec<bool> = Vec.with_capacity(present.len())
             for _ in 0..present.len() {
@@ -1597,7 +2000,60 @@ pub fn craft_take_result_with_remainders(
     height: u64,
     mut grid: Vec<ItemStack>,
 ) -> Option<(ItemStack, str, Vec<ItemStack>)> {
+    if match_custom_recipe_idx(book, width, height, grid.view_of()) is .Some(ci) {
+        let entry = book.custom_recipes[ci]
+        let rid = entry.id.clone()
+        let result = clone_stack(entry.result)
+        if is_empty(result) {
+            return .None
+        }
+        let rems = recipe_grid_remainders(book, width, height, grid.view_of(), false)
+        let cells = width * height
+        let rem_by_idx: Vec<Option<ItemStack>> = Vec.with_capacity(cells)
+        for _ in 0..cells {
+            rem_by_idx.push(.None)
+        }
+        for i in 0..rems.len() {
+            let ridx = rems[i].0
+            if ridx < cells {
+                rem_by_idx[ridx] = .Some(clone_stack(rems[i].1))
+            }
+        }
+        let overflow: Vec<ItemStack> = []
+        for i in 0..cells {
+            if !is_empty(grid[i]) {
+                if grid[i].count <= 1u8 {
+                    clear_stack(mut grid[i])
+                } else {
+                    grid[i].count -= 1u8
+                }
+            }
+            let rem_opt = std.mem.replace(mut rem_by_idx[i], .None)
+            if rem_opt is .Some(rem) {
+                if is_empty(grid[i]) {
+                    grid[i] = move rem
+                } else if can_stack_with(grid[i], rem)
+                    && grid[i].count.to_u32() + rem.count.to_u32() <= max_stack_size(grid[i]).to_u32()
+                {
+                    grid[i].count += rem.count
+                } else {
+                    overflow.push(move rem)
+                }
+            }
+        }
+        return .Some((move result, rid, move overflow))
+    }
     if book.engine is .Some(reg) {
+        let raw: Vec<RStack> = Vec.with_capacity(width * height)
+        for i in 0..(width * height) {
+            raw.push(me_item_stack_to_rstack(grid[i], reg))
+        }
+        let .Some(input) = positioned_input(width, height, raw) else { return .None }
+        let .Some(found) = find_crafting(input, reg) else { return .None }
+        let (matched_rid, _) = found
+        if book.disabled_recipes.contains(matched_rid) {
+            return .None
+        }
         return me_consume_crafting_grid_live(reg, width, height, mut grid)
     }
     let rid = match_crafting_id(book, width, height, grid.view_of()) ?? ""

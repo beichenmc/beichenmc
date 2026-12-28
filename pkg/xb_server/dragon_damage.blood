@@ -1,0 +1,437 @@
+/// EnderDragon part-aware damage scaling, part-box hit resolution, accepted-vs-applied
+/// parity with Vanilla/Rust `EnderDragon.hurt`, and linked-crystal healing pulse helper.
+/// Non-head/non-neck hits (including `/damage` with no part) are routed through
+/// `amount / 4 + min(amount, 1)` and dropped when below `0.01`.
+namespace xb_server
+
+pub const DRAGON_PART_NONE: u8 = 0u8
+pub const DRAGON_PART_HEAD: u8 = 1u8
+pub const DRAGON_PART_NECK: u8 = 2u8
+pub const DRAGON_PART_BODY: u8 = 3u8
+pub const DRAGON_MIN_EFFECTIVE_DAMAGE: f32 = 0.01f32
+pub const DRAGON_MAX_HP: f32 = 200.0f32
+
+/// Result of an EnderDragon hit preserving the distinction between:
+/// - `accepted`: `EnderDragon.hurt` returned `true` (valid dragon, not dying, scaled >= 0.01,
+///   not a sitting projectile, and player-caused or explosion) even if `really_hurt` / `hurt_mob`
+///   skipped HP deduction due to hurt-immunity ticks or fire immunity.
+/// - `hit`: the underlying `MobHitResult` (`hit.applied == true` only when HP actually changed).
+pub struct DragonHurtResult {
+    pub accepted: bool,
+    pub hit: MobHitResult,
+}
+
+/// Scales incoming damage for an EnderDragon hit part.
+/// Head and neck retain full damage; body and unspecified (`DRAGON_PART_NONE`)
+/// parts apply `amount / 4 + min(amount, 1)`.
+pub fn dragon_scale_part_damage(amount: f32, part: u8) -> f32 {
+    if !std.f32.is_finite(amount) || amount <= 0.0f32 {
+        return 0.0f32
+    }
+    if part == DRAGON_PART_HEAD || part == DRAGON_PART_NECK {
+        return amount
+    }
+    amount / 4.0f32 + std.f32.min(amount, 1.0f32)
+}
+
+/// Parts have no mob rows. Only a dragon reserves the following eight ids.
+priv fn dragon_target_root(srv: ServerState, target: i32) -> i32 {
+    if target <= 1 || srv.stage8.mobs.dragon_phase.is_empty()
+        || srv.stage8.mobs.contains(target.cast_unsigned()) || srv.entity_to_conn.contains(target) {
+        return target
+    }
+    for offset in 1i32..=8i32 {
+        if offset >= target { break }
+        let root = target - offset
+        if srv.stage8.mobs.dragon_phase.contains(root.cast_unsigned()) {
+            return root
+        }
+    }
+    target
+}
+
+priv struct DragonPartBox {
+    pub part: u8,
+    pub min_x: f64,
+    pub min_y: f64,
+    pub min_z: f64,
+    pub max_x: f64,
+    pub max_y: f64,
+    pub max_z: f64,
+}
+
+priv fn dragon_mk_part_box(part: u8, fx: f64, fy: f64, fz: f64, w: f64, h: f64) -> DragonPartBox {
+    let hw = w * 0.5
+    DragonPartBox {
+        part,
+        min_x: fx - hw,
+        min_y: fy,
+        min_z: fz - hw,
+        max_x: fx + hw,
+        max_y: fy + h,
+        max_z: fz + hw,
+    }
+}
+
+/// Computes the 8 EnderDragon part boxes (head, neck, body, tail x3, wing x2)
+/// matching Rust `layout_parts` / `PART_DIMS` for a dragon rooted at `(mx, my, mz)`
+/// with `yaw_deg` and sitting flag.
+priv fn dragon_part_boxes(mx: f64, my: f64, mz: f64, yaw_deg: f32, sitting: bool) -> Vec<DragonPartBox> {
+    let rot = yaw_deg * xb_math.DEG_TO_RAD
+    let ss = xb_math.sin_f32(rot).to_f64()
+    let cc = xb_math.cos_f32(rot).to_f64()
+    let head_off = if sitting { -1.0 } else { 0.0 }
+    [
+        dragon_mk_part_box(DRAGON_PART_HEAD, mx + ss * 6.5, my + head_off, mz - cc * 6.5, 1.0, 1.0),
+        dragon_mk_part_box(DRAGON_PART_NECK, mx + ss * 5.5, my + head_off, mz - cc * 5.5, 3.0, 3.0),
+        dragon_mk_part_box(DRAGON_PART_BODY, mx + ss * 0.5, my, mz - cc * 0.5, 5.0, 3.0),
+        dragon_mk_part_box(DRAGON_PART_BODY, mx - ss * 3.5, my + 1.5, mz + cc * 3.5, 2.0, 2.0),
+        dragon_mk_part_box(DRAGON_PART_BODY, mx - ss * 5.5, my + 1.5, mz + cc * 5.5, 2.0, 2.0),
+        dragon_mk_part_box(DRAGON_PART_BODY, mx - ss * 7.5, my + 1.5, mz + cc * 7.5, 2.0, 2.0),
+        dragon_mk_part_box(DRAGON_PART_BODY, mx + cc * 4.5, my + 2.0, mz + ss * 4.5, 4.0, 2.0),
+        dragon_mk_part_box(DRAGON_PART_BODY, mx - cc * 4.5, my + 2.0, mz - ss * 4.5, 4.0, 2.0),
+    ]
+}
+
+priv fn dragon_pose_of(srv: ServerState, ueid: u32) -> Option<(f64, f64, f64, f32, bool)> {
+    let .Some(row) = srv.stage8.mobs.row_of(ueid) else { return .None }
+    let v = srv.stage8.mobs.hot.view_of()
+    if row >= srv.stage8.mobs.hot.len() || !v.alive[row] {
+        return .None
+    }
+    if xb_mobs.MobKind.from_id(v.kind_id[row]) != .Some(.EnderDragon) {
+        return .None
+    }
+    let phase = srv.stage8.mobs.dragon_phase.lookup(ueid) ?? 0u8
+    .Some((v.x[row], v.y[row], v.z[row], v.yaw[row], xb_mobs.dragon_sitting(phase)))
+}
+
+priv fn dragon_aabb_dist_sq(b: DragonPartBox, px: f64, py: f64, pz: f64) -> f64 {
+    let cx = if px < b.min_x { b.min_x } else if px > b.max_x { b.max_x } else { px }
+    let cy = if py < b.min_y { b.min_y } else if py > b.max_y { b.max_y } else { py }
+    let cz = if pz < b.min_z { b.min_z } else if pz > b.max_z { b.max_z } else { pz }
+    let dx = px - cx
+    let dy = py - cy
+    let dz = pz - cz
+    dx * dx + dy * dy + dz * dz
+}
+
+priv fn dragon_ray_box_t(
+    ox: f64, oy: f64, oz: f64,
+    dx: f64, dy: f64, dz: f64,
+    b: DragonPartBox,
+    max_t: f64,
+) -> Option<f64> {
+    let tmin = 0.0
+    let tmax = max_t
+    if dx.abs() < 1.0e-12 {
+        if ox < b.min_x || ox > b.max_x { return .None }
+    } else {
+        let inv = 1.0 / dx
+        let t1 = (b.min_x - ox) * inv
+        let t2 = (b.max_x - ox) * inv
+        let lo = if t1 < t2 { t1 } else { t2 }
+        let hi = if t1 > t2 { t1 } else { t2 }
+        if lo > tmin { tmin = lo }
+        if hi < tmax { tmax = hi }
+        if tmin > tmax { return .None }
+    }
+    if dy.abs() < 1.0e-12 {
+        if oy < b.min_y || oy > b.max_y { return .None }
+    } else {
+        let inv = 1.0 / dy
+        let t1 = (b.min_y - oy) * inv
+        let t2 = (b.max_y - oy) * inv
+        let lo = if t1 < t2 { t1 } else { t2 }
+        let hi = if t1 > t2 { t1 } else { t2 }
+        if lo > tmin { tmin = lo }
+        if hi < tmax { tmax = hi }
+        if tmin > tmax { return .None }
+    }
+    if dz.abs() < 1.0e-12 {
+        if oz < b.min_z || oz > b.max_z { return .None }
+    } else {
+        let inv = 1.0 / dz
+        let t1 = (b.min_z - oz) * inv
+        let t2 = (b.max_z - oz) * inv
+        let lo = if t1 < t2 { t1 } else { t2 }
+        let hi = if t1 > t2 { t1 } else { t2 }
+        if lo > tmin { tmin = lo }
+        if hi < tmax { tmax = hi }
+        if tmin > tmax { return .None }
+    }
+    .Some(tmin)
+}
+
+/// Resolves the nearest EnderDragon part (`DRAGON_PART_HEAD`, `DRAGON_PART_NECK`,
+/// or `DRAGON_PART_BODY`) to world point `(px, py, pz)`, matching Rust `dragon_part_at`.
+/// Returns `DRAGON_PART_NONE` if `ueid` is not a live `.EnderDragon`.
+pub fn dragon_part_at_point(srv: ServerState, ueid: u32, px: f64, py: f64, pz: f64) -> u8 {
+    let .Some((mx, my, mz, yaw, sitting)) = dragon_pose_of(srv, ueid) else {
+        return DRAGON_PART_NONE
+    }
+    let boxes = dragon_part_boxes(mx, my, mz, yaw, sitting)
+    let best_part = DRAGON_PART_HEAD
+    let best_dist = 1.0e300
+    for i in 0..boxes.len() {
+        let d = dragon_aabb_dist_sq(boxes[i], px, py, pz)
+        if d < best_dist {
+            best_dist = d
+            best_part = boxes[i].part
+        }
+    }
+    best_part
+}
+
+/// Resolves the EnderDragon part struck by a player's melee attack ray from
+/// `(eye_x, eye_y, eye_z)` along `(yaw_deg, pitch_deg)`. Falls back to nearest
+/// part box at the eye point if the ray misses all boxes.
+pub fn dragon_part_for_melee(
+    srv: ServerState,
+    ueid: u32,
+    eye_x: f64,
+    eye_y: f64,
+    eye_z: f64,
+    yaw_deg: f32,
+    pitch_deg: f32,
+) -> u8 {
+    let .Some((mx, my, mz, yaw, sitting)) = dragon_pose_of(srv, ueid) else {
+        return DRAGON_PART_NONE
+    }
+    let y_rad = yaw_deg * xb_math.DEG_TO_RAD
+    let p_rad = pitch_deg * xb_math.DEG_TO_RAD
+    let cp = xb_math.cos_f32(p_rad).to_f64()
+    let dx = -xb_math.sin_f32(y_rad).to_f64() * cp
+    let dy = -xb_math.sin_f32(p_rad).to_f64()
+    let dz = xb_math.cos_f32(y_rad).to_f64() * cp
+    let boxes = dragon_part_boxes(mx, my, mz, yaw, sitting)
+    let best_t = 1.0e300
+    let hit_part = DRAGON_PART_NONE
+    for i in 0..boxes.len() {
+        if dragon_ray_box_t(eye_x, eye_y, eye_z, dx, dy, dz, boxes[i], 16.0) is .Some(t) {
+            if t < best_t {
+                best_t = t
+                hit_part = boxes[i].part
+            }
+        }
+    }
+    if hit_part != DRAGON_PART_NONE {
+        return hit_part
+    }
+    dragon_part_at_point(srv, ueid, eye_x, eye_y, eye_z)
+}
+
+/// Applies a part-aware hit to an EnderDragon mob with accepted-vs-applied parity
+/// matching Rust `EnderDragon.hurt` / `really_hurt`.
+pub fn hurt_dragon_part_ex(
+    mut srv: ServerState,
+    ueid: u32,
+    part: u8,
+    amount: f32,
+    kind: xb_combat.DamageKind,
+    attacker: i32,
+    direct: i32,
+    from_x: f64,
+    from_z: f64,
+) -> DragonHurtResult needs { xb_net.NetTransport } {
+    let missed = MobHitResult { applied: false, died: false, remaining_hp: 0.0f32, drops: 0u64 }
+    let rejected = DragonHurtResult { accepted: false, hit: missed }
+    if srv.stage8.mobs.kind_of(ueid) != .Some(.EnderDragon) {
+        return rejected
+    }
+    let phase = srv.stage8.mobs.dragon_phase.lookup(ueid) ?? 0u8
+    if phase == 9u8 {
+        return rejected
+    }
+    // Sitting phases drop direct Arrow/Trident hits to 0 damage before scaling.
+    if xb_mobs.dragon_sitting(phase) && (kind == .Arrow || kind == .Trident) {
+        return rejected
+    }
+    let scaled = dragon_scale_part_damage(amount, part)
+    if scaled < DRAGON_MIN_EFFECTIVE_DAMAGE {
+        return rejected
+    }
+    let player_caused = attacker > 0i32 && srv.stage8.mobs.kind_of(attacker.cast_unsigned()).is_none()
+    if !player_caused && kind != .Explosion {
+        return rejected
+    }
+    let hit = MobHit { amount: scaled, kind, attacker, direct, from_x, from_z }
+    let res = hurt_mob(mut srv, ueid, hit)
+    DragonHurtResult { accepted: true, hit: res }
+}
+
+/// Applies a part-aware hit to an EnderDragon mob via `hurt_dragon_part_ex`,
+/// returning the underlying `MobHitResult`.
+pub fn hurt_dragon_part(
+    mut srv: ServerState,
+    ueid: u32,
+    part: u8,
+    amount: f32,
+    kind: xb_combat.DamageKind,
+    attacker: i32,
+    direct: i32,
+) -> MobHitResult needs { xb_net.NetTransport } {
+    let missed = MobHitResult { applied: false, died: false, remaining_hp: 0.0f32, drops: 0u64 }
+    let .Some((mx, _, mz)) = srv.stage8.mobs.pos_of(ueid) else {
+        return missed
+    }
+    hurt_dragon_part_ex(mut srv, ueid, part, amount, kind, attacker, direct, mx, mz).hit
+}
+
+/// Projectile integration hook: resolves the nearest EnderDragon part box to
+/// `(hit_x, hit_y, hit_z)` and routes the hit through `hurt_dragon_part_ex`.
+pub fn hurt_dragon_at_point(
+    mut srv: ServerState,
+    ueid: u32,
+    hit_x: f64,
+    hit_y: f64,
+    hit_z: f64,
+    amount: f32,
+    kind: xb_combat.DamageKind,
+    attacker: i32,
+    direct: i32,
+) -> DragonHurtResult needs { xb_net.NetTransport } {
+    let part = dragon_part_at_point(srv, ueid, hit_x, hit_y, hit_z)
+    hurt_dragon_part_ex(mut srv, ueid, part, amount, kind, attacker, direct, hit_x, hit_z)
+}
+
+/// Finds the index of the nearest alive `S8_EXTRA_END_CRYSTAL` in the same dimension
+/// intersecting the dragon's AABB inflated by 32 blocks on each axis (matching Rust
+/// `EnderDragon.checkCrystals`).
+pub fn dragon_nearest_crystal_index(srv: ServerState, ueid: u32) -> Option<u64> {
+    let .Some((mx, my, mz)) = srv.stage8.mobs.pos_of(ueid) else { return .None }
+    if srv.stage8.mobs.kind_of(ueid) != .Some(.EnderDragon) {
+        return .None
+    }
+    let dim = srv.stage8.entity_dims.lookup(ueid.cast_signed()) ?? 0u8
+    let bb_min_x = mx - 8.0 - 32.0
+    let bb_max_x = mx + 8.0 + 32.0
+    let bb_min_y = my - 32.0
+    let bb_max_y = my + 8.0 + 32.0
+    let bb_min_z = mz - 8.0 - 32.0
+    let bb_max_z = mz + 8.0 + 32.0
+    let best_idx: Option<u64> = .None
+    let best_dist = 1.0e300
+    let n = srv.stage8.extras.len()
+    for i in 0..n {
+        let e = srv.stage8.extras[i]
+        if !e.alive || e.kind != S8_EXTRA_END_CRYSTAL || e.dim != dim {
+            continue
+        }
+        // EndCrystal box is 2.0 x 2.0 centered at (e.x, e.y + 1.0, e.z).
+        if e.x + 1.0 < bb_min_x || e.x - 1.0 > bb_max_x { continue }
+        if e.y + 2.0 < bb_min_y || e.y > bb_max_y { continue }
+        if e.z + 1.0 < bb_min_z || e.z - 1.0 > bb_max_z { continue }
+        let dx = e.x - mx
+        let dy = e.y - my
+        let dz = e.z - mz
+        let d2 = dx * dx + dy * dy + dz * dz
+        if d2 < best_dist {
+            best_dist = d2
+            best_idx = .Some(i)
+        }
+    }
+    best_idx
+}
+
+/// Applies a single `+1.0` HP crystal-heal pulse (matching Rust `check_crystals`
+/// at `tick % 10 == 0`) when a live end crystal is linked within 32 blocks of
+/// the dragon's AABB and health is below `200.0`.
+pub fn dragon_pulse_crystal_heal(mut srv: ServerState, ueid: u32) -> bool {
+    if dragon_nearest_crystal_index(srv, ueid).is_none() {
+        return false
+    }
+    let .Some(row) = srv.stage8.mobs.row_of(ueid) else { return false }
+    if row >= srv.stage8.mobs.hot.len() {
+        return false
+    }
+    let v = srv.stage8.mobs.hot.view_of_mut()
+    if !v.alive[row] || v.hp[row] >= DRAGON_MAX_HP {
+        return false
+    }
+    v.hp[row] = std.f32.min(DRAGON_MAX_HP, v.hp[row] + 1.0f32)
+    true
+}
+
+priv fn dragon_crystal_alive_same_dim(srv: ServerState, crystal_eid: i32, dim: u8) -> bool {
+    let n = srv.stage8.extras.len()
+    for i in 0..n {
+        let e = srv.stage8.extras[i]
+        if e.alive && e.entity_id == crystal_eid && e.kind == S8_EXTRA_END_CRYSTAL && e.dim == dim {
+            return true
+        }
+    }
+    false
+}
+
+/// Real per-tick EnderDragon crystal maintenance matching Rust `EnderDragon.checkCrystals`:
+/// - While linked to a live same-dimension `S8_EXTRA_END_CRYSTAL`, heals `+1.0` HP on
+///   `srv.tick % 10 == 0` (capped at `200.0`).
+/// - Clears the link if the crystal dies, is removed, or changes dimension.
+/// - Scans for the nearest crystal in `±32` blocks of the dragon AABB on `nextInt(10) == 0`
+///   cadence, keeping the active link across non-scan ticks.
+pub fn dragon_tick_crystals(mut srv: ServerState) {
+    let k_dragon = xb_mobs.MobKind.EnderDragon.to_id()
+    let has_dragon = false
+    {
+        let hv = srv.stage8.mobs.hot.view_of()
+        let hn = srv.stage8.mobs.hot.len()
+        for i in 0..hn {
+            if hv.alive[i] && hv.kind_id[i] == k_dragon {
+                has_dragon = true
+                break
+            }
+        }
+    }
+    if !has_dragon {
+        if !srv.dragon_crystal_links.is_empty() {
+            srv.dragon_crystal_links.clear()
+        }
+        return
+    }
+    let dragons: Vec<u32> = []
+    {
+        let hv = srv.stage8.mobs.hot.view_of()
+        let hn = srv.stage8.mobs.hot.len()
+        for i in 0..hn {
+            if hv.alive[i] && hv.kind_id[i] == k_dragon {
+                dragons.push(hv.entity_id[i])
+            }
+        }
+    }
+    let heal_tick = srv.tick % 10u64 == 0u64
+    for di in 0..dragons.len() {
+        let ueid = dragons[di]
+        let phase = srv.stage8.mobs.dragon_phase.lookup(ueid) ?? 0u8
+        if phase == 9u8 {
+            let _ = srv.dragon_crystal_links.remove(ueid)
+            continue
+        }
+        let dim = srv.stage8.entity_dims.lookup(ueid.cast_signed()) ?? 0u8
+        if srv.dragon_crystal_links.lookup(ueid) is .Some(crystal_eid) {
+            if !dragon_crystal_alive_same_dim(srv, crystal_eid, dim) {
+                let _ = srv.dragon_crystal_links.remove(ueid)
+            } else if heal_tick {
+                if srv.stage8.mobs.row_of(ueid) is .Some(row) {
+                    if row < srv.stage8.mobs.hot.len() {
+                        let v = srv.stage8.mobs.hot.view_of_mut()
+                        if v.alive[row] && v.hp[row] > 0.0f32 && v.hp[row] < DRAGON_MAX_HP {
+                            v.hp[row] = std.f32.min(DRAGON_MAX_HP, v.hp[row] + 1.0f32)
+                        }
+                    }
+                }
+            }
+        }
+        let roll = srv.stage8.loot_rng.next_int_bounded(10i32)
+        if roll == 0i32 {
+            match dragon_nearest_crystal_index(srv, ueid) {
+                .Some(idx) => {
+                    srv.dragon_crystal_links.insert(ueid, srv.stage8.extras[idx].entity_id)
+                },
+                .None => {
+                    let _ = srv.dragon_crystal_links.remove(ueid)
+                },
+            }
+        }
+    }
+}

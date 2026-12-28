@@ -99,13 +99,13 @@ pub struct ProjectileHit {
 
 /// Exact vanilla bow power ratio `power = (f*f + 2*f) / 3` where `f = min(1.0, charge/20)`.
 pub fn bow_charge_power(charge_ticks: u32) -> f64 {
-    let f = std.f64.min(1.0, charge_ticks.to_f64() / 20.0)
-    (f * f + 2.0 * f) / 3.0
+    let f = charge_ticks.to_f32() / 20.0f32
+    std.f32.min(1.0f32, (f * f + 2.0f32 * f) / 3.0f32).to_f64()
 }
 
 /// Exact vanilla bow launch velocity: `bow_charge_power(charge_ticks) * 3.0`.
 pub fn bow_charge_velocity(charge_ticks: u32) -> f64 {
-    bow_charge_power(charge_ticks) * 3.0
+    (bow_charge_power(charge_ticks).to_f32() * 3.0f32).to_f64()
 }
 
 /// True when a bow draw reaches full charge (`power >= 1.0`, arrow becomes critical).
@@ -157,44 +157,29 @@ pub fn spawn_projectile(
     }
 }
 
-/// Computes vanilla arrow/crossbow damage given speed, base damage, Power level,
-/// crit flag, and an explicit crit bonus.
-pub fn arrow_damage(
-    speed: f64,
-    base_damage: f32,
-    power_level: u8,
-    is_crit: bool,
-    crit_bonus: i32,
-) -> f32 {
-    let clamped = xb_math.clamp_finite_f64(speed * base_damage.to_f64(), 0.0, 2147483647.0)
-    let base = xb_math.ceil_f64(clamped)
-    let power_bonus = if power_level > 0u8 {
-        0.5f32 * power_level.to_f32() + 0.5f32
+/// Power modifies the firing weapon's damage before AbstractArrow multiplies
+/// by the float-rounded impact speed. The resulting integer bounds the crit.
+pub fn arrow_damage(speed: f64, base_damage: f32, power_level: u8) -> i32 {
+    let modified = if power_level == 0u8 {
+        base_damage
     } else {
-        0.0f32
+        base_damage + 0.5f32 * (power_level.to_f32() + 1.0f32)
     }
-    let crit = if is_crit && crit_bonus > 0 { crit_bonus.to_f32() } else { 0.0f32 }
-    base.to_f32() + power_bonus + crit
+    let raw = speed.to_f32().to_f64() * modified.to_f64()
+    xb_math.ceil_f64(xb_math.clamp_finite_f64(raw, 0.0, std.i32.MAX.to_f64()))
 }
 
-/// Computes vanilla arrow damage using an `xb_rng.LegacyRandom` for the crit roll
-/// (`nextInt(base / 2 + 2)`).
 pub fn arrow_damage_with_rng(
     speed: f64,
     base_damage: f32,
     power_level: u8,
     is_crit: bool,
-    mut rng: xb_rng.LegacyRandom,
+    mut rng: xb_rng.XoroshiroRandom,
 ) -> f32 {
-    let clamped = xb_math.clamp_finite_f64(speed * base_damage.to_f64(), 0.0, 2147483647.0)
-    let base = xb_math.ceil_f64(clamped)
-    let crit_bonus = if is_crit {
-        let safe_half = if base > 2147483640 { 1073741820 } else { base / 2 }
-        rng.next_int_bounded(std.num.max(1, safe_half + 2))
-    } else {
-        0
-    }
-    arrow_damage(speed, base_damage, power_level, is_crit, crit_bonus)
+    let damage = arrow_damage(speed, base_damage, power_level)
+    if !is_crit { return damage.to_f32() }
+    let bonus = rng.next_int_bounded(damage / 2 + 2)
+    (damage + std.num.min(bonus, std.i32.MAX - damage)).to_f32()
 }
 
 /// Vanilla splash potion distance attenuation: `1.0 - dist / 4.0` within 4.0 blocks.
@@ -523,6 +508,11 @@ priv fn proj_voxel_hit(
     proj_shape_clip(shapes, state, pos, ox, oy, oz, tox, toy, toz)
 }
 
+/// Collider-mode visibility, sharing projectile shape offsets and boundary rules.
+pub fn segment_clear(world: xb_world_core.WorldMap, shapes: xb_data.CollisionShapes, start: xb_math.Vec3, end: xb_math.Vec3) -> bool {
+    ray_world_block_shapes(world, shapes, start.x, start.y, start.z, end.x - start.x, end.y - start.y, end.z - start.z).is_none()
+}
+
 /// Shape-aware 3D DDA block clip over `from -> from + delta`.
 priv fn ray_world_block_shapes(
     world: xb_world_core.WorldMap,
@@ -599,19 +589,23 @@ priv fn ray_world_block_shapes(
     .None
 }
 
-priv fn compute_impact_damage(proj: Projectile, hit_entity_id: i32) -> f32 {
-    let speed = (proj.vx * proj.vx + proj.vy * proj.vy + proj.vz * proj.vz).sqrt()
+priv fn compute_impact_damage(proj: Projectile, mut rng: xb_rng.XoroshiroRandom) -> f32 {
     match proj.kind {
         .Arrow | .CrossbowBolt => {
-            let seed = proj.owner_id.to_i64()
-                ^ (proj.age_ticks.to_i64() * 31)
-                ^ (hit_entity_id.to_i64() * 131)
-            let rng = xb_rng.LegacyRandom.new(seed)
+            let speed = (proj.vx * proj.vx + proj.vy * proj.vy + proj.vz * proj.vz).sqrt()
             arrow_damage_with_rng(speed, proj.base_damage, proj.power_level, proj.is_crit, mut rng)
         }
         .Trident => proj.base_damage,
         .EnderPearl | .SplashPotion | .Snowball => 0.0f32,
     }
+}
+
+/// ProjectileUtil.computeMargin uses the current tick count. Both projectile
+/// stores count completed moves, so the segment being tested is tick age + 1.
+pub fn projectile_margin(age: u32) -> f64 {
+    if age < 2u32 { return 0.0 }
+    if age >= 7u32 { return 0.3f32.to_f64() }
+    ((age - 1u32).to_f32() / 20.0f32).to_f64()
 }
 
 /// Steps `proj` by one server tick with swept segment-vs-AABB entity collision,
@@ -622,6 +616,7 @@ pub fn step_projectile(
     world: xb_world_core.WorldMap,
     candidates: [TargetHitbox],
     shapes: Option<view xb_data.CollisionShapes>,
+    mut rng: xb_rng.XoroshiroRandom,
 ) -> ProjectileHit {
     if !proj.alive || proj.in_ground {
         return ProjectileHit {
@@ -643,13 +638,17 @@ pub fn step_projectile(
     let ox = proj.x
     let oy = proj.y
     let oz = proj.z
-    let dx = proj.vx
-    let dy = proj.vy
-    let dz = proj.vz
+    // ThrowableProjectile applies gravity and drag before its sweep; arrows do it after.
+    let pearl = proj.kind == .EnderPearl
+    let drag = if pearl { 0.9900000095367432 } else { 1.0 }
+    let dx = proj.vx * drag
+    let dy = (proj.vy - (if pearl { proj.kind.gravity() } else { 0.0 })) * drag
+    let dz = proj.vz * drag
 
     // Nearest candidate entity hit along `[0, 1]` (skip owner during first 5 ticks).
     let best_entity_t = 2.0
     let best_entity_id = -1
+    let margin = projectile_margin(proj.age_ticks)
     if proj.pierce_skip_ticks > 0u8 {
         proj.pierce_skip_ticks -= 1u8
     }
@@ -661,7 +660,7 @@ pub fn step_projectile(
         if cand.entity_id == proj.pierce_skip_entity && proj.pierce_skip_ticks > 0u8 {
             continue
         }
-        if ray_aabb_t(ox, oy, oz, dx, dy, dz, cand.box) is .Some(t) {
+        if ray_aabb_t(ox, oy, oz, dx, dy, dz, cand.box.inflate(margin, margin, margin)) is .Some(t) {
             if t < best_entity_t {
                 best_entity_t = t
                 best_entity_id = cand.entity_id
@@ -697,7 +696,7 @@ pub fn step_projectile(
         let hx = ox + dx * best_entity_t
         let hy = oy + dy * best_entity_t
         let hz = oz + dz * best_entity_t
-        let damage = compute_impact_damage(proj, best_entity_id)
+        let damage = compute_impact_damage(proj, mut rng)
 
         let kb_x = 0.0
         let kb_z = 0.0
@@ -799,9 +798,15 @@ pub fn step_projectile(
     proj.x = ox + dx
     proj.y = oy + dy
     proj.z = oz + dz
-    proj.vx = dx * PROJECTILE_AIR_DRAG
-    proj.vy = dy * PROJECTILE_AIR_DRAG - proj.kind.gravity()
-    proj.vz = dz * PROJECTILE_AIR_DRAG
+    if pearl {
+        proj.vx = dx
+        proj.vy = dy
+        proj.vz = dz
+    } else {
+        proj.vx = dx * PROJECTILE_AIR_DRAG
+        proj.vy = dy * PROJECTILE_AIR_DRAG - proj.kind.gravity()
+        proj.vz = dz * PROJECTILE_AIR_DRAG
+    }
 
     ProjectileHit {
         kind: HitKind.None,

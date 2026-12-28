@@ -1,0 +1,2693 @@
+/// Hybrid / offline login policy engine: enforces safe Mojang identity matching,
+/// premium name-change migration, IP-bound sessions, TOTP 2FA with replay protection,
+/// bounded brute-force throttling, Mojang profile caching/rate limiting, and
+/// authorized `/premium` upgrades requiring a password-authenticated session plus
+/// reconnect Mojang proof.
+namespace xb_proxy_core
+
+pub const MAX_BRUTEFORCE_IPS: u64 = 16384
+pub const MAX_FAIL_EVENTS_PER_IP: u64 = 64
+pub const MAX_POLICY_CONNS: u64 = 16384
+pub const MAX_PROFILE_CACHE: u64 = 16384
+pub const MAX_MOJANG_WINDOW_EVENTS: u64 = 4096
+pub const MAX_TOTP_STEPS: u64 = 16384
+pub const MAX_UPGRADE_PENDING: u64 = 8192
+pub const MAX_PW_SESSIONS: u64 = 16384
+pub const MAX_UPGRADE_COOLDOWNS: u64 = 16384
+pub const MAX_INPUT_PASSWORD_LEN: u64 = 256
+
+pub const MOJANG_WINDOW_MS: i64 = 600_000
+pub const PROFILE_POS_TTL_MS: i64 = 600_000
+pub const PROFILE_NEG_TTL_MS: i64 = 300_000
+pub const UPGRADE_CONFIRM_TTL_MS: i64 = 300_000
+pub const UPGRADE_COOLDOWN_MS: i64 = 60_000
+pub const PW_SESSION_MAX_AGE_MS: i64 = 86_400_000
+pub const DEFAULT_AUTH_TIMEOUT_SECS: u64 = 60
+pub const DEFAULT_MAX_LOGIN_ATTEMPTS: u64 = 5
+
+pub struct LoginJob {
+    pub token: u64
+    pub worker: u64
+    pub kind: str
+    pub name: str
+    pub ip: str
+    pub password: str
+    pub confirm: str
+    pub id: str
+    pub old_name: str
+    pub now: i64
+}
+
+pub struct LoginAnswer {
+    pub token: u64
+    pub worker: u64
+    pub kind: str
+    pub name: str
+    pub id: str
+    pub old_name: str
+    pub reason: str
+}
+
+priv struct PendingAuth {
+    pub mode: str
+    pub lower_name: str
+    pub canonical_name: str
+    pub ip: str
+    pub expected_hash: str
+    pub premium: bool
+    pub linking: bool
+    pub verified_id: str
+    pub old_name: str
+    pub expires_ms: i64
+}
+
+priv struct PendingTotp {
+    pub lower_name: str
+    pub canonical_name: str
+    pub ip: str
+    pub expected_hash: str
+    pub premium: bool
+    pub upgrade_from_password: bool
+    pub verified_id: str
+    pub old_name: str
+    pub expires_ms: i64
+}
+
+priv struct VerifiedProof {
+    pub lower_name: str
+    pub canonical_name: str
+    pub ip: str
+    pub verified_id: str
+    pub old_name: str
+    pub linking: bool
+    pub expires_ms: i64
+}
+
+priv struct PwSession {
+    pub lower_name: str
+    pub canonical_name: str
+    pub ip: str
+    pub expected_hash: str
+    pub auth_ms: i64
+    pub expires_ms: i64
+}
+
+priv struct PendingUpgrade {
+    pub canonical_name: str
+    pub expected_id: str
+    pub expected_hash: str
+    pub ip: str
+    pub created_ms: i64
+    pub expires_ms: i64
+}
+
+priv struct ProfileCacheEntry {
+    pub uuid: str
+    pub fetched_ms: i64
+    pub expires_ms: i64
+}
+
+pub struct LoginService {
+    priv fail_events: Map<str, Vec<i64>>
+    priv blocked_until: Map<str, i64>
+    priv conn_attempts: Map<str, u64>
+    priv pending_auth: Map<str, PendingAuth>
+    priv pending_totp: Map<str, PendingTotp>
+    priv verified_proofs: Map<str, VerifiedProof>
+    priv pw_sessions: Map<str, PwSession>
+    priv pending_upgrades: Map<str, PendingUpgrade>
+    priv upgrade_cooldowns: Map<str, i64>
+    priv last_totp_step: Map<str, u64>
+    priv profile_cache: Map<str, ProfileCacheEntry>
+    priv mojang_req_times: Vec<i64>
+}
+
+pub fn LoginService.new() -> LoginService {
+    LoginService {
+        fail_events: Map.new(),
+        blocked_until: Map.new(),
+        conn_attempts: Map.new(),
+        pending_auth: Map.new(),
+        pending_totp: Map.new(),
+        verified_proofs: Map.new(),
+        pw_sessions: Map.new(),
+        pending_upgrades: Map.new(),
+        upgrade_cooldowns: Map.new(),
+        last_totp_step: Map.new(),
+        profile_cache: Map.new(),
+        mojang_req_times: [],
+    }
+}
+
+priv fn sat_secs_to_ms(secs: u64) -> i64 {
+    let max_secs: u64 = 9_223_372_036_854_775u64
+    if secs >= max_secs {
+        return std.i64.MAX
+    }
+    (secs * 1000u64).to_i64()
+}
+
+priv fn sat_add_ms(base: i64, delta: i64) -> i64 {
+    if delta <= 0 {
+        return base
+    }
+    if base <= 0 {
+        return 0
+    }
+    if base > std.i64.MAX - delta {
+        return std.i64.MAX
+    }
+    base + delta
+}
+
+priv fn is_expired(now_ms: i64, expires_ms: i64) -> bool {
+    expires_ms > 0 && now_ms > expires_ms
+}
+
+priv fn conn_key(worker: u64, token: u64) -> str {
+    "$worker:$token"
+}
+
+priv fn make_answer(job: LoginJob, kind: str, name: str, id: str, old_name: str, reason: str) -> LoginAnswer {
+    LoginAnswer {
+        token: job.token,
+        worker: job.worker,
+        kind: kind.clone(),
+        name: name.clone(),
+        id: id.clone(),
+        old_name: old_name.clone(),
+        reason: reason.clone(),
+    }
+}
+
+priv fn reject_answer(job: LoginJob, reason: str) -> LoginAnswer {
+    make_answer(job, "reject", job.name, "", "", reason)
+}
+
+priv fn effective_auth_timeout_ms(policy: LoginPolicy) -> i64 {
+    let secs = if policy.auth_timeout_secs > 0 { policy.auth_timeout_secs } else { DEFAULT_AUTH_TIMEOUT_SECS }
+    sat_secs_to_ms(secs)
+}
+
+priv fn effective_max_attempts(policy: LoginPolicy) -> u64 {
+    if policy.max_login_attempts > 0 { policy.max_login_attempts } else { DEFAULT_MAX_LOGIN_ATTEMPTS }
+}
+
+priv fn auth_expiry(policy: LoginPolicy, now_ms: i64) -> i64 {
+    sat_add_ms(now_ms, effective_auth_timeout_ms(policy))
+}
+
+priv fn is_valid_login_name(name: str) -> bool {
+    let n = name.len()
+    if n < 3 || n > 16 {
+        return false
+    }
+    for i in 0..n {
+        let b = name.byte(i)
+        let ok = (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '_'
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+priv fn normalize_uuid_hex(raw: str) -> str {
+    if raw.len() != 32 {
+        return ""
+    }
+    let out = ""
+    for i in 0..32u64 {
+        let b = raw.byte(i)
+        if b >= '0' && b <= '9' {
+            out.push_byte(b & 127)
+        } else if b >= 'a' && b <= 'f' {
+            out.push_byte(b & 127)
+        } else if b >= 'A' && b <= 'F' {
+            out.push_byte((b + 32u8) & 127)
+        } else {
+            return ""
+        }
+    }
+    out
+}
+
+priv fn normalize_totp_code(raw: str) -> str {
+    if raw.len() == 0 || raw.len() > 32 {
+        return ""
+    }
+    let out = ""
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        if b >= '0' && b <= '9' {
+            out.push_byte(b & 127)
+        } else if b == ' ' || b == '-' || b == '\t' {
+            // Allow common authenticator spacing separators.
+        } else {
+            return ""
+        }
+    }
+    if out.len() != 6 {
+        return ""
+    }
+    out
+}
+
+priv fn is_weak_password(pw_lower: str) -> bool {
+    if pw_lower == "123456" || pw_lower == "password" || pw_lower == "qwerty" {
+        return true
+    }
+    if pw_lower == "12345" || pw_lower == "54321" || pw_lower == "123456789" {
+        return true
+    }
+    if pw_lower == "help" || pw_lower == "admin" || pw_lower == "minecraft" {
+        return true
+    }
+    if pw_lower == "letmein" || pw_lower == "password1" || pw_lower == "12345678" {
+        return true
+    }
+    pw_lower == "111111" || pw_lower == "000000"
+}
+
+priv fn validate_password_value(policy: LoginPolicy, username: str, password: str) -> str {
+    if password.len() == 0 {
+        return "Password cannot be empty."
+    }
+    let min_len = if policy.min_password_len > 0 { policy.min_password_len } else { 5u64 }
+    let max_len = if policy.max_password_len >= min_len && policy.max_password_len <= MAX_INPUT_PASSWORD_LEN {
+        policy.max_password_len
+    } else if policy.max_password_len > MAX_INPUT_PASSWORD_LEN {
+        MAX_INPUT_PASSWORD_LEN
+    } else {
+        128u64
+    }
+    if password.len() < min_len {
+        return "Password must be at least $min_len characters."
+    }
+    if password.len() > max_len {
+        return "Password must be at most $max_len characters."
+    }
+    let pw_lower = std.text.ascii_lower_str(password)
+    let user_lower = std.text.ascii_lower_str(username)
+    if pw_lower == user_lower {
+        return "Password cannot be the same as your username."
+    }
+    if is_weak_password(pw_lower) {
+        return "That password is too weak. Please choose another."
+    }
+    ""
+}
+
+priv fn validate_new_password(policy: LoginPolicy, username: str, password: str, confirm: str) -> str {
+    if password.len() == 0 {
+        return "Password cannot be empty."
+    }
+    if policy.register_require_confirm && password != confirm {
+        return "Passwords do not match. Please try again."
+    }
+    validate_password_value(policy, username, password)
+}
+
+priv fn valid_auth_proof_or_empty(raw: str) -> bool {
+    if raw.len() == 0u64 {
+        return true
+    }
+    raw.len() == 32u64 && normalize_uuid_hex(raw) == raw
+}
+
+priv fn is_safe_write_hash(raw: str) -> bool {
+    let v = std.text.ascii_lower_str(raw.trim())
+    v == "auto" || v == "authme_sha256" || v == "bcrypt" || v == "argon2id" || v == "pbkdf2_sha256"
+}
+
+priv fn account_info_summary(label: str, acc: LoginAccount) -> str {
+    let registered = if acc.name.len() > 0u64 && acc.registered { "yes" } else { "no" }
+    let premium = if acc.name.len() > 0u64 && acc.premium { "yes" } else { "no" }
+    "Account $label | registered: $registered | premium: $premium"
+}
+
+/// Pure gate for self-service password replacement on an already-admitted owner.
+/// Premium accounts using launcher auto-login may never use password replacement;
+/// password accounts must present an empty local proof and premium-mode password
+/// changes require an explicit verified Mojang identity matching the stored UUID.
+priv fn decide_change_password_account(auth_mode: str, policy: LoginPolicy, acc: LoginAccount, actor: str, proof_raw: str) -> (str, str) {
+    if acc.name.len() == 0u64 {
+        return ("reject", "Account not found.")
+    }
+    if !acc.registered || acc.password.len() == 0u64 {
+        return ("reject", "Account state is incomplete. Please contact staff.")
+    }
+    if std.text.ascii_lower_str(acc.name) != std.text.ascii_lower_str(actor) {
+        return ("reject", "Account mismatch. Please reconnect.")
+    }
+    if acc.premium {
+        if policy.auto_login_premium {
+            return ("reject", "This account uses official Minecraft authentication and does not use a local password.")
+        }
+        if auth_mode != "hybrid" {
+            return ("reject", "This account requires official Minecraft launcher authentication.")
+        }
+        let vid = normalize_uuid_hex(proof_raw)
+        if proof_raw.len() != 32u64 || vid.len() != 32u64 {
+            return ("reject", "This account requires official Minecraft verification.")
+        }
+        if acc.premium_id.len() > 0u64 {
+            let expected = normalize_uuid_hex(acc.premium_id)
+            if expected.len() != 32u64 || expected != vid {
+                return ("reject", "Account verification mismatch. Please reconnect.")
+            }
+        }
+        return ("change", "")
+    }
+    if proof_raw.len() > 0u64 {
+        return ("reject", "Account verification state mismatch. Please reconnect.")
+    }
+    ("change", "")
+}
+
+/// Expires cached password authorizations and password-bound pending state for
+/// the changed account only; unrelated accounts and other connection state remain.
+priv fn expire_own_password_authorizations(mut service: LoginService, lower_name: str) {
+    let pw_keys = service.pw_sessions.keys_view()
+    let drop_pw: Vec<str> = Vec.with_capacity(pw_keys.len())
+    for i in 0..pw_keys.len() {
+        let k = pw_keys[i].clone()
+        match service.pw_sessions.get_view(k.clone()) {
+            .Some(s) => {
+                if s.lower_name == lower_name {
+                    drop_pw.push(k)
+                }
+            }
+            .None => {}
+        }
+    }
+    for i in 0..drop_pw.len() {
+        let _ = service.pw_sessions.remove(drop_pw[i].clone())
+    }
+
+    let auth_keys = service.pending_auth.keys_view()
+    let drop_auth: Vec<str> = Vec.with_capacity(auth_keys.len())
+    for i in 0..auth_keys.len() {
+        let k = auth_keys[i].clone()
+        match service.pending_auth.get_view(k.clone()) {
+            .Some(p) => {
+                if p.lower_name == lower_name {
+                    drop_auth.push(k)
+                }
+            }
+            .None => {}
+        }
+    }
+    for i in 0..drop_auth.len() {
+        let _ = service.pending_auth.remove(drop_auth[i].clone())
+    }
+
+    let totp_keys = service.pending_totp.keys_view()
+    let drop_totp: Vec<str> = Vec.with_capacity(totp_keys.len())
+    for i in 0..totp_keys.len() {
+        let k = totp_keys[i].clone()
+        match service.pending_totp.get_view(k.clone()) {
+            .Some(p) => {
+                if p.lower_name == lower_name {
+                    drop_totp.push(k)
+                }
+            }
+            .None => {}
+        }
+    }
+    for i in 0..drop_totp.len() {
+        let _ = service.pending_totp.remove(drop_totp[i].clone())
+    }
+
+    let proof_keys = service.verified_proofs.keys_view()
+    let drop_proof: Vec<str> = Vec.with_capacity(proof_keys.len())
+    for i in 0..proof_keys.len() {
+        let k = proof_keys[i].clone()
+        match service.verified_proofs.get_view(k.clone()) {
+            .Some(p) => {
+                if p.lower_name == lower_name {
+                    drop_proof.push(k)
+                }
+            }
+            .None => {}
+        }
+    }
+    for i in 0..drop_proof.len() {
+        let _ = service.verified_proofs.remove(drop_proof[i].clone())
+    }
+
+    let _ = service.pending_upgrades.remove(lower_name)
+}
+
+priv fn is_login_session_valid(policy: LoginPolicy, acc: LoginAccount, ip: str, now_ms: i64) -> bool {
+    if !policy.sessions_enabled || policy.session_ttl_secs == 0 {
+        return false
+    }
+    if !acc.session || !acc.registered || acc.premium {
+        return false
+    }
+    if ip.len() == 0 || acc.ip.len() == 0 || acc.ip != ip {
+        return false
+    }
+    if acc.last_ms <= 0 || now_ms < acc.last_ms {
+        return false
+    }
+    let ttl_ms = sat_secs_to_ms(policy.session_ttl_secs)
+    now_ms - acc.last_ms <= ttl_ms
+}
+
+priv fn totp_step_of(now_ms: i64) -> u64 {
+    if now_ms <= 0 {
+        return 0u64
+    }
+    (now_ms / 30_000i64).to_u64()
+}
+
+priv fn clear_conn_state(mut service: LoginService, ck: str) {
+    let _ = service.pending_auth.remove(ck.clone())
+    let _ = service.pending_totp.remove(ck.clone())
+    let _ = service.verified_proofs.remove(ck.clone())
+    let _ = service.conn_attempts.remove(ck.clone())
+    let _ = service.pw_sessions.remove(ck)
+}
+
+priv fn clear_prompt_state(mut service: LoginService, ck: str) {
+    let _ = service.pending_auth.remove(ck.clone())
+    let _ = service.pending_totp.remove(ck.clone())
+    let _ = service.verified_proofs.remove(ck.clone())
+    let _ = service.conn_attempts.remove(ck)
+}
+
+priv fn prune_blocked_ips(mut service: LoginService, now_ms: i64) {
+    if service.blocked_until.len() < MAX_BRUTEFORCE_IPS {
+        return
+    }
+    let all = service.blocked_until.keys_view()
+    let drop_keys: Vec<str> = Vec.with_capacity(64)
+    for i in 0..all.len() {
+        let k = all[i].clone()
+        let until = service.blocked_until.lookup(k.clone()) ?? 0
+        if until <= 0 || now_ms >= until {
+            drop_keys.push(k)
+        }
+    }
+    for i in 0..drop_keys.len() {
+        let _ = service.blocked_until.remove(drop_keys[i].clone())
+    }
+    if service.blocked_until.len() >= MAX_BRUTEFORCE_IPS {
+        service.blocked_until.clear()
+    }
+}
+
+priv fn prune_fail_events(mut service: LoginService, window_ms: i64, now_ms: i64) {
+    if service.fail_events.len() < MAX_BRUTEFORCE_IPS {
+        return
+    }
+    let all = service.fail_events.keys_view()
+    let drop_keys: Vec<str> = Vec.with_capacity(64)
+    for i in 0..all.len() {
+        let k = all[i].clone()
+        let stale = match service.fail_events.get_view(k.clone()) {
+            .Some(ev) => {
+                if ev.len() == 0 {
+                    true
+                } else {
+                    let last = ev[ev.len() - 1]
+                    last <= 0 || now_ms < last || now_ms - last > window_ms
+                }
+            }
+            .None => true,
+        }
+        if stale {
+            drop_keys.push(k)
+        }
+    }
+    for i in 0..drop_keys.len() {
+        let _ = service.fail_events.remove(drop_keys[i].clone())
+    }
+    if service.fail_events.len() >= MAX_BRUTEFORCE_IPS {
+        service.fail_events.clear()
+    }
+}
+
+priv fn prune_pending_auth(mut service: LoginService, now_ms: i64) {
+    if service.pending_auth.len() < MAX_POLICY_CONNS {
+        return
+    }
+    let all = service.pending_auth.keys_view()
+    let drop_keys: Vec<str> = Vec.with_capacity(64)
+    for i in 0..all.len() {
+        let k = all[i].clone()
+        let exp = match service.pending_auth.get_view(k.clone()) {
+            .Some(p) => p.expires_ms,
+            .None => 0,
+        }
+        if is_expired(now_ms, exp) {
+            drop_keys.push(k)
+        }
+    }
+    for i in 0..drop_keys.len() {
+        let _ = service.pending_auth.remove(drop_keys[i].clone())
+    }
+    if service.pending_auth.len() >= MAX_POLICY_CONNS {
+        service.pending_auth.clear()
+    }
+}
+
+priv fn prune_pending_totp(mut service: LoginService, now_ms: i64) {
+    if service.pending_totp.len() < MAX_POLICY_CONNS {
+        return
+    }
+    let all = service.pending_totp.keys_view()
+    let drop_keys: Vec<str> = Vec.with_capacity(64)
+    for i in 0..all.len() {
+        let k = all[i].clone()
+        let exp = match service.pending_totp.get_view(k.clone()) {
+            .Some(p) => p.expires_ms,
+            .None => 0,
+        }
+        if is_expired(now_ms, exp) {
+            drop_keys.push(k)
+        }
+    }
+    for i in 0..drop_keys.len() {
+        let _ = service.pending_totp.remove(drop_keys[i].clone())
+    }
+    if service.pending_totp.len() >= MAX_POLICY_CONNS {
+        service.pending_totp.clear()
+    }
+}
+
+priv fn prune_verified_proofs(mut service: LoginService, now_ms: i64) {
+    if service.verified_proofs.len() < MAX_POLICY_CONNS {
+        return
+    }
+    let all = service.verified_proofs.keys_view()
+    let drop_keys: Vec<str> = Vec.with_capacity(64)
+    for i in 0..all.len() {
+        let k = all[i].clone()
+        let exp = match service.verified_proofs.get_view(k.clone()) {
+            .Some(p) => p.expires_ms,
+            .None => 0,
+        }
+        if is_expired(now_ms, exp) {
+            drop_keys.push(k)
+        }
+    }
+    for i in 0..drop_keys.len() {
+        let _ = service.verified_proofs.remove(drop_keys[i].clone())
+    }
+    if service.verified_proofs.len() >= MAX_POLICY_CONNS {
+        service.verified_proofs.clear()
+    }
+}
+
+priv fn prune_pw_sessions(mut service: LoginService, now_ms: i64) {
+    if service.pw_sessions.len() < MAX_PW_SESSIONS {
+        return
+    }
+    let all = service.pw_sessions.keys_view()
+    let drop_keys: Vec<str> = Vec.with_capacity(64)
+    for i in 0..all.len() {
+        let k = all[i].clone()
+        let exp = match service.pw_sessions.get_view(k.clone()) {
+            .Some(s) => s.expires_ms,
+            .None => 0,
+        }
+        if is_expired(now_ms, exp) {
+            drop_keys.push(k)
+        }
+    }
+    for i in 0..drop_keys.len() {
+        let _ = service.pw_sessions.remove(drop_keys[i].clone())
+    }
+    if service.pw_sessions.len() >= MAX_PW_SESSIONS {
+        service.pw_sessions.clear()
+    }
+}
+
+priv fn prune_pending_upgrades(mut service: LoginService, now_ms: i64) {
+    if service.pending_upgrades.len() < MAX_UPGRADE_PENDING {
+        return
+    }
+    let all = service.pending_upgrades.keys_view()
+    let drop_keys: Vec<str> = Vec.with_capacity(64)
+    for i in 0..all.len() {
+        let k = all[i].clone()
+        let exp = match service.pending_upgrades.get_view(k.clone()) {
+            .Some(u) => u.expires_ms,
+            .None => 0,
+        }
+        if is_expired(now_ms, exp) {
+            drop_keys.push(k)
+        }
+    }
+    for i in 0..drop_keys.len() {
+        let _ = service.pending_upgrades.remove(drop_keys[i].clone())
+    }
+    if service.pending_upgrades.len() >= MAX_UPGRADE_PENDING {
+        service.pending_upgrades.clear()
+    }
+}
+
+priv fn prune_upgrade_cooldowns(mut service: LoginService, now_ms: i64) {
+    if service.upgrade_cooldowns.len() < MAX_UPGRADE_COOLDOWNS {
+        return
+    }
+    let all = service.upgrade_cooldowns.keys_view()
+    let drop_keys: Vec<str> = Vec.with_capacity(64)
+    for i in 0..all.len() {
+        let k = all[i].clone()
+        let last = service.upgrade_cooldowns.lookup(k.clone()) ?? 0
+        if last <= 0 || now_ms < last || now_ms - last > UPGRADE_COOLDOWN_MS {
+            drop_keys.push(k)
+        }
+    }
+    for i in 0..drop_keys.len() {
+        let _ = service.upgrade_cooldowns.remove(drop_keys[i].clone())
+    }
+    if service.upgrade_cooldowns.len() >= MAX_UPGRADE_COOLDOWNS {
+        service.upgrade_cooldowns.clear()
+    }
+}
+
+priv fn prune_profile_cache(mut service: LoginService, now_ms: i64) {
+    if service.profile_cache.len() < MAX_PROFILE_CACHE {
+        return
+    }
+    let all = service.profile_cache.keys_view()
+    let drop_keys: Vec<str> = Vec.with_capacity(64)
+    for i in 0..all.len() {
+        let k = all[i].clone()
+        let stale = match service.profile_cache.get_view(k.clone()) {
+            .Some(e) => now_ms < e.fetched_ms || is_expired(now_ms, e.expires_ms),
+            .None => true,
+        }
+        if stale {
+            drop_keys.push(k)
+        }
+    }
+    for i in 0..drop_keys.len() {
+        let _ = service.profile_cache.remove(drop_keys[i].clone())
+    }
+    if service.profile_cache.len() >= MAX_PROFILE_CACHE {
+        service.profile_cache.clear()
+    }
+}
+
+priv fn prune_totp_steps(mut service: LoginService, cur_step: u64) {
+    if service.last_totp_step.len() < MAX_TOTP_STEPS {
+        return
+    }
+    let cutoff = if cur_step > 120u64 { cur_step - 120u64 } else { 0u64 }
+    let all = service.last_totp_step.keys_view()
+    let drop_keys: Vec<str> = Vec.with_capacity(64)
+    for i in 0..all.len() {
+        let k = all[i].clone()
+        let prev = service.last_totp_step.lookup(k.clone()) ?? 0
+        if prev < cutoff {
+            drop_keys.push(k)
+        }
+    }
+    for i in 0..drop_keys.len() {
+        let _ = service.last_totp_step.remove(drop_keys[i].clone())
+    }
+    if service.last_totp_step.len() >= MAX_TOTP_STEPS {
+        service.last_totp_step.clear()
+    }
+}
+
+priv fn check_ip_blocked_secs(mut service: LoginService, ip: str, now_ms: i64) -> u64 {
+    if ip.len() == 0 {
+        return 0u64
+    }
+    let until = service.blocked_until.lookup(ip.clone()) ?? 0
+    if until <= 0 {
+        return 0u64
+    }
+    if now_ms >= until {
+        let _ = service.blocked_until.remove(ip)
+        return 0u64
+    }
+    let rem_ms = until - now_ms
+    let rem_secs = (rem_ms / 1000i64).to_u64()
+    if rem_secs == 0 { 1u64 } else { rem_secs }
+}
+
+priv fn record_ip_auth_failure(mut service: LoginService, policy: LoginPolicy, ip: str, now_ms: i64) -> u64 {
+    if ip.len() == 0 || policy.bruteforce_max_attempts == 0 {
+        return 0u64
+    }
+    let win_secs = if policy.bruteforce_window_secs >= 10 { policy.bruteforce_window_secs } else { 10u64 }
+    let ban_secs = if policy.bruteforce_tempban_secs >= 10 { policy.bruteforce_tempban_secs } else { 10u64 }
+    let window_ms = sat_secs_to_ms(win_secs)
+    let ban_ms = sat_secs_to_ms(ban_secs)
+    prune_fail_events(mut service, window_ms, now_ms)
+    let kept: Vec<i64> = Vec.with_capacity(16)
+    match service.fail_events.remove(ip.clone()) {
+        .Some(prev) => {
+            for i in 0..prev.len() {
+                let ts = prev[i]
+                if ts > 0 && now_ms >= ts && now_ms - ts <= window_ms {
+                    kept.push(ts)
+                }
+            }
+        }
+        .None => {}
+    }
+    if kept.len() < MAX_FAIL_EVENTS_PER_IP {
+        kept.push(now_ms)
+    }
+    if kept.len() >= policy.bruteforce_max_attempts {
+        prune_blocked_ips(mut service, now_ms)
+        let until = if now_ms > 0 { sat_add_ms(now_ms, ban_ms) } else { ban_ms }
+        service.blocked_until.insert(ip.clone(), until)
+        return ban_secs
+    }
+    service.fail_events.insert(ip.clone(), move kept)
+    0u64
+}
+
+priv fn clear_ip_auth_failures(mut service: LoginService, ip: str) {
+    if ip.len() == 0 {
+        return
+    }
+    let _ = service.fail_events.remove(ip)
+}
+
+priv fn bump_conn_attempts(mut service: LoginService, ck: str) -> u64 {
+    if service.conn_attempts.len() >= MAX_POLICY_CONNS {
+        service.conn_attempts.clear()
+    }
+    let next = (service.conn_attempts.lookup(ck.clone()) ?? 0) + 1u64
+    service.conn_attempts.insert(ck.clone(), next)
+    next
+}
+
+priv fn is_totp_step_replayed(service: LoginService, lower_name: str, now_ms: i64) -> bool {
+    if now_ms <= 0 {
+        return false
+    }
+    let step = totp_step_of(now_ms)
+    match service.last_totp_step.lookup(lower_name) {
+        .Some(prev) => step <= prev,
+        .None => false,
+    }
+}
+
+priv fn mark_totp_step_used(mut service: LoginService, lower_name: str, now_ms: i64) {
+    if now_ms <= 0 {
+        return
+    }
+    let step = totp_step_of(now_ms)
+    prune_totp_steps(mut service, step)
+    service.last_totp_step.insert(lower_name.clone(), step)
+}
+
+priv fn consume_mojang_rate_token(mut service: LoginService, policy: LoginPolicy, now_ms: i64) -> bool {
+    let limit = policy.mojang_request_limit_per_10m
+    if limit == 0 {
+        return true
+    }
+    let kept: Vec<i64> = Vec.with_capacity(service.mojang_req_times.len() + 1)
+    for i in 0..service.mojang_req_times.len() {
+        let ts = service.mojang_req_times[i]
+        if ts > 0 && now_ms >= ts && now_ms - ts <= MOJANG_WINDOW_MS {
+            kept.push(ts)
+        }
+    }
+    if kept.len() >= limit {
+        service.mojang_req_times = move kept
+        return false
+    }
+    if kept.len() < MAX_MOJANG_WINDOW_EVENTS {
+        kept.push(now_ms)
+    }
+    service.mojang_req_times = move kept
+    true
+}
+
+priv fn cache_profile(mut service: LoginService, lower_name: str, uuid_hex: str, now_ms: i64) {
+    if now_ms <= 0 {
+        return
+    }
+    prune_profile_cache(mut service, now_ms)
+    let ttl = if uuid_hex.len() == 32 { PROFILE_POS_TTL_MS } else { PROFILE_NEG_TTL_MS }
+    service.profile_cache.insert(lower_name.clone(), ProfileCacheEntry {
+        uuid: uuid_hex.clone(),
+        fetched_ms: now_ms,
+        expires_ms: sat_add_ms(now_ms, ttl),
+    })
+}
+
+priv fn lookup_cached_profile(service: LoginService, lower_name: str, now_ms: i64) -> Option<str> {
+    if now_ms <= 0 {
+        return .None
+    }
+    match service.profile_cache.get_view(lower_name) {
+        .Some(e) => {
+            if now_ms >= e.fetched_ms && !is_expired(now_ms, e.expires_ms) {
+                .Some(e.uuid.clone())
+            } else {
+                .None
+            }
+        }
+        .None => .None,
+    }
+}
+
+/// Returns `(status, uuid_hex)`:
+/// status 0 = unavailable/error/rate-limited
+/// status 1 = definitive cracked/not found
+/// status 2 = verified premium (`uuid_hex` is 32 lowercase hex)
+priv fn resolve_mojang_profile(mut service: LoginService, policy: LoginPolicy, name: str, now_ms: i64) -> (u8, str) needs { xb_ossl.Ossl } {
+    let lower = std.text.ascii_lower_str(name)
+    if lookup_cached_profile(service, lower.clone(), now_ms) is .Some(cached) {
+        if cached.len() == 0 {
+            return (1u8, "")
+        }
+        let norm = normalize_uuid_hex(cached)
+        if norm.len() == 32 {
+            return (2u8, norm)
+        }
+    }
+    if !consume_mojang_rate_token(mut service, policy, now_ms) {
+        return (0u8, "")
+    }
+    let res = login_profile(name)
+    match res {
+        .None => (0u8, ""),
+        .Some(raw) => {
+            if raw.len() == 0 {
+                cache_profile(mut service, lower, "", now_ms)
+                (1u8, "")
+            } else {
+                let norm = normalize_uuid_hex(raw)
+                if norm.len() != 32 {
+                    // Malformed upstream response: fail closed as unavailable.
+                    (0u8, "")
+                } else {
+                    cache_profile(mut service, lower, norm.clone(), now_ms)
+                    (2u8, norm)
+                }
+            }
+        }
+    }
+}
+
+priv fn save_pw_session(mut service: LoginService, ck: str, lower_name: str, canonical_name: str, ip: str, expected_hash: str, now_ms: i64) {
+    prune_pw_sessions(mut service, now_ms)
+    service.pw_sessions.insert(ck.clone(), PwSession {
+        lower_name: lower_name.clone(),
+        canonical_name: canonical_name.clone(),
+        ip: ip.clone(),
+        expected_hash: expected_hash.clone(),
+        auth_ms: now_ms,
+        expires_ms: sat_add_ms(now_ms, PW_SESSION_MAX_AGE_MS),
+    })
+}
+
+priv fn is_upgrade_authorized(
+    has_upgrade: bool,
+    up_expected_id: str,
+    up_expected_hash: str,
+    up_ip: str,
+    up_expires_ms: i64,
+    acc_password: str,
+    verified_id: str,
+    job_ip: str,
+    now_ms: i64,
+) -> bool {
+    if !has_upgrade {
+        return false
+    }
+    if is_expired(now_ms, up_expires_ms) {
+        return false
+    }
+    if up_expected_id.len() != 32 || up_expected_id != verified_id {
+        return false
+    }
+    if up_expected_hash.len() == 0 || up_expected_hash != acc_password {
+        return false
+    }
+    if up_ip.len() == 0 || up_ip != job_ip {
+        return false
+    }
+    true
+}
+
+priv fn is_upgrade_on_cooldown(service: LoginService, lower_name: str, now_ms: i64) -> bool {
+    match service.upgrade_cooldowns.lookup(lower_name) {
+        .Some(last) => last > 0 && now_ms >= last && now_ms - last < UPGRADE_COOLDOWN_MS,
+        .None => false,
+    }
+}
+
+priv fn check_pw_session_valid(
+    has_sess: bool,
+    sess_lower: str,
+    sess_ip: str,
+    sess_hash: str,
+    sess_auth_ms: i64,
+    sess_expires_ms: i64,
+    req_lower: str,
+    req_ip: str,
+    db_hash: str,
+    now_ms: i64,
+) -> bool {
+    if !has_sess {
+        return false
+    }
+    if sess_lower != req_lower {
+        return false
+    }
+    if sess_ip.len() == 0 || sess_ip != req_ip {
+        return false
+    }
+    if sess_auth_ms > 0 && now_ms < sess_auth_ms {
+        return false
+    }
+    if is_expired(now_ms, sess_expires_ms) {
+        return false
+    }
+    sess_hash.len() > 0 && sess_hash == db_hash
+}
+
+/// Pure helper for hybrid `'start'` when a non-premium DB row exists and the client
+/// may have sent an untrusted Hello UUID hint (`hint_raw`).
+/// Returns `(action, id, block_ip_session, reason)`:
+/// - `"online"`: hint matched Mojang profile lookup (`id` = Mojang UUID); require handshake BEFORE IP session / `/login`
+/// - `"reject"`: Mojang unavailable and `fail_closed_on_mojang_error` is enabled
+/// - `"continue"`: fall through to normal offline auth (`block_ip_session` disables IP session resume on conflict/unavailable)
+/// Never treats the untrusted hint as proof.
+priv fn decide_stale_hint_action(
+    policy: LoginPolicy,
+    hint_raw: str,
+    mojang_status: u8,
+    mojang_id: str,
+) -> (str, str, bool, str) {
+    if !policy.auto_detect_mojang_premium {
+        return ("continue", "", false, "")
+    }
+    let hint_id = normalize_uuid_hex(hint_raw)
+    if hint_id.len() == 32 {
+        if mojang_status == 2u8 {
+            if mojang_id.len() == 32 && mojang_id == hint_id {
+                return ("online", mojang_id.clone(), true, "")
+            }
+            // Conflicting name: Mojang owns this username under a different UUID.
+            return ("continue", "", true, "")
+        }
+        if mojang_status == 0u8 {
+            if policy.fail_closed_on_mojang_error {
+                return ("reject", "", true, "Unable to verify account with Mojang right now. Please try again shortly.")
+            }
+            return ("continue", "", true, "")
+        }
+        return ("continue", "", false, "")
+    }
+    // No valid hint: block offline IP session resume when Mojang owns the name or is unverifiable.
+    if mojang_status == 2u8 || mojang_status == 0u8 {
+        return ("continue", "", true, "")
+    }
+    ("continue", "", false, "")
+}
+
+/// Pure decision helper for an existing DB row during `'start'`.
+/// Returns `(action, id, reason)`:
+/// - `"online"`: require Mojang handshake (`id` = expected hex or empty for legacy premium)
+/// - `"allow"`: valid IP-bound offline session resume (`id` = "")
+/// - `"password"`: prompt for password (`id` = "")
+/// - `"reject"`: deny with safe `reason`
+priv fn decide_start_existing_account(
+    auth_mode: str,
+    policy: LoginPolicy,
+    acc: LoginAccount,
+    job_name: str,
+    job_ip: str,
+    now_ms: i64,
+    has_pending_upgrade: bool,
+    upgrade_expected_id: str,
+    upgrade_expected_hash: str,
+    upgrade_ip: str,
+    upgrade_expires_ms: i64,
+    block_ip_session: bool,
+) -> (str, str, str) {
+    if acc.premium {
+        if auth_mode != "hybrid" {
+            // Strict no downgrades: never let a premium account authenticate via offline password.
+            return ("reject", "", "This account requires official Minecraft launcher authentication.")
+        }
+        if acc.premium_id.len() == 0 {
+            return ("online", "", "")
+        }
+        let expected = normalize_uuid_hex(acc.premium_id)
+        if expected.len() != 32 {
+            return ("reject", "", "Account verification state is invalid. Please contact staff.")
+        }
+        return ("online", expected, "")
+    }
+    if auth_mode == "hybrid" && has_pending_upgrade {
+        let not_expired = !is_expired(now_ms, upgrade_expires_ms)
+        let hash_ok = upgrade_expected_hash.len() > 0 && upgrade_expected_hash == acc.password
+        let ip_ok = upgrade_ip.len() > 0 && upgrade_ip == job_ip
+        let id_ok = upgrade_expected_id.len() == 32
+        if not_expired && hash_ok && ip_ok && id_ok {
+            return ("online", upgrade_expected_id.clone(), "")
+        }
+    }
+    if policy.prevent_other_case && acc.name != job_name {
+        return ("reject", "", "Please join with exact casing: ${acc.name}")
+    }
+    if !acc.registered || acc.password.len() == 0 {
+        return ("reject", "", "Account state is incomplete. Please contact staff.")
+    }
+    if !block_ip_session && is_login_session_valid(policy, acc, job_ip, now_ms) {
+        return ("allow", "", "")
+    }
+    ("password", "", "")
+}
+
+priv fn is_link_login_allowed(
+    auth_mode: str,
+    has_pending: bool,
+    pend_mode: str,
+    pend_linking: bool,
+    has_proof: bool,
+    pr_linking: bool,
+    pr_id: str,
+    job_id_raw: str,
+    acc_premium: bool,
+    acc_registered: bool,
+    acc_hash: str,
+    pend_hash: str,
+) -> bool {
+    if auth_mode != "hybrid" {
+        return false
+    }
+    if !has_pending || pend_mode != "link" || !pend_linking {
+        return false
+    }
+    if !has_proof || !pr_linking || pr_id.len() != 32 {
+        return false
+    }
+    if normalize_uuid_hex(job_id_raw) != pr_id {
+        return false
+    }
+    if acc_premium || !acc_registered || acc_hash.len() == 0 {
+        return false
+    }
+    pend_hash.len() > 0 && acc_hash == pend_hash
+}
+
+/// Pure decision helper for `'verified'` (after Mojang `hasJoined` succeeded).
+/// Returns `(action, canonical_name, old_name_to_migrate, is_authorized_upgrade, reason)`:
+/// - `"existing_premium"`
+/// - `"upgrade_password"`
+/// - `"isolated_premium"` (opt-in only: stale non-premium row, isolated by Mojang UUID with zero DB writes)
+/// - `"link_password"` (default when `isolate_premium_collisions == false`: require `/premium <password>` + TOTP)
+/// - `"rename_premium"`
+/// - `"new_premium"`
+/// - `"reject"`
+priv fn decide_verified_db_action(
+    policy: LoginPolicy,
+    by_name: LoginAccount,
+    by_uuid: LoginAccount,
+    job_name: str,
+    verified_id: str,
+    old_name_req: str,
+    job_ip: str,
+    now_ms: i64,
+    has_upgrade: bool,
+    up_expected_id: str,
+    up_expected_hash: str,
+    up_ip: str,
+    up_expires_ms: i64,
+) -> (str, str, str, bool, str) {
+    let has_by_name = by_name.name.len() > 0
+    let has_by_uuid = by_uuid.name.len() > 0
+
+    if has_by_name {
+        if !by_name.premium {
+            if has_upgrade {
+                if !is_upgrade_authorized(has_upgrade, up_expected_id, up_expected_hash, up_ip, up_expires_ms, by_name.password, verified_id, job_ip, now_ms) {
+                    return ("reject", "", "", false, "Pending premium upgrade verification failed or expired. Please reconnect.")
+                }
+                if !by_name.registered {
+                    return ("reject", "", "", false, "Pending premium upgrade verification failed or expired. Please reconnect.")
+                }
+                if has_by_uuid {
+                    return ("reject", "", "", false, "This Mojang UUID is already linked to another account.")
+                }
+                if old_name_req.len() > 0 {
+                    return ("reject", "", "", false, "Account state changed during verification. Please reconnect.")
+                }
+                return ("upgrade_password", by_name.name.clone(), "", true, "")
+            }
+            // Stale non-premium row on a verified Mojang username: never merge or grant offline data.
+            if has_by_uuid {
+                return ("reject", "", "", false, "This Mojang UUID is already linked to an existing account.")
+            }
+            if old_name_req.len() > 0 {
+                return ("reject", "", "", false, "Cannot rename onto an existing password account.")
+            }
+            if !policy.auto_detect_mojang_premium {
+                return ("reject", "", "", false, "This username is already registered as a password account. Log in and use /premium to link it.")
+            }
+            if policy.isolate_premium_collisions {
+                if !policy.premium_uuid {
+                    return ("reject", "", "", false, "Isolated Mojang login requires premium-uuid mode. Log in and use /premium to link this account.")
+                }
+                if by_name.totp.len() > 0 {
+                    return ("reject", "", "", false, "This username has a 2FA-protected password account. Log in and use /premium to link it.")
+                }
+                if !policy.auto_login_premium {
+                    return ("reject", "", "", false, "This policy requires password verification. Log in and use /premium to link this account.")
+                }
+                if policy.require_totp_for_premium {
+                    return ("reject", "", "", false, "This policy requires 2FA verification for premium logins.")
+                }
+                return ("isolated_premium", job_name.clone(), "", false, "")
+            }
+            // Default recovery path: explicit `/premium <existing password>` link on this SAME verified connection.
+            if !by_name.registered || by_name.password.len() == 0 {
+                return ("reject", "", "", false, "This username has an incomplete account. Please contact staff.")
+            }
+            return ("link_password", by_name.name.clone(), "", false, "")
+        }
+        if by_name.premium_id.len() > 0 {
+            let db_id = normalize_uuid_hex(by_name.premium_id)
+            if db_id != verified_id {
+                return ("reject", "", "", false, "Mojang UUID does not match this account. Please contact staff.")
+            }
+        } else if has_by_uuid && std.text.ascii_lower_str(by_uuid.name) != std.text.ascii_lower_str(by_name.name) {
+            return ("reject", "", "", false, "This Mojang UUID is already linked to another account.")
+        }
+        if old_name_req.len() > 0 && std.text.ascii_lower_str(old_name_req) != std.text.ascii_lower_str(by_name.name) {
+            return ("reject", "", "", false, "Cannot rename onto an already existing account.")
+        }
+        return ("existing_premium", by_name.name.clone(), "", false, "")
+    }
+
+    if has_by_uuid {
+        if !policy.name_change_check {
+            return ("reject", "", "", false, "This Mojang UUID is already linked to another account.")
+        }
+        if !by_uuid.premium {
+            return ("reject", "", "", false, "Account conflict detected. Please contact staff.")
+        }
+        let db_id = normalize_uuid_hex(by_uuid.premium_id)
+        if db_id != verified_id {
+            return ("reject", "", "", false, "Mojang UUID verification conflict. Please contact staff.")
+        }
+        if old_name_req.len() > 0 && std.text.ascii_lower_str(old_name_req) != std.text.ascii_lower_str(by_uuid.name) {
+            return ("reject", "", "", false, "Account name changed during verification. Please reconnect.")
+        }
+        return ("rename_premium", job_name.clone(), by_uuid.name.clone(), false, "")
+    }
+
+    if old_name_req.len() > 0 {
+        return ("reject", "", "", false, "Account changed during verification. Please reconnect.")
+    }
+    if policy.kick_non_registered || !policy.registration_enabled {
+        return ("reject", "", "", false, "Registration is currently closed.")
+    }
+    if !policy.auto_register_unknown {
+        return ("reject", "", "", false, "New premium accounts cannot auto-register right now.")
+    }
+    ("new_premium", job_name.clone(), "", false, "")
+}
+
+/// Pure helper selecting the post-verification screen for a Mojang-verified login
+/// from persisted account metadata and policy flags. Requires an explicit 32-char
+/// lowercase hex `verified_id` from upstream Mojang proof.
+priv fn decide_verified_screen(
+    policy: LoginPolicy,
+    action: str,
+    verified_id: str,
+    has_existing: bool,
+    existing_registered: bool,
+    existing_hash: str,
+    existing_totp: str,
+    is_upgrade: bool,
+) -> (str, str, str) {
+    if verified_id.len() != 32 || normalize_uuid_hex(verified_id) != verified_id {
+        return ("reject", "", "Invalid Mojang verification proof.")
+    }
+    if action == "isolated_premium" {
+        if !policy.isolate_premium_collisions || !policy.premium_uuid || !policy.auto_login_premium
+            || policy.require_totp_for_premium || existing_totp.len() > 0 {
+            return ("reject", "", "Account name conflict. Please contact an administrator.")
+        }
+        return ("isolated", verified_id.clone(), "")
+    }
+    if action == "link_password" {
+        if !has_existing || !existing_registered || existing_hash.len() == 0 {
+            return ("reject", "", "This username has an incomplete account. Please contact staff.")
+        }
+        return ("link", verified_id.clone(), "Enter /premium <existing password> to link this official Minecraft account, or /premium cancel to abort.")
+    }
+    if is_upgrade || action == "upgrade_password" {
+        if !has_existing || !existing_registered || existing_hash.len() == 0 {
+            return ("reject", "", "Account state changed during verification. Please reconnect.")
+        }
+        if existing_totp.len() > 0 {
+            return ("totp", verified_id.clone(), "Enter your 6-digit 2FA code to complete premium upgrade.")
+        }
+        let out_id = if policy.premium_uuid { verified_id.clone() } else { "" }
+        return ("allow", out_id, "")
+    }
+    if action != "existing_premium" && action != "rename_premium" && action != "new_premium" {
+        return ("reject", "", "Unsupported authentication state.")
+    }
+    if !policy.auto_login_premium {
+        if has_existing && existing_registered && existing_hash.len() > 0 {
+            return ("password", verified_id.clone(), "")
+        }
+        return ("reject", "", "Password 2FA is required for premium accounts.")
+    }
+    if policy.require_totp_for_premium && has_existing && existing_totp.len() > 0 {
+        return ("totp", verified_id.clone(), "")
+    }
+    let out_id = if policy.premium_uuid { verified_id.clone() } else { "" }
+    ("allow", out_id, "")
+}
+
+/// Pure helper confirming a renamed premium account retrieved by verified UUID
+/// still matches the exact verified identity and prior DB account name.
+priv fn renamed_premium_matches(acc: LoginAccount, expected_id: str, expected_old_name: str) -> bool {
+    acc.name.len() > 0
+        && acc.premium
+        && expected_id.len() == 32
+        && normalize_uuid_hex(acc.premium_id) == expected_id
+        && expected_old_name.len() > 0
+        && std.text.ascii_lower_str(acc.name) == std.text.ascii_lower_str(expected_old_name)
+}
+
+/// Pure helper validating whether an in-limbo `/premium cancel` request matches
+/// this connection's active verified link or 2FA state.
+priv fn can_cancel_link_state(
+    has_link_pending: bool,
+    pend_mode: str,
+    pend_linking: bool,
+    pend_lower: str,
+    pend_ip: str,
+    pend_id: str,
+    pend_expires_ms: i64,
+    has_proof: bool,
+    pr_linking: bool,
+    pr_lower: str,
+    pr_ip: str,
+    pr_id: str,
+    pr_expires_ms: i64,
+    has_totp_pending: bool,
+    totp_upgrade: bool,
+    totp_premium: bool,
+    totp_lower: str,
+    totp_ip: str,
+    totp_id: str,
+    totp_expires_ms: i64,
+    req_lower: str,
+    req_ip: str,
+    req_verified_id: str,
+    now_ms: i64,
+) -> (bool, bool) {
+    let vid = normalize_uuid_hex(req_verified_id)
+    if vid.len() != 32 || req_lower.len() == 0 || req_ip.len() == 0 {
+        return (false, false)
+    }
+    let link_ok = has_link_pending
+        && pend_mode == "link"
+        && pend_linking
+        && pend_lower == req_lower
+        && pend_ip == req_ip
+        && pend_id == vid
+        && !is_expired(now_ms, pend_expires_ms)
+        && has_proof
+        && pr_linking
+        && pr_lower == req_lower
+        && pr_ip == req_ip
+        && pr_id == vid
+        && !is_expired(now_ms, pr_expires_ms)
+    if link_ok {
+        return (true, true)
+    }
+    let totp_ok = has_totp_pending
+        && (totp_upgrade || totp_premium)
+        && totp_lower == req_lower
+        && totp_ip == req_ip
+        && totp_id == vid
+        && !is_expired(now_ms, totp_expires_ms)
+    if totp_ok {
+        return (true, false)
+    }
+    (false, false)
+}
+
+priv fn handle_start(mut service: LoginService, cfg: Config, job: LoginJob, ck: str) -> LoginAnswer needs { xb_ossl.Ossl } {
+    let policy = cfg.auth
+    clear_conn_state(mut service, ck.clone())
+    if !is_valid_login_name(job.name) {
+        return reject_answer(job, "Invalid username (use 3-16 letters, numbers, or underscore).")
+    }
+    let blocked_secs = check_ip_blocked_secs(mut service, job.ip, job.now)
+    if blocked_secs > 0 {
+        return reject_answer(job, "Too many failed attempts. Try again in ${blocked_secs}s.")
+    }
+    let .Some(acc) = login_lookup(policy, job.name) else {
+        return reject_answer(job, "Authentication database unavailable. Please try again shortly.")
+    }
+    let lower = std.text.ascii_lower_str(job.name)
+
+    if acc.name.len() > 0 {
+        let has_up = false
+        let up_id = ""
+        let up_hash = ""
+        let up_ip = ""
+        let up_exp: i64 = 0
+        match service.pending_upgrades.get_view(lower.clone()) {
+            .Some(u) => {
+                has_up = true
+                up_id = u.expected_id.clone()
+                up_hash = u.expected_hash.clone()
+                up_ip = u.ip.clone()
+                up_exp = u.expires_ms
+            }
+            .None => {}
+        }
+        if has_up && (acc.premium || is_expired(job.now, up_exp) || !acc.registered || acc.password.len() == 0 || up_hash != acc.password) {
+            let _ = service.pending_upgrades.remove(lower.clone())
+            has_up = false
+        }
+        let block_ip_session = false
+        let mojang_checked = false
+        let up_active = !acc.premium && cfg.auth_mode == "hybrid" && has_up && !is_expired(job.now, up_exp) && up_hash.len() > 0 && up_hash == acc.password && up_ip.len() > 0 && up_ip == job.ip && up_id.len() == 32
+        // Untrusted Hello UUID hint check: when hybrid auto-detect is on and a stale non-premium row
+        // exists, if the hint matches Mojang's profile UUID, require 'online' BEFORE offline IP session,
+        // casing check, or /login. Never trust the hint as proof.
+        if !acc.premium && !up_active && cfg.auth_mode == "hybrid" && policy.auto_detect_mojang_premium {
+            let hint_id = normalize_uuid_hex(job.id)
+            if hint_id.len() == 32 {
+                let (m_status, m_id) = resolve_mojang_profile(mut service, policy, job.name, job.now)
+                mojang_checked = true
+                let (h_act, h_id, h_block, h_reason) = decide_stale_hint_action(policy, job.id, m_status, m_id)
+                if h_act == "online" {
+                    return make_answer(job, "online", job.name, h_id, "", "")
+                }
+                if h_act == "reject" {
+                    return reject_answer(job, h_reason)
+                }
+                block_ip_session = h_block
+            }
+        }
+        let (act, expect_id, reason) = decide_start_existing_account(
+            cfg.auth_mode,
+            policy,
+            acc,
+            job.name,
+            job.ip,
+            job.now,
+            has_up,
+            up_id,
+            up_hash,
+            up_ip,
+            up_exp,
+            block_ip_session,
+        )
+        // Never allow offline IP session resume on a conflicting or unverifiable Mojang username.
+        if act == "allow" && !acc.premium && cfg.auth_mode == "hybrid" && policy.auto_detect_mojang_premium && !mojang_checked {
+            let (m_status, m_id) = resolve_mojang_profile(mut service, policy, job.name, job.now)
+            let (_, _, c_block, _) = decide_stale_hint_action(policy, "", m_status, m_id)
+            if c_block {
+                act = "password"
+            }
+        }
+        if act == "online" {
+            let target_name = if acc.name.len() > 0 { acc.name.clone() } else { job.name.clone() }
+            return make_answer(job, "online", target_name, expect_id, "", "")
+        }
+        if act == "allow" {
+            return make_answer(job, "allow", acc.name, "", "", "")
+        }
+        if act == "password" {
+            prune_pending_auth(mut service, job.now)
+            service.pending_auth.insert(ck.clone(), PendingAuth {
+                mode: "login",
+                lower_name: lower,
+                canonical_name: acc.name.clone(),
+                ip: job.ip.clone(),
+                expected_hash: acc.password,
+                premium: false,
+                linking: false,
+                verified_id: "",
+                old_name: "",
+                expires_ms: auth_expiry(policy, job.now),
+            })
+            return make_answer(job, "password", acc.name, "", "", "")
+        }
+        return reject_answer(job, reason)
+    }
+
+    // Unknown account (not in DB yet).
+    if cfg.auth_mode == "offline" {
+        if policy.kick_non_registered || !policy.registration_enabled {
+            return reject_answer(job, "Registration is currently closed.")
+        }
+        prune_pending_auth(mut service, job.now)
+        service.pending_auth.insert(ck.clone(), PendingAuth {
+            mode: "register",
+            lower_name: lower,
+            canonical_name: job.name.clone(),
+            ip: job.ip.clone(),
+            expected_hash: "",
+            premium: false,
+            linking: false,
+            verified_id: "",
+            old_name: "",
+            expires_ms: auth_expiry(policy, job.now),
+        })
+        return make_answer(job, "register", job.name, "", "", "")
+    }
+
+    // Hybrid mode unknown account.
+    if policy.name_change_check || policy.auto_detect_mojang_premium {
+        let (status, mojang_id) = resolve_mojang_profile(mut service, policy, job.name, job.now)
+        if status == 2u8 {
+            if policy.name_change_check {
+                let .Some(old_acc) = login_by_uuid(policy, mojang_id.clone()) else {
+                    return reject_answer(job, "Authentication database unavailable. Please try again shortly.")
+                }
+                if old_acc.name.len() > 0 {
+                    if !old_acc.premium || normalize_uuid_hex(old_acc.premium_id) != mojang_id {
+                        return reject_answer(job, "Account conflict detected. Please contact staff.")
+                    }
+                    // Renamed existing premium player is allowed even when new registration is closed.
+                    return make_answer(job, "online", job.name, mojang_id, old_acc.name, "")
+                }
+            }
+            if policy.kick_non_registered || !policy.registration_enabled {
+                return reject_answer(job, "Registration is currently closed.")
+            }
+            if policy.auto_detect_mojang_premium {
+                return make_answer(job, "online", job.name, mojang_id, "", "")
+            }
+        } else if status == 0u8 && policy.fail_closed_on_mojang_error {
+            return reject_answer(job, "Unable to verify account with Mojang right now. Please try again shortly.")
+        }
+    }
+
+    if policy.kick_non_registered || !policy.registration_enabled {
+        return reject_answer(job, "Registration is currently closed.")
+    }
+    if policy.switch_mode {
+        return reject_answer(job, "Only official Minecraft accounts may register right now.")
+    }
+    prune_pending_auth(mut service, job.now)
+    service.pending_auth.insert(ck.clone(), PendingAuth {
+        mode: "register",
+        lower_name: lower,
+        canonical_name: job.name.clone(),
+        ip: job.ip.clone(),
+        expected_hash: "",
+        premium: false,
+        linking: false,
+        verified_id: "",
+        old_name: "",
+        expires_ms: auth_expiry(policy, job.now),
+    })
+    make_answer(job, "register", job.name, "", "", "")
+}
+
+priv fn handle_verified(mut service: LoginService, cfg: Config, job: LoginJob, ck: str) -> LoginAnswer needs { xb_ossl.Ossl } {
+    let policy = cfg.auth
+    if cfg.auth_mode != "hybrid" {
+        clear_prompt_state(mut service, ck)
+        return reject_answer(job, "Mojang verification is not active in this mode.")
+    }
+    if !is_valid_login_name(job.name) {
+        clear_prompt_state(mut service, ck)
+        return reject_answer(job, "Invalid username.")
+    }
+    let verified_id = normalize_uuid_hex(job.id)
+    if verified_id.len() != 32 {
+        clear_prompt_state(mut service, ck)
+        return reject_answer(job, "Invalid Mojang verification proof.")
+    }
+    if job.old_name.len() > 0 && !is_valid_login_name(job.old_name) {
+        clear_prompt_state(mut service, ck)
+        return reject_answer(job, "Invalid account rename reference.")
+    }
+    let blocked_secs = check_ip_blocked_secs(mut service, job.ip, job.now)
+    if blocked_secs > 0 {
+        clear_prompt_state(mut service, ck)
+        return reject_answer(job, "Too many failed attempts. Try again in ${blocked_secs}s.")
+    }
+
+    let .Some(by_name) = login_lookup(policy, job.name) else {
+        clear_prompt_state(mut service, ck)
+        return reject_answer(job, "Authentication database unavailable. Please try again shortly.")
+    }
+    let .Some(by_uuid) = login_by_uuid(policy, verified_id.clone()) else {
+        clear_prompt_state(mut service, ck)
+        return reject_answer(job, "Authentication database unavailable. Please try again shortly.")
+    }
+
+    let lower = std.text.ascii_lower_str(job.name)
+    let has_up = false
+    let up_id = ""
+    let up_hash = ""
+    let up_ip = ""
+    let up_exp: i64 = 0
+    match service.pending_upgrades.get_view(lower.clone()) {
+        .Some(u) => {
+            has_up = true
+            up_id = u.expected_id.clone()
+            up_hash = u.expected_hash.clone()
+            up_ip = u.ip.clone()
+            up_exp = u.expires_ms
+        }
+        .None => {}
+    }
+
+    let (action, canon_name, old_name_out, is_upgrade, reason) = decide_verified_db_action(
+        policy,
+        by_name,
+        by_uuid,
+        job.name,
+        verified_id.clone(),
+        job.old_name,
+        job.ip,
+        job.now,
+        has_up,
+        up_id,
+        up_hash,
+        up_ip,
+        up_exp,
+    )
+    if action == "reject" {
+        if has_up && (is_expired(job.now, up_exp) || (by_name.name.len() > 0 && (by_name.premium || !by_name.registered || by_name.password != up_hash))) {
+            let _ = service.pending_upgrades.remove(lower)
+        }
+        clear_prompt_state(mut service, ck)
+        return reject_answer(job, reason)
+    }
+
+    if has_up && action == "existing_premium" {
+        let _ = service.pending_upgrades.remove(lower.clone())
+    }
+
+    let has_existing = action != "new_premium"
+    let existing_totp = if by_name.name.len() > 0 { by_name.totp } else { by_uuid.totp }
+    let existing_hash = if by_name.name.len() > 0 { by_name.password } else { by_uuid.password }
+    let existing_registered = if by_name.name.len() > 0 { by_name.registered } else { by_uuid.registered }
+
+    let (screen, screen_id, screen_reason) = decide_verified_screen(
+        policy,
+        action,
+        verified_id.clone(),
+        has_existing,
+        existing_registered,
+        existing_hash.clone(),
+        existing_totp.clone(),
+        is_upgrade,
+    )
+    if screen == "reject" {
+        if is_upgrade {
+            let _ = service.pending_upgrades.remove(lower)
+        }
+        clear_prompt_state(mut service, ck)
+        return reject_answer(job, screen_reason)
+    }
+
+    // Cache verified Mojang identity only after DB conflict and screen checks pass.
+    cache_profile(mut service, lower.clone(), verified_id.clone(), job.now)
+
+    if screen == "isolated" {
+        // Verified Mojang identity isolated by its Mojang UUID (premium_uuid == true only):
+        // zero DB writes, zero offline data rekey, no /login prompt, and no pw_session.
+        // Returns kind "isolated" so parent blocks name-only perms, requires signed forwarding,
+        // and skips /logout + disconnect DB changes.
+        clear_ip_auth_failures(mut service, job.ip)
+        clear_prompt_state(mut service, ck)
+        return make_answer(job, "isolated", canon_name, screen_id, "", "")
+    }
+
+    if screen == "link" {
+        prune_verified_proofs(mut service, job.now)
+        service.verified_proofs.insert(ck.clone(), VerifiedProof {
+            lower_name: lower.clone(),
+            canonical_name: canon_name.clone(),
+            ip: job.ip.clone(),
+            verified_id: verified_id.clone(),
+            old_name: "",
+            linking: true,
+            expires_ms: auth_expiry(policy, job.now),
+        })
+        prune_pending_auth(mut service, job.now)
+        service.pending_auth.insert(ck.clone(), PendingAuth {
+            mode: "link",
+            lower_name: lower,
+            canonical_name: canon_name.clone(),
+            ip: job.ip.clone(),
+            expected_hash: existing_hash,
+            premium: false,
+            linking: true,
+            verified_id: verified_id.clone(),
+            old_name: "",
+            expires_ms: auth_expiry(policy, job.now),
+        })
+        return make_answer(job, "link", canon_name, screen_id, "", screen_reason)
+    }
+
+    // Authorized upgrade skips password prompt because the player already proved password + reconnect Mojang proof,
+    // but still enforces TOTP before finalizing if the account has 2FA enabled.
+    if is_upgrade {
+        let _ = service.pending_upgrades.remove(lower.clone())
+        if screen == "totp" {
+            prune_pending_totp(mut service, job.now)
+            service.pending_totp.insert(ck.clone(), PendingTotp {
+                lower_name: lower,
+                canonical_name: canon_name.clone(),
+                ip: job.ip.clone(),
+                expected_hash: existing_hash,
+                premium: false,
+                upgrade_from_password: true,
+                verified_id: verified_id.clone(),
+                old_name: "",
+                expires_ms: auth_expiry(policy, job.now),
+            })
+            return make_answer(job, "totp", canon_name, screen_id, "", screen_reason)
+        }
+        if screen != "allow" {
+            clear_prompt_state(mut service, ck)
+            return reject_answer(job, "Could not finalize premium upgrade. Please try again.")
+        }
+        let ok = login_upgrade(policy, canon_name.clone(), verified_id.clone(), job.ip, existing_hash, job.now)
+        if !ok {
+            clear_prompt_state(mut service, ck)
+            return reject_answer(job, "Could not finalize premium upgrade. Please try again.")
+        }
+        clear_ip_auth_failures(mut service, job.ip)
+        clear_prompt_state(mut service, ck)
+        return make_answer(job, "allow", canon_name, screen_id, "", "")
+    }
+
+    // Optional 2FA password mode: require AuthMe password after Mojang proof.
+    if screen == "password" {
+        prune_verified_proofs(mut service, job.now)
+        service.verified_proofs.insert(ck.clone(), VerifiedProof {
+            lower_name: lower.clone(),
+            canonical_name: canon_name.clone(),
+            ip: job.ip.clone(),
+            verified_id: verified_id.clone(),
+            old_name: old_name_out.clone(),
+            linking: false,
+            expires_ms: auth_expiry(policy, job.now),
+        })
+        prune_pending_auth(mut service, job.now)
+        service.pending_auth.insert(ck.clone(), PendingAuth {
+            mode: "login",
+            lower_name: lower,
+            canonical_name: canon_name.clone(),
+            ip: job.ip.clone(),
+            expected_hash: existing_hash,
+            premium: true,
+            linking: false,
+            verified_id: verified_id.clone(),
+            old_name: old_name_out.clone(),
+            expires_ms: auth_expiry(policy, job.now),
+        })
+        return make_answer(job, "password", canon_name, screen_id, old_name_out, "")
+    }
+
+    // Optional premium TOTP gate (only when the account has a configured TOTP secret).
+    if screen == "totp" {
+        prune_pending_totp(mut service, job.now)
+        service.pending_totp.insert(ck.clone(), PendingTotp {
+            lower_name: lower,
+            canonical_name: canon_name.clone(),
+            ip: job.ip.clone(),
+            expected_hash: existing_hash,
+            premium: true,
+            upgrade_from_password: false,
+            verified_id: verified_id.clone(),
+            old_name: old_name_out.clone(),
+            expires_ms: auth_expiry(policy, job.now),
+        })
+        return make_answer(job, "totp", canon_name, screen_id, old_name_out, "")
+    }
+
+    if screen != "allow" {
+        clear_prompt_state(mut service, ck)
+        return reject_answer(job, "Unsupported authentication state.")
+    }
+
+    // All factors verified: write DB (random hash for new rows or FastLogin-only rows missing AuthMe).
+    let needs_authme_hash = !has_existing || !existing_registered
+    let new_hash = if needs_authme_hash {
+        let .Some(h) = login_random_password_hash(policy.write_hash) else {
+            clear_prompt_state(mut service, ck)
+            return reject_answer(job, "Unable to initialize premium account right now.")
+        }
+        h
+    } else {
+        ""
+    }
+    let ok = login_premium(policy, canon_name.clone(), verified_id.clone(), old_name_out.clone(), job.ip, new_hash, job.now)
+    if !ok {
+        clear_prompt_state(mut service, ck)
+        return reject_answer(job, "Failed to update premium account record. Please try again.")
+    }
+    clear_ip_auth_failures(mut service, job.ip)
+    clear_prompt_state(mut service, ck)
+    make_answer(job, "allow", canon_name, screen_id, old_name_out, "")
+}
+
+priv fn handle_login(mut service: LoginService, cfg: Config, job: LoginJob, ck: str) -> LoginAnswer needs { xb_ossl.Ossl } {
+    let policy = cfg.auth
+    if !is_valid_login_name(job.name) {
+        clear_prompt_state(mut service, ck)
+        return reject_answer(job, "Invalid username.")
+    }
+    let blocked_secs = check_ip_blocked_secs(mut service, job.ip, job.now)
+    if blocked_secs > 0 {
+        clear_prompt_state(mut service, ck)
+        return reject_answer(job, "Too many failed attempts. Try again in ${blocked_secs}s.")
+    }
+    let lower = std.text.ascii_lower_str(job.name)
+
+    let has_pending = false
+    let pend_mode = ""
+    let pend_lower = ""
+    let pend_ip = ""
+    let pend_hash = ""
+    let pend_premium = false
+    let pend_linking = false
+    let pend_exp: i64 = 0
+    match service.pending_auth.get_view(ck.clone()) {
+        .Some(p) => {
+            has_pending = true
+            pend_mode = p.mode.clone()
+            pend_lower = p.lower_name.clone()
+            pend_ip = p.ip.clone()
+            pend_hash = p.expected_hash.clone()
+            pend_premium = p.premium
+            pend_linking = p.linking
+            pend_exp = p.expires_ms
+        }
+        .None => {}
+    }
+    if has_pending {
+        let mode_ok = pend_mode == "login" || (pend_mode == "link" && pend_linking)
+        if !mode_ok || pend_lower != lower || pend_ip != job.ip {
+            clear_prompt_state(mut service, ck)
+            return reject_answer(job, "Authentication session mismatch. Please reconnect.")
+        }
+        if is_expired(job.now, pend_exp) {
+            clear_prompt_state(mut service, ck)
+            return reject_answer(job, "Authentication timed out. Please reconnect.")
+        }
+    }
+
+    let has_proof = false
+    let p_lower = ""
+    let p_ip = ""
+    let p_linking = false
+    let proof_id = ""
+    let proof_canon = ""
+    let proof_old = ""
+    let p_exp: i64 = 0
+    match service.verified_proofs.get_view(ck.clone()) {
+        .Some(pr) => {
+            has_proof = true
+            p_lower = pr.lower_name.clone()
+            p_ip = pr.ip.clone()
+            p_linking = pr.linking
+            proof_id = pr.verified_id.clone()
+            proof_canon = pr.canonical_name.clone()
+            proof_old = pr.old_name.clone()
+            p_exp = pr.expires_ms
+        }
+        .None => {}
+    }
+    let is_link = (has_pending && pend_linking) || (has_proof && p_linking)
+
+    if job.password.len() == 0 || job.password.len() > MAX_INPUT_PASSWORD_LEN {
+        let attempts = bump_conn_attempts(mut service, ck.clone())
+        let ban_secs = record_ip_auth_failure(mut service, policy, job.ip, job.now)
+        if ban_secs > 0 || policy.kick_on_wrong_password || attempts >= effective_max_attempts(policy) {
+            clear_prompt_state(mut service, ck)
+            return reject_answer(job, "Wrong password.")
+        }
+        return make_answer(job, "retry", job.name, if is_link || (has_proof && !p_linking) { proof_id } else { "" }, "", "Wrong password. Please try again.")
+    }
+
+    let .Some(acc) = login_lookup(policy, job.name) else {
+        return reject_answer(job, "Authentication database unavailable. Please try again shortly.")
+    }
+    if acc.name.len() == 0 {
+        if !is_link && has_proof && !p_linking && proof_old.len() > 0 && proof_id.len() == 32 && cfg.auth_mode == "hybrid" && !policy.auto_login_premium {
+            let .Some(by_uuid) = login_by_uuid(policy, proof_id.clone()) else {
+                return reject_answer(job, "Authentication database unavailable. Please try again shortly.")
+            }
+            if !renamed_premium_matches(by_uuid, proof_id, proof_old) {
+                clear_prompt_state(mut service, ck)
+                return reject_answer(job, "Account not found. Please reconnect.")
+            }
+            acc = by_uuid
+        } else {
+            clear_prompt_state(mut service, ck)
+            return reject_answer(job, "Account not found. Please reconnect.")
+        }
+    }
+
+    if proof_canon.len() == 0 {
+        proof_canon = acc.name.clone()
+    }
+    if is_link {
+        if !is_link_login_allowed(cfg.auth_mode, has_pending, pend_mode, pend_linking, has_proof, p_linking, proof_id, job.id, acc.premium, acc.registered, acc.password, pend_hash) {
+            clear_prompt_state(mut service, ck)
+            return reject_answer(job, "Account link verification mismatch. Please reconnect.")
+        }
+        if p_lower != lower || p_ip != job.ip || is_expired(job.now, p_exp) {
+            clear_prompt_state(mut service, ck)
+            return reject_answer(job, "Account link verification expired. Please reconnect.")
+        }
+    } else if acc.premium {
+        if cfg.auth_mode != "hybrid" || policy.auto_login_premium {
+            // Strict no downgrades: never accept password login for an auto-login premium account.
+            clear_prompt_state(mut service, ck)
+            return reject_answer(job, "This account requires official Minecraft launcher authentication.")
+        }
+        if !has_proof || p_lower != lower || p_ip != job.ip || is_expired(job.now, p_exp) {
+            clear_prompt_state(mut service, ck)
+            return reject_answer(job, "Mojang verification is required. Please reconnect with your official launcher.")
+        }
+        if acc.premium_id.len() > 0 && normalize_uuid_hex(acc.premium_id) != proof_id {
+            clear_prompt_state(mut service, ck)
+            return reject_answer(job, "Account verification changed. Please reconnect.")
+        }
+        if !acc.registered || acc.password.len() == 0 {
+            clear_prompt_state(mut service, ck)
+            return reject_answer(job, "Account verification state changed. Please reconnect.")
+        }
+        if has_pending && pend_hash.len() > 0 && acc.password != pend_hash {
+            clear_prompt_state(mut service, ck)
+            return reject_answer(job, "Account password changed during login. Please reconnect.")
+        }
+        if normalize_uuid_hex(job.id) != proof_id {
+            clear_prompt_state(mut service, ck)
+            return reject_answer(job, "Invalid verification proof.")
+        }
+    } else {
+        if has_pending && pend_premium {
+            // DB downgraded while client waited in 2FA prompt: fail closed.
+            clear_prompt_state(mut service, ck)
+            return reject_answer(job, "Account changed during login. Please reconnect.")
+        }
+        if policy.prevent_other_case && acc.name != job.name {
+            clear_prompt_state(mut service, ck)
+            return reject_answer(job, "Please join with exact casing: ${acc.name}")
+        }
+        if !acc.registered || acc.password.len() == 0 {
+            clear_prompt_state(mut service, ck)
+            return reject_answer(job, "Account has no password set.")
+        }
+        if has_pending && pend_hash.len() > 0 && acc.password != pend_hash {
+            clear_prompt_state(mut service, ck)
+            return reject_answer(job, "Account password changed during login. Please reconnect.")
+        }
+    }
+
+    if !login_verify_password(job.password, acc.password) {
+        let attempts = bump_conn_attempts(mut service, ck.clone())
+        let ban_secs = record_ip_auth_failure(mut service, policy, job.ip, job.now)
+        let max_att = effective_max_attempts(policy)
+        if ban_secs > 0 {
+            clear_prompt_state(mut service, ck)
+            return reject_answer(job, "Too many failed attempts. Temporarily blocked (${ban_secs}s).")
+        }
+        if policy.kick_on_wrong_password || attempts >= max_att {
+            clear_prompt_state(mut service, ck)
+            return reject_answer(job, "Wrong password. Too many failed attempts.")
+        }
+        let rem = max_att - attempts
+        let retry_name = if is_link { acc.name } else if acc.premium { proof_canon } else { acc.name }
+        let retry_old = if acc.premium && !is_link { proof_old } else { "" }
+        return make_answer(job, "retry", retry_name, if is_link || acc.premium { proof_id } else { "" }, retry_old, "Wrong password ($rem attempts remaining).")
+    }
+
+    // Password matched. If TOTP is configured, hold in limbo for 2FA (no DB writes yet).
+    if acc.totp.len() > 0 {
+        let _ = service.pending_auth.remove(ck.clone())
+        let _ = service.verified_proofs.remove(ck.clone())
+        let _ = service.conn_attempts.remove(ck.clone())
+        prune_pending_totp(mut service, job.now)
+        service.pending_totp.insert(ck.clone(), PendingTotp {
+            lower_name: lower,
+            canonical_name: if is_link { acc.name.clone() } else { proof_canon.clone() },
+            ip: job.ip.clone(),
+            expected_hash: acc.password,
+            premium: acc.premium,
+            upgrade_from_password: is_link,
+            verified_id: proof_id.clone(),
+            old_name: if is_link { "" } else { proof_old.clone() },
+            expires_ms: auth_expiry(policy, job.now),
+        })
+        let out_id = if acc.premium || is_link { proof_id } else { "" }
+        return make_answer(job, "totp", if is_link { acc.name } else { proof_canon }, out_id, if is_link { "" } else { proof_old }, "")
+    }
+
+    if is_link {
+        let .Some(by_uuid) = login_by_uuid(policy, proof_id.clone()) else {
+            return reject_answer(job, "Authentication database unavailable. Please try again shortly.")
+        }
+        if by_uuid.name.len() > 0 {
+            clear_prompt_state(mut service, ck)
+            return reject_answer(job, "This Mojang UUID is already linked to another account.")
+        }
+        let ok = login_upgrade(policy, acc.name, proof_id.clone(), job.ip, acc.password, job.now)
+        if !ok {
+            clear_prompt_state(mut service, ck)
+            return reject_answer(job, "Could not finalize premium account link. Please try again.")
+        }
+        clear_ip_auth_failures(mut service, job.ip)
+        clear_prompt_state(mut service, ck)
+        let out_id = if policy.premium_uuid { proof_id } else { "" }
+        return make_answer(job, "allow", acc.name, out_id, "", "")
+    }
+
+    if acc.premium {
+        let ok = login_premium(policy, proof_canon.clone(), proof_id.clone(), proof_old.clone(), job.ip, "", job.now)
+        if !ok {
+            clear_prompt_state(mut service, ck)
+            return reject_answer(job, "Failed to update premium account record. Please try again.")
+        }
+        clear_ip_auth_failures(mut service, job.ip)
+        clear_prompt_state(mut service, ck)
+        let out_id = if policy.premium_uuid { proof_id } else { "" }
+        return make_answer(job, "allow", proof_canon, out_id, proof_old, "")
+    }
+
+    let ok = login_touch(policy, acc.name, job.ip, acc.password, job.now)
+    if !ok {
+        clear_prompt_state(mut service, ck)
+        return reject_answer(job, "Account state changed during login. Please reconnect.")
+    }
+    clear_ip_auth_failures(mut service, job.ip)
+    clear_prompt_state(mut service, ck.clone())
+    save_pw_session(mut service, ck, lower, acc.name.clone(), job.ip, acc.password, job.now)
+    make_answer(job, "allow", acc.name, "", "", "")
+}
+
+priv fn handle_register(mut service: LoginService, cfg: Config, job: LoginJob, ck: str) -> LoginAnswer needs { xb_ossl.Ossl } {
+    let policy = cfg.auth
+    if !is_valid_login_name(job.name) {
+        clear_prompt_state(mut service, ck)
+        return reject_answer(job, "Invalid username.")
+    }
+    let blocked_secs = check_ip_blocked_secs(mut service, job.ip, job.now)
+    if blocked_secs > 0 {
+        clear_prompt_state(mut service, ck)
+        return reject_answer(job, "Too many failed attempts. Try again in ${blocked_secs}s.")
+    }
+    if policy.kick_non_registered || !policy.registration_enabled {
+        clear_prompt_state(mut service, ck)
+        return reject_answer(job, "Registration is currently closed.")
+    }
+    if cfg.auth_mode == "hybrid" && policy.switch_mode {
+        clear_prompt_state(mut service, ck)
+        return reject_answer(job, "Only official Minecraft accounts may register right now.")
+    }
+    let lower = std.text.ascii_lower_str(job.name)
+
+    let has_pending = false
+    let pend_mode = ""
+    let pend_lower = ""
+    let pend_ip = ""
+    let pend_exp: i64 = 0
+    match service.pending_auth.get_view(ck.clone()) {
+        .Some(p) => {
+            has_pending = true
+            pend_mode = p.mode.clone()
+            pend_lower = p.lower_name.clone()
+            pend_ip = p.ip.clone()
+            pend_exp = p.expires_ms
+        }
+        .None => {}
+    }
+    if has_pending {
+        if pend_mode != "register" || pend_lower != lower || pend_ip != job.ip {
+            clear_prompt_state(mut service, ck)
+            return reject_answer(job, "Registration session mismatch. Please reconnect.")
+        }
+        if is_expired(job.now, pend_exp) {
+            clear_prompt_state(mut service, ck)
+            return reject_answer(job, "Registration timed out. Please reconnect.")
+        }
+    }
+
+    let .Some(existing) = login_lookup(policy, job.name) else {
+        return reject_answer(job, "Authentication database unavailable. Please try again shortly.")
+    }
+    if existing.name.len() > 0 {
+        clear_prompt_state(mut service, ck)
+        return reject_answer(job, "This account is already registered. Please reconnect to log in.")
+    }
+
+    if cfg.auth_mode == "hybrid" && (policy.name_change_check || policy.auto_detect_mojang_premium) {
+        let (status, mojang_id) = resolve_mojang_profile(mut service, policy, job.name, job.now)
+        if status == 2u8 {
+            if policy.name_change_check {
+                let .Some(old_acc) = login_by_uuid(policy, mojang_id.clone()) else {
+                    return reject_answer(job, "Authentication database unavailable. Please try again shortly.")
+                }
+                if old_acc.name.len() > 0 {
+                    clear_prompt_state(mut service, ck)
+                    return reject_answer(job, "This username belongs to an existing account. Please reconnect.")
+                }
+            }
+            if policy.auto_detect_mojang_premium {
+                clear_prompt_state(mut service, ck)
+                return reject_answer(job, "This username belongs to an official Minecraft account. Please reconnect.")
+            }
+        } else if status == 0u8 && policy.fail_closed_on_mojang_error {
+            clear_prompt_state(mut service, ck)
+            return reject_answer(job, "Unable to verify account with Mojang right now. Please try again shortly.")
+        }
+    }
+
+    let pw_err = validate_new_password(policy, job.name, job.password, job.confirm)
+    if pw_err.len() > 0 {
+        let attempts = bump_conn_attempts(mut service, ck.clone())
+        if attempts >= effective_max_attempts(policy) {
+            clear_prompt_state(mut service, ck)
+            return reject_answer(job, "Too many invalid registration attempts.")
+        }
+        return make_answer(job, "retry", job.name, "", "", pw_err)
+    }
+
+    let .Some(hash) = login_hash_password(job.password, policy.write_hash) else {
+        clear_prompt_state(mut service, ck)
+        return reject_answer(job, "Unable to register right now. Please try again.")
+    }
+    let ok = login_register(policy, job.name, job.ip, hash.clone(), job.now)
+    if !ok {
+        clear_prompt_state(mut service, ck)
+        return reject_answer(job, "Could not complete registration (account may exist or IP limit reached).")
+    }
+    clear_ip_auth_failures(mut service, job.ip)
+    clear_prompt_state(mut service, ck.clone())
+    save_pw_session(mut service, ck, lower, job.name, job.ip, hash, job.now)
+    make_answer(job, "allow", job.name, "", "", "")
+}
+
+priv fn handle_totp(mut service: LoginService, cfg: Config, job: LoginJob, ck: str) -> LoginAnswer needs { xb_ossl.Ossl } {
+    let policy = cfg.auth
+    if !is_valid_login_name(job.name) {
+        clear_prompt_state(mut service, ck)
+        return reject_answer(job, "Invalid username.")
+    }
+    let blocked_secs = check_ip_blocked_secs(mut service, job.ip, job.now)
+    if blocked_secs > 0 {
+        clear_prompt_state(mut service, ck)
+        return reject_answer(job, "Too many failed attempts. Try again in ${blocked_secs}s.")
+    }
+    let lower = std.text.ascii_lower_str(job.name)
+
+    let has_pending = false
+    let pend_lower = ""
+    let pend_canon = ""
+    let pend_ip = ""
+    let pend_hash = ""
+    let pend_premium = false
+    let pend_upgrade = false
+    let pend_id = ""
+    let pend_old = ""
+    let pend_exp: i64 = 0
+    match service.pending_totp.get_view(ck.clone()) {
+        .Some(p) => {
+            has_pending = true
+            pend_lower = p.lower_name.clone()
+            pend_canon = p.canonical_name.clone()
+            pend_ip = p.ip.clone()
+            pend_hash = p.expected_hash.clone()
+            pend_premium = p.premium
+            pend_upgrade = p.upgrade_from_password
+            pend_id = p.verified_id.clone()
+            pend_old = p.old_name.clone()
+            pend_exp = p.expires_ms
+        }
+        .None => {}
+    }
+    if !has_pending || pend_lower != lower || pend_ip != job.ip {
+        clear_prompt_state(mut service, ck)
+        return reject_answer(job, "Two-factor verification session missing. Please reconnect.")
+    }
+    if is_expired(job.now, pend_exp) {
+        clear_prompt_state(mut service, ck)
+        return reject_answer(job, "Two-factor verification timed out. Please reconnect.")
+    }
+    if (pend_premium || pend_upgrade) && (pend_id.len() != 32 || normalize_uuid_hex(job.id) != pend_id) {
+        clear_prompt_state(mut service, ck)
+        return reject_answer(job, "Invalid verification proof.")
+    }
+    if !(pend_premium || pend_upgrade) && job.id.len() > 0 {
+        clear_prompt_state(mut service, ck)
+        return reject_answer(job, "Invalid verification proof.")
+    }
+
+    let .Some(acc) = login_lookup(policy, job.name) else {
+        return reject_answer(job, "Authentication database unavailable. Please try again shortly.")
+    }
+    if acc.name.len() == 0 && pend_premium && pend_old.len() > 0 && pend_id.len() == 32 && cfg.auth_mode == "hybrid" {
+        let .Some(by_uuid) = login_by_uuid(policy, pend_id.clone()) else {
+            return reject_answer(job, "Authentication database unavailable. Please try again shortly.")
+        }
+        if !renamed_premium_matches(by_uuid, pend_id, pend_old) {
+            clear_prompt_state(mut service, ck)
+            return reject_answer(job, "Account 2FA state changed. Please reconnect.")
+        }
+        acc = by_uuid
+    }
+    if acc.name.len() == 0 || acc.totp.len() == 0 {
+        clear_prompt_state(mut service, ck)
+        return reject_answer(job, "Account 2FA state changed. Please reconnect.")
+    }
+
+    if pend_upgrade {
+        if cfg.auth_mode != "hybrid" || acc.premium || !acc.registered || acc.password.len() == 0 || pend_id.len() != 32 || acc.password != pend_hash {
+            clear_prompt_state(mut service, ck)
+            return reject_answer(job, "Account state changed during upgrade. Please reconnect.")
+        }
+        let .Some(by_uuid) = login_by_uuid(policy, pend_id.clone()) else {
+            return reject_answer(job, "Authentication database unavailable. Please try again shortly.")
+        }
+        if by_uuid.name.len() > 0 && std.text.ascii_lower_str(by_uuid.name) != lower {
+            clear_prompt_state(mut service, ck)
+            return reject_answer(job, "This Mojang UUID is already linked to another account.")
+        }
+    } else if acc.premium {
+        if cfg.auth_mode != "hybrid" || !pend_premium || pend_id.len() != 32 {
+            clear_prompt_state(mut service, ck)
+            return reject_answer(job, "This account requires official Minecraft launcher authentication.")
+        }
+        if acc.premium_id.len() > 0 && normalize_uuid_hex(acc.premium_id) != pend_id {
+            clear_prompt_state(mut service, ck)
+            return reject_answer(job, "Account verification changed. Please reconnect.")
+        }
+        if !policy.auto_login_premium && pend_hash.len() > 0 && acc.password != pend_hash {
+            clear_prompt_state(mut service, ck)
+            return reject_answer(job, "Account password changed during login. Please reconnect.")
+        }
+    } else {
+        if pend_premium {
+            clear_prompt_state(mut service, ck)
+            return reject_answer(job, "Account changed during verification. Please reconnect.")
+        }
+        if pend_hash.len() > 0 && acc.password != pend_hash {
+            clear_prompt_state(mut service, ck)
+            return reject_answer(job, "Account password changed during login. Please reconnect.")
+        }
+    }
+
+    let code = normalize_totp_code(job.password)
+    if code.len() != 6 || is_totp_step_replayed(service, lower.clone(), job.now) || !login_totp_valid(acc.totp, code, job.now) {
+        let attempts = bump_conn_attempts(mut service, ck.clone())
+        let ban_secs = record_ip_auth_failure(mut service, policy, job.ip, job.now)
+        let max_att = effective_max_attempts(policy)
+        if ban_secs > 0 {
+            clear_prompt_state(mut service, ck)
+            return reject_answer(job, "Too many failed 2FA attempts. Temporarily blocked (${ban_secs}s).")
+        }
+        if policy.kick_on_wrong_password || attempts >= max_att {
+            clear_prompt_state(mut service, ck)
+            return reject_answer(job, "Invalid 2FA code. Too many failed attempts.")
+        }
+        let rem = max_att - attempts
+        return make_answer(job, "retry", pend_canon, if pend_premium || pend_upgrade { pend_id } else { "" }, pend_old, "Invalid or already-used 2FA code ($rem attempts remaining).")
+    }
+
+    mark_totp_step_used(mut service, lower.clone(), job.now)
+    if pend_upgrade {
+        let ok = login_upgrade(policy, acc.name, pend_id.clone(), job.ip, pend_hash, job.now)
+        if !ok {
+            clear_prompt_state(mut service, ck)
+            return reject_answer(job, "Could not finalize premium upgrade. Please try again.")
+        }
+        clear_ip_auth_failures(mut service, job.ip)
+        clear_prompt_state(mut service, ck)
+        let out_id = if policy.premium_uuid { pend_id } else { "" }
+        return make_answer(job, "allow", acc.name, out_id, "", "")
+    }
+    if acc.premium {
+        let ok = login_premium(policy, pend_canon.clone(), pend_id.clone(), pend_old.clone(), job.ip, "", job.now)
+        if !ok {
+            clear_prompt_state(mut service, ck)
+            return reject_answer(job, "Failed to update premium account record. Please try again.")
+        }
+        clear_ip_auth_failures(mut service, job.ip)
+        clear_prompt_state(mut service, ck)
+        let out_id = if policy.premium_uuid { pend_id } else { "" }
+        return make_answer(job, "allow", pend_canon, out_id, pend_old, "")
+    }
+
+    let ok = login_touch(policy, acc.name, job.ip, acc.password, job.now)
+    if !ok {
+        clear_prompt_state(mut service, ck)
+        return reject_answer(job, "Account state changed during login. Please reconnect.")
+    }
+    clear_ip_auth_failures(mut service, job.ip)
+    clear_prompt_state(mut service, ck.clone())
+    save_pw_session(mut service, ck, lower, acc.name.clone(), job.ip, acc.password, job.now)
+    make_answer(job, "allow", acc.name, "", "", "")
+}
+
+/// Self-service password replacement for an already-admitted owner. Requires a
+/// live connection token, the account's current password verified by the password
+/// library, policy-compliant fresh password, safe configured hashing, and an
+/// atomic AuthMe update bound to the exact previous hash.
+priv fn handle_change_password(mut service: LoginService, cfg: Config, job: LoginJob, ck: str) -> LoginAnswer needs { xb_ossl.Ossl } {
+    let policy = cfg.auth
+    if job.token == 0u64 || ck.len() == 0u64 {
+        return reject_answer(job, "Invalid account command context.")
+    }
+    if !is_valid_login_name(job.name) {
+        return reject_answer(job, "Invalid username.")
+    }
+    if job.ip.len() == 0u64 || !login_store_valid_ip(job.ip) || !valid_auth_proof_or_empty(job.id) {
+        return reject_answer(job, "Invalid account request.")
+    }
+    let modes = login_store_schema_tables(policy.schema)
+    if !modes.valid || !modes.use_authme {
+        return make_answer(job, "retry", job.name, job.id, "", "Password changes are unavailable for this authentication schema.")
+    }
+    if !is_safe_write_hash(policy.write_hash) {
+        return make_answer(job, "retry", job.name, job.id, "", "Password changes are unavailable because the configured hash scheme is unsupported.")
+    }
+    let blocked_secs = check_ip_blocked_secs(mut service, job.ip, job.now)
+    if blocked_secs > 0u64 {
+        return make_answer(job, "retry", job.name, job.id, "", "Too many failed attempts. Try again in ${blocked_secs}s.")
+    }
+    let pw_err = validate_password_value(policy, job.name, job.confirm)
+    if pw_err.len() > 0u64 {
+        return make_answer(job, "retry", job.name, job.id, "", pw_err)
+    }
+    if job.password.len() == 0u64 || job.password.len() > MAX_INPUT_PASSWORD_LEN {
+        let _ = record_ip_auth_failure(mut service, policy, job.ip, job.now)
+        return make_answer(job, "retry", job.name, job.id, "", "Current password is incorrect.")
+    }
+    let .Some(acc) = login_lookup(policy, job.name) else {
+        return make_answer(job, "retry", job.name, job.id, "", "Authentication database unavailable. Please try again shortly.")
+    }
+    let (action, reason) = decide_change_password_account(cfg.auth_mode, policy, acc, job.name, job.id)
+    if action != "change" {
+        return make_answer(job, "retry", job.name, job.id, "", reason)
+    }
+    if !login_verify_password(job.password, acc.password) {
+        let ban_secs = record_ip_auth_failure(mut service, policy, job.ip, job.now)
+        if ban_secs > 0u64 {
+            return make_answer(job, "retry", job.name, job.id, "", "Too many failed attempts. Try again in ${ban_secs}s.")
+        }
+        return make_answer(job, "retry", job.name, job.id, "", "Current password is incorrect.")
+    }
+    let .Some(new_hash) = login_hash_password(job.confirm, policy.write_hash) else {
+        return make_answer(job, "retry", job.name, job.id, "", "Password hashing is unavailable. Please try again shortly.")
+    }
+    if new_hash.len() == 0u64 || !login_store_valid_hash(new_hash) {
+        return make_answer(job, "retry", job.name, job.id, "", "Password hashing failed. Please try again shortly.")
+    }
+    let ok = login_change_password(policy, acc.name, acc.password, new_hash.clone())
+    if !ok {
+        return make_answer(job, "retry", job.name, job.id, "", "Could not update the password. Please try again.")
+    }
+    clear_ip_auth_failures(mut service, job.ip)
+    let lower = std.text.ascii_lower_str(job.name)
+    expire_own_password_authorizations(mut service, lower)
+    make_answer(job, "retry", job.name, job.id, "", "Password updated successfully.")
+}
+
+/// Read-only staff account summary for an authorized `/authme info <player>` job.
+/// The upstream command gate verifies staff permissions and admission; this policy
+/// layer validates the target, refuses incompatible/unavailable state, and returns
+/// only the validated display label plus registered/premium booleans.
+priv fn handle_account_info(cfg: Config, job: LoginJob) -> LoginAnswer needs { xb_ossl.Ossl } {
+    let policy = cfg.auth
+    if job.token == 0u64 {
+        return reject_answer(job, "Invalid account command context.")
+    }
+    if !is_valid_login_name(job.name) || !valid_auth_proof_or_empty(job.id) {
+        return reject_answer(job, "Invalid account request.")
+    }
+    let target = job.confirm.trim()
+    if !is_valid_login_name(target) {
+        return make_answer(job, "retry", job.name, job.id, "", "Usage: /authme info <player>.")
+    }
+    let modes = login_store_schema_tables(policy.schema)
+    if !modes.valid {
+        return make_answer(job, "retry", job.name, job.id, "", "Account lookup is unavailable for this authentication schema.")
+    }
+    if !login_store_valid_dsn(policy.database) {
+        return make_answer(job, "retry", job.name, job.id, "", "Authentication database unavailable. Please try again shortly.")
+    }
+    let .Some(acc) = login_lookup(policy, target) else {
+        return make_answer(job, "retry", job.name, job.id, "", "Authentication database unavailable. Please try again shortly.")
+    }
+    make_answer(job, "retry", job.name, job.id, "", account_info_summary(target, acc))
+}
+
+/// Authorized `/premium` upgrade request after a password-authenticated session.
+/// Does NOT flip the DB immediately: records a short-lived pending upgrade and returns
+/// `kind = "online"` with the target Mojang UUID so the parent disconnects the player
+/// to reconnect with Mojang proof (`'start'` -> `'online'` -> `'verified'`).
+/// Pass `confirm = "cancel"` on the authenticated connection to abort a pending upgrade.
+priv fn handle_upgrade(mut service: LoginService, cfg: Config, job: LoginJob, ck: str) -> LoginAnswer needs { xb_ossl.Ossl } {
+    let policy = cfg.auth
+    if cfg.auth_mode != "hybrid" {
+        return reject_answer(job, "Premium upgrade is only available in hybrid mode.")
+    }
+    if !is_valid_login_name(job.name) {
+        return reject_answer(job, "Invalid username.")
+    }
+    let blocked_secs = check_ip_blocked_secs(mut service, job.ip, job.now)
+    if blocked_secs > 0 {
+        return reject_answer(job, "Too many failed attempts. Try again in ${blocked_secs}s.")
+    }
+    let lower = std.text.ascii_lower_str(job.name)
+
+    let has_sess = false
+    let s_lower = ""
+    let s_ip = ""
+    let s_hash = ""
+    let s_auth_ms: i64 = 0
+    let s_exp: i64 = 0
+    match service.pw_sessions.get_view(ck.clone()) {
+        .Some(s) => {
+            has_sess = true
+            s_lower = s.lower_name.clone()
+            s_ip = s.ip.clone()
+            s_hash = s.expected_hash.clone()
+            s_auth_ms = s.auth_ms
+            s_exp = s.expires_ms
+        }
+        .None => {}
+    }
+
+    let .Some(acc) = login_lookup(policy, job.name) else {
+        return reject_answer(job, "Authentication database unavailable. Please try again shortly.")
+    }
+    if acc.name.len() == 0 {
+        return reject_answer(job, "Account not found.")
+    }
+    if acc.premium {
+        let vid = normalize_uuid_hex(job.id)
+        let db_id = if acc.premium_id.len() > 0 { normalize_uuid_hex(acc.premium_id) } else { "" }
+        if vid.len() == 32 && (db_id.is_empty() || db_id == vid) {
+            return make_answer(job, "retry", acc.name, vid, "", "This account is already premium.")
+        }
+        return reject_answer(job, "This account is already premium.")
+    }
+    if !check_pw_session_valid(has_sess, s_lower, s_ip, s_hash, s_auth_ms, s_exp, lower.clone(), job.ip, acc.password, job.now) {
+        return make_answer(job, "retry", acc.name, "", "", "You must log in with your password on this connection before running /premium.")
+    }
+    if !acc.registered || acc.password.len() == 0 {
+        return reject_answer(job, "Account has no password set.")
+    }
+
+    let confirm_trimmed = job.confirm.trim()
+    if std.text.ascii_lower_str(confirm_trimmed) == "cancel" {
+        let removed = service.pending_upgrades.remove(lower) is .Some(_)
+        let msg = if removed { "Pending premium upgrade cancelled." } else { "No pending premium upgrade to cancel." }
+        return make_answer(job, "retry", acc.name, "", "", msg)
+    }
+    if acc.totp.len() == 0 && !confirm_trimmed.is_empty() {
+        return make_answer(job, "retry", acc.name, "", "", "Usage: /premium or /premium cancel.")
+    }
+
+    // Defense in depth: verify password when supplied.
+    if job.password.len() > 0 {
+        if job.password.len() > MAX_INPUT_PASSWORD_LEN || !login_verify_password(job.password, acc.password) {
+            let _ = record_ip_auth_failure(mut service, policy, job.ip, job.now)
+            return reject_answer(job, "Wrong password.")
+        }
+    }
+    // Defense in depth: require current 2FA code in `confirm` when TOTP is enabled.
+    if acc.totp.len() > 0 {
+        let code = normalize_totp_code(confirm_trimmed)
+        if code.len() != 6 || is_totp_step_replayed(service, lower.clone(), job.now) || !login_totp_valid(acc.totp, code, job.now) {
+            let _ = record_ip_auth_failure(mut service, policy, job.ip, job.now)
+            return make_answer(job, "retry", acc.name, "", "", "2FA is enabled. Confirm /premium with your current 6-digit 2FA code.")
+        }
+        mark_totp_step_used(mut service, lower.clone(), job.now)
+    }
+
+    if is_upgrade_on_cooldown(service, lower.clone(), job.now) {
+        return make_answer(job, "retry", acc.name, "", "", "Please wait before retrying /premium.")
+    }
+    prune_upgrade_cooldowns(mut service, job.now)
+    service.upgrade_cooldowns.insert(lower.clone(), job.now)
+
+    let (status, mojang_id) = resolve_mojang_profile(mut service, policy, acc.name, job.now)
+    if status == 0u8 {
+        return make_answer(job, "retry", acc.name, "", "", "Unable to verify your account with Mojang right now. Please try again later.")
+    }
+    if status == 1u8 || mojang_id.len() != 32 {
+        return make_answer(job, "retry", acc.name, "", "", "This username does not belong to an official Mojang account.")
+    }
+
+    let .Some(by_uuid) = login_by_uuid(policy, mojang_id.clone()) else {
+        return reject_answer(job, "Authentication database unavailable. Please try again shortly.")
+    }
+    if by_uuid.name.len() > 0 && std.text.ascii_lower_str(by_uuid.name) != lower {
+        return make_answer(job, "retry", acc.name, "", "", "This Mojang UUID is already linked to another account.")
+    }
+
+    prune_pending_upgrades(mut service, job.now)
+    service.pending_upgrades.insert(lower, PendingUpgrade {
+        canonical_name: acc.name.clone(),
+        expected_id: mojang_id.clone(),
+        expected_hash: acc.password,
+        ip: job.ip.clone(),
+        created_ms: job.now,
+        expires_ms: sat_add_ms(job.now, UPGRADE_CONFIRM_TTL_MS),
+    })
+    // Single-use upgrade authorization per password-authenticated connection.
+    let _ = service.pw_sessions.remove(ck)
+    make_answer(job, "online", acc.name, mojang_id, "", "Reconnect with your official Minecraft launcher within 5 minutes to complete /premium.")
+}
+
+priv fn handle_cancel_link(mut service: LoginService, cfg: Config, job: LoginJob, ck: str) -> LoginAnswer {
+    if cfg.auth_mode != "hybrid" {
+        return reject_answer(job, "Account linking is only available in hybrid mode.")
+    }
+    if !is_valid_login_name(job.name) {
+        return reject_answer(job, "Invalid username.")
+    }
+    let verified_id = normalize_uuid_hex(job.id)
+    if verified_id.len() != 32 {
+        return reject_answer(job, "Invalid Mojang verification proof.")
+    }
+    let lower = std.text.ascii_lower_str(job.name)
+    let has_link_pending = false
+    let pend_mode = ""
+    let pend_linking = false
+    let pend_lower = ""
+    let pend_ip = ""
+    let pend_id = ""
+    let pend_exp: i64 = 0
+    match service.pending_auth.get_view(ck.clone()) {
+        .Some(p) => {
+            has_link_pending = true
+            pend_mode = p.mode.clone()
+            pend_linking = p.linking
+            pend_lower = p.lower_name.clone()
+            pend_ip = p.ip.clone()
+            pend_id = p.verified_id.clone()
+            pend_exp = p.expires_ms
+        }
+        .None => {}
+    }
+    let has_proof = false
+    let pr_linking = false
+    let pr_lower = ""
+    let pr_ip = ""
+    let pr_id = ""
+    let pr_exp: i64 = 0
+    match service.verified_proofs.get_view(ck.clone()) {
+        .Some(pr) => {
+            has_proof = true
+            pr_linking = pr.linking
+            pr_lower = pr.lower_name.clone()
+            pr_ip = pr.ip.clone()
+            pr_id = pr.verified_id.clone()
+            pr_exp = pr.expires_ms
+        }
+        .None => {}
+    }
+    let has_totp_pending = false
+    let totp_upgrade = false
+    let totp_premium = false
+    let totp_lower = ""
+    let totp_ip = ""
+    let totp_id = ""
+    let totp_exp: i64 = 0
+    match service.pending_totp.get_view(ck.clone()) {
+        .Some(t) => {
+            has_totp_pending = true
+            totp_upgrade = t.upgrade_from_password
+            totp_premium = t.premium
+            totp_lower = t.lower_name.clone()
+            totp_ip = t.ip.clone()
+            totp_id = t.verified_id.clone()
+            totp_exp = t.expires_ms
+        }
+        .None => {}
+    }
+    let (ok, is_link_cancel) = can_cancel_link_state(
+        has_link_pending, pend_mode, pend_linking, pend_lower, pend_ip, pend_id, pend_exp,
+        has_proof, pr_linking, pr_lower, pr_ip, pr_id, pr_exp,
+        has_totp_pending, totp_upgrade, totp_premium, totp_lower, totp_ip, totp_id, totp_exp,
+        lower, job.ip, verified_id.clone(), job.now,
+    )
+    if !ok {
+        return reject_answer(job, "No matching pending verification to cancel.")
+    }
+    clear_prompt_state(mut service, ck)
+    let msg = if is_link_cancel {
+        "Account linking cancelled. No changes were made."
+    } else {
+        "Verification cancelled. No changes were made."
+    }
+    make_answer(job, "cancelled", job.name, verified_id, "", msg)
+}
+
+priv fn should_end_db_session(policy: LoginPolicy, name: str, verified_id_raw: str) -> bool needs { xb_ossl.Ossl } {
+    if !is_valid_login_name(name) {
+        return false
+    }
+    if verified_id_raw.len() == 0 {
+        return true
+    }
+    let vid = normalize_uuid_hex(verified_id_raw)
+    if vid.len() != 32 {
+        return false
+    }
+    // Verified Mojang session: never invalidate an unrelated stale non-premium row.
+    match login_lookup(policy, name) {
+        .Some(acc) => acc.name.len() > 0 && acc.premium && (acc.premium_id.len() == 0 || normalize_uuid_hex(acc.premium_id) == vid),
+        .None => false,
+    }
+}
+
+priv fn handle_logout(mut service: LoginService, cfg: Config, job: LoginJob, ck: str) -> LoginAnswer needs { xb_ossl.Ossl } {
+    if (cfg.auth_mode == "hybrid" || cfg.auth_mode == "offline") && should_end_db_session(cfg.auth, job.name, job.id) {
+        let _ = login_end(cfg.auth, job.name, job.ip, true)
+    }
+    if job.token != 0u64 {
+        let lower = std.text.ascii_lower_str(job.name)
+        let owns_session = false
+        match service.pw_sessions.get_view(ck.clone()) {
+            .Some(s) => {
+                owns_session = s.lower_name == lower && s.ip == job.ip
+            }
+            .None => {}
+        }
+        if owns_session {
+            let _ = service.pending_upgrades.remove(lower)
+        }
+        clear_conn_state(mut service, ck)
+    }
+    reject_answer(job, "Logged out. Please reconnect to sign in.")
+}
+
+priv fn handle_disconnect(mut service: LoginService, cfg: Config, job: LoginJob, ck: str) -> LoginAnswer needs { xb_ossl.Ossl } {
+    if (cfg.auth_mode == "hybrid" || cfg.auth_mode == "offline") && should_end_db_session(cfg.auth, job.name, job.id) {
+        let _ = login_end(cfg.auth, job.name, job.ip, false)
+    }
+    // Token 0 is used for out-of-band disconnect notifications; never wipe connection state for it.
+    if job.token != 0u64 {
+        clear_conn_state(mut service, ck)
+    }
+    make_answer(job, "reject", job.name, "", "", "Disconnected.")
+}
+
+pub fn auth_decide(mut service: LoginService, cfg: Config, job: LoginJob) -> LoginAnswer needs { xb_ossl.Ossl } {
+    let ck = conn_key(job.worker, job.token)
+    if job.kind == "logout" {
+        return handle_logout(mut service, cfg, job, ck)
+    }
+    if job.kind == "disconnect" {
+        return handle_disconnect(mut service, cfg, job, ck)
+    }
+
+    if cfg.auth_mode == "disabled" {
+        if job.kind == "start" {
+            if cfg.online_mode {
+                return make_answer(job, "online", job.name, "", "", "")
+            }
+            return make_answer(job, "allow", job.name, "", "", "")
+        }
+        if job.kind == "verified" {
+            let vid = normalize_uuid_hex(job.id)
+            if vid.len() == 32 {
+                return make_answer(job, "allow", job.name, vid, "", "")
+            }
+            return reject_answer(job, "Invalid Mojang verification proof.")
+        }
+        return reject_answer(job, "Authentication is disabled.")
+    }
+
+    if cfg.auth_mode == "online" {
+        if job.kind == "start" {
+            if !is_valid_login_name(job.name) {
+                return reject_answer(job, "Invalid username.")
+            }
+            let blocked_secs = check_ip_blocked_secs(mut service, job.ip, job.now)
+            if blocked_secs > 0 {
+                return reject_answer(job, "Too many failed attempts. Try again in ${blocked_secs}s.")
+            }
+            return make_answer(job, "online", job.name, "", "", "")
+        }
+        if job.kind == "verified" {
+            let vid = normalize_uuid_hex(job.id)
+            if vid.len() == 32 {
+                return make_answer(job, "allow", job.name, vid, "", "")
+            }
+            return reject_answer(job, "Invalid Mojang verification proof.")
+        }
+        return reject_answer(job, "Password login is not available in online mode.")
+    }
+
+    if cfg.auth_mode != "hybrid" && cfg.auth_mode != "offline" {
+        return reject_answer(job, "Unsupported auth mode.")
+    }
+
+    if job.kind == "change_password" {
+        return handle_change_password(mut service, cfg, job, ck)
+    }
+    if job.kind == "account_info" {
+        return handle_account_info(cfg, job)
+    }
+    if job.kind == "start" {
+        return handle_start(mut service, cfg, job, ck)
+    }
+    if job.kind == "verified" {
+        return handle_verified(mut service, cfg, job, ck)
+    }
+    if job.kind == "login" {
+        return handle_login(mut service, cfg, job, ck)
+    }
+    if job.kind == "register" {
+        return handle_register(mut service, cfg, job, ck)
+    }
+    if job.kind == "totp" {
+        return handle_totp(mut service, cfg, job, ck)
+    }
+    if job.kind == "upgrade" {
+        return handle_upgrade(mut service, cfg, job, ck)
+    }
+    if job.kind == "cancel_link" {
+        return handle_cancel_link(mut service, cfg, job, ck)
+    }
+    reject_answer(job, "Unsupported login action.")
+}

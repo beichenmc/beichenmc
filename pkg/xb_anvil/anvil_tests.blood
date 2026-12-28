@@ -880,3 +880,341 @@ test "level.dat preserves foreign keys and writes 26.4.1 spawn/version forms" {
         }
     }
 }
+
+test "BlockLight DataZero vs absent, partial heightmaps, OCEAN_FLOOR, keepPacked, and nested section light round-trip" {
+    let reg = make_test_registry()?
+    let biomes: [str; 2] = ["minecraft:plains", "minecraft:desert"]
+    let pos = xb_math.ChunkPos.new(1, -2)
+    let chunk = xb_world_core.ChunkColumn.empty(pos, -64, 4, 0u32)
+    let _ = chunk.set_block(0, -64, 0, 2u32)
+    let _ = chunk.set_block(1, -48, 0, 14u32)
+
+    let light = xb_world_core.ChunkLightData.empty(6)
+    // Explicit all-zero BlockLight (`DataZero`) on below-world and interior sections; index 1 stays `.None` (absent).
+    light.block[0] = .Some(xb_world_core.new_light_layer(0u8))
+    light.block[2] = .Some(xb_world_core.new_light_layer(0u8))
+    let blk3 = xb_world_core.new_light_layer(0u8)
+    let b3m = blk3.items.slice_mut(0, xb_world_core.LIGHT_LAYER_BYTES)
+    xb_world_core.light_nibble_set(mut b3m, 2, 1, 3, 11u8)
+    light.block[3] = .Some(move blk3)
+    // Malformed SkyLight length must never be written verbatim.
+    let bad_sky: Vec<u8> = Vec.with_capacity(4)
+    bad_sky.push(0xAAu8)
+    bad_sky.push(0xAAu8)
+    bad_sky.push(0xAAu8)
+    bad_sky.push(0xAAu8)
+    light.sky[5] = .Some(xb_world_core.new_light_layer(0xFFu8))
+    light.sky[4] = .Some(move bad_sky)
+
+    let be_packed = xb_nbt.NbtCompound.new()
+    be_packed.put_str("id", "minecraft:chest")
+    be_packed.put_int("x", 16)
+    be_packed.put_int("y", -64)
+    be_packed.put_int("z", -32)
+    be_packed.put_bool("keepPacked", true)
+    let be_plain = xb_nbt.NbtCompound.new()
+    be_plain.put_str("id", "minecraft:furnace")
+    be_plain.put_int("x", 17)
+    be_plain.put_int("y", -64)
+    be_plain.put_int("z", -32)
+    let bes: Vec<xb_nbt.NbtCompound> = Vec.with_capacity(2)
+    bes.push(move be_packed)
+    bes.push(move be_plain)
+
+    let ref_root = encode_chunk_nbt(chunk, .Some(light), 5i64, 9i64, "minecraft:full", bes.view_of(), .Some(reg), biomes)
+    let fast_bytes = encode_save_chunk_bytes(SaveChunkInput {
+        chunk: move chunk,
+        light: .Some(move light),
+        inhabited_time: 5i64,
+        last_update: 9i64,
+        status: "minecraft:full",
+        block_entities: move bes,
+        extra_root: xb_nbt.NbtCompound.new(),
+        codec: 0u8,
+        timestamp: 1u32,
+    }, .Some(reg), biomes)?
+    let fast_named = xb_nbt.decode_named(fast_bytes.view_of()) catch { _ => { assert false; return } }
+    let fast_root = fast_named.root
+
+    // Both encoders emit identical nested section light and block entity flags.
+    let ref_secs = expect_ok_anvil(ref_root.get_list("sections"))?
+    let fast_secs = expect_ok_anvil(fast_root.get_list("sections"))?
+    assert ref_secs.len() == fast_secs.len()
+    let saw_below_zero_blk = false
+    let saw_s1_zero_blk = false
+    let saw_s0_absent_blk = false
+    for i in 0..fast_secs.len() {
+        let sc = expect_ok_anvil(fast_secs.get_compound(i))?
+        let rsc = expect_ok_anvil(ref_secs.get_compound(i))?
+        assert sc.get_byte("Y") == rsc.get_byte("Y")
+        assert sc.contains("BlockLight") == rsc.contains("BlockLight")
+        assert sc.contains("SkyLight") == rsc.contains("SkyLight")
+        if sc.get_byte_array("SkyLight") is .Some(sk) {
+            assert sk.len() == xb_world_core.LIGHT_LAYER_BYTES
+        }
+        let y = expect_ok_anvil(sc.get_byte("Y"))?
+        if y == -5i8 {
+            assert expect_ok_anvil(sc.get_byte_array("BlockLight"))?.len() == xb_world_core.LIGHT_LAYER_BYTES
+            saw_below_zero_blk = true
+        } else if y == -4i8 {
+            assert !sc.contains("BlockLight")
+            saw_s0_absent_blk = true
+        } else if y == -3i8 {
+            let bl = expect_ok_anvil(sc.get_byte_array("BlockLight"))?
+            assert bl.len() == xb_world_core.LIGHT_LAYER_BYTES
+            assert bl[0] == 0i8
+            saw_s1_zero_blk = true
+        }
+    }
+    assert saw_below_zero_blk && saw_s0_absent_blk && saw_s1_zero_blk
+
+    let got_bes = expect_ok_anvil(fast_root.get_list("block_entities"))?
+    let be0 = expect_ok_anvil(got_bes.get_compound(0))?
+    let be1 = expect_ok_anvil(got_bes.get_compound(1))?
+    assert be0.get_bool("keepPacked") == .Some(true)
+    assert be0.get_compound("components").is_some()
+    assert be1.get_bool("keepPacked") == .Some(false)
+    assert be1.get_compound("components").is_some()
+
+    // Cold read preserves BlockLight DataZero vs absent and OCEAN_FLOOR + WG heightmaps.
+    let hmaps = expect_ok_anvil(fast_root.get_compound("Heightmaps"))?
+    let ws_orig = expect_ok_anvil(hmaps.get_long_array("WORLD_SURFACE"))?
+    let of_orig = expect_ok_anvil(hmaps.get_long_array("OCEAN_FLOOR"))?
+    let wg_vals: Vec<i64> = Vec.with_capacity(ws_orig.len())
+    for i in 0..ws_orig.len() {
+        wg_vals.push(ws_orig[i])
+    }
+    hmaps.put_long_array("WORLD_SURFACE_WG", move wg_vals)
+    // Remove MOTION_BLOCKING_NO_LEAVES to verify partial recompute does not clobber loaded maps.
+    let _ = hmaps.remove("MOTION_BLOCKING_NO_LEAVES")
+    fast_root.put_compound("Heightmaps", move hmaps)
+    fast_root.put_str("Status", "minecraft:initialize_light")
+
+    let rec = decode_chunk_nbt(fast_root, .Some(reg), biomes)?
+    let dec_light = expect_ok_anvil(rec.light)?
+    assert dec_light.block[0].is_some()
+    assert dec_light.block[1].is_none()
+    assert dec_light.block[2].is_some()
+    if dec_light.block[2] is .Some(z2) {
+        assert xb_world_core.is_all_zero_light(z2.view_of())
+    }
+    assert rec.chunk.world_surface.data.len() == ws_orig.len()
+    for i in 0..ws_orig.len() {
+        assert rec.chunk.world_surface.data[i].cast_signed() == ws_orig[i]
+    }
+    assert rec.chunk.ocean_floor.data.len() == of_orig.len()
+    for i in 0..of_orig.len() {
+        assert rec.chunk.ocean_floor.data[i].cast_signed() == of_orig[i]
+    }
+    let rec_hm = expect_ok_anvil(rec.extra_root.get_compound("Heightmaps"))?
+    assert !rec_hm.contains("WORLD_SURFACE")
+    assert !rec_hm.contains("OCEAN_FLOOR")
+    assert !rec_hm.contains("MOTION_BLOCKING")
+    assert !rec_hm.contains("MOTION_BLOCKING_NO_LEAVES")
+    assert rec_hm.get_long_array("WORLD_SURFACE_WG").is_some()
+
+    // Re-encoding with blocks_reg = .None preserves OCEAN_FLOOR and WORLD_SURFACE_WG and omits legacy Status.
+    let resaved_bytes = encode_save_chunk_bytes(SaveChunkInput {
+        chunk: move rec.chunk,
+        light: .Some(move dec_light),
+        inhabited_time: rec.inhabited_time,
+        last_update: rec.last_update,
+        status: rec.status,
+        block_entities: move rec.block_entities,
+        extra_root: move rec.extra_root,
+        codec: 0u8,
+        timestamp: 2u32,
+    }, .None, biomes)?
+    let resaved_named = xb_nbt.decode_named(resaved_bytes.view_of()) catch { _ => { assert false; return } }
+    let resaved = resaved_named.root
+    assert !resaved.contains("Status")
+    let resaved_hm = expect_ok_anvil(resaved.get_compound("Heightmaps"))?
+    let of_after = expect_ok_anvil(resaved_hm.get_long_array("OCEAN_FLOOR"))?
+    assert of_after.len() == of_orig.len()
+    for i in 0..of_orig.len() {
+        assert of_after[i] == of_orig[i]
+    }
+    assert resaved_hm.get_long_array("WORLD_SURFACE_WG").is_some()
+}
+
+test "palette deduplication parity, scheduled ticks persistence, empty list tag ids, and strict packed lengths" {
+    let reg = make_test_registry()?
+    let biomes: [str; 3] = ["minecraft:plains", "minecraft:desert", "minecraft:taiga"]
+    let pos = xb_math.ChunkPos.new(4, 2)
+    let col = xb_world_core.ChunkColumn.empty(pos, -64, 2, 0u32)
+
+    // Block Indirect palette with duplicate state id `2u32` at indices 0 and 2 (all 3 indices used).
+    let bpal: Vec<u32> = Vec.with_capacity(3)
+    bpal.push(2u32)
+    bpal.push(0u32)
+    bpal.push(2u32)
+    let bdata: Vec<u64> = Vec.with_capacity(256)
+    for w in 0..256 {
+        bdata.push(if w % 3 == 0 { 0x0000000000000000u64 } else if w % 3 == 1 { 0x1111111111111111u64 } else { 0x2222222222222222u64 })
+    }
+    col.sections[0].blocks = xb_world_core.BlockPalette.Indirect { bits: 4u8, palette: bpal, data: bdata }
+
+    // Quart Biome Indirect palette with duplicate biome id `1u32` at indices 0 and 2 (all 3 indices used).
+    let mp: Vec<u32> = Vec.with_capacity(3)
+    mp.push(1u32)
+    mp.push(0u32)
+    mp.push(1u32)
+    let mdata: Vec<u64> = Vec.with_capacity(2)
+    mdata.push(0x2102102102102100u64)
+    mdata.push(0x0012001200120012u64)
+    col.sections[0].biomes = xb_world_core.BiomePalette.Indirect { bits: 2u8, palette: mp, data: mdata }
+
+    let ref_root = encode_chunk_nbt(col, .None, 0i64, 0i64, "minecraft:full", [], .Some(reg), biomes)
+    let ref_raw = std.bytes.Bytes.new()
+    xb_nbt.encode_named("", ref_root, mut ref_raw) catch { _ => { assert false; return } }
+    let fast_raw = encode_save_chunk_bytes(SaveChunkInput {
+        chunk: move col,
+        light: .None,
+        inhabited_time: 0i64,
+        last_update: 0i64,
+        status: "minecraft:full",
+        block_entities: Vec.new(),
+        extra_root: xb_nbt.NbtCompound.new(),
+        codec: 0u8,
+        timestamp: 1u32,
+    }, .Some(reg), biomes)?
+    // Exact byte-for-byte parity includes deduplicated palettes and TAG_END for empty block_entities.
+    assert fast_raw.len() == ref_raw.len()
+    let rview = ref_raw.view_of()
+    for i in 0..fast_raw.len() {
+        assert fast_raw[i] == rview[i]
+    }
+    let dec_named = xb_nbt.decode_named(fast_raw.view_of()) catch { _ => { assert false; return } }
+    let dec = dec_named.root
+    let s0 = expect_ok_anvil(expect_ok_anvil(dec.get_list("sections"))?.get_compound(0))?
+    assert expect_ok_anvil(expect_ok_anvil(s0.get_compound("block_states"))?.get_list("palette"))?.len() == 2
+    assert expect_ok_anvil(expect_ok_anvil(s0.get_compound("biomes"))?.get_list("palette"))?.len() == 2
+
+    // Mixed-list wrapper `{"": "minecraft:stone"}` and unknown block name with registry -> air.
+    let wrapped = xb_nbt.NbtCompound.new()
+    wrapped.put_str("", "minecraft:stone")
+    assert decode_block_state_entry(.Compound(move wrapped), .Some(reg)) == .Some(2u32)
+    let bad_prop = xb_nbt.NbtCompound.new()
+    bad_prop.put_str("id", "minecraft:grass_block")
+    let bp = xb_nbt.NbtCompound.new()
+    bp.put_str("snowy", "maybe")
+    bad_prop.put_compound("properties", move bp)
+    assert decode_block_state_entry(.Compound(move bad_prop), .Some(reg)) == .Some(0u32)
+
+    // Scheduled block_ticks and fluid_ticks persist verbatim across store save/load.
+    provide { std.sys.MemFs() } {
+        let store = AnvilWorldStore.open("/tick_world")?
+        let col_ticks = xb_world_core.ChunkColumn.empty(pos, -64, 2, 0u32)
+        let dp_extra = xb_nbt.NbtCompound.new()
+        dp_extra.put_long("dp_keep", 42i64)
+        let dp_buf = std.bytes.Bytes.new()
+        xb_nbt.encode_network(dp_extra, mut dp_buf) catch { _ => { assert false; return } }
+        col_ticks.block_ticks.push(xb_world_core.GeneratedTick {
+            id: "minecraft:stone",
+            x: 64,
+            y: -64,
+            z: 32,
+            delay: 7,
+            priority: -1,
+            extra_nbt: .Some(std.bytes.Bytes.into_vec(move dp_buf)),
+        })
+        col_ticks.fluid_ticks.push(xb_world_core.GeneratedTick {
+            id: "minecraft:water",
+            x: 65,
+            y: -64,
+            z: 32,
+            delay: 3,
+            priority: 0,
+            extra_nbt: .None,
+        })
+        let _ = store.save_chunk(SaveChunkInput {
+            chunk: move col_ticks,
+            light: .None,
+            inhabited_time: 0i64,
+            last_update: 0i64,
+            status: "minecraft:full",
+            block_entities: Vec.new(),
+            extra_root: xb_nbt.NbtCompound.new(),
+            codec: CODEC_ZLIB,
+            timestamp: 10u32,
+        }, .Some(reg), biomes, 10u32)?
+        let loaded = expect_ok_anvil(store.load_chunk(pos, .Some(reg), biomes)?)?
+        assert !loaded.extra_root.contains("block_ticks")
+        assert !loaded.extra_root.contains("fluid_ticks")
+        assert loaded.chunk.block_ticks.len() == 1
+        let got_bte = loaded.chunk.block_ticks[0]
+        assert got_bte.id == "minecraft:stone"
+        assert got_bte.x == 64
+        assert got_bte.y == -64
+        assert got_bte.z == 32
+        assert got_bte.delay == 7
+        assert got_bte.priority == -1
+        if got_bte.extra_nbt is .Some(got_ext_raw) {
+            let got_ext = xb_nbt.decode_network(got_ext_raw.view_of()) catch { _ => { assert false; return } }
+            assert got_ext.get_long("dp_keep") == .Some(42i64)
+        } else {
+            assert false
+        }
+        assert loaded.chunk.fluid_ticks.len() == 1
+        let got_fte = loaded.chunk.fluid_ticks[0]
+        assert got_fte.id == "minecraft:water"
+        assert got_fte.x == 65
+        assert got_fte.y == -64
+        assert got_fte.z == 32
+        assert got_fte.delay == 3
+        assert got_fte.priority == 0
+        assert got_fte.extra_nbt.is_none()
+
+        // Overlong packed block_states.data must be rejected.
+        let bad_root = xb_nbt.NbtCompound.new()
+        bad_root.put_int("xPos", 0)
+        bad_root.put_int("yPos", -4)
+        bad_root.put_int("zPos", 0)
+        let bsecs = xb_nbt.NbtList.new()
+        let bs0 = xb_nbt.NbtCompound.new()
+        bs0.put_byte("Y", -4i8)
+        let bsc = xb_nbt.NbtCompound.new()
+        let bpl = xb_nbt.NbtList.new()
+        bpl.push(.String("minecraft:air"))
+        bpl.push(.String("minecraft:stone"))
+        bsc.put_list("palette", move bpl)
+        let overlong: Vec<i64> = Vec.with_capacity(260)
+        for _ in 0..260 {
+            overlong.push(0i64)
+        }
+        bsc.put_long_array("data", move overlong)
+        bs0.put_compound("block_states", move bsc)
+        bsecs.push(.Compound(move bs0))
+        bad_root.put_list("sections", move bsecs)
+        let overlong_rejected = try {
+            let _ = decode_chunk_nbt(bad_root, .Some(reg), biomes)?
+            false
+        } catch {
+            AnvilError.InvalidSchema(_) => true,
+            other => { dbg(other); false },
+        }
+        assert overlong_rejected
+
+        // Duplicate chunk pos in one batch (inline then external) must keep the new .mcc file.
+        let epos = xb_math.ChunkPos.new(0, 0)
+        let opts = RegionOptions {
+            default_codec: CODEC_NONE,
+            external_threshold_bytes: 16,
+            zlib_level: DEFAULT_ZLIB_LEVEL,
+        }
+        let small: Vec<u8> = Vec.with_capacity(4)
+        for _ in 0..4 { small.push(1u8) }
+        let big: Vec<u8> = Vec.with_capacity(32)
+        for _ in 0..32 { big.push(2u8) }
+        let batch1: Vec<PrecompressedRegionEntry> = Vec.with_capacity(1)
+        let seed_big: Vec<u8> = Vec.with_capacity(32)
+        for _ in 0..32 { seed_big.push(3u8) }
+        batch1.push(PrecompressedRegionEntry.new(epos, move seed_big, 1u32, CODEC_NONE))
+        let _ = write_region_batch_precompressed("/ext_dup", 0, 0, move batch1, opts)?
+        let batch2: Vec<PrecompressedRegionEntry> = Vec.with_capacity(2)
+        batch2.push(PrecompressedRegionEntry.new(epos, move small, 2u32, CODEC_NONE))
+        batch2.push(PrecompressedRegionEntry.new(epos, move big, 3u32, CODEC_NONE))
+        let _ = write_region_batch_precompressed("/ext_dup", 0, 0, move batch2, opts)?
+        assert file_exists(external_chunk_path("/ext_dup", epos))?
+    }
+}

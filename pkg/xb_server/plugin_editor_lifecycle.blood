@@ -1,0 +1,116 @@
+/// Movable contents are real inventory stacks. Display-only windows and the
+/// locked controls of an editor keep their existing HostOpenMenu metadata.
+namespace xb_server
+
+pub struct PluginEditor {
+    pub owner: str,
+    pub action_tag: str,
+    pub locked_slots: u64,
+    pub top: Vec<xb_menu.ItemStack>,
+}
+
+pub fn plugin_editor_locked(mask: u64, slot: u64) -> bool {
+    slot < 64u64 && (mask & (1u64 << slot)) != 0u64
+}
+
+priv fn plugin_editor_open(
+    mut srv: ServerState,
+    mut batch: PluginMenuBatch,
+    owner: str,
+    target: u64,
+    menu_id: str,
+    title: str,
+    rows: u8,
+    locked_slots: u64,
+    action_tag: str,
+) needs { xb_net.NetTransport, xb_plugins.HotLoader } {
+    if target == 0u64 || !srv.play_conns.contains(target) || owner.is_empty() || menu_id.is_empty()
+        || !plugin_menu_rows_valid(rows) || (locked_slots != 0u64 && action_tag.is_empty()) {
+        return
+    }
+    let n = plugin_menu_top_slots(rows)
+    if (locked_slots >> n) != 0u64 { return }
+    let _ = plugin_editor_finish(mut srv, target, true)
+    // A close callback can disconnect the player or open its own successor.
+    if !srv.play_conns.contains(target) || srv.plugin_editors.contains(target) { return }
+    if srv.sessions.remove(target) is .Some(s) {
+        if s.open_container_id != 0i32 {
+            let _ = send_container_close(mut srv, s.conn_id, s.open_container_id)
+            wi_close_open_container(mut srv, mut s, false)
+        }
+        s.inventory.quickcraft_status = 0
+        s.inventory.quickcraft_slots.clear()
+        srv.sessions.insert(target, move s)
+    } else {
+        return
+    }
+    viewer_stacks_clear(mut srv, target)
+    plugin_menu_action_open(mut srv, mut batch, target, menu_id, title, rows)
+    let top: Vec<xb_menu.ItemStack> = Vec.with_capacity(n)
+    for _ in 0u64..n { top.push(xb_menu.ItemStack.empty()) }
+    srv.plugin_editors.insert(target, PluginEditor {
+        owner: xb_api.own_str(owner), action_tag: xb_api.own_str(action_tag), locked_slots, top: move top,
+    })
+}
+
+priv fn plugin_editor_release_cursor(mut srv: ServerState, target: u64) needs { xb_net.NetTransport } {
+    let .Some(s) = srv.sessions.remove(target) else { return }
+    s.inventory.quickcraft_status = 0
+    s.inventory.quickcraft_slots.clear()
+    if !xb_menu.is_empty(s.inventory.cursor) {
+        if xb_menu.return_cursor_or_drop(mut s.inventory) is .Some(overflow) {
+            let _ = throw_item(mut srv, s, move overflow)
+        }
+        let _ = send_container_content(mut srv, s.conn_id, s.inventory)
+        let _ = send_set_cursor_item(mut srv, s.conn_id, s.inventory.cursor)
+    }
+    srv.sessions.insert(target, move s)
+}
+
+/// Server-initiated replacement, close or disconnect. A normal client close
+/// enters the same dispatch directly and must not echo a second close packet.
+priv fn plugin_editor_finish(
+    mut srv: ServerState, target: u64, notify: bool,
+) -> bool needs { xb_net.NetTransport, xb_plugins.HotLoader } {
+    if !srv.plugin_editors.contains(target) { return false }
+    let cid = match srv.hot_plugins.open_menus.get_view(target) {
+        .Some(menu) => menu.container_id,
+        .None => {
+            let _ = srv.plugin_editors.remove(target)
+            viewer_stacks_clear(mut srv, target)
+            plugin_editor_release_cursor(mut srv, target)
+            return false
+        },
+    }
+    if notify && srv.play_conns.contains(target) {
+        let _ = send_container_close(mut srv, xb_net.ConnId { raw: target }, cid)
+    }
+    let _ = dispatch_plugin_container_event(mut srv, xb_api.HOT_EVENT_CONTAINER_CLOSE, target, cid.to_i64(), -1i64, "")
+    true
+}
+
+/// Snapshot only the IDs: the callback may synchronously update the menu map.
+priv fn plugin_editors_finish_owner(
+    mut srv: ServerState, owner: str,
+) needs { xb_net.NetTransport, xb_plugins.HotLoader } {
+    if srv.plugin_editors.is_empty() { return }
+    let targets: Vec<u64> = []
+    let ids = srv.plugin_editors.keys_view()
+    for i in 0u64..ids.len() {
+        if srv.plugin_editors.get_view(ids[i]) is .Some(ed) && (owner.is_empty() || ed.owner == owner) {
+            targets.push(ids[i])
+        }
+    }
+    for i in 0u64..targets.len() {
+        let _ = plugin_editor_finish(mut srv, targets[i], true)
+    }
+}
+
+/// Run while the original guest, sessions and sockets are still live. The
+/// handoff does not carry an open plugin screen into the new host process.
+pub fn plugin_editors_finish_shutdown(
+    mut srv: ServerState,
+) needs { xb_net.NetTransport, xb_plugins.HotLoader, std.sys.Fs } {
+    plugin_editors_finish_owner(mut srv, "")
+    flush_dirty_plugin_data(mut srv)
+}

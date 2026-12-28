@@ -1,0 +1,562 @@
+/// Direct tests for `plugin_firework.blood` against realistic server sessions and dimensions.
+namespace xb_server
+
+priv fn pfw_stage_player(mut srv: ServerState, cid: u64, x: f64, y: f64, z: f64) {
+    if srv.sessions.remove(cid) is .Some(s) {
+        s.x = x
+        s.y = y
+        s.z = z
+        s.on_ground = true
+        s.flying = false
+        sync_session_to_entity_table(mut srv, s)
+        srv.sessions.insert(cid, move s)
+    } else {
+        assert false
+    }
+}
+
+priv fn pfw_decode_add_entity_pkts(pkts: [(i32, Vec<u8>)]) -> Vec<xb_proto.AddEntity> {
+    let out: Vec<xb_proto.AddEntity> = []
+    for i in 0u64..pkts.len() {
+        let (pid, payload) = pkts[i]
+        if pid == xb_proto.PLAY_CB_ADD_ENTITY {
+            let dec: Option<xb_proto.AddEntity> = try {
+                let r = xb_proto.PacketReader.new(payload.view_of())
+                .Some(xb_proto.AddEntity.decode(mut r)?)
+            } catch {
+                xb_proto.ProtoError.UnexpectedEof | xb_proto.ProtoError.VarIntTooLong
+                    | xb_proto.ProtoError.StringTooLong | xb_proto.ProtoError.InvalidUtf8
+                    | xb_proto.ProtoError.InvalidPacketId(_) | xb_proto.ProtoError.PacketTooLarge
+                    | xb_proto.ProtoError.DecompressError | xb_proto.ProtoError.InvalidForwarding
+                    | xb_proto.ProtoError.Nbt(_) | xb_proto.ProtoError.InvalidData(_) => .None,
+            }
+            if dec is .Some(pkt) {
+                out.push(move pkt)
+            }
+        }
+    }
+    out
+}
+
+priv fn pfw_count_sound_pkts(pkts: [(i32, Vec<u8>)]) -> u64 {
+    let count: u64 = 0u64
+    for i in 0u64..pkts.len() {
+        if pkts[i].0 == xb_proto.PLAY_CB_SOUND {
+            count += 1u64
+        }
+    }
+    count
+}
+
+priv fn pfw_record_viewer_pkts(
+    pkts: [(i32, Vec<u8>)],
+    fw_type_id: i32,
+    mut add_ids: Set<i32>,
+    mut motion_pos: Vec<u64>,
+    mut motion_neg: Vec<u64>,
+    mut ev17_ids: Set<i32>,
+    mut removed_ids: Set<i32>,
+) {
+    for i in 0u64..pkts.len() {
+        let (pid, payload) = pkts[i]
+        if pid == xb_proto.PLAY_CB_ADD_ENTITY {
+            let dec: Option<xb_proto.AddEntity> = try {
+                let r = xb_proto.PacketReader.new(payload.view_of())
+                .Some(xb_proto.AddEntity.decode(mut r)?)
+            } catch {
+                xb_proto.ProtoError.UnexpectedEof | xb_proto.ProtoError.VarIntTooLong
+                    | xb_proto.ProtoError.StringTooLong | xb_proto.ProtoError.InvalidUtf8
+                    | xb_proto.ProtoError.InvalidPacketId(_) | xb_proto.ProtoError.PacketTooLarge
+                    | xb_proto.ProtoError.DecompressError | xb_proto.ProtoError.InvalidForwarding
+                    | xb_proto.ProtoError.Nbt(_) | xb_proto.ProtoError.InvalidData(_) => .None,
+            }
+            if dec is .Some(pkt) && pkt.entity_type == fw_type_id {
+                assert pkt.vy > 0.599 && pkt.vy < 0.601
+                assert add_ids.insert(pkt.id)
+            }
+        } else if pid == xb_proto.PLAY_CB_SET_ENTITY_MOTION {
+            let dec: Option<xb_proto.SetEntityMotion> = try {
+                let r = xb_proto.PacketReader.new(payload.view_of())
+                .Some(xb_proto.SetEntityMotion.decode(mut r)?)
+            } catch {
+                xb_proto.ProtoError.UnexpectedEof | xb_proto.ProtoError.VarIntTooLong
+                    | xb_proto.ProtoError.StringTooLong | xb_proto.ProtoError.InvalidUtf8
+                    | xb_proto.ProtoError.InvalidPacketId(_) | xb_proto.ProtoError.PacketTooLarge
+                    | xb_proto.ProtoError.DecompressError | xb_proto.ProtoError.InvalidForwarding
+                    | xb_proto.ProtoError.Nbt(_) | xb_proto.ProtoError.InvalidData(_) => .None,
+            }
+            if dec is .Some(mp) {
+                if mp.vy > 0.0 {
+                    motion_pos[0u64] = motion_pos[0u64] + 1u64
+                } else {
+                    motion_neg[0u64] = motion_neg[0u64] + 1u64
+                }
+            }
+        } else if pid == xb_proto.PLAY_CB_ENTITY_EVENT {
+            let dec: Option<xb_proto.EntityEvent> = try {
+                let r = xb_proto.PacketReader.new(payload.view_of())
+                .Some(xb_proto.EntityEvent.decode(mut r)?)
+            } catch {
+                xb_proto.ProtoError.UnexpectedEof | xb_proto.ProtoError.VarIntTooLong
+                    | xb_proto.ProtoError.StringTooLong | xb_proto.ProtoError.InvalidUtf8
+                    | xb_proto.ProtoError.InvalidPacketId(_) | xb_proto.ProtoError.PacketTooLarge
+                    | xb_proto.ProtoError.DecompressError | xb_proto.ProtoError.InvalidForwarding
+                    | xb_proto.ProtoError.Nbt(_) | xb_proto.ProtoError.InvalidData(_) => .None,
+            }
+            if dec is .Some(ev) && ev.event_id == 17i8 {
+                assert ev17_ids.insert(ev.entity_id)
+            }
+        } else if pid == xb_proto.PLAY_CB_REMOVE_ENTITIES {
+            let dec: Option<xb_proto.RemoveEntities> = try {
+                let r = xb_proto.PacketReader.new(payload.view_of())
+                .Some(xb_proto.RemoveEntities.decode(mut r)?)
+            } catch {
+                xb_proto.ProtoError.UnexpectedEof | xb_proto.ProtoError.VarIntTooLong
+                    | xb_proto.ProtoError.StringTooLong | xb_proto.ProtoError.InvalidUtf8
+                    | xb_proto.ProtoError.InvalidPacketId(_) | xb_proto.ProtoError.PacketTooLarge
+                    | xb_proto.ProtoError.DecompressError | xb_proto.ProtoError.InvalidForwarding
+                    | xb_proto.ProtoError.Nbt(_) | xb_proto.ProtoError.InvalidData(_) => .None,
+            }
+            if dec is .Some(rm) {
+                for j in 0u64..rm.entity_ids.len() {
+                    let rid = rm.entity_ids[j]
+                    if add_ids.contains(rid) {
+                        assert removed_ids.insert(rid)
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "plugin_spawn_firework rejects invalid worlds, coords, shape, lifetime, flight, and colors" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(lay), xb_plugins.HotLoader.Noop } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        let alice = join_offline_player(mut srv, hub, "Alice")
+        pfw_stage_player(mut srv, alice.raw, 0.5, 64.0, 0.5)
+        let _ = test_drain_packets(hub, alice)
+
+        let nan64 = 0.0 / 0.0
+        let inf64 = 1.0 / 0.0
+        let good_colors: Vec<i32> = [0x123456i32]
+        let no_fade: Vec<i32> = []
+        let empty_colors: Vec<i32> = []
+        let bad_neg: Vec<i32> = [-1i32]
+        let bad_hi: Vec<i32> = [0x01000000i32]
+
+        // Empty / unknown worlds.
+        plugin_spawn_firework(mut srv, "", 0.5, 66.0, 0.5, 0i8, 30i32, "large_ball", good_colors.view_of(), no_fade.view_of(), true, true)
+        plugin_spawn_firework(mut srv, "   ", 0.5, 66.0, 0.5, 0i8, 30i32, "large_ball", good_colors.view_of(), no_fade.view_of(), true, true)
+        plugin_spawn_firework(mut srv, "missing_world", 0.5, 66.0, 0.5, 0i8, 30i32, "large_ball", good_colors.view_of(), no_fade.view_of(), true, true)
+
+        // Invalid coordinates.
+        plugin_spawn_firework(mut srv, "world", nan64, 66.0, 0.5, 0i8, 30i32, "large_ball", good_colors.view_of(), no_fade.view_of(), true, true)
+        plugin_spawn_firework(mut srv, "world", 0.5, inf64, 0.5, 0i8, 30i32, "large_ball", good_colors.view_of(), no_fade.view_of(), true, true)
+        plugin_spawn_firework(mut srv, "world", 30000001.0, 66.0, 0.5, 0i8, 30i32, "large_ball", good_colors.view_of(), no_fade.view_of(), true, true)
+
+        // Invalid flight, lifetime, shape, colors.
+        plugin_spawn_firework(mut srv, "world", 0.5, 66.0, 0.5, -1i8, 30i32, "large_ball", good_colors.view_of(), no_fade.view_of(), true, true)
+        plugin_spawn_firework(mut srv, "world", 0.5, 66.0, 0.5, 0i8, 0i32, "large_ball", good_colors.view_of(), no_fade.view_of(), true, true)
+        plugin_spawn_firework(mut srv, "world", 0.5, 66.0, 0.5, 0i8, 201i32, "large_ball", good_colors.view_of(), no_fade.view_of(), true, true)
+        plugin_spawn_firework(mut srv, "world", 0.5, 66.0, 0.5, 0i8, 30i32, "oval", good_colors.view_of(), no_fade.view_of(), true, true)
+        plugin_spawn_firework(mut srv, "world", 0.5, 66.0, 0.5, 0i8, 30i32, "large_ball", empty_colors.view_of(), no_fade.view_of(), true, true)
+        plugin_spawn_firework(mut srv, "world", 0.5, 66.0, 0.5, 0i8, 30i32, "large_ball", bad_neg.view_of(), no_fade.view_of(), true, true)
+        plugin_spawn_firework(mut srv, "world", 0.5, 66.0, 0.5, 0i8, 30i32, "large_ball", bad_hi.view_of(), no_fade.view_of(), true, true)
+        plugin_spawn_firework(mut srv, "world", 0.5, 66.0, 0.5, 0i8, 30i32, "large_ball", good_colors.view_of(), bad_hi.view_of(), true, true)
+
+        assert srv.stage8.extras.is_empty()
+        assert srv.stage7.extra_summon_nbt.is_empty()
+        assert test_drain_packets(hub, alice).is_empty()
+    }
+    std.sync.Shared.release_mutex(move lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "plugin_spawn_firework spawns native extra with arbitrary RGB LargeBall payload and scopes wire AddEntity to world" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(lay), xb_plugins.HotLoader.Noop } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        assert managed_create(mut srv, "arena_fw", "normal", "void", 0i64)
+        let .Some(arena_dim) = managed_resolve(srv, "arena_fw") else {
+            assert false
+            return
+        }
+
+        let alice = join_offline_player(mut srv, hub, "Alice")
+        let bob = join_offline_player(mut srv, hub, "Bob")
+        pfw_stage_player(mut srv, alice.raw, 0.5, 64.0, 0.5)
+        // Bob stands at the exact same XYZ in a different dimension.
+        pfw_stage_player(mut srv, bob.raw, 0.5, 64.0, 0.5)
+        srv.stage10.player_dims.insert(bob.raw, arena_dim)
+        // Reconcile the fixture's direct dimension change before draining so Alice's
+        // cross-world RemoveEntities is settled prior to the firework spawn check.
+        tr_reconcile_all_now(mut srv)
+        let _ = test_drain_packets(hub, alice)
+        let _ = test_drain_packets(hub, bob)
+
+        let colors: Vec<i32> = [0x123456i32, 0xABCDEFi32]
+        let fades: Vec<i32> = [0x654321i32]
+        let prev_pending = srv.stage8.pending_dim
+        plugin_spawn_firework(
+            mut srv,
+            "world",
+            1.5,
+            66.0,
+            2.5,
+            0i8,
+            30i32,
+            "large_ball",
+            colors.view_of(),
+            fades.view_of(),
+            true,
+            true,
+        )
+        assert srv.stage8.pending_dim == prev_pending
+
+        // Verify native extra entity and metadata.
+        assert srv.stage8.extras.len() == 1u64
+        let e = srv.stage8.extras[0]
+        assert e.kind == S8_EXTRA_FIREWORK
+        assert e.dim == 0u8
+        assert e.alive
+        assert e.x == 1.5 && e.y == 66.0 && e.z == 2.5
+        assert e.vx == 0.0 && e.vy == 0.6 && e.vz == 0.0
+        let meta = s8_extra_meta_of(srv, e.entity_id, e.kind)
+        assert meta.life == 0i32
+        assert meta.life_time == 30i32
+
+        // Verify stored firework NBT payload matches existing server schema.
+        let .Some(nb) = srv.stage7.extra_summon_nbt.get_cloned(e.entity_id.cast_unsigned()) else {
+            assert false
+            return
+        }
+        assert nb.get_int("LifeTime") is .Some(lt) && lt == 30i32
+        assert nb.get_int("FlightDuration") is .Some(fd) && fd == 0i32
+        let .Some(ml) = nb.get_list("Motion") else {
+            assert false
+            return
+        }
+        assert ml.len() == 3u64
+        assert s7_nbt_list_f64(ml, 0u64) is .Some(mvx) && mvx == 0.0
+        assert s7_nbt_list_f64(ml, 1u64) is .Some(mvy) && mvy == 0.6
+        assert s7_nbt_list_f64(ml, 2u64) is .Some(mvz) && mvz == 0.0
+        let .Some(ic) = nb.get_compound("item") else {
+            assert false
+            return
+        }
+        assert ic.get_str("id") is .Some(iid) && iid == "minecraft:firework_rocket"
+        let .Some(cc) = ic.get_compound("components") else {
+            assert false
+            return
+        }
+        let .Some(fw) = cc.get_compound("minecraft:fireworks") else {
+            assert false
+            return
+        }
+        assert fw.get_byte("flight_duration") is .Some(fdb) && fdb == 0i8
+        let .Some(exps) = fw.get_list("explosions") else {
+            assert false
+            return
+        }
+        assert exps.len() == 1u64
+        let .Some(exp) = exps.get_compound(0u64) else {
+            assert false
+            return
+        }
+        assert exp.get_str("shape") is .Some(sh) && sh == "large_ball"
+        assert exp.get_bool("has_trail") is .Some(tr) && tr
+        assert exp.get_bool("has_twinkle") is .Some(tw) && tw
+        let .Some(cl) = exp.get_list("colors") else {
+            assert false
+            return
+        }
+        assert cl.len() == 2u64
+        let .Some(fl) = exp.get_list("fade_colors") else {
+            assert false
+            return
+        }
+        assert fl.len() == 1u64
+
+        // Same-world observer receives PLAY_CB_ADD_ENTITY for firework_rocket.
+        let a_adds = pfw_decode_add_entity_pkts(test_drain_packets(hub, alice).view_of())
+        assert a_adds.len() == 1u64
+        assert a_adds[0].id == e.entity_id
+        assert a_adds[0].entity_type == s8_extra_type_id(S8_EXTRA_FIREWORK)
+        assert a_adds[0].x == 1.5 && a_adds[0].y == 66.0 && a_adds[0].z == 2.5
+        assert a_adds[0].vx == 0.0 && a_adds[0].vz == 0.0
+        assert a_adds[0].vy > 0.599 && a_adds[0].vy < 0.601
+
+        // Other-world observer at the same XYZ receives nothing.
+        assert test_drain_packets(hub, bob).is_empty()
+    }
+    std.sync.Shared.release_mutex(move lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "plugin_spawn_firework scopes blast sound to actual dimension including overworld" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(lay), xb_plugins.HotLoader.Noop } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        assert managed_create(mut srv, "arena_fw", "normal", "void", 0i64)
+        let .Some(arena_dim) = managed_resolve(srv, "arena_fw") else {
+            assert false
+            return
+        }
+
+        let alice = join_offline_player(mut srv, hub, "Alice")
+        let bob = join_offline_player(mut srv, hub, "Bob")
+        pfw_stage_player(mut srv, alice.raw, 0.5, 64.0, 0.5)
+        // Bob stands at the exact same XYZ in a different dimension.
+        pfw_stage_player(mut srv, bob.raw, 0.5, 64.0, 0.5)
+        srv.stage10.player_dims.insert(bob.raw, arena_dim)
+        tr_reconcile_all_now(mut srv)
+        let _ = test_drain_packets(hub, alice)
+        let _ = test_drain_packets(hub, bob)
+
+        let colors: Vec<i32> = [0x123456i32]
+        let fades: Vec<i32> = []
+        let prev_pending = srv.stage8.pending_dim
+
+        // Overworld (dim 0): outside 5-block damage radius, inside 16-block sound radius.
+        plugin_spawn_firework(
+            mut srv,
+            "world",
+            7.5,
+            66.0,
+            0.5,
+            0i8,
+            1i32,
+            "large_ball",
+            colors.view_of(),
+            fades.view_of(),
+            false,
+            false,
+        )
+        let _ = test_drain_packets(hub, alice)
+        let _ = test_drain_packets(hub, bob)
+        s8_tick_extras(mut srv)
+        assert srv.stage8.pending_dim == prev_pending
+        assert pfw_count_sound_pkts(test_drain_packets(hub, alice).view_of()) == 1u64
+        assert pfw_count_sound_pkts(test_drain_packets(hub, bob).view_of()) == 0u64
+
+        // Non-zero dimension control (arena_fw): only Bob hears the blast sound.
+        plugin_spawn_firework(
+            mut srv,
+            "arena_fw",
+            7.5,
+            66.0,
+            0.5,
+            0i8,
+            1i32,
+            "large_ball",
+            colors.view_of(),
+            fades.view_of(),
+            false,
+            false,
+        )
+        let _ = test_drain_packets(hub, alice)
+        let _ = test_drain_packets(hub, bob)
+        s8_tick_extras(mut srv)
+        assert srv.stage8.pending_dim == prev_pending
+        assert pfw_count_sound_pkts(test_drain_packets(hub, alice).view_of()) == 0u64
+        assert pfw_count_sound_pkts(test_drain_packets(hub, bob).view_of()) == 1u64
+    }
+    std.sync.Shared.release_mutex(move lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "plugin_spawn_firework ascends with 0.6 initial vy and explodes on exact lifetime tick" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(lay), xb_plugins.HotLoader.Noop } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        let alice = join_offline_player(mut srv, hub, "Alice")
+        pfw_stage_player(mut srv, alice.raw, 0.5, 64.0, 0.5)
+        let _ = test_drain_packets(hub, alice)
+
+        let colors: Vec<i32> = [0xFF0000i32]
+        let fades: Vec<i32> = []
+        plugin_spawn_firework(
+            mut srv,
+            "world",
+            0.5,
+            66.0,
+            0.5,
+            0i8,
+            3i32,
+            "small_ball",
+            colors.view_of(),
+            fades.view_of(),
+            false,
+            false,
+        )
+        assert srv.stage8.extras.len() == 1u64
+        let e0 = srv.stage8.extras[0]
+        assert e0.vy == 0.6
+        let _ = test_drain_packets(hub, alice)
+
+        // Tick 1: life 1 < 3, rises by initial vy (0.6).
+        s8_tick_extras(mut srv)
+        assert srv.stage8.extras.len() == 1u64
+        let e1 = srv.stage8.extras[0]
+        assert e1.alive
+        assert e1.y == 66.6
+        assert pfw_count_sound_pkts(test_drain_packets(hub, alice).view_of()) == 0u64
+
+        // Tick 2: life 2 < 3, still ascending.
+        s8_tick_extras(mut srv)
+        assert srv.stage8.extras.len() == 1u64
+        let e2 = srv.stage8.extras[0]
+        assert e2.alive
+        assert e2.y > e1.y
+        assert pfw_count_sound_pkts(test_drain_packets(hub, alice).view_of()) == 0u64
+
+        // Tick 3: life 3 >= 3, explodes with blast sound and entity event 17.
+        s8_tick_extras(mut srv)
+        let t3_pkts = test_drain_packets(hub, alice)
+        assert pfw_count_sound_pkts(t3_pkts.view_of()) == 1u64
+        let saw_event_17 = false
+        for i in 0u64..t3_pkts.len() {
+            let (pid, payload) = t3_pkts[i]
+            if pid == xb_proto.PLAY_CB_ENTITY_EVENT {
+                let ev_opt: Option<xb_proto.EntityEvent> = try {
+                    let r = xb_proto.PacketReader.new(payload.view_of())
+                    .Some(xb_proto.EntityEvent.decode(mut r)?)
+                } catch {
+                    xb_proto.ProtoError.UnexpectedEof | xb_proto.ProtoError.VarIntTooLong
+                        | xb_proto.ProtoError.StringTooLong | xb_proto.ProtoError.InvalidUtf8
+                        | xb_proto.ProtoError.InvalidPacketId(_) | xb_proto.ProtoError.PacketTooLarge
+                        | xb_proto.ProtoError.DecompressError | xb_proto.ProtoError.InvalidForwarding
+                        | xb_proto.ProtoError.Nbt(_) | xb_proto.ProtoError.InvalidData(_) => .None,
+                }
+                if ev_opt is .Some(ev) && ev.entity_id == e0.entity_id && ev.event_id == 17i8 {
+                    saw_event_17 = true
+                }
+            }
+        }
+        assert saw_event_17
+    }
+    std.sync.Shared.release_mutex(move lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "plugin_spawn_firework 16 volleys x3 rockets x3 viewers loopback flight wire" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(lay), xb_plugins.HotLoader.Noop } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        let alice = join_offline_player(mut srv, hub, "Alice")
+        let bob = join_offline_player(mut srv, hub, "Bob")
+        let carol = join_offline_player(mut srv, hub, "Carol")
+        pfw_stage_player(mut srv, alice.raw, 0.5, 64.0, 0.5)
+        pfw_stage_player(mut srv, bob.raw, 1.5, 64.0, 0.5)
+        pfw_stage_player(mut srv, carol.raw, -1.5, 64.0, 0.5)
+        let _ = test_drain_packets(hub, alice)
+        let _ = test_drain_packets(hub, bob)
+        let _ = test_drain_packets(hub, carol)
+
+        let fw_type_id = s8_extra_type_id(S8_EXTRA_FIREWORK)
+        let colors: Vec<i32> = [0xFF5500i32]
+        let fades: Vec<i32> = []
+
+        let a_adds: Set<i32> = Set.new()
+        let b_adds: Set<i32> = Set.new()
+        let c_adds: Set<i32> = Set.new()
+        let a_mpos: Vec<u64> = [0u64]
+        let b_mpos: Vec<u64> = [0u64]
+        let c_mpos: Vec<u64> = [0u64]
+        let a_mneg: Vec<u64> = [0u64]
+        let b_mneg: Vec<u64> = [0u64]
+        let c_mneg: Vec<u64> = [0u64]
+        let a_ev17: Set<i32> = Set.new()
+        let b_ev17: Set<i32> = Set.new()
+        let c_ev17: Set<i32> = Set.new()
+        let a_rem: Set<i32> = Set.new()
+        let b_rem: Set<i32> = Set.new()
+        let c_rem: Set<i32> = Set.new()
+
+        for v in 0u64..16u64 {
+            for r in 0u64..3u64 {
+                plugin_spawn_firework(
+                    mut srv,
+                    "world",
+                    0.5 + r.to_f64() * 0.5,
+                    66.0,
+                    0.5,
+                    0i8,
+                    6i32,
+                    "large_ball",
+                    colors.view_of(),
+                    fades.view_of(),
+                    false,
+                    false,
+                )
+            }
+            let ap = test_drain_packets(hub, alice)
+            let bp = test_drain_packets(hub, bob)
+            let cp = test_drain_packets(hub, carol)
+            pfw_record_viewer_pkts(ap.view_of(), fw_type_id, mut a_adds, mut a_mpos, mut a_mneg, mut a_ev17, mut a_rem)
+            pfw_record_viewer_pkts(bp.view_of(), fw_type_id, mut b_adds, mut b_mpos, mut b_mneg, mut b_ev17, mut b_rem)
+            pfw_record_viewer_pkts(cp.view_of(), fw_type_id, mut c_adds, mut c_mpos, mut c_mneg, mut c_ev17, mut c_rem)
+
+            for _t in 0u64..2u64 {
+                s8_tick_extras(mut srv)
+                let apt = test_drain_packets(hub, alice)
+                let bpt = test_drain_packets(hub, bob)
+                let cpt = test_drain_packets(hub, carol)
+                pfw_record_viewer_pkts(apt.view_of(), fw_type_id, mut a_adds, mut a_mpos, mut a_mneg, mut a_ev17, mut a_rem)
+                pfw_record_viewer_pkts(bpt.view_of(), fw_type_id, mut b_adds, mut b_mpos, mut b_mneg, mut b_ev17, mut b_rem)
+                pfw_record_viewer_pkts(cpt.view_of(), fw_type_id, mut c_adds, mut c_mpos, mut c_mneg, mut c_ev17, mut c_rem)
+            }
+        }
+
+        for _t in 0u64..8u64 {
+            s8_tick_extras(mut srv)
+            let apt = test_drain_packets(hub, alice)
+            let bpt = test_drain_packets(hub, bob)
+            let cpt = test_drain_packets(hub, carol)
+            pfw_record_viewer_pkts(apt.view_of(), fw_type_id, mut a_adds, mut a_mpos, mut a_mneg, mut a_ev17, mut a_rem)
+            pfw_record_viewer_pkts(bpt.view_of(), fw_type_id, mut b_adds, mut b_mpos, mut b_mneg, mut b_ev17, mut b_rem)
+            pfw_record_viewer_pkts(cpt.view_of(), fw_type_id, mut c_adds, mut c_mpos, mut c_mneg, mut c_ev17, mut c_rem)
+        }
+
+        assert srv.stage8.extras.is_empty()
+        assert a_adds.len() == 48u64 && b_adds.len() == 48u64 && c_adds.len() == 48u64
+        assert a_mpos[0u64] >= 48u64 && b_mpos[0u64] >= 48u64 && c_mpos[0u64] >= 48u64
+        assert a_mneg[0u64] == 0u64 && b_mneg[0u64] == 0u64 && c_mneg[0u64] == 0u64
+        assert a_ev17.len() == 48u64 && b_ev17.len() == 48u64 && c_ev17.len() == 48u64
+        assert a_rem.len() == 48u64 && b_rem.len() == 48u64 && c_rem.len() == 48u64
+    }
+    std.sync.Shared.release_mutex(move lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "apply_plugin_set_world_time_weather preserves absolute signed day clock across worlds" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(lay), xb_plugins.HotLoader.Noop } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        assert managed_create(mut srv, "arena_day", "normal", "void", 0i64)
+
+        let abs_times: [i64; 4] = [24500i64, 37500i64, 47500i64, 61500i64]
+        for i in 0u64..4u64 {
+            let t = abs_times[i]
+            apply_plugin_set_world_time_weather(mut srv, "world", t, "", 0)
+            assert srv.stage7.world_time.day_time == t
+            assert world_climate_time_for_dim(srv, .Overworld).0 == t
+
+            apply_plugin_set_world_time_weather(mut srv, "arena_day", t, "", 0)
+            if managed_resolve(srv, "arena_day") is .Some(adim) {
+                assert world_climate_time_for_dim(srv, adim).0 == t
+            } else {
+                assert false
+            }
+        }
+    }
+    std.sync.Shared.release_mutex(move lay)
+    std.sync.Shared.release_mutex(move hub)
+}

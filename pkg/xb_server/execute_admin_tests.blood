@@ -1,0 +1,64 @@
+namespace xb_server
+
+priv fn exec_admin_reply(mut srv: ServerState, line: str) -> str needs { std.sys.Fs, xb_net.NetTransport, xb_plugins.HotLoader } {
+    let .Some((reply, stop)) = handle_stage7_command(mut srv, line, .None) else {
+        assert false
+        return ""
+    }
+    assert !stop
+    reply
+}
+
+test "execute admin preserves zero-valued success and handler failures across nested stores" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let transport = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(transport), xb_plugins.HotLoader.Noop } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        let _ = srv.stage7.scoreboard.add_objective("rv", "dummy", "rv")
+        let _ = srv.stage7.scoreboard.set_score("rv", "Result", 9)
+        let _ = handle_stage7_command(mut srv, "execute store success score Passed rv run execute store result score Result rv run debug start", .None)
+        assert srv.admin_ops.debug_profile.is_some()
+        assert srv.stage7.scoreboard.get_score("rv", "Passed") == .Some(1)
+        assert srv.stage7.scoreboard.get_score("rv", "Result") == .Some(0)
+        let already = admin_test_command(mut srv, 0u64, "debug start")
+        assert exec_admin_reply(mut srv, "execute store success score Passed rv run debug start") == already
+        assert srv.stage7.scoreboard.get_score("rv", "Passed") == .Some(0)
+        let offline = admin_test_command(mut srv, 0u64, "anticheat player Missing")
+        assert offline.contains("not online")
+        assert exec_admin_reply(mut srv, "execute run anticheat player Missing") == offline
+    }
+    std.sync.Shared.release_mutex(move transport)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "execute as changes the admin target but not permission or selected level" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let transport = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(transport), xb_plugins.HotLoader.Noop } {
+        let srv = ac_test_server("/execute-admin", 1766620800i64, .None)
+        let (caller, uuid) = op_test_attach_player(mut srv, hub, "127.0.0.1:43302", "Caller", 17, 0u8)
+        let (target, other) = op_test_attach_player(mut srv, hub, "127.0.0.1:43303", "Target", 18, 0u8)
+        assert access_op_add(mut srv, uuid.to_dashed_str(), "Caller", 2u8)
+        assert access_op_add(mut srv, other.to_dashed_str(), "Target", 4u8)
+        let _ = handle_stage7_command(mut srv, "execute as Target run warden_spawn_tracker set 3", .Some(caller.raw))
+        assert srv.stage10.warden_warn.lookup(target.raw) == .Some(3u8)
+        assert !srv.stage10.warden_warn.contains(caller.raw)
+        let _ = handle_stage7_command(mut srv, "execute as Target run debug start", .Some(caller.raw))
+        assert srv.admin_ops.debug_profile.is_none()
+        srv.stage8.difficulty = 2u8
+        srv.stage10.player_dims.insert(target.raw, .Nether)
+        let _ = handle_stage7_command(mut srv, "execute as Target in minecraft:overworld run raid start 2", .None)
+        assert srv.stage10.raids.len() == 1u64
+        assert admin_test_command(mut srv, target.raw, "raid check") == "Found no started raids"
+        assert srv.active_dim == 0u8
+        let pos = xb_math.BlockPos.new(1, 64, 1)
+        let records: Map<i64, u8> = Map.new()
+        records.insert(pos.pack_long(), 14u8)
+        srv.stage6.poi_records.insert(pos.chunk_pos().pack_long(), move records)
+        assert exec_admin_reply(mut srv, "execute in minecraft:the_nether run debugpoi") == "poi entries: "
+        assert exec_admin_reply(mut srv, "execute run debugpoi").contains("minecraft:home")
+        assert srv.active_dim == 0u8
+    }
+    std.sync.Shared.release_mutex(move transport)
+    std.sync.Shared.release_mutex(move hub)
+}

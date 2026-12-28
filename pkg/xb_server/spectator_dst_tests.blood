@@ -20,6 +20,47 @@ priv fn spec_drain_cameras(
     out
 }
 
+priv fn spec_drain_pov(
+    hub: std.sync.Shared<std.sync.Mutex<xb_net.LoopbackHub>>,
+    id: xb_net.ConnId,
+) -> (Vec<i32>, Vec<str>, u64, Option<str>) fails { xb_proto.ProtoError } {
+    let frames = drain_s2c(hub, id)
+    let cams: Vec<i32> = []
+    let chats: Vec<str> = []
+    let opens: u64 = 0u64
+    let bar: Option<str> = .None
+    for i in 0..frames.len() {
+        let (pid, r) = read_pkt_id(frames[i].view_of())?
+        if pid == xb_proto.PLAY_CB_SET_CAMERA {
+            cams.push(xb_proto.SetCamera.decode(mut r)?.entity_id)
+        } else if pid == xb_proto.PLAY_CB_SYSTEM_CHAT {
+            let res: Option<str> = try {
+                let sc = xb_proto.SystemChat.decode(mut r)?
+                .Some(sc.content.text)
+            } catch {
+                xb_proto.ProtoError.UnexpectedEof | xb_proto.ProtoError.VarIntTooLong
+                    | xb_proto.ProtoError.StringTooLong | xb_proto.ProtoError.InvalidUtf8
+                    | xb_proto.ProtoError.InvalidPacketId(_) | xb_proto.ProtoError.PacketTooLarge
+                    | xb_proto.ProtoError.DecompressError | xb_proto.ProtoError.InvalidForwarding
+                    | xb_proto.ProtoError.Nbt(_) | xb_proto.ProtoError.InvalidData(_) => .None,
+            }
+            if res is .Some(txt) {
+                chats.push(move txt)
+            }
+        } else if pid == xb_proto.PLAY_CB_OPEN_SCREEN {
+            opens += 1u64
+        } else if pid == xb_proto.PLAY_CB_SET_ACTION_BAR_TEXT {
+            let ab_tag = xb_proto.SetActionBarTextCb.decode(mut r)?.text
+            match ab_tag {
+                .String(s) => { bar = .Some(s) },
+                .Compound(c) => { bar = .Some(c.get_str("text") ?? "") },
+                _ => {},
+            }
+        }
+    }
+    (move cams, move chats, opens, move bar)
+}
+
 priv fn spec_has_cam(cams: [i32], want: i32) -> bool {
     for i in 0..cams.len() {
         if cams[i] == want {
@@ -29,21 +70,124 @@ priv fn spec_has_cam(cams: [i32], want: i32) -> bool {
     false
 }
 
-priv fn spec_send_interact(
+priv fn spec_send_interact_hand(
     hub: std.sync.Shared<std.sync.Mutex<xb_net.LoopbackHub>>,
     id: xb_net.ConnId,
     target_eid: i32,
+    hand: i32,
 ) {
     let w = xb_proto.PacketWriter.new()
     xb_proto.Interact {
         entity_id: target_eid,
-        hand: 0,
+        hand,
         x: 0.0,
         y: 0.0,
         z: 0.0,
         using_secondary_action: false,
     }.encode(mut w)
     send_c2s(hub, id, xb_proto.PLAY_SB_INTERACT, w)
+}
+
+priv fn spec_send_interact(
+    hub: std.sync.Shared<std.sync.Mutex<xb_net.LoopbackHub>>,
+    id: xb_net.ConnId,
+    target_eid: i32,
+) {
+    spec_send_interact_hand(hub, id, target_eid, 0)
+}
+
+priv fn spec_inv_handle_event(mut ctx: xb_api.HotPluginContext) -> i32 {
+    if ctx.event_kind == xb_api.HOT_EVENT_COMMAND {
+        let trimmed = ctx.text_arg.trim()
+        let cmd = if trimmed.starts_with("/") { trimmed[1..trimmed.len()].trim() } else { trimmed }
+        if cmd.starts_with("inv ") {
+            let target = cmd[4..cmd.len()].trim()
+            if ctx.actor_op_level >= 2u8 {
+                ctx.handled_command = true
+                ctx.reply_text = xb_api.own_str("inv-open $target op=${ctx.actor_op_level}")
+                ctx.emit_open_chest_menu(ctx.actor_id, "inv", "$target inventory", 6u8)
+                return xb_api.HOT_RET_ALLOW
+            } else {
+                ctx.cancel_event = true
+                ctx.reply_text = xb_api.own_str("inv-denied $target op=${ctx.actor_op_level}")
+                return xb_api.HOT_RET_CANCEL
+            }
+        }
+    }
+    xb_api.HOT_RET_ALLOW
+}
+
+priv layer HotLoader.SpecInv: xb_plugins.HotLoader {
+    fn open(_path: str) -> u64 { 401u64 }
+    fn abi_version(_lib: u64) -> u32 { xb_api.HOT_ABI_VERSION }
+    fn resolve_on_event(_lib: u64) -> u64 { 401u64 }
+    fn invoke_on_event(_fn_ptr: u64, ctx_handle: u64) -> i32 {
+        std.hot.with_box_mut<xb_api.HotPluginContext, i32>(ctx_handle) { mut ctx =>
+            spec_inv_handle_event(mut ctx)
+        }
+    }
+    fn invoke_unguarded(_fn_ptr: u64, _ctx_handle: u64) -> i32 { xb_api.HOT_RET_ALLOW }
+    fn close(_lib: u64) -> i32 { 0i32 }
+    fn last_error() -> str { "" }
+}
+
+priv layer HotLoader.SpecNoInv: xb_plugins.HotLoader {
+    fn open(_path: str) -> u64 { 402u64 }
+    fn abi_version(_lib: u64) -> u32 { xb_api.HOT_ABI_VERSION }
+    fn resolve_on_event(_lib: u64) -> u64 { 402u64 }
+    fn invoke_on_event(_fn_ptr: u64, _ctx_handle: u64) -> i32 { xb_api.HOT_RET_ALLOW }
+    fn invoke_unguarded(_fn_ptr: u64, _ctx_handle: u64) -> i32 { xb_api.HOT_RET_ALLOW }
+    fn close(_lib: u64) -> i32 { 0i32 }
+    fn last_error() -> str { "" }
+}
+
+priv layer HotLoader.SpecNativeInv: xb_plugins.HotLoader {
+    fn open(_path: str) -> u64 { 0u64 }
+    fn abi_version(_lib: u64) -> u32 { 0u32 }
+    fn resolve_on_event(_lib: u64) -> u64 { 0u64 }
+    fn invoke_on_event(_fn_ptr: u64, _ctx_handle: u64) -> i32 { xb_api.HOT_RET_ALLOW }
+    fn invoke_unguarded(_fn_ptr: u64, ctx_handle: u64) -> i32 {
+        std.hot.with_box_mut<xb_native_abi.NativeDispatchEnvelope, i32>(ctx_handle) { mut env =>
+            if env.op == xb_native_abi.NATIVE_DISPATCH_OP_OWNS_COMMAND {
+                env.out_bool = env.text_in == "inv"
+            } else if env.op == xb_native_abi.NATIVE_DISPATCH_OP_COMMAND {
+                match xb_native_abi.decode_command_request(env.text_in) {
+                    .Ok(req) => {
+                        if req.label == "inv" && req.args.len() == 1u64 {
+                            let target = req.args[0].clone()
+                            if req.op_level >= 2u8 {
+                                env.out_text = .Some(xb_native_abi.encode_command_response(
+                                    xb_native_abi.CommandResponse {
+                                        handled: true,
+                                        output: "native-inv-open $target op=${req.op_level}",
+                                    },
+                                ))
+                            } else {
+                                env.out_text = .Some(xb_native_abi.encode_command_response(
+                                    xb_native_abi.CommandResponse {
+                                        handled: false,
+                                        output: "",
+                                    },
+                                ))
+                            }
+                        } else {
+                            env.out_text = .Some(xb_native_abi.encode_command_response(
+                                xb_native_abi.CommandResponse { handled: false, output: "" },
+                            ))
+                        }
+                    },
+                    .Err(_) => {
+                        env.out_text = .Some(xb_native_abi.encode_command_response(
+                            xb_native_abi.CommandResponse { handled: false, output: "" },
+                        ))
+                    },
+                }
+            }
+            xb_native_abi.STATUS_OK
+        }
+    }
+    fn close(_lib: u64) -> i32 { 0i32 }
+    fn last_error() -> str { "" }
 }
 
 test "spectator click-to-pov rules, sync, and exit triggers" {
@@ -90,6 +234,12 @@ test "spectator click-to-pov rules, sync, and exit triggers" {
         assert spec_drain_cameras(hub, p1)?.is_empty()
         assert !srv.spectate_targets.contains(p1.raw)
 
+        // Right-click on a player never enters POV.
+        spec_send_interact(hub, p1, p2_eid)
+        step_tick(mut srv, .Some(0u64))
+        assert spec_drain_cameras(hub, p1)?.is_empty()
+        assert !srv.spectate_targets.contains(p1.raw)
+
         // Left-click survival player enters POV with no damage.
         let hp_before = match srv.sessions.get_view(p2.raw) { .Some(s) => s.vitals.health, .None => 0.0f32 }
         s5_send_attack(hub, p1, p2_eid)
@@ -118,7 +268,7 @@ test "spectator click-to-pov rules, sync, and exit triggers" {
         assert !srv.spectate_targets.contains(p1.raw)
         handle_player_input_pkt(mut srv, p1.raw, 0u8)
 
-        // Interact on a mob enters POV; killing the mob auto-exits.
+        // Left-click on a mob enters POV; despawning the mob auto-exits.
         let _ = handle_rcon_command(mut srv, "summon minecraft:cow $p2x $p2y $p2z")
         let mob_keys = srv.stage8.mobs.id_to_row.keys_view()
         assert !mob_keys.is_empty()
@@ -138,7 +288,7 @@ test "spectator click-to-pov rules, sync, and exit triggers" {
             }
         }
         assert mob_eid > 0 && best_d2 < 16.0
-        spec_send_interact(hub, p1, mob_eid)
+        s5_send_attack(hub, p1, mob_eid)
         step_tick(mut srv, .Some(0u64))
         assert spec_has_cam(spec_drain_cameras(hub, p1)?.view_of(), mob_eid)
         let _ = srv.stage8.mobs.despawn_mob(mob_eid.cast_unsigned())
@@ -168,6 +318,684 @@ test "spectator click-to-pov rules, sync, and exit triggers" {
         remove_session(mut srv, p2.raw)
         assert spec_has_cam(spec_drain_cameras(hub, p1)?.view_of(), p1_eid)
         assert !srv.spectate_targets.contains(p1.raw)
+      } catch {
+          err => {
+              let _ = err
+              err_seen = true
+          },
+      }
+    }
+    assert !err_seen
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+priv fn spec_set_op(mut srv: ServerState, conn_raw: u64, level: u8) needs { std.sys.Fs } {
+    let (uuid, name) = match srv.sessions.get_view(conn_raw) {
+        .Some(s) => (s.uuid.to_dashed_str(), s.name.clone()),
+        .None => {
+            assert false
+            return
+        },
+    }
+    if srv.sessions.remove(conn_raw) is .Some(ps) {
+        ps.op_level = level
+        srv.sessions.insert(conn_raw, move ps)
+    }
+    let _ = access_op_remove(mut srv, uuid, name)
+    if level > 0u8 {
+        assert access_op_add(mut srv, uuid, name, level)
+    }
+}
+
+test "spectator left-click invsee bypass, sneaking pov, and right-click safety" {
+    let cfg = ServerConfig.default()
+    cfg.compression_threshold = -1
+    cfg.view_distance = 2u8
+    cfg.work_dir = "/spec_inv_srv"
+    let srv = ServerState.minimal(move cfg)
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+
+    let err_seen = false
+    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs, HotLoader.SpecInv, xb_net.NetTransport.Loopback(hub_lay) } {
+      try {
+        let (ld, _) = handle_rcon_command(mut srv, "xload specinv sim://spec_inv.so")
+        assert ld == "Loaded plugin specinv from sim://spec_inv.so"
+
+        let p1 = join_offline_player(mut srv, hub, "SpecA")
+        let p2 = join_offline_player(mut srv, hub, "SurvB")
+        let p3 = join_offline_player(mut srv, hub, "SpecC")
+        send_c2s_empty(hub, p1, xb_proto.PLAY_SB_PLAYER_LOADED)
+        send_c2s_empty(hub, p2, xb_proto.PLAY_SB_PLAYER_LOADED)
+        send_c2s_empty(hub, p3, xb_proto.PLAY_SB_PLAYER_LOADED)
+
+        let _ = handle_rcon_command(mut srv, "xgamemode SpecA spectator")
+        let _ = handle_rcon_command(mut srv, "xgamemode SurvB survival")
+        let _ = handle_rcon_command(mut srv, "xgamemode SpecC spectator")
+        step_tick(mut srv, .Some(0u64))
+
+        let p1_eid = match srv.sessions.get_view(p1.raw) { .Some(s) => s.entity_id, .None => 0i32 }
+        let p2_eid = match srv.sessions.get_view(p2.raw) { .Some(s) => s.entity_id, .None => 0i32 }
+        let p3_eid = match srv.sessions.get_view(p3.raw) { .Some(s) => s.entity_id, .None => 0i32 }
+        assert p1_eid > 0 && p2_eid > 0 && p3_eid > 0
+
+        // Authorized spectator (op 2, never elevated to 4).
+        spec_set_op(mut srv, p1.raw, 2u8)
+        let _ = drain_s2c(hub, p1)
+
+        // Plain left-click opens InvSee (screen + POV hint), never enters POV.
+        s5_send_attack(hub, p1, p2_eid)
+        step_tick(mut srv, .Some(0u64))
+        let (cams_lk, chats_lk, opens_lk, bar_lk) = spec_drain_pov(hub, p1)?
+        assert opens_lk == 1u64
+        assert !spec_has_cam(cams_lk.view_of(), p2_eid)
+        assert !srv.spectate_targets.contains(p1.raw)
+        assert chats_contain(chats_lk.view_of(), "inv-open SurvB op=2")
+        let bar_ok = match bar_lk {
+            .Some(txt) => txt.contains("POV") && txt.contains("Shift"),
+            .None => false,
+        }
+        assert bar_ok
+
+        // Main- and off-hand right-click never enter POV or invoke /inv.
+        spec_send_interact(hub, p1, p2_eid)
+        spec_send_interact_hand(hub, p1, p2_eid, 1)
+        step_tick(mut srv, .Some(0u64))
+        let (cams_rc, chats_rc, opens_rc, bar_rc) = spec_drain_pov(hub, p1)?
+        assert cams_rc.is_empty() && opens_rc == 0u64 && bar_rc.is_none()
+        assert !chats_contain(chats_rc.view_of(), "inv-")
+        assert !srv.spectate_targets.contains(p1.raw)
+
+        // Shift + left-click bypasses InvSee directly into first-person POV.
+        handle_player_input_pkt(mut srv, p1.raw, xb_proto.INPUT_SHIFT)
+        s5_send_attack(hub, p1, p2_eid)
+        step_tick(mut srv, .Some(0u64))
+        let (cams_sl, chats_sl, opens_sl, bar_sl) = spec_drain_pov(hub, p1)?
+        assert spec_has_cam(cams_sl.view_of(), p2_eid)
+        assert (srv.spectate_targets.lookup(p1.raw) ?? 0i32) == p2_eid
+        assert opens_sl == 0u64 && bar_sl.is_none()
+        assert !chats_contain(chats_sl.view_of(), "inv-")
+
+        // Sneak releases the camera; clearing the flag restores ordinary clicks.
+        handle_player_input_pkt(mut srv, p1.raw, xb_proto.INPUT_SHIFT)
+        step_tick(mut srv, .Some(0u64))
+        assert spec_has_cam(spec_drain_cameras(hub, p1)?.view_of(), p1_eid)
+        assert !srv.spectate_targets.contains(p1.raw)
+        handle_player_input_pkt(mut srv, p1.raw, 0u8)
+
+        // Self and spectator targets trigger neither InvSee nor POV.
+        s5_send_attack(hub, p1, p1_eid)
+        s5_send_attack(hub, p1, p3_eid)
+        spec_send_interact(hub, p1, p3_eid)
+        step_tick(mut srv, .Some(0u64))
+        let (cams_ss, chats_ss, opens_ss, bar_ss) = spec_drain_pov(hub, p1)?
+        assert cams_ss.is_empty() && opens_ss == 0u64 && bar_ss.is_none()
+        assert !chats_contain(chats_ss.view_of(), "inv-")
+        assert !srv.spectate_targets.contains(p1.raw)
+
+        // Left-click on a mob bypasses InvSee and enters POV; despawning exits.
+        let (p2x, p2y, p2z): (f64, f64, f64) = match srv.sessions.get_view(p2.raw) {
+            .Some(s) => (s.x, s.y, s.z),
+            .None => (0.0f64, 0.0f64, 0.0f64),
+        }
+        let _ = handle_rcon_command(mut srv, "summon minecraft:cow $p2x $p2y $p2z")
+        let mob_eid = srv.stage8.last_summon_eid
+        assert mob_eid > 0
+        s5_send_attack(hub, p1, mob_eid)
+        step_tick(mut srv, .Some(0u64))
+        let (cams_mob, chats_mob, opens_mob, bar_mob) = spec_drain_pov(hub, p1)?
+        assert spec_has_cam(cams_mob.view_of(), mob_eid)
+        assert opens_mob == 0u64 && bar_mob.is_none()
+        assert !chats_contain(chats_mob.view_of(), "inv-")
+        let _ = srv.stage8.mobs.despawn_mob(mob_eid.cast_unsigned())
+        step_tick(mut srv, .Some(0u64))
+        assert spec_has_cam(spec_drain_cameras(hub, p1)?.view_of(), p1_eid)
+        assert !srv.spectate_targets.contains(p1.raw)
+
+        // Unauthorized ordinary spectator: denied InvSee opens nothing and falls
+        // back to vanilla POV (never entering the target inventory).
+        spec_set_op(mut srv, p1.raw, 0u8)
+        let _ = drain_s2c(hub, p1)
+        s5_send_attack(hub, p1, p2_eid)
+        step_tick(mut srv, .Some(0u64))
+        let (cams_un, chats_un, opens_un, bar_un) = spec_drain_pov(hub, p1)?
+        assert opens_un == 0u64 && bar_un.is_none()
+        assert chats_contain(chats_un.view_of(), "inv-denied SurvB op=0")
+        assert !chats_contain(chats_un.view_of(), "inv-open")
+        assert spec_has_cam(cams_un.view_of(), p2_eid)
+        assert (srv.spectate_targets.lookup(p1.raw) ?? 0i32) == p2_eid
+
+        // Right-click after denial still neither enters POV nor calls /inv.
+        handle_player_input_pkt(mut srv, p1.raw, xb_proto.INPUT_SHIFT)
+        step_tick(mut srv, .Some(0u64))
+        let _ = spec_drain_cameras(hub, p1)?
+        handle_player_input_pkt(mut srv, p1.raw, 0u8)
+        spec_send_interact(hub, p1, p2_eid)
+        step_tick(mut srv, .Some(0u64))
+        let (cams_ur, chats_ur, opens_ur, bar_ur) = spec_drain_pov(hub, p1)?
+        assert cams_ur.is_empty() && opens_ur == 0u64 && bar_ur.is_none()
+        assert !chats_contain(chats_ur.view_of(), "inv-")
+        assert !srv.spectate_targets.contains(p1.raw)
+      } catch {
+          err => {
+              let _ = err
+              err_seen = true
+          },
+      }
+    }
+    assert !err_seen
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "spectator left-click falls back to vanilla pov when plugin ignores inv" {
+    let cfg = ServerConfig.default()
+    cfg.compression_threshold = -1
+    cfg.view_distance = 2u8
+    let srv = ServerState.minimal(move cfg)
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+
+    let err_seen = false
+    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs, HotLoader.SpecNoInv, xb_net.NetTransport.Loopback(hub_lay) } {
+      try {
+        let (ld, _) = handle_rcon_command(mut srv, "xload specnoinv sim://spec_no_inv.so")
+        assert ld == "Loaded plugin specnoinv from sim://spec_no_inv.so"
+
+        let p1 = join_offline_player(mut srv, hub, "SpecA")
+        let p2 = join_offline_player(mut srv, hub, "SurvB")
+        send_c2s_empty(hub, p1, xb_proto.PLAY_SB_PLAYER_LOADED)
+        send_c2s_empty(hub, p2, xb_proto.PLAY_SB_PLAYER_LOADED)
+        let _ = handle_rcon_command(mut srv, "xgamemode SpecA spectator")
+        let _ = handle_rcon_command(mut srv, "xgamemode SurvB survival")
+        step_tick(mut srv, .Some(0u64))
+
+        let p2_eid = match srv.sessions.get_view(p2.raw) { .Some(s) => s.entity_id, .None => 0i32 }
+        assert p2_eid > 0
+        let _ = spec_drain_cameras(hub, p1)?
+
+        // No inv plugin handler: left-click player falls back to vanilla POV.
+        s5_send_attack(hub, p1, p2_eid)
+        step_tick(mut srv, .Some(0u64))
+        let (cams_lk, chats_lk, opens_lk, bar_lk) = spec_drain_pov(hub, p1)?
+        assert spec_has_cam(cams_lk.view_of(), p2_eid)
+        assert (srv.spectate_targets.lookup(p1.raw) ?? 0i32) == p2_eid
+        assert opens_lk == 0u64 && bar_lk.is_none()
+        assert !chats_contain(chats_lk.view_of(), "inv-")
+
+        // Right-click never enters POV.
+        handle_player_input_pkt(mut srv, p1.raw, xb_proto.INPUT_SHIFT)
+        step_tick(mut srv, .Some(0u64))
+        let _ = spec_drain_cameras(hub, p1)?
+        handle_player_input_pkt(mut srv, p1.raw, 0u8)
+        spec_send_interact(hub, p1, p2_eid)
+        step_tick(mut srv, .Some(0u64))
+        let (cams_rc, chats_rc, opens_rc, bar_rc) = spec_drain_pov(hub, p1)?
+        assert cams_rc.is_empty() && opens_rc == 0u64 && bar_rc.is_none()
+        assert !chats_contain(chats_rc.view_of(), "inv-")
+        assert !srv.spectate_targets.contains(p1.raw)
+      } catch {
+          err => {
+              let _ = err
+              err_seen = true
+          },
+      }
+    }
+    assert !err_seen
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "spectator left-click native inv command honors capability and permissions" {
+    let cfg = ServerConfig.default()
+    cfg.compression_threshold = -1
+    cfg.view_distance = 2u8
+    cfg.work_dir = "/spec_native_inv_srv"
+    let srv = ServerState.minimal(move cfg)
+    srv.native_host_box = 1u64
+    srv.native_dispatch_fn = 1u64
+    native_register_command(mut srv, "inv", [])
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+
+    let err_seen = false
+    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs, HotLoader.SpecNativeInv, xb_net.NetTransport.Loopback(hub_lay) } {
+      try {
+        let p1 = join_offline_player(mut srv, hub, "SpecA")
+        let p2 = join_offline_player(mut srv, hub, "SurvB")
+        send_c2s_empty(hub, p1, xb_proto.PLAY_SB_PLAYER_LOADED)
+        send_c2s_empty(hub, p2, xb_proto.PLAY_SB_PLAYER_LOADED)
+        let _ = handle_rcon_command(mut srv, "xgamemode SpecA spectator")
+        let _ = handle_rcon_command(mut srv, "xgamemode SurvB survival")
+        step_tick(mut srv, .Some(0u64))
+
+        let p2_eid = match srv.sessions.get_view(p2.raw) { .Some(s) => s.entity_id, .None => 0i32 }
+        assert p2_eid > 0
+        let _ = drain_s2c(hub, p1)
+
+        // Unauthorized op 0: native does not own /inv, so vanilla POV applies
+        // with no native output and no POV hint.
+        s5_send_attack(hub, p1, p2_eid)
+        step_tick(mut srv, .Some(0u64))
+        let (nat_deny_cams, nat_deny_chats, nat_deny_opens, nat_deny_bar) = spec_drain_pov(hub, p1)?
+        assert nat_deny_opens == 0u64 && nat_deny_bar.is_none()
+        assert spec_has_cam(nat_deny_cams.view_of(), p2_eid)
+        assert (srv.spectate_targets.lookup(p1.raw) ?? 0i32) == p2_eid
+        assert !chats_contain(nat_deny_chats.view_of(), "native-inv-")
+
+        handle_player_input_pkt(mut srv, p1.raw, xb_proto.INPUT_SHIFT)
+        step_tick(mut srv, .Some(0u64))
+        let _ = spec_drain_cameras(hub, p1)?
+        handle_player_input_pkt(mut srv, p1.raw, 0u8)
+
+        // Authorized op 2: native handles /inv with the real actor op level,
+        // suppresses POV, emits its reply, and shows the POV hint.
+        spec_set_op(mut srv, p1.raw, 2u8)
+        s5_send_attack(hub, p1, p2_eid)
+        step_tick(mut srv, .Some(0u64))
+        let (nat_open_cams, nat_open_chats, nat_open_opens, nat_open_bar) = spec_drain_pov(hub, p1)?
+        assert nat_open_cams.is_empty()
+        assert !srv.spectate_targets.contains(p1.raw)
+        assert chats_contain(nat_open_chats.view_of(), "native-inv-open SurvB op=2")
+        let nat_bar_ok = match nat_open_bar {
+            .Some(txt) => txt.contains("POV") && txt.contains("Shift"),
+            .None => false,
+        }
+        assert nat_bar_ok
+      } catch {
+          err => {
+              let _ = err
+              err_seen = true
+          },
+      }
+    }
+    assert !err_seen
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "spectator invsee rejects hidden, unreachable, and cross-dimension targets without leak" {
+    let cfg = ServerConfig.default()
+    cfg.compression_threshold = -1
+    cfg.view_distance = 2u8
+    cfg.work_dir = "/spec_hidden_inv_srv"
+    let srv = ServerState.minimal(move cfg)
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+
+    let err_seen = false
+    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs, HotLoader.SpecInv, xb_net.NetTransport.Loopback(hub_lay) } {
+      try {
+        let (ld, _) = handle_rcon_command(mut srv, "xload specinv sim://spec_inv.so")
+        assert ld == "Loaded plugin specinv from sim://spec_inv.so"
+
+        let p1 = join_offline_player(mut srv, hub, "SpecA")
+        let p2 = join_offline_player(mut srv, hub, "SurvB")
+        send_c2s_empty(hub, p1, xb_proto.PLAY_SB_PLAYER_LOADED)
+        send_c2s_empty(hub, p2, xb_proto.PLAY_SB_PLAYER_LOADED)
+        let _ = handle_rcon_command(mut srv, "xgamemode SpecA spectator")
+        let _ = handle_rcon_command(mut srv, "xgamemode SurvB survival")
+        step_tick(mut srv, .Some(0u64))
+
+        let p2_eid = match srv.sessions.get_view(p2.raw) { .Some(s) => s.entity_id, .None => 0i32 }
+        assert p2_eid > 0
+        spec_set_op(mut srv, p1.raw, 2u8)
+        let _ = drain_s2c(hub, p1)
+
+        // Vanish level above the spectator's op 2 hides the target from invsee/POV.
+        srv.vanished_players.insert(p2.raw, 3u8)
+        s5_send_attack(hub, p1, p2_eid)
+        spec_send_interact(hub, p1, p2_eid)
+        step_tick(mut srv, .Some(0u64))
+        let (hide_cams, hide_chats, hide_opens, hide_bar) = spec_drain_pov(hub, p1)?
+        assert hide_cams.is_empty() && hide_opens == 0u64 && hide_bar.is_none()
+        assert !chats_contain(hide_chats.view_of(), "inv-")
+        assert !srv.spectate_targets.contains(p1.raw)
+
+        // Vanish level 2 is visible to op 2, so the grant opens the screen.
+        srv.vanished_players.insert(p2.raw, 2u8)
+        s5_send_attack(hub, p1, p2_eid)
+        step_tick(mut srv, .Some(0u64))
+        let (vis_cams, vis_chats, vis_opens, vis_bar) = spec_drain_pov(hub, p1)?
+        assert vis_cams.is_empty() && vis_opens == 1u64 && vis_bar.is_some()
+        assert chats_contain(vis_chats.view_of(), "inv-open SurvB op=2")
+        assert !srv.spectate_targets.contains(p1.raw)
+
+        // Out-of-reach target: no screen, hint, POV, or plugin leak.
+        let _ = srv.vanished_players.remove(p2.raw)
+        if srv.sessions.remove(p2.raw) is .Some(ps) {
+            ps.x = ps.x + 12.0
+            srv.sessions.insert(p2.raw, move ps)
+        }
+        let _ = drain_s2c(hub, p1)
+        s5_send_attack(hub, p1, p2_eid)
+        step_tick(mut srv, .Some(0u64))
+        let (reach_cams, reach_chats, reach_opens, reach_bar) = spec_drain_pov(hub, p1)?
+        assert reach_cams.is_empty() && reach_opens == 0u64 && reach_bar.is_none()
+        assert !chats_contain(reach_chats.view_of(), "inv-")
+        assert !srv.spectate_targets.contains(p1.raw)
+
+        // Cross-dimension target: same restrictions, no leak.
+        if srv.sessions.remove(p2.raw) is .Some(ps) {
+            ps.x = ps.x - 12.0
+            srv.sessions.insert(p2.raw, move ps)
+        }
+        srv.stage10.player_dims.insert(p2.raw, .Nether)
+        let _ = drain_s2c(hub, p1)
+        s5_send_attack(hub, p1, p2_eid)
+        step_tick(mut srv, .Some(0u64))
+        let (dim_cams, dim_chats, dim_opens, dim_bar) = spec_drain_pov(hub, p1)?
+        assert dim_cams.is_empty() && dim_opens == 0u64 && dim_bar.is_none()
+        assert !chats_contain(dim_chats.view_of(), "inv-")
+        assert !srv.spectate_targets.contains(p1.raw)
+      } catch {
+          err => {
+              let _ = err
+              err_seen = true
+          },
+      }
+    }
+    assert !err_seen
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "chest minecart spectator push guards and stale passenger" {
+    let cfg = ServerConfig.default()
+    cfg.compression_threshold = -1
+    cfg.view_distance = 2u8
+    let srv = ServerState.minimal(move cfg)
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+
+    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs, xb_plugins.HotLoader.Noop, xb_net.NetTransport.Loopback(hub_lay) } {
+        let p_spec = join_offline_player(mut srv, hub, "SpecA")
+        let p_surv = join_offline_player(mut srv, hub, "SurvB")
+        send_c2s_empty(hub, p_spec, xb_proto.PLAY_SB_PLAYER_LOADED)
+        send_c2s_empty(hub, p_surv, xb_proto.PLAY_SB_PLAYER_LOADED)
+        let _ = handle_rcon_command(mut srv, "xgamemode SpecA spectator")
+        let _ = handle_rcon_command(mut srv, "xgamemode SurvB survival")
+
+        let cx = 10.5
+        let cy = 64.0
+        let cz = 10.5
+        let spawn_res = summon_mob(mut srv, "minecraft:chest_minecart", cx, cy, cz)
+        assert spawn_res.is_ok()
+        let cart_eid = srv.stage8.last_summon_eid
+        assert cart_eid > 0
+        let cart_u = cart_eid.cast_unsigned()
+        assert s8_veh_is_chest(srv, cart_u)
+
+        let spec_eid = match srv.sessions.get_view(p_spec.raw) { .Some(s) => s.entity_id, .None => 0i32 }
+        let surv_eid = match srv.sessions.get_view(p_surv.raw) { .Some(s) => s.entity_id, .None => 0i32 }
+        assert spec_eid > 0 && surv_eid > 0
+
+        // Place spectator overlapping the chest minecart (off-center so dd >= 1e-4)
+        // and survival player far away.
+        if srv.sessions.remove(p_spec.raw) is .Some(ps) {
+            ps.x = cx + 0.3
+            ps.y = cy
+            ps.z = cz
+            ps.vel_x = 0.0
+            ps.vel_z = 0.0
+            srv.sessions.insert(p_spec.raw, move ps)
+        }
+        if srv.sessions.remove(p_surv.raw) is .Some(ps) {
+            ps.x = cx + 20.0
+            ps.y = cy
+            ps.z = cz
+            ps.vel_x = 0.0
+            ps.vel_z = 0.0
+            srv.sessions.insert(p_surv.raw, move ps)
+        }
+
+        // Free spectator must neither push nor be pushed by the chest minecart.
+        let (dx1, dz1) = s8_veh_push_entities(mut srv, cart_u, cx, cy, cz, 0.0, 0.0)
+        assert dx1 == 0.0 && dz1 == 0.0
+        entity_pushing_tick(mut srv)
+        let (cvx1, cvz1): (f64, f64) = match srv.stage8.mobs.row_of(cart_u) {
+            .Some(r) => {
+                let v = srv.stage8.mobs.hot.view_of()
+                (v.vx[r], v.vz[r])
+            },
+            .None => (999.0, 999.0),
+        }
+        let (svx1, svz1): (f64, f64) = match srv.sessions.get_view(p_spec.raw) {
+            .Some(s) => (s.vel_x, s.vel_z),
+            .None => (999.0, 999.0),
+        }
+        assert cvx1 == 0.0 && cvz1 == 0.0
+        assert svx1 == 0.0 && svz1 == 0.0
+
+        // Stale spectator passenger on the chest minecart is ignored for passenger count,
+        // first passenger, vehicle push, and entity pushing.
+        srv.stage8.vehicle_passengers.insert(cart_u, [spec_eid])
+        srv.stage8.rider_vehicle.insert(spec_eid, cart_u)
+        assert s8_veh_live_passenger_count(srv, cart_u) == 0u64
+        assert s8_veh_first_passenger(srv, cart_u) == 0i32
+        let (dx2, dz2) = s8_veh_push_entities(mut srv, cart_u, cx, cy, cz, 0.0, 0.0)
+        assert dx2 == 0.0 && dz2 == 0.0
+        entity_pushing_tick(mut srv)
+        let (cvx2, cvz2): (f64, f64) = match srv.stage8.mobs.row_of(cart_u) {
+            .Some(r) => {
+                let v = srv.stage8.mobs.hot.view_of()
+                (v.vx[r], v.vz[r])
+            },
+            .None => (999.0, 999.0),
+        }
+        assert cvx2 == 0.0 && cvz2 == 0.0
+
+        // Clean stale spectator passenger link.
+        let _ = srv.stage8.vehicle_passengers.remove(cart_u)
+        let _ = srv.stage8.rider_vehicle.remove(spec_eid)
+
+        // Switching a riding player to Spectator dismounts them cleanly.
+        srv.stage8.vehicle_passengers.insert(cart_u, [surv_eid])
+        srv.stage8.rider_vehicle.insert(surv_eid, cart_u)
+        assert s8_is_actively_riding(srv, surv_eid)
+        // Active rider does not push the chest minecart.
+        if srv.sessions.remove(p_surv.raw) is .Some(ps) {
+            ps.x = cx + 0.3
+            ps.y = cy
+            ps.z = cz
+            ps.vel_x = 0.0
+            ps.vel_z = 0.0
+            srv.sessions.insert(p_surv.raw, move ps)
+        }
+        let (dx3, dz3) = s8_veh_push_entities(mut srv, cart_u, cx, cy, cz, 0.0, 0.0)
+        assert dx3 == 0.0 && dz3 == 0.0
+        let _ = handle_rcon_command(mut srv, "xgamemode SurvB spectator")
+        assert !srv.stage8.rider_vehicle.contains(surv_eid)
+        assert !srv.stage8.vehicle_passengers.contains(cart_u)
+
+        // Stale rider_vehicle link pointing to a missing vehicle must NOT suppress
+        // normal pushing for a survival player.
+        let _ = handle_rcon_command(mut srv, "xgamemode SurvB survival")
+        srv.stage8.rider_vehicle.insert(surv_eid, 999999u32)
+        assert !s8_is_actively_riding(srv, surv_eid)
+        if srv.sessions.remove(p_surv.raw) is .Some(ps) {
+            ps.x = cx + 0.3
+            ps.y = cy
+            ps.z = cz
+            ps.vel_x = 0.0
+            ps.vel_z = 0.0
+            srv.sessions.insert(p_surv.raw, move ps)
+        }
+        let (dx4, dz4) = s8_veh_push_entities(mut srv, cart_u, cx, cy, cz, 0.0, 0.0)
+        assert dx4 < 0.0 && dz4 == 0.0
+        entity_pushing_tick(mut srv)
+        let (pvx4, _pvz4): (f64, f64) = match srv.sessions.get_view(p_surv.raw) {
+            .Some(s) => (s.vel_x, s.vel_z),
+            .None => (0.0, 0.0),
+        }
+        let (cvx4, _cvz4): (f64, f64) = match srv.stage8.mobs.row_of(cart_u) {
+            .Some(r) => {
+                let v = srv.stage8.mobs.hot.view_of()
+                (v.vx[r], v.vz[r])
+            },
+            .None => (0.0, 0.0),
+        }
+        assert pvx4 > 0.0
+        assert cvx4 < 0.0
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+priv fn spec_last_entity_flags(frames: [Vec<u8>], want_eid: i32) -> Option<u8> fails { xb_proto.ProtoError } {
+    let out: Option<u8> = .None
+    for i in 0..frames.len() {
+        let (pid, r) = read_pkt_id(frames[i].view_of())?
+        if pid == xb_proto.PLAY_CB_SET_ENTITY_DATA {
+            let md = xb_proto.SetEntityData.decode(mut r)?
+            if md.entity_id == want_eid {
+                let mr = xb_proto.PacketReader.new(md.raw_entries.view_of())
+                if mr.remaining() >= 3u64 {
+                    let idx = mr.read_u8()?
+                    let ser = mr.read_varint()?
+                    if idx == xb_proto.META_ENTITY_FLAGS && ser == xb_proto.META_SER_BYTE {
+                        out = .Some(mr.read_u8()?)
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn spec_last_game_event(frames: [Vec<u8>], want_event: u8) -> Option<f32> fails { xb_proto.ProtoError } {
+    let out: Option<f32> = .None
+    for i in 0..frames.len() {
+        let (pid, r) = read_pkt_id(frames[i].view_of())?
+        if pid == xb_proto.PLAY_CB_GAME_EVENT {
+            let ge = xb_proto.GameEvent.decode(mut r)?
+            if ge.event == want_event {
+                out = .Some(ge.param)
+            }
+        }
+    }
+    out
+}
+
+priv fn spec_has_cam_in_frames(frames: [Vec<u8>], want_eid: i32) -> bool fails { xb_proto.ProtoError } {
+    for i in 0..frames.len() {
+        let (pid, r) = read_pkt_id(frames[i].view_of())?
+        if pid == xb_proto.PLAY_CB_SET_CAMERA {
+            if xb_proto.SetCamera.decode(mut r)?.entity_id == want_eid {
+                return true
+            }
+        }
+    }
+    false
+}
+
+test "glowing spectator flags, f3+n camera reset, and spectator observer reconnect" {
+    let cfg = ServerConfig.default()
+    cfg.compression_threshold = -1
+    cfg.view_distance = 4u8
+    cfg.work_dir = "/spec_glow_srv"
+    let srv = ServerState.minimal(move cfg)
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    let glow_inv = xb_proto.ENTITY_FLAG_INVISIBLE | xb_proto.ENTITY_FLAG_GLOWING
+
+    let err_seen = false
+    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs, xb_plugins.HotLoader.Noop, xb_net.NetTransport.Loopback(hub_lay) } {
+      try {
+        let spec_a = join_offline_player(mut srv, hub, "SpecA")
+        let surv = join_offline_player(mut srv, hub, "SurvB")
+        let spec_obs = join_offline_player(mut srv, hub, "SpecObs")
+        send_c2s_empty(hub, spec_a, xb_proto.PLAY_SB_PLAYER_LOADED)
+        send_c2s_empty(hub, surv, xb_proto.PLAY_SB_PLAYER_LOADED)
+        send_c2s_empty(hub, spec_obs, xb_proto.PLAY_SB_PLAYER_LOADED)
+        step_tick(mut srv, .Some(0u64))
+
+        let spec_a_eid = match srv.sessions.get_view(spec_a.raw) { .Some(s) => s.entity_id, .None => 0i32 }
+        let surv_eid = match srv.sessions.get_view(surv.raw) { .Some(s) => s.entity_id, .None => 0i32 }
+        assert spec_a_eid > 0 && surv_eid > 0
+
+        spec_set_op(mut srv, spec_a.raw, 2u8)
+        let _ = handle_rcon_command(mut srv, "xgamemode SpecObs spectator")
+        let _ = handle_rcon_command(mut srv, "xeffect SpecA glowing 0 400")
+        let _ = drain_s2c(hub, spec_a)
+        let _ = drain_s2c(hub, surv)
+        let _ = drain_s2c(hub, spec_obs)
+
+        // Survival -> Spectator via F3+N sets invisible+glowing on self and spectator observer.
+        let w = xb_proto.PacketWriter.new()
+        xb_proto.SbChangeGameMode { game_type: 3 }.encode(mut w)
+        send_c2s(hub, spec_a, xb_proto.PLAY_SB_CHANGE_GAME_MODE, w)
+        step_tick(mut srv, .Some(0u64))
+        let a_enter = drain_s2c(hub, spec_a)
+        let obs_enter = drain_s2c(hub, spec_obs)
+        let surv_enter = drain_s2c(hub, surv)
+        assert (spec_last_game_event(a_enter.view_of(), 3u8)? ?? -1.0f32) == 3.0f32
+        assert spec_last_entity_flags(a_enter.view_of(), spec_a_eid)? == .Some(glow_inv)
+        assert spec_last_entity_flags(obs_enter.view_of(), spec_a_eid)? == .Some(glow_inv)
+        // D5-OPS-TRACK-01: survival viewer retains the tracking pair without remove/re-add churn
+        // and receives invisible+glowing metadata (never unhidden, no spectator movement leaked).
+        assert spec_last_entity_flags(surv_enter.view_of(), spec_a_eid)? == .Some(glow_inv)
+        assert tr_is_tracked(srv, surv.raw, spec_a_eid)
+        assert tr_is_tracked(srv, spec_obs.raw, spec_a_eid)
+
+        // Dirty metadata flush preserves invisible alongside glowing for self, observer, and retained survival viewer.
+        if srv.sessions.remove(spec_a.raw) is .Some(ps) {
+            ps.last_sent_entity_flags = xb_proto.ENTITY_FLAG_GLOWING
+            flush_player_metadata_if_dirty(mut srv, mut ps)
+            srv.sessions.insert(spec_a.raw, move ps)
+        }
+        assert spec_last_entity_flags(drain_s2c(hub, spec_a).view_of(), spec_a_eid)? == .Some(glow_inv)
+        assert spec_last_entity_flags(drain_s2c(hub, spec_obs).view_of(), spec_a_eid)? == .Some(glow_inv)
+        assert spec_last_entity_flags(drain_s2c(hub, surv).view_of(), spec_a_eid)? == .Some(glow_inv)
+
+        // Reconnecting spectator observer receives invisible+glowing; camera-attached target stays hidden.
+        remove_session(mut srv, spec_obs.raw)
+        let spec_obs2 = join_offline_player(mut srv, hub, "SpecObs")
+        send_c2s_empty(hub, spec_obs2, xb_proto.PLAY_SB_PLAYER_LOADED)
+        step_tick(mut srv, .Some(0u64))
+        let obs2_pair = drain_s2c(hub, spec_obs2)
+        let obs2_is_spec = match srv.sessions.get_view(spec_obs2.raw) {
+            .Some(s) => s.vitals.gamemode == .Spectator,
+            .None => false,
+        }
+        assert obs2_is_spec
+        assert tr_is_tracked(srv, spec_obs2.raw, spec_a_eid)
+        assert spec_last_entity_flags(obs2_pair.view_of(), spec_a_eid)? == .Some(glow_inv)
+        assert tr_is_tracked(srv, surv.raw, spec_a_eid)
+        assert spec_last_entity_flags(drain_s2c(hub, surv).view_of(), spec_a_eid)?.is_none()
+
+        assert spectator_enter_pov(mut srv, spec_a.raw, surv_eid, false)
+        tr_reconcile_all_now(mut srv)
+        assert !tr_is_tracked(srv, spec_obs2.raw, spec_a_eid)
+        remove_session(mut srv, spec_obs2.raw)
+        let spec_obs3 = join_offline_player(mut srv, hub, "SpecObs")
+        send_c2s_empty(hub, spec_obs3, xb_proto.PLAY_SB_PLAYER_LOADED)
+        step_tick(mut srv, .Some(0u64))
+        let obs3_pair = drain_s2c(hub, spec_obs3)
+        let obs3_is_spec = match srv.sessions.get_view(spec_obs3.raw) {
+            .Some(s) => s.vitals.gamemode == .Spectator,
+            .None => false,
+        }
+        assert obs3_is_spec
+        assert !tr_is_tracked(srv, spec_obs3.raw, spec_a_eid)
+        assert spec_last_entity_flags(obs3_pair.view_of(), spec_a_eid)?.is_none()
+
+        // Spectator -> Survival via F3+N resets camera, drops invisible (keeps glowing), and re-pairs survival viewer.
+        let _ = drain_s2c(hub, spec_a)
+        let _ = drain_s2c(hub, surv)
+        let w2 = xb_proto.PacketWriter.new()
+        xb_proto.SbChangeGameMode { game_type: 0 }.encode(mut w2)
+        send_c2s(hub, spec_a, xb_proto.PLAY_SB_CHANGE_GAME_MODE, w2)
+        step_tick(mut srv, .Some(0u64))
+        let a_exit = drain_s2c(hub, spec_a)
+        let surv_exit = drain_s2c(hub, surv)
+        assert (spec_last_game_event(a_exit.view_of(), 3u8)? ?? -1.0f32) == 0.0f32
+        assert spec_has_cam_in_frames(a_exit.view_of(), spec_a_eid)?
+        assert !srv.spectate_targets.contains(spec_a.raw)
+        assert spec_last_entity_flags(a_exit.view_of(), spec_a_eid)? == .Some(xb_proto.ENTITY_FLAG_GLOWING)
+        assert tr_is_tracked(srv, surv.raw, spec_a_eid)
+        assert spec_last_entity_flags(surv_exit.view_of(), spec_a_eid)? == .Some(xb_proto.ENTITY_FLAG_GLOWING)
       } catch {
           err => {
               let _ = err

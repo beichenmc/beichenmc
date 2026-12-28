@@ -1,0 +1,472 @@
+/// Live worldgen integration helpers bridging `xb_worldgen.live_region` and
+/// `xb_worldgen.pregen_rect_vanilla_core` into `xb_server.Stage9State` and `GenPool`.
+/// Aligns live spawn Y, boot ring, on-demand generation, and full Jigsaw overlays
+/// with native `xb_pregen` without adding `std.sys.Fs` or `std.sys.Clock` to pure workers.
+namespace xb_server
+
+/// Detects whether `positions` is a duplicate-free, complete axis-aligned chunk rectangle.
+/// O(n) exact check so boot rings route directly through `pregen_rect_vanilla_core`.
+pub fn live_detect_contiguous_rect(positions: [xb_math.ChunkPos]) -> Option<xb_worldgen.PregenRect> {
+    let n = positions.len()
+    if n == 0u64 {
+        return .None
+    }
+    let min_x = positions[0].x
+    let max_x = min_x
+    let min_z = positions[0].z
+    let max_z = min_z
+    for i in 1u64..n {
+        let p = positions[i]
+        if p.x < min_x { min_x = p.x }
+        if p.x > max_x { max_x = p.x }
+        if p.z < min_z { min_z = p.z }
+        if p.z > max_z { max_z = p.z }
+    }
+    let w = (max_x - min_x + 1).to_u64()
+    let h = (max_z - min_z + 1).to_u64()
+    if w == 0u64 || h == 0u64 || w * h != n {
+        return .None
+    }
+    let seen: Vec<bool> = Vec.with_capacity(n)
+    for _ in 0u64..n {
+        seen.push(false)
+    }
+    for i in 0u64..n {
+        let p = positions[i]
+        let idx = (p.z - min_z).to_u64() * w + (p.x - min_x).to_u64()
+        if idx >= n || seen[idx] {
+            return .None
+        }
+        seen[idx] = true
+    }
+    .Some(xb_worldgen.PregenRect.new(min_x, max_x, min_z, max_z))
+}
+
+/// Converts a `PregenChunkResult` into a `GeneratedChunk` with a matching fingerprint.
+pub fn live_pregen_result_to_generated(
+    move res: xb_worldgen.PregenChunkResult,
+) -> xb_worldgen.GeneratedChunk {
+    let fp = xb_worldgen.fingerprint_chunk(res.chunk)
+    xb_worldgen.GeneratedChunk {
+        chunk: move res.chunk,
+        surface_y: res.surface_y,
+        primary_biome: res.primary_biome,
+        structures: move res.structures,
+        chest_markers: move res.chest_markers,
+        fingerprint: fp,
+    }
+}
+
+priv fn lw_read_surface_primary_biome(
+    ch: xb_world_core.ChunkColumn,
+    surface_y: [i16; 256],
+    fallback: u32,
+) -> u32 {
+    let raw_y = surface_y[8u64 * 16u64 + 8u64].to_i32()
+    let min_y = ch.min_y
+    let max_y = ch.max_y() - 1
+    let wy = if raw_y < min_y {
+        min_y
+    } else if raw_y > max_y {
+        max_y
+    } else {
+        raw_y
+    }
+    let rel = (wy - min_y).to_u64()
+    let si = rel >> 4
+    if si < ch.sections.len() {
+        ch.sections[si].get_biome(2u64, (rel & 15u64) >> 2, 2u64)
+    } else {
+        fallback
+    }
+}
+
+priv fn lw_merge_structure_kinds(
+    mut dst: Vec<xb_worldgen.StructureKind>,
+    extra: [xb_worldgen.StructureKind],
+) {
+    for i in 0..extra.len() {
+        if !dst.contains(extra[i]) {
+            dst.push(extra[i])
+        }
+    }
+}
+
+priv fn lw_append_chests(
+    mut dst: Vec<xb_worldgen.StructureChestMarker>,
+    move extra: Vec<xb_worldgen.StructureChestMarker>,
+) {
+    if dst.is_empty() {
+        dst = extra
+    } else {
+        for marker in move extra {
+            dst.push(move marker)
+        }
+    }
+}
+
+/// Ordered parallel vanilla generation matching `xb_pregen` without requiring `Clock` or `Fs`:
+/// dense rectangles execute `pregen_rect_vanilla_core` directly; sparse slices share one
+/// bounded `LiveTerrainCache` across workers.
+pub fn live_vanilla_generate_batch(
+    vgen_arc: view std.sync.Shared<xb_worldgen.VanillaWorldGenerator>,
+    light: xb_light.LightEngine,
+    biome_ids: [u32],
+    positions: [xb_math.ChunkPos],
+    max_workers: u64,
+) -> Vec<S9PreparedChunk> needs { std.tasks.Tasks } {
+    let n = positions.len()
+    if n == 0u64 {
+        return Vec.new()
+    }
+    if live_detect_contiguous_rect(positions) is .Some(rect) {
+        let vgen_local = std.sync.Shared.with(vgen_arc) { vg => vg.clone() }
+        let workers = if max_workers == 0u64 { 1u64 } else { max_workers }
+        let pipe_cfg = xb_worldgen.PipelineConfig.new(
+            vgen_local.seed,
+            vgen_local.dim,
+            vgen_local.config,
+            vgen_local.data.blocks,
+            workers,
+        )
+        let batch = xb_worldgen.pregen_rect_vanilla_core(pipe_cfg, vgen_local.data, rect)
+        let slots: Vec<Option<xb_worldgen.GeneratedChunk>> = Vec.with_capacity(n)
+        for item in move batch.chunks {
+            slots.push(.Some(live_pregen_result_to_generated(move item)))
+        }
+        let w = rect.width().to_u64()
+        let out: Vec<S9PreparedChunk> = Vec.with_capacity(n)
+        for i in 0u64..n {
+            let pos = positions[i]
+            let idx = (pos.z - rect.z0).to_u64() * w + (pos.x - rect.x0).to_u64()
+            let s = slots.items.slice_mut(idx, idx + 1u64)
+            if std.mem.replace(mut s[0], .None) is .Some(gc) {
+                out.push(s9_prepare_generated_item_ex(move gc, light, pos, biome_ids, true))
+            }
+        }
+        return out
+    }
+
+    let lc_mtx = std.sync.Shared.new_mutex(xb_worldgen.LiveTerrainCache.default())
+    let out: Vec<S9PreparedChunk> = if n <= 2u64 || max_workers <= 1u64 {
+        std.sync.Shared.with(vgen_arc) { vgen =>
+            let scratch = xb_worldgen.VanillaChunkScratch.new(vgen.data)
+            let res: Vec<S9PreparedChunk> = Vec.with_capacity(n)
+            for i in 0u64..n {
+                let pos = positions[i]
+                let gc = xb_worldgen.live_generate_chunk_vanilla_shared(
+                    vgen.data,
+                    vgen.seed,
+                    vgen.dim,
+                    vgen.config,
+                    mut scratch,
+                    lc_mtx,
+                    pos.x,
+                    pos.z,
+                )
+                res.push(s9_prepare_generated_item_ex(move gc, light, pos, biome_ids, true))
+            }
+            res
+        }
+    } else {
+        let num_workers = if n < max_workers { n } else { max_workers }
+        let base = n / num_workers
+        let rem = n % num_workers
+        let slices: Vec<Vec<S9PreparedChunk>> = std.tasks.for_n_bounded(num_workers, num_workers) { wi =>
+            let start = wi * base + std.num.min(wi, rem)
+            let extra: u64 = if wi < rem { 1u64 } else { 0u64 }
+            let end = start + base + extra
+            std.sync.Shared.with(vgen_arc) { vgen =>
+                let scratch = xb_worldgen.VanillaChunkScratch.new(vgen.data)
+                let part: Vec<S9PreparedChunk> = Vec.with_capacity(end - start)
+                for i in start..end {
+                    let pos = positions[i]
+                    let gc = xb_worldgen.live_generate_chunk_vanilla_shared(
+                        vgen.data,
+                        vgen.seed,
+                        vgen.dim,
+                        vgen.config,
+                        mut scratch,
+                        lc_mtx,
+                        pos.x,
+                        pos.z,
+                    )
+                    part.push(s9_prepare_generated_item_ex(move gc, light, pos, biome_ids, true))
+                }
+                part
+            }
+        }
+        let flat: Vec<S9PreparedChunk> = Vec.with_capacity(n)
+        for part in move slices {
+            for item in move part {
+                flat.push(move item)
+            }
+        }
+        flat
+    }
+    std.sync.Shared.release_mutex(move lc_mtx)
+    out
+}
+
+/// Overlays Jigsaw `.nbt` structure starts onto rectangular generated chunks before
+/// lighting/biome remapping so boot rings match native `xb_pregen` without duplicating
+/// already-placed procedural pieces or chest markers.
+pub fn live_apply_jigsaw_structures_to_rect(
+    mut vgen: xb_worldgen.VanillaWorldGenerator,
+    rect: xb_worldgen.PregenRect,
+    mut gc_slots: Vec<Option<xb_worldgen.GeneratedChunk>>,
+) needs { std.sys.Fs } {
+    let eff_seed = vgen.config.effective_seed(vgen.seed)
+    let dim = vgen.dim
+    let dim_bit: u8 = match dim {
+        .Overworld => 1u8,
+        .Nether => 2u8,
+        .TheEnd => 4u8,
+    }
+    let padded = rect.grow(8)
+    let raw_hits = vgen.data.structure_state.collect_starts_in_bounds(padded.x0, padded.z0, padded.x1, padded.z1)
+    let seen: Set<i64> = Set.new()
+    let hit_coords: Vec<(i32, i32)> = Vec.new()
+    for i in 0..raw_hits.len() {
+        let (hcx, hcz, hsi) = raw_hits[i]
+        if (vgen.data.structure_state.fast_sets[hsi].dim_mask & dim_bit) == 0u8 {
+            continue
+        }
+        let key = xb_math.ChunkPos.new(hcx, hcz).pack_long()
+        if seen.insert(key) {
+            hit_coords.push((hcx, hcz))
+        }
+    }
+    if hit_coords.is_empty() {
+        return
+    }
+    let prelim_cache = xb_worldgen_noise.DfEvalCache264.new(512)
+    let biome_cache = xb_worldgen_noise.DfEvalCache264.new(512)
+    let all_starts: Vec<xb_worldgen.StructureStart264> = Vec.new()
+    for i in 0..hit_coords.len() {
+        let (hcx, hcz) = hit_coords[i]
+        let list = xb_worldgen.live_generate_full_structure_starts(
+            mut vgen.data.structure_pack,
+            vgen.data.structure_state,
+            vgen.data.resolver,
+            vgen.data.rs,
+            mut vgen.data.biome_source,
+            mut prelim_cache,
+            mut biome_cache,
+            eff_seed,
+            dim,
+            hcx,
+            hcz,
+        )
+        for st in move list {
+            if st.is_valid() {
+                all_starts.push(move st)
+            }
+        }
+    }
+    if all_starts.is_empty() {
+        return
+    }
+    let n = gc_slots.len()
+    for i in 0u64..n {
+        let s = gc_slots.items.slice_mut(i, i + 1u64)
+        if std.mem.replace(mut s[0], .None) is .Some(gc) {
+            let (j_kinds, j_chests) = xb_worldgen.live_place_full_chunk_structures(
+                mut vgen.data.structure_pack,
+                vgen.data.resolver.clone(),
+                mut gc.chunk,
+                all_starts.view_of(),
+                eff_seed,
+                vgen.data.blocks,
+                true,
+            )
+            if !j_kinds.is_empty() || !j_chests.is_empty() {
+                lw_merge_structure_kinds(mut gc.structures, j_kinds.view_of())
+                lw_append_chests(mut gc.chest_markers, move j_chests)
+                gc.surface_y = xb_worldgen.compute_surface_and_heightmaps(mut gc.chunk, vgen.data.blocks)
+                gc.primary_biome = lw_read_surface_primary_biome(gc.chunk, gc.surface_y, gc.primary_biome)
+                gc.fingerprint = xb_worldgen.fingerprint_chunk(gc.chunk)
+            }
+            s[0] = .Some(move gc)
+        }
+    }
+}
+
+/// Full boot-ring generation path matching native `xb_pregen` (terrain + halo +
+/// `BeardifierGrid264` + procedural structures + Jigsaw `.nbt` overlay + light seed + biome remap).
+pub fn live_generate_boot_vanilla_fs(
+    mut vgen: xb_worldgen.VanillaWorldGenerator,
+    rect: xb_worldgen.PregenRect,
+    positions: [xb_math.ChunkPos],
+    light: xb_light.LightEngine,
+    biome_ids: [u32],
+    workers: u64,
+) -> Vec<S9PreparedChunk> needs { std.sys.Fs, std.tasks.Tasks } {
+    let eff_workers = if workers == 0u64 { 1u64 } else { workers }
+    let pipe_cfg = xb_worldgen.PipelineConfig.new(
+        vgen.seed,
+        vgen.dim,
+        vgen.config,
+        vgen.data.blocks,
+        eff_workers,
+    )
+    let batch = xb_worldgen.pregen_rect_vanilla_core(pipe_cfg, vgen.data, rect)
+    let gc_slots: Vec<Option<xb_worldgen.GeneratedChunk>> = Vec.with_capacity(batch.generated_count)
+    for item in move batch.chunks {
+        gc_slots.push(.Some(live_pregen_result_to_generated(move item)))
+    }
+    live_apply_jigsaw_structures_to_rect(mut vgen, rect, mut gc_slots)
+    let w = rect.width().to_u64()
+    let out: Vec<S9PreparedChunk> = Vec.with_capacity(positions.len())
+    for i in 0u64..positions.len() {
+        let pos = positions[i]
+        let idx = (pos.z - rect.z0).to_u64() * w + (pos.x - rect.x0).to_u64()
+        let s = gc_slots.items.slice_mut(idx, idx + 1u64)
+        if std.mem.replace(mut s[0], .None) is .Some(gc) {
+            out.push(s9_prepare_generated_item_ex(move gc, light, pos, biome_ids, true))
+        }
+    }
+    out
+}
+
+/// Sync on-demand Vanilla chunk generation backed by `cache` plus Jigsaw `.nbt` overlay.
+pub fn live_generate_vanilla_chunk_fs(
+    mut vgen: xb_worldgen.VanillaWorldGenerator,
+    mut cache: xb_worldgen.LiveTerrainCache,
+    mut scratch: xb_worldgen.VanillaChunkScratch,
+    pos: xb_math.ChunkPos,
+) -> xb_worldgen.GeneratedChunk needs { std.sys.Fs } {
+    let eff_seed = vgen.config.effective_seed(vgen.seed)
+    let gc = xb_worldgen.live_generate_chunk_vanilla_cached(
+        vgen.data,
+        vgen.seed,
+        vgen.dim,
+        vgen.config,
+        mut scratch,
+        mut cache,
+        pos.x,
+        pos.z,
+    )
+    let dim_bit: u8 = match vgen.dim {
+        .Overworld => 1u8,
+        .Nether => 2u8,
+        .TheEnd => 4u8,
+    }
+    let raw_hits = vgen.data.structure_state.collect_starts_in_bounds(
+        pos.x - 8,
+        pos.z - 8,
+        pos.x + 8,
+        pos.z + 8,
+    )
+    let seen: Set<i64> = Set.new()
+    let hit_coords: Vec<(i32, i32)> = Vec.new()
+    for i in 0..raw_hits.len() {
+        let (hcx, hcz, hsi) = raw_hits[i]
+        if (vgen.data.structure_state.fast_sets[hsi].dim_mask & dim_bit) == 0u8 {
+            continue
+        }
+        let key = xb_math.ChunkPos.new(hcx, hcz).pack_long()
+        if seen.insert(key) {
+            hit_coords.push((hcx, hcz))
+        }
+    }
+    if hit_coords.is_empty() {
+        return gc
+    }
+    let prelim_cache = xb_worldgen_noise.DfEvalCache264.new(512)
+    let biome_cache = xb_worldgen_noise.DfEvalCache264.new(512)
+    let all_starts: Vec<xb_worldgen.StructureStart264> = Vec.new()
+    for i in 0..hit_coords.len() {
+        let (hcx, hcz) = hit_coords[i]
+        let list = xb_worldgen.live_generate_full_structure_starts(
+            mut vgen.data.structure_pack,
+            vgen.data.structure_state,
+            vgen.data.resolver,
+            vgen.data.rs,
+            mut vgen.data.biome_source,
+            mut prelim_cache,
+            mut biome_cache,
+            eff_seed,
+            vgen.dim,
+            hcx,
+            hcz,
+        )
+        for st in move list {
+            if st.is_valid() {
+                all_starts.push(move st)
+            }
+        }
+    }
+    if all_starts.is_empty() {
+        return gc
+    }
+    let (j_kinds, j_chests) = xb_worldgen.live_place_full_chunk_structures(
+        mut vgen.data.structure_pack,
+        vgen.data.resolver.clone(),
+        mut gc.chunk,
+        all_starts.view_of(),
+        eff_seed,
+        vgen.data.blocks,
+        true,
+    )
+    if !j_kinds.is_empty() || !j_chests.is_empty() {
+        lw_merge_structure_kinds(mut gc.structures, j_kinds.view_of())
+        lw_append_chests(mut gc.chest_markers, move j_chests)
+        gc.surface_y = xb_worldgen.compute_surface_and_heightmaps(mut gc.chunk, vgen.data.blocks)
+        gc.primary_biome = lw_read_surface_primary_biome(gc.chunk, gc.surface_y, gc.primary_biome)
+        gc.fingerprint = xb_worldgen.fingerprint_chunk(gc.chunk)
+    }
+    gc
+}
+
+/// Records the exact block `(0, 0)` surface Y when chunk `(0, 0)` is generated/inserted.
+/// Prevents `s9_resolve_spawn` from substituting chunk-center `(8, 8)` `ChunkGenMeta.surface_y`.
+pub fn live_record_origin_spawn_y(
+    mut s9: Stage9State,
+    pos: xb_math.ChunkPos,
+    surface_y: [i16; 256],
+) {
+    if pos.x == 0 && pos.z == 0 {
+        s9.origin_spawn_y = .Some(surface_y[0].to_i32())
+    }
+}
+
+/// Resolves safe standing `(x, y, z)` at world origin `(0, 0)` using exact block `(0, 0)`
+/// surface height (`boot_results` or `origin_spawn_y`) before falling back to staged search.
+pub fn live_resolve_spawn_origin(s9: Stage9State) -> Option<xb_math.BlockPos> {
+    if !s9.enabled {
+        return .None
+    }
+    let origin_key = xb_math.ChunkPos.new(0, 0).pack_long()
+    let cached_y: Option<i32> = match s9.boot_results.get_view(origin_key) {
+        .Some(prep) => .Some(prep.gc.surface_y[0].to_i32()),
+        .None => s9.origin_spawn_y,
+    }
+    if s9.vanilla_gen is .Some(vgen) {
+        if cached_y is .Some(sy) {
+            let max_y = vgen.data.rs.min_y + vgen.data.rs.height
+            if vgen.dim is .Overworld && sy >= vgen.data.rs.sea_level && sy < max_y - 2 {
+                return .Some(xb_math.BlockPos.new(0, sy + 1, 0))
+            }
+            if vgen.dim is .TheEnd {
+                let ey = if sy < vgen.data.rs.min_y { 64 } else { sy + 1 }
+                return .Some(xb_math.BlockPos.new(0, ey, 0))
+            }
+        }
+        return .Some(xb_worldgen.find_safe_spawn_vanilla(vgen, 0, 0))
+    }
+    let .Some(gen) = s9.gen else {
+        return .None
+    }
+    if cached_y is .Some(sy) {
+        let max_y = gen.dim.min_y() + gen.dim.height()
+        if gen.dim is .Overworld && sy >= gen.dim.sea_level() && sy < max_y - 2 {
+            return .Some(xb_math.BlockPos.new(0, sy + 1, 0))
+        }
+        if gen.dim is .TheEnd {
+            let ey = if sy < gen.dim.min_y() { 64 } else { sy + 1 }
+            return .Some(xb_math.BlockPos.new(0, ey, 0))
+        }
+    }
+    .Some(xb_worldgen.find_safe_spawn(gen, 0, 0))
+}

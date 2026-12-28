@@ -1,0 +1,343 @@
+/// O(sections) cached chunk-counter snapshots and schema-1 JSON serialization
+/// for opt-in beta incident reports. Never iterates blocks inside sections and
+/// never records client IP addresses, profile properties, or server secrets.
+namespace xb_server
+
+/// Summary of one non-empty chunk section from cached section counters only.
+pub struct BugSectionSummary {
+    pub y: i32,
+    pub non_empty: u16,
+    pub fluid: u16,
+    pub uniform_block: Option<str>,
+}
+
+/// Summary of one chunk slot inside the 3x3 region around a reporting player.
+pub struct BugChunkSummary {
+    pub cx: i32,
+    pub cz: i32,
+    pub loaded: bool,
+    pub non_empty_total: u32,
+    pub fluid_total: u32,
+    pub sections: Vec<BugSectionSummary>,
+}
+
+/// Captured local block names, center heightmap value, and 3x3 chunk summaries.
+pub struct BugWorldSnapshot {
+    pub block_below: str,
+    pub block_feet: str,
+    pub block_head: str,
+    pub motion_blocking_height: Option<i32>,
+    pub chunks: Vec<BugChunkSummary>,
+}
+
+pub fn bug_push_json_str(mut out: std.bytes.Bytes, s: str) {
+    let opts = std.json.PutStrOptions { escape_del: false, escape_non_ascii: false }
+    std.json.push_str_with(mut out, s, opts)
+}
+
+pub fn bug_push_json_f64(mut out: std.bytes.Bytes, v: f64) {
+    if !std.f64.is_finite(v) {
+        out.push_str("null")
+        return
+    }
+    let raw = ""
+    std.text.push_f64_shortest(mut raw, v)
+    out.push_str(raw)
+}
+
+pub fn bug_push_json_f32(mut out: std.bytes.Bytes, v: f32) {
+    if !std.f32.is_finite(v) {
+        out.push_str("null")
+        return
+    }
+    let raw = ""
+    std.text.push_f32_shortest(mut raw, v)
+    out.push_str(raw)
+}
+
+/// Builds a chunk summary from cached section counters only (`O(sections)`).
+/// Sections with zero non-empty blocks and zero fluid blocks are omitted.
+/// Uniform block detection checks only `SingleValue` palettes (`O(1)`).
+pub fn bug_chunk_summary_from_column(
+    srv: ServerState,
+    cp: xb_math.ChunkPos,
+    col: view xb_world_core.ChunkColumn,
+) -> BugChunkSummary {
+    let sections: Vec<BugSectionSummary> = []
+    let non_empty_total: u32 = 0u32
+    let fluid_total: u32 = 0u32
+    let nsec = col.sections.len()
+    for idx in 0..nsec {
+        let sec = col.sections[idx]
+        if sec.non_empty_block_count == 0u16 && sec.fluid_count == 0u16 {
+            continue
+        }
+        let y = col.min_y + idx.to_i32() * 16i32
+        non_empty_total += sec.non_empty_block_count.to_u32()
+        fluid_total += sec.fluid_count.to_u32()
+        let uniform_block: Option<str> = match sec.blocks.single_value() {
+            .Some(state) => .Some(bug_block_name(srv, state)),
+            .None => .None,
+        }
+        sections.push(BugSectionSummary {
+            y,
+            non_empty: sec.non_empty_block_count,
+            fluid: sec.fluid_count,
+            uniform_block,
+        })
+    }
+    BugChunkSummary {
+        cx: cp.x,
+        cz: cp.z,
+        loaded: true,
+        non_empty_total,
+        fluid_total,
+        sections,
+    }
+}
+
+priv fn bug_block_name_safe(
+    srv: ServerState,
+    world: view xb_world_core.WorldMap,
+    fx: i32,
+    y_opt: Option<i32>,
+    fz: i32,
+) -> str {
+    let .Some(by) = y_opt else {
+        return bug_block_name(srv, 0u32)
+    }
+    let state = world.get_block(xb_math.BlockPos.new(fx, by, fz))
+    bug_block_name(srv, state)
+}
+
+priv fn bug_capture_from_world(
+    srv: ServerState,
+    world: view xb_world_core.WorldMap,
+    fx: i32,
+    fy: i32,
+    fz: i32,
+) -> BugWorldSnapshot {
+    let below_y: Option<i32> = if fy > -2147483648i32 { .Some(fy - 1i32) } else { .None }
+    let head_y: Option<i32> = if fy < 2147483647i32 { .Some(fy + 1i32) } else { .None }
+    let block_below = bug_block_name_safe(srv, world, fx, below_y, fz)
+    let block_feet = bug_block_name_safe(srv, world, fx, .Some(fy), fz)
+    let block_head = bug_block_name_safe(srv, world, fx, head_y, fz)
+
+    let center_x = bug_chunk_coord(fx)
+    let center_z = bug_chunk_coord(fz)
+    let local_x = bug_rem_euclid_16(fx)
+    let local_z = bug_rem_euclid_16(fz)
+    let chunks: Vec<BugChunkSummary> = Vec.with_capacity(9u64)
+    let motion_blocking_height: Option<i32> = .None
+
+    let dz: i32 = -1i32
+    while dz <= 1i32 {
+        let dx: i32 = -1i32
+        while dx <= 1i32 {
+            let cx = center_x + dx
+            let cz = center_z + dz
+            let cp = xb_math.ChunkPos.new(cx, cz)
+            match world.get_chunk_view(cp) {
+                .Some(col) => {
+                    if dx == 0i32 && dz == 0i32 {
+                        motion_blocking_height = .Some(col.motion_blocking.first_available(local_x, local_z))
+                    }
+                    chunks.push(bug_chunk_summary_from_column(srv, cp, col))
+                },
+                .None => {
+                    chunks.push(BugChunkSummary {
+                        cx,
+                        cz,
+                        loaded: false,
+                        non_empty_total: 0u32,
+                        fluid_total: 0u32,
+                        sections: [],
+                    })
+                },
+            }
+            dx += 1i32
+        }
+        dz += 1i32
+    }
+
+    BugWorldSnapshot {
+        block_below,
+        block_feet,
+        block_head,
+        motion_blocking_height,
+        chunks,
+    }
+}
+
+priv fn bug_empty_world_snapshot(srv: ServerState, fx: i32, fz: i32) -> BugWorldSnapshot {
+    let air = bug_block_name(srv, 0u32)
+    let center_x = bug_chunk_coord(fx)
+    let center_z = bug_chunk_coord(fz)
+    let chunks: Vec<BugChunkSummary> = Vec.with_capacity(9u64)
+    let dz: i32 = -1i32
+    while dz <= 1i32 {
+        let dx: i32 = -1i32
+        while dx <= 1i32 {
+            chunks.push(BugChunkSummary {
+                cx: center_x + dx,
+                cz: center_z + dz,
+                loaded: false,
+                non_empty_total: 0u32,
+                fluid_total: 0u32,
+                sections: [],
+            })
+            dx += 1i32
+        }
+        dz += 1i32
+    }
+    BugWorldSnapshot {
+        block_below: air.clone(),
+        block_feet: air.clone(),
+        block_head: air,
+        motion_blocking_height: .None,
+        chunks,
+    }
+}
+
+/// Captures the real `WorldMap` for `dim_code`, accounting for `dim_swap` so
+/// reading Overworld while another dimension is active reads the swapped-out
+/// Overworld slot instead of the active dimension's chunks.
+pub fn bug_capture_world_snapshot(
+    srv: ServerState,
+    dim_code: u8,
+    fx: i32,
+    fy: i32,
+    fz: i32,
+) -> BugWorldSnapshot {
+    if dim_code == srv.active_dim {
+        return bug_capture_from_world(srv, srv.world, fx, fy, fz)
+    }
+    let slot = if dim_code == 0u8 { srv.active_dim } else { dim_code }
+    if slot == 1u8 {
+        bug_capture_from_world(srv, srv.stage10.nether_world, fx, fy, fz)
+    } else if slot == 2u8 {
+        bug_capture_from_world(srv, srv.stage10.end_world, fx, fy, fz)
+    } else if slot >= MANAGED_SLOT_MIN {
+        match srv.stage10.managed.get_view(slot) {
+            .Some(ml) => bug_capture_from_world(srv, ml.world, fx, fy, fz),
+            .None => bug_empty_world_snapshot(srv, fx, fz),
+        }
+    } else {
+        bug_empty_world_snapshot(srv, fx, fz)
+    }
+}
+
+priv fn bug_write_chunk_json(mut out: std.bytes.Bytes, ch: BugChunkSummary) {
+    out.push_str("{\"cx\":")
+    out.push_i64(ch.cx.to_i64())
+    out.push_str(",\"cz\":")
+    out.push_i64(ch.cz.to_i64())
+    out.push_str(",\"loaded\":")
+    if !ch.loaded {
+        out.push_str("false}")
+        return
+    }
+    out.push_str("true,\"non_empty_total\":")
+    out.push_u64(ch.non_empty_total.to_u64())
+    out.push_str(",\"fluid_total\":")
+    out.push_u64(ch.fluid_total.to_u64())
+    out.push_str(",\"sections\":[")
+    for i in 0..ch.sections.len() {
+        if i > 0u64 {
+            out.push_byte(',')
+        }
+        let sec = ch.sections[i]
+        out.push_str("{\"y\":")
+        out.push_i64(sec.y.to_i64())
+        out.push_str(",\"non_empty\":")
+        out.push_u64(sec.non_empty.to_u64())
+        out.push_str(",\"fluid\":")
+        out.push_u64(sec.fluid.to_u64())
+        if sec.uniform_block is .Some(name) {
+            out.push_str(",\"uniform\":")
+            bug_push_json_str(mut out, name)
+        }
+        out.push_byte('}')
+    }
+    out.push_str("]}")
+}
+
+/// Serializes a schema-1 incident report JSON object without `"id"` (stamped
+/// atomically when `BetaBugs.commit` accepts the report).
+pub fn bug_write_report_json(
+    tick: u64,
+    tick_window: Option<(u64, u64, u64, u64)>,
+    unix_ms: u64,
+    player_name: str,
+    player_uuid: str,
+    dimension: str,
+    x: f64,
+    y: f64,
+    z: f64,
+    yaw: f32,
+    pitch: f32,
+    on_ground: bool,
+    note: str,
+    snap: BugWorldSnapshot,
+) -> str {
+    let out = std.bytes.Bytes.with_capacity(1024u64)
+    out.push_str("{\"schema\":1,\"tick\":")
+    out.push_u64(tick)
+    out.push_str(",\"tick_window\":")
+    match tick_window {
+        .Some((ticks, from_tick, from_unix_ms, to_unix_ms)) => {
+            out.push_str("{\"ticks\":")
+            out.push_u64(ticks)
+            out.push_str(",\"from_tick\":")
+            out.push_u64(from_tick)
+            out.push_str(",\"from_unix_ms\":")
+            out.push_u64(from_unix_ms)
+            out.push_str(",\"to_unix_ms\":")
+            out.push_u64(to_unix_ms)
+            out.push_byte('}')
+        },
+        .None => out.push_str("null"),
+    }
+    out.push_str(",\"unix_ms\":")
+    out.push_u64(unix_ms)
+    out.push_str(",\"player\":{\"name\":")
+    bug_push_json_str(mut out, player_name)
+    out.push_str(",\"uuid\":")
+    bug_push_json_str(mut out, player_uuid)
+    out.push_str("},\"dimension\":")
+    bug_push_json_str(mut out, dimension)
+    out.push_str(",\"pos\":[")
+    bug_push_json_f64(mut out, x)
+    out.push_byte(',')
+    bug_push_json_f64(mut out, y)
+    out.push_byte(',')
+    bug_push_json_f64(mut out, z)
+    out.push_str("],\"yaw\":")
+    bug_push_json_f32(mut out, yaw)
+    out.push_str(",\"pitch\":")
+    bug_push_json_f32(mut out, pitch)
+    out.push_str(",\"on_ground\":")
+    out.push_str(if on_ground { "true" } else { "false" })
+    out.push_str(",\"blocks\":{\"below\":")
+    bug_push_json_str(mut out, snap.block_below)
+    out.push_str(",\"feet\":")
+    bug_push_json_str(mut out, snap.block_feet)
+    out.push_str(",\"head\":")
+    bug_push_json_str(mut out, snap.block_head)
+    out.push_str("},\"motion_blocking_height\":")
+    match snap.motion_blocking_height {
+        .Some(h) => out.push_i64(h.to_i64()),
+        .None => out.push_str("null"),
+    }
+    out.push_str(",\"note\":")
+    bug_push_json_str(mut out, note)
+    out.push_str(",\"chunks\":[")
+    for i in 0..snap.chunks.len() {
+        if i > 0u64 {
+            out.push_byte(',')
+        }
+        bug_write_chunk_json(mut out, snap.chunks[i])
+    }
+    out.push_str("]}")
+    out.into_str_lossy()
+}

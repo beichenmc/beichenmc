@@ -1,0 +1,1727 @@
+/// Off-tick, custom-only plugin level-folder operations (`dispatch_level_files_action`).
+///
+/// Mirrors `beichen-plugin-bridge` `world.rs` (`snapshot_level_files`,
+/// `list_level_snapshots`, `restore_level_files`, `reset_level_files_from_bundle`,
+/// `remove_level_snapshot`) over whole custom dimension folders (`region/`, `poi/`,
+/// `entities/`, `data/`, etc.) — never merely a block cube and never a base dimension.
+/// Reuses `managed_storage` (`ms_validate_custom_name`, `ms_dim_dirs_for_name`,
+/// `ms_flush_custom_level`, `ms_invalidate_custom_world_caches`), `world_import`
+/// (`wimp_*`), and `zip_member` (`zm_*`).
+namespace xb_server
+
+priv const LF_SNAPSHOTS_DIR: str = "level-snapshots"
+priv const LF_STAGE_PREFIX: str = ".snap.xb-stage"
+priv const LF_MAX_SNAPSHOT_NAME_LEN: u64 = 128u64
+priv const LF_MAX_TREE_DEPTH: u64 = 16u64
+priv const LF_MAX_TREE_FILES: u64 = 4096u64
+priv const LF_MAX_TREE_BYTES: u64 = 1024u64 * 1024u64 * 1024u64
+priv const LF_MAX_SINGLE_FILE_BYTES: u64 = 256u64 * 1024u64 * 1024u64
+priv const LF_MAX_BUNDLE_ENTRIES: u64 = 4096u64
+
+/// Metadata entry returned by `level_files_list`, sorted newest first.
+@derive(Show)
+pub struct LevelFileSnapshot {
+    pub name: str,
+    pub modified_ms: i64,
+}
+
+priv enum LfResetSource {
+    Dir { path: str }
+    Zip { owner_dir: str, rel_segs: Vec<str> }
+}
+
+priv struct LfBundleMember {
+    raw_name: str,
+    segs: Vec<str>,
+    method: u16,
+    flags: u16,
+    crc32: u32,
+    comp_size: u64,
+    uncomp_size: u64,
+    lfh_offset: u64,
+    data_offset: u64,
+}
+
+priv struct LfBundleIndex {
+    members: Vec<LfBundleMember>,
+}
+
+priv struct LfValidatedWorld {
+    norm: str,
+    world_key: str,
+    world_root: str,
+    dim_dirs: xb_anvil.DimensionDirs,
+    world_segs: Vec<str>,
+}
+
+/// Formats snapshot rows as newline-separated `name|modified_ms` entries.
+pub fn lf_format_snapshot_list(snaps: [LevelFileSnapshot]) -> str {
+    if snaps.is_empty() {
+        return ""
+    }
+    let out = std.bytes.Bytes.with_capacity(snaps.len() * 32u64)
+    for i in 0u64..snaps.len() {
+        if i > 0u64 {
+            out.push_byte(10u8)
+        }
+        out.push_str(snaps[i].name)
+        out.push_byte(124u8)
+        out.push_i64(snaps[i].modified_ms)
+    }
+    out.into_str_lossy()
+}
+
+priv fn lf_cmp_str_desc(a: str, b: str) -> Ordering {
+    let alen = a.len()
+    let blen = b.len()
+    let n = if alen < blen { alen } else { blen }
+    for i in 0u64..n {
+        let ab = a.byte(i)
+        let bb = b.byte(i)
+        if ab > bb {
+            return .Less
+        }
+        if ab < bb {
+            return .Greater
+        }
+    }
+    if alen > blen {
+        .Less
+    } else if alen < blen {
+        .Greater
+    } else {
+        .Equal
+    }
+}
+
+priv fn lf_stat_modified_ms(st: std.sys.Stat) -> i64 {
+    if st.modified.ns <= 0i64 {
+        0i64
+    } else {
+        st.modified.ns / 1000000i64
+    }
+}
+
+priv fn lf_validate_snapshot_name(name: str) -> Result<str, str> {
+    if name.is_empty() || name.len() > LF_MAX_SNAPSHOT_NAME_LEN {
+        return .Err("invalid snapshot name")
+    }
+    if wimp_has_control_or_nul(name) {
+        return .Err("snapshot name contains control or NUL byte")
+    }
+    if name == "." || name == ".." || name.contains("/") || name.contains("\\") || name.contains(":") {
+        return .Err("invalid snapshot name")
+    }
+    for i in 0u64..name.len() {
+        if !wimp_is_safe_rel_seg_byte(name.byte(i)) {
+            return .Err("snapshot name contains disallowed character")
+        }
+    }
+    .Ok(xb_api.own_str(name))
+}
+
+priv fn lf_validate_custom_world(srv: ServerState, world: str) -> Result<LfValidatedWorld, str> needs { std.sys.Fs } {
+    if wimp_has_control_or_nul(world) {
+        return .Err("world key contains control or NUL byte")
+    }
+    if world != world.trim() {
+        return .Err("world key must not have leading or trailing whitespace")
+    }
+    let .Some(norm) = ms_validate_custom_name(world) else {
+        return .Err("refusing built-in or invalid dimension '$world'")
+    }
+    let world_key = "minecraft:$norm"
+    let world_root = wimp_world_root(srv)?
+    let .Some(dim_dirs) = ms_dim_dirs_for_name(world_root, norm) else {
+        return .Err("refusing built-in or invalid dimension '$world'")
+    }
+    let parts = norm.split("/")
+    let world_segs: Vec<str> = Vec.with_capacity(parts.len())
+    let chain: Vec<str> = Vec.with_capacity(2u64 + parts.len())
+    chain.push("dimensions")
+    chain.push("minecraft")
+    for i in 0u64..parts.len() {
+        world_segs.push(xb_api.own_str(parts[i]))
+        chain.push(xb_api.own_str(parts[i]))
+    }
+    let checked = wimp_check_chain_nofollow(world_root, chain.view_of(), "target dimension")?
+    let flavor = std.path.host_flavor()
+    if wimp_lstat_opt(checked, "stat target dimension")? is .Some(st) {
+        if st.kind is .Symlink || !(st.kind is .Dir) {
+            return .Err("refusing symlink or non-directory target dimension")
+        }
+        let res_root = try {
+            std.sys.Fs.resolve(world_root)?
+        } catch {
+            err => return .Err(wimp_format_io_error("resolve world root", err)),
+        }
+        let res_dim = try {
+            std.sys.Fs.resolve(checked)?
+        } catch {
+            err => return .Err(wimp_format_io_error("resolve target dimension", err)),
+        }
+        if res_dim == res_root || !std.path.is_under_in(flavor, res_dim, res_root) {
+            return .Err("target dimension escapes world root")
+        }
+    }
+    .Ok(LfValidatedWorld {
+        norm,
+        world_key,
+        world_root,
+        dim_dirs,
+        world_segs,
+    })
+}
+
+priv fn lf_world_matches(raw: str, norm: str, world_key: str) -> bool {
+    if raw == world_key {
+        return true
+    }
+    if ms_validate_custom_name(raw) is .Some(raw_norm) {
+        return raw_norm == norm
+    }
+    false
+}
+
+priv fn lf_find_loaded_custom_code(srv: ServerState, norm: str, world_key: str) -> Option<u8> {
+    if srv.stage10.managed_names.lookup(norm) is .Some(code) {
+        return .Some(code)
+    }
+    let codes = srv.stage10.managed.keys_view()
+    for i in 0u64..codes.len() {
+        let code = codes[i]
+        if srv.stage10.managed.get_view(code) is .Some(lvl) {
+            if lvl.name == norm || lvl.key == world_key {
+                return .Some(code)
+            }
+        }
+    }
+    .None
+}
+
+priv fn lf_check_no_active_players(
+    srv: ServerState,
+    norm: str,
+    world_key: str,
+    code_opt: Option<u8>,
+) -> Result<(), str> {
+    if code_opt is .Some(code) {
+        if srv.active_dim == code {
+            return .Err("the level '$world_key' is currently active")
+        }
+        if ml_has_player_in_code(srv.stage10, code) {
+            return .Err("active player present in level '$world_key'")
+        }
+    }
+    let pw_keys = srv.hot_plugins.player_worlds.keys_view()
+    for i in 0u64..pw_keys.len() {
+        let cid = pw_keys[i]
+        if !srv.play_conns.contains(cid) && !srv.sessions.contains(cid) {
+            continue
+        }
+        if srv.hot_plugins.player_worlds.lookup(cid) is .Some(pw) {
+            if lf_world_matches(pw, norm, world_key) {
+                return .Err("active player present in level '$world_key'")
+            }
+        }
+    }
+    for i in 0u64..srv.pending_console_cmds.len() {
+        if srv.pending_console_cmds[i] is .TeleportDimension { dim, .. } {
+            if dim is .Custom(c) && code_opt == .Some(c) {
+                return .Err("pending player teleport targets level '$world_key'")
+            }
+        }
+    }
+    .Ok(())
+}
+
+priv fn lf_check_no_pregen_task(srv: ServerState, world_key: str) -> Result<(), str> {
+    if ap_has_task_for(srv.admin_ops.pregen.tasks.view_of(), world_key) {
+        return .Err("pregen task active for level '$world_key'")
+    }
+    .Ok(())
+}
+
+priv fn lf_check_no_stale_tasks(
+    mut srv: ServerState,
+    norm: str,
+    world_key: str,
+) -> Result<(), str> {
+    lf_check_no_pregen_task(srv, world_key)?
+    for i in 0u64..srv.world_edits.pending.len() {
+        let w = we_op_world(srv.world_edits.pending[i].op)
+        if lf_world_matches(w, norm, world_key) {
+            return .Err("pending world edit targets level '$world_key'")
+        }
+    }
+    let bq_n = srv.world_edits.template_jobs.bake_queue.len()
+    let bq_hit = false
+    for _ in 0u64..bq_n {
+        let .Some(item) = srv.world_edits.template_jobs.bake_queue.pop_front() else { break }
+        if item.world_key == world_key || lf_world_matches(item.world, norm, world_key) {
+            bq_hit = true
+        }
+        srv.world_edits.template_jobs.bake_queue.push_back(move item)
+    }
+    if bq_hit {
+        return .Err("queued template task targets level '$world_key'")
+    }
+    let inf_keys = srv.world_edits.template_jobs.inflight.keys_view()
+    for i in 0u64..inf_keys.len() {
+        if srv.world_edits.template_jobs.inflight.get_view(inf_keys[i]) is .Some(meta) {
+            if meta.world_key == world_key || lf_world_matches(meta.world, norm, world_key) {
+                return .Err("inflight template task targets level '$world_key'")
+            }
+        }
+    }
+    let rp_n = srv.world_edits.template_jobs.ready_to_prepare.len()
+    let rp_hit = false
+    for _ in 0u64..rp_n {
+        let .Some(res) = srv.world_edits.template_jobs.ready_to_prepare.pop_front() else { break }
+        if lf_world_matches(res.world, norm, world_key) {
+            rp_hit = true
+        }
+        srv.world_edits.template_jobs.ready_to_prepare.push_back(move res)
+    }
+    if rp_hit {
+        return .Err("resident template result targets level '$world_key'")
+    }
+    let slot_keys = srv.world_edits.template_jobs.slots.keys_view()
+    for i in 0u64..slot_keys.len() {
+        if srv.world_edits.template_jobs.slots.get_view(slot_keys[i]) is .Some(slot) {
+            if (slot.phase is .Pending || slot.has_active_bake)
+                && (slot.world_key == world_key || lf_world_matches(slot.world, norm, world_key))
+            {
+                return .Err("pending template slot targets level '$world_key'")
+            }
+        }
+    }
+    for i in 0u64..srv.hot_plugins.pending_structures.len() {
+        if lf_world_matches(srv.hot_plugins.pending_structures[i].world, norm, world_key) {
+            return .Err("pending structure placement targets level '$world_key'")
+        }
+    }
+    .Ok(())
+}
+
+priv fn lf_ensure_plugins_root_nofollow(srv: ServerState) -> Result<str, str> needs { std.sys.Fs } {
+    let plugins_dir = wimp_plugins_base_dir(srv)?
+    if wimp_lstat_opt(plugins_dir, "stat plugins directory")? is .Some(st) {
+        if st.kind is .Symlink || !(st.kind is .Dir) {
+            return .Err("refusing symlink or non-directory plugins root")
+        }
+        return .Ok(move plugins_dir)
+    }
+    try {
+        std.sys.Fs.make_dir_all(plugins_dir)?
+    } catch {
+        err => return .Err(wimp_format_io_error("create plugins directory", err)),
+    }
+    let created_opt = wimp_lstat_opt(plugins_dir, "verify plugins directory")?
+    let .Some(created) = created_opt else {
+        return .Err("created plugins directory vanished")
+    }
+    if created.kind is .Symlink || !(created.kind is .Dir) {
+        return .Err("created plugins root is not a regular directory")
+    }
+    .Ok(move plugins_dir)
+}
+
+/// Ensures `<plugins>/<owner>/level-snapshots` exists with no symlinks and canonical confinement.
+/// Returns `(owner_dir, snapshots_root)`.
+priv fn lf_ensure_snapshots_root(srv: ServerState, owner: str) -> Result<(str, str), str> needs { std.sys.Fs } {
+    if !xb_plugins.is_safe_plugin_name(owner) {
+        return .Err("unsafe plugin owner identifier")
+    }
+    let flavor = std.path.host_flavor()
+    let plugins_dir = lf_ensure_plugins_root_nofollow(srv)?
+    let owner_dir = std.path.join_in(flavor, plugins_dir, owner)
+    wimp_ensure_dir_nofollow(owner_dir, "plugin data directory")?
+    let res_plugins = try {
+        std.sys.Fs.resolve(plugins_dir)?
+    } catch {
+        err => return .Err(wimp_format_io_error("resolve plugins root", err)),
+    }
+    let res_owner = try {
+        std.sys.Fs.resolve(owner_dir)?
+    } catch {
+        err => return .Err(wimp_format_io_error("resolve plugin data directory", err)),
+    }
+    if res_owner == res_plugins || !std.path.is_under_in(flavor, res_owner, res_plugins) {
+        return .Err("plugin data directory escapes plugins root")
+    }
+    let snaps_root = std.path.join_in(flavor, owner_dir, LF_SNAPSHOTS_DIR)
+    wimp_ensure_dir_nofollow(snaps_root, "level snapshots directory")?
+    let res_snaps = try {
+        std.sys.Fs.resolve(snaps_root)?
+    } catch {
+        err => return .Err(wimp_format_io_error("resolve level snapshots directory", err)),
+    }
+    if res_snaps == res_owner || !std.path.is_under_in(flavor, res_snaps, res_owner) {
+        return .Err("level snapshots directory escapes plugin data directory")
+    }
+    .Ok((move owner_dir, move snaps_root))
+}
+
+/// Checks `<plugins>/<owner>/level-snapshots` without creating directories.
+/// Returns `.Ok(.None)` if absent; rejects symlinks, non-dirs, or escapes.
+priv fn lf_open_snapshots_root_opt(srv: ServerState, owner: str) -> Result<Option<(str, str)>, str> needs { std.sys.Fs } {
+    if !xb_plugins.is_safe_plugin_name(owner) {
+        return .Err("unsafe plugin owner identifier")
+    }
+    let flavor = std.path.host_flavor()
+    let plugins_dir = wimp_plugins_base_dir(srv)?
+    let .Some(st_plugins) = wimp_lstat_opt(plugins_dir, "stat plugins directory")? else {
+        return .Ok(.None)
+    }
+    if st_plugins.kind is .Symlink || !(st_plugins.kind is .Dir) {
+        return .Err("refusing symlink or non-directory plugins root")
+    }
+    let owner_dir = std.path.join_in(flavor, plugins_dir, owner)
+    let .Some(st_owner) = wimp_lstat_opt(owner_dir, "stat plugin data directory")? else {
+        return .Ok(.None)
+    }
+    if st_owner.kind is .Symlink || !(st_owner.kind is .Dir) {
+        return .Err("refusing symlink or non-directory plugin data directory")
+    }
+    let res_plugins = try {
+        std.sys.Fs.resolve(plugins_dir)?
+    } catch {
+        err => return .Err(wimp_format_io_error("resolve plugins root", err)),
+    }
+    let res_owner = try {
+        std.sys.Fs.resolve(owner_dir)?
+    } catch {
+        err => return .Err(wimp_format_io_error("resolve plugin data directory", err)),
+    }
+    if res_owner == res_plugins || !std.path.is_under_in(flavor, res_owner, res_plugins) {
+        return .Err("plugin data directory escapes plugins root")
+    }
+    let snaps_root = std.path.join_in(flavor, owner_dir, LF_SNAPSHOTS_DIR)
+    let .Some(st_snaps) = wimp_lstat_opt(snaps_root, "stat level snapshots directory")? else {
+        return .Ok(.None)
+    }
+    if st_snaps.kind is .Symlink || !(st_snaps.kind is .Dir) {
+        return .Err("refusing symlink or non-directory level snapshots directory")
+    }
+    let res_snaps = try {
+        std.sys.Fs.resolve(snaps_root)?
+    } catch {
+        err => return .Err(wimp_format_io_error("resolve level snapshots directory", err)),
+    }
+    if res_snaps == res_owner || !std.path.is_under_in(flavor, res_snaps, res_owner) {
+        return .Err("level snapshots directory escapes plugin data directory")
+    }
+    .Ok(.Some((move res_snaps, move snaps_root)))
+}
+
+/// Scans `root` non-recursively via explicit stack, rejecting symlinks, non-regular entries,
+/// excessive depth, file count, or byte totals. Optionally skips `exclude_res`.
+priv fn lf_scan_tree_no_symlinks(
+    root: str,
+    exclude_res: str,
+    label: str,
+) -> Result<(u64, u64), str> needs { std.sys.Fs } {
+    let .Some(rst) = wimp_lstat_opt(root, "stat $label")? else {
+        return .Ok((0u64, 0u64))
+    }
+    if rst.kind is .Symlink || !(rst.kind is .Dir) {
+        return .Err("refusing symlink or non-directory $label")
+    }
+    let flavor = std.path.host_flavor()
+    let has_exclude = !exclude_res.is_empty()
+    let stack: Vec<(str, u64)> = [(xb_api.own_str(root), 0u64)]
+    let files: u64 = 0u64
+    let bytes: u64 = 0u64
+    while !stack.is_empty() {
+        let .Some((dir, depth)) = (try {
+            .Some(stack.pop()?)
+        } catch {
+            NotFound { .. } => .None,
+        }) else {
+            break
+        }
+        if depth > LF_MAX_TREE_DEPTH {
+            return .Err("$label directory depth exceeds limit")
+        }
+        let listing = try {
+            std.sys.Fs.list_lossless(dir)?
+        } catch {
+            err => return .Err(wimp_format_io_error("list $label", err)),
+        }
+        for i in 0u64..listing.entries.len() {
+            let entry = listing.entries[i]
+            if entry.name == "session.lock" {
+                continue
+            }
+            let child = std.path.join_in(flavor, dir, entry.name)
+            if has_exclude {
+                let res_child_opt: Option<str> = try {
+                    .Some(std.sys.Fs.resolve(child)?)
+                } catch {
+                    std.sys.IoError { .. } => .None,
+                }
+                if res_child_opt is .Some(res_child) {
+                    if res_child == exclude_res {
+                        continue
+                    }
+                }
+            }
+            let .Some(cst) = wimp_lstat_opt(child, "stat $label entry")? else {
+                continue
+            }
+            if cst.kind is .Symlink {
+                return .Err("refusing symlink inside $label")
+            }
+            if cst.kind is .Dir {
+                if depth + 1u64 > LF_MAX_TREE_DEPTH {
+                    return .Err("$label directory depth exceeds limit")
+                }
+                stack.push((move child, depth + 1u64))
+            } else if cst.kind is .File {
+                if cst.len > LF_MAX_SINGLE_FILE_BYTES {
+                    return .Err("file inside $label exceeds maximum size")
+                }
+                if files >= LF_MAX_TREE_FILES {
+                    return .Err("$label file count exceeds limit")
+                }
+                if bytes > LF_MAX_TREE_BYTES || cst.len > LF_MAX_TREE_BYTES - bytes {
+                    return .Err("$label total size exceeds limit")
+                }
+                files += 1u64
+                bytes += cst.len
+            } else {
+                return .Err("refusing non-regular entry inside $label")
+            }
+        }
+    }
+    .Ok((files, bytes))
+}
+
+/// Returns `true` iff a regular non-symlink `*.mca` exists in `root` within depth 2.
+priv fn lf_has_region_data(root: str) -> Result<bool, str> needs { std.sys.Fs } {
+    let .Some(rst) = wimp_lstat_opt(root, "stat region root")? else {
+        return .Ok(false)
+    }
+    if rst.kind is .Symlink || !(rst.kind is .Dir) {
+        return .Err("refusing symlink or non-directory region root")
+    }
+    let flavor = std.path.host_flavor()
+    let stack: Vec<(str, u64)> = [(xb_api.own_str(root), 0u64)]
+    while !stack.is_empty() {
+        let .Some((dir, depth)) = (try {
+            .Some(stack.pop()?)
+        } catch {
+            NotFound { .. } => .None,
+        }) else {
+            break
+        }
+        let listing = try {
+            std.sys.Fs.list_lossless(dir)?
+        } catch {
+            err => return .Err(wimp_format_io_error("list region root", err)),
+        }
+        for i in 0u64..listing.entries.len() {
+            let entry = listing.entries[i]
+            let child = std.path.join_in(flavor, dir, entry.name)
+            let .Some(cst) = wimp_lstat_opt(child, "stat region candidate")? else {
+                continue
+            }
+            if cst.kind is .Symlink {
+                return .Err("refusing symlink in level folder")
+            }
+            if cst.kind is .Dir {
+                if depth < 2u64 {
+                    stack.push((move child, depth + 1u64))
+                }
+            } else if cst.kind is .File && entry.name.ends_with(".mca") {
+                return .Ok(true)
+            }
+        }
+    }
+    .Ok(false)
+}
+
+priv fn lf_clone_segs(segs: [str], leaf: str) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(segs.len() + 1u64)
+    for i in 0u64..segs.len() {
+        out.push(xb_api.own_str(segs[i]))
+    }
+    out.push(xb_api.own_str(leaf))
+    out
+}
+
+/// Copies a verified directory tree into `dst_root` without following symlinks,
+/// skipping `session.lock` and optional `exclude_res`.
+priv fn lf_copy_tree_staged(
+    src_root: str,
+    dst_root: str,
+    exclude_res: str,
+    label: str,
+) -> Result<(), str> needs { std.sys.Fs } {
+    let .Some(rst) = wimp_lstat_opt(src_root, "stat $label source")? else {
+        return .Err("$label source does not exist")
+    }
+    if rst.kind is .Symlink || !(rst.kind is .Dir) {
+        return .Err("refusing symlink or non-directory $label source")
+    }
+    wimp_ensure_dir_nofollow(dst_root, "$label destination")?
+    let flavor = std.path.host_flavor()
+    let has_exclude = !exclude_res.is_empty()
+    let empty_segs: Vec<str> = []
+    let stack: Vec<(str, str, Vec<str>, u64)> = [
+        (xb_api.own_str(src_root), xb_api.own_str(dst_root), move empty_segs, 0u64),
+    ]
+    let files_copied: u64 = 0u64
+    let bytes_copied: u64 = 0u64
+    while !stack.is_empty() {
+        let .Some((src_dir, dst_dir, rel_segs, depth)) = (try {
+            .Some(stack.pop()?)
+        } catch {
+            NotFound { .. } => .None,
+        }) else {
+            break
+        }
+        if depth > LF_MAX_TREE_DEPTH {
+            return .Err("$label directory depth exceeds limit")
+        }
+        let listing = try {
+            std.sys.Fs.list_lossless(src_dir)?
+        } catch {
+            err => return .Err(wimp_format_io_error("list $label", err)),
+        }
+        for i in 0u64..listing.entries.len() {
+            let entry = listing.entries[i]
+            if entry.name == "session.lock" {
+                continue
+            }
+            let child_src = std.path.join_in(flavor, src_dir, entry.name)
+            if has_exclude {
+                let res_child_opt: Option<str> = try {
+                    .Some(std.sys.Fs.resolve(child_src)?)
+                } catch {
+                    std.sys.IoError { .. } => .None,
+                }
+                if res_child_opt is .Some(res_child) {
+                    if res_child == exclude_res {
+                        continue
+                    }
+                }
+            }
+            let .Some(cst) = wimp_lstat_opt(child_src, "stat $label entry")? else {
+                continue
+            }
+            if cst.kind is .Symlink {
+                return .Err("refusing symlink inside $label")
+            }
+            let child_dst = std.path.join_in(flavor, dst_dir, entry.name)
+            let child_segs = lf_clone_segs(rel_segs.view_of(), entry.name)
+            if cst.kind is .Dir {
+                if depth + 1u64 > LF_MAX_TREE_DEPTH {
+                    return .Err("$label directory depth exceeds limit")
+                }
+                wimp_ensure_dir_nofollow(child_dst, "$label subdirectory")?
+                stack.push((move child_src, move child_dst, move child_segs, depth + 1u64))
+            } else if cst.kind is .File {
+                if files_copied >= LF_MAX_TREE_FILES {
+                    return .Err("$label file count exceeds limit")
+                }
+                let rem_bytes = if bytes_copied <= LF_MAX_TREE_BYTES {
+                    LF_MAX_TREE_BYTES - bytes_copied
+                } else {
+                    0u64
+                }
+                let eff_cap = if LF_MAX_SINGLE_FILE_BYTES < rem_bytes {
+                    LF_MAX_SINGLE_FILE_BYTES
+                } else {
+                    rem_bytes
+                }
+                let copied = wimp_copy_file_staged(src_root, child_segs.view_of(), child_dst, eff_cap, "$label file")?
+                files_copied += 1u64
+                bytes_copied += copied
+            } else {
+                return .Err("refusing non-regular entry inside $label")
+            }
+        }
+    }
+    .Ok(())
+}
+
+priv fn lf_sweep_stale_siblings(
+    parent: str,
+    stem: str,
+    remove_backups: bool,
+    flavor: std.path.PathFlavor,
+) needs { std.sys.Fs } {
+    let listing_opt: Option<std.os.DirListing> = try {
+        .Some(std.sys.Fs.list_lossless(parent)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let .Some(listing) = listing_opt else {
+        return
+    }
+    let prefix = ".$stem-"
+    for i in 0u64..listing.entries.len() {
+        let entry = listing.entries[i]
+        if !entry.name.starts_with(prefix) {
+            continue
+        }
+        let is_staging = entry.name.contains(".staging")
+        let is_backup = remove_backups && entry.name.contains(".backup")
+        if !is_staging && !is_backup {
+            continue
+        }
+        let path = std.path.join_in(flavor, parent, entry.name)
+        if wimp_lstat_opt(path, "stat stale sibling") is .Ok(.Some(st)) {
+            if !(st.kind is .Symlink) && st.kind is .Dir {
+                let _ = wimp_remove_tree_quiet(path)
+            }
+        }
+    }
+}
+
+priv fn lf_alloc_sibling_pair(
+    parent: str,
+    stem: str,
+    flavor: std.path.PathFlavor,
+) -> Result<(str, str), str> needs { std.sys.Fs } {
+    let (seed_pid, seed_nonce) = std.sys.Fs.temp_seed(stem)
+    let pid_u64: u64 = if seed_pid < 0i32 { 0u64 } else { seed_pid.to_u64() }
+    let base_nonce = seed_nonce ^ pid_u64
+    for attempt in 0u64..WIMP_MAX_TEMP_ATTEMPTS {
+        let unique = "$stem-$pid_u64-$base_nonce-$attempt"
+        let staging = std.path.join_in(flavor, parent, ".$unique.staging")
+        let backup = std.path.join_in(flavor, parent, ".$unique.backup")
+        if wimp_lstat_opt(staging, "check staging path")?.is_some() {
+            continue
+        }
+        if wimp_lstat_opt(backup, "check backup path")?.is_some() {
+            continue
+        }
+        let created = try {
+            std.sys.Fs.create_dir_mode(staging, WIMP_STAGE_DIR_MODE)?
+            true
+        } catch {
+            std.sys.IoError { kind, path: ep } => {
+                if kind is .Exists {
+                    false
+                } else {
+                    return .Err(wimp_format_io_error("create level staging directory", std.sys.IoError { kind, path: ep }))
+                }
+            },
+        }
+        if created {
+            let .Some(st) = wimp_lstat_opt(staging, "verify level staging directory")? else {
+                return .Err("created level staging directory vanished")
+            }
+            if st.kind is .Symlink || !(st.kind is .Dir) {
+                return .Err("created level staging directory is not a regular directory")
+            }
+            return .Ok((move staging, move backup))
+        }
+    }
+    .Err("failed to allocate unique level staging directory")
+}
+
+/// Ensures `<world_root>/dimensions/minecraft/<parent_segs...>` exist with no symlinks.
+priv fn lf_ensure_dim_parent_nofollow(
+    world_root: str,
+    world_segs: [str],
+    flavor: std.path.PathFlavor,
+) -> Result<str, str> needs { std.sys.Fs } {
+    wimp_ensure_dir_nofollow(world_root, "world root")?
+    let cur = std.path.join_in(flavor, world_root, "dimensions")
+    wimp_ensure_dir_nofollow(cur, "dimensions directory")?
+    cur = std.path.join_in(flavor, cur, "minecraft")
+    wimp_ensure_dir_nofollow(cur, "minecraft dimensions directory")?
+    if world_segs.len() > 1u64 {
+        for i in 0u64..(world_segs.len() - 1u64) {
+            cur = std.path.join_in(flavor, cur, world_segs[i])
+            wimp_ensure_dir_nofollow(cur, "dimension parent directory")?
+        }
+    }
+    .Ok(move cur)
+}
+
+/// Atomically swaps `staging` over `dest` without destructive predelete.
+/// On failure, removes `staging` and leaves (or rolls back) `dest`.
+priv fn lf_commit_staged_dir_swap(
+    mut srv: ServerState,
+    parent: str,
+    stem: str,
+    dest: str,
+    staging: str,
+    backup: str,
+    flavor: std.path.PathFlavor,
+) -> Result<(), str> needs { std.sys.Fs } {
+    let parent_st_opt = match wimp_lstat_opt(parent, "re-stat dimension parent directory") {
+        .Ok(v) => v,
+        .Err(msg) => return .Err("$msg; staging cleanup skipped"),
+    }
+    let .Some(parent_st) = parent_st_opt else {
+        return .Err("dimension parent directory vanished before commit")
+    }
+    if parent_st.kind is .Symlink || !(parent_st.kind is .Dir) {
+        return .Err("refusing symlink or non-directory dimension parent at commit")
+    }
+    let dest_st_opt = match wimp_lstat_opt(dest, "re-stat target dimension directory") {
+        .Ok(v) => v,
+        .Err(msg) => return .Err(wimp_cleanup_stage_err(msg, staging)),
+    }
+    match dest_st_opt {
+        .Some(dst) => {
+            if dst.kind is .Symlink || !(dst.kind is .Dir) {
+                return .Err(wimp_cleanup_stage_err("refusing symlink or non-directory target dimension", staging))
+            }
+            if wimp_rename(dest, backup, "set aside previous level folder") is .Err(msg) {
+                return .Err(wimp_cleanup_stage_err(msg, staging))
+            }
+            if wimp_rename(staging, dest, "install staged level folder") is .Err(msg) {
+                let rb = wimp_rename(backup, dest, "restore previous level folder")
+                let err = xb_api.own_str(msg)
+                if rb is .Err(rb_msg) {
+                    wimp_push_err(mut err, rb_msg)
+                    wimp_push_err(mut err, "previous level folder preserved at $backup")
+                } else {
+                    wimp_push_err(mut err, "previous level folder restored")
+                }
+                if wimp_remove_tree_quiet(staging) is .Err(smsg) {
+                    wimp_push_err(mut err, smsg)
+                }
+                return .Err(move err)
+            }
+            if wimp_remove_tree_quiet(backup) is .Err(bmsg) {
+                let _ = bmsg
+            }
+            .Ok(())
+        },
+        .None => {
+            if wimp_rename(staging, dest, "install staged level folder") is .Err(msg) {
+                return .Err(wimp_cleanup_stage_err(msg, staging))
+            }
+            lf_sweep_stale_siblings(parent, stem, true, flavor)
+            .Ok(())
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Bounded bundle ZIP reader & unpacker (preserves region, poi, entities, data)
+// ---------------------------------------------------------------------------
+
+priv fn lf_is_skipped_root_file(name: str) -> bool {
+    name == "level.dat" || name == "level.dat_old" || name == "uid.dat" || name == "paper-world.yml"
+}
+
+priv fn lf_join_segs(segs: [str]) -> str {
+    let out = std.bytes.Bytes.with_capacity(64u64)
+    for i in 0u64..segs.len() {
+        if i > 0u64 {
+            out.push_byte(47u8)
+        }
+        out.push_str(segs[i])
+    }
+    out.into_str_lossy()
+}
+
+priv fn lf_validate_bundle_zip_entry(raw: str) -> Result<Option<Vec<str>>, str> {
+    if raw.is_empty() || raw.len() > ZM_MAX_NAME_BYTES {
+        return .Err("bundle zip entry name is empty or exceeds limit")
+    }
+    if zm_has_control_or_nul(raw) {
+        return .Err("bundle zip entry name contains control or NUL byte")
+    }
+    if raw.contains("\\") {
+        return .Err("bundle zip entry name must not contain backslash")
+    }
+    if raw.starts_with("/") {
+        return .Err("bundle zip entry name must not be absolute")
+    }
+    if raw.len() >= 2u64 && zm_is_ascii_alpha(raw.byte(0u64)) && raw.byte(1u64) == 58u8 {
+        return .Err("bundle zip entry name must not have drive prefix")
+    }
+    let is_dir = raw.ends_with("/")
+    let trimmed: str = if is_dir {
+        let s: view str = raw[0u64..(raw.len() - 1u64)]
+        xb_api.own_str(s)
+    } else {
+        xb_api.own_str(raw)
+    }
+    if trimmed.is_empty() {
+        return .Err("bundle zip entry directory name is empty")
+    }
+    let raw_parts = trimmed.split("/")
+    for i in 0u64..raw_parts.len() {
+        let seg = raw_parts[i]
+        if seg.is_empty() || seg == "." || seg == ".." {
+            return .Err("unsafe bundle zip entry path segment")
+        }
+        for j in 0u64..seg.len() {
+            if !wimp_is_safe_rel_seg_byte(seg.byte(j)) {
+                return .Err("bundle zip entry contains disallowed character")
+            }
+        }
+    }
+    if is_dir {
+        return .Ok(.None)
+    }
+    let start: u64 = if raw_parts[0u64] == "DIM1" { 1u64 } else { 0u64 }
+    if start >= raw_parts.len() {
+        return .Ok(.None)
+    }
+    let seg_count = raw_parts.len() - start
+    if seg_count > WIMP_MAX_REL_DEPTH {
+        return .Err("bundle zip entry depth exceeds limit")
+    }
+    let segs: Vec<str> = Vec.with_capacity(seg_count)
+    for i in start..raw_parts.len() {
+        segs.push(xb_api.own_str(raw_parts[i]))
+    }
+    if segs.len() == 1u64 && lf_is_skipped_root_file(segs[0u64]) {
+        return .Ok(.None)
+    }
+    if segs[segs.len() - 1u64] == "session.lock" {
+        return .Ok(.None)
+    }
+    .Ok(.Some(move segs))
+}
+
+priv fn lf_validate_bundle_lfh_and_spans(
+    fd: std.os.Fd,
+    cd_offset: u64,
+    mut members: Vec<LfBundleMember>,
+) -> Result<(), str> needs { std.sys.Fs } {
+    let spans: Vec<ZmSpan> = Vec.with_capacity(members.len())
+    for i in 0u64..members.len() {
+        let lfh_off = members[i].lfh_offset
+        if lfh_off > cd_offset || cd_offset - lfh_off < ZM_LFH_FIXED_LEN {
+            return .Err("bundle zip local header offset out of bounds")
+        }
+        let hdr = zm_read_exact(fd, lfh_off, ZM_LFH_FIXED_LEN, "read bundle zip local header")?
+        let hv = hdr.view_of()
+        let sig = zm_read_u32_le(hv, 0u64)?
+        if sig != ZM_SIG_LFH {
+            return .Err("bad bundle zip local file header signature")
+        }
+        let lflags = zm_read_u16_le(hv, 6u64)?
+        let lmethod = zm_read_u16_le(hv, 8u64)?
+        let lcrc = zm_read_u32_le(hv, 14u64)?
+        let lcomp = zm_read_u32_le(hv, 18u64)?.to_u64()
+        let luncomp = zm_read_u32_le(hv, 22u64)?.to_u64()
+        let lname_len = zm_read_u16_le(hv, 26u64)?.to_u64()
+        let lextra_len = zm_read_u16_le(hv, 28u64)?.to_u64()
+
+        if lflags != members[i].flags || lmethod != members[i].method {
+            return .Err("bundle zip local/central header flags or method mismatch")
+        }
+        if (members[i].flags & ZM_FLAG_DATA_DESC) == 0u16 {
+            if lcrc != members[i].crc32
+                || lcomp != members[i].comp_size
+                || luncomp != members[i].uncomp_size
+            {
+                return .Err("bundle zip local/central header integrity mismatch")
+            }
+        } else {
+            if (lcrc != 0u32 && lcrc != members[i].crc32)
+                || (lcomp != 0u64 && lcomp != members[i].comp_size)
+                || (luncomp != 0u64 && luncomp != members[i].uncomp_size)
+            {
+                return .Err("bundle zip data-descriptor header mismatch")
+            }
+        }
+        let after_fixed = lfh_off + ZM_LFH_FIXED_LEN
+        if lname_len > cd_offset - after_fixed {
+            return .Err("bundle zip local header name exceeds archive bounds")
+        }
+        let after_name = after_fixed + lname_len
+        if lextra_len > cd_offset - after_name {
+            return .Err("bundle zip local header extra exceeds archive bounds")
+        }
+        let data_off = after_name + lextra_len
+        if members[i].comp_size > cd_offset - data_off {
+            return .Err("bundle zip member payload exceeds central directory boundary")
+        }
+        if lname_len != members[i].raw_name.len() {
+            return .Err("bundle zip local/central filename length mismatch")
+        }
+        let lname = zm_read_exact(fd, after_fixed, lname_len, "read bundle zip local entry name")?
+        let expected_name = std.bytes.of_str(members[i].raw_name)
+        if !zm_bytes_equal(lname.view_of(), expected_name.view_of()) {
+            return .Err("bundle zip local/central filename mismatch")
+        }
+        if lextra_len > 0u64 {
+            let lextra = zm_read_exact(fd, after_name, lextra_len, "read bundle zip local extra")?
+            zm_check_extra_no_zip64(lextra.view_of())?
+        }
+        members[i].data_offset = data_off
+        spans.push(ZmSpan { start: lfh_off, end: data_off + members[i].comp_size })
+    }
+    spans.sort_by { a, b =>
+        if a.start < b.start {
+            .Less
+        } else if a.start > b.start {
+            .Greater
+        } else if a.end < b.end {
+            .Less
+        } else if a.end > b.end {
+            .Greater
+        } else {
+            .Equal
+        }
+    }
+    for i in 1u64..spans.len() {
+        if spans[i - 1u64].end > spans[i].start {
+            return .Err("overlapping bundle zip member data ranges rejected")
+        }
+    }
+    .Ok(())
+}
+
+priv fn lf_read_bundle_zip_index(fd: std.os.Fd, file_len: u64) -> Result<LfBundleIndex, str> needs { std.sys.Fs } {
+    if file_len < ZM_EOCD_FIXED_LEN {
+        return .Err("bundle archive is too small to be a ZIP file")
+    }
+    if file_len > ZM_MAX_ZIP_BYTES {
+        return .Err("bundle ZIP archive exceeds maximum allowed size")
+    }
+    let (eocd_off, tail, rel_eocd) = zm_find_eocd_offset(fd, file_len)?
+    let tv = tail.view_of()
+    let disk_no = zm_read_u16_le(tv, rel_eocd + 4u64)?
+    let cd_disk = zm_read_u16_le(tv, rel_eocd + 6u64)?
+    let entries_disk = zm_read_u16_le(tv, rel_eocd + 8u64)?
+    let entries_total = zm_read_u16_le(tv, rel_eocd + 10u64)?
+    if disk_no != 0u16 || cd_disk != 0u16 || entries_disk != entries_total {
+        return .Err("multi-disk bundle ZIP archives are not supported")
+    }
+    if entries_total == 0xFFFFu16 {
+        return .Err("ZIP64 bundle archives are not supported")
+    }
+    let total_entries = entries_total.to_u64()
+    if total_entries > ZM_MAX_ENTRIES {
+        return .Err("bundle ZIP entry count exceeds maximum allowed limit")
+    }
+    let cd_size_u32 = zm_read_u32_le(tv, rel_eocd + 12u64)?
+    let cd_off_u32 = zm_read_u32_le(tv, rel_eocd + 16u64)?
+    if cd_size_u32 == 0xFFFFFFFFu32 || cd_off_u32 == 0xFFFFFFFFu32 {
+        return .Err("ZIP64 bundle central directory is not supported")
+    }
+    let cd_size = cd_size_u32.to_u64()
+    let cd_offset = cd_off_u32.to_u64()
+    if cd_size > ZM_MAX_CD_BYTES {
+        return .Err("bundle ZIP central directory exceeds maximum allowed size")
+    }
+    if cd_offset > eocd_off || cd_size > eocd_off - cd_offset {
+        return .Err("bundle ZIP central directory is out of bounds")
+    }
+
+    let cd = zm_read_exact(fd, cd_offset, cd_size, "read bundle zip central directory")?
+    let cdv = cd.view_of()
+    let pos: u64 = 0u64
+    let seen_raw: Set<str> = Set.new()
+    let seen_rel: Set<str> = Set.new()
+    let members: Vec<LfBundleMember> = []
+    let total_uncomp: u64 = 0u64
+    let has_region = false
+
+    for _ in 0u64..total_entries {
+        if pos > cd_size || cd_size - pos < ZM_CDH_FIXED_LEN {
+            return .Err("truncated bundle zip central directory entry")
+        }
+        let sig = zm_read_u32_le(cdv, pos)?
+        if sig != ZM_SIG_CDH {
+            return .Err("bad bundle zip central directory header signature")
+        }
+        let ver_made_by = zm_read_u16_le(cdv, pos + 4u64)?
+        let flags = zm_read_u16_le(cdv, pos + 8u64)?
+        let method = zm_read_u16_le(cdv, pos + 10u64)?
+        let crc = zm_read_u32_le(cdv, pos + 16u64)?
+        let comp_u32 = zm_read_u32_le(cdv, pos + 20u64)?
+        let uncomp_u32 = zm_read_u32_le(cdv, pos + 24u64)?
+        let name_len = zm_read_u16_le(cdv, pos + 28u64)?.to_u64()
+        let extra_len = zm_read_u16_le(cdv, pos + 30u64)?.to_u64()
+        let comment_len = zm_read_u16_le(cdv, pos + 32u64)?.to_u64()
+        let disk_start = zm_read_u16_le(cdv, pos + 34u64)?
+        let ext_attrs = zm_read_u32_le(cdv, pos + 38u64)?
+        let lfh_u32 = zm_read_u32_le(cdv, pos + 42u64)?
+
+        if disk_start != 0u16 {
+            return .Err("multi-disk bundle ZIP entry is not supported")
+        }
+        if comp_u32 == 0xFFFFFFFFu32 || uncomp_u32 == 0xFFFFFFFFu32 || lfh_u32 == 0xFFFFFFFFu32 {
+            return .Err("ZIP64 bundle entry fields are not supported")
+        }
+        let meta_end = pos + ZM_CDH_FIXED_LEN
+        if name_len > cd_size - meta_end {
+            return .Err("truncated bundle zip entry name")
+        }
+        let after_name = meta_end + name_len
+        if extra_len > cd_size - after_name {
+            return .Err("truncated bundle zip entry extra field")
+        }
+        let after_extra = after_name + extra_len
+        if comment_len > cd_size - after_extra {
+            return .Err("truncated bundle zip entry comment")
+        }
+        zm_check_extra_no_zip64(cdv[after_name..after_extra])?
+
+        let raw_name = try {
+            std.text.from_utf8_slice(cdv[meta_end..after_name])?
+        } catch {
+            std.Malformed { .. } => return .Err("bundle zip entry name is not valid UTF-8"),
+        }
+        if !seen_raw.insert(xb_api.own_str(raw_name)) {
+            return .Err("duplicate bundle zip entry name rejected")
+        }
+
+        let creator_os = ver_made_by >> 8u16
+        let posix_ftype = (ext_attrs >> 16u32) & ZM_POSIX_FMT_MASK
+        if posix_ftype == ZM_POSIX_IFLNK {
+            return .Err("refusing symlink entry in bundle ZIP archive")
+        }
+        let selected_opt = lf_validate_bundle_zip_entry(raw_name)?
+        pos = after_extra + comment_len
+
+        let .Some(segs) = selected_opt else {
+            continue
+        }
+        if creator_os == ZM_OS_UNIX && posix_ftype != 0u32 && posix_ftype != ZM_POSIX_IFREG {
+            return .Err("refusing non-regular POSIX mode for bundle ZIP entry")
+        }
+        if (flags & (0xFFFFu16 ^ ZM_ALLOWED_FLAGS)) != 0u16 {
+            return .Err("unsupported or encrypted bundle ZIP entry flags")
+        }
+        if method != ZM_METHOD_STORED && method != ZM_METHOD_DEFLATE {
+            return .Err("unsupported bundle ZIP compression method")
+        }
+        let rel_key = lf_join_segs(segs.view_of())
+        if !seen_rel.insert(move rel_key) {
+            return .Err("duplicate bundle destination entry rejected")
+        }
+        if members.len() >= LF_MAX_BUNDLE_ENTRIES {
+            return .Err("too many entries in bundle ZIP archive")
+        }
+        let comp_size = comp_u32.to_u64()
+        let uncomp_size = uncomp_u32.to_u64()
+        if comp_size > ZM_MAX_MEMBER_COMP_BYTES || uncomp_size > ZM_MAX_MEMBER_UNCOMP_BYTES {
+            return .Err("bundle ZIP member exceeds allowed size")
+        }
+        if total_uncomp > ZM_MAX_TOTAL_UNCOMP_BYTES
+            || uncomp_size > ZM_MAX_TOTAL_UNCOMP_BYTES - total_uncomp
+        {
+            return .Err("bundle ZIP total uncompressed size exceeds limit")
+        }
+        if method == ZM_METHOD_STORED && comp_size != uncomp_size {
+            return .Err("bundle ZIP stored entry size mismatch")
+        }
+        if method == ZM_METHOD_DEFLATE && comp_size == 0u64 {
+            return .Err("bundle ZIP deflate entry is empty")
+        }
+        if segs.len() <= 3u64 && segs[segs.len() - 1u64].ends_with(".mca") {
+            has_region = true
+        }
+        total_uncomp += uncomp_size
+        members.push(LfBundleMember {
+            raw_name: xb_api.own_str(raw_name),
+            segs: move segs,
+            method,
+            flags,
+            crc32: crc,
+            comp_size,
+            uncomp_size,
+            lfh_offset: lfh_u32.to_u64(),
+            data_offset: 0u64,
+        })
+    }
+    if pos != cd_size {
+        return .Err("bundle ZIP central directory has trailing unexpected bytes")
+    }
+    if members.is_empty() || !has_region {
+        return .Err("bundle archive holds no region data")
+    }
+    lf_validate_bundle_lfh_and_spans(fd, cd_offset, mut members)?
+    .Ok(LfBundleIndex { members: move members })
+}
+
+priv fn lf_decode_bundle_member(
+    fd: std.os.Fd,
+    member: LfBundleMember,
+    max_out: u64,
+    mut scratch: std.compress.deflate.InflateScratch,
+    mut out: Vec<u8>,
+) -> Result<(), str> needs { std.sys.Fs } {
+    if member.uncomp_size > max_out || member.uncomp_size > ZM_MAX_MEMBER_UNCOMP_BYTES {
+        return .Err("bundle ZIP member exceeds remaining byte budget")
+    }
+    if member.comp_size > ZM_MAX_MEMBER_COMP_BYTES {
+        return .Err("bundle ZIP member exceeds compressed byte budget")
+    }
+    let comp = zm_read_exact(fd, member.data_offset, member.comp_size, "read bundle zip member")?
+    let cv = comp.view_of()
+    out.clear()
+    if member.method == ZM_METHOD_STORED {
+        for i in 0u64..cv.len() {
+            out.push(cv[i])
+        }
+    } else if member.method == ZM_METHOD_DEFLATE {
+        if member.comp_size == 0u64 {
+            return .Err("bundle ZIP deflate member is empty")
+        }
+        let opts = std.compress.deflate.Options {
+            max_out: member.uncomp_size,
+            max_blocks: std.compress.deflate.DEFAULT_MAX_BLOCKS,
+            size_hint: 0u64,
+        }
+        let inf = try {
+            std.compress.deflate.inflate_consumed_with_scratch_into(
+                cv,
+                opts,
+                std.compress.deflate.WINDOW,
+                mut scratch,
+                mut out,
+            )?
+        } catch {
+            err => return .Err("bundle ZIP deflate decode failed: ${std.text.show(err)}"),
+        }
+        if inf.consumed != member.comp_size || inf.written != member.uncomp_size {
+            return .Err("bundle ZIP deflate size mismatch or trailing bytes")
+        }
+    } else {
+        return .Err("unsupported bundle ZIP compression method")
+    }
+    if out.len() != member.uncomp_size {
+        return .Err("bundle ZIP member uncompressed length mismatch")
+    }
+    if std.hash.crc32(out.view_of()) != member.crc32 {
+        return .Err("bundle ZIP member CRC32 mismatch")
+    }
+    .Ok(())
+}
+
+priv fn lf_unpack_bundle_index_to_dir(
+    fd: std.os.Fd,
+    index: LfBundleIndex,
+    staging: str,
+    flavor: std.path.PathFlavor,
+) -> Result<(), str> needs { std.sys.Fs } {
+    let scratch = std.compress.deflate.InflateScratch.new()
+    let member_buf: Vec<u8> = []
+    let total_written: u64 = 0u64
+    for i in 0u64..index.members.len() {
+        let member = index.members[i]
+        let remaining = if total_written <= ZM_MAX_TOTAL_UNCOMP_BYTES {
+            ZM_MAX_TOTAL_UNCOMP_BYTES - total_written
+        } else {
+            0u64
+        }
+        lf_decode_bundle_member(fd, member, remaining, mut scratch, mut member_buf)?
+        let cur = xb_api.own_str(staging)
+        for si in 0u64..(member.segs.len() - 1u64) {
+            cur = std.path.join_in(flavor, cur, member.segs[si])
+            wimp_ensure_dir_nofollow(cur, "bundle destination subdirectory")?
+        }
+        let dst_path = std.path.join_in(flavor, cur, member.segs[member.segs.len() - 1u64])
+        wimp_write_staged_file(dst_path, member_buf.view_of())?
+        total_written += member_buf.len()
+    }
+    .Ok(())
+}
+
+priv fn lf_strip_ext_segs(segs: [str]) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(segs.len())
+    if segs.is_empty() {
+        return out
+    }
+    for i in 0u64..(segs.len() - 1u64) {
+        out.push(xb_api.own_str(segs[i]))
+    }
+    let last = segs[segs.len() - 1u64]
+    let dot_opt: Option<u64> = .None
+    for j in 0u64..last.len() {
+        if last.byte(j) == 46u8 {
+            dot_opt = .Some(j)
+        }
+    }
+    if dot_opt is .Some(di) && di > 0u64 {
+        out.push(xb_api.own_str(last[0u64..di]))
+    } else {
+        out.push(xb_api.own_str(last))
+    }
+    out
+}
+
+priv fn lf_resolve_reset_source(
+    srv: ServerState,
+    owner: str,
+    world_root: str,
+    resource: str,
+) -> Result<LfResetSource, str> needs { std.sys.Fs } {
+    let rel_segs = wimp_validate_rel_segments(resource, false)?
+    let flavor = std.path.host_flavor()
+
+    // Candidate 1 (matching Rust `resolve_reset_bundle_source`): <world_root>/<owner>/<stem_path>.
+    let tree_segs = lf_strip_ext_segs(rel_segs.view_of())
+    let world_chain: Vec<str> = Vec.with_capacity(1u64 + tree_segs.len())
+    world_chain.push(xb_api.own_str(owner))
+    for i in 0u64..tree_segs.len() {
+        world_chain.push(xb_api.own_str(tree_segs[i]))
+    }
+    let world_tree = wimp_check_chain_nofollow(world_root, world_chain.view_of(), "world bundle directory")?
+    if wimp_lstat_opt(world_tree, "stat world bundle directory")? is .Some(wt_st) {
+        if wt_st.kind is .Symlink {
+            return .Err("refusing symlink world bundle directory")
+        }
+        if wt_st.kind is .Dir {
+            let res_root = try {
+                std.sys.Fs.resolve(world_root)?
+            } catch {
+                err => return .Err(wimp_format_io_error("resolve world root", err)),
+            }
+            let res_tree = try {
+                std.sys.Fs.resolve(world_tree)?
+            } catch {
+                err => return .Err(wimp_format_io_error("resolve world bundle directory", err)),
+            }
+            if res_tree == res_root || !std.path.is_under_in(flavor, res_tree, res_root) {
+                return .Err("world bundle directory escapes world root")
+            }
+            let _ = lf_scan_tree_no_symlinks(world_tree, "", "world bundle directory")?
+            if lf_has_region_data(world_tree)? {
+                return .Ok(.Dir { path: move world_tree })
+            }
+        }
+    }
+
+    // Candidate 2: <plugins>/<owner>/<resource> (archive file or unpacked directory).
+    let (_, owner_dir) = wimp_plugin_owner_dir(srv, owner)?
+    let leaf_path = wimp_check_chain_nofollow(owner_dir, rel_segs.view_of(), "bundle resource")?
+    let .Some(lst) = wimp_lstat_opt(leaf_path, "stat bundle resource")? else {
+        return .Err("bundle '$resource' is missing or holds no region data")
+    }
+    if lst.kind is .Symlink {
+        return .Err("refusing symlink bundle '$resource'")
+    }
+    let res_owner = try {
+        std.sys.Fs.resolve(owner_dir)?
+    } catch {
+        err => return .Err(wimp_format_io_error("resolve plugin data root", err)),
+    }
+    let res_leaf = try {
+        std.sys.Fs.resolve(leaf_path)?
+    } catch {
+        err => return .Err(wimp_format_io_error("resolve bundle resource", err)),
+    }
+    if res_leaf == res_owner || !std.path.is_under_in(flavor, res_leaf, res_owner) {
+        return .Err("bundle resource escapes plugin data directory")
+    }
+    if lst.kind is .Dir {
+        let _ = lf_scan_tree_no_symlinks(leaf_path, "", "bundle directory")?
+        if !lf_has_region_data(leaf_path)? {
+            return .Err("bundle '$resource' is missing or holds no region data")
+        }
+        return .Ok(.Dir { path: move leaf_path })
+    }
+    if lst.kind is .File {
+        return .Ok(.Zip { owner_dir: move owner_dir, rel_segs: move rel_segs })
+    }
+    .Err("refusing non-regular bundle '$resource'")
+}
+
+// ---------------------------------------------------------------------------
+// Public level-folder operations and unified dispatcher
+// ---------------------------------------------------------------------------
+
+/// Copies a custom dimension folder (`region/`, `poi/`, `entities/`, `data/`, ...)
+/// into `<plugins>/<owner>/level-snapshots/<name>/`. Loaded custom levels are flushed
+/// first. Returns the exact supplied `name` on success.
+pub fn level_files_snapshot(
+    mut srv: ServerState,
+    owner: str,
+    world: str,
+    name: str,
+) -> Result<str, str> needs { std.sys.Fs } {
+    if !xb_plugins.is_safe_plugin_name(owner) {
+        return .Err("unsafe plugin owner identifier")
+    }
+    let vw = lf_validate_custom_world(srv, world)?
+    let _ = lf_validate_snapshot_name(name)?
+    lf_check_no_pregen_task(srv, vw.world_key)?
+
+    let _ = lf_scan_tree_no_symlinks(vw.dim_dirs.dir, "", "level folder")?
+    if lf_find_loaded_custom_code(srv, vw.norm, vw.world_key) is .Some(code) {
+        ms_flush_custom_level(mut srv, code, vw.world_root)?
+    }
+    let .Some(dim_st) = wimp_lstat_opt(vw.dim_dirs.dir, "stat level folder")? else {
+        return .Err("level folder not found for '${vw.world_key}'")
+    }
+    if dim_st.kind is .Symlink || !(dim_st.kind is .Dir) {
+        return .Err("refusing symlink or non-directory level folder")
+    }
+    let _ = lf_scan_tree_no_symlinks(vw.dim_dirs.dir, "", "level folder")?
+    if !lf_has_region_data(vw.dim_dirs.dir)? {
+        return .Err("level has no region data to snapshot: '${vw.world_key}'")
+    }
+
+    let (owner_dir, snaps_root) = lf_ensure_snapshots_root(srv, owner)?
+    let flavor = std.path.host_flavor()
+    let target = std.path.join_in(flavor, snaps_root, name)
+    if wimp_lstat_opt(target, "stat snapshot target")?.is_some() {
+        return .Err("snapshot already exists: '$name'")
+    }
+    let exclude_res = try {
+        std.sys.Fs.resolve(owner_dir)?
+    } catch {
+        err => return .Err(wimp_format_io_error("resolve plugin data directory", err)),
+    }
+    let stage_dir = wimp_create_unique_dir(snaps_root, LF_STAGE_PREFIX, WIMP_STAGE_DIR_MODE, flavor)?
+    if lf_copy_tree_staged(vw.dim_dirs.dir, stage_dir, exclude_res, "level snapshot") is .Err(msg) {
+        return .Err(wimp_cleanup_stage_err("could not snapshot level folder: $msg", stage_dir))
+    }
+    if wimp_lstat_opt(target, "re-stat snapshot target")? is .Some(_) {
+        return .Err(wimp_cleanup_stage_err("snapshot already exists: '$name'", stage_dir))
+    }
+    if wimp_rename(stage_dir, target, "commit level snapshot") is .Err(msg) {
+        return .Err(wimp_cleanup_stage_err(msg, stage_dir))
+    }
+    .Ok(xb_api.own_str(name))
+}
+
+/// Lists snapshots under `<plugins>/<owner>/level-snapshots`, sorted newest first
+/// (descending `modified_ms`, tie-break descending `name`). Never creates directories.
+pub fn level_files_list(
+    srv: ServerState,
+    owner: str,
+) -> Result<Vec<LevelFileSnapshot>, str> needs { std.sys.Fs } {
+    let .Some((res_snaps, snaps_root)) = lf_open_snapshots_root_opt(srv, owner)? else {
+        return .Ok([])
+    }
+    let listing = try {
+        std.sys.Fs.list_lossless(snaps_root)?
+    } catch {
+        err => return .Err(wimp_format_io_error("list level snapshots", err)),
+    }
+    let flavor = std.path.host_flavor()
+    let out: Vec<LevelFileSnapshot> = []
+    for i in 0u64..listing.entries.len() {
+        let entry = listing.entries[i]
+        if entry.name.starts_with(LF_STAGE_PREFIX) {
+            continue
+        }
+        if entry.kind is .Symlink || !(entry.kind is .Dir) {
+            continue
+        }
+        if lf_validate_snapshot_name(entry.name).is_err() {
+            continue
+        }
+        let child = std.path.join_in(flavor, snaps_root, entry.name)
+        let .Some(st) = wimp_lstat_opt(child, "stat level snapshot")? else {
+            continue
+        }
+        if st.kind is .Symlink || !(st.kind is .Dir) {
+            continue
+        }
+        let res_child_opt: Option<str> = try {
+            .Some(std.sys.Fs.resolve(child)?)
+        } catch {
+            std.sys.IoError { .. } => .None,
+        }
+        let .Some(res_child) = res_child_opt else {
+            continue
+        }
+        if res_child == res_snaps || !std.path.is_under_in(flavor, res_child, res_snaps) {
+            continue
+        }
+        out.push(LevelFileSnapshot {
+            name: xb_api.own_str(entry.name),
+            modified_ms: lf_stat_modified_ms(st),
+        })
+    }
+    out.sort_by { a, b =>
+        if a.modified_ms > b.modified_ms {
+            .Less
+        } else if a.modified_ms < b.modified_ms {
+            .Greater
+        } else {
+            lf_cmp_str_desc(a.name, b.name)
+        }
+    }
+    .Ok(move out)
+}
+
+/// Safely removes the exact snapshot folder owned by `owner` at `level-snapshots/<name>`.
+/// Returns the exact supplied `name` on success.
+pub fn level_files_remove(
+    srv: ServerState,
+    owner: str,
+    name: str,
+) -> Result<str, str> needs { std.sys.Fs } {
+    if !xb_plugins.is_safe_plugin_name(owner) {
+        return .Err("unsafe plugin owner identifier")
+    }
+    let _ = lf_validate_snapshot_name(name)?
+    let .Some((res_snaps, snaps_root)) = lf_open_snapshots_root_opt(srv, owner)? else {
+        return .Err("no snapshot named '$name'")
+    }
+    let flavor = std.path.host_flavor()
+    let target = std.path.join_in(flavor, snaps_root, name)
+    let .Some(st) = wimp_lstat_opt(target, "stat level snapshot")? else {
+        return .Err("no snapshot named '$name'")
+    }
+    if st.kind is .Symlink || !(st.kind is .Dir) {
+        return .Err("refusing symlink or non-directory snapshot '$name'")
+    }
+    let res_target = try {
+        std.sys.Fs.resolve(target)?
+    } catch {
+        err => return .Err(wimp_format_io_error("resolve level snapshot", err)),
+    }
+    if res_target == res_snaps || !std.path.is_under_in(flavor, res_target, res_snaps) {
+        return .Err("snapshot path escapes plugin snapshots directory")
+    }
+    let _ = lf_scan_tree_no_symlinks(target, "", "level snapshot")?
+    wimp_remove_tree_quiet(target)?
+    if wimp_lstat_opt(target, "verify removed snapshot")?.is_some() {
+        return .Err("could not remove snapshot '$name'")
+    }
+    .Ok(xb_api.own_str(name))
+}
+
+/// Atomically replaces an idle custom dimension folder from `<plugins>/<owner>/level-snapshots/<name>/`
+/// without destructive predelete, refusing loaded levels, active players, stale tasks, and symlinks,
+/// and invalidates read-through caches on commit. Returns the exact supplied `name`.
+pub fn level_files_restore(
+    mut srv: ServerState,
+    owner: str,
+    world: str,
+    name: str,
+) -> Result<str, str> needs { std.sys.Fs } {
+    if !xb_plugins.is_safe_plugin_name(owner) {
+        return .Err("unsafe plugin owner identifier")
+    }
+    let vw = lf_validate_custom_world(srv, world)?
+    let _ = lf_validate_snapshot_name(name)?
+    let code_opt = lf_find_loaded_custom_code(srv, vw.norm, vw.world_key)
+    lf_check_no_active_players(srv, vw.norm, vw.world_key, code_opt)?
+    if code_opt.is_some() {
+        return .Err("the level '${vw.world_key}' is loaded; unload it first")
+    }
+    lf_check_no_stale_tasks(mut srv, vw.norm, vw.world_key)?
+
+    let .Some((res_snaps, snaps_root)) = lf_open_snapshots_root_opt(srv, owner)? else {
+        return .Err("no snapshot named '$name'")
+    }
+    let flavor = std.path.host_flavor()
+    let source = std.path.join_in(flavor, snaps_root, name)
+    let .Some(src_st) = wimp_lstat_opt(source, "stat level snapshot")? else {
+        return .Err("no snapshot named '$name'")
+    }
+    if src_st.kind is .Symlink || !(src_st.kind is .Dir) {
+        return .Err("refusing symlink or non-directory snapshot '$name'")
+    }
+    let res_src = try {
+        std.sys.Fs.resolve(source)?
+    } catch {
+        err => return .Err(wimp_format_io_error("resolve level snapshot", err)),
+    }
+    if res_src == res_snaps || !std.path.is_under_in(flavor, res_src, res_snaps) {
+        return .Err("snapshot path escapes plugin snapshots directory")
+    }
+    let _ = lf_scan_tree_no_symlinks(source, "", "level snapshot")?
+    if !lf_has_region_data(source)? {
+        return .Err("snapshot '$name' holds no region data")
+    }
+    let _ = lf_scan_tree_no_symlinks(vw.dim_dirs.dir, "", "target level folder")?
+
+    let parent = lf_ensure_dim_parent_nofollow(vw.world_root, vw.world_segs.view_of(), flavor)?
+    let stem = vw.world_segs[vw.world_segs.len() - 1u64]
+    let dest = vw.dim_dirs.dir
+    let dest_exists = wimp_lstat_opt(dest, "stat target dimension")?.is_some()
+    lf_sweep_stale_siblings(parent, stem, dest_exists, flavor)
+    let (staging, backup) = lf_alloc_sibling_pair(parent, stem, flavor)?
+    if lf_copy_tree_staged(source, staging, "", "level restore") is .Err(msg) {
+        return .Err(wimp_cleanup_stage_err("could not stage restore for '${vw.world_key}': $msg", staging))
+    }
+    match lf_has_region_data(staging) {
+        .Ok(true) => {},
+        .Ok(false) => {
+            return .Err(wimp_cleanup_stage_err("snapshot '$name' holds no region data", staging))
+        },
+        .Err(msg) => {
+            return .Err(wimp_cleanup_stage_err(msg, staging))
+        },
+    }
+    lf_commit_staged_dir_swap(mut srv, parent, stem, dest, staging, backup, flavor)?
+    ms_invalidate_custom_world_caches(mut srv, vw.world_key)
+    .Ok(xb_api.own_str(name))
+}
+
+/// Atomically replaces an idle custom dimension folder from an archive or unpacked bundle
+/// (`<world_root>/<owner>/<stem_path>` or `<plugins>/<owner>/<resource>`) without destructive
+/// predelete, refusing loaded levels, active players, stale tasks, and symlinks, and invalidates
+/// read-through caches on commit. Returns the exact supplied owner-relative `resource`.
+pub fn level_files_reset(
+    mut srv: ServerState,
+    owner: str,
+    world: str,
+    resource: str,
+) -> Result<str, str> needs { std.sys.Fs } {
+    if !xb_plugins.is_safe_plugin_name(owner) {
+        return .Err("unsafe plugin owner identifier")
+    }
+    let vw = lf_validate_custom_world(srv, world)?
+    let code_opt = lf_find_loaded_custom_code(srv, vw.norm, vw.world_key)
+    lf_check_no_active_players(srv, vw.norm, vw.world_key, code_opt)?
+    if code_opt.is_some() {
+        return .Err("the level '${vw.world_key}' is loaded; unload it first")
+    }
+    lf_check_no_stale_tasks(mut srv, vw.norm, vw.world_key)?
+
+    let source = lf_resolve_reset_source(srv, owner, vw.world_root, resource)?
+    let _ = lf_scan_tree_no_symlinks(vw.dim_dirs.dir, "", "target level folder")?
+    let flavor = std.path.host_flavor()
+    let stem = vw.world_segs[vw.world_segs.len() - 1u64]
+    let dest = vw.dim_dirs.dir
+
+    match move source {
+        .Dir { path } => {
+            let parent = lf_ensure_dim_parent_nofollow(vw.world_root, vw.world_segs.view_of(), flavor)?
+            let dest_exists = wimp_lstat_opt(dest, "stat target dimension")?.is_some()
+            lf_sweep_stale_siblings(parent, stem, dest_exists, flavor)
+            let (staging, backup) = lf_alloc_sibling_pair(parent, stem, flavor)?
+            if lf_copy_tree_staged(path, staging, "", "level bundle reset") is .Err(msg) {
+                return .Err(wimp_cleanup_stage_err("could not stage reset for '${vw.world_key}': $msg", staging))
+            }
+            match lf_has_region_data(staging) {
+                .Ok(true) => {},
+                .Ok(false) => {
+                    return .Err(wimp_cleanup_stage_err("bundle '$resource' holds no region data", staging))
+                },
+                .Err(msg) => {
+                    return .Err(wimp_cleanup_stage_err(msg, staging))
+                },
+            }
+            lf_commit_staged_dir_swap(mut srv, parent, stem, dest, staging, backup, flavor)?
+        },
+        .Zip { owner_dir, rel_segs } => {
+            let (fd, st) = wimp_open_confined_regular_nofollow(
+                owner_dir,
+                rel_segs.view_of(),
+                ZM_MAX_ZIP_BYTES,
+                "bundle archive",
+            )?
+            let idx_res = lf_read_bundle_zip_index(fd, st.len)
+            let index = match move idx_res {
+                .Ok(idx) => move idx,
+                .Err(msg) => {
+                    std.sys.Fs.close_quiet(move fd)
+                    return .Err(msg)
+                },
+            }
+            let parent_res = lf_ensure_dim_parent_nofollow(vw.world_root, vw.world_segs.view_of(), flavor)
+            let parent = match move parent_res {
+                .Ok(p) => move p,
+                .Err(msg) => {
+                    std.sys.Fs.close_quiet(move fd)
+                    return .Err(msg)
+                },
+            }
+            let dest_exists = match wimp_lstat_opt(dest, "stat target dimension") {
+                .Ok(opt) => opt.is_some(),
+                .Err(msg) => {
+                    std.sys.Fs.close_quiet(move fd)
+                    return .Err(msg)
+                },
+            }
+            lf_sweep_stale_siblings(parent, stem, dest_exists, flavor)
+            let pair_res = lf_alloc_sibling_pair(parent, stem, flavor)
+            let (staging, backup) = match move pair_res {
+                .Ok(pair) => move pair,
+                .Err(msg) => {
+                    std.sys.Fs.close_quiet(move fd)
+                    return .Err(msg)
+                },
+            }
+            let unpack_res = lf_unpack_bundle_index_to_dir(fd, index, staging, flavor)
+            let close_res: Result<(), str> = try {
+                std.sys.Fs.close(move fd)?
+                .Ok(())
+            } catch {
+                err => .Err(wimp_format_io_error("close bundle archive", err)),
+            }
+            if unpack_res is .Err(msg) {
+                let err = xb_api.own_str(msg)
+                if close_res is .Err(cmsg) {
+                    wimp_push_err(mut err, cmsg)
+                }
+                return .Err(wimp_cleanup_stage_err("could not stage reset for '${vw.world_key}': $err", staging))
+            }
+            if close_res is .Err(cmsg) {
+                let _ = cmsg
+            }
+            match lf_has_region_data(staging) {
+                .Ok(true) => {},
+                .Ok(false) => {
+                    return .Err(wimp_cleanup_stage_err("bundle '$resource' holds no region data", staging))
+                },
+                .Err(msg) => {
+                    return .Err(wimp_cleanup_stage_err(msg, staging))
+                },
+            }
+            lf_commit_staged_dir_swap(mut srv, parent, stem, dest, staging, backup, flavor)?
+        },
+    }
+    ms_invalidate_custom_world_caches(mut srv, vw.world_key)
+    .Ok(xb_api.own_str(resource))
+}
+
+/// Dispatches one off-tick, custom-only plugin level-folder operation (`save`, `list`,
+/// `restore`, `remove`, `reset`). Returns the raw ok payload or error message without
+/// `ok:`/`error:` prefix; `world_edit_flush` owns `host.level.<request>.result` publication.
+/// Success payloads are the exact supplied `label` for `save`/`restore`/`remove`/`reset`,
+/// and newline-separated newest-first `name|modified_ms` rows for `list`.
+pub fn dispatch_level_files_action(
+    mut srv: ServerState,
+    owner: str,
+    request: u64,
+    op: str,
+    world: str,
+    label: str,
+) -> Result<str, str> needs { std.sys.Fs } {
+    let _ = request
+    if owner.is_empty() || !xb_plugins.is_safe_plugin_name(owner) {
+        return .Err("unsafe plugin owner identifier")
+    }
+    match op {
+        "save" => {
+            match level_files_snapshot(mut srv, owner, world, label) {
+                .Ok(out) => .Ok(move out),
+                .Err(reason) => .Err(we_sanitize_reason(reason)),
+            }
+        },
+        "list" => {
+            match level_files_list(srv, owner) {
+                .Ok(snaps) => .Ok(lf_format_snapshot_list(snaps.view_of())),
+                .Err(reason) => .Err(we_sanitize_reason(reason)),
+            }
+        },
+        "restore" => {
+            match level_files_restore(mut srv, owner, world, label) {
+                .Ok(out) => .Ok(move out),
+                .Err(reason) => .Err(we_sanitize_reason(reason)),
+            }
+        },
+        "reset" => {
+            match level_files_reset(mut srv, owner, world, label) {
+                .Ok(out) => .Ok(move out),
+                .Err(reason) => .Err(we_sanitize_reason(reason)),
+            }
+        },
+        "remove" => {
+            match level_files_remove(srv, owner, label) {
+                .Ok(out) => .Ok(move out),
+                .Err(reason) => .Err(we_sanitize_reason(reason)),
+            }
+        },
+        _ => .Err("unsupported level_files op"),
+    }
+}

@@ -1,0 +1,133 @@
+/// Dimension-scoped projectile world resolution and per-world hitbox snapshots.
+namespace xb_server
+
+/// Authoritative dimension slot of an entity across the server's per-kind stores:
+/// players in `stage10.player_dims`, virtual actors in `virtual_players`, and
+/// mobs/extras in `stage8.entity_dims` (absent = Overworld, slot 0).
+priv fn pd_entity_world_u8(srv: ServerState, eid: i32) -> u8 {
+    if srv.entity_to_conn.lookup(eid) is .Some(conn) {
+        return s8_dim_to_u8(stage10_player_dim(srv.stage10, conn))
+    }
+    if srv.virtual_players.entries.get_view(eid) is .Some(vp) {
+        return vp.dim
+    }
+    if srv.virtual_players.vp_dims.lookup(eid) is .Some(d) {
+        return d
+    }
+    srv.stage8.entity_dims.lookup(eid) ?? 0u8
+}
+
+/// Authoritative projectile world: a live carrier's launch-time dimension
+/// (recorded in `tracking.item_dims` at fire, falling back to the carrier's
+/// entity dimension) before the owner's current world, so changing dimension
+/// after firing does not move an in-flight projectile.
+priv fn pd_projectile_world_u8(srv: ServerState, owner_eid: i32, carrier_eid: i32) -> u8 {
+    if carrier_eid >= 0 {
+        if srv.stage8.tracking.item_dims.lookup(carrier_eid) is .Some(d) {
+            return d
+        }
+        if srv.stage8.entity_dims.lookup(carrier_eid) is .Some(d) {
+            return d
+        }
+    }
+    pd_entity_world_u8(srv, owner_eid)
+}
+
+priv struct PdHitboxWorld {
+    dim: u8,
+    boxes: Vec<xb_combat.TargetHitbox>,
+}
+
+priv struct PdHitboxSnapshot {
+    index: Map<u8, u64>,
+    worlds: Vec<PdHitboxWorld>,
+}
+
+priv fn pd_push_hitbox(
+    mut index: Map<u8, u64>,
+    mut worlds: Vec<PdHitboxWorld>,
+    dim: u8,
+    move hb: xb_combat.TargetHitbox,
+) {
+    if index.lookup(dim) is .Some(i) {
+        worlds[i].boxes.push(move hb)
+        return
+    }
+    index.insert(dim, worlds.len())
+    let boxes: Vec<xb_combat.TargetHitbox> = Vec.with_capacity(8)
+    boxes.push(move hb)
+    worlds.push(PdHitboxWorld { dim, boxes: move boxes })
+}
+
+/// Snapshots every live player and mob hitbox once per tick, grouped by its
+/// authoritative world so a projectile scan only visits its own dimension.
+priv fn pd_snapshot_world_hitboxes(srv: ServerState) -> PdHitboxSnapshot {
+    let index: Map<u8, u64> = Map.new()
+    let worlds: Vec<PdHitboxWorld> = Vec.new()
+    let ids = snapshot_play_conns(srv)
+    for i in 0..ids.len() {
+        if srv.sessions.get_view(ids[i]) is .Some(p) {
+            if !p.vitals.dead && p.vitals.gamemode != .Spectator {
+                let dim = s8_dim_to_u8(stage10_player_dim(srv.stage10, ids[i]))
+                pd_push_hitbox(mut index, mut worlds, dim, xb_combat.TargetHitbox.new(
+                    p.entity_id, ir_player_box(srv, p),
+                ))
+            }
+        }
+    }
+    let vp_keys = srv.virtual_players.entries.keys_view()
+    for i in 0..vp_keys.len() {
+        if srv.virtual_players.entries.get_view(vp_keys[i]) is .Some(vp) {
+            if !vp.dead && vp.health > 0.0f32 {
+                pd_push_hitbox(mut index, mut worlds, vp.dim, xb_combat.TargetHitbox.new(
+                    vp.entity_id, vp_bounding_box(vp),
+                ))
+            }
+        }
+    }
+    let v = srv.stage8.mobs.hot.view_of()
+    let n = srv.stage8.mobs.hot.len()
+    for idx in 0..n {
+        if !v.alive[idx] {
+            continue
+        }
+        let eid = v.entity_id[idx].cast_signed()
+        let .Some(mk) = xb_mobs.MobKind.from_id(v.kind_id[idx]) else { continue }
+        let spec = xb_mobs.mob_spec(mk)
+        let hw = spec.width * 0.5
+        let dim = srv.stage8.entity_dims.lookup(eid) ?? 0u8
+        pd_push_hitbox(mut index, mut worlds, dim, xb_combat.TargetHitbox.new(
+            eid,
+            xb_math.Aabb.new(
+                v.x[idx] - hw,
+                v.y[idx],
+                v.z[idx] - hw,
+                v.x[idx] + hw,
+                v.y[idx] + spec.height,
+                v.z[idx] + hw,
+            ),
+        ))
+    }
+    PdHitboxSnapshot { index: move index, worlds: move worlds }
+}
+
+/// Steps `proj` against only the hitbox bucket for `dim` (nearest-hit filtering
+/// before collision, never across dimensions), preserving the caller's block world.
+priv fn pd_step_projectile_in_world(
+    mut srv: ServerState,
+    mut proj: xb_combat.Projectile,
+    snapshot: PdHitboxSnapshot,
+    dim: u8,
+) -> xb_combat.ProjectileHit {
+    let shapes_opt: Option<view xb_data.CollisionShapes> = match srv.block_registry {
+        .Some(reg) => .Some(reg.shapes),
+        .None => .None,
+    }
+    if snapshot.index.lookup(dim) is .Some(i) {
+        if i < snapshot.worlds.len() {
+            return xb_combat.step_projectile(mut proj, srv.world, snapshot.worlds[i].boxes.view_of(), shapes_opt, mut srv.stage8.rng)
+        }
+    }
+    let empty: Vec<xb_combat.TargetHitbox> = []
+    xb_combat.step_projectile(mut proj, srv.world, empty.view_of(), shapes_opt, mut srv.stage8.rng)
+}

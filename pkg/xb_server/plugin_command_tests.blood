@@ -1,0 +1,845 @@
+/// Unit tests for the generic hot-reload plugin command schema contract,
+/// effect-free extraction, flat-arena cache, wire node merge/replace,
+/// argument/flag/optional parsing, permissions, hidden paths, and completion filtering.
+namespace xb_server
+
+priv struct MockSchemaState {
+    schemas: Map<str, str>,
+}
+
+priv layer HotLoader.CmdSchemaMock(st: std.sync.Shared<std.sync.Mutex<MockSchemaState>>): xb_plugins.HotLoader {
+    fn open(path: str) -> u64 {
+        if path == "plugin_a.so" {
+            101u64
+        } else if path == "plugin_b.so" {
+            102u64
+        } else if path == "plugin_700.so" {
+            103u64
+        } else if path == "cmdhide.so" {
+            104u64
+        } else if path == "feather.so" {
+            105u64
+        } else if path == "perms.so" {
+            106u64
+        } else if path == "invwatch.so" {
+            107u64
+        } else {
+            0u64
+        }
+    }
+    fn abi_version(_lib: u64) -> u32 { xb_api.HOT_ABI_VERSION }
+    fn resolve_on_event(lib: u64) -> u64 { lib }
+    fn invoke_on_event(fn_ptr: u64, ctx_handle: u64) -> i32 {
+        let key = if fn_ptr == 101u64 {
+            "plugin_a"
+        } else if fn_ptr == 102u64 {
+            "plugin_b"
+        } else if fn_ptr == 103u64 {
+            "plugin_700"
+        } else if fn_ptr == 104u64 {
+            "cmdhide"
+        } else if fn_ptr == 105u64 {
+            "feather"
+        } else if fn_ptr == 106u64 {
+            "perms"
+        } else {
+            "invwatch"
+        }
+        let schema_opt = std.sync.Shared.with_mutex(st) { mut s =>
+            s.schemas.lookup(key)
+        }
+        if schema_opt is .Some(schema_json) {
+            std.hot.with_box_mut<xb_api.HotPluginContext, ()>(ctx_handle) { mut ctx =>
+                if ctx.event_kind == xb_api.HOT_EVENT_LOAD || ctx.event_kind == xb_api.HOT_EVENT_RELOAD {
+                    ctx.register_command_schema(schema_json)
+                }
+            }
+        }
+        xb_api.HOT_RET_ALLOW
+    }
+    fn invoke_unguarded(_fn_ptr: u64, _ctx_handle: u64) -> i32 { xb_api.HOT_RET_ALLOW }
+    fn close(_lib: u64) -> i32 { 0i32 }
+    fn last_error() -> str { "" }
+}
+
+priv fn test_wire_child_idx(tree: xb_proto.CommandsCb, parent: i32, name: str, kind: xb_proto.CmdNodeKind) -> Option<i32> {
+    let kids = tree.entries[parent.to_u64()].children.view_of()
+    for i in 0..kids.len() {
+        let ci = kids[i]
+        let n = tree.entries[ci.to_u64()]
+        if n.kind == kind && n.name == name {
+            return .Some(ci)
+        }
+    }
+    .None
+}
+
+priv fn test_make_builtin_tree() -> xb_proto.CommandsCb {
+    let root = xb_proto.CmdWireNode.new_root()
+    root.children = [1i32, 3i32]
+    let team_leave = xb_proto.CmdWireNode {
+        kind: xb_proto.CmdNodeKind.Literal,
+        name: "leave",
+        executable: true,
+        restricted: false,
+        redirect: -1,
+        parser_id: 0,
+        props: [],
+        suggestion: -1,
+        suggestion_literals: [],
+        children: [],
+    }
+    let team = xb_proto.CmdWireNode {
+        kind: xb_proto.CmdNodeKind.Literal,
+        name: "team",
+        executable: false,
+        restricted: false,
+        redirect: -1,
+        parser_id: 0,
+        props: [],
+        suggestion: -1,
+        suggestion_literals: [],
+        children: [2i32],
+    }
+    let help = xb_proto.CmdWireNode {
+        kind: xb_proto.CmdNodeKind.Literal,
+        name: "help",
+        executable: true,
+        restricted: false,
+        redirect: -1,
+        parser_id: 0,
+        props: [],
+        suggestion: -1,
+        suggestion_literals: [],
+        children: [],
+    }
+    xb_proto.CommandsCb {
+        entries: [move root, move team, move team_leave, move help],
+        root_index: 0i32,
+    }
+}
+
+priv fn test_build_700_path_manifest() -> str {
+    let b = std.text.Builder.with_capacity(65536u64)
+    b.push_str("{\"commands\":{\"bulk\":{\"sub\":[")
+    let count: u64 = 0u64
+    for bi in 0u64..10u64 {
+        for li in 0u64..70u64 {
+            if count > 0u64 {
+                b.push_str(",")
+            }
+            b.push_str("{\"path\":\"branch_$bi leaf_$li\",\"args\":[{\"name\":\"val\",\"type\":\"integer_range\",\"min\":1,\"max\":100}]}")
+            count += 1u64
+        }
+    }
+    b.push_str("]}},\"command-permissions\":{\"bulk branch_0 leaf_0\":\"perm.secret\"},\"permissions\":{\"perm.secret\":\"op\"}}")
+    b.finish()
+}
+
+test "plugin_command schema contract registers owned copy and clears on empty" {
+    let ctx = xb_api.HotPluginContext.new("test_cmd")
+    let raw = "{\"commands\":[\"alpha\"]}"
+    ctx.register_command_schema(raw)
+    assert ctx.command_schema() is .Some(got) && got == raw
+    ctx.register_command_schema("   ")
+    assert ctx.command_schema().is_none()
+}
+
+test "plugin_command merge, replace, args, flags, optional, restricted, permissions, and hidden" {
+    let manifest_a = """
+    {
+        "command-permission-op": 2,
+        "permissions": {
+            "app.join": "true",
+            "app.admin": { "default": "op", "children": ["app.staff", "app.mod"] },
+            "app.staff": { "default": "op", "children": ["app.mod"] },
+            "app.mod": "op",
+            "app.never": "false",
+            "app.bad": { "default": "invalid", "children": ["app.never"] },
+            "app.cyc_a": { "children": ["app.cyc_b", "app.cyc_a"] },
+            "app.cyc_b": { "children": ["app.cyc_a"] }
+        },
+        "command-permissions": {
+            "tool": "app.join",
+            "tool mod": "app.mod",
+            "tool admin": "app.admin",
+            "tool blocked": "app.never",
+            "tool restricted_op": "app.mod",
+            "mecánicas": "app.staff",
+            "team leave": "app.never"
+        },
+        "commands": {
+            "help": { "op": 0 },
+            "team": {
+                "replaces-builtin": true,
+                "literals": ["leave", "create"]
+            },
+            "tool": {
+                "sub": [
+                    { "path": "mod" },
+                    { "path": "admin", "restricted": true },
+                    { "path": "blocked" },
+                    { "path": "restricted_op" },
+                    { "path": "hidden_sub" },
+                    { "path": "set", "args": [{ "name": "tail", "type": "greedy" }] },
+                    { "path": "set mode on" },
+                    { "path": "set mode off" },
+                    {
+                        "path": "typed",
+                        "exec": false,
+                        "args": [
+                            { "name": "target", "type": "entity", "flags": { "single": true, "players_only": true }, "optional": true },
+                            { "name": "amount", "type": "integer_range", "min": 1, "max": 64, "exec": true },
+                            { "name": "ratio", "type": "float_range", "min": 0.5, "max": 2.0 },
+                            { "name": "kind", "type": "resource", "registry": "minecraft:mob_effect" },
+                            { "name": "delay", "type": "time", "min": 5 }
+                        ]
+                    },
+                    { "path": "bad_type", "args": [{ "name": "x", "type": "no_such_type" }] },
+                    { "path": "bad_path/slash" },
+                    { "path": "husk", "exec": false }
+                ]
+            },
+            "mecánicas": { "sub": [{ "path": "ver" }] },
+            "adjust": {
+                "args": [
+                    { "name": "who", "type": "player" },
+                    { "name": "op", "type": "word" },
+                    { "name": "n", "type": "integer" }
+                ]
+            }
+        }
+    }
+    """
+    let manifest_b = """
+    {
+        "commands": {
+            "tool": { "sub": [{ "path": "hijack" }] },
+            "other": { "op": 2, "sub": [{ "path": "run" }] }
+        }
+    }
+    """
+
+    let st_map: Map<str, str> = Map.new()
+    st_map.insert("plugin_a", manifest_a)
+    st_map.insert("plugin_b", manifest_b)
+    let mock_st = std.sync.Shared.new_mutex(MockSchemaState { schemas: move st_map })
+    let mock_lay = mock_st.share()
+    let mgr = xb_plugins.HotPluginManager.new()
+
+    provide { HotLoader.CmdSchemaMock(mock_lay) } {
+        let _ = mgr.load_plugin("plugin_a", "plugin_a.so", 1u64, 0u64)
+        let _ = mgr.load_plugin("plugin_b", "plugin_b.so", 1u64, 0u64)
+    }
+    std.sync.Shared.release_mutex(move mock_lay)
+    std.sync.Shared.release_mutex(move mock_st)
+
+    // Effect-free extraction via std.hot.with_box and manager entries.
+    let extracted = mgr.loaded_command_schemas()
+    assert extracted.len() == 2u64
+    let reg = build_hot_command_registry(mgr)
+    assert !reg.is_empty()
+
+    // First plugin keeps ownership of `tool` (`hijack` from plugin_b dropped).
+    let .Some(tool_pos) = reg.root_index.lookup("tool") else { assert false }
+    let tool_root = reg.roots[tool_pos].node_idx
+    assert compiled_find_lit_child(reg, tool_root, "hijack").is_none()
+
+    // A literal shadows its parent's greedy tail, but an unregistered
+    // value still belongs to the plugin, including a multi-word tail.
+    let regs = xb_commands.ocm_empty_regs()
+    let lang = xb_commands.ocm_empty_lang()
+    assert hot_command_syntax_error(reg, "tool set mode on", 0u8, regs, lang).is_none()
+    assert hot_command_syntax_error(reg, "tool set dynamic bogus", 0u8, regs, lang).is_none()
+    let .Some((missing, end)) = hot_command_syntax_error(reg, "tool set mode", 0u8, regs, lang) else { assert false }
+    assert missing == "Unknown or incomplete command. See below for error" && end == 13i64
+    let .Some((invalid, start)) = hot_command_syntax_error(reg, "tool set mode ON", 0u8, regs, lang) else { assert false }
+    assert invalid == "Incorrect argument for command" && start == 14i64
+    assert hot_command_syntax_error(reg, "tool typed", 0u8, regs, lang).is_none()
+    assert hot_command_syntax_error(reg, "tool typed Alice 64", 0u8, regs, lang).is_none()
+    let .Some((_, amount_start)) = hot_command_syntax_error(reg, "tool typed Alice 65", 0u8, regs, lang) else { assert false }
+    assert amount_start == 17i64
+    let .Some((denied, hidden_at)) = hot_command_syntax_error(reg, "other run", 0u8, regs, lang) else { assert false }
+    assert denied == "Unknown or incomplete command. See below for error" && hidden_at == 0i64
+
+    // Case 1: viewer with inherited app.staff grant (reaches app.mod, NOT app.admin),
+    // explicit UUID negation on app.staff? No — test explicit name negation on `app.mod` first.
+    let perms_staff: Map<str, bool> = Map.new()
+    perms_staff.insert(hot_perm_node_key("00000000-0000-0000-0000-000000000001", "app.staff"), true)
+    let tree = test_make_builtin_tree()
+    append_hot_command_nodes_from_registry(
+        mut tree,
+        reg,
+        0u8,
+        "Alice",
+        "00000000-0000-0000-0000-000000000001",
+        perms_staff,
+        ["tool hidden_sub"],
+    )
+
+    // Builtin `/help` wins (not duplicated); `/team` merged without duplication.
+    assert tree.entries[0].children.len() >= 4u64
+    let .Some(team_i) = test_wire_child_idx(tree, 0i32, "team", xb_proto.CmdNodeKind.Literal) else { assert false }
+    let .Some(leave_i) = test_wire_child_idx(tree, team_i, "leave", xb_proto.CmdNodeKind.Literal) else { assert false }
+    assert test_wire_child_idx(tree, leave_i, "args", xb_proto.CmdNodeKind.Argument).is_some()
+    let .Some(create_i) = test_wire_child_idx(tree, team_i, "create", xb_proto.CmdNodeKind.Literal) else { assert false }
+    assert test_wire_child_idx(tree, create_i, "args", xb_proto.CmdNodeKind.Argument).is_some()
+
+    let .Some(tool_i) = test_wire_child_idx(tree, 0i32, "tool", xb_proto.CmdNodeKind.Literal) else { assert false }
+    assert test_wire_child_idx(tree, tool_i, "mod", xb_proto.CmdNodeKind.Literal).is_some()
+    assert test_wire_child_idx(tree, tool_i, "admin", xb_proto.CmdNodeKind.Literal).is_none()
+    assert test_wire_child_idx(tree, tool_i, "blocked", xb_proto.CmdNodeKind.Literal).is_none()
+    assert test_wire_child_idx(tree, tool_i, "hidden_sub", xb_proto.CmdNodeKind.Literal).is_none()
+    assert test_wire_child_idx(tree, tool_i, "bad_type", xb_proto.CmdNodeKind.Literal).is_none()
+    assert test_wire_child_idx(tree, tool_i, "husk", xb_proto.CmdNodeKind.Literal).is_none()
+
+    // Optional arg marks `typed` executable; entity flags = 3; ask_server on ranges only.
+    let .Some(typed_i) = test_wire_child_idx(tree, tool_i, "typed", xb_proto.CmdNodeKind.Literal) else { assert false }
+    assert tree.entries[typed_i.to_u64()].executable
+    let .Some(tgt_i) = test_wire_child_idx(tree, typed_i, "target", xb_proto.CmdNodeKind.Argument) else { assert false }
+    assert tree.entries[tgt_i.to_u64()].props[0] == 3u8
+    assert tree.entries[tgt_i.to_u64()].suggestion == -1
+    let .Some(amt_i) = test_wire_child_idx(tree, tgt_i, "amount", xb_proto.CmdNodeKind.Argument) else { assert false }
+    assert tree.entries[amt_i.to_u64()].executable
+    assert tree.entries[amt_i.to_u64()].suggestion == 0
+
+    // `adjust` uses typed chain with no greedy `args` fallback.
+    let .Some(adj_i) = test_wire_child_idx(tree, 0i32, "adjust", xb_proto.CmdNodeKind.Literal) else { assert false }
+    assert test_wire_child_idx(tree, adj_i, "args", xb_proto.CmdNodeKind.Argument).is_none()
+    let .Some(who_i) = test_wire_child_idx(tree, adj_i, "who", xb_proto.CmdNodeKind.Argument) else { assert false }
+    assert tree.entries[who_i.to_u64()].suggestion == -1
+    let .Some(op_arg_i) = test_wire_child_idx(tree, who_i, "op", xb_proto.CmdNodeKind.Argument) else { assert false }
+    assert tree.entries[op_arg_i.to_u64()].suggestion == 0
+
+    // Non-op does not see op-2 `other`.
+    assert test_wire_child_idx(tree, 0i32, "other", xb_proto.CmdNodeKind.Literal).is_none()
+
+    // Case 2: explicit negation by UUID and name outranks both inheritance and op=4.
+    let perms_neg: Map<str, bool> = Map.new()
+    perms_neg.insert(hot_perm_node_key("00000000000000000000000000000002", "app.staff"), true)
+    perms_neg.insert(hot_perm_node_key("00000000-0000-0000-0000-000000000002", "app.mod"), false)
+    let tree_op = test_make_builtin_tree()
+    append_hot_command_nodes_from_registry(
+        mut tree_op,
+        reg,
+        4u8,
+        "Bob",
+        "00000000-0000-0000-0000-000000000002",
+        perms_neg,
+        [],
+    )
+    let .Some(tool_op_i) = test_wire_child_idx(tree_op, 0i32, "tool", xb_proto.CmdNodeKind.Literal) else { assert false }
+    assert test_wire_child_idx(tree_op, tool_op_i, "mod", xb_proto.CmdNodeKind.Literal).is_none()
+    // default="false" is NOT bypassed by op=4.
+    assert test_wire_child_idx(tree_op, tool_op_i, "blocked", xb_proto.CmdNodeKind.Literal).is_none()
+    let .Some(admin_op_i) = test_wire_child_idx(tree_op, tool_op_i, "admin", xb_proto.CmdNodeKind.Literal) else { assert false }
+    assert tree_op.entries[admin_op_i.to_u64()].restricted
+    let .Some(other_op_i) = test_wire_child_idx(tree_op, 0i32, "other", xb_proto.CmdNodeKind.Literal) else { assert false }
+    assert !tree_op.entries[other_op_i.to_u64()].restricted
+
+    // Explicit negation by viewer name also blocks despite op=4.
+    let perms_name_neg: Map<str, bool> = Map.new()
+    perms_name_neg.insert(hot_perm_node_key("Carol", "app.mod"), false)
+    let tree_carol = test_make_builtin_tree()
+    append_hot_command_nodes_from_registry(mut tree_carol, reg, 4u8, "Carol", "", perms_name_neg, [])
+    let .Some(tool_c_i) = test_wire_child_idx(tree_carol, 0i32, "tool", xb_proto.CmdNodeKind.Literal) else { assert false }
+    assert test_wire_child_idx(tree_carol, tool_c_i, "mod", xb_proto.CmdNodeKind.Literal).is_none()
+}
+
+test "filter_hot_suggestions prevents leaks, enforces perms/hidden/unicode/utf16 range, and dedups" {
+    let manifest = """
+    {
+        "command-permission-op": 2,
+        "permissions": {
+            "s.use": "true",
+            "s.staff": "op"
+        },
+        "command-permissions": {
+            "mecánicas": "s.staff",
+            "tool": "s.use",
+            "tool secret": "s.staff"
+        },
+        "commands": {
+            "mecánicas": { "sub": [{ "path": "lista" }] },
+            "tool": { "sub": [{ "path": "status" }, { "path": "start" }, { "path": "secret" }, { "path": "hidden" }] }
+        }
+    }
+    """
+    let st_map: Map<str, str> = Map.new()
+    st_map.insert("plugin_a", manifest)
+    let mock_st = std.sync.Shared.new_mutex(MockSchemaState { schemas: move st_map })
+    let mock_lay = mock_st.share()
+    let mgr = xb_plugins.HotPluginManager.new()
+    provide { HotLoader.CmdSchemaMock(mock_lay) } {
+        let _ = mgr.load_plugin("plugin_a", "plugin_a.so", 1u64, 0u64)
+    }
+    std.sync.Shared.release_mutex(move mock_lay)
+    std.sync.Shared.release_mutex(move mock_st)
+
+    let reg = build_hot_command_registry(mgr)
+    let empty_perms: Map<str, bool> = Map.new()
+
+    // Non-ASCII leading whitespace returns empty (BMC-03).
+    let nbsp = filter_hot_suggestions_from_registry(reg, "/\u{00a0}a", ["alpha"], 4u8, "A", "", empty_perms, [])
+    assert nbsp.start == 0i32 && nbsp.length == 0i32 && nbsp.suggestions.is_empty()
+
+    // Unauthorized uppercase accented command blocks suggestions before leaking.
+    let deny_uni = filter_hot_suggestions_from_registry(reg, "/MECÁNICAS ", ["lista"], 0u8, "A", "", empty_perms, [])
+    assert deny_uni.start == 0i32 && deny_uni.length == 0i32 && deny_uni.suggestions.is_empty()
+
+    // Bare command name does not leak sub-arguments.
+    let bare = filter_hot_suggestions_from_registry(reg, "/tool", ["status", "secret"], 4u8, "A", "", empty_perms, [])
+    assert bare.suggestions.is_empty() && bare.start == 0i32 && bare.length == 0i32
+
+    // Prefix + permission + hidden + dedup + UTF-16 range.
+    let filtered = filter_hot_suggestions_from_registry(
+        reg,
+        "/tool s",
+        ["status", "start", "status", "secret", "hidden", "unrelated"],
+        0u8,
+        "A",
+        "",
+        empty_perms,
+        ["tool hidden"],
+    )
+    assert filtered.start == 6i32 && filtered.length == 1i32
+    assert filtered.suggestions.len() == 2u64
+    assert filtered.suggestions[0] == "start" && filtered.suggestions[1] == "status"
+
+    // A provider can substitute a whole argument. Keep its ranking but
+    // validate the replacement, not just the typed fragment.
+    let cache = HotCommandRegistry.empty()
+    let ranked = filter_hot_suggestions_with_cache(
+        mut cache,
+        mgr,
+        "/tool 😀x",
+        ["status", "secret value", "hidden value", "start", "status"],
+        0u8,
+        "A",
+        "",
+        empty_perms,
+        ["tool hidden"],
+    )
+    assert ranked.start == 6i32 && ranked.length == 3i32
+    assert ranked.suggestions.len() == 2u64
+    assert ranked.suggestions[0] == "status" && ranked.suggestions[1] == "start"
+
+    let marker = filter_hot_suggestions_from_registry(
+        reg, "clock set d", ["minecraft:night", "minecraft:day"], 0u8, "A", "", empty_perms, [],
+    )
+    assert marker.start == 10i32 && marker.length == 1i32
+    assert marker.suggestions.len() == 1u64 && marker.suggestions[0] == "minecraft:day"
+
+    // Hidden path prefix returns empty.
+    let hid = filter_hot_suggestions_from_registry(reg, "/tool hidden ", ["anything"], 4u8, "A", "", empty_perms, ["tool hidden"])
+    assert hid.start == 0i32 && hid.length == 0i32 && hid.suggestions.is_empty()
+
+    // Unicode case-insensitive prefix suggests accented command with exact UTF-16 span.
+    let uni = filter_hot_suggestions_from_registry(reg, "/MECÁ", ["mecánicas", "other"], 4u8, "A", "", empty_perms, [])
+    assert uni.start == 1i32 && uni.length == 4i32
+    assert uni.suggestions.len() == 1u64 && uni.suggestions[0] == "mecánicas"
+
+    // Emoji surrogate pair replacement range counts UTF-16 code units.
+    let emoji = filter_hot_suggestions_from_registry(reg, "/tool 😀x", ["😀xy"], 0u8, "A", "", empty_perms, [])
+    assert emoji.start == 6i32 && emoji.length == 3i32
+    assert emoji.suggestions.len() == 1u64 && emoji.suggestions[0] == "😀xy"
+}
+
+test "700-path manifest parses once and hits HotCommandRegistry cache without re-parsing" {
+    let manifest = test_build_700_path_manifest()
+    let st_map: Map<str, str> = Map.new()
+    st_map.insert("plugin_700", manifest)
+    let mock_st = std.sync.Shared.new_mutex(MockSchemaState { schemas: move st_map })
+    let mock_lay = mock_st.share()
+    let mgr = xb_plugins.HotPluginManager.new()
+    provide { HotLoader.CmdSchemaMock(mock_lay) } {
+        let _ = mgr.load_plugin("plugin_700", "plugin_700.so", 1u64, 0u64)
+    }
+    std.sync.Shared.release_mutex(move mock_lay)
+    std.sync.Shared.release_mutex(move mock_st)
+
+    let cache = HotCommandRegistry.empty()
+    assert cache.sync(mgr)
+    assert !cache.sync(mgr)
+    assert !cache.sync(mgr)
+    assert cache.plugins.len() == 1u64
+
+    let empty_perms: Map<str, bool> = Map.new()
+    let tree = test_make_builtin_tree()
+    append_hot_command_nodes_from_registry(mut tree, cache, 0u8, "Alice", "", empty_perms, [])
+    let .Some(bulk_i) = test_wire_child_idx(tree, 0i32, "bulk", xb_proto.CmdNodeKind.Literal) else { assert false }
+    let .Some(b0_i) = test_wire_child_idx(tree, bulk_i, "branch_0", xb_proto.CmdNodeKind.Literal) else { assert false }
+    assert test_wire_child_idx(tree, b0_i, "leaf_0", xb_proto.CmdNodeKind.Literal).is_none()
+    assert test_wire_child_idx(tree, b0_i, "leaf_1", xb_proto.CmdNodeKind.Literal).is_some()
+}
+
+test "hidden paths prune builtin redirect aliases and subcommands while preserving unaffected nodes" {
+    let root = xb_proto.CmdWireNode.new_root()
+    root.children = [1i32, 2i32, 3i32]
+    let teleport = xb_proto.CmdWireNode {
+        kind: xb_proto.CmdNodeKind.Literal,
+        name: "teleport",
+        executable: true,
+        restricted: false,
+        redirect: -1,
+        parser_id: 0,
+        props: [],
+        suggestion: -1,
+        suggestion_literals: [],
+        children: [],
+    }
+    let tp = xb_proto.CmdWireNode {
+        kind: xb_proto.CmdNodeKind.Literal,
+        name: "tp",
+        executable: false,
+        restricted: false,
+        redirect: 1i32,
+        parser_id: 0,
+        props: [],
+        suggestion: -1,
+        suggestion_literals: [],
+        children: [],
+    }
+    let team_leave = xb_proto.CmdWireNode {
+        kind: xb_proto.CmdNodeKind.Literal,
+        name: "leave",
+        executable: true,
+        restricted: false,
+        redirect: -1,
+        parser_id: 0,
+        props: [],
+        suggestion: -1,
+        suggestion_literals: [],
+        children: [],
+    }
+    let team = xb_proto.CmdWireNode {
+        kind: xb_proto.CmdNodeKind.Literal,
+        name: "team",
+        executable: false,
+        restricted: false,
+        redirect: -1,
+        parser_id: 0,
+        props: [],
+        suggestion: -1,
+        suggestion_literals: [],
+        children: [4i32],
+    }
+    let reg = HotCommandRegistry.empty()
+    let empty_perms: Map<str, bool> = Map.new()
+
+    let tree_vis = xb_proto.CommandsCb {
+        entries: [
+            xb_proto.CmdWireNode.new_root(),
+            xb_proto.CmdWireNode {
+                kind: xb_proto.CmdNodeKind.Literal,
+                name: "teleport",
+                executable: true,
+                restricted: false,
+                redirect: -1,
+                parser_id: 0,
+                props: [],
+                suggestion: -1,
+                suggestion_literals: [],
+                children: [],
+            },
+            xb_proto.CmdWireNode {
+                kind: xb_proto.CmdNodeKind.Literal,
+                name: "tp",
+                executable: false,
+                restricted: false,
+                redirect: 1i32,
+                parser_id: 0,
+                props: [],
+                suggestion: -1,
+                suggestion_literals: [],
+                children: [],
+            },
+        ],
+        root_index: 0i32,
+    }
+    tree_vis.entries[0u64].children = [1i32, 2i32]
+    append_hot_command_nodes_from_registry(mut tree_vis, reg, 4u8, "Admin", "", empty_perms, [])
+    let .Some(tp_vis_i) = test_wire_child_idx(tree_vis, 0i32, "tp", xb_proto.CmdNodeKind.Literal) else { assert false }
+    assert test_wire_child_idx(tree_vis, 0i32, "teleport", xb_proto.CmdNodeKind.Literal).is_some()
+    assert tree_vis.entries[tp_vis_i.to_u64()].redirect == 1i32
+
+    let tree_hid = xb_proto.CommandsCb {
+        entries: [move root, move teleport, move tp, move team, move team_leave],
+        root_index: 0i32,
+    }
+    append_hot_command_nodes_from_registry(
+        mut tree_hid,
+        reg,
+        4u8,
+        "Admin",
+        "",
+        empty_perms,
+        ["teleport", "team leave"],
+    )
+    assert test_wire_child_idx(tree_hid, 0i32, "teleport", xb_proto.CmdNodeKind.Literal).is_none()
+    assert test_wire_child_idx(tree_hid, 0i32, "tp", xb_proto.CmdNodeKind.Literal).is_none()
+    let .Some(team_i) = test_wire_child_idx(tree_hid, 0i32, "team", xb_proto.CmdNodeKind.Literal) else { assert false }
+    assert test_wire_child_idx(tree_hid, team_i, "leave", xb_proto.CmdNodeKind.Literal).is_none()
+    assert tree_hid.entries.len() == 2u64
+}
+
+test "plugin_command sorts merged manifest entries, guards filtered builtins, and blocks multi-word hidden suggestions" {
+    let manifest = """
+    {
+        "permissions": {
+            "m.secret": "op"
+        },
+        "command-permissions": {
+            "custom": "m.secret"
+        },
+        "commands": ["zeta", "alpha", "gamemode"],
+        "command": [
+            { "name": "beta" },
+            { "name": "alpha", "sub": [{ "path": "info" }, { "path": "hidden" }] },
+            { "name": "custom", "replaces-builtin": true, "literals": ["extra"] },
+            { "name": "team", "replaces-builtin": true, "literals": ["leave"] }
+        ]
+    }
+    """
+    let st_map: Map<str, str> = Map.new()
+    st_map.insert("plugin_a", manifest)
+    let mock_st = std.sync.Shared.new_mutex(MockSchemaState { schemas: move st_map })
+    let mock_lay = mock_st.share()
+    let mgr = xb_plugins.HotPluginManager.new()
+    provide { HotLoader.CmdSchemaMock(mock_lay) } {
+        let _ = mgr.load_plugin("plugin_a", "plugin_a.so", 1u64, 0u64)
+    }
+    std.sync.Shared.release_mutex(move mock_lay)
+    std.sync.Shared.release_mutex(move mock_st)
+
+    let reg = build_hot_command_registry(mgr)
+    assert reg.roots.len() == 5u64
+    assert reg.roots[0].name == "alpha"
+    assert reg.roots[1].name == "beta"
+    assert reg.roots[2].name == "custom"
+    assert reg.roots[3].name == "team"
+    assert reg.roots[4].name == "zeta"
+
+    let empty_perms: Map<str, bool> = Map.new()
+    let tree = xb_proto.CommandsCb {
+        entries: [xb_proto.CmdWireNode.new_root()],
+        root_index: 0i32,
+    }
+    append_hot_command_nodes_from_registry(mut tree, reg, 0u8, "Ord", "", empty_perms, [])
+    // Non-replacing builtin `gamemode` never leaks at op=0; non-builtin `custom` keeps perm gate.
+    assert test_wire_child_idx(tree, 0i32, "gamemode", xb_proto.CmdNodeKind.Literal).is_none()
+    assert test_wire_child_idx(tree, 0i32, "custom", xb_proto.CmdNodeKind.Literal).is_none()
+    let .Some(alpha_i) = test_wire_child_idx(tree, 0i32, "alpha", xb_proto.CmdNodeKind.Literal) else { assert false }
+    assert test_wire_child_idx(tree, alpha_i, "info", xb_proto.CmdNodeKind.Literal).is_some()
+    // Replaced builtin `team` preserves restricted=true on root only when filtered out at op=0.
+    let .Some(team_i) = test_wire_child_idx(tree, 0i32, "team", xb_proto.CmdNodeKind.Literal) else { assert false }
+    assert tree.entries[team_i.to_u64()].restricted
+    let .Some(leave_i) = test_wire_child_idx(tree, team_i, "leave", xb_proto.CmdNodeKind.Literal) else { assert false }
+    assert !tree.entries[leave_i.to_u64()].restricted
+    let .Some(args_i) = test_wire_child_idx(tree, team_i, "args", xb_proto.CmdNodeKind.Argument) else { assert false }
+    assert !tree.entries[args_i.to_u64()].restricted
+    assert tree.entries[args_i.to_u64()].suggestion == 0
+
+    // Op=4 sees non-builtin `custom` without restricted=true or merged-builtin `literals`.
+    let tree_op = xb_proto.CommandsCb {
+        entries: [xb_proto.CmdWireNode.new_root()],
+        root_index: 0i32,
+    }
+    append_hot_command_nodes_from_registry(mut tree_op, reg, 4u8, "Admin", "", empty_perms, [])
+    let .Some(custom_i) = test_wire_child_idx(tree_op, 0i32, "custom", xb_proto.CmdNodeKind.Literal) else { assert false }
+    assert !tree_op.entries[custom_i.to_u64()].restricted
+    assert test_wire_child_idx(tree_op, custom_i, "extra", xb_proto.CmdNodeKind.Literal).is_none()
+
+    // Hidden path blocks multi-word and trailing-space candidates too.
+    let hid = filter_hot_suggestions_from_registry(
+        reg,
+        "/alpha ",
+        ["hidden foo", "hidden ", "info"],
+        0u8,
+        "Ord",
+        "",
+        empty_perms,
+        ["alpha hidden"],
+    )
+    assert hid.suggestions.len() == 1u64 && hid.suggestions[0] == "info"
+}
+
+test "plugin_command grants and revokes op-gated vanish and invsee in tree and dispatch" {
+    let vanish_schema = "{\"game\":false,\"command-permission-op\":2,\"commands\":{\"vanish\":{\"op\":2}},\"command-permissions\":{\"vanish\":[\"sv.use\",\"sv.others\"]},\"permissions\":{\"sv.use\":\"op\",\"sv.others\":\"op\"}}"
+    let invsee_schema = "{\"game\":false,\"command-permission-op\":2,\"commands\":{\"invsee\":{\"op\":2,\"args\":[{\"name\":\"player\",\"type\":\"player\",\"exec\":true}]}},\"command-permissions\":{\"invsee\":\"invseeplusplus.invsee.view\"},\"permissions\":{\"invseeplusplus.invsee.view\":\"op\"}}"
+    let st_map: Map<str, str> = Map.new()
+    st_map.insert("plugin_a", vanish_schema)
+    st_map.insert("plugin_b", invsee_schema)
+    let mock_st = std.sync.Shared.new_mutex(MockSchemaState { schemas: move st_map })
+    let mock_lay = mock_st.share()
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    let srv = ServerState.minimal(ServerConfig.default())
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), HotLoader.CmdSchemaMock(mock_lay) } {
+        let _ = srv.hot_plugins.load_plugin("plugin_a", "plugin_a.so", 1u64, 0u64)
+        let _ = srv.hot_plugins.load_plugin("plugin_b", "plugin_b.so", 1u64, 0u64)
+        let _ = perm_sync_command_registry(mut srv)
+        let bob = join_offline_player(mut srv, hub, "Bob")
+        let admin = join_offline_player(mut srv, hub, "Admin")
+        let _ = test_drain_packets(hub, bob)
+        let _ = test_drain_packets(hub, admin)
+        if srv.sessions.get_view(admin.raw) is .Some(s) {
+            let _ = srv.ops.insert(xb_api.own_str(s.name))
+        }
+
+        // Default denial for ordinary player.
+        let t_none = command_viewer_wire_tree(mut srv, bob, 0u8)
+        assert test_wire_child_idx(t_none, 0i32, "vanish", xb_proto.CmdNodeKind.Literal).is_none()
+        assert test_wire_child_idx(t_none, 0i32, "invsee", xb_proto.CmdNodeKind.Literal).is_none()
+        assert hot_player_command_route(mut srv, bob, "vanish on") == .Rejected
+        assert hot_player_command_route(mut srv, bob, "invsee Admin") == .Rejected
+
+        // Grant both permissions explicitly: tree exposes roots and child args, dispatch routes to plugins.
+        apply_plugin_actions(mut srv, [
+            .SetPermissionNode { subject: "Bob", node: "sv.use", allowed: true },
+            .SetPermissionNode { subject: "Bob", node: "invseeplusplus.invsee.view", allowed: true },
+        ])
+        let t_grant = command_viewer_wire_tree(mut srv, bob, 0u8)
+        let .Some(v_idx) = test_wire_child_idx(t_grant, 0i32, "vanish", xb_proto.CmdNodeKind.Literal) else { assert false; return }
+        assert test_wire_child_idx(t_grant, v_idx, "args", xb_proto.CmdNodeKind.Argument).is_some()
+        let .Some(i_idx) = test_wire_child_idx(t_grant, 0i32, "invsee", xb_proto.CmdNodeKind.Literal) else { assert false; return }
+        assert test_wire_child_idx(t_grant, i_idx, "player", xb_proto.CmdNodeKind.Argument).is_some()
+        assert hot_player_command_route(mut srv, bob, "vanish on") == .Plugins
+        assert hot_player_command_route(mut srv, bob, "invsee Admin") == .Plugins
+        // Confirm projected grants reach handler lookup and clear on revoke.
+        let bob_uuid = match srv.sessions.get_view(bob.raw) {
+            .Some(s) => s.uuid.to_dashed_str(),
+            .None => "",
+        }
+        let g_on = perm_interactive_grants(mut srv, bob.raw, "Bob", bob_uuid)
+        assert g_on.lookup(hot_perm_node_key(bob_uuid, "sv.use")) == .Some(true)
+        assert g_on.lookup(hot_perm_node_key(bob_uuid, "invseeplusplus.invsee.view")) == .Some(true)
+
+        // Revoke both: back to default denial in both tree, grants, and dispatch.
+        assert perm_revoke_node(mut srv, "Bob", "sv.use")
+        assert perm_revoke_node(mut srv, "Bob", "invseeplusplus.invsee.view")
+        let t_rev = command_viewer_wire_tree(mut srv, bob, 0u8)
+        assert test_wire_child_idx(t_rev, 0i32, "vanish", xb_proto.CmdNodeKind.Literal).is_none()
+        assert test_wire_child_idx(t_rev, 0i32, "invsee", xb_proto.CmdNodeKind.Literal).is_none()
+        let g_off = perm_interactive_grants(mut srv, bob.raw, "Bob", bob_uuid)
+        assert g_off.lookup(hot_perm_node_key(bob_uuid, "sv.use")).is_none()
+        assert g_off.lookup(hot_perm_node_key(bob_uuid, "invseeplusplus.invsee.view")).is_none()
+        assert hot_player_command_route(mut srv, bob, "vanish on") == .Rejected
+        assert hot_player_command_route(mut srv, bob, "invsee Admin") == .Rejected
+
+        // Explicit deny overrides operator default.
+        apply_plugin_actions(mut srv, [
+            .SetPermissionNode { subject: "Admin", node: "sv.use", allowed: false },
+            .SetPermissionNode { subject: "Admin", node: "sv.others", allowed: false },
+        ])
+        let t_op_deny = command_viewer_wire_tree(mut srv, admin, 2u8)
+        assert test_wire_child_idx(t_op_deny, 0i32, "vanish", xb_proto.CmdNodeKind.Literal).is_none()
+        assert hot_player_command_route(mut srv, admin, "vanish on") == .Rejected
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+    std.sync.Shared.release_mutex(move mock_lay)
+    std.sync.Shared.release_mutex(move mock_st)
+}
+
+test "verbose permission outcomes reach the server log without mirroring unrelated telemetry" {
+    let srv = ServerState.minimal(ServerConfig.default())
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let mock_st = std.sync.Shared.new_mutex(MockSchemaState { schemas: Map.new() })
+    let start = srv.logs.len()
+    provide { xb_net.NetTransport.Loopback(hub), HotLoader.CmdSchemaMock(mock_st) } {
+        apply_plugin_actions(mut srv, [
+            .LogTelemetry { stream: "metrics", json_line: "{}" },
+            .LogTelemetry { stream: "perms.verbose", json_line: "{\"operation\":\"check\",\"result\":\"ALLOW\"}" },
+        ])
+    }
+    assert srv.logs.len() == start + 1u64
+    assert srv.logs.get(start) is .Some(line) && line == "[perms.verbose] {\"operation\":\"check\",\"result\":\"ALLOW\"}"
+    assert srv.plugin_telemetry.len() == 2u64
+    std.sync.Shared.release_mutex(move hub)
+    std.sync.Shared.release_mutex(move mock_st)
+}
+
+test "op-gated pl decoy and feather denial send one reply without tree leak or writes" {
+    let cmdhide_schema = "{\"game\":false,\"hidden-roots\":[\"cmdhide\",\"plhide\"],\"commands\":{\"pl\":{\"op\":2,\"denied\":\"Plugins (0):\",\"args\":[{\"name\":\"args\",\"type\":\"greedy\",\"exec\":true,\"ask_server\":true}]},\"plugins\":{\"op\":2,\"denied\":\"Plugins (0):\",\"args\":[{\"name\":\"args\",\"type\":\"greedy\",\"exec\":true,\"ask_server\":true}]},\"ver\":{\"op\":2},\"version\":{\"op\":2},\"help\":{\"op\":2,\"replaces-builtin\":true}}}"
+    let feather_schema = "{\"commands\":{\"feather\":{\"op\":2,\"denied\":\"[Feather] No permission (requires op >= 2).\"}}}"
+    let perms_schema = "{\"game\":false,\"command-permission-op\":2,\"command-permissions\":{\"lp\":\"perms.admin\"},\"commands\":{\"lp\":{\"op\":2,\"denied\":\"You do not have permission to use /lp (perms.admin).\"}}}"
+    let invwatch_schema = "{\"game\":false,\"command-permission-op\":2,\"command-permissions\":{\"invsee\":{\"node\":\"invseeplusplus.invsee.view\",\"parent\":\"invseeplusplus.view\"},\"inv\":{\"node\":\"invseeplusplus.invsee.view\",\"parent\":\"invseeplusplus.view\"},\"isee\":{\"node\":\"invseeplusplus.invsee.view\",\"parent\":\"invseeplusplus.view\"}},\"commands\":{\"invsee\":{\"op\":2,\"denied\":\"[InvWatch] You do not have permission to use this command.\",\"args\":[{\"name\":\"player\",\"type\":\"player\"}]},\"inv\":{\"op\":2,\"denied\":\"[InvWatch] You do not have permission to use this command.\",\"args\":[{\"name\":\"player\",\"type\":\"player\"}]},\"isee\":{\"op\":2,\"denied\":\"[InvWatch] You do not have permission to use this command.\",\"args\":[{\"name\":\"player\",\"type\":\"player\"}]}}}"
+    let st_map: Map<str, str> = Map.new()
+    st_map.insert("cmdhide", cmdhide_schema)
+    st_map.insert("feather", feather_schema)
+    st_map.insert("perms", perms_schema)
+    st_map.insert("invwatch", invwatch_schema)
+    let mock_st = std.sync.Shared.new_mutex(MockSchemaState { schemas: move st_map })
+    let mock_lay = mock_st.share()
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    let srv = ServerState.minimal(ServerConfig.default())
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), HotLoader.CmdSchemaMock(mock_lay) } {
+        let _ = srv.hot_plugins.load_plugin("cmdhide", "cmdhide.so", 1u64, 0u64)
+        let _ = srv.hot_plugins.load_plugin("feather", "feather.so", 1u64, 0u64)
+        let _ = srv.hot_plugins.load_plugin("perms", "perms.so", 1u64, 0u64)
+        let _ = srv.hot_plugins.load_plugin("invwatch", "invwatch.so", 1u64, 0u64)
+        assert srv.hot_plugins.entries.len() == 4u64
+        let _ = perm_sync_command_registry(mut srv)
+        let bob = join_offline_player(mut srv, hub, "Bob")
+        let admin = join_offline_player(mut srv, hub, "Admin")
+        let _ = test_drain_packets(hub, bob)
+        let _ = test_drain_packets(hub, admin)
+
+        // Ordinary player tree hides all op-gated roots.
+        let t_ord = command_viewer_wire_tree(mut srv, bob, 0u8)
+        assert test_wire_child_idx(t_ord, 0i32, "pl", xb_proto.CmdNodeKind.Literal).is_none()
+        assert test_wire_child_idx(t_ord, 0i32, "plugins", xb_proto.CmdNodeKind.Literal).is_none()
+        assert test_wire_child_idx(t_ord, 0i32, "feather", xb_proto.CmdNodeKind.Literal).is_none()
+        assert test_wire_child_idx(t_ord, 0i32, "lp", xb_proto.CmdNodeKind.Literal).is_none()
+        assert test_wire_child_idx(t_ord, 0i32, "invsee", xb_proto.CmdNodeKind.Literal).is_none()
+        assert test_wire_child_idx(t_ord, 0i32, "inv", xb_proto.CmdNodeKind.Literal).is_none()
+        assert test_wire_child_idx(t_ord, 0i32, "isee", xb_proto.CmdNodeKind.Literal).is_none()
+
+        // Op tree exposes compiled roots (proving schemas actually loaded).
+        let t_op = command_viewer_wire_tree(mut srv, admin, 4u8)
+        assert test_wire_child_idx(t_op, 0i32, "pl", xb_proto.CmdNodeKind.Literal).is_some()
+        assert test_wire_child_idx(t_op, 0i32, "feather", xb_proto.CmdNodeKind.Literal).is_some()
+        assert test_wire_child_idx(t_op, 0i32, "lp", xb_proto.CmdNodeKind.Literal).is_some()
+        assert test_wire_child_idx(t_op, 0i32, "invsee", xb_proto.CmdNodeKind.Literal).is_some()
+        assert test_wire_child_idx(t_op, 0i32, "inv", xb_proto.CmdNodeKind.Literal).is_some()
+        assert test_wire_child_idx(t_op, 0i32, "isee", xb_proto.CmdNodeKind.Literal).is_some()
+
+        // Each denied/decoy command emits exactly one clean reply.
+        assert hot_player_command_route(mut srv, bob, "pl") == .Rejected
+        assert hot_player_command_route(mut srv, bob, "feather clear") == .Rejected
+        assert hot_player_command_route(mut srv, bob, "feather reload") == .Rejected
+        assert hot_player_command_route(mut srv, bob, "lp info") == .Rejected
+        assert hot_player_command_route(mut srv, bob, "invsee Admin") == .Rejected
+        assert hot_player_command_route(mut srv, bob, "inv Admin") == .Rejected
+        assert hot_player_command_route(mut srv, bob, "isee Admin") == .Rejected
+        let msgs = ch_test_drain_syschat(hub, bob)
+        assert msgs.len() == 7u64
+        assert msgs[0].text == "Plugins (0):"
+        assert msgs[1].text == "[Feather] No permission (requires op >= 2)."
+        assert msgs[2].text == "[Feather] No permission (requires op >= 2)."
+        assert msgs[3].text == "You do not have permission to use /lp (perms.admin)."
+        assert msgs[4].text == "[InvWatch] You do not have permission to use this command."
+        assert msgs[5].text == "[InvWatch] You do not have permission to use this command."
+        assert msgs[6].text == "[InvWatch] You do not have permission to use this command."
+
+        let uuid = xb_proto.Uuid.offline_player("Bob").to_dashed_str()
+        assert access_op_add(mut srv, uuid, "Bob", 4u8)
+        for command in ["pl", "ver", "version", "lp verbose on", "lp verbose off"] {
+            assert hot_player_command_route(mut srv, bob, command) == .Plugins
+        }
+        assert ch_test_drain_syschat(hub, bob).is_empty()
+        assert access_op_remove(mut srv, uuid, "Bob")
+        for command in ["lp verbose on", "lp verbose off"] {
+            assert hot_player_command_route(mut srv, bob, command) == .Rejected
+            let denied = ch_test_drain_syschat(hub, bob)
+            assert denied.len() == 1u64
+            assert denied[0].text == "You do not have permission to use /lp (perms.admin)."
+        }
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+    std.sync.Shared.release_mutex(move mock_lay)
+    std.sync.Shared.release_mutex(move mock_st)
+}

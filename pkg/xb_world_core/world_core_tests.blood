@@ -104,7 +104,7 @@ test "BlockPalette SingleValue -> Indirect(4..8) -> Direct full promotion" {
     assert p.count_non_zero() == 300u16
 }
 
-test "BiomePalette SingleValue -> Indirect(1..3) -> Direct and MC 26.4 wire expansion" {
+test "BiomePalette SingleValue -> Indirect(1..8) -> Direct and MC 26.4 wire expansion" {
     let bp = BiomePalette.single(1u32)
     assert bp.bits() == 0u8
     assert bp.get(0, 0, 0) == 1u32
@@ -116,21 +116,23 @@ test "BiomePalette SingleValue -> Indirect(1..3) -> Direct and MC 26.4 wire expa
     assert out0.view_of()[0] == 0u8
     assert out0.view_of()[1] == 1u8
 
-    // Insert 10 distinct biomes across quarts -> promotes 0 -> 1 -> 2 -> 3 -> Direct(7)
-    let saw_1 = false
-    let saw_2 = false
-    let saw_3 = false
-    for i in 1u32..=10u32 {
-        let qx = (i & 3u32).to_u64()
-        let qz = ((i >> 2u32) & 3u32).to_u64()
-        let qy = ((i >> 4u32) & 3u32).to_u64()
-        assert bp.set(qx, qy, qz, i + 10u32) == 1u32
-        if bp.bits() == 1u8 { saw_1 = true }
-        if bp.bits() == 2u8 { saw_2 = true }
-        if bp.bits() == 3u8 { saw_3 = true }
+    // Repeated edits can fill all 256 palette slots even with only 64 live quarts.
+    for i in 1u64..256u64 {
+        let prev = bp.set_at_with_direct_bits(i % 64, i.to_u32() + 1000u32, 11u8)
+        let expected = if i <= 64 { 1u32 } else { (i - 64).to_u32() + 1000u32 }
+        assert prev == expected
+        assert bp.bits() == ceil_log2(i + 1)
+        assert bp.is_quart()
     }
-    assert saw_1 && saw_2 && saw_3
-    assert bp.bits() == DEFAULT_BIOME_DIRECT_BITS
+    assert bp.set_at_with_direct_bits(0, 1256u32, 11u8) == 1192u32
+    assert bp.bits() == 11u8
+    assert bp.is_quart()
+    assert bp.get_at(0) == 1256u32
+    assert bp.get_at(63) == 1255u32
+    assert bp.set(0, 0, 0, 4096u32) == 1256u32
+    assert bp.bits() == 13u8
+    assert bp.get_at(0) == 4096u32
+    assert bp.get_at(63) == 1255u32
 
     // Check indirect 1-bit wire expansion emits exactly 64 BE u64 longs (4096 entries)
     let bp1 = BiomePalette.single(5u32)
@@ -584,35 +586,36 @@ test "SIMD light checks, set_x4, hash_fnv1a, and quart biome expansion parity" {
     let h = naive_fnv1a_section(s1)
     assert s1.blocks.hash_fnv1a(0xcbf29ce484222325u64, 0x100000001b3u64) == h
 
-    // Quart biome expansion exact word check for Indirect bits = 1, 2, 3 and Direct bits = 9
-    let counts: [u32; 4] = [2u32, 4u32, 8u32, 16u32]
-    for ci in 0..4 {
-        let n = counts[ci]
+    // Decode every expanded entry, including lookup-bearing widths 7 and 8
+    // reached through repeated edits, and the first direct width.
+    for width in 1u64..=9u64 {
+        let n = if width == 9 { 257u64 } else { 1u64 << width }
         let bp = BiomePalette.single(100u32)
-        for q in 0..64u64 {
-            let b = 100u32 + (q.to_u32() % n)
-            let _ = bp.set(q & 3u64, (q >> 4u64) & 3u64, (q >> 2u64) & 3u64, b)
+        for q in 0..n {
+            let _ = bp.set_at_with_direct_bits(q % 64, 100u32 + q.to_u32(), 9u8)
         }
         let encoded = std.bytes.Bytes.new()
         bp.encode_wire(mut encoded)
         let bbits = bp.bits()
-        if ci < 3 {
-            assert bbits == (ci + 1).to_u8()
-        } else {
-            assert bbits == 9u8
-        }
+        assert bbits == width.to_u8()
+        assert bp.is_quart()
         let raw = encoded.view_of()
+        assert raw[0] == bbits
         let pos: u64 = 1u64
-        let is_direct = ci == 3
-        let pal: Vec<u32> = Vec.with_capacity(n.to_u64())
+        let is_direct = width == 9
+        let pal: Vec<u32> = []
         if !is_direct {
-            let _plen = raw[pos] // varint len < 128
-            pos += 1u64
-            for _ in 0..n {
-                pal.push(raw[pos].to_u32())
-                pos += 1u64
+            let (plen, start) = decode_vi(raw, pos)
+            assert plen.to_u64() == n
+            pos = start
+            for i in 0..n {
+                let (id, next) = decode_vi(raw, pos)
+                assert id == 100u32 + i.to_u32()
+                pal.push(id)
+                pos = next
             }
         }
+        assert encoded.len() == bp.serialized_size()
         let vpl = 64u64 / bbits.to_u64()
         let mask = (1u64 << bbits.to_u64()) - 1u64
         let words = xb_math.packed_u64_len(bbits.to_u32(), 4096u64)
@@ -631,7 +634,9 @@ test "SIMD light checks, set_x4, hash_fnv1a, and quart biome expansion parity" {
                 let lx = idx & 15u64
                 let lz = (idx >> 4u64) & 15u64
                 let ly = (idx >> 8u64) & 15u64
-                let exp = bp.get(lx >> 2u64, ly >> 2u64, lz >> 2u64)
+                let q = biome_quart_index(lx >> 2u64, ly >> 2u64, lz >> 2u64)
+                let exp = if q >= n { 100u32 } else { 100u32 + (q + ((n - 1 - q) / 64) * 64).to_u32() }
+                assert bp.get_at(q) == exp
                 assert got == exp
                 idx += 1u64
             }

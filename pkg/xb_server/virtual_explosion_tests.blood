@@ -1,0 +1,128 @@
+namespace xb_server
+
+priv fn blast_test_player(mut srv: ServerState) -> i32 needs { xb_net.NetTransport, xb_plugins.HotLoader } {
+    let items = """
+    {"items":[
+      {"id":0,"name":"minecraft:air","class":"AirItem","max_stack_size":64,"components":"{}"},
+      {"id":1,"name":"minecraft:netherite_boots","class":"ArmorItem","max_stack_size":1,"components":"{}"},
+      {"id":2,"name":"minecraft:netherite_leggings","class":"ArmorItem","max_stack_size":1,"components":"{}"},
+      {"id":3,"name":"minecraft:netherite_chestplate","class":"ArmorItem","max_stack_size":1,"components":"{}"},
+      {"id":4,"name":"minecraft:netherite_helmet","class":"ArmorItem","max_stack_size":1,"components":"{}"}
+    ]}
+    """
+    let reg = xb_data.ItemRegistry.parse(std.bytes.of_str(items).view_of(), "mem:armor.json") catch {
+        err => { let _ = err; assert false; return -1i32 },
+    }
+    srv.item_components = load_item_components(reg)
+    srv.item_registry = .Some(move reg)
+    assert srv.hot_plugins.load_plugin("vp1", "sim://vp1.so", srv.tick, srv.play_conns.len()) is .Ok(_)
+    virtual_apply(mut srv, "vp1", .Spawn {
+        key: "jumper", name: "Jumper", world: "world",
+        x: 10.5, y: 96.0, z: 8.5, yaw: 0.0f32, pitch: 0.0f32, health: 20.0f32, listed: false,
+    })
+    vp_entity_id_for(srv, "vp1", "jumper") ?? -1i32
+}
+
+priv fn blast_test_netherite(mut vp: VirtualPlayerEntry) {
+    for slot in 2u64..6u64 {
+        vp.equipment[slot] = xb_menu.ItemStack.new(slot.to_u32() - 1u32, 1u8, 1u8)
+    }
+}
+
+test "virtual mace burst ignores netherite while ordinary knockback still sees it" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(lay), HotLoader.VirtualPlayerMock } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        let eid = blast_test_player(mut srv)
+        for gear in 0u8..3u8 {
+            let .Some(vp) = srv.virtual_players.entries.remove(eid) else { assert false; return }
+            if gear == 1u8 { blast_test_netherite(mut vp) }
+            if gear == 2u8 { xb_menu.set_enchant(mut vp.equipment[4], .BlastProtection, 4u8) }
+            vp.vy = -0.5
+            vp.fall_distance = 4.0
+            srv.virtual_players.entries.insert(eid, move vp)
+            vp_mace_impact(mut srv, eid, -1i32, 9.0, 96.0, 8.5, true, 0.7f32)
+            let .Some(lifted) = srv.virtual_players.entries.get_view(eid) else { assert false; return }
+            let expected = if gear == 2u8 { 0.29 } else { 0.71 }
+            assert (lifted.vy - expected).abs() < 0.000001
+            assert lifted.impulse_y == .Some(96.0) && lifted.fall_distance == 0.0
+        }
+        virtual_apply(mut srv, "vp1", .Spawn {
+            key: "punch", name: "Punch", world: "world",
+            x: 9.0, y: 96.0, z: 8.5, yaw: -90.0f32, pitch: 0.0f32, health: 20.0f32, listed: false,
+        })
+        let .Some(attacker) = vp_entity_id_for(srv, "vp1", "punch") else { assert false; return }
+        let .Some(att) = srv.virtual_players.entries.remove(attacker) else { assert false; return }
+        att.ticks_since_attack = 100u32
+        let .Some(target) = srv.virtual_players.entries.get_view(eid) else { assert false; return }
+        let (melee, _, _) = vp_resolve_virtual_vs_virtual(srv, att, target)
+        assert (melee.kb_vx - 0.24).abs() < 0.000001
+        vp_smash_ring(mut srv, att, -1i32, 9.0, 96.0, 8.5, false)
+        assert srv.virtual_players.entries.get_view(eid) is .Some(pushed) && (pushed.vx - 0.84).abs() < 0.000001
+    }
+    std.sync.Shared.release_mutex(move lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "virtual own wind charge scales only the added impulse and caps stacked blast protection" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(lay), HotLoader.VirtualPlayerMock } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        let eid = blast_test_player(mut srv)
+        let .Some(vp) = srv.virtual_players.entries.remove(eid) else { assert false; return }
+        blast_test_netherite(mut vp)
+        let charge = Blast.normal(vp.dim, vp.x, vp.y, vp.z, 1.2f32)
+        charge.style = .WindSmall
+        charge.hurts = false
+        charge.attacker = eid
+        charge.knockback = 1.22
+        vp.vy = 0.1
+        vp_blast_detached_actor(mut srv, mut vp, charge)
+        assert (vp.vy - 1.32).abs() < 0.000001 && vp.impulse_y == .Some(96.0)
+        xb_menu.set_enchant(mut vp.equipment[2], .BlastProtection, 2u8)
+        xb_menu.set_enchant(mut vp.equipment[4], .BlastProtection, 2u8)
+        vp_blast_detached_actor(mut srv, mut vp, charge)
+        assert (vp.vy - 1.808).abs() < 0.000001
+        xb_menu.set_enchant(mut vp.equipment[5], .BlastProtection, 4u8)
+        vp.impulse_y = .None
+        vp.on_ground = true
+        vp.vy = 0.0
+        vp_blast_detached_actor(mut srv, mut vp, charge)
+        assert vp.vy == 0.0 && vp.on_ground && vp.impulse_y.is_none()
+        assert vp.health == 20.0f32 && vp.hurt_invuln_ticks == 0u8
+    }
+    std.sync.Shared.release_mutex(move lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "virtual own crystal scales damage before armor but pushes independently of difficulty" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(lay), HotLoader.VirtualPlayerMock } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        let eid = blast_test_player(mut srv)
+        let .Some(vp) = srv.virtual_players.entries.remove(eid) else { assert false; return }
+        blast_test_netherite(mut vp)
+        xb_menu.set_enchant(mut vp.equipment[4], .BlastProtection, 4u8)
+        let crystal = Blast.normal(vp.dim, 1.5, 96.0, 8.5, 6.0f32)
+        crystal.attacker = eid
+        crystal.direct_kind = "end_crystal"
+        srv.stage8.difficulty = 0u8
+        vp_blast_detached_actor(mut srv, mut vp, crystal)
+        assert vp.health == 20.0f32 && vp.hurt_invuln_ticks == 0u8
+        // Nine blocks from a power-six crystal: 25% impact, 40% retained push.
+        assert ((vp.vx * vp.vx + vp.vy * vp.vy).sqrt() - 0.1).abs() < 0.000001
+        srv.stage8.difficulty = 3u8
+        let est = vp_estimate_explosion_damage_dim(srv, vp.dim, crystal.x, crystal.y, crystal.z, crystal.radius,
+            vp_bounding_box(vp), vp_armor_profile(srv, vp, .Explosion, 0.0f32))
+        vp_blast_detached_actor(mut srv, mut vp, crystal)
+        let raw = 14.125f32 * 1.5f32
+        let damage = raw * (1.0f32 - (20.0f32 - raw / 5.0f32) / 25.0f32) * 0.68f32
+        assert (est - damage).abs() < 0.0001f32 && (20.0f32 - vp.health - damage).abs() < 0.0001f32
+        assert ((vp.vx * vp.vx + vp.vy * vp.vy).sqrt() - 0.2).abs() < 0.000001
+    }
+    std.sync.Shared.release_mutex(move lay)
+    std.sync.Shared.release_mutex(move hub)
+}

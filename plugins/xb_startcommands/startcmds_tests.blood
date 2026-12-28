@@ -1,7 +1,7 @@
 namespace xb_startcommands
 
-test "abi_version matches HOT_ABI_VERSION" {
-    assert abi_version() == xb_api.HOT_ABI_VERSION
+test "abi_version matches HOT_ABI_VERSION_SCHEMA" {
+    assert abi_version() == xb_api.HOT_ABI_VERSION_SCHEMA
 }
 
 test "parse_rule handles delay, first-join, run-as-player, perm, and slashes" {
@@ -96,9 +96,11 @@ test "join commands substitute PLAYER, honor first-join f;, and gate perm=" {
     ctx.actor_op_level = 0u8
     assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
     assert ctx.flags.lookup("seen:alice") is .Some(seen1) && seen1
-    assert ctx.actions.len() == 2
-    assert ctx.actions[0] is .RunConsoleCommand { command } && command == "say Welcome Alice!"
-    assert ctx.actions[1] is .ScheduleAfter { delay_ticks, tag } && delay_ticks == 40u64 && tag == "sc:1"
+    assert ctx.actions.len() == 3
+    assert ctx.actions[0] is .SavePluginData { key, value, .. }
+        && key == "seen.uuid-alice" && value == "1"
+    assert ctx.actions[1] is .RunConsoleCommand { command } && command == "say Welcome Alice!"
+    assert ctx.actions[2] is .ScheduleAfter { delay_ticks, tag } && delay_ticks == 40u64 && tag == "sc:1"
     assert ctx.kv.get_view("pend:sc:1") is .Some(pv) && pv == "tell Alice enjoy uuid-alice"
 
     // Second join by Alice (different casing!) with explicit vip.greet flag:
@@ -120,9 +122,11 @@ test "join commands substitute PLAYER, honor first-join f;, and gate perm=" {
     ctx.actor_op_level = 2u8
     assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
     assert ctx.flags.lookup("seen:bob") is .Some(seen2) && seen2
-    assert ctx.actions.len() == 3
-    assert ctx.actions[0] is .RunConsoleCommand { command } && command == "say Welcome Bob!"
-    assert ctx.actions[2] is .RunConsoleCommand { command } && command == "say VIP Bob arrived"
+    assert ctx.actions.len() == 4
+    assert ctx.actions[0] is .SavePluginData { key, value, .. }
+        && key == "seen.uuid-bob" && value == "1"
+    assert ctx.actions[1] is .RunConsoleCommand { command } && command == "say Welcome Bob!"
+    assert ctx.actions[3] is .RunConsoleCommand { command } && command == "say VIP Bob arrived"
 }
 
 test "ajstartcommands add list reload clear runstart and op check" {
@@ -259,13 +263,13 @@ priv fn run_startcmds_fuzz_ops(ops: [u8]) -> (u64, u64, u64, u64) {
             let expect_first = !seen_local[p_idx]
             ctx.prepare_event(xb_api.HOT_EVENT_PLAYER_JOIN, step, 1u64)
             ctx.actor_name = pname
-            ctx.actor_uuid = "u"
+            ctx.actor_uuid = xb_api.own_str("u-$p_idx")
             assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
             if expect_first {
                 seen_local[p_idx] = true
-                assert ctx.actions.len() == 2
+                assert ctx.actions.len() == 3
                 executed += 1u64
-                if ctx.actions[1] is .ScheduleAfter { tag, .. } {
+                if ctx.actions[2] is .ScheduleAfter { tag, .. } {
                     pending_tags.push(xb_api.own_str(tag))
                 }
             } else {
@@ -332,40 +336,44 @@ test "fuzz startcommands queue first-join and reload invariants" (seed: u64, mut
     assert r1 == r2
 }
 
-test "refuses p; rules, validates actor_name, and caps pending queue at 256" {
+test "routes join p; rules safely, refuses start p; rules, validates actor_name, and caps pending queue at 256" {
     let ctx = xb_api.HotPluginContext.new("xb_startcommands")
     ctx.prepare_event(xb_api.HOT_EVENT_LOAD, 0u64, 0u64)
     assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
 
-    // p; / player; rules refused cleanly in add_rule and admin command
-    assert !add_rule(mut ctx, KEY_JOIN_CMDS, "p;say hi")
+    // p; / player; rules refused cleanly for start rules (no player actor at boot),
+    // accepted for join rules via safe host-routed player permission path.
     assert !add_rule(mut ctx, KEY_START_CMDS, "player;say hi")
+    assert add_rule(mut ctx, KEY_JOIN_CMDS, "p;say hi")
     ctx.prepare_event(xb_api.HOT_EVENT_COMMAND, 1u64, 1u64)
     ctx.actor_op_level = 2u8
-    ctx.text_arg = xb_api.own_str("/ajstartcommands addjoin p;say hi")
+    ctx.text_arg = xb_api.own_str("/ajstartcommands addstart p;say hi")
     assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
     assert ctx.reply_text.contains("Refused")
-    assert list_len(ctx, KEY_JOIN_CMDS) == 0u64
+    assert list_len(ctx, KEY_START_CMDS) == 0u64
 
-    // Pre-existing p; rule in list is skipped on dispatch (no silent console escalation)
-    ctx.lists.insert(xb_api.own_str(KEY_JOIN_CMDS), [xb_api.own_str("p;say escalated"), xb_api.own_str("say welcome {PLAYER}")])
+    // Pre-existing p; rule routes through safe __xb_as_player__ prefix (never bare console)
+    ctx.lists.insert(xb_api.own_str(KEY_JOIN_CMDS), [xb_api.own_str("p;say scoped"), xb_api.own_str("say welcome {PLAYER}")])
     assert !is_valid_player_name("Alice;stop")
     assert !is_valid_player_name("A_VERY_LONG_PLAYER_NAME")
     assert !is_valid_player_name("")
     assert is_valid_player_name("Alice_123")
 
-    // Invalid actor_name skips {PLAYER} interpolation and p; rule is skipped
+    // Invalid actor_name skips {PLAYER} interpolation; actor_id == 0 skips p; rule
     ctx.prepare_event(xb_api.HOT_EVENT_PLAYER_JOIN, 2u64, 1u64)
+    ctx.actor_id = 0u64
     ctx.actor_name = xb_api.own_str("Alice\nstop")
     assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
     assert ctx.actions.is_empty()
 
-    // Valid actor_name runs only the non-p; rule
+    // Valid actor_name + actor_id runs scoped p; rule and console rule
     ctx.prepare_event(xb_api.HOT_EVENT_PLAYER_JOIN, 3u64, 1u64)
+    ctx.actor_id = 7u64
     ctx.actor_name = xb_api.own_str("Alice")
     assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
-    assert ctx.actions.len() == 1
-    assert ctx.actions[0] is .RunConsoleCommand { command } && command == "say welcome Alice"
+    assert ctx.actions.len() == 3u64
+    assert ctx.actions[1] is .RunConsoleCommand { command } && command == "__xb_as_player__:7:say scoped"
+    assert ctx.actions[2] is .RunConsoleCommand { command } && command == "say welcome Alice"
 
     // Pending queue cap at MAX_PENDING_TASKS (256)
     for _ in 0u64..(MAX_PENDING_TASKS + 10u64) {

@@ -996,6 +996,146 @@ priv fn sp_trader_spawn(mut srv: ServerState) -> bool needs { xb_net.NetTranspor
 // Skeleton trap horses (`ServerLevel.tickThunder` trap + `SkeletonTrapGoal`)
 // ---------------------------------------------------------------------------
 
+/// Sets the authoritative skeleton trap flag and elapsed timer for a skeleton
+/// horse, keeping `mob_nbt_extra`, `srv.stage6.trap_horses`, and `trap_world` aligned.
+pub fn special_set_skeleton_trap(
+    mut srv: ServerState,
+    ueid: u32,
+    armed: bool,
+    trap_time: i32,
+) {
+    let c = match srv.stage8.mob_nbt_extra.remove(ueid) {
+        .Some(old) => old,
+        .None => xb_nbt.NbtCompound.new(),
+    }
+    let _ = c.remove("Trap")
+    if armed {
+        let clamped = if trap_time < 0i32 { 0i32 } else { trap_time }
+        c.put_bool("SkeletonTrap", true)
+        c.put_int("SkeletonTrapTime", clamped)
+        srv.stage8.mob_nbt_extra.insert(ueid, move c)
+        let elapsed = clamped.to_u64()
+        let start_tick = if srv.tick >= elapsed { srv.tick - elapsed } else { 0u64 }
+        srv.stage6.trap_horses.insert(ueid, start_tick)
+        let hdim = srv.stage8.entity_dims.lookup(ueid.cast_signed()) ?? srv.active_dim
+        srv.stage6.trap_world.insert(ueid, hdim)
+        let (hx, hy, hz) = srv.stage8.mobs.pos_of(ueid) ?? (0.0, 0.0, 0.0)
+        queue_plugin_trap_armed(mut srv, hdim, ueid, hx, hy, hz, clamped)
+    } else {
+        c.put_bool("SkeletonTrap", false)
+        c.put_int("SkeletonTrapTime", 0i32)
+        srv.stage8.mob_nbt_extra.insert(ueid, move c)
+        let _ = srv.stage6.trap_horses.remove(ueid)
+    }
+}
+
+priv fn sp_record_trap_descendant(mut srv: ServerState, root_eid: u32, child_eid: u32) {
+    srv.stage6.trap_root_of.insert(child_eid, root_eid)
+    let list = match srv.stage6.trap_descendants.remove(root_eid) {
+        .Some(old) => old,
+        .None => Vec.with_capacity(8u64),
+    }
+    list.push(child_eid)
+    srv.stage6.trap_descendants.insert(root_eid, move list)
+}
+
+/// Owner/world-scoped cleanup for a sprung or armed trap horse and its recorded
+/// rider/horse descendants. Only entities belonging to `root_eid` in `expected_dim`
+/// are removed; unrelated entities and sentinels are never touched.
+pub fn special_cleanup_trap_lineage(
+    mut srv: ServerState,
+    root_eid: u32,
+    expected_dim: u8,
+) -> u64 needs { xb_net.NetTransport } {
+    if srv.stage6.trap_world.lookup(root_eid) is .Some(recorded_dim) {
+        if recorded_dim != expected_dim {
+            return 0u64
+        }
+    } else if srv.stage8.mobs.contains(root_eid) {
+        let cur_dim = srv.stage8.entity_dims.lookup(root_eid.cast_signed()) ?? 0u8
+        if cur_dim != expected_dim {
+            return 0u64
+        }
+    } else {
+        return 0u64
+    }
+    let removed: u64 = 0u64
+    if srv.stage6.trap_descendants.remove(root_eid) is .Some(children) {
+        for i in 0..children.len() {
+            let cid = children[i]
+            let _ = srv.stage6.trap_root_of.remove(cid)
+            if !srv.stage8.mobs.contains(cid) {
+                continue
+            }
+            let cdim = srv.stage8.entity_dims.lookup(cid.cast_signed()) ?? 0u8
+            if cdim != expected_dim {
+                continue
+            }
+            sp_remove_mob(mut srv, cid)
+            removed += 1u64
+        }
+    }
+    let _ = srv.stage6.trap_horses.remove(root_eid)
+    let _ = srv.stage6.trap_world.remove(root_eid)
+    if srv.stage8.mobs.contains(root_eid) {
+        let rdim = srv.stage8.entity_dims.lookup(root_eid.cast_signed()) ?? 0u8
+        if rdim == expected_dim {
+            sp_remove_mob(mut srv, root_eid)
+            removed += 1u64
+        }
+    }
+    removed
+}
+
+/// Synchronizes skeleton trap state from a summon or merge NBT compound.
+/// Non-skeleton-horse entities are never armed and are removed if present.
+pub fn special_sync_skeleton_trap(
+    mut srv: ServerState,
+    ueid: u32,
+    comp: xb_nbt.NbtCompound,
+) {
+    match srv.stage8.mobs.kind_of(ueid) {
+        .Some(.SkeletonHorse) => {},
+        _ => {
+            let _ = srv.stage6.trap_horses.remove(ueid)
+            return
+        },
+    }
+    let armed = match comp.get_bool("SkeletonTrap") {
+        .Some(v) => v,
+        .None => match comp.get_byte("SkeletonTrap") {
+            .Some(b) => b != 0i8,
+            .None => match comp.get_bool("Trap") {
+                .Some(v2) => v2,
+                .None => match comp.get_byte("Trap") {
+                    .Some(b2) => b2 != 0i8,
+                    .None => false,
+                },
+            },
+        },
+    }
+    let trap_time: i32 = if !armed {
+        0i32
+    } else {
+        match comp.get_int("SkeletonTrapTime") {
+            .Some(v) => if v < 0i32 { 0i32 } else { v },
+            .None => match comp.get_long("SkeletonTrapTime") {
+                .Some(lv) => {
+                    if lv < 0i64 {
+                        0i32
+                    } else if lv > std.i32.MAX.to_i64() {
+                        std.i32.MAX
+                    } else {
+                        lv.to_i32()
+                    }
+                },
+                .None => 0i32,
+            },
+        }
+    }
+    special_set_skeleton_trap(mut srv, ueid, armed, trap_time)
+}
+
 pub fn special_spawn_storm_trap_horse(
     mut srv: ServerState,
     x: f64,
@@ -1003,19 +1143,16 @@ pub fn special_spawn_storm_trap_horse(
     z: f64,
 ) needs { xb_net.NetTransport } {
     let eid = srv.stage8.mobs.spawn_mob(.SkeletonHorse, x, y, z)
-    let c = xb_nbt.NbtCompound.new()
-    c.put_bool("Trap", true)
-    srv.stage8.mob_nbt_extra.insert(eid, move c)
+    special_set_skeleton_trap(mut srv, eid, true, 0i32)
     sp_announce(mut srv, eid, .SkeletonHorse, x, y, z)
-    srv.stage6.trap_horses.insert(eid, srv.tick)
 }
 
-priv fn sp_has_nearby_player(srv: ServerState, x: f64, y: f64, z: f64, distance: f64) -> bool {
+priv fn sp_has_nearby_player(srv: ServerState, dim: u8, x: f64, y: f64, z: f64, distance: f64) -> bool {
     let ids = snapshot_play_conns(srv)
     let d2 = distance * distance
     for i in 0..ids.len() {
         let cid = ids[i]
-        if s8_dim_to_u8(stage10_player_dim(srv.stage10, cid)) != 0u8 {
+        if s8_dim_to_u8(stage10_player_dim(srv.stage10, cid)) != dim {
             continue
         }
         if srv.sessions.get_view(cid) is .Some(ps) {
@@ -1062,7 +1199,15 @@ priv fn sp_tick_traps(mut srv: ServerState) needs { xb_net.NetTransport } {
             let _ = srv.stage6.trap_horses.remove(ueid)
             continue
         }
-        if !smp_extra_get_bool(srv, ueid, "Trap") {
+        match srv.stage8.mobs.kind_of(ueid) {
+            .Some(.SkeletonHorse) => {},
+            _ => {
+                let _ = srv.stage6.trap_horses.remove(ueid)
+                continue
+            },
+        }
+        let is_armed = smp_extra_get_bool(srv, ueid, "SkeletonTrap") || smp_extra_get_bool(srv, ueid, "Trap")
+        if !is_armed {
             let _ = srv.stage6.trap_horses.remove(ueid)
             continue
         }
@@ -1070,24 +1215,43 @@ priv fn sp_tick_traps(mut srv: ServerState) needs { xb_net.NetTransport } {
             let _ = srv.stage6.trap_horses.remove(ueid)
             continue
         }
-        if sp_has_nearby_player(srv, x, y, z, 10.0f64) {
+        let hdim = srv.stage8.entity_dims.lookup(ueid.cast_signed()) ?? 0u8
+        let trap_time: i32 = match smp_extra_get_i32(srv, ueid, "SkeletonTrapTime") {
+            .Some(v) => if v < 0i32 { 0i32 } else { v },
+            .None => {
+                if srv.tick >= spawn_tick {
+                    let d = srv.tick - spawn_tick
+                    if d > std.i32.MAX.to_u64() { std.i32.MAX } else { d.to_i32() }
+                } else {
+                    0i32
+                }
+            },
+        }
+        if sp_has_nearby_player(srv, hdim, x, y, z, 10.0f64) {
             let _ = srv.stage6.trap_horses.remove(ueid)
-            sp_spring_trap(mut srv, ueid, x, y, z)
-        } else if srv.tick >= spawn_tick && (srv.tick - spawn_tick) >= 18000u64 {
-            let _ = srv.stage6.trap_horses.remove(ueid)
-            sp_remove_mob(mut srv, ueid)
+            sp_spring_trap(mut srv, ueid, hdim, x, y, z)
+        } else {
+            let next_time = if trap_time < std.i32.MAX { trap_time + 1i32 } else { trap_time }
+            if next_time >= 18000i32 || (srv.tick >= spawn_tick && (srv.tick - spawn_tick) >= 18000u64) {
+                let _ = srv.stage6.trap_horses.remove(ueid)
+                sp_remove_mob(mut srv, ueid)
+            } else {
+                smp_extra_set_i32(mut srv, ueid, "SkeletonTrapTime", next_time)
+            }
         }
     }
 }
 
 priv fn sp_spawn_trap_skeleton(
     mut srv: ServerState,
+    dim: u8,
     x: f64,
     y: f64,
     z: f64,
 ) -> u32 needs { xb_net.NetTransport } {
     let eid = srv.stage8.mobs.spawn_mob(.Skeleton, x, y, z)
-    s8_finalize_spawn_group(mut srv, eid, .Skeleton, 0u8, x, y, z, .Trap, SfGroup.new())
+    s8_set_entity_dim_u8(mut srv, eid.cast_signed(), dim)
+    s8_finalize_spawn_group(mut srv, eid, .Skeleton, dim, x, y, z, .Trap, SfGroup.new())
     sp_announce(mut srv, eid, .Skeleton, x, y, z)
     sp_set_persistent(mut srv, eid)
     sp_set_mob_invuln(mut srv, eid, 60u8)
@@ -1110,15 +1274,19 @@ priv fn sp_spawn_trap_skeleton(
 
 priv fn sp_spawn_trap_horse_rider(
     mut srv: ServerState,
+    dim: u8,
     x: f64,
     y: f64,
     z: f64,
 ) -> u32 needs { xb_net.NetTransport } {
     let heid = srv.stage8.mobs.spawn_mob(.SkeletonHorse, x, y, z)
+    s8_set_entity_dim_u8(mut srv, heid.cast_signed(), dim)
     let c = xb_nbt.NbtCompound.new()
     c.put_bool("Tame", true)
+    c.put_bool("SkeletonTrap", false)
+    c.put_int("SkeletonTrapTime", 0i32)
     srv.stage8.mob_nbt_extra.insert(heid, move c)
-    s8_finalize_spawn(mut srv, heid, .SkeletonHorse, 0u8, x, y, z, .Trap)
+    s8_finalize_spawn(mut srv, heid, .SkeletonHorse, dim, x, y, z, .Trap)
     sp_announce(mut srv, heid, .SkeletonHorse, x, y, z)
     sp_extra_put_bool(mut srv, heid, "Tame", true)
     sp_set_persistent(mut srv, heid)
@@ -1132,8 +1300,17 @@ priv fn sp_spawn_trap_horse_rider(
     heid
 }
 
-priv fn sp_spring_trap(mut srv: ServerState, horse_eid: u32, x: f64, y: f64, z: f64) needs { xb_net.NetTransport } {
-    sp_extra_put_bool(mut srv, horse_eid, "Trap", false)
+priv fn sp_spring_trap(
+    mut srv: ServerState,
+    horse_eid: u32,
+    dim: u8,
+    x: f64,
+    y: f64,
+    z: f64,
+) needs { xb_net.NetTransport } {
+    let root_tags = snapshot_entity_tags_csv(srv, horse_eid)
+    srv.stage6.trap_world.insert(horse_eid, dim)
+    special_set_skeleton_trap(mut srv, horse_eid, false, 0i32)
     sp_extra_put_bool(mut srv, horse_eid, "Tame", true)
     if srv.stage8.mobs.row_of(horse_eid) is .Some(row) {
         if row < srv.stage8.mobs.hot.len() {
@@ -1142,19 +1319,25 @@ priv fn sp_spring_trap(mut srv: ServerState, horse_eid: u32, x: f64, y: f64, z: 
         }
     }
     srv.stage7.lightning_bolts.push(S7LightningBolt {
-        dim: .Overworld,
+        dim: s8_u8_to_dim(dim),
         x: x,
         y: y,
         z: z,
         cause: -1i32,
         visual_only: true,
     })
-    let rider = sp_spawn_trap_skeleton(mut srv, x, y, z)
+    let pairs = std.bytes.Bytes.new()
+    let rider = sp_spawn_trap_skeleton(mut srv, dim, x, y, z)
     let _ = s8_mount_entity(mut srv, rider.cast_signed(), horse_eid.cast_signed())
+    sp_record_trap_descendant(mut srv, horse_eid, rider)
+    pairs.push_str("$horse_eid:$rider")
     for _ in 0..3u64 {
-        let heid = sp_spawn_trap_horse_rider(mut srv, x, y, z)
-        let r2 = sp_spawn_trap_skeleton(mut srv, x, y, z)
+        let heid = sp_spawn_trap_horse_rider(mut srv, dim, x, y, z)
+        let r2 = sp_spawn_trap_skeleton(mut srv, dim, x, y, z)
         let _ = s8_mount_entity(mut srv, r2.cast_signed(), heid.cast_signed())
+        sp_record_trap_descendant(mut srv, horse_eid, heid)
+        sp_record_trap_descendant(mut srv, horse_eid, r2)
+        pairs.push_str(",$heid:$r2")
         let rng = srv.stage8.rng
         let dx = rng.next_double() - rng.next_double()
         let dz = rng.next_double() - rng.next_double()
@@ -1167,4 +1350,5 @@ priv fn sp_spring_trap(mut srv: ServerState, horse_eid: u32, x: f64, y: f64, z: 
             }
         }
     }
+    queue_plugin_trap_sprung(mut srv, dim, horse_eid, root_tags, pairs.into_str_lossy(), 7i64, x, y, z)
 }

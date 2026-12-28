@@ -568,15 +568,56 @@ priv struct PgRegionWork {
     idx: u64,
     cx: i32,
     cz: i32,
+    out_idx: i64,
     slots_idx: [i64; 9],
+    decorated_before: u16,
     chunks: Vec<xb_world_core.ChunkColumn>,
+    outer: OuterReadView,
+    outer_return_slots: Vec<i64>,
+    outer_wg_slots: Vec<u64>,
 }
 
 priv struct PgRegionOut {
+    out_idx: i64,
     slots_idx: [i64; 9],
     chunks: Vec<xb_world_core.ChunkColumn>,
-    center_idx: u64,
-    surface_y: [i16; 256],
+    structures: Vec<StructureKind>,
+    chest_markers: Vec<StructureChestMarker>,
+    outer_return_slots: Vec<i64>,
+    outer_chunks: Vec<OuterReadChunk>,
+}
+
+/// Builds a slim `StructureDataPack` carrying the structure registry fields read
+/// by `decorate_with_structures` (`structures`, `structure_index_by_id`,
+/// `processor_lists`, and `template_cache`), avoiding batch-wide clones of
+/// template pools, biome tags, and structure sets while preserving cached templates.
+priv fn pg_clone_decor_structure_pack(pack: StructureDataPack) -> StructureDataPack {
+    let structures: Vec<StructureDef> = Vec.with_capacity(pack.structures.len())
+    for i in 0u64..pack.structures.len() {
+        structures.push(pack.structures[i].clone())
+    }
+    let processor_lists = if pack.processor_lists.len() == 0u64 {
+        Map.new()
+    } else {
+        pack.processor_lists.clone()
+    }
+    let template_cache = if pack.template_cache.len() == 0u64 {
+        Map.new()
+    } else {
+        pack.template_cache.clone()
+    }
+    StructureDataPack {
+        vanilla_root: pack.vanilla_root.clone(),
+        structure_sets: [],
+        set_index_by_id: Map.new(),
+        structures,
+        structure_index_by_id: pack.structure_index_by_id.clone(),
+        template_pools: Map.new(),
+        processor_lists,
+        biome_tags: Map.new(),
+        template_cache,
+        template_missing: Map.new(),
+    }
 }
 
 priv fn pg_structure_kinds_for_dim(dim: DimensionKind) -> Vec<StructureKind> {
@@ -709,26 +750,33 @@ priv fn pg_sample_biomes_chunk(
 }
 
 /// Exact MC 26.4.1 Overworld Y gradient for `depth` (`y in -64..=320 -> 1.5..-1.5`).
+/// Matches `eval_gradient_264` operation-for-operation in `f32`; evaluates to exact `0.0f32` at `y = 128`.
 @inline(always)
 priv fn pg_overworld_depth_y_grad(by: i32) -> f32 {
-    if by <= -64 {
-        return 1.5f32
+    let clamped = if by < -64 { -64 } else if by > 320 { 320 } else { by }
+    let factor = (-1.5f32 - 1.5f32) / 384.0f32
+    1.5f32 + (clamped - (-64)).to_f32() * factor
+}
+
+/// Resets the R-tree warm-start cursor so biome tie-breaking is independent of chunk order.
+priv fn pg_reset_biome_cursor(mut bsrc: xb_worldgen_noise.BiomeSource264) {
+    let taken = std.mem.replace(mut bsrc.params, .None)
+    if taken is .Some(p) {
+        p.reset_cursor()
+        bsrc.params = .Some(move p)
     }
-    if by >= 320 {
-        return -1.5f32
-    }
-    let t = (by.to_f64() - (-64.0)) / (320.0 - (-64.0))
-    let v = 1.5 + t * (-1.5 - 1.5)
-    v.to_f32()
 }
 
 /// Fills all section 4x4x4 biome palettes of `chunk` using Vanilla 26.4.1 `BiomeSource264`
 /// and returns the primary (center surface) biome ID.
-/// Hoists all 5 Y-independent climate channels (and Overworld `depth` offset) to once per
-/// `(qx, qz)` column — 96x fewer noise evaluations in Overworld with 100% bit-exact parity.
-priv fn pg_eval_biome_field_16(
+/// Hoists all 5 Y-independent climate channels (and Overworld `depth` offset sampled at
+/// `y = 128`, where the Y gradient is exactly `0.0f32`) to once per `(qx, qz)` column —
+/// 96x fewer noise evaluations in Overworld with zero `f32` cancellation drift.
+/// Iterates in exact Vanilla `(si, qx, qy, qz)` order with a per-chunk cursor reset.
+priv fn pg_eval_biome_field_16_at_y(
     opt_df: Option<view xb_worldgen_noise.CompiledDensity264>,
     min_bx: i32,
+    by: i32,
     min_bz: i32,
     mut cache: xb_worldgen_noise.DfEvalCache264,
     mut out: [f32; 16],
@@ -740,50 +788,80 @@ priv fn pg_eval_biome_field_16(
             let row = qz * 4u64
             for qx in 0..4u64 {
                 let bx = min_bx + (qx.to_i32() << 2)
-                out[row + qx] = df.compute_cached(bx, 0, bz, 0.0f32, mut cache)
+                out[row + qx] = df.compute_cached(bx, by, bz, 0.0f32, mut cache)
             }
         }
     }
 }
 
-priv fn pg_populate_vanilla_biomes_cached(
+priv fn pg_eval_biome_field_16(
+    opt_df: Option<view xb_worldgen_noise.CompiledDensity264>,
+    min_bx: i32,
+    min_bz: i32,
+    mut cache: xb_worldgen_noise.DfEvalCache264,
+    mut out: [f32; 16],
+) {
+    pg_eval_biome_field_16_at_y(opt_df, min_bx, 0, min_bz, mut cache, mut out)
+}
+
+/// Computes the compact quart biome palette snapshot for `(cx, cz)` without allocating
+/// any chunk block storage, using exact Vanilla `(si, qx, qy, qz)` order and hoisted
+/// climate channels (Overworld `depth` sampled at `y = 128`).
+priv fn pg_compute_biome_snapshot(
     mut bsrc: xb_worldgen_noise.BiomeSource264,
     rs: xb_worldgen_noise.RandomState264,
-    mut chunk: xb_world_core.ChunkColumn,
+    cx: i32,
+    cz: i32,
+    min_y: i32,
+    sections: u64,
     mut cache: xb_worldgen_noise.DfEvalCache264,
-) -> u32 {
-    let min_qx = chunk.pos.x << 2
-    let min_qz = chunk.pos.z << 2
+) -> ChunkBiomeSnapshot {
+    if sections == 0u64 {
+        return ChunkBiomeSnapshot.empty(cx, cz, min_y)
+    }
+    let min_qx = cx << 2
+    let min_qz = cz << 2
     let min_bx = min_qx << 2
     let min_bz = min_qz << 2
-    let min_qy = chunk.min_y >> 2
-    let sections = chunk.sections.len()
-    let primary: u32 = BIOME_PLAINS
-    let surface_sec = if rs.sea_level >= chunk.min_y {
-        let rel = ((rs.sea_level - chunk.min_y) >> 4).to_u64()
-        if rel < sections { rel } else { sections - 1u64 }
-    } else {
-        0u64
-    }
-    let is_end = bsrc.is_end
-    let is_ow_depth_fast = !is_end && rs.settings_id == "minecraft:overworld" && chunk.min_y == -64
+    let min_qy = min_y >> 2
 
-    if is_end {
-        for qz in 0..4u64 {
+    if bsrc.is_end {
+        let cols: [u32; 16] = [BIOME_PLAINS; 16]
+        let first: u32 = 0u32
+        let uniform = true
+        for qz in 0u64..4u64 {
             let wqz = min_qz + qz.to_i32()
-            for qx in 0..4u64 {
+            for qx in 0u64..4u64 {
                 let wqx = min_qx + qx.to_i32()
                 let bname = bsrc.get_noise_biome_name(wqx, 16, wqz, rs)
                 let bid = biome_id_from_name(bname)
-                for si in 0..sections {
-                    for qy in 0..4u64 {
-                        let _ = chunk.sections[si].set_biome(qx, qy, qz, bid)
-                    }
+                cols[(qz << 2) | qx] = bid
+                if qz == 0u64 && qx == 0u64 {
+                    first = bid
+                } else if bid != first {
+                    uniform = false
                 }
-                if qx == 2u64 && qz == 2u64 { primary = bid }
+
             }
         }
-        return primary
+        if uniform {
+            return ChunkBiomeSnapshot.uniform(cx, cz, min_y, sections, first)
+        }
+        let section_uniform: Vec<u32> = Vec.filled(sections, std.u32.MAX)
+        let quarts: Vec<u32> = Vec.filled(sections * 64u64, 0u32)
+        for si in 0u64..sections {
+            let sb = si << 6
+            for qy in 0u64..4u64 {
+                let yb = sb | (qy << 4)
+                for qz in 0u64..4u64 {
+                    let yzb = yb | (qz << 2)
+                    for qx in 0u64..4u64 {
+                        quarts[yzb | qx] = cols[(qz << 2) | qx]
+                    }
+                }
+            }
+        }
+        return ChunkBiomeSnapshot { cx, cz, min_y, section_count: sections, section_uniform, quarts }
     }
 
     let opt_temp = rs.router_fields.get_view("temperature")
@@ -792,6 +870,7 @@ priv fn pg_populate_vanilla_biomes_cached(
     let opt_eros = rs.router_fields.get_view("erosion")
     let opt_ridg = rs.router_fields.get_view("ridges")
     let opt_depth = rs.router_fields.get_view("depth")
+    let is_ow_depth_fast = rs.settings_id == "minecraft:overworld" && min_y == -64 && opt_depth.is_some()
 
     let temps: [f32; 16] = [0.0f32; 16]
     let vegs: [f32; 16] = [0.0f32; 16]
@@ -806,104 +885,231 @@ priv fn pg_populate_vanilla_biomes_cached(
     pg_eval_biome_field_16(opt_eros, min_bx, min_bz, mut cache, mut eross)
     pg_eval_biome_field_16(opt_ridg, min_bx, min_bz, mut cache, mut ridgs)
     if is_ow_depth_fast {
-        pg_eval_biome_field_16(opt_depth, min_bx, min_bz, mut cache, mut depths0)
+        pg_eval_biome_field_16_at_y(opt_depth, min_bx, 128, min_bz, mut cache, mut depths0)
     } else if opt_depth is .Some(_) {
         cache.reset_graph()
     }
-    let y0_grad = pg_overworld_depth_y_grad(0)
 
-    for qz in 0..4u64 {
-        let bz = min_bz + (qz.to_i32() << 2)
-        let row = qz * 4u64
-        for qx in 0..4u64 {
+    // Reset R-tree warm-start cursor per chunk for order-independent tie-breaking.
+    pg_reset_biome_cursor(mut bsrc)
+
+    let section_uniform: Vec<u32> = Vec.filled(sections, std.u32.MAX)
+    let quarts: Vec<u32> = Vec.filled(sections * 64u64, 0u32)
+    let any_mixed = false
+    for si in 0u64..sections {
+        let base_qy = min_qy + (si.to_i32() << 2)
+        let sec_base = si << 6
+        let sec_first: u32 = 0u32
+        let sec_uni = true
+        for qx in 0u64..4u64 {
             let bx = min_bx + (qx.to_i32() << 2)
-            let qi = row + qx
-            let temp = temps[qi]
-            let veg = vegs[qi]
-            let cont = conts[qi]
-            let eros = eross[qi]
-            let ridg = ridgs[qi]
-            let ow_offset = if is_ow_depth_fast { depths0[qi] - y0_grad } else { 0.0f32 }
-            for si in 0..sections {
-                let base_qy = min_qy + (si.to_i32() << 2)
-                for qy in 0..4u64 {
-                    let wqy = base_qy + qy.to_i32()
-                    let by = wqy << 2
+            for qy in 0u64..4u64 {
+                let by = (base_qy + qy.to_i32()) << 2
+                let ow_grad = if is_ow_depth_fast { pg_overworld_depth_y_grad(by) } else { 0.0f32 }
+                let yoff = sec_base | (qy << 4)
+                for qz in 0u64..4u64 {
+                    let bz = min_bz + (qz.to_i32() << 2)
+                    let qi = qz * 4u64 + qx
                     let depth = if is_ow_depth_fast {
-                        pg_overworld_depth_y_grad(by) + ow_offset
+                        ow_grad + depths0[qi]
                     } else if opt_depth is .Some(ddf) {
                         ddf.compute_cached(bx, by, bz, 0.0f32, mut cache)
                     } else {
                         0.0f32
                     }
-                    let target = xb_worldgen_noise.TargetPoint264.target(temp, veg, cont, eros, depth, ridg)
+                    let target = xb_worldgen_noise.TargetPoint264.target(
+                        temps[qi],
+                        vegs[qi],
+                        conts[qi],
+                        eross[qi],
+                        depth,
+                        ridgs[qi],
+                    )
                     let bname = bsrc.get_noise_biome_name_target(target)
                     let bid = biome_id_from_name(bname)
-                    let _ = chunk.sections[si].set_biome(qx, qy, qz, bid)
-                    if si == surface_sec && qy == 0u64 && qx == 2u64 && qz == 2u64 { primary = bid }
+                    quarts[yoff | (qz << 2) | qx] = bid
+                    if qx == 0u64 && qy == 0u64 && qz == 0u64 {
+                        sec_first = bid
+                    } else if bid != sec_first {
+                        sec_uni = false
+                    }
+
                 }
             }
         }
+        if sec_uni {
+            section_uniform[si] = sec_first
+        } else {
+            any_mixed = true
+        }
     }
-    primary
+    let out_quarts: Vec<u32> = if any_mixed { move quarts } else { [] }
+    ChunkBiomeSnapshot { cx, cz, min_y, section_count: sections, section_uniform, quarts: out_quarts }
 }
 
-/// Computes the 16x16 `prelim_surface` grid, reusing `sc.prelim_cache` populated by
-/// `fill_chunk_vanilla_264` with zero redundant noise evaluations when already valid.
+priv fn pg_populate_vanilla_biomes_cached(
+    mut bsrc: xb_worldgen_noise.BiomeSource264,
+    rs: xb_worldgen_noise.RandomState264,
+    mut chunk: xb_world_core.ChunkColumn,
+    mut cache: xb_worldgen_noise.DfEvalCache264,
+) -> u32 {
+    let snap = pg_compute_biome_snapshot(
+        mut bsrc,
+        rs,
+        chunk.pos.x,
+        chunk.pos.z,
+        chunk.min_y,
+        chunk.sections.len(),
+        mut cache,
+    )
+    snap.apply_to_chunk(rs.sea_level, mut chunk)
+}
+
+/// Loads all 8 surrounding neighbor biome snapshots for `(cx, cz)` from a flat halo grid
+/// covering `[hx0..hx0+hw, hz0..hz0+hh]` into `nb` with zero allocations.
+priv fn pg_load_neighbor_biomes_from_grid(
+    cx: i32,
+    cz: i32,
+    min_y: i32,
+    sec_count: u64,
+    hx0: i32,
+    hz0: i32,
+    hw: u64,
+    snaps: [ChunkBiomeSnapshot],
+    mut nb: SurfaceNeighborBiomes,
+) {
+    nb.begin(cx, cz, min_y, sec_count)
+    loop (dz: i32 = -1) {
+        if dz > 1 { break }
+        loop (dx: i32 = -1) {
+            if dx > 1 { break }
+            if !(dx == 0 && dz == 0) {
+                let gx = (cx + dx - hx0).to_u64()
+                let gz = (cz + dz - hz0).to_u64()
+                nb.set_neighbor_snapshot(dx, dz, snaps[gz * hw + gx])
+            }
+            continue(dx + 1)
+        }
+        continue(dz + 1)
+    }
+}
+
+/// Precomputes compact biome-only snapshots for every chunk in `halo` (`base_halo.grow(1)`),
+/// deterministically ordered by index and parallelized across `num_workers`.
+priv fn pg_compute_biome_halo_snaps(
+    data: VanillaPipelineData,
+    halo: PregenRect,
+    sec_count: u64,
+    num_workers: u64,
+    rs_arc: view std.sync.Shared<xb_worldgen_noise.RandomState264>,
+    bsrc_arc: view std.sync.Shared<xb_worldgen_noise.BiomeSource264>,
+) -> Vec<ChunkBiomeSnapshot> needs { std.tasks.Tasks } {
+    let hw = halo.width().to_u64()
+    let hh = halo.height().to_u64()
+    let hn = hw * hh
+    let hx0 = halo.x0
+    let hz0 = halo.z0
+    if num_workers <= 1u64 || hn <= 4u64 {
+        let bsrc = data.biome_source.clone()
+        let cache = xb_worldgen_noise.DfEvalCache264.new(512)
+        let out: Vec<ChunkBiomeSnapshot> = Vec.with_capacity(hn)
+        for idx in 0u64..hn {
+            let cx = hx0 + (idx % hw).to_i32()
+            let cz = hz0 + (idx / hw).to_i32()
+            let snap = pg_compute_biome_snapshot(mut bsrc, data.rs, cx, cz, data.rs.min_y, sec_count, mut cache)
+            out.push(move snap)
+        }
+        return out
+    }
+    let bw = if num_workers < hn { num_workers } else { hn }
+    let parts = std.tasks.for_n_bounded(bw, bw) { wi =>
+        let (start_i, end_i) = pg_worker_bounds(hn, bw, wi)
+        let local_bsrc = std.sync.Shared.with(bsrc_arc) { bs => bs.clone() }
+        let local_cache = xb_worldgen_noise.DfEvalCache264.new(512)
+        let part: Vec<ChunkBiomeSnapshot> = Vec.with_capacity(end_i - start_i)
+        std.sync.Shared.with(rs_arc) { rs =>
+            for idx in start_i..end_i {
+                let cx = hx0 + (idx % hw).to_i32()
+                let cz = hz0 + (idx / hw).to_i32()
+                let snap = pg_compute_biome_snapshot(mut local_bsrc, rs, cx, cz, rs.min_y, sec_count, mut local_cache)
+                part.push(move snap)
+            }
+        }
+        move part
+    }
+    let out: Vec<ChunkBiomeSnapshot> = Vec.with_capacity(hn)
+    for part in move parts {
+        for snap in move part {
+            out.push(move snap)
+        }
+    }
+    out
+}
+
+/// Bilinearly interpolates 4 chunk-corner preliminary surface heights matching Rust
+/// `noise_chunk.rs::chunk_surface_level` (`az` outer, `ax` inner, `lerp_f32`) and
+/// `surface_system.rs::build_surface` (`floor_f32`).
+priv fn pg_bilinear_prelim_256(c00_i: i32, c10_i: i32, c01_i: i32, c11_i: i32) -> [i32; 256] {
+    let out: [i32; 256] = [0; 256]
+    let c00 = c00_i.to_f32()
+    let c10 = c10_i.to_f32()
+    let c01 = c01_i.to_f32()
+    let c11 = c11_i.to_f32()
+    let inv16: f32 = 1.0f32 / 16.0f32
+    for z in 0u64..16u64 {
+        let az = z.to_f32() * inv16
+        let v0 = xb_worldgen_noise.lerp_f32_263(az, c00, c01)
+        let v1 = xb_worldgen_noise.lerp_f32_263(az, c10, c11)
+        let row = z * 16u64
+        for x in 0u64..16u64 {
+            let ax = x.to_f32() * inv16
+            out[row + x] = xb_worldgen_noise.floor_263_f32(xb_worldgen_noise.lerp_f32_263(ax, v0, v1))
+        }
+    }
+    out
+}
+
+/// Computes the 16x16 `prelim_surface` grid by bilinearly interpolating the 4 chunk corners
+/// `(x0, z0), (x0 + 16, z0), (x0, z0 + 16), (x0 + 16, z0 + 16)` (matching Rust
+/// `noise_chunk.rs::chunk_surface_level` + `surface_system.rs`), reusing `sc.prelim_cache`
+/// corner slots `0, 20, 4, 24` populated by `init_chunk_aquifer_264`.
 priv fn pg_compute_prelim_grid(
     rs: xb_worldgen_noise.RandomState264,
     cx: i32,
     cz: i32,
     mut sc: NoiseChunkScratch,
 ) -> [i32; 256] {
-    let out: [i32; 256] = [rs.min_y; 256]
-    let all_cached = true
-    for gx in 0..4u64 {
-        for gz in 0..4u64 {
-            if !sc.prelim_valid[gx * 5u64 + gz] {
-                all_cached = false
-                break
-            }
-        }
-        if !all_cached { break }
-    }
-    if all_cached {
-        for cz_cell in 0..4u64 {
-            let bz0 = cz_cell << 2
-            for cx_cell in 0..4u64 {
-                let p = sc.prelim_cache[cx_cell * 5u64 + cz_cell]
-                let bx0 = cx_cell << 2
-                for dz in 0..4u64 {
-                    let row = (bz0 + dz) * 16u64 + bx0
-                    out[row] = p
-                    out[row + 1u64] = p
-                    out[row + 2u64] = p
-                    out[row + 3u64] = p
-                }
-            }
-        }
-        return out
-    }
     let nc = NoiseChunk264.for_chunk(cx, cz, rs)
     let min_bx = cx << 4
     let min_bz = cz << 4
-    for cz_cell in 0..4u64 {
-        let bz = min_bz + (cz_cell.to_i32() << 2)
-        for cx_cell in 0..4u64 {
-            let bx = min_bx + (cx_cell.to_i32() << 2)
-            let p = nc.flat_cache_prelim(mut sc, rs, bx, bz)
-            let bz0 = cz_cell << 2
-            let bx0 = cx_cell << 2
-            for dz in 0..4u64 {
-                let row = (bz0 + dz) * 16u64 + bx0
-                out[row] = p
-                out[row + 1u64] = p
-                out[row + 2u64] = p
-                out[row + 3u64] = p
-            }
+    if nc.cell_width == 4 {
+        let c00 = if sc.prelim_valid[0u64] {
+            sc.prelim_cache[0u64]
+        } else {
+            nc.flat_cache_prelim(mut sc, rs, min_bx, min_bz)
         }
+        let c10 = if sc.prelim_valid[20u64] {
+            sc.prelim_cache[20u64]
+        } else {
+            nc.flat_cache_prelim(mut sc, rs, min_bx + 16, min_bz)
+        }
+        let c01 = if sc.prelim_valid[4u64] {
+            sc.prelim_cache[4u64]
+        } else {
+            nc.flat_cache_prelim(mut sc, rs, min_bx, min_bz + 16)
+        }
+        let c11 = if sc.prelim_valid[24u64] {
+            sc.prelim_cache[24u64]
+        } else {
+            nc.flat_cache_prelim(mut sc, rs, min_bx + 16, min_bz + 16)
+        }
+        return pg_bilinear_prelim_256(c00, c10, c01, c11)
     }
-    out
+    let c00 = rs.preliminary_surface_level(min_bx, min_bz)
+    let c10 = rs.preliminary_surface_level(min_bx + 16, min_bz)
+    let c01 = rs.preliminary_surface_level(min_bx, min_bz + 16)
+    let c11 = rs.preliminary_surface_level(min_bx + 16, min_bz + 16)
+    pg_bilinear_prelim_256(c00, c10, c01, c11)
 }
 
 /// Reads the chunk's center surface biome from already-populated 4x4x4 section biomes.
@@ -985,28 +1191,547 @@ priv fn pg_take_region_mtx(
     }
 }
 
+priv struct PgWgSnapshots {
+    ws: Vec<[i32; 256]>,
+    of: Vec<[i32; 256]>,
+}
+
+priv struct PgBaseChunkOut {
+    idx: u64,
+    chunk: xb_world_core.ChunkColumn,
+    prim: u32,
+    wg_ws: [i32; 256],
+    wg_of: [i32; 256],
+}
+
+priv fn pg_blocks_motion_for_resolver(resolver: BlockStateResolver, state: u32) -> bool {
+    if resolver.registry is .Some(reg) {
+        if reg.state_by_id(state) is .Some(sr) {
+            return sr.blocks_motion
+        }
+    }
+    !resolver.is_air(state)
+        && !resolver.is_fluid(state)
+        && state != resolver.short_grass
+        && state != resolver.tall_grass
+        && state != resolver.fern
+        && state != resolver.dead_bush
+        && state != resolver.snow
+        && state != resolver.vine
+        && state != resolver.seagrass
+        && state != resolver.kelp
+        && state != resolver.dandelion
+        && state != resolver.poppy
+        && state != resolver.brown_mushroom
+        && state != resolver.red_mushroom
+        && state != resolver.sugar_cane
+        && state != resolver.lily_pad
+}
+
+/// Computes `WORLD_SURFACE_WG` (`!is_air`) and `OCEAN_FLOOR_WG` (`blocks_motion`)
+/// for a single post-carver chunk column, matching Rust `prime_worldgen_heightmaps`.
+priv fn pg_snapshot_chunk_wg(
+    chunk: xb_world_core.ChunkColumn,
+    resolver: BlockStateResolver,
+) -> ([i32; 256], [i32; 256]) {
+    let min_y = chunk.min_y
+    let ws: [i32; 256] = [min_y; 256]
+    let of: [i32; 256] = [min_y; 256]
+    let sc = chunk.sections.len()
+    let air = resolver.blocks.air
+    let skip_air = air == 0u32
+    for lz in 0u64..16u64 {
+        let row = lz << 4u64
+        for lx in 0u64..16u64 {
+            let col = row + lx
+            let need_ws = true
+            let need_of = true
+            loop (si_p1: u64 = sc) {
+                if si_p1 == 0u64 || (!need_ws && !need_of) {
+                    break
+                }
+                let si = si_p1 - 1u64
+                if skip_air && chunk.sections[si].has_only_air() {
+                    continue(si)
+                }
+                let sec_base = min_y + (si * 16u64).to_i32()
+                loop (ly_p1: u64 = 16u64) {
+                    if ly_p1 == 0u64 {
+                        break
+                    }
+                    let ly = ly_p1 - 1u64
+                    let st = chunk.sections[si].get_block(lx, ly, lz)
+                    if st == air {
+                        continue(ly)
+                    }
+                    let y1 = sec_base + ly.to_i32() + 1
+                    if need_ws && !resolver.is_air(st) {
+                        ws[col] = y1
+                        need_ws = false
+                    }
+                    if need_of && pg_blocks_motion_for_resolver(resolver, st) {
+                        of[col] = y1
+                        need_of = false
+                    }
+                    if !need_ws && !need_of {
+                        break
+                    }
+                    continue(ly)
+                }
+                continue(si)
+            }
+        }
+    }
+    (ws, of)
+}
+
+priv fn pg_fill_region_wg_bufs(
+    wgs: PgWgSnapshots,
+    slots_idx: [i64; 9],
+    min_y: i32,
+    mut wg_ws_buf: Vec<i32>,
+    mut wg_of_buf: Vec<i32>,
+) {
+    for k in 0u64..9u64 {
+        let base = k * 256u64
+        let sidx = slots_idx[k]
+        if sidx >= 0i64 {
+            let si = sidx.to_u64()
+            for i in 0u64..256u64 {
+                wg_ws_buf[base + i] = wgs.ws[si][i]
+                wg_of_buf[base + i] = wgs.of[si][i]
+            }
+        } else {
+            for i in 0u64..256u64 {
+                wg_ws_buf[base + i] = min_y
+                wg_of_buf[base + i] = min_y
+            }
+        }
+    }
+}
+
+priv fn pg_is_surface_extension_biome(bid: u32) -> bool {
+    bid == BIOME_ERODED_BADLANDS
+        || bid == BIOME_FROZEN_OCEAN
+        || bid == BIOME_DEEP_FROZEN_OCEAN
+}
+
+priv fn pg_chunk_needs_ws_wg_refresh(chunk: xb_world_core.ChunkColumn) -> bool {
+    let sc = chunk.sections.len()
+    for si in 0u64..sc {
+        if chunk.sections[si].biomes.single_value() is .Some(bid) {
+            if pg_is_surface_extension_biome(bid) {
+                return true
+            }
+        } else if chunk.sections[si].biomes.is_quart() {
+            for qi in 0u64..64u64 {
+                if pg_is_surface_extension_biome(chunk.sections[si].biomes.get_at(qi)) {
+                    return true
+                }
+            }
+        } else {
+            for ci in 0u64..4096u64 {
+                if pg_is_surface_extension_biome(chunk.sections[si].biomes.get_cell(ci)) {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Refreshes `world_surface_wg` after `SurfaceSystem264.build_surface` (which takes
+/// `world_surface_wg` by value) when eroded badlands pillars, frozen ocean icebergs,
+/// or `clear_unmatched_to_air` may have changed column heights before carving.
+priv fn pg_refresh_ws_wg_if_needed(
+    sys: SurfaceSystem264,
+    chunk: xb_world_core.ChunkColumn,
+    ws_wg: [i32; 256],
+) -> [i32; 256] {
+    if sys.clear_unmatched_to_air || pg_chunk_needs_ws_wg_refresh(chunk) {
+        compute_world_surface_wg(chunk, sys.air_block)
+    } else {
+        ws_wg
+    }
+}
+
+/// Enforces the `±8` origin-chunk reference window for procedural structure placement.
+/// Retained for standalone callers and unit tests; `pregen_rect_vanilla_*` places
+/// procedural structures step-interleaved inside Stage 7 via `decorate_with_structures`.
+priv fn pg_place_procedural_in_radius8(
+    resolver: BlockStateResolver,
+    mut chunk: xb_world_core.ChunkColumn,
+    starts: [StructureStart264],
+    blocks: WorldgenBlocks,
+    pack: Option<view StructureDataPack>,
+    seed: i64,
+) -> (Vec<StructureKind>, Vec<StructureChestMarker>) {
+    let cx = chunk.pos.x
+    let cz = chunk.pos.z
+    let min_bx = cx << 4
+    let min_bz = cz << 4
+    let max_bx = min_bx + 15
+    let max_bz = min_bz + 15
+    let filtered: Vec<StructureStart264> = Vec.new()
+    for i in 0..starts.len() {
+        let st = starts[i]
+        if st.origin_cx >= cx - 8 && st.origin_cx <= cx + 8
+            && st.origin_cz >= cz - 8 && st.origin_cz <= cz + 8
+            && st.is_valid()
+            && st.bbox.intersects_xz(min_bx, min_bz, max_bx, max_bz)
+        {
+            filtered.push(st.clone())
+        }
+    }
+    if filtered.is_empty() {
+        let empty_kinds: Vec<StructureKind> = Vec.new()
+        let empty_markers: Vec<StructureChestMarker> = Vec.new()
+        return (empty_kinds, empty_markers)
+    }
+    place_procedural_chunk_structures_with_loot(resolver, mut chunk, filtered.view_of(), blocks, pack, seed)
+}
+
+priv fn pg_heightmap_flags(state_id: u32, resolver: BlockStateResolver) -> u8 {
+    if resolver.registry is .Some(reg) {
+        let .Some(st) = reg.state_by_id(state_id) else { return 1u8 }
+        if st.is_air {
+            return 0u8
+        }
+        let flags: u8 = 1u8
+        let is_leaves = false
+        let has_fluid = st.liquid
+        if reg.block_by_id(st.block_id) is .Some(blk) {
+            if blk.name.ends_with("_leaves") {
+                is_leaves = true
+            }
+            if !has_fluid {
+                has_fluid = blk.name == "minecraft:seagrass"
+                    || blk.name == "minecraft:tall_seagrass"
+                    || blk.name == "minecraft:kelp"
+                    || blk.name == "minecraft:kelp_plant"
+                    || blk.name == "minecraft:bubble_column"
+            }
+        }
+        if !has_fluid && !st.blocks_motion {
+            if reg.state_props(state_id) is .Some(props) {
+                for i in 0u64..props.len() {
+                    if props[i].0 == "waterlogged" && props[i].1 == "true" {
+                        has_fluid = true
+                        break
+                    }
+                }
+            }
+        }
+        if st.blocks_motion {
+            flags = flags | 2u8
+        }
+        if st.blocks_motion || has_fluid {
+            flags = flags | 4u8
+            if !is_leaves {
+                flags = flags | 8u8
+            }
+        }
+        return flags
+    }
+    if resolver.is_air(state_id) {
+        return 0u8
+    }
+    let is_fluid = resolver.is_fluid(state_id)
+    let blocks_motion = pg_blocks_motion_for_resolver(resolver, state_id)
+    let flags: u8 = 1u8
+    if blocks_motion {
+        flags = flags | 2u8
+    }
+    if blocks_motion || is_fluid {
+        flags = flags | 4u8
+        if !resolver.is_leaf_state(state_id) {
+            flags = flags | 8u8
+        }
+    }
+    flags
+}
+
+/// Computes `world_surface`, `ocean_floor`, `motion_blocking`, `motion_blocking_no_leaves`, and
+/// `surface_y` using full `BlockStateResolver` metadata when present, matching
+/// Rust `LiveHeightmaps` and Anvil `encode_final_heightmaps`.
+priv fn pg_compute_surface_and_heightmaps_with_resolver(
+    mut chunk: xb_world_core.ChunkColumn,
+    blocks: WorldgenBlocks,
+    resolver: BlockStateResolver,
+) -> [i16; 256] {
+    let surface_y: [i16; 256] = [chunk.min_y.to_i16(); 256]
+    let sections_len = chunk.sections.len()
+    let min_y = chunk.min_y
+    let air = blocks.air
+    let skip_air = air == 0u32
+    let top_si_p1 = loop (si_p1: u64 = sections_len) {
+        if si_p1 == 0u64 {
+            break 0u64
+        }
+        let si = si_p1 - 1u64
+        if !skip_air || !chunk.sections[si].has_only_air() {
+            break si_p1
+        }
+        continue(si)
+    }
+    let known: Map<u32, u8> = Map.new()
+    for lz in 0u64..16u64 {
+        for lx in 0u64..16u64 {
+            let ws_off: u32 = 0u32
+            let mb_off: u32 = 0u32
+            let nl_off: u32 = 0u32
+            let solid_off: u32 = 0u32
+            let found_solid = false
+            let missing: u8 = 15u8
+            loop (si_plus_1: u64 = top_si_p1) {
+                if si_plus_1 == 0u64 || missing == 0u8 {
+                    break
+                }
+                let si = si_plus_1 - 1u64
+                if skip_air && chunk.sections[si].has_only_air() {
+                    continue(si)
+                }
+                loop (ly_plus_1: u64 = 16u64) {
+                    if ly_plus_1 == 0u64 {
+                        break
+                    }
+                    let ly = ly_plus_1 - 1u64
+                    let st = chunk.sections[si].get_block(lx, ly, lz)
+                    if st == air {
+                        continue(ly)
+                    }
+                    let flags = match known.lookup(st) {
+                        .Some(f) => f,
+                        .None => {
+                            let f = pg_heightmap_flags(st, resolver)
+                            known.insert(st, f)
+                            f
+                        },
+                    }
+                    let hit = flags & missing
+                    if hit != 0u8 {
+                        let off = (si * 16u64 + ly + 1u64).to_u32()
+                        if (hit & 1u8) != 0u8 { ws_off = off }
+                        if (hit & 2u8) != 0u8 {
+                            solid_off = off
+                            found_solid = true
+                        }
+                        if (hit & 4u8) != 0u8 { mb_off = off }
+                        if (hit & 8u8) != 0u8 { nl_off = off }
+                        missing = missing ^ hit
+                        if missing == 0u8 {
+                            break
+                        }
+                    }
+                    continue(ly)
+                }
+                continue(si)
+            }
+            chunk.world_surface.set_offset(lx, lz, ws_off)
+            chunk.ocean_floor.set_offset(lx, lz, solid_off)
+            chunk.motion_blocking.set_offset(lx, lz, mb_off)
+            chunk.motion_blocking_no_leaves.set_offset(lx, lz, nl_off)
+            let top_solid = if found_solid {
+                min_y + solid_off.to_i32() - 1
+            } else {
+                min_y - 1
+            }
+            surface_y[lz * 16u64 + lx] = top_solid.to_i16()
+        }
+    }
+    surface_y
+}
+
 priv fn pg_decorate_region_item(
     feat_arc: view std.sync.Shared<FeatureDataPack>,
     res_arc: view std.sync.Shared<BlockStateResolver>,
+    wg_arc: view std.sync.Shared<PgWgSnapshots>,
+    proc_arc: view std.sync.Shared<Vec<StructureStart264>>,
+    spack_arc: view std.sync.Shared<StructureDataPack>,
+    min_y: i32,
+    mut worker_res: BlockStateResolver,
     eff_seed: i64,
     dim: DimensionKind,
-    blocks: WorldgenBlocks,
     mut dscratch: DecorationScratch,
+    mut struct_out: StructureDecorationOutput,
+    mut wg_ws_buf: Vec<i32>,
+    mut wg_of_buf: Vec<i32>,
     move item: PgRegionWork,
 ) -> PgRegionOut {
-    let rsl = std.sync.Shared.with(res_arc) { rs => rs.without_registry() }
-    let r = Region3x3.from_chunks(item.cx, item.cz, move item.chunks, dim, rsl.without_registry())
-    std.sync.Shared.with(feat_arc) { fpack =>
-        apply_vanilla_decoration_with_scratch(eff_seed, dim, fpack, rsl, mut r, mut dscratch, true)
+    let outer_count = item.outer.chunks.len()
+    std.sync.Shared.with(wg_arc) { wgs =>
+        pg_fill_region_wg_bufs(wgs, item.slots_idx, min_y, mut wg_ws_buf, mut wg_of_buf)
+        for oi in 0u64..outer_count {
+            let nidx = item.outer_wg_slots[oi]
+            let ows: Vec<i32> = Vec.filled(256u64, min_y)
+            let oof: Vec<i32> = Vec.filled(256u64, min_y)
+            for i in 0u64..256u64 {
+                ows[i] = wgs.ws[nidx][i]
+                oof[i] = wgs.of[nidx][i]
+            }
+            let os = item.outer.chunks.items.slice_mut(oi, oi + 1u64)
+            os[0].has_wg = true
+            os[0].wg_world_surface = move ows
+            os[0].wg_ocean_floor = move oof
+        }
     }
+    let dummy = worker_res.without_registry()
+    let moved_res = std.mem.replace(mut worker_res, move dummy)
+    let r = Region3x3.from_chunks(item.cx, item.cz, move item.chunks, dim, move moved_res)
+    r.decorated_before = item.decorated_before
+    r.outer = move item.outer
+    r.wg_world_surface = std.mem.replace(mut wg_ws_buf, [])
+    r.wg_ocean_floor = std.mem.replace(mut wg_of_buf, [])
+    r.wg_snapshot_valid = true
+    std.sync.Shared.with(feat_arc) { fpack =>
+        std.sync.Shared.with(res_arc) { rref =>
+            std.sync.Shared.with(proc_arc) { ps =>
+                std.sync.Shared.with(spack_arc) { spack =>
+                    decorate_with_structures(
+                        eff_seed,
+                        dim,
+                        fpack,
+                        rref,
+                        mut r,
+                        mut dscratch,
+                        true,
+                        ps.view_of(),
+                        spack,
+                        mut struct_out,
+                    )
+                }
+            }
+        }
+    }
+    let structures: Vec<StructureKind> = []
+    let chest_markers: Vec<StructureChestMarker> = []
+    if item.out_idx >= 0i64 {
+        if !struct_out.placed_kinds.is_empty() {
+            structures = std.mem.replace(mut struct_out.placed_kinds, [])
+        }
+        if !struct_out.chest_markers.is_empty() {
+            chest_markers = std.mem.replace(mut struct_out.chest_markers, [])
+        }
+    }
+    let outer_chunks = r.outer.take_all()
+    wg_ws_buf = std.mem.replace(mut r.wg_world_surface, [])
+    wg_of_buf = std.mem.replace(mut r.wg_ocean_floor, [])
+    let dummy2 = worker_res.without_registry()
+    worker_res = std.mem.replace(mut r.resolver, move dummy2)
     let back = Region3x3.into_chunks(move r)
-    let sy = compute_surface_and_heightmaps(mut back[4], blocks)
     PgRegionOut {
+        out_idx: item.out_idx,
         slots_idx: item.slots_idx,
         chunks: move back,
-        center_idx: item.idx,
-        surface_y: sy,
+        structures: move structures,
+        chest_markers: move chest_markers,
+        outer_return_slots: move item.outer_return_slots,
+        outer_chunks: move outer_chunks,
     }
+}
+
+/// Shared pre-carver body for Stages 3-5 (`Noise` -> `ApplyBiomes` -> `Surface`).
+/// Callers must populate `ctx.neighbors` for `(cx, cz)` beforehand so edge Voronoi zooms
+/// and biome rule specialization match Vanilla/Rust across chunk boundaries.
+priv fn pg_generate_precarver_chunk_vanilla(
+    rs: xb_worldgen_noise.RandomState264,
+    sys: SurfaceSystem264,
+    default_block: u32,
+    default_fluid: u32,
+    blocks: WorldgenBlocks,
+    vein_blocks: OreVeinBlocks,
+    beard: BeardifierGrid264,
+    own_snap: ChunkBiomeSnapshot,
+    mut sc: NoiseChunkScratch,
+    mut local_rule: CompiledSurfaceRule,
+    mut ctx: SurfaceEvalContext,
+    cx: i32,
+    cz: i32,
+) -> (xb_world_core.ChunkColumn, u32, [i32; 256], [i32; 256]) {
+    let ch = fill_chunk_vanilla_264(
+        rs,
+        cx,
+        cz,
+        default_block,
+        default_fluid,
+        blocks.water,
+        blocks.lava,
+        blocks.air,
+        vein_blocks,
+        beard,
+        mut sc,
+    )
+    let pgrid = pg_compute_prelim_grid(rs, cx, cz, mut sc)
+    let prim = own_snap.apply_to_chunk(rs.sea_level, mut ch)
+    let ws_wg = compute_world_surface_wg(ch, sys.air_block)
+    sys.build_surface(mut local_rule, mut ctx, mut ch, pgrid, ws_wg)
+    let ws_wg_post = pg_refresh_ws_wg_if_needed(sys, ch, ws_wg)
+    (move ch, prim, pgrid, ws_wg_post)
+}
+
+/// Shared single-chunk Stages 3-6 body (`Noise` -> `ApplyBiomes` -> `Surface` -> `Carvers`)
+/// used by `live_region.blood` so live generation matches `pregen_rect_vanilla_core` identically.
+priv fn pg_generate_base_chunk_vanilla(
+    data: VanillaPipelineData,
+    eff_seed: i64,
+    dim: DimensionKind,
+    beard: BeardifierGrid264,
+    mycelium: u32,
+    own_snap: ChunkBiomeSnapshot,
+    mut sc: NoiseChunkScratch,
+    mut local_rule: CompiledSurfaceRule,
+    mut ctx: SurfaceEvalContext,
+    mut local_mask: CarvingMask,
+    cx: i32,
+    cz: i32,
+) -> (xb_world_core.ChunkColumn, u32) {
+    let (ch, prim, pgrid, ws_wg) = pg_generate_precarver_chunk_vanilla(
+        data.rs,
+        data.surface_sys,
+        data.default_block,
+        data.default_fluid,
+        data.blocks,
+        data.vein_blocks,
+        beard,
+        own_snap,
+        mut sc,
+        mut local_rule,
+        mut ctx,
+        cx,
+        cz,
+    )
+    let carv_ctx = CarverContext {
+        min_gen_y: ch.min_y,
+        gen_depth: match dim {
+            .Overworld => 384,
+            .Nether => 128,
+            .TheEnd => 256,
+        },
+        sea_level: data.rs.sea_level,
+    }
+    local_mask.clear()
+    generate_carving_mask(eff_seed, dim, cx, cz, carv_ctx, data.carver_pack, mut local_mask)
+    if !local_mask.is_empty() {
+        apply_carving_mask_with_aquifer_and_resolver(
+            dim,
+            mut ch,
+            local_mask,
+            data.blocks,
+            data.rs,
+            mut sc,
+            data.default_fluid,
+            data.blocks.grass_block,
+            mycelium,
+            data.surface_sys,
+            mut local_rule,
+            mut ctx,
+            ws_wg,
+            pgrid,
+            .None,
+            data.resolver,
+        )
+    }
+    (move ch, prim)
 }
 
 /// Computes `world_surface`, `motion_blocking`, `motion_blocking_no_leaves`, and `surface_y[256]`.
@@ -1042,19 +1767,367 @@ priv fn pg_worker_bounds(n: u64, num_workers: u64, wi: u64) -> (u64, u64) {
 // Full Vanilla 26.4.1 Multi-Threaded 12-Stage Pipeline
 // ---------------------------------------------------------------------------
 
+/// Shared Vanilla 26.4.1 12-stage generation pipeline over `rect` using `base_halo = rect.grow(2)`
+/// for Stages 3-6 and `deco_halo = rect.grow(1)` for Stage 7 (matching Rust `decorate_neighbourhood`),
+/// order-independent biome cursor resets + exact `y = 128` depth offset sampling, aquifer-aware
+/// carvers, pure procedural structure starts + `BeardifierGrid264`, 16 disjoint
+/// `vanilla_deco_phase_of` waves with step-interleaved procedural structure placement
+/// (`decorate_with_structures`), and a single final `compute_surface_and_heightmaps` pass
+/// over `rect` only (no `std.sys.Clock` dependency).
+pub fn pregen_rect_vanilla_core(
+    config: PipelineConfig,
+    data: VanillaPipelineData,
+    rect: PregenRect,
+) -> PregenBatchResult needs { std.tasks.Tasks } {
+    let timings = StageTimings.zero()
+    let w = rect.width().to_u64()
+    let h = rect.height().to_u64()
+    let n = w * h
+    if n == 0u64 {
+        return PregenBatchResult {
+            rect,
+            chunks: Vec.new(),
+            timings,
+            generated_count: 0u64,
+        }
+    }
+    let eff_seed = config.worldgen.effective_seed(config.seed)
+    let dim = config.dim
+    let threads = config.threads
+    let x0 = rect.x0
+    let z0 = rect.z0
+    let blocks = data.blocks
+    let resolver = data.resolver
+    let mycelium = resolver.resolve("minecraft:mycelium")
+    let default_block = data.default_block
+    let default_fluid = data.default_fluid
+    let vein_blocks = data.vein_blocks
+    let water = blocks.water
+    let lava = blocks.lava
+    let air = blocks.air
+    let deco_halo = rect.grow(1)
+    // Each decoration center may read two chunks away but only write one.
+    let base_halo = rect.grow(3)
+    let bw = base_halo.width().to_u64()
+    let bh = base_halo.height().to_u64()
+    let bn = bw * bh
+    let bx0 = base_halo.x0
+    let bz0 = base_halo.z0
+    let bx1 = base_halo.x1
+    let bz1 = base_halo.z1
+    let sec_count = (data.rs.height / 16).to_u64()
+    let num_workers = if threads <= 1u64 || bn <= 1u64 {
+        1u64
+    } else if threads < bn {
+        threads
+    } else {
+        bn
+    }
+
+    // Stage 1: StructureStarts metadata + pure procedural StructureStart264s across base_halo.grow(8).
+    let all_starts = pg_build_stage1_vanilla_starts(data.structure_state, rect, threads)
+    let proc_starts = build_procedural_starts_for_rect(
+        data.structure_pack,
+        data.structure_state,
+        data.rs,
+        data.biome_source,
+        eff_seed,
+        dim,
+        base_halo,
+    )
+
+    // Stage 2: StructureReferences (parallel 8-chunk radius lookup into immutable starts).
+    let shared_starts = std.sync.Shared.new(move all_starts)
+    let refs_per_chunk: Vec<Vec<PipelineStructureStart>> = if num_workers == 1u64 {
+        let out: Vec<Vec<PipelineStructureStart>> = Vec.with_capacity(n)
+        std.sync.Shared.with(shared_starts) { st =>
+            for idx in 0..n {
+                let cx = x0 + (idx % w).to_i32()
+                let cz = z0 + (idx / w).to_i32()
+                out.push(pg_collect_refs_from_starts(cx, cz, st.view_of()))
+            }
+        }
+        out
+    } else {
+        let r_workers = if threads < n { threads } else { n }
+        std.tasks.for_n_bounded(n, r_workers) { idx =>
+            let cx = x0 + (idx % w).to_i32()
+            let cz = z0 + (idx / w).to_i32()
+            std.sync.Shared.with(shared_starts) { st =>
+                pg_collect_refs_from_starts(cx, cz, st.view_of())
+            }
+        }
+    }
+    std.sync.Shared.release(move shared_starts)
+
+    // Share immutable runtime data across workers once per batch.
+    let rs_arc = std.sync.Shared.new(data.rs.clone())
+    let bsrc_arc = std.sync.Shared.new(data.biome_source.clone())
+    let rule_arc = std.sync.Shared.new(data.compiled_rule.clone())
+    let sys_arc = std.sync.Shared.new(data.surface_sys.clone())
+    let carv_arc = std.sync.Shared.new(data.carver_pack.clone())
+    let feat_arc = std.sync.Shared.new(data.feature_pack.clone())
+    let spack_arc = std.sync.Shared.new(pg_clone_decor_structure_pack(data.structure_pack))
+    let res_arc = std.sync.Shared.new(resolver.clone())
+    let res_pool: Vec<Option<BlockStateResolver>> = Vec.with_capacity(num_workers)
+    for _ in 0u64..num_workers {
+        res_pool.push(Option.Some(resolver.clone()))
+    }
+    let res_pool_mtx = std.sync.Shared.new_mutex(move res_pool)
+    let proc_arc = std.sync.Shared.new(move proc_starts)
+    let carver_index = CarverRegionIndex.build(eff_seed, dim, data.carver_pack, bx0, bx1, bz0, bz1)
+    let carv_idx_arc = std.sync.Shared.new(move carver_index)
+    let carv_mask_max = data.rs.min_y + (match dim {
+        .Overworld => 384,
+        .Nether => 128,
+        .TheEnd => 256,
+    }) - 8
+
+    // Precompute biome palettes across `base_halo.grow(1)` once so every chunk in
+    // `base_halo` sees all 8 real neighbor biome palettes during Surface and Carvers.
+    let biome_halo = base_halo.grow(1)
+    let bh_x0 = biome_halo.x0
+    let bh_z0 = biome_halo.z0
+    let bh_w = biome_halo.width().to_u64()
+    let biome_snaps = pg_compute_biome_halo_snaps(data, biome_halo, sec_count, num_workers, rs_arc, bsrc_arc)
+
+    // Stages 3-6 across `base_halo = rect.grow(2)` so every pass in `deco_halo` has 9 real chunks.
+    let chunk_slots: Vec<Option<xb_world_core.ChunkColumn>> = Vec.with_capacity(bn)
+    let primary_biomes: Vec<u32> = Vec.with_capacity(bn)
+    let wg_ws_vec: Vec<[i32; 256]> = Vec.with_capacity(bn)
+    let wg_of_vec: Vec<[i32; 256]> = Vec.with_capacity(bn)
+    for _ in 0..bn {
+        chunk_slots.push(Option.None)
+        primary_biomes.push(dim.default_biome_id())
+        wg_ws_vec.push([data.rs.min_y; 256])
+        wg_of_vec.push([data.rs.min_y; 256])
+    }
+    if num_workers == 1u64 {
+        let picker = FluidPicker.new(data.rs.sea_level, default_fluid, water, lava, air)
+        let sc = NoiseChunkScratch.new(picker, data.rs.aquifer_random)
+        let local_rule = data.compiled_rule.clone()
+        let ctx = SurfaceEvalContext.for_rule(local_rule)
+        let local_mask = CarvingMask.new(data.rs.min_y + 1, carv_mask_max)
+        for idx in 0..bn {
+            let cx = bx0 + (idx % bw).to_i32()
+            let cz = bz0 + (idx / bw).to_i32()
+            let beard = std.sync.Shared.with(proc_arc) { ps =>
+                build_beardifier_grid_for_chunk(cx, cz, data.rs.min_y, data.rs.height, ps.view_of())
+            }
+            let own_i = (cz - bh_z0).to_u64() * bh_w + (cx - bh_x0).to_u64()
+            pg_load_neighbor_biomes_from_grid(cx, cz, data.rs.min_y, sec_count, bh_x0, bh_z0, bh_w, biome_snaps.view_of(), mut ctx.neighbors)
+            let (ch, prim, pgrid, ws_wg) = pg_generate_precarver_chunk_vanilla(
+                data.rs,
+                data.surface_sys,
+                default_block,
+                default_fluid,
+                blocks,
+                vein_blocks,
+                beard,
+                biome_snaps[own_i],
+                mut sc,
+                mut local_rule,
+                mut ctx,
+                cx,
+                cz,
+            )
+            std.sync.Shared.with(carv_idx_arc) { cidx =>
+                apply_vanilla_carvers_indexed_with_aquifer_and_resolver(
+                    cidx, eff_seed, dim, mut ch, blocks, data.carver_pack, mut local_mask,
+                    data.rs, mut sc, default_fluid, blocks.grass_block, mycelium,
+                    data.surface_sys, mut local_rule, mut ctx, ws_wg, pgrid, resolver,
+                )
+            }
+            let (wg_ws, wg_of) = pg_snapshot_chunk_wg(ch, resolver)
+            primary_biomes[idx] = prim
+            wg_ws_vec[idx] = wg_ws
+            wg_of_vec[idx] = wg_of
+            pg_put_opt_slot(mut chunk_slots, idx, move ch)
+        }
+    } else {
+        let biome_arc = std.sync.Shared.new(move biome_snaps)
+        let worker_out = std.tasks.for_n_bounded(num_workers, num_workers) { wi =>
+            let (start_i, end_i) = pg_worker_bounds(bn, num_workers, wi)
+            let sc = std.sync.Shared.with(rs_arc) { rs =>
+                let picker = FluidPicker.new(rs.sea_level, default_fluid, water, lava, air)
+                NoiseChunkScratch.new(picker, rs.aquifer_random)
+            }
+            let local_rule = std.sync.Shared.with(rule_arc) { r => r.clone() }
+            let ctx = SurfaceEvalContext.for_rule(local_rule)
+            let local_mask = CarvingMask.new(data.rs.min_y + 1, carv_mask_max)
+            let items: Vec<PgBaseChunkOut> = Vec.with_capacity(end_i - start_i)
+            std.sync.Shared.with(rs_arc) { rs =>
+                std.sync.Shared.with(sys_arc) { sys =>
+                    std.sync.Shared.with(carv_arc) { cpack =>
+                        std.sync.Shared.with(biome_arc) { snaps =>
+                            for idx in start_i..end_i {
+                                let cx = bx0 + (idx % bw).to_i32()
+                                let cz = bz0 + (idx / bw).to_i32()
+                                let beard = std.sync.Shared.with(proc_arc) { ps =>
+                                    build_beardifier_grid_for_chunk(cx, cz, rs.min_y, rs.height, ps.view_of())
+                                }
+                                let own_i = (cz - bh_z0).to_u64() * bh_w + (cx - bh_x0).to_u64()
+                                pg_load_neighbor_biomes_from_grid(cx, cz, rs.min_y, sec_count, bh_x0, bh_z0, bh_w, snaps.view_of(), mut ctx.neighbors)
+                                let (ch, prim, pgrid, ws_wg) = pg_generate_precarver_chunk_vanilla(
+                                    rs,
+                                    sys,
+                                    default_block,
+                                    default_fluid,
+                                    blocks,
+                                    vein_blocks,
+                                    beard,
+                                    snaps[own_i],
+                                    mut sc,
+                                    mut local_rule,
+                                    mut ctx,
+                                    cx,
+                                    cz,
+                                )
+                                let (wg_ws, wg_of) = std.sync.Shared.with(res_arc) { rref =>
+                                    std.sync.Shared.with(carv_idx_arc) { cidx =>
+                                        apply_vanilla_carvers_indexed_with_aquifer_and_resolver(
+                                            cidx, eff_seed, dim, mut ch, blocks, cpack, mut local_mask,
+                                            rs, mut sc, default_fluid, blocks.grass_block, mycelium,
+                                            sys, mut local_rule, mut ctx, ws_wg, pgrid, rref,
+                                        )
+                                    }
+                                    pg_snapshot_chunk_wg(ch, rref)
+                                }
+                                items.push(PgBaseChunkOut {
+                                    idx,
+                                    chunk: move ch,
+                                    prim,
+                                    wg_ws,
+                                    wg_of,
+                                })
+                            }
+                        }
+                    }
+                }
+            }
+            move items
+        }
+        for items in move worker_out {
+            for entry in move items {
+                primary_biomes[entry.idx] = entry.prim
+                wg_ws_vec[entry.idx] = entry.wg_ws
+                wg_of_vec[entry.idx] = entry.wg_of
+                pg_put_opt_slot(mut chunk_slots, entry.idx, move entry.chunk)
+            }
+        }
+        std.sync.Shared.release(move biome_arc)
+    }
+
+    let wg_arc = std.sync.Shared.new(PgWgSnapshots {
+        ws: move wg_ws_vec,
+        of: move wg_of_vec,
+    })
+
+    // Stage 7: Structures + features interleaved per step in 16 strictly disjoint
+    // `vanilla_deco_phase_of` waves over `deco_halo`.
+    let (out_structures, out_chests) = pg_run_deco_waves(
+        rect,
+        deco_halo,
+        base_halo,
+        mut chunk_slots,
+        primary_biomes,
+        data.rs.min_y,
+        sec_count,
+        dim,
+        eff_seed,
+        feat_arc,
+        res_arc,
+        res_pool_mtx,
+        wg_arc,
+        proc_arc,
+        spack_arc,
+        num_workers,
+        threads,
+    )
+
+    // Release immutable shared packs now that Stage 7 has finished.
+    std.sync.Shared.release(move rs_arc)
+    std.sync.Shared.release(move bsrc_arc)
+    std.sync.Shared.release(move rule_arc)
+    std.sync.Shared.release(move sys_arc)
+    std.sync.Shared.release(move carv_arc)
+    std.sync.Shared.release(move carv_idx_arc)
+    std.sync.Shared.release(move feat_arc)
+    std.sync.Shared.release(move spack_arc)
+    std.sync.Shared.release(move res_arc)
+    std.sync.Shared.release_mutex(move res_pool_mtx)
+    std.sync.Shared.release(move wg_arc)
+    std.sync.Shared.release(move proc_arc)
+
+    // Stage 8: Preserve deferred `post_processing` marks for the final owner, reuse
+    // step-interleaved structure metadata collected in Stage 7, compute final heightmaps
+    // ONCE per output chunk after all 16 decoration waves settle, and emit optional spawns.
+    let chunks_out: Vec<PregenChunkResult> = Vec.with_capacity(n)
+    for idx in 0..n {
+        let cx = x0 + (idx % w).to_i32()
+        let cz = z0 + (idx / w).to_i32()
+        let bidx = ((cz - bz0).to_u64()) * bw + ((cx - bx0).to_u64())
+        let ch = pg_take_opt_slot(mut chunk_slots, bidx) ?? make_neighbor_placeholder(
+            cx, cz, data.rs.min_y, sec_count, dim.default_biome_id(),
+        )
+        let s_sl = out_structures.items.slice_mut(idx, idx + 1u64)
+        let sts = std.mem.replace(mut s_sl[0], Vec.new())
+        let c_sl = out_chests.items.slice_mut(idx, idx + 1u64)
+        let chests = std.mem.replace(mut c_sl[0], Vec.new())
+        let sy = pg_compute_surface_and_heightmaps_with_resolver(mut ch, blocks, resolver)
+        gt_finalize_chunk_ticks(mut ch, resolver)
+        let prim = pg_read_surface_primary_biome(ch, sy, primary_biomes[bidx])
+        let r_sl = refs_per_chunk.items.slice_mut(idx, idx + 1u64)
+        let refs = std.mem.replace(mut r_sl[0], Vec.new())
+        let spawns: Vec<PipelineSpawnEntry> = Vec.new()
+        if config.run_spawns {
+            let v_spawns = apply_vanilla_initial_spawns(eff_seed, dim, data.feature_pack, ch, prim, cx, cz)
+            for vs in move v_spawns {
+                spawns.push(PipelineSpawnEntry {
+                    entity_id: vs.entity_type,
+                    x: vs.x.to_f64(),
+                    y: vs.y.to_f64(),
+                    z: vs.z.to_f64(),
+                })
+            }
+        }
+        let final_status = if config.run_spawns { ChunkStatus.Spawn } else { ChunkStatus.Features }
+        chunks_out.push(PregenChunkResult {
+            chunk: move ch,
+            surface_y: sy,
+            primary_biome: prim,
+            structures: move sts,
+            chest_markers: move chests,
+            structure_refs: move refs,
+            spawns: move spawns,
+            status: final_status,
+        })
+    }
+
+    PregenBatchResult {
+        rect,
+        chunks: move chunks_out,
+        timings,
+        generated_count: n,
+    }
+}
+
 /// Runs the full Vanilla 26.4.1 12-stage chunk generation pipeline over `rect` using
 /// all 4 loaded runtime packs (`RandomState264` + `BiomeSource264` + `NoiseChunk264` +
 /// `NoiseAquifer`, `SurfaceSystem264` + `CompiledSurfaceRule` + `CarverConfigPack`,
-/// `FeatureDataPack` + `Region3x3` + `apply_vanilla_decoration`, and `StructureState264`).
+/// `FeatureDataPack` + `Region3x3` + `decorate_with_structures`, and `StructureState264`).
 ///
-/// Worker-batched execution reuses ONE `NoiseChunkScratch`, ONE `BiomeSource264` (warm
-/// R-tree cursor), ONE `SurfaceEvalContext`, and ONE `CompiledSurfaceRule` per worker thread.
-/// Stage 7 runs 9 strictly disjoint `(cx mod 3, cz mod 3)` checker-colored `Region3x3` waves,
-/// guaranteeing 100% bit-identical `1t == Nt` determinism with zero lock contention.
+/// Worker-batched execution reuses ONE `NoiseChunkScratch`, ONE `BiomeSource264` (cursor reset
+/// per chunk), ONE `SurfaceEvalContext`, and ONE `CompiledSurfaceRule` per worker thread.
+/// Stages 3-6 cover `base_halo = rect.grow(2)` and Stage 7 runs 16 strictly disjoint
+/// `vanilla_deco_phase_of` waves (`cx mod 4, cz mod 4`) across `deco_halo = rect.grow(1)`,
+/// placing procedural structures before each step's decoration features and guaranteeing
+/// `1t == Nt == live` determinism.
 pub fn pregen_rect_vanilla_parallel(
     config: PipelineConfig,
     data: VanillaPipelineData,
     rect: PregenRect,
+    move proc_starts: Vec<StructureStart264>,
 ) -> PregenBatchResult needs { std.tasks.Tasks, std.sys.Clock } {
     let t_total = std.time.Timer.start()
     let timings = StageTimings.zero()
@@ -1078,21 +2151,33 @@ pub fn pregen_rect_vanilla_parallel(
     let z0 = rect.z0
     let blocks = data.blocks
     let resolver = data.resolver
+    let mycelium = resolver.resolve("minecraft:mycelium")
     let default_block = data.default_block
     let default_fluid = data.default_fluid
     let vein_blocks = data.vein_blocks
     let water = blocks.water
     let lava = blocks.lava
     let air = blocks.air
-    let num_workers = if threads <= 1u64 || n <= 1u64 {
+    let deco_halo = rect.grow(1)
+    // Each decoration center may read two chunks away but only write one.
+    let base_halo = rect.grow(3)
+    let bw = base_halo.width().to_u64()
+    let bh = base_halo.height().to_u64()
+    let bn = bw * bh
+    let bx0 = base_halo.x0
+    let bz0 = base_halo.z0
+    let bx1 = base_halo.x1
+    let bz1 = base_halo.z1
+    let sec_count = (data.rs.height / 16).to_u64()
+    let num_workers = if threads <= 1u64 || bn <= 1u64 {
         1u64
-    } else if threads < n {
+    } else if threads < bn {
         threads
     } else {
-        n
+        bn
     }
 
-    // Stage 1: StructureStarts across rect.grow(8) via Vanilla StructureState264.
+    // Stage 1: StructureStarts across rect.grow(8) + pure procedural StructureStart264s across base_halo.grow(8).
     let t1 = std.time.Timer.start()
     let all_starts = pg_build_stage1_vanilla_starts(data.structure_state, rect, threads)
     timings.structure_starts_ns = t1.elapsed_ns()
@@ -1111,7 +2196,8 @@ pub fn pregen_rect_vanilla_parallel(
         }
         out
     } else {
-        std.tasks.for_n_bounded(n, num_workers) { idx =>
+        let r_workers = if threads < n { threads } else { n }
+        std.tasks.for_n_bounded(n, r_workers) { idx =>
             let cx = x0 + (idx % w).to_i32()
             let cz = z0 + (idx / w).to_i32()
             std.sync.Shared.with(shared_starts) { st =>
@@ -1129,9 +2215,15 @@ pub fn pregen_rect_vanilla_parallel(
     let sys_arc = std.sync.Shared.new(data.surface_sys.clone())
     let carv_arc = std.sync.Shared.new(data.carver_pack.clone())
     let feat_arc = std.sync.Shared.new(data.feature_pack.clone())
-    let fast_resolver = resolver.without_registry()
-    let res_arc = std.sync.Shared.new(fast_resolver.without_registry())
-    let carver_index = CarverRegionIndex.build(eff_seed, dim, data.carver_pack, rect.x0, rect.x1, rect.z0, rect.z1)
+    let spack_arc = std.sync.Shared.new(pg_clone_decor_structure_pack(data.structure_pack))
+    let res_arc = std.sync.Shared.new(resolver.clone())
+    let res_pool: Vec<Option<BlockStateResolver>> = Vec.with_capacity(num_workers)
+    for _ in 0u64..num_workers {
+        res_pool.push(Option.Some(resolver.clone()))
+    }
+    let res_pool_mtx = std.sync.Shared.new_mutex(move res_pool)
+    let proc_arc = std.sync.Shared.new(move proc_starts)
+    let carver_index = CarverRegionIndex.build(eff_seed, dim, data.carver_pack, bx0, bx1, bz0, bz1)
     let carv_idx_arc = std.sync.Shared.new(move carver_index)
     let carv_mask_max = data.rs.min_y + (match dim {
         .Overworld => 384,
@@ -1139,15 +2231,26 @@ pub fn pregen_rect_vanilla_parallel(
         .TheEnd => 256,
     }) - 8
 
-    // Stages 3-6 fused per chunk inside each worker (L2/L3 cache-hot, zero Mutex swaps,
-    // zero intermediate prelim_grids Vec): Noise -> Biomes -> Surface -> Carvers.
-    // Reuses ONE NoiseChunkScratch, ONE BiomeSource264, ONE SurfaceEvalContext, and ONE
-    // CompiledSurfaceRule per worker thread with 100% identical per-chunk output (1t == Nt).
-    let chunk_slots: Vec<Option<xb_world_core.ChunkColumn>> = Vec.with_capacity(n)
-    let primary_biomes: Vec<u32> = Vec.with_capacity(n)
-    for _ in 0..n {
+    // Precompute compact biome palettes across `base_halo.grow(1)` once so every chunk in
+    // `base_halo` sees all 8 real neighbor biome palettes during Surface and Carvers.
+    let biome_halo = base_halo.grow(1)
+    let bh_x0 = biome_halo.x0
+    let bh_z0 = biome_halo.z0
+    let bh_w = biome_halo.width().to_u64()
+    let t_bh = std.time.Timer.start()
+    let biome_snaps = pg_compute_biome_halo_snaps(data, biome_halo, sec_count, num_workers, rs_arc, bsrc_arc)
+    let bh_wall_ns = t_bh.elapsed_ns()
+
+    // Stages 3-6 fused per chunk across `base_halo = rect.grow(2)`.
+    let chunk_slots: Vec<Option<xb_world_core.ChunkColumn>> = Vec.with_capacity(bn)
+    let primary_biomes: Vec<u32> = Vec.with_capacity(bn)
+    let wg_ws_vec: Vec<[i32; 256]> = Vec.with_capacity(bn)
+    let wg_of_vec: Vec<[i32; 256]> = Vec.with_capacity(bn)
+    for _ in 0..bn {
         chunk_slots.push(Option.None)
         primary_biomes.push(dim.default_biome_id())
+        wg_ws_vec.push([data.rs.min_y; 256])
+        wg_of_vec.push([data.rs.min_y; 256])
     }
 
     let t36 = std.time.Timer.start()
@@ -1159,15 +2262,16 @@ pub fn pregen_rect_vanilla_parallel(
     if num_workers == 1u64 {
         let picker = FluidPicker.new(data.rs.sea_level, default_fluid, water, lava, air)
         let sc = NoiseChunkScratch.new(picker, data.rs.aquifer_random)
-        let bsrc = data.biome_source.clone()
         let local_rule = data.compiled_rule.clone()
         let ctx = SurfaceEvalContext.for_rule(local_rule)
-        let beard = BeardifierGrid264.none()
         let local_mask = CarvingMask.new(data.rs.min_y + 1, carv_mask_max)
-        for idx in 0..n {
-            let cx = x0 + (idx % w).to_i32()
-            let cz = z0 + (idx / w).to_i32()
+        for idx in 0..bn {
+            let cx = bx0 + (idx % bw).to_i32()
+            let cz = bz0 + (idx / bw).to_i32()
             let tn = std.time.Timer.start()
+            let beard = std.sync.Shared.with(proc_arc) { ps =>
+                build_beardifier_grid_for_chunk(cx, cz, data.rs.min_y, data.rs.height, ps.view_of())
+            }
             let ch = fill_chunk_vanilla_264(
                 data.rs,
                 cx,
@@ -1185,36 +2289,45 @@ pub fn pregen_rect_vanilla_parallel(
             noise_cpu_ns_acc += tn.elapsed_ns()
 
             let tb = std.time.Timer.start()
-            let prim = pg_populate_vanilla_biomes_cached(mut bsrc, data.rs, mut ch, mut sc.df_cache)
+            let own_i = (cz - bh_z0).to_u64() * bh_w + (cx - bh_x0).to_u64()
+            pg_load_neighbor_biomes_from_grid(cx, cz, data.rs.min_y, sec_count, bh_x0, bh_z0, bh_w, biome_snaps.view_of(), mut ctx.neighbors)
+            let prim = biome_snaps[own_i].apply_to_chunk(data.rs.sea_level, mut ch)
             biome_cpu_ns_acc += tb.elapsed_ns()
 
             let ts = std.time.Timer.start()
             let ws_wg = compute_world_surface_wg(ch, data.surface_sys.air_block)
             data.surface_sys.build_surface(mut local_rule, mut ctx, mut ch, pgrid, ws_wg)
+            let ws_wg_post = pg_refresh_ws_wg_if_needed(data.surface_sys, ch, ws_wg)
             surf_cpu_ns_acc += ts.elapsed_ns()
 
             let tc = std.time.Timer.start()
             std.sync.Shared.with(carv_idx_arc) { cidx =>
-                apply_vanilla_carvers_indexed_scratch(cidx, eff_seed, dim, mut ch, blocks, data.carver_pack, mut local_mask)
+                apply_vanilla_carvers_indexed_with_aquifer_and_resolver(
+                    cidx, eff_seed, dim, mut ch, blocks, data.carver_pack, mut local_mask,
+                    data.rs, mut sc, default_fluid, blocks.grass_block, mycelium,
+                    data.surface_sys, mut local_rule, mut ctx, ws_wg_post, pgrid, resolver,
+                )
             }
+            let (wg_ws, wg_of) = pg_snapshot_chunk_wg(ch, resolver)
             carv_cpu_ns_acc += tc.elapsed_ns()
 
             primary_biomes[idx] = prim
+            wg_ws_vec[idx] = wg_ws
+            wg_of_vec[idx] = wg_of
             pg_put_opt_slot(mut chunk_slots, idx, move ch)
         }
     } else {
+        let biome_arc = std.sync.Shared.new(move biome_snaps)
         let worker_out = std.tasks.for_n_bounded(num_workers, num_workers) { wi =>
-            let (start_i, end_i) = pg_worker_bounds(n, num_workers, wi)
+            let (start_i, end_i) = pg_worker_bounds(bn, num_workers, wi)
             let sc = std.sync.Shared.with(rs_arc) { rs =>
                 let picker = FluidPicker.new(rs.sea_level, default_fluid, water, lava, air)
                 NoiseChunkScratch.new(picker, rs.aquifer_random)
             }
-            let beard = BeardifierGrid264.none()
-            let local_bsrc = std.sync.Shared.with(bsrc_arc) { bs => bs.clone() }
             let local_rule = std.sync.Shared.with(rule_arc) { r => r.clone() }
             let ctx = SurfaceEvalContext.for_rule(local_rule)
             let local_mask = CarvingMask.new(data.rs.min_y + 1, carv_mask_max)
-            let items: Vec<(u64, xb_world_core.ChunkColumn, u32)> = Vec.with_capacity(end_i - start_i)
+            let items: Vec<PgBaseChunkOut> = Vec.with_capacity(end_i - start_i)
             let loc_noise_ns: u64 = 0u64
             let loc_biome_ns: u64 = 0u64
             let loc_surf_ns: u64 = 0u64
@@ -1222,42 +2335,63 @@ pub fn pregen_rect_vanilla_parallel(
             std.sync.Shared.with(rs_arc) { rs =>
                 std.sync.Shared.with(sys_arc) { sys =>
                     std.sync.Shared.with(carv_arc) { cpack =>
-                        for idx in start_i..end_i {
-                            let cx = x0 + (idx % w).to_i32()
-                            let cz = z0 + (idx / w).to_i32()
-                            let tn = std.time.Timer.start()
-                            let ch = fill_chunk_vanilla_264(
-                                rs,
-                                cx,
-                                cz,
-                                default_block,
-                                default_fluid,
-                                water,
-                                lava,
-                                air,
-                                vein_blocks,
-                                beard,
-                                mut sc,
-                            )
-                            let pgrid = pg_compute_prelim_grid(rs, cx, cz, mut sc)
-                            loc_noise_ns += tn.elapsed_ns()
+                        std.sync.Shared.with(biome_arc) { snaps =>
+                            for idx in start_i..end_i {
+                                let cx = bx0 + (idx % bw).to_i32()
+                                let cz = bz0 + (idx / bw).to_i32()
+                                let tn = std.time.Timer.start()
+                                let beard = std.sync.Shared.with(proc_arc) { ps =>
+                                    build_beardifier_grid_for_chunk(cx, cz, rs.min_y, rs.height, ps.view_of())
+                                }
+                                let ch = fill_chunk_vanilla_264(
+                                    rs,
+                                    cx,
+                                    cz,
+                                    default_block,
+                                    default_fluid,
+                                    water,
+                                    lava,
+                                    air,
+                                    vein_blocks,
+                                    beard,
+                                    mut sc,
+                                )
+                                let pgrid = pg_compute_prelim_grid(rs, cx, cz, mut sc)
+                                loc_noise_ns += tn.elapsed_ns()
 
-                            let tb = std.time.Timer.start()
-                            let prim = pg_populate_vanilla_biomes_cached(mut local_bsrc, rs, mut ch, mut sc.df_cache)
-                            loc_biome_ns += tb.elapsed_ns()
+                                let tb = std.time.Timer.start()
+                                let own_i = (cz - bh_z0).to_u64() * bh_w + (cx - bh_x0).to_u64()
+                                pg_load_neighbor_biomes_from_grid(cx, cz, rs.min_y, sec_count, bh_x0, bh_z0, bh_w, snaps.view_of(), mut ctx.neighbors)
+                                let prim = snaps[own_i].apply_to_chunk(rs.sea_level, mut ch)
+                                loc_biome_ns += tb.elapsed_ns()
 
-                            let ts = std.time.Timer.start()
-                            let ws_wg = compute_world_surface_wg(ch, sys.air_block)
-                            sys.build_surface(mut local_rule, mut ctx, mut ch, pgrid, ws_wg)
-                            loc_surf_ns += ts.elapsed_ns()
+                                let ts = std.time.Timer.start()
+                                let ws_wg = compute_world_surface_wg(ch, sys.air_block)
+                                sys.build_surface(mut local_rule, mut ctx, mut ch, pgrid, ws_wg)
+                                let ws_wg_post = pg_refresh_ws_wg_if_needed(sys, ch, ws_wg)
+                                loc_surf_ns += ts.elapsed_ns()
 
-                            let tc = std.time.Timer.start()
-                            std.sync.Shared.with(carv_idx_arc) { cidx =>
-                                apply_vanilla_carvers_indexed_scratch(cidx, eff_seed, dim, mut ch, blocks, cpack, mut local_mask)
+                                let tc = std.time.Timer.start()
+                                let (wg_ws, wg_of) = std.sync.Shared.with(res_arc) { rref =>
+                                    std.sync.Shared.with(carv_idx_arc) { cidx =>
+                                        apply_vanilla_carvers_indexed_with_aquifer_and_resolver(
+                                            cidx, eff_seed, dim, mut ch, blocks, cpack, mut local_mask,
+                                            rs, mut sc, default_fluid, blocks.grass_block, mycelium,
+                                            sys, mut local_rule, mut ctx, ws_wg_post, pgrid, rref,
+                                        )
+                                    }
+                                    pg_snapshot_chunk_wg(ch, rref)
+                                }
+                                loc_carv_ns += tc.elapsed_ns()
+
+                                items.push(PgBaseChunkOut {
+                                    idx,
+                                    chunk: move ch,
+                                    prim,
+                                    wg_ws,
+                                    wg_of,
+                                })
                             }
-                            loc_carv_ns += tc.elapsed_ns()
-
-                            items.push((idx, move ch, prim))
                         }
                     }
                 }
@@ -1269,152 +2403,58 @@ pub fn pregen_rect_vanilla_parallel(
             biome_cpu_ns_acc += lb
             surf_cpu_ns_acc += ls
             carv_cpu_ns_acc += lc
-            for (idx, ch, prim) in move items {
-                primary_biomes[idx] = prim
-                pg_put_opt_slot(mut chunk_slots, idx, move ch)
+            for entry in move items {
+                primary_biomes[entry.idx] = entry.prim
+                wg_ws_vec[entry.idx] = entry.wg_ws
+                wg_of_vec[entry.idx] = entry.wg_of
+                pg_put_opt_slot(mut chunk_slots, entry.idx, move entry.chunk)
             }
         }
+        std.sync.Shared.release(move biome_arc)
     }
     let wall_36 = t36.elapsed_ns()
     let sum_36 = noise_cpu_ns_acc + biome_cpu_ns_acc + surf_cpu_ns_acc + carv_cpu_ns_acc
     if sum_36 > 0u64 {
         timings.noise_ns = ((wall_36.to_f64() * noise_cpu_ns_acc.to_f64()) / sum_36.to_f64()).to_u64()
-        timings.biomes_ns = ((wall_36.to_f64() * biome_cpu_ns_acc.to_f64()) / sum_36.to_f64()).to_u64()
+        timings.biomes_ns = bh_wall_ns + ((wall_36.to_f64() * biome_cpu_ns_acc.to_f64()) / sum_36.to_f64()).to_u64()
         timings.surface_ns = ((wall_36.to_f64() * surf_cpu_ns_acc.to_f64()) / sum_36.to_f64()).to_u64()
-        let used = timings.noise_ns + timings.biomes_ns + timings.surface_ns
+        let used = timings.noise_ns + (timings.biomes_ns - bh_wall_ns) + timings.surface_ns
         timings.carvers_ns = if wall_36 >= used { wall_36 - used } else { 0u64 }
     } else {
+        timings.biomes_ns = bh_wall_ns
         timings.noise_ns = wall_36
     }
 
-    // Stage 7: Features in 9 strictly disjoint 3x3 checker-colored waves `(cx mod 3, cz mod 3)`.
-    // Each wave extracts real 3x3 neighbor chunks into Region3x3 (zero conflicts, zero mutexes).
-    let t7 = std.time.Timer.start()
-    let wave_dscratch = DecorationScratch.new()
-    let out_structures: Vec<Vec<StructureKind>> = Vec.with_capacity(n)
-    let out_chests: Vec<Vec<StructureChestMarker>> = Vec.with_capacity(n)
-    let out_surface_y: Vec<[i16; 256]> = Vec.with_capacity(n)
-    for _ in 0..n {
-        out_structures.push(Vec.new())
-        out_chests.push(Vec.new())
-        out_surface_y.push([dim.min_y().to_i16(); 256])
-    }
+    let wg_arc = std.sync.Shared.new(PgWgSnapshots {
+        ws: move wg_ws_vec,
+        of: move wg_of_vec,
+    })
 
-    let z1 = z0 + h.to_i32() - 1
-    let x1 = x0 + w.to_i32() - 1
-    for color_z in 0..3 {
-        for color_x in 0..3 {
-            let cz_mod = color_z.to_i32()
-            let cx_mod = color_x.to_i32()
-            let wave: Vec<Option<PgRegionWork>> = Vec.new()
-            for idx in 0..n {
-                let cx = x0 + (idx % w).to_i32()
-                let cz = z0 + (idx / w).to_i32()
-                if rem_euclid_i32(cx, 3) != cx_mod || rem_euclid_i32(cz, 3) != cz_mod {
-                    continue
-                }
-                let slots_idx: [i64; 9] = [-1i64; 9]
-                let reg_chunks: Vec<xb_world_core.ChunkColumn> = Vec.with_capacity(9)
-                for dz_u in 0..3u64 {
-                    let nz = cz + dz_u.to_i32() - 1
-                    for dx_u in 0..3u64 {
-                        let nx = cx + dx_u.to_i32() - 1
-                        let k = dz_u * 3u64 + dx_u
-                        if nx >= x0 && nx <= x1 && nz >= z0 && nz <= z1 {
-                            let nidx = ((nz - z0).to_u64()) * w + ((nx - x0).to_u64())
-                            if pg_take_opt_slot(mut chunk_slots, nidx) is .Some(nch) {
-                                slots_idx[k] = nidx.to_i64()
-                                reg_chunks.push(move nch)
-                            } else {
-                                reg_chunks.push(xb_world_core.ChunkColumn.empty(
-                                    xb_math.ChunkPos.new(nx, nz),
-                                    data.rs.min_y,
-                                    (data.rs.height / 16).to_u64(),
-                                    dim.default_biome_id(),
-                                ))
-                            }
-                        } else {
-                            reg_chunks.push(xb_world_core.ChunkColumn.empty(
-                                xb_math.ChunkPos.new(nx, nz),
-                                data.rs.min_y,
-                                (data.rs.height / 16).to_u64(),
-                                dim.default_biome_id(),
-                            ))
-                        }
-                    }
-                }
-                wave.push(Option.Some(PgRegionWork {
-                    idx,
-                    cx,
-                    cz,
-                    slots_idx,
-                    chunks: move reg_chunks,
-                }))
-            }
-            let wn = wave.len()
-            if wn == 0u64 {
-                continue
-            }
-            if num_workers == 1u64 || wn == 1u64 {
-                for item_opt in move wave {
-                    if item_opt is .Some(item) {
-                        let r = Region3x3.from_chunks(item.cx, item.cz, move item.chunks, dim, fast_resolver.without_registry())
-                        apply_vanilla_decoration_with_scratch(eff_seed, dim, data.feature_pack, fast_resolver, mut r, mut wave_dscratch, true)
-                        let back = Region3x3.into_chunks(move r)
-                        let center_sy = compute_surface_and_heightmaps(mut back[4], blocks)
-                        out_surface_y[item.idx] = center_sy
-                        let k: u64 = 0u64
-                        for c in move back {
-                            let sidx = item.slots_idx[k]
-                            if sidx >= 0i64 {
-                                pg_put_opt_slot(mut chunk_slots, sidx.to_u64(), move c)
-                            }
-                            k += 1u64
-                        }
-                    }
-                }
-            } else {
-                let w_workers = if threads < wn { threads } else { wn }
-                let w_mtx = std.sync.Shared.new_mutex(move wave)
-                let worker_batches = std.tasks.for_n_bounded(w_workers, w_workers) { w_id =>
-                    let (ws, we) = pg_worker_bounds(wn, w_workers, w_id)
-                    let local_ds = DecorationScratch.new()
-                    let batch: Vec<PgRegionOut> = Vec.with_capacity(we - ws)
-                    for wi in ws..we {
-                        if pg_take_region_mtx(w_mtx, wi) is .Some(item) {
-                            batch.push(pg_decorate_region_item(
-                                feat_arc,
-                                res_arc,
-                                eff_seed,
-                                dim,
-                                blocks,
-                                mut local_ds,
-                                move item,
-                            ))
-                        }
-                    }
-                    batch
-                }
-                std.sync.Shared.release_mutex(move w_mtx)
-                for batch in move worker_batches {
-                    for res in move batch {
-                        out_surface_y[res.center_idx] = res.surface_y
-                        let k: u64 = 0u64
-                        for c in move res.chunks {
-                            let sidx = res.slots_idx[k]
-                            if sidx >= 0i64 {
-                                pg_put_opt_slot(mut chunk_slots, sidx.to_u64(), move c)
-                            }
-                            k += 1u64
-                        }
-                    }
-                }
-            }
-        }
-    }
+    // Stage 7: Structures + features interleaved per step in 16 strictly disjoint
+    // `vanilla_deco_phase_of` waves across `deco_halo`.
+    let t7 = std.time.Timer.start()
+    let (out_structures, out_chests) = pg_run_deco_waves(
+        rect,
+        deco_halo,
+        base_halo,
+        mut chunk_slots,
+        primary_biomes,
+        data.rs.min_y,
+        sec_count,
+        dim,
+        eff_seed,
+        feat_arc,
+        res_arc,
+        res_pool_mtx,
+        wg_arc,
+        proc_arc,
+        spack_arc,
+        num_workers,
+        threads,
+    )
     timings.features_ns = t7.elapsed_ns()
 
-    // Release immutable shared packs.
+    // Release immutable shared packs now that Stage 7 has finished.
     std.sync.Shared.release(move rs_arc)
     std.sync.Shared.release(move bsrc_arc)
     std.sync.Shared.release(move rule_arc)
@@ -1422,26 +2462,31 @@ pub fn pregen_rect_vanilla_parallel(
     std.sync.Shared.release(move carv_arc)
     std.sync.Shared.release(move carv_idx_arc)
     std.sync.Shared.release(move feat_arc)
+    std.sync.Shared.release(move spack_arc)
     std.sync.Shared.release(move res_arc)
+    std.sync.Shared.release_mutex(move res_pool_mtx)
+    std.sync.Shared.release(move wg_arc)
+    std.sync.Shared.release(move proc_arc)
 
-    // Stage 8: Assemble final PregenChunkResult records + optional Vanilla initial mob spawns.
+    // Stage 8: Preserve deferred `post_processing` marks for the final owner, reuse
+    // step-interleaved structure metadata collected in Stage 7, compute final heightmaps
+    // ONCE per output chunk after all 16 decoration waves settle, and assemble optional spawns.
     let t8 = std.time.Timer.start()
     let chunks_out: Vec<PregenChunkResult> = Vec.with_capacity(n)
     for idx in 0..n {
         let cx = x0 + (idx % w).to_i32()
         let cz = z0 + (idx / w).to_i32()
-        let ch = pg_take_opt_slot(mut chunk_slots, idx) ?? xb_world_core.ChunkColumn.empty(
-            xb_math.ChunkPos.new(cx, cz),
-            data.rs.min_y,
-            (data.rs.height / 16).to_u64(),
-            dim.default_biome_id(),
+        let bidx = ((cz - bz0).to_u64()) * bw + ((cx - bx0).to_u64())
+        let ch = pg_take_opt_slot(mut chunk_slots, bidx) ?? make_neighbor_placeholder(
+            cx, cz, data.rs.min_y, sec_count, dim.default_biome_id(),
         )
-        let sy = out_surface_y[idx]
-        let prim = pg_read_surface_primary_biome(ch, sy, primary_biomes[idx])
         let s_sl = out_structures.items.slice_mut(idx, idx + 1u64)
         let sts = std.mem.replace(mut s_sl[0], Vec.new())
         let c_sl = out_chests.items.slice_mut(idx, idx + 1u64)
         let chests = std.mem.replace(mut c_sl[0], Vec.new())
+        let sy = pg_compute_surface_and_heightmaps_with_resolver(mut ch, blocks, resolver)
+        gt_finalize_chunk_ticks(mut ch, resolver)
+        let prim = pg_read_surface_primary_biome(ch, sy, primary_biomes[bidx])
         let r_sl = refs_per_chunk.items.slice_mut(idx, idx + 1u64)
         let refs = std.mem.replace(mut r_sl[0], Vec.new())
         let spawns: Vec<PipelineSpawnEntry> = Vec.new()
@@ -1493,7 +2538,7 @@ pub struct GeneratedChunk {
     pub fingerprint: u64,
 }
 
-/// Computes `world_surface`, `motion_blocking`, `motion_blocking_no_leaves`, and `surface_y[z*16 + x]`
+/// Computes `world_surface`, `ocean_floor`, `motion_blocking`, `motion_blocking_no_leaves`, and `surface_y[z*16 + x]`
 /// in a single top-down pass.
 pub fn compute_surface_and_heightmaps(
     mut chunk: xb_world_core.ChunkColumn,
@@ -1519,9 +2564,11 @@ pub fn compute_surface_and_heightmaps(
             let ws_off: u32 = 0u32
             let mb_off: u32 = 0u32
             let nl_off: u32 = 0u32
+            let solid_off: u32 = 0u32
             let found_ws = false
             let found_mb = false
             let found_nl = false
+            let found_solid = false
 
             loop (si_plus_1: u64 = top_si_p1) {
                 if si_plus_1 == 0 {
@@ -1541,23 +2588,26 @@ pub fn compute_surface_and_heightmaps(
                                 ws_off = off
                                 found_ws = true
                             }
-                            if !blocks.is_fluid(st) {
-                                if !found_mb {
-                                    mb_off = off
-                                    found_mb = true
-                                }
-                                if !found_nl && !blocks.is_leaves(st) {
-                                    nl_off = off
-                                    found_nl = true
-                                }
-                                if found_mb && found_nl {
-                                    break
-                                }
+                            if !found_mb {
+                                mb_off = off
+                                found_mb = true
+                            }
+                            let is_fluid = blocks.is_fluid(st)
+                            if !found_nl && (is_fluid || !blocks.is_leaves(st)) {
+                                nl_off = off
+                                found_nl = true
+                            }
+                            if !is_fluid && !found_solid {
+                                solid_off = off
+                                found_solid = true
+                            }
+                            if found_nl && found_solid {
+                                break
                             }
                         }
                         continue(ly)
                     }
-                    if found_mb && found_nl {
+                    if found_nl && found_solid {
                         break
                     }
                 }
@@ -1565,10 +2615,11 @@ pub fn compute_surface_and_heightmaps(
             }
 
             chunk.world_surface.set_offset(lx, lz, ws_off)
+            chunk.ocean_floor.set_offset(lx, lz, solid_off)
             chunk.motion_blocking.set_offset(lx, lz, mb_off)
             chunk.motion_blocking_no_leaves.set_offset(lx, lz, nl_off)
-            let top_solid = if found_mb {
-                min_y + mb_off.to_i32() - 1
+            let top_solid = if found_solid {
+                min_y + solid_off.to_i32() - 1
             } else {
                 min_y - 1
             }
@@ -1627,7 +2678,7 @@ pub fn VanillaChunkScratch.new(data: VanillaPipelineData) -> VanillaChunkScratch
     let surface_ctx = SurfaceEvalContext.for_rule(compiled_rule)
     let beard = BeardifierGrid264.none()
     let deco_scratch = DecorationScratch.new()
-    let fast_resolver = data.resolver.without_registry()
+    let fast_resolver = data.resolver.clone()
     VanillaChunkScratch {
         noise_scratch,
         biome_source,
@@ -1668,7 +2719,10 @@ pub fn VanillaWorldGenerator.load(
     VanillaWorldGenerator { seed, dim, config, data }
 }
 
-/// Generates one chunk through the full Vanilla 26.4.1 pipeline using reusable `scratch`.
+/// Generates one chunk through the full Vanilla 26.4.1 pipeline using reusable `scratch`,
+/// staged through the exact same `base_halo = 2`, `deco_halo = 1`, `vanilla_deco_phase_of` 0..15,
+/// aquifer-aware carvers, `BeardifierGrid264`, procedural structure, and single-final-heightmap
+/// path as `pregen_rect_vanilla_core`.
 pub fn generate_chunk_vanilla_with_scratch(
     data: VanillaPipelineData,
     seed: i64,
@@ -1678,80 +2732,8 @@ pub fn generate_chunk_vanilla_with_scratch(
     cx: i32,
     cz: i32,
 ) -> GeneratedChunk {
-    let eff_seed = wg_cfg.effective_seed(seed)
-    let blocks = data.blocks
-    let ch = fill_chunk_vanilla_264(
-        data.rs,
-        cx,
-        cz,
-        data.default_block,
-        data.default_fluid,
-        blocks.water,
-        blocks.lava,
-        blocks.air,
-        data.vein_blocks,
-        scratch.beard,
-        mut scratch.noise_scratch,
-    )
-    let pgrid = pg_compute_prelim_grid(data.rs, cx, cz, mut scratch.noise_scratch)
-    let primary_biome = pg_populate_vanilla_biomes_cached(mut scratch.biome_source, data.rs, mut ch, mut scratch.noise_scratch.df_cache)
-    let ws_wg = compute_world_surface_wg(ch, data.surface_sys.air_block)
-    data.surface_sys.build_surface(
-        mut scratch.compiled_rule,
-        mut scratch.surface_ctx,
-        mut ch,
-        pgrid,
-        ws_wg,
-    )
-    let _mask = apply_vanilla_carvers(eff_seed, dim, mut ch, blocks, data.carver_pack)
-
-    let section_count = (data.rs.height / 16).to_u64()
-    let reg_chunks: Vec<xb_world_core.ChunkColumn> = Vec.with_capacity(9)
-    let moved_center = false
-    let center_opt: Option<xb_world_core.ChunkColumn> = .Some(move ch)
-    for dz_u in 0..3u64 {
-        let nz = cz + dz_u.to_i32() - 1
-        for dx_u in 0..3u64 {
-            let nx = cx + dx_u.to_i32() - 1
-            if dx_u == 1u64 && dz_u == 1u64 {
-                if std.mem.replace(mut center_opt, .None) is .Some(c) {
-                    reg_chunks.push(move c)
-                    moved_center = true
-                }
-            } else {
-                reg_chunks.push(xb_world_core.ChunkColumn.empty(
-                    xb_math.ChunkPos.new(nx, nz),
-                    data.rs.min_y,
-                    section_count,
-                    dim.default_biome_id(),
-                ))
-            }
-        }
-    }
-    let r = Region3x3.from_chunks(cx, cz, move reg_chunks, dim, scratch.fast_resolver.without_registry())
-    apply_vanilla_decoration_with_scratch(eff_seed, dim, data.feature_pack, scratch.fast_resolver, mut r, mut scratch.deco_scratch, true)
-    let back = Region3x3.into_chunks(move r)
-    let out_chunk = if moved_center {
-        let s = back.items.slice_mut(4u64, 5u64)
-        std.mem.replace(mut s[0], xb_world_core.ChunkColumn.empty(
-            xb_math.ChunkPos.new(cx, cz), data.rs.min_y, section_count, dim.default_biome_id(),
-        ))
-    } else {
-        xb_world_core.ChunkColumn.empty(
-            xb_math.ChunkPos.new(cx, cz), data.rs.min_y, section_count, dim.default_biome_id(),
-        )
-    }
-    let surface_y = compute_surface_and_heightmaps(mut out_chunk, blocks)
-    let surface_primary = pg_read_surface_primary_biome(out_chunk, surface_y, primary_biome)
-    let fingerprint = fingerprint_chunk(out_chunk)
-    GeneratedChunk {
-        chunk: move out_chunk,
-        surface_y,
-        primary_biome: surface_primary,
-        structures: Vec.new(),
-        chest_markers: Vec.new(),
-        fingerprint,
-    }
+    let cache = LiveTerrainCache.new(25u64, 64u64)
+    live_generate_chunk_vanilla_cached(data, seed, dim, wg_cfg, mut scratch, mut cache, cx, cz)
 }
 
 /// Generates one chunk through the full Vanilla 26.4.1 pipeline (allocates fresh scratch).
@@ -1786,62 +2768,15 @@ pub fn VanillaWorldGenerator.generate_chunk_with_scratch(
     generate_chunk_vanilla_with_scratch(vgen.data, vgen.seed, vgen.dim, vgen.config, mut scratch, cx, cz)
 }
 
-/// Finds a safe solid standing `(x, y, z)` for spawning using `VanillaWorldGenerator`.
+/// Finds a safe solid standing `(x, y, z)` for spawning using `VanillaWorldGenerator`
+/// backed by a single bounded `LiveTerrainCache` matching `pregen_rect_vanilla_core`.
 pub fn find_safe_spawn_vanilla(
     vgen: VanillaWorldGenerator,
     x: i32,
     z: i32,
 ) -> xb_math.BlockPos {
-    let scratch = VanillaChunkScratch.new(vgen.data)
-    let cx = x >> 4
-    let cz = z >> 4
-    let lx = (x & 15).to_u64()
-    let lz = (z & 15).to_u64()
-    let generated = vgen.generate_chunk_with_scratch(mut scratch, cx, cz)
-    let top_solid = generated.surface_y[lz * 16 + lx].to_i32()
-    let sea = vgen.data.rs.sea_level
-    let blocks = vgen.data.blocks
-    if vgen.dim is .Overworld && top_solid < sea {
-        loop (r: i32 = 1) {
-            if r > 4 { break }
-            loop (dz: i32 = -r) {
-                if dz > r { break }
-                loop (dx: i32 = -r) {
-                    if dx > r { break }
-                    if dx.abs() == r || dz.abs() == r {
-                        let dcx = cx + dx
-                        let dcz = cz + dz
-                        let c = vgen.generate_chunk_with_scratch(mut scratch, dcx, dcz)
-                        let cy = c.surface_y[8 * 16 + 8].to_i32()
-                        if cy >= sea && cy < c.chunk.max_y() - 2 {
-                            return xb_math.BlockPos.new((dcx << 4) + 8, cy + 1, (dcz << 4) + 8)
-                        }
-                    }
-                    continue(dx + 1)
-                }
-                continue(dz + 1)
-            }
-            continue(r + 1)
-        }
-        return xb_math.BlockPos.new(x, sea + 1, z)
-    }
-    if vgen.dim is .Nether {
-        let min_y = generated.chunk.min_y
-        loop (wy: i32 = 32) {
-            if wy >= 118 { break }
-            let below = generated.chunk.get_block(lx, wy - 1, lz)
-            let feet = generated.chunk.get_block(lx, wy, lz)
-            let head = generated.chunk.get_block(lx, wy + 1, lz)
-            if below != blocks.air && !blocks.is_fluid(below)
-                && feet == blocks.air && head == blocks.air {
-                return xb_math.BlockPos.new(x, wy, z)
-            }
-            continue(wy + 1)
-        }
-        return xb_math.BlockPos.new(x, min_y + 64, z)
-    }
-    let sy = if top_solid < generated.chunk.min_y { 64 } else { top_solid + 1 }
-    xb_math.BlockPos.new(x, sy, z)
+    let cache = LiveTerrainCache.default()
+    live_resolve_spawn_vanilla_cached(vgen, mut cache, x, z)
 }
 
 /// Finds a safe standing Y coordinate using `VanillaWorldGenerator`.
@@ -1924,496 +2859,7 @@ pub fn WorldGenerator.with_vanilla_data(
     VanillaWorldGenerator.new(gen.seed, gen.dim, wg_cfg, move data)
 }
 
-// ---------------------------------------------------------------------------
-// Compact pure-math Vanilla-router single-chunk fallback (`vanilla: .None`)
-// ---------------------------------------------------------------------------
-
-@overflow(wrap)
-priv fn pg_fb_bedrock_at(seed: i64, dim: DimensionKind, wx: i32, wy: i32, wz: i32) -> bool {
-    match dim {
-        .Overworld => {
-            if wy <= -64 { return true }
-            if wy >= -59 { return false }
-            let h = hash_pos_u64(seed ^ 0x3b7a2f11, wx, wy, wz) % 5u64
-            let dist = (wy - (-64)).to_u64()
-            dist <= h
-        },
-        .Nether => {
-            if wy <= 0 || wy >= 127 { return true }
-            if wy < 5 {
-                let h = hash_pos_u64(seed ^ 0x4c1d9e23, wx, wy, wz) % 5u64
-                return wy.to_u64() <= h
-            }
-            if wy > 122 {
-                let h = hash_pos_u64(seed ^ 0x5d2ea037, wx, wy, wz) % 5u64
-                return (127 - wy).to_u64() <= h
-            }
-            false
-        },
-        .TheEnd => false,
-    }
-}
-
-priv fn pg_fb_eval_density_grid(
-    dim: DimensionKind,
-    router: xb_worldgen_noise.NoiseRouter,
-    min_bx: i32,
-    min_bz: i32,
-    min_y: i32,
-    cells_y: u64,
-) -> [f64; 1225] {
-    let ny = cells_y + 1u64
-    let grid: [f64; 1225] = [0.0; 1225]
-    if dim is .TheEnd && router.graph.end_islands.len() > 0 && router.graph.blended.len() > 0 {
-        let base_qx = min_bx >> 3
-        let base_qz = min_bz >> 3
-        let cached: [f64; 9] = [0.0; 9]
-        let ei = router.graph.end_islands[0]
-        for dz in 0..3 {
-            for dx in 0..3 {
-                cached[dz * 3 + dx] = ei.sample((base_qx + dx.to_i32()) << 3, (base_qz + dz.to_i32()) << 3)
-            }
-        }
-        for cy in 0..ny {
-            let wy = min_y + cy.to_i32() * 8
-            let top_a = xb_math.clamped_lerp(1.0, 0.0, xb_math.inverse_lerp(wy.to_f64(), 56.0, 312.0))
-            let bot_a = xb_math.clamped_lerp(0.0, 1.0, xb_math.inverse_lerp(wy.to_f64(), 4.0, 32.0))
-            for cx in 0..5u64 {
-                let wx = min_bx + cx.to_i32() * 4
-                let qxi = ((wx >> 3) - base_qx).to_u64()
-                for cz in 0..5u64 {
-                    let wz = min_bz + cz.to_i32() * 4
-                    let qzi = ((wz >> 3) - base_qz).to_u64()
-                    let sloped = cached[qzi * 3 + qxi] + router.graph.blended[0].sample(wx, wy, wz)
-                    let with_top = xb_math.lerp(top_a, -23.4375, sloped)
-                    let with_bot = xb_math.lerp(bot_a, -0.234375, with_top)
-                    let raw = xb_math.clamp_f64(with_bot * 0.64, -1.0, 1.0)
-                    grid[(cx * 5u64 + cz) * ny + cy] = raw / 2.0 - raw * raw * raw / 24.0
-                }
-            }
-        }
-        return grid
-    }
-    if dim is .Overworld {
-        if router.overworld_density_plan() is .Some(plan) {
-            plan.eval_grid(router, min_bx, min_bz, min_y, ny, mut grid)
-            return grid
-        }
-    }
-    let logical_h = dim.logical_height()
-    let is_nether = dim is .Nether
-    for cx in 0..5u64 {
-        let wx = min_bx + cx.to_i32() * 4
-        for cz in 0..5u64 {
-            let wz = min_bz + cz.to_i32() * 4
-            let base_i = (cx * 5u64 + cz) * ny
-            for cy in 0..ny {
-                let wy = min_y + cy.to_i32() * 8
-                if is_nether && wy > logical_h {
-                    grid[base_i + cy] = -1.0
-                } else {
-                    grid[base_i + cy] = router.eval_final_density(wx, wy, wz)
-                }
-            }
-        }
-    }
-    grid
-}
-
-priv fn pg_fb_surface_biome(bid: u32) -> u32 {
-    if bid == BIOME_LUSH_CAVES || bid == BIOME_DRIPSTONE_CAVES {
-        BIOME_PLAINS
-    } else {
-        bid
-    }
-}
-
-priv fn pg_fb_place_end_pillars(
-    seed: i64,
-    mut chunk: xb_world_core.ChunkColumn,
-    blocks: WorldgenBlocks,
-) {
-    let min_bx = chunk.pos.x << 4
-    let min_bz = chunk.pos.z << 4
-    let max_bx = min_bx + 15
-    let max_bz = min_bz + 15
-    if max_bx < -50 || min_bx > 50 || max_bz < -50 || min_bz > 50 {
-        return
-    }
-    let pillars = end_obsidian_pillars(seed)
-    let min_y = chunk.min_y
-    let max_y = chunk.max_y()
-    let obsidian = blocks.obsidian
-    for pi in 0..pillars.len() {
-        let p = pillars[pi]
-        if p.x + p.radius < min_bx || p.x - p.radius > max_bx
-            || p.z + p.radius < min_bz || p.z - p.radius > max_bz {
-            continue
-        }
-        let r2 = p.radius * p.radius
-        loop (dz: i32 = -p.radius) {
-            if dz > p.radius { break }
-            let wz = p.z + dz
-            if wz < min_bz || wz > max_bz { continue(dz + 1) }
-            let lz = (wz - min_bz).to_u64()
-            loop (dx: i32 = -p.radius) {
-                if dx > p.radius { break }
-                if dx * dx + dz * dz <= r2 {
-                    let wx = p.x + dx
-                    if wx >= min_bx && wx <= max_bx {
-                        let lx = (wx - min_bx).to_u64()
-                        loop (wy: i32 = 32) {
-                            if wy > p.top_y { break }
-                            if wy >= min_y && wy < max_y {
-                                let rel_y = (wy - min_y).to_u64()
-                                let _ = chunk.sections[rel_y >> 4].set_block(lx, rel_y & 15, lz, obsidian)
-                            }
-                            continue(wy + 1)
-                        }
-                    }
-                }
-                continue(dx + 1)
-            }
-            continue(dz + 1)
-        }
-    }
-}
-
-priv fn pg_fb_stamp_all_structures(
-    seed: i64,
-    dim: DimensionKind,
-    mut chunk: xb_world_core.ChunkColumn,
-    surface_y: [i16; 256],
-    blocks: WorldgenBlocks,
-) -> (Vec<StructureKind>, Vec<StructureChestMarker>) {
-    let cx = chunk.pos.x
-    let cz = chunk.pos.z
-    let placed: Vec<StructureKind> = []
-    let markers: Vec<StructureChestMarker> = []
-    match dim {
-        .Overworld => {
-            let kinds: [StructureKind; 4] = [
-                StructureKind.Village,
-                StructureKind.Stronghold,
-                StructureKind.AncientCity,
-                StructureKind.TrialChamber,
-            ]
-            for i in 0..4 {
-                let k = kinds[i]
-                if is_structure_at(seed, dim, k, cx, cz) {
-                    if stamp_structure(mut chunk, k, surface_y, blocks, mut markers) {
-                        placed.push(k)
-                    }
-                }
-            }
-        },
-        .Nether => {
-            let kinds: [StructureKind; 2] = [
-                StructureKind.NetherFortress,
-                StructureKind.BastionRemnant,
-            ]
-            for i in 0..2 {
-                let k = kinds[i]
-                if is_structure_at(seed, dim, k, cx, cz) {
-                    if stamp_structure(mut chunk, k, surface_y, blocks, mut markers) {
-                        placed.push(k)
-                    }
-                }
-            }
-        },
-        .TheEnd => {
-            if is_structure_at(seed, dim, StructureKind.EndCity, cx, cz) {
-                if stamp_structure(mut chunk, StructureKind.EndCity, surface_y, blocks, mut markers) {
-                    placed.push(StructureKind.EndCity)
-                }
-            }
-        },
-    }
-    (placed, markers)
-}
-
-priv fn pg_generate_pure_fallback_chunk(
-    seed: i64,
-    dim: DimensionKind,
-    router: xb_worldgen_noise.NoiseRouter,
-    sampler: xb_worldgen_noise.MultiNoiseSampler,
-    blocks: WorldgenBlocks,
-    cx: i32,
-    cz: i32,
-) -> GeneratedChunk {
-    let min_y = dim.min_y()
-    let section_count = dim.section_count()
-    let chunk = xb_world_core.ChunkColumn.empty(
-        xb_math.ChunkPos.new(cx, cz),
-        min_y,
-        section_count,
-        dim.default_biome_id(),
-    )
-    let min_bx = cx << 4
-    let min_bz = cz << 4
-    let logical_h = dim.logical_height()
-    let cells_y = (logical_h / 8).to_u64()
-    let ny = cells_y + 1u64
-    let row_stride = 5u64 * ny
-    let sea_level = OVERWORLD_SEA_LEVEL
-    let is_ow = dim is .Overworld
-    let is_nether = dim is .Nether
-    let is_end = dim is .TheEnd
-
-    let grid = pg_fb_eval_density_grid(dim, router, min_bx, min_bz, min_y, cells_y)
-    let air = blocks.air
-    let water = blocks.water
-    let lava = blocks.lava
-    let stone = blocks.stone
-    let deepslate = blocks.deepslate
-    let bedrock = blocks.bedrock
-    let netherrack = blocks.netherrack
-    let end_stone = blocks.end_stone
-
-    for cell_x in 0..4u64 {
-        let lx_base = cell_x * 4u64
-        for cell_z in 0..4u64 {
-            let lz_base = cell_z * 4u64
-            let col_base = (cell_x * 5u64 + cell_z) * ny
-            for cy in 0..cells_y {
-                let cell_base_wy = min_y + cy.to_i32() * 8
-                let rel_y_base = (cell_base_wy - min_y).to_u64()
-                let si = rel_y_base >> 4
-                let ly_base = rel_y_base & 15u64
-                let base = col_base + cy
-                let d000 = grid[base]
-                let d100 = grid[base + row_stride]
-                let d010 = grid[base + 1u64]
-                let d110 = grid[base + row_stride + 1u64]
-                let d001 = grid[base + ny]
-                let d101 = grid[base + row_stride + ny]
-                let d011 = grid[base + ny + 1u64]
-                let d111 = grid[base + row_stride + ny + 1u64]
-
-                if d000 <= 0.0 && d100 <= 0.0 && d010 <= 0.0 && d110 <= 0.0
-                    && d001 <= 0.0 && d101 <= 0.0 && d011 <= 0.0 && d111 <= 0.0 {
-                    let all_dry = if is_ow {
-                        cell_base_wy >= sea_level
-                    } else if is_nether {
-                        cell_base_wy >= NETHER_LAVA_LEVEL
-                    } else {
-                        true
-                    }
-                    if all_dry {
-                        continue
-                    }
-                }
-                let cell_may_bedrock = if is_ow {
-                    cell_base_wy <= -60
-                } else if is_nether {
-                    cell_base_wy <= 4 || cell_base_wy + 7 >= 123
-                } else {
-                    false
-                }
-                if !cell_may_bedrock
-                    && d000 > 0.0 && d100 > 0.0 && d010 > 0.0 && d110 > 0.0
-                    && d001 > 0.0 && d101 > 0.0 && d011 > 0.0 && d111 > 0.0 {
-                    let solid_st = if is_ow {
-                        if cell_base_wy < 0 { deepslate } else { stone }
-                    } else if is_nether {
-                        netherrack
-                    } else {
-                        end_stone
-                    }
-                    chunk.sections[si].fill_cell_4x8x4(lx_base, ly_base, lz_base, solid_st)
-                    continue
-                }
-                for dy in 0..8u64 {
-                    let fy = dy.to_f64() * 0.125
-                    let wy = cell_base_wy + dy.to_i32()
-                    let ly = ly_base + dy
-                    let c00 = d000 + fy * (d010 - d000)
-                    let c10 = d100 + fy * (d110 - d100)
-                    let c01 = d001 + fy * (d011 - d001)
-                    let c11 = d101 + fy * (d111 - d101)
-                    let may_be_bedrock = if is_ow {
-                        wy <= -60
-                    } else if is_nether {
-                        wy <= 4 || wy >= 123
-                    } else {
-                        false
-                    }
-                    let solid_st = if is_ow {
-                        if wy < 0 { deepslate } else { stone }
-                    } else if is_nether {
-                        netherrack
-                    } else {
-                        end_stone
-                    }
-                    let empty_st = if is_ow {
-                        if wy <= OVERWORLD_LAVA_LEVEL {
-                            lava
-                        } else if wy < sea_level {
-                            water
-                        } else {
-                            air
-                        }
-                    } else if is_nether {
-                        if wy < NETHER_LAVA_LEVEL { lava } else { air }
-                    } else {
-                        air
-                    }
-                    for dx in 0..4u64 {
-                        let fx = dx.to_f64() * 0.25
-                        let lx = lx_base + dx
-                        let wx = min_bx + lx.to_i32()
-                        let c0 = c00 + fx * (c10 - c00)
-                        let c1 = c01 + fx * (c11 - c01)
-                        for dz in 0..4u64 {
-                            let fz = dz.to_f64() * 0.25
-                            let lz = lz_base + dz
-                            let wz = min_bz + lz.to_i32()
-                            let dens = c0 + fz * (c1 - c0)
-                            let st = if may_be_bedrock && pg_fb_bedrock_at(seed, dim, wx, wy, wz) {
-                                bedrock
-                            } else if dens > 0.0 {
-                                solid_st
-                            } else {
-                                empty_st
-                            }
-                            if st != air {
-                                let _ = chunk.sections[si].set_block(lx, ly, lz, st)
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    let surface_biomes: [u32; 16] = [dim.default_biome_id(); 16]
-    let qy_surf: i32 = if is_ow { 16 } else { 12 }
-    for qz in 0..4u64 {
-        for qx in 0..4u64 {
-            let bqx = (min_bx >> 2) + qx.to_i32()
-            let bqz = (min_bz >> 2) + qz.to_i32()
-            let raw_b = biome_id_from_name(xb_worldgen_noise.sample_biome(sampler, router, bqx, qy_surf, bqz))
-            let sbid = if is_ow { pg_fb_surface_biome(raw_b) } else { raw_b }
-            surface_biomes[qz * 4u64 + qx] = sbid
-            for si in 0..section_count {
-                let sec = chunk.sections[si]
-                for qy in 0..4u64 {
-                    let _ = sec.set_biome(qx, qy, qz, sbid)
-                }
-            }
-        }
-    }
-    let primary_biome = surface_biomes[10]
-
-    if is_ow {
-        for lz in 0..16u64 {
-            for lx in 0..16u64 {
-                let bid = surface_biomes[(lz >> 2) * 4u64 + (lx >> 2)]
-                let top_st = if bid == BIOME_DESERT || bid == BIOME_BEACH {
-                    blocks.sand
-                } else if bid == BIOME_SNOWY_PLAINS || bid == BIOME_GROVE {
-                    blocks.snow_block
-                } else {
-                    blocks.grass_block
-                }
-                let fill_st = if bid == BIOME_DESERT || bid == BIOME_BEACH {
-                    blocks.sand
-                } else {
-                    blocks.dirt
-                }
-                let depth: i32 = 0
-                let underwater = false
-                let max_y = min_y + logical_h - 1
-                loop (wy: i32 = max_y) {
-                    if wy < min_y { break }
-                    let rel = (wy - min_y).to_u64()
-                    let si = rel >> 4
-                    let ly = rel & 15u64
-                    let cur = chunk.sections[si].get_block(lx, ly, lz)
-                    if cur == air {
-                        depth = 0
-                        underwater = false
-                    } else if cur == water || cur == lava {
-                        depth = 0
-                        underwater = cur == water
-                    } else if cur == stone {
-                        if depth == 0 {
-                            let repl = if underwater || wy < sea_level - 1 {
-                                fill_st
-                            } else {
-                                top_st
-                            }
-                            let _ = chunk.sections[si].set_block(lx, ly, lz, repl)
-                            depth = 1
-                        } else if depth < 4 {
-                            let _ = chunk.sections[si].set_block(lx, ly, lz, fill_st)
-                            depth += 1
-                        } else {
-                            break
-                        }
-                    }
-                    continue(wy - 1)
-                }
-            }
-        }
-    }
-
-    if is_end {
-        pg_fb_place_end_pillars(seed, mut chunk, blocks)
-    }
-
-    let surface_pre = compute_surface_and_heightmaps(mut chunk, blocks)
-    let (structures, chest_markers) = pg_fb_stamp_all_structures(seed, dim, mut chunk, surface_pre, blocks)
-    let surface_y = if structures.len() > 0 {
-        compute_surface_and_heightmaps(mut chunk, blocks)
-    } else {
-        surface_pre
-    }
-    let fingerprint = fingerprint_chunk(chunk)
-    GeneratedChunk {
-        chunk: move chunk,
-        surface_y,
-        primary_biome,
-        structures: move structures,
-        chest_markers: move chest_markers,
-        fingerprint,
-    }
-}
-
-priv fn pg_generate_flat_chunk(
-    dim: DimensionKind,
-    blocks: WorldgenBlocks,
-    cx: i32,
-    cz: i32,
-) -> GeneratedChunk {
-    let min_y = dim.min_y()
-    let section_count = dim.section_count()
-    let chunk = xb_world_core.ChunkColumn.empty(
-        xb_math.ChunkPos.new(cx, cz),
-        min_y,
-        section_count,
-        dim.default_biome_id(),
-    )
-    let top_y = min_y + 3
-    for lz in 0..16u64 {
-        for lx in 0..16u64 {
-            let _ = chunk.set_block(lx, min_y, lz, blocks.bedrock)
-            let _ = chunk.set_block(lx, min_y + 1, lz, blocks.dirt)
-            let _ = chunk.set_block(lx, min_y + 2, lz, blocks.dirt)
-            let _ = chunk.set_block(lx, top_y, lz, blocks.grass_block)
-        }
-    }
-    let surface_y = compute_surface_and_heightmaps(mut chunk, blocks)
-    let fingerprint = fingerprint_chunk(chunk)
-    GeneratedChunk {
-        chunk: move chunk,
-        surface_y,
-        primary_biome: dim.default_biome_id(),
-        structures: Vec.new(),
-        chest_markers: Vec.new(),
-        fingerprint,
-    }
-}
+// Pure-math fallback and flat chunk generators live in pipeline_stages.blood.
 
 /// Generates one chunk via `WorldGenerator`. Dispatches to full Vanilla 26.4.1 when
 /// `gen.vanilla` is `.Some`, otherwise runs the compact pure-math Vanilla-router fallback.
@@ -2480,238 +2926,4 @@ pub fn find_safe_spawn(gen: WorldGenerator, x: i32, z: i32) -> xb_math.BlockPos 
 /// Finds a safe solid standing Y above water for spawning at world `(x, z)`.
 pub fn find_safe_spawn_y(gen: WorldGenerator, x: i32, z: i32) -> i32 {
     find_safe_spawn(gen, x, z).y
-}
-
-// ---------------------------------------------------------------------------
-// Bounded ChunkGenScheduler
-// ---------------------------------------------------------------------------
-
-/// Bounded priority queue for chunk generation requests, prioritizing chunks
-/// closest to the active player focus while capping work to `max_chunks_per_tick`.
-pub struct ChunkGenScheduler {
-    pub max_chunks_per_tick: u64,
-    pending: Vec<xb_math.ChunkPos>,
-    queued_keys: Set<i64>,
-}
-
-pub fn ChunkGenScheduler.new(max_chunks_per_tick: u64) -> ChunkGenScheduler {
-    let cap = if max_chunks_per_tick == 0 { 1 } else { max_chunks_per_tick }
-    ChunkGenScheduler {
-        max_chunks_per_tick: cap,
-        pending: [],
-        queued_keys: Set.new(),
-    }
-}
-
-pub fn ChunkGenScheduler.default() -> ChunkGenScheduler {
-    ChunkGenScheduler.new(2)
-}
-
-pub fn ChunkGenScheduler.pending_count(s: ChunkGenScheduler) -> u64 {
-    s.pending.len()
-}
-
-pub fn ChunkGenScheduler.enqueue(mut s: ChunkGenScheduler, pos: xb_math.ChunkPos) {
-    let key = pos.pack_long()
-    if s.queued_keys.insert(key) {
-        s.pending.push(pos)
-    }
-}
-
-pub fn ChunkGenScheduler.clear(mut s: ChunkGenScheduler) {
-    s.pending.clear()
-    s.queued_keys = Set.new()
-}
-
-priv fn chunk_dist_sq(a: xb_math.ChunkPos, b: xb_math.ChunkPos) -> i64 {
-    let dx = a.x.to_i64() - b.x.to_i64()
-    let dz = a.z.to_i64() - b.z.to_i64()
-    dx * dx + dz * dz
-}
-
-/// Pops the pending chunk closest to `focus` (deterministic tie-break on `(x, z)`).
-pub fn ChunkGenScheduler.pop_next(
-    mut s: ChunkGenScheduler,
-    focus: xb_math.ChunkPos,
-) -> Option<xb_math.ChunkPos> {
-    let n = s.pending.len()
-    if n == 0 {
-        return .None
-    }
-    let best_i: u64 = 0
-    let best_pos = s.pending[0]
-    let best_d = chunk_dist_sq(best_pos, focus)
-    for i in 1..n {
-        let p = s.pending[i]
-        let d = chunk_dist_sq(p, focus)
-        if d < best_d || (d == best_d && (p.x < best_pos.x || (p.x == best_pos.x && p.z < best_pos.z))) {
-            best_i = i
-            best_pos = p
-            best_d = d
-        }
-    }
-    let last_i = n - 1
-    if best_i != last_i {
-        s.pending[best_i] = s.pending[last_i]
-    }
-    let _ = s.pending.pop() catch { NotFound => best_pos }
-    let _ = s.queued_keys.remove(best_pos.pack_long())
-    .Some(best_pos)
-}
-
-/// Generates up to `max_chunks_per_tick` chunks closest to `focus`.
-pub fn ChunkGenScheduler.step(
-    mut s: ChunkGenScheduler,
-    gen: WorldGenerator,
-    focus: xb_math.ChunkPos,
-) -> Vec<GeneratedChunk> {
-    let out: Vec<GeneratedChunk> = Vec.with_capacity(s.max_chunks_per_tick)
-    for _ in 0..s.max_chunks_per_tick {
-        let .Some(pos) = s.pop_next(focus) else { break }
-        out.push(generate_chunk(gen, pos.x, pos.z))
-    }
-    out
-}
-
-/// Deterministic standalone pipeline (no `--vanilla-data` directory required).
-pub fn pregen_rect_parallel(
-    config: PipelineConfig,
-    rect: PregenRect,
-) -> PregenBatchResult needs { std.tasks.Tasks, std.sys.Clock } {
-    let t_total = std.time.Timer.start()
-    let timings = StageTimings.zero()
-    let w = rect.width().to_u64()
-    let h = rect.height().to_u64()
-    let n = w * h
-    if n == 0u64 {
-        timings.total_ns = t_total.elapsed_ns()
-        return PregenBatchResult {
-            rect,
-            chunks: Vec.new(),
-            timings,
-            generated_count: 0u64,
-        }
-    }
-
-    let eff_seed = config.worldgen.effective_seed(config.seed)
-    let dim = config.dim
-    let blocks = config.blocks
-    let threads = config.threads
-    let x0 = rect.x0
-    let z0 = rect.z0
-    let is_flat = config.worldgen.profile is .Flat
-
-    let t1 = std.time.Timer.start()
-    let all_starts: Vec<PipelineStructureStart> = if is_flat {
-        Vec.new()
-    } else {
-        pg_build_starts_padded(eff_seed, dim, rect, threads)
-    }
-    timings.structure_starts_ns = t1.elapsed_ns()
-
-    let t2 = std.time.Timer.start()
-    let shared_starts = std.sync.Shared.new(move all_starts)
-    let refs_per_chunk: Vec<Vec<PipelineStructureStart>> = if is_flat {
-        let out: Vec<Vec<PipelineStructureStart>> = Vec.with_capacity(n)
-        for _ in 0..n { out.push(Vec.new()) }
-        out
-    } else if threads <= 1u64 || n <= 16u64 {
-        let out: Vec<Vec<PipelineStructureStart>> = Vec.with_capacity(n)
-        std.sync.Shared.with(shared_starts) { st =>
-            for idx in 0..n {
-                let cx = x0 + (idx % w).to_i32()
-                let cz = z0 + (idx / w).to_i32()
-                out.push(pg_collect_refs_from_starts(cx, cz, st.view_of()))
-            }
-        }
-        out
-    } else {
-        let conc = if threads < n { threads } else { n }
-        std.tasks.for_n_bounded(n, conc) { idx =>
-            let cx = x0 + (idx % w).to_i32()
-            let cz = z0 + (idx / w).to_i32()
-            std.sync.Shared.with(shared_starts) { st =>
-                pg_collect_refs_from_starts(cx, cz, st.view_of())
-            }
-        }
-    }
-    std.sync.Shared.release(move shared_starts)
-    timings.structure_references_ns = t2.elapsed_ns()
-
-    let t3 = std.time.Timer.start()
-    let base_router = match dim {
-        .Overworld => xb_worldgen_noise.NoiseRouter.overworld(eff_seed),
-        .Nether => xb_worldgen_noise.NoiseRouter.nether(eff_seed),
-        .TheEnd => xb_worldgen_noise.NoiseRouter.the_end(eff_seed),
-    }
-    let base_sampler = match dim {
-        .Overworld => xb_worldgen_noise.MultiNoiseSampler.overworld(),
-        .Nether => xb_worldgen_noise.MultiNoiseSampler.nether(),
-        .TheEnd => xb_worldgen_noise.MultiNoiseSampler.the_end(),
-    }
-    let shared_router = std.sync.Shared.new(move base_router)
-    let shared_sampler = std.sync.Shared.new(move base_sampler)
-    let generated_list: Vec<GeneratedChunk> = if threads <= 1u64 || n <= 1u64 {
-        let out: Vec<GeneratedChunk> = Vec.with_capacity(n)
-        std.sync.Shared.with(shared_router) { router =>
-            std.sync.Shared.with(shared_sampler) { sampler =>
-                for idx in 0..n {
-                    let cx = x0 + (idx % w).to_i32()
-                    let cz = z0 + (idx / w).to_i32()
-                    let gc = if is_flat {
-                        pg_generate_flat_chunk(dim, blocks, cx, cz)
-                    } else {
-                        pg_generate_pure_fallback_chunk(eff_seed, dim, router, sampler, blocks, cx, cz)
-                    }
-                    out.push(move gc)
-                }
-            }
-        }
-        out
-    } else {
-        let conc = if threads < n { threads } else { n }
-        std.tasks.for_n_bounded(n, conc) { idx =>
-            let cx = x0 + (idx % w).to_i32()
-            let cz = z0 + (idx / w).to_i32()
-            if is_flat {
-                pg_generate_flat_chunk(dim, blocks, cx, cz)
-            } else {
-                std.sync.Shared.with(shared_router) { router =>
-                    std.sync.Shared.with(shared_sampler) { sampler =>
-                        pg_generate_pure_fallback_chunk(eff_seed, dim, router, sampler, blocks, cx, cz)
-                    }
-                }
-            }
-        }
-    }
-    std.sync.Shared.release(move shared_router)
-    std.sync.Shared.release(move shared_sampler)
-    timings.noise_ns = t3.elapsed_ns()
-
-    let final_status = if config.run_spawns { ChunkStatus.Spawn } else { ChunkStatus.Features }
-    let chunks_out: Vec<PregenChunkResult> = Vec.with_capacity(n)
-    let idx: u64 = 0u64
-    for gc in move generated_list {
-        let r_sl = refs_per_chunk.items.slice_mut(idx, idx + 1u64)
-        let refs = std.mem.replace(mut r_sl[0], Vec.new())
-        chunks_out.push(PregenChunkResult {
-            chunk: move gc.chunk,
-            surface_y: gc.surface_y,
-            primary_biome: gc.primary_biome,
-            structures: move gc.structures,
-            chest_markers: move gc.chest_markers,
-            structure_refs: move refs,
-            spawns: Vec.new(),
-            status: final_status,
-        })
-        idx += 1u64
-    }
-    timings.total_ns = t_total.elapsed_ns()
-
-    PregenBatchResult {
-        rect,
-        chunks: move chunks_out,
-        timings,
-        generated_count: n,
-    }
 }

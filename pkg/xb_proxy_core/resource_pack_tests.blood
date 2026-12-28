@@ -1,0 +1,211 @@
+/// Unit tests for resource-pack push/pop tracking, bundle-safe clearing across
+/// Config/Play handoffs, alert brand prefixing, and /proxy reload authorization.
+namespace xb_proxy_core
+
+priv fn rp_drain_outbox(mut c: ClientConn) -> Vec<(i32, Vec<u8>)> {
+    let out: Vec<(i32, Vec<u8>)> = []
+    loop {
+        let frame_opt = take_frame(mut c.outbox, c.compression)
+        let .Some(payload) = frame_opt else { break }
+        let .Some((id, at)) = packet_id_of(payload.view_of()) else {
+            assert false
+            break
+        }
+        out.push((id, copy_bytes(payload[at..payload.len()])))
+    }
+    out
+}
+
+priv fn rp_make_payload(id: i32, body: [u8]) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(body.len() + 8u64)
+    write_varint(mut b, id)
+    b.push_bytes(body)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn rp_make_uuid(tag: u8) -> Vec<u8> {
+    let u: Vec<u8> = Vec.with_capacity(16u64)
+    for i in 0u64..16u64 {
+        u.push(if i == 15u64 { tag } else { 0x10u8 })
+    }
+    u
+}
+
+priv fn rp_make_pop_one(tag: u8) -> Vec<u8> {
+    let u = rp_make_uuid(tag)
+    let b = std.bytes.Bytes.with_capacity(17u64)
+    b.push_byte(1u8)
+    b.push_bytes(u.view_of())
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn rp_make_pop_all() -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(1u64)
+    b.push_byte(0u8)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+test "packet_ids map resource pack push/pop and bundle delimiter for 778 and 779" {
+    let vers: Vec<i32> = [778, 779]
+    for i in 0u64..vers.len() {
+        let v = vers[i]
+        assert canon_to_raw_id_with(.None, 1u8, true, v, CANON_CONFIG_S2C_RESOURCE_PACK_POP) is .Some(8)
+        assert canon_to_raw_id_with(.None, 1u8, true, v, CANON_CONFIG_S2C_RESOURCE_PACK_PUSH) is .Some(9)
+        assert raw_to_canon_id_with(.None, 1u8, true, v, 8) is .Some(CANON_CONFIG_S2C_RESOURCE_PACK_POP)
+        assert raw_to_canon_id_with(.None, 1u8, true, v, 9) is .Some(CANON_CONFIG_S2C_RESOURCE_PACK_PUSH)
+        assert canon_to_raw_id_with(.None, 2u8, true, v, CANON_PLAY_S2C_BUNDLE_DELIMITER) is .Some(0)
+        assert canon_to_raw_id_with(.None, 2u8, true, v, CANON_PLAY_S2C_RESOURCE_PACK_POP) is .Some(82)
+        assert canon_to_raw_id_with(.None, 2u8, true, v, CANON_PLAY_S2C_RESOURCE_PACK_PUSH) is .Some(83)
+        assert raw_to_canon_id_with(.None, 2u8, true, v, 0) is .Some(CANON_PLAY_S2C_BUNDLE_DELIMITER)
+        assert raw_to_canon_id_with(.None, 2u8, true, v, 82) is .Some(CANON_PLAY_S2C_RESOURCE_PACK_POP)
+        assert raw_to_canon_id_with(.None, 2u8, true, v, 83) is .Some(CANON_PLAY_S2C_RESOURCE_PACK_PUSH)
+    }
+    assert canon_to_raw_id_with(.None, 2u8, true, 777, CANON_PLAY_S2C_RESOURCE_PACK_POP) is .None
+    assert canon_to_raw_id_with(.None, 2u8, true, 780, CANON_PLAY_S2C_RESOURCE_PACK_PUSH) is .None
+    assert raw_to_canon_id_with(.None, 1u8, true, 777, 8) is .None
+}
+
+test "resource pack tracking handles push dedup, single pop, pop-all, overflow, and malformed bodies" {
+    let c = ClientConn.new(10, 0u64)
+    c.proto = 778
+    c.phase = Phase.Play
+
+    let u1 = rp_make_uuid(1u8)
+    let u2 = rp_make_uuid(2u8)
+    let push1 = rp_make_payload(83, u1.view_of())
+    let push2 = rp_make_payload(83, u2.view_of())
+
+    observe_clientbound_packet_with(.None, mut c, 2u8, push1.view_of())
+    observe_clientbound_packet_with(.None, mut c, 2u8, push1.view_of())
+    observe_clientbound_packet_with(.None, mut c, 2u8, push2.view_of())
+    assert c.active_resource_packs
+    assert !c.resource_packs_overflow
+    assert c.active_resource_pack_ids.len() == 2u64
+
+    // Malformed pop must not clear tracked packs.
+    let bad_pop: Vec<u8> = [0u8, 1u8]
+    observe_clientbound_packet_with(.None, mut c, 2u8, rp_make_payload(82, bad_pop.view_of()).view_of())
+    assert c.active_resource_packs && c.active_resource_pack_ids.len() == 2u64
+
+    // Single-UUID pop keeps the other active pack.
+    observe_clientbound_packet_with(.None, mut c, 2u8, rp_make_payload(82, rp_make_pop_one(1u8).view_of()).view_of())
+    assert c.active_resource_packs && c.active_resource_pack_ids.len() == 1u64
+
+    // Popping the final UUID clears active state.
+    observe_clientbound_packet_with(.None, mut c, 2u8, rp_make_payload(82, rp_make_pop_one(2u8).view_of()).view_of())
+    assert !c.active_resource_packs && c.active_resource_pack_ids.len() == 0u64
+
+    // Config push followed by truncated push degrades safely until pop-all.
+    observe_clientbound_packet_with(.None, mut c, 1u8, rp_make_payload(9, u1.view_of()).view_of())
+    let short_body: Vec<u8> = [1u8, 2u8]
+    observe_clientbound_packet_with(.None, mut c, 1u8, rp_make_payload(9, short_body.view_of()).view_of())
+    assert c.active_resource_packs && c.resource_packs_overflow
+    observe_clientbound_packet_with(.None, mut c, 2u8, rp_make_payload(82, rp_make_pop_one(1u8).view_of()).view_of())
+    assert c.active_resource_packs && c.resource_packs_overflow
+    observe_clientbound_packet_with(.None, mut c, 1u8, rp_make_payload(8, rp_make_pop_all().view_of()).view_of())
+    assert !c.active_resource_packs && !c.resource_packs_overflow
+
+    // Exceeding the UUID tracking cap sets overflow and stays active until pop-all.
+    for k in 0u64..(MAX_TRACKED_RESOURCE_PACKS + 2u64) {
+        let uk = rp_make_uuid(k.to_u8())
+        observe_clientbound_packet_with(.None, mut c, 2u8, rp_make_payload(83, uk.view_of()).view_of())
+    }
+    assert c.active_resource_packs && c.resource_packs_overflow
+    assert c.active_resource_pack_ids.len() == MAX_TRACKED_RESOURCE_PACKS
+    observe_clientbound_packet_with(.None, mut c, 2u8, rp_make_payload(82, rp_make_pop_all().view_of()).view_of())
+    assert !c.active_resource_packs && !c.resource_packs_overflow && c.active_resource_pack_ids.len() == 0u64
+}
+
+test "clear_resource_packs_with closes open Play bundles, picks exact phase, and defers while awaiting config ack" {
+    provide { xb_ossl.Ossl } {
+        // 1. No-op when nothing is active.
+        let idle = ClientConn.new(1, 0u64)
+        idle.proto = 778
+        idle.phase = Phase.Play
+        assert clear_resource_packs_with(.None, mut idle)
+        assert idle.outbox.len() == 0u64
+
+        // 2. Play with open bundle emits closing BundleDelimiter before ResourcePackPop(None).
+        let c = ClientConn.new(2, 0u64)
+        c.proto = 779
+        c.phase = Phase.Play
+        let empty: Vec<u8> = Vec.new()
+        observe_clientbound_packet_with(.None, mut c, 2u8, rp_make_payload(0, empty.view_of()).view_of())
+        assert c.in_s2c_bundle
+        observe_clientbound_packet_with(.None, mut c, 2u8, rp_make_payload(83, rp_make_uuid(7u8).view_of()).view_of())
+        assert clear_resource_packs_with(.None, mut c)
+        assert !c.in_s2c_bundle && !c.active_resource_packs
+        let pkts = rp_drain_outbox(mut c)
+        assert pkts.len() == 2u64
+        assert pkts[0].0 == 0 && pkts[0].1.len() == 0u64
+        assert pkts[1].0 == 82 && pkts[1].1.len() == 1u64 && pkts[1].1[0] == 0u8
+
+        // 3. While awaiting ConfigurationAcknowledged, emit nothing and keep active flag set.
+        let ack_wait = ClientConn.new(3, 0u64)
+        ack_wait.proto = 778
+        ack_wait.phase = Phase.Play
+        ack_wait.awaiting_config_ack = true
+        ack_wait.active_resource_packs = true
+        assert clear_resource_packs_with(.None, mut ack_wait)
+        assert ack_wait.active_resource_packs && ack_wait.outbox.len() == 0u64
+
+        // 4. Config phase before FinishConfiguration uses Config ResourcePackPop (raw 8).
+        let cfg_c = ClientConn.new(4, 0u64)
+        cfg_c.proto = 778
+        cfg_c.phase = Phase.Config
+        cfg_c.config_backend_done = false
+        cfg_c.active_resource_packs = true
+        assert clear_resource_packs_with(.None, mut cfg_c)
+        assert !cfg_c.active_resource_packs
+        let cfg_pkts = rp_drain_outbox(mut cfg_c)
+        assert cfg_pkts.len() == 1u64 && cfg_pkts[0].0 == 8 && cfg_pkts[0].1.len() == 1u64 && cfg_pkts[0].1[0] == 0u8
+
+        // 5. Config phase after backend FinishConfiguration uses Play ResourcePackPop (raw 82).
+        let cfg_done = ClientConn.new(5, 0u64)
+        cfg_done.proto = 778
+        cfg_done.phase = Phase.Config
+        cfg_done.config_backend_done = true
+        cfg_done.active_resource_packs = true
+        assert clear_resource_packs_with(.None, mut cfg_done)
+        assert !cfg_done.active_resource_packs
+        let cfg_done_pkts = rp_drain_outbox(mut cfg_done)
+        assert cfg_done_pkts.len() == 1u64 && cfg_done_pkts[0].0 == 82 && cfg_done_pkts[0].1.len() == 1u64 && cfg_done_pkts[0].1[0] == 0u8
+
+        // 6. Legacy clients (<765) have no ResourcePackPop: clear flags with zero bytes sent.
+        let leg = ClientConn.new(6, 0u64)
+        leg.proto = 763
+        leg.phase = Phase.Play
+        leg.active_resource_packs = true
+        assert clear_resource_packs_with(.None, mut leg)
+        assert !leg.active_resource_packs && leg.outbox.len() == 0u64
+
+        // 7. Closing connection fails without clearing tracked state.
+        let dead = ClientConn.new(7, 0u64)
+        dead.proto = 778
+        dead.phase = Phase.Play
+        dead.closing = true
+        dead.active_resource_packs = true
+        assert !clear_resource_packs_with(.None, mut dead)
+        assert dead.active_resource_packs && dead.outbox.len() == 0u64
+    }
+}
+
+test "format_alert_message and client_reload_allowed enforce branding and reload permissions" {
+    let cfg = Config.defaults()
+    cfg.brand_prefix = "[TestNet]"
+    assert format_alert_message(cfg, "Maintenance soon") == "[TestNet] Maintenance soon"
+    assert format_alert_message(cfg, "[TestNet] Already prefixed") == "[TestNet] Already prefixed"
+    cfg.brand_prefix = ""
+    assert format_alert_message(cfg, "Plain alert") == "Plain alert"
+
+    let json = "{\"default_group\":\"default\",\"groups\":{\"default\":[]},\"users\":{\"PluginsOnly\":[\"velocity.command.plugins\"],\"Reloader\":[\"velocity.command.reload\"],\"Admin\":[\"beichen.proxy.admin\"],\"DeniedAdmin\":[\"beichen.proxy.admin\",\"-velocity.command.reload\"]}}"
+    let perms = xb_proxy_addons.PermissionStore.from_json(true, json)
+    assert !client_reload_allowed(perms, "PluginsOnly")
+    assert client_reload_allowed(perms, "Reloader")
+    assert client_reload_allowed(perms, "Admin")
+    assert !client_reload_allowed(perms, "DeniedAdmin")
+    assert !client_reload_allowed(perms, "Nobody")
+
+    let disabled = xb_proxy_addons.PermissionStore.from_json(false, json)
+    assert !client_reload_allowed(disabled, "Admin")
+}

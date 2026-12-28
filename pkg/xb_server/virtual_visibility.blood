@@ -1,0 +1,589 @@
+/// Non-quadratic spatial visibility tracking for virtual players.
+///
+/// Maintains incremental per-dimension chunk buckets and bidirectional watcher sets
+/// (`vp_watchers` and `conn_watched`) so spawns, moves, equips, swings, combat, and
+/// disconnects stay bounded by nearby chunks or active watchers rather than O(players^2).
+namespace xb_server
+
+priv fn vp_chunk_pos(x: f64, z: f64) -> xb_math.ChunkPos {
+    xb_math.ChunkPos { x: xb_math.floor_f64(x) >> 4, z: xb_math.floor_f64(z) >> 4 }
+}
+
+priv fn vp_chunk_key(x: f64, z: f64) -> i64 {
+    vp_chunk_pos(x, z).pack_long()
+}
+
+priv fn vp_bucket_insert(mut srv: ServerState, dim: u8, ckey: i64, eid: i32) {
+    let dim_map = match srv.virtual_players.dim_buckets.remove(dim) {
+        .Some(m) => m,
+        .None => Map.new(),
+    }
+    let list = match dim_map.remove(ckey) {
+        .Some(v) => v,
+        .None => Vec.with_capacity(4),
+    }
+    list.push(eid)
+    dim_map.insert(ckey, move list)
+    srv.virtual_players.dim_buckets.insert(dim, move dim_map)
+}
+
+priv fn vp_bucket_remove(mut srv: ServerState, dim: u8, ckey: i64, eid: i32) {
+    let .Some(dim_map) = srv.virtual_players.dim_buckets.remove(dim) else { return }
+    if dim_map.remove(ckey) is .Some(list) {
+        let n = list.len()
+        for i in 0..n {
+            if list[i] == eid {
+                let last = n - 1u64
+                if i != last {
+                    list[i] = list[last]
+                }
+                let _ = list.pop() catch { NotFound => 0i32 }
+                break
+            }
+        }
+        if !list.is_empty() {
+            dim_map.insert(ckey, move list)
+        }
+    }
+    if !dim_map.is_empty() {
+        srv.virtual_players.dim_buckets.insert(dim, move dim_map)
+    }
+}
+
+priv fn vp_pair_insert(mut srv: ServerState, conn_raw: u64, eid: i32) {
+    let ws = match srv.virtual_players.vp_watchers.remove(eid) {
+        .Some(s) => s,
+        .None => Set.new(),
+    }
+    let _ = ws.insert(conn_raw)
+    srv.virtual_players.vp_watchers.insert(eid, move ws)
+
+    let cw = match srv.virtual_players.conn_watched.remove(conn_raw) {
+        .Some(s) => s,
+        .None => Set.new(),
+    }
+    let _ = cw.insert(eid)
+    srv.virtual_players.conn_watched.insert(conn_raw, move cw)
+}
+
+priv fn vp_pair_remove(mut srv: ServerState, conn_raw: u64, eid: i32) {
+    if srv.virtual_players.vp_watchers.remove(eid) is .Some(ws) {
+        let _ = ws.remove(conn_raw)
+        if !ws.is_empty() {
+            srv.virtual_players.vp_watchers.insert(eid, move ws)
+        }
+    }
+    if srv.virtual_players.conn_watched.remove(conn_raw) is .Some(cw) {
+        let _ = cw.remove(eid)
+        if !cw.is_empty() {
+            srv.virtual_players.conn_watched.insert(conn_raw, move cw)
+        }
+    }
+}
+
+/// Returns whether `conn_raw` currently tracks virtual player `eid`.
+pub fn vp_is_watched_by(srv: ServerState, conn_raw: u64, eid: i32) -> bool {
+    match srv.virtual_players.vp_watchers.get_view(eid) {
+        .Some(ws) => ws.contains(conn_raw),
+        .None => false,
+    }
+}
+
+/// Registers a newly spawned virtual player in its dimension bucket and marks its dimension dirty.
+pub fn vp_vis_register(mut srv: ServerState, eid: i32, dim: u8, x: f64, z: f64) {
+    let ckey = vp_chunk_key(x, z)
+    vp_bucket_insert(mut srv, dim, ckey, eid)
+    srv.virtual_players.vp_chunk_key.insert(eid, ckey)
+    srv.virtual_players.vp_dims.insert(eid, dim)
+    let prev = srv.virtual_players.dim_counts.lookup(dim) ?? 0u64
+    srv.virtual_players.dim_counts.insert(dim, prev + 1u64)
+    let _ = srv.virtual_players.dirty_dims.insert(dim)
+}
+
+/// Updates a virtual player's chunk bucket in O(1) when its position crosses a chunk boundary.
+pub fn vp_vis_update_pos(mut srv: ServerState, eid: i32, dim: u8, x: f64, z: f64) {
+    let new_key = vp_chunk_key(x, z)
+    let old_opt = srv.virtual_players.vp_chunk_key.lookup(eid)
+    let changed = match old_opt {
+        .Some(old_key) => old_key != new_key,
+        .None => true,
+    }
+    if !changed {
+        return
+    }
+    if old_opt is .Some(old_key) {
+        vp_bucket_remove(mut srv, dim, old_key, eid)
+    }
+    vp_bucket_insert(mut srv, dim, new_key, eid)
+    srv.virtual_players.vp_chunk_key.insert(eid, new_key)
+    let _ = srv.virtual_players.dirty_dims.insert(dim)
+}
+
+/// Unregisters a despawned virtual player from its bucket and all reverse watcher indices.
+pub fn vp_vis_unregister(mut srv: ServerState, eid: i32, dim: u8) {
+    if srv.virtual_players.vp_chunk_key.remove(eid) is .Some(old_key) {
+        vp_bucket_remove(mut srv, dim, old_key, eid)
+    }
+    let _ = srv.virtual_players.vp_dims.remove(eid)
+    if srv.virtual_players.dim_counts.lookup(dim) is .Some(cnt) {
+        if cnt <= 1u64 {
+            let _ = srv.virtual_players.dim_counts.remove(dim)
+        } else {
+            srv.virtual_players.dim_counts.insert(dim, cnt - 1u64)
+        }
+    }
+    if srv.virtual_players.vp_watchers.remove(eid) is .Some(ws) {
+        let viewers = ws.items_view()
+        for i in 0..viewers.len() {
+            let cid = viewers[i]
+            if srv.virtual_players.conn_watched.remove(cid) is .Some(cw) {
+                let _ = cw.remove(eid)
+                if !cw.is_empty() {
+                    srv.virtual_players.conn_watched.insert(cid, move cw)
+                }
+            }
+        }
+    }
+    let _ = srv.virtual_players.dirty_dims.insert(dim)
+}
+
+priv fn vp_forget_viewer(mut srv: ServerState, conn_raw: u64) {
+    let _ = srv.virtual_players.known_conns.remove(conn_raw)
+    let _ = srv.virtual_players.profile_conns.remove(conn_raw)
+    let _ = srv.virtual_players.conn_last_cell.remove(conn_raw)
+    let _ = srv.virtual_players.pending_chunk_conns.remove(conn_raw)
+    if srv.virtual_players.conn_watched.remove(conn_raw) is .Some(cw) {
+        let eids = cw.items_view()
+        for i in 0..eids.len() {
+            let eid = eids[i]
+            if srv.virtual_players.vp_watchers.remove(eid) is .Some(ws) {
+                let _ = ws.remove(conn_raw)
+                if !ws.is_empty() {
+                    srv.virtual_players.vp_watchers.insert(eid, move ws)
+                }
+            }
+        }
+    }
+    let eids = std.mem.replace(mut srv.virtual_players.eid_buf, [])
+    eids.clear()
+    {
+        let keys = srv.virtual_players.entries.keys_view()
+        for i in 0..keys.len() {
+            eids.push(keys[i])
+        }
+    }
+    for i in 0..eids.len() {
+        let eid = eids[i]
+        if srv.virtual_players.entries.remove(eid) is .Some(vp) {
+            let _ = vp.profile_sent_to.remove(conn_raw)
+            srv.virtual_players.entries.insert(eid, move vp)
+        }
+    }
+    eids.clear()
+    srv.virtual_players.eid_buf = move eids
+}
+
+priv fn vp_send_all_profiles_to(mut srv: ServerState, conn_raw: u64) needs { xb_net.NetTransport } {
+    let eids = std.mem.replace(mut srv.virtual_players.eid_buf, [])
+    eids.clear()
+    {
+        let keys = srv.virtual_players.entries.keys_view()
+        for i in 0..keys.len() {
+            eids.push(keys[i])
+        }
+    }
+    for i in 0..eids.len() {
+        let eid = eids[i]
+        if srv.virtual_players.entries.remove(eid) is .Some(vp) {
+            if vp.listed && !vp.profile_sent_to.contains(conn_raw) {
+                let _ = vp_send_player_info_add_to(mut srv, mut vp, conn_raw)
+            }
+            srv.virtual_players.entries.insert(eid, move vp)
+        }
+    }
+    eids.clear()
+    srv.virtual_players.eid_buf = move eids
+}
+
+priv fn vp_effective_range_blocks(srv: ServerState) -> f64 {
+    tr_type_range_blocks(srv, srv.player_entity_type_id)
+}
+
+priv fn vp_ceil_chunks(blocks: f64) -> i32 {
+    if !std.f64.is_finite(blocks) || blocks <= 0.0 {
+        return 0i32
+    }
+    xb_math.floor_f64((blocks + 15.999999) / 16.0)
+}
+
+priv fn vp_cells_within_range(ax: f64, az: f64, bx: f64, bz: f64, lim_sq: f64) -> bool {
+    let a = vp_chunk_pos(ax, az)
+    let b = vp_chunk_pos(bx, bz)
+    let gap_x = std.num.max(0i32, std.num.max(a.x - b.x, b.x - a.x) - 1i32).to_f64() * 16.0
+    let gap_z = std.num.max(0i32, std.num.max(a.z - b.z, b.z - a.z) - 1i32).to_f64() * 16.0
+    gap_x * gap_x + gap_z * gap_z <= lim_sq
+}
+
+/// Immediately unpairs watchers that left dimension, range, or delivered chunk after a move,
+/// preventing stray position updates and stale non-listed `PlayerInfo` entries.
+pub fn vp_vis_prune_watchers_for_move(
+    mut srv: ServerState,
+    mut vp: VirtualPlayerEntry,
+) needs { xb_net.NetTransport } {
+    let eid = vp.entity_id
+    let has_watchers = match srv.virtual_players.vp_watchers.get_view(eid) {
+        .Some(ws) => !ws.is_empty(),
+        .None => false,
+    }
+    if !has_watchers {
+        return
+    }
+    let conns = std.mem.replace(mut srv.virtual_players.conn_buf, [])
+    conns.clear()
+    if srv.virtual_players.vp_watchers.get_view(eid) is .Some(ws) {
+        let items = ws.items_view()
+        for i in 0..items.len() {
+            conns.push(items[i])
+        }
+    }
+    let dim = vp.dim
+    let vx = vp.x
+    let vz = vp.z
+    let cpos = vp_chunk_pos(vx, vz)
+    let eff = vp_effective_range_blocks(srv)
+    for i in 0..conns.len() {
+        let cid = conns[i]
+        if !srv.play_conns.contains(cid) {
+            vp_pair_remove(mut srv, cid, eid)
+            let _ = vp.profile_sent_to.remove(cid)
+            continue
+        }
+        let has_session = false
+        let keep = false
+        let mark_pending = false
+        if srv.sessions.get_view(cid) is .Some(s) {
+            has_session = true
+            let pdim = s8_dim_to_u8(stage10_player_dim(srv.stage10, cid))
+            if pdim == dim {
+                let vdb = player_view_distance(srv, s).to_f64() * 16.0
+                let lim = if eff < vdb { eff } else { vdb }
+                if lim > 0.0 {
+                    let lim_sq = lim * lim
+                    let dx = vx - s.x
+                    let dz = vz - s.z
+                    if dx * dx + dz * dz <= lim_sq {
+                        if tr_chunk_sent(srv, cid, dim, cpos) {
+                            keep = true
+                        } else {
+                            mark_pending = true
+                        }
+                    } else if vp_cells_within_range(s.x, s.z, vx, vz, lim_sq) {
+                        mark_pending = true
+                    }
+                }
+            }
+        }
+        if !keep {
+            if has_session {
+                vp_send_remove_entity_to(mut srv, cid, eid)
+            }
+            vp_pair_remove(mut srv, cid, eid)
+            if !vp.listed {
+                if has_session {
+                    vp_send_player_info_remove_to(mut srv, mut vp, cid)
+                } else {
+                    let _ = vp.profile_sent_to.remove(cid)
+                }
+            }
+            if mark_pending {
+                let _ = srv.virtual_players.pending_chunk_conns.insert(cid)
+            }
+        }
+    }
+    conns.clear()
+    srv.virtual_players.conn_buf = move conns
+}
+
+priv fn vp_consider_candidate(
+    mut srv: ServerState,
+    conn_raw: u64,
+    dim: u8,
+    px: f64,
+    pz: f64,
+    lim_sq: f64,
+    eid: i32,
+    mut desired: Set<i32>,
+    pending_chunk: bool,
+) -> bool {
+    let .Some(vp) = srv.virtual_players.entries.get_view(eid) else { return pending_chunk }
+    if vp.dim != dim {
+        return pending_chunk
+    }
+    let dx = vp.x - px
+    let dz = vp.z - pz
+    let d2 = dx * dx + dz * dz
+    if d2 > lim_sq {
+        // Either endpoint can cross the range boundary without changing
+        // chunk. Retry only when the two cells can come within range.
+        if pending_chunk {
+            return true
+        }
+        return vp_cells_within_range(px, pz, vp.x, vp.z, lim_sq)
+    }
+    let cpos = vp_chunk_pos(vp.x, vp.z)
+    if !tr_chunk_sent(srv, conn_raw, dim, cpos) {
+        return true
+    }
+    let _ = desired.insert(eid)
+    pending_chunk
+}
+
+/// Reconciles one viewer's watched virtual players using chunk buckets bounded by
+/// `min(view_distance, player_tracking_range)`.
+pub fn vp_vis_scan_conn(
+    mut srv: ServerState,
+    conn_raw: u64,
+    dim: u8,
+    px: f64,
+    pz: f64,
+    vd: u8,
+) needs { xb_net.NetTransport } {
+    if !srv.play_conns.contains(conn_raw) {
+        vp_forget_viewer(mut srv, conn_raw)
+        return
+    }
+    if !srv.sessions.contains(conn_raw) {
+        return
+    }
+    let desired = std.mem.replace(mut srv.virtual_players.desired_buf, Set.new())
+    desired.clear()
+    let pending_chunk = false
+
+    let dim_count = srv.virtual_players.dim_counts.lookup(dim) ?? 0u64
+    if dim_count > 0u64 {
+        let vdb = vd.to_f64() * 16.0
+        let eff = vp_effective_range_blocks(srv)
+        let lim = if eff < vdb { eff } else { vdb }
+        if lim > 0.0 {
+            let lim_sq = lim * lim
+            let r_chunks = vp_ceil_chunks(lim)
+            let side = (r_chunks * 2i32 + 1i32).to_u64()
+            let probe_cells = side * side
+            let pcx = xb_math.floor_f64(px) >> 4
+            let pcz = xb_math.floor_f64(pz) >> 4
+            let eids = std.mem.replace(mut srv.virtual_players.eid_buf, [])
+            eids.clear()
+
+            if srv.virtual_players.dim_buckets.get_view(dim) is .Some(dmap) {
+                if dmap.len() <= probe_cells {
+                    let bkeys = dmap.keys_view()
+                    for bi in 0..bkeys.len() {
+                        if dmap.get_view(bkeys[bi]) is .Some(bucket) {
+                            for j in 0..bucket.len() {
+                                eids.push(bucket[j])
+                            }
+                        }
+                    }
+                } else {
+                    for dz in -r_chunks..=r_chunks {
+                        for dx in -r_chunks..=r_chunks {
+                            let ckey = xb_math.ChunkPos { x: pcx + dx, z: pcz + dz }.pack_long()
+                            if dmap.get_view(ckey) is .Some(bucket) {
+                                for j in 0..bucket.len() {
+                                    eids.push(bucket[j])
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            for i in 0..eids.len() {
+                pending_chunk = vp_consider_candidate(
+                    mut srv,
+                    conn_raw,
+                    dim,
+                    px,
+                    pz,
+                    lim_sq,
+                    eids[i],
+                    mut desired,
+                    pending_chunk,
+                )
+            }
+            eids.clear()
+            srv.virtual_players.eid_buf = move eids
+        }
+    }
+
+    if pending_chunk {
+        let _ = srv.virtual_players.pending_chunk_conns.insert(conn_raw)
+    } else {
+        let _ = srv.virtual_players.pending_chunk_conns.remove(conn_raw)
+    }
+
+    // Despawn virtual players that left this viewer's world, range, or sent chunks.
+    let to_remove = std.mem.replace(mut srv.virtual_players.eid_buf, [])
+    to_remove.clear()
+    if srv.virtual_players.conn_watched.get_view(conn_raw) is .Some(cw) {
+        let cur = cw.items_view()
+        for i in 0..cur.len() {
+            if !desired.contains(cur[i]) {
+                to_remove.push(cur[i])
+            }
+        }
+    }
+    for i in 0..to_remove.len() {
+        let eid = to_remove[i]
+        vp_send_remove_entity_to(mut srv, conn_raw, eid)
+        vp_pair_remove(mut srv, conn_raw, eid)
+        if srv.virtual_players.entries.remove(eid) is .Some(vp) {
+            if !vp.listed {
+                vp_send_player_info_remove_to(mut srv, mut vp, conn_raw)
+            }
+            srv.virtual_players.entries.insert(eid, move vp)
+        }
+    }
+
+    // Spawn newly desired virtual players in balanced bundles.
+    to_remove.clear()
+    {
+        let dv = desired.items_view()
+        for i in 0..dv.len() {
+            let eid = dv[i]
+            if !vp_is_watched_by(srv, conn_raw, eid) {
+                to_remove.push(eid)
+            }
+        }
+    }
+    for i in 0..to_remove.len() {
+        let eid = to_remove[i]
+        if srv.virtual_players.entries.remove(eid) is .Some(vp) {
+            let sent = vp_send_spawn_bundle_to(mut srv, conn_raw, mut vp)
+            srv.virtual_players.entries.insert(eid, move vp)
+            if sent {
+                vp_pair_insert(mut srv, conn_raw, eid)
+            } else {
+                let _ = srv.virtual_players.pending_chunk_conns.insert(conn_raw)
+            }
+        }
+    }
+
+    to_remove.clear()
+    srv.virtual_players.eid_buf = move to_remove
+    desired.clear()
+    srv.virtual_players.desired_buf = move desired
+}
+
+/// Per-tick profile sync and chunk-bucket visibility reconciliation.
+/// Avoids quadratic scans: only rescans viewers who joined, moved chunk/dim/vd,
+/// live in a dirty dimension where a virtual player changed, or await chunk loads.
+pub fn vp_vis_tick(mut srv: ServerState) needs { xb_net.NetTransport } {
+    if srv.virtual_players.entries.is_empty() {
+        return
+    }
+
+    // Prune disconnected viewers across both scan-tracked and profile-recipient sets.
+    let departed = std.mem.replace(mut srv.virtual_players.conn_buf, [])
+    departed.clear()
+    {
+        let kv = srv.virtual_players.known_conns.items_view()
+        for i in 0..kv.len() {
+            if !srv.play_conns.contains(kv[i]) {
+                departed.push(kv[i])
+            }
+        }
+        let pcv = srv.virtual_players.profile_conns.items_view()
+        for i in 0..pcv.len() {
+            let cid = pcv[i]
+            if !srv.play_conns.contains(cid) && !srv.virtual_players.known_conns.contains(cid) {
+                departed.push(cid)
+            }
+        }
+    }
+    for i in 0..departed.len() {
+        vp_forget_viewer(mut srv, departed[i])
+    }
+
+    if srv.play_conns.is_empty() {
+        departed.clear()
+        srv.virtual_players.conn_buf = move departed
+        srv.virtual_players.dirty_dims.clear()
+        srv.virtual_players.conn_last_cell.clear()
+        srv.virtual_players.pending_chunk_conns.clear()
+        srv.virtual_players.vp_watchers.clear()
+        srv.virtual_players.conn_watched.clear()
+        return
+    }
+
+    // Identify connections needing profile delivery or visibility reconciliation.
+    let to_scan = std.mem.replace(mut srv.virtual_players.scan_conns_buf, [])
+    to_scan.clear()
+    let periodic_chunk_retry = (srv.tick % 3u64) == 0u64
+    let periodic_unload_check = (srv.tick % 20u64) == 0u64
+
+    departed.clear()
+    {
+        let pv = srv.play_conns.items_view()
+        for i in 0..pv.len() {
+            departed.push(pv[i])
+        }
+    }
+    for i in 0..departed.len() {
+        let cid = departed[i]
+        if !srv.sessions.contains(cid) {
+            continue
+        }
+        let is_new = !srv.virtual_players.known_conns.contains(cid)
+        if is_new {
+            let _ = srv.virtual_players.known_conns.insert(cid)
+            vp_send_all_profiles_to(mut srv, cid)
+        }
+        let .Some(s) = srv.sessions.get_view(cid) else { continue }
+        let dim = s8_dim_to_u8(stage10_player_dim(srv.stage10, cid))
+        let cx = xb_math.floor_f64(s.x) >> 4
+        let cz = xb_math.floor_f64(s.z) >> 4
+        let vd = player_view_distance(srv, s)
+        let cell_changed = match srv.virtual_players.conn_last_cell.lookup(cid) {
+            .Some((ld, lcx, lcz, lvd)) => ld != dim || lcx != cx || lcz != cz || lvd != vd,
+            .None => true,
+        }
+        if cell_changed {
+            srv.virtual_players.conn_last_cell.insert(cid, (dim, cx, cz, vd))
+        }
+        let has_watched = srv.virtual_players.conn_watched.contains(cid)
+        let need_scan = is_new
+            || cell_changed
+            || srv.virtual_players.dirty_dims.contains(dim)
+            || srv.stage8.tracking.scan_now.contains(cid)
+            || (periodic_chunk_retry && srv.virtual_players.pending_chunk_conns.contains(cid))
+            || (periodic_unload_check && has_watched)
+        if need_scan {
+            to_scan.push(cid)
+        }
+    }
+    srv.virtual_players.dirty_dims.clear()
+
+    for i in 0..to_scan.len() {
+        let cid = to_scan[i]
+        let have = false
+        let dim: u8 = 0u8
+        let px = 0.0
+        let pz = 0.0
+        let vd: u8 = 2u8
+        if srv.sessions.get_view(cid) is .Some(s) {
+            dim = s8_dim_to_u8(stage10_player_dim(srv.stage10, cid))
+            px = s.x
+            pz = s.z
+            vd = player_view_distance(srv, s)
+            have = true
+        }
+        if have {
+            vp_vis_scan_conn(mut srv, cid, dim, px, pz, vd)
+        }
+    }
+
+    departed.clear()
+    srv.virtual_players.conn_buf = move departed
+    to_scan.clear()
+    srv.virtual_players.scan_conns_buf = move to_scan
+}

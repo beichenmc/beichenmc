@@ -1,0 +1,76 @@
+namespace xb_server
+
+test "console execute at player selects live virtual health only in the player's world and distance range" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let layer = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(layer), HotLoader.VirtualPlayerMock } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        assert managed_create(mut srv, "arena", "normal", "void", 17i64)
+        let player = join_offline_player(mut srv, hub, "Scout")
+        if srv.sessions.remove(player.raw) is .Some(s) {
+            s.x = 6.5
+            s.y = 64.0
+            s.z = 6.5
+            s.op_level = 4u8
+            srv.sessions.insert(player.raw, move s)
+        } else {
+            assert false
+        }
+        srv.access.loaded = true
+        srv.stage10.player_dims.insert(player.raw, .Custom(3u8))
+        assert srv.hot_plugins.load_plugin("vp1", "sim://vp1.so", srv.tick, srv.play_conns.len()) is .Ok(_)
+        vp_handle_spawn(mut srv, "vp1", "near", "Rival", "arena", 9.5, 64.0, 6.5, 0.0f32, 0.0f32, 18.0f32, false)
+        vp_handle_spawn(mut srv, "vp1", "far", "Distant", "arena", 52.5, 64.0, 6.5, 0.0f32, 0.0f32, 8.0f32, true)
+        vp_handle_spawn(mut srv, "vp1", "other", "Outside", "world", 9.5, 64.0, 6.5, 0.0f32, 0.0f32, 6.0f32, true)
+        let query = "execute at Scout as @e[distance=0.4..45] run data get entity @s Health"
+        let (reply, _) = handle_rcon_command(mut srv, query)
+        assert reply == "Rival has the following entity data: 18.0f"
+        let (global, _) = handle_rcon_command(mut srv, "execute as @e[type=player] run data get entity @s Health")
+        assert global.contains("Outside has the following entity data: 6.0f")
+        assert global.contains("Distant has the following entity data: 8.0f")
+        let (denied, _) = handle_stage7_command(mut srv, query, .Some(player.raw)) ?? ("", false)
+        assert denied == "Failed: permission denied for execute"
+
+        vp_handle_health(mut srv, "vp1", "near", 7.5f32)
+        let (fresh, _) = handle_rcon_command(mut srv, "execute at Scout as @e[type=minecraft:player,distance=3] run data get entity @s Health")
+        assert fresh == "Rival has the following entity data: 7.5f"
+        let (at_bot, _) = handle_rcon_command(mut srv, "execute at @e[name=Rival] as @e[distance=..1] run data get entity @s Health")
+        assert at_bot == fresh
+        let (excluded, _) = handle_rcon_command(mut srv, "execute at Scout as @e[type=!player,distance=0.4..45] run data get entity @s Health")
+        assert !excluded.contains("Rival")
+        assert srv.active_dim == 0u8
+    }
+    std.sync.Shared.release_mutex(move layer)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "virtual players have entity identity but no player connection and disappear on death or removal" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let layer = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(layer), HotLoader.VirtualPlayerMock } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        assert srv.hot_plugins.load_plugin("vp1", "sim://vp1.so", srv.tick, srv.play_conns.len()) is .Ok(_)
+        vp_handle_spawn(mut srv, "vp1", "bot", "Rival", "world", 0.5, 64.0, 0.5, 0.0f32, 0.0f32, 12.0f32, true)
+        let uuid = vp_uuid_for("vp1", "bot").to_dashed_str()
+        let (by_uuid, _) = handle_rcon_command(mut srv, "data get entity $uuid Health")
+        assert by_uuid == "Rival has the following entity data: 12.0f"
+        let (write, _) = handle_rcon_command(mut srv, "data remove entity $uuid Health")
+        assert write == "Unable to modify player data"
+        let (players, _) = handle_rcon_command(mut srv, "execute as @a run data get entity @s Health")
+        assert !players.contains("Rival")
+        let query = "execute as @e[type=player] run data get entity @s Health"
+        vp_handle_health(mut srv, "vp1", "bot", 0.0f32)
+        let (dead, _) = handle_rcon_command(mut srv, query)
+        assert !dead.contains("Rival")
+        vp_handle_health(mut srv, "vp1", "bot", 5.0f32)
+        let (revived, _) = handle_rcon_command(mut srv, query)
+        assert revived == "Rival has the following entity data: 5.0f"
+        virtual_apply(mut srv, "vp1", .Remove { key: "bot" })
+        let (removed, _) = handle_rcon_command(mut srv, "data get entity $uuid Health")
+        assert removed == "No entity was found"
+        let (gone, _) = handle_rcon_command(mut srv, query)
+        assert !gone.contains("Rival")
+    }
+    std.sync.Shared.release_mutex(move layer)
+    std.sync.Shared.release_mutex(move hub)
+}

@@ -1,0 +1,294 @@
+/// Command manifest registration, YAML `config.yml` parsing, and listener mute
+/// tracking for `xb_startcommands` (`caps: []`).
+///
+/// Mirrors the Rust `startcommands` plugin schema (`start-commands`,
+/// `join-commands`) while keeping all state inside `HotPluginContext` with
+/// heap-owned strings (`xb_api.own_str`).
+namespace xb_startcommands
+
+/// Host command manifest registering `ajstartcommands` at op level 2 while
+/// hiding the legacy `startcommands` alias from visible trees and suggestions.
+/// Runtime dispatch continues to accept both roots. `"game":false` keeps the
+/// host from classifying this utility plugin as a game profile.
+pub const COMMAND_SCHEMA_JSON: str = "{\"game\":false,\"hidden-roots\":[\"startcommands\"],\"command-permission-op\":2,\"commands\":{\"ajstartcommands\":{\"op\":2},\"startcommands\":{\"op\":2}},\"command-permissions\":{\"ajstartcommands\":\"ajstartcommands.reload\"},\"permissions\":{\"ajstartcommands.reload\":\"op\"}}"
+
+pub const KEY_JOIN_LISTENING: str = "listening:player_join"
+pub const KEY_HOST_LISTEN_JOIN: str = "host.listen.player_join"
+pub const KEY_SEEN_PERSIST_PREFIX: str = "seen."
+pub const KEY_CONFIG_LOADED: str = "config_loaded"
+
+/// Returns true when the raw YAML config text contains a matching section key
+/// (`start-commands` / `start_commands` or `join-commands` / `join_commands`).
+priv fn is_section_header(trimmed: str, key_kebab: str, key_snake: str) -> Option<str> {
+    let colon = trimmed.find(":") catch { NotFound { .. } => return .None }
+    let name = trimmed[0u64..colon].trim()
+    if !eq_ascii_ci(name, key_kebab) && !eq_ascii_ci(name, key_snake) {
+        return .None
+    }
+    let after = trimmed[(colon + 1u64)..trimmed.len()].trim()
+    .Some(after.clone())
+}
+
+/// Strips inline `# ...` comments outside single/double quotes.
+priv fn strip_yaml_comment(raw: str) -> str {
+    let n = raw.len()
+    let in_single = false
+    let in_double = false
+    let escaped = false
+    for i in 0u64..n {
+        let b = raw.byte(i)
+        if in_double {
+            if escaped {
+                escaped = false
+            } else if b == 92u8 {
+                escaped = true
+            } else if b == 34u8 {
+                in_double = false
+            }
+        } else if in_single {
+            if b == 39u8 {
+                in_single = false
+            }
+        } else if b == 34u8 {
+            in_double = true
+        } else if b == 39u8 {
+            in_single = true
+        } else if b == 35u8 {
+            if i == 0u64 || raw.byte(i - 1u64) == 32u8 || raw.byte(i - 1u64) == 9u8 {
+                return raw[0u64..i].trim()
+            }
+        }
+    }
+    raw.trim()
+}
+
+/// Unquotes a YAML scalar (single-quoted with `''` escapes, double-quoted with
+/// `\"`/`\\` escapes, or unquoted trimmed string).
+priv fn unquote_yaml_scalar(raw: str) -> str {
+    let s = strip_yaml_comment(raw)
+    let n = s.len()
+    if n >= 2u64 && s.byte(0u64) == 34u8 && s.byte(n - 1u64) == 34u8 {
+        let out = std.bytes.Bytes.with_capacity(n - 2u64)
+        let i: u64 = 1u64
+        while i < n - 1u64 {
+            let b = s.byte(i)
+            if b == 92u8 && i + 1u64 < n - 1u64 {
+                let nxt = s.byte(i + 1u64)
+                if nxt == 34u8 || nxt == 92u8 {
+                    out.push_byte(nxt)
+                } else if nxt == 110u8 {
+                    out.push_byte(10u8)
+                } else {
+                    out.push_byte(nxt)
+                }
+                i += 2u64
+            } else {
+                out.push_byte(b)
+                i += 1u64
+            }
+        }
+        return out.into_str_lossy()
+    }
+    if n >= 2u64 && s.byte(0u64) == 39u8 && s.byte(n - 1u64) == 39u8 {
+        let out = std.bytes.Bytes.with_capacity(n - 2u64)
+        let i: u64 = 1u64
+        while i < n - 1u64 {
+            let b = s.byte(i)
+            if b == 39u8 && i + 1u64 < n - 1u64 && s.byte(i + 1u64) == 39u8 {
+                out.push_byte(39u8)
+                i += 2u64
+            } else {
+                out.push_byte(b)
+                i += 1u64
+            }
+        }
+        return out.into_str_lossy()
+    }
+    xb_api.own_str(s)
+}
+
+/// Parses an inline YAML flow sequence such as `[]` or `["say a", 'say b']`.
+priv fn parse_inline_yaml_list(raw: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let s = strip_yaml_comment(raw)
+    let n = s.len()
+    if n < 2u64 || s.byte(0u64) != 91u8 || s.byte(n - 1u64) != 93u8 {
+        return out
+    }
+    let inner = s[1u64..(n - 1u64)].trim()
+    if inner.is_empty() {
+        return out
+    }
+    let start: u64 = 0u64
+    let in_single = false
+    let in_double = false
+    let escaped = false
+    let ilen = inner.len()
+    for i in 0u64..ilen {
+        let b = inner.byte(i)
+        if in_double {
+            if escaped {
+                escaped = false
+            } else if b == 92u8 {
+                escaped = true
+            } else if b == 34u8 {
+                in_double = false
+            }
+        } else if in_single {
+            if b == 39u8 {
+                in_single = false
+            }
+        } else if b == 34u8 {
+            in_double = true
+        } else if b == 39u8 {
+            in_single = true
+        } else if b == 44u8 {
+            let item = unquote_yaml_scalar(inner[start..i])
+            if !item.is_empty() {
+                out.push(item)
+            }
+            start = i + 1u64
+        }
+    }
+    if start < ilen {
+        let last = unquote_yaml_scalar(inner[start..ilen])
+        if !last.is_empty() {
+            out.push(last)
+        }
+    }
+    out
+}
+
+/// Parses a YAML string list for `key_kebab` / `key_snake` from `config.yml`.
+pub fn parse_yaml_string_list(text: str, key_kebab: str, key_snake: str) -> Option<Vec<str>> {
+    let lines = text.lines()
+    let found = false
+    let in_section = false
+    let out: Vec<str> = []
+
+    for i in 0u64..lines.len() {
+        let line = lines[i]
+        let no_cr = if line.len() > 0u64 && line.byte(line.len() - 1u64) == 13u8 {
+            line[0u64..(line.len() - 1u64)]
+        } else {
+            line
+        }
+        let trimmed = no_cr.trim()
+        if trimmed.is_empty() || trimmed.starts_with("#") {
+            continue
+        }
+        let leading_indent: u64 = 0u64
+        while leading_indent < no_cr.len()
+            && (no_cr.byte(leading_indent) == 32u8 || no_cr.byte(leading_indent) == 9u8)
+        {
+            leading_indent += 1u64
+        }
+
+        if in_section {
+            if leading_indent == 0u64 && !trimmed.starts_with("-") {
+                in_section = false
+            } else if trimmed.starts_with("-") {
+                let item_raw = if trimmed.len() > 1u64 {
+                    trimmed[1u64..trimmed.len()].trim()
+                } else {
+                    ""
+                }
+                let item = unquote_yaml_scalar(item_raw)
+                if !item.is_empty() {
+                    out.push(item)
+                }
+                continue
+            } else {
+                in_section = false
+            }
+        }
+
+        if is_section_header(trimmed, key_kebab, key_snake) is .Some(after) {
+            found = true
+            let clean_after = strip_yaml_comment(after)
+            if clean_after.starts_with("[") {
+                out = parse_inline_yaml_list(clean_after)
+                in_section = false
+            } else if clean_after.is_empty() {
+                out = []
+                in_section = true
+            }
+        }
+    }
+
+    if found {
+        .Some(out)
+    } else {
+        .None
+    }
+}
+
+/// Resolves raw `config.yml` text staged by `plugin_asset_index.blood`
+/// (`host.asset.config.yml`) or legacy keys in `persisted_data` / `kv`.
+priv fn lookup_raw_config(ctx: xb_api.HotPluginContext) -> Option<str> {
+    for key in ["host.asset.config.yml", "config.yml", "config", "config_yml"] {
+        if ctx.persisted_data.lookup(key) is .Some(val) && !val.trim().is_empty() {
+            return .Some(xb_api.own_str(val))
+        }
+    }
+    for key in ["host.asset.config.yml", "config.yml", "config"] {
+        if ctx.kv.lookup(key) is .Some(val) && !val.trim().is_empty() {
+            return .Some(xb_api.own_str(val))
+        }
+    }
+    .None
+}
+
+/// Updates the `PlayerJoin` listener mute state to match whether `join_commands`
+/// is non-empty, mirroring Rust `events::set_listening(EventKind::PlayerJoin, !join_cmds.is_empty())`.
+pub fn sync_listener_mute(mut ctx: xb_api.HotPluginContext) {
+    let listening = list_len(ctx, KEY_JOIN_CMDS) > 0u64
+    ctx.flags.insert(xb_api.own_str(KEY_JOIN_LISTENING), listening)
+    let label = if listening { "true" } else { "false" }
+    ctx.kv.insert(xb_api.own_str(KEY_HOST_LISTEN_JOIN), xb_api.own_str(label))
+}
+
+/// Returns true when the `PlayerJoin` listener is active (not muted).
+pub fn is_join_listening(ctx: xb_api.HotPluginContext) -> bool {
+    ctx.flags.lookup(KEY_JOIN_LISTENING) ?? (list_len(ctx, KEY_JOIN_CMDS) > 0u64)
+}
+
+/// Loads `start-commands` and `join-commands` from host-staged YAML config when
+/// present in `ctx.persisted_data` or `ctx.kv`. Preserves existing rules when
+/// no YAML config is supplied. Returns `true` if YAML config was applied.
+pub fn load_config_into_ctx(mut ctx: xb_api.HotPluginContext) -> bool {
+    let .Some(raw) = lookup_raw_config(ctx) else {
+        sync_listener_mute(mut ctx)
+        return false
+    }
+    if parse_yaml_string_list(raw, "start-commands", "start_commands") is .Some(starts) {
+        ctx.lists.insert(xb_api.own_str(KEY_START_CMDS), starts)
+    }
+    if parse_yaml_string_list(raw, "join-commands", "join_commands") is .Some(joins) {
+        ctx.lists.insert(xb_api.own_str(KEY_JOIN_CMDS), joins)
+    }
+    ctx.flags.insert(xb_api.own_str(KEY_CONFIG_LOADED), true)
+    sync_listener_mute(mut ctx)
+    true
+}
+
+/// Handles `HOT_EVENT_TAB_COMPLETE` for `/ajstartcommands` and `/startcommands`.
+/// Always clears suggestions for non-ops so hidden admin subcommands never leak.
+pub fn handle_tab_complete(mut ctx: xb_api.HotPluginContext) -> i32 {
+    let .Some(args) = match_plugin_command(ctx.text_arg) else {
+        return xb_api.HOT_RET_ALLOW
+    }
+    ctx.suggestions.clear()
+    if ctx.actor_op_level < MIN_OP_LEVEL {
+        return xb_api.HOT_RET_ALLOW
+    }
+    let trimmed = args.trim()
+    let has_space = trimmed.contains(" ")
+    if !has_space {
+        let prefix = ascii_lower(trimmed)
+        if prefix.is_empty() || "reload".starts_with(prefix) {
+            ctx.suggestions.push(xb_api.own_str("reload"))
+        }
+    }
+    xb_api.HOT_RET_ALLOW
+}

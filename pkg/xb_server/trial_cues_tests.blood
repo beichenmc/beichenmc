@@ -1,0 +1,184 @@
+/// Villager profession, advancement audience and trial spawner regressions.
+namespace xb_server
+
+priv fn tc_make_adv_meta() -> S7AdvMeta {
+    S7AdvMeta {
+        criteria: [],
+        rewards_recipes: [],
+        rewards_loot: [],
+        rewards_xp: 0,
+        frame: 0,
+        background: .None,
+        title: "advancements.story.mine_stone.title",
+        description: "advancements.story.mine_stone.description",
+        title_text: .None,
+        has_display: true,
+        icon_item: "minecraft:wooden_pickaxe",
+        icon_components: xb_nbt.NbtCompound.new(),
+        show_toast: true,
+        announce_to_chat: true,
+        hidden: false,
+        telemetry: false,
+    }
+}
+
+priv fn tc_make_offer(uses: u32) -> xb_mobs.MerchantOffer {
+    let offer = xb_mobs.MerchantOffer.new("minecraft:emerald", 1, "minecraft:paper", 1, 12u32, 1u32, 0.05f32)
+    offer.uses = uses
+    move offer
+}
+
+priv fn tc_collect_level_events(frames: [Vec<u8>]) -> Vec<(i32, xb_math.BlockPos, i32)> {
+    let out: Vec<(i32, xb_math.BlockPos, i32)> = []
+    for i in 0..frames.len() {
+        let parsed: Option<xb_proto.LevelEvent> = try {
+            let (pid, r) = read_pkt_id(frames[i].view_of())?
+            if pid != xb_proto.PLAY_CB_LEVEL_EVENT {
+                .None
+            } else {
+                .Some(xb_proto.LevelEvent.decode(mut r)?)
+            }
+        } catch {
+            err => { let _ = err; assert false; .None },
+        }
+        if parsed is .Some(ev) {
+            out.push((ev.event_type, ev.pos, ev.data))
+        }
+    }
+    move out
+}
+
+priv fn tc_collect_sounds(frames: [Vec<u8>]) -> Vec<(str, i32, i32, i32, i32)> {
+    let out: Vec<(str, i32, i32, i32, i32)> = []
+    for i in 0..frames.len() {
+        let parsed: Option<xb_proto.SoundPacket> = try {
+            let (pid, r) = read_pkt_id(frames[i].view_of())?
+            if pid != xb_proto.PLAY_CB_SOUND {
+                .None
+            } else {
+                .Some(xb_proto.SoundPacket.decode(mut r)?)
+            }
+        } catch {
+            err => { let _ = err; assert false; .None },
+        }
+        if parsed is .Some(snd) {
+            out.push((snd.sound.name.clone(), snd.source, snd.x_fixed, snd.y_fixed, snd.z_fixed))
+        }
+    }
+    move out
+}
+
+priv fn tc_spawn_villager(
+    mut srv: ServerState,
+    prof: xb_mobs.VillagerProfession,
+    level: u8,
+    xp: u32,
+    uses: u32,
+) -> u32 {
+    let eid = srv.stage8.mobs.spawn_mob_persistent(.Villager, 0.5, 64.0, 0.5)
+    let vd = xb_mobs.VillagerData.new(prof)
+    vd.level = level
+    vd.xp = xp
+    vd.job_site = .None
+    vd.offers.push(tc_make_offer(uses))
+    srv.stage8.mobs.villagers.insert(eid, move vd)
+    eid
+}
+
+test "untraded villager with generated offers resets profession; traded, leveled, and nitwit persist" {
+    let srv = mw_test_server()
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let lay = hub.share()
+    provide { xb_net.NetTransport.Loopback(lay) } {
+        srv.stage7.world_time.day_time = 3000i64
+        let untraded = tc_spawn_villager(mut srv, .Librarian, 1u8, 0u32, 0u32)
+        let traded_xp = tc_spawn_villager(mut srv, .Librarian, 1u8, 2u32, 0u32)
+        let traded_uses = tc_spawn_villager(mut srv, .Cleric, 1u8, 0u32, 1u32)
+        let leveled = tc_spawn_villager(mut srv, .Farmer, 2u8, 0u32, 0u32)
+        let nitwit = tc_spawn_villager(mut srv, .Nitwit, 1u8, 0u32, 0u32)
+        smp_tick_villagers(mut srv)
+        let .Some(u) = srv.stage8.mobs.villagers.get_view(untraded) else { assert false; return }
+        assert u.profession == .None
+        assert u.offers.is_empty()
+        let .Some(tx) = srv.stage8.mobs.villagers.get_view(traded_xp) else { assert false; return }
+        assert tx.profession == .Librarian
+        let .Some(tu) = srv.stage8.mobs.villagers.get_view(traded_uses) else { assert false; return }
+        assert tu.profession == .Cleric
+        let .Some(lv) = srv.stage8.mobs.villagers.get_view(leveled) else { assert false; return }
+        assert lv.profession == .Farmer
+        let .Some(nw) = srv.stage8.mobs.villagers.get_view(nitwit) else { assert false; return }
+        assert nw.profession == .Nitwit
+    }
+    std.sync.Shared.release_mutex(move lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "spectator advancements announce to all spectators; vanished stays earner-only" {
+    let srv = mw_test_server()
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let lay = hub.share()
+    provide { xb_net.NetTransport.Loopback(lay) } {
+        srv.stage7.adv_meta.insert("minecraft:story/mine_stone", tc_make_adv_meta())
+        let actor = mw_test_add_player(mut srv, hub, "Spec", .Spectator, false)
+        let spec2 = mw_test_add_player(mut srv, hub, "SpecTwo", .Spectator, false)
+        let peer = mw_test_add_player(mut srv, hub, "Peer", .Survival, false)
+        adv_announce(mut srv, actor.raw, "minecraft:story/mine_stone", "", "")
+        assert test_count_pkt(test_drain_packets(hub, actor).view_of(), xb_proto.PLAY_CB_SYSTEM_CHAT) == 1u64
+        assert test_count_pkt(test_drain_packets(hub, spec2).view_of(), xb_proto.PLAY_CB_SYSTEM_CHAT) == 1u64
+        assert test_count_pkt(test_drain_packets(hub, peer).view_of(), xb_proto.PLAY_CB_SYSTEM_CHAT) == 0u64
+
+        // Vanished spectator stays earner-only.
+        srv.vanished_players.insert(actor.raw, 1u8)
+        adv_announce(mut srv, actor.raw, "minecraft:story/mine_stone", "", "")
+        assert test_count_pkt(test_drain_packets(hub, actor).view_of(), xb_proto.PLAY_CB_SYSTEM_CHAT) == 1u64
+        assert test_count_pkt(test_drain_packets(hub, spec2).view_of(), xb_proto.PLAY_CB_SYSTEM_CHAT) == 0u64
+        assert test_count_pkt(test_drain_packets(hub, peer).view_of(), xb_proto.PLAY_CB_SYSTEM_CHAT) == 0u64
+
+        // Ordinary survival earner broadcasts to all players.
+        let _ = srv.vanished_players.remove(actor.raw)
+        if srv.sessions.remove(actor.raw) is .Some(s) {
+            s.vitals.gamemode = .Survival
+            srv.sessions.insert(actor.raw, move s)
+        }
+        adv_announce(mut srv, actor.raw, "minecraft:story/mine_stone", "", "")
+        assert test_count_pkt(test_drain_packets(hub, actor).view_of(), xb_proto.PLAY_CB_SYSTEM_CHAT) == 1u64
+        assert test_count_pkt(test_drain_packets(hub, spec2).view_of(), xb_proto.PLAY_CB_SYSTEM_CHAT) == 1u64
+        assert test_count_pkt(test_drain_packets(hub, peer).view_of(), xb_proto.PLAY_CB_SYSTEM_CHAT) == 1u64
+    }
+    std.sync.Shared.release_mutex(move lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "trial spawner emits 3011/3012 spawn events and open/close shutter sounds" {
+    let srv = mw_test_server()
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let lay = hub.share()
+    provide { xb_net.NetTransport.Loopback(lay) } {
+        let listener = mw_test_add_player(mut srv, hub, "Watcher", .Survival, false)
+        ht_set_pos(mut srv, listener.raw, 2.5, 64.0, 3.5)
+        let spawner = xb_math.BlockPos.new(2, 64, 3)
+        s10_trial_emit_spawn_cues(mut srv, spawner, 5.25, 65.5, 4.75, false)
+        let norm = tc_collect_level_events(drain_s2c(hub, listener).view_of())
+        assert norm.len() == 2u64
+        assert norm[0].0 == 3011 && norm[0].1 == spawner && norm[0].2 == 0
+        assert norm[1].0 == 3012 && norm[1].1 == xb_math.BlockPos.new(5, 65, 4) && norm[1].2 == 0
+
+        s10_trial_emit_spawn_cues(mut srv, spawner, 1.0, 66.0, -2.5, true)
+        let om = tc_collect_level_events(drain_s2c(hub, listener).view_of())
+        assert om.len() == 2u64
+        assert om[0].0 == 3011 && om[0].1 == spawner && om[0].2 == 1
+        assert om[1].0 == 3012 && om[1].1 == xb_math.BlockPos.new(1, 66, -3) && om[1].2 == 1
+
+        s10_trial_emit_shutter_sound(mut srv, spawner, 3u8, 4u8)
+        s10_trial_emit_shutter_sound(mut srv, spawner, 4u8, 5u8)
+        s10_trial_emit_shutter_sound(mut srv, spawner, 1u8, 2u8)
+        let snds = tc_collect_sounds(drain_s2c(hub, listener).view_of())
+        assert snds.len() == 2u64
+        assert snds[0].0 == "minecraft:block.trial_spawner.open_shutter"
+        assert snds[0].1 == xb_proto.SOUND_SRC_BLOCKS && snds[0].2 == 20 && snds[0].3 == 516 && snds[0].4 == 28
+        assert snds[1].0 == "minecraft:block.trial_spawner.close_shutter"
+        assert snds[1].1 == xb_proto.SOUND_SRC_BLOCKS && snds[1].2 == 20 && snds[1].3 == 516 && snds[1].4 == 28
+    }
+    std.sync.Shared.release_mutex(move lay)
+    std.sync.Shared.release_mutex(move hub)
+}

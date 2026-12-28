@@ -1,0 +1,1190 @@
+/// End-to-end tests for viewer command-tree caching, explicit permission
+/// grants/denies with `/op` + `/deop`, hidden-path pruning, root dedup,
+/// UTF-16 `CommandSuggestions` replies, and worldborder warning-time units.
+namespace xb_server
+
+priv struct CvMockSchemaState {
+    schemas: Map<str, str>,
+    tab_calls: Vec<str>,
+}
+
+priv layer CvSchemaLoader(st: std.sync.Shared<std.sync.Mutex<CvMockSchemaState>>): xb_plugins.HotLoader {
+    fn open(path: str) -> u64 {
+        if path == "cv_primary.so" {
+            201u64
+        } else if path == "cv_mode.so" {
+            202u64
+        } else {
+            0u64
+        }
+    }
+    fn abi_version(_lib: u64) -> u32 { xb_api.HOT_ABI_VERSION }
+    fn resolve_on_event(lib: u64) -> u64 { lib }
+    fn invoke_on_event(fn_ptr: u64, ctx_handle: u64) -> i32 {
+        let key = if fn_ptr == 201u64 {
+            "cv_primary"
+        } else {
+            "cv_mode"
+        }
+        let schema_opt = std.sync.Shared.with_mutex(st) { mut s =>
+            s.schemas.lookup(key)
+        }
+        std.hot.with_box_mut<xb_api.HotPluginContext, ()>(ctx_handle) { mut ctx =>
+            if ctx.event_kind == xb_api.HOT_EVENT_LOAD || ctx.event_kind == xb_api.HOT_EVENT_RELOAD {
+                if schema_opt is .Some(schema_json) {
+                    ctx.register_command_schema(schema_json)
+                }
+            } else if ctx.event_kind == xb_api.HOT_EVENT_TAB_COMPLETE && fn_ptr == 201u64 {
+                std.sync.Shared.with_mutex(st) { mut s =>
+                    s.tab_calls.push(xb_api.own_str(ctx.text_arg))
+                }
+                let t = ctx.text_arg.trim()
+                if t == "/game" || t == "/MECÁNICAS" || t == "/mecánicas" || t == "/game " {
+                    ctx.suggestions.push("secret-sub")
+                } else if t == "/team" {
+                    ctx.suggestions.push("leave")
+                } else if t == "/game 😀x" {
+                    ctx.suggestions.push("😀xy")
+                }
+            }
+        }
+        xb_api.HOT_RET_ALLOW
+    }
+    fn invoke_unguarded(_fn_ptr: u64, _ctx_handle: u64) -> i32 { xb_api.HOT_RET_ALLOW }
+    fn close(_lib: u64) -> i32 { 0i32 }
+    fn last_error() -> str { "" }
+}
+
+priv struct CvSuggPacket {
+    tid: i32,
+    start: i32,
+    length: i32,
+    suggestions: Vec<str>,
+    tooltips: Vec<str>,
+}
+
+priv fn cv_test_decode_commands(payload: [u8]) -> Option<xb_proto.CommandsCb> {
+    try {
+        let r = xb_proto.PacketReader.new(payload)
+        let tree = xb_proto.CommandsCb.decode(mut r)?
+        if r.is_empty() { .Some(move tree) } else { .None }
+    } catch {
+        err => {
+            let _ = err
+            .None
+        },
+    }
+}
+
+priv fn cv_test_last_commands(pkts: [(i32, Vec<u8>)]) -> Option<xb_proto.CommandsCb> {
+    let best: Option<xb_proto.CommandsCb> = .None
+    for i in 0..pkts.len() {
+        let (pid, payload) = pkts[i]
+        if pid == xb_proto.PLAY_CB_COMMANDS {
+            if cv_test_decode_commands(payload.view_of()) is .Some(tree) {
+                best = .Some(move tree)
+            }
+        }
+    }
+    best
+}
+
+priv fn cv_test_last_suggestions(pkts: [(i32, Vec<u8>)]) -> Option<CvSuggPacket> {
+    let best: Option<CvSuggPacket> = .None
+    for i in 0..pkts.len() {
+        let (pid, payload) = pkts[i]
+        if pid != PLAY_CB_COMMAND_SUGGESTIONS_ID {
+            continue
+        }
+        let decoded: Option<CvSuggPacket> = try {
+            let r = xb_proto.PacketReader.new(payload.view_of())
+            let tid = r.read_varint()?
+            let start = r.read_varint()?
+            let length = r.read_varint()?
+            let count = r.read_varint()?
+            let items: Vec<str> = Vec.with_capacity(if count > 0 { count.to_u64() } else { 0u64 })
+            let tooltips: Vec<str> = Vec.with_capacity(if count > 0 { count.to_u64() } else { 0u64 })
+            let ci: i32 = 0
+            while ci < count {
+                let text = r.read_str(xb_proto.DEFAULT_MAX_STRING_UNITS)?
+                let has_tip = r.read_bool()?
+                let tip_key = if has_tip {
+                    match r.read_nbt_network_tag()? {
+                        .Compound(comp) => comp.get_str("translate") ?? "",
+                        _ => "",
+                    }
+                } else {
+                    ""
+                }
+                items.push(move text)
+                tooltips.push(move tip_key)
+                ci += 1
+            }
+            .Some(CvSuggPacket { tid, start, length, suggestions: move items, tooltips: move tooltips })
+        } catch {
+            err => {
+                let _ = err
+                .None
+            },
+        }
+        if decoded is .Some(pkt) {
+            best = .Some(move pkt)
+        }
+    }
+    best
+}
+
+priv fn cv_test_decode_init_border(pkts: [(i32, Vec<u8>)]) -> Option<xb_proto.InitializeBorderCb> {
+    let best: Option<xb_proto.InitializeBorderCb> = .None
+    for i in 0..pkts.len() {
+        let (pid, payload) = pkts[i]
+        if pid == xb_proto.PLAY_CB_INITIALIZE_BORDER {
+            let dec: Option<xb_proto.InitializeBorderCb> = try {
+                let r = xb_proto.PacketReader.new(payload.view_of())
+                .Some(xb_proto.InitializeBorderCb.decode(mut r)?)
+            } catch {
+                err => {
+                    let _ = err
+                    .None
+                },
+            }
+            if dec is .Some(p) {
+                best = .Some(p)
+            }
+        }
+    }
+    best
+}
+
+priv fn cv_test_decode_warn_delay(pkts: [(i32, Vec<u8>)]) -> Option<xb_proto.SetBorderWarningDelayCb> {
+    let best: Option<xb_proto.SetBorderWarningDelayCb> = .None
+    for i in 0..pkts.len() {
+        let (pid, payload) = pkts[i]
+        if pid == xb_proto.PLAY_CB_SET_BORDER_WARNING_DELAY {
+            let dec: Option<xb_proto.SetBorderWarningDelayCb> = try {
+                let r = xb_proto.PacketReader.new(payload.view_of())
+                .Some(xb_proto.SetBorderWarningDelayCb.decode(mut r)?)
+            } catch {
+                err => {
+                    let _ = err
+                    .None
+                },
+            }
+            if dec is .Some(p) {
+                best = .Some(p)
+            }
+        }
+    }
+    best
+}
+
+priv fn cv_test_child_idx(tree: xb_proto.CommandsCb, parent: i32, name: str, kind: xb_proto.CmdNodeKind) -> Option<i32> {
+    let kids = tree.entries[parent.to_u64()].children.view_of()
+    for i in 0..kids.len() {
+        let ci = kids[i]
+        let n = tree.entries[ci.to_u64()]
+        if n.kind == kind && n.name == name {
+            return .Some(ci)
+        }
+    }
+    .None
+}
+
+priv fn cv_test_count_root(tree: xb_proto.CommandsCb, name: str) -> u64 {
+    let count: u64 = 0u64
+    let kids = tree.entries[tree.root_index.to_u64()].children.view_of()
+    for i in 0..kids.len() {
+        let n = tree.entries[kids[i].to_u64()]
+        if n.kind == xb_proto.CmdNodeKind.Literal && n.name == name {
+            count += 1u64
+        }
+    }
+    count
+}
+
+priv fn cv_test_tree_has_literal(tree: xb_proto.CommandsCb, name: str) -> bool {
+    for i in 0..tree.entries.len() {
+        let e = tree.entries[i]
+        if e.kind == xb_proto.CmdNodeKind.Literal && e.name == name {
+            return true
+        }
+    }
+    false
+}
+
+priv fn cv_test_attach_player(
+    mut srv: ServerState,
+    hub: std.sync.Shared<std.sync.Mutex<xb_net.LoopbackHub>>,
+    addr: str,
+    name: str,
+    eid: i32,
+    op_level: u8,
+) -> (xb_net.ConnId, xb_proto.Uuid) {
+    let conn = xb_net.client_connect(hub, addr)
+    let uuid = xb_proto.Uuid.offline_player(name)
+    let s = Session.new(conn, addr)
+    s.phase = .Play
+    s.entity_id = eid
+    s.name = xb_api.own_str(name)
+    s.uuid = uuid
+    s.op_level = op_level
+    let _ = srv.play_conns.insert(conn.raw)
+    srv.entity_to_conn.insert(eid, conn.raw)
+    srv.sessions.insert(conn.raw, move s)
+    (conn, uuid)
+}
+
+priv fn cv_test_primary_manifest() -> str {
+    """
+    {
+        "permissions": {
+            "app.join": "true",
+            "app.staff": { "default": "op", "children": ["app.host"] },
+            "app.host": "op"
+        },
+        "command-permissions": {
+            "game host": "app.host",
+            "game staff": "app.staff",
+            "game spec": "app.host",
+            "mecánicas": "app.staff",
+            "announce": "app.host"
+        },
+        "command": [
+            {
+                "name": "game",
+                "sub": [
+                    { "path": "host" },
+                    { "path": "staff" },
+                    {
+                        "path": "spec",
+                        "sub": []
+                    },
+                    { "path": "spec list" },
+                    { "path": "spec add", "exec": false, "args": [{ "name": "players", "type": "player" }] },
+                    { "path": "status" }
+                ]
+            },
+            { "name": "team", "replaces-builtin": true, "literals": ["leave", "create"] }
+        ],
+        "commands": ["join", "announce", "mecánicas"]
+    }
+    """
+}
+
+priv fn cv_test_mode_manifest() -> str {
+    """
+    {
+        "command-permission-op": 2,
+        "permissions": {
+            "mode.play": "true",
+            "mode.host": "op",
+            "mode.staff": "op"
+        },
+        "command-permissions": {
+            "queue": "mode.play",
+            "respond": "mode.host",
+            "modnote": "mode.staff"
+        },
+        "commands": ["queue", "respond", "modnote", "join"]
+    }
+    """
+}
+
+priv fn cv_test_make_mock_state() -> CvMockSchemaState {
+    let schemas: Map<str, str> = Map.new()
+    schemas.insert("cv_primary", cv_test_primary_manifest())
+    schemas.insert("cv_mode", cv_test_mode_manifest())
+    CvMockSchemaState { schemas: move schemas, tab_calls: [] }
+}
+
+test "command_viewer caches one registry, wires UUID/name/op/plugin_perm_nodes, and preserves explicit grants across deop" {
+    provide { std.sys.MemFs } {
+        let dir = "/cv_grants_deop"
+        let srv = ac_test_server(dir, 1766620800i64, .None)
+        let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+        let hub_lay = hub.share()
+        let mock_st = std.sync.Shared.new_mutex(cv_test_make_mock_state())
+        let mock_lay = mock_st.share()
+        provide { xb_net.NetTransport.Loopback(hub_lay), CvSchemaLoader(mock_lay) } {
+            let _ = srv.hot_plugins.load_plugin("cv_primary", "cv_primary.so", 1u64, 0u64)
+            let _ = srv.hot_plugins.load_plugin("cv_mode", "cv_mode.so", 1u64, 0u64)
+            assert !srv.hot_command_registry.initialized
+
+            let (host_c, host_u) = cv_test_attach_player(mut srv, hub, "127.0.0.1:44001", "HostViewer", 31, 0u8)
+            let (op_c, _op_u) = cv_test_attach_player(mut srv, hub, "127.0.0.1:44002", "OpDenied", 32, 4u8)
+            let host_uuid = host_u.to_dashed_str()
+
+            // First packet compiles and caches `srv.hot_command_registry`.
+            send_commands_packet(mut srv, host_c, 0u8)
+            assert srv.hot_command_registry.initialized
+            let fp_before = srv.hot_command_registry.fingerprint
+            let .Some(t0) = cv_test_last_commands(test_drain_packets(hub, host_c).view_of()) else {
+                assert false
+                return
+            }
+            assert cv_test_count_root(t0, "team") == 1u64
+            assert cv_test_count_root(t0, "join") == 1u64
+            assert cv_test_child_idx(t0, t0.root_index, "help", xb_proto.CmdNodeKind.Literal).is_some()
+            let .Some(list_i) = cv_test_child_idx(t0, t0.root_index, "list", xb_proto.CmdNodeKind.Literal) else {
+                assert false
+                return
+            }
+            assert t0.entries[list_i.to_u64()].executable && !t0.entries[list_i.to_u64()].restricted
+            let .Some(list_uuids_i) = cv_test_child_idx(t0, list_i, "uuids", xb_proto.CmdNodeKind.Literal) else {
+                assert false
+                return
+            }
+            assert t0.entries[list_uuids_i.to_u64()].executable && !t0.entries[list_uuids_i.to_u64()].restricted
+            assert cv_test_child_idx(t0, t0.root_index, "queue", xb_proto.CmdNodeKind.Literal).is_some()
+            assert cv_test_child_idx(t0, t0.root_index, "announce", xb_proto.CmdNodeKind.Literal).is_none()
+            assert cv_test_child_idx(t0, t0.root_index, "respond", xb_proto.CmdNodeKind.Literal).is_none()
+            let .Some(team_i) = cv_test_child_idx(t0, t0.root_index, "team", xb_proto.CmdNodeKind.Literal) else {
+                assert false
+                return
+            }
+            assert t0.entries[team_i.to_u64()].restricted
+            let .Some(leave_i) = cv_test_child_idx(t0, team_i, "leave", xb_proto.CmdNodeKind.Literal) else {
+                assert false
+                return
+            }
+            assert !t0.entries[leave_i.to_u64()].restricted
+            assert cv_test_child_idx(t0, team_i, "create", xb_proto.CmdNodeKind.Literal).is_some()
+
+            // Explicit UUID grant unlocks `app.host` nodes without granting `app.staff`.
+            srv.plugin_perm_nodes.insert(hot_perm_node_key(host_uuid, "app.host"), true)
+            srv.plugin_perm_nodes.insert(hot_perm_node_key(host_uuid, "mode.host"), true)
+            send_commands_packet(mut srv, host_c, 0u8)
+            assert srv.hot_command_registry.fingerprint == fp_before
+            let .Some(t1) = cv_test_last_commands(test_drain_packets(hub, host_c).view_of()) else {
+                assert false
+                return
+            }
+            assert cv_test_child_idx(t1, t1.root_index, "announce", xb_proto.CmdNodeKind.Literal).is_some()
+            assert cv_test_child_idx(t1, t1.root_index, "respond", xb_proto.CmdNodeKind.Literal).is_some()
+            assert cv_test_child_idx(t1, t1.root_index, "modnote", xb_proto.CmdNodeKind.Literal).is_none()
+            let .Some(game_i) = cv_test_child_idx(t1, t1.root_index, "game", xb_proto.CmdNodeKind.Literal) else {
+                assert false
+                return
+            }
+            assert cv_test_child_idx(t1, game_i, "host", xb_proto.CmdNodeKind.Literal).is_some()
+            assert cv_test_child_idx(t1, game_i, "staff", xb_proto.CmdNodeKind.Literal).is_none()
+            assert cv_test_child_idx(t1, game_i, "spec", xb_proto.CmdNodeKind.Literal).is_some()
+
+            // /op gives op-only roots; /deop drops op-only roots while preserving explicit UUID grants.
+            let _ = op_handle_targets(mut srv, true, [host_c.raw])
+            let .Some(t_op) = cv_test_last_commands(test_drain_packets(hub, host_c).view_of()) else {
+                assert false
+                return
+            }
+            assert cv_test_child_idx(t_op, t_op.root_index, "gamemode", xb_proto.CmdNodeKind.Literal).is_some()
+            assert cv_test_child_idx(t_op, t_op.root_index, "modnote", xb_proto.CmdNodeKind.Literal).is_some()
+
+            let _ = op_handle_targets(mut srv, false, [host_c.raw])
+            let .Some(t_deop) = cv_test_last_commands(test_drain_packets(hub, host_c).view_of()) else {
+                assert false
+                return
+            }
+            assert cv_test_child_idx(t_deop, t_deop.root_index, "gamemode", xb_proto.CmdNodeKind.Literal).is_none()
+            assert cv_test_child_idx(t_deop, t_deop.root_index, "modnote", xb_proto.CmdNodeKind.Literal).is_none()
+            assert cv_test_child_idx(t_deop, t_deop.root_index, "announce", xb_proto.CmdNodeKind.Literal).is_some()
+            assert cv_test_child_idx(t_deop, t_deop.root_index, "respond", xb_proto.CmdNodeKind.Literal).is_some()
+            let .Some(team_deop_i) = cv_test_child_idx(t_deop, t_deop.root_index, "team", xb_proto.CmdNodeKind.Literal) else {
+                assert false
+                return
+            }
+            assert t_deop.entries[team_deop_i.to_u64()].restricted
+
+            // Explicit viewer-name negation overrides op=4.
+            srv.plugin_perm_nodes.insert(hot_perm_node_key("OpDenied", "app.host"), false)
+            send_commands_packet(mut srv, op_c, 4u8)
+            assert srv.hot_command_registry.fingerprint == fp_before
+            let .Some(t_deny) = cv_test_last_commands(test_drain_packets(hub, op_c).view_of()) else {
+                assert false
+                return
+            }
+            assert cv_test_child_idx(t_deny, t_deny.root_index, "announce", xb_proto.CmdNodeKind.Literal).is_none()
+        }
+        std.sync.Shared.release_mutex(move mock_lay)
+        std.sync.Shared.release_mutex(move mock_st)
+        std.sync.Shared.release_mutex(move hub_lay)
+        std.sync.Shared.release_mutex(move hub)
+    }
+}
+
+test "command_viewer tab reply checks UTF-16 span, blocks unauthorized unicode, hides paths, preserves builtins, and dedups roots" {
+    provide { std.sys.MemFs } {
+        let dir = "/cv_tab_hidden"
+        let srv = ac_test_server(dir, 1766620800i64, .None)
+        let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+        let hub_lay = hub.share()
+        let mock_st = std.sync.Shared.new_mutex(cv_test_make_mock_state())
+        let mock_lay = mock_st.share()
+        provide { xb_net.NetTransport.Loopback(hub_lay), CvSchemaLoader(mock_lay) } {
+            let _ = srv.hot_plugins.load_plugin("cv_primary", "cv_primary.so", 1u64, 0u64)
+            let _ = srv.hot_plugins.load_plugin("cv_mode", "cv_mode.so", 1u64, 0u64)
+            let (c, c_u) = cv_test_attach_player(mut srv, hub, "127.0.0.1:44101", "TabViewer", 41, 0u8)
+
+            // Non-ASCII leading whitespace returns empty reply without reaching plugin tab-complete.
+            play_handle_command_suggestion(mut srv, c, 10i32, "/\u{00a0}a")
+            let .Some(r_nbsp) = cv_test_last_suggestions(test_drain_packets(hub, c).view_of()) else {
+                assert false
+                return
+            }
+            assert r_nbsp.tid == 10i32 && r_nbsp.start == 0i32 && r_nbsp.length == 0i32 && r_nbsp.suggestions.is_empty()
+
+            // Unauthorized uppercase accented command blocks plugin tab-complete.
+            play_handle_command_suggestion(mut srv, c, 11i32, "/MECÁNICAS ")
+            let .Some(r_deny) = cv_test_last_suggestions(test_drain_packets(hub, c).view_of()) else {
+                assert false
+                return
+            }
+            assert r_deny.tid == 11i32 && r_deny.start == 0i32 && r_deny.length == 0i32 && r_deny.suggestions.is_empty()
+
+            // Bare command name never invokes plugin tab-complete or leaks plugin arguments;
+            // matching builtin roots stay visible as in Vanilla `getCompletionSuggestions`.
+            play_handle_command_suggestion(mut srv, c, 12i32, "/game")
+            let .Some(r_bare) = cv_test_last_suggestions(test_drain_packets(hub, c).view_of()) else {
+                assert false
+                return
+            }
+            assert r_bare.tid == 12i32 && r_bare.start == 1i32 && r_bare.length == 4i32
+            assert !r_bare.suggestions.contains("secret-sub")
+            assert !r_bare.suggestions.contains("game")
+            assert !r_bare.suggestions.contains("host") && !r_bare.suggestions.contains("status")
+            assert r_bare.suggestions.contains("gamemode") && r_bare.suggestions.contains("gamerule")
+            let calls_so_far = std.sync.Shared.with_mutex(mock_st) { s => s.tab_calls.len() }
+            assert calls_so_far == 0u64
+
+            // Authorized Unicode root prefix uses exact UTF-16 span.
+            srv.plugin_perm_nodes.insert(hot_perm_node_key(c_u.to_dashed_str(), "app.staff"), true)
+            play_handle_command_suggestion(mut srv, c, 13i32, "/MECÁ")
+            let .Some(r_uni) = cv_test_last_suggestions(test_drain_packets(hub, c).view_of()) else {
+                assert false
+                return
+            }
+            assert r_uni.tid == 13i32 && r_uni.start == 1i32 && r_uni.length == 4i32
+            assert r_uni.suggestions.len() == 1u64 && r_uni.suggestions[0] == "mecánicas"
+
+            // Emoji surrogate pair replacement range counts UTF-16 code units.
+            play_handle_command_suggestion(mut srv, c, 14i32, "/game 😀x")
+            let .Some(r_emoji) = cv_test_last_suggestions(test_drain_packets(hub, c).view_of()) else {
+                assert false
+                return
+            }
+            assert r_emoji.tid == 14i32 && r_emoji.start == 6i32 && r_emoji.length == 3i32
+            assert r_emoji.suggestions.len() == 1u64 && r_emoji.suggestions[0] == "😀xy"
+
+            // Root completion at op 0 matches Vanilla `getCompletionSuggestions` (lists builtin roots),
+            // while `/msg ` omits selectors without selector permission.
+            play_handle_command_suggestion(mut srv, c, 18i32, "/l")
+            let .Some(r_l0) = cv_test_last_suggestions(test_drain_packets(hub, c).view_of()) else {
+                assert false
+                return
+            }
+            assert r_l0.start == 1i32 && r_l0.length == 1i32
+            assert r_l0.suggestions.contains("list")
+            assert r_l0.suggestions.contains("locate")
+            assert r_l0.suggestions.contains("loot")
+            play_handle_command_suggestion(mut srv, c, 24i32, "/list ")
+            let .Some(r_list_u) = cv_test_last_suggestions(test_drain_packets(hub, c).view_of()) else {
+                assert false
+                return
+            }
+            assert r_list_u.start == 6i32 && r_list_u.length == 0i32
+            assert r_list_u.suggestions.contains("uuids")
+            play_handle_command_suggestion(mut srv, c, 19i32, "/msg ")
+            let .Some(r_msg0) = cv_test_last_suggestions(test_drain_packets(hub, c).view_of()) else {
+                assert false
+                return
+            }
+            assert !r_msg0.suggestions.contains("@a") && !r_msg0.suggestions.contains("@n")
+
+            // Promote to op 4 so builtin `/team` and `/worldborder` subcommands are visible.
+            let _ = op_handle_targets(mut srv, true, [c.raw])
+            let _ = test_drain_packets(hub, c)
+
+            // Op `/msg ` offers all 6 selectors with translatable tooltips, `/summon ` omits
+            // unsummonable types, and `/time set` offers clock markers.
+            play_handle_command_suggestion(mut srv, c, 20i32, "/msg ")
+            let .Some(r_msg4) = cv_test_last_suggestions(test_drain_packets(hub, c).view_of()) else {
+                assert false
+                return
+            }
+            assert r_msg4.start == 5i32 && r_msg4.length == 0i32
+            assert r_msg4.suggestions.contains("@a")
+            assert r_msg4.suggestions.contains("@e")
+            assert r_msg4.suggestions.contains("@n")
+            assert r_msg4.suggestions.contains("@p")
+            assert r_msg4.suggestions.contains("@r")
+            assert r_msg4.suggestions.contains("@s")
+            assert r_msg4.tooltips.contains("argument.entity.selector.allPlayers")
+            assert r_msg4.tooltips.contains("argument.entity.selector.nearestEntity")
+            play_handle_command_suggestion(mut srv, c, 21i32, "/summon ")
+            let .Some(r_sum) = cv_test_last_suggestions(test_drain_packets(hub, c).view_of()) else {
+                assert false
+                return
+            }
+            assert !r_sum.suggestions.contains("minecraft:player")
+            assert !r_sum.suggestions.contains("minecraft:fishing_bobber")
+            assert r_sum.suggestions.contains("minecraft:allay")
+            assert r_sum.tooltips.contains("entity.minecraft.allay")
+            assert !r_sum.tooltips.contains("entity.minecraft.player")
+            play_handle_command_suggestion(mut srv, c, 22i32, "/time set ")
+            let .Some(r_ts) = cv_test_last_suggestions(test_drain_packets(hub, c).view_of()) else {
+                assert false
+                return
+            }
+            assert r_ts.start == 10i32 && r_ts.length == 0i32
+            assert r_ts.suggestions.contains("minecraft:day")
+            assert r_ts.suggestions.contains("minecraft:midnight")
+            assert r_ts.suggestions.contains("minecraft:night")
+            assert r_ts.suggestions.contains("minecraft:noon")
+            play_handle_command_suggestion(mut srv, c, 23i32, "/time set d")
+            let .Some(r_tsd) = cv_test_last_suggestions(test_drain_packets(hub, c).view_of()) else {
+                assert false
+                return
+            }
+            assert r_tsd.start == 10i32 && r_tsd.length == 1i32
+            assert r_tsd.suggestions.len() == 1u64 && r_tsd.suggestions[0] == "minecraft:day"
+
+            // Merged builtin root `/team` preserves builtin subcommands and dedups `leave`.
+            play_handle_command_suggestion(mut srv, c, 15i32, "/team ")
+            let .Some(r_team) = cv_test_last_suggestions(test_drain_packets(hub, c).view_of()) else {
+                assert false
+                return
+            }
+            let leave_cnt: u64 = 0u64
+            for i in 0..r_team.suggestions.len() {
+                if r_team.suggestions[i] == "leave" {
+                    leave_cnt += 1u64
+                }
+            }
+            assert leave_cnt == 1u64
+            assert r_team.suggestions.contains("add")
+            assert r_team.suggestions.contains("create")
+
+            // Builtin suggestions stay visible until explicitly hidden.
+            play_handle_command_suggestion(mut srv, c, 16i32, "/worldborder warning ")
+            let .Some(r_wb_vis) = cv_test_last_suggestions(test_drain_packets(hub, c).view_of()) else {
+                assert false
+                return
+            }
+            assert r_wb_vis.suggestions.contains("distance")
+            assert r_wb_vis.suggestions.contains("time")
+
+            assert command_viewer_set_hidden(mut srv, c.raw, ["worldborder warning time", "gamemode"], true)
+            play_handle_command_suggestion(mut srv, c, 17i32, "/worldborder warning ")
+            let .Some(r_wb_hid) = cv_test_last_suggestions(test_drain_packets(hub, c).view_of()) else {
+                assert false
+                return
+            }
+            assert r_wb_hid.suggestions.contains("distance")
+            assert !r_wb_hid.suggestions.contains("time")
+
+            send_commands_packet(mut srv, c, 4u8)
+            let .Some(t_hid) = cv_test_last_commands(test_drain_packets(hub, c).view_of()) else {
+                assert false
+                return
+            }
+            assert !cv_test_tree_has_literal(t_hid, "gamemode")
+            assert cv_test_count_root(t_hid, "team") == 1u64
+            let .Some(wb_i) = cv_test_child_idx(t_hid, t_hid.root_index, "worldborder", xb_proto.CmdNodeKind.Literal) else {
+                assert false
+                return
+            }
+            let .Some(warn_i) = cv_test_child_idx(t_hid, wb_i, "warning", xb_proto.CmdNodeKind.Literal) else {
+                assert false
+                return
+            }
+            assert cv_test_child_idx(t_hid, warn_i, "distance", xb_proto.CmdNodeKind.Literal).is_some()
+            assert cv_test_child_idx(t_hid, warn_i, "time", xb_proto.CmdNodeKind.Literal).is_none()
+        }
+        std.sync.Shared.release_mutex(move mock_lay)
+        std.sync.Shared.release_mutex(move mock_st)
+        std.sync.Shared.release_mutex(move hub_lay)
+        std.sync.Shared.release_mutex(move hub)
+    }
+}
+
+test "command_viewer worldborder warning time defaults to 300 ticks and broadcasts raw ticks" {
+    provide { std.sys.MemFs, xb_plugins.HotLoader.Noop } {
+        let dir = "/cv_wb_ticks"
+        let srv = ac_test_server(dir, 1766620800i64, .None)
+        let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+        let hub_lay = hub.share()
+        provide { xb_net.NetTransport.Loopback(hub_lay) } {
+            let (c, _) = cv_test_attach_player(mut srv, hub, "127.0.0.1:44201", "WbViewer", 51, 4u8)
+            assert srv.stage7.world_border.warning_time == 300i32
+
+            wb_send_initialize(mut srv, c)
+            let .Some(init0) = cv_test_decode_init_border(test_drain_packets(hub, c).view_of()) else {
+                assert false
+                return
+            }
+            assert init0.warning_time == 300i32
+
+            let (reply, _ok) = execute_command_line(
+                mut srv,
+                xb_net.ConnId { raw: 0u64 },
+                "Server",
+                0.0, 64.0, 0.0, 0.0f32, 0.0f32,
+                "/worldborder warning time 100",
+                true,
+                true,
+            )
+            assert reply.contains("5.00 second(s)")
+            assert srv.stage7.world_border.warning_time == 100i32
+            let .Some(delay_pkt) = cv_test_decode_warn_delay(test_drain_packets(hub, c).view_of()) else {
+                assert false
+                return
+            }
+            assert delay_pkt.warning_delay == 100i32
+
+            wb_send_initialize(mut srv, c)
+            let .Some(init1) = cv_test_decode_init_border(test_drain_packets(hub, c).view_of()) else {
+                assert false
+                return
+            }
+            assert init1.warning_time == 100i32
+        }
+        std.sync.Shared.release_mutex(move hub_lay)
+        std.sync.Shared.release_mutex(move hub)
+    }
+}
+
+test "command_viewer prunes multi-hop redirect aliases, handles cycles, and toggles hidden paths case-insensitively" {
+    let root = xb_proto.CmdWireNode.new_root()
+    root.children = [1i32, 2i32, 3i32, 4i32]
+    let teleport = xb_proto.CmdWireNode {
+        kind: xb_proto.CmdNodeKind.Literal,
+        name: "teleport",
+        executable: true,
+        restricted: false,
+        redirect: -1,
+        parser_id: 0,
+        props: [],
+        suggestion: -1,
+        suggestion_literals: [],
+        children: [],
+    }
+    let tp = xb_proto.CmdWireNode {
+        kind: xb_proto.CmdNodeKind.Literal,
+        name: "tp",
+        executable: true,
+        restricted: false,
+        redirect: 1i32,
+        parser_id: 0,
+        props: [],
+        suggestion: -1,
+        suggestion_literals: [],
+        children: [],
+    }
+    let tp2 = xb_proto.CmdWireNode {
+        kind: xb_proto.CmdNodeKind.Literal,
+        name: "tp2",
+        executable: true,
+        restricted: false,
+        redirect: 2i32,
+        parser_id: 0,
+        props: [],
+        suggestion: -1,
+        suggestion_literals: [],
+        children: [],
+    }
+    let exec_root = xb_proto.CmdWireNode {
+        kind: xb_proto.CmdNodeKind.Literal,
+        name: "execute",
+        executable: false,
+        restricted: false,
+        redirect: -1,
+        parser_id: 0,
+        props: [],
+        suggestion: -1,
+        suggestion_literals: [],
+        children: [5i32],
+    }
+    let exec_as = xb_proto.CmdWireNode {
+        kind: xb_proto.CmdNodeKind.Literal,
+        name: "as",
+        executable: false,
+        restricted: false,
+        redirect: 4i32,
+        parser_id: 0,
+        props: [],
+        suggestion: -1,
+        suggestion_literals: [],
+        children: [],
+    }
+    let tree = xb_proto.CommandsCb {
+        entries: [move root, move teleport, move tp, move tp2, move exec_root, move exec_as],
+        root_index: 0i32,
+    }
+    prune_hidden_wire_nodes(mut tree, ["teleport"])
+    assert cv_test_child_idx(tree, tree.root_index, "teleport", xb_proto.CmdNodeKind.Literal).is_none()
+    assert cv_test_child_idx(tree, tree.root_index, "tp", xb_proto.CmdNodeKind.Literal).is_none()
+    assert cv_test_child_idx(tree, tree.root_index, "tp2", xb_proto.CmdNodeKind.Literal).is_none()
+    let .Some(exec_i) = cv_test_child_idx(tree, tree.root_index, "execute", xb_proto.CmdNodeKind.Literal) else {
+        assert false
+        return
+    }
+    let .Some(as_i) = cv_test_child_idx(tree, exec_i, "as", xb_proto.CmdNodeKind.Literal) else {
+        assert false
+        return
+    }
+    assert tree.entries[as_i.to_u64()].redirect == exec_i
+
+    provide { std.sys.MemFs, xb_plugins.HotLoader.Noop } {
+        let srv = ac_test_server("/cv_redirect_block", 1766620800i64, .None)
+        let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+        let hub_lay = hub.share()
+        provide { xb_net.NetTransport.Loopback(hub_lay) } {
+            let (c, _) = cv_test_attach_player(mut srv, hub, "127.0.0.1:44301", "AliasViewer", 61, 4u8)
+            assert command_viewer_set_hidden(mut srv, c.raw, ["Experience"], true)
+            let viewer = command_viewer_for(srv, c, 4u8)
+            let empty_perms: Map<str, bool> = Map.new()
+            assert command_viewer_input_blocked(srv.hot_command_registry, "/xp ", viewer, empty_perms)
+            assert command_viewer_input_blocked(srv.hot_command_registry, "/experience ", viewer, empty_perms)
+            assert command_viewer_set_hidden(mut srv, c.raw, ["experience"], false)
+            let viewer2 = command_viewer_for(srv, c, 4u8)
+            assert !command_viewer_input_blocked(srv.hot_command_registry, "/xp ", viewer2, empty_perms)
+        }
+        std.sync.Shared.release_mutex(move hub_lay)
+        std.sync.Shared.release_mutex(move hub)
+    }
+}
+
+test "command_viewer locate structure loads dynamic vanilla-data ids and tags with exact span, matching, and permission gates" {
+    provide { std.sys.MemFs, xb_plugins.HotLoader.Noop } {
+        let vd = "/vd_locate"
+        std.sys.Fs.make_dir_all("$vd/worldgen/worldgen/structure/custom")?
+        std.sys.Fs.make_dir_all("$vd/worldgen/tags/worldgen/structure/nested")?
+        std.sys.write_text("$vd/worldgen/worldgen/structure/village_plains.json", "{}")?
+        std.sys.write_text("$vd/worldgen/worldgen/structure/village_desert.json", "{}")?
+        std.sys.write_text("$vd/worldgen/worldgen/structure/mineshaft.json", "{}")?
+        std.sys.write_text("$vd/worldgen/worldgen/structure/mineshaft_mesa.json", "{}")?
+        std.sys.write_text("$vd/worldgen/worldgen/structure/custom/nested_camp.json", "{}")?
+        std.sys.write_text("$vd/worldgen/worldgen/structure/ignored.txt", "x")?
+        std.sys.write_text("$vd/worldgen/worldgen/structure/.json", "{}")?
+        std.sys.write_text("$vd/worldgen/tags/worldgen/structure/village.json", "{}")?
+        std.sys.write_text("$vd/worldgen/tags/worldgen/structure/on_treasure_maps.json", "{}")?
+        std.sys.write_text("$vd/worldgen/tags/worldgen/structure/nested/sub_tag.json", "{}")?
+
+        let srv = ac_test_server("/cv_locate_srv", 1766620800i64, .None)
+        srv.config.vanilla_data_dir = .Some(vd)
+        load_static_data(mut srv)
+        assert srv.locate_structures.ids.len() == 5u64
+        assert srv.locate_structures.tags.len() == 3u64
+
+        let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+        let hub_lay = hub.share()
+        provide { xb_net.NetTransport.Loopback(hub_lay) } {
+            let (c, _) = cv_test_attach_player(mut srv, hub, "127.0.0.1:44401", "LocViewer", 71, 0u8)
+
+            // op 0 cannot see /locate structure suggestions.
+            play_handle_command_suggestion(mut srv, c, 100i32, "locate structure ")
+            let .Some(r_op0) = cv_test_last_suggestions(test_drain_packets(hub, c).view_of()) else {
+                assert false
+                return
+            }
+            assert r_op0.start == 0i32 && r_op0.length == 0i32 && r_op0.suggestions.is_empty()
+
+            let _ = op_handle_targets(mut srv, true, [c.raw])
+            let _ = test_drain_packets(hub, c)
+
+            // Empty arg lists sorted tags then ids at span start 17 (or 18 with leading '/').
+            play_handle_command_suggestion(mut srv, c, 101i32, "locate structure ")
+            let .Some(r_all) = cv_test_last_suggestions(test_drain_packets(hub, c).view_of()) else {
+                assert false
+                return
+            }
+            assert r_all.start == 17i32 && r_all.length == 0i32
+            assert r_all.suggestions.len() == 8u64
+            assert r_all.suggestions[0] == "#minecraft:nested/sub_tag"
+            assert r_all.suggestions[1] == "#minecraft:on_treasure_maps"
+            assert r_all.suggestions[2] == "#minecraft:village"
+            assert r_all.suggestions[3] == "minecraft:custom/nested_camp"
+            assert r_all.suggestions[4] == "minecraft:mineshaft"
+            assert r_all.suggestions[5] == "minecraft:mineshaft_mesa"
+            assert r_all.suggestions[6] == "minecraft:village_desert"
+            assert r_all.suggestions[7] == "minecraft:village_plains"
+            for i in 0..r_all.tooltips.len() {
+                assert r_all.tooltips[i].is_empty()
+            }
+
+            play_handle_command_suggestion(mut srv, c, 102i32, "/locate structure ")
+            let .Some(r_slash) = cv_test_last_suggestions(test_drain_packets(hub, c).view_of()) else {
+                assert false
+                return
+            }
+            assert r_slash.start == 18i32 && r_slash.length == 0i32 && r_slash.suggestions.len() == 8u64
+
+            // Case-insensitive root works; wrong-case subcommand literal stays empty.
+            play_handle_command_suggestion(mut srv, c, 103i32, "LOCATE structure ")
+            let .Some(r_root_ic) = cv_test_last_suggestions(test_drain_packets(hub, c).view_of()) else {
+                assert false
+                return
+            }
+            assert r_root_ic.start == 17i32 && r_root_ic.length == 0i32 && r_root_ic.suggestions.len() == 8u64
+
+            play_handle_command_suggestion(mut srv, c, 104i32, "locate STRUCTURE ")
+            let .Some(r_sub_ic) = cv_test_last_suggestions(test_drain_packets(hub, c).view_of()) else {
+                assert false
+                return
+            }
+            assert r_sub_ic.start == 0i32 && r_sub_ic.length == 0i32 && r_sub_ic.suggestions.is_empty()
+
+            // Tag prefix filters tags only; bare prefix filters elements only (no #tags).
+            play_handle_command_suggestion(mut srv, c, 105i32, "locate structure #")
+            let .Some(r_hash) = cv_test_last_suggestions(test_drain_packets(hub, c).view_of()) else {
+                assert false
+                return
+            }
+            assert r_hash.start == 17i32 && r_hash.length == 1i32 && r_hash.suggestions.len() == 3u64
+
+            play_handle_command_suggestion(mut srv, c, 106i32, "locate structure #MINECRAFT:VIL")
+            let .Some(r_tag_ns) = cv_test_last_suggestions(test_drain_packets(hub, c).view_of()) else {
+                assert false
+                return
+            }
+            assert r_tag_ns.start == 17i32 && r_tag_ns.length == 14i32
+            assert r_tag_ns.suggestions.len() == 1u64 && r_tag_ns.suggestions[0] == "#minecraft:village"
+
+            play_handle_command_suggestion(mut srv, c, 107i32, "locate structure #vil")
+            let .Some(r_tag_bare) = cv_test_last_suggestions(test_drain_packets(hub, c).view_of()) else {
+                assert false
+                return
+            }
+            assert r_tag_bare.suggestions.is_empty()
+
+            play_handle_command_suggestion(mut srv, c, 108i32, "locate structure village")
+            let .Some(r_bare) = cv_test_last_suggestions(test_drain_packets(hub, c).view_of()) else {
+                assert false
+                return
+            }
+            assert r_bare.start == 17i32 && r_bare.length == 7i32 && r_bare.suggestions.len() == 2u64
+            assert r_bare.suggestions[0] == "minecraft:village_desert"
+            assert r_bare.suggestions[1] == "minecraft:village_plains"
+
+            play_handle_command_suggestion(mut srv, c, 109i32, "locate structure PLAINS")
+            let .Some(r_suf) = cv_test_last_suggestions(test_drain_packets(hub, c).view_of()) else {
+                assert false
+                return
+            }
+            assert r_suf.start == 17i32 && r_suf.length == 6i32
+            assert r_suf.suggestions.len() == 1u64 && r_suf.suggestions[0] == "minecraft:village_plains"
+
+            // Exact match is suppressed while longer siblings remain; trailing space stops completion.
+            play_handle_command_suggestion(mut srv, c, 110i32, "locate structure minecraft:mineshaft")
+            let .Some(r_exact_sib) = cv_test_last_suggestions(test_drain_packets(hub, c).view_of()) else {
+                assert false
+                return
+            }
+            assert r_exact_sib.start == 17i32 && r_exact_sib.length == 19i32
+            assert r_exact_sib.suggestions.len() == 1u64 && r_exact_sib.suggestions[0] == "minecraft:mineshaft_mesa"
+
+            play_handle_command_suggestion(mut srv, c, 111i32, "locate structure minecraft:village_plains")
+            let .Some(r_exact) = cv_test_last_suggestions(test_drain_packets(hub, c).view_of()) else {
+                assert false
+                return
+            }
+            assert r_exact.suggestions.is_empty()
+
+            play_handle_command_suggestion(mut srv, c, 112i32, "locate structure minecraft:village_plains ")
+            let .Some(r_after) = cv_test_last_suggestions(test_drain_packets(hub, c).view_of()) else {
+                assert false
+                return
+            }
+            assert r_after.suggestions.is_empty()
+
+            // /summon, /locate biome, and /locate poi are unaffected.
+            play_handle_command_suggestion(mut srv, c, 113i32, "locate biome ")
+            let .Some(r_bio) = cv_test_last_suggestions(test_drain_packets(hub, c).view_of()) else {
+                assert false
+                return
+            }
+            assert !r_bio.suggestions.contains("minecraft:village_plains")
+            assert !r_bio.suggestions.contains("#minecraft:village")
+
+            play_handle_command_suggestion(mut srv, c, 114i32, "locate poi ")
+            let .Some(r_poi) = cv_test_last_suggestions(test_drain_packets(hub, c).view_of()) else {
+                assert false
+                return
+            }
+            assert !r_poi.suggestions.contains("minecraft:village_plains")
+            assert !r_poi.suggestions.contains("#minecraft:village")
+
+            play_handle_command_suggestion(mut srv, c, 115i32, "/summon ")
+            let .Some(r_sum) = cv_test_last_suggestions(test_drain_packets(hub, c).view_of()) else {
+                assert false
+                return
+            }
+            assert r_sum.suggestions.contains("minecraft:allay")
+            assert !r_sum.suggestions.contains("minecraft:village_plains")
+            assert !r_sum.suggestions.contains("#minecraft:village")
+
+            // Hidden path gate removes suggestions.
+            assert command_viewer_set_hidden(mut srv, c.raw, ["locate structure"], true)
+            play_handle_command_suggestion(mut srv, c, 116i32, "locate structure ")
+            let .Some(r_hid) = cv_test_last_suggestions(test_drain_packets(hub, c).view_of()) else {
+                assert false
+                return
+            }
+            assert r_hid.start == 0i32 && r_hid.length == 0i32 && r_hid.suggestions.is_empty()
+        }
+        std.sync.Shared.release_mutex(move hub_lay)
+        std.sync.Shared.release_mutex(move hub)
+
+        // Missing directories yield empty lists without error.
+        locate_structures_load_server(mut srv, "/vd_missing")
+        assert srv.locate_structures.ids.is_empty() && srv.locate_structures.tags.is_empty()
+    }
+}
+
+test "command_viewer wire tree exposes optional list uuids without duplicating loaded nodes" {
+    let no_uuids = xb_commands.ocm_load_tree_from_json(r#"{"type":"root","children":{"list":{"type":"literal","executable":true}}}"#)
+    assert no_uuids.ok
+    let w0 = cwt_wire_tree_for_ocm(no_uuids, 0u8)
+    let .Some(l0) = cv_test_child_idx(w0, w0.root_index, "list", xb_proto.CmdNodeKind.Literal) else {
+        assert false
+        return
+    }
+    assert w0.entries[l0.to_u64()].executable && !w0.entries[l0.to_u64()].restricted
+    let .Some(u0) = cv_test_child_idx(w0, l0, "uuids", xb_proto.CmdNodeKind.Literal) else {
+        assert false
+        return
+    }
+    assert w0.entries[u0.to_u64()].executable && !w0.entries[u0.to_u64()].restricted
+
+    let with_uuids = xb_commands.ocm_load_tree_from_json(r#"{"type":"root","children":{"list":{"type":"literal","executable":true,"children":{"uuids":{"type":"literal","executable":true}}}}}"#)
+    assert with_uuids.ok
+    let w1 = cwt_wire_tree_for_ocm(with_uuids, 0u8)
+    let .Some(l1) = cv_test_child_idx(w1, w1.root_index, "list", xb_proto.CmdNodeKind.Literal) else {
+        assert false
+        return
+    }
+    let uuids_cnt: u64 = 0u64
+    let kids = w1.entries[l1.to_u64()].children.view_of()
+    for i in 0..kids.len() {
+        let n = w1.entries[kids[i].to_u64()]
+        if n.kind == xb_proto.CmdNodeKind.Literal && n.name == "uuids" {
+            uuids_cnt += 1u64
+        }
+    }
+    assert uuids_cnt == 1u64
+
+    let missing_list = xb_commands.ocm_load_tree_from_json(r#"{"type":"root","children":{"help":{"type":"literal","executable":true}}}"#)
+    assert missing_list.ok
+    let w2 = cwt_wire_tree_for_ocm(missing_list, 0u8)
+    let .Some(l2) = cv_test_child_idx(w2, w2.root_index, "list", xb_proto.CmdNodeKind.Literal) else {
+        assert false
+        return
+    }
+    assert w2.entries[l2.to_u64()].executable && !w2.entries[l2.to_u64()].restricted
+    let .Some(u2) = cv_test_child_idx(w2, l2, "uuids", xb_proto.CmdNodeKind.Literal) else {
+        assert false
+        return
+    }
+    assert w2.entries[u2.to_u64()].executable && !w2.entries[u2.to_u64()].restricted
+}
+
+priv layer CvAliasLeakLoader(st: std.sync.Shared<std.sync.Mutex<CvMockSchemaState>>): xb_plugins.HotLoader {
+    fn open(path: str) -> u64 {
+        if path == "cv_primary.so" {
+            301u64
+        } else if path == "cv_fallthrough.so" {
+            302u64
+        } else {
+            0u64
+        }
+    }
+    fn abi_version(_lib: u64) -> u32 { xb_api.HOT_ABI_VERSION }
+    fn resolve_on_event(lib: u64) -> u64 { lib }
+    fn invoke_on_event(fn_ptr: u64, ctx_handle: u64) -> i32 {
+        std.hot.with_box_mut<xb_api.HotPluginContext, ()>(ctx_handle) { mut ctx =>
+            if ctx.event_kind == xb_api.HOT_EVENT_LOAD || ctx.event_kind == xb_api.HOT_EVENT_RELOAD {
+                if fn_ptr == 301u64 {
+                    let schema_opt = std.sync.Shared.with_mutex(st) { mut s =>
+                        s.schemas.lookup("cv_primary")
+                    }
+                    if schema_opt is .Some(schema_json) {
+                        ctx.register_command_schema(schema_json)
+                    }
+                }
+            } else if ctx.event_kind == xb_api.HOT_EVENT_TAB_COMPLETE && fn_ptr == 302u64 {
+                std.sync.Shared.with_mutex(st) { mut s =>
+                    s.tab_calls.push(xb_api.own_str(ctx.text_arg))
+                }
+                if ctx.suggestions.is_empty() && command_viewer_has_space(ctx.text_arg) {
+                    ctx.suggestions.push(xb_api.own_str("ObserverAlpha"))
+                    ctx.suggestions.push(xb_api.own_str("ObserverBeta"))
+                }
+            }
+        }
+        xb_api.HOT_RET_ALLOW
+    }
+    fn invoke_unguarded(_fn_ptr: u64, _ctx_handle: u64) -> i32 { xb_api.HOT_RET_ALLOW }
+    fn close(_lib: u64) -> i32 { 0i32 }
+    fn last_error() -> str { "" }
+}
+
+test "command_viewer blocks unregistered and hidden alias tab-complete leaks while allowing authorized roots" {
+    provide { std.sys.MemFs } {
+        let srv = ac_test_server("/cv_alias_leak", 1766620800i64, .None)
+        let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+        let hub_lay = hub.share()
+        let mock_st = std.sync.Shared.new_mutex(cv_test_make_mock_state())
+        let mock_lay = mock_st.share()
+        provide { xb_net.NetTransport.Loopback(hub_lay), CvAliasLeakLoader(mock_lay) } {
+            let _ = srv.hot_plugins.load_plugin("cv_primary", "cv_primary.so", 1u64, 0u64)
+            let _ = srv.hot_plugins.load_plugin("cv_fallthrough", "cv_fallthrough.so", 2u64, 0u64)
+            let (c, c_u) = cv_test_attach_player(mut srv, hub, "127.0.0.1:44201", "ObserverAlpha", 81, 0u8)
+            let (_, _) = cv_test_attach_player(mut srv, hub, "127.0.0.1:44202", "ObserverBeta", 82, 0u8)
+
+            let blocked_inputs = [
+                "/invsee ",
+                "/inv ",
+                "/isee ",
+                "/invsee Obs",
+                "/INVSEE ",
+                "/plugin:invsee ",
+                "/mecánicas ",
+            ]
+            for i in 0..blocked_inputs.len() {
+                let tid = 200i32 + i.to_i32()
+                play_handle_command_suggestion(mut srv, c, tid, blocked_inputs[i])
+                let .Some(reply) = cv_test_last_suggestions(test_drain_packets(hub, c).view_of()) else {
+                    assert false
+                    return
+                }
+                assert reply.tid == tid
+                assert reply.start == 0i32 && reply.length == 0i32 && reply.suggestions.is_empty()
+            }
+            let leaked_calls = std.sync.Shared.with_mutex(mock_st) { s => s.tab_calls.len() }
+            assert leaked_calls == 0u64
+
+            // Authorized registered root still reaches tab-complete.
+            srv.plugin_perm_nodes.insert(hot_perm_node_key(c_u.to_dashed_str(), "app.staff"), true)
+            play_handle_command_suggestion(mut srv, c, 210i32, "/mecánicas ")
+            let .Some(r_auth) = cv_test_last_suggestions(test_drain_packets(hub, c).view_of()) else {
+                assert false
+                return
+            }
+            assert r_auth.tid == 210i32
+            assert r_auth.suggestions.contains("ObserverAlpha")
+            assert r_auth.suggestions.contains("ObserverBeta")
+            let auth_calls = std.sync.Shared.with_mutex(mock_st) { s => s.tab_calls.len() }
+            assert auth_calls == 1u64
+
+            // Visible builtin root still reaches tab-complete so plugins can filter player names.
+            play_handle_command_suggestion(mut srv, c, 211i32, "/msg ")
+            let .Some(r_msg) = cv_test_last_suggestions(test_drain_packets(hub, c).view_of()) else {
+                assert false
+                return
+            }
+            assert r_msg.tid == 211i32
+            assert r_msg.suggestions.contains("ObserverAlpha")
+            let msg_calls = std.sync.Shared.with_mutex(mock_st) { s => s.tab_calls.len() }
+            assert msg_calls == 2u64
+
+            // Hidden builtin root never dispatches tab-complete.
+            assert command_viewer_set_hidden(mut srv, c.raw, ["msg"], true)
+            play_handle_command_suggestion(mut srv, c, 212i32, "/msg ")
+            let .Some(r_hid) = cv_test_last_suggestions(test_drain_packets(hub, c).view_of()) else {
+                assert false
+                return
+            }
+            assert r_hid.tid == 212i32
+            assert r_hid.start == 0i32 && r_hid.length == 0i32 && r_hid.suggestions.is_empty()
+            let hid_calls = std.sync.Shared.with_mutex(mock_st) { s => s.tab_calls.len() }
+            assert hid_calls == 2u64
+        }
+        std.sync.Shared.release_mutex(move mock_lay)
+        std.sync.Shared.release_mutex(move mock_st)
+        std.sync.Shared.release_mutex(move hub_lay)
+        std.sync.Shared.release_mutex(move hub)
+    }
+}
+
+test "plugin_commands hidden-roots hides dynamic decoys from tree and suggestions while allowing dispatch and fixing restricted/greedy parity" {
+    let manifest = """
+    {
+        "hidden-roots": ["decoy", "decoyalias"],
+        "commands": {
+            "decoy": {
+                "op": 0,
+                "aliases": ["decoyalias"]
+            },
+            "admincmd": {
+                "op": 2,
+                "sub": [{ "path": "panel" }]
+            },
+            "msgcmd": {
+                "op": 0,
+                "args": [{ "name": "text", "type": "greedy" }]
+            }
+        }
+    }
+    """
+    let reg = compile_hot_command_registry([xb_plugins.LoadedCommandSchema {
+        plugin_name: "dyn_decoy",
+        revision: 1u64,
+        schema_json: manifest,
+    }])
+    assert hot_is_hidden_root(reg, "decoy")
+    assert hot_is_hidden_root(reg, "DECOYALIAS")
+    assert !hot_is_hidden_root(reg, "admincmd")
+
+    // Child literals and greedy args must not inherit root `restricted` from `op > 0`.
+    let empty_perms: Map<str, bool> = Map.new()
+    let tree_op = test_make_builtin_tree()
+    append_hot_command_nodes_from_registry(mut tree_op, reg, 4u8, "Admin", "", empty_perms, [])
+    assert cv_test_child_idx(tree_op, tree_op.root_index, "decoy", xb_proto.CmdNodeKind.Literal).is_none()
+    assert cv_test_child_idx(tree_op, tree_op.root_index, "decoyalias", xb_proto.CmdNodeKind.Literal).is_none()
+
+    let .Some(adm_i) = cv_test_child_idx(tree_op, tree_op.root_index, "admincmd", xb_proto.CmdNodeKind.Literal) else {
+        assert false
+        return
+    }
+    assert !tree_op.entries[adm_i.to_u64()].restricted
+    let .Some(panel_i) = cv_test_child_idx(tree_op, adm_i, "panel", xb_proto.CmdNodeKind.Literal) else {
+        assert false
+        return
+    }
+    assert !tree_op.entries[panel_i.to_u64()].restricted
+    let .Some(adm_args_i) = cv_test_child_idx(tree_op, adm_i, "args", xb_proto.CmdNodeKind.Argument) else {
+        assert false
+        return
+    }
+    assert !tree_op.entries[adm_args_i.to_u64()].restricted
+
+    // No duplicate greedy branch under `msgcmd`.
+    let .Some(msg_i) = cv_test_child_idx(tree_op, tree_op.root_index, "msgcmd", xb_proto.CmdNodeKind.Literal) else {
+        assert false
+        return
+    }
+    let greedy_count: u64 = 0u64
+    let greedy_id = xb_proto.command_argument_type_id("minecraft:greedy_string")
+    let msg_kids = tree_op.entries[msg_i.to_u64()].children.view_of()
+    for i in 0..msg_kids.len() {
+        let kn = tree_op.entries[msg_kids[i].to_u64()]
+        if kn.kind == xb_proto.CmdNodeKind.Argument && kn.parser_id == greedy_id {
+            greedy_count += 1u64
+        }
+    }
+    assert greedy_count == 1u64
+
+    // Hidden roots stay absent from root and subcommand suggestions.
+    let root_sugg = filter_hot_suggestions_from_registry(
+        reg, "/", ["decoy", "decoyalias", "admincmd"], 4u8, "Admin", "", empty_perms, [],
+    )
+    assert !root_sugg.suggestions.contains("decoy")
+    assert !root_sugg.suggestions.contains("decoyalias")
+    assert root_sugg.suggestions.contains("admincmd")
+    let sub_sugg = suggest_hot_command_literals_from_registry(
+        reg, "/decoy ", 4u8, "Admin", "", empty_perms, [],
+    )
+    assert sub_sugg.suggestions.is_empty()
+    let viewer = CommandViewer { op: 4u8, name: "Admin", uuid: "", hidden_paths: [], alias_targets: Map.new() }
+    assert command_viewer_input_blocked(reg, "/decoy ", viewer, empty_perms)
+    assert !command_viewer_input_blocked(reg, "/admincmd ", viewer, empty_perms)
+}

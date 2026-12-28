@@ -3,11 +3,136 @@
 /// Shulker boxes are refused inside both shulker boxes and bundles.
 namespace xb_server
 
-pub const BUNDLE_IN_BUNDLE_WEIGHT: f64 = 1.0 / 16.0;
+pub const BUNDLE_IN_BUNDLE_WEIGHT: f64 = 1.0 / 16.0
+priv const BUNDLE_MAX_DEPTH: i32 = 16
+/// Bit flag in `PlayerInventory.bundle_selected` bridging a `-1` deselect into
+/// the single extraction click that follows (auto-cleared on menu open/close
+/// since tagged keys exceed `BUNDLE_SELECTED_KEY_LOCAL_BASE`).
+priv const BUNDLE_PENDING_KEY_FLAG: u64 = 1u64 << 63
+
+@derive(Copy, Eq, Show)
+priv struct BundleFraction {
+    num: i64,
+    den: i64,
+}
+
+priv fn bf_gcd(a: u64, b: u64) -> u64 {
+    let x = a
+    let y = b
+    while y != 0u64 {
+        let t = y
+        y = x % y
+        x = t
+    }
+    if x == 0u64 { 1u64 } else { x }
+}
+
+priv fn bf_checked_add(a: i64, b: i64) -> Option<i64> {
+    if b > 0i64 && a > std.i64.MAX - b {
+        return .None
+    }
+    if b < 0i64 && a < std.i64.MIN - b {
+        return .None
+    }
+    .Some(a + b)
+}
+
+priv fn bf_checked_mul(a: i64, b: i64) -> Option<i64> {
+    if a == 0i64 || b == 0i64 {
+        return .Some(0i64)
+    }
+    if a == std.i64.MIN || b == std.i64.MIN {
+        if a == 1i64 { return .Some(b) }
+        if b == 1i64 { return .Some(a) }
+        return .None
+    }
+    let aa = if a < 0i64 { -a } else { a }
+    let bb = if b < 0i64 { -b } else { b }
+    if aa > std.i64.MAX / bb {
+        return .None
+    }
+    .Some(a * b)
+}
+
+priv fn bf_new(num: i64, den: i64) -> Option<BundleFraction> {
+    if den == 0i64 || num == std.i64.MIN || den == std.i64.MIN {
+        return .None
+    }
+    let n = if den < 0i64 { -num } else { num }
+    let d = if den < 0i64 { -den } else { den }
+    let na = if n < 0i64 { -n } else { n }
+    let g = bf_gcd(na.cast_unsigned(), d.cast_unsigned()).cast_signed()
+    .Some(BundleFraction { num: n / g, den: d / g })
+}
+
+priv fn bf_add(a: BundleFraction, b: BundleFraction) -> Option<BundleFraction> {
+    let ad = bf_checked_mul(a.num, b.den)?
+    let bc = bf_checked_mul(b.num, a.den)?
+    let n = bf_checked_add(ad, bc)?
+    let d = bf_checked_mul(a.den, b.den)?
+    bf_new(n, d)
+}
+
+priv fn bf_sub(a: BundleFraction, b: BundleFraction) -> Option<BundleFraction> {
+    if b.num == std.i64.MIN {
+        return .None
+    }
+    bf_add(a, BundleFraction { num: -b.num, den: b.den })
+}
+
+priv fn bf_mul(a: BundleFraction, b: BundleFraction) -> Option<BundleFraction> {
+    let n = bf_checked_mul(a.num, b.num)?
+    let d = bf_checked_mul(a.den, b.den)?
+    bf_new(n, d)
+}
+
+priv fn bf_div(a: BundleFraction, b: BundleFraction) -> Option<BundleFraction> {
+    if b.num == 0i64 {
+        return .None
+    }
+    let n = bf_checked_mul(a.num, b.den)?
+    let d = bf_checked_mul(a.den, b.num)?
+    bf_new(n, d)
+}
+
+priv fn bf_int_value(f: BundleFraction) -> i32 {
+    if f.den == 0i64 {
+        return 0i32
+    }
+    let q = f.num / f.den
+    if q > 2147483647i64 {
+        2147483647i32
+    } else if q < -2147483648i64 {
+        -2147483648i32
+    } else {
+        q.to_i32()
+    }
+}
+
+priv fn bf_zero() -> BundleFraction {
+    BundleFraction { num: 0i64, den: 1i64 }
+}
+
+priv fn bf_one() -> BundleFraction {
+    BundleFraction { num: 1i64, den: 1i64 }
+}
+
+priv fn bf_in_bundle() -> BundleFraction {
+    BundleFraction { num: 1i64, den: 16i64 }
+}
 
 pub fn menu_is_bundle(srv: ServerState, stack: xb_menu.ItemStack) -> bool {
     if xb_menu.is_empty(stack) {
         return false
+    }
+    if stack.components.contains("!minecraft:bundle_contents") {
+        return false
+    }
+    if stack.components.get_view("minecraft:bundle_contents") is .Some(tag) {
+        return match tag {
+            .List(_) => true,
+            _ => false,
+        }
     }
     if menu_item_has_component_default(srv, stack.item_id, "minecraft:bundle_contents") {
         return true
@@ -22,48 +147,9 @@ fn menu_bundle_template_decode(srv: ServerState, comp: xb_nbt.NbtCompound) -> Op
         .Some(inner) => inner,
         .None => comp,
     }
-    let idname = match t.get_str("id") {
-        .Some(v) => v.clone(),
-        .None => return .None
-    }
-    if idname.is_empty() {
+    let st = ip_stack_from_nbt(srv, t, IP_MAX_COMPONENT_COUNT, true)
+    if xb_menu.is_empty(st) {
         return .None
-    }
-    let item_id_opt = resolve_item_id(srv, idname)
-    let .Some(item_id) = item_id_opt else { return .None }
-    let count_i = match t.get_int("count") {
-        .Some(c) => c,
-        .None => 1,
-    }
-    let count: u8 = if count_i <= 0 {
-        1u8
-    } else if count_i > 255 {
-        255u8
-    } else {
-        count_i.to_u8()
-    }
-    let st = menu_make_stack(srv, item_id, count)
-    if t.get_compound("components") is .Some(cs) {
-        st.components = xb_nbt.clone_compound(cs)
-        if st.components.get_int("minecraft:damage") is .Some(dv) {
-            if dv > 0 {
-                if dv > 65535 {
-                    st.damage = 65535u16
-                } else {
-                    st.damage = dv.to_u16()
-                }
-            }
-            let _ = st.components.remove("minecraft:damage")
-        }
-        if st.components.get_compound("minecraft:potion_contents") is .Some(pc) {
-            if pc.get_str("potion") is .Some(pn) {
-                let pid = xb_menu.potion_id_of(pn)
-                if pid != 0u8 {
-                    st.potion_id = pid
-                }
-            }
-        }
-        xb_menu.extract_enchants_from_components(mut st)
     }
     .Some(st)
 }
@@ -72,29 +158,10 @@ fn menu_bundle_template_encode(srv: ServerState, st: xb_menu.ItemStack) -> xb_nb
     let comp = xb_nbt.NbtCompound.new()
     let iname = menu_item_name(srv, st.item_id)
     comp.put_str("id", move iname)
-    comp.put_int("count", st.count.to_i32())
-    let cs = xb_nbt.NbtCompound.new()
-    if st.components.len() > 0u64 {
-        let keys = st.components.keys_view()
-        for i in 0..keys.len() {
-            if st.components.get_cloned(keys[i]) is .Some(tag) {
-                cs.insert(keys[i].clone(), move tag)
-            }
-        }
+    if st.count != 1u8 {
+        comp.put_int("count", st.count.to_i32())
     }
-    if st.damage > 0u16 {
-        cs.put_int("minecraft:damage", st.damage.to_i32())
-    }
-    let nm = menu_item_name(srv, st.item_id)
-    xb_menu.encode_enchant_component(mut cs, st, nm)
-    if st.potion_id > 0u8 {
-        let pn = xb_menu.potion_name_of(st.potion_id)
-        if !pn.is_empty() {
-            let pc = xb_nbt.NbtCompound.new()
-            pc.put_str("potion", move pn)
-            cs.put_compound("minecraft:potion_contents", move pc)
-        }
-    }
+    let cs = ip_project_stack_components(srv, st, "")
     if cs.len() > 0u64 {
         comp.put_compound("components", move cs)
     }
@@ -103,7 +170,7 @@ fn menu_bundle_template_encode(srv: ServerState, st: xb_menu.ItemStack) -> xb_nb
 
 pub fn menu_bundle_contents(srv: ServerState, bundle: xb_menu.ItemStack) -> Vec<xb_menu.ItemStack> {
     let out: Vec<xb_menu.ItemStack> = []
-    if xb_menu.is_empty(bundle) {
+    if !menu_is_bundle(srv, bundle) {
         return out
     }
     let list_opt = bundle.components.get_list("minecraft:bundle_contents")
@@ -122,7 +189,7 @@ pub fn menu_bundle_contents(srv: ServerState, bundle: xb_menu.ItemStack) -> Vec<
 
 fn menu_bundle_store_contents(mut bundle: xb_menu.ItemStack, srv: ServerState, items: [xb_menu.ItemStack]) {
     if items.len() == 0u64 {
-        let _ = bundle.components.remove("minecraft:bundle_contents")
+        ip_clear_component(mut bundle.components, "minecraft:bundle_contents")
         return
     }
     let list = xb_nbt.NbtList.with_capacity(items.len())
@@ -133,35 +200,43 @@ fn menu_bundle_store_contents(mut bundle: xb_menu.ItemStack, srv: ServerState, i
         }
     }
     if list.len() == 0u64 {
-        let _ = bundle.components.remove("minecraft:bundle_contents")
+        ip_clear_component(mut bundle.components, "minecraft:bundle_contents")
     } else {
-        bundle.components.insert("minecraft:bundle_contents", .List(move list))
+        ip_set_component(mut bundle.components, "minecraft:bundle_contents", .List(move list))
     }
 }
 
-/// Item weight inside a bundle: `1 / maxStackSize`; a nested bundle weighs its
-/// own contents plus `1/16`.
-fn menu_bundle_item_weight(srv: ServerState, stack: xb_menu.ItemStack) -> f64 {
+/// Exact rational item weight inside a bundle: `1 / maxStackSize`; a nested
+/// bundle weighs its own contents plus `1/16`. Returns `.None` on overflow or
+/// excessive nesting depth.
+fn menu_bundle_item_weight_frac(srv: ServerState, stack: xb_menu.ItemStack, depth: i32) -> Option<BundleFraction> {
     if xb_menu.is_empty(stack) {
-        return 0.0
+        return .Some(bf_zero())
+    }
+    if depth > BUNDLE_MAX_DEPTH {
+        return .None
     }
     if menu_is_bundle(srv, stack) {
-        return menu_bundle_weight_of(srv, stack) + BUNDLE_IN_BUNDLE_WEIGHT
+        let nested = menu_bundle_weight_frac(srv, stack, depth + 1)?
+        return bf_add(nested, bf_in_bundle())
     }
-    let cap = xb_menu.max_stack_size(stack).to_i32()
-    if cap <= 0 {
-        return 1.0
-    }
-    1.0 / cap.to_f64()
+    let cap = ip_effective_max_stack(stack).to_i64()
+    bf_new(1i64, if cap <= 0i64 { 1i64 } else { cap })
 }
 
-fn menu_bundle_weight_of(srv: ServerState, bundle: xb_menu.ItemStack) -> f64 {
-    let items = menu_bundle_contents(srv, bundle)
-    let total = 0.0
-    for i in 0..items.len() {
-        total += menu_bundle_item_weight(srv, items[i]) * items[i].count.to_f64()
+fn menu_bundle_weight_frac(srv: ServerState, bundle: xb_menu.ItemStack, depth: i32) -> Option<BundleFraction> {
+    if depth > BUNDLE_MAX_DEPTH {
+        return .None
     }
-    total
+    let items = menu_bundle_contents(srv, bundle)
+    let total = bf_zero()
+    for i in 0..items.len() {
+        let iw = menu_bundle_item_weight_frac(srv, items[i], depth + 1)?
+        let cnt = bf_new(items[i].count.to_i64(), 1i64)?
+        let sw = bf_mul(iw, cnt)?
+        total = bf_add(total, sw)?
+    }
+    .Some(total)
 }
 
 fn menu_bundle_can_hold(srv: ServerState, stack: xb_menu.ItemStack) -> bool {
@@ -171,66 +246,89 @@ fn menu_bundle_can_hold(srv: ServerState, stack: xb_menu.ItemStack) -> bool {
     !menu_item_is_shulker(srv, stack.item_id)
 }
 
-/// `BundleContents.Mutable.tryInsert`: moves up to the free weight off `item`
-/// into `bundle` (newest stack first). Returns the amount moved.
+/// `BundleContents.Mutable.tryInsert`: moves up to the free exact rational weight
+/// off `item` into `bundle`, merging stackable identical entries and moving the
+/// merged/added stack to index 0. Returns the amount moved.
 pub fn menu_bundle_insert_stack(
     mut srv: ServerState,
     mut bundle: xb_menu.ItemStack,
     mut item: xb_menu.ItemStack,
 ) -> u8 {
+    let _ = srv
     if !menu_is_bundle(srv, bundle) || !menu_bundle_can_hold(srv, item) {
         return 0u8
     }
-    let weight = menu_bundle_weight_of(srv, bundle)
-    let remaining = 1.0 - weight
-    if remaining <= 0.0 {
+    let .Some(weight) = menu_bundle_weight_frac(srv, bundle, 0) else {
         return 0u8
     }
-    let iw = menu_bundle_item_weight(srv, item)
-    if iw <= 0.0 {
+    let .Some(remaining) = bf_sub(bf_one(), weight) else {
         return 0u8
     }
-    let max_amount_f = (remaining / iw + 0.0000001).floor()
-    if max_amount_f < 1.0 {
+    if remaining.num <= 0i64 {
         return 0u8
     }
-    let max_amount = if max_amount_f > 255.0 { 255 } else { max_amount_f.to_i32() }
+    let .Some(iw) = menu_bundle_item_weight_frac(srv, item, 0) else {
+        return 0u8
+    }
+    if iw.num <= 0i64 {
+        return 0u8
+    }
+    let .Some(max_amount_f) = bf_div(remaining, iw) else {
+        return 0u8
+    }
+    let max_amount_raw = bf_int_value(max_amount_f)
+    if max_amount_raw <= 0 {
+        return 0u8
+    }
+    let max_amount = if max_amount_raw > 255 { 255 } else { max_amount_raw }
     let amount_i = if item.count.to_i32() < max_amount { item.count.to_i32() } else { max_amount }
     if amount_i <= 0 {
         return 0u8
     }
+    let .Some(cnt_f) = bf_new(amount_i.to_i64(), 1i64) else {
+        return 0u8
+    }
+    let .Some(add_w) = bf_mul(iw, cnt_f) else {
+        return 0u8
+    }
+    let .Some(next_w) = bf_add(weight, add_w) else {
+        return 0u8
+    }
+    if next_w.num > next_w.den {
+        return 0u8
+    }
     let amount = amount_i.to_u8()
     let contents = menu_bundle_contents(srv, bundle)
-    let next: Vec<xb_menu.ItemStack> = Vec.with_capacity(contents.len() + 1u64)
-    let merged = false
-    for i in 0..contents.len() {
-        if !merged && xb_menu.can_stack_with(contents[i], item) {
-            let m = xb_menu.clone_stack(contents[i])
-            m.count += amount
-            next.push(move m)
-            merged = true
-        } else {
-            next.push(xb_menu.clone_stack(contents[i]))
+    let stackable = ip_is_stackable(item)
+    let merged_idx: Option<u64> = .None
+    if stackable {
+        for i in 0..contents.len() {
+            if ip_stacks_same_identity(contents[i], item)
+                && contents[i].count.to_u32() + amount.to_u32() <= 255u32
+            {
+                merged_idx = .Some(i)
+                break
+            }
         }
     }
-    if !merged {
-        let added = xb_menu.clone_stack(item)
-        added.count = amount
-        // Newest stack is first in the bundle list.
-        let reordered: Vec<xb_menu.ItemStack> = Vec.with_capacity(next.len() + 1u64)
-        reordered.push(added)
-        for i in 0..next.len() {
-            reordered.push(xb_menu.clone_stack(next[i]))
+    if merged_idx is .Some(mi) {
+        let reordered: Vec<xb_menu.ItemStack> = Vec.with_capacity(contents.len())
+        let m = xb_menu.clone_stack(contents[mi])
+        m.count += amount
+        reordered.push(move m)
+        for i in 0..contents.len() {
+            if i != mi {
+                reordered.push(xb_menu.clone_stack(contents[i]))
+            }
         }
         menu_bundle_store_contents(mut bundle, srv, reordered.view_of())
     } else {
-        // Reorder so the merged stack moves to the front.
-        let reordered: Vec<xb_menu.ItemStack> = Vec.with_capacity(next.len())
-        if next.len() > 0u64 {
-            reordered.push(xb_menu.clone_stack(next[0]))
-            for i in 1..next.len() {
-                reordered.push(xb_menu.clone_stack(next[i]))
-            }
+        let reordered: Vec<xb_menu.ItemStack> = Vec.with_capacity(contents.len() + 1u64)
+        let added = xb_menu.clone_stack(item)
+        added.count = amount
+        reordered.push(move added)
+        for i in 0..contents.len() {
+            reordered.push(xb_menu.clone_stack(contents[i]))
         }
         menu_bundle_store_contents(mut bundle, srv, reordered.view_of())
     }
@@ -248,6 +346,7 @@ pub fn menu_bundle_remove_one(
     mut bundle: xb_menu.ItemStack,
     selected_index: i32,
 ) -> Option<xb_menu.ItemStack> {
+    let _ = srv
     if !menu_is_bundle(srv, bundle) {
         return .None
     }
@@ -278,11 +377,65 @@ fn menu_bundle_selected_of(inv: xb_menu.PlayerInventory, key: u64) -> i32 {
     }
 }
 
+fn menu_bundle_pending_key(key: u64) -> u64 {
+    key | BUNDLE_PENDING_KEY_FLAG
+}
+
+fn menu_bundle_has_pending(inv: xb_menu.PlayerInventory) -> bool {
+    if inv.bundle_selected.is_empty() {
+        return false
+    }
+    let ks = inv.bundle_selected.keys_view()
+    for i in 0..ks.len() {
+        if (ks[i] & BUNDLE_PENDING_KEY_FLAG) != 0u64 {
+            return true
+        }
+    }
+    false
+}
+
+fn menu_bundle_clear_pending_keys(mut inv: xb_menu.PlayerInventory) {
+    if inv.bundle_selected.is_empty() {
+        return
+    }
+    let drop: Vec<u64> = []
+    let ks = inv.bundle_selected.keys_view()
+    for i in 0..ks.len() {
+        if (ks[i] & BUNDLE_PENDING_KEY_FLAG) != 0u64 {
+            drop.push(ks[i])
+        }
+    }
+    for i in 0..drop.len() {
+        let _ = inv.bundle_selected.remove(drop[i])
+    }
+}
+
+fn menu_bundle_take_selected_or_pending(mut inv: xb_menu.PlayerInventory, key: u64) -> i32 {
+    let pkey = menu_bundle_pending_key(key)
+    let live = inv.bundle_selected.remove(key)
+    let pend = inv.bundle_selected.remove(pkey)
+    match live {
+        .Some(v) => v,
+        .None => pend ?? -1i32,
+    }
+}
+
 fn menu_bundle_set_selected(mut inv: xb_menu.PlayerInventory, key: u64, index: i32) {
+    let _ = inv.bundle_selected.remove(menu_bundle_pending_key(key))
     if index < 0 {
         let _ = inv.bundle_selected.remove(key)
     } else {
         inv.bundle_selected.insert(key, index)
+    }
+}
+
+fn menu_bundle_bridge_deselect(mut inv: xb_menu.PlayerInventory, key: u64) {
+    let pkey = menu_bundle_pending_key(key)
+    match inv.bundle_selected.remove(key) {
+        .Some(sel) => inv.bundle_selected.insert(pkey, sel),
+        .None => {
+            let _ = inv.bundle_selected.remove(pkey)
+        },
     }
 }
 
@@ -298,10 +451,8 @@ pub fn menu_bundle_menu_pickup(
     rule: u8,
     rule_arg: i64,
 ) -> bool {
-    if button != 0i8 && button != 1i8 {
-        return false
-    }
-    if idx >= menu.len() || (button != 0i8 && button != 1i8) {
+    if (button != 0i8 && button != 1i8) || idx >= menu.len() {
+        menu_bundle_clear_pending_keys(mut inv)
         return false
     }
     let key: u64 = if idx < top_count {
@@ -310,14 +461,15 @@ pub fn menu_bundle_menu_pickup(
         9u64 + (idx - top_count)
     }
     // Carried stack is a bundle (`overrideStackedOnOther`).
-    if xb_menu.is_empty(inv.cursor) == false && menu_is_bundle(srv, inv.cursor) && inv.cursor.count == 1u8 {
+    if !xb_menu.is_empty(inv.cursor) && menu_is_bundle(srv, inv.cursor) && inv.cursor.count == 1u8 {
         if button == 0i8 && !xb_menu.is_empty(menu[idx]) {
+            menu_bundle_clear_pending_keys(mut inv)
             let bundle = xb_menu.clone_stack(inv.cursor)
             let other = xb_menu.clone_stack(menu[idx])
             let inserted = menu_bundle_insert_stack(mut srv, mut bundle, mut other)
-            menu[idx] = other
-            inv.cursor = bundle
             if inserted > 0u8 {
+                menu[idx] = other
+                inv.cursor = bundle
                 menu_push_bundle_sound(mut inv, xb_menu.BUNDLE_SOUND_INSERT)
             } else {
                 menu_push_bundle_sound(mut inv, xb_menu.BUNDLE_SOUND_INSERT_FAIL)
@@ -325,24 +477,22 @@ pub fn menu_bundle_menu_pickup(
             return true
         }
         if button == 1i8 && xb_menu.is_empty(menu[idx]) {
-            let sel = menu_bundle_selected_of(inv, xb_menu.BUNDLE_SELECTED_KEY_CURSOR)
+            let sel = menu_bundle_take_selected_or_pending(mut inv, xb_menu.BUNDLE_SELECTED_KEY_CURSOR)
+            menu_bundle_clear_pending_keys(mut inv)
             let bundle = xb_menu.clone_stack(inv.cursor)
-            let removed_opt = menu_bundle_remove_one(mut srv, mut bundle, sel)
-            if removed_opt is .Some(removed) {
+            if menu_bundle_remove_one(mut srv, mut bundle, sel) is .Some(removed) {
                 let can = idx >= top_count || wi_slot_accepts(srv, rule, rule_arg, idx, removed)
                 if !can {
-                    // Put the entry back and leave the cursor unchanged.
-                    let b2 = bundle
-                    let r2 = removed
-                    let _ = menu_bundle_insert_stack(mut srv, mut b2, mut r2)
+                    // Put the entry back and keep the cursor bundle authoritative.
+                    let _ = menu_bundle_insert_stack(mut srv, mut bundle, mut removed)
+                    inv.cursor = bundle
                     return true
                 }
                 inv.cursor = bundle
-                menu_bundle_set_selected(mut inv, xb_menu.BUNDLE_SELECTED_KEY_CURSOR, -1i32)
                 let cap = if idx < top_count {
                     wi_slot_cap(srv, rule, rule_arg, idx, removed)
                 } else {
-                    xb_menu.max_stack_size(removed)
+                    ip_effective_max_stack(removed)
                 }
                 if removed.count <= cap {
                     menu[idx] = removed
@@ -350,28 +500,30 @@ pub fn menu_bundle_menu_pickup(
                 } else {
                     let part = xb_menu.split_stack(mut removed, cap)
                     menu[idx] = part
-                    let rest = removed
-                    let _ = menu_bundle_insert_stack(mut srv, mut inv.cursor, mut rest)
+                    let _ = menu_bundle_insert_stack(mut srv, mut inv.cursor, mut removed)
                 }
                 return true
             }
             return true
         }
+        menu_bundle_clear_pending_keys(mut inv)
         return false
     }
     // Clicked stack is a bundle (`overrideOtherStackedOnMe`).
     if menu_is_bundle(srv, menu[idx]) && menu[idx].count == 1u8 {
         if button == 0i8 && xb_menu.is_empty(inv.cursor) {
             menu_bundle_set_selected(mut inv, key, -1i32)
+            menu_bundle_clear_pending_keys(mut inv)
             return false
         }
         if button == 0i8 && !xb_menu.is_empty(inv.cursor) {
+            menu_bundle_clear_pending_keys(mut inv)
             let bundle = xb_menu.clone_stack(menu[idx])
             let incoming = xb_menu.clone_stack(inv.cursor)
             let inserted = menu_bundle_insert_stack(mut srv, mut bundle, mut incoming)
-            menu[idx] = bundle
-            inv.cursor = incoming
             if inserted > 0u8 {
+                menu[idx] = bundle
+                inv.cursor = incoming
                 menu_push_bundle_sound(mut inv, xb_menu.BUNDLE_SOUND_INSERT)
             } else {
                 menu_push_bundle_sound(mut inv, xb_menu.BUNDLE_SOUND_INSERT_FAIL)
@@ -379,23 +531,58 @@ pub fn menu_bundle_menu_pickup(
             return true
         }
         if button == 1i8 && xb_menu.is_empty(inv.cursor) {
-            let sel = menu_bundle_selected_of(inv, key)
+            let sel = menu_bundle_take_selected_or_pending(mut inv, key)
+            menu_bundle_clear_pending_keys(mut inv)
             let bundle = xb_menu.clone_stack(menu[idx])
-            let removed_opt = menu_bundle_remove_one(mut srv, mut bundle, sel)
-            if removed_opt is .Some(removed) {
+            if menu_bundle_remove_one(mut srv, mut bundle, sel) is .Some(removed) {
                 menu[idx] = bundle
                 inv.cursor = removed
-                menu_bundle_set_selected(mut inv, key, -1i32)
                 menu_push_bundle_sound(mut inv, xb_menu.BUNDLE_SOUND_REMOVE_ONE)
-            } else {
-                menu[idx] = bundle
             }
             return true
         }
         menu_bundle_set_selected(mut inv, key, -1i32)
+        menu_bundle_clear_pending_keys(mut inv)
         return false
     }
+    menu_bundle_clear_pending_keys(mut inv)
     false
+}
+
+/// Checks the client's hashed predictions for `slot_i` and cursor on a no-op
+/// bundle override click and sends corrections only when the client disagrees.
+priv fn menu_bundle_correct_if_mismatch(
+    mut srv: ServerState,
+    mut s: Session,
+    cc: xb_proto.ContainerClick,
+    slot_i: i32,
+    idx: u64,
+) needs { xb_net.NetTransport } {
+    for i in 0..cc.changed_slots.len() {
+        if cc.changed_slots.get_view(i) is .Some(entry) {
+            if entry.slot.to_i32() == slot_i {
+                let ours = to_wire_item_stack(srv, s.inventory.slots[idx])
+                if !ip_matches_hashed(srv, ours, entry.stack) {
+                    let _ = send_rich_container_slot(
+                        mut srv,
+                        s.conn_id,
+                        0,
+                        s.inventory.state_id,
+                        slot_i.to_i16(),
+                        s.inventory.slots[idx],
+                    )
+                }
+                break
+            }
+        }
+    }
+    let carried_wire = to_wire_item_stack(srv, s.inventory.cursor)
+    if !ip_matches_hashed(srv, carried_wire, cc.carried_item) {
+        srv.writer.clear()
+        xb_proto.SetCursorItem { contents: wire_stack_clone(carried_wire) }.encode(mut srv.writer)
+        menu_remote_set_cursor(mut srv, s.conn_id.raw, carried_wire)
+        let _ = send_packet_from_writer(mut srv, s.conn_id, xb_proto.PLAY_CB_SET_CURSOR_ITEM)
+    }
 }
 
 /// Bundle click handling for the player's own container-0 inventory menu.
@@ -409,73 +596,94 @@ pub fn menu_bundle_inventory_click(
     if cc.container_id != 0i32 {
         return false
     }
-    if cc.container_input != 0i32 {
-        return false
-    }
     let slot_i = cc.slot_num.to_i32()
-    if slot_i < 0 || slot_i >= 46 {
-        return false
-    }
-    let idx = slot_i.to_u64()
     let button = cc.button_num
-    if button != 0i8 && button != 1i8 {
-        return false
-    }
+    let valid_bundle_click = cc.container_input == 0i32
+        && slot_i >= 1
+        && slot_i < 46
+        && (button == 0i8 || button == 1i8)
     let involved = false
+    let has_pending = false
     if srv.sessions.get_view(conn_raw) is .Some(sv) {
-        if menu_is_bundle(srv, sv.inventory.cursor) || menu_is_bundle(srv, sv.inventory.slots[idx]) {
-            involved = true
+        has_pending = menu_bundle_has_pending(sv.inventory)
+        if valid_bundle_click {
+            let check_idx = slot_i.to_u64()
+            if menu_is_bundle(srv, sv.inventory.cursor) || menu_is_bundle(srv, sv.inventory.slots[check_idx]) {
+                involved = true
+            }
         }
     }
     if !involved {
+        if has_pending {
+            if srv.sessions.remove(conn_raw) is .Some(sp) {
+                menu_bundle_clear_pending_keys(mut sp.inventory)
+                srv.sessions.insert(conn_raw, move sp)
+            }
+        }
         return false
     }
+    let idx = slot_i.to_u64()
     let .Some(s) = srv.sessions.remove(conn_raw) else { return false }
     if cc.state_id != -1 && cc.state_id != s.inventory.state_id {
-        let _ = send_container_content(mut srv, s.conn_id, s.inventory)
-        let _ = send_set_cursor_item(mut srv, s.conn_id, s.inventory.cursor)
+        menu_bundle_clear_pending_keys(mut s.inventory)
+        let _ = send_rich_container_content_force(mut srv, s.conn_id, s.inventory)
         srv.sessions.insert(conn_raw, move s)
         return true
     }
+    let is_creative = s.vitals.gamemode == .Creative
     let handled = false
     let changed = false
     if menu_is_bundle(srv, s.inventory.cursor) && s.inventory.cursor.count == 1u8 {
         if button == 0i8 && !xb_menu.is_empty(s.inventory.slots[idx]) {
-            let bundle = xb_menu.clone_stack(s.inventory.cursor)
-            let other = xb_menu.clone_stack(s.inventory.slots[idx])
-            let inserted = menu_bundle_insert_stack(mut srv, mut bundle, mut other)
-            s.inventory.slots[idx] = other
-            s.inventory.cursor = bundle
-            if inserted > 0u8 {
-                menu_push_bundle_sound(mut s.inventory, xb_menu.BUNDLE_SOUND_INSERT)
-            } else {
-                menu_push_bundle_sound(mut s.inventory, xb_menu.BUNDLE_SOUND_INSERT_FAIL)
+            if !xb_menu.slot_binding_locked(s.inventory, idx, is_creative) {
+                let bundle = xb_menu.clone_stack(s.inventory.cursor)
+                let other = xb_menu.clone_stack(s.inventory.slots[idx])
+                let inserted = menu_bundle_insert_stack(mut srv, mut bundle, mut other)
+                if inserted > 0u8 {
+                    s.inventory.slots[idx] = other
+                    s.inventory.cursor = bundle
+                    menu_push_bundle_sound(mut s.inventory, xb_menu.BUNDLE_SOUND_INSERT)
+                    changed = true
+                } else {
+                    menu_push_bundle_sound(mut s.inventory, xb_menu.BUNDLE_SOUND_INSERT_FAIL)
+                }
             }
             handled = true
-            changed = true
         } else if button == 1i8 && xb_menu.is_empty(s.inventory.slots[idx]) {
-            let sel = menu_bundle_selected_of(s.inventory, xb_menu.BUNDLE_SELECTED_KEY_CURSOR)
+            let sel = menu_bundle_take_selected_or_pending(mut s.inventory, xb_menu.BUNDLE_SELECTED_KEY_CURSOR)
+            let prev_cursor = xb_menu.clone_stack(s.inventory.cursor)
             let bundle = xb_menu.clone_stack(s.inventory.cursor)
             if menu_bundle_remove_one(mut srv, mut bundle, sel) is .Some(removed0) {
-                menu_bundle_set_selected(mut s.inventory, xb_menu.BUNDLE_SELECTED_KEY_CURSOR, -1i32)
                 let removed = removed0
-                let cap = xb_menu.max_stack_size(removed)
-                if removed.count <= cap {
-                    s.inventory.slots[idx] = removed
+                if !xb_menu.can_place_in_slot(slot_i, removed) {
+                    let _ = menu_bundle_insert_stack(mut srv, mut bundle, mut removed)
                     s.inventory.cursor = bundle
-                    menu_push_bundle_sound(mut s.inventory, xb_menu.BUNDLE_SOUND_REMOVE_ONE)
+                    changed = !ip_stacks_equal(prev_cursor, s.inventory.cursor)
                 } else {
-                    let part = xb_menu.split_stack(mut removed, cap)
-                    s.inventory.slots[idx] = part
-                    let rest = removed
-                    let _ = menu_bundle_insert_stack(mut srv, mut bundle, mut rest)
-                    s.inventory.cursor = bundle
+                    let cap = ip_effective_max_stack(removed)
+                    if removed.count <= cap {
+                        s.inventory.slots[idx] = removed
+                        s.inventory.cursor = bundle
+                        menu_push_bundle_sound(mut s.inventory, xb_menu.BUNDLE_SOUND_REMOVE_ONE)
+                    } else {
+                        let part = xb_menu.split_stack(mut removed, cap)
+                        s.inventory.slots[idx] = part
+                        let _ = menu_bundle_insert_stack(mut srv, mut bundle, mut removed)
+                        s.inventory.cursor = bundle
+                    }
+                    changed = true
                 }
+            }
+            handled = true
+        } else if button == 0i8 && xb_menu.is_empty(s.inventory.slots[idx]) {
+            let cursor_sel = menu_bundle_selected_of(s.inventory, xb_menu.BUNDLE_SELECTED_KEY_CURSOR)
+            if cursor_sel >= 0 && xb_menu.can_place_in_slot(slot_i, s.inventory.cursor) {
+                let placed = std.mem.replace(mut s.inventory.cursor, xb_menu.ItemStack.empty())
+                s.inventory.slots[idx] = move placed
+                menu_bundle_set_selected(mut s.inventory, xb_menu.BUNDLE_SELECTED_KEY_CURSOR, -1i32)
+                menu_bundle_set_selected(mut s.inventory, idx, cursor_sel)
                 handled = true
                 changed = true
-            } else {
-                s.inventory.cursor = bundle
-                handled = true
             }
         }
     } else if menu_is_bundle(srv, s.inventory.slots[idx]) && s.inventory.slots[idx].count == 1u8 {
@@ -483,47 +691,55 @@ pub fn menu_bundle_inventory_click(
             menu_bundle_set_selected(mut s.inventory, idx, -1i32)
             handled = false
         } else if button == 0i8 && !xb_menu.is_empty(s.inventory.cursor) {
-            let bundle = xb_menu.clone_stack(s.inventory.slots[idx])
-            let incoming = xb_menu.clone_stack(s.inventory.cursor)
-            let inserted = menu_bundle_insert_stack(mut srv, mut bundle, mut incoming)
-            s.inventory.slots[idx] = bundle
-            s.inventory.cursor = incoming
-            if inserted > 0u8 {
-                menu_push_bundle_sound(mut s.inventory, xb_menu.BUNDLE_SOUND_INSERT)
+            if !xb_menu.slot_binding_locked(s.inventory, idx, is_creative) {
+                let bundle = xb_menu.clone_stack(s.inventory.slots[idx])
+                let incoming = xb_menu.clone_stack(s.inventory.cursor)
+                let inserted = menu_bundle_insert_stack(mut srv, mut bundle, mut incoming)
+                if inserted > 0u8 {
+                    s.inventory.slots[idx] = bundle
+                    s.inventory.cursor = incoming
+                    menu_push_bundle_sound(mut s.inventory, xb_menu.BUNDLE_SOUND_INSERT)
+                    changed = true
+                } else {
+                    menu_push_bundle_sound(mut s.inventory, xb_menu.BUNDLE_SOUND_INSERT_FAIL)
+                }
+                handled = true
             } else {
-                menu_push_bundle_sound(mut s.inventory, xb_menu.BUNDLE_SOUND_INSERT_FAIL)
+                handled = false
             }
-            handled = true
-            changed = true
         } else if button == 1i8 && xb_menu.is_empty(s.inventory.cursor) {
-            let sel = menu_bundle_selected_of(s.inventory, idx)
-            let bundle = xb_menu.clone_stack(s.inventory.slots[idx])
-            if menu_bundle_remove_one(mut srv, mut bundle, sel) is .Some(removed) {
-                s.inventory.slots[idx] = bundle
-                s.inventory.cursor = removed
-                menu_bundle_set_selected(mut s.inventory, idx, -1i32)
-                menu_push_bundle_sound(mut s.inventory, xb_menu.BUNDLE_SOUND_REMOVE_ONE)
+            if !xb_menu.slot_binding_locked(s.inventory, idx, is_creative) {
+                let sel = menu_bundle_take_selected_or_pending(mut s.inventory, idx)
+                let bundle = xb_menu.clone_stack(s.inventory.slots[idx])
+                if menu_bundle_remove_one(mut srv, mut bundle, sel) is .Some(removed) {
+                    s.inventory.slots[idx] = bundle
+                    s.inventory.cursor = removed
+                    menu_push_bundle_sound(mut s.inventory, xb_menu.BUNDLE_SOUND_REMOVE_ONE)
+                    changed = true
+                }
+                handled = true
             } else {
-                s.inventory.slots[idx] = bundle
+                handled = false
             }
-            handled = true
-            changed = true
         } else {
             menu_bundle_set_selected(mut s.inventory, idx, -1i32)
             handled = false
         }
     }
+    menu_bundle_clear_pending_keys(mut s.inventory)
     if !handled {
-        let _ = changed
         let _ = menu_flush_bundle_sounds(mut srv, mut s)
         srv.sessions.insert(conn_raw, move s)
         return false
     }
     if changed {
         let _ = xb_menu.bump_state(mut s.inventory)
+        broadcast_player_equipment_slot(mut srv, s, idx)
+        let sync_preview = idx >= 1u64 && idx <= 4u64
+        let _ = sync_rich_container_slots_and_cursor(mut srv, s.conn_id, s.inventory, idx, sync_preview)
+    } else {
+        menu_bundle_correct_if_mismatch(mut srv, mut s, cc, slot_i, idx)
     }
-    let _ = send_container_content(mut srv, s.conn_id, s.inventory)
-    let _ = send_set_cursor_item(mut srv, s.conn_id, s.inventory.cursor)
     let _ = menu_flush_bundle_sounds(mut srv, mut s)
     srv.sessions.insert(conn_raw, move s)
     true
@@ -600,29 +816,247 @@ fn menu_top_count_for_session(srv: ServerState, s: Session) -> (u64, bool) {
     (0u64, false)
 }
 
-/// `ServerboundBundleItemSelectedPacket`: remembers the selected bundle entry
-/// for the slot on the open menu (or container 0).
+priv fn menu_bundle_top_stack_at(srv: ServerState, s: Session, slot_u: u64) -> Option<Option<xb_menu.ItemStack>> {
+    let kind = s.open_container_kind
+    let conn_raw = s.conn_id.raw
+    if kind == OPEN_CONT_CRAFTING {
+        let .Some(ct) = srv.craft_tables.get_view(conn_raw) else { return .Some(.None) }
+        if slot_u == 0u64 {
+            return .Some(.Some(xb_menu.clone_stack(ct.result)))
+        }
+        let gi = slot_u - 1u64
+        if gi < ct.grid.len() {
+            return .Some(.Some(xb_menu.clone_stack(ct.grid[gi])))
+        }
+        return .Some(.None)
+    }
+    if kind == OPEN_CONT_CHEST {
+        let pos = if slot_u < 27u64 {
+            xb_math.BlockPos.unpack_long(s.open_container_pos)
+        } else if s.inventory.open_aux_pos != 0i64 {
+            xb_math.BlockPos.unpack_long(s.inventory.open_aux_pos)
+        } else {
+            return .Some(.None)
+        }
+        let local = if slot_u < 27u64 { slot_u } else { slot_u - 27u64 }
+        return match srv.stage6.block_entities.get_view(pos) {
+            .Some(.Chest(c)) => if local < c.slots.len() { .Some(.Some(xb_menu.clone_stack(c.slots[local]))) } else { .Some(.None) },
+            .Some(.Barrel(c)) => if local < c.slots.len() { .Some(.Some(xb_menu.clone_stack(c.slots[local]))) } else { .Some(.None) },
+            _ => .Some(.None),
+        }
+    }
+    if kind == OPEN_CONT_ENDER {
+        let .Some(chest) = srv.ender_chests.get_view(conn_raw) else { return .Some(.None) }
+        return if slot_u < chest.slots.len() { .Some(.Some(xb_menu.clone_stack(chest.slots[slot_u]))) } else { .Some(.None) }
+    }
+    if kind == OPEN_CONT_SHULKER || kind == OPEN_CONT_HOPPER || kind == OPEN_CONT_DISPENSER || kind == OPEN_CONT_CRAFTER {
+        let pos = xb_math.BlockPos.unpack_long(s.open_container_pos)
+        return match srv.stage6.block_entities.get_view(pos) {
+            .Some(.ShulkerBox(c)) => if slot_u < c.slots.len() { .Some(.Some(xb_menu.clone_stack(c.slots[slot_u]))) } else { .Some(.None) },
+            .Some(.Hopper(h)) => if slot_u < h.slots.len() { .Some(.Some(xb_menu.clone_stack(h.slots[slot_u]))) } else { .Some(.None) },
+            .Some(.Dispenser(d)) => if slot_u < d.slots.len() { .Some(.Some(xb_menu.clone_stack(d.slots[slot_u]))) } else { .Some(.None) },
+            .Some(.Dropper(d)) => if slot_u < d.slots.len() { .Some(.Some(xb_menu.clone_stack(d.slots[slot_u]))) } else { .Some(.None) },
+            .Some(.Crafter(c)) => if slot_u < c.slots.len() { .Some(.Some(xb_menu.clone_stack(c.slots[slot_u]))) } else { .Some(.None) },
+            _ => .Some(.None),
+        }
+    }
+    if kind == OPEN_CONT_FURNACE {
+        let pos = xb_math.BlockPos.unpack_long(s.open_container_pos)
+        return match srv.stage6.block_entities.get_view(pos) {
+            .Some(.Furnace(f)) => match slot_u {
+                0u64 => .Some(.Some(xb_menu.clone_stack(f.input))),
+                1u64 => .Some(.Some(xb_menu.clone_stack(f.fuel))),
+                2u64 => .Some(.Some(xb_menu.clone_stack(f.output))),
+                _ => .Some(.None),
+            },
+            _ => .Some(.None),
+        }
+    }
+    if kind == OPEN_CONT_BREWING {
+        let pos = xb_math.BlockPos.unpack_long(s.open_container_pos)
+        return match srv.stage6.block_entities.get_view(pos) {
+            .Some(.BrewingStand(bs)) => if slot_u < 3u64 {
+                .Some(.Some(xb_menu.clone_stack(bs.bottles[slot_u])))
+            } else if slot_u == 3u64 {
+                .Some(.Some(xb_menu.clone_stack(bs.ingredient)))
+            } else if slot_u == 4u64 {
+                .Some(.Some(xb_menu.clone_stack(bs.blaze_powder)))
+            } else {
+                .Some(.None)
+            },
+            _ => .Some(.None),
+        }
+    }
+    if kind == OPEN_CONT_LECTERN {
+        let pos = xb_math.BlockPos.unpack_long(s.open_container_pos)
+        return match srv.stage6.block_entities.get_view(pos) {
+            .Some(.Lectern(l)) => if slot_u == 0u64 { .Some(.Some(xb_menu.clone_stack(l.book))) } else { .Some(.None) },
+            _ => .Some(.None),
+        }
+    }
+    if kind == OPEN_CONT_ANVIL {
+        let .Some(an) = srv.anvils.get_view(conn_raw) else { return .Some(.None) }
+        return match slot_u {
+            0u64 => .Some(.Some(xb_menu.clone_stack(an.left))),
+            1u64 => .Some(.Some(xb_menu.clone_stack(an.right))),
+            2u64 => .Some(.Some(xb_menu.clone_stack(an.result))),
+            _ => .Some(.None),
+        }
+    }
+    if kind == OPEN_CONT_ENCHANT {
+        let .Some(es) = srv.enchant_sessions.get_view(conn_raw) else { return .Some(.None) }
+        return match slot_u {
+            0u64 => .Some(.Some(xb_menu.clone_stack(es.item))),
+            1u64 => .Some(.Some(xb_menu.clone_stack(es.lapis))),
+            _ => .Some(.None),
+        }
+    }
+    if kind == OPEN_CONT_STONECUTTER {
+        let .Some(sc) = srv.stonecutter_sessions.get_view(conn_raw) else { return .Some(.None) }
+        return match slot_u {
+            0u64 => .Some(.Some(xb_menu.clone_stack(sc.input))),
+            1u64 => .Some(.Some(xb_menu.clone_stack(sc.output))),
+            _ => .Some(.None),
+        }
+    }
+    if kind == OPEN_CONT_GRINDSTONE {
+        let .Some(gs) = srv.grindstone_sessions.get_view(conn_raw) else { return .Some(.None) }
+        return match slot_u {
+            0u64 => .Some(.Some(xb_menu.clone_stack(gs.top))),
+            1u64 => .Some(.Some(xb_menu.clone_stack(gs.bottom))),
+            2u64 => .Some(.Some(xb_menu.clone_stack(gs.output))),
+            _ => .Some(.None),
+        }
+    }
+    if kind == OPEN_CONT_SMITHING {
+        let .Some(ss) = s.inventory.smithing_sessions.get_view(conn_raw) else { return .Some(.None) }
+        return match slot_u {
+            0u64 => .Some(.Some(xb_menu.clone_stack(ss.template))),
+            1u64 => .Some(.Some(xb_menu.clone_stack(ss.base))),
+            2u64 => .Some(.Some(xb_menu.clone_stack(ss.addition))),
+            3u64 => .Some(.Some(xb_menu.clone_stack(ss.result))),
+            _ => .Some(.None),
+        }
+    }
+    if kind == OPEN_CONT_LOOM {
+        let .Some(ls) = s.inventory.loom_sessions.get_view(conn_raw) else { return .Some(.None) }
+        return match slot_u {
+            0u64 => .Some(.Some(xb_menu.clone_stack(ls.banner))),
+            1u64 => .Some(.Some(xb_menu.clone_stack(ls.dye))),
+            2u64 => .Some(.Some(xb_menu.clone_stack(ls.pattern))),
+            3u64 => .Some(.Some(xb_menu.clone_stack(ls.result))),
+            _ => .Some(.None),
+        }
+    }
+    if kind == OPEN_CONT_CARTOGRAPHY {
+        let .Some(cs) = s.inventory.cartography_sessions.get_view(conn_raw) else { return .Some(.None) }
+        return match slot_u {
+            0u64 => .Some(.Some(xb_menu.clone_stack(cs.map))),
+            1u64 => .Some(.Some(xb_menu.clone_stack(cs.additional))),
+            2u64 => .Some(.Some(xb_menu.clone_stack(cs.result))),
+            _ => .Some(.None),
+        }
+    }
+    if kind == OPEN_CONT_BEACON {
+        let .Some(bs) = s.inventory.beacon_sessions.get_view(conn_raw) else { return .Some(.None) }
+        return if slot_u == 0u64 { .Some(.Some(xb_menu.clone_stack(bs.payment))) } else { .Some(.None) }
+    }
+    if kind == OPEN_CONT_VEHICLE {
+        let eid = s.open_container_pos.to_i32()
+        let .Some((_, _, top)) = s8_vehicle_menu_items(srv, eid) else { return .Some(.None) }
+        return if slot_u < top.len() { .Some(.Some(xb_menu.clone_stack(top[slot_u]))) } else { .Some(.None) }
+    }
+    .None
+}
+
+priv fn menu_bundle_stack_for_slot(srv: ServerState, s: Session, slot_id: i32) -> Option<Option<xb_menu.ItemStack>> {
+    if slot_id == -1i32 {
+        return .Some(.Some(xb_menu.clone_stack(s.inventory.cursor)))
+    }
+    if slot_id < 0 {
+        return .Some(.None)
+    }
+    if s.open_container_id == 0 {
+        let slot = slot_id.to_u64()
+        if slot >= 1u64 && slot < xb_menu.INV_SLOT_COUNT {
+            return .Some(.Some(xb_menu.clone_stack(s.inventory.slots[slot])))
+        }
+        return .Some(.None)
+    }
+    let (top_n, special) = menu_top_count_for_session(srv, s)
+    let slot = slot_id.to_u64()
+    if special {
+        if s.open_container_kind == OPEN_CONT_LECTERN {
+            return if slot == 0u64 { menu_bundle_top_stack_at(srv, s, 0u64) } else { .Some(.None) }
+        }
+        if slot < 9u64 {
+            return menu_bundle_top_stack_at(srv, s, slot)
+        }
+        if slot < 45u64 {
+            return .Some(.Some(xb_menu.clone_stack(s.inventory.slots[slot])))
+        }
+        return .Some(.None)
+    }
+    if top_n == 0u64 {
+        return .None
+    }
+    if slot < top_n {
+        return menu_bundle_top_stack_at(srv, s, slot)
+    }
+    if slot < top_n + 36u64 {
+        return .Some(.Some(xb_menu.clone_stack(s.inventory.slots[9u64 + (slot - top_n)])))
+    }
+    .Some(.None)
+}
+
+/// `ServerboundBundleItemSelectedPacket`: validates and toggles the selected
+/// bundle entry for the slot on the open menu (or container 0), bridging a
+/// `-1` deselect into the extraction click that follows.
 pub fn menu_bundle_selected_pkt(
     mut srv: ServerState,
     conn_raw: u64,
     slot_id: i32,
     selected_index: i32,
 ) needs { xb_net.NetTransport } {
-    let _ = selected_index
-    if selected_index < -1i32 || selected_index >= 64i32 {
-        return
-    }
     let .Some(s) = srv.sessions.remove(conn_raw) else { return }
     let key_opt: Option<u64> = menu_bundle_key_for_slot(srv, s, slot_id)
     let .Some(key) = key_opt else {
         srv.sessions.insert(conn_raw, move s)
         return
     }
-    let cur = menu_bundle_selected_of(s.inventory, key)
-    if selected_index == -1i32 || selected_index == cur {
-        menu_bundle_set_selected(mut s.inventory, key, -1i32)
-    } else {
-        menu_bundle_set_selected(mut s.inventory, key, selected_index)
+    match menu_bundle_stack_for_slot(srv, s, slot_id) {
+        .Some(.Some(st)) => {
+            if !menu_is_bundle(srv, st) {
+                menu_bundle_set_selected(mut s.inventory, key, -1i32)
+            } else if selected_index == -1i32 {
+                menu_bundle_bridge_deselect(mut s.inventory, key)
+            } else {
+                let len = menu_bundle_contents(srv, st).len()
+                let cur = menu_bundle_selected_of(s.inventory, key)
+                if selected_index < 0i32 || selected_index.to_u64() >= len || selected_index == cur {
+                    menu_bundle_set_selected(mut s.inventory, key, -1i32)
+                } else {
+                    menu_bundle_set_selected(mut s.inventory, key, selected_index)
+                }
+            }
+        },
+        .Some(.None) => {
+            menu_bundle_set_selected(mut s.inventory, key, -1i32)
+        },
+        .None => {
+            if selected_index == -1i32 {
+                menu_bundle_bridge_deselect(mut s.inventory, key)
+            } else if selected_index < 0i32 || selected_index >= 64i32 {
+                menu_bundle_set_selected(mut s.inventory, key, -1i32)
+            } else {
+                let cur = menu_bundle_selected_of(s.inventory, key)
+                if selected_index == cur {
+                    menu_bundle_set_selected(mut s.inventory, key, -1i32)
+                } else {
+                    menu_bundle_set_selected(mut s.inventory, key, selected_index)
+                }
+            }
+        },
     }
     srv.sessions.insert(conn_raw, move s)
 }

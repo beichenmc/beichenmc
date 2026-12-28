@@ -473,3 +473,556 @@ test "SurfaceNoiseSet.from_random_state matches RandomState264 NoiseStack263 bit
     }
     assert ok
 }
+
+test "surface rule block parser accepts 26.3 id/properties and legacy Name/Properties" {
+    let pack = SurfaceRulePack.from_maps(Map.new(), Map.new(), Map.new())
+    let doc_new = "{\"type\":\"minecraft:block\",\"result_state\":{\"id\":\"minecraft:oak_log\",\"properties\":{\"axis\":\"x\"}}}"
+    let doc_old = "{\"type\":\"minecraft:block\",\"result_state\":{\"Name\":\"minecraft:spruce_log\",\"Properties\":{\"axis\":\"z\"}}}"
+    let parsed_new = try { Option.Some(pack.parse_rule(doc_new)?) } catch {
+        xb_worldgen_noise.WorldgenDataError.Io(_) => .None,
+        xb_worldgen_noise.WorldgenDataError.Parse(_) => .None,
+    }
+    let parsed_old = try { Option.Some(pack.parse_rule(doc_old)?) } catch {
+        xb_worldgen_noise.WorldgenDataError.Io(_) => .None,
+        xb_worldgen_noise.WorldgenDataError.Parse(_) => .None,
+    }
+    assert parsed_new.is_some()
+    assert parsed_old.is_some()
+    if parsed_new is .Some(src_n) {
+        assert src_n.fallback_block_name() == .Some("minecraft:oak_log")
+        match src_n.rules[src_n.root.to_u64()] {
+            .Block { props, .. } => {
+                assert props.lookup("axis") == .Some("x")
+            },
+            _ => { assert false },
+        }
+    }
+    if parsed_old is .Some(src_o) {
+        assert src_o.fallback_block_name() == .Some("minecraft:spruce_log")
+        match src_o.rules[src_o.root.to_u64()] {
+            .Block { props, .. } => {
+                assert props.lookup("axis") == .Some("z")
+            },
+            _ => { assert false },
+        }
+    }
+}
+
+test "legacy apply_carving_mask fills lava strictly below y=-54 in overworld" {
+    let blocks = WorldgenBlocks.default_fallback()
+    let chunk = sc_make_solid_chunk(0, 0, BIOME_PLAINS, 64, blocks.stone)
+    let _ = chunk.set_block(2, -60, 3, blocks.bedrock)
+    let _ = chunk.set_block(2, -64, 3, blocks.bedrock)
+    let mask = CarvingMask.new(-63, 312)
+    mask.carve(2, -54, 3)
+    mask.carve(2, -55, 3)
+    mask.carve(2, -60, 3)
+    mask.carve(2, -64, 3)
+    apply_carving_mask(DimensionKind.Overworld, mut chunk, mask, blocks)
+    assert chunk.get_block(2, -54, 3) == blocks.air
+    assert chunk.get_block(2, -55, 3) == blocks.lava
+    assert chunk.get_block(2, -60, 3) == blocks.bedrock
+    assert chunk.get_block(2, -64, 3) == blocks.bedrock
+}
+
+test "aquifer carving mask matches aquifer substance, preserves bedrock, and top_material sets stone_depth_below" {
+    let ok = provide { std.sys.SystemFs } {
+        let exists = try { std.sys.Fs.exists(SC_TEST_VANILLA_DATA)? } catch { std.sys.IoError { .. } => false }
+        if !exists {
+            true
+        } else {
+            try {
+                let noise_pack = xb_worldgen_noise.NoisePack264.load_from_vanilla_data(SC_TEST_VANILLA_DATA)?
+                let rs = xb_worldgen_noise.RandomState264.create(noise_pack, "minecraft:overworld", 123456)?
+                let resolver = sc_make_test_resolver()
+                let blocks = WorldgenBlocks.default_fallback()
+                let grass_id = resolver.resolve_with_props("minecraft:grass_block", Map.new())
+                let mycelium_id = resolver.resolve_with_props("minecraft:mycelium", Map.new())
+                let sys = SurfaceSystem264.from_random_state(mut rs, resolver.blocks.stone, resolver)
+                let rule_pack = SurfaceRulePack.load_from_vanilla_data(SC_TEST_VANILLA_DATA)?
+                let src = rule_pack.parse_settings_rule("overworld")?
+                let rule = CompiledSurfaceRule.compile(src, resolver, sys.noises, -64, 384, 63, 123456, false)
+                let ctx = SurfaceEvalContext.for_rule(rule)
+                let picker = FluidPicker.new(rs.sea_level, blocks.water, blocks.water, blocks.lava, blocks.air)
+                let sc = NoiseChunkScratch.new(picker, rs.aquifer_random)
+                let _ = init_chunk_aquifer_264(rs, 0, 0, blocks.water, blocks.water, blocks.lava, blocks.air, mut sc)
+
+                // Verify top_material writes literal stone_depth_below = 1.
+                let tm_chunk = sc_make_solid_chunk(0, 0, BIOME_PLAINS, 64, blocks.stone)
+                let wg: [i32; 256] = [65; 256]
+                let _ = sys.top_material(mut rule, mut ctx, tm_chunk, wg, 60, 2, 60, 2, false)
+                assert ctx.stone_depth_below == 1
+
+                // Verify full surface_scan_bounds max_prelim covers chunk neighborhood.
+                let opt_surf: Option<view xb_worldgen_noise.CompiledDensity264> = match rs.aquifer_fields.get_view("surface_level") {
+                    .Some(df) => .Some(df),
+                    .None => rs.router_fields.get_view("chunk_surface_level"),
+                }
+                let scan_max = rs.min_y
+                let grid = SampleVolume.chunk(0, 0, rs.min_y, rs.height).aquifer_grid()
+                let z = grid.min_z << 4
+                while z <= (grid.max_z << 4) + 9 {
+                    let x = grid.min_x << 4
+                    while x <= (grid.max_x << 4) + 9 {
+                        let p = match opt_surf {
+                            .Some(df) => xb_worldgen_noise.floor_263_f32(df.compute_cached(x, 0, z, 0.0f32, mut sc.aquifer.prelim_df_cache)),
+                            .None => rs.sea_level,
+                        }
+                        if p > scan_max { scan_max = p }
+                        x += 4
+                    }
+                    z += 4
+                }
+                assert sc.aquifer.skip_sampling_above_y >= scan_max
+
+                // Verify apply_carving_mask_with_aquifer queries aquifer substance, guards bedrock,
+                // and applies top_material to dirt beneath carved grass_block.
+                let chunk = sc_make_solid_chunk(0, 0, BIOME_PLAINS, 70, blocks.stone)
+                let _ = chunk.set_block(4, -60, 4, blocks.bedrock)
+                let _ = chunk.set_block(4, -64, 4, blocks.bedrock)
+                let _ = chunk.set_block(4, 20, 4, blocks.water)
+                let _ = chunk.set_block(4, 41, 4, grass_id)
+                let _ = chunk.set_block(4, 40, 4, blocks.dirt)
+                let mask = CarvingMask.new(-63, 312)
+                mask.carve(4, 41, 4)
+                mask.carve(4, 20, 4)
+                mask.carve(4, 19, 4)
+                mask.carve(4, -54, 4)
+                mask.carve(4, -55, 4)
+                mask.carve(4, -60, 4)
+                mask.carve(4, -64, 4)
+                let prelim: [i32; 256] = [64; 256]
+                let expected_41_opt = sc.aquifer.compute_substance(4, 41, 4, 0.0, rs)
+                let expected_40 = if grass_id != blocks.air {
+                    match expected_41_opt {
+                        .Some(st41) => {
+                            let tm_opt = sys.top_material(
+                                mut rule, mut ctx, chunk, wg, 64, 4, 40, 4, blocks.is_fluid(st41),
+                            )
+                            match tm_opt {
+                                .Some(top) => top,
+                                .None => blocks.dirt,
+                            }
+                        },
+                        .None => blocks.dirt,
+                    }
+                } else {
+                    blocks.dirt
+                }
+                let expected_19 = match sc.aquifer.compute_substance(4, 19, 4, 0.0, rs) {
+                    .Some(st) => st,
+                    .None => blocks.stone,
+                }
+                let expected_m54 = match sc.aquifer.compute_substance(4, -54, 4, 0.0, rs) {
+                    .Some(st) => st,
+                    .None => blocks.stone,
+                }
+                apply_carving_mask_with_aquifer(
+                    DimensionKind.Overworld,
+                    mut chunk,
+                    mask,
+                    blocks,
+                    rs,
+                    mut sc,
+                    blocks.water,
+                    grass_id,
+                    mycelium_id,
+                    sys,
+                    mut rule,
+                    mut ctx,
+                    wg,
+                    prelim,
+                    .None,
+                )
+                assert chunk.get_block(4, 40, 4) == expected_40
+                assert chunk.get_block(4, 19, 4) == expected_19
+                assert chunk.get_block(4, -54, 4) == expected_m54
+                assert chunk.get_block(4, -55, 4) == blocks.lava
+                assert chunk.get_block(4, -60, 4) == blocks.bedrock
+                assert chunk.get_block(4, -64, 4) == blocks.bedrock
+                true
+            } catch {
+                xb_worldgen_noise.WorldgenDataError.Io(_) => false,
+                xb_worldgen_noise.WorldgenDataError.Parse(_) => false,
+            }
+        }
+    }
+    assert ok
+}
+
+test "PerlinSimplex2D ignores noise start offsets across independent samples" {
+    let p_single = PerlinSimplex2D.single_zero(-98765)
+    let o0 = p_single.octaves[0]
+    assert o0.xo != 0.0 || o0.yo != 0.0
+    let p_frozen = PerlinSimplex2D.frozen_temp(12345)
+    let xs: [f64; 6] = [0.25, -17.75, 42.5, 131.125, -256.3, 999.875]
+    let zs: [f64; 6] = [-0.5, 19.25, -83.625, 240.4, 7.1, -512.2]
+    let any_diff = false
+    for i in 0..6 {
+        let x = xs[i]
+        let z = zs[i]
+        let want0 = o0.sample_2d(x, z)
+        let got0 = p_single.sample(x, z)
+        assert got0.to_bits() == want0.to_bits()
+        if got0.to_bits() != o0.sample_2d(x + o0.xo, z + o0.yo).to_bits() {
+            any_diff = true
+        }
+        let want_f = 0.0
+        let inf = p_frozen.highest_freq_in
+        let valf = p_frozen.highest_freq_val
+        for oi in 0..p_frozen.octaves.len() {
+            let oct = p_frozen.octaves[oi]
+            want_f += oct.sample_2d(x * inf, z * inf) * valf
+            inf = inf * 0.5
+            valf = valf * 2.0
+        }
+        assert p_frozen.sample(x, z).to_bits() == want_f.to_bits()
+    }
+    assert any_diff
+}
+
+test "top_material resets stale CompiledSurfaceRule biome specialization" {
+    let resolver = sc_make_test_resolver()
+    let sys = SurfaceSystem264.new(20260930, DimensionKind.Overworld, resolver, false)
+    let packed_ice_id = resolver.resolve_with_props("minecraft:packed_ice", Map.new())
+    let dirt_id = resolver.resolve_with_props("minecraft:dirt", Map.new())
+    assert packed_ice_id != dirt_id
+    let conds: Vec<CondNode> = [CondNode.Biome([BIOME_ERODED_BADLANDS])]
+    let rules: Vec<RuleNode> = [
+        RuleNode.Block { name: "minecraft:packed_ice", props: Map.new() },
+        RuleNode.Condition { if_true: 0u32, then_run: 0u32 },
+        RuleNode.Block { name: "minecraft:dirt", props: Map.new() },
+        RuleNode.Sequence { children: [1u32, 2u32] },
+    ]
+    let src = RuleSource { rules, conds, root: 3u32 }
+    let rule = CompiledSurfaceRule.compile(src, resolver, sys.noises, -64, 384, 63, 12345, false)
+    let ctx = SurfaceEvalContext.for_rule(rule)
+    let plains_chunk = sc_make_solid_chunk(0, 0, BIOME_PLAINS, 64, resolver.blocks.stone)
+    let badlands_chunk = sc_make_solid_chunk(1, 0, BIOME_ERODED_BADLANDS, 64, resolver.blocks.stone)
+    let prelim: [i32; 256] = [60; 256]
+    let wg: [i32; 256] = [65; 256]
+    sys.build_surface(mut rule, mut ctx, mut plains_chunk, prelim, wg)
+    let got = sys.top_material(mut rule, mut ctx, badlands_chunk, wg, 60, 20, 60, 4, false)
+    assert got == .Some(packed_ice_id)
+    assert rule.start_pc == 0u32
+    assert !rule.ow_fast_underground
+    assert !rule.has_deep_noop
+}
+
+test "NoiseChunk264.interpolated_density uses exact Z-X-Y accumulation and signed zero" {
+    let nc = NoiseChunk264 {
+        cx: 0,
+        cz: 0,
+        min_bx: 0,
+        min_bz: 0,
+        min_y: 0,
+        height: 16,
+        cell_width: 4,
+        cell_height: 8,
+        cells_xz: 4,
+        corners_xz: 5,
+        cells_y: 2,
+        corners_y: 3,
+    }
+    let root_rng = xb_rng.RandomSource.xoroshiro(42)
+    let rng = root_rng.fork_positional()
+    let sc = NoiseChunkScratch.new(FluidPicker.new(63, 1u32, 1u32, 2u32, 0u32), rng)
+    let d000: f32 = -0.0f32
+    let d100: f32 = 1.0e7f32
+    let d010: f32 = -1.0e7f32
+    let d110: f32 = 3.3333333f32
+    let d001: f32 = 0.1f32
+    let d101: f32 = -0.3f32
+    let d011: f32 = 7.7f32
+    let d111: f32 = 0.25f32
+    sc.cell_corners[0] = d000
+    sc.cell_corners[15] = d100
+    sc.cell_corners[1] = d010
+    sc.cell_corners[16] = d110
+    sc.cell_corners[3] = d001
+    sc.cell_corners[18] = d101
+    sc.cell_corners[4] = d011
+    sc.cell_corners[19] = d111
+    let xz_inv: f32 = 1.0f32 / 4.0f32
+    let y_inv: f32 = 1.0f32 / 8.0f32
+    for lx in 0u64..4u64 {
+        let ax = lx.to_f32() * xz_inv
+        for lz in 0u64..4u64 {
+            let az = lz.to_f32() * xz_inv
+            let v00 = xb_worldgen_noise.lerp_f32_263(az, d000, d001)
+            let v01 = xb_worldgen_noise.lerp_f32_263(az, d010, d011)
+            let v10 = xb_worldgen_noise.lerp_f32_263(az, d100, d101)
+            let v11 = xb_worldgen_noise.lerp_f32_263(az, d110, d111)
+            let v_0 = xb_worldgen_noise.lerp_f32_263(ax, v00, v10)
+            let v_1 = xb_worldgen_noise.lerp_f32_263(ax, v01, v11)
+            let step = (v_1 - v_0) * y_inv
+            let want = v_0 + step * 0.0f32
+            for ly in 0u64..8u64 {
+                let got = nc.interpolated_density(sc, lx, ly, lz)
+                assert got.to_bits() == want.to_bits()
+                want += step
+            }
+        }
+    }
+}
+
+test "aquifer fallback cache isolation, flat_cache bounds, and base height full grid" {
+    let ok = provide { std.sys.SystemFs } {
+        let exists = try { std.sys.Fs.exists(SC_TEST_VANILLA_DATA)? } catch { std.sys.IoError { .. } => false }
+        if !exists {
+            true
+        } else {
+            try {
+                let noise_pack = xb_worldgen_noise.NoisePack264.load_from_vanilla_data(SC_TEST_VANILLA_DATA)?
+                let rs = xb_worldgen_noise.RandomState264.create(noise_pack, "minecraft:overworld", 20260930)?
+                let blocks = WorldgenBlocks.default_fallback()
+                let picker = FluidPicker.new(rs.sea_level, blocks.water, blocks.water, blocks.lava, blocks.air)
+                let vol = SampleVolume.chunk(0, 0, rs.min_y, rs.height)
+
+                // Poison a reused NoiseAquifer with .None fallback DFs across independent samples.
+                let aq_reused = NoiseAquifer.new(vol, rs.aquifer_random, picker, 80)
+                let xs: [i32; 6] = [1, 5, 11, 14, 3, 9]
+                let ys: [i32; 6] = [12, 35, 58, -12, 47, 2]
+                let zs: [i32; 6] = [2, 13, 7, 15, 0, 10]
+                for i in 0..6 {
+                    let _ = aq_reused.compute_substance_resolved(
+                        xs[i], ys[i], zs[i], -0.5, .None, .None, .None, .None, .None, .None,
+                    )
+                }
+                aq_reused.reset(vol, rs.aquifer_random, picker, 80)
+                let aq_fresh = NoiseAquifer.new(vol, rs.aquifer_random, picker, 80)
+                for i in 0..6 {
+                    let got = aq_reused.compute_substance(xs[i], ys[i], zs[i], -0.5, rs)
+                    let want = aq_fresh.compute_substance(xs[i], ys[i], zs[i], -0.5, rs)
+                    assert got == want
+                }
+
+                // flat_cache_prelim must reject negative and unaligned coordinates.
+                let sc = NoiseChunkScratch.new(picker, rs.aquifer_random)
+                let nc = NoiseChunk264.for_chunk(0, 0, rs)
+                sc.prelim_cache[0] = -9999
+                sc.prelim_valid[0] = true
+                assert nc.flat_cache_prelim(mut sc, rs, 0, 0) == -9999
+                let nx = nc.flat_cache_prelim(mut sc, rs, -1, 0)
+                assert nx == rs.preliminary_surface_level(-1, 0) && nx != -9999
+                let ux = nc.flat_cache_prelim(mut sc, rs, 2, 0)
+                assert ux == rs.preliminary_surface_level(2, 0) && ux != -9999
+                let nz = nc.flat_cache_prelim(mut sc, rs, 0, -3)
+                assert nz == rs.preliminary_surface_level(0, -3) && nz != -9999
+                let uz = nc.flat_cache_prelim(mut sc, rs, 0, 1)
+                assert uz == rs.preliminary_surface_level(0, 1) && uz != -9999
+
+                // get_base_height_264 must scan full SampleVolume.column aquifer_grid bounds.
+                let _ = get_base_height_264(rs, 5, 11, false, blocks.stone, blocks.water, blocks.water, blocks.lava, blocks.air, mut sc)
+                let col_grid = SampleVolume.column(5, 11, rs.min_y, rs.height).aquifer_grid()
+                let opt_surf: Option<view xb_worldgen_noise.CompiledDensity264> = match rs.aquifer_fields.get_view("surface_level") {
+                    .Some(df) => .Some(df),
+                    .None => rs.router_fields.get_view("chunk_surface_level"),
+                }
+                let scan_max = rs.min_y
+                let wz = col_grid.min_z << 4
+                while wz <= (col_grid.max_z << 4) + 9 {
+                    let wx = col_grid.min_x << 4
+                    while wx <= (col_grid.max_x << 4) + 9 {
+                        let p = match opt_surf {
+                            .Some(df) => xb_worldgen_noise.floor_263_f32(df.compute_cached(wx, 0, wz, 0.0f32, mut sc.aquifer.prelim_df_cache)),
+                            .None => rs.sea_level,
+                        }
+                        if p > scan_max { scan_max = p }
+                        wx += 4
+                    }
+                    wz += 4
+                }
+                assert sc.aquifer.skip_sampling_above_y >= scan_max
+                true
+            } catch {
+                xb_worldgen_noise.WorldgenDataError.Io(_) => false,
+                xb_worldgen_noise.WorldgenDataError.Parse(_) => false,
+            }
+        }
+    }
+    assert ok
+}
+
+test "sc_chunk_biome_mask scans all quarts and block cells so shore and mangrove biomes stay live" {
+    let resolver = sc_make_test_resolver()
+    let sys = SurfaceSystem264.new(-123456789012345, DimensionKind.Overworld, resolver, false)
+    let sand_id = resolver.resolve_with_props("minecraft:sand", Map.new())
+    let mud_id = resolver.resolve_with_props("minecraft:mud", Map.new())
+    let dirt_id = resolver.resolve_with_props("minecraft:dirt", Map.new())
+    let conds: Vec<CondNode> = [
+        CondNode.Biome([BIOME_BEACH]),
+        CondNode.Biome([BIOME_MANGROVE_SWAMP]),
+    ]
+    let rules: Vec<RuleNode> = [
+        RuleNode.Block { name: "minecraft:sand", props: Map.new() },
+        RuleNode.Condition { if_true: 0u32, then_run: 0u32 },
+        RuleNode.Block { name: "minecraft:mud", props: Map.new() },
+        RuleNode.Condition { if_true: 1u32, then_run: 2u32 },
+        RuleNode.Block { name: "minecraft:dirt", props: Map.new() },
+        RuleNode.Sequence { children: [1u32, 3u32, 4u32] },
+    ]
+    let src = RuleSource { rules, conds, root: 5u32 }
+    let rule = CompiledSurfaceRule.compile(src, resolver, sys.noises, -64, 384, 63, -123456789012345, false)
+    let ctx = SurfaceEvalContext.for_rule(rule)
+    let prelim: [i32; 256] = [40; 256]
+    let wg: [i32; 256] = [65; 256]
+
+    // First row (qy=0, qz=0) holds only plains; beach and mangrove_swamp live in later quarts.
+    let chunk = sc_make_solid_chunk(0, 0, BIOME_PLAINS, 64, resolver.blocks.stone)
+    for si in 0u64..24u64 {
+        for qy in 0u64..4u64 {
+            let _ = chunk.sections[si].set_biome(3u64, qy, 2u64, BIOME_BEACH)
+            let _ = chunk.sections[si].set_biome(2u64, qy, 3u64, BIOME_MANGROVE_SWAMP)
+        }
+    }
+    let (lo, hi, single) = sc_chunk_biome_mask(chunk)
+    assert single == std.u32.MAX
+    assert sc_mask_has_biome(lo, hi, BIOME_PLAINS)
+    assert sc_mask_has_biome(lo, hi, BIOME_BEACH)
+    assert sc_mask_has_biome(lo, hi, BIOME_MANGROVE_SWAMP)
+    sys.build_surface(mut rule, mut ctx, mut chunk, prelim, wg)
+    assert chunk.get_block(1u64, 64, 1u64) == dirt_id
+    assert chunk.get_block(13u64, 64, 9u64) == sand_id
+    assert chunk.get_block(9u64, 64, 13u64) == mud_id
+
+    // Reverse case: qz=0 is beach while qz=3 is forest; must not collapse to single_biome=beach.
+    let rev_chunk = sc_make_solid_chunk(0, 0, BIOME_BEACH, 64, resolver.blocks.stone)
+    for si in 0u64..24u64 {
+        for qy in 0u64..4u64 {
+            for qx in 0u64..4u64 {
+                let _ = rev_chunk.sections[si].set_biome(qx, qy, 3u64, BIOME_FOREST)
+            }
+        }
+    }
+    sys.build_surface(mut rule, mut ctx, mut rev_chunk, prelim, wg)
+    assert rev_chunk.get_block(1u64, 64, 1u64) == sand_id
+    assert rev_chunk.get_block(14u64, 64, 14u64) == dirt_id
+
+    // Non-quart (4096-cell) biome palette: mangrove_swamp only at cell 255 (>= 64).
+    let nq_chunk = sc_make_solid_chunk(0, 0, BIOME_PLAINS, 64, resolver.blocks.stone)
+    let cells: Vec<u32> = Vec.with_capacity(4096)
+    for i in 0u64..4096u64 {
+        cells.push(if i == 255u64 { BIOME_MANGROVE_SWAMP } else { BIOME_PLAINS })
+    }
+    nq_chunk.sections[8].biomes = xb_world_core.BiomePalette.from_cells(cells.view_of())
+    assert !nq_chunk.sections[8].biomes.is_quart()
+    let (nq_lo, nq_hi, nq_single) = sc_chunk_biome_mask(nq_chunk)
+    assert nq_single == std.u32.MAX
+    assert sc_mask_has_biome(nq_lo, nq_hi, BIOME_PLAINS)
+    assert sc_mask_has_biome(nq_lo, nq_hi, BIOME_MANGROVE_SWAMP)
+}
+
+test "build_surface and top_material apply in-chunk Voronoi biome zoom" {
+    let seed: i64 = -123456789012345
+    let zseed = xb_worldgen_noise.obfuscate_seed(seed)
+    let resolver = sc_make_test_resolver()
+    let sys = SurfaceSystem264.new(seed, DimensionKind.Overworld, resolver, false)
+    let sand_id = resolver.resolve_with_props("minecraft:sand", Map.new())
+    let dirt_id = resolver.resolve_with_props("minecraft:dirt", Map.new())
+    let conds: Vec<CondNode> = [CondNode.Biome([BIOME_BEACH])]
+    let rules: Vec<RuleNode> = [
+        RuleNode.Block { name: "minecraft:sand", props: Map.new() },
+        RuleNode.Condition { if_true: 0u32, then_run: 0u32 },
+        RuleNode.Block { name: "minecraft:dirt", props: Map.new() },
+        RuleNode.Sequence { children: [1u32, 2u32] },
+    ]
+    let src = RuleSource { rules, conds, root: 3u32 }
+    let rule = CompiledSurfaceRule.compile(src, resolver, sys.noises, -64, 384, 63, seed, false)
+    let ctx = SurfaceEvalContext.for_rule(rule)
+
+    let found = false
+    let target_lx: u64 = 0u64
+    let target_lz: u64 = 0u64
+    let target_qx: u64 = 0u64
+    let target_qz: u64 = 0u64
+    for lz in 4u64..12u64 {
+        if found { break }
+        for lx in 4u64..12u64 {
+            let (qx, _, qz) = xb_worldgen_noise.zoom_quart_264(zseed, lx.to_i32(), 64, lz.to_i32())
+            if qx != (lx >> 2).to_i32() || qz != (lz >> 2).to_i32() {
+                target_lx = lx
+                target_lz = lz
+                target_qx = qx.to_u64()
+                target_qz = qz.to_u64()
+                found = true
+                break
+            }
+        }
+    }
+    assert found
+
+    let chunk = sc_make_solid_chunk(0, 0, BIOME_FOREST, 64, resolver.blocks.stone)
+    for si in 0u64..24u64 {
+        for qy in 0u64..4u64 {
+            let _ = chunk.sections[si].set_biome(target_qx, qy, target_qz, BIOME_BEACH)
+        }
+    }
+    let prelim: [i32; 256] = [40; 256]
+    let wg: [i32; 256] = [65; 256]
+    sys.build_surface(mut rule, mut ctx, mut chunk, prelim, wg)
+    assert chunk.get_block(target_lx, 64, target_lz) == sand_id
+    assert sys.top_material(mut rule, mut ctx, chunk, wg, 40, target_lx.to_i32(), 64, target_lz.to_i32(), false) == .Some(sand_id)
+
+    let checked_plain = false
+    for lz in 4u64..12u64 {
+        if checked_plain { break }
+        for lx in 4u64..12u64 {
+            let (qx, _, qz) = xb_worldgen_noise.zoom_quart_264(zseed, lx.to_i32(), 64, lz.to_i32())
+            if qx.to_u64() != target_qx || qz.to_u64() != target_qz {
+                assert chunk.get_block(lx, 64, lz) == dirt_id
+                checked_plain = true
+                break
+            }
+        }
+    }
+    assert checked_plain
+}
+
+test "surface air writes lower the column height used by later steep conditions" {
+    let seed: i64 = -123456789012345
+    let resolver = sc_make_test_resolver()
+    let sys = SurfaceSystem264.new(seed, DimensionKind.Overworld, resolver, false)
+    let air_id = resolver.blocks.air
+    let dirt_id = resolver.resolve_with_props("minecraft:dirt", Map.new())
+    let conds: Vec<CondNode> = [
+        CondNode.YAbove {
+            anchor: SurfaceVerticalAnchor.Absolute(64),
+            surface_depth_multiplier: 0,
+            add_stone_depth: false,
+        },
+        CondNode.Steep,
+    ]
+    let rules: Vec<RuleNode> = [
+        RuleNode.Block { name: "minecraft:air", props: Map.new() },
+        RuleNode.Block { name: "minecraft:sand", props: Map.new() },
+        RuleNode.Block { name: "minecraft:dirt", props: Map.new() },
+        RuleNode.Condition { if_true: 0u32, then_run: 0u32 },
+        RuleNode.Condition { if_true: 1u32, then_run: 1u32 },
+        RuleNode.Sequence { children: [3u32, 4u32, 2u32] },
+    ]
+    let src = RuleSource { rules, conds, root: 5u32 }
+    let rule = CompiledSurfaceRule.compile(src, resolver, sys.noises, -64, 384, 63, seed, false)
+    let ctx = SurfaceEvalContext.for_rule(rule)
+
+    // (2,2) and (3,2) stay at the chunk surface; (3,2) is one block lower and
+    // (4,2) is two blocks lower so the steep test distinguishes 64 from 65.
+    let chunk = sc_make_solid_chunk(0, 0, BIOME_PLAINS, 64, resolver.blocks.stone)
+    let _ = chunk.set_block(3u64, 64, 2u64, air_id)
+    let _ = chunk.set_block(3u64, 63, 2u64, air_id)
+    let _ = chunk.set_block(3u64, 62, 2u64, air_id)
+    let _ = chunk.set_block(4u64, 64, 2u64, air_id)
+    let _ = chunk.set_block(4u64, 63, 2u64, air_id)
+    let _ = chunk.set_block(4u64, 62, 2u64, air_id)
+    let _ = chunk.set_block(4u64, 61, 2u64, air_id)
+    let wg = compute_world_surface_wg(chunk, air_id)
+    assert wg[2 * 16 + 2] == 65
+    assert wg[2 * 16 + 3] == 62
+    assert wg[2 * 16 + 4] == 61
+    let prelim: [i32; 256] = [64; 256]
+    sys.build_surface(mut rule, mut ctx, mut chunk, prelim, wg)
+    // (2,2) top became air, lowering its height to 64; that makes (3,2) not steep.
+    assert chunk.get_block(2u64, 64, 2u64) == air_id
+    assert chunk.get_block(3u64, 61, 2u64) == dirt_id
+    assert chunk.get_block(4u64, 60, 2u64) == dirt_id
+}

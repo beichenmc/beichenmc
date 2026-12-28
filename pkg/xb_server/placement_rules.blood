@@ -306,20 +306,15 @@ pub fn pr_can_survive_live(
 /// and `xb_blocks.live_plan_and_place_on_level`.
 /// Uses real registry, clicked face/cursor, inside flag, player pose/yaw/pitch,
 /// secondary action, waterlogging, replaceability, and diff-based acks/sounds.
-/// MenuCore should route `wi_place_block_item` here (with `emit_item_used_adv: true`).
-pub fn pr_place_block_live(
+/// Return the plan without mutating the target so listeners can veto it.
+priv fn pr_plan_block_live(
     mut srv: ServerState,
-    mut s: Session,
+    s: Session,
     uio: xb_proto.UseItemOn,
-    slot_idx: u64,
     item_name: str,
-    emit_item_used_adv: bool,
-) -> bool needs { std.sys.Fs, xb_net.NetTransport } {
-    if item_name == "" || item_name == "minecraft:air" || slot_idx >= s.inventory.slots.len() {
-        return false
-    }
+) -> Option<(xb_blocks.OplpPlan, str)> needs { std.sys.Fs, xb_net.NetTransport } {
     if !s6_live_ensure(mut srv) {
-        return false
+        return .None
     }
     let clicked_pos = uio.block_hit.pos
     let face_dir = wi_face_direction(uio.block_hit.direction)
@@ -333,7 +328,6 @@ pub fn pr_place_block_live(
         ensure_chunk_loaded(mut srv, adj_pos.offset_dir(bed_dir, 1).chunk_pos())
     }
 
-    let adv_held = xb_menu.clone_stack(s.inventory.slots[slot_idx])
     let input = xb_blocks.LivePlacementInput {
         clicked_pos,
         face: face_dir.index().to_i32(),
@@ -354,10 +348,10 @@ pub fn pr_place_block_live(
         block_name: "",
     }
     let env = s6_live_env(srv)
-    let .Some(facts) = std.mem.replace(mut srv.stage6.obu_facts, .None) else { return false }
+    let .Some(facts) = std.mem.replace(mut srv.stage6.obu_facts, .None) else { return .None }
     let .Some(lvl) = std.mem.replace(mut srv.stage6.obu_level, .None) else {
         srv.stage6.obu_facts = .Some(move facts)
-        return false
+        return .None
     }
     let world_in = std.mem.replace(mut srv.world, xb_world_core.WorldMap.new())
     xb_blocks.obu_live_swap_in_world(mut lvl, move world_in)
@@ -369,8 +363,32 @@ pub fn pr_place_block_live(
         pr_weather_thundering(srv),
     )
     xb_blocks.obu_live_set_fire_env(mut lvl, env, false, true)
-    let (accepted, target, placed_state, merged_existing, _) =
-        xb_blocks.live_plan_and_place_on_level(mut lvl, facts, input)
+    let planned = xb_blocks.live_plan_on_level(mut lvl, facts, input)
+    srv.world = xb_blocks.obu_live_swap_out_world(mut lvl)
+    srv.stage6.obu_facts = .Some(move facts)
+    srv.stage6.obu_level = .Some(move lvl)
+    move planned
+}
+
+priv fn pr_place_block_live(
+    mut srv: ServerState,
+    mut s: Session,
+    slot_idx: u64,
+    item_name: str,
+    plan: xb_blocks.OplpPlan,
+    block_name: str,
+) -> bool needs { std.sys.Fs, xb_net.NetTransport } {
+    let adv_held = xb_menu.clone_stack(s.inventory.slots[slot_idx])
+    let target = xb_math.BlockPos.new(plan.px, plan.py, plan.pz)
+    let .Some(facts) = std.mem.replace(mut srv.stage6.obu_facts, .None) else { return false }
+    let .Some(lvl) = std.mem.replace(mut srv.stage6.obu_level, .None) else {
+        srv.stage6.obu_facts = .Some(move facts)
+        return false
+    }
+    let world_in = std.mem.replace(mut srv.world, xb_world_core.WorldMap.new())
+    xb_blocks.obu_live_swap_in_world(mut lvl, move world_in)
+    let (accepted, placed_state, merged_existing) =
+        xb_blocks.live_apply_plan_on_level(mut lvl, facts, plan, block_name)
     let world_out = xb_blocks.obu_live_swap_out_world(mut lvl)
     srv.world = move world_out
     let changes = xb_blocks.obu_live_take_changes(mut lvl)
@@ -381,13 +399,7 @@ pub fn pr_place_block_live(
     srv.stage6.obu_level = .Some(move lvl)
 
     if !accepted {
-        // Announce real states to the predicting sender only so peers avoid duplicate unchanged updates.
-        if srv.world.get_chunk_view(clicked_pos.chunk_pos()).is_some() {
-            stage6_broadcast_block_update_for_sender(mut srv, s.conn_id.raw, clicked_pos, srv.world.get_block(clicked_pos))
-        }
-        if srv.world.get_chunk_view(adj_pos.chunk_pos()).is_some() {
-            stage6_broadcast_block_update_for_sender(mut srv, s.conn_id.raw, adj_pos, srv.world.get_block(adj_pos))
-        }
+        dp_send_block_update_to(mut srv, s.conn_id, target)
         return false
     }
 
@@ -504,9 +516,7 @@ pub fn pr_place_block_live(
         s.entity_id,
     )
     adv_on_placed_block_session(mut srv, s, target, adv_held)
-    if emit_item_used_adv {
-        adv_on_item_used_on_block_session(mut srv, s, target, adv_held)
-    }
+    adv_on_item_used_on_block_session(mut srv, s, target, adv_held)
     if s.vitals.gamemode != .Creative {
         adv_on_inventory_changed_session(mut srv, s, slot_idx.to_i64())
     }

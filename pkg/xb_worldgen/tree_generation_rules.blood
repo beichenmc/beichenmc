@@ -1,0 +1,590 @@
+/// Tree feature size evaluation, clipping, tag-aware position checks,
+/// rule-based below-trunk evaluation, provider-backed foliage height sampling,
+/// and exact mangrove root placement for MC 26.4.1.
+/// Pure package (`caps: []`), shared by `feature_trees.blood`.
+namespace xb_worldgen
+
+/// Pre-resolved block-tag indices for a tree placement call.
+@derive(Copy, Eq, Show)
+pub struct TreeTagIds {
+    pub active: bool,
+    pub has_replaceable: bool,
+    pub replaceable_tag: u32,
+    pub has_logs: bool,
+    pub logs_tag: u32,
+    pub has_leaves: bool,
+    pub leaves_tag: u32,
+    pub has_can_grow_through: bool,
+    pub can_grow_through_set_idx: u32,
+}
+
+pub fn ft_tree_tag_ids_empty() -> TreeTagIds {
+    TreeTagIds {
+        active: false,
+        has_replaceable: false,
+        replaceable_tag: 0u32,
+        has_logs: false,
+        logs_tag: 0u32,
+        has_leaves: false,
+        leaves_tag: 0u32,
+        has_can_grow_through: false,
+        can_grow_through_set_idx: 0u32,
+    }
+}
+
+pub fn ft_tree_tag_ids_from_pack(tags: BlockTagTable, trunk: TrunkPlacerDef) -> TreeTagIds {
+    let rep_opt = tags.find_tag("minecraft:replaceable_by_trees")
+    let has_rep = match rep_opt {
+        .Some(ti) => ti.to_u64() < tags.tag_lens.len() && tags.tag_lens[ti.to_u64()] > 0u32,
+        .None => false,
+    }
+    let logs_opt = tags.find_tag("minecraft:logs")
+    let has_logs = match logs_opt {
+        .Some(ti) => ti.to_u64() < tags.tag_lens.len() && tags.tag_lens[ti.to_u64()] > 0u32,
+        .None => false,
+    }
+    let leaves_opt = tags.find_tag("minecraft:leaves")
+    let has_leaves = match leaves_opt {
+        .Some(ti) => ti.to_u64() < tags.tag_lens.len() && tags.tag_lens[ti.to_u64()] > 0u32,
+        .None => false,
+    }
+    TreeTagIds {
+        active: true,
+        has_replaceable: has_rep,
+        replaceable_tag: rep_opt ?? 0u32,
+        has_logs,
+        logs_tag: logs_opt ?? 0u32,
+        has_leaves,
+        leaves_tag: leaves_opt ?? 0u32,
+        has_can_grow_through: trunk.has_can_grow_through,
+        can_grow_through_set_idx: trunk.can_grow_through_set_idx,
+    }
+}
+
+/// Checks whether `state` belongs to the decoded `BlockSetDef` at `set_idx`.
+pub fn ft_block_set_matches_state(
+    r: Region3x3,
+    block_sets: [BlockSetDef],
+    block_set_states: [u32],
+    tags: BlockTagTable,
+    set_idx: u32,
+    state: u32,
+) -> bool {
+    let si = set_idx.to_u64()
+    if si >= block_sets.len() {
+        return false
+    }
+    match block_sets[si].kind {
+        .Empty => false,
+        .Tag => tags.contains_id(block_sets[si].tag_idx, state),
+        .Blocks => {
+            let start = block_sets[si].blocks_start.to_u64()
+            let count = block_sets[si].blocks_count.to_u64()
+            let target_block: i64 = if r.resolver.registry is .Some(reg) {
+                match reg.state_by_id(state) {
+                    .Some(sr) => sr.block_id.to_i64(),
+                    .None => -1i64,
+                }
+            } else {
+                -1i64
+            }
+            for i in 0u64..count {
+                if start + i < block_set_states.len() {
+                    let cand = block_set_states[start + i]
+                    if cand == state {
+                        return true
+                    }
+                    if target_block >= 0i64 {
+                        if r.resolver.registry is .Some(reg) {
+                            if reg.state_by_id(cand) is .Some(csr) {
+                                if csr.block_id.to_i64() == target_block {
+                                    return true
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            false
+        },
+    }
+}
+
+/// Exact `TreeFeature.validTreePos` / `UpwardsBranchingTrunkPlacer.validTreePos`,
+/// preferring loaded `minecraft:replaceable_by_trees` and `can_grow_through`.
+pub fn ft_tree_valid_pos_tagged(
+    r: Region3x3,
+    state: u32,
+    allow_mangrove_roots: bool,
+    tags: BlockTagTable,
+    tag_ids: TreeTagIds,
+    block_sets: [BlockSetDef],
+    block_set_states: [u32],
+) -> bool {
+    if allow_mangrove_roots && tag_ids.active && tag_ids.has_can_grow_through {
+        if ft_block_set_matches_state(r, block_sets, block_set_states, tags, tag_ids.can_grow_through_set_idx, state) {
+            return true
+        }
+    }
+    if tag_ids.active && tag_ids.has_replaceable {
+        if r.resolver.is_air(state) || tags.contains_id(tag_ids.replaceable_tag, state) {
+            return true
+        }
+        if allow_mangrove_roots && !tag_ids.has_can_grow_through {
+            return td_valid_tree_pos(r, state, true)
+        }
+        return false
+    }
+    td_valid_tree_pos(r, state, allow_mangrove_roots)
+}
+
+/// Exact `TrunkPlacer.isFree`: `validTreePos` or `#minecraft:logs`.
+pub fn ft_tree_is_free_tagged(
+    r: Region3x3,
+    x: i32,
+    y: i32,
+    z: i32,
+    allow_mangrove_roots: bool,
+    tags: BlockTagTable,
+    tag_ids: TreeTagIds,
+    block_sets: [BlockSetDef],
+    block_set_states: [u32],
+) -> bool {
+    let st = r.get_block(x, y, z)
+    if ft_tree_valid_pos_tagged(r, st, allow_mangrove_roots, tags, tag_ids, block_sets, block_set_states) {
+        return true
+    }
+    if tag_ids.active && tag_ids.has_logs {
+        tags.contains_id(tag_ids.logs_tag, st)
+    } else {
+        td_is_log_state(r, st)
+    }
+}
+
+/// Exact `TreeFeature.isAirOrLeaves` using loaded `#minecraft:leaves` when present.
+pub fn ft_tree_is_air_or_leaves_tagged(
+    r: Region3x3,
+    x: i32,
+    y: i32,
+    z: i32,
+    tags: BlockTagTable,
+    tag_ids: TreeTagIds,
+) -> bool {
+    let st = r.get_block(x, y, z)
+    if r.resolver.is_air(st) {
+        return true
+    }
+    if tag_ids.active && tag_ids.has_leaves {
+        tags.contains_id(tag_ids.leaves_tag, st)
+    } else {
+        r.is_leaf_state(st)
+    }
+}
+
+/// Exact `FeatureSize.getSizeAtHeight` matching `featuresize.rs`.
+pub fn ft_feature_size_get_size_at_height(fs: FeatureSizeDef, tree_height: i32, yo: i32) -> i32 {
+    match fs.kind {
+        .TwoLayers => {
+            if yo < fs.limit {
+                fs.lower_size
+            } else {
+                fs.upper_size
+            }
+        },
+        .ThreeLayers => {
+            if yo < fs.limit {
+                fs.lower_size
+            } else if yo >= tree_height - fs.upper_limit {
+                fs.upper_size
+            } else {
+                fs.middle_size
+            }
+        },
+    }
+}
+
+/// Vanilla default `FeatureSizeDef` used when `minimum_size` data is absent.
+pub fn ft_default_feature_size_for_trunk(trunk: TrunkPlacerDef) -> FeatureSizeDef {
+    match trunk.kind {
+        .DarkOak => FeatureSizeDef {
+            kind: .ThreeLayers,
+            limit: 1,
+            upper_limit: 1,
+            lower_size: 0,
+            middle_size: 1,
+            upper_size: 2,
+            has_min_clipped_height: false,
+            min_clipped_height: 0,
+        },
+        .Fancy => FeatureSizeDef {
+            kind: .TwoLayers,
+            limit: 0,
+            upper_limit: 0,
+            lower_size: 0,
+            middle_size: 0,
+            upper_size: 0,
+            has_min_clipped_height: true,
+            min_clipped_height: 4,
+        },
+        .Forking | .Cherry => FeatureSizeDef {
+            kind: .TwoLayers,
+            limit: 1,
+            upper_limit: 0,
+            lower_size: 0,
+            middle_size: 0,
+            upper_size: 2,
+            has_min_clipped_height: false,
+            min_clipped_height: 0,
+        },
+        .MegaJungle | .Giant => FeatureSizeDef {
+            kind: .TwoLayers,
+            limit: 1,
+            upper_limit: 0,
+            lower_size: 1,
+            middle_size: 0,
+            upper_size: 2,
+            has_min_clipped_height: false,
+            min_clipped_height: 0,
+        },
+        .UpwardsBranching => FeatureSizeDef {
+            kind: .TwoLayers,
+            limit: 2,
+            upper_limit: 0,
+            lower_size: 0,
+            middle_size: 0,
+            upper_size: 2,
+            has_min_clipped_height: false,
+            min_clipped_height: 0,
+        },
+        _ => FeatureSizeDef {
+            kind: .TwoLayers,
+            limit: 1,
+            upper_limit: 0,
+            lower_size: 0,
+            middle_size: 0,
+            upper_size: 1,
+            has_min_clipped_height: false,
+            min_clipped_height: 0,
+        },
+    }
+}
+
+/// Vanilla default `FeatureSizeDef` using both trunk and foliage kinds.
+pub fn ft_default_feature_size(trunk: TrunkPlacerDef, foliage: FoliagePlacerDef) -> FeatureSizeDef {
+    match trunk.kind {
+        .Straight => match foliage.kind {
+            .Spruce | .Pine => FeatureSizeDef {
+                kind: .TwoLayers,
+                limit: 2,
+                upper_limit: 0,
+                lower_size: 0,
+                middle_size: 0,
+                upper_size: 2,
+                has_min_clipped_height: false,
+                min_clipped_height: 0,
+            },
+            _ => ft_default_feature_size_for_trunk(trunk),
+        },
+        _ => ft_default_feature_size_for_trunk(trunk),
+    }
+}
+
+/// Resolves data-backed `minimum_size` when loaded, else falls back to Vanilla defaults.
+pub fn ft_resolve_tree_feature_size(
+    config: TreeConfigDef,
+    feature_sizes: [FeatureSizeDef],
+) -> FeatureSizeDef {
+    if config.has_minimum_size && config.minimum_size_idx.to_u64() < feature_sizes.len() {
+        feature_sizes[config.minimum_size_idx.to_u64()]
+    } else {
+        ft_default_feature_size(config.trunk, config.foliage)
+    }
+}
+
+/// Exact `TreeFeature.doPlace` clip acceptance check.
+pub fn ft_tree_can_use_clipped_height(
+    tree_height: i32,
+    clipped_height: i32,
+    fs: FeatureSizeDef,
+) -> bool {
+    if clipped_height >= tree_height {
+        true
+    } else {
+        fs.has_min_clipped_height && clipped_height >= fs.min_clipped_height
+    }
+}
+
+/// Exact `TreeFeature.getMaxFreeTreeHeight` returning `y - 2` on obstruction or `max_tree_height`.
+pub fn ft_max_free_tree_height_tagged(
+    r: Region3x3,
+    tree_pos: xb_math.BlockPos,
+    max_tree_height: i32,
+    fs: FeatureSizeDef,
+    ignore_vines: bool,
+    allow_mangrove_roots: bool,
+    tags: BlockTagTable,
+    tag_ids: TreeTagIds,
+    block_sets: [BlockSetDef],
+    block_set_states: [u32],
+) -> i32 {
+    let y: i32 = 0
+    while y <= max_tree_height + 1 {
+        let rad = ft_feature_size_get_size_at_height(fs, max_tree_height, y)
+        let dx = -rad
+        while dx <= rad {
+            let dz = -rad
+            while dz <= rad {
+                let wx = tree_pos.x + dx
+                let wy = tree_pos.y + y
+                let wz = tree_pos.z + dz
+                if !ft_tree_is_free_tagged(r, wx, wy, wz, allow_mangrove_roots, tags, tag_ids, block_sets, block_set_states)
+                    || (!ignore_vines && td_is_vine_state(r, r.get_block(wx, wy, wz))) {
+                    return y - 2
+                }
+                dz += 1
+            }
+            dx += 1
+        }
+        y += 1
+    }
+    max_tree_height
+}
+
+/// Exact `FoliagePlacer.foliageHeight` sampling `IntProvider` fields when decoded.
+pub fn ft_tree_foliage_height(
+    foliage: FoliagePlacerDef,
+    tree_height: i32,
+    int_arena: IntProviderArena,
+    mut rng: xb_rng.WorldgenRandom,
+) -> i32 {
+    match foliage.kind {
+        .Acacia => 0,
+        .DarkOak => 4,
+        .Spruce => {
+            let th = if foliage.has_height_ip {
+                int_arena.sample(foliage.height_ip, mut rng)
+            } else {
+                foliage.height
+            }
+            std.num.max(4, tree_height - th)
+        },
+        .MegaPine => int_arena.sample(foliage.crown_height_ip, mut rng),
+        .Pine | .RandomSpread | .Poplar | .Cherry => {
+            if foliage.has_height_ip {
+                int_arena.sample(foliage.height_ip, mut rng)
+            } else {
+                foliage.height
+            }
+        },
+        _ => foliage.height,
+    }
+}
+
+/// Evaluates `below_trunk_provider` as `getOptionalState` when rule-based pack data is present,
+/// or guards legacy `.RuleBased(0)` so soil is never overwritten with air.
+pub fn ft_tree_eval_below_trunk(
+    r: Region3x3,
+    x: i32,
+    y: i32,
+    z: i32,
+    below_trunk_provider_idx: u32,
+    state_arena: StateProviderArena,
+    use_pack_below: bool,
+    rule_based_providers: [RuleBasedStateDef],
+    rule_based_provider_map: Map<u32, u32>,
+    pred_arena: BlockPredicateArena,
+    tags: BlockTagTable,
+    mut rng: xb_rng.WorldgenRandom,
+) -> Option<u32> {
+    if use_pack_below {
+        if rule_based_provider_map.lookup(below_trunk_provider_idx) is .Some(def_idx) {
+            let di = def_idx.to_u64()
+            if di < rule_based_providers.len() {
+                let rlen = rule_based_providers[di].rules.len()
+                for ri in 0u64..rlen {
+                    let rule = rule_based_providers[di].rules[ri]
+                    if pred_arena.test(rule.predicate_idx, r, tags, x, y, z) {
+                        return .Some(state_arena.get_state_with_resolver(rule.provider_idx, r.resolver, mut rng, x, y, z))
+                    }
+                }
+                if rule_based_providers[di].has_fallback {
+                    let fb_idx = rule_based_providers[di].fallback_provider_idx
+                    return .Some(state_arena.get_state_with_resolver(fb_idx, r.resolver, mut rng, x, y, z))
+                }
+                return .None
+            }
+        }
+        return .Some(state_arena.get_state_with_resolver(below_trunk_provider_idx, r.resolver, mut rng, x, y, z))
+    }
+    let cur = r.get_block(x, y, z)
+    if !td_is_soil_beneath_target(r, cur) {
+        return .None
+    }
+    let ni = below_trunk_provider_idx.to_u64()
+    if ni < state_arena.nodes.len() {
+        match state_arena.nodes[ni] {
+            .RuleBased(fb) => {
+                if fb == 0u32 || fb == r.resolver.blocks.air {
+                    return .Some(r.resolver.blocks.dirt)
+                }
+                return .Some(fb)
+            },
+            _ => {},
+        }
+    }
+    .Some(state_arena.get_state_with_resolver(below_trunk_provider_idx, r.resolver, mut rng, x, y, z))
+}
+
+priv fn ft_mangrove_can_place_root(
+    r: Region3x3,
+    x: i32,
+    y: i32,
+    z: i32,
+    can_grow_through_set_idx: u32,
+    block_sets: [BlockSetDef],
+    block_set_states: [u32],
+    tags: BlockTagTable,
+    tag_ids: TreeTagIds,
+) -> bool {
+    let st = r.get_block(x, y, z)
+    if ft_tree_valid_pos_tagged(r, st, false, tags, tag_ids, block_sets, block_set_states) {
+        return true
+    }
+    ft_block_set_matches_state(r, block_sets, block_set_states, tags, can_grow_through_set_idx, st)
+}
+
+priv fn ft_mangrove_potential_roots(
+    pos: xb_math.BlockPos,
+    prev_dir_horiz: i32,
+    root_origin: xb_math.BlockPos,
+    max_root_width: i32,
+    random_skew_chance: f32,
+    mut rng: xb_rng.WorldgenRandom,
+) -> (xb_math.BlockPos, xb_math.BlockPos, bool) {
+    let (dx, dz) = td_dir_step_xz(prev_dir_horiz)
+    let below = xb_math.BlockPos.new(pos.x, pos.y - 1, pos.z)
+    let next_to = xb_math.BlockPos.new(pos.x + dx, pos.y, pos.z + dz)
+    let ax = if pos.x - root_origin.x < 0 { root_origin.x - pos.x } else { pos.x - root_origin.x }
+    let ay = if pos.y - root_origin.y < 0 { root_origin.y - pos.y } else { pos.y - root_origin.y }
+    let az = if pos.z - root_origin.z < 0 { root_origin.z - pos.z } else { pos.z - root_origin.z }
+    let width = ax + ay + az
+    if width > max_root_width - 3 && width <= max_root_width {
+        if rng.next_float() < random_skew_chance {
+            (below, xb_math.BlockPos.new(next_to.x, next_to.y - 1, next_to.z), true)
+        } else {
+            (below, below, false)
+        }
+    } else if width > max_root_width {
+        (below, below, false)
+    } else if rng.next_float() < random_skew_chance {
+        (below, below, false)
+    } else if rng.next_bool() {
+        (next_to, next_to, false)
+    } else {
+        (below, below, false)
+    }
+}
+
+priv fn ft_mangrove_simulate_roots(
+    r: Region3x3,
+    root_pos: xb_math.BlockPos,
+    dir_horiz: i32,
+    root_origin: xb_math.BlockPos,
+    mut root_positions: Vec<xb_math.BlockPos>,
+    layer: i32,
+    mr: MangroveRootPlacerDef,
+    block_sets: [BlockSetDef],
+    block_set_states: [u32],
+    tags: BlockTagTable,
+    tag_ids: TreeTagIds,
+    mut rng: xb_rng.WorldgenRandom,
+) -> bool {
+    if layer >= mr.max_root_length || root_positions.len().to_i32() > mr.max_root_length {
+        return false
+    }
+    let (p0, p1, has_second) = ft_mangrove_potential_roots(
+        root_pos, dir_horiz, root_origin, mr.max_root_width, mr.random_skew_chance, mut rng,
+    )
+    if ft_mangrove_can_place_root(r, p0.x, p0.y, p0.z, mr.can_grow_through_set_idx, block_sets, block_set_states, tags, tag_ids) {
+        root_positions.push(p0)
+        if !ft_mangrove_simulate_roots(r, p0, dir_horiz, root_origin, mut root_positions, layer + 1, mr, block_sets, block_set_states, tags, tag_ids, mut rng) {
+            return false
+        }
+    }
+    if has_second {
+        if ft_mangrove_can_place_root(r, p1.x, p1.y, p1.z, mr.can_grow_through_set_idx, block_sets, block_set_states, tags, tag_ids) {
+            root_positions.push(p1)
+            if !ft_mangrove_simulate_roots(r, p1, dir_horiz, root_origin, mut root_positions, layer + 1, mr, block_sets, block_set_states, tags, tag_ids, mut rng) {
+                return false
+            }
+        }
+    }
+    true
+}
+
+/// Exact `MangroveRootPlacer.placeRoots` matching `roots.rs`.
+pub fn ft_place_mangrove_roots_exact(
+    mut r: Region3x3,
+    origin: xb_math.BlockPos,
+    trunk_origin: xb_math.BlockPos,
+    config: TreeConfigDef,
+    mr: MangroveRootPlacerDef,
+    state_arena: StateProviderArena,
+    block_sets: [BlockSetDef],
+    block_set_states: [u32],
+    tags: BlockTagTable,
+    tag_ids: TreeTagIds,
+    mut rng: xb_rng.WorldgenRandom,
+    mut roots: Vec<xb_math.BlockPos>,
+) -> bool {
+    let col_y = origin.y
+    while col_y < trunk_origin.y {
+        if !ft_mangrove_can_place_root(r, origin.x, col_y, origin.z, mr.can_grow_through_set_idx, block_sets, block_set_states, tags, tag_ids) {
+            return false
+        }
+        col_y += 1
+    }
+    let root_positions: Vec<xb_math.BlockPos> = []
+    root_positions.push(xb_math.BlockPos.new(trunk_origin.x, trunk_origin.y - 1, trunk_origin.z))
+    for h in 0i32..4i32 {
+        let (dx, dz) = td_dir_step_xz(h)
+        let start_pos = xb_math.BlockPos.new(trunk_origin.x + dx, trunk_origin.y, trunk_origin.z + dz)
+        let dir_positions: Vec<xb_math.BlockPos> = []
+        if !ft_mangrove_simulate_roots(r, start_pos, h, trunk_origin, mut dir_positions, 0, mr, block_sets, block_set_states, tags, tag_ids, mut rng) {
+            return false
+        }
+        for di in 0u64..dir_positions.len() {
+            root_positions.push(dir_positions[di])
+        }
+        root_positions.push(start_pos)
+    }
+    for ri in 0u64..root_positions.len() {
+        let rp = root_positions[ri]
+        let cur = r.get_block(rp.x, rp.y, rp.z)
+        if ft_block_set_matches_state(r, block_sets, block_set_states, tags, mr.muddy_roots_in_set_idx, cur) {
+            let ms = state_arena.get_state_with_resolver(mr.muddy_roots_provider_idx, r.resolver, mut rng, rp.x, rp.y, rp.z)
+            let st = td_leaf_with_waterlogged(r, ms, ft_has_water_fluid(r, cur))
+            let _ = r.set_block(rp.x, rp.y, rp.z, st)
+            roots.push(rp)
+            continue
+        }
+        if !ft_mangrove_can_place_root(r, rp.x, rp.y, rp.z, mr.can_grow_through_set_idx, block_sets, block_set_states, tags, tag_ids) {
+            continue
+        }
+        let rs = state_arena.get_state_with_resolver(config.root_provider_idx, r.resolver, mut rng, rp.x, rp.y, rp.z)
+        let st = td_leaf_with_waterlogged(r, rs, ft_has_water_fluid(r, cur))
+        let _ = r.set_block(rp.x, rp.y, rp.z, st)
+        roots.push(rp)
+        if config.has_above_root {
+            let ay = rp.y + 1
+            if rng.next_float() < config.above_root_placement_chance && r.is_air(rp.x, ay, rp.z) {
+                let ab_cur = r.get_block(rp.x, ay, rp.z)
+                let ab_raw = state_arena.get_state_with_resolver(config.above_root_provider_idx, r.resolver, mut rng, rp.x, ay, rp.z)
+                let ab_st = td_leaf_with_waterlogged(r, ab_raw, ft_has_water_fluid(r, ab_cur))
+                let _ = r.set_block(rp.x, ay, rp.z, ab_st)
+                roots.push(xb_math.BlockPos.new(rp.x, ay, rp.z))
+            }
+        }
+    }
+    true
+}

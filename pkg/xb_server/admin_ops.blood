@@ -1,0 +1,98 @@
+/// Runtime state and lifecycle helpers for admin operations (`/reply`, `/r`,
+/// `/hotrestart`, and `/pregen` integration) stored on `ServerState.admin_ops`.
+namespace xb_server
+
+pub struct AdminOps {
+    pub last_whisper_partner: Map<xb_proto.Uuid, xb_proto.Uuid>,
+    pub restart_requested: bool,
+    pub pregen: AdminPregen,
+    pub debug_profile: Option<AdminDebugProfile>,
+    pub debug_trace: Option<AdminFunctionTrace>,
+    pub debug_file_sequence: u64,
+}
+
+pub fn AdminOps.new() -> AdminOps {
+    AdminOps {
+        last_whisper_partner: Map.new(),
+        restart_requested: false,
+        pregen: AdminPregen.new(),
+        debug_profile: .None,
+        debug_trace: .None,
+        debug_file_sequence: 0u64,
+    }
+}
+
+/// Advances runtime admin operations once per server tick.
+pub fn admin_ops_tick(
+    mut srv: ServerState,
+) needs { std.sys.Fs, xb_net.NetTransport, xb_plugins.HotLoader } {
+    if srv.admin_ops.debug_profile.is_some() {
+        admin_debug_sample(mut srv)
+    }
+    admin_pregen_tick(mut srv)
+}
+
+/// Drains a queued `/hotrestart` request at the production process poll site
+/// where `HotRestartProc` and `HotRestartSys` capabilities are available.
+pub fn admin_try_request_restart(
+    mut srv: ServerState,
+) needs { xb_hot_restart.HotRestartProc, xb_hot_restart.HotRestartSys } {
+    if !srv.admin_ops.restart_requested {
+        return
+    }
+    srv.admin_ops.restart_requested = false
+    if srv.hot_standby.is_some() {
+        return
+    }
+    request_hot_restart()
+}
+
+/// Resolves an online Play-phase connection id by stable player UUID.
+/// Returns `.None` when offline or not yet in Play.
+pub fn admin_find_player_conn_by_uuid(srv: ServerState, uuid: xb_proto.Uuid) -> Option<u64> {
+    if uuid == xb_proto.Uuid.nil() {
+        return .None
+    }
+    let conns = srv.play_conns.items_view()
+    for i in 0..conns.len() {
+        let cid = conns[i]
+        if srv.sessions.get_view(cid) is .Some(s) {
+            if s.uuid == uuid {
+                return .Some(cid)
+            }
+        }
+    }
+    .None
+}
+
+/// Records a successful player-to-player whisper delivery for both participants
+/// keyed by stable player UUID so `/reply` and `/r` target the latest whisper
+/// partner across reconnects without connection-slot confusion. Ignores console
+/// (`0`), offline or nil-UUID sessions, and self-whispers.
+pub fn admin_note_whisper(mut srv: ServerState, sender_conn: u64, partner_conn: u64) {
+    if sender_conn == 0u64 || partner_conn == 0u64 || sender_conn == partner_conn {
+        return
+    }
+    let sender_uuid = match srv.sessions.get_view(sender_conn) {
+        .Some(s) => s.uuid,
+        .None => return,
+    }
+    let partner_uuid = match srv.sessions.get_view(partner_conn) {
+        .Some(s) => s.uuid,
+        .None => return,
+    }
+    if sender_uuid == xb_proto.Uuid.nil()
+        || partner_uuid == xb_proto.Uuid.nil()
+        || sender_uuid == partner_uuid {
+        return
+    }
+    srv.admin_ops.last_whisper_partner.insert(sender_uuid, partner_uuid)
+    srv.admin_ops.last_whisper_partner.insert(partner_uuid, sender_uuid)
+}
+
+/// Keeps UUID-keyed whisper-reply conversations intact across disconnects so
+/// `/reply` and `/r` continue to resolve after either player reconnects.
+pub fn admin_ops_forget_player(mut srv: ServerState, conn_raw: u64) {
+    let _ = srv
+    let _ = conn_raw
+}

@@ -1,0 +1,88 @@
+/// Totem of Undying detection, consumption (offhand priority, then main hand),
+/// effect reset/grants, and observer broadcasts for virtual players.
+namespace xb_server
+
+/// Returns true when `st` is a non-empty `minecraft:totem_of_undying` stack.
+pub fn vp_is_totem_stack(srv: ServerState, st: xb_menu.ItemStack) -> bool {
+    if xb_menu.is_empty(st) {
+        return false
+    }
+    item_name_by_id(srv, st.item_id) == "minecraft:totem_of_undying"
+}
+
+/// Returns the equipment slot holding an active totem, preferring offhand over main hand.
+pub fn vp_totem_equip_slot(srv: ServerState, vp: VirtualPlayerEntry) -> Option<i32> {
+    let off_idx = xb_api.VIRTUAL_SLOT_OFFHAND.to_u64()
+    if off_idx < vp.equipment.len() && vp_is_totem_stack(srv, vp.equipment[off_idx]) {
+        return .Some(xb_api.VIRTUAL_SLOT_OFFHAND)
+    }
+    let main_idx = xb_api.VIRTUAL_SLOT_MAIN.to_u64()
+    if main_idx < vp.equipment.len() && vp_is_totem_stack(srv, vp.equipment[main_idx]) {
+        return .Some(xb_api.VIRTUAL_SLOT_MAIN)
+    }
+    .None
+}
+
+/// Returns true when the virtual player holds a totem in offhand or main hand.
+pub fn vp_has_totem(srv: ServerState, vp: VirtualPlayerEntry) -> bool {
+    vp_totem_equip_slot(srv, vp).is_some()
+}
+
+/// Consumes exactly one totem (offhand priority, then main hand), mirroring the
+/// updated stack into `vp.inventory`. Returns the consumed `VIRTUAL_SLOT_*` index.
+pub fn vp_consume_one_totem(srv: ServerState, mut vp: VirtualPlayerEntry) -> Option<i32> {
+    let .Some(equip_slot) = vp_totem_equip_slot(srv, vp) else {
+        return .None
+    }
+    let sidx = equip_slot.to_u64()
+    let cur = xb_menu.clone_stack(vp.equipment[sidx])
+    let next = if cur.count > 1u8 {
+        cur.count = cur.count - 1u8
+        move cur
+    } else {
+        xb_menu.ItemStack.empty()
+    }
+    if vp_wire_slot_for_equip(vp, equip_slot) is .Some(ws) {
+        let widx = ws.to_u64()
+        if widx < vp.inventory.len() {
+            vp.inventory[widx] = xb_menu.clone_stack(next)
+        }
+    }
+    vp_replace_equipment(mut vp, sidx, move next)
+    .Some(equip_slot)
+}
+
+/// Applies a Vanilla Totem of Undying save to a virtual player:
+/// consumes one totem (offhand first, then main hand), broadcasts updated equipment,
+/// clears active status effects, restores health/absorption, grants Regeneration II,
+/// Absorption II, and Fire Resistance I, syncs KV health, broadcasts status 35 +
+/// totem sound to watchers (plus optional `extra_conn`), and emits metadata diff.
+/// Returns the consumed `VIRTUAL_SLOT_*` index, or `.None` if no totem was held.
+pub fn vp_apply_totem_save(
+    mut srv: ServerState,
+    mut vp: VirtualPlayerEntry,
+    extra_conn: Option<u64>,
+) -> Option<i32> needs { xb_net.NetTransport } {
+    let .Some(equip_slot) = vp_consume_one_totem(srv, mut vp) else {
+        return .None
+    }
+    let sidx = equip_slot.to_u64()
+    let wire_stack = to_wire_item_stack(srv, vp.equipment[sidx])
+    vp_broadcast_equipment_slot(mut srv, vp.entity_id, equip_slot.to_u8(), move wire_stack)
+
+    xb_player.clear(mut vp.effects)
+    vp.health = xb_combat.TOTEM_HEALTH
+    vp.absorption = xb_combat.TOTEM_ABSORPTION
+    vp.dead = false
+    let regen = xb_player.EffectInstance.new(.Regeneration, 1u8, 900)
+    let abs_eff = xb_player.EffectInstance.new(.Absorption, 1u8, 100)
+    let fire_res = xb_player.EffectInstance.new(.FireResistance, 0u8, 800)
+    xb_player.apply(mut vp.effects, regen)
+    xb_player.apply(mut vp.effects, abs_eff)
+    xb_player.apply(mut vp.effects, fire_res)
+
+    vp_sync_hp_kv(mut srv, mut vp)
+    vp_broadcast_totem_feedback(mut srv, vp.entity_id, extra_conn, vp.x, vp.y, vp.z)
+    vp_broadcast_metadata_diff(mut srv, mut vp)
+    .Some(equip_slot)
+}

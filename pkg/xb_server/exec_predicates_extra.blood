@@ -1,0 +1,1838 @@
+/// Extended `/execute` condition evaluation, per-branch `store` sinks
+/// (score, bossbar value/max, block, entity, storage), and branch-faithful
+/// chain runner matching `wt-26/rust/crates/beichen-commands/src/execute.rs`.
+namespace xb_server
+
+// ---------------------------------------------------------------------------
+// Store sink planning & application (per-branch, preserving float/double scale)
+// ---------------------------------------------------------------------------
+
+priv fn exec_sat_i32(v: f64) -> i32 {
+    if v != v {
+        0i32
+    } else if v >= 2147483647.0 {
+        2147483647i32
+    } else if v <= -2147483648.0 {
+        -2147483648i32
+    } else {
+        v.to_i32()
+    }
+}
+
+priv fn exec_sat_i64(v: f64) -> i64 {
+    if v != v {
+        0i64
+    } else if v >= 9223372036854775807.0 {
+        9223372036854775807i64
+    } else if v <= -9223372036854775808.0 {
+        -9223372036854775808i64
+    } else {
+        v.to_i64()
+    }
+}
+
+priv fn exec_u64_to_i32_sat(v: u64) -> i32 {
+    if v > 2147483647u64 { 2147483647i32 } else { v.to_i32() }
+}
+
+priv fn exec_fork_would_exceed(current: u64, add: u64, limit: u64) -> bool {
+    if current >= limit {
+        return true
+    }
+    add >= limit - current
+}
+
+/// Resolves `sel` against each branch in `branches` (matching Rust `exec_fork_targets`).
+/// Returns `.Ok(.Some((branch_indices, entity_ids)))`, `.Ok(.None)` when hitting
+/// `fork_limit`, or `.Err(msg)` on a hard or unforked error.
+priv fn exec_fork_resolve_all(
+    mut srv: ServerState,
+    branches: [ExecCtxExt],
+    sel: xb_commands.EntitySelector,
+    fork_limit: u64,
+) -> Result<Option<(Vec<u64>, Vec<i32>)>, str> {
+    let b_idx: Vec<u64> = []
+    let e_out: Vec<i32> = []
+    for bi in 0..branches.len() {
+        let eids = match exec_resolve_selector(mut srv, sel, branches[bi].base) {
+            .Ok(list) => list,
+            .Err(e) => {
+                if branches[bi].forked && !exec_is_hard_error(e) {
+                    continue
+                }
+                return .Err(e.clone())
+            },
+        }
+        if exec_fork_would_exceed(e_out.len(), eids.len(), fork_limit) {
+            return .Ok(.None)
+        }
+        for ei in 0..eids.len() {
+            b_idx.push(bi)
+            e_out.push(eids[ei])
+        }
+    }
+    .Ok(.Some((move b_idx, move e_out)))
+}
+
+priv fn exec_is_hard_error(err: str) -> bool {
+    err.starts_with("Unknown dimension")
+        || err.starts_with("Selector not allowed")
+        || err.starts_with("Predicate registry is not available")
+}
+
+priv fn exec_parse_function_returned(reply: str) -> (bool, i32) {
+    if reply.contains("failed to return a value") {
+        return (false, 0i32)
+    }
+    let fn_opt: Option<u64> = try {
+        .Some(reply.find("\nFunction ")?)
+    } catch {
+        NotFound { .. } => .None,
+    }
+    let .Some(fn_pos) = fn_opt else {
+        return (!exec_is_reply_failure(reply), 0i32)
+    }
+    let ret_opt: Option<u64> = try {
+        .Some(reply.find_from(" returned ", fn_pos)?)
+    } catch {
+        NotFound { .. } => .None,
+    }
+    let .Some(ret_pos) = ret_opt else {
+        return (!exec_is_reply_failure(reply), 0i32)
+    }
+    let num_start = ret_pos + 10u64
+    let n = reply.len()
+    let i = num_start
+    let neg = false
+    if i < n && reply.byte(i) == 45u8 {
+        neg = true
+        i += 1u64
+    }
+    let acc: i64 = 0i64
+    let digits = 0u64
+    while i < n {
+        let b = reply.byte(i)
+        if b < 48u8 || b > 57u8 {
+            break
+        }
+        if acc <= 999999999999i64 {
+            acc = acc * 10i64 + (b - 48u8).to_i64()
+        }
+        digits += 1u64
+        i += 1u64
+    }
+    if digits == 0u64 {
+        return (true, 0i32)
+    }
+    let signed = if neg { -acc } else { acc }
+    (true, exec_sat_i32(signed.to_f64()))
+}
+
+priv fn exec_apply_anchor_for_parsed(
+    srv: ServerState,
+    ctx: ExecCtxExt,
+    parsed: xb_commands.ParsedCommand,
+    mut child_base: CmdExecCtx,
+) {
+    if !ctx.anchor_eyes {
+        return
+    }
+    let use_anchor = match parsed {
+        .SetBlock { pos, .. } => pos.is_local(),
+        .Fill { from, to, .. } => from.is_local() && to.is_local(),
+        .Clone { from, to, dest, .. } => from.is_local() && to.is_local() && dest.is_local(),
+        .Summon { pos, .. } => match pos {
+            .Some(c) => c.is_local(),
+            .None => false,
+        },
+        .Spawnpoint { pos, .. } => match pos {
+            .Some(c) => c.is_local(),
+            .None => false,
+        },
+        .Tp { dest, .. } => match dest {
+            .Coords(c, _) => c.is_local(),
+            .Facing { pos: c, facing } => match facing {
+                .Pos(fc) => c.is_local() && fc.is_local(),
+                .Entity(_) => c.is_local(),
+            },
+            .Entity(_) => false,
+        },
+        .Data(dcmd) => match dcmd {
+            .GetBlock { pos, .. }
+            | .MergeBlock { pos, .. }
+            | .ModifyBlock { pos, .. }
+            | .RemoveBlock { pos, .. } => pos.is_local(),
+            _ => false,
+        },
+        _ => false,
+    }
+    if use_anchor {
+        let (ax, ay, az) = exec_ctx_anchor_pos(srv, ctx)
+        child_base.ox = ax
+        child_base.oy = ay
+        child_base.oz = az
+    }
+}
+
+/// Converts `(value, scale)` to the target NBT tag matching `exec_store.rs`:
+/// `float`/`double` keep fractional values; `short`/`byte` saturate via `int`.
+priv fn exec_store_scaled_tag(kind: str, value: i32, scale: f64) -> xb_nbt.NbtTag {
+    let scaled = value.to_f64() * scale
+    match kind {
+        "byte" => .Byte(exec_sat_i32(scaled).to_i8()),
+        "short" => .Short(exec_sat_i32(scaled).to_i16()),
+        "long" => .Long(exec_sat_i64(scaled)),
+        "float" => .Float(scaled.to_f32()),
+        "double" => .Double(scaled),
+        _ => .Int(exec_sat_i32(scaled)),
+    }
+}
+
+priv fn exec_plan_store(
+    mut srv: ServerState,
+    sub: ExecSubExt,
+    ctx: ExecCtxExt,
+) -> Result<ExecStoreSink, str> {
+    match sub {
+        .StoreScore { is_result, target, obj } => {
+            if srv.stage7.scoreboard.get_objective_view(obj).is_none() {
+                return .Err("Unknown scoreboard objective '$obj'")
+            }
+            let holders = match exec_resolve_holders(mut srv, target, ctx.base, true) {
+                .Ok(list) => list,
+                .Err(e) => return .Err(e),
+            }
+            if holders.is_empty() {
+                return .Err("No score holders found")
+            }
+            .Ok(ExecStoreSink {
+                kind: .Score,
+                is_result,
+                is_value: true,
+                holders: move holders,
+                objective: obj.clone(),
+                id: "",
+                target_eid: -1i32,
+                block_dim: ctx.base.dim,
+                block_pos: xb_math.BlockPos.new(0, 0, 0),
+                path: "",
+                num_kind: "int",
+                scale: 1.0,
+            })
+        },
+        .StoreBossbar { is_result, id, is_value } => {
+            if srv.stage7.scoreboard.get_bossbar_view(id).is_none() {
+                return .Err("Unknown bossbar '$id'")
+            }
+            .Ok(ExecStoreSink {
+                kind: .Bossbar,
+                is_result,
+                is_value,
+                holders: [],
+                objective: "",
+                id: id.clone(),
+                target_eid: -1i32,
+                block_dim: ctx.base.dim,
+                block_pos: xb_math.BlockPos.new(0, 0, 0),
+                path: "",
+                num_kind: "int",
+                scale: 1.0,
+            })
+        },
+        .StoreBlock { is_result, pos, path, kind, scale } => {
+            if s7_nbt_path_parse(path).is_none() {
+                return .Err("Invalid NBT path element")
+            }
+            let bpos = exec_resolve_block_pos_ext(srv, pos, ctx)
+            if exec_check_loaded_block(srv, ctx.base.dim, bpos) is .Err(e) {
+                return .Err(e)
+            }
+            .Ok(ExecStoreSink {
+                kind: .Block,
+                is_result,
+                is_value: true,
+                holders: [],
+                objective: "",
+                id: "",
+                target_eid: -1i32,
+                block_dim: ctx.base.dim,
+                block_pos: bpos,
+                path: path.clone(),
+                num_kind: kind.clone(),
+                scale,
+            })
+        },
+        .StoreEntity { is_result, target, path, kind, scale } => {
+            if s7_nbt_path_parse(path).is_none() {
+                return .Err("Invalid NBT path element")
+            }
+            let eids = match exec_resolve_selector(mut srv, target, ctx.base) {
+                .Ok(list) => list,
+                .Err(e) => return .Err(e),
+            }
+            if eids.is_empty() {
+                return .Err("No entity was found")
+            }
+            .Ok(ExecStoreSink {
+                kind: .Entity,
+                is_result,
+                is_value: true,
+                holders: [],
+                objective: "",
+                id: "",
+                target_eid: eids[0],
+                block_dim: ctx.base.dim,
+                block_pos: xb_math.BlockPos.new(0, 0, 0),
+                path: path.clone(),
+                num_kind: kind.clone(),
+                scale,
+            })
+        },
+        .StoreStorage { is_result, id, path, kind, scale } => {
+            if s7_nbt_path_parse(path).is_none() {
+                return .Err("Invalid NBT path element")
+            }
+            .Ok(ExecStoreSink {
+                kind: .Storage,
+                is_result,
+                is_value: true,
+                holders: [],
+                objective: "",
+                id: id.clone(),
+                target_eid: -1i32,
+                block_dim: ctx.base.dim,
+                block_pos: xb_math.BlockPos.new(0, 0, 0),
+                path: path.clone(),
+                num_kind: kind.clone(),
+                scale,
+            })
+        },
+        _ => .Err("Invalid store clause"),
+    }
+}
+
+priv fn exec_apply_store_sink(
+    mut srv: ServerState,
+    sink: ExecStoreSink,
+    success: bool,
+    result: i32,
+) needs { xb_net.NetTransport } {
+    let stored: i32 = if sink.is_result { result } else if success { 1i32 } else { 0i32 }
+    match sink.kind {
+        .Score => {
+            if srv.stage7.scoreboard.get_objective_view(sink.objective).is_none() {
+                return
+            }
+            for i in 0..sink.holders.len() {
+                let _ = srv.stage7.scoreboard.set_score(sink.objective, sink.holders[i], stored)
+            }
+        },
+        .Bossbar => {
+            if sink.is_value {
+                let _ = srv.stage7.scoreboard.set_bossbar_value(sink.id, stored)
+            } else {
+                let _ = srv.stage7.scoreboard.set_bossbar_max(sink.id, stored)
+            }
+        },
+        .Storage => {
+            if s7_nbt_path_parse(sink.path) is .Some(p) {
+                let root = s7_data_storage_compound(srv, sink.id)
+                let tag = exec_store_scaled_tag(sink.num_kind, stored, sink.scale)
+                let cnt = p.modify(mut root, xb_commands.NbtModifyOp.Set, move tag)
+                if cnt > 0u64 {
+                    srv.stage7.scoreboard.set_storage(sink.id, move root)
+                }
+            }
+        },
+        .Entity => {
+            if sink.target_eid < 0 || find_conn_by_entity_id(srv, sink.target_eid).is_some() {
+                return
+            }
+            if s7_nbt_path_parse(sink.path) is .Some(p) {
+                let root = s7_data_entity_compound(srv, sink.target_eid)
+                let tag = exec_store_scaled_tag(sink.num_kind, stored, sink.scale)
+                let cnt = p.modify(mut root, xb_commands.NbtModifyOp.Set, move tag)
+                if cnt > 0u64 {
+                    let _ = s7_set_data_entity(mut srv, sink.target_eid, root)
+                }
+            }
+        },
+        .Block => {
+            let .Some(p) = s7_nbt_path_parse(sink.path) else { return }
+            let .Some(tok) = exec_enter_dim(mut srv, sink.block_dim) else { return }
+            if cmd_world_has_chunk(srv, sink.block_dim, sink.block_pos.chunk_pos())
+                && srv.stage6.block_entities.get_view(sink.block_pos).is_some() {
+                let root = s7_data_block_compound(srv, sink.block_dim, sink.block_pos)
+                let tag = exec_store_scaled_tag(sink.num_kind, stored, sink.scale)
+                let cnt = p.modify(mut root, xb_commands.NbtModifyOp.Set, move tag)
+                if cnt > 0u64 {
+                    if xb_block_entities.decode_block_entity_nbt(root, items_reg_view(srv)) is .Some((dpos, be)) {
+                        srv.stage6.block_entities.insert(dpos, move be)
+                        stage6_mark_chunk_dirty(mut srv, sink.block_pos.chunk_pos())
+                        s7_sync_be_block(mut srv, sink.block_pos)
+                    }
+                }
+            }
+            exec_leave_dim(mut srv, tok)
+        },
+    }
+}
+
+priv fn exec_apply_store_sinks(
+    mut srv: ServerState,
+    sinks: [ExecStoreSink],
+    success: bool,
+    result: i32,
+) needs { xb_net.NetTransport } {
+    for i in 0..sinks.len() {
+        exec_apply_store_sink(mut srv, sinks[i], success, result)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Extra predicates: slots, stopwatch, predicate, function, block BE helpers
+// ---------------------------------------------------------------------------
+
+/// Container slot count of a block entity in the currently active dimension.
+priv fn exec_active_block_container_size(srv: ServerState, bpos: xb_math.BlockPos) -> Option<u64> {
+    let .Some(be) = srv.stage6.block_entities.get_view(bpos) else { return .None }
+    match be {
+        .Chest(c) | .Barrel(c) | .ShulkerBox(c) => .Some(c.slots.len()),
+        .Hopper(h) => .Some(h.slots.len()),
+        .Furnace(_) => .Some(3u64),
+        .Dispenser(d) | .Dropper(d) => .Some(d.slots.len()),
+        .Crafter(c) => .Some(c.slots.len()),
+        .BrewingStand(_) => .Some(5u64),
+        .Lectern(_) => .Some(1u64),
+        _ => .None,
+    }
+}
+
+priv fn exec_slots_block_count(
+    mut srv: ServerState,
+    dim: xb_survival.SurvivalDim,
+    bpos: xb_math.BlockPos,
+    slot: str,
+) -> Result<u64, str> {
+    if exec_check_loaded_block(srv, dim, bpos) is .Err(e) {
+        return .Err(e)
+    }
+    let .Some(tok) = exec_enter_dim(mut srv, dim) else {
+        return .Err("Unknown dimension")
+    }
+    let size_opt = exec_active_block_container_size(srv, bpos)
+    exec_leave_dim(mut srv, tok)
+    let .Some(cap) = size_opt else {
+        return .Err("The target block is not a container")
+    }
+    let low = xb_commands.ascii_lower_str(slot.trim())
+    if low == "container.*" || low == "contents" {
+        return .Ok(cap)
+    }
+    if s7_container_slot_index(low, cap) is .Some(_) {
+        .Ok(1u64)
+    } else {
+        .Ok(0u64)
+    }
+}
+
+priv fn exec_slots_entity_count(
+    mut srv: ServerState,
+    target: xb_commands.EntitySelector,
+    slot: str,
+    ctx: CmdExecCtx,
+) -> Result<u64, str> {
+    let eids = match exec_resolve_selector(mut srv, target, ctx) {
+        .Ok(list) => list,
+        .Err(e) => return .Err(e),
+    }
+    let slots = s7_expand_item_slots(slot, false)
+    let total: u64 = 0u64
+    for i in 0..eids.len() {
+        let eid = eids[i]
+        if find_conn_by_entity_id(srv, eid) is .Some(cid) {
+            if srv.sessions.get_view(cid) is .Some(s) {
+                for si in 0..slots.len() {
+                    let low = xb_commands.ascii_lower_str(slots[si].trim())
+                    if s7_parse_enderchest_slot(low).is_some() {
+                        total += 1u64
+                    } else if s7_parse_item_slot(low, s.inventory) is .Some(idx) {
+                        if idx < EXEC_MAX_ENTITY_INV_SLOTS && idx < s.inventory.slots.len() {
+                            total += 1u64
+                        }
+                    }
+                }
+            }
+        } else {
+            for si in 0..slots.len() {
+                if s7_entity_slot_stack(srv, eid, slots[si]).is_some() {
+                    total += 1u64
+                }
+            }
+        }
+    }
+    .Ok(total)
+}
+
+priv fn exec_eval_stopwatch(
+    srv: ServerState,
+    id: str,
+    range: xb_commands.FloatRange,
+) -> Result<bool, str> {
+    let norm = if id.contains(":") { id.clone() } else { "minecraft:$id" }
+    let .Some(created) = srv.extra.stopwatches.lookup(norm) else {
+        return .Err("Stopwatch '$norm' does not exist")
+    }
+    let elapsed = (srv.unix_millis - created).to_f64() / 1000.0
+    .Ok(range.matches(elapsed))
+}
+
+/// Evaluates `execute if|unless function <name>`. Returns `.Ok(.None)` when no
+/// function matched (chain stops for both `if` and `unless`), matching Rust.
+priv fn exec_eval_function_cond(
+    mut srv: ServerState,
+    raw_name: str,
+    ctx: ExecCtxExt,
+) -> Result<Option<i32>, str> needs { std.sys.Fs, xb_net.NetTransport, xb_plugins.HotLoader } {
+    extra_ensure_packs(mut srv)
+    let fids = extra_function_ids(srv, raw_name)
+    if fids.is_empty() {
+        return .Ok(.None)
+    }
+    if !ctx.base.is_rcon && ctx.caller_conn == 0u64 {
+        return .Err("Failed: permission denied for function")
+    }
+    let .Some(tok) = exec_enter_dim(mut srv, ctx.base.dim) else {
+        return .Err("Unknown dimension")
+    }
+    let conn_raw: u64 = if ctx.base.is_rcon { 0u64 } else { ctx.caller_conn }
+    let empty_macros: Map<str, str> = Map.new()
+    let _ = extra_exec_function(
+        mut srv,
+        fids,
+        conn_raw,
+        ctx.base.origin_name,
+        ctx.base.ox,
+        ctx.base.oy,
+        ctx.base.oz,
+        ctx.base.yaw,
+        ctx.base.pitch,
+        ctx.base.is_rcon,
+        empty_macros,
+    )
+    let rval = if srv.extra.func_returned && !srv.extra.func_failed {
+        srv.extra.func_value
+    } else {
+        0i32
+    }
+    srv.extra.func_returned = false
+    srv.extra.func_failed = false
+    srv.extra.func_value = 0i32
+    exec_leave_dim(mut srv, tok)
+    .Ok(.Some(rval))
+}
+
+priv fn exec_cond_is_if(sub: ExecSubExt) -> bool {
+    match sub {
+        .IfEntity(_)
+        | .IfLoaded { .. }
+        | .IfBlock { .. }
+        | .IfBlocks { .. }
+        | .IfDataBlock { .. }
+        | .IfDataEntity { .. }
+        | .IfDataStorage { .. }
+        | .IfItemsEntity { .. }
+        | .IfItemsBlock { .. }
+        | .IfSlotsEntity { .. }
+        | .IfSlotsBlock { .. }
+        | .IfDimension(_)
+        | .IfBiome { .. }
+        | .IfScore { .. }
+        | .IfScoreMatches { .. }
+        | .IfStopwatch { .. }
+        | .IfPredicate(_)
+        | .IfFunction(_) => true,
+        _ => false,
+    }
+}
+
+priv fn exec_cond_is_numeric(sub: ExecSubExt) -> bool {
+    match sub {
+        .IfEntity(_)
+        | .UnlessEntity(_)
+        | .IfBlocks { .. }
+        | .UnlessBlocks { .. }
+        | .IfDataBlock { .. }
+        | .UnlessDataBlock { .. }
+        | .IfDataEntity { .. }
+        | .UnlessDataEntity { .. }
+        | .IfDataStorage { .. }
+        | .UnlessDataStorage { .. }
+        | .IfItemsEntity { .. }
+        | .UnlessItemsEntity { .. }
+        | .IfItemsBlock { .. }
+        | .UnlessItemsBlock { .. }
+        | .IfSlotsEntity { .. }
+        | .UnlessSlotsEntity { .. }
+        | .IfSlotsBlock { .. }
+        | .UnlessSlotsBlock { .. } => true,
+        _ => false,
+    }
+}
+
+priv fn exec_is_cond_sub(sub: ExecSubExt) -> bool {
+    match sub {
+        .IfEntity(_)
+        | .UnlessEntity(_)
+        | .IfLoaded { .. }
+        | .UnlessLoaded { .. }
+        | .IfBlock { .. }
+        | .UnlessBlock { .. }
+        | .IfBlocks { .. }
+        | .UnlessBlocks { .. }
+        | .IfDataBlock { .. }
+        | .UnlessDataBlock { .. }
+        | .IfDataEntity { .. }
+        | .UnlessDataEntity { .. }
+        | .IfDataStorage { .. }
+        | .UnlessDataStorage { .. }
+        | .IfItemsEntity { .. }
+        | .UnlessItemsEntity { .. }
+        | .IfItemsBlock { .. }
+        | .UnlessItemsBlock { .. }
+        | .IfSlotsEntity { .. }
+        | .UnlessSlotsEntity { .. }
+        | .IfSlotsBlock { .. }
+        | .UnlessSlotsBlock { .. }
+        | .IfDimension(_)
+        | .UnlessDimension(_)
+        | .IfBiome { .. }
+        | .UnlessBiome { .. }
+        | .IfScore { .. }
+        | .UnlessScore { .. }
+        | .IfScoreMatches { .. }
+        | .UnlessScoreMatches { .. }
+        | .IfStopwatch { .. }
+        | .UnlessStopwatch { .. }
+        | .IfPredicate(_)
+        | .UnlessPredicate(_)
+        | .IfFunction(_)
+        | .UnlessFunction(_) => true,
+        _ => false,
+    }
+}
+
+/// Evaluates one `if|unless` condition against `ctx`.
+/// Returns `.Ok((holds, numeric_count, blocked))`.
+priv fn exec_eval_cond(
+    mut srv: ServerState,
+    sub: ExecSubExt,
+    ctx: ExecCtxExt,
+) -> Result<(bool, u64, bool), str> needs { std.sys.Fs, xb_net.NetTransport, xb_plugins.HotLoader } {
+    match sub {
+        .IfEntity(sel) | .UnlessEntity(sel) => {
+            let eids = match exec_resolve_selector(mut srv, sel, ctx.base) {
+                .Ok(list) => list,
+                .Err(e) => return .Err(e),
+            }
+            let cnt = eids.len()
+            .Ok((cnt > 0u64, cnt, false))
+        },
+        .IfLoaded { pos } | .UnlessLoaded { pos } => {
+            let bpos = exec_resolve_block_pos_ext(srv, pos, ctx)
+            if !exec_dim_is_loaded(srv, ctx.base.dim) {
+                return .Err("Unknown dimension")
+            }
+            let loaded = exec_block_pos_loaded(srv, ctx.base.dim, bpos)
+            .Ok((loaded, if loaded { 1u64 } else { 0u64 }, false))
+        },
+        .IfBlock { pos, block } | .UnlessBlock { pos, block } => {
+            let bpos = exec_resolve_block_pos_ext(srv, pos, ctx)
+            if exec_check_loaded_block(srv, ctx.base.dim, bpos) is .Err(e) {
+                return .Err(e)
+            }
+            let matched = s7_dim_block_matches(mut srv, ctx.base.dim, bpos, block)
+            .Ok((matched, if matched { 1u64 } else { 0u64 }, false))
+        },
+        .IfBlocks { from, to, dest, masked } | .UnlessBlocks { from, to, dest, masked } => {
+            let fp = exec_resolve_block_pos_ext(srv, from, ctx)
+            let tp = exec_resolve_block_pos_ext(srv, to, ctx)
+            let dp = exec_resolve_block_pos_ext(srv, dest, ctx)
+            if exec_check_loaded_block(srv, ctx.base.dim, fp) is .Err(e) {
+                return .Err(e)
+            }
+            if exec_check_loaded_block(srv, ctx.base.dim, tp) is .Err(e) {
+                return .Err(e)
+            }
+            if exec_check_loaded_block(srv, ctx.base.dim, dp) is .Err(e) {
+                return .Err(e)
+            }
+            let cnt_opt = s7_if_blocks_count(mut srv, ctx.base.dim, fp, tp, dp, masked)
+            match cnt_opt {
+                .Some(n) => .Ok((true, n, false)),
+                .None => .Ok((false, 0u64, false)),
+            }
+        },
+        .IfDataBlock { pos, path } | .UnlessDataBlock { pos, path } => {
+            let bpos = exec_resolve_block_pos_ext(srv, pos, ctx)
+            if exec_check_loaded_block(srv, ctx.base.dim, bpos) is .Err(e) {
+                return .Err(e)
+            }
+            let .Some(p) = s7_nbt_path_parse(path) else {
+                return .Err("Invalid NBT path element")
+            }
+            let .Some(tok) = exec_enter_dim(mut srv, ctx.base.dim) else {
+                return .Err("Unknown dimension")
+            }
+            let comp = s7_data_block_compound(srv, ctx.base.dim, bpos)
+            exec_leave_dim(mut srv, tok)
+            let cnt = p.count_matching(comp)
+            .Ok((cnt > 0u64, cnt, false))
+        },
+        .IfDataEntity { target, path } | .UnlessDataEntity { target, path } => {
+            let .Some(p) = s7_nbt_path_parse(path) else {
+                return .Err("Invalid NBT path element")
+            }
+            let eids = match exec_resolve_selector(mut srv, target, ctx.base) {
+                .Ok(list) => list,
+                .Err(e) => return .Err(e),
+            }
+            let cnt: u64 = 0u64
+            if !eids.is_empty() {
+                let comp = s7_data_entity_compound(srv, eids[0])
+                cnt = p.count_matching(comp)
+            }
+            .Ok((cnt > 0u64, cnt, false))
+        },
+        .IfDataStorage { id, path } | .UnlessDataStorage { id, path } => {
+            let .Some(p) = s7_nbt_path_parse(path) else {
+                return .Err("Invalid NBT path element")
+            }
+            let comp = s7_data_storage_compound(srv, id)
+            let cnt = p.count_matching(comp)
+            .Ok((cnt > 0u64, cnt, false))
+        },
+        .IfItemsEntity { target, slot, predicate } | .UnlessItemsEntity { target, slot, predicate } => {
+            let eids = match exec_resolve_selector(mut srv, target, ctx.base) {
+                .Ok(list) => list,
+                .Err(e) => return .Err(e),
+            }
+            let slots = s7_expand_item_slots(slot, false)
+            let total: u64 = 0u64
+            for i in 0..eids.len() {
+                for si in 0..slots.len() {
+                    if s7_entity_slot_stack(srv, eids[i], slots[si]) is .Some(st) {
+                        if s7_item_predicate_matches(srv, st, predicate) {
+                            total += st.count.to_u64()
+                        }
+                    }
+                }
+            }
+            .Ok((total > 0u64, total, false))
+        },
+        .IfItemsBlock { pos, slot, predicate } | .UnlessItemsBlock { pos, slot, predicate } => {
+            let bpos = exec_resolve_block_pos_ext(srv, pos, ctx)
+            if exec_check_loaded_block(srv, ctx.base.dim, bpos) is .Err(e) {
+                return .Err(e)
+            }
+            let .Some(tok) = exec_enter_dim(mut srv, ctx.base.dim) else {
+                return .Err("Unknown dimension")
+            }
+            let ib_base = clone_exec_ctx(ctx.base)
+            if ctx.anchor_eyes && pos.is_local() {
+                let (ax, ay, az) = exec_ctx_anchor_pos(srv, ctx)
+                ib_base.ox = ax
+                ib_base.oy = ay
+                ib_base.oz = az
+            }
+            let cnt = s7_if_items_block_count(srv, pos, slot, predicate, ib_base)
+            exec_leave_dim(mut srv, tok)
+            .Ok((cnt > 0u64, cnt, false))
+        },
+        .IfSlotsEntity { target, slot } | .UnlessSlotsEntity { target, slot } => {
+            let cnt = match exec_slots_entity_count(mut srv, target, slot, ctx.base) {
+                .Ok(n) => n,
+                .Err(e) => return .Err(e),
+            }
+            .Ok((cnt > 0u64, cnt, false))
+        },
+        .IfSlotsBlock { pos, slot } | .UnlessSlotsBlock { pos, slot } => {
+            let bpos = exec_resolve_block_pos_ext(srv, pos, ctx)
+            let cnt = match exec_slots_block_count(mut srv, ctx.base.dim, bpos, slot) {
+                .Ok(n) => n,
+                .Err(e) => return .Err(e),
+            }
+            .Ok((cnt > 0u64, cnt, false))
+        },
+        .IfDimension(id) | .UnlessDimension(id) => {
+            let .Some(want) = exec_resolve_dim(srv, id) else {
+                return .Err("Unknown dimension '$id'")
+            }
+            if !exec_dim_is_loaded(srv, ctx.base.dim) {
+                return .Err("Unknown dimension")
+            }
+            let ok = want == ctx.base.dim
+            .Ok((ok, if ok { 1u64 } else { 0u64 }, false))
+        },
+        .IfBiome { pos, biome } | .UnlessBiome { pos, biome } => {
+            let bpos = exec_resolve_block_pos_ext(srv, pos, ctx)
+            let actual = match exec_biome_at(mut srv, ctx.base.dim, bpos) {
+                .Ok(b) => b,
+                .Err(e) => return .Err(e),
+            }
+            let is_tag = biome.starts_with("#")
+            let id = if is_tag { biome[1u64..biome.len()] } else { biome[0u64..biome.len()] }
+            let want = if id.contains(":") { id.clone() } else { "minecraft:$id" }
+            let ok = if is_tag { sf_biome_has_tag(srv, actual, want) } else { actual == want }
+            .Ok((ok, if ok { 1u64 } else { 0u64 }, false))
+        },
+        .IfScore { target, obj, cmp, rhs_target, rhs_obj }
+        | .UnlessScore { target, obj, cmp, rhs_target, rhs_obj } => {
+            if srv.stage7.scoreboard.get_objective_view(obj).is_none() {
+                return .Err("Unknown scoreboard objective '$obj'")
+            }
+            if srv.stage7.scoreboard.get_objective_view(rhs_obj).is_none() {
+                return .Err("Unknown scoreboard objective '$rhs_obj'")
+            }
+            let lh = match exec_resolve_holders(mut srv, target, ctx.base, false) {
+                .Ok(list) => list,
+                .Err(e) => return .Err(e),
+            }
+            let rh = match exec_resolve_holders(mut srv, rhs_target, ctx.base, false) {
+                .Ok(list) => list,
+                .Err(e) => return .Err(e),
+            }
+            let matched = if !lh.is_empty() && !rh.is_empty() {
+                match (srv.stage7.scoreboard.get_score(obj, lh[0]), srv.stage7.scoreboard.get_score(rhs_obj, rh[0])) {
+                    (.Some(lv), .Some(rv)) => s7_score_cmp(lv, cmp, rv),
+                    _ => false,
+                }
+            } else {
+                false
+            }
+            .Ok((matched, if matched { 1u64 } else { 0u64 }, false))
+        },
+        .IfScoreMatches { target, obj, range } | .UnlessScoreMatches { target, obj, range } => {
+            if srv.stage7.scoreboard.get_objective_view(obj).is_none() {
+                return .Err("Unknown scoreboard objective '$obj'")
+            }
+            let lh = match exec_resolve_holders(mut srv, target, ctx.base, false) {
+                .Ok(list) => list,
+                .Err(e) => return .Err(e),
+            }
+            let matched = if !lh.is_empty() {
+                match srv.stage7.scoreboard.get_score(obj, lh[0]) {
+                    .Some(lv) => range.matches(lv),
+                    .None => false,
+                }
+            } else {
+                false
+            }
+            .Ok((matched, if matched { 1u64 } else { 0u64 }, false))
+        },
+        .IfStopwatch { id, range } | .UnlessStopwatch { id, range } => {
+            let ok = match exec_eval_stopwatch(srv, id, range) {
+                .Ok(v) => v,
+                .Err(e) => return .Err(e),
+            }
+            .Ok((ok, if ok { 1u64 } else { 0u64 }, false))
+        },
+        .IfPredicate(raw) | .UnlessPredicate(raw) => {
+            .Err("Predicate registry is not available for '$raw'")
+        },
+        .IfFunction(raw_name) | .UnlessFunction(raw_name) => {
+            match exec_eval_function_cond(mut srv, raw_name, ctx) {
+                .Ok(.Some(val)) => {
+                    let ok = val != 0i32
+                    .Ok((ok, if ok { 1u64 } else { 0u64 }, false))
+                },
+                .Ok(.None) => .Ok((false, 0u64, true)),
+                .Err(e) => .Err(e.clone()),
+            }
+        },
+        _ => .Err("Not a condition clause"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Reply classification, tail dispatch, and branch-faithful chain execution
+// ---------------------------------------------------------------------------
+
+priv fn exec_is_reply_failure(reply: str) -> bool {
+    reply.starts_with("Test failed")
+        || reply.starts_with("Failed:")
+        || reply.starts_with("Unknown ")
+        || reply.starts_with("No entity was found")
+        || reply.starts_with("No player was found")
+        || reply.starts_with("No score holders found")
+        || reply.starts_with("Syntax error")
+        || reply.starts_with("Selector not allowed")
+        || reply.starts_with("That position is ")
+        || reply.starts_with("The target block is ")
+        || reply.starts_with("Invalid ")
+        || reply.starts_with("Can't ")
+        || reply.starts_with("Unable to ")
+        || reply.starts_with("Stopwatch '")
+        || reply.starts_with("Found no elements")
+        || reply.starts_with("Expected ")
+        || reply.starts_with("Too many ")
+        || reply.starts_with("A player is required")
+        || reply.starts_with("You do not have permission")
+        || reply.starts_with("Predicate registry is not available")
+        || reply.starts_with("Only one entity is allowed")
+        || reply.starts_with("Scoreboard objective '")
+        || reply.starts_with("Time marker ")
+        || reply.starts_with("Error:")
+        || reply.starts_with("No relevant score holders")
+        || reply.starts_with("No chunks ")
+        || reply.starts_with("Nothing changed")
+        || reply.starts_with("No blocks were ")
+        || reply.starts_with("Target has no effects")
+        || reply.starts_with("maxCount ")
+        || reply.starts_with("Could not ")
+        || reply.starts_with("Cannot ")
+        || reply.starts_with("Source position ")
+        || reply.contains("doesn't have the requested effect")
+}
+
+priv fn exec_extra_required_op(root: str) -> u8 {
+    xb_commands.command_root_level(root)
+}
+
+priv fn exec_append_reply(prev: str, add: str) -> str {
+    if add.is_empty() {
+        prev.clone()
+    } else if prev.is_empty() {
+        add.clone()
+    } else {
+        "$prev\n$add"
+    }
+}
+
+priv fn exec_tail_root(tail: str) -> str {
+    let t = tail.trim()
+    let body = if t.starts_with("/") { t[1u64..t.len()].trim() } else { t }
+    xb_commands.ascii_lower_str(exec_first_word(body))
+}
+
+/// Executes one `run <tail>` command for a single branch context.
+/// Returns `(reply, should_stop, success, result_value)`.
+priv fn exec_run_tail(
+    mut srv: ServerState,
+    tail: str,
+    ctx: ExecCtxExt,
+    mut budget: u32,
+    mut forks_left: u64,
+) -> (str, bool, bool, i32) needs { std.sys.Fs, xb_net.NetTransport, xb_plugins.HotLoader } {
+    let dummy_ran = false
+    exec_run_tail_mode(mut srv, tail, ctx, mut budget, mut forks_left, false, mut dummy_ran)
+}
+
+priv fn exec_run_tail_mode(
+    mut srv: ServerState,
+    tail: str,
+    ctx: ExecCtxExt,
+    mut budget: u32,
+    mut forks_left: u64,
+    return_mode: bool,
+    mut return_ran: bool,
+) -> (str, bool, bool, i32) needs { std.sys.Fs, xb_net.NetTransport, xb_plugins.HotLoader } {
+    let (reply, stop, ok, value) = exec_dispatch_tail(
+        mut srv, tail, ctx, mut budget, mut forks_left, return_mode, mut return_ran,
+    )
+    // Flatten only one command's feedback, before exec_append_reply separates
+    // actors. Nested execute chains already formatted their own leaves.
+    if ctx.base.is_rcon && srv.access.in_rcon && reply.contains("\n") && !exec_tail_is_execute_flow(tail) {
+        return (reply.replace("\n", ""), stop, ok, value)
+    }
+    (reply, stop, ok, value)
+}
+
+priv fn exec_dispatch_tail(
+    mut srv: ServerState,
+    tail: str,
+    ctx: ExecCtxExt,
+    mut budget: u32,
+    mut forks_left: u64,
+    return_mode: bool,
+    mut return_ran: bool,
+) -> (str, bool, bool, i32) needs { std.sys.Fs, xb_net.NetTransport, xb_plugins.HotLoader } {
+    if budget == 0u32 {
+        return_ran = true
+        return ("Failed: command chain budget exceeded", false, false, 0i32)
+    }
+    budget -= 1u32
+    let next_depth = ctx.base.depth + 1u32
+    if next_depth > xb_commands.MAX_EXECUTE_DEPTH {
+        return_ran = true
+        return ("Failed: execute depth limit exceeded", false, false, 0i32)
+    }
+    if !exec_dim_is_loaded(srv, ctx.base.dim) {
+        return_ran = true
+        exec_apply_store_sinks(mut srv, ctx.stores.view_of(), false, 0i32)
+        return ("Unknown dimension", false, false, 0i32)
+    }
+    let root = exec_tail_root(tail)
+    if root == "execute" {
+        if !ctx.base.is_rcon && ctx.base.op_level < 2u8 {
+            return_ran = true
+            exec_apply_store_sinks(mut srv, ctx.stores.view_of(), false, 0i32)
+            return ("Failed: permission denied for execute", false, false, 0i32)
+        }
+        if exec_validate_command_line(srv, tail, ctx) is .Some(err) {
+            return_ran = true
+            exec_apply_store_sinks(mut srv, ctx.stores.view_of(), false, 0i32)
+            return (err, false, false, 0i32)
+        }
+        let nested_opt: Option<ExecChainExt> = try {
+            .Some(exec_parse_chain(tail, next_depth)?)
+        } catch {
+            xb_commands.ParseError { message, cursor: _ } => {
+                return_ran = true
+                exec_apply_store_sinks(mut srv, ctx.stores.view_of(), false, 0i32)
+                return ("Syntax error in execute run: $message", false, false, 0i32)
+            },
+        }
+        let .Some(nested) = nested_opt else {
+            return_ran = true
+            exec_apply_store_sinks(mut srv, ctx.stores.view_of(), false, 0i32)
+            return ("Syntax error in execute run", false, false, 0i32)
+        }
+        let child_ctx = exec_ctx_ext_clone(ctx)
+        child_ctx.base.depth = next_depth
+        // Nested execute inherits `stores` and applies them once at the leaf.
+        let (r, st, ok, cnt) = exec_run_chain_step_mode(
+            mut srv,
+            nested.subcommands.view_of(),
+            0u64,
+            nested.run_raw,
+            child_ctx,
+            mut budget,
+            mut forks_left,
+            return_mode,
+            mut return_ran,
+        )
+        return (r, st, ok, cnt)
+    }
+    if adv_is_command(tail) {
+        return_ran = true
+        if !ctx.base.is_rcon && ctx.base.op_level < 2u8 {
+            exec_apply_store_sinks(mut srv, ctx.stores.view_of(), false, 0i32)
+            return ("Failed: permission denied for advancement", false, false, 0i32)
+        }
+        if exec_validate_command_line(srv, tail, ctx) is .Some(err) {
+            exec_apply_store_sinks(mut srv, ctx.stores.view_of(), false, 0i32)
+            return (err, false, false, 0i32)
+        }
+        let .Some(tok) = exec_enter_dim(mut srv, ctx.base.dim) else {
+            exec_apply_store_sinks(mut srv, ctx.stores.view_of(), false, 0i32)
+            return ("Unknown dimension", false, false, 0i32)
+        }
+        let child_base = clone_exec_ctx(ctx.base)
+        let reply = adv_handle_command(mut srv, tail, child_base)
+        exec_leave_dim(mut srv, tok)
+        let ok = !exec_is_reply_failure(reply)
+        let val = if ok { 1i32 } else { 0i32 }
+        exec_apply_store_sinks(mut srv, ctx.stores.view_of(), ok, val)
+        return (reply, false, ok, val)
+    }
+    if s7_try_exec_spectate(mut srv, tail, ctx.base) is .Some(spec_reply) {
+        return_ran = true
+        let ok = !exec_is_reply_failure(spec_reply)
+        let val = if ok { 1i32 } else { 0i32 }
+        exec_apply_store_sinks(mut srv, ctx.stores.view_of(), ok, val)
+        return (spec_reply, false, ok, val)
+    }
+    let admin = admin_tools_root(root)
+    if admin || xb_commands.is_extra_command_root(tail) {
+        let req = exec_extra_required_op(root)
+        if !ctx.base.is_rcon && (ctx.base.op_level < req || ctx.caller_conn == 0u64) {
+            return_ran = true
+            exec_apply_store_sinks(mut srv, ctx.stores.view_of(), false, 0i32)
+            return ("Failed: permission denied for $root", false, false, 0i32)
+        }
+        if exec_validate_command_line(srv, tail, ctx) is .Some(err) {
+            return_ran = true
+            exec_apply_store_sinks(mut srv, ctx.stores.view_of(), false, 0i32)
+            return (err, false, false, 0i32)
+        }
+        if admin {
+            return_ran = true
+            let .Some(tok) = exec_enter_dim(mut srv, ctx.base.dim) else {
+                exec_apply_store_sinks(mut srv, ctx.stores.view_of(), false, 0i32)
+                return ("Unknown dimension", false, false, 0i32)
+            }
+            // Player-only operations follow `as`. A debug function executes
+            // further commands, so its connection must retain caller authority.
+            let cid = if root == "warden_spawn_tracker" || root == "raid" {
+                find_conn_by_entity_id(srv, ctx.base.origin_id) ?? 0u64
+            } else {
+                ctx.caller_conn
+            }
+            let (reply, ok, val) = admin_tools_entered(
+                mut srv, cid, ctx.base.origin_name, ctx.base.ox, ctx.base.oy,
+                ctx.base.oz, ctx.base.yaw, ctx.base.pitch, root, tail,
+            )
+            exec_leave_dim(mut srv, tok)
+            exec_apply_store_sinks(mut srv, ctx.stores.view_of(), ok, val)
+            return (reply, false, ok, val)
+        }
+        let ec_opt: Option<xb_commands.ExtraCommand> = try {
+            .Some(xb_commands.parse_extra_command(tail)?)
+        } catch {
+            xb_commands.ParseError { message, cursor: _ } => {
+                return_ran = true
+                exec_apply_store_sinks(mut srv, ctx.stores.view_of(), false, 0i32)
+                return ("Syntax error in execute run: $message", false, false, 0i32)
+            },
+        }
+        let .Some(ec) = ec_opt else {
+            return_ran = true
+            exec_apply_store_sinks(mut srv, ctx.stores.view_of(), false, 0i32)
+            return ("Syntax error in execute run", false, false, 0i32)
+        }
+        match move ec {
+            .Return { mode, value, command } => {
+                if mode == 0 {
+                    return_ran = true
+                    if srv.extra.func_depth > 0u32 {
+                        srv.extra.func_value = value
+                        srv.extra.func_failed = false
+                        srv.extra.func_returned = true
+                        srv.extra.func_stop = true
+                    }
+                    exec_apply_store_sinks(mut srv, ctx.stores.view_of(), true, value)
+                    return ("", false, true, value)
+                }
+                if mode == 1 {
+                    return_ran = true
+                    if srv.extra.func_depth > 0u32 {
+                        srv.extra.func_value = 0i32
+                        srv.extra.func_failed = true
+                        srv.extra.func_returned = true
+                        srv.extra.func_stop = true
+                    }
+                    exec_apply_store_sinks(mut srv, ctx.stores.view_of(), false, 0i32)
+                    return ("", false, false, 0i32)
+                }
+                let inner_ctx = ExecCtxExt {
+                    base: clone_exec_ctx(ctx.base),
+                    anchor_eyes: ctx.anchor_eyes,
+                    forked: ctx.forked,
+                    caller_conn: ctx.caller_conn,
+                    stores: [],
+                }
+                inner_ctx.base.depth = next_depth
+                let inner_ran = false
+                let (sub_reply, sub_stop, sub_ok, sub_val) = exec_run_tail_mode(
+                    mut srv,
+                    command,
+                    inner_ctx,
+                    mut budget,
+                    mut forks_left,
+                    true,
+                    mut inner_ran,
+                )
+                if inner_ran {
+                    return_ran = true
+                    if srv.extra.func_depth > 0u32 {
+                        srv.extra.func_value = sub_val
+                        srv.extra.func_failed = !sub_ok
+                        srv.extra.func_returned = true
+                        srv.extra.func_stop = true
+                    }
+                }
+                if inner_ran || !return_mode {
+                    exec_apply_store_sinks(mut srv, ctx.stores.view_of(), sub_ok, sub_val)
+                }
+                return (sub_reply, sub_stop, sub_ok, sub_val)
+            },
+            other_ec => {
+                return_ran = true
+                let .Some(tok) = exec_enter_dim(mut srv, ctx.base.dim) else {
+                    exec_apply_store_sinks(mut srv, ctx.stores.view_of(), false, 0i32)
+                    return ("Unknown dimension", false, false, 0i32)
+                }
+                let cid_raw: u64 = if ctx.base.is_rcon { 0u64 } else { ctx.caller_conn }
+                let reply = handle_extra_command(
+                    mut srv,
+                    xb_net.ConnId { raw: cid_raw },
+                    ctx.base.origin_name,
+                    ctx.base.ox,
+                    ctx.base.oy,
+                    ctx.base.oz,
+                    ctx.base.yaw,
+                    ctx.base.pitch,
+                    move other_ec,
+                )
+                exec_leave_dim(mut srv, tok)
+                let (ok, val) = if root == "function" {
+                    exec_parse_function_returned(reply)
+                } else {
+                    let passed = !exec_is_reply_failure(reply)
+                    (passed, if passed { 1i32 } else { 0i32 })
+                }
+                exec_apply_store_sinks(mut srv, ctx.stores.view_of(), ok, val)
+                return (reply, false, ok, val)
+            },
+        }
+    }
+    return_ran = true
+    if exec_validate_command_line(srv, tail, ctx) is .Some(err) {
+        exec_apply_store_sinks(mut srv, ctx.stores.view_of(), false, 0i32)
+        return (err, false, false, 0i32)
+    }
+    let parsed_opt: Option<xb_commands.ParsedCommand> = try {
+        .Some(xb_commands.parse_command_with_depth(tail, next_depth)?)
+    } catch {
+        xb_commands.ParseError { message, cursor: _ } => {
+            exec_apply_store_sinks(mut srv, ctx.stores.view_of(), false, 0i32)
+            return ("Syntax error in execute run: $message", false, false, 0i32)
+        },
+    }
+    let .Some(parsed) = parsed_opt else {
+        exec_apply_store_sinks(mut srv, ctx.stores.view_of(), false, 0i32)
+        return ("Syntax error in execute run", false, false, 0i32)
+    }
+    let child_base = clone_exec_ctx(ctx.base)
+    child_base.depth = next_depth
+    exec_apply_anchor_for_parsed(srv, ctx, parsed, mut child_base)
+    let .Some(tok) = exec_enter_dim(mut srv, child_base.dim) else {
+        exec_apply_store_sinks(mut srv, ctx.stores.view_of(), false, 0i32)
+        return ("Unknown dimension", false, false, 0i32)
+    }
+    let (reply, should_stop, ok, val) = exec_s7_parsed_result(mut srv, move parsed, child_base, mut budget)
+    exec_leave_dim(mut srv, tok)
+    exec_apply_store_sinks(mut srv, ctx.stores.view_of(), ok, val)
+    (reply, should_stop, ok, val)
+}
+
+priv fn exec_has_later_cond(subcommands: [ExecSubExt], idx: u64) -> bool {
+    let j = idx + 1u64
+    while j < subcommands.len() {
+        if exec_is_cond_sub(subcommands[j]) {
+            return true
+        }
+        j += 1u64
+    }
+    false
+}
+
+/// Evaluates an extended `/execute` chain stage by stage across all live
+/// branches (breadth-first, matching Rust `dispatch_execute` and Vanilla
+/// `BuildContexts`), so hitting `max_command_forks` aborts the whole chain
+/// before any later stage or `run` tail executes.
+/// Returns `(reply, should_stop, succeeded_any, result_value)`.
+priv fn exec_run_chain_step(
+    mut srv: ServerState,
+    subcommands: [ExecSubExt],
+    idx: u64,
+    run_raw: Option<str>,
+    ctx: ExecCtxExt,
+    mut budget: u32,
+    mut forks_left: u64,
+) -> (str, bool, bool, i32) needs { std.sys.Fs, xb_net.NetTransport, xb_plugins.HotLoader } {
+    let dummy_ran = false
+    exec_run_chain_step_mode(mut srv, subcommands, idx, run_raw, ctx, mut budget, mut forks_left, false, mut dummy_ran)
+}
+
+priv fn exec_run_chain_step_mode(
+    mut srv: ServerState,
+    subcommands: [ExecSubExt],
+    idx: u64,
+    run_raw: Option<str>,
+    ctx: ExecCtxExt,
+    mut budget: u32,
+    mut forks_left: u64,
+    return_mode: bool,
+    mut return_ran: bool,
+) -> (str, bool, bool, i32) needs { std.sys.Fs, xb_net.NetTransport, xb_plugins.HotLoader } {
+    let branches: Vec<ExecCtxExt> = [exec_ctx_ext_clone(ctx)]
+    let step = idx
+    while step < subcommands.len() {
+        if budget == 0u32 {
+            return ("Failed: command chain budget exceeded", false, false, 0i32)
+        }
+        if branches.is_empty() {
+            return ("", false, false, 0i32)
+        }
+        budget -= 1u32
+        match subcommands[step] {
+            .As(sel) => {
+                let (b_idx, e_out) = match exec_fork_resolve_all(mut srv, branches.view_of(), sel, forks_left) {
+                    .Ok(.Some(pair)) => pair,
+                    .Ok(.None) => {
+                        forks_left = 0u64
+                        return ("", false, false, 0i32)
+                    },
+                    .Err(e) => return (e.clone(), false, false, 0i32),
+                }
+                let next: Vec<ExecCtxExt> = Vec.with_capacity(e_out.len())
+                for ti in 0..e_out.len() {
+                    let eid = e_out[ti]
+                    let sub_ctx = exec_ctx_ext_clone(branches[b_idx[ti]])
+                    sub_ctx.forked = true
+                    sub_ctx.base.origin_id = eid
+                    if find_conn_by_entity_id(srv, eid) is .Some(cid) {
+                        if srv.sessions.get_view(cid) is .Some(s) {
+                            sub_ctx.base.origin_name = s.name.clone()
+                        }
+                    } else {
+                        sub_ctx.base.origin_name = s7_entity_display_name(srv, eid)
+                    }
+                    next.push(move sub_ctx)
+                }
+                branches = move next
+            },
+            .At(sel) => {
+                let (b_idx, e_out) = match exec_fork_resolve_all(mut srv, branches.view_of(), sel, forks_left) {
+                    .Ok(.Some(pair)) => pair,
+                    .Ok(.None) => {
+                        forks_left = 0u64
+                        return ("", false, false, 0i32)
+                    },
+                    .Err(e) => return (e.clone(), false, false, 0i32),
+                }
+                let next: Vec<ExecCtxExt> = Vec.with_capacity(e_out.len())
+                for ti in 0..e_out.len() {
+                    let eid = e_out[ti]
+                    let .Some((ex, ey, ez, eyaw, epitch)) = s7_entity_pos(srv, eid) else { continue }
+                    let edim = s8_entity_dim(srv, eid)
+                    if !exec_dim_is_loaded(srv, edim) {
+                        continue
+                    }
+                    let sub_ctx = exec_ctx_ext_clone(branches[b_idx[ti]])
+                    sub_ctx.forked = true
+                    sub_ctx.base.ox = ex
+                    sub_ctx.base.oy = ey
+                    sub_ctx.base.oz = ez
+                    sub_ctx.base.yaw = eyaw
+                    sub_ctx.base.pitch = epitch
+                    sub_ctx.base.dim = edim
+                    next.push(move sub_ctx)
+                }
+                branches = move next
+            },
+            .Positioned(coord) => {
+                let next: Vec<ExecCtxExt> = Vec.with_capacity(branches.len())
+                for bi in 0..branches.len() {
+                    let (bx, by, bz) = if coord.is_local() {
+                        exec_ctx_anchor_pos(srv, branches[bi])
+                    } else {
+                        (branches[bi].base.ox, branches[bi].base.oy, branches[bi].base.oz)
+                    }
+                    let v = coord.resolve_vec3(bx, by, bz, branches[bi].base.yaw, branches[bi].base.pitch)
+                    let sub_ctx = exec_ctx_ext_clone(branches[bi])
+                    sub_ctx.base.ox = v.x
+                    sub_ctx.base.oy = v.y
+                    sub_ctx.base.oz = v.z
+                    sub_ctx.anchor_eyes = false
+                    next.push(move sub_ctx)
+                }
+                branches = move next
+            },
+            .PositionedAs(sel) => {
+                let (b_idx, e_out) = match exec_fork_resolve_all(mut srv, branches.view_of(), sel, forks_left) {
+                    .Ok(.Some(pair)) => pair,
+                    .Ok(.None) => {
+                        forks_left = 0u64
+                        return ("", false, false, 0i32)
+                    },
+                    .Err(e) => return (e.clone(), false, false, 0i32),
+                }
+                let next: Vec<ExecCtxExt> = Vec.with_capacity(e_out.len())
+                for ti in 0..e_out.len() {
+                    let .Some((ex, ey, ez, _, _)) = s7_entity_pos(srv, e_out[ti]) else { continue }
+                    let sub_ctx = exec_ctx_ext_clone(branches[b_idx[ti]])
+                    sub_ctx.forked = true
+                    sub_ctx.base.ox = ex
+                    sub_ctx.base.oy = ey
+                    sub_ctx.base.oz = ez
+                    next.push(move sub_ctx)
+                }
+                branches = move next
+            },
+            .PositionedOver(hm) => {
+                let next: Vec<ExecCtxExt> = Vec.with_capacity(branches.len())
+                for bi in 0..branches.len() {
+                    match exec_heightmap_y(mut srv, branches[bi].base.dim, hm, branches[bi].base.ox, branches[bi].base.oz) {
+                        .Ok(hy) => {
+                            let sub_ctx = exec_ctx_ext_clone(branches[bi])
+                            sub_ctx.base.oy = hy
+                            next.push(move sub_ctx)
+                        },
+                        .Err(e) => {
+                            if branches[bi].forked && !exec_is_hard_error(e) {
+                                continue
+                            }
+                            return (e.clone(), false, false, 0i32)
+                        },
+                    }
+                }
+                branches = move next
+            },
+            .Align(axes) => {
+                let next: Vec<ExecCtxExt> = Vec.with_capacity(branches.len())
+                for bi in 0..branches.len() {
+                    let sub_ctx = exec_ctx_ext_clone(branches[bi])
+                    for i in 0..axes.len() {
+                        let b = axes.byte(i)
+                        if b == 120u8 {
+                            sub_ctx.base.ox = sub_ctx.base.ox.floor()
+                        } else if b == 121u8 {
+                            sub_ctx.base.oy = sub_ctx.base.oy.floor()
+                        } else if b == 122u8 {
+                            sub_ctx.base.oz = sub_ctx.base.oz.floor()
+                        }
+                    }
+                    next.push(move sub_ctx)
+                }
+                branches = move next
+            },
+            .Anchored(eyes) => {
+                let next: Vec<ExecCtxExt> = Vec.with_capacity(branches.len())
+                for bi in 0..branches.len() {
+                    let sub_ctx = exec_ctx_ext_clone(branches[bi])
+                    sub_ctx.anchor_eyes = eyes
+                    next.push(move sub_ctx)
+                }
+                branches = move next
+            },
+            .FacingPos(coord) => {
+                let next: Vec<ExecCtxExt> = Vec.with_capacity(branches.len())
+                for bi in 0..branches.len() {
+                    let (sx, sy, sz) = exec_ctx_anchor_pos(srv, branches[bi])
+                    let (bx, by, bz) = if coord.is_local() {
+                        (sx, sy, sz)
+                    } else {
+                        (branches[bi].base.ox, branches[bi].base.oy, branches[bi].base.oz)
+                    }
+                    let v = coord.resolve_vec3(bx, by, bz, branches[bi].base.yaw, branches[bi].base.pitch)
+                    let (ny, np) = exec_look_at_angles(sx, sy, sz, v.x, v.y, v.z)
+                    let sub_ctx = exec_ctx_ext_clone(branches[bi])
+                    sub_ctx.base.yaw = ny
+                    sub_ctx.base.pitch = np
+                    next.push(move sub_ctx)
+                }
+                branches = move next
+            },
+            .FacingEntity { target, anchor_eyes } => {
+                let (b_idx, e_out) = match exec_fork_resolve_all(mut srv, branches.view_of(), target, forks_left) {
+                    .Ok(.Some(pair)) => pair,
+                    .Ok(.None) => {
+                        forks_left = 0u64
+                        return ("", false, false, 0i32)
+                    },
+                    .Err(e) => return (e.clone(), false, false, 0i32),
+                }
+                let next: Vec<ExecCtxExt> = Vec.with_capacity(e_out.len())
+                for ti in 0..e_out.len() {
+                    let eid = e_out[ti]
+                    let .Some((tx, ty0, tz, _, _)) = s7_entity_pos(srv, eid) else { continue }
+                    let ty = if anchor_eyes {
+                        ty0 + (exec_entity_eye_height(srv, eid) ?? 0.0)
+                    } else {
+                        ty0
+                    }
+                    let bi = b_idx[ti]
+                    let (sx, sy, sz) = exec_ctx_anchor_pos(srv, branches[bi])
+                    let (ny, np) = exec_look_at_angles(sx, sy, sz, tx, ty, tz)
+                    let sub_ctx = exec_ctx_ext_clone(branches[bi])
+                    sub_ctx.forked = true
+                    sub_ctx.base.yaw = ny
+                    sub_ctx.base.pitch = np
+                    next.push(move sub_ctx)
+                }
+                branches = move next
+            },
+            .RotatedRot(yaw, pitch) => {
+                let wy = xb_math.wrap_degrees_f32(yaw)
+                let wp = xb_math.wrap_degrees_f32(pitch)
+                let next: Vec<ExecCtxExt> = Vec.with_capacity(branches.len())
+                for bi in 0..branches.len() {
+                    let sub_ctx = exec_ctx_ext_clone(branches[bi])
+                    sub_ctx.base.yaw = wy
+                    sub_ctx.base.pitch = wp
+                    next.push(move sub_ctx)
+                }
+                branches = move next
+            },
+            .RotatedAs(sel) => {
+                let (b_idx, e_out) = match exec_fork_resolve_all(mut srv, branches.view_of(), sel, forks_left) {
+                    .Ok(.Some(pair)) => pair,
+                    .Ok(.None) => {
+                        forks_left = 0u64
+                        return ("", false, false, 0i32)
+                    },
+                    .Err(e) => return (e.clone(), false, false, 0i32),
+                }
+                let next: Vec<ExecCtxExt> = Vec.with_capacity(e_out.len())
+                for ti in 0..e_out.len() {
+                    let .Some((_, _, _, eyaw, epitch)) = s7_entity_pos(srv, e_out[ti]) else { continue }
+                    let sub_ctx = exec_ctx_ext_clone(branches[b_idx[ti]])
+                    sub_ctx.forked = true
+                    sub_ctx.base.yaw = eyaw
+                    sub_ctx.base.pitch = epitch
+                    next.push(move sub_ctx)
+                }
+                branches = move next
+            },
+            .In(dim_name) => {
+                let .Some(to_dim) = exec_resolve_dim(srv, dim_name) else {
+                    return ("Unknown dimension '$dim_name'", false, false, 0i32)
+                }
+                let next: Vec<ExecCtxExt> = Vec.with_capacity(branches.len())
+                for bi in 0..branches.len() {
+                    if !exec_dim_is_loaded(srv, branches[bi].base.dim) {
+                        return ("Unknown dimension", false, false, 0i32)
+                    }
+                    let sub_ctx = exec_ctx_ext_clone(branches[bi])
+                    if to_dim != sub_ctx.base.dim {
+                        if exec_dim_teleport_scale(srv, sub_ctx.base.dim, to_dim) is .Some(scale) {
+                            sub_ctx.base.ox = sub_ctx.base.ox * scale
+                            sub_ctx.base.oz = sub_ctx.base.oz * scale
+                        }
+                    }
+                    sub_ctx.base.dim = to_dim
+                    next.push(move sub_ctx)
+                }
+                branches = move next
+            },
+            .Summon(entity_type) => {
+                let next: Vec<ExecCtxExt> = Vec.with_capacity(branches.len())
+                for bi in 0..branches.len() {
+                    if !exec_dim_is_loaded(srv, branches[bi].base.dim) {
+                        return ("Unknown dimension", false, false, 0i32)
+                    }
+                    let .Some(tok) = exec_enter_dim(mut srv, branches[bi].base.dim) else {
+                        return ("Unknown dimension", false, false, 0i32)
+                    }
+                    let (msg, failed, seid) = s7_summon_tree_at(
+                        mut srv,
+                        branches[bi].base.dim,
+                        entity_type,
+                        branches[bi].base.ox,
+                        branches[bi].base.oy,
+                        branches[bi].base.oz,
+                        .None,
+                        0u32,
+                    )
+                    exec_leave_dim(mut srv, tok)
+                    if failed || seid < 0 {
+                        if branches[bi].forked && !msg.starts_with("Unknown ") && !msg.starts_with("Can't summon") {
+                            continue
+                        }
+                        return (msg, false, false, 0i32)
+                    }
+                    let sub_ctx = exec_ctx_ext_clone(branches[bi])
+                    sub_ctx.base.origin_id = seid
+                    sub_ctx.base.origin_name = s7_entity_display_name(srv, seid)
+                    next.push(move sub_ctx)
+                }
+                branches = move next
+            },
+            .On(rel) => {
+                let b_idx: Vec<u64> = []
+                let e_out: Vec<i32> = []
+                for bi in 0..branches.len() {
+                    let related = exec_related_entities(srv, branches[bi].base.origin_id, rel)
+                    if exec_fork_would_exceed(e_out.len(), related.len(), forks_left) {
+                        forks_left = 0u64
+                        return ("", false, false, 0i32)
+                    }
+                    for ri in 0..related.len() {
+                        b_idx.push(bi)
+                        e_out.push(related[ri])
+                    }
+                }
+                let next: Vec<ExecCtxExt> = Vec.with_capacity(e_out.len())
+                for ti in 0..e_out.len() {
+                    let eid = e_out[ti]
+                    if find_conn_by_entity_id(srv, eid).is_none() && s7_entity_pos(srv, eid).is_none() {
+                        continue
+                    }
+                    let sub_ctx = exec_ctx_ext_clone(branches[b_idx[ti]])
+                    sub_ctx.forked = true
+                    sub_ctx.base.origin_id = eid
+                    if find_conn_by_entity_id(srv, eid) is .Some(cid) {
+                        if srv.sessions.get_view(cid) is .Some(s) {
+                            sub_ctx.base.origin_name = s.name.clone()
+                        }
+                    } else {
+                        sub_ctx.base.origin_name = s7_entity_display_name(srv, eid)
+                    }
+                    next.push(move sub_ctx)
+                }
+                branches = move next
+            },
+            .StoreScore { .. }
+            | .StoreBossbar { .. }
+            | .StoreBlock { .. }
+            | .StoreEntity { .. }
+            | .StoreStorage { .. } => {
+                let next: Vec<ExecCtxExt> = Vec.with_capacity(branches.len())
+                for bi in 0..branches.len() {
+                    match exec_plan_store(mut srv, subcommands[step], branches[bi]) {
+                        .Ok(sink) => {
+                            let sub_ctx = exec_ctx_ext_clone(branches[bi])
+                            sub_ctx.stores.push(move sink)
+                            next.push(move sub_ctx)
+                        },
+                        .Err(e) => {
+                            if branches[bi].forked && !exec_is_hard_error(e) {
+                                continue
+                            }
+                            return (e.clone(), false, false, 0i32)
+                        },
+                    }
+                }
+                branches = move next
+            },
+            cond => {
+                let want_if = exec_cond_is_if(cond)
+                let numeric = exec_cond_is_numeric(cond)
+                let terminal = run_raw is .None && !exec_has_later_cond(subcommands, step)
+                if terminal {
+                    let out_reply = ""
+                    let total: i32 = 0i32
+                    let pass_any = false
+                    let fail_reply: Option<str> = .None
+                    let run_n = if return_mode { 1u64 } else { branches.len() }
+                    for bi in 0..run_n {
+                        match exec_eval_cond(mut srv, cond, branches[bi]) {
+                            .Ok((holds, count, blocked)) => {
+                                if blocked {
+                                    continue
+                                }
+                                return_ran = true
+                                let pass = holds == want_if
+                                let value: i32 = if pass {
+                                    if numeric && want_if { exec_u64_to_i32_sat(count) } else { 1i32 }
+                                } else {
+                                    0i32
+                                }
+                                exec_apply_store_sinks(mut srv, branches[bi].stores.view_of(), pass, value)
+                                if pass {
+                                    pass_any = true
+                                    out_reply = exec_append_reply(out_reply, s7_exec_pass_reply(want_if, numeric, count))
+                                    total = exec_i32_wrap(total.to_i64() + value.to_i64())
+                                } else if !branches[bi].forked {
+                                    fail_reply = .Some(s7_exec_fail_reply(want_if, numeric, count))
+                                }
+                            },
+                            .Err(e) => {
+                                return_ran = true
+                                exec_apply_store_sinks(mut srv, branches[bi].stores.view_of(), false, 0i32)
+                                if branches[bi].forked && !exec_is_hard_error(e) {
+                                    continue
+                                }
+                                return (e.clone(), false, false, 0i32)
+                            },
+                        }
+                    }
+                    if fail_reply is .Some(fr) {
+                        return (fr, false, false, 0i32)
+                    }
+                    return (out_reply, false, pass_any, total)
+                }
+                let next: Vec<ExecCtxExt> = Vec.with_capacity(branches.len())
+                for bi in 0..branches.len() {
+                    match exec_eval_cond(mut srv, cond, branches[bi]) {
+                        .Ok((holds, _, blocked)) => {
+                            if blocked || holds != want_if {
+                                continue
+                            }
+                            let sub_ctx = exec_ctx_ext_clone(branches[bi])
+                            sub_ctx.forked = true
+                            next.push(move sub_ctx)
+                        },
+                        .Err(e) => {
+                            // Non-terminal `if`/`unless` runs in forked mode (`BuildContexts`):
+                            // drop runtime errors silently, but keep invalid-dimension and permission errors loud.
+                            if exec_is_hard_error(e) {
+                                return (e.clone(), false, false, 0i32)
+                            }
+                        },
+                    }
+                }
+                branches = move next
+            },
+        }
+        step += 1u64
+    }
+    if branches.is_empty() {
+        return ("", false, false, 0i32)
+    }
+    let .Some(tail) = run_raw else {
+        let run_n = if return_mode { 1u64 } else { branches.len() }
+        for bi in 0..run_n {
+            exec_apply_store_sinks(mut srv, branches[bi].stores.view_of(), true, 1i32)
+        }
+        if return_mode {
+            return_ran = true
+        }
+        return ("Test passed", false, true, 1i32)
+    }
+    if return_mode {
+        if exec_tail_is_execute_flow(tail) {
+            for bi in 0..branches.len() {
+                if return_ran {
+                    break
+                }
+                if budget == 0u32 {
+                    return ("Failed: command chain budget exceeded", false, false, 0i32)
+                }
+                let (r, st, ok, val) = exec_run_tail_mode(mut srv, tail, branches[bi], mut budget, mut forks_left, true, mut return_ran)
+                if return_ran {
+                    return (r, st, ok, val)
+                }
+            }
+            return ("", false, false, 0i32)
+        }
+        return exec_run_tail_mode(mut srv, tail, branches[0], mut budget, mut forks_left, false, mut return_ran)
+    }
+    if branches.len() == 1u64 {
+        return exec_run_tail_mode(mut srv, tail, branches[0], mut budget, mut forks_left, false, mut return_ran)
+    }
+    let out_reply = ""
+    let stop_any = false
+    let total: i32 = 0i32
+    for bi in 0..branches.len() {
+        if budget == 0u32 {
+            out_reply = exec_append_reply(out_reply, "Failed: command chain budget exceeded")
+            break
+        }
+        if srv.extra.func_stop {
+            break
+        }
+        let (r, st, ok, _) = exec_run_tail_mode(mut srv, tail, branches[bi], mut budget, mut forks_left, false, mut return_ran)
+        out_reply = exec_append_reply(out_reply, r)
+        if st { stop_any = true }
+        if ok { total = exec_i32_wrap(total.to_i64() + 1i64) }
+    }
+    (out_reply, stop_any, total > 0i32, total)
+}
+
+/// Runs a raw `/execute ...` line with full grammar, dimensions, and permission-aware selectors.
+priv fn exec_handle_raw_execute(
+    mut srv: ServerState,
+    raw: str,
+    ctx: CmdExecCtx,
+    mut budget: u32,
+) -> (str, bool) needs { std.sys.Fs, xb_net.NetTransport, xb_plugins.HotLoader } {
+    if !ctx.is_rcon && ctx.op_level < 2u8 {
+        return ("Failed: permission denied for execute", false)
+    }
+    if !exec_dim_is_loaded(srv, ctx.dim) {
+        return ("Unknown dimension", false)
+    }
+    let parsed_opt: Option<ExecChainExt> = try {
+        .Some(exec_parse_chain(raw, ctx.depth)?)
+    } catch {
+        xb_commands.ParseError { message, cursor } => {
+            return (s7_error_reply(raw, message, cursor), false)
+        },
+    }
+    let .Some(chain) = parsed_opt else {
+        return ("Syntax error", false)
+    }
+    let ext_ctx = exec_ctx_ext_for_caller(srv, ctx)
+    let forks_left = EXEC_MAX_FORKS
+    let (reply, should_stop, _, _) = exec_run_chain_step(
+        mut srv,
+        chain.subcommands.view_of(),
+        0u64,
+        chain.run_raw,
+        ext_ctx,
+        mut budget,
+        mut forks_left,
+    )
+    (reply, should_stop)
+}
+
+/// Converts a parsed `xb_commands.ExecuteChain` into `ExecChainExt` so direct
+/// AST callers share the exact same single execution path.
+priv fn exec_convert_ast_sub(move sub: xb_commands.ExecuteSub) -> ExecSubExt {
+    match move sub {
+        .As(s) => .As(move s),
+        .At(s) => .At(move s),
+        .Positioned(c) => .Positioned(c),
+        .PositionedAs(s) => .PositionedAs(move s),
+        .Align(a) => .Align(move a),
+        .FacingPos(c) => .FacingPos(c),
+        .FacingEntity(s) => .FacingEntity { target: move s, anchor_eyes: false },
+        .RotatedRot(y, p) => .RotatedRot(y, p),
+        .RotatedAs(s) => .RotatedAs(move s),
+        .In(d) => .In(move d),
+        .StoreResultScore { target, obj } => .StoreScore { is_result: true, target: move target, obj: move obj },
+        .StoreSuccessScore { target, obj } => .StoreScore { is_result: false, target: move target, obj: move obj },
+        .StoreResultStorage { id, path, kind, scale } => .StoreStorage { is_result: true, id: move id, path: move path, kind: move kind, scale },
+        .StoreSuccessStorage { id, path, kind, scale } => .StoreStorage { is_result: false, id: move id, path: move path, kind: move kind, scale },
+        .StoreResultEntity { target, path, kind, scale } => .StoreEntity { is_result: true, target: move target, path: move path, kind: move kind, scale },
+        .StoreSuccessEntity { target, path, kind, scale } => .StoreEntity { is_result: false, target: move target, path: move path, kind: move kind, scale },
+        .StoreResultBossbar { id } => .StoreBossbar { is_result: true, id: move id, is_value: true },
+        .StoreSuccessBossbar { id } => .StoreBossbar { is_result: false, id: move id, is_value: true },
+        .IfEntity(s) => .IfEntity(move s),
+        .UnlessEntity(s) => .UnlessEntity(move s),
+        .IfLoaded { pos } => .IfLoaded { pos },
+        .UnlessLoaded { pos } => .UnlessLoaded { pos },
+        .IfBlock { pos, block } => .IfBlock { pos, block: move block },
+        .UnlessBlock { pos, block } => .UnlessBlock { pos, block: move block },
+        .IfBlocks { from, to, dest, masked } => .IfBlocks { from, to, dest, masked },
+        .UnlessBlocks { from, to, dest, masked } => .UnlessBlocks { from, to, dest, masked },
+        .IfDataBlock { pos, path } => .IfDataBlock { pos, path: move path },
+        .UnlessDataBlock { pos, path } => .UnlessDataBlock { pos, path: move path },
+        .IfDataEntity { target, path } => .IfDataEntity { target: move target, path: move path },
+        .UnlessDataEntity { target, path } => .UnlessDataEntity { target: move target, path: move path },
+        .IfDataStorage { id, path } => .IfDataStorage { id: move id, path: move path },
+        .UnlessDataStorage { id, path } => .UnlessDataStorage { id: move id, path: move path },
+        .IfItemsEntity { target, slot, predicate } => .IfItemsEntity { target: move target, slot: move slot, predicate: move predicate },
+        .UnlessItemsEntity { target, slot, predicate } => .UnlessItemsEntity { target: move target, slot: move slot, predicate: move predicate },
+        .IfItemsBlock { pos, slot, predicate } => .IfItemsBlock { pos, slot: move slot, predicate: move predicate },
+        .UnlessItemsBlock { pos, slot, predicate } => .UnlessItemsBlock { pos, slot: move slot, predicate: move predicate },
+        .IfDimension(d) => .IfDimension(move d),
+        .UnlessDimension(d) => .UnlessDimension(move d),
+        .IfBiome { pos, biome } => .IfBiome { pos, biome: move biome },
+        .UnlessBiome { pos, biome } => .UnlessBiome { pos, biome: move biome },
+        .IfScore { target, obj, cmp, rhs_target, rhs_obj } => .IfScore { target: move target, obj: move obj, cmp, rhs_target: move rhs_target, rhs_obj: move rhs_obj },
+        .UnlessScore { target, obj, cmp, rhs_target, rhs_obj } => .UnlessScore { target: move target, obj: move obj, cmp, rhs_target: move rhs_target, rhs_obj: move rhs_obj },
+        .IfScoreMatches { target, obj, range } => .IfScoreMatches { target: move target, obj: move obj, range },
+        .UnlessScoreMatches { target, obj, range } => .UnlessScoreMatches { target: move target, obj: move obj, range },
+    }
+}
+
+priv fn exec_run_ast_chain_result(
+    mut srv: ServerState,
+    move chain: xb_commands.ExecuteChain,
+    ctx: CmdExecCtx,
+    mut budget: u32,
+) -> (str, bool, bool, i32) needs { std.sys.Fs, xb_net.NetTransport, xb_plugins.HotLoader } {
+    if !exec_dim_is_loaded(srv, ctx.dim) {
+        return ("Unknown dimension", false, false, 0i32)
+    }
+    let subs: Vec<ExecSubExt> = Vec.with_capacity(chain.subcommands.len())
+    for s in move chain.subcommands {
+        subs.push(exec_convert_ast_sub(move s))
+    }
+    let ext_ctx = exec_ctx_ext_for_caller(srv, ctx)
+    let forks_left = EXEC_MAX_FORKS
+    exec_run_chain_step(
+        mut srv,
+        subs.view_of(),
+        0u64,
+        chain.run_raw,
+        ext_ctx,
+        mut budget,
+        mut forks_left,
+    )
+}
+
+priv fn exec_run_ast_chain(
+    mut srv: ServerState,
+    move chain: xb_commands.ExecuteChain,
+    ctx: CmdExecCtx,
+    mut budget: u32,
+) -> (str, bool) needs { std.sys.Fs, xb_net.NetTransport, xb_plugins.HotLoader } {
+    let (reply, should_stop, _, _) = exec_run_ast_chain_result(mut srv, move chain, ctx, mut budget)
+    (reply, should_stop)
+}

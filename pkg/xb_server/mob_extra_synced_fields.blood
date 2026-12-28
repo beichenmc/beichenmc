@@ -1,0 +1,207 @@
+/// Extra synced mob NBT field readers and per-tick timer routing (`AgeLocked`,
+/// `UnhappyCounter`) backed by `srv.stage8.mob_nbt_extra`.
+namespace xb_server
+
+/// Reads a boolean-like NBT field stored as byte or any numeric tag.
+pub fn s8_mob_extra_bool_num(comp: xb_nbt.NbtCompound, key: str) -> Option<bool> {
+    if comp.get_bool(key) is .Some(b) {
+        return .Some(b)
+    }
+    if comp.get_cloned(key) is .Some(tag) {
+        if tag.as_f64() is .Some(v) {
+            return .Some(v != 0.0)
+        }
+    }
+    .None
+}
+
+/// Reads an `i32` NBT field from any numeric tag.
+pub fn s8_mob_extra_i32_num(comp: xb_nbt.NbtCompound, key: str) -> Option<i32> {
+    if comp.get_cloned(key) is .Some(tag) {
+        if tag.as_f64() is .Some(v) {
+            return .Some(v.to_i32())
+        }
+    }
+    .None
+}
+
+/// Reads an `i64` NBT field from a long or any numeric tag.
+pub fn s8_mob_extra_i64_num(comp: xb_nbt.NbtCompound, key: str) -> Option<i64> {
+    if comp.get_long(key) is .Some(v) {
+        return .Some(v)
+    }
+    if comp.get_cloned(key) is .Some(tag) {
+        if tag.as_f64() is .Some(v) {
+            return .Some(v.to_i64())
+        }
+    }
+    .None
+}
+
+/// Reads an `f64` NBT field from a double or any numeric tag.
+pub fn s8_mob_extra_f64_num(comp: xb_nbt.NbtCompound, key: str) -> Option<f64> {
+    if comp.get_double(key) is .Some(v) {
+        return .Some(v)
+    }
+    if comp.get_cloned(key) is .Some(tag) {
+        if tag.as_f64() is .Some(v) {
+            return .Some(v)
+        }
+    }
+    .None
+}
+
+/// Whether `ueid` currently has `AgeLocked` enabled in `mob_nbt_extra`.
+pub fn s8_mob_is_age_locked(srv: ServerState, ueid: u32) -> bool {
+    if srv.stage8.mob_nbt_extra.get_view(ueid) is .Some(ex) {
+        return s8_mob_extra_bool_num(ex, "AgeLocked") ?? false
+    }
+    false
+}
+
+/// Current `UnhappyCounter` stored in `mob_nbt_extra` (defaults to `0`).
+pub fn s8_mob_unhappy_counter(srv: ServerState, ueid: u32) -> i32 {
+    if srv.stage8.mob_nbt_extra.get_view(ueid) is .Some(ex) {
+        return s8_mob_extra_i32_num(ex, "UnhappyCounter") ?? 0i32
+    }
+    0i32
+}
+
+/// Live age for a tadpole: reads `ambient_store.tadpoles` when unlocked,
+/// else `mobs.hot.age_ticks`, falling back to `fallback` if absent.
+pub fn s8_tadpole_live_age(srv: ServerState, ueid: u32, fallback: i32) -> i32 {
+    if !s8_mob_is_age_locked(srv, ueid) {
+        if srv.stage8.ambient_store.tadpoles.lookup(ueid) is .Some(ts) {
+            return ts.age_ticks
+        }
+    }
+    if srv.stage8.mobs.row_of(ueid) is .Some(row) {
+        if row < srv.stage8.mobs.hot.len() {
+            let age = srv.stage8.mobs.hot.view_of().age_ticks[row]
+            return age
+        }
+    }
+    fallback
+}
+
+/// Keeps `ambient_store.tadpoles` synchronized with a tadpole's live `Age` and `AgeLocked` state.
+/// Age-locked tadpoles are removed from the ambient growth map so they cannot mature into frogs.
+pub fn s8_sync_tadpole_age_state(mut srv: ServerState, ueid: u32) {
+    if !(srv.stage8.mobs.kind_of(ueid) is .Some(.Tadpole)) {
+        return
+    }
+    if s8_mob_is_age_locked(srv, ueid) {
+        if srv.stage8.ambient_store.tadpoles.remove(ueid) is .Some(old) {
+            if srv.stage8.mobs.row_of(ueid) is .Some(row) {
+                if row < srv.stage8.mobs.hot.len() {
+                    let v = srv.stage8.mobs.hot.view_of_mut()
+                    v.age_ticks[row] = old.age_ticks
+                }
+            }
+            let c = match srv.stage8.mob_nbt_extra.remove(ueid) {
+                .Some(existing) => existing,
+                .None => xb_nbt.NbtCompound.new(),
+            }
+            if !c.contains("Age") {
+                c.put_int("Age", old.age_ticks)
+            }
+            srv.stage8.mob_nbt_extra.insert(ueid, move c)
+        }
+        return
+    }
+    let age_ticks: i32 = 0i32
+    if srv.stage8.mobs.row_of(ueid) is .Some(row) {
+        if row < srv.stage8.mobs.hot.len() {
+            age_ticks = srv.stage8.mobs.hot.view_of().age_ticks[row]
+        }
+    }
+    let safe_age = if age_ticks < 0i32 { 0i32 } else { age_ticks }
+    let bucketable = match srv.stage8.ambient_store.tadpoles.lookup(ueid) {
+        .Some(old) => old.bucketable,
+        .None => true,
+    }
+    srv.stage8.ambient_store.tadpoles.insert(ueid, xb_mobs.TadpoleState {
+        age_ticks: safe_age,
+        bucketable,
+    })
+}
+
+/// Synchronizes side-store state derived from `mob_nbt_extra` right after `/summon` or `/data merge`.
+pub fn s8_sync_mob_extra_synced_after_nbt(mut srv: ServerState, ueid: u32) {
+    s8_sync_tadpole_age_state(mut srv, ueid)
+}
+
+/// Advances extra synced mob timers (`Panda.UnhappyCounter` decay + `cant_breed` sound,
+/// and `Tadpole` `AgeLocked` growth gating). Performs zero heap allocations when idle.
+pub fn s8_tick_mob_extra_synced_timers(mut srv: ServerState) needs { xb_net.NetTransport } {
+    if srv.stage8.mobs.is_empty() || srv.stage8.mob_nbt_extra.is_empty() {
+        return
+    }
+    let panda_ids: Vec<u32> = []
+    let locked_tadpoles: Vec<u32> = []
+    {
+        let keys = srv.stage8.mob_nbt_extra.keys_view()
+        for i in 0..keys.len() {
+            let ueid = keys[i]
+            let .Some(kind) = srv.stage8.mobs.kind_of(ueid) else {
+                continue
+            }
+            if kind == .Panda {
+                if srv.stage8.mob_nbt_extra.get_view(ueid) is .Some(ex) {
+                    let uc = s8_mob_extra_i32_num(ex, "UnhappyCounter") ?? 0i32
+                    if uc > 0i32 {
+                        panda_ids.push(ueid)
+                    }
+                }
+            } else if kind == .Tadpole {
+                if srv.stage8.mob_nbt_extra.get_view(ueid) is .Some(ex) {
+                    if s8_mob_extra_bool_num(ex, "AgeLocked") ?? false {
+                        if srv.stage8.ambient_store.tadpoles.contains(ueid) {
+                            locked_tadpoles.push(ueid)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for i in 0..locked_tadpoles.len() {
+        let tid = locked_tadpoles[i]
+        s8_sync_tadpole_age_state(mut srv, tid)
+        s8_sync_mob_metadata(mut srv, tid)
+    }
+    for i in 0..panda_ids.len() {
+        let ueid = panda_ids[i]
+        let counter = s8_mob_unhappy_counter(srv, ueid)
+        if counter <= 0i32 {
+            continue
+        }
+        if (counter == 29i32 || counter == 14i32) && !s8_mob_is_silent(srv, ueid) {
+            if srv.stage8.mobs.pos_of(ueid) is .Some((px, py, pz)) {
+                let pdim = srv.stage8.entity_dims.lookup(ueid.cast_signed()) ?? 0u8
+                let prev_dim = srv.stage8.pending_dim
+                srv.stage8.pending_dim = pdim
+                let pitch = if s8_mob_is_baby(srv, ueid) { 1.5f32 } else { 1.0f32 }
+                tr_broadcast_sound(
+                    mut srv,
+                    ueid.cast_signed(),
+                    "minecraft:entity.panda.cant_breed",
+                    xb_proto.SOUND_SRC_NEUTRAL,
+                    px,
+                    py + xb_mobs.mob_spec(.Panda).height * 0.5,
+                    pz,
+                    1.0f32,
+                    pitch,
+                )
+                srv.stage8.pending_dim = prev_dim
+            }
+        }
+        let next = counter - 1i32
+        let extra = match srv.stage8.mob_nbt_extra.remove(ueid) {
+            .Some(old) => old,
+            .None => xb_nbt.NbtCompound.new(),
+        }
+        extra.put_int("UnhappyCounter", next)
+        srv.stage8.mob_nbt_extra.insert(ueid, move extra)
+        s8_sync_mob_metadata(mut srv, ueid)
+    }
+}

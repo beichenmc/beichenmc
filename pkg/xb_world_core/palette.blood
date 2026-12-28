@@ -7,8 +7,8 @@
 /// - Prefix is `u8 bits`, then palette (`VarInt` id for `SingleValue`,
 ///   `VarInt len` + `VarInt` entries for `Indirect`, empty for `Direct`),
 ///   then fixed-size big-endian `u64` words with NO length prefix.
-/// - `BiomePalette` stores 4x4x4 quart biomes (64 entries) in RAM and expands
-///   each quart to its 4x4x4 sub-cube on wire encoding for MC 26.4 parity.
+/// - Quart-uniform biome sections store 64 entries in RAM and expand each
+///   quart to its 4x4x4 sub-cube on the wire. Mixed sections retain all cells.
 namespace xb_world_core
 
 pub const BLOCK_SECTION_ENTRIES: u64 = 4096
@@ -16,6 +16,7 @@ pub const BIOME_QUART_ENTRIES: u64 = 64
 pub const BIOME_WIRE_ENTRIES: u64 = 4096
 pub const DEFAULT_BLOCK_DIRECT_BITS: u8 = 16u8
 pub const DEFAULT_BIOME_DIRECT_BITS: u8 = 9u8
+priv const BIOME_INDIRECT_BITS: u8 = 8u8
 
 /// Ceiling log2 matching vanilla `Mth.ceillog2` (`0` for `n <= 1`).
 pub fn ceil_log2(n: u64) -> u8 {
@@ -1179,12 +1180,9 @@ pub fn BiomePalette.palette_len(p: BiomePalette) -> u64 {
 
 @inline(always)
 priv fn biome_data_is_quart(bits: u8, data: [u64]) -> bool {
-    let dlen = data.len()
-    if bits <= 3u8 {
-        return dlen < 64u64
-    }
-    let base = pack_entry_count(bits, BIOME_QUART_ENTRIES)
-    dlen == base || dlen == base + lookup_words(bits)
+    // Even the largest quart lookup (8 packed + 64 index words at 8 bits)
+    // is shorter than a full section at the same width.
+    data.len() < pack_entry_count(bits, BIOME_WIRE_ENTRIES)
 }
 
 /// Quart `0..64` holding block cell `cell` (`y << 8 | z << 4 | x`).
@@ -1244,34 +1242,69 @@ priv fn find_in_palette(palette: [u32], state: u32) -> Option<u32> {
 
 /// Builds a container from 4,096 block cells, in quart form when no quart is mixed.
 pub fn BiomePalette.from_cells(cells: [u32]) -> BiomePalette {
-    let palette: Vec<u32> = Vec.with_capacity(8)
+    biome_from_cells(cells, DEFAULT_BIOME_DIRECT_BITS)
+}
+
+priv fn biome_from_cells(cells: [u32], direct_bits: u8) -> BiomePalette {
     let quart = true
-    let last = cells[0]
-    palette.push(last)
     for i in 0..BIOME_WIRE_ENTRIES {
-        let b = cells[i]
-        if b != last {
-            last = b
+        if cells[i] != cells[first_cell_of_quart(quart_of_cell(i))] {
+            quart = false
+            break
+        }
+    }
+    let entries = if quart { BIOME_QUART_ENTRIES } else { BIOME_WIRE_ENTRIES }
+    let palette: Vec<u32> = Vec.with_capacity(8)
+    let index: Map<u32, u32> = Map.new()
+    let last = cells[0]
+    let highest = last
+    palette.push(last)
+    let direct = false
+    for i in 1..entries {
+        let b = cells[if quart { first_cell_of_quart(i) } else { i }]
+        if b == last { continue }
+        last = b
+        if b > highest { highest = b }
+        if direct { continue }
+        if palette.len() < 16 {
             if find_in_palette(palette.view_of(), b) is .None {
+                palette.push(b)
+                if palette.len() == 16 {
+                    for pid in 0..palette.len() {
+                        index.insert(palette[pid], pid.to_u32())
+                    }
+                }
+            }
+        } else if !index.contains(b) {
+            if palette.len() == (1u64 << BIOME_INDIRECT_BITS.to_u64()) {
+                direct = true
+            } else {
+                index.insert(b, palette.len().to_u32())
                 palette.push(b)
             }
         }
-        quart = quart && b == cells[first_cell_of_quart(quart_of_cell(i))]
     }
     if palette.len() == 1 {
         return .SingleValue { biome: palette[0] }
     }
-    let raw_bits = ceil_log2(palette.len())
-    let direct = raw_bits > 3u8
-    let bits = if direct { DEFAULT_BIOME_DIRECT_BITS } else { raw_bits }
-    let entries = if quart { BIOME_QUART_ENTRIES } else { BIOME_WIRE_ENTRIES }
+    let bits = if direct {
+        std.num.max(sanitize_biome_direct_bits(direct_bits), biome_direct_bits(highest.to_u64() + 1))
+    } else {
+        ceil_log2(palette.len())
+    }
     let words = pack_entry_count(bits, entries)
     let data = make_zero_u64_vec(words)
     let dmut = data.items.slice_mut(0, words)
     let b32 = bits.to_u32()
     for i in 0..entries {
         let b = cells[if quart { first_cell_of_quart(i) } else { i }]
-        let stored = if direct { b } else { find_in_palette(palette.view_of(), b) ?? 0u32 }
+        let stored = if direct {
+            b
+        } else if index.is_empty() {
+            find_in_palette(palette.view_of(), b) ?? 0u32
+        } else {
+            index.get(b) ?? 0u32
+        }
         xb_math.set_packed_u64(b32, mut dmut, i, stored)
     }
     if direct {
@@ -1292,7 +1325,7 @@ pub fn BiomePalette.get_at(p: BiomePalette, idx: u64) -> u32 {
 }
 
 /// Sets quart biome at `(qx, qy, qz)` in `0..4` and returns the previous biome ID.
-/// Promotes `SingleValue -> Indirect(1) -> Indirect(2) -> Indirect(3) -> Direct`.
+/// Promotes `SingleValue -> Indirect(1..8) -> Direct` as new IDs are added.
 pub fn BiomePalette.set(mut p: BiomePalette, qx: u64, qy: u64, qz: u64, biome: u32) -> u32 {
     p.set_with_direct_bits(qx, qy, qz, biome, DEFAULT_BIOME_DIRECT_BITS)
 }
@@ -1322,7 +1355,7 @@ pub fn BiomePalette.set_at_with_direct_bits(
         for i in 0..BIOME_WIRE_ENTRIES {
             cells.push(if quart_of_cell(i) == idx { biome } else { p.get_cell(i) })
         }
-        p = BiomePalette.from_cells(cells.view_of())
+        p = biome_from_cells(cells.view_of(), std.num.max(p.bits(), direct_bits))
         return prev
     }
     let cur = std.mem.replace(mut p, .SingleValue { biome: 0u32 })
@@ -1367,7 +1400,7 @@ pub fn BiomePalette.set_at_with_direct_bits(
                 p = .Indirect { bits, palette, data }
                 return old_biome
             }
-            if bits < 3u8 {
+            if bits < BIOME_INDIRECT_BITS {
                 let next_bits = bits + 1u8
                 let next_base = pack_entry_count(next_bits, BIOME_QUART_ENTRIES)
                 let next_data = make_indirect_data(next_bits, BIOME_QUART_ENTRIES)
@@ -1379,7 +1412,11 @@ pub fn BiomePalette.set_at_with_direct_bits(
                 p = .Indirect { bits: next_bits, palette, data: next_data }
                 old_biome
             } else {
-                let dbits = sanitize_biome_direct_bits(direct_bits)
+                let highest = biome
+                for i in 0..palette.len() {
+                    if palette[i] > highest { highest = palette[i] }
+                }
+                let dbits = std.num.max(sanitize_biome_direct_bits(direct_bits), biome_direct_bits(highest.to_u64() + 1))
                 let next_words = pack_entry_count(dbits, BIOME_QUART_ENTRIES)
                 let next_data = make_zero_u64_vec(next_words)
                 let ndmut = next_data.items.slice_mut(0, next_words)
@@ -1393,6 +1430,16 @@ pub fn BiomePalette.set_at_with_direct_bits(
             let b32 = bits.to_u32()
             let old_biome = xb_math.get_packed_u64(b32, data.view_of(), idx)
             if old_biome != biome {
+                let width = std.num.max(sanitize_biome_direct_bits(direct_bits), biome_direct_bits(biome.to_u64() + 1))
+                if width > bits {
+                    let words = pack_entry_count(width, BIOME_QUART_ENTRIES)
+                    let next = make_zero_u64_vec(words)
+                    let dst = next.items.slice_mut(0, words)
+                    repack_packed(bits, width, BIOME_QUART_ENTRIES, data.view_of(), mut dst)
+                    xb_math.set_packed_u64(width.to_u32(), mut dst, idx, biome)
+                    p = .Direct { bits: width, data: next }
+                    return old_biome
+                }
                 packed_set_vec(b32, mut data, idx, biome)
             }
             p = .Direct { bits, data }

@@ -1,0 +1,310 @@
+/// Regression test for `wi_click_anvil` firing `HOT_EVENT_ANVIL_RESULT` on
+/// unchanged inputs after a dynamic plugin policy change, recomputing the
+/// vanilla preview on disable, and delivering the capped stack on actual take.
+namespace xb_server
+
+priv struct AnvilCapMockState {
+    cap_on: bool,
+    calls: u64,
+    last_item: str,
+    last_ench: str,
+    last_level: i64,
+    last_inputs: u32,
+}
+
+priv layer HotLoader.AnvilCapMock(
+    st: std.sync.Shared<std.sync.Mutex<AnvilCapMockState>>,
+): xb_plugins.HotLoader {
+    fn open(_path: str) -> u64 { 811u64 }
+    fn abi_version(_lib: u64) -> u32 { xb_api.HOT_ABI_VERSION }
+    fn resolve_on_event(_lib: u64) -> u64 { 811u64 }
+    fn invoke_on_event(_fn_ptr: u64, ctx_handle: u64) -> i32 {
+        std.hot.with_box_mut<xb_api.HotPluginContext, i32>(ctx_handle) { mut ctx =>
+            if ctx.event_kind == xb_api.HOT_EVENT_ANVIL_RESULT {
+                let cap_on = std.sync.Shared.with_mutex(st) { mut m =>
+                    m.calls += 1u64
+                    m.last_item = xb_api.own_str(ctx.text_arg)
+                    m.last_ench = xb_api.own_str(ctx.channel)
+                    m.last_level = ctx.int_arg
+                    m.last_inputs = ctx.block_state_id
+                    m.cap_on
+                }
+                if cap_on && ctx.channel == "minecraft:fortune" {
+                    let cap = (ctx.block_state_id & 255u32).to_i64()
+                    if ctx.int_arg > cap {
+                        ctx.reply_text = "$cap"
+                    }
+                }
+            }
+            xb_api.HOT_RET_ALLOW
+        }
+    }
+    fn invoke_unguarded(_fn_ptr: u64, _ctx_handle: u64) -> i32 { xb_api.HOT_RET_ALLOW }
+    fn close(_lib: u64) -> i32 { 0i32 }
+    fn last_error() -> str { "" }
+}
+
+priv fn art_setup_server() -> (bool, ServerState) {
+    let srv = ServerState.minimal(ServerConfig.default())
+    let blocks_json = """
+    {"state_fields":["props","destroy_speed","explosion_resistance","light","light_damp","occludes","solid","blocks_motion","random_tick","air","replaceable","liquid","extra"],"shapes":[],"blocks":[{"name":"minecraft:air","id":0,"friction":0.6,"speed_factor":1.0,"jump_factor":1.0,"explosion_resistance":0.0,"bounce_restitution":0.0,"property_keys":[],"property_values":[],"state_min":0,"state_max":0,"default_state":0,"has_block_entity":false},{"name":"minecraft:anvil","id":1,"item":"minecraft:anvil","friction":0.6,"speed_factor":1.0,"jump_factor":1.0,"explosion_resistance":1200.0,"bounce_restitution":0.0,"property_keys":[],"property_values":[],"state_min":1,"state_max":1,"default_state":1,"has_block_entity":false}],"states":[[[],0.0,0.0,0,0,false,false,false,false,true,true,false,0],[[],5.0,1200.0,0,0,false,true,true,false,false,false,false,0]]}
+    """
+    let items_json = """
+    {"items":[{"id":0,"name":"minecraft:air","class":"AirItem","max_stack_size":64,"components":"{}"},{"id":1,"name":"minecraft:anvil","class":"BlockItem","max_stack_size":64,"components":"{}"},{"id":2,"name":"minecraft:diamond_pickaxe","class":"PickaxeItem","max_stack_size":1,"components":"{\\"minecraft:max_damage\\":1561,\\"minecraft:damage\\":0,\\"minecraft:enchantments\\":{}}"}]}
+    """
+    let breg_opt: Option<xb_data.BlockRegistry> = try {
+        .Some(xb_data.BlockRegistry.parse(std.bytes.of_str(blocks_json).view_of(), "mem:art_blocks.json")?)
+    } catch {
+        err => {
+            let _ = err
+            .None
+        },
+    }
+    let ireg_opt: Option<xb_data.ItemRegistry> = try {
+        .Some(xb_data.ItemRegistry.parse(std.bytes.of_str(items_json).view_of(), "mem:art_items.json")?)
+    } catch {
+        err => {
+            let _ = err
+            .None
+        },
+    }
+    let treg_opt: Option<xb_data.TagRegistry> = try {
+        .Some(xb_data.TagRegistry.parse(std.bytes.of_str("{}").view_of(), "mem:art_tags.json")?)
+    } catch {
+        err => {
+            let _ = err
+            .None
+        },
+    }
+    let .Some(breg) = move breg_opt else { return (false, move srv) }
+    let .Some(ireg) = move ireg_opt else { return (false, move srv) }
+    let .Some(treg) = move treg_opt else { return (false, move srv) }
+    srv.item_components = load_item_components(ireg)
+    let breg_view: Option<view xb_data.BlockRegistry> = .Some(breg)
+    srv.stage6 = Stage6State.new_seeded(breg_view, 0i64)
+    srv.stage7.loot_reg.enchantments = xb_menu.EnchantmentRegistry.load_from(
+        srv.synced_registries, .Some(ireg), .Some(treg),
+    )
+    srv.block_registry = .Some(move breg)
+    srv.item_registry = .Some(move ireg)
+    srv.tags = .Some(move treg)
+    let fort = xb_menu.EnchantDef.new("minecraft:fortune", 3, 2, 4)
+    fort.supported_ids.push(2u32)
+    fort.supported_names.push("minecraft:diamond_pickaxe")
+    srv.stage7.loot_reg.enchantments.defs.push(move fort)
+    srv.stage7.loot_reg.enchantments.by_name.insert("minecraft:fortune", 0)
+    let synced_ok = try {
+        let _ = srv.synced_registries.upsert_entry_nbt("minecraft:enchantment", "minecraft:fortune", .None)?
+        true
+    } catch {
+        err => {
+            let _ = err
+            false
+        },
+    }
+    if !synced_ok {
+        return (false, move srv)
+    }
+    (true, move srv)
+}
+
+priv fn art_click(
+    mut srv: ServerState,
+    conn_raw: u64,
+    cid: i32,
+    slot_num: i16,
+) needs { xb_net.NetTransport, xb_plugins.HotLoader } {
+    let state_id = match srv.sessions.get_view(conn_raw) {
+        .Some(s) => s.inventory.state_id,
+        .None => 0,
+    }
+    handle_container_click_pkt(mut srv, conn_raw, xb_proto.ContainerClick {
+        container_id: cid,
+        state_id,
+        slot_num,
+        button_num: 0i8,
+        container_input: 0,
+        changed_slots: [],
+        carried_item: .Empty,
+    })
+}
+
+priv fn art_slot2_fortune(srv: ServerState, frames: [Vec<u8>]) -> u8 {
+    let last: Option<xb_proto.WireItemStack> = .None
+    for i in 0..frames.len() {
+        // A streaming stack with enchantments cannot be decoded without the
+        // registry the client received during configuration. Inspect both
+        // incremental slot changes and full resyncs using that same registry.
+        let res: Option<xb_proto.WireItemStack> = try {
+            let (pid, r) = read_pkt_id(frames[i].view_of())?
+            if pid == xb_proto.PLAY_CB_CONTAINER_SET_SLOT || pid == xb_proto.PLAY_CB_CONTAINER_SET_CONTENT {
+                let cid = r.read_varint()?
+                let _ = r.read_varint()?
+                let result = if pid == xb_proto.PLAY_CB_CONTAINER_SET_SLOT {
+                    r.read_i16_be()? == 2i16
+                } else if r.read_varint()? > 2 {
+                    for _ in 0..2u64 {
+                        let _ = xb_proto.decode_wire_stack_stream(.None, .None, .Some(srv.synced_registries), mut r)?
+                    }
+                    true
+                } else {
+                    false
+                }
+                if cid == 1 && result {
+                    .Some(xb_proto.decode_wire_stack_stream(.None, .None, .Some(srv.synced_registries), mut r)?)
+                } else {
+                    .None
+                }
+            } else {
+                .None
+            }
+        } catch {
+            err => {
+                let _ = err
+                assert false
+                .None
+            }
+        }
+        if res is .Some(wire) {
+            last = .Some(move wire)
+        }
+    }
+    let .Some(wire) = move last else { return 0u8 }
+    let st = item_stack_from_wire(srv, wire)
+    xb_menu.enchant_level_named(st, "minecraft:fortune")
+}
+
+priv fn art_result_fortune(srv: ServerState, conn_raw: u64) -> u8 {
+    match srv.anvils.get_view(conn_raw) {
+        .Some(an) => xb_menu.enchant_level_named(an.result, "minecraft:fortune"),
+        .None => 0u8,
+    }
+}
+
+priv fn art_reset_mock(
+    st: std.sync.Shared<std.sync.Mutex<AnvilCapMockState>>,
+    cap_on: bool,
+) {
+    std.sync.Shared.with_mutex(st) { mut m =>
+        m.cap_on = cap_on
+        m.calls = 0u64
+        m.last_item = ""
+        m.last_ench = ""
+        m.last_level = 0i64
+        m.last_inputs = 0u32
+    }
+}
+
+test "anvil unchanged-input click recomputes preview and taken item across dynamic policy toggles" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    let cap_st = std.sync.Shared.new_mutex(AnvilCapMockState {
+        cap_on: false,
+        calls: 0u64,
+        last_item: "",
+        last_ench: "",
+        last_level: 0i64,
+        last_inputs: 0u32,
+    })
+    let cap_lay = cap_st.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), HotLoader.AnvilCapMock(cap_lay) } {
+        let (ok, srv) = art_setup_server()
+        assert ok
+        let (ld, _) = handle_rcon_command(mut srv, "xload art sim://art.so")
+        assert ld == "Loaded plugin art from sim://art.so"
+
+        let alice = join_offline_player(mut srv, hub, "Alice")
+        let apos = xb_math.BlockPos.new(2, -60, 0)
+        ensure_chunk_loaded(mut srv, apos.chunk_pos())
+        let _ = srv.world.set_block(apos, 1u32)
+
+        let cid = 0
+        if srv.sessions.remove(alice.raw) is .Some(s) {
+            let p1 = xb_menu.ItemStack.new_tool(2u32, 1561u16)
+            xb_menu.set_enchant_named(mut p1, "minecraft:fortune", 1u8)
+            let p2 = xb_menu.ItemStack.new_tool(2u32, 1561u16)
+            xb_menu.set_enchant_named(mut p2, "minecraft:fortune", 1u8)
+            s.x = 2.5
+            s.y = -60.0
+            s.z = 2.5
+            s.xp_level = 30
+            s.inventory.slots[9] = move p1
+            s.inventory.slots[10] = move p2
+            assert wi_open_workstation(mut srv, mut s, "minecraft:anvil", apos)
+            assert menu_still_valid(srv, s)
+            cid = s.open_container_id
+            srv.sessions.insert(alice.raw, move s)
+        }
+        assert cid == 1
+        let _ = drain_s2c(hub, alice)
+
+        // Move both Fortune I pickaxes into anvil slots 0 and 1 with cap OFF -> Fortune II.
+        art_click(mut srv, alice.raw, cid, 3i16)
+        art_click(mut srv, alice.raw, cid, 0i16)
+        art_click(mut srv, alice.raw, cid, 4i16)
+        art_click(mut srv, alice.raw, cid, 1i16)
+        let f_off = drain_s2c(hub, alice)
+        if srv.anvils.get_view(alice.raw) is .Some(preview) {
+            assert xb_menu.enchant_level_named(preview.left, "minecraft:fortune") == 1u8
+            assert xb_menu.enchant_level_named(preview.right, "minecraft:fortune") == 1u8
+            assert preview.cost_levels == 8u32
+        } else {
+            assert false
+        }
+        assert art_result_fortune(srv, alice.raw) == 2u8
+        assert art_slot2_fortune(srv, f_off.view_of()) == 2u8
+
+        // Enable cap and click empty slot 5 (inputs unchanged) -> genuinely recomputed Fortune I.
+        art_reset_mock(cap_st, true)
+        art_click(mut srv, alice.raw, cid, 5i16)
+        let f_on = drain_s2c(hub, alice)
+        std.sync.Shared.with_mutex(cap_st) { mut m =>
+            assert m.calls == 1u64
+            assert m.last_item == "minecraft:diamond_pickaxe"
+            assert m.last_ench == "minecraft:fortune"
+            assert m.last_level == 2i64
+            assert m.last_inputs == (1u32 | (1u32 << 8u32))
+        }
+        assert art_slot2_fortune(srv, f_on.view_of()) == 1u8
+        assert art_result_fortune(srv, alice.raw) == 1u8
+
+        // Disable cap and click empty slot 5 again -> recomputed back to vanilla Fortune II.
+        art_reset_mock(cap_st, false)
+        art_click(mut srv, alice.raw, cid, 5i16)
+        let f_reoff = drain_s2c(hub, alice)
+        std.sync.Shared.with_mutex(cap_st) { mut m =>
+            assert m.calls == 1u64
+        }
+        assert art_slot2_fortune(srv, f_reoff.view_of()) == 2u8
+        assert art_result_fortune(srv, alice.raw) == 2u8
+
+        // Re-enable cap, refresh via empty slot 5, then take slot 2 -> cursor receives Fortune I.
+        art_reset_mock(cap_st, true)
+        art_click(mut srv, alice.raw, cid, 5i16)
+        let _ = drain_s2c(hub, alice)
+        art_click(mut srv, alice.raw, cid, 2i16)
+        std.sync.Shared.with_mutex(cap_st) { mut m =>
+            assert m.calls == 1u64
+        }
+        if srv.sessions.get_view(alice.raw) is .Some(sv) {
+            assert sv.inventory.cursor.item_id == 2u32
+            assert xb_menu.enchant_level_named(sv.inventory.cursor, "minecraft:fortune") == 1u8
+            assert sv.xp_level == 22
+        } else {
+            assert false
+        }
+        if srv.anvils.get_view(alice.raw) is .Some(an) {
+            assert xb_menu.is_empty(an.left)
+            assert xb_menu.is_empty(an.right)
+            assert xb_menu.is_empty(an.result)
+        } else {
+            assert false
+        }
+
+        shutdown_plugins(mut srv)
+    }
+    std.sync.Shared.release_mutex(move cap_lay)
+    std.sync.Shared.release_mutex(move cap_st)
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}

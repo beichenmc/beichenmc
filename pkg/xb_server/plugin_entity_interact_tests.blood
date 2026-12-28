@@ -1,0 +1,369 @@
+/// Loopback regression tests for live `PLAY_SB_INTERACT` plugin preflight (B-TARGET-016).
+namespace xb_server
+
+priv struct PeiMockState {
+    calls: u64,
+    last_event: u32,
+    last_actor_id: u64,
+    last_entity_id: i32,
+    last_entity_kind: str,
+    last_text_arg: str,
+    last_target_id: u64,
+    last_target_name: str,
+    last_hand: i64,
+    last_world: str,
+    cancel_next: bool,
+    emit_cmd: str,
+    saw_dirty_after_clear: bool,
+}
+
+priv fn pei_new_mock_state() -> PeiMockState {
+    PeiMockState {
+        calls: 0u64,
+        last_event: 0u32,
+        last_actor_id: 0u64,
+        last_entity_id: 0,
+        last_entity_kind: "",
+        last_text_arg: "",
+        last_target_id: 0u64,
+        last_target_name: "",
+        last_hand: -1i64,
+        last_world: "",
+        cancel_next: false,
+        emit_cmd: "",
+        saw_dirty_after_clear: false,
+    }
+}
+
+priv layer HotLoader.PeiMock(
+    st: std.sync.Shared<std.sync.Mutex<PeiMockState>>,
+): xb_plugins.HotLoader {
+    fn open(_path: str) -> u64 { 916u64 }
+    fn abi_version(_lib: u64) -> u32 { xb_api.HOT_ABI_VERSION }
+    fn resolve_on_event(_lib: u64) -> u64 { 916u64 }
+    fn invoke_on_event(_fn_ptr: u64, ctx_handle: u64) -> i32 {
+        std.hot.with_box_mut<xb_api.HotPluginContext, i32>(ctx_handle) { mut ctx =>
+            if ctx.event_kind == xb_api.HOT_EVENT_ENTITY_INTERACT {
+                let (do_cancel, cmd) = std.sync.Shared.with_mutex(st) { mut m =>
+                    m.calls += 1u64
+                    m.last_event = ctx.event_kind
+                    m.last_actor_id = ctx.actor_id
+                    m.last_entity_id = ctx.entity_id
+                    m.last_entity_kind = xb_api.own_str(ctx.entity_kind)
+                    m.last_text_arg = xb_api.own_str(ctx.text_arg)
+                    m.last_target_id = ctx.target_id
+                    m.last_target_name = xb_api.own_str(ctx.target_name)
+                    m.last_hand = ctx.int_arg
+                    m.last_world = xb_api.own_str(ctx.world_name)
+                    let c = m.cancel_next
+                    let ec = xb_api.own_str(m.emit_cmd)
+                    m.emit_cmd = ""
+                    (c, ec)
+                }
+                if !cmd.is_empty() {
+                    ctx.actions.push(xb_api.PluginAction.RunConsoleCommand { command: cmd })
+                }
+                if do_cancel {
+                    ctx.cancel_event = true
+                    ctx.cancel_reason = xb_api.own_str("blocked")
+                    return xb_api.HOT_RET_CANCEL
+                }
+            } else if ctx.event_kind == xb_api.HOT_EVENT_TICK {
+                let dirty = ctx.target_id != 0u64
+                    || !ctx.target_name.is_empty()
+                    || ctx.entity_id != 0
+                    || !ctx.entity_kind.is_empty()
+                    || !ctx.text_arg.is_empty()
+                    || ctx.cancel_event
+                    || !ctx.cancel_reason.is_empty()
+                if dirty {
+                    std.sync.Shared.with_mutex(st) { mut m =>
+                        m.saw_dirty_after_clear = true
+                    }
+                }
+            }
+            xb_api.HOT_RET_ALLOW
+        }
+    }
+    fn invoke_unguarded(_fn_ptr: u64, _ctx_handle: u64) -> i32 { xb_api.HOT_RET_ALLOW }
+    fn close(_lib: u64) -> i32 { 0i32 }
+    fn last_error() -> str { "" }
+}
+
+priv fn pei_send_interact(
+    hub: std.sync.Shared<std.sync.Mutex<xb_net.LoopbackHub>>,
+    id: xb_net.ConnId,
+    target_eid: i32,
+    hand: i32,
+) {
+    let w = xb_proto.PacketWriter.new()
+    xb_proto.Interact {
+        entity_id: target_eid,
+        hand,
+        x: 0.0,
+        y: 0.0,
+        z: 0.0,
+        using_secondary_action: false,
+    }.encode(mut w)
+    send_c2s(hub, id, xb_proto.PLAY_SB_INTERACT, w)
+}
+
+priv fn pei_count_swings(
+    hub: std.sync.Shared<std.sync.Mutex<xb_net.LoopbackHub>>,
+    id: xb_net.ConnId,
+) -> u64 fails { xb_proto.ProtoError } {
+    let frames = drain_s2c(hub, id)
+    let swings = 0u64
+    for i in 0..frames.len() {
+        let (pid, r) = read_pkt_id(frames[i].view_of())?
+        if pid == xb_proto.PLAY_CB_SWING_ANIMATION {
+            let _ = xb_proto.SwingAnimation.decode(mut r)?
+            swings += 1u64
+        }
+    }
+    swings
+}
+
+priv fn pei_place_player(
+    mut srv: ServerState,
+    conn_raw: u64,
+    x: f64,
+    y: f64,
+    z: f64,
+    gm: xb_player.GameMode,
+    dead: bool,
+) {
+    if srv.sessions.remove(conn_raw) is .Some(s) {
+        s.x = x
+        s.y = y
+        s.z = z
+        s.vitals.gamemode = gm
+        s.vitals.dead = dead
+        srv.sessions.insert(conn_raw, move s)
+    }
+}
+
+test "PLAY_SB_INTERACT preflight dispatches player target identity, cancels vanilla, drains deferred cmd, and clears transients" {
+    let cfg = ServerConfig.default()
+    cfg.compression_threshold = -1
+    cfg.view_distance = 2u8
+    let srv = ServerState.minimal(move cfg)
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    let st = std.sync.Shared.new_mutex(pei_new_mock_state())
+    let st_lay = st.share()
+
+    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs, HotLoader.PeiMock(st_lay), xb_net.NetTransport.Loopback(hub_lay) } {
+        let (ld, _) = handle_rcon_command(mut srv, "xload pei sim://pei.so")
+        assert ld == "Loaded plugin pei from sim://pei.so"
+
+        let alice = join_offline_player(mut srv, hub, "Alice")
+        let bob = join_offline_player(mut srv, hub, "Bob")
+        let obs = join_offline_player(mut srv, hub, "Observer")
+        send_c2s_empty(hub, alice, xb_proto.PLAY_SB_PLAYER_LOADED)
+        send_c2s_empty(hub, bob, xb_proto.PLAY_SB_PLAYER_LOADED)
+        send_c2s_empty(hub, obs, xb_proto.PLAY_SB_PLAYER_LOADED)
+        step_tick(mut srv, .Some(0u64))
+
+        pei_place_player(mut srv, alice.raw, 0.5, 64.0, 0.5, .Survival, false)
+        pei_place_player(mut srv, bob.raw, 2.5, 64.0, 0.5, .Survival, false)
+        pei_place_player(mut srv, obs.raw, 1.5, 64.0, 2.5, .Survival, false)
+        let bob_eid = match srv.sessions.get_view(bob.raw) { .Some(s) => s.entity_id, .None => 0i32 }
+        assert bob_eid > 0
+
+        let _ = drain_s2c(hub, obs)
+
+        // Allow + deferred console command drains after session restoration.
+        std.sync.Shared.with_mutex(st) { mut m =>
+            m.cancel_next = false
+            m.emit_cmd = "say pei_ok"
+        }
+        pei_send_interact(hub, alice, bob_eid, 0)
+        step_tick(mut srv, .Some(0u64))
+
+        std.sync.Shared.with_mutex(st) { mut m =>
+            assert m.calls == 1u64
+            assert m.last_actor_id == alice.raw
+            assert m.last_entity_id == bob_eid
+            assert m.last_entity_kind == "player"
+            assert m.last_target_id == bob.raw
+            assert m.last_target_name == "Bob"
+            assert m.last_hand == 0i64
+            assert !m.saw_dirty_after_clear
+        }
+        assert srv.pending_console_cmds.is_empty()
+
+        let swings_allow = try { pei_count_swings(hub, obs)? } catch { err => { let _ = err; 99u64 } }
+        assert swings_allow == 1u64
+
+        // Cancel blocks vanilla swing and still drains deferred command.
+        std.sync.Shared.with_mutex(st) { mut m =>
+            m.cancel_next = true
+            m.emit_cmd = "say pei_cancel"
+        }
+        pei_send_interact(hub, alice, bob_eid, 1)
+        step_tick(mut srv, .Some(0u64))
+
+        std.sync.Shared.with_mutex(st) { mut m =>
+            assert m.calls == 2u64
+            assert m.last_hand == 1i64
+            assert m.last_target_id == bob.raw
+            assert m.last_target_name == "Bob"
+            assert !m.saw_dirty_after_clear
+        }
+        assert srv.pending_console_cmds.is_empty()
+
+        let swings_cancel = try { pei_count_swings(hub, obs)? } catch { err => { let _ = err; 99u64 } }
+        assert swings_cancel == 0u64
+
+        srv.hot_plugins.close_all()
+    }
+    std.sync.Shared.release_mutex(move st_lay)
+    std.sync.Shared.release_mutex(move st)
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "PLAY_SB_INTERACT rejects invalid hand, reach, dim, vanish, self, dead, spectator, unknown, and stale" {
+    let cfg = ServerConfig.default()
+    cfg.compression_threshold = -1
+    cfg.view_distance = 2u8
+    let srv = ServerState.minimal(move cfg)
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    let st = std.sync.Shared.new_mutex(pei_new_mock_state())
+    let st_lay = st.share()
+
+    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs, HotLoader.PeiMock(st_lay), xb_net.NetTransport.Loopback(hub_lay) } {
+        let (ld, _) = handle_rcon_command(mut srv, "xload pei sim://pei.so")
+        assert ld == "Loaded plugin pei from sim://pei.so"
+
+        let alice = join_offline_player(mut srv, hub, "Alice")
+        let bob = join_offline_player(mut srv, hub, "Bob")
+        send_c2s_empty(hub, alice, xb_proto.PLAY_SB_PLAYER_LOADED)
+        send_c2s_empty(hub, bob, xb_proto.PLAY_SB_PLAYER_LOADED)
+        step_tick(mut srv, .Some(0u64))
+
+        pei_place_player(mut srv, alice.raw, 0.5, 64.0, 0.5, .Survival, false)
+        pei_place_player(mut srv, bob.raw, 2.5, 64.0, 0.5, .Survival, false)
+        let alice_eid = match srv.sessions.get_view(alice.raw) { .Some(s) => s.entity_id, .None => 0i32 }
+        let bob_eid = match srv.sessions.get_view(bob.raw) { .Some(s) => s.entity_id, .None => 0i32 }
+
+        // Invalid hand, self, unknown/zero.
+        pei_send_interact(hub, alice, bob_eid, 2)
+        pei_send_interact(hub, alice, alice_eid, 0)
+        pei_send_interact(hub, alice, 0, 0)
+        pei_send_interact(hub, alice, 999999, 0)
+        step_tick(mut srv, .Some(0u64))
+
+        // Out of reach.
+        pei_place_player(mut srv, bob.raw, 20.5, 64.0, 0.5, .Survival, false)
+        pei_send_interact(hub, alice, bob_eid, 0)
+        step_tick(mut srv, .Some(0u64))
+
+        // Vanished target.
+        pei_place_player(mut srv, bob.raw, 2.5, 64.0, 0.5, .Survival, false)
+        srv.vanished_players.insert(bob.raw, 2u8)
+        pei_send_interact(hub, alice, bob_eid, 0)
+        step_tick(mut srv, .Some(0u64))
+        let _ = srv.vanished_players.remove(bob.raw)
+
+        // Different dimension.
+        srv.stage10.player_dims.insert(bob.raw, .Nether)
+        pei_send_interact(hub, alice, bob_eid, 0)
+        step_tick(mut srv, .Some(0u64))
+        srv.stage10.player_dims.insert(bob.raw, .Overworld)
+
+        // Dead actor.
+        pei_place_player(mut srv, alice.raw, 0.5, 64.0, 0.5, .Survival, true)
+        pei_send_interact(hub, alice, bob_eid, 0)
+        step_tick(mut srv, .Some(0u64))
+
+        // Spectator actor (preserves spectator exception without plugin dispatch).
+        pei_place_player(mut srv, alice.raw, 0.5, 64.0, 0.5, .Spectator, false)
+        pei_send_interact(hub, alice, bob_eid, 0)
+        step_tick(mut srv, .Some(0u64))
+
+        // Stale display mapping.
+        pei_place_player(mut srv, alice.raw, 0.5, 64.0, 0.5, .Survival, false)
+        srv.hot_plugins.display_id_to_key.insert(777, xb_api.own_str("stale_npc"))
+        pei_send_interact(hub, alice, 777, 0)
+        step_tick(mut srv, .Some(0u64))
+
+        std.sync.Shared.with_mutex(st) { mut m =>
+            assert m.calls == 0u64
+        }
+
+        // Valid display entity preserves key/kind and leaves player target identity empty.
+        let disp_eid = 778
+        srv.hot_plugins.display_id_to_key.insert(disp_eid, xb_api.own_str("npc:guide"))
+        srv.hot_plugins.display_entities.insert(
+            xb_api.own_str("npc:guide"),
+            xb_plugins.HostDisplayEntity {
+                entity_id: disp_eid,
+                entity_key: xb_api.own_str("npc:guide"),
+                entity_kind: xb_api.own_str("villager"),
+                world: xb_api.own_str("world"),
+                x: 2.0,
+                y: 64.0,
+                z: 0.5,
+                yaw: 0.0f32,
+                pitch: 0.0f32,
+                text: xb_api.own_str("Guide"),
+                scale: 1.0f32,
+                billboard: 0u8,
+                glowing: false,
+            },
+        )
+        pei_send_interact(hub, alice, disp_eid, 0)
+        step_tick(mut srv, .Some(0u64))
+
+        std.sync.Shared.with_mutex(st) { mut m =>
+            assert m.calls == 1u64
+            assert m.last_entity_id == disp_eid
+            assert m.last_entity_kind == "villager"
+            assert m.last_text_arg == "npc:guide"
+            assert m.last_target_id == 0u64
+            assert m.last_target_name == ""
+        }
+
+        srv.hot_plugins.close_all()
+    }
+    std.sync.Shared.release_mutex(move st_lay)
+    std.sync.Shared.release_mutex(move st)
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "PLAY_SB_INTERACT preserves default swing when no plugin subscribers are loaded" {
+    let cfg = ServerConfig.default()
+    cfg.compression_threshold = -1
+    cfg.view_distance = 2u8
+    let srv = ServerState.minimal(move cfg)
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+
+    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs, xb_plugins.HotLoader.Noop, xb_net.NetTransport.Loopback(hub_lay) } {
+        let alice = join_offline_player(mut srv, hub, "Alice")
+        let bob = join_offline_player(mut srv, hub, "Bob")
+        let obs = join_offline_player(mut srv, hub, "Observer")
+        send_c2s_empty(hub, alice, xb_proto.PLAY_SB_PLAYER_LOADED)
+        send_c2s_empty(hub, bob, xb_proto.PLAY_SB_PLAYER_LOADED)
+        send_c2s_empty(hub, obs, xb_proto.PLAY_SB_PLAYER_LOADED)
+        step_tick(mut srv, .Some(0u64))
+
+        pei_place_player(mut srv, alice.raw, 0.5, 64.0, 0.5, .Survival, false)
+        pei_place_player(mut srv, bob.raw, 2.5, 64.0, 0.5, .Survival, false)
+        pei_place_player(mut srv, obs.raw, 1.5, 64.0, 2.5, .Survival, false)
+        let bob_eid = match srv.sessions.get_view(bob.raw) { .Some(s) => s.entity_id, .None => 0i32 }
+        let _ = drain_s2c(hub, obs)
+
+        pei_send_interact(hub, alice, bob_eid, 0)
+        step_tick(mut srv, .Some(0u64))
+
+        let swings = try { pei_count_swings(hub, obs)? } catch { err => { let _ = err; 0u64 } }
+        assert swings == 1u64
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}

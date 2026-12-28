@@ -1,0 +1,132 @@
+/// Regression tests for MC 26.4.1 ore placement, scattered ore OOB RNG,
+/// underwater magma 3D scan/RNG, and huge fungus placement semantics.
+namespace xb_worldgen
+
+priv fn opt_make_layered_region(stone_top_y: i32, water_top_y: i32) -> Region3x3 {
+    let resolver = BlockStateResolver.from_fallback(move WorldgenBlocks.default_fallback())
+    let r = Region3x3.empty(0, 0, .Overworld, BIOME_PLAINS, move resolver)
+    for ci in 0..r.chunks.len() {
+        for si in 0..r.chunks[ci].sections.len() {
+            let base_y = r.min_y + (si * 16).to_i32()
+            for ly in 0..16 {
+                let wy = base_y + ly.to_i32()
+                let st = if wy == r.min_y {
+                    r.resolver.blocks.bedrock
+                } else if wy <= stone_top_y {
+                    r.resolver.blocks.stone
+                } else if wy <= water_top_y {
+                    r.resolver.blocks.water
+                } else {
+                    r.resolver.blocks.air
+                }
+                if st == r.resolver.blocks.air { continue }
+                for lz in 0..16 {
+                    for lx in 0..16 {
+                        let _ = r.chunks[ci].sections[si].set_block(lx, ly, lz, st)
+                    }
+                }
+            }
+        }
+        r.chunks[ci].recompute_heightmaps()
+    }
+    r
+}
+
+test "ore height_match splits iron_ore and deepslate_iron_ore at y 4" {
+    let r = opt_make_layered_region(32, 32)
+    let pack = FeatureDataPack.empty(r.resolver)
+    let hs_tag = pack.tags.find_tag("minecraft:height_specific_ore_replaceables") ?? 0u32
+    let rt_hm = pack.rule_arena.push_node(.HeightMatch(4, 2031))
+    let rt_hs = pack.rule_arena.push_node(.TagMatch(hs_tag))
+    let start = pack.rule_arena.children.len().to_u32()
+    pack.rule_arena.children.push(rt_hm)
+    pack.rule_arena.children.push(rt_hs)
+    let rt_upper = pack.rule_arena.push_node(.AllOf(start, 2u32))
+    let cfg = OreConfigDef {
+        size: 9,
+        discard_chance_on_air_exposure: 0.0f32,
+        targets: [
+            OreTargetDef { rule_test_idx: rt_upper, state_id: r.resolver.blocks.iron_ore },
+            OreTargetDef { rule_test_idx: rt_hs, state_id: r.resolver.deepslate_iron_ore },
+        ],
+    }
+    let rng = xb_rng.WorldgenRandom.new(xb_rng.RandomSource.xoroshiro(20260930))
+    assert(place_ore_feature(mut r, xb_math.BlockPos.new(8, 4, 8), cfg, pack.rule_arena, pack.tags, mut rng))
+    let upper_hits: u64 = 0u64
+    let lower_hits: u64 = 0u64
+    loop (wy: i32 = -4) {
+        if wy > 12 { break }
+        loop (wz: i32 = 0) {
+            if wz > 15 { break }
+            loop (wx: i32 = 0) {
+                if wx > 15 { break }
+                let st = r.get_block(wx, wy, wz)
+                if st == r.resolver.blocks.iron_ore {
+                    assert(wy >= 4)
+                    upper_hits += 1u64
+                } else if st == r.resolver.deepslate_iron_ore {
+                    assert(wy < 4)
+                    lower_hits += 1u64
+                }
+                continue(wx + 1)
+            }
+            continue(wz + 1)
+        }
+        continue(wy + 1)
+    }
+    assert(upper_hits > 0u64)
+    assert(lower_hits > 0u64)
+}
+
+test "scattered ore still consumes condition rng when offset leaves region" {
+    let r = opt_make_layered_region(32, 32)
+    let pack = FeatureDataPack.empty(r.resolver)
+    let rt_all = pack.rule_arena.push_node(.AlwaysTrue)
+    let cfg = OreConfigDef {
+        size: 3,
+        discard_chance_on_air_exposure: 0.5f32,
+        targets: [OreTargetDef { rule_test_idx: rt_all, state_id: r.resolver.blocks.ancient_debris }],
+    }
+    let rng = xb_rng.WorldgenRandom.new(xb_rng.RandomSource.legacy(12345))
+    let ctrl = xb_rng.WorldgenRandom.new(xb_rng.RandomSource.legacy(12345))
+    let tries = ctrl.next_int_bounded(4)
+    assert(place_scattered_ore_feature(mut r, xb_math.BlockPos.new(8, r.max_y - 1, 8), cfg, pack.rule_arena, pack.tags, mut rng))
+    assert(rng.count == 1 + tries * 7)
+    assert(r.out_of_region_writes == 0)
+}
+
+test "underwater magma scans down to floor and draws 3d cube rng" {
+    let r = opt_make_layered_region(30, 35)
+    let dry_rng = xb_rng.WorldgenRandom.new(xb_rng.RandomSource.legacy(7))
+    assert(!place_underwater_magma_feature(mut r, xb_math.BlockPos.new(8, 38, 8), 5, 1, 0.5f32, mut dry_rng))
+    assert(dry_rng.count == 0)
+
+    let short_rng = xb_rng.WorldgenRandom.new(xb_rng.RandomSource.legacy(7))
+    assert(!place_underwater_magma_feature(mut r, xb_math.BlockPos.new(8, 33, 8), 3, 1, 0.5f32, mut short_rng))
+    assert(short_rng.count == 0)
+
+    let rng = xb_rng.WorldgenRandom.new(xb_rng.RandomSource.legacy(7))
+    assert(place_underwater_magma_feature(mut r, xb_math.BlockPos.new(8, 33, 8), 5, 1, 1.0f32, mut rng))
+    assert(rng.count == 27)
+    assert(r.get_block(8, 30, 8) == r.resolver.magma_block)
+    assert(r.get_block(8, 31, 8) == r.resolver.blocks.water)
+}
+
+test "huge fungus requires valid base even when planted" {
+    let r = opt_make_layered_region(32, 32)
+    let cfg = HugeFungusConfigDef {
+        valid_base_block: r.resolver.blocks.crimson_nylium,
+        stem_state: r.resolver.crimson_stem,
+        hat_state: r.resolver.nether_wart_block,
+        decor_state: r.resolver.shroomlight,
+        planted: true,
+    }
+    let bad_rng = xb_rng.WorldgenRandom.new(xb_rng.RandomSource.legacy(19))
+    assert(!place_huge_fungus_feature(mut r, xb_math.BlockPos.new(8, 33, 8), cfg, mut bad_rng))
+    assert(bad_rng.count == 0)
+
+    let _ = r.set_block(8, 32, 8, r.resolver.blocks.crimson_nylium)
+    let ok_rng = xb_rng.WorldgenRandom.new(xb_rng.RandomSource.legacy(19))
+    assert(place_huge_fungus_feature(mut r, xb_math.BlockPos.new(8, 33, 8), cfg, mut ok_rng))
+    assert(r.get_block(8, 33, 8) == r.resolver.crimson_stem)
+}

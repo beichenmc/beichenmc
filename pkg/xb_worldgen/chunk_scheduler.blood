@@ -1,0 +1,237 @@
+/// Bounded `ChunkGenScheduler` priority queue and standalone deterministic
+/// `pregen_rect_parallel` pipeline entry point, split from `pipeline.blood`.
+namespace xb_worldgen
+
+// ---------------------------------------------------------------------------
+// Bounded ChunkGenScheduler
+// ---------------------------------------------------------------------------
+
+/// Bounded priority queue for chunk generation requests, prioritizing chunks
+/// closest to the active player focus while capping work to `max_chunks_per_tick`.
+pub struct ChunkGenScheduler {
+    pub max_chunks_per_tick: u64,
+    pending: Vec<xb_math.ChunkPos>,
+    queued_keys: Set<i64>,
+}
+
+pub fn ChunkGenScheduler.new(max_chunks_per_tick: u64) -> ChunkGenScheduler {
+    let cap = if max_chunks_per_tick == 0 { 1 } else { max_chunks_per_tick }
+    ChunkGenScheduler {
+        max_chunks_per_tick: cap,
+        pending: [],
+        queued_keys: Set.new(),
+    }
+}
+
+pub fn ChunkGenScheduler.default() -> ChunkGenScheduler {
+    ChunkGenScheduler.new(2)
+}
+
+pub fn ChunkGenScheduler.pending_count(s: ChunkGenScheduler) -> u64 {
+    s.pending.len()
+}
+
+pub fn ChunkGenScheduler.enqueue(mut s: ChunkGenScheduler, pos: xb_math.ChunkPos) {
+    let key = pos.pack_long()
+    if s.queued_keys.insert(key) {
+        s.pending.push(pos)
+    }
+}
+
+pub fn ChunkGenScheduler.clear(mut s: ChunkGenScheduler) {
+    s.pending.clear()
+    s.queued_keys = Set.new()
+}
+
+priv fn chunk_dist_sq(a: xb_math.ChunkPos, b: xb_math.ChunkPos) -> i64 {
+    let dx = a.x.to_i64() - b.x.to_i64()
+    let dz = a.z.to_i64() - b.z.to_i64()
+    dx * dx + dz * dz
+}
+
+/// Pops the pending chunk closest to `focus` (deterministic tie-break on `(x, z)`).
+pub fn ChunkGenScheduler.pop_next(
+    mut s: ChunkGenScheduler,
+    focus: xb_math.ChunkPos,
+) -> Option<xb_math.ChunkPos> {
+    let n = s.pending.len()
+    if n == 0 {
+        return .None
+    }
+    let best_i: u64 = 0
+    let best_pos = s.pending[0]
+    let best_d = chunk_dist_sq(best_pos, focus)
+    for i in 1..n {
+        let p = s.pending[i]
+        let d = chunk_dist_sq(p, focus)
+        if d < best_d || (d == best_d && (p.x < best_pos.x || (p.x == best_pos.x && p.z < best_pos.z))) {
+            best_i = i
+            best_pos = p
+            best_d = d
+        }
+    }
+    let last_i = n - 1
+    if best_i != last_i {
+        s.pending[best_i] = s.pending[last_i]
+    }
+    let _ = s.pending.pop() catch { NotFound => best_pos }
+    let _ = s.queued_keys.remove(best_pos.pack_long())
+    .Some(best_pos)
+}
+
+/// Generates up to `max_chunks_per_tick` chunks closest to `focus`.
+pub fn ChunkGenScheduler.step(
+    mut s: ChunkGenScheduler,
+    gen: WorldGenerator,
+    focus: xb_math.ChunkPos,
+) -> Vec<GeneratedChunk> {
+    let out: Vec<GeneratedChunk> = Vec.with_capacity(s.max_chunks_per_tick)
+    for _ in 0..s.max_chunks_per_tick {
+        let .Some(pos) = s.pop_next(focus) else { break }
+        out.push(generate_chunk(gen, pos.x, pos.z))
+    }
+    out
+}
+
+/// Deterministic standalone pipeline (no `--vanilla-data` directory required).
+pub fn pregen_rect_parallel(
+    config: PipelineConfig,
+    rect: PregenRect,
+) -> PregenBatchResult needs { std.tasks.Tasks, std.sys.Clock } {
+    let t_total = std.time.Timer.start()
+    let timings = StageTimings.zero()
+    let w = rect.width().to_u64()
+    let h = rect.height().to_u64()
+    let n = w * h
+    if n == 0u64 {
+        timings.total_ns = t_total.elapsed_ns()
+        return PregenBatchResult {
+            rect,
+            chunks: Vec.new(),
+            timings,
+            generated_count: 0u64,
+        }
+    }
+
+    let eff_seed = config.worldgen.effective_seed(config.seed)
+    let dim = config.dim
+    let blocks = config.blocks
+    let threads = config.threads
+    let x0 = rect.x0
+    let z0 = rect.z0
+    let is_flat = config.worldgen.profile is .Flat
+
+    let t1 = std.time.Timer.start()
+    let all_starts: Vec<PipelineStructureStart> = if is_flat {
+        Vec.new()
+    } else {
+        pg_build_starts_padded(eff_seed, dim, rect, threads)
+    }
+    timings.structure_starts_ns = t1.elapsed_ns()
+
+    let t2 = std.time.Timer.start()
+    let shared_starts = std.sync.Shared.new(move all_starts)
+    let refs_per_chunk: Vec<Vec<PipelineStructureStart>> = if is_flat {
+        let out: Vec<Vec<PipelineStructureStart>> = Vec.with_capacity(n)
+        for _ in 0..n { out.push(Vec.new()) }
+        out
+    } else if threads <= 1u64 || n <= 16u64 {
+        let out: Vec<Vec<PipelineStructureStart>> = Vec.with_capacity(n)
+        std.sync.Shared.with(shared_starts) { st =>
+            for idx in 0..n {
+                let cx = x0 + (idx % w).to_i32()
+                let cz = z0 + (idx / w).to_i32()
+                out.push(pg_collect_refs_from_starts(cx, cz, st.view_of()))
+            }
+        }
+        out
+    } else {
+        let conc = if threads < n { threads } else { n }
+        std.tasks.for_n_bounded(n, conc) { idx =>
+            let cx = x0 + (idx % w).to_i32()
+            let cz = z0 + (idx / w).to_i32()
+            std.sync.Shared.with(shared_starts) { st =>
+                pg_collect_refs_from_starts(cx, cz, st.view_of())
+            }
+        }
+    }
+    std.sync.Shared.release(move shared_starts)
+    timings.structure_references_ns = t2.elapsed_ns()
+
+    let t3 = std.time.Timer.start()
+    let base_router = match dim {
+        .Overworld => xb_worldgen_noise.NoiseRouter.overworld(eff_seed),
+        .Nether => xb_worldgen_noise.NoiseRouter.nether(eff_seed),
+        .TheEnd => xb_worldgen_noise.NoiseRouter.the_end(eff_seed),
+    }
+    let base_sampler = match dim {
+        .Overworld => xb_worldgen_noise.MultiNoiseSampler.overworld(),
+        .Nether => xb_worldgen_noise.MultiNoiseSampler.nether(),
+        .TheEnd => xb_worldgen_noise.MultiNoiseSampler.the_end(),
+    }
+    let shared_router = std.sync.Shared.new(move base_router)
+    let shared_sampler = std.sync.Shared.new(move base_sampler)
+    let generated_list: Vec<GeneratedChunk> = if threads <= 1u64 || n <= 1u64 {
+        let out: Vec<GeneratedChunk> = Vec.with_capacity(n)
+        std.sync.Shared.with(shared_router) { router =>
+            std.sync.Shared.with(shared_sampler) { sampler =>
+                for idx in 0..n {
+                    let cx = x0 + (idx % w).to_i32()
+                    let cz = z0 + (idx / w).to_i32()
+                    let gc = if is_flat {
+                        pg_generate_flat_chunk(dim, blocks, cx, cz)
+                    } else {
+                        pg_generate_pure_fallback_chunk(eff_seed, dim, router, sampler, blocks, cx, cz)
+                    }
+                    out.push(move gc)
+                }
+            }
+        }
+        out
+    } else {
+        let conc = if threads < n { threads } else { n }
+        std.tasks.for_n_bounded(n, conc) { idx =>
+            let cx = x0 + (idx % w).to_i32()
+            let cz = z0 + (idx / w).to_i32()
+            if is_flat {
+                pg_generate_flat_chunk(dim, blocks, cx, cz)
+            } else {
+                std.sync.Shared.with(shared_router) { router =>
+                    std.sync.Shared.with(shared_sampler) { sampler =>
+                        pg_generate_pure_fallback_chunk(eff_seed, dim, router, sampler, blocks, cx, cz)
+                    }
+                }
+            }
+        }
+    }
+    std.sync.Shared.release(move shared_router)
+    std.sync.Shared.release(move shared_sampler)
+    timings.noise_ns = t3.elapsed_ns()
+
+    let final_status = if config.run_spawns { ChunkStatus.Spawn } else { ChunkStatus.Features }
+    let chunks_out: Vec<PregenChunkResult> = Vec.with_capacity(n)
+    let idx: u64 = 0u64
+    for gc in move generated_list {
+        let r_sl = refs_per_chunk.items.slice_mut(idx, idx + 1u64)
+        let refs = std.mem.replace(mut r_sl[0], Vec.new())
+        chunks_out.push(PregenChunkResult {
+            chunk: move gc.chunk,
+            surface_y: gc.surface_y,
+            primary_biome: gc.primary_biome,
+            structures: move gc.structures,
+            chest_markers: move gc.chest_markers,
+            structure_refs: move refs,
+            spawns: Vec.new(),
+            status: final_status,
+        })
+        idx += 1u64
+    }
+    timings.total_ns = t_total.elapsed_ns()
+
+    PregenBatchResult {
+        rect,
+        chunks: move chunks_out,
+        timings,
+        generated_count: n,
+    }
+}

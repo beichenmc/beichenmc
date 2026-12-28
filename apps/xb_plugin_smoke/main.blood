@@ -1,0 +1,109 @@
+/// Standalone native plugin loader smoke entrypoint for packaged guest libraries.
+///
+/// Built with:
+///   blood build --release -o <smoke_root>/xb_plugin_smoke[.exe]
+namespace xb_plugin_smoke
+
+const SMOKE_LOAD_CYCLES: u64 = 2u64
+
+priv fn write_out_str(s: str) needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_out(s)?
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("stdout write error")
+        },
+    }
+}
+
+priv fn is_abs_plugin_path(path: str) -> bool {
+    let n = path.len()
+    if n == 0u64 {
+        return false
+    }
+    let b0 = path.byte(0u64)
+    if b0 == 47u8 {
+        return true
+    }
+    if n >= 2u64 && b0 == 92u8 && path.byte(1u64) == 92u8 {
+        return true
+    }
+    if n >= 3u64 && ((b0 >= 65u8 && b0 <= 90u8) || (b0 >= 97u8 && b0 <= 122u8)) && path.byte(1u64) == 58u8 {
+        let b2 = path.byte(2u64)
+        return b2 == 92u8 || b2 == 47u8
+    }
+    false
+}
+
+priv fn run_plugin_load_smoke(args: [str]) -> u8 needs { std.sys.Stdio, xb_plugins.HotLoader } {
+    if args.is_empty() {
+        std.sys.Stdio.eprintln("usage: xb_plugin_smoke <abs-plugin-path> [<abs-plugin-path> ...]")
+        return 2u8
+    }
+    let mgr = xb_plugins.HotPluginManager.new()
+    mgr.require_schema_hash = true
+    let count = args.len()
+    let failures: u64 = 0u64
+    for i in 0..count {
+        let path = args[i]
+        if path.is_empty() {
+            std.sys.Stdio.eprintln("FAIL: arg $i is empty")
+            failures += 1u64
+            continue
+        }
+        if !is_abs_plugin_path(path) {
+            std.sys.Stdio.eprintln("FAIL: arg $i must be an absolute path: $path")
+            failures += 1u64
+            continue
+        }
+        let name = "smoke_$i"
+        let ok = for cycle in 1u64..=SMOKE_LOAD_CYCLES {
+            match mgr.load_plugin(name, path, cycle, 0u64) {
+                .Ok(_) => (),
+                .Err(err) => {
+                    std.sys.Stdio.eprintln("FAIL: [$path] cycle $cycle/$SMOKE_LOAD_CYCLES load_plugin failed: $err")
+                    break false
+                },
+            }
+            match mgr.reload_plugin(name, .None, cycle, 0u64) {
+                .Ok(_) => (),
+                .Err(err) => {
+                    std.sys.Stdio.eprintln("FAIL: [$path] cycle $cycle/$SMOKE_LOAD_CYCLES reload_plugin failed: $err")
+                    break false
+                },
+            }
+            match mgr.unload_plugin(name, cycle, 0u64) {
+                .Ok(_) => (),
+                .Err(err) => {
+                    std.sys.Stdio.eprintln("FAIL: [$path] cycle $cycle/$SMOKE_LOAD_CYCLES unload_plugin failed: $err")
+                    break false
+                },
+            }
+        } else {
+            true
+        }
+        if !ok {
+            failures += 1u64
+        } else {
+            write_out_str("ok: $path (cycles=$SMOKE_LOAD_CYCLES)\n")
+        }
+    }
+    mgr.close_all()
+    if failures > 0u64 {
+        std.sys.Stdio.eprintln("FAIL: $failures/$count plugin(s) failed loader smoke check")
+        return 1u8
+    }
+    write_out_str("ok: $count plugin(s) passed loader smoke check (cycles=$SMOKE_LOAD_CYCLES)\n")
+    0u8
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        provide { xb_plugins.HotDl } {
+            provide { xb_plugins.HotLoader.Native } {
+                let args = std.os.args()
+                run_plugin_load_smoke(args.view_of())
+            }
+        }
+    }
+}

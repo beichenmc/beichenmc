@@ -1540,93 +1540,50 @@ priv fn ns_unpack_sortable(k: i64) -> xb_math.ChunkPos {
     xb_math.ChunkPos.new(cx, cz)
 }
 
-/// Exact union area of `[hx-8, hx+8] x [hz-8, hz+8]` squares across all players
-/// without inserting `289 * players` entries into `nat_chunk_seen`.
-priv fn ns_spawnable_chunk_count(mut srv: ServerState, ps: [xb_mobs.PlayerSnapshot]) -> i32 {
-    let _ = srv
-    let pn = ps.len()
-    if pn == 0u64 {
-        return 0
+/// A tracked spectator contributes to the global cap, never to proximity or local caps.
+/// Sort one interval per column of each 17x17 square in the eligible-chunk scratch
+/// buffer. Equal-width intervals have increasing ends, so only adjacent overlaps matter.
+priv fn ns_spawnable_chunk_count(
+    mut columns: Vec<i64>,
+    ps: [xb_mobs.PlayerSnapshot],
+    spectators: [xb_math.ChunkPos],
+) -> i32 {
+    let count = ps.len() + spectators.len()
+    if count <= 1u64 {
+        return count.to_i32() * NS_MAGIC_NUMBER
     }
-    if pn == 1u64 {
-        return 289
-    }
-    let unique: Vec<(i32, i32)> = Vec.with_capacity(pn)
-    for pi in 0..pn {
-        let p = ps[pi]
-        let hx = p.x.floor().to_i32() >> 4
-        let hz = p.z.floor().to_i32() >> 4
-        let seen = false
-        for ui in 0..unique.len() {
-            let u = unique[ui]
-            if u.0 == hx && u.1 == hz {
-                seen = true
-                break
-            }
+    columns.clear()
+    for i in 0..count {
+        let cp = if i < ps.len() {
+            xb_math.ChunkPos.new(ps[i].x.floor().to_i32() >> 4, ps[i].z.floor().to_i32() >> 4)
+        } else {
+            spectators[i - ps.len()]
         }
-        if !seen {
-            unique.push((hx, hz))
+        for x in (cp.x - 8i32)..(cp.x + 9i32) {
+            columns.push(ns_pack_sortable(x, cp.z))
         }
     }
-    let un = unique.len()
-    if un == 1u64 {
-        return 289
+    columns.sort()
+    let prev = ns_unpack_sortable(columns[0])
+    let total = 17i32
+    for i in 1..columns.len() {
+        let cp = ns_unpack_sortable(columns[i])
+        let delta = cp.z - prev.z
+        total += if cp.x == prev.x && delta < 17i32 { delta } else { 17i32 }
+        prev = cp
     }
-    let xs: Vec<i32> = Vec.with_capacity(un * 2u64)
-    for ui in 0..un {
-        let hx = unique[ui].0
-        xs.push(hx - 8)
-        xs.push(hx + 9)
-    }
-    xs.sort()
-    let x_cnt = xs.len()
-    let x_uniq = 0u64
-    for xi in 0..x_cnt {
-        let xv = xs[xi]
-        if x_uniq == 0u64 || xs[x_uniq - 1u64] != xv {
-            xs[x_uniq] = xv
-            x_uniq += 1u64
-        }
-    }
-    let total: i64 = 0i64
-    let ys: Vec<i64> = Vec.with_capacity(un)
-    for xi in 0..(x_uniq - 1u64) {
-        let x0 = xs[xi]
-        let x1 = xs[xi + 1u64]
-        let w = (x1 - x0).to_i64()
-        ys.clear()
-        for ui in 0..un {
-            let u = unique[ui]
-            if u.0 - 8 <= x0 && x0 < u.0 + 9 {
-                let y0 = (u.1 - 8).to_i64()
-                let y1 = (u.1 + 9).to_i64()
-                ys.push(((y0 + 0x80000000i64) << 32i64) | ((y1 + 0x80000000i64) & 0xFFFFFFFFi64))
-            }
-        }
-        if ys.is_empty() {
-            continue
-        }
-        ys.sort()
-        let h: i64 = 0i64
-        let cur_s = (ys[0] >> 32i64) - 0x80000000i64
-        let cur_e = (ys[0] & 0xFFFFFFFFi64) - 0x80000000i64
-        for yi in 1..ys.len() {
-            let s = (ys[yi] >> 32i64) - 0x80000000i64
-            let e = (ys[yi] & 0xFFFFFFFFi64) - 0x80000000i64
-            if s <= cur_e {
-                if e > cur_e {
-                    cur_e = e
-                }
-            } else {
-                h += cur_e - cur_s
-                cur_s = s
-                cur_e = e
-            }
-        }
-        h += cur_e - cur_s
-        total += w * h
-    }
-    total.to_i32()
+    total
+}
+
+test "spectators extend only the tracked spawn area, counting overlaps once across zero" {
+    let columns: Vec<i64> = []
+    let players: Vec<xb_mobs.PlayerSnapshot> = [xb_mobs.PlayerSnapshot.new(1u32, -0.5, 64.0, -0.5)]
+    let spectators: Vec<xb_math.ChunkPos> = []
+    assert ns_spawnable_chunk_count(mut columns, players.view_of(), spectators.view_of()) == 289
+    spectators.push(xb_math.ChunkPos.new(0, 0))
+    spectators.push(xb_math.ChunkPos.new(0, 0))
+    spectators.push(xb_math.ChunkPos.new(40, 0))
+    assert ns_spawnable_chunk_count(mut columns, players.view_of(), spectators.view_of()) == 611
 }
 
 priv fn ns_local_cap_ok(
@@ -2149,13 +2106,14 @@ priv fn ns_spawn_dim(
     mut srv: ServerState,
     dim: u8,
     ps: [xb_mobs.PlayerSnapshot],
+    spectators: [xb_math.ChunkPos],
     difficulty: u8,
     peaceful: bool,
 ) needs { xb_net.NetTransport } {
     if ps.is_empty() {
         return
     }
-    let spawnable = ns_spawnable_chunk_count(mut srv, ps)
+    let spawnable = ns_spawnable_chunk_count(mut srv.stage8.nat_chunks, ps, spectators)
     ns_census(mut srv, dim, ps)
     ns_collect_eligible_chunks(mut srv, dim, ps)
 
@@ -2234,12 +2192,27 @@ pub fn s8_natural_spawn_tick(mut srv: ServerState) needs { std.sys.Fs, xb_net.Ne
     nether_players.clear()
     let end_players = std.mem.replace(mut srv.stage8.end_players_buf, [])
     end_players.clear()
+    let spectators: Vec<xb_math.ChunkPos> = []
+    let nether_spectators: Vec<xb_math.ChunkPos> = []
+    let end_spectators: Vec<xb_math.ChunkPos> = []
     let ids = srv.play_conns.items_view()
     for i in 0..ids.len() {
         if srv.sessions.get_view(ids[i]) is .Some(s) {
-            if !s.vitals.dead && s.vitals.gamemode != .Spectator {
+            let pdim = s8_dim_to_u8(stage10_player_dim(srv.stage10, ids[i]))
+            if s.vitals.gamemode == .Spectator {
+                if !srv.stage7.gamerules.spectators_generate_chunks {
+                    continue
+                }
+                let cp = xb_math.ChunkPos.new(s.x.floor().to_i32() >> 4, s.z.floor().to_i32() >> 4)
+                if pdim == 1u8 {
+                    nether_spectators.push(cp)
+                } else if pdim == 2u8 {
+                    end_spectators.push(cp)
+                } else {
+                    spectators.push(cp)
+                }
+            } else if !s.vitals.dead {
                 let snap = xb_mobs.PlayerSnapshot.new(s.entity_id.cast_unsigned(), s.x, s.y, s.z)
-                let pdim = s8_dim_to_u8(stage10_player_dim(srv.stage10, ids[i]))
                 if pdim == 1u8 {
                     nether_players.push(snap)
                 } else if pdim == 2u8 {
@@ -2251,9 +2224,9 @@ pub fn s8_natural_spawn_tick(mut srv: ServerState) needs { std.sys.Fs, xb_net.Ne
         }
     }
     s8_sync_next_id_in(mut srv)
-    ns_spawn_dim(mut srv, 0u8, players.view_of(), difficulty, peaceful)
-    ns_spawn_dim(mut srv, 1u8, nether_players.view_of(), difficulty, peaceful)
-    ns_spawn_dim(mut srv, 2u8, end_players.view_of(), difficulty, peaceful)
+    ns_spawn_dim(mut srv, 0u8, players.view_of(), spectators.view_of(), difficulty, peaceful)
+    ns_spawn_dim(mut srv, 1u8, nether_players.view_of(), nether_spectators.view_of(), difficulty, peaceful)
+    ns_spawn_dim(mut srv, 2u8, end_players.view_of(), end_spectators.view_of(), difficulty, peaceful)
     s8_sync_next_id_out(mut srv)
     players.clear()
     srv.stage8.players_buf = move players

@@ -1,0 +1,181 @@
+/// Scoped-precedence permission projection, canonical context/cache keys, and
+/// full snapshot fingerprinting shared across `xb_plugins` and `xb_server`.
+namespace xb_plugins
+
+/// Canonical RBAC query context key (`""` and `"global"` normalize to `""`).
+pub fn hi_norm_perm_context(raw: str) -> str {
+    let norm = hi_norm_field_strip_pipe(raw)
+    if norm == "global" {
+        ""
+    } else {
+        norm
+    }
+}
+
+/// Returns the normalized world context key for `actor_id`, or `""` (global
+/// only) when `actor_id == 0` (console/offline non-world actor).
+pub fn HotPluginManager.actor_perm_context(mgr: HotPluginManager, actor_id: u64) -> str {
+    if actor_id == 0u64 {
+        return ""
+    }
+    match mgr.player_worlds.get_view(actor_id) {
+        .Some(w) => hi_norm_perm_context(w),
+        .None => "world",
+    }
+}
+
+/// Collision-free cache key binding canonical actor UUID, name, and context.
+pub fn perm_actor_cache_key(actor_name: str, actor_uuid: str, context: str) -> str {
+    let compact = hi_norm_uuid_compact(actor_uuid)
+    let u = if !compact.is_empty() {
+        compact
+    } else {
+        hi_ascii_lower(actor_uuid.trim())
+    }
+    let n = hi_ascii_lower(actor_name.trim())
+    let c = hi_norm_perm_context(context)
+    xb_api.own_str("${u.len()}:$u:${n.len()}:$n:${c.len()}:$c")
+}
+
+/// Collision-free RBAC group-chain cache key scoped by normalized context.
+pub fn perm_chain_cache_key(qctx: str, seeds: [str]) -> str {
+    let c = hi_norm_perm_context(qctx)
+    let b = std.bytes.Bytes.with_capacity(c.len() + 16u64 + seeds.len() * 12u64)
+    b.push_u64(c.len())
+    b.push_str(":")
+    b.push_str(c)
+    for i in 0u64..seeds.len() {
+        let s = seeds[i]
+        b.push_str("|")
+        b.push_u64(s.len())
+        b.push_str(":")
+        b.push_str(s)
+    }
+    b.into_str_lossy()
+}
+
+@overflow(wrap)
+priv fn hi_mix_opt_str(h: u64, opt: Option<str>) -> u64 {
+    match opt {
+        .Some(s) => hi_mix_u64(hi_mix_u64(h, 1u64), hi_fnv1a(s)),
+        .None => hi_mix_u64(h, 0u64),
+    }
+}
+
+/// Full content fingerprint for `PlayerPermSnapshot` matching Rust
+/// `PermSnapshot::fingerprint()` (nodes + primary_group + prefix + suffix + weight).
+@overflow(wrap)
+pub fn perm_snapshot_fingerprint(
+    nodes: Map<str, bool>,
+    primary_group: str,
+    prefix: Option<str>,
+    suffix: Option<str>,
+    weight: i32,
+) -> u64 {
+    let h: u64 = 0xCBF29CE484222325u64
+    h = hi_mix_u64(h, hi_fnv1a(primary_group))
+    h = hi_mix_opt_str(h, prefix)
+    h = hi_mix_opt_str(h, suffix)
+    h = hi_mix_u64(h, weight.cast_unsigned().to_u64())
+    hi_mix_u64(h, perm_map_fingerprint(nodes))
+}
+
+priv fn perm_map_has_wildcard(m: Map<str, bool>) -> bool {
+    let keys = m.keys_view()
+    for i in 0u64..keys.len() {
+        let k = keys[i]
+        if k == "*" || k == "'*'" || k.ends_with(".*") {
+            return true
+        }
+    }
+    false
+}
+
+/// Overlays a higher-precedence permission map onto a lower-precedence map.
+/// When `higher` contains any wildcard (`*`, `'*'`, or `prefix.*`), any lower
+/// key matched by that wildcard is removed first so lower-tier exact entries
+/// cannot outrank higher-tier wildcards (even for undeclared nodes).
+pub fn perm_overlay_higher_over_lower(mut dest: Map<str, bool>, higher: Map<str, bool>) {
+    if higher.is_empty() {
+        return
+    }
+    if perm_map_has_wildcard(higher) && !dest.is_empty() {
+        let to_drop: Vec<str> = []
+        let dkeys = dest.keys_view()
+        for i in 0u64..dkeys.len() {
+            let dk = dkeys[i]
+            if !higher.contains(dk) && lookup_wildcard_perm(higher, dk).is_some() {
+                to_drop.push(xb_api.own_str(dk))
+            }
+        }
+        for i in 0u64..to_drop.len() {
+            let _ = dest.remove(to_drop[i])
+        }
+    }
+    copy_grants_into(higher, mut dest)
+}
+
+/// Overlays subject-scoped buckets in exact low-to-high precedence order:
+/// `"*"` < `name_lower` < `name_raw` < `uuid_compact` < `uuid_dashed` < `uuid_raw`,
+/// preserving higher-tier wildcard shadowing over lower-tier exact entries.
+pub fn perm_overlay_subject_scoped(
+    subjects: Map<str, Map<str, bool>>,
+    actor_name: str,
+    actor_uuid: str,
+    mut dest: Map<str, bool>,
+) {
+    if subjects.is_empty() {
+        return
+    }
+    if subjects.get_view("*") is .Some(b) {
+        perm_overlay_higher_over_lower(mut dest, b)
+    }
+    let name_raw = actor_name.trim()
+    let name_lower = hi_ascii_lower(name_raw)
+    if !name_lower.is_empty() {
+        if subjects.get_view(name_lower) is .Some(b) {
+            perm_overlay_higher_over_lower(mut dest, b)
+        }
+    }
+    if !name_raw.is_empty() && name_raw != name_lower {
+        if subjects.get_view(name_raw) is .Some(b) {
+            perm_overlay_higher_over_lower(mut dest, b)
+        }
+    }
+    let uuid_raw = actor_uuid.trim()
+    let uuid_compact = hi_norm_uuid_compact(uuid_raw)
+    let uuid_dashed = hi_norm_uuid_dashed(uuid_raw)
+    if !uuid_compact.is_empty() {
+        if subjects.get_view(uuid_compact) is .Some(b) {
+            perm_overlay_higher_over_lower(mut dest, b)
+        }
+    }
+    if !uuid_dashed.is_empty() && uuid_dashed != uuid_compact {
+        if subjects.get_view(uuid_dashed) is .Some(b) {
+            perm_overlay_higher_over_lower(mut dest, b)
+        }
+    }
+    if !uuid_raw.is_empty() && uuid_raw != uuid_compact && uuid_raw != uuid_dashed {
+        if subjects.get_view(uuid_raw) is .Some(b) {
+            perm_overlay_higher_over_lower(mut dest, b)
+        }
+    }
+}
+
+/// Expands wildcards already present in `dest` into missing `declared_nodes`
+/// entries without overwriting explicit verdicts or inventing denials.
+pub fn perm_expand_declared_wildcards(mut dest: Map<str, bool>, declared_nodes: [str]) {
+    if dest.is_empty() || declared_nodes.is_empty() || !perm_map_has_wildcard(dest) {
+        return
+    }
+    let snap: Map<str, bool> = Map.new()
+    copy_grants_into(dest, mut snap)
+    for i in 0u64..declared_nodes.len() {
+        let dnode = declared_nodes[i]
+        if !dest.contains(dnode) {
+            if lookup_wildcard_perm(snap, dnode) is .Some(v) {
+                dest.insert(xb_api.own_str(dnode), v)
+            }
+        }
+    }
+}

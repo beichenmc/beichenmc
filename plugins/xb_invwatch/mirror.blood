@@ -1,0 +1,660 @@
+/// InvSee++-compatible 9x6 inventory & 9x3 enderchest mirror screen helpers.
+///
+/// Maps XBeichen wire inventory slots (`serialize_inventory_snap`) into the
+/// mirror layout:
+/// - mirror 0..=8  <- wire 36..=44 (hotbar)
+/// - mirror 9..=35 <- wire 9..=35  (main inventory)
+/// - mirror 36..=39 <- wire 8..=5  (armor: boots -> helmet)
+/// - mirror 40     <- wire 45      (offhand)
+/// - mirror 41..=53                (locked padding in 9x6 editable view)
+///
+/// Opens editable mirrors with `emit_open_editable_chest_menu` (owner-checked)
+/// and read-only mirrors with `emit_open_chest_menu`. Populates contents via
+/// `emit_set_viewer_stack` (`SetMenuStack` carrying `owner = ctx.plugin_name`).
+namespace xb_invwatch
+
+pub const INV_ROWS: u8 = 6u8
+pub const ENDER_ROWS: u8 = 3u8
+pub const INV_VIEW_LEN: u64 = 41u64
+pub const INV_GRID_LEN: u64 = 54u64
+/// Physical slots 41..=53 locked as non-movable padding in the 9x6 mirror.
+pub const INV_LOCKED_MASK: u64 = 0x003FFE0000000000u64
+pub const MIRROR_ACTION_TAG: str = "xb_invwatch_pad"
+pub const MIRROR_OBS_GROUP: str = "invwatch"
+pub const MIRROR_SEQ_KEY: str = "mirror_seq"
+
+pub fn viewer_menu_key(lower_name: str) -> str {
+    xb_api.own_str("viewer_menu:$lower_name")
+}
+
+pub fn viewer_edit_key(lower_name: str) -> str {
+    xb_api.own_str("viewer_edit:$lower_name")
+}
+
+pub fn stack_key(prefix: str, lower_name: str, wire_slot: u64) -> str {
+    xb_api.own_str("stack:$prefix:$lower_name:$wire_slot")
+}
+
+/// Wire inventory slot index corresponding to an inventory mirror slot (0..=40).
+pub fn wire_of_view(view: u64) -> u64 {
+    if view <= 8u64 {
+        36u64 + view
+    } else if view <= 35u64 {
+        view
+    } else if view <= 39u64 {
+        44u64 - view
+    } else {
+        45u64
+    }
+}
+
+/// Inventory mirror slot (0..=40) corresponding to a wire inventory slot, or `.None`.
+pub fn view_of_wire(wire: u64) -> Option<u64> {
+    if wire >= 36u64 && wire <= 44u64 {
+        .Some(wire - 36u64)
+    } else if wire >= 9u64 && wire <= 35u64 {
+        .Some(wire)
+    } else if wire >= 5u64 && wire <= 8u64 {
+        .Some(44u64 - wire)
+    } else if wire == 45u64 {
+        .Some(40u64)
+    } else {
+        .None
+    }
+}
+
+/// Returns `true` when `target` refers to the invoking player (self-inspection guard).
+pub fn mirror_is_self(
+    ctx: xb_api.HotPluginContext,
+    target_lower: str,
+    online_id: u64,
+) -> bool {
+    let viewer_lower = to_lower_ascii(ctx.actor_name.trim())
+    if !viewer_lower.is_empty() && target_lower == viewer_lower {
+        return true
+    }
+    if ctx.actor_id != 0u64 && online_id != 0u64 && online_id == ctx.actor_id {
+        return true
+    }
+    false
+}
+
+/// Returns `true` when an explicit exemption flag is set for `target_lower`.
+/// Host permission hooks may populate these flags when LuckPerms/perm snapshots are active.
+pub fn target_is_exempt(
+    ctx: xb_api.HotPluginContext,
+    target_lower: str,
+    is_ender: bool,
+) -> bool {
+    let scoped = if is_ender {
+        "exempt:ec:$target_lower"
+    } else {
+        "exempt:inv:$target_lower"
+    }
+    if ctx.flags.lookup(scoped) is .Some(v) && v {
+        return true
+    }
+    if ctx.flags.lookup("exempt:$target_lower") is .Some(v) && v {
+        return true
+    }
+    false
+}
+
+/// Returns `true` when an explicit exemption-bypass flag is set for `viewer_lower`.
+pub fn actor_has_bypass(
+    ctx: xb_api.HotPluginContext,
+    viewer_lower: str,
+    is_ender: bool,
+) -> bool {
+    let scoped = if is_ender {
+        "bypass:ec:$viewer_lower"
+    } else {
+        "bypass:inv:$viewer_lower"
+    }
+    if ctx.flags.lookup(scoped) is .Some(v) && v {
+        return true
+    }
+    if ctx.flags.lookup("bypass:$viewer_lower") is .Some(v) && v {
+        return true
+    }
+    false
+}
+
+/// Explicit-deny-wins permission check against `host.permission.<node>`.
+pub fn has_host_perm(ctx: xb_api.HotPluginContext, node: str, default_op: bool) -> bool {
+    let key = "${xb_api.HOST_PERM_FLAG_PREFIX}$node"
+    match ctx.flags.lookup(key) {
+        .Some(false) => false,
+        .Some(true) => true,
+        .None => if default_op { ctx.actor_op_level >= REQUIRED_OP_LEVEL } else { false },
+    }
+}
+
+/// Explicit-deny-wins permission check with an inherited parent node fallback
+/// matching `invseeplusplus.view` -> `invseeplusplus.{invsee,endersee}.view`.
+pub fn has_host_perm_with_parent(
+    ctx: xb_api.HotPluginContext,
+    node: str,
+    parent: str,
+    default_op: bool,
+) -> bool {
+    let child_key = "${xb_api.HOST_PERM_FLAG_PREFIX}$node"
+    match ctx.flags.lookup(child_key) {
+        .Some(false) => false,
+        .Some(true) => true,
+        .None => {
+            let parent_key = "${xb_api.HOST_PERM_FLAG_PREFIX}$parent"
+            match ctx.flags.lookup(parent_key) {
+                .Some(false) => false,
+                .Some(true) => true,
+                .None => if default_op { ctx.actor_op_level >= REQUIRED_OP_LEVEL } else { false },
+            }
+        },
+    }
+}
+
+/// Returns `true` when `viewer_lower` may edit the mirror. Explicit per-viewer
+/// edit flags win; otherwise checks `host.permission.invseeplusplus.<kind>.edit`
+/// with op-level fallback so view-only grants stay strictly read-only.
+pub fn actor_can_edit_mirror(
+    ctx: xb_api.HotPluginContext,
+    viewer_lower: str,
+    is_ender: bool,
+) -> bool {
+    let scoped = if is_ender {
+        "edit:ec:$viewer_lower"
+    } else {
+        "edit:inv:$viewer_lower"
+    }
+    if ctx.flags.lookup(scoped) is .Some(v) {
+        return v
+    }
+    if ctx.flags.lookup("edit:$viewer_lower") is .Some(v) {
+        return v
+    }
+    let edit_node = if is_ender {
+        "invseeplusplus.endersee.edit"
+    } else {
+        "invseeplusplus.invsee.edit"
+    }
+    has_host_perm(ctx, edit_node, true)
+}
+
+priv fn next_mirror_menu_id(
+    mut ctx: xb_api.HotPluginContext,
+    target_lower: str,
+    is_ender: bool,
+) -> str {
+    let prev: i64 = match ctx.counters.lookup(MIRROR_SEQ_KEY) {
+        .Some(v) if v >= 0i64 => v,
+        _ => 0i64,
+    }
+    let next = prev + 1i64
+    ctx.counters.insert(xb_api.own_str(MIRROR_SEQ_KEY), next)
+    let kind = if is_ender { "ec" } else { "inv" }
+    xb_api.own_str("invwatch:$kind:$target_lower:$next")
+}
+
+/// Subscribes `target_id` in `ctx.observations.players` under `MIRROR_OBS_GROUP`.
+pub fn subscribe_target_obs(mut ctx: xb_api.HotPluginContext, target_id: u64) {
+    if target_id == 0u64 {
+        return
+    }
+    for i in 0u64..ctx.observations.players.len() {
+        let p = ctx.observations.players[i]
+        if p.group == MIRROR_OBS_GROUP && p.id == target_id {
+            return
+        }
+    }
+    ctx.observations.players.push(xb_api.ObservedPlayer {
+        group: xb_api.own_str(MIRROR_OBS_GROUP),
+        id: target_id,
+    })
+}
+
+priv fn any_viewer_watching_id(
+    ctx: xb_api.HotPluginContext,
+    target_id: u64,
+) -> bool {
+    if target_id == 0u64 {
+        return false
+    }
+    let keys = ctx.kv.keys_view()
+    for i in 0u64..keys.len() {
+        let k = keys[i]
+        if !k.starts_with("viewer:") {
+            continue
+        }
+        let .Some(val) = ctx.kv.get_view(k) else { continue }
+        if !val.starts_with("inv:") {
+            continue
+        }
+        let watched_lower = val[4..val.len()]
+        if ctx.counters.lookup("id:$watched_lower") is .Some(raw_id) && raw_id > 0i64 {
+            if raw_id.cast_unsigned() == target_id {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Removes `target_id` from `MIRROR_OBS_GROUP` if no active viewer still watches it.
+pub fn unsubscribe_unused_obs(mut ctx: xb_api.HotPluginContext, target_id: u64) {
+    if target_id == 0u64 || any_viewer_watching_id(ctx, target_id) {
+        return
+    }
+    let kept: Vec<xb_api.ObservedPlayer> = []
+    let removed = false
+    for i in 0u64..ctx.observations.players.len() {
+        let p = ctx.observations.players[i]
+        if p.group == MIRROR_OBS_GROUP && p.id == target_id {
+            removed = true
+        } else {
+            kept.push(xb_api.ObservedPlayer {
+                group: xb_api.own_str(p.group),
+                id: p.id,
+                available: p.available,
+                world: xb_api.own_str(p.world),
+                health: p.health,
+                gamemode: p.gamemode,
+                inventory: xb_api.own_str(p.inventory),
+                effects: p.effects.clone(),
+                inventory_revision: p.inventory_revision,
+                effect_details: p.effect_details.clone(),
+                effects_revision: p.effects_revision,
+                effects_cleared: p.effects_cleared,
+                pose: p.pose,
+                in_water: p.in_water,
+            })
+        }
+    }
+    if removed {
+        ctx.observations.players = move kept
+    }
+}
+
+/// Reads the host-refreshed inventory snapshot for `target_id`, if subscribed & available.
+pub fn lookup_observed_inventory(
+    ctx: xb_api.HotPluginContext,
+    target_id: u64,
+) -> Option<str> {
+    if target_id == 0u64 {
+        return .None
+    }
+    for i in 0u64..ctx.observations.players.len() {
+        let p = ctx.observations.players[i]
+        if p.group == MIRROR_OBS_GROUP && p.id == target_id && p.available && !p.inventory.is_empty() {
+            return .Some(xb_api.own_str(p.inventory))
+        }
+    }
+    .None
+}
+
+priv fn release_viewer_state(mut ctx: xb_api.HotPluginContext, viewer_lower: str) {
+    let old_target_lower = ""
+    let old_is_inv = false
+    if ctx.kv.remove("viewer:$viewer_lower") is .Some(prev) {
+        if prev.starts_with("inv:") {
+            old_target_lower = xb_api.own_str(prev[4..prev.len()])
+            old_is_inv = true
+        }
+    }
+    let _ = ctx.kv.remove("viewer_menu:$viewer_lower")
+    let _ = ctx.flags.remove("viewer_edit:$viewer_lower")
+    if old_is_inv && !old_target_lower.is_empty() {
+        if ctx.counters.lookup("id:$old_target_lower") is .Some(raw_id) && raw_id > 0i64 {
+            unsubscribe_unused_obs(mut ctx, raw_id.cast_unsigned())
+        }
+    }
+}
+
+/// Opens the 9x6 inventory or 9x3 enderchest mirror for `ctx.actor_id` and populates
+/// every visible slot through owner-checked `SetMenuStack` (`emit_set_viewer_stack`).
+pub fn open_mirror_screen(
+    mut ctx: xb_api.HotPluginContext,
+    viewer_lower: str,
+    target_lower: str,
+    display: str,
+    is_ender: bool,
+    editable: bool,
+    snap: str,
+) -> str {
+    release_viewer_state(mut ctx, viewer_lower)
+    let menu_id = next_mirror_menu_id(mut ctx, target_lower, is_ender)
+    let rows = if is_ender { ENDER_ROWS } else { INV_ROWS }
+    let label = if is_ender { "enderchest" } else { "inventory" }
+    let prefix = if is_ender { "ec" } else { "inv" }
+    let title = xb_api.own_str("$display's $label")
+
+    if editable {
+        let locked = if is_ender { 0u64 } else { INV_LOCKED_MASK }
+        let tag = if is_ender { "" } else { MIRROR_ACTION_TAG }
+        ctx.emit_open_editable_chest_menu(ctx.actor_id, menu_id, title, rows, locked, tag)
+    } else {
+        ctx.emit_open_chest_menu(ctx.actor_id, menu_id, title, rows)
+    }
+
+    let parsed = parse_snap(snap)
+    for i in 0u64..parsed.entries.len() {
+        let e = parsed.entries[i]
+        if e.count == 0u64 {
+            continue
+        }
+        let mirror_slot: u64 = if is_ender {
+            if e.slot >= ENDER_SLOT_COUNT { continue }
+            e.slot
+        } else {
+            let .Some(mapped) = view_of_wire(e.slot) else { continue }
+            mapped
+        }
+        let sk = stack_key(prefix, target_lower, e.slot)
+        let encoded = match ctx.kv.get_view(sk) {
+            .Some(saved) if !saved.is_empty() => xb_api.own_str(saved),
+            _ => xb_api.own_str("${e.item}|${e.count}|"),
+        }
+        ctx.emit_set_viewer_stack(ctx.actor_id, menu_id, mirror_slot.to_u8(), encoded)
+    }
+
+    ctx.kv.insert(viewer_key(viewer_lower), xb_api.own_str("$prefix:$target_lower"))
+    ctx.kv.insert(viewer_menu_key(viewer_lower), xb_api.own_str(menu_id))
+    ctx.flags.insert(viewer_edit_key(viewer_lower), editable)
+    menu_id
+}
+
+/// Cleans up viewer session state when a player quits.
+pub fn close_viewer_on_quit(mut ctx: xb_api.HotPluginContext, viewer_lower: str) {
+    release_viewer_state(mut ctx, viewer_lower)
+}
+
+priv fn find_snap_entry_by_slot(entries: [SnapEntry], wire_slot: u64) -> Option<u64> {
+    for i in 0u64..entries.len() {
+        if entries[i].slot == wire_slot {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn parse_v1_mirror_entries(menu_contents: str) -> Option<Vec<SnapEntry>> {
+    if !menu_contents.starts_with("v1;") {
+        return .None
+    }
+    let out: Vec<SnapEntry> = []
+    if menu_contents.len() <= 3u64 {
+        return .Some(move out)
+    }
+    let parts = menu_contents.split(";")
+    for i in 1u64..parts.len() {
+        let part = parts[i].trim()
+        if part.is_empty() {
+            continue
+        }
+        let pipe_opt: Option<u64> = try {
+            .Some(part.find("|")?)
+        } catch {
+            NotFound { .. } => .None,
+        }
+        let .Some(pipe) = pipe_opt else { return .None }
+        let .Some(mirror_slot) = parse_u64_safe(part[0u64..pipe]) else { return .None }
+        if mirror_slot >= INV_VIEW_LEN {
+            continue
+        }
+        let encoded = part[(pipe + 1u64)..part.len()]
+        let p1_opt: Option<u64> = try {
+            .Some(encoded.find("|")?)
+        } catch {
+            NotFound { .. } => .None,
+        }
+        let .Some(p1) = p1_opt else { return .None }
+        let rest = encoded[(p1 + 1u64)..encoded.len()]
+        let p2_opt: Option<u64> = try {
+            .Some(rest.find("|")?)
+        } catch {
+            NotFound { .. } => .None,
+        }
+        let .Some(p2_rel) = p2_opt else { return .None }
+        let item_raw = encoded[0u64..p1]
+        if item_raw.is_empty() {
+            continue
+        }
+        let .Some(count) = parse_u64_safe(rest[0u64..p2_rel]) else { return .None }
+        if count == 0u64 {
+            continue
+        }
+        let hex = rest[(p2_rel + 1u64)..rest.len()]
+        let wire_slot = wire_of_view(mirror_slot)
+        let item = normalize_item_name(item_raw)
+        let comp = if hex.is_empty() {
+            xb_api.own_str("")
+        } else {
+            xb_api.own_str(encoded)
+        }
+        out.push(SnapEntry {
+            slot: wire_slot,
+            item: move item,
+            count,
+            damage: 0u64,
+            max_damage: 0u64,
+            comp: move comp,
+            comp_damage: 0u64,
+            comp_max_damage: 0u64,
+        })
+    }
+    sort_entries_by_slot(mut out)
+    .Some(move out)
+}
+
+priv fn mirror_entries_equal(prev_entries: [SnapEntry], next_entries: [SnapEntry]) -> bool {
+    let prev_mirrored: Vec<SnapEntry> = []
+    for i in 0u64..prev_entries.len() {
+        let e = prev_entries[i]
+        if e.count > 0u64 && view_of_wire(e.slot).is_some() {
+            prev_mirrored.push(SnapEntry {
+                slot: e.slot,
+                item: xb_api.own_str(e.item),
+                count: e.count,
+                damage: e.damage,
+                max_damage: e.max_damage,
+                comp: xb_api.own_str(e.comp),
+                comp_damage: e.comp_damage,
+                comp_max_damage: e.comp_max_damage,
+            })
+        }
+    }
+    sort_entries_by_slot(mut prev_mirrored)
+    if prev_mirrored.len() != next_entries.len() {
+        return false
+    }
+    for i in 0u64..prev_mirrored.len() {
+        let a = prev_mirrored[i]
+        let b = next_entries[i]
+        if a.slot != b.slot || a.count != b.count || !item_matches(a.item, b.item) || a.comp != b.comp {
+            return false
+        }
+    }
+    true
+}
+
+/// Applies an editable 9x6 inventory mirror `v1;` snapshot to `target_lower`
+/// when mirrored slots differ from the stored target snapshot. Returns `true`
+/// when an update was committed.
+pub fn apply_mirror_v1_to_target(
+    mut ctx: xb_api.HotPluginContext,
+    target_lower: str,
+    menu_contents: str,
+) -> bool {
+    let .Some(mirrored_next) = parse_v1_mirror_entries(menu_contents) else {
+        return false
+    }
+    let prev_str = match ctx.kv.get_view("inv:$target_lower") {
+        .Some(s) => xb_api.own_str(s),
+        .None => xb_api.own_str(EMPTY_SNAP),
+    }
+    let prev = parse_snap(prev_str)
+    if mirror_entries_equal(prev.entries.view_of(), mirrored_next.view_of()) {
+        return false
+    }
+
+    let merged: Vec<SnapEntry> = []
+    for i in 0u64..prev.entries.len() {
+        let e = prev.entries[i]
+        if e.count > 0u64 && view_of_wire(e.slot).is_none() {
+            merged.push(SnapEntry {
+                slot: e.slot,
+                item: xb_api.own_str(e.item),
+                count: e.count,
+                damage: e.damage,
+                max_damage: e.max_damage,
+                comp: xb_api.own_str(e.comp),
+                comp_damage: e.comp_damage,
+                comp_max_damage: e.comp_max_damage,
+            })
+        }
+    }
+
+    // Clear stale stack overrides for all mirrored wire slots before writing new ones.
+    for view_slot in 0u64..INV_VIEW_LEN {
+        let wire_slot = wire_of_view(view_slot)
+        let _ = ctx.kv.remove("stack:inv:$target_lower:$wire_slot")
+    }
+
+    for i in 0u64..mirrored_next.len() {
+        let e = mirrored_next[i]
+        let dmg = 0u64
+        let max_dmg = 0u64
+        let comp_dmg = 0u64
+        let comp_max_dmg = 0u64
+        if find_snap_entry_by_slot(prev.entries.view_of(), e.slot) is .Some(pi) {
+            let pe = prev.entries[pi]
+            if pe.count == e.count && item_matches(pe.item, e.item) && pe.comp == e.comp {
+                dmg = pe.damage
+                max_dmg = pe.max_damage
+                comp_dmg = pe.comp_damage
+                comp_max_dmg = pe.comp_max_damage
+            }
+        }
+        if !e.comp.is_empty() {
+            ctx.kv.insert(stack_key("inv", target_lower, e.slot), xb_api.own_str(e.comp))
+        }
+        merged.push(SnapEntry {
+            slot: e.slot,
+            item: xb_api.own_str(e.item),
+            count: e.count,
+            damage: dmg,
+            max_damage: max_dmg,
+            comp: xb_api.own_str(e.comp),
+            comp_damage: comp_dmg,
+            comp_max_damage: comp_max_dmg,
+        })
+    }
+
+    sort_entries_by_slot(mut merged)
+    let updated = serialize_snap(ParsedSnap { selected: prev.selected, entries: move merged })
+    ctx.kv.insert(inv_key(target_lower), xb_api.own_str(updated))
+    let online_id = resolve_online_id(ctx, target_lower)
+    if online_id != 0u64 {
+        ctx.emit_restore_inventory(online_id, updated)
+    }
+    true
+}
+
+/// Commits the active editable inventory mirror snapshot when `ctx.menu_contents`
+/// differs from the target's stored inventory. Read-only mirrors never commit.
+pub fn commit_editable_mirror_if_changed(
+    mut ctx: xb_api.HotPluginContext,
+    audit_cmd: str,
+) -> bool {
+    let viewer_lower = to_lower_ascii(ctx.actor_name.trim())
+    if viewer_lower.is_empty() || ctx.menu_id.is_empty() {
+        return false
+    }
+    let .Some(active_id) = ctx.kv.get_view("viewer_menu:$viewer_lower") else {
+        return false
+    }
+    if ctx.menu_id != active_id {
+        return false
+    }
+    let editable = ctx.flags.lookup("viewer_edit:$viewer_lower") ?? false
+    if !editable || !ctx.menu_contents.starts_with("v1;") {
+        return false
+    }
+    let target_val = match ctx.kv.get_view("viewer:$viewer_lower") {
+        .Some(v) => xb_api.own_str(v),
+        .None => return false,
+    }
+    if !target_val.starts_with("inv:") {
+        return false
+    }
+    let target_lower = xb_api.own_str(target_val[4u64..target_val.len()])
+    if target_lower.is_empty() {
+        return false
+    }
+    let changed = apply_mirror_v1_to_target(mut ctx, target_lower, ctx.menu_contents)
+    if changed {
+        let display = display_name_for(ctx, target_lower, target_lower)
+        record_audit(mut ctx, audit_cmd, display, "mirror_commit")
+    }
+    changed
+}
+
+/// Handles `HOT_EVENT_CONTAINER_CLOSE` for active mirror menus so viewer state
+/// and observation subscriptions never leak.
+pub fn handle_container_close(mut ctx: xb_api.HotPluginContext) -> i32 {
+    ensure_defaults(mut ctx)
+    let viewer_lower = to_lower_ascii(ctx.actor_name.trim())
+    if viewer_lower.is_empty() {
+        return xb_api.HOT_RET_ALLOW
+    }
+    let active_menu: Option<str> = match ctx.kv.get_view("viewer_menu:$viewer_lower") {
+        .Some(m) => .Some(xb_api.own_str(m)),
+        .None => .None,
+    }
+    let .Some(expected_id) = active_menu else {
+        return xb_api.HOT_RET_ALLOW
+    }
+    if !ctx.menu_id.is_empty() && ctx.menu_id != expected_id {
+        return xb_api.HOT_RET_ALLOW
+    }
+    let target_label = match ctx.kv.get_view("viewer:$viewer_lower") {
+        .Some(v) => xb_api.own_str(v),
+        .None => xb_api.own_str("-"),
+    }
+    let editable = ctx.flags.lookup("viewer_edit:$viewer_lower") ?? false
+    if editable && ctx.menu_contents.starts_with("v1;") {
+        let committed = commit_editable_mirror_if_changed(mut ctx, "mirror_close")
+        let detail = if committed { "snapshot=v1;committed" } else { "snapshot=v1" }
+        record_audit(mut ctx, "mirror_close", target_label, detail)
+    } else {
+        record_audit(mut ctx, "mirror_close", target_label, "readonly")
+    }
+    release_viewer_state(mut ctx, viewer_lower)
+    xb_api.HOT_RET_ALLOW
+}
+
+/// Guards mirror clicks: read-only views cancel every click; editable 9x6 views
+/// cancel clicks on locked padding slots `41..=53`.
+pub fn handle_mirror_click_guard(ctx: xb_api.HotPluginContext) -> Option<i32> {
+    let viewer_lower = to_lower_ascii(ctx.actor_name.trim())
+    if viewer_lower.is_empty() || ctx.menu_id.is_empty() {
+        return .None
+    }
+    let .Some(active_id) = ctx.kv.get_view("viewer_menu:$viewer_lower") else {
+        return .None
+    }
+    if ctx.menu_id != active_id {
+        return .None
+    }
+    let editable = ctx.flags.lookup("viewer_edit:$viewer_lower") ?? false
+    if !editable {
+        return .Some(xb_api.HOT_RET_CANCEL)
+    }
+    let is_inv = match ctx.kv.get_view("viewer:$viewer_lower") {
+        .Some(v) => v.starts_with("inv:"),
+        .None => false,
+    }
+    if is_inv && ctx.int_arg >= INV_VIEW_LEN.cast_signed() && ctx.int_arg < INV_GRID_LEN.cast_signed() {
+        return .Some(xb_api.HOT_RET_CANCEL)
+    }
+    .Some(xb_api.HOT_RET_ALLOW)
+}

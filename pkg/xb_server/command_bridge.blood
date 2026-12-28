@@ -3,20 +3,12 @@
 /// per-dimension force set) and exposes the forced-chunk predicate for Stage 6.
 namespace xb_server
 
-priv fn cb_dim_name(dim: xb_survival.SurvivalDim) -> str {
-    match dim {
-        .Overworld => "minecraft:overworld",
-        .Nether => "minecraft:the_nether",
-        .TheEnd => "minecraft:the_end",
-    }
+priv fn cb_dim_name(srv: ServerState, dim: xb_survival.SurvivalDim) -> str {
+    managed_key(srv, dim).clone()
 }
 
 priv fn cb_dim_code(dim: xb_survival.SurvivalDim) -> i64 {
-    match dim {
-        .Overworld => 0i64,
-        .Nether => 1i64,
-        .TheEnd => 2i64,
-    }
+    s8_dim_to_u8(dim).to_i64()
 }
 
 priv fn cb_min_i32(a: i32, b: i32) -> i32 {
@@ -47,6 +39,7 @@ pub fn cmd_ensure_chunk_loaded(
     pos: xb_math.ChunkPos,
 ) needs { xb_net.NetTransport, std.sys.Fs } {
     if dim == .Overworld {
+        let resume = dim_suspend(mut srv)
         let dirty_lights = ensure_chunk_loaded_internal(mut srv, pos)
         for i in 0..dirty_lights.len() {
             let dl = dirty_lights[i]
@@ -56,6 +49,7 @@ pub fn cmd_ensure_chunk_loaded(
                 let _ = srv.chunk_cache.remove(dl.pos.pack_long())
             }
         }
+        dim_resume(mut srv, resume)
         return
     }
     dim_ensure_chunk(mut srv, s8_dim_to_u8(dim), pos)
@@ -157,14 +151,14 @@ pub fn cb_forceload_ast(
                     cb_unload_dim_chunk(mut srv, dim, cp)
                 }
             }
-            "Unmarked all force loaded chunks in ${cb_dim_name(dim)}"
+            "Unmarked all force loaded chunks in ${cb_dim_name(srv, dim)}"
         },
         .QueryPos { x, z } => {
             let cp = xb_math.ChunkPos.new(x >> 4, z >> 4)
             if cmd_is_chunk_forced(srv, dim, cp) {
-                "Chunk at [${cp.x}, ${cp.z}] in ${cb_dim_name(dim)} is marked for force loading"
+                "Chunk at [${cp.x}, ${cp.z}] in ${cb_dim_name(srv, dim)} is marked for force loading"
             } else {
-                "Chunk at [${cp.x}, ${cp.z}] in ${cb_dim_name(dim)} is not marked for force loading"
+                "Chunk at [${cp.x}, ${cp.z}] in ${cb_dim_name(srv, dim)} is not marked for force loading"
             }
         },
         .Query => {
@@ -181,11 +175,11 @@ pub fn cb_forceload_ast(
                 }
             }
             if keys.is_empty() {
-                return "No force loaded chunks were found in ${cb_dim_name(dim)}"
+                return "No force loaded chunks were found in ${cb_dim_name(srv, dim)}"
             }
             if keys.len() == 1u64 {
                 let cp = xb_math.ChunkPos.unpack_long(keys[0])
-                return "A force loaded chunk was found in ${cb_dim_name(dim)} at: [${cp.x}, ${cp.z}]"
+                return "A force loaded chunk was found in ${cb_dim_name(srv, dim)} at: [${cp.x}, ${cp.z}]"
             }
             let joined = std.bytes.Bytes.with_capacity(keys.len() * 16u64)
             for i in 0..keys.len() {
@@ -196,7 +190,7 @@ pub fn cb_forceload_ast(
                 joined.push_str("[${cp.x}, ${cp.z}]")
             }
             let text = joined.into_str_lossy()
-            "${keys.len()} force loaded chunks were found in ${cb_dim_name(dim)} at: $text"
+            "${keys.len()} force loaded chunks were found in ${cb_dim_name(srv, dim)} at: $text"
         },
         .Add { x1, z1, x2, z2 } | .Remove { x1, z1, x2, z2 } => {
             let is_add = match cmd {
@@ -242,14 +236,14 @@ pub fn cb_forceload_ast(
             if changed.len() == 1u64 {
                 let cp = changed[0]
                 if is_add {
-                    return "Marked chunk [${cp.x}, ${cp.z}] in ${cb_dim_name(dim)} to be force loaded"
+                    return "Marked chunk [${cp.x}, ${cp.z}] in ${cb_dim_name(srv, dim)} to be force loaded"
                 }
-                return "Unmarked chunk [${cp.x}, ${cp.z}] in ${cb_dim_name(dim)} for force loading"
+                return "Unmarked chunk [${cp.x}, ${cp.z}] in ${cb_dim_name(srv, dim)} for force loading"
             }
             if is_add {
-                return "Marked ${changed.len()} chunks in ${cb_dim_name(dim)} from [$cx0, $cz0] to [$cx1, $cz1] to be force loaded"
+                return "Marked ${changed.len()} chunks in ${cb_dim_name(srv, dim)} from [$cx0, $cz0] to [$cx1, $cz1] to be force loaded"
             }
-            return "Unmarked ${changed.len()} chunks in ${cb_dim_name(dim)} from [$cx0, $cz0] to [$cx1, $cz1] for force loading"
+            return "Unmarked ${changed.len()} chunks in ${cb_dim_name(srv, dim)} from [$cx0, $cz0] to [$cx1, $cz1] for force loading"
         },
     }
 }
@@ -258,15 +252,51 @@ pub fn cb_forceload_ast(
 // Entry point
 // ---------------------------------------------------------------------------
 
-/// Parity command entry point. Delegates directly to the single shared Stage 7
-/// route (`handle_stage7_command`), which validates via the shared verified
-/// `xb_commands` Brigadier engine and executes real server side effects.
+/// Parity command entry point. Routes runtime ops commands first (as console),
+/// then delegates to the shared Stage 7 route (`handle_stage7_command`), which
+/// validates via the shared verified `xb_commands` Brigadier engine and executes
+/// real server side effects.
 pub fn handle_parity_command(
     mut srv: ServerState,
     cmd: str,
 ) -> Option<str> needs { std.sys.Fs, xb_net.NetTransport, xb_plugins.HotLoader } {
+    if handle_runtime_console_command(mut srv, cmd) is .Some((reply, _)) {
+        return .Some(reply)
+    }
+    let clean = cpr_normalize_cmd(cmd)
+    if cpr_try_whisper_command(mut srv, .None, "Server", 0.0, srv.spawn_y, 0.0, 0.0f32, 0.0f32, clean) is .Some(reply) {
+        return .Some(reply)
+    }
     match handle_stage7_command(mut srv, cmd, .None) {
         .Some((reply, _)) => .Some(reply),
+        .None => .None,
+    }
+}
+
+/// Actor-aware parity command entry point preserving real player/console identity.
+pub fn handle_parity_command_as(
+    mut srv: ServerState,
+    caller_conn: Option<u64>,
+    cmd: str,
+) -> Option<str> needs { std.sys.Fs, xb_net.NetTransport, xb_plugins.HotLoader } {
+    if handle_runtime_command_as(mut srv, caller_conn, cmd, false) is .Some((reply, _)) {
+        return .Some(reply)
+    }
+    let clean = cpr_normalize_cmd(cmd)
+    if cpr_is_whisper_root(clean) {
+        let (pname, px, py, pz, pyaw, ppitch): (str, f64, f64, f64, f32, f32) = match caller_conn {
+            .Some(cid) => match srv.sessions.get_view(cid) {
+                .Some(s) => (s.name.clone(), s.x, s.y, s.z, s.yaw, s.pitch),
+                .None => return .Some("Error: caller session not found"),
+            },
+            .None => ("Server", 0.0, srv.spawn_y, 0.0, 0.0f32, 0.0f32),
+        }
+        if cpr_try_whisper_command(mut srv, caller_conn, pname, px, py, pz, pyaw, ppitch, clean) is .Some(reply) {
+            return .Some(reply)
+        }
+    }
+    match handle_stage7_command(mut srv, cmd, caller_conn) {
+        .Some((reply, _)) => .Some(cpr_mask_player_denial(cmd, caller_conn.is_none(), reply)),
         .None => .None,
     }
 }

@@ -67,6 +67,7 @@ pub struct Session {
     pub forwarded_addr: str,
     pub client_has_core_pack: bool,
     pub config_sent_finish: bool,
+    pub waiting_for_pack: bool,
     pub pending_compression_threshold: i32,
     pub compression_enabled: bool,
     pub entity_id: i32,
@@ -85,6 +86,8 @@ pub struct Session {
     pub inventory: xb_menu.PlayerInventory,
     pub hurt_invuln_ticks: u8,
     pub last_hurt_raw: f32,
+    pub player_ticks: u64,
+    pub attack_swing_tick: Option<u64>,
     pub ticks_since_attack: u32,
     pub shield_blocking: bool,
     pub shield_cooldown_ticks: u16,
@@ -96,6 +99,7 @@ pub struct Session {
     pub ticks_frozen: u16,
     pub last_sent_ticks_frozen: u16,
     pub op_level: u8,
+    pub hidden_command_paths: Vec<str>,
     pub last_anvil_rename: str,
     pub last_plugin_move_x: f64,
     pub last_plugin_move_y: f64,
@@ -145,6 +149,8 @@ pub struct Session {
     pub last_sent_entity_flags: u8,
     pub last_sent_pose: i32,
     pub last_sent_sleeping_pos: Option<xb_math.BlockPos>,
+    pub last_sent_effect_particles: Vec<i32>,
+    pub last_sent_effect_ambience: bool,
     /// Chunk radius the client asked for; 0 until it says.
     pub client_view_distance: u8,
     pub last_sent_living_flags: u8,
@@ -190,6 +196,8 @@ pub struct Session {
     pub blk_cache_in_water_eyes: bool,
     pub blk_cache_feet_cauldron: bool,
     pub blk_cache_fire_want: i32,
+    pub command_spam_count: i32,
+    pub command_spam_last_tick: u64,
 }
 
 pub fn Session.new(conn_id: xb_net.ConnId, peer: str) -> Session {
@@ -206,6 +214,7 @@ pub fn Session.new(conn_id: xb_net.ConnId, peer: str) -> Session {
         forwarded_addr: "",
         client_has_core_pack: false,
         config_sent_finish: false,
+        waiting_for_pack: false,
         pending_compression_threshold: -1,
         compression_enabled: false,
         entity_id: 0,
@@ -224,6 +233,8 @@ pub fn Session.new(conn_id: xb_net.ConnId, peer: str) -> Session {
         inventory: xb_menu.PlayerInventory.new(),
         hurt_invuln_ticks: 0u8,
         last_hurt_raw: 0.0f32,
+        player_ticks: 0u64,
+        attack_swing_tick: .None,
         ticks_since_attack: 100u32,
         shield_blocking: false,
         shield_cooldown_ticks: 0u16,
@@ -232,6 +243,7 @@ pub fn Session.new(conn_id: xb_net.ConnId, peer: str) -> Session {
         flying: false,
         fall_distance: 0.0,
         op_level: 0u8,
+        hidden_command_paths: [],
         last_anvil_rename: "",
         last_plugin_move_x: 0.5,
         last_plugin_move_y: -60.0,
@@ -271,6 +283,8 @@ pub fn Session.new(conn_id: xb_net.ConnId, peer: str) -> Session {
         last_sent_entity_flags: 0u8,
         last_sent_pose: 0,
         last_sent_sleeping_pos: .None,
+        last_sent_effect_particles: [],
+        last_sent_effect_ambience: false,
         client_view_distance: 0u8,
         last_sent_living_flags: 0u8,
         last_sent_air: 300,
@@ -314,6 +328,8 @@ pub fn Session.new(conn_id: xb_net.ConnId, peer: str) -> Session {
         blk_cache_in_water_eyes: false,
         blk_cache_feet_cauldron: false,
         blk_cache_fire_want: 0i32,
+        command_spam_count: 0,
+        command_spam_last_tick: 0u64,
     }
 }
 
@@ -327,6 +343,7 @@ pub struct ServerState {
     pub tags: Option<xb_data.TagRegistry>,
     pub block_registry: Option<xb_data.BlockRegistry>,
     pub tree_features: xb_blocks.TreeFeatureRegistry,
+    pub locate_structures: LocateStructureSuggestions,
     pub item_registry: Option<xb_data.ItemRegistry>,
     /// Default components by item id, parsed once.
     pub item_components: Vec<xb_nbt.NbtCompound>,
@@ -353,6 +370,8 @@ pub struct ServerState {
     pub tracker: xb_entity.EntityTracker,
     pub projectiles: Vec<xb_combat.Projectile>,
     pub ground_stacks: Map<i32, xb_menu.ItemStack>,
+    /// Sparse per-item-EID pickup target restriction (mirrors vanilla `ItemEntity.target`, e.g. `/give` overflow).
+    pub ground_item_targets: Map<i32, xb_proto.Uuid>,
     pub flat_spec: xb_world_core.FlatSpec,
     pub spawn_x: f64,
     pub spawn_y: f64,
@@ -370,6 +389,7 @@ pub struct ServerState {
     pub extra: ExtraState,
     /// Optional profiler, replay recorder, datapack overlay, and worldgen profile state.
     pub ops_state: OpsState,
+    pub admin_ops: AdminOps,
     priv entity_to_conn: Map<i32, u64>,
     pub tick: u64,
     /// Wall-clock epoch milliseconds, refreshed by the main loop every tick.
@@ -401,6 +421,14 @@ pub struct ServerState {
     priv writer: xb_proto.PacketWriter,
     priv tx_buf: std.bytes.Bytes,
     pub hot_plugins: xb_plugins.HotPluginManager,
+    pub virtual_players: VirtualPlayers,
+    pub world_edits: WorldEdits,
+    pub match_recorder: MatchRecorder,
+    pub plugin_events: PluginEvents,
+    pub beta_bugs: BetaBugs,
+    pub mode_windows: ModeWindows,
+    priv actor_input_cache: Map<u64, PluginActorInputState>,
+    pub hot_command_registry: HotCommandRegistry,
     pub scoreboard: xb_plugins.ScoreboardStore,
     pub plugin_storage: xb_plugins.PluginStorageStore,
     pub http_egress: HttpEgressState,
@@ -409,13 +437,19 @@ pub struct ServerState {
     pub plugin_suffixes: Map<str, str>,
     pub plugin_chat_colors: Map<str, str>,
     pub plugin_perm_nodes: Map<str, bool>,
+    pub plugin_target_suppressed: Set<u32>,
     pub vanished_players: Map<u64, u8>,
     pub mounted_seats: Map<u64, (f64, f64, f64, u8)>,
+    pub seat_wire: SeatWireState,
+    pub health_slots: HealthSlotsState,
     /// Spectator connection id -> entity id whose POV the spectator's camera is attached to.
     pub spectate_targets: Map<u64, i32>,
+    /// Connection id -> (entity id, saved move base) while an airborne player
+    /// who left spectator mode waits for movement before viewers re-add them.
+    pub spectator_readd_deferred: Map<u64, (i32, Option<(i64, i64, i64, bool)>)>,
     pub plugin_telemetry: Vec<str>,
     pub plugin_out_messages: Vec<(u64, str, Vec<u8>)>,
-    pub pending_console_cmds: Vec<str>,
+    pub pending_console_cmds: Vec<PendingPluginOp>,
     priv console_cmd_depth: u32,
     priv pending_plugin_events: Vec<PendingPluginEvent>,
     pub pending_death_items: Map<u64, PendingDeathLoot>,
@@ -443,12 +477,16 @@ pub struct ServerState {
     pub stage6: Stage6State,
     pub stage7: Stage7State,
     pub stage8: Stage8State,
+    /// Persisted active crystal entity id linked to each EnderDragon (`check_crystals`).
+    pub dragon_crystal_links: Map<u32, i32>,
     pub stage9: Stage9State,
     pub stage10: Stage10State,
     pub next_container_id: i32,
     pub craft_tables: Map<u64, xb_menu.CraftingTableSession>,
     /// Remembered client menu slots / cursor for ContainerSetSlot diffs.
     pub menu_remote: Map<u64, MenuRemoteState>,
+    pub plugin_editors: Map<u64, PluginEditor>,
+    pub viewer_stacks: ViewerMenuStacks,
     pub anvils: Map<u64, xb_menu.AnvilSession>,
     pub ender_chests: Map<u64, xb_menu.EnderChestContainer>,
     pub difficulty: u8,
@@ -725,6 +763,8 @@ priv fn new_server_state(
     let ops_state = OpsState.from_config(config)
     let stage7 = Stage7State.new_builtin(level_dat.seed)
     stage7.gamerules.pvp = config.pvp
+    // Match Vanilla/Rust's 300-tick (15s) default warning delay; packet encoders send raw ticks.
+    stage7.world_border.warning_time = 300i32
     stage7.loot_reg.enchantments = xb_menu.EnchantmentRegistry.load_from(
         synced_registries,
         item_reg_view,
@@ -828,6 +868,8 @@ priv fn new_server_state(
         mspt_ring.push(0.0)
     }
 
+    let hot_plugins = xb_plugins.HotPluginManager.new()
+    hot_plugins.server_capacity = config.max_players
     ServerState {
         config: move config,
         synced_registries: move synced_registries,
@@ -836,6 +878,7 @@ priv fn new_server_state(
         tags: move tags,
         block_registry: move block_registry,
         tree_features: xb_blocks.TreeFeatureRegistry.empty(),
+        locate_structures: LocateStructureSuggestions.empty(),
         item_registry: move item_registry,
         item_components: move item_components,
         spear_components: move spear_components,
@@ -856,6 +899,7 @@ priv fn new_server_state(
         tracker: xb_entity.EntityTracker.with_capacity(128, 64),
         projectiles: [],
         ground_stacks: Map.new(),
+        ground_item_targets: Map.new(),
         flat_spec: move flat_spec,
         spawn_x,
         spawn_y,
@@ -870,6 +914,7 @@ priv fn new_server_state(
         access: move access,
         extra: move extra,
         ops_state: move ops_state,
+        admin_ops: AdminOps.new(),
         entity_to_conn: Map.new(),
         tick: 0,
         unix_millis: 0i64,
@@ -899,7 +944,15 @@ priv fn new_server_state(
         events_buf: Vec.with_capacity(64),
         writer: xb_proto.PacketWriter.with_capacity(256),
         tx_buf: std.bytes.Bytes.with_capacity(512),
-        hot_plugins: xb_plugins.HotPluginManager.new(),
+        hot_plugins: move hot_plugins,
+        virtual_players: VirtualPlayers.new(),
+        world_edits: WorldEdits.new(),
+        match_recorder: MatchRecorder.new(),
+        plugin_events: PluginEvents.new(),
+        beta_bugs: BetaBugs.new(),
+        mode_windows: ModeWindows.new(),
+        actor_input_cache: Map.new(),
+        hot_command_registry: HotCommandRegistry.empty(),
         scoreboard: xb_plugins.ScoreboardStore.new(),
         plugin_storage: xb_plugins.PluginStorageStore.new(),
         http_egress: HttpEgressState.new(),
@@ -908,9 +961,13 @@ priv fn new_server_state(
         plugin_suffixes: Map.new(),
         plugin_chat_colors: Map.new(),
         plugin_perm_nodes: Map.new(),
+        plugin_target_suppressed: Set.new(),
         vanished_players: Map.new(),
         mounted_seats: Map.new(),
+        seat_wire: SeatWireState.new(),
+        health_slots: HealthSlotsState.new(),
         spectate_targets: Map.new(),
+        spectator_readd_deferred: Map.new(),
         plugin_telemetry: [],
         plugin_out_messages: [],
         pending_console_cmds: [],
@@ -941,11 +998,14 @@ priv fn new_server_state(
         stage6: move stage6,
         stage7: move stage7,
         stage8: move stage8,
+        dragon_crystal_links: Map.new(),
         stage9: move stage9,
         stage10: move stage10,
         next_container_id: 1,
         craft_tables: Map.new(),
         menu_remote: Map.new(),
+        plugin_editors: Map.new(),
+        viewer_stacks: viewer_stacks_new(),
         anvils: Map.new(),
         ender_chests: Map.new(),
         difficulty: initial_difficulty,
@@ -1276,6 +1336,27 @@ pub fn server_send_play_disconnect(
     xb_net.NetTransport.disconnect(conn_id, reason)
 }
 
+/// Sends `ClientboundDisconnectPacket` with a translatable reason key and closes the connection.
+pub fn server_send_play_disconnect_translatable(
+    mut srv: ServerState,
+    conn_id: xb_net.ConnId,
+    key: str,
+) needs { xb_net.NetTransport } {
+    srv.writer.clear()
+    let enc_ok = try {
+        xb_proto.PlayDisconnect { reason: xb_proto.TextComponent.translatable(key, []) }.encode(mut srv.writer)?
+        true
+    } catch {
+        err => {
+            srv.log_line("play disconnect encode error: ${std.text.show(err)}")
+            false
+        }
+    }
+    let _ = enc_ok
+    let _ = send_packet_from_writer(mut srv, conn_id, xb_proto.PLAY_CB_DISCONNECT)
+    xb_net.NetTransport.disconnect(conn_id, key)
+}
+
 priv fn find_duplicate_session(srv: ServerState, name: str, uuid: xb_proto.Uuid) -> u64 {
     let ids = snapshot_play_conns(srv)
     for i in 0..ids.len() {
@@ -1395,6 +1476,61 @@ priv fn broadcast_system_chat(
     let targets = snapshot_play_conns(srv)
     for i in 0..targets.len() {
         let _ = send_raw_packet(mut srv, xb_net.ConnId { raw: targets[i] }, buf.view_of())
+    }
+    srv.tx_buf = move buf
+}
+
+/// Public death line (`ServerPlayer.die` → `PlayerList.broadcastSystemMessage`):
+/// reaches every live player in every world, then filters by the victim team's
+/// `deathMessageVisibility` and by vanish visibility for non-self viewers.
+/// Kept separate from generic system chat so private/team messages never gain a
+/// global audience through this route.
+priv fn broadcast_death_message(
+    mut srv: ServerState,
+    victim_conn: u64,
+    victim_name: str,
+    move comp: xb_proto.TextComponent,
+) needs { xb_net.NetTransport } {
+    let team = srv.stage7.scoreboard.team_of(victim_name)
+    let visibility = if team is .Some(name) && srv.stage7.scoreboard.get_team_view(name) is .Some(t) {
+        t.death_message_visibility
+    } else {
+        0i32
+    }
+    if visibility == 1i32 {
+        return
+    }
+    let hidden = (srv.vanished_players.lookup(victim_conn) ?? 0u8) > 0u8
+    srv.writer.clear()
+    let enc_ok = try {
+        xb_proto.SystemChat { content: comp, overlay: false }.encode(mut srv.writer)?
+        true
+    } catch {
+        err => {
+            srv.log_line("death chat encode error: ${std.text.show(err)}")
+            false
+        },
+    }
+    if !enc_ok {
+        return
+    }
+    let buf = std.mem.replace(mut srv.tx_buf, std.bytes.Bytes.new())
+    buf.clear()
+    xb_compat.encode_varint(xb_proto.PLAY_CB_SYSTEM_CHAT.cast_unsigned(), mut buf)
+    buf.push_bytes(srv.writer.view_of())
+    let targets = snapshot_play_conns(srv)
+    for i in 0..targets.len() {
+        let target = targets[i]
+        if hidden && !tab_viewer_can_see_target(srv, target, victim_conn) {
+            continue
+        }
+        if visibility == 2i32 || visibility == 3i32 {
+            if target == victim_conn { continue }
+            let .Some(viewer) = srv.sessions.get_view(target) else { continue }
+            let same_team = srv.stage7.scoreboard.team_of(viewer.name) == team
+            if (visibility == 2i32) != same_team { continue }
+        }
+        let _ = send_raw_packet(mut srv, xb_net.ConnId { raw: target }, buf.view_of())
     }
     srv.tx_buf = move buf
 }
@@ -1659,7 +1795,7 @@ priv fn spawn_protection_blocks_use_item(
     let eye_h = if sneaking { 1.27 } else { 1.62 }
     let (dx, dy, dz) = wi_view_vector(ryaw, rpitch)
     let reach = if is_creative { 5.0 } else { 4.5 }
-    let .Some(hit) = wi_raycast_block(srv, px, py + eye_h, pz, dx, dy, dz, reach, is_boat || is_bucket) else {
+    let .Some(hit) = wi_raycast_block(srv, px, py + eye_h, pz, dx, dy, dz, reach, is_boat || held_name == "minecraft:bucket") else {
         return false
     }
     let adj_pos = hit.pos.offset_dir(wi_face_direction(hit.direction), 1)

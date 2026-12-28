@@ -1,0 +1,403 @@
+/// Brigadier DeclareCommands tree filtering for PlHide: removes blocked root
+/// literal children while preserving node indices and parser properties.
+namespace xb_proxy_core
+
+struct CommandNode {
+    flags: u8
+    children: Vec<i32>
+    redirect: i32
+    name: str
+    tail: Vec<u8>
+}
+
+priv fn is_root_name_blocked(
+    name: str,
+    plhide: xb_proxy_addons.PlHideConfig,
+    bypass: bool,
+    hide_roots: [str],
+) -> bool {
+    let stripped = xb_proxy_addons.strip_command_namespace(name.clone())
+    let hidden = list_contains_ci(hide_roots, stripped) || list_contains_ci(hide_roots, name.clone())
+    hidden || xb_proxy_addons.is_root_blocked(name, plhide, bypass)
+}
+
+/// Returns true if root literal node `start_idx` or any valid redirect target
+/// reachable from it (excluding `root_idx`, without looping) is hidden or
+/// blocked by PlHide.
+priv fn is_root_node_or_redirect_blocked(
+    nodes: [CommandNode],
+    root_idx: i32,
+    start_idx: i32,
+    plhide: xb_proxy_addons.PlHideConfig,
+    bypass: bool,
+    hide_roots: [str],
+) -> bool {
+    let cur = start_idx
+    let steps = 0u64
+    let visited: Vec<i32> = []
+    loop {
+        if cur < 0 || cur == root_idx || cur.to_u64() >= nodes.len() {
+            return false
+        }
+        if steps >= nodes.len() || visited.contains(cur) {
+            return false
+        }
+        visited.push(cur)
+        let flags = nodes[cur.to_u64()].flags
+        let node_type = flags & 3u8
+        if node_type == 1u8 && nodes[cur.to_u64()].name.len() > 0u64 {
+            if is_root_name_blocked(nodes[cur.to_u64()].name.clone(), plhide, bypass, hide_roots) {
+                return true
+            }
+        }
+        if (flags & 8u8) == 0u8 {
+            return false
+        }
+        cur = nodes[cur.to_u64()].redirect
+        steps += 1u64
+    }
+}
+
+priv fn copy_parser_props(parser: str, is_264: bool, mut r: xb_via.Reader, mut out: std.bytes.Bytes, proto: u32) -> Option<()> {
+    if parser == "brigadier:float" || parser == "minecraft:float" {
+        let flags = r.read_u8()?
+        out.push_byte(flags)
+        if (flags & 1u8) != 0u8 {
+            let xs = r.read_bytes(4u64)?
+            out.push_bytes(xs)
+        }
+        if (flags & 2u8) != 0u8 {
+            let xs = r.read_bytes(4u64)?
+            out.push_bytes(xs)
+        }
+    } else if parser == "brigadier:double" || parser == "minecraft:double" {
+        let flags = r.read_u8()?
+        out.push_byte(flags)
+        if (flags & 1u8) != 0u8 {
+            let xs = r.read_bytes(8u64)?
+            out.push_bytes(xs)
+        }
+        if (flags & 2u8) != 0u8 {
+            let xs = r.read_bytes(8u64)?
+            out.push_bytes(xs)
+        }
+    } else if parser == "brigadier:integer" || parser == "minecraft:integer" {
+        let flags = r.read_u8()?
+        out.push_byte(flags)
+        if (flags & 1u8) != 0u8 {
+            let xs = r.read_bytes(4u64)?
+            out.push_bytes(xs)
+        }
+        if (flags & 2u8) != 0u8 {
+            let xs = r.read_bytes(4u64)?
+            out.push_bytes(xs)
+        }
+    } else if parser == "brigadier:long" || parser == "minecraft:long" {
+        let flags = r.read_u8()?
+        out.push_byte(flags)
+        if (flags & 1u8) != 0u8 {
+            let xs = r.read_bytes(8u64)?
+            out.push_bytes(xs)
+        }
+        if (flags & 2u8) != 0u8 {
+            let xs = r.read_bytes(8u64)?
+            out.push_bytes(xs)
+        }
+    } else if parser == "brigadier:string" {
+        xb_via.push_varint(mut out, r.read_varint()?)
+    } else if parser == "minecraft:entity" || parser == "minecraft:score_holder" {
+        let xs = r.read_bytes(1u64)?
+        out.push_bytes(xs)
+    } else if parser == "minecraft:time" {
+        if is_264 {
+            let flags = r.read_u8()?
+            out.push_byte(flags)
+            if (flags & 1u8) != 0u8 {
+                let xs = r.read_bytes(4u64)?
+                out.push_bytes(xs)
+            }
+            if (flags & 2u8) != 0u8 {
+                let xs = r.read_bytes(4u64)?
+                out.push_bytes(xs)
+            }
+        } else {
+            let xs = r.read_bytes(4u64)?
+            out.push_bytes(xs)
+        }
+    } else if parser == "minecraft:pattern" && is_264 {
+        xb_via.copy_str(mut r, mut out, 32767u64)?
+        let has_msg = r.read_bool()?
+        out.push_byte(if has_msg { 1u8 } else { 0u8 })
+        if has_msg {
+            xb_via.copy_nbt_ver(mut r, mut out, proto, proto)?
+        }
+    } else if parser == "minecraft:resource_or_tag" || parser == "minecraft:resource_or_tag_key"
+        || parser == "minecraft:resource" || parser == "minecraft:resource_key"
+        || parser == "minecraft:resource_selector"
+    {
+        xb_via.copy_str(mut r, mut out, 32767u64)?
+    } else if parser == "minecraft:vec2" || parser == "minecraft:vec3" {
+        if is_264 {
+            let center = r.read_bool()?
+            out.push_byte(if center { 1u8 } else { 0u8 })
+        }
+    } else if parser == "minecraft:context_float_provider" || parser == "minecraft:context_int_provider"
+        || parser == "minecraft:loot_modifier" || parser == "minecraft:loot_predicate"
+        || parser == "minecraft:loot_table" || parser == "minecraft:slot_source"
+    {
+        if is_264 {
+            xb_via.push_varint(mut out, r.read_varint()?)
+        }
+    }
+    .Some(())
+}
+
+priv fn copy_suggestion(is_264: bool, mut r: xb_via.Reader, mut out: std.bytes.Bytes) -> Option<()> {
+    if is_264 {
+        let id = r.read_varint()?
+        xb_via.push_varint(mut out, id)
+        if id == 4 {
+            let n = r.read_count(65536u64)?
+            xb_via.push_varint(mut out, n)
+            for _ in 0..n.to_u64() {
+                xb_via.copy_str(mut r, mut out, 32767u64)?
+            }
+        }
+    } else {
+        xb_via.copy_str(mut r, mut out, 32767u64)?
+    }
+    .Some(())
+}
+
+/// Filters blocked root literal commands via PlHide out of a DeclareCommands
+/// body for `proto`. Without viewer/route context no proxy roots are injected.
+/// Returns `None` when the body cannot be parsed, mappings are unavailable, or
+/// no rewrite is needed.
+pub fn filter_commands_body(state: ServerState, body: [u8], proto: i32, bypass: bool) -> Option<Vec<u8>> {
+    match state.maps {
+        .Some(maps) => {
+            let empty_hide: Vec<str> = []
+            let empty_add: Vec<str> = []
+            filter_commands_body_with_policy(maps, state.plhide, body, proto, bypass, empty_hide.view_of(), empty_add.view_of())
+        },
+        .None => .None,
+    }
+}
+
+/// Resolves the viewer's effective PlHide policy from `cfg.plhide_groups` using
+/// transitive, weighted `PermissionStore.user_groups`, falling back to `base`.
+/// Fails closed to `base` when `base` or `perms` is disabled or no group matches.
+/// Never widens command permissions or grants bypass.
+pub fn effective_plhide(
+    cfg: Config,
+    perms: xb_proxy_addons.PermissionStore,
+    base: xb_proxy_addons.PlHideConfig,
+    username: str,
+) -> xb_proxy_addons.PlHideConfig {
+    if !base.enabled || !perms.enabled || cfg.plhide_groups.len() == 0u64 {
+        return xb_proxy_addons.PlHideConfig {
+            enabled: base.enabled,
+            mode: base.mode.clone(),
+            commands: base.commands.clone(),
+            bypass_permission: base.bypass_permission.clone(),
+        }
+    }
+    let groups = perms.user_groups(username)
+    let rule = xb_proxy_addons.resolve_plhide_rule(base, cfg.plhide_groups, groups)
+    xb_proxy_addons.PlHideConfig {
+        enabled: base.enabled,
+        mode: rule.mode.clone(),
+        commands: rule.commands.clone(),
+        bypass_permission: base.bypass_permission.clone(),
+    }
+}
+
+/// Applies viewer-effective PlHide filtering and injects only the viewer's
+/// announced active proxy roots, matching Rust `filter_commands_packet_for`:
+/// backend root literals are never removed for proxy permission lists (only
+/// PlHide filters them), and `bypass` is honored only when granted in `perms`.
+pub fn filter_commands_body_with_perms(
+    maps: xb_via.Mappings,
+    perms: xb_proxy_addons.PermissionStore,
+    plhide: xb_proxy_addons.PlHideConfig,
+    cfg: Config,
+    host: str,
+    server_name: str,
+    username: str,
+    body: [u8],
+    proto: i32,
+    bypass: bool,
+) -> Option<Vec<u8>> {
+    let empty_hide: Vec<str> = []
+    let eff_plhide = effective_plhide(cfg, perms, plhide, username)
+    let eff_bypass = bypass && eff_plhide.enabled && perms.has_permission(username, eff_plhide.bypass_permission)
+    let add_roots = announced_proxy_command_roots_with_plhide(perms, cfg, host, server_name, username, eff_plhide, eff_bypass)
+    filter_commands_body_with_policy(maps, eff_plhide, body, proto, eff_bypass, empty_hide.view_of(), add_roots.view_of())
+}
+
+/// Filters a DeclareCommands body using PlHide and injects the viewer's active
+/// announced proxy command roots without stripping permitted backend paths.
+pub fn filter_commands_body_for(state: ServerState, cfg: Config, c: ClientConn, body: [u8], proto: i32, bypass: bool) -> Option<Vec<u8>> {
+    match state.maps {
+        .Some(maps) => {
+            filter_commands_body_with_perms(maps, state.perms, state.plhide, cfg, c.host, c.server_name, c.username, body, proto, bypass)
+        },
+        .None => .None,
+    }
+}
+
+pub fn filter_commands_body_with_policy(
+    maps: xb_via.Mappings,
+    plhide: xb_proxy_addons.PlHideConfig,
+    body: [u8],
+    proto: i32,
+    bypass: bool,
+    hide_roots: [str],
+    add_roots: [str],
+) -> Option<Vec<u8>> {
+    if proto < 763 || proto > 779 {
+        return .None
+    }
+    if (!plhide.enabled || bypass) && hide_roots.len() == 0u64 && add_roots.len() == 0u64 {
+        return .None
+    }
+    let is_264 = proto >= 778
+    let r = xb_via.Reader.new(body)
+    let count = r.read_count(65536u64)?
+    let nodes: Vec<CommandNode> = Vec.with_capacity(count.to_u64())
+    for _ in 0..count.to_u64() {
+        let flags = r.read_u8()?
+        let n_children = r.read_count(65536u64)?
+        let children: Vec<i32> = Vec.with_capacity(n_children.to_u64())
+        for _ in 0..n_children.to_u64() {
+            children.push(r.read_varint()?)
+        }
+        let tail = std.bytes.Bytes.with_capacity(32u64)
+        let redirect = -1i32
+        if (flags & 8u8) != 0u8 {
+            redirect = r.read_varint()?
+            xb_via.push_varint(mut tail, redirect)
+        }
+        let node_type = flags & 3u8
+        let name = ""
+        if node_type == 1u8 || node_type == 2u8 {
+            name = r.read_str(32767u64)?
+            xb_via.push_str(mut tail, name.clone())
+        }
+        if node_type == 2u8 {
+            let parser_id = r.read_varint()?
+            xb_via.push_varint(mut tail, parser_id)
+            let parser_opt = maps.registry_name(xb_via.REG_COMMAND_ARGUMENT, proto.to_u32(), parser_id)
+            let parser = if parser_opt is .Some(p) {
+                p
+            } else if is_264 {
+                "minecraft:word"
+            } else {
+                "brigadier:string"
+            }
+            copy_parser_props(parser, is_264, mut r, mut tail, proto.to_u32())?
+            if (flags & 16u8) != 0u8 {
+                copy_suggestion(is_264, mut r, mut tail)?
+            }
+        }
+        nodes.push(CommandNode { flags: flags, children: move children, redirect: redirect, name: name, tail: std.bytes.Bytes.into_vec(move tail) })
+    }
+    let root_idx = r.read_count(65536u64)?
+    if root_idx < 0 || root_idx.to_u64() >= nodes.len() {
+        return .None
+    }
+    let root_children = nodes[root_idx.to_u64()].children.clone()
+    let filtered: Vec<i32> = Vec.with_capacity(root_children.len())
+    for i in 0..root_children.len() {
+        let cid = root_children[i]
+        let keep = if cid >= 0 && cid.to_u64() < nodes.len() {
+            let child_type = nodes[cid.to_u64()].flags & 3u8
+            if child_type == 1u8 && nodes[cid.to_u64()].name.len() > 0u64 {
+                !is_root_node_or_redirect_blocked(nodes.view_of(), root_idx, cid, plhide, bypass, hide_roots)
+            } else {
+                true
+            }
+        } else {
+            true
+        }
+        if keep {
+            filtered.push(cid)
+        }
+    }
+    // Inject missing proxy root commands (executable literal + shared greedy args child).
+    let existing: Map<str, bool> = Map.new()
+    for i in 0..filtered.len() {
+        let cid = filtered[i]
+        if cid >= 0 && cid.to_u64() < nodes.len() {
+            let child_type = nodes[cid.to_u64()].flags & 3u8
+            let nm = nodes[cid.to_u64()].name.clone()
+            if child_type == 1u8 && nm.len() > 0u64 {
+                existing.insert(std.text.ascii_lower_str(nm), true)
+            }
+        }
+    }
+    let greedy_name = if is_264 { "minecraft:greedy_string" } else { "brigadier:string" }
+    let greedy_opt = maps.registry_id_by_name(xb_via.REG_COMMAND_ARGUMENT, proto.to_u32(), greedy_name)
+    let greedy_id = if greedy_opt is .Some(v) { v } else if is_264 { 20 } else { 5 }
+    let added_any = false
+    let shared_arg_idx = -1i32
+    for ci in 0..add_roots.len() {
+        let cmd = add_roots[ci].clone()
+        if cmd.is_empty() {
+            continue
+        }
+        let lower = std.text.ascii_lower_str(cmd.clone())
+        if existing.contains(lower.clone()) {
+            continue
+        }
+        if is_root_name_blocked(cmd.clone(), plhide, bypass, hide_roots) {
+            continue
+        }
+        if shared_arg_idx < 0 {
+            let arg_tail = std.bytes.Bytes.with_capacity(32u64)
+            xb_via.push_str(mut arg_tail, "args")
+            xb_via.push_varint(mut arg_tail, greedy_id)
+            if is_264 {
+                xb_via.push_varint(mut arg_tail, 0)
+            } else {
+                xb_via.push_varint(mut arg_tail, 2)
+                xb_via.push_str(mut arg_tail, "minecraft:ask_server")
+            }
+            shared_arg_idx = nodes.len().to_i32()
+            let arg_children: Vec<i32> = Vec.new()
+            nodes.push(CommandNode { flags: 22u8, children: move arg_children, redirect: -1i32, name: "", tail: std.bytes.Bytes.into_vec(move arg_tail) })
+        }
+        let lit_tail = std.bytes.Bytes.with_capacity(cmd.len() + 8u64)
+        xb_via.push_str(mut lit_tail, cmd.clone())
+        let lit_children: Vec<i32> = Vec.with_capacity(1u64)
+        lit_children.push(shared_arg_idx)
+        let lit_idx = nodes.len().to_i32()
+        nodes.push(CommandNode { flags: 5u8, children: move lit_children, redirect: -1i32, name: cmd.clone(), tail: std.bytes.Bytes.into_vec(move lit_tail) })
+        filtered.push(lit_idx)
+        existing.insert(lower, true)
+        added_any = true
+    }
+    if filtered.len() == root_children.len() && !added_any {
+        return .None
+    }
+    let out = std.bytes.Bytes.with_capacity(body.len() + 64u64)
+    xb_via.push_varint(mut out, nodes.len().to_i32())
+    for i in 0..nodes.len() {
+        let node = nodes[i].clone()
+        out.push_byte(node.flags)
+        if i == root_idx.to_u64() {
+            xb_via.push_varint(mut out, filtered.len().to_i32())
+            for j in 0..filtered.len() {
+                xb_via.push_varint(mut out, filtered[j])
+            }
+        } else {
+            xb_via.push_varint(mut out, node.children.len().to_i32())
+            for j in 0..node.children.len() {
+                xb_via.push_varint(mut out, node.children[j])
+            }
+        }
+        out.push_bytes(node.tail.view_of())
+    }
+    xb_via.push_varint(mut out, root_idx)
+    .Some(std.bytes.Bytes.into_vec(move out))
+}

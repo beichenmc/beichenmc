@@ -1,0 +1,320 @@
+/// Tests for managed custom world storage isolation, metadata cold/hot roundtrips,
+/// immutable imported region loading, Stage 9 queued generation isolation, and
+/// SurvivalDim.Custom codec fidelity.
+namespace xb_server
+
+priv fn ms_test_write_chunk(
+    region_dir: str,
+    pos: xb_math.ChunkPos,
+    state_id: u32,
+) -> bool needs { std.sys.Fs } {
+    xb_anvil.ensure_dir_all(region_dir) catch {
+        err => {
+            let _ = err
+            return false
+        },
+    }
+    let col = xb_world_core.ChunkColumn.empty(pos, -64, 24, 0u32)
+    let _ = col.set_block(4u64, 64, 4u64, state_id)
+    let root = xb_anvil.encode_chunk_nbt(
+        col,
+        .None,
+        0i64,
+        0i64,
+        xb_anvil.DEFAULT_CHUNK_STATUS,
+        [],
+        .None,
+        [],
+    )
+    match pb_write_region_nbt_batch(region_dir, [(pos, move root)], 1u32) {
+        .Ok(n) => n == 1u64,
+        .Err(_) => false,
+    }
+}
+
+test "managed_storage validates custom names, envs, generators and rejects builtin aliases" {
+    assert(ms_validate_custom_name("lobby_arena") == .Some("lobby_arena"))
+    assert(ms_validate_custom_name("minecraft:maps/duel_01") == .Some("maps/duel_01"))
+    assert(ms_validate_custom_name("  HUB_One ") == .Some("hub_one"))
+    assert(ms_validate_custom_name("overworld_copy") == .Some("overworld_copy"))
+
+    // Built-in aliases must never register as custom managed worlds.
+    assert(ms_validate_custom_name("").is_none())
+    assert(ms_validate_custom_name("world").is_none())
+    assert(ms_validate_custom_name("overworld").is_none())
+    assert(ms_validate_custom_name("minecraft:overworld").is_none())
+    assert(ms_validate_custom_name("nether").is_none())
+    assert(ms_validate_custom_name("the_nether").is_none())
+    assert(ms_validate_custom_name("world_nether").is_none())
+    assert(ms_validate_custom_name("minecraft:the_nether").is_none())
+    assert(ms_validate_custom_name("end").is_none())
+    assert(ms_validate_custom_name("the_end").is_none())
+    assert(ms_validate_custom_name("world_the_end").is_none())
+    assert(ms_validate_custom_name("minecraft:the_end").is_none())
+
+    // Reject traversal, foreign namespaces, separators, and invalid characters.
+    assert(ms_validate_custom_name("../overworld").is_none())
+    assert(ms_validate_custom_name("a/../b").is_none())
+    assert(ms_validate_custom_name("a/./b").is_none())
+    assert(ms_validate_custom_name("/abs").is_none())
+    assert(ms_validate_custom_name("trail/").is_none())
+    assert(ms_validate_custom_name("a//b").is_none())
+    assert(ms_validate_custom_name("a\\b").is_none())
+    assert(ms_validate_custom_name("other:arena").is_none())
+    assert(ms_validate_custom_name("bad name").is_none())
+
+    // Strict env and generator validation without stray defaults.
+    assert(ms_validate_custom_env("").is_none())
+    assert(ms_validate_custom_env("bogus").is_none())
+    assert(ms_validate_custom_env("normal") == .Some("normal"))
+    assert(ms_validate_custom_env("the_nether") == .Some("nether"))
+    assert(ms_validate_custom_env("end") == .Some("the_end"))
+    assert(ms_validate_custom_generator("").is_none())
+    assert(ms_validate_custom_generator("mystery").is_none())
+    assert(ms_validate_custom_generator("void") == .Some("void"))
+    assert(ms_validate_custom_generator("flat") == .Some("flat"))
+    assert(ms_validate_custom_generator("region") == .Some("region"))
+}
+
+test "managed_storage isolates custom anvil paths even on legacy flat root" {
+    provide { std.sys.MemFs } {
+        let root = "/ms_flat_root"
+        let flat_region = std.path.join(root, "region")
+        xb_anvil.ensure_dir_all(flat_region) catch { err => { let _ = err; assert(false); return } }
+        let layout = xb_anvil.WorldLayout.resolve(root) catch { err => { let _ = err; assert(false); return } }
+        assert(layout.legacy_flat)
+
+        let .Some(dd) = ms_dim_dirs_for_name(root, "lobby_arena") else {
+            assert(false)
+            return
+        }
+        assert(dd.name == "minecraft:lobby_arena")
+        assert(dd.region_dir != layout.overworld.region_dir)
+        assert(dd.region_dir != flat_region)
+        assert(dd.region_dir.contains("dimensions/minecraft/lobby_arena/region"))
+        assert(dd.entities_dir.contains("dimensions/minecraft/lobby_arena/entities"))
+        assert(dd.poi_dir.contains("dimensions/minecraft/lobby_arena/poi"))
+        assert(dd.data_dir.contains("dimensions/minecraft/lobby_arena/data/minecraft"))
+        assert(ms_dim_dirs_for_name(root, "overworld").is_none())
+
+        let srv = ServerState.minimal(ServerConfig.default())
+        assert(ms_dim_dirs(srv, root, 5u8).is_none())
+        assert(ms_custom_dim_dirs(srv, root, 0u8).is_none())
+        assert(ms_custom_dim_dirs(srv, root, 1u8).is_none())
+        assert(ms_custom_dim_dirs(srv, root, 2u8).is_none())
+    }
+}
+
+test "managed_storage cold metadata roundtrip preserves slots, skips stray empty file, rejects bad entries" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let dir = "/ms_meta_world"
+        let cfg = ServerConfig.default()
+        cfg.world_dir = .Some(dir.clone())
+        let srv = ServerState.minimal(cfg.clone())
+        srv.anvil = .Some(xb_anvil.AnvilWorldStore.open(dir.clone()) catch { err => { let _ = err; assert(false); return } })
+
+        // No custom worlds -> no stray managed_worlds.dat created.
+        assert(ms_save_managed_metadata(mut srv).is_ok())
+        let meta_path = std.path.join(std.path.join(dir, "data/minecraft"), MS_METADATA_FILE)
+        let pre_exists = xb_anvil.file_exists(meta_path) catch { err => { let _ = err; assert(false); return } }
+        assert(!pre_exists)
+
+        assert(ms_insert_managed_level(mut srv, 3u8, "lobby_hub", "normal", "void", 111i64))
+        assert(ms_insert_managed_level(mut srv, 7u8, "arena_one", "normal", "flat", 222i64))
+        assert(!ms_insert_managed_level(mut srv, 2u8, "bad_slot", "normal", "flat", 1i64))
+        assert(!ms_insert_managed_level(mut srv, 4u8, "overworld", "normal", "flat", 1i64))
+        assert(ms_save_managed_metadata(mut srv).is_ok())
+
+        let srv2 = ServerState.minimal(cfg.clone())
+        srv2.anvil = .Some(xb_anvil.AnvilWorldStore.open(dir.clone()) catch { err => { let _ = err; assert(false); return } })
+        ms_load_managed_metadata(mut srv2)
+        assert(srv2.stage10.managed.len() == 2u64)
+        assert(srv2.stage10.managed_names.lookup("lobby_hub") == .Some(3u8))
+        assert(srv2.stage10.managed_names.lookup("arena_one") == .Some(7u8))
+        if srv2.stage10.managed.get_view(7u8) is .Some(lvl) {
+            assert(lvl.key == "minecraft:arena_one")
+            assert(lvl.env == "normal")
+            assert(lvl.generator == "flat")
+            assert(lvl.seed == 222i64)
+        } else {
+            assert(false)
+        }
+
+        // Unloading all custom worlds updates the existing metadata file so reloads stay empty.
+        srv2.stage10.managed.clear()
+        srv2.stage10.managed_names.clear()
+        assert(ms_save_managed_metadata(mut srv2).is_ok())
+        let srv3 = ServerState.minimal(cfg)
+        srv3.anvil = .Some(xb_anvil.AnvilWorldStore.open(dir) catch { err => { let _ = err; assert(false); return } })
+        ms_load_managed_metadata(mut srv3)
+        assert(srv3.stage10.managed.is_empty())
+        assert(srv3.stage10.managed_names.is_empty())
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "managed_storage loads immutable custom region without overworld or region writes" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let dir = "/ms_region_world"
+        let cfg = ServerConfig.default()
+        cfg.world_dir = .Some(dir.clone())
+        let srv = ServerState.minimal(cfg)
+        srv.anvil = .Some(xb_anvil.AnvilWorldStore.open(dir.clone()) catch { err => { let _ = err; assert(false); return } })
+        assert(ms_insert_managed_level(mut srv, 4u8, "imported_hub", "normal", "region", 99i64))
+        let .Some(dd) = ms_custom_dim_dirs(srv, dir, 4u8) else {
+            assert(false)
+            return
+        }
+        let cpos = xb_math.ChunkPos.new(0, 0)
+        assert(ms_test_write_chunk(dd.region_dir, cpos, 5u32))
+
+        let reg_file = xb_anvil.region_file_path(dd.region_dir, 0, 0)
+        let before = xb_anvil.read_file_bytes(reg_file) catch { err => { let _ = err; assert(false); return } }
+
+        let present = ms_list_custom_present_chunks(dir, "imported_hub", 0, 0)
+        assert(present.len() == 1u64 && present[0] == cpos)
+        assert(ms_load_custom_chunk_from_region(mut srv, 4u8, cpos))
+        assert(!srv.world.contains_chunk(cpos))
+        if srv.stage10.managed.get_view(4u8) is .Some(lvl) {
+            assert(lvl.world.get_block(xb_math.BlockPos.new(4, 64, 4)) == 5u32)
+            if lvl.world.chunks.get_view(cpos.pack_long()) is .Some(col) {
+                assert(!col.dirty)
+            } else {
+                assert(false)
+            }
+        } else {
+            assert(false)
+        }
+
+        // Saving unmodified custom world must not rewrite the imported region or create stray dirs.
+        assert(persistence_save_dimension_chunks(mut srv).is_ok())
+        assert(persistence_save_entities(mut srv).is_ok())
+        assert(ms_save_custom_chunk_tickets(mut srv, dir).is_ok())
+        let after = xb_anvil.read_file_bytes(reg_file) catch { err => { let _ = err; assert(false); return } }
+        assert(before.len() == after.len())
+        for i in 0..before.len() {
+            assert(before[i] == after[i])
+        }
+        let ent_exists = xb_anvil.file_exists(dd.entities_dir) catch { err => { let _ = err; assert(false); return } }
+        let poi_exists = xb_anvil.file_exists(dd.poi_dir) catch { err => { let _ = err; assert(false); return } }
+        let tkt_exists = xb_anvil.file_exists(std.path.join(dd.data_dir, "chunk_tickets.dat")) catch { err => { let _ = err; assert(false); return } }
+        assert(!ent_exists)
+        assert(!poi_exists)
+        assert(!tkt_exists)
+
+        // Custom unreadable/memory stash must never alias primary Overworld.
+        persistence_mark_unreadable(mut srv, .Custom(4u8), cpos)
+        assert(!persistence_is_unreadable(srv, .Overworld, cpos))
+        assert(!persistence_is_unreadable(srv, .Custom(4u8), cpos))
+        assert(!pb_is_unreadable_dcode(srv, 4u8, cpos.pack_long()))
+        let (restored, _) = persistence_restore_chunk_memory(mut srv, .Custom(4u8), cpos)
+        assert(!restored)
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "managed_storage hot codec roundtrips custom metadata and preserves legacy schema 8" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        assert(ms_insert_managed_level(mut srv, 5u8, "duel_arena", "normal", "flat", 4242i64))
+        srv.stage7.respawn_points.insert(1u64, (.Custom(5u8), 10, 64, -20, 90.0f32))
+        srv.stage10.player_dims.insert(1u64, .Custom(5u8))
+        let buf = std.bytes.Bytes.new()
+        let enc_ok = try {
+            put_stage7(mut buf, srv)?
+            put_stage10(mut buf, srv)?
+            true
+        } catch {
+            err => {
+                let _ = err
+                false
+            },
+        }
+        assert(enc_ok)
+
+        let raw = buf.view_of()
+        let r = hr_new(raw)
+        let srv2 = ServerState.minimal(ServerConfig.default())
+        let dec_ok = try {
+            read_stage7(mut r, mut srv2)?
+            let _ = read_stage10(mut r, mut srv2)?
+            true
+        } catch {
+            err => {
+                let _ = err
+                false
+            },
+        }
+        assert(dec_ok)
+        if srv2.stage7.respawn_points.lookup(1u64) is .Some((rdim, rx, ry, rz, ryaw)) {
+            assert(rdim == .Custom(5u8) && rx == 10 && ry == 64 && rz == -20 && ryaw == 90.0f32)
+        } else {
+            assert(false)
+        }
+        assert(stage10_player_dim(srv2.stage10, 1u64) == .Custom(5u8))
+        assert(srv2.stage10.managed_names.lookup("duel_arena") == .Some(5u8))
+
+        // Legacy schema-8 stream without MLV1 marker must leave reader cursor untouched.
+        let legacy_buf = std.bytes.Bytes.new()
+        put_u32(mut legacy_buf, 0u32)
+        let legacy_view = legacy_buf.view_of()
+        let lr = hr_new(legacy_view)
+        let leg_ok = try {
+            ms_read_hot_managed(mut lr, mut srv2)?
+            true
+        } catch {
+            err => {
+                let _ = err
+                false
+            },
+        }
+        assert(leg_ok)
+        assert(lr.pos == 0u64)
+        assert(srv2.stage10.managed_names.lookup("duel_arena") == .Some(5u8))
+
+        // Unsupported MLV1 version fails explicitly with BadVersion.
+        let bad_buf = std.bytes.Bytes.new()
+        put_u32(mut bad_buf, MS_HOT_MAGIC)
+        put_u32(mut bad_buf, 99u32)
+        let bad_view = bad_buf.view_of()
+        let br = hr_new(bad_view)
+        let bad_ver: Result<(), HotBridgeError> = try {
+            ms_read_hot_managed(mut br, mut srv2)?
+            .Ok(())
+        } catch {
+            e => .Err(e),
+        }
+        assert(bad_ver == .Err(.BadVersion))
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "stage9 refuses queued generation and streaming when custom dimension is active" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let cfg = ServerConfig.default()
+        cfg.generator_mode = .Vanilla
+        let srv = ServerState.minimal(cfg)
+        assert(ms_insert_managed_level(mut srv, 3u8, "custom_gen_guard", "normal", "void", 7i64))
+        assert(dim_enter(mut srv, .Custom(3u8)))
+        let pos = xb_math.ChunkPos.new(0, 0)
+        assert(!s9_generate_and_insert_chunk(mut srv, pos))
+        assert(!srv.world.contains_chunk(pos))
+        assert(!s9_any_pending_send(srv))
+        s9_flush_pending_chunk_streams(mut srv)
+        assert(!srv.world.contains_chunk(pos))
+        dim_leave(mut srv)
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}

@@ -1,0 +1,152 @@
+/// Skull block classification and typed profile NBT enrichment on skull placement.
+/// Enriches name-only `profile` compounds for visible online owners with their UUID
+/// `id` and `textures` properties (preserving `signature` when present), while
+/// leaving bare heads, populated profiles, masked players, and textureless
+/// sessions untouched.
+namespace xb_server
+
+/// Returns `true` for vanilla MC 26.4 skull/head and wall-skull/wall-head blocks
+/// (plus legacy `minecraft:skull`), excluding `minecraft:piston_head`.
+priv fn is_skull_block_name(block_name: str) -> bool {
+    match block_name {
+        "minecraft:skull"
+        | "minecraft:skeleton_skull"
+        | "minecraft:skeleton_wall_skull"
+        | "minecraft:wither_skeleton_skull"
+        | "minecraft:wither_skeleton_wall_skull"
+        | "minecraft:zombie_head"
+        | "minecraft:zombie_wall_head"
+        | "minecraft:player_head"
+        | "minecraft:player_wall_head"
+        | "minecraft:creeper_head"
+        | "minecraft:creeper_wall_head"
+        | "minecraft:dragon_head"
+        | "minecraft:dragon_wall_head"
+        | "minecraft:piglin_head"
+        | "minecraft:piglin_wall_head" => true,
+        _ => false,
+    }
+}
+
+/// Returns `true` for player skull blocks whose `profile` renders a player skin.
+priv fn is_player_head_block_name(block_name: str) -> bool {
+    match block_name {
+        "minecraft:player_head" | "minecraft:player_wall_head" | "minecraft:skull" => true,
+        _ => false,
+    }
+}
+
+/// Returns `true` when any viewer currently masks `target_uuid`'s profile.
+priv fn is_uuid_masked_for_any_viewer(srv: ServerState, target_uuid: str) -> bool {
+    if srv.hot_plugins.viewer_profile_masks.is_empty() {
+        return false
+    }
+    let norm = normalize_uuid_key(target_uuid)
+    if norm.is_empty() {
+        return false
+    }
+    let viewers = srv.hot_plugins.viewer_profile_masks.keys_view()
+    for i in 0..viewers.len() {
+        if srv.hot_plugins.viewer_profile_masks.get_view(viewers[i]) is .Some(vmap) {
+            if vmap.contains(norm) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Returns `true` only when `prof` is a partial name-only profile (`{name:"..."}`).
+/// Any populated profile (`id`, `properties`, `texture`, `cape`, etc.) is preserved.
+priv fn is_name_only_profile(prof: xb_nbt.NbtCompound) -> bool {
+    if prof.len() != 1u64 {
+        return false
+    }
+    match prof.get_str("name") {
+        .Some(name) => !name.is_empty(),
+        .None => false,
+    }
+}
+
+/// Resolves a visible online session named `target_name` into a complete `profile`
+/// compound carrying `id`, `name`, and `textures` properties (with `signature` when
+/// present). Returns `.None` when offline, masked for any viewer, or textureless.
+priv fn resolve_visible_online_profile_nbt(
+    srv: ServerState,
+    target_name: str,
+) -> Option<xb_nbt.NbtCompound> {
+    let found = false
+    let matched_uuid = ""
+    let matched_name = ""
+    let uuid_val = xb_proto.Uuid.new(0u64, 0u64)
+    let tex_props: Vec<(str, Option<str>)> = []
+    let ids = srv.play_conns.items_view()
+    for i in 0..ids.len() {
+        if srv.sessions.get_view(ids[i]) is .Some(s) {
+            if s.name == target_name {
+                found = true
+                uuid_val = s.uuid
+                matched_uuid = s.uuid.to_dashed_str()
+                matched_name = s.name.clone()
+                for j in 0..s.properties.len() {
+                    let p = s.properties[j]
+                    if p.name == "textures" && !p.value.is_empty() {
+                        let sig_opt: Option<str> = match p.signature {
+                            .Some(sv) => if sv.is_empty() { .None } else { .Some(sv.clone()) },
+                            .None => .None,
+                        }
+                        tex_props.push((p.value.clone(), move sig_opt))
+                    }
+                }
+                break
+            }
+        }
+    }
+    if !found || tex_props.is_empty() || is_uuid_masked_for_any_viewer(srv, matched_uuid) {
+        return .None
+    }
+    let props = xb_nbt.NbtList.new()
+    for k in 0..tex_props.len() {
+        let pc = xb_nbt.NbtCompound.new()
+        pc.put_str("name", "textures")
+        pc.put_str("value", tex_props[k].0.clone())
+        if tex_props[k].1 is .Some(sig) {
+            pc.put_str("signature", sig.clone())
+        }
+        props.push(xb_nbt.NbtTag.Compound(move pc))
+    }
+    let prof = xb_nbt.NbtCompound.new()
+    pb_put_uuid_named(mut prof, "id", uuid_val)
+    prof.put_str("name", move matched_name)
+    prof.put_list("properties", move props)
+    .Some(move prof)
+}
+
+/// Copy-on-write typed enrichment of a parsed skull block-entity NBT compound.
+/// Returns `.Some(updated)` only when `block_name` is a player head with a name-only
+/// `profile` matching a visible online owner who has textures; preserves all other
+/// keys (such as `custom_name` and `note_block_sound`) intact.
+priv fn enrich_skull_profile_nbt_if_needed(
+    srv: ServerState,
+    block_name: str,
+    nbt: xb_nbt.NbtCompound,
+) -> Option<xb_nbt.NbtCompound> {
+    if !is_player_head_block_name(block_name) {
+        return .None
+    }
+    let .Some(prof) = nbt.get_compound("profile") else {
+        return .None
+    }
+    if !is_name_only_profile(prof) {
+        return .None
+    }
+    let .Some(target_name) = prof.get_str("name") else {
+        return .None
+    }
+    let .Some(enriched) = resolve_visible_online_profile_nbt(srv, target_name) else {
+        return .None
+    }
+    let out = xb_nbt.clone_compound(nbt)
+    out.put_compound("profile", move enriched)
+    .Some(move out)
+}

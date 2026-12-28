@@ -1,0 +1,108 @@
+/// Velocity Modern Forwarding (`velocity:player_info`, v1..v4 with profile
+/// properties) and legacy BungeeCord forwarding hostname construction.
+namespace xb_proxy_core
+
+pub const VELOCITY_CHANNEL: str = "velocity:player_info"
+pub const VELOCITY_VERSION_V4: i32 = 4
+pub const VELOCITY_VERSION_V1: i32 = 1
+
+/// Builds `HMAC-SHA256(secret, data) || data` for Velocity modern forwarding with
+/// the negotiated version (`4` when requested, else `1`) and profile properties.
+pub fn velocity_payload_with_properties(
+    secret: str,
+    requested_version: u8,
+    ip: str,
+    name: str,
+    uuid: [u8],
+    properties: [ProfileProperty],
+) -> Option<Vec<u8>> needs { xb_ossl.Ossl } {
+    if secret.len() == 0 || ip.len() == 0 || ip.len() > 128 || name.len() == 0 || name.len() > 16 || uuid.len() != 16 {
+        return .None
+    }
+    if properties.len() > 64 {
+        return .None
+    }
+    let negotiated = if requested_version >= 4u8 { VELOCITY_VERSION_V4 } else { VELOCITY_VERSION_V1 }
+    let data = std.bytes.Bytes.with_capacity(64 + name.len() + ip.len() + properties.len() * 64u64)
+    write_varint(mut data, negotiated)
+    write_string(mut data, ip)
+    data.push_bytes(uuid)
+    write_string(mut data, name)
+    write_varint(mut data, properties.len().to_i32())
+    for i in 0..properties.len() {
+        let p = properties[i].clone()
+        if p.name.len() == 0 || p.name.len() > 32767 || p.value.len() > 32767 || p.signature.len() > 32767 {
+            return .None
+        }
+        write_string(mut data, p.name.clone())
+        write_string(mut data, p.value.clone())
+        if p.signature.len() > 0 {
+            data.push_byte(1u8)
+            write_string(mut data, p.signature.clone())
+        } else {
+            data.push_byte(0u8)
+        }
+    }
+    let data_view = data.view_of()
+    let mac_opt = xb_ossl.hmac_sha256(secret, data_view)
+    let .Some(mac) = mac_opt else { return .None }
+    if mac.len() != 32 {
+        return .None
+    }
+    let out = std.bytes.Bytes.with_capacity(32 + data_view.len())
+    out.push_bytes(mac.view_of())
+    out.push_bytes(data_view)
+    .Some(std.bytes.Bytes.into_vec(move out))
+}
+
+/// Compatibility wrapper used by the Geyser bridge (v4, empty property list).
+pub fn velocity_payload(secret: str, ip: str, name: str, uuid: [u8]) -> Option<Vec<u8>> needs { xb_ossl.Ossl } {
+    let empty: Vec<ProfileProperty> = Vec.new()
+    velocity_payload_with_properties(secret, 4u8, ip, name, uuid, empty.view_of())
+}
+
+priv fn clean_forwarding_host(original_host: str) -> str {
+    let parts0 = original_host.split("\0")
+    let no_nul = if parts0.len() > 0 { parts0[0].clone() } else { original_host.clone() }
+    let parts1 = no_nul.split("?")
+    if parts1.len() > 0 { parts1[0].clone() } else { no_nul.clone() }
+}
+
+/// Builds a BungeeCord legacy forwarding hostname with authenticated profile
+/// properties (`original_host\0ip\0uuid\0props_json` when properties exist).
+pub fn legacy_forwarding_host_with_properties(original_host: str, ip: str, uuid: [u8], properties: [ProfileProperty]) -> Option<str> {
+    if uuid.len() != 16 || ip.len() == 0 {
+        return .None
+    }
+    let clean = clean_forwarding_host(original_host)
+    let base = "$clean\0$ip\0${uuid_nodash(uuid)}"
+    if properties.len() == 0 {
+        return .Some(base)
+    }
+    let json = "["
+    for i in 0..properties.len() {
+        let p = properties[i].clone()
+        if i > 0 {
+            json.push(",")
+        }
+        json.push("{\"name\":\"")
+        json.push(json_escape(p.name.clone()))
+        json.push("\",\"value\":\"")
+        json.push(json_escape(p.value.clone()))
+        json.push("\"")
+        if p.signature.len() > 0 {
+            json.push(",\"signature\":\"")
+            json.push(json_escape(p.signature.clone()))
+            json.push("\"")
+        }
+        json.push("}")
+    }
+    json.push("]")
+    .Some("$base\0$json")
+}
+
+/// Builds a BungeeCord legacy forwarding hostname with an empty property list.
+pub fn legacy_forwarding_host(original_host: str, ip: str, uuid: [u8]) -> Option<str> {
+    let empty: Vec<ProfileProperty> = Vec.new()
+    legacy_forwarding_host_with_properties(original_host, ip, uuid, empty.view_of())
+}

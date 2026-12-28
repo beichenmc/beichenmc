@@ -1,0 +1,730 @@
+/// Edge anti-bot / handshake firewall: connection caps, per-IP sliding-window
+/// rate limits, ping-before-join, IPv4/IPv6 + IPv4-mapped CIDR blocklists/allowlists,
+/// login cooldowns, and a 1-second command/tab-complete sliding rate limiter.
+namespace xb_proxy_addons
+
+@derive(Copy, Eq, Show)
+pub enum RejectReason {
+    BlockedIp
+    GlobalCap
+    PerIpConcurrentCap
+    RateLimited
+    PingRequired
+    LoginCooldown
+}
+
+pub fn RejectReason.message(r: RejectReason) -> str {
+    match r {
+        .BlockedIp => "Connection blocked by proxy firewall.",
+        .GlobalCap => "The proxy is full. Please try again later.",
+        .PerIpConcurrentCap => "Too many connections from your IP address.",
+        .RateLimited => "You are connecting too quickly. Please wait a moment.",
+        .PingRequired => "Please refresh the server list and try again.",
+        .LoginCooldown => "You are logging in too fast. Please wait a few seconds.",
+    }
+}
+
+@derive(Copy, Eq)
+pub struct ParsedIp {
+    pub is_v6: bool
+    pub v4: u32
+    pub w0: u32
+    pub w1: u32
+    pub w2: u32
+    pub w3: u32
+}
+
+pub struct ParsedCidr {
+    pub net: ParsedIp
+    pub prefix: u64
+}
+
+pub struct AntiBotConfig {
+    pub enabled: bool
+    pub max_per_ip: u64
+    pub max_global: u64
+    pub connections_per_ip_per_minute: u64
+    pub ping_before_join: bool
+    pub ping_ttl_secs: u64
+    pub blocked_ips: Vec<str>
+}
+
+pub fn AntiBotConfig.disabled() -> AntiBotConfig {
+    AntiBotConfig {
+        enabled: false,
+        max_per_ip: 16,
+        max_global: 2000,
+        connections_per_ip_per_minute: 60,
+        ping_before_join: false,
+        ping_ttl_secs: 300,
+        blocked_ips: [],
+    }
+}
+
+pub fn AntiBotConfig.new() -> AntiBotConfig {
+    AntiBotConfig {
+        enabled: true,
+        max_per_ip: 16,
+        max_global: 2000,
+        connections_per_ip_per_minute: 60,
+        ping_before_join: false,
+        ping_ttl_secs: 300,
+        blocked_ips: [],
+    }
+}
+
+/// Lightweight per-player sliding 1-second rate limiter for command and
+/// tab-complete limits. Denied attempts are not recorded so recovery happens
+/// exactly one window after the oldest allowed event.
+pub struct SlidingRateLimiter {
+    pub limit_per_sec: u64
+    priv events: Vec<u64>
+}
+
+pub fn SlidingRateLimiter.new(limit_per_sec: u64) -> SlidingRateLimiter {
+    SlidingRateLimiter {
+        limit_per_sec: limit_per_sec,
+        events: [],
+    }
+}
+
+pub fn SlidingRateLimiter.allow_at(mut lim: SlidingRateLimiter, now_ms: u64) -> bool {
+    if lim.limit_per_sec == 0u64 {
+        return true
+    }
+    let cutoff = if now_ms >= 1_000u64 { now_ms - 1_000u64 } else { 0u64 }
+    let kept: Vec<u64> = Vec.with_capacity(lim.events.len() + 1u64)
+    for i in 0..lim.events.len() {
+        if lim.events[i] >= cutoff {
+            kept.push(lim.events[i])
+        }
+    }
+    if kept.len() >= lim.limit_per_sec {
+        lim.events = move kept
+        return false
+    }
+    kept.push(now_ms)
+    lim.events = move kept
+    true
+}
+
+pub struct AntiBotFirewall {
+    pub cfg: AntiBotConfig
+    priv per_ip: Map<str, u64>
+    priv pings: Map<str, u64>
+    priv last_login: Map<str, u64>
+    priv history: Map<str, Vec<u64>>
+    priv active: u64
+    priv rejected: u64
+}
+
+pub fn AntiBotFirewall.new(cfg: AntiBotConfig) -> AntiBotFirewall {
+    AntiBotFirewall {
+        cfg: cfg.clone(),
+        per_ip: Map.new(),
+        pings: Map.new(),
+        last_login: Map.new(),
+        history: Map.new(),
+        active: 0,
+        rejected: 0,
+    }
+}
+
+priv const IPV6_HEX: str = "0123456789abcdef"
+
+priv fn ab_saturating_mul_1000(secs: u64) -> u64 {
+    if secs > std.u64.MAX / 1_000u64 {
+        std.u64.MAX
+    } else {
+        secs * 1_000u64
+    }
+}
+
+priv fn ab_all_ascii_digits(s: str) -> bool {
+    if s.is_empty() {
+        return false
+    }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < '0' || b > '9' {
+            return false
+        }
+    }
+    true
+}
+
+priv fn ab_parse_u8_strict(s: str) -> Option<u32> {
+    if s.is_empty() || s.len() > 3u64 || !ab_all_ascii_digits(s) {
+        return .None
+    }
+    if s.len() > 1u64 && s.byte(0u64) == '0' {
+        return .None
+    }
+    let v = try {
+        std.num.parse_u64(s)?
+    } catch {
+        std.Malformed { .. } => return .None,
+        std.Overflow { .. } => return .None,
+    }
+    if v > 255u64 {
+        return .None
+    }
+    .Some(v.to_u32())
+}
+
+priv fn ab_parse_prefix_strict(s: str, max_bits: u64) -> Option<u64> {
+    if s.is_empty() || s.len() > 3u64 || !ab_all_ascii_digits(s) {
+        return .None
+    }
+    if s.len() > 1u64 && s.byte(0u64) == '0' {
+        return .None
+    }
+    let v = try {
+        std.num.parse_u64(s)?
+    } catch {
+        std.Malformed { .. } => return .None,
+        std.Overflow { .. } => return .None,
+    }
+    if v > max_bits {
+        return .None
+    }
+    .Some(v)
+}
+
+priv fn parse_ipv4_bits(ip: str) -> Option<u32> {
+    let parts = ip.split(".")
+    if parts.len() != 4u64 {
+        return .None
+    }
+    let acc = 0u32
+    for i in 0..4u64 {
+        let .Some(octet) = ab_parse_u8_strict(parts[i]) else { return .None }
+        acc = (acc << 8u32) | octet
+    }
+    .Some(acc)
+}
+
+priv fn ab_hex_digit(b: u8) -> u32 {
+    if b >= '0' && b <= '9' {
+        (b - '0').to_u32()
+    } else if b >= 'a' && b <= 'f' {
+        (b - 'a').to_u32() + 10u32
+    } else if b >= 'A' && b <= 'F' {
+        (b - 'A').to_u32() + 10u32
+    } else {
+        16u32
+    }
+}
+
+priv fn parse_hextet(s: str) -> Option<u32> {
+    if s.is_empty() || s.len() > 4u64 {
+        return .None
+    }
+    let acc = 0u32
+    for i in 0..s.len() {
+        let d = ab_hex_digit(s.byte(i))
+        if d >= 16u32 {
+            return .None
+        }
+        acc = (acc << 4u32) | d
+    }
+    .Some(acc)
+}
+
+priv fn parse_v6_side(side: str, allow_trailing_v4: bool) -> Option<Vec<u32>> {
+    let out: Vec<u32> = Vec.with_capacity(8u64)
+    if side.is_empty() {
+        return .Some(out)
+    }
+    let parts = side.split(":")
+    for i in 0..parts.len() {
+        let seg = parts[i]
+        if seg.is_empty() {
+            return .None
+        }
+        let is_last = i + 1u64 == parts.len()
+        if seg.contains(".") {
+            if !allow_trailing_v4 || !is_last {
+                return .None
+            }
+            let .Some(v4) = parse_ipv4_bits(seg) else { return .None }
+            out.push((v4 >> 16u32) & 0xFFFFu32)
+            out.push(v4 & 0xFFFFu32)
+        } else {
+            let .Some(h) = parse_hextet(seg) else { return .None }
+            out.push(h)
+        }
+    }
+    .Some(out)
+}
+
+priv fn parse_ip_raw(raw: str) -> Option<ParsedIp> {
+    let s = raw.trim()
+    if s.is_empty() {
+        return .None
+    }
+    if !s.contains(":") {
+        let .Some(v4) = parse_ipv4_bits(s) else { return .None }
+        return .Some(ParsedIp { is_v6: false, v4: v4, w0: 0u32, w1: 0u32, w2: 0u32, w3: 0u32 })
+    }
+    let dc_opt: Option<u64> = try {
+        .Some(s.find("::")?)
+    } catch {
+        std.NotFound { .. } => .None
+    }
+    let groups: Vec<u32> = Vec.with_capacity(8u64)
+    if dc_opt is .Some(pos) {
+        let left_str = s[0..pos].clone()
+        let right_str = s[pos + 2u64..s.len()].clone()
+        if right_str.contains("::") {
+            return .None
+        }
+        let .Some(left) = parse_v6_side(left_str, false) else { return .None }
+        let .Some(right) = parse_v6_side(right_str, true) else { return .None }
+        if left.len() + right.len() >= 8u64 {
+            return .None
+        }
+        for i in 0..left.len() {
+            groups.push(left[i])
+        }
+        let zeros = 8u64 - left.len() - right.len()
+        for _ in 0..zeros {
+            groups.push(0u32)
+        }
+        for i in 0..right.len() {
+            groups.push(right[i])
+        }
+    } else {
+        let .Some(left) = parse_v6_side(s, true) else { return .None }
+        if left.len() != 8u64 {
+            return .None
+        }
+        for i in 0..8u64 {
+            groups.push(left[i])
+        }
+    }
+    let w0 = (groups[0u64] << 16u32) | groups[1u64]
+    let w1 = (groups[2u64] << 16u32) | groups[3u64]
+    let w2 = (groups[4u64] << 16u32) | groups[5u64]
+    let w3 = (groups[6u64] << 16u32) | groups[7u64]
+    .Some(ParsedIp { is_v6: true, v4: 0u32, w0: w0, w1: w1, w2: w2, w3: w3 })
+}
+
+priv fn canonicalize_parsed_ip(ip: ParsedIp) -> ParsedIp {
+    if ip.is_v6 && ip.w0 == 0u32 && ip.w1 == 0u32 && ip.w2 == 0xFFFFu32 {
+        ParsedIp { is_v6: false, v4: ip.w3, w0: 0u32, w1: 0u32, w2: 0u32, w3: 0u32 }
+    } else {
+        ip
+    }
+}
+
+/// Parses an IPv4 or IPv6 literal, canonicalizing IPv4-mapped IPv6 (`::ffff:a.b.c.d`)
+/// to IPv4. Returns `.None` for invalid or bracketed strings.
+pub fn parse_ip_addr(raw: str) -> Option<ParsedIp> {
+    let .Some(ip) = parse_ip_raw(raw) else { return .None }
+    .Some(canonicalize_parsed_ip(ip))
+}
+
+priv fn push_hex_min(mut out: std.bytes.Bytes, val: u32) {
+    if val == 0u32 {
+        out.push_byte('0')
+        return
+    }
+    let started = false
+    let shift = 12u32
+    loop {
+        let nib = (val >> shift) & 15u32
+        if nib != 0u32 || started {
+            out.push_byte(IPV6_HEX.byte(nib.to_u64()) & 127u8)
+            started = true
+        }
+        if shift == 0u32 {
+            break
+        }
+        shift -= 4u32
+    }
+}
+
+/// Formats a canonical IPv4 or RFC-5952 IPv6 string.
+pub fn canonical_ip_text(ip: ParsedIp) -> str {
+    let c = canonicalize_parsed_ip(ip)
+    if !c.is_v6 {
+        let a = (c.v4 >> 24u32) & 255u32
+        let b = (c.v4 >> 16u32) & 255u32
+        let d = (c.v4 >> 8u32) & 255u32
+        let e = c.v4 & 255u32
+        return "$a.$b.$d.$e"
+    }
+    let h: Vec<u32> = Vec.with_capacity(8u64)
+    h.push((c.w0 >> 16u32) & 0xFFFFu32)
+    h.push(c.w0 & 0xFFFFu32)
+    h.push((c.w1 >> 16u32) & 0xFFFFu32)
+    h.push(c.w1 & 0xFFFFu32)
+    h.push((c.w2 >> 16u32) & 0xFFFFu32)
+    h.push(c.w2 & 0xFFFFu32)
+    h.push((c.w3 >> 16u32) & 0xFFFFu32)
+    h.push(c.w3 & 0xFFFFu32)
+    let best_start = 8u64
+    let best_len = 0u64
+    let i = 0u64
+    while i < 8u64 {
+        if h[i] == 0u32 {
+            let j = i
+            while j < 8u64 && h[j] == 0u32 {
+                j += 1u64
+            }
+            let rlen = j - i
+            if rlen >= 2u64 && rlen > best_len {
+                best_start = i
+                best_len = rlen
+            }
+            i = j
+        } else {
+            i += 1u64
+        }
+    }
+    let out = std.bytes.Bytes.with_capacity(40u64)
+    let k = 0u64
+    while k < 8u64 {
+        if best_len >= 2u64 && k == best_start {
+            out.push_str("::")
+            k += best_len
+            if k >= 8u64 {
+                break
+            }
+        } else {
+            if k > 0u64 && !(best_len >= 2u64 && k == best_start + best_len) {
+                out.push_byte(':')
+            }
+            push_hex_min(mut out, h[k])
+            k += 1u64
+        }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn parse_cidr_raw(raw: str) -> Option<ParsedCidr> {
+    let s = raw.trim()
+    let slash = s.find("/") catch {
+        std.NotFound { .. } => return .None
+    }
+    let net_str = s[0..slash].trim().clone()
+    let bits_str = s[slash + 1u64..s.len()].trim().clone()
+    let .Some(net_raw) = parse_ip_raw(net_str) else { return .None }
+    if net_raw.is_v6 {
+        let .Some(prefix) = ab_parse_prefix_strict(bits_str, 128u64) else { return .None }
+        if prefix >= 96u64 && net_raw.w0 == 0u32 && net_raw.w1 == 0u32 && net_raw.w2 == 0xFFFFu32 {
+            return .Some(ParsedCidr {
+                net: ParsedIp { is_v6: false, v4: net_raw.w3, w0: 0u32, w1: 0u32, w2: 0u32, w3: 0u32 },
+                prefix: prefix - 96u64,
+            })
+        }
+        return .Some(ParsedCidr { net: net_raw, prefix: prefix })
+    }
+    let .Some(prefix) = ab_parse_prefix_strict(bits_str, 32u64) else { return .None }
+    .Some(ParsedCidr { net: net_raw, prefix: prefix })
+}
+
+/// Returns the canonical IP or CIDR string (`::ffff:a.b.c.d` collapsed to IPv4,
+/// `::ffff:a.b.c.d/96..=128` collapsed to IPv4 CIDR), or `""` when invalid.
+pub fn canonical_ip_or_cidr(raw: str) -> str {
+    if parse_ip_addr(raw) is .Some(ip) {
+        return canonical_ip_text(ip)
+    }
+    if parse_cidr_raw(raw) is .Some(c) {
+        return "${canonical_ip_text(c.net)}/${c.prefix}"
+    }
+    ""
+}
+
+priv fn word_prefix_eq(a: u32, b: u32, rem: u64) -> bool {
+    if rem >= 32u64 {
+        a == b
+    } else if rem == 0u64 {
+        true
+    } else {
+        let shift = (32u64 - rem).to_u32()
+        (a >> shift) == (b >> shift)
+    }
+}
+
+priv fn cidr_contains(net: ParsedIp, prefix: u64, ip: ParsedIp) -> bool {
+    if net.is_v6 != ip.is_v6 {
+        return false
+    }
+    if !ip.is_v6 {
+        return word_prefix_eq(ip.v4, net.v4, prefix)
+    }
+    let r1 = if prefix > 32u64 { prefix - 32u64 } else { 0u64 }
+    let r2 = if prefix > 64u64 { prefix - 64u64 } else { 0u64 }
+    let r3 = if prefix > 96u64 { prefix - 96u64 } else { 0u64 }
+    word_prefix_eq(ip.w0, net.w0, prefix)
+        && word_prefix_eq(ip.w1, net.w1, r1)
+        && word_prefix_eq(ip.w2, net.w2, r2)
+        && word_prefix_eq(ip.w3, net.w3, r3)
+}
+
+/// Exact IPv4/IPv6 or CIDR match (no `"*"` wildcard), canonicalizing IPv4-mapped IPv6
+/// on both sides.
+pub fn ip_matches_cidr_or_exact(ip: str, raw: str) -> bool {
+    let .Some(parsed_ip) = parse_ip_addr(ip) else { return false }
+    let pat = raw.trim()
+    if pat.is_empty() {
+        return false
+    }
+    if parse_ip_addr(pat) is .Some(exact) {
+        return exact == parsed_ip
+    }
+    let .Some(cidr) = parse_cidr_raw(pat) else { return false }
+    cidr_contains(cidr.net, cidr.prefix, parsed_ip)
+}
+
+/// Matches an IP literal against `"*"`, an exact IPv4/IPv6 address, or an IPv4/IPv6
+/// CIDR prefix, canonicalizing IPv4-mapped IPv6 on both sides. Invalid peer strings
+/// always fail closed (`false`).
+pub fn ip_matches_pattern(ip: str, pattern: str) -> bool {
+    let .Some(parsed_ip) = parse_ip_addr(ip) else { return false }
+    let pat = pattern.trim()
+    if pat.is_empty() {
+        return false
+    }
+    if pat == "*" {
+        return true
+    }
+    if parse_ip_addr(pat) is .Some(exact) {
+        return exact == parsed_ip
+    }
+    let .Some(cidr) = parse_cidr_raw(pat) else { return false }
+    cidr_contains(cidr.net, cidr.prefix, parsed_ip)
+}
+
+priv fn canonical_ip_key(ip: str) -> str {
+    if parse_ip_addr(ip) is .Some(parsed) {
+        canonical_ip_text(parsed)
+    } else {
+        ip.trim().clone()
+    }
+}
+
+/// Returns `true` when `ip` matches any entry in an IP/CIDR allowlist.
+/// Empty allowlists and invalid peer strings fail closed (`false`).
+pub fn ip_in_list(ip: str, patterns: Vec<str>) -> bool {
+    for i in 0..patterns.len() {
+        if ip_matches_pattern(ip, patterns[i]) {
+            return true
+        }
+    }
+    false
+}
+
+pub fn AntiBotFirewall.ip_blocked(f: AntiBotFirewall, ip: str) -> bool {
+    for i in 0..f.cfg.blocked_ips.len() {
+        if ip_matches_pattern(ip, f.cfg.blocked_ips[i]) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn ab_first_key(keys: [str]) -> Option<str> {
+    if keys.len() > 0u64 {
+        .Some(keys[0u64].clone())
+    } else {
+        .None
+    }
+}
+
+priv fn prune_rate_buckets(mut f: AntiBotFirewall, cutoff: u64) {
+    let keys = f.history.keys_view()
+    let stale: Vec<str> = Vec.with_capacity(0u64)
+    for i in 0..keys.len() {
+        let k = keys[i].clone()
+        let keep = false
+        if f.history.get_view(k.clone()) is .Some(hist) {
+            for j in 0..hist.len() {
+                if hist[j] >= cutoff {
+                    keep = true
+                    break
+                }
+            }
+        }
+        if !keep {
+            stale.push(k)
+        }
+    }
+    for i in 0..stale.len() {
+        let _ = f.history.remove(stale[i].clone())
+    }
+}
+
+priv fn prune_ping_map(mut f: AntiBotFirewall, now_ms: u64, ttl_ms: u64) {
+    let keys = f.pings.keys_view()
+    let stale: Vec<str> = Vec.with_capacity(0u64)
+    for i in 0..keys.len() {
+        let k = keys[i].clone()
+        if f.pings.lookup(k.clone()) is .Some(seen) {
+            if !(now_ms >= seen && now_ms - seen <= ttl_ms) {
+                stale.push(k)
+            }
+        }
+    }
+    for i in 0..stale.len() {
+        let _ = f.pings.remove(stale[i].clone())
+    }
+}
+
+priv fn prune_login_map(mut f: AntiBotFirewall, now_ms: u64, keep_ms: u64) {
+    let keys = f.last_login.keys_view()
+    let stale: Vec<str> = Vec.with_capacity(0u64)
+    for i in 0..keys.len() {
+        let k = keys[i].clone()
+        if f.last_login.lookup(k.clone()) is .Some(prev) {
+            if now_ms >= prev && now_ms - prev > keep_ms {
+                stale.push(k)
+            }
+        }
+    }
+    for i in 0..stale.len() {
+        let _ = f.last_login.remove(stale[i].clone())
+    }
+}
+
+/// Attempts to admit a new TCP connection. Returns `None` when admitted (and records
+/// the permit), or `Some(reason)` when rejected. Check order matches Rust:
+/// blocked IP -> sliding 60s rate limit -> global cap -> per-IP concurrent cap.
+pub fn AntiBotFirewall.try_accept(mut f: AntiBotFirewall, ip: str, now_ms: u64) -> Option<RejectReason> {
+    let key = canonical_ip_key(ip)
+    if !f.cfg.enabled {
+        let cur = f.per_ip.lookup(key.clone()) ?? 0u64
+        f.per_ip.insert(key, cur + 1u64)
+        f.active += 1u64
+        return .None
+    }
+    if f.ip_blocked(ip) {
+        f.rejected += 1u64
+        return .Some(.BlockedIp)
+    }
+    if f.cfg.connections_per_ip_per_minute > 0u64 {
+        let cutoff = if now_ms >= 60_000u64 { now_ms - 60_000u64 } else { 0u64 }
+        if f.history.len() > 10_000u64 {
+            prune_rate_buckets(mut f, cutoff)
+        }
+        if !f.history.contains(key.clone()) && f.history.len() >= 50_000u64 {
+            if ab_first_key(f.history.keys_view()) is .Some(victim) {
+                let _ = f.history.remove(victim)
+            }
+        }
+        let hist: Vec<u64> = f.history.lookup(key.clone()) ?? []
+        let kept: Vec<u64> = Vec.with_capacity(hist.len() + 1u64)
+        for i in 0..hist.len() {
+            if hist[i] >= cutoff {
+                kept.push(hist[i])
+            }
+        }
+        if kept.len() >= f.cfg.connections_per_ip_per_minute {
+            f.history.insert(key, move kept)
+            f.rejected += 1u64
+            return .Some(.RateLimited)
+        }
+        kept.push(now_ms)
+        f.history.insert(key.clone(), move kept)
+    }
+    if f.cfg.max_global > 0u64 && f.active >= f.cfg.max_global {
+        f.rejected += 1u64
+        return .Some(.GlobalCap)
+    }
+    let cur = f.per_ip.lookup(key.clone()) ?? 0u64
+    if f.cfg.max_per_ip > 0u64 && cur >= f.cfg.max_per_ip {
+        f.rejected += 1u64
+        return .Some(.PerIpConcurrentCap)
+    }
+    f.per_ip.insert(key, cur + 1u64)
+    f.active += 1u64
+    .None
+}
+
+pub fn AntiBotFirewall.release(mut f: AntiBotFirewall, ip: str) {
+    let key = canonical_ip_key(ip)
+    let .Some(cur) = f.per_ip.lookup(key.clone()) else {
+        return
+    }
+    if cur == 0u64 {
+        let _ = f.per_ip.remove(key)
+        return
+    }
+    if cur > 1u64 {
+        f.per_ip.insert(key, cur - 1u64)
+    } else {
+        let _ = f.per_ip.remove(key)
+    }
+    if f.active > 0u64 {
+        f.active -= 1u64
+    }
+}
+
+pub fn AntiBotFirewall.record_status_ping(mut f: AntiBotFirewall, ip: str, now_ms: u64) {
+    let key = canonical_ip_key(ip)
+    let ttl_ms = ab_saturating_mul_1000(f.cfg.ping_ttl_secs)
+    if f.pings.len() > 10_000u64 {
+        prune_ping_map(mut f, now_ms, ttl_ms)
+    }
+    if !f.pings.contains(key.clone()) && f.pings.len() >= 50_000u64 {
+        if ab_first_key(f.pings.keys_view()) is .Some(victim) {
+            let _ = f.pings.remove(victim)
+        }
+    }
+    f.pings.insert(key, now_ms)
+}
+
+pub fn AntiBotFirewall.has_recent_ping(f: AntiBotFirewall, ip: str, now_ms: u64) -> bool {
+    let key = canonical_ip_key(ip)
+    let .Some(seen) = f.pings.lookup(key) else {
+        return false
+    }
+    let ttl_ms = ab_saturating_mul_1000(f.cfg.ping_ttl_secs)
+    now_ms >= seen && now_ms - seen <= ttl_ms
+}
+
+pub fn AntiBotFirewall.check_login_allowed(mut f: AntiBotFirewall, ip: str, now_ms: u64) -> Option<RejectReason> {
+    if !f.cfg.enabled || !f.cfg.ping_before_join {
+        return .None
+    }
+    if f.has_recent_ping(ip, now_ms) {
+        return .None
+    }
+    f.rejected += 1u64
+    .Some(.PingRequired)
+}
+
+/// Enforces Velocity `advanced.login-ratelimit` independently of `antibot.enabled`.
+pub fn AntiBotFirewall.check_login_ratelimit(mut f: AntiBotFirewall, ip: str, now_ms: u64, limit_ms: u64) -> Option<RejectReason> {
+    if limit_ms == 0u64 {
+        return .None
+    }
+    let key = canonical_ip_key(ip)
+    let keep_ms = if limit_ms > std.u64.MAX / 4u64 { std.u64.MAX } else { limit_ms * 4u64 }
+    if f.last_login.len() > 20_000u64 {
+        prune_login_map(mut f, now_ms, keep_ms)
+    }
+    if !f.last_login.contains(key.clone()) && f.last_login.len() >= 50_000u64 {
+        if ab_first_key(f.last_login.keys_view()) is .Some(victim) {
+            let _ = f.last_login.remove(victim)
+        }
+    }
+    if f.last_login.lookup(key.clone()) is .Some(prev) {
+        if now_ms < prev || now_ms - prev < limit_ms {
+            f.rejected += 1u64
+            return .Some(.LoginCooldown)
+        }
+    }
+    f.last_login.insert(key, now_ms)
+    .None
+}
+
+pub fn AntiBotFirewall.active_connections(f: AntiBotFirewall) -> u64 {
+    f.active
+}
+
+pub fn AntiBotFirewall.rejected_total(f: AntiBotFirewall) -> u64 {
+    f.rejected
+}

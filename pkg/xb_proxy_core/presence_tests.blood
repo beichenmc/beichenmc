@@ -1,0 +1,333 @@
+/// Pure tests for `publish_play_presence`, `set_play_presence_vanished`,
+/// and `scoped_presence` covering scoped/global counts, backend moves,
+/// deny/unverified filtering, vanish hiding, reconnects, ordering, and cap 12.
+namespace xb_proxy_core
+
+priv fn pr_make_rt(worker_count: u64) -> SharedRuntime {
+    let mod_init = xb_proxy_addons.ModerationStore.from_json(false, "")
+    let hub_init = ProxyHub.new(worker_count)
+    SharedRuntime {
+        mod_store: std.sync.Shared.new_mutex(move mod_init),
+        hub: std.sync.Shared.new_mutex(move hub_init),
+        bus_version: std.sync.Shared.new_atomic(0u64),
+        login_jobs: .None,
+        login_state: .None,
+        worker_id: 0u64,
+        worker_count: worker_count,
+        punishments_path: "",
+    }
+}
+
+priv fn pr_share_rt(rt: SharedRuntime, worker_id: u64) -> SharedRuntime {
+    SharedRuntime {
+        mod_store: rt.mod_store.share(),
+        hub: rt.hub.share(),
+        bus_version: rt.bus_version.share(),
+        login_jobs: .None,
+        login_state: .None,
+        worker_id: worker_id,
+        worker_count: rt.worker_count,
+        punishments_path: "",
+    }
+}
+
+priv fn pr_make_client(fd: i32, name: str, uuid_hex: str, server: str) -> ClientConn {
+    let c = ClientConn.new(fd, 0u64)
+    c.phase = Phase.Play
+    c.hub_registered = true
+    c.username = name.clone()
+    c.uuid = uuid_from_hex(uuid_hex) ?? []
+    c.server_name = server.clone()
+    c
+}
+
+test "publish_play_presence and scoped_presence handle scoped, global, moves, deny, and reconnect" {
+    let rt0 = pr_make_rt(2u64)
+    let rt1 = pr_share_rt(rt0, 1u64)
+    let uuid_a = "00000000-0000-4000-8000-0000000000a1"
+    let uuid_b = "00000000-0000-4000-8000-0000000000b2"
+    let uuid_c = "00000000-0000-4000-8000-0000000000c3"
+    let r_empty: Vec<str> = []
+    let r_blank: Vec<str> = []
+    r_blank.push("   ")
+    let r_hub: Vec<str> = []
+    r_hub.push("hub")
+    let r_hub_dup: Vec<str> = []
+    r_hub_dup.push("HUB")
+    r_hub_dup.push("hub")
+    let r_game: Vec<str> = []
+    r_game.push("game")
+    let r_both: Vec<str> = []
+    r_both.push("hub")
+    r_both.push("GAME")
+
+    // Unverified, limbo, denied, closing, transitioning, and malformed clients stay hidden.
+    let limbo = pr_make_client(10, "LimboUser", uuid_c, "hub")
+    limbo.phase = Phase.AuthPlay
+    limbo.hub_registered = false
+    limbo.auth.connection = 1u64
+    limbo.auth.prompt = "password"
+    publish_play_presence(rt0, limbo)
+
+    let denied = pr_make_client(11, "DeniedUser", uuid_c, "hub")
+    denied.auth.connection = 2u64
+    denied.auth.admitted = false
+    publish_play_presence(rt0, denied)
+
+    let inflight = pr_make_client(12, "InFlight", uuid_c, "hub")
+    inflight.auth.token = 9u64
+    inflight.auth.admitted = false
+    publish_play_presence(rt0, inflight)
+
+    let prompted = pr_make_client(13, "Prompted", uuid_c, "hub")
+    prompted.auth.prompt = "totp"
+    publish_play_presence(rt0, prompted)
+
+    let closing = pr_make_client(14, "Closing", uuid_c, "hub")
+    closing.closing = true
+    publish_play_presence(rt0, closing)
+
+    let switching = pr_make_client(15, "Switching", uuid_c, "hub")
+    switching.awaiting_config_ack = true
+    publish_play_presence(rt0, switching)
+
+    let reconnecting = pr_make_client(16, "Reconnecting", uuid_c, "hub")
+    reconnecting.reconnecting = true
+    publish_play_presence(rt0, reconnecting)
+
+    let bad_uuid = pr_make_client(17, "BadUuid", uuid_c, "hub")
+    bad_uuid.uuid = []
+    publish_play_presence(rt0, bad_uuid)
+
+    let (c0, s0) = scoped_presence(rt0, r_empty.view_of())
+    assert c0 == 0u64 && s0.len() == 0u64
+    assert scoped_presence(rt0, r_hub.view_of()).0 == 0u64
+
+    // Admitted auth-enabled Bob joins hub on worker 0 fd 10.
+    let bob = pr_make_client(10, "Bob", uuid_b, "hub")
+    bob.auth.connection = 3u64
+    bob.auth.admitted = true
+    register_online_player(rt0, bob.fd, bob.username, "10.0.0.1")
+    publish_play_presence(rt0, bob)
+
+    assert scoped_presence(rt0, r_empty.view_of()).0 == 1u64
+    assert scoped_presence(rt0, r_hub.view_of()).0 == 1u64
+    assert scoped_presence(rt0, r_hub_dup.view_of()).0 == 1u64
+    assert scoped_presence(rt0, r_game.view_of()).0 == 0u64
+    assert scoped_presence(rt0, r_blank.view_of()).0 == 0u64
+
+    // Auth-disabled alice joins game on worker 1 reusing numeric fd 10.
+    let alice = pr_make_client(10, "alice", uuid_a, "game")
+    register_online_player(rt1, alice.fd, alice.username, "10.0.0.2")
+    publish_play_presence(rt1, alice)
+
+    let (both_c, both_s) = scoped_presence(rt0, r_both.view_of())
+    assert both_c == 2u64 && both_s.len() == 2u64
+    assert both_s[0].0 == "alice" && both_s[0].1 == uuid_a
+    assert both_s[1].0 == "Bob" && both_s[1].1 == uuid_b
+    let (glob_c, glob_s) = scoped_presence(rt1, r_empty.view_of())
+    assert glob_c == 2u64 && glob_s.len() == 2u64
+    assert glob_s[0].0 == "alice" && glob_s[1].0 == "Bob"
+    assert scoped_presence(rt0, r_hub.view_of()).0 == 1u64
+    assert scoped_presence(rt0, r_game.view_of()).0 == 1u64
+
+    // Backend move updates exact scoped counts without double counting on repeat publish.
+    bob.server_name = "game"
+    publish_play_presence(rt0, bob)
+    publish_play_presence(rt0, bob)
+    assert scoped_presence(rt0, r_hub.view_of()).0 == 0u64
+    assert scoped_presence(rt0, r_game.view_of()).0 == 2u64
+    assert scoped_presence(rt0, r_empty.view_of()).0 == 2u64
+
+    // Vanish hides Bob globally and per backend until unvanished.
+    assert set_play_presence_vanished(rt0, bob, true)
+    let (van_c, van_s) = scoped_presence(rt0, r_game.view_of())
+    assert van_c == 1u64 && van_s.len() == 1u64 && van_s[0].0 == "alice"
+    assert scoped_presence(rt0, r_empty.view_of()).0 == 1u64
+    assert set_play_presence_vanished(rt0, bob, false)
+    assert scoped_presence(rt0, r_game.view_of()).0 == 2u64
+
+    // Unregister clears Bob; denied reconnect on reused fd stays hidden; admitted reconnect publishes.
+    unregister_online_player(rt0, bob.fd, bob.username)
+    assert scoped_presence(rt0, r_game.view_of()).0 == 1u64
+    assert scoped_presence(rt0, r_empty.view_of()).0 == 1u64
+
+    let bob_denied = pr_make_client(10, "Bob", uuid_b, "hub")
+    bob_denied.hub_registered = false
+    bob_denied.auth.connection = 4u64
+    bob_denied.auth.admitted = false
+    publish_play_presence(rt0, bob_denied)
+    assert scoped_presence(rt0, r_hub.view_of()).0 == 0u64
+    assert scoped_presence(rt0, r_empty.view_of()).0 == 1u64
+
+    let bob_back = pr_make_client(10, "Bob", uuid_b, "hub")
+    bob_back.auth.connection = 5u64
+    bob_back.auth.admitted = true
+    register_online_player(rt0, bob_back.fd, bob_back.username, "10.0.0.1")
+    publish_play_presence(rt0, bob_back)
+    assert scoped_presence(rt0, r_hub.view_of()).0 == 1u64
+    assert scoped_presence(rt0, r_game.view_of()).0 == 1u64
+    assert scoped_presence(rt0, r_empty.view_of()).0 == 2u64
+
+    // Publishing a closing conn clears its presence entry immediately.
+    bob_back.closing = true
+    publish_play_presence(rt0, bob_back)
+    assert scoped_presence(rt0, r_hub.view_of()).0 == 0u64
+    assert scoped_presence(rt0, r_empty.view_of()).0 == 1u64
+
+    unregister_online_player(rt1, alice.fd, alice.username)
+    assert scoped_presence(rt0, r_empty.view_of()).0 == 0u64
+
+    SharedRuntime.release(move rt1)
+    SharedRuntime.release(move rt0)
+}
+
+test "scoped_presence orders deterministically and caps sample at 12" {
+    let rt0 = pr_make_rt(2u64)
+    let rt1 = pr_share_rt(rt0, 1u64)
+    let r_empty: Vec<str> = []
+    let r_hub: Vec<str> = []
+    r_hub.push("hub")
+    let r_hub_game: Vec<str> = []
+    r_hub_game.push("hub")
+    r_hub_game.push("game")
+    let r_arena: Vec<str> = []
+    r_arena.push("arena")
+
+    // Publish 15 players in descending name order across both workers and three backends.
+    for i in 0..15u64 {
+        let idx = 14u64 - i
+        let tag = if idx < 10u64 { "0$idx" } else { "$idx" }
+        let name = "P$tag"
+        let uuid_hex = "00000000-0000-4000-8000-0000000000$tag"
+        let srv = if idx >= 13u64 { "arena" } else if (idx % 2u64) == 0u64 { "hub" } else { "game" }
+        let fd = (100u64 + idx).to_i32()
+        let c = pr_make_client(fd, name, uuid_hex, srv)
+        if (idx % 2u64) == 0u64 {
+            register_online_player(rt0, c.fd, c.username, "10.1.0.1")
+            publish_play_presence(rt0, c)
+        } else {
+            register_online_player(rt1, c.fd, c.username, "10.1.0.2")
+            publish_play_presence(rt1, c)
+        }
+    }
+
+    let (gc, gs) = scoped_presence(rt0, r_empty.view_of())
+    assert gc == 15u64 && gs.len() == 12u64
+    for j in 0..12u64 {
+        let tag = if j < 10u64 { "0$j" } else { "$j" }
+        assert gs[j].0 == "P$tag"
+        assert gs[j].1 == "00000000-0000-4000-8000-0000000000$tag"
+    }
+
+    let (hgc, hgs) = scoped_presence(rt0, r_hub_game.view_of())
+    assert hgc == 13u64 && hgs.len() == 12u64
+    assert hgs[0].0 == "P00" && hgs[11].0 == "P11"
+
+    let (hc, hs) = scoped_presence(rt0, r_hub.view_of())
+    assert hc == 7u64 && hs.len() == 7u64
+    assert hs[0].0 == "P00" && hs[6].0 == "P12"
+
+    let (ac, as_) = scoped_presence(rt0, r_arena.view_of())
+    assert ac == 2u64 && as_.len() == 2u64
+    assert as_[0].0 == "P13" && as_[1].0 == "P14"
+
+    SharedRuntime.release(move rt1)
+    SharedRuntime.release(move rt0)
+}
+
+test "scoped_presence_with_sample skips sample when off and scopes routes, vanish, and moves" {
+    let rt0 = pr_make_rt(2u64)
+    let rt1 = pr_share_rt(rt0, 1u64)
+    let r_empty: Vec<str> = []
+    let r_blank: Vec<str> = []
+    r_blank.push("   ")
+    let r_disabled: Vec<str> = []
+    r_disabled.push("disabled_srv")
+    let r_hub: Vec<str> = []
+    r_hub.push("HUB")
+    let r_hub_dup: Vec<str> = []
+    r_hub_dup.push("HUB")
+    r_hub_dup.push("hub")
+    r_hub_dup.push("   ")
+    let r_hub_game: Vec<str> = []
+    r_hub_game.push("hub")
+    r_hub_game.push("GAME")
+    let r_arena: Vec<str> = []
+    r_arena.push("arena")
+
+    let hub = ProxyHub.new(2u64)
+    hub.register_session(0u64, 1, "Alpha", "10.0.0.1")
+    hub.set_presence(0u64, 1, "Alpha", "00000000-0000-4000-8000-000000000001", "hub")
+    let (d_off_c, d_off_s) = hub.scoped_presence_snapshot_with_sample(r_hub.view_of(), false)
+    assert d_off_c == 1u64 && d_off_s.len() == 0u64
+    let (d_on_c, d_on_s) = hub.scoped_presence_snapshot_with_sample(r_hub.view_of(), true)
+    assert d_on_c == 1u64 && d_on_s.len() == 1u64 && d_on_s[0].0 == "Alpha"
+
+    for i in 0..15u64 {
+        let idx = 14u64 - i
+        let tag = if idx < 10u64 { "0$idx" } else { "$idx" }
+        let name = "P$tag"
+        let uuid_hex = "00000000-0000-4000-8000-0000000000$tag"
+        let srv = if idx >= 13u64 { "arena" } else if (idx % 2u64) == 0u64 { "hub" } else { "game" }
+        let fd = (100u64 + idx).to_i32()
+        let c = pr_make_client(fd, name, uuid_hex, srv)
+        if (idx % 2u64) == 0u64 {
+            register_online_player(rt0, c.fd, c.username, "10.2.0.1")
+            publish_play_presence(rt0, c)
+        } else {
+            register_online_player(rt1, c.fd, c.username, "10.2.0.2")
+            publish_play_presence(rt1, c)
+        }
+    }
+
+    // Sampling off preserves exact scoped/global counts and returns an empty sample.
+    let (g_off_c, g_off_s) = scoped_presence_with_sample(rt0, r_empty.view_of(), false)
+    assert g_off_c == 15u64 && g_off_s.len() == 0u64
+    let (h_off_c, h_off_s) = scoped_presence_with_sample(rt0, r_hub.view_of(), false)
+    assert h_off_c == 7u64 && h_off_s.len() == 0u64
+    let (hd_off_c, hd_off_s) = scoped_presence_with_sample(rt0, r_hub_dup.view_of(), false)
+    assert hd_off_c == 7u64 && hd_off_s.len() == 0u64
+    let (hg_off_c, hg_off_s) = scoped_presence_with_sample(rt0, r_hub_game.view_of(), false)
+    assert hg_off_c == 13u64 && hg_off_s.len() == 0u64
+    let (dis_off_c, dis_off_s) = scoped_presence_with_sample(rt0, r_disabled.view_of(), false)
+    assert dis_off_c == 0u64 && dis_off_s.len() == 0u64
+    let (dis_on_c, dis_on_s) = scoped_presence_with_sample(rt0, r_disabled.view_of(), true)
+    assert dis_on_c == 0u64 && dis_on_s.len() == 0u64
+    let (bl_off_c, bl_off_s) = scoped_presence_with_sample(rt0, r_blank.view_of(), false)
+    assert bl_off_c == 0u64 && bl_off_s.len() == 0u64
+
+    // Single-route and multi-route deduplicated samples stay ordered and scoped.
+    let (h_on_c, h_on_s) = scoped_presence_with_sample(rt0, r_hub.view_of(), true)
+    assert h_on_c == 7u64 && h_on_s.len() == 7u64 && h_on_s[0].0 == "P00" && h_on_s[6].0 == "P12"
+    let (hd_on_c, hd_on_s) = scoped_presence_with_sample(rt0, r_hub_dup.view_of(), true)
+    assert hd_on_c == 7u64 && hd_on_s.len() == 7u64 && hd_on_s[0].0 == "P00" && hd_on_s[6].0 == "P12"
+
+    // Vanish removes P00 from counts and top-12 samples until unvanished.
+    let p00 = pr_make_client(100, "P00", "00000000-0000-4000-8000-000000000000", "hub")
+    assert set_play_presence_vanished(rt0, p00, true)
+    assert scoped_presence_with_sample(rt0, r_empty.view_of(), false).0 == 14u64
+    assert scoped_presence_with_sample(rt0, r_hub.view_of(), false).0 == 6u64
+    let (gv_c, gv_s) = scoped_presence_with_sample(rt0, r_empty.view_of(), true)
+    assert gv_c == 14u64 && gv_s.len() == 12u64 && gv_s[0].0 == "P01" && gv_s[11].0 == "P12"
+    let (hv_c, hv_s) = scoped_presence_with_sample(rt0, r_hub.view_of(), true)
+    assert hv_c == 6u64 && hv_s.len() == 6u64 && hv_s[0].0 == "P02" && hv_s[5].0 == "P12"
+
+    assert set_play_presence_vanished(rt0, p00, false)
+    assert scoped_presence_with_sample(rt0, r_empty.view_of(), false).0 == 15u64
+    let (hb_c, hb_s) = scoped_presence_with_sample(rt0, r_hub.view_of(), true)
+    assert hb_c == 7u64 && hb_s.len() == 7u64 && hb_s[0].0 == "P00"
+
+    // Moving and unregistering updates route counts and samples without double counting.
+    p00.server_name = "arena"
+    publish_play_presence(rt0, p00)
+    assert scoped_presence_with_sample(rt0, r_hub.view_of(), false).0 == 6u64
+    let (am_c, am_s) = scoped_presence_with_sample(rt0, r_arena.view_of(), true)
+    assert am_c == 3u64 && am_s.len() == 3u64 && am_s[0].0 == "P00" && am_s[1].0 == "P13" && am_s[2].0 == "P14"
+    unregister_online_player(rt0, p00.fd, p00.username)
+    assert scoped_presence_with_sample(rt0, r_arena.view_of(), false).0 == 2u64
+    assert scoped_presence_with_sample(rt0, r_empty.view_of(), false).0 == 14u64
+
+    SharedRuntime.release(move rt1)
+    SharedRuntime.release(move rt0)
+}

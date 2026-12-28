@@ -1,0 +1,148 @@
+/// Offline unit tests for skin name/URL validation, redaction, overrides,
+/// cooldowns, signed texture checks, provider gating, and cache TTL behavior.
+namespace xb_proxy_addons
+
+priv fn sopt_test_signed_tex(move val: str, move sig: str) -> SkinTexture {
+    SkinTexture { value: move val, signature: move sig }
+}
+
+priv fn sopt_test_v4_url(o0: u64, o1: u64, o2: u64, o3: u64) -> str {
+    let out: str = ""
+    out.push("http://")
+    std.text.push_u64(mut out, o0)
+    out.push(".")
+    std.text.push_u64(mut out, o1)
+    out.push(".")
+    std.text.push_u64(mut out, o2)
+    out.push(".")
+    std.text.push_u64(mut out, o3)
+    out.push("/sample.png")
+    out
+}
+
+test "skin name validation enforces strict identifier bounds" {
+    assert is_valid_skin_name("Alice_01")
+    assert is_valid_skin_name("a")
+    assert is_valid_skin_name("ABCDEFGHIJKLMNOP")
+    assert !is_valid_skin_name("")
+    assert !is_valid_skin_name("ABCDEFGHIJKLMNOPQ")
+    assert !is_valid_skin_name("../Alice")
+    assert !is_valid_skin_name("Alice?x=1")
+    assert !is_valid_skin_name("Alice#frag")
+    assert !is_valid_skin_name("Alice Bob")
+}
+
+test "skin url validation rejects private, mapped, credentialed, and non-http URLs" {
+    assert is_public_skin_url("https://textures.example.com/skins/sample.png")
+    assert is_public_skin_url("http://203.0.113.10:8080/sample.png")
+    assert is_public_skin_url("https://[2001:db8::1]/sample.png")
+    assert !is_public_skin_url("")
+    assert !is_public_skin_url("file:///etc/passwd")
+    assert !is_public_skin_url("ftp://textures.example.com/sample.png")
+    assert !is_public_skin_url("https://user:pass@textures.example.com/sample.png")
+    assert !is_public_skin_url("https://textures.example.com/sample.png\n")
+    assert !is_public_skin_url("http://localhost/sample.png")
+    assert !is_public_skin_url("https://host.local/sample.png")
+    assert !is_public_skin_url("https://meta.internal/sample.png")
+    assert !is_public_skin_url("https://sub.localhost./sample.png")
+    assert !is_public_skin_url("http://127.0.0.1/sample.png")
+    assert !is_public_skin_url("http://10.0.0.5/sample.png")
+    assert !is_public_skin_url("http://172.16.4.2/sample.png")
+    assert !is_public_skin_url("http://192.168.1.9/sample.png")
+    assert !is_public_skin_url("http://169.254.169.254/latest/meta-data")
+    let rfc6598_o0: u64 = 100u64
+    let rfc6598_lo: u64 = 1u64 << 6u64
+    let rfc6598_hi: u64 = (1u64 << 7u64) - 1u64
+    let rfc6598_first = sopt_test_v4_url(rfc6598_o0, rfc6598_lo, 0u64, 0u64)
+    let rfc6598_last = sopt_test_v4_url(rfc6598_o0, rfc6598_hi, 255u64, 255u64)
+    assert validate_public_skin_url(rfc6598_first) is .Some(m0) && m0.contains("Private, local, or reserved")
+    assert validate_public_skin_url(rfc6598_last) is .Some(m1) && m1.contains("Private, local, or reserved")
+    assert is_public_skin_url(sopt_test_v4_url(rfc6598_o0, rfc6598_lo - 1u64, 255u64, 255u64))
+    assert is_public_skin_url(sopt_test_v4_url(rfc6598_o0, rfc6598_hi + 1u64, 0u64, 0u64))
+    assert !is_public_skin_url("http://0.0.0.0/sample.png")
+    assert !is_public_skin_url("http://198.18.0.1/sample.png")
+    assert !is_public_skin_url("http://240.0.0.1/sample.png")
+    assert !is_public_skin_url("http://0177.0.0.1/sample.png")
+    assert !is_public_skin_url("http://[::1]/sample.png")
+    assert !is_public_skin_url("http://[fe80::1]/sample.png")
+    assert !is_public_skin_url("http://[fc00::1]/sample.png")
+    assert !is_public_skin_url("http://[::ffff:127.0.0.1]/sample.png")
+    assert !is_public_skin_url("http://[::ffff:169.254.169.254]/sample.png")
+    assert !is_public_skin_url("http://[::ffff:10.0.0.1]/sample.png")
+    assert !is_public_skin_url("http://[::ffff:7f00:1]/sample.png")
+}
+
+test "skin url arg parsing and redaction strip secrets" {
+    let p0 = parse_skin_url_arg("https://example.com/a.png")
+    assert p0 is .Some((u0, s0)) && u0 == "https://example.com/a.png" && !s0
+    let p1 = parse_skin_url_arg("https://example.com/a.png slim")
+    assert p1 is .Some((u1, s1)) && u1 == "https://example.com/a.png" && s1
+    let p2 = parse_skin_url_arg("https://example.com/a.png CLASSIC")
+    assert p2 is .Some((u2, s2)) && u2 == "https://example.com/a.png" && !s2
+    assert parse_skin_url_arg("https://example.com/a.png extra") is .None
+    assert parse_skin_url_arg("") is .None
+
+    let redacted = redact_skin_url("https://alice:secret@example.com/s.png?token=abc123#frag")
+    assert redacted == "https://example.com/s.png?[redacted]"
+    assert !redacted.contains("secret")
+    assert !redacted.contains("abc123")
+    assert !redacted.contains("frag")
+    assert redact_skin_url("https://u@p:s@example.com/skin.png") == "https://example.com/skin.png"
+    assert redact_skin_url("bearer-raw-secret") == "[redacted-url]"
+}
+
+test "skin overrides validate signed textures and use case-insensitive keys" {
+    let svc = SkinService.new_offline(true)
+    assert svc.set_player_override("Alice", "Bob")
+    let ov1 = svc.player_override("alice")
+    assert ov1 is .Some(o) && o.kind == SkinOverrideKind.PlayerName && o.name == "bob"
+
+    assert !svc.set_player_override("Alice", "../bad")
+    assert !svc.set_player_texture_override("Alice", sopt_test_signed_tex("val", ""))
+    assert !svc.set_player_texture_override("Alice", sopt_test_signed_tex("", "sig"))
+    assert svc.set_player_texture_override("alice", sopt_test_signed_tex("signed-val", "signed-sig"))
+    let ov2 = svc.player_override("ALICE")
+    assert ov2 is .Some(o) && o.kind == SkinOverrideKind.SignedTexture && o.texture.value == "signed-val" && o.texture.signature == "signed-sig"
+
+    assert svc.clear_player_override("AlIcE")
+    assert !svc.clear_player_override("alice")
+    assert svc.player_override("alice") is .None
+}
+
+test "skin cooldown tracks expiry and honors bypass" {
+    let svc = SkinService.new_offline(true)
+    svc.cooldown_secs = 30u64
+    assert svc.check_and_record_cooldown_at("Alice", false, 1_000u64) is .None
+    let rem = svc.check_cooldown_at("alice", false, 11_000u64)
+    assert rem is .Some(r) && r == 20u64
+    assert svc.check_cooldown_at("alice", true, 11_000u64) is .None
+    assert svc.check_cooldown_at("alice", false, 31_000u64) is .None
+}
+
+test "skin url provider gating rejects unconfigured, insecure, and GET-only setups" {
+    let svc = SkinService.new_offline(true)
+    let r0 = svc.url_provider_reject_reason("https://example.com/s.png")
+    assert r0.contains("not configured")
+    assert svc.configure_url_provider(SkinUrlProviderConfig { enabled: true, endpoint_url: "http://example.com/api", provider_name: "demo" }) is .Some(_)
+    assert svc.configure_url_provider(SkinUrlProviderConfig { enabled: true, endpoint_url: "https://127.0.0.1/api", provider_name: "demo" }) is .Some(_)
+    assert svc.configure_url_provider(SkinUrlProviderConfig { enabled: true, endpoint_url: "https://api.example.com/generate", provider_name: "bad name!" }) is .Some(_)
+    assert svc.configure_url_provider(SkinUrlProviderConfig { enabled: true, endpoint_url: "https://api.example.com/generate", provider_name: "demo_provider" }) is .None
+    let r1 = svc.url_provider_reject_reason("https://example.com/s.png")
+    assert r1.contains("demo_provider")
+    assert r1.contains("GET-only")
+}
+
+test "skin signed cache lookup rejects unsigned entries and respects expiry" {
+    let svc = SkinService.new_offline(true)
+    svc.cache_ttl_secs = 10u64
+    svc.put_cached_at("Unsigned", sopt_test_signed_tex("val-only", ""), 1_000u64)
+    assert svc.resolve_signed_cached_at("unsigned", 2_000u64) is .None
+
+    svc.put_cached_at("Signed", sopt_test_signed_tex("tex-v1", "sig-v1"), 1_000u64)
+    assert svc.resolve_signed_cached_at("SIGNED", 10_000u64) is .Some(t) && t.value == "tex-v1" && t.signature == "sig-v1"
+    assert svc.resolve_signed_cached_at("signed", 12_000u64) is .None
+    svc.put_negative_at("MissingOne", 1_000u64)
+    assert svc.is_negatively_cached_at("missingone", 2_000u64)
+    svc.invalidate("missingone")
+    assert !svc.is_negatively_cached_at("missingone", 2_000u64)
+}

@@ -1,0 +1,694 @@
+/// Live projectile parity helpers: exact ray-box entry clipping, arrow entity-leg
+/// resolution (incl. TNT minecarts and shulker bullets), arrow fire-flag syncing,
+/// shulker bullet destruction FX, and splash potion box scaling + knockback.
+namespace xb_server
+
+pub const PE_CLIP_EPS: f64 = 1.0e-7
+pub const PE_PARTICLE_CRIT: i32 = 13
+priv const PE_KB_MIN_DIST_SQ: f64 = 9.999999747378752e-6
+
+/// Entry `t` in `(0, 1)` of segment `o + t*d` into `b`, matching Rust `Aabb::clip`.
+/// Returns `.None` when the segment starts strictly inside `b` or misses.
+pub fn pe_segment_box_entry_t(
+    ox: f64, oy: f64, oz: f64,
+    dx: f64, dy: f64, dz: f64,
+    b: xb_math.Aabb,
+) -> Option<f64> {
+    let best_s: f64 = 1.0
+    let hit = false
+    if dx > PE_CLIP_EPS {
+        let s = (b.min_x - ox) / dx
+        let py = oy + s * dy
+        let pz = oz + s * dz
+        if s > 0.0 && s < best_s
+            && py > b.min_y - PE_CLIP_EPS && py < b.max_y + PE_CLIP_EPS
+            && pz > b.min_z - PE_CLIP_EPS && pz < b.max_z + PE_CLIP_EPS
+        {
+            best_s = s
+            hit = true
+        }
+    } else if dx < -PE_CLIP_EPS {
+        let s = (b.max_x - ox) / dx
+        let py = oy + s * dy
+        let pz = oz + s * dz
+        if s > 0.0 && s < best_s
+            && py > b.min_y - PE_CLIP_EPS && py < b.max_y + PE_CLIP_EPS
+            && pz > b.min_z - PE_CLIP_EPS && pz < b.max_z + PE_CLIP_EPS
+        {
+            best_s = s
+            hit = true
+        }
+    }
+    if dy > PE_CLIP_EPS {
+        let s = (b.min_y - oy) / dy
+        let px = ox + s * dx
+        let pz = oz + s * dz
+        if s > 0.0 && s < best_s
+            && px > b.min_x - PE_CLIP_EPS && px < b.max_x + PE_CLIP_EPS
+            && pz > b.min_z - PE_CLIP_EPS && pz < b.max_z + PE_CLIP_EPS
+        {
+            best_s = s
+            hit = true
+        }
+    } else if dy < -PE_CLIP_EPS {
+        let s = (b.max_y - oy) / dy
+        let px = ox + s * dx
+        let pz = oz + s * dz
+        if s > 0.0 && s < best_s
+            && px > b.min_x - PE_CLIP_EPS && px < b.max_x + PE_CLIP_EPS
+            && pz > b.min_z - PE_CLIP_EPS && pz < b.max_z + PE_CLIP_EPS
+        {
+            best_s = s
+            hit = true
+        }
+    }
+    if dz > PE_CLIP_EPS {
+        let s = (b.min_z - oz) / dz
+        let px = ox + s * dx
+        let py = oy + s * dy
+        if s > 0.0 && s < best_s
+            && px > b.min_x - PE_CLIP_EPS && px < b.max_x + PE_CLIP_EPS
+            && py > b.min_y - PE_CLIP_EPS && py < b.max_y + PE_CLIP_EPS
+        {
+            best_s = s
+            hit = true
+        }
+    } else if dz < -PE_CLIP_EPS {
+        let s = (b.max_z - oz) / dz
+        let px = ox + s * dx
+        let py = oy + s * dy
+        if s > 0.0 && s < best_s
+            && px > b.min_x - PE_CLIP_EPS && px < b.max_x + PE_CLIP_EPS
+            && py > b.min_y - PE_CLIP_EPS && py < b.max_y + PE_CLIP_EPS
+        {
+            best_s = s
+            hit = true
+        }
+    }
+    if hit { .Some(best_s) } else { .None }
+}
+
+/// Strict AABB overlap matching Vanilla/Rust `Aabb::intersects`.
+pub fn pe_aabb_intersects(a: xb_math.Aabb, b: xb_math.Aabb) -> bool {
+    a.min_x < b.max_x && a.max_x > b.min_x
+        && a.min_y < b.max_y && a.max_y > b.min_y
+        && a.min_z < b.max_z && a.max_z > b.min_z
+}
+
+/// Squared gap distance between two boxes (`AABB.distanceToSqr`).
+pub fn pe_aabb_dist_sq(a: xb_math.Aabb, b: xb_math.Aabb) -> f64 {
+    let dx = std.f64.max(a.min_x - b.max_x, 0.0) + std.f64.max(b.min_x - a.max_x, 0.0)
+    let dy = std.f64.max(a.min_y - b.max_y, 0.0) + std.f64.max(b.min_y - a.max_y, 0.0)
+    let dz = std.f64.max(a.min_z - b.max_z, 0.0) + std.f64.max(b.min_z - a.max_z, 0.0)
+    dx * dx + dy * dy + dz * dz
+}
+
+/// Splash potion impact box rising from `(x, y, z)`, matching `splash_impact_box`.
+pub fn pe_splash_impact_box(x: f64, y: f64, z: f64) -> xb_math.Aabb {
+    xb_math.Aabb.new(x - 0.125, y, z - 0.125, x + 0.125, y + 0.25, z + 0.125)
+}
+
+/// Instant healing/harming amount matching `apply_instantenous_effect`.
+pub fn pe_instant_potion_amount(scale: f64, amp: i32, healing: bool) -> f32 {
+    let n = if amp < 0 { 0 } else if amp > 30 { 30 } else { amp }
+    let base: f64 = if healing { 4.0 } else { 6.0 }
+    let i = 0
+    while i < n {
+        base = base * 2.0
+        i += 1
+    }
+    (scale * base + 0.5).to_i32().to_f32()
+}
+
+/// Broadcasts `SetEntityData` index `0` byte on-fire bit (`0x01` or `0x00`) to trackers.
+pub fn pe_send_on_fire_flag(mut srv: ServerState, eid: i32, on_fire: bool) needs { xb_net.NetTransport } {
+    if srv.play_conns.is_empty() {
+        return
+    }
+    let b = xb_proto.EntityDataBuilder.new()
+    b.push_byte(xb_proto.META_ENTITY_FLAGS, if on_fire { xb_proto.ENTITY_FLAG_ON_FIRE } else { 0u8 })
+    srv.writer.clear()
+    b.finish(eid).encode(mut srv.writer)
+    tr_broadcast_to_trackers(mut srv, eid, xb_proto.PLAY_CB_SET_ENTITY_DATA)
+}
+
+/// Emits `minecraft:crit` particles with Rust `send_particles_at` range and wire layout.
+pub fn pe_broadcast_crit_particles(
+    mut srv: ServerState,
+    dim: u8,
+    x: f64,
+    y: f64,
+    z: f64,
+    count: i32,
+) needs { xb_net.NetTransport } {
+    if srv.play_conns.is_empty() || count <= 0 {
+        return
+    }
+    srv.writer.clear()
+    srv.writer.write_varint(PE_PARTICLE_CRIT)
+    srv.writer.write_bool(false)
+    srv.writer.write_bool(false)
+    srv.writer.write_f64_be(x)
+    srv.writer.write_f64_be(y)
+    srv.writer.write_f64_be(z)
+    srv.writer.write_f32_be(0.2f32)
+    srv.writer.write_f32_be(0.2f32)
+    srv.writer.write_f32_be(0.2f32)
+    srv.writer.write_f32_be(0.0f32)
+    srv.writer.write_f32_be(0.0f32)
+    srv.writer.write_f32_be(0.0f32)
+    srv.writer.write_varint(count)
+    srv.writer.write_varint(0)
+    let targets = snapshot_play_conns(srv)
+    let buf = std.mem.replace(mut srv.tx_buf, std.bytes.Bytes.new())
+    buf.clear()
+    xb_compat.encode_varint(PLAY_CB_LEVEL_PARTICLES.cast_unsigned(), mut buf)
+    buf.push_bytes(srv.writer.view_of())
+    let range_sq = 32.0 * 32.0
+    for i in 0..targets.len() {
+        let cid = targets[i]
+        let hears = match srv.sessions.get_view(cid) {
+            .Some(ps) => {
+                let pdim = s8_dim_to_u8(stage10_player_dim(srv.stage10, cid))
+                let dx = xb_math.floor_f64(ps.x).to_f64() + 0.5 - x
+                let dy = xb_math.floor_f64(ps.y).to_f64() + 0.5 - y
+                let dz = xb_math.floor_f64(ps.z).to_f64() + 0.5 - z
+                pdim == dim && dx * dx + dy * dy + dz * dz < range_sq
+            },
+            .None => false,
+        }
+        if hears {
+            let _ = send_raw_packet(mut srv, xb_net.ConnId { raw: cid }, buf.view_of())
+        }
+    }
+    srv.tx_buf = move buf
+}
+
+/// Removes a shulker bullet extra and emits hurt sound, 2 crit particles, and game event.
+pub fn pe_destroy_shulker_bullet(mut srv: ServerState, idx: u64) needs { xb_net.NetTransport } {
+    if idx >= srv.stage8.extras.len() {
+        return
+    }
+    let e = srv.stage8.extras[idx]
+    if !e.alive || e.kind != S8_EXTRA_SHULKER_BULLET {
+        return
+    }
+    srv.stage8.extras[idx].alive = false
+    let _ = srv.stage8.sent_extra_add.remove(e.entity_id)
+    let _ = srv.stage8.last_sent_extra_pos.remove(e.entity_id)
+    let _ = srv.stage8.extra_meta.remove(e.entity_id)
+    let _ = srv.stage7.extra_summon_nbt.remove(e.entity_id.cast_unsigned())
+    s8_broadcast_extra_remove(mut srv, e.entity_id, e.dim, e.x, e.z)
+    broadcast_sound(mut srv, "minecraft:entity.shulker_bullet.hurt", xb_proto.SOUND_SRC_HOSTILE, e.x, e.y, e.z, 1.0f32, 1.0f32, .None)
+    pe_broadcast_crit_particles(mut srv, e.dim, e.x, e.y, e.z, 2)
+    game_event_dispatch(mut srv, e.dim, GE_ENTITY_DAMAGE, e.x, e.y, e.z, e.entity_id)
+}
+
+/// Returns true when `ueid` is a TNT minecart vehicle stored in Stage 8.
+pub fn pe_is_tnt_minecart(srv: ServerState, ueid: u32) -> bool {
+    (srv.stage8.vehicle_kinds.lookup(ueid) ?? "") == "minecraft:tnt_minecart"
+}
+
+/// Detonates a TNT minecart immediately, matching Rust `explode_minecart_tnt_owned`.
+pub fn pe_explode_tnt_minecart(
+    mut srv: ServerState,
+    meid: u32,
+    dim: u8,
+    mx: f64,
+    my: f64,
+    mz: f64,
+    speed_sqr: f64,
+    owner_eid: i32,
+) needs { xb_net.NetTransport, xb_plugins.HotLoader } {
+    let (swapped, prev, phys) = s8_veh_dim_enter(mut srv, dim)
+    defer { s8_veh_dim_leave(mut srv, swapped, prev, phys) }
+    let eid_signed = meid.cast_signed()
+    s8_broadcast_mob_remove_at(mut srv, meid, mx, mz)
+    let _ = srv.stage8.last_sent_pos.remove(meid)
+    let _ = srv.stage8.last_sent_on_fire.remove(meid)
+    s8_cleanup_entity_state(mut srv, eid_signed)
+    let _ = srv.stage8.mobs.despawn_mob(meid)
+    if !effective_world_tnt_explodes(srv) {
+        return
+    }
+    let rnd = srv.stage8.rng.next_double()
+    let speed = std.f64.min(speed_sqr.sqrt(), 5.0)
+    let power = 4.0f32 + (rnd * 1.5 * speed).to_f32()
+    let cart_tnt_drop_all = !srv.stage7.gamerules.tnt_explosion_drop_decay
+    let blast = Blast.normal(dim, mx, my, mz, power)
+    blast.source = eid_signed
+    blast.attacker = if owner_eid > 0i32 { owner_eid } else { -1i32 }
+    blast.drop_all = cart_tnt_drop_all
+    blast.direct_kind = "tnt_minecart"
+    let _ = explode(mut srv, blast)
+}
+
+/// Resolves the arrow/trident entity hit leg over `[ox, ox+seg_dx]` (clipped to any block hit).
+/// Returns `(hit_entity, consumed, next_pierce)`.
+pub fn pe_arrow_entity_leg(
+    mut srv: ServerState,
+    arrow_eid: i32,
+    arrow_kind: u8,
+    dim: u8,
+    ox: f64, oy: f64, oz: f64,
+    seg_dx: f64, seg_dy: f64, seg_dz: f64,
+    vel_dx: f64, vel_dy: f64, vel_dz: f64,
+    arrow_dmg: f32,
+    owner_eid: i32,
+    on_fire: bool,
+    impaling: u8,
+    pierce: u8,
+) -> (bool, bool, u8) needs { xb_net.NetTransport, xb_plugins.HotLoader } {
+    let age = match ir_find_extra_index(srv, arrow_eid) {
+        .Some(i) => srv.stage8.extras[i].age,
+        .None => 0u32,
+    }
+    pe_arrow_segment(mut srv, arrow_eid, arrow_kind, dim, age, ox, oy, oz,
+        seg_dx, seg_dy, seg_dz, vel_dx, vel_dy, vel_dz, arrow_dmg, owner_eid, on_fire, impaling, pierce)
+}
+
+/// Clip once, before applying any effects, so a farther player cannot mask
+/// a closer mob or virtual player. The caller clips the segment to blocks.
+priv fn pe_nearest_target(
+    mut srv: ServerState, arrow_eid: i32, dim: u8, age: u32, owner_eid: i32,
+    ox: f64, oy: f64, oz: f64, seg_dx: f64, seg_dy: f64, seg_dz: f64,
+    hit_bullets: bool,
+) -> (u8, f64, i32, u64, u64, f64, f64, f64, xb_mobs.MobKind) {
+    let margin = xb_combat.projectile_margin(age)
+    // 0 none, 1 player, 2 mob/vehicle, 3 slime/magma, 4 shulker bullet, 5 virtual player.
+    let best_kind: u8 = 0u8
+    let best_t: f64 = 2.0
+    let best_eid: i32 = -1i32
+    let best_cid: u64 = 0u64
+    let best_idx: u64 = 0u64
+    let best_x: f64 = 0.0
+    let best_y: f64 = 0.0
+    let best_z: f64 = 0.0
+    let best_mk: xb_mobs.MobKind = .Cow
+    let ids = s8_take_conn_ids(mut srv)
+    for i in 0..ids.len() {
+        let cid = ids[i]
+        if s8_dim_to_u8(stage10_player_dim(srv.stage10, cid)) != dim {
+            continue
+        }
+        if srv.sessions.get_view(cid) is .Some(p) {
+            if !p.vitals.dead && p.vitals.gamemode != .Spectator && p.entity_id != owner_eid {
+                let pbox = ir_player_box(srv, p).inflate(margin, margin, margin)
+                if pe_segment_box_entry_t(ox, oy, oz, seg_dx, seg_dy, seg_dz, pbox) is .Some(t) {
+                    if t < best_t {
+                        best_t = t
+                        best_kind = 1u8
+                        best_eid = p.entity_id
+                        best_cid = cid
+                    }
+                }
+            }
+        }
+    }
+    srv.stage8.conn_ids_buf = move ids
+    let keys = srv.virtual_players.entries.keys_view()
+    for i in 0..keys.len() {
+        let .Some(vp) = srv.virtual_players.entries.get_view(keys[i]) else { continue }
+        if vp.dead || vp.health <= 0.0f32 || vp.dim != dim || vp.entity_id == owner_eid {
+            continue
+        }
+        let box = vp_bounding_box(vp).inflate(margin, margin, margin)
+        if pe_segment_box_entry_t(ox, oy, oz, seg_dx, seg_dy, seg_dz, box) is .Some(t) {
+            if t < best_t {
+                best_t = t
+                best_kind = 5u8
+                best_eid = vp.entity_id
+                best_cid = 0u64
+            }
+        }
+    }
+    let mob_n = srv.stage8.mobs.hot.len()
+    {
+        let v = srv.stage8.mobs.hot.view_of()
+        for i in 0..mob_n {
+            if !v.alive[i] {
+                continue
+            }
+            let meid = v.entity_id[i]
+            if (srv.stage8.entity_dims.lookup(meid.cast_signed()) ?? 0u8) != dim {
+                continue
+            }
+            if owner_eid >= 0 && meid.cast_signed() == owner_eid {
+                continue
+            }
+            let .Some(mk) = xb_mobs.MobKind.from_id(v.kind_id[i]) else { continue }
+            let spec = xb_mobs.mob_spec(mk)
+            let hw = spec.width * 0.5
+            let mx = v.x[i]
+            let my = v.y[i]
+            let mz = v.z[i]
+            let box = xb_math.Aabb.new(mx - hw, my, mz - hw, mx + hw, my + spec.height, mz + hw).inflate(margin, margin, margin)
+            if pe_segment_box_entry_t(ox, oy, oz, seg_dx, seg_dy, seg_dz, box) is .Some(t) {
+                if t < best_t {
+                    best_t = t
+                    best_kind = 2u8
+                    best_eid = meid.cast_signed()
+                    best_x = mx
+                    best_y = my
+                    best_z = mz
+                    best_mk = mk
+                }
+            }
+        }
+    }
+    for i in 0..srv.stage8.extras.len() {
+        let ex = srv.stage8.extras[i]
+        if !ex.alive || ex.dim != dim || ex.entity_id == arrow_eid {
+            continue
+        }
+        if owner_eid >= 0 && ex.entity_id == owner_eid {
+            continue
+        }
+        let is_slime = ex.kind == S8_EXTRA_SLIME || ex.kind == S8_EXTRA_MAGMA_CUBE
+        let is_bullet = hit_bullets && ex.kind == S8_EXTRA_SHULKER_BULLET
+        if !is_slime && !is_bullet {
+            continue
+        }
+        let box = s8_extra_aabb(ex).inflate(margin, margin, margin)
+        if pe_segment_box_entry_t(ox, oy, oz, seg_dx, seg_dy, seg_dz, box) is .Some(t) {
+            if t < best_t {
+                best_t = t
+                best_kind = if is_bullet { 4u8 } else { 3u8 }
+                best_eid = ex.entity_id
+                best_idx = i
+            }
+        }
+    }
+    (best_kind, best_t, best_eid, best_cid, best_idx, best_x, best_y, best_z, best_mk)
+}
+
+priv fn pe_arrow_segment(
+    mut srv: ServerState, arrow_eid: i32, arrow_kind: u8, dim: u8, age: u32,
+    ox: f64, oy: f64, oz: f64,
+    seg_dx: f64, seg_dy: f64, seg_dz: f64,
+    vel_dx: f64, vel_dy: f64, vel_dz: f64,
+    arrow_dmg: f32, owner_eid: i32, on_fire: bool, impaling: u8, pierce: u8,
+) -> (bool, bool, u8) needs { xb_net.NetTransport, xb_plugins.HotLoader } {
+    let (best_kind, best_t, best_eid, best_cid, best_idx, best_x, best_y, best_z, best_mk) =
+        pe_nearest_target(mut srv, arrow_eid, dim, age, owner_eid, ox, oy, oz, seg_dx, seg_dy, seg_dz, true)
+    if best_kind == 0u8 {
+        return (false, false, pierce)
+    }
+    let dmg_kind = if arrow_kind == S8_EXTRA_TRIDENT { xb_combat.DamageKind.Trident } else { xb_combat.DamageKind.Arrow }
+    let cause_eid = if owner_eid > 0i32 { owner_eid } else { -1i32 }
+    let proj_direct_kind: str = if arrow_kind == S8_EXTRA_TRIDENT {
+        "trident"
+    } else {
+        "arrow"
+    }
+    let shooter_conn: u64 = if owner_eid > 0i32 { find_conn_by_entity_id(srv, owner_eid) ?? 0u64 } else { 0u64 }
+    let impact_x = ox + seg_dx * best_t
+    let impact_y = oy + seg_dy * best_t
+    let impact_z = oz + seg_dz * best_t
+    if best_kind == 5u8 {
+        let applied = pe_hit_virtual(mut srv, best_eid, owner_eid, arrow_eid, proj_direct_kind, dmg_kind,
+            arrow_dmg, on_fire, impact_x, impact_y, impact_z, vel_dx, vel_dz)
+        return (applied, true, pierce)
+    }
+    if best_kind == 1u8 {
+        let hit_pname = match srv.sessions.get_view(best_cid) {
+            .Some(vp) => vp.name.clone(),
+            .None => "",
+        }
+        queue_plugin_projectile_hit(
+            mut srv, shooter_conn, dim, arrow_eid, proj_direct_kind,
+            best_cid, hit_pname, best_eid, "player", impact_x, impact_y, impact_z,
+        )
+        let hit_ok = true
+        if arrow_dmg > 0.0f32 {
+            let dir_src: xb_proto.WireVec3 = if vel_dx * vel_dx + vel_dz * vel_dz > 1.0e-8 {
+                match srv.sessions.get_view(best_cid) {
+                    .Some(vp) => xb_proto.WireVec3 { x: vp.x - vel_dx, y: oy, z: vp.z - vel_dz },
+                    .None => xb_proto.WireVec3 { x: ox, y: oy, z: oz },
+                }
+            } else {
+                xb_proto.WireVec3 { x: ox, y: oy, z: oz }
+            }
+            let (applied, was_vetoed) = s8_apply_mob_damage_to_player_direct_kind_checked(
+                mut srv,
+                best_eid,
+                arrow_dmg,
+                dmg_kind,
+                cause_eid,
+                arrow_eid,
+                .Some(dir_src),
+                false,
+                false,
+                "was shot",
+                proj_direct_kind,
+            )
+            if was_vetoed {
+                return (false, true, pierce)
+            }
+            hit_ok = applied
+            if applied && on_fire {
+                s8_ignite_entity(mut srv, best_eid, 100)
+            }
+        }
+        return (hit_ok, true, pierce)
+    }
+    if best_kind == 2u8 {
+        queue_plugin_projectile_hit(
+            mut srv, shooter_conn, dim, arrow_eid, proj_direct_kind,
+            0u64, "", best_eid, xb_mobs.mob_spec(best_mk).registry_name, impact_x, impact_y, impact_z,
+        )
+        let ueid = best_eid.cast_unsigned()
+        if pe_is_tnt_minecart(srv, ueid) && on_fire {
+            let speed_sqr = vel_dx * vel_dx + vel_dy * vel_dy + vel_dz * vel_dz
+            pe_explode_tnt_minecart(mut srv, ueid, dim, best_x, best_y, best_z, speed_sqr, owner_eid)
+            return (true, true, pierce)
+        }
+        if arrow_dmg > 0.0f32 {
+            let amt = arrow_dmg
+            if impaling > 0u8 && is_aquatic_mob(best_mk) {
+                amt = amt + 2.5f32 * impaling.to_f32()
+            }
+            let outcome = hurt_mob(mut srv, ueid, MobHit {
+                amount: amt,
+                kind: dmg_kind,
+                attacker: cause_eid,
+                direct: arrow_eid,
+                from_x: ox,
+                from_z: oz,
+            })
+            if outcome.applied && !outcome.died {
+                if on_fire {
+                    s8_ignite_entity(mut srv, best_eid, 100)
+                }
+                s8_broadcast_mob_hurt(mut srv, ueid, best_mk, best_x, best_y, best_z, outcome.remaining_hp, false)
+            }
+        }
+        if pierce > 0u8 {
+            return (true, false, pierce - 1u8)
+        }
+        return (true, true, pierce)
+    }
+    if best_kind == 3u8 {
+        if arrow_dmg > 0.0f32 {
+            let att_conn = if cause_eid > 0i32 { find_conn_by_entity_id(srv, cause_eid) ?? 0u64 } else { 0u64 }
+            let _ = s8_damage_extra_entity(mut srv, best_eid, arrow_dmg, dmg_kind, att_conn, cause_eid)
+        }
+        if pierce > 0u8 {
+            return (true, false, pierce - 1u8)
+        }
+        return (true, true, pierce)
+    }
+    pe_destroy_shulker_bullet(mut srv, best_idx)
+    if pierce > 0u8 {
+        return (true, false, pierce - 1u8)
+    }
+    (true, true, pierce)
+}
+
+/// Both player-launched carriers and mob projectiles can strike a virtual player.
+priv fn pe_hit_virtual(
+    mut srv: ServerState, eid: i32, owner: i32, direct: i32, projectile: str,
+    kind: xb_combat.DamageKind, damage: f32, burning: bool,
+    x: f64, y: f64, z: f64, dx: f64, dz: f64,
+) -> bool needs { xb_net.NetTransport } {
+    let .Some(vp) = srv.virtual_players.entries.remove(eid) else { return false }
+    let conn = find_conn_by_entity_id(srv, owner)
+    let allowed = if conn is .Some(cid) {
+        match srv.sessions.get_view(cid) {
+            .Some(p) => vp_pvp_and_team_allow_dim(srv, conn, p.name, .None, vp.profile_name, vp.dim),
+            .None => false,
+        }
+    } else if srv.virtual_players.entries.get_view(owner) is .Some(att) {
+        att.owner == vp.owner && vp_pvp_and_team_allow_dim(srv, .None, att.profile_name, .None, vp.profile_name, vp.dim)
+    } else { true }
+    if !allowed {
+        srv.virtual_players.entries.insert(eid, move vp)
+        return false
+    }
+    queue_plugin_projectile_hit(mut srv, conn ?? 0u64, vp.dim, direct, projectile,
+        0u64, vp.profile_name, eid, "player", x, y, z)
+    let scaled = s8_source_player_damage(srv, damage, kind, owner, projectile)
+    if scaled <= 0.0f32 {
+        srv.virtual_players.entries.insert(eid, move vp)
+        return false
+    }
+    let hurt = vp_hurt_state(srv, vp)
+    let blocks = vp_blocks_attacks(srv, vp, kind)
+    let blocking = xb_combat.is_shield_blocking_with(blocks, hurt.shield_blocking, hurt.shield_cooldown_ticks,
+        kind, vp.yaw, vp.x, vp.z, vp.x - dx, vp.z - dz)
+    let armor = vp_armor_profile(srv, vp, kind, 0.0f32)
+    let res = xb_combat.apply_hurt_with_iframes_blocks(hurt, scaled, kind, armor, blocks,
+        if blocking { .FrontalBlock } else { .None })
+    if res.blocked_by_shield {
+        vp_broadcast_shield_feedback(mut srv, eid, conn, vp.x, vp.y, vp.z, false)
+    } else if res.applied {
+        vp.hurt_invuln_ticks = res.new_invuln_ticks
+        vp.last_hurt_raw = res.new_last_hurt_raw
+        vp.health = res.new_health
+        vp.absorption = res.new_absorption
+        vp.dead = res.died
+        if res.totem_triggered {
+            let _ = vp_apply_totem_save(mut srv, mut vp, conn)
+        } else {
+            if vp.dead {
+                vp.absorption = 0.0f32
+                vp.sprinting = false
+                vp.using_item = false
+                vp.fire_ticks = 0i32
+            } else if burning && vp.fire_ticks < 100i32 {
+                vp.fire_ticks = 100i32
+            }
+            vp_sync_hp_kv(mut srv, mut vp)
+        }
+        let dtype = damage_type_wire_id(srv, kind)
+        srv.writer.clear()
+        xb_proto.DamageEvent {
+            entity_id: eid, source_type: dtype, source_cause_id: owner,
+            source_direct_id: direct, source_position: .None,
+        }.encode(mut srv.writer)
+        vp_broadcast_to_watchers_and_conn(mut srv, eid, conn, xb_proto.PLAY_CB_DAMAGE_EVENT)
+        if vp.dead {
+            vp_broadcast_death_feedback(mut srv, eid, vp.x, vp.y, vp.z)
+        } else {
+            vp_broadcast_sound(mut srv, eid, conn, "minecraft:entity.player.hurt", vp.x, vp.y, vp.z, 1.0f32, 1.0f32)
+        }
+        vp_broadcast_metadata_diff(mut srv, mut vp)
+    }
+    srv.virtual_players.entries.insert(eid, move vp)
+    res.applied
+}
+
+/// Applies splash potion effects to one player using exact box falloff, rounded instant
+/// damage/healing, and knockback velocity away from the impact centre.
+pub fn pe_apply_splash_to_player(
+    mut srv: ServerState,
+    cid: u64,
+    x: f64,
+    y: f64,
+    z: f64,
+    potion_id: u8,
+    raw_name: str,
+    potion_box: xb_math.Aabb,
+    effect_box: xb_math.Aabb,
+) needs { xb_net.NetTransport, xb_plugins.HotLoader } {
+    let in_range = false
+    let scale: f64 = 0.0
+    if srv.sessions.get_view(cid) is .Some(p) {
+        if !p.vitals.dead && p.vitals.gamemode != .Spectator {
+            let pbox = xb_math.Aabb.new(
+                p.x - xb_player.PLAYER_HALF_WIDTH,
+                p.y,
+                p.z - xb_player.PLAYER_HALF_WIDTH,
+                p.x + xb_player.PLAYER_HALF_WIDTH,
+                p.y + xb_player.PLAYER_HEIGHT,
+                p.z + xb_player.PLAYER_HALF_WIDTH,
+            )
+            if pe_aabb_intersects(effect_box, pbox) {
+                let dist_sq = pe_aabb_dist_sq(potion_box, pbox)
+                if dist_sq < 16.0 {
+                    scale = 1.0 - dist_sq.sqrt() / 4.0
+                    in_range = true
+                }
+            }
+        }
+    }
+    if !in_range || scale <= 0.0 {
+        return
+    }
+    let .Some(ps) = srv.sessions.remove(cid) else { return }
+    let is_strong = raw_name.starts_with("strong_")
+    let base = if raw_name.starts_with("long_") {
+        raw_name[5..raw_name.len()].clone()
+    } else if is_strong {
+        raw_name[7..raw_name.len()].clone()
+    } else {
+        raw_name.clone()
+    }
+    let amp: i32 = if is_strong { 1 } else { 0 }
+    if base == "harming" {
+        if !ps.vitals.dead && (ps.vitals.gamemode == .Survival || ps.vitals.gamemode == .Adventure) {
+            let raw_dmg = pe_instant_potion_amount(scale, amp, false)
+            if raw_dmg > 0.0f32 && player_effect_allowed(mut srv, mut ps, .InstantDamage, amp.to_u8()) {
+                let hurt = session_hurt_state(srv, ps)
+                let armor = armor_profile_for_damage(srv, ps, .Magic)
+                let res = xb_combat.apply_hurt_with_iframes(hurt, raw_dmg, .Magic, armor, .None)
+                if res.applied && res.knockback_allowed && !res.died {
+                    let power = 0.4 * (1.0 - armor.knockback_resistance.to_f64())
+                    if power > 0.0 {
+                        let xd = x - ps.x
+                        let zd = z - ps.z
+                        let tries = 0u8
+                        while xd * xd + zd * zd < PE_KB_MIN_DIST_SQ && tries < 8u8 {
+                            xd = (srv.stage8.rng.next_float().to_f64() - srv.stage8.rng.next_float().to_f64()) * 0.01
+                            zd = (srv.stage8.rng.next_float().to_f64() - srv.stage8.rng.next_float().to_f64()) * 0.01
+                            tries += 1u8
+                        }
+                        if xd * xd + zd * zd < PE_KB_MIN_DIST_SQ {
+                            xd = 0.01
+                            zd = 0.0
+                        }
+                        let len = (xd * xd + zd * zd).sqrt()
+                        let kb_vx = -(xd / len) * power
+                        let kb_vz = -(zd / len) * power
+                        let kb_vy = if ps.on_ground { std.f64.min(0.4, power) } else { 0.0 }
+                        srv.writer.clear()
+                        xb_proto.SetEntityMotion {
+                            id: ps.entity_id,
+                            vx: kb_vx,
+                            vy: kb_vy,
+                            vz: kb_vz,
+                        }.encode(mut srv.writer)
+                        let _ = send_packet_from_writer(mut srv, ps.conn_id, xb_proto.PLAY_CB_SET_ENTITY_MOTION)
+                        tr_broadcast_to_trackers(mut srv, ps.entity_id, xb_proto.PLAY_CB_SET_ENTITY_MOTION)
+                    }
+                }
+                let pname = ps.name.clone()
+                apply_hurt_resolution_to_session(
+                    mut srv,
+                    mut ps,
+                    res,
+                    .Magic,
+                    -1,
+                    -1,
+                    .None,
+                    0.0f32,
+                    "$pname was killed by magic",
+                )
+            }
+        }
+    } else if base == "healing" {
+        if !ps.vitals.dead {
+            let heal = pe_instant_potion_amount(scale, amp, true)
+            if heal > 0.0f32 && player_effect_allowed(mut srv, mut ps, .InstantHealth, amp.to_u8()) {
+                ps.vitals.health = xb_math.clamp_finite_f32(ps.vitals.health + heal, 0.0f32, ps.vitals.max_health)
+                sync_session_to_entity_table(mut srv, ps)
+                let _ = send_set_health(mut srv, ps.conn_id, ps.vitals)
+            }
+        }
+    } else if !ps.vitals.dead {
+        let st = potion_stack_for_id(srv, potion_id)
+        apply_potion_contents_to_session(mut srv, mut ps, st, scale.to_f32(), true)
+    }
+    let _ = y
+    srv.sessions.insert(cid, move ps)
+}

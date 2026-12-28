@@ -1,0 +1,72 @@
+namespace xb_server
+
+test "clone snapshots overlapping moves and only clears predicate matches" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        let _ = handle_rcon_command(mut srv, "setblock 0 180 0 obsidian")
+        let _ = handle_rcon_command(mut srv, "setblock 1 180 0 stone")
+        let p = xb_math.BlockPos.new(0, 180, 0)
+        let q = p.offset(1, 0, 0)
+        let r = p.offset(2, 0, 0)
+        let a = srv.world.get_block(p)
+        let b = srv.world.get_block(q)
+        assert a != 0u32 && b != 0u32 && a != b
+        let (normal, _) = handle_rcon_command(mut srv, "clone 0 180 0 1 180 0 1 180 0")
+        assert normal.contains("cannot overlap")
+        let (forced, _) = handle_rcon_command(mut srv, "clone 0 180 0 1 180 0 1 180 0 replace force")
+        assert forced.contains("Successfully cloned 2 block(s)")
+        assert srv.world.get_block(p) == a && srv.world.get_block(q) == a && srv.world.get_block(r) == b
+        let (moved, _) = handle_rcon_command(mut srv, "clone 2 180 0 0 180 0 4 180 0 filtered obsidian move")
+        assert moved.contains("Successfully cloned 2 block(s)")
+        assert srv.world.get_block(p) == 0u32 && srv.world.get_block(q) == 0u32
+        assert srv.world.get_block(r) == b
+        let (overlap, _) = handle_rcon_command(mut srv, "clone 4 180 0 5 180 0 5 180 0 strict masked move")
+        assert overlap.contains("Successfully cloned 2 block(s)")
+        assert srv.world.get_block(p.offset(4, 0, 0)) == 0u32
+        assert srv.world.get_block(p.offset(5, 0, 0)) == a && srv.world.get_block(p.offset(6, 0, 0)) == a
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "clone defaults destination to source and never clears on invalid target" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        assert managed_create(mut srv, "copy_world", "normal", "void", 7i64)
+        let .Some(dim) = managed_resolve(srv, "copy_world") else {
+            assert false
+            return
+        }
+        let p = xb_math.BlockPos.new(1, 180, 1)
+        let q = p.offset(1, 0, 0)
+        let _ = handle_rcon_command(mut srv, "setblock 1 180 1 obsidian")
+        let state = srv.world.get_block(p)
+        assert state != 0u32
+        let (copied, _) = handle_rcon_command(mut srv, "clone 1 180 1 1 180 1 to copy_world 1 180 1 strict")
+        assert copied.contains("Successfully cloned 1 block(s)")
+        assert cmd_world_get_block(srv, dim, p) == state
+        let (local, _) = handle_rcon_command(mut srv, "clone from copy_world 1 180 1 1 180 1 2 180 1 replace move")
+        assert local.contains("Successfully cloned 1 block(s)")
+        assert cmd_world_get_block(srv, dim, p) == 0u32 && cmd_world_get_block(srv, dim, q) == state
+        let (bad, _) = handle_rcon_command(mut srv, "clone from copy_world 2 180 1 2 180 1 to unknown_world 2 180 1 replace move")
+        assert bad.contains("Unknown dimension")
+        assert cmd_world_get_block(srv, dim, q) == state
+        let (back, _) = handle_rcon_command(mut srv, "clone from copy_world 2 180 1 2 180 1 to overworld 2 180 1 strict replace move")
+        assert back.contains("Successfully cloned 1 block(s)")
+        assert cmd_world_get_block(srv, dim, q) == 0u32
+        assert srv.world.get_block(p) == state && srv.world.get_block(q) == state
+
+        // Unsupported gravity blocks must stay placed under strict, even on a move.
+        let sand = srv.stage6.blocks.ids.sand
+        let _ = srv.world.set_block_checked(p, sand)
+        let (strict_move, _) = handle_rcon_command(mut srv, "clone 1 180 1 1 180 1 1 190 1 strict replace move")
+        assert strict_move.contains("Successfully cloned 1 block(s)")
+        assert srv.world.get_block(p) == 0u32 && srv.world.get_block(p.offset(0, 10, 0)) == sand
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}

@@ -1,0 +1,353 @@
+/// Focused unit tests for authoritative per-dimension time, weather, and gamerule sync.
+namespace xb_server
+
+priv fn wc_test_drain_raw(
+    hub: std.sync.Shared<std.sync.Mutex<xb_net.LoopbackHub>>,
+    id: xb_net.ConnId,
+) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    loop {
+        let .Some(frame) = xb_net.client_recv_frame(hub, id) else { break }
+        out.push(clone_byte_vec(frame.view_of()))
+    }
+    out
+}
+
+priv fn wc_test_pkt_id(frame: [u8]) -> i32 {
+    let r = xb_proto.PacketReader.new(frame)
+    (try r.read_varint()).ok() ?? -1i32
+}
+
+priv fn wc_test_bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn wc_test_encode_set_time(game_time: i64, day_time: i64, tick_day: bool) -> Vec<u8> {
+    let w = xb_proto.PacketWriter.new()
+    w.write_varint(xb_proto.PLAY_CB_SET_TIME)
+    let clocks: Vec<xb_proto.ClockUpdate> = []
+    clocks.push(xb_proto.ClockUpdate {
+        clock: 0,
+        total_ticks: day_time,
+        partial_tick: 0.0f32,
+        rate: if tick_day { 1.0f32 } else { 0.0f32 },
+    })
+    xb_proto.SetTime {
+        game_time,
+        clocks: move clocks,
+    }.encode(mut w)
+    clone_byte_vec(w.view_of())
+}
+
+priv fn wc_test_encode_game_event(event: u8, param: f32) -> Vec<u8> {
+    let w = xb_proto.PacketWriter.new()
+    w.write_varint(xb_proto.PLAY_CB_GAME_EVENT)
+    xb_proto.GameEvent { event, param }.encode(mut w)
+    clone_byte_vec(w.view_of())
+}
+
+priv fn wc_test_count_pid(frames: [Vec<u8>], want: i32) -> u64 {
+    let n = 0u64
+    for i in 0..frames.len() {
+        if wc_test_pkt_id(frames[i].view_of()) == want {
+            n += 1u64
+        }
+    }
+    n
+}
+
+priv fn wc_test_last_pid_frame(frames: [Vec<u8>], want: i32) -> Option<Vec<u8>> {
+    let found: Option<Vec<u8>> = .None
+    for i in 0..frames.len() {
+        if wc_test_pkt_id(frames[i].view_of()) == want {
+            found = .Some(clone_byte_vec(frames[i].view_of()))
+        }
+    }
+    found
+}
+
+priv fn wc_test_insert_world_meta(
+    mut srv: ServerState,
+    name: str,
+    env: str,
+    day_time: i64,
+    weather: str,
+    duration_ticks: i32,
+    move gamerules: Map<str, str>,
+) -> xb_survival.SurvivalDim {
+    let created = managed_create(mut srv, name, env, "flat", 42i64)
+    assert created
+    let .Some(dim) = managed_resolve(srv, name) else {
+        assert false
+        return .Overworld
+    }
+    srv.hot_plugins.managed_worlds.insert(
+        xb_api.own_str(name),
+        xb_plugins.HostWorldMeta {
+            name: xb_api.own_str(name),
+            env: xb_api.own_str(env),
+            generator: xb_api.own_str("flat"),
+            seed: 42i64,
+            gamerules: move gamerules,
+            day_time,
+            weather: xb_api.own_str(weather),
+            duration_ticks,
+        },
+    )
+    dim
+}
+
+test "world climate time sync isolates held worlds and aliases per dimension" {
+    let cfg = ServerConfig.default()
+    cfg.compression_threshold = -1
+    cfg.view_distance = 1u8
+    let srv = ServerState.minimal(move cfg)
+    let arena_rules: Map<str, str> = Map.new()
+    arena_rules.insert(xb_api.own_str("advance_time"), xb_api.own_str("false"))
+    let arena_dim = wc_test_insert_world_meta(mut srv, "arena", "normal", 18000i64, "clear", 6000, move arena_rules)
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let lay = hub.share()
+
+    provide { std.sys.MemFs, xb_plugins.HotLoader.Noop, xb_net.NetTransport.Loopback(lay) } {
+        let alice = chunk_pacing_join(mut srv, hub, "Alice")
+        let bob = chunk_pacing_join(mut srv, hub, "Bob")
+        let carol = chunk_pacing_join(mut srv, hub, "Carol")
+        srv.stage10.player_dims.insert(bob.raw, arena_dim)
+        // Deliberately leave Bob's cached player_worlds entry stale as "world".
+        srv.hot_plugins.player_worlds.insert(bob.raw, xb_api.own_str("world"))
+        srv.stage10.player_dims.insert(carol.raw, .Nether)
+        let _ = wc_test_drain_raw(hub, alice)
+        let _ = wc_test_drain_raw(hub, bob)
+        let _ = wc_test_drain_raw(hub, carol)
+
+        srv.stage7.world_time.world_age = 20i64
+        srv.stage7.world_time.day_time = 6020i64
+        srv.tick = 19u64
+        step_tick(mut srv, .Some(0u64))
+
+        let ow_age = srv.stage7.world_time.world_age
+        let ow_day = srv.stage7.world_time.day_time
+        let ow_tick = srv.stage7.gamerules.do_daylight_cycle
+        assert ow_day != 18000i64
+
+        let a_frames = wc_test_drain_raw(hub, alice)
+        let b_frames = wc_test_drain_raw(hub, bob)
+        let c_frames = wc_test_drain_raw(hub, carol)
+        let exp_ow = wc_test_encode_set_time(ow_age, ow_day, ow_tick)
+        let exp_arena = wc_test_encode_set_time(ow_age, 18000i64, false)
+        assert match wc_test_last_pid_frame(a_frames.view_of(), xb_proto.PLAY_CB_SET_TIME) {
+            .Some(f) => wc_test_bytes_eq(f.view_of(), exp_ow.view_of()),
+            .None => false,
+        }
+        assert match wc_test_last_pid_frame(b_frames.view_of(), xb_proto.PLAY_CB_SET_TIME) {
+            .Some(f) => wc_test_bytes_eq(f.view_of(), exp_arena.view_of()),
+            .None => false,
+        }
+        assert match wc_test_last_pid_frame(c_frames.view_of(), xb_proto.PLAY_CB_SET_TIME) {
+            .Some(f) => wc_test_bytes_eq(f.view_of(), exp_ow.view_of()),
+            .None => false,
+        }
+
+        // Caller passing Overworld defaults for Bob must still respect Bob's held world.
+        let _ = send_set_time(mut srv, bob, 40i64, ow_day, true)
+        let b_override = wc_test_drain_raw(hub, bob)
+        let exp_bob_override = wc_test_encode_set_time(40i64, 18000i64, false)
+        assert wc_test_count_pid(b_override.view_of(), xb_proto.PLAY_CB_SET_TIME) == 1u64
+        assert wc_test_bytes_eq(b_override[0].view_of(), exp_bob_override.view_of())
+
+        // Explicit non-default arguments on Overworld remain intact.
+        let _ = send_set_time(mut srv, alice, 40i64, 12345i64, false)
+        let a_explicit = wc_test_drain_raw(hub, alice)
+        let exp_a_explicit = wc_test_encode_set_time(40i64, 12345i64, false)
+        assert wc_test_count_pid(a_explicit.view_of(), xb_proto.PLAY_CB_SET_TIME) == 1u64
+        assert wc_test_bytes_eq(a_explicit[0].view_of(), exp_a_explicit.view_of())
+
+        // Default-only broadcast updates Alice and Carol, skipping Bob's held arena.
+        world_climate_broadcast_default_time(mut srv)
+        assert wc_test_count_pid(wc_test_drain_raw(hub, alice).view_of(), xb_proto.PLAY_CB_SET_TIME) == 1u64
+        assert wc_test_count_pid(wc_test_drain_raw(hub, bob).view_of(), xb_proto.PLAY_CB_SET_TIME) == 0u64
+        assert wc_test_count_pid(wc_test_drain_raw(hub, carol).view_of(), xb_proto.PLAY_CB_SET_TIME) == 1u64
+    }
+
+    std.sync.Shared.release_mutex(move lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "world climate weather blocks bleed into held clear and nether worlds" {
+    let cfg = ServerConfig.default()
+    cfg.compression_threshold = -1
+    cfg.view_distance = 1u8
+    let srv = ServerState.minimal(move cfg)
+    let dry_dim = wc_test_insert_world_meta(mut srv, "dry", "normal", 6000i64, "clear", 6000, Map.new())
+    let storm_dim = wc_test_insert_world_meta(mut srv, "storm", "normal", 6000i64, "thunder", 6000, Map.new())
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let lay = hub.share()
+
+    provide { std.sys.MemFs, xb_plugins.HotLoader.Noop, xb_net.NetTransport.Loopback(lay) } {
+        let alice = chunk_pacing_join(mut srv, hub, "Alice")
+        let bob = chunk_pacing_join(mut srv, hub, "Bob")
+        let carol = chunk_pacing_join(mut srv, hub, "Carol")
+        let dave = chunk_pacing_join(mut srv, hub, "Dave")
+        srv.stage10.player_dims.insert(bob.raw, .Nether)
+        srv.stage10.player_dims.insert(carol.raw, dry_dim)
+        srv.stage10.player_dims.insert(dave.raw, storm_dim)
+        let _ = wc_test_drain_raw(hub, alice)
+        let _ = wc_test_drain_raw(hub, bob)
+        let _ = wc_test_drain_raw(hub, carol)
+        let _ = wc_test_drain_raw(hub, dave)
+
+        srv.stage7.weather.set_rain(6000)
+        srv.stage7.weather.rain_level = 1.0f32
+        srv.stage7.weather.thunder_level = 0.0f32
+
+        let w_ow = world_climate_weather_for_dim(srv, .Overworld)
+        let w_nw = world_climate_weather_for_dim(srv, .Nether)
+        let w_dry = world_climate_weather_for_dim(srv, dry_dim)
+        let w_storm = world_climate_weather_for_dim(srv, storm_dim)
+        assert w_ow.raining && !w_ow.overridden && w_ow.rain_level == 1.0f32 && w_ow.thunder_level == 0.0f32
+        assert !w_nw.raining && !w_nw.overridden && w_nw.rain_level == 0.0f32 && w_nw.thunder_level == 0.0f32
+        assert !w_dry.raining && w_dry.overridden && w_dry.rain_level == 0.0f32 && w_dry.thunder_level == 0.0f32
+        assert w_storm.raining && w_storm.overridden && w_storm.rain_level == 1.0f32 && w_storm.thunder_level == 1.0f32
+
+        world_climate_broadcast_default_weather(mut srv)
+        let a_ev = wc_test_drain_raw(hub, alice)
+        assert wc_test_count_pid(a_ev.view_of(), xb_proto.PLAY_CB_GAME_EVENT) == 3u64
+        assert wc_test_bytes_eq(a_ev[0].view_of(), wc_test_encode_game_event(1u8, 0.0f32).view_of())
+        assert wc_test_bytes_eq(a_ev[1].view_of(), wc_test_encode_game_event(7u8, 1.0f32).view_of())
+        assert wc_test_bytes_eq(a_ev[2].view_of(), wc_test_encode_game_event(8u8, 0.0f32).view_of())
+        assert wc_test_count_pid(wc_test_drain_raw(hub, bob).view_of(), xb_proto.PLAY_CB_GAME_EVENT) == 0u64
+        assert wc_test_count_pid(wc_test_drain_raw(hub, carol).view_of(), xb_proto.PLAY_CB_GAME_EVENT) == 0u64
+        assert wc_test_count_pid(wc_test_drain_raw(hub, dave).view_of(), xb_proto.PLAY_CB_GAME_EVENT) == 0u64
+
+        // Entry weather: held storm sends thunder trio, held clear skips redundant clear unless forced.
+        let _ = world_climate_send_weather_to(mut srv, dave, storm_dim, false)
+        let d_ev = wc_test_drain_raw(hub, dave)
+        assert wc_test_count_pid(d_ev.view_of(), xb_proto.PLAY_CB_GAME_EVENT) == 3u64
+        assert wc_test_bytes_eq(d_ev[2].view_of(), wc_test_encode_game_event(8u8, 1.0f32).view_of())
+
+        let _ = world_climate_send_weather_to(mut srv, carol, dry_dim, false)
+        assert wc_test_count_pid(wc_test_drain_raw(hub, carol).view_of(), xb_proto.PLAY_CB_GAME_EVENT) == 0u64
+
+        let _ = world_climate_send_weather_to(mut srv, carol, dry_dim, true)
+        let c_ev = wc_test_drain_raw(hub, carol)
+        assert wc_test_count_pid(c_ev.view_of(), xb_proto.PLAY_CB_GAME_EVENT) == 3u64
+        assert wc_test_bytes_eq(c_ev[0].view_of(), wc_test_encode_game_event(2u8, 0.0f32).view_of())
+    }
+
+    std.sync.Shared.release_mutex(move lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "world climate skips identical time and weather repeats and honors rule aliases" {
+    let cfg = ServerConfig.default()
+    cfg.compression_threshold = -1
+    cfg.view_distance = 1u8
+    let srv = ServerState.minimal(move cfg)
+    let rules: Map<str, str> = Map.new()
+    rules.insert(xb_api.own_str("do_daylight_cycle"), xb_api.own_str("false"))
+    rules.insert(xb_api.own_str("do_weather_cycle"), xb_api.own_str("false"))
+    let held_dim = wc_test_insert_world_meta(mut srv, "held", "normal", 9000i64, "clear", 6000, move rules)
+    assert srv.stage7.gamerules.do_daylight_cycle
+    assert srv.stage7.gamerules.do_weather_cycle
+    assert !world_climate_daylight_cycle(srv, held_dim)
+    assert !world_climate_weather_cycle(srv, held_dim)
+    assert world_climate_daylight_cycle(srv, .Overworld)
+    assert world_climate_weather_cycle(srv, .Overworld)
+
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let lay = hub.share()
+    provide { std.sys.MemFs, xb_plugins.HotLoader.Noop, xb_net.NetTransport.Loopback(lay) } {
+        let alice = chunk_pacing_join(mut srv, hub, "Alice")
+        srv.stage10.player_dims.insert(alice.raw, held_dim)
+        let _ = wc_test_drain_raw(hub, alice)
+        srv.stage7.world_time.world_age = 100i64
+
+        assert !world_climate_send_time_if_changed(mut srv, alice, held_dim, 100i64, 9000i64, false)
+        assert wc_test_count_pid(wc_test_drain_raw(hub, alice).view_of(), xb_proto.PLAY_CB_SET_TIME) == 0u64
+        assert world_climate_send_time_if_changed(mut srv, alice, held_dim, 100i64, 8000i64, false)
+        assert wc_test_count_pid(wc_test_drain_raw(hub, alice).view_of(), xb_proto.PLAY_CB_SET_TIME) == 1u64
+
+        let cur_w = world_climate_weather_for_dim(srv, held_dim)
+        assert !world_climate_send_weather_if_changed(mut srv, alice, held_dim, cur_w)
+        assert wc_test_count_pid(wc_test_drain_raw(hub, alice).view_of(), xb_proto.PLAY_CB_GAME_EVENT) == 0u64
+        let prev_rain = WorldWeatherView {
+            raining: true,
+            rain_level: 1.0f32,
+            thunder_level: 0.0f32,
+            overridden: true,
+        }
+        assert world_climate_send_weather_if_changed(mut srv, alice, held_dim, prev_rain)
+        assert wc_test_count_pid(wc_test_drain_raw(hub, alice).view_of(), xb_proto.PLAY_CB_GAME_EVENT) == 3u64
+    }
+
+    std.sync.Shared.release_mutex(move lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "scoped gamerule commands stay per dimension and notify only target world" {
+    let cfg = ServerConfig.default()
+    cfg.compression_threshold = -1
+    cfg.view_distance = 1u8
+    let srv = ServerState.minimal(move cfg)
+    let arena_rules: Map<str, str> = Map.new()
+    arena_rules.insert(xb_api.own_str("immediate_respawn"), xb_api.own_str("false"))
+    arena_rules.insert(xb_api.own_str("keep_inventory"), xb_api.own_str("false"))
+    let arena_dim = wc_test_insert_world_meta(mut srv, "arena", "normal", 18000i64, "clear", 6000, move arena_rules)
+    assert(managed_create(mut srv, "fallback", "normal", "flat", 42i64))
+    let .Some(fallback_dim) = managed_resolve(srv, "fallback") else {
+        assert false
+        return
+    }
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let lay = hub.share()
+
+    provide { std.sys.MemFs, xb_plugins.HotLoader.Noop, xb_net.NetTransport.Loopback(lay) } {
+        let alice = chunk_pacing_join(mut srv, hub, "Alice")
+        let bob = chunk_pacing_join(mut srv, hub, "Bob")
+        srv.stage10.player_dims.insert(bob.raw, arena_dim)
+        let _ = wc_test_drain_raw(hub, alice)
+        let _ = wc_test_drain_raw(hub, bob)
+
+        let a_ctx = make_rcon_ctx(srv)
+        a_ctx.dim = .Overworld
+        a_ctx.depth = 1u32
+        let b_ctx = make_rcon_ctx(srv)
+        b_ctx.dim = arena_dim
+        b_ctx.depth = 1u32
+        let fallback_ctx = make_rcon_ctx(srv)
+        fallback_ctx.dim = fallback_dim
+
+        let set_a = exec_s7_gamerule(mut srv, "immediate_respawn", .Some("true"), a_ctx)
+        assert(set_a.contains("immediate_respawn") && set_a.contains("true"))
+        assert(!srv.stage7.gamerules.do_immediate_respawn)
+        assert(exec_s7_gamerule(mut srv, "immediate_respawn", .None, a_ctx).contains("true"))
+        assert(exec_s7_gamerule(mut srv, "immediate_respawn", .None, b_ctx).contains("false"))
+        assert(exec_s7_gamerule(mut srv, "immediate_respawn", .None, fallback_ctx).contains("false"))
+        assert(wc_test_count_pid(wc_test_drain_raw(hub, alice).view_of(), xb_proto.PLAY_CB_GAME_EVENT) == 1u64)
+        assert(wc_test_count_pid(wc_test_drain_raw(hub, bob).view_of(), xb_proto.PLAY_CB_GAME_EVENT) == 0u64)
+
+        let set_b = exec_s7_gamerule(mut srv, "immediate_respawn", .Some("true"), b_ctx)
+        assert(set_b.contains("immediate_respawn") && set_b.contains("true"))
+        assert(exec_s7_gamerule(mut srv, "immediate_respawn", .None, b_ctx).contains("true"))
+        assert(exec_s7_gamerule(mut srv, "immediate_respawn", .None, a_ctx).contains("true"))
+        assert(wc_test_count_pid(wc_test_drain_raw(hub, alice).view_of(), xb_proto.PLAY_CB_GAME_EVENT) == 0u64)
+        assert(wc_test_count_pid(wc_test_drain_raw(hub, bob).view_of(), xb_proto.PLAY_CB_GAME_EVENT) == 1u64)
+
+        let keep_a = exec_s7_gamerule(mut srv, "keep_inventory", .Some("true"), a_ctx)
+        assert(keep_a.contains("keep_inventory") && keep_a.contains("true"))
+        assert(exec_s7_gamerule(mut srv, "keep_inventory", .None, a_ctx).contains("true"))
+        assert(exec_s7_gamerule(mut srv, "keep_inventory", .None, b_ctx).contains("false"))
+        assert(!srv.stage7.gamerules.keep_inventory)
+    }
+
+    std.sync.Shared.release_mutex(move lay)
+    std.sync.Shared.release_mutex(move hub)
+}

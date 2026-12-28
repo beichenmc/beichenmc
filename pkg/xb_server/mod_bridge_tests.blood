@@ -1,0 +1,350 @@
+namespace xb_server
+
+priv fn mod_test_bytes_contains(hay: [u8], needle: [u8]) -> bool {
+    let nlen = needle.len()
+    if nlen == 0u64 {
+        return true
+    }
+    if hay.len() < nlen {
+        return false
+    }
+    let last = hay.len() - nlen
+    for i in 0..(last + 1u64) {
+        let matched = for j in 0..nlen {
+            if hay[i + j] != needle[j] {
+                break false
+            }
+        } else {
+            true
+        }
+        if matched {
+            return true
+        }
+    }
+    false
+}
+
+priv fn mod_test_read_varint_str(mut r: xb_proto.PacketReader) -> str fails { xb_proto.ProtoError } {
+    let n = r.read_varint()?
+    let bytes = r.read_bytes(n.to_u64())?
+    std.text.from_utf8_lossy(bytes)
+}
+
+test "mod_bridge phase 1 registration, freeze, synced registry merge, and post-freeze reject" {
+    let cfg = ServerConfig.default()
+    let srv = ServerState.minimal(move cfg)
+    let reg_acts: Vec<xb_api.PluginAction> = [
+        .ModRegisterItem {
+            def: xb_api.CustomItemDef.new("demo:ruby_sword", "minecraft:diamond_sword", "Ruby Sword"),
+        },
+        .ModRegisterBlock {
+            def: xb_api.CustomBlockDef.new("demo:ruby_altar", "Ruby Altar"),
+        },
+        .ModRegisterEntity {
+            def: xb_api.CustomEntityDef.new("demo:ruby_golem", "Ruby Golem", "minecraft:iron_golem"),
+        },
+        .ModRegisterSyncedEntry {
+            def: xb_api.SyncedRegEntryDef {
+                registry_id: "minecraft:worldgen/biome",
+                entry_id: "demo:ruby_valley",
+                snbt: "{downfall:0.4f,has_precipitation:1b,temperature:0.8f}",
+            },
+        },
+        .ModRegisterChannel { channel: "beichen:mod/demo" },
+    ]
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        apply_plugin_actions(mut srv, reg_acts.view_of())
+        assert srv.hot_plugins.mod_runtime.registry.items.len() == 1u64
+        assert srv.hot_plugins.mod_runtime.registry.blocks.len() == 1u64
+        assert srv.hot_plugins.mod_runtime.registry.entities.len() == 1u64
+        assert srv.hot_plugins.mod_runtime.registry.synced_entries.len() == 1u64
+        assert srv.hot_plugins.mod_runtime.registry.channels.len() == 1u64
+
+        mod_freeze_and_build_pack(mut srv)
+        assert srv.hot_plugins.mod_runtime.registry.frozen
+        assert srv.hot_plugins.mod_runtime.frozen_fingerprint != 0u64
+        assert srv.synced_registries.entry_index("minecraft:worldgen/biome", "demo:ruby_valley").is_some()
+        assert srv.biome_names.contains("demo:ruby_valley")
+        assert srv.hot_plugins.mod_runtime.built_pack.is_some()
+
+        // Verify BOTH reg_cache_with_nbt and reg_cache_no_nbt stream the custom entry with full NBT
+        let needles = std.bytes.of_str("demo:ruby_valley")
+        let saw_with_nbt = false
+        for i in 0..srv.reg_cache_with_nbt.len() {
+            let pkt = srv.reg_cache_with_nbt[i]
+            if mod_test_bytes_contains(pkt.view_of(), needles.view_of()) {
+                saw_with_nbt = true
+                break
+            }
+        }
+        let saw_no_nbt = false
+        for i in 0..srv.reg_cache_no_nbt.len() {
+            let pkt = srv.reg_cache_no_nbt[i]
+            if mod_test_bytes_contains(pkt.view_of(), needles.view_of()) {
+                saw_no_nbt = true
+                break
+            }
+        }
+        assert saw_with_nbt
+        assert saw_no_nbt
+
+        // Post-freeze mutation must be rejected without changing frozen registry count
+        let late_acts: Vec<xb_api.PluginAction> = [
+            .ModRegisterItem {
+                def: xb_api.CustomItemDef.new("demo:late_item", "minecraft:stick", "Late"),
+            },
+        ]
+        apply_plugin_actions(mut srv, late_acts.view_of())
+        assert srv.hot_plugins.mod_runtime.registry.items.len() == 1u64
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "mod_bridge join pack push, handshake, custom item wire components, block, entity, and payload" {
+    let cfg = ServerConfig.default()
+    let srv = ServerState.minimal(move cfg)
+    let blade = xb_api.CustomItemDef.new("demo:blood_blade", "minecraft:netherite_sword", "Blood Blade")
+    blade.item_model = xb_api.own_str("demo:blood_blade")
+    blade.custom_model_data = 26401
+    blade.max_stack_size = 1u8
+    blade.max_damage = 2031u16
+    blade.lore.push(xb_api.own_str("Pure-Blood blade"))
+    blade.enchantment_glint = true
+
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let p1 = join_offline_player(mut srv, hub, "PackUser")
+        let _ = drain_s2c(hub, p1)
+
+        let reg_acts: Vec<xb_api.PluginAction> = [
+            .ModRegisterItem { def: blade },
+            .ModRegisterBlock { def: xb_api.CustomBlockDef.new("demo:altar", "Altar") },
+            .ModRegisterEntity { def: xb_api.CustomEntityDef.new("demo:sentinel", "Sentinel", "minecraft:iron_golem") },
+            .ModRegisterChannel { channel: "beichen:mod/demo" },
+        ]
+        apply_plugin_actions(mut srv, reg_acts.view_of())
+        mod_freeze_and_build_pack(mut srv)
+        mod_ensure_pack_http_started(mut srv)
+        assert !srv.hot_plugins.mod_runtime.pack_url.is_empty()
+
+        // Join pushes PLAY_CB_RESOURCE_PACK_PUSH (83) and beichen:mod/handshake (25)
+        mod_on_player_join(mut srv, p1.raw)
+        let join_pkts = test_drain_packets(hub, p1)
+        assert test_count_pkt(join_pkts.view_of(), xb_mod.PLAY_CB_RESOURCE_PACK_PUSH) == 1u64
+        assert test_count_pkt(join_pkts.view_of(), PLAY_CB_CUSTOM_PAYLOAD_ID) == 1u64
+
+        let saw_pack_url = false
+        let saw_handshake = false
+        for i in 0..join_pkts.len() {
+            let (pid, payload) = join_pkts[i]
+            if pid == xb_mod.PLAY_CB_RESOURCE_PACK_PUSH {
+                let ok = try {
+                    let r = xb_proto.PacketReader.new(payload.view_of())
+                    let _uuid = r.read_bytes(16u64)?
+                    let url = mod_test_read_varint_str(mut r)?
+                    let sha1 = mod_test_read_varint_str(mut r)?
+                    url == srv.hot_plugins.mod_runtime.pack_url && sha1.len() == 40u64
+                } catch {
+                    xb_proto.ProtoError.UnexpectedEof | xb_proto.ProtoError.VarIntTooLong
+                        | xb_proto.ProtoError.StringTooLong | xb_proto.ProtoError.InvalidUtf8
+                        | xb_proto.ProtoError.InvalidPacketId(_) | xb_proto.ProtoError.PacketTooLarge
+                        | xb_proto.ProtoError.DecompressError | xb_proto.ProtoError.InvalidForwarding
+                        | xb_proto.ProtoError.Nbt(_) | xb_proto.ProtoError.InvalidData(_) => false,
+                }
+                if ok { saw_pack_url = true }
+            } else if pid == PLAY_CB_CUSTOM_PAYLOAD_ID {
+                let ok = try {
+                    let r = xb_proto.PacketReader.new(payload.view_of())
+                    let ch = mod_test_read_varint_str(mut r)?
+                    let rest = r.read_remaining()
+                    ch == xb_api.MOD_HANDSHAKE_CHANNEL && xb_api.decode_mod_payload(rest).is_some()
+                } catch {
+                    xb_proto.ProtoError.UnexpectedEof | xb_proto.ProtoError.VarIntTooLong
+                        | xb_proto.ProtoError.StringTooLong | xb_proto.ProtoError.InvalidUtf8
+                        | xb_proto.ProtoError.InvalidPacketId(_) | xb_proto.ProtoError.PacketTooLarge
+                        | xb_proto.ProtoError.DecompressError | xb_proto.ProtoError.InvalidForwarding
+                        | xb_proto.ProtoError.Nbt(_) | xb_proto.ProtoError.InvalidData(_) => false,
+                }
+                if ok { saw_handshake = true }
+            }
+        }
+        assert saw_pack_url
+        assert saw_handshake
+
+        // GiveCustomItem emits component-patched PLAY_CB_CONTAINER_SET_SLOT
+        let give_acts: Vec<xb_api.PluginAction> = [
+            .GiveCustomItem { target: p1.raw, custom_item_id: "demo:blood_blade", count: 1u8 },
+        ]
+        apply_plugin_actions(mut srv, give_acts.view_of())
+        let .Some(recipient) = srv.sessions.get_view(p1.raw) else {
+            assert false
+            return
+        }
+        let held = xb_menu.selected_slot_index(recipient.inventory)
+        assert mod_stack_id(recipient.inventory.slots[held]) == .Some("demo:blood_blade")
+        let item_pkts = test_drain_packets(hub, p1)
+        assert test_count_pkt(item_pkts.view_of(), xb_proto.PLAY_CB_CONTAINER_SET_SLOT) == 1u64
+        let saw_custom_item_comps = false
+        for i in 0..item_pkts.len() {
+            let (pid, payload) = item_pkts[i]
+            if pid == xb_proto.PLAY_CB_CONTAINER_SET_SLOT {
+                let ok = try {
+                    let r = xb_proto.PacketReader.new(payload.view_of())
+                    let _cid = r.read_varint()?
+                    let _sid = r.read_varint()?
+                    let _slot = r.read_i16_be()?
+                    let cnt = r.read_varint()?
+                    let _iid = r.read_varint()?
+                    let added = r.read_varint()?
+                    let removed = r.read_varint()?
+                    let first_comp = r.read_varint()?
+                    let has_marker = mod_test_bytes_contains(payload.view_of(), std.bytes.of_str("beichen:item_id").view_of())
+                    let has_model = mod_test_bytes_contains(payload.view_of(), std.bytes.of_str("demo:blood_blade").view_of())
+                    cnt == 1 && added == 8 && removed == 0 && first_comp == xb_proto.COMP_CUSTOM_DATA && has_marker && has_model
+                } catch {
+                    xb_proto.ProtoError.UnexpectedEof | xb_proto.ProtoError.VarIntTooLong
+                        | xb_proto.ProtoError.StringTooLong | xb_proto.ProtoError.InvalidUtf8
+                        | xb_proto.ProtoError.InvalidPacketId(_) | xb_proto.ProtoError.PacketTooLarge
+                        | xb_proto.ProtoError.DecompressError | xb_proto.ProtoError.InvalidForwarding
+                        | xb_proto.ProtoError.Nbt(_) | xb_proto.ProtoError.InvalidData(_) => false,
+                }
+                if ok { saw_custom_item_comps = true }
+            }
+        }
+        assert saw_custom_item_comps
+
+        // PlaceCustomBlock, SpawnCustomEntity, SendModPayload, and RemoveCustomBlock
+        let world_acts: Vec<xb_api.PluginAction> = [
+            .PlaceCustomBlock { world: "world", x: 5, y: 64, z: 5, custom_block_id: "demo:altar" },
+            .SpawnCustomEntity {
+                entity_key: "sent:1",
+                custom_entity_id: "demo:sentinel",
+                world: "world",
+                x: 6.5,
+                y: 64.0,
+                z: 6.5,
+                yaw: 0.0f32,
+                pitch: 0.0f32,
+            },
+            .SendModPayload {
+                target: p1.raw,
+                mod_id: "demo",
+                msg_type: "hello",
+                format: xb_api.MOD_PAYLOAD_FMT_JSON,
+                body: std.bytes.of_str("{\"ok\":true}"),
+            },
+        ]
+        apply_plugin_actions(mut srv, world_acts.view_of())
+        assert srv.hot_plugins.mod_runtime.placed_blocks.contains("world:5:64:5")
+        assert srv.hot_plugins.mod_runtime.custom_entities.contains("sent:1")
+        let wp = test_drain_packets(hub, p1)
+        assert test_count_pkt(wp.view_of(), xb_proto.PLAY_CB_ADD_ENTITY) == 1u64
+        assert test_count_pkt(wp.view_of(), PLAY_CB_CUSTOM_PAYLOAD_ID) == 1u64
+        let saw_mod_payload = false
+        for i in 0..wp.len() {
+            let (pid, payload) = wp[i]
+            if pid == PLAY_CB_CUSTOM_PAYLOAD_ID {
+                let ok = try {
+                    let r = xb_proto.PacketReader.new(payload.view_of())
+                    let ch = mod_test_read_varint_str(mut r)?
+                    let dec_opt = xb_api.decode_mod_payload(r.read_remaining())
+                    match dec_opt {
+                        .Some(m) => ch == "beichen:mod/demo" && m.msg_type == "hello" && m.format == xb_api.MOD_PAYLOAD_FMT_JSON,
+                        .None => false,
+                    }
+                } catch {
+                    xb_proto.ProtoError.UnexpectedEof | xb_proto.ProtoError.VarIntTooLong
+                        | xb_proto.ProtoError.StringTooLong | xb_proto.ProtoError.InvalidUtf8
+                        | xb_proto.ProtoError.InvalidPacketId(_) | xb_proto.ProtoError.PacketTooLarge
+                        | xb_proto.ProtoError.DecompressError | xb_proto.ProtoError.InvalidForwarding
+                        | xb_proto.ProtoError.Nbt(_) | xb_proto.ProtoError.InvalidData(_) => false,
+                }
+                if ok { saw_mod_payload = true }
+            }
+        }
+        assert saw_mod_payload
+
+        // Handshake message registers player channel and RCON xmods/xmod_pack succeed
+        let hs_frame = xb_api.encode_mod_json_payload("client_hello", "beichen:mod/demo")
+        mod_on_plugin_message(mut srv, p1.raw, xb_api.MOD_HANDSHAKE_CHANNEL, hs_frame.view_of())
+        assert srv.hot_plugins.mod_runtime.player_supports_channel(p1.raw, "beichen:mod/demo")
+
+        assert handle_plugin_rcon_command(mut srv, "xmods") is .Some(mrep) && mrep.contains("items=1") && mrep.contains("frozen=true")
+        assert handle_plugin_rcon_command(mut srv, "xmod_pack") is .Some(prep) && prep.contains("sha1=") && prep.contains("bedrock=")
+        assert handle_plugin_rcon_command(mut srv, "xmod_safety") is .Some(srep) && srep.contains("dlopen_total=")
+
+        let rm_acts: Vec<xb_api.PluginAction> = [
+            .RemoveCustomBlock { world: "world", x: 5, y: 64, z: 5 },
+        ]
+        apply_plugin_actions(mut srv, rm_acts.view_of())
+        assert !srv.hot_plugins.mod_runtime.placed_blocks.contains("world:5:64:5")
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "zero custom give clears only the registered ID and sends only changed slots and equipment" {
+    let cfg = ServerConfig.default()
+    cfg.compression_threshold = -1
+    cfg.view_distance = 2u8
+    let srv = ServerState.minimal(move cfg)
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let lay = hub.share()
+    provide { std.sys.MemFs, xb_plugins.HotLoader.Noop, xb_net.NetTransport.Loopback(lay) } {
+        let owner = peq_join(mut srv, hub, "Alice")
+        let observer = peq_join(mut srv, hub, "Bob")
+        let eid = peq_entity_id(srv, owner.raw)
+        peq_pair_players(mut srv, hub, owner, observer, eid)
+        for id in ["example:key", "example:keyring"] {
+            let def = xb_api.CustomItemDef.new(id, "minecraft:stone", "Key")
+            assert mod_apply_action(mut srv, .ModRegisterItem { def: move def })
+        }
+        mod_give_custom_item(mut srv, owner.raw, "example:key", 2u8)
+        mod_give_custom_item(mut srv, owner.raw, "example:key", 3u8)
+        mod_give_custom_item(mut srv, owner.raw, "example:keyring", 1u8)
+        if srv.sessions.remove(owner.raw) is .Some(s) {
+            let sel = xb_menu.selected_slot_index(s.inventory)
+            assert s.inventory.slots[sel].count == 5u8
+            let key = xb_menu.clone_stack(s.inventory.slots[sel])
+            s.inventory.slots[xb_menu.SLOT_MAIN_START] = xb_menu.clone_stack(key)
+            s.inventory.slots[xb_menu.SLOT_MAIN_START + 1u64] = xb_menu.ItemStack.new(key.item_id, 4u8, 64u8)
+            s.inventory.slots[xb_menu.SLOT_OFFHAND] = xb_menu.clone_stack(key)
+            s.inventory.cursor = move key
+            flush_player_equipment_if_dirty(mut srv, s)
+            srv.sessions.insert(owner.raw, move s)
+        } else { assert false }
+        let _ = test_drain_packets(hub, owner)
+        let _ = test_drain_packets(hub, observer)
+        assert mod_apply_action(mut srv, .GiveCustomItem { target: owner.raw, custom_item_id: "example:key", count: 0u8 })
+        if srv.sessions.remove(owner.raw) is .Some(s) {
+            assert xb_menu.is_empty(s.inventory.slots[xb_menu.SLOT_HOTBAR_START])
+            assert xb_menu.is_empty(s.inventory.slots[xb_menu.SLOT_MAIN_START])
+            assert xb_menu.is_empty(s.inventory.slots[xb_menu.SLOT_OFFHAND])
+            assert xb_menu.is_empty(s.inventory.cursor)
+            assert s.inventory.slots[xb_menu.SLOT_MAIN_START + 1u64].count == 4u8
+            assert mod_stack_id(s.inventory.slots[xb_menu.SLOT_HOTBAR_START + 1u64]) is .Some(id) && id == "example:keyring"
+            flush_player_equipment_if_dirty(mut srv, s)
+            srv.sessions.insert(owner.raw, move s)
+        } else { assert false }
+        let packets = test_drain_packets(hub, owner)
+        assert ip_test_count_pkt(packets.view_of(), xb_proto.PLAY_CB_CONTAINER_SET_SLOT) == 3u64
+        assert ip_test_count_pkt(packets.view_of(), xb_proto.PLAY_CB_SET_CURSOR_ITEM) == 1u64
+        let updates = peq_filter_entity(peq_drain_equipment(hub, observer).view_of(), eid)
+        assert updates.len() == 1u64 && updates[0].entries.len() == 2u64
+        assert updates[0].entries[0].slot == xb_proto.EQUIP_MAIN_HAND && updates[0].entries[0].count == 0
+        assert updates[0].entries[1].slot == xb_proto.EQUIP_OFF_HAND && updates[0].entries[1].count == 0
+        mod_give_custom_item(mut srv, owner.raw, "example:key", 0u8)
+        if srv.sessions.remove(owner.raw) is .Some(s) {
+            flush_player_equipment_if_dirty(mut srv, s)
+            srv.sessions.insert(owner.raw, move s)
+        }
+        assert test_drain_packets(hub, owner).is_empty()
+        assert test_drain_packets(hub, observer).is_empty()
+    }
+    std.sync.Shared.release_mutex(move lay)
+    std.sync.Shared.release_mutex(move hub)
+}

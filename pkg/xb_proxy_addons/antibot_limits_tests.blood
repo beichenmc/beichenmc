@@ -1,0 +1,171 @@
+/// Deterministic tests for anti-bot budgets, double-release protection, TTL
+/// and clock-skew handling, rejection accounting, and LimboGate state hygiene.
+namespace xb_proxy_addons
+
+test "antibot release ignores double release and protects counted clients" {
+    let cfg = AntiBotConfig.new()
+    cfg.max_global = 2u64
+    cfg.max_per_ip = 2u64
+    cfg.connections_per_ip_per_minute = 10u64
+    let fw = AntiBotFirewall.new(cfg)
+
+    assert fw.try_accept("10.0.0.1", 1_000u64) is .None
+    assert fw.try_accept("10.0.0.2", 1_000u64) is .None
+    assert fw.active_connections() == 2u64
+    assert fw.try_accept("10.0.0.3", 1_001u64) is .Some(RejectReason.GlobalCap)
+    assert fw.rejected_total() == 1u64
+
+    // Releasing an unadmitted IP or double-releasing a canonical IP must not free another slot.
+    fw.release("10.0.0.3")
+    assert fw.active_connections() == 2u64
+    fw.release("::ffff:10.0.0.1")
+    assert fw.active_connections() == 1u64
+    fw.release("10.0.0.1")
+    fw.release("::ffff:10.0.0.1")
+    assert fw.active_connections() == 1u64
+
+    // Exactly one global slot is available; the second client remains counted.
+    assert fw.try_accept("10.0.0.3", 1_002u64) is .None
+    assert fw.active_connections() == 2u64
+    assert fw.try_accept("10.0.0.4", 1_003u64) is .Some(RejectReason.GlobalCap)
+    assert fw.rejected_total() == 2u64
+}
+
+test "antibot ping TTL, rejection counts, and login cooldown handle skew and saturation" {
+    let cfg = AntiBotConfig.new()
+    cfg.ping_before_join = true
+    cfg.ping_ttl_secs = 5u64
+    let fw = AntiBotFirewall.new(cfg)
+
+    assert fw.check_login_allowed("10.0.0.5", 10_000u64) is .Some(RejectReason.PingRequired)
+    assert fw.rejected_total() == 1u64
+    fw.record_status_ping("::ffff:10.0.0.5", 10_000u64)
+    assert fw.check_login_allowed("10.0.0.5", 9_999u64) is .Some(RejectReason.PingRequired)
+    assert fw.rejected_total() == 2u64
+    assert fw.check_login_allowed("10.0.0.5", 15_000u64) is .None
+    assert fw.check_login_allowed("10.0.0.5", 15_001u64) is .Some(RejectReason.PingRequired)
+    assert fw.rejected_total() == 3u64
+
+    // Huge ping TTL must saturate cleanly without integer overflow.
+    fw.cfg.ping_ttl_secs = std.u64.MAX
+    fw.record_status_ping("10.0.0.6", 0u64)
+    assert fw.has_recent_ping("10.0.0.6", std.u64.MAX)
+
+    // Backward clock jump during login cooldown fails closed without overwriting prev.
+    let dfw = AntiBotFirewall.new(AntiBotConfig.disabled())
+    assert dfw.check_login_ratelimit("10.0.0.7", 5_000u64, 3_000u64) is .None
+    assert dfw.check_login_ratelimit("::ffff:10.0.0.7", 1_000u64, 3_000u64) is .Some(RejectReason.LoginCooldown)
+    assert dfw.check_login_ratelimit("10.0.0.7", 7_999u64, 3_000u64) is .Some(RejectReason.LoginCooldown)
+    assert dfw.check_login_ratelimit("10.0.0.7", 8_000u64, 3_000u64) is .None
+    assert dfw.rejected_total() == 2u64
+}
+
+test "antibot honors tightened budgets and sliding 1s window" {
+    let cfg = AntiBotConfig.new()
+    cfg.max_global = 10u64
+    cfg.max_per_ip = 10u64
+    cfg.connections_per_ip_per_minute = 5u64
+    let fw = AntiBotFirewall.new(cfg)
+
+    assert fw.try_accept("10.0.0.8", 1_000u64) is .None
+    assert fw.try_accept("10.0.0.8", 1_010u64) is .None
+    assert fw.active_connections() == 2u64
+
+    // Tightening configured budgets takes effect immediately for subsequent arrivals.
+    fw.cfg.connections_per_ip_per_minute = 2u64
+    assert fw.try_accept("10.0.0.8", 1_020u64) is .Some(RejectReason.RateLimited)
+    assert fw.try_accept("10.0.0.8", 61_001u64) is .None
+
+    fw.cfg.connections_per_ip_per_minute = 10u64
+    fw.cfg.max_per_ip = 2u64
+    assert fw.try_accept("10.0.0.8", 61_002u64) is .Some(RejectReason.PerIpConcurrentCap)
+
+    let lim = SlidingRateLimiter.new(2u64)
+    assert lim.allow_at(2_000u64)
+    assert lim.allow_at(2_200u64)
+    assert !lim.allow_at(2_500u64)
+    assert !lim.allow_at(3_000u64)
+    assert lim.allow_at(3_001u64)
+}
+
+test "limbo gate handles timestamp zero, IP canonicalization, overflow TTLs, and expiry" {
+    let cfg = LimboConfig {
+        enabled: true,
+        reconnect_on_backend_drop: true,
+        verify_timeout_secs: 5u64,
+        verify_cache_ttl_secs: 10u64,
+        reconnect_max_wait_secs: 20u64,
+        brand: "Proxy\"Test\\Line\n",
+    }
+    let gate = LimboGate.new(cfg)
+
+    // Timestamp zero must be tracked as a real entry, not treated as absent.
+    gate.mark_verified("::ffff:10.0.0.1", 0u64)
+    assert gate.is_verified("10.0.0.1", 0u64)
+    assert gate.is_verified("10.0.0.1", 10_000u64)
+    assert !gate.is_verified("10.0.0.1", 10_001u64)
+
+    gate.begin_challenge("2001:0db8::1", 0u64)
+    assert gate.challenge_active("2001:db8::1", 0u64)
+    assert gate.challenge_active("2001:db8::1", 5_000u64)
+    assert !gate.challenge_active("2001:db8::1", 5_001u64)
+    gate.clear_challenge("2001:db8::1")
+    assert !gate.challenge_active("2001:0db8::1", 1_000u64)
+
+    // Huge configured TTLs saturate instead of overflowing.
+    gate.cfg.verify_cache_ttl_secs = std.u64.MAX
+    gate.cfg.verify_timeout_secs = std.u64.MAX
+    gate.mark_verified("10.0.0.2", 0u64)
+    gate.begin_challenge("10.0.0.2", 0u64)
+    assert gate.is_verified("10.0.0.2", std.u64.MAX)
+    assert gate.challenge_active("10.0.0.2", std.u64.MAX)
+
+    // Restart message escapes JSON control characters and quotes.
+    let msg = restart_message(gate.cfg.brand)
+    assert msg == "{\"text\":\"Proxy\\\"Test\\\\Line\\n: backend is restarting, please reconnect shortly.\"}"
+}
+
+test "limbo gate park deduplicates case-insensitively and preserves original deadline" {
+    let cfg = LimboConfig {
+        enabled: true,
+        reconnect_on_backend_drop: true,
+        verify_timeout_secs: 5u64,
+        verify_cache_ttl_secs: 10u64,
+        reconnect_max_wait_secs: 10u64,
+        brand: "XBeichen",
+    }
+    let gate = LimboGate.new(cfg)
+
+    assert !gate.park("   ", 1_000u64)
+    assert gate.park("Alice", 1_000u64)
+    assert gate.parked_count() == 1u64
+    // Duplicate active park returns false and must not extend the original 11_000ms deadline.
+    assert !gate.park("alice", 9_000u64)
+    assert gate.parked_count() == 1u64
+
+    // Backward clock jump must not prematurely expire a parked player.
+    gate.expire(500u64)
+    assert gate.parked_count() == 1u64
+    gate.expire(11_000u64)
+    assert gate.parked_count() == 1u64
+    gate.expire(11_001u64)
+    assert gate.parked_count() == 0u64
+
+    // After expiration or unpark, re-parking succeeds cleanly.
+    assert gate.park("ALICE", 12_000u64)
+    assert gate.parked_count() == 1u64
+    gate.unpark("alice")
+    gate.unpark("alice")
+    assert gate.parked_count() == 0u64
+
+    // Expire also sweeps stale verified and challenge maps without dropping fresh entries.
+    gate.mark_verified("10.0.0.10", 1_000u64)
+    gate.mark_verified("10.0.0.11", 20_000u64)
+    gate.begin_challenge("10.0.0.10", 1_000u64)
+    gate.begin_challenge("10.0.0.11", 20_000u64)
+    gate.expire(21_000u64)
+    assert !gate.is_verified("10.0.0.10", 21_000u64)
+    assert gate.is_verified("10.0.0.11", 21_000u64)
+    assert !gate.challenge_active("10.0.0.10", 21_000u64)
+    assert gate.challenge_active("10.0.0.11", 21_000u64)
+}

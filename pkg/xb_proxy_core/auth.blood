@@ -1,0 +1,353 @@
+/// Offline UUID v3, Mojang session hasJoined verification, and encryption helpers.
+/// All cryptography goes through the audited-interface OpenSSL shim (`xb_ossl`).
+namespace xb_proxy_core
+
+pub struct ProfileProperty {
+    pub name: str
+    pub value: str
+    pub signature: str
+}
+
+pub struct AuthProfile {
+    pub uuid: Vec<u8>
+    pub name: str
+    pub properties: Vec<ProfileProperty>
+}
+
+/// Derived Minecraft 26.4+ X25519/HKDF session material.
+pub struct Session264 {
+    pub protocol_version: i32
+    pub salt_be: Vec<u8>
+    pub auth_requested: bool
+    pub client_name: str
+    pub server_spki: Vec<u8>
+    pub client_spki: Vec<u8>
+    pub stream_a_to_b: Vec<u8>
+    pub stream_b_to_a: Vec<u8>
+    pub auth_signature: Vec<u8>
+    pub integrity_signature: Vec<u8>
+}
+
+pub const X25519_SPKI_PREFIX: [u8; 12] = [0x30u8, 0x2au8, 0x30u8, 0x05u8, 0x06u8, 0x03u8, 0x2bu8, 0x65u8, 0x6eu8, 0x03u8, 0x21u8, 0x00u8]
+
+/// Decodes a 26.4 Login Key response: VarInt(pub_len) | pub_spki | sig[32].
+pub fn decode_key_response_26_4(body: [u8]) -> Option<(Vec<u8>, Vec<u8>)> {
+    let .Some((pub_len_i, p1)) = read_varint(body, 0) else { return .None }
+    if pub_len_i <= 0 || pub_len_i > 1024 {
+        return .None
+    }
+    let pub_len = pub_len_i.to_u64()
+    if p1 + pub_len + 32 != body.len() {
+        return .None
+    }
+    let pub_spki = copy_bytes(body[p1..p1 + pub_len])
+    let sig = copy_bytes(body[p1 + pub_len..body.len()])
+    .Some((pub_spki, sig))
+}
+
+/// Derives the four HKDF-SHA256 keys for a 26.4+ login session.
+pub fn derive_session_264(shared: [u8], server_spki: [u8], client_spki: [u8], username: str, protocol: i32, salt_be: [u8], auth_requested: bool) -> Option<Session264> needs { xb_ossl.Ossl } {
+    if shared.len() != 32 || server_spki.len() != 44 || client_spki.len() != 44 || salt_be.len() != 8 || username.len() == 0 || username.len() > 16 {
+        return .None
+    }
+    let hkdf_salt = std.bytes.Bytes.with_capacity(32)
+    hkdf_salt.push_bytes(salt_be)
+    write_i64_be(mut hkdf_salt, 3_195_254_534_265_565_831)
+    write_i64_be(mut hkdf_salt, 8_302_438_179_253_405_948)
+    write_i64_be(mut hkdf_salt, 6_794_457_759_077_931_664)
+    let conn_params = "a=server;b=${username};protocol=$protocol"
+    let auth_params = "a=server;b=${username}"
+    let a2b_info = "a_to_b;${conn_params}"
+    let b2a_info = "b_to_a;${conn_params}"
+    let auth_info = "authenticate;${auth_params}"
+    let verify_info = "verify;${auth_params}"
+    let .Some(a2b) = xb_ossl.hkdf_sha256(hkdf_salt.view_of(), shared, a2b_info, 16u64) else { return .None }
+    let .Some(b2a) = xb_ossl.hkdf_sha256(hkdf_salt.view_of(), shared, b2a_info, 16u64) else { return .None }
+    let .Some(auth_sig) = xb_ossl.hkdf_sha256(hkdf_salt.view_of(), shared, auth_info, 32u64) else { return .None }
+    let .Some(integ_sig) = xb_ossl.hkdf_sha256(hkdf_salt.view_of(), shared, verify_info, 32u64) else { return .None }
+    .Some(Session264 {
+        protocol_version: protocol,
+        salt_be: copy_bytes(salt_be),
+        auth_requested: auth_requested,
+        client_name: username.clone(),
+        server_spki: copy_bytes(server_spki),
+        client_spki: copy_bytes(client_spki),
+        stream_a_to_b: a2b,
+        stream_b_to_a: b2a,
+        auth_signature: auth_sig,
+        integrity_signature: integ_sig,
+    })
+}
+
+/// 32-byte HmacSHA256 verified against the client's Key response signature.
+pub fn session264_integrity_digest(s: Session264) -> Option<Vec<u8>> needs { xb_ossl.Ossl } {
+    let data = std.bytes.Bytes.with_capacity(128)
+    data.push_u32_be(s.protocol_version.cast_unsigned())
+    data.push_byte('+')
+    data.push_bytes(s.salt_be.view_of())
+    data.push_byte('+')
+    data.push_byte(if s.auth_requested { 1u8 } else { 2u8 })
+    data.push_byte('+')
+    data.push_str("server")
+    data.push_byte('+')
+    data.push_bytes(s.server_spki.view_of())
+    data.push_byte('+')
+    data.push_str(s.client_name.clone())
+    data.push_byte('+')
+    data.push_bytes(s.client_spki.view_of())
+    xb_ossl.hmac_sha256(s.integrity_signature.view_of(), data.view_of())
+}
+
+/// 40-char RFC 4648 Base32-hex `serverId` for Mojang hasJoined on 26.4+.
+pub fn session264_auth_digest(s: Session264) -> Option<str> needs { xb_ossl.Ossl } {
+    let data = std.bytes.Bytes.with_capacity(96)
+    data.push_bytes(s.server_spki.view_of())
+    data.push_byte('+')
+    data.push_bytes(s.client_spki.view_of())
+    let mac_opt = xb_ossl.hmac_sha256(s.auth_signature.view_of(), data.view_of())
+    let .Some(mac) = mac_opt else { return .None }
+    if mac.len() < 25 {
+        return .None
+    }
+    base32_hex_encode_25(mac.view_of()[0..25])
+}
+
+priv const BASE32_HEX: str = "0123456789ABCDEFGHIJKLMNOPQRSTUV"
+
+pub fn base32_hex_encode_25(bytes: [u8]) -> Option<str> {
+    if bytes.len() != 25 {
+        return .None
+    }
+    let out = ""
+    for chunk in 0..5u64 {
+        let base = chunk * 5
+        let v = (bytes[base].to_u64() << 32u64) | (bytes[base + 1].to_u64() << 24u64) | (bytes[base + 2].to_u64() << 16u64) | (bytes[base + 3].to_u64() << 8u64) | bytes[base + 4].to_u64()
+        for k in 0..8u64 {
+            let shift: u64 = (7u64 - k) * 5
+            let idx = (v >> shift.to_u32()) & 31u64
+            out.push_byte(BASE32_HEX.byte(idx) & 127)
+        }
+    }
+    .Some(out)
+}
+
+@overflow(wrap)
+priv fn java_random_bytes(seed0: u64, len: u64) -> (Vec<u8>, u64) {
+    let seed = seed0
+    let out: Vec<u8> = Vec.with_capacity(len)
+    let i = 0u64
+    while i < len {
+        seed = (seed * 0x5DEECE66Du64 + 0xBu64) & ((1u64 << 48u64) - 1u64)
+        let rnd = seed >> 16u64
+        let n = if len - i < 4 { len - i } else { 4u64 }
+        let j = 0u64
+        let r = rnd
+        while j < n {
+            out.push((r & 255u64).to_u8())
+            r = r >> 8u64
+            j += 1
+        }
+        i += n
+    }
+    (out, seed)
+}
+
+/// Derives the 26.4 `(s2c_iv, c2s_iv)` pair from `Arrays.hashCode(integrityDigest)`.
+pub fn java_random_iv_pair(integrity: [u8]) -> Option<(Vec<u8>, Vec<u8>)> {
+    if integrity.len() != 32 {
+        return .None
+    }
+    let h = 1i64
+    for i in 0..integrity.len() {
+        let b = integrity[i]
+        let sb = if b >= 128u8 { b.to_i64() - 256i64 } else { b.to_i64() }
+        let next = h * 31i64 + sb
+        let masked = next & 0xFFFFFFFFi64
+        h = if masked >= 0x80000000i64 { masked - 0x100000000i64 } else { masked }
+    }
+    let mask = (1u64 << 48u64) - 1u64
+    let seed0 = (h.cast_unsigned() ^ 0x5DEECE66Du64) & mask
+    let (s2c, seed1) = java_random_bytes(seed0, 16u64)
+    let (c2s, _seed2) = java_random_bytes(seed1, 16u64)
+    .Some((s2c, c2s))
+}
+
+/// Offline UUID v3 for `name`: MD5("OfflinePlayer:" + name) with version 3 / variant bits.
+pub fn offline_uuid(name: str) -> Option<Vec<u8>> needs { xb_ossl.Ossl } {
+    let material = std.bytes.Bytes.with_capacity(13 + name.len())
+    material.push_str("OfflinePlayer:")
+    material.push_str(name)
+    let digest_opt = xb_ossl.md5(material.view_of())
+    let .Some(digest) = digest_opt else { return .None }
+    if digest.len() != 16 {
+        return .None
+    }
+    let out: Vec<u8> = Vec.with_capacity(16)
+    for i in 0..16 {
+        out.push(digest[i])
+    }
+    out[6] = (out[6] & 0x0f) | 0x30
+    out[8] = (out[8] & 0x3f) | 0x80
+    .Some(out)
+}
+
+priv const HEX_UPPER: str = "0123456789ABCDEF"
+
+pub fn url_encode(s: str) -> str {
+    let out = ""
+    let bytes = std.bytes.of_str(s)
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        let ok = (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '-' || b == '_' || b == '.' || b == '~'
+        if ok {
+            out.push_byte(b & 127)
+        } else {
+            let hi = ((b >> 4) & 15).to_u64()
+            let lo = (b & 15).to_u64()
+            out.push("%")
+            out.push_byte(HEX_UPPER.byte(hi) & 127)
+            out.push_byte(HEX_UPPER.byte(lo) & 127)
+        }
+    }
+    out
+}
+
+/// Computes the Minecraft 1.6-1.20.x `serverId` hash: SHA-1 of the concatenated
+/// bytes, rendered as a signed two's-complement hex string.
+pub fn minecraft_server_hash(server_id: str, shared_secret: [u8], public_key_der: [u8]) -> Option<str> needs { xb_ossl.Ossl } {
+    let data = std.bytes.Bytes.with_capacity(server_id.len() + shared_secret.len() + public_key_der.len())
+    data.push_str(server_id)
+    data.push_bytes(shared_secret)
+    data.push_bytes(public_key_der)
+    xb_ossl.server_hash(data.view_of())
+}
+
+/// Builds the classic Encryption Request body: server id, public key DER, verify token,
+/// and (protocol >= 1.20.2) `should_authenticate = true`.
+pub fn encryption_request_body(server_id: str, public_key_der: [u8], verify_token: [u8], include_should_auth: bool) -> Option<Vec<u8>> {
+    if public_key_der.len() == 0 || public_key_der.len() > 65536 || verify_token.len() > 256 {
+        return .None
+    }
+    let out = std.bytes.Bytes.with_capacity(public_key_der.len() + 32)
+    write_string(mut out, server_id)
+    write_varint(mut out, public_key_der.len().to_i32())
+    out.push_bytes(public_key_der)
+    write_varint(mut out, verify_token.len().to_i32())
+    out.push_bytes(verify_token)
+    if include_should_auth {
+        out.push_byte(1u8)
+    }
+    .Some(std.bytes.Bytes.into_vec(move out))
+}
+
+/// Parses and RSA-decrypts a classic Encryption Response body:
+/// `shared_secret: byte[]`, `verify_token: byte[]`.
+pub fn decrypt_encryption_response(rsa_key: u64, body: [u8]) -> Option<(Vec<u8>, Vec<u8>)> needs { xb_ossl.Ossl } {
+    let .Some((secret_len_i, p1)) = read_varint(body, 0) else { return .None }
+    if secret_len_i < 0 || secret_len_i > 1024 {
+        return .None
+    }
+    let secret_len = secret_len_i.to_u64()
+    if p1 + secret_len > body.len() {
+        return .None
+    }
+    let enc_secret = body[p1..p1 + secret_len]
+    let .Some((token_len_i, p2)) = read_varint(body, p1 + secret_len) else { return .None }
+    if token_len_i < 0 || token_len_i > 1024 {
+        return .None
+    }
+    let token_len = token_len_i.to_u64()
+    if p2 + token_len > body.len() {
+        return .None
+    }
+    let enc_token = body[p2..p2 + token_len]
+    let secret_opt = xb_ossl.rsa_decrypt(rsa_key, enc_secret)
+    let .Some(shared_secret) = secret_opt else { return .None }
+    let token_opt = xb_ossl.rsa_decrypt(rsa_key, enc_token)
+    let .Some(verify_token) = token_opt else { return .None }
+    if shared_secret.len() != 16 {
+        return .None
+    }
+    .Some((shared_secret, verify_token))
+}
+
+/// Verifies a login against Mojang's session server (`hasJoined`). `peer_ip` may be
+/// empty to omit the optional `ip` parameter.
+pub fn verify_has_joined(username: str, server_hash: str, peer_ip: str) -> Option<AuthProfile> needs { xb_ossl.Ossl } {
+    if username.len() == 0 || username.len() > 16 || server_hash.len() == 0 || server_hash.len() > 64 {
+        return .None
+    }
+    let path = if peer_ip.len() > 0 {
+        "/session/minecraft/hasJoined?username=${url_encode(username)}&serverId=${url_encode(server_hash)}&ip=${url_encode(peer_ip)}"
+    } else {
+        "/session/minecraft/hasJoined?username=${url_encode(username)}&serverId=${url_encode(server_hash)}"
+    }
+    let body_opt = xb_ossl.https_get("sessionserver.mojang.com", path, 65536)
+    let .Some(body) = body_opt else { return .None }
+    parse_has_joined(body.view_of())
+}
+
+pub fn parse_has_joined(bytes: [u8]) -> Option<AuthProfile> {
+    if bytes.len() == 0 || bytes.len() > 65536 {
+        return .None
+    }
+    let p = std.json.Pull.new(bytes)
+    let parsed: Option<AuthProfile> = try {
+        p.enter_object()?
+        let id_hex = ""
+        let name = ""
+        let props: Vec<ProfileProperty> = Vec.with_capacity(4)
+        loop {
+            let kopt = p.next_field_key()?
+            let .Some(k) = kopt else { break }
+            let key = std.text.from_utf8_slice(k) ?? ""
+            if key == "id" {
+                id_hex = p.read_str()?
+            } else if key == "name" {
+                name = p.read_str()?
+            } else if key == "properties" {
+                p.enter_array()?
+                loop {
+                    let kind = p.next_elem_kind()?
+                    if kind is .None {
+                        break
+                    }
+                    p.enter_object()?
+                    let pname = ""
+                    let pvalue = ""
+                    let psig = ""
+                    loop {
+                        let fkopt = p.next_field_key()?
+                        let .Some(fk) = fkopt else { break }
+                        let field = std.text.from_utf8_slice(fk) ?? ""
+                        if field == "name" {
+                            pname = p.read_str()?
+                        } else if field == "value" {
+                            pvalue = p.read_str()?
+                        } else if field == "signature" {
+                            psig = p.read_str()?
+                        } else {
+                            p.skip_value()?
+                        }
+                    }
+                    if props.len() < 16 && pname.len() > 0 && pname.len() <= 32767 && pvalue.len() > 0 && pvalue.len() <= 32767 && psig.len() <= 32767 {
+                        props.push(ProfileProperty { name: pname, value: pvalue, signature: psig })
+                    }
+                }
+            } else {
+                p.skip_value()?
+            }
+        }
+        if name.len() == 0 || name.len() > 16 || id_hex.len() != 32 {
+            .None
+        } else {
+            match uuid_from_hex(id_hex) {
+                .Some(uuid) => .Some(AuthProfile { uuid: uuid, name: name, properties: move props }),
+                .None => .None,
+            }
+        }
+    } catch {
+        std.json.Bad { .. } => .None
+    }
+    parsed
+}

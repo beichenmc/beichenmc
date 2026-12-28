@@ -1,0 +1,370 @@
+/// Unit tests for `ProxyHub` session and presence lifecycle invariants:
+/// reused fds, empty-name unregister cleanup, vanish ownership, and
+/// cross-worker duplicate reconnect deduplication.
+namespace xb_proxy_core
+
+test "ProxyHub cleans stale session and presence state when worker fd is reused" {
+    let hub = ProxyHub.new(2u64)
+    let uuid_a = "00000000-0000-4000-8000-000000000001"
+    let uuid_b = "00000000-0000-4000-8000-000000000002"
+    let r_empty: Vec<str> = []
+    let r_hub: Vec<str> = []
+    r_hub.push("hub")
+    let r_game: Vec<str> = []
+    r_game.push("game")
+
+    hub.register_session(0u64, 10, "Alice", "10.0.0.1")
+    hub.set_presence(0u64, 10, "Alice", uuid_a, "hub")
+    assert hub.find_player_ip("alice") == "10.0.0.1"
+    assert hub.scoped_presence_snapshot(r_empty.view_of()).0 == 1u64
+    assert hub.scoped_presence_snapshot(r_hub.view_of()).0 == 1u64
+
+    // Reusing (0, 10) for Bob evicts Alice's session and presence before Bob enters play.
+    hub.register_session(0u64, 10, "Bob", "10.0.0.2")
+    assert hub.find_player_ip("alice") == ""
+    assert hub.find_player_ip("bob") == "10.0.0.2"
+    assert hub.all_player_names().len() == 1u64
+    assert hub.scoped_presence_snapshot(r_empty.view_of()).0 == 0u64
+    assert hub.scoped_presence_snapshot(r_hub.view_of()).0 == 0u64
+
+    // Stale Alice publish targeting the reused fd is ignored.
+    hub.set_presence(0u64, 10, "Alice", uuid_a, "hub")
+    assert hub.scoped_presence_snapshot(r_empty.view_of()).0 == 0u64
+
+    hub.set_presence(0u64, 10, "Bob", uuid_b, "game")
+    assert hub.scoped_presence_snapshot(r_hub.view_of()).0 == 0u64
+    assert hub.scoped_presence_snapshot(r_game.view_of()).0 == 1u64
+    assert hub.scoped_presence_snapshot(r_empty.view_of()).0 == 1u64
+
+    // Unregistering with an empty name still removes session and presence via fd map.
+    hub.unregister_session(0u64, 10, "")
+    assert hub.find_player_ip("bob") == ""
+    assert hub.all_player_names().len() == 0u64
+    assert hub.scoped_presence_snapshot(r_game.view_of()).0 == 0u64
+    assert hub.scoped_presence_snapshot(r_empty.view_of()).0 == 0u64
+}
+
+test "ProxyHub vanish ownership ignores mismatched uuid and clears on unregister" {
+    let hub = ProxyHub.new(2u64)
+    let uuid_g = "00000000-0000-4000-8000-000000000010"
+    let uuid_wrong = "00000000-0000-4000-8000-000000000099"
+    let r_empty: Vec<str> = []
+    let r_hub: Vec<str> = []
+    r_hub.push("hub")
+    let r_game: Vec<str> = []
+    r_game.push("game")
+
+    hub.register_session(0u64, 10, "Ghost", "10.0.0.10")
+    hub.set_presence(0u64, 10, "Ghost", uuid_g, "hub")
+    assert hub.scoped_presence_snapshot(r_empty.view_of()).0 == 1u64
+
+    assert !hub.set_presence_vanished(0u64, 10, uuid_wrong, true)
+    assert hub.scoped_presence_snapshot(r_empty.view_of()).0 == 1u64
+
+    assert hub.set_presence_vanished(0u64, 10, uuid_g, true)
+    assert hub.scoped_presence_snapshot(r_empty.view_of()).0 == 0u64
+    assert hub.scoped_presence_snapshot(r_hub.view_of()).0 == 0u64
+
+    assert !hub.set_presence_vanished(0u64, 10, uuid_wrong, false)
+    assert hub.scoped_presence_snapshot(r_empty.view_of()).0 == 0u64
+
+    // Moving backends while vanished keeps the player hidden until unvanished.
+    hub.set_presence(0u64, 10, "Ghost", uuid_g, "game")
+    assert hub.scoped_presence_snapshot(r_hub.view_of()).0 == 0u64
+    assert hub.scoped_presence_snapshot(r_game.view_of()).0 == 0u64
+    assert hub.scoped_presence_snapshot(r_empty.view_of()).0 == 0u64
+
+    assert hub.set_presence_vanished(0u64, 10, uuid_g, false)
+    assert hub.scoped_presence_snapshot(r_game.view_of()).0 == 1u64
+    assert hub.scoped_presence_snapshot(r_empty.view_of()).0 == 1u64
+
+    // Unregister clears vanish state so a later reconnect starts visible.
+    assert hub.set_presence_vanished(0u64, 10, uuid_g, true)
+    hub.unregister_session(0u64, 10, "Ghost")
+    hub.register_session(0u64, 10, "Ghost", "10.0.0.10")
+    hub.set_presence(0u64, 10, "Ghost", uuid_g, "hub")
+    assert hub.scoped_presence_snapshot(r_hub.view_of()).0 == 1u64
+    assert hub.scoped_presence_snapshot(r_empty.view_of()).0 == 1u64
+
+    // A vanish report received before set_presence hides the player immediately on join.
+    hub.register_session(1u64, 20, "PreHide", "10.0.0.20")
+    assert hub.set_presence_vanished(1u64, 20, uuid_wrong, true)
+    hub.set_presence(1u64, 20, "PreHide", uuid_wrong, "game")
+    assert hub.scoped_presence_snapshot(r_game.view_of()).0 == 0u64
+    assert hub.scoped_presence_snapshot(r_empty.view_of()).0 == 1u64
+}
+
+test "ProxyHub cross-worker duplicate reconnect and stale unregister avoid double count" {
+    let hub = ProxyHub.new(4u64)
+    let uuid_t = "00000000-0000-4000-8000-000000000021"
+    let uuid_o = "00000000-0000-4000-8000-000000000022"
+    let uuid_o2 = "00000000-0000-4000-8000-000000000023"
+    let r_empty: Vec<str> = []
+    let r_hub: Vec<str> = []
+    r_hub.push("hub")
+    let r_game: Vec<str> = []
+    r_game.push("game")
+    let r_arena: Vec<str> = []
+    r_arena.push("arena")
+
+    hub.register_session(0u64, 10, "Target", "10.0.0.1")
+    hub.set_presence(0u64, 10, "Target", uuid_t, "hub")
+    assert hub.scoped_presence_snapshot(r_hub.view_of()).0 == 1u64
+    assert hub.scoped_presence_snapshot(r_empty.view_of()).0 == 1u64
+
+    // Newer session for the same player on worker 1 moves active count without doubling.
+    hub.register_session(1u64, 20, "Target", "10.0.0.2")
+    hub.set_presence(1u64, 20, "Target", uuid_t, "game")
+    assert hub.scoped_presence_snapshot(r_hub.view_of()).0 == 0u64
+    assert hub.scoped_presence_snapshot(r_game.view_of()).0 == 1u64
+    assert hub.scoped_presence_snapshot(r_empty.view_of()).0 == 1u64
+
+    // Closing the stale socket leaves the active replacement intact.
+    hub.unregister_session(0u64, 10, "Target")
+    assert hub.scoped_presence_snapshot(r_game.view_of()).0 == 1u64
+    assert hub.scoped_presence_snapshot(r_empty.view_of()).0 == 1u64
+
+    // Reusing worker 0 fd 10 for a distinct player counts both players.
+    hub.register_session(0u64, 10, "Other", "10.0.0.3")
+    hub.set_presence(0u64, 10, "Other", uuid_o, "hub")
+    assert hub.scoped_presence_snapshot(r_hub.view_of()).0 == 1u64
+    assert hub.scoped_presence_snapshot(r_game.view_of()).0 == 1u64
+    assert hub.scoped_presence_snapshot(r_empty.view_of()).0 == 2u64
+
+    // Same UUID with a new name deduplicates onto the newest backend.
+    hub.register_session(2u64, 30, "Renamed", "10.0.0.4")
+    hub.set_presence(2u64, 30, "Renamed", uuid_t, "arena")
+    assert hub.scoped_presence_snapshot(r_hub.view_of()).0 == 1u64
+    assert hub.scoped_presence_snapshot(r_game.view_of()).0 == 0u64
+    assert hub.scoped_presence_snapshot(r_arena.view_of()).0 == 1u64
+    assert hub.scoped_presence_snapshot(r_empty.view_of()).0 == 2u64
+
+    // Same lowercased name with a different UUID deduplicates onto the newest backend.
+    hub.register_session(3u64, 40, "other", "10.0.0.5")
+    hub.set_presence(3u64, 40, "other", uuid_o2, "hub")
+    assert hub.scoped_presence_snapshot(r_hub.view_of()).0 == 1u64
+    assert hub.scoped_presence_snapshot(r_arena.view_of()).0 == 1u64
+    assert hub.scoped_presence_snapshot(r_empty.view_of()).0 == 2u64
+
+    // Removing the newer duplicates cleanly promotes surviving live sockets.
+    hub.unregister_session(3u64, 40, "other")
+    assert hub.scoped_presence_snapshot(r_hub.view_of()).0 == 1u64
+    assert hub.scoped_presence_snapshot(r_arena.view_of()).0 == 1u64
+    assert hub.scoped_presence_snapshot(r_empty.view_of()).0 == 2u64
+
+    hub.unregister_session(0u64, 10, "Other")
+    assert hub.scoped_presence_snapshot(r_hub.view_of()).0 == 0u64
+    assert hub.scoped_presence_snapshot(r_arena.view_of()).0 == 1u64
+    assert hub.scoped_presence_snapshot(r_empty.view_of()).0 == 1u64
+
+    hub.unregister_session(2u64, 30, "Renamed")
+    assert hub.scoped_presence_snapshot(r_arena.view_of()).0 == 0u64
+    assert hub.scoped_presence_snapshot(r_game.view_of()).0 == 1u64
+    assert hub.scoped_presence_snapshot(r_empty.view_of()).0 == 1u64
+
+    hub.unregister_session(1u64, 20, "Target")
+    assert hub.scoped_presence_snapshot(r_game.view_of()).0 == 0u64
+    assert hub.scoped_presence_snapshot(r_empty.view_of()).0 == 0u64
+}
+
+priv fn write_test_mod_file(path: str, content: str) needs { std.sys.Fs } {
+    let dir = parent_dir(path)
+    if !dir.is_empty() && dir != "." && dir != "/" {
+        let _ = try { std.sys.Fs.make_dir_all(dir)?; true } catch { std.sys.IoError { .. } => false }
+    }
+    let _ = try { std.sys.Fs.write(path, std.bytes.of_str(content))?; true } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn read_test_mod_file(path: str) -> str needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => { assert false; "" },
+    }
+}
+
+test "moderation store persists atomically across restart and skips clean writes" {
+    provide { std.sys.MemFs } {
+        let path = "mod/punishments.json"
+        let now = 1_700_000_000_000i64
+
+        // Missing file loads cleanly as empty without error.
+        let (fresh, fresh_err) = load_moderation_store_checked(true, path)
+        assert fresh_err.is_empty() && !fresh.dirty && fresh.records.len() == 0u64
+
+        let _ = apply_moderation_store(mut fresh, "ban", "PlayerOne", 0i64, "grief", "ModOne", "198.51.100.1", now)
+        let _ = apply_moderation_store(mut fresh, "tempban", "PlayerTwo", 600_000i64, "timer", "ModOne", "198.51.100.2", now)
+        let _ = apply_moderation_store(mut fresh, "ipban", "::ffff:198.51.100.7", 0i64, "evade", "ModOne", "", now)
+        let _ = apply_moderation_store(mut fresh, "ipban", "203.0.113.0/24", 0i64, "subnet", "ModOne", "", now)
+        let _ = apply_moderation_store(mut fresh, "mute", "PlayerThree", 0i64, "spam", "ModOne", "", now)
+        let _ = apply_moderation_store(mut fresh, "warn", "PlayerThree", 0i64, "caps", "ModOne", "", now)
+        let _ = apply_moderation_store(mut fresh, "kick", "PlayerThree", 0i64, "afk", "ModOne", "", now)
+        assert fresh.dirty
+
+        let flushed = flush_moderation_store(mut fresh, path)
+        assert flushed is .Ok(true)
+        assert !fresh.dirty
+
+        // Restart recovery rebuilds all active ban, IP, CIDR, and mute indexes.
+        let (reloaded, rel_err) = load_moderation_store_checked(true, path)
+        assert rel_err.is_empty() && !reloaded.dirty
+        assert reloaded.check_ban("playerone", "", now + 1_000i64) is .Some(_)
+        assert reloaded.check_ban("playertwo", "", now + 1_000i64) is .Some(_)
+        assert reloaded.check_ban("Other", "198.51.100.7", now + 1_000i64) is .Some(_)
+        assert reloaded.check_ban("Other", "::ffff:198.51.100.7", now + 1_000i64) is .Some(_)
+        assert reloaded.check_ban("Other", "203.0.113.42", now + 1_000i64) is .Some(_)
+        assert reloaded.check_mute("playerthree", now + 1_000i64) is .Some(_)
+
+        // Plant a sentinel to verify clean reads never rewrite the file.
+        write_test_mod_file(path, "SENTINEL")
+        assert reloaded.check_ban("playerone", "", now + 1_000i64) is .Some(_)
+        assert reloaded.check_mute("playerthree", now + 1_000i64) is .Some(_)
+        let hist = apply_moderation_store(mut reloaded, "history", "PlayerThree", 0i64, "", "ModOne", "", now + 1_000i64)
+        assert hist.ok && hist.suppress_notify && hist.reply_override.len() == 4u64
+        assert !reloaded.dirty
+        assert flush_moderation_store(mut reloaded, path) is .Ok(false)
+        assert read_test_mod_file(path) == "SENTINEL"
+
+        // Expiry mutation marks dirty and persists deactivation once.
+        assert reloaded.check_ban("playertwo", "", now + 600_000i64) is .None
+        assert reloaded.dirty
+        assert flush_moderation_store(mut reloaded, path) is .Ok(true)
+        assert !reloaded.dirty
+        let (after_exp, exp_err) = load_moderation_store_checked(true, path)
+        assert exp_err.is_empty() && !after_exp.dirty
+        assert after_exp.check_ban("playertwo", "", now + 1_000i64) is .None
+        assert after_exp.check_ban("playerone", "", now + 1_000i64) is .Some(_)
+    }
+}
+
+test "moderation disk retains dirty state on failed or invalid writes" {
+    provide { std.sys.MemFs } {
+        let path = "mod/store.json"
+        let now = 1_700_000_000_000i64
+        let store = xb_proxy_addons.ModerationStore.new(true)
+        let _ = apply_moderation_store(mut store, "ban", "PlayerOne", 0i64, "rule", "ModOne", "", now)
+        assert store.dirty
+
+        // Empty and directory-trailing paths must not clear dirty state.
+        assert flush_moderation_store(mut store, "") is .Ok(false)
+        assert store.dirty
+        assert flush_moderation_store(mut store, "mod/dir/") is .Err(_)
+        assert store.dirty
+
+        // Successful retry flushes the retained mutation without data loss.
+        assert flush_moderation_store(mut store, path) is .Ok(true)
+        assert !store.dirty
+        let saved_before = read_test_mod_file(path)
+        assert saved_before.contains("PlayerOne")
+
+        // Oversized payload is refused without corrupting the existing valid file.
+        let chunk = "a"
+        for _ in 0u64..10u64 {
+            let copy = chunk.clone()
+            chunk.push(copy)
+        }
+        let big_buf = std.bytes.Bytes.with_capacity(xb_proxy_addons.MAX_PUNISHMENTS_BYTES + 1024u64)
+        for _ in 0u64..4097u64 {
+            big_buf.push_str(chunk)
+        }
+        let oversized = big_buf.to_str() ?? ""
+        assert oversized.len() > xb_proxy_addons.MAX_PUNISHMENTS_BYTES
+        assert write_moderation_json_atomic(path, oversized) is .Err(_)
+        assert read_test_mod_file(path) == saved_before
+
+        // Malformed file reports a path-only error and starts clean.
+        write_test_mod_file("mod/broken.json", "{not-json")
+        let (broken, broken_err) = load_moderation_store_checked(true, "mod/broken.json")
+        assert !broken_err.is_empty() && broken.records.len() == 0u64 && !broken.dirty
+    }
+}
+
+test "apply_moderation_store handles disabled, direct actions, history, and unknown verbs" {
+    let now = 1_700_000_000_000i64
+    let disabled = xb_proxy_addons.ModerationStore.new(false)
+    let kick_off = apply_moderation_store(mut disabled, "kick", "PlayerOne", 0i64, "bye", "ModOne", "", now)
+    assert kick_off.ok && !kick_off.suppress_notify && !disabled.dirty
+    let ban_off = apply_moderation_store(mut disabled, "ban", "PlayerOne", 0i64, "nope", "ModOne", "", now)
+    assert !ban_off.ok && ban_off.suppress_notify && !disabled.dirty
+    let list_off = apply_moderation_store(mut disabled, "banlist", "1", 0i64, "", "ModOne", "", now)
+    assert !list_off.ok && list_off.suppress_notify && !disabled.dirty
+
+    let store = xb_proxy_addons.ModerationStore.new(true)
+    let ip_res = apply_moderation_store(mut store, "banip", "::ffff:198.51.100.7", 0i64, "alt", "ModOne", "", now)
+    assert ip_res.ok && !ip_res.suppress_notify
+    assert ip_res.kick_ip == "198.51.100.7"
+    assert ip_res.disconnect_msg.contains("alt")
+
+    let miss_unban = apply_moderation_store(mut store, "unban", "Nobody", 0i64, "", "ModOne", "", now)
+    assert !miss_unban.ok && miss_unban.suppress_notify
+    let miss_unmute = apply_moderation_store(mut store, "unmute", "Nobody", 0i64, "", "ModOne", "", now)
+    assert !miss_unmute.ok && miss_unmute.suppress_notify
+
+    let chk = apply_moderation_store(mut store, "baninfo", "198.51.100.7", 0i64, "", "ModOne", "", now)
+    assert chk.ok && chk.suppress_notify && chk.reply_override.len() == 4u64
+    let hist = apply_moderation_store(mut store, "history", "198.51.100.7", 0i64, "", "ModOne", "", now)
+    assert hist.ok && hist.suppress_notify && hist.reply_override.len() == 2u64
+
+    store.dirty = false
+    let unknown = apply_moderation_store(mut store, "not_a_mod_verb", "PlayerOne", 0i64, "", "ModOne", "", now)
+    assert !unknown.ok && unknown.suppress_notify && unknown.kick_ip.is_empty() && !store.dirty
+    assert unknown.reply_override.len() == 1u64
+}
+
+test "apply_moderation_store routes moderation_extra verbs with suppression and kick effects" {
+    provide { std.sys.MemFs } {
+        let path = "mod/extra.json"
+        let now = 1_700_000_000_000i64
+        let store = xb_proxy_addons.ModerationStore.new(true)
+
+        let tip = apply_moderation_store(mut store, "tempipban", "PlayerOne", 600_000i64, "spam", "ModOne", "198.51.100.42", now)
+        assert tip.ok && !tip.suppress_notify
+        assert tip.kick_ip == "198.51.100.42"
+        assert tip.disconnect_msg.contains("spam") && tip.disconnect_msg.contains("10m")
+        assert store.dirty
+        assert store.check_ban("Other", "198.51.100.42", now + 1_000i64) is .Some(_)
+
+        let tcidr = apply_moderation_store(mut store, "tempipban", "203.0.113.0/24", 300_000i64, "range", "ModOne", "", now)
+        assert tcidr.ok && !tcidr.suppress_notify
+        assert tcidr.kick_ip == "203.0.113.0/24"
+        assert tcidr.disconnect_msg.contains("range")
+
+        let tw = apply_moderation_store(mut store, "tempwarn", "PlayerTwo", 300_000i64, "caps", "ModOne", "", now)
+        assert tw.ok && !tw.suppress_notify
+        assert tw.kick_ip.is_empty() && tw.target_notice.len() > 0u64
+
+        // Staff notes and metadata stay suppressed from notifications.
+        let note_res = apply_moderation_store(mut store, "note", "PlayerThree", 0i64, "private staff note", "ModOne", "", now)
+        assert note_res.ok && note_res.suppress_notify && note_res.kick_ip.is_empty() && note_res.target_notice.is_empty()
+        assert note_res.reply_override.len() > 0u64
+
+        assert flush_moderation_store(mut store, path) is .Ok(true)
+        assert !store.dirty
+
+        // Read-only queries stay clean and suppressed.
+        let list_res = apply_moderation_store(mut store, "banlist", "1", 0i64, "", "ModOne", "", now + 1_000i64)
+        assert list_res.ok && list_res.suppress_notify && list_res.kick_ip.is_empty() && list_res.disconnect_msg.is_empty() && list_res.target_notice.is_empty()
+        assert !store.dirty && list_res.reply_override.len() > 0u64
+
+        let notes_res = apply_moderation_store(mut store, "notes", "PlayerThree", 0i64, "", "ModOne", "", now + 1_000i64)
+        assert notes_res.ok && notes_res.suppress_notify && !store.dirty && notes_res.reply_override.len() > 0u64
+
+        let alts_res = apply_moderation_store(mut store, "alts", "198.51.100.42", 0i64, "", "ModOne", "198.51.100.42", now + 1_000i64)
+        assert alts_res.suppress_notify && alts_res.kick_ip.is_empty() && alts_res.disconnect_msg.is_empty() && alts_res.target_notice.is_empty() && !store.dirty
+
+        let dn_res = apply_moderation_store(mut store, "delnote", "9999", 0i64, "", "ModOne", "", now + 1_000i64)
+        assert dn_res.suppress_notify && dn_res.kick_ip.is_empty() && dn_res.disconnect_msg.is_empty() && dn_res.target_notice.is_empty()
+        let uw_res = apply_moderation_store(mut store, "unwarn", "NoSuchPlayer", 0i64, "", "ModOne", "", now + 1_000i64)
+        assert uw_res.suppress_notify && uw_res.kick_ip.is_empty() && uw_res.disconnect_msg.is_empty() && uw_res.target_notice.is_empty()
+        let cr_res = apply_moderation_store(mut store, "change-reason", "9999", 0i64, "updated", "ModOne", "", now + 1_000i64)
+        assert cr_res.suppress_notify && cr_res.kick_ip.is_empty() && cr_res.disconnect_msg.is_empty() && cr_res.target_notice.is_empty()
+
+        // Persisted tempipban and CIDR records survive restart and expire cleanly.
+        let (reloaded, rel_err) = load_moderation_store_checked(true, path)
+        assert rel_err.is_empty() && !reloaded.dirty
+        assert reloaded.check_ban("Other", "::ffff:198.51.100.42", now + 1_000i64) is .Some(_)
+        assert reloaded.check_ban("Other", "203.0.113.99", now + 1_000i64) is .Some(_)
+        assert reloaded.check_ban("Other", "198.51.100.42", now + 601_000i64) is .None
+        assert reloaded.check_ban("Other", "203.0.113.99", now + 301_000i64) is .None
+    }
+}

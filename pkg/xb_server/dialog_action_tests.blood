@@ -1,0 +1,440 @@
+/// Consumer-visible tests for MC 26.4 (protocol 779) dialog JSON encoding,
+/// registry references, invalid input rejection (no chat substitute), and
+/// owner-sensitive `handle_hot_dialog_click` security/routing invariants.
+namespace xb_server
+
+priv fn dlg_test_kv_show(ctx: xb_api.HotPluginContext, key: str) -> str {
+    match ctx.kv.lookup(key) {
+        .Some(v) => if v.is_empty() { "<empty>" } else { v },
+        .None => "<unset>",
+    }
+}
+
+priv fn dlg_test_mock_dispatch(fn_ptr: u64, ctx_handle: u64) -> i32 {
+    std.hot.with_box_mut<xb_api.HotPluginContext, i32>(ctx_handle) { mut ctx =>
+        let me = if fn_ptr == 301u64 {
+            "alpha"
+        } else if fn_ptr == 302u64 {
+            "beta"
+        } else {
+            ""
+        }
+        if ctx.event_kind == xb_api.HOT_EVENT_DIALOG_RESPONSE && !me.is_empty() {
+            let aid = ctx.actor_id
+            let ch_name = xb_api.own_str(ctx.channel)
+            let prev = ctx.counters.lookup("clicks") ?? 0i64
+            ctx.counters.insert(xb_api.own_str("clicks"), prev + 1i64)
+            ctx.kv.insert(xb_api.own_str("last.plug"), xb_api.own_str(ctx.plugin_name))
+            ctx.kv.insert(xb_api.own_str("last.sender"), xb_api.own_str(ctx.target_name))
+            ctx.kv.insert(xb_api.own_str("last.channel"), xb_api.own_str(ch_name))
+            ctx.kv.insert(xb_api.own_str("last.text"), xb_api.own_str(ctx.text_arg))
+            ctx.kv.insert(xb_api.own_str("last.aid"), "$aid")
+            ctx.kv.insert(xb_api.own_str("last.aname"), xb_api.own_str(ctx.actor_name))
+            ctx.kv.insert(xb_api.own_str("last.auuid"), xb_api.own_str(ctx.actor_uuid))
+            ctx.kv.insert(xb_api.own_str("last.aop"), "${ctx.actor_op_level}")
+            ctx.kv.insert(xb_api.own_str("last.world"), xb_api.own_str(ctx.world_name))
+            ctx.emit_message(aid, "ok:$me:$ch_name")
+            if me == "alpha" && ch_name == "alpha:ui/save" {
+                ctx.actions.push(.GuestMessage {
+                    owner: xb_api.own_str("alpha"),
+                    recipient: xb_api.own_str("beta"),
+                    actor: aid,
+                    channel: xb_api.own_str("forbidden"),
+                    text: xb_api.own_str("must_drop"),
+                })
+            }
+        } else if ctx.event_kind == xb_api.HOT_EVENT_GUEST_MESSAGE && !me.is_empty() {
+            let prev_gm = ctx.counters.lookup("guest_msgs") ?? 0i64
+            ctx.counters.insert(xb_api.own_str("guest_msgs"), prev_gm + 1i64)
+        } else if ctx.event_kind == xb_api.HOT_EVENT_COMMAND && !me.is_empty() {
+            if ctx.text_arg.starts_with("dlg_probe_$me ") {
+                let prefix_len = 11u64 + me.len()
+                let actor = ctx.text_arg[prefix_len..ctx.text_arg.len()]
+                let own = dlg_test_kv_show(ctx, "host.dialog.$actor.owner")
+                let did = dlg_test_kv_show(ctx, "host.dialog.$actor.id")
+                let pay = dlg_test_kv_show(ctx, "host.dialog.$actor.payload")
+                let seq = dlg_test_kv_show(ctx, "host.dialog.$actor.seq")
+                let plug = dlg_test_kv_show(ctx, "last.plug")
+                let sender = dlg_test_kv_show(ctx, "last.sender")
+                let ch = dlg_test_kv_show(ctx, "last.channel")
+                let txt = dlg_test_kv_show(ctx, "last.text")
+                let aid = dlg_test_kv_show(ctx, "last.aid")
+                let aname = dlg_test_kv_show(ctx, "last.aname")
+                let auuid = dlg_test_kv_show(ctx, "last.auuid")
+                let aop = dlg_test_kv_show(ctx, "last.aop")
+                let world = dlg_test_kv_show(ctx, "last.world")
+                let cnt = ctx.counters.lookup("clicks") ?? 0i64
+                let gm = ctx.counters.lookup("guest_msgs") ?? 0i64
+                ctx.reply_text = xb_api.own_str("$me|clicks=$cnt|gm=$gm|plug=$plug|sender=$sender|ch=$ch|txt=$txt|aid=$aid|aname=$aname|auuid=$auuid|aop=$aop|world=$world|own=$own|id=$did|pay=$pay|seq=$seq")
+                ctx.handled_command = true
+            }
+        }
+        xb_api.HOT_RET_ALLOW
+    }
+}
+
+layer HotLoader.DialogMock: xb_plugins.HotLoader {
+    fn open(path: str) -> u64 {
+        if path == "sim://dialog_alpha.so" { 301u64 }
+        else if path == "sim://dialog_beta.so" { 302u64 }
+        else { 0u64 }
+    }
+    fn abi_version(lib: u64) -> u32 {
+        if lib == 301u64 || lib == 302u64 { xb_api.HOT_ABI_VERSION } else { 0u32 }
+    }
+    fn resolve_on_event(lib: u64) -> u64 { lib }
+    fn invoke_on_event(fn_ptr: u64, ctx_handle: u64) -> i32 { dlg_test_mock_dispatch(fn_ptr, ctx_handle) }
+    fn invoke_unguarded(fn_ptr: u64, ctx_handle: u64) -> i32 { dlg_test_mock_dispatch(fn_ptr, ctx_handle) }
+    fn close(_lib: u64) -> i32 { 0i32 }
+    fn last_error() -> str { "" }
+}
+
+priv fn dlg_test_decode_inline(pkts: [(i32, Vec<u8>)]) -> Option<xb_nbt.NbtCompound> {
+    for i in 0..pkts.len() {
+        let (pid, payload) = pkts[i]
+        if pid == xb_proto.PLAY_CB_SHOW_DIALOG {
+            let r = xb_proto.PacketReader.new(payload.view_of())
+            let holder = try { r.read_varint()? } catch { err => { let _ = err; -1 } }
+            if holder == 0 {
+                let tag_opt: Option<xb_nbt.NbtTag> = try {
+                    .Some(r.read_nbt_network_tag()?)
+                } catch {
+                    err => { let _ = err; .None },
+                }
+                if tag_opt is .Some(.Compound(c)) {
+                    return .Some(move c)
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn dlg_test_decode_ref(pkts: [(i32, Vec<u8>)]) -> Option<i32> {
+    for i in 0..pkts.len() {
+        let (pid, payload) = pkts[i]
+        if pid == xb_proto.PLAY_CB_SHOW_DIALOG {
+            let r = xb_proto.PacketReader.new(payload.view_of())
+            let holder = try { r.read_varint()? } catch { err => { let _ = err; 0 } }
+            if holder > 0 {
+                return .Some(holder - 1)
+            }
+        }
+    }
+    .None
+}
+
+priv fn dlg_test_has_chat(pkts: [(i32, Vec<u8>)]) -> bool {
+    for i in 0..pkts.len() {
+        let (pid, _) = pkts[i]
+        if pid == xb_proto.PLAY_CB_SYSTEM_CHAT {
+            return true
+        }
+    }
+    false
+}
+
+priv fn dlg_test_first_chat(pkts: [(i32, Vec<u8>)]) -> str {
+    for i in 0..pkts.len() {
+        let (pid, payload) = pkts[i]
+        if pid == xb_proto.PLAY_CB_SYSTEM_CHAT {
+            let tag_opt: Option<xb_nbt.NbtTag> = try {
+                let r = xb_proto.PacketReader.new(payload.view_of())
+                .Some(r.read_nbt_network_tag()?)
+            } catch {
+                err => { let _ = err; .None },
+            }
+            if tag_opt is .Some(.String(s)) {
+                return s
+            }
+        }
+    }
+    ""
+}
+
+priv fn dlg_test_probe(
+    mut srv: ServerState,
+    hub: std.sync.Shared<std.sync.Mutex<xb_net.LoopbackHub>>,
+    conn: xb_net.ConnId,
+    owner: str,
+) -> str needs { xb_net.NetTransport, xb_plugins.HotLoader } {
+    let snap_opt: Option<xb_api.PlayerSnapshot> = match srv.sessions.get_view(conn.raw) {
+        .Some(s) => .Some(player_snapshot_from_session(s)),
+        .None => .None,
+    }
+    let .Some(snap) = snap_opt else { return "" }
+    let _ = test_drain_packets(hub, conn)
+    let _ = dispatch_plugin_command(mut srv, snap, "dlg_probe_$owner ${conn.raw}")
+    let pkts = test_drain_packets(hub, conn)
+    dlg_test_first_chat(pkts.view_of())
+}
+
+priv fn dlg_test_encode_nbt(tag: xb_nbt.NbtTag) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    let enc_ok = try {
+        xb_nbt.encode_network_tag(tag, mut out)?
+        true
+    } catch {
+        err => {
+            let _ = err
+            false
+        },
+    }
+    assert enc_ok
+    std.bytes.Bytes.into_vec(move out)
+}
+
+test "send_hot_dialog emits protocol 779 inline NBT with vanilla defaults and compaction" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    dlg_test_inline(hub, hub_lay)
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+priv fn dlg_test_inline(
+    hub: std.sync.Shared<std.sync.Mutex<xb_net.LoopbackHub>>,
+    hub_lay: std.sync.Shared<std.sync.Mutex<xb_net.LoopbackHub>>,
+) {
+    let srv = ServerState.minimal(ServerConfig.default())
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let alice = join_offline_player(mut srv, hub, "Alice")
+        let _ = test_drain_packets(hub, alice)
+
+        let json = r#"{"type":"multi_action","title":{"text":"Menu"},"after_action":"none","pause":false,"body":[{"type":"item","item":{"id":"paper","count":2},"description":{"contents":{"text":"desc"},"width":200}}],"inputs":[{"key":"flag","type":"boolean","label":{"text":"On"},"initial":true},{"key":"mode","type":"single_option","label":"Mode","options":["on",{"id":"off","display":{"text":"OFF"},"initial":true}]}],"actions":[{"label":"Go","width":130,"action":{"type":"dynamic/custom","id":"alpha:ui/go","additions":{"extra":1}}}],"columns":3}"#
+        send_hot_dialog(mut srv, alice.raw, json)
+        let pkts = test_drain_packets(hub, alice)
+        assert !dlg_test_has_chat(pkts.view_of())
+        let root_opt = dlg_test_decode_inline(pkts.view_of())
+        assert root_opt.is_some()
+        let .Some(root) = root_opt else { return }
+        assert root.get_str("type") == .Some("minecraft:multi_action")
+        assert root.get_str("title") == .Some("Menu")
+        assert root.get_str("after_action") == .Some("none")
+        assert root.get_byte("pause") == .Some(0i8)
+        assert !root.contains("can_close_with_escape")
+        assert root.get_int("columns") == .Some(3)
+        // Single body element compacts to compound instead of 1-item list.
+        let body_opt = root.get_compound("body")
+        assert body_opt.is_some()
+        let .Some(body_c) = body_opt else { return }
+        assert body_c.get_str("type") == .Some("minecraft:item")
+        let desc_opt = body_c.get_compound("description")
+        assert desc_opt.is_some()
+        let .Some(desc_c) = desc_opt else { return }
+        assert !desc_c.contains("type")
+        assert desc_c.get_str("contents") == .Some("desc")
+        assert !desc_c.contains("width")
+        // Root `type` remains final key in compound order.
+        let root_keys = root.keys_view()
+        assert root_keys[root_keys.len() - 1u64] == "type"
+    }
+}
+
+test "send_hot_dialog resolves minecraft:dialog registry refs and never substitutes chat" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    dlg_test_resolve_refs(hub, hub_lay)
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+priv fn dlg_test_resolve_refs(
+    hub: std.sync.Shared<std.sync.Mutex<xb_net.LoopbackHub>>,
+    hub_lay: std.sync.Shared<std.sync.Mutex<xb_net.LoopbackHub>>,
+) {
+    let srv = ServerState.minimal(ServerConfig.default())
+    let ref_opt: Option<i32> = try {
+        .Some(srv.synced_registries.upsert_entry_nbt("minecraft:dialog", "test:links", .None)?.cast_signed())
+    } catch {
+        err => {
+            let _ = err
+            .None
+        },
+    }
+    assert ref_opt.is_some()
+    let .Some(ref_idx) = ref_opt else { return }
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let alice = join_offline_player(mut srv, hub, "Alice")
+        let _ = test_drain_packets(hub, alice)
+
+        send_hot_dialog(mut srv, alice.raw, r#""test:links""#)
+        let pkts_ok = test_drain_packets(hub, alice)
+        assert !dlg_test_has_chat(pkts_ok.view_of())
+        assert dlg_test_decode_ref(pkts_ok.view_of()) == .Some(ref_idx)
+
+        send_hot_dialog(mut srv, alice.raw, r#"{"dialog":"test:missing"}"#)
+        let pkts_miss = test_drain_packets(hub, alice)
+        assert pkts_miss.is_empty()
+
+        send_hot_dialog(mut srv, alice.raw, r#"{bad json"#)
+        send_hot_dialog(mut srv, alice.raw, r#"{"type":"notice","title":"X","action":{"label":"U","action":{"type":"open_url","url":"javascript:alert(1)"}}}"#)
+        send_hot_dialog(mut srv, alice.raw, r#"{"type":"bogus","title":"X"}"#)
+        let pkts_bad = test_drain_packets(hub, alice)
+        assert pkts_bad.is_empty()
+    }
+}
+
+test "handle_hot_dialog_click enforces owner isolation, payload validation, and no arbitrary commands" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    dlg_test_clicks(hub, hub_lay)
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+priv fn dlg_test_clicks(
+    hub: std.sync.Shared<std.sync.Mutex<xb_net.LoopbackHub>>,
+    hub_lay: std.sync.Shared<std.sync.Mutex<xb_net.LoopbackHub>>,
+) {
+    let srv = ServerState.minimal(ServerConfig.default())
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), HotLoader.DialogMock } {
+        let ld_a = handle_plugin_rcon_command(mut srv, "xload alpha sim://dialog_alpha.so") ?? ""
+        assert ld_a == "Loaded plugin alpha from sim://dialog_alpha.so"
+        let ld_b = handle_plugin_rcon_command(mut srv, "xload beta sim://dialog_beta.so") ?? ""
+        assert ld_b == "Loaded plugin beta from sim://dialog_beta.so"
+        let alice = join_offline_player(mut srv, hub, "Alice")
+        let bob = join_offline_player(mut srv, hub, "Bob")
+        let alice_uuid = match srv.sessions.get_view(alice.raw) {
+            .Some(s) => s.uuid.to_dashed_str(),
+            .None => "",
+        }
+        assert !alice_uuid.is_empty()
+        let _ = test_drain_packets(hub, alice)
+        let _ = test_drain_packets(hub, bob)
+
+        let empty_bytes: Vec<u8> = []
+        let end_bytes: Vec<u8> = [0u8]
+        let trailing_end: Vec<u8> = [0u8, 1u8]
+        let trailing_comp: Vec<u8> = [0x0Au8, 0x00u8, 0xFFu8]
+        let empty_comp_c = xb_nbt.NbtCompound.new()
+        let empty_comp = dlg_test_encode_nbt(.Compound(move empty_comp_c))
+        let bad_cmd_c = xb_nbt.NbtCompound.new()
+        bad_cmd_c.put_str("flag", "true")
+        bad_cmd_c.put_str("command", "op Alice")
+        let bad_cmd = dlg_test_encode_nbt(.Compound(move bad_cmd_c))
+        let bad_static_c = xb_nbt.NbtCompound.new()
+        bad_static_c.put_bool("ok", false)
+        let bad_static = dlg_test_encode_nbt(.Compound(move bad_static_c))
+        let ok_dyn_c = xb_nbt.NbtCompound.new()
+        ok_dyn_c.put_str("flag", "true")
+        ok_dyn_c.put_int("slot", 1)
+        let ok_dyn = dlg_test_encode_nbt(.Compound(move ok_dyn_c))
+        let only_flag_c = xb_nbt.NbtCompound.new()
+        only_flag_c.put_str("flag", "true")
+        let only_flag = dlg_test_encode_nbt(.Compound(move only_flag_c))
+        let raw_json = std.bytes.of_str(r#"{"flag":"true","slot":1}"#)
+        let raw_empty_json = std.bytes.of_str("{}")
+
+        // Unsolicited click before any dialog is shown.
+        assert !handle_hot_dialog_click(mut srv, alice.raw, "alpha:ui/save", empty_comp.view_of())
+        assert !srv.ops.contains("Alice")
+
+        let dlg_alpha = r#"{"type":"multi_action","title":"Alpha","after_action":"none","inputs":[{"key":"flag","type":"boolean","label":"Flag"}],"actions":[{"label":"Save","action":{"type":"dynamic/custom","id":"alpha:ui/save","additions":{"slot":1}}},{"label":"Static","action":{"type":"custom","id":"alpha:ui/static","payload":{"ok":true}}}]}"#
+        assert send_hot_dialog_for_owner(mut srv, "alpha", alice.raw, dlg_alpha)
+        let _ = test_drain_packets(hub, alice)
+
+        // Unknown button id, synthetic command id, injected command key, tampered static payload, raw UTF-8 JSON, and trailing bytes are rejected.
+        assert !handle_hot_dialog_click(mut srv, alice.raw, "beta:ui/save", empty_comp.view_of())
+        assert !handle_hot_dialog_click(mut srv, alice.raw, "xb_dialog_click alpha alpha:ui/save", empty_bytes.view_of())
+        assert !handle_hot_dialog_click(mut srv, alice.raw, "alpha:ui/save", bad_cmd.view_of())
+        assert !handle_hot_dialog_click(mut srv, alice.raw, "alpha:ui/static", bad_static.view_of())
+        assert !handle_hot_dialog_click(mut srv, alice.raw, "alpha:ui/save", raw_json.view_of())
+        assert !handle_hot_dialog_click(mut srv, alice.raw, "alpha:ui/save", raw_empty_json.view_of())
+        assert !handle_hot_dialog_click(mut srv, alice.raw, "alpha:ui/save", trailing_end.view_of())
+        assert !handle_hot_dialog_click(mut srv, alice.raw, "alpha:ui/save", trailing_comp.view_of())
+        assert test_drain_packets(hub, alice).is_empty()
+        assert test_drain_packets(hub, bob).is_empty()
+        assert !srv.ops.contains("Alice")
+
+        // Authorized dynamic click delivers HOT_EVENT_DIALOG_RESPONSE strictly to alpha,
+        // carries no sender or legacy KV, drops GuestMessage, and sends feedback only to Alice.
+        assert handle_hot_dialog_click(mut srv, alice.raw, "alpha:ui/save", ok_dyn.view_of())
+        let a_pkts1 = test_drain_packets(hub, alice)
+        assert test_count_pkt(a_pkts1.view_of(), xb_proto.PLAY_CB_SYSTEM_CHAT) == 1u64
+        assert dlg_test_first_chat(a_pkts1.view_of()) == "ok:alpha:alpha:ui/save"
+        assert test_drain_packets(hub, bob).is_empty()
+        let a1 = dlg_test_probe(mut srv, hub, alice, "alpha")
+        let b1 = dlg_test_probe(mut srv, hub, alice, "beta")
+        assert a1.contains("alpha|clicks=1|gm=0|plug=alpha|sender=<empty>|ch=alpha:ui/save|")
+        assert a1.contains("flag:\"true\"")
+        assert a1.contains("slot:1")
+        assert a1.contains("|aid=${alice.raw}|aname=Alice|auuid=$alice_uuid|aop=0|world=world|own=<unset>|id=<unset>|pay=<unset>|seq=<unset>")
+        assert b1 == "beta|clicks=0|gm=0|plug=<unset>|sender=<unset>|ch=<unset>|txt=<unset>|aid=<unset>|aname=<unset>|auuid=<unset>|aop=<unset>|world=<unset>|own=<unset>|id=<unset>|pay=<unset>|seq=<unset>"
+
+        assert handle_hot_dialog_click(mut srv, alice.raw, "alpha:ui/static", empty_bytes.view_of())
+        let a_pkts2 = test_drain_packets(hub, alice)
+        assert test_count_pkt(a_pkts2.view_of(), xb_proto.PLAY_CB_SYSTEM_CHAT) == 1u64
+        assert dlg_test_first_chat(a_pkts2.view_of()) == "ok:alpha:alpha:ui/static"
+        assert test_drain_packets(hub, bob).is_empty()
+        assert !srv.ops.contains("Alice")
+        let a2 = dlg_test_probe(mut srv, hub, alice, "alpha")
+        assert a2.contains("alpha|clicks=2|gm=0|plug=alpha|sender=<empty>|ch=alpha:ui/static|txt={ok:1b}|aid=${alice.raw}|aname=Alice|auuid=$alice_uuid|aop=0|world=world|own=<unset>|id=<unset>|pay=<unset>|seq=<unset>")
+
+        assert handle_hot_dialog_click(mut srv, alice.raw, "alpha:ui/static", end_bytes.view_of())
+        let a_pkts3 = test_drain_packets(hub, alice)
+        assert test_count_pkt(a_pkts3.view_of(), xb_proto.PLAY_CB_SYSTEM_CHAT) == 1u64
+        assert dlg_test_first_chat(a_pkts3.view_of()) == "ok:alpha:alpha:ui/static"
+        assert test_drain_packets(hub, bob).is_empty()
+        let a3 = dlg_test_probe(mut srv, hub, alice, "alpha")
+        assert a3.contains("alpha|clicks=3|gm=0|plug=alpha|sender=<empty>|ch=alpha:ui/static|txt={ok:1b}|aid=${alice.raw}|aname=Alice|auuid=$alice_uuid|aop=0|world=world|own=<unset>|id=<unset>|pay=<unset>|seq=<unset>")
+
+        // Replacing with beta's close-on-click dialog blocks alpha's session and dismisses beta after one click.
+        let dlg_beta = r#"{"type":"notice","title":"Beta","after_action":"close","action":{"label":"Done","action":{"type":"custom","id":"beta:ui/done"}}}"#
+        assert send_hot_dialog_for_owner(mut srv, "beta", alice.raw, dlg_beta)
+        let _ = test_drain_packets(hub, alice)
+        assert !handle_hot_dialog_click(mut srv, alice.raw, "alpha:ui/save", only_flag.view_of())
+        assert test_drain_packets(hub, alice).is_empty()
+        assert handle_hot_dialog_click(mut srv, alice.raw, "beta:ui/done", end_bytes.view_of())
+        let b_pkts = test_drain_packets(hub, alice)
+        assert test_count_pkt(b_pkts.view_of(), xb_proto.PLAY_CB_SYSTEM_CHAT) == 1u64
+        assert dlg_test_first_chat(b_pkts.view_of()) == "ok:beta:beta:ui/done"
+        assert test_drain_packets(hub, bob).is_empty()
+        let b2 = dlg_test_probe(mut srv, hub, alice, "beta")
+        assert b2.contains("beta|clicks=1|gm=0|plug=beta|sender=<empty>|ch=beta:ui/done|txt=<empty>|aid=${alice.raw}|aname=Alice|auuid=$alice_uuid|aop=0|world=world|own=<unset>|id=<unset>|pay=<unset>|seq=<unset>")
+        assert !handle_hot_dialog_click(mut srv, alice.raw, "beta:ui/done", end_bytes.view_of())
+        assert test_drain_packets(hub, alice).is_empty()
+
+        // wait_for_response dismisses the dialog after one click.
+        let dlg_wfr = r#"{"type":"notice","title":"W","after_action":"wait_for_response","action":{"label":"Send","action":{"type":"custom","id":"alpha:ui/wfr"}}}"#
+        assert send_hot_dialog_for_owner(mut srv, "alpha", alice.raw, dlg_wfr)
+        let _ = test_drain_packets(hub, alice)
+        assert handle_hot_dialog_click(mut srv, alice.raw, "alpha:ui/wfr", empty_bytes.view_of())
+        let w_pkts = test_drain_packets(hub, alice)
+        assert dlg_test_first_chat(w_pkts.view_of()) == "ok:alpha:alpha:ui/wfr"
+        assert test_drain_packets(hub, bob).is_empty()
+        assert !handle_hot_dialog_click(mut srv, alice.raw, "alpha:ui/wfr", empty_bytes.view_of())
+        assert test_drain_packets(hub, alice).is_empty()
+
+        // Ownerless send resolves loaded namespace owner only.
+        let dlg_ns = r#"{"type":"notice","title":"NS","action":{"label":"Ok","action":{"type":"custom","id":"alpha:ui/ns"}}}"#
+        send_hot_dialog(mut srv, alice.raw, dlg_ns)
+        let _ = test_drain_packets(hub, alice)
+        assert handle_hot_dialog_click(mut srv, alice.raw, "alpha:ui/ns", empty_bytes.view_of())
+        let ns_pkts = test_drain_packets(hub, alice)
+        assert dlg_test_first_chat(ns_pkts.view_of()) == "ok:alpha:alpha:ui/ns"
+        assert test_drain_packets(hub, bob).is_empty()
+
+        let dlg_unowned = r#"{"type":"notice","title":"U","action":{"label":"Ok","action":{"type":"custom","id":"ghost:ui/ok"}}}"#
+        send_hot_dialog(mut srv, alice.raw, dlg_unowned)
+        let _ = test_drain_packets(hub, alice)
+        assert !handle_hot_dialog_click(mut srv, alice.raw, "ghost:ui/ok", empty_bytes.view_of())
+        assert test_drain_packets(hub, alice).is_empty()
+
+        // Reloading alpha invalidates an open pre-reload alpha dialog session.
+        assert send_hot_dialog_for_owner(mut srv, "alpha", alice.raw, dlg_alpha)
+        let rld = handle_plugin_rcon_command(mut srv, "xreload alpha") ?? ""
+        assert rld.starts_with("Reloaded plugin alpha")
+        let _ = test_drain_packets(hub, alice)
+        assert !handle_hot_dialog_click(mut srv, alice.raw, "alpha:ui/save", ok_dyn.view_of())
+        assert test_drain_packets(hub, alice).is_empty()
+
+        // Unloading alpha invalidates an open alpha dialog session.
+        send_hot_dialog(mut srv, alice.raw, dlg_ns)
+        let unl = handle_plugin_rcon_command(mut srv, "xunload alpha") ?? ""
+        assert unl == "Unloaded plugin alpha"
+        let _ = test_drain_packets(hub, alice)
+        assert !handle_hot_dialog_click(mut srv, alice.raw, "alpha:ui/ns", empty_bytes.view_of())
+        assert test_drain_packets(hub, alice).is_empty()
+    }
+}

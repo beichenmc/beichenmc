@@ -1,0 +1,956 @@
+/// Java Edition wire primitives and bounded NBT copy helpers shared by the
+/// 763..779 protocol translator.
+namespace xb_via
+
+pub const MAX_INITIAL_CAP: u64 = 4096
+
+/// Safe initial `Vec.with_capacity` bound capped by remaining wire bytes and `MAX_INITIAL_CAP`.
+pub fn bounded_cap(n: u64, remaining: u64, min_elem_bytes: u64) -> u64 {
+    let by_wire = if min_elem_bytes <= 1u64 {
+        remaining
+    } else {
+        remaining / min_elem_bytes
+    }
+    let cap = if n < by_wire { n } else { by_wire }
+    if cap < MAX_INITIAL_CAP { cap } else { MAX_INITIAL_CAP }
+}
+
+@derive(Copy)
+pub struct Reader {
+    priv data: [u8],
+    priv pos: u64,
+}
+
+pub fn Reader.new(data: [u8]) -> Reader {
+    Reader { data, pos: 0 }
+}
+
+pub fn Reader.remaining(r: Reader) -> u64 {
+    if r.pos >= r.data.len() { 0 } else { r.data.len() - r.pos }
+}
+
+pub fn Reader.is_empty(r: Reader) -> bool {
+    r.pos >= r.data.len()
+}
+
+pub fn Reader.offset(r: Reader) -> u64 {
+    r.pos
+}
+
+pub fn Reader.advance(mut r: Reader, n: u64) -> Option<()> {
+    if n > r.remaining() {
+        return .None
+    }
+    r.pos += n
+    .Some(())
+}
+
+pub fn Reader.rest(r: Reader) -> [u8] {
+    if r.pos >= r.data.len() { [] } else { r.data[r.pos..] }
+}
+
+pub fn Reader.slice(r: Reader, start: u64, end: u64) -> [u8] {
+    if start > end || end > r.data.len() { [] } else { r.data[start..end] }
+}
+
+pub fn Reader.slice_from(r: Reader, start: u64) -> [u8] {
+    if start > r.pos || r.pos > r.data.len() { [] } else { r.data[start..r.pos] }
+}
+
+pub fn Reader.peek_u8(r: Reader) -> Option<u8> {
+    if r.pos >= r.data.len() {
+        .None
+    } else {
+        .Some(r.data[r.pos])
+    }
+}
+
+pub fn Reader.read_u8(mut r: Reader) -> Option<u8> {
+    if r.pos >= r.data.len() {
+        return .None
+    }
+    let v = r.data[r.pos]
+    r.pos += 1
+    .Some(v)
+}
+
+pub fn Reader.read_i8(mut r: Reader) -> Option<i8> {
+    .Some(r.read_u8()?.to_i8())
+}
+
+pub fn Reader.read_bool(mut r: Reader) -> Option<bool> {
+    .Some(r.read_u8()? != 0u8)
+}
+
+pub fn Reader.read_u16(mut r: Reader) -> Option<u16> {
+    let b0 = r.read_u8()?.to_u16()
+    let b1 = r.read_u8()?.to_u16()
+    .Some((b0 << 8u16) | b1)
+}
+
+pub fn Reader.read_i16(mut r: Reader) -> Option<i16> {
+    .Some(r.read_u16()?.to_i16())
+}
+
+pub fn Reader.read_u32(mut r: Reader) -> Option<u32> {
+    let b0 = r.read_u8()?.to_u32()
+    let b1 = r.read_u8()?.to_u32()
+    let b2 = r.read_u8()?.to_u32()
+    let b3 = r.read_u8()?.to_u32()
+    .Some((b0 << 24u32) | (b1 << 16u32) | (b2 << 8u32) | b3)
+}
+
+pub fn Reader.read_i32(mut r: Reader) -> Option<i32> {
+    .Some(r.read_u32()?.to_i32())
+}
+
+pub fn Reader.read_u64(mut r: Reader) -> Option<u64> {
+    let b0 = r.read_u8()?.to_u64()
+    let b1 = r.read_u8()?.to_u64()
+    let b2 = r.read_u8()?.to_u64()
+    let b3 = r.read_u8()?.to_u64()
+    let b4 = r.read_u8()?.to_u64()
+    let b5 = r.read_u8()?.to_u64()
+    let b6 = r.read_u8()?.to_u64()
+    let b7 = r.read_u8()?.to_u64()
+    .Some((b0 << 56u64) | (b1 << 48u64) | (b2 << 40u64) | (b3 << 32u64)
+        | (b4 << 24u64) | (b5 << 16u64) | (b6 << 8u64) | b7)
+}
+
+pub fn Reader.read_i64(mut r: Reader) -> Option<i64> {
+    .Some(r.read_u64()?.to_i64())
+}
+
+pub fn Reader.read_f32(mut r: Reader) -> Option<f32> {
+    .Some(std.f32.from_bits(r.read_u32()?))
+}
+
+pub fn Reader.read_f64(mut r: Reader) -> Option<f64> {
+    .Some(std.f64.from_bits(r.read_u64()?))
+}
+
+pub fn Reader.read_bytes(mut r: Reader, n: u64) -> Option<[u8]> {
+    if n > r.remaining() {
+        return .None
+    }
+    let start = r.pos
+    r.pos += n
+    .Some(r.data[start..(start + n)])
+}
+
+pub fn Reader.read_varint(mut r: Reader) -> Option<i32> {
+    loop (i: u64 = 0, shift: u32 = 0, acc: u32 = 0) {
+        if i >= 5u64 {
+            return .None
+        }
+        let b = r.read_u8()?
+        if i == 4u64 && (b & 0xF0u8) != 0u8 {
+            return .None
+        }
+        let next = acc | ((b & 0x7Fu8).to_u32() << shift)
+        if (b & 0x80u8) == 0u8 {
+            break .Some(next.to_i32())
+        }
+        continue(i + 1u64, shift + 7u32, next)
+    }
+}
+
+pub fn Reader.read_varlong(mut r: Reader) -> Option<i64> {
+    loop (i: u64 = 0, shift: u64 = 0, acc: u64 = 0) {
+        if i >= 10u64 {
+            return .None
+        }
+        let b = r.read_u8()?
+        if i == 9u64 && (b & 0xFEu8) != 0u8 {
+            return .None
+        }
+        let next = acc | ((b & 0x7Fu8).to_u64() << shift)
+        if (b & 0x80u8) == 0u8 {
+            break .Some(next.to_i64())
+        }
+        continue(i + 1u64, shift + 7u64, next)
+    }
+}
+
+pub fn Reader.read_count(mut r: Reader, max: u64) -> Option<i32> {
+    let n = r.read_varint()?
+    if n < 0 || n.to_u64() > max {
+        return .None
+    }
+    .Some(n)
+}
+
+pub fn Reader.read_str(mut r: Reader, max_utf16_units: u64) -> Option<str> {
+    let byte_len = r.read_varint()?
+    if byte_len < 0 || byte_len.to_u64() > max_utf16_units * 3u64 {
+        return .None
+    }
+    let raw = r.read_bytes(byte_len.to_u64())?
+    let s = std.text.from_utf8_slice(raw) catch {
+        std.Malformed { .. } => { return .None },
+    }
+    if utf16_units(s) > max_utf16_units {
+        return .None
+    }
+    .Some(s)
+}
+
+pub fn utf16_units(s: str) -> u64 {
+    let units: u64 = 0
+    for c in s.chars() {
+        if c > 0xFFFFu32 {
+            units += 2u64
+        } else {
+            units += 1u64
+        }
+    }
+    units
+}
+
+pub fn Reader.read_uuid_bytes(mut r: Reader) -> Option<Vec<u8>> {
+    let raw = r.read_bytes(16u64)?
+    let out: Vec<u8> = Vec.with_capacity(16u64)
+    out.push_bytes(raw)
+    .Some(out)
+}
+
+pub fn Reader.read_byte_array(mut r: Reader, max_len: u64) -> Option<[u8]> {
+    let len = r.read_varint()?
+    if len < 0 || len.to_u64() > max_len {
+        return .None
+    }
+    r.read_bytes(len.to_u64())
+}
+
+// ---- Writer helpers ----
+
+pub fn push_varint(mut out: std.bytes.Bytes, v: i32) {
+    push_var_u32(mut out, v.cast_unsigned())
+}
+
+pub fn push_var_u32(mut out: std.bytes.Bytes, v: u32) {
+    loop (cur: u32 = v) {
+        let low = (cur & 0x7Fu32).to_u8()
+        let rest = cur >> 7u32
+        if rest == 0u32 {
+            out.push_byte(low)
+            break
+        }
+        out.push_byte(low | 0x80u8)
+        continue(rest)
+    }
+}
+
+pub fn push_varlong(mut out: std.bytes.Bytes, v: i64) {
+    push_var_u64(mut out, v.cast_unsigned())
+}
+
+pub fn push_var_u64(mut out: std.bytes.Bytes, v: u64) {
+    loop (cur: u64 = v) {
+        let low = (cur & 0x7Fu64).to_u8()
+        let rest = cur >> 7u64
+        if rest == 0u64 {
+            out.push_byte(low)
+            break
+        }
+        out.push_byte(low | 0x80u8)
+        continue(rest)
+    }
+}
+
+pub fn push_bool(mut out: std.bytes.Bytes, v: bool) {
+    out.push_byte(if v { 1u8 } else { 0u8 })
+}
+
+pub fn push_i8(mut out: std.bytes.Bytes, v: i8) {
+    out.push_byte(v.to_u8())
+}
+
+pub fn push_u16(mut out: std.bytes.Bytes, v: u16) {
+    out.push_u16_be(v)
+}
+
+pub fn push_i16(mut out: std.bytes.Bytes, v: i16) {
+    out.push_u16_be(v.to_u16())
+}
+
+pub fn push_u32(mut out: std.bytes.Bytes, v: u32) {
+    out.push_u32_be(v)
+}
+
+pub fn push_i32(mut out: std.bytes.Bytes, v: i32) {
+    out.push_u32_be(v.cast_unsigned())
+}
+
+pub fn push_u64(mut out: std.bytes.Bytes, v: u64) {
+    out.push_u64_be(v)
+}
+
+pub fn push_i64(mut out: std.bytes.Bytes, v: i64) {
+    out.push_u64_be(v.cast_unsigned())
+}
+
+pub fn push_f32(mut out: std.bytes.Bytes, v: f32) {
+    out.push_u32_be(std.f32.to_bits(v))
+}
+
+pub fn push_f64(mut out: std.bytes.Bytes, v: f64) {
+    out.push_u64_be(std.f64.to_bits(v))
+}
+
+pub fn push_str(mut out: std.bytes.Bytes, s: str) {
+    push_varint(mut out, s.len().to_i32())
+    out.push_str(s)
+}
+
+pub fn push_byte_array(mut out: std.bytes.Bytes, xs: [u8]) {
+    push_varint(mut out, xs.len().to_i32())
+    out.push_bytes(xs)
+}
+
+pub fn push_uuid_nil(mut out: std.bytes.Bytes) {
+    for _ in 0..16u64 {
+        out.push_byte(0u8)
+    }
+}
+
+pub fn finish(move out: std.bytes.Bytes) -> Vec<u8> {
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn packet_with_id(id: i32) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(64u64)
+    push_varint(mut out, id)
+    out
+}
+
+pub fn empty_bytes() -> [u8] {
+    []
+}
+
+pub fn wrap_packet(id: i32, body: [u8]) -> Vec<u8> {
+    let out = packet_with_id(id)
+    out.push_bytes(body)
+    finish(move out)
+}
+
+pub fn copy_varint(mut r: Reader, mut out: std.bytes.Bytes) -> Option<i32> {
+    let v = r.read_varint()?
+    push_varint(mut out, v)
+    .Some(v)
+}
+
+/// Decode one VarInt while copying its exact consumed wire bytes to `out`.
+pub fn copy_raw_varint(mut r: Reader, mut out: std.bytes.Bytes) -> Option<i32> {
+    let start = r.offset()
+    let v = r.read_varint()?
+    out.push_bytes(r.slice_from(start))
+    .Some(v)
+}
+
+pub fn copy_bytes(mut r: Reader, mut out: std.bytes.Bytes, n: u64) -> Option<()> {
+    let xs = r.read_bytes(n)?
+    out.push_bytes(xs)
+    .Some(())
+}
+
+pub fn copy_str(mut r: Reader, mut out: std.bytes.Bytes, max_units: u64) -> Option<()> {
+    let s = r.read_str(max_units)?
+    push_str(mut out, s)
+    .Some(())
+}
+
+pub fn copy_byte_array(mut r: Reader, mut out: std.bytes.Bytes, max_len: u64) -> Option<()> {
+    let xs = r.read_byte_array(max_len)?
+    push_byte_array(mut out, xs)
+    .Some(())
+}
+
+// ---- NBT copy with 763 named-root <-> 764+ nameless-root framing ----
+
+pub fn ver_has_nameless_nbt(proto: u32) -> bool {
+    proto >= 764u32
+}
+
+pub fn ver_has_config_phase(proto: u32) -> bool {
+    proto >= 764u32
+}
+
+pub fn ver_has_nbt_text(proto: u32) -> bool {
+    proto >= 765u32
+}
+
+pub fn ver_has_data_components(proto: u32) -> bool {
+    proto >= 766u32
+}
+
+/// Copy one network NBT tag from `r` to `out`, converting named (`763`) to
+/// nameless (`764+`) root framing or vice versa. When both versions share the
+/// same root framing, exact consumed wire bytes (including any `763` root name)
+/// are preserved verbatim.
+pub fn copy_nbt_ver(mut r: Reader, mut out: std.bytes.Bytes, src: u32, dst: u32) -> Option<()> {
+    let start = r.offset()
+    let tag = r.read_u8()?
+    if tag == 0u8 {
+        out.push_byte(0u8)
+        return .Some(())
+    }
+    let src_named = !ver_has_nameless_nbt(src)
+    let dst_named = !ver_has_nameless_nbt(dst)
+    if src_named == dst_named {
+        if src_named {
+            let _ = read_nbt_short_string(mut r)?
+        }
+        skip_nbt_payload(mut r, tag, 0u64)?
+        out.push_bytes(r.slice_from(start))
+        return .Some(())
+    }
+    if src_named {
+        let _ = read_nbt_short_string(mut r)?
+    }
+    out.push_byte(tag)
+    if dst_named {
+        write_nbt_short_string(mut out, "")
+    }
+    copy_nbt_payload(mut r, mut out, tag, 0u64)
+}
+
+/// Copy one anonymous network NBT tag (`764+` nameless root framing) verbatim.
+pub fn copy_nbt(mut r: Reader, mut out: std.bytes.Bytes) -> Option<()> {
+    copy_nbt_ver(mut r, mut out, 764u32, 764u32)
+}
+
+/// Copy one `Option<Tag>` (`bool` + anonymous network NBT) verbatim.
+pub fn copy_opt_nbt(mut r: Reader, mut out: std.bytes.Bytes) -> Option<()> {
+    let present = r.read_bool()?
+    push_bool(mut out, present)
+    if present {
+        copy_nbt(mut r, mut out)?
+    }
+    .Some(())
+}
+
+/// Copy one `Option<Tag>` converting between `763` named and `764+` nameless NBT framing.
+pub fn copy_opt_nbt_ver(mut r: Reader, mut out: std.bytes.Bytes, src: u32, dst: u32) -> Option<()> {
+    let present = r.read_bool()?
+    push_bool(mut out, present)
+    if present {
+        copy_nbt_ver(mut r, mut out, src, dst)?
+    }
+    .Some(())
+}
+
+/// Read one wire NBT tag using `ver`'s exact root framing (`763` named, `764+` nameless).
+pub fn read_nbt_ver(mut r: Reader, ver: u32) -> Option<NbtVal> {
+    nbt_read(mut r, ver_has_nameless_nbt(ver))
+}
+
+/// Write one wire NBT tag using `ver`'s exact root framing (`763` named, `764+` nameless).
+pub fn write_nbt_ver(mut out: std.bytes.Bytes, v: NbtVal, ver: u32) {
+    nbt_write(mut out, v, ver_has_nameless_nbt(ver))
+}
+
+/// Copy a `HolderSet` (IDSet): `VarInt type`; if `0` -> tag identifier; else
+/// `type - 1` VarInt IDs remapped via `maps` when `kind` is `.Some(k)`.
+pub fn translate_id_set(
+    maps: Mappings,
+    mut r: Reader,
+    mut out: std.bytes.Bytes,
+    src: u32,
+    dst: u32,
+    kind: Option<u32>,
+) -> Option<()> {
+    let tag_or_len = r.read_varint()?
+    if tag_or_len == 0i32 {
+        push_varint(mut out, 0i32)
+        copy_str(mut r, mut out, 32767u64)?
+        return .Some(())
+    }
+    if tag_or_len < 1i32 || tag_or_len > 65537i32 {
+        return .None
+    }
+    let count = (tag_or_len - 1i32).to_u64()
+    let mapped: Vec<i32> = Vec.with_capacity(bounded_cap(count, r.remaining(), 1u64))
+    for _ in 0u64..count {
+        let id = r.read_varint()?
+        if kind is .Some(k) {
+            if maps.map_registry(k, src, dst, id) is .Some(m) {
+                mapped.push(m)
+            }
+        } else {
+            mapped.push(id)
+        }
+    }
+    if mapped.len() > 65536u64 {
+        return .None
+    }
+    push_varint(mut out, (mapped.len() + 1u64).to_i32())
+    for i in 0u64..mapped.len() {
+        push_varint(mut out, mapped[i])
+    }
+    .Some(())
+}
+
+fn read_nbt_short_string(mut r: Reader) -> Option<[u8]> {
+    let len = r.read_u16()?.to_u64()
+    r.read_bytes(len)
+}
+
+fn write_nbt_short_string(mut out: std.bytes.Bytes, s: str) {
+    out.push_u16_be(s.len().to_u16())
+    out.push_str(s)
+}
+
+fn copy_nbt_string(mut r: Reader, mut out: std.bytes.Bytes) -> Option<()> {
+    let len = r.read_u16()?.to_u64()
+    let xs = r.read_bytes(len)?
+    out.push_u16_be(len.to_u16())
+    out.push_bytes(xs)
+    .Some(())
+}
+
+pub fn copy_nbt_payload(mut r: Reader, mut out: std.bytes.Bytes, tag: u8, depth: u64) -> Option<()> {
+    if depth > 64u64 {
+        return .None
+    }
+    if tag == 1u8 {
+        let xs = r.read_bytes(1u64)?
+        out.push_bytes(xs)
+    } else if tag == 2u8 {
+        let xs = r.read_bytes(2u64)?
+        out.push_bytes(xs)
+    } else if tag == 3u8 {
+        let xs = r.read_bytes(4u64)?
+        out.push_bytes(xs)
+    } else if tag == 4u8 {
+        let xs = r.read_bytes(8u64)?
+        out.push_bytes(xs)
+    } else if tag == 5u8 {
+        let xs = r.read_bytes(4u64)?
+        out.push_bytes(xs)
+    } else if tag == 6u8 {
+        let xs = r.read_bytes(8u64)?
+        out.push_bytes(xs)
+    } else if tag == 7u8 {
+        let n = r.read_i32()?
+        if n < 0 || n.to_u64() > 16777216u64 {
+            return .None
+        }
+        let xs = r.read_bytes(n.to_u64())?
+        push_i32(mut out, n)
+        out.push_bytes(xs)
+    } else if tag == 8u8 {
+        copy_nbt_string(mut r, mut out)?
+    } else if tag == 9u8 {
+        let elem = r.read_u8()?
+        let n = r.read_i32()?
+        if n < 0 || n.to_u64() > 1048576u64 {
+            return .None
+        }
+        out.push_byte(elem)
+        push_i32(mut out, n)
+        if elem == 0u8 && n != 0 {
+            return .None
+        }
+        for _ in 0..n.to_u64() {
+            copy_nbt_payload(mut r, mut out, elem, depth + 1u64)?
+        }
+    } else if tag == 10u8 {
+        loop {
+            let child = r.read_u8()?
+            out.push_byte(child)
+            if child == 0u8 {
+                break
+            }
+            let len = r.read_u16()?.to_u64()
+            let name = r.read_bytes(len)?
+            out.push_u16_be(len.to_u16())
+            out.push_bytes(name)
+            copy_nbt_payload(mut r, mut out, child, depth + 1u64)?
+        }
+    } else if tag == 11u8 {
+        let n = r.read_i32()?
+        if n < 0 || n.to_u64() > 4194304u64 {
+            return .None
+        }
+        let xs = r.read_bytes(n.to_u64() * 4u64)?
+        push_i32(mut out, n)
+        out.push_bytes(xs)
+    } else if tag == 12u8 {
+        let n = r.read_i32()?
+        if n < 0 || n.to_u64() > 2097152u64 {
+            return .None
+        }
+        let xs = r.read_bytes(n.to_u64() * 8u64)?
+        push_i32(mut out, n)
+        out.push_bytes(xs)
+    } else {
+        return .None
+    }
+    .Some(())
+}
+
+/// Skip one network NBT tag using the source version's root framing.
+pub fn skip_nbt_ver(mut r: Reader, src: u32) -> Option<()> {
+    let tag = r.read_u8()?
+    if tag == 0u8 {
+        return .Some(())
+    }
+    if !ver_has_nameless_nbt(src) {
+        let _ = read_nbt_short_string(mut r)?
+    }
+    skip_nbt_payload(mut r, tag, 0u64)
+}
+
+pub fn skip_nbt_payload(mut r: Reader, tag: u8, depth: u64) -> Option<()> {
+    if depth > 64u64 {
+        return .None
+    }
+    if tag == 1u8 {
+        let _ = r.read_bytes(1u64)?
+    } else if tag == 2u8 {
+        let _ = r.read_bytes(2u64)?
+    } else if tag == 3u8 {
+        let _ = r.read_bytes(4u64)?
+    } else if tag == 4u8 {
+        let _ = r.read_bytes(8u64)?
+    } else if tag == 5u8 {
+        let _ = r.read_bytes(4u64)?
+    } else if tag == 6u8 {
+        let _ = r.read_bytes(8u64)?
+    } else if tag == 7u8 {
+        let n = r.read_i32()?
+        if n < 0 || n.to_u64() > 16777216u64 {
+            return .None
+        }
+        let _ = r.read_bytes(n.to_u64())?
+    } else if tag == 8u8 {
+        let len = r.read_u16()?.to_u64()
+        let _ = r.read_bytes(len)?
+    } else if tag == 9u8 {
+        let elem = r.read_u8()?
+        let n = r.read_i32()?
+        if n < 0 || n.to_u64() > 1048576u64 || (elem == 0u8 && n != 0) {
+            return .None
+        }
+        for _ in 0..n.to_u64() {
+            skip_nbt_payload(mut r, elem, depth + 1u64)?
+        }
+    } else if tag == 10u8 {
+        loop {
+            let child = r.read_u8()?
+            if child == 0u8 {
+                break
+            }
+            let len = r.read_u16()?.to_u64()
+            let _ = r.read_bytes(len)?
+            skip_nbt_payload(mut r, child, depth + 1u64)?
+        }
+    } else if tag == 11u8 {
+        let n = r.read_i32()?
+        if n < 0 || n.to_u64() > 4194304u64 {
+            return .None
+        }
+        let _ = r.read_bytes(n.to_u64() * 4u64)?
+    } else if tag == 12u8 {
+        let n = r.read_i32()?
+        if n < 0 || n.to_u64() > 2097152u64 {
+            return .None
+        }
+        let _ = r.read_bytes(n.to_u64() * 8u64)?
+    } else {
+        return .None
+    }
+    .Some(())
+}
+
+// ---- Structured NBT values (for registry codecs and legacy item conversion) ----
+
+pub enum NbtVal {
+    End
+    Byte(i8)
+    Short(i16)
+    Int(i32)
+    Long(i64)
+    Float(f32)
+    Double(f64)
+    Bytes(Vec<u8>)
+    Str(str)
+    List(Vec<NbtVal>)
+    Comp(Vec<(str, NbtVal)>)
+    Ints(Vec<i32>)
+    Longs(Vec<i64>)
+}
+
+pub fn nbt_tag(v: NbtVal) -> u8 {
+    match v {
+        .End => 0u8,
+        .Byte(_) => 1u8,
+        .Short(_) => 2u8,
+        .Int(_) => 3u8,
+        .Long(_) => 4u8,
+        .Float(_) => 5u8,
+        .Double(_) => 6u8,
+        .Bytes(_) => 7u8,
+        .Str(_) => 8u8,
+        .List(_) => 9u8,
+        .Comp(_) => 10u8,
+        .Ints(_) => 11u8,
+        .Longs(_) => 12u8,
+    }
+}
+
+pub fn nbt_read(mut r: Reader, nameless_root: bool) -> Option<NbtVal> {
+    let tag = r.read_u8()?
+    if tag == 0u8 {
+        return .Some(NbtVal.End)
+    }
+    if !nameless_root {
+        let _ = read_nbt_short_string(mut r)?
+    }
+    nbt_read_payload(mut r, tag, 0u64)
+}
+
+fn nbt_read_payload(mut r: Reader, tag: u8, depth: u64) -> Option<NbtVal> {
+    if depth > 64u64 {
+        return .None
+    }
+    if tag == 1u8 {
+        .Some(NbtVal.Byte(r.read_i8()?))
+    } else if tag == 2u8 {
+        .Some(NbtVal.Short(r.read_i16()?))
+    } else if tag == 3u8 {
+        .Some(NbtVal.Int(r.read_i32()?))
+    } else if tag == 4u8 {
+        .Some(NbtVal.Long(r.read_i64()?))
+    } else if tag == 5u8 {
+        .Some(NbtVal.Float(r.read_f32()?))
+    } else if tag == 6u8 {
+        .Some(NbtVal.Double(r.read_f64()?))
+    } else if tag == 7u8 {
+        let n = r.read_i32()?
+        if n < 0 || n.to_u64() > 16777216u64 {
+            return .None
+        }
+        let raw = r.read_bytes(n.to_u64())?
+        let v: Vec<u8> = Vec.with_capacity(raw.len())
+        v.push_bytes(raw)
+        .Some(NbtVal.Bytes(v))
+    } else if tag == 8u8 {
+        let len = r.read_u16()?.to_u64()
+        let raw = r.read_bytes(len)?
+        let s = std.text.from_utf8_slice(raw) catch {
+            std.Malformed { .. } => { return .None },
+        }
+        .Some(NbtVal.Str(s))
+    } else if tag == 9u8 {
+        let elem = r.read_u8()?
+        let n = r.read_i32()?
+        if n < 0 || n.to_u64() > 1048576u64 || (elem == 0u8 && n != 0) {
+            return .None
+        }
+        let items: Vec<NbtVal> = Vec.with_capacity(bounded_cap(n.to_u64(), r.remaining(), 1u64))
+        for _ in 0..n.to_u64() {
+            items.push(nbt_read_payload(mut r, elem, depth + 1u64)?)
+        }
+        .Some(NbtVal.List(items))
+    } else if tag == 10u8 {
+        let entries: Vec<(str, NbtVal)> = []
+        loop {
+            let child = r.read_u8()?
+            if child == 0u8 {
+                break
+            }
+            let len = r.read_u16()?.to_u64()
+            let raw = r.read_bytes(len)?
+            let name = std.text.from_utf8_slice(raw) catch {
+                std.Malformed { .. } => { return .None },
+            }
+            let val = nbt_read_payload(mut r, child, depth + 1u64)?
+            entries.push((name, val))
+        }
+        .Some(NbtVal.Comp(entries))
+    } else if tag == 11u8 {
+        let n = r.read_i32()?
+        if n < 0 || n.to_u64() > 4194304u64 {
+            return .None
+        }
+        let ints: Vec<i32> = Vec.with_capacity(bounded_cap(n.to_u64(), r.remaining(), 4u64))
+        for _ in 0..n.to_u64() {
+            ints.push(r.read_i32()?)
+        }
+        .Some(NbtVal.Ints(ints))
+    } else if tag == 12u8 {
+        let n = r.read_i32()?
+        if n < 0 || n.to_u64() > 2097152u64 {
+            return .None
+        }
+        let longs: Vec<i64> = Vec.with_capacity(bounded_cap(n.to_u64(), r.remaining(), 8u64))
+        for _ in 0..n.to_u64() {
+            longs.push(r.read_i64()?)
+        }
+        .Some(NbtVal.Longs(longs))
+    } else {
+        .None
+    }
+}
+
+pub fn nbt_write(mut out: std.bytes.Bytes, v: NbtVal, nameless_root: bool) {
+    let tag = nbt_tag(v)
+    if tag == 0u8 {
+        out.push_byte(0u8)
+        return
+    }
+    out.push_byte(tag)
+    if !nameless_root {
+        out.push_u16_be(0u16)
+    }
+    nbt_write_payload(mut out, v, 0u64)
+}
+
+fn nbt_write_payload(mut out: std.bytes.Bytes, v: NbtVal, depth: u64) {
+    if depth > 64u64 {
+        return
+    }
+    match v {
+        .End => {},
+        .Byte(x) => push_i8(mut out, x),
+        .Short(x) => push_i16(mut out, x),
+        .Int(x) => push_i32(mut out, x),
+        .Long(x) => push_i64(mut out, x),
+        .Float(x) => push_f32(mut out, x),
+        .Double(x) => push_f64(mut out, x),
+        .Bytes(xs) => {
+            push_i32(mut out, xs.len().to_i32())
+            out.push_bytes(xs)
+        },
+        .Str(s) => {
+            out.push_u16_be(s.len().to_u16())
+            out.push_str(s)
+        },
+        .List(items) => {
+            if items.len() == 0u64 {
+                out.push_byte(0u8)
+                push_i32(mut out, 0)
+            } else {
+                out.push_byte(nbt_tag(items[0]))
+                push_i32(mut out, items.len().to_i32())
+                for i in 0..items.len() {
+                    nbt_write_payload(mut out, items[i], depth + 1u64)
+                }
+            }
+        },
+        .Comp(entries) => {
+            if depth < 64u64 {
+                for i in 0..entries.len() {
+                    let ct = nbt_tag(entries[i].1)
+                    if ct != 0u8 {
+                        out.push_byte(ct)
+                        let name = entries[i].0
+                        out.push_u16_be(name.len().to_u16())
+                        out.push_str(name)
+                        nbt_write_payload(mut out, entries[i].1, depth + 1u64)
+                    }
+                }
+            }
+            out.push_byte(0u8)
+        },
+        .Ints(xs) => {
+            push_i32(mut out, xs.len().to_i32())
+            for i in 0..xs.len() {
+                push_i32(mut out, xs[i])
+            }
+        },
+        .Longs(xs) => {
+            push_i32(mut out, xs.len().to_i32())
+            for i in 0..xs.len() {
+                push_i64(mut out, xs[i])
+            }
+        },
+    }
+}
+
+pub fn nbt_comp_lookup(c: NbtVal, key: str) -> Option<NbtVal> {
+    if c is .Comp(entries) {
+        for i in 0..entries.len() {
+            if entries[i].0 == key {
+                return .Some(entries[i].1.clone())
+            }
+        }
+    }
+    .None
+}
+
+pub fn nbt_as_i64(v: NbtVal) -> Option<i64> {
+    match v {
+        .Byte(x) => .Some(x.to_i64()),
+        .Short(x) => .Some(x.to_i64()),
+        .Int(x) => .Some(x.to_i64()),
+        .Long(x) => .Some(x),
+        _ => .None,
+    }
+}
+
+pub fn nbt_as_f64(v: NbtVal) -> Option<f64> {
+    match v {
+        .Byte(x) => .Some(x.to_f64()),
+        .Short(x) => .Some(x.to_f64()),
+        .Int(x) => .Some(x.to_f64()),
+        .Long(x) => .Some(x.to_f64()),
+        .Float(x) => .Some(x.to_f64()),
+        .Double(x) => .Some(x),
+        _ => .None,
+    }
+}
+
+pub fn nbt_as_str(v: NbtVal) -> Option<str> {
+    match v {
+        .Str(s) => .Some(s.clone()),
+        _ => .None,
+    }
+}
+
+pub fn nbt_list_items(v: NbtVal) -> Option<Vec<NbtVal>> {
+    match v {
+        .List(xs) => .Some(xs.clone()),
+        _ => .None,
+    }
+}
+
+pub fn nbt_bytes_vec(v: NbtVal) -> Option<Vec<u8>> {
+    match v {
+        .Bytes(xs) => .Some(xs.clone()),
+        _ => .None,
+    }
+}
+
+pub fn nbt_ints_vec(v: NbtVal) -> Option<Vec<i32>> {
+    match v {
+        .Ints(xs) => .Some(xs.clone()),
+        _ => .None,
+    }
+}
+
+pub fn nbt_longs_vec(v: NbtVal) -> Option<Vec<i64>> {
+    match v {
+        .Longs(xs) => .Some(xs.clone()),
+        _ => .None,
+    }
+}
+
+pub fn nbt_comp_entries(v: NbtVal) -> Option<Vec<(str, NbtVal)>> {
+    match v {
+        .Comp(xs) => .Some(xs.clone()),
+        _ => .None,
+    }
+}
+
+pub fn nbt_comp_put(mut entries: Vec<(str, NbtVal)>, key: str, val: NbtVal) {
+    for i in 0..entries.len() {
+        if entries[i].0 == key {
+            entries[i].1 = val.clone()
+            return
+        }
+    }
+    entries.push((key.clone(), val.clone()))
+}

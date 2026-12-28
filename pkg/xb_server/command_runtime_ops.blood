@@ -1,0 +1,889 @@
+/// Genuine status, validation, and live runtime operations for Rust `v4-kit7`
+/// command_tree holes: `/tps`, `/mobcap`, `/viewdistance`, `/ver`, `/version`,
+/// `/bukkit:ver`, `/bukkit:version`, `/hotrestart`, `/plugin`, `/profiler`,
+/// `/pregen`, `/pregenerate`, `/r`, and `/reply`.
+///
+/// Design invariant: never claim false success when an engine capability or
+/// mutable state field does not exist in `xb_server`.
+namespace xb_server
+
+priv const RT_REPLY_MAX_CHARS: u64 = 256u64
+priv const RT_MAX_SPIKES: u64 = 10u64
+
+// ---------------------------------------------------------------------------
+// Strict numeric parsing helpers
+// ---------------------------------------------------------------------------
+
+priv fn rt_parse_strict_i64(tok: str) -> Option<i64> {
+    let n = tok.len()
+    if n == 0u64 {
+        return .None
+    }
+    let start: u64 = 0u64
+    if tok.byte(0u64) == 45u8 {
+        if n == 1u64 {
+            return .None
+        }
+        start = 1u64
+    }
+    for i in start..n {
+        let b = tok.byte(i)
+        if b < 48u8 || b > 57u8 {
+            return .None
+        }
+    }
+    try {
+        .Some(std.num.parse_i64(tok)?)
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } => .None,
+    }
+}
+
+priv fn rt_parse_strict_u64(tok: str) -> Option<u64> {
+    let n = tok.len()
+    if n == 0u64 {
+        return .None
+    }
+    for i in 0..n {
+        let b = tok.byte(i)
+        if b < 48u8 || b > 57u8 {
+            return .None
+        }
+    }
+    try {
+        .Some(std.num.parse_u64(tok)?)
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } => .None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// /tps [phases]
+// ---------------------------------------------------------------------------
+
+priv fn rt_exec_tps(
+    mut srv: ServerState,
+    actor: RuntimeActor,
+    raw_cmd: str,
+    rest: str,
+) -> RuntimeCmdOutcome {
+    if rest.is_empty() {
+        let snap = srv.metrics_snapshot()
+        let (mean_ms, p50_ms, p95_ms, p99_ms) = compute_mspt_stats(srv)
+        let vis_players = rt_visible_player_count(srv, actor)
+        let line = "TPS: ${rt_fmt_f64_2(snap.tps)} (tick=${srv.tick}, mspt=${rt_fmt_f64_2(srv.mspt_last_ms)}ms, mean=${rt_fmt_f64_2(mean_ms)}ms, p50=${rt_fmt_f64_2(p50_ms)}ms, p95=${rt_fmt_f64_2(p95_ms)}ms, p99=${rt_fmt_f64_2(p99_ms)}ms, n=${srv.mspt_count}, players=$vis_players, chunks=${snap.chunks_loaded})"
+        let prof_held = std.mem.replace(mut srv.ops_state.profiler, .None)
+        if prof_held is .Some(h) {
+            let m = xb_profiler.mspt_summary(h.profiler)
+            srv.ops_state.profiler = .Some(move h)
+            if m.count > 0u64 {
+                return RuntimeCmdOutcome.query(
+                    "$line\nProfiler TPS (1s/5s/1m): ${rt_fmt_f64_2(m.tps_1s)}/${rt_fmt_f64_2(m.tps_5s)}/${rt_fmt_f64_2(m.tps_1m)} (samples=${m.count}, over_budget=${m.over_budget_ticks})",
+                )
+            }
+        }
+        return RuntimeCmdOutcome.query(line)
+    }
+    let toks = split_ws_tokens(rest)
+    if toks.len() == 1u64 && xb_commands.ascii_lower_str(toks[0]) == "phases" {
+        let prof_held = std.mem.replace(mut srv.ops_state.profiler, .None)
+        let .Some(h) = prof_held else {
+            return RuntimeCmdOutcome.error(
+                "No per-phase profiler data available (run '/profiler start' or enable profiler)",
+            )
+        }
+        let total = xb_profiler.total_ticks(h.profiler)
+        if total == 0u64 {
+            srv.ops_state.profiler = .Some(move h)
+            return RuntimeCmdOutcome.error(
+                "No per-phase profiler data available (0 sampled ticks recorded)",
+            )
+        }
+        let subs = xb_profiler.subsystem_breakdown(h.profiler)
+        srv.ops_state.profiler = .Some(move h)
+        let has_calls = false
+        for i in 0..subs.len() {
+            if subs[i].calls > 0u64 {
+                has_calls = true
+                break
+            }
+        }
+        if !has_calls {
+            return RuntimeCmdOutcome.error(
+                "No per-phase profiler data available (tick-total samples only: $total ticks; no subsystem span calls recorded)",
+            )
+        }
+        let lines: Vec<str> = Vec.with_capacity(subs.len() + 1u64)
+        lines.push("TPS phases (ticks=$total):")
+        for i in 0..subs.len() {
+            let sb = subs[i]
+            lines.push(
+                "  ${sb.name}: avg=${rt_fmt_f64_2(sb.avg_ms)}ms p95=${rt_fmt_f64_2(sb.p95_ms)}ms p99=${rt_fmt_f64_2(sb.p99_ms)}ms max=${rt_fmt_f64_2(sb.max_ms)}ms share=${rt_fmt_f64_1(sb.pct_of_tick)}% calls=${sb.calls}",
+            )
+        }
+        return RuntimeCmdOutcome.query(std.text.join(lines, "\n"))
+    }
+    RuntimeCmdOutcome.syntax_error(raw_cmd, "Unknown or incomplete command. See below for error", 0u64)
+}
+
+// ---------------------------------------------------------------------------
+// /mobcap [category [limit]]
+// ---------------------------------------------------------------------------
+
+priv fn rt_mobcap_category(name: str) -> Option<(xb_mobs.MobCategory, bool)> {
+    let low = xb_commands.ascii_lower_str(name)
+    if low == "monsters" {
+        .Some((.Monster, false))
+    } else if low == "animals" {
+        .Some((.Creature, false))
+    } else if low == "water_animals" {
+        .Some((.WaterCreature, false))
+    } else if low == "water_ambient" {
+        .Some((.WaterAmbient, false))
+    } else if low == "underground_water" {
+        .Some((.UndergroundWater, false))
+    } else if low == "axolotls" {
+        // `xb_mobs.MobCategory` folds axolotls into `UndergroundWater` (`nat_counts[3]`).
+        .Some((.UndergroundWater, true))
+    } else if low == "ambient" {
+        .Some((.Ambient, false))
+    } else {
+        .None
+    }
+}
+
+priv fn rt_mobcap_cat_entry(srv: ServerState, label: str, cat: xb_mobs.MobCategory, folded_axolotls: bool) -> str {
+    let base = cat.cap()
+    let live = srv.stage8.mobs.count_in_category(cat)
+    let has_scaled = srv.stage8.spawner.eligible_chunks > 0u64
+    if folded_axolotls {
+        if has_scaled {
+            "$label=$live/$base (scaled=${srv.stage8.spawner.category_cap(cat)}, shares underground_water)"
+        } else {
+            "$label=$live/$base (shares underground_water)"
+        }
+    } else if has_scaled {
+        "$label=$live/$base (scaled=${srv.stage8.spawner.category_cap(cat)})"
+    } else {
+        "$label=$live/$base"
+    }
+}
+
+priv fn rt_exec_mobcap(srv: ServerState, raw_cmd: str, rest: str) -> RuntimeCmdOutcome {
+    if rest.is_empty() {
+        let names = [
+            "monsters",
+            "animals",
+            "water_animals",
+            "water_ambient",
+            "underground_water",
+            "axolotls",
+            "ambient",
+        ]
+        let parts: Vec<str> = Vec.with_capacity(names.len())
+        for i in 0..names.len() {
+            let nm = names[i]
+            if rt_mobcap_category(nm) is .Some((cat, folded)) {
+                parts.push(rt_mobcap_cat_entry(srv, nm, cat, folded))
+            }
+        }
+        let joined = std.text.join(parts, ", ")
+        let scope = if srv.stage8.spawner.eligible_chunks > 0u64 {
+            "eligible_chunks=${srv.stage8.spawner.eligible_chunks}"
+        } else {
+            "counts=live_mobs/cap_per_289"
+        }
+        return RuntimeCmdOutcome.query(
+            "[MobCap] Read-only static caps ($scope): $joined",
+        )
+    }
+    let toks = split_ws_tokens(rest)
+    if toks.len() > 2u64 {
+        return RuntimeCmdOutcome.syntax_error(raw_cmd, "Unknown or incomplete command. See below for error", 0u64)
+    }
+    let cat_name = xb_commands.ascii_lower_str(toks[0])
+    let .Some((cat, folded)) = rt_mobcap_category(cat_name) else {
+        return RuntimeCmdOutcome.error(
+            "Unknown mob cap category '${toks[0]}'. Valid: monsters, animals, water_animals, water_ambient, underground_water, axolotls, ambient",
+        )
+    }
+    if toks.len() == 1u64 {
+        let scope = if srv.stage8.spawner.eligible_chunks > 0u64 {
+            "eligible_chunks=${srv.stage8.spawner.eligible_chunks}, read-only static cap"
+        } else {
+            "live_mobs/cap_per_289, read-only static cap"
+        }
+        return RuntimeCmdOutcome.query(
+            "[MobCap] ${rt_mobcap_cat_entry(srv, cat_name, cat, folded)} ($scope)",
+        )
+    }
+    let .Some(limit) = rt_parse_strict_i64(toks[1]) else {
+        return RuntimeCmdOutcome.error("Invalid mob cap limit '${toks[1]}' (expected integer >= 0)")
+    }
+    if limit < 0i64 {
+        return RuntimeCmdOutcome.error("Invalid mob cap limit '$limit' (must be >= 0)")
+    }
+    RuntimeCmdOutcome.error(
+        "Failed: runtime mobcap override is unavailable for '$cat_name' (natural_spawn.blood reads immutable xb_mobs.MobCategory.cap constants; no mutable mobcap state on ServerState/Stage8State)",
+    )
+}
+
+// ---------------------------------------------------------------------------
+// /viewdistance [chunks]
+// ---------------------------------------------------------------------------
+
+priv fn rt_queue_view_change_unique(mut srv: ServerState, conn_raw: u64) {
+    for i in 0..srv.pending_view_changes.len() {
+        if srv.pending_view_changes[i] == conn_raw {
+            return
+        }
+    }
+    srv.pending_view_changes.push(conn_raw)
+}
+
+priv fn rt_exec_viewdistance(
+    mut srv: ServerState,
+    actor: RuntimeActor,
+    raw_cmd: str,
+    rest: str,
+) -> RuntimeCmdOutcome needs { std.sys.Fs, xb_net.NetTransport } {
+    if rest.is_empty() {
+        let cur = srv.config.clamped_view_distance()
+        let raw_vd = srv.config.view_distance
+        let sim = configured_simulation_distance(srv)
+        let vis = rt_visible_player_count(srv, actor)
+        let raw_note = if raw_vd != cur { ", configured_raw=$raw_vd" } else { "" }
+        return RuntimeCmdOutcome.query(
+            "[ViewDistance] View distance is $cur chunks (min: 2, max: $MAX_VIEW_DISTANCE, simulation distance: $sim, players: $vis$raw_note).",
+        )
+    }
+    let toks = split_ws_tokens(rest)
+    if toks.len() != 1u64 {
+        return RuntimeCmdOutcome.syntax_error(raw_cmd, "Unknown or incomplete command. See below for error", 0u64)
+    }
+    let .Some(chunks) = rt_parse_strict_i64(toks[0]) else {
+        return RuntimeCmdOutcome.error("Invalid view distance '${toks[0]}' (expected integer 2..$MAX_VIEW_DISTANCE)")
+    }
+    if chunks < 2i64 {
+        return RuntimeCmdOutcome.error("Invalid view distance $chunks (must be at least 2 chunks)")
+    }
+    if chunks > MAX_VIEW_DISTANCE.to_i64() {
+        return RuntimeCmdOutcome.error(
+            "View distance $chunks exceeds the configured maximum of $MAX_VIEW_DISTANCE (MAX_VIEW_DISTANCE).",
+        )
+    }
+    let old_vd = srv.config.clamped_view_distance()
+    let new_vd = chunks.to_u8()
+    if old_vd == new_vd {
+        return RuntimeCmdOutcome.query(
+            "[ViewDistance] View distance is already $new_vd chunks (runtime only).",
+        )
+    }
+    let conns = snapshot_play_conns(srv)
+    let prev_eff: Vec<(u64, u8)> = Vec.with_capacity(conns.len())
+    for i in 0..conns.len() {
+        let cid = conns[i]
+        if srv.sessions.get_view(cid) is .Some(s) {
+            prev_eff.push((cid, player_view_distance(srv, s)))
+        }
+    }
+    srv.config.view_distance = new_vd
+    let resized: u64 = 0u64
+    for i in 0..prev_eff.len() {
+        let (cid, old_eff) = prev_eff[i]
+        let changed = match srv.sessions.get_view(cid) {
+            .Some(s) => player_view_distance(srv, s) != old_eff,
+            .None => false,
+        }
+        if changed {
+            rt_queue_view_change_unique(mut srv, cid)
+            resized += 1u64
+        }
+    }
+    if resized > 0u64 {
+        apply_view_changes(mut srv)
+    }
+    let noun = if resized == 1u64 { "player" } else { "players" }
+    srv.log_line("View distance changed from $old_vd to $new_vd chunks by ${actor.name} ($resized $noun resized)")
+    RuntimeCmdOutcome.success(
+        "[ViewDistance] Set view distance from $old_vd to $new_vd chunks ($resized $noun resized; runtime only; PLAY_CB_SET_CHUNK_CACHE_RADIUS absent from xb_proto).",
+        true,
+    )
+}
+
+// ---------------------------------------------------------------------------
+// /ver | /version | /bukkit:ver | /bukkit:version
+// ---------------------------------------------------------------------------
+
+priv fn rt_exec_version(raw_cmd: str, rest: str) -> RuntimeCmdOutcome {
+    if !rest.is_empty() {
+        return RuntimeCmdOutcome.syntax_error(raw_cmd, "Unknown or incomplete command. See below for error", 0u64)
+    }
+    RuntimeCmdOutcome.query(rt_version_info_text())
+}
+
+// ---------------------------------------------------------------------------
+// /hotrestart (no arguments allowed)
+// ---------------------------------------------------------------------------
+
+priv fn rt_exec_hotrestart_pending(
+    mut srv: ServerState,
+    actor: RuntimeActor,
+    raw_cmd: str,
+    rest: str,
+) -> RuntimeCmdOutcome {
+    if !rest.is_empty() {
+        return RuntimeCmdOutcome.syntax_error(raw_cmd, "Unknown or incomplete command. See below for error", 0u64)
+    }
+    if srv.hot_standby.is_some() {
+        return RuntimeCmdOutcome.error("Failed: hot restart already in progress")
+    }
+    if srv.admin_ops.restart_requested {
+        return RuntimeCmdOutcome.error("Failed: hot restart already requested")
+    }
+    srv.admin_ops.restart_requested = true
+    srv.log_line("Hot restart requested by ${actor.name}")
+    RuntimeCmdOutcome.success("[HotRestart] Hot restart requested (pending)", true)
+}
+
+priv fn rt_exec_hotrestart_live(
+    mut srv: ServerState,
+    actor: RuntimeActor,
+    raw_cmd: str,
+    rest: str,
+) -> RuntimeCmdOutcome needs { xb_hot_restart.HotRestartProc, xb_hot_restart.HotRestartSys } {
+    if !rest.is_empty() {
+        return RuntimeCmdOutcome.syntax_error(raw_cmd, "Unknown or incomplete command. See below for error", 0u64)
+    }
+    if srv.hot_standby.is_some() {
+        return RuntimeCmdOutcome.error("Failed: hot restart already in progress")
+    }
+    if srv.admin_ops.restart_requested {
+        return RuntimeCmdOutcome.error("Failed: hot restart already requested")
+    }
+    request_hot_restart()
+    srv.log_line("Hot restart requested by ${actor.name}")
+    RuntimeCmdOutcome.success("[HotRestart] Hot restart requested", true)
+}
+
+// ---------------------------------------------------------------------------
+// /plugin [list | load <name> | reload <name> | unload <name>]
+// ---------------------------------------------------------------------------
+
+priv fn rt_plugin_list_text(srv: ServerState) -> str {
+    let lines: Vec<str> = []
+    if srv.config.enable_demo_static {
+        lines.push("- xb_demo_static (tier=A, static)")
+    }
+    let summaries = srv.hot_plugins.list_summaries()
+    for i in 0..summaries.len() {
+        let s = summaries[i]
+        let kind = if s.is_mod { "mod" } else { "plugin" }
+        let ver_tag = if s.schema_verified { "verified" } else { "unverified" }
+        if s.quarantined {
+            lines.push(
+                "- ${s.name} (tier=B/$kind, $ver_tag, reloads=${s.reload_count}, events=${s.events_handled}, quarantined=true, faults=${s.fault_count}, path=${s.path})",
+            )
+        } else {
+            lines.push(
+                "- ${s.name} (tier=B/$kind, $ver_tag, reloads=${s.reload_count}, events=${s.events_handled}, path=${s.path})",
+            )
+        }
+    }
+    if lines.is_empty() {
+        return "[Plugins] No plugins loaded"
+    }
+    let total = lines.len()
+    let out: Vec<str> = Vec.with_capacity(total + 1u64)
+    out.push("[Plugins] Loaded ($total):")
+    for i in 0..lines.len() {
+        out.push(lines[i].clone())
+    }
+    std.text.join(out, "\n")
+}
+
+priv fn rt_exec_plugin(
+    mut srv: ServerState,
+    raw_cmd: str,
+    rest: str,
+) -> RuntimeCmdOutcome needs { std.sys.Fs, xb_net.NetTransport, xb_plugins.HotLoader } {
+    if rest.is_empty() {
+        return RuntimeCmdOutcome.query(rt_plugin_list_text(srv))
+    }
+    let toks = split_ws_tokens(rest)
+    if toks.is_empty() {
+        return RuntimeCmdOutcome.query(rt_plugin_list_text(srv))
+    }
+    let sub = xb_commands.ascii_lower_str(toks[0])
+    if sub == "list" {
+        if toks.len() != 1u64 {
+            return RuntimeCmdOutcome.syntax_error(raw_cmd, "Unknown or incomplete command. See below for error", 0u64)
+        }
+        return RuntimeCmdOutcome.query(rt_plugin_list_text(srv))
+    }
+    if sub == "load" {
+        if toks.len() != 2u64 {
+            return RuntimeCmdOutcome.syntax_error(raw_cmd, "Usage: /plugin load <name>", 0u64)
+        }
+        let name = toks[1]
+        if !xb_plugins.is_safe_plugin_name(name) {
+            return RuntimeCmdOutcome.error("Failed: invalid plugin name '$name'")
+        }
+        if srv.hot_plugins.has_plugin(name) {
+            return RuntimeCmdOutcome.error("Failed: plugin '$name' is already loaded")
+        }
+        let .Some(dir) = srv.config.plugin_dir else {
+            return RuntimeCmdOutcome.error(
+                "Failed: cannot load plugin '$name' (no plugin_dir configured)",
+            )
+        }
+        let so_path = normalize_plugin_path_seps(std.path.join(dir, "$name.so"))
+        if validate_plugin_path(srv, so_path) is .Err(msg) {
+            return RuntimeCmdOutcome.error("Failed: error loading plugin '$name': $msg")
+        }
+        let dll_path = normalize_plugin_path_seps(std.path.join(dir, "$name.dll"))
+        if validate_plugin_path(srv, dll_path) is .Err(msg) {
+            return RuntimeCmdOutcome.error("Failed: error loading plugin '$name': $msg")
+        }
+        let so_exists = try {
+            std.sys.Fs.exists(so_path)?
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        let dll_exists = if so_exists {
+            false
+        } else {
+            try {
+                std.sys.Fs.exists(dll_path)?
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+        }
+        let path = if so_exists {
+            so_path
+        } else if dll_exists {
+            dll_path
+        } else {
+            return RuntimeCmdOutcome.error(
+                "Failed: plugin library not found at '$so_path' or '$dll_path'",
+            )
+        }
+        preload_plugin_data_from_disk(mut srv, name)
+        return match srv.hot_plugins.load_plugin(name, path, srv.tick, srv.play_conns.len()) {
+            .Ok(actions) => {
+                finish_plugin_load(mut srv, name, actions.view_of(), true)
+                srv.hot_plugins.refresh_dedicated_flags()
+                perm_sync_after_mutation(mut srv)
+                srv.log_line("Loaded plugin $name from $path")
+                RuntimeCmdOutcome.success("[Plugins] Loaded plugin $name from $path", true)
+            },
+            .Err(e) => RuntimeCmdOutcome.error("Failed: error loading plugin '$name': $e"),
+        }
+    }
+    if sub == "reload" {
+        if toks.len() != 2u64 {
+            return RuntimeCmdOutcome.syntax_error(raw_cmd, "Usage: /plugin reload <name>", 0u64)
+        }
+        let name = toks[1]
+        if !xb_plugins.is_safe_plugin_name(name) {
+            return RuntimeCmdOutcome.error("Failed: invalid plugin name '$name'")
+        }
+        if !srv.hot_plugins.has_plugin(name) {
+            return RuntimeCmdOutcome.error("Failed: plugin '$name' is not loaded")
+        }
+        plugin_editors_finish_owner(mut srv, name)
+        return match srv.hot_plugins.reload_plugin(name, .None, srv.tick, srv.play_conns.len()) {
+            .Ok(actions) => {
+                voice_forget_owner(mut srv, name)
+                forget_plugin_session_state(mut srv, name)
+                if !actions.is_empty() {
+                    apply_plugin_actions_owned(mut srv, actions.view_of(), name)
+                }
+                mod_flush_safety_notices(mut srv)
+                if srv.hot_plugins.mod_runtime.registry.frozen && !srv.hot_plugins.mod_runtime.is_empty() {
+                    let f_acts = take_actions_buf(mut srv)
+                    srv.hot_plugins.dispatch_mod_frozen(
+                        srv.tick,
+                        srv.hot_plugins.mod_runtime.frozen_fingerprint,
+                        mut f_acts,
+                    )
+                    apply_and_restore_actions(mut srv, move f_acts)
+                    mod_flush_safety_notices(mut srv)
+                }
+                srv.hot_plugins.refresh_dedicated_flags()
+                perm_sync_after_mutation(mut srv)
+                let summaries = srv.hot_plugins.list_summaries()
+                let reloads: u64 = 0u64
+                for i in 0..summaries.len() {
+                    if summaries[i].name == name {
+                        reloads = summaries[i].reload_count
+                        break
+                    }
+                }
+                srv.log_line("Reloaded plugin $name (reloads=$reloads)")
+                RuntimeCmdOutcome.success("[Plugins] Reloaded plugin $name (reloads=$reloads)", true)
+            },
+            .Err(e) => {
+                srv.hot_plugins.refresh_dedicated_flags()
+                perm_sync_after_mutation(mut srv)
+                RuntimeCmdOutcome.error("Failed: error reloading plugin '$name': $e")
+            },
+        }
+    }
+    if sub == "unload" {
+        if toks.len() != 2u64 {
+            return RuntimeCmdOutcome.syntax_error(raw_cmd, "Usage: /plugin unload <name>", 0u64)
+        }
+        let name = toks[1]
+        if !xb_plugins.is_safe_plugin_name(name) {
+            return RuntimeCmdOutcome.error("Failed: invalid plugin name '$name'")
+        }
+        if !srv.hot_plugins.has_plugin(name) {
+            return RuntimeCmdOutcome.error("Failed: plugin '$name' is not loaded")
+        }
+        plugin_editors_finish_owner(mut srv, name)
+        return match srv.hot_plugins.unload_plugin(name, srv.tick, srv.play_conns.len()) {
+            .Ok(actions) => {
+                if !actions.is_empty() {
+                    apply_plugin_actions(mut srv, actions.view_of())
+                }
+                let _ = mod_remove_owner_recipes(mut srv, name)
+                voice_forget_owner(mut srv, name)
+                forget_plugin_session_state(mut srv, name)
+                virtual_tick(mut srv)
+                perm_on_plugin_unloaded(mut srv, name)
+                srv.log_line("Unloaded plugin $name")
+                RuntimeCmdOutcome.success("[Plugins] Unloaded plugin $name", true)
+            },
+            .Err(e) => RuntimeCmdOutcome.error("Failed: error unloading plugin '$name': $e"),
+        }
+    }
+    RuntimeCmdOutcome.syntax_error(raw_cmd, "Usage: /plugin <list|load <name>|reload <name>|unload <name>>", 0u64)
+}
+
+// ---------------------------------------------------------------------------
+// /profiler <start [flags...]|stop|open|cancel|info|spikes|report>
+// ---------------------------------------------------------------------------
+
+priv fn rt_profiler_report_paths(srv: ServerState) -> (str, str) {
+    let root = if srv.config.work_dir.is_empty() || srv.config.work_dir == "." {
+        "profiler"
+    } else {
+        std.path.join(srv.config.work_dir, "profiler")
+    }
+    (std.path.join(root, "latest.html"), std.path.join(root, "latest.json"))
+}
+
+priv fn rt_profiler_write_reports(mut srv: ServerState) -> Result<str, str> needs { std.sys.Fs } {
+    let (html_path, json_path) = rt_profiler_report_paths(srv)
+    let held = std.mem.replace(mut srv.ops_state.profiler, .None)
+    let .Some(h) = held else {
+        return .Err("no profiling session available to report")
+    }
+    ops_ensure_parent_dir(html_path)
+    let res: Result<str, str> = try {
+        xb_profiler.write_flamegraph_html(h.profiler, "XBeichen Tick Profile", html_path)?
+        xb_profiler.write_profile_json(h.profiler, json_path)?
+        let m = xb_profiler.mspt_summary(h.profiler)
+        .Ok(
+            "ticks=${m.count} over_budget=${m.over_budget_ticks} mspt_p50=${rt_fmt_f64_2(m.p50_ms)}ms p95=${rt_fmt_f64_2(m.p95_ms)}ms p99=${rt_fmt_f64_2(m.p99_ms)}ms html=$html_path json=$json_path",
+        )
+    } catch {
+        err => .Err("report write failed: ${std.text.show(err)}"),
+    }
+    srv.ops_state.profiler = .Some(move h)
+    res
+}
+
+priv fn rt_profiler_validate_start_flags(toks: [str]) -> Option<str> {
+    let i: u64 = 1u64
+    let n = toks.len()
+    while i < n {
+        let w = toks[i]
+        if w == "--comment" {
+            if i + 1u64 >= n {
+                return .Some("--comment needs a text")
+            }
+            return .Some("Failed: --comment is not supported by xb_profiler (no session metadata field on OpsState)")
+        } else if w == "--timeout" {
+            if i + 1u64 >= n {
+                return .Some("--timeout needs a value")
+            }
+            if rt_parse_strict_u64(toks[i + 1u64]).is_none() {
+                return .Some("--timeout needs seconds (integer)")
+            }
+            return .Some("Failed: --timeout is not supported by xb_profiler (stop manually with '/profiler stop')")
+        } else if w == "--interval" {
+            if i + 1u64 >= n {
+                return .Some("--interval needs a value")
+            }
+            match rt_parse_strict_u64(toks[i + 1u64]) {
+                .Some(v) => {
+                    if v == 0u64 {
+                        return .Some("--interval must be at least 1 ms")
+                    }
+                },
+                .None => return .Some("--interval needs milliseconds (integer)"),
+            }
+            return .Some("Failed: --interval is not supported by xb_profiler (tick-boundary sampling only)")
+        } else if w == "--thread" {
+            if i + 1u64 >= n {
+                return .Some("--thread needs a value")
+            }
+            let tv = toks[i + 1u64]
+            if tv == "tick" {
+                i += 2u64
+                continue
+            }
+            if tv == "all" {
+                return .Some("Failed: --thread all is not supported by xb_profiler (tick-thread profiler only)")
+            }
+            return .Some("--thread must be tick or all (got '$tv')")
+        } else if w == "--only-ticks-over" {
+            if i + 1u64 >= n {
+                return .Some("--only-ticks-over needs a value")
+            }
+            if rt_parse_strict_u64(toks[i + 1u64]).is_none() {
+                return .Some("--only-ticks-over needs milliseconds (integer)")
+            }
+            return .Some("Failed: --only-ticks-over is not supported by xb_profiler (no spike-only filter on TickProfiler)")
+        } else {
+            return .Some("unknown profiler flag '$w'")
+        }
+    }
+    .None
+}
+
+priv fn rt_profiler_spikes_text(mut srv: ServerState) -> str {
+    let is_active = srv.ops_state.profiler_active
+    let held = std.mem.replace(mut srv.ops_state.profiler, .None)
+    let .Some(h) = held else {
+        return "[Profiler] no profiling session active"
+    }
+    let total = xb_profiler.total_ticks(h.profiler)
+    let budget = xb_profiler.tick_budget_ns(h.profiler)
+    let retained = xb_profiler.retained_tick_count(h.profiler)
+    let spikes: Vec<xb_profiler.TickSample> = []
+    for i in 0..retained {
+        if xb_profiler.retained_tick_at(h.profiler, i) is .Some(sample) {
+            if sample.total_ns > budget {
+                spikes.push(sample)
+            }
+        }
+    }
+    srv.ops_state.profiler = .Some(move h)
+    if spikes.is_empty() {
+        let state_note = if is_active { "" } else { " (session stopped)" }
+        if total == 0u64 {
+            return "[Profiler] no slow ticks recorded (0 sampled ticks)$state_note"
+        }
+        return "[Profiler] no slow ticks recorded ($total sampled ticks)$state_note"
+    }
+    spikes.sort_by { a, b =>
+        if a.total_ns > b.total_ns {
+            Ordering.Less
+        } else if a.total_ns < b.total_ns {
+            Ordering.Greater
+        } else {
+            Ordering.Equal
+        }
+    }
+    let limit = if spikes.len() > RT_MAX_SPIKES { RT_MAX_SPIKES } else { spikes.len() }
+    let lines: Vec<str> = Vec.with_capacity(limit + 1u64)
+    let budget_ms = rt_fmt_f64_2(budget.to_f64() / 1_000_000.0)
+    lines.push("[Profiler] slow ticks over ${budget_ms}ms (${spikes.len()} total, showing $limit):")
+    for i in 0..limit {
+        let s = spikes[i]
+        let ms = rt_fmt_f64_2(s.total_ns.to_f64() / 1_000_000.0)
+        let phase = xb_profiler.subsystem_from_index(s.dominant_subsystem.to_u64()).as_str()
+        lines.push(
+            "  tick ${s.tick_no}: ${ms}ms phase=$phase players=${s.players} chunks=${s.chunks_loaded} entities=${s.entities_total}",
+        )
+    }
+    std.text.join(lines, "\n")
+}
+
+priv fn rt_exec_profiler(
+    mut srv: ServerState,
+    raw_cmd: str,
+    rest: str,
+) -> RuntimeCmdOutcome needs { std.sys.Fs } {
+    let toks = split_ws_tokens(rest)
+    if toks.is_empty() {
+        return RuntimeCmdOutcome.syntax_error(
+            raw_cmd,
+            "Usage: /profiler <start [flags]|stop|open|cancel|info|spikes|report>",
+            0u64,
+        )
+    }
+    let sub = xb_commands.ascii_lower_str(toks[0])
+    if sub == "start" {
+        if rt_profiler_validate_start_flags(toks.view_of()) is .Some(err) {
+            return RuntimeCmdOutcome.error(err)
+        }
+        if srv.ops_state.profiler_active {
+            return RuntimeCmdOutcome.error("Failed: profiling session is already active")
+        }
+        srv.ops_state.profiler = .Some(xb_profiler.ProfilerHook.new())
+        srv.ops_state.profiler_active = true
+        srv.ops_state.any_active = ops_recompute_any_active(srv.ops_state)
+        srv.log_line("Profiler started (tick thread)")
+        return RuntimeCmdOutcome.success(
+            "[Profiler] profiling session started (threads tick; xb_profiler span/MSPT sampling)",
+            true,
+        )
+    }
+    if toks.len() != 1u64 {
+        return RuntimeCmdOutcome.syntax_error(
+            raw_cmd,
+            "Usage: /profiler <start [flags]|stop|open|cancel|info|spikes|report>",
+            0u64,
+        )
+    }
+    if sub == "stop" {
+        if !srv.ops_state.profiler_active {
+            return RuntimeCmdOutcome.error("no profiling session active")
+        }
+        let held = std.mem.replace(mut srv.ops_state.profiler, .None)
+        if held is .Some(h) {
+            h.enabled = false
+            srv.ops_state.profiler = .Some(move h)
+        }
+        srv.ops_state.profiler_active = false
+        srv.ops_state.any_active = ops_recompute_any_active(srv.ops_state)
+        srv.log_line("Profiler stopped")
+        return match rt_profiler_write_reports(mut srv) {
+            .Ok(summary) => RuntimeCmdOutcome.success("[Profiler] profiling stopped; $summary", true),
+            .Err(err) => RuntimeCmdOutcome.error("Failed: profiler stopped, but $err"),
+        }
+    }
+    if sub == "cancel" {
+        if !srv.ops_state.profiler_active {
+            return RuntimeCmdOutcome.error("no profiling session active")
+        }
+        srv.ops_state.profiler = .None
+        srv.ops_state.profiler_active = false
+        srv.ops_state.any_active = ops_recompute_any_active(srv.ops_state)
+        srv.log_line("Profiler session cancelled")
+        return RuntimeCmdOutcome.success("[Profiler] profiling session cancelled", true)
+    }
+    if sub == "info" {
+        if !srv.ops_state.profiler_active && srv.ops_state.profiler.is_none() {
+            return RuntimeCmdOutcome.query("[Profiler] no profiling session active")
+        }
+        return RuntimeCmdOutcome.query("[Profiler] ${ops_xprof_status(mut srv)}")
+    }
+    if sub == "spikes" {
+        return RuntimeCmdOutcome.query(rt_profiler_spikes_text(mut srv))
+    }
+    if sub == "report" {
+        return match rt_profiler_write_reports(mut srv) {
+            .Ok(summary) => RuntimeCmdOutcome.query("[Profiler] report written; $summary"),
+            .Err(err) => RuntimeCmdOutcome.error("Failed: $err"),
+        }
+    }
+    if sub == "open" {
+        if srv.ops_state.metrics_http.is_some() && srv.ops_state.profiler_http_port > 0u16 {
+            return RuntimeCmdOutcome.query(
+                "[Profiler] live view: http://127.0.0.1:${srv.ops_state.profiler_http_port}/metrics",
+            )
+        }
+        return RuntimeCmdOutcome.error(
+            "Failed: profiler HTTP endpoint is not enabled (no loopback metrics listener bound)",
+        )
+    }
+    RuntimeCmdOutcome.syntax_error(
+        raw_cmd,
+        "Usage: /profiler <start [flags]|stop|open|cancel|info|spikes|report>",
+        0u64,
+    )
+}
+
+// ---------------------------------------------------------------------------
+// /pregen | /pregenerate
+// ---------------------------------------------------------------------------
+
+/// Maps a `/pregen` subcommand token to its exact Rust permission node.
+pub fn rt_pregen_sub_permission(rest: str) -> str {
+    let toks = split_ws_tokens(rest)
+    if toks.is_empty() {
+        return "beichen.pregen"
+    }
+    let sub = xb_commands.ascii_lower_str(toks[0])
+    if sub == "world" {
+        "beichen.pregen.world"
+    } else if sub == "center" {
+        "beichen.pregen.center"
+    } else if sub == "radius" {
+        "beichen.pregen.radius"
+    } else if sub == "shape" {
+        "beichen.pregen.shape"
+    } else if sub == "start" {
+        "beichen.pregen.start"
+    } else if sub == "pause" {
+        "beichen.pregen.pause"
+    } else if sub == "continue" {
+        "beichen.pregen.continue"
+    } else if sub == "cancel" {
+        "beichen.pregen.cancel"
+    } else if sub == "progress" {
+        "beichen.pregen.progress"
+    } else {
+        "beichen.pregen"
+    }
+}
+
+// ---------------------------------------------------------------------------
+// /r | /reply <message>
+// ---------------------------------------------------------------------------
+
+priv fn rt_exec_reply(
+    mut srv: ServerState,
+    actor: RuntimeActor,
+    raw_cmd: str,
+    raw_root: str,
+    rest: str,
+) -> RuntimeCmdOutcome needs { xb_net.NetTransport } {
+    let _ = raw_root
+    if rest.is_empty() {
+        return RuntimeCmdOutcome.syntax_error(raw_cmd, "Unknown or incomplete command. See below for error", 0u64)
+    }
+    if actor.is_console {
+        return RuntimeCmdOutcome.player_only()
+    }
+    if actor.conn_raw == 0u64 {
+        return RuntimeCmdOutcome.error("No player was found")
+    }
+    let src_uuid = match srv.sessions.get_view(actor.conn_raw) {
+        .Some(ss) => ss.uuid,
+        .None => return RuntimeCmdOutcome.error("No player was found"),
+    }
+    if src_uuid == xb_proto.Uuid.nil() {
+        return RuntimeCmdOutcome.error("No player was found")
+    }
+    let .Some(partner_uuid) = srv.admin_ops.last_whisper_partner.lookup(src_uuid) else {
+        return RuntimeCmdOutcome.error("No tienes a nadie a quien responder.")
+    }
+    if partner_uuid == xb_proto.Uuid.nil() || partner_uuid == src_uuid {
+        return RuntimeCmdOutcome.error("No tienes a nadie a quien responder.")
+    }
+    let .Some(partner_conn) = admin_find_player_conn_by_uuid(srv, partner_uuid) else {
+        return RuntimeCmdOutcome.error("No player was found")
+    }
+    if !tr_player_visible_to_conn(srv, actor.conn_raw, partner_conn) {
+        return RuntimeCmdOutcome.error("No player was found")
+    }
+    let char_len = rt_count_utf8_chars(rest)
+    if char_len > RT_REPLY_MAX_CHARS {
+        return RuntimeCmdOutcome.error(
+            "Chat message was too long ($char_len > maximum $RT_REPLY_MAX_CHARS characters)",
+        )
+    }
+    match rt_deliver_whisper_reply(mut srv, actor.conn_raw, partner_conn, rest) {
+        .Ok(()) => {
+            admin_note_whisper(mut srv, actor.conn_raw, partner_conn)
+            RuntimeCmdOutcome.success("", false)
+        },
+        .Err(err) => RuntimeCmdOutcome.error(err),
+    }
+}

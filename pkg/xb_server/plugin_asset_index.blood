@@ -1,0 +1,312 @@
+/// Bounded plugin-local metadata indexer for generic plugin resource discovery.
+///
+/// Discovers only allowlisted metadata files under `<plugins>/<owner>/`:
+/// - `config.yml`, `config.toml`, `config.json`, `lang.yml`, `voicechat-server.properties`
+/// - `arena_bank.json`
+/// - `pve/<base>.json` sidecars paired with a regular non-empty `pve/<base>.schem`
+///
+/// Populates `srv.hot_plugins.persisted_store[owner]` under `host.asset.<relative key>`
+/// and `host.asset.pve.index` (newline-separated base names without extension), purging
+/// stale `host.asset.*` keys on every call, preserving all non-asset persisted entries,
+/// and never marking `dirty_persisted_plugins` (transient data is never mirrored to disk).
+namespace xb_server
+
+priv const PAI_ASSET_PREFIX: str = "host.asset."
+priv const PAI_PVE_INDEX_KEY: str = "host.asset.pve.index"
+priv const PAI_MAX_CONFIG_BYTES: u64 = 256u64 * 1024u64
+priv const PAI_MAX_ARENA_BANK_BYTES: u64 = 2u64 * 1024u64 * 1024u64
+priv const PAI_MAX_PVE_SIDECAR_BYTES: u64 = 256u64 * 1024u64
+priv const PAI_MAX_PVE_SIDECARS: u64 = 256u64
+/// Bound the whole pack, including its world manifest and up to 256 layout sidecars.
+priv const PAI_MAX_TOTAL_BYTES: u64 = 12u64 * 1024u64 * 1024u64
+priv const PAI_MAX_BASE_LEN: u64 = 128u64
+
+priv fn pai_has_nul(s: str) -> bool {
+    for i in 0u64..s.len() {
+        if s.byte(i) == 0u8 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn pai_is_safe_base_byte(b: u8) -> bool {
+    (b >= 97u8 && b <= 122u8)
+        || (b >= 65u8 && b <= 90u8)
+        || (b >= 48u8 && b <= 57u8)
+        || b == 95u8
+        || b == 45u8
+        || b == 46u8
+        || b == 64u8
+}
+
+priv fn pai_is_safe_sidecar_base(base: str) -> bool {
+    let n = base.len()
+    if n == 0u64 || n > PAI_MAX_BASE_LEN {
+        return false
+    }
+    if base.byte(0u64) == 46u8 || base.byte(n - 1u64) == 46u8 {
+        return false
+    }
+    if base.contains("..") {
+        return false
+    }
+    for i in 0u64..n {
+        if !pai_is_safe_base_byte(base.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn pai_read_fd_utf8_validated(
+    fd: std.os.Fd,
+    max_bytes: u64,
+    require_json: bool,
+) -> Option<str> needs { std.sys.Fs } {
+    let bytes_opt: Option<std.bytes.Bytes> = try {
+        .Some(std.sys.Fs.read_regular_bounded_fd(fd, max_bytes)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let .Some(bytes) = bytes_opt else {
+        return .None
+    }
+    if bytes.len() > max_bytes {
+        return .None
+    }
+    let text_opt: Option<str> = try {
+        .Some(std.text.from_utf8_slice(bytes.view_of())?)
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+    let .Some(text) = text_opt else {
+        return .None
+    }
+    if pai_has_nul(text) {
+        return .None
+    }
+    if require_json {
+        let valid_json = try {
+            let _ = std.json.Value.parse(text)?
+            true
+        } catch {
+            std.json.Bad { .. } => false,
+        }
+        if !valid_json {
+            return .None
+        }
+    }
+    .Some(move text)
+}
+
+priv fn pai_read_asset_file(
+    owner_dir: str,
+    segs: [str],
+    max_bytes: u64,
+    require_json: bool,
+    label: str,
+) -> Option<str> needs { std.sys.Fs } {
+    if max_bytes == 0u64 {
+        return .None
+    }
+    let opened = match wimp_open_confined_regular_nofollow(owner_dir, segs, max_bytes, label) {
+        .Ok(v) => v,
+        .Err(_) => return .None,
+    }
+    let (fd, _) = opened
+    let out = pai_read_fd_utf8_validated(fd, max_bytes, require_json)
+    std.sys.Fs.close_quiet(move fd)
+    out
+}
+
+priv fn pai_try_insert_root_asset(
+    owner_dir: str,
+    filename: str,
+    cap: u64,
+    require_json: bool,
+    mut total_bytes: u64,
+    mut assets: Map<str, str>,
+) needs { std.sys.Fs } {
+    if total_bytes >= PAI_MAX_TOTAL_BYTES {
+        return
+    }
+    let remaining = PAI_MAX_TOTAL_BYTES - total_bytes
+    let eff_cap = if cap < remaining { cap } else { remaining }
+    let segs: Vec<str> = [filename.clone()]
+    if pai_read_asset_file(owner_dir, segs.view_of(), eff_cap, require_json, filename) is .Some(text) {
+        let tlen = text.len()
+        if tlen <= PAI_MAX_TOTAL_BYTES - total_bytes {
+            total_bytes += tlen
+            assets.insert(xb_api.own_str("${PAI_ASSET_PREFIX}$filename"), move text)
+        }
+    }
+}
+
+priv fn pai_index_pve_sidecars(
+    owner_dir: str,
+    mut total_bytes: u64,
+    mut assets: Map<str, str>,
+) needs { std.sys.Fs } {
+    let flavor = std.path.host_flavor()
+    let pve_dir = std.path.join_in(flavor, owner_dir, "pve")
+    let st_opt = match wimp_lstat_opt(pve_dir, "stat pve directory") {
+        .Ok(v) => v,
+        .Err(_) => return,
+    }
+    let .Some(st) = st_opt else {
+        return
+    }
+    if st.kind is .Symlink || !(st.kind is .Dir) {
+        return
+    }
+    let res_owner: Option<str> = try {
+        .Some(std.sys.Fs.resolve(owner_dir)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let res_pve: Option<str> = try {
+        .Some(std.sys.Fs.resolve(pve_dir)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let .Some(ro) = res_owner else { return }
+    let .Some(rp) = res_pve else { return }
+    if rp == ro || !std.path.is_under_in(flavor, rp, ro) {
+        return
+    }
+
+    let listing_opt: Option<std.os.DirListing> = try {
+        .Some(std.sys.Fs.list_lossless(pve_dir)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let .Some(listing) = listing_opt else {
+        return
+    }
+
+    let schem_bases: Set<str> = Set.new()
+    let json_bases: Vec<str> = []
+    let seen_json_bases: Set<str> = Set.new()
+
+    for i in 0u64..listing.entries.len() {
+        let entry = listing.entries[i]
+        if entry.kind is .Symlink || !(entry.kind is .File) {
+            continue
+        }
+        let name = entry.name
+        if name.ends_with(".schem") && name.len() > 6u64 {
+            let base = name[0u64..(name.len() - 6u64)]
+            if pai_is_safe_sidecar_base(base) {
+                let schem_path = std.path.join_in(flavor, pve_dir, name)
+                if wimp_lstat_opt(schem_path, "stat sidecar schematic") is .Ok(.Some(sst)) {
+                    if !(sst.kind is .Symlink) && sst.kind is .File && sst.len > 0u64 {
+                        let _ = schem_bases.insert(xb_api.own_str(base))
+                    }
+                }
+            }
+        } else if name.ends_with(".json") && name.len() > 5u64 {
+            let base = name[0u64..(name.len() - 5u64)]
+            if pai_is_safe_sidecar_base(base) {
+                let owned_base = xb_api.own_str(base)
+                if seen_json_bases.insert(owned_base.clone()) {
+                    json_bases.push(move owned_base)
+                }
+            }
+        }
+    }
+
+    json_bases.sort()
+    let accepted_bases: Vec<str> = []
+    for i in 0u64..json_bases.len() {
+        if accepted_bases.len() >= PAI_MAX_PVE_SIDECARS || total_bytes >= PAI_MAX_TOTAL_BYTES {
+            break
+        }
+        let base = json_bases[i]
+        if !schem_bases.contains(base) {
+            continue
+        }
+        let json_name = "${base}.json"
+        let remaining = PAI_MAX_TOTAL_BYTES - total_bytes
+        let eff_cap = if PAI_MAX_PVE_SIDECAR_BYTES < remaining {
+            PAI_MAX_PVE_SIDECAR_BYTES
+        } else {
+            remaining
+        }
+        let segs: Vec<str> = ["pve", json_name.clone()]
+        if pai_read_asset_file(owner_dir, segs.view_of(), eff_cap, true, json_name) is .Some(text) {
+            let tlen = text.len()
+            if tlen <= PAI_MAX_TOTAL_BYTES - total_bytes {
+                total_bytes += tlen
+                assets.insert(xb_api.own_str("${PAI_ASSET_PREFIX}pve.${json_name}"), move text)
+                accepted_bases.push(xb_api.own_str(base))
+            }
+        }
+    }
+
+    if !accepted_bases.is_empty() {
+        let index_text = std.text.join(accepted_bases, "\n")
+        if total_bytes <= PAI_MAX_TOTAL_BYTES
+            && index_text.len() <= PAI_MAX_TOTAL_BYTES - total_bytes
+        {
+            assets.insert(xb_api.own_str(PAI_PVE_INDEX_KEY), move index_text)
+        }
+    }
+}
+
+priv fn pai_replace_cached_assets(
+    mut srv: ServerState,
+    owner: str,
+    fresh_assets: Map<str, str>,
+) {
+    let bucket: Map<str, str> = match srv.hot_plugins.persisted_store.remove(owner) {
+        .Some(m) => move m,
+        .None => Map.new(),
+    }
+    let stale_keys: Vec<str> = []
+    let existing = bucket.keys_view()
+    for i in 0u64..existing.len() {
+        let k = existing[i]
+        if k.starts_with(PAI_ASSET_PREFIX) {
+            stale_keys.push(xb_api.own_str(k))
+        }
+    }
+    for i in 0u64..stale_keys.len() {
+        let _ = bucket.remove(stale_keys[i])
+    }
+    let fresh_keys = fresh_assets.keys_view()
+    for i in 0u64..fresh_keys.len() {
+        let k = fresh_keys[i]
+        if fresh_assets.lookup(k) is .Some(v) {
+            bucket.insert(xb_api.own_str(k), xb_api.own_str(v))
+        }
+    }
+    if !bucket.is_empty() {
+        srv.hot_plugins.persisted_store.insert(xb_api.own_str(owner), move bucket)
+    }
+    // Intentionally never marks `srv.hot_plugins.dirty_persisted_plugins`.
+}
+
+/// Indexes bounded generic metadata assets for `owner` under `host.asset.*` in
+/// `srv.hot_plugins.persisted_store` without overwriting non-asset persisted data
+/// and without scheduling disk writes for transient asset entries.
+pub fn plugin_index_resources(
+    mut srv: ServerState,
+    owner: str,
+) needs { std.sys.Fs } {
+    if !xb_plugins.is_safe_plugin_name(owner) {
+        return
+    }
+    let fresh_assets: Map<str, str> = Map.new()
+    let total_bytes: u64 = 0u64
+    if wimp_plugin_owner_dir(srv, owner) is .Ok((_, owner_dir)) {
+        pai_try_insert_root_asset(owner_dir, "config.yml", PAI_MAX_CONFIG_BYTES, false, mut total_bytes, mut fresh_assets)
+        pai_try_insert_root_asset(owner_dir, "config.toml", PAI_MAX_CONFIG_BYTES, false, mut total_bytes, mut fresh_assets)
+        pai_try_insert_root_asset(owner_dir, "config.json", PAI_MAX_CONFIG_BYTES, true, mut total_bytes, mut fresh_assets)
+        pai_try_insert_root_asset(owner_dir, "lang.yml", PAI_MAX_CONFIG_BYTES, false, mut total_bytes, mut fresh_assets)
+        pai_try_insert_root_asset(owner_dir, "voicechat-server.properties", PAI_MAX_CONFIG_BYTES, false, mut total_bytes, mut fresh_assets)
+        pai_try_insert_root_asset(owner_dir, "arena_bank.json", PAI_MAX_ARENA_BANK_BYTES, true, mut total_bytes, mut fresh_assets)
+        pai_index_pve_sidecars(owner_dir, mut total_bytes, mut fresh_assets)
+    }
+    pai_replace_cached_assets(mut srv, owner, fresh_assets)
+}

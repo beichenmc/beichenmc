@@ -1,0 +1,649 @@
+/// Scoped real wire/loopback tests for post-commit `HOT_EVENT_CONTAINER_OPEN`
+/// emission on native physical block containers.
+///
+/// Covers:
+/// - Positive wire opens: chest (custom name & default title), trapped chest,
+///   barrel, crafting table, and furnace
+/// - Field contract: actor metadata, committed `world_name` (ignoring stale
+///   `player_worlds`), clicked `block_x/y/z`, `block_state_id`, canonical base
+///   block id in `channel` (no state properties), `target_id == OpenScreen.container_id`,
+///   container text in `text_arg`, `int_arg == -1`, `menu_id == ""`
+/// - Post-commit observation: `cancel_event = true` keeps screen open, delivers
+///   actions, and still notifies subsequent loaded plugins
+/// - Double chest: clicking right half reports right-half coords/state and
+///   `container.chestDouble`, clicking left half while open suppresses double open,
+///   and closing then reopening emits a new event with the new container id
+/// - Adversarial/rejected/blocked/unchanged paths: cancelled `PLAYER_INTERACT`,
+///   locked chest, sneaking with held item, out-of-reach block, unrelated stone
+///   click while open, same-chest reopen, non-container block, spectator missing BE
+///   and pending `LootTable`, active plugin menu, entity inventory kinds, and
+///   uncommitted title/content state
+namespace xb_server
+
+priv struct BlockOpenRecord {
+    plugin_id: u64,
+    event_kind: u32,
+    actor_id: u64,
+    actor_name: str,
+    actor_uuid: str,
+    actor_gamemode: u8,
+    actor_health: f32,
+    pos_x: f64,
+    pos_y: f64,
+    pos_z: f64,
+    world_name: str,
+    block_x: i32,
+    block_y: i32,
+    block_z: i32,
+    block_state_id: u32,
+    channel: str,
+    target_id: u64,
+    text_arg: str,
+    int_arg: i64,
+    menu_id: str,
+}
+
+priv struct BlockOpenMockState {
+    cancel_interact: bool,
+    cancel_open: bool,
+    emit_score_on_open: bool,
+    records: Vec<BlockOpenRecord>,
+}
+
+priv fn pbc_mock_new() -> BlockOpenMockState {
+    BlockOpenMockState {
+        cancel_interact: false,
+        cancel_open: false,
+        emit_score_on_open: false,
+        records: [],
+    }
+}
+
+priv layer HotLoader.BlockOpenMock(
+    st: std.sync.Shared<std.sync.Mutex<BlockOpenMockState>>,
+): xb_plugins.HotLoader {
+    fn open(path: str) -> u64 {
+        if path.contains("second") { 962u64 } else { 961u64 }
+    }
+    fn abi_version(_lib: u64) -> u32 { xb_api.HOT_ABI_VERSION }
+    fn resolve_on_event(lib: u64) -> u64 { lib }
+    fn invoke_on_event(fn_ptr: u64, ctx_handle: u64) -> i32 {
+        if xb_api.handle_abi_probes(ctx_handle) is .Some(ret) { return ret }
+        std.hot.with_box_mut<xb_api.HotPluginContext, i32>(ctx_handle) { mut ctx =>
+            let kind = ctx.event_kind
+            if kind == xb_api.HOT_EVENT_PLAYER_INTERACT {
+                let block_it = std.sync.Shared.with_mutex(st) { m => m.cancel_interact }
+                if block_it {
+                    ctx.cancel_event = true
+                    ctx.cancel_reason = xb_api.own_str("blocked")
+                    return xb_api.HOT_RET_CANCEL
+                }
+            } else if kind == xb_api.HOT_EVENT_CONTAINER_OPEN {
+                let (cancel_open, emit_score) = std.sync.Shared.with_mutex(st) { mut m =>
+                    m.records.push(BlockOpenRecord {
+                        plugin_id: fn_ptr,
+                        event_kind: kind,
+                        actor_id: ctx.actor_id,
+                        actor_name: xb_api.own_str(ctx.actor_name),
+                        actor_uuid: xb_api.own_str(ctx.actor_uuid),
+                        actor_gamemode: ctx.actor_gamemode,
+                        actor_health: ctx.actor_health,
+                        pos_x: ctx.pos_x,
+                        pos_y: ctx.pos_y,
+                        pos_z: ctx.pos_z,
+                        world_name: xb_api.own_str(ctx.world_name),
+                        block_x: ctx.block_x,
+                        block_y: ctx.block_y,
+                        block_z: ctx.block_z,
+                        block_state_id: ctx.block_state_id,
+                        channel: xb_api.own_str(ctx.channel),
+                        target_id: ctx.target_id,
+                        text_arg: xb_api.own_str(ctx.text_arg),
+                        int_arg: ctx.int_arg,
+                        menu_id: xb_api.own_str(ctx.menu_id),
+                    })
+                    (m.cancel_open, m.emit_score_on_open)
+                }
+                if emit_score {
+                    let holder = if fn_ptr == 962u64 { "p2" } else { "p1" }
+                    ctx.emit_add_score("container_opens", holder, 1i64)
+                }
+                if cancel_open {
+                    ctx.cancel_event = true
+                    ctx.cancel_reason = xb_api.own_str("post_commit_ignore")
+                }
+            }
+            xb_api.HOT_RET_ALLOW
+        }
+    }
+    fn invoke_unguarded(_fn_ptr: u64, _ctx_handle: u64) -> i32 { xb_api.HOT_RET_ALLOW }
+    fn close(_lib: u64) -> i32 { 0i32 }
+    fn last_error() -> str { "" }
+}
+
+priv fn pbc_setup_server() -> (bool, ServerState) {
+    let srv = ServerState.minimal(ServerConfig.default())
+    let blocks_json = """
+    {"state_fields":["props","destroy_speed","explosion_resistance","light","light_damp","occludes","solid","blocks_motion","random_tick","air","replaceable","liquid","extra"],"shapes":[],"blocks":[{"name":"minecraft:air","id":0,"friction":0.6,"speed_factor":1.0,"jump_factor":1.0,"explosion_resistance":0.0,"bounce_restitution":0.0,"property_keys":[],"property_values":[],"state_min":0,"state_max":0,"default_state":0,"has_block_entity":false},{"name":"minecraft:stone","id":1,"item":"minecraft:stone","friction":0.6,"speed_factor":1.0,"jump_factor":1.0,"explosion_resistance":6.0,"bounce_restitution":0.0,"property_keys":[],"property_values":[],"state_min":1,"state_max":1,"default_state":1,"has_block_entity":false},{"name":"minecraft:chest","id":2,"item":"minecraft:chest","friction":0.6,"speed_factor":1.0,"jump_factor":1.0,"explosion_resistance":2.5,"bounce_restitution":0.0,"property_keys":["facing","type"],"property_values":[["north","south","east","west"],["single","left","right"]],"state_min":2,"state_max":13,"default_state":2,"has_block_entity":true},{"name":"minecraft:trapped_chest","id":3,"item":"minecraft:trapped_chest","friction":0.6,"speed_factor":1.0,"jump_factor":1.0,"explosion_resistance":2.5,"bounce_restitution":0.0,"property_keys":["facing","type"],"property_values":[["north","south","east","west"],["single","left","right"]],"state_min":14,"state_max":25,"default_state":14,"has_block_entity":true},{"name":"minecraft:barrel","id":4,"item":"minecraft:barrel","friction":0.6,"speed_factor":1.0,"jump_factor":1.0,"explosion_resistance":2.5,"bounce_restitution":0.0,"property_keys":["open"],"property_values":[["false","true"]],"state_min":26,"state_max":27,"default_state":26,"has_block_entity":true},{"name":"minecraft:crafting_table","id":5,"item":"minecraft:crafting_table","friction":0.6,"speed_factor":1.0,"jump_factor":1.0,"explosion_resistance":2.5,"bounce_restitution":0.0,"property_keys":[],"property_values":[],"state_min":28,"state_max":28,"default_state":28,"has_block_entity":false},{"name":"minecraft:furnace","id":6,"item":"minecraft:furnace","friction":0.6,"speed_factor":1.0,"jump_factor":1.0,"explosion_resistance":3.5,"bounce_restitution":0.0,"property_keys":[],"property_values":[],"state_min":29,"state_max":29,"default_state":29,"has_block_entity":true}],"states":[[[],0.0,0.0,0,0,false,false,false,false,true,true,false,0],[[],1.5,6.0,0,15,true,true,true,false,false,false,false,1],[["north","single"],2.5,2.5,0,0,false,true,true,false,false,false,false,2],[["north","left"],2.5,2.5,0,0,false,true,true,false,false,false,false,2],[["north","right"],2.5,2.5,0,0,false,true,true,false,false,false,false,2],[["south","single"],2.5,2.5,0,0,false,true,true,false,false,false,false,2],[["south","left"],2.5,2.5,0,0,false,true,true,false,false,false,false,2],[["south","right"],2.5,2.5,0,0,false,true,true,false,false,false,false,2],[["east","single"],2.5,2.5,0,0,false,true,true,false,false,false,false,2],[["east","left"],2.5,2.5,0,0,false,true,true,false,false,false,false,2],[["east","right"],2.5,2.5,0,0,false,true,true,false,false,false,false,2],[["west","single"],2.5,2.5,0,0,false,true,true,false,false,false,false,2],[["west","left"],2.5,2.5,0,0,false,true,true,false,false,false,false,2],[["west","right"],2.5,2.5,0,0,false,true,true,false,false,false,false,2],[["north","single"],2.5,2.5,0,0,false,true,true,false,false,false,false,3],[["north","left"],2.5,2.5,0,0,false,true,true,false,false,false,false,3],[["north","right"],2.5,2.5,0,0,false,true,true,false,false,false,false,3],[["south","single"],2.5,2.5,0,0,false,true,true,false,false,false,false,3],[["south","left"],2.5,2.5,0,0,false,true,true,false,false,false,false,3],[["south","right"],2.5,2.5,0,0,false,true,true,false,false,false,false,3],[["east","single"],2.5,2.5,0,0,false,true,true,false,false,false,false,3],[["east","left"],2.5,2.5,0,0,false,true,true,false,false,false,false,3],[["east","right"],2.5,2.5,0,0,false,true,true,false,false,false,false,3],[["west","single"],2.5,2.5,0,0,false,true,true,false,false,false,false,3],[["west","left"],2.5,2.5,0,0,false,true,true,false,false,false,false,3],[["west","right"],2.5,2.5,0,0,false,true,true,false,false,false,false,3],[["false"],2.5,2.5,0,15,true,true,true,false,false,false,false,4],[["true"],2.5,2.5,0,15,true,true,true,false,false,false,false,4],[[],2.5,2.5,0,0,false,true,true,false,false,false,false,5],[[],3.5,3.5,0,15,true,true,true,false,false,false,false,6]]}
+    """
+    let items_json = """
+    {"items":[{"id":0,"name":"minecraft:air","class":"AirItem","max_stack_size":64,"components":"{}"},{"id":1,"name":"minecraft:diamond","class":"Item","max_stack_size":64,"components":"{}"}]}
+    """
+    let breg_opt: Option<xb_data.BlockRegistry> = try {
+        .Some(xb_data.BlockRegistry.parse(std.bytes.of_str(blocks_json).view_of(), "mem:pbc_blocks.json")?)
+    } catch {
+        err => { let _ = err; .None },
+    }
+    let ireg_opt: Option<xb_data.ItemRegistry> = try {
+        .Some(xb_data.ItemRegistry.parse(std.bytes.of_str(items_json).view_of(), "mem:pbc_items.json")?)
+    } catch {
+        err => { let _ = err; .None },
+    }
+    let .Some(breg) = move breg_opt else { return (false, move srv) }
+    let .Some(ireg) = move ireg_opt else { return (false, move srv) }
+    let breg_view: Option<view xb_data.BlockRegistry> = .Some(breg)
+    srv.stage6 = Stage6State.new_seeded(breg_view, 0i64)
+    srv.block_registry = .Some(move breg)
+    srv.item_registry = .Some(move ireg)
+    (true, move srv)
+}
+
+priv fn pbc_send_use_on(
+    hub: std.sync.Shared<std.sync.Mutex<xb_net.LoopbackHub>>,
+    conn: xb_net.ConnId,
+    pos: xb_math.BlockPos,
+    direction: i32,
+    hand: i32,
+    seq: i32,
+) {
+    let w = xb_proto.PacketWriter.new()
+    xb_proto.UseItemOn {
+        hand,
+        block_hit: xb_proto.BlockHitResult {
+            pos,
+            direction,
+            cursor_x: 0.5f32,
+            cursor_y: 1.0f32,
+            cursor_z: 0.5f32,
+            inside: false,
+            world_border_hit: false,
+        },
+        sequence: seq,
+    }.encode(mut w)
+    send_c2s(hub, conn, xb_proto.PLAY_SB_USE_ITEM_ON, w)
+}
+
+priv fn pbc_send_close(
+    hub: std.sync.Shared<std.sync.Mutex<xb_net.LoopbackHub>>,
+    conn: xb_net.ConnId,
+    container_id: i32,
+) {
+    let w = xb_proto.PacketWriter.new()
+    xb_proto.ContainerCloseSb { container_id }.encode(mut w)
+    send_c2s(hub, conn, xb_proto.PLAY_SB_CONTAINER_CLOSE, w)
+}
+
+priv fn pbc_first_open_screen(frames: [Vec<u8>]) -> Option<xb_proto.OpenScreen> {
+    for i in 0..frames.len() {
+        let res: Option<xb_proto.OpenScreen> = try {
+            let (pid, r) = read_pkt_id(frames[i].view_of())?
+            if pid == xb_proto.PLAY_CB_OPEN_SCREEN {
+                .Some(xb_proto.OpenScreen.decode(mut r)?)
+            } else {
+                .None
+            }
+        } catch {
+            err => { let _ = err; .None },
+        }
+        if res is .Some(os) {
+            return .Some(os)
+        }
+    }
+    .None
+}
+
+priv fn pbc_count_records(st: std.sync.Shared<std.sync.Mutex<BlockOpenMockState>>) -> u64 {
+    std.sync.Shared.with_mutex(st) { m => m.records.len() }
+}
+
+priv fn pbc_record_at(
+    st: std.sync.Shared<std.sync.Mutex<BlockOpenMockState>>,
+    idx: u64,
+) -> BlockOpenRecord {
+    std.sync.Shared.with_mutex(st) { m =>
+        let r = m.records[idx]
+        BlockOpenRecord {
+            plugin_id: r.plugin_id,
+            event_kind: r.event_kind,
+            actor_id: r.actor_id,
+            actor_name: xb_api.own_str(r.actor_name),
+            actor_uuid: xb_api.own_str(r.actor_uuid),
+            actor_gamemode: r.actor_gamemode,
+            actor_health: r.actor_health,
+            pos_x: r.pos_x,
+            pos_y: r.pos_y,
+            pos_z: r.pos_z,
+            world_name: xb_api.own_str(r.world_name),
+            block_x: r.block_x,
+            block_y: r.block_y,
+            block_z: r.block_z,
+            block_state_id: r.block_state_id,
+            channel: xb_api.own_str(r.channel),
+            target_id: r.target_id,
+            text_arg: xb_api.own_str(r.text_arg),
+            int_arg: r.int_arg,
+            menu_id: xb_api.own_str(r.menu_id),
+        }
+    }
+}
+
+priv fn pbc_place_player(mut srv: ServerState, conn_raw: u64, x: f64, y: f64, z: f64) {
+    if srv.sessions.remove(conn_raw) is .Some(s) {
+        s.x = x
+        s.y = y
+        s.z = z
+        srv.sessions.insert(conn_raw, move s)
+    }
+}
+
+priv fn pbc_score(srv: ServerState, holder: str) -> i64 {
+    (srv.stage7.scoreboard.get_score("container_opens", holder) ?? 0i32).to_i64()
+}
+
+test "block_container_open: chest, trapped_chest, barrel, crafting_table, furnace, and post-commit cancel" {
+    let mstate = std.sync.Shared.new_mutex(pbc_mock_new())
+    let mlay = mstate.share()
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), HotLoader.BlockOpenMock(mlay) } {
+        let (ok, srv) = pbc_setup_server()
+        assert ok
+        let (ld1, _) = handle_rcon_command(mut srv, "xload first sim://first.so")
+        assert ld1.contains("Loaded")
+        let (ld2, _) = handle_rcon_command(mut srv, "xload second sim://second.so")
+        assert ld2.contains("Loaded")
+
+        let alice = join_offline_player(mut srv, hub, "Alice")
+        pbc_place_player(mut srv, alice.raw, 0.5, -60.0, 0.5)
+        let alice_uuid = match srv.sessions.get_view(alice.raw) {
+            .Some(s) => s.uuid.to_dashed_str(),
+            .None => "",
+        }
+        assert !alice_uuid.is_empty()
+
+        let chest_pos = xb_math.BlockPos.new(2, -60, 0)
+        let trap_pos = xb_math.BlockPos.new(2, -60, 1)
+        let barrel_pos = xb_math.BlockPos.new(2, -60, 2)
+        let craft_pos = xb_math.BlockPos.new(1, -60, 2)
+        let furn_pos = xb_math.BlockPos.new(0, -60, 2)
+        ensure_chunk_loaded(mut srv, chest_pos.chunk_pos())
+
+        let _ = srv.world.set_block(chest_pos, 2u32)
+        let chest_be = xb_block_entities.ContainerBe.new()
+        chest_be.custom_name = "Loot Box"
+        srv.stage6.block_entities.insert(chest_pos, xb_block_entities.BlockEntity.Chest(move chest_be))
+        let _ = srv.world.set_block(trap_pos, 14u32)
+        let _ = srv.world.set_block(barrel_pos, 26u32)
+        let _ = srv.world.set_block(craft_pos, 28u32)
+        let _ = srv.world.set_block(furn_pos, 29u32)
+
+        // Poison player_worlds to verify committed world name is reported without mutating player_worlds.
+        srv.hot_plugins.player_worlds.insert(alice.raw, xb_api.own_str("stale_world"))
+        std.sync.Shared.with_mutex(mstate) { mut m =>
+            m.cancel_open = true
+            m.emit_score_on_open = true
+        }
+        let _ = drain_s2c(hub, alice)
+
+        // 1. Single chest with custom name; listener sets cancel_event=true, yet screen stays open & both plugins observe.
+        pbc_send_use_on(hub, alice, chest_pos, 1, 0, 1)
+        step_tick(mut srv, .Some(0u64))
+        let f_chest = drain_s2c(hub, alice)
+        let os_chest = pbc_first_open_screen(f_chest.view_of())
+        assert os_chest.is_some()
+        let cid_chest = match os_chest { .Some(o) => o.container_id, .None => 0 }
+        assert cid_chest > 0
+        assert pbc_count_records(mstate) == 2u64
+        let r0 = pbc_record_at(mstate, 0u64)
+        let r1 = pbc_record_at(mstate, 1u64)
+        assert r0.plugin_id == 961u64
+        assert r1.plugin_id == 962u64
+        assert r0.event_kind == xb_api.HOT_EVENT_CONTAINER_OPEN
+        assert r0.actor_id == alice.raw
+        assert r0.actor_name == "Alice"
+        assert r0.actor_uuid == alice_uuid
+        assert r0.actor_gamemode == 0u8
+        assert r0.actor_health == 20.0f32
+        assert r0.pos_x == 0.5 && r0.pos_y == -60.0 && r0.pos_z == 0.5
+        assert r0.world_name == "world"
+        assert r0.block_x == 2 && r0.block_y == -60 && r0.block_z == 0
+        assert r0.block_state_id == 2u32
+        assert r0.channel == "minecraft:chest"
+        assert r0.target_id == cid_chest.cast_unsigned()
+        assert r0.text_arg == "Loot Box"
+        assert r0.int_arg == -1i64
+        assert r0.menu_id.is_empty()
+        assert pbc_score(srv, "p1") == 1i64
+        assert pbc_score(srv, "p2") == 1i64
+        assert srv.hot_plugins.player_worlds.lookup(alice.raw) == .Some("stale_world")
+        assert srv.sessions.get_view(alice.raw) is .Some(sv) && sv.open_container_id == cid_chest
+
+        // 2. Trapped chest (canonical base id without state props).
+        pbc_send_close(hub, alice, cid_chest)
+        step_tick(mut srv, .Some(0u64))
+        let _ = drain_s2c(hub, alice)
+        pbc_send_use_on(hub, alice, trap_pos, 1, 0, 2)
+        step_tick(mut srv, .Some(0u64))
+        let f_trap = drain_s2c(hub, alice)
+        let cid_trap = match pbc_first_open_screen(f_trap.view_of()) { .Some(o) => o.container_id, .None => 0 }
+        assert cid_trap > 0
+        assert pbc_count_records(mstate) == 4u64
+        let rt = pbc_record_at(mstate, 2u64)
+        assert rt.channel == "minecraft:trapped_chest"
+        assert rt.block_state_id == 14u32
+        assert rt.block_x == 2 && rt.block_y == -60 && rt.block_z == 1
+        assert rt.target_id == cid_trap.cast_unsigned()
+        assert rt.text_arg == "container.chest"
+
+        // 3. Barrel.
+        pbc_send_close(hub, alice, cid_trap)
+        step_tick(mut srv, .Some(0u64))
+        let _ = drain_s2c(hub, alice)
+        pbc_send_use_on(hub, alice, barrel_pos, 1, 0, 3)
+        step_tick(mut srv, .Some(0u64))
+        let f_barrel = drain_s2c(hub, alice)
+        let cid_barrel = match pbc_first_open_screen(f_barrel.view_of()) { .Some(o) => o.container_id, .None => 0 }
+        assert cid_barrel > 0
+        assert pbc_count_records(mstate) == 6u64
+        let rb = pbc_record_at(mstate, 4u64)
+        assert rb.channel == "minecraft:barrel"
+        // The barrel has already switched from closed (26) to open (27).
+        assert rb.block_state_id == 27u32 && srv.world.get_block(barrel_pos) == rb.block_state_id
+        assert rb.text_arg == "container.barrel"
+
+        // 4. Crafting table & furnace.
+        pbc_send_close(hub, alice, cid_barrel)
+        step_tick(mut srv, .Some(0u64))
+        let _ = drain_s2c(hub, alice)
+        pbc_send_use_on(hub, alice, craft_pos, 1, 0, 4)
+        step_tick(mut srv, .Some(0u64))
+        let f_craft = drain_s2c(hub, alice)
+        let cid_craft = match pbc_first_open_screen(f_craft.view_of()) { .Some(o) => o.container_id, .None => 0 }
+        assert cid_craft > 0
+        assert pbc_count_records(mstate) == 8u64
+        let rc = pbc_record_at(mstate, 6u64)
+        assert rc.channel == "minecraft:crafting_table"
+        assert rc.block_state_id == 28u32
+        assert rc.text_arg == "container.crafting"
+
+        pbc_send_close(hub, alice, cid_craft)
+        step_tick(mut srv, .Some(0u64))
+        let _ = drain_s2c(hub, alice)
+        pbc_send_use_on(hub, alice, furn_pos, 1, 0, 5)
+        step_tick(mut srv, .Some(0u64))
+        let f_furn = drain_s2c(hub, alice)
+        let cid_furn = match pbc_first_open_screen(f_furn.view_of()) { .Some(o) => o.container_id, .None => 0 }
+        assert cid_furn > 0
+        assert pbc_count_records(mstate) == 10u64
+        let rf = pbc_record_at(mstate, 8u64)
+        assert rf.channel == "minecraft:furnace"
+        assert rf.block_state_id == 29u32
+        assert rf.text_arg == "container.furnace"
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+    std.sync.Shared.release_mutex(move mlay)
+    std.sync.Shared.release_mutex(move mstate)
+}
+
+test "block_container_open: double chest clicked coordinate, double-open suppression, and reopen" {
+    let mstate = std.sync.Shared.new_mutex(pbc_mock_new())
+    let mlay = mstate.share()
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), HotLoader.BlockOpenMock(mlay) } {
+        let (ok, srv) = pbc_setup_server()
+        assert ok
+        let (ld, _) = handle_rcon_command(mut srv, "xload first sim://first.so")
+        assert ld.contains("Loaded")
+
+        let alice = join_offline_player(mut srv, hub, "Alice")
+        pbc_place_player(mut srv, alice.raw, 2.5, -60.0, 2.5)
+        let left_pos = xb_math.BlockPos.new(2, -60, 0)
+        let right_pos = xb_math.BlockPos.new(3, -60, 0)
+        ensure_chunk_loaded(mut srv, left_pos.chunk_pos())
+        let _ = srv.world.set_block(left_pos, 3u32)
+        let _ = srv.world.set_block(right_pos, 4u32)
+        let _ = drain_s2c(hub, alice)
+
+        // Click right half -> emits actual clicked right-half coordinates/state id and double title.
+        pbc_send_use_on(hub, alice, right_pos, 1, 0, 1)
+        step_tick(mut srv, .Some(0u64))
+        let f_dbl1 = drain_s2c(hub, alice)
+        let cid1 = match pbc_first_open_screen(f_dbl1.view_of()) { .Some(o) => o.container_id, .None => 0 }
+        assert cid1 > 0
+        assert pbc_count_records(mstate) == 1u64
+        let rec = pbc_record_at(mstate, 0u64)
+        assert rec.block_x == 3 && rec.block_y == -60 && rec.block_z == 0
+        assert rec.block_state_id == 4u32
+        assert rec.channel == "minecraft:chest"
+        assert rec.text_arg == "container.chestDouble"
+        assert rec.target_id == cid1.cast_unsigned()
+
+        // Click left half of the same already-open double chest -> suppressed (no double open).
+        pbc_send_use_on(hub, alice, left_pos, 1, 0, 2)
+        step_tick(mut srv, .Some(0u64))
+        let _ = drain_s2c(hub, alice)
+        assert pbc_count_records(mstate) == 1u64
+
+        // Close and reopen left half -> emits new viewer with left-half coordinates.
+        let cur_cid = match srv.sessions.get_view(alice.raw) {
+            .Some(sv) => sv.open_container_id,
+            .None => 0,
+        }
+        pbc_send_close(hub, alice, cur_cid)
+        step_tick(mut srv, .Some(0u64))
+        let _ = drain_s2c(hub, alice)
+        pbc_send_use_on(hub, alice, left_pos, 1, 0, 3)
+        step_tick(mut srv, .Some(0u64))
+        let f_dbl2 = drain_s2c(hub, alice)
+        let cid2 = match pbc_first_open_screen(f_dbl2.view_of()) { .Some(o) => o.container_id, .None => 0 }
+        assert cid2 > 0
+        assert pbc_count_records(mstate) == 2u64
+        let rec2 = pbc_record_at(mstate, 1u64)
+        assert rec2.block_x == 2 && rec2.block_y == -60 && rec2.block_z == 0
+        assert rec2.block_state_id == 3u32
+        assert rec2.target_id == cid2.cast_unsigned()
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+    std.sync.Shared.release_mutex(move mlay)
+    std.sync.Shared.release_mutex(move mstate)
+}
+
+test "block_container_open: rejects cancelled, locked, sneaking, far, unrelated, double, spectator-blocked, plugin-menu, entity, and uncommitted" {
+    let mstate = std.sync.Shared.new_mutex(pbc_mock_new())
+    let mlay = mstate.share()
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), HotLoader.BlockOpenMock(mlay) } {
+        let (ok, srv) = pbc_setup_server()
+        assert ok
+        let (ld, _) = handle_rcon_command(mut srv, "xload first sim://first.so")
+        assert ld.contains("Loaded")
+
+        let alice = join_offline_player(mut srv, hub, "Alice")
+        pbc_place_player(mut srv, alice.raw, 0.5, -60.0, 0.5)
+        let stone_pos = xb_math.BlockPos.new(1, -60, 0)
+        let chest_pos = xb_math.BlockPos.new(2, -60, 0)
+        let locked_pos = xb_math.BlockPos.new(2, -60, 1)
+        let far_pos = xb_math.BlockPos.new(20, -60, 0)
+        let no_be_pos = xb_math.BlockPos.new(0, -60, 2)
+        let loot_pos = xb_math.BlockPos.new(1, -60, 2)
+        ensure_chunk_loaded(mut srv, chest_pos.chunk_pos())
+        ensure_chunk_loaded(mut srv, far_pos.chunk_pos())
+        let _ = srv.world.set_block(stone_pos, 1u32)
+        let _ = srv.world.set_block(chest_pos, 2u32)
+        let _ = srv.world.set_block(locked_pos, 2u32)
+        let _ = srv.world.set_block(far_pos, 2u32)
+        let _ = srv.world.set_block(no_be_pos, 2u32)
+        let _ = srv.world.set_block(loot_pos, 2u32)
+        let locked_be = xb_block_entities.ContainerBe.new()
+        locked_be.extra.put_str("lock", "Key")
+        srv.stage6.block_entities.insert(locked_pos, xb_block_entities.BlockEntity.Chest(move locked_be))
+        let loot_be = xb_block_entities.ContainerBe.new()
+        loot_be.extra.put_str("LootTable", "minecraft:chests/simple_dungeon")
+        srv.stage6.block_entities.insert(loot_pos, xb_block_entities.BlockEntity.Chest(move loot_be))
+        let _ = drain_s2c(hub, alice)
+
+        // 1. Non-container stone block.
+        pbc_send_use_on(hub, alice, stone_pos, 1, 0, 1)
+        step_tick(mut srv, .Some(0u64))
+        let f_stone = drain_s2c(hub, alice)
+        assert pbc_first_open_screen(f_stone.view_of()).is_none()
+        assert pbc_count_records(mstate) == 0u64
+
+        // 2. Cancelled HOT_EVENT_PLAYER_INTERACT.
+        std.sync.Shared.with_mutex(mstate) { mut m => m.cancel_interact = true }
+        pbc_send_use_on(hub, alice, chest_pos, 1, 0, 2)
+        step_tick(mut srv, .Some(0u64))
+        let f_cancel = drain_s2c(hub, alice)
+        assert pbc_first_open_screen(f_cancel.view_of()).is_none()
+        assert pbc_count_records(mstate) == 0u64
+        std.sync.Shared.with_mutex(mstate) { mut m => m.cancel_interact = false }
+
+        // 3. Locked chest.
+        pbc_send_use_on(hub, alice, locked_pos, 1, 0, 3)
+        step_tick(mut srv, .Some(0u64))
+        let f_lock = drain_s2c(hub, alice)
+        assert pbc_first_open_screen(f_lock.view_of()).is_none()
+        assert pbc_count_records(mstate) == 0u64
+
+        // 4. Out-of-reach chest.
+        pbc_send_use_on(hub, alice, far_pos, 1, 0, 4)
+        step_tick(mut srv, .Some(0u64))
+        let f_far = drain_s2c(hub, alice)
+        assert pbc_first_open_screen(f_far.view_of()).is_none()
+        assert pbc_count_records(mstate) == 0u64
+
+        // 5. Sneaking with a held item suppresses block open.
+        if srv.sessions.remove(alice.raw) is .Some(s) {
+            s.sneaking = true
+            s.inventory.slots[xb_menu.selected_slot_index(s.inventory)] = xb_menu.ItemStack.new(1u32, 1u8, 64u8)
+            srv.sessions.insert(alice.raw, move s)
+        }
+        pbc_send_use_on(hub, alice, chest_pos, 1, 0, 5)
+        step_tick(mut srv, .Some(0u64))
+        let _ = drain_s2c(hub, alice)
+        assert pbc_count_records(mstate) == 0u64
+        if srv.sessions.remove(alice.raw) is .Some(s) {
+            s.sneaking = false
+            s.inventory.slots[xb_menu.selected_slot_index(s.inventory)] = xb_menu.ItemStack.empty()
+            srv.sessions.insert(alice.raw, move s)
+        }
+
+        // 6. Active plugin menu suppresses native block container open emission.
+        srv.hot_plugins.open_menus.insert(
+            alice.raw,
+            xb_plugins.HostOpenMenu {
+                container_id: 9,
+                menu_id: "admin:menu",
+                title: "Admin",
+                rows: 3u8,
+                slots: Map.new(),
+            },
+        )
+        pbc_send_use_on(hub, alice, chest_pos, 1, 0, 6)
+        step_tick(mut srv, .Some(0u64))
+        let _ = drain_s2c(hub, alice)
+        assert pbc_count_records(mstate) == 0u64
+        let _ = srv.hot_plugins.open_menus.remove(alice.raw)
+
+        // 7. Open chest once, then click unrelated stone and re-click same chest (double open).
+        if srv.sessions.remove(alice.raw) is .Some(s) {
+            s.open_container_id = 0
+            s.open_container_kind = OPEN_CONT_NONE
+            s.open_container_pos = 0i64
+            s.inventory.open_aux_pos = 0i64
+            srv.sessions.insert(alice.raw, move s)
+        }
+        pbc_send_use_on(hub, alice, chest_pos, 1, 0, 7)
+        step_tick(mut srv, .Some(0u64))
+        let f_open1 = drain_s2c(hub, alice)
+        let open_cid = match pbc_first_open_screen(f_open1.view_of()) { .Some(o) => o.container_id, .None => 0 }
+        assert open_cid > 0
+        assert pbc_count_records(mstate) == 1u64
+
+        pbc_send_use_on(hub, alice, stone_pos, 1, 0, 8)
+        step_tick(mut srv, .Some(0u64))
+        let _ = drain_s2c(hub, alice)
+        assert pbc_count_records(mstate) == 1u64
+
+        pbc_send_use_on(hub, alice, chest_pos, 1, 0, 9)
+        step_tick(mut srv, .Some(0u64))
+        let _ = drain_s2c(hub, alice)
+        assert pbc_count_records(mstate) == 1u64
+
+        // Close before spectator checks.
+        let cur_cid = match srv.sessions.get_view(alice.raw) { .Some(sv) => sv.open_container_id, .None => 0 }
+        pbc_send_close(hub, alice, cur_cid)
+        step_tick(mut srv, .Some(0u64))
+        let _ = drain_s2c(hub, alice)
+
+        // 8. Spectator rejected on missing BE and pending LootTable; accepted on live BE chest.
+        if srv.sessions.remove(alice.raw) is .Some(s) {
+            s.vitals.gamemode = .Spectator
+            srv.sessions.insert(alice.raw, move s)
+        }
+        pbc_send_use_on(hub, alice, no_be_pos, 1, 0, 10)
+        step_tick(mut srv, .Some(0u64))
+        let _ = drain_s2c(hub, alice)
+        assert pbc_count_records(mstate) == 1u64
+
+        pbc_send_use_on(hub, alice, loot_pos, 1, 0, 11)
+        step_tick(mut srv, .Some(0u64))
+        let _ = drain_s2c(hub, alice)
+        assert pbc_count_records(mstate) == 1u64
+
+        pbc_send_use_on(hub, alice, chest_pos, 1, 0, 12)
+        step_tick(mut srv, .Some(0u64))
+        let f_spec = drain_s2c(hub, alice)
+        let spec_cid = match pbc_first_open_screen(f_spec.view_of()) { .Some(o) => o.container_id, .None => 0 }
+        assert spec_cid > 0
+        assert pbc_count_records(mstate) == 2u64
+        let rs = pbc_record_at(mstate, 1u64)
+        assert rs.actor_gamemode == 3u8
+        assert rs.channel == "minecraft:chest"
+        assert rs.target_id == spec_cid.cast_unsigned()
+
+        // 9. Direct guard checks: entity inventory kinds and uncommitted title/content state never emit.
+        if srv.sessions.remove(alice.raw) is .Some(s) {
+            s.open_container_id = 40
+            s.open_container_kind = OPEN_CONT_VEHICLE
+            s.open_container_pos = chest_pos.pack_long()
+            s.open_container_content_state_id = 1
+            srv.sessions.insert(alice.raw, move s)
+        }
+        dispatch_plugin_block_container_open_if_new(
+            mut srv, alice.raw, chest_pos, xb_survival.SurvivalDim.Overworld, 0, OPEN_CONT_NONE, 0i64, 0i64,
+        )
+        assert pbc_count_records(mstate) == 2u64
+
+        if srv.sessions.remove(alice.raw) is .Some(s) {
+            s.open_container_id = 41
+            s.open_container_kind = OPEN_CONT_CHEST
+            s.open_container_pos = chest_pos.pack_long()
+            s.open_container_content_state_id = 0
+            s.open_container_content_hash = 0u64
+            srv.sessions.insert(alice.raw, move s)
+        }
+        dispatch_plugin_block_container_open_if_new(
+            mut srv, alice.raw, chest_pos, xb_survival.SurvivalDim.Overworld, 0, OPEN_CONT_NONE, 0i64, 0i64,
+        )
+        assert pbc_count_records(mstate) == 2u64
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+    std.sync.Shared.release_mutex(move mlay)
+    std.sync.Shared.release_mutex(move mstate)
+}

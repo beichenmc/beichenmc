@@ -1,0 +1,219 @@
+/// Host command-tree and tab-completion regressions: executable plugin paths
+/// beside greedy fallbacks, case-sensitive parsing, permission gating, and
+/// case-insensitive ordering for tree-seeded suggestions.
+namespace xb_server
+
+priv fn ctt_demo_manifest() -> str {
+    """
+    {
+        "permissions": {
+            "demo.modes": "true",
+            "demo.secret": "op"
+        },
+        "command-permissions": {
+            "demo": "demo.modes",
+            "demo modes secret": "demo.secret"
+        },
+        "commands": {
+            "demo": {
+                "sub": [
+                    { "path": "modes", "args": [{ "name": "args", "type": "greedy" }] },
+                    { "path": "modes alpha on" },
+                    { "path": "modes alpha off" },
+                    { "path": "modes alpha status" },
+                    { "path": "modes beta on" },
+                    { "path": "modes beta off" },
+                    { "path": "modes beta status" },
+                    { "path": "modes secret on" }
+                ]
+            }
+        }
+    }
+    """
+}
+
+priv fn ctt_registry() -> HotCommandRegistry {
+    let manifest = ctt_demo_manifest()
+    let schemas: Vec<xb_plugins.LoadedCommandSchema> = Vec.with_capacity(1u64)
+    schemas.push(xb_plugins.LoadedCommandSchema {
+        plugin_name: xb_api.own_str("demo"),
+        revision: 1u64,
+        schema_json: xb_api.own_str(manifest),
+    })
+    compile_hot_command_registry(schemas.view_of())
+}
+
+priv fn ctt_child_idx(
+    tree: xb_proto.CommandsCb,
+    parent: i32,
+    name: str,
+    kind: xb_proto.CmdNodeKind,
+) -> i32 {
+    if parent < 0i32 || parent.to_u64() >= tree.entries.len() {
+        return -1i32
+    }
+    let kids = tree.entries[parent.to_u64()].children.view_of()
+    for i in 0..kids.len() {
+        let ci = kids[i]
+        if ci >= 0i32 && ci.to_u64() < tree.entries.len() {
+            let n = tree.entries[ci.to_u64()]
+            if n.kind == kind && n.name == name {
+                return ci
+            }
+        }
+    }
+    -1i32
+}
+
+priv fn ctt_path_idx(tree: xb_proto.CommandsCb, segs: [str]) -> i32 {
+    let cur = tree.root_index
+    for si in 0..segs.len() {
+        cur = ctt_child_idx(tree, cur, segs[si], xb_proto.CmdNodeKind.Literal)
+        if cur < 0i32 {
+            return -1i32
+        }
+    }
+    cur
+}
+
+priv fn ctt_fresh_tree() -> xb_proto.CommandsCb {
+    let root = xb_proto.CmdWireNode.new_root()
+    xb_proto.CommandsCb { entries: [move root], root_index: 0i32 }
+}
+
+test "plugin wire paths keep executable literals beside greedy fallback without duplicates or leaks" {
+    let reg = ctt_registry()
+    let plain_perms: Map<str, bool> = Map.new()
+    let tree0 = ctt_fresh_tree()
+    append_hot_command_nodes_from_registry(
+        mut tree0,
+        reg,
+        0u8,
+        "Plain",
+        "",
+        plain_perms,
+        [],
+    )
+
+    let demo = ctt_child_idx(tree0, tree0.root_index, "demo", xb_proto.CmdNodeKind.Literal)
+    assert demo >= 0i32
+    let root_kids = tree0.entries[tree0.root_index.to_u64()].children.view_of()
+    let demo_count = 0u64
+    for i in 0..root_kids.len() {
+        let ci = root_kids[i]
+        if ci >= 0i32 && ci.to_u64() < tree0.entries.len() {
+            let n = tree0.entries[ci.to_u64()]
+            if n.kind == xb_proto.CmdNodeKind.Literal && n.name == "demo" {
+                demo_count += 1u64
+            }
+        }
+    }
+    assert demo_count == 1u64
+
+    let modes = ctt_child_idx(tree0, demo, "modes", xb_proto.CmdNodeKind.Literal)
+    assert modes >= 0i32
+    let greedy = ctt_child_idx(tree0, modes, "args", xb_proto.CmdNodeKind.Argument)
+    assert greedy >= 0i32 && tree0.entries[greedy.to_u64()].executable
+    let alpha_on = ctt_path_idx(tree0, ["demo", "modes", "alpha", "on"])
+    let alpha_off = ctt_path_idx(tree0, ["demo", "modes", "alpha", "off"])
+    let alpha_status = ctt_path_idx(tree0, ["demo", "modes", "alpha", "status"])
+    let beta_on = ctt_path_idx(tree0, ["demo", "modes", "beta", "on"])
+    let beta_off = ctt_path_idx(tree0, ["demo", "modes", "beta", "off"])
+    let beta_status = ctt_path_idx(tree0, ["demo", "modes", "beta", "status"])
+    assert alpha_on >= 0i32 && tree0.entries[alpha_on.to_u64()].executable
+    assert alpha_off >= 0i32 && tree0.entries[alpha_off.to_u64()].executable
+    assert alpha_status >= 0i32 && tree0.entries[alpha_status.to_u64()].executable
+    assert beta_on >= 0i32 && tree0.entries[beta_on.to_u64()].executable
+    assert beta_off >= 0i32 && tree0.entries[beta_off.to_u64()].executable
+    assert beta_status >= 0i32 && tree0.entries[beta_status.to_u64()].executable
+    assert ctt_path_idx(tree0, ["demo", "modes", "secret", "on"]) < 0i32
+
+    let tree4 = ctt_fresh_tree()
+    let op_perms: Map<str, bool> = Map.new()
+    append_hot_command_nodes_from_registry(
+        mut tree4,
+        reg,
+        4u8,
+        "Host",
+        "",
+        op_perms,
+        [],
+    )
+    let secret_on = ctt_path_idx(tree4, ["demo", "modes", "secret", "on"])
+    assert secret_on >= 0i32 && tree4.entries[secret_on.to_u64()].executable
+
+    let check_plain: Map<str, bool> = Map.new()
+    let plain_reply = filter_hot_suggestions_from_registry(
+        reg,
+        "/demo modes ",
+        ["secret", "alpha"],
+        0u8,
+        "Plain",
+        "",
+        check_plain,
+        [],
+    )
+    assert !plain_reply.suggestions.contains("secret")
+    assert plain_reply.suggestions.contains("alpha")
+
+    let check_op: Map<str, bool> = Map.new()
+    let op_reply = filter_hot_suggestions_from_registry(
+        reg,
+        "/demo modes ",
+        ["secret", "alpha"],
+        4u8,
+        "Host",
+        "",
+        check_op,
+        [],
+    )
+    assert op_reply.suggestions.contains("secret")
+    assert op_reply.suggestions.contains("alpha")
+}
+
+test "wire tree preserves executable literal paths below non-executable intermediates" {
+    let raw = r#"{"type":"root","children":{"alpha":{"type":"literal","executable":false,"children":{"beta":{"type":"literal","executable":false,"children":{"on":{"type":"literal","executable":true}}}}}}}"#
+    let ocm = xb_commands.ocm_load_tree_from_json(raw)
+    assert ocm.ok
+    let wire = cwt_wire_tree_for_ocm(ocm, 0u8)
+    let beta = ctt_path_idx(wire, ["alpha", "beta"])
+    let on = ctt_path_idx(wire, ["alpha", "beta", "on"])
+    assert beta >= 0i32 && !wire.entries[beta.to_u64()].executable
+    assert on >= 0i32 && wire.entries[on.to_u64()].executable
+}
+
+test "tree suggestions sort case-insensitively while command parsing stays case-sensitive" {
+    let sorted: Vec<str> = Vec.with_capacity(4u64)
+    sorted.push("Beta")
+    sorted.push("alpha")
+    sorted.push("apple")
+    sorted.push("Árbol")
+    sorted.sort_by { a, b =>
+        hot_cmp_ignore_case_utf16(a, b)
+    }
+    assert std.text.join(sorted, " ") == "alpha apple Beta Árbol"
+
+    let reg = ctt_registry()
+    let empty_perms: Map<str, bool> = Map.new()
+    let reply = filter_hot_suggestions_from_registry(
+        reg,
+        "/",
+        ["Beta", "alpha", "apple", "Árbol", "alpha"],
+        4u8,
+        "Host",
+        "",
+        empty_perms,
+        [],
+    )
+    assert reply.suggestions.len() == 4u64
+    assert std.text.join(reply.suggestions, " ") == "alpha apple Beta Árbol"
+
+    let regs = xb_commands.ocm_empty_regs()
+    let lang = xb_commands.ocm_empty_lang()
+    assert hot_command_syntax_error(reg, "demo modes alpha on", 0u8, regs, lang).is_none()
+    assert hot_command_syntax_error(reg, "DEMO modes alpha on", 0u8, regs, lang).is_some()
+    assert hot_command_syntax_error(reg, "demo modes alpha ON", 0u8, regs, lang).is_some()
+    // An untyped root has a greedy sibling. Only the exact `modes`
+    // literal commits to its children; the other spelling goes to the guest.
+    assert hot_command_syntax_error(reg, "demo MODES alpha ON", 0u8, regs, lang).is_none()
+}

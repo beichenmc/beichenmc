@@ -1,0 +1,1629 @@
+/// Isolated persistence, validation, region loading, POI/entity isolation, and
+/// hot-restart metadata codec helpers for managed custom dimensions (`SurvivalDim.Custom(u8)`).
+namespace xb_server
+
+pub const MS_METADATA_FILE: str = "managed_worlds.dat"
+pub const MS_METADATA_VERSION: i32 = 1i32
+pub const MS_HOT_MAGIC: u32 = 0x4D4C5631u32
+pub const MS_HOT_VERSION: u32 = 1u32
+priv const MS_MAX_NAME_LEN: u64 = 128u64
+priv const MS_MAX_CUSTOM_WORLDS: u64 = 253u64
+priv const MS_MAX_HOT_CHUNKS: u64 = 1_000_000u64
+
+// ---------------------------------------------------------------------------
+// Name, environment, generator validation and builtin alias guards
+// ---------------------------------------------------------------------------
+
+priv fn ms_strip_mc_prefix(low: str) -> str {
+    if low.starts_with("minecraft:") {
+        low[10u64..low.len()].clone()
+    } else {
+        low.clone()
+    }
+}
+
+/// True when `raw` names a built-in dimension or legacy alias that must never
+/// be registered or aliased as a custom managed world.
+pub fn ms_is_builtin_alias(raw: str) -> bool {
+    let low = ascii_lower_str(raw.trim())
+    let body = ms_strip_mc_prefix(low)
+    body.is_empty()
+        || body == "world"
+        || body == "overworld"
+        || body == "nether"
+        || body == "the_nether"
+        || body == "world_nether"
+        || body == "end"
+        || body == "the_end"
+        || body == "world_the_end"
+}
+
+/// Normalizes a Minecraft dimension path (without `minecraft:` prefix) and rejects
+/// foreign namespaces, traversal segments, separators, control bytes, and invalid chars.
+pub fn ms_normalize_world_name(raw: str) -> Option<str> {
+    let low = ascii_lower_str(raw.trim())
+    if low.is_empty() {
+        return .None
+    }
+    let body = ms_strip_mc_prefix(low)
+    if body.is_empty() || body.len() > MS_MAX_NAME_LEN {
+        return .None
+    }
+    if body.byte(0u64) == 47u8 || body.byte(body.len() - 1u64) == 47u8 {
+        return .None
+    }
+    let seg_start: u64 = 0u64
+    let n = body.len()
+    for i in 0..=n {
+        let at_end = i == n
+        let ch: u8 = if at_end { 47u8 } else { body.byte(i) }
+        if ch == 47u8 {
+            let seg_len = i - seg_start
+            if seg_len == 0u64 {
+                return .None
+            }
+            if seg_len == 1u64 && body.byte(seg_start) == 46u8 {
+                return .None
+            }
+            if seg_len == 2u64 && body.byte(seg_start) == 46u8 && body.byte(seg_start + 1u64) == 46u8 {
+                return .None
+            }
+            seg_start = i + 1u64
+            continue
+        }
+        let is_lower = ch >= 97u8 && ch <= 122u8
+        let is_digit = ch >= 48u8 && ch <= 57u8
+        let is_punct = ch == 95u8 || ch == 45u8 || ch == 46u8
+        if !is_lower && !is_digit && !is_punct {
+            return .None
+        }
+    }
+    .Some(body)
+}
+
+/// Validates a custom dimension path, rejecting traversal, invalid syntax, and builtin aliases.
+pub fn ms_validate_custom_name(raw: str) -> Option<str> {
+    let .Some(norm) = ms_normalize_world_name(raw) else { return .None }
+    if ms_is_builtin_alias(norm) {
+        return .None
+    }
+    .Some(norm)
+}
+
+/// Strictly validates a managed world environment without falling back to a stray default.
+pub fn ms_validate_custom_env(raw: str) -> Option<str> {
+    let low = ascii_lower_str(raw.trim())
+    match low {
+        "normal" | "overworld" => .Some("normal"),
+        "nether" | "the_nether" => .Some("nether"),
+        "end" | "the_end" => .Some("the_end"),
+        _ => .None,
+    }
+}
+
+/// Strictly validates a managed world generator without falling back to a stray default.
+pub fn ms_validate_custom_generator(raw: str) -> Option<str> {
+    let low = ascii_lower_str(raw.trim())
+    match low {
+        "void" => .Some("void"),
+        "flat" => .Some("flat"),
+        "default" => .Some("default"),
+        "normal" => .Some("normal"),
+        "region" => .Some("region"),
+        "vanilla" => .Some("vanilla"),
+        _ => .None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Isolated Anvil directory resolution (never aliases primary Overworld)
+// ---------------------------------------------------------------------------
+
+priv fn ms_make_dim_dirs(name: str, dir: str) -> xb_anvil.DimensionDirs {
+    let norm_dir = std.path.normalize(dir)
+    let region_dir = std.path.join(norm_dir, "region")
+    let entities_dir = std.path.join(norm_dir, "entities")
+    let poi_dir = std.path.join(norm_dir, "poi")
+    let data_parent = std.path.join(norm_dir, "data")
+    let data_dir = std.path.join(data_parent, "minecraft")
+    xb_anvil.DimensionDirs {
+        name: name.clone(),
+        dir: norm_dir,
+        region_dir,
+        entities_dir,
+        poi_dir,
+        data_dir,
+    }
+}
+
+/// Always resolves `<root>/dimensions/minecraft/<norm>` for a validated custom world,
+/// ignoring legacy flat `<root>/region` detection so custom storage never aliases primary.
+pub fn ms_dim_dirs_for_name(root_dir: str, name: str) -> Option<xb_anvil.DimensionDirs> {
+    if root_dir.trim().is_empty() {
+        return .None
+    }
+    let .Some(norm) = ms_validate_custom_name(name) else { return .None }
+    let dims_root = std.path.join(root_dir, xb_anvil.DIMENSIONS_REL)
+    let dim_dir = std.path.join(dims_root, norm)
+    .Some(ms_make_dim_dirs("minecraft:$norm", dim_dir))
+}
+
+/// Resolves isolated Anvil directories for a registered custom dimension slot (`3..=255`).
+/// Returns `.None` for built-in codes or unregistered/invalid slots.
+pub fn ms_custom_dim_dirs(
+    srv: ServerState,
+    root_dir: str,
+    dcode: u8,
+) -> Option<xb_anvil.DimensionDirs> {
+    if dcode < 3u8 {
+        return .None
+    }
+    let .Some(lvl) = srv.stage10.managed.get_view(dcode) else {
+        return .None
+    }
+    ms_dim_dirs_for_name(root_dir, lvl.name)
+}
+
+/// Resolves Anvil directories for any valid dimension code (`0..=2` via `WorldLayout`,
+/// `3..=255` strictly via `ms_custom_dim_dirs`). Returns `.None` on unknown custom slots.
+pub fn ms_dim_dirs(
+    srv: ServerState,
+    root_dir: str,
+    dcode: u8,
+) -> Option<xb_anvil.DimensionDirs> needs { std.sys.Fs } {
+    if dcode >= 3u8 {
+        return ms_custom_dim_dirs(srv, root_dir, dcode)
+    }
+    let layout = xb_anvil.WorldLayout.resolve(root_dir) catch {
+        err => {
+            let _ = err
+            return .None
+        },
+    }
+    .Some(layout.dim_dirs(dcode))
+}
+
+/// Returns the isolated region directory for custom dimension slot `dcode` (`3..=255`).
+pub fn ms_custom_region_dir(srv: ServerState, root_dir: str, dcode: u8) -> Option<str> {
+    match ms_custom_dim_dirs(srv, root_dir, dcode) {
+        .Some(dd) => .Some(dd.region_dir),
+        .None => .None,
+    }
+}
+
+priv fn ms_ensure_suspended_slot(mut srv: ServerState, dcode: u8) {
+    let target = dcode.to_u64() + 1u64
+    while srv.stage8.suspended_entities.len() < target {
+        srv.stage8.suspended_entities.push(Map.new())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Cold metadata save and restore (`data/minecraft/managed_worlds.dat`)
+// ---------------------------------------------------------------------------
+
+priv fn ms_insert_managed_level(
+    mut srv: ServerState,
+    code: u8,
+    name: str,
+    env: str,
+    generator: str,
+    seed: i64,
+) -> bool {
+    if code < 3u8 {
+        return false
+    }
+    let .Some(norm) = ms_validate_custom_name(name) else { return false }
+    let .Some(valid_env) = ms_validate_custom_env(env) else { return false }
+    let .Some(valid_gen) = ms_validate_custom_generator(generator) else { return false }
+    if srv.stage10.managed.contains(code) || srv.stage10.managed_names.contains(norm) {
+        return false
+    }
+    let key = "minecraft:$norm"
+    let lvl = ManagedLevel {
+        code,
+        name: norm.clone(),
+        key,
+        env: valid_env,
+        generator: valid_gen,
+        seed,
+        world: xb_world_core.WorldMap.new(),
+        blocks: .None,
+        light: .None,
+    }
+    srv.stage10.managed.insert(code, move lvl)
+    srv.stage10.managed_names.insert(norm, code)
+    true
+}
+
+/// Persists registered custom world metadata to `data/minecraft/managed_worlds.dat`.
+/// Skips writing a stray file when no custom worlds exist and no file already exists.
+/// Does not create dimension directories or touch imported region files.
+pub fn ms_save_managed_metadata(mut srv: ServerState) -> Result<(), str> needs { std.sys.Fs } {
+    let root: str = ""
+    if srv.anvil is .Some(store) {
+        root = store.root_dir.clone()
+    } else {
+        return .Ok(())
+    }
+    let layout = xb_anvil.WorldLayout.resolve(root) catch {
+        err => return .Err("failed to resolve world layout: ${std.text.show(err)}"),
+    }
+    let path = std.path.join(layout.shared_data_dir, MS_METADATA_FILE)
+    let exists = xb_anvil.file_exists(path) catch {
+        err => return .Err("failed to check $MS_METADATA_FILE: ${std.text.show(err)}"),
+    }
+    if srv.stage10.managed.is_empty() && !exists {
+        return .Ok(())
+    }
+    for bad in 0u64..3u64 {
+        if srv.stage10.managed.contains(bad.to_u8()) {
+            return .Err("managed world table cannot contain built-in slot $bad")
+        }
+    }
+    let data = match xb_anvil.read_saved_data_file(path) {
+        .Some(existing) => existing,
+        .None => {
+            if exists {
+                srv.log_line("$MS_METADATA_FILE is unreadable; moving it to $path.corrupt")
+                std.sys.Fs.rename(path, "${path}.corrupt") catch {
+                    err => return .Err("failed to preserve unreadable $MS_METADATA_FILE: ${std.text.show(err)}"),
+                }
+            }
+            xb_nbt.NbtCompound.new()
+        },
+    }
+    let list = xb_nbt.NbtList.new()
+    for ci in 3u64..256u64 {
+        let code = ci.to_u8()
+        let .Some(lvl) = srv.stage10.managed.get_view(code) else {
+            continue
+        }
+        let .Some(norm) = ms_validate_custom_name(lvl.name) else {
+            return .Err("invalid managed world name for slot $code")
+        }
+        let .Some(valid_env) = ms_validate_custom_env(lvl.env) else {
+            return .Err("invalid managed world env for '$norm'")
+        }
+        let .Some(valid_gen) = ms_validate_custom_generator(lvl.generator) else {
+            return .Err("invalid managed world generator for '$norm'")
+        }
+        let expected_key = "minecraft:$norm"
+        if lvl.key != expected_key {
+            return .Err("managed world key mismatch for slot $code")
+        }
+        let entry = xb_nbt.NbtCompound.new()
+        entry.put_int("code", code.to_i32())
+        entry.put_str("name", norm)
+        entry.put_str("key", expected_key)
+        entry.put_str("env", valid_env)
+        entry.put_str("generator", valid_gen)
+        entry.put_long("seed", lvl.seed)
+        list.push(.Compound(move entry))
+    }
+    data.put_int("version", MS_METADATA_VERSION)
+    data.put_list("worlds", move list)
+    xb_anvil.write_saved_data_file(path, move data, PB_DATA_VERSION) catch {
+        err => return .Err("failed to write $MS_METADATA_FILE: ${std.text.show(err)}"),
+    }
+    .Ok(())
+}
+
+/// Restores custom world metadata from `data/minecraft/managed_worlds.dat` without
+/// eagerly loading chunks, inventing defaults, or overwriting existing slots.
+pub fn ms_load_managed_metadata(mut srv: ServerState) needs { std.sys.Fs } {
+    let root: str = ""
+    if srv.anvil is .Some(store) {
+        root = store.root_dir.clone()
+    } else {
+        return
+    }
+    let layout = xb_anvil.WorldLayout.resolve(root) catch {
+        err => {
+            srv.log_line("managed world load error: cannot resolve layout: ${std.text.show(err)}")
+            return
+        },
+    }
+    let path = std.path.join(layout.shared_data_dir, MS_METADATA_FILE)
+    let .Some(data) = xb_anvil.read_saved_data_file(path) else {
+        return
+    }
+    let ver = data.get_int("version") ?? 0i32
+    if ver != MS_METADATA_VERSION {
+        srv.log_line("managed world metadata version mismatch ($ver != $MS_METADATA_VERSION); skipping load")
+        return
+    }
+    let .Some(list) = data.get_list("worlds") else {
+        return
+    }
+    let seen_codes: Set<u8> = Set.new()
+    let seen_names: Set<str> = Set.new()
+    for i in 0..list.len() {
+        let .Some(entry) = list.get_compound(i) else { continue }
+        let .Some(code_i) = entry.get_int("code") else {
+            srv.log_line("managed world entry $i missing code; skipping")
+            continue
+        }
+        if code_i < 3i32 || code_i > 255i32 {
+            srv.log_line("managed world entry $i has invalid slot $code_i; skipping")
+            continue
+        }
+        let code = code_i.to_u8()
+        let .Some(raw_name) = entry.get_str("name") else {
+            srv.log_line("managed world slot $code missing name; skipping")
+            continue
+        }
+        let .Some(norm) = ms_validate_custom_name(raw_name) else {
+            srv.log_line("managed world slot $code has invalid/builtin name '$raw_name'; skipping")
+            continue
+        }
+        let expected_key = "minecraft:$norm"
+        let .Some(raw_key) = entry.get_str("key") else {
+            srv.log_line("managed world '$norm' missing key; skipping")
+            continue
+        }
+        if raw_key != expected_key {
+            srv.log_line("managed world '$norm' key mismatch '$raw_key'; skipping")
+            continue
+        }
+        let .Some(raw_env) = entry.get_str("env") else {
+            srv.log_line("managed world '$norm' missing env; skipping")
+            continue
+        }
+        let .Some(valid_env) = ms_validate_custom_env(raw_env) else {
+            srv.log_line("managed world '$norm' invalid env '$raw_env'; skipping")
+            continue
+        }
+        let .Some(raw_gen) = entry.get_str("generator") else {
+            srv.log_line("managed world '$norm' missing generator; skipping")
+            continue
+        }
+        let .Some(valid_gen) = ms_validate_custom_generator(raw_gen) else {
+            srv.log_line("managed world '$norm' invalid generator '$raw_gen'; skipping")
+            continue
+        }
+        let .Some(seed) = entry.get_long("seed") else {
+            srv.log_line("managed world '$norm' missing seed; skipping")
+            continue
+        }
+        if seen_codes.contains(code) || seen_names.contains(norm) {
+            srv.log_line("managed world duplicate slot/name ($code, '$norm'); skipping")
+            continue
+        }
+        if ms_insert_managed_level(mut srv, code, norm, valid_env, valid_gen, seed) {
+            let _ = seen_codes.insert(code)
+            let _ = seen_names.insert(norm)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Custom dimension forced chunk tickets (isolated data/minecraft/chunk_tickets.dat)
+// ---------------------------------------------------------------------------
+
+pub fn ms_load_custom_chunk_tickets(mut srv: ServerState, root_dir: str) needs { std.sys.Fs } {
+    for ci in 3u64..256u64 {
+        let code = ci.to_u8()
+        let .Some(dd) = ms_custom_dim_dirs(srv, root_dir, code) else {
+            continue
+        }
+        let path = std.path.join(dd.data_dir, "chunk_tickets.dat")
+        let .Some(data) = xb_anvil.read_saved_data_file(path) else {
+            continue
+        }
+        let .Some(list) = data.get_list("tickets") else {
+            continue
+        }
+        let forced: Set<i64> = match srv.stage7.forced_chunks.remove(ci.to_i64()) {
+            .Some(s) => s,
+            .None => Set.new(),
+        }
+        for i in 0..list.len() {
+            let .Some(entry) = list.get_compound(i) else { continue }
+            let .Some(ty) = entry.get_str("type") else { continue }
+            if ty != "minecraft:forced" {
+                continue
+            }
+            if entry.get_int_array("chunk_pos") is .Some(arr) && arr.len() >= 2u64 {
+                let _ = forced.insert(xb_math.ChunkPos.new(arr[0], arr[1]).pack_long())
+            }
+        }
+        if !forced.is_empty() {
+            srv.stage7.forced_chunks.insert(ci.to_i64(), move forced)
+        }
+    }
+}
+
+priv fn ms_save_one_custom_chunk_tickets(
+    mut srv: ServerState,
+    code: u8,
+    dd: xb_anvil.DimensionDirs,
+) -> Result<(), str> needs { std.sys.Fs } {
+    let ci = code.to_u64()
+    let path = std.path.join(dd.data_dir, "chunk_tickets.dat")
+    let has_forced = match srv.stage7.forced_chunks.get_view(ci.to_i64()) {
+        .Some(fs) => !fs.is_empty(),
+        .None => false,
+    }
+    let exists = xb_anvil.file_exists(path) catch {
+        err => return .Err("failed to check custom chunk_tickets.dat: ${std.text.show(err)}"),
+    }
+    if !has_forced && !exists {
+        return .Ok(())
+    }
+    let data = match xb_anvil.read_saved_data_file(path) {
+        .Some(existing) => existing,
+        .None => {
+            if exists {
+                srv.log_line("custom chunk_tickets.dat is unreadable; moving it to $path.corrupt")
+                std.sys.Fs.rename(path, "${path}.corrupt") catch {
+                    err => return .Err("failed to preserve unreadable custom chunk_tickets.dat: ${std.text.show(err)}"),
+                }
+            }
+            xb_nbt.NbtCompound.new()
+        },
+    }
+    let out_list = xb_nbt.NbtList.new()
+    if data.get_list("tickets") is .Some(raw_list) {
+        for i in 0..raw_list.len() {
+            if raw_list.get_compound(i) is .Some(entry) {
+                let is_forced = match entry.get_str("type") {
+                    .Some(ty) => ty == "minecraft:forced",
+                    .None => false,
+                }
+                if !is_forced {
+                    out_list.push(.Compound(entry))
+                }
+            }
+        }
+    }
+    if srv.stage7.forced_chunks.get_view(ci.to_i64()) is .Some(fset) {
+        let items = fset.items_view()
+        for i in 0..items.len() {
+            let cp = xb_math.ChunkPos.unpack_long(items[i])
+            let tc = xb_nbt.NbtCompound.new()
+            let parr: Vec<i32> = Vec.with_capacity(2)
+            parr.push(cp.x)
+            parr.push(cp.z)
+            tc.put_int_array("chunk_pos", move parr)
+            tc.put_str("type", "minecraft:forced")
+            tc.put_int("level", 31i32)
+            out_list.push(.Compound(move tc))
+        }
+    }
+    if out_list.is_empty() {
+        let _ = data.remove("tickets")
+    } else {
+        data.put_list("tickets", move out_list)
+    }
+    xb_anvil.write_saved_data_file(path, move data, PB_DATA_VERSION) catch {
+        err => return .Err("failed to write custom chunk_tickets.dat: ${std.text.show(err)}"),
+    }
+    .Ok(())
+}
+
+pub fn ms_save_custom_chunk_tickets(
+    mut srv: ServerState,
+    root_dir: str,
+) -> Result<(), str> needs { std.sys.Fs } {
+    for ci in 3u64..256u64 {
+        let code = ci.to_u8()
+        let .Some(dd) = ms_custom_dim_dirs(srv, root_dir, code) else {
+            continue
+        }
+        ms_save_one_custom_chunk_tickets(mut srv, code, dd)?
+    }
+    .Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Named world region loading (read-only, keeps imported chunks clean)
+// ---------------------------------------------------------------------------
+
+/// Lists chunk coordinates present in region `(rx, rz)` of a validated custom world.
+pub fn ms_list_custom_present_chunks(
+    root_dir: str,
+    name: str,
+    rx: i32,
+    rz: i32,
+) -> Vec<xb_math.ChunkPos> needs { std.sys.Fs } {
+    let .Some(dd) = ms_dim_dirs_for_name(root_dir, name) else {
+        return []
+    }
+    let slots = xb_anvil.list_present_slots(dd.region_dir, rx, rz) catch {
+        err => {
+            let _ = err
+            return []
+        },
+    }
+    let out: Vec<xb_math.ChunkPos> = Vec.with_capacity(slots.len())
+    for i in 0..slots.len() {
+        let (lx, lz) = slots[i]
+        out.push(xb_math.ChunkPos.new(rx * 32 + lx.to_i32(), rz * 32 + lz.to_i32()))
+    }
+    out
+}
+
+/// Loads one chunk for custom dimension slot `dcode` (`3..=255`) strictly from
+/// `<root>/dimensions/minecraft/<name>/region`. Keeps `dirty = false` so immutable
+/// imported regions are never rewritten unless actually modified.
+pub fn ms_load_custom_chunk_from_region(
+    mut srv: ServerState,
+    dcode: u8,
+    pos: xb_math.ChunkPos,
+) -> bool needs { std.sys.Fs } {
+    if dcode < 3u8 {
+        return false
+    }
+    let root: str = ""
+    if srv.anvil is .Some(store) {
+        root = store.root_dir.clone()
+    } else {
+        return false
+    }
+    let .Some(dd) = ms_custom_dim_dirs(srv, root, dcode) else {
+        return false
+    }
+    if srv.active_dim == dcode {
+        if srv.world.contains_chunk(pos) {
+            return true
+        }
+    } else if srv.stage10.managed.get_view(dcode) is .Some(lvl) {
+        if lvl.world.contains_chunk(pos) {
+            return true
+        }
+    } else {
+        return false
+    }
+    let nbt_opt = xb_anvil.read_region_chunk_nbt(dd.region_dir, pos) catch {
+        err => {
+            srv.log_line("custom dim chunk load error (slot=$dcode) at (${pos.x},${pos.z}): ${std.text.show(err)}")
+            return false
+        },
+    }
+    let .Some(named) = nbt_opt else { return false }
+    let block_reg_view: Option<view xb_data.BlockRegistry> = match srv.block_registry {
+        .Some(reg) => .Some(reg),
+        .None => .None,
+    }
+    let rec_opt: Option<xb_anvil.LoadedChunkRecord> = try {
+        .Some(xb_anvil.decode_chunk_nbt(named.root, block_reg_view, srv.biome_names.view_of())?)
+    } catch {
+        err => {
+            srv.log_line("custom dim chunk decode error (slot=$dcode) at (${pos.x},${pos.z}): ${std.text.show(err)}")
+            .None
+        },
+    }
+    let .Some(rec) = rec_opt else { return false }
+    if !xb_anvil.status_has_blocks(rec.status) {
+        return false
+    }
+    rec.chunk.dirty = false
+    let dim = dim_of_code(dcode)
+    if srv.active_dim == dcode {
+        srv.world.insert_chunk(move rec.chunk)
+        let _ = stage6_import_chunk_block_entities(mut srv, dim, pos, rec.block_entities.view_of())
+        if rec.light is .Some(ld) {
+            srv.light.insert_stored_light(pos, move ld)
+        }
+        let _ = pl_decode_and_restore_chunk_ticks(mut srv, pos, named.root, srv.tick)
+        let _ = pl_restore_stashed_chunk_ticks(mut srv, pos)
+        persistence_on_chunk_loaded(mut srv, dim, pos)
+        return true
+    }
+    let resume = dim_suspend(mut srv)
+    if !dim_enter(mut srv, dim) {
+        dim_resume(mut srv, resume)
+        return false
+    }
+    srv.world.insert_chunk(move rec.chunk)
+    let _ = stage6_import_chunk_block_entities(mut srv, dim, pos, rec.block_entities.view_of())
+    if rec.light is .Some(ld) {
+        srv.light.insert_stored_light(pos, move ld)
+    }
+    let _ = pl_decode_and_restore_chunk_ticks(mut srv, pos, named.root, srv.tick)
+    let _ = pl_restore_stashed_chunk_ticks(mut srv, pos)
+    dim_leave(mut srv)
+    persistence_on_chunk_loaded(mut srv, dim, pos)
+    dim_resume(mut srv, resume)
+    true
+}
+
+/// Resolves a named custom world via `managed_resolve` and loads `pos` from its
+/// isolated region directory. Built-ins and unknown names return `false`.
+pub fn ms_load_named_region_chunk(
+    mut srv: ServerState,
+    name: str,
+    pos: xb_math.ChunkPos,
+) -> bool needs { std.sys.Fs } {
+    let .Some(dim) = managed_resolve(srv, name) else {
+        return false
+    }
+    match dim {
+        .Custom(code) => ms_load_custom_chunk_from_region(mut srv, code, pos),
+        _ => false,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Isolated custom dimension POI load and save (never aliases Overworld)
+// ---------------------------------------------------------------------------
+
+priv fn ms_poi_scan_chunk_clean(mut srv: ServerState, cpos: xb_math.ChunkPos) {
+    if srv.stage6.poi_lut.is_empty() {
+        return
+    }
+    let ckey = cpos.pack_long()
+    if srv.stage6.poi_loaded_chunks.contains(ckey) {
+        return
+    }
+    let .Some(col) = srv.world.get_chunk_view(cpos) else { return }
+    let min_y = col.min_y
+    for si in 0..col.sections.len() {
+        let sec = col.sections[si]
+        if sec.has_only_air() {
+            continue
+        }
+        let has_poi = false
+        if sec.blocks.single_value() is .Some(st) {
+            has_poi = pl_poi_lookup_state(srv, st) != 0u8
+        } else {
+            let plen = sec.blocks.palette_len()
+            if plen > 0u64 {
+                for pi in 0..plen {
+                    if sec.blocks.palette_entry(pi) is .Some(st) && pl_poi_lookup_state(srv, st) != 0u8 {
+                        has_poi = true
+                        break
+                    }
+                }
+            } else {
+                has_poi = true
+            }
+        }
+        if !has_poi {
+            continue
+        }
+        let sy = min_y + (si.to_i32() << 4)
+        for ly in 0..16u64 {
+            for lz in 0..16u64 {
+                for lx in 0..16u64 {
+                    let st = sec.get_block(lx, ly, lz)
+                    let code = pl_poi_lookup_state(srv, st)
+                    if code == 0u8 {
+                        continue
+                    }
+                    let bp = xb_math.BlockPos.new(
+                        (cpos.x << 4) + lx.to_i32(),
+                        sy + ly.to_i32(),
+                        (cpos.z << 4) + lz.to_i32(),
+                    )
+                    let pkey = bp.pack_long()
+                    let map: Map<i64, u8> = match srv.stage6.poi_records.remove(ckey) {
+                        .Some(m) => move m,
+                        .None => Map.new(),
+                    }
+                    if !map.contains(pkey) {
+                        map.insert(pkey, code)
+                        let mt = pl_poi_max_tickets(code)
+                        if mt != 0i32 {
+                            srv.stage6.poi_tickets.insert(pkey, mt)
+                        }
+                    }
+                    srv.stage6.poi_records.insert(ckey, move map)
+                }
+            }
+        }
+    }
+    // Deliberately do not mark `poi_dirty_chunks`: reading an imported region must not rewrite it.
+    let _ = srv.stage6.poi_loaded_chunks.insert(ckey)
+}
+
+/// Loads POI records for custom dimension slot `dcode` strictly from `dd.poi_dir`
+/// without creating files or marking unmodified imported chunks dirty.
+pub fn ms_poi_load_chunk(
+    mut srv: ServerState,
+    dd: xb_anvil.DimensionDirs,
+    dcode: u8,
+    cpos: xb_math.ChunkPos,
+) needs { std.sys.Fs } {
+    if dcode < 3u8 {
+        return
+    }
+    let entered = dim_enter(mut srv, dim_of_code(dcode))
+    if !entered && srv.active_dim != dcode {
+        return
+    }
+    let ckey = cpos.pack_long()
+    if srv.stage6.poi_loaded_chunks.contains(ckey) {
+        if entered {
+            dim_leave(mut srv)
+        }
+        return
+    }
+    let (rx, rz) = xb_anvil.region_coords(cpos)
+    let rkey = xb_math.ChunkPos.new(rx, rz).pack_long()
+    let read_disk = !srv.stage6.poi_missing_regions.contains(rkey)
+    if read_disk {
+        let reg_path = std.path.join(dd.poi_dir, "r.${rx}.${rz}.mca")
+        let reg_exists = xb_anvil.file_exists(reg_path) catch {
+            err => {
+                let _ = err
+                false
+            },
+        }
+        if !reg_exists {
+            let _ = srv.stage6.poi_missing_regions.insert(rkey)
+            read_disk = false
+        }
+    }
+    if read_disk {
+        let nbt_opt = xb_anvil.read_region_chunk_nbt(dd.poi_dir, cpos) catch {
+            err => {
+                srv.log_line("custom poi chunk load error (slot=$dcode) at (${cpos.x},${cpos.z}): ${std.text.show(err)}")
+                .None
+            },
+        }
+        if nbt_opt is .Some(named) {
+            if named.root.get_compound("Sections") is .Some(secs) {
+                let skeys = secs.keys_view()
+                let map: Map<i64, u8> = match srv.stage6.poi_records.remove(ckey) {
+                    .Some(m) => move m,
+                    .None => Map.new(),
+                }
+                for i in 0..skeys.len() {
+                    let .Some(sec) = secs.get_compound(skeys[i]) else { continue }
+                    let .Some(recs) = sec.get_list("Records") else { continue }
+                    for j in 0..recs.len() {
+                        let .Some(rc) = recs.get_compound(j) else { continue }
+                        let .Some(ty) = rc.get_str("type") else { continue }
+                        let code = pl_poi_type_code(ty)
+                        if code == 0u8 {
+                            continue
+                        }
+                        if rc.get_int_array("pos") is .Some(arr) && arr.len() >= 3u64 {
+                            let pkey = xb_math.BlockPos.new(arr[0], arr[1], arr[2]).pack_long()
+                            if !map.contains(pkey) {
+                                map.insert(pkey, code)
+                                let ft = rc.get_int("free_tickets") ?? 0i32
+                                if ft != 0i32 {
+                                    srv.stage6.poi_tickets.insert(pkey, ft)
+                                } else {
+                                    let _ = srv.stage6.poi_tickets.remove(pkey)
+                                }
+                            }
+                        }
+                    }
+                }
+                if !map.is_empty() {
+                    srv.stage6.poi_records.insert(ckey, move map)
+                }
+            }
+        }
+    }
+    ms_poi_scan_chunk_clean(mut srv, cpos)
+    if entered {
+        dim_leave(mut srv)
+    }
+}
+
+/// Flushes dirty POI chunks for the currently active custom dimension strictly to `dd.poi_dir`.
+pub fn ms_poi_save_dirty_dim(
+    mut srv: ServerState,
+    dd: xb_anvil.DimensionDirs,
+    ts: u32,
+) -> Result<u64, str> needs { std.sys.Fs } {
+    if srv.stage6.poi_dirty_chunks.is_empty() {
+        return .Ok(0u64)
+    }
+    xb_anvil.ensure_dir_all(dd.poi_dir) catch {
+        err => return .Err("failed to create custom poi dir: ${std.text.show(err)}"),
+    }
+    let dirty_keys: Vec<i64> = []
+    let dview = srv.stage6.poi_dirty_chunks.items_view()
+    for i in 0..dview.len() {
+        dirty_keys.push(dview[i])
+    }
+    let entries: Vec<(xb_math.ChunkPos, xb_nbt.NbtCompound)> = Vec.with_capacity(dirty_keys.len())
+    for i in 0..dirty_keys.len() {
+        let ckey = dirty_keys[i]
+        let cpos = xb_math.ChunkPos.unpack_long(ckey)
+        let (rx, rz) = xb_anvil.region_coords(cpos)
+        let rkey = xb_math.ChunkPos.new(rx, rz).pack_long()
+        let existing_opt: Option<xb_nbt.NbtCompound> = if srv.stage6.poi_missing_regions.contains(rkey) {
+            .None
+        } else {
+            let nbt_opt = xb_anvil.read_region_chunk_nbt(dd.poi_dir, cpos) catch {
+                err => return .Err("failed to read custom poi region: ${std.text.show(err)}"),
+            }
+            match nbt_opt {
+                .Some(named) => .Some(named.root),
+                .None => .None,
+            }
+        }
+        let root = pl_poi_build_chunk_root(srv, ckey, move existing_opt)
+        entries.push((cpos, move root))
+    }
+    let saved = pb_write_region_nbt_batch(dd.poi_dir, entries, ts)?
+    for i in 0..dirty_keys.len() {
+        let ckey = dirty_keys[i]
+        let cpos = xb_math.ChunkPos.unpack_long(ckey)
+        let (rx, rz) = xb_anvil.region_coords(cpos)
+        let _ = srv.stage6.poi_missing_regions.remove(xb_math.ChunkPos.new(rx, rz).pack_long())
+        let _ = srv.stage6.poi_dirty_chunks.remove(ckey)
+        if !srv.world.contains_chunk(cpos) {
+            if srv.stage6.poi_records.remove(ckey) is .Some(map) {
+                let pkeys = map.keys_view()
+                for j in 0..pkeys.len() {
+                    let _ = srv.stage6.poi_tickets.remove(pkeys[j])
+                }
+            }
+            let _ = srv.stage6.poi_loaded_chunks.remove(ckey)
+        }
+    }
+    .Ok(saved)
+}
+
+// ---------------------------------------------------------------------------
+// Isolated custom dimension chunk saving (zero writes for clean imported worlds)
+// ---------------------------------------------------------------------------
+
+priv fn ms_custom_dim_has_dirty_state(srv: ServerState, code: u8) -> bool {
+    let .Some(lvl) = srv.stage10.managed.get_view(code) else {
+        return false
+    }
+    let keys = lvl.world.chunks.keys_view()
+    for i in 0..keys.len() {
+        if lvl.world.chunks.get_view(keys[i]) is .Some(col) && col.dirty {
+            return true
+        }
+    }
+    if lvl.blocks is .Some(blk) {
+        if !blk.stashed_block_ticks.is_empty()
+            || !blk.stashed_fluid_ticks.is_empty()
+            || !blk.poi_dirty_chunks.is_empty()
+        {
+            return true
+        }
+    }
+    false
+}
+
+priv fn ms_save_one_custom_dimension(
+    mut srv: ServerState,
+    code: u8,
+    dd: xb_anvil.DimensionDirs,
+    ts: u32,
+) -> (u64, Option<str>) needs { std.sys.Fs } {
+    if !ms_custom_dim_has_dirty_state(srv, code) {
+        return (0u64, .None)
+    }
+    let empty = match srv.stage10.managed.get_view(code) {
+        .Some(lvl) => lvl.world.chunks.is_empty(),
+        .None => return (0u64, .None),
+    }
+    if !dim_enter(mut srv, dim_of_code(code)) {
+        return (0u64, .None)
+    }
+    let saved: u64 = 0u64
+    let err: Option<str> = .None
+    if !empty {
+        let world = std.mem.replace(mut srv.world, xb_world_core.WorldMap.new())
+        let (saved_world, n, flushed_keys, werr) = pb_save_dim_world(srv, move world, dd.region_dir, ts, code)
+        srv.world = move saved_world
+        saved = n
+        err = werr
+        if err.is_none() {
+            for i in 0..flushed_keys.len() {
+                let _ = srv.stage6.stashed_block_ticks.remove(flushed_keys[i])
+                let _ = srv.stage6.stashed_fluid_ticks.remove(flushed_keys[i])
+            }
+        }
+    }
+    if err.is_none() {
+        if ms_poi_save_dirty_dim(mut srv, dd, ts) is .Err(pe) {
+            err = .Some(pe)
+        }
+    }
+    dim_leave(mut srv)
+    (saved, err)
+}
+
+/// Saves dirty chunks and dirty POIs for all registered custom worlds strictly under
+/// `<root>/dimensions/minecraft/<name>/`. Assumes `srv.active_dim == 0u8` (caller suspended).
+pub fn ms_save_custom_dimensions(
+    mut srv: ServerState,
+    root_dir: str,
+    ts: u32,
+) -> Result<u64, str> needs { std.sys.Fs } {
+    let total: u64 = 0u64
+    for ci in 3u64..256u64 {
+        let code = ci.to_u8()
+        if !srv.stage10.managed.contains(code) {
+            continue
+        }
+        let .Some(dd) = ms_custom_dim_dirs(srv, root_dir, code) else {
+            return .Err("invalid custom dimension slot $code")
+        }
+        let (n, err) = ms_save_one_custom_dimension(mut srv, code, dd, ts)
+        if err is .Some(e) {
+            return .Err(e)
+        }
+        total += n
+    }
+    .Ok(total)
+}
+
+// ---------------------------------------------------------------------------
+// Isolated entity persistence across built-ins (0..=2) and custom slots (3..=255)
+// ---------------------------------------------------------------------------
+
+priv fn ms_push_entity(
+    srv: ServerState,
+    dcode: u8,
+    cpos: xb_math.ChunkPos,
+    move comp: xb_nbt.NbtCompound,
+    mut ow_live: Map<i64, Vec<xb_nbt.NbtCompound>>,
+    mut nw_live: Map<i64, Vec<xb_nbt.NbtCompound>>,
+    mut end_live: Map<i64, Vec<xb_nbt.NbtCompound>>,
+    mut custom_live: Map<u8, Map<i64, Vec<xb_nbt.NbtCompound>>>,
+) {
+    if dcode == 0u8 {
+        pe_add_entity_nbt(mut ow_live, cpos, move comp)
+    } else if dcode == 1u8 {
+        pe_add_entity_nbt(mut nw_live, cpos, move comp)
+    } else if dcode == 2u8 {
+        pe_add_entity_nbt(mut end_live, cpos, move comp)
+    } else if srv.stage10.managed.contains(dcode) {
+        let inner: Map<i64, Vec<xb_nbt.NbtCompound>> = match custom_live.remove(dcode) {
+            .Some(m) => move m,
+            .None => Map.new(),
+        }
+        pe_add_entity_nbt(mut inner, cpos, move comp)
+        custom_live.insert(dcode, move inner)
+    }
+}
+
+priv fn ms_nbt_has_modeled_entity(root: xb_nbt.NbtCompound) -> bool {
+    if root.get_list("Entities") is .Some(raw_list) {
+        for j in 0..raw_list.len() {
+            if raw_list.get_compound(j) is .Some(rc) {
+                if rc.get_str("id") is .Some(id) && pe_entity_is_modeled(id) {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn ms_save_custom_entity_dim(
+    entity_dir: str,
+    live: Map<i64, Vec<xb_nbt.NbtCompound>>,
+    loaded_keys: Vec<i64>,
+    ts: u32,
+) -> Result<u64, str> needs { std.sys.Fs } {
+    let dir_exists = xb_anvil.file_exists(entity_dir) catch {
+        err => return .Err("failed to check custom entity dir: ${std.text.show(err)}"),
+    }
+    if !dir_exists && live.is_empty() {
+        return .Ok(0u64)
+    }
+    let visited: Set<i64> = Set.new()
+    let keys: Vec<i64> = Vec.with_capacity(live.len() + loaded_keys.len())
+    let lk = live.keys_view()
+    for i in 0..lk.len() {
+        keys.push(lk[i])
+        let _ = visited.insert(lk[i])
+    }
+    if dir_exists {
+        for i in 0..loaded_keys.len() {
+            let k = loaded_keys[i]
+            if visited.insert(k) {
+                keys.push(k)
+            }
+        }
+    }
+    let entries: Vec<(xb_math.ChunkPos, xb_nbt.NbtCompound)> = Vec.new()
+    for i in 0..keys.len() {
+        let key = keys[i]
+        let pos = xb_math.ChunkPos.unpack_long(key)
+        let has_live = live.contains(key)
+        let raw_opt: Option<xb_nbt.NamedNbt> = if dir_exists {
+            xb_anvil.read_region_chunk_nbt(entity_dir, pos) catch {
+                err => return .Err("failed to read custom entity region: ${std.text.show(err)}"),
+            }
+        } else {
+            .None
+        }
+        if !has_live {
+            let .Some(named_check) = raw_opt else {
+                continue
+            }
+            if !ms_nbt_has_modeled_entity(named_check.root) {
+                continue
+            }
+            let root = named_check.root
+            let out_list = xb_nbt.NbtList.new()
+            if root.get_list("Entities") is .Some(raw_list) {
+                for j in 0..raw_list.len() {
+                    if raw_list.get_compound(j) is .Some(rc) {
+                        let keep = match rc.get_str("id") {
+                            .Some(id) => !pe_entity_is_modeled(id),
+                            .None => true,
+                        }
+                        if keep {
+                            out_list.push(.Compound(rc))
+                        }
+                    }
+                }
+            }
+            root.put_int("DataVersion", PB_DATA_VERSION)
+            root.put_list("Entities", move out_list)
+            let parr: Vec<i32> = Vec.with_capacity(2)
+            parr.push(pos.x)
+            parr.push(pos.z)
+            root.put_int_array("Position", move parr)
+            entries.push((pos, move root))
+            continue
+        }
+        let root = match raw_opt {
+            .Some(named) => named.root,
+            .None => xb_nbt.NbtCompound.new(),
+        }
+        let out_list = xb_nbt.NbtList.new()
+        if root.get_list("Entities") is .Some(raw_list) {
+            for j in 0..raw_list.len() {
+                if raw_list.get_compound(j) is .Some(rc) {
+                    let keep = match rc.get_str("id") {
+                        .Some(id) => !pe_entity_is_modeled(id),
+                        .None => true,
+                    }
+                    if keep {
+                        out_list.push(.Compound(rc))
+                    }
+                }
+            }
+        }
+        if live.get_view(key) is .Some(vec) {
+            for j in 0..vec.len() {
+                out_list.push(.Compound(xb_nbt.clone_compound(vec[j])))
+            }
+        }
+        root.put_int("DataVersion", PB_DATA_VERSION)
+        root.put_list("Entities", move out_list)
+        let parr: Vec<i32> = Vec.with_capacity(2)
+        parr.push(pos.x)
+        parr.push(pos.z)
+        root.put_int_array("Position", move parr)
+        entries.push((pos, move root))
+    }
+    if entries.is_empty() {
+        return .Ok(0u64)
+    }
+    xb_anvil.ensure_dir_all(entity_dir) catch {
+        err => return .Err("failed to create custom entity dir: ${std.text.show(err)}"),
+    }
+    pb_write_region_nbt_batch(entity_dir, entries, ts)
+}
+
+/// Saves entities for built-in dimensions (0..=2) and every custom dimension (3..=255)
+/// into its own isolated `entities/` directory. Custom entities never leak into Overworld,
+/// and untouched custom worlds with no entities do not receive stray `entities/` files.
+pub fn ms_save_entities_all(mut srv: ServerState) -> Result<u64, str> needs { std.sys.Fs } {
+    let root: str = ""
+    if srv.anvil is .Some(store) {
+        root = store.root_dir.clone()
+    } else {
+        return .Ok(0u64)
+    }
+    let layout = xb_anvil.WorldLayout.resolve(root) catch {
+        err => return .Err("failed to resolve world layout: ${std.text.show(err)}"),
+    }
+    let resume = dim_suspend(mut srv)
+    let ts: u32 = if srv.tick > 0 { srv.tick.to_u32() } else { 1u32 }
+    let ow_live: Map<i64, Vec<xb_nbt.NbtCompound>> = Map.new()
+    let nw_live: Map<i64, Vec<xb_nbt.NbtCompound>> = Map.new()
+    let end_live: Map<i64, Vec<xb_nbt.NbtCompound>> = Map.new()
+    let custom_live: Map<u8, Map<i64, Vec<xb_nbt.NbtCompound>>> = Map.new()
+
+    {
+        let v = srv.stage8.mobs.hot.view_of()
+        for i in 0..srv.stage8.mobs.hot.len() {
+            if !v.alive[i] {
+                continue
+            }
+            let eid = v.entity_id[i].cast_signed()
+            if srv.stage8.rider_vehicle.contains(eid) {
+                continue
+            }
+            let .Some(comp) = persistence_entity_tree_nbt(srv, eid, 0u32) else { continue }
+            let cpos = xb_math.ChunkPos.new(xb_math.floor_f64(v.x[i]) >> 4, xb_math.floor_f64(v.z[i]) >> 4)
+            let dcode = srv.stage8.entity_dims.lookup(eid) ?? 0u8
+            ms_push_entity(srv, dcode, cpos, move comp, mut ow_live, mut nw_live, mut end_live, mut custom_live)
+        }
+    }
+    for i in 0..srv.stage8.xp_orbs.len() {
+        let o = srv.stage8.xp_orbs[i]
+        if !o.alive || srv.stage8.rider_vehicle.contains(o.entity_id) {
+            continue
+        }
+        let .Some(comp) = persistence_entity_tree_nbt(srv, o.entity_id, 0u32) else { continue }
+        let cpos = xb_math.ChunkPos.new(xb_math.floor_f64(o.x) >> 4, xb_math.floor_f64(o.z) >> 4)
+        ms_push_entity(srv, o.dim, cpos, move comp, mut ow_live, mut nw_live, mut end_live, mut custom_live)
+    }
+    for i in 0..srv.stage8.extras.len() {
+        let e = srv.stage8.extras[i]
+        if !e.alive || srv.stage8.rider_vehicle.contains(e.entity_id) {
+            continue
+        }
+        let .Some(comp) = persistence_entity_tree_nbt(srv, e.entity_id, 0u32) else { continue }
+        let cpos = xb_math.ChunkPos.new(xb_math.floor_f64(e.x) >> 4, xb_math.floor_f64(e.z) >> 4)
+        ms_push_entity(srv, e.dim, cpos, move comp, mut ow_live, mut nw_live, mut end_live, mut custom_live)
+    }
+    for i in 0..srv.stage7.falling_blocks.len() {
+        let fb = srv.stage7.falling_blocks[i].clone()
+        if !fb.alive || srv.stage8.rider_vehicle.contains(fb.entity_id) {
+            continue
+        }
+        let .Some(comp) = persistence_entity_tree_nbt(srv, fb.entity_id, 0u32) else { continue }
+        let cpos = xb_math.ChunkPos.new(xb_math.floor_f64(fb.pos_x) >> 4, xb_math.floor_f64(fb.pos_z) >> 4)
+        let dcode = srv.stage8.entity_dims.lookup(fb.entity_id) ?? 0u8
+        ms_push_entity(srv, dcode, cpos, move comp, mut ow_live, mut nw_live, mut end_live, mut custom_live)
+    }
+    let gkeys = srv.ground_stacks.keys_view()
+    for i in 0..gkeys.len() {
+        let eid = gkeys[i]
+        if !srv.ground_stacks.contains(eid) || srv.stage8.rider_vehicle.contains(eid) {
+            continue
+        }
+        let .Some(slot) = srv.entities.slot_by_entity_id(eid) else { continue }
+        let v = srv.entities.rows.view_of()
+        let idx = slot.to_u64()
+        if idx >= srv.entities.rows.len() || !v.alive[idx] || v.kind[idx] != xb_entity.EntityKind.DroppedItem {
+            continue
+        }
+        let .Some(comp) = persistence_entity_tree_nbt(srv, eid, 0u32) else { continue }
+        let cpos = xb_math.ChunkPos.new(xb_math.floor_f64(v.x[idx]) >> 4, xb_math.floor_f64(v.z[idx]) >> 4)
+        let dcode = srv.stage8.entity_dims.lookup(eid) ?? 0u8
+        ms_push_entity(srv, dcode, cpos, move comp, mut ow_live, mut nw_live, mut end_live, mut custom_live)
+    }
+
+    pe_add_suspended(srv, 0u8, mut ow_live)
+    pe_add_suspended(srv, 1u8, mut nw_live)
+    pe_add_suspended(srv, 2u8, mut end_live)
+    for d in 3u64..srv.stage8.suspended_entities.len() {
+        let dcode = d.to_u8()
+        if !srv.stage10.managed.contains(dcode) {
+            continue
+        }
+        let skeys = srv.stage8.suspended_entities[d].keys_view()
+        for i in 0..skeys.len() {
+            if srv.stage8.suspended_entities[d].get_view(skeys[i]) is .Some(list) {
+                let cpos = xb_math.ChunkPos.unpack_long(skeys[i])
+                for j in 0..list.len() {
+                    ms_push_entity(
+                        srv,
+                        dcode,
+                        cpos,
+                        xb_nbt.clone_compound(list[j]),
+                        mut ow_live,
+                        mut nw_live,
+                        mut end_live,
+                        mut custom_live,
+                    )
+                }
+            }
+        }
+    }
+
+    let ow_loaded: Vec<i64> = Vec.with_capacity(srv.world.chunks.len())
+    let okv = srv.world.chunks.keys_view()
+    for i in 0..okv.len() { ow_loaded.push(okv[i]) }
+    let nw_loaded: Vec<i64> = Vec.with_capacity(srv.stage10.nether_world.chunks.len())
+    let nkv = srv.stage10.nether_world.chunks.keys_view()
+    for i in 0..nkv.len() { nw_loaded.push(nkv[i]) }
+    let end_loaded: Vec<i64> = Vec.with_capacity(srv.stage10.end_world.chunks.len())
+    let ekv = srv.stage10.end_world.chunks.keys_view()
+    for i in 0..ekv.len() { end_loaded.push(ekv[i]) }
+    let dirty_ek: Vec<i64> = Vec.with_capacity(srv.stage8.dirty_entity_chunks.len())
+    {
+        let dk = srv.stage8.dirty_entity_chunks.keys_view()
+        for i in 0..dk.len() { dirty_ek.push(dk[i]) }
+    }
+    for i in 0..dirty_ek.len() {
+        let k = dirty_ek[i]
+        if entity_chunk_is_dirty(srv, 0u8, k) { ow_loaded.push(k) }
+        if entity_chunk_is_dirty(srv, 1u8, k) { nw_loaded.push(k) }
+        if entity_chunk_is_dirty(srv, 2u8, k) { end_loaded.push(k) }
+    }
+
+    let ow_res = pe_save_entity_dim(srv, 0u8, layout.overworld.entities_dir, ow_live, ow_loaded, ts)
+    let nw_res: Result<u64, str> = if ow_res.is_ok() {
+        pe_save_entity_dim(srv, 1u8, layout.nether.entities_dir, nw_live, nw_loaded, ts)
+    } else {
+        .Ok(0u64)
+    }
+    let end_res: Result<u64, str> = if ow_res.is_ok() && nw_res.is_ok() {
+        pe_save_entity_dim(srv, 2u8, layout.the_end.entities_dir, end_live, end_loaded, ts)
+    } else {
+        .Ok(0u64)
+    }
+    let ow_saved = match ow_res {
+        .Ok(n) => n,
+        .Err(e) => {
+            dim_resume(mut srv, resume)
+            return .Err(e)
+        },
+    }
+    let nw_saved = match nw_res {
+        .Ok(n) => n,
+        .Err(e) => {
+            dim_resume(mut srv, resume)
+            return .Err(e)
+        },
+    }
+    let end_saved = match end_res {
+        .Ok(n) => n,
+        .Err(e) => {
+            dim_resume(mut srv, resume)
+            return .Err(e)
+        },
+    }
+    let total: u64 = ow_saved + nw_saved + end_saved
+    for ci in 3u64..256u64 {
+        let code = ci.to_u8()
+        if !srv.stage10.managed.contains(code) {
+            continue
+        }
+        let .Some(dd) = ms_custom_dim_dirs(srv, root, code) else {
+            dim_resume(mut srv, resume)
+            return .Err("invalid custom dimension slot $code")
+        }
+        let c_loaded: Vec<i64> = []
+        if srv.stage10.managed.get_view(code) is .Some(lvl) {
+            let ckv = lvl.world.chunks.keys_view()
+            for j in 0..ckv.len() {
+                c_loaded.push(ckv[j])
+            }
+        }
+        let c_live: Map<i64, Vec<xb_nbt.NbtCompound>> = match custom_live.remove(code) {
+            .Some(m) => move m,
+            .None => Map.new(),
+        }
+        match ms_save_custom_entity_dim(dd.entities_dir, c_live, c_loaded, ts) {
+            .Ok(n) => total += n,
+            .Err(e) => {
+                dim_resume(mut srv, resume)
+                return .Err(e)
+            },
+        }
+    }
+
+    let next_dirty: Map<i64, u8> = Map.new()
+    for i in 0..dirty_ek.len() {
+        let k = dirty_ek[i]
+        let prev_bits = srv.stage8.dirty_entity_chunks.lookup(k) ?? 0u8
+        let keep_bits: u8 = 0u8
+        if (prev_bits & 1u8) != 0u8 && srv.world.chunks.contains(k) {
+            keep_bits = keep_bits | 1u8
+        }
+        if (prev_bits & 2u8) != 0u8 && srv.stage10.nether_world.chunks.contains(k) {
+            keep_bits = keep_bits | 2u8
+        }
+        if (prev_bits & 4u8) != 0u8 && srv.stage10.end_world.chunks.contains(k) {
+            keep_bits = keep_bits | 4u8
+        }
+        if keep_bits != 0u8 {
+            next_dirty.insert(k, keep_bits)
+        }
+    }
+    srv.stage8.dirty_entity_chunks = move next_dirty
+    for d in 0..srv.stage8.suspended_entities.len() {
+        srv.stage8.suspended_entities[d].clear()
+    }
+    dim_resume(mut srv, resume)
+    .Ok(total)
+}
+
+priv fn ms_collect_custom_dim_entities(
+    srv: ServerState,
+    code: u8,
+) -> Map<i64, Vec<xb_nbt.NbtCompound>> {
+    let out: Map<i64, Vec<xb_nbt.NbtCompound>> = Map.new()
+    {
+        let v = srv.stage8.mobs.hot.view_of()
+        for i in 0..srv.stage8.mobs.hot.len() {
+            if !v.alive[i] {
+                continue
+            }
+            let eid = v.entity_id[i].cast_signed()
+            if srv.stage8.rider_vehicle.contains(eid) {
+                continue
+            }
+            if (srv.stage8.entity_dims.lookup(eid) ?? 0u8) != code {
+                continue
+            }
+            let .Some(comp) = persistence_entity_tree_nbt(srv, eid, 0u32) else { continue }
+            let cpos = xb_math.ChunkPos.new(xb_math.floor_f64(v.x[i]) >> 4, xb_math.floor_f64(v.z[i]) >> 4)
+            pe_add_entity_nbt(mut out, cpos, move comp)
+        }
+    }
+    for i in 0..srv.stage8.xp_orbs.len() {
+        let o = srv.stage8.xp_orbs[i]
+        if !o.alive || o.dim != code || srv.stage8.rider_vehicle.contains(o.entity_id) {
+            continue
+        }
+        let .Some(comp) = persistence_entity_tree_nbt(srv, o.entity_id, 0u32) else { continue }
+        let cpos = xb_math.ChunkPos.new(xb_math.floor_f64(o.x) >> 4, xb_math.floor_f64(o.z) >> 4)
+        pe_add_entity_nbt(mut out, cpos, move comp)
+    }
+    for i in 0..srv.stage8.extras.len() {
+        let e = srv.stage8.extras[i]
+        if !e.alive || e.dim != code || srv.stage8.rider_vehicle.contains(e.entity_id) {
+            continue
+        }
+        let .Some(comp) = persistence_entity_tree_nbt(srv, e.entity_id, 0u32) else { continue }
+        let cpos = xb_math.ChunkPos.new(xb_math.floor_f64(e.x) >> 4, xb_math.floor_f64(e.z) >> 4)
+        pe_add_entity_nbt(mut out, cpos, move comp)
+    }
+    for i in 0..srv.stage7.falling_blocks.len() {
+        let fb = srv.stage7.falling_blocks[i].clone()
+        if !fb.alive || srv.stage8.rider_vehicle.contains(fb.entity_id) {
+            continue
+        }
+        if (srv.stage8.entity_dims.lookup(fb.entity_id) ?? 0u8) != code {
+            continue
+        }
+        let .Some(comp) = persistence_entity_tree_nbt(srv, fb.entity_id, 0u32) else { continue }
+        let cpos = xb_math.ChunkPos.new(xb_math.floor_f64(fb.pos_x) >> 4, xb_math.floor_f64(fb.pos_z) >> 4)
+        pe_add_entity_nbt(mut out, cpos, move comp)
+    }
+    let gkeys = srv.ground_stacks.keys_view()
+    for i in 0..gkeys.len() {
+        let eid = gkeys[i]
+        if !srv.ground_stacks.contains(eid) || srv.stage8.rider_vehicle.contains(eid) {
+            continue
+        }
+        if (srv.stage8.entity_dims.lookup(eid) ?? 0u8) != code {
+            continue
+        }
+        let .Some(slot) = srv.entities.slot_by_entity_id(eid) else { continue }
+        let v = srv.entities.rows.view_of()
+        let idx = slot.to_u64()
+        if idx >= srv.entities.rows.len() || !v.alive[idx] || v.kind[idx] != xb_entity.EntityKind.DroppedItem {
+            continue
+        }
+        let .Some(comp) = persistence_entity_tree_nbt(srv, eid, 0u32) else { continue }
+        let cpos = xb_math.ChunkPos.new(xb_math.floor_f64(v.x[idx]) >> 4, xb_math.floor_f64(v.z[idx]) >> 4)
+        pe_add_entity_nbt(mut out, cpos, move comp)
+    }
+    let d = code.to_u64()
+    if d < srv.stage8.suspended_entities.len() {
+        let skeys = srv.stage8.suspended_entities[d].keys_view()
+        for i in 0..skeys.len() {
+            if srv.stage8.suspended_entities[d].get_view(skeys[i]) is .Some(list) {
+                let cpos = xb_math.ChunkPos.unpack_long(skeys[i])
+                for j in 0..list.len() {
+                    pe_add_entity_nbt(mut out, cpos, xb_nbt.clone_compound(list[j]))
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Flushes entities, dirty chunks/block entities/ticks, dirty POIs, and forced-chunk
+/// tickets strictly for custom dimension `code` (`3..=255`) under `root_dir`, without
+/// touching Overworld/Nether/End or other custom dimensions.
+pub fn ms_flush_custom_level(
+    mut srv: ServerState,
+    code: u8,
+    root_dir: str,
+) -> Result<(), str> needs { std.sys.Fs } {
+    if code < 3u8 || !srv.stage10.managed.contains(code) {
+        return .Err("unknown custom dimension slot $code")
+    }
+    let resume = dim_suspend(mut srv)
+    let .Some(dd) = ms_custom_dim_dirs(srv, root_dir, code) else {
+        dim_resume(mut srv, resume)
+        return .Err("invalid custom dimension slot $code")
+    }
+    let ts: u32 = if srv.tick > 0u64 { srv.tick.to_u32() } else { 1u32 }
+    let c_loaded: Vec<i64> = []
+    if srv.stage10.managed.get_view(code) is .Some(lvl) {
+        let ckv = lvl.world.chunks.keys_view()
+        for j in 0..ckv.len() {
+            c_loaded.push(ckv[j])
+        }
+    }
+    let c_live = ms_collect_custom_dim_entities(srv, code)
+    if ms_save_custom_entity_dim(dd.entities_dir, c_live, c_loaded, ts) is .Err(e) {
+        dim_resume(mut srv, resume)
+        return .Err(e)
+    }
+    let d = code.to_u64()
+    if d < srv.stage8.suspended_entities.len() {
+        srv.stage8.suspended_entities[d].clear()
+    }
+    let (_, dim_err) = ms_save_one_custom_dimension(mut srv, code, dd, ts)
+    if dim_err is .Some(e) {
+        dim_resume(mut srv, resume)
+        return .Err(e)
+    }
+    if ms_save_one_custom_chunk_tickets(mut srv, code, dd) is .Err(e) {
+        dim_resume(mut srv, resume)
+        return .Err(e)
+    }
+    dim_resume(mut srv, resume)
+    .Ok(())
+}
+
+/// Invalidates read-through packet and region-presence caches after an idle custom
+/// level folder is restored or reset from disk.
+pub fn ms_invalidate_custom_world_caches(mut srv: ServerState, world_key: str) {
+    let _ = world_key
+    srv.chunk_cache.clear()
+    srv.anvil_region_cache.clear()
+}
+
+// ---------------------------------------------------------------------------
+// Hot-restart metadata and loaded chunk-key trailer (versioned `MLV1`)
+// ---------------------------------------------------------------------------
+
+priv fn hr_peek_u32(r: HotReader) -> Option<u32> {
+    if hr_remaining(r) < 4u64 {
+        return .None
+    }
+    let b0 = r.data[r.pos].to_u32()
+    let b1 = r.data[r.pos + 1u64].to_u32()
+    let b2 = r.data[r.pos + 2u64].to_u32()
+    let b3 = r.data[r.pos + 3u64].to_u32()
+    .Some(b0 | (b1 << 8) | (b2 << 16) | (b3 << 24))
+}
+
+/// Appends the versioned `MLV1` managed-world trailer at the end of `put_stage10`.
+/// Rejects built-in slot shadowing or invalid metadata rather than coercing values.
+pub fn ms_put_hot_managed(mut b: std.bytes.Bytes, srv: ServerState) fails { HotBridgeError } {
+    for bad in 0u64..3u64 {
+        if srv.stage10.managed.contains(bad.to_u8()) {
+            fail .BadValue
+        }
+    }
+    let count: u32 = 0u32
+    for ci in 3u64..256u64 {
+        if srv.stage10.managed.contains(ci.to_u8()) {
+            count += 1u32
+        }
+    }
+    put_u32(mut b, MS_HOT_MAGIC)
+    put_u32(mut b, MS_HOT_VERSION)
+    put_u32(mut b, count)
+    for ci in 3u64..256u64 {
+        let code = ci.to_u8()
+        let .Some(lvl) = srv.stage10.managed.get_view(code) else {
+            continue
+        }
+        let .Some(norm) = ms_validate_custom_name(lvl.name) else {
+            fail .BadValue
+        }
+        let .Some(valid_env) = ms_validate_custom_env(lvl.env) else {
+            fail .BadValue
+        }
+        let .Some(valid_gen) = ms_validate_custom_generator(lvl.generator) else {
+            fail .BadValue
+        }
+        let expected_key = "minecraft:$norm"
+        if lvl.key != expected_key {
+            fail .BadValue
+        }
+        put_u8(mut b, code)
+        put_str(mut b, norm)
+        put_str(mut b, expected_key)
+        put_str(mut b, valid_env)
+        put_str(mut b, valid_gen)
+        put_i64(mut b, lvl.seed)
+        if srv.active_dim == code {
+            let cks = srv.world.chunks.keys_view()
+            put_u32(mut b, cks.len().to_u32())
+            for j in 0..cks.len() {
+                put_i64(mut b, cks[j])
+            }
+        } else {
+            let cks = lvl.world.chunks.keys_view()
+            put_u32(mut b, cks.len().to_u32())
+            for j in 0..cks.len() {
+                put_i64(mut b, cks[j])
+            }
+        }
+    }
+}
+
+/// Reads the optional versioned `MLV1` managed-world trailer at the end of `read_stage10`.
+/// Pre-`MLV1` schema-8 streams leave `r.pos` and disk-loaded managed state untouched
+/// (`MS_HOT_MAGIC` exceeds `read_stage6`'s `100_000` `bell_resonations` cap).
+pub fn ms_read_hot_managed(
+    mut r: HotReader,
+    mut srv: ServerState,
+) needs { std.sys.Fs } fails { HotBridgeError } {
+    if hr_peek_u32(r) != .Some(MS_HOT_MAGIC) {
+        return
+    }
+    r.pos += 4u64
+    let ver = hr_u32(mut r)?
+    if ver != MS_HOT_VERSION {
+        fail .BadVersion
+    }
+    let count = hr_u32(mut r)?.to_u64()
+    if count > MS_MAX_CUSTOM_WORLDS {
+        fail .BadValue
+    }
+    let seen_codes: Set<u8> = Set.new()
+    let seen_names: Set<str> = Set.new()
+    let reload_entries: Vec<(u8, Vec<i64>)> = Vec.with_capacity(count)
+    srv.stage10.managed.clear()
+    srv.stage10.managed_names.clear()
+    for _ in 0..count {
+        let code = hr_u8(mut r)?
+        if code < 3u8 {
+            fail .BadValue
+        }
+        let raw_name = hr_str(mut r)?
+        let .Some(norm) = ms_validate_custom_name(raw_name) else {
+            fail .BadValue
+        }
+        let raw_key = hr_str(mut r)?
+        let expected_key = "minecraft:$norm"
+        if raw_key != expected_key {
+            fail .BadValue
+        }
+        let raw_env = hr_str(mut r)?
+        let .Some(valid_env) = ms_validate_custom_env(raw_env) else {
+            fail .BadValue
+        }
+        let raw_gen = hr_str(mut r)?
+        let .Some(valid_gen) = ms_validate_custom_generator(raw_gen) else {
+            fail .BadValue
+        }
+        let seed = hr_i64(mut r)?
+        let ck_n = hr_u32(mut r)?.to_u64()
+        if ck_n > MS_MAX_HOT_CHUNKS {
+            fail .BadValue
+        }
+        let cks: Vec<i64> = Vec.with_capacity(ck_n)
+        for _ in 0..ck_n {
+            cks.push(hr_i64(mut r)?)
+        }
+        if seen_codes.contains(code) || seen_names.contains(norm) {
+            fail .BadValue
+        }
+        let _ = seen_codes.insert(code)
+        let _ = seen_names.insert(norm.clone())
+        if !ms_insert_managed_level(mut srv, code, norm, valid_env, valid_gen, seed) {
+            fail .BadValue
+        }
+        if !cks.is_empty() {
+            reload_entries.push((code, move cks))
+        }
+    }
+    if srv.anvil.is_some() && !reload_entries.is_empty() {
+        let resume = dim_suspend(mut srv)
+        for entry in move reload_entries {
+            let (code, cks) = move entry
+            let dim = dim_of_code(code)
+            for j in 0..cks.len() {
+                let _ = ms_load_custom_chunk_from_region(mut srv, code, xb_math.ChunkPos.unpack_long(cks[j]))
+            }
+            if dim_enter(mut srv, dim) {
+                let dkeys = srv.world.chunks.keys_view()
+                for j in 0..dkeys.len() {
+                    let cpos = xb_math.ChunkPos.unpack_long(dkeys[j])
+                    if srv.light.get_chunk_light(cpos) is .None {
+                        srv.light.init_chunk(srv.world, cpos)
+                    }
+                }
+                dim_leave(mut srv)
+            }
+        }
+        dim_resume(mut srv, resume)
+    }
+}

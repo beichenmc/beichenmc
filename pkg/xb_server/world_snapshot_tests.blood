@@ -1,0 +1,533 @@
+/// Consumer-visible tests for `world_snapshot` and `WorldSnapshots`.
+namespace xb_server
+
+priv fn ws_test_count_pkt(frames: [Vec<u8>], want: i32) -> u64 {
+    s4_count_packet_id(frames, want)
+}
+
+priv fn ws_test_chunk_dirty(srv: ServerState, cpos: xb_math.ChunkPos) -> bool {
+    match srv.world.get_chunk_view(cpos) {
+        .Some(col) => col.dirty,
+        .None => false,
+    }
+}
+
+test "world snapshot restores real blocks removals dirty chunks light and viewer packets" {
+    provide { std.sys.MemFs, xb_plugins.HotLoader.Noop } {
+        let cfg = ServerConfig.default()
+        cfg.compression_threshold = -1
+        cfg.view_distance = 2u8
+        let srv = ServerState.minimal(move cfg)
+        let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+        let hub_lay = hub.share()
+        provide { xb_net.NetTransport.Loopback(hub_lay) } {
+            let alice = join_offline_player(mut srv, hub, "Alice")
+            let _ = drain_s2c(hub, alice)
+
+            let p_stone = xb_math.BlockPos.new(13, -60, 0)
+            let p_glow = xb_math.BlockPos.new(15, -60, 0)
+            let p_air = xb_math.BlockPos.new(14, -59, 1)
+            let p_adj = xb_math.BlockPos.new(16, -60, 0)
+
+            assert set_block_and_propagate(mut srv, p_stone, DEFAULT_STONE_STATE_ID)
+            assert set_block_and_propagate(mut srv, p_glow, DEFAULT_GLOWSTONE_STATE_ID)
+            stage6_flush_block_updates(mut srv)
+            let _ = drain_s2c(hub, alice)
+
+            let light_before = srv.light.block_light_at(p_adj)
+            assert light_before >= 14u8
+
+            // Reversed corners: (15,-59,2) .. (13,-60,0) = 3x2x3 = 18 blocks.
+            let snap_res = world_snapshot(
+                mut srv,
+                "owner_a",
+                .Snapshot { world: "overworld", id: "arena", x1: 15, y1: -59, z1: 2, x2: 13, y2: -60, z2: 0 },
+            )
+            assert (match snap_res { .Ok(n) => n == 18u64, .Err(_) => false })
+
+            // Break glowstone, change stone to dirt, and place an extra block where air was.
+            assert set_block_and_propagate(mut srv, p_glow, 0u32)
+            assert set_block_and_propagate(mut srv, p_stone, DEFAULT_DIRT_STATE_ID)
+            assert set_block_and_propagate(mut srv, p_air, DEFAULT_STONE_STATE_ID)
+            stage6_flush_block_updates(mut srv)
+            let _ = drain_s2c(hub, alice)
+            assert srv.light.block_light_at(p_adj) < light_before
+
+            let c0 = xb_math.ChunkPos.new(0, 0)
+            let c1 = xb_math.ChunkPos.new(1, 0)
+            set_world_chunk_dirty(mut srv.world, c0, false)
+            set_world_chunk_dirty(mut srv.world, c1, false)
+            assert !ws_test_chunk_dirty(srv, c0)
+            assert !ws_test_chunk_dirty(srv, c1)
+
+            let restore_res = world_snapshot(
+                mut srv,
+                "owner_a",
+                .Restore { world: "overworld", id: "arena" },
+            )
+            assert (match restore_res { .Ok(n) => n == 3u64, .Err(_) => false })
+
+            assert srv.world.get_block(p_stone) == DEFAULT_STONE_STATE_ID
+            assert srv.world.get_block(p_glow) == DEFAULT_GLOWSTONE_STATE_ID
+            assert srv.world.get_block(p_air) == 0u32
+            assert srv.light.block_light_at(p_adj) == light_before
+            assert ws_test_chunk_dirty(srv, c0)
+            assert ws_test_chunk_dirty(srv, c1)
+
+            let frames = drain_s2c(hub, alice)
+            let block_pkts = ws_test_count_pkt(frames.view_of(), xb_proto.PLAY_CB_BLOCK_UPDATE)
+                + ws_test_count_pkt(frames.view_of(), xb_proto.PLAY_CB_SECTION_BLOCKS_UPDATE)
+            assert block_pkts >= 1u64
+            assert ws_test_count_pkt(frames.view_of(), xb_proto.PLAY_CB_LIGHT_UPDATE) >= 1u64
+
+            // Restoring again is a no-op and keeps the snapshot stored.
+            let restore_again = world_snapshot(
+                mut srv,
+                "owner_a",
+                .Restore { world: "overworld", id: "arena" },
+            )
+            assert (match restore_again { .Ok(n) => n == 0u64, .Err(_) => false })
+            xb_net.client_close(hub, alice)
+        }
+        std.sync.Shared.release_mutex(move hub_lay)
+        std.sync.Shared.release_mutex(move hub)
+    }
+}
+
+test "world snapshot enforces owner world bounds validation and removal" {
+    provide { std.sys.MemFs, xb_plugins.HotLoader.Noop } {
+        let cfg = ServerConfig.default()
+        cfg.compression_threshold = -1
+        cfg.view_distance = 1u8
+        let srv = ServerState.minimal(move cfg)
+        let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+        let hub_lay = hub.share()
+        provide { xb_net.NetTransport.Loopback(hub_lay) } {
+            assert world_snapshot(
+                mut srv,
+                "owner_a",
+                .Snapshot { world: "world", id: "s1", x1: 0, y1: -60, z1: 0, x2: 1, y2: -60, z2: 1 },
+            ).is_ok()
+            assert world_snapshot(
+                mut srv,
+                "owner_b",
+                .Snapshot { world: "overworld", id: "s2", x1: 0, y1: -60, z1: 0, x2: 0, y2: -60, z2: 0 },
+            ).is_ok()
+
+            // Owner and world isolation.
+            assert world_snapshot(mut srv, "owner_b", .Restore { world: "overworld", id: "s1" }).is_err()
+            assert world_snapshot(mut srv, "owner_a", .Restore { world: "nether", id: "s1" }).is_err()
+            assert world_snapshot(mut srv, "owner_a", .Restore { world: "no_such_world", id: "s1" }).is_err()
+            assert world_snapshot(mut srv, "owner_a", .Restore { world: "overworld", id: "s1" }).is_ok()
+
+            // Bounds, empty labels, unknown world, and non-snapshot op rejection.
+            assert world_snapshot(
+                mut srv,
+                "owner_a",
+                .Snapshot { world: "no_such_world", id: "bad", x1: 0, y1: -60, z1: 0, x2: 0, y2: -60, z2: 0 },
+            ).is_err()
+            assert world_snapshot(
+                mut srv,
+                "",
+                .Snapshot { world: "overworld", id: "bad", x1: 0, y1: -60, z1: 0, x2: 0, y2: -60, z2: 0 },
+            ).is_err()
+            assert world_snapshot(
+                mut srv,
+                "owner_a",
+                .Snapshot { world: "overworld", id: "", x1: 0, y1: -60, z1: 0, x2: 0, y2: -60, z2: 0 },
+            ).is_err()
+            assert world_snapshot(
+                mut srv,
+                "owner_a",
+                .Snapshot { world: "overworld", id: "bad_y", x1: 0, y1: -65, z1: 0, x2: 0, y2: -60, z2: 0 },
+            ).is_err()
+            assert world_snapshot(
+                mut srv,
+                "owner_a",
+                .Snapshot { world: "overworld", id: "bad_x", x1: MAX_WORLD_COORD + 1, y1: -60, z1: 0, x2: MAX_WORLD_COORD + 1, y2: -60, z2: 0 },
+            ).is_err()
+            assert world_snapshot(
+                mut srv,
+                "owner_a",
+                .Snapshot { world: "overworld", id: "too_big", x1: 0, y1: 0, z1: 0, x2: 200, y2: 100, z2: 200 },
+            ).is_err()
+            assert world_snapshot(
+                mut srv,
+                "owner_a",
+                .Fill { world: "overworld", x1: 0, y1: -60, z1: 0, x2: 0, y2: -60, z2: 0, block: "minecraft:stone" },
+            ).is_err()
+
+            // Snapshot removal removes only the targeted entry / owner.
+            assert srv.world_edits.snapshots.remove("owner_a", "minecraft:overworld", "s1")
+            assert !srv.world_edits.snapshots.remove("owner_a", "minecraft:overworld", "s1")
+            assert world_snapshot(mut srv, "owner_a", .Restore { world: "overworld", id: "s1" }).is_err()
+            assert srv.world_edits.snapshots.contains("owner_b", "minecraft:overworld", "s2")
+            assert srv.world_edits.snapshots.remove_owner("owner_b") == 1u64
+            assert srv.world_edits.snapshots.is_empty()
+        }
+        std.sync.Shared.release_mutex(move hub_lay)
+        std.sync.Shared.release_mutex(move hub)
+    }
+}
+
+test "world snapshot isolates custom managed world and triggers redstone observer" {
+    provide { std.sys.MemFs, xb_plugins.HotLoader.Noop } {
+        let cfg = ServerConfig.default()
+        cfg.compression_threshold = -1
+        cfg.view_distance = 1u8
+        let srv = ServerState.minimal(move cfg)
+        let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+        let hub_lay = hub.share()
+        provide { xb_net.NetTransport.Loopback(hub_lay) } {
+            assert managed_create(mut srv, "arena_1", "normal", "void", 42i64)
+            let .Some(dim) = managed_resolve(srv, "arena_1") else { assert false; return }
+
+            let ow_pos = xb_math.BlockPos.new(2, -60, 2)
+            assert srv.world.set_block_checked(ow_pos, DEFAULT_STONE_STATE_ID)
+
+            let target = xb_math.BlockPos.new(2, 10, 2)
+            let obs_pos = xb_math.BlockPos.new(3, 10, 2)
+            let obs_off = xb_redstone.sym_observer_id(xb_math.Direction.West, false)
+            assert dim_enter(mut srv, dim)
+            let _ = srv.world.get_or_generate_void(
+                xb_math.ChunkPos.new(0, 0),
+                srv.light.min_y(),
+                srv.light.section_count(),
+                0u32,
+            )
+            assert srv.world.set_block_checked(target, DEFAULT_GLOWSTONE_STATE_ID)
+            assert srv.world.set_block_checked(obs_pos, obs_off)
+            dim_leave(mut srv)
+
+            assert srv.active_dim == 0u8
+            assert world_snapshot(
+                mut srv,
+                "arena_owner",
+                .Snapshot { world: "arena_1", id: "r1", x1: 2, y1: 10, z1: 2, x2: 3, y2: 10, z2: 2 },
+            ).is_ok()
+            assert srv.active_dim == 0u8
+
+            assert dim_enter(mut srv, dim)
+            assert srv.world.set_block_checked(target, 0u32)
+            set_world_chunk_dirty(mut srv.world, xb_math.ChunkPos.new(0, 0), false)
+            dim_leave(mut srv)
+
+            assert world_snapshot(mut srv, "arena_owner", .Restore { world: "arena_1", id: "r1" }).is_ok()
+            assert srv.active_dim == 0u8
+            assert srv.world.get_block(ow_pos) == DEFAULT_STONE_STATE_ID
+
+            assert dim_enter(mut srv, dim)
+            assert srv.world.get_block(target) == DEFAULT_GLOWSTONE_STATE_ID
+            assert ws_test_chunk_dirty(srv, xb_math.ChunkPos.new(0, 0))
+            // Advance OBSERVER_DELAY_TICKS (2) so the notified observer pulses powered.
+            srv.tick += 1u64
+            step_stage6_tick(mut srv)
+            srv.tick += 1u64
+            step_stage6_tick(mut srv)
+            assert srv.stage6.redstone.table.info(srv.world.get_block(obs_pos)).lit
+            dim_leave(mut srv)
+        }
+        std.sync.Shared.release_mutex(move hub_lay)
+        std.sync.Shared.release_mutex(move hub)
+    }
+}
+
+test "world snapshot restores chest block entity and silently removes added chest" {
+    provide { std.sys.MemFs, xb_plugins.HotLoader.Noop } {
+        let cfg = ServerConfig.default()
+        cfg.compression_threshold = -1
+        cfg.view_distance = 1u8
+        let srv = ServerState.minimal(move cfg)
+        let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+        let hub_lay = hub.share()
+        provide { xb_net.NetTransport.Loopback(hub_lay) } {
+            let p_saved = xb_math.BlockPos.new(4, -60, 4)
+            let p_added = xb_math.BlockPos.new(5, -60, 4)
+
+            assert srv.world.set_block_checked(p_saved, xb_redstone.SYM_CHEST)
+            let chest = xb_block_entities.ContainerBe.new()
+            chest.slots[0] = xb_menu.ItemStack.new(7u32, 3u8, 64u8)
+            srv.stage6.block_entities.insert(p_saved, xb_block_entities.BlockEntity.Chest(move chest))
+
+            assert world_snapshot(
+                mut srv,
+                "be_owner",
+                .Snapshot { world: "overworld", id: "be1", x1: 4, y1: -60, z1: 4, x2: 5, y2: -60, z2: 4 },
+            ).is_ok()
+
+            // Empty the original chest and place an extra chest in the air cell.
+            srv.stage6.block_entities.insert(
+                p_saved,
+                xb_block_entities.BlockEntity.Chest(xb_block_entities.ContainerBe.new()),
+            )
+            assert srv.world.set_block_checked(p_added, xb_redstone.SYM_CHEST)
+            let extra = xb_block_entities.ContainerBe.new()
+            extra.slots[0] = xb_menu.ItemStack.new(9u32, 2u8, 64u8)
+            srv.stage6.block_entities.insert(p_added, xb_block_entities.BlockEntity.Chest(move extra))
+
+            assert world_snapshot(mut srv, "be_owner", .Restore { world: "overworld", id: "be1" }).is_ok()
+
+            assert srv.world.get_block(p_added) == 0u32
+            assert srv.stage6.block_entities.get_view(p_added).is_none()
+            assert srv.ground_stacks.is_empty()
+            let restored_total = match srv.stage6.block_entities.get_view(p_saved) {
+                .Some(be) => be.total_items(),
+                .None => 0u64,
+            }
+            assert restored_total == 3u64
+
+            set_world_chunk_dirty(mut srv.world, p_saved.chunk_pos(), false)
+            assert world_snapshot(mut srv, "be_owner", .Restore { world: "overworld", id: "be1" }) == .Ok(0u64)
+            assert !ws_test_chunk_dirty(srv, p_saved.chunk_pos())
+
+            // An equal item count does not make different inventories interchangeable.
+            let replaced = xb_block_entities.ContainerBe.new()
+            replaced.slots[0] = xb_menu.ItemStack.new(9u32, 3u8, 64u8)
+            srv.stage6.block_entities.insert(p_saved, xb_block_entities.BlockEntity.Chest(move replaced))
+            assert world_snapshot(mut srv, "be_owner", .Restore { world: "overworld", id: "be1" }) == .Ok(1u64)
+            assert ws_test_chunk_dirty(srv, p_saved.chunk_pos())
+            assert srv.stage6.block_entities.get_view(p_saved) is .Some(.Chest(c))
+                && c.slots[0].item_id == 7u32 && c.slots[0].count == 3u8
+        }
+        std.sync.Shared.release_mutex(move hub_lay)
+        std.sync.Shared.release_mutex(move hub)
+    }
+}
+
+priv fn ws_test_new_persisted_srv(world_dir: str) -> ServerState {
+    let cfg = ServerConfig.default()
+    cfg.compression_threshold = -1
+    cfg.view_distance = 1u8
+    cfg.world_dir = .Some(xb_api.own_str(world_dir))
+    ServerState.minimal(move cfg)
+}
+
+test "world snapshot persists blocks chest and sign NBT across restart with named world target" {
+    provide { std.sys.MemFs, xb_plugins.HotLoader.Noop } {
+        let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+        let hub_lay = hub.share()
+        provide { xb_net.NetTransport.Loopback(hub_lay) } {
+            ws_test_persist_restart() catch { std.sys.IoError { .. } => { assert false } }
+        }
+        std.sync.Shared.release_mutex(move hub_lay)
+        std.sync.Shared.release_mutex(move hub)
+    }
+}
+
+priv fn ws_test_persist_restart() needs { std.sys.Fs, xb_net.NetTransport, xb_plugins.HotLoader } fails { std.sys.IoError } {
+    let wdir = "/ws_persist_lobby"
+    let srv1 = ws_test_new_persisted_srv(wdir)
+    assert managed_create(mut srv1, "lobby_arena", "end", "void", 0i64)
+    let .Some(dim1) = managed_resolve(srv1, "lobby_arena") else { assert false; return }
+
+    let p_block = xb_math.BlockPos.new(1, 100, 1)
+    let p_chest = xb_math.BlockPos.new(2, 100, 1)
+    let p_sign = xb_math.BlockPos.new(3, 100, 1)
+
+    assert dim_enter(mut srv1, dim1)
+    // Validate full lobby-sized box bounds (-64,60,-48)..(62,148,48) in End height range.
+    let lobby_box = ws_validate_box(srv1, -64, 60, -48, 62, 148, 48)
+    assert (match lobby_box {
+        .Ok(bx) => bx.size_x == 127 && bx.size_y == 89 && bx.size_z == 97 && bx.volume == 1096391u64,
+        .Err(_) => false,
+    })
+
+    let _ = srv1.world.get_or_generate_void(
+        xb_math.ChunkPos.new(0, 0),
+        srv1.light.min_y(),
+        srv1.light.section_count(),
+        0u32,
+    )
+    assert srv1.world.set_block_checked(p_block, DEFAULT_GLOWSTONE_STATE_ID)
+    assert srv1.world.set_block_checked(p_chest, xb_redstone.SYM_CHEST)
+    let chest = xb_block_entities.ContainerBe.new()
+    chest.custom_name = "LobbyBox"
+    chest.slots[0] = xb_menu.ItemStack.new(7u32, 5u8, 64u8)
+    chest.extra.put_str("custom_tag", "kept_chest")
+    srv1.stage6.block_entities.insert(p_chest, xb_block_entities.BlockEntity.Chest(move chest))
+
+    let sign = xb_block_entities.SignBe.new()
+    sign.front_lines = ["Welcome", "LineTwo", "", ""]
+    sign.back_lines = ["Back", "", "", ""]
+    sign.front_color = "gold"
+    sign.back_color = "cyan"
+    sign.front_glowing = true
+    sign.waxed = true
+    sign.glowing = true
+    sign.extra.put_str("custom_sign", "kept_sign")
+    srv1.stage6.block_entities.insert(p_sign, xb_block_entities.BlockEntity.Sign(move sign))
+    dim_leave(mut srv1)
+
+    // Snapshot succeeds with real loaded chunk and writes disk file.
+    let snap_res = world_snapshot(
+        mut srv1,
+        "owner_p",
+        .Snapshot { world: "lobby_arena", id: "snap1", x1: 1, y1: 100, z1: 1, x2: 3, y2: 100, z2: 1 },
+    )
+    assert snap_res == .Ok(3u64)
+
+    let snap_path = "$wdir/xb_snapshots/${ws_disk_filename("owner_p", "minecraft:lobby_arena", "snap1")}"
+    assert std.sys.Fs.exists(snap_path)?
+
+    // Unloaded custom world with no region files refuses snapshot (no blind Ok).
+    assert managed_create(mut srv1, "empty_arena", "end", "void", 0i64)
+    assert world_snapshot(
+        mut srv1,
+        "owner_p",
+        .Snapshot { world: "empty_arena", id: "never", x1: 0, y1: 64, z1: 0, x2: 0, y2: 64, z2: 0 },
+    ).is_err()
+
+    // Fresh ServerState simulates restart with empty in-memory snapshot cache.
+    let srv2 = ws_test_new_persisted_srv(wdir)
+    assert managed_create(mut srv2, "lobby_arena", "end", "void", 0i64)
+    let .Some(dim2) = managed_resolve(srv2, "lobby_arena") else { assert false; return }
+
+    // Wrong target world name is rejected without modifying Overworld.
+    assert world_snapshot(mut srv2, "owner_p", .Restore { world: "overworld", id: "snap1" }).is_err()
+
+    // Restore into named custom world from disk succeeds and restores blocks + full BE NBT.
+    assert world_snapshot(mut srv2, "owner_p", .Restore { world: "minecraft:lobby_arena", id: "snap1" }).is_ok()
+    assert dim_enter(mut srv2, dim2)
+    assert srv2.world.get_block(p_block) == DEFAULT_GLOWSTONE_STATE_ID
+    assert srv2.world.get_block(p_chest) == xb_redstone.SYM_CHEST
+    if srv2.stage6.block_entities.get_view(p_chest) is .Some(.Chest(c)) {
+        assert c.custom_name == "LobbyBox"
+        assert c.total_items() == 5u64
+        assert c.extra.get_str("custom_tag") == .Some("kept_chest")
+    } else {
+        assert false
+    }
+    if srv2.stage6.block_entities.get_view(p_sign) is .Some(.Sign(s)) {
+        assert s.front_lines[0] == "Welcome"
+        assert s.front_lines[1] == "LineTwo"
+        assert s.back_lines[0] == "Back"
+        assert s.front_color == "gold"
+        assert s.back_color == "cyan"
+        assert s.front_glowing
+        assert s.waxed
+        assert s.extra.get_str("custom_sign") == .Some("kept_sign")
+    } else {
+        assert false
+    }
+    dim_leave(mut srv2)
+}
+
+test "world snapshot rejects truncated trailing corrupt symlink and unsafe target bytes" {
+    provide { std.sys.MemFs, xb_plugins.HotLoader.Noop } {
+        let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+        let hub_lay = hub.share()
+        provide { xb_net.NetTransport.Loopback(hub_lay) } {
+            ws_test_reject_corruption() catch { std.sys.IoError { .. } => { assert false } }
+        }
+        std.sync.Shared.release_mutex(move hub_lay)
+        std.sync.Shared.release_mutex(move hub)
+    }
+}
+
+priv fn ws_test_reject_corruption() needs { std.sys.Fs, xb_net.NetTransport, xb_plugins.HotLoader } fails { std.sys.IoError } {
+    let wdir = "/ws_corrupt_test"
+    let srv1 = ws_test_new_persisted_srv(wdir)
+    assert srv1.world.get_or_generate_flat(xb_math.ChunkPos.new(0, 0), srv1.flat_spec)
+    assert srv1.world.set_block_checked(xb_math.BlockPos.new(0, -60, 0), DEFAULT_STONE_STATE_ID)
+    assert world_snapshot(
+        mut srv1,
+        "owner_c",
+        .Snapshot { world: "overworld", id: "good", x1: 0, y1: -60, z1: 0, x2: 0, y2: -60, z2: 0 },
+    ).is_ok()
+
+    let fname = ws_disk_filename("owner_c", "minecraft:overworld", "good")
+    let fpath = "$wdir/xb_snapshots/$fname"
+    let valid_bytes = std.sys.Fs.read(fpath)?
+
+    // Truncated file rejected.
+    let trunc = valid_bytes.view_of()[0u64..(valid_bytes.len() - 1u64)]
+    std.sys.Fs.write(fpath, xb_api.own_bytes(trunc))?
+    let srv_t = ws_test_new_persisted_srv(wdir)
+    assert world_snapshot(mut srv_t, "owner_c", .Restore { world: "overworld", id: "good" }).is_err()
+
+    // Trailing arbitrary byte rejected.
+    let with_tail = xb_api.own_bytes(valid_bytes.view_of())
+    with_tail.push(0xAAu8)
+    std.sys.Fs.write(fpath, with_tail)?
+    let srv_g = ws_test_new_persisted_srv(wdir)
+    assert world_snapshot(mut srv_g, "owner_c", .Restore { world: "overworld", id: "good" }).is_err()
+
+    // Bit flip in compressed payload rejected (CRC32 mismatch).
+    let flipped = xb_api.own_bytes(valid_bytes.view_of())
+    flipped[valid_bytes.len() - 1u64] = flipped[valid_bytes.len() - 1u64] ^ 0xFFu8
+    std.sys.Fs.write(fpath, flipped)?
+    let srv_c = ws_test_new_persisted_srv(wdir)
+    assert world_snapshot(mut srv_c, "owner_c", .Restore { world: "overworld", id: "good" }).is_err()
+
+    // Corrupt magic rejected.
+    let bad_magic = xb_api.own_bytes(valid_bytes.view_of())
+    bad_magic[0u64] = 0x00u8
+    std.sys.Fs.write(fpath, bad_magic)?
+    let srv_m = ws_test_new_persisted_srv(wdir)
+    assert world_snapshot(mut srv_m, "owner_c", .Restore { world: "overworld", id: "good" }).is_err()
+
+    // Unverifiable existing snapshot file is not silently overwritten.
+    assert world_snapshot(
+        mut srv1,
+        "owner_c",
+        .Snapshot { world: "overworld", id: "good", x1: 0, y1: -60, z1: 0, x2: 0, y2: -60, z2: 0 },
+    ).is_err()
+    let kept_bad = std.sys.Fs.read(fpath)?
+    assert kept_bad.len() == valid_bytes.len() && kept_bad[0u64] == 0x00u8
+
+    // Symlink snapshot file rejected.
+    std.sys.Fs.remove(fpath)?
+    std.sys.Fs.write("/ws_outside_snap", valid_bytes)?
+    std.sys.Fs.symlink("/ws_outside_snap", fpath)?
+    let srv_l = ws_test_new_persisted_srv(wdir)
+    assert world_snapshot(mut srv_l, "owner_c", .Restore { world: "overworld", id: "good" }).is_err()
+
+    // Unsafe owner / id / world bytes rejected.
+    assert world_snapshot(
+        mut srv1,
+        "../owner",
+        .Snapshot { world: "overworld", id: "s", x1: 0, y1: -60, z1: 0, x2: 0, y2: -60, z2: 0 },
+    ).is_err()
+    assert world_snapshot(
+        mut srv1,
+        "owner_c",
+        .Snapshot { world: "overworld", id: "a/b", x1: 0, y1: -60, z1: 0, x2: 0, y2: -60, z2: 0 },
+    ).is_err()
+    assert world_snapshot(
+        mut srv1,
+        "owner_c",
+        .Snapshot { world: "overworld\0x", id: "s", x1: 0, y1: -60, z1: 0, x2: 0, y2: -60, z2: 0 },
+    ).is_err()
+
+    // Malformed sign NBT rejected before persisting or restoring.
+    let bad_sign = xb_nbt.NbtCompound.new()
+    bad_sign.put_str("id", "minecraft:oak_sign")
+    bad_sign.put_int("x", 0)
+    bad_sign.put_int("y", -60)
+    bad_sign.put_int("z", 0)
+    bad_sign.put_str("front_text", "not_a_compound")
+    assert ws_validate_be_nbt(bad_sign).is_err()
+
+    // Corrupt block entity prevents partial block writes on restore.
+    let pos0 = xb_math.BlockPos.new(0, -60, 0)
+    let bad_bes: Map<i64, xb_nbt.NbtCompound> = Map.new()
+    bad_bes.insert(pos0.pack_long(), move bad_sign)
+    let bad_snap = WorldSnapshotData {
+        owner: xb_api.own_str("owner_c"),
+        world_key: xb_api.own_str("minecraft:overworld"),
+        id: xb_api.own_str("bad_be"),
+        dim_min_y: srv1.light.min_y(),
+        dim_max_y: srv1.light.max_y(),
+        min_x: 0,
+        min_y: -60,
+        min_z: 0,
+        size_x: 1,
+        size_y: 1,
+        size_z: 1,
+        blocks: [DEFAULT_GLOWSTONE_STATE_ID],
+        block_entities: move bad_bes,
+    }
+    assert srv1.world.get_block(pos0) == DEFAULT_STONE_STATE_ID
+    assert ws_restore_active(mut srv1, .Overworld, bad_snap).is_err()
+    assert srv1.world.get_block(pos0) == DEFAULT_STONE_STATE_ID
+}

@@ -1,0 +1,276 @@
+/// Deterministic `MemFs` unit tests for `plugin_events.blood` and `plugin_events_storage.blood`.
+/// Note: Tests are intentionally not executed in this edit-only assignment.
+namespace xb_server
+
+priv fn pevt_test_server(work_dir: str) -> ServerState {
+    let cfg = ServerConfig.default()
+    cfg.work_dir = xb_api.own_str(work_dir)
+    ServerState.minimal(move cfg)
+}
+
+priv fn pevt_test_repeat(ch: str, count: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(ch.len() * count)
+    for _ in 0u64..count {
+        out.push_str(ch)
+    }
+    out.into_str_lossy()
+}
+
+priv fn pevt_test_logs_contain(srv: ServerState, needle: str) -> bool {
+    for i in 0u64..srv.logs.len() {
+        if srv.logs.get(i) is .Some(line) {
+            if line.contains(needle) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn pevt_test_build_deep_json(depth: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(depth * 6u64 + 2u64)
+    for _ in 0u64..depth {
+        out.push_str("{\"a\":")
+    }
+    out.push_byte(49u8)
+    for _ in 0u64..depth {
+        out.push_byte(125u8)
+    }
+    out.into_str_lossy()
+}
+
+test "plugin_events idle flush touches no disk" {
+    provide { std.sys.MemFs } {
+        let srv = pevt_test_server("/pevt_idle")
+        assert srv.plugin_events.is_empty()
+        assert srv.plugin_events.pending_len() == 0u64
+        plugin_events_flush(mut srv)
+        assert !(std.sys.Fs.exists("/pevt_idle")?)
+        assert !(std.sys.Fs.exists("/pevt_idle/plugins")?)
+        assert srv.plugin_events.written_events == 0u64
+        assert srv.plugin_events.failed_writes == 0u64
+    }
+}
+
+test "plugin_events encodes genuine seconds, compact JSON, UTF-8, and safe escapes" {
+    provide { std.sys.MemFs } {
+        let srv = pevt_test_server("/pevt_fmt")
+        srv.unix_millis = 1766620800_950i64
+        plugin_queue_event(
+            mut srv,
+            "sample_a",
+            "event_one",
+            " { \"msg\" : \"hola ñ 日本語\\nquote:\\\" slash:\\\\ tab:\\t ctrl:\\u0007\", \"n\" : 42 } ",
+        )
+        srv.unix_millis = -5000i64
+        plugin_queue_event(mut srv, "sample_a", "event_two", "{\"ok\":true,\"nested\":{\"arr\":[1,null]}}")
+        let sep_line = "{\"sep\":\"a\u{2028}b\u{2029}c\"}"
+        plugin_queue_event(mut srv, "sample_a", "event_sep", sep_line)
+
+        assert srv.plugin_events.pending_len() == 3u64
+        plugin_events_flush(mut srv)
+        assert srv.plugin_events.is_empty()
+        assert srv.plugin_events.written_events == 3u64
+        assert srv.plugin_events.rejected_events == 0u64
+        assert srv.plugin_events.failed_writes == 0u64
+
+        let raw = std.sys.Fs.read_text("/pevt_fmt/plugins/sample_a/events.jsonl")?
+        assert raw.ends_with("\n")
+        assert !raw.contains("/pevt_fmt")
+        let lines = raw.split("\n")
+        assert lines.len() == 4u64
+        assert lines[0] == "{\"ts_epoch\":1766620800,\"type\":\"event_one\",\"payload\":{\"msg\":\"hola ñ 日本語\\nquote:\\\" slash:\\\\ tab:\\t ctrl:\\u0007\",\"n\":42}}"
+        assert lines[1] == "{\"ts_epoch\":0,\"type\":\"event_two\",\"payload\":{\"ok\":true,\"nested\":{\"arr\":[1,null]}}}"
+        assert lines[2] == "{\"ts_epoch\":0,\"type\":\"event_sep\",\"payload\":{\"sep\":\"a\\u2028b\\u2029c\"}}"
+        assert lines[3].is_empty()
+        let _ = std.json.Value.parse(lines[0])?
+        let _ = std.json.Value.parse(lines[1])?
+        let _ = std.json.Value.parse(lines[2])?
+    }
+}
+
+test "plugin_events isolates owners, preserves FIFO order, and respects plugin_dir" {
+    provide { std.sys.MemFs } {
+        let cfg = ServerConfig.default()
+        cfg.work_dir = "/pevt_unused_work"
+        cfg.plugin_dir = .Some("/pevt_custom_plugins")
+        let srv = ServerState.minimal(move cfg)
+        srv.unix_millis = 100_000i64
+
+        plugin_queue_event(mut srv, "alpha", "seq", "{\"i\":1}")
+        plugin_queue_event(mut srv, "beta", "seq", "{\"i\":10}")
+        plugin_queue_event(mut srv, "alpha", "seq", "{\"i\":2}")
+        plugin_queue_event(mut srv, "beta", "seq", "{\"i\":20}")
+        plugin_queue_event(mut srv, "alpha", "seq", "{\"i\":3}")
+        plugin_events_flush(mut srv)
+
+        assert !(std.sys.Fs.exists("/pevt_unused_work/plugins")?)
+        let a_lines = std.sys.Fs.read_text("/pevt_custom_plugins/alpha/events.jsonl")?.lines()
+        let b_lines = std.sys.Fs.read_text("/pevt_custom_plugins/beta/events.jsonl")?.lines()
+        assert a_lines.len() == 3u64
+        assert b_lines.len() == 2u64
+        assert a_lines[0] == "{\"ts_epoch\":100,\"type\":\"seq\",\"payload\":{\"i\":1}}"
+        assert a_lines[1] == "{\"ts_epoch\":100,\"type\":\"seq\",\"payload\":{\"i\":2}}"
+        assert a_lines[2] == "{\"ts_epoch\":100,\"type\":\"seq\",\"payload\":{\"i\":3}}"
+        assert b_lines[0] == "{\"ts_epoch\":100,\"type\":\"seq\",\"payload\":{\"i\":10}}"
+        assert b_lines[1] == "{\"ts_epoch\":100,\"type\":\"seq\",\"payload\":{\"i\":20}}"
+    }
+}
+
+test "plugin_events rejects bad owner, kind, JSON, non-object, multiline, oversized, and deep input" {
+    provide { std.sys.MemFs } {
+        let srv = pevt_test_server("/pevt_reject")
+        srv.unix_millis = 5000i64
+        let long_name = pevt_test_repeat("a", 65u64)
+        let big_payload = "{\"s\":\"${pevt_test_repeat("x", PLUGIN_EVENTS_MAX_PAYLOAD_BYTES)}\"}"
+        let deep_payload = pevt_test_build_deep_json(PLUGIN_EVENTS_MAX_JSON_DEPTH + 2u64)
+
+        plugin_queue_event(mut srv, "good", "before", "{\"ok\":1}")
+
+        // Bad owners
+        plugin_queue_event(mut srv, "", "ev", "{}")
+        plugin_queue_event(mut srv, "../escape", "ev", "{}")
+        plugin_queue_event(mut srv, "a/b", "ev", "{}")
+        plugin_queue_event(mut srv, "a.b", "ev", "{}")
+        plugin_queue_event(mut srv, long_name, "ev", "{}")
+
+        // Bad kinds
+        plugin_queue_event(mut srv, "good", "", "{}")
+        plugin_queue_event(mut srv, "good", "bad kind", "{}")
+        plugin_queue_event(mut srv, "good", "bad\nkind", "{}")
+        plugin_queue_event(mut srv, "good", "bad\"kind", "{}")
+        plugin_queue_event(mut srv, "good", long_name, "{}")
+
+        // Broken / non-object / multiline / control / oversized / deep payloads
+        plugin_queue_event(mut srv, "good", "ev", "")
+        plugin_queue_event(mut srv, "good", "ev", "   ")
+        plugin_queue_event(mut srv, "good", "ev", "{broken")
+        plugin_queue_event(mut srv, "good", "ev", "{\"a\":1}{\"b\":2}")
+        plugin_queue_event(mut srv, "good", "ev", "[1,2]")
+        plugin_queue_event(mut srv, "good", "ev", "\"text\"")
+        plugin_queue_event(mut srv, "good", "ev", "42")
+        plugin_queue_event(mut srv, "good", "ev", "true")
+        plugin_queue_event(mut srv, "good", "ev", "null")
+        plugin_queue_event(mut srv, "good", "ev", "{\n\"a\":1\n}")
+        plugin_queue_event(mut srv, "good", "ev", "{\"a\":1}\n{\"ts_epoch\":9,\"type\":\"fake\",\"payload\":{}}")
+        plugin_queue_event(mut srv, "good", "ev", "\n{\"a\":1}\n")
+        plugin_queue_event(mut srv, "good", "ev", "{\"a\":\"x\ry\"}")
+        plugin_queue_event(mut srv, "good", "ev", "{\"a\":\"x\u{0000}y\"}")
+        plugin_queue_event(mut srv, "good", "ev", "{\"a\":\"x\u{007f}y\"}")
+        plugin_queue_event(mut srv, "good", "ev", big_payload)
+        plugin_queue_event(mut srv, "good", "ev", deep_payload)
+
+        plugin_queue_event(mut srv, "good", "after", "{\"ok\":2}")
+        assert srv.plugin_events.pending_len() == 2u64
+        assert srv.plugin_events.rejected_events == 27u64
+
+        plugin_events_flush(mut srv)
+        assert srv.plugin_events.written_events == 2u64
+        let lines = std.sys.Fs.read_text("/pevt_reject/plugins/good/events.jsonl")?.lines()
+        assert lines.len() == 2u64
+        assert lines[0] == "{\"ts_epoch\":5,\"type\":\"before\",\"payload\":{\"ok\":1}}"
+        assert lines[1] == "{\"ts_epoch\":5,\"type\":\"after\",\"payload\":{\"ok\":2}}"
+    }
+}
+
+test "plugin_events bounds queue and drains flush batches in FIFO order" {
+    provide { std.sys.MemFs } {
+        let srv = pevt_test_server("/pevt_bound")
+        srv.unix_millis = 1000i64
+        for i in 0u64..(PLUGIN_EVENTS_MAX_QUEUE + 5u64) {
+            plugin_queue_event(mut srv, "bounded", "tick", "{\"i\":$i}")
+        }
+        assert srv.plugin_events.pending_len() == PLUGIN_EVENTS_MAX_QUEUE
+        assert srv.plugin_events.dropped_events == 5u64
+
+        plugin_events_flush(mut srv)
+        assert srv.plugin_events.written_events == PLUGIN_EVENTS_MAX_FLUSH_EVENTS
+        assert srv.plugin_events.pending_len() == PLUGIN_EVENTS_MAX_QUEUE - PLUGIN_EVENTS_MAX_FLUSH_EVENTS
+
+        while !srv.plugin_events.is_empty() {
+            plugin_events_flush(mut srv)
+        }
+        assert srv.plugin_events.written_events == PLUGIN_EVENTS_MAX_QUEUE
+        let lines = std.sys.Fs.read_text("/pevt_bound/plugins/bounded/events.jsonl")?.lines()
+        assert lines.len() == PLUGIN_EVENTS_MAX_QUEUE
+        assert lines[0] == "{\"ts_epoch\":1,\"type\":\"tick\",\"payload\":{\"i\":0}}"
+        assert lines[PLUGIN_EVENTS_MAX_QUEUE - 1u64] == "{\"ts_epoch\":1,\"type\":\"tick\",\"payload\":{\"i\":${PLUGIN_EVENTS_MAX_QUEUE - 1u64}}}"
+    }
+}
+
+test "plugin_events rotates matching upstream keeping five backups" {
+    provide { std.sys.MemFs } {
+        let srv = pevt_test_server("/pevt_rot")
+        pevt_set_rotation_limits(mut srv.plugin_events, 120u64, PLUGIN_EVENTS_DEFAULT_MAX_BACKUPS)
+        for i in 0u64..80u64 {
+            srv.unix_millis = (i * 1000u64).to_i64()
+            plugin_queue_event(mut srv, "rot", "sample", "{\"i\":$i}")
+        }
+        plugin_events_flush(mut srv)
+        assert srv.plugin_events.written_events == 80u64
+        assert srv.plugin_events.failed_writes == 0u64
+
+        let base = "/pevt_rot/plugins/rot/events.jsonl"
+        assert std.sys.Fs.exists(base)?
+        assert std.sys.Fs.exists("$base.1")?
+        assert std.sys.Fs.exists("$base.5")?
+        assert !(std.sys.Fs.exists("$base.6")?)
+
+        let live = std.sys.Fs.read_text(base)?
+        assert live.contains("\"i\":79")
+        let lines = live.lines()
+        for i in 0u64..lines.len() {
+            let _ = std.json.Value.parse(lines[i])?
+        }
+    }
+}
+
+test "plugin_events refuses unsafe paths, logs failure receipts, and isolates healthy owners" {
+    provide { std.sys.MemFs } {
+        let srv = pevt_test_server("/pevt_safe")
+        srv.unix_millis = 7000i64
+        std.sys.Fs.make_dir_all("/pevt_safe/outside")?
+        std.sys.Fs.write("/pevt_safe/outside/secret.txt", std.bytes.of_str("KEEP"))?
+
+        // Symlink live file
+        std.sys.Fs.make_dir_all("/pevt_safe/plugins/sym_file")?
+        std.sys.Fs.symlink("/pevt_safe/outside/secret.txt", "/pevt_safe/plugins/sym_file/events.jsonl")?
+
+        // Directory in place of live file
+        std.sys.Fs.make_dir_all("/pevt_safe/plugins/dir_file/events.jsonl")?
+
+        // Symlink owner directory
+        std.sys.Fs.symlink("/pevt_safe/outside", "/pevt_safe/plugins/sym_owner")?
+
+        // Regular file in place of owner directory
+        std.sys.Fs.write("/pevt_safe/plugins/file_owner", std.bytes.of_str("NOTDIR"))?
+
+        // Symlink backup slot during rotation
+        std.sys.Fs.make_dir_all("/pevt_safe/plugins/sym_bak")?
+        std.sys.Fs.write("/pevt_safe/plugins/sym_bak/events.jsonl", std.bytes.of_str("${pevt_test_repeat("x", 150u64)}\n"))?
+        std.sys.Fs.symlink("/pevt_safe/outside/secret.txt", "/pevt_safe/plugins/sym_bak/events.jsonl.1")?
+        pevt_set_rotation_limits(mut srv.plugin_events, 120u64, 5u64)
+
+        plugin_queue_event(mut srv, "sym_file", "ev", "{\"k\":1}")
+        plugin_queue_event(mut srv, "dir_file", "ev", "{\"k\":2}")
+        plugin_queue_event(mut srv, "sym_owner", "ev", "{\"k\":3}")
+        plugin_queue_event(mut srv, "file_owner", "ev", "{\"k\":4}")
+        plugin_queue_event(mut srv, "sym_bak", "ev", "{\"k\":5}")
+        plugin_queue_event(mut srv, "healthy", "ev", "{\"k\":6}")
+        plugin_events_flush(mut srv)
+
+        assert srv.plugin_events.failed_writes == 5u64
+        assert srv.plugin_events.written_events == 1u64
+        assert std.sys.Fs.read_text("/pevt_safe/outside/secret.txt")? == "KEEP"
+        assert pevt_test_logs_contain(srv, "owner=sym_file failed to append events.jsonl")
+        assert pevt_test_logs_contain(srv, "owner=dir_file failed to append events.jsonl")
+        assert pevt_test_logs_contain(srv, "owner=sym_owner failed to append events.jsonl")
+        assert pevt_test_logs_contain(srv, "owner=file_owner failed to append events.jsonl")
+        assert pevt_test_logs_contain(srv, "owner=sym_bak failed to append events.jsonl")
+        assert !pevt_test_logs_contain(srv, "/pevt_safe")
+
+        let healthy_lines = std.sys.Fs.read_text("/pevt_safe/plugins/healthy/events.jsonl")?.lines()
+        assert healthy_lines.len() == 1u64
+        assert healthy_lines[0] == "{\"ts_epoch\":7,\"type\":\"ev\",\"payload\":{\"k\":6}}"
+    }
+}

@@ -1,0 +1,377 @@
+/// Discriminating deterministic tests for ore placement walks, anchored height
+/// providers, Marsaglia polar gaussian parity, and frozen WG heightmap snapshots.
+namespace xb_worldgen
+
+priv fn ow_fill_box(
+    mut r: Region3x3,
+    x0: i32,
+    x1: i32,
+    y0: i32,
+    y1: i32,
+    z0: i32,
+    z1: i32,
+    state: u32,
+) {
+    loop (x: i32 = x0) {
+        if x > x1 { break }
+        loop (y: i32 = y0) {
+            if y > y1 { break }
+            loop (z: i32 = z0) {
+                if z > z1 { break }
+                let _ = r.set_block(x, y, z, state)
+                continue(z + 1)
+            }
+            continue(y + 1)
+        }
+        continue(x + 1)
+    }
+}
+
+priv fn ow_fill_checkerboard(
+    mut r: Region3x3,
+    x0: i32,
+    x1: i32,
+    y0: i32,
+    y1: i32,
+    z0: i32,
+    z1: i32,
+    state: u32,
+) {
+    loop (x: i32 = x0) {
+        if x > x1 { break }
+        loop (y: i32 = y0) {
+            if y > y1 { break }
+            loop (z: i32 = z0) {
+                if z > z1 { break }
+                if ((x + y + z) & 1) == 0 {
+                    let _ = r.set_block(x, y, z, state)
+                }
+                continue(z + 1)
+            }
+            continue(y + 1)
+        }
+        continue(x + 1)
+    }
+}
+
+priv fn ow_next_polar_pair(mut w: xb_rng.WorldgenRandom) -> (f64, f64) {
+    loop () {
+        let x = 2.0 * w.next_double() - 1.0
+        let y = 2.0 * w.next_double() - 1.0
+        let r2 = x * x + y * y
+        if r2 >= 1.0 || r2 == 0.0 {
+            continue()
+        }
+        let mult = std.f64.sqrt(-2.0 * xb_rng.strict_ln(r2) / r2)
+        break (x * mult, y * mult)
+    }
+}
+
+test "ore vertical anchors and height providers match exact draw order" {
+    // Concrete Overworld bounds: min_y = -64, height = 384, sea_level = 63.
+    assert(VerticalAnchor.resolve_with_sea_level(.Absolute(12), -64, 384, 63) == 12)
+    assert(VerticalAnchor.resolve_with_sea_level(.AboveBottom(16), -64, 384, 63) == -48)
+    assert(VerticalAnchor.resolve_with_sea_level(.BelowTop(8), -64, 384, 63) == 311)
+    assert(VerticalAnchor.resolve_with_sea_level(.RelativeToSeaLevel(-3), -64, 384, 63) == 60)
+
+    let ha = HeightProviderArena.new()
+    let hp_uni = ha.push_node(.Uniform(.AboveBottom(0), .BelowTop(0)))
+    let hp_trap = ha.push_node(.Trapezoid(.AboveBottom(16), .BelowTop(16), 32))
+    let hp_trap_flat = ha.push_node(.Trapezoid(.Absolute(10), .Absolute(20), 15))
+    let hp_trap_inv = ha.push_node(.Trapezoid(.Absolute(30), .Absolute(10), 4))
+    let hp_bias = ha.push_node(.BiasedToBottom(.Absolute(-64), .Absolute(64), 3))
+    let hp_bias_empty = ha.push_node(.BiasedToBottom(.Absolute(10), .Absolute(12), 4))
+    let hp_vbias = ha.push_node(.VeryBiasedToBottom(.Absolute(-64), .Absolute(64), 8))
+
+    let rng = xb_rng.WorldgenRandom.new(xb_rng.RandomSource.xoroshiro(20260930))
+    let ctrl = xb_rng.WorldgenRandom.new(xb_rng.RandomSource.xoroshiro(20260930))
+
+    // Uniform: [-64, 319]
+    let got_uni = ha.sample_with_sea_level(hp_uni, mut rng, -64, 384, 63)
+    let want_uni = -64 + ctrl.next_int_bounded(384)
+    assert(got_uni == want_uni)
+
+    // Trapezoid: lo=-48, hi=303 -> span=351, plateau=32, ramp=159, spread=192
+    let got_trap = ha.sample_with_sea_level(hp_trap, mut rng, -64, 384, 63)
+    let want_trap = -48 + ctrl.next_int_bounded(193) + ctrl.next_int_bounded(160)
+    assert(got_trap == want_trap)
+
+    // Trapezoid with plateau >= span degenerates to uniform inclusive [10, 20]
+    let got_flat = ha.sample_with_sea_level(hp_trap_flat, mut rng, -64, 384, 63)
+    let want_flat = 10 + ctrl.next_int_bounded(11)
+    assert(got_flat == want_flat)
+
+    // Inverted trapezoid returns lo without consuming RNG
+    let c_before_inv = rng.count
+    assert(ha.sample_with_sea_level(hp_trap_inv, mut rng, -64, 384, 63) == 30)
+    assert(rng.count == c_before_inv)
+
+    // BiasedToBottom: hi-lo-inner+1 = 126
+    let got_bias = ha.sample_with_sea_level(hp_bias, mut rng, -64, 384, 63)
+    let limit = ctrl.next_int_bounded(126)
+    let want_bias = -64 + ctrl.next_int_bounded(limit + 3)
+    assert(got_bias == want_bias)
+
+    // Collapsed BiasedToBottom returns lo without consuming RNG
+    let c_before_empty = rng.count
+    assert(ha.sample_with_sea_level(hp_bias_empty, mut rng, -64, 384, 63) == 10)
+    assert(rng.count == c_before_empty)
+
+    // VeryBiasedToBottom: lo=-64, hi=64, inner=8
+    let got_vbias = ha.sample_with_sea_level(hp_vbias, mut rng, -64, 384, 63)
+    let upper = ctrl.next_int_bounded(121) + (-56)
+    let b_bound = if -64 >= upper - 1 { -64 } else { ctrl.next_int_bounded((upper - 1) - (-64) + 1) + (-64) }
+    let top3 = b_bound - 1 + 8
+    let want_vbias = if -64 >= top3 { -64 } else { ctrl.next_int_bounded(top3 - (-64) + 1) + (-64) }
+    assert(got_vbias == want_vbias)
+    assert(rng.count == ctrl.count)
+}
+
+test "float and int clamped normal use marsaglia polar gaussian and share cache" {
+    let rng = xb_rng.WorldgenRandom.new(xb_rng.RandomSource.xoroshiro(42))
+    let ctrl = xb_rng.WorldgenRandom.new(xb_rng.RandomSource.xoroshiro(42))
+    let (g0, g1) = ow_next_polar_pair(mut ctrl)
+    let fp = FloatProvider.ClampedNormal(2.5f32, 1.25f32, -20.0f32, 20.0f32)
+
+    let first_f = fp.sample(mut rng)
+    let want_first_f = 2.5f32 + g0.to_f32() * 1.25f32
+    let c_after_first = rng.count
+    let second_f = fp.sample(mut rng)
+    let want_second_f = 2.5f32 + g1.to_f32() * 1.25f32
+    assert(first_f == want_first_f)
+    assert(second_f == want_second_f)
+    // Second draw must pop the cached polar value with zero underlying RNG draws.
+    assert(rng.count == c_after_first)
+    assert(rng.count == ctrl.count)
+
+    // Extreme mean clamps cleanly to [lo, hi].
+    let clamped_hi = FloatProvider.ClampedNormal(100.0f32, 1.0f32, -2.0f32, 5.0f32).sample(mut rng)
+    assert(clamped_hi == 5.0f32)
+
+    // IntProvider.ClampedNormal shares the same cached Marsaglia polar slot.
+    let ia = IntProviderArena.new()
+    let ip = ia.push_node(.ClampedNormal(10.0, 2.0, 0, 20))
+    let rng_i = xb_rng.WorldgenRandom.new(xb_rng.RandomSource.xoroshiro(99))
+    let ctrl_i = xb_rng.WorldgenRandom.new(xb_rng.RandomSource.xoroshiro(99))
+    let (ig0, ig1) = ow_next_polar_pair(mut ctrl_i)
+    let i_first = ia.sample(ip, mut rng_i)
+    let ci_after_first = rng_i.count
+    let i_second = ia.sample(ip, mut rng_i)
+    assert(i_first == (10.0f32 + ig0.to_f32() * 2.0f32).to_i32())
+    assert(i_second == (10.0f32 + ig1.to_f32() * 2.0f32).to_i32())
+    assert(rng_i.count == ci_after_first)
+    assert(rng_i.count == ctrl_i.count)
+}
+
+test "ft_snapshot_wg_heightmaps preserves valid caller post-carver snapshot" {
+    let resolver = BlockStateResolver.from_fallback(move WorldgenBlocks.default_fallback())
+    let stone = resolver.blocks.stone
+    let r = Region3x3.empty(0, 0, .Overworld, BIOME_PLAINS, move resolver)
+    ow_fill_box(mut r, 0, 15, 60, 63, 0, 15, stone)
+
+    r.wg_world_surface = Vec.filled(2304u64, 64)
+    r.wg_ocean_floor = Vec.filled(2304u64, 64)
+    r.wg_snapshot_valid = true
+
+    // Simulate a prior decoration wave placing solid stone above the post-carver surface.
+    let _ = r.set_block(5, 80, 5, stone)
+    ft_snapshot_wg_heightmaps(mut r)
+    assert(r.get_heightmap(.WorldSurfaceWg, 5, 5) == 64)
+    assert(r.get_heightmap(.OceanFloorWg, 5, 5) == 64)
+    assert(r.get_heightmap(.WorldSurface, 5, 5) == 81)
+    assert(r.get_heightmap(.OceanFloor, 5, 5) == 81)
+
+    // Invalidating the snapshot allows a fresh scan to pick up y=81.
+    r.wg_snapshot_valid = false
+    ft_snapshot_wg_heightmaps(mut r)
+    assert(r.get_heightmap(.WorldSurfaceWg, 5, 5) == 81)
+    assert(r.get_heightmap(.OceanFloorWg, 5, 5) == 81)
+}
+
+test "ore capsule respects air exposure discard chance height match and f32 dir" {
+    // Direction multiplication must remain f32 (differs from f64 for seed 20260930).
+    let d_rng = xb_rng.WorldgenRandom.new(xb_rng.RandomSource.xoroshiro(20260930))
+    let raw = d_rng.next_float()
+    assert((raw * 3.1415927f32).to_f64() != raw.to_f64() * 3.1415927)
+
+    // 1. Air-exposure discard on a 3D stone checkerboard (every visited block touches air).
+    let res_exp = BlockStateResolver.from_fallback(move WorldgenBlocks.default_fallback())
+    let r_exp = Region3x3.empty(0, 0, .Overworld, BIOME_PLAINS, move res_exp)
+    let stone = r_exp.resolver.blocks.stone
+    let coal = r_exp.resolver.blocks.coal_ore
+    let copper = r_exp.resolver.blocks.copper_ore
+    ow_fill_checkerboard(mut r_exp, 2, 14, 26, 38, 2, 14, stone)
+    let tags = BlockTagTable.default_fallback(r_exp.resolver)
+    let stone_tag = tags.find_tag("minecraft:stone_ore_replaceables") ?? 0u32
+    let ra = RuleTestArena.new()
+    let rt_stone = ra.push_node(.TagMatch(stone_tag))
+    let cfg_full_discard = OreConfigDef {
+        size: 12,
+        discard_chance_on_air_exposure: 1.0f32,
+        targets: [OreTargetDef { rule_test_idx: rt_stone, state_id: coal }],
+    }
+    let rng_full = xb_rng.WorldgenRandom.new(xb_rng.RandomSource.xoroshiro(1234))
+    assert(!place_ore_feature(mut r_exp, xb_math.BlockPos.new(8, 32, 8), cfg_full_discard, ra, tags, mut rng_full))
+
+    // Identical seed with discard_chance = 0.0 must place coal_ore.
+    let cfg_no_discard = OreConfigDef {
+        size: 12,
+        discard_chance_on_air_exposure: 0.0f32,
+        targets: [OreTargetDef { rule_test_idx: rt_stone, state_id: coal }],
+    }
+    let rng_zero = xb_rng.WorldgenRandom.new(xb_rng.RandomSource.xoroshiro(1234))
+    assert(place_ore_feature(mut r_exp, xb_math.BlockPos.new(8, 32, 8), cfg_no_discard, ra, tags, mut rng_zero))
+    let coal_hits: u64 = 0u64
+    loop (x: i32 = 2) {
+        if x > 14 { break }
+        loop (y: i32 = 26) {
+            if y > 38 { break }
+            loop (z: i32 = 2) {
+                if z > 14 { break }
+                if r_exp.get_block(x, y, z) == coal {
+                    coal_hits += 1u64
+                }
+                continue(z + 1)
+            }
+            continue(y + 1)
+        }
+        continue(x + 1)
+    }
+    assert(coal_hits > 0u64)
+
+    // Partial discard_chance = 0.5 consumes extra RNG draws per matching stone voxel.
+    let res_half = BlockStateResolver.from_fallback(move WorldgenBlocks.default_fallback())
+    let r_half = Region3x3.empty(0, 0, .Overworld, BIOME_PLAINS, move res_half)
+    ow_fill_checkerboard(mut r_half, 2, 14, 26, 38, 2, 14, stone)
+    let cfg_half_discard = OreConfigDef {
+        size: 12,
+        discard_chance_on_air_exposure: 0.5f32,
+        targets: [OreTargetDef { rule_test_idx: rt_stone, state_id: coal }],
+    }
+    let rng_half = xb_rng.WorldgenRandom.new(xb_rng.RandomSource.xoroshiro(1234))
+    let _ = place_ore_feature(mut r_half, xb_math.BlockPos.new(8, 32, 8), cfg_half_discard, ra, tags, mut rng_half)
+    assert(rng_half.count > rng_zero.count)
+
+    // 2. HeightMatch inside AllOf must evaluate at each voxel's real wy, never y=0.
+    let res_hm = BlockStateResolver.from_fallback(move WorldgenBlocks.default_fallback())
+    let r_hm = Region3x3.empty(0, 0, .Overworld, BIOME_PLAINS, move res_hm)
+    ow_fill_box(mut r_hm, 0, 15, 16, 40, 0, 15, stone)
+    let rt_y = ra.push_node(.HeightMatch(24, 26))
+    let start_c = ra.children.len().to_u32()
+    ra.children.push(rt_stone)
+    ra.children.push(rt_y)
+    let rt_all = ra.push_node(.AllOf(start_c, 2u32))
+    let cfg_hm = OreConfigDef {
+        size: 12,
+        discard_chance_on_air_exposure: 0.0f32,
+        targets: [OreTargetDef { rule_test_idx: rt_all, state_id: copper }],
+    }
+    let rng_hm = xb_rng.WorldgenRandom.new(xb_rng.RandomSource.xoroshiro(5678))
+    assert(place_ore_feature(mut r_hm, xb_math.BlockPos.new(8, 26, 8), cfg_hm, ra, tags, mut rng_hm))
+    let inside_hits: u64 = 0u64
+    let outside_hits: u64 = 0u64
+    loop (x: i32 = 0) {
+        if x > 15 { break }
+        loop (y: i32 = 16) {
+            if y > 40 { break }
+            loop (z: i32 = 0) {
+                if z > 15 { break }
+                if r_hm.get_block(x, y, z) == copper {
+                    if y >= 24 && y <= 26 {
+                        inside_hits += 1u64
+                    } else {
+                        outside_hits += 1u64
+                    }
+                }
+                continue(z + 1)
+            }
+            continue(y + 1)
+        }
+        continue(x + 1)
+    }
+    assert(inside_hits > 0u64)
+    assert(outside_hits == 0u64)
+}
+
+test "ore above ocean floor wg is skipped and scattered ore matches draws" {
+    let resolver = BlockStateResolver.from_fallback(move WorldgenBlocks.default_fallback())
+    let stone = resolver.blocks.stone
+    let diamond = resolver.blocks.diamond_ore
+    let r = Region3x3.empty(0, 0, .Overworld, BIOME_PLAINS, move resolver)
+    ow_fill_box(mut r, 0, 15, 10, 20, 0, 15, stone)
+    let tags = BlockTagTable.default_fallback(r.resolver)
+    let stone_tag = tags.find_tag("minecraft:stone_ore_replaceables") ?? 0u32
+    let ra = RuleTestArena.new()
+    let rt_stone = ra.push_node(.TagMatch(stone_tag))
+    let cfg = OreConfigDef {
+        size: 8,
+        discard_chance_on_air_exposure: 0.0f32,
+        targets: [OreTargetDef { rule_test_idx: rt_stone, state_id: diamond }],
+    }
+
+    // Origin at y=40 has y_start=37 > OceanFloorWg(21), so only dir/y0/y1 draws occur.
+    let rng_skip = xb_rng.WorldgenRandom.new(xb_rng.RandomSource.xoroshiro(314))
+    let ctrl_skip = xb_rng.WorldgenRandom.new(xb_rng.RandomSource.xoroshiro(314))
+    let _ = ctrl_skip.next_float()
+    let _ = ctrl_skip.next_int_bounded(3)
+    let _ = ctrl_skip.next_int_bounded(3)
+    assert(!place_ore_feature(mut r, xb_math.BlockPos.new(8, 40, 8), cfg, ra, tags, mut rng_skip))
+    assert(rng_skip.count == ctrl_skip.count)
+
+    // Invalid size <= 0 exits immediately without drawing RNG.
+    let cfg_zero = OreConfigDef {
+        size: 0,
+        discard_chance_on_air_exposure: 0.0f32,
+        targets: [OreTargetDef { rule_test_idx: rt_stone, state_id: diamond }],
+    }
+    let rng_zero = xb_rng.WorldgenRandom.new(xb_rng.RandomSource.xoroshiro(314))
+    assert(!place_ore_feature(mut r, xb_math.BlockPos.new(8, 15, 8), cfg_zero, ra, tags, mut rng_zero))
+    assert(rng_zero.count == 0)
+
+    // Scattered ore matches exact try count, max_dist clamp, and round_half_up offsets.
+    let res_sc = BlockStateResolver.from_fallback(move WorldgenBlocks.default_fallback())
+    let r_sc = Region3x3.empty(0, 0, .Overworld, BIOME_PLAINS, move res_sc)
+    ow_fill_box(mut r_sc, 0, 15, 10, 30, 0, 15, stone)
+    let sc_cfg = OreConfigDef {
+        size: 4,
+        discard_chance_on_air_exposure: 0.0f32,
+        targets: [OreTargetDef { rule_test_idx: rt_stone, state_id: diamond }],
+    }
+    let rng_sc = xb_rng.WorldgenRandom.new(xb_rng.RandomSource.xoroshiro(777))
+    let ctrl_sc = xb_rng.WorldgenRandom.new(xb_rng.RandomSource.xoroshiro(777))
+    let expected: Vec<xb_math.BlockPos> = []
+    let tries = ctrl_sc.next_int_bounded(5)
+    for i in 0u64..tries.to_u64() {
+        let md = std.num.min(i.to_i32(), 7).to_f32()
+        let ox = xb_math.floor_f32((ctrl_sc.next_float() - ctrl_sc.next_float()) * md + 0.5f32)
+        let oy = xb_math.floor_f32((ctrl_sc.next_float() - ctrl_sc.next_float()) * md + 0.5f32)
+        let oz = xb_math.floor_f32((ctrl_sc.next_float() - ctrl_sc.next_float()) * md + 0.5f32)
+        let pos = xb_math.BlockPos.new(8 + ox, 20 + oy, 8 + oz)
+        if !expected.contains(pos) {
+            expected.push(pos)
+        }
+    }
+    assert(place_scattered_ore_feature(mut r_sc, xb_math.BlockPos.new(8, 20, 8), sc_cfg, ra, tags, mut rng_sc))
+    assert(rng_sc.count == ctrl_sc.count)
+    for i in 0u64..expected.len() {
+        let p = expected[i]
+        assert(r_sc.get_block(p.x, p.y, p.z) == diamond)
+    }
+    let total_dia: u64 = 0u64
+    loop (x: i32 = 4) {
+        if x > 12 { break }
+        loop (y: i32 = 16) {
+            if y > 24 { break }
+            loop (z: i32 = 4) {
+                if z > 12 { break }
+                if r_sc.get_block(x, y, z) == diamond {
+                    total_dia += 1u64
+                }
+                continue(z + 1)
+            }
+            continue(y + 1)
+        }
+        continue(x + 1)
+    }
+    assert(total_dia == expected.len())
+}

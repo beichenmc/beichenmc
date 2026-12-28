@@ -88,13 +88,13 @@ namespace xb_test_v3
 
 @export("xb_plugin_abi_version")
 pub fn abi_version() -> u32 {
-    xb_api.HOT_ABI_VERSION
+    xb_api.HOT_ABI_VERSION_SCHEMA
 }
 
 @export("xb_plugin_on_event")
 pub fn on_event(ctx_handle: u64) -> i32 {
-    if ctx_handle == 0u64 {
-        return xb_api.HOT_ABI_VERSION.cast_signed()
+    if xb_api.handle_abi_probes(ctx_handle) is .Some(ret) {
+        return ret
     }
     std.hot.with_box_mut<xb_api.HotPluginContext, i32>(ctx_handle) { mut ctx =>
         handle_event(mut ctx)

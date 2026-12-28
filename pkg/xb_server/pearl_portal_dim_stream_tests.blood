@@ -1,0 +1,666 @@
+/// Focused deterministic tests for:
+/// 1. Ender Pearl traversal through Overworld/End `end_portal` and End `end_gateway` blocks
+///    in both `srv.projectiles` (`pvp_bridge.blood`) and `srv.stage8.extras` (`projectiles_extra.blood`),
+///    verifying single transfer, no 5-heart pearl damage, and solid-wall blocking.
+/// 2. Nether secondary-dimension chunk streaming (`dim_context.blood`), verifying closest-first
+///    loading/sending via `peek_pending_send`, no truncated packets, and accurate `ChunkBatchFinished`.
+namespace xb_server
+
+priv fn ppd_last_batch_size(frames: [Vec<u8>]) -> Option<i32> {
+    let found: Option<i32> = .None
+    for i in 0..frames.len() {
+        let got: Option<i32> = try {
+            let r = xb_proto.PacketReader.new(frames[i].view_of())
+            if r.read_varint()? == xb_proto.PLAY_CB_CHUNK_BATCH_FINISHED {
+                .Some(xb_proto.ChunkBatchFinished.decode(mut r)?.batch_size)
+            } else {
+                .None
+            }
+        } catch {
+            err => { let _ = err; .None }
+        }
+        if got is .Some(bs) {
+            found = .Some(bs)
+        }
+    }
+    found
+}
+
+priv fn ppd_count_full_chunk_pkts(frames: [Vec<u8>]) -> u64 {
+    let count: u64 = 0u64
+    for i in 0..frames.len() {
+        let ok = try {
+            let r = xb_proto.PacketReader.new(frames[i].view_of())
+            r.read_varint()? == xb_proto.PLAY_CB_LEVEL_CHUNK_WITH_LIGHT && frames[i].len() > 16u64
+        } catch {
+            err => { let _ = err; false }
+        }
+        if ok {
+            count += 1u64
+        }
+    }
+    count
+}
+
+priv fn ppd_last_respawn(frames: [Vec<u8>]) -> Option<xb_proto.Respawn> {
+    let found: Option<xb_proto.Respawn> = .None
+    for i in 0..frames.len() {
+        let got: Option<xb_proto.Respawn> = try {
+            let r = xb_proto.PacketReader.new(frames[i].view_of())
+            if r.read_varint()? == xb_proto.PLAY_CB_RESPAWN {
+                .Some(xb_proto.Respawn.decode(mut r)?)
+            } else {
+                .None
+            }
+        } catch {
+            err => { let _ = err; .None }
+        }
+        if got is .Some(pkt) {
+            found = .Some(move pkt)
+        }
+    }
+    found
+}
+
+priv fn ppd_last_player_pos(frames: [Vec<u8>]) -> Option<xb_proto.PlayerPosition> {
+    let found: Option<xb_proto.PlayerPosition> = .None
+    for i in 0..frames.len() {
+        let got: Option<xb_proto.PlayerPosition> = try {
+            let r = xb_proto.PacketReader.new(frames[i].view_of())
+            if r.read_varint()? == xb_proto.PLAY_CB_PLAYER_POSITION {
+                .Some(xb_proto.PlayerPosition.decode(mut r)?)
+            } else {
+                .None
+            }
+        } catch {
+            err => { let _ = err; .None }
+        }
+        if got is .Some(pkt) {
+            found = .Some(pkt)
+        }
+    }
+    found
+}
+
+priv fn ppd_has_level_event(frames: [Vec<u8>], want_type: i32) -> bool {
+    for i in 0..frames.len() {
+        let ok = try {
+            let r = xb_proto.PacketReader.new(frames[i].view_of())
+            r.read_varint()? == xb_proto.PLAY_CB_LEVEL_EVENT
+                && xb_proto.LevelEvent.decode(mut r)?.event_type == want_type
+        } catch {
+            err => { let _ = err; false }
+        }
+        if ok {
+            return true
+        }
+    }
+    false
+}
+
+priv fn ppd_has_game_event(frames: [Vec<u8>], want_event: u8) -> bool {
+    for i in 0..frames.len() {
+        let ok = try {
+            let r = xb_proto.PacketReader.new(frames[i].view_of())
+            r.read_varint()? == xb_proto.PLAY_CB_GAME_EVENT
+                && xb_proto.GameEvent.decode(mut r)?.event == want_event
+        } catch {
+            err => { let _ = err; false }
+        }
+        if ok {
+            return true
+        }
+    }
+    false
+}
+
+priv fn ppd_last_sound(frames: [Vec<u8>]) -> Option<(str, i32)> {
+    let found: Option<(str, i32)> = .None
+    for i in 0..frames.len() {
+        let got: Option<(str, i32)> = try {
+            let r = xb_proto.PacketReader.new(frames[i].view_of())
+            if r.read_varint()? == xb_proto.PLAY_CB_SOUND {
+                let s = xb_proto.SoundPacket.decode(mut r)?
+                .Some((s.sound.name.clone(), s.source))
+            } else {
+                .None
+            }
+        } catch {
+            err => { let _ = err; .None }
+        }
+        if got is .Some(pair) {
+            found = .Some(pair)
+        }
+    }
+    found
+}
+
+priv fn ppd_last_damage_has_src_pos(frames: [Vec<u8>]) -> Option<bool> {
+    let found: Option<bool> = .None
+    for i in 0..frames.len() {
+        let got: Option<bool> = try {
+            let r = xb_proto.PacketReader.new(frames[i].view_of())
+            if r.read_varint()? == xb_proto.PLAY_CB_DAMAGE_EVENT {
+                let ev = xb_proto.DamageEvent.decode(mut r)?
+                .Some(ev.source_position.is_some())
+            } else {
+                .None
+            }
+        } catch {
+            err => { let _ = err; .None }
+        }
+        if got is .Some(v) {
+            found = .Some(v)
+        }
+    }
+    found
+}
+
+test "pearl_through_end_portal_transfers_once_with_landing_damage" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        srv.stage10.end_portal_state_id = 96u32
+        let alice = join_offline_player(mut srv, hub, "Alice")
+        let _ = handle_rcon_command(mut srv, "xgamemode Alice survival")
+        let alice_eid: i32 = match srv.sessions.remove(alice.raw) {
+            .Some(s) => {
+                let eid = s.entity_id
+                s.x = 0.5
+                s.y = -58.0
+                s.z = 0.5
+                s.vitals.health = 20.0f32
+                srv.sessions.insert(alice.raw, move s)
+                eid
+            },
+            .None => 0,
+        }
+        let _ = srv.world.set_block(xb_math.BlockPos.new(0, -59, 0), srv.stage10.end_portal_state_id)
+        let _ = drain_s2c(hub, alice)
+
+        let proj = xb_combat.spawn_projectile(
+            .EnderPearl,
+            alice_eid,
+            0.5,
+            -58.0,
+            0.5,
+            0.0f32,
+            90.0f32,
+            1.5,
+            0u8,
+            0u8,
+            false,
+            0u8,
+        )
+        launch_projectile_wire(mut srv, move proj, DEFAULT_ENDER_PEARL_ENTITY_TYPE_ID)
+        let _ = drain_s2c(hub, alice)
+
+        tick_pvp_entities(mut srv)
+        assert(stage10_player_dim(srv.stage10, alice.raw) == .TheEnd)
+        assert(srv.projectiles.is_empty())
+        if srv.sessions.get_view(alice.raw) is .Some(s) {
+            assert(s.x == 100.5 && s.y == 50.0 && s.z == 0.5)
+            assert(s.vitals.health == 15.0f32)
+            assert(s.yaw == 0.0f32)
+        } else {
+            assert(false)
+        }
+        let frames = drain_s2c(hub, alice)
+        assert(s5_count_pkt(frames.view_of(), xb_proto.PLAY_CB_RESPAWN) == 1u64)
+        assert(s5_count_pkt(frames.view_of(), xb_proto.PLAY_CB_PLAYER_POSITION) == 1u64)
+        assert(s5_count_pkt(frames.view_of(), xb_proto.PLAY_CB_SET_HEALTH) >= 1u64)
+        assert(!ppd_has_level_event(frames.view_of(), DT_LEVEL_EVENT_PORTAL_TRAVEL))
+        assert(ppd_has_game_event(frames.view_of(), DT_GAME_EVENT_CHUNKS_LOAD_START))
+        if ppd_last_respawn(frames.view_of()) is .Some(rp) {
+            assert(rp.common.portal_cooldown == 10)
+            assert(!rp.common.is_flat)
+            assert(rp.data_to_keep == xb_proto.RESPAWN_KEEP_ALL_DATA)
+        } else {
+            assert(false)
+        }
+        if ppd_last_player_pos(frames.view_of()) is .Some(pp) {
+            assert(pp.relatives == 0)
+            assert(pp.change.y_rot == 0.0f32 && pp.change.x_rot == 0.0f32)
+            assert(pp.change.y == 50.0)
+        } else {
+            assert(false)
+        }
+        assert(ppd_last_damage_has_src_pos(frames.view_of()) == .Some(false))
+        if ppd_last_sound(frames.view_of()) is .Some(snd) {
+            assert(snd.0 == "minecraft:entity.player.teleport")
+            assert(snd.1 == xb_proto.SOUND_SRC_PLAYERS)
+        } else {
+            assert(false)
+        }
+
+        // Second tick must not trigger any duplicate teleport or damage.
+        tick_pvp_entities(mut srv)
+        let frames2 = drain_s2c(hub, alice)
+        assert(s5_count_pkt(frames2.view_of(), xb_proto.PLAY_CB_RESPAWN) == 0u64)
+        assert(s5_count_pkt(frames2.view_of(), xb_proto.PLAY_CB_PLAYER_POSITION) == 0u64)
+        assert(s5_count_pkt(frames2.view_of(), xb_proto.PLAY_CB_SET_HEALTH) == 0u64)
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "pearl_blocked_by_solid_wall_before_end_portal_does_not_transfer" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        srv.stage10.end_portal_state_id = 96u32
+        let alice = join_offline_player(mut srv, hub, "Alice")
+        let _ = handle_rcon_command(mut srv, "xgamemode Alice survival")
+        let alice_eid: i32 = match srv.sessions.remove(alice.raw) {
+            .Some(s) => {
+                let eid = s.entity_id
+                s.x = 0.5
+                s.y = -56.0
+                s.z = 0.5
+                s.vitals.health = 20.0f32
+                srv.sessions.insert(alice.raw, move s)
+                eid
+            },
+            .None => 0,
+        }
+        let _ = srv.world.set_block(xb_math.BlockPos.new(0, -58, 0), srv.stage6.blocks.ids.dirt)
+        let _ = srv.world.set_block(xb_math.BlockPos.new(0, -59, 0), srv.stage10.end_portal_state_id)
+        let _ = drain_s2c(hub, alice)
+
+        let proj = xb_combat.spawn_projectile(
+            .EnderPearl,
+            alice_eid,
+            0.5,
+            -56.8,
+            0.5,
+            0.0f32,
+            90.0f32,
+            1.5,
+            0u8,
+            0u8,
+            false,
+            0u8,
+        )
+        launch_projectile_wire(mut srv, move proj, DEFAULT_ENDER_PEARL_ENTITY_TYPE_ID)
+        let _ = drain_s2c(hub, alice)
+
+        tick_pvp_entities(mut srv)
+        assert(stage10_player_dim(srv.stage10, alice.raw) == .Overworld)
+        assert(srv.projectiles.is_empty())
+        if srv.sessions.get_view(alice.raw) is .Some(s) {
+            assert(s.vitals.health == 15.0f32)
+        } else {
+            assert(false)
+        }
+        let frames = drain_s2c(hub, alice)
+        assert(s5_count_pkt(frames.view_of(), xb_proto.PLAY_CB_RESPAWN) == 0u64)
+        assert(s5_count_pkt(frames.view_of(), xb_proto.PLAY_CB_PLAYER_POSITION) == 1u64)
+        if ppd_last_player_pos(frames.view_of()) is .Some(pp) {
+            assert(pp.relatives == DT_REL_ENDER_PEARL)
+            assert(pp.change.y_rot == 0.0f32 && pp.change.x_rot == 0.0f32)
+            assert(pp.change.y == -56.8)
+        } else {
+            assert(false)
+        }
+        assert(ppd_last_damage_has_src_pos(frames.view_of()) == .Some(false))
+        if ppd_last_sound(frames.view_of()) is .Some(snd) {
+            assert(snd.0 == "minecraft:entity.player.teleport")
+            assert(snd.1 == xb_proto.SOUND_SRC_PLAYERS)
+        } else {
+            assert(false)
+        }
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "extra_pearl_through_end_portal_and_gateway_preserves_damage_iframes" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        srv.stage10.end_portal_state_id = 96u32
+        srv.stage10.end_gateway_state_id = 97u32
+        let alice = join_offline_player(mut srv, hub, "Alice")
+        let _ = handle_rcon_command(mut srv, "xgamemode Alice survival")
+        let alice_eid: i32 = match srv.sessions.remove(alice.raw) {
+            .Some(s) => {
+                let eid = s.entity_id
+                s.x = 0.5
+                s.y = -58.0
+                s.z = 0.5
+                s.vitals.health = 20.0f32
+                srv.sessions.insert(alice.raw, move s)
+                eid
+            },
+            .None => 0,
+        }
+        let _ = srv.world.set_block(xb_math.BlockPos.new(0, -59, 0), srv.stage10.end_portal_state_id)
+        let _ = drain_s2c(hub, alice)
+
+        let res1 = s8_load_extra_nbt(mut srv, "minecraft:ender_pearl", 0.5, -58.0, 0.5, .None)
+        let .Ok(peid1) = res1 else {
+            assert(false)
+            return
+        }
+        let m1 = s8_extra_meta_of(srv, peid1, S8_EXTRA_ENDER_PEARL)
+        m1.owner_eid = alice_eid
+        s8_extra_meta_put(mut srv, peid1, m1)
+        for i in 0..srv.stage8.extras.len() {
+            if srv.stage8.extras[i].entity_id == peid1 {
+                let e = srv.stage8.extras[i]
+                e.vy = -1.5
+                srv.stage8.extras[i] = e
+            }
+        }
+        step_stage8_tick(mut srv)
+        assert(stage10_player_dim(srv.stage10, alice.raw) == .TheEnd)
+        if srv.sessions.get_view(alice.raw) is .Some(s) {
+            assert(s.x == 100.5 && s.y == 50.0 && s.z == 0.5)
+            assert(s.vitals.health == 15.0f32)
+        } else {
+            assert(false)
+        }
+        let f1 = drain_s2c(hub, alice)
+        assert(s5_count_pkt(f1.view_of(), xb_proto.PLAY_CB_RESPAWN) == 1u64)
+        assert(s5_count_pkt(f1.view_of(), xb_proto.PLAY_CB_PLAYER_POSITION) == 1u64)
+        assert(s5_count_pkt(f1.view_of(), xb_proto.PLAY_CB_SET_HEALTH) >= 1u64)
+
+        // The gateway is in the same dimension and the previous hit still grants immunity.
+        let gw_pos = xb_math.BlockPos.new(100, 50, 0)
+        dim_ensure_chunk(mut srv, 2u8, gw_pos.chunk_pos())
+        let _ = srv.stage10.end_world.set_block(gw_pos, srv.stage10.end_gateway_state_id)
+        let prev_pd = srv.stage8.pending_dim
+        srv.stage8.pending_dim = 2u8
+        let res2 = s8_load_extra_nbt(mut srv, "minecraft:ender_pearl", 100.5, 51.0, 0.5, .None)
+        srv.stage8.pending_dim = prev_pd
+        let .Ok(peid2) = res2 else {
+            assert(false)
+            return
+        }
+        let m2 = s8_extra_meta_of(srv, peid2, S8_EXTRA_ENDER_PEARL)
+        m2.owner_eid = alice_eid
+        s8_extra_meta_put(mut srv, peid2, m2)
+        for i in 0..srv.stage8.extras.len() {
+            if srv.stage8.extras[i].entity_id == peid2 {
+                let e = srv.stage8.extras[i]
+                e.vy = -1.5
+                srv.stage8.extras[i] = e
+            }
+        }
+        step_stage8_tick(mut srv)
+        assert(stage10_player_dim(srv.stage10, alice.raw) == .TheEnd)
+        if srv.sessions.get_view(alice.raw) is .Some(s) {
+            assert(s.x == 1000.5 && s.y == 49.0 && s.z == 1000.5)
+            assert(s.vitals.health == 15.0f32)
+        } else {
+            assert(false)
+        }
+        let f2 = drain_s2c(hub, alice)
+        assert(s5_count_pkt(f2.view_of(), xb_proto.PLAY_CB_RESPAWN) == 0u64)
+        assert(s5_count_pkt(f2.view_of(), xb_proto.PLAY_CB_PLAYER_POSITION) == 1u64)
+        assert(s5_count_pkt(f2.view_of(), xb_proto.PLAY_CB_SET_HEALTH) == 0u64)
+        assert(!ppd_has_level_event(f2.view_of(), DT_LEVEL_EVENT_PORTAL_TRAVEL))
+        assert(!ppd_has_game_event(f2.view_of(), DT_GAME_EVENT_CHUNKS_LOAD_START))
+        if ppd_last_player_pos(f2.view_of()) is .Some(pp) {
+            assert(pp.relatives == DT_REL_ENDER_PEARL)
+        } else {
+            assert(false)
+        }
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "pearl_exit_end_portal_and_nether_exclusion" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        srv.stage10.end_portal_state_id = 96u32
+        let alice = join_offline_player(mut srv, hub, "Alice")
+        let _ = handle_rcon_command(mut srv, "xgamemode Alice survival")
+        let (re, _) = handle_rcon_command(mut srv, "s10_portal Alice the_end")
+        assert(re.contains("to=minecraft:the_end"))
+        let alice_eid: i32 = match srv.sessions.remove(alice.raw) {
+            .Some(s) => {
+                let eid = s.entity_id
+                s.vitals.health = 20.0f32
+                srv.sessions.insert(alice.raw, move s)
+                eid
+            },
+            .None => 0,
+        }
+        let exit_pos = xb_math.BlockPos.new(100, 50, 0)
+        dim_ensure_chunk(mut srv, 2u8, exit_pos.chunk_pos())
+        let _ = srv.stage10.end_world.set_block(exit_pos, srv.stage10.end_portal_state_id)
+        // Nether ignores end_portal blocks.
+        let n_pos = xb_math.BlockPos.new(0, 64, 0)
+        dim_ensure_chunk(mut srv, 1u8, n_pos.chunk_pos())
+        let _ = srv.stage10.nether_world.set_block(n_pos, srv.stage10.end_portal_state_id)
+        assert(s10_pearl_portal_hit(srv, 1u8, 0.5, 65.0, 0.5, 0.5, 63.5, 0.5, .None).is_none())
+        let _ = drain_s2c(hub, alice)
+        pvp_pearl_land_through_portal(mut srv, alice.raw, (.Overworld, true, false))
+        assert(stage10_player_dim(srv.stage10, alice.raw) == .TheEnd)
+        assert(s5_count_pkt(drain_s2c(hub, alice).view_of(), xb_proto.PLAY_CB_RESPAWN) == 0u64)
+        dt_set_player_portal_flags(mut srv, alice.raw, true, false)
+
+        let proj = xb_combat.spawn_projectile(
+            .EnderPearl,
+            alice_eid,
+            100.5,
+            51.0,
+            0.5,
+            0.0f32,
+            90.0f32,
+            1.5,
+            0u8,
+            0u8,
+            false,
+            0u8,
+        )
+        launch_projectile_wire(mut srv, move proj, DEFAULT_ENDER_PEARL_ENTITY_TYPE_ID)
+        let _ = drain_s2c(hub, alice)
+
+        tick_pvp_entities(mut srv)
+        assert(stage10_player_dim(srv.stage10, alice.raw) == .Overworld)
+        assert(srv.projectiles.is_empty())
+        if srv.sessions.get_view(alice.raw) is .Some(s) {
+            assert(s.vitals.health == 15.0f32)
+        } else {
+            assert(false)
+        }
+        let frames = drain_s2c(hub, alice)
+        assert(s5_count_pkt(frames.view_of(), xb_proto.PLAY_CB_RESPAWN) == 1u64)
+        assert(s5_count_pkt(frames.view_of(), xb_proto.PLAY_CB_PLAYER_POSITION) == 1u64)
+        assert(s5_count_pkt(frames.view_of(), xb_proto.PLAY_CB_SET_HEALTH) >= 1u64)
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "nether_dim_stream_loads_and_sends_closest_chunks_first" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        let alice = join_offline_player(mut srv, hub, "Alice")
+        let _ = drain_s2c(hub, alice)
+
+        let center = xb_math.ChunkPos.new(10, 10)
+        assert(!srv.stage10.nether_world.contains_chunk(center))
+        srv.stage10.player_dims.insert(alice.raw, .Nether)
+        s10_send_dim_chunks(mut srv, alice, .Nether, 160.5, 160.5)
+
+        // The chunk directly under the player (not the farthest corner) must be loaded and sent first.
+        assert(srv.stage10.nether_world.contains_chunk(center))
+        let f0 = drain_s2c(hub, alice)
+        assert(ppd_count_full_chunk_pkts(f0.view_of()) == 1u64)
+        assert(ppd_last_batch_size(f0.view_of()) == .Some(1))
+        if srv.chunk_batch_pacing.get_view(alice.raw) is .Some(p) {
+            assert(p.last_dim == 1u8 && p.unacked_batches >= 1u32)
+        } else {
+            assert(false)
+        }
+
+        // Subsequent ticks stream closest neighbors without skipping or truncating packets.
+        for _ in 0..8 {
+            dim_flush_streams(mut srv)
+        }
+        let fn_frames = drain_s2c(hub, alice)
+        assert(ppd_count_full_chunk_pkts(fn_frames.view_of()) == 8u64)
+        assert(srv.stage10.nether_world.contains_chunk(xb_math.ChunkPos.new(11, 10)))
+        assert(srv.stage10.nether_world.contains_chunk(xb_math.ChunkPos.new(9, 10)))
+        assert(srv.stage10.nether_world.contains_chunk(xb_math.ChunkPos.new(10, 11)))
+        assert(srv.stage10.nether_world.contains_chunk(xb_math.ChunkPos.new(10, 9)))
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "nether_portal_cooldown_is_10_refreshes_inside_and_reports_in_data" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        let alice = join_offline_player(mut srv, hub, "Alice")
+        let alice_eid: i32 = match srv.sessions.remove(alice.raw) {
+            .Some(s) => {
+                let eid = s.entity_id
+                s.x = 80.5
+                s.y = -60.0
+                s.z = 0.5
+                srv.sessions.insert(alice.raw, move s)
+                eid
+            },
+            .None => 0,
+        }
+        let _ = drain_s2c(hub, alice)
+        let (rn, _) = handle_rcon_command(mut srv, "s10_portal Alice nether")
+        assert(rn.starts_with("Portal player=Alice from=minecraft:overworld to=minecraft:the_nether "))
+        assert(dt_player_portal_cooldown(srv, alice_eid.cast_unsigned()) == 10u32)
+        let comp = s7_data_entity_compound(srv, alice_eid)
+        assert(comp.get_int("PortalCooldown") == .Some(10i32))
+        let nf = drain_s2c(hub, alice)
+        if ppd_last_respawn(nf.view_of()) is .Some(rp) {
+            assert(rp.common.portal_cooldown == 10)
+            assert(rp.common.sea_level == S10_NETHER_SEA_LEVEL)
+            assert(!rp.common.is_flat)
+        } else {
+            assert(false)
+        }
+        if ppd_last_player_pos(nf.view_of()) is .Some(pp) {
+            assert(pp.relatives == DT_REL_NETHER_PORTAL)
+        } else {
+            assert(false)
+        }
+        assert(s5_count_pkt(nf.view_of(), xb_proto.PLAY_CB_CHANGE_DIFFICULTY) == 1u64)
+        assert(s5_count_pkt(nf.view_of(), xb_proto.PLAY_CB_SET_DEFAULT_SPAWN_POSITION) == 1u64)
+        assert(ppd_has_game_event(nf.view_of(), DT_GAME_EVENT_CHUNKS_LOAD_START))
+        assert(ppd_has_level_event(nf.view_of(), DT_LEVEL_EVENT_PORTAL_TRAVEL))
+
+        // While standing inside the Nether portal, cooldown refreshes back to 10.
+        s10_tick_portals(mut srv)
+        assert(dt_player_portal_cooldown(srv, alice_eid.cast_unsigned()) == 10u32)
+
+        // Move outside the portal: cooldown decays cleanly to 0 in 10 ticks.
+        if srv.sessions.remove(alice.raw) is .Some(s) {
+            s.x = 50.5
+            srv.sessions.insert(alice.raw, move s)
+        }
+        for _ in 0..10 {
+            s10_tick_portals(mut srv)
+        }
+        assert(dt_player_portal_cooldown(srv, alice_eid.cast_unsigned()) == 0u32)
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "end_credits_helpers_and_platform_chunks_and_portal_gating" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        let alice = join_offline_player(mut srv, hub, "Alice")
+        let _ = handle_rcon_command(mut srv, "xgamemode Alice survival")
+        let alice_eid: i32 = match srv.sessions.remove(alice.raw) {
+            .Some(s) => {
+                let eid = s.entity_id
+                s.vitals.health = 11.0f32
+                srv.sessions.insert(alice.raw, move s)
+                eid
+            },
+            .None => 0,
+        }
+        let _ = drain_s2c(hub, alice)
+
+        // End arrival builds obsidian platform across both chunk (6, -1) and chunk (6, 0).
+        let _ = s10_portal_transfer(mut srv, alice.raw, .TheEnd, false, false)
+        assert(srv.stage10.end_world.contains_chunk(xb_math.ChunkPos.new(6, -1)))
+        assert(srv.stage10.end_world.contains_chunk(xb_math.ChunkPos.new(6, 0)))
+        let _ = drain_s2c(hub, alice)
+
+        // Live End exit triggers GameEvent(4) once, then PERFORM_RESPAWN returns with data_to_keep=1 and portal_cooldown=0.
+        let exit_bp = xb_math.BlockPos.new(0i32, 60i32, 0i32)
+        let cr = dt_portal_transfer(mut srv, alice.raw, .Overworld, true, false, .Some(exit_bp))
+        assert(cr.starts_with("Credits "))
+        assert(stage10_player_dim(srv.stage10, alice.raw) == .TheEnd)
+        assert(dt_player_seen_credits(srv, alice.raw))
+        assert(dt_player_won_game(srv, alice.raw))
+        let cf = drain_s2c(hub, alice)
+        assert(ppd_has_game_event(cf.view_of(), DT_GAME_EVENT_WIN_GAME))
+
+        // Re-entering while won_game is set must not transfer or re-emit WIN_GAME.
+        let cr2 = dt_portal_transfer(mut srv, alice.raw, .Overworld, true, false, .Some(exit_bp))
+        assert(cr2.starts_with("Credits "))
+        assert(stage10_player_dim(srv.stage10, alice.raw) == .TheEnd)
+        let cf2 = drain_s2c(hub, alice)
+        assert(!ppd_has_game_event(cf2.view_of(), DT_GAME_EVENT_WIN_GAME))
+
+        handle_client_command_pkt(mut srv, alice.raw, xb_proto.CLIENT_CMD_PERFORM_RESPAWN)
+        assert(!dt_player_won_game(srv, alice.raw))
+        assert(stage10_player_dim(srv.stage10, alice.raw) == .Overworld)
+        assert(dt_player_portal_cooldown(srv, alice_eid.cast_unsigned()) == 0u32)
+        if srv.sessions.get_view(alice.raw) is .Some(s) {
+            assert(s.vitals.health == 11.0f32)
+        } else {
+            assert(false)
+        }
+        let rf = drain_s2c(hub, alice)
+        if ppd_last_respawn(rf.view_of()) is .Some(rp) {
+            assert(rp.data_to_keep == xb_proto.RESPAWN_KEEP_ATTRIBUTE_MODIFIERS)
+            assert(rp.common.portal_cooldown == 0)
+        } else {
+            assert(false)
+        }
+
+        // Control: PERFORM_RESPAWN while alive without won_game does nothing.
+        handle_client_command_pkt(mut srv, alice.raw, xb_proto.CLIENT_CMD_PERFORM_RESPAWN)
+        assert(s5_count_pkt(drain_s2c(hub, alice).view_of(), xb_proto.PLAY_CB_RESPAWN) == 0u64)
+
+        // Riding and sleeping block portal usage.
+        srv.stage8.rider_vehicle.insert(alice_eid, 9999u32)
+        if srv.sessions.get_view(alice.raw) is .Some(s) {
+            assert(!dt_can_player_use_portal(srv, alice.raw, s))
+        } else {
+            assert(false)
+        }
+        let _ = srv.stage8.rider_vehicle.remove(alice_eid)
+        if srv.sessions.remove(alice.raw) is .Some(s) {
+            s.inventory.sleeping = true
+            assert(!dt_can_player_use_portal(srv, alice.raw, s))
+            s.inventory.sleeping = false
+            srv.sessions.insert(alice.raw, move s)
+        }
+        // Spectator does not create a new Nether portal when none exists.
+        let _ = handle_rcon_command(mut srv, "xgamemode Alice spectator")
+        let spec_res = s10_portal_transfer(mut srv, alice.raw, .Nether, false, false)
+        assert(spec_res.starts_with("Error:"))
+        assert(stage10_player_dim(srv.stage10, alice.raw) == .Overworld)
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}

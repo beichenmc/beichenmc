@@ -1,0 +1,999 @@
+/// Typed runtime action dispatch, actor input refresh guard, KV persistence
+/// codecs, ring buffers, and outbound HTTP egress helpers split from
+/// `plugin_bridge.blood`.
+namespace xb_server
+
+priv fn push_ring_str(mut ring: Vec<str>, cap: u64, entry: str) {
+    if cap == 0u64 { return }
+    if ring.len() >= cap {
+        let keep: Vec<str> = Vec.with_capacity(cap)
+        for i in 1u64..ring.len() {
+            keep.push(ring[i].clone())
+        }
+        ring = move keep
+    }
+    ring.push(xb_api.own_str(entry))
+}
+
+priv fn push_ring_out_msg(
+    mut ring: Vec<(u64, str, Vec<u8>)>,
+    cap: u64,
+    target: u64,
+    channel: str,
+    payload: [u8],
+) {
+    if cap == 0u64 { return }
+    if ring.len() >= cap {
+        let keep: Vec<(u64, str, Vec<u8>)> = Vec.with_capacity(cap)
+        for i in 1u64..ring.len() {
+            let (t, ch, pl) = ring[i]
+            keep.push((t, ch.clone(), xb_api.own_bytes(pl.view_of())))
+        }
+        ring = move keep
+    }
+    ring.push((target, channel.clone(), xb_api.own_bytes(payload)))
+}
+
+priv fn refresh_plugin_actor_if_loaded(mut srv: ServerState, conn_raw: u64) {
+    if conn_raw == 0u64 || srv.hot_plugins.is_empty() {
+        return
+    }
+    if srv.sessions.contains(conn_raw) {
+        plugin_actor_refresh(mut srv, conn_raw)
+    }
+}
+
+priv fn dispatch_virtual_player_action(
+    mut srv: ServerState,
+    owner: str,
+    op: xb_api.VirtualPlayerOp,
+) needs { xb_net.NetTransport, xb_plugins.HotLoader } {
+    if owner.is_empty() || !srv.hot_plugins.runtime_owner_loaded(owner) {
+        srv.log_line("dropped plugin VirtualPlayer action: owner '$owner' not loaded")
+        return
+    }
+    virtual_apply(mut srv, owner, xb_api.VirtualPlayerOp.owned(op))
+}
+
+priv fn dispatch_world_edit_action(
+    mut srv: ServerState,
+    owner: str,
+    op: xb_api.WorldEditOp,
+) {
+    if owner.is_empty()
+        || !xb_plugins.is_safe_plugin_name(owner)
+        || !srv.hot_plugins.runtime_owner_loaded(owner)
+        || srv.hot_plugins.is_quarantined(owner)
+    {
+        srv.log_line("dropped plugin WorldEdit action: owner '$owner' not loaded")
+        return
+    }
+    world_edit_queue(mut srv, owner, xb_api.WorldEditOp.owned(op))
+}
+
+priv const MAX_WORLD_BORDER_LERP_TICKS: u64 = 9223372036854775807u64
+
+priv fn apply_plugin_set_world_border(
+    mut srv: ServerState,
+    world: str,
+    size: f64,
+    center_x: f64,
+    center_z: f64,
+    lerp_ticks: u64,
+) needs { xb_net.NetTransport } {
+    let trimmed = world.trim()
+    if trimmed.is_empty() {
+        srv.log_line("dropped plugin SetWorldBorder: empty world name")
+        return
+    }
+    let .Some(dim) = managed_resolve(srv, trimmed) else {
+        srv.log_line("dropped plugin SetWorldBorder: unknown world '$trimmed'")
+        return
+    }
+    if s7_wb_validate_size(srv, size) is .Some(err) {
+        srv.log_line("dropped plugin SetWorldBorder: $err")
+        return
+    }
+    if s7_wb_validate_center(srv, center_x, center_z) is .Some(err) {
+        srv.log_line("dropped plugin SetWorldBorder: $err")
+        return
+    }
+    let prev = wb_for_dim(srv, dim)
+    let cur_size = prev.current_size(srv.tick)
+    let center_changed = prev.center_x != center_x || prev.center_z != center_z
+    let rem_ticks: u64 = if prev.lerp_duration_ticks > 0u64 && srv.tick >= prev.lerp_start_tick {
+        let elapsed = srv.tick - prev.lerp_start_tick
+        if elapsed < prev.lerp_duration_ticks {
+            prev.lerp_duration_ticks - elapsed
+        } else {
+            0u64
+        }
+    } else {
+        0u64
+    }
+    let was_lerping = rem_ticks > 0u64
+    let safe_lerp = if lerp_ticks > MAX_WORLD_BORDER_LERP_TICKS {
+        MAX_WORLD_BORDER_LERP_TICKS
+    } else {
+        lerp_ticks
+    }
+    let size_changed = if safe_lerp == 0u64 {
+        cur_size != size || prev.target_size != size || was_lerping
+    } else if cur_size == size && prev.target_size == size && !was_lerping {
+        false
+    } else {
+        prev.target_size != size || rem_ticks != safe_lerp
+    }
+    if !center_changed && !size_changed {
+        return
+    }
+    // Preserve warning and damage settings from `prev`.
+    let next = prev
+    if center_changed {
+        next.center_x = center_x
+        next.center_z = center_z
+    }
+    if size_changed {
+        if safe_lerp == 0u64 {
+            next.set_size(size)
+        } else {
+            next.start_lerp(size, safe_lerp, srv.tick)
+        }
+    }
+    wb_store_dim(mut srv, dim, next)
+    if center_changed {
+        wb_broadcast_dim(mut srv, dim, 1)
+    }
+    if size_changed {
+        wb_broadcast_dim(mut srv, dim, 0)
+    }
+}
+
+priv fn apply_plugin_set_food(
+    mut srv: ServerState,
+    target: u64,
+    food: i32,
+    saturation: f32,
+) needs { xb_net.NetTransport } {
+    if target == 0u64 || !std.f32.is_finite(saturation) {
+        return
+    }
+    if srv.sessions.remove(target) is .Some(s) {
+        let clamped_food = if food < 0 { 0 } else if food > xb_player.MAX_FOOD_LEVEL { xb_player.MAX_FOOD_LEVEL } else { food }
+        let max_sat = clamped_food.to_f32()
+        let clamped_sat = if saturation < 0.0f32 {
+            0.0f32
+        } else if saturation > max_sat {
+            max_sat
+        } else {
+            saturation
+        }
+        s.vitals.food.food = clamped_food
+        s.vitals.food.saturation = clamped_sat
+        let _ = send_set_health(mut srv, s.conn_id, s.vitals)
+        srv.sessions.insert(target, move s)
+        refresh_plugin_actor_if_loaded(mut srv, target)
+    }
+}
+
+priv fn dispatch_show_dialog_action(
+    mut srv: ServerState,
+    owner: str,
+    target: u64,
+    json: str,
+) needs { xb_net.NetTransport } {
+    if owner.is_empty()
+        || !xb_plugins.is_safe_plugin_name(owner)
+        || !srv.hot_plugins.runtime_owner_loaded(owner)
+        || srv.hot_plugins.is_quarantined(owner)
+    {
+        srv.log_line("dropped plugin ShowDialog action: owner '$owner' not loaded")
+        return
+    }
+    if target == 0u64 || json.is_empty() || !srv.play_conns.contains(target) {
+        return
+    }
+    let _ = send_hot_dialog_for_owner(mut srv, owner, target, json)
+}
+
+priv fn dispatch_record_match_action(
+    mut srv: ServerState,
+    owner: str,
+    op: xb_api.MatchRecordOp,
+) {
+    if owner.is_empty() || !srv.hot_plugins.runtime_owner_loaded(owner) {
+        srv.log_line("dropped plugin RecordMatch action: owner '$owner' not loaded")
+        return
+    }
+    match_record_action(mut srv, owner, xb_api.MatchRecordOp.owned(op))
+}
+
+priv fn push_http_audit_bounded(
+    mut log: Vec<xb_plugins.HostHttpAudit>,
+    cap: u64,
+    move entry: xb_plugins.HostHttpAudit,
+) {
+    if cap == 0u64 { return }
+    if log.len() >= cap {
+        try {
+            let _ = log.remove(0u64)?
+        } catch {
+            NotFound { .. } => return,
+        }
+    }
+    log.push(move entry)
+}
+
+priv fn push_http_req_bounded(
+    mut queue: Vec<xb_plugins.HostHttpRequest>,
+    cap: u64,
+    move entry: xb_plugins.HostHttpRequest,
+) {
+    if cap == 0u64 { return }
+    if queue.len() >= cap {
+        try {
+            let _ = queue.remove(0u64)?
+        } catch {
+            NotFound { .. } => return,
+        }
+    }
+    queue.push(move entry)
+}
+
+// ---------------------------------------------------------------------------
+// Outbound plugin HTTP egress state, validation, and live async FIFO pump
+// ---------------------------------------------------------------------------
+
+priv struct InflightHttpPost {
+    seq: u64,
+    host: str,
+    body_len: u64,
+    delivery_owner: str = "",
+    delivery_request: u64 = 0u64,
+    delivery_revision: u64 = 0u64,
+    delivery_epoch: u64 = 0u64,
+    enqueued_tick: u64 = 0u64,
+    result_delivered: bool = false,
+}
+
+priv const SERVICE_PENDING_OWNERS_CAP: u64 = 64u64
+
+/// Completions stay associated with requests even if the audit log rolls over.
+/// Never retain credentials, plugin-provided tags or unredacted URLs here.
+pub struct HttpEgressState {
+    inflight: std.VecDeque<InflightHttpPost>,
+    next_seq: u64,
+    submit_backoff_until: u64,
+    owners: Map<str, HttpOwnerState>,
+    next_owner_epoch: u64,
+    queued_meta: Map<str, HttpQueuedMeta>,
+    delivered_receipts: std.VecDeque<DeliveredHttpReceipt>,
+    services: PluginServices,
+    service_pending_owners: Vec<str>,
+    service_last_pub: Map<str, (u64, u64)>,
+    service_last_avail_sig: u64,
+    service_dirty: bool,
+}
+
+pub fn HttpEgressState.new() -> HttpEgressState {
+    HttpEgressState {
+        inflight: std.VecDeque.new(),
+        next_seq: 1u64,
+        submit_backoff_until: 0u64,
+        owners: Map.new(),
+        next_owner_epoch: 1u64,
+        queued_meta: Map.new(),
+        delivered_receipts: std.VecDeque.new(),
+        services: PluginServices.new(),
+        service_pending_owners: [],
+        service_last_pub: Map.new(),
+        service_last_avail_sig: 0u64,
+        service_dirty: false,
+    }
+}
+
+priv fn svc_mix_str(h: u64, s: str) -> u64 {
+    let out = pai_mix_u64(h, s.len())
+    for i in 0u64..s.len() {
+        out = pai_mix_u64(out, s.byte(i).to_u64())
+    }
+    out
+}
+
+priv fn svc_availability_sig(srv: ServerState) -> u64 {
+    if srv.config.service_relay == 0u64 || srv.config.service_grants.is_empty() {
+        return 0u64
+    }
+    let h = pai_mix_u64(0x9e3779b97f4a7c15u64, srv.config.service_relay)
+    let n = srv.config.service_grants.len()
+    h = pai_mix_u64(h, n)
+    for i in 0u64..n {
+        let g = srv.config.service_grants[i]
+        h = svc_mix_str(h, g.owner)
+        h = svc_mix_str(h, g.service)
+        h = svc_mix_str(h, g.base_path)
+    }
+    if h == 0u64 { 1u64 } else { h }
+}
+
+priv fn svc_clear_owner_tracking(mut srv: ServerState, owner: str) {
+    if owner.is_empty() { return }
+    let _ = srv.http_egress.service_last_pub.remove(owner)
+    if srv.http_egress.service_pending_owners.is_empty() { return }
+    let old = std.mem.replace(mut srv.http_egress.service_pending_owners, [])
+    let keep: Vec<str> = []
+    for name in move old {
+        if name != owner {
+            keep.push(move name)
+        }
+    }
+    srv.http_egress.service_pending_owners = move keep
+    if srv.http_egress.service_pending_owners.is_empty() && srv.http_egress.service_last_avail_sig == 0u64 {
+        srv.http_egress.service_dirty = false
+    }
+}
+
+priv fn svc_queue_pending_owner(mut srv: ServerState, owner: str) {
+    for i in 0u64..srv.http_egress.service_pending_owners.len() {
+        if srv.http_egress.service_pending_owners[i] == owner {
+            srv.http_egress.service_dirty = true
+            return
+        }
+    }
+    if srv.http_egress.service_pending_owners.len() < SERVICE_PENDING_OWNERS_CAP {
+        srv.http_egress.service_pending_owners.push(xb_api.own_str(owner))
+    }
+    srv.http_egress.service_dirty = true
+}
+
+priv fn svc_publish_owner_once(mut srv: ServerState, owner: str, avail_sig: u64, force: bool) {
+    if owner.is_empty() || !xb_plugins.is_safe_plugin_name(owner) { return }
+    if !srv.hot_plugins.runtime_owner_loaded(owner) {
+        svc_clear_owner_tracking(mut srv, owner)
+        return
+    }
+    let rev = tj_lookup_plugin_rev(srv, owner) ?? 0u64
+    let already_pub = if !force && avail_sig != 0u64 {
+        match srv.http_egress.service_last_pub.get_view(owner) {
+            .Some(prev) => prev.0 == avail_sig && prev.1 == rev,
+            .None => false,
+        }
+    } else {
+        false
+    }
+    if already_pub { return }
+    publish_services(mut srv, owner)
+    if avail_sig == 0u64 {
+        let _ = srv.http_egress.service_last_pub.remove(owner)
+        svc_queue_pending_owner(mut srv, owner)
+    } else {
+        srv.http_egress.service_last_pub.insert(xb_api.own_str(owner), (avail_sig, rev))
+    }
+}
+
+priv fn plugin_service_owner_loaded(mut srv: ServerState, owner: str) {
+    if owner.is_empty() || !xb_plugins.is_safe_plugin_name(owner) { return }
+    if !srv.hot_plugins.runtime_owner_loaded(owner) { return }
+    svc_publish_owner_once(mut srv, owner, svc_availability_sig(srv), true)
+}
+
+priv fn plugin_services_after_mod_boot(mut srv: ServerState) {
+    if srv.hot_plugins.mod_runtime.loaded_mods.is_empty() { return }
+    let mod_ids: Vec<str> = Vec.with_capacity(srv.hot_plugins.mod_runtime.loaded_mods.len())
+    for i in 0u64..srv.hot_plugins.mod_runtime.loaded_mods.len() {
+        mod_ids.push(xb_api.own_str(srv.hot_plugins.mod_runtime.loaded_mods[i].id))
+    }
+    for i in 0u64..mod_ids.len() {
+        plugin_service_owner_loaded(mut srv, mod_ids[i])
+    }
+}
+
+priv fn plugin_services_sync_before_dispatch(mut srv: ServerState) {
+    if srv.hot_plugins.is_empty() { return }
+    let avail_sig = svc_availability_sig(srv)
+    if avail_sig == 0u64 {
+        if srv.http_egress.service_last_avail_sig != 0u64 {
+            srv.http_egress.service_last_avail_sig = 0u64
+            let old_owners: Vec<str> = []
+            {
+                let pkeys = srv.http_egress.service_last_pub.keys_view()
+                for i in 0u64..pkeys.len() {
+                    old_owners.push(xb_api.own_str(pkeys[i]))
+                }
+            }
+            srv.http_egress.service_last_pub = Map.new()
+            for i in 0u64..old_owners.len() {
+                publish_services(mut srv, old_owners[i])
+                svc_queue_pending_owner(mut srv, old_owners[i])
+            }
+        }
+        return
+    }
+    let avail_changed = avail_sig != srv.http_egress.service_last_avail_sig
+    if !srv.http_egress.service_dirty && !avail_changed { return }
+    let seen: Set<str> = Set.new()
+    let targets: Vec<str> = []
+    let pending = std.mem.replace(mut srv.http_egress.service_pending_owners, [])
+    for owner in move pending {
+        if seen.insert(owner.clone()) {
+            targets.push(move owner)
+        }
+    }
+    if avail_changed {
+        let n = srv.config.service_grants.len()
+        for i in 0u64..n {
+            let g_owner = srv.config.service_grants[i].owner
+            if !g_owner.is_empty() && seen.insert(xb_api.own_str(g_owner)) {
+                targets.push(xb_api.own_str(g_owner))
+            }
+        }
+        let pkeys = srv.http_egress.service_last_pub.keys_view()
+        for i in 0u64..pkeys.len() {
+            let po = pkeys[i]
+            if !po.is_empty() && seen.insert(xb_api.own_str(po)) {
+                targets.push(xb_api.own_str(po))
+            }
+        }
+    }
+    srv.http_egress.service_last_avail_sig = avail_sig
+    srv.http_egress.service_dirty = false
+    for i in 0u64..targets.len() {
+        svc_publish_owner_once(mut srv, targets[i], avail_sig, false)
+    }
+}
+
+priv fn finish_plugin_load(
+    mut srv: ServerState,
+    owner: str,
+    actions: [xb_api.PluginAction],
+    register_mod: bool,
+) needs { xb_net.NetTransport, xb_plugins.HotLoader } {
+    plugin_service_owner_loaded(mut srv, owner)
+    if !actions.is_empty() {
+        apply_plugin_actions_owned(mut srv, actions, owner)
+    }
+    if register_mod {
+        mod_maybe_register_loaded_plugin(mut srv, owner)
+    }
+}
+
+priv fn audit_blocked_http_post(mut srv: ServerState, reason: str, body_len: u64) {
+    srv.log_line("blocked plugin HttpPostJson tag=<redacted> url=<redacted> reason=$reason")
+    push_http_audit_bounded(
+        mut srv.hot_plugins.http_egress_log,
+        HTTP_EGRESS_RING_CAP,
+        xb_plugins.HostHttpAudit {
+            tag: xb_api.own_str("<redacted>"),
+            host: xb_api.own_str(""),
+            redacted_url: xb_api.own_str("<redacted>"),
+            allowed: false,
+            reason: xb_api.own_str(reason),
+            body_len,
+        },
+    )
+}
+
+priv fn is_safe_http_tag(tag: str) -> bool {
+    let n = tag.len()
+    if n == 0u64 || n > MAX_HTTP_TAG_BYTES {
+        return false
+    }
+    for i in 0..n {
+        let b = tag.byte(i)
+        let ok = (b >= 97u8 && b <= 122u8)
+            || (b >= 65u8 && b <= 90u8)
+            || (b >= 48u8 && b <= 57u8)
+            || b == 95u8
+            || b == 45u8
+            || b == 46u8
+            || b == 58u8
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+/// Strict live egress check: exact lowercase `https://` scheme and exact
+/// `discord.com` or `discordapp.com` host (optional `:443` only).
+priv fn validate_live_discord_url(url: str) -> Result<str, str> {
+    if !xb_http_tls.validate_post_url(url) {
+        return .Err("host_or_url_not_allowed")
+    }
+    .Ok(if url.starts_with("https://discord.com") { "discord.com" } else { "discordapp.com" })
+}
+
+priv fn validate_live_auth_header(auth_header: str) -> Result<(), str> {
+    if xb_http_tls.validate_auth_header(auth_header) { .Ok(()) } else { .Err("invalid_auth_header") }
+}
+
+priv fn record_http_status(mut srv: ServerState, code: i32) {
+    let .Some(item) = srv.http_egress.inflight.pop_front() else { return }
+    let InflightHttpPost {
+        seq,
+        host,
+        body_len,
+        delivery_owner,
+        delivery_request,
+        delivery_revision,
+        delivery_epoch,
+        enqueued_tick: _,
+        result_delivered,
+    } = item
+    let redacted_url = "https://$host/<redacted>"
+    let status_reason = "status=$code"
+    srv.log_line("http egress seq=$seq tag=<redacted> host=$host url=$redacted_url status=$code")
+    push_http_audit_bounded(
+        mut srv.hot_plugins.http_egress_log,
+        HTTP_EGRESS_RING_CAP,
+        xb_plugins.HostHttpAudit {
+            tag: xb_api.own_str("<redacted>"),
+            host: move host,
+            redacted_url: move redacted_url,
+            allowed: true,
+            reason: move status_reason,
+            body_len,
+        },
+    )
+    if delivery_request != 0u64 && !result_delivered {
+        http_deliver_result_if_active(
+            mut srv,
+            delivery_owner,
+            delivery_request,
+            delivery_revision,
+            delivery_epoch,
+            code,
+        )
+        http_prune_owner_if_idle(mut srv, delivery_owner)
+    }
+}
+
+/// Drains completed `xb_http_tls.PostRelay` statuses and enqueues pending posts off-tick
+/// via explicit bounded FIFO state. Called unconditionally from `step_tick`
+/// (including frozen ticks and standby). Zero loops or relay calls when not live, idle, or detached.
+pub fn pump_http_egress(mut srv: ServerState) {
+    pump_services(mut srv)
+    if !srv.config.http_live {
+        return
+    }
+    let has_pending = !srv.hot_plugins.pending_http_posts.is_empty()
+    let has_inflight = !srv.http_egress.inflight.is_empty()
+    if !has_pending && !has_inflight {
+        return
+    }
+    let relay_key = srv.config.http_relay
+    if relay_key == 0u64 {
+        http_fail_tracked_no_relay(mut srv)
+        return
+    }
+    let polled_any = false
+    if has_inflight {
+        for _ in 0..HTTP_POLL_PER_TICK {
+            match xb_http_tls.poll_relay_status(relay_key) {
+                .Some(code) => {
+                    polled_any = true
+                    record_http_status(mut srv, code)
+                },
+                .None => break,
+            }
+        }
+        if polled_any {
+            srv.http_egress.submit_backoff_until = 0u64
+        }
+    }
+    http_expire_stale(mut srv)
+    http_prune_delivered_receipts(mut srv)
+    if srv.hot_plugins.pending_http_posts.is_empty() {
+        return
+    }
+    if srv.http_egress.submit_backoff_until > 0u64 && srv.tick < srv.http_egress.submit_backoff_until {
+        return
+    }
+    let queued = std.mem.replace(mut srv.hot_plugins.pending_http_posts, [])
+    let keep: Vec<xb_plugins.HostHttpRequest> = []
+    let submitted_now: u64 = 0u64
+    let stop_submitting = false
+    let fail_all_reason = ""
+    let loopback_port = srv.config.http_test_loopback
+    for req in move queued {
+        let inflight_now = srv.http_egress.inflight.len()
+        if !stop_submitting && submitted_now < HTTP_SUBMIT_PER_TICK && inflight_now < xb_http_tls.POST_MAX_INFLIGHT {
+            match move req {
+                xb_plugins.HostHttpRequest {
+                    tag,
+                    host,
+                    url,
+                    redacted_url,
+                    json_body,
+                    auth_header,
+                    has_auth,
+                    delivery_owner,
+                    delivery_request,
+                    delivery_revision,
+                } => {
+                    let is_tracked = delivery_request != 0u64
+                    let body_len = json_body.len()
+                    let tracked_epoch: u64 = 0u64
+                    let tracked_tick: u64 = 0u64
+                    let ready = true
+                    if is_tracked {
+                        match http_check_queued_ready(mut srv, delivery_owner, delivery_request, delivery_revision) {
+                            .Some((ep, enq_tick)) => {
+                                tracked_epoch = ep
+                                tracked_tick = enq_tick
+                            },
+                            .None => {
+                                ready = false
+                            },
+                        }
+                    }
+                    if !ready {
+                        audit_blocked_http_post(mut srv, "owner_reset", body_len)
+                    } else {
+                        let post = xb_http_tls.PostRequest {
+                            url: move url,
+                            json_body: move json_body,
+                            auth_header: move auth_header,
+                            loopback_port,
+                        }
+                        let (enq_status, back_opt) = xb_http_tls.enqueue_post(relay_key, move post)
+                        match enq_status {
+                            .Accepted => {
+                                submitted_now += 1u64
+                                srv.http_egress.submit_backoff_until = 0u64
+                                let seq = srv.http_egress.next_seq
+                                srv.http_egress.next_seq += 1u64
+                                let safe_host = if host == "discord.com" || host == "discordapp.com" { move host } else { xb_api.own_str("") }
+                                if is_tracked {
+                                    http_remove_queued_meta(mut srv, delivery_owner, delivery_request)
+                                    srv.http_egress.inflight.push_back(InflightHttpPost {
+                                        seq,
+                                        host: move safe_host,
+                                        body_len,
+                                        delivery_owner: move delivery_owner,
+                                        delivery_request,
+                                        delivery_revision,
+                                        delivery_epoch: tracked_epoch,
+                                        enqueued_tick: tracked_tick,
+                                        result_delivered: false,
+                                    })
+                                } else {
+                                    srv.http_egress.inflight.push_back(InflightHttpPost { seq, host: move safe_host, body_len })
+                                }
+                            },
+                            .Full => {
+                                stop_submitting = true
+                                srv.http_egress.submit_backoff_until = srv.tick + HTTP_RETRY_INTERVAL_TICKS
+                                match move back_opt {
+                                    .Some(back) => {
+                                        keep.push(xb_plugins.HostHttpRequest {
+                                            tag: move tag,
+                                            host: move host,
+                                            url: move back.url,
+                                            redacted_url: move redacted_url,
+                                            json_body: move back.json_body,
+                                            auth_header: move back.auth_header,
+                                            has_auth,
+                                            delivery_owner: move delivery_owner,
+                                            delivery_request,
+                                            delivery_revision,
+                                        })
+                                    },
+                                    .None => {
+                                        if is_tracked {
+                                            http_finish_queued_failure(
+                                                mut srv,
+                                                delivery_owner,
+                                                delivery_request,
+                                                delivery_revision,
+                                                tracked_epoch,
+                                                HTTP_RESULT_QUEUE_FULL,
+                                            )
+                                        }
+                                    },
+                                }
+                            },
+                            .Closed => {
+                                stop_submitting = true
+                                fail_all_reason = "relay_closed"
+                                srv.http_egress.submit_backoff_until = 0u64
+                                audit_blocked_http_post(mut srv, "relay_closed", body_len)
+                                if is_tracked {
+                                    http_finish_queued_failure(
+                                        mut srv,
+                                        delivery_owner,
+                                        delivery_request,
+                                        delivery_revision,
+                                        tracked_epoch,
+                                        HTTP_RESULT_CLOSED,
+                                    )
+                                }
+                            },
+                            .NoRelay => {
+                                stop_submitting = true
+                                fail_all_reason = "relay_unavailable"
+                                srv.http_egress.submit_backoff_until = 0u64
+                                audit_blocked_http_post(mut srv, "relay_unavailable", body_len)
+                                if is_tracked {
+                                    http_finish_queued_failure(
+                                        mut srv,
+                                        delivery_owner,
+                                        delivery_request,
+                                        delivery_revision,
+                                        tracked_epoch,
+                                        HTTP_RESULT_NO_RELAY,
+                                    )
+                                }
+                            },
+                            .Invalid => {
+                                audit_blocked_http_post(mut srv, "submit_rejected", body_len)
+                                if is_tracked {
+                                    http_finish_queued_failure(
+                                        mut srv,
+                                        delivery_owner,
+                                        delivery_request,
+                                        delivery_revision,
+                                        tracked_epoch,
+                                        HTTP_RESULT_INVALID,
+                                    )
+                                }
+                            },
+                        }
+                    }
+                },
+            }
+        } else if !fail_all_reason.is_empty() {
+            let fail_code = if fail_all_reason == "relay_closed" { HTTP_RESULT_CLOSED } else { HTTP_RESULT_NO_RELAY }
+            http_fail_queued_req(mut srv, move req, fail_all_reason, fail_code)
+        } else {
+            keep.push(move req)
+        }
+    }
+    srv.hot_plugins.pending_http_posts = move keep
+}
+
+priv fn shutdown_http_posts(mut srv: ServerState) {
+    let has_tracked = !srv.http_egress.inflight.is_empty()
+        || !srv.http_egress.queued_meta.is_empty()
+        || !srv.http_egress.owners.is_empty()
+        || !srv.http_egress.delivered_receipts.is_empty()
+    if !srv.config.http_live && !has_tracked {
+        return
+    }
+    let relay_key = srv.config.http_relay
+    if !srv.http_egress.inflight.is_empty() {
+        if srv.config.http_live && relay_key != 0u64 {
+            for _ in 0..HTTP_EGRESS_RING_CAP {
+                match xb_http_tls.poll_relay_status(relay_key) {
+                    .Some(code) => record_http_status(mut srv, code),
+                    .None => break,
+                }
+            }
+        }
+        http_fail_inflight_shutdown(mut srv)
+        srv.http_egress.inflight.clear()
+    }
+    let dropped = std.mem.replace(mut srv.hot_plugins.pending_http_posts, [])
+    for req in move dropped {
+        let body_len = req.json_body.len()
+        if req.delivery_request != 0u64 {
+            http_fail_queued_shutdown(mut srv, req.delivery_owner, req.delivery_request, req.delivery_revision)
+        }
+        push_http_audit_bounded(
+            mut srv.hot_plugins.http_egress_log,
+            HTTP_EGRESS_RING_CAP,
+            xb_plugins.HostHttpAudit {
+                tag: xb_api.own_str("<redacted>"),
+                host: xb_api.own_str(""),
+                redacted_url: xb_api.own_str("<redacted>"),
+                allowed: false,
+                reason: xb_api.own_str("shutdown"),
+                body_len,
+            },
+        )
+    }
+    http_clear_tracking_state(mut srv)
+    srv.http_egress.submit_backoff_until = 0u64
+}
+
+priv fn apply_http_post_action(
+    mut srv: ServerState,
+    tag: str,
+    url: str,
+    json_body: str,
+    auth_header: str,
+) {
+    let has_auth = !auth_header.is_empty()
+    let val_res: Result<str, str> = if srv.config.http_live {
+        if json_body.len() > xb_http_tls.MAX_POST_BODY_LEN {
+            .Err("body_too_large")
+        } else {
+            match validate_live_discord_url(url) {
+                .Ok(host) => match validate_live_auth_header(auth_header) {
+                    .Ok(()) => .Ok(move host),
+                    .Err(reason) => .Err(reason),
+                },
+                .Err(reason) => .Err(reason),
+            }
+        }
+    } else {
+        xb_plugins.validate_http_egress_url(url, srv.hot_plugins.http_allowlist.view_of())
+    }
+    match val_res {
+        .Ok(host) => {
+            if srv.config.http_live && srv.hot_plugins.pending_http_posts.len() >= HTTP_EGRESS_RING_CAP {
+                srv.log_line("dropped plugin HttpPostJson tag=<redacted> url=<redacted> reason=queue_overflow")
+                push_http_audit_bounded(
+                    mut srv.hot_plugins.http_egress_log,
+                    HTTP_EGRESS_RING_CAP,
+                    xb_plugins.HostHttpAudit {
+                        tag: xb_api.own_str("<redacted>"),
+                        host: xb_api.own_str(""),
+                        redacted_url: xb_api.own_str("<redacted>"),
+                        allowed: false,
+                        reason: xb_api.own_str("queue_overflow"),
+                        body_len: json_body.len(),
+                    },
+                )
+            } else {
+                let safe_tag = if srv.config.http_live {
+                    xb_api.own_str("<redacted>")
+                } else if is_safe_http_tag(tag) {
+                    xb_api.own_str(tag)
+                } else {
+                    xb_api.own_str("<redacted>")
+                }
+                let redacted = "https://$host/<redacted>"
+                let init_reason = if srv.config.http_live { "queued" } else { "ok" }
+                push_http_audit_bounded(
+                    mut srv.hot_plugins.http_egress_log,
+                    HTTP_EGRESS_RING_CAP,
+                    xb_plugins.HostHttpAudit {
+                        tag: safe_tag.clone(),
+                        host: host.clone(),
+                        redacted_url: redacted.clone(),
+                        allowed: true,
+                        reason: xb_api.own_str(init_reason),
+                        body_len: json_body.len(),
+                    },
+                )
+                push_http_req_bounded(
+                    mut srv.hot_plugins.pending_http_posts,
+                    HTTP_EGRESS_RING_CAP,
+                    xb_plugins.HostHttpRequest {
+                        tag: move safe_tag,
+                        host: move host,
+                        url: xb_api.own_str(url),
+                        redacted_url: move redacted,
+                        json_body: xb_api.own_str(json_body),
+                        auth_header: xb_api.own_str(auth_header),
+                        has_auth,
+                    },
+                )
+            }
+        },
+        .Err(reason) => {
+            srv.log_line("blocked plugin HttpPostJson tag=<redacted> url=<redacted> reason=$reason")
+            push_http_audit_bounded(
+                mut srv.hot_plugins.http_egress_log,
+                HTTP_EGRESS_RING_CAP,
+                xb_plugins.HostHttpAudit {
+                    tag: xb_api.own_str("<redacted>"),
+                    host: xb_api.own_str(""),
+                    redacted_url: xb_api.own_str("<redacted>"),
+                    allowed: false,
+                    reason: xb_api.own_str(reason),
+                    body_len: json_body.len(),
+                },
+            )
+        },
+    }
+}
+
+priv fn kv_escape(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == 92u8 {
+            out.push_str("\\\\")
+        } else if b == 10u8 {
+            out.push_str("\\n")
+        } else if b == 13u8 {
+            out.push_str("\\r")
+        } else if b == 61u8 {
+            out.push_str("\\=")
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.into_str_lossy()
+}
+
+priv fn kv_unescape(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let n = s.len()
+    let i: u64 = 0u64
+    while i < n {
+        let b = s.byte(i)
+        if b == 92u8 && i + 1u64 < n {
+            let nxt = s.byte(i + 1u64)
+            if nxt == 92u8 {
+                out.push_byte(92u8)
+            } else if nxt == 110u8 {
+                out.push_byte(10u8)
+            } else if nxt == 114u8 {
+                out.push_byte(13u8)
+            } else if nxt == 61u8 {
+                out.push_byte(61u8)
+            } else {
+                out.push_byte(nxt)
+            }
+            i += 2u64
+        } else {
+            out.push_byte(b)
+            i += 1u64
+        }
+    }
+    out.into_str_lossy()
+}
+
+priv fn serialize_kv_map(m: Map<str, str>) -> str {
+    let keys = m.keys_view()
+    let sorted: Vec<str> = Vec.with_capacity(keys.len())
+    for i in 0..keys.len() {
+        sorted.push(keys[i].clone())
+    }
+    sorted.sort()
+    let b = std.bytes.Bytes.with_capacity(256)
+    for i in 0..sorted.len() {
+        let k = sorted[i]
+        if m.lookup(k) is .Some(v) {
+            b.push_str(kv_escape(k))
+            b.push_byte(61u8)
+            b.push_str(kv_escape(v))
+            b.push_byte(10u8)
+        }
+    }
+    b.into_str_lossy()
+}
+
+priv fn parse_kv_map(raw: str) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    let lines = raw.lines()
+    for i in 0..lines.len() {
+        let line = lines[i]
+        if line.is_empty() { continue }
+        // Find first unescaped `=`.
+        let n = line.len()
+        let eq_pos: Option<u64> = .None
+        let j: u64 = 0u64
+        while j < n {
+            let b = line.byte(j)
+            if b == 92u8 && j + 1u64 < n {
+                j += 2u64
+                continue
+            }
+            if b == 61u8 {
+                eq_pos = .Some(j)
+                break
+            }
+            j += 1u64
+        }
+        if eq_pos is .Some(ep) {
+            let k = kv_unescape(line[0..ep])
+            let v = kv_unescape(line[(ep + 1u64)..n])
+            if !k.is_empty() {
+                out.insert(xb_api.own_str(k), xb_api.own_str(v))
+            }
+        }
+    }
+    out
+}
+
+priv fn plugin_data_file_path(work_dir: str, plugin_name: str) -> Option<str> {
+    if !xb_plugins.is_safe_plugin_name(plugin_name) {
+        return .None
+    }
+    let dir = std.path.join(work_dir, "plugins_data")
+    .Some(std.path.join(dir, "$plugin_name.kv"))
+}

@@ -1,0 +1,208 @@
+/// Dimension-safe respawn anchor charging and non-Nether detonation helpers.
+///
+/// Uses `managed_env` so custom managed worlds with `"nether"` environment
+/// accept spawn setting, while Overworld, The End, and `"normal"`/`"end"`
+/// managed worlds detonate charged anchors with a real fire-causing blast.
+namespace xb_server
+
+pub const RESPAWN_ANCHOR_MAX_CHARGES: i32 = 4i32
+pub const RESPAWN_ANCHOR_EXPLOSION_POWER: f32 = 5.0f32
+
+/// Result of using a respawn anchor block.
+@derive(Copy, Eq)
+pub enum AnchorUseOutcome {
+    /// Block was not an anchor, or empty/non-glowstone click on an uncharged anchor.
+    Ignored
+    /// Anchor charge incremented by 1; caller should decrement glowstone and play charge sound.
+    Charged
+    /// Charged anchor used in a Nether-environment dimension; caller should handle spawn/feedback.
+    SpawnSet
+    /// Charged anchor detonated in a non-Nether dimension (anchor removed + real blast fired).
+    Detonated
+}
+
+/// Returns whether respawn anchors work normally (do not explode) in `dim`.
+pub fn respawn_anchor_works_in_dim(srv: ServerState, dim: u8) -> bool {
+    managed_env(srv, dim_of_code(dim)) == "nether"
+}
+
+priv fn ra_set_block_in_dim(
+    mut srv: ServerState,
+    dim: u8,
+    pos: xb_math.BlockPos,
+    old_state: u32,
+    new_state: u32,
+) -> bool needs { xb_net.NetTransport } {
+    let ok = false
+    if dim == srv.active_dim {
+        if set_block_and_propagate(mut srv, pos, new_state) {
+            stage6_on_block_mutated(mut srv, pos, old_state, new_state)
+            ok = true
+        }
+        return ok
+    }
+    let prev = dim_suspend(mut srv)
+    if dim == 0u8 {
+        if set_block_and_propagate(mut srv, pos, new_state) {
+            stage6_on_block_mutated(mut srv, pos, old_state, new_state)
+            ok = true
+        }
+    } else if dim_enter(mut srv, dim_of_code(dim)) {
+        if set_block_and_propagate(mut srv, pos, new_state) {
+            stage6_on_block_mutated(mut srv, pos, old_state, new_state)
+            ok = true
+        }
+        dim_leave(mut srv)
+    }
+    dim_resume(mut srv, prev)
+    ok
+}
+
+// Water able to flow into the removed anchor gives the origin resistance
+// 100: even the strongest power-five ray stops in its first cell. Entity
+// exposure still uses the actual (empty) cell.
+priv fn anchor_in_water(srv: ServerState, dim: u8, pos: xb_math.BlockPos) -> bool {
+    if s8_is_water_state(fp_fluid_of_state(srv, dim_get_block(srv, dim, pos.offset(0, 1, 0)))) {
+        return true
+    }
+    for dir in [xb_math.Direction.North, xb_math.Direction.South, xb_math.Direction.West, xb_math.Direction.East] {
+        let side = pos.offset_dir(dir, 1)
+        let fluid = fp_fluid_of_state(srv, dim_get_block(srv, dim, side))
+        if !s8_is_water_state(fluid) {
+            continue
+        }
+        if fluid.is_source() || (fluid.amount() >= 2u8
+            && !s8_is_water_state(fp_fluid_of_state(srv, dim_get_block(srv, dim, side.offset(0, -1, 0))))) {
+            return true
+        }
+    }
+    false
+}
+
+/// Builds the canonical respawn anchor explosion parameters for `(dim, pos)`.
+pub fn respawn_anchor_blast(
+    srv: ServerState,
+    dim: u8,
+    pos: xb_math.BlockPos,
+    actor_eid: i32,
+) -> Blast {
+    let blast = Blast.normal(
+        dim,
+        pos.x.to_f64() + 0.5,
+        pos.y.to_f64() + 0.5,
+        pos.z.to_f64() + 0.5,
+        RESPAWN_ANCHOR_EXPLOSION_POWER,
+    )
+    blast.attacker = actor_eid
+    blast.causes_fire = true
+    blast.breaks_blocks = !anchor_in_water(srv, dim, pos)
+    blast.drop_all = !vp_blast_world_drop_decay(srv, dim)
+    blast.death_message = "was killed by [Intentional Game Design]"
+    blast.direct_kind = "respawn_anchor"
+    blast
+}
+
+/// Handles charging (with glowstone) or using/detonating a respawn anchor at
+/// `(dim, pos)` on behalf of `actor_eid`. Does not consume the caller's item.
+pub fn respawn_anchor_use_in_dim(
+    mut srv: ServerState,
+    dim: u8,
+    pos: xb_math.BlockPos,
+    actor_eid: i32,
+    item_name: str,
+) -> AnchorUseOutcome needs { xb_net.NetTransport, xb_plugins.HotLoader } {
+    if dim >= MANAGED_SLOT_MIN && !srv.stage10.managed.contains(dim) {
+        return .Ignored
+    }
+    let (min_y, max_y_excl) = managed_height_bounds(srv, dim_of_code(dim))
+    if pos.y < min_y || pos.y >= max_y_excl {
+        return .Ignored
+    }
+    let state = dim_get_block(srv, dim, pos)
+    if !s6_state_name_is(srv, state, "minecraft:respawn_anchor") {
+        return .Ignored
+    }
+    let charges = s6_prop_i32(srv, state, "charges")
+    if item_name == "minecraft:glowstone" && charges < RESPAWN_ANCHOR_MAX_CHARGES {
+        let next_val = charges + 1i32
+        let .Some(next_state) = s6_state_with_prop(srv, state, "charges", "$next_val") else {
+            return .Ignored
+        }
+        if ra_set_block_in_dim(mut srv, dim, pos, state, next_state) {
+            return .Charged
+        }
+        return .Ignored
+    }
+    if charges <= 0i32 {
+        return .Ignored
+    }
+    if respawn_anchor_works_in_dim(srv, dim) {
+        return .SpawnSet
+    }
+    // Remove the anchor first so it does not shield nearby entities from its own blast.
+    let air = srv.stage6.blocks.ids.air
+    if !ra_set_block_in_dim(mut srv, dim, pos, state, air) {
+        return .Ignored
+    }
+    let blast = respawn_anchor_blast(srv, dim, pos, actor_eid)
+    let _ = vp_explode_in_dim(mut srv, blast)
+    .Detonated
+}
+
+priv fn try_player_anchor(
+    mut srv: ServerState,
+    conn_raw: u64,
+    uio: xb_proto.UseItemOn,
+    dim: u8,
+    state: u32,
+) -> bool needs { xb_net.NetTransport, xb_plugins.HotLoader } {
+    let pos = uio.block_hit.pos
+    if (uio.hand != 0 && uio.hand != 1) || uio.block_hit.direction < 0 || uio.block_hit.direction > 5 {
+        return true
+    }
+    let .Some(s) = srv.sessions.get_view(conn_raw) else { return false }
+    let slot = wi_held_slot_index(s, uio.hand)
+    let held = s.inventory.slots[slot]
+    let fuel = !xb_menu.is_empty(held) && item_name_by_id(srv, held.item_id) == "minecraft:glowstone"
+    let chargeable = s6_prop_i32(srv, state, "charges") < RESPAWN_ANCHOR_MAX_CHARGES
+    // Only the main hand falls through to useWithoutItem. Leave the main
+    // item's use-on path available when offhand fuel takes precedence.
+    if uio.hand == 1 && (!fuel || !chargeable) {
+        return false
+    }
+    if uio.hand == 0 && !fuel && chargeable {
+        let off = s.inventory.slots[xb_menu.SLOT_OFFHAND]
+        if !xb_menu.is_empty(off) && item_name_by_id(srv, off.item_id) == "minecraft:glowstone" {
+            return false
+        }
+    }
+    let conn = s.conn_id
+    let item = if fuel { "minecraft:glowstone" } else { "" }
+    // A bad respawn point is an environmental explosion, not player-owned.
+    match respawn_anchor_use_in_dim(mut srv, dim, pos, -1i32, item) {
+        .Ignored => false,
+        .Charged => {
+            let .Some(actor) = srv.sessions.remove(conn_raw) else { return true }
+            adv_on_block_use_session(mut srv, actor, pos, actor.inventory.slots[slot], true, false)
+            adv_on_item_used_on_block_session(mut srv, actor, pos, actor.inventory.slots[slot])
+            uo_consume_one(mut srv, mut actor, slot)
+            srv.sessions.insert(conn_raw, move actor)
+            uo_sound(mut srv, "minecraft:block.respawn_anchor.charge", pos, 1.0f32)
+            true
+        },
+        .SpawnSet => {
+            let world = dim_of_code(dim)
+            if srv.stage7.respawn_points.lookup(conn_raw) is .Some(old) {
+                if old.0 == world && old.1 == pos.x && old.2 == pos.y && old.3 == pos.z {
+                    return true
+                }
+            }
+            srv.stage7.respawn_points.insert(conn_raw, (world, pos.x, pos.y, pos.z, 0.0f32))
+            let _ = srv.stage7.respawn_forced.remove(conn_raw)
+            let _ = send_system_chat(mut srv, conn, "block.minecraft.set_spawn", .None, true)
+            uo_sound(mut srv, "minecraft:block.respawn_anchor.set_spawn", pos, 1.0f32)
+            true
+        },
+        .Detonated => true,
+    }
+}

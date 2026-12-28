@@ -1,0 +1,1029 @@
+/// Opt-in marked HUD markup parser emitting MC 26.4.1 (protocol 779) text component NBT.
+///
+/// Only inputs prefixed with byte `0x1E` followed by `"xb:"` are parsed; every
+/// other input is returned unchanged as `xb_nbt.NbtTag.String`.
+namespace xb_proto
+
+priv const MARKER_BYTE: u8 = 30u8
+priv const MAX_PARSE_DEPTH: u64 = 32u64
+
+@derive(Eq, Show)
+priv enum StyledClickEvent {
+    RunCommand(str),
+    SuggestCommand(str),
+    OpenUrl(str),
+    OpenFile(str),
+    CopyToClipboard(str),
+    ChangePage(i32),
+}
+
+priv struct StyledStyle {
+    color: Option<StyledColor>,
+    shadow_color: Option<i32>,
+    bold: Option<bool>,
+    italic: Option<bool>,
+    underlined: Option<bool>,
+    strikethrough: Option<bool>,
+    obfuscated: Option<bool>,
+    click_event: Option<StyledClickEvent>,
+    hover_text: Option<xb_nbt.NbtTag>,
+    insertion: Option<str>,
+    font: Option<str>,
+}
+
+priv fn clone_opt_str(o: Option<str>) -> Option<str> {
+    match o {
+        .Some(s) => .Some(s.clone()),
+        .None => .None,
+    }
+}
+
+priv fn clone_opt_tag(o: Option<xb_nbt.NbtTag>) -> Option<xb_nbt.NbtTag> {
+    match o {
+        .Some(t) => .Some(xb_nbt.clone_tag(t)),
+        .None => .None,
+    }
+}
+
+priv fn clone_click_event(ev: StyledClickEvent) -> StyledClickEvent {
+    match ev {
+        .RunCommand(s) => .RunCommand(s.clone()),
+        .SuggestCommand(s) => .SuggestCommand(s.clone()),
+        .OpenUrl(s) => .OpenUrl(s.clone()),
+        .OpenFile(s) => .OpenFile(s.clone()),
+        .CopyToClipboard(s) => .CopyToClipboard(s.clone()),
+        .ChangePage(p) => .ChangePage(p),
+    }
+}
+
+priv fn clone_opt_click(o: Option<StyledClickEvent>) -> Option<StyledClickEvent> {
+    match o {
+        .Some(ev) => .Some(clone_click_event(ev)),
+        .None => .None,
+    }
+}
+
+priv fn clone_head_spec(h: StyledHeadSpec) -> StyledHeadSpec {
+    StyledHeadSpec {
+        name: clone_opt_str(h.name),
+        id: h.id,
+        hat: h.hat,
+    }
+}
+
+priv fn clone_style(s: StyledStyle) -> StyledStyle {
+    StyledStyle {
+        color: s.color,
+        shadow_color: s.shadow_color,
+        bold: s.bold,
+        italic: s.italic,
+        underlined: s.underlined,
+        strikethrough: s.strikethrough,
+        obfuscated: s.obfuscated,
+        click_event: clone_opt_click(s.click_event),
+        hover_text: clone_opt_tag(s.hover_text),
+        insertion: clone_opt_str(s.insertion),
+        font: clone_opt_str(s.font),
+    }
+}
+
+priv fn opt_str_eq(a: Option<str>, b: Option<str>) -> bool {
+    match (a, b) {
+        (.Some(x), .Some(y)) => x == y,
+        (.None, .None) => true,
+        _ => false,
+    }
+}
+
+priv fn opt_tag_eq(a: Option<xb_nbt.NbtTag>, b: Option<xb_nbt.NbtTag>) -> bool {
+    match (a, b) {
+        (.Some(x), .Some(y)) => xb_nbt.eq_tag(x, y),
+        (.None, .None) => true,
+        _ => false,
+    }
+}
+
+priv fn click_event_eq(a: StyledClickEvent, b: StyledClickEvent) -> bool {
+    match (a, b) {
+        (.RunCommand(x), .RunCommand(y)) => x == y,
+        (.SuggestCommand(x), .SuggestCommand(y)) => x == y,
+        (.OpenUrl(x), .OpenUrl(y)) => x == y,
+        (.OpenFile(x), .OpenFile(y)) => x == y,
+        (.CopyToClipboard(x), .CopyToClipboard(y)) => x == y,
+        (.ChangePage(x), .ChangePage(y)) => x == y,
+        _ => false,
+    }
+}
+
+priv fn opt_click_eq(a: Option<StyledClickEvent>, b: Option<StyledClickEvent>) -> bool {
+    match (a, b) {
+        (.Some(x), .Some(y)) => click_event_eq(x, y),
+        (.None, .None) => true,
+        _ => false,
+    }
+}
+
+priv fn styles_eq(a: StyledStyle, b: StyledStyle) -> bool {
+    a.color == b.color
+        && a.shadow_color == b.shadow_color
+        && a.bold == b.bold
+        && a.italic == b.italic
+        && a.underlined == b.underlined
+        && a.strikethrough == b.strikethrough
+        && a.obfuscated == b.obfuscated
+        && opt_click_eq(a.click_event, b.click_event)
+        && opt_tag_eq(a.hover_text, b.hover_text)
+        && opt_str_eq(a.insertion, b.insertion)
+        && opt_str_eq(a.font, b.font)
+}
+
+priv fn StyledStyle.empty() -> StyledStyle {
+    StyledStyle {
+        color: .None,
+        shadow_color: .None,
+        bold: .None,
+        italic: .None,
+        underlined: .None,
+        strikethrough: .None,
+        obfuscated: .None,
+        click_event: .None,
+        hover_text: .None,
+        insertion: .None,
+        font: .None,
+    }
+}
+
+priv fn StyledStyle.is_empty(s: StyledStyle) -> bool {
+    s.color.is_none()
+        && s.shadow_color.is_none()
+        && s.bold.is_none()
+        && s.italic.is_none()
+        && s.underlined.is_none()
+        && s.strikethrough.is_none()
+        && s.obfuscated.is_none()
+        && s.click_event.is_none()
+        && s.hover_text.is_none()
+        && s.insertion.is_none()
+        && s.font.is_none()
+}
+
+priv enum StyledContent {
+    Text(str),
+    Sprite { atlas: str, sprite: str },
+    PlayerHead { profile: StyledHeadSpec },
+    Translatable(str),
+}
+
+priv struct StyledNode {
+    content: StyledContent,
+    style: StyledStyle,
+}
+
+priv struct StyledFrame {
+    style: StyledStyle,
+    family: str,
+    color_key: str,
+    has_gradient: bool,
+    grad_colors: Vec<u32>,
+    grad_phase: f64,
+    grad_start: u64,
+}
+
+priv fn has_rich_marker(text: str) -> bool {
+    text.len() >= 4u64
+        && text.byte(0u64) == MARKER_BYTE
+        && text.byte(1u64) == 120u8
+        && text.byte(2u64) == 98u8
+        && text.byte(3u64) == 58u8
+}
+
+priv fn scalar_count(s: str) -> u64 {
+    let count: u64 = 0u64
+    let n = s.len()
+    loop (pos: u64 = 0u64) {
+        if pos >= n { break count }
+        let d = std.text.decode_char(s, pos)
+        let step = if d.len == 0u64 { 1u64 } else { d.len }
+        count += 1u64
+        continue(pos + step)
+    }
+}
+
+priv fn pop_frame(mut stack: Vec<StyledFrame>) -> Option<StyledFrame> {
+    try {
+        .Some(stack.pop()?)
+    } catch {
+        NotFound => .None,
+    }
+}
+
+priv fn pop_node(mut nodes: Vec<StyledNode>) -> Option<StyledNode> {
+    try {
+        .Some(nodes.pop()?)
+    } catch {
+        NotFound => .None,
+    }
+}
+
+priv fn push_text_node(mut nodes: Vec<StyledNode>, move text: str, move style: StyledStyle) {
+    if text.is_empty() {
+        return
+    }
+    nodes.push(StyledNode {
+        content: .Text(move text),
+        style: move style,
+    })
+}
+
+priv fn push_sprite_node(mut nodes: Vec<StyledNode>, move atlas: str, move sprite: str) {
+    nodes.push(StyledNode {
+        content: .Sprite { atlas: move atlas, sprite: move sprite },
+        style: StyledStyle.empty(),
+    })
+}
+
+priv fn push_head_node(mut nodes: Vec<StyledNode>, move profile: StyledHeadSpec) {
+    nodes.push(StyledNode {
+        content: .PlayerHead { profile: move profile },
+        style: StyledStyle.empty(),
+    })
+}
+
+priv fn push_translatable_node(mut nodes: Vec<StyledNode>, move key: str, move style: StyledStyle) {
+    nodes.push(StyledNode {
+        content: .Translatable(move key),
+        style: move style,
+    })
+}
+
+priv fn flush_lit_buf(mut buf: std.bytes.Bytes, mut nodes: Vec<StyledNode>, move style: StyledStyle) {
+    if !buf.is_empty() {
+        let s_opt: Option<str> = try { Option.Some(std.text.from_utf8_slice(buf.view_of())?) } catch {
+            std.Malformed { .. } => Option.None,
+        }
+        buf.clear()
+        if s_opt is .Some(s) {
+            push_text_node(mut nodes, move s, move style)
+        }
+    }
+}
+
+/// Repaints text nodes in `nodes[start..]` per Unicode scalar (never splitting UTF-8).
+/// Nodes that already carry an explicit color keep it while still advancing the ramp.
+priv fn repaint_gradient(mut nodes: Vec<StyledNode>, start: u64, colors: [u32], phase: f64) {
+    if colors.len() < 2u64 || start >= nodes.len() {
+        return
+    }
+    let total: u64 = 0u64
+    for i in start..nodes.len() {
+        if nodes.get_view(i) is .Some(item) {
+            match item.content {
+                .Text(txt) => {
+                    total += scalar_count(txt)
+                },
+                _ => {},
+            }
+        }
+    }
+    if total == 0u64 {
+        return
+    }
+    let denom: f64 = if total > 1u64 { (total - 1u64).to_f64() } else { 1.0 }
+    let tail_len = nodes.len() - start
+    let rev_tail: Vec<StyledNode> = Vec.with_capacity(tail_len)
+    for _ in 0u64..tail_len {
+        match pop_node(mut nodes) {
+            .Some(item) => rev_tail.push(move item),
+            .None => {},
+        }
+    }
+    let offset: u64 = 0u64
+    while !rev_tail.is_empty() {
+        let .Some(node) = pop_node(mut rev_tail) else { break }
+        let StyledNode { content, style } = node
+        match content {
+            .Text(txt) => {
+                let n = scalar_count(txt)
+                if n == 0u64 || style.color.is_some() {
+                    nodes.push(StyledNode { content: .Text(move txt), style: move style })
+                    offset += n
+                } else if n == 1u64 {
+                    let st = clone_style(style)
+                    st.color = .Some(StyledColor.from_rgb(lerp_gradient_rgb_phase(colors, offset.to_f64() / denom, phase)))
+                    nodes.push(StyledNode { content: .Text(move txt), style: move st })
+                    offset += 1u64
+                } else {
+                    let tlen = txt.len()
+                    let pos: u64 = 0u64
+                    let idx: u64 = 0u64
+                    while pos < tlen {
+                        let d = std.text.decode_char(txt, pos)
+                        let step = if d.len == 0u64 { 1u64 } else { d.len }
+                        let end_pos = if pos + step > tlen { tlen } else { pos + step }
+                        let st = clone_style(style)
+                        let frac = (offset + idx).to_f64() / denom
+                        st.color = .Some(StyledColor.from_rgb(lerp_gradient_rgb_phase(colors, frac, phase)))
+                        nodes.push(StyledNode { content: .Text(txt[pos..end_pos].clone()), style: move st })
+                        pos = end_pos
+                        idx += 1u64
+                    }
+                    offset += n
+                }
+            },
+            other => {
+                nodes.push(StyledNode { content: move other, style: move style })
+            },
+        }
+    }
+}
+
+priv fn close_to(mut stack: Vec<StyledFrame>, mut nodes: Vec<StyledNode>, keep: u64) {
+    let floor = if keep < 1u64 { 1u64 } else { keep }
+    while stack.len() > floor {
+        match pop_frame(mut stack) {
+            .Some(frame) => {
+                if frame.has_gradient {
+                    repaint_gradient(mut nodes, frame.grad_start, frame.grad_colors.view_of(), frame.grad_phase)
+                }
+            },
+            .None => { break },
+        }
+    }
+}
+
+priv fn decoration_family(name: str) -> str {
+    match name {
+        "b" => "bold",
+        "bold" => "bold",
+        "i" => "italic",
+        "em" => "italic",
+        "italic" => "italic",
+        "u" => "underlined",
+        "underlined" => "underlined",
+        "st" => "strikethrough",
+        "strikethrough" => "strikethrough",
+        "obf" => "obfuscated",
+        "obfuscated" => "obfuscated",
+        _ => "",
+    }
+}
+
+priv fn closing_tag_family_and_key(raw_name: str) -> (str, str) {
+    let name = ascii_lower_str(raw_name.trim())
+    let base = if name.len() > 1u64 && name.byte(0u64) == 33u8 {
+        name[1u64..name.len()].clone()
+    } else {
+        name.clone()
+    }
+    let dec = decoration_family(base)
+    if !dec.is_empty() {
+        return (move dec, "")
+    }
+    match name {
+        "shadow" => ("shadow", ""),
+        "!shadow" => ("shadow", ""),
+        "gradient" => ("gradient", ""),
+        "click" => ("click", ""),
+        "hover" => ("hover", ""),
+        "font" => ("font", ""),
+        "insert" => ("insertion", ""),
+        "insertion" => ("insertion", ""),
+        "color" => ("color", ""),
+        "c" => ("color", ""),
+        "colour" => ("color", ""),
+        _ => {
+            if parse_styled_color(name) is .Some(col) {
+                ("color", col.to_nbt_str())
+            } else {
+                ("", "")
+            }
+        },
+    }
+}
+
+priv fn handle_close_tag(
+    mut stack: Vec<StyledFrame>,
+    mut nodes: Vec<StyledNode>,
+    raw: str,
+) -> bool {
+    let body = raw[1u64..raw.len()].clone()
+    if body.trim().is_empty() {
+        let keep = if stack.len() > 1u64 { stack.len() - 1u64 } else { 1u64 }
+        close_to(mut stack, mut nodes, keep)
+        return true
+    }
+    let name_part = match find_ascii_byte(body, 58u8, 0u64) {
+        .Some(c) => body[0u64..c].clone(),
+        .None => body,
+    }
+    let (family, color_key) = closing_tag_family_and_key(name_part)
+    if family.is_empty() {
+        return false
+    }
+    let found: Option<u64> = .None
+    if !color_key.is_empty() {
+        let idx = stack.len()
+        while idx > 1u64 {
+            idx -= 1u64
+            if stack.get_view(idx) is .Some(f) {
+                if f.family == "color" && f.color_key == color_key {
+                    found = .Some(idx)
+                    break
+                }
+            }
+        }
+    } else {
+        let idx = stack.len()
+        while idx > 1u64 {
+            idx -= 1u64
+            if stack.get_view(idx) is .Some(f) {
+                if f.family == family {
+                    found = .Some(idx)
+                    break
+                }
+            }
+        }
+    }
+    if found is .Some(k) {
+        close_to(mut stack, mut nodes, k)
+    }
+    true
+}
+
+priv fn push_frame(mut stack: Vec<StyledFrame>, move style: StyledStyle, move family: str) {
+    stack.push(StyledFrame {
+        style: move style,
+        family: move family,
+        color_key: "",
+        has_gradient: false,
+        grad_colors: [],
+        grad_phase: 0.0,
+        grad_start: 0u64,
+    })
+}
+
+priv fn push_color_frame(mut stack: Vec<StyledFrame>, move style: StyledStyle, move color_key: str) {
+    stack.push(StyledFrame {
+        style: move style,
+        family: "color",
+        color_key: move color_key,
+        has_gradient: false,
+        grad_colors: [],
+        grad_phase: 0.0,
+        grad_start: 0u64,
+    })
+}
+
+priv fn push_decoration_frame(
+    mut stack: Vec<StyledFrame>,
+    move style: StyledStyle,
+    family: str,
+    val: bool,
+) {
+    let st = move style
+    match family {
+        "bold" => { st.bold = .Some(val) },
+        "italic" => { st.italic = .Some(val) },
+        "underlined" => { st.underlined = .Some(val) },
+        "strikethrough" => { st.strikethrough = .Some(val) },
+        _ => { st.obfuscated = .Some(val) },
+    }
+    push_frame(mut stack, move st, family.clone())
+}
+
+priv fn push_gradient_frame(
+    mut stack: Vec<StyledFrame>,
+    move base_style: StyledStyle,
+    move colors: Vec<u32>,
+    phase: f64,
+    start: u64,
+) {
+    let st = move base_style
+    st.color = .None
+    stack.push(StyledFrame {
+        style: move st,
+        family: "gradient",
+        color_key: "",
+        has_gradient: true,
+        grad_colors: move colors,
+        grad_phase: phase,
+        grad_start: start,
+    })
+}
+
+/// Applies an opening tag. Returns `false` when the tag is unknown or malformed
+/// so the caller preserves `<raw>` verbatim as literal text.
+priv fn handle_open_tag(
+    mut stack: Vec<StyledFrame>,
+    mut nodes: Vec<StyledNode>,
+    raw: str,
+    depth: u64,
+) -> bool {
+    let colon_opt = find_ascii_byte(raw, 58u8, 0u64)
+    let name_raw = match colon_opt {
+        .Some(c) => raw[0u64..c].clone(),
+        .None => raw.clone(),
+    }
+    let name = ascii_lower_str(name_raw)
+    let has_arg = colon_opt.is_some()
+    let arg_raw = match colon_opt {
+        .Some(c) => raw[(c + 1u64)..raw.len()].clone(),
+        .None => "",
+    }
+    let top_style = match stack.get_view(stack.len() - 1u64) {
+        .Some(top_frame) => clone_style(top_frame.style),
+        .None => { return false },
+    }
+
+    if !has_arg {
+        match name {
+            "reset" => {
+                close_to(mut stack, mut nodes, 1u64)
+                return true
+            },
+            "newline" => {
+                push_text_node(mut nodes, "\n", StyledStyle.empty())
+                return true
+            },
+            "br" => {
+                push_text_node(mut nodes, "\n", StyledStyle.empty())
+                return true
+            },
+            "!shadow" => {
+                let st = move top_style
+                st.shadow_color = .Some(0i32)
+                push_frame(mut stack, move st, "shadow")
+                return true
+            },
+            _ => {
+                if name.len() > 1u64 && name.byte(0u64) == 33u8 {
+                    let dec_neg = decoration_family(name[1u64..name.len()].clone())
+                    if !dec_neg.is_empty() {
+                        push_decoration_frame(mut stack, move top_style, dec_neg, false)
+                        return true
+                    }
+                    return false
+                }
+                let dec = decoration_family(name)
+                if !dec.is_empty() {
+                    push_decoration_frame(mut stack, move top_style, dec, true)
+                    return true
+                }
+                if parse_styled_color(raw) is .Some(col) {
+                    let key = col.to_nbt_str()
+                    let st = move top_style
+                    st.color = .Some(col)
+                    push_color_frame(mut stack, move st, move key)
+                    return true
+                }
+                return false
+            },
+        }
+    }
+
+    let dec_arg = decoration_family(name)
+    if !dec_arg.is_empty() {
+        let .Some(bval) = parse_styled_bool(arg_raw) else { return false }
+        push_decoration_frame(mut stack, move top_style, dec_arg, bval)
+        return true
+    }
+
+    match name {
+        "color" => {
+            let .Some(col) = parse_styled_color(arg_raw) else { return false }
+            let key = col.to_nbt_str()
+            let st = move top_style
+            st.color = .Some(col)
+            push_color_frame(mut stack, move st, move key)
+            true
+        },
+        "c" => {
+            let .Some(col) = parse_styled_color(arg_raw) else { return false }
+            let key = col.to_nbt_str()
+            let st = move top_style
+            st.color = .Some(col)
+            push_color_frame(mut stack, move st, move key)
+            true
+        },
+        "colour" => {
+            let .Some(col) = parse_styled_color(arg_raw) else { return false }
+            let key = col.to_nbt_str()
+            let st = move top_style
+            st.color = .Some(col)
+            push_color_frame(mut stack, move st, move key)
+            true
+        },
+        "gradient" => {
+            let .Some((colors, phase)) = parse_gradient_spec(arg_raw) else { return false }
+            push_gradient_frame(mut stack, move top_style, move colors, phase, nodes.len())
+            true
+        },
+        "shadow" => {
+            let .Some(argb) = parse_shadow_argb(arg_raw) else { return false }
+            let st = move top_style
+            st.shadow_color = .Some(argb)
+            push_frame(mut stack, move st, "shadow")
+            true
+        },
+        "sprite" => {
+            let .Some((atlas, sprite)) = parse_sprite_spec(arg_raw) else { return false }
+            push_sprite_node(mut nodes, move atlas, move sprite)
+            true
+        },
+        "head" => {
+            let .Some(spec) = parse_head_spec(arg_raw) else { return false }
+            push_head_node(mut nodes, move spec)
+            true
+        },
+        "lang" => {
+            if arg_raw.trim().is_empty() { return false }
+            let key = unquote_styled_arg(arg_raw)
+            if key.is_empty() { return false }
+            push_translatable_node(mut nodes, move key, move top_style)
+            true
+        },
+        "translatable" => {
+            if arg_raw.trim().is_empty() { return false }
+            let key = unquote_styled_arg(arg_raw)
+            if key.is_empty() { return false }
+            push_translatable_node(mut nodes, move key, move top_style)
+            true
+        },
+        "font" => {
+            let .Some(fid) = parse_resource_id(arg_raw) else { return false }
+            let st = move top_style
+            st.font = .Some(move fid)
+            push_frame(mut stack, move st, "font")
+            true
+        },
+        "insert" => {
+            if arg_raw.trim().is_empty() { return false }
+            let ins = unquote_styled_arg(arg_raw)
+            if ins.is_empty() { return false }
+            let st = move top_style
+            st.insertion = .Some(move ins)
+            push_frame(mut stack, move st, "insertion")
+            true
+        },
+        "insertion" => {
+            if arg_raw.trim().is_empty() { return false }
+            let ins = unquote_styled_arg(arg_raw)
+            if ins.is_empty() { return false }
+            let st = move top_style
+            st.insertion = .Some(move ins)
+            push_frame(mut stack, move st, "insertion")
+            true
+        },
+        "click" => {
+            let .Some(sep) = find_ascii_byte(arg_raw, 58u8, 0u64) else { return false }
+            let action = ascii_lower_str(arg_raw[0u64..sep].trim())
+            let val_raw = arg_raw[(sep + 1u64)..arg_raw.len()].clone()
+            if val_raw.trim().is_empty() { return false }
+            let val = unquote_styled_arg(val_raw)
+            let ev: StyledClickEvent = match action {
+                "run_command" => .RunCommand(move val),
+                "suggest_command" => .SuggestCommand(move val),
+                "open_url" => .OpenUrl(move val),
+                "open_file" => .OpenFile(move val),
+                "copy_to_clipboard" => .CopyToClipboard(move val),
+                "change_page" => {
+                    let .Some(page) = parse_positive_i32(val) else { return false }
+                    .ChangePage(page)
+                },
+                _ => { return false },
+            }
+            let st = move top_style
+            st.click_event = .Some(move ev)
+            push_frame(mut stack, move st, "click")
+            true
+        },
+        "hover" => {
+            let .Some(sep) = find_ascii_byte(arg_raw, 58u8, 0u64) else { return false }
+            let action = ascii_lower_str(arg_raw[0u64..sep].trim())
+            if action != "show_text" { return false }
+            let val_raw = arg_raw[(sep + 1u64)..arg_raw.len()].clone()
+            if val_raw.trim().is_empty() { return false }
+            let val = unquote_styled_arg(val_raw)
+            let htag = if depth >= MAX_PARSE_DEPTH {
+                xb_nbt.NbtTag.String(move val)
+            } else {
+                parse_markup_to_nbt_depth(val, depth + 1u64)
+            }
+            let st = move top_style
+            st.hover_text = .Some(move htag)
+            push_frame(mut stack, move st, "hover")
+            true
+        },
+        _ => false,
+    }
+}
+
+/// Scans forward from `open_idx + 1` for a tag-closing `>` while honoring quotes
+/// and escaped quote/backslash sequences. Returns `None` if EOF or an unquoted `<` is reached first.
+priv fn find_tag_end(s: str, open_idx: u64) -> Option<u64> {
+    let n = s.len()
+    let quote: u8 = 0u8
+    loop (j: u64 = open_idx + 1u64) {
+        if j >= n { break .None }
+        let b = s.byte(j)
+        if quote == 0u8 {
+            if b == 39u8 || b == 34u8 {
+                quote = b
+            } else if b == 60u8 {
+                break .None
+            } else if b == 62u8 {
+                break .Some(j)
+            }
+            continue(j + 1u64)
+        } else if b == 92u8 && j + 1u64 < n && (s.byte(j + 1u64) == quote || s.byte(j + 1u64) == 92u8) {
+            continue(j + 2u64)
+        } else {
+            if b == quote {
+                quote = 0u8
+            }
+            continue(j + 1u64)
+        }
+    }
+}
+
+priv fn is_ascii_ws(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8
+}
+
+priv fn coalesce_text_nodes(move raw_nodes: Vec<StyledNode>) -> Vec<StyledNode> {
+    let out: Vec<StyledNode> = Vec.with_capacity(raw_nodes.len())
+    let pending_buf = std.bytes.Bytes.new()
+    let pending_style = StyledStyle.empty()
+    let has_pending = false
+    for i in 0u64..raw_nodes.len() {
+        if raw_nodes.get_view(i) is .Some(n) {
+            match n.content {
+                .Text(txt) => {
+                    if has_pending && styles_eq(n.style, pending_style) {
+                        pending_buf.push_str(txt)
+                    } else {
+                        if has_pending {
+                            flush_lit_buf(mut pending_buf, mut out, clone_style(pending_style))
+                        }
+                        pending_buf.push_str(txt)
+                        pending_style = clone_style(n.style)
+                        has_pending = true
+                    }
+                },
+                .Sprite { atlas, sprite } => {
+                    if has_pending {
+                        flush_lit_buf(mut pending_buf, mut out, clone_style(pending_style))
+                        has_pending = false
+                    }
+                    push_sprite_node(mut out, atlas.clone(), sprite.clone())
+                },
+                .PlayerHead { profile } => {
+                    if has_pending {
+                        flush_lit_buf(mut pending_buf, mut out, clone_style(pending_style))
+                        has_pending = false
+                    }
+                    push_head_node(mut out, clone_head_spec(profile))
+                },
+                .Translatable(key) => {
+                    if has_pending {
+                        flush_lit_buf(mut pending_buf, mut out, clone_style(pending_style))
+                        has_pending = false
+                    }
+                    push_translatable_node(mut out, key.clone(), clone_style(n.style))
+                },
+            }
+        }
+    }
+    if has_pending {
+        flush_lit_buf(mut pending_buf, mut out, move pending_style)
+    }
+    out
+}
+
+priv fn apply_style_to_nbt(style: StyledStyle, mut comp: xb_nbt.NbtCompound) {
+    if style.color is .Some(col) {
+        comp.put_str("color", col.to_nbt_str())
+    }
+    if style.shadow_color is .Some(argb) {
+        comp.put_int("shadow_color", argb)
+    }
+    if style.bold is .Some(b) {
+        comp.put_bool("bold", b)
+    }
+    if style.italic is .Some(it) {
+        comp.put_bool("italic", it)
+    }
+    if style.underlined is .Some(u) {
+        comp.put_bool("underlined", u)
+    }
+    if style.strikethrough is .Some(st) {
+        comp.put_bool("strikethrough", st)
+    }
+    if style.obfuscated is .Some(ob) {
+        comp.put_bool("obfuscated", ob)
+    }
+    if style.click_event is .Some(ev) {
+        let ce = xb_nbt.NbtCompound.new()
+        match ev {
+            .RunCommand(cmd) => {
+                ce.put_str("action", "run_command")
+                ce.put_str("command", cmd.clone())
+            },
+            .SuggestCommand(cmd) => {
+                ce.put_str("action", "suggest_command")
+                ce.put_str("command", cmd.clone())
+            },
+            .OpenUrl(url) => {
+                ce.put_str("action", "open_url")
+                ce.put_str("url", url.clone())
+            },
+            .OpenFile(path) => {
+                ce.put_str("action", "open_file")
+                ce.put_str("path", path.clone())
+            },
+            .CopyToClipboard(val) => {
+                ce.put_str("action", "copy_to_clipboard")
+                ce.put_str("value", val.clone())
+            },
+            .ChangePage(page) => {
+                ce.put_str("action", "change_page")
+                ce.put_int("page", page)
+            },
+        }
+        comp.put_compound("click_event", move ce)
+    }
+    if style.hover_text is .Some(htag) {
+        let he = xb_nbt.NbtCompound.new()
+        he.put_str("action", "show_text")
+        he.insert("value", xb_nbt.clone_tag(htag))
+        comp.put_compound("hover_event", move he)
+    }
+    if style.insertion is .Some(ins) {
+        comp.put_str("insertion", ins.clone())
+    }
+    if style.font is .Some(f) {
+        comp.put_str("font", f.clone())
+    }
+}
+
+priv fn node_to_nbt(node: StyledNode) -> xb_nbt.NbtTag {
+    match node.content {
+        .Text(txt) => {
+            if node.style.is_empty() {
+                return .String(txt.clone())
+            }
+            let comp = xb_nbt.NbtCompound.new()
+            comp.put_str("text", txt.clone())
+            apply_style_to_nbt(node.style, mut comp)
+            .Compound(move comp)
+        },
+        .Sprite { atlas, sprite } => {
+            let comp = xb_nbt.NbtCompound.new()
+            if atlas != "minecraft:blocks" {
+                comp.put_str("atlas", atlas.clone())
+            }
+            comp.put_str("sprite", sprite.clone())
+            apply_style_to_nbt(node.style, mut comp)
+            .Compound(move comp)
+        },
+        .PlayerHead { profile } => {
+            let comp = xb_nbt.NbtCompound.new()
+            let pcomp = xb_nbt.NbtCompound.new()
+            if profile.name is .Some(pname) {
+                pcomp.put_str("name", pname.clone())
+            }
+            if profile.id is .Some(words) {
+                let ia = Vec.with_capacity<i32>(4u64)
+                ia.push(words.w0)
+                ia.push(words.w1)
+                ia.push(words.w2)
+                ia.push(words.w3)
+                pcomp.put_int_array("id", move ia)
+            }
+            comp.put_compound("player", move pcomp)
+            if !profile.hat {
+                comp.put_bool("hat", false)
+            }
+            apply_style_to_nbt(node.style, mut comp)
+            .Compound(move comp)
+        },
+        .Translatable(key) => {
+            let comp = xb_nbt.NbtCompound.new()
+            comp.put_str("translate", key.clone())
+            apply_style_to_nbt(node.style, mut comp)
+            .Compound(move comp)
+        },
+    }
+}
+
+priv fn parse_markup_to_nbt_depth(input: str, depth: u64) -> xb_nbt.NbtTag {
+    if input.is_empty() || depth > MAX_PARSE_DEPTH {
+        return .String(input.clone())
+    }
+    let stack: Vec<StyledFrame> = []
+    push_frame(mut stack, StyledStyle.empty(), "")
+    let nodes: Vec<StyledNode> = []
+    let lit = std.bytes.Bytes.new()
+    let n = input.len()
+    let i: u64 = 0u64
+
+    while i < n {
+        let b = input.byte(i)
+        if b == 92u8 && i + 1u64 < n {
+            let next_b = input.byte(i + 1u64)
+            if next_b == 60u8 || next_b == 92u8 {
+                lit.push_byte(next_b)
+                i += 2u64
+                continue
+            }
+            lit.push_byte(b)
+            i += 1u64
+            continue
+        }
+        if b == 60u8 {
+            let .Some(end_idx) = find_tag_end(input, i) else {
+                lit.push_byte(b)
+                i += 1u64
+                continue
+            }
+            if end_idx == i + 1u64 {
+                lit.push_str("<>")
+                i = end_idx + 1u64
+                continue
+            }
+            let first_inner = input.byte(i + 1u64)
+            if is_ascii_ws(first_inner) {
+                lit.push_byte(b)
+                i += 1u64
+                continue
+            }
+            let cur_style = match stack.get_view(stack.len() - 1u64) {
+                .Some(f) => clone_style(f.style),
+                .None => StyledStyle.empty(),
+            }
+            let raw = input[(i + 1u64)..end_idx].clone()
+            let recognized = if raw.byte(0u64) == 47u8 {
+                flush_lit_buf(mut lit, mut nodes, clone_style(cur_style))
+                handle_close_tag(mut stack, mut nodes, raw)
+            } else {
+                flush_lit_buf(mut lit, mut nodes, clone_style(cur_style))
+                handle_open_tag(mut stack, mut nodes, raw, depth)
+            }
+            if !recognized {
+                lit.push_byte(60u8)
+                lit.push_str(raw)
+                lit.push_byte(62u8)
+            }
+            i = end_idx + 1u64
+            continue
+        }
+        if b < 128u8 {
+            lit.push_byte(b)
+            i += 1u64
+        } else {
+            let d = std.text.decode_char(input, i)
+            let step = if d.len == 0u64 { 1u64 } else { d.len }
+            let end_pos = if i + step > n { n } else { i + step }
+            for k in i..end_pos {
+                lit.push_byte(input.byte(k))
+            }
+            i = end_pos
+        }
+    }
+
+    let final_style = match stack.get_view(stack.len() - 1u64) {
+        .Some(f) => clone_style(f.style),
+        .None => StyledStyle.empty(),
+    }
+    flush_lit_buf(mut lit, mut nodes, move final_style)
+    close_to(mut stack, mut nodes, 1u64)
+
+    let merged = coalesce_text_nodes(move nodes)
+    if merged.is_empty() {
+        return .String("")
+    }
+    if merged.len() == 1u64 {
+        let .Some(only) = merged.get_view(0u64) else { return .String("") }
+        return node_to_nbt(only)
+    }
+    let root = xb_nbt.NbtCompound.new()
+    root.put_str("text", "")
+    let extras = xb_nbt.NbtList.with_capacity(merged.len())
+    for idx in 0u64..merged.len() {
+        if merged.get_view(idx) is .Some(item) {
+            extras.push(node_to_nbt(item))
+        }
+    }
+    root.put_list("extra", move extras)
+    .Compound(move root)
+}
+
+/// Converts `text` into an MC 26.4.1 (protocol 779) NBT text component.
+/// Only strings prefixed with byte `0x1E` + `"xb:"` are parsed as markup;
+/// unmarked strings are always returned verbatim as `xb_nbt.NbtTag.String`.
+pub fn styled_text_nbt(text: str) -> xb_nbt.NbtTag {
+    if !has_rich_marker(text) {
+        return .String(text.clone())
+    }
+    parse_markup_to_nbt_depth(text[4u64..text.len()].clone(), 0u64)
+}

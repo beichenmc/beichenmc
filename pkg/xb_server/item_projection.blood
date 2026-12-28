@@ -1,0 +1,957 @@
+/// Shared item stack projection, component-patch clearing/identity, count
+/// normalization, and wire-stack equality helpers for live inventory, bundle,
+/// and block-entity item paths.
+namespace xb_server
+
+pub const IP_MAX_COMPONENT_COUNT: u8 = 99u8
+
+// ---------------------------------------------------------------------------
+// Component key and patch clearing helpers
+// ---------------------------------------------------------------------------
+
+/// Normalizes a component patch key to its canonical added form (`minecraft:<id>`
+/// without any leading `!` removal prefix).
+pub fn ip_canonical_component_key(key: str) -> str {
+    let bare = if key.starts_with("!") {
+        key[1u64..key.len()].clone()
+    } else {
+        key.clone()
+    }
+    if bare.contains(":") {
+        bare
+    } else {
+        "minecraft:$bare"
+    }
+}
+
+/// Inserts or replaces an added component and clears any matching `!` removal marker.
+pub fn ip_set_component(
+    mut comps: xb_nbt.NbtCompound,
+    key: str,
+    move tag: xb_nbt.NbtTag,
+) {
+    let canon = ip_canonical_component_key(key)
+    let _ = comps.remove("!$canon")
+    comps.insert(move canon, move tag)
+}
+
+/// Records an explicit `!` component removal and clears any matching added entry.
+pub fn ip_remove_component(mut comps: xb_nbt.NbtCompound, key: str) {
+    let canon = ip_canonical_component_key(key)
+    let _ = comps.remove(canon)
+    comps.insert("!$canon", .Compound(xb_nbt.NbtCompound.new()))
+}
+
+/// Drops both added and removed entries for `key` (reverts to the item prototype default).
+pub fn ip_clear_component(mut comps: xb_nbt.NbtCompound, key: str) {
+    let canon = ip_canonical_component_key(key)
+    let _ = comps.remove(canon)
+    let _ = comps.remove("!$canon")
+}
+
+/// Removes any added key shadowed by a matching `!` removal entry so a patch
+/// never emits the same component as both added and removed. Zero-alloc when clean.
+pub fn ip_strip_conflicting_components(mut comps: xb_nbt.NbtCompound) {
+    if comps.is_empty() {
+        return
+    }
+    let keys = comps.keys_view()
+    let has_bang = false
+    for i in 0..keys.len() {
+        if keys[i].starts_with("!") {
+            has_bang = true
+            break
+        }
+    }
+    if !has_bang {
+        return
+    }
+    let drop: Vec<str> = []
+    for i in 0..keys.len() {
+        let k = keys[i]
+        if k.starts_with("!") {
+            let added_k = k[1u64..k.len()]
+            if comps.contains(added_k) {
+                drop.push(added_k.clone())
+            }
+        }
+    }
+    for i in 0..drop.len() {
+        let _ = comps.remove(drop[i])
+    }
+}
+
+/// Normalizes a saved component patch compound in place: strips conflicting
+/// added/removed pairs and removes empty `minecraft:bundle_contents` lists
+/// (reverting to the empty default without adding `!minecraft:bundle_contents`).
+pub fn ip_normalize_patch_in_place(mut comps: xb_nbt.NbtCompound) {
+    if comps.is_empty() {
+        return
+    }
+    ip_strip_conflicting_components(mut comps)
+    let drop_empty_bundle = match comps.get_view("minecraft:bundle_contents") {
+        .Some(.List(l)) => l.is_empty(),
+        _ => false,
+    }
+    if drop_empty_bundle {
+        let _ = comps.remove("minecraft:bundle_contents")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Scalar and typed component accessors
+// ---------------------------------------------------------------------------
+
+pub fn ip_nbt_int_opt(tag: view xb_nbt.NbtTag) -> Option<i32> {
+    match tag {
+        .Byte(v) => .Some(v.to_i32()),
+        .Short(v) => .Some(v.to_i32()),
+        .Int(v) => .Some(v),
+        .Long(v) => {
+            if v > 2147483647i64 {
+                .Some(2147483647i32)
+            } else if v < -2147483648i64 {
+                .Some(-2147483648i32)
+            } else {
+                .Some(v.to_i32())
+            }
+        },
+        _ => .None,
+    }
+}
+
+pub fn ip_nbt_level_u8(tag: view xb_nbt.NbtTag) -> u8 {
+    match ip_nbt_int_opt(tag) {
+        .Some(v) => {
+            if v <= 0 {
+                0u8
+            } else if v > 255 {
+                255u8
+            } else {
+                v.to_u8()
+            }
+        },
+        .None => 0u8,
+    }
+}
+
+pub fn ip_clamp_u8_count(raw: i32, cap: u8) -> u8 {
+    if raw <= 0 {
+        return 0u8
+    }
+    let hard = if cap == 0u8 {
+        1i32
+    } else if cap > IP_MAX_COMPONENT_COUNT {
+        IP_MAX_COMPONENT_COUNT.to_i32()
+    } else {
+        cap.to_i32()
+    }
+    let clamped = if raw > hard { hard } else { raw }
+    clamped.to_u8()
+}
+
+/// Effective `minecraft:max_stack_size` clamped to `1..=99` (matching Vanilla
+/// and R's `max_stack_size`). Explicit removal yields `1`.
+pub fn ip_effective_max_stack(st: xb_menu.ItemStack) -> u8 {
+    if st.components.contains("!minecraft:max_stack_size") {
+        return 1u8
+    }
+    if st.components.get_view("minecraft:max_stack_size") is .Some(tag) {
+        if ip_nbt_int_opt(tag) is .Some(v) {
+            if v <= 1 {
+                return 1u8
+            }
+            if v > 99 {
+                return 99u8
+            }
+            return v.to_u8()
+        }
+    }
+    if st.max_stack == 0u8 {
+        1u8
+    } else if st.max_stack > 99u8 {
+        99u8
+    } else {
+        st.max_stack
+    }
+}
+
+/// Effective `minecraft:max_damage`; explicit removal yields `0`.
+pub fn ip_effective_max_damage(st: xb_menu.ItemStack) -> u16 {
+    if st.components.contains("!minecraft:max_damage") {
+        return 0u16
+    }
+    if st.components.get_view("minecraft:max_damage") is .Some(tag) {
+        if ip_nbt_int_opt(tag) is .Some(v) {
+            if v <= 0 {
+                return 0u16
+            }
+            if v > 65535 {
+                return 65535u16
+            }
+            return v.to_u16()
+        }
+    }
+    st.max_damage
+}
+
+/// Effective `minecraft:damage`; explicit removal yields `0`.
+pub fn ip_effective_damage(st: xb_menu.ItemStack) -> u16 {
+    if st.components.contains("!minecraft:damage") {
+        return 0u16
+    }
+    if st.damage > 0u16 {
+        return st.damage
+    }
+    if st.components.get_view("minecraft:damage") is .Some(tag) {
+        if ip_nbt_int_opt(tag) is .Some(v) {
+            if v <= 0 {
+                return 0u16
+            }
+            if v > 65535 {
+                return 65535u16
+            }
+            return v.to_u16()
+        }
+    }
+    0u16
+}
+
+/// Matches R's `is_stackable`: `max_stack > 1` and not a damaged damageable item.
+pub fn ip_is_stackable(st: xb_menu.ItemStack) -> bool {
+    if xb_menu.is_empty(st) {
+        return false
+    }
+    if ip_effective_max_stack(st) <= 1u8 {
+        return false
+    }
+    let is_unbreakable = st.components.contains("minecraft:unbreakable")
+        && !st.components.contains("!minecraft:unbreakable")
+    let damageable = ip_effective_max_damage(st) > 0u16
+        && !is_unbreakable
+        && !st.components.contains("!minecraft:damage")
+    if damageable && ip_effective_damage(st) > 0u16 {
+        return false
+    }
+    true
+}
+
+priv fn ip_potion_id_from_tag(tag: view xb_nbt.NbtTag) -> u8 {
+    match tag {
+        .String(pn) => xb_menu.potion_id_of(pn),
+        .Int(pid) => {
+            if pid >= 0 {
+                xb_menu.potion_symbolic_from_protocol(pid.cast_unsigned())
+            } else {
+                0u8
+            }
+        },
+        .Compound(c) => {
+            if c.get_str("potion") is .Some(pn) {
+                return xb_menu.potion_id_of(pn)
+            }
+            if c.get_view("potion") is .Some(pt) {
+                if ip_nbt_int_opt(pt) is .Some(pid) {
+                    if pid >= 0 {
+                        return xb_menu.potion_symbolic_from_protocol(pid.cast_unsigned())
+                    }
+                }
+            }
+            0u8
+        },
+        _ => 0u8,
+    }
+}
+
+/// Effective symbolic potion id; explicit removal yields `0`.
+pub fn ip_effective_potion_id(st: xb_menu.ItemStack) -> u8 {
+    if st.components.contains("!minecraft:potion_contents") {
+        return 0u8
+    }
+    if st.potion_id > 0u8 {
+        return st.potion_id
+    }
+    if st.components.get_view("minecraft:potion_contents") is .Some(tag) {
+        return ip_potion_id_from_tag(tag)
+    }
+    0u8
+}
+
+priv fn ip_potion_extras_equal(a: xb_menu.ItemStack, b: xb_menu.ItemStack) -> bool {
+    let a_tag = a.components.get_view("minecraft:potion_contents")
+    let b_tag = b.components.get_view("minecraft:potion_contents")
+    let a_has_extra = match a_tag {
+        .Some(.Compound(c)) => c.contains("custom_color") || c.contains("custom_effects") || c.contains("custom_name"),
+        _ => false,
+    }
+    let b_has_extra = match b_tag {
+        .Some(.Compound(c)) => c.contains("custom_color") || c.contains("custom_effects") || c.contains("custom_name"),
+        _ => false,
+    }
+    if !a_has_extra && !b_has_extra {
+        return true
+    }
+    if a_has_extra != b_has_extra {
+        return false
+    }
+    match (a_tag, b_tag) {
+        (.Some(.Compound(ac)), .Some(.Compound(bc))) => {
+            if !ip_opt_tag_eq(ac.get_view("custom_color"), bc.get_view("custom_color")) {
+                return false
+            }
+            if !ip_opt_tag_eq(ac.get_view("custom_effects"), bc.get_view("custom_effects")) {
+                return false
+            }
+            ip_opt_tag_eq(ac.get_view("custom_name"), bc.get_view("custom_name"))
+        },
+        _ => false,
+    }
+}
+
+priv fn ip_opt_tag_eq(a: Option<view xb_nbt.NbtTag>, b: Option<view xb_nbt.NbtTag>) -> bool {
+    match (a, b) {
+        (.None, .None) => true,
+        (.Some(va), .Some(vb)) => xb_nbt.eq_tag(va, vb),
+        _ => false,
+    }
+}
+
+pub fn ip_enchant_key_for_name(iname: str) -> str {
+    if iname == "minecraft:enchanted_book" {
+        "minecraft:stored_enchantments"
+    } else {
+        "minecraft:enchantments"
+    }
+}
+
+priv fn ip_typed_enchant_level(enchants: [xb_menu.EnchantEntry], name: str) -> u8 {
+    let best = 0u8
+    for i in 0..enchants.len() {
+        let e = enchants[i]
+        if e.name == name && e.level > best {
+            best = e.level
+        }
+    }
+    best
+}
+
+priv fn ip_typed_enchants_equal(a: [xb_menu.EnchantEntry], b: [xb_menu.EnchantEntry]) -> bool {
+    if a.len() == 0u64 && b.len() == 0u64 {
+        return true
+    }
+    for i in 0..a.len() {
+        if a[i].level > 0u8 && ip_typed_enchant_level(b, a[i].name) != ip_typed_enchant_level(a, a[i].name) {
+            return false
+        }
+    }
+    for i in 0..b.len() {
+        if b[i].level > 0u8 && ip_typed_enchant_level(a, b[i].name) != ip_typed_enchant_level(b, b[i].name) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn ip_raw_enchant_level(st: xb_menu.ItemStack, key: str, ench_name: str) -> u8 {
+    if st.components.get_view(key) is .Some(.Compound(c)) {
+        if c.get_view(ench_name) is .Some(v) {
+            return ip_nbt_level_u8(v)
+        }
+    }
+    0u8
+}
+
+priv fn ip_effective_enchant_level(st: xb_menu.ItemStack, key: str, ench_name: str, use_typed: bool) -> u8 {
+    if st.components.contains("!$key") {
+        return 0u8
+    }
+    let best = if use_typed { ip_typed_enchant_level(st.enchants.view_of(), ench_name) } else { 0u8 }
+    let raw = ip_raw_enchant_level(st, key, ench_name)
+    if raw > best { raw } else { best }
+}
+
+/// Effective level of `ench_name` under the item's primary enchantment
+/// component (`stored_enchantments` on `minecraft:enchanted_book`,
+/// `enchantments` on all other items), matching Rust `enchantments_for_crafting`.
+pub fn ip_enchant_level_named(st: xb_menu.ItemStack, iname: str, ench_name: str) -> u8 {
+    let key = ip_enchant_key_for_name(iname)
+    let needle = xb_menu.enchant_norm_ref(ench_name)
+    if iname == "minecraft:enchanted_book" {
+        let has_stored = !st.components.contains("!minecraft:stored_enchantments")
+            && (!st.enchants.is_empty() || st.components.contains("minecraft:stored_enchantments"))
+        if has_stored {
+            return ip_effective_enchant_level(st, key, needle, true)
+        }
+        return ip_effective_enchant_level(st, "minecraft:enchantments", needle, false)
+    }
+    ip_effective_enchant_level(st, key, needle, true)
+}
+
+priv fn ip_enchant_maps_equal(
+    a: xb_menu.ItemStack,
+    b: xb_menu.ItemStack,
+    key: str,
+    use_typed_a: bool,
+    use_typed_b: bool,
+) -> bool {
+    let a_rem = a.components.contains("!$key")
+    let b_rem = b.components.contains("!$key")
+    if a_rem != b_rem {
+        return false
+    }
+    if a_rem {
+        return true
+    }
+    let a_has_raw = a.components.contains(key)
+    let b_has_raw = b.components.contains(key)
+    let a_has_typed = use_typed_a && !a.enchants.is_empty()
+    let b_has_typed = use_typed_b && !b.enchants.is_empty()
+    if !a_has_raw && !b_has_raw && !a_has_typed && !b_has_typed {
+        return true
+    }
+    if a_has_typed {
+        for i in 0..a.enchants.len() {
+            let e = a.enchants[i]
+            if e.level > 0u8 {
+                if ip_effective_enchant_level(a, key, e.name, use_typed_a) != ip_effective_enchant_level(b, key, e.name, use_typed_b) {
+                    return false
+                }
+            }
+        }
+    }
+    if b_has_typed {
+        for i in 0..b.enchants.len() {
+            let e = b.enchants[i]
+            if e.level > 0u8 {
+                if ip_effective_enchant_level(a, key, e.name, use_typed_a) != ip_effective_enchant_level(b, key, e.name, use_typed_b) {
+                    return false
+                }
+            }
+        }
+    }
+    if a.components.get_view(key) is .Some(.Compound(ac)) {
+        let aks = ac.keys_view()
+        for i in 0..aks.len() {
+            if ip_effective_enchant_level(a, key, aks[i], use_typed_a) != ip_effective_enchant_level(b, key, aks[i], use_typed_b) {
+                return false
+            }
+        }
+    }
+    if b.components.get_view(key) is .Some(.Compound(bc)) {
+        let bks = bc.keys_view()
+        for i in 0..bks.len() {
+            if ip_effective_enchant_level(a, key, bks[i], use_typed_a) != ip_effective_enchant_level(b, key, bks[i], use_typed_b) {
+                return false
+            }
+        }
+    }
+    true
+}
+
+priv fn ip_is_typed_component_key(k: str) -> bool {
+    k == "minecraft:damage"
+        || k == "!minecraft:damage"
+        || k == "minecraft:max_stack_size"
+        || k == "!minecraft:max_stack_size"
+        || k == "minecraft:max_damage"
+        || k == "!minecraft:max_damage"
+        || k == "minecraft:potion_contents"
+        || k == "!minecraft:potion_contents"
+        || k == "minecraft:enchantments"
+        || k == "!minecraft:enchantments"
+        || k == "minecraft:stored_enchantments"
+        || k == "!minecraft:stored_enchantments"
+}
+
+priv fn ip_is_empty_bundle_contents(comps: xb_nbt.NbtCompound, k: str) -> bool {
+    if k != "minecraft:bundle_contents" {
+        return false
+    }
+    match comps.get_view(k) {
+        .Some(.List(l)) => l.is_empty(),
+        _ => false,
+    }
+}
+
+priv fn ip_is_shadowed_key(comps: xb_nbt.NbtCompound, k: str) -> bool {
+    !k.starts_with("!") && comps.contains("!$k")
+}
+
+// ---------------------------------------------------------------------------
+// Stack identity and wire equality
+// ---------------------------------------------------------------------------
+
+/// Compares two non-empty stacks for item and component-patch identity (ignoring
+/// count), matching R's `same_item_same_components` across typed fields and raw
+/// component NBT entries.
+pub fn ip_stacks_same_identity(a: xb_menu.ItemStack, b: xb_menu.ItemStack) -> bool {
+    if xb_menu.is_empty(a) || xb_menu.is_empty(b) {
+        return false
+    }
+    if a.item_id != b.item_id {
+        return false
+    }
+    if a.components.is_empty() && b.components.is_empty() {
+        return xb_menu.max_stack_size(a) == xb_menu.max_stack_size(b)
+            && a.max_damage == b.max_damage
+            && a.damage == b.damage
+            && a.potion_id == b.potion_id
+            && ip_typed_enchants_equal(a.enchants.view_of(), b.enchants.view_of())
+    }
+    if ip_effective_max_stack(a) != ip_effective_max_stack(b) {
+        return false
+    }
+    if ip_effective_max_damage(a) != ip_effective_max_damage(b) {
+        return false
+    }
+    if a.components.contains("!minecraft:damage") != b.components.contains("!minecraft:damage") {
+        return false
+    }
+    if ip_effective_damage(a) != ip_effective_damage(b) {
+        return false
+    }
+    if a.components.contains("!minecraft:potion_contents") != b.components.contains("!minecraft:potion_contents") {
+        return false
+    }
+    if ip_effective_potion_id(a) != ip_effective_potion_id(b) {
+        return false
+    }
+    if !ip_potion_extras_equal(a, b) {
+        return false
+    }
+    let a_book = a.components.contains("minecraft:stored_enchantments")
+        || a.components.contains("!minecraft:stored_enchantments")
+    let b_book = b.components.contains("minecraft:stored_enchantments")
+        || b.components.contains("!minecraft:stored_enchantments")
+    let a_use_stored = a_book && !a.components.contains("minecraft:enchantments")
+    let b_use_stored = b_book && !b.components.contains("minecraft:enchantments")
+    if a_use_stored == b_use_stored {
+        if !ip_enchant_maps_equal(a, b, "minecraft:enchantments", !a_use_stored, !b_use_stored) {
+            return false
+        }
+        if !ip_enchant_maps_equal(a, b, "minecraft:stored_enchantments", a_use_stored, b_use_stored) {
+            return false
+        }
+    } else {
+        return false
+    }
+    let aks = a.components.keys_view()
+    for i in 0..aks.len() {
+        let k = aks[i]
+        if ip_is_typed_component_key(k) || ip_is_shadowed_key(a.components, k) || ip_is_empty_bundle_contents(a.components, k) {
+            continue
+        }
+        if ip_is_shadowed_key(b.components, k) || ip_is_empty_bundle_contents(b.components, k) {
+            return false
+        }
+        if !ip_opt_tag_eq(a.components.get_view(k), b.components.get_view(k)) {
+            return false
+        }
+    }
+    let bks = b.components.keys_view()
+    for i in 0..bks.len() {
+        let k = bks[i]
+        if ip_is_typed_component_key(k) || ip_is_shadowed_key(b.components, k) || ip_is_empty_bundle_contents(b.components, k) {
+            continue
+        }
+        if ip_is_shadowed_key(a.components, k) || ip_is_empty_bundle_contents(a.components, k) {
+            return false
+        }
+        if a.components.get_view(k).is_none() {
+            return false
+        }
+    }
+    true
+}
+
+/// Exact stack equality including empty normalization, count, and component patch identity.
+pub fn ip_stacks_equal(a: xb_menu.ItemStack, b: xb_menu.ItemStack) -> bool {
+    let ae = xb_menu.is_empty(a)
+    let be = xb_menu.is_empty(b)
+    if ae && be {
+        return true
+    }
+    if ae || be {
+        return false
+    }
+    a.count == b.count && ip_stacks_same_identity(a, b)
+}
+
+priv fn ip_wire_ref_bytes_equal(
+    a: xb_proto.WireItemStack,
+    ra: xb_proto.WireComponentRef,
+    b: xb_proto.WireItemStack,
+    rb: xb_proto.WireComponentRef,
+) -> bool {
+    if ra.id != rb.id || ra.len != rb.len {
+        return false
+    }
+    let ea = ra.offset + ra.len
+    let eb = rb.offset + rb.len
+    if ea > a.payload.len() || eb > b.payload.len() {
+        return false
+    }
+    for k in 0..ra.len {
+        if a.payload[ra.offset + k] != b.payload[rb.offset + k] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn ip_wire_added_count(s: xb_proto.WireItemStack, target: xb_proto.WireComponentRef, src: xb_proto.WireItemStack) -> u64 {
+    let n = 0u64
+    for i in 0..s.added.len() {
+        if ip_wire_ref_bytes_equal(s, s.added[i], src, target) {
+            n += 1u64
+        }
+    }
+    n
+}
+
+priv fn ip_wire_removed_count(s: xb_proto.WireItemStack, id: i32) -> u64 {
+    let n = 0u64
+    for i in 0..s.removed.len() {
+        if s.removed[i] == id {
+            n += 1u64
+        }
+    }
+    n
+}
+
+/// Wire stack equality that treats empty stacks canonically and compares
+/// top-level patch entries order-independently while keeping exact byte order
+/// within each component payload (so e.g. bundle reorder IS detected).
+pub fn ip_wire_stacks_equal(a: xb_proto.WireItemStack, b: xb_proto.WireItemStack) -> bool {
+    let ae = xb_proto.WireItemStack.is_empty(a)
+    let be = xb_proto.WireItemStack.is_empty(b)
+    if ae && be {
+        return true
+    }
+    if ae || be {
+        return false
+    }
+    if a.count != b.count || a.item_id != b.item_id {
+        return false
+    }
+    if a.added.len() != b.added.len() || a.removed.len() != b.removed.len() {
+        return false
+    }
+    if a == b {
+        return true
+    }
+    for i in 0..a.removed.len() {
+        let rid = a.removed[i]
+        if ip_wire_removed_count(a, rid) != ip_wire_removed_count(b, rid) {
+            return false
+        }
+    }
+    for i in 0..a.added.len() {
+        let ra = a.added[i]
+        if ip_wire_added_count(a, ra, a) != ip_wire_added_count(b, ra, a) {
+            return false
+        }
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Component extraction, wire application, and projection
+// ---------------------------------------------------------------------------
+
+priv fn ip_upsert_typed_enchant(mut st: xb_menu.ItemStack, name: str, level: u8) {
+    let needle = xb_menu.enchant_norm_ref(name)
+    for i in 0..st.enchants.len() {
+        if st.enchants.get_view(i) is .Some(e) {
+            if e.name == needle {
+                if st.enchants[i].level < level {
+                    st.enchants[i].level = level
+                }
+                return
+            }
+        }
+    }
+    if level > 0u8 {
+        st.enchants.push(xb_menu.EnchantEntry { name: needle, level })
+    }
+}
+
+priv fn ip_extract_enchant_key(mut st: xb_menu.ItemStack, key: str) {
+    if st.components.get_compound(key) is .Some(ec) {
+        let keys = ec.keys_view()
+        for i in 0..keys.len() {
+            let ek = keys[i]
+            if ec.get_view(ek) is .Some(ev) {
+                let lvl = ip_nbt_level_u8(ev)
+                if lvl > 0u8 {
+                    ip_upsert_typed_enchant(mut st, ek, lvl)
+                }
+            }
+        }
+        let _ = st.components.remove(key)
+    }
+}
+
+/// Extracts typed fields (`max_stack_size`, `max_damage`, `damage`, `potion_id`,
+/// `enchants`) from `st.components` without mutating `written_book_content` or
+/// folding the non-primary enchantment component into `st.enchants`.
+pub fn ip_extract_typed_components(mut st: xb_menu.ItemStack, iname: str) {
+    ip_normalize_patch_in_place(mut st.components)
+    if st.components.contains("!minecraft:max_stack_size") {
+        st.max_stack = 1u8
+    } else if st.components.get_view("minecraft:max_stack_size") is .Some(tag) {
+        if ip_nbt_int_opt(tag) is .Some(v) {
+            st.max_stack = if v <= 1 { 1u8 } else if v > 99 { 99u8 } else { v.to_u8() }
+        }
+    }
+    if st.components.contains("!minecraft:max_damage") {
+        st.max_damage = 0u16
+    } else if st.components.get_view("minecraft:max_damage") is .Some(tag) {
+        if ip_nbt_int_opt(tag) is .Some(v) {
+            st.max_damage = if v <= 0 { 0u16 } else if v > 65535 { 65535u16 } else { v.to_u16() }
+        }
+    }
+    if st.components.contains("!minecraft:damage") {
+        st.damage = 0u16
+    } else if st.components.get_view("minecraft:damage") is .Some(tag) {
+        if ip_nbt_int_opt(tag) is .Some(v) {
+            st.damage = if v <= 0 { 0u16 } else if v > 65535 { 65535u16 } else { v.to_u16() }
+        }
+        let _ = st.components.remove("minecraft:damage")
+    }
+    if st.components.contains("!minecraft:potion_contents") {
+        st.potion_id = 0u8
+    } else if st.components.get_view("minecraft:potion_contents") is .Some(tag) {
+        let pid = ip_potion_id_from_tag(tag)
+        if pid != 0u8 {
+            st.potion_id = pid
+        }
+    }
+    let ench_key = ip_enchant_key_for_name(iname)
+    if st.components.contains("!$ench_key") {
+        st.enchants.clear()
+    }
+    ip_extract_enchant_key(mut st, ench_key)
+}
+
+/// Applies one decoded wire component addition onto `st`, clearing any matching
+/// `!` removal entry and syncing typed fields.
+pub fn ip_apply_wire_component(
+    mut st: xb_menu.ItemStack,
+    id: i32,
+    move tag: xb_nbt.NbtTag,
+    iname: str,
+) {
+    let name = xb_proto.component_name_by_id(id)
+    if name.is_empty() {
+        return
+    }
+    let key = "minecraft:$name"
+    if id == xb_proto.COMP_DAMAGE {
+        let d = ip_nbt_int_opt(tag) ?? 0i32
+        st.damage = if d <= 0 { 0u16 } else if d > 65535 { 65535u16 } else { d.to_u16() }
+        ip_clear_component(mut st.components, key)
+        return
+    }
+    if id == xb_proto.COMP_MAX_STACK_SIZE {
+        let ms = ip_nbt_int_opt(tag) ?? 1i32
+        let clamped = if ms <= 1 { 1i32 } else if ms > 99 { 99i32 } else { ms }
+        st.max_stack = clamped.to_u8()
+        ip_set_component(mut st.components, key, .Int(clamped))
+        return
+    }
+    if id == xb_proto.COMP_MAX_DAMAGE {
+        let md = ip_nbt_int_opt(tag) ?? 0i32
+        let clamped = if md <= 0 { 0i32 } else if md > 65535 { 65535i32 } else { md }
+        st.max_damage = clamped.to_u16()
+        ip_set_component(mut st.components, key, .Int(clamped))
+        return
+    }
+    if id == xb_proto.COMP_BUNDLE_CONTENTS {
+        let is_empty_list = match tag {
+            .List(l) => l.is_empty(),
+            _ => false,
+        }
+        if is_empty_list {
+            ip_clear_component(mut st.components, key)
+        } else {
+            ip_set_component(mut st.components, key, move tag)
+        }
+        return
+    }
+    if id == xb_proto.COMP_ENCHANTMENTS || id == xb_proto.COMP_STORED_ENCHANTMENTS {
+        ip_set_component(mut st.components, key, move tag)
+        let ench_key = ip_enchant_key_for_name(iname)
+        if key == ench_key {
+            st.enchants.clear()
+            ip_extract_enchant_key(mut st, ench_key)
+        }
+        return
+    }
+    if id == xb_proto.COMP_POTION_CONTENTS {
+        let pid = ip_potion_id_from_tag(tag)
+        st.potion_id = pid
+        ip_set_component(mut st.components, key, move tag)
+        return
+    }
+    ip_set_component(mut st.components, key, move tag)
+}
+
+/// Applies one wire component removal (`!minecraft:<name>`) onto `st`, clearing
+/// any matching added entry and resetting only the corresponding typed field.
+pub fn ip_remove_wire_component(mut st: xb_menu.ItemStack, id: i32, iname: str) {
+    let name = xb_proto.component_name_by_id(id)
+    if name.is_empty() {
+        return
+    }
+    let key = "minecraft:$name"
+    if id == xb_proto.COMP_DAMAGE {
+        st.damage = 0u16
+    } else if id == xb_proto.COMP_MAX_STACK_SIZE {
+        st.max_stack = 1u8
+    } else if id == xb_proto.COMP_MAX_DAMAGE {
+        st.max_damage = 0u16
+    } else if id == xb_proto.COMP_POTION_CONTENTS {
+        st.potion_id = 0u8
+    } else if id == xb_proto.COMP_ENCHANTMENTS || id == xb_proto.COMP_STORED_ENCHANTMENTS {
+        if key == ip_enchant_key_for_name(iname) {
+            st.enchants.clear()
+        }
+    }
+    ip_remove_component(mut st.components, key)
+}
+
+/// Projects an `xb_menu.ItemStack` into a clean, conflict-free saved component
+/// compound suitable for both wire encoding and nested NBT templates (bundles).
+pub fn ip_project_stack_components(
+    srv: ServerState,
+    st: xb_menu.ItemStack,
+    custom_name: str,
+) -> xb_nbt.NbtCompound {
+    let comps = xb_nbt.clone_compound(st.components)
+    ip_normalize_patch_in_place(mut comps)
+    let eff_dmg = ip_effective_damage(st)
+    if eff_dmg > 0u16 {
+        ip_set_component(mut comps, "minecraft:damage", .Int(eff_dmg.to_i32()))
+    } else if !comps.contains("!minecraft:damage") {
+        let _ = comps.remove("minecraft:damage")
+    }
+    let iname = item_name_by_id(srv, st.item_id)
+    let ench_key = ip_enchant_key_for_name(iname)
+    if !st.enchants.is_empty() {
+        let ec = xb_nbt.NbtCompound.new()
+        for i in 0..st.enchants.len() {
+            if st.enchants.get_view(i) is .Some(e) {
+                if e.level > 0u8 {
+                    let prev = match ec.get_view(e.name) {
+                        .Some(pv) => ip_nbt_level_u8(pv),
+                        .None => 0u8,
+                    }
+                    if e.level > prev {
+                        ec.put_int(e.name.clone(), e.level.to_i32())
+                    }
+                }
+            }
+        }
+        if !ec.is_empty() {
+            ip_set_component(mut comps, ench_key, .Compound(move ec))
+        }
+    }
+    if st.potion_id > 0u8 && !comps.contains("!minecraft:potion_contents") {
+        let pname = xb_menu.potion_name_of(st.potion_id)
+        if !pname.is_empty() {
+            match comps.get_view("minecraft:potion_contents") {
+                .Some(.Compound(existing)) => {
+                    let need_set = match existing.get_str("potion") {
+                        .Some(cur) => cur != pname,
+                        .None => true,
+                    }
+                    if need_set {
+                        let pc = xb_nbt.clone_compound(existing)
+                        pc.put_str("potion", move pname)
+                        ip_set_component(mut comps, "minecraft:potion_contents", .Compound(move pc))
+                    }
+                },
+                _ => {
+                    let pc = xb_nbt.NbtCompound.new()
+                    pc.put_str("potion", move pname)
+                    ip_set_component(mut comps, "minecraft:potion_contents", .Compound(move pc))
+                },
+            }
+        }
+    }
+    if !custom_name.is_empty() {
+        ip_set_component(mut comps, "minecraft:custom_name", .String(custom_name.clone()))
+    }
+    comps
+}
+
+/// Decodes a saved/template NBT item compound into an `xb_menu.ItemStack`,
+/// applying component overrides (`max_stack_size`, `max_damage`, typed fields,
+/// removal markers) before clamping `count`.
+pub fn ip_stack_from_nbt(
+    srv: ServerState,
+    comp: xb_nbt.NbtCompound,
+    max_count_cap: u8,
+    require_positive_count: bool,
+) -> xb_menu.ItemStack {
+    let .Some(id_name) = comp.get_str("id") else {
+        return xb_menu.ItemStack.empty()
+    }
+    if id_name.is_empty() {
+        return xb_menu.ItemStack.empty()
+    }
+    let .Some(item_id) = resolve_item_id(srv, id_name) else {
+        return xb_menu.ItemStack.empty()
+    }
+    if item_id == 0u32 {
+        return xb_menu.ItemStack.empty()
+    }
+    let count_i: i32 = match comp.get_view("count") {
+        .Some(ctag) => ip_nbt_int_opt(ctag) ?? 0i32,
+        .None => match comp.get_view("Count") {
+            .Some(ctag) => ip_nbt_int_opt(ctag) ?? 0i32,
+            .None => 1i32,
+        },
+    }
+    if count_i <= 0 {
+        if require_positive_count {
+            return xb_menu.ItemStack.empty()
+        }
+        return xb_menu.ItemStack.empty()
+    }
+    let st = menu_make_stack(srv, item_id, 1u8)
+    if xb_menu.is_empty(st) {
+        return xb_menu.ItemStack.empty()
+    }
+    let iname = item_name_by_id(srv, item_id)
+    if comp.get_compound("components") is .Some(cs) {
+        st.components = cs
+        ip_extract_typed_components(mut st, iname)
+    }
+    let eff_cap = ip_effective_max_stack(st)
+    let cap = if eff_cap < max_count_cap { eff_cap } else { max_count_cap }
+    st.count = ip_clamp_u8_count(count_i, cap)
+    if st.count == 0u8 {
+        return xb_menu.ItemStack.empty()
+    }
+    st
+}
+
+/// Shared hashed-stack check against the server's active registries.
+pub fn ip_matches_hashed(
+    srv: ServerState,
+    wire: xb_proto.WireItemStack,
+    hs: xb_proto.HashedStack,
+) -> bool {
+    let items_v: Option<view xb_data.ItemRegistry> = match srv.item_registry {
+        .Some(r) => .Some(r),
+        .None => .None,
+    }
+    let blocks_v: Option<view xb_data.BlockRegistry> = match srv.block_registry {
+        .Some(r) => .Some(r),
+        .None => .None,
+    }
+    let synced_v: Option<view xb_synced_reg.SyncedRegistries> = some_synced_view(srv.synced_registries)
+    xb_proto.WireItemStack.matches_hashed(wire, hs, items_v, blocks_v, synced_v)
+}

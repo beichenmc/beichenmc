@@ -88,11 +88,12 @@ pub fn apply_direct_damage(mut v: PlayerVitals, amount: f32, bypass_invuln: bool
     dmg
 }
 
-/// Poison tick damage that respects vanilla's non-lethal 1.0 HP floor.
-/// Returns `true` when poison actually reduced health (callers emit hurt
+/// Poison tick damage that respects vanilla's non-lethal 1.0 HP floor,
+/// Resistance mitigation, and absorption-first deduction.
+/// Returns `true` when poison actually reduced health or absorption (callers emit hurt
 /// animation/damage event/sound instead of applying silent health loss).
 pub fn apply_poison_tick_damage(mut v: PlayerVitals, amount: f32) -> bool {
-    if v.dead || amount <= 0.0f32 || std.f32.is_nan(amount) {
+    if v.dead || amount <= 0.0f32 || !std.f32.is_finite(amount) {
         return false
     }
     if v.gamemode.is_invulnerable() {
@@ -101,11 +102,29 @@ pub fn apply_poison_tick_damage(mut v: PlayerVitals, amount: f32) -> bool {
     if v.health <= 1.0f32 {
         return false
     }
-    let capped = std.f32.min(amount, v.health - 1.0f32)
+    let cur_abs = if v.absorption > 0.0f32 && std.f32.is_finite(v.absorption) {
+        v.absorption
+    } else {
+        0.0f32
+    }
+    let scaled = amount * resistance_factor(v.effects)
+    if scaled <= 0.0f32 || !std.f32.is_finite(scaled) {
+        return false
+    }
+    let max_nonlethal = (v.health - 1.0f32) + cur_abs
+    let capped = std.f32.min(scaled, max_nonlethal)
     if capped <= 0.0f32 {
         return false
     }
-    v.health = std.f32.max(1.0f32, v.health - capped)
+    let remaining = capped
+    if cur_abs > 0.0f32 {
+        let absorbed = std.f32.min(cur_abs, remaining)
+        v.absorption = std.f32.max(0.0f32, cur_abs - absorbed)
+        remaining = remaining - absorbed
+    }
+    if remaining > 0.0f32 {
+        v.health = std.f32.max(1.0f32, v.health - remaining)
+    }
     true
 }
 
@@ -232,12 +251,12 @@ pub fn tick_vitals_deferred(
         pending_starve = food_out.starve_damage
     }
 
-    // 3. Fire ticks
+    // 3. Fire ticks (vanilla checks remainingFireTicks % 20 == 0 before decrementing).
     if v.fire_ticks > 0 {
-        v.fire_ticks -= 1
         if !has(v.effects, EffectKind.FireResistance) && (v.fire_ticks % 20 == 0) && !v.gamemode.is_invulnerable() {
             pending_fire = 1.0f32
         }
+        v.fire_ticks -= 1
     }
 
     // 4. Drowning / air supply
@@ -293,8 +312,9 @@ pub fn tick_vitals(
     if out.pending_poison > 0.0f32 && !v.gamemode.is_invulnerable() {
         // Poison is strictly non-lethal: floors health at 1.0 HP.
         let before_hp = v.health
+        let before_abs = v.absorption
         if apply_poison_tick_damage(mut v, out.pending_poison) {
-            damage_taken += before_hp - v.health
+            damage_taken += (before_hp - v.health) + (before_abs - v.absorption)
             poison_hit = true
         }
     }
@@ -333,8 +353,13 @@ pub fn respawn(
     spawn_y: f64,
     spawn_z: f64,
 ) {
-    v.health = DEFAULT_MAX_HEALTH
-    v.max_health = DEFAULT_MAX_HEALTH
+    let effective_max = if std.f32.is_finite(v.max_health) && v.max_health > 0.0f32 {
+        v.max_health
+    } else {
+        DEFAULT_MAX_HEALTH
+    }
+    v.max_health = effective_max
+    v.health = effective_max
     v.absorption = 0.0f32
     v.fire_ticks = 0
     v.air_supply = MAX_AIR_SUPPLY

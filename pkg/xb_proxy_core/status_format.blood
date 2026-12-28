@@ -1,0 +1,643 @@
+/// Protocol version names, bounded status version strings, and full
+/// MiniMessage + legacy `&`/`§` -> Minecraft JSON text component conversion
+/// matching Rust `beichen-proxy::status` and `beichen-via::ProtocolVersion`.
+namespace xb_proxy_core
+
+pub const MIN_PROTOCOL: i32 = 763
+pub const MAX_PROTOCOL: i32 = 779
+pub const V26_4_PROTOCOL: i32 = 778
+pub const V26_4_1_PROTOCOL: i32 = 779
+
+priv const FMT_HEX_LOWER: str = "0123456789abcdef"
+
+/// Exact Minecraft Java version names for protocols `763..=779`.
+pub fn protocol_version_name(proto: i32) -> Option<str> {
+    if proto == 763 { .Some("1.20.1") }
+    else if proto == 764 { .Some("1.20.2") }
+    else if proto == 765 { .Some("1.20.4") }
+    else if proto == 766 { .Some("1.20.6") }
+    else if proto == 767 { .Some("1.21.1") }
+    else if proto == 768 { .Some("1.21.3") }
+    else if proto == 769 { .Some("1.21.4") }
+    else if proto == 770 { .Some("1.21.5") }
+    else if proto == 771 { .Some("1.21.6") }
+    else if proto == 772 { .Some("1.21.8") }
+    else if proto == 773 { .Some("1.21.10") }
+    else if proto == 774 { .Some("1.21.11") }
+    else if proto == 775 { .Some("26.1.2") }
+    else if proto == 776 { .Some("26.2") }
+    else if proto == 777 { .Some("26.3") }
+    else if proto == 778 { .Some("26.4") }
+    else if proto == 779 { .Some("26.4.1") }
+    else { .None }
+}
+
+/// Resolve configured `[via]` protocol bounds onto known versions in `763..=779`.
+pub fn resolve_protocol_bounds(min_protocol: i32, max_protocol: i32) -> (i32, i32) {
+    let min_v = if min_protocol < MIN_PROTOCOL {
+        MIN_PROTOCOL
+    } else if min_protocol <= MAX_PROTOCOL {
+        min_protocol
+    } else {
+        MAX_PROTOCOL
+    }
+    let max_v = if max_protocol < MIN_PROTOCOL {
+        MIN_PROTOCOL
+    } else if max_protocol <= MAX_PROTOCOL {
+        max_protocol
+    } else {
+        MAX_PROTOCOL
+    }
+    (min_v, max_v)
+}
+
+/// Format the advertised status version name from translation availability and
+/// configured protocol bounds (e.g. `763..=779` -> `"BeichenMC 1.20.1-26.4.1"`).
+pub fn format_version_name(multi_ver: bool, via_enabled: bool, min_protocol: i32, max_protocol: i32) -> str {
+    let max_name = protocol_version_name(MAX_PROTOCOL) ?? "26.4.1"
+    if !multi_ver || !via_enabled {
+        return "BeichenMC $max_name"
+    }
+    let (min_v, max_v) = resolve_protocol_bounds(min_protocol, max_protocol)
+    if min_v > max_v {
+        return "BeichenMC $max_name"
+    }
+    let min_name = protocol_version_name(min_v) ?? max_name
+    if min_v == max_v {
+        return "BeichenMC $min_name"
+    }
+    let hi_name = protocol_version_name(max_v) ?? max_name
+    "BeichenMC $min_name-$hi_name"
+}
+
+/// Format the startup `via_range` string dynamically from configured bounds.
+pub fn format_via_range(multi_ver: bool, via_enabled: bool, min_protocol: i32, max_protocol: i32) -> str {
+    let max_name = protocol_version_name(MAX_PROTOCOL) ?? "26.4.1"
+    if !multi_ver || !via_enabled {
+        return "$max_name ($MAX_PROTOCOL)"
+    }
+    let (min_v, max_v) = resolve_protocol_bounds(min_protocol, max_protocol)
+    if min_v > max_v {
+        return "$max_name ($MAX_PROTOCOL)"
+    }
+    let min_name = protocol_version_name(min_v) ?? max_name
+    if min_v == max_v {
+        return "$min_name ($min_v)"
+    }
+    let hi_name = protocol_version_name(max_v) ?? max_name
+    "$min_name ($min_v) - $hi_name ($max_v)"
+}
+
+priv struct MotdStyle {
+    color: str
+    bold: bool
+    italic: bool
+    underlined: bool
+    strikethrough: bool
+    obfuscated: bool
+}
+
+priv fn motd_style_default() -> MotdStyle {
+    MotdStyle {
+        color: "",
+        bold: false,
+        italic: false,
+        underlined: false,
+        strikethrough: false,
+        obfuscated: false,
+    }
+}
+
+priv fn is_ascii_hex_byte(b: u8) -> bool {
+    (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+}
+
+priv fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+}
+
+priv fn hex_val(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' { .Some(b - '0') }
+    else if b >= 'a' && b <= 'f' { .Some(b - 'a' + 10u8) }
+    else if b >= 'A' && b <= 'F' { .Some(b - 'A' + 10u8) }
+    else { .None }
+}
+
+priv fn parse_hex_rgb(s: str) -> Option<(u8, u8, u8)> {
+    let t = s.trim()
+    if t.len() != 7u64 || t.byte(0u64) != '#' {
+        return .None
+    }
+    for i in 1u64..7u64 {
+        if !is_ascii_hex_byte(t.byte(i)) {
+            return .None
+        }
+    }
+    let .Some(r0) = hex_val(t.byte(1u64)) else { return .None }
+    let .Some(r1) = hex_val(t.byte(2u64)) else { return .None }
+    let .Some(g0) = hex_val(t.byte(3u64)) else { return .None }
+    let .Some(g1) = hex_val(t.byte(4u64)) else { return .None }
+    let .Some(b0) = hex_val(t.byte(5u64)) else { return .None }
+    let .Some(b1) = hex_val(t.byte(6u64)) else { return .None }
+    .Some(((r0 << 4u8) | r1, (g0 << 4u8) | g1, (b0 << 4u8) | b1))
+}
+
+priv fn format_hex_rgb(r: u8, g: u8, b: u8) -> str {
+    let out = "#"
+    out.push_byte(FMT_HEX_LOWER.byte(((r >> 4u8) & 15u8).to_u64()) & 127u8)
+    out.push_byte(FMT_HEX_LOWER.byte((r & 15u8).to_u64()) & 127u8)
+    out.push_byte(FMT_HEX_LOWER.byte(((g >> 4u8) & 15u8).to_u64()) & 127u8)
+    out.push_byte(FMT_HEX_LOWER.byte((g & 15u8).to_u64()) & 127u8)
+    out.push_byte(FMT_HEX_LOWER.byte(((b >> 4u8) & 15u8).to_u64()) & 127u8)
+    out.push_byte(FMT_HEX_LOWER.byte((b & 15u8).to_u64()) & 127u8)
+    out
+}
+
+priv fn named_color_rgb(name: str) -> Option<(u8, u8, u8)> {
+    let n = std.text.ascii_lower_str(name)
+    if n == "black" { .Some((0u8, 0u8, 0u8)) }
+    else if n == "dark_blue" { .Some((0u8, 0u8, 170u8)) }
+    else if n == "dark_green" { .Some((0u8, 170u8, 0u8)) }
+    else if n == "dark_aqua" { .Some((0u8, 170u8, 170u8)) }
+    else if n == "dark_red" { .Some((170u8, 0u8, 0u8)) }
+    else if n == "dark_purple" { .Some((170u8, 0u8, 170u8)) }
+    else if n == "gold" { .Some((255u8, 170u8, 0u8)) }
+    else if n == "gray" || n == "grey" { .Some((170u8, 170u8, 170u8)) }
+    else if n == "dark_gray" || n == "dark_grey" { .Some((85u8, 85u8, 85u8)) }
+    else if n == "blue" { .Some((85u8, 85u8, 255u8)) }
+    else if n == "green" { .Some((85u8, 255u8, 85u8)) }
+    else if n == "aqua" { .Some((85u8, 255u8, 255u8)) }
+    else if n == "red" { .Some((255u8, 85u8, 85u8)) }
+    else if n == "light_purple" { .Some((255u8, 85u8, 255u8)) }
+    else if n == "yellow" { .Some((255u8, 255u8, 85u8)) }
+    else if n == "white" { .Some((255u8, 255u8, 255u8)) }
+    else { .None }
+}
+
+priv fn normalize_named_color(move name: str) -> str {
+    if name == "grey" { "gray" }
+    else if name == "dark_grey" { "dark_gray" }
+    else { move name }
+}
+
+priv fn legacy_named_color(lower_code: u8) -> Option<str> {
+    if lower_code == '0' { .Some("black") }
+    else if lower_code == '1' { .Some("dark_blue") }
+    else if lower_code == '2' { .Some("dark_green") }
+    else if lower_code == '3' { .Some("dark_aqua") }
+    else if lower_code == '4' { .Some("dark_red") }
+    else if lower_code == '5' { .Some("dark_purple") }
+    else if lower_code == '6' { .Some("gold") }
+    else if lower_code == '7' { .Some("gray") }
+    else if lower_code == '8' { .Some("dark_gray") }
+    else if lower_code == '9' { .Some("blue") }
+    else if lower_code == 'a' { .Some("green") }
+    else if lower_code == 'b' { .Some("aqua") }
+    else if lower_code == 'c' { .Some("red") }
+    else if lower_code == 'd' { .Some("light_purple") }
+    else if lower_code == 'e' { .Some("yellow") }
+    else if lower_code == 'f' { .Some("white") }
+    else { .None }
+}
+
+priv fn emit_motd_span(mut parts: Vec<str>, text: str, style: MotdStyle) {
+    if text.is_empty() {
+        return
+    }
+    let obj = "{\"text\":\"${json_escape(text)}\""
+    if !style.color.is_empty() {
+        obj.push(",\"color\":\"${json_escape(style.color)}\"")
+    }
+    if style.bold {
+        obj.push(",\"bold\":true")
+    }
+    if style.italic {
+        obj.push(",\"italic\":true")
+    }
+    if style.underlined {
+        obj.push(",\"underlined\":true")
+    }
+    if style.strikethrough {
+        obj.push(",\"strikethrough\":true")
+    }
+    if style.obfuscated {
+        obj.push(",\"obfuscated\":true")
+    }
+    obj.push("}")
+    parts.push(obj)
+}
+
+priv fn interp_channel(c0: u8, c1: u8, rem: u64, denom: u64) -> u8 {
+    if denom == 0u64 {
+        return c0
+    }
+    let a = c0.to_i64()
+    let b = c1.to_i64()
+    let d = denom.to_i64()
+    let r = rem.to_i64()
+    let num = a * d + (b - a) * r
+    let rounded = (num + d / 2i64) / d
+    if rounded < 0i64 { 0u8 } else if rounded > 255i64 { 255u8 } else { rounded.to_u8() }
+}
+
+priv fn emit_gradient_spans(text: str, stops: [(u8, u8, u8)], base: MotdStyle, mut parts: Vec<str>) {
+    if text.is_empty() || stops.len() < 2u64 {
+        emit_motd_span(mut parts, text, base)
+        return
+    }
+    let n = 0u64
+    let pos = 0u64
+    while pos < text.len() {
+        let d = std.text.decode_char(text, pos)
+        n += 1u64
+        let step = if d.len > 0u64 { d.len } else { 1u64 }
+        pos += step
+    }
+    let segs = stops.len() - 1u64
+    let denom = if n <= 1u64 { 1u64 } else { n - 1u64 }
+    let idx = 0u64
+    pos = 0u64
+    while pos < text.len() {
+        let d = std.text.decode_char(text, pos)
+        let seg = 0u64
+        let rem = 0u64
+        if n > 1u64 {
+            let scaled_num = idx * segs
+            let raw_seg = scaled_num / denom
+            if raw_seg >= segs {
+                seg = segs - 1u64
+                rem = denom
+            } else {
+                seg = raw_seg
+                rem = scaled_num - raw_seg * denom
+            }
+        }
+        let (r0, g0, b0) = stops[seg]
+        let (r1, g1, b1) = stops[seg + 1u64]
+        let st = MotdStyle {
+            color: format_hex_rgb(
+                interp_channel(r0, r1, rem, denom),
+                interp_channel(g0, g1, rem, denom),
+                interp_channel(b0, b1, rem, denom),
+            ),
+            bold: base.bold,
+            italic: base.italic,
+            underlined: base.underlined,
+            strikethrough: base.strikethrough,
+            obfuscated: base.obfuscated,
+        }
+        let ch_s = ""
+        ch_s.push_char(d.c)
+        emit_motd_span(mut parts, ch_s, st)
+        idx += 1u64
+        let step = if d.len > 0u64 { d.len } else { 1u64 }
+        pos += step
+    }
+}
+
+priv fn legacy_prefix_len(bytes: [u8], at: u64) -> u64 {
+    if at >= bytes.len() {
+        return 0u64
+    }
+    if bytes[at] == '&' {
+        1u64
+    } else if at + 1u64 < bytes.len() && bytes[at] == 0xC2u8 && bytes[at + 1u64] == 0xA7u8 {
+        2u64
+    } else {
+        0u64
+    }
+}
+
+priv fn parse_legacy_x_hex_bytes(bytes: [u8], start: u64) -> Option<(str, u64)> {
+    let p0 = legacy_prefix_len(bytes, start)
+    if p0 == 0u64 {
+        return .None
+    }
+    let pos = start + p0
+    if pos >= bytes.len() {
+        return .None
+    }
+    let x = bytes[pos]
+    if x != 'x' && x != 'X' {
+        return .None
+    }
+    pos += 1u64
+    let hex = "#"
+    for _ in 0u64..6u64 {
+        let p = legacy_prefix_len(bytes, pos)
+        if p == 0u64 {
+            return .None
+        }
+        pos += p
+        if pos >= bytes.len() {
+            return .None
+        }
+        let ch = bytes[pos]
+        if !is_ascii_hex_byte(ch) {
+            return .None
+        }
+        hex.push_byte(ascii_lower_byte(ch) & 127u8)
+        pos += 1u64
+    }
+    .Some((hex, pos - start))
+}
+
+priv fn parse_legacy_hash_hex(bytes: [u8], at: u64) -> Option<str> {
+    if at + 7u64 > bytes.len() || bytes[at] != '#' {
+        return .None
+    }
+    let hex = "#"
+    for k in 1u64..7u64 {
+        let ch = bytes[at + k]
+        if !is_ascii_hex_byte(ch) {
+            return .None
+        }
+        hex.push_byte(ascii_lower_byte(ch) & 127u8)
+    }
+    .Some(hex)
+}
+
+priv fn find_gt_unbounded(bytes: [u8], from: u64) -> Option<u64> {
+    for i in from..bytes.len() {
+        if bytes[i] == '>' {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn find_close_gradient(bytes: [u8], from: u64) -> Option<u64> {
+    let target = std.bytes.of_str("</gradient>")
+    let tlen = target.len()
+    if from + tlen > bytes.len() {
+        return .None
+    }
+    let last = bytes.len() - tlen
+    for i in from..=last {
+        let matched = true
+        for k in 0u64..tlen {
+            if ascii_lower_byte(bytes[i + k]) != target[k] {
+                matched = false
+                break
+            }
+        }
+        if matched {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn slice_utf8_checked(input: str, from: u64, to: u64) -> Option<str> {
+    if from > to || to > input.len() {
+        return .None
+    }
+    if !input.is_char_boundary(from) || !input.is_char_boundary(to) {
+        return .None
+    }
+    .Some(input[from..to].clone())
+}
+
+priv fn parse_gradient_stops(spec: str) -> Vec<(u8, u8, u8)> {
+    let stops: Vec<(u8, u8, u8)> = []
+    let parts = spec.split(":")
+    for i in 0u64..parts.len() {
+        let item = parts[i]
+        if parse_hex_rgb(item) is .Some(rgb) {
+            stops.push(rgb)
+        } else if named_color_rgb(item) is .Some(rgb) {
+            stops.push(rgb)
+        }
+    }
+    stops
+}
+
+priv fn is_ascii_hex6_str(s: str) -> bool {
+    if s.len() != 7u64 || s.byte(0u64) != '#' {
+        return false
+    }
+    for i in 1u64..7u64 {
+        if !is_ascii_hex_byte(s.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+/// Full MiniMessage (`<gradient:...>`, `<#rrggbb>`, `<color:...>`, named colors
+/// normalizing `grey`/`dark_grey`, `<bold>`, `<italic>`, `<underlined>`,
+/// `<strikethrough>`, `<obfuscated>`, closing/negation tags, `<newline>`/`<br>`,
+/// `<reset>`/`<r>`) plus legacy `&`/`§` (`&#rrggbb`, `&x&r&r&g&g&b&b`,
+/// `&0..&f`, `&k..&r`) -> Minecraft JSON text component string.
+pub fn minimessage_to_component_json(input: str) -> str {
+    let parts: Vec<str> = []
+    let style = motd_style_default()
+    let cur = ""
+    let bytes_vec = std.bytes.of_str(input)
+    let bytes = bytes_vec.view_of()
+    let no_more_gt = false
+    let i = 0u64
+    while i < bytes.len() {
+        let plen = legacy_prefix_len(bytes, i)
+        if plen > 0u64 {
+            let rest_at = i + plen
+            if parse_legacy_hash_hex(bytes, rest_at) is .Some(hex_color) {
+                emit_motd_span(mut parts, cur, style)
+                cur = ""
+                style = motd_style_default()
+                style.color = hex_color
+                i = rest_at + 7u64
+                continue
+            }
+            if parse_legacy_x_hex_bytes(bytes, i) is .Some((hex_color, consumed)) {
+                emit_motd_span(mut parts, cur, style)
+                cur = ""
+                style = motd_style_default()
+                style.color = hex_color
+                i += consumed
+                continue
+            }
+            if rest_at < bytes.len() && bytes[rest_at] < 128u8 {
+                let lower = ascii_lower_byte(bytes[rest_at])
+                if legacy_named_color(lower) is .Some(cname) {
+                    emit_motd_span(mut parts, cur, style)
+                    cur = ""
+                    style = motd_style_default()
+                    style.color = cname.clone()
+                    i = rest_at + 1u64
+                    continue
+                }
+                if lower == 'l' {
+                    emit_motd_span(mut parts, cur, style)
+                    cur = ""
+                    style.bold = true
+                    i = rest_at + 1u64
+                    continue
+                }
+                if lower == 'o' {
+                    emit_motd_span(mut parts, cur, style)
+                    cur = ""
+                    style.italic = true
+                    i = rest_at + 1u64
+                    continue
+                }
+                if lower == 'n' {
+                    emit_motd_span(mut parts, cur, style)
+                    cur = ""
+                    style.underlined = true
+                    i = rest_at + 1u64
+                    continue
+                }
+                if lower == 'm' {
+                    emit_motd_span(mut parts, cur, style)
+                    cur = ""
+                    style.strikethrough = true
+                    i = rest_at + 1u64
+                    continue
+                }
+                if lower == 'k' {
+                    emit_motd_span(mut parts, cur, style)
+                    cur = ""
+                    style.obfuscated = true
+                    i = rest_at + 1u64
+                    continue
+                }
+                if lower == 'r' {
+                    emit_motd_span(mut parts, cur, style)
+                    cur = ""
+                    style = motd_style_default()
+                    i = rest_at + 1u64
+                    continue
+                }
+            }
+        }
+        if bytes[i] == '<' && !no_more_gt {
+            let gt_opt = find_gt_unbounded(bytes, i + 1u64)
+            if gt_opt is .None {
+                no_more_gt = true
+            }
+            if gt_opt is .Some(end) {
+                if slice_utf8_checked(input, i + 1u64, end) is .Some(tag_raw) {
+                    let lower_tag = std.text.ascii_lower_str(tag_raw)
+                    if lower_tag.starts_with("gradient:") {
+                        let stops = parse_gradient_stops(lower_tag[9..lower_tag.len()])
+                        if stops.len() >= 2u64 {
+                            let after_open = end + 1u64
+                            let inner_end = bytes.len()
+                            let next_i = bytes.len()
+                            if find_close_gradient(bytes, after_open) is .Some(close_at) {
+                                inner_end = close_at
+                                next_i = close_at + 11u64
+                            }
+                            if slice_utf8_checked(input, after_open, inner_end) is .Some(inner) {
+                                emit_motd_span(mut parts, cur, style)
+                                cur = ""
+                                emit_gradient_spans(inner, stops.view_of(), style, mut parts)
+                                i = next_i
+                                continue
+                            }
+                        }
+                    }
+                    let handled = true
+                    if lower_tag == "bold" || lower_tag == "b" {
+                        emit_motd_span(mut parts, cur, style)
+                        cur = ""
+                        style.bold = true
+                    } else if lower_tag == "/bold" || lower_tag == "/b" || lower_tag == "!bold" || lower_tag == "!b" {
+                        emit_motd_span(mut parts, cur, style)
+                        cur = ""
+                        style.bold = false
+                    } else if lower_tag == "italic" || lower_tag == "i" || lower_tag == "em" {
+                        emit_motd_span(mut parts, cur, style)
+                        cur = ""
+                        style.italic = true
+                    } else if lower_tag == "/italic" || lower_tag == "/i" || lower_tag == "/em" || lower_tag == "!italic" || lower_tag == "!i" || lower_tag == "!em" {
+                        emit_motd_span(mut parts, cur, style)
+                        cur = ""
+                        style.italic = false
+                    } else if lower_tag == "underlined" || lower_tag == "u" {
+                        emit_motd_span(mut parts, cur, style)
+                        cur = ""
+                        style.underlined = true
+                    } else if lower_tag == "/underlined" || lower_tag == "/u" || lower_tag == "!underlined" || lower_tag == "!u" {
+                        emit_motd_span(mut parts, cur, style)
+                        cur = ""
+                        style.underlined = false
+                    } else if lower_tag == "strikethrough" || lower_tag == "st" {
+                        emit_motd_span(mut parts, cur, style)
+                        cur = ""
+                        style.strikethrough = true
+                    } else if lower_tag == "/strikethrough" || lower_tag == "/st" || lower_tag == "!strikethrough" || lower_tag == "!st" {
+                        emit_motd_span(mut parts, cur, style)
+                        cur = ""
+                        style.strikethrough = false
+                    } else if lower_tag == "obfuscated" || lower_tag == "obf" {
+                        emit_motd_span(mut parts, cur, style)
+                        cur = ""
+                        style.obfuscated = true
+                    } else if lower_tag == "/obfuscated" || lower_tag == "/obf" || lower_tag == "!obfuscated" || lower_tag == "!obf" {
+                        emit_motd_span(mut parts, cur, style)
+                        cur = ""
+                        style.obfuscated = false
+                    } else if lower_tag == "newline" || lower_tag == "br" {
+                        cur.push("\n")
+                    } else if lower_tag == "reset" || lower_tag == "r" {
+                        emit_motd_span(mut parts, cur, style)
+                        cur = ""
+                        style = motd_style_default()
+                    } else if lower_tag.starts_with("#") && is_ascii_hex6_str(lower_tag) {
+                        emit_motd_span(mut parts, cur, style)
+                        cur = ""
+                        style.color = lower_tag.clone()
+                    } else if lower_tag.starts_with("color:") {
+                        let spec = lower_tag[6..lower_tag.len()]
+                        if is_ascii_hex6_str(spec) {
+                            emit_motd_span(mut parts, cur, style)
+                            cur = ""
+                            style.color = spec.clone()
+                        } else if named_color_rgb(spec) is .Some(_) {
+                            emit_motd_span(mut parts, cur, style)
+                            cur = ""
+                            style.color = normalize_named_color(spec.clone())
+                        } else {
+                            handled = false
+                        }
+                    } else if named_color_rgb(lower_tag) is .Some(_) {
+                        emit_motd_span(mut parts, cur, style)
+                        cur = ""
+                        style.color = normalize_named_color(lower_tag.clone())
+                    } else if lower_tag == "/color" || lower_tag == "/gradient" || (lower_tag.starts_with("/") && named_color_rgb(lower_tag[1..lower_tag.len()]) is .Some(_)) {
+                        emit_motd_span(mut parts, cur, style)
+                        cur = ""
+                        style.color = ""
+                    } else {
+                        handled = false
+                    }
+                    if handled {
+                        i = end + 1u64
+                        continue
+                    }
+                }
+            }
+        }
+        let d = std.text.decode_char(input, i)
+        cur.push_char(d.c)
+        let step = if d.len > 0u64 { d.len } else { 1u64 }
+        i += step
+    }
+    emit_motd_span(mut parts, cur, style)
+    if parts.is_empty() {
+        return "{\"text\":\"\"}"
+    }
+    if parts.len() == 1u64 {
+        return parts[0].clone()
+    }
+    let joined = ""
+    for pi in 0u64..parts.len() {
+        if pi > 0u64 {
+            joined.push(",")
+        }
+        joined.push(parts[pi])
+    }
+    "{\"text\":\"\",\"extra\":[$joined]}"
+}

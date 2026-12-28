@@ -1,0 +1,1725 @@
+/// Entity, passenger, vehicle, playerdata, advancement, and stats persistence
+/// helpers for `xb_server`.
+namespace xb_server
+
+// ---------------------------------------------------------------------------
+// UUID and entity lookup helpers
+// ---------------------------------------------------------------------------
+
+priv fn pe_uuid_eq(a: xb_proto.Uuid, b: xb_proto.Uuid) -> bool {
+    a.hi == b.hi && a.lo == b.lo
+}
+
+priv fn pe_player_uuid_online(srv: ServerState, u: xb_proto.Uuid) -> bool {
+    let conns = srv.play_conns.items_view()
+    for i in 0..conns.len() {
+        if srv.sessions.get_view(conns[i]) is .Some(s) {
+            if pe_uuid_eq(s.uuid, u) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Finds a live non-player entity (mob, vehicle, extra, XP orb, dropped item,
+/// or falling block) by UUID.
+priv fn pe_find_non_player_by_uuid(srv: ServerState, u: xb_proto.Uuid) -> Option<i32> {
+    {
+        let v = srv.stage8.mobs.hot.view_of()
+        let n = srv.stage8.mobs.hot.len()
+        for i in 0..n {
+            if !v.alive[i] {
+                continue
+            }
+            let ueid = v.entity_id[i]
+            if pe_uuid_eq(entity_uuid(srv, ueid), u) {
+                return .Some(ueid.cast_signed())
+            }
+        }
+    }
+    for i in 0..srv.stage8.extras.len() {
+        let e = srv.stage8.extras[i]
+        if e.alive && pe_uuid_eq(entity_uuid(srv, e.entity_id.cast_unsigned()), u) {
+            return .Some(e.entity_id)
+        }
+    }
+    for i in 0..srv.stage8.xp_orbs.len() {
+        let o = srv.stage8.xp_orbs[i]
+        if o.alive && pe_uuid_eq(entity_uuid(srv, o.entity_id.cast_unsigned()), u) {
+            return .Some(o.entity_id)
+        }
+    }
+    for i in 0..srv.stage7.falling_blocks.len() {
+        let fb = srv.stage7.falling_blocks[i]
+        if fb.alive && pe_uuid_eq(entity_uuid(srv, fb.entity_id.cast_unsigned()), u) {
+            return .Some(fb.entity_id)
+        }
+    }
+    let gkeys = srv.ground_stacks.keys_view()
+    for i in 0..gkeys.len() {
+        let eid = gkeys[i]
+        let .Some(slot) = srv.entities.slot_by_entity_id(eid) else { continue }
+        let idx = slot.to_u64()
+        let v = srv.entities.rows.view_of()
+        if idx < srv.entities.rows.len() && v.alive[idx] {
+            if pe_uuid_eq(entity_uuid(srv, eid.cast_unsigned()), u) {
+                return .Some(eid)
+            }
+        }
+    }
+    .None
+}
+
+/// True when `u` already belongs to any live entity or online player.
+priv fn pe_has_live_or_player_uuid(srv: ServerState, u: xb_proto.Uuid) -> bool {
+    pe_find_non_player_by_uuid(srv, u).is_some() || pe_player_uuid_online(srv, u)
+}
+
+// ---------------------------------------------------------------------------
+// Entity NBT serialization and loading
+// ---------------------------------------------------------------------------
+
+priv fn pe_entity_is_vehicle_id(id: str) -> bool {
+    id.ends_with("_boat") || id.ends_with("_chest_raft") || id == "minecraft:boat" || id == "minecraft:minecart" || id.ends_with("_minecart")
+}
+
+priv fn pe_entity_is_modeled(id: str) -> bool {
+    if id == "minecraft:item" || id == "minecraft:experience_orb"
+        || id == "minecraft:falling_block" || pe_entity_is_vehicle_id(id) {
+        return true
+    }
+    if s8_extra_kind_from_name(id) is .Some(_) {
+        return true
+    }
+    xb_mobs.mob_kind_from_name(id).is_some()
+}
+
+priv fn pe_effects_list(es: xb_player.EffectSet) -> xb_nbt.NbtList {
+    let out = xb_nbt.NbtList.new()
+    let kinds: Vec<xb_player.EffectKind> = []
+    xb_player.active_kinds(es, mut kinds)
+    for i in 0..kinds.len() {
+        let k = kinds[i]
+        if xb_player.get_effect(es, k) is .Some(inst) {
+            let ec = xb_nbt.NbtCompound.new()
+            ec.put_str("id", "minecraft:${k.registry_name()}")
+            if inst.amplifier != 0u8 {
+                ec.put_byte("amplifier", inst.amplifier.to_i8())
+            }
+            ec.put_int("duration", inst.duration_ticks)
+            if inst.ambient {
+                ec.put_byte("ambient", 1i8)
+            }
+            ec.put_byte("show_icon", if inst.show_icon { 1i8 } else { 0i8 })
+            if !inst.show_particles {
+                ec.put_byte("show_particles", 0i8)
+            }
+            out.push(.Compound(move ec))
+        }
+    }
+    out
+}
+
+priv fn pe_load_effects_into(comp: xb_nbt.NbtCompound, move es_in: xb_player.EffectSet) -> xb_player.EffectSet {
+    let es = es_in
+    if comp.get_list("active_effects") is .Some(list) {
+        for i in 0..list.len() {
+            if list.get_compound(i) is .Some(ec) {
+                let .Some(id) = ec.get_str("id") else { continue }
+                let .Some(kind) = xb_player.EffectKind.from_name(id) else { continue }
+                let dur = ec.get_int("duration") ?? 0i32
+                if dur == 0 {
+                    continue
+                }
+                let amp_raw = ec.get_byte("amplifier") ?? 0i8
+                let amp: u8 = (amp_raw.to_i32() & 255).to_u8()
+                let show_particles = ec.get_bool("show_particles") ?? true
+                let show_icon = ec.get_bool("show_icon") ?? show_particles
+                let inst = xb_player.EffectInstance {
+                    kind,
+                    amplifier: amp,
+                    duration_ticks: dur,
+                    ambient: ec.get_bool("ambient") ?? false,
+                    show_particles,
+                    show_icon,
+                }
+                xb_player.apply(mut es, inst)
+            }
+        }
+    }
+    es
+}
+
+priv fn pe_spawn_loaded_mob(
+    mut srv: ServerState,
+    kind: xb_mobs.MobKind,
+    comp: xb_nbt.NbtCompound,
+    dcode: u8,
+) -> i32 {
+    let pos = pb_read_vec3(comp, "Pos") ?? (0.0, 0.0, 0.0)
+    let motion = pb_read_vec3(comp, "Motion") ?? (0.0, 0.0, 0.0)
+    let rot = pb_read_rotation(comp, "Rotation")
+    let spec = xb_mobs.mob_spec(kind)
+    let hp = pb_get_f32_any(comp, "Health") ?? spec.max_hp
+    let persistent = comp.get_bool("PersistenceRequired") ?? false
+    let age_ticks = pb_get_i32_any(comp, "Age") ?? 0i32
+    if srv.stage8.mobs.next_entity_id < srv.next_entity_id.cast_unsigned() {
+        srv.stage8.mobs.next_entity_id = srv.next_entity_id.cast_unsigned()
+    }
+    let eid: u32 = if kind == xb_mobs.MobKind.Villager {
+        srv.stage8.mobs.spawn_villager(xb_mobs.VillagerProfession.None, pos.0, pos.1, pos.2)
+    } else {
+        srv.stage8.mobs.spawn_mob(kind, pos.0, pos.1, pos.2)
+    }
+    if srv.stage8.mobs.next_entity_id.cast_signed() > srv.next_entity_id {
+        srv.next_entity_id = srv.stage8.mobs.next_entity_id.cast_signed()
+    }
+    if srv.stage8.mobs.row_of(eid) is .Some(row) {
+        if row < srv.stage8.mobs.hot.len() {
+            let v = srv.stage8.mobs.hot.view_of_mut()
+            v.vx[row] = motion.0
+            v.vy[row] = motion.1
+            v.vz[row] = motion.2
+            v.yaw[row] = rot.0
+            v.pitch[row] = rot.1
+            v.hp[row] = hp
+            if spec.max_hp > v.max_hp[row] {
+                v.max_hp[row] = spec.max_hp
+            }
+            v.persistent[row] = persistent
+            v.age_ticks[row] = age_ticks
+            v.on_ground[row] = comp.get_bool("OnGround") ?? false
+        }
+    }
+    srv.stage8.mob_nbt_extra.insert(eid, xb_nbt.clone_compound(comp))
+    let es = xb_player.EffectSet.new()
+    let es2 = pe_load_effects_into(comp, move es)
+    if !xb_player.EffectSet.is_empty(es2) {
+        srv.stage8.mob_effects.insert(eid, move es2)
+    }
+    s7_apply_summon_nbt(mut srv, eid, comp)
+    cf_sync_mob_taming_from_nbt(mut srv, eid)
+    if dcode != 0u8 {
+        srv.stage8.entity_dims.insert(eid.cast_signed(), dcode)
+    }
+    eid.cast_signed()
+}
+
+priv fn pe_chunk_has_live_entities(
+    srv: ServerState,
+    dcode: u8,
+    pos: xb_math.ChunkPos,
+) -> bool {
+    let hot = srv.stage8.mobs.hot.view_of()
+    for i in 0..srv.stage8.mobs.hot.len() {
+        if !hot.alive[i] {
+            continue
+        }
+        let eid = hot.entity_id[i].cast_signed()
+        let ed = srv.stage8.entity_dims.lookup(eid) ?? 0u8
+        if ed != dcode {
+            continue
+        }
+        if (xb_math.floor_f64(hot.x[i]) >> 4) == pos.x && (xb_math.floor_f64(hot.z[i]) >> 4) == pos.z {
+            return true
+        }
+    }
+    for i in 0..srv.stage8.xp_orbs.len() {
+        let o = srv.stage8.xp_orbs[i]
+        if !o.alive || o.dim != dcode {
+            continue
+        }
+        if (xb_math.floor_f64(o.x) >> 4) == pos.x && (xb_math.floor_f64(o.z) >> 4) == pos.z {
+            return true
+        }
+    }
+    for i in 0..srv.stage8.extras.len() {
+        let e = srv.stage8.extras[i]
+        if !e.alive || e.dim != dcode {
+            continue
+        }
+        if (xb_math.floor_f64(e.x) >> 4) == pos.x && (xb_math.floor_f64(e.z) >> 4) == pos.z {
+            return true
+        }
+    }
+    if dcode == 0u8 {
+        for i in 0..srv.stage7.falling_blocks.len() {
+            let fb = srv.stage7.falling_blocks[i].clone()
+            if !fb.alive {
+                continue
+            }
+            if (xb_math.floor_f64(fb.pos_x) >> 4) == pos.x && (xb_math.floor_f64(fb.pos_z) >> 4) == pos.z {
+                return true
+            }
+        }
+    }
+    let gkeys = srv.ground_stacks.keys_view()
+    for i in 0..gkeys.len() {
+        let eid = gkeys[i]
+        let ed = srv.stage8.entity_dims.lookup(eid) ?? 0u8
+        if ed != dcode {
+            continue
+        }
+        let .Some(slot) = srv.entities.slot_by_entity_id(eid) else { continue }
+        let v = srv.entities.rows.view_of()
+        let idx = slot.to_u64()
+        if idx >= srv.entities.rows.len() {
+            continue
+        }
+        if !v.alive[idx] || v.kind[idx] != xb_entity.EntityKind.DroppedItem {
+            continue
+        }
+        if (xb_math.floor_f64(v.x[idx]) >> 4) == pos.x && (xb_math.floor_f64(v.z[idx]) >> 4) == pos.z {
+            return true
+        }
+    }
+    false
+}
+
+priv fn pe_load_vehicle_entity(
+    mut srv: ServerState,
+    norm: str,
+    comp: xb_nbt.NbtCompound,
+    dcode: u8,
+) -> i32 {
+    let kind = if norm.ends_with("_boat") || norm.ends_with("_chest_raft") || norm == "minecraft:boat" {
+        xb_mobs.MobKind.Boat
+    } else {
+        xb_mobs.MobKind.Minecart
+    }
+    let eid = pe_spawn_loaded_mob(mut srv, kind, comp, dcode)
+    let ueid = eid.cast_unsigned()
+    let st = S8VehicleState {
+        boat_status: 0i32,
+        boat_old_status: 0i32,
+        water_level: 0.0,
+        land_friction: 0.9f32,
+        out_of_control_ticks: 0.0,
+        last_yd: 0.0,
+        delta_rotation: 0.0,
+        cart_flipped: false,
+        cart_on_rails: kind == xb_mobs.MobKind.Minecart,
+        paddle_left: false,
+        paddle_right: false,
+        fall_distance: 0.0,
+        hurt_time: 0i32,
+        hurt_dir: 1i32,
+        hurt_damage: 0.0f32,
+    }
+    srv.stage8.vehicle_state.insert(ueid, st)
+    let plist: Vec<i32> = []
+    srv.stage8.vehicle_passengers.insert(ueid, move plist)
+    srv.stage8.vehicle_kinds.insert(ueid, norm.clone())
+    pb_apply_vehicle_items_nbt(mut srv, ueid, comp)
+    if norm == "minecraft:furnace_minecart" {
+        let fuel = pb_get_i32_any(comp, "Fuel") ?? 0i32
+        srv.stage8.vehicle_fuel.insert(ueid, fuel)
+        let px = comp.get_double("PushX") ?? 0.0
+        let pz = comp.get_double("PushZ") ?? 0.0
+        srv.stage8.vehicle_push.insert(ueid, (px, pz))
+    }
+    if norm == "minecraft:tnt_minecart" {
+        let fuse = pb_get_i32_any(comp, "fuse") ?? -1i32
+        srv.stage8.vehicle_tnt_fuse.insert(ueid, if fuse >= 0 { fuse } else { -1i32 })
+    }
+    if norm == "minecraft:hopper_minecart" {
+        srv.stage8.vehicle_enabled.insert(ueid, comp.get_bool("Enabled") ?? true)
+    }
+    eid
+}
+
+priv fn pe_load_tags(mut srv: ServerState, eid: i32, comp: xb_nbt.NbtCompound) {
+    let .Some(list) = comp.get_list("Tags") else { return }
+    let tags: Set<str> = Set.new()
+    for i in 0..list.len() {
+        if list.get_str(i) is .Some(t) {
+            let _ = tags.insert(move t)
+        }
+    }
+    if !tags.is_empty() {
+        srv.stage7.entity_tags.insert(eid, move tags)
+    }
+}
+
+priv fn pe_load_item_entity(
+    mut srv: ServerState,
+    comp: xb_nbt.NbtCompound,
+    dcode: u8,
+) -> Option<i32> {
+    let .Some(item_comp) = comp.get_compound("Item") else { return .None }
+    let stack = pb_parse_item_stack(srv, item_comp)
+    if xb_menu.is_empty(stack) {
+        return .None
+    }
+    let pos3 = pb_read_vec3(comp, "Pos") ?? (0.0, 0.0, 0.0)
+    let motion = pb_read_vec3(comp, "Motion") ?? (0.0, 0.0, 0.0)
+    let rot = pb_read_rotation(comp, "Rotation")
+    let age = pb_get_i32_any(comp, "Age") ?? 0i32
+    let pickup_raw = pb_get_i32_any(comp, "PickupDelay") ?? 0i32
+    let pickup_delay: u16 = if pickup_raw < 0 { 0u16 } else if pickup_raw > 32767 { 32767u16 } else { pickup_raw.to_u16() }
+    let eid = srv.next_entity_id
+    srv.next_entity_id += 1
+    let item_id = stack.item_id
+    let item_count = stack.count
+    let row = xb_entity.EntityRow {
+        entity_id: eid,
+        gen: 1u32,
+        kind: xb_entity.EntityKind.DroppedItem,
+        alive: true,
+        x: pos3.0,
+        y: pos3.1,
+        z: pos3.2,
+        vx: motion.0,
+        vy: motion.1,
+        vz: motion.2,
+        yaw: rot.0,
+        pitch: rot.1,
+        half_w: 0.125,
+        height: 0.25,
+        health: 5.0f32,
+        max_health: 5.0f32,
+        absorption: 0.0f32,
+        flags: 0u16,
+        hurt_time: 0u8,
+        invuln_ticks: 0u8,
+        on_ground: comp.get_bool("OnGround") ?? false,
+        age_ticks: age.cast_unsigned(),
+        owner_entity_id: 0,
+        item_id,
+        item_count,
+        pickup_delay,
+    }
+    let h = srv.entities.spawn(row)
+    srv.spatial.insert(h.slot, pos3.0, pos3.2)
+    srv.ground_stacks.insert(eid, move stack)
+    if pb_uuid_from_ints(comp.get_int_array("Target")) is .Some(target_uuid) {
+        give_set_item_target(mut srv, eid, target_uuid)
+    }
+    srv.stage8.mob_nbt_extra.insert(eid.cast_unsigned(), xb_nbt.clone_compound(comp))
+    if dcode != 0u8 {
+        srv.stage8.entity_dims.insert(eid, dcode)
+    }
+    pe_load_tags(mut srv, eid, comp)
+    .Some(eid)
+}
+
+priv fn pe_load_orb_entity(
+    mut srv: ServerState,
+    comp: xb_nbt.NbtCompound,
+    dcode: u8,
+) -> i32 {
+    let pos3 = pb_read_vec3(comp, "Pos") ?? (0.0, 0.0, 0.0)
+    let motion = pb_read_vec3(comp, "Motion") ?? (0.0, 0.0, 0.0)
+    let rot = pb_read_rotation(comp, "Rotation")
+    let value = pb_get_i32_any(comp, "Value") ?? 1i32
+    let age = pb_get_i32_any(comp, "Age") ?? 0i32
+    let count = pb_get_i32_any(comp, "Count") ?? 1i32
+    let eid = srv.next_entity_id
+    srv.next_entity_id += 1
+    let orb = S8XpOrb {
+        entity_id: eid,
+        dim: dcode,
+        x: pos3.0,
+        y: pos3.1,
+        z: pos3.2,
+        vx: motion.0,
+        vy: motion.1,
+        vz: motion.2,
+        yaw: rot.0,
+        value,
+        count,
+        age: if age < 0 { 0u32 } else { age.to_u32() },
+        on_ground: comp.get_bool("OnGround") ?? false,
+        following: 0,
+        alive: true,
+    }
+    srv.stage8.xp_orbs.push(orb)
+    srv.stage8.mob_nbt_extra.insert(eid.cast_unsigned(), xb_nbt.clone_compound(comp))
+    if dcode != 0u8 {
+        srv.stage8.entity_dims.insert(eid, dcode)
+    }
+    pe_load_tags(mut srv, eid, comp)
+    eid
+}
+
+priv fn pe_load_falling_entity(
+    mut srv: ServerState,
+    comp: xb_nbt.NbtCompound,
+    dcode: u8,
+) -> Option<i32> {
+    let .Some(eid) = s7_load_falling_block_nbt(mut srv, comp) else { return .None }
+    if dcode != 0u8 {
+        srv.stage8.entity_dims.insert(eid, dcode)
+    }
+    pe_load_tags(mut srv, eid, comp)
+    .Some(eid)
+}
+
+priv fn pe_load_extra_entity(
+    mut srv: ServerState,
+    norm: str,
+    comp: xb_nbt.NbtCompound,
+    dcode: u8,
+) -> Option<i32> {
+    let pos3 = pb_read_vec3(comp, "Pos") ?? (0.0, 0.0, 0.0)
+    if norm == "minecraft:leash_knot" {
+        let bx = xb_math.floor_f64(pos3.0)
+        let by = xb_math.floor_f64(pos3.1)
+        let bz = xb_math.floor_f64(pos3.2)
+        for k in 0..srv.stage8.extras.len() {
+            let ex = srv.stage8.extras[k]
+            if ex.alive && ex.kind == S8_EXTRA_LEASH_KNOT && ex.dim == dcode
+                && xb_math.floor_f64(ex.x) == bx
+                && xb_math.floor_f64(ex.y) == by
+                && xb_math.floor_f64(ex.z) == bz
+            {
+                return .Some(ex.entity_id)
+            }
+        }
+    }
+    let prev_dim = srv.stage8.pending_dim
+    srv.stage8.pending_dim = dcode
+    let res = s8_load_extra_nbt(mut srv, norm, pos3.0, pos3.1, pos3.2, .Some(xb_nbt.clone_compound(comp)))
+    srv.stage8.pending_dim = prev_dim
+    match res {
+        .Ok(eid) => {
+            let _ = srv.stage8.sent_extra_add.remove(eid)
+            srv.stage7.extra_summon_nbt.insert(eid.cast_unsigned(), xb_nbt.clone_compound(comp))
+            let age_raw = pb_get_i32_any(comp, "Age") ?? 0i32
+            if age_raw > 0i32 {
+                for k in 0..srv.stage8.extras.len() {
+                    if srv.stage8.extras[k].entity_id == eid {
+                        srv.stage8.extras[k].age = age_raw.to_u32()
+                    }
+                }
+            }
+            .Some(eid)
+        },
+        .Err(_) => .None,
+    }
+}
+
+priv fn pe_load_entity_compound(
+    mut srv: ServerState,
+    norm: str,
+    comp: xb_nbt.NbtCompound,
+    dcode: u8,
+) -> Option<i32> {
+    if pe_entity_is_vehicle_id(norm) {
+        return .Some(pe_load_vehicle_entity(mut srv, norm, comp, dcode))
+    }
+    if norm == "minecraft:item" {
+        return pe_load_item_entity(mut srv, comp, dcode)
+    }
+    if norm == "minecraft:experience_orb" {
+        return .Some(pe_load_orb_entity(mut srv, comp, dcode))
+    }
+    if norm == "minecraft:falling_block" {
+        return pe_load_falling_entity(mut srv, comp, dcode)
+    }
+    if s8_extra_kind_from_name(norm) is .Some(_) {
+        return pe_load_extra_entity(mut srv, norm, comp, dcode)
+    }
+    if xb_mobs.mob_kind_from_name(norm) is .Some(kind) {
+        return .Some(pe_spawn_loaded_mob(mut srv, kind, comp, dcode))
+    }
+    .None
+}
+
+priv fn pe_load_passengers(
+    mut srv: ServerState,
+    parent: i32,
+    comp: xb_nbt.NbtCompound,
+    dcode: u8,
+    depth: u32,
+) {
+    if depth > 64u32 {
+        return
+    }
+    let .Some(plist) = comp.get_list("Passengers") else { return }
+    for i in 0..plist.len() {
+        let .Some(child) = plist.get_compound(i) else { continue }
+        let .Some(id) = child.get_str("id") else { continue }
+        if pb_comp_uuid(child) is .Some(u) {
+            if pe_has_live_or_player_uuid(srv, u) {
+                continue
+            }
+        }
+        let norm = if id.contains(":") { id.clone() } else { "minecraft:$id" }
+        let .Some(eid) = pe_load_entity_compound(mut srv, norm, child, dcode) else { continue }
+        let _ = s8_mount_entity_loaded(mut srv, eid, parent)
+        pe_load_passengers(mut srv, eid, child, dcode, depth + 1u32)
+    }
+}
+
+priv fn pe_load_root_vehicle(
+    mut srv: ServerState,
+    peid: i32,
+    conn_raw: u64,
+    p: xb_nbt.NbtCompound,
+) {
+    let .Some(rv) = p.get_compound("RootVehicle") else { return }
+    let .Some(ent) = rv.get_compound("Entity") else { return }
+    let .Some(root_uuid) = pb_comp_uuid(ent) else { return }
+    let attach_uuid = pb_uuid_from_ints(rv.get_int_array("Attach"))
+    let dim = pb_dim_code(stage10_player_dim(srv.stage10, conn_raw))
+    let existing_root = pe_find_non_player_by_uuid(srv, root_uuid)
+    let fresh_root: i32 = 0
+    if existing_root is .None && !pe_player_uuid_online(srv, root_uuid) {
+        let .Some(id_raw) = ent.get_str("id") else { return }
+        let norm = if id_raw.contains(":") { id_raw.clone() } else { "minecraft:$id_raw" }
+        let .Some(eid) = pe_load_entity_compound(mut srv, norm, ent, dim) else { return }
+        pe_load_passengers(mut srv, eid, ent, dim, 0u32)
+        fresh_root = eid
+    }
+    let attach: i32 = 0
+    if attach_uuid is .Some(au) {
+        if pe_uuid_eq(root_uuid, au) {
+            if existing_root is .Some(er) {
+                attach = er
+            } else {
+                attach = fresh_root
+            }
+        } else if pe_find_non_player_by_uuid(srv, au) is .Some(ae) {
+            attach = ae
+        }
+    }
+    if attach > 0 || fresh_root > 0 {
+        srv.stage8.pending_root_mount.insert(peid, (attach, fresh_root))
+    }
+}
+
+priv fn pe_mob_ages(kind: xb_mobs.MobKind) -> bool {
+    match kind {
+        .Cow | .Pig | .Sheep | .Chicken | .Villager | .Horse | .Cat | .Bee | .Axolotl | .Wolf | .Hoglin | .TraderLlama
+        | .Armadillo | .Camel | .CamelHusk | .Donkey | .Dolphin | .Fox | .Frog | .GlowSquid
+        | .Goat | .HappyGhast | .Llama | .Mooshroom | .Mule | .Nautilus | .Ocelot | .Panda
+        | .Parrot | .PolarBear | .Rabbit | .SkeletonHorse | .Sniffer | .Strider | .Turtle
+        | .WanderingTrader | .ZombieHorse | .ZombieNautilus => true,
+        _ => false,
+    }
+}
+
+priv fn pe_default_int(mut c: xb_nbt.NbtCompound, key: str) {
+    if !c.contains(key) {
+        c.put_int(key.clone(), 0i32)
+    }
+}
+
+priv fn pe_default_byte(mut c: xb_nbt.NbtCompound, key: str) {
+    if !c.contains(key) {
+        c.put_byte(key.clone(), 0i8)
+    }
+}
+
+priv fn pe_living_defaults(mut c: xb_nbt.NbtCompound) {
+    if !c.contains("Brain") {
+        let brain = xb_nbt.NbtCompound.new()
+        brain.put_compound("memories", xb_nbt.NbtCompound.new())
+        c.put_compound("Brain", move brain)
+    }
+    if !c.contains("AbsorptionAmount") {
+        c.put_float("AbsorptionAmount", 0.0f32)
+    }
+    if !c.contains("HurtTime") {
+        c.put_short("HurtTime", 0i16)
+    }
+    if !c.contains("DeathTime") {
+        c.put_short("DeathTime", 0i16)
+    }
+    pe_default_byte(mut c, "FallFlying")
+}
+
+priv fn pe_put_live_mob_state(mut c: xb_nbt.NbtCompound, srv: ServerState, eid_u: u32, kind: xb_mobs.MobKind) {
+    if kind == .Boat || kind == .Minecart {
+        return
+    }
+    let .Some(row) = srv.stage8.mobs.row_of(eid_u) else { return }
+    // A missing live key (including a zero seed) must replace stale raw NBT too.
+    let _ = c.remove("DeathLootTable")
+    let _ = c.remove("DeathLootTableSeed")
+    let live = xb_nbt.NbtCompound.new()
+    s7_fill_mob_compound(srv, eid_u.cast_signed(), eid_u, row, mut live)
+    let keys = live.keys_view()
+    for i in 0..keys.len() {
+        let k = keys[i]
+        match k {
+            "id" | "Pos" | "Motion" | "Rotation" | "FallDistance" | "NoAI" | "Age" | "OnGround" | "Health"
+            | "PersistenceRequired" | "Invulnerable" | "UUID" | "Passengers" => continue,
+            _ => {},
+        }
+        if live.get_cloned(k) is .Some(tag) {
+            c.insert(k.clone(), move tag)
+        }
+    }
+}
+
+priv fn pe_write_vehicle_extras(mut c: xb_nbt.NbtCompound, srv: ServerState, eid_u: u32) {
+    if srv.stage6.cart_items.get_view(eid_u.cast_signed()) is .Some(items) {
+        c.put_list("Items", s8_vehicle_items_nbt(srv, items.view_of()))
+    }
+    if srv.stage8.vehicle_fuel.lookup(eid_u) is .Some(fuel) {
+        c.put_short("Fuel", fuel.to_i16())
+    }
+    if srv.stage8.vehicle_push.lookup(eid_u) is .Some(push) {
+        c.put_double("PushX", push.0)
+        c.put_double("PushZ", push.1)
+    }
+    if srv.stage8.vehicle_tnt_fuse.lookup(eid_u) is .Some(fuse) {
+        if fuse >= 0 {
+            c.put_short("fuse", fuse.to_i16())
+        }
+    }
+    if srv.stage8.vehicle_enabled.lookup(eid_u) is .Some(en) {
+        c.put_bool("Enabled", en)
+    }
+}
+
+priv fn pe_mob_nbt(
+    srv: ServerState,
+    eid_u: u32,
+    kind: xb_mobs.MobKind,
+    x: f64, y: f64, z: f64,
+    vx: f64, vy: f64, vz: f64,
+    yaw: f32, pitch: f32,
+    hp: f32, persistent: bool, on_ground: bool, age_ticks: i32,
+) -> xb_nbt.NbtCompound {
+    let raw_loaded = match srv.stage8.mob_nbt_extra.get_view(eid_u) {
+        .Some(rv) => rv.contains("UUID"),
+        .None => false,
+    }
+    if (kind == xb_mobs.MobKind.Boat || kind == xb_mobs.MobKind.Minecart) && !raw_loaded {
+        let vc = xb_nbt.NbtCompound.new()
+        let vid = match srv.stage8.vehicle_kinds.lookup(eid_u) {
+            .Some(v) => v.clone(),
+            .None => if kind == xb_mobs.MobKind.Boat { "minecraft:oak_boat" } else { "minecraft:minecart" },
+        }
+        vc.put_str("id", move vid)
+        pb_put_vec3(mut vc, "Pos", x, y, z)
+        pb_put_vec3(mut vc, "Motion", vx, vy, vz)
+        pb_put_rotation(mut vc, yaw, pitch)
+        vc.put_byte("OnGround", if on_ground { 1i8 } else { 0i8 })
+        vc.put_byte("Invulnerable", if srv.stage7.entity_invulnerable.contains(eid_u.cast_signed()) { 1i8 } else { 0i8 })
+        pb_entity_base_defaults(mut vc, srv, eid_u)
+        if kind == xb_mobs.MobKind.Minecart {
+            vc.put_bool("FlippedRotation", false)
+            vc.put_bool("HasTicked", false)
+        }
+        pe_write_vehicle_extras(mut vc, srv, eid_u)
+        s7_put_tags(mut vc, srv, eid_u.cast_signed())
+        return vc
+    }
+    let c = match srv.stage8.mob_nbt_extra.get_cloned(eid_u) {
+        .Some(raw) => raw,
+        .None => xb_nbt.NbtCompound.new(),
+    }
+    let _ = c.remove("Passengers")
+    let id = match srv.stage8.vehicle_kinds.lookup(eid_u) {
+        .Some(v) => v.clone(),
+        .None => if kind == xb_mobs.MobKind.Boat {
+            "minecraft:oak_boat"
+        } else if kind == xb_mobs.MobKind.Minecart {
+            "minecraft:minecart"
+        } else {
+            xb_mobs.mob_spec(kind).registry_name.clone()
+        },
+    }
+    c.put_str("id", move id)
+    pb_put_vec3(mut c, "Pos", x, y, z)
+    pb_put_vec3(mut c, "Motion", vx, vy, vz)
+    pb_put_rotation(mut c, yaw, pitch)
+    c.put_byte("OnGround", if on_ground { 1i8 } else { 0i8 })
+    c.put_byte("Invulnerable", if srv.stage7.entity_invulnerable.contains(eid_u.cast_signed()) { 1i8 } else { 0i8 })
+    if kind == xb_mobs.MobKind.Boat || kind == xb_mobs.MobKind.Minecart {
+        let _ = c.remove("HurtTime")
+        let _ = c.remove("HurtDir")
+        let _ = c.remove("Damage")
+        let _ = c.remove("hurt_time")
+        let _ = c.remove("hurt_dir")
+        let _ = c.remove("hurt_damage")
+    } else {
+        c.put_float("Health", hp)
+        c.put_byte("PersistenceRequired", if persistent { 1i8 } else { 0i8 })
+        if srv.stage7.entity_no_ai.contains(eid_u.cast_signed()) {
+            c.put_byte("NoAI", 1i8)
+        } else {
+            let _ = c.remove("NoAI")
+        }
+        if pe_mob_ages(kind) {
+            c.put_int("Age", age_ticks)
+            pe_default_int(mut c, "ForcedAge")
+            pe_default_byte(mut c, "AgeLocked")
+            if kind != xb_mobs.MobKind.Villager {
+                pe_default_int(mut c, "InLove")
+            }
+        }
+        pe_living_defaults(mut c)
+        pe_default_byte(mut c, "LeftHanded")
+        pe_default_byte(mut c, "CanPickUpLoot")
+    }
+    pb_entity_base_defaults(mut c, srv, eid_u)
+    if !raw_loaded {
+        let vzomb = kind == xb_mobs.MobKind.Zombie || kind == xb_mobs.MobKind.Husk
+            || kind == xb_mobs.MobKind.Drowned
+            || kind == xb_mobs.MobKind.Frostbite || kind == xb_mobs.MobKind.ZombieNautilus
+        if vzomb {
+            pe_default_int(mut c, "DrownedConversionTime")
+            if (c.get_int("DrownedConversionTime") ?? -1) == 0 {
+                c.put_int("DrownedConversionTime", -1)
+            }
+            pe_default_int(mut c, "InWaterTime")
+            if (c.get_int("InWaterTime") ?? -1) == 0 {
+                c.put_int("InWaterTime", -1)
+            }
+            pe_default_int(mut c, "FreezingTime")
+            if (c.get_int("FreezingTime") ?? -1) == 0 {
+                c.put_int("FreezingTime", -1)
+            }
+            pe_default_int(mut c, "FrostbiteConversionTime")
+            if (c.get_int("FrostbiteConversionTime") ?? -1) == 0 {
+                c.put_int("FrostbiteConversionTime", -1)
+            }
+        }
+        if c.get_list("active_effects") is .Some(el) {
+            if el.is_empty() {
+                let _ = c.remove("active_effects")
+            }
+        }
+        if kind == xb_mobs.MobKind.Villager || kind == xb_mobs.MobKind.WanderingTrader {
+            pe_default_byte(mut c, "FoodLevel")
+            if !c.contains("Inventory") {
+                c.put_list("Inventory", xb_nbt.NbtList.new())
+            }
+            pe_default_byte(mut c, "AgeLocked")
+            if c.get_compound("Offers") is .Some(oc) {
+                let empty_offers = match oc.get_list("Recipes") {
+                    .Some(rl) => rl.is_empty(),
+                    .None => true,
+                }
+                if empty_offers {
+                    let _ = c.remove("Offers")
+                }
+            }
+        }
+        let _ = c.remove("random_spawn_bonus")
+        let _ = c.remove("follow_range_bonus")
+        let _ = c.remove("leader_health_bonus")
+        if !c.contains("current_impulse_context_reset_grace_time") {
+            c.put_int("current_impulse_context_reset_grace_time", 0)
+        }
+    }
+    pe_write_vehicle_extras(mut c, srv, eid_u)
+    pe_put_live_mob_state(mut c, srv, eid_u, kind)
+    c
+}
+
+priv fn pe_item_nbt(
+    srv: ServerState,
+    eid: i32,
+    stack: xb_menu.ItemStack,
+    x: f64, y: f64, z: f64,
+    vx: f64, vy: f64, vz: f64,
+    yaw: f32, pitch: f32,
+    age_ticks: u32, pickup_delay: u16, on_ground: bool,
+) -> xb_nbt.NbtCompound {
+    let c = match srv.stage8.mob_nbt_extra.get_cloned(eid.cast_unsigned()) {
+        .Some(raw) => raw,
+        .None => xb_nbt.NbtCompound.new(),
+    }
+    c.put_str("id", "minecraft:item")
+    pb_put_vec3(mut c, "Pos", x, y, z)
+    pb_put_vec3(mut c, "Motion", vx, vy, vz)
+    pb_put_rotation(mut c, yaw, pitch)
+    c.put_short("Health", 5i16)
+    c.put_short("Age", age_ticks.cast_signed().to_i16())
+    c.put_short("PickupDelay", pickup_delay.to_i16())
+    c.put_byte("OnGround", if on_ground { 1i8 } else { 0i8 })
+    if srv.ground_item_targets.get_view(eid) is .Some(target) {
+        let ua: Vec<i32> = Vec.with_capacity(4)
+        ua.push(((target.hi >> 32) & 0xFFFFFFFFu64).to_u32().cast_signed())
+        ua.push((target.hi & 0xFFFFFFFFu64).to_u32().cast_signed())
+        ua.push(((target.lo >> 32) & 0xFFFFFFFFu64).to_u32().cast_signed())
+        ua.push((target.lo & 0xFFFFFFFFu64).to_u32().cast_signed())
+        c.put_int_array("Target", move ua)
+    }
+    pb_entity_base_defaults(mut c, srv, eid.cast_unsigned())
+    s7_put_tags(mut c, srv, eid)
+    let item_comp = s7_item_stack_compound(srv, stack)
+    c.put_compound("Item", move item_comp)
+    c
+}
+
+priv fn pe_orb_nbt(srv: ServerState, o: S8XpOrb) -> xb_nbt.NbtCompound {
+    let c = match srv.stage8.mob_nbt_extra.get_cloned(o.entity_id.cast_unsigned()) {
+        .Some(raw) => raw,
+        .None => xb_nbt.NbtCompound.new(),
+    }
+    c.put_str("id", "minecraft:experience_orb")
+    pb_put_vec3(mut c, "Pos", o.x, o.y, o.z)
+    pb_put_vec3(mut c, "Motion", o.vx, o.vy, o.vz)
+    pb_put_rotation(mut c, o.yaw, 0.0f32)
+    c.put_short("Health", 5i16)
+    c.put_short("Value", o.value.to_i16())
+    c.put_short("Age", o.age.to_i32().to_i16())
+    c.put_int("Count", o.count)
+    c.put_byte("OnGround", if o.on_ground { 1i8 } else { 0i8 })
+    pb_entity_base_defaults(mut c, srv, o.entity_id.cast_unsigned())
+    s7_put_tags(mut c, srv, o.entity_id)
+    c
+}
+
+priv fn pe_extra_nbt(srv: ServerState, e: S8ExtraEntity) -> xb_nbt.NbtCompound {
+    let comp = if et_is_new_kind(e.kind) {
+        xb_nbt.NbtCompound.new()
+    } else {
+        match srv.stage7.extra_summon_nbt.get_cloned(e.entity_id.cast_unsigned()) {
+            .Some(raw) => xb_nbt.clone_compound(raw),
+            .None => xb_nbt.NbtCompound.new(),
+        }
+    }
+    comp.put_str("id", s8_extra_registry_name(e.kind))
+    pb_put_vec3(mut comp, "Pos", e.x, e.y, e.z)
+    pb_put_vec3(mut comp, "Motion", e.vx, e.vy, e.vz)
+    pb_put_rotation(mut comp, e.yaw, e.pitch)
+    comp.put_byte("OnGround", if e.on_ground { 1i8 } else { 0i8 })
+    comp.put_double("fall_distance", 0.0)
+    pb_entity_base_defaults(mut comp, srv, e.entity_id.cast_unsigned())
+    s7_append_extra_save_nbt(srv, e, mut comp)
+    s7_put_tags(mut comp, srv, e.entity_id)
+    if srv.stage8.extra_meta.lookup(e.entity_id) is .Some(meta) {
+        if e.kind == S8_EXTRA_ARROW {
+            comp.put_short("life", meta.life.to_i16())
+            comp.put_byte("shake", meta.in_ground_time.to_i8())
+            comp.put_byte("pickup", meta.pickup.to_i8())
+            comp.put_double("damage", meta.damage)
+            comp.put_bool("crit", meta.crit)
+            comp.put_byte("PierceLevel", meta.pierce.to_i8())
+            comp.put_bool("inGround", e.in_ground)
+        } else if e.kind == S8_EXTRA_TRIDENT {
+            comp.put_short("life", meta.life.to_i16())
+            comp.put_byte("pickup", meta.pickup.to_i8())
+            comp.put_double("damage", meta.damage)
+            comp.put_bool("inGround", e.in_ground)
+        } else if e.kind == S8_EXTRA_WIND_CHARGE || e.kind == S8_EXTRA_FIREBALL {
+            comp.put_double("acceleration_power", meta.accel_power)
+        }
+        if !comp.contains("Owner") {
+            if meta.owner_hi != 0u64 || meta.owner_lo != 0u64 {
+                let ua: Vec<i32> = Vec.with_capacity(4)
+                ua.push(((meta.owner_hi >> 32) & 0xFFFFFFFFu64).to_u32().cast_signed())
+                ua.push((meta.owner_hi & 0xFFFFFFFFu64).to_u32().cast_signed())
+                ua.push(((meta.owner_lo >> 32) & 0xFFFFFFFFu64).to_u32().cast_signed())
+                ua.push((meta.owner_lo & 0xFFFFFFFFu64).to_u32().cast_signed())
+                comp.put_int_array("Owner", move ua)
+            }
+        }
+        if meta.fire_ticks > 0i32 {
+            comp.put_short("Fire", meta.fire_ticks.to_i16())
+        }
+    }
+    comp
+}
+
+priv fn pe_add_entity_nbt(
+    mut map: Map<i64, Vec<xb_nbt.NbtCompound>>,
+    pos: xb_math.ChunkPos,
+    move comp: xb_nbt.NbtCompound,
+) {
+    let key = pos.pack_long()
+    match map.remove(key) {
+        .Some(vec) => {
+            vec.push(move comp)
+            map.insert(key, move vec)
+        },
+        .None => {
+            let vec: Vec<xb_nbt.NbtCompound> = Vec.with_capacity(2)
+            vec.push(move comp)
+            map.insert(key, move vec)
+        },
+    }
+}
+
+priv fn pe_save_entity_dim(
+    srv: ServerState,
+    dcode: u8,
+    entity_dir: str,
+    live: Map<i64, Vec<xb_nbt.NbtCompound>>,
+    loaded_keys: Vec<i64>,
+    ts: u32,
+) -> Result<u64, str> needs { std.sys.Fs } {
+    let visited: Set<i64> = Set.new()
+    let keys: Vec<i64> = Vec.with_capacity(live.len() + loaded_keys.len())
+    let lk = live.keys_view()
+    for i in 0..lk.len() {
+        keys.push(lk[i])
+        let _ = visited.insert(lk[i])
+    }
+    for i in 0..loaded_keys.len() {
+        let k = loaded_keys[i]
+        if visited.insert(k) {
+            keys.push(k)
+        }
+    }
+    let entries: Vec<(xb_math.ChunkPos, xb_nbt.NbtCompound)> = Vec.with_capacity(keys.len())
+    for i in 0..keys.len() {
+        let key = keys[i]
+        if pb_is_unreadable_dcode(srv, dcode, key) {
+            continue
+        }
+        let pos = xb_math.ChunkPos.unpack_long(key)
+        let raw_opt = xb_anvil.read_region_chunk_nbt(entity_dir, pos) catch {
+            err => return .Err("failed to read entity region: ${std.text.show(err)}"),
+        }
+        let has_live = live.contains(key)
+        let owned_chunk = has_live || entity_chunk_is_dirty(srv, dcode, key)
+        if !owned_chunk {
+            continue
+        }
+        if raw_opt.is_none() && !has_live {
+            continue
+        }
+        let root = match raw_opt {
+            .Some(named) => named.root,
+            .None => xb_nbt.NbtCompound.new(),
+        }
+        let out_list = xb_nbt.NbtList.new()
+        if root.get_list("Entities") is .Some(raw_list) {
+            for j in 0..raw_list.len() {
+                if raw_list.get_compound(j) is .Some(rc) {
+                    let keep = match rc.get_str("id") {
+                        .Some(id) => !pe_entity_is_modeled(id),
+                        .None => true,
+                    }
+                    if keep {
+                        out_list.push(.Compound(rc))
+                    }
+                }
+            }
+        }
+        if live.get_view(key) is .Some(vec) {
+            for j in 0..vec.len() {
+                out_list.push(.Compound(xb_nbt.clone_compound(vec[j])))
+            }
+        }
+        root.put_int("DataVersion", PB_DATA_VERSION)
+        root.put_list("Entities", move out_list)
+        let parr: Vec<i32> = Vec.with_capacity(2)
+        parr.push(pos.x)
+        parr.push(pos.z)
+        root.put_int_array("Position", move parr)
+        entries.push((pos, move root))
+    }
+    pb_write_region_nbt_batch(entity_dir, entries, ts)
+}
+
+priv fn pe_add_suspended(srv: ServerState, dcode: u8, mut live: Map<i64, Vec<xb_nbt.NbtCompound>>) {
+    let keys = srv.stage8.suspended_entities[dcode.to_u64()].keys_view()
+    for i in 0..keys.len() {
+        if srv.stage8.suspended_entities[dcode.to_u64()].get_view(keys[i]) is .Some(list) {
+            for j in 0..list.len() {
+                pe_add_entity_nbt(mut live, xb_math.ChunkPos.unpack_long(keys[i]), xb_nbt.clone_compound(list[j]))
+            }
+        }
+    }
+}
+
+priv fn pe_push_dim_entity(
+    dcode: u8,
+    cpos: xb_math.ChunkPos,
+    move comp: xb_nbt.NbtCompound,
+    mut ow_live: Map<i64, Vec<xb_nbt.NbtCompound>>,
+    mut nw_live: Map<i64, Vec<xb_nbt.NbtCompound>>,
+    mut end_live: Map<i64, Vec<xb_nbt.NbtCompound>>,
+) {
+    if dcode == 1u8 {
+        pe_add_entity_nbt(mut nw_live, cpos, move comp)
+    } else if dcode == 2u8 {
+        pe_add_entity_nbt(mut end_live, cpos, move comp)
+    } else {
+        pe_add_entity_nbt(mut ow_live, cpos, move comp)
+    }
+}
+
+priv fn pe_save_entities(mut srv: ServerState) -> Result<u64, str> needs { std.sys.Fs } {
+    let root: str = ""
+    if srv.anvil is .Some(store) {
+        root = store.root_dir.clone()
+    } else {
+        return .Ok(0u64)
+    }
+    let layout = xb_anvil.WorldLayout.resolve(root) catch {
+        err => return .Err("failed to resolve world layout: ${std.text.show(err)}"),
+    }
+    let ts: u32 = if srv.tick > 0 { srv.tick.to_u32() } else { 1u32 }
+    let ow_live: Map<i64, Vec<xb_nbt.NbtCompound>> = Map.new()
+    let nw_live: Map<i64, Vec<xb_nbt.NbtCompound>> = Map.new()
+    let end_live: Map<i64, Vec<xb_nbt.NbtCompound>> = Map.new()
+
+    {
+        let v = srv.stage8.mobs.hot.view_of()
+        for i in 0..srv.stage8.mobs.hot.len() {
+            if !v.alive[i] {
+                continue
+            }
+            let eid = v.entity_id[i].cast_signed()
+            if srv.stage8.rider_vehicle.contains(eid) {
+                continue
+            }
+            let .Some(comp) = persistence_entity_tree_nbt(srv, eid, 0u32) else { continue }
+            let cpos = xb_math.ChunkPos.new(xb_math.floor_f64(v.x[i]) >> 4, xb_math.floor_f64(v.z[i]) >> 4)
+            let dcode = srv.stage8.entity_dims.lookup(eid) ?? 0u8
+            pe_push_dim_entity(dcode, cpos, move comp, mut ow_live, mut nw_live, mut end_live)
+        }
+    }
+    for i in 0..srv.stage8.xp_orbs.len() {
+        let o = srv.stage8.xp_orbs[i]
+        if !o.alive || srv.stage8.rider_vehicle.contains(o.entity_id) {
+            continue
+        }
+        let .Some(comp) = persistence_entity_tree_nbt(srv, o.entity_id, 0u32) else { continue }
+        let cpos = xb_math.ChunkPos.new(xb_math.floor_f64(o.x) >> 4, xb_math.floor_f64(o.z) >> 4)
+        pe_push_dim_entity(o.dim, cpos, move comp, mut ow_live, mut nw_live, mut end_live)
+    }
+    for i in 0..srv.stage8.extras.len() {
+        let e = srv.stage8.extras[i]
+        if !e.alive || srv.stage8.rider_vehicle.contains(e.entity_id) {
+            continue
+        }
+        let .Some(comp) = persistence_entity_tree_nbt(srv, e.entity_id, 0u32) else { continue }
+        let cpos = xb_math.ChunkPos.new(xb_math.floor_f64(e.x) >> 4, xb_math.floor_f64(e.z) >> 4)
+        pe_push_dim_entity(e.dim, cpos, move comp, mut ow_live, mut nw_live, mut end_live)
+    }
+    for i in 0..srv.stage7.falling_blocks.len() {
+        let fb = srv.stage7.falling_blocks[i].clone()
+        if !fb.alive || srv.stage8.rider_vehicle.contains(fb.entity_id) {
+            continue
+        }
+        let .Some(comp) = persistence_entity_tree_nbt(srv, fb.entity_id, 0u32) else { continue }
+        let cpos = xb_math.ChunkPos.new(xb_math.floor_f64(fb.pos_x) >> 4, xb_math.floor_f64(fb.pos_z) >> 4)
+        let dcode = srv.stage8.entity_dims.lookup(fb.entity_id) ?? 0u8
+        pe_push_dim_entity(dcode, cpos, move comp, mut ow_live, mut nw_live, mut end_live)
+    }
+    let gkeys = srv.ground_stacks.keys_view()
+    for i in 0..gkeys.len() {
+        let eid = gkeys[i]
+        if !srv.ground_stacks.contains(eid) || srv.stage8.rider_vehicle.contains(eid) {
+            continue
+        }
+        let .Some(slot) = srv.entities.slot_by_entity_id(eid) else { continue }
+        let v = srv.entities.rows.view_of()
+        let idx = slot.to_u64()
+        if idx >= srv.entities.rows.len() || !v.alive[idx] || v.kind[idx] != xb_entity.EntityKind.DroppedItem {
+            continue
+        }
+        let .Some(comp) = persistence_entity_tree_nbt(srv, eid, 0u32) else { continue }
+        let cpos = xb_math.ChunkPos.new(xb_math.floor_f64(v.x[idx]) >> 4, xb_math.floor_f64(v.z[idx]) >> 4)
+        let dcode = srv.stage8.entity_dims.lookup(eid) ?? 0u8
+        pe_push_dim_entity(dcode, cpos, move comp, mut ow_live, mut nw_live, mut end_live)
+    }
+
+    pe_add_suspended(srv, 0u8, mut ow_live)
+    pe_add_suspended(srv, 1u8, mut nw_live)
+    pe_add_suspended(srv, 2u8, mut end_live)
+
+    let ow_loaded: Vec<i64> = Vec.with_capacity(srv.world.chunks.len())
+    let okv = srv.world.chunks.keys_view()
+    for i in 0..okv.len() { ow_loaded.push(okv[i]) }
+    let nw_loaded: Vec<i64> = Vec.with_capacity(srv.stage10.nether_world.chunks.len())
+    let nkv = srv.stage10.nether_world.chunks.keys_view()
+    for i in 0..nkv.len() { nw_loaded.push(nkv[i]) }
+    let end_loaded: Vec<i64> = Vec.with_capacity(srv.stage10.end_world.chunks.len())
+    let ekv = srv.stage10.end_world.chunks.keys_view()
+    for i in 0..ekv.len() { end_loaded.push(ekv[i]) }
+    let dirty_ek: Vec<i64> = Vec.with_capacity(srv.stage8.dirty_entity_chunks.len())
+    {
+        let dk = srv.stage8.dirty_entity_chunks.keys_view()
+        for i in 0..dk.len() { dirty_ek.push(dk[i]) }
+    }
+    for i in 0..dirty_ek.len() {
+        let k = dirty_ek[i]
+        if entity_chunk_is_dirty(srv, 0u8, k) { ow_loaded.push(k) }
+        if entity_chunk_is_dirty(srv, 1u8, k) { nw_loaded.push(k) }
+        if entity_chunk_is_dirty(srv, 2u8, k) { end_loaded.push(k) }
+    }
+
+    let ow_saved = pe_save_entity_dim(srv, 0u8, layout.overworld.entities_dir, ow_live, ow_loaded, ts)?
+    let nw_saved = pe_save_entity_dim(srv, 1u8, layout.nether.entities_dir, nw_live, nw_loaded, ts)?
+    let end_saved = pe_save_entity_dim(srv, 2u8, layout.the_end.entities_dir, end_live, end_loaded, ts)?
+
+    // Keep still-loaded chunks marked dirty so subsequent entity deaths or moves
+    // before the next save still rewrite the chunk instead of resurrecting stale copies.
+    let next_dirty: Map<i64, u8> = Map.new()
+    for i in 0..dirty_ek.len() {
+        let k = dirty_ek[i]
+        let prev_bits = srv.stage8.dirty_entity_chunks.lookup(k) ?? 0u8
+        let keep_bits: u8 = 0u8
+        if (prev_bits & 1u8) != 0u8 && srv.world.chunks.contains(k) {
+            keep_bits = keep_bits | 1u8
+        }
+        if (prev_bits & 2u8) != 0u8 && srv.stage10.nether_world.chunks.contains(k) {
+            keep_bits = keep_bits | 2u8
+        }
+        if (prev_bits & 4u8) != 0u8 && srv.stage10.end_world.chunks.contains(k) {
+            keep_bits = keep_bits | 4u8
+        }
+        if keep_bits != 0u8 {
+            next_dirty.insert(k, keep_bits)
+        }
+    }
+    srv.stage8.dirty_entity_chunks = move next_dirty
+    for d in 0..3u64 {
+        srv.stage8.suspended_entities[d].clear()
+    }
+    .Ok(ow_saved + nw_saved + end_saved)
+}
+
+// ---------------------------------------------------------------------------
+// Player data (`players/data/<uuid>.dat`), advancements, and stats
+// ---------------------------------------------------------------------------
+
+priv fn pe_inventory_slot_from_vanilla(v: i32) -> Option<u64> {
+    if v >= 0 && v <= 8 {
+        return .Some(xb_menu.SLOT_HOTBAR_START + v.to_u64())
+    }
+    if v >= 9 && v <= 35 {
+        return .Some(v.to_u64())
+    }
+    if v == 36 { return .Some(xb_menu.SLOT_ARMOR_START + 3u64) }
+    if v == 37 { return .Some(xb_menu.SLOT_ARMOR_START + 2u64) }
+    if v == 38 { return .Some(xb_menu.SLOT_ARMOR_START + 1u64) }
+    if v == 39 { return .Some(xb_menu.SLOT_ARMOR_START) }
+    if v == 40 || v == -106 { return .Some(xb_menu.SLOT_OFFHAND) }
+    if v >= 100 && v <= 103 { return .Some(xb_menu.SLOT_ARMOR_START + (v - 100).to_u64()) }
+    .None
+}
+
+priv fn pe_inventory_slot_to_vanilla(sl: u64) -> i32 {
+    if sl >= xb_menu.SLOT_HOTBAR_START && sl <= xb_menu.SLOT_HOTBAR_END {
+        return (sl - xb_menu.SLOT_HOTBAR_START).to_i32()
+    }
+    if sl >= xb_menu.SLOT_MAIN_START && sl <= xb_menu.SLOT_MAIN_END {
+        return sl.to_i32()
+    }
+    if sl >= xb_menu.SLOT_ARMOR_START && sl <= xb_menu.SLOT_ARMOR_END {
+        return (xb_menu.SLOT_ARMOR_END + 4u64 - sl).to_i32()
+    }
+    if sl == xb_menu.SLOT_OFFHAND {
+        return 40
+    }
+    -1
+}
+
+priv fn pe_player_inventory_list(srv: ServerState, s: Session) -> xb_nbt.NbtList {
+    let policy = mode_window_save_policy(srv, s)
+    let list = xb_nbt.NbtList.new()
+    for sl in 0..s.inventory.slots.len() {
+        if xb_menu.is_empty(s.inventory.slots[sl]) { continue }
+        let vslot = pe_inventory_slot_to_vanilla(sl)
+        if vslot < 0 { continue }
+        if policy is .Some(allow) {
+            if !mode_window_item_allowed(srv, s.inventory.slots[sl], allow.view_of()) { continue }
+        }
+        let ic = s7_item_stack_compound(srv, s.inventory.slots[sl])
+        ic.put_byte("Slot", vslot.to_i8())
+        list.push(.Compound(ic))
+    }
+    list
+}
+
+priv fn pe_load_score_and_death(p: xb_nbt.NbtCompound, mut s: Session) {
+    s.score = p.get_int("Score") ?? 0
+    s.last_death = .None
+    if p.get_compound("LastDeathLocation") is .Some(gp) {
+        if gp.get_int_array("pos") is .Some(at) && at.len() == 3u64 {
+            let name = gp.get_str("dimension") ?? "minecraft:overworld"
+            let dim = if name == "minecraft:the_nether" { 1u8 } else if name == "minecraft:the_end" { 2u8 } else { 0u8 }
+            s.last_death = .Some((dim, xb_math.BlockPos.new(at[0], at[1], at[2])))
+        }
+    }
+}
+
+priv fn pe_load_player_common(mut srv: ServerState, mut s: Session, p: xb_nbt.NbtCompound) {
+    if pb_read_vec3(p, "Pos") is .Some(pos) {
+        s.x = pos.0
+        s.y = pos.1
+        s.z = pos.2
+    }
+    if pb_read_vec3(p, "Motion") is .Some(m) {
+        s.vel_x = m.0
+        s.vel_y = m.1
+        s.vel_z = m.2
+    }
+    let rot = pb_read_rotation(p, "Rotation")
+    s.yaw = rot.0
+    s.pitch = rot.1
+    if p.get_bool("OnGround") is .Some(v) { s.on_ground = v }
+    if p.get_double("fall_distance") is .Some(v) {
+        s.fall_distance = v
+    } else if p.get_float("FallDistance") is .Some(v) {
+        s.fall_distance = v.to_f64()
+    }
+    if p.get_short("Fire") is .Some(v) && v > 0i16 { s.vitals.fire_ticks = v.to_i32() }
+    if p.get_short("Air") is .Some(v) { s.vitals.air_supply = v.to_i32() }
+    if p.get_int("TicksFrozen") is .Some(v) {
+        s.ticks_frozen = if v <= 0 { 0u16 } else if v > 140 { 140u16 } else { v.to_u16() }
+    }
+    if p.get_float("Health") is .Some(v) { s.vitals.health = v }
+    if p.get_float("AbsorptionAmount") is .Some(v) { s.vitals.absorption = v }
+    if p.get_int("foodLevel") is .Some(v) { s.vitals.food.food = v }
+    if p.get_int("foodTickTimer") is .Some(v) {
+        s.vitals.food.tick_timer = if v < 0 { 0u32 } else { v.to_u32() }
+    }
+    if p.get_float("foodSaturationLevel") is .Some(v) { s.vitals.food.saturation = v }
+    if p.get_float("foodExhaustionLevel") is .Some(v) { s.vitals.food.exhaustion = v }
+    if p.get_int("playerGameType") is .Some(v) {
+        if v >= 0 && v <= 3 {
+            if xb_player.GameMode.from_wire_u8(v.to_u8()) is .Some(gm) {
+                s.vitals.gamemode = gm
+            }
+        }
+    }
+    if p.get_compound("abilities") is .Some(ab) {
+        if ab.get_bool("flying") is .Some(fl) {
+            s.flying = fl && (s.vitals.gamemode == .Creative || s.vitals.gamemode == .Spectator)
+        }
+    }
+    if p.get_str("Dimension") is .Some(dn) {
+        if pb_dim_from_name(dn) is .Some(dim) {
+            if dim == .Overworld {
+                let _ = srv.stage10.player_dims.remove(s.conn_id.raw)
+            } else {
+                srv.stage10.player_dims.insert(s.conn_id.raw, dim)
+            }
+        }
+    }
+    let es = xb_player.EffectSet.new()
+    s.vitals.effects = pe_load_effects_into(p, move es)
+    s.xp_level = p.get_int("XpLevel") ?? s.xp_level
+    let loaded_seed = p.get_int("XpSeed") ?? s.xp_seed
+    if loaded_seed == 0 {
+        s.xp_seed = xb_menu.reroll_enchant_seed((srv.level_dat.seed ^ srv.tick.to_i64() ^ s.entity_id.to_i64()).to_i32())
+    } else {
+        s.xp_seed = loaded_seed
+    }
+    s.xp_total = p.get_int("XpTotal") ?? s.xp_total
+    s.xp_progress = p.get_float("XpP") ?? s.xp_progress
+    pe_load_score_and_death(p, mut s)
+
+    for elem in mut s.inventory.slots {
+        let _ = std.mem.replace(mut elem, xb_menu.ItemStack.empty())
+    }
+    if p.get_list("Inventory") is .Some(inv_list) {
+        for i in 0..inv_list.len() {
+            if inv_list.get_compound(i) is .Some(ic) {
+                let vslot = pb_get_i32_any(ic, "Slot") ?? -1
+                if pe_inventory_slot_from_vanilla(vslot) is .Some(idx) {
+                    if idx < s.inventory.slots.len() {
+                        let st = pb_parse_item_stack(srv, ic)
+                        if !xb_menu.is_empty(st) {
+                            s.inventory.slots[idx] = move st
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if p.get_int("SelectedItemSlot") is .Some(v) {
+        s.inventory.selected = if v < 0 { 0u8 } else if v > 8 { 8u8 } else { v.to_u8() }
+    }
+    if p.get_compound("recipeBook") is .Some(rb_comp) {
+        s.inventory.recipe_book = xb_menu.PlayerRecipeBook.from_nbt(rb_comp)
+    } else {
+        s.inventory.recipe_book = xb_menu.PlayerRecipeBook.new()
+    }
+
+    let chest = xb_menu.EnderChestContainer.new()
+    if p.get_list("EnderItems") is .Some(elist) {
+        for i in 0..elist.len() {
+            if elist.get_compound(i) is .Some(ic) {
+                let slot = pb_get_i32_any(ic, "Slot") ?? -1
+                if slot >= 0 && slot < 27 {
+                    let st = pb_parse_item_stack(srv, ic)
+                    if !xb_menu.is_empty(st) {
+                        chest.slots[slot.to_u64()] = move st
+                    }
+                }
+            }
+        }
+    }
+    srv.ender_chests.insert(s.conn_id.raw, move chest)
+
+    if p.get_compound("respawn") is .Some(rc) {
+        if rc.get_str("dimension") is .Some(dn) && pb_dim_from_name(dn) is .Some(dim) {
+            if rc.get_int_array("pos") is .Some(arr) && arr.len() >= 3u64 {
+                let yaw = rc.get_float("yaw") ?? 0.0f32
+                srv.stage7.respawn_points.insert(s.conn_id.raw, (dim, arr[0], arr[1], arr[2], yaw))
+            }
+        }
+        if rc.get_bool("forced") ?? false {
+            let _ = srv.stage7.respawn_forced.insert(s.conn_id.raw)
+        } else {
+            let _ = srv.stage7.respawn_forced.remove(s.conn_id.raw)
+        }
+    }
+    pe_load_root_vehicle(mut srv, s.entity_id, s.conn_id.raw, p)
+}
+
+priv fn pe_two_digits(n: i64) -> str {
+    if n < 10i64 { "0$n" } else { "$n" }
+}
+
+priv fn pe_format_obtained(ms: i64) -> str {
+    let secs = if ms >= 0i64 { ms / 1000i64 } else { (ms - 999i64) / 1000i64 }
+    let days = if secs >= 0i64 { secs / 86400i64 } else { (secs - 86399i64) / 86400i64 }
+    let rem = secs - days * 86400i64
+    let z = days + 719468i64
+    let era = if z >= 0i64 { z / 146097i64 } else { (z - 146096i64) / 146097i64 }
+    let doe = z - era * 146097i64
+    let yoe = (doe - doe / 1460i64 + doe / 36524i64 - doe / 146096i64) / 365i64
+    let y = yoe + era * 400i64
+    let doy = doe - (365i64 * yoe + yoe / 4i64 - yoe / 100i64)
+    let mp = (5i64 * doy + 2i64) / 153i64
+    let d = doy - (153i64 * mp + 2i64) / 5i64 + 1i64
+    let m = if mp < 10i64 { mp + 3i64 } else { mp - 9i64 }
+    let year = if m <= 2i64 { y + 1i64 } else { y }
+    let ystr = if year < 10i64 { "000$year" } else if year < 100i64 { "00$year" } else if year < 1000i64 { "0$year" } else { "$year" }
+    let hh = rem / 3600i64
+    let mi = (rem % 3600i64) / 60i64
+    let ss = rem % 60i64
+    "$ystr-${pe_two_digits(m)}-${pe_two_digits(d)} ${pe_two_digits(hh)}:${pe_two_digits(mi)}:${pe_two_digits(ss)} +0000"
+}
+
+priv fn pe_parse_digits(s: str, at: u64, n: u64) -> Option<i64> {
+    if at + n > s.len() {
+        return .None
+    }
+    let v: i64 = 0i64
+    for i in at..(at + n) {
+        let b = s.byte(i)
+        if b < 48u8 || b > 57u8 {
+            return .None
+        }
+        v = v * 10i64 + (b - 48u8).to_i64()
+    }
+    .Some(v)
+}
+
+priv fn pe_parse_obtained(s: str) -> Option<i64> {
+    if s.len() < 25u64 {
+        return .None
+    }
+    let .Some(year) = pe_parse_digits(s, 0u64, 4u64) else { return .None }
+    let .Some(month) = pe_parse_digits(s, 5u64, 2u64) else { return .None }
+    let .Some(day) = pe_parse_digits(s, 8u64, 2u64) else { return .None }
+    let .Some(hh) = pe_parse_digits(s, 11u64, 2u64) else { return .None }
+    let .Some(mi) = pe_parse_digits(s, 14u64, 2u64) else { return .None }
+    let .Some(ss) = pe_parse_digits(s, 17u64, 2u64) else { return .None }
+    let sign_byte = s.byte(20u64)
+    if sign_byte != 43u8 && sign_byte != 45u8 {
+        return .None
+    }
+    let .Some(oh) = pe_parse_digits(s, 21u64, 2u64) else { return .None }
+    let .Some(om) = pe_parse_digits(s, 23u64, 2u64) else { return .None }
+    if month < 1i64 || month > 12i64 || day < 1i64 || day > 31i64 || hh > 23i64 || mi > 59i64 || ss > 60i64 {
+        return .None
+    }
+    let y0 = if month <= 2i64 { year - 1i64 } else { year }
+    let era = if y0 >= 0i64 { y0 / 400i64 } else { (y0 - 399i64) / 400i64 }
+    let yoe = y0 - era * 400i64
+    let mp = (month + 9i64) % 12i64
+    let doy = (153i64 * mp + 2i64) / 5i64 + day - 1i64
+    let doe = yoe * 365i64 + yoe / 4i64 - yoe / 100i64 + doy
+    let days = era * 146097i64 + doe - 719468i64
+    let local = days * 86400i64 + hh * 3600i64 + mi * 60i64 + ss
+    let off = oh * 3600i64 + om * 60i64
+    let utc = if sign_byte == 43u8 { local - off } else { local + off }
+    .Some(utc * 1000i64)
+}
+
+priv fn pe_parse_advancements(bytes: [u8]) -> xb_rules.PlayerProgress fails { std.json.Bad, std.Malformed } {
+    let prog = xb_rules.PlayerProgress.new()
+    let p = std.json.Pull.new(bytes)
+    p.enter_object()?
+    loop {
+        let .Some(key) = p.next_field_key()? else { break }
+        let adv_id = std.text.from_utf8_slice(key)?
+        if adv_id == "DataVersion" {
+            p.skip_value()?
+            continue
+        }
+        p.enter_object()?
+        loop {
+            let .Some(field_key) = p.next_field_key()? else { break }
+            let field = std.text.from_utf8_slice(field_key)?
+            if field == "done" {
+                if p.read_bool()? {
+                    let _ = prog.completed.insert(adv_id.clone())
+                }
+            } else if field == "criteria" {
+                p.enter_object()?
+                let done: Set<str> = Set.new()
+                loop {
+                    let .Some(criterion) = p.next_field_key()? else { break }
+                    let cname = std.text.from_utf8_slice(criterion)?
+                    let _ = done.insert(cname.clone())
+                    let when = p.read_str()?
+                    let ms = pe_parse_obtained(when) ?? 0i64
+                    let times: Map<str, i64> = match prog.criteria_ms.remove(adv_id) {
+                        .Some(t) => move t,
+                        .None => Map.new(),
+                    }
+                    times.insert(cname.clone(), ms)
+                    prog.criteria_ms.insert(adv_id.clone(), move times)
+                }
+                if !done.is_empty() {
+                    prog.criteria_done.insert(adv_id.clone(), move done)
+                }
+            } else {
+                p.skip_value()?
+            }
+        }
+    }
+    prog
+}
+
+priv fn pe_load_advancements(mut srv: ServerState, uuid: str, path: str) needs { std.sys.Fs } {
+    let exists = std.sys.Fs.exists(path) catch {
+        err => {
+            srv.log_line("cannot read advancements $path: ${std.text.show(err)}")
+            return
+        },
+    }
+    if !exists {
+        return
+    }
+    let bytes = std.sys.Fs.read(path) catch {
+        err => {
+            srv.log_line("cannot read advancements $path: ${std.text.show(err)}")
+            return
+        },
+    }
+    let prog = try {
+        pe_parse_advancements(bytes.items.view_of())?
+    } catch {
+        std.json.Bad { .. } | std.Malformed { .. } => {
+            srv.log_line("cannot read advancements $path: malformed JSON")
+            return
+        },
+    }
+    srv.stage7.adv_progress.insert(uuid.clone(), move prog)
+}
+
+priv fn pe_save_advancements(srv: ServerState, uuid: str, path: str) -> Result<(), str> needs { std.sys.Fs } {
+    let .Some(prog) = srv.stage7.adv_progress.get_view(uuid) else {
+        return .Ok(())
+    }
+    let ids: Set<str> = Set.new()
+    let done_items = prog.completed.items_view()
+    for i in 0..done_items.len() { let _ = ids.insert(done_items[i].clone()) }
+    let crit_keys = prog.criteria_done.keys_view()
+    for i in 0..crit_keys.len() { let _ = ids.insert(crit_keys[i].clone()) }
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"DataVersion\":5141")
+    let id_items = ids.items_view()
+    for i in 0..id_items.len() {
+        let id = id_items[i].clone()
+        b.push_str(",\"")
+        b.push_str(id)
+        b.push_str("\":{\"criteria\":{")
+        let first = true
+        if prog.criteria_done.get_view(id) is .Some(cset) {
+            let cnames = cset.items_view()
+            for j in 0..cnames.len() {
+                if !first { b.push_str(",") }
+                first = false
+                let cname = cnames[j].clone()
+                b.push_str("\"")
+                b.push_str(cname)
+                b.push_str("\":\"")
+                let cms = 0i64
+                if prog.criteria_ms.get_view(id) is .Some(times) {
+                    if times.lookup(cname) is .Some(v) { cms = v }
+                }
+                b.push_str(pe_format_obtained(cms))
+                b.push_str("\"")
+            }
+        }
+        b.push_str("},\"done\":")
+        b.push_str(if prog.completed.contains(id) { "true" } else { "false" })
+        b.push_str("}")
+    }
+    b.push_str("}\n")
+    let data = std.bytes.Bytes.into_vec(move b)
+    xb_anvil.atomic_write_file(path, move data) catch {
+        err => return .Err("failed to write advancements: ${std.text.show(err)}"),
+    }
+    .Ok(())
+}
+
+priv fn pe_parse_stats(bytes: [u8]) -> PlayerStats fails { std.json.Bad, std.Malformed } {
+    let ps = PlayerStats.new()
+    let p = std.json.Pull.new(bytes)
+    p.enter_object()?
+    loop {
+        let .Some(field) = p.next_field_key()? else { break }
+        let name = std.text.from_utf8_slice(field)?
+        if name == "stats" {
+            p.enter_object()?
+            loop {
+                let .Some(catfield) = p.next_field_key()? else { break }
+                let catfull = std.text.from_utf8_slice(catfield)?
+                if !catfull.starts_with("minecraft:") {
+                    p.skip_value()?
+                    continue
+                }
+                let cat = catfull[10..catfull.len()].clone()
+                p.enter_object()?
+                loop {
+                    let .Some(entryfield) = p.next_field_key()? else { break }
+                    let entry = std.text.from_utf8_slice(entryfield)?
+                    let raw = p.read_i64()?
+                    let v = if raw < 0i64 { 0i32 } else if raw > 2147483647i64 { 2147483647i32 } else { raw.to_i32() }
+                    ps.values.insert("$cat:$entry", v)
+                }
+            }
+        } else {
+            p.skip_value()?
+        }
+    }
+    ps
+}
+
+priv fn pe_load_stats(mut srv: ServerState, holder: str, path: str) needs { std.sys.Fs } {
+    let exists = xb_anvil.file_exists(path) catch {
+        err => {
+            srv.log_line("cannot read stats $path: ${std.text.show(err)}")
+            return
+        },
+    }
+    if !exists {
+        return
+    }
+    let bytes = xb_anvil.read_file_bytes(path) catch {
+        err => {
+            srv.log_line("cannot read stats $path: ${std.text.show(err)}")
+            return
+        },
+    }
+    let ps = try {
+        pe_parse_stats(bytes.view_of())?
+    } catch {
+        std.json.Bad { .. } | std.Malformed { .. } => {
+            srv.log_line("cannot read stats $path: malformed JSON")
+            return
+        },
+    }
+    srv.stage7.player_stats.insert(holder.clone(), move ps)
+    stats_mark_all_dirty(mut srv, holder)
+}
+
+priv fn pe_save_stats(srv: ServerState, holder: str, path: str) -> Result<(), str> needs { std.sys.Fs } {
+    let .Some(ps) = srv.stage7.player_stats.get_view(holder) else {
+        return .Ok(())
+    }
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"stats\":{")
+    let cats = ["custom", "mined", "crafted", "used", "broken", "picked_up", "dropped", "killed", "killed_by"]
+    let first_cat = true
+    let keys = ps.values.keys_view()
+    for ci in 0..cats.len() {
+        let cat = cats[ci]
+        let prefix = "$cat:"
+        let any = false
+        for i in 0..keys.len() {
+            if keys[i].starts_with(prefix) {
+                any = true
+                break
+            }
+        }
+        if !any { continue }
+        if !first_cat { b.push_str(",") }
+        first_cat = false
+        b.push_str("\"minecraft:$cat\":{")
+        let first_entry = true
+        for i in 0..keys.len() {
+            let k = keys[i]
+            if k.starts_with(prefix) {
+                if !first_entry { b.push_str(",") }
+                first_entry = false
+                let entry = k[prefix.len()..k.len()]
+                let val = ps.values.lookup(k) ?? 0i32
+                b.push_str("\"$entry\":$val")
+            }
+        }
+        b.push_str("}")
+    }
+    b.push_str("},\"DataVersion\":5141}\n")
+    let data = std.bytes.Bytes.into_vec(move b)
+    xb_anvil.atomic_write_file(path, move data) catch {
+        err => return .Err("failed to write stats: ${std.text.show(err)}"),
+    }
+    .Ok(())
+}
+
+priv fn pe_save_player_session(
+    mut srv: ServerState,
+    s: Session,
+    layout: xb_anvil.WorldLayout,
+) -> Result<(), str> needs { std.sys.Fs } {
+    let uuid_str = s.uuid.to_dashed_str()
+    let path = std.path.join(layout.players_data_dir, "${uuid_str}.dat")
+    xb_anvil.ensure_dir_all(layout.players_data_dir) catch {
+        err => return .Err("failed to create players/data: ${std.text.show(err)}"),
+    }
+    let had_existing = xb_anvil.file_exists(path) catch {
+        err => return .Err("failed to check player data: ${std.text.show(err)}"),
+    }
+    let old_bytes: Vec<u8> = if had_existing {
+        xb_anvil.read_file_bytes(path) catch {
+            err => return .Err("failed to read player data: ${std.text.show(err)}"),
+        }
+    } else {
+        Vec.new()
+    }
+    let root = if had_existing {
+        let decoded_opt: Option<xb_nbt.NamedNbt> = try {
+            .Some(xb_nbt.decode_named_gzip(old_bytes.view_of())?)
+        } catch {
+            err => {
+                srv.log_line("player data $path is unreadable (${std.text.show(err)}); moving it to $path.corrupt")
+                std.sys.Fs.rename(path, "${path}.corrupt") catch {
+                    rerr => return .Err("failed to preserve unreadable player data: ${std.text.show(rerr)}"),
+                }
+                .None
+            },
+        }
+        match decoded_opt {
+            .Some(decoded) => decoded.root,
+            .None => xb_nbt.NbtCompound.new(),
+        }
+    } else {
+        xb_nbt.NbtCompound.new()
+    }
+
+    pb_build_player_root(srv, s, mut root)
+    let _ = srv.stage8.root_vehicle_cache.remove(s.entity_id)
+
+    let gz = xb_nbt.encode_named_gzip("", root) catch {
+        err => return .Err("failed to encode player data: ${std.text.show(err)}"),
+    }
+    if had_existing && !old_bytes.is_empty() {
+        xb_anvil.atomic_write_file("${path}_old", move old_bytes) catch {
+            err => return .Err("failed to write player data backup: ${std.text.show(err)}"),
+        }
+    }
+    xb_anvil.atomic_write_file(path, move gz) catch {
+        err => return .Err("failed to write player data: ${std.text.show(err)}"),
+    }
+
+    let adv_path = std.path.join(layout.players_advancements_dir, "${uuid_str}.json")
+    pe_save_advancements(srv, uuid_str, adv_path)?
+    let stats_path = std.path.join(layout.players_stats_dir, "${uuid_str}.json")
+    pe_save_stats(srv, s.name, stats_path)?
+    .Ok(())
+}

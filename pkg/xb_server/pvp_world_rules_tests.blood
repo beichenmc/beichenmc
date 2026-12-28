@@ -1,0 +1,609 @@
+/// Deterministic regression tests for per-world `keepInventory`, `showDeathMessages`,
+/// `naturalRegeneration`, `pvp` (melee, sweep, Nether, projectiles, self-arrow),
+/// death drops/XP/curses, respawn XP retention, and sprint cancellation callers.
+namespace xb_server
+
+priv fn pwr_death_key(c: xb_proto.TextComponent) -> str {
+    if c.translate is .Some(key) && !c.translate_with.is_empty() {
+        return "${key}:${c.translate_with[0].text}"
+    }
+    c.text.clone()
+}
+
+priv fn pwr_decode_kill_messages(pkts: [(i32, Vec<u8>)]) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..pkts.len() {
+        let (pid, payload) = pkts[i]
+        if pid == xb_proto.PLAY_CB_PLAYER_COMBAT_KILL {
+            let msg_opt: Option<str> = try {
+                let r = xb_proto.PacketReader.new(payload.view_of())
+                let pkt = xb_proto.PlayerCombatKill.decode(mut r)?
+                .Some(pwr_death_key(pkt.message))
+            } catch {
+                xb_proto.ProtoError.UnexpectedEof | xb_proto.ProtoError.VarIntTooLong
+                    | xb_proto.ProtoError.StringTooLong | xb_proto.ProtoError.InvalidUtf8
+                    | xb_proto.ProtoError.InvalidPacketId(_) | xb_proto.ProtoError.PacketTooLarge
+                    | xb_proto.ProtoError.DecompressError | xb_proto.ProtoError.InvalidForwarding
+                    | xb_proto.ProtoError.Nbt(_) | xb_proto.ProtoError.InvalidData(_) => .None,
+            }
+            if msg_opt is .Some(m) {
+                out.push(move m)
+            }
+        }
+    }
+    out
+}
+
+priv fn pwr_decode_system_chats(pkts: [(i32, Vec<u8>)]) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..pkts.len() {
+        let (pid, payload) = pkts[i]
+        if pid == xb_proto.PLAY_CB_SYSTEM_CHAT {
+            let msg_opt: Option<str> = try {
+                let r = xb_proto.PacketReader.new(payload.view_of())
+                let pkt = xb_proto.SystemChat.decode(mut r)?
+                .Some(pwr_death_key(pkt.content))
+            } catch {
+                xb_proto.ProtoError.UnexpectedEof | xb_proto.ProtoError.VarIntTooLong
+                    | xb_proto.ProtoError.StringTooLong | xb_proto.ProtoError.InvalidUtf8
+                    | xb_proto.ProtoError.InvalidPacketId(_) | xb_proto.ProtoError.PacketTooLarge
+                    | xb_proto.ProtoError.DecompressError | xb_proto.ProtoError.InvalidForwarding
+                    | xb_proto.ProtoError.Nbt(_) | xb_proto.ProtoError.InvalidData(_) => .None,
+            }
+            if msg_opt is .Some(m) {
+                out.push(move m)
+            }
+        }
+    }
+    out
+}
+
+priv fn pwr_prepare_player(mut srv: ServerState, conn_raw: u64, x: f64, y: f64, z: f64, hp: f32) {
+    if srv.sessions.remove(conn_raw) is .Some(s) {
+        s.x = x
+        s.y = y
+        s.z = z
+        s.last_tick_x = x
+        s.last_tick_y = y
+        s.last_tick_z = z
+        s.on_ground = true
+        s.vitals.gamemode = .Survival
+        s.vitals.dead = false
+        s.vitals.health = hp
+        s.vitals.absorption = 0.0f32
+        s.vitals.food = xb_player.FoodStats.new()
+        s.hurt_invuln_ticks = 0u8
+        s.last_hurt_raw = 0.0f32
+        s.ticks_since_attack = 100u32
+        s.shield_blocking = false
+        s.sprinting = false
+        s.sneaking = false
+        srv.sessions.insert(conn_raw, move s)
+    }
+}
+
+priv fn pwr_move_native_dim(mut srv: ServerState, conn_raw: u64, dim: xb_survival.SurvivalDim) {
+    if dim == .Overworld {
+        let _ = srv.stage10.player_dims.remove(conn_raw)
+    } else {
+        srv.stage10.player_dims.insert(conn_raw, dim)
+    }
+    sync_player_world_for_dim(mut srv, conn_raw, dim)
+}
+
+priv fn pwr_xp_orb_total(srv: ServerState, dim_code: u8) -> i32 {
+    let total = 0
+    for i in 0..srv.stage8.xp_orbs.len() {
+        let orb = srv.stage8.xp_orbs[i]
+        if orb.alive && orb.dim == dim_code {
+            total += orb.value * orb.count
+        }
+    }
+    total
+}
+
+priv fn pwr_health_of(srv: ServerState, conn_raw: u64) -> f32 {
+    match srv.sessions.get_view(conn_raw) {
+        .Some(s) => s.vitals.health,
+        .None => -1.0f32,
+    }
+}
+
+priv fn pwr_sprinting_of(srv: ServerState, conn_raw: u64) -> bool {
+    match srv.sessions.get_view(conn_raw) {
+        .Some(s) => s.sprinting,
+        .None => false,
+    }
+}
+
+priv fn pwr_eid_of(srv: ServerState, conn_raw: u64) -> i32 {
+    match srv.sessions.get_view(conn_raw) {
+        .Some(s) => s.entity_id,
+        .None => -1i32,
+    }
+}
+
+test "world rules: keepInventory isolates drops, curses, xp orbs, and respawn xp across worlds" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        srv.stage7.gamerules.do_mob_spawning = false
+        apply_plugin_actions(mut srv, [
+            .CreateWorld { name: "arena_keep", env: "normal", generator: "flat", seed: 101i64 },
+            .CreateWorld { name: "arena_drop", env: "normal", generator: "flat", seed: 102i64 },
+            .SetWorldGamerule { world: "arena_keep", rule: "keep_inventory", value: "true" },
+            .SetWorldGamerule { world: "arena_drop", rule: "keepInventory", value: "false" },
+        ])
+        let keep_dim = managed_resolve(srv, "arena_keep") ?? .Overworld
+        let drop_dim = managed_resolve(srv, "arena_drop") ?? .Overworld
+        let keep_code = s8_dim_to_u8(keep_dim)
+        let drop_code = s8_dim_to_u8(drop_dim)
+
+        let alice = join_offline_player(mut srv, hub, "Alice")
+        let bob = join_offline_player(mut srv, hub, "Bob")
+        apply_plugin_teleport_world(mut srv, alice.raw, "arena_keep", 0.5, -60.0, 0.5, 0.0f32, 0.0f32)
+        apply_plugin_teleport_world(mut srv, bob.raw, "arena_drop", 0.5, -60.0, 0.5, 0.0f32, 0.0f32)
+        flush_pending_console_cmds(mut srv)
+
+        // Global keepInventory=false, but Alice dies in arena_keep (keep_inventory=true).
+        srv.stage7.gamerules.keep_inventory = false
+        pwr_prepare_player(mut srv, alice.raw, 0.5, -60.0, 0.5, 20.0f32)
+        if srv.sessions.remove(alice.raw) is .Some(a_s) {
+            let vanish = xb_menu.ItemStack.new(xb_menu.FALLBACK_APPLE, 1u8, 64u8)
+            xb_menu.set_enchant_named(mut vanish, "minecraft:vanishing_curse", 1u8)
+            let bind_helm = xb_menu.ItemStack.new(FALLBACK_DIAMOND_HELMET, 1u8, 1u8)
+            xb_menu.set_enchant_named(mut bind_helm, "minecraft:binding_curse", 1u8)
+            a_s.inventory.slots[xb_menu.SLOT_HOTBAR_START] = xb_menu.ItemStack.new(xb_menu.FALLBACK_DIAMOND_SWORD, 1u8, 1u8)
+            a_s.inventory.slots[xb_menu.SLOT_MAIN_START] = move vanish
+            a_s.inventory.slots[xb_menu.SLOT_ARMOR_START] = move bind_helm
+            a_s.xp_level = 10
+            a_s.xp_total = 160
+            a_s.xp_progress = 0.5f32
+            a_s.score = 42
+            handle_player_death(mut srv, mut a_s, "Alice died")
+            assert xb_menu.total_item_count(a_s.inventory) == 3u64
+            srv.sessions.insert(alice.raw, move a_s)
+        } else {
+            assert false
+        }
+        assert srv.ground_stacks.is_empty()
+        assert pwr_xp_orb_total(srv, keep_code) == 0
+
+        // Respawning from arena_keep into Overworld (keepInventory=false) still keeps XP and score.
+        srv.stage7.respawn_points.insert(alice.raw, (.Overworld, 0, 64, 0, 0.0f32))
+        if srv.sessions.remove(alice.raw) is .Some(a_r) {
+            handle_player_respawn(mut srv, mut a_r)
+            assert a_r.xp_level == 10 && a_r.xp_total == 160 && a_r.xp_progress == 0.5f32 && a_r.score == 42
+            srv.sessions.insert(alice.raw, move a_r)
+        } else {
+            assert false
+        }
+
+        // Global keepInventory=true, but Bob dies in arena_drop (keepInventory=false).
+        srv.stage7.gamerules.keep_inventory = true
+        pwr_prepare_player(mut srv, bob.raw, 0.5, -60.0, 0.5, 20.0f32)
+        if srv.sessions.remove(bob.raw) is .Some(b_s) {
+            let vanish_b = xb_menu.ItemStack.new(xb_menu.FALLBACK_APPLE, 1u8, 64u8)
+            xb_menu.set_enchant_named(mut vanish_b, "minecraft:vanishing_curse", 1u8)
+            let bind_b = xb_menu.ItemStack.new(FALLBACK_DIAMOND_HELMET, 1u8, 1u8)
+            xb_menu.set_enchant_named(mut bind_b, "minecraft:binding_curse", 1u8)
+            b_s.inventory.slots[xb_menu.SLOT_HOTBAR_START] = xb_menu.ItemStack.new(xb_menu.FALLBACK_DIAMOND_SWORD, 1u8, 1u8)
+            b_s.inventory.slots[xb_menu.SLOT_MAIN_START] = move vanish_b
+            b_s.inventory.slots[xb_menu.SLOT_ARMOR_START] = move bind_b
+            b_s.xp_level = 10
+            b_s.xp_total = 160
+            b_s.xp_progress = 0.5f32
+            b_s.score = 42
+            handle_player_death(mut srv, mut b_s, "Bob died")
+            assert xb_menu.total_item_count(b_s.inventory) == 0u64
+            srv.sessions.insert(bob.raw, move b_s)
+        } else {
+            assert false
+        }
+        let saw_sword = false
+        let saw_bind = false
+        let saw_vanish = false
+        let gkeys = srv.ground_stacks.keys_view()
+        for i in 0..gkeys.len() {
+            if srv.ground_stacks.get_view(gkeys[i]) is .Some(st) {
+                if st.item_id == xb_menu.FALLBACK_DIAMOND_SWORD { saw_sword = true }
+                if st.item_id == FALLBACK_DIAMOND_HELMET { saw_bind = true }
+                if st.item_id == xb_menu.FALLBACK_APPLE { saw_vanish = true }
+            }
+        }
+        assert saw_sword && saw_bind && !saw_vanish
+        assert pwr_xp_orb_total(srv, drop_code) == 70
+        if srv.sessions.remove(bob.raw) is .Some(b_r) {
+            handle_player_respawn(mut srv, mut b_r)
+            assert b_r.xp_level == 0 && b_r.xp_total == 0 && b_r.xp_progress == 0.0f32 && b_r.score == 0
+            srv.sessions.insert(bob.raw, move b_r)
+        } else {
+            assert false
+        }
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "world rules: showDeathMessages isolates combat kill and system chat per world" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        srv.stage7.gamerules.do_mob_spawning = false
+        apply_plugin_actions(mut srv, [
+            .CreateWorld { name: "arena_quiet", env: "normal", generator: "flat", seed: 201i64 },
+            .CreateWorld { name: "arena_loud", env: "normal", generator: "flat", seed: 202i64 },
+            .SetWorldGamerule { world: "arena_quiet", rule: "show_death_messages", value: "false" },
+            .SetWorldGamerule { world: "arena_loud", rule: "showDeathMessages", value: "true" },
+        ])
+        let alice = join_offline_player(mut srv, hub, "Alice")
+        let bob = join_offline_player(mut srv, hub, "Bob")
+        apply_plugin_teleport_world(mut srv, alice.raw, "arena_quiet", 0.5, -60.0, 0.5, 0.0f32, 0.0f32)
+        apply_plugin_teleport_world(mut srv, bob.raw, "arena_loud", 0.5, -60.0, 0.5, 0.0f32, 0.0f32)
+        flush_pending_console_cmds(mut srv)
+        let _ = test_drain_packets(hub, alice)
+        let _ = test_drain_packets(hub, bob)
+
+        // Global true, arena_quiet false -> empty combat kill text and no chat broadcast.
+        srv.stage7.gamerules.show_death_messages = true
+        if srv.sessions.remove(alice.raw) is .Some(a_s) {
+            handle_player_death(mut srv, mut a_s, "Alice fell")
+            srv.sessions.insert(alice.raw, move a_s)
+        } else {
+            assert false
+        }
+        let a_pkts = test_drain_packets(hub, alice)
+        let b_pkts = test_drain_packets(hub, bob)
+        let a_kills = pwr_decode_kill_messages(a_pkts.view_of())
+        assert a_kills.len() == 1u64 && a_kills[0] == ""
+        assert pwr_decode_system_chats(a_pkts.view_of()).is_empty()
+        assert pwr_decode_system_chats(b_pkts.view_of()).is_empty()
+
+        // Global false, arena_loud true -> death message sent in combat kill and chat broadcast.
+        srv.stage7.gamerules.show_death_messages = false
+        if srv.sessions.remove(bob.raw) is .Some(b_s) {
+            handle_player_death(mut srv, mut b_s, "Bob fell")
+            srv.sessions.insert(bob.raw, move b_s)
+        } else {
+            assert false
+        }
+        let a_pkts2 = test_drain_packets(hub, alice)
+        let b_pkts2 = test_drain_packets(hub, bob)
+        let b_kills = pwr_decode_kill_messages(b_pkts2.view_of())
+        assert b_kills.len() == 1u64 && b_kills[0] == "death.attack.generic:Bob"
+        let a_chats2 = pwr_decode_system_chats(a_pkts2.view_of())
+        let b_chats2 = pwr_decode_system_chats(b_pkts2.view_of())
+        assert a_chats2.len() == 1u64 && a_chats2[0] == "death.attack.generic:Bob"
+        assert b_chats2.len() == 1u64 && b_chats2[0] == "death.attack.generic:Bob"
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "world rules: naturalRegeneration isolates custom worlds, nether key, and raw snake_case entries" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        srv.stage7.gamerules.do_mob_spawning = false
+        apply_plugin_actions(mut srv, [
+            .CreateWorld { name: "arena_noregen", env: "normal", generator: "flat", seed: 301i64 },
+            .CreateWorld { name: "arena_regen", env: "normal", generator: "flat", seed: 302i64 },
+            .SetWorldGamerule { world: "arena_noregen", rule: "natural_regeneration", value: "false" },
+            .SetWorldGamerule { world: "arena_regen", rule: "naturalRegeneration", value: "true" },
+            .SetWorldGamerule { world: "the_nether", rule: "natural_health_regeneration", value: "false" },
+        ])
+        let alice = join_offline_player(mut srv, hub, "Alice")
+        let bob = join_offline_player(mut srv, hub, "Bob")
+        let carol = join_offline_player(mut srv, hub, "Carol")
+        apply_plugin_teleport_world(mut srv, alice.raw, "arena_noregen", 0.5, -60.0, 0.5, 0.0f32, 0.0f32)
+        apply_plugin_teleport_world(mut srv, bob.raw, "arena_regen", 0.5, -60.0, 0.5, 0.0f32, 0.0f32)
+        flush_pending_console_cmds(mut srv)
+        pwr_move_native_dim(mut srv, carol.raw, .Nether)
+
+        pwr_prepare_player(mut srv, alice.raw, 0.5, -60.0, 0.5, 10.0f32)
+        pwr_prepare_player(mut srv, bob.raw, 0.5, -60.0, 0.5, 10.0f32)
+        pwr_prepare_player(mut srv, carol.raw, 0.5, 64.0, 0.5, 10.0f32)
+        srv.stage7.gamerules.natural_regeneration = true
+        for _t in 0..20 {
+            tick_players(mut srv)
+        }
+        assert pwr_health_of(srv, alice.raw) == 10.0f32
+        assert pwr_health_of(srv, carol.raw) == 10.0f32
+        assert pwr_health_of(srv, bob.raw) > 10.0f32
+
+        // Direct "natural_regeneration" entry in managed_worlds also takes effect.
+        apply_plugin_actions(mut srv, [
+            .CreateWorld { name: "arena_raw", env: "normal", generator: "flat", seed: 303i64 },
+        ])
+        if srv.hot_plugins.managed_worlds.remove("arena_raw") is .Some(wm) {
+            wm.gamerules.insert(xb_api.own_str("natural_regeneration"), xb_api.own_str("false"))
+            srv.hot_plugins.managed_worlds.insert(xb_api.own_str("arena_raw"), move wm)
+        }
+        let raw_dim = managed_resolve(srv, "arena_raw") ?? .Overworld
+        assert !pvp_world_natural_regen(srv, raw_dim)
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "world rules: pvp gates melee, sweep, nether, and player projectiles while keeping self-arrows" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        srv.stage7.gamerules.do_mob_spawning = false
+        apply_plugin_actions(mut srv, [
+            .CreateWorld { name: "arena_nopvp", env: "normal", generator: "flat", seed: 401i64 },
+            .CreateWorld { name: "arena_pvp", env: "normal", generator: "flat", seed: 402i64 },
+            .SetWorldGamerule { world: "arena_nopvp", rule: "pvp", value: "false" },
+            .SetWorldGamerule { world: "arena_pvp", rule: "pvp", value: "true" },
+            .SetWorldGamerule { world: "the_nether", rule: "pvp", value: "false" },
+        ])
+        let alice = join_offline_player(mut srv, hub, "Alice")
+        let bob = join_offline_player(mut srv, hub, "Bob")
+        let carol = join_offline_player(mut srv, hub, "Carol")
+        let alice_eid = pwr_eid_of(srv, alice.raw)
+        let bob_eid = pwr_eid_of(srv, bob.raw)
+
+        // Global pvp=false, arena_pvp=true -> melee allowed.
+        srv.stage7.gamerules.pvp = false
+        apply_plugin_teleport_world(mut srv, alice.raw, "arena_pvp", 0.5, -60.0, 0.5, 0.0f32, 0.0f32)
+        apply_plugin_teleport_world(mut srv, bob.raw, "arena_pvp", 0.5, -60.0, 2.5, 0.0f32, 0.0f32)
+        apply_plugin_teleport_world(mut srv, carol.raw, "arena_nopvp", 0.5, -60.0, 1.5, 0.0f32, 0.0f32)
+        flush_pending_console_cmds(mut srv)
+        pwr_prepare_player(mut srv, alice.raw, 0.5, -60.0, 0.5, 20.0f32)
+        pwr_prepare_player(mut srv, bob.raw, 0.5, -60.0, 2.5, 20.0f32)
+        pwr_prepare_player(mut srv, carol.raw, 0.5, -60.0, 1.5, 20.0f32)
+        handle_attack_pkt(mut srv, alice.raw, bob_eid)
+        assert pwr_health_of(srv, bob.raw) < 20.0f32
+
+        // Sweep from arena_pvp must not hit Carol in arena_nopvp.
+        apply_sweep_to_others(mut srv, alice.raw, bob.raw, alice_eid, 0.5, 0.5, 0.5, -60.0, 1.5, 4.0f32, "Alice")
+        assert pwr_health_of(srv, carol.raw) == 20.0f32
+
+        // Player arrow allowed in arena_pvp despite global pvp=false.
+        pwr_prepare_player(mut srv, bob.raw, 0.5, -60.0, 2.5, 20.0f32)
+        let pvp_arrow = xb_combat.spawn_projectile(.Arrow, alice_eid, 0.5, -59.0, 1.8, 0.0f32, 0.0f32, 1.5, 0u8, 0u8, false, 0u8)
+        pvp_arrow.vx = 0.0
+        pvp_arrow.vy = 0.0
+        pvp_arrow.vz = 1.5
+        srv.projectiles.push(move pvp_arrow)
+        step_projectiles_tick(mut srv)
+        assert pwr_health_of(srv, bob.raw) < 20.0f32
+
+        // arena_nopvp blocks melee and player->player arrows, while self-arrows still hurt.
+        apply_plugin_teleport_world(mut srv, alice.raw, "arena_nopvp", 0.5, -60.0, 0.5, 0.0f32, 0.0f32)
+        apply_plugin_teleport_world(mut srv, bob.raw, "arena_nopvp", 0.5, -60.0, 2.5, 0.0f32, 0.0f32)
+        flush_pending_console_cmds(mut srv)
+        pwr_prepare_player(mut srv, alice.raw, 0.5, -60.0, 0.5, 20.0f32)
+        pwr_prepare_player(mut srv, bob.raw, 0.5, -60.0, 2.5, 20.0f32)
+        handle_attack_pkt(mut srv, alice.raw, bob_eid)
+        assert pwr_health_of(srv, bob.raw) == 20.0f32
+
+        let blocked_arrow = xb_combat.spawn_projectile(.Arrow, alice_eid, 0.5, -59.0, 1.8, 0.0f32, 0.0f32, 1.5, 0u8, 0u8, false, 0u8)
+        blocked_arrow.vx = 0.0
+        blocked_arrow.vy = 0.0
+        blocked_arrow.vz = 1.5
+        srv.projectiles.push(move blocked_arrow)
+        step_projectiles_tick(mut srv)
+        assert pwr_health_of(srv, bob.raw) == 20.0f32
+
+        let self_arrow = xb_combat.spawn_projectile(.Arrow, alice_eid, 0.5, -59.0, 0.0, 0.0f32, 0.0f32, 1.5, 0u8, 0u8, false, 0u8)
+        self_arrow.vx = 0.0
+        self_arrow.vy = 0.0
+        self_arrow.vz = 1.5
+        self_arrow.age_ticks = 10u32
+        srv.projectiles.push(move self_arrow)
+        step_projectiles_tick(mut srv)
+        assert pwr_health_of(srv, alice.raw) < 20.0f32
+
+        // Global pvp=true, Nether override pvp=false (canonical "the_nether" vs "minecraft:the_nether").
+        srv.stage7.gamerules.pvp = true
+        pwr_move_native_dim(mut srv, alice.raw, .Nether)
+        pwr_move_native_dim(mut srv, bob.raw, .Nether)
+        pwr_prepare_player(mut srv, alice.raw, 0.5, 64.0, 0.5, 20.0f32)
+        pwr_prepare_player(mut srv, bob.raw, 0.5, 64.0, 2.5, 20.0f32)
+        handle_attack_pkt(mut srv, alice.raw, bob_eid)
+        assert pwr_health_of(srv, bob.raw) == 20.0f32
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "world rules: sprint eligibility and cancellation enforced through command, input, and tick callers" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        srv.stage7.gamerules.do_mob_spawning = false
+        let alice = join_offline_player(mut srv, hub, "Alice")
+
+        // Low food (<= 6) rejects START_SPRINTING in Survival.
+        pwr_prepare_player(mut srv, alice.raw, 0.5, -60.0, 0.5, 20.0f32)
+        if srv.sessions.remove(alice.raw) is .Some(s) {
+            s.vitals.food.food = 6
+            srv.sessions.insert(alice.raw, move s)
+        }
+        handle_player_command_pkt(mut srv, alice.raw, xb_proto.PLAYER_CMD_START_SPRINTING)
+        assert !pwr_sprinting_of(srv, alice.raw)
+
+        // Food > 6 allows START_SPRINTING; dropping food to <= 6 clears sprint on tick.
+        if srv.sessions.remove(alice.raw) is .Some(s) {
+            s.vitals.food.food = 7
+            srv.sessions.insert(alice.raw, move s)
+        }
+        handle_player_command_pkt(mut srv, alice.raw, xb_proto.PLAYER_CMD_START_SPRINTING)
+        assert pwr_sprinting_of(srv, alice.raw)
+        if srv.sessions.remove(alice.raw) is .Some(s) {
+            s.vitals.food.food = 6
+            srv.sessions.insert(alice.raw, move s)
+        }
+        tick_players(mut srv)
+        assert !pwr_sprinting_of(srv, alice.raw)
+
+        // Sneaking via PlayerInput cancels active sprint.
+        pwr_prepare_player(mut srv, alice.raw, 0.5, -60.0, 0.5, 20.0f32)
+        handle_player_command_pkt(mut srv, alice.raw, xb_proto.PLAYER_CMD_START_SPRINTING)
+        assert pwr_sprinting_of(srv, alice.raw)
+        handle_player_input_pkt(mut srv, alice.raw, xb_proto.INPUT_SHIFT)
+        assert !pwr_sprinting_of(srv, alice.raw)
+
+        // Blindness cancels active sprint on tick.
+        pwr_prepare_player(mut srv, alice.raw, 0.5, -60.0, 0.5, 20.0f32)
+        handle_player_command_pkt(mut srv, alice.raw, xb_proto.PLAYER_CMD_START_SPRINTING)
+        assert pwr_sprinting_of(srv, alice.raw)
+        if srv.sessions.remove(alice.raw) is .Some(s) {
+            xb_player.apply(mut s.vitals.effects, xb_player.EffectInstance.new(.Blindness, 0u8, 100))
+            srv.sessions.insert(alice.raw, move s)
+        }
+        tick_players(mut srv)
+        assert !pwr_sprinting_of(srv, alice.raw)
+
+        // Creative mode still allows sprinting despite food=0 and Blindness.
+        if srv.sessions.remove(alice.raw) is .Some(s) {
+            s.vitals.gamemode = .Creative
+            s.vitals.food.food = 0
+            srv.sessions.insert(alice.raw, move s)
+        }
+        handle_player_command_pkt(mut srv, alice.raw, xb_proto.PLAYER_CMD_START_SPRINTING)
+        tick_players(mut srv)
+        assert pwr_sprinting_of(srv, alice.raw)
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "respawn preserves max_health attribute and syncs effective health and removes stale effects" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        srv.stage7.gamerules.do_mob_spawning = false
+        let alice = join_offline_player(mut srv, hub, "Alice")
+        let bob = join_offline_player(mut srv, hub, "Bob")
+        let alice_eid = pwr_eid_of(srv, alice.raw)
+        let bob_eid = pwr_eid_of(srv, bob.raw)
+
+        // Alice has max_health base set to 40.0.
+        srv.stage7.player_attributes.insert(s7_attr_key(alice_eid, "max_health"), 40.0)
+        attr_apply_max_health(mut srv, alice_eid, 40.0)
+        if srv.sessions.remove(alice.raw) is .Some(a_s) {
+            a_s.vitals.health = 0.0f32
+            a_s.vitals.dead = true
+            xb_player.apply(mut a_s.vitals.effects, xb_player.EffectInstance.new(.Poison, 0u8, 100))
+            srv.sessions.insert(alice.raw, move a_s)
+        } else {
+            assert false
+        }
+        let _ = drain_s2c(hub, alice)
+        if srv.sessions.remove(alice.raw) is .Some(a_r) {
+            handle_player_respawn(mut srv, mut a_r)
+            assert !a_r.vitals.dead
+            assert a_r.vitals.max_health == 40.0f32 && a_r.vitals.health == 40.0f32
+            assert a_r.vitals.effects.is_empty()
+            srv.sessions.insert(alice.raw, move a_r)
+        } else {
+            assert false
+        }
+        let a_frames = drain_s2c(hub, alice)
+        let (a_attr_ok, a_attrs) = cat_attr_pkts(a_frames.view_of())
+        assert a_attr_ok
+        let saw_attr_40 = false
+        for i in 0..a_attrs.len() {
+            if a_attrs[i].entity_id == alice_eid {
+                for j in 0..a_attrs[i].properties.len() {
+                    let prop = a_attrs[i].properties[j]
+                    if prop.attr_id == 23 && cat_near(prop.base, 40.0) {
+                        saw_attr_40 = true
+                    }
+                }
+            }
+        }
+        assert saw_attr_40
+
+        let saw_hp_40 = false
+        let saw_remove_poison = false
+        for i in 0..a_frames.len() {
+            let decoded: bool = try {
+                let (pid, r) = read_pkt_id(a_frames[i].view_of())?
+                if pid == xb_proto.PLAY_CB_SET_HEALTH {
+                    let pkt = xb_proto.SetHealth.decode(mut r)?
+                    if pkt.health == 40.0f32 {
+                        saw_hp_40 = true
+                    }
+                } else if pid == xb_proto.PLAY_CB_REMOVE_MOB_EFFECT {
+                    let pkt = xb_proto.RemoveMobEffect.decode(mut r)?
+                    if pkt.entity_id == alice_eid && pkt.effect_id == xb_player.EffectKind.Poison.to_mc_id().cast_signed() {
+                        saw_remove_poison = true
+                    }
+                }
+                true
+            } catch {
+                xb_proto.ProtoError.UnexpectedEof | xb_proto.ProtoError.VarIntTooLong
+                    | xb_proto.ProtoError.StringTooLong | xb_proto.ProtoError.InvalidUtf8
+                    | xb_proto.ProtoError.InvalidPacketId(_) | xb_proto.ProtoError.PacketTooLarge
+                    | xb_proto.ProtoError.DecompressError | xb_proto.ProtoError.InvalidForwarding
+                    | xb_proto.ProtoError.Nbt(_) | xb_proto.ProtoError.InvalidData(_) => false,
+            }
+            assert decoded
+        }
+        assert saw_hp_40 && saw_remove_poison
+
+        // Bob has default 20.0 max_health.
+        if srv.sessions.remove(bob.raw) is .Some(b_s) {
+            b_s.vitals.health = 0.0f32
+            b_s.vitals.dead = true
+            srv.sessions.insert(bob.raw, move b_s)
+        } else {
+            assert false
+        }
+        let _ = drain_s2c(hub, bob)
+        if srv.sessions.remove(bob.raw) is .Some(b_r) {
+            handle_player_respawn(mut srv, mut b_r)
+            assert !b_r.vitals.dead
+            assert b_r.vitals.max_health == 20.0f32 && b_r.vitals.health == 20.0f32
+            srv.sessions.insert(bob.raw, move b_r)
+        } else {
+            assert false
+        }
+        let b_frames = drain_s2c(hub, bob)
+        let (b_attr_ok, b_attrs) = cat_attr_pkts(b_frames.view_of())
+        assert b_attr_ok
+        for i in 0..b_attrs.len() {
+            if b_attrs[i].entity_id == bob_eid {
+                for j in 0..b_attrs[i].properties.len() {
+                    let prop = b_attrs[i].properties[j]
+                    if prop.attr_id == 23 {
+                        assert cat_near(prop.base, 20.0)
+                    }
+                }
+            }
+        }
+        let saw_hp_20 = false
+        for i in 0..b_frames.len() {
+            let decoded: bool = try {
+                let (pid, r) = read_pkt_id(b_frames[i].view_of())?
+                if pid == xb_proto.PLAY_CB_SET_HEALTH {
+                    let pkt = xb_proto.SetHealth.decode(mut r)?
+                    if pkt.health == 20.0f32 {
+                        saw_hp_20 = true
+                    }
+                }
+                true
+            } catch {
+                xb_proto.ProtoError.UnexpectedEof | xb_proto.ProtoError.VarIntTooLong
+                    | xb_proto.ProtoError.StringTooLong | xb_proto.ProtoError.InvalidUtf8
+                    | xb_proto.ProtoError.InvalidPacketId(_) | xb_proto.ProtoError.PacketTooLarge
+                    | xb_proto.ProtoError.DecompressError | xb_proto.ProtoError.InvalidForwarding
+                    | xb_proto.ProtoError.Nbt(_) | xb_proto.ProtoError.InvalidData(_) => false,
+            }
+            assert decoded
+        }
+        assert saw_hp_20
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}

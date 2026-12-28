@@ -1,0 +1,804 @@
+/// Chunk, light, block-state, and block-entity translation for 763..779.
+namespace xb_via
+
+pub const P_1_20: u32 = 763
+pub const P_1_20_2: u32 = 764
+pub const P_1_20_3: u32 = 765
+pub const P_1_20_5: u32 = 766
+pub const P_1_21: u32 = 767
+pub const P_1_21_2: u32 = 768
+pub const P_1_21_4: u32 = 769
+pub const P_1_21_5: u32 = 770
+pub const P_1_21_6: u32 = 771
+pub const P_1_21_7: u32 = 772
+pub const P_1_21_9: u32 = 773
+pub const P_1_21_11: u32 = 774
+pub const P_26_1: u32 = 775
+pub const P_26_2: u32 = 776
+pub const P_26_3: u32 = 777
+pub const P_26_4: u32 = 778
+pub const P_26_4_1: u32 = 779
+
+pub fn translate_block_update(
+    maps: Mappings,
+    body: [u8],
+    src: u32,
+    dst: u32,
+) -> Option<Vec<u8>> {
+    let r = Reader.new(body)
+    let out = std.bytes.Bytes.with_capacity(16u64)
+    copy_bytes(mut r, mut out, 8u64)?
+    let st = r.read_varint()?
+    push_varint(mut out, maps.map_block_state(src, dst, st))
+    .Some(finish(move out))
+}
+
+pub fn translate_section_blocks_update(
+    maps: Mappings,
+    body: [u8],
+    src: u32,
+    dst: u32,
+) -> Option<Vec<u8>> {
+    let r = Reader.new(body)
+    let out = std.bytes.Bytes.with_capacity(body.len() + 16u64)
+    copy_bytes(mut r, mut out, 8u64)?
+    let n = r.read_count(4096u64)?
+    push_varint(mut out, n)
+    for _ in 0..n.to_u64() {
+        let packed = r.read_varlong()?
+        let local = packed & 0xFFF
+        let state = (packed >> 12).to_i32()
+        let mapped = maps.map_block_state(src, dst, state)
+        let new_packed = (mapped.to_i64() << 12) | local
+        push_varlong(mut out, new_packed)
+    }
+    .Some(finish(move out))
+}
+
+pub fn translate_block_event(
+    maps: Mappings,
+    body: [u8],
+    src: u32,
+    dst: u32,
+) -> Option<Vec<u8>> {
+    let r = Reader.new(body)
+    let header_start = Reader.offset(r)
+    let _ = r.read_bytes(10u64)?
+    let bid = r.read_varint()?
+    let .Some(mapped) = maps.map_registry(REG_BLOCK, src, dst, bid) else {
+        return .Some([])
+    }
+    let out = std.bytes.Bytes.with_capacity(body.len() + 8u64)
+    out.push_bytes(body[header_start..(header_start + 10u64)])
+    push_varint(mut out, mapped)
+    .Some(finish(move out))
+}
+
+pub fn translate_block_entity_data(
+    maps: Mappings,
+    body: [u8],
+    src: u32,
+    dst: u32,
+) -> Option<Vec<u8>> {
+    let r = Reader.new(body)
+    let pos_start = Reader.offset(r)
+    let _ = r.read_bytes(8u64)?
+    let ty = r.read_varint()?
+    let mapped_opt = maps.map_registry(REG_BLOCK_ENTITY, src, dst, ty)
+    if mapped_opt is .None {
+        skip_nbt_ver(mut r, src)?
+        return .Some([])
+    }
+    let .Some(mapped) = mapped_opt else { return .Some([]) }
+    let out = std.bytes.Bytes.with_capacity(body.len() + 16u64)
+    out.push_bytes(body[pos_start..(pos_start + 8u64)])
+    push_varint(mut out, mapped)
+    copy_nbt_ver(mut r, mut out, src, dst)?
+    .Some(finish(move out))
+}
+
+// ---- Heightmaps ----
+
+fn heightmap_id_to_name(id: i32) -> str {
+    if id == 0 {
+        "WORLD_SURFACE_WG"
+    } else if id == 1 {
+        "WORLD_SURFACE"
+    } else if id == 2 {
+        "OCEAN_FLOOR_WG"
+    } else if id == 3 {
+        "OCEAN_FLOOR"
+    } else if id == 4 {
+        "MOTION_BLOCKING"
+    } else if id == 5 {
+        "MOTION_BLOCKING_NO_LEAVES"
+    } else {
+        "MOTION_BLOCKING"
+    }
+}
+
+fn heightmap_name_to_id(name: str) -> Option<i32> {
+    if name == "WORLD_SURFACE_WG" {
+        .Some(0)
+    } else if name == "WORLD_SURFACE" {
+        .Some(1)
+    } else if name == "OCEAN_FLOOR_WG" {
+        .Some(2)
+    } else if name == "OCEAN_FLOOR" {
+        .Some(3)
+    } else if name == "MOTION_BLOCKING" {
+        .Some(4)
+    } else if name == "MOTION_BLOCKING_NO_LEAVES" {
+        .Some(5)
+    } else {
+        .None
+    }
+}
+
+struct HeightmapEntry {
+    id: i32,
+    longs: Vec<i64>,
+}
+
+fn read_heightmap_nbt(mut r: Reader, src: u32) -> Option<Vec<HeightmapEntry>> {
+    let entries: Vec<HeightmapEntry> = []
+    let tag = r.read_u8()?
+    if tag == 0u8 {
+        return .Some(entries)
+    }
+    if tag != 10u8 {
+        return .None
+    }
+    if !ver_has_nameless_nbt(src) {
+        let nlen = r.read_u16()?.to_u64()
+        let _ = r.read_bytes(nlen)?
+    }
+    loop {
+        let child = r.read_u8()?
+        if child == 0u8 {
+            break
+        }
+        let nlen = r.read_u16()?.to_u64()
+        let name_raw = r.read_bytes(nlen)?
+        let name = std.text.from_utf8_slice(name_raw) catch {
+            std.Malformed { .. } => { return .None },
+        }
+        if child == 12u8 {
+            let n = r.read_i32()?
+            if n < 0 || n.to_u64() > 4096u64 {
+                return .None
+            }
+            let longs: Vec<i64> = Vec.with_capacity(n.to_u64())
+            for _ in 0..n.to_u64() {
+                longs.push(r.read_i64()?)
+            }
+            if heightmap_name_to_id(name) is .Some(id) {
+                entries.push(HeightmapEntry { id, longs })
+            }
+        } else {
+            skip_nbt_payload(mut r, child, 1u64)?
+        }
+    }
+    .Some(entries)
+}
+
+fn write_heightmap_nbt(mut out: std.bytes.Bytes, dst: u32, entries: [HeightmapEntry]) {
+    out.push_byte(10u8)
+    if !ver_has_nameless_nbt(dst) {
+        out.push_u16_be(0u16)
+    }
+    for i in 0..entries.len() {
+        out.push_byte(12u8)
+        let name = heightmap_id_to_name(entries[i].id)
+        out.push_u16_be(name.len().to_u16())
+        out.push_str(name)
+        push_i32(mut out, entries[i].longs.len().to_i32())
+        for j in 0..entries[i].longs.len() {
+            push_i64(mut out, entries[i].longs[j])
+        }
+    }
+    out.push_byte(0u8)
+}
+
+fn translate_heightmaps(mut r: Reader, mut out: std.bytes.Bytes, src: u32, dst: u32) -> Option<()> {
+    let src_nbt = src <= P_1_21_4
+    let dst_nbt = dst <= P_1_21_4
+    if src_nbt && dst_nbt {
+        copy_nbt_ver(mut r, mut out, src, dst)?
+        return .Some(())
+    }
+    if !src_nbt && !dst_nbt {
+        let count = r.read_count(64u64)?
+        push_varint(mut out, count)
+        for _ in 0..count.to_u64() {
+            let ty = r.read_varint()?
+            push_varint(mut out, ty)
+            let n = r.read_count(4096u64)?
+            push_varint(mut out, n)
+            copy_bytes(mut r, mut out, n.to_u64() * 8u64)?
+        }
+        return .Some(())
+    }
+    if !src_nbt && dst_nbt {
+        let count = r.read_count(64u64)?
+        let entries: Vec<HeightmapEntry> = Vec.with_capacity(count.to_u64())
+        for _ in 0..count.to_u64() {
+            let ty = r.read_varint()?
+            let n = r.read_count(4096u64)?
+            let longs: Vec<i64> = Vec.with_capacity(n.to_u64())
+            for _ in 0..n.to_u64() {
+                longs.push(r.read_i64()?)
+            }
+            entries.push(HeightmapEntry { id: ty, longs })
+        }
+        write_heightmap_nbt(mut out, dst, entries)
+        return .Some(())
+    }
+    let entries = read_heightmap_nbt(mut r, src)?
+    push_varint(mut out, entries.len().to_i32())
+    for i in 0..entries.len() {
+        push_varint(mut out, entries[i].id)
+        push_varint(mut out, entries[i].longs.len().to_i32())
+        for j in 0..entries[i].longs.len() {
+            push_i64(mut out, entries[i].longs[j])
+        }
+    }
+    .Some(())
+}
+
+// ---- Light data ----
+
+fn read_bitset_longs(mut r: Reader) -> Option<Vec<u64>> {
+    let n = r.read_count(4096u64)?
+    let words: Vec<u64> = Vec.with_capacity(n.to_u64())
+    for _ in 0..n.to_u64() {
+        words.push(r.read_i64()?.cast_unsigned())
+    }
+    .Some(words)
+}
+
+fn read_bitset_bytes(mut r: Reader) -> Option<Vec<u64>> {
+    let raw = r.read_byte_array(65536u64)?
+    let n_words = (raw.len() + 7u64) / 8u64
+    let words: Vec<u64> = Vec.with_capacity(n_words)
+    for _ in 0..n_words {
+        words.push(0u64)
+    }
+    for i in 0..raw.len() {
+        let wi = i / 8u64
+        let sh = (i % 8u64).to_u32() * 8u32
+        words[wi] = words[wi] | (raw[i].to_u64() << sh)
+    }
+    .Some(words)
+}
+
+fn write_bitset_longs(mut out: std.bytes.Bytes, words: [u64]) {
+    let len = words.len()
+    while len > 0u64 && words[len - 1u64] == 0u64 {
+        len -= 1u64
+    }
+    push_varint(mut out, len.to_i32())
+    for i in 0..len {
+        push_i64(mut out, words[i].to_i64())
+    }
+}
+
+fn write_bitset_bytes(mut out: std.bytes.Bytes, words: [u64]) {
+    let bytes = std.bytes.Bytes.with_capacity(words.len() * 8u64)
+    for i in 0..words.len() {
+        bytes.push_u64_le(words[i])
+    }
+    // Trim trailing zero bytes.
+    let len = bytes.len()
+    while len > 0u64 && bytes.byte(len - 1u64) == 0u8 {
+        len -= 1u64
+    }
+    push_varint(mut out, len.to_i32())
+    out.push_bytes(bytes.view_range(0u64, len))
+}
+
+fn translate_light_data(mut r: Reader, mut out: std.bytes.Bytes, src: u32, dst: u32) -> Option<()> {
+    let src_bytes = src >= P_26_3
+    let dst_bytes = dst >= P_26_3
+    for _ in 0..4u64 {
+        let words = if src_bytes {
+            read_bitset_bytes(mut r)?
+        } else {
+            read_bitset_longs(mut r)?
+        }
+        if dst_bytes {
+            write_bitset_bytes(mut out, words)
+        } else {
+            write_bitset_longs(mut out, words)
+        }
+    }
+    for _ in 0..2u64 {
+        let n = r.read_count(4096u64)?
+        push_varint(mut out, n)
+        for _ in 0..n.to_u64() {
+            copy_byte_array(mut r, mut out, 4096u64)?
+        }
+    }
+    .Some(())
+}
+
+// ---- Paletted containers ----
+
+fn entries_per_long(bpe: u8) -> Option<u64> {
+    if bpe == 0u8 || bpe > 32u8 {
+        return .None
+    }
+    let v = 64u64 / bpe.to_u64()
+    if v == 0u64 { .None } else { .Some(v) }
+}
+
+fn map_value(maps: Mappings, src: u32, dst: u32, is_biome: bool, state: ConfigState, id: i32) -> i32 {
+    if is_biome {
+        if state.biome_map.len() == 0u64 || id < 0 {
+            return if id < 0 { 0 } else { id }
+        }
+        let u = id.to_u64()
+        if u >= state.biome_map.len() {
+            return 0
+        }
+        return state.biome_map[u]
+    }
+    maps.map_block_state(src, dst, id)
+}
+
+fn translate_paletted_same_grid(
+    maps: Mappings,
+    mut r: Reader,
+    mut out: std.bytes.Bytes,
+    entries: u64,
+    max_indirect: u8,
+    src_direct: u8,
+    dst_direct: u8,
+    src_has_len: bool,
+    dst_has_len: bool,
+    src: u32,
+    dst: u32,
+    is_biome: bool,
+    state: ConfigState,
+) -> Option<()> {
+    let bpe = r.read_u8()?
+    if bpe == 0u8 {
+        out.push_byte(0u8)
+        let val = r.read_varint()?
+        push_varint(mut out, map_value(maps, src, dst, is_biome, state, val))
+        if src_has_len {
+            let n = r.read_count(4096u64)?
+            if n > 0i32 {
+                let _ = r.read_bytes(n.to_u64() * 8u64)?
+            }
+        }
+        if dst_has_len {
+            push_varint(mut out, 0)
+        }
+        return .Some(())
+    }
+    let per_long = entries_per_long(bpe)?
+    let expected_longs = (entries + per_long - 1u64) / per_long
+    if bpe <= max_indirect {
+        out.push_byte(bpe)
+        let pal_len = r.read_count(65536u64)?
+        push_varint(mut out, pal_len)
+        for _ in 0..pal_len.to_u64() {
+            let entry = r.read_varint()?
+            push_varint(mut out, map_value(maps, src, dst, is_biome, state, entry))
+        }
+        let longs_len = if src_has_len {
+            r.read_count(65536u64)?
+        } else {
+            expected_longs.to_i32()
+        }
+        if dst_has_len {
+            push_varint(mut out, longs_len)
+        }
+        copy_bytes(mut r, mut out, longs_len.to_u64() * 8u64)?
+        return .Some(())
+    }
+    let src_bits = if bpe > src_direct { bpe } else { src_direct }
+    let dst_bits = if src_direct != dst_direct { dst_direct } else { src_bits }
+    out.push_byte(dst_bits)
+    let src_per_long = entries_per_long(src_bits)?
+    let dst_per_long = entries_per_long(dst_bits)?
+    let src_mask: u64 = (1u64 << src_bits.to_u64()) - 1u64
+    let dst_mask: u64 = (1u64 << dst_bits.to_u64()) - 1u64
+    let src_longs_len = if src_has_len {
+        r.read_count(65536u64)?
+    } else {
+        ((entries + src_per_long - 1u64) / src_per_long).to_i32()
+    }
+    let dst_longs_len = (entries + dst_per_long - 1u64) / dst_per_long
+    if dst_has_len {
+        push_varint(mut out, dst_longs_len.to_i32())
+    }
+    let dst_word = 0u64
+    let dst_slot = 0u64
+    let cell = 0u64
+    for _ in 0..src_longs_len.to_u64() {
+        if cell >= entries {
+            break
+        }
+        let word = r.read_i64()?.cast_unsigned()
+        let remain = entries - cell
+        let count_in_word = if remain < src_per_long { remain } else { src_per_long }
+        for _ in 0..count_in_word {
+            let id = (word & src_mask).to_i32()
+            word = word >> src_bits.to_u64()
+            let mapped = map_value(maps, src, dst, is_biome, state, id)
+            let shifted = (mapped.to_u64() & dst_mask) << (dst_slot * dst_bits.to_u64())
+            dst_word = dst_word | shifted
+            dst_slot += 1u64
+            if dst_slot == dst_per_long {
+                push_i64(mut out, dst_word.to_i64())
+                dst_word = 0u64
+                dst_slot = 0u64
+            }
+            cell += 1u64
+        }
+    }
+    if dst_slot > 0u64 {
+        push_i64(mut out, dst_word.to_i64())
+    }
+    .Some(())
+}
+
+fn ceil_log2(n: u64) -> u8 {
+    if n <= 1u64 {
+        return 0u8
+    }
+    let bits = 0u8
+    let v = n - 1u64
+    while v > 0u64 {
+        bits += 1u8
+        v = v >> 1u64
+    }
+    bits
+}
+
+fn read_paletted_values(
+    maps: Mappings,
+    mut r: Reader,
+    entries: u64,
+    max_indirect: u8,
+    direct_bits: u8,
+    has_len: bool,
+    src: u32,
+    dst: u32,
+    is_biome: bool,
+    state: ConfigState,
+) -> Option<Vec<i32>> {
+    let bpe = r.read_u8()?
+    let values: Vec<i32> = Vec.with_capacity(entries)
+    if bpe == 0u8 {
+        let val = map_value(maps, src, dst, is_biome, state, r.read_varint()?)
+        if has_len {
+            let n = r.read_count(4096u64)?
+            if n > 0i32 {
+                let _ = r.read_bytes(n.to_u64() * 8u64)?
+            }
+        }
+        for _ in 0..entries {
+            values.push(val)
+        }
+        return .Some(values)
+    }
+    if bpe <= max_indirect {
+        let pal_len = r.read_count(65536u64)?
+        let palette: Vec<i32> = Vec.with_capacity(pal_len.to_u64())
+        for _ in 0..pal_len.to_u64() {
+            palette.push(map_value(maps, src, dst, is_biome, state, r.read_varint()?))
+        }
+        let per_long = entries_per_long(bpe)?
+        let longs_len = if has_len {
+            r.read_count(65536u64)?
+        } else {
+            ((entries + per_long - 1u64) / per_long).to_i32()
+        }
+        let mask: u64 = (1u64 << bpe.to_u64()) - 1u64
+        let cell = 0u64
+        for _ in 0..longs_len.to_u64() {
+            if cell >= entries {
+                break
+            }
+            let word = r.read_i64()?.cast_unsigned()
+            let remain = entries - cell
+            let count_in_word = if remain < per_long { remain } else { per_long }
+            for _ in 0..count_in_word {
+                let idx = word & mask
+                word = word >> bpe.to_u64()
+                if idx < palette.len() {
+                    values.push(palette[idx])
+                } else {
+                    values.push(0)
+                }
+                cell += 1u64
+            }
+        }
+        return .Some(values)
+    }
+    let src_bits = if bpe > direct_bits { bpe } else { direct_bits }
+    let per_long = entries_per_long(src_bits)?
+    let mask: u64 = (1u64 << src_bits.to_u64()) - 1u64
+    let longs_len = if has_len {
+        r.read_count(65536u64)?
+    } else {
+        ((entries + per_long - 1u64) / per_long).to_i32()
+    }
+    let cell = 0u64
+    for _ in 0..longs_len.to_u64() {
+        if cell >= entries {
+            break
+        }
+        let word = r.read_i64()?.cast_unsigned()
+        let remain = entries - cell
+        let count_in_word = if remain < per_long { remain } else { per_long }
+        for _ in 0..count_in_word {
+            let id = (word & mask).to_i32()
+            word = word >> src_bits.to_u64()
+            values.push(map_value(maps, src, dst, is_biome, state, id))
+            cell += 1u64
+        }
+    }
+    .Some(values)
+}
+
+fn write_paletted_values(
+    mut out: std.bytes.Bytes,
+    values: [i32],
+    max_indirect: u8,
+    direct_bits: u8,
+    dst_has_len: bool,
+) {
+    let entries = values.len()
+    let palette: Vec<i32> = []
+    let indices: Vec<u32> = Vec.with_capacity(entries)
+    for i in 0..entries {
+        let v = values[i]
+        let found = -1i32
+        for p in 0..palette.len() {
+            if palette[p] == v {
+                found = p.to_i32()
+            }
+        }
+        if found < 0i32 {
+            found = palette.len().to_i32()
+            palette.push(v)
+        }
+        indices.push(found.to_u32())
+    }
+    if palette.len() == 1u64 {
+        out.push_byte(0u8)
+        push_varint(mut out, palette[0])
+        if dst_has_len {
+            push_varint(mut out, 0)
+        }
+        return
+    }
+    let bits = ceil_log2(palette.len())
+    if bits < 1u8 {
+        bits = 1u8
+    }
+    if bits <= max_indirect {
+        out.push_byte(bits)
+        push_varint(mut out, palette.len().to_i32())
+        for p in 0..palette.len() {
+            push_varint(mut out, palette[p])
+        }
+        let per_long = 64u64 / bits.to_u64()
+        let word_count = (entries + per_long - 1u64) / per_long
+        if dst_has_len {
+            push_varint(mut out, word_count.to_i32())
+        }
+        let mask: u64 = (1u64 << bits.to_u64()) - 1u64
+        let word = 0u64
+        let slot = 0u64
+        for i in 0..entries {
+            word = word | ((indices[i].to_u64() & mask) << (slot * bits.to_u64()))
+            slot += 1u64
+            if slot == per_long {
+                push_i64(mut out, word.to_i64())
+                word = 0u64
+                slot = 0u64
+            }
+        }
+        if slot > 0u64 {
+            push_i64(mut out, word.to_i64())
+        }
+    } else {
+        out.push_byte(direct_bits)
+        let per_long = 64u64 / direct_bits.to_u64()
+        let word_count = (entries + per_long - 1u64) / per_long
+        if dst_has_len {
+            push_varint(mut out, word_count.to_i32())
+        }
+        let mask: u64 = (1u64 << direct_bits.to_u64()) - 1u64
+        let word = 0u64
+        let slot = 0u64
+        for i in 0..entries {
+            word = word | ((values[i].to_u64() & mask) << (slot * direct_bits.to_u64()))
+            slot += 1u64
+            if slot == per_long {
+                push_i64(mut out, word.to_i64())
+                word = 0u64
+                slot = 0u64
+            }
+        }
+        if slot > 0u64 {
+            push_i64(mut out, word.to_i64())
+        }
+    }
+}
+
+fn translate_biome_container(
+    maps: Mappings,
+    mut r: Reader,
+    mut out: std.bytes.Bytes,
+    src: u32,
+    dst: u32,
+    src_has_len: bool,
+    dst_has_len: bool,
+    state: ConfigState,
+) -> Option<()> {
+    let src_grid = if src >= P_26_4 { 4096u64 } else { 64u64 }
+    let dst_grid = if dst >= P_26_4 { 4096u64 } else { 64u64 }
+    let src_direct = if src >= P_1_21_4 { 7u8 } else { 6u8 }
+    let dst_direct = if dst >= P_1_21_4 { 7u8 } else { 6u8 }
+    let src_max_ind = if src >= P_26_4 { 8u8 } else { 3u8 }
+    let dst_max_ind = if dst >= P_26_4 { 8u8 } else { 3u8 }
+    if src_grid == dst_grid {
+        return translate_paletted_same_grid(
+            maps, mut r, mut out, src_grid, src_max_ind, src_direct, dst_direct,
+            src_has_len, dst_has_len, src, dst, true, state,
+        )
+    }
+    let src_values = read_paletted_values(
+        maps, mut r, src_grid, src_max_ind, src_direct, src_has_len, src, dst, true, state,
+    )?
+    let dst_values: Vec<i32> = Vec.with_capacity(dst_grid)
+    if src_grid == 64u64 {
+        // Expand 4x4x4 -> 16x16x16.
+        for y in 0..16u64 {
+            for z in 0..16u64 {
+                for x in 0..16u64 {
+                    let qx = x / 4u64
+                    let qy = y / 4u64
+                    let qz = z / 4u64
+                    dst_values.push(src_values[qy * 16u64 + qz * 4u64 + qx])
+                }
+            }
+        }
+    } else {
+        // Compact 16x16x16 -> 4x4x4 (sample corner of each 4^3 cell).
+        for qy in 0..4u64 {
+            for qz in 0..4u64 {
+                for qx in 0..4u64 {
+                    let x = qx * 4u64
+                    let y = qy * 4u64
+                    let z = qz * 4u64
+                    dst_values.push(src_values[y * 256u64 + z * 16u64 + x])
+                }
+            }
+        }
+    }
+    write_paletted_values(mut out, dst_values, dst_max_ind, dst_direct, dst_has_len)
+    .Some(())
+}
+
+fn translate_chunk_sections(
+    maps: Mappings,
+    data: [u8],
+    mut out: std.bytes.Bytes,
+    src: u32,
+    dst: u32,
+    state: ConfigState,
+) -> Option<()> {
+    let r = Reader.new(data)
+    let src_has_len = src <= P_1_21_4
+    let dst_has_len = dst <= P_1_21_4
+    let src_has_fluid = src >= P_26_1
+    let dst_has_fluid = dst >= P_26_1
+    let src_block_direct = if src >= P_26_3 { 16u8 } else { 15u8 }
+    let dst_block_direct = if dst >= P_26_3 { 16u8 } else { 15u8 }
+    let parsed = 0u64
+    while !r.is_empty() && parsed < 64u64 {
+        copy_bytes(mut r, mut out, 2u64)? // non_empty_block_count
+        let fluid_count = if src_has_fluid { r.read_i16()? } else { 0i16 }
+        if dst_has_fluid {
+            push_i16(mut out, fluid_count)
+        }
+        translate_paletted_same_grid(
+            maps, mut r, mut out, 4096u64, 8u8, src_block_direct, dst_block_direct,
+            src_has_len, dst_has_len, src, dst, false, state,
+        )?
+        translate_biome_container(
+            maps, mut r, mut out, src, dst, src_has_len, dst_has_len, state,
+        )?
+        parsed += 1u64
+    }
+    .Some(())
+}
+
+pub fn translate_level_chunk(
+    maps: Mappings,
+    body: [u8],
+    src: u32,
+    dst: u32,
+    state: ConfigState,
+) -> Option<Vec<u8>> {
+    let r = Reader.new(body)
+    let out = std.bytes.Bytes.with_capacity(body.len() + 128u64)
+    copy_bytes(mut r, mut out, 8u64)? // chunk x,z
+    translate_heightmaps(mut r, mut out, src, dst)?
+    let chunk_bytes = r.read_byte_array(16777216u64)?
+    let chunk_out = std.bytes.Bytes.with_capacity(chunk_bytes.len() + 64u64)
+    translate_chunk_sections(maps, chunk_bytes, mut chunk_out, src, dst, state)?
+    push_byte_array(mut out, chunk_out.view_of())
+
+    // Block entities
+    let be_count = r.read_count(65536u64)?
+    let kept: Vec<Vec<u8>> = Vec.with_capacity(be_count.to_u64())
+    for _ in 0..be_count.to_u64() {
+        let xz = r.read_u8()?
+        let y = r.read_i16()?
+        let ty = r.read_varint()?
+        let mapped_opt = maps.map_registry(REG_BLOCK_ENTITY, src, dst, ty)
+        if mapped_opt is .Some(mapped) {
+            let eb = std.bytes.Bytes.with_capacity(64u64)
+            eb.push_byte(xz)
+            push_i16(mut eb, y)
+            push_varint(mut eb, mapped)
+            copy_nbt_ver(mut r, mut eb, src, dst)?
+            kept.push(finish(move eb))
+        } else {
+            skip_nbt_ver(mut r, src)?
+        }
+    }
+    push_varint(mut out, kept.len().to_i32())
+    for i in 0..kept.len() {
+        out.push_bytes(kept[i].view_of())
+    }
+    translate_light_data(mut r, mut out, src, dst)?
+    .Some(finish(move out))
+}
+
+pub fn translate_light_update(
+    body: [u8],
+    src: u32,
+    dst: u32,
+) -> Option<Vec<u8>> {
+    let r = Reader.new(body)
+    let out = std.bytes.Bytes.with_capacity(body.len() + 32u64)
+    push_varint(mut out, r.read_varint()?)
+    push_varint(mut out, r.read_varint()?)
+    translate_light_data(mut r, mut out, src, dst)?
+    .Some(finish(move out))
+}
+
+pub fn translate_chunks_biomes(
+    maps: Mappings,
+    body: [u8],
+    src: u32,
+    dst: u32,
+    state: ConfigState,
+) -> Option<Vec<u8>> {
+    let r = Reader.new(body)
+    let src_has_len = src <= P_1_21_4
+    let dst_has_len = dst <= P_1_21_4
+    let n = r.read_count(4096u64)?
+    let out = std.bytes.Bytes.with_capacity(body.len() + 64u64)
+    push_varint(mut out, n)
+    for _ in 0..n.to_u64() {
+        copy_bytes(mut r, mut out, 8u64)?
+        let raw = r.read_byte_array(16777216u64)?
+        let cur = Reader.new(raw)
+        let buf = std.bytes.Bytes.with_capacity(raw.len() + 32u64)
+        while !cur.is_empty() {
+            translate_biome_container(maps, mut cur, mut buf, src, dst, src_has_len, dst_has_len, state)?
+        }
+        push_byte_array(mut out, buf.view_of())
+    }
+    .Some(finish(move out))
+}

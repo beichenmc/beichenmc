@@ -1,0 +1,452 @@
+/// Extended local moderation actions (`banlist`, `tempipban`, `tempwarn`,
+/// `note`, `notes`, `delnote`, `unwarn`, `warns`, `changereason`, `alts`)
+/// backed by `ModerationStore` with strict validation, pagination, expiry,
+/// attributed reversible records/corrections, and no private account discovery.
+namespace xb_proxy_addons
+
+priv const BANLIST_PAGE_SIZE: u64 = 15u64
+
+priv fn mr_all_ascii_digits(s: str) -> bool {
+    if s.is_empty() {
+        return false
+    }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < '0' || b > '9' {
+            return false
+        }
+    }
+    true
+}
+
+priv fn parse_banlist_page(raw: str) -> Option<u64> {
+    let s = raw.trim()
+    if s.is_empty() {
+        return .Some(1u64)
+    }
+    if !mr_all_ascii_digits(s) {
+        return .None
+    }
+    let v = try {
+        std.num.parse_u64(s)?
+    } catch {
+        std.Malformed { .. } => return .None,
+        std.Overflow { .. } => return .None,
+    }
+    if v == 0u64 {
+        return .None
+    }
+    .Some(v)
+}
+
+priv fn parse_record_id(raw: str) -> Option<u64> {
+    let s = raw.trim()
+    let body = if s.starts_with("#") { s[1..s.len()].trim() } else { s }
+    if body.is_empty() || !mr_all_ascii_digits(body) {
+        return .None
+    }
+    let v = try {
+        std.num.parse_u64(body)?
+    } catch {
+        std.Malformed { .. } => return .None,
+        std.Overflow { .. } => return .None,
+    }
+    if v == 0u64 {
+        return .None
+    }
+    .Some(v)
+}
+
+priv fn looks_like_id_token(s: str) -> bool {
+    if s.is_empty() {
+        return false
+    }
+    if s.starts_with("#") {
+        return true
+    }
+    if mr_all_ascii_digits(s) {
+        return true
+    }
+    if (s.starts_with("-") || s.starts_with("+")) && s.len() > 1u64 {
+        return mr_all_ascii_digits(s[1..s.len()])
+    }
+    false
+}
+
+priv fn find_record_index(store: ModerationStore, id: u64) -> Option<u64> {
+    for i in 0..store.records.len() {
+        if store.records[i].id == id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn one_line(move msg: str) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(1u64)
+    out.push(move msg)
+    out
+}
+
+priv fn is_extra_action(action: str) -> bool {
+    action == "banlist"
+        || action == "tempipban"
+        || action == "tempwarn"
+        || action == "note"
+        || action == "notes"
+        || action == "delnote"
+        || action == "unwarn"
+        || action == "warns"
+        || action == "changereason"
+        || action == "alts"
+}
+
+priv fn extra_banlist(mut store: ModerationStore, target: str, now_ms: i64) -> (bool, Vec<str>) {
+    let clean = target.trim()
+    let .Some(page) = parse_banlist_page(clean) else {
+        return (false, one_line("Invalid banlist page '$clean'. Expected a positive page number."))
+    }
+    let active_idxs: Vec<u64> = Vec.with_capacity(16u64)
+    let i = store.records.len()
+    while i > 0u64 {
+        i -= 1u64
+        let r_active = store.records[i].active
+        if !r_active {
+            continue
+        }
+        let r_kind = store.records[i].kind.clone()
+        if r_kind == "note" || r_kind == "kick" {
+            continue
+        }
+        if record_expired(store.records[i], now_ms) {
+            store.records[i].active = false
+            detach_record_indexes(mut store, i)
+            store.dirty = true
+            continue
+        }
+        active_idxs.push(i)
+    }
+    let total = active_idxs.len()
+    if total == 0u64 {
+        if page == 1u64 {
+            return (true, one_line("No active punishments."))
+        }
+        return (false, one_line("Page $page is out of range (no active punishments)."))
+    }
+    let total_pages = (total + BANLIST_PAGE_SIZE - 1u64) / BANLIST_PAGE_SIZE
+    if page > total_pages {
+        return (false, one_line("Page $page is out of range (valid pages: 1..=$total_pages, active punishments: $total)."))
+    }
+    let start = (page - 1u64) * BANLIST_PAGE_SIZE
+    let shown = std.num.min(total - start, BANLIST_PAGE_SIZE)
+    let lines: Vec<str> = Vec.with_capacity(shown + 1u64)
+    lines.push("Active punishments (page $page/$total_pages, showing $shown of $total):")
+    for k in 0..shown {
+        let r = store.records[active_idxs[start + k]]
+        let rem = format_remaining_for_record(r, now_ms)
+        let edited = format_edit_suffix(store, r.id)
+        lines.push("  #${r.id} [${r.kind}] ${r.target} ($rem) by ${r.actor}: ${r.reason}$edited")
+    }
+    (true, lines)
+}
+
+priv fn extra_tempipban(
+    mut store: ModerationStore,
+    target: str,
+    duration_ms: i64,
+    reason: str,
+    actor: str,
+    target_ip: str,
+    now_ms: i64,
+) -> (bool, Vec<str>) {
+    let clean_target = target.trim().clone()
+    if clean_target.is_empty() {
+        return (false, one_line("Usage: /tempipban [-s] <player|ip|cidr> <duration> [reason]"))
+    }
+    if duration_ms <= 0i64 || duration_ms > MAX_DURATION_MS {
+        return (false, one_line("Invalid duration for tempipban (must be > 0 and <= ${format_duration_ms(MAX_DURATION_MS)})."))
+    }
+    let target_as_ip = canonical_ip_or_cidr(clean_target)
+    let effective_ip = if target_as_ip.len() > 0u64 {
+        target_as_ip.clone()
+    } else {
+        canonical_ip_or_cidr(target_ip)
+    }
+    if effective_ip.is_empty() {
+        return (false, one_line("No IP address is known for $clean_target. Specify a valid IP address or CIDR range."))
+    }
+    if store.records.len() >= MAX_PUNISHMENT_RECORDS {
+        return (false, one_line("Moderation store record limit reached ($MAX_PUNISHMENT_RECORDS)."))
+    }
+    let store_target = if target_as_ip.len() > 0u64 { target_as_ip } else { clean_target }
+    let clean_actor = clean_actor_name(actor)
+    let rec = store.tempipban(store_target, effective_ip, clean_actor, duration_ms, reason, now_ms)
+    let dur_text = format_duration_ms(duration_ms)
+    if rec.target == rec.ip {
+        (true, one_line("Temp-IP-banned ${rec.ip} for $dur_text (#${rec.id}): ${rec.reason}"))
+    } else {
+        (true, one_line("Temp-IP-banned ${rec.target} (${rec.ip}) for $dur_text (#${rec.id}): ${rec.reason}"))
+    }
+}
+
+priv fn extra_tempwarn(
+    mut store: ModerationStore,
+    target: str,
+    duration_ms: i64,
+    reason: str,
+    actor: str,
+    now_ms: i64,
+) -> (bool, Vec<str>) {
+    let clean_target = target.trim().clone()
+    if clean_target.is_empty() {
+        return (false, one_line("Usage: /tempwarn [-s] <player> <duration> [reason]"))
+    }
+    if duration_ms <= 0i64 || duration_ms > MAX_DURATION_MS {
+        return (false, one_line("Invalid duration for tempwarn (must be > 0 and <= ${format_duration_ms(MAX_DURATION_MS)})."))
+    }
+    if store.records.len() >= MAX_PUNISHMENT_RECORDS {
+        return (false, one_line("Moderation store record limit reached ($MAX_PUNISHMENT_RECORDS)."))
+    }
+    let clean_actor = clean_actor_name(actor)
+    let exp = saturating_add_i64(now_ms, duration_ms)
+    let rec = append_kind_record(mut store, "tempwarn", clean_target, "", clean_actor, reason, now_ms, exp, true)
+    let dur_text = format_duration_ms(duration_ms)
+    (true, one_line("Tempwarned ${rec.target} for $dur_text (#${rec.id}): ${rec.reason}"))
+}
+
+priv fn extra_warns(mut store: ModerationStore, target: str, now_ms: i64) -> (bool, Vec<str>) {
+    let clean_target = target.trim().clone()
+    if clean_target.is_empty() {
+        return (false, one_line("Usage: /warns <player>"))
+    }
+    let tkey = norm_key(clean_target)
+    let hits: Vec<u64> = Vec.with_capacity(4u64)
+    let i = 0u64
+    while i < store.records.len() {
+        let r_active = store.records[i].active
+        if r_active && is_warn_kind(store.records[i].kind) && store.records[i].target_key == tkey {
+            if record_expired(store.records[i], now_ms) {
+                store.records[i].active = false
+                store.dirty = true
+            } else {
+                hits.push(i)
+            }
+        }
+        i += 1u64
+    }
+    if hits.len() == 0u64 {
+        return (true, one_line("No active warnings for $clean_target."))
+    }
+    let lines: Vec<str> = Vec.with_capacity(hits.len() + 1u64)
+    lines.push("Active warnings for $clean_target (${hits.len()}):")
+    for k in 0..hits.len() {
+        let r = store.records[hits[k]]
+        let rem = format_remaining_for_record(r, now_ms)
+        let edited = format_edit_suffix(store, r.id)
+        lines.push("  #${r.id} [${r.kind}] ($rem) by ${r.actor}: ${r.reason}$edited")
+    }
+    (true, lines)
+}
+
+priv fn extra_unwarn(mut store: ModerationStore, target: str, actor: str, now_ms: i64) -> (bool, Vec<str>) {
+    let clean = target.trim().clone()
+    if clean.is_empty() {
+        return (false, one_line("Usage: /unwarn <id|player>"))
+    }
+    let clean_actor = clean_actor_name(actor)
+    if looks_like_id_token(clean) {
+        let .Some(id) = parse_record_id(clean) else {
+            return (false, one_line("Invalid warning ID: $clean."))
+        }
+        let .Some(idx) = find_record_index(store, id) else {
+            return (false, one_line("No active warning found with ID #$id."))
+        }
+        let r_kind = store.records[idx].kind.clone()
+        if !is_warn_kind(r_kind) {
+            return (false, one_line("Record #$id is a $r_kind, not a warning."))
+        }
+        let r_active = store.records[idx].active
+        let r_revoked = store.records[idx].revoked_by.len() > 0u64
+        if !r_active || r_revoked {
+            return (false, one_line("Warning #$id is not active."))
+        }
+        if record_expired(store.records[idx], now_ms) {
+            store.records[idx].active = false
+            store.dirty = true
+            return (false, one_line("Warning #$id has already expired."))
+        }
+        let r_target = store.records[idx].target.clone()
+        store.records[idx].active = false
+        store.records[idx].revoked_by = clean_actor.clone()
+        store.records[idx].revoked_ms = now_ms
+        store.dirty = true
+        return (true, one_line("Revoked warning #$id for $r_target (by $clean_actor)."))
+    }
+    let tkey = norm_key(clean)
+    let removed = 0u64
+    let i = 0u64
+    while i < store.records.len() {
+        if store.records[i].active && is_warn_kind(store.records[i].kind) && store.records[i].target_key == tkey {
+            if record_expired(store.records[i], now_ms) {
+                store.records[i].active = false
+                store.dirty = true
+            } else {
+                store.records[i].active = false
+                store.records[i].revoked_by = clean_actor.clone()
+                store.records[i].revoked_ms = now_ms
+                store.dirty = true
+                removed += 1u64
+            }
+        }
+        i += 1u64
+    }
+    if removed == 0u64 {
+        return (false, one_line("No active warnings found for $clean."))
+    }
+    (true, one_line("Revoked $removed active warning(s) for $clean (by $clean_actor)."))
+}
+
+priv fn extra_note(mut store: ModerationStore, target: str, reason: str, actor: str, now_ms: i64) -> (bool, Vec<str>) {
+    let clean_target = target.trim().clone()
+    let clean_text = reason.trim().clone()
+    if clean_target.is_empty() || clean_text.is_empty() {
+        return (false, one_line("Usage: /note <player> <text>"))
+    }
+    if store.records.len() >= MAX_PUNISHMENT_RECORDS {
+        return (false, one_line("Moderation store record limit reached ($MAX_PUNISHMENT_RECORDS)."))
+    }
+    let clean_actor = clean_actor_name(actor)
+    let rec = append_kind_record(mut store, "note", clean_target, "", clean_actor, clean_text, now_ms, -1i64, true)
+    (true, one_line("Added note #${rec.id} for ${rec.target} by ${rec.actor}: ${rec.reason}"))
+}
+
+priv fn extra_notes(store: ModerationStore, target: str) -> (bool, Vec<str>) {
+    let clean_target = target.trim().clone()
+    if clean_target.is_empty() {
+        return (false, one_line("Usage: /notes <player>"))
+    }
+    let tkey = norm_key(clean_target)
+    let hits: Vec<u64> = Vec.with_capacity(4u64)
+    for i in 0..store.records.len() {
+        let r = store.records[i]
+        if r.active && r.kind == "note" && r.target_key == tkey {
+            hits.push(i)
+        }
+    }
+    if hits.len() == 0u64 {
+        return (true, one_line("No active moderation notes for $clean_target."))
+    }
+    let lines: Vec<str> = Vec.with_capacity(hits.len() + 1u64)
+    lines.push("Notes for $clean_target (${hits.len()}):")
+    for k in 0..hits.len() {
+        let r = store.records[hits[k]]
+        let edited = format_note_edit_tag(store, r.id)
+        lines.push("  #${r.id} (${r.actor}): ${r.reason}$edited")
+    }
+    (true, lines)
+}
+
+priv fn extra_delnote(mut store: ModerationStore, target: str, actor: str, now_ms: i64) -> (bool, Vec<str>) {
+    let clean = target.trim().clone()
+    if clean.is_empty() {
+        return (false, one_line("Usage: /delnote <id>"))
+    }
+    let .Some(id) = parse_record_id(clean) else {
+        return (false, one_line("Invalid note ID: $clean."))
+    }
+    let .Some(idx) = find_record_index(store, id) else {
+        return (false, one_line("Note #$id not found."))
+    }
+    let r_kind = store.records[idx].kind.clone()
+    if r_kind != "note" {
+        return (false, one_line("Record #$id is a $r_kind, not a note."))
+    }
+    let r_active = store.records[idx].active
+    let r_revoked = store.records[idx].revoked_by.len() > 0u64
+    if !r_active || r_revoked {
+        return (false, one_line("Note #$id is already deleted."))
+    }
+    let r_target = store.records[idx].target.clone()
+    let clean_actor = clean_actor_name(actor)
+    store.records[idx].active = false
+    store.records[idx].revoked_by = clean_actor.clone()
+    store.records[idx].revoked_ms = now_ms
+    store.dirty = true
+    (true, one_line("Deleted note #$id for $r_target (by $clean_actor)."))
+}
+
+priv fn extra_changereason(mut store: ModerationStore, target: str, reason: str, actor: str, now_ms: i64) -> (bool, Vec<str>) {
+    let clean_id = target.trim().clone()
+    let clean_reason = reason.trim().clone()
+    if clean_id.is_empty() || clean_reason.is_empty() {
+        return (false, one_line("Usage: /changereason <id> <reason>"))
+    }
+    let .Some(id) = parse_record_id(clean_id) else {
+        return (false, one_line("Invalid punishment ID: $clean_id."))
+    }
+    let .Some(idx) = find_record_index(store, id) else {
+        return (false, one_line("No punishment record found with ID #$id."))
+    }
+    let old_reason = store.records[idx].reason.clone()
+    if old_reason == clean_reason {
+        return (true, one_line("Reason for #$id is already set to: $clean_reason"))
+    }
+    if corrections_len(store) >= MAX_CORRECTIONS {
+        return (false, one_line("Moderation correction history limit reached ($MAX_CORRECTIONS)."))
+    }
+    let clean_actor = clean_actor_name(actor)
+    record_correction(mut store, id, old_reason.clone(), clean_reason.clone(), clean_actor.clone(), now_ms)
+    store.records[idx].reason = clean_reason.clone()
+    store.dirty = true
+    (true, one_line("Updated reason for #$id (by $clean_actor): $clean_reason (previous: $old_reason)"))
+}
+
+priv fn extra_alts(target: str) -> (bool, Vec<str>) {
+    if target.trim().is_empty() {
+        return (false, one_line("Usage: /alts <player|ip>"))
+    }
+    (false, one_line("/alts is unavailable in the local moderation store: alternate account lookup requires the authorized account store."))
+}
+
+/// Applies extended local moderation verbs against `ModerationStore`.
+/// Returns `.None` when `action` does not match an extended verb.
+pub fn moderation_extra(
+    mut store: ModerationStore,
+    action: str,
+    target: str,
+    duration_ms: i64,
+    reason: str,
+    actor: str,
+    target_ip: str,
+    now_ms: i64,
+) -> Option<(bool, Vec<str>)> {
+    if !is_extra_action(action) {
+        return .None
+    }
+    if !store.enabled {
+        return .Some((false, one_line("Moderation is disabled ([bans].enabled = false).")))
+    }
+    if action == "banlist" {
+        .Some(extra_banlist(mut store, target, now_ms))
+    } else if action == "tempipban" {
+        .Some(extra_tempipban(mut store, target, duration_ms, reason, actor, target_ip, now_ms))
+    } else if action == "tempwarn" {
+        .Some(extra_tempwarn(mut store, target, duration_ms, reason, actor, now_ms))
+    } else if action == "warns" {
+        .Some(extra_warns(mut store, target, now_ms))
+    } else if action == "unwarn" {
+        .Some(extra_unwarn(mut store, target, actor, now_ms))
+    } else if action == "note" {
+        .Some(extra_note(mut store, target, reason, actor, now_ms))
+    } else if action == "notes" {
+        .Some(extra_notes(store, target))
+    } else if action == "delnote" {
+        .Some(extra_delnote(mut store, target, actor, now_ms))
+    } else if action == "changereason" {
+        .Some(extra_changereason(mut store, target, reason, actor, now_ms))
+    } else if action == "alts" {
+        .Some(extra_alts(target))
+    } else {
+        .None
+    }
+}

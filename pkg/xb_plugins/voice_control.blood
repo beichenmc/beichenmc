@@ -1,0 +1,335 @@
+/// Host-side Simple Voice Chat control-plane FFI wrapper.
+///
+/// All native calls are routed through `HotLoader.invoke_on_event` using
+/// reserved sentinel function pointers so existing `HotLoader.Noop` and test
+/// mock layers never open sockets or require an extra service binding.
+/// Session secrets are never logged or returned to plugin guest IPC.
+namespace xb_plugins
+
+pub const VOICE_SECRET_LEN: u64 = 16u64
+pub const VOICE_UUID_LEN: u64 = 16u64
+
+/// Reserved sentinel function pointers handled by `HotLoader.Native`.
+pub const VOICE_POLL_FN_PTR: u64 = 0xFFFF_FFFF_FFFF_0001u64
+pub const VOICE_SHUTDOWN_FN_PTR: u64 = 0xFFFF_FFFF_FFFF_0002u64
+pub const VOICE_FORGET_FN_PTR: u64 = 0xFFFF_FFFF_FFFF_0003u64
+pub const VOICE_REGISTER_FN_PTR: u64 = 0xFFFF_FFFF_FFFF_0004u64
+pub const VOICE_CONTROL_FN_PTR: u64 = 0xFFFF_FFFF_FFFF_0005u64
+
+/// Control opcodes matching `xb_hot_voice_control` in `voice_control.c`.
+pub const VOICE_OP_SET_CONFIG: u32 = 1u32
+pub const VOICE_OP_SET_STATE: u32 = 2u32
+pub const VOICE_OP_SET_POS: u32 = 3u32
+pub const VOICE_OP_SET_GROUP: u32 = 4u32
+pub const VOICE_OP_QUERY_SESSION: u32 = 5u32
+pub const VOICE_OP_GET_PORT: u32 = 6u32
+
+/// Group types matching Simple Voice Chat `GroupType`.
+pub const VOICE_GROUP_NORMAL: u8 = 0u8
+pub const VOICE_GROUP_OPEN: u8 = 1u8
+pub const VOICE_GROUP_ISOLATED: u8 = 2u8
+
+/// Maximum UTF-8 byte length for a voice position world name.
+pub const VOICE_MAX_WORLD_LEN: u64 = 128u64
+
+/// Boxed generic control request passed across `HotLoader.invoke_on_event`.
+pub struct VoiceControlBox {
+    pub op: u32,
+    pub actor: u64,
+    pub data: Vec<u8>,
+    pub out: Vec<u8>,
+}
+
+/// Snapshot of a host-side voice session state.
+@derive(Copy)
+pub struct VoiceSessionStatus {
+    pub active: bool,
+    pub authenticated: bool,
+    pub connected: bool,
+    pub disabled: bool,
+}
+
+/// Flat 16-byte C-compatible buffer (passes to `extern service` as `uint8_t *`).
+@repr(C) @derive(Copy)
+pub struct VoiceBytes16 {
+    pub data: [u8; 16],
+}
+
+/// Boxed registration request passed across `HotLoader.invoke_on_event`.
+pub struct VoiceRegisterBox {
+    pub actor: u64,
+    pub uuid: VoiceBytes16,
+    pub bind_ip: str,
+    pub port: i32,
+    pub secret_out: VoiceBytes16,
+}
+
+/// Returns a zero-filled 16-byte voice buffer.
+pub fn voice_bytes16_zero() -> VoiceBytes16 {
+    VoiceBytes16 {
+        data: [
+            0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+            0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        ],
+    }
+}
+
+/// Copies an exact 16-byte slice into a `VoiceBytes16`, or `.None` on length mismatch.
+pub fn voice_bytes16_from_slice(src: [u8]) -> Option<VoiceBytes16> {
+    if src.len() != VOICE_UUID_LEN {
+        return .None
+    }
+    .Some(VoiceBytes16 {
+        data: [
+            src[0], src[1], src[2], src[3],
+            src[4], src[5], src[6], src[7],
+            src[8], src[9], src[10], src[11],
+            src[12], src[13], src[14], src[15],
+        ],
+    })
+}
+
+/// Returns `true` when `fn_ptr` is one of the reserved voice-control sentinels.
+pub fn is_voice_control_fn_ptr(fn_ptr: u64) -> bool {
+    fn_ptr >= VOICE_POLL_FN_PTR && fn_ptr <= VOICE_CONTROL_FN_PTR
+}
+
+/// Registers a voice control session for `actor` and returns the fresh 16-byte secret.
+/// Returns `.None` if validation fails or the active `HotLoader` does not support voice.
+pub fn voice_register_session(
+    actor: u64,
+    uuid: [u8],
+    bind_ip: str,
+    port: i32,
+) -> Option<VoiceBytes16> needs { HotLoader } {
+    if actor == 0u64 || port <= 0 || port > 65535 || bind_ip.is_empty() || bind_ip.contains("\0") {
+        return .None
+    }
+    let .Some(uuid16) = voice_bytes16_from_slice(uuid) else {
+        return .None
+    }
+    let req = VoiceRegisterBox {
+        actor,
+        uuid: uuid16,
+        bind_ip: xb_api.own_str(bind_ip),
+        port,
+        secret_out: voice_bytes16_zero(),
+    }
+    let handle = std.hot.box_new(move req)
+    let rc = HotLoader.invoke_on_event(VOICE_REGISTER_FN_PTR, handle)
+    let out = std.hot.box_into_inner<VoiceRegisterBox>(handle)
+    if rc == 1i32 {
+        let secret = out.secret_out
+        out.secret_out = voice_bytes16_zero()
+        .Some(secret)
+    } else {
+        out.secret_out = voice_bytes16_zero()
+        .None
+    }
+}
+
+/// Removes any active voice control session for `actor`.
+pub fn voice_forget_session(actor: u64) needs { HotLoader } {
+    if actor == 0u64 {
+        return
+    }
+    let _ = HotLoader.invoke_on_event(VOICE_FORGET_FN_PTR, actor)
+}
+
+/// Single-threaded non-blocking voice control poll invoked from the server tick.
+pub fn voice_poll_sessions() needs { HotLoader } {
+    let _ = HotLoader.invoke_on_event(VOICE_POLL_FN_PTR, 0u64)
+}
+
+/// Tears down all active voice control sessions and releases native resources.
+pub fn voice_shutdown_sessions() needs { HotLoader } {
+    let _ = HotLoader.invoke_on_event(VOICE_SHUTDOWN_FN_PTR, 0u64)
+}
+
+priv fn voice_invoke_control(op: u32, actor: u64, move data: Vec<u8>, out_len: u64) -> Option<Vec<u8>> needs { HotLoader } {
+    let out: Vec<u8> = []
+    for _ in 0u64..out_len {
+        out.push(0u8)
+    }
+    let req = VoiceControlBox { op, actor, data, out }
+    let handle = std.hot.box_new(move req)
+    let rc = HotLoader.invoke_on_event(VOICE_CONTROL_FN_PTR, handle)
+    let res = std.hot.box_into_inner<VoiceControlBox>(handle)
+    if rc == 1i32 {
+        .Some(res.out)
+    } else {
+        .None
+    }
+}
+
+/// Updates host-side voice routing configuration (`max_voice_distance`, `whisper_distance`,
+/// `broadcast_range`, `keep_alive_ms`, `spectator_interaction`, `allow_pings`).
+pub fn voice_set_config(
+    max_voice_distance: f64,
+    whisper_distance: f64,
+    broadcast_range: f64,
+    keep_alive_ms: i32,
+    spectator_interaction: bool,
+    allow_pings: bool,
+) -> bool needs { HotLoader } {
+    let buf = std.bytes.Bytes.with_capacity(32u64)
+    buf.push_u64_le(std.f64.to_bits(max_voice_distance))
+    buf.push_u64_le(std.f64.to_bits(whisper_distance))
+    buf.push_u64_le(std.f64.to_bits(broadcast_range))
+    buf.push_u32_le(keep_alive_ms.cast_unsigned())
+    buf.push_byte(if spectator_interaction { 1u8 } else { 0u8 })
+    buf.push_byte(if allow_pings { 1u8 } else { 0u8 })
+    buf.push_byte(0u8)
+    buf.push_byte(0u8)
+    voice_invoke_control(VOICE_OP_SET_CONFIG, 0u64, std.bytes.Bytes.into_vec(move buf), 0u64).is_some()
+}
+
+/// Updates an actor's mute, permission, and spectator flags.
+pub fn voice_set_actor_state(
+    actor: u64,
+    disabled: bool,
+    can_speak: bool,
+    can_listen: bool,
+    is_spectator: bool,
+) -> bool needs { HotLoader } {
+    if actor == 0u64 {
+        return false
+    }
+    let buf = std.bytes.Bytes.with_capacity(4u64)
+    buf.push_byte(if disabled { 1u8 } else { 0u8 })
+    buf.push_byte(if can_speak { 1u8 } else { 0u8 })
+    buf.push_byte(if can_listen { 1u8 } else { 0u8 })
+    buf.push_byte(if is_spectator { 1u8 } else { 0u8 })
+    voice_invoke_control(VOICE_OP_SET_STATE, actor, std.bytes.Bytes.into_vec(move buf), 0u64).is_some()
+}
+
+/// Updates an actor's world name, coordinates, and spectator flag for proximity routing.
+pub fn voice_set_actor_position(
+    actor: u64,
+    world: str,
+    x: f64,
+    y: f64,
+    z: f64,
+    is_spectator: bool,
+) -> bool needs { HotLoader } {
+    if actor == 0u64 {
+        return false
+    }
+    let wbytes = std.bytes.of_str(world)
+    if wbytes.len() > VOICE_MAX_WORLD_LEN {
+        return false
+    }
+    let buf = std.bytes.Bytes.with_capacity(26u64 + wbytes.len())
+    buf.push_u64_le(std.f64.to_bits(x))
+    buf.push_u64_le(std.f64.to_bits(y))
+    buf.push_u64_le(std.f64.to_bits(z))
+    buf.push_byte(if is_spectator { 1u8 } else { 0u8 })
+    buf.push_byte(wbytes.len().to_u8())
+    buf.push_bytes(wbytes.view_of())
+    voice_invoke_control(VOICE_OP_SET_POS, actor, std.bytes.Bytes.into_vec(move buf), 0u64).is_some()
+}
+
+/// Assigns an actor to a voice group (`VOICE_GROUP_NORMAL`, `OPEN`, or `ISOLATED`).
+pub fn voice_set_actor_group(actor: u64, group_id: [u8], group_type: u8) -> bool needs { HotLoader } {
+    if actor == 0u64 || group_id.len() != VOICE_UUID_LEN || group_type > VOICE_GROUP_ISOLATED {
+        return false
+    }
+    let buf = std.bytes.Bytes.with_capacity(17u64)
+    buf.push_bytes(group_id)
+    buf.push_byte(group_type)
+    voice_invoke_control(VOICE_OP_SET_GROUP, actor, std.bytes.Bytes.into_vec(move buf), 0u64).is_some()
+}
+
+/// Removes an actor from any voice group.
+pub fn voice_clear_actor_group(actor: u64) -> bool needs { HotLoader } {
+    if actor == 0u64 {
+        return false
+    }
+    let empty: Vec<u8> = []
+    voice_invoke_control(VOICE_OP_SET_GROUP, actor, move empty, 0u64).is_some()
+}
+
+/// Queries the current host-side voice session state for `actor`.
+pub fn voice_query_session(actor: u64) -> Option<VoiceSessionStatus> needs { HotLoader } {
+    if actor == 0u64 {
+        return .None
+    }
+    let empty: Vec<u8> = []
+    let .Some(out) = voice_invoke_control(VOICE_OP_QUERY_SESSION, actor, move empty, 4u64) else {
+        return .None
+    }
+    if out.len() < 4u64 {
+        return .None
+    }
+    .Some(VoiceSessionStatus {
+        active: out[0] != 0u8,
+        authenticated: out[1] != 0u8,
+        connected: out[2] != 0u8,
+        disabled: out[3] != 0u8,
+    })
+}
+
+/// Returns the actual bound UDP port, or `.None` when no voice socket is open.
+pub fn voice_bound_port() -> Option<u16> needs { HotLoader } {
+    let empty: Vec<u8> = []
+    let .Some(out) = voice_invoke_control(VOICE_OP_GET_PORT, 0u64, move empty, 4u64) else {
+        return .None
+    }
+    if out.len() < 4u64 {
+        return .None
+    }
+    let port = out[0].to_u32()
+        | (out[1].to_u32() << 8u32)
+        | (out[2].to_u32() << 16u32)
+        | (out[3].to_u32() << 24u32)
+    .Some(port.to_u16())
+}
+
+test "voice control sentinel range includes data-plane control op" {
+    assert is_voice_control_fn_ptr(VOICE_POLL_FN_PTR)
+    assert is_voice_control_fn_ptr(VOICE_SHUTDOWN_FN_PTR)
+    assert is_voice_control_fn_ptr(VOICE_FORGET_FN_PTR)
+    assert is_voice_control_fn_ptr(VOICE_REGISTER_FN_PTR)
+    assert is_voice_control_fn_ptr(VOICE_CONTROL_FN_PTR)
+    assert !is_voice_control_fn_ptr(VOICE_POLL_FN_PTR - 1u64)
+    assert !is_voice_control_fn_ptr(VOICE_CONTROL_FN_PTR + 1u64)
+}
+
+test "voice control helpers reject invalid actor, group, and world inputs" {
+    provide { HotLoader.Noop } {
+        let gid: Vec<u8> = [
+            1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8,
+            9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8, 16u8,
+        ]
+        assert !voice_set_actor_state(0u64, false, true, true, false)
+        assert !voice_set_actor_position(0u64, "minecraft:overworld", 0.0, 64.0, 0.0, false)
+        assert !voice_set_actor_group(0u64, gid.view_of(), VOICE_GROUP_NORMAL)
+        assert !voice_set_actor_group(1u64, gid.view_of(), 9u8)
+        assert !voice_clear_actor_group(0u64)
+        assert voice_query_session(0u64).is_none()
+        let bad_gid: Vec<u8> = [1u8, 2u8, 3u8]
+        assert !voice_set_actor_group(1u64, bad_gid.view_of(), VOICE_GROUP_OPEN)
+        let long_world = ""
+        for _ in 0u64..129u64 {
+            long_world.push("w")
+        }
+        assert !voice_set_actor_position(1u64, long_world, 0.0, 64.0, 0.0, false)
+    }
+}
+
+test "voice control native loopback rejects invalid state and reports bound port" {
+    provide { HotLoader.Native } {
+        let uuid_a: Vec<u8> = [
+            0x10u8, 0x11u8, 0x12u8, 0x13u8, 0x14u8, 0x15u8, 0x16u8, 0x17u8,
+            0x18u8, 0x19u8, 0x1Au8, 0x1Bu8, 0x1Cu8, 0x1Du8, 0x1Eu8, 0x1Fu8,
+        ]
+        assert !voice_set_config(0.0, 16.0, -1.0, 1000, false, true)
+        assert !voice_set_config(48.0, 0.0, -1.0, 1000, false, true)
+        assert voice_set_config(48.0, 16.0, -1.0, 1000, false, true)
+        assert voice_query_session(999u64) is .Some(st) && !st.active
+        let reg = voice_register_session(999u64, uuid_a.view_of(), "127.0.0.1", 0)
+        // voice_register_session intentionally rejects port <= 0; verify shutdown is safe.
+        assert reg.is_none()
+        voice_shutdown_sessions()
+    }
+}

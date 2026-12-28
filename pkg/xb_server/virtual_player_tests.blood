@@ -1,0 +1,769 @@
+/// Focused deterministic tests for virtual players: wire profiles/bundles/attributes,
+/// equipment/movement/pose diffs, chunk-indexed world/range visibility, owner KV isolation
+/// and unload cleanup, hit gates, actor cancellation callbacks, melee feedback, and removal.
+namespace xb_server
+
+priv fn vpt_mock_dispatch(fn_ptr: u64, ctx_handle: u64) -> i32 {
+    std.hot.with_box_mut<xb_api.HotPluginContext, i32>(ctx_handle) { mut ctx =>
+        if ctx.event_kind == xb_api.HOT_EVENT_TICK && fn_ptr == 302u64 {
+            let eid = ctx.kv.lookup("host.virtual.dummy.entity_id") ?? ""
+            let key = ctx.kv.lookup("host.virtual.id.$eid") ?? ""
+            if !key.is_empty() {
+                ctx.emit_virtual_player(.Move {
+                    key: move key, x: 4.0, y: 64.0, z: 0.0, yaw: 45.0f32, pitch: 0.0f32, on_ground: true,
+                })
+            }
+        } else if ctx.event_kind == xb_api.HOT_EVENT_MOB_DAMAGE && (fn_ptr == 301u64 || fn_ptr == 302u64) {
+            let key = ctx.kv.lookup("host.virtual.id.${ctx.entity_id}") ?? ""
+            let hp = ctx.kv.lookup("host.virtual.$key.hp") ?? ""
+            ctx.kv.insert(xb_api.own_str("test.last_mob_eid"), xb_api.own_str("${ctx.entity_id}"))
+            ctx.kv.insert(xb_api.own_str("test.last_mob_key"), xb_api.own_str(key))
+            ctx.kv.insert(xb_api.own_str("test.last_mob_hp"), xb_api.own_str(hp))
+            ctx.kv.insert(xb_api.own_str("test.last_post_hp"), xb_api.own_str(vp_format_hp(ctx.post_hit_hp)))
+            if ctx.flags.lookup("cancel_mob_damage") ?? false {
+                ctx.cancel_event = true
+                ctx.cancel_reason = xb_api.own_str("blocked_by_plugin")
+                return xb_api.HOT_RET_CANCEL
+            }
+        } else if ctx.event_kind == xb_api.HOT_EVENT_PLAYER_DAMAGE && (fn_ptr == 301u64 || fn_ptr == 302u64) {
+            if ctx.flags.lookup("cancel_player_damage") ?? false {
+                ctx.cancel_event = true
+                return xb_api.HOT_RET_CANCEL
+            }
+        } else if ctx.event_kind == xb_api.HOT_EVENT_COMMAND && (fn_ptr == 301u64 || fn_ptr == 302u64) {
+            if ctx.text_arg == "vpt_cancel_mob_on" {
+                ctx.flags.insert(xb_api.own_str("cancel_mob_damage"), true)
+                ctx.handled_command = true
+            } else if ctx.text_arg == "vpt_cancel_mob_off" {
+                ctx.flags.insert(xb_api.own_str("cancel_mob_damage"), false)
+                ctx.handled_command = true
+            } else if ctx.text_arg == "vpt_cancel_player_on" {
+                ctx.flags.insert(xb_api.own_str("cancel_player_damage"), true)
+                ctx.handled_command = true
+            } else if ctx.text_arg == "vpt_cancel_player_off" {
+                ctx.flags.insert(xb_api.own_str("cancel_player_damage"), false)
+                ctx.handled_command = true
+            } else if ctx.text_arg.starts_with("vpt_dump ") {
+                let key = ctx.text_arg[9..ctx.text_arg.len()]
+                let eid = ctx.kv.lookup("host.virtual.$key.entity_id") ?? "<unset>"
+                let hp = ctx.kv.lookup("host.virtual.$key.hp") ?? "<unset>"
+                let rev = if eid != "<unset>" { ctx.kv.lookup("host.virtual.id.$eid") ?? "<unset>" } else { "<unset>" }
+                let leak = if ctx.persisted_data.contains("host.virtual.$key.entity_id") || ctx.persisted_data.contains("host.virtual.$key.hp") { "true" } else { "false" }
+                let last_post = ctx.kv.lookup("test.last_post_hp") ?? "<unset>"
+                ctx.handled_command = true
+                ctx.reply_text = xb_api.own_str("eid=$eid|hp=$hp|rev=$rev|leak=$leak|post=$last_post")
+            }
+        }
+        xb_api.HOT_RET_ALLOW
+    }
+}
+
+layer HotLoader.VirtualPlayerMock: xb_plugins.HotLoader {
+    fn open(path: str) -> u64 {
+        if path == "sim://vp1.so" { 301u64 }
+        else if path == "sim://vp2.so" { 302u64 }
+        else { 0u64 }
+    }
+    fn abi_version(lib: u64) -> u32 {
+        if lib == 301u64 || lib == 302u64 { xb_api.HOT_ABI_VERSION } else { 0u32 }
+    }
+    fn resolve_on_event(lib: u64) -> u64 { lib }
+    fn invoke_on_event(fn_ptr: u64, ctx_handle: u64) -> i32 { vpt_mock_dispatch(fn_ptr, ctx_handle) }
+    fn invoke_unguarded(fn_ptr: u64, ctx_handle: u64) -> i32 { vpt_mock_dispatch(fn_ptr, ctx_handle) }
+    fn close(_lib: u64) -> i32 { 0i32 }
+    fn last_error() -> str { "" }
+}
+
+priv fn vpt_count_pid(frames: [Vec<u8>], want_pid: i32) -> u64 fails { xb_proto.ProtoError } {
+    let n: u64 = 0u64
+    for i in 0..frames.len() {
+        let (pid, _) = read_pkt_id(frames[i].view_of())?
+        if pid == want_pid {
+            n += 1u64
+        }
+    }
+    n
+}
+
+priv fn vpt_first_index_of_pid(frames: [Vec<u8>], want_pid: i32) -> Option<u64> fails { xb_proto.ProtoError } {
+    for i in 0..frames.len() {
+        let (pid, _) = read_pkt_id(frames[i].view_of())?
+        if pid == want_pid {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn vpt_index_of_profile_add(frames: [Vec<u8>], want_uuid: xb_proto.Uuid) -> Option<u64> fails { xb_proto.ProtoError } {
+    for i in 0..frames.len() {
+        let (pid, r) = read_pkt_id(frames[i].view_of())?
+        if pid == xb_proto.PLAY_CB_PLAYER_INFO_UPDATE {
+            let pkt = xb_proto.PlayerInfoUpdate.decode(mut r)?
+            for j in 0..pkt.entries.len() {
+                if pkt.entries[j].profile_id == want_uuid {
+                    return .Some(i)
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn vpt_index_of_profile_remove(frames: [Vec<u8>], want_uuid: xb_proto.Uuid) -> Option<u64> fails { xb_proto.ProtoError } {
+    for i in 0..frames.len() {
+        let (pid, r) = read_pkt_id(frames[i].view_of())?
+        if pid == xb_proto.PLAY_CB_PLAYER_INFO_REMOVE {
+            let pkt = xb_proto.PlayerInfoRemove.decode(mut r)?
+            for j in 0..pkt.profile_ids.len() {
+                if pkt.profile_ids[j] == want_uuid {
+                    return .Some(i)
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn vpt_index_of_remove_entity(frames: [Vec<u8>], want_eid: i32) -> Option<u64> fails { xb_proto.ProtoError } {
+    for i in 0..frames.len() {
+        let (pid, r) = read_pkt_id(frames[i].view_of())?
+        if pid == xb_proto.PLAY_CB_REMOVE_ENTITIES {
+            let rem = xb_proto.RemoveEntities.decode(mut r)?
+            for j in 0..rem.entity_ids.len() {
+                if rem.entity_ids[j] == want_eid {
+                    return .Some(i)
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn vpt_find_add_entity(frames: [Vec<u8>], want_eid: i32) -> Option<xb_proto.AddEntity> fails { xb_proto.ProtoError } {
+    for i in 0..frames.len() {
+        let (pid, r) = read_pkt_id(frames[i].view_of())?
+        if pid == xb_proto.PLAY_CB_ADD_ENTITY {
+            let add = xb_proto.AddEntity.decode(mut r)?
+            if add.id == want_eid {
+                return .Some(move add)
+            }
+        }
+    }
+    .None
+}
+
+priv fn vpt_last_head_rot(frames: [Vec<u8>], want_eid: i32) -> Option<u8> fails { xb_proto.ProtoError } {
+    let out: Option<u8> = .None
+    for i in 0..frames.len() {
+        let (pid, r) = read_pkt_id(frames[i].view_of())?
+        if pid == xb_proto.PLAY_CB_ROTATE_HEAD {
+            let rh = xb_proto.RotateHead.decode(mut r)?
+            if rh.entity_id == want_eid {
+                out = .Some(rh.y_head_rot)
+            }
+        }
+    }
+    out
+}
+
+priv fn vpt_find_profile_add(frames: [Vec<u8>], want_uuid: xb_proto.Uuid) -> Option<xb_proto.PlayerInfoEntry> fails { xb_proto.ProtoError } {
+    for i in 0..frames.len() {
+        let (pid, r) = read_pkt_id(frames[i].view_of())?
+        if pid == xb_proto.PLAY_CB_PLAYER_INFO_UPDATE {
+            let pkt = xb_proto.PlayerInfoUpdate.decode(mut r)?
+            let matched: Option<xb_proto.PlayerInfoEntry> = .None
+            while !pkt.entries.is_empty() {
+                let entry_opt: Option<xb_proto.PlayerInfoEntry> = try {
+                    .Some(pkt.entries.pop()?)
+                } catch {
+                    NotFound { .. } => .None,
+                }
+                if entry_opt is .Some(entry) {
+                    if entry.profile_id == want_uuid {
+                        matched = .Some(move entry)
+                    }
+                } else {
+                    break
+                }
+            }
+            if matched is .Some(found) {
+                return .Some(move found)
+            }
+        }
+    }
+    .None
+}
+
+priv fn vpt_find_attrs(frames: [Vec<u8>], want_eid: i32) -> Option<xb_proto.UpdateAttributes> fails { xb_proto.ProtoError } {
+    let found: Option<xb_proto.UpdateAttributes> = .None
+    for i in 0..frames.len() {
+        let (pid, r) = read_pkt_id(frames[i].view_of())?
+        if pid == xb_proto.PLAY_CB_UPDATE_ATTRIBUTES {
+            let pkt = xb_proto.UpdateAttributes.decode(mut r)?
+            if pkt.entity_id == want_eid {
+                found = .Some(move pkt)
+            }
+        }
+    }
+    found
+}
+
+priv fn vpt_attr_base(pkt: xb_proto.UpdateAttributes, want_id: i32) -> Option<f64> {
+    for i in 0..pkt.properties.len() {
+        if pkt.properties[i].attr_id == want_id {
+            return .Some(pkt.properties[i].base)
+        }
+    }
+    .None
+}
+
+priv fn vpt_find_cmd_reply(mut srv: ServerState, conn: u64, cmd: str) -> str needs { xb_net.NetTransport, xb_plugins.HotLoader } {
+    let snap = match srv.sessions.get_view(conn) {
+        .Some(s) => player_snapshot_from_session(s),
+        .None => return "",
+    }
+    let actor = build_actor_meta_from_snap(srv, snap)
+    let result = dispatch_hot_command(mut srv, actor, cmd)
+    move result.reply_text
+}
+
+priv fn vpt_dump_kv(srv: ServerState, owner: str, key: str) -> (str, str, str) {
+    let eid = ""
+    let hp = ""
+    let rev = ""
+    for i in 0..srv.hot_plugins.entries.len() {
+        if srv.hot_plugins.entries[i].name == owner {
+            let h = srv.hot_plugins.entries[i].ctx_handle
+            std.hot.with_box_mut<xb_api.HotPluginContext, ()>(h) { mut ctx =>
+                eid = ctx.kv.lookup("host.virtual.$key.entity_id") ?? ""
+                hp = ctx.kv.lookup("host.virtual.$key.hp") ?? ""
+                if !eid.is_empty() {
+                    rev = ctx.kv.lookup("host.virtual.id.$eid") ?? ""
+                }
+            }
+        }
+    }
+    (eid, hp, rev)
+}
+
+priv fn vpt_has_persisted_leak(srv: ServerState, owner: str, key: str) -> bool {
+    let leaked = false
+    for i in 0..srv.hot_plugins.entries.len() {
+        if srv.hot_plugins.entries[i].name == owner {
+            let h = srv.hot_plugins.entries[i].ctx_handle
+            std.hot.with_box_mut<xb_api.HotPluginContext, ()>(h) { mut ctx =>
+                leaked = ctx.persisted_data.contains("host.virtual.$key.entity_id")
+                    || ctx.persisted_data.contains("host.virtual.$key.hp")
+            }
+        }
+    }
+    leaked
+}
+
+test "virtual player spawn emits real profile, balanced bundle, 26.4 attributes, no duplicates, and isolated KV" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    vpt_test_spawns(hub, hub_lay)
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+priv fn vpt_test_spawns(
+    hub: std.sync.Shared<std.sync.Mutex<xb_net.LoopbackHub>>,
+    hub_lay: std.sync.Shared<std.sync.Mutex<xb_net.LoopbackHub>>,
+) {
+    let cfg = ServerConfig.default()
+    cfg.compression_threshold = -1
+    cfg.view_distance = 6u8
+    let srv = ServerState.minimal(move cfg)
+    let err_seen = false
+    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs, HotLoader.VirtualPlayerMock, xb_net.NetTransport.Loopback(hub_lay) } {
+      try {
+        assert handle_plugin_rcon_command(mut srv, "xload vp1 sim://vp1.so") == .Some("Loaded plugin vp1 from sim://vp1.so")
+        assert handle_plugin_rcon_command(mut srv, "xload vp2 sim://vp2.so") == .Some("Loaded plugin vp2 from sim://vp2.so")
+        let alice = join_offline_player(mut srv, hub, "Alice")
+        send_c2s_empty(hub, alice, xb_proto.PLAY_SB_PLAYER_LOADED)
+        tv_set_pos(mut srv, alice.raw, 0.0, 64.0, 0.0)
+        tv_mark_chunk_sent(mut srv, alice.raw, 0i32, 0i32)
+        let _ = drain_s2c(hub, alice)
+
+        let base_sessions = srv.sessions.len()
+        let base_conns = srv.play_conns.len()
+
+        // Unknown world must be refused without aliasing to overworld.
+        virtual_apply(mut srv, "vp1", .Spawn {
+            key: "bad", name: "BadBot", world: "no_such_world",
+            x: 2.0, y: 64.0, z: 0.0, yaw: 0.0f32, pitch: 0.0f32, health: 20.0f32, listed: true,
+        })
+        assert vp_entity_id_for(srv, "vp1", "bad").is_none()
+
+        // Two plugins may use the same local key without colliding or sharing entity IDs/UUIDs.
+        virtual_apply(mut srv, "vp1", .Spawn {
+            key: "dummy", name: "Practice Bot Long Name", world: "world",
+            x: 2.0, y: 64.0, z: 0.0, yaw: 90.0f32, pitch: 0.0f32, health: 24.0f32, listed: true,
+        })
+        virtual_apply(mut srv, "vp2", .Spawn {
+            key: "dummy", name: "HiddenBot", world: "world",
+            x: 3.0, y: 64.0, z: 0.0, yaw: 0.0f32, pitch: 0.0f32, health: 20.0f32, listed: false,
+        })
+        let .Some(eid1) = vp_entity_id_for(srv, "vp1", "dummy") else { assert false; return }
+        let .Some(eid2) = vp_entity_id_for(srv, "vp2", "dummy") else { assert false; return }
+        assert eid1 != eid2
+        assert srv.sessions.len() == base_sessions
+        assert srv.play_conns.len() == base_conns
+        assert !srv.entity_to_conn.contains(eid1)
+        // A pre-tracking move belongs in the spawn snapshot, not an orphan delta.
+        virtual_apply(mut srv, "vp2", .Move {
+            key: "dummy", x: 2.5, y: 64.0, z: 0.0, yaw: 10.0f32, pitch: 0.0f32, on_ground: true,
+        })
+        virtual_apply(mut srv, "vp2", .Attack { key: "dummy", target: alice.raw, damage: 4.0f32 })
+        let .Some(before_spawn) = srv.sessions.get_view(alice.raw) else { assert false; return }
+        assert before_spawn.vitals.health == 20.0f32
+
+        virtual_apply(mut srv, "vp1", .Equip { key: "dummy", slot: xb_api.VIRTUAL_SLOT_MAIN, item: "minecraft:diamond_sword", count: 1 })
+        virtual_apply(mut srv, "vp1", .Equip { key: "dummy", slot: xb_api.VIRTUAL_SLOT_CHEST, item: "minecraft:diamond_chestplate", count: 1 })
+        virtual_apply(mut srv, "vp1", .Equip { key: "dummy", slot: xb_api.VIRTUAL_SLOT_FEET, item: "minecraft:netherite_boots", count: 1 })
+        virtual_apply(mut srv, "vp1", .SetPose { key: "dummy", crouching: true, sprinting: false, using_item: false })
+        virtual_tick(mut srv)
+
+        let frames = drain_s2c(hub, alice)
+        assert tv_bundles_balanced(frames.view_of())?
+        let .Some(p1) = vpt_find_profile_add(frames.view_of(), vp_uuid_for("vp1", "dummy"))? else { assert false; return }
+        assert p1.name.len() <= 16u64
+        assert p1.listed
+        assert p1.show_hat
+        assert p1.display_name.is_some()
+        let .Some(p2) = vpt_find_profile_add(frames.view_of(), vp_uuid_for("vp2", "dummy"))? else { assert false; return }
+        assert !p2.listed
+        assert p2.show_hat
+        assert p2.display_name.is_none()
+        assert tv_has_add_entity(frames.view_of(), eid1)?
+        assert tv_has_add_entity(frames.view_of(), eid2)?
+        let .Some(add2) = vpt_find_add_entity(frames.view_of(), eid2)? else { assert false; return }
+        assert add2.uuid == p2.profile_id && add2.entity_type == srv.player_entity_type_id
+        assert add2.x == 2.5 && add2.y_rot == xb_proto.pack_angle_byte(10.0f32)
+        assert vpt_count_pid(frames.view_of(), xb_proto.PLAY_CB_ENTITY_POSITION_SYNC)? == 0u64
+        assert vpt_count_pid(frames.view_of(), xb_proto.PLAY_CB_MOVE_ENTITY_POS_ROT)? == 0u64
+        let .Some(pi1_idx) = vpt_index_of_profile_add(frames.view_of(), vp_uuid_for("vp1", "dummy"))? else { assert false; return }
+        let .Some(add1_idx) = tv_add_index_for(frames.view_of(), eid1)? else { assert false; return }
+        assert pi1_idx < add1_idx
+        let .Some(add1) = vpt_find_add_entity(frames.view_of(), eid1)? else { assert false; return }
+        assert add1.y_rot == xb_proto.pack_angle_byte(90.0f32)
+        assert add1.y_head_rot == xb_proto.pack_angle_byte(90.0f32)
+        let (found_b1, b1_ids) = tv_bundle_for_eid(frames.view_of(), eid1)?
+        assert found_b1
+        let i_add = tv_index_of(b1_ids.view_of(), xb_proto.PLAY_CB_ADD_ENTITY) ?? 99u64
+        let i_meta = tv_index_of(b1_ids.view_of(), xb_proto.PLAY_CB_SET_ENTITY_DATA) ?? 99u64
+        let i_attr = tv_index_of(b1_ids.view_of(), xb_proto.PLAY_CB_UPDATE_ATTRIBUTES) ?? 99u64
+        let i_eq = tv_index_of(b1_ids.view_of(), xb_proto.PLAY_CB_SET_EQUIPMENT) ?? 99u64
+        let i_head = tv_index_of(b1_ids.view_of(), xb_proto.PLAY_CB_ROTATE_HEAD) ?? 99u64
+        assert i_add < i_meta && i_meta < i_attr && i_attr < i_eq && i_eq < i_head
+
+        let .Some(attrs) = vpt_find_attrs(frames.view_of(), eid1)? else { assert false; return }
+        assert vpt_attr_base(attrs, 1i32) == .Some(11.0)
+        assert vpt_attr_base(attrs, 2i32) == .Some(5.0)
+        assert vpt_attr_base(attrs, 20i32) == .Some(0.1)
+        assert vpt_attr_base(attrs, 23i32) == .Some(24.0)
+        assert vpt_attr_base(attrs, 26i32) == .Some(0.1)
+
+        // Repeated ticks must not re-send PlayerInfoUpdate or AddEntity.
+        srv.tick += 1u64
+        virtual_tick(mut srv)
+        let idle = drain_s2c(hub, alice)
+        assert vpt_count_pid(idle.view_of(), xb_proto.PLAY_CB_PLAYER_INFO_UPDATE)? == 0u64
+        assert vpt_count_pid(idle.view_of(), xb_proto.PLAY_CB_ADD_ENTITY)? == 0u64
+
+        // Owner KV isolated in ctx.kv (never persisted_data).
+        let (k1_eid, k1_hp, k1_rev) = vpt_dump_kv(srv, "vp1", "dummy")
+        assert k1_eid == "$eid1" && k1_hp == "24" && k1_rev == "dummy"
+        assert !vpt_has_persisted_leak(srv, "vp1", "dummy")
+
+        // A real tick callback resolves the reverse ID and moves only its own
+        // same-key player. The next identical update must be silent.
+        srv.tick += 1u64
+        dispatch_plugin_tick(mut srv)
+        let moved = drain_s2c(hub, alice)
+        assert vpt_last_head_rot(moved.view_of(), eid2)? == .Some(xb_proto.pack_angle_byte(45.0f32))
+        assert vpt_last_head_rot(moved.view_of(), eid1)?.is_none()
+        assert vpt_count_pid(moved.view_of(), xb_proto.PLAY_CB_ADD_ENTITY)? == 0u64
+        srv.tick += 1u64
+        dispatch_plugin_tick(mut srv)
+        let stable = drain_s2c(hub, alice)
+        assert vpt_count_pid(stable.view_of(), xb_proto.PLAY_CB_ADD_ENTITY)? == 0u64
+        assert vpt_count_pid(stable.view_of(), xb_proto.PLAY_CB_ROTATE_HEAD)? == 0u64
+        assert vpt_count_pid(stable.view_of(), xb_proto.PLAY_CB_REMOVE_ENTITIES)? == 0u64
+
+        // Unloading vp2 removes only vp2's bot and KV immediately.
+        assert handle_plugin_rcon_command(mut srv, "xunload vp2") == .Some("Unloaded plugin vp2")
+        assert !vp_is_watched_by(srv, alice.raw, eid2)
+        assert vp_is_watched_by(srv, alice.raw, eid1)
+        assert !srv.player_move_base.contains(eid2)
+        virtual_tick(mut srv)
+        let unload_frames = drain_s2c(hub, alice)
+        assert vp_entity_id_for(srv, "vp2", "dummy").is_none()
+        assert vp_entity_id_for(srv, "vp1", "dummy") == .Some(eid1)
+        assert tv_has_remove_entity(unload_frames.view_of(), eid2)?
+        assert vpt_count_pid(unload_frames.view_of(), xb_proto.PLAY_CB_PLAYER_INFO_REMOVE)? == 1u64
+        let .Some(rem_ent_idx) = vpt_index_of_remove_entity(unload_frames.view_of(), eid2)? else { assert false; return }
+        let .Some(rem_tab_idx) = vpt_index_of_profile_remove(unload_frames.view_of(), vp_uuid_for("vp2", "dummy"))? else { assert false; return }
+        assert rem_ent_idx < rem_tab_idx
+      } catch {
+        err => { let _ = err; err_seen = true },
+      }
+    }
+    assert !err_seen
+}
+
+test "virtual player visibility scopes by world and range and cleans up on move and remove" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    vpt_test_visibility(hub, hub_lay)
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+priv fn vpt_test_visibility(
+    hub: std.sync.Shared<std.sync.Mutex<xb_net.LoopbackHub>>,
+    hub_lay: std.sync.Shared<std.sync.Mutex<xb_net.LoopbackHub>>,
+) {
+    let cfg = ServerConfig.default()
+    cfg.compression_threshold = -1
+    cfg.view_distance = 4u8
+    let srv = ServerState.minimal(move cfg)
+    let err_seen = false
+    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs, HotLoader.VirtualPlayerMock, xb_net.NetTransport.Loopback(hub_lay) } {
+      try {
+        assert handle_plugin_rcon_command(mut srv, "xload vp1 sim://vp1.so") == .Some("Loaded plugin vp1 from sim://vp1.so")
+        assert managed_create(mut srv, "arena_vp", "normal", "void", 123i64)
+        assert managed_create(mut srv, "arena_vp2", "normal", "void", 456i64)
+        let .Some(arena_dim) = managed_resolve(srv, "arena_vp") else { assert false; return }
+        let .Some(arena_dim2) = managed_resolve(srv, "arena_vp2") else { assert false; return }
+        let viewer = join_offline_player(mut srv, hub, "Viewer")
+        send_c2s_empty(hub, viewer, xb_proto.PLAY_SB_PLAYER_LOADED)
+        tv_set_pos(mut srv, viewer.raw, 0.0, 64.0, 0.0)
+        tv_mark_chunk_sent(mut srv, viewer.raw, 0i32, 0i32)
+        tv_set_range(mut srv, srv.player_entity_type_id, 4u32)
+        let _ = drain_s2c(hub, viewer)
+
+        virtual_apply(mut srv, "vp1", .Spawn {
+            key: "a", name: "ArenaBot", world: "arena_vp",
+            x: 2.0, y: 64.0, z: 0.0, yaw: 0.0f32, pitch: 0.0f32, health: 20.0f32, listed: true,
+        })
+        virtual_apply(mut srv, "vp1", .Spawn {
+            key: "b", name: "ArenaBotTwo", world: "arena_vp2",
+            x: 2.0, y: 64.0, z: 0.0, yaw: 0.0f32, pitch: 0.0f32, health: 20.0f32, listed: true,
+        })
+        let .Some(eid) = vp_entity_id_for(srv, "vp1", "a") else { assert false; return }
+        let .Some(eid_b) = vp_entity_id_for(srv, "vp1", "b") else { assert false; return }
+        virtual_tick(mut srv)
+        let ow_frames = drain_s2c(hub, viewer)
+        assert !tv_has_add_entity(ow_frames.view_of(), eid)?
+        assert !tv_has_add_entity(ow_frames.view_of(), eid_b)?
+
+        assert managed_transfer(mut srv, viewer.raw, arena_dim, 0.0, 64.0, 0.0, 0.0f32, 0.0f32)
+        srv.stage10.dim_streamer.restore_loaded_keys(viewer.raw, [xb_math.ChunkPos.new(0i32, 0i32).pack_long()])
+        virtual_tick(mut srv)
+        let in_frames = drain_s2c(hub, viewer)
+        assert tv_has_add_entity(in_frames.view_of(), eid)?
+        assert !tv_has_add_entity(in_frames.view_of(), eid_b)?
+
+        // In-range move+rotate keeps head rotation aligned with body yaw.
+        virtual_apply(mut srv, "vp1", .Move {
+            key: "a", x: 3.0, y: 64.0, z: 0.0, yaw: 45.0f32, pitch: 15.0f32, on_ground: true,
+        })
+        let near_frames = drain_s2c(hub, viewer)
+        assert vpt_last_head_rot(near_frames.view_of(), eid)? == .Some(xb_proto.pack_angle_byte(45.0f32))
+
+        // Transferring between named worlds swaps visible virtual players.
+        assert managed_transfer(mut srv, viewer.raw, arena_dim2, 0.0, 64.0, 0.0, 0.0f32, 0.0f32)
+        srv.stage10.dim_streamer.restore_loaded_keys(viewer.raw, [xb_math.ChunkPos.new(0i32, 0i32).pack_long()])
+        virtual_tick(mut srv)
+        let swap_frames = drain_s2c(hub, viewer)
+        assert tv_has_remove_entity(swap_frames.view_of(), eid)?
+        assert tv_has_add_entity(swap_frames.view_of(), eid_b)?
+
+        assert managed_transfer(mut srv, viewer.raw, arena_dim, 0.0, 64.0, 0.0, 0.0f32, 0.0f32)
+        srv.stage10.dim_streamer.restore_loaded_keys(viewer.raw, [xb_math.ChunkPos.new(0i32, 0i32).pack_long()])
+        virtual_tick(mut srv)
+        let back_frames = drain_s2c(hub, viewer)
+        assert tv_has_remove_entity(back_frames.view_of(), eid_b)?
+        assert tv_has_add_entity(back_frames.view_of(), eid)?
+
+        // Move out of range: viewer receives RemoveEntities and no subsequent swing.
+        virtual_apply(mut srv, "vp1", .Move {
+            key: "a", x: 160.0, y: 64.0, z: 0.0, yaw: 45.0f32, pitch: 0.0f32, on_ground: true,
+        })
+        virtual_tick(mut srv)
+        let far_frames = drain_s2c(hub, viewer)
+        assert tv_has_remove_entity(far_frames.view_of(), eid)?
+        virtual_apply(mut srv, "vp1", .Swing { key: "a", hand: 0i32 })
+        let quiet = drain_s2c(hub, viewer)
+        assert vpt_count_pid(quiet.view_of(), xb_proto.PLAY_CB_SWING_ANIMATION)? == 0u64
+
+        // The range edge can cut through a chunk: moving back inside the
+        // same bucket must reacquire sight even with a stationary viewer.
+        tv_set_range(mut srv, srv.player_entity_type_id, 2u32)
+        srv.stage10.dim_streamer.restore_loaded_keys(viewer.raw, [xb_math.ChunkPos.new(2i32, 0i32).pack_long()])
+        virtual_apply(mut srv, "vp1", .Move {
+            key: "a", x: 33.0, y: 64.0, z: 0.0, yaw: 45.0f32, pitch: 0.0f32, on_ground: true,
+        })
+        virtual_tick(mut srv)
+        let outside = drain_s2c(hub, viewer)
+        assert !tv_has_add_entity(outside.view_of(), eid)?
+        virtual_apply(mut srv, "vp1", .Move {
+            key: "a", x: 32.0, y: 64.0, z: 0.0, yaw: 45.0f32, pitch: 0.0f32, on_ground: true,
+        })
+        for _ in 0..3 {
+            srv.tick += 1u64
+            virtual_tick(mut srv)
+        }
+        let reentered = drain_s2c(hub, viewer)
+        assert tv_has_add_entity(reentered.view_of(), eid)?
+        assert vpt_count_pid(reentered.view_of(), xb_proto.PLAY_CB_ADD_ENTITY)? == 1u64
+
+        // Explicit removal clears KV immediately.
+        virtual_apply(mut srv, "vp1", .Remove { key: "a" })
+        let (reid, rhp, rrev) = vpt_dump_kv(srv, "vp1", "a")
+        assert reid.is_empty() && rhp.is_empty() && rrev.is_empty()
+      } catch {
+        err => { let _ = err; err_seen = true },
+      }
+    }
+    assert !err_seen
+}
+
+test "virtual player combat enforces hit gates, cancellation callbacks, feedback, death, and reverse attack" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    vpt_test_combat(hub, hub_lay)
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+priv fn vpt_test_combat(
+    hub: std.sync.Shared<std.sync.Mutex<xb_net.LoopbackHub>>,
+    hub_lay: std.sync.Shared<std.sync.Mutex<xb_net.LoopbackHub>>,
+) {
+    let cfg = ServerConfig.default()
+    cfg.compression_threshold = -1
+    cfg.view_distance = 6u8
+    let srv = ServerState.minimal(move cfg)
+    let err_seen = false
+    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs, HotLoader.VirtualPlayerMock, xb_net.NetTransport.Loopback(hub_lay) } {
+      try {
+        assert handle_plugin_rcon_command(mut srv, "xload vp1 sim://vp1.so") == .Some("Loaded plugin vp1 from sim://vp1.so")
+        let att = join_offline_player(mut srv, hub, "Attacker")
+        send_c2s_empty(hub, att, xb_proto.PLAY_SB_PLAYER_LOADED)
+        tv_set_pos(mut srv, att.raw, 0.0, 64.0, 0.0)
+        tv_mark_chunk_sent(mut srv, att.raw, 0i32, 0i32)
+        virtual_apply(mut srv, "vp1", .Spawn {
+            key: "bot", name: "DuelBot", world: "world",
+            x: 12.0, y: 64.0, z: 0.0, yaw: 90.0f32, pitch: 0.0f32, health: 20.0f32, listed: true,
+        })
+        let .Some(eid) = vp_entity_id_for(srv, "vp1", "bot") else { assert false; return }
+        virtual_tick(mut srv)
+        let _ = drain_s2c(hub, att)
+
+        // Out-of-reach attack is still consumed (returns true) with zero damage.
+        assert virtual_attack(mut srv, att.raw, eid)
+        let (_, hp_far, _) = vpt_dump_kv(srv, "vp1", "bot")
+        assert hp_far == "20"
+
+        // Move in reach and cancel via plugin HOT_EVENT_MOB_DAMAGE callback.
+        virtual_apply(mut srv, "vp1", .Move {
+            key: "bot", x: 2.0, y: 64.0, z: 0.0, yaw: 90.0f32, pitch: 0.0f32, on_ground: true,
+        })
+        let _ = drain_s2c(hub, att)
+        let _ = vpt_find_cmd_reply(mut srv, att.raw, "vpt_cancel_mob_on")
+        assert virtual_attack(mut srv, att.raw, eid)
+        let (_, hp_cancelled, _) = vpt_dump_kv(srv, "vp1", "bot")
+        assert hp_cancelled == "20"
+        let cframes = drain_s2c(hub, att)
+        assert vpt_count_pid(cframes.view_of(), xb_proto.PLAY_CB_HURT_ANIMATION)? == 0u64
+        assert vpt_count_pid(cframes.view_of(), xb_proto.PLAY_CB_DAMAGE_EVENT)? == 0u64
+        assert vpt_count_pid(cframes.view_of(), xb_proto.PLAY_CB_SET_ENTITY_MOTION)? == 0u64
+
+        // Allow hit: damage applies, feedback packets emit, owner KV updates.
+        let _ = vpt_find_cmd_reply(mut srv, att.raw, "vpt_cancel_mob_off")
+        if srv.sessions.remove(att.raw) is .Some(s) {
+            s.ticks_since_attack = 40u32
+            srv.sessions.insert(att.raw, move s)
+        }
+        assert virtual_attack(mut srv, att.raw, eid)
+        let (_, hp_after, _) = vpt_dump_kv(srv, "vp1", "bot")
+        assert hp_after != "20"
+        let hframes = drain_s2c(hub, att)
+        assert vpt_count_pid(hframes.view_of(), xb_proto.PLAY_CB_HURT_ANIMATION)? == 1u64
+        assert vpt_count_pid(hframes.view_of(), xb_proto.PLAY_CB_DAMAGE_EVENT)? == 1u64
+        assert vpt_count_pid(hframes.view_of(), xb_proto.PLAY_CB_SET_ENTITY_MOTION)? == 1u64
+
+        // Virtual attack against real player honors HOT_EVENT_PLAYER_DAMAGE cancellation.
+        let _ = vpt_find_cmd_reply(mut srv, att.raw, "vpt_cancel_player_on")
+        virtual_apply(mut srv, "vp1", .Attack { key: "bot", target: att.raw, damage: 4.0f32 })
+        let hp_att_c = match srv.sessions.get_view(att.raw) { .Some(s) => s.vitals.health, .None => 0.0f32 }
+        assert hp_att_c == 20.0f32
+        let _ = vpt_find_cmd_reply(mut srv, att.raw, "vpt_cancel_player_off")
+        virtual_apply(mut srv, "vp1", .Attack { key: "bot", target: att.raw, damage: 4.0f32 })
+        let hp_att_hit = match srv.sessions.get_view(att.raw) { .Some(s) => s.vitals.health, .None => 20.0f32 }
+        assert hp_att_hit == 16.0f32
+
+        // Health to 0 emits death event before metadata diff, death sound, blocks dead SetPose, and updates KV; unknown entity returns false.
+        virtual_apply(mut srv, "vp1", .Health { key: "bot", health: 0.0f32 })
+        let (_, hp_dead, _) = vpt_dump_kv(srv, "vp1", "bot")
+        assert hp_dead == "0"
+        let dframes = drain_s2c(hub, att)
+        assert vpt_count_pid(dframes.view_of(), xb_proto.PLAY_CB_ENTITY_EVENT)? == 1u64
+        assert vpt_count_pid(dframes.view_of(), xb_proto.PLAY_CB_SOUND)? >= 1u64
+        let .Some(dev_idx) = vpt_first_index_of_pid(dframes.view_of(), xb_proto.PLAY_CB_ENTITY_EVENT)? else { assert false; return }
+        let .Some(dmeta_idx) = vpt_first_index_of_pid(dframes.view_of(), xb_proto.PLAY_CB_SET_ENTITY_DATA)? else { assert false; return }
+        assert dev_idx < dmeta_idx
+        virtual_apply(mut srv, "vp1", .SetPose { key: "bot", crouching: true, sprinting: true, using_item: true })
+        let dead_pose = drain_s2c(hub, att)
+        assert vpt_count_pid(dead_pose.view_of(), xb_proto.PLAY_CB_SET_ENTITY_DATA)? == 0u64
+        assert !virtual_attack(mut srv, att.raw, 999999i32)
+      } catch {
+        err => { let _ = err; err_seen = true },
+      }
+    }
+    assert !err_seen
+}
+
+test "non-listed virtual player scopes PlayerInfo on move, cross-world updates, disconnect, and cleanup" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    vpt_test_non_listed_scoping(hub, hub_lay)
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+priv fn vpt_test_non_listed_scoping(
+    hub: std.sync.Shared<std.sync.Mutex<xb_net.LoopbackHub>>,
+    hub_lay: std.sync.Shared<std.sync.Mutex<xb_net.LoopbackHub>>,
+) {
+    let cfg = ServerConfig.default()
+    cfg.compression_threshold = -1
+    cfg.view_distance = 4u8
+    let srv = ServerState.minimal(move cfg)
+    let err_seen = false
+    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs, HotLoader.VirtualPlayerMock, xb_net.NetTransport.Loopback(hub_lay) } {
+      try {
+        assert handle_plugin_rcon_command(mut srv, "xload vp1 sim://vp1.so") == .Some("Loaded plugin vp1 from sim://vp1.so")
+        assert managed_create(mut srv, "arena_nl", "normal", "void", 789i64)
+        assert managed_create(mut srv, "arena_nl2", "normal", "void", 790i64)
+        let .Some(arena_dim) = managed_resolve(srv, "arena_nl") else { assert false; return }
+        let .Some(arena_dim2) = managed_resolve(srv, "arena_nl2") else { assert false; return }
+
+        let owner = join_offline_player(mut srv, hub, "Owner")
+        let pre_tick = join_offline_player(mut srv, hub, "PreTick")
+        send_c2s_empty(hub, owner, xb_proto.PLAY_SB_PLAYER_LOADED)
+        send_c2s_empty(hub, pre_tick, xb_proto.PLAY_SB_PLAYER_LOADED)
+        tv_set_range(mut srv, srv.player_entity_type_id, 2u32)
+        assert managed_transfer(mut srv, owner.raw, arena_dim, 0.0, 64.0, 0.0, 0.0f32, 0.0f32)
+        srv.stage10.dim_streamer.restore_loaded_keys(owner.raw, [
+            xb_math.ChunkPos.new(0i32, 0i32).pack_long(),
+            xb_math.ChunkPos.new(2i32, 0i32).pack_long(),
+        ])
+        let _ = drain_s2c(hub, owner)
+        let _ = drain_s2c(hub, pre_tick)
+
+        let secret_uuid = vp_uuid_for("vp1", "secret")
+        let listed_uuid = vp_uuid_for("vp1", "public")
+        virtual_apply(mut srv, "vp1", .Spawn {
+            key: "secret", name: "DuelBot", world: "arena_nl",
+            x: 32.0, y: 64.0, z: 0.0, yaw: 0.0f32, pitch: 0.0f32, health: 20.0f32, listed: false,
+        })
+        virtual_apply(mut srv, "vp1", .Spawn {
+            key: "public", name: "PublicBot", world: "arena_nl",
+            x: 2.0, y: 64.0, z: 0.0, yaw: 0.0f32, pitch: 0.0f32, health: 20.0f32, listed: true,
+        })
+        let .Some(secret_eid) = vp_entity_id_for(srv, "vp1", "secret") else { assert false; return }
+        let .Some(listed_eid) = vp_entity_id_for(srv, "vp1", "public") else { assert false; return }
+
+        // pre_tick disconnects before virtual_tick ever runs; profile_conns still cleans it up.
+        assert srv.virtual_players.profile_conns.contains(pre_tick.raw)
+        assert !srv.virtual_players.known_conns.contains(pre_tick.raw)
+        remove_session(mut srv, pre_tick.raw)
+
+        virtual_tick(mut srv)
+        assert !srv.virtual_players.profile_conns.contains(pre_tick.raw)
+        let listed_sent_pre = match srv.virtual_players.entries.get_view(listed_eid) {
+            .Some(vp) => vp.profile_sent_to.contains(pre_tick.raw),
+            .None => false,
+        }
+        assert !listed_sent_pre
+        let owner_frames = drain_s2c(hub, owner)
+        let .Some(s_pi) = vpt_index_of_profile_add(owner_frames.view_of(), secret_uuid)? else { assert false; return }
+        let .Some(s_add) = tv_add_index_for(owner_frames.view_of(), secret_eid)? else { assert false; return }
+        assert s_pi < s_add
+        assert tv_has_add_entity(owner_frames.view_of(), listed_eid)?
+
+        // Moving across the range edge inside the same chunk (32.0 -> 33.0) removes entity
+        // before PlayerInfo immediately with no stray move packet; moving back re-adds both in order.
+        virtual_apply(mut srv, "vp1", .Move {
+            key: "secret", x: 33.0, y: 64.0, z: 0.0, yaw: 0.0f32, pitch: 0.0f32, on_ground: true,
+        })
+        assert !vp_is_watched_by(srv, owner.raw, secret_eid)
+        let out_frames = drain_s2c(hub, owner)
+        let .Some(o_ent) = vpt_index_of_remove_entity(out_frames.view_of(), secret_eid)? else { assert false; return }
+        let .Some(o_pi) = vpt_index_of_profile_remove(out_frames.view_of(), secret_uuid)? else { assert false; return }
+        assert o_ent < o_pi
+        assert vpt_count_pid(out_frames.view_of(), xb_proto.PLAY_CB_MOVE_ENTITY_POS)? == 0u64
+        assert vpt_count_pid(out_frames.view_of(), xb_proto.PLAY_CB_ENTITY_POSITION_SYNC)? == 0u64
+        virtual_apply(mut srv, "vp1", .Move {
+            key: "secret", x: 32.0, y: 64.0, z: 0.0, yaw: 0.0f32, pitch: 0.0f32, on_ground: true,
+        })
+        for _ in 0..3 {
+            srv.tick += 1u64
+            virtual_tick(mut srv)
+        }
+        let back_frames = drain_s2c(hub, owner)
+        let .Some(b_pi) = vpt_index_of_profile_add(back_frames.view_of(), secret_uuid)? else { assert false; return }
+        let .Some(b_add) = tv_add_index_for(back_frames.view_of(), secret_eid)? else { assert false; return }
+        assert b_pi < b_add
+
+        // Switching worlds blocks pre-tick swing/equip/pose updates, then unpairs entity before PlayerInfo.
+        assert managed_transfer(mut srv, owner.raw, arena_dim2, 0.0, 64.0, 0.0, 0.0f32, 0.0f32)
+        let _ = drain_s2c(hub, owner)
+        virtual_apply(mut srv, "vp1", .Swing { key: "secret", hand: 0i32 })
+        virtual_apply(mut srv, "vp1", .Equip { key: "secret", slot: xb_api.VIRTUAL_SLOT_MAIN, item: "minecraft:iron_sword", count: 1 })
+        virtual_apply(mut srv, "vp1", .SetPose { key: "secret", crouching: true, sprinting: false, using_item: false })
+        let cross_frames = drain_s2c(hub, owner)
+        assert vpt_count_pid(cross_frames.view_of(), xb_proto.PLAY_CB_SWING_ANIMATION)? == 0u64
+        assert vpt_count_pid(cross_frames.view_of(), xb_proto.PLAY_CB_SET_EQUIPMENT)? == 0u64
+        assert vpt_count_pid(cross_frames.view_of(), xb_proto.PLAY_CB_SET_ENTITY_DATA)? == 0u64
+        srv.tick += 1u64
+        virtual_tick(mut srv)
+        let swap_frames = drain_s2c(hub, owner)
+        let .Some(sw_ent) = vpt_index_of_remove_entity(swap_frames.view_of(), secret_eid)? else { assert false; return }
+        let .Some(sw_pi) = vpt_index_of_profile_remove(swap_frames.view_of(), secret_uuid)? else { assert false; return }
+        assert sw_ent < sw_pi
+        assert tv_has_remove_entity(swap_frames.view_of(), listed_eid)?
+        assert vpt_index_of_profile_remove(swap_frames.view_of(), listed_uuid)?.is_none()
+
+        // Disconnecting clears all viewer tracking and profile indices cleanly.
+        assert managed_transfer(mut srv, owner.raw, arena_dim, 0.0, 64.0, 0.0, 0.0f32, 0.0f32)
+        srv.stage10.dim_streamer.restore_loaded_keys(owner.raw, [
+            xb_math.ChunkPos.new(0i32, 0i32).pack_long(),
+            xb_math.ChunkPos.new(2i32, 0i32).pack_long(),
+        ])
+        srv.tick += 1u64
+        virtual_tick(mut srv)
+        assert vp_is_watched_by(srv, owner.raw, secret_eid)
+        remove_session(mut srv, owner.raw)
+        srv.tick += 1u64
+        virtual_tick(mut srv)
+        assert !srv.virtual_players.known_conns.contains(owner.raw)
+        assert !srv.virtual_players.profile_conns.contains(owner.raw)
+        assert !vp_is_watched_by(srv, owner.raw, secret_eid)
+        let secret_sent_after = match srv.virtual_players.entries.get_view(secret_eid) {
+            .Some(vp) => vp.profile_sent_to.contains(owner.raw),
+            .None => false,
+        }
+        assert !secret_sent_after
+      } catch {
+        err => { let _ = err; err_seen = true },
+      }
+    }
+    assert !err_seen
+}

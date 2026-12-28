@@ -1,0 +1,1034 @@
+/// Isolated in-process login limbo world for unauthenticated connections.
+/// Speaks native Minecraft 26.4 (778) and translates via `xb_via` for 26.4.1 (779)
+/// and older supported protocols (763..777). Never opens a backend connection or
+/// forwards gameplay/chat traffic prior to authentication.
+namespace xb_proxy_core
+
+// Canonical Config packet IDs (aligned with xb_via / BVIA0002).
+pub const LIMBO_CANON_CONFIG_S2C_CUSTOM_PAYLOAD: u16 = 4
+pub const LIMBO_CANON_CONFIG_S2C_DISCONNECT: u16 = 6
+pub const LIMBO_CANON_CONFIG_S2C_FINISH: u16 = 7
+pub const LIMBO_CANON_CONFIG_S2C_KEEPALIVE: u16 = 8
+pub const LIMBO_CANON_CONFIG_S2C_PING: u16 = 9
+pub const LIMBO_CANON_CONFIG_S2C_REGDATA: u16 = 11
+pub const LIMBO_CANON_CONFIG_S2C_KNOWN: u16 = 16
+pub const LIMBO_CANON_CONFIG_S2C_ENABLED_FEATURES: u16 = 21
+pub const LIMBO_CANON_CONFIG_S2C_TAGS: u16 = 22
+
+pub const LIMBO_CANON_CONFIG_C2S_CLIENTINFO: u16 = 1
+pub const LIMBO_CANON_CONFIG_C2S_CUSTOM_PAYLOAD: u16 = 4
+pub const LIMBO_CANON_CONFIG_C2S_FINISH: u16 = 5
+pub const LIMBO_CANON_CONFIG_C2S_KEEPALIVE: u16 = 6
+pub const LIMBO_CANON_CONFIG_C2S_PONG: u16 = 7
+pub const LIMBO_CANON_CONFIG_C2S_KNOWN: u16 = 9
+
+// Canonical Play packet IDs (aligned with xb_via / BVIA0002).
+pub const LIMBO_CANON_PLAY_S2C_CHANGE_DIFFICULTY: u16 = 14
+pub const LIMBO_CANON_PLAY_S2C_CHUNK_BATCH_FIN: u16 = 15
+pub const LIMBO_CANON_PLAY_S2C_CHUNK_BATCH_START: u16 = 16
+pub const LIMBO_CANON_PLAY_S2C_DISCONNECT: u16 = 38
+pub const LIMBO_CANON_PLAY_S2C_GAME_EVENT: u16 = 44
+pub const LIMBO_CANON_PLAY_S2C_KEEPALIVE: u16 = 50
+pub const LIMBO_CANON_PLAY_S2C_CHUNK: u16 = 51
+pub const LIMBO_CANON_PLAY_S2C_LOGIN: u16 = 55
+pub const LIMBO_CANON_PLAY_S2C_PLAYER_ABILITIES: u16 = 70
+pub const LIMBO_CANON_PLAY_S2C_PLAYER_POSITION: u16 = 78
+pub const LIMBO_CANON_PLAY_S2C_SET_CHUNK_CENTER: u16 = 106
+pub const LIMBO_CANON_PLAY_S2C_SET_DEFAULT_SPAWN: u16 = 109
+pub const LIMBO_CANON_PLAY_S2C_SET_HEALTH: u16 = 116
+pub const LIMBO_CANON_PLAY_S2C_SET_HELD_SLOT: u16 = 117
+pub const LIMBO_CANON_PLAY_S2C_START_CONFIG: u16 = 131
+pub const LIMBO_CANON_PLAY_S2C_SYSTEM_CHAT: u16 = 135
+pub const LIMBO_CANON_PLAY_S2C_UPDATE_TAGS: u16 = 149
+
+pub const LIMBO_CANON_PLAY_C2S_ACCEPT_TP: u16 = 0
+pub const LIMBO_CANON_PLAY_C2S_CHAT: u16 = 6
+pub const LIMBO_CANON_PLAY_C2S_CHAT_COMMAND: u16 = 8
+pub const LIMBO_CANON_PLAY_C2S_CHAT_COMMAND_SIGNED: u16 = 9
+pub const LIMBO_CANON_PLAY_C2S_CLIENT_INFO: u16 = 13
+pub const LIMBO_CANON_PLAY_C2S_CONFIG_ACK: u16 = 16
+pub const LIMBO_CANON_PLAY_C2S_CUSTOM_PAYLOAD: u16 = 23
+pub const LIMBO_CANON_PLAY_C2S_KEEPALIVE: u16 = 30
+pub const LIMBO_CANON_PLAY_C2S_MOVE_POS: u16 = 32
+pub const LIMBO_CANON_PLAY_C2S_MOVE_POS_ROT: u16 = 33
+
+pub const LIMBO_NATIVE_PROTO: i32 = 778
+pub const LIMBO_SPAWN_X: i32 = 0
+pub const LIMBO_SPAWN_Y: i32 = 64
+pub const LIMBO_SPAWN_Z: i32 = 0
+pub const LIMBO_MAX_COMMAND_LEN: u64 = 1024
+priv const LIMBO_EMPTY_CHUNK_SECTIONS: u64 = 24
+priv const LIMBO_CHUNK_RADIUS: i32 = 1
+priv const LIMBO_CHUNK_COUNT: i32 = 9
+priv const LIMBO_INITIAL_TELEPORT_ID: i32 = 1
+
+/// Fallback packet ID table for protocol 778 (26.4) when no Via mappings
+/// archive is loaded. Matches BVIA0002 v15 entries.
+pub fn limbo_778_raw_id(phase: u8, clientbound: bool, canon: u16) -> Option<i32> {
+    if phase == 1u8 {
+        if clientbound {
+            if canon == LIMBO_CANON_CONFIG_S2C_CUSTOM_PAYLOAD {
+                return .Some(1)
+            }
+            if canon == LIMBO_CANON_CONFIG_S2C_DISCONNECT {
+                return .Some(2)
+            }
+            if canon == LIMBO_CANON_CONFIG_S2C_FINISH {
+                return .Some(3)
+            }
+            if canon == LIMBO_CANON_CONFIG_S2C_KEEPALIVE {
+                return .Some(4)
+            }
+            if canon == LIMBO_CANON_CONFIG_S2C_PING {
+                return .Some(5)
+            }
+            if canon == LIMBO_CANON_CONFIG_S2C_REGDATA {
+                return .Some(7)
+            }
+            if canon == LIMBO_CANON_CONFIG_S2C_ENABLED_FEATURES {
+                return .Some(13)
+            }
+            if canon == LIMBO_CANON_CONFIG_S2C_TAGS {
+                return .Some(14)
+            }
+            if canon == LIMBO_CANON_CONFIG_S2C_KNOWN {
+                return .Some(15)
+            }
+            return .None
+        }
+        if canon == LIMBO_CANON_CONFIG_C2S_CLIENTINFO {
+            return .Some(0)
+        }
+        if canon == LIMBO_CANON_CONFIG_C2S_CUSTOM_PAYLOAD {
+            return .Some(2)
+        }
+        if canon == LIMBO_CANON_CONFIG_C2S_FINISH {
+            return .Some(3)
+        }
+        if canon == LIMBO_CANON_CONFIG_C2S_KEEPALIVE {
+            return .Some(4)
+        }
+        if canon == LIMBO_CANON_CONFIG_C2S_PONG {
+            return .Some(5)
+        }
+        if canon == LIMBO_CANON_CONFIG_C2S_KNOWN {
+            return .Some(7)
+        }
+        return .None
+    }
+    if phase != 2u8 {
+        return .None
+    }
+    if clientbound {
+        if canon == LIMBO_CANON_PLAY_S2C_CHANGE_DIFFICULTY {
+            .Some(11)
+        } else if canon == LIMBO_CANON_PLAY_S2C_CHUNK_BATCH_FIN {
+            .Some(12)
+        } else if canon == LIMBO_CANON_PLAY_S2C_CHUNK_BATCH_START {
+            .Some(13)
+        } else if canon == LIMBO_CANON_PLAY_S2C_DISCONNECT {
+            .Some(33)
+        } else if canon == LIMBO_CANON_PLAY_S2C_GAME_EVENT {
+            .Some(40)
+        } else if canon == LIMBO_CANON_PLAY_S2C_KEEPALIVE {
+            .Some(46)
+        } else if canon == LIMBO_CANON_PLAY_S2C_CHUNK {
+            .Some(47)
+        } else if canon == LIMBO_CANON_PLAY_S2C_LOGIN {
+            .Some(51)
+        } else if canon == LIMBO_CANON_PLAY_S2C_PLAYER_ABILITIES {
+            .Some(66)
+        } else if canon == LIMBO_CANON_PLAY_S2C_PLAYER_POSITION {
+            .Some(74)
+        } else if canon == LIMBO_CANON_PLAY_S2C_SET_CHUNK_CENTER {
+            .Some(97)
+        } else if canon == LIMBO_CANON_PLAY_S2C_SET_DEFAULT_SPAWN {
+            .Some(100)
+        } else if canon == LIMBO_CANON_PLAY_S2C_SET_HEALTH {
+            .Some(107)
+        } else if canon == LIMBO_CANON_PLAY_S2C_SET_HELD_SLOT {
+            .Some(108)
+        } else if canon == LIMBO_CANON_PLAY_S2C_START_CONFIG {
+            .Some(121)
+        } else if canon == LIMBO_CANON_PLAY_S2C_SYSTEM_CHAT {
+            .Some(125)
+        } else if canon == LIMBO_CANON_PLAY_S2C_UPDATE_TAGS {
+            .Some(138)
+        } else {
+            .None
+        }
+    } else {
+        if canon == LIMBO_CANON_PLAY_C2S_ACCEPT_TP {
+            .Some(0)
+        } else if canon == LIMBO_CANON_PLAY_C2S_CHAT_COMMAND {
+            .Some(7)
+        } else if canon == LIMBO_CANON_PLAY_C2S_CHAT_COMMAND_SIGNED {
+            .Some(8)
+        } else if canon == LIMBO_CANON_PLAY_C2S_CHAT {
+            .Some(9)
+        } else if canon == LIMBO_CANON_PLAY_C2S_CLIENT_INFO {
+            .Some(14)
+        } else if canon == LIMBO_CANON_PLAY_C2S_CONFIG_ACK {
+            .Some(16)
+        } else if canon == LIMBO_CANON_PLAY_C2S_CUSTOM_PAYLOAD {
+            .Some(22)
+        } else if canon == LIMBO_CANON_PLAY_C2S_KEEPALIVE {
+            .Some(28)
+        } else if canon == LIMBO_CANON_PLAY_C2S_MOVE_POS {
+            .Some(30)
+        } else if canon == LIMBO_CANON_PLAY_C2S_MOVE_POS_ROT {
+            .Some(31)
+        } else {
+            .None
+        }
+    }
+}
+
+/// Fallback raw-to-canonical packet ID table for protocol 778 (26.4).
+pub fn limbo_778_canon_id(phase: u8, clientbound: bool, raw_id: i32) -> Option<u16> {
+    if raw_id < 0 {
+        return .None
+    }
+    if phase == 1u8 {
+        if clientbound {
+            if raw_id == 1 {
+                return .Some(LIMBO_CANON_CONFIG_S2C_CUSTOM_PAYLOAD)
+            }
+            if raw_id == 2 {
+                return .Some(LIMBO_CANON_CONFIG_S2C_DISCONNECT)
+            }
+            if raw_id == 3 {
+                return .Some(LIMBO_CANON_CONFIG_S2C_FINISH)
+            }
+            if raw_id == 4 {
+                return .Some(LIMBO_CANON_CONFIG_S2C_KEEPALIVE)
+            }
+            if raw_id == 5 {
+                return .Some(LIMBO_CANON_CONFIG_S2C_PING)
+            }
+            if raw_id == 7 {
+                return .Some(LIMBO_CANON_CONFIG_S2C_REGDATA)
+            }
+            if raw_id == 13 {
+                return .Some(LIMBO_CANON_CONFIG_S2C_ENABLED_FEATURES)
+            }
+            if raw_id == 14 {
+                return .Some(LIMBO_CANON_CONFIG_S2C_TAGS)
+            }
+            if raw_id == 15 {
+                return .Some(LIMBO_CANON_CONFIG_S2C_KNOWN)
+            }
+            return .None
+        }
+        if raw_id == 0 {
+            return .Some(LIMBO_CANON_CONFIG_C2S_CLIENTINFO)
+        }
+        if raw_id == 2 {
+            return .Some(LIMBO_CANON_CONFIG_C2S_CUSTOM_PAYLOAD)
+        }
+        if raw_id == 3 {
+            return .Some(LIMBO_CANON_CONFIG_C2S_FINISH)
+        }
+        if raw_id == 4 {
+            return .Some(LIMBO_CANON_CONFIG_C2S_KEEPALIVE)
+        }
+        if raw_id == 5 {
+            return .Some(LIMBO_CANON_CONFIG_C2S_PONG)
+        }
+        if raw_id == 7 {
+            return .Some(LIMBO_CANON_CONFIG_C2S_KNOWN)
+        }
+        return .None
+    }
+    if phase != 2u8 {
+        return .None
+    }
+    if clientbound {
+        if raw_id == 11 {
+            .Some(LIMBO_CANON_PLAY_S2C_CHANGE_DIFFICULTY)
+        } else if raw_id == 12 {
+            .Some(LIMBO_CANON_PLAY_S2C_CHUNK_BATCH_FIN)
+        } else if raw_id == 13 {
+            .Some(LIMBO_CANON_PLAY_S2C_CHUNK_BATCH_START)
+        } else if raw_id == 33 {
+            .Some(LIMBO_CANON_PLAY_S2C_DISCONNECT)
+        } else if raw_id == 40 {
+            .Some(LIMBO_CANON_PLAY_S2C_GAME_EVENT)
+        } else if raw_id == 46 {
+            .Some(LIMBO_CANON_PLAY_S2C_KEEPALIVE)
+        } else if raw_id == 47 {
+            .Some(LIMBO_CANON_PLAY_S2C_CHUNK)
+        } else if raw_id == 51 {
+            .Some(LIMBO_CANON_PLAY_S2C_LOGIN)
+        } else if raw_id == 66 {
+            .Some(LIMBO_CANON_PLAY_S2C_PLAYER_ABILITIES)
+        } else if raw_id == 74 {
+            .Some(LIMBO_CANON_PLAY_S2C_PLAYER_POSITION)
+        } else if raw_id == 97 {
+            .Some(LIMBO_CANON_PLAY_S2C_SET_CHUNK_CENTER)
+        } else if raw_id == 100 {
+            .Some(LIMBO_CANON_PLAY_S2C_SET_DEFAULT_SPAWN)
+        } else if raw_id == 107 {
+            .Some(LIMBO_CANON_PLAY_S2C_SET_HEALTH)
+        } else if raw_id == 108 {
+            .Some(LIMBO_CANON_PLAY_S2C_SET_HELD_SLOT)
+        } else if raw_id == 121 {
+            .Some(LIMBO_CANON_PLAY_S2C_START_CONFIG)
+        } else if raw_id == 125 {
+            .Some(LIMBO_CANON_PLAY_S2C_SYSTEM_CHAT)
+        } else if raw_id == 138 {
+            .Some(LIMBO_CANON_PLAY_S2C_UPDATE_TAGS)
+        } else {
+            .None
+        }
+    } else {
+        if raw_id == 0 {
+            .Some(LIMBO_CANON_PLAY_C2S_ACCEPT_TP)
+        } else if raw_id == 7 {
+            .Some(LIMBO_CANON_PLAY_C2S_CHAT_COMMAND)
+        } else if raw_id == 8 {
+            .Some(LIMBO_CANON_PLAY_C2S_CHAT_COMMAND_SIGNED)
+        } else if raw_id == 9 {
+            .Some(LIMBO_CANON_PLAY_C2S_CHAT)
+        } else if raw_id == 14 {
+            .Some(LIMBO_CANON_PLAY_C2S_CLIENT_INFO)
+        } else if raw_id == 16 {
+            .Some(LIMBO_CANON_PLAY_C2S_CONFIG_ACK)
+        } else if raw_id == 22 {
+            .Some(LIMBO_CANON_PLAY_C2S_CUSTOM_PAYLOAD)
+        } else if raw_id == 28 {
+            .Some(LIMBO_CANON_PLAY_C2S_KEEPALIVE)
+        } else if raw_id == 30 {
+            .Some(LIMBO_CANON_PLAY_C2S_MOVE_POS)
+        } else if raw_id == 31 {
+            .Some(LIMBO_CANON_PLAY_C2S_MOVE_POS_ROT)
+        } else {
+            .None
+        }
+    }
+}
+
+pub fn limbo_resolve_send_id(
+    maps: Option<xb_via.Mappings>,
+    phase: u8,
+    clientbound: bool,
+    ver: i32,
+    canon: u16,
+) -> Option<i32> {
+    if ver < 763 || ver > 779 {
+        return .None
+    }
+    match maps {
+        .Some(m) => m.canon_to_raw(phase, clientbound, ver.to_u32(), canon),
+        .None => {
+            if ver == LIMBO_NATIVE_PROTO || ver == 779 {
+                // Wire packet IDs for 26.4 (778) and 26.4.1 (779) are identical.
+                limbo_778_raw_id(phase, clientbound, canon)
+            } else {
+                .None
+            }
+        },
+    }
+}
+
+pub fn limbo_resolve_canon_id(
+    maps: Option<xb_via.Mappings>,
+    phase: u8,
+    clientbound: bool,
+    ver: i32,
+    raw_id: i32,
+) -> Option<u16> {
+    if raw_id < 0 || ver < 763 || ver > 779 {
+        return .None
+    }
+    match maps {
+        .Some(m) => m.raw_to_canon(phase, clientbound, ver.to_u32(), raw_id),
+        .None => {
+            if ver == LIMBO_NATIVE_PROTO || ver == 779 {
+                // Wire packet IDs for 26.4 (778) and 26.4.1 (779) are identical.
+                limbo_778_canon_id(phase, clientbound, raw_id)
+            } else {
+                .None
+            }
+        },
+    }
+}
+
+/// Packs `(x, y, z)` into the standard Minecraft 64-bit BlockPos wire encoding:
+/// 26-bit x at bits 38..63, 26-bit z at bits 12..37, 12-bit y at bits 0..11.
+pub fn limbo_block_pos_as_long(x: i32, y: i32, z: i32) -> i64 {
+    let xu = x.to_i64().cast_unsigned() & 0x03FF_FFFFu64
+    let zu = z.to_i64().cast_unsigned() & 0x03FF_FFFFu64
+    let yu = y.to_i64().cast_unsigned() & 0x0FFFu64
+    ((xu << 38u64) | (zu << 12u64) | yu).cast_signed()
+}
+
+pub fn limbo_brand_name(cfg: Config) -> str {
+    let trimmed = cfg.limbo_brand.trim()
+    if trimmed.len() > 0 {
+        trimmed.clone()
+    } else {
+        "BeichenAuth"
+    }
+}
+
+pub fn limbo_build_brand_body(brand: str) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(brand.len() + 24)
+    write_string(mut out, "minecraft:brand")
+    write_string(mut out, brand)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn limbo_build_enabled_features_body() -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(24)
+    write_varint(mut out, 1)
+    write_string(mut out, "minecraft:vanilla")
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Encodes the 26.4 `PlayClientbound::Login` body for the isolated void world.
+pub fn limbo_build_login_body_264(dim_name: str, dim_id: i32, sea_level: i32) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(dim_name.len() * 2 + 64)
+    out.push_u32_be(1u32) // player_entity_id = 1
+    out.push_byte(0u8) // hardcore = false
+    write_varint(mut out, 1) // world list len
+    write_string(mut out, dim_name)
+    write_varint(mut out, 1) // max_players
+    write_varint(mut out, 2) // view_distance
+    write_varint(mut out, 2) // simulation_distance
+    out.push_byte(0u8) // reduced_debug_info = false
+    out.push_byte(1u8) // enable_respawn_screen = true
+    out.push_byte(0u8) // do_limited_crafting = false
+    // CommonPlayerSpawnInfo (26.4: omits hashed_seed and is_debug)
+    write_varint(mut out, dim_id)
+    write_string(mut out, dim_name)
+    write_varint(mut out, 2) // gamemode = Adventure
+    write_varint(mut out, 0) // previous_gamemode = None
+    out.push_byte(1u8) // is_flat = true
+    out.push_byte(0u8) // has_death_pos = false
+    write_varint(mut out, 0) // portal_cooldown = 0
+    write_varint(mut out, sea_level)
+    out.push_byte(0u8) // online_mode = false (26.2+)
+    out.push_byte(0u8) // enforces_secure_chat = false
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// `invulnerable | flying | allow_flying` with zero fly speed so unauthenticated
+/// clients remain stationary at spawn regardless of client physics ticks.
+pub fn limbo_build_abilities_body() -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(9)
+    out.push_byte(0x07u8)
+    out.push_u32_be(std.f32.to_bits(0.0f32))
+    out.push_u32_be(std.f32.to_bits(0.1f32))
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Encodes `SetDefaultSpawnPosition` for `proto`.
+/// 1.21.9+ (773+) uses `RespawnData(dimension, BlockPos, yaw, pitch)`;
+/// 1.20.1..=1.21.8 uses legacy `(BlockPos, angle)`.
+pub fn limbo_build_spawn_pos_body(proto: i32, dim_name: str, x: i32, y: i32, z: i32) -> Vec<u8> {
+    let packed = limbo_block_pos_as_long(x, y, z)
+    let out = std.bytes.Bytes.with_capacity(dim_name.len() + 24)
+    if proto >= 773 {
+        write_string(mut out, dim_name)
+        write_i64_be(mut out, packed)
+        out.push_u32_be(std.f32.to_bits(0.0f32))
+        out.push_u32_be(std.f32.to_bits(0.0f32))
+    } else {
+        write_i64_be(mut out, packed)
+        out.push_u32_be(std.f32.to_bits(0.0f32))
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Encodes the 26.4 `PlayerPosition` body (converted by `xb_via` for < 1.21.2).
+pub fn limbo_build_player_pos_body(teleport_id: i32, x: f64, y: f64, z: f64) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(64)
+    write_varint(mut out, teleport_id)
+    out.push_u64_be(std.f64.to_bits(x))
+    out.push_u64_be(std.f64.to_bits(y))
+    out.push_u64_be(std.f64.to_bits(z))
+    out.push_u64_be(std.f64.to_bits(0.0f64))
+    out.push_u64_be(std.f64.to_bits(0.0f64))
+    out.push_u64_be(std.f64.to_bits(0.0f64))
+    out.push_u32_be(std.f32.to_bits(0.0f32))
+    out.push_u32_be(std.f32.to_bits(0.0f32))
+    out.push_u32_be(0u32) // relative flags = 0
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Encodes one 26.4 empty 24-section Overworld void `LevelChunkWithLight` body.
+/// All 26 light sections (`0..=25`) are marked empty-initialized so modern
+/// clients dismiss the loading screen on frame 1 without waiting for light data.
+pub fn limbo_build_void_chunk_264(cx: i32, cz: i32) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_u32_be(cx.cast_unsigned())
+    out.push_u32_be(cz.cast_unsigned())
+    write_varint(mut out, 0) // heightmaps count = 0
+    let sections = std.bytes.Bytes.with_capacity(LIMBO_EMPTY_CHUNK_SECTIONS * 8)
+    for _ in 0..LIMBO_EMPTY_CHUNK_SECTIONS {
+        sections.push_u16_be(0u16) // non_empty_block_count = 0
+        sections.push_u16_be(0u16) // fluid_count = 0 (26.1+)
+        sections.push_byte(0u8) // block states: single-valued
+        write_varint(mut sections, 0) // air state 0
+        sections.push_byte(0u8) // biomes: single-valued
+        write_varint(mut sections, 0) // biome id 0
+    }
+    write_varint(mut out, sections.len().to_i32())
+    out.push_bytes(sections.view_of())
+    write_varint(mut out, 0) // block entities count = 0
+    // Light data (26.3+ byte BitSet format): (1 << 26) - 1 = 0x03FFFFFF LE.
+    write_varint(mut out, 0) // sky_y_mask
+    write_varint(mut out, 0) // block_y_mask
+    write_varint(mut out, 4) // empty_sky_y_mask len
+    out.push_byte(0xFFu8)
+    out.push_byte(0xFFu8)
+    out.push_byte(0xFFu8)
+    out.push_byte(0x03u8)
+    write_varint(mut out, 4) // empty_block_y_mask len
+    out.push_byte(0xFFu8)
+    out.push_byte(0xFFu8)
+    out.push_byte(0xFFu8)
+    out.push_byte(0x03u8)
+    write_varint(mut out, 0) // sky_arrays count
+    write_varint(mut out, 0) // block_arrays count
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Extracts and validates a command string from a `ChatCommand` or
+/// `ChatCommandSigned` packet body. Strips an optional leading `/` and rejects
+/// empty, oversized, invalid-UTF-8, or control-character payloads.
+pub fn limbo_extract_command(body: [u8]) -> Option<str> {
+    let .Some((raw_cmd, _)) = read_string(body, 0, LIMBO_MAX_COMMAND_LEN) else { return .None }
+    for i in 0..raw_cmd.len() {
+        let b = raw_cmd.byte(i)
+        if b < 0x20u8 || b == 0x7Fu8 {
+            return .None
+        }
+    }
+    let start = 0u64
+    let end = raw_cmd.len()
+    while start < end && raw_cmd.byte(start) == 0x20u8 {
+        start += 1u64
+    }
+    while end > start && raw_cmd.byte(end - 1u64) == 0x20u8 {
+        end -= 1u64
+    }
+    if start < end && raw_cmd.byte(start) == 0x2Fu8 {
+        start += 1u64
+        while start < end && raw_cmd.byte(start) == 0x20u8 {
+            start += 1u64
+        }
+    }
+    if start == end || end - start > LIMBO_MAX_COMMAND_LEN {
+        return .None
+    }
+    .Some(raw_cmd[start..end].clone())
+}
+
+priv fn limbo_find_overworld_dim_id(maps: Option<xb_via.Mappings>, auth_registry: [Vec<u8>]) -> i32 {
+    for i in 0..auth_registry.len() {
+        let body = auth_registry[i].view_of()
+        let .Some((reg_name, p1)) = read_string(body, 0, 256) else { continue }
+        if reg_name == "minecraft:dimension_type" {
+            let .Some((count, p2)) = read_varint(body, p1) else { break }
+            if count > 0 {
+                if read_string(body, p2, 256) is .Some((first_key, _)) {
+                    if first_key == "minecraft:overworld" {
+                        return 0
+                    }
+                }
+            }
+            break
+        }
+    }
+    match maps {
+        .Some(m) => {
+            match m.synced_entry_index(LIMBO_NATIVE_PROTO.to_u32(), "minecraft:dimension_type", "minecraft:overworld") {
+                .Some(idx) => idx.to_i32(),
+                .None => 0,
+            }
+        },
+        .None => 0,
+    }
+}
+
+priv fn limbo_send_via(
+    maps: Option<xb_via.Mappings>,
+    mut c: ClientConn,
+    phase: u8,
+    canon: u16,
+    body: [u8],
+) -> bool needs { xb_ossl.Ossl } {
+    if c.proto == LIMBO_NATIVE_PROTO {
+        let .Some(dst_id) = limbo_resolve_send_id(maps, phase, true, LIMBO_NATIVE_PROTO, canon) else {
+            return true
+        }
+        return send_packet_to_client(mut c, dst_id, body)
+    }
+    match maps {
+        .Some(m) => {
+            let .Some(src_id) = m.canon_to_raw(phase, true, LIMBO_NATIVE_PROTO.to_u32(), canon) else {
+                return true
+            }
+            let payload = xb_via.wrap_packet(src_id, body)
+            let out_opt = xb_via.translate(mut c.via, m, true, phase, payload.view_of())
+            let .Some(out) = out_opt else { return false }
+            for i in 0..out.len() {
+                if !send_payload_to_client(mut c, out[i].view_of()) {
+                    return false
+                }
+            }
+            true
+        },
+        .None => {
+            if c.proto != 779 {
+                return false
+            }
+            let .Some(dst_id) = limbo_resolve_send_id(maps, phase, true, c.proto, canon) else {
+                return true
+            }
+            send_packet_to_client(mut c, dst_id, body)
+        },
+    }
+}
+
+priv fn limbo_send_direct(
+    maps: Option<xb_via.Mappings>,
+    mut c: ClientConn,
+    phase: u8,
+    canon: u16,
+    body: [u8],
+) -> bool needs { xb_ossl.Ossl } {
+    let .Some(dst_id) = limbo_resolve_send_id(maps, phase, true, c.proto, canon) else {
+        return true
+    }
+    send_packet_to_client(mut c, dst_id, body)
+}
+
+pub fn limbo_message_with(
+    maps: Option<xb_via.Mappings>,
+    mut c: ClientConn,
+    text: str,
+) -> bool needs { xb_ossl.Ossl } {
+    if c.closing || c.phase != Phase.AuthPlay {
+        return false
+    }
+    let .Some(id) = limbo_resolve_send_id(maps, 2u8, true, c.proto, LIMBO_CANON_PLAY_S2C_SYSTEM_CHAT) else {
+        return false
+    }
+    let comp = text_component_for(c.proto, reason_json(text))
+    let body = std.bytes.Bytes.with_capacity(comp.len() + 1)
+    body.push_bytes(comp.view_of())
+    body.push_byte(0u8) // overlay = false
+    send_packet_to_client(mut c, id, body.view_of())
+}
+
+priv fn limbo_sat_add_ms(now_ms: u64, secs: u64) -> u64 {
+    let max_secs = (std.u64.MAX - now_ms) / 1000u64
+    if secs >= max_secs {
+        return std.u64.MAX
+    }
+    now_ms + secs * 1000u64
+}
+
+priv fn limbo_deadline_expired(c: ClientConn, now_ms: u64) -> bool {
+    c.auth.deadline > 0u64 && now_ms >= c.auth.deadline
+}
+
+priv fn limbo_disconnect_timeout(
+    maps: Option<xb_via.Mappings>,
+    mut c: ClientConn,
+) needs { xb_ossl.Ossl } {
+    c.auth.command = ""
+    if c.closing {
+        return
+    }
+    let msg = "Authentication timed out."
+    if c.phase == Phase.AuthPlay
+        || c.phase == Phase.AuthExit
+        || ((c.phase == Phase.AuthConfig || c.phase == Phase.LoginAck) && c.proto < 764)
+    {
+        if limbo_resolve_send_id(maps, 2u8, true, c.proto, LIMBO_CANON_PLAY_S2C_DISCONNECT) is .Some(id) {
+            let comp = text_component_for(c.proto, reason_json(msg))
+            let _ = send_packet_to_client(mut c, id, comp.view_of())
+        }
+    } else if c.phase == Phase.AuthConfig || c.phase == Phase.LoginAck {
+        if limbo_resolve_send_id(maps, 1u8, true, c.proto, LIMBO_CANON_CONFIG_S2C_DISCONNECT) is .Some(id) {
+            let comp = text_component_for(c.proto, reason_json(msg))
+            let _ = send_packet_to_client(mut c, id, comp.view_of())
+        }
+    } else if canon_to_raw_id_with(maps, 0u8, true, c.proto, CANON_LOGIN_S2C_DISCONNECT) is .Some(id) {
+        let json = reason_json(msg)
+        let body = std.bytes.Bytes.with_capacity(json.len() + 4)
+        write_string(mut body, json)
+        let _ = send_packet_to_client(mut c, id, body.view_of())
+    }
+    c.closing = true
+}
+
+priv fn limbo_send_prompt_with(
+    maps: Option<xb_via.Mappings>,
+    mut c: ClientConn,
+) -> bool needs { xb_ossl.Ossl } {
+    if c.auth.admitted || c.auth.prompt.trim().is_empty() {
+        return true
+    }
+    let text = login_prompt(c.auth.prompt.clone())
+    if text.len() == 0 {
+        return true
+    }
+    limbo_message_with(maps, mut c, text)
+}
+
+pub fn limbo_enter_play_with(
+    maps: Option<xb_via.Mappings>,
+    auth_registry: [Vec<u8>],
+    mut c: ClientConn,
+    now_ms: u64,
+) -> bool needs { xb_ossl.Ossl } {
+    c.auth.command = ""
+    if c.closing || c.auth.admitted {
+        return false
+    }
+    if limbo_deadline_expired(c, now_ms) {
+        limbo_disconnect_timeout(maps, mut c)
+        return false
+    }
+    if c.proto < 763 || c.proto > 779 {
+        return false
+    }
+    if c.proto != LIMBO_NATIVE_PROTO && c.proto != 779 && maps is .None {
+        return false
+    }
+    if c.phase == Phase.AuthExit || c.phase == Phase.Play || c.phase == Phase.Closing {
+        return false
+    }
+    let want_client = c.proto.to_u32()
+    let want_backend = LIMBO_NATIVE_PROTO.to_u32()
+    if c.via.client != want_client || c.via.backend != want_backend {
+        c.via = xb_via.ViaSession.new(want_client, want_backend)
+    }
+    c.phase = Phase.AuthPlay
+    c.config_client_done = true
+    c.config_backend_done = true
+    c.play_entered = true
+    c.awaiting_config_ack = false
+    c.last_active_ms = now_ms
+
+    let dim_name = "minecraft:overworld"
+    let dim_id = limbo_find_overworld_dim_id(maps, auth_registry)
+
+    // Vanilla PlayerList.placeNewPlayer ordering so modern clients dismiss loading immediately.
+    let login_body = limbo_build_login_body_264(dim_name, dim_id, 63)
+    if !limbo_send_via(maps, mut c, 2u8, LIMBO_CANON_PLAY_S2C_LOGIN, login_body.view_of()) {
+        return false
+    }
+
+    // Peaceful (0), locked (true) — identical wire bytes on <=1.21.11 (u8) and 26.1+ (VarInt).
+    let diff = std.bytes.Bytes.with_capacity(2)
+    diff.push_byte(0u8)
+    diff.push_byte(1u8)
+    if !limbo_send_via(maps, mut c, 2u8, LIMBO_CANON_PLAY_S2C_CHANGE_DIFFICULTY, diff.view_of()) {
+        return false
+    }
+
+    let abilities = limbo_build_abilities_body()
+    if !limbo_send_via(maps, mut c, 2u8, LIMBO_CANON_PLAY_S2C_PLAYER_ABILITIES, abilities.view_of()) {
+        return false
+    }
+
+    // Held slot 0 — identical wire byte on <=1.21.1 (i8) and 1.21.2+ (VarInt).
+    let held = std.bytes.Bytes.with_capacity(1)
+    held.push_byte(0u8)
+    if !limbo_send_via(maps, mut c, 2u8, LIMBO_CANON_PLAY_S2C_SET_HELD_SLOT, held.view_of()) {
+        return false
+    }
+
+    // Sent directly per protocol cutoff (773+) because xb_via passes this packet through.
+    let spawn_body = limbo_build_spawn_pos_body(c.proto, dim_name, LIMBO_SPAWN_X, LIMBO_SPAWN_Y, LIMBO_SPAWN_Z)
+    if !limbo_send_direct(maps, mut c, 2u8, LIMBO_CANON_PLAY_S2C_SET_DEFAULT_SPAWN, spawn_body.view_of()) {
+        return false
+    }
+
+    let pos_body = limbo_build_player_pos_body(
+        LIMBO_INITIAL_TELEPORT_ID,
+        LIMBO_SPAWN_X.to_f64() + 0.5f64,
+        LIMBO_SPAWN_Y.to_f64(),
+        LIMBO_SPAWN_Z.to_f64() + 0.5f64,
+    )
+    if !limbo_send_via(maps, mut c, 2u8, LIMBO_CANON_PLAY_S2C_PLAYER_POSITION, pos_body.view_of()) {
+        return false
+    }
+
+    // GameEvent(13 = START_WAITING_FOR_LEVEL_CHUNKS).
+    let ge = std.bytes.Bytes.with_capacity(5)
+    ge.push_byte(13u8)
+    ge.push_u32_be(std.f32.to_bits(0.0f32))
+    if !limbo_send_via(maps, mut c, 2u8, LIMBO_CANON_PLAY_S2C_GAME_EVENT, ge.view_of()) {
+        return false
+    }
+
+    let center = std.bytes.Bytes.with_capacity(4)
+    write_varint(mut center, 0)
+    write_varint(mut center, 0)
+    if !limbo_send_via(maps, mut c, 2u8, LIMBO_CANON_PLAY_S2C_SET_CHUNK_CENTER, center.view_of()) {
+        return false
+    }
+
+    // 3x3 empty void chunk batch so RenderSection.hasAllNeighbors() is satisfied on frame 1.
+    // 1.20.1 (763) predates ChunkBatchStart / ChunkBatchFinished.
+    if c.proto >= 764 {
+        let empty: Vec<u8> = Vec.new()
+        if !limbo_send_via(maps, mut c, 2u8, LIMBO_CANON_PLAY_S2C_CHUNK_BATCH_START, empty.view_of()) {
+            return false
+        }
+    }
+    let cz = -LIMBO_CHUNK_RADIUS
+    while cz <= LIMBO_CHUNK_RADIUS {
+        let cx = -LIMBO_CHUNK_RADIUS
+        while cx <= LIMBO_CHUNK_RADIUS {
+            let chunk_body = limbo_build_void_chunk_264(cx, cz)
+            if !limbo_send_via(maps, mut c, 2u8, LIMBO_CANON_PLAY_S2C_CHUNK, chunk_body.view_of()) {
+                return false
+            }
+            cx += 1
+        }
+        cz += 1
+    }
+    if c.proto >= 764 {
+        let fin_batch = std.bytes.Bytes.with_capacity(4)
+        write_varint(mut fin_batch, LIMBO_CHUNK_COUNT)
+        if !limbo_send_via(maps, mut c, 2u8, LIMBO_CANON_PLAY_S2C_CHUNK_BATCH_FIN, fin_batch.view_of()) {
+            return false
+        }
+    }
+
+    // SetHealth (20 HP, 20 food, 5.0 saturation).
+    let health = std.bytes.Bytes.with_capacity(12)
+    health.push_u32_be(std.f32.to_bits(20.0f32))
+    write_varint(mut health, 20)
+    health.push_u32_be(std.f32.to_bits(5.0f32))
+    if !limbo_send_via(maps, mut c, 2u8, LIMBO_CANON_PLAY_S2C_SET_HEALTH, health.view_of()) {
+        return false
+    }
+
+    let _ = limbo_send_prompt_with(maps, mut c)
+    true
+}
+
+pub fn limbo_enter_with(
+    maps: Option<xb_via.Mappings>,
+    auth_registry: [Vec<u8>],
+    mut c: ClientConn,
+    cfg: Config,
+    now_ms: u64,
+) -> bool needs { xb_ossl.Ossl } {
+    c.auth.command = ""
+    if c.closing || c.auth.admitted {
+        return false
+    }
+    if c.phase == Phase.AuthExit || c.phase == Phase.Play || c.phase == Phase.Closing {
+        return false
+    }
+    if c.proto < 763 || c.proto > 779 {
+        return false
+    }
+    if limbo_deadline_expired(c, now_ms) {
+        limbo_disconnect_timeout(maps, mut c)
+        return false
+    }
+    if c.proto != LIMBO_NATIVE_PROTO && c.proto != 779 && maps is .None {
+        return false
+    }
+    c.backend_proto = LIMBO_NATIVE_PROTO
+    c.via = xb_via.ViaSession.new(c.proto.to_u32(), LIMBO_NATIVE_PROTO.to_u32())
+    c.config_client_done = false
+    c.config_backend_done = false
+    c.awaiting_config_ack = false
+    c.play_entered = false
+    c.pending_c2s.clear()
+    c.last_active_ms = now_ms
+    if !c.auth.prompt.trim().is_empty() && cfg.auth.reminder_interval_secs > 0u64 {
+        c.auth.reminder = limbo_sat_add_ms(now_ms, cfg.auth.reminder_interval_secs)
+    }
+
+    // 1.20.1 (763) has no Configuration phase: feed registries into xb_via to
+    // populate legacy codec state and enter Play directly.
+    if c.proto < 764 {
+        for i in 0..auth_registry.len() {
+            if !limbo_send_via(maps, mut c, 1u8, LIMBO_CANON_CONFIG_S2C_REGDATA, auth_registry[i].view_of()) {
+                return false
+            }
+        }
+        return limbo_enter_play_with(maps, auth_registry, mut c, now_ms)
+    }
+
+    c.phase = Phase.AuthConfig
+
+    let brand_body = limbo_build_brand_body(limbo_brand_name(cfg))
+    if !limbo_send_via(maps, mut c, 1u8, LIMBO_CANON_CONFIG_S2C_CUSTOM_PAYLOAD, brand_body.view_of()) {
+        return false
+    }
+    let features_body = limbo_build_enabled_features_body()
+    if !limbo_send_via(maps, mut c, 1u8, LIMBO_CANON_CONFIG_S2C_ENABLED_FEATURES, features_body.view_of()) {
+        return false
+    }
+    for i in 0..auth_registry.len() {
+        if !limbo_send_via(maps, mut c, 1u8, LIMBO_CANON_CONFIG_S2C_REGDATA, auth_registry[i].view_of()) {
+            return false
+        }
+    }
+    let empty: Vec<u8> = Vec.new()
+    limbo_send_via(maps, mut c, 1u8, LIMBO_CANON_CONFIG_S2C_FINISH, empty.view_of())
+}
+
+pub fn limbo_frame_with(
+    maps: Option<xb_via.Mappings>,
+    auth_registry: [Vec<u8>],
+    mut c: ClientConn,
+    id: i32,
+    body: [u8],
+    now_ms: u64,
+) -> bool needs { xb_ossl.Ossl } {
+    if c.closing {
+        c.auth.command = ""
+        return false
+    }
+    if limbo_deadline_expired(c, now_ms) {
+        limbo_disconnect_timeout(maps, mut c)
+        return false
+    }
+    c.last_active_ms = now_ms
+    if c.auth.admitted {
+        c.auth.command = ""
+        return true
+    }
+
+    if c.phase == Phase.AuthConfig {
+        let canon_opt = limbo_resolve_canon_id(maps, 1u8, false, c.proto, id)
+        if canon_opt is .Some(canon) {
+            if canon == LIMBO_CANON_CONFIG_C2S_FINISH {
+                return limbo_enter_play_with(maps, auth_registry, mut c, now_ms)
+            }
+        }
+        // Absorb ClientInformation, CustomPayload, SelectKnownPacks, Pong, and all other config packets.
+        return true
+    }
+
+    if c.phase == Phase.AuthPlay {
+        let canon_opt = limbo_resolve_canon_id(maps, 2u8, false, c.proto, id)
+        if canon_opt is .Some(canon) {
+            if canon == LIMBO_CANON_PLAY_C2S_CHAT_COMMAND
+                || canon == LIMBO_CANON_PLAY_C2S_CHAT_COMMAND_SIGNED
+            {
+                if c.auth.token != 0u64 {
+                    c.auth.command = ""
+                    return true
+                }
+                let cmd_opt = limbo_extract_command(body)
+                match cmd_opt {
+                    .Some(cmd) => {
+                        if cmd.len() > 512u64 {
+                            // Never echo raw command input; it may contain credentials.
+                            let _ = limbo_message_with(maps, mut c, "Invalid command.")
+                        } else {
+                            login_limbo_command(mut c, move cmd)
+                        }
+                    },
+                    .None => {
+                        // Never echo raw command input; it may contain credentials.
+                        let _ = limbo_message_with(maps, mut c, "Invalid command.")
+                    },
+                }
+                return true
+            }
+            if canon == LIMBO_CANON_PLAY_C2S_CHAT {
+                // Absorb plain chat silently without echoing or forwarding, then re-prompt.
+                if c.auth.token == 0u64 {
+                    let _ = limbo_send_prompt_with(maps, mut c)
+                }
+                return true
+            }
+        }
+        // Absorb all movement, interaction, inventory, keepalive, and custom payload packets.
+        return true
+    }
+
+    // AuthExit / AuthPending: clear any stale command and absorb until parent completes transition.
+    c.auth.command = ""
+    true
+}
+
+pub fn limbo_release_with(
+    maps: Option<xb_via.Mappings>,
+    mut c: ClientConn,
+) -> bool needs { xb_ossl.Ossl } {
+    if c.closing {
+        c.auth.command = ""
+        return false
+    }
+    if c.phase == Phase.AuthExit {
+        c.auth.command = ""
+        return true
+    }
+    if c.phase != Phase.AuthPlay || c.proto < 763 || c.proto > 779 {
+        return false
+    }
+    c.auth.command = ""
+    if c.proto < 764 {
+        c.phase = Phase.AuthExit
+        c.awaiting_config_ack = false
+        return true
+    }
+    let .Some(start_id) = limbo_resolve_send_id(maps, 2u8, true, c.proto, LIMBO_CANON_PLAY_S2C_START_CONFIG) else {
+        return false
+    }
+    let empty: Vec<u8> = Vec.new()
+    if !send_packet_to_client(mut c, start_id, empty.view_of()) {
+        return false
+    }
+    c.phase = Phase.AuthExit
+    c.awaiting_config_ack = true
+    true
+}
+
+/// Enters the isolated proxy login limbo immediately after `LoginAck`.
+pub fn login_limbo_enter(
+    mut state: ServerState,
+    mut c: ClientConn,
+    cfg: Config,
+    now_ms: u64,
+) -> bool needs { xb_ossl.Ossl } {
+    limbo_enter_with(state.maps, state.auth_registry.view_of(), mut c, cfg, now_ms)
+}
+
+/// Processes one clientbound-isolated C2S frame while in login limbo.
+pub fn login_limbo_frame(
+    mut state: ServerState,
+    mut c: ClientConn,
+    cfg: Config,
+    id: i32,
+    body: [u8],
+    now_ms: u64,
+) -> bool needs { xb_ossl.Ossl } {
+    let _ = cfg
+    limbo_frame_with(state.maps, state.auth_registry.view_of(), mut c, id, body, now_ms)
+}
+
+/// Sends a system chat message to a client currently inside login limbo Play phase.
+pub fn login_limbo_message(
+    mut state: ServerState,
+    mut c: ClientConn,
+    text: str,
+) -> bool needs { xb_ossl.Ossl } {
+    limbo_message_with(state.maps, mut c, text)
+}
+
+/// Transitions an authenticated limbo client back to Configuration via `StartConfiguration`.
+pub fn login_limbo_release(
+    mut state: ServerState,
+    mut c: ClientConn,
+) -> bool needs { xb_ossl.Ossl } {
+    limbo_release_with(state.maps, mut c)
+}

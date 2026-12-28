@@ -1,0 +1,1369 @@
+/// Cached-template and step-aligned structure placement within a 3x3 decoration region.
+/// Pure package (`caps: []`).
+namespace xb_worldgen
+
+/// Ensures every template referenced by `PoolElement` pieces in `st` is cached in
+/// `pack.template_cache` so pure decoration can place them without filesystem access.
+pub fn st_ensure_start_templates_cached(
+    mut pack: StructureDataPack,
+    resolver: BlockStateResolver,
+    st: StructureStart264,
+) needs { std.sys.Fs } {
+    for pi in 0u64..st.pieces.len() {
+        let p = st.pieces[pi]
+        if p.kind != StructurePieceKind.PoolElement {
+            continue
+        }
+        if p.template_id.len() > 0u64 {
+            let _ = pack.ensure_template_cached(p.template_id, resolver)
+        }
+        for ei in 0u64..p.extra_templates.len() {
+            if p.extra_templates[ei].len() > 0u64 {
+                let _ = pack.ensure_template_cached(p.extra_templates[ei], resolver)
+            }
+        }
+    }
+}
+
+/// Resolves the `r.chunks` index (`(dz + 1) * 3 + (dx + 1)`) for world `(wx, wz)`.
+priv fn st_region_chunk_index(r: Region3x3, wx: i32, wz: i32) -> Option<u64> {
+    let dx = (wx >> 4) - (r.center_cx - 1)
+    let dz = (wz >> 4) - (r.center_cz - 1)
+    if dx < 0 || dx > 2 || dz < 0 || dz > 2 {
+        return .None
+    }
+    let idx = (dz * 3 + dx).to_u64()
+    if idx < r.chunks.len() { .Some(idx) } else { .None }
+}
+
+/// Exact Rust `RuinedPortalPiece::spread_netherrack` `probs[adjusted] as f64` table.
+priv fn rp_spread_prob_f32(adjusted: i32) -> f64 {
+    if adjusted <= 6 {
+        1.0
+    } else if adjusted <= 8 {
+        0.9f32.to_f64()
+    } else if adjusted == 9 {
+        0.8f32.to_f64()
+    } else if adjusted == 10 {
+        0.7f32.to_f64()
+    } else if adjusted == 11 {
+        0.6f32.to_f64()
+    } else if adjusted == 12 {
+        0.4f32.to_f64()
+    } else {
+        0.2f32.to_f64()
+    }
+}
+
+/// Returns `true` when `state` is `minecraft:tall_seagrass` with matching `half`.
+priv fn st_is_tall_seagrass_half(canvas: ChunkCanvas, state: u32, want_half: str) -> bool {
+    if st_existing_block_name(canvas, state) != "minecraft:tall_seagrass" {
+        return false
+    }
+    if canvas.resolver.registry is .Some(reg) {
+        if reg.state_props(state) is .Some(props) {
+            for i in 0u64..props.len() {
+                if props[i].0 == "half" {
+                    return props[i].1 == want_half
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Returns `true` when `state_id` belongs to a block carrying a `"waterlogged"` property.
+priv fn st_state_has_waterlogged_prop(resolver: BlockStateResolver, state_id: u32) -> bool {
+    let .Some(reg) = resolver.registry else { return false }
+    let .Some(props) = reg.state_props(state_id) else { return false }
+    for i in 0u64..props.len() {
+        if props[i].0 == "waterlogged" {
+            return true
+        }
+    }
+    false
+}
+
+/// Returns `true` when `state_id` has `"waterlogged"="true"`.
+priv fn st_state_is_waterlogged_true(resolver: BlockStateResolver, state_id: u32) -> bool {
+    let .Some(reg) = resolver.registry else { return false }
+    let .Some(props) = reg.state_props(state_id) else { return false }
+    for i in 0u64..props.len() {
+        if props[i].0 == "waterlogged" && props[i].1 == "true" {
+            return true
+        }
+    }
+    false
+}
+
+/// Returns `true` for any water state (`water` any level, always-water plants, or `waterlogged=true`).
+priv fn st_is_water_state(r: Region3x3, canvas: ChunkCanvas, state: u32) -> bool {
+    if state == r.resolver.blocks.water {
+        return true
+    }
+    let name = st_existing_block_name(canvas, state)
+    if name == "minecraft:water" || ft_is_always_water_name(name) {
+        return true
+    }
+    st_state_is_waterlogged_true(r.resolver, state)
+}
+
+/// Returns `true` for water source states (`water` with `level=0`, always-water plants, or `waterlogged=true`).
+priv fn st_is_water_source_state(r: Region3x3, canvas: ChunkCanvas, state: u32) -> bool {
+    if state == r.resolver.blocks.water {
+        return true
+    }
+    let name = st_existing_block_name(canvas, state)
+    if name == "minecraft:water" {
+        if r.resolver.registry is .Some(reg) {
+            if reg.state_props(state) is .Some(props) {
+                for i in 0u64..props.len() {
+                    if props[i].0 == "level" {
+                        return props[i].1 == "0"
+                    }
+                }
+            }
+        }
+        return true
+    }
+    if ft_is_always_water_name(name) {
+        return true
+    }
+    st_state_is_waterlogged_true(r.resolver, state)
+}
+
+/// Matches Rust `StructureTemplate::update_shape_at_edge` for `tall_seagrass`:
+/// replacing one half at a template edge breaks the orphaned neighbor half to air.
+priv fn st_update_double_plant_edges_in_region(
+    mut r: Region3x3,
+    canvas: ChunkCanvas,
+    placed_pos: [(i32, i32, i32)],
+    placed_set: Set<i64>,
+) {
+    for i in 0u64..placed_pos.len() {
+        let (wx, wy, wz) = placed_pos[i]
+        let cur = r.get_block(wx, wy, wz)
+        if wy - 1 > r.min_y {
+            let below_key = xb_math.BlockPos.new(wx, wy - 1, wz).pack_long()
+            if !placed_set.contains(below_key) {
+                let below = r.get_block(wx, wy - 1, wz)
+                if st_is_tall_seagrass_half(canvas, below, "lower")
+                    && !st_is_tall_seagrass_half(canvas, cur, "upper")
+                {
+                    let _ = r.set_block_with_flags(wx, wy - 1, wz, r.resolver.blocks.air, 2)
+                }
+            }
+        }
+        if wy + 1 < r.max_y {
+            let above_key = xb_math.BlockPos.new(wx, wy + 1, wz).pack_long()
+            if !placed_set.contains(above_key) {
+                let above = r.get_block(wx, wy + 1, wz)
+                if st_is_tall_seagrass_half(canvas, above, "upper")
+                    && !st_is_tall_seagrass_half(canvas, cur, "lower")
+                {
+                    let _ = r.set_block_with_flags(wx, wy + 1, wz, r.resolver.blocks.air, 2)
+                }
+            }
+        }
+    }
+}
+
+priv fn st_place_cached_single_template_in_region(
+    mut r: Region3x3,
+    writable_area: BoundingBox,
+    piece: StructurePiece,
+    template_id: str,
+    pack: StructureDataPack,
+    structure_id: str,
+    ref_x: i32,
+    ref_y: i32,
+    ref_z: i32,
+    mut rolls: StructureRolls,
+    mut markers: Vec<StructureChestMarker>,
+) {
+    if template_id.len() == 0 || r.chunks.len() <= 4u64 {
+        return
+    }
+    let tpl_norm = normalize_mc_id(template_id)
+    let .Some(tpl) = pack.template_cache.get_view(tpl_norm) else {
+        return
+    }
+    let s_short = strip_mc_prefix(structure_id)
+    let is_ocean_ruin = s_short == "ocean_ruin_cold" || s_short == "ocean_ruin_warm"
+    let is_ocean_ruin_warm = s_short == "ocean_ruin_warm"
+    let is_shipwreck = s_short == "shipwreck" || s_short == "shipwreck_beached"
+    let is_shipwreck_beached = s_short == "shipwreck_beached"
+    let is_igloo = s_short == "igloo"
+    let is_large_ruin = piece.variant == 1
+
+    let procs: Vec<StructureProcessorDef> = []
+    if piece.is_legacy || is_ocean_ruin {
+        procs.push(StructureProcessorDef.BlockIgnore {
+            blocks: ["minecraft:air", "minecraft:structure_block"],
+        })
+    } else {
+        procs.push(StructureProcessorDef.BlockIgnore {
+            blocks: ["minecraft:structure_block"],
+        })
+    }
+    let rp_flags_early = rp_decode_flags(piece.seed_salt)
+    if rp_flags_early is .None {
+        procs.push(StructureProcessorDef.JigsawReplacement)
+    }
+    if piece.processor_list_id.len() > 0 {
+        if pack.get_processor_list(piece.processor_list_id) is .Some(pl) {
+            for i in 0..pl.processors.len() {
+                procs.push(pl.processors[i].clone())
+            }
+        }
+    } else if piece.inline_processors.len() > 0 {
+        for i in 0..piece.inline_processors.len() {
+            procs.push(piece.inline_processors[i].clone())
+        }
+    }
+    if is_ocean_ruin && !or_has_capped_processor(procs.view_of()) {
+        procs.push(or_archy_processor(is_ocean_ruin_warm))
+    }
+
+    let capped_procs: Vec<(Vec<StructureProcessorDef>, i32)> = []
+    for i in 0..procs.len() {
+        match procs[i] {
+            .Capped { delegate, limit } => {
+                if delegate.len() > 0 && limit > 0 {
+                    capped_procs.push((delegate.clone(), limit))
+                }
+            },
+            _ => {},
+        }
+    }
+
+    let canvas = ChunkCanvas.new(r.chunks[4], r.resolver.blocks, r.resolver.clone())
+    let apply_waterlogging = !(piece.has_override_liquid && piece.override_liquid_settings == LiquidSettings.IgnoreWaterlogging)
+    let is_terrain_matching = piece.projection == Projection.TerrainMatching
+    let kind = structure_kind_from_id(structure_id)
+    let dummy_rng = xb_rng.WorldgenRandom.new(xb_rng.RandomSource.legacy(0))
+    let (pivot_x, pivot_z) = st_template_pivot(structure_id, template_id, tpl)
+    let pos_x = piece.template_pos_x
+    let pos_y = piece.template_pos_y
+    let pos_z = piece.template_pos_z
+    if is_ocean_ruin {
+        pos_y = or_snap_ocean_ruin_y_in_region(
+            r,
+            canvas,
+            tpl.size_x,
+            tpl.size_z,
+            pos_x,
+            pos_y,
+            pos_z,
+            piece.rotation,
+            pivot_x,
+            pivot_z,
+        )
+    }
+    if is_shipwreck && tpl.size_x <= 32 && tpl.size_y <= 32 {
+        let hm_kind = if is_shipwreck_beached {
+            HeightmapKind.WorldSurfaceWg
+        } else {
+            HeightmapKind.OceanFloorWg
+        }
+        let min_y_sw = r.max_y + 1
+        let base_size = tpl.size_x * tpl.size_z
+        let target_y = if base_size == 0 {
+            if r.is_in_bounds(pos_x, r.min_y + 1, pos_z) {
+                r.get_heightmap(hm_kind, pos_x, pos_z)
+            } else {
+                pos_y
+            }
+        } else {
+            let mean: i32 = 0
+            loop (dz: i32 = 0) {
+                if dz >= tpl.size_z { break }
+                loop (dx: i32 = 0) {
+                    if dx >= tpl.size_x { break }
+                    let sx = pos_x + dx
+                    let sz = pos_z + dz
+                    let h = if r.is_in_bounds(sx, r.min_y + 1, sz) {
+                        r.get_heightmap(hm_kind, sx, sz)
+                    } else {
+                        pos_y
+                    }
+                    mean += h
+                    if h < min_y_sw {
+                        min_y_sw = h
+                    }
+                    continue(dx + 1)
+                }
+                continue(dz + 1)
+            }
+            mean / base_size
+        }
+        pos_y = if is_shipwreck_beached {
+            let offset: i32 = if st_structure_stream(rolls, pack, structure_id, r.chunks[4].pos) is .Some((sw_idx, sw_rng_init)) {
+                let sw_rng = sw_rng_init
+                let v = sw_rng.next_int_bounded(3)
+                rolls.streams.insert(sw_idx, sw_rng)
+                v
+            } else {
+                0
+            }
+            min_y_sw - tpl.size_y / 2 - offset
+        } else {
+            target_y
+        }
+    }
+
+    let pcount = tpl.palette_count()
+    let palette_idx: u64 = if pcount > 1u64 {
+        let pal_rng = xb_rng.WorldgenRandom.new(xb_rng.RandomSource.legacy(
+            xb_rng.block_seed(pos_x, pos_y, pos_z),
+        ))
+        pal_rng.next_int_bounded(pcount.to_i32()).to_u64()
+    } else {
+        0u64
+    }
+
+    let rp_flags = rp_decode_flags(piece.seed_salt)
+    let is_non_pool = is_shipwreck || is_ocean_ruin || is_igloo || (rp_flags is .Some(_))
+        || s_short == "end_city" || s_short == "mansion" || s_short == "nether_fossil"
+    // SinglePoolElement places known shapes with flag 16, suppressing postprocessing.
+    let placement_flags = if is_non_pool { 2 } else { 18 }
+    let tpl_bb = st_template_world_bbox_pivot(
+        tpl.size_x, tpl.size_y, tpl.size_z,
+        pos_x, pos_y, pos_z,
+        piece.mirror, piece.rotation, pivot_x, pivot_z,
+    )
+    let work_bb = writable_area
+    if rp_flags is .Some(_) {
+        let (rcx, _, rcz) = tpl_bb.center()
+        if rcx < writable_area.min_x || rcx > writable_area.max_x
+            || rcz < writable_area.min_z || rcz > writable_area.max_z
+        {
+            return
+        }
+        work_bb = BoundingBox.encapsulate(writable_area, tpl_bb)
+    }
+
+    let data_marker_loot: Map<i64, str> = Map.new()
+    let igloo_clear_pos: Vec<(i32, i32, i32)> = []
+    let ocean_drowned_pos: Vec<(i32, i32, i32)> = []
+    let ocean_chests: Vec<xb_math.BlockPos> = []
+    let rp_jigsaws: Vec<(i32, i32, i32, str)> = []
+    let placed_pos: Vec<(i32, i32, i32)> = []
+    let rp_placed_set: Set<i64> = Set.new()
+    let locked_fluids: Set<i64> = Set.new()
+    let to_fill_waterlog: Vec<(i32, i32, i32)> = []
+    let to_fill_names: Vec<str> = []
+    let to_fill_props: Vec<Map<str, str>> = []
+    for bi in 0..tpl.blocks.len() {
+        let blk = tpl.blocks[bi]
+        let (raw_name, _, _) = tpl.resolve_block_in_palette(palette_idx, blk)
+        if rp_flags is .Some(_) && raw_name == "minecraft:jigsaw" {
+            if blk.nbt is .Some(nc) {
+                let (rx, ry, rz) = transform_local_pos_with_pivot(blk.x, blk.y, blk.z, piece.mirror, piece.rotation, pivot_x, pivot_z)
+                let wx = pos_x + rx
+                let wy = pos_y + ry
+                let wz = pos_z + rz
+                if work_bb.is_inside(wx, wy, wz) {
+                    let fs = nc.get_str("final_state") ?? "minecraft:air"
+                    if fs.len() == 0 { fs = "minecraft:air" }
+                    rp_jigsaws.push((wx, wy, wz, fs))
+                }
+            }
+        }
+        if raw_name == "minecraft:structure_block" {
+            if blk.nbt is .Some(nc) {
+                if nc.get_str("mode") == .Some("DATA") {
+                    if nc.get_str("metadata") is .Some(meta) {
+                        let (rx, ry, rz) = transform_local_pos_with_pivot(blk.x, blk.y, blk.z, piece.mirror, piece.rotation, pivot_x, pivot_z)
+                        let wx = pos_x + rx
+                        let wy = pos_y + ry
+                        let wz = pos_z + rz
+                        if is_terrain_matching && wx >= writable_area.min_x && wx <= writable_area.max_x && wz >= writable_area.min_z && wz <= writable_area.max_z {
+                            let lx = (wx - canvas.chunk_min_x).to_u64()
+                            let lz = (wz - canvas.chunk_min_z).to_u64()
+                            wy = st_chunk_world_surface_wg(r.chunks[4], canvas, lx, lz) - 1 + blk.y
+                        }
+                        if is_igloo && meta == "chest" {
+                            igloo_clear_pos.push((wx, wy, wz))
+                        }
+                        if is_ocean_ruin && meta == "drowned" {
+                            ocean_drowned_pos.push((wx, wy, wz))
+                        }
+                        if st_data_marker_loot_table(structure_id, meta, is_large_ruin) is .Some(lt) {
+                            let ty = if is_ocean_ruin { wy } else { wy - 1 }
+                            if work_bb.is_inside(wx, ty, wz) {
+                                let pos = xb_math.BlockPos.new(wx, ty, wz)
+                                if is_ocean_ruin { ocean_chests.push(pos) }
+                                data_marker_loot.insert(pos.pack_long(), lt)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let has_capped = capped_procs.len() > 0u64
+    let fin_wx: Vec<i32> = []
+    let fin_wy: Vec<i32> = []
+    let fin_wz: Vec<i32> = []
+    let fin_lx: Vec<i32> = []
+    let fin_ly: Vec<i32> = []
+    let fin_lz: Vec<i32> = []
+    let fin_name: Vec<str> = []
+    let fin_props: Vec<Map<str, str>> = []
+    let fin_nbt: Vec<Option<xb_nbt.NbtCompound>> = []
+    let fin_exist: Vec<str> = []
+    let fin_full: Vec<i32> = []
+
+    for bi in 0..tpl.blocks.len() {
+        let blk = tpl.blocks[bi]
+        let (raw_name, raw_props, raw_state_id) = tpl.resolve_block_in_palette(palette_idx, blk)
+        let (rx, ry, rz) = transform_local_pos_with_pivot(blk.x, blk.y, blk.z, piece.mirror, piece.rotation, pivot_x, pivot_z)
+        let wx = pos_x + rx
+        let wy = pos_y + ry
+        let wz = pos_z + rz
+        let in_xz = wx >= work_bb.min_x && wx <= work_bb.max_x
+            && wz >= work_bb.min_z && wz <= work_bb.max_z
+        if !has_capped {
+            if !in_xz || raw_name == "minecraft:structure_void" {
+                continue
+            }
+        }
+        if is_terrain_matching && in_xz {
+            let lx = (wx - canvas.chunk_min_x).to_u64()
+            let lz = (wz - canvas.chunk_min_z).to_u64()
+            wy = st_chunk_world_surface_wg(r.chunks[4], canvas, lx, lz) - 1 + blk.y
+        }
+        let in_y = wy >= work_bb.min_y && wy <= work_bb.max_y
+        if !has_capped && !in_y {
+            continue
+        }
+        let exist_state: u32 = if in_xz && in_y {
+            r.get_block(wx, wy, wz)
+        } else {
+            r.resolver.blocks.air
+        }
+        let exist_name: str = if in_xz && in_y {
+            st_existing_block_name(canvas, exist_state)
+        } else {
+            "minecraft:air"
+        }
+        let exist_props: Map<str, str> = Map.new()
+        let final_jigsaw = ""
+        if blk.nbt is .Some(nc) {
+            if nc.get_str("final_state") is .Some(fs) {
+                final_jigsaw = fs
+            }
+        }
+        let incoming_full: i32 = if st_state_is_solid_render(canvas, raw_state_id) { 1 } else { 0 }
+        let .Some((pn, pp_raw, out_nbt)) = apply_processors_to_block_full_ex(
+            procs,
+            raw_name,
+            raw_props,
+            blk.nbt,
+            final_jigsaw,
+            exist_name,
+            exist_props,
+            incoming_full,
+            blk.x,
+            blk.y,
+            blk.z,
+            wx,
+            wy,
+            wz,
+            ref_x,
+            ref_y,
+            ref_z,
+            true,
+            mut dummy_rng,
+        ) else {
+            continue
+        }
+        if has_capped {
+            fin_wx.push(wx)
+            fin_wy.push(wy)
+            fin_wz.push(wz)
+            fin_lx.push(blk.x)
+            fin_ly.push(blk.y)
+            fin_lz.push(blk.z)
+            fin_name.push(pn)
+            fin_props.push(pp_raw)
+            fin_nbt.push(out_nbt)
+            fin_exist.push(exist_name)
+            fin_full.push(incoming_full)
+        } else {
+            if pn == "minecraft:structure_void" {
+                continue
+            }
+            let pp = pp_raw.clone()
+            let prev_is_water = st_is_water_state(r, canvas, exist_state)
+            let prev_is_source = st_is_water_source_state(r, canvas, exist_state)
+                || exist_state == r.resolver.blocks.lava
+            let raw_final_props = transform_block_state_props_for_block(pn, pp, piece.rotation, piece.mirror)
+            let pre_state = r.resolver.resolve_with_props(pn, raw_final_props)
+            let has_wl = raw_final_props.contains("waterlogged")
+                || st_state_has_waterlogged_prop(r.resolver, pre_state)
+            let template_source = (raw_final_props.lookup("waterlogged") == .Some("true"))
+                || st_state_is_waterlogged_true(r.resolver, pre_state)
+            let waterlogged_now = apply_waterlogging && prev_is_water && has_wl && !template_source
+            let final_props = raw_final_props
+            let final_state = pre_state
+            if waterlogged_now {
+                final_props.insert("waterlogged", "true")
+                final_state = r.resolver.resolve_with_props(pn, final_props)
+            }
+            let changed = r.set_block_with_flags(wx, wy, wz, final_state, placement_flags)
+            if waterlogged_now {
+                let _ = r.schedule_fluid_tick(wx, wy, wz)
+            }
+            let pos = xb_math.BlockPos.new(wx, wy, wz)
+            placed_pos.push((wx, wy, wz))
+            let _ = rp_placed_set.insert(pos.pack_long())
+            if apply_waterlogging {
+                if final_state == r.resolver.blocks.water
+                    || final_state == r.resolver.blocks.lava
+                    || template_source || (!has_wl && st_is_water_source_state(r, canvas, final_state))
+                {
+                    locked_fluids.insert(pos.pack_long())
+                } else if has_wl && !prev_is_source {
+                    to_fill_waterlog.push((wx, wy, wz))
+                    to_fill_names.push(pn.clone())
+                    to_fill_props.push(final_props)
+                }
+            }
+            if st_region_chunk_index(r, wx, wz) is .Some(owner_idx) {
+                if !changed && out_nbt is .Some(_) && r.chunks[owner_idx].generated_entity_index(pos) is .None {
+                    update_generated_entity(mut r.chunks[owner_idx], r.resolver, pos, exist_state, final_state)
+                }
+                st_restore_template_entity(
+                    mut r.chunks[owner_idx],
+                    pack,
+                    structure_id,
+                    pos,
+                    pn,
+                    move out_nbt,
+                    data_marker_loot,
+                    kind,
+                    mut markers,
+                    mut rolls,
+                )
+            }
+        }
+    }
+
+    if has_capped && fin_wx.len() > 0u64 {
+        let base_rs = xb_rng.RandomSource.legacy(rolls.seed)
+        let cap_rs = base_rs.fork_positional().at(pos_x, pos_y, pos_z)
+        let cap_rng = xb_rng.WorldgenRandom.new(cap_rs)
+        for ci in 0..capped_procs.len() {
+            let (delegate, limit) = capped_procs[ci]
+            let max_rep = if limit.to_u64() < fin_wx.len() { limit } else { fin_wx.len().to_i32() }
+            let idxs: Vec<u64> = Vec.with_capacity(fin_wx.len())
+            for ii in 0u64..fin_wx.len() { idxs.push(ii) }
+            st_shuffle_template_indices(mut idxs, mut cap_rng)
+            let replaced: i32 = 0
+            for k in 0u64..idxs.len() {
+                if replaced >= max_rep { break }
+                let idx = idxs[k]
+                let prev_n = fin_name[idx].clone()
+                let prev_p = fin_props[idx].clone()
+                let prev_nb: Option<xb_nbt.NbtCompound> = match fin_nbt[idx] {
+                    .Some(c) => .Some(xb_nbt.clone_compound(c)),
+                    .None => .None,
+                }
+                if apply_processors_to_block_full_ex(
+                    delegate,
+                    prev_n,
+                    prev_p,
+                    prev_nb,
+                    "",
+                    fin_exist[idx],
+                    Map.new(),
+                    fin_full[idx],
+                    fin_lx[idx],
+                    fin_ly[idx],
+                    fin_lz[idx],
+                    fin_wx[idx],
+                    fin_wy[idx],
+                    fin_wz[idx],
+                    ref_x,
+                    ref_y,
+                    ref_z,
+                    true,
+                    mut dummy_rng,
+                ) is .Some((nn, np, nnb)) {
+                    let changed = nn != fin_name[idx]
+                        || !st_props_equal(np, fin_props[idx])
+                        || !st_nbt_opt_equal(nnb, fin_nbt[idx])
+                    if changed {
+                        fin_name[idx] = nn
+                        fin_props[idx] = np
+                        fin_nbt[idx] = nnb
+                        replaced += 1
+                    }
+                }
+            }
+        }
+        for idx in 0u64..fin_wx.len() {
+            let wx = fin_wx[idx]
+            let wy = fin_wy[idx]
+            let wz = fin_wz[idx]
+            let pn = fin_name[idx].clone()
+            if pn == "minecraft:structure_void"
+                || !work_bb.is_inside(wx, wy, wz)
+            {
+                continue
+            }
+            let exist_state = r.get_block(wx, wy, wz)
+            let prev_is_water = st_is_water_state(r, canvas, exist_state)
+            let prev_is_source = st_is_water_source_state(r, canvas, exist_state)
+                || exist_state == r.resolver.blocks.lava
+            let pp = fin_props[idx].clone()
+            let raw_final_props = transform_block_state_props_for_block(pn, pp, piece.rotation, piece.mirror)
+            let pre_state = r.resolver.resolve_with_props(pn, raw_final_props)
+            let has_wl = raw_final_props.contains("waterlogged")
+                || st_state_has_waterlogged_prop(r.resolver, pre_state)
+            let template_source = (raw_final_props.lookup("waterlogged") == .Some("true"))
+                || st_state_is_waterlogged_true(r.resolver, pre_state)
+            let waterlogged_now = apply_waterlogging && prev_is_water && has_wl && !template_source
+            let final_props = raw_final_props
+            let final_state = pre_state
+            if waterlogged_now {
+                final_props.insert("waterlogged", "true")
+                final_state = r.resolver.resolve_with_props(pn, final_props)
+            }
+            let data = std.mem.replace(mut fin_nbt[idx], .None)
+            let has_data = data is .Some(_)
+            let changed = r.set_block_with_flags(wx, wy, wz, final_state, placement_flags)
+            if waterlogged_now {
+                let _ = r.schedule_fluid_tick(wx, wy, wz)
+            }
+            let pos = xb_math.BlockPos.new(wx, wy, wz)
+            placed_pos.push((wx, wy, wz))
+            let _ = rp_placed_set.insert(pos.pack_long())
+            if apply_waterlogging {
+                if final_state == r.resolver.blocks.water
+                    || final_state == r.resolver.blocks.lava
+                    || template_source || (!has_wl && st_is_water_source_state(r, canvas, final_state))
+                {
+                    locked_fluids.insert(pos.pack_long())
+                } else if has_wl && !prev_is_source {
+                    to_fill_waterlog.push((wx, wy, wz))
+                    to_fill_names.push(pn.clone())
+                    to_fill_props.push(final_props)
+                }
+            }
+            if st_region_chunk_index(r, wx, wz) is .Some(owner_idx) {
+                if !changed && has_data && r.chunks[owner_idx].generated_entity_index(pos) is .None {
+                    update_generated_entity(mut r.chunks[owner_idx], r.resolver, pos, exist_state, final_state)
+                }
+                st_restore_template_entity(
+                    mut r.chunks[owner_idx],
+                    pack,
+                    structure_id,
+                    pos,
+                    pn,
+                    move data,
+                    data_marker_loot,
+                    kind,
+                    mut markers,
+                    mut rolls,
+                )
+            }
+        }
+    }
+
+    if apply_waterlogging && to_fill_waterlog.len() > 0u64 {
+        let fdirs: Vec<Direction> = [Direction.Up, Direction.North, Direction.East, Direction.South, Direction.West]
+        let filled = true
+        while filled && to_fill_waterlog.len() > 0u64 {
+            filled = false
+            let ti: u64 = 0u64
+            while ti < to_fill_waterlog.len() {
+                let (wx, wy, wz) = to_fill_waterlog[ti]
+                let cell_st = if r.is_in_bounds(wx, wy, wz) { r.get_block(wx, wy, wz) } else { r.resolver.blocks.air }
+                let found_water = st_is_water_source_state(r, canvas, cell_st)
+                let found_any = found_water || cell_st == r.resolver.blocks.lava
+                for di in 0..fdirs.len() {
+                    if found_any { break }
+                    let d = fdirs[di]
+                    let nx = wx + d.step_x()
+                    let ny = wy + d.step_y()
+                    let nz = wz + d.step_z()
+                    if !r.is_in_bounds(nx, ny, nz) {
+                        continue
+                    }
+                    let nkey = xb_math.BlockPos.new(nx, ny, nz).pack_long()
+                    if locked_fluids.contains(nkey) {
+                        continue
+                    }
+                    let nst = r.get_block(nx, ny, nz)
+                    if st_is_water_source_state(r, canvas, nst) {
+                        found_any = true
+                        found_water = true
+                    } else if nst == r.resolver.blocks.lava {
+                        found_any = true
+                        found_water = false
+                    }
+                }
+                if found_any {
+                    if found_water {
+                        let wl_props = to_fill_props[ti].clone()
+                        wl_props.insert("waterlogged", "true")
+                        let cur_name = to_fill_names[ti].clone()
+                        let wl_state = r.resolver.resolve_with_props(cur_name, wl_props)
+                        let _ = r.set_block_with_flags(wx, wy, wz, wl_state, 2)
+                        let _ = r.schedule_fluid_tick(wx, wy, wz)
+                    }
+                    filled = true
+                    let _ = try { to_fill_waterlog.remove(ti)? } catch { std.NotFound { .. } => (0i32, 0i32, 0i32) }
+                    let _ = try { to_fill_names.remove(ti)? } catch { std.NotFound { .. } => break }
+                    let _ = try { to_fill_props.remove(ti)? } catch { std.NotFound { .. } => Map.new<str, str>() }
+                    continue
+                }
+                ti += 1u64
+            }
+        }
+    }
+
+    if is_non_pool {
+        st_update_template_edges_and_ticks(mut r, canvas, placed_pos.view_of())
+        st_update_template_shapes_in_region(mut r, canvas, writable_area, placed_pos.view_of())
+        st_update_double_plant_edges_in_region(mut r, canvas, placed_pos.view_of(), rp_placed_set)
+    }
+
+    for ii in 0u64..igloo_clear_pos.len() {
+        let (wx, wy, wz) = igloo_clear_pos[ii]
+        if writable_area.is_inside(wx, wy, wz) {
+            let _ = r.set_block_with_flags(wx, wy, wz, r.resolver.blocks.air, 2)
+        }
+    }
+    if !ocean_chests.is_empty() {
+        or_place_chests(mut r.chunks[4], canvas, pack, structure_id, ocean_chests.view_of(), data_marker_loot, mut markers, mut rolls)
+    }
+    for oi in 0u64..ocean_drowned_pos.len() {
+        let (wx, wy, wz) = ocean_drowned_pos[oi]
+        if writable_area.is_inside(wx, wy, wz) {
+            r.chunks[4].pregen_entities.push(xb_world_core.pregen_entity(
+                "minecraft:drowned",
+                wx.to_f64() + 0.5,
+                wy.to_f64(),
+                wz.to_f64() + 0.5,
+                "",
+                0i64,
+            ))
+            let fill_st = if wy > OVERWORLD_SEA_LEVEL { r.resolver.blocks.air } else { r.resolver.blocks.water }
+            let _ = r.set_block_with_flags(wx, wy, wz, fill_st, 2)
+        }
+    }
+    if rp_flags is .Some((vp, _, overgrown, vines, cold, _, _, _)) {
+        // Match Rust `TemplatePieceBase::post_process_template`: resolve raw
+        // template jigsaw `final_state` blocks (default air) before spread_netherrack
+        // so air markers prevent magma RNG draws even when skipped during placement.
+        for ji in 0u64..rp_jigsaws.len() {
+            let (wx, wy, wz, fs) = rp_jigsaws[ji]
+            let target_state = if parse_block_state_string_strict(fs) is .Some((fs_name, fs_props)) {
+                r.resolver.resolve_with_props(fs_name, fs_props)
+            } else {
+                r.resolver.blocks.air
+            }
+            let _ = r.set_block_with_flags(wx, wy, wz, target_state, 2)
+        }
+        if st_structure_stream(rolls, pack, structure_id, r.chunks[4].pos) is .Some((rp_idx, rp_rng_init)) {
+            let rp_rng = rp_rng_init
+            rp_post_decorate_in_region(mut r, canvas, mut rp_rng, tpl_bb, vp, overgrown, vines, cold)
+            rolls.streams.insert(rp_idx, rp_rng)
+        } else {
+            let rp_rng = st_decoration_stream(rolls.seed, r.chunks[4].pos, 0, 4)
+            rp_post_decorate_in_region(mut r, canvas, mut rp_rng, tpl_bb, vp, overgrown, vines, cold)
+        }
+    }
+    if !tpl.entities.is_empty() {
+        st_place_template_entities_in_region(
+            mut r.chunks[4],
+            tpl.entities.view_of(),
+            pos_x,
+            pos_y,
+            pos_z,
+            piece.mirror,
+            piece.rotation,
+            pivot_x,
+            pivot_z,
+            writable_area,
+        )
+    }
+}
+
+priv fn st_wrap_degrees_f32(value: f32) -> f32 {
+    let v = value % 360.0f32
+    if v >= 180.0f32 {
+        v -= 360.0f32
+    }
+    if v < -180.0f32 {
+        v += 360.0f32
+    }
+    v
+}
+
+priv fn st_transform_vec_with_pivot(
+    x: f64,
+    y: f64,
+    z: f64,
+    mirror: Mirror,
+    rot: Rotation,
+    pivot_x: i32,
+    pivot_z: i32,
+) -> (f64, f64, f64) {
+    let mx = x
+    let mz = z
+    let was_mirrored = true
+    match mirror {
+        .LeftRight => { mz = 1.0 - mz },
+        .FrontBack => { mx = 1.0 - mx },
+        .None => { was_mirrored = false },
+    }
+    let px = pivot_x.to_f64()
+    let pz = pivot_z.to_f64()
+    match rot {
+        .Cw270 => (px - pz + mz, y, px + pz + 1.0 - mx),
+        .Cw90 => (px + pz + 1.0 - mz, y, pz - px + mx),
+        .Cw180 => (px + px + 1.0 - mx, y, pz + pz + 1.0 - mz),
+        .None => if was_mirrored { (mx, y, mz) } else { (x, y, z) },
+    }
+}
+
+/// Generic Vanilla `StructureTemplate.placeEntities` transform and persistence into
+/// `chunk.pregen_entities` (`entities/*.mca`). Preserves all template NBT fields except
+/// `Pos` (world-transformed doubles), `Rotation` (yaw rotated/mirrored per `Entity`),
+/// and `UUID` (removed). Skips entries outside `writable_area` or lacking a non-empty `id`.
+pub fn st_place_template_entities_in_region(
+    mut chunk: xb_world_core.ChunkColumn,
+    entities: [TemplateEntityInfo],
+    pos_x: i32,
+    pos_y: i32,
+    pos_z: i32,
+    mirror: Mirror,
+    rot: Rotation,
+    pivot_x: i32,
+    pivot_z: i32,
+    writable_area: BoundingBox,
+) {
+    for i in 0..entities.len() {
+        let info = entities[i]
+        let (bx_r, by_r, bz_r) = transform_local_pos_with_pivot(
+            info.block_x,
+            info.block_y,
+            info.block_z,
+            mirror,
+            rot,
+            pivot_x,
+            pivot_z,
+        )
+        if !writable_area.is_inside(bx_r + pos_x, by_r + pos_y, bz_r + pos_z) {
+            continue
+        }
+        let .Some(raw_tag) = info.nbt else { continue }
+        let .Some(id) = raw_tag.get_str("id") else { continue }
+        if id.is_empty() {
+            continue
+        }
+        let tag = xb_nbt.clone_compound(raw_tag)
+        let (rx, ry, rz) = st_transform_vec_with_pivot(
+            info.x,
+            info.y,
+            info.z,
+            mirror,
+            rot,
+            pivot_x,
+            pivot_z,
+        )
+        let pos_list = xb_nbt.NbtList.with_capacity(3u64)
+        pos_list.push(xb_nbt.NbtTag.Double(rx + pos_x.to_f64()))
+        pos_list.push(xb_nbt.NbtTag.Double(ry + pos_y.to_f64()))
+        pos_list.push(xb_nbt.NbtTag.Double(rz + pos_z.to_f64()))
+        tag.put_list("Pos", move pos_list)
+        let _ = tag.remove("UUID")
+
+        let yaw: f32 = 0.0f32
+        let pitch: f32 = 0.0f32
+        if tag.get_list("Rotation") is .Some(rot_list) {
+            if rot_list.get_view(0u64) is .Some(v0) {
+                yaw = match v0 {
+                    .Float(f) => f,
+                    .Double(d) => d.to_f32(),
+                    _ => 0.0f32,
+                }
+            }
+            if rot_list.get_view(1u64) is .Some(v1) {
+                pitch = match v1 {
+                    .Float(f) => f,
+                    .Double(d) => d.to_f32(),
+                    _ => 0.0f32,
+                }
+            }
+        }
+        let angle = st_wrap_degrees_f32(yaw)
+        let rotated = match rot {
+            .Cw180 => angle + 180.0f32,
+            .Cw270 => angle + 270.0f32,
+            .Cw90 => angle + 90.0f32,
+            .None => angle,
+        }
+        let mirrored = match mirror {
+            .FrontBack => -angle,
+            .LeftRight => 180.0f32 - angle,
+            .None => angle,
+        }
+        let out_rot = xb_nbt.NbtList.with_capacity(2u64)
+        out_rot.push(xb_nbt.NbtTag.Float(rotated + mirrored - yaw))
+        out_rot.push(xb_nbt.NbtTag.Float(pitch))
+        tag.put_list("Rotation", move out_rot)
+
+        chunk.pregen_entities.push(move tag)
+    }
+}
+
+priv fn rp_can_replace_netherrack_in_region(
+    r: Region3x3,
+    canvas: ChunkCanvas,
+    wx: i32,
+    wy: i32,
+    wz: i32,
+    in_nether: bool,
+) -> bool {
+    if !r.is_in_bounds(wx, wy, wz) || wy <= r.min_y || wy >= r.max_y {
+        return false
+    }
+    let st = r.get_block(wx, wy, wz)
+    if r.resolver.is_air(st) || st == r.resolver.blocks.obsidian {
+        return false
+    }
+    if !in_nether && st == r.resolver.blocks.lava {
+        return false
+    }
+    !st_is_features_cannot_replace_name(st_existing_block_name(canvas, st))
+}
+
+priv fn rp_place_netherrack_or_magma_in_region(
+    mut r: Region3x3,
+    canvas: ChunkCanvas,
+    mut rng: xb_rng.WorldgenRandom,
+    wx: i32,
+    wy: i32,
+    wz: i32,
+    vp: i32,
+    cold: bool,
+    magma_state: u32,
+) {
+    if !rp_can_replace_netherrack_in_region(r, canvas, wx, wy, wz, vp == 5) {
+        return
+    }
+    let st = if !cold && rng.next_float() < 0.07f32 {
+        magma_state
+    } else {
+        r.resolver.blocks.netherrack
+    }
+    let _ = r.set_block_with_flags(wx, wy, wz, st, 2)
+}
+
+priv fn rp_maybe_add_leaves_above_in_region(
+    mut r: Region3x3,
+    mut rng: xb_rng.WorldgenRandom,
+    wx: i32,
+    wy: i32,
+    wz: i32,
+    leaves_state: u32,
+) {
+    if !r.is_in_bounds(wx, wy, wz) || !r.is_in_bounds(wx, wy + 1, wz) {
+        return
+    }
+    if rng.next_float() >= 0.5f32 {
+        return
+    }
+    if r.get_block(wx, wy, wz) == r.resolver.blocks.netherrack
+        && r.is_air(wx, wy + 1, wz)
+    {
+        let _ = r.set_block_with_flags(wx, wy + 1, wz, leaves_state, 2)
+    }
+}
+
+priv fn rp_maybe_add_vines_in_region(
+    mut r: Region3x3,
+    canvas: ChunkCanvas,
+    mut rng: xb_rng.WorldgenRandom,
+    wx: i32,
+    wy: i32,
+    wz: i32,
+) {
+    if !r.is_in_bounds(wx, wy, wz) {
+        return
+    }
+    let st = r.get_block(wx, wy, wz)
+    if r.resolver.is_air(st) || st_existing_block_name(canvas, st) == "minecraft:vine" {
+        return
+    }
+    let dir = match rng.next_int_bounded(4) {
+        0 => Direction.North,
+        1 => Direction.East,
+        2 => Direction.South,
+        _ => Direction.West,
+    }
+    let nx = wx + dir.step_x()
+    let nz = wz + dir.step_z()
+    if !r.is_in_bounds(nx, wy, nz) {
+        return
+    }
+    if r.is_air(nx, wy, nz) && st_state_is_face_sturdy_full(canvas, st, dir) {
+        let vprops: Map<str, str> = Map.new()
+        vprops.insert(dir.opposite().to_name(), "true")
+        let vs = r.resolver.resolve_with_props("minecraft:vine", vprops)
+        let _ = r.set_block_with_flags(nx, wy, nz, vs, 2)
+    }
+}
+
+priv fn rp_add_netherrack_drip_column_in_region(
+    mut r: Region3x3,
+    canvas: ChunkCanvas,
+    mut rng: xb_rng.WorldgenRandom,
+    wx: i32,
+    wy: i32,
+    wz: i32,
+    vp: i32,
+    cold: bool,
+    magma_state: u32,
+) {
+    let cy = wy
+    rp_place_netherrack_or_magma_in_region(mut r, canvas, mut rng, wx, cy, wz, vp, cold, magma_state)
+    let remaining: i32 = 8
+    while remaining > 0 && rng.next_float() < 0.5f32 {
+        cy -= 1
+        remaining -= 1
+        rp_place_netherrack_or_magma_in_region(mut r, canvas, mut rng, wx, cy, wz, vp, cold, magma_state)
+    }
+}
+
+priv fn rp_post_decorate_in_region(
+    mut r: Region3x3,
+    canvas: ChunkCanvas,
+    mut rng: xb_rng.WorldgenRandom,
+    bb: BoundingBox,
+    vp: i32,
+    overgrown: bool,
+    vines: bool,
+    cold: bool,
+) {
+    let (center_x, _, center_z) = bb.center()
+    let magma_state = r.resolver.resolve("minecraft:magma_block")
+    let leaf_props: Map<str, str> = Map.new()
+    leaf_props.insert("persistent", "true")
+    let leaves_state = r.resolver.resolve_with_props("minecraft:jungle_leaves", leaf_props)
+    let follow_surface = vp == 0 || vp == 2
+    let average_width = (bb.x_span() + bb.z_span()) / 2
+    let adj_bound = 8 - average_width / 2
+    if adj_bound < 1 { adj_bound = 1 }
+    let dist_adj = rng.next_int_bounded(adj_bound)
+    loop (wx: i32 = center_x - 14) {
+        if wx > center_x + 14 { break }
+        loop (wz: i32 = center_z - 14) {
+            if wz > center_z + 14 { break }
+            let dx = wx - center_x
+            let dz = wz - center_z
+            let dist = (if dx < 0 { -dx } else { dx }) + (if dz < 0 { -dz } else { dz })
+            let adjusted = dist + dist_adj
+            if adjusted < 0 { adjusted = 0 }
+            if adjusted >= 14 {
+                continue(wz + 1)
+            }
+            if rng.next_double() < rp_spread_prob_f32(adjusted) {
+                if r.is_in_bounds(wx, r.min_y + 1, wz) {
+                    let hm_kind = if vp == 2 { HeightmapKind.OceanFloorWg } else { HeightmapKind.WorldSurfaceWg }
+                    let surface_y = r.get_heightmap(hm_kind, wx, wz) - 1
+                    let y = if follow_surface {
+                        surface_y
+                    } else if bb.min_y < surface_y {
+                        bb.min_y
+                    } else {
+                        surface_y
+                    }
+                    let dy = y - bb.min_y
+                    if (if dy < 0 { -dy } else { dy }) <= 3
+                        && rp_can_replace_netherrack_in_region(r, canvas, wx, y, wz, vp == 5)
+                    {
+                        rp_place_netherrack_or_magma_in_region(mut r, canvas, mut rng, wx, y, wz, vp, cold, magma_state)
+                        if overgrown {
+                            rp_maybe_add_leaves_above_in_region(mut r, mut rng, wx, y, wz, leaves_state)
+                        }
+                        rp_add_netherrack_drip_column_in_region(mut r, canvas, mut rng, wx, y - 1, wz, vp, cold, magma_state)
+                    }
+                }
+            }
+            continue(wz + 1)
+        }
+        continue(wx + 1)
+    }
+    loop (wx: i32 = bb.min_x + 1) {
+        if wx >= bb.max_x { break }
+        loop (wz: i32 = bb.min_z + 1) {
+            if wz >= bb.max_z { break }
+            if r.is_in_bounds(wx, bb.min_y, wz) && r.get_block(wx, bb.min_y, wz) == r.resolver.blocks.netherrack {
+                rp_add_netherrack_drip_column_in_region(mut r, canvas, mut rng, wx, bb.min_y - 1, wz, vp, cold, magma_state)
+            }
+            continue(wz + 1)
+        }
+        continue(wx + 1)
+    }
+    if vines || overgrown {
+        loop (wx: i32 = bb.min_x) {
+            if wx > bb.max_x { break }
+            loop (wy: i32 = bb.min_y) {
+                if wy > bb.max_y { break }
+                loop (wz: i32 = bb.min_z) {
+                    if wz > bb.max_z { break }
+                    if vines {
+                        rp_maybe_add_vines_in_region(mut r, canvas, mut rng, wx, wy, wz)
+                    }
+                    if overgrown {
+                        rp_maybe_add_leaves_above_in_region(mut r, mut rng, wx, wy, wz, leaves_state)
+                    }
+                    continue(wz + 1)
+                }
+                continue(wy + 1)
+            }
+            continue(wx + 1)
+        }
+    }
+}
+
+priv fn st_place_cached_pool_piece_in_region(
+    mut r: Region3x3,
+    writable_area: BoundingBox,
+    piece: StructurePiece,
+    pack: StructureDataPack,
+    structure_id: str,
+    ref_x: i32,
+    ref_y: i32,
+    ref_z: i32,
+    mut rolls: StructureRolls,
+    mut markers: Vec<StructureChestMarker>,
+) {
+    st_place_cached_single_template_in_region(
+        mut r,
+        writable_area,
+        piece,
+        piece.template_id,
+        pack,
+        structure_id,
+        ref_x,
+        ref_y,
+        ref_z,
+        mut rolls,
+        mut markers,
+    )
+    for ei in 0u64..piece.extra_templates.len() {
+        st_place_cached_single_template_in_region(
+            mut r,
+            writable_area,
+            piece,
+            piece.extra_templates[ei],
+            pack,
+            structure_id,
+            ref_x,
+            ref_y,
+            ref_z,
+            mut rolls,
+            mut markers,
+        )
+    }
+}
+
+priv fn st_mark_piece_post_processing_in_region(
+    mut r: Region3x3,
+    resolver: BlockStateResolver,
+    bb: BoundingBox,
+    writable_area: BoundingBox,
+) {
+    let x0 = if bb.min_x > writable_area.min_x { bb.min_x } else { writable_area.min_x }
+    let x1 = if bb.max_x < writable_area.max_x { bb.max_x } else { writable_area.max_x }
+    let y0 = if bb.min_y > writable_area.min_y { bb.min_y } else { writable_area.min_y }
+    let y1 = if bb.max_y < writable_area.max_y { bb.max_y } else { writable_area.max_y }
+    let z0 = if bb.min_z > writable_area.min_z { bb.min_z } else { writable_area.min_z }
+    let z1 = if bb.max_z < writable_area.max_z { bb.max_z } else { writable_area.max_z }
+    if x0 > x1 || y0 > y1 || z0 > z1 {
+        return
+    }
+    let brown = resolver.brown_mushroom
+    let red = resolver.red_mushroom
+    let soul_sand = resolver.blocks.soul_sand
+    let magma = resolver.magma_block
+    loop (wy: i32 = y0) {
+        if wy > y1 { break }
+        loop (wz: i32 = z0) {
+            if wz > z1 { break }
+            loop (wx: i32 = x0) {
+                if wx > x1 { break }
+                let st = r.get_block(wx, wy, wz)
+                if st == brown || st == red {
+                    r.mark_pos_for_post_processing(wx, wy, wz)
+                } else if (st == soul_sand || st == magma) && wy < r.max_y - 1 {
+                    r.mark_pos_for_post_processing(wx, wy + 1, wz)
+                }
+                continue(wx + 1)
+            }
+            continue(wz + 1)
+        }
+        continue(wy + 1)
+    }
+}
+
+/// Rust retains has_placed_spider on the corridor across chunk passes.
+fn ms_corridor_has_spawner(r: Region3x3, piece: StructurePiece) -> bool {
+    let bb = piece.bbox
+    let dir = ms_dir_from_rot(piece.rotation)
+    let len = if dir == Direction.North || dir == Direction.South { bb.z_span() } else { bb.x_span() }
+    // Only the three legal centerline candidates at each support belong to this piece.
+    loop (support: i32 = 2) {
+        if support >= len { break }
+        for i in 0..3 {
+            let (x, y, z) = ms_world_pos(bb, dir, true, 1, 0, support - 1 + i.to_i32())
+            if r.get_block(x, y, z) != r.resolver.blocks.spawner { continue }
+            let pos = xb_math.BlockPos.new(x, y, z)
+            for ci in 0..r.chunks.len() {
+                let .Some(idx) = r.chunks[ci].generated_entity_index(pos) else { continue }
+                let .Some(data) = r.chunks[ci].generated_entities[idx].tag.get_compound("SpawnData") else { continue }
+                let .Some(entity) = data.get_compound("entity") else { continue }
+                if entity.get_str("id") == .Some("minecraft:cave_spider") { return true }
+            }
+        }
+        continue(support + 5)
+    }
+    false
+}
+
+priv fn st_place_decor_step_structures(
+    mut r: Region3x3,
+    step_i: u64,
+    decoration_seed: i64,
+    mut rng: xb_rng.WorldgenRandom,
+    step_starts: [Vec<u64>],
+    starts: [StructureStart264],
+    pack: StructureDataPack,
+    canvas: Option<ChunkCanvas>,
+    cave_canvas: Option<ChunkCanvas>,
+    mut rolls: StructureRolls,
+    mut out: StructureDecorationOutput,
+) {
+    if step_i >= step_starts.len() || r.chunks.len() <= 4u64 {
+        return
+    }
+    let idxs = step_starts[step_i]
+    if idxs.is_empty() {
+        return
+    }
+    let min_bx = r.center_cx << 4
+    let min_bz = r.center_cz << 4
+    let writable_area = BoundingBox.new(
+        min_bx,
+        r.min_y + 1,
+        min_bz,
+        min_bx + 15,
+        r.max_y - 1,
+        min_bz + 15,
+    )
+    let run_start: u64 = 0u64
+    while run_start < idxs.len() {
+        let group_id = starts[idxs[run_start]].structure_id
+        let run_end = run_start + 1u64
+        while run_end < idxs.len() && starts[idxs[run_end]].structure_id == group_id {
+            run_end += 1u64
+        }
+        let group_sidx_opt = pack.structure_idx(group_id)
+        let group_rank: i32 = 0
+        if group_sidx_opt is .Some(gsidx) {
+            let def_step = pack.structures[gsidx].step
+            let def_id = pack.structures[gsidx].id
+            for i in 0u64..pack.structures.len() {
+                if pack.structures[i].step == def_step && st_id_before(pack.structures[i].id, def_id) {
+                    group_rank += 1
+                }
+            }
+        }
+        ft_set_feature_seed_keep_gaussian(mut rng, decoration_seed, group_rank, step_i.to_i32())
+        if group_sidx_opt is .Some(gsidx) {
+            rolls.streams.insert(gsidx, rng)
+        }
+        for ii in run_start..run_end {
+            let st = starts[idxs[ii]]
+            let first_bb = if st.pieces.len() > 0u64 { st.pieces[0].bbox } else { st.bbox }
+            let (ref_cx, _, ref_cz) = first_bb.center()
+            let ref_y = first_bb.min_y
+            let any_hit = false
+            for pi in 0u64..st.pieces.len() {
+                let p = st.pieces[pi]
+                if !p.bbox.intersects_xz(
+                    writable_area.min_x,
+                    writable_area.min_z,
+                    writable_area.max_x,
+                    writable_area.max_z,
+                ) {
+                    continue
+                }
+                if p.bbox.max_y < writable_area.min_y || p.bbox.min_y > writable_area.max_y {
+                    continue
+                }
+                any_hit = true
+                let first = out.chest_markers.len()
+                if lr_is_pool_piece(p) {
+                    st_place_cached_pool_piece_in_region(
+                        mut r,
+                        writable_area,
+                        p,
+                        pack,
+                        st.structure_id,
+                        ref_cx,
+                        ref_y,
+                        ref_cz,
+                        mut rolls,
+                        mut out.chest_markers,
+                    )
+                } else if lr_is_cave_air_piece(p) {
+                    if cave_canvas is .Some(cc) {
+                        if (p.kind is .MineshaftCorridor) && p.variant == 3 {
+                            let placed = ms_corridor_has_spawner(r, p)
+                            ms_place_with_stream(mut r.chunks[4], cc, p, pack, st.structure_id, mut rolls, mut out.chest_markers, placed)
+                        } else {
+                            place_procedural_piece_in_chunk_with_rolls(mut r.chunks[4], cc, p, pack, st.structure_id, mut rolls, mut out.chest_markers)
+                        }
+                        lr_reconcile_section_counts_for_piece(mut r.chunks[4], cc.resolver, p)
+                        st_mark_piece_post_processing_in_region(mut r, cc.resolver, p.bbox, writable_area)
+                    } else if canvas is .Some(c) {
+                        place_procedural_piece_in_chunk_with_rolls(mut r.chunks[4], c, p, pack, st.structure_id, mut rolls, mut out.chest_markers)
+                        lr_reconcile_section_counts_for_piece(mut r.chunks[4], c.resolver, p)
+                        st_mark_piece_post_processing_in_region(mut r, c.resolver, p.bbox, writable_area)
+                    }
+                    if !(p.kind is .MineshaftCorridor) || p.variant == 2 {
+                        seed_structure_chests(mut r.chunks[4], pack, st.structure_id, out.chest_markers.view_of(), first, mut rolls)
+                    }
+                } else if canvas is .Some(c) {
+                    place_procedural_piece_in_chunk_with_rolls(mut r.chunks[4], c, p, pack, st.structure_id, mut rolls, mut out.chest_markers)
+                    st_mark_piece_post_processing_in_region(mut r, c.resolver, p.bbox, writable_area)
+                    seed_structure_chests(mut r.chunks[4], pack, st.structure_id, out.chest_markers.view_of(), first, mut rolls)
+                }
+            }
+            if any_hit {
+                r.chunks[4].dirty = true
+                r.modified_mask = r.modified_mask | (1u16 << 4u16)
+                let kind = structure_kind_from_id(st.structure_id)
+                if !out.placed_kinds.contains(kind) {
+                    out.placed_kinds.push(kind)
+                }
+            }
+        }
+        if group_sidx_opt is .Some(gsidx) {
+            if rolls.streams.lookup(gsidx) is .Some(updated) {
+                rng = updated
+            }
+        }
+        run_start = run_end
+    }
+}

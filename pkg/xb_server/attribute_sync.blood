@@ -1,0 +1,664 @@
+/// Shared attribute specs, evaluation, diff-only wire sync, and non-default
+/// join/track/respawn snapshot helpers for `scale`, `step_height`,
+/// `block_interaction_range`, and `entity_interaction_range`.
+namespace xb_server
+
+@derive(Copy)
+priv struct AttrSyncSpec {
+    fallback_id: i32,
+    default_base: f64,
+    min_val: f64,
+    max_val: f64,
+    creative_bonus: f64,
+    // 0 = none, 1 = block_interaction_range, 2 = entity_interaction_range.
+    creative_kind: u8,
+}
+
+priv struct AttrSyncSnap {
+    base: f64,
+    mods: Vec<xb_proto.AttributeModifierWire>,
+}
+
+priv fn attr_norm_f64(v: f64) -> f64 {
+    if v == 0.0 { 0.0 } else { v }
+}
+
+priv fn attr_f64_same(a: f64, b: f64) -> bool {
+    if a == 0.0 && b == 0.0 {
+        return true
+    }
+    a.to_bits() == b.to_bits()
+}
+
+priv fn attr_wire_op(op: str) -> Option<i32> {
+    if op == "add_value" {
+        .Some(0i32)
+    } else if op == "add_multiplied_base" {
+        .Some(1i32)
+    } else if op == "add_multiplied_total" {
+        .Some(2i32)
+    } else {
+        .None
+    }
+}
+
+priv fn attr_spec_scale() -> AttrSyncSpec {
+    AttrSyncSpec {
+        fallback_id: 30i32,
+        default_base: 1.0,
+        min_val: MIN_SCALE,
+        max_val: MAX_SCALE,
+        creative_bonus: 0.0,
+        creative_kind: 0u8,
+    }
+}
+
+priv fn attr_spec_step_height() -> AttrSyncSpec {
+    AttrSyncSpec {
+        fallback_id: 33i32,
+        default_base: STEP_HEIGHT_DEFAULT,
+        min_val: MIN_STEP_HEIGHT,
+        max_val: MAX_STEP_HEIGHT,
+        creative_bonus: 0.0,
+        creative_kind: 0u8,
+    }
+}
+
+priv fn attr_spec_block_range() -> AttrSyncSpec {
+    AttrSyncSpec {
+        fallback_id: 8i32,
+        default_base: BLOCK_INTERACTION_RANGE_DEFAULT,
+        min_val: 0.0,
+        max_val: BLOCK_INTERACTION_RANGE_MAX,
+        creative_bonus: CREATIVE_BLOCK_INTERACTION_BONUS,
+        creative_kind: 1u8,
+    }
+}
+
+priv fn attr_spec_entity_range() -> AttrSyncSpec {
+    AttrSyncSpec {
+        fallback_id: 13i32,
+        default_base: ENTITY_INTERACTION_RANGE_DEFAULT,
+        min_val: 0.0,
+        max_val: ENTITY_INTERACTION_RANGE_MAX,
+        creative_bonus: CREATIVE_ENTITY_INTERACTION_BONUS,
+        creative_kind: 2u8,
+    }
+}
+
+priv fn attr_spec_movement_speed() -> AttrSyncSpec {
+    AttrSyncSpec {
+        fallback_id: 26i32,
+        default_base: 0.1f32.to_f64(),
+        min_val: 0.0,
+        max_val: 1024.0,
+        creative_bonus: 0.0,
+        creative_kind: 0u8,
+    }
+}
+
+priv fn attr_spec_jump_strength() -> AttrSyncSpec {
+    AttrSyncSpec {
+        fallback_id: 19i32,
+        default_base: 0.42,
+        min_val: 0.0,
+        max_val: 32.0,
+        creative_bonus: 0.0,
+        creative_kind: 0u8,
+    }
+}
+
+priv fn attr_sync_spec(attr: str) -> Option<AttrSyncSpec> {
+    if attr == "scale" {
+        .Some(attr_spec_scale())
+    } else if attr == "step_height" {
+        .Some(attr_spec_step_height())
+    } else if attr == "block_interaction_range" {
+        .Some(attr_spec_block_range())
+    } else if attr == "entity_interaction_range" {
+        .Some(attr_spec_entity_range())
+    } else if attr == "movement_speed" {
+        .Some(attr_spec_movement_speed())
+    } else if attr == "jump_strength" {
+        .Some(attr_spec_jump_strength())
+    } else {
+        .None
+    }
+}
+
+priv fn attr_creative_ids(creative_kind: u8) -> (str, str) {
+    if creative_kind == 1u8 {
+        ("minecraft:creative_mode_block_range", "creative_mode_block_range")
+    } else if creative_kind == 2u8 {
+        ("minecraft:creative_mode_entity_range", "creative_mode_entity_range")
+    } else {
+        ("", "")
+    }
+}
+
+priv fn attr_has_mod_id(mods: [xb_proto.AttributeModifierWire], id: str) -> bool {
+    for i in 0..mods.len() {
+        if mods[i].id == id {
+            return true
+        }
+    }
+    false
+}
+
+priv fn attr_mods_equal(
+    a: [xb_proto.AttributeModifierWire],
+    b: [xb_proto.AttributeModifierWire],
+) -> bool {
+    let n = a.len()
+    if n != b.len() {
+        return false
+    }
+    if n == 0u64 {
+        return true
+    }
+    if n == 1u64 {
+        return a[0].id == b[0].id
+            && a[0].op == b[0].op
+            && attr_f64_same(a[0].amount, b[0].amount)
+    }
+    let used: Vec<bool> = Vec.with_capacity(n)
+    for _ in 0..n {
+        used.push(false)
+    }
+    for i in 0..n {
+        let matched = false
+        for j in 0..n {
+            if !used[j]
+                && a[i].id == b[j].id
+                && a[i].op == b[j].op
+                && attr_f64_same(a[i].amount, b[j].amount)
+            {
+                used[j] = true
+                matched = true
+                break
+            }
+        }
+        if !matched {
+            return false
+        }
+    }
+    true
+}
+
+priv fn attr_push_wire_mod_entry(
+    srv: ServerState,
+    key: str,
+    prefix_len: u64,
+    creative_full: str,
+    creative_bare: str,
+    mut mods: Vec<xb_proto.AttributeModifierWire>,
+) -> bool {
+    let mid = key[prefix_len..key.len()].clone()
+    let is_creative = !creative_full.is_empty()
+        && (mid == creative_full || (!creative_bare.is_empty() && mid == creative_bare))
+    if srv.stage7.attr_modifiers.get_view(key) is .Some(pair) {
+        if attr_wire_op(pair.0) is .Some(op_wire) && std.f64.is_finite(pair.1) {
+            mods.push(xb_proto.AttributeModifierWire {
+                id: mid,
+                amount: attr_norm_f64(pair.1),
+                op: op_wire,
+            })
+        }
+    }
+    is_creative
+}
+
+priv fn attr_append_ench_mods(
+    srv: ServerState,
+    s: Session,
+    full_name: str,
+    mut mods: Vec<xb_proto.AttributeModifierWire>,
+) {
+    let ench = attr_modifier_list(srv, s, full_name)
+    for i in 0..ench.len() {
+        if std.f64.is_finite(ench[i].amount) && !attr_has_mod_id(mods.view_of(), ench[i].id) {
+            mods.push(xb_proto.AttributeModifierWire {
+                id: ench[i].id.clone(),
+                amount: attr_norm_f64(ench[i].amount),
+                op: ench[i].op,
+            })
+        }
+    }
+}
+
+/// Evaluates a synced player attribute combining stored base value, `/attribute`
+/// modifiers, optional transient creative bonus (without double-applying an
+/// explicit creative modifier), and equipment enchantment modifiers.
+priv fn attr_effective_for_session(
+    srv: ServerState,
+    s: Session,
+    short_name: str,
+    sp: AttrSyncSpec,
+) -> f64 {
+    let raw_base = if srv.stage7.player_attributes.is_empty() {
+        sp.default_base
+    } else {
+        srv.stage7.player_attributes.lookup(s7_attr_key(s.entity_id, short_name)) ?? sp.default_base
+    }
+    let base = if std.f64.is_finite(raw_base) { raw_base } else { sp.default_base }
+    let has_creative_mod = false
+    let add_sum = 0.0
+    let mult_base = 0.0
+    let mult_total = 1.0
+    if !srv.stage7.attr_modifiers.is_empty() {
+        let prefix = "${s7_attr_key(s.entity_id, short_name)}|"
+        let (creative_full, creative_bare) = attr_creative_ids(sp.creative_kind)
+        let creative_full_key = if creative_full.is_empty() { "" } else { "$prefix$creative_full" }
+        let creative_bare_key = if creative_bare.is_empty() { "" } else { "$prefix$creative_bare" }
+        let keys = srv.stage7.attr_modifiers.keys_view()
+        for i in 0..keys.len() {
+            let k = keys[i]
+            if k.starts_with(prefix) {
+                if !creative_full_key.is_empty()
+                    && (k == creative_full_key || (!creative_bare_key.is_empty() && k == creative_bare_key))
+                {
+                    has_creative_mod = true
+                }
+                if srv.stage7.attr_modifiers.get_view(k) is .Some(pair) {
+                    let amt = pair.1
+                    if std.f64.is_finite(amt) {
+                        if attr_wire_op(pair.0) is .Some(op_wire) {
+                            if op_wire == 0i32 {
+                                add_sum += amt
+                            } else if op_wire == 1i32 {
+                                mult_base += amt
+                            } else {
+                                mult_total *= (1.0 + amt)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let creative = s.vitals.gamemode == .Creative
+    if creative && !has_creative_mod && sp.creative_bonus != 0.0 {
+        add_sum += sp.creative_bonus
+    }
+    if ws_has_equipment_enchants(s) {
+        let ench = attr_modifier_list(srv, s, "minecraft:$short_name")
+        for i in 0..ench.len() {
+            let amt = ench[i].amount
+            if std.f64.is_finite(amt) {
+                if ench[i].op == 0i32 {
+                    add_sum += amt
+                } else if ench[i].op == 1i32 {
+                    mult_base += amt
+                } else {
+                    mult_total *= (1.0 + amt)
+                }
+            }
+        }
+    }
+    let eff = ((base + add_sum) * (1.0 + mult_base)) * mult_total
+    let fallback = ir_clamp_finite(
+        sp.default_base + (if creative { sp.creative_bonus } else { 0.0 }),
+        sp.min_val,
+        sp.max_val,
+        sp.default_base,
+    )
+    ir_clamp_finite(eff, sp.min_val, sp.max_val, fallback)
+}
+
+/// Captures the authoritative wire snapshot for one synced attribute,
+/// preserving stored modifiers, transient creative reach bonus (without
+/// duplicating an explicit modifier), and equipment enchantment modifiers.
+priv fn attr_synced_snapshot(
+    srv: ServerState,
+    eid: i32,
+    a: str,
+    sp: AttrSyncSpec,
+) -> AttrSyncSnap {
+    let base_key = s7_attr_key(eid, a)
+    let raw_base = if srv.stage7.player_attributes.is_empty() {
+        sp.default_base
+    } else {
+        srv.stage7.player_attributes.lookup(base_key) ?? sp.default_base
+    }
+    let base = attr_norm_f64(ir_clamp_finite(raw_base, sp.min_val, sp.max_val, sp.default_base))
+    let mods: Vec<xb_proto.AttributeModifierWire> = []
+    let has_creative_mod = false
+    let (creative_full, creative_bare) = attr_creative_ids(sp.creative_kind)
+    if !srv.stage7.attr_modifiers.is_empty() {
+        let prefix = "$base_key|"
+        let plen = prefix.len()
+        let keys = srv.stage7.attr_modifiers.keys_view()
+        for i in 0..keys.len() {
+            let k = keys[i]
+            if k.starts_with(prefix) {
+                if attr_push_wire_mod_entry(srv, k, plen, creative_full, creative_bare, mut mods) {
+                    has_creative_mod = true
+                }
+            }
+        }
+    }
+    if find_conn_by_entity_id(srv, eid) is .Some(cid) {
+        if srv.sessions.get_view(cid) is .Some(s) {
+            if a == "movement_speed" {
+                if xb_player.amplifier_of(s.vitals.effects, .Speed) is .Some(amp) {
+                    if !attr_has_mod_id(mods.view_of(), "minecraft:effect.speed") {
+                        let lvl = amp.to_i32() + 1
+                        mods.push(xb_proto.AttributeModifierWire {
+                            id: "minecraft:effect.speed",
+                            amount: 0.2 * lvl.to_f64(),
+                            op: 2i32,
+                        })
+                    }
+                }
+                if xb_player.amplifier_of(s.vitals.effects, .Slowness) is .Some(amp) {
+                    if !attr_has_mod_id(mods.view_of(), "minecraft:effect.slowness") {
+                        let lvl = amp.to_i32() + 1
+                        mods.push(xb_proto.AttributeModifierWire {
+                            id: "minecraft:effect.slowness",
+                            amount: -0.15 * lvl.to_f64(),
+                            op: 2i32,
+                        })
+                    }
+                }
+            }
+            if s.vitals.gamemode == .Creative && !has_creative_mod && sp.creative_bonus != 0.0 {
+                mods.push(xb_proto.AttributeModifierWire {
+                    id: creative_full.clone(),
+                    amount: sp.creative_bonus,
+                    op: 0i32,
+                })
+            }
+            if ws_has_equipment_enchants(s) {
+                attr_append_ench_mods(srv, s, "minecraft:$a", mut mods)
+            }
+        }
+    }
+    AttrSyncSnap { base, mods: move mods }
+}
+
+/// Sends a single-attribute `UpdateAttributes` packet only when `before` and
+/// `after` differ, skipping non-living entities (vehicles, item frames, etc.).
+priv fn attr_send_synced_if_changed(
+    mut srv: ServerState,
+    eid: i32,
+    a: str,
+    fallback_id: i32,
+    before: AttrSyncSnap,
+    move after: AttrSyncSnap,
+) needs { xb_net.NetTransport } {
+    if attr_f64_same(before.base, after.base)
+        && attr_mods_equal(before.mods.view_of(), after.mods.view_of())
+    {
+        return
+    }
+    let attr_id = attr_id_or(srv, "minecraft:$a", fallback_id)
+    let base = after.base
+    let mods = move after.mods
+    let props: Vec<xb_proto.AttributeSnapshot> = Vec.with_capacity(1u64)
+    props.push(xb_proto.AttributeSnapshot {
+        attr_id,
+        base,
+        modifiers: move mods,
+    })
+    if find_conn_by_entity_id(srv, eid) is .Some(cid) {
+        srv.writer.clear()
+        xb_proto.UpdateAttributes {
+            entity_id: eid,
+            properties: move props,
+        }.encode(mut srv.writer)
+        tr_broadcast_to_trackers_and_conn(mut srv, eid, cid, xb_proto.PLAY_CB_UPDATE_ATTRIBUTES)
+        return
+    }
+    let ueid = eid.cast_unsigned()
+    if srv.stage8.mobs.kind_of(ueid) is .Some(kind) {
+        if s8_has_living_wire_data(kind) {
+            srv.writer.clear()
+            xb_proto.UpdateAttributes {
+                entity_id: eid,
+                properties: move props,
+            }.encode(mut srv.writer)
+            tr_broadcast_to_trackers(mut srv, eid, xb_proto.PLAY_CB_UPDATE_ATTRIBUTES)
+        }
+        return
+    }
+    if ir_find_extra_index(srv, eid) is .Some(idx) {
+        let ek = srv.stage8.extras[idx].kind
+        if ek == S8_EXTRA_ARMOR_STAND || ek == S8_EXTRA_MANNEQUIN
+            || ek == S8_EXTRA_SLIME || ek == S8_EXTRA_MAGMA_CUBE
+        {
+            srv.writer.clear()
+            xb_proto.UpdateAttributes {
+                entity_id: eid,
+                properties: move props,
+            }.encode(mut srv.writer)
+            tr_broadcast_to_trackers(mut srv, eid, xb_proto.PLAY_CB_UPDATE_ATTRIBUTES)
+        }
+    }
+}
+
+priv fn attr_finish_nondefault_synced(
+    srv: ServerState,
+    s: Session,
+    short_name: str,
+    sp: AttrSyncSpec,
+    has_bases: bool,
+    has_ench: bool,
+    has_creative: bool,
+    move mods: Vec<xb_proto.AttributeModifierWire>,
+    mut props: Vec<xb_proto.AttributeSnapshot>,
+) {
+    let raw_base = if has_bases {
+        srv.stage7.player_attributes.lookup(s7_attr_key(s.entity_id, short_name)) ?? sp.default_base
+    } else {
+        sp.default_base
+    }
+    let base = attr_norm_f64(ir_clamp_finite(raw_base, sp.min_val, sp.max_val, sp.default_base))
+    if has_ench {
+        attr_append_ench_mods(srv, s, "minecraft:$short_name", mut mods)
+    }
+    if attr_f64_same(base, sp.default_base) && mods.is_empty() {
+        return
+    }
+    if s.vitals.gamemode == .Creative && sp.creative_bonus != 0.0 && !has_creative {
+        let (creative_full, _) = attr_creative_ids(sp.creative_kind)
+        mods.push(xb_proto.AttributeModifierWire {
+            id: creative_full.clone(),
+            amount: sp.creative_bonus,
+            op: 0i32,
+        })
+    }
+    props.push(xb_proto.AttributeSnapshot {
+        attr_id: attr_id_or(srv, "minecraft:$short_name", sp.fallback_id),
+        base,
+        modifiers: move mods,
+    })
+}
+
+/// Appends any non-default synced attributes for join, track, and respawn
+/// packets in a single modifier-map pass with a zero-scan, zero-alloc fast path.
+priv fn attr_push_nondefault_synced(
+    srv: ServerState,
+    s: Session,
+    mut props: Vec<xb_proto.AttributeSnapshot>,
+) {
+    let has_bases = !srv.stage7.player_attributes.is_empty()
+    let has_mods = !srv.stage7.attr_modifiers.is_empty()
+    let has_ench = ws_has_equipment_enchants(s)
+    if !has_bases && !has_mods && !has_ench {
+        return
+    }
+    let mods0: Vec<xb_proto.AttributeModifierWire> = []
+    let mods1: Vec<xb_proto.AttributeModifierWire> = []
+    let mods2: Vec<xb_proto.AttributeModifierWire> = []
+    let mods3: Vec<xb_proto.AttributeModifierWire> = []
+    let mods4: Vec<xb_proto.AttributeModifierWire> = []
+    let has_creative_2 = false
+    let has_creative_3 = false
+    if has_mods {
+        let eid = s.entity_id
+        let eid_prefix = "$eid:"
+        let p0 = "$eid:scale|"
+        let p1 = "$eid:step_height|"
+        let p2 = "$eid:block_interaction_range|"
+        let p3 = "$eid:entity_interaction_range|"
+        let p4 = "$eid:jump_strength|"
+        let (cf2, cb2) = attr_creative_ids(1u8)
+        let (cf3, cb3) = attr_creative_ids(2u8)
+        let keys = srv.stage7.attr_modifiers.keys_view()
+        for i in 0..keys.len() {
+            let k = keys[i]
+            if !k.starts_with(eid_prefix) {
+                continue
+            }
+            if k.starts_with(p0) {
+                let _ = attr_push_wire_mod_entry(srv, k, p0.len(), "", "", mut mods0)
+            } else if k.starts_with(p1) {
+                let _ = attr_push_wire_mod_entry(srv, k, p1.len(), "", "", mut mods1)
+            } else if k.starts_with(p2) {
+                if attr_push_wire_mod_entry(srv, k, p2.len(), cf2, cb2, mut mods2) {
+                    has_creative_2 = true
+                }
+            } else if k.starts_with(p3) {
+                if attr_push_wire_mod_entry(srv, k, p3.len(), cf3, cb3, mut mods3) {
+                    has_creative_3 = true
+                }
+            } else if k.starts_with(p4) {
+                let _ = attr_push_wire_mod_entry(srv, k, p4.len(), "", "", mut mods4)
+            }
+        }
+    }
+    attr_finish_nondefault_synced(srv, s, "scale", attr_spec_scale(), has_bases, has_ench, false, move mods0, mut props)
+    attr_finish_nondefault_synced(srv, s, "step_height", attr_spec_step_height(), has_bases, has_ench, false, move mods1, mut props)
+    attr_finish_nondefault_synced(srv, s, "block_interaction_range", attr_spec_block_range(), has_bases, has_ench, has_creative_2, move mods2, mut props)
+    attr_finish_nondefault_synced(srv, s, "entity_interaction_range", attr_spec_entity_range(), has_bases, has_ench, has_creative_3, move mods3, mut props)
+    attr_finish_nondefault_synced(srv, s, "jump_strength", attr_spec_jump_strength(), has_bases, has_ench, false, move mods4, mut props)
+}
+
+/// Current attribute value including transient modifiers.
+priv fn s7_attr_value(srv: ServerState, eid: i32, a: str) -> f64 {
+    let base_key = s7_attr_key(eid, a)
+    let base = if srv.stage7.player_attributes.is_empty() {
+        s7_attr_default(srv, eid, a)
+    } else {
+        srv.stage7.player_attributes.lookup(base_key) ?? s7_attr_default(srv, eid, a)
+    }
+    if srv.stage7.attr_modifiers.is_empty() {
+        return base
+    }
+    let prefix = "$base_key|"
+    let keys = srv.stage7.attr_modifiers.keys_view()
+    let add_sum = 0.0
+    let mult_base = 0.0
+    let mult_total = 1.0
+    for i in 0..keys.len() {
+        let k = keys[i]
+        if k.starts_with(prefix) {
+            if srv.stage7.attr_modifiers.get_view(k) is .Some(pair) {
+                if attr_wire_op(pair.0) is .Some(op_wire) {
+                    if op_wire == 0i32 {
+                        add_sum += pair.1
+                    } else if op_wire == 1i32 {
+                        mult_base += pair.1
+                    } else {
+                        mult_total *= (1.0 + pair.1)
+                    }
+                }
+            }
+        }
+    }
+    ((base + add_sum) * (1.0 + mult_base)) * mult_total
+}
+
+priv fn attr_effective_for_entity(
+    srv: ServerState,
+    eid: i32,
+    a: str,
+    sp: AttrSyncSpec,
+) -> f64 {
+    if find_conn_by_entity_id(srv, eid) is .Some(cid) {
+        if srv.sessions.get_view(cid) is .Some(s) {
+            return attr_effective_for_session(srv, s, a, sp)
+        }
+    }
+    ir_clamp_finite(s7_attr_value(srv, eid, a), sp.min_val, sp.max_val, sp.default_base)
+}
+
+priv fn attr_apply_max_health(mut srv: ServerState, eid: i32, v: f64) {
+    let nv = if v < 1.0 { 1.0f32 } else { v.to_f32() }
+    if find_conn_by_entity_id(srv, eid) is .Some(cid) {
+        if srv.sessions.remove(cid) is .Some(s) {
+            s.vitals.max_health = nv
+            if s.vitals.health > s.vitals.max_health {
+                s.vitals.health = s.vitals.max_health
+            }
+            sync_session_to_entity_table(mut srv, s)
+            srv.sessions.insert(cid, move s)
+        }
+    } else if srv.stage8.mobs.row_of(eid.cast_unsigned()) is .Some(row) {
+        if row < srv.stage8.mobs.hot.len() {
+            let hot = srv.stage8.mobs.hot.view_of_mut()
+            hot.max_hp[row] = nv
+            if hot.hp[row] > nv {
+                hot.hp[row] = nv
+            }
+        }
+    }
+}
+
+priv fn attr_begin_synced_mutation(
+    srv: ServerState,
+    eid: i32,
+    a: str,
+    sync_spec: Option<AttrSyncSpec>,
+) -> Option<AttrSyncSnap> {
+    match sync_spec {
+        .Some(sp) => .Some(attr_synced_snapshot(srv, eid, a, sp)),
+        .None => .None,
+    }
+}
+
+priv fn attr_finish_synced_mutation(
+    mut srv: ServerState,
+    eid: i32,
+    a: str,
+    sync_spec: Option<AttrSyncSpec>,
+    before: Option<AttrSyncSnap>,
+) needs { xb_net.NetTransport } {
+    if sync_spec is .Some(sp) && before is .Some(prev) {
+        let after = attr_synced_snapshot(srv, eid, a, sp)
+        attr_send_synced_if_changed(mut srv, eid, a, sp.fallback_id, prev, move after)
+    }
+}
+
+priv fn ws_push_ench_attr(
+    srv: ServerState,
+    s: Session,
+    name: str,
+    fallback_id: i32,
+    base: f64,
+    mut props: Vec<xb_proto.AttributeSnapshot>,
+) {
+    let snap = attr_snapshot(srv, s, name, attr_id_or(srv, name, fallback_id), base)
+    if !snap.modifiers.is_empty() {
+        props.push(move snap)
+    }
+}
+
+priv fn ws_push_ench_attrs(
+    srv: ServerState,
+    s: Session,
+    mut props: Vec<xb_proto.AttributeSnapshot>,
+) {
+    if !ws_has_equipment_enchants(s) {
+        return
+    }
+    ws_push_ench_attr(srv, s, "minecraft:burning_time", 10, 1.0, mut props)
+    ws_push_ench_attr(srv, s, "minecraft:explosion_knockback_resistance", 12, 0.0, mut props)
+    ws_push_ench_attr(srv, s, "minecraft:mining_efficiency", 24, 0.0, mut props)
+    ws_push_ench_attr(srv, s, "minecraft:movement_efficiency", 25, 0.0, mut props)
+    ws_push_ench_attr(srv, s, "minecraft:oxygen_bonus", 28, 0.0, mut props)
+    ws_push_ench_attr(srv, s, "minecraft:sneaking_speed", 31, 0.3, mut props)
+    ws_push_ench_attr(srv, s, "minecraft:submerged_mining_speed", 34, 0.2, mut props)
+    ws_push_ench_attr(srv, s, "minecraft:sweeping_damage_ratio", 35, 0.0, mut props)
+    ws_push_ench_attr(srv, s, "minecraft:water_movement_efficiency", 37, 0.0, mut props)
+}

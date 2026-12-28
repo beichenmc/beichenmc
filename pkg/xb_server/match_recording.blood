@@ -1,0 +1,1106 @@
+/// Bounded, zero-idle-cost match replay recorder (`BCRP v7` / `BCAR v7`) owned by
+/// `xb_server.ServerState.match_recorder`.
+///
+/// Design invariants:
+/// - `MatchRecorder.new()` allocates nothing and `match_record_tick` returns on a single
+///   `Option.is_none()` branch when idle.
+/// - All retained data is owned on the host heap and strictly bounded by hard caps to
+///   protect the 20 TPS tick loop from excess snapshots, markers, deltas, or archive churn.
+/// - `host.replay.<id>.result` reports `ok:<safe relative path>` strictly after real
+///   `xb_replay.bc_encode_raw`, RFC 1952 gzip compression, atomic `.partial` write, fsync,
+///   rename, and readback stat verification succeed.
+namespace xb_server
+
+pub const MR_DATA_VERSION: u32 = 5141u32
+
+// Hard per-match record caps (aligned with the wire reader limits).
+pub const MR_MAX_DELTAS: u64 = 1048576u64
+pub const MR_MAX_POSES: u64 = 4194304u64
+pub const MR_MAX_EVENTS: u64 = 1048576u64
+pub const MR_MAX_PROJECTILES: u64 = 524288u64
+pub const MR_MAX_MOBS: u64 = 2097152u64
+pub const MR_MAX_MARKERS: u64 = 4096u64
+pub const MR_MAX_MARKER_STR_LEN: u64 = 256u64
+pub const MR_MAX_MARKER_TOTAL_BYTES: u64 = 2097152u64
+pub const MR_MAX_ITEM_META: u64 = 4096u64
+pub const MR_MAX_INV_DELTAS: u64 = 1048576u64
+pub const MR_MAX_HUD_DELTAS: u64 = 1048576u64
+pub const MR_MAX_ROSTER: u64 = 512u64
+pub const MR_INV_SLOTS: u64 = 41u64
+
+// Runtime protection caps guarding tick latency and heap usage.
+pub const MR_MAX_ACTIVE_RECORDINGS: u64 = 32u64
+pub const MR_MAX_PENDING_FINISH: u64 = 16u64
+pub const MR_MAX_PENDING_DELETE: u64 = 32u64
+pub const MR_MAX_ID_LEN: u64 = 128u64
+pub const MR_MAX_MODE_LEN: u64 = 32u64
+pub const MR_MAX_META_LEN: u64 = 65536u64
+pub const MR_MIN_HALF_SIZE: u16 = 16u16
+pub const MR_MAX_HALF_SIZE: u16 = 16384u16
+pub const MR_MAX_ARENA_CHUNKS: u64 = 8192u64
+pub const MR_MAX_ARENA_SECTIONS: u64 = 131072u64
+pub const MR_MAX_RECORDED_WORLDS: u64 = 3u64
+pub const MR_MAX_SHADOW_CHUNKS: u64 = 32u64
+pub const MR_MAX_SHADOW_SECTIONS: u64 = 256u64
+pub const MR_MAX_CHUNKS_SCANNED_PER_TICK: u64 = 4u64
+pub const MR_MAX_SHADOW_DELTAS_PER_TICK: u64 = 512u64
+pub const MR_MAX_PLAYERS_PER_TICK: u64 = 256u64
+pub const MR_MAX_PROJECTILES_PER_TICK: u64 = 128u64
+pub const MR_MAX_MOBS_PER_TICK: u64 = 256u64
+pub const MR_MOB_SAMPLE_INTERVAL: u64 = 2u64
+
+// Logical replay dimension slots (BCRP v5+).
+pub const MR_DIM_OVERWORLD: u8 = 0u8
+pub const MR_DIM_NETHER: u8 = 1u8
+pub const MR_DIM_END: u8 = 2u8
+pub const MR_DIM_LOBBY: u8 = 3u8
+
+// PoseSample bit flags (BCRP v7 contract).
+pub const MR_POSE_ALIVE: u16 = 1u16
+pub const MR_POSE_SPECTATOR: u16 = 2u16
+pub const MR_POSE_SNEAKING: u16 = 4u16
+pub const MR_POSE_SPRINTING: u16 = 8u16
+pub const MR_POSE_SWINGING: u16 = 16u16
+pub const MR_POSE_USING_ITEM: u16 = 32u16
+pub const MR_POSE_ON_FIRE: u16 = 64u16
+pub const MR_POSE_ON_GROUND: u16 = 128u16
+pub const MR_POSE_USING_OFFHAND: u16 = 256u16
+pub const MR_POSE_HURT: u16 = 512u16
+pub const MR_POSE_DIM_SHIFT: u16 = 10u16
+pub const MR_POSE_DIM_MASK: u16 = 3072u16
+pub const MR_POSE_RIDING: u16 = 4096u16
+
+// MobSample bit flags (BCRP v7 contract).
+pub const MR_MOB_HURT: u8 = 1u8
+pub const MR_MOB_BABY: u8 = 2u8
+pub const MR_MOB_ON_FIRE: u8 = 4u8
+pub const MR_MOB_DEAD: u8 = 8u8
+pub const MR_MOB_PADDLE_LEFT: u8 = 16u8
+pub const MR_MOB_PADDLE_RIGHT: u8 = 32u8
+
+// ItemMetaEntry bit flags (BCRP v6+).
+pub const MR_ITEM_META_GLINT: u8 = 1u8
+
+// Sentinel meaning environment / no actor for Damage.attacker or Death.killer.
+pub const MR_NO_ACTOR: u16 = 65535u16
+
+priv struct MrBorderState {
+    valid: bool,
+    center_x: f32,
+    center_z: f32,
+    size: f32,
+}
+
+priv struct MrPlayerShadow {
+    slot: u16,
+    spectating: bool,
+    has_state: bool,
+    last_hp: f32,
+    last_abs: f32,
+    last_dead: bool,
+    last_hurt_invuln: u8,
+    last_ticks_since_attack: u32,
+    has_inv: bool,
+    last_inv_state_id: i32,
+    last_inv: Vec<xb_replay.BcItemSlot>,
+    has_hud: bool,
+    last_hud: xb_replay.BcHudState,
+}
+
+priv struct MrShadowSection {
+    sy: i8,
+    voxels: Vec<u16>,
+}
+
+priv struct MrShadowChunk {
+    key: str,
+    dim_code: u8,
+    cx: i32,
+    cz: i32,
+    sections: Vec<MrShadowSection>,
+    last_scan_tick: u64,
+}
+
+priv struct MrPendingFinish {
+    owner: str,
+    safe_owner: str,
+    result_id: str,
+    safe_id: str,
+    safe_mode: str,
+    file: xb_replay.BcReplayFile,
+    arena_missing: bool,
+}
+
+priv struct MrPendingDelete {
+    owner: str,
+    safe_owner: str,
+    result_id: str,
+    safe_id: str,
+}
+
+priv struct MrRecordedWorld {
+    dim_code: u8,
+    rdim: u8,
+    world_key: str,
+    min_y: i32,
+    max_y: i32,
+    seed: i64,
+}
+
+priv struct MrActiveRecording {
+    owner: str,
+    safe_owner: str,
+    result_id: str,
+    safe_id: str,
+    safe_mode: str,
+    worlds: Vec<MrRecordedWorld>,
+    world_index_by_dim: Map<u8, u64>,
+    world_index_by_rdim: Map<u8, u64>,
+    start_tick: u64,
+    started_at_ms: u64,
+    origin_x: i32,
+    origin_z: i32,
+    half_size: u16,
+    min_x: i32,
+    max_x: i32,
+    min_z: i32,
+    max_z: i32,
+    seed_only: bool,
+    seeds: [i64; 3],
+    participant_filter: bool,
+    participants: Set<str>,
+    blocked_participants: Set<str>,
+    roster: Vec<xb_replay.BcRosterEntry>,
+    slot_by_uuid: Map<str, u16>,
+    player_shadows: Map<u64, MrPlayerShadow>,
+    deltas: Vec<xb_replay.BcBlockDelta>,
+    poses: Vec<xb_replay.BcPoseSample>,
+    events: Vec<xb_replay.BcReplayEvent>,
+    projectiles: Vec<xb_replay.BcProjectileSample>,
+    mobs: Vec<xb_replay.BcMobSample>,
+    markers: Vec<xb_replay.BcReplayMarker>,
+    marker_bytes: u64,
+    marker_overflow: bool,
+    delta_overflow: bool,
+    item_meta: Vec<xb_replay.BcItemMetaEntry>,
+    item_meta_index: Map<str, u16>,
+    inv_deltas: Vec<xb_replay.BcInvDelta>,
+    hud_deltas: Vec<xb_replay.BcHudDelta>,
+    meta_json: str,
+    last_border: Vec<MrBorderState>,
+    arena_chunks: Vec<xb_replay.BcArenaChunk>,
+    captured_chunk_keys: Set<str>,
+    arena_section_count: u64,
+    arena_incomplete: bool,
+    arena_dropped_chunks: u64,
+    arena_gap_recorded: bool,
+    shadow_chunks: Map<str, MrShadowChunk>,
+    shadow_order: Vec<str>,
+    shadow_section_count: u64,
+    last_mutation_epoch: u64,
+    scan_epoch_target: u64,
+    scan_cursor: u64,
+    chunk_baseline_captured: bool,
+    has_sampled: bool,
+    last_sample_tick: u64,
+    cap_warned_poses: bool,
+    cap_warned_events: bool,
+}
+
+/// Server-owned match replay recorder supporting multiple concurrent active recordings
+/// keyed by `(owner, id)` per named world, plus bounded deferred finish/delete queues
+/// flushed in `match_record_flush`.
+pub struct MatchRecorder {
+    priv active: Vec<MrActiveRecording>,
+    priv pending_finish: Vec<MrPendingFinish>,
+    priv pending_delete: Vec<MrPendingDelete>,
+    pub completed_count: u64,
+    pub failed_count: u64,
+    pub discarded_count: u64,
+    pub deleted_count: u64,
+    pub dropped_count: u64,
+    pub last_written_path: str,
+    pub last_error: str,
+}
+
+/// Constructs an idle `MatchRecorder` with zero heap allocations.
+pub fn MatchRecorder.new() -> MatchRecorder {
+    MatchRecorder {
+        active: [],
+        pending_finish: [],
+        pending_delete: [],
+        completed_count: 0u64,
+        failed_count: 0u64,
+        discarded_count: 0u64,
+        deleted_count: 0u64,
+        dropped_count: 0u64,
+        last_written_path: "",
+        last_error: "",
+    }
+}
+
+pub fn MatchRecorder.is_active(mr: MatchRecorder) -> bool {
+    !mr.active.is_empty()
+}
+
+pub fn MatchRecorder.active_count(mr: MatchRecorder) -> u64 {
+    mr.active.len()
+}
+
+pub fn MatchRecorder.pending_count(mr: MatchRecorder) -> u64 {
+    mr.pending_finish.len()
+}
+
+pub fn MatchRecorder.pending_delete_count(mr: MatchRecorder) -> u64 {
+    mr.pending_delete.len()
+}
+
+pub fn MatchRecorder.has_active(mr: MatchRecorder, owner: str, id: str) -> bool {
+    let trimmed = id.trim()
+    for i in 0u64..mr.active.len() {
+        if mr.active.get_view(i) is .Some(rec) {
+            if rec.owner == owner && rec.result_id == trimmed {
+                return true
+            }
+        }
+    }
+    false
+}
+
+pub fn MatchRecorder.active_id(mr: MatchRecorder) -> str {
+    if mr.active.get_view(0u64) is .Some(rec) {
+        rec.safe_id.clone()
+    } else {
+        ""
+    }
+}
+
+pub fn MatchRecorder.active_owner(mr: MatchRecorder) -> str {
+    if mr.active.get_view(0u64) is .Some(rec) {
+        rec.owner.clone()
+    } else {
+        ""
+    }
+}
+
+pub fn MatchRecorder.active_mode(mr: MatchRecorder) -> str {
+    if mr.active.get_view(0u64) is .Some(rec) {
+        rec.safe_mode.clone()
+    } else {
+        ""
+    }
+}
+
+pub fn MatchRecorder.active_world(mr: MatchRecorder) -> str {
+    if mr.active.get_view(0u64) is .Some(rec) {
+        if rec.worlds.get_view(0u64) is .Some(w) {
+            return w.world_key.clone()
+        }
+    }
+    ""
+}
+
+pub fn MatchRecorder.active_worlds(mr: MatchRecorder) -> Vec<str> {
+    let out: Vec<str> = []
+    if mr.active.get_view(0u64) is .Some(rec) {
+        for i in 0u64..rec.worlds.len() {
+            out.push(rec.worlds[i].world_key.clone())
+        }
+    }
+    out
+}
+
+priv fn mr_clamp_half_size(raw: u16) -> u16 {
+    if raw < MR_MIN_HALF_SIZE {
+        MR_MIN_HALF_SIZE
+    } else if raw > MR_MAX_HALF_SIZE {
+        MR_MAX_HALF_SIZE
+    } else {
+        raw
+    }
+}
+
+priv fn mr_clamp_i32_from_i64(v: i64) -> i32 {
+    if v < -2147483648i64 {
+        -2147483648i32
+    } else if v > 2147483647i64 {
+        2147483647i32
+    } else {
+        v.to_i32()
+    }
+}
+
+priv fn mr_clamp_meta_json(raw: str) -> str {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return ""
+    }
+    if trimmed.len() <= MR_MAX_META_LEN {
+        return xb_api.own_str(trimmed)
+    }
+    // Truncate cleanly only when oversized; do not retain unbounded plugin JSON.
+    let end = trimmed.floor_char_boundary(MR_MAX_META_LEN)
+    xb_api.own_str(trimmed[0..end])
+}
+
+priv fn mr_clamp_marker_str(raw: str) -> str {
+    if raw.len() <= MR_MAX_MARKER_STR_LEN {
+        return xb_api.own_str(raw)
+    }
+    let end = raw.floor_char_boundary(MR_MAX_MARKER_STR_LEN)
+    xb_api.own_str(raw[0..end])
+}
+
+priv fn mr_rel_tick(rec: MrActiveRecording, server_tick: u64) -> u32 {
+    let diff = if server_tick >= rec.start_tick { server_tick - rec.start_tick } else { 0u64 }
+    if diff > 4294967295u64 { 4294967295u32 } else { diff.to_u32() }
+}
+
+priv fn mr_participant_key(raw: str) -> str {
+    let clean = mr_clamp_marker_str(raw.trim())
+    if clean.is_empty() {
+        return ""
+    }
+    ascii_lower_str(clean.trim())
+}
+
+priv fn mr_json_field_opt(c: std.json.Cursor, key: str) -> Option<std.json.Cursor> {
+    try { c.get_field(key)? } catch { std.json.Bad { .. } => .None }
+}
+
+priv fn mr_json_kind(c: std.json.Cursor) -> std.json.Kind {
+    try { c.kind()? } catch { std.json.Bad { .. } => .Null }
+}
+
+priv fn mr_json_str_opt(c: std.json.Cursor) -> Option<str> {
+    try { .Some(c.as_str()?) } catch { std.json.Bad { .. } => .None }
+}
+
+priv fn mr_json_next_elem(mut c: std.json.Cursor) -> Option<std.json.Cursor> {
+    try { c.next_elem()? } catch { std.json.Bad { .. } => .None }
+}
+
+priv fn mr_parse_roster_names(raw: str) -> Option<Vec<str>> {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    let bytes = std.bytes.of_str(trimmed)
+    let root = std.json.Cursor.new(bytes.view_of())
+    let .Some(roster) = mr_json_field_opt(root, "roster") else { return .None }
+    if !(mr_json_kind(roster) is .Array) {
+        return .None
+    }
+    let names: Vec<str> = []
+    let it = roster
+    loop {
+        let .Some(el) = mr_json_next_elem(mut it) else { break }
+        if !(mr_json_kind(el) is .Object) {
+            continue
+        }
+        let .Some(name_cursor) = mr_json_field_opt(el, "name") else { continue }
+        if !(mr_json_kind(name_cursor) is .Str) {
+            continue
+        }
+        let .Some(name) = mr_json_str_opt(name_cursor) else { continue }
+        let key = mr_participant_key(name)
+        if !key.is_empty() {
+            names.push(move key)
+        }
+    }
+    .Some(move names)
+}
+
+priv fn mr_participant_allowed(rec: MrActiveRecording, name: str) -> bool {
+    let key = mr_participant_key(name)
+    if key.is_empty() {
+        return true
+    }
+    if rec.participant_filter {
+        rec.participants.contains(key)
+    } else {
+        !rec.blocked_participants.contains(key)
+    }
+}
+
+priv fn mr_shadow_keys_snapshot(rec: MrActiveRecording) -> Vec<u64> {
+    let ids: Vec<u64> = Vec.with_capacity(rec.player_shadows.len())
+    let keys = rec.player_shadows.keys_view()
+    for i in 0u64..keys.len() {
+        ids.push(keys[i])
+    }
+    ids
+}
+
+priv fn mr_set_participant_shadow_paused(mut rec: MrActiveRecording, key: str, paused: bool) {
+    let slot_opt: Option<u16> = .None
+    for i in 0u64..rec.roster.len() {
+        let entry_key = ascii_lower_str(rec.roster[i].name)
+        if entry_key == key {
+            slot_opt = .Some(rec.roster[i].slot)
+            break
+        }
+    }
+    let .Some(slot) = slot_opt else { return }
+    let shadow_ids = mr_shadow_keys_snapshot(rec)
+    for i in 0u64..shadow_ids.len() {
+        let cid = shadow_ids[i]
+        if rec.player_shadows.remove(cid) is .Some(prev) {
+            if prev.slot == slot {
+                prev.spectating = paused
+            }
+            rec.player_shadows.insert(cid, move prev)
+        }
+    }
+}
+
+priv fn mr_apply_participant_marker(mut rec: MrActiveRecording, kind: str, label: str) {
+    let key = mr_participant_key(label)
+    if key.is_empty() {
+        return
+    }
+    if kind == "participant.spectator" {
+        if rec.blocked_participants.len() < MR_MAX_ROSTER {
+            let _ = rec.blocked_participants.insert(key.clone())
+        }
+        if rec.participant_filter {
+            let _ = rec.participants.remove(key.clone())
+        }
+        mr_set_participant_shadow_paused(mut rec, key, true)
+    } else {
+        let _ = rec.blocked_participants.remove(key.clone())
+        if rec.participant_filter && rec.participants.len() < MR_MAX_ROSTER {
+            let _ = rec.participants.insert(key.clone())
+        }
+    }
+}
+
+priv fn mr_new_border_states() -> Vec<MrBorderState> {
+    let out: Vec<MrBorderState> = Vec.with_capacity(4u64)
+    for _ in 0u64..4u64 {
+        out.push(MrBorderState {
+            valid: false,
+            center_x: 0.0f32,
+            center_z: 0.0f32,
+            size: 0.0f32,
+        })
+    }
+    out
+}
+
+priv fn mr_push_marker(mut rec: MrActiveRecording, tick: u32, kind: str, label: str) {
+    let clean_kind = mr_clamp_marker_str(kind)
+    let clean_label = mr_clamp_marker_str(label)
+    if clean_kind.is_empty() {
+        return
+    }
+    let add_bytes = clean_kind.len() + clean_label.len()
+    let cap_reserve: u64 = if rec.marker_overflow { 0u64 } else { 1u64 }
+    if rec.markers.len() + cap_reserve < MR_MAX_MARKERS
+        && rec.marker_bytes <= MR_MAX_MARKER_TOTAL_BYTES
+        && add_bytes <= (MR_MAX_MARKER_TOTAL_BYTES - rec.marker_bytes)
+    {
+        rec.marker_bytes += add_bytes
+        rec.markers.push(xb_replay.BcReplayMarker {
+            tick,
+            kind: move clean_kind,
+            label: move clean_label,
+        })
+        return
+    }
+    if !rec.marker_overflow {
+        rec.marker_overflow = true
+        rec.markers.push(xb_replay.BcReplayMarker {
+            tick,
+            kind: xb_api.own_str("archive.gap"),
+            label: xb_api.own_str("marker budget exceeded"),
+        })
+    }
+}
+
+priv fn mr_rec_world_for_dim(rec: MrActiveRecording, dim_code: u8) -> Option<view MrRecordedWorld> {
+    let .Some(idx) = rec.world_index_by_dim.lookup(dim_code) else {
+        return .None
+    }
+    rec.worlds.get_view(idx)
+}
+
+priv fn mr_rec_rdim_for_dim(rec: MrActiveRecording, dim_code: u8) -> Option<u8> {
+    if mr_rec_world_for_dim(rec, dim_code) is .Some(w) {
+        .Some(w.rdim)
+    } else {
+        .None
+    }
+}
+
+priv fn mr_rec_contains_dim(rec: MrActiveRecording, dim_code: u8) -> bool {
+    rec.world_index_by_dim.contains(dim_code)
+}
+
+priv fn mr_collect_seeds_for_worlds(worlds: [MrRecordedWorld]) -> [i64; 3] {
+    let seeds: [i64; 3] = [0i64, 0i64, 0i64]
+    for i in 0u64..worlds.len() {
+        let rdim = worlds[i].rdim
+        if rdim < 3u8 {
+            seeds[rdim.to_u64()] = worlds[i].seed
+        }
+    }
+    seeds
+}
+
+priv fn mr_resolve_worlds(
+    srv: ServerState,
+    raw_worlds: [str],
+) -> Result<Vec<MrRecordedWorld>, str> {
+    if raw_worlds.is_empty() {
+        return .Err("invalid_world")
+    }
+    let out: Vec<MrRecordedWorld> = []
+    let seen_dims: Set<u8> = Set.new()
+    let seen_rdims: Set<u8> = Set.new()
+    for i in 0u64..raw_worlds.len() {
+        let raw_world = raw_worlds[i]
+        if wimp_has_control_or_nul(raw_world) {
+            return .Err("invalid_world")
+        }
+        let trimmed = raw_world.trim()
+        if trimmed.is_empty() {
+            return .Err("invalid_world")
+        }
+        let .Some(dim) = ap_resolve_world(srv, trimmed) else {
+            return .Err("unknown_world")
+        }
+        let dim_code = s8_dim_to_u8(dim)
+        let rdim = mr_replay_dim_of(srv, dim)
+        let world_key = xb_api.own_str(managed_key(srv, dim))
+        if world_key.is_empty() || wimp_has_control_or_nul(world_key) {
+            return .Err("unknown_world")
+        }
+        // Waiting lobby worlds are excluded from gameplay replay archives.
+        if rdim == MR_DIM_LOBBY {
+            continue
+        }
+        if seen_dims.contains(dim_code) {
+            continue
+        }
+        if seen_rdims.contains(rdim) {
+            return .Err("dimension_conflict")
+        }
+        if out.len() >= MR_MAX_RECORDED_WORLDS {
+            return .Err("too_many_worlds")
+        }
+        let (min_y, max_y) = mr_world_y_bounds(srv, dim_code)
+        let seed = s10_dim_world_seed(srv, dim_code)
+        let _ = seen_dims.insert(dim_code)
+        let _ = seen_rdims.insert(rdim)
+        out.push(MrRecordedWorld {
+            dim_code,
+            rdim,
+            world_key: move world_key,
+            min_y,
+            max_y,
+            seed,
+        })
+    }
+    if out.is_empty() {
+        return .Err("invalid_world")
+    }
+    .Ok(move out)
+}
+
+priv fn mr_world_y_bounds(srv: ServerState, dim_code: u8) -> (i32, i32) {
+    let min_y = srv.light.min_y()
+    let max_y = srv.light.max_y() - 1i32
+    if dim_code == 1u8 || dim_code == 2u8 {
+        return (0i32, 255i32)
+    }
+    (
+        if min_y < -32768i32 { -32768i32 } else { min_y },
+        if max_y > 32767i32 { 32767i32 } else { max_y },
+    )
+}
+
+priv fn mr_new_active(
+    srv: ServerState,
+    owner: str,
+    safe_owner: str,
+    result_id: str,
+    safe_id: str,
+    safe_mode: str,
+    move worlds: Vec<MrRecordedWorld>,
+    origin_x: i32,
+    origin_z: i32,
+    half_size: u16,
+    meta_json: str,
+) -> MrActiveRecording {
+    let eff_half = mr_clamp_half_size(half_size)
+    let h64 = eff_half.to_i64()
+    let ox64 = origin_x.to_i64()
+    let oz64 = origin_z.to_i64()
+    let world_index_by_dim: Map<u8, u64> = Map.new()
+    let world_index_by_rdim: Map<u8, u64> = Map.new()
+    for wi in 0u64..worlds.len() {
+        world_index_by_dim.insert(worlds[wi].dim_code, wi)
+        world_index_by_rdim.insert(worlds[wi].rdim, wi)
+    }
+    let seeds = mr_collect_seeds_for_worlds(worlds.view_of())
+    let single_active = worlds.len() == 1u64 && worlds[0u64].dim_code == srv.active_dim
+    let seed_only = single_active && mr_is_seed_only_supported(srv, seeds)
+    let clamped_meta = mr_clamp_meta_json(meta_json)
+    let roster_names_opt = mr_parse_roster_names(clamped_meta)
+    let participant_filter = roster_names_opt.is_some()
+    let participants: Set<str> = Set.new()
+    if roster_names_opt is .Some(names) {
+        for i in 0u64..names.len() {
+            if participants.len() >= MR_MAX_ROSTER {
+                break
+            }
+            let _ = participants.insert(names[i].clone())
+        }
+    }
+    let started_ms = if srv.unix_millis > 0i64 { srv.unix_millis.to_u64() } else { 0u64 }
+    MrActiveRecording {
+        owner: xb_api.own_str(owner),
+        safe_owner: xb_api.own_str(safe_owner),
+        result_id: xb_api.own_str(result_id),
+        safe_id: xb_api.own_str(safe_id),
+        safe_mode: xb_api.own_str(safe_mode),
+        worlds: move worlds,
+        world_index_by_dim,
+        world_index_by_rdim,
+        start_tick: srv.tick,
+        started_at_ms: started_ms,
+        origin_x,
+        origin_z,
+        half_size: eff_half,
+        min_x: mr_clamp_i32_from_i64(ox64 - h64),
+        max_x: mr_clamp_i32_from_i64(ox64 + h64),
+        min_z: mr_clamp_i32_from_i64(oz64 - h64),
+        max_z: mr_clamp_i32_from_i64(oz64 + h64),
+        seed_only,
+        seeds,
+        participant_filter,
+        participants,
+        blocked_participants: Set.new(),
+        roster: [],
+        slot_by_uuid: Map.new(),
+        player_shadows: Map.new(),
+        deltas: [],
+        poses: [],
+        events: [],
+        projectiles: [],
+        mobs: [],
+        markers: [],
+        marker_bytes: 0u64,
+        marker_overflow: false,
+        delta_overflow: false,
+        item_meta: [],
+        item_meta_index: Map.new(),
+        inv_deltas: [],
+        hud_deltas: [],
+        meta_json: move clamped_meta,
+        last_border: mr_new_border_states(),
+        arena_chunks: [],
+        captured_chunk_keys: Set.new(),
+        arena_section_count: 0u64,
+        arena_incomplete: false,
+        arena_dropped_chunks: 0u64,
+        arena_gap_recorded: false,
+        shadow_chunks: Map.new(),
+        shadow_order: [],
+        shadow_section_count: 0u64,
+        last_mutation_epoch: 0u64,
+        scan_epoch_target: srv.block_mutation_epoch,
+        scan_cursor: 0u64,
+        chunk_baseline_captured: false,
+        has_sampled: false,
+        last_sample_tick: 0u64,
+        cap_warned_poses: false,
+        cap_warned_events: false,
+    }
+}
+
+priv fn mr_find_active_index(
+    mr: MatchRecorder,
+    owner: str,
+    result_id: str,
+) -> Option<u64> {
+    for i in 0u64..mr.active.len() {
+        if mr.active.get_view(i) is .Some(rec) {
+            if rec.owner == owner && rec.result_id == result_id {
+                return .Some(i)
+            }
+        }
+    }
+    .None
+}
+
+priv fn mr_active_conflict(
+    mr: MatchRecorder,
+    owner: str,
+    result_id: str,
+    safe_mode: str,
+    safe_id: str,
+) -> u8 {
+    let conflict: u8 = 0u8
+    for i in 0u64..mr.active.len() {
+        if mr.active.get_view(i) is .Some(rec) {
+            if rec.owner == owner && (rec.result_id == result_id || rec.safe_id == safe_id) {
+                return 1u8
+            }
+            if rec.safe_mode == safe_mode && rec.safe_id == safe_id {
+                conflict = 2u8
+            }
+        }
+    }
+    conflict
+}
+
+priv fn mr_pending_delete_conflict(
+    mr: MatchRecorder,
+    owner: str,
+    result_id: str,
+    safe_id: str,
+) -> bool {
+    for i in 0u64..mr.pending_delete.len() {
+        if mr.pending_delete.get_view(i) is .Some(item) {
+            if item.owner == owner && (item.result_id == result_id || item.safe_id == safe_id) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn mr_pending_conflict(
+    mr: MatchRecorder,
+    owner: str,
+    result_id: str,
+    safe_mode: str,
+    safe_id: str,
+) -> u8 {
+    let conflict: u8 = 0u8
+    for i in 0u64..mr.pending_finish.len() {
+        if mr.pending_finish.get_view(i) is .Some(item) {
+            if item.owner == owner && item.result_id == result_id {
+                return 1u8
+            }
+            if item.safe_mode == safe_mode && item.safe_id == safe_id {
+                if item.owner == owner {
+                    conflict = 2u8
+                } else if conflict == 0u8 {
+                    conflict = 3u8
+                }
+            }
+        }
+    }
+    conflict
+}
+
+priv fn mr_take_active_at(mut srv: ServerState, idx: u64) -> Option<MrActiveRecording> {
+    try {
+        .Some(srv.match_recorder.active.remove(idx)?)
+    } catch {
+        NotFound { .. } => .None,
+    }
+}
+
+priv fn mr_handle_begin(
+    mut srv: ServerState,
+    owner: str,
+    id: str,
+    worlds: [str],
+    mode: str,
+    origin_x: i32,
+    origin_z: i32,
+    half_size: u16,
+    meta_json: str,
+) {
+    let safe_owner = match mr_validate_owner_slug(owner) {
+        .Ok(so) => so,
+        .Err(reason) => {
+            srv.match_recorder.failed_count += 1u64
+            srv.match_recorder.last_error = xb_api.own_str(reason)
+            let fallback_key = mr_safe_kv_id_hint(id)
+            if !fallback_key.is_empty() {
+                mr_report_result(mut srv, owner, fallback_key, "error:$reason")
+            }
+            return
+        },
+    }
+    let (result_id, safe_id) = match mr_validate_round_id(id) {
+        .Ok(pair) => pair,
+        .Err(reason) => {
+            srv.match_recorder.failed_count += 1u64
+            srv.match_recorder.last_error = xb_api.own_str(reason)
+            let fallback_key = mr_safe_kv_id_hint(id)
+            if !fallback_key.is_empty() {
+                mr_report_result(mut srv, owner, fallback_key, "error:$reason")
+            }
+            return
+        },
+    }
+    let resolved_worlds = match mr_resolve_worlds(srv, worlds) {
+        .Ok(ws) => move ws,
+        .Err(reason) => {
+            srv.match_recorder.failed_count += 1u64
+            srv.match_recorder.last_error = xb_api.own_str(reason)
+            mr_report_result(mut srv, owner, result_id, "error:$reason")
+            return
+        },
+    }
+    let safe_mode = mr_sanitize_mode_slug(mode)
+
+    // Reject duplicate active owner/id across all worlds without silently discarding.
+    let active_conflict = mr_active_conflict(srv.match_recorder, owner, result_id, safe_mode, safe_id)
+    if active_conflict != 0u8 {
+        srv.match_recorder.failed_count += 1u64
+        if active_conflict == 1u8 {
+            srv.match_recorder.last_error = xb_api.own_str("replay_active")
+            mr_report_result(mut srv, owner, result_id, "error:replay_active")
+        } else {
+            srv.match_recorder.last_error = xb_api.own_str("recorder_busy")
+            mr_report_result(mut srv, owner, result_id, "error:recorder_busy")
+        }
+        return
+    }
+
+    if mr_pending_delete_conflict(srv.match_recorder, owner, result_id, safe_id) {
+        srv.match_recorder.failed_count += 1u64
+        srv.match_recorder.last_error = xb_api.own_str("replay_pending")
+        mr_report_result(mut srv, owner, result_id, "error:replay_pending")
+        return
+    }
+
+    let pending_conflict = mr_pending_conflict(srv.match_recorder, owner, result_id, safe_mode, safe_id)
+    if pending_conflict != 0u8 {
+        srv.match_recorder.failed_count += 1u64
+        if pending_conflict == 1u8 {
+            srv.match_recorder.last_error = xb_api.own_str("replay_pending")
+        } else if pending_conflict == 2u8 {
+            srv.match_recorder.last_error = xb_api.own_str("replay_pending")
+            mr_report_result(mut srv, owner, result_id, "error:replay_pending")
+        } else {
+            srv.match_recorder.last_error = xb_api.own_str("recorder_busy")
+            mr_report_result(mut srv, owner, result_id, "error:recorder_busy")
+        }
+        return
+    }
+
+    if srv.match_recorder.active.len() >= MR_MAX_ACTIVE_RECORDINGS {
+        srv.match_recorder.dropped_count += 1u64
+        srv.match_recorder.failed_count += 1u64
+        srv.match_recorder.last_error = xb_api.own_str("recorder_limit")
+        mr_report_result(mut srv, owner, result_id, "error:recorder_limit")
+        return
+    }
+
+    // Clear any stale receipt for this ID so callers never observe a prior completion before flush.
+    srv.hot_plugins.remove_runtime_input(owner, "host.replay.$result_id.result")
+
+    let rec = mr_new_active(
+        srv,
+        owner,
+        safe_owner,
+        result_id,
+        safe_id,
+        safe_mode,
+        move resolved_worlds,
+        origin_x,
+        origin_z,
+        half_size,
+        meta_json,
+    )
+    let rel_tick = 0u32
+    mr_sample_border(srv, mut rec, rel_tick)
+    mr_sample_players(srv, mut rec, rel_tick)
+    srv.match_recorder.active.push(move rec)
+}
+
+priv fn mr_handle_marker(
+    mut srv: ServerState,
+    owner: str,
+    id: str,
+    kind: str,
+    label: str,
+) {
+    let trimmed_id = id.trim()
+    let .Some(idx) = mr_find_active_index(srv.match_recorder, owner, trimmed_id) else {
+        return
+    }
+    let .Some(rec) = mr_take_active_at(mut srv, idx) else {
+        return
+    }
+    let clean_kind = kind.trim()
+    if clean_kind == "participant.spectator" || clean_kind == "participant.active" {
+        mr_apply_participant_marker(mut rec, clean_kind, label)
+    } else {
+        let rt = mr_rel_tick(rec, srv.tick)
+        mr_push_marker(mut rec, rt, kind, label)
+    }
+    srv.match_recorder.active.push(move rec)
+}
+
+priv fn mr_handle_discard(mut srv: ServerState, owner: str, id: str) {
+    let trimmed_id = id.trim()
+    let .Some(idx) = mr_find_active_index(srv.match_recorder, owner, trimmed_id) else {
+        return
+    }
+    let .Some(_rec) = mr_take_active_at(mut srv, idx) else {
+        return
+    }
+    srv.match_recorder.discarded_count += 1u64
+}
+
+priv fn mr_handle_finish(
+    mut srv: ServerState,
+    owner: str,
+    id: str,
+    meta_json: str,
+) {
+    let trimmed_id = id.trim()
+    let .Some(idx) = mr_find_active_index(srv.match_recorder, owner, trimmed_id) else {
+        return
+    }
+    let .Some(rec) = mr_take_active_at(mut srv, idx) else {
+        return
+    }
+    if srv.match_recorder.pending_finish.len() >= MR_MAX_PENDING_FINISH {
+        srv.match_recorder.dropped_count += 1u64
+        srv.match_recorder.failed_count += 1u64
+        srv.match_recorder.last_error = xb_api.own_str("flush_queue_full")
+        let fail_id = rec.result_id.clone()
+        mr_report_result(mut srv, owner, fail_id, "error:flush_queue_full")
+        return
+    }
+
+    // Perform a bounded arena capture pass on Finish for non-seed-only recordings
+    // so every ordered world's resident chunks are captured up to MR_MAX_ARENA_CHUNKS
+    // and any cap overflow is recorded explicitly.
+    if !rec.seed_only {
+        mr_capture_arena_bounded(srv, mut rec)
+    }
+
+    let trimmed_meta = meta_json.trim()
+    if !trimmed_meta.is_empty() {
+        rec.meta_json = mr_clamp_meta_json(trimmed_meta)
+    }
+
+    let duration_ticks = mr_rel_tick(rec, srv.tick)
+    let pending = mr_finalize_to_pending(move rec, duration_ticks)
+    srv.match_recorder.pending_finish.push(move pending)
+}
+
+priv fn mr_handle_delete(
+    mut srv: ServerState,
+    owner: str,
+    id: str,
+) {
+    let safe_owner = match mr_validate_owner_slug(owner) {
+        .Ok(so) => so,
+        .Err(reason) => {
+            srv.match_recorder.failed_count += 1u64
+            srv.match_recorder.last_error = xb_api.own_str(reason)
+            let fallback_key = mr_safe_kv_id_hint(id)
+            if !fallback_key.is_empty() {
+                mr_report_result(mut srv, owner, fallback_key, "error:$reason")
+            }
+            return
+        },
+    }
+    let (result_id, safe_id) = match mr_validate_round_id(id) {
+        .Ok(pair) => pair,
+        .Err(reason) => {
+            srv.match_recorder.failed_count += 1u64
+            srv.match_recorder.last_error = xb_api.own_str(reason)
+            let fallback_key = mr_safe_kv_id_hint(id)
+            if !fallback_key.is_empty() {
+                mr_report_result(mut srv, owner, fallback_key, "error:$reason")
+            }
+            return
+        },
+    }
+    if mr_find_active_index(srv.match_recorder, owner, result_id).is_some() {
+        srv.match_recorder.failed_count += 1u64
+        srv.match_recorder.last_error = xb_api.own_str("replay_active")
+        mr_report_result(mut srv, owner, result_id, "error:replay_active")
+        return
+    }
+    if mr_pending_conflict(srv.match_recorder, owner, result_id, "", safe_id) == 1u8
+        || mr_pending_delete_conflict(srv.match_recorder, owner, result_id, safe_id)
+    {
+        srv.match_recorder.failed_count += 1u64
+        srv.match_recorder.last_error = xb_api.own_str("replay_pending")
+        mr_report_result(mut srv, owner, result_id, "error:replay_pending")
+        return
+    }
+    if srv.match_recorder.pending_delete.len() >= MR_MAX_PENDING_DELETE {
+        srv.match_recorder.dropped_count += 1u64
+        srv.match_recorder.failed_count += 1u64
+        srv.match_recorder.last_error = xb_api.own_str("flush_queue_full")
+        mr_report_result(mut srv, owner, result_id, "error:flush_queue_full")
+        return
+    }
+    srv.hot_plugins.remove_runtime_input(owner, "host.replay.$result_id.result")
+    srv.match_recorder.pending_delete.push(MrPendingDelete {
+        owner: xb_api.own_str(owner),
+        safe_owner,
+        result_id,
+        safe_id,
+    })
+}
+
+/// Applies one typed `xb_api.MatchRecordOp` scoped strictly to the verified `owner`.
+/// Completion receipts (`host.replay.<id>.result = ok:...`) are never emitted here;
+/// they are published only by `match_record_flush` after durable `.bcreplay` write or delete.
+pub fn match_record_action(
+    mut srv: ServerState,
+    owner: str,
+    op: xb_api.MatchRecordOp,
+) {
+    if owner.is_empty() {
+        return
+    }
+    match op {
+        .Begin { id, worlds, mode, origin_x, origin_z, half_size, meta_json } => {
+            mr_handle_begin(mut srv, owner, id, worlds.view_of(), mode, origin_x, origin_z, half_size, meta_json)
+        },
+        .Marker { id, kind, label } => {
+            mr_handle_marker(mut srv, owner, id, kind, label)
+        },
+        .Finish { id, meta_json } => {
+            mr_handle_finish(mut srv, owner, id, meta_json)
+        },
+        .Discard { id } => {
+            mr_handle_discard(mut srv, owner, id)
+        },
+        .Delete { id } => {
+            mr_handle_delete(mut srv, owner, id)
+        },
+    }
+}
+
+/// Samples all active recordings once per server tick against live server state.
+/// Returns immediately with zero allocations when no recording is active.
+pub fn match_record_tick(mut srv: ServerState) {
+    if srv.match_recorder.active.is_empty() {
+        return
+    }
+    let recs = std.mem.replace(mut srv.match_recorder.active, [])
+    for rec in move recs {
+        if !rec.has_sampled || rec.last_sample_tick != srv.tick {
+            rec.has_sampled = true
+            rec.last_sample_tick = srv.tick
+            let rel_tick = mr_rel_tick(rec, srv.tick)
+
+            mr_sample_border(srv, mut rec, rel_tick)
+            mr_sample_players(srv, mut rec, rel_tick)
+            mr_sample_projectiles(srv, mut rec, rel_tick)
+            if (srv.tick % MR_MOB_SAMPLE_INTERVAL) == 0u64 {
+                mr_sample_mobs(srv, mut rec, rel_tick)
+            }
+            mr_sample_blocks_bounded(srv, mut rec, rel_tick)
+        }
+        srv.match_recorder.active.push(move rec)
+    }
+}

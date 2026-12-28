@@ -193,6 +193,17 @@ pub enum HeightProvider {
     UniformAbsolute { min_y: i32, max_y: i32 }
     UniformAboveBottom { min_off: i32, max_off: i32 }
     UniformBelowTop { min_off: i32, max_off: i32 }
+    UniformMixed { min_kind: i32, min_val: i32, max_kind: i32, max_val: i32 }
+}
+
+priv fn resolve_height_anchor(kind: i32, val: i32, min_y: i32, max_y: i32) -> i32 {
+    if kind == 1 {
+        min_y + val
+    } else if kind == 2 {
+        max_y - val
+    } else {
+        val
+    }
 }
 
 pub fn HeightProvider.sample(p: HeightProvider, mut rng: xb_rng.WorldgenRandom, min_y: i32, max_y: i32) -> i32 {
@@ -211,6 +222,11 @@ pub fn HeightProvider.sample(p: HeightProvider, mut rng: xb_rng.WorldgenRandom, 
         .UniformBelowTop { min_off, max_off } => {
             let lo = max_y - max_off
             let hi = max_y - min_off
+            if hi <= lo { lo } else { lo + rng.next_int_bounded(hi - lo + 1) }
+        },
+        .UniformMixed { min_kind, min_val, max_kind, max_val } => {
+            let lo = resolve_height_anchor(min_kind, min_val, min_y, max_y)
+            let hi = resolve_height_anchor(max_kind, max_val, min_y, max_y)
             if hi <= lo { lo } else { lo + rng.next_int_bounded(hi - lo + 1) }
         },
     }
@@ -259,8 +275,10 @@ pub struct StructureDef {
     pub biome_mask_hi: u64,
     // Jigsaw fields
     pub start_pool: str,
+    pub start_jigsaw_name: str,
     pub size: i32,
     pub max_distance_from_center: i32,
+    pub max_distance_vertical: i32,
     pub use_expansion_hack: bool,
     pub project_start_to_heightmap: str,
     pub start_height: HeightProvider,
@@ -337,6 +355,14 @@ pub enum PosPredicateDef {
     AxisAlignedLinearPos { axis: str, min_chance: f32, max_chance: f32, min_dist: i32, max_dist: i32 }
 }
 
+/// Block-entity NBT modifier inside a `minecraft:rule` processor.
+pub enum BlockEntityModifierDef {
+    Passthrough
+    Clear
+    AppendStatic { data: xb_nbt.NbtCompound }
+    AppendLoot { loot_table: str }
+}
+
 /// One rule inside a `minecraft:rule` processor.
 pub struct ProcessorRuleDef {
     pub input_predicate: BlockPredicateDef,
@@ -344,6 +370,7 @@ pub struct ProcessorRuleDef {
     pub position_predicate: PosPredicateDef,
     pub output_block: str,
     pub output_props: Map<str, str>,
+    pub block_entity_modifier: BlockEntityModifierDef,
 }
 
 /// Parsed `StructureProcessor`.
@@ -395,6 +422,7 @@ pub struct TemplateEntityInfo {
     pub block_y: i32,
     pub block_z: i32,
     pub entity_id: str,
+    pub nbt: Option<xb_nbt.NbtCompound>,
 }
 
 /// Decoded jigsaw connector metadata from a `minecraft:jigsaw` block NBT entry.
@@ -601,16 +629,106 @@ priv fn st_parse_block_state_cursor(c: std.json.Cursor) -> (str, Map<str, str>) 
     }
     let name = match st_opt_str_field(c, "Name") {
         .Some(s) => normalize_mc_id(s),
-        .None => match st_opt_str_field(c, "name") {
+        .None => match st_opt_str_field(c, "id") {
             .Some(s) => normalize_mc_id(s),
-            .None => "minecraft:air",
+            .None => match st_opt_str_field(c, "name") {
+                .Some(s) => normalize_mc_id(s),
+                .None => "minecraft:air",
+            },
         },
     }
     let props = match st_opt_cursor_field(c, "Properties") {
         .Some(pc) => st_parse_props_object(pc),
-        .None => Map.new(),
+        .None => match st_opt_cursor_field(c, "properties") {
+            .Some(pc) => st_parse_props_object(pc),
+            .None => Map.new(),
+        },
     }
     (name, props)
+}
+
+priv fn strict_biome_id_from_name(name: str) -> u32 {
+    let norm = normalize_mc_id(name)
+    let bid = biome_id_from_name(norm)
+    if bid == BIOME_PLAINS && norm != "minecraft:plains" {
+        0u32
+    } else {
+        bid
+    }
+}
+
+priv fn st_json_to_nbt_tag(c: std.json.Cursor, depth: i32) -> xb_nbt.NbtTag {
+    if depth > 12 {
+        return xb_nbt.NbtTag.End
+    }
+    let s_value: Option<str> = try { .Some(c.as_str()?) } catch { std.json.Bad { .. } => .None }
+    if s_value is .Some(s) {
+        return xb_nbt.NbtTag.String(s)
+    }
+    let b_value: Option<bool> = try { .Some(c.as_bool()?) } catch { std.json.Bad { .. } => .None }
+    if b_value is .Some(b) {
+        return xb_nbt.NbtTag.Byte(if b { 1i8 } else { 0i8 })
+    }
+    let iv_value: Option<i64> = try { .Some(c.as_i64()?) } catch { std.json.Bad { .. } => .None }
+    if iv_value is .Some(iv) {
+        if iv >= -128 && iv <= 127 {
+            return xb_nbt.NbtTag.Byte(iv.to_i32().to_i8())
+        }
+        if iv >= -32768 && iv <= 32767 {
+            return xb_nbt.NbtTag.Short(iv.to_i32().to_i16())
+        }
+        if iv >= -2147483648 && iv <= 2147483647 {
+            return xb_nbt.NbtTag.Int(iv.to_i32())
+        }
+        return xb_nbt.NbtTag.Long(iv)
+    }
+    let fv_value: Option<f64> = try { .Some(c.as_f64()?) } catch { std.json.Bad { .. } => .None }
+    if fv_value is .Some(fv) {
+        return xb_nbt.NbtTag.Double(fv)
+    }
+    let obj_cur = c
+    let first_f = try { obj_cur.next_field()? } catch { std.json.Bad { .. } => .None }
+    if first_f is .Some(f0) {
+        let comp = xb_nbt.NbtCompound.new()
+        let fk0_opt: Option<str> = try { .Some(std.text.from_utf8_slice(f0.key_raw)?) } catch { std.Malformed { .. } => .None }
+        if fk0_opt is .Some(fk0) {
+            if fk0.len() > 0 {
+                comp.insert(fk0, st_json_to_nbt_tag(f0.value, depth + 1))
+            }
+        }
+        loop () {
+            let fopt = try { obj_cur.next_field()? } catch { std.json.Bad { .. } => break }
+            match fopt {
+                .None => break,
+                .Some(field) => {
+                    let fk = try { std.text.from_utf8_slice(field.key_raw)? } catch {
+                        std.Malformed { .. } => { continue() },
+                    }
+                    comp.insert(fk, st_json_to_nbt_tag(field.value, depth + 1))
+                    continue()
+                },
+            }
+        }
+        return xb_nbt.NbtTag.Compound(move comp)
+    }
+    let arr_cur = c
+    let first_e = try { arr_cur.next_elem()? } catch { std.json.Bad { .. } => .None }
+    if first_e is .Some(e0) {
+        let list = xb_nbt.NbtList.new()
+        list.push(st_json_to_nbt_tag(e0, depth + 1))
+        loop () {
+            let eopt = try { arr_cur.next_elem()? } catch { std.json.Bad { .. } => break }
+            match eopt {
+                .None => break,
+                .Some(ec) => {
+                    list.push(st_json_to_nbt_tag(ec, depth + 1))
+                    continue()
+                },
+            }
+        }
+        return xb_nbt.NbtTag.List(move list)
+    }
+    xb_nbt.NbtTag.End
 }
 
 // ---------------------------------------------------------------------------
@@ -680,7 +798,7 @@ priv fn expand_biome_tag(
                     push_unique_u32(mut out, sub[j])
                 }
             } else {
-                let bid = biome_id_from_name(normalize_mc_id(e))
+                let bid = strict_biome_id_from_name(e)
                 push_unique_u32(mut out, bid)
             }
         }
@@ -702,9 +820,66 @@ priv fn resolve_biome_holder(
     }
     let out: Vec<u32> = []
     if biomes_ref.len() > 0 {
-        push_unique_u32(mut out, biome_id_from_name(normalize_mc_id(biomes_ref)))
+        push_unique_u32(mut out, strict_biome_id_from_name(biomes_ref))
     }
     out
+}
+
+priv fn resolve_biome_holder_cursor(
+    opt_c: Option<std.json.Cursor>,
+    raw_tags: Map<str, Vec<str>>,
+    resolved_tags: Map<str, Vec<u32>>,
+    depth: i32,
+) -> (str, Vec<u32>) {
+    let .Some(c) = opt_c else {
+        return ("", [])
+    }
+    if depth > 4 {
+        return ("", [])
+    }
+    let s_value: Option<str> = try { .Some(c.as_str()?) } catch { std.json.Bad { .. } => .None }
+    if s_value is .Some(s) {
+        return (s.clone(), resolve_biome_holder(raw_tags, resolved_tags, s))
+    }
+    let out: Vec<u32> = []
+    let arr_cur = c
+    let got_elem = false
+    loop () {
+        let eopt = try { arr_cur.next_elem()? } catch { std.json.Bad { .. } => break }
+        match eopt {
+            .None => break,
+            .Some(ec) => {
+                got_elem = true
+                let (_, sub) = resolve_biome_holder_cursor(.Some(ec), raw_tags, resolved_tags, depth + 1)
+                for j in 0..sub.len() {
+                    push_unique_u32(mut out, sub[j])
+                }
+                continue()
+            },
+        }
+    }
+    if got_elem {
+        return ("", out)
+    }
+    if st_opt_str_field(c, "id") is .Some(id_s) {
+        let ids = if id_s.starts_with("#") {
+            resolve_biome_holder(raw_tags, resolved_tags, id_s)
+        } else {
+            let tag_ids = resolve_biome_holder(raw_tags, resolved_tags, "#$id_s")
+            if tag_ids.len() > 0 { tag_ids } else { resolve_biome_holder(raw_tags, resolved_tags, id_s) }
+        }
+        for j in 0..ids.len() {
+            push_unique_u32(mut out, ids[j])
+        }
+    }
+    if st_opt_str_field(c, "tag") is .Some(tag_s) {
+        let norm_t = if tag_s.starts_with("#") { tag_s } else { "#$tag_s" }
+        let ids = resolve_biome_holder(raw_tags, resolved_tags, norm_t)
+        for j in 0..ids.len() {
+            push_unique_u32(mut out, ids[j])
+        }
+    }
+    ("", out)
 }
 
 // ---------------------------------------------------------------------------
@@ -715,17 +890,17 @@ priv fn parse_placement_base(c: std.json.Cursor) -> PlacementBase {
     let ox: i32 = 0
     let oy: i32 = 0
     let oz: i32 = 0
-    if st_opt_cursor_field(c, "locate_offset") is .Some(loc) {
+    if st_opt_i64_field(c, "locate_offset") is .Some(v) {
+        let vi = v.to_i32()
+        ox = vi
+        oy = vi
+        oz = vi
+    } else if st_opt_cursor_field(c, "locate_offset") is .Some(loc) {
         let arr = st_parse_i32_array(loc)
         if arr.len() >= 3 {
             ox = arr[0]
             oy = arr[1]
             oz = arr[2]
-        } else if st_opt_i64_field(c, "locate_offset") is .Some(v) {
-            let vi = v.to_i32()
-            ox = vi
-            oy = vi
-            oz = vi
         }
     }
     let frm = match st_opt_str_field(c, "frequency_reduction_method") {
@@ -797,11 +972,12 @@ priv fn parse_structure_set_json(
             .Some(v) => v.to_i32(),
             .None => 128,
         }
-        let pref_ref = match st_opt_str_field(pc, "preferred_biomes") {
-            .Some(s) => s,
-            .None => "",
-        }
-        let pref_ids = resolve_biome_holder(raw_tags, resolved_tags, pref_ref)
+        let (pref_ref, pref_ids) = resolve_biome_holder_cursor(
+            st_opt_cursor_field(pc, "preferred_biomes"),
+            raw_tags,
+            resolved_tags,
+            0,
+        )
         StructurePlacement.ConcentricRings(ConcentricRingsPlacement {
             base,
             distance,
@@ -818,6 +994,9 @@ priv fn parse_structure_set_json(
         let separation = match st_opt_i64_field(pc, "separation") {
             .Some(v) => v.to_i32(),
             .None => 0,
+        }
+        if spacing <= separation {
+            fail xb_worldgen_noise.WorldgenDataError.Parse("structure_set $id has spacing <= separation")
         }
         let st = match st_opt_str_field(pc, "spread_type") {
             .Some(s) => RandomSpreadType.from_name(s),
@@ -892,13 +1071,21 @@ priv fn st_parse_height_provider(opt_c: Option<std.json.Cursor>) -> HeightProvid
                 .Some(mc) => parse_anchor_y(mc),
                 .None => (0i32, 0i32),
             }
-            if lo.0 == 1i32 {
-                return HeightProvider.UniformAboveBottom { min_off: lo.1, max_off: hi.1 }
+            if lo.0 == hi.0 {
+                if lo.0 == 1i32 {
+                    return HeightProvider.UniformAboveBottom { min_off: lo.1, max_off: hi.1 }
+                }
+                if lo.0 == 2i32 {
+                    return HeightProvider.UniformBelowTop { min_off: lo.1, max_off: hi.1 }
+                }
+                return HeightProvider.UniformAbsolute { min_y: lo.1, max_y: hi.1 }
             }
-            if lo.0 == 2i32 {
-                return HeightProvider.UniformBelowTop { min_off: lo.1, max_off: hi.1 }
+            return HeightProvider.UniformMixed {
+                min_kind: lo.0,
+                min_val: lo.1,
+                max_kind: hi.0,
+                max_val: hi.1,
             }
-            return HeightProvider.UniformAbsolute { min_y: lo.1, max_y: hi.1 }
         }
         if ty == "constant" {
             if st_opt_cursor_field(c, "value") is .Some(vc) {
@@ -1040,11 +1227,12 @@ priv fn parse_structure_json(
         .Some(s) => TerrainAdaptation.from_name(s),
         .None => TerrainAdaptation.None,
     }
-    let biomes_ref = match st_opt_str_field(root, "biomes") {
-        .Some(s) => s,
-        .None => "",
-    }
-    let biome_ids = resolve_biome_holder(raw_tags, resolved_tags, biomes_ref)
+    let (biomes_ref, biome_ids) = resolve_biome_holder_cursor(
+        st_opt_cursor_field(root, "biomes"),
+        raw_tags,
+        resolved_tags,
+        0,
+    )
     let bmask_lo: u64 = 0u64
     let bmask_hi: u64 = 0u64
     for bi in 0..biome_ids.len() {
@@ -1059,26 +1247,39 @@ priv fn parse_structure_json(
         .Some(s) => normalize_mc_id(s),
         .None => "",
     }
+    let start_jigsaw_name = match st_opt_str_field(root, "start_jigsaw_name") {
+        .Some(s) if s.len() > 0 => normalize_mc_id(s),
+        _ => "",
+    }
     let size = match st_opt_i64_field(root, "size") {
         .Some(v) => v.to_i32(),
         .None => 0,
     }
-    let max_dist = match st_opt_i64_field(root, "max_distance_from_center") {
-        .Some(v) => v.to_i32(),
-        .None => match st_opt_cursor_field(root, "max_distance_from_center") {
-            .Some(mc) => match st_opt_i64_field(mc, "horizontal") {
-                .Some(hv) => hv.to_i32(),
-                .None => 80,
-            },
+    let max_dist: i32 = 80
+    let max_dist_v: i32 = 80
+    if st_opt_i64_field(root, "max_distance_from_center") is .Some(v) {
+        let vi = v.to_i32()
+        max_dist = vi
+        max_dist_v = vi
+    } else if st_opt_cursor_field(root, "max_distance_from_center") is .Some(mc) {
+        max_dist = match st_opt_i64_field(mc, "horizontal") {
+            .Some(hv) => hv.to_i32(),
             .None => 80,
-        },
+        }
+        max_dist_v = match st_opt_i64_field(mc, "vertical") {
+            .Some(vv) => vv.to_i32(),
+            .None => 4064,
+        }
     }
     let use_exp = st_opt_bool_field(root, "use_expansion_hack") == .Some(true)
     let proj_hm = match st_opt_str_field(root, "project_start_to_heightmap") {
         .Some(s) => s,
         .None => "",
     }
-    let start_height = st_parse_height_provider(st_opt_cursor_field(root, "start_height"))
+    let start_height = match st_opt_cursor_field(root, "start_height") {
+        .Some(sc) => st_parse_height_provider(.Some(sc)),
+        .None => st_parse_height_provider(st_opt_cursor_field(root, "height")),
+    }
     let dp_bot: i32 = 0
     let dp_top: i32 = 0
     if st_opt_i64_field(root, "dimension_padding") is .Some(v) {
@@ -1125,16 +1326,25 @@ priv fn parse_structure_json(
             match elem {
                 .None => break,
                 .Some(ec) => {
-                    setups.push(RuinedPortalSetup {
-                        placement: match st_opt_str_field(ec, "placement") { .Some(s) => s, .None => "on_land_surface" },
-                        air_pocket_probability: match st_opt_f64_field(ec, "air_pocket_probability") { .Some(f) => f.to_f32(), .None => 0.0f32 },
-                        mossiness: match st_opt_f64_field(ec, "mossiness") { .Some(f) => f.to_f32(), .None => 0.2f32 },
-                        overgrown: st_opt_bool_field(ec, "overgrown") == .Some(true),
-                        vines: st_opt_bool_field(ec, "vines") == .Some(true),
-                        can_be_cold: st_opt_bool_field(ec, "can_be_cold") == .Some(true),
-                        replace_with_blackstone: st_opt_bool_field(ec, "replace_with_blackstone") == .Some(true),
-                        weight: match st_opt_f64_field(ec, "weight") { .Some(f) => f.to_f32(), .None => 1.0f32 },
-                    })
+                    let placement = match st_opt_str_field(ec, "placement") { .Some(s) => s, .None => "" }
+                    let valid_placement = placement == "on_land_surface"
+                        || placement == "partly_buried"
+                        || placement == "on_ocean_floor"
+                        || placement == "in_mountain"
+                        || placement == "underground"
+                        || placement == "in_nether"
+                    if valid_placement {
+                        setups.push(RuinedPortalSetup {
+                            placement,
+                            air_pocket_probability: match st_opt_f64_field(ec, "air_pocket_probability") { .Some(f) => f.to_f32(), .None => 0.0f32 },
+                            mossiness: match st_opt_f64_field(ec, "mossiness") { .Some(f) => f.to_f32(), .None => 0.0f32 },
+                            overgrown: st_opt_bool_field(ec, "overgrown") == .Some(true),
+                            vines: st_opt_bool_field(ec, "vines") == .Some(true),
+                            can_be_cold: st_opt_bool_field(ec, "can_be_cold") == .Some(true),
+                            replace_with_blackstone: st_opt_bool_field(ec, "replace_with_blackstone") == .Some(true),
+                            weight: match st_opt_f64_field(ec, "weight") { .Some(f) => f.to_f32(), .None => 1.0f32 },
+                        })
+                    }
                     continue()
                 },
             }
@@ -1150,8 +1360,10 @@ priv fn parse_structure_json(
         biome_mask_lo: bmask_lo,
         biome_mask_hi: bmask_hi,
         start_pool,
+        start_jigsaw_name,
         size,
         max_distance_from_center: max_dist,
+        max_distance_vertical: max_dist_v,
         use_expansion_hack: use_exp,
         project_start_to_heightmap: proj_hm,
         start_height,
@@ -1246,6 +1458,36 @@ priv fn st_parse_pos_predicate(opt_c: Option<std.json.Cursor>) -> PosPredicateDe
     }
 }
 
+priv fn st_parse_block_entity_modifier(opt_c: Option<std.json.Cursor>) -> BlockEntityModifierDef {
+    let .Some(c) = opt_c else {
+        return BlockEntityModifierDef.Passthrough
+    }
+    let ty = match st_opt_str_field(c, "type") {
+        .Some(s) => strip_mc_prefix(s),
+        .None => "passthrough",
+    }
+    match ty {
+        "clear" => BlockEntityModifierDef.Clear,
+        "append_loot" => BlockEntityModifierDef.AppendLoot {
+            loot_table: match st_opt_str_field(c, "loot_table") {
+                .Some(s) => normalize_mc_id(s),
+                .None => "",
+            },
+        },
+        "append_static" => {
+            let data = match st_opt_cursor_field(c, "data") {
+                .Some(dc) => match st_json_to_nbt_tag(dc, 0) {
+                    .Compound(comp) => comp,
+                    _ => xb_nbt.NbtCompound.new(),
+                },
+                .None => xb_nbt.NbtCompound.new(),
+            }
+            BlockEntityModifierDef.AppendStatic { data }
+        },
+        _ => BlockEntityModifierDef.Passthrough,
+    }
+}
+
 priv fn parse_single_processor(c: std.json.Cursor, depth: i32) -> StructureProcessorDef {
     if depth > 3 {
         return StructureProcessorDef.Nop
@@ -1267,9 +1509,9 @@ priv fn parse_single_processor(c: std.json.Cursor, depth: i32) -> StructureProce
                             let (out_block, out_props) = match st_opt_cursor_field(ec, "output_state") {
                                 .Some(oc) => st_parse_block_state_cursor(oc),
                                 .None => {
-                    let empty_p: Map<str, str> = Map.new()
-                    ("minecraft:air", empty_p)
-                },
+                                    let empty_p: Map<str, str> = Map.new()
+                                    ("minecraft:air", empty_p)
+                                },
                             }
                             rules.push(ProcessorRuleDef {
                                 input_predicate: st_parse_block_predicate(st_opt_cursor_field(ec, "input_predicate")),
@@ -1277,6 +1519,7 @@ priv fn parse_single_processor(c: std.json.Cursor, depth: i32) -> StructureProce
                                 position_predicate: st_parse_pos_predicate(st_opt_cursor_field(ec, "position_predicate")),
                                 output_block: out_block,
                                 output_props: out_props,
+                                block_entity_modifier: st_parse_block_entity_modifier(st_opt_cursor_field(ec, "block_entity_modifier")),
                             })
                             continue()
                         },
@@ -1306,9 +1549,21 @@ priv fn parse_single_processor(c: std.json.Cursor, depth: i32) -> StructureProce
         "block_rot" => {
             let integrity = match st_opt_f64_field(c, "integrity") { .Some(f) => f.to_f32(), .None => 1.0f32 }
             let rb: Vec<str> = []
-            if st_opt_cursor_field(c, "rottable_blocks") is .Some(rc) {
+            if st_opt_str_field(c, "rottable_blocks") is .Some(rs) {
+                if rs.starts_with("#") {
+                    rb.push(rs)
+                } else {
+                    rb.push(normalize_mc_id(rs))
+                }
+            } else if st_opt_cursor_field(c, "rottable_blocks") is .Some(rc) {
                 let list = st_parse_str_array(rc)
-                for i in 0..list.len() { rb.push(normalize_mc_id(list[i])) }
+                for item in move list {
+                    if item.starts_with("#") {
+                        rb.push(move item)
+                    } else {
+                        rb.push(normalize_mc_id(item))
+                    }
+                }
             }
             StructureProcessorDef.BlockRot { integrity, rottable_blocks: rb }
         },
@@ -1371,6 +1626,36 @@ priv fn parse_processor_list_json(id: str, json_bytes: [u8]) -> ProcessorListDef
 // TemplatePool parser
 // ---------------------------------------------------------------------------
 
+priv fn set_pool_element_projection(move el: PoolElementDef, proj: Projection) -> PoolElementDef {
+    match move el {
+        .Single(s) => PoolElementDef.Single(SinglePoolElementDef {
+            location: s.location,
+            processors_ref: s.processors_ref,
+            inline_processors: s.inline_processors,
+            projection: proj,
+            is_legacy: s.is_legacy,
+            override_liquid_settings: s.override_liquid_settings,
+        }),
+        .LegacySingle(s) => PoolElementDef.LegacySingle(SinglePoolElementDef {
+            location: s.location,
+            processors_ref: s.processors_ref,
+            inline_processors: s.inline_processors,
+            projection: proj,
+            is_legacy: s.is_legacy,
+            override_liquid_settings: s.override_liquid_settings,
+        }),
+        .List { elements, .. } => {
+            let mapped: Vec<PoolElementDef> = Vec.with_capacity(elements.len())
+            for child in move elements {
+                mapped.push(set_pool_element_projection(move child, proj))
+            }
+            PoolElementDef.List { elements: move mapped, projection: proj }
+        },
+        .Feature { feature, .. } => .Feature { feature: move feature, projection: proj },
+        .Empty => .Empty,
+    }
+}
+
 priv fn parse_pool_element(c: std.json.Cursor, depth: i32) -> PoolElementDef {
     if depth > 4 {
         return PoolElementDef.Empty
@@ -1401,8 +1686,8 @@ priv fn parse_pool_element(c: std.json.Cursor, depth: i32) -> PoolElementDef {
             }
         }
         let ov_liq: Option<LiquidSettings> = match st_opt_str_field(c, "override_liquid_settings") {
-            .Some(s) => Option.Some(LiquidSettings.from_name(s)),
-            .None => Option.None,
+            .Some(s) => .Some(LiquidSettings.from_name(s)),
+            .None => .None,
         }
         let elem = SinglePoolElementDef {
             location: loc,
@@ -1421,9 +1706,15 @@ priv fn parse_pool_element(c: std.json.Cursor, depth: i32) -> PoolElementDef {
     if ty == "feature_pool_element" {
         let feat = match st_opt_str_field(c, "feature") {
             .Some(s) => normalize_mc_id(s),
-            .None => "",
+            .None => match st_opt_cursor_field(c, "feature") {
+                .Some(fc) => match st_opt_str_field(fc, "feature") {
+                    .Some(s) => normalize_mc_id(s),
+                    .None => "",
+                },
+                .None => "",
+            },
         }
-        return PoolElementDef.Feature { feature: feat, projection: proj }
+        return PoolElementDef.Feature { feature: feat, projection: Projection.Rigid }
     }
     if ty == "list_pool_element" {
         let elems: Vec<PoolElementDef> = []
@@ -1434,7 +1725,8 @@ priv fn parse_pool_element(c: std.json.Cursor, depth: i32) -> PoolElementDef {
                 match elem {
                     .None => break,
                     .Some(child_c) => {
-                        elems.push(parse_pool_element(child_c, depth + 1))
+                        let child = parse_pool_element(child_c, depth + 1)
+                        elems.push(set_pool_element_projection(move child, proj))
                         continue()
                     },
                 }
@@ -1510,18 +1802,18 @@ priv fn parse_nbt_palette(list: xb_nbt.NbtList, resolver: BlockStateResolver) ->
     let out = Vec.with_capacity<TemplatePaletteEntry>(list.len())
     for i in 0..list.len() {
         if list.get_compound(i) is .Some(comp) {
-            // MC 26.4.1 uses lowercase `id` / `properties`; legacy templates used `Name` / `Properties`.
-            let name = match comp.get_str("Name") {
+            // MC 26.3/26.4.1 uses lowercase `id` / `properties`; legacy templates used `Name` / `Properties`.
+            let name = match comp.get_str("id") {
                 .Some(s) => normalize_mc_id(s),
-                .None => match comp.get_str("id") {
+                .None => match comp.get_str("Name") {
                     .Some(s) => normalize_mc_id(s),
                     .None => "minecraft:air",
                 },
             }
             let props: Map<str, str> = Map.new()
-            let pcomp_opt: Option<xb_nbt.NbtCompound> = match comp.get_compound("Properties") {
+            let pcomp_opt: Option<xb_nbt.NbtCompound> = match comp.get_compound("properties") {
                 .Some(pc) => .Some(pc),
-                .None => comp.get_compound("properties"),
+                .None => comp.get_compound("Properties"),
             }
             if pcomp_opt is .Some(pcomp) {
                 let keys = pcomp.keys_view()
@@ -1546,12 +1838,24 @@ priv fn parse_nbt_palette(list: xb_nbt.NbtList, resolver: BlockStateResolver) ->
     out
 }
 
+priv fn nbt_tag_as_i32(tag_opt: Option<xb_nbt.NbtTag>) -> i32 {
+    match tag_opt {
+        .Some(.Int(v)) => v,
+        .Some(.Short(v)) => v.to_i32(),
+        .Some(.Byte(v)) => v.to_i32(),
+        .Some(.Long(v)) => v.to_i32(),
+        .Some(.Float(v)) => v.to_i32(),
+        .Some(.Double(v)) => v.to_i32(),
+        _ => 0,
+    }
+}
+
 priv fn read_nbt_int3(comp: xb_nbt.NbtCompound, key: str) -> (i32, i32, i32) {
     if comp.get_list(key) is .Some(l) {
         if l.len() >= 3 {
-            let x = match l.get_cloned(0) { .Some(.Int(v)) => v, _ => 0 }
-            let y = match l.get_cloned(1) { .Some(.Int(v)) => v, _ => 0 }
-            let z = match l.get_cloned(2) { .Some(.Int(v)) => v, _ => 0 }
+            let x = nbt_tag_as_i32(l.get_cloned(0))
+            let y = nbt_tag_as_i32(l.get_cloned(1))
+            let z = nbt_tag_as_i32(l.get_cloned(2))
             return (x, y, z)
         }
     }
@@ -1568,6 +1872,102 @@ priv fn read_nbt_double3(comp: xb_nbt.NbtCompound, key: str) -> (f64, f64, f64) 
         }
     }
     (0.0, 0.0, 0.0)
+}
+
+priv fn st_is_full_collision_block(resolver: BlockStateResolver, state_id: u32) -> bool {
+    if resolver.registry is .Some(reg) {
+        let si = state_id.to_u64()
+        if si < reg.shapes.state_shape.len() {
+            let boxes = reg.shapes.boxes(state_id)
+            if boxes.len() == 1u64 {
+                let b = boxes[0]
+                return b.min_x == 0.0 && b.min_y == 0.0 && b.min_z == 0.0
+                    && b.max_x == 1.0 && b.max_y == 1.0 && b.max_z == 1.0
+            }
+            return false
+        }
+    }
+    false
+}
+
+priv fn st_block_pos_lt(a: TemplateBlockInfo, b: TemplateBlockInfo) -> bool {
+    if a.y != b.y { return a.y < b.y }
+    if a.x != b.x { return a.x < b.x }
+    a.z < b.z
+}
+
+priv fn st_sort_indices_yxz(
+    blocks: [TemplateBlockInfo],
+    mut idxs: Vec<u64>,
+    mut scratch: Vec<u64>,
+    lo: u64,
+    hi: u64,
+) {
+    if hi - lo <= 1u64 {
+        return
+    }
+    let mid = lo + (hi - lo) / 2u64
+    st_sort_indices_yxz(blocks, mut idxs, mut scratch, lo, mid)
+    st_sort_indices_yxz(blocks, mut idxs, mut scratch, mid, hi)
+    let i = lo
+    let j = mid
+    let k = lo
+    while i < mid && j < hi {
+        if st_block_pos_lt(blocks[idxs[j]], blocks[idxs[i]]) {
+            scratch[k] = idxs[j]
+            j += 1u64
+        } else {
+            scratch[k] = idxs[i]
+            i += 1u64
+        }
+        k += 1u64
+    }
+    while i < mid {
+        scratch[k] = idxs[i]
+        i += 1u64
+        k += 1u64
+    }
+    while j < hi {
+        scratch[k] = idxs[j]
+        j += 1u64
+        k += 1u64
+    }
+    for m in lo..hi {
+        idxs[m] = scratch[m]
+    }
+}
+
+priv fn st_push_sorted_blocks(mut out: Vec<TemplateBlockInfo>, src: [TemplateBlockInfo], move group_idxs: Vec<u64>) {
+    let n = group_idxs.len()
+    if n == 0u64 {
+        return
+    }
+    let sorted = group_idxs
+    if n > 1u64 {
+        let scratch = Vec.with_capacity<u64>(n)
+        for _ in 0u64..n {
+            scratch.push(0u64)
+        }
+        st_sort_indices_yxz(src, mut sorted, mut scratch, 0u64, n)
+    }
+    for i in 0u64..n {
+        let b = src[sorted[i]]
+        let nbt_copy: Option<xb_nbt.NbtCompound> = match b.nbt {
+            .Some(nc) => .Some(xb_nbt.clone_compound(nc)),
+            .None => .None,
+        }
+        out.push(TemplateBlockInfo {
+            x: b.x,
+            y: b.y,
+            z: b.z,
+            palette_index: b.palette_index,
+            name: b.name.clone(),
+            props: b.props.clone(),
+            state_id: b.state_id,
+            has_nbt: b.has_nbt,
+            nbt: nbt_copy,
+        })
+    }
 }
 
 /// Decodes a raw or gzip-compressed Vanilla `.nbt` structure template buffer using `xb_nbt`.
@@ -1588,15 +1988,22 @@ pub fn decode_template_nbt(
     if root.get_list("palette") is .Some(pl) {
         primary_palette = parse_nbt_palette(pl, resolver)
     } else if root.get_list("palettes") is .Some(pls) {
-        if pls.len() > 0u64 {
-            if pls.get_cloned(0u64) is .Some(.List(sub_l)) {
-                primary_palette = parse_nbt_palette(sub_l, resolver)
+        for pi in 0u64..pls.len() {
+            if pls.get_cloned(pi) is .Some(.List(sub_l)) {
+                let decoded = parse_nbt_palette(sub_l, resolver)
+                if pi == 0u64 {
+                    primary_palette = decoded
+                } else {
+                    extra_palettes.push(decoded)
+                }
             }
         }
     }
 
-    let blocks: Vec<TemplateBlockInfo> = []
-    let jigsaws: Vec<JigsawBlockInfo> = []
+    let raw_blocks: Vec<TemplateBlockInfo> = []
+    let full_idxs: Vec<u64> = []
+    let other_idxs: Vec<u64> = []
+    let be_idxs: Vec<u64> = []
     if root.get_list("blocks") is .Some(bl) {
         for bi in 0..bl.len() {
             if bl.get_compound(bi) is .Some(bc) {
@@ -1617,45 +2024,8 @@ pub fn decode_template_nbt(
                 }
                 let nbt_opt = bc.get_compound("nbt")
                 let has_nbt = nbt_opt is .Some(_)
-                if bname == "minecraft:jigsaw" {
-                    let orient = match bprops.get_cloned("orientation") {
-                        .Some(s) => s,
-                        .None => "north_up",
-                    }
-                    let (front, top) = split_orientation(orient)
-                    let jname: str = "minecraft:empty"
-                    let jtarget: str = "minecraft:empty"
-                    let jpool: str = "minecraft:empty"
-                    let jfinal: str = "minecraft:air"
-                    let jjoint: str = "rollable"
-                    let jsel: i32 = 0
-                    let jplace: i32 = 0
-                    if nbt_opt is .Some(nc) {
-                        if nc.get_str("name") is .Some(s) { jname = normalize_mc_id(s) }
-                        if nc.get_str("target") is .Some(s) { jtarget = normalize_mc_id(s) }
-                        if nc.get_str("pool") is .Some(s) { jpool = normalize_mc_id(s) }
-                        if nc.get_str("final_state") is .Some(s) { jfinal = s }
-                        if nc.get_str("joint") is .Some(s) { jjoint = s }
-                        if nc.get_int("selection_priority") is .Some(v) { jsel = v }
-                        if nc.get_int("placement_priority") is .Some(v) { jplace = v }
-                    }
-                    jigsaws.push(JigsawBlockInfo {
-                        x: bx,
-                        y: by,
-                        z: bz,
-                        orientation: orient,
-                        front,
-                        top,
-                        name: jname,
-                        target: jtarget,
-                        pool: jpool,
-                        final_state: jfinal,
-                        joint: jjoint,
-                        selection_priority: jsel,
-                        placement_priority: jplace,
-                    })
-                }
-                blocks.push(TemplateBlockInfo {
+                let idx = raw_blocks.len()
+                raw_blocks.push(TemplateBlockInfo {
                     x: bx,
                     y: by,
                     z: bz,
@@ -1666,7 +2036,70 @@ pub fn decode_template_nbt(
                     has_nbt,
                     nbt: nbt_opt,
                 })
+                // Match Vanilla `StructureTemplate.loadPalette`: block entities,
+                // full-collision-shape blocks, then other blocks.
+                if has_nbt {
+                    be_idxs.push(idx)
+                } else if st_is_full_collision_block(resolver, bstate) {
+                    full_idxs.push(idx)
+                } else {
+                    other_idxs.push(idx)
+                }
             }
+        }
+    }
+
+    let blocks = Vec.with_capacity<TemplateBlockInfo>(raw_blocks.len())
+    st_push_sorted_blocks(mut blocks, raw_blocks.view_of(), move full_idxs)
+    st_push_sorted_blocks(mut blocks, raw_blocks.view_of(), move other_idxs)
+    st_push_sorted_blocks(mut blocks, raw_blocks.view_of(), move be_idxs)
+
+    let jigsaws: Vec<JigsawBlockInfo> = []
+    for bi in 0u64..blocks.len() {
+        let blk = blocks[bi]
+        if blk.name == "minecraft:jigsaw" {
+            let orient = match blk.props.get_cloned("orientation") {
+                .Some(s) => s,
+                .None => "north_up",
+            }
+            let (front, top) = split_orientation(orient)
+            let jname: str = "minecraft:empty"
+            let jtarget: str = "minecraft:empty"
+            let jpool: str = "minecraft:empty"
+            let jfinal: str = "minecraft:air"
+            // Match Vanilla `StructureTemplate.getDefaultJointType`:
+            // aligned when front face is horizontal, rollable when vertical.
+            let jjoint: str = if front != "up" && front != "down" { "aligned" } else { "rollable" }
+            let jsel: i32 = 0
+            let jplace: i32 = 0
+            if blk.nbt is .Some(nc) {
+                if nc.get_str("name") is .Some(s) { jname = normalize_mc_id(s) }
+                if nc.get_str("target") is .Some(s) { jtarget = normalize_mc_id(s) }
+                if nc.get_str("pool") is .Some(s) { jpool = normalize_mc_id(s) }
+                if nc.get_str("final_state") is .Some(s) { jfinal = s }
+                if nc.get_str("joint") is .Some(s) {
+                    if s == "rollable" || s == "aligned" {
+                        jjoint = s
+                    }
+                }
+                if nc.get_int("selection_priority") is .Some(v) { jsel = v }
+                if nc.get_int("placement_priority") is .Some(v) { jplace = v }
+            }
+            jigsaws.push(JigsawBlockInfo {
+                x: blk.x,
+                y: blk.y,
+                z: blk.z,
+                orientation: orient,
+                front,
+                top,
+                name: jname,
+                target: jtarget,
+                pool: jpool,
+                final_state: jfinal,
+                joint: jjoint,
+                selection_priority: jsel,
+                placement_priority: jplace,
+            })
         }
     }
 
@@ -1676,7 +2109,8 @@ pub fn decode_template_nbt(
             if el.get_compound(ei) is .Some(ec) {
                 let (ex, ey, ez) = read_nbt_double3(ec, "pos")
                 let (ebx, eby, ebz) = read_nbt_int3(ec, "blockPos")
-                let eid = match ec.get_compound("nbt") {
+                let ent_nbt = ec.get_compound("nbt")
+                let eid = match ent_nbt {
                     .Some(nc) => match nc.get_str("id") { .Some(s) => s, .None => "" },
                     .None => "",
                 }
@@ -1688,6 +2122,7 @@ pub fn decode_template_nbt(
                     block_y: eby,
                     block_z: ebz,
                     entity_id: eid,
+                    nbt: ent_nbt,
                 })
             }
         }
@@ -1915,7 +2350,7 @@ pub fn StructureDataPack.is_biome_allowed_by_idx(pack: StructureDataPack, idx: u
     }
     let s = pack.structures[idx]
     if s.biome_ids.len() == 0 {
-        return true
+        return false
     }
     if biome_id < 64u32 {
         (s.biome_mask_lo & (1u64 << biome_id.to_u64())) != 0u64
@@ -1929,6 +2364,33 @@ pub fn StructureDataPack.is_biome_allowed_by_idx(pack: StructureDataPack, idx: u
         }
         false
     }
+}
+
+pub fn StructureDataPack.get_biome_tag(pack: StructureDataPack, tag_id: str) -> Option<Vec<u32>> {
+    pack.biome_tags.get_cloned(normalize_mc_id(tag_id))
+}
+
+pub fn StructureTemplate.palette_count(tpl: StructureTemplate) -> u64 {
+    1u64 + tpl.extra_palettes.len()
+}
+
+pub fn StructureTemplate.resolve_block_in_palette(
+    tpl: StructureTemplate,
+    palette_idx: u64,
+    blk: TemplateBlockInfo,
+) -> (str, Map<str, str>, u32) {
+    if palette_idx > 0u64 {
+        let ep_idx = palette_idx - 1u64
+        if ep_idx < tpl.extra_palettes.len() {
+            let ep = tpl.extra_palettes[ep_idx]
+            let pidx = blk.palette_index.to_u64()
+            if pidx < ep.len() {
+                let pe = ep[pidx]
+                return (pe.name.clone(), pe.props.clone(), pe.state_id)
+            }
+        }
+    }
+    (blk.name.clone(), blk.props.clone(), blk.state_id)
 }
 
 pub fn StructureDataPack.structure_idx(pack: StructureDataPack, structure_id: str) -> Option<u64> {

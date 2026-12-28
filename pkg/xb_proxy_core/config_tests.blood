@@ -1,0 +1,245 @@
+/// Tests for `[forced-host-motds]`, `show-max-players`,
+/// `sample-players-in-ping`, routing aliases, and case-insensitive normalized
+/// host/route lookups matching Rust `beichen-proxy::config`.
+namespace xb_proxy_core
+
+test "TOML group tables replace implicit grants, including explicitly empty tables" {
+    let config = parse_config_text("[luckperms]\ndefault-group = \"Guest\"\n[luckperms.groups]\n\"guest\" = [\n \"beichen.proxy.hub\",\n]\noperator = [\"beichen.proxy.glist\"]\n[luckperms.users]\n\"Sam\" = [\"group.operator\"]\n", ".")
+    let perms = configured_permissions(config, "{\"users\":{\"Visitor\":[\"*\"]}}")
+    assert perms.has_command_permission("Visitor", "hub")
+    assert perms.has_command_permission("Visitor", "lobby")
+    assert !perms.has_command_permission("Visitor", "server")
+    assert !perms.has_command_permission("Visitor", "glist")
+    assert perms.has_command_permission("sam", "glist")
+    let none = configured_permissions(parse_config_text("[luckperms.groups]\n", "."), "")
+    assert !none.has_command_permission("Visitor", "hub")
+    let off = configured_permissions(parse_config_text("[luckperms]\nenabled=false\n[luckperms.groups]\ndefault=[\"*\"]\n", "."), "")
+    assert !off.has_command_permission("Visitor", "hub")
+}
+
+test "config defaults match Rust status flags and forced-host MOTD map" {
+    let cfg = Config.defaults()
+    assert cfg.max_players == 500u64
+    assert !cfg.sample_players_in_ping
+    assert cfg.forced_host_motds.len() == 0u64
+    assert motd_for_host(cfg, "play.example.test") == cfg.motd
+}
+
+test "parse_config_text reads show-max-players, sample-players-in-ping, and forced-host-motds" {
+    let text = "motd = \"<gold>Default &aMOTD\"\nshow-max-players = 250\nsample-players-in-ping = true\n[servers]\n\"Main\" = \"127.0.0.1:25566\"\n'Meetups' = '127.0.0.1:25567'\ntry = [\n    \"Main\",\n    'Meetups',\n]\n[forced-hosts]\n\"24H.Example.Test.\" = [\n    \"Meetups\",\n    \"Main\",\n]\n'Arena.Example.Test:25565' = [\"arena\", \"missing\"]\n[forced-host-motds]\n\"24H.Example.Test.\" = \"<#ff5555>Meetups Offline\"\n'arena.example.test:25565' = '<green>Literal \\n Line'\n\"seg\".'mix.example.test' = \"Mixed \\\"Quote\\\"\"\ncleared.example.test = \"Old\"\nCLEARED.EXAMPLE.TEST. = \"\"\n[via.backend-protocols]\n\"Meetups\" = 777\n'main' = 778\n"
+    let cfg = parse_config_text(text, "/tmp")
+    assert cfg.max_players == 250u64
+    assert cfg.sample_players_in_ping
+    assert cfg.motd == "<gold>Default &aMOTD"
+    assert cfg.try_order.len() == 2u64
+    assert cfg.try_order[0] == "Main"
+    assert cfg.try_order[1] == "Meetups"
+
+    let .Some(main_addr) = backend_addr(cfg, "MAIN") else { assert false; return }
+    assert main_addr == "127.0.0.1:25566"
+    let .Some(meetups_addr) = backend_addr(cfg, "meetups") else { assert false; return }
+    assert meetups_addr == "127.0.0.1:25567"
+
+    assert motd_for_host(cfg, "24h.example.test") == "<#ff5555>Meetups Offline"
+    assert motd_for_host(cfg, "24H.EXAMPLE.TEST.:25565\0FML\0") == "<#ff5555>Meetups Offline"
+    assert motd_for_host(cfg, "24h.example.test///1.2.3.4///12345") == "<#ff5555>Meetups Offline"
+    assert motd_for_host(cfg, "24h.example.test.?_o=24h.example.test%3A25565") == "<#ff5555>Meetups Offline"
+    assert motd_for_host(cfg, "ARENA.EXAMPLE.TEST.") == "<green>Literal \\n Line"
+    assert motd_for_host(cfg, "SEG.MIX.EXAMPLE.TEST") == "Mixed \"Quote\""
+    assert motd_for_host(cfg, "cleared.example.test") == "<gold>Default &aMOTD"
+    assert motd_for_host(cfg, "unknown.example.test") == "<gold>Default &aMOTD"
+
+    let .Some(vp_m) = cfg.via_backend_protocols.lookup("meetups") else { assert false; return }
+    assert vp_m == 777u32
+    let .Some(vp_main) = cfg.via_backend_protocols.lookup("main") else { assert false; return }
+    assert vp_main == 778u32
+}
+
+test "forced_route_for_host and route_for_host normalize keys, ports, and aliases case-insensitively" {
+    let cfg = Config.defaults()
+    let def_try: Vec<str> = []
+    def_try.push("main")
+    cfg.try_order = move def_try
+    let fh_list: Vec<str> = []
+    fh_list.push("Meetups")
+    cfg.forced_host_routes.insert("24H.Example.Test.", move fh_list)
+    cfg.forced_hosts.insert("Legacy.Example.Test.:25565", "UHC")
+
+    let hosts: Vec<str> = [
+        "24h.example.test",
+        "24H.EXAMPLE.TEST.",
+        "24h.example.test:25565",
+        "24h.example.test\0FML3\0",
+        "24h.example.test///1.2.3.4///12345",
+        "24h.example.test.?_o=24h.example.test%3A25565",
+        "24h.example.test?_id=abc123",
+        "24h.example.test?a=b\0FML\0",
+        "24h.example.test:25565?a=b",
+        "  24h.example.test.:25565  ",
+    ]
+    for i in 0u64..hosts.len() {
+        let h = hosts[i]
+        let .Some(routes) = forced_route_for_host(cfg, h) else { assert false; return }
+        assert routes.len() == 1u64 && routes[0] == "Meetups"
+        let resolved = route_for_host(cfg, h)
+        assert resolved.len() == 1u64 && resolved[0] == "Meetups"
+    }
+
+    let .Some(legacy_routes) = forced_route_for_host(cfg, "legacy.example.test") else { assert false; return }
+    assert legacy_routes.len() == 1u64 && legacy_routes[0] == "UHC"
+    assert forced_route_for_host(cfg, "play.example.test") is .None
+    let fallback = route_for_host(cfg, "play.example.test")
+    assert fallback.len() == 1u64 && fallback[0] == "main"
+
+    let clear_cfg = parse_config_text("[servers]\nmain = \"127.0.0.1:25566\"\ntry = [\"main\"]\n[forced-hosts]\n\"24H.TEST.\" = [\"main\"]\n24h.test:25565 = []\n", "/tmp")
+    assert forced_route_for_host(clear_cfg, "24h.test") is .None
+    assert parse_config_text("show-max-players = 0\n", "/tmp").max_players == 0u64
+    assert parse_config_text("show-max-players = invalid\n", "/tmp").max_players == 500u64
+}
+
+test "parse_config_text parses plhide.groups nested tables, inline tables, and dotted keys" {
+    let nested = "[plhide]\nenabled = true\nmode = \"blacklist\"\ncommands = [\"plugins\"]\n[plhide.groups.\"VIP\"]\nmode = \"WHITELIST\"\ncommands = [\n  \"hub\",\n  \"help\",\n]\n[plhide.groups.staff]\ncommands = [\"ver\"]\n[plhide.groups.guest]\n[plhide.groups.\"tier.1\"]\nmode = \"blacklist\"\ncommands = [\"pl\"]\n"
+    let cfg = parse_config_text(nested, "/tmp")
+    assert cfg.plhide_groups.len() == 4u64
+    let .Some(vip) = cfg.plhide_groups.get_view("vip") else { assert false; return }
+    assert vip.mode == "whitelist" && vip.commands.len() == 2u64 && vip.commands[0] == "hub" && vip.commands[1] == "help"
+    let .Some(staff) = cfg.plhide_groups.get_view("staff") else { assert false; return }
+    assert staff.mode == "blacklist" && staff.commands.len() == 1u64 && staff.commands[0] == "ver"
+    let .Some(guest) = cfg.plhide_groups.get_view("guest") else { assert false; return }
+    assert guest.mode == "blacklist" && guest.commands.len() == 0u64
+    let .Some(tier) = cfg.plhide_groups.get_view("tier.1") else { assert false; return }
+    assert tier.mode == "blacklist" && tier.commands.len() == 1u64 && tier.commands[0] == "pl"
+
+    let base_pl = xb_proxy_addons.PlHideConfig {
+        enabled: true,
+        mode: cfg.plhide_mode.clone(),
+        commands: cfg.plhide_commands.clone(),
+        bypass_permission: cfg.plhide_bypass_permission.clone(),
+    }
+    let resolved_vip = xb_proxy_addons.resolve_plhide_rule(base_pl, cfg.plhide_groups, ["VIP", "default"])
+    assert resolved_vip.mode == "whitelist" && resolved_vip.commands.len() == 2u64
+    let resolved_fallback = xb_proxy_addons.resolve_plhide_rule(base_pl, cfg.plhide_groups, ["unknown"])
+    assert resolved_fallback.mode == "blacklist" && resolved_fallback.commands.len() == 1u64 && resolved_fallback.commands[0] == "plugins"
+
+    let inline_under_groups = "[plhide.groups]\n\"Alpha\" = { mode = \"whitelist\", commands = [\"hub\", \"server\"] }\nempty = {}\nBeta.mode = \"blacklist\"\nBeta.commands = [\n  \"about\",\n]\n"
+    let cfg_g = parse_config_text(inline_under_groups, "/tmp")
+    assert cfg_g.plhide_groups.len() == 3u64
+    let .Some(alpha) = cfg_g.plhide_groups.get_view("alpha") else { assert false; return }
+    assert alpha.mode == "whitelist" && alpha.commands.len() == 2u64
+    let .Some(empty_g) = cfg_g.plhide_groups.get_view("empty") else { assert false; return }
+    assert empty_g.mode == "blacklist" && empty_g.commands.len() == 0u64
+    let .Some(beta) = cfg_g.plhide_groups.get_view("beta") else { assert false; return }
+    assert beta.mode == "blacklist" && beta.commands.len() == 1u64 && beta.commands[0] == "about"
+
+    let inline_under_plhide = "[plhide]\nenabled = true\ngroups = { \"VIP\" = { mode = \"whitelist\", commands = [\"hub\"] }, mod = { commands = [\"ver\"] }, helper.mode = \"whitelist\", helper.commands = [\"help\"] }\n"
+    let cfg_p = parse_config_text(inline_under_plhide, "/tmp")
+    assert cfg_p.plhide_groups.len() == 3u64
+    let .Some(pv) = cfg_p.plhide_groups.get_view("vip") else { assert false; return }
+    assert pv.mode == "whitelist" && pv.commands.len() == 1u64 && pv.commands[0] == "hub"
+    let .Some(pm) = cfg_p.plhide_groups.get_view("mod") else { assert false; return }
+    assert pm.mode == "blacklist" && pm.commands.len() == 1u64 && pm.commands[0] == "ver"
+    let .Some(ph) = cfg_p.plhide_groups.get_view("helper") else { assert false; return }
+    assert ph.mode == "whitelist" && ph.commands.len() == 1u64 && ph.commands[0] == "help"
+
+    let top_dotted = "plhide.groups.ops = { mode = \"blacklist\", commands = [] }\nplhide.groups.vip.mode = \"whitelist\"\nplhide.groups.vip.commands = [\"hub\"]\n"
+    let cfg_top = parse_config_text(top_dotted, "/tmp")
+    assert cfg_top.plhide_groups.len() == 2u64
+    let .Some(tv) = cfg_top.plhide_groups.get_view("vip") else { assert false; return }
+    assert tv.mode == "whitelist" && tv.commands.len() == 1u64
+}
+
+test "plhide.groups helpers and validate_config_common reject invalid syntax and modes" {
+    assert parse_plhide_group_section("plhide.groups") is .Ok(.None)
+    assert parse_plhide_group_section("plhide.groups.VIP") is .Ok(.Some("vip"))
+    assert parse_plhide_group_section("plhide.groups.\"tier.1\"") is .Ok(.Some("tier.1"))
+    assert parse_plhide_group_section("plhide.groups.\"\"") is .Err(_)
+    assert parse_plhide_group_section("plhide.groups.vip.extra") is .Err(_)
+
+    let cfg = Config.defaults()
+    assert apply_plhide_groups_entry(mut cfg, "plhide", "enabled", "true") is .Ok(false)
+    assert apply_plhide_groups_entry(mut cfg, "plhide.groups.vip", "mode", "\"bogus\"") is .Err(_)
+    assert apply_plhide_groups_entry(mut cfg, "plhide.groups.vip", "mode", "whitelist") is .Err(_)
+    assert apply_plhide_groups_entry(mut cfg, "plhide.groups.vip", "commands", "\"hub\"") is .Err(_)
+    assert apply_plhide_groups_entry(mut cfg, "plhide.groups.vip", "commands", "[123]") is .Err(_)
+    assert apply_plhide_groups_entry(mut cfg, "plhide.groups", "vip", "{ mode = \"whitelist\", }") is .Err(_)
+    assert apply_plhide_groups_entry(mut cfg, "plhide.groups", "vip", "{ mode = \"whitelist\", mode = \"blacklist\" }") is .Err(_)
+    assert apply_plhide_groups_entry(mut cfg, "plhide", "groups", "{ vip = {}, VIP = {} }") is .Err(_)
+    assert apply_plhide_groups_entry(mut cfg, "plhide", "groups", "{ vip = {}, vip.mode = \"whitelist\" }") is .Err(_)
+    assert apply_plhide_groups_entry(mut cfg, "plhide", "groups", "[]") is .Err(_)
+    assert apply_plhide_groups_entry(mut cfg, "plhide.groups", "\"\"", "{}") is .Err(_)
+    assert apply_plhide_groups_entry(mut cfg, "plhide.groups.vip", "sub.mode", "\"whitelist\"") is .Err(_)
+    assert cfg.plhide_groups.len() == 0u64
+
+    let bad_cfg = Config.defaults()
+    bad_cfg.secret = "0123456789abcdef"
+    bad_cfg.backends.insert("lobby", "127.0.0.1:25565")
+    bad_cfg.plhide_groups.insert("vip", xb_proxy_addons.PlHideGroupRule { mode: "bogus", commands: [] })
+    assert validate_config_common(bad_cfg).contains("plhide.groups.vip")
+}
+
+test "legacy geyser and bedrock stanzas require enabled=false and guide migration to GeyserMC" {
+    let base = "forwarding-secret = \"0123456789abcdef\"\n[servers]\nlobby = \"127.0.0.1:25565\"\n"
+    let allowed: Vec<str> = [
+        base.clone(),
+        "${base}[geyser]\nenabled = false\n",
+        "${base}[geyser]\nenabled = false\nbind = \"0.0.0.0:19132\"\ntransport = \"bogus\"\nusername-prefix = \"non_ascii_é_too_long_prefix\"\n",
+        "${base}[bedrock]\nenabled = false\nbind = \"\"\n",
+        "${base}[geyser]\nenabled = false\n[bedrock]\nenabled = false\n",
+        "geyser.enabled = false\n${base}",
+        "geyser = { enabled = false, bind = \"0.0.0.0:19132\" }\n${base}",
+        "${base}[geyser]\nenabled = false\n[geyser.raknet]\nenabled = false\n",
+        "forwarding-secret = \"0123456789abcdef\"\n[servers]\ngeyser = \"127.0.0.1:25565\"\n[forced-hosts]\n\"bedrock.example.com\" = [\"geyser\"]\n",
+    ]
+    for i in 0u64..allowed.len() {
+        assert validate_legacy_bridge_stanzas(allowed[i]).is_empty()
+        let cfg = parse_config_text(allowed[i], "/tmp")
+        assert cfg.legacy_bridge_error.is_empty()
+        assert validate_config_common(cfg).is_empty()
+    }
+
+    let geyser_bad: Vec<str> = [
+        "${base}[geyser]\nenabled = true\n",
+        "${base}[\"geyser\"]\nenabled = true\n",
+        "${base}[GEYSER]\nenabled = true\n",
+        "${base}[geyser]\n",
+        "${base}[geyser]\nbind = \"0.0.0.0:19132\"\n",
+        "${base}[geyser]\ntransport = \"raknet\"\n",
+        "${base}[geyser]\nenabled = true\nenabled = false\n",
+        "${base}[geyser]\nenabled = false\nenabled = true\n",
+        "${base}[geyser]\nenabled = false\nenabled = false\n",
+        "${base}[geyser]\nenabled = \"false\"\n",
+        "geyser.enabled = true\n${base}",
+        "geyser.enabled.sub = false\n${base}",
+        "geyser = { enabled = true }\n${base}",
+        "geyser = { bind = \"0.0.0.0:19132\" }\n${base}",
+        "geyser = { enabled = false, sub = { enabled = true } }\n${base}",
+        "geyser = true\n${base}",
+        "${base}[geyser]\nenabled = false\n[geyser.raknet]\nenabled = true\n",
+        "${base}[geyser.raknet]\nenabled = false\n",
+        "${base}[geyser]\nenabled = true\n[bedrock]\nenabled = false\n",
+    ]
+    for i in 0u64..geyser_bad.len() {
+        let err = validate_legacy_bridge_stanzas(geyser_bad[i])
+        assert err.contains("[geyser]") && err.contains("GeyserMC") && err.contains("geysermc.org")
+        let cfg = parse_config_text(geyser_bad[i], "/tmp")
+        let c_err = validate_config_common(cfg)
+        assert c_err.contains("[geyser]") && c_err.contains("GeyserMC") && c_err.contains("geysermc.org")
+    }
+
+    let bedrock_bad: Vec<str> = [
+        "${base}[bedrock]\nenabled = true\n",
+        "${base}['BEDROCK']\nenabled = true\n",
+        "${base}[bedrock]\nbind = \"0.0.0.0:19132\"\n",
+        "${base}[bedrock]\nenabled = false\nenabled = true\n",
+        "${base}[bedrock]\nenabled = false\nenabled = false\n",
+        "bedrock = false\n${base}",
+        "${base}[geyser]\nenabled = false\n[bedrock]\nenabled = true\n",
+    ]
+    for i in 0u64..bedrock_bad.len() {
+        let err = validate_legacy_bridge_stanzas(bedrock_bad[i])
+        assert err.contains("[bedrock]") && err.contains("GeyserMC") && err.contains("geysermc.org")
+        let cfg = parse_config_text(bedrock_bad[i], "/tmp")
+        let c_err = validate_config_common(cfg)
+        assert c_err.contains("[bedrock]") && c_err.contains("GeyserMC") && c_err.contains("geysermc.org")
+    }
+}

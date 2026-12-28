@@ -6,13 +6,13 @@
 /// - implemented: pick item (block/entity), ping request/pong echo, change
 ///   game mode (OP 2+), signed chat command (same path as unsigned), set
 ///   command block (creative + OP 2+), spectator action / teleport to entity
-///   (spectator camera), resource pack response, command suggestions.
+///   (spectator camera), resource pack response, command suggestions, custom
+///   click action (hot plugin dialog response).
 /// - knowingly ignored with the same reason as the reference: chat ack,
 ///   chat session update, cookie response, configuration acknowledged, change/
 ///   lock difficulty, debug subscription request, block/entity tag query,
 ///   jigsaw generate/set, structure block, test block / test instance block
-///   action, command minecart, game rule, custom click action (no dialog game
-///   mode listener).
+///   action, command minecart, game rule.
 namespace xb_server
 
 // ---------------------------------------------------------------------------
@@ -151,7 +151,8 @@ pub fn play_extra_dispatch(
             },
         }
         if cc_opt is .Some(cc) {
-            play_dispatch_signed_command(mut srv, conn_id, cc.command)
+            dim_leave(mut srv)
+            dispatch_player_command(mut srv, conn_id, cc.command)
         }
         return
     }
@@ -243,11 +244,38 @@ pub fn play_extra_dispatch(
             },
         }
         if rp_opt is .Some(rp) {
-            // The reference forwards the status to plugins when a game mode
-            // listens and disconnects a decline only when a resource pack is
-            // configured as required. Blood has no required-pack config and no
-            // resource-pack plugin event, so the status is accepted and dropped.
-            let _ = rp.action
+            dispatch_pack_status(mut srv, conn_raw, rp)
+            if pack_decline_required(srv, rp) {
+                disconnect_required_pack(mut srv, conn_id, xb_proto.PLAY_CB_DISCONNECT)
+            }
+        }
+        return
+    }
+
+    // --- custom click action (hot plugin dialog response) ---
+    if pkt_id == xb_proto.PLAY_SB_CUSTOM_CLICK_ACTION {
+        let cc_opt: Option<(str, Vec<u8>)> = try {
+            let id = r.read_str(xb_proto.DEFAULT_MAX_STRING_UNITS)?
+            let plen = r.read_varint()?
+            if plen < 0 || plen > 65536 {
+                .None
+            } else {
+                let raw = r.read_bytes(plen.to_u64())?
+                let data: Vec<u8> = if raw.is_empty() || raw[0u64] == 0u8 {
+                    []
+                } else {
+                    xb_api.own_bytes(raw)
+                }
+                .Some((id, move data))
+            }
+        } catch {
+            err => {
+                srv.log_line("custom click action decode error: ${std.text.show(err)}")
+                .None
+            },
+        }
+        if cc_opt is .Some(cc) {
+            let _ = handle_hot_dialog_click(mut srv, conn_raw, cc.0, cc.1.view_of())
         }
         return
     }
@@ -276,8 +304,7 @@ pub fn play_extra_dispatch(
         || pkt_id == xb_proto.PLAY_SB_SET_JIGSAW_BLOCK
         || pkt_id == xb_proto.PLAY_SB_SET_STRUCTURE_BLOCK
         || pkt_id == xb_proto.PLAY_SB_SET_TEST_BLOCK
-        || pkt_id == xb_proto.PLAY_SB_TEST_INSTANCE_BLOCK_ACTION
-        || pkt_id == xb_proto.PLAY_SB_CUSTOM_CLICK_ACTION {
+        || pkt_id == xb_proto.PLAY_SB_TEST_INSTANCE_BLOCK_ACTION {
         // Reference no-op sinks: debug/query/admin packets the reference does
         // not implement; structure/jigsaw/test block editing is likewise a
         // no-op in the reference.
@@ -290,67 +317,25 @@ pub fn play_extra_dispatch(
 // ---------------------------------------------------------------------------
 
 pub fn play_change_game_mode(mut srv: ServerState, conn_raw: u64, game_type: i32) needs { xb_net.NetTransport } {
+    if game_type < 0 || game_type > 3 {
+        return
+    }
     let .Some(s) = srv.sessions.remove(conn_raw) else { return }
-    if s.op_level < 2u8 {
+    if ac_op_level(srv, s) < 2u8 {
         srv.sessions.insert(conn_raw, move s)
         return
     }
-    let raw_u8 = game_type.to_u8()
-    let mode_opt = xb_player.GameMode.from_wire_u8(raw_u8)
+    let mode_opt = xb_player.GameMode.from_wire_u8(game_type.to_u8())
     let .Some(mode) = mode_opt else {
         srv.sessions.insert(conn_raw, move s)
         return
     }
-    s.vitals.gamemode = mode
-    let _ = send_player_abilities_for_mode(mut srv, s.conn_id, mode)
-    broadcast_game_mode(mut srv, s)
-    srv.writer.clear()
-    xb_proto.GameEvent { event: 3u8, param: mode.to_wire_u8().to_f32() }.encode(mut srv.writer)
-    let _ = send_packet_from_writer(mut srv, s.conn_id, xb_proto.PLAY_CB_GAME_EVENT)
-    sync_player_attributes_if_changed(mut srv, mut s)
-    flush_player_metadata_if_dirty(mut srv, mut s)
-    let self_eid = s.entity_id
+    set_session_game_mode_safe(mut srv, mut s, mode)
     srv.sessions.insert(conn_raw, move s)
-    spectator_on_gamemode_change(mut srv, conn_raw, self_eid, mode)
 }
 
 // ---------------------------------------------------------------------------
-// Signed chat command
-// ---------------------------------------------------------------------------
 
-priv fn play_dispatch_signed_command(
-    mut srv: ServerState,
-    conn_id: xb_net.ConnId,
-    command: str,
-) needs { std.sys.Fs, xb_plugins.HotLoader, xb_net.NetTransport } {
-    dim_leave(mut srv)
-    let .Some(s) = srv.sessions.remove(conn_id.raw) else { return }
-    let cmd_name = s.name.clone()
-    let cmd_x = s.x
-    let cmd_y = s.y
-    let cmd_z = s.z
-    let cmd_yaw = s.yaw
-    let cmd_pitch = s.pitch
-    let snap = player_snapshot_from_session(s)
-    srv.sessions.insert(conn_id.raw, move s)
-    let handled = dispatch_plugin_command(mut srv, snap, command)
-    if !handled && srv.sessions.contains(conn_id.raw) {
-        handle_builtin_player_command(
-            mut srv,
-            conn_id,
-            cmd_name,
-            cmd_x,
-            cmd_y,
-            cmd_z,
-            cmd_yaw,
-            cmd_pitch,
-            command,
-        )
-    }
-    flush_pending_console_cmds(mut srv)
-}
-
-// ---------------------------------------------------------------------------
 // Pick item (block / entity) and hotbar selection
 // ---------------------------------------------------------------------------
 
@@ -752,7 +737,7 @@ pub fn spectator_target_pose(
     for i in 0..srv.stage8.extras.len() {
         let e = srv.stage8.extras[i]
         if e.entity_id == target_eid && e.alive {
-            return .Some((e.dim, e.x, e.y, e.z, e.yaw, e.pitch, true))
+            return .Some((ir_extra_dim_u8(srv, e), e.x, e.y, e.z, e.yaw, e.pitch, true))
         }
     }
     if srv.entities.slot_by_entity_id(target_eid) is .Some(slot) {
@@ -816,7 +801,7 @@ pub fn spectator_on_target_gone(
 }
 
 /// Enforces camera exit when `conn_raw` changes gamemode:
-/// leaving Spectator detaches self; entering Spectator detaches watchers.
+/// leaving Spectator detaches self; entering Spectator dismounts and detaches watchers.
 pub fn spectator_on_gamemode_change(
     mut srv: ServerState,
     conn_raw: u64,
@@ -824,6 +809,9 @@ pub fn spectator_on_gamemode_change(
     new_mode: xb_player.GameMode,
 ) needs { xb_net.NetTransport } {
     if new_mode == .Spectator {
+        if srv.stage8.rider_vehicle.contains(entity_id) {
+            let _ = s8_dismount_entity(mut srv, entity_id, false, true)
+        }
         spectator_on_target_gone(mut srv, entity_id)
     } else {
         let _ = spectator_clear_camera(mut srv, conn_raw, false)
@@ -844,7 +832,13 @@ pub fn spectator_enter_pov(
     if !loaded_ok || target_eid <= 0 || target_eid == self_eid {
         return false
     }
-    let self_dim = s8_dim_to_u8(stage10_player_dim(srv.stage10, conn_raw))
+    if srv.entity_to_conn.lookup(target_eid) is .Some(tc) {
+        if !ir_spectator_player_visible(srv, conn_raw, tc) {
+            return false
+        }
+    }
+    let self_dim_val = stage10_player_dim(srv.stage10, conn_raw)
+    let self_dim = s8_dim_to_u8(self_dim_val)
     let .Some(pose) = spectator_target_pose(srv, target_eid) else {
         return false
     }
@@ -852,10 +846,11 @@ pub fn spectator_enter_pov(
     if !valid || tdim != self_dim {
         return false
     }
+    let wb = wb_for_dim(srv, self_dim_val)
+    if !ir_wb_within_block(wb, srv.tick, sx, sz) || !ir_wb_within_block(wb, srv.tick, tx, tz) {
+        return false
+    }
     if check_range {
-        if !srv.stage7.world_border.is_inside(srv.tick, sx, sz) {
-            return false
-        }
         let dx = sx - tx
         let dy = sy - ty
         let dz = sz - tz
@@ -868,6 +863,136 @@ pub fn spectator_enter_pov(
     xb_proto.SetCamera { entity_id: target_eid }.encode(mut srv.writer)
     let _ = send_packet_from_writer(mut srv, xb_net.ConnId { raw: conn_raw }, xb_proto.PLAY_CB_SET_CAMERA)
     true
+}
+
+/// Action-bar hint shown when a spectator left-click path opens the inventory view.
+pub const SPECTATOR_POV_HINT: str = "POV: Shift + Click Izq. o /pov <jugador>"
+
+priv fn spectator_send_pov_hint(
+    mut srv: ServerState,
+    conn_id: xb_net.ConnId,
+) needs { xb_net.NetTransport } {
+    if !srv.play_conns.contains(conn_id.raw) {
+        return
+    }
+    srv.writer.clear()
+    xb_proto.SetActionBarTextCb { text: xb_proto.cb_text_nbt(SPECTATOR_POV_HINT) }.encode(mut srv.writer)
+    let _ = send_packet_from_writer(mut srv, conn_id, xb_proto.PLAY_CB_SET_ACTION_BAR_TEXT)
+}
+
+priv fn spectator_viewer_menu_cid(srv: ServerState, conn_raw: u64) -> i32 {
+    match srv.hot_plugins.open_menus.lookup(conn_raw) {
+        .Some(m) => m.container_id,
+        .None => 0i32,
+    }
+}
+
+/// Dispatches `/inv <target_name>` as the spectator player (never elevated)
+/// when a Tier-B hot plugin or native addon handles the command. A hot grant
+/// only suppresses POV when it actually opened a viewer screen; a denial that
+/// replies or cancels leaves `/inv` unopened so vanilla POV fallback stays.
+priv fn spectator_try_open_player_inv(
+    mut srv: ServerState,
+    conn_id: xb_net.ConnId,
+    target_name: str,
+) -> bool needs { xb_net.NetTransport, xb_plugins.HotLoader } {
+    if !xb_proto.valid_player_name(target_name) {
+        return false
+    }
+    let has_native = srv.native_host_box != 0u64 && srv.native_dispatch_fn != 0u64
+    let has_hot = !srv.hot_plugins.is_empty()
+    if !has_hot && !has_native {
+        return false
+    }
+    let cmd_line = "inv $target_name"
+    if has_hot {
+        let _ = perm_sync_command_registry(mut srv)
+        if !srv.hot_command_registry.is_empty() {
+            if rt_player_actor(srv, conn_id.raw, false) is .Some(actor) {
+                let grants = perm_interactive_grants(mut srv, conn_id.raw, actor.name, actor.uuid)
+                let ids = make_viewer_ids(actor.op_level, actor.name, actor.uuid)
+                let route_words = hot_split_unicode_ws(cmd_line)
+                if first_denied_literal(srv.hot_command_registry, route_words.view_of(), [], ids, grants).is_some() {
+                    return false
+                }
+            }
+        }
+        let snap_opt: Option<xb_api.PlayerSnapshot> = match srv.sessions.get_view(conn_id.raw) {
+            .Some(s) => .Some(player_snapshot_from_session(s)),
+            .None => .None,
+        }
+        let .Some(snap) = snap_opt else { return false }
+        let prev_cid = spectator_viewer_menu_cid(srv, conn_id.raw)
+        if dispatch_plugin_command(mut srv, snap, cmd_line) {
+            let new_cid = spectator_viewer_menu_cid(srv, conn_id.raw)
+            return new_cid != 0i32 && new_cid != prev_cid
+        }
+    }
+    if has_native && srv.sessions.contains(conn_id.raw) {
+        let (nat_handled, nat_out) = dispatch_native_command(mut srv, .Some(conn_id.raw), cmd_line)
+        if nat_handled {
+            if !nat_out.is_empty() {
+                let _ = send_system_chat(mut srv, conn_id, nat_out, .None, false)
+            }
+            return true
+        }
+    }
+    false
+}
+
+/// Handles a spectator main-hand left-click (`PLAY_SB_ATTACK`) on `target_eid`.
+/// Mirrors the Rust spectator-start hook plus core `handleSpectatorAction`: the
+/// same loaded/same-world/visible/reach/pickable gates apply first; Shift+left-
+/// click bypasses the inventory view into POV, otherwise a player target tries
+/// the real `/inv` invocation (screen + hint only when it opens), and every
+/// other case falls back to vanilla spectator POV.
+pub fn spectator_handle_attack(
+    mut srv: ServerState,
+    conn_id: xb_net.ConnId,
+    target_eid: i32,
+) -> bool needs { xb_net.NetTransport, xb_plugins.HotLoader } {
+    let conn_raw = conn_id.raw
+    let (self_ok, sneaking): (bool, bool) = match srv.sessions.get_view(conn_raw) {
+        .Some(s) => (s.loaded && !s.vitals.dead && s.vitals.gamemode == .Spectator, s.sneaking),
+        .None => (false, false),
+    }
+    if !self_ok {
+        return false
+    }
+    if !ir_can_spectate_entity(srv, conn_raw, target_eid, true) {
+        return false
+    }
+    if srv.entity_to_conn.lookup(target_eid) is .Some(tc) {
+        if !ir_spectator_player_visible(srv, conn_raw, tc) {
+            return false
+        }
+        if !sneaking {
+            let target_name: str = match srv.sessions.get_view(tc) {
+                .Some(ts) => ts.name.clone(),
+                .None => "",
+            }
+            if !target_name.is_empty() && spectator_try_open_player_inv(mut srv, conn_id, target_name) {
+                spectator_send_pov_hint(mut srv, conn_id)
+                return true
+            }
+        }
+        return spectator_enter_pov(mut srv, conn_raw, target_eid, true)
+    }
+    spectator_enter_pov(mut srv, conn_raw, target_eid, true)
+}
+
+/// Handles a spectator main-hand right-click (`PLAY_SB_INTERACT`) on `target_eid`.
+/// Vanilla `handleInteract` returns immediately for spectators, so right-click
+/// never opens InvSee and never starts POV; left-click uses [`spectator_handle_attack`].
+pub fn spectator_handle_interact(
+    mut srv: ServerState,
+    conn_id: xb_net.ConnId,
+    target_eid: i32,
+) -> bool needs { xb_net.NetTransport, xb_plugins.HotLoader } {
+    let _ = srv
+    let _ = conn_id
+    let _ = target_eid
+    false
 }
 
 /// Keeps every active spectator's server position and loaded chunks synced to its target,
@@ -894,6 +1019,12 @@ pub fn tick_spectator_cameras(mut srv: ServerState) needs { std.sys.Fs, xb_net.N
         if !self_ok || target_eid <= 0 || target_eid == self_eid {
             let _ = spectator_clear_camera(mut srv, cid, false)
             continue
+        }
+        if srv.entity_to_conn.lookup(target_eid) is .Some(tc) {
+            if !ir_spectator_player_visible(srv, cid, tc) {
+                let _ = spectator_clear_camera(mut srv, cid, false)
+                continue
+            }
         }
         let self_dim = s8_dim_to_u8(stage10_player_dim(srv.stage10, cid))
         let .Some(pose) = spectator_target_pose(srv, target_eid) else {
@@ -1082,23 +1213,88 @@ pub fn play_teleport_to_entity(
 // Command suggestions (command tree + selectors/players/registries)
 // ---------------------------------------------------------------------------
 
+priv fn cv_hot_reg_has_root_ic(reg: HotCommandRegistry, root: str) -> bool {
+    if reg.is_empty() || root.is_empty() {
+        return false
+    }
+    let root_low = hot_unicode_lower_str(root)
+    if reg.root_index.contains(root_low) {
+        return true
+    }
+    for i in 0..reg.roots.len() {
+        if hot_eq_ignore_case_unicode(reg.roots[i].name, root) {
+            return true
+        }
+    }
+    false
+}
+
 pub fn play_handle_command_suggestion(
     mut srv: ServerState,
     conn_id: xb_net.ConnId,
     tid: i32,
     txt: str,
 ) needs { xb_net.NetTransport, xb_plugins.HotLoader } {
-    let op = match srv.sessions.get_view(conn_id.raw) {
+    let raw_op = match srv.sessions.get_view(conn_id.raw) {
         .Some(ps) => ac_op_level(srv, ps),
         .None => 0u8,
     }
-    let slash_txt = if txt.starts_with("/") { txt.clone() } else { "/${txt}" }
-    let matches: Vec<str> = s7_suggest_completions(srv, slash_txt, op)
-    play_augment_suggestions(srv, txt, mut matches)
-    if op == 0u8 {
-        play_filter_op_roots(mut matches, txt)
+    let (viewer, wire_tree) = vs_visible_wire_tree(srv, conn_id, raw_op)
+    let hidden_view = viewer.hidden_paths.view_of()
+    let has_hot = !srv.hot_plugins.is_empty()
+    let _ = perm_sync_command_registry(mut srv)
+    let grants = perm_interactive_grants(mut srv, conn_id.raw, viewer.name, viewer.uuid)
+    if command_viewer_input_blocked(
+        srv.hot_command_registry,
+        txt,
+        viewer,
+        grants,
+    ) {
+        send_command_suggestion_reply(mut srv, conn_id, tid, 0i32, 0i32, [], false)
+        return
     }
-    if !srv.hot_plugins.is_empty() {
+    let (completed, _) = vs_split_suggestion_input(txt)
+    let root_visible = false
+    let summon_types = false
+    let raw_matches: Vec<str> = if !completed.is_empty() {
+        let root_low = hot_unicode_lower_str(completed[0u64])
+        let in_wire = cwt_has_root(wire_tree, root_low)
+        let in_hot = cv_hot_reg_has_root_ic(srv.hot_command_registry, completed[0u64])
+        root_visible = in_wire || in_hot
+        if in_wire {
+            summon_types = completed.len() == 1u64 && (root_low == "summon" || root_low == "minecraft:summon")
+            let slash_txt = if txt.starts_with("/") { txt.clone() } else { "/${txt}" }
+            s7_suggest_completions(srv, slash_txt, viewer.op)
+        } else {
+            []
+        }
+    } else {
+        []
+    }
+    if !completed.is_empty() && !root_visible {
+        send_command_suggestion_reply(mut srv, conn_id, tid, 0i32, 0i32, [], false)
+        return
+    }
+    let matches = vs_filter_and_augment_suggestions(
+        srv,
+        conn_id.raw,
+        wire_tree,
+        txt,
+        raw_matches.view_of(),
+    )
+    if has_hot && !srv.hot_command_registry.is_empty() {
+        let hot_lits = suggest_hot_command_literals_from_registry(
+            srv.hot_command_registry,
+            txt,
+            viewer.op,
+            viewer.name,
+            viewer.uuid,
+            grants,
+            hidden_view,
+        )
+        cv_merge_unique_suggestions(mut matches, hot_lits.suggestions.view_of())
+    }
+    if has_hot && command_viewer_has_space(txt) && root_visible {
         let actor = match build_actor_meta_by_conn(srv, conn_id.raw) {
             .Some(m) => m,
             .None => xb_plugins.HotActorMeta.empty(),
@@ -1112,250 +1308,43 @@ pub fn play_handle_command_suggestion(
             matches.view_of(),
             mut actions,
         )
+        let changed = !actions.is_empty()
         apply_and_restore_actions(mut srv, move actions)
-    }
-    // The replacement span is UTF-16 based (`CommandSuggestions`: start + length).
-    let body = if txt.starts_with("/") {
-        txt[1u64..txt.len()].clone()
-    } else {
-        txt.clone()
-    }
-    let slash_units: u64 = if txt.starts_with("/") { 1u64 } else { 0u64 }
-    let n = body.len()
-    let last_space: i64 = -1i64
-    let i: u64 = 0u64
-    while i < n {
-        if body.byte(i) == 32u8 {
-            last_space = i.to_i64()
-        }
-        i += 1u64
-    }
-    let prefix_start: u64 = if last_space >= 0i64 { last_space.to_u64() + 1u64 } else { 0u64 }
-    let start_pos: i32 = (slash_units + xb_proto.utf16_unit_count(body[0u64..prefix_start])).to_i32()
-    let len_i32: i32 = xb_proto.utf16_unit_count(body[prefix_start..n]).to_i32()
-    let start_out = if matches.is_empty() { 0i32 } else { start_pos }
-    let len_out = if matches.is_empty() { 0i32 } else { len_i32 }
-    srv.writer.clear()
-    srv.writer.write_varint(tid)
-    srv.writer.write_varint(start_out)
-    srv.writer.write_varint(len_out)
-    srv.writer.write_varint(matches.len().to_i32())
-    for i in 0..matches.len() {
-        srv.writer.write_str(matches[i])
-        srv.writer.write_bool(false)
-    }
-    let _ = send_packet_from_writer(mut srv, conn_id, PLAY_CB_COMMAND_SUGGESTIONS_ID)
-}
-
-priv fn play_push_suggestion(mut out: Vec<str>, cand: str, prefix: str) {
-    if !cand.starts_with(prefix) {
-        return
-    }
-    for i in 0..out.len() {
-        if out[i] == cand {
-            return
+        if changed {
+            let _ = perm_sync_command_registry(mut srv)
+            grants = perm_interactive_grants(mut srv, conn_id.raw, viewer.name, viewer.uuid)
         }
     }
-    out.push(cand.clone())
+    let reply = filter_hot_suggestions_with_cache(
+        mut srv.hot_command_registry,
+        srv.hot_plugins,
+        txt,
+        matches.view_of(),
+        viewer.op,
+        viewer.name,
+        viewer.uuid,
+        grants,
+        hidden_view,
+    )
+    let start_i = if reply.suggestions.is_empty() { 0i32 } else { reply.start }
+    let len_i = if reply.suggestions.is_empty() { 0i32 } else { reply.length }
+    send_command_suggestion_reply(
+        mut srv,
+        conn_id,
+        tid,
+        start_i,
+        len_i,
+        reply.suggestions.view_of(),
+        summon_types,
+    )
 }
 
-priv fn play_token_in_list(list: str, tok: str) -> bool {
-    xb_proto.table_index(list, tok) >= 0
-}
-
-priv fn play_suggest_table(mut out: Vec<str>, table: str, prefix: str, namespaced: bool) {
-    let n: u64 = 2000u64
-    let i: u64 = 0u64
-    while i < n {
-        let tok = xb_proto.table_token(table, i)
-        if tok.is_empty() {
-            break
-        }
-        if namespaced {
-            play_push_suggestion(mut out, "minecraft:$tok", prefix)
-        } else {
-            play_push_suggestion(mut out, tok, prefix)
-        }
-        i += 1u64
-    }
-}
-
-priv fn play_suggest_synced(srv: ServerState, registry: str, prefix: str, mut out: Vec<str>) {
-    for i in 0..srv.synced_registries.registries.len() {
-        let reg = srv.synced_registries.registries[i]
-        if reg.registry_id == registry {
-            for j in 0..reg.entries.len() {
-                let name = reg.entries[j].id
-                play_push_suggestion(mut out, name, prefix)
-            }
-            return
-        }
-    }
-}
-
-/// Adds dynamic completion candidates (entity selectors, online player names,
-/// item/block/entity/effect/enchantment/attribute/biome registry names) to the
-/// static command-tree suggestions.
+/// Adds dynamic completion candidates from the viewer's effective visible wire tree
+/// (no leaked op-only roots or placeholder player names).
 pub fn play_augment_suggestions(srv: ServerState, txt: str, mut out: Vec<str>) {
-    let body = if txt.starts_with("/") {
-        txt[1u64..txt.len()].clone()
-    } else {
-        txt.clone()
-    }
-    let n = body.len()
-    let last_space: i64 = -1i64
-    let first_space: i64 = -1i64
-    let spaces_before: u64 = 0u64
-    let i: u64 = 0u64
-    while i < n {
-        let b = body.byte(i)
-        if b == 32u8 {
-            if first_space < 0i64 {
-                first_space = i.to_i64()
-            }
-            last_space = i.to_i64()
-        }
-        i += 1u64
-    }
-    let prefix_start: u64 = if last_space >= 0i64 { last_space.to_u64() + 1u64 } else { 0u64 }
-    let prefix = body[prefix_start..n]
-    if first_space < 0i64 && prefix_start == 0u64 {
-        // Completing the root command name: static roots are already present.
-        return
-    }
-    let root_end: u64 = if first_space >= 0i64 { first_space.to_u64() } else { n }
-    let root = body[0u64..root_end]
-    // arg_idx: number of completed tokens before the current prefix.
-    let j: u64 = 0u64
-    while j < prefix_start {
-        if body.byte(j) == 32u8 {
-            spaces_before += 1u64
-        }
-        j += 1u64
-    }
-    let arg_idx = spaces_before
-
-    // Extra command roots and their literal sub-arguments.
-    if arg_idx == 0u64 {
-        let xroots = xb_commands.extra_command_roots()
-        for xi in 0..xroots.len() {
-            play_push_suggestion(mut out, xroots[xi].clone(), prefix)
-        }
-    }
-    if arg_idx == 2u64 && root == "title" {
-        let sub = ["title", "subtitle", "actionbar", "times", "clear", "reset"]
-        for k in 0..6u64 {
-            play_push_suggestion(mut out, sub[k].clone(), prefix)
-        }
-    }
-    // Selector token suggestions whenever the prefix starts with '@'.
-    if prefix.starts_with("@") {
-        let sels = ["@a", "@e", "@p", "@r", "@s"]
-        for k in 0..5u64 {
-            play_push_suggestion(mut out, sels[k].clone(), prefix)
-        }
-    }
-    // Online player names for entity/player arguments.
-    let entity_roots = "give,clear,kill,gamemode,effect,enchant,xp,experience,spawnpoint,spectate,damage,tp,teleport,attribute,ride,tag,team,bossbar,data,title,tellraw,msg,tell,w"
-    let entity_arg = false
-    if arg_idx >= 1u64 && play_token_in_list(entity_roots, root) {
-        if arg_idx == 1u64 {
-            entity_arg = true
-        } else if arg_idx == 2u64 {
-            if root == "effect" || root == "tp" || root == "teleport" || root == "ride" {
-                entity_arg = true
-            }
-        }
-    }
-    if entity_arg {
-        let keys = srv.sessions.keys_view()
-        for k in 0..keys.len() {
-            if srv.sessions.get_view(keys[k]) is .Some(ps) {
-                if ps.loaded {
-                    play_push_suggestion(mut out, ps.name.clone(), prefix)
-                }
-            }
-        }
-        let sels = ["@a", "@e", "@p", "@r", "@s"]
-        for k in 0..5u64 {
-            play_push_suggestion(mut out, sels[k].clone(), prefix)
-        }
-    }
-    // Item registry names.
-    if (arg_idx == 2u64 && (root == "give" || root == "clear")) || (arg_idx == 1u64 && root == "give") {
-        if srv.item_registry is .Some(reg) {
-            for k in 0..reg.items.len() {
-                if reg.items.get_view(k) is .Some(rec) {
-                    play_push_suggestion(mut out, rec.name.clone(), prefix)
-                }
-            }
-        }
-    }
-    // Block registry names.
-    if (arg_idx == 1u64 && root == "setblock") || (arg_idx == 7u64 && root == "fill") {
-        if srv.block_registry is .Some(reg) {
-            for k in 0..reg.blocks.len() {
-                if reg.blocks.get_view(k) is .Some(rec) {
-                    play_push_suggestion(mut out, rec.name.clone(), prefix)
-                }
-            }
-        }
-    }
-    // Entity type registry names (/summon).
-    if arg_idx == 1u64 && root == "summon" {
-        play_suggest_table(mut out, xb_proto.ENTITY_TYPE_NAMES, prefix, true)
-    }
-    // Mob effects (/effect give|clear <targets> <effect>).
-    if arg_idx == 3u64 && root == "effect" {
-        play_suggest_table(mut out, xb_proto.MOB_EFFECT_NAMES, prefix, true)
-    }
-    // Enchantments (/enchant <targets> <enchantment>).
-    if arg_idx == 2u64 && root == "enchant" {
-        play_suggest_synced(srv, "minecraft:enchantment", prefix, mut out)
-    }
-    // Attributes (/attribute <target> <attribute>).
-    if (arg_idx == 2u64 || arg_idx == 3u64) && root == "attribute" {
-        play_suggest_table(mut out, xb_proto.ATTRIBUTE_NAMES, prefix, true)
-    }
-    // Biomes (/fillbiome <pos> <biome>).
-    if arg_idx == 1u64 && root == "fillbiome" {
-        play_suggest_synced(srv, "minecraft:worldgen/biome", prefix, mut out)
-    }
-    // Dimensions (/execute in <dimension>).
-    if arg_idx == 2u64 && root == "execute" && body.starts_with("execute in ") {
-        play_suggest_synced(srv, "minecraft:dimension_type", prefix, mut out)
-    }
-}
-
-priv fn play_filter_op_roots(mut out: Vec<str>, txt: str) {
-    let body = if txt.starts_with("/") {
-        txt[1u64..txt.len()].clone()
-    } else {
-        txt.clone()
-    }
-    // Only filter when completing the first token.
-    for i in 0..body.len() {
-        if body.byte(i) == 32u8 {
-            return
-        }
-    }
-    let admin = "stop,save-all,save-off,save-on,op,deop,ban,ban-ip,pardon,pardon-ip,whitelist,reload,datapack,debug,function,schedule,perf,spreadplayers"
-    let w: u64 = 0u64
-    let i: u64 = 0u64
-    while i < out.len() {
-        if play_token_in_list(admin, out[i]) {
-            // compact in place
-            let j = i
-            while j + 1u64 < out.len() {
-                out[j] = out[j + 1u64].clone()
-                j += 1u64
-            }
-            out.truncate(out.len() - 1u64)
-        } else {
-            i += 1u64
-        }
-    }
-    let _ = w
+    let wire_tree = cwt_effective_wire_tree(srv, 0u8)
+    let filtered = vs_filter_and_augment_suggestions(srv, 0u64, wire_tree, txt, out.view_of())
+    out = move filtered
 }
 
 // ---------------------------------------------------------------------------
@@ -1369,91 +1358,60 @@ pub fn play_inventory_wire_slots(
     inv: xb_menu.PlayerInventory,
 ) -> Vec<xb_proto.WireItemStack> {
     let items: Vec<xb_proto.WireItemStack> = Vec.with_capacity(xb_menu.INV_SLOT_COUNT)
-    let grid: Vec<xb_menu.ItemStack> = [
-        xb_menu.clone_stack(inv.slots[1]),
-        xb_menu.clone_stack(inv.slots[2]),
-        xb_menu.clone_stack(inv.slots[3]),
-        xb_menu.clone_stack(inv.slots[4]),
-    ]
-    let preview = xb_menu.match_crafting_grid(srv.recipes, 2, 2, grid.view_of()) ?? xb_menu.ItemStack.empty()
-    items.push(to_wire_item_stack(srv, preview))
+    items.push(play_result_wire(srv, inv))
     for i in 1..xb_menu.INV_SLOT_COUNT {
         items.push(to_wire_item_stack(srv, inv.slots[i]))
     }
     items
 }
 
-priv fn play_preview_stack_from_slots(srv: ServerState, slots: Vec<xb_menu.ItemStack>) -> xb_menu.ItemStack {
-    if slots.len() < 5u64 {
-        return xb_menu.ItemStack.empty()
-    }
-    let grid: Vec<xb_menu.ItemStack> = [
-        xb_menu.clone_stack(slots[1]),
-        xb_menu.clone_stack(slots[2]),
-        xb_menu.clone_stack(slots[3]),
-        xb_menu.clone_stack(slots[4]),
-    ]
-    xb_menu.match_crafting_grid(srv.recipes, 2, 2, grid.view_of()) ?? xb_menu.ItemStack.empty()
-}
-
-priv fn play_list_has(refs: Vec<i32>, v: i32) -> bool {
-    for i in 0..refs.len() {
-        if refs[i] == v {
-            return true
-        }
-    }
-    false
+priv fn play_result_wire(srv: ServerState, inv: xb_menu.PlayerInventory) -> xb_proto.WireItemStack {
+    let result = xb_menu.match_crafting_grid(srv.recipes, 2, 2, inv.slots.view_of()[1..5]) ?? xb_menu.ItemStack.empty()
+    to_wire_item_stack(srv, result)
 }
 
 priv fn play_send_slot_correction(
     mut srv: ServerState,
     conn_id: xb_net.ConnId,
-    container_id: i32,
-    state_id: i32,
+    mut inv: xb_menu.PlayerInventory,
     slot_i: i32,
-    stack: xb_menu.ItemStack,
+    wire: xb_proto.WireItemStack,
 ) needs { xb_net.NetTransport } {
-    let wire = to_wire_item_stack(srv, stack)
     srv.writer.clear()
     xb_proto.ContainerSetSlot {
-        container_id,
-        state_id,
+        container_id: 0,
+        state_id: xb_menu.next_state_id(mut inv),
         slot: slot_i.to_i16(),
         stack: wire_stack_clone(wire),
     }.encode(mut srv.writer)
-    menu_remote_set_slot(mut srv, conn_id.raw, container_id, slot_i, wire)
+    menu_remote_set_slot(mut srv, conn_id.raw, 0, slot_i, wire)
     let _ = send_packet_from_writer(mut srv, conn_id, xb_proto.PLAY_CB_CONTAINER_SET_SLOT)
 }
 
-priv fn play_send_cursor_correction(
-    mut srv: ServerState,
-    conn_id: xb_net.ConnId,
-    stack: xb_menu.ItemStack,
-) needs { xb_net.NetTransport } {
-    let wire = to_wire_item_stack(srv, stack)
-    srv.writer.clear()
-    xb_proto.SetCursorItem { contents: wire_stack_clone(wire) }.encode(mut srv.writer)
-    menu_remote_set_cursor(mut srv, conn_id.raw, wire)
-    let _ = send_packet_from_writer(mut srv, conn_id, xb_proto.PLAY_CB_SET_CURSOR_ITEM)
-}
-
-/// Compares the client's hashed `changed_slots` / `carried_item` claims with
-/// the server's post-click inventory. Sends `ContainerSetSlot` only for slots
-/// that differ from what the client claims (or that the server changed and the
-/// client did not claim) and `SetCursorItem` only when the carried claim
-/// disagrees. `full_resync` (state id mismatch) sends the whole content.
+/// A grid write publishes its result before installing predictions, even if
+/// the result refills unchanged or the click also requires a full resync.
+/// Only transmitted slot/content packets advance the menu's wire state ID.
 pub fn click_inventory_corrections(
     mut srv: ServerState,
     conn_id: xb_net.ConnId,
     pkt: xb_proto.ContainerClick,
     before_slots: Vec<xb_menu.ItemStack>,
-    before_carried: xb_menu.ItemStack,
-    inv: xb_menu.PlayerInventory,
+    mut inv: xb_menu.PlayerInventory,
     full_resync: bool,
 ) needs { xb_net.NetTransport } {
-    let state_id = inv.state_id
+    let grid_changed = false
+    for i in xb_menu.SLOT_CRAFT_START..=xb_menu.SLOT_CRAFT_END {
+        if !play_stack_same(before_slots[i], inv.slots[i]) {
+            grid_changed = true
+            break
+        }
+    }
     if full_resync {
         let items = play_inventory_wire_slots(srv, inv)
+        if grid_changed {
+            play_send_slot_correction(mut srv, conn_id, mut inv, 0, items[0])
+        }
+        let state_id = xb_menu.next_state_id(mut inv)
         let carried = to_wire_item_stack(srv, inv.cursor)
         let pkt = xb_proto.ContainerSetContent {
             container_id: 0,
@@ -1467,93 +1425,104 @@ pub fn click_inventory_corrections(
         let _ = send_packet_from_writer(mut srv, conn_id, xb_proto.PLAY_CB_CONTAINER_SET_CONTENT)
         return
     }
-    let preview_after = play_preview_from_inventory(srv, inv)
-    let sent: Vec<i32> = Vec.with_capacity(8)
-    let claimed_ok: Vec<i32> = Vec.with_capacity(8)
-
-    // 1. Verify every slot the client claims to have predicted.
-    let nch = pkt.changed_slots.len()
-    for i in 0..nch {
-        let entry_opt = pkt.changed_slots.get_view(i)
-        if entry_opt is .Some(entry) {
-            let slot_i = entry.slot.to_i32()
-            if slot_i < 0 || slot_i.to_u64() >= xb_menu.INV_SLOT_COUNT {
+    let claimed = 0u64
+    for entry in pkt.changed_slots.view_of() {
+        if entry.slot >= 0i16 && entry.slot.to_u64() < xb_menu.INV_SLOT_COUNT {
+            claimed = claimed | (1u64 << entry.slot.to_u64())
+        }
+    }
+    for idx in 0..xb_menu.INV_SLOT_COUNT {
+        let predicted = (claimed & (1u64 << idx)) != 0u64
+        if !predicted {
+            if idx == 0u64 {
+                if !grid_changed { continue }
+            } else if play_stack_same(before_slots[idx], inv.slots[idx]) {
                 continue
             }
-            let ours_item: xb_menu.ItemStack = if slot_i == 0 {
-                xb_menu.clone_stack(preview_after)
-            } else {
-                xb_menu.clone_stack(inv.slots[slot_i.to_u64()])
-            }
-            let ours_wire = to_wire_item_stack(srv, ours_item)
-            let matched = play_matches_hashed(srv, ours_wire, entry.stack)
-            if matched {
-                claimed_ok.push(slot_i)
-            } else {
-                play_send_slot_correction(mut srv, conn_id, 0, state_id, slot_i, ours_item)
-                sent.push(slot_i)
+        }
+        let wire = if idx == 0u64 { play_result_wire(srv, inv) } else { to_wire_item_stack(srv, inv.slots[idx]) }
+        if idx == 0u64 && grid_changed {
+            play_send_slot_correction(mut srv, conn_id, mut inv, 0, wire)
+            if !predicted { continue }
+        }
+        // The last claim for a slot replaces its remote, not the actual stack.
+        let matched = false
+        if predicted {
+            let i = pkt.changed_slots.len()
+            while i > 0u64 {
+                i -= 1
+                if pkt.changed_slots[i].slot == idx.to_i16() {
+                    matched = ip_matches_hashed(srv, wire, pkt.changed_slots[i].stack)
+                    break
+                }
             }
         }
-    }
-
-    // 2. Slots the server changed that the client did not claim correctly.
-    let preview_before = play_preview_stack_from_slots(srv, before_slots)
-    for idx in 0..xb_menu.INV_SLOT_COUNT {
-        let idx_i = idx.to_i32()
-        if play_list_has(claimed_ok, idx_i) || play_list_has(sent, idx_i) {
-            continue
-        }
-        let changed: bool = if idx == 0u64 {
-            !play_stack_same(preview_before, preview_after)
+        if matched {
+            if idx != 0u64 || !grid_changed {
+                menu_remote_set_slot(mut srv, conn_id.raw, 0, idx.to_i32(), wire)
+            }
         } else {
-            !play_stack_same(before_slots[idx], inv.slots[idx])
-        }
-        if changed {
-            let ours_item: xb_menu.ItemStack = if idx == 0u64 {
-                xb_menu.clone_stack(preview_after)
-            } else {
-                xb_menu.clone_stack(inv.slots[idx])
-            }
-            play_send_slot_correction(mut srv, conn_id, 0, state_id, idx_i, ours_item)
-            sent.push(idx_i)
+            play_send_slot_correction(mut srv, conn_id, mut inv, idx.to_i32(), wire)
         }
     }
-
-    // 3. Carried item claim.
-    let carried_wire = to_wire_item_stack(srv, inv.cursor)
-    let carried_ok = play_matches_hashed(srv, carried_wire, pkt.carried_item)
-    let _ = before_carried
-    if !carried_ok {
-        play_send_cursor_correction(mut srv, conn_id, inv.cursor)
+    let carried = to_wire_item_stack(srv, inv.cursor)
+    menu_remote_set_cursor(mut srv, conn_id.raw, carried)
+    if !ip_matches_hashed(srv, carried, pkt.carried_item) {
+        srv.writer.clear()
+        xb_proto.SetCursorItem { contents: move carried }.encode(mut srv.writer)
+        let _ = send_packet_from_writer(mut srv, conn_id, xb_proto.PLAY_CB_SET_CURSOR_ITEM)
     }
 }
 
-/// Hashed-stack comparison with the server's component registries.
-priv fn play_matches_hashed(
-    srv: ServerState,
-    wire: xb_proto.WireItemStack,
-    hs: xb_proto.HashedStack,
-) -> bool {
-    let items_v: Option<view xb_data.ItemRegistry> = match srv.item_registry {
-        .Some(r) => .Some(r),
-        .None => .None,
+test "spectator_border_uses_subject_dimension" {
+    let cfg = ServerConfig.default()
+    let srv = ServerState.minimal(move cfg)
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_plugins.HotLoader.Noop, xb_net.NetTransport.Loopback(hub_lay) } {
+        let spec = xb_net.client_connect(hub, "127.0.0.1:44021")
+        let victim = xb_net.client_connect(hub, "127.0.0.1:44022")
+        let ss = Session.new(spec, "127.0.0.1:44021")
+        ss.phase = .Play
+        ss.entity_id = 20
+        ss.name = xb_api.own_str("Watcher")
+        ss.uuid = xb_proto.Uuid.offline_player("Watcher")
+        ss.loaded = true
+        ss.x = 4.5
+        ss.y = 64.0
+        ss.z = 0.5
+        ss.vitals.gamemode = .Spectator
+        let _ = srv.play_conns.insert(spec.raw)
+        srv.entity_to_conn.insert(20, spec.raw)
+        srv.sessions.insert(spec.raw, move ss)
+        let vs = Session.new(victim, "127.0.0.1:44022")
+        vs.phase = .Play
+        vs.entity_id = 21
+        vs.name = xb_api.own_str("Prey")
+        vs.uuid = xb_proto.Uuid.offline_player("Prey")
+        vs.loaded = true
+        vs.x = 4.5
+        vs.y = 64.0
+        vs.z = 0.5
+        vs.vitals.gamemode = .Survival
+        let _ = srv.play_conns.insert(victim.raw)
+        srv.entity_to_conn.insert(21, victim.raw)
+        srv.sessions.insert(victim.raw, move vs)
+        wb_store_dim(mut srv, s8_u8_to_dim(0u8), xb_rules.WorldBorder.with_center_and_size(0.0, 0.0, 10.0))
+        wb_store_dim(mut srv, s8_u8_to_dim(1u8), xb_rules.WorldBorder.with_center_and_size(0.0, 0.0, 2.0))
+        srv.active_dim = 1u8
+        assert spectator_enter_pov(mut srv, spec.raw, 21, true)
+        assert !spectator_handle_interact(mut srv, spec, 21)
+        assert spectator_handle_attack(mut srv, spec, 21)
+        if srv.sessions.remove(spec.raw) is .Some(s2) {
+            s2.x = 5.0
+            srv.sessions.insert(spec.raw, move s2)
+        }
+        assert !spectator_enter_pov(mut srv, spec.raw, 21, true)
+        assert !spectator_handle_interact(mut srv, spec, 21)
+        assert !spectator_handle_attack(mut srv, spec, 21)
     }
-    let blocks_v: Option<view xb_data.BlockRegistry> = match srv.block_registry {
-        .Some(r) => .Some(r),
-        .None => .None,
-    }
-    let synced_v: Option<view xb_synced_reg.SyncedRegistries> = some_synced_view(srv.synced_registries)
-    xb_proto.WireItemStack.matches_hashed(wire, hs, items_v, blocks_v, synced_v)
-}
-
-/// Live 2x2 crafting preview for the player inventory's current grid.
-priv fn play_preview_from_inventory(srv: ServerState, inv: xb_menu.PlayerInventory) -> xb_menu.ItemStack {
-    let grid: Vec<xb_menu.ItemStack> = [
-        xb_menu.clone_stack(inv.slots[1]),
-        xb_menu.clone_stack(inv.slots[2]),
-        xb_menu.clone_stack(inv.slots[3]),
-        xb_menu.clone_stack(inv.slots[4]),
-    ]
-    xb_menu.match_crafting_grid(srv.recipes, 2, 2, grid.view_of()) ?? xb_menu.ItemStack.empty()
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
 }
 

@@ -1,0 +1,295 @@
+/// Deterministic tests for Restart-Limbo policy budgets, saturating deadlines,
+/// bossbar cleanup idempotence, same-target `/server` handling, fallback move
+/// routing, stale address invalidation, and elapsed-time UX (no live sockets).
+namespace xb_proxy_core
+
+priv fn rp_test_drain_outbox(mut c: ClientConn) -> Vec<(i32, Vec<u8>)> {
+    let out: Vec<(i32, Vec<u8>)> = []
+    loop {
+        let frame_opt = take_frame(mut c.outbox, c.compression)
+        let .Some(payload) = frame_opt else { break }
+        let .Some((id, at)) = packet_id_of(payload.view_of()) else {
+            assert false
+            break
+        }
+        out.push((id, copy_bytes(payload[at..payload.len()])))
+    }
+    out
+}
+
+priv fn rp_test_packet_has_text(body: [u8], needle: str) -> bool {
+    let text = std.text.from_utf8_lossy(body)
+    std.text.ascii_lower_str(text).contains(std.text.ascii_lower_str(needle))
+}
+
+priv fn rp_test_make_cfg(limbo_on: bool, max_wait_secs: u64) -> Config {
+    let cfg = Config.defaults()
+    cfg.backends.insert("hub", "127.0.0.1:34101")
+    cfg.backends.insert("game", "127.0.0.1:34103")
+    cfg.try_order.push("hub")
+    cfg.try_order.push("game")
+    cfg.failover_on_unexpected_server_disconnect = true
+    cfg.limbo_enabled = limbo_on
+    cfg.limbo_reconnect = limbo_on
+    cfg.limbo_reconnect_max_wait_secs = max_wait_secs
+    cfg.luckperms_enabled = false
+    cfg
+}
+
+priv fn rp_test_make_state(cfg: Config) -> ServerState {
+    let limbo_cfg = xb_proxy_addons.LimboConfig {
+        enabled: cfg.limbo_enabled,
+        reconnect_on_backend_drop: cfg.limbo_reconnect,
+        verify_timeout_secs: cfg.limbo_verify_timeout_secs,
+        verify_cache_ttl_secs: cfg.limbo_verify_cache_ttl_secs,
+        reconnect_max_wait_secs: cfg.limbo_reconnect_max_wait_secs,
+        brand: cfg.limbo_brand.clone(),
+    }
+    let ab_cfg = xb_proxy_addons.AntiBotConfig.disabled()
+    let plhide = xb_proxy_addons.PlHideConfig.disabled()
+    ServerState {
+        auth_next: 0u64,
+        auth_pending: Map.new(),
+        auth_registry: [],
+        listener_fd: -1,
+        poll: std.sys.test_poller(),
+        conns: Map.new(),
+        backend_to_client: Map.new(),
+        maps: .None,
+        firewall: xb_proxy_addons.AntiBotFirewall.new(ab_cfg),
+        perms: xb_proxy_addons.PermissionStore.empty(cfg.luckperms_enabled, cfg.luckperms_default_group),
+        skins: xb_proxy_addons.SkinService.new(false),
+        limbo: xb_proxy_addons.LimboGate.new(limbo_cfg),
+        plhide: plhide,
+        metrics: xb_proxy_addons.ProxyMetrics.new(),
+        favicon_b64: "",
+        ready: [],
+        console: ConsoleBuffer.new(),
+        console_watched: false,
+        stop: false,
+        metrics_fd: -1,
+        metrics_conns: Map.new(),
+        metrics_started: Map.new(),
+        started_ms: 0u64,
+        seen_bus_version: 0u64,
+        pending_reloads: [],
+        reload_epoch: 0u64,
+        policy_generation: 1u64,
+        refreshed_generation: 1u64,
+    }
+}
+
+priv fn rp_test_move_pos_body(y_bits: u64) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(25u64)
+    b.push_u64_be(0x4021_0000_0000_0000u64)
+    b.push_u64_be(y_bits)
+    b.push_u64_be(0x4021_0000_0000_0000u64)
+    b.push_byte(0u8)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+test "restart policy honors configured budgets, dedupes servers, and clamps poll and batch floors" {
+    let text = "[limbo]\nrestart-servers = [\"UHC\", \"uhc\", \"\", \"Arena\"]\nreconnect-poll-ms = 50\nreconnect-min-wait-ms = 0\nreconnect-ready-delay-ms = 0\nreconnect-batch-size = 0\nreconnect-batch-interval-ms = 750\nrestart-world = \"platform\"\n[limbo.restart-titles]\n\"uhc\" = \"&6Restarting UHC\"\n"
+    let p = parse_restart_policy_text(text, 3u64, "/cfg/proxy.toml")
+    assert p.loaded && p.epoch == 3u64
+    assert p.restart_servers.len() == 2u64
+    assert is_restart_server(p, "uhc") && is_restart_server(p, "arena")
+    assert !is_restart_server(p, "hub")
+    assert p.reconnect_poll_ms == 100u64
+    assert p.reconnect_min_wait_ms == 0u64
+    assert p.reconnect_ready_delay_ms == 0u64
+    assert p.reconnect_batch_size == 1u64
+    assert p.reconnect_batch_interval_ms == 750u64
+    assert p.restart_world == "platform"
+    assert title_for_restart(p, "UHC", "") == "&6Restarting UHC"
+}
+
+test "restart limbo honors actual configured max wait, poll floor, and saturating deadline" {
+    provide { std.sys.Host, xb_ossl.Ossl } {
+        let cfg = rp_test_make_cfg(true, 4u64)
+        let c = ClientConn.new(-1, 1_000u64)
+        c.proto = 779
+        c.username = "BudgetBot"
+        c.server_name = "game"
+        c.restart_target = "game"
+        c.reconnecting = true
+        c.restart_policy.reconnect_poll_ms = 50u64
+
+        // Configured 4s max wait must not be silently inflated to 10s; poll floor is 100ms.
+        assert restart_limbo_enter_play_with(.None, [], mut c, cfg, 1_000u64)
+        assert c.reconnect_deadline_ms == 5_000u64
+        assert c.reconnect_next_ms == 1_100u64
+        assert c.restart_bossbar_uuid.len() == 16u64
+
+        // Double clear must only emit one bossbar remove packet.
+        let _ = rp_test_drain_outbox(mut c)
+        assert rl_clear_ui(.None, mut c)
+        assert c.restart_bossbar_uuid.len() == 0u64
+        let first_clear = rp_test_drain_outbox(mut c)
+        assert first_clear.len() == 2u64 && first_clear[0].0 == 10 && first_clear[1].0 == 15
+        assert rl_clear_ui(.None, mut c)
+        let second_clear = rp_test_drain_outbox(mut c)
+        assert second_clear.len() == 1u64 && second_clear[0].0 == 15
+
+        // Huge max wait saturates cleanly without trapping.
+        let huge_cfg = rp_test_make_cfg(true, std.u64.MAX)
+        c.reconnect_deadline_ms = 0u64
+        assert restart_limbo_enter_play_with(.None, [], mut c, huge_cfg, 1_000u64)
+        assert c.reconnect_deadline_ms == std.u64.MAX
+    }
+}
+
+test "same-target server command avoids full reconnect while fallback switch routes safely" {
+    provide { std.sys.Host, xb_ossl.Ossl } {
+        let cfg = rp_test_make_cfg(true, 30u64)
+        let state = rp_test_make_state(cfg)
+        defer std.sys.Poll.close(mut state.poll) ?? ()
+
+        let c = ClientConn.new(-1, 1_000u64)
+        c.proto = 779
+        c.username = "MoverBot"
+        c.server_name = "game"
+        c.restart_target = "game"
+        c.reconnecting = true
+        c.restart_phase = RestartLimboPhase.InPlay
+        c.phase = Phase.Play
+        c.restart_entered_ms = 1_000u64
+        c.reconnect_deadline_ms = 31_000u64
+        assert state.limbo.park("MoverBot", 1_000u64)
+
+        // Without permission, /server stays in limbo and sends the denied notice.
+        let denied_cmd = std.bytes.Bytes.with_capacity(16u64)
+        write_string(mut denied_cmd, "server GAME")
+        let denied_vec = std.bytes.Bytes.into_vec(move denied_cmd)
+        assert restart_limbo_play_frame(mut state, mut c, cfg, 7, denied_vec.view_of(), 1_500u64)
+        assert c.reconnecting && c.restart_phase == RestartLimboPhase.InPlay
+        assert c.restart_entered_ms == 1_000u64 && c.reconnect_deadline_ms == 31_000u64
+        assert state.limbo.parked_count() == 1u64
+        assert state.metrics.server_switches == 0u64
+        let denied_pkts = rp_test_drain_outbox(mut c)
+        assert denied_pkts.len() == 1u64 && denied_pkts[0].0 == 125
+        assert rp_test_packet_has_text(denied_pkts[0].1.view_of(), "no tienes permiso")
+
+        let perms = xb_proxy_addons.PermissionStore.empty(true, "default")
+        perms.add_user("MoverBot", ["beichen.proxy.server"])
+        state.perms = move perms
+
+        let same_cmd = std.bytes.Bytes.with_capacity(16u64)
+        write_string(mut same_cmd, "server GAME")
+        let same_vec = std.bytes.Bytes.into_vec(move same_cmd)
+        assert restart_limbo_play_frame(mut state, mut c, cfg, 7, same_vec.view_of(), 2_000u64)
+        assert c.reconnecting && c.restart_phase == RestartLimboPhase.InPlay
+        assert c.restart_entered_ms == 1_000u64 && c.reconnect_deadline_ms == 31_000u64
+        assert state.limbo.parked_count() == 1u64
+        assert state.metrics.server_switches == 0u64
+        let stay_pkts = rp_test_drain_outbox(mut c)
+        assert stay_pkts.len() == 1u64 && stay_pkts[0].0 == 125
+        assert rp_test_packet_has_text(stay_pkts[0].1.view_of(), "ya est")
+
+        // Switching to a different valid backend exits limbo, unparks once, and increments switch metric.
+        let hub_cmd = std.bytes.Bytes.with_capacity(16u64)
+        write_string(mut hub_cmd, "server hub")
+        let hub_vec = std.bytes.Bytes.into_vec(move hub_cmd)
+        assert restart_limbo_play_frame(mut state, mut c, cfg, 7, hub_vec.view_of(), 2_500u64)
+        assert !c.reconnecting
+        assert c.restart_phase == RestartLimboPhase.AwaitExitConfigAck
+        assert c.awaiting_config_ack && c.pending_server == "hub"
+        assert state.limbo.parked_count() == 0u64
+        assert state.metrics.server_switches == 1u64
+    }
+}
+
+test "restart limbo tick tracks elapsed time, invalidates removed backend addr, and closes on deadline" {
+    provide { std.sys.Host, xb_ossl.Ossl } {
+        let cfg = rp_test_make_cfg(true, 12u64)
+        let state = rp_test_make_state(cfg)
+        defer std.sys.Poll.close(mut state.poll) ?? ()
+
+        let c = ClientConn.new(-1, 1_000u64)
+        c.proto = 779
+        c.username = "TickBot"
+        c.server_name = "game"
+        c.restart_target = "game"
+        c.restart_target_addr = "127.0.0.1:34103"
+        c.reconnecting = true
+        c.restart_phase = RestartLimboPhase.InPlay
+        c.phase = Phase.Play
+        c.restart_entered_ms = 1_000u64
+        c.restart_last_ka_ms = 1_000u64
+        c.reconnect_deadline_ms = 13_000u64
+        c.restart_ready_since_ms = 4_000u64
+        c.restart_policy.reconnect_min_wait_ms = 0u64
+        assert state.limbo.park("TickBot", 1_000u64)
+
+        // Removing the restarting backend from cfg clears the stale cached address and ready timestamp.
+        let pruned_cfg = rp_test_make_cfg(true, 12u64)
+        let _ = pruned_cfg.backends.remove("game")
+        assert !restart_limbo_tick(mut state, mut c, pruned_cfg, 11_000u64)
+        assert c.restart_target_addr == ""
+        assert c.restart_ready_since_ms == 0u64
+        assert c.restart_last_ui_sec == 10u64
+        let tick_pkts = rp_test_drain_outbox(mut c)
+        let saw_elapsed = false
+        let saw_keepalive = false
+        for i in 0u64..tick_pkts.len() {
+            if tick_pkts[i].0 == 115 && rp_test_packet_has_text(tick_pkts[i].1.view_of(), "(10s)") {
+                saw_elapsed = true
+            } else if tick_pkts[i].0 == 46 {
+                saw_keepalive = true
+            }
+        }
+        assert saw_elapsed && saw_keepalive
+
+        // At deadline boundary, tick clears UI, closes probe/state, disconnects, and returns true.
+        assert restart_limbo_tick(mut state, mut c, pruned_cfg, 13_000u64)
+        assert c.closing
+        let disc_pkts = rp_test_drain_outbox(mut c)
+        let saw_disc = false
+        for i in 0u64..disc_pkts.len() {
+            if disc_pkts[i].0 == 33 && rp_test_packet_has_text(disc_pkts[i].1.view_of(), "demasiado") {
+                saw_disc = true
+            }
+        }
+        assert saw_disc
+    }
+}
+
+test "platform void guard rescues below y54 and ignores NaN, +Inf, exact 54, and void mode" {
+    provide { std.sys.Host, xb_ossl.Ossl } {
+        let cfg = rp_test_make_cfg(true, 30u64)
+        let state = rp_test_make_state(cfg)
+        defer std.sys.Poll.close(mut state.poll) ?? ()
+
+        let c = ClientConn.new(-1, 1_000u64)
+        c.proto = 779
+        c.username = "GuardBot"
+        c.server_name = "game"
+        c.restart_target = "game"
+        c.reconnecting = true
+        c.restart_phase = RestartLimboPhase.InPlay
+        c.phase = Phase.Play
+
+        // Exact 54.0, NaN, and +Inf must not trigger teleport.
+        let safe_vals: Vec<u64> = [
+            0x404B_0000_0000_0000u64,
+            0x7FF8_0000_0000_0000u64,
+            0x7FF0_0000_0000_0000u64,
+        ]
+        for i in 0u64..safe_vals.len() {
+            let body = rp_test_move_pos_body(safe_vals[i])
+            assert restart_limbo_play_frame(mut state, mut c, cfg, 30, body.view_of(), 1_100u64)
+            assert c.outbox.len() == 0u64
+        }
+
+        // -0.0 is < 54.0 and must teleport back safely.
+        let neg_zero = rp_test_move_pos_body(0x8000_0000_0000_0000u64)
+        assert restart_limbo_play_frame(mut state, mut c, cfg, 30, neg_zero.view_of(), 1_100u64)
+        assert c.outbox.len() > 0u64
+        let _ = rp_test_drain_outbox(mut c)
+
+        // Void mode disables platform rescue teleport.
+        c.restart_policy.restart_world = "void"
+        assert restart_limbo_play_frame(mut state, mut c, cfg, 30, neg_zero.view_of(), 1_200u64)
+        assert c.outbox.len() == 0u64
+    }
+}

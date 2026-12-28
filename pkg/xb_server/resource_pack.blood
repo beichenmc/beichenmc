@@ -1,0 +1,94 @@
+/// The server's configured pack is separate from packs pushed by a plugin in Play.
+namespace xb_server
+
+pub struct ConfiguredPack {
+    pub required: bool,
+    pub payload: Vec<u8>,
+}
+
+priv fn configured_pack_prompt(text: str) -> Option<xb_nbt.NbtTag> {
+    if text.is_empty() { return .None }
+    let value = std.json.Value.parse(text) catch {
+        std.json.Bad { .. } => return .None,
+    }
+    match dialog_json_text_component(value, 0u32) {
+        .Ok(component) => .Some(move component),
+        .Err(_) => .None,
+    }
+}
+
+/// Encode once at config load, including the optional network-NBT prompt. An
+/// invalid explicit ID disables the pack rather than forcing an unusable one.
+priv fn configured_pack(settings: xb_config.LoadedFileConfig) -> Result<Option<ConfiguredPack>, str> {
+    let url = settings.resource_pack
+    if url.is_empty() { return .Ok(.None) }
+    let id = if settings.resource_pack_id.is_empty() {
+        let bytes = std.bytes.of_str(url)
+        xb_proto.Uuid.for_name(bytes.view_of())
+    } else {
+        let .Some(uuid) = parse_uuid_any(settings.resource_pack_id) else { return .Ok(.None) }
+        uuid
+    }
+    let hash = if settings.resource_pack_sha1.is_empty() {
+        settings.resource_pack_hash
+    } else {
+        settings.resource_pack_sha1
+    }
+    let w = xb_proto.PacketWriter.new()
+    w.write_uuid(id)
+    try {
+        w.write_str_checked(url, 32767u64)?
+        w.write_str_checked(hash, 40u64)?
+        w.write_bool(settings.require_resource_pack)
+        if configured_pack_prompt(settings.resource_pack_prompt) is .Some(prompt) {
+            w.write_bool(true)
+            w.write_nbt_network_tag(prompt)?
+        } else {
+            w.write_bool(false)
+        }
+    } catch {
+        err => return .Err("server.properties: resource-pack: ${std.text.show(err)}"),
+    }
+    .Ok(.Some(ConfiguredPack { required: settings.require_resource_pack, payload: w.into_vec() }))
+}
+
+priv fn pack_decline_required(srv: ServerState, rp: xb_proto.SbResourcePack) -> bool {
+    rp.action == xb_proto.RESOURCE_PACK_ACTION_DECLINED && srv.config.resource_pack is .Some(pack) && pack.required
+}
+
+priv fn disconnect_required_pack(
+    mut srv: ServerState,
+    conn_id: xb_net.ConnId,
+    packet_id: i32,
+) needs { xb_net.NetTransport } {
+    let key = "multiplayer.requiredTexturePrompt.disconnect"
+    srv.writer.clear()
+    let sent = try {
+        srv.writer.write_text_component(xb_proto.TextComponent.translatable(key, []))?
+        send_packet_from_writer(mut srv, conn_id, packet_id)
+    } catch {
+        err => {
+            srv.log_line("resource pack disconnect: ${std.text.show(err)}")
+            false
+        },
+    }
+    let _ = sent
+    xb_net.NetTransport.disconnect(conn_id, key)
+}
+
+priv fn dispatch_pack_status(
+    mut srv: ServerState,
+    raw: u64,
+    rp: xb_proto.SbResourcePack,
+) needs { xb_plugins.HotLoader } {
+    let mask = xb_native_abi.EVENT_MASK_RESOURCE_PACK_STATUS
+    if (srv.native_events_mask & mask) == 0u64 { return }
+    let eid = match srv.sessions.get_view(raw) {
+        .Some(s) => s.entity_id,
+        .None => return,
+    }
+    let payload = xb_native_abi.encode_native_event(xb_native_abi.NativeEvent.ResourcePackStatus {
+        eid, pack_id: rp.id.to_dashed_str(), action: rp.action,
+    })
+    let _ = native_dispatch_event_boxed(mut srv, mask, payload)
+}

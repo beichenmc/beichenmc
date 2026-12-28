@@ -1,0 +1,526 @@
+/// Pure targeted tests for `login_policy.blood` helpers, identity matching,
+/// strict no-downgrade rules, authorized `/premium` upgrade gating, TOTP replay
+/// protection, session TTL checks, and bounded brute-force / Mojang rate-limit state.
+namespace xb_proxy_core
+
+priv fn mk_test_policy() -> LoginPolicy {
+    LoginPolicy.new()
+}
+
+priv fn mk_test_account(name: str, premium: bool, premium_id: str, password: str, ip: str, last_ms: i64, session: bool, registered: bool, totp: str) -> LoginAccount {
+    LoginAccount {
+        name: name.clone(),
+        password: password.clone(),
+        premium: premium,
+        premium_id: premium_id.clone(),
+        ip: ip.clone(),
+        last_ms: last_ms,
+        session: session,
+        totp: totp.clone(),
+        floodgate: false,
+        registered: registered,
+    }
+}
+
+test "verified session must match the requested name and any previously bound UUID" {
+    let profile = AuthProfile {
+        name: "PlayerOne",
+        uuid: [0u8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8],
+        properties: [],
+    }
+    let id = "000102030405060708090a0b0c0d0e0f"
+    assert login_profile_matches("playerone", id, profile)
+    assert login_profile_matches("PlayerOne", "", profile)
+    assert !login_profile_matches("OtherName", id, profile)
+    assert !login_profile_matches("PlayerOne", "ffffffffffffffffffffffffffffffff", profile)
+}
+
+test "username and uuid hex validation reject malformed input" {
+    assert is_valid_login_name("Notch")
+    assert is_valid_login_name("Player_123")
+    assert is_valid_login_name("abc")
+    assert is_valid_login_name("1234567890123456")
+    assert !is_valid_login_name("ab")
+    assert !is_valid_login_name("12345678901234567")
+    assert !is_valid_login_name("bad-name")
+    assert !is_valid_login_name("../admin")
+    assert !is_valid_login_name("has space")
+    assert !is_valid_login_name("user?x=1")
+
+    let lower = normalize_uuid_hex("0123456789ABCDEF0123456789abcdef")
+    assert lower == "0123456789abcdef0123456789abcdef"
+    assert normalize_uuid_hex("01234567-89ab-cdef-0123-456789abcdef") == ""
+    assert normalize_uuid_hex("0123456789abcdef0123456789abcde") == ""
+    assert normalize_uuid_hex("0123456789abcdef0123456789abcdef0") == ""
+    assert normalize_uuid_hex("0123456789abcdef0123456789abcdeg") == ""
+}
+
+test "totp normalization and replay protection" {
+    assert normalize_totp_code("287082") == "287082"
+    assert normalize_totp_code("287 082") == "287082"
+    assert normalize_totp_code("287-082") == "287082"
+    assert normalize_totp_code("28708") == ""
+    assert normalize_totp_code("2870821") == ""
+    assert normalize_totp_code("28708a") == ""
+
+    let svc = LoginService.new()
+    assert !is_totp_step_replayed(svc, "alice", 60_000)
+    mark_totp_step_used(mut svc, "alice", 60_000)
+    assert is_totp_step_replayed(svc, "alice", 65_000)
+    assert is_totp_step_replayed(svc, "alice", 89_999)
+    assert !is_totp_step_replayed(svc, "alice", 90_000)
+    assert !is_totp_step_replayed(svc, "bob", 65_000)
+}
+
+test "password validation enforces confirmation, length, username and weak list" {
+    let p = mk_test_policy()
+    p.register_require_confirm = true
+    p.min_password_len = 6
+    p.max_password_len = 20
+
+    assert validate_new_password(p, "Alice", "secret123", "secret123") == ""
+    assert validate_new_password(p, "Alice", "secret123", "other123") != ""
+    assert validate_new_password(p, "Alice", "abc", "abc") != ""
+    assert validate_new_password(p, "Alice", "alice", "alice") != ""
+    assert validate_new_password(p, "Alice", "Password", "Password") != ""
+    assert validate_new_password(p, "Alice", "123456", "123456") != ""
+    assert validate_new_password(p, "Alice", "123456789012345678901", "123456789012345678901") != ""
+}
+
+test "session resume rejects premium, expired, disabled, wrong IP and clock skew" {
+    let p = mk_test_policy()
+    p.sessions_enabled = true
+    p.session_ttl_secs = 3600
+
+    let good = mk_test_account("Steve", false, "", "hash1", "192.0.2.10", 1_000_000, true, true, "")
+    assert is_login_session_valid(p, good, "192.0.2.10", 1_000_000 + 3_600_000)
+    assert !is_login_session_valid(p, good, "192.0.2.10", 1_000_000 + 3_600_001)
+    assert !is_login_session_valid(p, good, "192.0.2.11", 1_000_000 + 1000)
+    assert !is_login_session_valid(p, good, "", 1_000_000 + 1000)
+    assert !is_login_session_valid(p, good, "192.0.2.10", 999_999)
+
+    let prem = mk_test_account("Steve", true, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "hash1", "192.0.2.10", 1_000_000, true, true, "")
+    assert !is_login_session_valid(p, prem, "192.0.2.10", 1_000_000 + 1000)
+
+    let unreg = mk_test_account("Steve", false, "", "hash1", "192.0.2.10", 1_000_000, true, false, "")
+    assert !is_login_session_valid(p, unreg, "192.0.2.10", 1_000_000 + 1000)
+
+    p.sessions_enabled = false
+    assert !is_login_session_valid(p, good, "192.0.2.10", 1_000_000 + 1000)
+}
+
+test "start decision never downgrades premium and gates pending upgrade by IP and hash" {
+    let p = mk_test_policy()
+    p.sessions_enabled = true
+    p.session_ttl_secs = 3600
+    p.prevent_other_case = true
+    let uuid = "11111111222222223333333344444444"
+    let prem = mk_test_account("Notch", true, uuid, "h", "198.51.100.1", 1_000, true, true, "")
+
+    let (a1, id1, _) = decide_start_existing_account("hybrid", p, prem, "Notch", "198.51.100.1", 2_000, false, "", "", "", 0, false)
+    assert a1 == "online" && id1 == uuid
+
+    // Offline mode must NEVER downgrade a known premium account.
+    let (a2, _, _) = decide_start_existing_account("offline", p, prem, "Notch", "198.51.100.1", 2_000, false, "", "", "", 0, false)
+    assert a2 == "reject"
+
+    // Corrupt stored premium UUID fails closed.
+    let bad_prem = mk_test_account("Notch", true, "bad-uuid", "h", "198.51.100.1", 1_000, true, true, "")
+    let (a3, _, _) = decide_start_existing_account("hybrid", p, bad_prem, "Notch", "198.51.100.1", 2_000, false, "", "", "", 0, false)
+    assert a3 == "reject"
+
+    // Password account with pending upgrade: same IP + matching hash -> online proof requested.
+    let crk = mk_test_account("Alex", false, "", "pw_hash", "198.51.100.2", 1_000, false, true, "")
+    let (a4, id4, _) = decide_start_existing_account("hybrid", p, crk, "Alex", "198.51.100.2", 2_000, true, uuid, "pw_hash", "198.51.100.2", 50_000, false)
+    assert a4 == "online" && id4 == uuid
+
+    // Different IP or stale hash falls back to normal password prompt (no lockout).
+    let (a5, _, _) = decide_start_existing_account("hybrid", p, crk, "Alex", "198.51.100.99", 2_000, true, uuid, "pw_hash", "198.51.100.2", 50_000, false)
+    assert a5 == "password"
+    let (a6, _, _) = decide_start_existing_account("hybrid", p, crk, "Alex", "198.51.100.2", 2_000, true, uuid, "old_hash", "198.51.100.2", 50_000, false)
+    assert a6 == "password"
+
+    // Case mismatch rejected when prevent_other_case is enabled.
+    let (a7, _, _) = decide_start_existing_account("hybrid", p, crk, "alex", "198.51.100.2", 2_000, false, "", "", "", 0, false)
+    assert a7 == "reject"
+
+    // Incomplete non-premium row fails closed.
+    let incomplete = mk_test_account("Ghost", false, "", "", "198.51.100.2", 1_000, false, false, "")
+    let (a8, _, _) = decide_start_existing_account("hybrid", p, incomplete, "Ghost", "198.51.100.2", 2_000, false, "", "", "", 0, false)
+    assert a8 == "reject"
+
+    // Active IP session allowed when no Mojang conflict, blocked when conflict detected.
+    let sess_acc = mk_test_account("SessUser", false, "", "pw_hash", "198.51.100.2", 1_000, true, true, "")
+    let (a9, _, _) = decide_start_existing_account("hybrid", p, sess_acc, "SessUser", "198.51.100.2", 2_000, false, "", "", "", 0, false)
+    assert a9 == "allow"
+    let (a10, _, _) = decide_start_existing_account("hybrid", p, sess_acc, "SessUser", "198.51.100.2", 2_000, false, "", "", "", 0, true)
+    assert a10 == "password"
+}
+
+test "stale nonpremium row with hello uuid hint requires online and blocks conflicting IP resume" {
+    let p = mk_test_policy()
+    p.auto_detect_mojang_premium = true
+    p.fail_closed_on_mojang_error = true
+    let real_id = "11111111222222223333333344444444"
+    let fake_id = "99999999888888887777777766666666"
+
+    // Untrusted Hello UUID hint matches Mojang profile -> require 'online' before offline IP session / /login.
+    let (h1, hid1, hb1, _) = decide_stale_hint_action(p, real_id, 2u8, real_id)
+    assert h1 == "online" && hid1 == real_id && hb1
+
+    // Uppercase hint normalizes and matches.
+    let upper_id = "AABBCCDDEEFF00112233445566778899"
+    let lower_id = "aabbccddeeff00112233445566778899"
+    let (h2, hid2, _, _) = decide_stale_hint_action(p, upper_id, 2u8, lower_id)
+    assert h2 == "online" && hid2 == lower_id
+
+    // Mismatched hint on a Mojang-owned name -> continue normal auth, NEVER resume offline IP session.
+    let (h3, _, hb3, _) = decide_stale_hint_action(p, fake_id, 2u8, real_id)
+    assert h3 == "continue" && hb3
+
+    // Mojang unavailable with hint -> reject when fail_closed, block IP session when fail_open.
+    let (h4, _, hb4, _) = decide_stale_hint_action(p, real_id, 0u8, "")
+    assert h4 == "reject" && hb4
+    p.fail_closed_on_mojang_error = false
+    let (h5, _, hb5, _) = decide_stale_hint_action(p, real_id, 0u8, "")
+    assert h5 == "continue" && hb5
+
+    // Definitive cracked (not found) -> continue normal offline auth including IP session.
+    let (h6, _, hb6, _) = decide_stale_hint_action(p, fake_id, 1u8, "")
+    assert h6 == "continue" && !hb6
+
+    // No hint on conflicting or unverifiable Mojang name -> block IP session resume.
+    let (h7, _, hb7, _) = decide_stale_hint_action(p, "", 2u8, real_id)
+    assert h7 == "continue" && hb7
+    let (h8, _, hb8, _) = decide_stale_hint_action(p, "", 0u8, "")
+    assert h8 == "continue" && hb8
+    let (h9, _, hb9, _) = decide_stale_hint_action(p, "", 1u8, "")
+    assert h9 == "continue" && !hb9
+
+    // Auto-detect disabled -> never triggers online from hint.
+    p.auto_detect_mojang_premium = false
+    let (h10, _, hb10, _) = decide_stale_hint_action(p, real_id, 2u8, real_id)
+    assert h10 == "continue" && !hb10
+}
+
+test "verified decision prevents takeover, validates renames and gates authorized upgrade" {
+    let p = mk_test_policy()
+    p.registration_enabled = true
+    p.kick_non_registered = false
+    p.auto_register_unknown = true
+    let empty = LoginAccount.empty()
+    let uuid_a = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    let uuid_b = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+
+    // Known premium matching UUID passes.
+    let prem = mk_test_account("Alice", true, uuid_a, "h", "192.0.2.1", 1_000, true, true, "")
+    let (k1, n1, o1, u1, _) = decide_verified_db_action(p, prem, prem, "Alice", uuid_a, "", "192.0.2.1", 2_000, false, "", "", "", 0)
+    assert k1 == "existing_premium" && n1 == "Alice" && o1 == "" && !u1
+
+    // Mismatched UUID on known premium is rejected.
+    let (k2, _, _, _, _) = decide_verified_db_action(p, prem, empty, "Alice", uuid_b, "", "192.0.2.1", 2_000, false, "", "", "", 0)
+    assert k2 == "reject"
+
+    // Default (isolate_premium_collisions = false): stale non-premium row yields explicit 'link'
+    // recovery path requiring /premium <existing password> (+ TOTP if set) on SAME verified connection.
+    p.auto_detect_mojang_premium = true
+    p.isolate_premium_collisions = false
+    p.premium_uuid = true
+    p.auto_login_premium = true
+    p.require_totp_for_premium = false
+    let crk = mk_test_account("Bob", false, "", "pw_hash", "192.0.2.2", 1_000, false, true, "")
+    let (kl1, nl1, ol1, ul1, _) = decide_verified_db_action(p, crk, empty, "Bob", uuid_a, "", "192.0.2.2", 2_000, false, "", "", "", 0)
+    assert kl1 == "link_password" && nl1 == "Bob" && ol1 == "" && !ul1
+
+    // Even with TOTP set or premium_uuid=false, default mode still uses explicit 'link_password'
+    // (safe because both Mojang proof + existing password + TOTP are required).
+    let crk_totp = mk_test_account("Bob", false, "", "pw_hash", "192.0.2.2", 1_000, false, true, "GEZDGNBVGY3TQOJQ")
+    let (kl2, _, _, _, _) = decide_verified_db_action(p, crk_totp, empty, "Bob", uuid_a, "", "192.0.2.2", 2_000, false, "", "", "", 0)
+    assert kl2 == "link_password"
+    p.premium_uuid = false
+    let (kl3, _, _, _, _) = decide_verified_db_action(p, crk, empty, "Bob", uuid_a, "", "192.0.2.2", 2_000, false, "", "", "", 0)
+    assert kl3 == "link_password"
+    p.premium_uuid = true
+
+    // Conflicting by_uuid or rename or incomplete row rejects even in default mode.
+    let (kl4, _, _, _, _) = decide_verified_db_action(p, crk, prem, "Bob", uuid_a, "", "192.0.2.2", 2_000, false, "", "", "", 0)
+    assert kl4 == "reject"
+    let (kl5, _, _, _, _) = decide_verified_db_action(p, crk, empty, "Bob", uuid_a, "OldBob", "192.0.2.2", 2_000, false, "", "", "", 0)
+    assert kl5 == "reject"
+    let incomplete_crk = mk_test_account("Bob", false, "", "", "192.0.2.2", 1_000, false, false, "")
+    let (kl6, _, _, _, _) = decide_verified_db_action(p, incomplete_crk, empty, "Bob", uuid_a, "", "192.0.2.2", 2_000, false, "", "", "", 0)
+    assert kl6 == "reject"
+
+    // Opt-in isolation (isolate_premium_collisions = true): isolated verified Mojang identity ONLY when
+    // auto_detect + premium_uuid + auto_login_premium + !require_totp_for_premium + no by_uuid + no TOTP + no rename.
+    p.isolate_premium_collisions = true
+    let (k3, n3, o3, u3, _) = decide_verified_db_action(p, crk, empty, "Bob", uuid_a, "", "192.0.2.2", 2_000, false, "", "", "", 0)
+    assert k3 == "isolated_premium" && n3 == "Bob" && o3 == "" && !u3
+
+    // Isolated identity rejected safely if premium_uuid off, auto_detect off, auto_login_premium off,
+    // require_totp_for_premium on, conflicting by_uuid row exists, TOTP protected, or rename requested.
+    p.premium_uuid = false
+    let (ki1, _, _, _, _) = decide_verified_db_action(p, crk, empty, "Bob", uuid_a, "", "192.0.2.2", 2_000, false, "", "", "", 0)
+    assert ki1 == "reject"
+    p.premium_uuid = true
+    p.auto_detect_mojang_premium = false
+    let (ki2, _, _, _, _) = decide_verified_db_action(p, crk, empty, "Bob", uuid_a, "", "192.0.2.2", 2_000, false, "", "", "", 0)
+    assert ki2 == "reject"
+    p.auto_detect_mojang_premium = true
+    p.auto_login_premium = false
+    let (ki3, _, _, _, _) = decide_verified_db_action(p, crk, empty, "Bob", uuid_a, "", "192.0.2.2", 2_000, false, "", "", "", 0)
+    assert ki3 == "reject"
+    p.auto_login_premium = true
+    p.require_totp_for_premium = true
+    let (ki4, _, _, _, _) = decide_verified_db_action(p, crk, empty, "Bob", uuid_a, "", "192.0.2.2", 2_000, false, "", "", "", 0)
+    assert ki4 == "reject"
+    p.require_totp_for_premium = false
+    let (ki5, _, _, _, _) = decide_verified_db_action(p, crk, prem, "Bob", uuid_a, "", "192.0.2.2", 2_000, false, "", "", "", 0)
+    assert ki5 == "reject"
+    let (ki6, _, _, _, _) = decide_verified_db_action(p, crk_totp, empty, "Bob", uuid_a, "", "192.0.2.2", 2_000, false, "", "", "", 0)
+    assert ki6 == "reject"
+    let (ki7, _, _, _, _) = decide_verified_db_action(p, crk, empty, "Bob", uuid_a, "OldBob", "192.0.2.2", 2_000, false, "", "", "", 0)
+    assert ki7 == "reject"
+    p.isolate_premium_collisions = false
+
+    // Link login guard blocks missing proof, wrong mode, wrong UUID, empty job.id, premium flip, or hash change.
+    assert is_link_login_allowed("hybrid", true, "link", true, true, true, uuid_a, uuid_a, false, true, "pw_hash", "pw_hash")
+    assert !is_link_login_allowed("offline", true, "link", true, true, true, uuid_a, uuid_a, false, true, "pw_hash", "pw_hash")
+    assert !is_link_login_allowed("hybrid", true, "login", false, true, true, uuid_a, uuid_a, false, true, "pw_hash", "pw_hash")
+    assert !is_link_login_allowed("hybrid", true, "link", true, false, false, uuid_a, uuid_a, false, true, "pw_hash", "pw_hash")
+    assert !is_link_login_allowed("hybrid", true, "link", true, true, true, uuid_a, "", false, true, "pw_hash", "pw_hash")
+    assert !is_link_login_allowed("hybrid", true, "link", true, true, true, uuid_a, uuid_b, false, true, "pw_hash", "pw_hash")
+    assert !is_link_login_allowed("hybrid", true, "link", true, true, true, uuid_a, uuid_a, true, true, "pw_hash", "pw_hash")
+    assert !is_link_login_allowed("hybrid", true, "link", true, true, true, uuid_a, uuid_a, false, true, "new_hash", "pw_hash")
+
+    // Password account WITH exact matching authorized upgrade proceeds.
+    let (k4, n4, _, u4, _) = decide_verified_db_action(p, crk, empty, "Bob", uuid_a, "", "192.0.2.2", 2_000, true, uuid_a, "pw_hash", "192.0.2.2", 50_000)
+    assert k4 == "upgrade_password" && n4 == "Bob" && u4
+
+    // Wrong IP, wrong UUID, expired, or changed password hash rejects upgrade.
+    let (k5, _, _, _, _) = decide_verified_db_action(p, crk, empty, "Bob", uuid_a, "", "192.0.2.9", 2_000, true, uuid_a, "pw_hash", "192.0.2.2", 50_000)
+    assert k5 == "reject"
+    let (k6, _, _, _, _) = decide_verified_db_action(p, crk, empty, "Bob", uuid_b, "", "192.0.2.2", 2_000, true, uuid_a, "pw_hash", "192.0.2.2", 50_000)
+    assert k6 == "reject"
+    let (k7, _, _, _, _) = decide_verified_db_action(p, crk, empty, "Bob", uuid_a, "", "192.0.2.2", 50_001, true, uuid_a, "pw_hash", "192.0.2.2", 50_000)
+    assert k7 == "reject"
+    let (k8, _, _, _, _) = decide_verified_db_action(p, crk, empty, "Bob", uuid_a, "", "192.0.2.2", 2_000, true, uuid_a, "different_hash", "192.0.2.2", 50_000)
+    assert k8 == "reject"
+
+    // Valid name change on premium UUID migrates from old DB name.
+    let (k9, n9, o9, _, _) = decide_verified_db_action(p, empty, prem, "AliceNew", uuid_a, "Alice", "192.0.2.1", 2_000, false, "", "", "", 0)
+    assert k9 == "rename_premium" && n9 == "AliceNew" && o9 == "Alice"
+
+    // Name change fails if old DB row is non-premium or old_name mismatches.
+    let crk_uuid = mk_test_account("OldCrk", false, uuid_a, "pw", "192.0.2.1", 1_000, false, true, "")
+    let (k10, _, _, _, _) = decide_verified_db_action(p, empty, crk_uuid, "NewName", uuid_a, "OldCrk", "192.0.2.1", 2_000, false, "", "", "", 0)
+    assert k10 == "reject"
+    let (k11, _, _, _, _) = decide_verified_db_action(p, empty, prem, "AliceNew", uuid_a, "SomeoneElse", "192.0.2.1", 2_000, false, "", "", "", 0)
+    assert k11 == "reject"
+
+    // Brand-new unknown premium respects auto_register_unknown and registration_enabled.
+    let (k12, _, _, _, _) = decide_verified_db_action(p, empty, empty, "Fresh", uuid_b, "", "192.0.2.3", 2_000, false, "", "", "", 0)
+    assert k12 == "new_premium"
+    p.auto_register_unknown = false
+    let (k13, _, _, _, _) = decide_verified_db_action(p, empty, empty, "Fresh", uuid_b, "", "192.0.2.3", 2_000, false, "", "", "", 0)
+    assert k13 == "reject"
+}
+
+test "bruteforce tempban, mojang rate limit, cache TTL and pw session guard" {
+    let p = mk_test_policy()
+    p.bruteforce_max_attempts = 3
+    p.bruteforce_window_secs = 60
+    p.bruteforce_tempban_secs = 120
+    p.mojang_request_limit_per_10m = 2
+
+    let svc = LoginService.new()
+    assert record_ip_auth_failure(mut svc, p, "203.0.113.5", 10_000) == 0
+    assert record_ip_auth_failure(mut svc, p, "203.0.113.5", 20_000) == 0
+    assert record_ip_auth_failure(mut svc, p, "203.0.113.5", 30_000) == 120
+    assert check_ip_blocked_secs(mut svc, "203.0.113.5", 31_000) > 0
+    assert check_ip_blocked_secs(mut svc, "203.0.113.5", 150_000) == 0
+
+    // Mojang sliding window rate limit.
+    assert consume_mojang_rate_token(mut svc, p, 100_000)
+    assert consume_mojang_rate_token(mut svc, p, 200_000)
+    assert !consume_mojang_rate_token(mut svc, p, 300_000)
+    assert consume_mojang_rate_token(mut svc, p, 700_001)
+
+    // Profile cache respects positive/negative TTL and clock skew.
+    let uid = "cccccccccccccccccccccccccccccccc"
+    cache_profile(mut svc, "notch", uid, 100_000)
+    let .Some(v) = lookup_cached_profile(svc, "notch", 150_000) else { assert false; return }
+    assert v == uid
+    assert lookup_cached_profile(svc, "notch", 99_999) is .None
+    assert lookup_cached_profile(svc, "notch", 700_001) is .None
+
+    // Password session guard rejects missing, wrong IP, wrong name, expired, and changed hash.
+    assert check_pw_session_valid(true, "alice", "192.0.2.1", "h1", 1_000, 10_000, "alice", "192.0.2.1", "h1", 5_000)
+    assert !check_pw_session_valid(false, "alice", "192.0.2.1", "h1", 1_000, 10_000, "alice", "192.0.2.1", "h1", 5_000)
+    assert !check_pw_session_valid(true, "alice", "192.0.2.1", "h1", 1_000, 10_000, "bob", "192.0.2.1", "h1", 5_000)
+    assert !check_pw_session_valid(true, "alice", "192.0.2.1", "h1", 1_000, 10_000, "alice", "192.0.2.2", "h1", 5_000)
+    assert !check_pw_session_valid(true, "alice", "192.0.2.1", "h1", 1_000, 10_000, "alice", "192.0.2.1", "h2", 5_000)
+    assert !check_pw_session_valid(true, "alice", "192.0.2.1", "h1", 1_000, 10_000, "alice", "192.0.2.1", "h1", 10_001)
+}
+
+test "conn_key isolates per-worker and per-token proofs and ignores stale clears" {
+    let k1 = conn_key(1u64, 42u64)
+    let k2 = conn_key(1u64, 43u64)
+    let k3 = conn_key(2u64, 42u64)
+    assert k1 != k2
+    assert k1 != k3
+    assert k2 != k3
+    assert k1 == "1:42"
+}
+
+test "verified screen selection requires explicit upstream proof and honors persisted metadata" {
+    // Pure unit tests cover policy/screen selection only; live Mojang hasJoined proof
+    // and MySQL/MariaDB persistence remain mandatory upstream gates and are not exercised here.
+    let p = mk_test_policy()
+    let uuid = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+
+    // Established verified premium profile chooses normal admission when auto_login_premium is on.
+    let (s1, id1, _) = decide_verified_screen(p, "existing_premium", uuid, true, true, "pw_hash", "", false)
+    assert s1 == "allow" && id1 == uuid
+    p.premium_uuid = false
+    let (s2, id2, _) = decide_verified_screen(p, "existing_premium", uuid, true, true, "pw_hash", "", false)
+    assert s2 == "allow" && id2 == ""
+    p.premium_uuid = true
+
+    // Missing, malformed, or uppercase upstream proof always fails closed.
+    let (se1, _, _) = decide_verified_screen(p, "existing_premium", "", true, true, "pw_hash", "", false)
+    assert se1 == "reject"
+    let (se2, _, _) = decide_verified_screen(p, "existing_premium", "not-a-uuid", true, true, "pw_hash", "", false)
+    assert se2 == "reject"
+    let (se3, _, _) = decide_verified_screen(p, "existing_premium", "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", true, true, "pw_hash", "", false)
+    assert se3 == "reject"
+
+    // auto_login_premium = false chooses password screen for registered rows and rejects incomplete rows.
+    p.auto_login_premium = false
+    let (s3, id3, _) = decide_verified_screen(p, "existing_premium", uuid, true, true, "pw_hash", "", false)
+    assert s3 == "password" && id3 == uuid
+    let (s4, _, _) = decide_verified_screen(p, "existing_premium", uuid, true, false, "", "", false)
+    assert s4 == "reject"
+    let (s5, _, _) = decide_verified_screen(p, "new_premium", uuid, false, false, "", "", false)
+    assert s5 == "reject"
+    p.auto_login_premium = true
+
+    // require_totp_for_premium chooses totp screen only when persisted TOTP metadata exists.
+    p.require_totp_for_premium = true
+    let (s6, id6, _) = decide_verified_screen(p, "existing_premium", uuid, true, true, "pw_hash", "GEZDGNBVGY3TQOJQ", false)
+    assert s6 == "totp" && id6 == uuid
+    let (s7, id7, _) = decide_verified_screen(p, "existing_premium", uuid, true, true, "pw_hash", "", false)
+    assert s7 == "allow" && id7 == uuid
+    p.require_totp_for_premium = false
+
+    // Link, upgrade, isolated, and unknown actions follow exact metadata/policy gates.
+    let (s8, id8, r8) = decide_verified_screen(p, "link_password", uuid, true, true, "pw_hash", "", false)
+    assert s8 == "link" && id8 == uuid && r8.contains("/premium cancel")
+    let (s9, _, _) = decide_verified_screen(p, "link_password", uuid, true, false, "", "", false)
+    assert s9 == "reject"
+
+    let (s10, id10, _) = decide_verified_screen(p, "upgrade_password", uuid, true, true, "pw_hash", "GEZDGNBVGY3TQOJQ", true)
+    assert s10 == "totp" && id10 == uuid
+    let (s11, id11, _) = decide_verified_screen(p, "upgrade_password", uuid, true, true, "pw_hash", "", true)
+    assert s11 == "allow" && id11 == uuid
+    let (s12, _, _) = decide_verified_screen(p, "upgrade_password", uuid, true, false, "pw_hash", "", true)
+    assert s12 == "reject"
+
+    p.isolate_premium_collisions = true
+    let (s13, id13, _) = decide_verified_screen(p, "isolated_premium", uuid, true, true, "pw_hash", "", false)
+    assert s13 == "isolated" && id13 == uuid
+    let (s14, _, _) = decide_verified_screen(p, "isolated_premium", uuid, true, true, "pw_hash", "GEZDGNBVGY3TQOJQ", false)
+    assert s14 == "reject"
+    p.isolate_premium_collisions = false
+    let (s15, _, _) = decide_verified_screen(p, "isolated_premium", uuid, true, true, "pw_hash", "", false)
+    assert s15 == "reject"
+
+    let (s16, _, _) = decide_verified_screen(p, "unexpected", uuid, true, true, "pw_hash", "", false)
+    assert s16 == "reject"
+}
+
+test "rename matching, upgrade guards, and link cancellation enforce exact identity" {
+    let p = mk_test_policy()
+    let empty = LoginAccount.empty()
+    let uuid_a = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    let uuid_b = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    let prem = mk_test_account("Alice", true, uuid_a, "h", "192.0.2.1", 1_000, true, true, "")
+    let crk = mk_test_account("Bob", false, "", "pw_hash", "192.0.2.2", 1_000, false, true, "")
+    let unreg_pw = mk_test_account("Bob", false, "", "pw_hash", "192.0.2.2", 1_000, false, false, "")
+
+    // Disabling name_change_check forbids implicit UUID rename migration.
+    p.name_change_check = false
+    let (r1, _, _, _, _) = decide_verified_db_action(p, empty, prem, "AliceNew", uuid_a, "Alice", "192.0.2.1", 2_000, false, "", "", "", 0)
+    assert r1 == "reject"
+    p.name_change_check = true
+
+    // Upgrade fails closed on unregistered row or contradictory by_uuid row.
+    let (u1, _, _, _, _) = decide_verified_db_action(p, unreg_pw, empty, "Bob", uuid_a, "", "192.0.2.2", 2_000, true, uuid_a, "pw_hash", "192.0.2.2", 50_000)
+    assert u1 == "reject"
+    let same_name_prem = mk_test_account("Bob", true, uuid_a, "h", "192.0.2.2", 1_000, true, true, "")
+    let (u2, _, _, _, _) = decide_verified_db_action(p, crk, same_name_prem, "Bob", uuid_a, "", "192.0.2.2", 2_000, true, uuid_a, "pw_hash", "192.0.2.2", 50_000)
+    assert u2 == "reject"
+
+    // Renamed premium lookup requires exact premium flag, normalized UUID, and old name.
+    assert renamed_premium_matches(prem, uuid_a, "alice")
+    assert !renamed_premium_matches(crk, uuid_a, "bob")
+    assert !renamed_premium_matches(prem, uuid_b, "Alice")
+    assert !renamed_premium_matches(prem, "", "Alice")
+    assert !renamed_premium_matches(prem, uuid_a, "Other")
+
+    // Link / 2FA cancellation matches only exact verified identity, IP, and unexpired state.
+    let (c1, l1) = can_cancel_link_state(
+        true, "link", true, "bob", "192.0.2.2", uuid_a, 10_000,
+        true, true, "bob", "192.0.2.2", uuid_a, 10_000,
+        false, false, false, "", "", "", 0,
+        "bob", "192.0.2.2", uuid_a, 5_000,
+    )
+    assert c1 && l1
+    let (c2, _) = can_cancel_link_state(
+        true, "link", true, "bob", "192.0.2.2", uuid_a, 10_000,
+        true, true, "bob", "192.0.2.2", uuid_a, 10_000,
+        false, false, false, "", "", "", 0,
+        "bob", "192.0.2.2", uuid_b, 5_000,
+    )
+    assert !c2
+    let (c3, _) = can_cancel_link_state(
+        true, "link", true, "bob", "192.0.2.2", uuid_a, 10_000,
+        true, true, "bob", "192.0.2.2", uuid_a, 10_000,
+        false, false, false, "", "", "", 0,
+        "bob", "192.0.2.99", uuid_a, 5_000,
+    )
+    assert !c3
+    let (c4, _) = can_cancel_link_state(
+        true, "link", true, "bob", "192.0.2.2", uuid_a, 4_999,
+        true, true, "bob", "192.0.2.2", uuid_a, 10_000,
+        false, false, false, "", "", "", 0,
+        "bob", "192.0.2.2", uuid_a, 5_000,
+    )
+    assert !c4
+    let (c5, l5) = can_cancel_link_state(
+        false, "", false, "", "", "", 0,
+        false, false, "", "", "", 0,
+        true, true, false, "bob", "192.0.2.2", uuid_a, 10_000,
+        "bob", "192.0.2.2", uuid_a, 5_000,
+    )
+    assert c5 && !l5
+    let (c6, _) = can_cancel_link_state(
+        false, "", false, "", "", "", 0,
+        false, false, "", "", "", 0,
+        true, false, false, "bob", "192.0.2.2", uuid_a, 10_000,
+        "bob", "192.0.2.2", uuid_a, 5_000,
+    )
+    assert !c6
+
+    // Direct handle_cancel_link fails closed without upstream verified proof or hybrid state.
+    let svc = LoginService.new()
+    let cfg = Config.defaults()
+    cfg.auth_mode = "offline"
+    let j_off = LoginJob { token: 1u64, worker: 0u64, kind: "cancel_link", name: "Bob", ip: "192.0.2.2", password: "", confirm: "cancel", id: uuid_a.clone(), old_name: "", now: 5_000i64 }
+    assert handle_cancel_link(mut svc, cfg, j_off, "0:1").kind == "reject"
+    cfg.auth_mode = "hybrid"
+    let j_bad = LoginJob { token: 1u64, worker: 0u64, kind: "cancel_link", name: "Bob", ip: "192.0.2.2", password: "", confirm: "cancel", id: "", old_name: "", now: 5_000i64 }
+    assert handle_cancel_link(mut svc, cfg, j_bad, "0:1").kind == "reject"
+    let j_none = LoginJob { token: 1u64, worker: 0u64, kind: "cancel_link", name: "Bob", ip: "192.0.2.2", password: "", confirm: "cancel", id: uuid_a, old_name: "", now: 5_000i64 }
+    assert handle_cancel_link(mut svc, cfg, j_none, "0:1").kind == "reject"
+}

@@ -1,0 +1,1536 @@
+/// Runtime execution for nested MC 26.4.1 `BlockStateProvider` graphs stored
+/// directly inside `StateProviderArena`: 26.3/26.2 `rotated`, `noise`,
+/// `noise_threshold`, `dual_noise`, `random_block` (single vs list/tag),
+/// `randomized_int`, `weighted`, `rule_based`, and holder references.
+/// Zero per-sample heap allocations and zero duplicated provider caches.
+namespace xb_worldgen
+
+const SP_NO_META: u32 = 0xFFFFFFFFu32
+const SP_NO_STACK: u32 = 0xFFFFFFFFu32
+const SP_TAG_SHIFT: u32 = 28u32
+const SP_IDX_MASK: u32 = 0x0FFFFFFFu32
+const SP_TAG_NOISE: u32 = 1u32
+const SP_TAG_ROTATED: u32 = 2u32
+const SP_TAG_RULE: u32 = 3u32
+const SP_TAG_RANDOM_SINGLE: u32 = 4u32
+const SP_TAG_RANDOM_LIST: u32 = 5u32
+
+const SP_PRED_UNKNOWN: u8 = 0u8
+const SP_PRED_TRUE: u8 = 1u8
+const SP_PRED_FALSE: u8 = 2u8
+
+const SP_MAX_EVAL_DEPTH: i32 = 16
+const SP_DIGIT_ABSENT: u8 = 255u8
+
+/// Compiled metadata for `noise`, `noise_threshold`, and `dual_noise` nodes.
+/// Stack indices reference `StateProviderArena.noise_stacks` directly.
+@derive(Copy, Show)
+pub struct SpNoiseMeta {
+    pub base_stack_idx: u32,
+    pub slow_stack_idx: u32,
+    pub scale: f32,
+    pub slow_scale: f32,
+    pub threshold: f32,
+    pub high_chance: f32,
+    pub variety_min: i32,
+    pub variety_max: i32,
+}
+
+/// Precomputed radix metadata for applying `axis`, `facing`, and
+/// `horizontal_facing` to any state of one block while preserving all others.
+@derive(Copy, Eq, Show)
+pub struct SpRotatedBlockEntry {
+    pub min_state_id: u32,
+    pub max_state_id: u32,
+    pub has_axis: bool,
+    pub axis_stride: u32,
+    pub axis_base: u32,
+    pub axis_x: u8,
+    pub axis_y: u8,
+    pub axis_z: u8,
+    pub has_facing: bool,
+    pub facing_stride: u32,
+    pub facing_base: u32,
+    pub facing_digits: [u8; 6],
+    pub has_horiz_facing: bool,
+    pub horiz_stride: u32,
+    pub horiz_base: u32,
+    pub horiz_digits: [u8; 6],
+}
+
+/// Compiled metadata for 26.3 and legacy 26.2 `rotated` nodes.
+@derive(Copy, Eq, Show)
+pub struct SpRotatedMeta {
+    pub inner_provider_idx: u32,
+    pub has_direction: bool,
+    pub direction: u8,
+    pub is_legacy: bool,
+    pub legacy_block_state: u32,
+    pub legacy_axis_states: [u32; 3],
+    pub map_start: u32,
+    pub map_count: u32,
+}
+
+/// One compiled `rule_based` entry pairing predicate index, child provider,
+/// and parse-time static truth for calls that have no `Region3x3`.
+@derive(Copy, Eq, Show)
+pub struct SpRuleEntry {
+    pub predicate_idx: u32,
+    pub provider_idx: u32,
+    pub static_truth: u8,
+}
+
+/// Compiled metadata for a `rule_based` node (references `pred_arena` without copying it).
+@derive(Copy, Eq, Show)
+pub struct SpRuleBasedMeta {
+    pub has_fallback: bool,
+    pub fallback_provider_idx: u32,
+    pub rules_start: u32,
+    pub rules_count: u32,
+}
+
+/// Precomputed contiguous integer-property radix metadata for resolver-less
+/// `randomized_int` evaluation across all states of one block.
+@derive(Copy, Eq, Show)
+pub struct SpIntPropBlockEntry {
+    pub min_state_id: u32,
+    pub max_state_id: u32,
+    pub min_val: i32,
+    pub max_val: i32,
+    pub stride: u32,
+}
+
+/// Slice range into `StateProviderArena.rand_int_block_maps`.
+@derive(Copy, Eq, Show)
+pub struct SpRandIntMapRange {
+    pub start: u32,
+    pub count: u32,
+    pub has_registry: bool,
+    pub is_exhaustive: bool,
+}
+
+// ---------------------------------------------------------------------------
+// Node metadata packing & holder deduplication
+// ---------------------------------------------------------------------------
+
+@inline(always)
+priv fn sp_pack_meta(tag: u32, idx: u32) -> u32 {
+    (tag << SP_TAG_SHIFT) | (idx & SP_IDX_MASK)
+}
+
+priv fn sp_set_node_meta(mut a: StateProviderArena, node_idx: u32, meta: u32) {
+    let ni = node_idx.to_u64()
+    while a.node_meta.len() <= ni {
+        a.node_meta.push(SP_NO_META)
+    }
+    a.node_meta[ni] = meta
+}
+
+@inline(always)
+priv fn sp_node_meta_tag(a: StateProviderArena, node_idx: u32) -> u32 {
+    let ni = node_idx.to_u64()
+    if ni >= a.node_meta.len() {
+        return 0u32
+    }
+    let packed = a.node_meta[ni]
+    if packed == SP_NO_META {
+        return 0u32
+    }
+    packed >> SP_TAG_SHIFT
+}
+
+@inline(always)
+priv fn sp_node_meta_idx(a: StateProviderArena, node_idx: u32, expected_tag: u32) -> u32 {
+    let ni = node_idx.to_u64()
+    if ni >= a.node_meta.len() {
+        return SP_NO_META
+    }
+    let packed = a.node_meta[ni]
+    if packed == SP_NO_META || (packed >> SP_TAG_SHIFT) != expected_tag {
+        return SP_NO_META
+    }
+    packed & SP_IDX_MASK
+}
+
+priv fn sp_holder_lookup(a: StateProviderArena, id: str) -> Option<u32> {
+    let n = a.holder_names.len()
+    for i in 0u64..n {
+        if a.holder_names[i] == id && i < a.holder_node_ids.len() {
+            return .Some(a.holder_node_ids[i])
+        }
+    }
+    .None
+}
+
+priv fn sp_holder_insert(mut a: StateProviderArena, id: str, node_idx: u32) {
+    if sp_holder_lookup(a, id).is_some() {
+        return
+    }
+    a.holder_names.push(id.clone())
+    a.holder_node_ids.push(node_idx)
+}
+
+// ---------------------------------------------------------------------------
+// Direction, axis, and zero-alloc block property radix helpers
+// ---------------------------------------------------------------------------
+
+priv fn sp_dir_axis_name(dir: u8) -> str {
+    match dir {
+        0u8 | 1u8 => "y",
+        2u8 | 3u8 => "z",
+        _ => "x",
+    }
+}
+
+priv fn sp_dir_name(dir: u8) -> str {
+    match dir {
+        0u8 => "down",
+        1u8 => "up",
+        2u8 => "north",
+        3u8 => "south",
+        4u8 => "west",
+        _ => "east",
+    }
+}
+
+priv fn sp_axis_name(axis_code: i32) -> str {
+    match axis_code {
+        0 => "x",
+        1 => "y",
+        _ => "z",
+    }
+}
+
+priv fn sp_prop_stride(b: xb_data.BlockRecord, key_idx: u64) -> Option<u64> {
+    let n = b.property_keys.len()
+    let stride: u64 = 1u64
+    for j in (key_idx + 1u64)..n {
+        let blen = b.property_values[j].len()
+        if blen == 0u64 {
+            return .None
+        }
+        stride *= blen
+    }
+    .Some(stride)
+}
+
+priv fn sp_block_set_prop_inplace(b: xb_data.BlockRecord, state: u32, key: str, val: str) -> u32 {
+    if state < b.min_state_id || state > b.max_state_id {
+        return state
+    }
+    let n = b.property_keys.len()
+    for ki in 0u64..n {
+        if b.property_keys[ki] == key {
+            let base = b.property_values[ki].len()
+            if base == 0u64 {
+                return state
+            }
+            let vi: u64 = base
+            for v_idx in 0u64..base {
+                if b.property_values[ki][v_idx] == val {
+                    vi = v_idx
+                    break
+                }
+            }
+            if vi >= base {
+                return state
+            }
+            let .Some(stride) = sp_prop_stride(b, ki) else { return state }
+            let rel = (state - b.min_state_id).to_u64()
+            let old_d = (rel / stride) % base
+            return (b.min_state_id.to_u64() + rel - old_d * stride + vi * stride).to_u32()
+        }
+    }
+    state
+}
+
+priv fn sp_apply_rotated_dir_reg(reg: xb_data.BlockRegistry, state: u32, dir: u8) -> u32 {
+    if reg.state_by_id(state) is .Some(sr) {
+        if reg.block_by_id(sr.block_id) is .Some(b) {
+            let cur = sp_block_set_prop_inplace(b, state, "axis", sp_dir_axis_name(dir))
+            cur = sp_block_set_prop_inplace(b, cur, "facing", sp_dir_name(dir))
+            if dir >= 2u8 && dir <= 5u8 {
+                cur = sp_block_set_prop_inplace(b, cur, "horizontal_facing", sp_dir_name(dir))
+            }
+            return cur
+        }
+    }
+    state
+}
+
+priv fn sp_find_prop_value_digit(b: xb_data.BlockRecord, key_idx: u64, val: str) -> u8 {
+    let base = b.property_values[key_idx].len()
+    for vi in 0u64..base {
+        if b.property_values[key_idx][vi] == val && vi < 255u64 {
+            return vi.to_u8()
+        }
+    }
+    SP_DIGIT_ABSENT
+}
+
+priv fn sp_build_rotated_block_entry(b: xb_data.BlockRecord) -> Option<SpRotatedBlockEntry> {
+    let has_axis = false
+    let axis_stride: u32 = 1u32
+    let axis_base: u32 = 1u32
+    let axis_x: u8 = SP_DIGIT_ABSENT
+    let axis_y: u8 = SP_DIGIT_ABSENT
+    let axis_z: u8 = SP_DIGIT_ABSENT
+    let has_facing = false
+    let facing_stride: u32 = 1u32
+    let facing_base: u32 = 1u32
+    let facing_digits: [u8; 6] = [SP_DIGIT_ABSENT; 6]
+    let has_horiz_facing = false
+    let horiz_stride: u32 = 1u32
+    let horiz_base: u32 = 1u32
+    let horiz_digits: [u8; 6] = [SP_DIGIT_ABSENT; 6]
+
+    let n = b.property_keys.len()
+    for ki in 0u64..n {
+        let key = b.property_keys[ki]
+        let base = b.property_values[ki].len()
+        if base == 0u64 {
+            continue
+        }
+        let .Some(stride) = sp_prop_stride(b, ki) else { continue }
+        if key == "axis" {
+            axis_x = sp_find_prop_value_digit(b, ki, "x")
+            axis_y = sp_find_prop_value_digit(b, ki, "y")
+            axis_z = sp_find_prop_value_digit(b, ki, "z")
+            if axis_x != SP_DIGIT_ABSENT || axis_y != SP_DIGIT_ABSENT || axis_z != SP_DIGIT_ABSENT {
+                has_axis = true
+                axis_stride = stride.to_u32()
+                axis_base = base.to_u32()
+            }
+        } else if key == "facing" {
+            let any = false
+            for di in 0u64..6u64 {
+                let d = sp_find_prop_value_digit(b, ki, sp_dir_name(di.to_u8()))
+                facing_digits[di] = d
+                if d != SP_DIGIT_ABSENT {
+                    any = true
+                }
+            }
+            if any {
+                has_facing = true
+                facing_stride = stride.to_u32()
+                facing_base = base.to_u32()
+            }
+        } else if key == "horizontal_facing" {
+            let any = false
+            for di in 2u64..6u64 {
+                let d = sp_find_prop_value_digit(b, ki, sp_dir_name(di.to_u8()))
+                horiz_digits[di] = d
+                if d != SP_DIGIT_ABSENT {
+                    any = true
+                }
+            }
+            if any {
+                has_horiz_facing = true
+                horiz_stride = stride.to_u32()
+                horiz_base = base.to_u32()
+            }
+        }
+    }
+    if !(has_axis || has_facing || has_horiz_facing) {
+        return .None
+    }
+    .Some(SpRotatedBlockEntry {
+        min_state_id: b.min_state_id,
+        max_state_id: b.max_state_id,
+        has_axis,
+        axis_stride,
+        axis_base,
+        axis_x,
+        axis_y,
+        axis_z,
+        has_facing,
+        facing_stride,
+        facing_base,
+        facing_digits,
+        has_horiz_facing,
+        horiz_stride,
+        horiz_base,
+        horiz_digits,
+    })
+}
+
+priv fn sp_apply_rotated_block_entry(e: SpRotatedBlockEntry, state: u32, dir: u8) -> u32 {
+    let cur = state
+    let min_s = e.min_state_id.to_u64()
+    if e.has_axis {
+        let target = match dir {
+            0u8 | 1u8 => e.axis_y,
+            2u8 | 3u8 => e.axis_z,
+            _ => e.axis_x,
+        }
+        if target != SP_DIGIT_ABSENT {
+            let rel = cur.to_u64() - min_s
+            let stride = e.axis_stride.to_u64()
+            let old_d = (rel / stride) % e.axis_base.to_u64()
+            cur = (min_s + rel - old_d * stride + target.to_u64() * stride).to_u32()
+        }
+    }
+    if e.has_facing {
+        let target = e.facing_digits[dir.to_u64()]
+        if target != SP_DIGIT_ABSENT {
+            let rel = cur.to_u64() - min_s
+            let stride = e.facing_stride.to_u64()
+            let old_d = (rel / stride) % e.facing_base.to_u64()
+            cur = (min_s + rel - old_d * stride + target.to_u64() * stride).to_u32()
+        }
+    }
+    if e.has_horiz_facing && dir >= 2u8 && dir <= 5u8 {
+        let target = e.horiz_digits[dir.to_u64()]
+        if target != SP_DIGIT_ABSENT {
+            let rel = cur.to_u64() - min_s
+            let stride = e.horiz_stride.to_u64()
+            let old_d = (rel / stride) % e.horiz_base.to_u64()
+            cur = (min_s + rel - old_d * stride + target.to_u64() * stride).to_u32()
+        }
+    }
+    cur
+}
+
+priv fn sp_str_eq_i32(s: str, val: i32) -> bool {
+    let len = s.len()
+    if len == 0u64 {
+        return false
+    }
+    let start: u64 = 0u64
+    let is_neg = false
+    if s.byte(0u64) == 45u8 {
+        is_neg = true
+        start = 1u64
+        if len == 1u64 {
+            return false
+        }
+    }
+    let target: u64 = if val < 0 {
+        if !is_neg {
+            return false
+        }
+        (0i64 - val.to_i64()).cast_unsigned()
+    } else {
+        if is_neg {
+            return false
+        }
+        val.to_u64()
+    }
+    if len - start > 1u64 && s.byte(start) == 48u8 {
+        return false
+    }
+    let limit = target / 10u64
+    let acc: u64 = 0u64
+    for i in start..len {
+        let b = s.byte(i)
+        if b < 48u8 || b > 57u8 {
+            return false
+        }
+        if acc > limit {
+            return false
+        }
+        let digit = (b - 48u8).to_u64()
+        let next = acc * 10u64 + digit
+        if next > target {
+            return false
+        }
+        acc = next
+    }
+    acc == target
+}
+
+priv fn sp_parse_i32_opt(s: str) -> Option<i32> {
+    let parsed: Option<i64> = try { Option.Some(std.num.parse_i64(s)?) } catch {
+        std.Malformed { .. } | std.Overflow { .. } => Option.None,
+    }
+    if parsed is .Some(v) && v >= -2147483648i64 && v <= 2147483647i64 {
+        .Some(v.to_i32())
+    } else {
+        .None
+    }
+}
+
+priv fn sp_block_int_prop_index(b: xb_data.BlockRecord, prop: str) -> Option<u64> {
+    let n = b.property_keys.len()
+    for ki in 0u64..n {
+        if b.property_keys[ki] == prop {
+            let base = b.property_values[ki].len()
+            if base == 0u64 {
+                return .None
+            }
+            for vi in 0u64..base {
+                if sp_parse_i32_opt(b.property_values[ki][vi]).is_none() {
+                    return .None
+                }
+            }
+            return .Some(ki)
+        }
+    }
+    .None
+}
+
+priv fn sp_apply_randomized_int_reg(
+    reg: xb_data.BlockRegistry,
+    state: u32,
+    prop: str,
+    ip_idx: u32,
+    int_arena: IntProviderArena,
+    mut rng: xb_rng.WorldgenRandom,
+) -> u32 {
+    if reg.state_by_id(state) is .Some(sr) {
+        if reg.block_by_id(sr.block_id) is .Some(b) {
+            if state < b.min_state_id || state > b.max_state_id {
+                return state
+            }
+            let .Some(ki) = sp_block_int_prop_index(b, prop) else { return state }
+            let sampled = ft_sample_int_node_depth(int_arena, ip_idx, mut rng, 0)
+            let base = b.property_values[ki].len()
+            let vi: u64 = base
+            for v_idx in 0u64..base {
+                if sp_str_eq_i32(b.property_values[ki][v_idx], sampled) {
+                    vi = v_idx
+                    break
+                }
+            }
+            if vi >= base {
+                return state
+            }
+            let .Some(stride) = sp_prop_stride(b, ki) else { return state }
+            let rel = (state - b.min_state_id).to_u64()
+            let old_d = (rel / stride) % base
+            return (b.min_state_id.to_u64() + rel - old_d * stride + vi * stride).to_u32()
+        }
+    }
+    state
+}
+
+priv fn sp_build_int_prop_block_entry(b: xb_data.BlockRecord, prop: str) -> (u8, SpIntPropBlockEntry) {
+    // Return codes: 0 = absent/non-int, 1 = contiguous entry built, 2 = non-contiguous int prop.
+    let empty = SpIntPropBlockEntry {
+        min_state_id: 0u32,
+        max_state_id: 0u32,
+        min_val: 0,
+        max_val: 0,
+        stride: 1u32,
+    }
+    let .Some(ki) = sp_block_int_prop_index(b, prop) else { return (0u8, empty) }
+    let base = b.property_values[ki].len()
+    let .Some(first_v) = sp_parse_i32_opt(b.property_values[ki][0u64]) else { return (0u8, empty) }
+    let first_i64 = first_v.to_i64()
+    let max_v = first_v
+    for vi in 1u64..base {
+        let .Some(pv) = sp_parse_i32_opt(b.property_values[ki][vi]) else { return (0u8, empty) }
+        if pv.to_i64() != first_i64 + vi.to_i64() {
+            return (2u8, empty)
+        }
+        max_v = pv
+    }
+    let .Some(stride) = sp_prop_stride(b, ki) else { return (2u8, empty) }
+    (1u8, SpIntPropBlockEntry {
+        min_state_id: b.min_state_id,
+        max_state_id: b.max_state_id,
+        min_val: first_v,
+        max_val: max_v,
+        stride: stride.to_u32(),
+    })
+}
+
+priv fn sp_apply_randomized_int_cached(e: SpIntPropBlockEntry, state: u32, sampled: i32) -> u32 {
+    let min_s = e.min_state_id.to_u64()
+    let rel = state.to_u64() - min_s
+    let stride = e.stride.to_u64()
+    let base = (e.max_val.to_i64() - e.min_val.to_i64() + 1i64).to_u64()
+    let old_d = (rel / stride) % base
+    let new_d = (sampled.to_i64() - e.min_val.to_i64()).to_u64()
+    (min_s + rel - old_d * stride + new_d * stride).to_u32()
+}
+
+// ---------------------------------------------------------------------------
+// Parse-time attachment helpers (shared by pack & standalone parsers)
+// ---------------------------------------------------------------------------
+
+priv fn sp_build_noise_stack(def: NoiseParamsDef, seed: i64) -> Option<xb_worldgen_noise.NoiseStack263> {
+    if !def.is_valid_263 || def.octave_count < 0 {
+        return .None
+    }
+    let mods_len = def.amplitude_modifiers.len()
+    if mods_len > 0u64 && mods_len < def.octave_count.to_u64() {
+        return .None
+    }
+    let norm = match def.normalize {
+        .Disabled => xb_worldgen_noise.Normalization263.Disabled,
+        .Enabled => xb_worldgen_noise.Normalization263.Enabled,
+        .Legacy => xb_worldgen_noise.Normalization263.Legacy,
+    }
+    let mods: Vec<f64> = Vec.with_capacity(mods_len)
+    for i in 0u64..mods_len {
+        mods.push(def.amplitude_modifiers[i])
+    }
+    let params = xb_worldgen_noise.NoiseParameters263 {
+        base_amplitude: def.base_amplitude,
+        base_octave: def.base_octave,
+        octave_count: def.octave_count,
+        normalize: norm,
+        amplitude_modifiers: move mods,
+    }
+    let nn = xb_worldgen_noise.NormalNoise263.new(move params)
+    let rng = xb_rng.RandomSource.legacy(seed)
+    .Some(nn.create(mut rng))
+}
+
+priv fn sp_push_compiled_noise_stack(
+    mut a: StateProviderArena,
+    def: NoiseParamsDef,
+    seed: i64,
+) -> u32 {
+    match sp_build_noise_stack(def, seed) {
+        .Some(stack) => {
+            let idx = a.noise_stacks.len().to_u32()
+            a.noise_stacks.push(move stack)
+            idx
+        },
+        .None => SP_NO_STACK,
+    }
+}
+
+priv fn sp_attach_noise_meta(
+    mut a: StateProviderArena,
+    node_idx: u32,
+    base_stack_idx: u32,
+    slow_stack_idx: u32,
+    scale: f32,
+    slow_scale: f32,
+    threshold: f32,
+    high_chance: f32,
+    variety_min: i32,
+    variety_max: i32,
+) {
+    let idx = a.noise_metas.len().to_u32()
+    a.noise_metas.push(SpNoiseMeta {
+        base_stack_idx,
+        slow_stack_idx,
+        scale,
+        slow_scale,
+        threshold,
+        high_chance,
+        variety_min,
+        variety_max,
+    })
+    sp_set_node_meta(mut a, node_idx, sp_pack_meta(SP_TAG_NOISE, idx))
+}
+
+priv fn sp_attach_random_block_meta(mut a: StateProviderArena, node_idx: u32, is_single: bool) {
+    let tag = if is_single { SP_TAG_RANDOM_SINGLE } else { SP_TAG_RANDOM_LIST }
+    sp_set_node_meta(mut a, node_idx, sp_pack_meta(tag, 0u32))
+}
+
+/// Expands a block tag to unique block default states in ascending registry
+/// block-ID order, matching Rust `BlockSet::Tag` + `Block::default_state`.
+priv fn sp_push_tag_default_block_states(
+    tags: BlockTagTable,
+    tag_name: str,
+    resolver: BlockStateResolver,
+    mut out: Vec<u32>,
+) {
+    if resolver.registry is .Some(reg) {
+        if tags.find_tag(tag_name) is .Some(ti) {
+            let tu = ti.to_u64()
+            let start = tags.tag_starts[tu].to_u64()
+            let len = tags.tag_lens[tu].to_u64()
+            let bids: Vec<u32> = []
+            for i in 0u64..len {
+                if start + i < tags.members.len() {
+                    if reg.state_by_id(tags.members[start + i]) is .Some(sr) {
+                        bids.push(sr.block_id)
+                    }
+                }
+            }
+            bids.sort()
+            for i in 0u64..bids.len() {
+                if i == 0u64 || bids[i] != bids[i - 1u64] {
+                    if reg.block_by_id(bids[i]) is .Some(b) {
+                        out.push(b.default_state_id)
+                    }
+                }
+            }
+        }
+        return
+    }
+    ft_push_tag_states(tags, tag_name, mut out)
+}
+
+priv fn sp_collect_reachable_states(
+    a: StateProviderArena,
+    idx: u32,
+    mut out: Vec<u32>,
+    mut exhaustive: bool,
+    depth: i32,
+) {
+    if depth > SP_MAX_EVAL_DEPTH || idx.to_u64() >= a.nodes.len() {
+        exhaustive = false
+        return
+    }
+    match a.nodes[idx.to_u64()] {
+        .Simple(s) => out.push(s),
+        .Weighted(start, count) => {
+            let s = start.to_u64()
+            let c = count.to_u64()
+            for i in 0u64..c {
+                if s + i < a.weighted.len() {
+                    out.push(a.weighted[s + i].state_id)
+                }
+            }
+        },
+        .Noise(start, count, _, _) | .DualNoise(start, count, _, _, _) | .RandomBlock(start, count) => {
+            let s = start.to_u64()
+            let c = count.to_u64()
+            for i in 0u64..c {
+                if s + i < a.states.len() {
+                    out.push(a.states[s + i])
+                }
+            }
+        },
+        .NoiseThreshold(_, ls, lc, hs, hc, def_s, _) => {
+            out.push(def_s)
+            let lsu = ls.to_u64()
+            for i in 0u64..lc.to_u64() {
+                if lsu + i < a.states.len() {
+                    out.push(a.states[lsu + i])
+                }
+            }
+            let hsu = hs.to_u64()
+            for i in 0u64..hc.to_u64() {
+                if hsu + i < a.states.len() {
+                    out.push(a.states[hsu + i])
+                }
+            }
+        },
+        .RandomizedInt(src, _, _) => {
+            sp_collect_reachable_states(a, src, mut out, mut exhaustive, depth + 1)
+        },
+        .Rotated(s) => {
+            let ridx = sp_node_meta_idx(a, idx, SP_TAG_ROTATED)
+            if ridx != SP_NO_META && ridx.to_u64() < a.rotated_metas.len() {
+                let rm = a.rotated_metas[ridx.to_u64()]
+                if rm.is_legacy {
+                    out.push(rm.legacy_block_state)
+                } else {
+                    sp_collect_reachable_states(a, rm.inner_provider_idx, mut out, mut exhaustive, depth + 1)
+                }
+            } else {
+                out.push(s)
+            }
+        },
+        .RuleBased(fb) => {
+            let ridx = sp_node_meta_idx(a, idx, SP_TAG_RULE)
+            if ridx != SP_NO_META && ridx.to_u64() < a.rule_metas.len() {
+                let rm = a.rule_metas[ridx.to_u64()]
+                let rs = rm.rules_start.to_u64()
+                for i in 0u64..rm.rules_count.to_u64() {
+                    if rs + i < a.rule_entries.len() {
+                        sp_collect_reachable_states(a, a.rule_entries[rs + i].provider_idx, mut out, mut exhaustive, depth + 1)
+                    }
+                }
+                if rm.has_fallback {
+                    sp_collect_reachable_states(a, rm.fallback_provider_idx, mut out, mut exhaustive, depth + 1)
+                } else {
+                    exhaustive = false
+                }
+            } else {
+                out.push(fb)
+            }
+        },
+    }
+}
+
+priv fn sp_attach_rotated_meta(
+    mut a: StateProviderArena,
+    node_idx: u32,
+    inner_idx: u32,
+    has_direction: bool,
+    direction: u8,
+    is_legacy: bool,
+    legacy_block_state: u32,
+    resolver: BlockStateResolver,
+) {
+    let legacy_axis_states: [u32; 3] = [legacy_block_state, legacy_block_state, legacy_block_state]
+    let map_start = a.rotated_block_maps.len().to_u32()
+    if resolver.registry is .Some(reg) {
+        if is_legacy {
+            if reg.state_by_id(legacy_block_state) is .Some(sr) {
+                if reg.block_by_id(sr.block_id) is .Some(b) {
+                    legacy_axis_states[0] = sp_block_set_prop_inplace(b, legacy_block_state, "axis", "x")
+                    legacy_axis_states[1] = sp_block_set_prop_inplace(b, legacy_block_state, "axis", "y")
+                    legacy_axis_states[2] = sp_block_set_prop_inplace(b, legacy_block_state, "axis", "z")
+                }
+            }
+        } else {
+            let reachable: Vec<u32> = []
+            let exhaustive = true
+            sp_collect_reachable_states(a, inner_idx, mut reachable, mut exhaustive, 0)
+            let _ = exhaustive
+            let bids: Vec<u32> = []
+            for i in 0u64..reachable.len() {
+                if reg.state_by_id(reachable[i]) is .Some(sr) {
+                    bids.push(sr.block_id)
+                }
+            }
+            bids.sort()
+            for i in 0u64..bids.len() {
+                if i == 0u64 || bids[i] != bids[i - 1u64] {
+                    if reg.block_by_id(bids[i]) is .Some(b) {
+                        if sp_build_rotated_block_entry(b) is .Some(entry) {
+                            a.rotated_block_maps.push(entry)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let map_count = a.rotated_block_maps.len().to_u32() - map_start
+    let ridx = a.rotated_metas.len().to_u32()
+    a.rotated_metas.push(SpRotatedMeta {
+        inner_provider_idx: inner_idx,
+        has_direction,
+        direction,
+        is_legacy,
+        legacy_block_state,
+        legacy_axis_states,
+        map_start,
+        map_count,
+    })
+    sp_set_node_meta(mut a, node_idx, sp_pack_meta(SP_TAG_ROTATED, ridx))
+}
+
+priv fn sp_classify_pred_static(pred_arena: BlockPredicateArena, idx: u32, depth: i32) -> u8 {
+    if depth > 12 || idx.to_u64() >= pred_arena.nodes.len() {
+        return SP_PRED_TRUE
+    }
+    match pred_arena.nodes[idx.to_u64()] {
+        .AlwaysTrue | .Unobstructed(_, _, _) => SP_PRED_TRUE,
+        .Not(child) => {
+            let sub = sp_classify_pred_static(pred_arena, child, depth + 1)
+            if sub == SP_PRED_TRUE {
+                SP_PRED_FALSE
+            } else if sub == SP_PRED_FALSE {
+                SP_PRED_TRUE
+            } else {
+                SP_PRED_UNKNOWN
+            }
+        },
+        .AllOf(start, count) => {
+            let s = start.to_u64()
+            let c = count.to_u64()
+            let saw_unknown = false
+            for i in 0u64..c {
+                if s + i < pred_arena.children.len() {
+                    let sub = sp_classify_pred_static(pred_arena, pred_arena.children[s + i], depth + 1)
+                    if sub == SP_PRED_FALSE {
+                        return SP_PRED_FALSE
+                    }
+                    if sub == SP_PRED_UNKNOWN {
+                        saw_unknown = true
+                    }
+                }
+            }
+            if saw_unknown { SP_PRED_UNKNOWN } else { SP_PRED_TRUE }
+        },
+        .AnyOf(start, count) => {
+            let s = start.to_u64()
+            let c = count.to_u64()
+            let saw_unknown = false
+            for i in 0u64..c {
+                if s + i < pred_arena.children.len() {
+                    let sub = sp_classify_pred_static(pred_arena, pred_arena.children[s + i], depth + 1)
+                    if sub == SP_PRED_TRUE {
+                        return SP_PRED_TRUE
+                    }
+                    if sub == SP_PRED_UNKNOWN {
+                        saw_unknown = true
+                    }
+                }
+            }
+            if saw_unknown { SP_PRED_UNKNOWN } else { SP_PRED_FALSE }
+        },
+        .VolumeMatch(start, child) => {
+            let s = start.to_u64()
+            if s + 6u64 > pred_arena.children.len() {
+                return SP_PRED_TRUE
+            }
+            let mn_x = pred_arena.children[s].cast_signed()
+            let mn_y = pred_arena.children[s + 1u64].cast_signed()
+            let mn_z = pred_arena.children[s + 2u64].cast_signed()
+            let mx_x = pred_arena.children[s + 3u64].cast_signed()
+            let mx_y = pred_arena.children[s + 4u64].cast_signed()
+            let mx_z = pred_arena.children[s + 5u64].cast_signed()
+            if mn_x > mx_x || mn_y > mx_y || mn_z > mx_z {
+                return SP_PRED_TRUE
+            }
+            sp_classify_pred_static(pred_arena, child, depth + 1)
+        },
+        _ => SP_PRED_UNKNOWN,
+    }
+}
+
+priv fn sp_push_rule_entry(
+    mut a: StateProviderArena,
+    predicate_idx: u32,
+    provider_idx: u32,
+    static_truth: u8,
+) {
+    a.rule_entries.push(SpRuleEntry { predicate_idx, provider_idx, static_truth })
+}
+
+priv fn sp_finish_rule_based_meta(
+    mut a: StateProviderArena,
+    node_idx: u32,
+    has_fallback: bool,
+    fallback_provider_idx: u32,
+    rules_start: u32,
+    rules_count: u32,
+) {
+    let ridx = a.rule_metas.len().to_u32()
+    a.rule_metas.push(SpRuleBasedMeta {
+        has_fallback,
+        fallback_provider_idx,
+        rules_start,
+        rules_count,
+    })
+    sp_set_node_meta(mut a, node_idx, sp_pack_meta(SP_TAG_RULE, ridx))
+}
+
+priv fn sp_attach_randomized_int_meta(
+    mut a: StateProviderArena,
+    source_idx: u32,
+    prop_name: str,
+    resolver: BlockStateResolver,
+) {
+    let start = a.rand_int_block_maps.len().to_u32()
+    let has_registry = resolver.registry.is_some()
+    let exhaustive = has_registry
+    if resolver.registry is .Some(reg) {
+        let reachable: Vec<u32> = []
+        sp_collect_reachable_states(a, source_idx, mut reachable, mut exhaustive, 0)
+        let bids: Vec<u32> = []
+        for i in 0u64..reachable.len() {
+            if reg.state_by_id(reachable[i]) is .Some(sr) {
+                bids.push(sr.block_id)
+            }
+        }
+        bids.sort()
+        for i in 0u64..bids.len() {
+            if i == 0u64 || bids[i] != bids[i - 1u64] {
+                if reg.block_by_id(bids[i]) is .Some(b) {
+                    let (status, entry) = sp_build_int_prop_block_entry(b, prop_name)
+                    if status == 1u8 {
+                        a.rand_int_block_maps.push(entry)
+                    } else if status == 2u8 {
+                        exhaustive = false
+                    }
+                }
+            }
+        }
+    }
+    let count = a.rand_int_block_maps.len().to_u32() - start
+    a.rand_int_ranges.push(SpRandIntMapRange {
+        start,
+        count,
+        has_registry,
+        is_exhaustive: exhaustive,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Shared zero-alloc node evaluators
+// ---------------------------------------------------------------------------
+
+@inline(always)
+priv fn sp_noise_state_index(noise: f32, count: u32) -> u64 {
+    let placement_value = xb_worldgen_noise.clamp_f32_263((1.0f32 + noise) / 2.0f32, 0.0f32, 0.9999f32)
+    if std.f32.is_nan(placement_value) {
+        return 0u64
+    }
+    let idx = (placement_value * count.to_f32()).to_u64()
+    let max_u = count.to_u64()
+    if idx < max_u { idx } else { max_u - 1u64 }
+}
+
+priv fn sp_eval_weighted(
+    a: StateProviderArena,
+    start: u32,
+    count: u32,
+    mut rng: xb_rng.WorldgenRandom,
+) -> Option<u32> {
+    if count == 0u32 {
+        return .None
+    }
+    let s = start.to_u64()
+    let c = count.to_u64()
+    let total: i32 = 0
+    for i in 0u64..c {
+        if s + i < a.weighted.len() {
+            total += a.weighted[s + i].weight
+        }
+    }
+    if total <= 0 {
+        return if s < a.weighted.len() { .Some(a.weighted[s].state_id) } else { .None }
+    }
+    let pick = rng.next_int_bounded(total)
+    let acc: i32 = 0
+    for i in 0u64..c {
+        if s + i < a.weighted.len() {
+            let e = a.weighted[s + i]
+            acc += e.weight
+            if pick < acc {
+                return .Some(e.state_id)
+            }
+        }
+    }
+    if s < a.weighted.len() { .Some(a.weighted[s].state_id) } else { .None }
+}
+
+priv fn sp_eval_noise(
+    a: StateProviderArena,
+    node_idx: u32,
+    start: u32,
+    count: u32,
+    scale: f64,
+    seed: i64,
+    x: i32,
+    y: i32,
+    z: i32,
+) -> Option<u32> {
+    if count == 0u32 {
+        return .None
+    }
+    let s = start.to_u64()
+    let meta_idx = sp_node_meta_idx(a, node_idx, SP_TAG_NOISE)
+    if meta_idx != SP_NO_META && meta_idx.to_u64() < a.noise_metas.len() {
+        let m = a.noise_metas[meta_idx.to_u64()]
+        if m.base_stack_idx != SP_NO_STACK && m.base_stack_idx.to_u64() < a.noise_stacks.len() {
+            let sd = m.scale.to_f64()
+            let nv = a.noise_stacks[m.base_stack_idx.to_u64()].get(
+                x.to_f64() * sd,
+                y.to_f64() * sd,
+                z.to_f64() * sd,
+            )
+            let i = sp_noise_state_index(nv, count)
+            return if s + i < a.states.len() { .Some(a.states[s + i]) } else { .None }
+        }
+    }
+    let n = ft_provider_hash_noise(seed, x, y, z, scale)
+    let clamped = xb_math.clamp_f64((1.0 + n) * 0.5, 0.0, 0.9999)
+    let i = xb_math.floor_f64(clamped * count.to_f64()).to_u64()
+    if s + i < a.states.len() { .Some(a.states[s + i]) } else { .None }
+}
+
+priv fn sp_eval_noise_threshold(
+    a: StateProviderArena,
+    node_idx: u32,
+    threshold: f64,
+    low_start: u32,
+    low_count: u32,
+    high_start: u32,
+    high_count: u32,
+    default_state: u32,
+    seed: i64,
+    mut rng: xb_rng.WorldgenRandom,
+    x: i32,
+    y: i32,
+    z: i32,
+) -> Option<u32> {
+    let meta_idx = sp_node_meta_idx(a, node_idx, SP_TAG_NOISE)
+    let local_value = 0.0
+    let thresh_d = threshold
+    let high_ch = 0.33333334f32
+    let have_exact = false
+    if meta_idx != SP_NO_META && meta_idx.to_u64() < a.noise_metas.len() {
+        let m = a.noise_metas[meta_idx.to_u64()]
+        thresh_d = m.threshold.to_f64()
+        high_ch = m.high_chance
+        if m.base_stack_idx != SP_NO_STACK && m.base_stack_idx.to_u64() < a.noise_stacks.len() {
+            let sd = m.scale.to_f64()
+            let nv = a.noise_stacks[m.base_stack_idx.to_u64()].get(
+                x.to_f64() * sd,
+                y.to_f64() * sd,
+                z.to_f64() * sd,
+            )
+            local_value = nv.to_f64()
+            have_exact = true
+        }
+    }
+    if !have_exact {
+        local_value = ft_provider_hash_noise(seed, x, y, z, 0.025)
+    }
+    if local_value < thresh_d {
+        if low_count > 0u32 {
+            let i = rng.next_int_bounded(low_count.to_i32()).to_u64()
+            let s = low_start.to_u64()
+            if s + i < a.states.len() {
+                return .Some(a.states[s + i])
+            }
+        }
+        .Some(default_state)
+    } else if rng.next_float() < high_ch {
+        if high_count > 0u32 {
+            let i = rng.next_int_bounded(high_count.to_i32()).to_u64()
+            let s = high_start.to_u64()
+            if s + i < a.states.len() {
+                return .Some(a.states[s + i])
+            }
+        }
+        .Some(default_state)
+    } else {
+        .Some(default_state)
+    }
+}
+
+@overflow(wrap)
+priv fn sp_eval_dual_noise(
+    a: StateProviderArena,
+    node_idx: u32,
+    start: u32,
+    count: u32,
+    scale: f64,
+    slow_scale: f64,
+    seed: i64,
+    x: i32,
+    y: i32,
+    z: i32,
+) -> Option<u32> {
+    if count == 0u32 {
+        return .None
+    }
+    let s = start.to_u64()
+    let meta_idx = sp_node_meta_idx(a, node_idx, SP_TAG_NOISE)
+    if meta_idx != SP_NO_META && meta_idx.to_u64() < a.noise_metas.len() {
+        let m = a.noise_metas[meta_idx.to_u64()]
+        if m.base_stack_idx != SP_NO_STACK
+            && m.slow_stack_idx != SP_NO_STACK
+            && m.base_stack_idx.to_u64() < a.noise_stacks.len()
+            && m.slow_stack_idx.to_u64() < a.noise_stacks.len() {
+            let slow_s = m.slow_scale
+            let variety_noise = a.noise_stacks[m.slow_stack_idx.to_u64()].get(
+                (x.to_f32() * slow_s).to_f64(),
+                (y.to_f32() * slow_s).to_f64(),
+                (z.to_f32() * slow_s).to_f64(),
+            )
+            let factor = (variety_noise.to_f64() + 1.0) / 2.0
+            let to_min = m.variety_min.to_f64()
+            let to_max = (m.variety_max + 1).to_f64()
+            let mapped = if factor < 0.0 {
+                to_min
+            } else if factor > 1.0 {
+                to_max
+            } else {
+                to_min + factor * (to_max - to_min)
+            }
+            let local_variety = mapped.to_i32_sat()
+            if local_variety <= 0 {
+                return .None
+            }
+            let base_sd = m.scale.to_f64()
+            let base_v = a.noise_stacks[m.base_stack_idx.to_u64()].get(
+                x.to_f64() * base_sd,
+                y.to_f64() * base_sd,
+                z.to_f64() * base_sd,
+            )
+            let placement_value = xb_worldgen_noise.clamp_f32_263((1.0f32 + base_v) / 2.0f32, 0.0f32, 0.9999f32)
+            let pick = if std.f32.is_nan(placement_value) {
+                0
+            } else {
+                (placement_value * local_variety.to_f32()).to_i32_sat()
+            }
+            if pick < 0 {
+                pick = 0
+            } else if pick >= local_variety {
+                pick = local_variety - 1
+            }
+            let ox = x + pick * 54545
+            let oz = z + pick * 34234
+            let slow_pick = a.noise_stacks[m.slow_stack_idx.to_u64()].get(
+                (ox.to_f32() * slow_s).to_f64(),
+                (y.to_f32() * slow_s).to_f64(),
+                (oz.to_f32() * slow_s).to_f64(),
+            )
+            let si = sp_noise_state_index(slow_pick, count)
+            return if s + si < a.states.len() { .Some(a.states[s + si]) } else { .None }
+        }
+    }
+    let n1 = ft_provider_hash_noise(seed, x, y, z, scale)
+    let n2 = ft_provider_hash_noise(seed ^ 0x51a9, x, y, z, slow_scale)
+    let combined = (n1 + n2) * 0.25 + 0.5
+    let clamped = xb_math.clamp_f64(combined, 0.0, 0.9999)
+    let i = xb_math.floor_f64(clamped * count.to_f64()).to_u64()
+    if s + i < a.states.len() { .Some(a.states[s + i]) } else { .None }
+}
+
+priv fn sp_eval_random_block(
+    a: StateProviderArena,
+    node_idx: u32,
+    start: u32,
+    count: u32,
+    mut rng: xb_rng.WorldgenRandom,
+) -> Option<u32> {
+    if count == 0u32 {
+        return .None
+    }
+    let s = start.to_u64()
+    if sp_node_meta_tag(a, node_idx) == SP_TAG_RANDOM_SINGLE {
+        return if s < a.states.len() { .Some(a.states[s]) } else { .None }
+    }
+    let i = rng.next_int_bounded(count.to_i32()).to_u64()
+    if s + i < a.states.len() { .Some(a.states[s + i]) } else { .None }
+}
+
+priv fn sp_apply_rotated_from_meta(
+    a: StateProviderArena,
+    m: SpRotatedMeta,
+    state: u32,
+    dir: u8,
+) -> u32 {
+    let ms = m.map_start.to_u64()
+    let mc = m.map_count.to_u64()
+    for i in 0u64..mc {
+        if ms + i < a.rotated_block_maps.len() {
+            let e = a.rotated_block_maps[ms + i]
+            if state >= e.min_state_id && state <= e.max_state_id {
+                return sp_apply_rotated_block_entry(e, state, dir)
+            }
+        }
+    }
+    state
+}
+
+priv fn sp_eval_randomized_int_no_reg(
+    a: StateProviderArena,
+    spec_p1: u32,
+    base: u32,
+    mut rng: xb_rng.WorldgenRandom,
+) -> u32 {
+    if spec_p1 == 0u32 {
+        return base
+    }
+    let si = (spec_p1 - 1u32).to_u64()
+    if si >= a.rand_int_ips.len() || si >= a.rand_int_ranges.len() {
+        return base
+    }
+    let range = a.rand_int_ranges[si]
+    let rs = range.start.to_u64()
+    let rc = range.count.to_u64()
+    for i in 0u64..rc {
+        if rs + i < a.rand_int_block_maps.len() {
+            let e = a.rand_int_block_maps[rs + i]
+            if base >= e.min_state_id && base <= e.max_state_id {
+                let sampled = ft_sample_int_node_depth(a.rand_int_arena, a.rand_int_ips[si], mut rng, 0)
+                if sampled >= e.min_val && sampled <= e.max_val {
+                    return sp_apply_randomized_int_cached(e, base, sampled)
+                }
+                return base
+            }
+        }
+    }
+    base
+}
+
+// ---------------------------------------------------------------------------
+// Full recursive dispatchers (no-region, with-reg, and live region)
+// ---------------------------------------------------------------------------
+
+priv fn sp_eval_no_region(
+    a: StateProviderArena,
+    idx: u32,
+    mut rng: xb_rng.WorldgenRandom,
+    x: i32,
+    y: i32,
+    z: i32,
+    depth: i32,
+) -> Option<u32> {
+    if depth > SP_MAX_EVAL_DEPTH || idx.to_u64() >= a.nodes.len() {
+        return .None
+    }
+    match a.nodes[idx.to_u64()] {
+        .Simple(s) => .Some(s),
+        .Weighted(start, count) => sp_eval_weighted(a, start, count, mut rng),
+        .Noise(start, count, scale, seed) => sp_eval_noise(a, idx, start, count, scale, seed, x, y, z),
+        .NoiseThreshold(thresh, ls, lc, hs, hc, def_s, seed) => {
+            sp_eval_noise_threshold(a, idx, thresh, ls, lc, hs, hc, def_s, seed, mut rng, x, y, z)
+        },
+        .DualNoise(start, count, scale, slow_scale, seed) => {
+            sp_eval_dual_noise(a, idx, start, count, scale, slow_scale, seed, x, y, z)
+        },
+        .RandomBlock(start, count) => sp_eval_random_block(a, idx, start, count, mut rng),
+        .Rotated(s) => {
+            let ridx = sp_node_meta_idx(a, idx, SP_TAG_ROTATED)
+            if ridx != SP_NO_META && ridx.to_u64() < a.rotated_metas.len() {
+                let m = a.rotated_metas[ridx.to_u64()]
+                if m.is_legacy {
+                    let axis_code = rng.next_int_bounded(3).to_u64()
+                    return .Some(m.legacy_axis_states[axis_code])
+                }
+                let dir = if m.has_direction { m.direction } else { rng.next_int_bounded(6).to_u8() }
+                let inner = sp_eval_no_region(a, m.inner_provider_idx, mut rng, x, y, z, depth + 1) ?? 0u32
+                .Some(sp_apply_rotated_from_meta(a, m, inner, dir))
+            } else {
+                .Some(s)
+            }
+        },
+        .RandomizedInt(source_idx, spec_p1, _) => {
+            let base = sp_eval_no_region(a, source_idx, mut rng, x, y, z, depth + 1) ?? 0u32
+            .Some(sp_eval_randomized_int_no_reg(a, spec_p1, base, mut rng))
+        },
+        .RuleBased(fallback_state) => {
+            let ridx = sp_node_meta_idx(a, idx, SP_TAG_RULE)
+            if ridx != SP_NO_META && ridx.to_u64() < a.rule_metas.len() {
+                let m = a.rule_metas[ridx.to_u64()]
+                let rs = m.rules_start.to_u64()
+                for ri in 0u64..m.rules_count.to_u64() {
+                    if rs + ri < a.rule_entries.len() {
+                        let rule = a.rule_entries[rs + ri]
+                        if rule.static_truth == SP_PRED_TRUE {
+                            return sp_eval_no_region(a, rule.provider_idx, mut rng, x, y, z, depth + 1)
+                        } else if rule.static_truth == SP_PRED_UNKNOWN {
+                            break
+                        }
+                    }
+                }
+                if m.has_fallback {
+                    sp_eval_no_region(a, m.fallback_provider_idx, mut rng, x, y, z, depth + 1)
+                } else {
+                    .None
+                }
+            } else {
+                .Some(fallback_state)
+            }
+        },
+    }
+}
+
+priv fn sp_eval_with_reg(
+    a: StateProviderArena,
+    idx: u32,
+    reg: xb_data.BlockRegistry,
+    mut rng: xb_rng.WorldgenRandom,
+    x: i32,
+    y: i32,
+    z: i32,
+    depth: i32,
+) -> Option<u32> {
+    if depth > SP_MAX_EVAL_DEPTH || idx.to_u64() >= a.nodes.len() {
+        return .None
+    }
+    match a.nodes[idx.to_u64()] {
+        .Simple(s) => .Some(s),
+        .Weighted(start, count) => sp_eval_weighted(a, start, count, mut rng),
+        .Noise(start, count, scale, seed) => sp_eval_noise(a, idx, start, count, scale, seed, x, y, z),
+        .NoiseThreshold(thresh, ls, lc, hs, hc, def_s, seed) => {
+            sp_eval_noise_threshold(a, idx, thresh, ls, lc, hs, hc, def_s, seed, mut rng, x, y, z)
+        },
+        .DualNoise(start, count, scale, slow_scale, seed) => {
+            sp_eval_dual_noise(a, idx, start, count, scale, slow_scale, seed, x, y, z)
+        },
+        .RandomBlock(start, count) => sp_eval_random_block(a, idx, start, count, mut rng),
+        .Rotated(s) => {
+            let ridx = sp_node_meta_idx(a, idx, SP_TAG_ROTATED)
+            if ridx != SP_NO_META && ridx.to_u64() < a.rotated_metas.len() {
+                let m = a.rotated_metas[ridx.to_u64()]
+                if m.is_legacy {
+                    let axis_code = rng.next_int_bounded(3)
+                    if reg.state_by_id(m.legacy_block_state) is .Some(sr) {
+                        if reg.block_by_id(sr.block_id) is .Some(b) {
+                            return .Some(sp_block_set_prop_inplace(b, m.legacy_block_state, "axis", sp_axis_name(axis_code)))
+                        }
+                    }
+                    return .Some(m.legacy_axis_states[axis_code.to_u64()])
+                }
+                let dir = if m.has_direction { m.direction } else { rng.next_int_bounded(6).to_u8() }
+                let inner = sp_eval_with_reg(a, m.inner_provider_idx, reg, mut rng, x, y, z, depth + 1) ?? 0u32
+                .Some(sp_apply_rotated_dir_reg(reg, inner, dir))
+            } else {
+                .Some(s)
+            }
+        },
+        .RandomizedInt(source_idx, spec_p1, _) => {
+            let base = sp_eval_with_reg(a, source_idx, reg, mut rng, x, y, z, depth + 1) ?? 0u32
+            if spec_p1 > 0u32 {
+                let si = (spec_p1 - 1u32).to_u64()
+                if si < a.rand_int_props.len() && si < a.rand_int_ips.len() {
+                    return .Some(sp_apply_randomized_int_reg(reg, base, a.rand_int_props[si], a.rand_int_ips[si], a.rand_int_arena, mut rng))
+                }
+            }
+            .Some(base)
+        },
+        .RuleBased(fallback_state) => {
+            let ridx = sp_node_meta_idx(a, idx, SP_TAG_RULE)
+            if ridx != SP_NO_META && ridx.to_u64() < a.rule_metas.len() {
+                let m = a.rule_metas[ridx.to_u64()]
+                let rs = m.rules_start.to_u64()
+                for ri in 0u64..m.rules_count.to_u64() {
+                    if rs + ri < a.rule_entries.len() {
+                        let rule = a.rule_entries[rs + ri]
+                        if rule.static_truth == SP_PRED_TRUE {
+                            return sp_eval_with_reg(a, rule.provider_idx, reg, mut rng, x, y, z, depth + 1)
+                        } else if rule.static_truth == SP_PRED_UNKNOWN {
+                            break
+                        }
+                    }
+                }
+                if m.has_fallback {
+                    sp_eval_with_reg(a, m.fallback_provider_idx, reg, mut rng, x, y, z, depth + 1)
+                } else {
+                    .None
+                }
+            } else {
+                .Some(fallback_state)
+            }
+        },
+    }
+}
+
+priv fn sp_eval_in_region(
+    a: StateProviderArena,
+    idx: u32,
+    pred_arena: BlockPredicateArena,
+    tags: BlockTagTable,
+    r: Region3x3,
+    use_zoom: bool,
+    biome_zoom_seed: i64,
+    mut rng: xb_rng.WorldgenRandom,
+    x: i32,
+    y: i32,
+    z: i32,
+    depth: i32,
+) -> Option<u32> {
+    if depth > SP_MAX_EVAL_DEPTH || idx.to_u64() >= a.nodes.len() {
+        return .None
+    }
+    match a.nodes[idx.to_u64()] {
+        .Simple(s) => .Some(s),
+        .Weighted(start, count) => sp_eval_weighted(a, start, count, mut rng),
+        .Noise(start, count, scale, seed) => sp_eval_noise(a, idx, start, count, scale, seed, x, y, z),
+        .NoiseThreshold(thresh, ls, lc, hs, hc, def_s, seed) => {
+            sp_eval_noise_threshold(a, idx, thresh, ls, lc, hs, hc, def_s, seed, mut rng, x, y, z)
+        },
+        .DualNoise(start, count, scale, slow_scale, seed) => {
+            sp_eval_dual_noise(a, idx, start, count, scale, slow_scale, seed, x, y, z)
+        },
+        .RandomBlock(start, count) => sp_eval_random_block(a, idx, start, count, mut rng),
+        .Rotated(s) => {
+            let ridx = sp_node_meta_idx(a, idx, SP_TAG_ROTATED)
+            if ridx != SP_NO_META && ridx.to_u64() < a.rotated_metas.len() {
+                let m = a.rotated_metas[ridx.to_u64()]
+                if m.is_legacy {
+                    let axis_code = rng.next_int_bounded(3)
+                    if r.resolver.registry is .Some(reg) {
+                        if reg.state_by_id(m.legacy_block_state) is .Some(sr) {
+                            if reg.block_by_id(sr.block_id) is .Some(b) {
+                                return .Some(sp_block_set_prop_inplace(b, m.legacy_block_state, "axis", sp_axis_name(axis_code)))
+                            }
+                        }
+                    }
+                    return .Some(m.legacy_axis_states[axis_code.to_u64()])
+                }
+                let dir = if m.has_direction { m.direction } else { rng.next_int_bounded(6).to_u8() }
+                let inner = sp_eval_in_region(
+                    a, m.inner_provider_idx, pred_arena, tags, r, use_zoom, biome_zoom_seed, mut rng, x, y, z, depth + 1,
+                ) ?? r.get_block(x, y, z)
+                if r.resolver.registry is .Some(reg) {
+                    .Some(sp_apply_rotated_dir_reg(reg, inner, dir))
+                } else {
+                    .Some(sp_apply_rotated_from_meta(a, m, inner, dir))
+                }
+            } else {
+                .Some(s)
+            }
+        },
+        .RandomizedInt(source_idx, spec_p1, _) => {
+            let base = sp_eval_in_region(
+                a, source_idx, pred_arena, tags, r, use_zoom, biome_zoom_seed, mut rng, x, y, z, depth + 1,
+            ) ?? r.get_block(x, y, z)
+            if r.resolver.registry is .Some(reg) {
+                if spec_p1 > 0u32 {
+                    let si = (spec_p1 - 1u32).to_u64()
+                    if si < a.rand_int_props.len() && si < a.rand_int_ips.len() {
+                        return .Some(sp_apply_randomized_int_reg(reg, base, a.rand_int_props[si], a.rand_int_ips[si], a.rand_int_arena, mut rng))
+                    }
+                }
+                return .Some(base)
+            }
+            .Some(sp_eval_randomized_int_no_reg(a, spec_p1, base, mut rng))
+        },
+        .RuleBased(fallback_state) => {
+            let ridx = sp_node_meta_idx(a, idx, SP_TAG_RULE)
+            if ridx != SP_NO_META && ridx.to_u64() < a.rule_metas.len() {
+                let m = a.rule_metas[ridx.to_u64()]
+                let rs = m.rules_start.to_u64()
+                for ri in 0u64..m.rules_count.to_u64() {
+                    if rs + ri < a.rule_entries.len() {
+                        let rule = a.rule_entries[rs + ri]
+                        if pred_arena.test_full(rule.predicate_idx, r, tags, x, y, z, use_zoom, biome_zoom_seed) {
+                            return sp_eval_in_region(
+                                a, rule.provider_idx, pred_arena, tags, r, use_zoom, biome_zoom_seed, mut rng, x, y, z, depth + 1,
+                            )
+                        }
+                    }
+                }
+                if m.has_fallback {
+                    sp_eval_in_region(
+                        a, m.fallback_provider_idx, pred_arena, tags, r, use_zoom, biome_zoom_seed, mut rng, x, y, z, depth + 1,
+                    )
+                } else {
+                    .None
+                }
+            } else {
+                .Some(fallback_state)
+            }
+        },
+    }
+}
+
+/// Evaluates `BlockStateProvider.getOptionalState` against a live `Region3x3`.
+pub fn StateProviderArena.get_optional_state_in_region(
+    a: StateProviderArena,
+    idx: u32,
+    pred_arena: BlockPredicateArena,
+    tags: BlockTagTable,
+    r: Region3x3,
+    use_zoom: bool,
+    biome_zoom_seed: i64,
+    mut rng: xb_rng.WorldgenRandom,
+    x: i32,
+    y: i32,
+    z: i32,
+) -> Option<u32> {
+    sp_eval_in_region(a, idx, pred_arena, tags, r, use_zoom, biome_zoom_seed, mut rng, x, y, z, 0)
+}
+
+/// Evaluates `BlockStateProvider.getState` against a live `Region3x3` (non-zoomed biome lookup).
+pub fn StateProviderArena.get_state_in_region(
+    a: StateProviderArena,
+    idx: u32,
+    pred_arena: BlockPredicateArena,
+    tags: BlockTagTable,
+    r: Region3x3,
+    mut rng: xb_rng.WorldgenRandom,
+    x: i32,
+    y: i32,
+    z: i32,
+) -> u32 {
+    sp_eval_in_region(a, idx, pred_arena, tags, r, false, 0i64, mut rng, x, y, z, 0) ?? r.get_block(x, y, z)
+}
+
+/// Evaluates `BlockStateProvider.getState` against a live `Region3x3` using zoomed biome lookup.
+pub fn StateProviderArena.get_state_in_region_zoomed(
+    a: StateProviderArena,
+    idx: u32,
+    pred_arena: BlockPredicateArena,
+    tags: BlockTagTable,
+    r: Region3x3,
+    biome_zoom_seed: i64,
+    mut rng: xb_rng.WorldgenRandom,
+    x: i32,
+    y: i32,
+    z: i32,
+) -> u32 {
+    sp_eval_in_region(a, idx, pred_arena, tags, r, true, biome_zoom_seed, mut rng, x, y, z, 0) ?? r.get_block(x, y, z)
+}

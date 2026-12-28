@@ -1,0 +1,141 @@
+/// Focused deterministic tests for `serialize_inventory_snap` and
+/// `restore_inventory_from_snap` optional component framing (`;c=slot|encoded`):
+/// - plain inventories emit legacy `sel=...;slot:item:count:dmg:max_dmg` verbatim
+/// - component stacks preserve enchantments, potions, custom names, and damage
+/// - `;c=` segments stay ignored by colon-splitting legacy consumers
+/// - hostile/invalid payloads are rejected without crashing or corrupting valid slots
+namespace xb_server
+
+test "inventory snap plain items stay legacy format without component suffix" {
+    let (ok, srv) = psc_test_server()
+    assert ok
+
+    let inv = xb_menu.PlayerInventory.new()
+    inv.selected = 2u8
+    inv.slots[36] = menu_make_stack(srv, 1u32, 12u8)
+    let tool = menu_make_stack(srv, 3u32, 1u8)
+    tool.damage = 40u16
+    inv.slots[37] = move tool
+
+    let snap = serialize_inventory_snap(srv, inv)
+    assert snap == "sel=2;36:minecraft:stone:12:0:0;37:minecraft:diamond_sword:1:40:1561"
+    assert !snap.contains(";c=")
+
+    let restored = xb_menu.PlayerInventory.new()
+    restore_inventory_from_snap(mut srv, mut restored, snap)
+    assert restored.selected == 2u8
+    assert restored.slots[36].item_id == 1u32 && restored.slots[36].count == 12u8
+    assert restored.slots[37].item_id == 3u32
+    assert restored.slots[37].damage == 40u16
+    assert restored.slots[37].max_damage == 1561u16
+}
+
+test "inventory snap roundtrips enchantments, potions, custom names, and damage" {
+    let (ok, srv) = psc_test_server()
+    assert ok
+
+    let inv = xb_menu.PlayerInventory.new()
+    inv.selected = 1u8
+
+    // Slot 36: damaged, enchanted, custom-named sword
+    let sword = menu_make_stack(srv, 3u32, 1u8)
+    sword.damage = 123u16
+    xb_menu.set_enchant_named(mut sword, "minecraft:sharpness", 5u8)
+    xb_menu.set_enchant_named(mut sword, "minecraft:unbreaking", 3u8)
+    sword.components.put_str("minecraft:custom_name", "Excalibur")
+    inv.slots[36] = move sword
+
+    // Slot 37: potion with custom_color extra
+    let pot = menu_make_stack(srv, 5u32, 1u8)
+    pot.potion_id = 3u8
+    let pc = xb_nbt.NbtCompound.new()
+    pc.put_str("potion", "minecraft:swiftness")
+    pc.put_int("custom_color", 16711680)
+    pot.components.put_compound("minecraft:potion_contents", move pc)
+    inv.slots[37] = move pot
+
+    // Slot 38: plain stack (no ;c= segment expected)
+    inv.slots[38] = menu_make_stack(srv, 1u32, 8u8)
+
+    let snap = serialize_inventory_snap(srv, inv)
+    assert snap.contains(";36:minecraft:diamond_sword:1:123:1561")
+    assert snap.contains(";37:minecraft:potion:1:0:0")
+    assert snap.contains(";38:minecraft:stone:8:0:0")
+    assert snap.contains(";c=36|minecraft:diamond_sword|1|")
+    assert snap.contains(";c=37|minecraft:potion|1|")
+    assert !snap.contains(";c=38|")
+
+    // Every ;c= segment keeps fewer than 5 colon-separated fields so legacy consumers ignore it.
+    let parts = snap.split(";")
+    for i in 0u64..parts.len() {
+        let p = parts[i].trim()
+        if p.starts_with("c=") {
+            assert p.split(":").len() < 5u64
+        }
+    }
+
+    let restored = xb_menu.PlayerInventory.new()
+    restore_inventory_from_snap(mut srv, mut restored, snap)
+    assert restored.selected == 1u8
+
+    let rsword = restored.slots[36]
+    assert rsword.item_id == 3u32
+    assert rsword.count == 1u8
+    assert rsword.damage == 123u16
+    assert rsword.max_damage == 1561u16
+    assert xb_menu.enchant_level_named(rsword, "minecraft:sharpness") == 5u8
+    assert xb_menu.enchant_level_named(rsword, "minecraft:unbreaking") == 3u8
+    assert rsword.components.get_str("minecraft:custom_name") == .Some("Excalibur")
+
+    let rpot = restored.slots[37]
+    assert rpot.item_id == 5u32
+    assert rpot.count == 1u8
+    assert rpot.potion_id == 3u8
+    assert rpot.components.get_compound("minecraft:potion_contents") is .Some(dpc)
+        && dpc.get_str("potion") == .Some("minecraft:swiftness")
+        && dpc.get_int("custom_color") == .Some(16711680)
+
+    assert restored.slots[38].item_id == 1u32
+    assert restored.slots[38].count == 8u8
+}
+
+test "inventory snap ignores hostile invalid component payloads and preserves valid slots" {
+    let (ok, srv) = psc_test_server()
+    assert ok
+
+    let sword = menu_make_stack(srv, 3u32, 1u8)
+    sword.damage = 77u16
+    xb_menu.set_enchant_named(mut sword, "minecraft:sharpness", 4u8)
+    sword.components.put_str("minecraft:custom_name", "Oathkeeper")
+    let .Some(enc_sword) = plugin_stack_encode(srv, sword) else {
+        assert false
+        return
+    }
+    let stone = menu_make_stack(srv, 1u32, 4u8)
+    stone.components.put_str("minecraft:custom_name", "WrongItem")
+    let .Some(enc_wrong) = plugin_stack_encode(srv, stone) else {
+        assert false
+        return
+    }
+
+    // Place valid c=36 BEFORE its base entry, mix in malformed/hostile c= entries:
+    // - missing pipe, bad slot, OOB slot, empty target slot, odd/invalid hex, trailing NBT,
+    //   unknown item, and mismatched item_id for base slot 37.
+    let hostile = "sel=3;c=36|$enc_sword;c=bad;c=notnum|minecraft:stone|1|;c=99|minecraft:stone|1|;c=10|minecraft:stone|1|;c=37|minecraft:dirt|1|zzz;c=37|minecraft:dirt|1|0a0;c=37|minecraft:dirt|1|0a00ff;c=37|minecraft:missing|1|;c=37|$enc_wrong;36:minecraft:diamond_sword:1:77:1561;37:minecraft:dirt:4:0:0"
+
+    let restored = xb_menu.PlayerInventory.new()
+    restore_inventory_from_snap(mut srv, mut restored, hostile)
+
+    assert restored.selected == 3u8
+    // Slot 36 restored full components even though c=36 preceded base entry.
+    assert restored.slots[36].item_id == 3u32
+    assert restored.slots[36].damage == 77u16
+    assert xb_menu.enchant_level_named(restored.slots[36], "minecraft:sharpness") == 4u8
+    assert restored.slots[36].components.get_str("minecraft:custom_name") == .Some("Oathkeeper")
+    // Slot 37 kept base dirt stack untouched by hostile/mismatched c=37 payloads.
+    assert restored.slots[37].item_id == 2u32
+    assert restored.slots[37].count == 4u8
+    assert restored.slots[37].components.get_str("minecraft:custom_name").is_none()
+    // Slot 10 stayed empty (no base entry, forged c=10 ignored).
+    assert xb_menu.is_empty(restored.slots[10])
+}

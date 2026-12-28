@@ -1,0 +1,207 @@
+/// Deterministic tests for bounded Prometheus HTTP `/metrics` parsing, header
+/// limits (HTTP 431 before buffer growth), fragmented reads, synthetic-clock
+/// 2s timeouts, and the 32-connection cap across active and draining states.
+namespace xb_proxy_core
+
+priv fn ml_make_state() -> ServerState {
+    let ab_cfg = xb_proxy_addons.AntiBotConfig.disabled()
+    let limbo_cfg = xb_proxy_addons.LimboConfig.disabled()
+    let plhide = xb_proxy_addons.PlHideConfig.disabled()
+    ServerState {
+        auth_next: 0u64,
+        auth_pending: Map.new(),
+        auth_registry: [],
+        listener_fd: -1,
+        poll: std.sys.test_poller(),
+        conns: Map.new(),
+        backend_to_client: Map.new(),
+        maps: .None,
+        firewall: xb_proxy_addons.AntiBotFirewall.new(ab_cfg),
+        perms: xb_proxy_addons.PermissionStore.defaults(),
+        skins: xb_proxy_addons.SkinService.new(false),
+        limbo: xb_proxy_addons.LimboGate.new(limbo_cfg),
+        plhide: plhide,
+        metrics: xb_proxy_addons.ProxyMetrics.new(),
+        favicon_b64: "",
+        ready: [],
+        console: ConsoleBuffer.new(),
+        console_watched: false,
+        stop: false,
+        metrics_fd: -1,
+        metrics_conns: Map.new(),
+        metrics_started: Map.new(),
+        started_ms: 1_000u64,
+        seen_bus_version: 0u64,
+        pending_reloads: [],
+        reload_epoch: 0u64,
+        policy_generation: 1u64,
+        refreshed_generation: 1u64,
+    }
+}
+
+priv fn ml_padded_bytes(prefix: str, total_len: u64, suffix: str) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(total_len)
+    out.push_str(prefix)
+    let fixed = prefix.len() + suffix.len()
+    let pad = if total_len > fixed { total_len - fixed } else { 0u64 }
+    for _ in 0u64..pad {
+        out.push_byte('a')
+    }
+    out.push_str(suffix)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn ml_vec_as_str(bytes: [u8]) -> str {
+    std.text.from_utf8_slice(bytes) catch {
+        std.Malformed { .. } => { assert false; "" },
+    }
+}
+
+test "metrics HTTP endpoint serves valid requests and rejects invalid routes or methods" {
+    let body = "beichen_proxy_active_players 3\n"
+    let ok_req = std.bytes.of_str("GET /metrics HTTP/1.1\r\nHost: local.test\r\n\r\n")
+    let ok_resp = ml_vec_as_str(metrics_http_response(ok_req.view_of(), body).view_of())
+    assert ok_resp.starts_with("HTTP/1.1 200 OK\r\nContent-Type: text/plain; version=0.0.4; charset=utf-8\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n")
+    assert ok_resp.ends_with(body)
+
+    let root_req = std.bytes.of_str("GET /?format=prom HTTP/1.1\r\n\r\n")
+    assert ml_vec_as_str(metrics_http_response(root_req.view_of(), body).view_of()).starts_with("HTTP/1.1 200 OK\r\n")
+
+    let ws_req = std.bytes.of_str("GET   /metrics?x=1\tHTTP/1.1\n\n")
+    assert ml_vec_as_str(metrics_http_response(ws_req.view_of(), body).view_of()).starts_with("HTTP/1.1 200 OK\r\n")
+
+    let post_req = std.bytes.of_str("POST /metrics HTTP/1.1\r\n\r\n")
+    assert ml_vec_as_str(metrics_http_response(post_req.view_of(), body).view_of()).starts_with("HTTP/1.1 405 Method Not Allowed\r\n")
+
+    let miss_req = std.bytes.of_str("GET /other?x=1 HTTP/1.1\r\n\r\n")
+    assert ml_vec_as_str(metrics_http_response(miss_req.view_of(), body).view_of()).starts_with("HTTP/1.1 404 Not Found\r\n")
+
+    let bad_utf8: Vec<u8> = [0xFFu8, 0xFEu8, '\r', '\n', '\r', '\n']
+    assert ml_vec_as_str(metrics_http_response(bad_utf8.view_of(), body).view_of()).starts_with("HTTP/1.1 400 Bad Request\r\n")
+
+    let exact_4096 = ml_padded_bytes("GET /metrics HTTP/1.1\r\nX-Pad: ", MAX_METRICS_HEADER_BYTES, "\r\n\r\n")
+    assert exact_4096.len() == MAX_METRICS_HEADER_BYTES
+    assert ml_vec_as_str(metrics_http_response(exact_4096.view_of(), body).view_of()).starts_with("HTTP/1.1 200 OK\r\n")
+}
+
+test "metrics request framing enforces 4096-byte bound and HTTP 431 before buffer growth" {
+    assert metrics_remaining_read_cap(0u64) == METRICS_READ_CHUNK_BYTES
+    assert metrics_remaining_read_cap(4000u64) == 97u64
+    assert metrics_remaining_read_cap(4095u64) == 2u64
+    assert metrics_remaining_read_cap(MAX_METRICS_HEADER_BYTES) == 0u64
+
+    let empty_buf = std.bytes.Bytes.with_capacity(METRICS_READ_CHUNK_BYTES)
+    let overlong = ml_padded_bytes("GET /metrics HTTP/1.1\r\nX-Pad: ", MAX_METRICS_HEADER_BYTES + 1u64, "\r\n\r\n")
+    assert metrics_append_request_chunk(mut empty_buf, overlong.view_of()) == .TooLarge
+    assert empty_buf.len() == 0u64
+    assert ml_vec_as_str(metrics_http_response(overlong.view_of(), "x").view_of()) == "HTTP/1.1 431 Request Header Fields Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+
+    let near_buf = std.bytes.Bytes.with_capacity(METRICS_READ_CHUNK_BYTES)
+    let first_4000 = ml_padded_bytes("GET /metrics HTTP/1.1\r\nX-Pad: ", 4000u64, "")
+    assert metrics_append_request_chunk(mut near_buf, first_4000.view_of()) == .NeedMore
+    assert near_buf.len() == 4000u64
+    let extra_97 = ml_padded_bytes("", 97u64, "")
+    assert metrics_append_request_chunk(mut near_buf, extra_97.view_of()) == .TooLarge
+    assert near_buf.len() == 4000u64
+
+    let full_unterminated = std.bytes.Bytes.with_capacity(METRICS_READ_CHUNK_BYTES)
+    let pad_4096 = ml_padded_bytes("GET /metrics HTTP/1.1\r\nX-Pad: ", MAX_METRICS_HEADER_BYTES, "")
+    assert metrics_append_request_chunk(mut full_unterminated, pad_4096.view_of()) == .TooLarge
+    assert full_unterminated.len() == MAX_METRICS_HEADER_BYTES
+}
+
+test "metrics request framing handles fragmented CRLF and LF terminators" {
+    let raw = std.bytes.of_str("GET /metrics HTTP/1.1\r\nHost: local.test\r\n\r\n")
+    let buf = std.bytes.Bytes.with_capacity(64u64)
+    for i in 0u64..raw.len() {
+        let state = metrics_append_request_chunk(mut buf, raw.view_of()[i..i + 1u64])
+        if i + 1u64 < raw.len() {
+            assert state == .NeedMore
+        } else {
+            assert state == .Complete
+        }
+    }
+    assert ml_vec_as_str(metrics_http_response(buf.view_of(), "ok\n").view_of()).starts_with("HTTP/1.1 200 OK\r\n")
+
+    let crlf_split = std.bytes.Bytes.with_capacity(64u64)
+    assert metrics_append_request_chunk(mut crlf_split, std.bytes.of_str("GET / HTTP/1.1\r\n\r").view_of()) == .NeedMore
+    assert metrics_append_request_chunk(mut crlf_split, std.bytes.of_str("\n").view_of()) == .Complete
+
+    let lf_split = std.bytes.Bytes.with_capacity(64u64)
+    assert metrics_append_request_chunk(mut lf_split, std.bytes.of_str("GET /metrics HTTP/1.1\n").view_of()) == .NeedMore
+    assert metrics_append_request_chunk(mut lf_split, std.bytes.of_str("\n").view_of()) == .Complete
+
+    let exact_buf = std.bytes.Bytes.with_capacity(METRICS_READ_CHUNK_BYTES)
+    let part1 = ml_padded_bytes("GET /metrics HTTP/1.1\r\nX-Pad: ", 4092u64, "")
+    assert metrics_append_request_chunk(mut exact_buf, part1.view_of()) == .NeedMore
+    assert metrics_append_request_chunk(mut exact_buf, std.bytes.of_str("\r\n\r\n").view_of()) == .Complete
+    assert exact_buf.len() == MAX_METRICS_HEADER_BYTES
+}
+
+test "metrics synthetic monotonic clock expires slow incomplete headers at 2 seconds" {
+    assert !metrics_deadline_expired(10_000u64, 9_999u64)
+    assert !metrics_deadline_expired(10_000u64, 10_000u64)
+    assert !metrics_deadline_expired(10_000u64, 11_999u64)
+    assert metrics_deadline_expired(10_000u64, 12_000u64)
+    assert metrics_deadline_expired(10_000u64, 15_000u64)
+
+    let empty_started: Map<i32, u64> = Map.new()
+    assert collect_expired_metrics_fds(empty_started, 20_000u64).len() == 0u64
+
+    let started: Map<i32, u64> = Map.new()
+    started.insert(10, 9_500u64)
+    started.insert(11, 10_000u64)
+    started.insert(12, 10_001u64)
+    started.insert(13, 11_500u64)
+    let expired = collect_expired_metrics_fds(started, 12_000u64)
+    assert expired.len() == 2u64
+    assert expired.contains(10) && expired.contains(11)
+    assert !expired.contains(12) && !expired.contains(13)
+
+    provide { std.sys.Host, xb_ossl.Ossl } {
+        let state = ml_make_state()
+        let outbox: Map<i32, std.bytes.Bytes> = Map.new()
+        assert state.policy_generation == 1u64
+        assert state.refreshed_generation == 1u64
+        assert state.metrics_started.len() == 0u64
+        assert metrics_active_count(state, outbox) == 0u64
+        tick_metrics_timeouts(mut state, 20_000u64, mut outbox)
+        assert state.metrics_started.len() == 0u64
+        assert state.metrics_conns.len() == 0u64
+        assert outbox.len() == 0u64
+        std.sys.Poll.close(mut state.poll) ?? ()
+    }
+}
+
+test "metrics concurrency cap enforces 32 active connections across read and partial-write phases" {
+    for i in 0u64..MAX_METRICS_CONNS {
+        assert metrics_can_accept(i)
+    }
+    assert !metrics_can_accept(MAX_METRICS_CONNS)
+    assert !metrics_can_accept(MAX_METRICS_CONNS + 1u64)
+    assert ml_vec_as_str(metrics_http_503_response().view_of()) == "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+
+    provide { std.sys.Host, xb_ossl.Ossl } {
+        let state = ml_make_state()
+        let outbox: Map<i32, std.bytes.Bytes> = Map.new()
+        for fd in 100i32..132i32 {
+            state.metrics_conns.insert(fd, std.bytes.Bytes.with_capacity(64u64))
+            state.metrics_started.insert(fd, 5_000u64)
+        }
+        assert metrics_active_count(state, outbox) == MAX_METRICS_CONNS
+        assert !metrics_can_accept(metrics_active_count(state, outbox))
+
+        // Transition fd 100 from header read to partial-write draining: slot stays occupied.
+        let _ = state.metrics_conns.remove(100)
+        outbox.insert(100, std.bytes.Bytes.with_capacity(64u64))
+        assert metrics_active_count(state, outbox) == MAX_METRICS_CONNS
+        assert !metrics_can_accept(metrics_active_count(state, outbox))
+
+        // Complete draining fd 100: slot frees cleanly for the next connection.
+        let _ = outbox.remove(100)
+        let _ = state.metrics_started.remove(100)
+        assert metrics_active_count(state, outbox) == MAX_METRICS_CONNS - 1u64
+        assert metrics_can_accept(metrics_active_count(state, outbox))
+        std.sys.Poll.close(mut state.poll) ?? ()
+    }
+}

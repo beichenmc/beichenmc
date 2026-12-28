@@ -1,0 +1,144 @@
+/// Bounded in-process plugin-to-plugin `GuestMessage` dispatch.
+///
+/// Messages are never serialized over the network wire, require validated loaded
+/// non-quarantined sender and recipient plugins, carry authoritative host
+/// `HotActorMeta` for an online player, and allow at most one reverse reply
+/// (`A -> B`, then a single `B -> A` for the same actor) with no third hop,
+/// self-recursion, or arbitrary relay.
+namespace xb_server
+
+priv const GUEST_MESSAGE_MAX_CHANNEL_BYTES: u64 = 128u64
+priv const GUEST_MESSAGE_MAX_TEXT_BYTES: u64 = 65536u64
+
+priv enum GuestDispatchGuard {
+    AllowTop
+    AllowReply {
+        expected_owner: str,
+        expected_recipient: str,
+        expected_actor: u64,
+    }
+    DenyAll
+}
+
+priv fn guest_guard_allows(
+    guard: GuestDispatchGuard,
+    reply_used: bool,
+    owner: str,
+    recipient: str,
+    actor: u64,
+) -> Option<bool> {
+    match guard {
+        .AllowTop => .Some(true),
+        .AllowReply { expected_owner, expected_recipient, expected_actor } => {
+            if !reply_used
+                && owner == expected_owner
+                && recipient == expected_recipient
+                && actor == expected_actor
+            {
+                .Some(false)
+            } else {
+                .None
+            }
+        },
+        .DenyAll => .None,
+    }
+}
+
+priv fn is_valid_guest_channel(channel: str) -> bool {
+    let n = channel.len()
+    if n == 0u64 || n > GUEST_MESSAGE_MAX_CHANNEL_BYTES || channel.trim().is_empty() {
+        return false
+    }
+    for i in 0..n {
+        let b = channel.byte(i)
+        if b < 32u8 || b == 127u8 {
+            return false
+        }
+    }
+    true
+}
+
+/// Validates and dispatches an in-process `PluginAction.GuestMessage` to `recipient`
+/// via `HotPluginManager.dispatch_targeted_event` with `HOT_EVENT_GUEST_MESSAGE` and
+/// authoritative host `HotActorMeta`. Permits at most one reverse same-actor reply.
+pub fn dispatch_guest_message_action(
+    mut srv: ServerState,
+    owner: str,
+    recipient: str,
+    actor: u64,
+    channel: str,
+    text: str,
+) needs { xb_net.NetTransport, xb_plugins.HotLoader } {
+    dispatch_guest_message_with_guard(mut srv, owner, recipient, actor, channel, text, true)
+}
+
+priv fn dispatch_guest_message_with_guard(
+    mut srv: ServerState,
+    owner: str,
+    recipient: str,
+    actor: u64,
+    channel: str,
+    text: str,
+    allow_reply: bool,
+) needs { xb_net.NetTransport, xb_plugins.HotLoader } {
+    if owner.is_empty()
+        || !xb_plugins.is_safe_plugin_name(owner)
+        || !srv.hot_plugins.runtime_owner_loaded(owner)
+        || srv.hot_plugins.is_quarantined(owner)
+    {
+        srv.log_line("dropped plugin GuestMessage: sender '$owner' not loaded")
+        return
+    }
+    if recipient.is_empty()
+        || !xb_plugins.is_safe_plugin_name(recipient)
+        || !srv.hot_plugins.runtime_owner_loaded(recipient)
+        || srv.hot_plugins.is_quarantined(recipient)
+    {
+        srv.log_line("dropped plugin GuestMessage: recipient '$recipient' not loaded")
+        return
+    }
+    if !is_valid_guest_channel(channel) {
+        srv.log_line("dropped plugin GuestMessage: invalid channel from '$owner' to '$recipient'")
+        return
+    }
+    if text.len() > GUEST_MESSAGE_MAX_TEXT_BYTES {
+        srv.log_line("dropped plugin GuestMessage: text exceeds ${GUEST_MESSAGE_MAX_TEXT_BYTES} bytes from '$owner' to '$recipient'")
+        return
+    }
+    if actor == 0u64 || !srv.play_conns.contains(actor) || !srv.sessions.contains(actor) {
+        srv.log_line("dropped plugin GuestMessage: actor $actor is not online")
+        return
+    }
+    refresh_plugin_actor_if_loaded(mut srv, actor)
+    let .Some(actor_meta) = build_actor_meta_by_conn(srv, actor) else {
+        srv.log_line("dropped plugin GuestMessage: actor $actor has no active session")
+        return
+    }
+    let actions = take_actions_buf(mut srv)
+    let delivered = srv.hot_plugins.dispatch_targeted_event(
+        srv.tick,
+        srv.play_conns.len(),
+        actor_meta,
+        recipient,
+        xb_api.HOT_EVENT_GUEST_MESSAGE,
+        owner,
+        channel,
+        text,
+        mut actions,
+    )
+    if !delivered || actions.is_empty() {
+        restore_actions_buf(mut srv, move actions)
+        return
+    }
+    let next_guard: GuestDispatchGuard = if allow_reply && owner != recipient {
+        .AllowReply {
+            expected_owner: xb_api.own_str(recipient),
+            expected_recipient: xb_api.own_str(owner),
+            expected_actor: actor,
+        }
+    } else {
+        .DenyAll
+    }
+    apply_plugin_actions_with_guard(mut srv, actions.view_of(), next_guard)
+    restore_actions_buf(mut srv, move actions)
+}

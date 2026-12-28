@@ -1,0 +1,235 @@
+/// Needs-free Minecraft Java frame helpers used by the Java proxy and Geyser.
+/// `encode_frame`/`take_frame` implement VarInt21 framing with threshold zlib
+/// compression; payloads always include the packet id VarInt.
+namespace xb_proxy_core
+
+/// Default wire zlib level matching Rust `mc_protocol::codec::DEFAULT_WIRE_ZLIB_LEVEL`
+/// and `Config.compression_level`.
+pub const DEFAULT_WIRE_ZLIB_LEVEL: u8 = 2u8
+
+/// Cap on initial inflate capacity hint so untrusted `declared` lengths up to
+/// `MAX_UNCOMPRESSED_BYTES` never trigger an upfront 8 MiB allocation.
+priv const MAX_INFLATE_SIZE_HINT: u64 = 65_536u64
+
+priv fn invalid_frame() -> Option<Vec<u8>> {
+    let v: Vec<u8> = Vec.new()
+    .Some(v)
+}
+
+/// Frames one packet payload directly into `out` at an explicit zlib level (`0..=9`,
+/// clamped to `9`) without allocating an intermediate frame buffer. Returns `false`
+/// (leaving `out` unchanged) when the payload is empty, exceeds protocol bounds, or
+/// would cause `out.len()` to exceed `max_outbox`.
+pub fn append_frame_with_level(
+    mut out: std.bytes.Bytes,
+    payload: [u8],
+    threshold: i32,
+    level: u8,
+    max_outbox: u64,
+) -> bool {
+    let raw_len = payload.len()
+    if raw_len == 0 || raw_len > MAX_UNCOMPRESSED_BYTES {
+        return false
+    }
+    if threshold < 0 {
+        if raw_len > MAX_FRAME_LEN {
+            return false
+        }
+        let frame_len = varint_size(raw_len.to_i32()) + raw_len
+        if frame_len > max_outbox || out.len() > max_outbox - frame_len {
+            return false
+        }
+        write_varint(mut out, raw_len.to_i32())
+        out.push_bytes(payload)
+        return true
+    }
+    if raw_len < threshold.to_u64() {
+        let body_len = raw_len + 1
+        if body_len > MAX_FRAME_LEN {
+            return false
+        }
+        let frame_len = varint_size(body_len.to_i32()) + body_len
+        if frame_len > max_outbox || out.len() > max_outbox - frame_len {
+            return false
+        }
+        write_varint(mut out, body_len.to_i32())
+        out.push_byte(0u8)
+        out.push_bytes(payload)
+        return true
+    }
+    let eff_level = if level > 9u8 { 9u8 } else { level }
+    let compressed = std.compress.deflate.deflate_zlib_level(payload, eff_level)
+    let len_size = varint_size(raw_len.to_i32())
+    if compressed.len() > MAX_FRAME_LEN || len_size > MAX_FRAME_LEN - compressed.len() {
+        return false
+    }
+    let body_len = len_size + compressed.len()
+    let frame_len = varint_size(body_len.to_i32()) + body_len
+    if frame_len > max_outbox || out.len() > max_outbox - frame_len {
+        return false
+    }
+    write_varint(mut out, body_len.to_i32())
+    write_varint(mut out, raw_len.to_i32())
+    out.push_bytes(compressed.view_of())
+    true
+}
+
+/// Frames one packet payload (packet id + body) at an explicit zlib level (`0..=9`,
+/// clamped to `9`). Returns `None` when the payload is empty or exceeds protocol bounds.
+pub fn encode_frame_with_level(payload: [u8], threshold: i32, level: u8) -> Option<Vec<u8>> {
+    let raw_len = payload.len()
+    if raw_len == 0 || raw_len > MAX_UNCOMPRESSED_BYTES {
+        return .None
+    }
+    if threshold < 0 {
+        if raw_len > MAX_FRAME_LEN {
+            return .None
+        }
+        let out = std.bytes.Bytes.with_capacity(varint_size(raw_len.to_i32()) + raw_len)
+        write_varint(mut out, raw_len.to_i32())
+        out.push_bytes(payload)
+        return .Some(std.bytes.Bytes.into_vec(move out))
+    }
+    if raw_len < threshold.to_u64() {
+        let body_len = raw_len + 1
+        if body_len > MAX_FRAME_LEN {
+            return .None
+        }
+        let out = std.bytes.Bytes.with_capacity(varint_size(body_len.to_i32()) + body_len)
+        write_varint(mut out, body_len.to_i32())
+        out.push_byte(0u8)
+        out.push_bytes(payload)
+        return .Some(std.bytes.Bytes.into_vec(move out))
+    }
+    let eff_level = if level > 9u8 { 9u8 } else { level }
+    let compressed = std.compress.deflate.deflate_zlib_level(payload, eff_level)
+    let len_size = varint_size(raw_len.to_i32())
+    if compressed.len() > MAX_FRAME_LEN || len_size > MAX_FRAME_LEN - compressed.len() {
+        return .None
+    }
+    let body_len = len_size + compressed.len()
+    let out = std.bytes.Bytes.with_capacity(varint_size(body_len.to_i32()) + body_len)
+    write_varint(mut out, body_len.to_i32())
+    write_varint(mut out, raw_len.to_i32())
+    out.push_bytes(compressed.view_of())
+    .Some(std.bytes.Bytes.into_vec(move out))
+}
+
+/// Frames one packet payload (packet id + body) using `DEFAULT_WIRE_ZLIB_LEVEL`.
+/// Returns `None` when the payload is empty, larger than the protocol bounds, or compression fails.
+pub fn encode_frame(payload: [u8], threshold: i32) -> Option<Vec<u8>> {
+    encode_frame_with_level(payload, threshold, DEFAULT_WIRE_ZLIB_LEVEL)
+}
+
+pub fn varint_size(v: i32) -> u64 {
+    let u = v.cast_unsigned()
+    if u < 128 {
+        1
+    } else if u < 16384 {
+        2
+    } else if u < 2097152 {
+        3
+    } else if u < 268435456 {
+        4
+    } else {
+        5
+    }
+}
+
+/// Attempts to decode one complete frame from `inbox` at offset 0.
+/// Returns `None` when more bytes are needed, `Some(empty)` on an invalid frame, and
+/// `Some(payload)` (packet id included) after consuming the frame bytes.
+pub fn take_frame(mut inbox: std.bytes.Bytes, threshold: i32) -> Option<Vec<u8>> {
+    let view = inbox.view_of()
+    if view.len() == 0 {
+        return .None
+    }
+    if view.len() >= 3 && (view[0] & 128) != 0 && (view[1] & 128) != 0 && (view[2] & 128) != 0 {
+        return invalid_frame()
+    }
+    let outer = var_read(view, 0)
+    match outer {
+        .NeedMore => return .None,
+        .Invalid => return invalid_frame(),
+        .Value { v, next } => {
+            if next > 3 {
+                return invalid_frame()
+            }
+            let len = v.to_u64()
+            if len == 0 || len > MAX_FRAME_LEN {
+                return invalid_frame()
+            }
+            if len > view.len() - next {
+                return .None
+            }
+            let body_start = next
+            let body_end = next + len
+            let payload_opt: Option<Vec<u8>> = if threshold < 0 {
+                let payload: Vec<u8> = Vec.with_capacity(len)
+                payload.push_bytes(view[body_start..body_end])
+                .Some(payload)
+            } else {
+                let frame_body = view[body_start..body_end]
+                let data_len = read_varint(frame_body, 0)
+                match data_len {
+                    .None => .None,
+                    .Some((declared_i, rel_after)) => {
+                        let after_len = body_start + rel_after
+                        if declared_i < 0 {
+                            .None
+                        } else if declared_i == 0 {
+                            if after_len >= body_end {
+                                .None
+                            } else {
+                                let raw = body_end - after_len
+                                let payload: Vec<u8> = Vec.with_capacity(raw)
+                                payload.push_bytes(view[after_len..body_end])
+                                .Some(payload)
+                            }
+                        } else {
+                            let declared = declared_i.to_u64()
+                            if declared > MAX_UNCOMPRESSED_BYTES || declared < threshold.to_u64() || after_len >= body_end {
+                                .None
+                            } else {
+                                let comp_slice = view[after_len..body_end]
+                                let size_hint = if declared < MAX_INFLATE_SIZE_HINT {
+                                    declared
+                                } else {
+                                    MAX_INFLATE_SIZE_HINT
+                                }
+                                let opts = std.compress.deflate.Options {
+                                    max_out: declared,
+                                    max_blocks: std.compress.deflate.DEFAULT_MAX_BLOCKS,
+                                    size_hint: size_hint,
+                                }
+                                let inflated_body: Vec<u8> = Vec.new()
+                                let ok = try {
+                                    let info = std.compress.deflate.inflate_zlib_consumed_into(comp_slice, opts, mut inflated_body)?
+                                    info.consumed == comp_slice.len() && info.written == declared && inflated_body.len() == declared && inflated_body.len() > 0
+                                } catch {
+                                    std.compress.deflate.Error.Malformed {} => false,
+                                    std.compress.deflate.Error.Truncated {} => false,
+                                    std.compress.deflate.Error.OutputTooLarge {} => false,
+                                    std.compress.deflate.Error.ChecksumMismatch {} => false,
+                                    std.compress.deflate.Error.BlockLimit {} => false,
+                                    std.compress.deflate.Error.UnsupportedDictionary {} => false,
+                                }
+                                if ok {
+                                    .Some(inflated_body)
+                                } else {
+                                    .None
+                                }
+                            }
+                        }
+                    },
+                }
+            }
+            let .Some(payload) = payload_opt else { return invalid_frame() }
+            if payload.len() == 0 {
+                return invalid_frame()
+            }
+            inbox.consume(body_end)
+            return .Some(payload)
+        },
+    }
+}

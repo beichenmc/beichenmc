@@ -6,23 +6,16 @@
 /// dangling pointers into an unloaded `.so`'s `.rodata` segment.
 namespace xb_chat
 
-priv fn current_abi_version() -> u32 {
-    xb_api.HOT_ABI_VERSION
-}
-
 @export("xb_plugin_abi_version")
 pub fn abi_version() -> u32 {
-    current_abi_version()
+    xb_api.HOT_ABI_VERSION_SCHEMA
 }
 
 @export("xb_plugin_on_event")
 pub fn on_event(ctx_handle: u64) -> i32 {
-    // Sentinel handle 0 probes the ABI version (Blood --emit dylib roots one @export entry).
-    if ctx_handle == 0u64 {
-        return current_abi_version().cast_signed()
-    }
-    if current_abi_version() != xb_api.HOT_ABI_VERSION {
-        return xb_api.HOT_RET_ALLOW
+    // Verify BOTH HOT_ABI_VERSION_SCHEMA and full 64-bit ABI_SCHEMA_HASH BEFORE touching the box.
+    if xb_api.handle_abi_probes(ctx_handle) is .Some(probe_ret) {
+        return probe_ret
     }
     std.hot.with_box_mut<xb_api.HotPluginContext, i32>(ctx_handle) { mut ctx =>
         handle_event(mut ctx)
@@ -31,6 +24,7 @@ pub fn on_event(ctx_handle: u64) -> i32 {
 
 /// Initializes default config entries only if absent so live reloads preserve overrides.
 priv fn ensure_defaults(mut ctx: xb_api.HotPluginContext) {
+    ctx.register_command_schema(COMMAND_SCHEMA_JSON)
     if !ctx.kv.contains(KEY_FORMAT) {
         ctx.kv.insert(xb_api.own_str(KEY_FORMAT), xb_api.own_str(DEFAULT_FORMAT))
     }
@@ -93,7 +87,32 @@ priv fn handle_chat_format(mut ctx: xb_api.HotPluginContext) -> i32 {
 
     match format_chat_message(ctx, ctx.text_arg) {
         .EmptyTeamMessage => {
-            cancel_chat(mut ctx, "§cUsage: @<message>")
+            cancel_chat(mut ctx, TEAM_EMPTY_MSG)
+        },
+        .TeamNoTeam => {
+            cancel_chat(mut ctx, TEAM_NOT_ON_TEAM_SEND_MSG)
+        },
+        .TeamReverted { text } => {
+            set_team_chat(mut ctx, ctx.actor_name, false)
+            if ctx.actor_id != 0u64 {
+                ctx.emit_message(ctx.actor_id, TEAM_NOT_ON_TEAM_REVERT_MSG)
+            }
+            if cooldown_ticks > 0i64 && ctx.actor_op_level < 2u8 {
+                ctx.counters.insert(xb_api.own_str(cd_key), now_tick + cooldown_ticks)
+            }
+            ctx.reply_text = xb_api.own_str(text)
+            xb_api.HOT_RET_ALLOW
+        },
+        .TeamRoute { body } => {
+            // Cancel public broadcast so outsiders never receive team messages (D5-TEAM-CHAT-01/02).
+            if cooldown_ticks > 0i64 && ctx.actor_op_level < 2u8 {
+                ctx.counters.insert(xb_api.own_str(cd_key), now_tick + cooldown_ticks)
+            }
+            ctx.cancel_event = true
+            ctx.cancel_reason = xb_api.own_str("team_route")
+            ctx.reply_text = ""
+            ctx.kv.insert(xb_api.own_str("last_team_route"), xb_api.own_str(body))
+            xb_api.HOT_RET_CANCEL
         },
         .Formatted { text, team_mode: _ } => {
             if cooldown_ticks > 0i64 && ctx.actor_op_level < 2u8 {
@@ -121,12 +140,23 @@ priv fn split_first_word(s: str) -> (str, str) {
 }
 
 priv fn handle_chat_command(mut ctx: xb_api.HotPluginContext, rest: str) -> i32 {
+    // D5-NONOP-CHAT-01 / xb_chat.03: enforce minecraft.command.teammsg before any subcommand.
+    if !can_use_teammsg_cmd(ctx) {
+        ctx.handled_command = true
+        ctx.cancel_event = true
+        ctx.reply_text = xb_api.own_str(NO_PERMISSION_MSG)
+        return xb_api.HOT_RET_CANCEL
+    }
+
     let (sub_raw, arg) = split_first_word(rest)
     let sub = ascii_lower(sub_raw)
 
     // No arg toggles the sender's team/global chat mode.
     if sub.is_empty() {
         let next = !is_team_chat_enabled(ctx, ctx.actor_name)
+        if next && has_known_team_state(ctx, ctx.actor_name) && player_team_name(ctx, ctx.actor_name).is_none() {
+            return reply_cmd(mut ctx, TEAM_NOT_ON_TEAM_JOIN_MSG)
+        }
         set_team_chat(mut ctx, ctx.actor_name, next)
         let msg = if next {
             "§7You are now in §aTEAM§7 chat."
@@ -139,6 +169,9 @@ priv fn handle_chat_command(mut ctx: xb_api.HotPluginContext, rest: str) -> i32 
     if sub == "team" || sub == "t" {
         if is_team_chat_enabled(ctx, ctx.actor_name) {
             return reply_cmd(mut ctx, "§eYou are already in §aTEAM§e chat!")
+        }
+        if has_known_team_state(ctx, ctx.actor_name) && player_team_name(ctx, ctx.actor_name).is_none() {
+            return reply_cmd(mut ctx, TEAM_NOT_ON_TEAM_JOIN_MSG)
         }
         set_team_chat(mut ctx, ctx.actor_name, true)
         return reply_cmd(mut ctx, "§7You are now in §aTEAM§7 chat.")
@@ -256,6 +289,20 @@ pub fn handle_event(mut ctx: xb_api.HotPluginContext) -> i32 {
 
     if ctx.event_kind == xb_api.HOT_EVENT_LOAD || ctx.event_kind == xb_api.HOT_EVENT_RELOAD {
         ensure_defaults(mut ctx)
+        return xb_api.HOT_RET_ALLOW
+    }
+
+    if ctx.event_kind == xb_api.HOT_EVENT_PLAYER_CHAT {
+        if !is_plugin_enabled(ctx) {
+            return xb_api.HOT_RET_ALLOW
+        }
+        let cleaned = sanitize_controls(ctx.text_arg)
+        let team_prefix = resolve_team_prefix(ctx)
+        let has_prefix_route = !team_prefix.is_empty() && cleaned.starts_with(team_prefix)
+        let toggled_team = is_team_chat_enabled(ctx, ctx.actor_name)
+        if has_prefix_route || toggled_team {
+            return handle_chat_format(mut ctx)
+        }
         return xb_api.HOT_RET_ALLOW
     }
 

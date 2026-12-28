@@ -1,0 +1,445 @@
+/// Wire-level tests for per-viewer health objectives on display slots 0 (player list)
+/// and 2 (below name) with sidebar slot 1 preserved, render/number-format encoding,
+/// multi-viewer CB101 create/change/clear transitions, score updates, and cleanup.
+namespace xb_server
+
+priv fn hs_test_decode_display_slots(pkts: [(i32, Vec<u8>)]) -> Vec<(i32, str)> {
+    let out: Vec<(i32, str)> = []
+    for i in 0u64..pkts.len() {
+        let (pid, payload) = pkts[i]
+        if pid == PLAY_CB_SET_DISPLAY_OBJECTIVE_ID {
+            let parsed: Option<(i32, str)> = try {
+                let r = xb_proto.PacketReader.new(payload.view_of())
+                let slot = r.read_varint()?
+                let obj = r.read_str(64)?
+                .Some((slot, move obj))
+            } catch {
+                err => { let _ = err; .None },
+            }
+            if parsed is .Some(entry) {
+                out.push(move entry)
+            }
+        }
+    }
+    out
+}
+
+priv fn hs_test_decode_objectives(
+    pkts: [(i32, Vec<u8>)],
+) -> Vec<(str, i8, i32, bool, i32)> {
+    let out: Vec<(str, i8, i32, bool, i32)> = []
+    for i in 0u64..pkts.len() {
+        let (pid, payload) = pkts[i]
+        if pid == PLAY_CB_SET_OBJECTIVE_ID {
+            let parsed: Option<(str, i8, i32, bool, i32)> = try {
+                let r = xb_proto.PacketReader.new(payload.view_of())
+                let name = r.read_str(64)?
+                let method = r.read_i8()?
+                if method == 0i8 || method == 2i8 {
+                    let _disp = r.read_nbt_network_tag()?
+                    let render_id = r.read_varint()?
+                    let has_nf = r.read_bool()?
+                    let nf_id = if has_nf { r.read_varint()? } else { -1 }
+                    if has_nf && (nf_id == 1 || nf_id == 2) {
+                        let _nf_tag = r.read_nbt_network_tag()?
+                    }
+                    .Some((move name, method, render_id, has_nf, nf_id))
+                } else {
+                    .Some((move name, method, -1, false, -1))
+                }
+            } catch {
+                err => { let _ = err; .None },
+            }
+            if parsed is .Some(entry) {
+                out.push(move entry)
+            }
+        }
+    }
+    out
+}
+
+priv fn hs_test_decode_scores(pkts: [(i32, Vec<u8>)]) -> Vec<(str, str, i32)> {
+    let out: Vec<(str, str, i32)> = []
+    for i in 0u64..pkts.len() {
+        let (pid, payload) = pkts[i]
+        if pid == PLAY_CB_SET_SCORE_ID {
+            let parsed: Option<(str, str, i32)> = try {
+                let r = xb_proto.PacketReader.new(payload.view_of())
+                let owner = r.read_str(64)?
+                let obj = r.read_str(64)?
+                let score = r.read_varint()?
+                .Some((move owner, move obj, score))
+            } catch {
+                err => { let _ = err; .None },
+            }
+            if parsed is .Some(entry) {
+                out.push(move entry)
+            }
+        }
+    }
+    out
+}
+
+priv fn hs_test_decode_resets(pkts: [(i32, Vec<u8>)]) -> Vec<(str, bool, str)> {
+    let out: Vec<(str, bool, str)> = []
+    for i in 0u64..pkts.len() {
+        let (pid, payload) = pkts[i]
+        if pid == PLAY_CB_RESET_SCORE_ID {
+            let parsed: Option<(str, bool, str)> = try {
+                let r = xb_proto.PacketReader.new(payload.view_of())
+                let owner = r.read_str(64)?
+                let has_obj = r.read_bool()?
+                let obj = if has_obj { r.read_str(64)? } else { "" }
+                .Some((move owner, has_obj, move obj))
+            } catch {
+                err => { let _ = err; .None },
+            }
+            if parsed is .Some(entry) {
+                out.push(move entry)
+            }
+        }
+    }
+    out
+}
+
+priv fn hs_test_has_display(slots: [(i32, str)], want_slot: i32, want_obj: str) -> bool {
+    for i in 0u64..slots.len() {
+        if slots[i].0 == want_slot && slots[i].1 == want_obj {
+            return true
+        }
+    }
+    false
+}
+
+priv fn hs_test_has_slot(slots: [(i32, str)], want_slot: i32) -> bool {
+    for i in 0u64..slots.len() {
+        if slots[i].0 == want_slot {
+            return true
+        }
+    }
+    false
+}
+
+test "health_slots multi-viewer CB101 create change clear preserves sidebar slot 1" {
+    let cfg = ServerConfig.default()
+    let srv = ServerState.minimal(move cfg)
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let alice = xb_net.client_connect(hub, "127.0.0.1:42001")
+        let bob = xb_net.client_connect(hub, "127.0.0.1:42002")
+        hud_test_insert_session(mut srv, alice, "Alice", xb_proto.Uuid.offline_player("Alice"))
+        hud_test_insert_session(mut srv, bob, "Bob", xb_proto.Uuid.offline_player("Bob"))
+
+        // Establish sidebar on slot 1 first and drain initial packets.
+        apply_plugin_actions(mut srv, [
+            .SetSidebarLines { target: 0u64, title: "Score", lines: ["Line 1"] },
+        ])
+        let sb_a = test_drain_packets(hub, alice)
+        let sb_b = test_drain_packets(hub, bob)
+        assert hs_test_has_display(hs_test_decode_display_slots(sb_a.view_of()).view_of(), 1, PLUGIN_SIDEBAR_DEFAULT_OBJECTIVE)
+        assert hs_test_has_display(hs_test_decode_display_slots(sb_b.view_of()).view_of(), 1, PLUGIN_SIDEBAR_DEFAULT_OBJECTIVE)
+
+        // Create global health objectives via public emit helper: slot 0 hearts + red styled, slot 2 hearts.
+        let acts: Vec<xb_api.PluginAction> = []
+        xb_api.emit_set_health_objectives(
+            mut acts,
+            0u64,
+            "hp",
+            xb_api.HEALTH_RENDER_HEARTS,
+            "HP",
+            "red",
+            "hp_belowname",
+            xb_api.HEALTH_RENDER_HEARTS,
+            "HP",
+        )
+        apply_plugin_actions(mut srv, acts)
+
+        let a_create = test_drain_packets(hub, alice)
+        let b_create = test_drain_packets(hub, bob)
+        let a_slots = hs_test_decode_display_slots(a_create.view_of())
+        let b_slots = hs_test_decode_display_slots(b_create.view_of())
+        assert hs_test_has_display(a_slots.view_of(), 0, "hp")
+        assert hs_test_has_display(a_slots.view_of(), 2, "hp_belowname")
+        assert !hs_test_has_slot(a_slots.view_of(), 1)
+        assert hs_test_has_display(b_slots.view_of(), 0, "hp")
+        assert hs_test_has_display(b_slots.view_of(), 2, "hp_belowname")
+        assert !hs_test_has_slot(b_slots.view_of(), 1)
+
+        let a_objs = hs_test_decode_objectives(a_create.view_of())
+        let saw_tab_add = false
+        let saw_below_add = false
+        for i in 0u64..a_objs.len() {
+            let (name, method, render_id, has_nf, nf_id) = a_objs[i]
+            if name == "hp" && method == 0i8 && render_id == 1 && has_nf && nf_id == 1 {
+                saw_tab_add = true
+            }
+            if name == "hp_belowname" && method == 0i8 && render_id == 1 && !has_nf {
+                saw_below_add = true
+            }
+        }
+        assert saw_tab_add
+        assert saw_below_add
+        assert hs_test_decode_scores(a_create.view_of()).len() == 4u64
+
+        // Re-sending identical config emits zero packets (diff-before-send).
+        let noop_acts: Vec<xb_api.PluginAction> = []
+        xb_api.emit_set_health_objectives(
+            mut noop_acts,
+            0u64,
+            "hp",
+            xb_api.HEALTH_RENDER_HEARTS,
+            "HP",
+            "red",
+            "hp_belowname",
+            xb_api.HEALTH_RENDER_HEARTS,
+            "HP",
+        )
+        apply_plugin_actions(mut srv, noop_acts)
+        assert test_drain_packets(hub, alice).is_empty()
+        assert test_drain_packets(hub, bob).is_empty()
+
+        // Change tab render Hearts -> Integer: only slot 0 re-defines; slot 2 and slot 1 untouched.
+        let chg_acts: Vec<xb_api.PluginAction> = []
+        xb_api.emit_set_health_objectives(
+            mut chg_acts,
+            0u64,
+            "hp",
+            xb_api.HEALTH_RENDER_INTEGER,
+            "HP",
+            "red",
+            "hp_belowname",
+            xb_api.HEALTH_RENDER_HEARTS,
+            "HP",
+        )
+        apply_plugin_actions(mut srv, chg_acts)
+        let a_chg = test_drain_packets(hub, alice)
+        let chg_slots = hs_test_decode_display_slots(a_chg.view_of())
+        assert hs_test_has_display(chg_slots.view_of(), 0, "hp")
+        assert !hs_test_has_slot(chg_slots.view_of(), 2)
+        assert !hs_test_has_slot(chg_slots.view_of(), 1)
+        let chg_objs = hs_test_decode_objectives(a_chg.view_of())
+        assert chg_objs.len() == 2u64
+        assert chg_objs[0].0 == "hp" && chg_objs[0].1 == 1i8
+        assert chg_objs[1].0 == "hp" && chg_objs[1].1 == 0i8 && chg_objs[1].2 == 0
+        let _ = test_drain_packets(hub, bob)
+
+        // Role transition: clear Alice's health slots only; Bob keeps both.
+        let clear_alice: Vec<xb_api.PluginAction> = []
+        xb_api.emit_set_health_objectives(
+            mut clear_alice,
+            alice.raw,
+            "",
+            xb_api.HEALTH_RENDER_INTEGER,
+            "",
+            "",
+            "",
+            xb_api.HEALTH_RENDER_INTEGER,
+            "",
+        )
+        apply_plugin_actions(mut srv, clear_alice)
+        let a_clr = test_drain_packets(hub, alice)
+        let a_clr_slots = hs_test_decode_display_slots(a_clr.view_of())
+        assert hs_test_has_display(a_clr_slots.view_of(), 0, "")
+        assert hs_test_has_display(a_clr_slots.view_of(), 2, "")
+        assert !hs_test_has_slot(a_clr_slots.view_of(), 1)
+        let a_clr_objs = hs_test_decode_objectives(a_clr.view_of())
+        assert a_clr_objs.len() == 2u64
+        assert test_drain_packets(hub, bob).is_empty()
+
+        // Global broadcast update does not overwrite Alice's explicit per-viewer override.
+        let bcast2: Vec<xb_api.PluginAction> = []
+        xb_api.emit_set_health_objectives(
+            mut bcast2,
+            0u64,
+            "hp_alt",
+            xb_api.HEALTH_RENDER_HEARTS,
+            "HP",
+            "",
+            "hp_belowname",
+            xb_api.HEALTH_RENDER_HEARTS,
+            "HP",
+        )
+        apply_plugin_actions(mut srv, bcast2)
+        assert test_drain_packets(hub, alice).is_empty()
+        let b_upd = test_drain_packets(hub, bob)
+        assert hs_test_has_display(hs_test_decode_display_slots(b_upd.view_of()).view_of(), 0, "hp_alt")
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "health_slots score updates replay on join quit cleanup and stale prune" {
+    let cfg = ServerConfig.default()
+    let srv = ServerState.minimal(move cfg)
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let alice = xb_net.client_connect(hub, "127.0.0.1:42011")
+        let bob = xb_net.client_connect(hub, "127.0.0.1:42012")
+        hud_test_insert_session(mut srv, alice, "Alice", xb_proto.Uuid.offline_player("Alice"))
+        hud_test_insert_session(mut srv, bob, "Bob", xb_proto.Uuid.offline_player("Bob"))
+
+        let acts: Vec<xb_api.PluginAction> = []
+        xb_api.emit_set_health_objectives(
+            mut acts,
+            0u64,
+            "hp",
+            xb_api.HEALTH_RENDER_INTEGER,
+            "HP",
+            "red",
+            "hp_belowname",
+            xb_api.HEALTH_RENDER_HEARTS,
+            "HP",
+        )
+        apply_plugin_actions(mut srv, acts)
+        let _ = test_drain_packets(hub, alice)
+        let _ = test_drain_packets(hub, bob)
+
+        // Fractional health rounds up (ceil) and pushes to active viewers.
+        apply_plugin_actions(mut srv, [
+            .SetHealth { target: alice.raw, health: 14.2f32, food: -1 },
+        ])
+        let _ = test_drain_packets(hub, alice)
+        let b_hp = hs_test_decode_scores(test_drain_packets(hub, bob).view_of())
+        assert b_hp.len() == 2u64
+        assert b_hp[0].0 == "Alice" && b_hp[0].1 == "hp" && b_hp[0].2 == 15
+        assert b_hp[1].0 == "Alice" && b_hp[1].1 == "hp_belowname" && b_hp[1].2 == 15
+
+        // Unchanged rounded score emits zero packets.
+        sync_health_score_for_player(mut srv, alice.raw)
+        assert test_drain_packets(hub, bob).is_empty()
+
+        // Carol joins: receives both slots and all scores; Bob receives Carol's score.
+        let carol = xb_net.client_connect(hub, "127.0.0.1:42013")
+        hud_test_insert_session(mut srv, carol, "Carol", xb_proto.Uuid.offline_player("Carol"))
+        replay_health_objectives_on_join(mut srv, carol.raw)
+        let c_join = test_drain_packets(hub, carol)
+        let c_slots = hs_test_decode_display_slots(c_join.view_of())
+        assert hs_test_has_display(c_slots.view_of(), 0, "hp")
+        assert hs_test_has_display(c_slots.view_of(), 2, "hp_belowname")
+        assert hs_test_decode_scores(c_join.view_of()).len() == 6u64
+        let b_carol = hs_test_decode_scores(test_drain_packets(hub, bob).view_of())
+        assert b_carol.len() == 2u64
+        assert b_carol[0].0 == "Carol"
+
+        // Alice quits: her state is removed and Bob/Carol receive CB81 resets.
+        let _ = srv.play_conns.remove(alice.raw)
+        let _ = srv.sessions.remove(alice.raw)
+        cleanup_health_objectives_on_quit(mut srv, alice.raw)
+        assert !srv.health_slots.sent.contains(alice.raw)
+        assert !srv.health_slots.per_viewer.contains(alice.raw)
+        assert !srv.health_slots.scores.contains(alice.raw)
+        let b_rst = hs_test_decode_resets(test_drain_packets(hub, bob).view_of())
+        assert b_rst.len() == 2u64
+        assert b_rst[0].0 == "Alice" && b_rst[0].1 && b_rst[0].2 == "hp"
+        assert b_rst[1].0 == "Alice" && b_rst[1].1 && b_rst[1].2 == "hp_belowname"
+
+        // Stale disconnected ID is pruned by periodic maintenance helper.
+        srv.health_slots.per_viewer.insert(9999u64, HealthObjectivesConfig.empty())
+        srv.health_slots.sent.insert(9999u64, HealthObjectivesConfig.empty())
+        srv.health_slots.scores.insert(9999u64, ("Ghost", 20))
+        prune_stale_health_slots(mut srv)
+        assert !srv.health_slots.per_viewer.contains(9999u64)
+        assert !srv.health_slots.sent.contains(9999u64)
+        assert !srv.health_slots.scores.contains(9999u64)
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "health_slots non-plugin vitals regen absorption tick sync and role reassign" {
+    let cfg = ServerConfig.default()
+    let srv = ServerState.minimal(move cfg)
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let alice = xb_net.client_connect(hub, "127.0.0.1:42021")
+        let bob = xb_net.client_connect(hub, "127.0.0.1:42022")
+        hud_test_insert_session(mut srv, alice, "Alice", xb_proto.Uuid.offline_player("Alice"))
+        hud_test_insert_session(mut srv, bob, "Bob", xb_proto.Uuid.offline_player("Bob"))
+
+        apply_plugin_actions(mut srv, [
+            .SetSidebarLines { target: 0u64, title: "Score", lines: ["Row"] },
+        ])
+        let acts: Vec<xb_api.PluginAction> = []
+        xb_api.emit_set_health_objectives(
+            mut acts,
+            0u64,
+            "hp",
+            xb_api.HEALTH_RENDER_HEARTS,
+            "HP",
+            "red",
+            "hp_belowname",
+            xb_api.HEALTH_RENDER_HEARTS,
+            "HP",
+        )
+        apply_plugin_actions(mut srv, acts)
+        let _ = test_drain_packets(hub, alice)
+        let _ = test_drain_packets(hub, bob)
+
+        // Non-plugin regen + absorption mutation picked up by tick-loop sync helper.
+        if srv.sessions.remove(alice.raw) is .Some(s) {
+            s.vitals.health = 16.2f32
+            s.vitals.absorption = 4.0f32
+            srv.sessions.insert(alice.raw, move s)
+        }
+        sync_health_scores_all(mut srv)
+        let _ = test_drain_packets(hub, alice)
+        let b_scores = hs_test_decode_scores(test_drain_packets(hub, bob).view_of())
+        assert b_scores.len() == 2u64
+        assert b_scores[0].0 == "Alice" && b_scores[0].1 == "hp" && b_scores[0].2 == 21
+        assert b_scores[1].0 == "Alice" && b_scores[1].1 == "hp_belowname" && b_scores[1].2 == 21
+
+        // Repeat sync without change emits zero packets.
+        sync_health_scores_all(mut srv)
+        assert test_drain_packets(hub, alice).is_empty()
+        assert test_drain_packets(hub, bob).is_empty()
+
+        // Role transition: Alice -> spectator with cleared health slots, then back to player with integer tab.
+        let to_spec: Vec<xb_api.PluginAction> = []
+        to_spec.push(.SetGamemode { target: alice.raw, gamemode: 3u8 })
+        xb_api.emit_set_health_objectives(
+            mut to_spec,
+            alice.raw,
+            "",
+            xb_api.HEALTH_RENDER_INTEGER,
+            "",
+            "",
+            "",
+            xb_api.HEALTH_RENDER_INTEGER,
+            "",
+        )
+        apply_plugin_actions(mut srv, to_spec)
+        let spec_slots = hs_test_decode_display_slots(test_drain_packets(hub, alice).view_of())
+        assert hs_test_has_display(spec_slots.view_of(), 0, "")
+        assert hs_test_has_display(spec_slots.view_of(), 2, "")
+        assert !hs_test_has_slot(spec_slots.view_of(), 1)
+        let _ = test_drain_packets(hub, bob)
+
+        let to_player: Vec<xb_api.PluginAction> = []
+        to_player.push(.SetGamemode { target: alice.raw, gamemode: 0u8 })
+        xb_api.emit_set_health_objectives(
+            mut to_player,
+            alice.raw,
+            "hp",
+            xb_api.HEALTH_RENDER_INTEGER,
+            "HP",
+            "red",
+            "hp_belowname",
+            xb_api.HEALTH_RENDER_HEARTS,
+            "HP",
+        )
+        apply_plugin_actions(mut srv, to_player)
+        let back_pkts = test_drain_packets(hub, alice)
+        let back_slots = hs_test_decode_display_slots(back_pkts.view_of())
+        assert hs_test_has_display(back_slots.view_of(), 0, "hp")
+        assert hs_test_has_display(back_slots.view_of(), 2, "hp_belowname")
+        assert !hs_test_has_slot(back_slots.view_of(), 1)
+        let back_objs = hs_test_decode_objectives(back_pkts.view_of())
+        assert back_objs.len() == 2u64
+        assert back_objs[0].0 == "hp" && back_objs[0].1 == 0i8 && back_objs[0].2 == 0
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}

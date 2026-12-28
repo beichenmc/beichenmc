@@ -123,17 +123,83 @@ priv fn pop_history(mut ctx: xb_api.HotPluginContext, key: str) -> Option<str> {
     .Some(last)
 }
 
+priv const MAX_WORLD_EDIT_BATCH_LEN: u64 = 65536u64
+
+priv fn builder_world_name(ctx: xb_api.HotPluginContext) -> str {
+    let w = ctx.world_name.trim()
+    if w.is_empty() {
+        xb_api.own_str("world")
+    } else {
+        xb_api.own_str(w)
+    }
+}
+
+priv fn is_all_ascii_digits(s: str) -> bool {
+    if s.is_empty() {
+        return false
+    }
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b < 48u8 || b > 57u8 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn builder_block_spec(id: u32) -> Option<str> {
+    let name = block_name_from_id(id)
+    if is_all_ascii_digits(name) {
+        return .None
+    }
+    if name.contains(":") {
+        .Some(xb_api.own_str(name))
+    } else {
+        .Some(xb_api.own_str("minecraft:$name"))
+    }
+}
+
+priv fn emit_block_batch(mut ctx: xb_api.HotPluginContext, move blocks: Vec<xb_api.WorldEditBlock>) {
+    if blocks.is_empty() {
+        return
+    }
+    let world = builder_world_name(ctx)
+    if blocks.len() <= MAX_WORLD_EDIT_BATCH_LEN {
+        ctx.emit_world_edit(.Batch { world, blocks })
+        return
+    }
+    let offset: u64 = 0u64
+    let total = blocks.len()
+    while offset < total {
+        let end = offset + MAX_WORLD_EDIT_BATCH_LEN
+        if end > total {
+            end = total
+        }
+        let chunk: Vec<xb_api.WorldEditBlock> = Vec.with_capacity(end - offset)
+        for i in offset..end {
+            chunk.push(xb_api.WorldEditBlock.owned(blocks[i]))
+        }
+        ctx.emit_world_edit(.Batch { world: xb_api.own_str(world), blocks: chunk })
+        offset = end
+    }
+}
+
 /// Applies all diffs in `batch`, pushes it to `undo:<lower>`, and clears `redo:<lower>`.
 pub fn commit_batch(mut ctx: xb_api.HotPluginContext, lower: str, batch: EditBatch) -> u64 {
     let n = batch.diffs.len()
     if n == 0u64 {
         return 0u64
     }
+    let blocks: Vec<xb_api.WorldEditBlock> = Vec.with_capacity(n)
     for i in 0u64..n {
         let d = batch.diffs[i]
         set_known_block(mut ctx, d.x, d.y, d.z, d.next)
-        ctx.emit_set_block(d.x, d.y, d.z, d.next)
+        match builder_block_spec(d.next) {
+            .Some(spec) => blocks.push(xb_api.WorldEditBlock { x: d.x, y: d.y, z: d.z, block: spec }),
+            .None => ctx.emit_set_block(d.x, d.y, d.z, d.next),
+        }
     }
+    emit_block_batch(mut ctx, move blocks)
     let encoded = serialize_batch(batch)
     push_history(mut ctx, undo_list_key(lower), encoded)
     let _ = ctx.lists.remove(redo_list_key(lower))
@@ -820,14 +886,19 @@ priv fn cmd_undo(mut ctx: xb_api.HotPluginContext, lower: str, args: [str]) {
             .None => break,
         }
         let diffs = deserialize_batch(entry)
+        let blocks: Vec<xb_api.WorldEditBlock> = Vec.with_capacity(diffs.len())
         let i = diffs.len()
         while i > 0u64 {
             i -= 1u64
             let d = diffs[i]
             set_known_block(mut ctx, d.x, d.y, d.z, d.prev)
-            ctx.emit_set_block(d.x, d.y, d.z, d.prev)
+            match builder_block_spec(d.prev) {
+                .Some(spec) => blocks.push(xb_api.WorldEditBlock { x: d.x, y: d.y, z: d.z, block: spec }),
+                .None => ctx.emit_set_block(d.x, d.y, d.z, d.prev),
+            }
             undone_blocks += 1u64
         }
+        emit_block_batch(mut ctx, move blocks)
         push_history(mut ctx, rkey, entry)
         undone_steps += 1u64
     }
@@ -861,12 +932,17 @@ priv fn cmd_redo(mut ctx: xb_api.HotPluginContext, lower: str, args: [str]) {
             .None => break,
         }
         let diffs = deserialize_batch(entry)
+        let blocks: Vec<xb_api.WorldEditBlock> = Vec.with_capacity(diffs.len())
         for i in 0u64..diffs.len() {
             let d = diffs[i]
             set_known_block(mut ctx, d.x, d.y, d.z, d.next)
-            ctx.emit_set_block(d.x, d.y, d.z, d.next)
+            match builder_block_spec(d.next) {
+                .Some(spec) => blocks.push(xb_api.WorldEditBlock { x: d.x, y: d.y, z: d.z, block: spec }),
+                .None => ctx.emit_set_block(d.x, d.y, d.z, d.next),
+            }
             redone_blocks += 1u64
         }
+        emit_block_batch(mut ctx, move blocks)
         push_history(mut ctx, ukey, entry)
         redone_steps += 1u64
     }

@@ -1,0 +1,2232 @@
+/// Cross-dimension transitions, Nether/End portal frame detection and linking,
+/// collision-free portal placement, 10-tick player portal cooldown handling,
+/// respawn resolution (beds, anchors, forced spawnpoints), End credits helpers,
+/// and Ender Pearl landing effects.
+namespace xb_server
+
+pub const DT_PLAYER_PORTAL_COOLDOWN_TICKS: u32 = 10u32
+// `xb_survival.PORTAL_COOLDOWN_TICKS` is 300 for non-players; player cooldowns
+// (0..=10) are stored in the same `PortalTracker` entry shifted by +290 so
+// existing non-player ticking and hot-restart serialization remain compatible.
+priv const DT_PORTAL_COOLDOWN_OFFSET: u32 = 290u32
+
+pub const DT_REL_DELTA: i32 = xb_proto.REL_DELTA_X
+    | xb_proto.REL_DELTA_Y
+    | xb_proto.REL_DELTA_Z
+    | xb_proto.REL_ROTATE_DELTA
+pub const DT_REL_ROTATION: i32 = xb_proto.REL_Y_ROT | xb_proto.REL_X_ROT
+pub const DT_REL_NETHER_PORTAL: i32 = DT_REL_DELTA | DT_REL_ROTATION
+pub const DT_REL_END_PORTAL_ENTRY: i32 = DT_REL_DELTA | xb_proto.REL_X_ROT
+pub const DT_REL_ENDER_PEARL: i32 = DT_REL_ROTATION
+
+pub const DT_LEVEL_EVENT_PORTAL_TRAVEL: i32 = 1032
+pub const DT_GAME_EVENT_NO_RESPAWN_BLOCK: u8 = 0u8
+pub const DT_GAME_EVENT_WIN_GAME: u8 = 4u8
+pub const DT_GAME_EVENT_CHUNKS_LOAD_START: u8 = 13u8
+
+priv const DT_PORTAL_KIND_MASK: u8 = 0x07u8
+priv const DT_PORTAL_FLAG_SEEN_CREDITS: u8 = 0x40u8
+priv const DT_PORTAL_FLAG_WON_GAME: u8 = 0x80u8
+priv const DT_PORTAL_FLAGS_MASK: u8 = 0xC0u8
+
+priv const DT_WORLD_BORDER_LIM: f64 = 29999984.0
+priv const DT_WORLD_BORDER_EPS: f64 = 9.999999747378752e-6
+priv const DT_PLAYER_WIDTH: f64 = 0.6
+priv const DT_PLAYER_HALF_W: f64 = 0.3
+priv const DT_PLAYER_HEIGHT: f64 = 1.8
+priv const DT_NETHER_LOGICAL_MAX_Y: i32 = 127
+priv const DT_OVERWORLD_LOGICAL_MAX_Y: i32 = 319
+priv const DT_PORTAL_CREATE_RADIUS: i32 = 16
+priv const DT_PI_F64: f64 = 3.141592653589793
+
+// ---------------------------------------------------------------------------
+// Player portal cooldown (10 ticks) and credits/won-game session flags
+// ---------------------------------------------------------------------------
+
+/// Remaining portal cooldown in ticks (`0..=10`) for a player entity.
+pub fn dt_player_portal_cooldown(srv: ServerState, entity_id_u32: u32) -> u32 {
+    let raw = srv.stage10.portal_tracker.cooldown_remaining(entity_id_u32)
+    if raw > DT_PORTAL_COOLDOWN_OFFSET {
+        raw - DT_PORTAL_COOLDOWN_OFFSET
+    } else {
+        0u32
+    }
+}
+
+/// Remaining portal cooldown in ticks (`0..=10`) as `i32` for wire/NBT fields.
+pub fn dt_player_portal_cooldown_i32(srv: ServerState, entity_id_u32: u32) -> i32 {
+    dt_player_portal_cooldown(srv, entity_id_u32).cast_signed()
+}
+
+/// Live portal cooldown (`0..=10` for players, `0..=300` for non-players).
+pub fn dt_entity_portal_cooldown_i32(srv: ServerState, eid: i32) -> i32 {
+    let ueid = eid.cast_unsigned()
+    if find_conn_by_entity_id(srv, eid).is_some() {
+        dt_player_portal_cooldown_i32(srv, ueid)
+    } else {
+        srv.stage10.portal_tracker.cooldown_remaining(ueid).cast_signed()
+    }
+}
+
+/// Starts the 10-tick post-transfer or in-portal refresh cooldown for a player.
+priv fn dt_set_player_portal_cooldown(mut srv: ServerState, entity_id_u32: u32) {
+    srv.stage10.portal_tracker.apply_cooldown(entity_id_u32)
+}
+
+/// Decrements a player's portal cooldown at the start of the tick.
+/// Returns `true` when the player is still on cooldown after decrementing.
+priv fn dt_decay_player_cooldown(mut srv: ServerState, entity_id_u32: u32) -> bool {
+    let raw = srv.stage10.portal_tracker.cooldown_remaining(entity_id_u32)
+    if raw == 0u32 {
+        return false
+    }
+    if raw <= DT_PORTAL_COOLDOWN_OFFSET {
+        srv.stage10.portal_tracker.reset_entity(entity_id_u32)
+        return false
+    }
+    let _ = srv.stage10.portal_tracker.tick_entity(entity_id_u32, .Outside)
+    let after = srv.stage10.portal_tracker.cooldown_remaining(entity_id_u32)
+    if after <= DT_PORTAL_COOLDOWN_OFFSET {
+        srv.stage10.portal_tracker.reset_entity(entity_id_u32)
+        return false
+    }
+    true
+}
+
+priv fn dt_portal_flags_of(s10: Stage10State, conn_raw: u64) -> u8 {
+    match s10.portal_pos_cache.lookup(conn_raw) {
+        .Some(ent) => ent.4 & DT_PORTAL_FLAGS_MASK,
+        .None => 0u8,
+    }
+}
+
+/// Whether the player has already seen the End credits in this session.
+pub fn dt_player_seen_credits(srv: ServerState, conn_raw: u64) -> bool {
+    (dt_portal_flags_of(srv.stage10, conn_raw) & DT_PORTAL_FLAG_SEEN_CREDITS) != 0u8
+}
+
+/// Whether the player is currently awaiting credits return (`PERFORM_RESPAWN`).
+pub fn dt_player_won_game(srv: ServerState, conn_raw: u64) -> bool {
+    (dt_portal_flags_of(srv.stage10, conn_raw) & DT_PORTAL_FLAG_WON_GAME) != 0u8
+}
+
+priv fn dt_set_player_portal_flags(
+    mut srv: ServerState,
+    conn_raw: u64,
+    seen: bool,
+    won: bool,
+) {
+    let flags: u8 = 0u8
+    if seen {
+        flags = flags | DT_PORTAL_FLAG_SEEN_CREDITS
+    }
+    if won {
+        flags = flags | DT_PORTAL_FLAG_WON_GAME
+    }
+    match srv.stage10.portal_pos_cache.lookup(conn_raw) {
+        .Some(ent) => {
+            let next_byte = (ent.4 & DT_PORTAL_KIND_MASK) | flags
+            srv.stage10.portal_pos_cache.insert(conn_raw, (ent.0, ent.1, ent.2, ent.3, next_byte, ent.5))
+        },
+        .None => {
+            let prev_gen = srv.stage10.portal_cache_gen.wrapping_sub(1u64)
+            srv.stage10.portal_pos_cache.insert(conn_raw, (0i32, 0i32, 0i32, 255u8, flags, prev_gen))
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Pure rotation, velocity, border, and scaling helpers
+// ---------------------------------------------------------------------------
+
+priv fn dt_abs_rotation(
+    cur_yaw: f32,
+    cur_pitch: f32,
+    yaw: f32,
+    pitch: f32,
+    relatives: i32,
+) -> (f32, f32) {
+    let base_yaw = if (relatives & xb_proto.REL_Y_ROT) != 0 { cur_yaw } else { 0.0f32 }
+    let base_pitch = if (relatives & xb_proto.REL_X_ROT) != 0 { cur_pitch } else { 0.0f32 }
+    (base_yaw + yaw, xb_math.clamp_f32(base_pitch + pitch, -90.0f32, 90.0f32))
+}
+
+priv fn dt_rotate_delta(vx: f64, vy: f64, vz: f64, degrees: f32) -> (f64, f64, f64) {
+    if degrees == 0.0f32 {
+        return (vx, vy, vz)
+    }
+    let rad = degrees.to_f64() * (DT_PI_F64 / 180.0)
+    let c = xb_math.cos(rad).to_f64()
+    let s = xb_math.sin(rad).to_f64()
+    (vx * c + vz * s, vy, vz * c - vx * s)
+}
+
+priv fn dt_border_bounds(wb: xb_rules.WorldBorder, tick: u64) -> (f64, f64, f64, f64) {
+    let half = wb.current_size(tick) * 0.5
+    let min_x = xb_math.clamp_finite_f64(wb.center_x - half, -DT_WORLD_BORDER_LIM, DT_WORLD_BORDER_LIM)
+    let max_x = xb_math.clamp_finite_f64(wb.center_x + half, -DT_WORLD_BORDER_LIM, DT_WORLD_BORDER_LIM)
+    let min_z = xb_math.clamp_finite_f64(wb.center_z - half, -DT_WORLD_BORDER_LIM, DT_WORLD_BORDER_LIM)
+    let max_z = xb_math.clamp_finite_f64(wb.center_z + half, -DT_WORLD_BORDER_LIM, DT_WORLD_BORDER_LIM)
+    (min_x, min_z, max_x, max_z)
+}
+
+priv fn dt_border_within_xz(wb: xb_rules.WorldBorder, tick: u64, x: f64, z: f64) -> bool {
+    let (x0, z0, x1, z1) = dt_border_bounds(wb, tick)
+    x >= x0 && x < x1 && z >= z0 && z < z1
+}
+
+priv fn dt_border_clamp_pos(
+    wb: xb_rules.WorldBorder,
+    tick: u64,
+    x: f64,
+    y: f64,
+    z: f64,
+) -> xb_math.BlockPos {
+    let (x0, z0, x1, z1) = dt_border_bounds(wb, tick)
+    let hi_x = if x1 - DT_WORLD_BORDER_EPS > x0 { x1 - DT_WORLD_BORDER_EPS } else { x0 }
+    let hi_z = if z1 - DT_WORLD_BORDER_EPS > z0 { z1 - DT_WORLD_BORDER_EPS } else { z0 }
+    let cx = xb_math.clamp_finite_f64(x, x0, hi_x)
+    let cz = xb_math.clamp_finite_f64(z, z0, hi_z)
+    xb_math.BlockPos.new(floor_to_i32(cx), floor_to_i32(y), floor_to_i32(cz))
+}
+
+/// Scales `(x, y, z)` between Overworld and Nether (8:1), preserving `y` and
+/// clamping XZ inside the destination world border at `tick`.
+priv fn dt_scale_nether_exit(
+    wb: xb_rules.WorldBorder,
+    tick: u64,
+    scale: f64,
+    x: f64,
+    y: f64,
+    z: f64,
+) -> xb_math.BlockPos {
+    dt_border_clamp_pos(wb, tick, x * scale, y, z * scale)
+}
+
+// ---------------------------------------------------------------------------
+// Block predicates and axis-aware Nether portal frame helpers
+// ---------------------------------------------------------------------------
+
+priv fn dt_portal_state_for_axis(srv: ServerState, axis_x: bool) -> u32 {
+    let want = if axis_x { "x" } else { "z" }
+    s6_state_with_prop(srv, srv.stage10.nether_portal_state_id, "axis", want)
+        ?? srv.stage10.nether_portal_state_id
+}
+
+priv fn dt_state_is_nether_portal(srv: ServerState, st: u32) -> bool {
+    if st == 0u32 {
+        return false
+    }
+    if st == srv.stage10.nether_portal_state_id {
+        return true
+    }
+    s6_state_name_is(srv, st, "minecraft:nether_portal")
+}
+
+priv fn dt_state_portal_axis(srv: ServerState, st: u32) -> Option<bool> {
+    if !dt_state_is_nether_portal(srv, st) {
+        return .None
+    }
+    match s6_prop_value(srv, st, "axis") {
+        .Some(a) => if a == "z" { .Some(false) } else { .Some(true) },
+        .None => .Some(true),
+    }
+}
+
+priv fn dt_state_is_portal_empty(srv: ServerState, st: u32) -> bool {
+    if st == 0u32 || st == srv.stage6.blocks.ids.air || st == srv.stage10.fire_state_id {
+        return true
+    }
+    if dt_state_is_nether_portal(srv, st) {
+        return true
+    }
+    let name = s6_block_name_for_state(srv, st)
+    name == "minecraft:air"
+        || name == "minecraft:cave_air"
+        || name == "minecraft:void_air"
+        || name == "minecraft:fire"
+        || name == "minecraft:soul_fire"
+}
+
+priv fn dt_state_is_obsidian(srv: ServerState, st: u32) -> bool {
+    if st == 0u32 {
+        return false
+    }
+    if st == srv.stage10.obsidian_state_id {
+        return true
+    }
+    s6_state_name_is(srv, st, "minecraft:obsidian")
+}
+
+priv fn dt_state_is_solid(srv: ServerState, st: u32) -> bool {
+    if st == 0u32 || st == srv.stage6.blocks.ids.air {
+        return false
+    }
+    srv.stage6.blocks.legacy_solid(st)
+}
+
+priv fn dt_state_can_portal_replace(srv: ServerState, st: u32) -> bool {
+    if st == 0u32 || st == srv.stage6.blocks.ids.air || st == srv.stage10.fire_state_id {
+        return true
+    }
+    let meta = srv.stage6.blocks.meta(st)
+    if meta.is_air {
+        return true
+    }
+    if meta.liquid {
+        return false
+    }
+    let name = s6_block_name_for_state(srv, st)
+    if name == "minecraft:water" || name == "minecraft:lava" {
+        return false
+    }
+    if name == "minecraft:fire"
+        || name == "minecraft:soul_fire"
+        || name == "minecraft:short_grass"
+        || name == "minecraft:tall_grass"
+        || name == "minecraft:grass"
+        || name == "minecraft:fern"
+        || name == "minecraft:large_fern"
+        || name == "minecraft:dead_bush"
+        || name == "minecraft:snow"
+        || name == "minecraft:vine"
+    {
+        return true
+    }
+    meta.replaceable
+}
+
+priv fn dt_step_horiz(axis_x: bool, n: i32) -> (i32, i32) {
+    if axis_x { (n, 0i32) } else { (0i32, n) }
+}
+
+priv fn dt_dist_to_frame_edge(
+    srv: ServerState,
+    pos: xb_math.BlockPos,
+    dx: i32,
+    dz: i32,
+) -> i32 {
+    let cur = pos
+    for width in 0i32..=xb_survival.NETHER_PORTAL_MAX_WIDTH {
+        let st = srv.world.get_block(cur)
+        if !dt_state_is_portal_empty(srv, st) {
+            if dt_state_is_obsidian(srv, st) {
+                return width
+            }
+            break
+        }
+        let below = srv.world.get_block(cur.offset(0, -1, 0))
+        if !dt_state_is_obsidian(srv, below) {
+            break
+        }
+        cur = cur.offset(dx, 0, dz)
+    }
+    0i32
+}
+
+/// Detects a complete obsidian frame around `pos` along `axis_x`.
+/// Returns `(bottom_left, width, height, existing_portal_blocks)`.
+priv fn dt_detect_frame_axis(
+    srv: ServerState,
+    min_y: i32,
+    pos: xb_math.BlockPos,
+    axis_x: bool,
+) -> Option<(xb_math.BlockPos, i32, i32, i32)> {
+    let (dx, dz) = dt_step_horiz(axis_x, 1i32)
+    let bound_y = if pos.y - xb_survival.NETHER_PORTAL_MAX_HEIGHT > min_y {
+        pos.y - xb_survival.NETHER_PORTAL_MAX_HEIGHT
+    } else {
+        min_y
+    }
+    let cur = pos
+    while cur.y > bound_y && dt_state_is_portal_empty(srv, srv.world.get_block(cur.offset(0, -1, 0))) {
+        cur = cur.offset(0, -1, 0)
+    }
+    let edge = dt_dist_to_frame_edge(srv, cur, -dx, -dz) - 1i32
+    if edge < 0i32 {
+        return .None
+    }
+    let bottom_left = cur.offset(-dx * edge, 0, -dz * edge)
+    let width = dt_dist_to_frame_edge(srv, bottom_left, dx, dz)
+    if width < xb_survival.NETHER_PORTAL_MIN_WIDTH || width > xb_survival.NETHER_PORTAL_MAX_WIDTH {
+        return .None
+    }
+    let portal_blocks: i32 = 0i32
+    let height: i32 = 0i32
+    for h in 0i32..xb_survival.NETHER_PORTAL_MAX_HEIGHT {
+        let left_p = bottom_left.offset(-dx, h, -dz)
+        let right_p = bottom_left.offset(dx * width, h, dz * width)
+        if !dt_state_is_obsidian(srv, srv.world.get_block(left_p))
+            || !dt_state_is_obsidian(srv, srv.world.get_block(right_p))
+        {
+            break
+        }
+        let row_ok = for col in 0i32..width {
+            let cell = bottom_left.offset(dx * col, h, dz * col)
+            let st = srv.world.get_block(cell)
+            if !dt_state_is_portal_empty(srv, st) {
+                break false
+            }
+            if dt_state_is_nether_portal(srv, st) {
+                portal_blocks += 1i32
+            }
+        } else {
+            true
+        }
+        if !row_ok {
+            break
+        }
+        height = h + 1i32
+    }
+    if height < xb_survival.NETHER_PORTAL_MIN_HEIGHT || height > xb_survival.NETHER_PORTAL_MAX_HEIGHT {
+        return .None
+    }
+    for col in 0i32..width {
+        let top_p = bottom_left.offset(dx * col, height, dz * col)
+        if !dt_state_is_obsidian(srv, srv.world.get_block(top_p)) {
+            return .None
+        }
+    }
+    .Some((bottom_left, width, height, portal_blocks))
+}
+
+priv fn dt_detect_empty_frame(
+    srv: ServerState,
+    pos: xb_math.BlockPos,
+) -> Option<(xb_math.BlockPos, i32, i32, bool)> {
+    let dim = dim_of_code(srv.active_dim)
+    if !pe_dim_is_normal(srv, dim) && !pe_dim_is_nether(srv, dim) { return .None }
+    let min_y = srv.light.min_y()
+    let axis_x = true
+    let found: Option<(xb_math.BlockPos, i32, i32, i32)> = match dt_detect_frame_axis(srv, min_y, pos, true) {
+        .Some(f) if f.3 == 0i32 => .Some(f),
+        _ => {
+            axis_x = false
+            match dt_detect_frame_axis(srv, min_y, pos, false) {
+                .Some(f2) if f2.3 == 0i32 => .Some(f2),
+                _ => .None,
+            }
+        },
+    }
+    match found {
+        .Some((bl, width, height, _)) => .Some((bl, width, height, axis_x)),
+        .None => .None,
+    }
+}
+
+priv fn dt_fill_portal_frame(
+    mut srv: ServerState,
+    bl: xb_math.BlockPos,
+    width: i32,
+    height: i32,
+    axis_x: bool,
+    portal_sid: u32,
+) -> u32 needs { xb_net.NetTransport } {
+    let (dx, dz) = dt_step_horiz(axis_x, 1i32)
+    let placed: u32 = 0u32
+    for row in 0i32..height {
+        for col in 0i32..width {
+            let p = bl.offset(dx * col, row, dz * col)
+            dt_set_block_keep_bedrock(mut srv, p, portal_sid)
+            placed += 1u32
+        }
+    }
+    placed
+}
+
+priv fn dt_ignition_fire(srv: ServerState, state: u32) -> bool {
+    s6_state_name_is(srv, state, "minecraft:fire") || s6_state_name_is(srv, state, "minecraft:soul_fire")
+}
+
+/// Validates an empty obsidian Nether portal frame around `pos`, dispatches
+/// `HOT_EVENT_PORTAL_CREATE` before filling any block, and fills only if allowed.
+pub fn dt_ignite_portal_at_fire_checked(
+    mut srv: ServerState,
+    pos: xb_math.BlockPos,
+) -> u32 needs { xb_net.NetTransport, xb_plugins.HotLoader } {
+    let .Some((bl, width, height, axis_x)) = dt_detect_empty_frame(srv, pos) else {
+        return 0u32
+    }
+    let portal_sid = dt_portal_state_for_axis(srv, axis_x)
+    if !srv.hot_plugins.is_empty() {
+        let source_dim = dim_of_code(srv.active_dim)
+        let portal_name = pe_block_name_for_portal_state(srv, portal_sid, 1u8)
+        let dec = pe_dispatch_portal_create(mut srv, source_dim, pos, portal_sid, portal_name)
+        if dec is .Cancel { .. } || dim_of_code(srv.active_dim) != source_dim
+            || !dt_ignition_fire(srv, srv.world.get_block(pos)) {
+            return 0u32
+        }
+        // Guest actions can remove or reshape the frame while deciding.
+        let .Some((base, w, h, axis)) = dt_detect_empty_frame(srv, pos) else { return 0u32 }
+        if base != bl || w != width || h != height || axis != axis_x { return 0u32 }
+    }
+    dt_fill_portal_frame(mut srv, bl, width, height, axis_x, portal_sid)
+}
+
+// ---------------------------------------------------------------------------
+// Nether portal search, creation, rectangle matching, and collision placement
+// ---------------------------------------------------------------------------
+
+priv fn dt_ensure_chunk_square(
+    mut srv: ServerState,
+    dim: xb_survival.SurvivalDim,
+    cx0: i32,
+    cx1: i32,
+    cz0: i32,
+    cz1: i32,
+) needs { std.sys.Fs, xb_net.NetTransport } {
+    let code = ml_dim_code(dim)
+    loop (cx: i32 = cx0) {
+        if cx > cx1 {
+            break
+        }
+        loop (cz: i32 = cz0) {
+            if cz > cz1 {
+                break
+            }
+            let cp = xb_math.ChunkPos.new(cx, cz)
+            if code == 0u8 {
+                ensure_chunk_loaded(mut srv, cp)
+            } else {
+                dim_ensure_chunk(mut srv, code, cp)
+            }
+            continue(cz + 1i32)
+        }
+        continue(cx + 1i32)
+    }
+}
+
+/// Read cold portal records without generating the entire Overworld search square.
+/// Resident chunks are authoritative, including block writes not yet flushed to POI.
+priv fn dt_load_portal_records(
+    mut srv: ServerState,
+    approx: xb_math.BlockPos,
+    radius: i32,
+) needs { std.sys.Fs } {
+    if srv.active_dim >= MANAGED_SLOT_MIN { return }
+    let root = match srv.anvil {
+        .Some(store) => store.root_dir.clone(),
+        .None => return,
+    }
+    let layout = xb_anvil.WorldLayout.resolve(root) catch {
+        err => {
+            srv.log_line("portal POI layout: ${std.text.show(err)}")
+            return
+        },
+    }
+    let code = srv.active_dim
+    for cx in ((approx.x - radius) >> 4)..=((approx.x + radius) >> 4) {
+        for cz in ((approx.z - radius) >> 4)..=((approx.z + radius) >> 4) {
+            let cp = xb_math.ChunkPos.new(cx, cz)
+            if !srv.world.contains_chunk(cp) && !srv.stage6.poi_records.contains(cp.pack_long()) {
+                pl_poi_load_chunk(mut srv, layout, code, cp)
+            }
+        }
+    }
+}
+priv fn dt_find_closest_nether_portal(
+    srv: ServerState,
+    approx: xb_math.BlockPos,
+    radius: i32,
+    wb: xb_rules.WorldBorder,
+    tick: u64,
+) -> Option<xb_math.BlockPos> {
+    let r = if radius < 0i32 { 0i32 } else { radius }
+    let min_x = approx.x.to_i64() - r.to_i64()
+    let max_x = approx.x.to_i64() + r.to_i64()
+    let min_z = approx.z.to_i64() - r.to_i64()
+    let max_z = approx.z.to_i64() + r.to_i64()
+    let cmin_x = (min_x >> 4).to_i32()
+    let cmax_x = (max_x >> 4).to_i32()
+    let cmin_z = (min_z >> 4).to_i32()
+    let cmax_z = (max_z >> 4).to_i32()
+
+    let found = false
+    let best_x = approx.x
+    let best_y = approx.y
+    let best_z = approx.z
+    let best_dist_sq: i64 = std.i64.MAX
+
+    loop (cx: i32 = cmin_x) {
+        if cx > cmax_x {
+            break
+        }
+        loop (cz: i32 = cmin_z) {
+            if cz > cmax_z {
+                break
+            }
+            let cpos = xb_math.ChunkPos.new(cx, cz)
+            if srv.world.chunks.get_view(cpos.pack_long()) is .Some(col) {
+                let cx0 = cpos.min_block_x().to_i64()
+                let cz0 = cpos.min_block_z().to_i64()
+                for si in 0..col.sections.len() {
+                    let sec = col.sections[si]
+                    if sec.has_only_air() {
+                        continue
+                    }
+                    let possible = sec.blocks.palette_len() == 0u64
+                    for pi in 0..sec.blocks.palette_len() {
+                        if sec.blocks.palette_entry(pi) is .Some(st) && dt_state_is_nether_portal(srv, st) {
+                            possible = true
+                            break
+                        }
+                    }
+                    if !possible { continue }
+                    let base_sy = col.min_y + (si.to_i32() * 16i32)
+                    for ly in 0..16 {
+                        let wy = base_sy + ly.to_i32()
+                        for lz in 0..16 {
+                            let wz = cz0 + lz.to_i64()
+                            if wz < min_z || wz > max_z {
+                                continue
+                            }
+                            for lx in 0..16 {
+                                let wx = cx0 + lx.to_i64()
+                                if wx < min_x || wx > max_x {
+                                    continue
+                                }
+                                let st = sec.get_block(lx, ly, lz)
+                                if !dt_state_is_nether_portal(srv, st) {
+                                    continue
+                                }
+                                if !dt_border_within_xz(wb, tick, wx.to_f64(), wz.to_f64()) {
+                                    continue
+                                }
+                                let dx = wx - approx.x.to_i64()
+                                let dy = wy.to_i64() - approx.y.to_i64()
+                                let dz = wz - approx.z.to_i64()
+                                let dsq = dx * dx + dy * dy + dz * dz
+                                if !found || dsq < best_dist_sq || (dsq == best_dist_sq && wy < best_y) {
+                                    found = true
+                                    best_dist_sq = dsq
+                                    best_x = wx.to_i32()
+                                    best_y = wy
+                                    best_z = wz.to_i32()
+                                }
+                            }
+                        }
+                    }
+                }
+            } else if srv.stage6.poi_records.get_view(cpos.pack_long()) is .Some(records) {
+                let keys = records.keys_view()
+                for i in 0..keys.len() {
+                    if records.lookup(keys[i]) != .Some(pl_poi_type_code("minecraft:nether_portal")) { continue }
+                    let p = xb_math.BlockPos.unpack_long(keys[i])
+                    let dx = p.x.to_i64() - approx.x.to_i64()
+                    let dz = p.z.to_i64() - approx.z.to_i64()
+                    if p.x.to_i64() < min_x || p.x.to_i64() > max_x || p.z.to_i64() < min_z || p.z.to_i64() > max_z
+                        || !dt_border_within_xz(wb, tick, p.x.to_f64(), p.z.to_f64()) { continue }
+                    let dy = p.y.to_i64() - approx.y.to_i64()
+                    let dsq = dx * dx + dy * dy + dz * dz
+                    if !found || dsq < best_dist_sq || (dsq == best_dist_sq && p.y < best_y) {
+                        found = true
+                        best_dist_sq = dsq
+                        best_x = p.x
+                        best_y = p.y
+                        best_z = p.z
+                    }
+                }
+            }
+            continue(cz + 1i32)
+        }
+        continue(cx + 1i32)
+    }
+    if found {
+        .Some(xb_math.BlockPos.new(best_x, best_y, best_z))
+    } else {
+        .None
+    }
+}
+
+priv fn dt_column_motion_blocking_y(
+    srv: ServerState,
+    x: i32,
+    z: i32,
+    min_y: i32,
+    max_y: i32,
+) -> i32 {
+    let cpos = xb_math.ChunkPos.new(x >> 4, z >> 4)
+    let .Some(col) = srv.world.chunks.get_view(cpos.pack_long()) else {
+        return min_y
+    }
+    let lx = (x & 15i32).to_u64()
+    let lz = (z & 15i32).to_u64()
+    let nsec = col.sections.len()
+    loop (si: u64 = nsec) {
+        if si == 0u64 {
+            break
+        }
+        let idx = si - 1u64
+        let sec = col.sections[idx]
+        if !sec.has_only_air() {
+            let base_y = col.min_y + (idx.to_i32() * 16i32)
+            loop (ly: i32 = 15i32) {
+                if ly < 0i32 {
+                    break
+                }
+                let wy = base_y + ly
+                if wy <= max_y && wy >= min_y {
+                    let st = sec.get_block(lx, ly.to_u64(), lz)
+                    if !srv.stage6.blocks.meta(st).is_air {
+                        return wy + 1i32
+                    }
+                }
+                continue(ly - 1i32)
+            }
+        }
+        continue(idx)
+    }
+    min_y
+}
+
+priv fn dt_can_host_frame(
+    srv: ServerState,
+    origin: xb_math.BlockPos,
+    axis_x: bool,
+    offset: i32,
+) -> bool {
+    let (fx, fz) = dt_step_horiz(axis_x, 1i32)
+    let (cx, cz) = if axis_x { (0i32, 1i32) } else { (1i32, 0i32) }
+    for width in -1i32..3i32 {
+        for height in -1i32..4i32 {
+            let p = xb_math.BlockPos.new(
+                origin.x + fx * width + cx * offset,
+                origin.y + height,
+                origin.z + fz * width + cz * offset,
+            )
+            let st = srv.world.get_block(p)
+            if height < 0i32 && !dt_state_is_solid(srv, st) {
+                return false
+            }
+            if height >= 0i32 && !dt_state_can_portal_replace(srv, st) {
+                return false
+            }
+        }
+    }
+    true
+}
+
+priv fn dt_spiral_columns(center: xb_math.BlockPos, radius: i32) -> Vec<xb_math.BlockPos> {
+    let out: Vec<xb_math.BlockPos> = []
+    let cursor = xb_math.BlockPos.new(center.x, center.y, center.z + 1i32)
+    let legs = 4i32 * radius
+    let leg: i32 = -1i32
+    let leg_size: i32 = 0i32
+    let leg_index: i32 = 0i32
+    loop {
+        let dir_idx = (leg + 4i32) % 4i32
+        let (dx, dz) = if dir_idx == 0i32 {
+            (1i32, 0i32)
+        } else if dir_idx == 1i32 {
+            (0i32, 1i32)
+        } else if dir_idx == 2i32 {
+            (-1i32, 0i32)
+        } else {
+            (0i32, -1i32)
+        }
+        cursor = xb_math.BlockPos.new(cursor.x + dx, cursor.y, cursor.z + dz)
+        if leg_index >= leg_size {
+            if leg >= legs {
+                break
+            }
+            leg += 1i32
+            leg_index = 0i32
+            leg_size = (leg / 2i32) + 1i32
+        }
+        leg_index += 1i32
+        out.push(cursor)
+    }
+    out
+}
+
+priv fn dt_set_block_keep_bedrock(
+    mut srv: ServerState,
+    pos: xb_math.BlockPos,
+    state_id: u32,
+) needs { xb_net.NetTransport } {
+    let old = srv.world.get_block(pos)
+    if old == srv.stage10.bedrock_state_id || old == state_id {
+        return
+    }
+    let _ = srv.world.set_block(pos, state_id)
+    pl_poi_on_block_mutated(mut srv, pos, old, state_id)
+    stage6_mark_chunk_dirty(mut srv, pos.chunk_pos())
+    s6_send_block_update(mut srv, pos, state_id)
+}
+
+/// At the outer edge of the creation spiral the half-block landing offset
+/// scales back by eight. Keep both interior cells within reach of the entry.
+priv fn dt_links_back(base: xb_math.BlockPos, fx: i32, fz: i32, entry: xb_math.BlockPos) -> bool {
+    let radius = xb_survival.NETHER_PORTAL_SEARCH_RADIUS_OVERWORLD
+    let x = base.x * 8 + 4
+    let z = base.z * 8 + 4
+    x >= entry.x - radius && x + fx * 8 <= entry.x + radius
+        && z >= entry.z - radius && z + fz * 8 <= entry.z + radius
+}
+
+/// Creates a 4x5 obsidian Nether portal (2x3 interior) on the active dimension,
+/// scanning an outward spiral of `radius` columns and preserving `axis_x`.
+priv fn dt_create_nether_portal(
+    mut srv: ServerState,
+    origin: xb_math.BlockPos,
+    axis_x: bool,
+    min_y: i32,
+    max_placeable_y: i32,
+    radius: i32,
+    return_entry: Option<xb_math.BlockPos>,
+    wb: xb_rules.WorldBorder,
+    tick: u64,
+) -> Option<(xb_math.BlockPos, i32, i32)> needs { xb_net.NetTransport } {
+    let (fx, fz) = dt_step_horiz(axis_x, 1i32)
+    let (cx, cz) = if axis_x { (0i32, 1i32) } else { (1i32, 0i32) }
+    let full_dist: f64 = -1.0
+    let full_pos: Option<xb_math.BlockPos> = .None
+    let part_dist: f64 = -1.0
+    let part_pos: Option<xb_math.BlockPos> = .None
+
+    let spiral = dt_spiral_columns(origin, radius)
+    for si in 0..spiral.len() {
+        let col_pos = spiral[si]
+        if return_entry is .Some(entry) && !dt_links_back(col_pos, fx, fz, entry) {
+            continue
+        }
+        if !dt_border_within_xz(wb, tick, col_pos.x.to_f64(), col_pos.z.to_f64())
+            || !dt_border_within_xz(wb, tick, (col_pos.x + fx).to_f64(), (col_pos.z + fz).to_f64())
+        {
+            continue
+        }
+        let hm = dt_column_motion_blocking_y(srv, col_pos.x, col_pos.z, min_y, max_placeable_y)
+        let top_y = if hm < max_placeable_y { hm } else { max_placeable_y }
+        let y = top_y
+        while y >= min_y {
+            let cur = xb_math.BlockPos.new(col_pos.x, y, col_pos.z)
+            if dt_state_can_portal_replace(srv, srv.world.get_block(cur)) {
+                let first_empty_y = y
+                let scan = y
+                while scan > min_y
+                    && dt_state_can_portal_replace(srv, srv.world.get_block(xb_math.BlockPos.new(col_pos.x, scan - 1i32, col_pos.z)))
+                {
+                    scan -= 1i32
+                }
+                if scan + 4i32 <= max_placeable_y {
+                    let delta_y = first_empty_y - scan
+                    if delta_y <= 0i32 || delta_y >= 3i32 {
+                        let base = xb_math.BlockPos.new(col_pos.x, scan, col_pos.z)
+                        if dt_can_host_frame(srv, base, axis_x, 0i32) {
+                            let dx = (base.x - origin.x).to_f64()
+                            let dy = (base.y - origin.y).to_f64()
+                            let dz = (base.z - origin.z).to_f64()
+                            let dist = dx * dx + dy * dy + dz * dz
+                            let full = dt_can_host_frame(srv, base, axis_x, -1i32)
+                                && dt_can_host_frame(srv, base, axis_x, 1i32)
+                            if full && (full_dist == -1.0 || full_dist > dist) {
+                                full_dist = dist
+                                full_pos = .Some(base)
+                            }
+                            if full_dist == -1.0 && (part_dist == -1.0 || part_dist > dist) {
+                                part_dist = dist
+                                part_pos = .Some(base)
+                            }
+                        }
+                    }
+                }
+                y = scan - 1i32
+            } else {
+                y -= 1i32
+            }
+        }
+    }
+
+    if full_dist == -1.0 && part_dist != -1.0 {
+        full_pos = part_pos
+        full_dist = part_dist
+    }
+
+    let obsidian = srv.stage10.obsidian_state_id
+    let air = srv.stage6.blocks.ids.air
+    let base = if full_dist == -1.0 {
+        let min_start = if min_y + 1i32 > 70i32 { min_y + 1i32 } else { 70i32 }
+        let max_start = max_placeable_y - 9i32
+        if max_start < min_start {
+            return .None
+        }
+        let clamped_y = xb_math.clamp_i32(origin.y, min_start, max_start)
+        let pos = dt_border_clamp_pos(wb, tick, (origin.x - fx).to_f64(), clamped_y.to_f64(), (origin.z - fz).to_f64())
+        for bx in -1i32..2i32 {
+            for width in 0i32..2i32 {
+                for height in -1i32..3i32 {
+                    let p = xb_math.BlockPos.new(
+                        pos.x + width * fx + bx * cx,
+                        pos.y + height,
+                        pos.z + width * fz + bx * cz,
+                    )
+                    let st = if height < 0i32 { obsidian } else { air }
+                    dt_set_block_keep_bedrock(mut srv, p, st)
+                }
+            }
+        }
+        pos
+    } else {
+        match full_pos {
+            .Some(p) => p,
+            .None => return .None,
+        }
+    }
+
+    for width in -1i32..3i32 {
+        for height in -1i32..4i32 {
+            if width == -1i32 || width == 2i32 || height == -1i32 || height == 3i32 {
+                let p = xb_math.BlockPos.new(base.x + width * fx, base.y + height, base.z + width * fz)
+                dt_set_block_keep_bedrock(mut srv, p, obsidian)
+            }
+        }
+    }
+    let portal_sid = dt_portal_state_for_axis(srv, axis_x)
+    for width in 0i32..2i32 {
+        for height in 0i32..3i32 {
+            let p = xb_math.BlockPos.new(base.x + width * fx, base.y + height, base.z + width * fz)
+            dt_set_block_keep_bedrock(mut srv, p, portal_sid)
+        }
+    }
+    .Some((base, 2i32, 3i32))
+}
+
+priv fn dt_rect_limit(
+    srv: ServerState,
+    center: xb_math.BlockPos,
+    dx: i32,
+    dy: i32,
+    dz: i32,
+    limit: i32,
+    want_state: u32,
+) -> i32 {
+    let count: i32 = 0i32
+    let cur = center
+    while count < limit {
+        cur = cur.offset(dx, dy, dz)
+        if srv.world.get_block(cur) != want_state {
+            break
+        }
+        count += 1i32
+    }
+    count
+}
+
+priv fn dt_max_histogram_rect(cols: [i32]) -> (i32, i32, i32) {
+    let max_start: i32 = 0i32
+    let max_end: i32 = 0i32
+    let max_h: i32 = 0i32
+    let stack: Vec<i32> = [0i32]
+    for col in 1..=cols.len() {
+        let h = if col == cols.len() { 0i32 } else { cols[col] }
+        loop {
+            if stack.is_empty() {
+                break
+            }
+            let top = stack[stack.len() - 1u64]
+            let sh = cols[top.to_u64()]
+            if h >= sh {
+                break
+            }
+            let _ = try { stack.pop()? } catch { NotFound { .. } => 0i32 }
+            let start = if stack.is_empty() { 0i32 } else { stack[stack.len() - 1u64] + 1i32 }
+            if sh * (col.to_i32() - start) > max_h * (max_end - max_start) {
+                max_end = col.to_i32()
+                max_start = start
+                max_h = sh
+            }
+        }
+        stack.push(col.to_i32())
+    }
+    (max_start, max_end - 1i32, max_h)
+}
+
+priv fn dt_largest_portal_rect(
+    srv: ServerState,
+    center: xb_math.BlockPos,
+    axis_x: bool,
+    want_state: u32,
+) -> (xb_math.BlockPos, i32, i32) {
+    let (dx, dz) = dt_step_horiz(axis_x, 1i32)
+    let neg1 = dt_rect_limit(srv, center, -dx, 0i32, -dz, 21i32, want_state)
+    let pos1 = dt_rect_limit(srv, center, dx, 0i32, dz, 21i32, want_state)
+    let total = (neg1 + 1i32 + pos1).to_u64()
+    let b_min: Vec<i32> = Vec.with_capacity(total)
+    let b_max: Vec<i32> = Vec.with_capacity(total)
+    for _ in 0..total {
+        b_min.push(0i32)
+        b_max.push(0i32)
+    }
+    let ci1 = neg1
+    let c_neg2 = dt_rect_limit(srv, center, 0i32, -1i32, 0i32, 21i32, want_state)
+    let c_pos2 = dt_rect_limit(srv, center, 0i32, 1i32, 0i32, 21i32, want_state)
+    b_min[ci1.to_u64()] = c_neg2
+    b_max[ci1.to_u64()] = c_pos2
+    for i in 1i32..=neg1 {
+        let prev_idx = (ci1 - (i - 1i32)).to_u64()
+        let cur_idx = (ci1 - i).to_u64()
+        let at = center.offset(-dx * i, 0i32, -dz * i)
+        b_min[cur_idx] = dt_rect_limit(srv, at, 0i32, -1i32, 0i32, b_min[prev_idx], want_state)
+        b_max[cur_idx] = dt_rect_limit(srv, at, 0i32, 1i32, 0i32, b_max[prev_idx], want_state)
+    }
+    for i in 1i32..=pos1 {
+        let prev_idx = (ci1 + i - 1i32).to_u64()
+        let cur_idx = (ci1 + i).to_u64()
+        let at = center.offset(dx * i, 0i32, dz * i)
+        b_min[cur_idx] = dt_rect_limit(srv, at, 0i32, -1i32, 0i32, b_min[prev_idx], want_state)
+        b_max[cur_idx] = dt_rect_limit(srv, at, 0i32, 1i32, 0i32, b_max[prev_idx], want_state)
+    }
+    let cols: Vec<i32> = Vec.with_capacity(total)
+    for _ in 0..total {
+        cols.push(0i32)
+    }
+    let min1: i32 = 0i32
+    let min2: i32 = 0i32
+    let size1: i32 = 0i32
+    let size2: i32 = 0i32
+    let i2 = c_neg2
+    while i2 >= 0i32 {
+        for i1 in 0..total {
+            let lo2 = c_neg2 - b_min[i1]
+            let hi2 = c_neg2 + b_max[i1]
+            cols[i1] = if i2 >= lo2 && i2 <= hi2 { hi2 + 1i32 - i2 } else { 0i32 }
+        }
+        let (bs0, bs1, ns2) = dt_max_histogram_rect(cols.view_of())
+        let ns1 = 1i32 + bs1 - bs0
+        if ns1 * ns2 > size1 * size2 {
+            min1 = bs0
+            min2 = i2
+            size1 = ns1
+            size2 = ns2
+        }
+        i2 -= 1i32
+    }
+    let d1 = min1 - ci1
+    let d2 = min2 - c_neg2
+    (center.offset(dx * d1, d2, dz * d1), size1, size2)
+}
+
+priv fn dt_box_overlaps_solid(
+    srv: ServerState,
+    cx: f64,
+    cy: f64,
+    cz: f64,
+    hw: f64,
+    h: f64,
+    wb: xb_rules.WorldBorder,
+    tick: u64,
+) -> bool {
+    let eps = 1.0e-7
+    let min_x = cx - hw + eps
+    let max_x = cx + hw - eps
+    let min_y = cy + eps
+    let max_y = cy + h - eps
+    let min_z = cz - hw + eps
+    let max_z = cz + hw - eps
+    let x0 = floor_to_i32(min_x)
+    let x1 = floor_to_i32(max_x)
+    let y0 = floor_to_i32(min_y)
+    let y1 = floor_to_i32(max_y)
+    let z0 = floor_to_i32(min_z)
+    let z1 = floor_to_i32(max_z)
+    for bx in x0..=x1 {
+        for by in y0..=y1 {
+            for bz in z0..=z1 {
+                let st = srv.world.get_block(xb_math.BlockPos.new(bx, by, bz))
+                if st == 0u32 || st == srv.stage6.blocks.ids.air {
+                    continue
+                }
+                if srv.block_registry is .Some(reg) {
+                    let boxes = reg.shapes.boxes(st)
+                    if boxes.is_empty() {
+                        continue
+                    }
+                    let umin_x = std.f64.INFINITY
+                    let umin_z = std.f64.INFINITY
+                    let umax_x = -std.f64.INFINITY
+                    let umax_z = -std.f64.INFINITY
+                    for bi in 0..boxes.len() {
+                        let b = boxes[bi]
+                        let wx0 = bx.to_f64() + b.min_x
+                        let wz0 = bz.to_f64() + b.min_z
+                        let wx1 = bx.to_f64() + b.max_x
+                        let wz1 = bz.to_f64() + b.max_z
+                        if wx0 < umin_x { umin_x = wx0 }
+                        if wz0 < umin_z { umin_z = wz0 }
+                        if wx1 > umax_x { umax_x = wx1 }
+                        if wz1 > umax_z { umax_z = wz1 }
+                    }
+                    if !dt_border_within_xz(wb, tick, umin_x, umin_z)
+                        || !dt_border_within_xz(wb, tick, umax_x - DT_WORLD_BORDER_EPS, umax_z - DT_WORLD_BORDER_EPS)
+                    {
+                        continue
+                    }
+                    for bi in 0..boxes.len() {
+                        let b = boxes[bi]
+                        let wx0 = bx.to_f64() + b.min_x
+                        let wy0 = by.to_f64() + b.min_y
+                        let wz0 = bz.to_f64() + b.min_z
+                        let wx1 = bx.to_f64() + b.max_x
+                        let wy1 = by.to_f64() + b.max_y
+                        let wz1 = bz.to_f64() + b.max_z
+                        if wx1 > min_x && wx0 < max_x && wy1 > min_y && wy0 < max_y && wz1 > min_z && wz0 < max_z {
+                            return true
+                        }
+                    }
+                } else if dt_state_is_solid(srv, st) {
+                    if dt_border_within_xz(wb, tick, bx.to_f64(), bz.to_f64())
+                        && dt_border_within_xz(wb, tick, bx.to_f64() + 1.0 - DT_WORLD_BORDER_EPS, bz.to_f64() + 1.0 - DT_WORLD_BORDER_EPS)
+                    {
+                        return true
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Finds the nearest collision-free bottom-center position within the allowed
+/// portal exit volume `[x ± w/2, y..y+1, z ± w/2]`. Returns the target unchanged
+/// when already clear or when no free point exists in the allowed volume.
+pub fn dt_find_collision_free_pos(
+    srv: ServerState,
+    target_x: f64,
+    target_y: f64,
+    target_z: f64,
+    ent_w: f64,
+    ent_h: f64,
+    wb: xb_rules.WorldBorder,
+    tick: u64,
+) -> (f64, f64, f64) {
+    if ent_w > 4.0 || ent_h > 4.0 {
+        return (target_x, target_y, target_z)
+    }
+    let hw = ent_w * 0.5
+    if !dt_box_overlaps_solid(srv, target_x, target_y, target_z, hw, ent_h, wb, tick) {
+        return (target_x, target_y, target_z)
+    }
+    let best_x = target_x
+    let best_y = target_y
+    let best_z = target_z
+    let best_d2: f64 = std.f64.INFINITY
+    let found = false
+    let dx_opts = [0.0f64, -0.15, 0.15, -hw, hw]
+    let dy_opts = [0.0f64, 0.25, 0.5, 0.75, 1.0]
+    let dz_opts = [0.0f64, -0.15, 0.15, -hw, hw]
+    for xi in 0..5u64 {
+        let ox = dx_opts[xi]
+        for yi in 0..5u64 {
+            let oy = dy_opts[yi]
+            for zi in 0..5u64 {
+                let oz = dz_opts[zi]
+                let d2 = ox * ox + oy * oy + oz * oz
+                if d2 >= best_d2 {
+                    continue
+                }
+                let cx = target_x + ox
+                let cy = target_y + oy
+                let cz = target_z + oz
+                if !dt_box_overlaps_solid(srv, cx, cy, cz, hw, ent_h, wb, tick) {
+                    found = true
+                    best_d2 = d2
+                    best_x = cx
+                    best_y = cy
+                    best_z = cz
+                }
+            }
+        }
+    }
+    if found {
+        (best_x, best_y, best_z)
+    } else {
+        (target_x, target_y, target_z)
+    }
+}
+
+priv fn dt_compute_nether_arrival(
+    mut srv: ServerState,
+    from_dim: xb_survival.SurvivalDim,
+    entry_opt: Option<xb_math.BlockPos>,
+    prev_x: f64,
+    prev_y: f64,
+    prev_z: f64,
+    to_dim: xb_survival.SurvivalDim,
+    exit_min: xb_math.BlockPos,
+    exit_w: i32,
+    exit_h: i32,
+    wb: xb_rules.WorldBorder,
+    tick: u64,
+) -> (f64, f64, f64, f32) {
+    let .Some(entry_pos) = entry_opt else {
+        return (exit_min.x.to_f64() + 0.5, exit_min.y.to_f64(), exit_min.z.to_f64() + 0.5, 0.0f32)
+    }
+    let src_axis_x = true
+    let rel_r: f64 = 0.5
+    let rel_u: f64 = 0.0
+    let from_entered = dim_enter(mut srv, from_dim)
+    let entry_st = srv.world.get_block(entry_pos)
+    if dt_state_portal_axis(srv, entry_st) is .Some(ax) {
+        src_axis_x = ax
+        let (smin, sw, sh) = dt_largest_portal_rect(srv, entry_pos, ax, entry_st)
+        let span_w = sw.to_f64() - DT_PLAYER_WIDTH
+        let span_h = sh.to_f64() - DT_PLAYER_HEIGHT
+        if span_w > 0.0 {
+            let start = (if ax { smin.x } else { smin.z }).to_f64() + DT_PLAYER_HALF_W
+            let cur = if ax { prev_x } else { prev_z }
+            rel_r = xb_math.clamp_finite_f64((cur - start) / span_w, 0.0, 1.0)
+        }
+        if span_h > 0.0 {
+            rel_u = xb_math.clamp_finite_f64((prev_y - smin.y.to_f64()) / span_h, 0.0, 1.0)
+        }
+    }
+    if from_entered {
+        dim_leave(mut srv)
+    }
+    let to_entered = dim_enter(mut srv, to_dim)
+    let dest_st = srv.world.get_block(exit_min)
+    let dest_axis_x = dt_state_portal_axis(srv, dest_st) ?? true
+    let out_rot: f32 = if src_axis_x == dest_axis_x { 0.0f32 } else { 90.0f32 }
+    let off_r = DT_PLAYER_HALF_W + (exit_w.to_f64() - DT_PLAYER_WIDTH) * rel_r
+    let off_u = (exit_h.to_f64() - DT_PLAYER_HEIGHT) * rel_u
+    let tx = exit_min.x.to_f64() + if dest_axis_x { off_r } else { 0.5 }
+    let ty = exit_min.y.to_f64() + off_u
+    let tz = exit_min.z.to_f64() + if dest_axis_x { 0.5 } else { off_r }
+    let (fx, fy, fz) = dt_find_collision_free_pos(srv, tx, ty, tz, DT_PLAYER_WIDTH, DT_PLAYER_HEIGHT, wb, tick)
+    if to_entered {
+        dim_leave(mut srv)
+    }
+    (fx, fy, fz, out_rot)
+}
+
+// ---------------------------------------------------------------------------
+// Portal overlap AABB scan & eligibility gating
+// ---------------------------------------------------------------------------
+
+/// Whether a player is allowed to trigger portal warmup or traversal.
+pub fn dt_can_player_use_portal(srv: ServerState, conn_raw: u64, s: Session) -> bool {
+    !s.vitals.dead
+        && !s.inventory.sleeping
+        && !srv.stage8.rider_vehicle.contains(s.entity_id)
+        && !dt_player_won_game(srv, conn_raw)
+}
+
+priv fn dt_aabb_intersects(
+    ax0: f64,
+    ay0: f64,
+    az0: f64,
+    ax1: f64,
+    ay1: f64,
+    az1: f64,
+    bx0: f64,
+    by0: f64,
+    bz0: f64,
+    bx1: f64,
+    by1: f64,
+    bz1: f64,
+) -> bool {
+    ax0 < bx1 && ax1 > bx0 && ay0 < by1 && ay1 > by0 && az0 < bz1 && az1 > bz0
+}
+
+/// Scans every block overlapping the player's bounding box against the exact
+/// contact shape of `nether_portal`, `end_portal` (y 6/16..12/16), and `end_gateway`.
+/// Returns `(kind, entry_pos)` where kind is `1` nether, `2` end portal, `3` gateway.
+pub fn dt_portal_overlap_for_player(
+    srv: ServerState,
+    dim: xb_survival.SurvivalDim,
+    x: f64,
+    y: f64,
+    z: f64,
+) -> Option<(u8, xb_math.BlockPos)> {
+    if !(std.f64.is_finite(x) && std.f64.is_finite(y) && std.f64.is_finite(z)) {
+        return .None
+    }
+    let ax0 = x - DT_PLAYER_HALF_W
+    let ay0 = y
+    let az0 = z - DT_PLAYER_HALF_W
+    let ax1 = x + DT_PLAYER_HALF_W
+    let ay1 = y + DT_PLAYER_HEIGHT
+    let az1 = z + DT_PLAYER_HALF_W
+    let x0 = floor_to_i32(ax0)
+    let x1 = floor_to_i32(ax1)
+    let y0 = floor_to_i32(ay0)
+    let y1 = floor_to_i32(ay1)
+    let z0 = floor_to_i32(az0)
+    let z1 = floor_to_i32(az1)
+    let dim_code = ml_dim_code(dim)
+    for bx in x0..=x1 {
+        for by in y0..=y1 {
+            for bz in z0..=z1 {
+                let bp = xb_math.BlockPos.new(bx, by, bz)
+                let st = dim_get_block(srv, dim_code, bp)
+                if st == 0u32 || st == srv.stage6.blocks.ids.air {
+                    continue
+                }
+                if !pe_dim_is_end(srv, dim) && dt_state_is_nether_portal(srv, st) {
+                    return .Some((1u8, bp))
+                }
+                if !pe_dim_is_nether(srv, dim)
+                    && ((srv.stage10.end_portal_state_id != std.u32.MAX && st == srv.stage10.end_portal_state_id)
+                        || s6_state_name_is(srv, st, "minecraft:end_portal"))
+                {
+                    let fy0 = by.to_f64() + 0.375
+                    let fy1 = by.to_f64() + 0.75
+                    if dt_aabb_intersects(ax0, ay0, az0, ax1, ay1, az1, bx.to_f64(), fy0, bz.to_f64(), bx.to_f64() + 1.0, fy1, bz.to_f64() + 1.0) {
+                        return .Some((2u8, bp))
+                    }
+                }
+                if pe_dim_is_end(srv, dim)
+                    && ((srv.stage10.end_gateway_state_id != std.u32.MAX && st == srv.stage10.end_gateway_state_id)
+                        || s6_state_name_is(srv, st, "minecraft:end_gateway"))
+                {
+                    return .Some((3u8, bp))
+                }
+            }
+        }
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Respawn resolution, level info sync, End credits, and pearl landing effects
+// ---------------------------------------------------------------------------
+
+priv fn dt_safe_stand(srv: ServerState, dim_code: u8, p: xb_math.BlockPos, avoid_hazards: bool) -> Option<(f64, f64, f64)> {
+    let h = s8_floor_height_dim(srv, dim_code, p.x, p.y, p.z)
+    if !s8_is_block_floor_valid(h) { return .None }
+    if avoid_hazards && (is_lethal_surface_block(srv, dim_get_block(srv, dim_code, p))
+        || (h <= 0.0 && is_lethal_surface_block(srv, dim_get_block(srv, dim_code, p.offset(0, -1, 0))))) {
+        return .None
+    }
+    let x = p.x.to_f64() + 0.5
+    let y = p.y.to_f64() + h
+    let z = p.z.to_f64() + 0.5
+    let box = xb_math.Aabb.new(x - DT_PLAYER_HALF_W, y, z - DT_PLAYER_HALF_W,
+        x + DT_PLAYER_HALF_W, y + DT_PLAYER_HEIGHT, z + DT_PLAYER_HALF_W)
+    if s8_can_dismount_to_dim(srv, dim_code, box) {
+        return .Some((x, y, z))
+    }
+    .None
+}
+
+priv fn dt_anchor_stand_pos(
+    srv: ServerState,
+    dim_code: u8,
+    anchor: xb_math.BlockPos,
+) -> Option<(f64, f64, f64)> {
+    let horizontal: [(i32, i32); 8] = [(0, -1), (-1, 0), (0, 1), (1, 0), (-1, -1), (1, -1), (-1, 1), (1, 1)]
+    let heights: [i32; 3] = [0, -1, 1]
+    for pass in 0..2 {
+        for i in 0..25 {
+            let p = if i == 24 {
+                anchor.offset(0, 1, 0)
+            } else {
+                let off = horizontal[i % 8]
+                anchor.offset(off.0, heights[i / 8], off.1)
+            }
+            if dt_safe_stand(srv, dim_code, p, pass == 0) is .Some(stand) { return .Some(stand) }
+        }
+    }
+    .None
+}
+
+priv fn dt_can_respawn_in(srv: ServerState, state: u32) -> bool {
+    let name = s6_block_name_for_state(srv, state)
+    name.ends_with("banner") || name.ends_with("sign") || name.ends_with("pressure_plate")
+        || (!dt_state_is_solid(srv, state) && !srv.stage6.blocks.meta(state).liquid)
+}
+
+priv fn dt_look_at_spawn(stand: (f64, f64, f64), pos: xb_math.BlockPos) -> f32 {
+    let dx = pos.x.to_f64() + 0.5 - stand.0
+    let dz = pos.z.to_f64() + 0.5 - stand.2
+    xb_math.wrap_degrees_f32((s8_atan2(dz, dx) * 57.2957763671875 - 90.0).to_f32())
+}
+
+priv fn dt_last_death_global(srv: ServerState, s: Session) -> Option<xb_proto.GlobalPos> {
+    match s.last_death {
+        .Some((dim, pos)) => .Some(xb_proto.GlobalPos {
+            dimension: managed_key(srv, dim_of_code(dim)).clone(),
+            pos,
+        }),
+        .None => .None,
+    }
+}
+
+priv fn dt_last_death_of(srv: ServerState, conn_raw: u64) -> Option<xb_proto.GlobalPos> {
+    match srv.sessions.get_view(conn_raw) {
+        .Some(s) => dt_last_death_global(srv, s),
+        .None => .None,
+    }
+}
+
+/// Resolves a player's respawn target (`(dim, x, y, z, yaw, missing_respawn_block)`).
+/// When `consume_anchor` is `false` (e.g. End exit portal), respawn anchor charges are preserved.
+pub fn dt_resolve_player_respawn(
+    mut srv: ServerState,
+    conn_raw: u64,
+    consume_anchor: bool,
+) -> (xb_survival.SurvivalDim, f64, f64, f64, f32, bool) needs { std.sys.Fs, xb_net.NetTransport } {
+    let missing = false
+    if srv.stage7.respawn_points.lookup(conn_raw) is .Some(rp) {
+        let rdim = rp.0
+        let custom_missing = match rdim {
+            .Custom(code) => code < 3u8 || !srv.stage10.managed.contains(code),
+            _ => false,
+        }
+        if custom_missing {
+            missing = true
+        } else {
+            let rcode = ml_dim_code(rdim)
+            let bpos = xb_math.BlockPos.new(rp.1, rp.2, rp.3)
+            if rcode == 0u8 {
+                ensure_chunk_loaded(mut srv, bpos.chunk_pos())
+            } else {
+                dim_ensure_chunk(mut srv, rcode, bpos.chunk_pos())
+            }
+            let forced = srv.stage7.respawn_forced.contains(conn_raw)
+            let st = dim_get_block(srv, rcode, bpos)
+            let bname = s6_block_name_for_state(srv, st)
+            if rdim == .Overworld && bname.ends_with("_bed") {
+                let facing = match s6_prop_value(srv, st, "facing") {
+                    .Some("south") => xb_math.Direction.South,
+                    .Some("west") => xb_math.Direction.West,
+                    .Some("east") => xb_math.Direction.East,
+                    _ => xb_math.Direction.North,
+                }
+                if wi_bed_stand_pos(srv, bpos, facing, rp.4) is .Some(stand) {
+                    return (.Overworld, stand.0, stand.1, stand.2, dt_look_at_spawn(stand, bpos), false)
+                }
+            }
+            if bname == "minecraft:respawn_anchor" && respawn_anchor_works_in_dim(srv, rcode) {
+                dt_ensure_chunk_square(mut srv, rdim, (bpos.x - 1) >> 4, (bpos.x + 1) >> 4, (bpos.z - 1) >> 4, (bpos.z + 1) >> 4)
+                let charges: i64 = match s6_prop_value(srv, st, "charges") {
+                    .Some(cv) => std.num.parse_i64(cv) catch { std.Malformed { .. } | std.Overflow { .. } => 0i64 },
+                    .None => 0i64,
+                }
+                if (forced || charges > 0i64) && dt_anchor_stand_pos(srv, rcode, bpos) is .Some(ap) {
+                    if !forced && consume_anchor {
+                        let next_c = charges - 1i64
+                        if s6_state_with_prop(srv, st, "charges", "$next_c") is .Some(nst) {
+                            let _ = ra_set_block_in_dim(mut srv, rcode, bpos, st, nst)
+                        }
+                    }
+                    return (rdim, ap.0, ap.1, ap.2, dt_look_at_spawn(ap, bpos), false)
+                }
+            }
+            if forced && dt_can_respawn_in(srv, st)
+                && dt_can_respawn_in(srv, dim_get_block(srv, rcode, bpos.offset(0, 1, 0))) {
+                return (rdim, rp.1.to_f64() + 0.5, rp.2.to_f64() + 0.1, rp.3.to_f64() + 0.5, rp.4, false)
+            }
+            missing = true
+        }
+    }
+    if missing && consume_anchor {
+        let _ = srv.stage7.respawn_points.remove(conn_raw)
+        let _ = srv.stage7.respawn_forced.remove(conn_raw)
+    }
+    let spawn_pos = xb_math.BlockPos.new(
+        floor_to_i32(srv.spawn_x),
+        floor_to_i32(srv.spawn_y),
+        floor_to_i32(srv.spawn_z),
+    )
+    ensure_chunk_loaded(mut srv, spawn_pos.chunk_pos())
+    (.Overworld, srv.spawn_x, srv.spawn_y, srv.spawn_z, 0.0f32, missing)
+}
+
+priv fn dt_send_level_info_at(
+    mut srv: ServerState,
+    conn_id: xb_net.ConnId,
+    to_dim: xb_survival.SurvivalDim,
+    sx: f64,
+    sy: f64,
+    sz: f64,
+    yaw: f32,
+    pitch: f32,
+) needs { xb_net.NetTransport } {
+    wb_send_initialize(mut srv, conn_id)
+    send_immediate_respawn_event_to_player(mut srv, conn_id.raw, effective_world_immediate_respawn(srv, to_dim))
+    world_climate_send_entry_state(mut srv, conn_id, to_dim, false)
+    let spawn_pos = match to_dim {
+        .Overworld => xb_math.BlockPos.new(floor_to_i32(srv.spawn_x), floor_to_i32(srv.spawn_y), floor_to_i32(srv.spawn_z)),
+        .Nether => xb_math.BlockPos.new(0i32, 64i32, 0i32),
+        .TheEnd => xb_math.BlockPos.new(xb_survival.END_PLATFORM_X, xb_survival.END_PLATFORM_Y, xb_survival.END_PLATFORM_Z),
+        .Custom(_) => xb_math.BlockPos.new(floor_to_i32(sx), floor_to_i32(sy), floor_to_i32(sz)),
+    }
+    srv.writer.clear()
+    xb_proto.SetDefaultSpawnPosition {
+        respawn: xb_proto.RespawnData {
+            global_pos: xb_proto.GlobalPos {
+                dimension: managed_key(srv, to_dim).clone(),
+                pos: spawn_pos,
+            },
+            yaw,
+            pitch,
+        },
+    }.encode(mut srv.writer)
+    let _ = send_packet_from_writer(mut srv, conn_id, xb_proto.PLAY_CB_SET_DEFAULT_SPAWN_POSITION)
+    srv.writer.clear()
+    xb_proto.GameEvent { event: DT_GAME_EVENT_CHUNKS_LOAD_START, param: 0.0f32 }.encode(mut srv.writer)
+    let _ = send_packet_from_writer(mut srv, conn_id, xb_proto.PLAY_CB_GAME_EVENT)
+}
+
+/// Emits level info packets after a dimension switch (`InitializeBorder`, `SetTime`,
+/// `SetDefaultSpawnPosition`, `GameEvent(LEVEL_CHUNKS_LOAD_START)`).
+pub fn dt_send_level_info(
+    mut srv: ServerState,
+    conn_id: xb_net.ConnId,
+    to_dim: xb_survival.SurvivalDim,
+    yaw: f32,
+    pitch: f32,
+) needs { xb_net.NetTransport } {
+    let (sx, sy, sz): (f64, f64, f64) = match srv.sessions.get_view(conn_id.raw) {
+        .Some(ps) => (ps.x, ps.y, ps.z),
+        .None => (0.0f64, 64.0f64, 0.0f64),
+    }
+    dt_send_level_info_at(mut srv, conn_id, to_dim, sx, sy, sz, yaw, pitch)
+}
+
+/// Resyncs abilities, inventory, held slot, active effects, attributes (before health),
+/// health, and experience after `Respawn`.
+pub fn dt_send_player_sync_after_dim_change(
+    mut srv: ServerState,
+    conn_raw: u64,
+) needs { xb_net.NetTransport } {
+    let .Some(s) = srv.sessions.remove(conn_raw) else { return }
+    let conn_id = s.conn_id
+    let _ = send_rich_container_content(mut srv, conn_id, s.inventory)
+    let _ = send_set_held_slot(mut srv, conn_id, s.inventory.selected.to_i8())
+    send_active_player_effects(mut srv, conn_id, s.entity_id, s.vitals.effects)
+    let _ = send_player_attributes_full(mut srv, conn_id, s)
+    let _ = send_set_health(mut srv, conn_id, s.vitals)
+    let _ = send_set_experience(mut srv, conn_id, s.xp_progress, s.xp_level, s.xp_total)
+    srv.sessions.insert(conn_raw, move s)
+}
+
+priv fn dt_attach_player(
+    mut srv: ServerState,
+    conn_id: xb_net.ConnId,
+    dim: xb_survival.SurvivalDim,
+    x: f64,
+    z: f64,
+    yaw: f32,
+    pitch: f32,
+) needs { std.sys.Fs, xb_net.NetTransport } {
+    let (gm, flying) = match srv.sessions.get_view(conn_id.raw) {
+        .Some(s) => (s.vitals.gamemode, s.flying),
+        .None => return,
+    }
+    let _ = send_player_abilities_state(mut srv, conn_id, gm, gm == .Spectator || (flying && gm.allows_flying()))
+    dt_send_level_info(mut srv, conn_id, dim, yaw, pitch)
+    dt_send_player_sync_after_dim_change(mut srv, conn_id.raw)
+    s10_send_dim_chunks(mut srv, conn_id, dim, x, z)
+}
+
+priv fn dt_leave_player_world(mut srv: ServerState, mut s: Session, dim: xb_survival.SurvivalDim) needs { xb_net.NetTransport } {
+    let entered = dim_enter(mut srv, dim)
+    wi_close_open_container(mut srv, mut s, false)
+    if entered { dim_leave(mut srv) }
+    s.dig_active = false
+    s.dig_stage = -1
+    s.blk_cache_valid = false
+    s.is_using_item = false
+    s.use_item_ticks_remaining = 0
+    s.use_item_elapsed = 0
+    s.shield_blocking = false
+    seat_wire_clear_for_conn(mut srv, s.conn_id.raw)
+    let _ = s8_dismount_entity(mut srv, s.entity_id, false, true)
+    if srv.spectate_targets.remove(s.conn_id.raw).is_some() {
+        srv.writer.clear()
+        xb_proto.SetCamera { entity_id: s.entity_id }.encode(mut srv.writer)
+        let _ = send_packet_from_writer(mut srv, s.conn_id, xb_proto.PLAY_CB_SET_CAMERA)
+    }
+    spectator_on_target_gone(mut srv, s.entity_id)
+    dim_stop_streams(mut srv, s.conn_id.raw)
+    chunk_batch_reset_window(mut srv, s.conn_id.raw)
+    tr_remove_entity(mut srv, s.entity_id)
+    tr_forget_conn(mut srv, s.conn_id.raw)
+}
+
+priv fn dt_next_teleport_id(mut srv: ServerState) -> i32 {
+    let tid = srv.next_teleport_id
+    srv.next_teleport_id += 1
+    if srv.next_teleport_id <= 0 {
+        srv.next_teleport_id = 1
+    }
+    tid
+}
+
+priv fn dt_send_respawn_and_header(
+    mut srv: ServerState,
+    conn_raw: u64,
+    conn_id: xb_net.ConnId,
+    to_dim: xb_survival.SurvivalDim,
+    game_type: i32,
+    previous_game_type: Option<i32>,
+    portal_cooldown: i32,
+    data_to_keep: u8,
+) needs { xb_net.NetTransport } {
+    srv.writer.clear()
+    xb_proto.Respawn {
+        common: xb_proto.CommonPlayerSpawnInfo {
+            dimension_type: s10_dim_type_id(srv.stage10, to_dim).cast_signed(),
+            dimension: managed_key(srv, to_dim).clone(),
+            game_type,
+            previous_game_type,
+            is_flat: s10_dim_is_flat(srv, to_dim),
+            last_death_location: dt_last_death_of(srv, conn_raw),
+            portal_cooldown,
+            sea_level: s10_dim_sea_level(srv, to_dim),
+        },
+        data_to_keep,
+    }.encode(mut srv.writer)
+    let _ = send_packet_from_writer(mut srv, conn_id, xb_proto.PLAY_CB_RESPAWN)
+    srv.writer.clear()
+    xb_proto.ChangeDifficulty {
+        difficulty: clamp_difficulty(srv.difficulty).to_i32(),
+        locked: false,
+    }.encode(mut srv.writer)
+    let _ = send_packet_from_writer(mut srv, conn_id, xb_proto.PLAY_CB_CHANGE_DIFFICULTY)
+    op_send_permission_level(mut srv, conn_raw)
+}
+
+/// Starts the End credits screen (`GameEvent(WIN_GAME)`), detaching the player
+/// until the client sends `PERFORM_RESPAWN` (`dt_perform_credits_respawn`).
+pub fn dt_show_end_credits(
+    mut srv: ServerState,
+    conn_raw: u64,
+) needs { xb_net.NetTransport } {
+    let .Some(s) = srv.sessions.remove(conn_raw) else { return }
+    let eid = s.entity_id
+    let conn_id = s.conn_id
+    srv.sessions.insert(conn_raw, move s)
+    tr_remove_entity(mut srv, eid)
+    dt_set_player_portal_flags(mut srv, conn_raw, true, true)
+    srv.writer.clear()
+    xb_proto.GameEvent { event: DT_GAME_EVENT_WIN_GAME, param: 0.0f32 }.encode(mut srv.writer)
+    let _ = send_packet_from_writer(mut srv, conn_id, xb_proto.PLAY_CB_GAME_EVENT)
+}
+
+/// Completes the End credits return on `PERFORM_RESPAWN` (`data_to_keep = 1`,
+/// `portal_cooldown = 0`, preserving health, inventory, effects, and attributes).
+/// Returns `false` when the player is not in the `won_game` credits state.
+pub fn dt_perform_credits_respawn(
+    mut srv: ServerState,
+    conn_raw: u64,
+) -> bool needs { std.sys.Fs, xb_net.NetTransport } {
+    if !dt_player_won_game(srv, conn_raw) || !srv.sessions.contains(conn_raw) {
+        return false
+    }
+    dim_leave(mut srv)
+    dt_set_player_portal_flags(mut srv, conn_raw, true, false)
+    let (to_dim, rx, ry, rz, ryaw, missing) = dt_resolve_player_respawn(mut srv, conn_raw, false)
+    let .Some(s) = srv.sessions.remove(conn_raw) else { return false }
+    let conn_id = s.conn_id
+    let eid = s.entity_id
+    let eid_u32 = eid.cast_unsigned()
+    let prev_gm = s.vitals.gamemode.to_wire_u8().to_i32()
+    dt_leave_player_world(mut srv, mut s, .TheEnd)
+    s.vitals.dead = false
+    s.x = rx
+    s.y = ry
+    s.z = rz
+    s.last_tick_x = rx
+    s.last_tick_y = ry
+    s.last_tick_z = rz
+    s.yaw = ryaw
+    s.pitch = 0.0f32
+    s.vel_x = 0.0
+    s.vel_y = 0.0
+    s.vel_z = 0.0
+    s.on_ground = true
+    s.fall_distance = 0.0
+    sync_session_to_entity_table(mut srv, s)
+    players_cache_update_pose(mut srv.players_cache, conn_raw, rx, ry, rz, ryaw, 0.0f32, true)
+    srv.sessions.insert(conn_raw, move s)
+
+    if to_dim == .Overworld {
+        let _ = srv.stage10.player_dims.remove(conn_raw)
+    } else {
+        srv.stage10.player_dims.insert(conn_raw, to_dim)
+    }
+    if to_dim is .Custom(_) {
+        srv.hot_plugins.player_worlds.insert(conn_raw, xb_api.own_str(managed_name(srv, to_dim)))
+    } else {
+        sync_player_world_for_dim(mut srv, conn_raw, to_dim)
+    }
+    srv.stage10.portal_tracker.reset_entity(eid_u32)
+
+    dt_send_respawn_and_header(
+        mut srv,
+        conn_raw,
+        conn_id,
+        to_dim,
+        prev_gm,
+        .Some(prev_gm),
+        0i32,
+        xb_proto.RESPAWN_KEEP_ATTRIBUTE_MODIFIERS,
+    )
+    if missing {
+        srv.writer.clear()
+        xb_proto.GameEvent { event: DT_GAME_EVENT_NO_RESPAWN_BLOCK, param: 0.0f32 }.encode(mut srv.writer)
+        let _ = send_packet_from_writer(mut srv, conn_id, xb_proto.PLAY_CB_GAME_EVENT)
+    }
+    let tid = dt_next_teleport_id(mut srv)
+    srv.writer.clear()
+    xb_proto.PlayerPosition {
+        teleport_id: tid,
+        change: xb_proto.PositionMoveRotation {
+            x: rx, y: ry, z: rz,
+            dx: 0.0, dy: 0.0, dz: 0.0,
+            y_rot: ryaw, x_rot: 0.0f32,
+        },
+        relatives: 0,
+    }.encode(mut srv.writer)
+    let _ = send_packet_from_writer(mut srv, conn_id, xb_proto.PLAY_CB_PLAYER_POSITION)
+    dt_attach_player(mut srv, conn_id, to_dim, rx, rz, ryaw, 0.0f32)
+    adv_on_changed_dimension(mut srv, conn_raw, "minecraft:the_end", managed_key(srv, to_dim).clone())
+    tr_mark_all_scan_now(mut srv)
+    true
+}
+
+/// Applies Ender Pearl landing damage (5.0, absent `source_position`) and plays
+/// `minecraft:entity.player.teleport` with `SOUND_SRC_PLAYERS` in the owner's dimension.
+pub fn dt_apply_pearl_landing_effects(
+    mut srv: ServerState,
+    owner_raw: u64,
+) needs { xb_net.NetTransport } {
+    let .Some(owner_s) = srv.sessions.remove(owner_raw) else { return }
+    if !owner_s.vitals.dead {
+        let px = owner_s.x
+        let py = owner_s.y
+        let pz = owner_s.z
+        let pdim = ml_dim_code(stage10_player_dim(srv.stage10, owner_raw))
+        let hurt = session_hurt_state(srv, owner_s)
+        let armor = armor_profile_for_damage(srv, owner_s, .EnderPearl)
+        let res = xb_combat.apply_hurt_with_iframes(hurt, 5.0f32, .EnderPearl, armor, .None)
+        let oname = owner_s.name.clone()
+        apply_hurt_resolution_to_session(
+            mut srv,
+            mut owner_s,
+            res,
+            .EnderPearl,
+            -1,
+            -1,
+            .None,
+            0.0f32,
+            "$oname hit the ground too hard",
+        )
+        let prev_pd = srv.stage8.pending_dim
+        srv.stage8.pending_dim = pdim
+        broadcast_sound(
+            mut srv,
+            "minecraft:entity.player.teleport",
+            xb_proto.SOUND_SRC_PLAYERS,
+            px,
+            py,
+            pz,
+            1.0f32,
+            1.0f32,
+            .None,
+        )
+        srv.stage8.pending_dim = prev_pd
+    }
+    srv.sessions.insert(owner_raw, move owner_s)
+}
+
+// ---------------------------------------------------------------------------
+// Cross-dimension & portal transfer orchestration
+// ---------------------------------------------------------------------------
+
+/// Executes a portal transfer with real destination search/generation, collision-free
+/// placement, 10-tick player cooldown, proper `PlayerPosition` relative masks,
+/// pre-`Respawn` chunk stream reset, level info, and `LevelEvent(1032)`.
+pub fn dt_portal_transfer(
+    mut srv: ServerState,
+    conn_raw: u64,
+    to_dim_in: xb_survival.SurvivalDim,
+    via_end_exit: bool,
+    gateway_outer: bool,
+    entry_opt: Option<xb_math.BlockPos>,
+) -> str needs { std.sys.Fs, xb_net.NetTransport, xb_plugins.HotLoader } {
+    dt_transfer(mut srv, conn_raw, to_dim_in, via_end_exit, gateway_outer, entry_opt, false)
+}
+
+priv fn dt_transfer_no_event(
+    mut srv: ServerState,
+    conn_raw: u64,
+    to_dim_in: xb_survival.SurvivalDim,
+    via_end_exit: bool,
+    gateway_outer: bool,
+    entry_opt: Option<xb_math.BlockPos>,
+    pearl: bool,
+) -> str needs { std.sys.Fs, xb_net.NetTransport } {
+    let resume = dim_suspend(mut srv)
+    let result = dt_transfer_active(mut srv, conn_raw, to_dim_in, via_end_exit, gateway_outer, entry_opt, pearl)
+    dim_resume(mut srv, resume)
+    result
+}
+
+priv fn dt_transfer(
+    mut srv: ServerState,
+    conn_raw: u64,
+    to_dim_in: xb_survival.SurvivalDim,
+    via_end_exit: bool,
+    gateway_outer: bool,
+    entry_opt: Option<xb_math.BlockPos>,
+    pearl: bool,
+) -> str needs { std.sys.Fs, xb_net.NetTransport, xb_plugins.HotLoader } {
+    let entry_dim = stage10_player_dim(srv.stage10, conn_raw)
+    dt_transfer_in(mut srv, conn_raw, to_dim_in, via_end_exit, gateway_outer, entry_dim, entry_opt, pearl)
+}
+
+priv fn dt_transfer_in(
+    mut srv: ServerState,
+    conn_raw: u64,
+    to_dim_in: xb_survival.SurvivalDim,
+    via_end_exit: bool,
+    gateway_outer: bool,
+    entry_dim: xb_survival.SurvivalDim,
+    entry_opt: Option<xb_math.BlockPos>,
+    pearl: bool,
+) -> str needs { std.sys.Fs, xb_net.NetTransport, xb_plugins.HotLoader } {
+    let resume = dim_suspend(mut srv)
+    let result = dt_transfer_active_with_plugins(
+        mut srv,
+        conn_raw,
+        to_dim_in,
+        via_end_exit,
+        gateway_outer,
+        entry_dim,
+        entry_opt,
+        pearl,
+    )
+    dim_resume(mut srv, resume)
+    result
+}
+
+priv fn dt_transfer_active_with_plugins(
+    mut srv: ServerState,
+    conn_raw: u64,
+    to_dim_in: xb_survival.SurvivalDim,
+    via_end_exit: bool,
+    gateway_outer: bool,
+    entry_dim: xb_survival.SurvivalDim,
+    entry_opt: Option<xb_math.BlockPos>,
+    pearl: bool,
+) -> str needs { std.sys.Fs, xb_net.NetTransport, xb_plugins.HotLoader } {
+    if !exec_dim_is_loaded(srv, to_dim_in) {
+        return "Error: destination is not loaded"
+    }
+    let from_dim = stage10_player_dim(srv.stage10, conn_raw)
+    let (have_session, dead, entity_id_u32, pname) = match srv.sessions.get_view(conn_raw) {
+        .Some(s) => (true, s.vitals.dead, s.entity_id.cast_unsigned(), s.name.clone()),
+        .None => (false, false, 0u32, ""),
+    }
+    if !have_session {
+        return "Error: player session missing"
+    }
+    if to_dim_in == .Nether && !srv.hot_plugins.world_gamerule_bool(
+        canonical_player_world_for_srv_dim(srv, from_dim),
+        "allow_entering_nether_using_portals",
+        srv.stage7.gamerules.allow_entering_nether_using_portals,
+    ) {
+        if !pearl {
+            dt_set_player_portal_cooldown(mut srv, entity_id_u32)
+        }
+        return "Error: entering the Nether using portals is disabled"
+    }
+    if via_end_exit && from_dim == .TheEnd && entry_opt.is_some() && dt_player_won_game(srv, conn_raw) {
+        return "Credits player=$pname from=${managed_key(srv, from_dim)}"
+    }
+    if !dead && !srv.hot_plugins.is_empty() {
+        if entry_opt is .Some(entry_pos) {
+            let (entry_state_id, block_name, is_gateway) = pe_entry_block_info(
+                srv,
+                entry_dim,
+                entry_pos,
+                to_dim_in,
+                via_end_exit,
+                gateway_outer,
+            )
+            let dec = pe_dispatch_player_portal(
+                mut srv,
+                conn_raw,
+                entry_dim,
+                entry_pos,
+                entry_state_id,
+                block_name,
+                is_gateway,
+            )
+            if dec is .Cancel { reason } {
+                if !pearl {
+                    dt_set_player_portal_cooldown(mut srv, entity_id_u32)
+                }
+                return match reason {
+                    .Some(r) if !r.is_empty() => "Cancelled: $r",
+                    _ => "Cancelled",
+                }
+            }
+            let still_alive = match srv.sessions.get_view(conn_raw) {
+                .Some(s) => !s.vitals.dead,
+                .None => false,
+            }
+            if !still_alive || stage10_player_dim(srv.stage10, conn_raw) != from_dim {
+                return "Cancelled"
+            }
+        }
+    }
+    dt_transfer_active(mut srv, conn_raw, to_dim_in, via_end_exit, gateway_outer, entry_opt, pearl)
+}
+
+priv fn dt_transfer_active(
+    mut srv: ServerState,
+    conn_raw: u64,
+    to_dim_in: xb_survival.SurvivalDim,
+    via_end_exit: bool,
+    gateway_outer: bool,
+    entry_opt: Option<xb_math.BlockPos>,
+    pearl: bool,
+) -> str needs { std.sys.Fs, xb_net.NetTransport } {
+    if !exec_dim_is_loaded(srv, to_dim_in) {
+        return "Error: destination is not loaded"
+    }
+    let from_dim = stage10_player_dim(srv.stage10, conn_raw)
+    if to_dim_in == .Nether && !srv.hot_plugins.world_gamerule_bool(
+        canonical_player_world_for_srv_dim(srv, from_dim),
+        "allow_entering_nether_using_portals",
+        srv.stage7.gamerules.allow_entering_nether_using_portals,
+    ) {
+        if srv.sessions.get_view(conn_raw) is .Some(es) {
+            if !pearl {
+                dt_set_player_portal_cooldown(mut srv, es.entity_id.cast_unsigned())
+            }
+            return "Error: entering the Nether using portals is disabled"
+        }
+        return "Error: player session missing"
+    }
+    let .Some(s) = srv.sessions.remove(conn_raw) else {
+        return "Error: player session missing"
+    }
+    if via_end_exit && from_dim == .TheEnd && entry_opt.is_some()
+        && (dt_player_won_game(srv, conn_raw) || !dt_player_seen_credits(srv, conn_raw))
+    {
+        let pname = s.name.clone()
+        let show = !dt_player_won_game(srv, conn_raw)
+        srv.sessions.insert(conn_raw, move s)
+        if show {
+            dt_show_end_credits(mut srv, conn_raw)
+        }
+        return "Credits player=$pname from=${managed_key(srv, from_dim)}"
+    }
+    if s.inventory.sleeping {
+        wi_stop_sleeping(mut srv, mut s, true, false)
+    }
+    let prev_x = s.x
+    let prev_y = s.y
+    let prev_z = s.z
+    let prev_yaw = s.yaw
+    let prev_pitch = s.pitch
+    let prev_vx = s.vel_x
+    let prev_vy = s.vel_y
+    let prev_vz = s.vel_z
+    let pname = s.name.clone()
+    let prev_gm = s.vitals.gamemode.to_wire_u8().to_i32()
+    let is_spectator = s.vitals.gamemode == .Spectator
+    let eid = s.entity_id
+    let entity_id_u32 = eid.cast_unsigned()
+    let conn_id = s.conn_id
+    srv.sessions.insert(conn_raw, move s)
+
+    let to_dim = to_dim_in
+    let fx: f64 = 0.5
+    let fy: f64 = 64.0
+    let fz: f64 = 0.5
+    let wire_yaw: f32 = 0.0f32
+    let wire_pitch: f32 = 0.0f32
+    let wire_relatives: i32 = 0
+    let delta_rot: f32 = 0.0f32
+    let ticket_x: f64 = 0.5
+    let ticket_z: f64 = 0.5
+    let built_platform = false
+    let missing_respawn_block = false
+    let tick = srv.tick
+
+    if gateway_outer {
+        let tx = if prev_x >= 0.0 { 1000i32 } else { -1000i32 }
+        let tz = if prev_z >= 0.0 { 1000i32 } else { -1000i32 }
+        dt_ensure_chunk_square(mut srv, to_dim, (tx - 2i32) >> 4, (tx + 2i32) >> 4, (tz - 2i32) >> 4, (tz + 2i32) >> 4)
+        pe_build_end_platform_in_dim(mut srv, to_dim, tx, 49i32, tz)
+        fx = tx.to_f64() + 0.5
+        fy = 49.0
+        fz = tz.to_f64() + 0.5
+        ticket_x = fx
+        ticket_z = fz
+        wire_relatives = DT_REL_NETHER_PORTAL
+        built_platform = true
+    } else if via_end_exit {
+        let (rdim, rx, ry, rz, ryaw, miss) = dt_resolve_player_respawn(mut srv, conn_raw, false)
+        to_dim = rdim
+        fx = rx
+        fy = ry
+        fz = rz
+        wire_yaw = ryaw
+        wire_pitch = 0.0f32
+        wire_relatives = 0
+        ticket_x = fx
+        ticket_z = fz
+        missing_respawn_block = miss
+    } else if to_dim == .TheEnd {
+        let ex0 = xb_survival.END_PLATFORM_X - 2i32
+        let ex1 = xb_survival.END_PLATFORM_X + 2i32
+        let ez0 = xb_survival.END_PLATFORM_Z - 2i32
+        let ez1 = xb_survival.END_PLATFORM_Z + 2i32
+        dt_ensure_chunk_square(mut srv, .TheEnd, ex0 >> 4, ex1 >> 4, ez0 >> 4, ez1 >> 4)
+        let plat = xb_survival.build_end_obsidian_platform_in_bounds(
+            mut srv.stage10.end_world,
+            srv.stage10.obsidian_state_id,
+            srv.stage6.blocks.ids.air,
+            S10_END_MIN_Y,
+            S10_END_SECTIONS,
+        )
+        fx = plat.x.to_f64() + 0.5
+        fy = plat.y.to_f64() + if pearl { 1.0 } else { 0.0 }
+        fz = plat.z.to_f64() + 0.5
+        ticket_x = fx
+        ticket_z = fz
+        wire_yaw = 90.0f32
+        wire_pitch = 0.0f32
+        wire_relatives = DT_REL_END_PORTAL_ENTRY
+        delta_rot = prev_yaw - 90.0f32
+        built_platform = true
+        srv.stage10.portal_count += 1u32
+    } else {
+        let src_axis_x = true
+        if entry_opt is .Some(ep) {
+            let src_entered = dim_enter(mut srv, from_dim)
+            if dt_state_portal_axis(srv, srv.world.get_block(ep)) is .Some(ax) {
+                src_axis_x = ax
+            }
+            if src_entered {
+                dim_leave(mut srv)
+            }
+        }
+        let .Some(scale) = exec_dim_teleport_scale(srv, from_dim, to_dim) else {
+            return "Error: portal world is not loaded"
+        }
+        let wb = wb_for_dim(srv, to_dim)
+        let approx = dt_scale_nether_exit(wb, tick, scale, prev_x, prev_y, prev_z)
+        let search_rad = if to_dim == .Nether {
+            xb_survival.NETHER_PORTAL_SEARCH_RADIUS_NETHER
+        } else {
+            xb_survival.NETHER_PORTAL_SEARCH_RADIUS_OVERWORLD
+        }
+        let to_entered = dim_enter(mut srv, to_dim)
+        dt_load_portal_records(mut srv, approx, search_rad)
+        let found_opt = dt_find_closest_nether_portal(srv, approx, search_rad, wb, tick)
+        if to_entered { dim_leave(mut srv) }
+        // A saved record can outlive a removed frame. Verify before linking and
+        // continue the same search with the now-resident chunk if it was stale.
+        while found_opt is .Some(candidate) {
+            let cp = candidate.chunk_pos()
+            dt_ensure_chunk_square(mut srv, to_dim, cp.x, cp.x, cp.z, cp.z)
+            let entered = dim_enter(mut srv, to_dim)
+            if dt_state_is_nether_portal(srv, srv.world.get_block(candidate)) {
+                if entered { dim_leave(mut srv) }
+                break
+            }
+            pl_poi_set_record(mut srv, candidate, 0u8, false)
+            found_opt = dt_find_closest_nether_portal(srv, approx, search_rad, wb, tick)
+            if entered { dim_leave(mut srv) }
+        }
+        if found_opt.is_none() && is_spectator {
+            dt_set_player_portal_cooldown(mut srv, entity_id_u32)
+            return "Error: spectator cannot create a Nether portal"
+        }
+        let exit_min = approx
+        let exit_w: i32 = 2i32
+        let exit_h: i32 = 3i32
+        if found_opt is .Some(found_pos) {
+            let fcx = found_pos.x >> 4
+            let fcz = found_pos.z >> 4
+            dt_ensure_chunk_square(mut srv, to_dim, fcx - 2i32, fcx + 2i32, fcz - 2i32, fcz + 2i32)
+            let fe = dim_enter(mut srv, to_dim)
+            let f_st = srv.world.get_block(found_pos)
+            let f_axis = dt_state_portal_axis(srv, f_st) ?? true
+            let (rm, rw, rh) = dt_largest_portal_rect(srv, found_pos, f_axis, f_st)
+            if fe {
+                dim_leave(mut srv)
+            }
+            exit_min = rm
+            exit_w = rw
+            exit_h = rh
+            ticket_x = found_pos.x.to_f64() + 0.5
+            ticket_z = found_pos.z.to_f64() + 0.5
+        } else {
+            let margin = DT_PORTAL_CREATE_RADIUS + 2
+            let x0 = (approx.x - margin) >> 4
+            let x1 = (approx.x + margin) >> 4
+            let z0 = (approx.z - margin) >> 4
+            let z1 = (approx.z + margin) >> 4
+            dt_ensure_chunk_square(mut srv, to_dim, x0, x1, z0, z1)
+            let min_y = if to_dim == .Nether { S10_NETHER_MIN_Y } else { -64i32 }
+            let max_y = if to_dim == .Nether { DT_NETHER_LOGICAL_MAX_Y } else { DT_OVERWORLD_LOGICAL_MAX_Y }
+            let ce = dim_enter(mut srv, to_dim)
+            let return_entry: Option<xb_math.BlockPos> = if from_dim == .Overworld && to_dim == .Nether { entry_opt } else { .None }
+            let created = dt_create_nether_portal(mut srv, approx, src_axis_x, min_y, max_y, DT_PORTAL_CREATE_RADIUS, return_entry, wb, tick)
+            if ce {
+                dim_leave(mut srv)
+            }
+            let .Some((cmin, cw, ch)) = created else {
+                dt_set_player_portal_cooldown(mut srv, entity_id_u32)
+                return "Error: unable to create destination Nether portal"
+            }
+            exit_min = cmin
+            exit_w = cw
+            exit_h = ch
+            srv.stage10.portal_count += 1u32
+            if to_dim == .Overworld {
+                stage6_mark_chunk_dirty(mut srv, cmin.chunk_pos())
+            }
+        }
+        let (ax, ay, az, out_rot) = dt_compute_nether_arrival(
+            mut srv,
+            from_dim,
+            entry_opt,
+            prev_x,
+            prev_y,
+            prev_z,
+            to_dim,
+            exit_min,
+            exit_w,
+            exit_h,
+            wb,
+            tick,
+        )
+        fx = ax
+        fy = ay
+        fz = az
+        if found_opt.is_none() {
+            ticket_x = fx
+            ticket_z = fz
+        }
+        wire_yaw = out_rot
+        wire_pitch = 0.0f32
+        wire_relatives = DT_REL_NETHER_PORTAL
+        delta_rot = -out_rot
+    }
+
+    dt_set_player_portal_cooldown(mut srv, entity_id_u32)
+    if pearl {
+        wire_yaw = 0.0f32
+        wire_pitch = 0.0f32
+        wire_relatives = if to_dim == from_dim { DT_REL_ENDER_PEARL } else { 0 }
+    }
+    let (new_yaw, new_pitch) = dt_abs_rotation(prev_yaw, prev_pitch, wire_yaw, wire_pitch, wire_relatives)
+    let (new_vx, new_vy, new_vz) = if (wire_relatives & DT_REL_DELTA) != 0 {
+        dt_rotate_delta(prev_vx, prev_vy, prev_vz, delta_rot)
+    } else {
+        (0.0f64, 0.0f64, 0.0f64)
+    }
+
+    if srv.sessions.remove(conn_raw) is .Some(mut_s) {
+        if to_dim != from_dim {
+            dt_leave_player_world(mut srv, mut mut_s, from_dim)
+            if to_dim == .Overworld {
+                let _ = srv.stage10.player_dims.remove(conn_raw)
+            } else {
+                srv.stage10.player_dims.insert(conn_raw, to_dim)
+            }
+            if to_dim is .Custom(_) {
+                srv.hot_plugins.player_worlds.insert(conn_raw, xb_api.own_str(managed_name(srv, to_dim)))
+            } else {
+                sync_player_world_for_dim(mut srv, conn_raw, to_dim)
+            }
+        } else if pearl {
+            let _ = s8_dismount_entity(mut srv, eid, false, true)
+        }
+        mut_s.x = fx
+        mut_s.y = fy
+        mut_s.z = fz
+        mut_s.last_tick_x = fx
+        mut_s.last_tick_y = fy
+        mut_s.last_tick_z = fz
+        mut_s.yaw = new_yaw
+        mut_s.pitch = new_pitch
+        mut_s.vel_x = new_vx
+        mut_s.vel_y = new_vy
+        mut_s.vel_z = new_vz
+        mut_s.vx_horiz = new_vx
+        mut_s.vz_horiz = new_vz
+        mut_s.on_ground = true
+        mut_s.fall_distance = 0.0
+        sync_session_to_entity_table(mut srv, mut_s)
+        players_cache_update_pose(mut srv.players_cache, conn_raw, fx, fy, fz, new_yaw, new_pitch, true)
+        srv.sessions.insert(conn_raw, move mut_s)
+    }
+
+    s10_place_portal_ticket(mut srv, to_dim, ticket_x, ticket_z)
+
+    let to_name = managed_key(srv, to_dim).clone()
+    let from_name = managed_key(srv, from_dim).clone()
+    if to_dim != from_dim {
+        dt_send_respawn_and_header(
+            mut srv,
+            conn_raw,
+            conn_id,
+            to_dim,
+            prev_gm,
+            .Some(prev_gm),
+            DT_PLAYER_PORTAL_COOLDOWN_TICKS.cast_signed(),
+            xb_proto.RESPAWN_KEEP_ALL_DATA,
+        )
+    }
+    if missing_respawn_block {
+        srv.writer.clear()
+        xb_proto.GameEvent { event: DT_GAME_EVENT_NO_RESPAWN_BLOCK, param: 0.0f32 }.encode(mut srv.writer)
+        let _ = send_packet_from_writer(mut srv, conn_id, xb_proto.PLAY_CB_GAME_EVENT)
+    }
+
+    let tid = dt_next_teleport_id(mut srv)
+    srv.writer.clear()
+    xb_proto.PlayerPosition {
+        teleport_id: tid,
+        change: xb_proto.PositionMoveRotation {
+            x: fx, y: fy, z: fz,
+            dx: 0.0, dy: 0.0, dz: 0.0,
+            y_rot: wire_yaw, x_rot: wire_pitch,
+        },
+        relatives: wire_relatives,
+    }.encode(mut srv.writer)
+    let _ = send_packet_from_writer(mut srv, conn_id, xb_proto.PLAY_CB_PLAYER_POSITION)
+
+    if to_dim != from_dim {
+        dt_attach_player(mut srv, conn_id, to_dim, fx, fz, wire_yaw, wire_pitch)
+        adv_on_changed_dimension(mut srv, conn_raw, from_name, to_name)
+        if !via_end_exit && !gateway_outer && from_dim == .Nether && to_dim == .Overworld {
+            adv_on_fall_distance(
+                mut srv,
+                conn_raw,
+                prev_x,
+                prev_y,
+                prev_z,
+                xb_advancements.TriggerKind.NetherTravel,
+            )
+        }
+    } else {
+        handle_player_chunk_center_change(mut srv, conn_id, fx, fy, fz)
+    }
+    if !gateway_outer && !pearl {
+        srv.writer.clear()
+        xb_proto.LevelEvent {
+            event_type: DT_LEVEL_EVENT_PORTAL_TRAVEL,
+            pos: xb_math.BlockPos.new(0i32, 0i32, 0i32),
+            data: 0i32,
+            global: false,
+        }.encode(mut srv.writer)
+        let _ = send_packet_from_writer(mut srv, conn_id, xb_proto.PLAY_CB_LEVEL_EVENT)
+    }
+    tr_mark_all_scan_now(mut srv)
+
+    let plat_str = s10_bool_str(built_platform)
+    "Portal player=$pname from=$from_name to=$to_name x=${s10_fmt_f64_1(fx)} y=${s10_fmt_f64_1(fy)} z=${s10_fmt_f64_1(fz)} platform=$plat_str"
+}

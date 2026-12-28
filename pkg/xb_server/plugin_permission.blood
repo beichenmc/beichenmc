@@ -1,0 +1,984 @@
+/// Unified permission synchronization, capability-gated snapshot publication,
+/// RBAC role-grant projection, and per-viewer command tree push helpers.
+///
+/// Reconciles:
+/// - `srv.plugin_perm_nodes` (keyed by `perm_node_key`)
+/// - `srv.hot_plugins.permission_grants` (feeds `host.permission.<node>`)
+/// - active RBAC plugin state (`xb_perms` KV/list layout, read once per sync)
+/// - capability-gated `PlayerPermSnapshot` publications (`allow-permission-snapshots`)
+/// - `srv.hot_command_registry` and the shared actor grant cache.
+namespace xb_server
+
+/// Maximum resolved permission nodes allowed in one published snapshot.
+pub const MAX_PERM_NODES: u64 = 4096u64
+/// Maximum byte length allowed for one node name, group name, prefix, or suffix.
+pub const MAX_PERM_TEXT: u64 = 256u64
+
+/// Input record for capability-gated permission snapshot publication.
+pub struct PermSnapshotInput {
+    pub nodes: Vec<(str, bool)>,
+    pub primary_group: str,
+    pub prefix: Option<str>,
+    pub suffix: Option<str>,
+    pub weight: i32,
+}
+
+priv fn perm_min_future_expiry(cur: u64, candidate: u64, now_tick: u64) -> u64 {
+    if candidate == 0u64 || (now_tick > 0u64 && candidate <= now_tick) {
+        return cur
+    }
+    if cur == 0u64 || candidate < cur {
+        candidate
+    } else {
+        cur
+    }
+}
+
+priv fn perm_overlay_tier_split(
+    plugin_idx: Map<str, Map<str, bool>>,
+    host_grants: Map<str, Map<str, bool>>,
+    key: str,
+    mut dest: Map<str, bool>,
+) {
+    if plugin_idx.get_view(key) is .Some(b1) {
+        xb_plugins.perm_overlay_higher_over_lower(mut dest, b1)
+    }
+    if host_grants.get_view(key) is .Some(b2) {
+        xb_plugins.perm_overlay_higher_over_lower(mut dest, b2)
+    }
+}
+
+priv fn perm_overlay_split_subject_scoped(
+    plugin_idx: Map<str, Map<str, bool>>,
+    host_grants: Map<str, Map<str, bool>>,
+    actor_name: str,
+    actor_uuid: str,
+    mut dest: Map<str, bool>,
+) {
+    if plugin_idx.is_empty() && host_grants.is_empty() {
+        return
+    }
+    perm_overlay_tier_split(plugin_idx, host_grants, "*", mut dest)
+    let name_raw = actor_name.trim()
+    let name_lower = hot_ascii_lower_str(name_raw)
+    if !name_lower.is_empty() {
+        perm_overlay_tier_split(plugin_idx, host_grants, name_lower, mut dest)
+    }
+    if !name_raw.is_empty() && name_raw != name_lower {
+        perm_overlay_tier_split(plugin_idx, host_grants, name_raw, mut dest)
+    }
+    let uuid_raw = actor_uuid.trim()
+    let uuid_compact = xb_plugins.hi_norm_uuid_compact(uuid_raw)
+    let uuid_dashed = perm_norm_uuid_dashed(uuid_raw)
+    if !uuid_compact.is_empty() {
+        perm_overlay_tier_split(plugin_idx, host_grants, uuid_compact, mut dest)
+    }
+    if !uuid_dashed.is_empty() && uuid_dashed != uuid_compact {
+        perm_overlay_tier_split(plugin_idx, host_grants, uuid_dashed, mut dest)
+    }
+    if !uuid_raw.is_empty() && uuid_raw != uuid_compact && uuid_raw != uuid_dashed {
+        perm_overlay_tier_split(plugin_idx, host_grants, uuid_raw, mut dest)
+    }
+}
+
+priv fn perm_norm_uuid_dashed(raw: str) -> str {
+    let compact = xb_plugins.hi_norm_uuid_compact(raw)
+    if compact.len() == 32u64 {
+        return xb_api.own_str("${compact[0u64..8u64]}-${compact[8u64..12u64]}-${compact[12u64..16u64]}-${compact[16u64..20u64]}-${compact[20u64..32u64]}")
+    }
+    hot_ascii_lower_str(raw.trim())
+}
+
+priv fn perm_parse_node_key(key: str) -> Option<(str, str)> {
+    let colon = key.find(":") catch {
+        NotFound { .. } => { return .None },
+    }
+    let len_str = key[0u64..colon]
+    let subj_len = std.num.parse_u64(len_str) catch {
+        std.Malformed { .. } | std.Overflow { .. } => { return .None },
+    }
+    let subj_start = colon + 1u64
+    let sep_idx = subj_start + subj_len
+    if sep_idx >= key.len() || key.byte(sep_idx) != 58u8 {
+        return .None
+    }
+    let subj = xb_api.own_str(key[subj_start..sep_idx])
+    let node = xb_api.own_str(key[(sep_idx + 1u64)..key.len()])
+    if subj.is_empty() || node.is_empty() {
+        return .None
+    }
+    .Some((subj, node))
+}
+
+priv fn perm_index_plugin_perm_nodes(src: Map<str, bool>) -> Map<str, Map<str, bool>> {
+    let index: Map<str, Map<str, bool>> = Map.new()
+    if src.is_empty() {
+        return index
+    }
+    let keys = src.keys_view()
+    for i in 0u64..keys.len() {
+        let raw_key = keys[i]
+        if perm_parse_node_key(raw_key) is .Some(pair) {
+            let (subj, raw_node) = pair
+            if hot_normalize_perm_node(raw_node) is .Some(node) {
+                if src.lookup(raw_key) is .Some(allowed) {
+                    let bucket: Map<str, bool> = match index.remove(subj) {
+                        .Some(m) => move m,
+                        .None => Map.new(),
+                    }
+                    bucket.insert(move node, allowed)
+                    index.insert(move subj, move bucket)
+                }
+            }
+        }
+    }
+    index
+}
+
+priv fn perm_push_unique_str(mut out: Vec<str>, mut seen: Set<str>, raw: str) {
+    if hot_normalize_perm_node(raw) is .Some(n) {
+        if seen.insert(n.clone()) {
+            out.push(move n)
+        }
+    }
+}
+
+priv fn perm_extract_declared_nodes(reg: HotCommandRegistry) -> Vec<str> {
+    let out: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    for pi in 0u64..reg.plugins.len() {
+        let p = reg.plugins[pi]
+        let dkeys = p.perm_defaults.keys_view()
+        for di in 0u64..dkeys.len() {
+            perm_push_unique_str(mut out, mut seen, dkeys[di])
+        }
+        let ikeys = p.inheritance.parents.keys_view()
+        for ii in 0u64..ikeys.len() {
+            let child = ikeys[ii]
+            perm_push_unique_str(mut out, mut seen, child)
+            if p.inheritance.parents.get_view(child) is .Some(parents) {
+                for j in 0u64..parents.len() {
+                    perm_push_unique_str(mut out, mut seen, parents[j])
+                }
+            }
+        }
+        for ri in 0u64..p.perm_rules.len() {
+            let rule = p.perm_rules[ri]
+            for ni in 0u64..rule.nodes.len() {
+                perm_push_unique_str(mut out, mut seen, rule.nodes[ni].node)
+            }
+            if rule.parent is .Some(pn) {
+                perm_push_unique_str(mut out, mut seen, pn)
+            }
+        }
+    }
+    out.sort()
+    out
+}
+
+/// Syncs `srv.hot_command_registry` once and refreshes `srv.hot_plugins.declared_perm_nodes`
+/// only when plugin command schemas changed.
+pub fn perm_sync_command_registry(mut srv: ServerState) -> bool {
+    let reg = std.mem.replace(mut srv.hot_command_registry, HotCommandRegistry.empty())
+    let rebuilt = reg.sync(srv.hot_plugins)
+    if rebuilt {
+        let declared = perm_extract_declared_nodes(reg)
+        srv.hot_plugins.set_declared_perm_nodes(declared.view_of())
+    }
+    srv.hot_command_registry = move reg
+    rebuilt
+}
+
+priv fn perm_validate_text(field: str, s: str) -> Result<(), str> {
+    if s.len() > MAX_PERM_TEXT {
+        .Err("$field is longer than $MAX_PERM_TEXT bytes")
+    } else {
+        .Ok(())
+    }
+}
+
+/// Validates bounds and normalizes node keys (last entry wins on duplicate key),
+/// matching Rust `beichen-plugin-bridge/src/api/perms.rs` and `PermSnapshot::new`.
+pub fn perm_validate_snapshot(
+    snap: PermSnapshotInput,
+) -> Result<xb_plugins.PlayerPermSnapshot, str> {
+    if snap.nodes.len() > MAX_PERM_NODES {
+        return .Err("more than $MAX_PERM_NODES nodes")
+    }
+    perm_validate_text("primary-group", snap.primary_group)?
+    let clean_prefix: Option<str> = match snap.prefix {
+        .Some(p) => {
+            perm_validate_text("prefix", p)?
+            .Some(xb_api.own_str(p))
+        },
+        .None => .None,
+    }
+    let clean_suffix: Option<str> = match snap.suffix {
+        .Some(sf) => {
+            perm_validate_text("suffix", sf)?
+            .Some(xb_api.own_str(sf))
+        },
+        .None => .None,
+    }
+    let nodes: Map<str, bool> = Map.new()
+    for i in 0u64..snap.nodes.len() {
+        let (raw_node, val) = snap.nodes[i]
+        perm_validate_text("node", raw_node)?
+        let .Some(norm_node) = hot_normalize_perm_node(raw_node) else {
+            return .Err("invalid permission node '$raw_node'")
+        }
+        nodes.insert(move norm_node, val)
+    }
+    let fp = xb_plugins.perm_snapshot_fingerprint(
+        nodes,
+        snap.primary_group,
+        clean_prefix,
+        clean_suffix,
+        snap.weight,
+    )
+    .Ok(xb_plugins.PlayerPermSnapshot {
+        nodes: move nodes,
+        primary_group: xb_api.own_str(snap.primary_group),
+        prefix: clean_prefix,
+        suffix: clean_suffix,
+        weight: snap.weight,
+        fingerprint: fp,
+    })
+}
+
+priv fn perm_find_online_conn(srv: ServerState, target: str) -> Option<(u64, str)> {
+    let trimmed = target.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    let target_lower = hot_ascii_lower_str(trimmed)
+    let target_compact = xb_plugins.hi_norm_uuid_compact(trimmed)
+    let ids = srv.play_conns.items_view()
+    for i in 0u64..ids.len() {
+        let cid = ids[i]
+        if srv.sessions.get_view(cid) is .Some(s) {
+            let uuid_dashed = s.uuid.to_dashed_str()
+            let uuid_compact = xb_plugins.hi_norm_uuid_compact(uuid_dashed)
+            if (!target_compact.is_empty() && uuid_compact == target_compact)
+                || s.name == trimmed
+                || hot_ascii_lower_str(s.name) == target_lower
+            {
+                return .Some((cid, xb_api.own_str(uuid_compact)))
+            }
+        }
+    }
+    .None
+}
+
+/// Capability-gated permission snapshot publisher mirroring Rust `perms.set-player-perms`.
+/// Returns `false` when the writer lacks `allow-permission-snapshots`, the player is
+/// offline, or snapshot bounds are violated. Pushes `EntityEvent` + `Commands` strictly
+/// to the affected player only when the snapshot changed.
+pub fn perm_set_player_snapshot(
+    mut srv: ServerState,
+    writer_plugin: str,
+    target_player: str,
+    snapshot_opt: Option<PermSnapshotInput>,
+) -> bool needs { xb_net.NetTransport } {
+    let writer = writer_plugin.trim()
+    if writer.is_empty() || !srv.hot_plugins.can_publish_perm_snapshots(writer) {
+        if !writer.is_empty() && !srv.hot_plugins.perm_writer_warned.contains(writer) {
+            let _ = srv.hot_plugins.perm_writer_warned.insert(xb_api.own_str(writer))
+            srv.log_line("[$writer] permission snapshot refused: missing allow-permission-snapshots capability")
+        }
+        return false
+    }
+    let .Some(found) = perm_find_online_conn(srv, target_player) else {
+        return false
+    }
+    let (cid, uuid_key) = found
+    if uuid_key.is_empty() {
+        return false
+    }
+    let nodes_changed = false
+    match snapshot_opt {
+        .Some(raw_snap) => {
+            let validated = match perm_validate_snapshot(raw_snap) {
+                .Ok(s) => s,
+                .Err(msg) => {
+                    srv.log_line("[$writer] permission snapshot refused: $msg")
+                    return false
+                },
+            }
+            let new_nodes_fp = xb_plugins.perm_map_fingerprint(validated.nodes)
+            let prev_fp: Option<u64> = .None
+            let prev_nodes_fp: Option<u64> = .None
+            if srv.hot_plugins.player_perm_snapshots.get_view(uuid_key) is .Some(prev) {
+                prev_fp = .Some(prev.fingerprint)
+                prev_nodes_fp = .Some(xb_plugins.perm_map_fingerprint(prev.nodes))
+            }
+            let meta_or_nodes_changed = prev_fp != .Some(validated.fingerprint)
+            nodes_changed = prev_nodes_fp != .Some(new_nodes_fp)
+            if meta_or_nodes_changed {
+                srv.hot_plugins.player_perm_snapshots.insert(uuid_key, move validated)
+            }
+        },
+        .None => {
+            nodes_changed = srv.hot_plugins.player_perm_snapshots.remove(uuid_key).is_some()
+        },
+    }
+    if nodes_changed {
+        srv.hot_plugins.bump_perm_epoch()
+        perm_push_viewer_if_changed(mut srv, cid)
+    }
+    true
+}
+
+/// Applies `PluginAction.SetPermissionNode` into both `srv.plugin_perm_nodes` and
+/// `srv.hot_plugins.permission_grants`, rejecting empty subjects or invalid/overlong nodes.
+/// Returns `true` when wildcard subject `"*"` was updated.
+priv fn perm_apply_set_node(
+    mut srv: ServerState,
+    subject: str,
+    node: str,
+    allowed: bool,
+    mut dirty_subjects: Vec<str>,
+) -> bool {
+    let subj = subject.trim()
+    if subj.is_empty() {
+        srv.log_line("rejected SetPermissionNode: empty subject")
+        return false
+    }
+    if node.len() > MAX_PERM_TEXT {
+        srv.log_line("rejected SetPermissionNode: node exceeds $MAX_PERM_TEXT bytes")
+        return false
+    }
+    let .Some(norm_node) = hot_normalize_perm_node(node) else {
+        srv.log_line("rejected SetPermissionNode: invalid node '$node'")
+        return false
+    }
+    srv.plugin_perm_nodes.insert(perm_node_key(subj, norm_node), allowed)
+    srv.hot_plugins.set_permission_grant(subj, norm_node, allowed)
+    if subj == "*" {
+        return true
+    }
+    if !dirty_subjects.contains(subj) {
+        dirty_subjects.push(xb_api.own_str(subj))
+    }
+    false
+}
+
+/// Removes one explicit node override from both `srv.plugin_perm_nodes` and
+/// `srv.hot_plugins.permission_grants` and updates affected online viewers.
+pub fn perm_revoke_node(
+    mut srv: ServerState,
+    subject: str,
+    node: str,
+) -> bool needs { xb_net.NetTransport } {
+    let subj = subject.trim()
+    if subj.is_empty() {
+        return false
+    }
+    let .Some(norm_node) = hot_normalize_perm_node(node) else {
+        return false
+    }
+    let removed_a = srv.plugin_perm_nodes.remove(perm_node_key(subj, norm_node)).is_some()
+    let removed_b = srv.plugin_perm_nodes.remove(perm_node_key(subj, node.trim())).is_some()
+    let had_grant = srv.hot_plugins.permission_grants.get_view(subj) is .Some(b) && b.contains(norm_node)
+    srv.hot_plugins.remove_permission_grant(subj, norm_node)
+    let changed = removed_a || removed_b || had_grant
+    if changed {
+        let dirty: Vec<str> = []
+        let all = subj == "*"
+        if !all {
+            dirty.push(xb_api.own_str(subj))
+        }
+        perm_flush_dirty_subjects(mut srv, dirty.view_of(), all)
+    }
+    changed
+}
+
+/// Clears all explicit overrides for `subject` from both grant stores and refreshes
+/// affected online viewers.
+pub fn perm_clear_subject(
+    mut srv: ServerState,
+    subject: str,
+) needs { xb_net.NetTransport } {
+    let subj = subject.trim()
+    if subj.is_empty() {
+        return
+    }
+    let prefix = "${subj.len()}:$subj:"
+    let to_remove: Vec<str> = []
+    let keys = srv.plugin_perm_nodes.keys_view()
+    for i in 0u64..keys.len() {
+        if keys[i].starts_with(prefix) {
+            to_remove.push(xb_api.own_str(keys[i]))
+        }
+    }
+    let removed_any = !to_remove.is_empty()
+    for i in 0u64..to_remove.len() {
+        let _ = srv.plugin_perm_nodes.remove(to_remove[i])
+    }
+    let had_bucket = srv.hot_plugins.permission_grants.contains(subj)
+    srv.hot_plugins.clear_permission_grants(subj)
+    if removed_any || had_bucket {
+        let dirty: Vec<str> = []
+        let all = subj == "*"
+        if !all {
+            dirty.push(xb_api.own_str(subj))
+        }
+        perm_flush_dirty_subjects(mut srv, dirty.view_of(), all)
+    }
+}
+
+priv fn perm_resolve_viewer_map_with_index(
+    srv: ServerState,
+    viewer_conn_raw: u64,
+    viewer_name: str,
+    viewer_uuid: str,
+    plugin_idx: Map<str, Map<str, bool>>,
+    rbac_opt: Option<xb_plugins.RbacSnapshot>,
+    mut chain_cache: Map<str, (Vec<Map<str, bool>>, Map<str, bool>, u64)>,
+) -> (Map<str, bool>, u64, u64) {
+    let merged: Map<str, bool> = Map.new()
+    let min_expiry: u64 = 0u64
+
+    // 1-2. Explicit `srv.plugin_perm_nodes` and host `permission_grants` merged
+    // per subject tier (`"*"` < name < UUID) with wildcard shadowing.
+    perm_overlay_split_subject_scoped(
+        plugin_idx,
+        srv.hot_plugins.permission_grants,
+        viewer_name,
+        viewer_uuid,
+        mut merged,
+    )
+
+    let declared = srv.hot_plugins.declared_perm_nodes.view_of()
+    let qctx = srv.hot_plugins.actor_perm_context(viewer_conn_raw)
+
+    // 3. Active RBAC plugin (`xb_perms` layout), resolved once per (context, group chain).
+    if rbac_opt is .Some(snap) {
+        let eff_tick = if srv.tick > 0u64 { srv.tick } else { snap.last_tick }
+        let (rbac_map, rexp) = xb_plugins.resolve_rbac_for_actor(
+            snap,
+            viewer_name,
+            viewer_uuid,
+            qctx,
+            eff_tick,
+            declared,
+            mut chain_cache,
+        )
+        xb_plugins.perm_overlay_higher_over_lower(mut merged, rbac_map)
+        min_expiry = perm_min_future_expiry(min_expiry, rexp, eff_tick)
+    }
+
+    // 4. Capability-gated published permission snapshot (highest precedence).
+    if srv.hot_plugins.find_player_snapshot_key(viewer_name, viewer_uuid) is .Some(skey) {
+        if srv.hot_plugins.player_perm_snapshots.get_view(skey) is .Some(psnap) {
+            xb_plugins.perm_overlay_higher_over_lower(mut merged, psnap.nodes)
+        }
+    }
+
+    xb_plugins.perm_expand_declared_wildcards(mut merged, declared)
+
+    let fp = xb_plugins.perm_map_fingerprint(merged)
+    (perm_key_viewer_nodes(merged, viewer_name, viewer_uuid), fp, min_expiry)
+}
+
+priv fn perm_key_viewer_nodes(merged: Map<str, bool>, viewer_name: str, viewer_uuid: str) -> Map<str, bool> {
+    let primary_subject = if !viewer_uuid.trim().is_empty() {
+        viewer_uuid.trim()
+    } else {
+        viewer_name.trim()
+    }
+    let keyed: Map<str, bool> = Map.new()
+    if !primary_subject.is_empty() {
+        let mkeys = merged.keys_view()
+        for i in 0u64..mkeys.len() {
+            let node = mkeys[i]
+            if merged.lookup(node) is .Some(allowed) {
+                keyed.insert(hot_perm_node_key(primary_subject, node), allowed)
+            }
+        }
+    }
+    move keyed
+}
+
+priv fn perm_encode_and_send_commands(
+    mut srv: ServerState,
+    conn_id: xb_net.ConnId,
+    entity_id: i32,
+    lvl: u8,
+    viewer: CommandViewer,
+    perm_nodes: Map<str, bool>,
+    send_event: bool,
+    fingerprint: Option<u64>,
+) needs { xb_net.NetTransport } {
+    let prev_opt = srv.hot_plugins.viewer_perm_fps.lookup(conn_id.raw)
+    let tree = cv_resolved_tree(srv, viewer, perm_nodes)
+    // Keep the encoded tree in the reusable frame buffer while the small
+    // permission event uses srv.writer. Neither frame needs a second copy.
+    let frame = xb_proto.PacketWriter { buf: std.mem.replace(mut srv.tx_buf, std.bytes.Bytes.new()) }
+    frame.clear()
+    frame.write_varint(xb_proto.PLAY_CB_COMMANDS)
+    tree.encode(mut frame)
+    if send_event {
+        op_send_permission_event(mut srv, conn_id, entity_id, lvl)
+    }
+    let sent = send_raw_packet(mut srv, conn_id, frame.view_of())
+    srv.tx_buf = xb_proto.PacketWriter.into_bytes(move frame)
+    if sent && fingerprint is .Some(fp) {
+        srv.hot_plugins.viewer_perm_fps.insert(conn_id.raw, (fp, lvl, srv.hot_command_registry.fingerprint))
+        match prev_opt {
+            .Some(prev) => {
+                if prev.1 != lvl {
+                    hud_viewer_level_changed(mut srv, conn_id.raw, prev.1, lvl)
+                }
+            },
+            .None => (),
+        }
+    } else {
+        // An anonymous pre-join tree cannot stand in for the resolved viewer.
+        let _ = srv.hot_plugins.viewer_perm_fps.remove(conn_id.raw)
+    }
+}
+
+priv fn perm_send_viewer_commands(
+    mut srv: ServerState,
+    conn_raw: u64,
+    entity_id: i32,
+    op_level: u8,
+    perm_nodes: Map<str, bool>,
+    fp: u64,
+) needs { xb_net.NetTransport } {
+    let lvl = op_clamp_level(op_level)
+    let conn_id = xb_net.ConnId { raw: conn_raw }
+    let viewer = command_viewer_for(srv, conn_id, lvl)
+    perm_encode_and_send_commands(mut srv, conn_id, entity_id, lvl, viewer, perm_nodes, true, .Some(fp))
+}
+
+/// Pre-encodes an explicit resolved viewer's unified `Commands` tree (including
+/// RBAC/snapshot grants, hidden-path pruning, and root deduplication) and records
+/// its resolved fingerprint even before a joining session is inserted into `srv.sessions`.
+pub fn perm_push_op_commands_for_viewer(
+    mut srv: ServerState,
+    conn_id: xb_net.ConnId,
+    entity_id: i32,
+    viewer: CommandViewer,
+    send_event: bool,
+) needs { xb_net.NetTransport } {
+    let lvl = op_clamp_level(viewer.op)
+    let _ = perm_sync_command_registry(mut srv)
+    if srv.sessions.contains(conn_id.raw)
+        || !viewer.name.trim().is_empty()
+        || !viewer.uuid.trim().is_empty()
+    {
+        let plugin_idx = perm_index_plugin_perm_nodes(srv.plugin_perm_nodes)
+        let rbac_opt = srv.hot_plugins.extract_rbac_snapshot()
+        let chain_cache: Map<str, (Vec<Map<str, bool>>, Map<str, bool>, u64)> = Map.new()
+        let (perm_nodes, fp, exp) = perm_resolve_viewer_map_with_index(
+            srv,
+            conn_id.raw,
+            viewer.name,
+            viewer.uuid,
+            plugin_idx,
+            rbac_opt,
+            mut chain_cache,
+        )
+        if exp > 0u64 {
+            srv.hot_plugins.perm_next_expiry_tick = perm_min_future_expiry(srv.hot_plugins.perm_next_expiry_tick, exp, srv.tick)
+        }
+        perm_encode_and_send_commands(mut srv, conn_id, entity_id, lvl, viewer, perm_nodes, send_event, .Some(fp))
+    } else {
+        let fallback_nodes = std.mem.replace(mut srv.plugin_perm_nodes, Map.new())
+        perm_encode_and_send_commands(mut srv, conn_id, entity_id, lvl, viewer, fallback_nodes, send_event, .None)
+        srv.plugin_perm_nodes = move fallback_nodes
+    }
+}
+
+/// Pre-encodes the viewer's unified `Commands` tree (including RBAC/snapshot grants,
+/// hidden-path pruning, and root deduplication) before emitting `EntityEvent` so
+/// clients never observe a tree-build gap after an operator change.
+pub fn perm_push_op_commands(
+    mut srv: ServerState,
+    conn_id: xb_net.ConnId,
+    entity_id: i32,
+    op_level: u8,
+    send_event: bool,
+) needs { xb_net.NetTransport } {
+    let viewer = command_viewer_for(srv, conn_id, op_clamp_level(op_level))
+    perm_push_op_commands_for_viewer(mut srv, conn_id, entity_id, viewer, send_event)
+}
+
+priv fn perm_viewer_session_info(srv: ServerState, conn_raw: u64) -> Option<(i32, u8, str, str)> {
+    if srv.sessions.get_view(conn_raw) is .Some(s) {
+        let is_play = match s.phase {
+            .Play => true,
+            _ => false,
+        }
+        if is_play {
+            return .Some((
+                s.entity_id,
+                op_clamp_level(ac_op_level(srv, s)),
+                xb_api.own_str(s.name),
+                s.uuid.to_dashed_str(),
+            ))
+        }
+    }
+    .None
+}
+
+/// Pushes updated `EntityEvent` + `Commands` strictly to `conn_raw` if its effective
+/// permission fingerprint, op level, or command registry fingerprint changed.
+pub fn perm_push_viewer_if_changed(
+    mut srv: ServerState,
+    conn_raw: u64,
+) needs { xb_net.NetTransport } {
+    let .Some(info) = perm_viewer_session_info(srv, conn_raw) else {
+        return
+    }
+    let (eid, lvl, vname, vuuid) = info
+    let reg_changed = perm_sync_command_registry(mut srv)
+    let reg_fp = srv.hot_command_registry.fingerprint
+    let plugin_idx = perm_index_plugin_perm_nodes(srv.plugin_perm_nodes)
+    let rbac_opt = srv.hot_plugins.extract_rbac_snapshot()
+    let chain_cache: Map<str, (Vec<Map<str, bool>>, Map<str, bool>, u64)> = Map.new()
+    let (perm_nodes, fp, exp) = perm_resolve_viewer_map_with_index(srv, conn_raw, vname, vuuid, plugin_idx, rbac_opt, mut chain_cache)
+    if exp > 0u64 {
+        srv.hot_plugins.perm_next_expiry_tick = perm_min_future_expiry(srv.hot_plugins.perm_next_expiry_tick, exp, srv.tick)
+    }
+    let prev = srv.hot_plugins.viewer_perm_fps.lookup(conn_raw)
+    if reg_changed || prev != .Some((fp, lvl, reg_fp)) {
+        perm_send_viewer_commands(mut srv, conn_raw, eid, lvl, perm_nodes, fp)
+    }
+}
+
+/// Evaluates all online play viewers once in O(G + P + U) using one extracted RBAC
+/// snapshot, one indexed `plugin_perm_nodes` map, and one shared group-chain cache,
+/// pushing `EntityEvent` + `Commands` strictly to viewers whose state changed.
+pub fn perm_push_changed_viewers(mut srv: ServerState) needs { xb_net.NetTransport } {
+    let reg_changed = perm_sync_command_registry(mut srv)
+    perm_push_changed_viewers_with_reg(mut srv, reg_changed)
+}
+
+priv fn perm_push_changed_viewers_with_reg(
+    mut srv: ServerState,
+    reg_changed: bool,
+) needs { xb_net.NetTransport } {
+    let reg_fp = srv.hot_command_registry.fingerprint
+    let conns = snapshot_play_conns(srv)
+    let rbac_opt = srv.hot_plugins.extract_rbac_snapshot()
+    let plugin_idx = perm_index_plugin_perm_nodes(srv.plugin_perm_nodes)
+    let chain_cache: Map<str, (Vec<Map<str, bool>>, Map<str, bool>, u64)> = Map.new()
+    let global_min_exp: u64 = 0u64
+    for i in 0u64..conns.len() {
+        let cid = conns[i]
+        let .Some(info) = perm_viewer_session_info(srv, cid) else {
+            continue
+        }
+        let (eid, lvl, vname, vuuid) = info
+        let (perm_nodes, fp, exp) = perm_resolve_viewer_map_with_index(srv, cid, vname, vuuid, plugin_idx, rbac_opt, mut chain_cache)
+        global_min_exp = perm_min_future_expiry(global_min_exp, exp, srv.tick)
+        let prev = srv.hot_plugins.viewer_perm_fps.lookup(cid)
+        if reg_changed || prev != .Some((fp, lvl, reg_fp)) {
+            perm_send_viewer_commands(mut srv, cid, eid, lvl, perm_nodes, fp)
+        }
+    }
+    srv.hot_plugins.perm_next_expiry_tick = global_min_exp
+}
+
+priv fn perm_flush_dirty_subjects(
+    mut srv: ServerState,
+    dirty_subjects: [str],
+    dirty_all: bool,
+) needs { xb_net.NetTransport } {
+    srv.hot_plugins.perm_last_tick = srv.tick
+    if dirty_all {
+        perm_push_changed_viewers(mut srv)
+        return
+    }
+    if dirty_subjects.is_empty() {
+        return
+    }
+    let targets: Set<u64> = Set.new()
+    let ordered: Vec<u64> = []
+    for i in 0u64..dirty_subjects.len() {
+        if perm_find_online_conn(srv, dirty_subjects[i]) is .Some(found) {
+            let (cid, _) = found
+            if targets.insert(cid) {
+                ordered.push(cid)
+            }
+        }
+    }
+    if ordered.is_empty() {
+        return
+    }
+    let reg_changed = perm_sync_command_registry(mut srv)
+    let reg_fp = srv.hot_command_registry.fingerprint
+    let plugin_idx = perm_index_plugin_perm_nodes(srv.plugin_perm_nodes)
+    let rbac_opt = srv.hot_plugins.extract_rbac_snapshot()
+    let chain_cache: Map<str, (Vec<Map<str, bool>>, Map<str, bool>, u64)> = Map.new()
+    for i in 0u64..ordered.len() {
+        let cid = ordered[i]
+        let .Some(info) = perm_viewer_session_info(srv, cid) else {
+            continue
+        }
+        let (eid, lvl, vname, vuuid) = info
+        let (perm_nodes, fp, exp) = perm_resolve_viewer_map_with_index(srv, cid, vname, vuuid, plugin_idx, rbac_opt, mut chain_cache)
+        if exp > 0u64 {
+            srv.hot_plugins.perm_next_expiry_tick = perm_min_future_expiry(srv.hot_plugins.perm_next_expiry_tick, exp, srv.tick)
+        }
+        let prev = srv.hot_plugins.viewer_perm_fps.lookup(cid)
+        if reg_changed || prev != .Some((fp, lvl, reg_fp)) {
+            perm_send_viewer_commands(mut srv, cid, eid, lvl, perm_nodes, fp)
+        }
+    }
+}
+
+/// Checks for RBAC state changes, command schema changes, or expired permission nodes;
+/// bumps `perm_epoch` and pushes updates only to affected online viewers when changed.
+pub fn perm_sync_after_mutation(mut srv: ServerState) needs { xb_net.NetTransport } {
+    srv.hot_plugins.perm_last_tick = srv.tick
+    let (has_rbac, rbac_fp) = srv.hot_plugins.rbac_state_fingerprint()
+    let reg_changed = perm_sync_command_registry(mut srv)
+    let expired = srv.hot_plugins.perm_next_expiry_tick > 0u64 && srv.tick >= srv.hot_plugins.perm_next_expiry_tick
+    let rbac_changed = has_rbac != srv.hot_plugins.rbac_was_present || rbac_fp != srv.hot_plugins.rbac_last_fp
+    if reg_changed || expired || rbac_changed {
+        srv.hot_plugins.rbac_was_present = has_rbac
+        srv.hot_plugins.rbac_last_fp = rbac_fp
+        if !has_rbac {
+            srv.hot_plugins.perm_next_expiry_tick = 0u64
+        }
+        srv.hot_plugins.bump_perm_epoch()
+        perm_push_changed_viewers_with_reg(mut srv, reg_changed)
+    }
+}
+
+/// Cleans plugin-specific caches after unload, recomputes `host.dedicated`,
+/// clears sole-writer published snapshots, and immediately withdraws any role
+/// grants owned by the unloaded plugin.
+pub fn perm_on_plugin_unloaded(
+    mut srv: ServerState,
+    plugin_name: str,
+) needs { xb_net.NetTransport } {
+    let trimmed = plugin_name.trim()
+    let cleared_snaps = false
+    if !trimmed.is_empty() {
+        let _ = srv.hot_plugins.schema_game_cache.remove(trimmed)
+        let _ = srv.hot_plugins.perm_writer_warned.remove(trimmed)
+        if srv.hot_plugins.can_publish_perm_snapshots(trimmed)
+            && srv.hot_plugins.perm_snapshot_writers.len() == 1u64
+            && !srv.hot_plugins.player_perm_snapshots.is_empty()
+        {
+            srv.hot_plugins.player_perm_snapshots.clear()
+            srv.hot_plugins.bump_perm_epoch()
+            cleared_snaps = true
+        }
+    }
+    srv.hot_plugins.refresh_dedicated_flags()
+    if cleared_snaps {
+        srv.hot_plugins.perm_last_tick = srv.tick
+        let (has_rbac, rbac_fp) = srv.hot_plugins.rbac_state_fingerprint()
+        let reg_changed = perm_sync_command_registry(mut srv)
+        srv.hot_plugins.rbac_was_present = has_rbac
+        srv.hot_plugins.rbac_last_fp = rbac_fp
+        if !has_rbac {
+            srv.hot_plugins.perm_next_expiry_tick = 0u64
+        }
+        perm_push_changed_viewers_with_reg(mut srv, reg_changed)
+    } else {
+        perm_sync_after_mutation(mut srv)
+    }
+}
+
+/// Prepares host permission state before `HOT_EVENT_PLAYER_JOIN` so plugins receive
+/// up-to-date `host.permission.<node>` flags on join.
+pub fn perm_on_player_join_before(mut srv: ServerState) {
+    srv.hot_plugins.perm_last_tick = srv.tick
+    let _ = perm_sync_command_registry(mut srv)
+    let (has_rbac, rbac_fp) = srv.hot_plugins.rbac_state_fingerprint()
+    if has_rbac != srv.hot_plugins.rbac_was_present || rbac_fp != srv.hot_plugins.rbac_last_fp {
+        srv.hot_plugins.rbac_was_present = has_rbac
+        srv.hot_plugins.rbac_last_fp = rbac_fp
+        if !has_rbac {
+            srv.hot_plugins.perm_next_expiry_tick = 0u64
+        }
+        srv.hot_plugins.bump_perm_epoch()
+    }
+}
+
+/// Finalizes join permission sync and pushes filtered command nodes if needed.
+pub fn perm_on_player_join_after(
+    mut srv: ServerState,
+    conn_raw: u64,
+) needs { xb_net.NetTransport } {
+    perm_sync_after_mutation(mut srv)
+    perm_push_viewer_if_changed(mut srv, conn_raw)
+}
+
+/// Drops per-viewer permission push tracking on disconnect to avoid stale state on reuse.
+pub fn perm_on_player_quit(mut srv: ServerState, conn_raw: u64) {
+    let _ = srv.hot_plugins.viewer_perm_fps.remove(conn_raw)
+}
+
+/// Resolve one interactive viewer against the same actor cache as the guest.
+/// Legacy direct grants are overlaid by subject tier, not by global map order.
+priv fn perm_interactive_grants(
+    mut srv: ServerState,
+    raw: u64,
+    name: str,
+    uuid: str,
+) -> Map<str, bool> {
+    if srv.hot_command_registry.plugins.is_empty() { return Map.new() }
+    srv.hot_plugins.perm_last_tick = srv.tick
+    if !srv.plugin_perm_nodes.is_empty() {
+        let plugin_idx = perm_index_plugin_perm_nodes(srv.plugin_perm_nodes)
+        let chain_cache: Map<str, (Vec<Map<str, bool>>, Map<str, bool>, u64)> = Map.new()
+        let (nodes, _, _) = perm_resolve_viewer_map_with_index(
+            srv, raw, name, uuid, plugin_idx, srv.hot_plugins.extract_rbac_snapshot(), mut chain_cache,
+        )
+        return move nodes
+    }
+    if srv.hot_plugins.resolve_actor_grants(raw, name, uuid) is .Some(key) {
+        if srv.hot_plugins.perm_actor_cache.get_view(key) is .Some(entry) {
+            return perm_key_viewer_nodes(entry.2, name, uuid)
+        }
+    }
+    Map.new()
+}
+
+priv fn perm_lookup_legacy_nodes_wildcard(
+    perm_nodes: Map<str, bool>,
+    subject: str,
+    norm_node: str,
+) -> Option<bool> {
+    if subject.is_empty() {
+        return .None
+    }
+    if perm_nodes.lookup(perm_node_key(subject, norm_node)) is .Some(v) {
+        return .Some(v)
+    }
+    let pos = norm_node.len()
+    while pos > 0u64 {
+        let idx = pos - 1u64
+        if norm_node.byte(idx) == 46u8 && idx > 0u64 {
+            let pat = "${norm_node[0u64..idx]}.*"
+            if perm_nodes.lookup(perm_node_key(subject, pat)) is .Some(wv) {
+                return .Some(wv)
+            }
+        }
+        pos = idx
+    }
+    if perm_nodes.lookup(perm_node_key(subject, "*")) is .Some(gv) {
+        return .Some(gv)
+    }
+    perm_nodes.lookup(perm_node_key(subject, "'*'"))
+}
+
+priv fn perm_lookup_plugin_perm_nodes(
+    perm_nodes: Map<str, bool>,
+    player_name: str,
+    player_uuid: str,
+    norm_node: str,
+) -> Option<bool> {
+    if perm_nodes.is_empty() {
+        return .None
+    }
+    let uuid_raw = player_uuid.trim()
+    let uuid_dashed = perm_norm_uuid_dashed(uuid_raw)
+    let uuid_compact = xb_plugins.hi_norm_uuid_compact(uuid_raw)
+    if perm_lookup_legacy_nodes_wildcard(perm_nodes, uuid_raw, norm_node) is .Some(v) {
+        return .Some(v)
+    }
+    if uuid_dashed != uuid_raw {
+        if perm_lookup_legacy_nodes_wildcard(perm_nodes, uuid_dashed, norm_node) is .Some(v) {
+            return .Some(v)
+        }
+    }
+    if uuid_compact != uuid_raw && uuid_compact != uuid_dashed {
+        if perm_lookup_legacy_nodes_wildcard(perm_nodes, uuid_compact, norm_node) is .Some(v) {
+            return .Some(v)
+        }
+    }
+    let name_raw = player_name.trim()
+    let name_lower = hot_ascii_lower_str(name_raw)
+    if perm_lookup_legacy_nodes_wildcard(perm_nodes, name_raw, norm_node) is .Some(v) {
+        return .Some(v)
+    }
+    if name_lower != name_raw {
+        if perm_lookup_legacy_nodes_wildcard(perm_nodes, name_lower, norm_node) is .Some(v) {
+            return .Some(v)
+        }
+    }
+    perm_lookup_legacy_nodes_wildcard(perm_nodes, "*", norm_node)
+}
+
+/// Unified permission check matching Rust precedence:
+///   1. Capability-gated published player snapshot (`player_perm_snapshots`)
+///   2. Active Tier-B `HOT_EVENT_PERM_CHECK` plugins (e.g. `xb_perms`)
+///   3. Host `HotPluginManager.permission_grants` (UUID -> name -> `"*"`, wildcard aware)
+///   4. `srv.plugin_perm_nodes` fallback (keeps direct native writes consistent)
+///   5. Operator status (live op_level >= 2, legacy srv.ops only before load)
+///   6. Default deny (`(false, "default")`).
+pub fn check_plugin_permission_unified(
+    mut srv: ServerState,
+    conn_raw: u64,
+    player_name: str,
+    player_uuid: str,
+    node: str,
+) -> (bool, str) needs { xb_plugins.HotLoader } {
+    srv.hot_plugins.perm_last_tick = srv.tick
+    let .Some(norm_node) = hot_normalize_perm_node(node) else {
+        return (false, "default")
+    }
+    if conn_raw != 0u64 && (player_uuid.trim().is_empty() || player_name.trim().is_empty()) {
+        if srv.sessions.get_view(conn_raw) is .Some(s) {
+            let uuid = if player_uuid.trim().is_empty() { s.uuid.to_dashed_str() } else { xb_api.own_str(player_uuid) }
+            let name = if player_name.trim().is_empty() { xb_api.own_str(s.name) } else { xb_api.own_str(player_name) }
+            return resolve_effective_permission(mut srv, conn_raw, name, uuid, norm_node)
+        }
+    }
+    resolve_effective_permission(mut srv, conn_raw, player_name, player_uuid, norm_node)
+}
+
+priv fn resolve_effective_permission(
+    mut srv: ServerState,
+    conn_raw: u64,
+    eff_name: str,
+    eff_uuid: str,
+    norm_node: str,
+) -> (bool, str) needs { xb_plugins.HotLoader } {
+    if srv.hot_plugins.lookup_player_snapshot(eff_name, eff_uuid, norm_node) is .Some(allowed) {
+        return (allowed, "plugin")
+    }
+    if !srv.hot_plugins.is_empty() {
+        if srv.hot_plugins.dispatch_perm_check(srv.tick, conn_raw, eff_name, eff_uuid, norm_node) is .Some(allowed) {
+            return (allowed, "plugin")
+        }
+    }
+    if srv.hot_plugins.lookup_permission_grant(eff_name, eff_uuid, norm_node) is .Some(allowed) {
+        return (allowed, "plugin")
+    }
+    if perm_lookup_plugin_perm_nodes(srv.plugin_perm_nodes, eff_name, eff_uuid, norm_node) is .Some(allowed) {
+        return (allowed, "plugin")
+    }
+    if conn_raw != 0u64 {
+        if srv.sessions.get_view(conn_raw) is .Some(s) {
+            let sess_uuid = ac_uuid_norm(s.uuid.to_dashed_str())
+            let req_uuid = ac_uuid_norm(eff_uuid)
+            if !req_uuid.is_empty() && req_uuid != sess_uuid {
+                if ac_op_level_for(srv, req_uuid, eff_name) >= 2u8 {
+                    return (true, "op")
+                }
+                return (false, "default")
+            }
+            if ac_op_level(srv, s) >= 2u8 {
+                return (true, "op")
+            }
+            return (false, "default")
+        }
+    }
+    if ac_op_level_for(srv, ac_uuid_norm(eff_uuid), eff_name) >= 2u8 {
+        return (true, "op")
+    }
+    if !srv.access.loaded && !eff_name.is_empty() && srv.ops.contains(eff_name) {
+        return (true, "op")
+    }
+    (false, "default")
+}

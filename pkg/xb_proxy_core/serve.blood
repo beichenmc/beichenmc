@@ -1,0 +1,1468 @@
+/// Proxy entrypoint: bind the Java listener, initialize addon state, print the
+/// `Listening on /...` readiness line, and run the poll reactor until `stop`.
+namespace xb_proxy_core
+
+priv fn read_bounded_text(path: str, max_bytes: u64) -> str needs { std.sys.Fs } {
+    let text_opt: Option<str> = try {
+        .Some(std.sys.Fs.read_text(path)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+    let .Some(text) = text_opt else { return "" }
+    if text.len() > max_bytes {
+        return ""
+    }
+    text
+}
+
+priv fn load_favicon(path: str) -> str needs { std.sys.Fs } {
+    if path.len() == 0 {
+        return ""
+    }
+    let bytes_opt: Option<Vec<u8>> = try {
+        .Some(std.sys.Fs.read(path)?)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+    let .Some(bytes) = bytes_opt else { return "" }
+    if bytes.len() == 0 || bytes.len() > 1_048_576 {
+        return ""
+    }
+    base64_encode(bytes.view_of())
+}
+
+priv fn write_stdout(s: str) needs { std.sys.Stdio } {
+    let _ = try { std.sys.Stdio.write_out(s)? } catch {
+        std.sys.IoError { .. } => { std.sys.Stdio.eprintln("error: failed to write stdout") },
+    }
+}
+
+priv fn stop_requested(stop: std.sync.Shared<std.sync.Atomic<bool>>) -> bool {
+    std.sync.Shared.with(stop) { a => a.load(std.sync.Ordering.Relaxed) }
+}
+
+priv fn raise_stop(stop: std.sync.Shared<std.sync.Atomic<bool>>) {
+    std.sync.Shared.with(stop) { a => a.store(true, std.sync.Ordering.Release) }
+}
+
+priv fn flush_shared_moderation_store(
+    mod_store: std.sync.Shared<std.sync.Mutex<xb_proxy_addons.ModerationStore>>,
+    path: str,
+) needs { std.sys.Fs, std.sys.Stdio } {
+    let _ = std.sync.Shared.with_mutex(mod_store) { store =>
+        persist_moderation_store(mut store, path)
+    }
+}
+
+pub fn serve(cfg: Config) -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.sys.Signals, std.tasks.Tasks, xb_ossl.Ossl, std.os.Libc } {
+    let watcher = open_reload_signal_watcher()
+    let rc = serve_with_reload_signal(cfg, watcher)
+    close_reload_signal_watcher(move watcher)
+    rc
+}
+
+/// Runs the proxy reactor using a caller-owned primary-thread
+/// `SIGHUP`/`SIGINT`/`SIGTERM` watcher. Worker 0 always runs on the calling
+/// thread so `std.sys.Signals` stays outside forked worker tasks.
+pub fn serve_with_reload_signal(cfg: Config, watcher_opt: Option<std.sys.SignalWatcher>) -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.sys.Signals, std.tasks.Tasks, xb_ossl.Ossl, std.os.Libc } {
+    let .Some(probe_addr) = resolve_addr(cfg.bind.clone()) else {
+        std.sys.Stdio.eprintln("error: invalid bind address `${cfg.bind}` (expected host:port)")
+        return 1
+    }
+    let width = std.num.min(std.tasks.Tasks.width(), 4u64)
+    let use_workers = if width > 1u64 && probe_addr.port() != 0u16 { width } else { 1u64 }
+    let auth_enabled = login_enabled(cfg)
+    let auth_registry_init: Vec<Vec<u8>> = if auth_enabled {
+        let reg = login_load_registry(cfg)
+        if reg.is_empty() {
+            std.sys.Stdio.eprintln("error: failed to load auth registry (required when auth.mode is hybrid or offline)")
+            return 1
+        }
+        reg
+    } else {
+        []
+    }
+    let punishments_path = join_path(cfg.data_dir, cfg.bans_file)
+    let mod_store_init = load_moderation_store(cfg.bans_enabled, punishments_path)
+    let mod_store = std.sync.Shared.new_mutex(move mod_store_init)
+    let hub = std.sync.Shared.new_mutex(ProxyHub.new(use_workers))
+    let bus_version = std.sync.Shared.new_atomic(0u64)
+
+    if use_workers <= 1u64 {
+        let stop = std.sync.Shared.new_atomic(false)
+        if !auth_enabled {
+            let rt = SharedRuntime {
+                mod_store: mod_store.share(),
+                hub: hub.share(),
+                bus_version: bus_version.share(),
+                login_jobs: .None,
+                login_state: .None,
+                worker_id: 0u64,
+                worker_count: 1u64,
+                punishments_path: punishments_path.clone(),
+            }
+            let rc = serve_worker_primary(cfg, 0u64, false, stop, rt, move auth_registry_init, watcher_opt)
+            flush_shared_moderation_store(mod_store, punishments_path)
+            std.sync.Shared.release_atomic(move stop)
+            std.sync.Shared.release_mutex(move mod_store)
+            std.sync.Shared.release_mutex(move hub)
+            std.sync.Shared.release_atomic(move bus_version)
+            return rc
+        }
+        let job_ch = std.sync.Channel.new<LoginWork>(LOGIN_JOB_CAP)
+        let job_sink = std.sync.Channel.sink(job_ch)
+        let login_state = std.sync.Shared.new_mutex(LoginQueueState.new(1u64))
+        let rc: u8 = scope {
+            let auth_task = fork {
+                let stop_ref = stop.share()
+                let ls_ref = login_state.share()
+                login_worker_main(cfg, stop_ref, job_ch, ls_ref)
+                std.sync.Shared.release_atomic(move stop_ref)
+                std.sync.Shared.release_mutex(move ls_ref)
+                0u8
+            }
+            let rt = SharedRuntime {
+                mod_store: mod_store.share(),
+                hub: hub.share(),
+                bus_version: bus_version.share(),
+                login_jobs: .Some(job_sink.share()),
+                login_state: .Some(login_state.share()),
+                worker_id: 0u64,
+                worker_count: 1u64,
+                punishments_path: punishments_path.clone(),
+            }
+            let worker_rc = serve_worker_primary(cfg, 0u64, false, stop, rt, move auth_registry_init, watcher_opt)
+            raise_stop(stop)
+            mark_login_closing(login_state)
+            std.sync.Channel.close(job_ch)
+            let _ = std.tasks.Task.join_ok(move auth_task)
+            worker_rc
+        }
+        flush_shared_moderation_store(mod_store, punishments_path)
+        std.sync.Sink.release(move job_sink)
+        std.sync.Channel.release(move job_ch)
+        std.sync.Shared.release_mutex(move login_state)
+        std.sync.Shared.release_atomic(move stop)
+        std.sync.Shared.release_mutex(move mod_store)
+        std.sync.Shared.release_mutex(move hub)
+        std.sync.Shared.release_atomic(move bus_version)
+        return rc
+    }
+    let stop = std.sync.Shared.new_atomic(false)
+    if !auth_enabled {
+        let code: u8 = scope {
+            let tasks: Vec<std.tasks.Task<u8, std.tasks.NoError>> = Vec.new_linear()
+            let wid = 1u64
+            while wid < use_workers {
+                let worker_id = wid
+                let t = fork {
+                    let stop_ref = stop.share()
+                    let pp = join_path(cfg.data_dir, cfg.bans_file)
+                    let rt = SharedRuntime {
+                        mod_store: mod_store.share(),
+                        hub: hub.share(),
+                        bus_version: bus_version.share(),
+                        login_jobs: .None,
+                        login_state: .None,
+                        worker_id: worker_id,
+                        worker_count: use_workers,
+                        punishments_path: pp,
+                    }
+                    let rc = serve_worker(cfg, worker_id, false, true, stop_ref, rt, [])
+                    std.sync.Shared.release_atomic(move stop_ref)
+                    rc
+                }
+                tasks.push_linear(move t)
+                wid += 1
+            }
+            let pp0 = join_path(cfg.data_dir, cfg.bans_file)
+            let rt0 = SharedRuntime {
+                mod_store: mod_store.share(),
+                hub: hub.share(),
+                bus_version: bus_version.share(),
+                login_jobs: .None,
+                login_state: .None,
+                worker_id: 0u64,
+                worker_count: use_workers,
+                punishments_path: pp0,
+            }
+            let worst = serve_worker_primary(cfg, 0u64, true, stop, rt0, [], watcher_opt)
+            for t in move tasks {
+                let rc = std.tasks.Task.join_ok(move t)
+                if rc != 0u8 {
+                    worst = rc
+                }
+            }
+            worst
+        }
+        flush_shared_moderation_store(mod_store, punishments_path)
+        std.sync.Shared.release_atomic(move stop)
+        std.sync.Shared.release_mutex(move mod_store)
+        std.sync.Shared.release_mutex(move hub)
+        std.sync.Shared.release_atomic(move bus_version)
+        return code
+    }
+    let job_ch = std.sync.Channel.new<LoginWork>(LOGIN_JOB_CAP)
+    let job_sink = std.sync.Channel.sink(job_ch)
+    let login_state = std.sync.Shared.new_mutex(LoginQueueState.new(use_workers))
+    let code: u8 = scope {
+        let auth_task = fork {
+            let stop_ref = stop.share()
+            let ls_ref = login_state.share()
+            login_worker_main(cfg, stop_ref, job_ch, ls_ref)
+            std.sync.Shared.release_atomic(move stop_ref)
+            std.sync.Shared.release_mutex(move ls_ref)
+            0u8
+        }
+        let tasks: Vec<std.tasks.Task<u8, std.tasks.NoError>> = Vec.new_linear()
+        let wid = 1u64
+        while wid < use_workers {
+            let worker_id = wid
+            let t = fork {
+                let stop_ref = stop.share()
+                let pp = join_path(cfg.data_dir, cfg.bans_file)
+                let reg_copy = auth_registry_init.clone()
+                let rt = SharedRuntime {
+                    mod_store: mod_store.share(),
+                    hub: hub.share(),
+                    bus_version: bus_version.share(),
+                    login_jobs: .Some(job_sink.share()),
+                    login_state: .Some(login_state.share()),
+                    worker_id: worker_id,
+                    worker_count: use_workers,
+                    punishments_path: pp,
+                }
+                let rc = serve_worker(cfg, worker_id, false, true, stop_ref, rt, move reg_copy)
+                std.sync.Shared.release_atomic(move stop_ref)
+                rc
+            }
+            tasks.push_linear(move t)
+            wid += 1
+        }
+        let pp0 = join_path(cfg.data_dir, cfg.bans_file)
+        let reg0 = auth_registry_init.clone()
+        let rt0 = SharedRuntime {
+            mod_store: mod_store.share(),
+            hub: hub.share(),
+            bus_version: bus_version.share(),
+            login_jobs: .Some(job_sink.share()),
+            login_state: .Some(login_state.share()),
+            worker_id: 0u64,
+            worker_count: use_workers,
+            punishments_path: pp0,
+        }
+        let worst = serve_worker_primary(cfg, 0u64, true, stop, rt0, move reg0, watcher_opt)
+        for t in move tasks {
+            let rc = std.tasks.Task.join_ok(move t)
+            if rc != 0u8 {
+                worst = rc
+            }
+        }
+        raise_stop(stop)
+        mark_login_closing(login_state)
+        std.sync.Channel.close(job_ch)
+        let _ = std.tasks.Task.join_ok(move auth_task)
+        worst
+    }
+    flush_shared_moderation_store(mod_store, punishments_path)
+    std.sync.Sink.release(move job_sink)
+    std.sync.Channel.release(move job_ch)
+    std.sync.Shared.release_mutex(move login_state)
+    std.sync.Shared.release_atomic(move stop)
+    std.sync.Shared.release_mutex(move mod_store)
+    std.sync.Shared.release_mutex(move hub)
+    std.sync.Shared.release_atomic(move bus_version)
+    code
+}
+
+priv struct WorkerLoopState {
+    pub state: ServerState
+    pub active_cfg: Config
+    pub display: str
+    pub poll_timeout_ns: u64
+}
+
+priv fn worker_init(cfg: Config, worker_id: u64, primary: bool, reuse_port: bool, rt: SharedRuntime, move auth_registry: Vec<Vec<u8>>) -> Option<WorkerLoopState> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Stdio, xb_ossl.Ossl, std.os.Libc } {
+    let .Some(bind_addr) = resolve_addr(cfg.bind) else {
+        std.sys.Stdio.eprintln("error: invalid bind address `${cfg.bind}` (expected host:port)")
+        return .None
+    }
+    let listener_opt: Option<std.os.Fd> = try {
+        .Some(std.sys.Net.listen(bind_addr, std.sys.ListenOptions { reuse_addr: true, reuse_port: reuse_port, backlog: 128 })?)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+    let .Some(listener) = listener_opt else {
+        std.sys.Stdio.eprintln("error: failed to bind ${cfg.bind}")
+        return .None
+    }
+    let actual_port = try {
+        std.sys.Net.local_port(listener)?
+    } catch {
+        std.sys.IoError { .. } => 0u16
+    }
+    let nb_ok = try {
+        std.sys.Net.set_nonblocking(listener, true)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !nb_ok {
+        std.sys.Net.close_quiet(move listener)
+        std.sys.Stdio.eprintln("error: failed to set listener non-blocking")
+        return .None
+    }
+    let listener_fd = std.os.into_raw(move listener)
+    let poll_opt: Option<std.sys.Poller> = try {
+        .Some(std.sys.Poll.open()?)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+    let .Some(poll) = poll_opt else {
+        close_raw_fd(listener_fd)
+        std.sys.Stdio.eprintln("error: failed to open poller")
+        return .None
+    }
+    if !watch_token(mut poll, listener_fd, LISTENER_TOKEN, std.sys.Interest.of(.Readable)) {
+        std.sys.Poll.close(mut poll) ?? ()
+        close_raw_fd(listener_fd)
+        std.sys.Stdio.eprintln("error: failed to watch listener")
+        return .None
+    }
+
+    // Optional Prometheus metrics listener.
+    let metrics_fd = -1
+    if primary && cfg.telemetry_metrics_bind.trim().len() > 0 {
+        if resolve_addr(cfg.telemetry_metrics_bind) is .Some(maddr) {
+            let mlistener_opt: Option<std.os.Fd> = try {
+                .Some(std.sys.Net.listen(maddr, std.sys.ListenOptions { reuse_addr: true, backlog: 32 })?)
+            } catch {
+                std.sys.IoError { .. } => .None
+            }
+            match move mlistener_opt {
+                .Some(ml) => {
+                    let mnb = try {
+                        std.sys.Net.set_nonblocking(ml, true)?
+                        true
+                    } catch {
+                        std.sys.IoError { .. } => false
+                    }
+                    if mnb {
+                        let raw_m = std.os.into_raw(move ml)
+                        if watch_token(mut poll, raw_m, METRICS_LISTENER_TOKEN, std.sys.Interest.of(.Readable)) {
+                            metrics_fd = raw_m
+                        } else {
+                            close_raw_fd(raw_m)
+                        }
+                    } else {
+                        std.sys.Net.close_quiet(move ml)
+                    }
+                },
+                .None => {},
+            }
+        }
+    }
+
+    // Interactive console watches stdin when it is pollable.
+    let console_watched = if primary {
+        try {
+            std.sys.Poll.register(mut poll, 0, std.sys.Token { raw: CONSOLE_TOKEN }, std.sys.Interest.of(.Readable))?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+    } else {
+        false
+    }
+
+    // Addon state.
+    let ab_cfg = xb_proxy_addons.AntiBotConfig {
+        enabled: cfg.antibot_enabled,
+        max_per_ip: cfg.antibot_max_per_ip,
+        max_global: cfg.antibot_max_global,
+        connections_per_ip_per_minute: cfg.antibot_connections_per_minute,
+        ping_before_join: cfg.antibot_ping_before_join,
+        ping_ttl_secs: cfg.antibot_ping_ttl_secs,
+        blocked_ips: cfg.antibot_blocked_ips.clone(),
+    }
+    let firewall = xb_proxy_addons.AntiBotFirewall.new(ab_cfg)
+    let perms_text = if cfg.luckperms_enabled && !cfg.explicit_groups && !cfg.explicit_users {
+        read_bounded_text(join_path(cfg.data_dir, "permissions.json"), 1_048_576)
+    } else { "" }
+    let perms = configured_permissions(cfg, perms_text)
+    let skins_path = join_path(cfg.data_dir, "skins.json")
+    let skins_text = read_bounded_text(skins_path, 1_048_576)
+    let skins = xb_proxy_addons.SkinService.from_json(cfg.skins_enabled, skins_text)
+    let limbo_cfg = xb_proxy_addons.LimboConfig {
+        enabled: cfg.limbo_enabled,
+        reconnect_on_backend_drop: cfg.limbo_reconnect,
+        verify_timeout_secs: cfg.limbo_verify_timeout_secs,
+        verify_cache_ttl_secs: cfg.limbo_verify_cache_ttl_secs,
+        reconnect_max_wait_secs: cfg.limbo_reconnect_max_wait_secs,
+        brand: cfg.limbo_brand.clone(),
+    }
+    let limbo = xb_proxy_addons.LimboGate.new(limbo_cfg)
+    let plhide = xb_proxy_addons.PlHideConfig {
+        enabled: cfg.plhide_enabled,
+        mode: cfg.plhide_mode.clone(),
+        commands: cfg.plhide_commands.clone(),
+        bypass_permission: cfg.plhide_bypass_permission.clone(),
+    }
+    let favicon_b64 = load_favicon(cfg.favicon_path)
+    let maps_opt = xb_via.load(cfg.data_dir)
+
+    let state = ServerState {
+        auth_next: 0u64,
+        auth_pending: Map.new(),
+        auth_registry: move auth_registry,
+        listener_fd: listener_fd,
+        poll: move poll,
+        conns: Map.new(),
+        backend_to_client: Map.new(),
+        maps: maps_opt,
+        firewall: firewall,
+        perms: perms,
+        skins: skins,
+        limbo: limbo,
+        plhide: plhide,
+        metrics: xb_proxy_addons.ProxyMetrics.new(),
+        favicon_b64: favicon_b64,
+        ready: Vec.with_capacity(std.sys.POLL_BATCH),
+        console: ConsoleBuffer.new(),
+        console_watched: console_watched,
+        stop: false,
+        metrics_fd: metrics_fd,
+        metrics_conns: Map.new(),
+        metrics_started: Map.new(),
+        started_ms: std.sys.Clock.now() / 1_000_000,
+        seen_bus_version: 0u64,
+        pending_reloads: [],
+        reload_epoch: 0u64,
+        policy_generation: 1u64,
+        refreshed_generation: 1u64,
+    }
+    // metrics counters start at zero
+    if rt.worker_count > 1u64 {
+        publish_worker_metrics(state, rt)
+    }
+    let active_cfg = cfg.clone()
+    let host_part = active_cfg.bind.clone()
+    let colon = host_part.len()
+    let hb = std.bytes.of_str(host_part)
+    for i in 0..hb.len() {
+        if hb[i] == ':' {
+            colon = i
+        }
+    }
+    let host_only = if colon < host_part.len() { host_part[0..colon].clone() } else { host_part.clone() }
+    let display = "${host_only}:$actual_port"
+    let poll_timeout_ns = if rt.worker_count > 1u64 { 15_000_000u64 } else { 50_000_000u64 }
+    .Some(WorkerLoopState {
+        state: move state,
+        active_cfg: move active_cfg,
+        display: display,
+        poll_timeout_ns: poll_timeout_ns,
+    })
+}
+
+priv fn worker_handle_events(
+    mut state: ServerState,
+    active_cfg: Config,
+    stop: std.sync.Shared<std.sync.Atomic<bool>>,
+    rt: SharedRuntime,
+    now_ms: u64,
+    mut tcp_info_last: Map<i32, u64>,
+    mut tcp_info_backend: Map<i32, i32>,
+    mut failover_tried: Map<i32, Vec<str>>,
+    mut connect_started: Map<i32, u64>,
+    mut metrics_outbox: Map<i32, std.bytes.Bytes>,
+) -> bool needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Stdio, xb_ossl.Ossl, std.os.Libc } {
+    let signal_ready = false
+    let n = state.ready.len()
+    for i in 0..n {
+        let ev = state.ready[i]
+        let tok = ev.token.raw
+        if tok == LISTENER_TOKEN {
+            if rt.worker_count > 1u64 {
+                let prev = worker_metrics_from_state(state)
+                accept_clients(mut state, active_cfg, now_ms)
+                publish_worker_metrics_if_discrete_changed(state, rt, prev)
+            } else {
+                accept_clients(mut state, active_cfg, now_ms)
+            }
+        } else if tok == CONSOLE_TOKEN {
+            if state.console_watched {
+                let got = try {
+                    std.sys.Stdio.read_in_max(mut state.console.inbox, 1024u64)?
+                } catch {
+                    std.sys.IoError { .. } => 0u64
+                }
+                if got == 0 {
+                    std.sys.Poll.deregister(mut state.poll, 0) ?? ()
+                    state.console_watched = false
+                } else {
+                    let lines = take_console_lines(mut state.console)
+                    process_console(mut state, active_cfg, rt, lines)
+                    if state.stop {
+                        raise_stop(stop)
+                    }
+                }
+            }
+        } else if tok == RELOAD_SIGNAL_TOKEN {
+            signal_ready = true
+        } else if tok == METRICS_LISTENER_TOKEN {
+            accept_metrics(mut state, now_ms, mut metrics_outbox)
+        } else if (tok & METRICS_CONN_BIT) != 0 {
+            let mfd = (tok - METRICS_CONN_BIT - 1).to_i32()
+            handle_metrics_conn(mut state, rt, mfd, ev.readable, ev.writable, ev.hangup || ev.error, now_ms, mut metrics_outbox)
+        } else if (tok & BACKEND_BIT) != 0 {
+            let bfd = (tok - BACKEND_BIT - 1).to_i32()
+            if state.backend_to_client.lookup(bfd) is .Some(client_fd) {
+                on_backend_event(mut state, client_fd, bfd, ev.readable, ev.writable, ev.hangup || ev.error, active_cfg, rt, now_ms, mut tcp_info_last, mut tcp_info_backend, mut failover_tried, mut connect_started)
+            }
+        } else {
+            let cfd = (tok - 1).to_i32()
+            on_client_event(mut state, cfd, ev.readable, ev.writable, ev.hangup || ev.error, active_cfg, rt, now_ms, mut tcp_info_last, mut tcp_info_backend, mut failover_tried, mut connect_started)
+        }
+    }
+    signal_ready
+}
+
+priv fn worker_post_events(
+    mut state: ServerState,
+    mut active_cfg: Config,
+    stop: std.sync.Shared<std.sync.Atomic<bool>>,
+    rt: SharedRuntime,
+    now_ms: u64,
+    mut last_metrics_publish_ms: u64,
+    mut tcp_info_last: Map<i32, u64>,
+    mut tcp_info_backend: Map<i32, i32>,
+    mut failover_tried: Map<i32, Vec<str>>,
+    mut connect_started: Map<i32, u64>,
+    mut metrics_outbox: Map<i32, std.bytes.Bytes>,
+) needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Stdio, xb_ossl.Ossl, std.os.Libc } {
+    drain_hub_and_reload(mut state, mut active_cfg, rt, mut tcp_info_last)
+    if state.stop {
+        raise_stop(stop)
+    } else if !stop_requested(stop) {
+        process_pending_reloads(mut state, mut active_cfg, rt, mut tcp_info_last)
+    }
+    if !state.stop && !stop_requested(stop) && state.policy_generation != state.refreshed_generation {
+        refresh_policy_commands(mut state, active_cfg, now_ms)
+    }
+    if login_enabled(active_cfg) {
+        login_pump(mut state, active_cfg, rt, now_ms)
+    }
+    tick_timeouts(mut state, active_cfg, rt, now_ms, mut tcp_info_last, mut tcp_info_backend, mut failover_tried, mut connect_started)
+    tick_metrics_timeouts(mut state, now_ms, mut metrics_outbox)
+    if rt.worker_count > 1u64 && (last_metrics_publish_ms == 0u64 || (now_ms >= last_metrics_publish_ms && now_ms - last_metrics_publish_ms >= METRICS_PUBLISH_INTERVAL_MS)) {
+        publish_worker_metrics(state, rt)
+        last_metrics_publish_ms = now_ms
+    }
+}
+
+priv fn worker_teardown(
+    mut state: ServerState,
+    move rt: SharedRuntime,
+    mut tcp_info_last: Map<i32, u64>,
+    mut tcp_info_backend: Map<i32, i32>,
+    mut failover_tried: Map<i32, Vec<str>>,
+    mut connect_started: Map<i32, u64>,
+    mut metrics_outbox: Map<i32, std.bytes.Bytes>,
+) needs { std.sys.Poll, std.sys.Net, xb_ossl.Ossl } {
+    if state.conns.len() > 0u64 {
+        let keys: Vec<i32> = Vec.with_capacity(state.conns.len())
+        let ck = state.conns.keys_view()
+        for i in 0..ck.len() {
+            keys.push(ck[i])
+        }
+        for i in 0..keys.len() {
+            let held = state.conns.remove(keys[i])
+            let .Some(c) = held else { continue }
+            clear_conn_side_state(keys[i], mut tcp_info_last, mut tcp_info_backend, mut failover_tried, mut connect_started)
+            cleanup_and_unregister(mut state, rt, keys[i], mut c)
+        }
+    }
+    if state.metrics_conns.len() > 0u64 || metrics_outbox.len() > 0u64 || state.metrics_started.len() > 0u64 {
+        let mk: Vec<i32> = Vec.with_capacity(metrics_active_count(state, metrics_outbox))
+        let mkeys = state.metrics_conns.keys_view()
+        for i in 0u64..mkeys.len() {
+            mk.push(mkeys[i])
+        }
+        for i in 0u64..mk.len() {
+            close_metrics_conn(mut state, mk[i], mut metrics_outbox)
+        }
+        if metrics_outbox.len() > 0u64 {
+            let ok: Vec<i32> = Vec.with_capacity(metrics_outbox.len())
+            let okeys = metrics_outbox.keys_view()
+            for i in 0u64..okeys.len() {
+                ok.push(okeys[i])
+            }
+            for i in 0u64..ok.len() {
+                close_metrics_conn(mut state, ok[i], mut metrics_outbox)
+            }
+        }
+        if state.metrics_started.len() > 0u64 {
+            let sk: Vec<i32> = Vec.with_capacity(state.metrics_started.len())
+            let skeys = state.metrics_started.keys_view()
+            for i in 0u64..skeys.len() {
+                sk.push(skeys[i])
+            }
+            for i in 0u64..sk.len() {
+                close_metrics_conn(mut state, sk[i], mut metrics_outbox)
+            }
+        }
+    }
+    if state.metrics_fd >= 0 {
+        std.sys.Poll.deregister(mut state.poll, state.metrics_fd) ?? ()
+        close_raw_fd(state.metrics_fd)
+    }
+    if state.console_watched {
+        std.sys.Poll.deregister(mut state.poll, 0) ?? ()
+    }
+    if rt.worker_count > 1u64 {
+        publish_worker_metrics_final(state, rt)
+    }
+    std.sys.Poll.close(mut state.poll) ?? ()
+    close_raw_fd(state.listener_fd)
+    SharedRuntime.release(move rt)
+}
+
+priv fn serve_worker(cfg: Config, worker_id: u64, primary: bool, reuse_port: bool, stop: std.sync.Shared<std.sync.Atomic<bool>>, move rt: SharedRuntime, move auth_registry: Vec<Vec<u8>>) -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Stdio, xb_ossl.Ossl, std.os.Libc } {
+    let .Some(init_state) = worker_init(cfg, worker_id, primary, reuse_port, rt, move auth_registry) else {
+        raise_stop(stop)
+        SharedRuntime.release(move rt)
+        return 1
+    }
+    let WorkerLoopState { state, active_cfg, display, poll_timeout_ns } = move init_state
+    if primary {
+        write_stdout("Listening on /${display} — Done! XBeichen Proxy listening\n")
+    }
+    let last_metrics_publish_ms = 0u64
+    let tcp_info_last: Map<i32, u64> = Map.new()
+    let tcp_info_backend: Map<i32, i32> = Map.new()
+    let failover_tried: Map<i32, Vec<str>> = Map.new()
+    let connect_started: Map<i32, u64> = Map.new()
+    let metrics_outbox: Map<i32, std.bytes.Bytes> = Map.new()
+    loop {
+        if state.stop || stop_requested(stop) {
+            break
+        }
+        drain_hub_and_reload(mut state, mut active_cfg, rt, mut tcp_info_last)
+        if !state.stop && !stop_requested(stop) {
+            process_pending_reloads(mut state, mut active_cfg, rt, mut tcp_info_last)
+        }
+        state.ready.clear()
+        let wait_ok = try {
+            let _ = std.sys.Poll.wait(mut state.poll, mut state.ready, .Some(poll_timeout_ns))?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        if !wait_ok {
+            break
+        }
+        let now_ms = std.sys.Clock.now() / 1_000_000
+        let _ = worker_handle_events(mut state, active_cfg, stop, rt, now_ms, mut tcp_info_last, mut tcp_info_backend, mut failover_tried, mut connect_started, mut metrics_outbox)
+        worker_post_events(mut state, mut active_cfg, stop, rt, now_ms, mut last_metrics_publish_ms, mut tcp_info_last, mut tcp_info_backend, mut failover_tried, mut connect_started, mut metrics_outbox)
+    }
+    worker_teardown(mut state, move rt, mut tcp_info_last, mut tcp_info_backend, mut failover_tried, mut connect_started, mut metrics_outbox)
+    0
+}
+
+priv fn serve_worker_primary(cfg: Config, worker_id: u64, reuse_port: bool, stop: std.sync.Shared<std.sync.Atomic<bool>>, move rt: SharedRuntime, move auth_registry: Vec<Vec<u8>>, watcher_opt: Option<std.sys.SignalWatcher>) -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.sys.Signals, xb_ossl.Ossl, std.os.Libc } {
+    let .Some(init_state) = worker_init(cfg, worker_id, true, reuse_port, rt, move auth_registry) else {
+        raise_stop(stop)
+        SharedRuntime.release(move rt)
+        return 1
+    }
+    let WorkerLoopState { state, active_cfg, display, poll_timeout_ns } = move init_state
+    let signal_watched = match watcher_opt {
+        .Some(sig_w) => register_reload_signal_fd(mut state.poll, sig_w),
+        .None => false,
+    }
+    let signal_failed = false
+    write_stdout("Listening on /${display} — Done! XBeichen Proxy listening\n")
+    let last_metrics_publish_ms = 0u64
+    let tcp_info_last: Map<i32, u64> = Map.new()
+    let tcp_info_backend: Map<i32, i32> = Map.new()
+    let failover_tried: Map<i32, Vec<str>> = Map.new()
+    let connect_started: Map<i32, u64> = Map.new()
+    let metrics_outbox: Map<i32, std.bytes.Bytes> = Map.new()
+    loop {
+        if state.stop || stop_requested(stop) {
+            break
+        }
+        drain_hub_and_reload(mut state, mut active_cfg, rt, mut tcp_info_last)
+        if !signal_watched && !signal_failed && !state.stop && !stop_requested(stop) {
+            match watcher_opt {
+                .Some(sig_w) => {
+                    match drain_reload_signal(mut state, sig_w) {
+                        .Failed => signal_failed = true,
+                        .Stop => raise_stop(stop),
+                        _ => {},
+                    }
+                },
+                .None => {},
+            }
+        }
+        if state.stop || stop_requested(stop) {
+            break
+        }
+        if !state.stop && !stop_requested(stop) {
+            process_pending_reloads(mut state, mut active_cfg, rt, mut tcp_info_last)
+        }
+        state.ready.clear()
+        let wait_ok = try {
+            let _ = std.sys.Poll.wait(mut state.poll, mut state.ready, .Some(poll_timeout_ns))?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        if !wait_ok {
+            break
+        }
+        let now_ms = std.sys.Clock.now() / 1_000_000
+        let signal_ready = worker_handle_events(mut state, active_cfg, stop, rt, now_ms, mut tcp_info_last, mut tcp_info_backend, mut failover_tried, mut connect_started, mut metrics_outbox)
+        if signal_ready && !signal_failed {
+            match watcher_opt {
+                .Some(sig_w) => {
+                    match drain_reload_signal(mut state, sig_w) {
+                        .Failed => {
+                            deregister_reload_signal_fd(mut state.poll, sig_w)
+                            signal_watched = false
+                            signal_failed = true
+                        },
+                        .Stop => raise_stop(stop),
+                        _ => {},
+                    }
+                },
+                .None => {},
+            }
+        }
+        worker_post_events(mut state, mut active_cfg, stop, rt, now_ms, mut last_metrics_publish_ms, mut tcp_info_last, mut tcp_info_backend, mut failover_tried, mut connect_started, mut metrics_outbox)
+    }
+    if signal_watched {
+        match watcher_opt {
+            .Some(sig_w) => deregister_reload_signal_fd(mut state.poll, sig_w),
+            .None => {},
+        }
+    }
+    worker_teardown(mut state, move rt, mut tcp_info_last, mut tcp_info_backend, mut failover_tried, mut connect_started, mut metrics_outbox)
+    0
+}
+
+priv fn cleanup_and_unregister(mut state: ServerState, rt: SharedRuntime, fd: i32, mut c: ClientConn) needs { std.sys.Poll, std.sys.Net, xb_ossl.Ossl } {
+    if c.auth.token != 0u64 {
+        let _ = state.auth_pending.remove(c.auth.token)
+        c.auth.token = 0u64
+    }
+    if c.auth.admitted {
+        login_end_connection(rt, c)
+        c.auth.admitted = false
+    }
+    if c.hub_registered {
+        unregister_online_player(rt, fd, c.username)
+        c.hub_registered = false
+    }
+    if c.auth.reserved {
+        login_unreserve(rt, c.username)
+        c.auth.reserved = false
+    }
+    cleanup_conn(mut state, fd, mut c)
+}
+
+priv const MAX_BACKEND_DRAIN_CHUNKS: u64 = 16u64
+priv const BACKEND_DRAIN_BACKPRESSURE_BYTES: u64 = 262_144u64
+
+priv fn clear_conn_side_state(
+    fd: i32,
+    mut tcp_info_last: Map<i32, u64>,
+    mut tcp_info_backend: Map<i32, i32>,
+    mut failover_tried: Map<i32, Vec<str>>,
+    mut connect_started: Map<i32, u64>,
+) {
+    let _ = tcp_info_last.remove(fd)
+    let _ = tcp_info_backend.remove(fd)
+    let _ = failover_tried.remove(fd)
+    let _ = connect_started.remove(fd)
+}
+
+priv fn sync_backend_telemetry_state(
+    fd: i32,
+    c: ClientConn,
+    now_ms: u64,
+    mut tcp_info_last: Map<i32, u64>,
+    mut tcp_info_backend: Map<i32, i32>,
+    mut failover_tried: Map<i32, Vec<str>>,
+    mut connect_started: Map<i32, u64>,
+) {
+    if c.backend_fd <= 0 {
+        let _ = tcp_info_last.remove(fd)
+        let _ = tcp_info_backend.remove(fd)
+        let _ = connect_started.remove(fd)
+    } else {
+        let changed = false
+        match tcp_info_backend.lookup(fd) {
+            .Some(prev_bfd) => {
+                if prev_bfd != c.backend_fd {
+                    let _ = tcp_info_last.remove(fd)
+                    tcp_info_backend.insert(fd, c.backend_fd)
+                    changed = true
+                }
+            },
+            .None => {
+                tcp_info_backend.insert(fd, c.backend_fd)
+                changed = true
+            },
+        }
+        if c.backend_phase == BackendPhase.Connecting {
+            if changed {
+                connect_started.insert(fd, now_ms)
+            } else if connect_started.lookup(fd) is .None {
+                connect_started.insert(fd, now_ms)
+            }
+        } else {
+            let _ = connect_started.remove(fd)
+        }
+    }
+    if c.phase == Phase.Play && c.backend_phase == BackendPhase.Play && c.play_entered && !c.reconnecting && !c.awaiting_config_ack {
+        let _ = failover_tried.remove(fd)
+    }
+}
+
+priv fn on_client_event(
+    mut state: ServerState,
+    fd: i32,
+    readable: bool,
+    writable: bool,
+    dead: bool,
+    cfg: Config,
+    rt: SharedRuntime,
+    now_ms: u64,
+    mut tcp_info_last: Map<i32, u64>,
+    mut tcp_info_backend: Map<i32, i32>,
+    mut failover_tried: Map<i32, Vec<str>>,
+    mut connect_started: Map<i32, u64>,
+) needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Stdio, xb_ossl.Ossl, std.os.Libc } {
+    let held = state.conns.remove(fd)
+    let .Some(conn_val) = held else { return }
+    let c = conn_val
+    let open = true
+    if dead {
+        open = false
+    }
+    if open && readable && !c.closing {
+        match read_into(fd, mut c.inbox, RECV_CHUNK_BYTES) {
+            .Moved { n } => {
+                if !decrypt_client_tail(mut c, n) {
+                    open = false
+                } else {
+                    c.last_active_ms = now_ms
+                    // Publish the status count before its response can be observed on
+                    // another worker. Ordinary Play frames stay off the hub lock.
+                    if rt.worker_count > 1u64 && c.phase != Phase.Play {
+                        let prev = worker_metrics_from_state(state)
+                        process_client_frames(mut state, mut c, cfg, rt, now_ms)
+                        publish_worker_metrics_if_discrete_changed(state, rt, prev)
+                    } else {
+                        process_client_frames(mut state, mut c, cfg, rt, now_ms)
+                    }
+                }
+            },
+            .Blocked => {},
+            _ => { open = false },
+        }
+    }
+    if open && c.closing && c.backend_fd > 0 {
+        detach_backend(mut state, mut c)
+    } else if open && !c.closing && c.backend_fd > 0 && c.backend_outbox.len() > 0 {
+        if !flush_outbox(c.backend_fd, mut c.backend_outbox) {
+            let tried: Vec<str> = failover_tried.remove(fd) ?? []
+            handle_backend_failure_with_tried(mut state, mut c, cfg, now_ms, "Backend connection closed.", mut tried)
+            if !c.closing && (c.reconnecting || c.awaiting_config_ack || c.backend_fd > 0) {
+                failover_tried.insert(fd, move tried)
+            }
+        }
+    }
+    if open && (writable || c.outbox.len() > 0) {
+        let prev_out = c.outbox.len()
+        if !flush_outbox(fd, mut c.outbox) {
+            open = false
+        } else if c.closing && c.outbox.len() < prev_out {
+            c.last_active_ms = now_ms
+        }
+    }
+    if open && c.closing && c.outbox.len() == 0 {
+        open = false
+    }
+    if open {
+        sync_backend_telemetry_state(fd, c, now_ms, mut tcp_info_last, mut tcp_info_backend, mut failover_tried, mut connect_started)
+        watch_token(mut state.poll, fd, fd.to_u64() + 1, client_interest(c))
+        if c.backend_fd > 0 {
+            watch_token(mut state.poll, c.backend_fd, BACKEND_BIT | (c.backend_fd.to_u64() + 1), backend_interest(c))
+        }
+        state.conns.insert(fd, move c)
+    } else {
+        clear_conn_side_state(fd, mut tcp_info_last, mut tcp_info_backend, mut failover_tried, mut connect_started)
+        cleanup_and_unregister(mut state, rt, fd, mut c)
+    }
+}
+
+priv fn on_backend_event(
+    mut state: ServerState,
+    client_fd: i32,
+    backend_fd: i32,
+    readable: bool,
+    writable: bool,
+    dead: bool,
+    cfg: Config,
+    rt: SharedRuntime,
+    now_ms: u64,
+    mut tcp_info_last: Map<i32, u64>,
+    mut tcp_info_backend: Map<i32, i32>,
+    mut failover_tried: Map<i32, Vec<str>>,
+    mut connect_started: Map<i32, u64>,
+) needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Stdio, xb_ossl.Ossl, std.os.Libc } {
+    let held = state.conns.remove(client_fd)
+    let .Some(conn_val) = held else { return }
+    let c = conn_val
+    if c.backend_fd != backend_fd {
+        state.conns.insert(client_fd, move c)
+        return
+    }
+    let open = true
+    let backend_dead = dead
+    if c.backend_phase == BackendPhase.Connecting && !backend_dead {
+        if writable || readable {
+            match finish_connect_raw(backend_fd) {
+                .Moved { n: _ } => {
+                    c.last_active_ms = now_ms
+                    c.backend_phase = BackendPhase.Login
+                    if !send_backend_login_start(mut state, mut c, cfg, c.backend_proto) {
+                        backend_dead = true
+                    }
+                },
+                .Blocked => {},
+                _ => { backend_dead = true },
+            }
+        }
+    }
+    let login_failed = false
+    if c.backend_phase == BackendPhase.Login {
+        if c.backend_inbox.len() > 0 {
+            if !process_backend_login_packets(mut state, mut c, cfg) {
+                backend_dead = true
+                login_failed = true
+            }
+        }
+        if !login_failed && c.backend_phase == BackendPhase.Login && (readable || dead) {
+            let drain_chunks = 0u64
+            loop {
+                if login_failed || c.backend_phase != BackendPhase.Login || c.backend_fd != backend_fd {
+                    break
+                }
+                if !dead && drain_chunks >= MAX_BACKEND_DRAIN_CHUNKS {
+                    break
+                }
+                match read_into(backend_fd, mut c.backend_inbox, RECV_CHUNK_BYTES) {
+                    .Moved { n: _ } => {
+                        c.last_active_ms = now_ms
+                        drain_chunks += 1
+                        if !process_backend_login_packets(mut state, mut c, cfg) {
+                            backend_dead = true
+                            login_failed = true
+                            break
+                        }
+                    },
+                    .Blocked => break,
+                    _ => {
+                        backend_dead = true
+                        break
+                    },
+                }
+            }
+        }
+        if !backend_dead && c.backend_outbox.len() > 0 && c.backend_fd == backend_fd {
+            if !flush_outbox(backend_fd, mut c.backend_outbox) {
+                backend_dead = true
+            }
+        }
+        // Drain any buffered Config/Play frames immediately after Login completes,
+        // even when HUP arrived in the same poll event or flushing LoginAck failed.
+        // Do not run enter_play/telemetry/pending-C2S flush when backend is already dead.
+        if !login_failed && c.backend_fd == backend_fd && (c.backend_phase == BackendPhase.Config || c.backend_phase == BackendPhase.Play) {
+            if backend_dead {
+                let synthetic_wait_after_login = c.phase == Phase.Config && c.backend_proto < 764 && !c.config_client_done
+                if !synthetic_wait_after_login && c.backend_inbox.len() > 0 {
+                    process_backend_frames(mut state, mut c, cfg, rt, now_ms)
+                }
+            } else {
+                on_backend_ready(mut state, mut c, cfg, rt, now_ms)
+            }
+        }
+    }
+    if !c.closing && c.backend_fd == backend_fd && (c.backend_phase == BackendPhase.Config || c.backend_phase == BackendPhase.Play) {
+        let synthetic_wait = c.phase == Phase.Config && c.backend_proto < 764 && !c.config_client_done
+        if !synthetic_wait {
+            if c.backend_inbox.len() > 0 {
+                process_backend_frames(mut state, mut c, cfg, rt, now_ms)
+            }
+            if !c.closing && c.backend_fd == backend_fd && (readable || dead) {
+                let drain_chunks = 0u64
+                let client_blocked = false
+                loop {
+                    if c.closing || c.backend_fd != backend_fd || !open {
+                        break
+                    }
+                    if !dead && drain_chunks >= MAX_BACKEND_DRAIN_CHUNKS {
+                        break
+                    }
+                    if dead && !client_blocked && c.outbox.len() >= BACKEND_DRAIN_BACKPRESSURE_BYTES {
+                        let prev_out = c.outbox.len()
+                        if !flush_outbox(client_fd, mut c.outbox) {
+                            open = false
+                            break
+                        }
+                        if c.outbox.len() >= prev_out {
+                            client_blocked = true
+                        } else {
+                            c.last_active_ms = now_ms
+                        }
+                    }
+                    if dead && client_blocked && c.outbox.len() + RECV_CHUNK_BYTES > MAX_OUTBOX_BYTES {
+                        break
+                    }
+                    match read_into(backend_fd, mut c.backend_inbox, RECV_CHUNK_BYTES) {
+                        .Moved { n: _ } => {
+                            c.last_active_ms = now_ms
+                            drain_chunks += 1
+                            process_backend_frames(mut state, mut c, cfg, rt, now_ms)
+                        },
+                        .Blocked => break,
+                        _ => {
+                            backend_dead = true
+                            break
+                        },
+                    }
+                }
+            }
+        }
+        if open && !backend_dead && !c.closing && (writable || c.backend_outbox.len() > 0) && c.backend_fd == backend_fd {
+            if !flush_outbox(backend_fd, mut c.backend_outbox) {
+                backend_dead = true
+            }
+        }
+    }
+    if open && c.closing && c.backend_fd > 0 {
+        detach_backend(mut state, mut c)
+    } else if open && backend_dead && c.backend_fd == backend_fd {
+        let tried: Vec<str> = failover_tried.remove(client_fd) ?? []
+        handle_backend_failure_with_tried(mut state, mut c, cfg, now_ms, "Backend connection closed.", mut tried)
+        if !c.closing && (c.reconnecting || c.awaiting_config_ack || c.backend_fd > 0) {
+            failover_tried.insert(client_fd, move tried)
+        }
+    }
+    if open && c.outbox.len() > 0 {
+        let prev_out = c.outbox.len()
+        if !flush_outbox(client_fd, mut c.outbox) {
+            open = false
+        } else if c.closing && c.outbox.len() < prev_out {
+            c.last_active_ms = now_ms
+        }
+    }
+    if open && c.closing && c.outbox.len() == 0 {
+        open = false
+    }
+    if open {
+        sync_backend_telemetry_state(client_fd, c, now_ms, mut tcp_info_last, mut tcp_info_backend, mut failover_tried, mut connect_started)
+        watch_token(mut state.poll, client_fd, client_fd.to_u64() + 1, client_interest(c))
+        if c.backend_fd > 0 {
+            watch_token(mut state.poll, c.backend_fd, BACKEND_BIT | (c.backend_fd.to_u64() + 1), backend_interest(c))
+        }
+        state.conns.insert(client_fd, move c)
+    } else {
+        clear_conn_side_state(client_fd, mut tcp_info_last, mut tcp_info_backend, mut failover_tried, mut connect_started)
+        cleanup_and_unregister(mut state, rt, client_fd, mut c)
+    }
+}
+
+priv fn tick_timeouts(
+    mut state: ServerState,
+    cfg: Config,
+    rt: SharedRuntime,
+    now_ms: u64,
+    mut tcp_info_last: Map<i32, u64>,
+    mut tcp_info_backend: Map<i32, i32>,
+    mut failover_tried: Map<i32, Vec<str>>,
+    mut connect_started: Map<i32, u64>,
+) needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.os.Libc, xb_ossl.Ossl } {
+    if state.conns.len() == 0u64 {
+        state.limbo.expire(now_ms)
+        return
+    }
+    let keys: Vec<i32> = Vec.with_capacity(state.conns.len())
+    let all = state.conns.keys_view()
+    for i in 0..all.len() {
+        keys.push(all[i])
+    }
+    let timeout = cfg.read_timeout_ms
+    let connect_timeout = cfg.connection_timeout_ms
+    for i in 0..keys.len() {
+        let fd = keys[i]
+        let held = state.conns.remove(fd)
+        let .Some(conn_val) = held else { continue }
+        let c = conn_val
+        let in_login_deadline = c.auth.deadline > 0u64
+        let login_close = if in_login_deadline {
+            login_tick(mut state, mut c, cfg, now_ms)
+        } else {
+            false
+        }
+        let close_it = if login_close { true } else { retry_backend_if_due(mut state, mut c, cfg, now_ms) }
+        let timed_out = timeout > 0 && !c.reconnecting && !in_login_deadline && now_ms >= c.last_active_ms && now_ms - c.last_active_ms > timeout
+        let connect_timed_out = false
+        if !close_it && !timed_out && !c.closing && connect_timeout > 0 && c.backend_fd > 0 && c.backend_phase == BackendPhase.Connecting {
+            match connect_started.lookup(fd) {
+                .Some(started_ms) => {
+                    if now_ms >= started_ms && now_ms - started_ms > connect_timeout {
+                        connect_timed_out = true
+                    }
+                },
+                .None => {
+                    connect_started.insert(fd, now_ms)
+                },
+            }
+        }
+        if connect_timed_out {
+            let _ = connect_started.remove(fd)
+            let tried: Vec<str> = failover_tried.remove(fd) ?? []
+            handle_backend_failure_with_tried(mut state, mut c, cfg, now_ms, "Backend connect timeout.", mut tried)
+            if !c.closing && (c.reconnecting || c.awaiting_config_ack || c.backend_fd > 0) {
+                failover_tried.insert(fd, move tried)
+            }
+            if c.outbox.len() > 0 {
+                let prev_out = c.outbox.len()
+                if !flush_outbox(fd, mut c.outbox) {
+                    close_it = true
+                } else if c.closing && c.outbox.len() < prev_out {
+                    c.last_active_ms = now_ms
+                }
+            }
+            if !close_it {
+                sync_backend_telemetry_state(fd, c, now_ms, mut tcp_info_last, mut tcp_info_backend, mut failover_tried, mut connect_started)
+                let _ = watch_token(mut state.poll, fd, fd.to_u64() + 1, client_interest(c))
+                if c.backend_fd > 0 {
+                    let _ = watch_token(mut state.poll, c.backend_fd, BACKEND_BIT | (c.backend_fd.to_u64() + 1), backend_interest(c))
+                }
+                if c.closing && c.outbox.len() == 0 {
+                    close_it = true
+                }
+            }
+        }
+        if !close_it && !timed_out && !c.closing {
+            sync_backend_telemetry_state(fd, c, now_ms, mut tcp_info_last, mut tcp_info_backend, mut failover_tried, mut connect_started)
+            if cfg.telemetry_tcp_info_enabled && !cfg.secret.is_empty() && c.phase == Phase.Play && c.backend_fd > 0 && c.backend_phase == BackendPhase.Play {
+                let last_ms = tcp_info_last.lookup(fd) ?? 0u64
+                if maybe_send_tcp_info(mut state, mut c, cfg, last_ms, cfg.telemetry_tcp_info_interval_ms, now_ms) is .Some(sent_ms) {
+                    tcp_info_last.insert(fd, sent_ms)
+                    tcp_info_backend.insert(fd, c.backend_fd)
+                    if c.backend_outbox.len() > 0 {
+                        if !flush_outbox(c.backend_fd, mut c.backend_outbox) {
+                            let tried: Vec<str> = failover_tried.remove(fd) ?? []
+                            handle_backend_failure_with_tried(mut state, mut c, cfg, now_ms, "Backend connection closed.", mut tried)
+                            if !c.closing && (c.reconnecting || c.awaiting_config_ack || c.backend_fd > 0) {
+                                failover_tried.insert(fd, move tried)
+                            }
+                            if c.outbox.len() > 0 {
+                                let prev_out = c.outbox.len()
+                                if !flush_outbox(fd, mut c.outbox) {
+                                    close_it = true
+                                } else if c.closing && c.outbox.len() < prev_out {
+                                    c.last_active_ms = now_ms
+                                }
+                            }
+                            if !close_it {
+                                sync_backend_telemetry_state(fd, c, now_ms, mut tcp_info_last, mut tcp_info_backend, mut failover_tried, mut connect_started)
+                                let _ = watch_token(mut state.poll, fd, fd.to_u64() + 1, client_interest(c))
+                                if c.closing && c.outbox.len() == 0 {
+                                    close_it = true
+                                }
+                            }
+                        }
+                    }
+                    if !close_it && c.backend_fd > 0 {
+                        let _ = watch_token(mut state.poll, c.backend_fd, BACKEND_BIT | (c.backend_fd.to_u64() + 1), backend_interest(c))
+                    }
+                }
+            }
+        }
+        if close_it || timed_out {
+            if timed_out && !c.closing {
+                let _ = send_disconnect_mapped(state, mut c, "Timed out.")
+            }
+            if c.outbox.len() > 0 {
+                let _ = flush_outbox(fd, mut c.outbox)
+            }
+            clear_conn_side_state(fd, mut tcp_info_last, mut tcp_info_backend, mut failover_tried, mut connect_started)
+            cleanup_and_unregister(mut state, rt, fd, mut c)
+        } else {
+            state.conns.insert(fd, move c)
+        }
+    }
+    state.limbo.expire(now_ms)
+}
+
+priv const MAX_METRICS_ACCEPT_PER_TICK: u64 = 64u64
+priv const MAX_METRICS_READ_CHUNKS: u64 = 16u64
+
+priv fn metrics_active_count(state: ServerState, metrics_outbox: Map<i32, std.bytes.Bytes>) -> u64 {
+    let tracked = state.metrics_started.len()
+    let read_n = state.metrics_conns.len()
+    let write_n = metrics_outbox.len()
+    if tracked == 0u64 && read_n == 0u64 && write_n == 0u64 {
+        return 0u64
+    }
+    let split = if write_n > std.u64.MAX - read_n { std.u64.MAX } else { read_n + write_n }
+    std.num.max(tracked, split)
+}
+
+priv fn collect_expired_metrics_fds(started: Map<i32, u64>, now_ms: u64) -> Vec<i32> {
+    if started.len() == 0u64 {
+        return []
+    }
+    let expired: Vec<i32> = []
+    let keys = started.keys_view()
+    for i in 0u64..keys.len() {
+        let fd = keys[i]
+        if started.lookup(fd) is .Some(started_ms) {
+            if metrics_deadline_expired(started_ms, now_ms) {
+                expired.push(fd)
+            }
+        }
+    }
+    expired
+}
+
+priv fn close_metrics_conn(
+    mut state: ServerState,
+    fd: i32,
+    mut metrics_outbox: Map<i32, std.bytes.Bytes>,
+) needs { std.sys.Poll, std.sys.Net } {
+    let _ = state.metrics_conns.remove(fd)
+    let _ = state.metrics_started.remove(fd)
+    let _ = metrics_outbox.remove(fd)
+    std.sys.Poll.deregister(mut state.poll, fd) ?? ()
+    close_raw_fd(fd)
+}
+
+priv fn send_metrics_response_and_finish(
+    mut state: ServerState,
+    fd: i32,
+    resp: Vec<u8>,
+    now_ms: u64,
+    mut metrics_outbox: Map<i32, std.bytes.Bytes>,
+) needs { std.sys.Poll, std.sys.Net } {
+    let out = std.bytes.Bytes.with_capacity(resp.len())
+    out.push_bytes(resp.view_of())
+    if !flush_outbox(fd, mut out) || out.len() == 0u64 {
+        close_metrics_conn(mut state, fd, mut metrics_outbox)
+        return
+    }
+    let token = METRICS_CONN_BIT | (fd.to_u64() + 1u64)
+    if !watch_token(mut state.poll, fd, token, std.sys.Interest.of(.Writable)) {
+        close_metrics_conn(mut state, fd, mut metrics_outbox)
+        return
+    }
+    metrics_outbox.insert(fd, move out)
+    state.metrics_started.insert(fd, now_ms)
+}
+
+priv fn accept_metrics(
+    mut state: ServerState,
+    now_ms: u64,
+    mut metrics_outbox: Map<i32, std.bytes.Bytes>,
+) needs { std.sys.Poll, std.sys.Net } {
+    if state.metrics_fd < 0 {
+        return
+    }
+    let accepted = 0u64
+    loop {
+        if accepted >= MAX_METRICS_ACCEPT_PER_TICK {
+            break
+        }
+        let l = std.os.from_raw(state.metrics_fd)
+        let next: Option<std.os.Fd> = try {
+            .Some(std.sys.Net.accept_nonblocking(l)?)
+        } catch {
+            std.sys.IoError { .. } => .None
+        }
+        let _ = std.os.into_raw(move l)
+        let .Some(client) = next else { break }
+        accepted += 1u64
+        let raw = std.os.into_raw(move client)
+        let nb = set_nonblocking_raw(raw, true)
+        if !nb {
+            close_raw_fd(raw)
+            continue
+        }
+        if !metrics_can_accept(metrics_active_count(state, metrics_outbox)) {
+            let resp = metrics_http_503_response()
+            let out = std.bytes.Bytes.with_capacity(resp.len())
+            out.push_bytes(resp.view_of())
+            let _ = flush_outbox(raw, mut out)
+            close_raw_fd(raw)
+            continue
+        }
+        let token = METRICS_CONN_BIT | (raw.to_u64() + 1u64)
+        if watch_token(mut state.poll, raw, token, std.sys.Interest.of(.Readable)) {
+            state.metrics_conns.insert(raw, std.bytes.Bytes.with_capacity(METRICS_READ_CHUNK_BYTES))
+            state.metrics_started.insert(raw, now_ms)
+        } else {
+            close_raw_fd(raw)
+        }
+    }
+}
+
+priv fn handle_metrics_conn(
+    mut state: ServerState,
+    rt: SharedRuntime,
+    fd: i32,
+    readable: bool,
+    writable: bool,
+    dead: bool,
+    now_ms: u64,
+    mut metrics_outbox: Map<i32, std.bytes.Bytes>,
+) needs { std.sys.Poll, std.sys.Net } {
+    if dead {
+        close_metrics_conn(mut state, fd, mut metrics_outbox)
+        return
+    }
+    let pending = metrics_outbox.remove(fd)
+    match move pending {
+        .Some(out_val) => {
+            let out = out_val
+            if writable || out.len() > 0u64 {
+                if !flush_outbox(fd, mut out) || out.len() == 0u64 {
+                    close_metrics_conn(mut state, fd, mut metrics_outbox)
+                    return
+                }
+            }
+            let started_ms = state.metrics_started.lookup(fd) ?? now_ms
+            if metrics_deadline_expired(started_ms, now_ms) {
+                close_metrics_conn(mut state, fd, mut metrics_outbox)
+                return
+            }
+            let token = METRICS_CONN_BIT | (fd.to_u64() + 1u64)
+            if !watch_token(mut state.poll, fd, token, std.sys.Interest.of(.Writable)) {
+                close_metrics_conn(mut state, fd, mut metrics_outbox)
+                return
+            }
+            metrics_outbox.insert(fd, move out)
+            return
+        },
+        .None => {},
+    }
+    let held = state.metrics_conns.remove(fd)
+    let .Some(buf) = held else {
+        close_metrics_conn(mut state, fd, mut metrics_outbox)
+        return
+    }
+    let started_ms = state.metrics_started.lookup(fd) ?? now_ms
+    if metrics_deadline_expired(started_ms, now_ms) {
+        close_metrics_conn(mut state, fd, mut metrics_outbox)
+        return
+    }
+    if readable {
+        let chunk = std.bytes.Bytes.with_capacity(METRICS_READ_CHUNK_BYTES)
+        let drained = 0u64
+        loop {
+            if drained >= MAX_METRICS_READ_CHUNKS {
+                break
+            }
+            let read_cap = metrics_remaining_read_cap(buf.len())
+            if read_cap == 0u64 {
+                send_metrics_response_and_finish(mut state, fd, metrics_http_431_response(), now_ms, mut metrics_outbox)
+                return
+            }
+            chunk.clear()
+            match read_into(fd, mut chunk, read_cap) {
+                .Moved { n: _ } => {
+                    drained += 1u64
+                    match metrics_append_request_chunk(mut buf, chunk.view_of()) {
+                        .Complete => {
+                            let route = metrics_classify_request(buf.view_of())
+                            let resp = match route {
+                                .OkMetrics => {
+                                    let body = render_runtime_prometheus(state, rt)
+                                    http_response_bytes("200 OK", "text/plain; version=0.0.4; charset=utf-8", body)
+                                },
+                                .BadRequest => http_response_bytes("400 Bad Request", "text/plain", ""),
+                                .NotFound => http_response_bytes("404 Not Found", "text/plain", ""),
+                                .MethodNotAllowed => http_response_bytes("405 Method Not Allowed", "text/plain", ""),
+                                .HeaderTooLarge => metrics_http_431_response(),
+                            }
+                            send_metrics_response_and_finish(mut state, fd, resp, now_ms, mut metrics_outbox)
+                            return
+                        },
+                        .TooLarge => {
+                            send_metrics_response_and_finish(mut state, fd, metrics_http_431_response(), now_ms, mut metrics_outbox)
+                            return
+                        },
+                        .NeedMore => {},
+                    }
+                },
+                .Blocked => break,
+                _ => {
+                    close_metrics_conn(mut state, fd, mut metrics_outbox)
+                    return
+                },
+            }
+        }
+    }
+    state.metrics_conns.insert(fd, move buf)
+    if state.metrics_started.lookup(fd) is .None {
+        state.metrics_started.insert(fd, started_ms)
+    }
+}
+
+priv fn tick_metrics_timeouts(
+    mut state: ServerState,
+    now_ms: u64,
+    mut metrics_outbox: Map<i32, std.bytes.Bytes>,
+) needs { std.sys.Poll, std.sys.Net } {
+    if state.metrics_started.len() == 0u64 && state.metrics_conns.len() == 0u64 && metrics_outbox.len() == 0u64 {
+        return
+    }
+    let read_n = state.metrics_conns.len()
+    let write_n = metrics_outbox.len()
+    let started_n = state.metrics_started.len()
+    if started_n < read_n || started_n - read_n < write_n {
+        let orphans: Vec<i32> = []
+        if read_n > 0u64 {
+            let ck = state.metrics_conns.keys_view()
+            for i in 0u64..ck.len() {
+                if state.metrics_started.lookup(ck[i]) is .None {
+                    orphans.push(ck[i])
+                }
+            }
+        }
+        if write_n > 0u64 {
+            let ok = metrics_outbox.keys_view()
+            for i in 0u64..ok.len() {
+                if state.metrics_started.lookup(ok[i]) is .None {
+                    orphans.push(ok[i])
+                }
+            }
+        }
+        for i in 0u64..orphans.len() {
+            state.metrics_started.insert(orphans[i], now_ms)
+        }
+    }
+    let expired = collect_expired_metrics_fds(state.metrics_started, now_ms)
+    for i in 0u64..expired.len() {
+        close_metrics_conn(mut state, expired[i], mut metrics_outbox)
+    }
+}
+

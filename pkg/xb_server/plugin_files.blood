@@ -1,0 +1,693 @@
+/// Bounded, owner-scoped UTF-8 plugin data file operations under `<plugins>/<owner>/`.
+///
+/// Implements `dispatch_plugin_file_action` for off-tick `world_edit_flush` execution:
+/// - Supports exact operations: `read`, `write`, `append`, `rename`, `list`, `remove`,
+///   and `read-config` (owner root `config.yml`, `config.toml`, `config.json`, or `lang.yml` only).
+/// - Reuses `world_import` confinement, nofollow open, directory creation, staging,
+///   fsynced atomic write, and error-formatting helpers; reuses `pevt_ensure_owner_dir`
+///   for safe write/append owner-root creation and `PAI_MAX_CONFIG_BYTES` / `pai_has_nul`.
+/// - Enforces relative multi-component paths without symlinks, traversal, absolute/drive
+///   prefixes, backslashes, or nonlocal URI syntax; scopes every operation to `owner`.
+/// - Returns raw success payload (`""` for mutating ops) or raw error message without
+///   `ok:`/`error:` prefixes, host filesystem paths, or server log entries.
+namespace xb_server
+
+priv const PF_MAX_FILE_BYTES: u64 = 1048576u64
+priv const PF_MAX_CONFIG_BYTES: u64 = PAI_MAX_CONFIG_BYTES
+priv const PF_MAX_LIST_ENTRIES: u64 = 512u64
+priv const PF_MAX_LIST_SCAN: u64 = 4096u64
+priv const PF_MAX_LIST_BYTES: u64 = 65536u64
+priv const PF_STAGE_PREFIX: str = ".pf.xb-stage"
+
+priv fn pf_resolve_path(path: str, label: str) -> Result<str, str> needs { std.sys.Fs } {
+    try {
+        .Ok(std.sys.Fs.resolve(path)?)
+    } catch {
+        err => .Err(wimp_format_io_error(label, err)),
+    }
+}
+
+priv fn pf_is_confined_strict(
+    flavor: std.path.PathFlavor,
+    res_path: str,
+    res_owner: str,
+) -> bool {
+    res_path != res_owner && std.path.is_under_in(flavor, res_path, res_owner)
+}
+
+priv fn pf_is_confined_or_root(
+    flavor: std.path.PathFlavor,
+    res_path: str,
+    res_owner: str,
+) -> bool {
+    res_path == res_owner || std.path.is_under_in(flavor, res_path, res_owner)
+}
+
+priv fn pf_owner_dir_existing(
+    srv: ServerState,
+    owner: str,
+) -> Result<(str, str), str> needs { std.sys.Fs } {
+    let (_, owner_dir) = wimp_plugin_owner_dir(srv, owner)?
+    let res_owner = pf_resolve_path(owner_dir, "resolve plugin data root")?
+    .Ok((move res_owner, move owner_dir))
+}
+
+priv fn pf_validate_rel_path(rel: str) -> Result<Vec<str>, str> {
+    let segs = wimp_validate_rel_segments(rel, false)?
+    for i in 0u64..segs.len() {
+        if segs[i].starts_with(PF_STAGE_PREFIX) {
+            return .Err("relative path references reserved staging prefix")
+        }
+    }
+    .Ok(move segs)
+}
+
+priv fn pf_is_owner_config_name(path: str) -> bool {
+    path == "config.yml" || path == "config.toml" || path == "config.json" || path == "lang.yml"
+}
+
+priv fn pf_segs_equal(a: [str], b: [str]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0u64..a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn pf_validate_utf8_content(value: str, max_bytes: u64) -> Result<Vec<u8>, str> {
+    if value.len() > max_bytes {
+        return .Err("plugin file content exceeds maximum allowed size")
+    }
+    let raw = std.bytes.of_str(value)
+    if raw.len() > max_bytes {
+        return .Err("plugin file content exceeds maximum allowed size")
+    }
+    let _ = try {
+        std.text.from_utf8_slice(raw.view_of())?
+    } catch {
+        std.Malformed { .. } => return .Err("plugin file content is not valid UTF-8"),
+    }
+    if pai_has_nul(value) {
+        return .Err("plugin file content contains NUL byte")
+    }
+    .Ok(move raw)
+}
+
+priv fn pf_read_fd_utf8(
+    move fd: std.os.Fd,
+    max_bytes: u64,
+    label: str,
+) -> Result<str, str> needs { std.sys.Fs } {
+    let read_res: Result<std.bytes.Bytes, str> = try {
+        .Ok(std.sys.Fs.read_regular_bounded_fd(fd, max_bytes)?)
+    } catch {
+        err => .Err(wimp_format_io_error("read $label", err)),
+    }
+    let close_res: Result<(), str> = try {
+        std.sys.Fs.close(move fd)?
+        .Ok(())
+    } catch {
+        err => .Err(wimp_format_io_error("close $label", err)),
+    }
+    let bytes = match move read_res {
+        .Ok(b) => b,
+        .Err(msg) => {
+            let err = xb_api.own_str(msg)
+            if close_res is .Err(cmsg) {
+                wimp_push_err(mut err, cmsg)
+            }
+            return .Err(move err)
+        },
+    }
+    if close_res is .Err(cmsg) {
+        return .Err(cmsg)
+    }
+    if bytes.len() > max_bytes {
+        return .Err("$label exceeds maximum allowed size")
+    }
+    let text = try {
+        std.text.from_utf8_slice(bytes.view_of())?
+    } catch {
+        std.Malformed { .. } => return .Err("$label is not valid UTF-8"),
+    }
+    if pai_has_nul(text) {
+        return .Err("$label contains NUL byte")
+    }
+    .Ok(move text)
+}
+
+priv fn pf_walk_parent_dirs_nofollow(
+    owner_dir: str,
+    res_owner: str,
+    segs: [str],
+    flavor: std.path.PathFlavor,
+    label: str,
+) -> Result<str, str> needs { std.sys.Fs } {
+    if segs.is_empty() {
+        return .Err("$label path is empty")
+    }
+    let cur = xb_api.own_str(owner_dir)
+    for i in 0u64..(segs.len() - 1u64) {
+        cur = std.path.join_in(flavor, cur, segs[i])
+        let st_opt = wimp_lstat_opt(cur, "stat parent directory for $label")?
+        let .Some(st) = st_opt else {
+            return .Err("$label parent directory does not exist")
+        }
+        if st.kind is .Symlink || !(st.kind is .Dir) {
+            return .Err("refusing symlink or non-directory in $label path")
+        }
+    }
+    let res_cur = pf_resolve_path(cur, "resolve parent directory for $label")?
+    if !pf_is_confined_or_root(flavor, res_cur, res_owner) {
+        return .Err("$label parent directory escapes plugin data directory")
+    }
+    .Ok(move cur)
+}
+
+priv fn pf_precheck_existing_dest_nofollow(
+    owner_dir: str,
+    res_owner: str,
+    segs: [str],
+    flavor: std.path.PathFlavor,
+    label: str,
+) -> Result<(), str> needs { std.sys.Fs } {
+    if segs.is_empty() {
+        return .Err("$label path is empty")
+    }
+    let cur = xb_api.own_str(owner_dir)
+    let all_parents_exist = true
+    for i in 0u64..(segs.len() - 1u64) {
+        cur = std.path.join_in(flavor, cur, segs[i])
+        let st_opt = wimp_lstat_opt(cur, "stat parent directory for $label")?
+        let .Some(st) = st_opt else {
+            all_parents_exist = false
+            break
+        }
+        if st.kind is .Symlink || !(st.kind is .Dir) {
+            return .Err("refusing symlink or non-directory in $label path")
+        }
+    }
+    if !all_parents_exist {
+        return .Ok(())
+    }
+    let res_parent = pf_resolve_path(cur, "resolve parent directory for $label")?
+    if !pf_is_confined_or_root(flavor, res_parent, res_owner) {
+        return .Err("$label parent directory escapes plugin data directory")
+    }
+    let leaf_path = std.path.join_in(flavor, cur, segs[segs.len() - 1u64])
+    if wimp_lstat_opt(leaf_path, "stat $label")? is .Some(lst) {
+        if lst.kind is .Symlink || !(lst.kind is .File) {
+            return .Err("refusing symlink or non-regular file for $label")
+        }
+        let res_leaf = pf_resolve_path(leaf_path, "resolve $label")?
+        if !pf_is_confined_strict(flavor, res_leaf, res_owner) {
+            return .Err("$label escapes plugin data directory")
+        }
+    }
+    .Ok(())
+}
+
+priv fn pf_ensure_parent_dirs_nofollow(
+    owner_dir: str,
+    res_owner: str,
+    segs: [str],
+    flavor: std.path.PathFlavor,
+) -> Result<str, str> needs { std.sys.Fs } {
+    if segs.is_empty() {
+        return .Err("plugin file path is empty")
+    }
+    let cur = xb_api.own_str(owner_dir)
+    for i in 0u64..(segs.len() - 1u64) {
+        cur = std.path.join_in(flavor, cur, segs[i])
+        wimp_ensure_dir_nofollow(cur, "plugin data subdirectory")?
+    }
+    let res_cur = pf_resolve_path(cur, "resolve plugin data subdirectory")?
+    if !pf_is_confined_or_root(flavor, res_cur, res_owner) {
+        return .Err("plugin data subdirectory escapes plugin data directory")
+    }
+    .Ok(move cur)
+}
+
+priv fn pf_verify_target_before_commit(
+    parent_dir: str,
+    target_path: str,
+    res_owner: str,
+    expect_absent: bool,
+    expect_stat: Option<std.sys.Stat>,
+    flavor: std.path.PathFlavor,
+) -> Result<bool, str> needs { std.sys.Fs } {
+    // Returns Ok(true) when caller may safely clean up stage_dir on failure.
+    let parent_st_opt = wimp_lstat_opt(parent_dir, "re-stat plugin data directory")?
+    let .Some(parent_st) = parent_st_opt else {
+        return .Err("plugin data directory vanished before commit")
+    }
+    if parent_st.kind is .Symlink || !(parent_st.kind is .Dir) {
+        return .Err("refusing symlink or non-directory parent at commit")
+    }
+    let res_parent = pf_resolve_path(parent_dir, "resolve plugin data directory at commit")?
+    if !pf_is_confined_or_root(flavor, res_parent, res_owner) {
+        return .Err("plugin data directory escapes plugin root at commit")
+    }
+    let target_st_opt = wimp_lstat_opt(target_path, "stat plugin file target")?
+    match target_st_opt {
+        .Some(tst) => {
+            if tst.kind is .Symlink || !(tst.kind is .File) {
+                return .Err("refusing symlink or non-regular plugin file target")
+            }
+            let res_target = pf_resolve_path(target_path, "resolve plugin file target")?
+            if !pf_is_confined_strict(flavor, res_target, res_owner) {
+                return .Err("plugin file target escapes plugin data directory")
+            }
+            if expect_absent {
+                return .Err("plugin file appeared concurrently during append")
+            }
+            if expect_stat is .Some(exp) {
+                if !wimp_file_ids_match(exp, tst) {
+                    return .Err("plugin file changed concurrently during append")
+                }
+            }
+        },
+        .None => {
+            if expect_stat is .Some(_) {
+                return .Err("plugin file vanished during append")
+            }
+        },
+    }
+    .Ok(true)
+}
+
+priv fn pf_write_atomic_in_parent(
+    parent_dir: str,
+    res_owner: str,
+    leaf_name: str,
+    data: [u8],
+    expect_absent: bool,
+    expect_stat: Option<std.sys.Stat>,
+    flavor: std.path.PathFlavor,
+) -> Result<(), str> needs { std.sys.Fs } {
+    let target_path = std.path.join_in(flavor, parent_dir, leaf_name)
+    let _ = pf_verify_target_before_commit(
+        parent_dir,
+        target_path,
+        res_owner,
+        expect_absent,
+        expect_stat,
+        flavor,
+    )?
+    let stage_dir = wimp_create_unique_dir(parent_dir, PF_STAGE_PREFIX, WIMP_STAGE_DIR_MODE, flavor)?
+    let stage_file = std.path.join_in(flavor, stage_dir, leaf_name)
+    if wimp_write_staged_file(stage_file, data) is .Err(msg) {
+        return .Err(wimp_cleanup_stage_err(msg, stage_dir))
+    }
+    let parent_st_opt = match wimp_lstat_opt(parent_dir, "re-stat plugin data directory") {
+        .Ok(v) => v,
+        .Err(msg) => return .Err("$msg; staging cleanup skipped: cannot verify parent"),
+    }
+    let .Some(parent_st) = parent_st_opt else {
+        return .Err("plugin data directory vanished before commit")
+    }
+    if parent_st.kind is .Symlink || !(parent_st.kind is .Dir) {
+        return .Err("refusing symlink or non-directory parent at commit; staging cleanup skipped: unsafe parent")
+    }
+    let res_parent = match pf_resolve_path(parent_dir, "resolve plugin data directory at commit") {
+        .Ok(p) => p,
+        .Err(msg) => return .Err("$msg; staging cleanup skipped: cannot verify parent"),
+    }
+    if !pf_is_confined_or_root(flavor, res_parent, res_owner) {
+        return .Err("plugin data directory escapes plugin root at commit; staging cleanup skipped: unsafe parent")
+    }
+    if pf_verify_target_before_commit(
+        parent_dir,
+        target_path,
+        res_owner,
+        expect_absent,
+        expect_stat,
+        flavor,
+    ) is .Err(msg) {
+        return .Err(wimp_cleanup_stage_err(msg, stage_dir))
+    }
+    let stage_st_opt = match wimp_lstat_opt(stage_file, "stat staged plugin file") {
+        .Ok(v) => v,
+        .Err(msg) => return .Err(wimp_cleanup_stage_err(msg, stage_dir)),
+    }
+    let .Some(stage_st) = stage_st_opt else {
+        return .Err(wimp_cleanup_stage_err("staged plugin file missing before commit", stage_dir))
+    }
+    if stage_st.kind is .Symlink || !(stage_st.kind is .File) {
+        return .Err(wimp_cleanup_stage_err("refusing symlink or non-regular staged plugin file", stage_dir))
+    }
+    if wimp_rename(stage_file, target_path, "commit plugin file") is .Err(msg) {
+        return .Err(wimp_cleanup_stage_err(msg, stage_dir))
+    }
+    let _ = wimp_remove_tree_quiet(stage_dir)
+    .Ok(())
+}
+
+priv fn pf_is_valid_list_entry_name(name: str) -> bool {
+    if name.is_empty() || name == "." || name == ".." || name.starts_with(PF_STAGE_PREFIX) {
+        return false
+    }
+    if wimp_has_control_or_nul(name) || name.contains("/") || name.contains("\\") {
+        return false
+    }
+    true
+}
+
+priv fn pf_read(
+    srv: ServerState,
+    owner: str,
+    path: str,
+    max_bytes: u64,
+    label: str,
+) -> Result<str, str> needs { std.sys.Fs } {
+    let segs = pf_validate_rel_path(path)?
+    let (_, owner_dir) = pf_owner_dir_existing(srv, owner)?
+    let (fd, _) = wimp_open_confined_regular_nofollow(
+        owner_dir,
+        segs.view_of(),
+        max_bytes,
+        label,
+    )?
+    pf_read_fd_utf8(move fd, max_bytes, label)
+}
+
+priv fn pf_read_config(
+    srv: ServerState,
+    owner: str,
+    path: str,
+) -> Result<str, str> needs { std.sys.Fs } {
+    if !pf_is_owner_config_name(path) {
+        return .Err("read-config allows only owner config.yml, config.toml, config.json, or lang.yml")
+    }
+    pf_read(srv, owner, path, PF_MAX_CONFIG_BYTES, "plugin config")
+}
+
+priv fn pf_write(
+    srv: ServerState,
+    owner: str,
+    path: str,
+    value: str,
+) -> Result<str, str> needs { std.sys.Fs } {
+    let segs = pf_validate_rel_path(path)?
+    let data = pf_validate_utf8_content(value, PF_MAX_FILE_BYTES)?
+    let (res_owner, owner_dir) = pevt_ensure_owner_dir(srv, owner)?
+    let flavor = std.path.host_flavor()
+    pf_precheck_existing_dest_nofollow(owner_dir, res_owner, segs.view_of(), flavor, "plugin file")?
+    let parent_dir = pf_ensure_parent_dirs_nofollow(owner_dir, res_owner, segs.view_of(), flavor)?
+    let leaf_name = segs[segs.len() - 1u64]
+    pf_write_atomic_in_parent(
+        parent_dir,
+        res_owner,
+        leaf_name,
+        data.view_of(),
+        false,
+        .None,
+        flavor,
+    )?
+    .Ok("")
+}
+
+priv fn pf_append(
+    srv: ServerState,
+    owner: str,
+    path: str,
+    value: str,
+) -> Result<str, str> needs { std.sys.Fs } {
+    let segs = pf_validate_rel_path(path)?
+    let add_bytes = pf_validate_utf8_content(value, PF_MAX_FILE_BYTES)?
+    let (res_owner, owner_dir) = pevt_ensure_owner_dir(srv, owner)?
+    let flavor = std.path.host_flavor()
+    pf_precheck_existing_dest_nofollow(owner_dir, res_owner, segs.view_of(), flavor, "plugin file")?
+    let parent_dir = pf_ensure_parent_dirs_nofollow(owner_dir, res_owner, segs.view_of(), flavor)?
+    let leaf_name = segs[segs.len() - 1u64]
+    let target_path = std.path.join_in(flavor, parent_dir, leaf_name)
+    let lst_opt = wimp_lstat_opt(target_path, "stat plugin file")?
+    match lst_opt {
+        .None => {
+            pf_write_atomic_in_parent(
+                parent_dir,
+                res_owner,
+                leaf_name,
+                add_bytes.view_of(),
+                true,
+                .None,
+                flavor,
+            )?
+            .Ok("")
+        },
+        .Some(lst) => {
+            if lst.kind is .Symlink || !(lst.kind is .File) {
+                return .Err("refusing symlink or non-regular plugin file")
+            }
+            if lst.len > PF_MAX_FILE_BYTES || add_bytes.len() > PF_MAX_FILE_BYTES - lst.len {
+                return .Err("plugin file exceeds maximum allowed size")
+            }
+            let (fd, fst) = wimp_open_confined_regular_nofollow(
+                owner_dir,
+                segs.view_of(),
+                PF_MAX_FILE_BYTES,
+                "plugin file",
+            )?
+            let existing = pf_read_fd_utf8(move fd, PF_MAX_FILE_BYTES, "plugin file")?
+            if existing.len() > PF_MAX_FILE_BYTES || add_bytes.len() > PF_MAX_FILE_BYTES - existing.len() {
+                return .Err("plugin file exceeds maximum allowed size")
+            }
+            let combined = std.bytes.Bytes.with_capacity(existing.len() + add_bytes.len())
+            if !existing.is_empty() {
+                combined.push_str(existing)
+            }
+            if !add_bytes.is_empty() {
+                combined.push_bytes(add_bytes.view_of())
+            }
+            pf_write_atomic_in_parent(
+                parent_dir,
+                res_owner,
+                leaf_name,
+                combined.view_of(),
+                false,
+                .Some(fst),
+                flavor,
+            )?
+            .Ok("")
+        },
+    }
+}
+
+priv fn pf_rename(
+    srv: ServerState,
+    owner: str,
+    src_rel: str,
+    dst_rel: str,
+) -> Result<str, str> needs { std.sys.Fs } {
+    let src_segs = pf_validate_rel_path(src_rel)?
+    let dst_segs = pf_validate_rel_path(dst_rel)?
+    let (res_owner, owner_dir) = pf_owner_dir_existing(srv, owner)?
+    let flavor = std.path.host_flavor()
+
+    let src_parent = pf_walk_parent_dirs_nofollow(
+        owner_dir,
+        res_owner,
+        src_segs.view_of(),
+        flavor,
+        "source plugin file",
+    )?
+    let src_path = std.path.join_in(flavor, src_parent, src_segs[src_segs.len() - 1u64])
+    let src_st_opt = wimp_lstat_opt(src_path, "stat source plugin file")?
+    let .Some(src_st) = src_st_opt else {
+        return .Err("source plugin file does not exist")
+    }
+    if src_st.kind is .Symlink || !(src_st.kind is .File) {
+        return .Err("refusing symlink or non-regular source plugin file")
+    }
+    let res_src = pf_resolve_path(src_path, "resolve source plugin file")?
+    if !pf_is_confined_strict(flavor, res_src, res_owner) {
+        return .Err("source plugin file escapes plugin data directory")
+    }
+    if pf_segs_equal(src_segs.view_of(), dst_segs.view_of()) {
+        return .Ok("")
+    }
+
+    pf_precheck_existing_dest_nofollow(
+        owner_dir,
+        res_owner,
+        dst_segs.view_of(),
+        flavor,
+        "destination plugin file",
+    )?
+    let dst_parent = pf_ensure_parent_dirs_nofollow(owner_dir, res_owner, dst_segs.view_of(), flavor)?
+    let dst_path = std.path.join_in(flavor, dst_parent, dst_segs[dst_segs.len() - 1u64])
+    if wimp_lstat_opt(dst_path, "stat destination plugin file")? is .Some(dst_st) {
+        if dst_st.kind is .Symlink || !(dst_st.kind is .File) {
+            return .Err("refusing symlink or non-regular destination plugin file")
+        }
+        let res_dst = pf_resolve_path(dst_path, "resolve destination plugin file")?
+        if !pf_is_confined_strict(flavor, res_dst, res_owner) {
+            return .Err("destination plugin file escapes plugin data directory")
+        }
+    }
+
+    let cur_src_opt = wimp_lstat_opt(src_path, "re-stat source plugin file")?
+    let .Some(cur_src_st) = cur_src_opt else {
+        return .Err("source plugin file vanished before rename")
+    }
+    if cur_src_st.kind is .Symlink
+        || !(cur_src_st.kind is .File)
+        || !wimp_file_ids_match(src_st, cur_src_st)
+    {
+        return .Err("source plugin file changed before rename")
+    }
+    let res_src2 = pf_resolve_path(src_path, "re-resolve source plugin file")?
+    if !pf_is_confined_strict(flavor, res_src2, res_owner) {
+        return .Err("source plugin file escapes plugin data directory")
+    }
+    wimp_rename(src_path, dst_path, "rename plugin file")?
+    .Ok("")
+}
+
+priv fn pf_list(
+    srv: ServerState,
+    owner: str,
+    path: str,
+) -> Result<str, str> needs { std.sys.Fs } {
+    let is_root = path.is_empty() || path == "."
+    let segs: Vec<str> = if is_root { [] } else { pf_validate_rel_path(path)? }
+    let (res_owner, owner_dir) = pf_owner_dir_existing(srv, owner)?
+    let flavor = std.path.host_flavor()
+    let target_dir = if is_root {
+        xb_api.own_str(owner_dir)
+    } else {
+        let parent_dir = pf_walk_parent_dirs_nofollow(
+            owner_dir,
+            res_owner,
+            segs.view_of(),
+            flavor,
+            "plugin directory",
+        )?
+        std.path.join_in(flavor, parent_dir, segs[segs.len() - 1u64])
+    }
+    let st_opt = wimp_lstat_opt(target_dir, "stat plugin directory")?
+    let .Some(st) = st_opt else {
+        return .Err("plugin directory does not exist")
+    }
+    if st.kind is .Symlink || !(st.kind is .Dir) {
+        return .Err("refusing symlink or non-directory list target")
+    }
+    let res_target = pf_resolve_path(target_dir, "resolve plugin directory")?
+    if !pf_is_confined_or_root(flavor, res_target, res_owner) {
+        return .Err("plugin directory escapes plugin data directory")
+    }
+    let listing = try {
+        std.sys.Fs.list_lossless(target_dir)?
+    } catch {
+        err => return .Err(wimp_format_io_error("list plugin directory", err)),
+    }
+    if listing.entries.len() > PF_MAX_LIST_SCAN {
+        return .Err("plugin directory contains too many entries")
+    }
+    let names: Vec<str> = []
+    let total_bytes: u64 = 0u64
+    for i in 0u64..listing.entries.len() {
+        let entry = listing.entries[i]
+        if entry.kind is .Symlink {
+            continue
+        }
+        if !(entry.kind is .File) && !(entry.kind is .Dir) {
+            continue
+        }
+        if !pf_is_valid_list_entry_name(entry.name) {
+            continue
+        }
+        if names.len() >= PF_MAX_LIST_ENTRIES {
+            return .Err("plugin directory listing exceeds maximum entries")
+        }
+        let sep: u64 = if names.is_empty() { 0u64 } else { 1u64 }
+        let nlen = entry.name.len()
+        if nlen > PF_MAX_LIST_BYTES
+            || total_bytes > PF_MAX_LIST_BYTES
+            || sep > PF_MAX_LIST_BYTES - total_bytes
+            || nlen > PF_MAX_LIST_BYTES - total_bytes - sep
+        {
+            return .Err("plugin directory listing exceeds maximum size")
+        }
+        total_bytes += sep + nlen
+        names.push(xb_api.own_str(entry.name))
+    }
+    if names.is_empty() {
+        return .Ok("")
+    }
+    names.sort()
+    .Ok(std.text.join(names, "\n"))
+}
+
+priv fn pf_remove(
+    srv: ServerState,
+    owner: str,
+    path: str,
+) -> Result<str, str> needs { std.sys.Fs } {
+    let segs = pf_validate_rel_path(path)?
+    let (res_owner, owner_dir) = pf_owner_dir_existing(srv, owner)?
+    let flavor = std.path.host_flavor()
+    let parent_dir = pf_walk_parent_dirs_nofollow(
+        owner_dir,
+        res_owner,
+        segs.view_of(),
+        flavor,
+        "plugin file",
+    )?
+    let leaf_path = std.path.join_in(flavor, parent_dir, segs[segs.len() - 1u64])
+    let lst_opt = wimp_lstat_opt(leaf_path, "stat plugin file")?
+    let .Some(lst) = lst_opt else {
+        return .Err("plugin file does not exist")
+    }
+    if lst.kind is .Symlink || !(lst.kind is .File) {
+        return .Err("refusing to remove symlink or non-regular plugin file")
+    }
+    let res_leaf = pf_resolve_path(leaf_path, "resolve plugin file")?
+    if !pf_is_confined_strict(flavor, res_leaf, res_owner) {
+        return .Err("plugin file escapes plugin data directory")
+    }
+    try {
+        std.sys.Fs.remove(leaf_path)?
+        .Ok("")
+    } catch {
+        err => .Err(wimp_format_io_error("remove plugin file", err)),
+    }
+}
+
+/// Executes one owner-scoped `PluginFile` action strictly inside `<plugins>/<owner>/`.
+/// Returns raw success payload (`""` for mutating operations, content for `read`/`read-config`,
+/// newline-separated sorted entry names for `list`) or a raw error message without prefixes.
+pub fn dispatch_plugin_file_action(
+    mut srv: ServerState,
+    owner: str,
+    request: u64,
+    op: str,
+    path: str,
+    value: str,
+) -> Result<str, str> needs { std.sys.Fs } {
+    let _ = request
+    if !xb_plugins.is_safe_plugin_name(owner) {
+        return .Err("unsafe plugin owner identifier")
+    }
+    if op == "read" {
+        pf_read(srv, owner, path, PF_MAX_FILE_BYTES, "plugin file")
+    } else if op == "write" {
+        pf_write(srv, owner, path, value)
+    } else if op == "append" {
+        pf_append(srv, owner, path, value)
+    } else if op == "rename" {
+        pf_rename(srv, owner, path, value)
+    } else if op == "list" {
+        pf_list(srv, owner, path)
+    } else if op == "remove" {
+        pf_remove(srv, owner, path)
+    } else if op == "read-config" {
+        pf_read_config(srv, owner, path)
+    } else {
+        .Err("unsupported plugin file operation")
+    }
+}

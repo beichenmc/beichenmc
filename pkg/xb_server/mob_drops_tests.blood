@@ -1,0 +1,235 @@
+/// Tests for the `do_mob_loot` (`mob_drops`) gamerule: aliases, command access,
+/// persistence/migration, schema-8 hot-restart compatibility, and death drop gating.
+namespace xb_server
+
+priv fn md_setup_server() -> (bool, ServerState) {
+    let srv = ServerState.minimal(ServerConfig.default())
+    let items_json = """
+    {"items":[{"id":0,"name":"minecraft:air","class":"AirItem","max_stack_size":64,"components":"{}"},{"id":1,"name":"minecraft:rotten_flesh","class":"Item","max_stack_size":64,"components":"{}"},{"id":2,"name":"minecraft:zombie_head","class":"BlockItem","max_stack_size":64,"components":"{}"},{"id":3,"name":"minecraft:iron_sword","class":"SwordItem","max_stack_size":1,"components":"{\\"minecraft:max_damage\\":250}"},{"id":4,"name":"minecraft:minecart","class":"MinecartItem","max_stack_size":1,"components":"{}"}]}
+    """
+    let ireg_opt: Option<xb_data.ItemRegistry> = try {
+        .Some(xb_data.ItemRegistry.parse(std.bytes.of_str(items_json).view_of(), "mem:items.json")?)
+    } catch {
+        err => { let _ = err; .None },
+    }
+    let .Some(ireg) = move ireg_opt else { return (false, move srv) }
+    srv.item_components = load_item_components(ireg)
+    srv.item_registry = .Some(move ireg)
+    (true, move srv)
+}
+
+test "do_mob_loot defaults true, aliases modern names, and stays separate from do_entity_drops" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        assert(srv.stage7.gamerules.do_mob_loot)
+        assert(srv.stage7.gamerules.do_entity_drops)
+        assert(srv.stage7.gamerules.get_by_name("mob_drops") == .Some("true"))
+        assert(srv.stage7.gamerules.get_by_name("minecraft:mob_drops") == .Some("true"))
+        assert(srv.stage7.gamerules.get_by_name("do_mob_loot") == .Some("true"))
+        assert(srv.stage7.gamerules.get_by_name("doMobLoot") == .Some("true"))
+
+        let ctx = make_rcon_ctx(srv)
+        let q1 = exec_s7_gamerule(mut srv, "mob_drops", .None, ctx)
+        assert(q1.contains("mob_drops") && q1.contains("true"))
+        let s1 = exec_s7_gamerule(mut srv, "minecraft:mob_drops", .Some("false"), ctx)
+        assert(s1.contains("mob_drops") && s1.contains("false"))
+        assert(!srv.stage7.gamerules.do_mob_loot)
+        assert(srv.stage7.gamerules.do_entity_drops)
+
+        let q2 = exec_s7_gamerule(mut srv, "do_mob_loot", .None, ctx)
+        assert(q2.contains("false"))
+
+        assert(srv.stage7.gamerules.set_by_name("entity_drops", "false") == .Ok("false"))
+        assert(!srv.stage7.gamerules.do_entity_drops)
+        assert(!srv.stage7.gamerules.do_mob_loot)
+        assert(srv.stage7.gamerules.set_by_name("mob_drops", "true") == .Ok("true"))
+        assert(srv.stage7.gamerules.do_mob_loot)
+        assert(!srv.stage7.gamerules.do_entity_drops)
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "do_mob_loot persists as minecraft:mob_drops and migrates legacy level.dat independently" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let dir = "/tmp/xb_test_mob_drops_rule"
+        let cfg = ServerConfig.default()
+        cfg.world_dir = .Some(dir.clone())
+        let store = xb_anvil.AnvilWorldStore.open(dir.clone()) catch { _ => { assert(false); return } }
+        let rules = xb_nbt.NbtCompound.new()
+        rules.put_str("doMobLoot", "false")
+        rules.put_str("doEntityDrops", "true")
+        let ldata = xb_nbt.NbtCompound.new()
+        ldata.put_int("DataVersion", 4400i32)
+        ldata.put_compound("GameRules", move rules)
+        let root = xb_nbt.NbtCompound.new()
+        root.put_compound("Data", move ldata)
+        xb_anvil.write_named_gzip_atomic(std.path.join(dir, "level.dat"), "", root) catch { _ => { assert(false); return } }
+
+        let srv = ServerState.minimal(cfg.clone())
+        srv.anvil = .Some(move store)
+        persistence_load_world_data(mut srv)
+        assert(!srv.stage7.gamerules.do_mob_loot)
+        assert(srv.stage7.gamerules.do_entity_drops)
+        assert(persistence_save_world_data(mut srv).is_ok())
+
+        let saved = xb_anvil.read_saved_data(dir.clone(), "data/minecraft/game_rules.dat")
+        assert(saved.is_some())
+        if saved is .Some(d) {
+            assert(d.get_bool("minecraft:mob_drops") == .Some(false))
+            assert(d.get_bool("minecraft:entity_drops") == .Some(true))
+        }
+
+        let srv2 = ServerState.minimal(cfg.clone())
+        srv2.anvil = .Some(xb_anvil.AnvilWorldStore.open(dir.clone()) catch { _ => { assert(false); return } })
+        persistence_load_world_data(mut srv2)
+        assert(!srv2.stage7.gamerules.do_mob_loot)
+        assert(srv2.stage7.gamerules.do_entity_drops)
+
+        srv2.stage7.gamerules.do_mob_loot = true
+        srv2.stage7.gamerules.do_entity_drops = false
+        assert(persistence_save_world_data(mut srv2).is_ok())
+
+        let srv3 = ServerState.minimal(cfg)
+        srv3.anvil = .Some(xb_anvil.AnvilWorldStore.open(dir) catch { _ => { assert(false); return } })
+        persistence_load_world_data(mut srv3)
+        assert(srv3.stage7.gamerules.do_mob_loot)
+        assert(!srv3.stage7.gamerules.do_entity_drops)
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "stage7 hot codec roundtrips do_mob_loot and keeps pre-trailer schema8 readable" {
+    let srv = ServerState.minimal(ServerConfig.default())
+    srv.stage7.gamerules.do_mob_loot = false
+    srv.stage7.gamerules.do_entity_drops = true
+    srv.stage9.stream_cursor = 7u64
+
+    let s7_buf = std.bytes.Bytes.new()
+    let enc_s7_ok = try {
+        put_stage7(mut s7_buf, srv)?
+        true
+    } catch {
+        err => { let _ = err; false },
+    }
+    assert(enc_s7_ok)
+
+    let full_buf = std.bytes.Bytes.new()
+    full_buf.push_bytes(s7_buf.view_of())
+    put_stage9(mut full_buf, srv)
+    let full_view = full_buf.view_of()
+    let r = hr_new(full_view)
+    let srv2 = ServerState.minimal(ServerConfig.default())
+    let dec_ok = try {
+        read_stage7(mut r, mut srv2)?
+        read_stage9(mut r, mut srv2)?
+        true
+    } catch {
+        err => { let _ = err; false },
+    }
+    assert(dec_ok)
+    assert(!srv2.stage7.gamerules.do_mob_loot)
+    assert(srv2.stage7.gamerules.do_entity_drops)
+    assert(srv2.stage9.stream_cursor == 7u64)
+
+    // Pre-trailer schema-8 stream: omit the 13-byte S7_GR_EXT trailer (lo + hi + ver + bool).
+    assert(s7_buf.len() >= 13u64)
+    let legacy_buf = std.bytes.Bytes.new()
+    legacy_buf.push_bytes(s7_buf.view_of()[0u64..(s7_buf.len() - 13u64)])
+    put_stage9(mut legacy_buf, srv)
+    let legacy_view = legacy_buf.view_of()
+    let lr = hr_new(legacy_view)
+    let srv3 = ServerState.minimal(ServerConfig.default())
+    srv3.stage7.gamerules.do_mob_loot = true
+    let leg_ok = try {
+        read_stage7(mut lr, mut srv3)?
+        read_stage9(mut lr, mut srv3)?
+        true
+    } catch {
+        err => { let _ = err; false },
+    }
+    assert(leg_ok)
+    assert(srv3.stage7.gamerules.do_mob_loot)
+    assert(srv3.stage7.gamerules.do_entity_drops)
+    assert(srv3.stage9.stream_cursor == 7u64)
+
+    // Unsupported S7_GR_EXT trailer version must fail with BadVersion.
+    let bad_buf = std.bytes.Bytes.new()
+    bad_buf.push_bytes(s7_buf.view_of()[0u64..(s7_buf.len() - 5u64)])
+    put_u32(mut bad_buf, 99u32)
+    put_bool(mut bad_buf, false)
+    let bad_view = bad_buf.view_of()
+    let br = hr_new(bad_view)
+    let srv4 = ServerState.minimal(ServerConfig.default())
+    let bad_res: Result<(), HotBridgeError> = try {
+        read_stage7(mut br, mut srv4)?
+        .Ok(())
+    } catch {
+        e => .Err(e),
+    }
+    assert(bad_res == .Err(.BadVersion))
+}
+
+test "do_mob_loot gates table drops, equipment drops, and blast heads without blocking cart drops" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let (ok, srv) = md_setup_server()
+        assert(ok)
+
+        let drops: Vec<xb_menu.ItemStack> = Vec.new()
+        let flesh = xb_menu.ItemStack.new(xb_loot.fallback_item_id("minecraft:rotten_flesh"), 2u8, 64u8)
+        drops.push(move flesh)
+
+        let z = srv.stage8.mobs.spawn_mob(.Zombie, 0.5, 64.0, 0.5)
+        let extra = xb_nbt.NbtCompound.new()
+        let eq = xb_nbt.NbtCompound.new()
+        let sword = xb_nbt.NbtCompound.new()
+        sword.put_str("id", "minecraft:iron_sword")
+        eq.put_compound("mainhand", move sword)
+        extra.put_compound("equipment", move eq)
+        let dc = xb_nbt.NbtCompound.new()
+        dc.put_float("mainhand", 2.0f32)
+        extra.put_compound("drop_chances", move dc)
+        srv.stage8.mob_nbt_extra.insert(z, move extra)
+
+        let kills: Vec<BlastKill> = Vec.new()
+        kills.push(BlastKill { kind: .Zombie, x: 0.5, y: 64.0, z: 0.5 })
+
+        // With do_mob_loot=false (even while do_entity_drops=true), mob drops stay empty.
+        srv.stage7.gamerules.do_mob_loot = false
+        srv.stage7.gamerules.do_entity_drops = true
+        assert(s8_spawn_table_drops(mut srv, 0.5, 64.0, 0.5, drops.view_of()) == 0u64)
+        assert(s8_spawn_mob_loot_drops(mut srv, z.cast_signed(), 0.5, 64.0, 0.5, drops.view_of(), true, 0u8) == 0u64)
+        s8_drop_blast_head(mut srv, 0u8, kills.view_of())
+        assert(srv.ground_stacks.is_empty())
+
+        // Cart destroy drops stay ungated by do_mob_loot.
+        let cart = srv.stage8.mobs.spawn_mob(.Minecart, 2.5, 64.0, 2.5)
+        srv.stage8.vehicle_kinds.insert(cart, "minecraft:minecart")
+        s8_cart_destroy_drops(mut srv, cart, 2.5, 64.0, 2.5, false)
+        assert(srv.ground_stacks.len() == 1u64)
+        srv.ground_stacks.clear()
+
+        // With do_mob_loot=true (even while do_entity_drops=false), all mob drop paths spawn items.
+        srv.stage7.gamerules.do_mob_loot = true
+        srv.stage7.gamerules.do_entity_drops = false
+        assert(s8_spawn_table_drops(mut srv, 0.5, 64.0, 0.5, drops.view_of()) == 1u64)
+        assert(srv.ground_stacks.len() == 1u64)
+        srv.ground_stacks.clear()
+
+        assert(s8_spawn_mob_loot_drops(mut srv, z.cast_signed(), 0.5, 64.0, 0.5, drops.view_of(), true, 0u8) == 2u64)
+        assert(srv.ground_stacks.len() == 2u64)
+        srv.ground_stacks.clear()
+
+        s8_drop_blast_head(mut srv, 0u8, kills.view_of())
+        assert(srv.ground_stacks.len() == 1u64)
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}

@@ -1,0 +1,322 @@
+/// Known-answer, round-trip and live TLS tests for `xb_ossl`.
+namespace xb_ossl
+
+priv fn hx(s: str) -> Vec<u8> {
+    try {
+        std.enc.hex_decode_vec(s)?
+    } catch {
+        std.Malformed { .. } => Vec.new(),
+    }
+}
+
+priv fn hex_of(v: Vec<u8>) -> str {
+    std.enc.hex_str(v.view_of())
+}
+
+priv fn bytes_of(s: str) -> Vec<u8> {
+    std.bytes.of_str(s)
+}
+
+test "hash mac equal and server hash known answers" {
+    provide { Ossl } {
+        assert hex_of(sha1(bytes_of("abc").view_of()) ?? Vec.new()) ==
+            "a9993e364706816aba3e25717850c26c9cd0d89d"
+        assert hex_of(sha256(bytes_of("abc").view_of()) ?? Vec.new()) ==
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        assert hex_of(md5(bytes_of("abc").view_of()) ?? Vec.new()) ==
+            "900150983cd24fb0d6963f7d28e17f72"
+        assert hex_of(hmac_sha256(bytes_of("Jefe").view_of(), bytes_of("what do ya want for nothing?").view_of()) ?? Vec.new()) ==
+            "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
+        assert equal(bytes_of("abc").view_of(), bytes_of("abc").view_of())
+        assert !equal(bytes_of("abc").view_of(), bytes_of("abd").view_of())
+        assert equal(bytes_of("").view_of(), bytes_of("").view_of())
+
+        assert (server_hash(bytes_of("Notch").view_of()) ?? "") == "4ed1f46bbe04bc756bcb17c0c7ce3e4632f06a48"
+        assert (server_hash(bytes_of("jeb_").view_of()) ?? "") == "-7c9d5b0044c130109a5d7b5fb5c317c02b4e28c1"
+        assert (server_hash(bytes_of("simon").view_of()) ?? "") == "88e16a1019277b15d58faf0541e11910eb756f6"
+    }
+}
+
+test "hkdf sha256 rfc5869 test vector 1" {
+    provide { Ossl } {
+        let ikm = hx("0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b")
+        let salt = hx("000102030405060708090a0b0c")
+        let info = hx("f0f1f2f3f4f5f6f7f8f9")
+        let out = hkdf_sha256(salt.view_of(), ikm.view_of(), info.view_of(), 42u64) ?? Vec.new()
+        assert hex_of(out) ==
+            "3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf34007208d5b887185865"
+        assert hkdf_sha256(salt.view_of(), ikm.view_of(), info.view_of(), 0u64).is_none()
+    }
+}
+
+test "aes cfb8 and ctr stateful known answers" {
+    provide { Ossl } {
+        let key16 = hx("2b7e151628aed2a6abf7158809cf4f3c")
+        let iv = hx("000102030405060708090a0b0c0d0e0f")
+        let pt = hx("6bc1bee22e409f96e93d7e117393172a")
+
+        let enc = cipher_new(key16.view_of(), iv.view_of(), true)
+        assert enc != 0u64
+        let ct = crypt(enc, pt.view_of()) ?? Vec.new()
+        cipher_free(enc)
+        assert hex_of(ct) == "3b79424c9c0dd436bace9e0ed4586a4f"
+
+        // Streaming split must match one-shot state.
+        let enc2 = cipher_new(key16.view_of(), iv.view_of(), true)
+        let first = crypt(enc2, pt.view_range(0u64, 8u64)) ?? Vec.new()
+        let second = crypt(enc2, pt.view_range(8u64, 16u64)) ?? Vec.new()
+        cipher_free(enc2)
+        assert hex_of(first) == "3b79424c9c0dd436"
+        assert hex_of(second) == "bace9e0ed4586a4f"
+
+        let dec = cipher_new(key16.view_of(), iv.view_of(), false)
+        let back = crypt(dec, ct.view_of()) ?? Vec.new()
+        cipher_free(dec)
+        assert hex_of(back) == hex_of(pt)
+
+        let key32 = hx("603deb1015ca71be2b73aef0857d77811f352c073b6108d9f4b70f8c3b5c3c8c")
+        let ctr = cipher_new(key32.view_of(), iv.view_of(), true)
+        let ctc = crypt(ctr, pt.view_of()) ?? Vec.new()
+        cipher_free(ctr)
+        assert hex_of(ctc) == "fad5658c252e99143d682f10d2d5814e"
+
+        let ctr_dec = cipher_new(key32.view_of(), iv.view_of(), false)
+        let ctp = crypt(ctr_dec, ctc.view_of()) ?? Vec.new()
+        cipher_free(ctr_dec)
+        assert hex_of(ctp) == hex_of(pt)
+
+        assert cipher_new(hx("00112233").view_of(), iv.view_of(), true) == 0u64
+        assert cipher_new(key16.view_of(), hx("00").view_of(), true) == 0u64
+    }
+}
+
+test "rsa 1024 pkcs1 v1.5 roundtrip and spki" {
+    provide { Ossl } {
+        let key = rsa_new()
+        assert key != 0u64
+        let der = public_der(key) ?? Vec.new()
+        assert der.len() > 100u64 && der.len() < 512u64
+        let secret = hx("00112233445566778899aabbccddeeff")
+        let ct = rsa_encrypt(key, secret.view_of()) ?? Vec.new()
+        assert ct.len() == 128u64
+        let pt = rsa_decrypt(key, ct.view_of()) ?? Vec.new()
+        assert equal(pt.view_of(), secret.view_of())
+        assert rsa_decrypt(key, ct.view_range(0u64, 64u64)).is_none()
+        let tampered = Vec.new()
+        tampered.push_bytes(ct.view_of())
+        tampered.items[0] = tampered.items[0] ^ 1u8
+        // OpenSSL 3 may return randomized implicit-rejection plaintext for an
+        // invalid PKCS#1 v1.5 ciphertext; it must never match the secret.
+        match rsa_decrypt(key, tampered.view_of()) {
+            .None => {},
+            .Some(bad) => assert !equal(bad.view_of(), secret.view_of()),
+        }
+        key_free(key)
+        key_free(0u64)
+    }
+}
+
+test "p384 ecdh and es384 known answer" {
+    provide { Ossl } {
+        let a = p384_new()
+        let b = p384_new()
+        assert a != 0u64 && b != 0u64
+        let da = public_der(a) ?? Vec.new()
+        let db = public_der(b) ?? Vec.new()
+        let sab = derive(a, db.view_of()) ?? Vec.new()
+        let sba = derive(b, da.view_of()) ?? Vec.new()
+        assert sab.len() == 48u64
+        assert equal(sab.view_of(), sba.view_of())
+
+        let msg = bytes_of("hello xbeichen")
+        let sig = es384_sign(a, msg.view_of()) ?? Vec.new()
+        assert sig.len() == 96u64
+        assert es384_verify(da.view_of(), msg.view_of(), sig.view_of())
+        let bad = Vec.new()
+        bad.push_bytes(sig.view_of())
+        bad.items[0] = bad.items[0] ^ 1u8
+        assert !es384_verify(da.view_of(), msg.view_of(), bad.view_of())
+        assert !es384_verify(da.view_of(), bytes_of("hello xbeicheN").view_of(), sig.view_of())
+
+        // Fixed vector: public key A, message and raw r||s signature produced by OpenSSL.
+        let spki_a = hx("3076301006072a8648ce3d020106052b810400220362000444516e388b975144c654d8c429ae817e366b1ba9c961434b926ae55b89e31dc1f9cc85dc1c743548f7e470f1a4d2324bf7fcfb5d8b4326f5d2a2a88936c3c8ca9ca16820ad2ef178381c7934a1a38a55031ef59f0058fd503cfe2e7f78f51195")
+        let raw_sig = hx("6240b2b163fc4413ea659d9476d506ec806cfa221a4a3f1969a586e8ec129f6268b15f288ec64dd3018567eeb97ca72170a5a9077cf13a27a2921c464f28e17d122b75c4f3a5bd03db55998da43f15deb5346aa453406b0c2fccdd6990364086")
+        assert es384_verify(spki_a.view_of(), msg.view_of(), raw_sig.view_of())
+        let coords = p384_coords(a) ?? Vec.new()
+        assert coords.len() == 96u64
+        key_free(a)
+        key_free(b)
+    }
+}
+
+test "x25519 rfc7748 vector and key agreement" {
+    provide { Ossl } {
+        let alice = x25519_from_secret(hx("77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a").view_of())
+        let bob = x25519_from_secret(hx("5dab087e624a8a4b79e17f8b83800ee66f3bb1292618b6fd1c2f8b27ff88e0eb").view_of())
+        assert alice != 0u64 && bob != 0u64
+        let da = public_der(alice) ?? Vec.new()
+        let db = public_der(bob) ?? Vec.new()
+        assert da.len() == 44u64 && db.len() == 44u64
+        assert hex_of(da.slice(12u64, 44u64)) ==
+            "8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a"
+        assert hex_of(db.slice(12u64, 44u64)) ==
+            "de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f"
+        let sa = derive(alice, db.view_of()) ?? Vec.new()
+        let sb = derive(bob, da.view_of()) ?? Vec.new()
+        assert hex_of(sa) == "4a5d9d5ba4ce2de1728e3bf480350f25e07e21c947d19e3376f09b3c1e161742"
+        assert equal(sa.view_of(), sb.view_of())
+        key_free(alice)
+        key_free(bob)
+    }
+}
+
+test "rs256 verify known vector" {
+    provide { Ossl } {
+        let n = hx("B9451E0DB4D48F3396096FC5E7A653ACBBE296768E8AD4656060E638CD5BF61F220A63737AF55491ECAF8DA1200D6E97585C359EA949489268E732D7B1ED397D927AEF574867825F8058747CD220D7CD46D0CD7562F37CAFA768679D4B0B5015FA0382E9066A096502E126135F3EB311E927C83FA026FB8C85005C6C8D3ED6A952D7041725DD86257BA397D46F96BF9E1E76DE84522E38BA9D491D95D6F663391BA8A0E9E9F1CDC7EE4EBF268AEB4D4E6F52EE461F54D42DDEFC04A825C225BFDFD566F7DBF26A6D873088B082161839516DAA9053CC5C490DA26BCC3C4E3A4B5063DB28DEF738F81CA20F1553D0DD16859BEDC02F3D2A816E534927A2239B3D")
+        let e = hx("010001")
+        let sig = hx("6dd84a4e54aff9d6dd4d1532f3c95d81307259368d8d4c3c41cb832c51b2fd9b5915dfd30b9edda36fdf4a71c3e78b31cc7d506bca5623eadc9dadaa7fcae165813bbaf840c11ff25cf2922943a3aedac31412a8127a5bd42d3c4b22abf45545cd289aae43e0b9aa7d753d664dac433624f7a82316397e16861d61abc8630aed918a9399e255ac1838e821911e5994150c888a5365c488996fd2087f035b21432eac2bcf16ec2cb2f6517466f97c7633ba2a2f5689dd7ed44e9c983afd6a19c5ad61f0d30e2b07c47e43c037520823c816b0dd2b20d7c7b3821420360d3575a9c00cf07104333aeaf39a3ee42645a2aad88fe4f96c4f55e3a301c1294ad83272")
+        let msg = bytes_of("hello xbeichen")
+        assert rs256_verify(n.view_of(), e.view_of(), msg.view_of(), sig.view_of())
+        assert !rs256_verify(n.view_of(), e.view_of(), bytes_of("hello xbeicheN").view_of(), sig.view_of())
+        assert !rs256_verify(n.view_of(), e.view_of(), msg.view_of(), sig.view_range(0u64, 128u64))
+    }
+}
+
+priv fn tls_test_server_fd(raw_listener: i32, srv: u64, count: u64) needs { std.sys.Net, Ossl } {
+    let listener = std.os.from_raw(raw_listener)
+    for _ in 0..count {
+        let client_opt: Option<std.os.Fd> = try {
+            .Some(std.sys.Net.accept(listener)?)
+        } catch {
+            std.sys.IoError { .. } => .None,
+        }
+        let .Some(client) = client_opt else { break }
+        let conn = tls_conn_new(srv)
+        if conn == 0u64 {
+            std.sys.Net.close_quiet(move client)
+            continue
+        }
+        let inbox = std.bytes.Bytes.with_capacity(4096)
+        let plain = std.bytes.Bytes.with_capacity(4096)
+        let responded = false
+        loop {
+            if responded {
+                break
+            }
+            let n = try {
+                std.sys.Net.recv_upto(client, mut inbox, 4096u64)?
+            } catch {
+                std.sys.IoError { .. } => 0u64,
+            }
+            if n == 0u64 {
+                break
+            }
+            if !tls_conn_feed(conn, inbox.view_of()) {
+                break
+            }
+            inbox.clear()
+            loop {
+                let .Some(out) = tls_conn_pull(conn) else { break }
+                let sent = try {
+                    let _ = std.sys.Net.send(client, out.view_of())?
+                    true
+                } catch {
+                    std.sys.IoError { .. } => false,
+                }
+                if !sent {
+                    break
+                }
+            }
+            loop {
+                let .Some(chunk) = tls_conn_read(conn) else { break }
+                plain.push_bytes(chunk.view_of())
+            }
+            let req = std.text.from_utf8_lossy(plain.view_of())
+            if !responded && req.contains("\r\n\r\n") {
+                let body = if req.contains("/big") { "0123456789" } else { "hello" }
+                let resp = std.bytes.Bytes.with_capacity(256)
+                resp.push_str("HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: ")
+                resp.push_u64(body.len())
+                resp.push_str("\r\nConnection: close\r\n\r\n")
+                resp.push_str(body)
+                let total = resp.len()
+                let sent: u64 = 0u64
+                loop {
+                    if sent >= total {
+                        break
+                    }
+                    let w = tls_conn_write(conn, resp.view_range(sent, total))
+                    if w <= 0i64 {
+                        break
+                    }
+                    sent += w.to_u64()
+                }
+                loop {
+                    let .Some(out) = tls_conn_pull(conn) else { break }
+                    let sent = try {
+                        let _ = std.sys.Net.send(client, out.view_of())?
+                        true
+                    } catch {
+                        std.sys.IoError { .. } => false,
+                    }
+                    if !sent {
+                        break
+                    }
+                }
+                responded = true
+            }
+        }
+        tls_conn_free(conn)
+        std.sys.Net.close_quiet(move client)
+    }
+    std.sys.Net.close_quiet(move listener)
+}
+
+test "tls server and verified https client chain hostname and bounds" {
+    provide { Ossl } {
+        let material = tls_test_material_new()
+        assert material != 0u64
+        let cert = tls_test_material_cert(material) ?? Vec.new()
+        let key = tls_test_material_key(material) ?? Vec.new()
+        let ca = tls_test_material_ca(material) ?? Vec.new()
+        assert cert.len() > 100u64 && key.len() > 100u64 && ca.len() > 100u64
+        let srv = tls_server_new(cert.view_of(), key.view_of())
+        assert srv != 0u64
+        // A malformed private key is rejected.
+        assert tls_server_new(cert.view_of(), bytes_of("not a key").view_of()) == 0u64
+
+        provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Clock.Live } {
+            let addr = std.sys.SocketAddr.parse("127.0.0.1:0") ?? std.sys.SocketAddr.localhost(0u16)
+            let listener_opt: Option<std.os.Fd> = try {
+                .Some(std.sys.Net.listen(addr, std.sys.ListenOptions { reuse_addr: true, backlog: 8 })?)
+            } catch {
+                std.sys.IoError { .. } => .None,
+            }
+            let .Some(listener) = listener_opt else {
+                tls_server_free_guard(srv, material)
+                assert false
+                return
+            }
+            let port = std.sys.Net.local_port(listener) ?? 0u16
+            assert port > 0u16
+            let raw_listener = std.os.into_raw(move listener)
+            scope {
+                let task = fork { tls_test_server_fd(raw_listener, srv, 3u64) }
+                let ok: Vec<u8> = https_get_port("localhost", port, "/ok", 64u64, ca.view_of()) ?? Vec.new()
+                assert std.text.from_utf8_lossy(ok.view_of()) == "hello"
+                let too_big = https_get_port("localhost", port, "/big", 4u64, ca.view_of())
+                assert too_big.is_none()
+                let wrong_host = https_get_port("127.0.0.1", port, "/ok", 64u64, ca.view_of())
+                assert wrong_host.is_none()
+                std.tasks.Task.join_ok(move task)
+            }
+        }
+        tls_server_free(srv)
+        tls_test_material_free(material)
+    }
+}
+
+priv fn tls_server_free_guard(srv: u64, material: u64) needs { Ossl } {
+    tls_server_free(srv)
+    tls_test_material_free(material)
+}

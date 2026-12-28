@@ -1,0 +1,539 @@
+/// Focused tests for shared item projection, component patch clearing and
+/// identity, counts, bundle occupancy/stacking/selection/reorder sync, and
+/// block-entity component application.
+namespace xb_server
+
+priv fn ip_test_server() -> (bool, ServerState) {
+    let srv = ServerState.minimal(ServerConfig.default())
+    let items_json = """
+    {"items":[{"id":0,"name":"minecraft:air","class":"AirItem","max_stack_size":64,"components":"{}"},{"id":1,"name":"minecraft:stone","class":"BlockItem","max_stack_size":64,"components":"{}"},{"id":2,"name":"minecraft:dirt","class":"BlockItem","max_stack_size":64,"components":"{}"},{"id":3,"name":"minecraft:diamond_sword","class":"SwordItem","max_stack_size":1,"components":"{\\"minecraft:max_damage\\":1561}"},{"id":4,"name":"minecraft:bundle","class":"BundleItem","max_stack_size":1,"components":"{\\"minecraft:bundle_contents\\":[]}"},{"id":5,"name":"minecraft:shulker_box","class":"BlockItem","max_stack_size":1,"components":"{}"},{"id":6,"name":"minecraft:potion","class":"PotionItem","max_stack_size":1,"components":"{}"},{"id":7,"name":"minecraft:enchanted_book","class":"EnchantedBookItem","max_stack_size":1,"components":"{}"},{"id":8,"name":"minecraft:chest","class":"BlockItem","max_stack_size":64,"components":"{}"},{"id":9,"name":"minecraft:written_book","class":"WrittenBookItem","max_stack_size":16,"components":"{}"},{"id":10,"name":"minecraft:leather_helmet","class":"ArmorItem","max_stack_size":1,"components":"{\\"minecraft:max_damage\\":55}"}]}
+    """
+    let ireg_opt: Option<xb_data.ItemRegistry> = try {
+        .Some(xb_data.ItemRegistry.parse(std.bytes.of_str(items_json).view_of(), "mem:ip_items.json")?)
+    } catch {
+        err => { let _ = err; .None },
+    }
+    let .Some(ireg) = move ireg_opt else { return (false, move srv) }
+    srv.item_components = load_item_components(ireg)
+    srv.item_registry = .Some(move ireg)
+    srv.stage6 = Stage6State.new_seeded(.None, 0i64)
+    (true, move srv)
+}
+
+priv fn ip_test_attach_player(
+    mut srv: ServerState,
+    hub: std.sync.Shared<std.sync.Mutex<xb_net.LoopbackHub>>,
+    addr: str,
+    name: str,
+    eid: i32,
+) -> xb_net.ConnId {
+    let conn = xb_net.client_connect(hub, addr)
+    let s = Session.new(conn, addr)
+    s.phase = .Play
+    s.entity_id = eid
+    s.name = name.clone()
+    s.uuid = xb_proto.Uuid.offline_player(name)
+    s.vitals.gamemode = .Survival
+    let _ = srv.play_conns.insert(conn.raw)
+    srv.entity_to_conn.insert(eid, conn.raw)
+    srv.sessions.insert(conn.raw, move s)
+    conn
+}
+
+priv fn ip_test_count_pkt(pkts: [(i32, Vec<u8>)], want_pid: i32) -> u64 {
+    let n = 0u64
+    for i in 0..pkts.len() {
+        let (pid, _) = pkts[i]
+        if pid == want_pid {
+            n += 1u64
+        }
+    }
+    n
+}
+
+priv fn ip_test_make_click(
+    state_id: i32,
+    slot_num: i16,
+    button_num: i8,
+    carried: xb_proto.HashedStack,
+) -> xb_proto.ContainerClick {
+    xb_proto.ContainerClick {
+        container_id: 0,
+        state_id,
+        slot_num,
+        button_num,
+        container_input: 0,
+        changed_slots: [],
+        carried_item: carried.clone(),
+    }
+}
+
+test "item_projection clears conflicting patch entries and preserves typed fields and counts" {
+    let (ok, srv) = ip_test_server()
+    assert ok
+
+    // Setting and removing the same component never leaves both keys present.
+    let c = xb_nbt.NbtCompound.new()
+    ip_set_component(mut c, "custom_name", .String("Blade"))
+    assert c.contains("minecraft:custom_name")
+    assert !c.contains("!minecraft:custom_name")
+    ip_remove_component(mut c, "minecraft:custom_name")
+    assert !c.contains("minecraft:custom_name")
+    assert c.contains("!minecraft:custom_name")
+    ip_set_component(mut c, "minecraft:custom_name", .String("Edge"))
+    assert c.contains("minecraft:custom_name")
+    assert !c.contains("!minecraft:custom_name")
+    c.insert("!minecraft:lore", .Compound(xb_nbt.NbtCompound.new()))
+    c.insert("minecraft:lore", .List(xb_nbt.NbtList.new()))
+    ip_strip_conflicting_components(mut c)
+    assert !c.contains("minecraft:lore")
+    assert c.contains("!minecraft:lore")
+
+    // Wire removal of stored_enchantments on a sword must not clear its enchantments.
+    let sword = menu_make_stack(srv, 3u32, 1u8)
+    xb_menu.set_enchant_named(mut sword, "minecraft:sharpness", 3u8)
+    sword.damage = 12u16
+    ip_remove_wire_component(mut sword, xb_proto.COMP_STORED_ENCHANTMENTS, "minecraft:diamond_sword")
+    assert xb_menu.enchant_level_named(sword, "minecraft:sharpness") == 3u8
+    assert sword.components.contains("!minecraft:stored_enchantments")
+    ip_remove_wire_component(mut sword, xb_proto.COMP_ENCHANTMENTS, "minecraft:diamond_sword")
+    assert sword.enchants.is_empty()
+    assert sword.components.contains("!minecraft:enchantments")
+
+    // Overridden max_stack_size lets wire decode keep count 80 (and stacked bundle count 2).
+    let raw_stone = xb_nbt.NbtCompound.new()
+    raw_stone.put_str("id", "minecraft:stone")
+    raw_stone.put_int("count", 80)
+    let raw_stone_cs = xb_nbt.NbtCompound.new()
+    raw_stone_cs.put_int("minecraft:max_stack_size", 99)
+    raw_stone.put_compound("components", move raw_stone_cs)
+    let decoded_stone = ip_stack_from_nbt(srv, raw_stone, IP_MAX_COMPONENT_COUNT, true)
+    assert decoded_stone.item_id == 1u32
+    assert decoded_stone.max_stack == 99u8
+    assert decoded_stone.count == 80u8
+    let wire_stone = to_wire_item_stack(srv, decoded_stone)
+    let rt_stone = item_stack_from_wire(srv, wire_stone)
+    assert rt_stone.max_stack == 99u8
+    assert rt_stone.count == 80u8
+
+    // Bundle with max_stack_size=64, count=2 survives wire roundtrip.
+    let stacked_bundle = xb_proto.WireItemStack.plain(2, 4)
+    stacked_bundle.add_nbt_component(xb_proto.COMP_MAX_STACK_SIZE, .Int(64), .Some(srv.item_registry ?? xb_data.ItemRegistry { items: [], by_name: Map.new() }), .None, .None)
+    let rt_bundle = item_stack_from_wire(srv, stacked_bundle)
+    assert rt_bundle.item_id == 4u32
+    assert rt_bundle.max_stack == 64u8
+    assert rt_bundle.count == 2u8
+
+    // Potion extra fields (custom_color, custom_name) survive projection into templates.
+    let pot = menu_make_stack(srv, 6u32, 1u8)
+    let pc = xb_nbt.NbtCompound.new()
+    pc.put_str("potion", "minecraft:swiftness")
+    pc.put_int("custom_color", 16711680)
+    pc.put_str("custom_name", "Turbo")
+    pot.components.put_compound("minecraft:potion_contents", move pc)
+    pot.potion_id = 3u8
+    let projected = ip_project_stack_components(srv, pot, "")
+    assert projected.get_compound("minecraft:potion_contents") is .Some(ppc)
+        && ppc.get_str("potion") == .Some("minecraft:swiftness")
+        && ppc.get_int("custom_color") == .Some(16711680)
+        && ppc.get_str("custom_name") == .Some("Turbo")
+
+    // written_book_content.resolved=false is preserved during typed extraction.
+    let book = menu_make_stack(srv, 9u32, 1u8)
+    let wbc = xb_nbt.NbtCompound.new()
+    wbc.put_bool("resolved", false)
+    wbc.put_int("generation", 0)
+    book.components.put_compound("minecraft:written_book_content", move wbc)
+    ip_extract_typed_components(mut book, "minecraft:written_book")
+    assert book.components.get_compound("minecraft:written_book_content") is .Some(wbc2)
+        && wbc2.get_bool("resolved") == .Some(false)
+        && wbc2.get_int("generation") == .Some(0)
+
+    // Non-primary stored_enchantments stay separate from enchantments on a sword.
+    let mixed = menu_make_stack(srv, 3u32, 1u8)
+    let enc_m = xb_nbt.NbtCompound.new()
+    enc_m.put_int("minecraft:sharpness", 3)
+    let stor_m = xb_nbt.NbtCompound.new()
+    stor_m.put_int("minecraft:mending", 1)
+    mixed.components.put_compound("minecraft:enchantments", move enc_m)
+    mixed.components.put_compound("minecraft:stored_enchantments", move stor_m)
+    ip_extract_typed_components(mut mixed, "minecraft:diamond_sword")
+    assert mixed.enchants.len() == 1u64
+    assert xb_menu.enchant_level_named(mixed, "minecraft:sharpness") == 3u8
+    assert ip_enchant_level_named(mixed, "minecraft:diamond_sword", "minecraft:sharpness") == 3u8
+    assert ip_enchant_level_named(mixed, "minecraft:diamond_sword", "minecraft:mending") == 0u8
+    assert mixed.components.get_compound("minecraft:stored_enchantments") is .Some(sm2)
+        && sm2.get_int("minecraft:mending") == .Some(1)
+    let stor_w = xb_nbt.NbtCompound.new()
+    stor_w.put_int("minecraft:unbreaking", 2)
+    ip_apply_wire_component(mut mixed, xb_proto.COMP_STORED_ENCHANTMENTS, .Compound(move stor_w), "minecraft:diamond_sword")
+    assert mixed.enchants.len() == 1u64
+    assert xb_menu.enchant_level_named(mixed, "minecraft:sharpness") == 3u8
+    assert ip_enchant_level_named(mixed, "minecraft:diamond_sword", "minecraft:unbreaking") == 0u8
+    assert mixed.components.get_compound("minecraft:stored_enchantments") is .Some(sm3)
+        && sm3.get_int("minecraft:unbreaking") == .Some(2)
+
+    // Enchanted book prefers stored_enchantments, falling back to enchantments only when absent.
+    let eb = menu_make_stack(srv, 7u32, 1u8)
+    let eb_stor = xb_nbt.NbtCompound.new()
+    eb_stor.put_int("minecraft:mending", 1)
+    let eb_enc = xb_nbt.NbtCompound.new()
+    eb_enc.put_int("minecraft:sharpness", 3)
+    eb.components.put_compound("minecraft:stored_enchantments", move eb_stor)
+    eb.components.put_compound("minecraft:enchantments", move eb_enc)
+    ip_extract_typed_components(mut eb, "minecraft:enchanted_book")
+    assert eb.enchants.len() == 1u64
+    assert ip_enchant_level_named(eb, "minecraft:enchanted_book", "minecraft:mending") == 1u8
+    assert ip_enchant_level_named(eb, "minecraft:enchanted_book", "minecraft:sharpness") == 0u8
+    assert eb.components.get_compound("minecraft:enchantments") is .Some(eb_e2)
+        && eb_e2.get_int("minecraft:sharpness") == .Some(3)
+    let eb_fb = menu_make_stack(srv, 7u32, 1u8)
+    let eb_fb_enc = xb_nbt.NbtCompound.new()
+    eb_fb_enc.put_int("minecraft:sharpness", 2)
+    eb_fb.components.put_compound("minecraft:enchantments", move eb_fb_enc)
+    assert ip_enchant_level_named(eb_fb, "minecraft:enchanted_book", "minecraft:sharpness") == 2u8
+}
+
+test "item_projection equality is order-independent across components but detects bundle reorder" {
+    let (ok, srv) = ip_test_server()
+    assert ok
+
+    // Equipment equality normalizes max_stack 0 vs 1 and empty bundle_contents.
+    let b1 = menu_make_stack(srv, 4u32, 1u8)
+    b1.max_stack = 0u8
+    let b2 = menu_make_stack(srv, 4u32, 1u8)
+    b2.max_stack = 1u8
+    b2.components.insert("minecraft:bundle_contents", .List(xb_nbt.NbtList.new()))
+    assert eq_stacks_equal(b1, b2)
+
+    // Wire equality ignores top-level patch order.
+    let w1 = xb_proto.WireItemStack.plain(1, 1)
+    w1.add_payload(xb_proto.COMP_MAX_STACK_SIZE, [64u8])
+    w1.add_payload(xb_proto.COMP_REPAIR_COST, [3u8])
+    let w2 = xb_proto.WireItemStack.plain(1, 1)
+    w2.add_payload(xb_proto.COMP_REPAIR_COST, [3u8])
+    w2.add_payload(xb_proto.COMP_MAX_STACK_SIZE, [64u8])
+    assert ip_wire_stacks_equal(w1, w2)
+
+    // Wire equality detects reordered bundle_contents bytes.
+    let bd1 = menu_make_stack(srv, 4u32, 1u8)
+    let dirt_a = menu_make_stack(srv, 2u32, 4u8)
+    let stone_a = menu_make_stack(srv, 1u32, 2u8)
+    assert menu_bundle_insert_stack(mut srv, mut bd1, mut stone_a) == 2u8
+    assert menu_bundle_insert_stack(mut srv, mut bd1, mut dirt_a) == 4u8
+    // bd1 order is [dirt x4, stone x2].
+    let wb1 = to_wire_item_stack(srv, bd1)
+    let stone_b = menu_make_stack(srv, 1u32, 3u8)
+    assert menu_bundle_insert_stack(mut srv, mut bd1, mut stone_b) == 3u8
+    // Merging stone moves it to front: [stone x5, dirt x4].
+    let contents = menu_bundle_contents(srv, bd1)
+    assert contents.len() == 2u64
+    assert contents[0].item_id == 1u32 && contents[0].count == 5u8
+    assert contents[1].item_id == 2u32 && contents[1].count == 4u8
+    let wb2 = to_wire_item_stack(srv, bd1)
+    assert !ip_wire_stacks_equal(wb1, wb2)
+}
+
+test "bundle occupancy stacking refuses non-stackables, shulkers, removed component, and overflow" {
+    let (ok, srv) = ip_test_server()
+    assert ok
+
+    // Removed !minecraft:bundle_contents disables bundle behavior.
+    let disabled = menu_make_stack(srv, 4u32, 1u8)
+    ip_remove_component(mut disabled.components, "minecraft:bundle_contents")
+    assert !menu_is_bundle(srv, disabled)
+    let s0 = menu_make_stack(srv, 1u32, 1u8)
+    assert menu_bundle_insert_stack(mut srv, mut disabled, mut s0) == 0u8
+
+    // Shulkers cannot enter a bundle.
+    let bundle = menu_make_stack(srv, 4u32, 1u8)
+    let shulker = menu_make_stack(srv, 5u32, 1u8)
+    assert menu_bundle_insert_stack(mut srv, mut bundle, mut shulker) == 0u8
+
+    // Two empty nested bundles (max_stack=1) remain separate entries weighing 1/16 each.
+    let inner1 = menu_make_stack(srv, 4u32, 1u8)
+    let inner2 = menu_make_stack(srv, 4u32, 1u8)
+    assert menu_bundle_insert_stack(mut srv, mut bundle, mut inner1) == 1u8
+    assert menu_bundle_insert_stack(mut srv, mut bundle, mut inner2) == 1u8
+    let nested = menu_bundle_contents(srv, bundle)
+    assert nested.len() == 2u64
+    assert nested[0].count == 1u8 && nested[1].count == 1u8
+
+    // Two identical damaged swords do not merge (unstackable).
+    let sb = menu_make_stack(srv, 4u32, 1u8)
+    let sw1 = menu_make_stack(srv, 3u32, 1u8)
+    sw1.damage = 5u16
+    assert menu_bundle_insert_stack(mut srv, mut sb, mut sw1) == 1u8
+    let sw2 = menu_make_stack(srv, 3u32, 1u8)
+    sw2.damage = 5u16
+    assert menu_bundle_insert_stack(mut srv, mut sb, mut sw2) == 0u8
+
+    // Exact rational occupancy fills 1/16 + 15/16 = 1 and refuses extra stone.
+    let fb = menu_make_stack(srv, 4u32, 1u8)
+    let empty_inner = menu_make_stack(srv, 4u32, 1u8)
+    assert menu_bundle_insert_stack(mut srv, mut fb, mut empty_inner) == 1u8
+    let stone64 = menu_make_stack(srv, 1u32, 64u8)
+    assert menu_bundle_insert_stack(mut srv, mut fb, mut stone64) == 60u8
+    assert stone64.count == 4u8
+    assert menu_bundle_insert_stack(mut srv, mut fb, mut stone64) == 0u8
+
+    // Emptying removes minecraft:bundle_contents cleanly without recording a removal marker.
+    let one = menu_make_stack(srv, 4u32, 1u8)
+    let st = menu_make_stack(srv, 1u32, 1u8)
+    assert menu_bundle_insert_stack(mut srv, mut one, mut st) == 1u8
+    assert menu_bundle_remove_one(mut srv, mut one, 0) is .Some(_)
+    assert !one.components.contains("minecraft:bundle_contents")
+    assert !one.components.contains("!minecraft:bundle_contents")
+}
+
+test "bundle selection bridge, reorder slot sync, no-op spam suppression, and guards" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let (ok, srv) = ip_test_server()
+        assert ok
+        let conn = ip_test_attach_player(mut srv, hub, "127.0.0.1:44101", "BundleTester", 10)
+
+        // Seed slot 9 with [dirt x4, stone x2] and cursor with stone x3.
+        let bundle = menu_make_stack(srv, 4u32, 1u8)
+        let d4 = menu_make_stack(srv, 2u32, 4u8)
+        let s2 = menu_make_stack(srv, 1u32, 2u8)
+        assert menu_bundle_insert_stack(mut srv, mut bundle, mut s2) == 2u8
+        assert menu_bundle_insert_stack(mut srv, mut bundle, mut d4) == 4u8
+        let s3 = menu_make_stack(srv, 1u32, 3u8)
+        if srv.sessions.remove(conn.raw) is .Some(s) {
+            s.inventory.slots[9] = bundle
+            s.inventory.cursor = s3
+            let _ = send_rich_container_content_force(mut srv, conn, s.inventory)
+            srv.sessions.insert(conn.raw, move s)
+        }
+        let _ = test_drain_packets(hub, conn)
+
+        // Left-click slot 9 merges stone to front and sends 1 SetSlot + 1 SetCursorItem only.
+        let cc_merge = ip_test_make_click(0, 9i16, 0i8, .Empty)
+        assert menu_bundle_inventory_click(mut srv, conn.raw, cc_merge)
+        let pkts_merge = test_drain_packets(hub, conn)
+        assert ip_test_count_pkt(pkts_merge.view_of(), xb_proto.PLAY_CB_CONTAINER_SET_CONTENT) == 0u64
+        assert ip_test_count_pkt(pkts_merge.view_of(), xb_proto.PLAY_CB_CONTAINER_SET_SLOT) == 1u64
+        assert ip_test_count_pkt(pkts_merge.view_of(), xb_proto.PLAY_CB_SET_CURSOR_ITEM) == 1u64
+        if srv.sessions.get_view(conn.raw) is .Some(sv) {
+            let cs = menu_bundle_contents(srv, sv.inventory.slots[9])
+            assert cs.len() == 2u64
+            assert cs[0].item_id == 1u32 && cs[0].count == 5u8
+            assert cs[1].item_id == 2u32 && cs[1].count == 4u8
+            assert xb_menu.is_empty(sv.inventory.cursor)
+        } else {
+            assert false
+        }
+
+        // Scroll index 1 (dirt x4), then deselect (-1) bridges into the right-click extraction.
+        menu_bundle_selected_pkt(mut srv, conn.raw, 9, 1)
+        menu_bundle_selected_pkt(mut srv, conn.raw, 9, -1)
+        let cc_extract = ip_test_make_click(1, 9i16, 1i8, .Empty)
+        assert menu_bundle_inventory_click(mut srv, conn.raw, cc_extract)
+        let _ = test_drain_packets(hub, conn)
+        if srv.sessions.get_view(conn.raw) is .Some(sv) {
+            assert sv.inventory.cursor.item_id == 2u32 && sv.inventory.cursor.count == 4u8
+            let cs = menu_bundle_contents(srv, sv.inventory.slots[9])
+            assert cs.len() == 1u64 && cs[0].item_id == 1u32
+        } else {
+            assert false
+        }
+
+        // Empty-bundle right-click with matching client state emits zero spam and no state bump.
+        if srv.sessions.remove(conn.raw) is .Some(s) {
+            s.inventory.slots[10] = menu_make_stack(srv, 4u32, 1u8)
+            s.inventory.cursor = xb_menu.ItemStack.empty()
+            let _ = send_rich_container_content_force(mut srv, conn, s.inventory)
+            srv.sessions.insert(conn.raw, move s)
+        }
+        let _ = test_drain_packets(hub, conn)
+        let state_before = match srv.sessions.get_view(conn.raw) {
+            .Some(sv) => sv.inventory.state_id,
+            .None => -1,
+        }
+        assert menu_bundle_inventory_click(mut srv, conn.raw, ip_test_make_click(state_before, 10i16, 1i8, .Empty))
+        let pkts_noop = test_drain_packets(hub, conn)
+        assert pkts_noop.is_empty()
+        if srv.sessions.get_view(conn.raw) is .Some(sv) {
+            assert sv.inventory.state_id == state_before
+        } else {
+            assert false
+        }
+
+        // State id mismatch forces exactly 1 ContainerSetContent and no duplicate SetCursorItem.
+        assert menu_bundle_inventory_click(mut srv, conn.raw, ip_test_make_click(state_before + 9, 10i16, 1i8, .Empty))
+        let pkts_resync = test_drain_packets(hub, conn)
+        assert ip_test_count_pkt(pkts_resync.view_of(), xb_proto.PLAY_CB_CONTAINER_SET_CONTENT) == 1u64
+        assert ip_test_count_pkt(pkts_resync.view_of(), xb_proto.PLAY_CB_SET_CURSOR_ITEM) == 0u64
+
+        // Armor slot rejects stone extracted from carried bundle, and stacked bundle rejects override.
+        if srv.sessions.remove(conn.raw) is .Some(s) {
+            let cb = menu_make_stack(srv, 4u32, 1u8)
+            let one_stone = menu_make_stack(srv, 1u32, 1u8)
+            assert menu_bundle_insert_stack(mut srv, mut cb, mut one_stone) == 1u8
+            s.inventory.cursor = cb
+            s.inventory.slots[5] = xb_menu.ItemStack.empty()
+            srv.sessions.insert(conn.raw, move s)
+        }
+        assert menu_bundle_inventory_click(mut srv, conn.raw, ip_test_make_click(-1, 5i16, 1i8, .Empty))
+        if srv.sessions.get_view(conn.raw) is .Some(sv) {
+            assert xb_menu.is_empty(sv.inventory.slots[5])
+            assert menu_bundle_contents(srv, sv.inventory.cursor).len() == 1u64
+        } else {
+            assert false
+        }
+        if srv.sessions.remove(conn.raw) is .Some(s) {
+            let stacked = menu_make_stack(srv, 4u32, 1u8)
+            stacked.max_stack = 64u8
+            stacked.count = 2u8
+            s.inventory.cursor = stacked
+            s.inventory.slots[9] = menu_make_stack(srv, 1u32, 1u8)
+            srv.sessions.insert(conn.raw, move s)
+        }
+        assert !menu_bundle_inventory_click(mut srv, conn.raw, ip_test_make_click(-1, 9i16, 0i8, .Empty))
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "menu_apply_item_block_entity_data guards id, clears stale slots/NBT, preserves counts, and skips no-op dirtying" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let (ok, srv) = ip_test_server()
+        assert ok
+        let pos = xb_math.BlockPos.new(4, 64, 4)
+        let chest = xb_block_entities.ContainerBe.new()
+        chest.slots[0] = menu_make_stack(srv, 2u32, 5u8)
+        chest.slots[1] = menu_make_stack(srv, 1u32, 3u8)
+        chest.custom_name = "OldName"
+        chest.lock = "OldLock"
+        srv.stage6.block_entities.insert(pos, xb_block_entities.BlockEntity.Chest(move chest))
+        srv.stage6.pending_be_broadcasts.clear()
+        srv.stage6.pending_be_set.clear()
+
+        // No-op unrelated component does not mark chunk dirty or queue a broadcast.
+        let plain_item = menu_make_stack(srv, 8u32, 1u8)
+        plain_item.components.put_int("minecraft:repair_cost", 1)
+        menu_apply_item_block_entity_data(mut srv, pos, plain_item, "minecraft:chest")
+        assert srv.stage6.pending_be_broadcasts.is_empty()
+
+        // Mismatched, missing, empty, and invalid-int block_entity_data.id are ignored.
+        let bad_item = menu_make_stack(srv, 8u32, 1u8)
+        let bad_bed = xb_nbt.NbtCompound.new()
+        bad_bed.put_str("id", "minecraft:furnace")
+        bad_bed.put_str("CustomName", "Wrong")
+        bad_item.components.put_compound("minecraft:block_entity_data", move bad_bed)
+        menu_apply_item_block_entity_data(mut srv, pos, bad_item, "minecraft:chest")
+        assert menu_be_custom_name(srv, pos) == "OldName"
+        assert srv.stage6.pending_be_broadcasts.is_empty()
+
+        let missing_id_item = menu_make_stack(srv, 8u32, 1u8)
+        let missing_bed = xb_nbt.NbtCompound.new()
+        missing_bed.put_str("CustomName", "NoId")
+        missing_id_item.components.put_compound("minecraft:block_entity_data", move missing_bed)
+        menu_apply_item_block_entity_data(mut srv, pos, missing_id_item, "minecraft:chest")
+        assert menu_be_custom_name(srv, pos) == "OldName"
+        assert srv.stage6.pending_be_broadcasts.is_empty()
+
+        let empty_id_item = menu_make_stack(srv, 8u32, 1u8)
+        let empty_bed = xb_nbt.NbtCompound.new()
+        empty_bed.put_str("id", "")
+        empty_bed.put_str("CustomName", "EmptyId")
+        empty_id_item.components.put_compound("minecraft:block_entity_data", move empty_bed)
+        menu_apply_item_block_entity_data(mut srv, pos, empty_id_item, "minecraft:chest")
+        assert menu_be_custom_name(srv, pos) == "OldName"
+        assert srv.stage6.pending_be_broadcasts.is_empty()
+
+        let invalid_int_item = menu_make_stack(srv, 8u32, 1u8)
+        let invalid_int_bed = xb_nbt.NbtCompound.new()
+        invalid_int_bed.put_int("id", 99999)
+        invalid_int_bed.put_str("CustomName", "BadIntId")
+        invalid_int_item.components.put_compound("minecraft:block_entity_data", move invalid_int_bed)
+        menu_apply_item_block_entity_data(mut srv, pos, invalid_int_item, "minecraft:chest")
+        assert menu_be_custom_name(srv, pos) == "OldName"
+        assert srv.stage6.pending_be_broadcasts.is_empty()
+
+        // Container component clears unspecified slot 1, preserves max_stack_size=99 count=80,
+        // and explicit removals clear CustomName and lock.
+        let item = menu_make_stack(srv, 8u32, 1u8)
+        let cont = xb_nbt.NbtList.new()
+        let entry0 = xb_nbt.NbtCompound.new()
+        entry0.put_int("slot", 0)
+        let st_c = xb_nbt.NbtCompound.new()
+        st_c.put_str("id", "minecraft:stone")
+        st_c.put_int("count", 80)
+        let st_cs = xb_nbt.NbtCompound.new()
+        st_cs.put_int("minecraft:max_stack_size", 99)
+        st_c.put_compound("components", move st_cs)
+        entry0.put_compound("item", move st_c)
+        cont.push(.Compound(move entry0))
+        let entry1 = xb_nbt.NbtCompound.new()
+        entry1.put_int("slot", 2)
+        let bk_c = xb_nbt.NbtCompound.new()
+        bk_c.put_str("id", "minecraft:written_book")
+        bk_c.put_int("count", 1)
+        let bk_cs = xb_nbt.NbtCompound.new()
+        let bk_wbc = xb_nbt.NbtCompound.new()
+        bk_wbc.put_bool("resolved", false)
+        bk_wbc.put_int("generation", 0)
+        bk_cs.put_compound("minecraft:written_book_content", move bk_wbc)
+        bk_c.put_compound("components", move bk_cs)
+        entry1.put_compound("item", move bk_c)
+        cont.push(.Compound(move entry1))
+        item.components.put_list("minecraft:container", move cont)
+        ip_remove_component(mut item.components, "minecraft:custom_name")
+        ip_remove_component(mut item.components, "minecraft:lock")
+        menu_apply_item_block_entity_data(mut srv, pos, item, "minecraft:chest")
+        assert !srv.stage6.pending_be_broadcasts.is_empty()
+        if srv.stage6.block_entities.get_view(pos) is .Some(.Chest(c)) {
+            assert c.slots[0].item_id == 1u32 && c.slots[0].count == 80u8 && c.slots[0].max_stack == 99u8
+            assert xb_menu.is_empty(c.slots[1])
+            assert c.slots[2].components.get_compound("minecraft:written_book_content") is .Some(bwbc)
+                && bwbc.get_bool("resolved") == .Some(false)
+                && bwbc.get_int("generation") == .Some(0)
+            assert c.custom_name.is_empty()
+            assert c.lock.is_empty()
+        } else {
+            assert false
+        }
+
+        // Subsequent CustomName update preserves stored max_stack=99 count=80 and resolved=false,
+        // and block_entity_data.Items decodes max_stack_size=99 directly.
+        let rename_item = menu_make_stack(srv, 8u32, 1u8)
+        rename_item.components.put_str("minecraft:custom_name", "Kept")
+        menu_apply_item_block_entity_data(mut srv, pos, rename_item, "minecraft:chest")
+        if srv.stage6.block_entities.get_view(pos) is .Some(.Chest(c)) {
+            assert c.custom_name == "Kept"
+            assert c.slots[0].count == 80u8 && c.slots[0].max_stack == 99u8
+            assert c.slots[2].components.get_compound("minecraft:written_book_content") is .Some(bwbc2)
+                && bwbc2.get_bool("resolved") == .Some(false)
+        } else {
+            assert false
+        }
+        let bed_items_holder = menu_make_stack(srv, 8u32, 1u8)
+        let bed_items_c = xb_nbt.NbtCompound.new()
+        bed_items_c.put_str("id", "minecraft:chest")
+        let bed_list = xb_nbt.NbtList.new()
+        let bed_e0 = xb_nbt.NbtCompound.new()
+        bed_e0.put_byte("Slot", 0i8)
+        bed_e0.put_str("id", "minecraft:stone")
+        bed_e0.put_int("count", 80)
+        let bed_e0_cs = xb_nbt.NbtCompound.new()
+        bed_e0_cs.put_int("minecraft:max_stack_size", 99)
+        bed_e0.put_compound("components", move bed_e0_cs)
+        bed_list.push(.Compound(move bed_e0))
+        bed_items_c.put_list("Items", move bed_list)
+        bed_items_holder.components.put_compound("minecraft:block_entity_data", move bed_items_c)
+        menu_apply_item_block_entity_data(mut srv, pos, bed_items_holder, "minecraft:chest")
+        if srv.stage6.block_entities.get_view(pos) is .Some(.Chest(c)) {
+            assert c.slots[0].item_id == 1u32 && c.slots[0].count == 80u8 && c.slots[0].max_stack == 99u8
+            assert xb_menu.is_empty(c.slots[2])
+        } else {
+            assert false
+        }
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}

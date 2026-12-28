@@ -830,6 +830,38 @@ test "insert_stored_light lazily syncs sources on first live edit" {
     assert eng.sky_light_at(xb_math.BlockPos.new(4, -59, 4)) == 14u8
 }
 
+test "offline borders distinguish seeded sky from layers created later" {
+    let west = xb_math.ChunkPos.new(-1, 0)
+    let east = xb_math.ChunkPos.new(0, 0)
+    let order: Vec<xb_math.ChunkPos> = [west, east]
+    let world = xb_world_core.WorldMap.new()
+    let _ = world.get_or_generate_void(west, 0, 2, 1u32)
+    let _ = world.get_or_generate_void(east, 0, 2, 1u32)
+    for z in 0i32..16i32 {
+        for x in 0i32..16i32 {
+            let _ = world.set_block(xb_math.BlockPos.new(x, 12, z), BLK_STONE)
+        }
+    }
+    let _ = world.set_block(xb_math.BlockPos.new(0, 8, 8), BLK_TORCH)
+    let under = xb_math.BlockPos.new(0, 9, 8)
+    let late = LightEngine.light_region(world, order.view_of(), 0, 2, true, test_opacity())
+    assert late.sky_light_at(xb_math.BlockPos.new(-1, 9, 8)) == 15u8
+    assert late.sky_light_at(under) == 0u8
+    assert late.block_light_at(xb_math.BlockPos.new(-1, 8, 8)) == 13u8
+    let buf: Vec<u8> = Vec.new()
+    let (outside, _) = late.copy_section_layer(false, 1, 0, 0, mut buf)
+    assert outside == 0u8
+    let (dark, _) = late.copy_section_layer(true, 0, -1, 0, mut buf)
+    assert dark == 1u8
+
+    // A transparent block activates the west section before the east roof
+    // seeds. Its open edge now sees the future roof and emits sideways.
+    let _ = world.set_block(xb_math.BlockPos.new(-8, 1, 8), BLK_GLASS)
+    let early = LightEngine.light_region(world, order.view_of(), 0, 2, true, test_opacity())
+    assert early.sky_light_at(under) == 14u8
+    assert early.sky_light_at(xb_math.BlockPos.new(1, 9, 8)) == 13u8
+}
+
 test "deferred sync mode shares identical propagation with live mode" {
     let world = xb_world_core.WorldMap.new()
     let cp = xb_math.ChunkPos.new(0, 0)
@@ -872,4 +904,116 @@ test "deferred sync mode shares identical propagation with live mode" {
     let _ = raw.take_affected_sections()
     raw.finish_unload_chunk(cp)
     assert !raw.is_chunk_loaded(cp)
+}
+
+test "directional slab, stair, and snow shapes match vanilla occlusion rules" {
+    let tbl = test_opacity()
+    let top_slab: u32 = 40u32
+    let bot_slab: u32 = 41u32
+    let snow_4: u32 = 42u32
+    let stair_bot_n: u32 = 43u32
+    let piston_ext_u: u32 = 44u32
+    let end_frame: u32 = 45u32
+    set_state_with_shape(mut tbl, top_slab, 0u8, 0u8, true, true, false, 38u8)
+    set_state_with_shape(mut tbl, bot_slab, 0u8, 0u8, true, true, false, 39u8)
+    set_state_with_shape(mut tbl, snow_4, 0u8, 0u8, true, true, false, 39u8)
+    set_state_with_shape(mut tbl, stair_bot_n, 0u8, 0u8, true, true, false, 19u8)
+    set_state_with_shape(mut tbl, piston_ext_u, 0u8, 0u8, true, true, false, 6u8)
+    set_state_with_shape(mut tbl, end_frame, 0u8, 0u8, true, true, false, 51u8)
+
+    // Direct horizontal partial-face complementarity:
+    // snow_4/bottom_slab (y in 0..0.5) + top_slab (y in 0.5..1) occlude East-West;
+    // two bottom_slabs stay open.
+    assert opacity_shape_occludes_id(39u8, 38u8, 5u8)
+    assert !opacity_shape_occludes_id(39u8, 39u8, 5u8)
+    assert opacity_shape_occludes_id(38u8, 0u8, 1u8)
+    assert !opacity_shape_occludes_id(38u8, 0u8, 0u8)
+    assert opacity_shape_edge_occludes(OPACITY_AIR, 0u8, tbl.raw(top_slab), 38u8)
+    assert !opacity_shape_edge_occludes(tbl.raw(top_slab), 38u8, OPACITY_AIR, 0u8)
+    assert !opacity_shape_edge_occludes(OPACITY_AIR, 0u8, tbl.raw(bot_slab), 39u8)
+    assert opacity_shape_edge_occludes(tbl.raw(bot_slab), 39u8, OPACITY_AIR, 0u8)
+    assert opacity_shape_edge_occludes(tbl.raw(end_frame), 51u8, OPACITY_AIR, 0u8)
+    assert !opacity_shape_edge_occludes(OPACITY_AIR, 0u8, tbl.raw(piston_ext_u), 6u8)
+    assert opacity_shape_edge_occludes(tbl.raw(piston_ext_u), 6u8, OPACITY_AIR, 0u8)
+    assert opacity_shape_edge_occludes(tbl.raw(stair_bot_n), 19u8, OPACITY_AIR, 0u8)
+    assert !opacity_shape_edge_occludes(OPACITY_AIR, 0u8, tbl.raw(stair_bot_n), 19u8)
+
+    // Grounded 1x1 shaft comparing top_slab (blocks sky inside itself while accepting blocklight
+    // from below and blocking it upward) vs bottom_slab (keeps sky 15 inside itself, blocks below).
+    let world = xb_world_core.WorldMap.new()
+    let cp = xb_math.ChunkPos.new(0, 0)
+    let _ = world.get_or_generate_void(cp, 0, 2, 1u32)
+    let _ = world.set_block(xb_math.BlockPos.new(8, 0, 8), BLK_STONE)
+    for y in 0i32..=10i32 {
+        let _ = world.set_block(xb_math.BlockPos.new(7, y, 8), BLK_STONE)
+        let _ = world.set_block(xb_math.BlockPos.new(9, y, 8), BLK_STONE)
+        let _ = world.set_block(xb_math.BlockPos.new(8, y, 7), BLK_STONE)
+        let _ = world.set_block(xb_math.BlockPos.new(8, y, 9), BLK_STONE)
+    }
+
+    let eng = LightEngine.new(0, 2, true, move tbl)
+    eng.init_chunk(world, cp)
+
+    // Top slab at y=8 blocks direct sky inside y=8 and below; torch at y=7 lights y=8 (13) but not y=9 (0).
+    set_and_update(mut world, mut eng, xb_math.BlockPos.new(8, 8, 8), top_slab)
+    assert eng.sky_light_at(xb_math.BlockPos.new(8, 9, 8)) == 15u8
+    assert eng.sky_light_at(xb_math.BlockPos.new(8, 8, 8)) == 0u8
+    assert eng.sky_light_at(xb_math.BlockPos.new(8, 7, 8)) == 0u8
+    set_and_update(mut world, mut eng, xb_math.BlockPos.new(8, 7, 8), BLK_TORCH)
+    assert eng.block_light_at(xb_math.BlockPos.new(8, 8, 8)) == 13u8
+    assert eng.block_light_at(xb_math.BlockPos.new(8, 9, 8)) == 0u8
+
+    // Swap top slab to bottom slab: bottom slab's full down face blocks torch light from y=7,
+    // while keeping sky light 15 inside y=8 and blocking sky below.
+    set_and_update(mut world, mut eng, xb_math.BlockPos.new(8, 8, 8), bot_slab)
+    assert eng.sky_light_at(xb_math.BlockPos.new(8, 8, 8)) == 15u8
+    assert eng.sky_light_at(xb_math.BlockPos.new(8, 7, 8)) == 0u8
+    assert eng.block_light_at(xb_math.BlockPos.new(8, 8, 8)) == 0u8
+    assert eng.block_light_at(xb_math.BlockPos.new(8, 9, 8)) == 0u8
+
+    // Removing the slab restores full sky light down to y=1 and upward block light without full-world recompute.
+    set_and_update(mut world, mut eng, xb_math.BlockPos.new(8, 8, 8), BLK_AIR)
+    assert eng.sky_light_at(xb_math.BlockPos.new(8, 7, 8)) == 15u8
+    assert eng.sky_light_at(xb_math.BlockPos.new(8, 1, 8)) == 15u8
+    assert eng.block_light_at(xb_math.BlockPos.new(8, 8, 8)) == 13u8
+    assert eng.block_light_at(xb_math.BlockPos.new(8, 9, 8)) == 12u8
+}
+
+test "cross-chunk light_region preserves directional slab seam and dark cave below" {
+    let tbl = test_opacity()
+    let top_slab: u32 = 40u32
+    let bot_slab: u32 = 41u32
+    set_state_with_shape(mut tbl, top_slab, 0u8, 0u8, true, true, false, 38u8)
+    set_state_with_shape(mut tbl, bot_slab, 0u8, 0u8, true, true, false, 39u8)
+
+    let world = xb_world_core.WorldMap.new()
+    let c0 = xb_math.ChunkPos.new(0, 0)
+    let c1 = xb_math.ChunkPos.new(1, 0)
+    let _ = world.get_or_generate_void(c0, 0, 2, 1u32)
+    let _ = world.get_or_generate_void(c1, 0, 2, 1u32)
+
+    // Solid cave ceiling at y=16 across both chunks, plus a sealed horizontal seam at y=17
+    // where bottom_slab at x=15 meets top_slab at x=16, blocking a torch at (15,17,8) from (16,17,8).
+    for z in 0i32..16i32 {
+        for x in 0i32..32i32 {
+            let _ = world.set_block(xb_math.BlockPos.new(x, 16, z), BLK_STONE)
+        }
+    }
+    let _ = world.set_block(xb_math.BlockPos.new(15, 17, 8), bot_slab)
+    let _ = world.set_block(xb_math.BlockPos.new(16, 17, 8), top_slab)
+    let _ = world.set_block(xb_math.BlockPos.new(14, 17, 8), BLK_TORCH)
+
+    // Verify cave directly underneath stays completely dark (sky=0, block=0) while
+    // top_slab at (16,17,8) blocks direct sky inside itself and receives lateral sky from (17,17,8).
+    let order: Vec<xb_math.ChunkPos> = [c0, c1]
+    let eng = LightEngine.light_region(world, order.view_of(), 0, 2, true, move tbl)
+    assert eng.sky_light_at(xb_math.BlockPos.new(15, 17, 8)) == 15u8
+    assert eng.sky_light_at(xb_math.BlockPos.new(16, 17, 8)) == 14u8
+    assert eng.sky_light_at(xb_math.BlockPos.new(15, 15, 8)) == 0u8
+    assert eng.sky_light_at(xb_math.BlockPos.new(16, 15, 8)) == 0u8
+    assert eng.block_light_at(xb_math.BlockPos.new(15, 17, 8)) == 13u8
+    // Direct horizontal path (15,17,8)->(16,17,8) is occluded by complementary halves;
+    // shortest open path detours one block in Z around the sealed face (dist 4 from torch -> 10).
+    assert eng.block_light_at(xb_math.BlockPos.new(16, 17, 8)) == 10u8
+    assert eng.block_light_at(xb_math.BlockPos.new(16, 15, 8)) == 0u8
 }

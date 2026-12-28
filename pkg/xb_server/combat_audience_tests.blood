@@ -1,0 +1,462 @@
+/// Focused combat-audience regression tests matching D5-UHC-COMBAT-AUDIENCE
+/// against pinned Beichen Rust:
+/// - CB26 (`DamageEvent`) for `player_attack` omits `source_cause_id`,
+///   `source_direct_id`, and `source_position` on the wire for all viewers.
+/// - CB44 (`HurtAnimation`) is sent strictly to the victim.
+/// - CB69 (`PlayerCombatEnter`) is sent strictly to the victim on the first
+///   committed nonzero health damage entry, never on attacker, witness, shield
+///   block, PvP-off, out-of-range, or repeated hits inside the same window.
+namespace xb_server
+
+priv fn ca_decode_ids(frames: [Vec<u8>]) -> Vec<i32> fails { xb_proto.ProtoError } {
+    let out: Vec<i32> = []
+    for i in 0..frames.len() {
+        let (pid, _) = read_pkt_id(frames[i].view_of())?
+        out.push(pid)
+    }
+    out
+}
+
+priv fn ca_decode_damage_events(frames: [Vec<u8>]) -> Vec<xb_proto.DamageEvent> fails { xb_proto.ProtoError } {
+    let out: Vec<xb_proto.DamageEvent> = []
+    for i in 0..frames.len() {
+        let (pid, r) = read_pkt_id(frames[i].view_of())?
+        if pid == xb_proto.PLAY_CB_DAMAGE_EVENT {
+            out.push(xb_proto.DamageEvent.decode(mut r)?)
+        }
+    }
+    out
+}
+
+priv fn ca_count_id(ids: [i32], want: i32) -> u64 {
+    let n: u64 = 0u64
+    for i in 0..ids.len() {
+        if ids[i] == want {
+            n += 1u64
+        }
+    }
+    n
+}
+
+priv fn ca_first_index(ids: [i32], want: i32) -> Option<u64> {
+    for i in 0..ids.len() {
+        if ids[i] == want {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn ca_assert_melee_cb26_absent_sources(
+    frames: [Vec<u8>],
+    want_victim_eid: i32,
+) fails { xb_proto.ProtoError } {
+    let evs = ca_decode_damage_events(frames)?
+    assert evs.len() == 1u64
+    assert evs[0].entity_id == want_victim_eid
+    assert evs[0].source_cause_id == -1
+    assert evs[0].source_direct_id == -1
+    assert evs[0].source_position.is_none()
+}
+
+priv fn ca_player_health(srv: ServerState, conn_raw: u64) -> f32 {
+    match srv.sessions.get_view(conn_raw) {
+        .Some(s) => s.vitals.health,
+        .None => -1.0f32,
+    }
+}
+
+test "combat_wire_player_attack_omits_source_ids_and_position" {
+    let pos = xb_proto.WireVec3 { x: 1.5, y: -60.0, z: 2.5 }
+
+    let melee = combat_damage_event_wire_fields(.PlayerAttack, 11, 11, .Some(pos))
+    assert melee.source_cause_id == -1
+    assert melee.source_direct_id == -1
+    assert melee.source_position.is_none()
+
+    let arrow = combat_damage_event_wire_fields(.Arrow, 11, 42, .Some(pos))
+    assert arrow.source_cause_id == 11
+    assert arrow.source_direct_id == 42
+    assert arrow.source_position.is_none()
+
+    let trident = combat_damage_event_wire_fields(.Trident, 11, 43, .Some(pos))
+    assert trident.source_cause_id == 11
+    assert trident.source_direct_id == 43
+    assert trident.source_position.is_none()
+
+    let blast = combat_damage_event_wire_fields(.Explosion, 11, 44, .Some(pos))
+    assert blast.source_cause_id == 11
+    assert blast.source_direct_id == 44
+    assert blast.source_position.is_some()
+}
+
+test "combat_audience_first_reciprocal_and_repeated_hits" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    let cfg = ServerConfig.default()
+    cfg.compression_threshold = -1
+    cfg.view_distance = 3u8
+    let err_seen = false
+    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs, xb_plugins.HotLoader.Noop, xb_net.NetTransport.Loopback(hub_lay) } {
+      try {
+        let srv = ServerState.minimal(move cfg)
+        srv.stage7.gamerules.do_mob_spawning = false
+        srv.stage7.gamerules.pvp = true
+        let alice = join_offline_player(mut srv, hub, "Alice")
+        let bob = join_offline_player(mut srv, hub, "Bob")
+        let witness = join_offline_player(mut srv, hub, "Witness")
+        let _ = handle_rcon_command(mut srv, "xgamemode Alice survival")
+        let _ = handle_rcon_command(mut srv, "xgamemode Bob survival")
+        let _ = handle_rcon_command(mut srv, "xgamemode Witness survival")
+        let _ = handle_rcon_command(mut srv, "xgive Alice minecraft:iron_sword 1 36")
+        let _ = handle_rcon_command(mut srv, "xgive Bob minecraft:iron_sword 1 36")
+        let alice_eid = 0i32
+        let bob_eid = 0i32
+        if srv.sessions.remove(alice.raw) is .Some(s) {
+            alice_eid = s.entity_id
+            s.loaded = true
+            s.x = 0.5
+            s.y = -60.0
+            s.z = 0.5
+            s.yaw = -90.0f32
+            s.on_ground = true
+            s.ticks_since_attack = 100u32
+            s.vitals.health = 20.0f32
+            srv.sessions.insert(alice.raw, move s)
+        }
+        if srv.sessions.remove(bob.raw) is .Some(s) {
+            bob_eid = s.entity_id
+            s.loaded = true
+            s.x = 2.5
+            s.y = -60.0
+            s.z = 0.5
+            s.yaw = 90.0f32
+            s.on_ground = true
+            s.ticks_since_attack = 100u32
+            s.vitals.health = 20.0f32
+            srv.sessions.insert(bob.raw, move s)
+        }
+        if srv.sessions.remove(witness.raw) is .Some(s) {
+            s.loaded = true
+            s.x = 1.5
+            s.y = -60.0
+            s.z = 4.5
+            s.yaw = 180.0f32
+            s.on_ground = true
+            srv.sessions.insert(witness.raw, move s)
+        }
+        tr_reconcile_all_now(mut srv)
+        for _ in 0..25 {
+            step_tick(mut srv, .Some(0u64))
+        }
+        let _ = drain_s2c(hub, alice)
+        let _ = drain_s2c(hub, bob)
+        let _ = drain_s2c(hub, witness)
+
+        // 1) First committed hit Alice -> Bob.
+        let bob_hp_before = ca_player_health(srv, bob.raw)
+        let w1 = xb_proto.PacketWriter.new()
+        xb_proto.Attack { entity_id: bob_eid }.encode(mut w1)
+        send_c2s(hub, alice, xb_proto.PLAY_SB_ATTACK, w1)
+        step_tick(mut srv, .Some(0u64))
+        let a_f1 = drain_s2c(hub, alice)
+        let b_f1 = drain_s2c(hub, bob)
+        let w_f1 = drain_s2c(hub, witness)
+        let a_ids1 = ca_decode_ids(a_f1.view_of())?
+        let b_ids1 = ca_decode_ids(b_f1.view_of())?
+        let w_ids1 = ca_decode_ids(w_f1.view_of())?
+        assert ca_player_health(srv, bob.raw) < bob_hp_before
+        // Victim Bob: CB69 -> CB26 -> CB44.
+        assert ca_count_id(b_ids1.view_of(), xb_proto.PLAY_CB_PLAYER_COMBAT_ENTER) == 1u64
+        assert ca_count_id(b_ids1.view_of(), xb_proto.PLAY_CB_DAMAGE_EVENT) == 1u64
+        assert ca_count_id(b_ids1.view_of(), xb_proto.PLAY_CB_HURT_ANIMATION) == 1u64
+        if ca_first_index(b_ids1.view_of(), xb_proto.PLAY_CB_PLAYER_COMBAT_ENTER) is .Some(i69) {
+            if ca_first_index(b_ids1.view_of(), xb_proto.PLAY_CB_DAMAGE_EVENT) is .Some(i26) {
+                if ca_first_index(b_ids1.view_of(), xb_proto.PLAY_CB_HURT_ANIMATION) is .Some(i44) {
+                    assert i69 + 1u64 == i26
+                    assert i26 + 1u64 == i44
+                } else {
+                    assert false
+                }
+            } else {
+                assert false
+            }
+        } else {
+            assert false
+        }
+        // Attacker Alice and Witness: no CB69, no CB44, CB26 present.
+        assert ca_count_id(a_ids1.view_of(), xb_proto.PLAY_CB_PLAYER_COMBAT_ENTER) == 0u64
+        assert ca_count_id(a_ids1.view_of(), xb_proto.PLAY_CB_HURT_ANIMATION) == 0u64
+        assert ca_count_id(a_ids1.view_of(), xb_proto.PLAY_CB_DAMAGE_EVENT) == 1u64
+        assert ca_count_id(w_ids1.view_of(), xb_proto.PLAY_CB_PLAYER_COMBAT_ENTER) == 0u64
+        assert ca_count_id(w_ids1.view_of(), xb_proto.PLAY_CB_HURT_ANIMATION) == 0u64
+        assert ca_count_id(w_ids1.view_of(), xb_proto.PLAY_CB_DAMAGE_EVENT) == 1u64
+        // All viewers see player_attack CB26 without source ids or position.
+        ca_assert_melee_cb26_absent_sources(a_f1.view_of(), bob_eid)?
+        ca_assert_melee_cb26_absent_sources(b_f1.view_of(), bob_eid)?
+        ca_assert_melee_cb26_absent_sources(w_f1.view_of(), bob_eid)?
+
+        // 2) Quick repeat hit Alice -> Bob at 150ms (3 ticks): no second damage or packets.
+        for _ in 0..3 {
+            step_tick(mut srv, .Some(0u64))
+        }
+        let bob_hp_mid = ca_player_health(srv, bob.raw)
+        let _ = drain_s2c(hub, alice)
+        let _ = drain_s2c(hub, bob)
+        let _ = drain_s2c(hub, witness)
+        let wq = xb_proto.PacketWriter.new()
+        xb_proto.Attack { entity_id: bob_eid }.encode(mut wq)
+        send_c2s(hub, alice, xb_proto.PLAY_SB_ATTACK, wq)
+        step_tick(mut srv, .Some(0u64))
+        let a_q = ca_decode_ids(drain_s2c(hub, alice).view_of())?
+        let b_q = ca_decode_ids(drain_s2c(hub, bob).view_of())?
+        let w_q = ca_decode_ids(drain_s2c(hub, witness).view_of())?
+        assert ca_player_health(srv, bob.raw) == bob_hp_mid
+        assert ca_count_id(a_q.view_of(), xb_proto.PLAY_CB_PLAYER_COMBAT_ENTER) == 0u64
+        assert ca_count_id(a_q.view_of(), xb_proto.PLAY_CB_HURT_ANIMATION) == 0u64
+        assert ca_count_id(a_q.view_of(), xb_proto.PLAY_CB_DAMAGE_EVENT) == 0u64
+        assert ca_count_id(b_q.view_of(), xb_proto.PLAY_CB_PLAYER_COMBAT_ENTER) == 0u64
+        assert ca_count_id(b_q.view_of(), xb_proto.PLAY_CB_HURT_ANIMATION) == 0u64
+        assert ca_count_id(b_q.view_of(), xb_proto.PLAY_CB_DAMAGE_EVENT) == 0u64
+        assert ca_count_id(w_q.view_of(), xb_proto.PLAY_CB_PLAYER_COMBAT_ENTER) == 0u64
+        assert ca_count_id(w_q.view_of(), xb_proto.PLAY_CB_HURT_ANIMATION) == 0u64
+        assert ca_count_id(w_q.view_of(), xb_proto.PLAY_CB_DAMAGE_EVENT) == 0u64
+
+        // 3) Charged repeat hit Alice -> Bob inside same combat window: no second CB69.
+        for _ in 0..25 {
+            step_tick(mut srv, .Some(0u64))
+        }
+        let bob_hp_rep = ca_player_health(srv, bob.raw)
+        let _ = drain_s2c(hub, alice)
+        let _ = drain_s2c(hub, bob)
+        let _ = drain_s2c(hub, witness)
+        let w2 = xb_proto.PacketWriter.new()
+        xb_proto.Attack { entity_id: bob_eid }.encode(mut w2)
+        send_c2s(hub, alice, xb_proto.PLAY_SB_ATTACK, w2)
+        step_tick(mut srv, .Some(0u64))
+        let a_f2 = drain_s2c(hub, alice)
+        let b_f2 = drain_s2c(hub, bob)
+        let w_f2 = drain_s2c(hub, witness)
+        let a_ids2 = ca_decode_ids(a_f2.view_of())?
+        let b_ids2 = ca_decode_ids(b_f2.view_of())?
+        let w_ids2 = ca_decode_ids(w_f2.view_of())?
+        assert ca_player_health(srv, bob.raw) < bob_hp_rep
+        assert ca_count_id(b_ids2.view_of(), xb_proto.PLAY_CB_PLAYER_COMBAT_ENTER) == 0u64
+        assert ca_count_id(b_ids2.view_of(), xb_proto.PLAY_CB_HURT_ANIMATION) == 1u64
+        assert ca_count_id(b_ids2.view_of(), xb_proto.PLAY_CB_DAMAGE_EVENT) == 1u64
+        assert ca_count_id(a_ids2.view_of(), xb_proto.PLAY_CB_HURT_ANIMATION) == 0u64
+        assert ca_count_id(w_ids2.view_of(), xb_proto.PLAY_CB_HURT_ANIMATION) == 0u64
+        ca_assert_melee_cb26_absent_sources(w_f2.view_of(), bob_eid)?
+
+        // 4) Reciprocal hit Bob -> Alice: Alice enters combat with CB69 -> CB44 + CB26.
+        for _ in 0..25 {
+            step_tick(mut srv, .Some(0u64))
+        }
+        let alice_hp_before = ca_player_health(srv, alice.raw)
+        let _ = drain_s2c(hub, alice)
+        let _ = drain_s2c(hub, bob)
+        let _ = drain_s2c(hub, witness)
+        let w3 = xb_proto.PacketWriter.new()
+        xb_proto.Attack { entity_id: alice_eid }.encode(mut w3)
+        send_c2s(hub, bob, xb_proto.PLAY_SB_ATTACK, w3)
+        step_tick(mut srv, .Some(0u64))
+        let a_f3 = drain_s2c(hub, alice)
+        let b_f3 = drain_s2c(hub, bob)
+        let w_f3 = drain_s2c(hub, witness)
+        let a_ids3 = ca_decode_ids(a_f3.view_of())?
+        let b_ids3 = ca_decode_ids(b_f3.view_of())?
+        let w_ids3 = ca_decode_ids(w_f3.view_of())?
+        assert ca_player_health(srv, alice.raw) < alice_hp_before
+        assert ca_count_id(a_ids3.view_of(), xb_proto.PLAY_CB_PLAYER_COMBAT_ENTER) == 1u64
+        assert ca_count_id(a_ids3.view_of(), xb_proto.PLAY_CB_HURT_ANIMATION) == 1u64
+        assert ca_count_id(a_ids3.view_of(), xb_proto.PLAY_CB_DAMAGE_EVENT) == 1u64
+        if ca_first_index(a_ids3.view_of(), xb_proto.PLAY_CB_PLAYER_COMBAT_ENTER) is .Some(i69r) {
+            if ca_first_index(a_ids3.view_of(), xb_proto.PLAY_CB_DAMAGE_EVENT) is .Some(i26r) {
+                if ca_first_index(a_ids3.view_of(), xb_proto.PLAY_CB_HURT_ANIMATION) is .Some(i44r) {
+                    assert i69r + 1u64 == i26r
+                    assert i26r + 1u64 == i44r
+                } else {
+                    assert false
+                }
+            } else {
+                assert false
+            }
+        } else {
+            assert false
+        }
+        assert ca_count_id(b_ids3.view_of(), xb_proto.PLAY_CB_PLAYER_COMBAT_ENTER) == 0u64
+        assert ca_count_id(b_ids3.view_of(), xb_proto.PLAY_CB_HURT_ANIMATION) == 0u64
+        assert ca_count_id(b_ids3.view_of(), xb_proto.PLAY_CB_DAMAGE_EVENT) == 1u64
+        assert ca_count_id(w_ids3.view_of(), xb_proto.PLAY_CB_PLAYER_COMBAT_ENTER) == 0u64
+        assert ca_count_id(w_ids3.view_of(), xb_proto.PLAY_CB_HURT_ANIMATION) == 0u64
+        assert ca_count_id(w_ids3.view_of(), xb_proto.PLAY_CB_DAMAGE_EVENT) == 1u64
+        ca_assert_melee_cb26_absent_sources(a_f3.view_of(), alice_eid)?
+        ca_assert_melee_cb26_absent_sources(b_f3.view_of(), alice_eid)?
+        ca_assert_melee_cb26_absent_sources(w_f3.view_of(), alice_eid)?
+      } catch {
+        err => { let _ = err; err_seen = true },
+      }
+    }
+    assert !err_seen
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "combat_audience_controls_shield_pvp_off_and_out_of_range" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    let cfg = ServerConfig.default()
+    cfg.compression_threshold = -1
+    cfg.view_distance = 3u8
+    let err_seen = false
+    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs, xb_plugins.HotLoader.Noop, xb_net.NetTransport.Loopback(hub_lay) } {
+      try {
+        let srv = ServerState.minimal(move cfg)
+        srv.stage7.gamerules.do_mob_spawning = false
+        srv.stage7.gamerules.pvp = true
+        let alice = join_offline_player(mut srv, hub, "Alice")
+        let bob = join_offline_player(mut srv, hub, "Bob")
+        let witness = join_offline_player(mut srv, hub, "Witness")
+        let _ = handle_rcon_command(mut srv, "xgamemode Alice survival")
+        let _ = handle_rcon_command(mut srv, "xgamemode Bob survival")
+        let _ = handle_rcon_command(mut srv, "xgamemode Witness survival")
+        let _ = handle_rcon_command(mut srv, "xgive Alice minecraft:iron_sword 1 36")
+        let bob_eid = 0i32
+        if srv.sessions.remove(alice.raw) is .Some(s) {
+            s.loaded = true
+            s.x = 0.5
+            s.y = -60.0
+            s.z = 0.5
+            s.yaw = -90.0f32
+            s.on_ground = true
+            s.ticks_since_attack = 100u32
+            s.vitals.health = 20.0f32
+            srv.sessions.insert(alice.raw, move s)
+        }
+        if srv.sessions.remove(bob.raw) is .Some(s) {
+            bob_eid = s.entity_id
+            s.loaded = true
+            s.x = 2.5
+            s.y = -60.0
+            s.z = 0.5
+            s.yaw = 90.0f32
+            s.on_ground = true
+            s.vitals.health = 20.0f32
+            s.shield_blocking = true
+            s.shield_cooldown_ticks = 0u16
+            s.is_using_item = true
+            s.use_item_hand = 1
+            s.use_item_slot = xb_menu.SLOT_OFFHAND.to_u8()
+            s.use_item_total_ticks = 72000
+            s.use_item_ticks_remaining = 72000
+            s.use_item_elapsed = xb_combat.SHIELD_BLOCK_DELAY_TICKS + 1
+            let shield_id = resolve_item_id(srv, "minecraft:shield") ?? xb_menu.FALLBACK_SHIELD
+            s.inventory.slots[xb_menu.SLOT_OFFHAND] = xb_menu.ItemStack.new(shield_id, 1u8, 1u8)
+            srv.sessions.insert(bob.raw, move s)
+        }
+        if srv.sessions.remove(witness.raw) is .Some(s) {
+            s.loaded = true
+            s.x = 1.5
+            s.y = -60.0
+            s.z = 4.5
+            s.yaw = 180.0f32
+            s.on_ground = true
+            srv.sessions.insert(witness.raw, move s)
+        }
+        tr_reconcile_all_now(mut srv)
+        for _ in 0..25 {
+            step_tick(mut srv, .Some(0u64))
+        }
+        let _ = drain_s2c(hub, alice)
+        let _ = drain_s2c(hub, bob)
+        let _ = drain_s2c(hub, witness)
+
+        // Control 1: shield block suppresses CB69, CB44, CB26 for all three viewers.
+        let ws = xb_proto.PacketWriter.new()
+        xb_proto.Attack { entity_id: bob_eid }.encode(mut ws)
+        send_c2s(hub, alice, xb_proto.PLAY_SB_ATTACK, ws)
+        step_tick(mut srv, .Some(0u64))
+        let a_s = ca_decode_ids(drain_s2c(hub, alice).view_of())?
+        let b_s = ca_decode_ids(drain_s2c(hub, bob).view_of())?
+        let w_s = ca_decode_ids(drain_s2c(hub, witness).view_of())?
+        assert ca_player_health(srv, bob.raw) == 20.0f32
+        assert ca_count_id(a_s.view_of(), xb_proto.PLAY_CB_PLAYER_COMBAT_ENTER) == 0u64
+        assert ca_count_id(a_s.view_of(), xb_proto.PLAY_CB_HURT_ANIMATION) == 0u64
+        assert ca_count_id(a_s.view_of(), xb_proto.PLAY_CB_DAMAGE_EVENT) == 0u64
+        assert ca_count_id(b_s.view_of(), xb_proto.PLAY_CB_PLAYER_COMBAT_ENTER) == 0u64
+        assert ca_count_id(b_s.view_of(), xb_proto.PLAY_CB_HURT_ANIMATION) == 0u64
+        assert ca_count_id(b_s.view_of(), xb_proto.PLAY_CB_DAMAGE_EVENT) == 0u64
+        assert ca_count_id(w_s.view_of(), xb_proto.PLAY_CB_PLAYER_COMBAT_ENTER) == 0u64
+        assert ca_count_id(w_s.view_of(), xb_proto.PLAY_CB_HURT_ANIMATION) == 0u64
+        assert ca_count_id(w_s.view_of(), xb_proto.PLAY_CB_DAMAGE_EVENT) == 0u64
+
+        // Control 2: PvP disabled suppresses CB69, CB44, CB26 and damage.
+        if srv.sessions.remove(bob.raw) is .Some(s) {
+            s.shield_blocking = false
+            s.is_using_item = false
+            s.hurt_invuln_ticks = 0u8
+            srv.sessions.insert(bob.raw, move s)
+        }
+        srv.stage7.gamerules.pvp = false
+        for _ in 0..25 {
+            step_tick(mut srv, .Some(0u64))
+        }
+        let _ = drain_s2c(hub, alice)
+        let _ = drain_s2c(hub, bob)
+        let _ = drain_s2c(hub, witness)
+        let wp = xb_proto.PacketWriter.new()
+        xb_proto.Attack { entity_id: bob_eid }.encode(mut wp)
+        send_c2s(hub, alice, xb_proto.PLAY_SB_ATTACK, wp)
+        step_tick(mut srv, .Some(0u64))
+        let a_p = ca_decode_ids(drain_s2c(hub, alice).view_of())?
+        let b_p = ca_decode_ids(drain_s2c(hub, bob).view_of())?
+        let w_p = ca_decode_ids(drain_s2c(hub, witness).view_of())?
+        assert ca_player_health(srv, bob.raw) == 20.0f32
+        assert ca_count_id(a_p.view_of(), xb_proto.PLAY_CB_PLAYER_COMBAT_ENTER) == 0u64
+        assert ca_count_id(a_p.view_of(), xb_proto.PLAY_CB_HURT_ANIMATION) == 0u64
+        assert ca_count_id(a_p.view_of(), xb_proto.PLAY_CB_DAMAGE_EVENT) == 0u64
+        assert ca_count_id(b_p.view_of(), xb_proto.PLAY_CB_PLAYER_COMBAT_ENTER) == 0u64
+        assert ca_count_id(b_p.view_of(), xb_proto.PLAY_CB_HURT_ANIMATION) == 0u64
+        assert ca_count_id(b_p.view_of(), xb_proto.PLAY_CB_DAMAGE_EVENT) == 0u64
+        assert ca_count_id(w_p.view_of(), xb_proto.PLAY_CB_PLAYER_COMBAT_ENTER) == 0u64
+        assert ca_count_id(w_p.view_of(), xb_proto.PLAY_CB_HURT_ANIMATION) == 0u64
+        assert ca_count_id(w_p.view_of(), xb_proto.PLAY_CB_DAMAGE_EVENT) == 0u64
+
+        // Control 3: out-of-range attack suppresses CB69, CB44, CB26 and damage.
+        srv.stage7.gamerules.pvp = true
+        if srv.sessions.remove(bob.raw) is .Some(s) {
+            s.x = 12.5
+            srv.sessions.insert(bob.raw, move s)
+        }
+        tr_reconcile_all_now(mut srv)
+        for _ in 0..25 {
+            step_tick(mut srv, .Some(0u64))
+        }
+        let _ = drain_s2c(hub, alice)
+        let _ = drain_s2c(hub, bob)
+        let _ = drain_s2c(hub, witness)
+        let wr = xb_proto.PacketWriter.new()
+        xb_proto.Attack { entity_id: bob_eid }.encode(mut wr)
+        send_c2s(hub, alice, xb_proto.PLAY_SB_ATTACK, wr)
+        step_tick(mut srv, .Some(0u64))
+        let a_r = ca_decode_ids(drain_s2c(hub, alice).view_of())?
+        let b_r = ca_decode_ids(drain_s2c(hub, bob).view_of())?
+        let w_r = ca_decode_ids(drain_s2c(hub, witness).view_of())?
+        assert ca_player_health(srv, bob.raw) == 20.0f32
+        assert ca_count_id(a_r.view_of(), xb_proto.PLAY_CB_PLAYER_COMBAT_ENTER) == 0u64
+        assert ca_count_id(a_r.view_of(), xb_proto.PLAY_CB_HURT_ANIMATION) == 0u64
+        assert ca_count_id(a_r.view_of(), xb_proto.PLAY_CB_DAMAGE_EVENT) == 0u64
+        assert ca_count_id(b_r.view_of(), xb_proto.PLAY_CB_PLAYER_COMBAT_ENTER) == 0u64
+        assert ca_count_id(b_r.view_of(), xb_proto.PLAY_CB_HURT_ANIMATION) == 0u64
+        assert ca_count_id(b_r.view_of(), xb_proto.PLAY_CB_DAMAGE_EVENT) == 0u64
+        assert ca_count_id(w_r.view_of(), xb_proto.PLAY_CB_PLAYER_COMBAT_ENTER) == 0u64
+        assert ca_count_id(w_r.view_of(), xb_proto.PLAY_CB_HURT_ANIMATION) == 0u64
+        assert ca_count_id(w_r.view_of(), xb_proto.PLAY_CB_DAMAGE_EVENT) == 0u64
+      } catch {
+        err => { let _ = err; err_seen = true },
+      }
+    }
+    assert !err_seen
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}

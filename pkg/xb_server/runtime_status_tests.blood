@@ -1,0 +1,392 @@
+/// Deterministic tests for runtime ops command paths, aliases, real actor
+/// identity, authoritative permissions, honest unavailable/failure reporting,
+/// and parity named-dimension preservation.
+namespace xb_server
+
+priv fn rst_test_server(work_dir: str) -> ServerState {
+    let cfg = ServerConfig.default()
+    cfg.work_dir = work_dir.clone()
+    cfg.world_dir = .None
+    cfg.view_distance = 6u8
+    let srv = ServerState.minimal(move cfg)
+    srv.unix_millis = 1766620800_000i64
+    srv
+}
+
+priv fn rst_test_attach(
+    mut srv: ServerState,
+    hub: std.sync.Shared<std.sync.Mutex<xb_net.LoopbackHub>>,
+    addr: str,
+    name: str,
+    eid: i32,
+    op_level: u8,
+) -> (xb_net.ConnId, xb_proto.Uuid) {
+    let conn = xb_net.client_connect(hub, addr)
+    let uuid = xb_proto.Uuid.offline_player(name)
+    let s = Session.new(conn, addr)
+    s.phase = .Play
+    s.entity_id = eid
+    s.name = xb_api.own_str(name)
+    s.uuid = uuid
+    s.op_level = op_level
+    let _ = srv.play_conns.insert(conn.raw)
+    srv.entity_to_conn.insert(eid, conn.raw)
+    srv.sessions.insert(conn.raw, move s)
+    (conn, uuid)
+}
+
+test "runtime /tps reports live metrics and honest /tps phases state" {
+    provide { std.sys.MemFs, xb_plugins.HotLoader.Noop } {
+        let srv = rst_test_server("/rst_tps")
+        let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+        let hub_lay = hub.share()
+        provide { xb_net.NetTransport.Loopback(hub_lay) } {
+            let (non_op, _) = rst_test_attach(mut srv, hub, "127.0.0.1:45101", "Plain", 10, 0u8)
+            let denied = handle_runtime_command_as(mut srv, .Some(non_op.raw), "/tps", true)
+            assert (match denied {
+                .Some((r, _)) => r.starts_with("Unknown or incomplete command"),
+                .None => false,
+            })
+
+            let granted_node = perm_node_key(xb_proto.Uuid.offline_player("Plain").to_dashed_str(), "bukkit.command.tps")
+            srv.plugin_perm_nodes.insert(move granted_node, true)
+            let allowed = handle_runtime_command_as(mut srv, .Some(non_op.raw), "/tps", true)
+            assert (match allowed {
+                .Some((r, _)) => r.starts_with("TPS:"),
+                .None => false,
+            })
+
+            let phases_empty = handle_runtime_console_command(mut srv, "tps phases")
+            assert (match phases_empty {
+                .Some((r, _)) => r.contains("No per-phase profiler data available"),
+                .None => false,
+            })
+
+            let hook = xb_profiler.ProfilerHook.new()
+            xb_profiler.hook_record_tick(mut hook, 1u64, 12_000_000u64, 1u32, 4u32, 2u32)
+            srv.ops_state.profiler = .Some(move hook)
+            srv.ops_state.profiler_active = true
+            let phases_total_only = handle_runtime_console_command(mut srv, "tps phases")
+            assert (match phases_total_only {
+                .Some((r, _)) => r.contains("tick-total samples only: 1 ticks"),
+                .None => false,
+            })
+
+            let span_hook = xb_profiler.ProfilerHook.new()
+            xb_profiler.hook_begin_tick(mut span_hook, 1u64, 0u64)
+            let span_tok = xb_profiler.hook_begin_span(mut span_hook, xb_profiler.SPAN_WORLD, 1_000_000u64)
+            xb_profiler.hook_end_span(mut span_hook, span_tok, 9_000_000u64)
+            xb_profiler.hook_end_tick(mut span_hook, 12_000_000u64, 1u32, 4u32, 2u32)
+            srv.ops_state.profiler = .Some(move span_hook)
+            let phases_live = handle_runtime_console_command(mut srv, "tps phases")
+            assert (match phases_live {
+                .Some((r, _)) => r.starts_with("TPS phases (ticks=1):")
+                    && r.contains("world:")
+                    && r.contains("max=8.00ms")
+                    && r.contains("share=100.0%")
+                    && r.contains("calls=1"),
+                .None => false,
+            })
+        }
+        std.sync.Shared.release_mutex(move hub_lay)
+        std.sync.Shared.release_mutex(move hub)
+    }
+}
+
+test "runtime /mobcap reports real static caps and refuses mutation honestly" {
+    provide { std.sys.MemFs, xb_plugins.HotLoader.Noop } {
+        let srv = rst_test_server("/rst_mobcap")
+        let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+        let hub_lay = hub.share()
+        provide { xb_net.NetTransport.Loopback(hub_lay) } {
+            let all_res = handle_runtime_console_command(mut srv, "mobcap")
+            assert (match all_res {
+                .Some((r, _)) => r.contains("monsters=0/70") && r.contains("axolotls=0/5"),
+                .None => false,
+            })
+
+            let ax_res = handle_runtime_console_command(mut srv, "mobcap axolotls")
+            assert (match ax_res {
+                .Some((r, _)) => r.contains("shares underground_water"),
+                .None => false,
+            })
+
+            let neg_res = handle_runtime_console_command(mut srv, "mobcap monsters -1")
+            assert (match neg_res {
+                .Some((r, _)) => r.contains("must be >= 0"),
+                .None => false,
+            })
+
+            let bogus_res = handle_runtime_console_command(mut srv, "mobcap bogus 10")
+            assert (match bogus_res {
+                .Some((r, _)) => r.contains("Unknown mob cap category"),
+                .None => false,
+            })
+
+            let set_res = handle_runtime_console_command(mut srv, "mobcap monsters 12")
+            assert (match set_res {
+                .Some((r, _)) => r.starts_with("Failed: runtime mobcap override is unavailable"),
+                .None => false,
+            })
+        }
+        std.sync.Shared.release_mutex(move hub_lay)
+        std.sync.Shared.release_mutex(move hub)
+    }
+}
+
+test "runtime /viewdistance updates live server config and queues online stream resize" {
+    provide { std.sys.MemFs, xb_plugins.HotLoader.Noop } {
+        let srv = rst_test_server("/rst_vd")
+        let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+        let hub_lay = hub.share()
+        provide { xb_net.NetTransport.Loopback(hub_lay) } {
+            let (p1, _) = rst_test_attach(mut srv, hub, "127.0.0.1:45102", "Viewer", 11, 2u8)
+            let q = handle_runtime_command_as(mut srv, .Some(p1.raw), "/viewdistance", true)
+            assert (match q {
+                .Some((r, _)) => r.contains("View distance is 6 chunks") && r.contains("max: 16"),
+                .None => false,
+            })
+
+            let too_low = handle_runtime_command_as(mut srv, .Some(p1.raw), "/viewdistance 1", true)
+            assert (match too_low {
+                .Some((r, _)) => r.contains("at least 2"),
+                .None => false,
+            })
+
+            let too_high = handle_runtime_command_as(mut srv, .Some(p1.raw), "/viewdistance 20", true)
+            assert (match too_high {
+                .Some((r, _)) => r.contains("exceeds the configured maximum of 16"),
+                .None => false,
+            })
+            assert srv.config.view_distance == 6u8
+
+            let upd = handle_runtime_command_as(mut srv, .Some(p1.raw), "/viewdistance 10", true)
+            assert (match upd {
+                .Some((r, _)) => r.contains("from 6 to 10")
+                    && r.contains("1 player resized")
+                    && r.contains("PLAY_CB_SET_CHUNK_CACHE_RADIUS absent"),
+                .None => false,
+            })
+            assert srv.config.view_distance == 10u8
+            assert srv.pending_view_changes.is_empty()
+            assert (match srv.sessions.get_view(p1.raw) {
+                .Some(s) => player_view_distance(srv, s) == 10u8,
+                .None => false,
+            })
+
+            let same = handle_runtime_command_as(mut srv, .Some(p1.raw), "/viewdistance 10", true)
+            assert (match same {
+                .Some((r, _)) => r.contains("already 10 chunks"),
+                .None => false,
+            })
+        }
+        std.sync.Shared.release_mutex(move hub_lay)
+        std.sync.Shared.release_mutex(move hub)
+    }
+}
+
+test "runtime /version aliases, stale op level, and OP 4 gates for /plugin /profiler /hotrestart" {
+    provide { std.sys.MemFs, xb_plugins.HotLoader.Noop } {
+        let srv = rst_test_server("/rst_gates")
+        srv.access.loaded = true
+        let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+        let hub_lay = hub.share()
+        provide { xb_net.NetTransport.Loopback(hub_lay) } {
+            // Stale session op_level=4 with access.loaded=true and empty ops list => effective op 0.
+            let (stale, _) = rst_test_attach(mut srv, hub, "127.0.0.1:45103", "Stale", 12, 4u8)
+            for alias in ["ver", "version", "bukkit:ver", "bukkit:version"] {
+                let denied = handle_runtime_command_as(mut srv, .Some(stale.raw), alias, true)
+                assert (match denied {
+                    .Some((r, _)) => r.starts_with("Unknown or incomplete command"),
+                    .None => false,
+                })
+                let ok = handle_runtime_console_command(mut srv, alias)
+                assert (match ok {
+                    .Some((r, _)) => r.contains("id = 26.4.1") && r.contains("protocol = 779 (0x30b)"),
+                    .None => false,
+                })
+            }
+
+            let (op2, op2_u) = rst_test_attach(mut srv, hub, "127.0.0.1:45104", "Mod", 13, 0u8)
+            let _ = access_op_add(mut srv, op2_u.to_dashed_str(), "Mod", 2u8)
+            for cmd in ["plugin", "profiler info", "hotrestart"] {
+                let r = handle_runtime_command_as(mut srv, .Some(op2.raw), cmd, true)
+                assert (match r {
+                    .Some((msg, _)) => msg.starts_with("Unknown or incomplete command"),
+                    .None => false,
+                })
+            }
+
+            // Console /hotrestart rejects args and queues pending handoff without HotRestartProc.
+            let hr_arg = handle_runtime_console_command(mut srv, "hotrestart /bin/sh")
+            assert (match hr_arg {
+                .Some((r, _)) => r.starts_with("Unknown or incomplete command") || r.contains("Syntax error"),
+                .None => false,
+            })
+            assert !srv.admin_ops.restart_requested
+            let hr_queued = handle_runtime_console_command(mut srv, "hotrestart")
+            assert (match hr_queued {
+                .Some((r, _)) => r.starts_with("[HotRestart] Hot restart requested (pending)"),
+                .None => false,
+            })
+            assert srv.admin_ops.restart_requested
+            let hr_dup = handle_runtime_console_command(mut srv, "hotrestart")
+            assert (match hr_dup {
+                .Some((r, _)) => r == "Failed: hot restart already requested",
+                .None => false,
+            })
+
+            // /plugin list, unsafe name rejection, missing plugin_dir refusal.
+            let pl = handle_runtime_console_command(mut srv, "plugin list")
+            assert (match pl {
+                .Some((r, _)) => r == "[Plugins] No plugins loaded",
+                .None => false,
+            })
+            let pl_bad = handle_runtime_console_command(mut srv, "plugin load ../evil")
+            assert (match pl_bad {
+                .Some((r, _)) => r.contains("invalid plugin name"),
+                .None => false,
+            })
+            let pl_nodir = handle_runtime_console_command(mut srv, "plugin load sample")
+            assert (match pl_nodir {
+                .Some((r, _)) => r.contains("no plugin_dir configured"),
+                .None => false,
+            })
+        }
+        std.sync.Shared.release_mutex(move hub_lay)
+        std.sync.Shared.release_mutex(move hub)
+    }
+}
+
+test "runtime /profiler lifecycle writes real reports and rejects unsupported flags" {
+    provide { std.sys.MemFs, xb_plugins.HotLoader.Noop } {
+        let srv = rst_test_server("/rst_prof")
+        let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+        let hub_lay = hub.share()
+        provide { xb_net.NetTransport.Loopback(hub_lay) } {
+            let bad_thread = handle_runtime_console_command(mut srv, "profiler start --thread all")
+            assert (match bad_thread {
+                .Some((r, _)) => r.contains("not supported"),
+                .None => false,
+            })
+            let bad_timeout = handle_runtime_console_command(mut srv, "profiler start --timeout 30")
+            assert (match bad_timeout {
+                .Some((r, _)) => r.contains("--timeout is not supported"),
+                .None => false,
+            })
+
+            let started = handle_runtime_console_command(mut srv, "profiler start --thread tick")
+            assert (match started {
+                .Some((r, _)) => r.contains("profiling session started"),
+                .None => false,
+            })
+            assert srv.ops_state.profiler_active
+
+            let dup = handle_runtime_console_command(mut srv, "profiler start")
+            assert (match dup {
+                .Some((r, _)) => r.contains("already active"),
+                .None => false,
+            })
+
+            let prof_held = std.mem.replace(mut srv.ops_state.profiler, .None)
+            if prof_held is .Some(h) {
+                xb_profiler.hook_record_tick(mut h, 42u64, 75_000_000u64, 2u32, 16u32, 5u32)
+                srv.ops_state.profiler = .Some(move h)
+            }
+            let spikes = handle_runtime_console_command(mut srv, "profiler spikes")
+            assert (match spikes {
+                .Some((r, _)) => r.contains("tick 42: 75.00ms"),
+                .None => false,
+            })
+
+            let open_no_http = handle_runtime_console_command(mut srv, "profiler open")
+            assert (match open_no_http {
+                .Some((r, _)) => r.contains("not enabled"),
+                .None => false,
+            })
+
+            let stopped = handle_runtime_console_command(mut srv, "profiler stop")
+            assert (match stopped {
+                .Some((r, _)) => r.contains("profiling stopped") && r.contains("latest.html"),
+                .None => false,
+            })
+            assert !srv.ops_state.profiler_active
+            assert (std.sys.Fs.exists("/rst_prof/profiler/latest.html") ?? false)
+            assert (std.sys.Fs.exists("/rst_prof/profiler/latest.json") ?? false)
+        }
+        std.sync.Shared.release_mutex(move hub_lay)
+        std.sync.Shared.release_mutex(move hub)
+    }
+}
+
+test "runtime /pregen /pregenerate permissions, named dims, and /r /reply honesty" {
+    provide { std.sys.MemFs, xb_plugins.HotLoader.Noop } {
+        let srv = rst_test_server("/rst_pregen_reply")
+        let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+        let hub_lay = hub.share()
+        provide { xb_net.NetTransport.Loopback(hub_lay) } {
+            let (p, pu) = rst_test_attach(mut srv, hub, "127.0.0.1:45105", "Builder", 14, 0u8)
+            let p_uuid = pu.to_dashed_str()
+            srv.plugin_perm_nodes.insert(perm_node_key(p_uuid, "*"), true)
+            srv.plugin_perm_nodes.insert(perm_node_key(p_uuid, "beichen.pregen"), false)
+            let denied = handle_runtime_command_as(mut srv, .Some(p.raw), "pregenerate progress", true)
+            assert (match denied {
+                .Some((r, _)) => r.starts_with("Unknown or incomplete command"),
+                .None => false,
+            })
+
+            let _ = srv.plugin_perm_nodes.remove(perm_node_key(p_uuid, "beichen.pregen"))
+            // Bare /pregenerate is redirect-only / incomplete in Rust command_tree.
+            let bare_alias = handle_runtime_console_command(mut srv, "pregenerate")
+            assert (match bare_alias {
+                .Some((r, _)) => r.starts_with("Unknown or incomplete command") || r.contains("Syntax error"),
+                .None => false,
+            })
+
+            let bad_3 = handle_runtime_console_command(mut srv, "pregen start world square 0")
+            assert (match bad_3 {
+                .Some((r, _)) => r.contains("Usage: /pregen start"),
+                .None => false,
+            })
+
+            let valid_no_disk = handle_runtime_console_command(mut srv, "pregenerate start world_nether square 0 0 64")
+            assert (match valid_no_disk {
+                .Some((r, _)) => r == "No hay almacenamiento de mundo (Anvil) configurado; no se puede pregenerar.",
+                .None => false,
+            })
+            assert srv.admin_ops.pregen.selection.shape == .Square
+            assert srv.admin_ops.pregen.selection.center_x == 0.0
+            assert srv.admin_ops.pregen.selection.center_z == 0.0
+            assert srv.admin_ops.pregen.selection.radius == 64
+            assert srv.admin_ops.pregen.tasks.is_empty()
+
+            // Console /r rejected; bare /r incomplete; player /r returns Rust's Spanish no-partner error.
+            let r_console = handle_runtime_console_command(mut srv, "r hello")
+            assert (match r_console {
+                .Some((r, _)) => r == "Only players can use this command",
+                .None => false,
+            })
+            let r_bare = handle_runtime_command_as(mut srv, .Some(p.raw), "r", true)
+            assert (match r_bare {
+                .Some((r, _)) => r.starts_with("Unknown or incomplete command") || r.contains("Syntax error"),
+                .None => false,
+            })
+            let r_player = handle_runtime_command_as(mut srv, .Some(p.raw), "reply hi", true)
+            assert (match r_player {
+                .Some((r, _)) => r == "No tienes a nadie a quien responder.",
+                .None => false,
+            })
+
+            // `handle_parity_command` preserves runtime console routing and named-dim /forceload.
+            let parity_ver = handle_parity_command(mut srv, "bukkit:version")
+            assert (match parity_ver {
+                .Some(r) => r.contains("id = 26.4.1"),
+                .None => false,
+            })
+            assert cb_dim_name(srv, .Overworld) == "minecraft:overworld"
+            assert cb_dim_name(srv, .Nether) == "minecraft:the_nether"
+        }
+        std.sync.Shared.release_mutex(move hub_lay)
+        std.sync.Shared.release_mutex(move hub)
+    }
+}

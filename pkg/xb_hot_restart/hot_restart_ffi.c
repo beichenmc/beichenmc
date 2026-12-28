@@ -1,3 +1,214 @@
+#if defined(_WIN32)
+/* Windows has no Unix SCM_RIGHTS FD passing or fork-based hot standby.
+ * Every handoff / restart entrypoint fails closed with -ENOTSUP/-ENOSYS
+ * without dropping or tearing down the live server process. */
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <errno.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <windows.h>
+
+#if defined(ENOTSUP)
+#define XB_HR_ERR_UNSUPPORTED (-ENOTSUP)
+#elif defined(ENOSYS)
+#define XB_HR_ERR_UNSUPPORTED (-ENOSYS)
+#elif defined(EOPNOTSUPP)
+#define XB_HR_ERR_UNSUPPORTED (-EOPNOTSUPP)
+#else
+#define XB_HR_ERR_UNSUPPORTED (-1)
+#endif
+
+static volatile LONG xb_hr_win_stop_flag = 0;
+static volatile LONG xb_hr_win_forward_signal = 0;
+static volatile LONG xb_hr_win_handler_mode = 0; /* 1 = worker, 2 = supervisor */
+
+static BOOL WINAPI xb_hr_win_console_ctrl(DWORD ctrl_type) {
+    int32_t sig = 0;
+    switch (ctrl_type) {
+        case CTRL_C_EVENT:
+            sig = 2; /* SIGINT */
+            break;
+        case CTRL_BREAK_EVENT:
+        case CTRL_CLOSE_EVENT:
+        case CTRL_SHUTDOWN_EVENT:
+            sig = 15; /* SIGTERM */
+            break;
+        default:
+            return FALSE;
+    }
+    LONG mode = InterlockedCompareExchange(&xb_hr_win_handler_mode, 0, 0);
+    if (mode == 2) {
+        InterlockedExchange(&xb_hr_win_forward_signal, (LONG)sig);
+        return TRUE;
+    }
+    InterlockedExchange(&xb_hr_win_stop_flag, 1);
+    return TRUE;
+}
+
+int32_t xb_hr_socketpair(int32_t *sv, size_t sv_len) {
+    (void)sv;
+    (void)sv_len;
+    return XB_HR_ERR_UNSUPPORTED;
+}
+
+int64_t xb_hr_send_fds(int32_t sock, const uint8_t *data, size_t data_len,
+                       const int32_t *fds, size_t nfds) {
+    (void)sock;
+    (void)data;
+    (void)data_len;
+    (void)fds;
+    (void)nfds;
+    return (int64_t)XB_HR_ERR_UNSUPPORTED;
+}
+
+int64_t xb_hr_recv_fds(int32_t sock, uint8_t *buf, size_t len,
+                       int32_t *fds, size_t max_fds) {
+    (void)sock;
+    (void)buf;
+    (void)len;
+    (void)fds;
+    (void)max_fds;
+    return (int64_t)XB_HR_ERR_UNSUPPORTED;
+}
+
+int64_t xb_hr_write_all(int32_t fd, const uint8_t *data, size_t len) {
+    (void)fd;
+    (void)data;
+    (void)len;
+    return (int64_t)XB_HR_ERR_UNSUPPORTED;
+}
+
+int64_t xb_hr_read_exact(int32_t fd, uint8_t *buf, size_t len) {
+    (void)fd;
+    (void)buf;
+    (void)len;
+    return (int64_t)XB_HR_ERR_UNSUPPORTED;
+}
+
+int32_t xb_hr_memfd_create(const char *name) {
+    (void)name;
+    return XB_HR_ERR_UNSUPPORTED;
+}
+
+int64_t xb_hr_lseek(int32_t fd, int64_t off, int32_t whence) {
+    (void)fd;
+    (void)off;
+    (void)whence;
+    return (int64_t)XB_HR_ERR_UNSUPPORTED;
+}
+
+int32_t xb_hr_close(int32_t fd) {
+    if (fd < 0) return 0;
+    return XB_HR_ERR_UNSUPPORTED;
+}
+
+int32_t xb_hr_set_cloexec(int32_t fd, int32_t on) {
+    (void)fd;
+    (void)on;
+    return XB_HR_ERR_UNSUPPORTED;
+}
+
+int32_t xb_hr_dup(int32_t fd) {
+    (void)fd;
+    return XB_HR_ERR_UNSUPPORTED;
+}
+
+int32_t xb_hr_install_worker_signals(void) {
+    InterlockedExchange(&xb_hr_win_handler_mode, 1);
+    return SetConsoleCtrlHandler(xb_hr_win_console_ctrl, TRUE) ? 0 : XB_HR_ERR_UNSUPPORTED;
+}
+
+int32_t xb_hr_install_supervisor_signals(void) {
+    InterlockedExchange(&xb_hr_win_handler_mode, 2);
+    return SetConsoleCtrlHandler(xb_hr_win_console_ctrl, TRUE) ? 0 : XB_HR_ERR_UNSUPPORTED;
+}
+
+int32_t xb_hr_request_restart(void) {
+    /* Fail closed: do not raise a restart flag on Windows. */
+    return XB_HR_ERR_UNSUPPORTED;
+}
+
+int32_t xb_hr_take_restart_flag(void) {
+    /* Always 0 on Windows so callers cannot tear down the live process. */
+    return 0;
+}
+
+int32_t xb_hr_take_stop_flag(void) {
+    return InterlockedExchange(&xb_hr_win_stop_flag, 0) ? 1 : 0;
+}
+
+int32_t xb_hr_take_forward_signal(void) {
+    return (int32_t)InterlockedExchange(&xb_hr_win_forward_signal, 0);
+}
+
+int32_t xb_hr_set_subreaper(void) {
+    return 0;
+}
+
+int32_t xb_hr_getpid(void) {
+    return (int32_t)GetCurrentProcessId();
+}
+
+int32_t xb_hr_exit(int32_t code) {
+    ExitProcess((UINT)code);
+    return code;
+}
+
+int32_t xb_hr_kill(int32_t pid, int32_t sig) {
+    (void)sig;
+    if (pid <= 0) return -EINVAL;
+    return XB_HR_ERR_UNSUPPORTED;
+}
+
+int32_t xb_hr_pid_alive(int32_t pid) {
+    if (pid <= 0) return 0;
+    HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, (DWORD)pid);
+    if (!h) {
+        return GetLastError() == ERROR_ACCESS_DENIED ? 1 : 0;
+    }
+    DWORD exit_code = 0;
+    int32_t alive = (GetExitCodeProcess(h, &exit_code) && exit_code == STILL_ACTIVE) ? 1 : 0;
+    CloseHandle(h);
+    return alive;
+}
+
+int32_t xb_hr_sleep_ms(int32_t ms) {
+    if (ms <= 0) return 0;
+    Sleep((DWORD)ms);
+    return 0;
+}
+
+int32_t xb_hr_wait_readable(int32_t fd, int32_t timeout_ms) {
+    (void)fd;
+    (void)timeout_ms;
+    return XB_HR_ERR_UNSUPPORTED;
+}
+
+int32_t xb_hr_wait_any(int32_t *out_pid, size_t pid_len, int32_t *out_status, size_t status_len) {
+    (void)out_pid;
+    (void)pid_len;
+    (void)out_status;
+    (void)status_len;
+    return XB_HR_ERR_UNSUPPORTED;
+}
+
+int32_t xb_hr_reap(int32_t pid, int32_t *out_status, size_t status_len) {
+    (void)pid;
+    (void)out_status;
+    (void)status_len;
+    return XB_HR_ERR_UNSUPPORTED;
+}
+
+int32_t xb_hr_spawn_worker(int32_t sock_fd, int32_t strip_supervised,
+                           int32_t *out_pid, size_t pid_len) {
+    (void)sock_fd;
+    (void)strip_supervised;
+    if (out_pid && pid_len >= 1) out_pid[0] = 0;
+    return XB_HR_ERR_UNSUPPORTED;
+}
+#else
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
@@ -411,3 +622,4 @@ int32_t xb_hr_spawn_worker(int32_t sock_fd, int32_t strip_supervised,
                            int32_t *out_pid, size_t pid_len) {
     return xb_hr_spawn_impl(sock_fd, strip_supervised, out_pid, pid_len);
 }
+#endif

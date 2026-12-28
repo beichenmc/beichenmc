@@ -1,0 +1,232 @@
+/// Focused unit tests for `LoginMailbox`, `LoginQueueState`, reservation
+/// normalization, closing admission guards, and `SharedRuntime` login helpers.
+namespace xb_proxy_core
+
+priv fn lq_make_answer(worker: u64, token: u64, kind: str, name: str) -> LoginAnswer {
+    LoginAnswer {
+        token: token,
+        worker: worker,
+        kind: kind.clone(),
+        name: name.clone(),
+        id: "",
+        old_name: "",
+        reason: "",
+    }
+}
+
+priv fn lq_make_job(worker: u64, token: u64, kind: str, name: str) -> LoginJob {
+    LoginJob {
+        token: token,
+        worker: worker,
+        kind: kind.clone(),
+        name: name.clone(),
+        ip: "192.0.2.1",
+        password: "",
+        confirm: "",
+        id: "",
+        old_name: "",
+        now: 1000i64,
+    }
+}
+
+priv fn lq_make_rt(
+    worker_id: u64,
+    worker_count: u64,
+    move login_state: Option<std.sync.Shared<std.sync.Mutex<LoginQueueState>>>,
+) -> SharedRuntime {
+    let mod_init = xb_proxy_addons.ModerationStore.from_json(false, "")
+    let hub_init = ProxyHub.new(worker_count)
+    SharedRuntime {
+        mod_store: std.sync.Shared.new_mutex(move mod_init),
+        hub: std.sync.Shared.new_mutex(move hub_init),
+        bus_version: std.sync.Shared.new_atomic(0u64),
+        login_jobs: .None,
+        login_state: move login_state,
+        worker_id: worker_id,
+        worker_count: worker_count,
+        punishments_path: "",
+    }
+}
+
+priv fn lq_mark_closing(rt: SharedRuntime) {
+    match rt.login_state {
+        .Some(ls) => mark_login_closing(ls),
+        .None => {},
+    }
+}
+
+priv fn lq_deliver_to(rt: SharedRuntime, worker_id: u64, move ans: LoginAnswer) {
+    match rt.login_state {
+        .Some(ls) => {
+            std.sync.Shared.with_mutex(ls) { s =>
+                s.deliver(worker_id, move ans)
+            }
+        },
+        .None => {},
+    }
+}
+
+priv fn lq_inflight(rt: SharedRuntime, worker_id: u64) -> u64 {
+    match rt.login_state {
+        .Some(ls) => {
+            std.sync.Shared.with_mutex(ls) { s =>
+                if worker_id < s.in_flight.len() { s.in_flight[worker_id] } else { 0u64 }
+            }
+        },
+        .None => 0u64,
+    }
+}
+
+test "login mailbox preserves FIFO order across wraparound and guards bad bounds" {
+    let zero = LoginMailbox.new(0u64)
+    assert !zero.push(lq_make_answer(0u64, 1u64, "allow", "Zero"))
+    assert zero.drain().len() == 0u64
+
+    let mb = LoginMailbox.new(3u64)
+    assert mb.push(lq_make_answer(0u64, 1u64, "allow", "One"))
+    assert mb.push(lq_make_answer(0u64, 2u64, "allow", "Two"))
+    assert mb.push(lq_make_answer(0u64, 3u64, "allow", "Three"))
+    assert !mb.push(lq_make_answer(0u64, 4u64, "allow", "Four"))
+    assert mb.len == 3u64
+
+    let d1 = mb.drain()
+    assert d1.len() == 3u64
+    assert d1[0].token == 1u64 && d1[1].token == 2u64 && d1[2].token == 3u64
+    assert mb.head == 0u64 && mb.tail == 0u64 && mb.len == 0u64
+    assert mb.drain().len() == 0u64
+
+    // Exercise ring wraparound from slot 2 -> 0 -> 1.
+    mb.head = 2u64
+    mb.tail = 2u64
+    assert mb.push(lq_make_answer(0u64, 10u64, "password", "A"))
+    assert mb.push(lq_make_answer(0u64, 11u64, "register", "B"))
+    assert mb.push(lq_make_answer(0u64, 12u64, "totp", "C"))
+    let d2 = mb.drain()
+    assert d2.len() == 3u64
+    assert d2[0].token == 10u64 && d2[0].kind == "password"
+    assert d2[1].token == 11u64 && d2[1].kind == "register"
+    assert d2[2].token == 12u64 && d2[2].kind == "totp"
+    assert mb.head == 0u64 && mb.tail == 0u64 && mb.len == 0u64
+    for i in 0u64..mb.slots.len() {
+        assert mb.slots[i] is .None
+    }
+
+    // Misconfigured cap larger than backing slots fails closed without trapping.
+    let bad = LoginMailbox.new(1u64)
+    bad.cap = 4u64
+    bad.tail = 1u64
+    assert !bad.push(lq_make_answer(0u64, 99u64, "reject", "Bad"))
+    bad.len = 4u64
+    assert bad.drain().len() == 0u64
+    assert bad.len == 0u64
+}
+
+test "login queue state bounds inflight plus buffered replies and counts drops" {
+    let qs = LoginQueueState.new(2u64)
+    qs.mailbox_cap = 2u64
+    let _ = std.mem.replace(mut qs.mailboxes[0], LoginMailbox.new(2u64))
+    let _ = std.mem.replace(mut qs.mailboxes[1], LoginMailbox.new(1u64))
+
+    assert qs.try_begin_submit(0u64)
+    assert qs.try_begin_submit(0u64)
+    assert !qs.try_begin_submit(0u64)
+    assert !qs.try_begin_submit(2u64)
+
+    // Smaller per-worker mailbox cap tightens admission even when mailbox_cap is larger.
+    assert qs.try_begin_submit(1u64)
+    assert !qs.try_begin_submit(1u64)
+    qs.cancel_inflight(1u64)
+    qs.cancel_inflight(1u64)
+    assert qs.in_flight[1] == 0u64
+
+    qs.deliver(0u64, lq_make_answer(0u64, 101u64, "allow", "First"))
+    assert qs.in_flight[0] == 1u64 && qs.mailboxes[0].len == 1u64
+    assert !qs.try_begin_submit(0u64)
+
+    qs.cancel_inflight(0u64)
+    qs.deliver(0u64, lq_make_answer(0u64, 102u64, "retry", "Second"))
+    qs.deliver(0u64, lq_make_answer(0u64, 103u64, "reject", "Overflow"))
+    qs.deliver(5u64, lq_make_answer(5u64, 104u64, "reject", "BadWorker"))
+    assert qs.dropped == 2u64
+
+    let w0 = qs.drain_worker(0u64)
+    assert w0.len() == 2u64
+    assert w0[0].token == 101u64 && w0[1].token == 102u64
+    assert qs.drain_worker(1u64).len() == 0u64
+    assert qs.drain_worker(5u64).len() == 0u64
+    assert qs.try_begin_submit(0u64)
+}
+
+test "login queue state normalizes reservations and enforces cap and closing" {
+    let qs = LoginQueueState.new(1u64)
+    qs.reserve_cap = 2u64
+
+    assert !qs.reserve_name("   ")
+    assert qs.reserve_name("Alice")
+    assert !qs.reserve_name("  alice ")
+    assert qs.reserve_name("Bob")
+    assert !qs.reserve_name("Carol")
+
+    qs.unreserve_name("   ")
+    qs.unreserve_name("missing")
+    qs.unreserve_name("ALICE")
+    assert qs.reserve_name("Carol")
+    assert !qs.reserve_name("alice")
+
+    qs.deliver(0u64, lq_make_answer(0u64, 7u64, "allow", "Bob"))
+    qs.closing = true
+    assert !qs.reserve_name("Dave")
+    assert !qs.try_begin_submit(0u64)
+    // Unreserve and drain remain safe after closing begins.
+    qs.unreserve_name("bob")
+    assert qs.reserved.len() == 1u64
+    let drained = qs.drain_worker(0u64)
+    assert drained.len() == 1u64 && drained[0].token == 7u64
+}
+
+test "shared runtime login helpers fail closed when disabled and isolate workers" {
+    let rt_off = lq_make_rt(0u64, 1u64, .None)
+    assert !login_reserve(rt_off, "Alice")
+    login_unreserve(rt_off, "Alice")
+    assert login_take(rt_off).len() == 0u64
+    assert !login_submit(rt_off, lq_make_job(0u64, 1u64, "start", "Alice"))
+    SharedRuntime.release(move rt_off)
+
+    let qs = LoginQueueState.new(2u64)
+    let ls0 = std.sync.Shared.new_mutex(move qs)
+    let ls1 = ls0.share()
+    let rt0 = lq_make_rt(0u64, 2u64, .Some(move ls0))
+    let rt1 = SharedRuntime {
+        mod_store: rt0.mod_store.share(),
+        hub: rt0.hub.share(),
+        bus_version: rt0.bus_version.share(),
+        login_jobs: .None,
+        login_state: .Some(move ls1),
+        worker_id: 1u64,
+        worker_count: 2u64,
+        punishments_path: "",
+    }
+
+    assert login_reserve(rt0, "PlayerOne")
+    assert !login_reserve(rt1, "playerone")
+    login_unreserve(rt1, "PLAYERONE")
+    assert login_reserve(rt1, "PlayerOne")
+
+    assert !login_submit(rt0, lq_make_job(0u64, 2u64, "start", "PlayerOne"))
+    assert lq_inflight(rt0, 0u64) == 0u64
+
+    lq_deliver_to(rt0, 0u64, lq_make_answer(0u64, 21u64, "allow", "W0"))
+    lq_deliver_to(rt1, 1u64, lq_make_answer(1u64, 22u64, "password", "W1"))
+
+    lq_mark_closing(rt0)
+    assert !login_reserve(rt1, "Another")
+    login_unreserve(rt0, "playerone")
+
+    let a0 = login_take(rt0)
+    let a1 = login_take(rt1)
+    assert a0.len() == 1u64 && a0[0].token == 21u64 && a0[0].worker == 0u64
+    assert a1.len() == 1u64 && a1[0].token == 22u64 && a1[0].worker == 1u64
+
+    SharedRuntime.release(move rt1)
+    SharedRuntime.release(move rt0)
+}

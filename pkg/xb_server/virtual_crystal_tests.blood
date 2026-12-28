@@ -1,0 +1,318 @@
+/// Focused tests for C-SDK-016 virtual end crystal placement, respawn anchor
+/// charging and non-Nether detonation, dimension-safe explosions, and managed worlds.
+namespace xb_server
+
+priv fn vc_setup_server() -> (bool, ServerState) {
+    let srv = ServerState.minimal(ServerConfig.default())
+    let blocks_json = """
+    {"state_fields":["props","destroy_speed","explosion_resistance","light","light_damp","occludes","solid","blocks_motion","random_tick","air","replaceable","liquid","extra"],"shapes":[],"blocks":[{"name":"minecraft:air","id":0,"friction":0.6,"speed_factor":1.0,"jump_factor":1.0,"explosion_resistance":0.0,"bounce_restitution":0.0,"property_keys":[],"property_values":[],"state_min":0,"state_max":0,"default_state":0,"has_block_entity":false},{"name":"minecraft:stone","id":1,"item":"minecraft:stone","friction":0.6,"speed_factor":1.0,"jump_factor":1.0,"explosion_resistance":6.0,"bounce_restitution":0.0,"property_keys":[],"property_values":[],"state_min":1,"state_max":1,"default_state":1,"has_block_entity":false},{"name":"minecraft:obsidian","id":2,"item":"minecraft:obsidian","friction":0.6,"speed_factor":1.0,"jump_factor":1.0,"explosion_resistance":1200.0,"bounce_restitution":0.0,"property_keys":[],"property_values":[],"state_min":2,"state_max":2,"default_state":2,"has_block_entity":false},{"name":"minecraft:bedrock","id":3,"item":"minecraft:bedrock","friction":0.6,"speed_factor":1.0,"jump_factor":1.0,"explosion_resistance":3600000.0,"bounce_restitution":0.0,"property_keys":[],"property_values":[],"state_min":3,"state_max":3,"default_state":3,"has_block_entity":false},{"name":"minecraft:respawn_anchor","id":4,"item":"minecraft:respawn_anchor","friction":0.6,"speed_factor":1.0,"jump_factor":1.0,"explosion_resistance":1200.0,"bounce_restitution":0.0,"property_keys":["charges"],"property_values":[["0","1","2","3","4"]],"state_min":4,"state_max":8,"default_state":4,"has_block_entity":false}],"states":[[[],0.0,0.0,0,0,false,false,false,false,true,true,false,0],[[],1.5,6.0,0,15,true,true,true,false,false,false,false,1],[[],50.0,1200.0,0,15,true,true,true,false,false,false,false,2],[[],-1.0,3600000.0,0,15,true,true,true,false,false,false,false,3],[["0"],50.0,1200.0,0,15,true,true,true,false,false,false,false,4],[["1"],50.0,1200.0,3,15,true,true,true,false,false,false,false,4],[["2"],50.0,1200.0,7,15,true,true,true,false,false,false,false,4],[["3"],50.0,1200.0,11,15,true,true,true,false,false,false,false,4],[["4"],50.0,1200.0,15,15,true,true,true,false,false,false,false,4]]}
+    """
+    let items_json = """
+    {"items":[{"id":0,"name":"minecraft:air","class":"AirItem","max_stack_size":64,"components":"{}"},{"id":1,"name":"minecraft:end_crystal","class":"EndCrystalItem","max_stack_size":64,"components":"{}"},{"id":2,"name":"minecraft:glowstone","class":"BlockItem","max_stack_size":64,"components":"{}"},{"id":3,"name":"minecraft:totem_of_undying","class":"Item","max_stack_size":1,"components":"{}"}]}
+    """
+    let breg_opt: Option<xb_data.BlockRegistry> = try {
+        .Some(xb_data.BlockRegistry.parse(std.bytes.of_str(blocks_json).view_of(), "mem:vc_blocks.json")?)
+    } catch {
+        err => {
+            let _ = err
+            .None
+        },
+    }
+    let ireg_opt: Option<xb_data.ItemRegistry> = try {
+        .Some(xb_data.ItemRegistry.parse(std.bytes.of_str(items_json).view_of(), "mem:vc_items.json")?)
+    } catch {
+        err => {
+            let _ = err
+            .None
+        },
+    }
+    let .Some(breg) = move breg_opt else { return (false, move srv) }
+    let .Some(ireg) = move ireg_opt else { return (false, move srv) }
+    let breg_view: Option<view xb_data.BlockRegistry> = .Some(breg)
+    let opacity = build_light_opacity(breg_view, 1u32, 1u32, 1u32)
+    srv.light = xb_light.LightEngine.new(srv.flat_spec.min_y, srv.flat_spec.section_count, true, move opacity)
+    srv.stage6 = Stage6State.new_seeded(breg_view, 0i64)
+    srv.block_registry = .Some(move breg)
+    srv.item_components = load_item_components(ireg)
+    srv.item_registry = .Some(move ireg)
+    (true, move srv)
+}
+
+priv fn vc_set_block_in_dim(mut srv: ServerState, dim: u8, pos: xb_math.BlockPos, state: u32) needs { std.sys.Fs, xb_net.NetTransport } {
+    if dim == srv.active_dim {
+        ensure_chunk_loaded(mut srv, pos.chunk_pos())
+        let _ = srv.world.set_block_checked(pos, state)
+        return
+    }
+    let prev = dim_suspend(mut srv)
+    if dim == 0u8 {
+        ensure_chunk_loaded(mut srv, pos.chunk_pos())
+        let _ = srv.world.set_block_checked(pos, state)
+    } else if dim_enter(mut srv, dim_of_code(dim)) {
+        ensure_chunk_loaded(mut srv, pos.chunk_pos())
+        let _ = srv.world.set_block_checked(pos, state)
+        dim_leave(mut srv)
+    }
+    dim_resume(mut srv, prev)
+}
+
+priv fn vc_count_crystals_in_dim(srv: ServerState, dim: u8) -> u64 {
+    let n: u64 = 0u64
+    for i in 0..srv.stage8.extras.len() {
+        let ex = srv.stage8.extras[i]
+        if ex.alive && ex.kind == S8_EXTRA_END_CRYSTAL && ir_extra_dim_u8(srv, ex) == dim {
+            n += 1u64
+        }
+    }
+    n
+}
+
+test "vp_crystal_or_anchor places end crystal on obsidian and bedrock, validates space and decrements stack" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(lay), HotLoader.VirtualPlayerMock } {
+        let (ok, srv) = vc_setup_server()
+        assert ok
+        assert srv.hot_plugins.load_plugin("vp1", "sim://vp1.so", srv.tick, srv.play_conns.len()) is .Ok(_)
+        virtual_apply(mut srv, "vp1", .Spawn {
+            key: "cbot", name: "CBot", world: "world",
+            x: 0.5, y: 64.0, z: 0.5, yaw: 0.0f32, pitch: 0.0f32, health: 20.0f32, listed: false,
+        })
+        virtual_apply(mut srv, "vp1", .Equip {
+            key: "cbot", slot: xb_api.VIRTUAL_SLOT_MAIN, item: "minecraft:end_crystal", count: 3i32,
+        })
+        let .Some(obs) = srv.stage6.blocks.default_state_of("minecraft:obsidian") else {
+            assert false
+            return
+        }
+        let .Some(bed) = srv.stage6.blocks.default_state_of("minecraft:bedrock") else {
+            assert false
+            return
+        }
+        let .Some(stone) = srv.stage6.blocks.default_state_of("minecraft:stone") else {
+            assert false
+            return
+        }
+        let air = srv.stage6.blocks.ids.air
+
+        let p_obs = xb_math.BlockPos.new(2, 64, 0)
+        let p_bed = xb_math.BlockPos.new(4, 64, 0)
+        let p_stone = xb_math.BlockPos.new(6, 64, 0)
+        vc_set_block_in_dim(mut srv, 0u8, p_obs, obs)
+        vc_set_block_in_dim(mut srv, 0u8, p_obs.offset(0, 1, 0), air)
+        vc_set_block_in_dim(mut srv, 0u8, p_bed, bed)
+        vc_set_block_in_dim(mut srv, 0u8, p_bed.offset(0, 1, 0), air)
+        vc_set_block_in_dim(mut srv, 0u8, p_stone, stone)
+        vc_set_block_in_dim(mut srv, 0u8, p_stone.offset(0, 1, 0), air)
+
+        let .Some(eid) = vp_entity_id_for(srv, "vp1", "cbot") else {
+            assert false
+            return
+        }
+        let .Some(vp) = srv.virtual_players.entries.remove(eid) else {
+            assert false
+            return
+        }
+
+        // Reject stone base without decrementing.
+        assert !vp_crystal_or_anchor(mut srv, mut vp, p_stone.x, p_stone.y, p_stone.z, 1u8, 0u8, "minecraft:end_crystal")
+        assert vp.equipment[0].count == 3u8
+        assert vc_count_crystals_in_dim(srv, 0u8) == 0u64
+
+        // Reject invalid face.
+        assert !vp_crystal_or_anchor(mut srv, mut vp, p_obs.x, p_obs.y, p_obs.z, 6u8, 0u8, "minecraft:end_crystal")
+        assert vp.equipment[0].count == 3u8
+
+        // Succeed on obsidian and decrement 3 -> 2.
+        assert vp_crystal_or_anchor(mut srv, mut vp, p_obs.x, p_obs.y, p_obs.z, 1u8, 0u8, "minecraft:end_crystal")
+        assert vp.equipment[0].count == 2u8
+        assert vc_count_crystals_in_dim(srv, 0u8) == 1u64
+
+        // Reject duplicate crystal in occupied space without decrementing.
+        assert !vp_crystal_or_anchor(mut srv, mut vp, p_obs.x, p_obs.y, p_obs.z, 1u8, 0u8, "minecraft:end_crystal")
+        assert vp.equipment[0].count == 2u8
+        assert vc_count_crystals_in_dim(srv, 0u8) == 1u64
+
+        // Reject non-air block above bedrock.
+        vc_set_block_in_dim(mut srv, 0u8, p_bed.offset(0, 1, 0), stone)
+        assert !vp_crystal_or_anchor(mut srv, mut vp, p_bed.x, p_bed.y, p_bed.z, 1u8, 0u8, "minecraft:end_crystal")
+        assert vp.equipment[0].count == 2u8
+
+        // Succeed on clear bedrock and decrement 2 -> 1.
+        vc_set_block_in_dim(mut srv, 0u8, p_bed.offset(0, 1, 0), air)
+        assert vp_crystal_or_anchor(mut srv, mut vp, p_bed.x, p_bed.y, p_bed.z, 1u8, 0u8, "minecraft:end_crystal")
+        assert vp.equipment[0].count == 1u8
+        assert vc_count_crystals_in_dim(srv, 0u8) == 2u64
+
+        srv.virtual_players.entries.insert(eid, move vp)
+    }
+    std.sync.Shared.release_mutex(move lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "vp_crystal_or_anchor charges respawn anchor with glowstone and detonates in overworld" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(lay), HotLoader.VirtualPlayerMock } {
+        let (ok, srv) = vc_setup_server()
+        assert ok
+        assert srv.hot_plugins.load_plugin("vp1", "sim://vp1.so", srv.tick, srv.play_conns.len()) is .Ok(_)
+        virtual_apply(mut srv, "vp1", .Spawn {
+            key: "abot", name: "ABot", world: "world",
+            x: 0.5, y: 64.0, z: 2.5, yaw: 0.0f32, pitch: 0.0f32, health: 20.0f32, listed: false,
+        })
+        virtual_apply(mut srv, "vp1", .Equip {
+            key: "abot", slot: xb_api.VIRTUAL_SLOT_MAIN, item: "minecraft:glowstone", count: 2i32,
+        })
+        let .Some(anchor_st) = srv.stage6.blocks.default_state_of("minecraft:respawn_anchor") else {
+            assert false
+            return
+        }
+        let .Some(stone) = srv.stage6.blocks.default_state_of("minecraft:stone") else {
+            assert false
+            return
+        }
+        let air = srv.stage6.blocks.ids.air
+        let ap = xb_math.BlockPos.new(0, 64, 0)
+        let sp = xb_math.BlockPos.new(0, 64, -1)
+        vc_set_block_in_dim(mut srv, 0u8, ap, anchor_st)
+        vc_set_block_in_dim(mut srv, 0u8, sp, stone)
+
+        let .Some(eid) = vp_entity_id_for(srv, "vp1", "abot") else {
+            assert false
+            return
+        }
+        let .Some(vp) = srv.virtual_players.entries.remove(eid) else {
+            assert false
+            return
+        }
+
+        // Empty-hand click on uncharged anchor is ignored.
+        assert !vp_crystal_or_anchor(mut srv, mut vp, ap.x, ap.y, ap.z, 1u8, 0u8, "")
+
+        // Charge once with glowstone: charges 0 -> 1 and decrements glowstone 2 -> 1.
+        assert vp_crystal_or_anchor(mut srv, mut vp, ap.x, ap.y, ap.z, 1u8, 0u8, "minecraft:glowstone")
+        assert s6_prop_i32(srv, dim_get_block(srv, 0u8, ap), "charges") == 1i32
+        assert vp.equipment[0].count == 1u8
+
+        // Re-insert so blast_virtual_players can damage/knock back the virtual player.
+        srv.virtual_players.entries.insert(eid, move vp)
+
+        // Detonate charged anchor in Overworld with empty hand via respawn_anchor_use_in_dim.
+        let outcome = respawn_anchor_use_in_dim(mut srv, 0u8, ap, eid, "")
+        assert outcome == .Detonated
+        assert dim_get_block(srv, 0u8, ap) == air
+        assert dim_get_block(srv, 0u8, sp) != stone
+        if srv.virtual_players.entries.get_view(eid) is .Some(after) {
+            assert after.health < 20.0f32 || after.dead
+        } else {
+            assert false
+        }
+    }
+    std.sync.Shared.release_mutex(move lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "respawn anchor does not detonate in nether managed world and safely isolates non-active normal managed world" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(lay), HotLoader.VirtualPlayerMock } {
+        let (ok, srv) = vc_setup_server()
+        assert ok
+        assert managed_create(mut srv, "nether_arena", "nether", "void", 0i64)
+        assert managed_create(mut srv, "normal_arena", "normal", "void", 0i64)
+        let .Some(n_dim) = managed_resolve(srv, "nether_arena") else {
+            assert false
+            return
+        }
+        let .Some(m_dim) = managed_resolve(srv, "normal_arena") else {
+            assert false
+            return
+        }
+        let n_code = s8_dim_to_u8(n_dim)
+        let m_code = s8_dim_to_u8(m_dim)
+
+        let .Some(anchor_st) = srv.stage6.blocks.default_state_of("minecraft:respawn_anchor") else {
+            assert false
+            return
+        }
+        let .Some(charged_st) = s6_state_with_prop(srv, anchor_st, "charges", "1") else {
+            assert false
+            return
+        }
+        let .Some(stone) = srv.stage6.blocks.default_state_of("minecraft:stone") else {
+            assert false
+            return
+        }
+        let air = srv.stage6.blocks.ids.air
+        let ap = xb_math.BlockPos.new(0, 64, 0)
+        let sp = xb_math.BlockPos.new(1, 64, 0)
+
+        vc_set_block_in_dim(mut srv, n_code, ap, charged_st)
+        vc_set_block_in_dim(mut srv, m_code, ap, charged_st)
+        vc_set_block_in_dim(mut srv, m_code, sp, stone)
+        vc_set_block_in_dim(mut srv, 0u8, sp, stone)
+
+        // Nether managed world returns SpawnSet and preserves anchor.
+        assert respawn_anchor_works_in_dim(srv, n_code)
+        assert respawn_anchor_use_in_dim(mut srv, n_code, ap, -1i32, "") == .SpawnSet
+        assert s6_state_name_is(srv, dim_get_block(srv, n_code, ap), "minecraft:respawn_anchor")
+        assert srv.active_dim == 0u8
+
+        // Non-active normal managed world detonates safely and leaves Overworld stone untouched.
+        assert !respawn_anchor_works_in_dim(srv, m_code)
+        assert respawn_anchor_use_in_dim(mut srv, m_code, ap, -1i32, "") == .Detonated
+        assert dim_get_block(srv, m_code, ap) == air
+        assert dim_get_block(srv, m_code, sp) != stone
+        assert dim_get_block(srv, 0u8, sp) == stone
+        assert srv.active_dim == 0u8
+    }
+    std.sync.Shared.release_mutex(move lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "anchor detonation damages temporarily removed actor and triggers totem save on lethal blast" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(lay), HotLoader.VirtualPlayerMock } {
+        let (ok, srv) = vc_setup_server()
+        assert ok
+        assert srv.hot_plugins.load_plugin("vp1", "sim://vp1.so", srv.tick, srv.play_conns.len()) is .Ok(_)
+        virtual_apply(mut srv, "vp1", .Spawn {
+            key: "selfbot", name: "SelfBot", world: "world",
+            x: 0.5, y: 64.0, z: 1.5, yaw: 0.0f32, pitch: 0.0f32, health: 4.0f32, listed: false,
+        })
+        virtual_apply(mut srv, "vp1", .Equip {
+            key: "selfbot", slot: xb_api.VIRTUAL_SLOT_OFFHAND, item: "minecraft:totem_of_undying", count: 1i32,
+        })
+        let .Some(anchor_st) = srv.stage6.blocks.default_state_of("minecraft:respawn_anchor") else {
+            assert false
+            return
+        }
+        let .Some(charged_st) = s6_state_with_prop(srv, anchor_st, "charges", "1") else {
+            assert false
+            return
+        }
+        let ap = xb_math.BlockPos.new(0, 64, 0)
+        vc_set_block_in_dim(mut srv, 0u8, ap, charged_st)
+
+        let .Some(eid) = vp_entity_id_for(srv, "vp1", "selfbot") else {
+            assert false
+            return
+        }
+        // Simulate `vp_handle_use_item_on` temporarily removing actor from entries map.
+        let .Some(vp) = srv.virtual_players.entries.remove(eid) else {
+            assert false
+            return
+        }
+        assert vp_crystal_or_anchor(mut srv, mut vp, ap.x, ap.y, ap.z, 1u8, 0u8, "")
+        // Actor must have taken lethal blast damage once and been saved by the totem.
+        assert !vp.dead
+        assert vp.health == xb_combat.TOTEM_HEALTH
+        assert xb_menu.is_empty(vp.equipment[1])
+        assert vp.hurt_invuln_ticks == 10u8
+        srv.virtual_players.entries.insert(eid, move vp)
+    }
+    std.sync.Shared.release_mutex(move lay)
+    std.sync.Shared.release_mutex(move hub)
+}

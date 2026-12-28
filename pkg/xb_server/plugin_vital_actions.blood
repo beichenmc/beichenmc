@@ -1,0 +1,229 @@
+/// Generic host actions for player healing, fire ticks, and same-world tagged mob targeting.
+///
+/// Lifecycle invariants:
+/// - `plugin_heal_player` only adds positive finite HP up to `max_health`; it never
+///   resurrects dead or zero-HP players and never mutates food, saturation, exhaustion,
+///   or absorption. Diffs before calling `send_set_health` and updates entity and plugin
+///   actor health caches.
+/// - `plugin_set_fire_ticks` clears burning (`fire_ticks > 0 -> 0`) for zero/negative values
+///   without clobbering negative fire-immunity ramps (e.g. `-20`). Positive sets skip dead
+///   and spectator players (which `fp_tick_player` never ticks down), leave countdown,
+///   extinguish sound, damage, and `-20` re-arm to `fp_tick_player`, and sync entity flags
+///   via `fp_sync_player_meta` (diff-before-send).
+/// - `plugin_target_tagged_mob` runs on demand (no per-tick scan), resolves only loaded
+///   worlds via `managed_resolve`, matches live Stage 8 mobs in that exact dimension with
+///   the exact tag in `srv.stage7.entity_tags`, and targets only a living non-spectator
+///   Play-phase player in the same dimension (or `0` to clear).
+namespace xb_server
+
+/// Adds positive finite HP to a live Play-phase player, clamped to `max_health`.
+/// Never resurrects or touches food/absorption; sends `PLAY_CB_SET_HEALTH` only on change.
+priv fn plugin_heal_player(
+    mut srv: ServerState,
+    target: u64,
+    amount: f32,
+) needs { xb_net.NetTransport } {
+    if target == 0u64 || !std.f32.is_finite(amount) || amount <= 0.0f32 {
+        return
+    }
+    if !srv.play_conns.contains(target) {
+        return
+    }
+    let .Some(s) = srv.sessions.remove(target) else { return }
+    let changed = false
+    if s.conn_id.raw == target
+        && (s.phase is .Play)
+        && !s.vitals.dead
+        && std.f32.is_finite(s.vitals.health)
+        && s.vitals.health > 0.0f32
+        && std.f32.is_finite(s.vitals.max_health)
+        && s.vitals.max_health > 0.0f32
+        && s.vitals.health < s.vitals.max_health
+    {
+        let prev_hp = s.vitals.health
+        let next_hp = xb_math.clamp_finite_f32(prev_hp + amount, 0.0f32, s.vitals.max_health)
+        if next_hp > prev_hp {
+            s.vitals.health = next_hp
+            let _ = send_set_health(mut srv, s.conn_id, s.vitals)
+            sync_session_to_entity_table(mut srv, s)
+            changed = true
+        }
+    }
+    srv.sessions.insert(target, move s)
+    if changed {
+        refresh_plugin_actor_if_loaded(mut srv, target)
+    }
+}
+
+/// Sets a live Play-phase player's `fire_ticks` while deferring countdown, damage,
+/// extinguish sound, and negative immunity re-arm to `fp_tick_player`.
+/// Zero or negative values clear active burning (`> 0 -> 0`) without wiping negative
+/// immunity ramps. Syncs `META_ENTITY_FLAGS` via `fp_sync_player_meta` only on diff.
+priv fn plugin_set_fire_ticks(
+    mut srv: ServerState,
+    target: u64,
+    ticks: i32,
+) needs { xb_net.NetTransport } {
+    if target == 0u64 || !srv.play_conns.contains(target) {
+        return
+    }
+    let .Some(s) = srv.sessions.remove(target) else { return }
+    if s.conn_id.raw == target && (s.phase is .Play) {
+        let prev_ticks = s.vitals.fire_ticks
+        if ticks <= 0 {
+            if prev_ticks > 0 {
+                s.vitals.fire_ticks = 0
+                sync_session_to_entity_table(mut srv, s)
+                fp_sync_player_meta(mut srv, mut s, fp_session_is_swimming(s))
+            }
+        } else if !s.vitals.dead
+            && std.f32.is_finite(s.vitals.health)
+            && s.vitals.health > 0.0f32
+            && s.vitals.gamemode != .Spectator
+            && ticks != prev_ticks
+        {
+            s.vitals.fire_ticks = ticks
+            if prev_ticks <= 0 {
+                sync_session_to_entity_table(mut srv, s)
+            }
+            fp_sync_player_meta(mut srv, mut s, fp_session_is_swimming(s))
+        }
+    }
+    srv.sessions.insert(target, move s)
+}
+
+/// Retargets (or clears when `target == 0`) all live Stage 8 mobs in loaded `world`
+/// carrying exact entity `tag`. Requires `target` (when nonzero) to be a living
+/// non-spectator Play-phase player in the exact same loaded world. Clearing to `0`
+/// also suppresses autonomous target reacquisition until an explicit positive retarget.
+priv fn plugin_target_tagged_mob(
+    mut srv: ServerState,
+    world: str,
+    tag: str,
+    target: u64,
+) {
+    let trimmed_world = world.trim()
+    if trimmed_world.is_empty() || tag.is_empty() {
+        return
+    }
+    let .Some(dim) = managed_resolve(srv, trimmed_world) else {
+        return
+    }
+    if srv.stage8.mobs.is_empty() || srv.stage7.entity_tags.is_empty() {
+        return
+    }
+    let target_eid: u32 = if target == 0u64 {
+        0u32
+    } else {
+        if !srv.play_conns.contains(target) {
+            return
+        }
+        let .Some(ts) = srv.sessions.get_view(target) else {
+            return
+        }
+        if ts.conn_id.raw != target
+            || !(ts.phase is .Play)
+            || ts.vitals.dead
+            || !std.f32.is_finite(ts.vitals.health)
+            || ts.vitals.health <= 0.0f32
+            || ts.vitals.gamemode == .Spectator
+            || ts.entity_id <= 0
+            || stage10_player_dim(srv.stage10, target) != dim
+        {
+            return
+        }
+        ts.entity_id.cast_unsigned()
+    }
+    let target_signed = target_eid.cast_signed()
+    let dim_u8 = s8_dim_to_u8(dim)
+    let matched: Vec<(u64, u32, bool, bool)> = []
+    {
+        let has_dims = !srv.stage8.entity_dims.is_empty()
+        let has_wither = !srv.stage8.mobs.wither_state.is_empty()
+        let v = srv.stage8.mobs.hot.view_of()
+        let n = srv.stage8.mobs.hot.len()
+        for i in 0u64..n {
+            if !v.alive[i] {
+                continue
+            }
+            let ueid = v.entity_id[i]
+            let seid = ueid.cast_signed()
+            let mob_dim = if has_dims { srv.stage8.entity_dims.lookup(seid) ?? 0u8 } else { 0u8 }
+            if mob_dim != dim_u8 {
+                continue
+            }
+            let has_tag = match srv.stage7.entity_tags.get_view(seid) {
+                .Some(tset) => tset.contains(tag),
+                .None => false,
+            }
+            if !has_tag {
+                continue
+            }
+            let needs_anger = match xb_mobs.MobKind.from_id(v.kind_id[i]) {
+                .Some(kind) => xb_mobs.MobKind.is_neutral(kind),
+                .None => false,
+            }
+            let wither_dirty = if has_wither {
+                match srv.stage8.mobs.wither_state.get_view(ueid) {
+                    .Some(ws) => {
+                        if target_eid == 0u32 {
+                            ws.target_a != 0 || ws.target_b != 0 || ws.target_c != 0
+                        } else {
+                            ws.target_a != target_signed
+                        }
+                    },
+                    .None => false,
+                }
+            } else {
+                false
+            }
+            let was_suppressed = srv.plugin_target_suppressed.contains(ueid)
+            let row_dirty = if target_eid == 0u32 {
+                v.target_entity_id[i] != 0u32 || v.anger_ticks[i] != 0u16 || wither_dirty || !was_suppressed
+            } else {
+                v.target_entity_id[i] != target_eid
+                    || (needs_anger && v.anger_ticks[i] < xb_mobs.NEUTRAL_ANGER_TICKS)
+                    || wither_dirty
+                    || was_suppressed
+            }
+            if row_dirty {
+                matched.push((i, ueid, needs_anger, was_suppressed))
+            }
+        }
+    }
+    if matched.is_empty() {
+        return
+    }
+    for i in 0u64..matched.len() {
+        let (row, ueid, needs_anger, was_suppressed) = matched[i]
+        if target_eid == 0u32 {
+            if !was_suppressed {
+                let _ = srv.plugin_target_suppressed.insert(ueid)
+            }
+        } else if was_suppressed {
+            let _ = srv.plugin_target_suppressed.remove(ueid)
+        }
+        if row < srv.stage8.mobs.hot.len() {
+            let v = srv.stage8.mobs.hot.view_of_mut()
+            if v.alive[row] && v.entity_id[row] == ueid {
+                v.target_entity_id[row] = target_eid
+                if target_eid == 0u32 {
+                    v.anger_ticks[row] = 0u16
+                } else if needs_anger && v.anger_ticks[row] < xb_mobs.NEUTRAL_ANGER_TICKS {
+                    v.anger_ticks[row] = xb_mobs.NEUTRAL_ANGER_TICKS
+                }
+            }
+        }
+        if srv.stage8.mobs.wither_state.remove(ueid) is .Some(previous) {
+            let ws = previous
+            if target_eid == 0u32 {
+                ws.target_a = 0
+                ws.target_b = 0
+                ws.target_c = 0
+            } else {
+                ws.target_a = target_signed
+            }
+            srv.stage8.mobs.wither_state.insert(ueid, move ws)
+        }
+    }
+}

@@ -1,0 +1,216 @@
+/// Bounded stage-8 hot-restart trailer for per-dragon `MobWorld.dragon_state`.
+namespace xb_server
+
+priv const DRAGON_HOT_EXT_MAGIC_LO: u32 = 0x31475244u32 // "DRG1"
+priv const DRAGON_HOT_EXT_MAGIC_HI: u32 = 0x31565842u32 // "BXV1"
+priv const DRAGON_HOT_EXT_VERSION: u32 = 1u32
+priv const DRAGON_HOT_MAX_STATES: u64 = 100_000u64
+priv const DRAGON_HOT_MAX_PATH: u64 = 64u64
+priv const DRAGON_HOT_MAX_NODES: u64 = 24u64
+
+priv fn dragon_hot_state_valid(st: xb_mobs.DragonState) -> bool {
+    if !std.f64.is_finite(st.tx) || !std.f64.is_finite(st.ty) || !std.f64.is_finite(st.tz) {
+        return false
+    }
+    if !std.f32.is_finite(st.yaw_accel) || !std.f32.is_finite(st.sitting_damage) {
+        return false
+    }
+    let path_len = st.path.len()
+    if path_len > DRAGON_HOT_MAX_PATH {
+        return false
+    }
+    if st.path_index > path_len {
+        return false
+    }
+    let node_len = st.nodes.len()
+    if node_len > DRAGON_HOT_MAX_NODES {
+        return false
+    }
+    if (st.node_mask >> node_len.to_u32()) != 0u32 {
+        return false
+    }
+    true
+}
+
+priv fn dragon_hot_seed_defaults(mut mobs: xb_mobs.MobWorld) {
+    let n = mobs.hot.len()
+    for i in 0..n {
+        let eid = mobs.hot.view_of().entity_id[i]
+        let kind_opt = xb_mobs.MobKind.from_id(mobs.hot.view_of().kind_id[i])
+        if kind_opt is .Some(kind) {
+            if kind == .EnderDragon && !mobs.dragon_state.contains(eid) {
+                mobs.dragon_state.insert(eid, xb_mobs.DragonState.new())
+            }
+        }
+    }
+}
+
+priv fn put_dragon_hot_ext(mut b: std.bytes.Bytes, srv: ServerState) fails { HotBridgeError } {
+    let keys = srv.stage8.mobs.dragon_state.keys_view()
+    if keys.is_empty() {
+        return
+    }
+    if keys.len() > DRAGON_HOT_MAX_STATES {
+        fail .BadValue
+    }
+    put_u32(mut b, DRAGON_HOT_EXT_MAGIC_LO)
+    put_u32(mut b, DRAGON_HOT_EXT_MAGIC_HI)
+    put_u32(mut b, DRAGON_HOT_EXT_VERSION)
+    put_u32(mut b, keys.len().to_u32())
+    for i in 0..keys.len() {
+        let k = keys[i]
+        let .Some(st) = srv.stage8.mobs.dragon_state.get_view(k) else {
+            fail .BadValue
+        }
+        if !dragon_hot_state_valid(st) {
+            fail .BadValue
+        }
+        put_u32(mut b, k)
+        put_u64(mut b, st.age)
+        put_u32(mut b, st.ticks)
+        put_u32(mut b, st.flame_count)
+        put_i32(mut b, st.fireball_charge)
+        put_u32(mut b, st.attack_target)
+        put_i32(mut b, st.since_charge)
+        put_bool(mut b, st.clockwise)
+        put_bool(mut b, st.has_target)
+        put_f64(mut b, st.tx)
+        put_f64(mut b, st.ty)
+        put_f64(mut b, st.tz)
+        put_f32(mut b, st.yaw_accel)
+        put_f32(mut b, st.sitting_damage)
+        put_bool(mut b, st.first_tick)
+        put_bool(mut b, st.fight)
+        put_i32(mut b, st.crystal_count)
+        put_i32(mut b, st.podium_y)
+        put_bool(mut b, st.in_wall)
+        let path_len = st.path.len()
+        put_u32(mut b, path_len.to_u32())
+        for j in 0..path_len {
+            let (px, py, pz) = st.path[j]
+            put_i32(mut b, px)
+            put_i32(mut b, py)
+            put_i32(mut b, pz)
+        }
+        put_u64(mut b, st.path_index)
+        let node_len = st.nodes.len()
+        put_u32(mut b, node_len.to_u32())
+        for j in 0..node_len {
+            let (nx, ny, nz) = st.nodes[j]
+            put_i32(mut b, nx)
+            put_i32(mut b, ny)
+            put_i32(mut b, nz)
+        }
+        put_u32(mut b, st.node_mask)
+    }
+}
+
+priv fn read_dragon_hot_ext(mut r: HotReader, mut srv: ServerState) fails { HotBridgeError } {
+    let lo = hr_u32(mut r)?
+    let hi = hr_u32(mut r)?
+    if lo != DRAGON_HOT_EXT_MAGIC_LO || hi != DRAGON_HOT_EXT_MAGIC_HI {
+        fail .BadMagic
+    }
+    let ver = hr_u32(mut r)?
+    if ver != DRAGON_HOT_EXT_VERSION {
+        fail .BadVersion
+    }
+    let count = hr_u32(mut r)?.to_u64()
+    if count > DRAGON_HOT_MAX_STATES {
+        fail .BadValue
+    }
+    let parsed: Map<u32, xb_mobs.DragonState> = Map.new()
+    let seen: Set<u32> = Set.new()
+    for _ in 0..count {
+        let k = hr_u32(mut r)?
+        if !seen.insert(k) {
+            fail .BadValue
+        }
+        let age = hr_u64(mut r)?
+        let ticks = hr_u32(mut r)?
+        let flame_count = hr_u32(mut r)?
+        let fireball_charge = hr_i32(mut r)?
+        let attack_target = hr_u32(mut r)?
+        let since_charge = hr_i32(mut r)?
+        let clockwise = hr_bool(mut r)?
+        let has_target = hr_bool(mut r)?
+        let tx = hr_f64(mut r)?
+        let ty = hr_f64(mut r)?
+        let tz = hr_f64(mut r)?
+        let yaw_accel = hr_f32(mut r)?
+        let sitting_damage = hr_f32(mut r)?
+        let first_tick = hr_bool(mut r)?
+        let fight = hr_bool(mut r)?
+        let crystal_count = hr_i32(mut r)?
+        let podium_y = hr_i32(mut r)?
+        let in_wall = hr_bool(mut r)?
+        let path_len = hr_u32(mut r)?.to_u64()
+        if path_len > DRAGON_HOT_MAX_PATH {
+            fail .BadValue
+        }
+        let path: Vec<(i32, i32, i32)> = Vec.with_capacity(path_len)
+        for _ in 0..path_len {
+            let px = hr_i32(mut r)?
+            let py = hr_i32(mut r)?
+            let pz = hr_i32(mut r)?
+            path.push((px, py, pz))
+        }
+        let path_index = hr_u64(mut r)?
+        let node_len = hr_u32(mut r)?.to_u64()
+        if node_len > DRAGON_HOT_MAX_NODES {
+            fail .BadValue
+        }
+        let nodes: Vec<(i32, i32, i32)> = Vec.with_capacity(node_len)
+        for _ in 0..node_len {
+            let nx = hr_i32(mut r)?
+            let ny = hr_i32(mut r)?
+            let nz = hr_i32(mut r)?
+            nodes.push((nx, ny, nz))
+        }
+        let node_mask = hr_u32(mut r)?
+        let st = xb_mobs.DragonState.new()
+        st.age = age
+        st.ticks = ticks
+        st.flame_count = flame_count
+        st.fireball_charge = fireball_charge
+        st.attack_target = attack_target
+        st.since_charge = since_charge
+        st.clockwise = clockwise
+        st.has_target = has_target
+        st.tx = tx
+        st.ty = ty
+        st.tz = tz
+        st.yaw_accel = yaw_accel
+        st.sitting_damage = sitting_damage
+        st.first_tick = first_tick
+        st.fight = fight
+        st.crystal_count = crystal_count
+        st.podium_y = podium_y
+        st.in_wall = in_wall
+        st.path = move path
+        st.path_index = path_index
+        st.nodes = move nodes
+        st.node_mask = node_mask
+        if !dragon_hot_state_valid(st) {
+            fail .BadValue
+        }
+        if srv.stage8.mobs.kind_of(k) is .Some(kind) {
+            if kind == .EnderDragon {
+                parsed.insert(k, move st)
+            }
+        }
+    }
+    srv.stage8.mobs.dragon_state = move parsed
+    dragon_hot_seed_defaults(mut srv.stage8.mobs)
+    let link_keys = srv.dragon_crystal_links.keys_view()
+    let stale_links: Vec<u32> = []
+    for i in 0..link_keys.len() {
+        let dk = link_keys[i]
+        if srv.stage8.mobs.kind_of(dk) != .Some(.EnderDragon) {
+            stale_links.push(dk)
+        }
+    }
+    for i in 0..stale_links.len() {
+        let _ = srv.dragon_crystal_links.remove(stale_links[i])
+    }
+}

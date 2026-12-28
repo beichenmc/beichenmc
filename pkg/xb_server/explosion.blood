@@ -1,0 +1,191 @@
+/// Dimension-safe explosion dispatch and virtual-player blast damage/knockback.
+///
+/// Reuses `explode` in `blast.blood` so block destruction, fire placement, mobs,
+/// extras, dropped items, and real players run through the server's single
+/// explosion path, while safely entering non-active / managed dimensions and
+/// applying exposure-mitigated blast damage and knockback to virtual players.
+namespace xb_server
+
+/// Reads `blockExplosionDropDecay` for the managed world backing `dim`.
+pub fn vp_blast_world_drop_decay(srv: ServerState, dim: u8) -> bool {
+    let wname = managed_name(srv, dim_of_code(dim))
+    if wname.is_empty() {
+        srv.stage7.gamerules.block_explosion_drop_decay
+    } else {
+        srv.hot_plugins.world_gamerule_bool(
+            wname,
+            "blockExplosionDropDecay",
+            srv.stage7.gamerules.block_explosion_drop_decay,
+        )
+    }
+}
+
+/// Applies a single `BlastHit` to one virtual player entry (damage, invuln
+/// window, absorption, totem save on lethal hit, knockback, and packets).
+pub fn blast_virtual_player_entry(
+    mut srv: ServerState,
+    b: Blast,
+    mut vp: VirtualPlayerEntry,
+    h: BlastHit,
+    dtype_id: i32,
+) needs { xb_net.NetTransport } {
+    if vp.dead || vp.dim != b.dim || vp.entity_id == b.source {
+        return
+    }
+    let eid = vp.entity_id
+    // blast_hit has already applied exposure and the source's knockback multiplier.
+    let (epf, blast_res) = vp_protection(vp, .Explosion)
+    let keep = 1.0 - blast_res
+    let died = false
+    let totem_saved = false
+    let hurt_applied = false
+    let raw = if b.hurts {
+        s8_source_player_damage(srv, h.damage, .Explosion, b.attacker, b.direct_kind)
+    } else { 0.0f32 }
+    if raw > 0.0f32 && vp.health > 0.0f32 {
+        let (armor, toughness, _) = vp_armor_totals(srv, vp)
+        let prof = xb_combat.ArmorProfile.new(armor, toughness, blast_res.to_f32(), 0u8, epf)
+        let mitigated = xb_survival.mitigate_explosion_damage(raw, prof)
+        let effective: f32 = 0.0f32
+        if vp.hurt_invuln_ticks > 0u8 {
+            if mitigated > vp.last_hurt_raw {
+                effective = mitigated - vp.last_hurt_raw
+                vp.last_hurt_raw = mitigated
+            }
+        } else {
+            effective = mitigated
+            vp.last_hurt_raw = mitigated
+            vp.hurt_invuln_ticks = 10u8
+        }
+        if effective > 0.0f32 {
+            hurt_applied = true
+            let rem = effective
+            if vp.absorption > 0.0f32 {
+                if rem <= vp.absorption {
+                    vp.absorption -= rem
+                    rem = 0.0f32
+                } else {
+                    rem -= vp.absorption
+                    vp.absorption = 0.0f32
+                }
+            }
+            if rem > 0.0f32 {
+                vp.health = std.f32.max(0.0f32, vp.health - rem)
+            }
+            if vp.health <= 0.0f32 {
+                if vp_apply_totem_save(mut srv, mut vp, .None) is .Some(_) {
+                    totem_saved = true
+                } else {
+                    vp.health = 0.0f32
+                    vp.absorption = 0.0f32
+                    vp.dead = true
+                    vp.sprinting = false
+                    vp.using_item = false
+                    died = true
+                }
+            }
+        }
+    }
+    if keep > 0.0 && (h.push.x != 0.0 || h.push.y != 0.0 || h.push.z != 0.0) {
+        if b.style == .WindSmall && b.attacker == eid {
+            vp_record_impulse(mut vp)
+        }
+        vp.vx += h.push.x * keep
+        vp.vy += h.push.y * keep
+        vp.vz += h.push.z * keep
+        vp_broadcast_motion(mut srv, eid, vp.vx, vp.vy, vp.vz)
+    }
+    let px = vp.x
+    let py = vp.y
+    let pz = vp.z
+    if (hurt_applied || died) && !totem_saved {
+        vp_sync_hp_kv(mut srv, mut vp)
+    }
+    if died {
+        vp_broadcast_death_feedback(mut srv, eid, px, py, pz)
+    } else if hurt_applied && !totem_saved {
+        srv.writer.clear()
+        xb_proto.HurtAnimation { entity_id: eid, yaw: 0.0f32 }.encode(mut srv.writer)
+        vp_broadcast_to_watchers(mut srv, eid, xb_proto.PLAY_CB_HURT_ANIMATION)
+        srv.writer.clear()
+        xb_proto.DamageEvent {
+            entity_id: eid,
+            source_type: dtype_id,
+            source_cause_id: b.attacker,
+            source_direct_id: b.source,
+            source_position: .Some(xb_proto.WireVec3 { x: b.x, y: b.y, z: b.z }),
+        }.encode(mut srv.writer)
+        vp_broadcast_to_watchers(mut srv, eid, xb_proto.PLAY_CB_DAMAGE_EVENT)
+    }
+}
+
+/// Applies explosion damage, absorption, invulnerability window, totem save,
+/// knockback, and feedback packets to every live virtual player in `b.dim`
+/// within blast reach. Called exactly once inside `blast.blood:explode`.
+pub fn blast_virtual_players(
+    mut srv: ServerState,
+    b: Blast,
+) needs { xb_net.NetTransport } {
+    if !std.f32.is_finite(b.radius) || b.radius <= 0.0f32 {
+        return
+    }
+    if !std.f64.is_finite(b.x) || !std.f64.is_finite(b.y) || !std.f64.is_finite(b.z) {
+        return
+    }
+    let reach = b.radius.to_f64() * 2.0 + 1.0
+    let eids = srv.virtual_players.entries.keys_view()
+    let hits: Vec<(i32, BlastHit)> = []
+    for i in 0..eids.len() {
+        let eid = eids[i]
+        let .Some(vp) = srv.virtual_players.entries.get_view(eid) else { continue }
+        if vp.dead || vp.dim != b.dim || vp.entity_id == b.source {
+            continue
+        }
+        if (vp.x - b.x).abs() > reach || (vp.z - b.z).abs() > reach || (vp.y - b.y).abs() > reach {
+            continue
+        }
+        let height = if vp.crouching { 1.5 } else { DEFAULT_PLAYER_HEIGHT }
+        let eye = if vp.crouching { 1.27 } else { 1.62 }
+        if blast_hit(srv, b, vp.x, vp.y, vp.z, DEFAULT_PLAYER_HALF_WIDTH, height, vp.y + eye) is .Some(h) {
+            hits.push((eid, h))
+        }
+    }
+    let dtype_id = damage_type_wire_id(srv, .Explosion)
+    for i in 0..hits.len() {
+        let (eid, h) = hits[i]
+        let .Some(vp) = srv.virtual_players.entries.remove(eid) else { continue }
+        blast_virtual_player_entry(mut srv, b, mut vp, h, dtype_id)
+        srv.virtual_players.entries.insert(eid, move vp)
+    }
+}
+
+/// Runs a real server explosion inside `b.dim`, safely swapping dimension state
+/// when `b.dim` is not the active dimension (including custom managed worlds).
+/// Virtual player damage/knockback runs exactly once inside `blast.blood:explode`.
+pub fn vp_explode_in_dim(
+    mut srv: ServerState,
+    b: Blast,
+) -> Vec<BlastKill> needs { xb_net.NetTransport, xb_plugins.HotLoader } {
+    if !std.f32.is_finite(b.radius) || b.radius <= 0.0f32 {
+        return []
+    }
+    if !std.f64.is_finite(b.x) || !std.f64.is_finite(b.y) || !std.f64.is_finite(b.z) {
+        return []
+    }
+    if b.dim >= MANAGED_SLOT_MIN && !srv.stage10.managed.contains(b.dim) {
+        return []
+    }
+    let kills: Vec<BlastKill> = []
+    if b.dim == srv.active_dim {
+        return explode(mut srv, b)
+    }
+    let prev = dim_suspend(mut srv)
+    if b.dim == 0u8 {
+        kills = explode(mut srv, b)
+    } else if dim_enter(mut srv, dim_of_code(b.dim)) {
+        kills = explode(mut srv, b)
+        dim_leave(mut srv)
+    }
+    dim_resume(mut srv, prev)
+    kills
+}

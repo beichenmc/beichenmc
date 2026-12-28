@@ -1,0 +1,435 @@
+/// Chunk lighting helpers and region-level `xb_light.LightEngine` propagation
+/// preserving raw sparse layer states (`Absent`, `Empty`, `Filled`, `DataZero`, `Data`)
+/// and edge sections (`min_section - 1`, `min_section + section_count`).
+namespace xb_pregen
+
+// ---------------------------------------------------------------------------
+// Fast deterministic chunk-local sky + block light initialization (retained API)
+// ---------------------------------------------------------------------------
+
+@overflow(wrap)
+priv fn set_nibble_layer(
+    mut layers: Vec<Option<Vec<u8>>>,
+    light_sec: u64,
+    lx: u64,
+    ly: u64,
+    lz: u64,
+    val: u8,
+) {
+    let v = val & 0x0Fu8
+    if v == 0u8 {
+        return
+    }
+    let byte_idx = ((ly & 15u64) << 7) | ((lz & 15u64) << 3) | ((lx & 15u64) >> 1)
+    let shift: u8 = ((lx & 1u64) << 2).to_u8()
+    let slot = layers.items.slice_mut(light_sec, light_sec + 1u64)
+    let prev = std.mem.replace(mut slot[0], Option.None)
+    match prev {
+        .Some(arr) => {
+            let cur = arr[byte_idx]
+            let mask: u8 = 0x0Fu8 << shift
+            arr[byte_idx] = (cur & (mask ^ 0xFFu8)) | (v << shift)
+            slot[0] = Option.Some(move arr)
+        },
+        .None => {
+            let arr = xb_world_core.new_light_layer(0u8)
+            arr[byte_idx] = v << shift
+            slot[0] = Option.Some(move arr)
+        },
+    }
+}
+
+priv fn fill_sky_col_15(
+    mut layers: Vec<Option<Vec<u8>>>,
+    light_sec: u64,
+    lx: u64,
+    lz: u64,
+    ly_start: u64,
+) {
+    let base = ((lz & 15u64) << 3) | ((lx & 15u64) >> 1)
+    let shift: u8 = ((lx & 1u64) << 2).to_u8()
+    let fill_bits: u8 = 0x0Fu8 << shift
+    let keep_mask: u8 = (0x0Fu8 << shift) ^ 0xFFu8
+    let slot = layers.items.slice_mut(light_sec, light_sec + 1u64)
+    let prev = std.mem.replace(mut slot[0], Option.None)
+    let arr = match prev {
+        .Some(a) => a,
+        .None => xb_world_core.new_light_layer(0u8),
+    }
+    let b = base + ly_start * 128u64
+    for _ in ly_start..16u64 {
+        arr[b] = (arr[b] & keep_mask) | fill_bits
+        b += 128u64
+    }
+    slot[0] = Option.Some(move arr)
+}
+
+/// Initializes sky & emissive block light for one chunk column using `opacity`.
+/// Pure per-chunk computation guarantees zero contention and exact `1t == Nt` parity.
+pub fn init_chunk_light_local(
+    chunk: xb_world_core.ChunkColumn,
+    opacity: xb_light.LightOpacityTable,
+    has_skylight: bool,
+) -> xb_world_core.ChunkLightData {
+    let sections = chunk.sections.len()
+    let light_secs = sections + 2u64
+    let data = xb_world_core.ChunkLightData.empty(light_secs)
+
+    if has_skylight {
+        data.sky[sections + 1u64] = Option.Some(xb_world_core.new_light_layer(0xFFu8))
+        let top_active_p1 = loop (si_p1: u64 = sections) {
+            if si_p1 == 0u64 { break 0u64 }
+            if !chunk.sections[si_p1 - 1u64].has_only_air() {
+                break si_p1
+            }
+            continue(si_p1 - 1u64)
+        }
+        for si in top_active_p1..sections {
+            data.sky[si + 1u64] = Option.Some(xb_world_core.new_light_layer(0xFFu8))
+        }
+        if top_active_p1 > 0u64 {
+            for lz in 0..16u64 {
+                for lx in 0..16u64 {
+                    let level: u8 = 15u8
+                    let air_raw = opacity.raw(0u32)
+                    let prev_raw = air_raw
+                    let shift: u8 = ((lx & 1u64) << 2).to_u8()
+                    let keep_mask: u8 = (0x0Fu8 << shift) ^ 0xFFu8
+                    let col_base = ((lz & 15u64) << 3) | ((lx & 15u64) >> 1)
+                    loop (si_p1: u64 = top_active_p1) {
+                        if si_p1 == 0u64 || level == 0u8 { break }
+                        let si = si_p1 - 1u64
+                        let lsec = si + 1u64
+                        if chunk.sections[si].has_only_air()
+                            && level == 15u8
+                            && !xb_light.opacity_full_down(prev_raw)
+                        {
+                            fill_sky_col_15(mut data.sky, lsec, lx, lz, 0u64)
+                            prev_raw = air_raw
+                            continue(si)
+                        }
+                        let slot = data.sky.items.slice_mut(lsec, lsec + 1u64)
+                        let arr_opt = std.mem.replace(mut slot[0], Option.None)
+                        let had_arr = arr_opt.is_some()
+                        let wrote_any = false
+                        let arr = match arr_opt {
+                            .Some(a) => a,
+                            .None => xb_world_core.new_light_layer(0u8),
+                        }
+                        loop (ly_p1: u64 = 16u64) {
+                            if ly_p1 == 0u64 || level == 0u8 { break }
+                            let ly = ly_p1 - 1u64
+                            let st = chunk.sections[si].get_block(lx, ly, lz)
+                            let raw = opacity.raw(st)
+                            if level == 15u8 && !xb_light.opacity_edge_occludes(prev_raw, raw) {
+                                let bi = (ly << 7) | col_base
+                                arr[bi] = (arr[bi] & keep_mask) | (15u8 << shift)
+                                wrote_any = true
+                            } else {
+                                let att = xb_light.light_attenuation(xb_light.opacity_damp(raw))
+                                if level <= att {
+                                    level = 0u8
+                                    break
+                                }
+                                level -= att
+                                let bi = (ly << 7) | col_base
+                                arr[bi] = (arr[bi] & keep_mask) | (level << shift)
+                                wrote_any = true
+                            }
+                            prev_raw = raw
+                            continue(ly)
+                        }
+                        if had_arr || wrote_any {
+                            slot[0] = Option.Some(move arr)
+                        }
+                        continue(si)
+                    }
+                }
+            }
+        }
+    }
+
+    for si in 0..sections {
+        if chunk.sections[si].has_only_air() {
+            continue
+        }
+        // Palette fast-skip: skip scanning all 4,096 blocks when no state in the section emits light.
+        let has_emit = match chunk.sections[si].blocks {
+            .SingleValue { state } => opacity.emission(state) > 0u8,
+            .Indirect { palette, .. } => {
+                for pi in 0..palette.len() {
+                    if opacity.emission(palette[pi]) > 0u8 {
+                        break true
+                    }
+                } else {
+                    false
+                }
+            },
+            .Direct { .. } => true,
+        }
+        if !has_emit {
+            continue
+        }
+        let lsec = si + 1u64
+        for ly in 0..16u64 {
+            for lz in 0..16u64 {
+                for lx in 0..16u64 {
+                    let st = chunk.sections[si].get_block(lx, ly, lz)
+                    if st != 0u32 {
+                        let em = opacity.emission(st)
+                        if em > 0u8 {
+                            set_nibble_layer(mut data.block, lsec, lx, ly, lz, em)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    data
+}
+
+// ---------------------------------------------------------------------------
+// Raw sparse light layer snapshot & LightEngine region propagation
+//   kind = 0: Absent   (not written)
+//   kind = 1: Empty    (not written)
+//   kind = 2: Filled   (written as 2048 bytes of `fill | (fill << 4)`)
+//   kind = 3: DataZero (written as 2048 bytes of `0x00`)
+//   kind = 4: Data     (written as 2048 raw nibble bytes)
+// ---------------------------------------------------------------------------
+
+priv const LIGHT_KIND_ABSENT: u8 = 0u8
+priv const LIGHT_KIND_EMPTY: u8 = 1u8
+priv const LIGHT_KIND_FILLED: u8 = 2u8
+priv const LIGHT_KIND_DATA_ZERO: u8 = 3u8
+priv const LIGHT_KIND_DATA: u8 = 4u8
+
+priv struct RawLightLayer {
+    kind: u8,
+    fill: u8,
+    bytes: Vec<u8>,
+}
+
+/// Exact sparse light layers for one chunk (`len = section_count + 2`).
+/// Index `0` is `min_section - 1`, `si + 1` is content section `si`,
+/// and `section_count + 1` is `min_section + section_count`.
+priv struct ChunkLightLayers {
+    sky: Vec<RawLightLayer>,
+    block: Vec<RawLightLayer>,
+}
+
+priv fn raw_light_absent() -> RawLightLayer {
+    RawLightLayer { kind: LIGHT_KIND_ABSENT, fill: 0u8, bytes: Vec.new() }
+}
+
+priv fn empty_chunk_light_layers(section_count: u64) -> ChunkLightLayers {
+    let total = section_count + 2u64
+    let sky: Vec<RawLightLayer> = Vec.with_capacity(total)
+    let block: Vec<RawLightLayer> = Vec.with_capacity(total)
+    for _ in 0..total {
+        sky.push(raw_light_absent())
+        block.push(raw_light_absent())
+    }
+    ChunkLightLayers { sky, block }
+}
+
+/// Matches Rust `nbt_conv.rs` `written_layer`: skips `Absent`, `Empty`, and zero-filled `Filled(0)`;
+/// keeps nonzero `Filled`, `DataZero`, and materialized 2048-byte `Data`.
+priv fn raw_light_is_writable(layer: RawLightLayer) -> bool {
+    if layer.kind == LIGHT_KIND_FILLED {
+        (layer.fill & 0x0Fu8) != 0u8
+    } else if layer.kind == LIGHT_KIND_DATA_ZERO {
+        true
+    } else if layer.kind == LIGHT_KIND_DATA {
+        layer.bytes.len() == xb_world_core.LIGHT_LAYER_BYTES
+    } else {
+        false
+    }
+}
+
+priv fn raw_light_read_nibble(layer: RawLightLayer, lx: u64, ly: u64, lz: u64) -> u8 {
+    if layer.kind == LIGHT_KIND_FILLED {
+        layer.fill & 0x0Fu8
+    } else if layer.kind == LIGHT_KIND_DATA && layer.bytes.len() == xb_world_core.LIGHT_LAYER_BYTES {
+        xb_world_core.light_nibble_get(layer.bytes.view_of(), lx, ly, lz)
+    } else {
+        0u8
+    }
+}
+
+priv fn raw_light_is_all_zero(layer: RawLightLayer) -> bool {
+    if layer.kind == LIGHT_KIND_ABSENT || layer.kind == LIGHT_KIND_EMPTY || layer.kind == LIGHT_KIND_DATA_ZERO {
+        true
+    } else if layer.kind == LIGHT_KIND_FILLED {
+        (layer.fill & 0x0Fu8) == 0u8
+    } else if layer.kind == LIGHT_KIND_DATA && layer.bytes.len() == xb_world_core.LIGHT_LAYER_BYTES {
+        xb_world_core.is_all_zero_light(layer.bytes.view_of())
+    } else {
+        true
+    }
+}
+
+/// Classifies a raw 2048-byte Anvil nibble array into sparse `RawLightLayer` form
+/// (`DataZero`, `Filled`, or `Data`), matching `copy_one_raw_layer`.
+priv fn raw_light_from_i8_bytes(src: [i8]) -> RawLightLayer {
+    let n = src.len()
+    if n != xb_world_core.LIGHT_LAYER_BYTES {
+        return raw_light_absent()
+    }
+    let first = src[0].to_u8()
+    let all_same = true
+    for i in 1..n {
+        if src[i].to_u8() != first {
+            all_same = false
+            break
+        }
+    }
+    if all_same && first == 0u8 {
+        RawLightLayer { kind: LIGHT_KIND_DATA_ZERO, fill: 0u8, bytes: Vec.new() }
+    } else if all_same && (first & 0x0Fu8) == (first >> 4u8) {
+        RawLightLayer { kind: LIGHT_KIND_FILLED, fill: first & 0x0Fu8, bytes: Vec.new() }
+    } else {
+        let bytes: Vec<u8> = Vec.with_capacity(n)
+        for i in 0..n {
+            bytes.push(src[i].to_u8())
+        }
+        RawLightLayer { kind: LIGHT_KIND_DATA, fill: 0u8, bytes }
+    }
+}
+
+/// Writes the 128-byte bottom row (`ly == 0`) of `layer` into `row` for MC 26.4
+/// top-down omitted sky-layer inheritance.
+priv fn raw_light_copy_row0(layer: RawLightLayer, mut row: Vec<u8>) {
+    if row.len() != 128u64 {
+        row.clear()
+        for _ in 0..128u64 {
+            row.push(0u8)
+        }
+    }
+    if layer.kind == LIGHT_KIND_FILLED {
+        let f = layer.fill & 0x0Fu8
+        let byte_val: u8 = f | (f << 4u8)
+        for b in 0..128u64 {
+            row[b] = byte_val
+        }
+    } else if layer.kind == LIGHT_KIND_DATA && layer.bytes.len() == xb_world_core.LIGHT_LAYER_BYTES {
+        for b in 0..128u64 {
+            row[b] = layer.bytes[b]
+        }
+    } else {
+        for b in 0..128u64 {
+            row[b] = 0u8
+        }
+    }
+}
+
+priv fn build_opacity_table(reg_opt: Option<view xb_data.BlockRegistry>) -> xb_light.LightOpacityTable {
+    match reg_opt {
+        .Some(reg) => xb_light.LightOpacityTable.from_registry(reg),
+        .None => xb_light.LightOpacityTable.default_flat(),
+    }
+}
+
+priv fn cmp_chunk_pos_zx(a: xb_math.ChunkPos, b: xb_math.ChunkPos) -> Ordering {
+    if a.z < b.z || (a.z == b.z && a.x < b.x) { return .Less }
+    if a.z > b.z || (a.z == b.z && a.x > b.x) { return .Greater }
+    .Equal
+}
+
+priv fn copy_one_raw_layer(
+    eng: xb_light.LightEngine,
+    is_sky: bool,
+    sx: i32,
+    sy: i32,
+    sz: i32,
+    mut tmp: Vec<u8>,
+) -> RawLightLayer {
+    let (kind, fill) = eng.copy_section_layer(is_sky, sx, sy, sz, mut tmp)
+    if kind == LIGHT_KIND_DATA && tmp.len() == xb_world_core.LIGHT_LAYER_BYTES {
+        let first = tmp[0]
+        let all_same = true
+        for i in 1..tmp.len() {
+            if tmp[i] != first {
+                all_same = false
+                break
+            }
+        }
+        if all_same && first == 0u8 {
+            RawLightLayer { kind: LIGHT_KIND_DATA_ZERO, fill: 0u8, bytes: Vec.new() }
+        } else if all_same && (first & 0x0Fu8) == (first >> 4u8) {
+            RawLightLayer { kind: LIGHT_KIND_FILLED, fill: first & 0x0Fu8, bytes: Vec.new() }
+        } else {
+            let bytes = std.mem.replace(mut tmp, Vec.with_capacity(xb_world_core.LIGHT_LAYER_BYTES))
+            RawLightLayer { kind: LIGHT_KIND_DATA, fill: 0u8, bytes }
+        }
+    } else if kind == LIGHT_KIND_FILLED {
+        let f = fill & 0x0Fu8
+        if f == 0u8 {
+            RawLightLayer { kind: LIGHT_KIND_EMPTY, fill: 0u8, bytes: Vec.new() }
+        } else {
+            RawLightLayer { kind: LIGHT_KIND_FILLED, fill: f, bytes: Vec.new() }
+        }
+    } else if kind == LIGHT_KIND_DATA_ZERO {
+        RawLightLayer { kind: LIGHT_KIND_DATA_ZERO, fill: 0u8, bytes: Vec.new() }
+    } else if kind == LIGHT_KIND_EMPTY {
+        RawLightLayer { kind: LIGHT_KIND_EMPTY, fill: 0u8, bytes: Vec.new() }
+    } else {
+        raw_light_absent()
+    }
+}
+
+priv fn extract_chunk_light_from_engine(
+    eng: xb_light.LightEngine,
+    pos: xb_math.ChunkPos,
+    min_section: i32,
+    section_count: u64,
+    mut tmp: Vec<u8>,
+) -> ChunkLightLayers {
+    let total = section_count + 2u64
+    let sky: Vec<RawLightLayer> = Vec.with_capacity(total)
+    let block: Vec<RawLightLayer> = Vec.with_capacity(total)
+    let min_light_sec = min_section - 1
+    for li in 0..total {
+        let sy = min_light_sec + li.to_i32()
+        sky.push(copy_one_raw_layer(eng, true, pos.x, sy, pos.z, mut tmp))
+        block.push(copy_one_raw_layer(eng, false, pos.x, sy, pos.z, mut tmp))
+    }
+    ChunkLightLayers { sky, block }
+}
+
+/// Seeds the closed region in deterministic `(z, x)` order before propagating
+/// sky and block light across chunk borders, then extracts exact sparse layers
+/// (including edge sections `min_section - 1` and `min_section + section_count`) for
+/// every chunk in `extract_positions`, preserving caller order.
+priv fn relight_world_region(
+    world: xb_world_core.WorldMap,
+    init_positions: [xb_math.ChunkPos],
+    extract_positions: [xb_math.ChunkPos],
+    min_y: i32,
+    section_count: u64,
+    has_skylight: bool,
+    move opacity: xb_light.LightOpacityTable,
+) -> Vec<ChunkLightLayers> {
+    let eng = xb_light.LightEngine.light_region(
+        world,
+        init_positions,
+        min_y,
+        section_count,
+        has_skylight,
+        move opacity,
+    )
+
+    let min_section = min_y >> 4
+    let tmp: Vec<u8> = Vec.with_capacity(xb_world_core.LIGHT_LAYER_BYTES)
+    let out: Vec<ChunkLightLayers> = Vec.with_capacity(extract_positions.len())
+    for i in 0..extract_positions.len() {
+        out.push(extract_chunk_light_from_engine(
+            eng,
+            extract_positions[i],
+            min_section,
+            section_count,
+            mut tmp,
+        ))
+    }
+    out
+}

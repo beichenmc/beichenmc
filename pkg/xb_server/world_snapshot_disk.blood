@@ -1,0 +1,717 @@
+/// Durable, atomic, checksum-verified disk persistence for `world_snapshot`.
+///
+/// Format `XBSN` v1 (little-endian framing, big-endian named MC NBT for block entities):
+/// - Fixed 32-byte header: magic `"XBSN"`, version `1`, flags, reserved `0`,
+///   `comp_len`, `uncomp_len`, `comp_crc32`, `uncomp_crc32`.
+/// - Total file size must equal exactly `32 + comp_len` (no truncation or trailing bytes).
+/// - Payload is raw deflate containing exact `(owner, world_key, id)`, authoritative
+///   `(dim_min_y, dim_max_y)`, box `(min_x, min_y, min_z, size_x, size_y, size_z)`,
+///   deduplicated block palette (with canonical state names when a `BlockRegistry` is
+///   loaded), dense palette-indexed blocks, and full binary NBT for every block entity.
+/// - Files live strictly under `<world_root>/xb_snapshots/<40-hex>.xbsnap` with
+///   symlink rejection, fsynced staging, collision verification, and atomic rename.
+namespace xb_server
+
+priv const WSD_DIR_NAME: str = "xb_snapshots"
+priv const WSD_MAGIC_0: u8 = 0x58u8
+priv const WSD_MAGIC_1: u8 = 0x42u8
+priv const WSD_MAGIC_2: u8 = 0x53u8
+priv const WSD_MAGIC_3: u8 = 0x4Eu8
+priv const WSD_VERSION: u32 = 1u32
+priv const WSD_HEADER_LEN: u64 = 32u64
+priv const WSD_FLAG_DEFLATE: u32 = 1u32
+priv const WSD_FLAG_HAS_PALETTE_NAMES: u32 = 2u32
+priv const WSD_ALLOWED_FLAGS: u32 = 3u32
+priv const WSD_MAX_FILE_BYTES: u64 = 32u64 * 1024u64 * 1024u64
+priv const WSD_MAX_UNCOMP_BYTES: u64 = 64u64 * 1024u64 * 1024u64
+priv const WSD_MAX_WORLD_KEY_LEN: u64 = 256u64
+priv const WSD_MAX_STATE_STR_LEN: u64 = 1024u64
+priv const WSD_MAX_PALETTE_ENTRIES: u64 = 262144u64
+priv const WSD_MAX_BLOCK_ENTITIES: u64 = 65536u64
+priv const WSD_MAX_SINGLE_BE_BYTES: u64 = 4u64 * 1024u64 * 1024u64
+priv const WSD_MAX_BE_QUOTA: u64 = 16u64 * 1024u64 * 1024u64
+
+priv fn wsd_push_hex_u32(mut out: std.bytes.Bytes, v: u32) {
+    let hex = "0123456789abcdef"
+    let shift: u32 = 28u32
+    loop {
+        let nib = ((v >> shift) & 0xFu32).to_u64()
+        out.push_byte(hex.byte(nib))
+        if shift == 0u32 {
+            break
+        }
+        shift -= 4u32
+    }
+}
+
+priv fn wsd_push_hex_u64(mut out: std.bytes.Bytes, v: u64) {
+    let hex = "0123456789abcdef"
+    let shift: u64 = 60u64
+    loop {
+        let nib = (v >> shift) & 0xFu64
+        out.push_byte(hex.byte(nib))
+        if shift == 0u64 {
+            break
+        }
+        shift -= 4u64
+    }
+}
+
+priv fn wsd_hash_key_hex(key: str) -> str {
+    let raw = std.bytes.of_str(key)
+    let rv = raw.view_of()
+    let c = std.hash.crc32(rv)
+    let h1: u64 = 0xcbf29ce484222325u64
+    let h2: u64 = 0x9e3779b97f4a7c15u64
+    for i in 0u64..rv.len() {
+        let b = rv[i].to_u64()
+        h1 = (h1 ^ b).wrapping_mul(0x100000001b3u64)
+        h2 = (h2 ^ b.wrapping_add(i.wrapping_mul(0x9e3779b9u64))).wrapping_mul(0xbf58476d1ce4e5b9u64)
+        h2 = h2 ^ (h2 >> 29u64)
+    }
+    h1 = h1 ^ (h1 >> 33u64)
+    h1 = h1.wrapping_mul(0xff51afd7ed558ccdu64)
+    h1 = h1 ^ (h1 >> 33u64)
+    h2 = h2 ^ (h2 >> 31u64)
+    let out = std.bytes.Bytes.with_capacity(47u64)
+    wsd_push_hex_u32(mut out, c)
+    wsd_push_hex_u64(mut out, h1)
+    wsd_push_hex_u64(mut out, h2)
+    out.push_str(".xbsnap")
+    out.into_str_lossy()
+}
+
+priv fn ws_disk_filename(owner: str, world_key: str, id: str) -> str {
+    wsd_hash_key_hex(ws_make_key(owner, world_key, id))
+}
+
+/// Returns `true` when persistent world storage is configured (even if its path is unsafe,
+/// so callers fail loudly rather than silently dropping durability).
+priv fn ws_disk_configured(srv: ServerState) -> bool {
+    if srv.anvil is .Some(store) {
+        if !store.root_dir.trim().is_empty() {
+            return true
+        }
+    }
+    if srv.config.world_dir is .Some(wd) {
+        if !wd.trim().is_empty() {
+            return true
+        }
+    }
+    false
+}
+
+priv fn wsd_write_str(mut out: std.bytes.Bytes, s: str, label: str, max_len: u64) -> Result<(), str> {
+    if s.is_empty() || s.len() > max_len || s.len() > 65535u64 {
+        return .Err("$label length out of bounds")
+    }
+    if wimp_has_control_or_nul(s) {
+        return .Err("$label contains control or NUL byte")
+    }
+    let raw = std.bytes.of_str(s)
+    out.push_u16_le(raw.len().to_u16())
+    out.push_bytes(raw.view_of())
+    .Ok(())
+}
+
+priv fn wsd_read_u16(bytes: [u8], mut pos: u64, label: str) -> Result<u16, str> {
+    if pos > bytes.len() || bytes.len() - pos < 2u64 {
+        return .Err("truncated snapshot $label")
+    }
+    let v = std.bytes.load_u16_le(bytes, pos)
+    pos += 2u64
+    .Ok(v)
+}
+
+priv fn wsd_read_u32(bytes: [u8], mut pos: u64, label: str) -> Result<u32, str> {
+    if pos > bytes.len() || bytes.len() - pos < 4u64 {
+        return .Err("truncated snapshot $label")
+    }
+    let v = std.bytes.load_u32_le(bytes, pos)
+    pos += 4u64
+    .Ok(v)
+}
+
+priv fn wsd_read_i32(bytes: [u8], mut pos: u64, label: str) -> Result<i32, str> {
+    let u = wsd_read_u32(bytes, mut pos, label)?
+    .Ok(u.cast_signed())
+}
+
+priv fn wsd_read_str(bytes: [u8], mut pos: u64, label: str, max_len: u64) -> Result<str, str> {
+    let n = wsd_read_u16(bytes, mut pos, "$label length")?.to_u64()
+    if n == 0u64 || n > max_len {
+        return .Err("invalid snapshot $label length $n")
+    }
+    if pos > bytes.len() || bytes.len() - pos < n {
+        return .Err("truncated snapshot $label")
+    }
+    let slice = bytes[pos..(pos + n)]
+    pos += n
+    let s = try {
+        std.text.from_utf8_slice(slice)?
+    } catch {
+        std.Malformed { .. } => return .Err("snapshot $label is not valid UTF-8"),
+    }
+    if wimp_has_control_or_nul(s) {
+        return .Err("snapshot $label contains control or NUL byte")
+    }
+    .Ok(xb_api.own_str(s))
+}
+
+priv fn wsd_validate_world_key(wk: str) -> Result<(), str> {
+    if wk.is_empty() || wk.len() > WSD_MAX_WORLD_KEY_LEN {
+        return .Err("invalid snapshot world key length")
+    }
+    if !wk.starts_with("minecraft:") || wk.len() <= 10u64 {
+        return .Err("snapshot world key must use minecraft: namespace")
+    }
+    if wimp_has_control_or_nul(wk) || wimp_has_dot_dot_segment(wk) || wk.contains("\\") {
+        return .Err("snapshot world key contains unsafe characters")
+    }
+    .Ok(())
+}
+
+priv fn wsd_validate_dims_and_box(
+    dim_min_y: i32,
+    dim_max_y: i32,
+    min_x: i32,
+    min_y: i32,
+    min_z: i32,
+    size_x: i32,
+    size_y: i32,
+    size_z: i32,
+) -> Result<(i32, i32, i32, u64), str> {
+    if dim_min_y >= dim_max_y {
+        return .Err("invalid snapshot dimension height range ($dim_min_y..$dim_max_y)")
+    }
+    if size_x <= 0 || size_y <= 0 || size_z <= 0 {
+        return .Err("corrupt snapshot dimensions")
+    }
+    let max_x64 = min_x.to_i64() + size_x.to_i64() - 1i64
+    let max_y64 = min_y.to_i64() + size_y.to_i64() - 1i64
+    let max_z64 = min_z.to_i64() + size_z.to_i64() - 1i64
+    let world_lim = MAX_WORLD_COORD.to_i64()
+    if min_x.to_i64() < -world_lim || max_x64 > world_lim
+        || min_z.to_i64() < -world_lim || max_z64 > world_lim
+    {
+        return .Err("snapshot XZ bounds out of world limits")
+    }
+    if min_y.to_i64() < dim_min_y.to_i64() || max_y64 >= dim_max_y.to_i64() {
+        return .Err("snapshot Y bounds ($min_y..$max_y64) out of dimension limits ($dim_min_y..${dim_max_y - 1})")
+    }
+    let max_x = max_x64.to_i32()
+    let max_y = max_y64.to_i32()
+    let max_z = max_z64.to_i32()
+    let chunk_dx = (max_x >> 4).to_i64() - (min_x >> 4).to_i64() + 1i64
+    let chunk_dz = (max_z >> 4).to_i64() - (min_z >> 4).to_i64() + 1i64
+    if chunk_dx <= 0i64 || chunk_dz <= 0i64
+        || chunk_dx > MAX_WORLD_SNAPSHOT_CHUNKS
+        || chunk_dz > MAX_WORLD_SNAPSHOT_CHUNKS
+        || chunk_dx * chunk_dz > MAX_WORLD_SNAPSHOT_CHUNKS
+    {
+        return .Err("snapshot chunk footprint exceeds limit $MAX_WORLD_SNAPSHOT_CHUNKS")
+    }
+    let sx = size_x.to_i64()
+    let sy = size_y.to_i64()
+    let sz = size_z.to_i64()
+    if sx > MAX_WORLD_SNAPSHOT_VOLUME || sy > MAX_WORLD_SNAPSHOT_VOLUME || sz > MAX_WORLD_SNAPSHOT_VOLUME {
+        return .Err("snapshot volume exceeds limit $MAX_WORLD_SNAPSHOT_VOLUME")
+    }
+    let xy = sx * sy
+    if xy > MAX_WORLD_SNAPSHOT_VOLUME || sz > (MAX_WORLD_SNAPSHOT_VOLUME / xy) {
+        return .Err("snapshot volume exceeds limit $MAX_WORLD_SNAPSHOT_VOLUME")
+    }
+    .Ok((max_x, max_y, max_z, (xy * sz).to_u64()))
+}
+
+priv fn wsd_encode_snapshot(srv: ServerState, snap: WorldSnapshotData) -> Result<Vec<u8>, str> {
+    let _ = ws_validate_label(snap.owner, "owner")?
+    let _ = ws_validate_label(snap.id, "snapshot id")?
+    wsd_validate_world_key(snap.world_key)?
+    let (max_x, max_y, max_z, volume) = wsd_validate_dims_and_box(
+        snap.dim_min_y,
+        snap.dim_max_y,
+        snap.min_x,
+        snap.min_y,
+        snap.min_z,
+        snap.size_x,
+        snap.size_y,
+        snap.size_z,
+    )?
+    if snap.blocks.len() != volume {
+        return .Err("snapshot block buffer length mismatch")
+    }
+    if snap.block_entities.len() > WSD_MAX_BLOCK_ENTITIES {
+        return .Err("snapshot block entity count exceeds limit")
+    }
+
+    let has_names = srv.block_registry.is_some()
+    let flags: u32 = if has_names {
+        WSD_FLAG_DEFLATE | WSD_FLAG_HAS_PALETTE_NAMES
+    } else {
+        WSD_FLAG_DEFLATE
+    }
+
+    let palette_ids: Vec<u32> = []
+    let palette_names: Vec<str> = []
+    let sid_to_idx: Map<u32, u32> = Map.new()
+    let indices: Vec<u32> = Vec.with_capacity(volume)
+    for i in 0u64..volume {
+        let sid = snap.blocks[i]
+        let pidx: u32 = match sid_to_idx.lookup(sid) {
+            .Some(existing) => existing,
+            .None => {
+                if palette_ids.len() >= WSD_MAX_PALETTE_ENTRIES {
+                    return .Err("snapshot palette exceeds limit")
+                }
+                if has_names {
+                    let .Some(reg) = srv.block_registry else {
+                        return .Err("block registry vanished during snapshot encode")
+                    }
+                    let .Some(formatted) = reg.format_state(sid) else {
+                        return .Err("cannot encode unknown block state id $sid")
+                    }
+                    palette_names.push(move formatted)
+                }
+                let next_idx = palette_ids.len().to_u32()
+                palette_ids.push(sid)
+                sid_to_idx.insert(sid, next_idx)
+                next_idx
+            },
+        }
+        indices.push(pidx)
+    }
+
+    let uncomp = std.bytes.Bytes.with_capacity(256u64 + volume * 4u64)
+    wsd_write_str(mut uncomp, snap.owner, "owner", MAX_WORLD_SNAPSHOT_KEY_LEN)?
+    wsd_write_str(mut uncomp, snap.world_key, "world key", WSD_MAX_WORLD_KEY_LEN)?
+    wsd_write_str(mut uncomp, snap.id, "snapshot id", MAX_WORLD_SNAPSHOT_KEY_LEN)?
+    uncomp.push_u32_le(snap.dim_min_y.cast_unsigned())
+    uncomp.push_u32_le(snap.dim_max_y.cast_unsigned())
+    uncomp.push_u32_le(snap.min_x.cast_unsigned())
+    uncomp.push_u32_le(snap.min_y.cast_unsigned())
+    uncomp.push_u32_le(snap.min_z.cast_unsigned())
+    uncomp.push_u32_le(snap.size_x.cast_unsigned())
+    uncomp.push_u32_le(snap.size_y.cast_unsigned())
+    uncomp.push_u32_le(snap.size_z.cast_unsigned())
+    uncomp.push_u32_le(palette_ids.len().to_u32())
+    for i in 0u64..palette_ids.len() {
+        uncomp.push_u32_le(palette_ids[i])
+        if has_names {
+            wsd_write_str(mut uncomp, palette_names[i], "block state name", WSD_MAX_STATE_STR_LEN)?
+        }
+    }
+    for i in 0u64..indices.len() {
+        uncomp.push_u32_le(indices[i])
+    }
+
+    let be_keys = snap.block_entities.keys_view()
+    let sorted_be_keys: Vec<i64> = Vec.with_capacity(be_keys.len())
+    for i in 0u64..be_keys.len() {
+        sorted_be_keys.push(be_keys[i])
+    }
+    sorted_be_keys.sort()
+    uncomp.push_u32_le(sorted_be_keys.len().to_u32())
+    let nbt_buf = std.bytes.Bytes.new()
+    for i in 0u64..sorted_be_keys.len() {
+        let pkey = sorted_be_keys[i]
+        let .Some(be_tag) = snap.block_entities.get_view(pkey) else {
+            return .Err("missing block entity entry during snapshot encode")
+        }
+        let _ = ws_validate_be_in_bounds(be_tag, pkey, snap.min_x, snap.min_y, snap.min_z, max_x, max_y, max_z)?
+        nbt_buf.clear()
+        xb_nbt.encode_named("", be_tag, mut nbt_buf) catch {
+            err => return .Err("encode snapshot block entity NBT failed: ${std.text.show(err)}"),
+        }
+        if nbt_buf.is_empty() || nbt_buf.len() > WSD_MAX_SINGLE_BE_BYTES {
+            return .Err("snapshot block entity NBT size out of bounds")
+        }
+        uncomp.push_u32_le(nbt_buf.len().to_u32())
+        uncomp.push_bytes(nbt_buf.view_of())
+    }
+
+    let uncomp_view = uncomp.view_of()
+    let uncomp_len = uncomp_view.len()
+    if uncomp_len == 0u64 || uncomp_len > WSD_MAX_UNCOMP_BYTES || uncomp_len > 0xFFFFFFFFu64 {
+        return .Err("uncompressed snapshot exceeds size limit")
+    }
+    let uncomp_crc = std.hash.crc32(uncomp_view)
+    let comp = std.compress.deflate.deflate(uncomp_view)
+    let comp_len = comp.len()
+    if comp_len == 0u64 || comp_len > WSD_MAX_FILE_BYTES - WSD_HEADER_LEN || comp_len > 0xFFFFFFFFu64 {
+        return .Err("compressed snapshot exceeds size limit")
+    }
+    let comp_crc = std.hash.crc32(comp.view_of())
+
+    let out = std.bytes.Bytes.with_capacity(WSD_HEADER_LEN + comp_len)
+    out.push_byte(WSD_MAGIC_0)
+    out.push_byte(WSD_MAGIC_1)
+    out.push_byte(WSD_MAGIC_2)
+    out.push_byte(WSD_MAGIC_3)
+    out.push_u32_le(WSD_VERSION)
+    out.push_u32_le(flags)
+    out.push_u32_le(0u32)
+    out.push_u32_le(comp_len.to_u32())
+    out.push_u32_le(uncomp_len.to_u32())
+    out.push_u32_le(comp_crc)
+    out.push_u32_le(uncomp_crc)
+    out.push_bytes(comp.view_of())
+    .Ok(std.bytes.Bytes.into_vec(move out))
+}
+
+priv fn wsd_unpack_and_verify(bytes: [u8]) -> Result<(u32, Vec<u8>), str> {
+    if bytes.len() < WSD_HEADER_LEN {
+        return .Err("truncated snapshot header")
+    }
+    if bytes[0u64] != WSD_MAGIC_0
+        || bytes[1u64] != WSD_MAGIC_1
+        || bytes[2u64] != WSD_MAGIC_2
+        || bytes[3u64] != WSD_MAGIC_3
+    {
+        return .Err("invalid snapshot magic")
+    }
+    let pos: u64 = 4u64
+    let version = wsd_read_u32(bytes, mut pos, "version")?
+    if version != WSD_VERSION {
+        return .Err("unsupported snapshot version $version")
+    }
+    let flags = wsd_read_u32(bytes, mut pos, "flags")?
+    if (flags & (0xFFFFFFFFu32 ^ WSD_ALLOWED_FLAGS)) != 0u32 || (flags & WSD_FLAG_DEFLATE) == 0u32 {
+        return .Err("unsupported snapshot flags")
+    }
+    let reserved = wsd_read_u32(bytes, mut pos, "reserved")?
+    if reserved != 0u32 {
+        return .Err("invalid snapshot reserved header field")
+    }
+    let comp_len = wsd_read_u32(bytes, mut pos, "compressed length")?.to_u64()
+    let uncomp_len = wsd_read_u32(bytes, mut pos, "uncompressed length")?.to_u64()
+    let comp_crc = wsd_read_u32(bytes, mut pos, "compressed checksum")?
+    let uncomp_crc = wsd_read_u32(bytes, mut pos, "uncompressed checksum")?
+    if comp_len == 0u64 || comp_len > WSD_MAX_FILE_BYTES - WSD_HEADER_LEN {
+        return .Err("snapshot compressed length out of bounds")
+    }
+    if uncomp_len == 0u64 || uncomp_len > WSD_MAX_UNCOMP_BYTES {
+        return .Err("snapshot uncompressed length out of bounds")
+    }
+    if bytes.len() != WSD_HEADER_LEN + comp_len {
+        return .Err("snapshot file size mismatch (truncated or trailing bytes)")
+    }
+    let comp_slice = bytes[WSD_HEADER_LEN..(WSD_HEADER_LEN + comp_len)]
+    if std.hash.crc32(comp_slice) != comp_crc {
+        return .Err("snapshot compressed checksum mismatch")
+    }
+    let scratch = std.compress.deflate.InflateScratch.new()
+    let uncomp: Vec<u8> = []
+    let opts = std.compress.deflate.Options {
+        max_out: uncomp_len,
+        max_blocks: std.compress.deflate.DEFAULT_MAX_BLOCKS,
+        size_hint: 0u64,
+    }
+    let inf = try {
+        std.compress.deflate.inflate_consumed_with_scratch_into(
+            comp_slice,
+            opts,
+            std.compress.deflate.WINDOW,
+            mut scratch,
+            mut uncomp,
+        )?
+    } catch {
+        err => return .Err("snapshot inflate failed: ${std.text.show(err)}"),
+    }
+    if inf.consumed != comp_len || inf.written != uncomp_len || uncomp.len() != uncomp_len {
+        return .Err("snapshot deflate length mismatch or trailing bytes")
+    }
+    if std.hash.crc32(uncomp.view_of()) != uncomp_crc {
+        return .Err("snapshot uncompressed checksum mismatch")
+    }
+    .Ok((flags, move uncomp))
+}
+
+priv fn wsd_decode_snapshot(
+    srv: ServerState,
+    bytes: [u8],
+    expected_owner: str,
+    expected_world_key: str,
+    expected_id: str,
+) -> Result<WorldSnapshotData, str> {
+    let (flags, uncomp) = wsd_unpack_and_verify(bytes)?
+    let has_names = (flags & WSD_FLAG_HAS_PALETTE_NAMES) != 0u32
+    let uv = uncomp.view_of()
+    let pos: u64 = 0u64
+
+    let owner = wsd_read_str(uv, mut pos, "owner", MAX_WORLD_SNAPSHOT_KEY_LEN)?
+    let world_key = wsd_read_str(uv, mut pos, "world key", WSD_MAX_WORLD_KEY_LEN)?
+    let id = wsd_read_str(uv, mut pos, "snapshot id", MAX_WORLD_SNAPSHOT_KEY_LEN)?
+    let _ = ws_validate_label(owner, "owner")?
+    let _ = ws_validate_label(id, "snapshot id")?
+    wsd_validate_world_key(world_key)?
+    if owner != expected_owner || world_key != expected_world_key || id != expected_id {
+        return .Err("snapshot identity mismatch")
+    }
+
+    let dim_min_y = wsd_read_i32(uv, mut pos, "dim_min_y")?
+    let dim_max_y = wsd_read_i32(uv, mut pos, "dim_max_y")?
+    let min_x = wsd_read_i32(uv, mut pos, "min_x")?
+    let min_y = wsd_read_i32(uv, mut pos, "min_y")?
+    let min_z = wsd_read_i32(uv, mut pos, "min_z")?
+    let size_x = wsd_read_i32(uv, mut pos, "size_x")?
+    let size_y = wsd_read_i32(uv, mut pos, "size_y")?
+    let size_z = wsd_read_i32(uv, mut pos, "size_z")?
+    let (max_x, max_y, max_z, volume) = wsd_validate_dims_and_box(
+        dim_min_y, dim_max_y, min_x, min_y, min_z, size_x, size_y, size_z,
+    )?
+
+    let pal_len = wsd_read_u32(uv, mut pos, "palette length")?.to_u64()
+    if pal_len == 0u64 || pal_len > volume || pal_len > WSD_MAX_PALETTE_ENTRIES {
+        return .Err("snapshot palette length out of bounds")
+    }
+    if has_names && srv.block_registry.is_none() {
+        return .Err("block registry required to validate named snapshot palette")
+    }
+    let palette: Vec<u32> = Vec.with_capacity(pal_len)
+    let seen_raw: Set<u32> = Set.new()
+    for _ in 0u64..pal_len {
+        let raw_sid = wsd_read_u32(uv, mut pos, "palette state id")?
+        if !seen_raw.insert(raw_sid) {
+            return .Err("duplicate snapshot palette state id $raw_sid")
+        }
+        let eff_sid = raw_sid
+        if has_names {
+            let saved_name = wsd_read_str(uv, mut pos, "block state name", WSD_MAX_STATE_STR_LEN)?
+            let .Some(reg) = srv.block_registry else {
+                return .Err("block registry required to validate named snapshot palette")
+            }
+            if reg.format_state(raw_sid) is .Some(cur_name) && cur_name == saved_name {
+                eff_sid = raw_sid
+            } else {
+                let (_, remapped) = we_parse_block_spec(srv, saved_name)?
+                eff_sid = remapped
+            }
+        } else if srv.block_registry is .Some(reg) {
+            if raw_sid.to_u64() >= reg.state_count() {
+                return .Err("snapshot block state id $raw_sid out of registry range")
+            }
+        }
+        palette.push(eff_sid)
+    }
+
+    let block_bytes = volume * 4u64
+    if pos > uv.len() || uv.len() - pos < block_bytes {
+        return .Err("truncated snapshot block array")
+    }
+    let blocks: Vec<u32> = Vec.with_capacity(volume)
+    for _ in 0u64..volume {
+        let pidx = std.bytes.load_u32_le(uv, pos).to_u64()
+        pos += 4u64
+        if pidx >= pal_len {
+            return .Err("snapshot block references out-of-range palette index")
+        }
+        blocks.push(palette[pidx])
+    }
+
+    let be_count = wsd_read_u32(uv, mut pos, "block entity count")?.to_u64()
+    if be_count > volume || be_count > WSD_MAX_BLOCK_ENTITIES {
+        return .Err("snapshot block entity count out of bounds")
+    }
+    let block_entities: Map<i64, xb_nbt.NbtCompound> = Map.new()
+    for _ in 0u64..be_count {
+        let nbt_len = wsd_read_u32(uv, mut pos, "block entity length")?.to_u64()
+        if nbt_len == 0u64 || nbt_len > WSD_MAX_SINGLE_BE_BYTES {
+            return .Err("snapshot block entity NBT length out of bounds")
+        }
+        if pos > uv.len() || uv.len() - pos < nbt_len {
+            return .Err("truncated snapshot block entity NBT")
+        }
+        let nbt_slice = uv[pos..(pos + nbt_len)]
+        pos += nbt_len
+        let acc = xb_nbt.Accounter.with_depth(WSD_MAX_BE_QUOTA, xb_nbt.MAX_DEPTH)
+        let (named, consumed) = try {
+            xb_nbt.decode_named_with(nbt_slice, 0u64, mut acc)?
+        } catch {
+            err => return .Err("corrupt snapshot block entity NBT: ${std.text.show(err)}"),
+        }
+        if consumed != nbt_len || !named.name.is_empty() {
+            return .Err("snapshot block entity NBT has invalid wrapper or trailing bytes")
+        }
+        let (px, py, pz) = ws_validate_be_nbt(named.root)?
+        if px < min_x || px > max_x || py < min_y || py > max_y || pz < min_z || pz > max_z {
+            return .Err("snapshot block entity at ($px, $py, $pz) outside snapshot bounds")
+        }
+        let pkey = xb_math.BlockPos.new(px, py, pz).pack_long()
+        if block_entities.contains(pkey) {
+            return .Err("duplicate snapshot block entity at ($px, $py, $pz)")
+        }
+        block_entities.insert(pkey, move named.root)
+    }
+
+    if pos != uv.len() {
+        return .Err("snapshot payload has trailing unexpected bytes")
+    }
+    .Ok(WorldSnapshotData {
+        owner: move owner,
+        world_key: move world_key,
+        id: move id,
+        dim_min_y,
+        dim_max_y,
+        min_x,
+        min_y,
+        min_z,
+        size_x,
+        size_y,
+        size_z,
+        blocks: move blocks,
+        block_entities: move block_entities,
+    })
+}
+
+priv fn wsd_read_file_bytes(snap_dir: str, file_name: str) -> Result<Vec<u8>, str> needs { std.sys.Fs } {
+    let segs: Vec<str> = [xb_api.own_str(file_name)]
+    let (fd, st) = wimp_open_confined_regular_nofollow(
+        snap_dir,
+        segs.view_of(),
+        WSD_MAX_FILE_BYTES,
+        "world snapshot",
+    )?
+    if st.len < WSD_HEADER_LEN {
+        std.sys.Fs.close_quiet(move fd)
+        return .Err("truncated snapshot file")
+    }
+    let read_res: Result<Vec<u8>, str> = try {
+        .Ok(std.sys.Fs.read_exact_at(fd, 0u64, st.len)?)
+    } catch {
+        err => .Err(wimp_format_io_error("read world snapshot", err)),
+    }
+    std.sys.Fs.close_quiet(move fd)
+    read_res
+}
+
+priv fn wsd_check_no_hash_collision(
+    snap_dir: str,
+    file_name: str,
+    owner: str,
+    world_key: str,
+    id: str,
+) -> Result<(), str> needs { std.sys.Fs } {
+    let raw = wsd_read_file_bytes(snap_dir, file_name)?
+    let (_, uncomp) = match wsd_unpack_and_verify(raw.view_of()) {
+        .Ok(v) => v,
+        .Err(msg) => return .Err("existing snapshot cannot be verified: $msg"),
+    }
+    let uv = uncomp.view_of()
+    let pos: u64 = 0u64
+    let old_owner = match wsd_read_str(uv, mut pos, "owner", MAX_WORLD_SNAPSHOT_KEY_LEN) {
+        .Ok(v) => v,
+        .Err(msg) => return .Err("existing snapshot cannot be verified: $msg"),
+    }
+    let old_world = match wsd_read_str(uv, mut pos, "world key", WSD_MAX_WORLD_KEY_LEN) {
+        .Ok(v) => v,
+        .Err(msg) => return .Err("existing snapshot cannot be verified: $msg"),
+    }
+    let old_id = match wsd_read_str(uv, mut pos, "snapshot id", MAX_WORLD_SNAPSHOT_KEY_LEN) {
+        .Ok(v) => v,
+        .Err(msg) => return .Err("existing snapshot cannot be verified: $msg"),
+    }
+    if old_owner != owner || old_world != world_key || old_id != id {
+        return .Err("snapshot storage key collision")
+    }
+    .Ok(())
+}
+
+/// Atomically writes `snap` to `<world_root>/xb_snapshots/<hash>.xbsnap`.
+priv fn ws_disk_save(srv: ServerState, snap: WorldSnapshotData) -> Result<(), str> needs { std.sys.Fs } {
+    let world_root = wimp_world_root(srv)?
+    let encoded = wsd_encode_snapshot(srv, snap)?
+    let flavor = std.path.host_flavor()
+    wimp_ensure_dir_nofollow(world_root, "world root")?
+    let snap_dir = std.path.join_in(flavor, world_root, WSD_DIR_NAME)
+    wimp_ensure_dir_nofollow(snap_dir, "world snapshots directory")?
+
+    let file_name = ws_disk_filename(snap.owner, snap.world_key, snap.id)
+    let target_path = std.path.join_in(flavor, snap_dir, file_name)
+    if wimp_lstat_opt(target_path, "stat existing snapshot")? is .Some(est) {
+        if est.kind is .Symlink || !(est.kind is .File) {
+            return .Err("refusing symlink or non-regular snapshot target")
+        }
+        wsd_check_no_hash_collision(snap_dir, file_name, snap.owner, snap.world_key, snap.id)?
+    }
+
+    let stage_dir = wimp_create_unique_dir(snap_dir, ".snap.xb-stage", WIMP_STAGE_DIR_MODE, flavor)?
+    let stage_file = std.path.join_in(flavor, stage_dir, file_name)
+    if wimp_write_staged_file(stage_file, encoded.view_of()) is .Err(msg) {
+        wimp_remove_tree_quiet(stage_dir)
+        return .Err(msg)
+    }
+
+    let dir_st_opt = match wimp_lstat_opt(snap_dir, "re-stat world snapshots directory") {
+        .Ok(v) => v,
+        .Err(msg) => {
+            wimp_remove_tree_quiet(stage_dir)
+            return .Err(msg)
+        },
+    }
+    let .Some(dir_st) = dir_st_opt else {
+        wimp_remove_tree_quiet(stage_dir)
+        return .Err("world snapshots directory vanished before commit")
+    }
+    if dir_st.kind is .Symlink || !(dir_st.kind is .Dir) {
+        wimp_remove_tree_quiet(stage_dir)
+        return .Err("refusing symlink or non-directory snapshots root at commit")
+    }
+    let target_st_opt = match wimp_lstat_opt(target_path, "re-stat snapshot target") {
+        .Ok(v) => v,
+        .Err(msg) => {
+            let _ = wimp_remove_tree_quiet(stage_dir)
+            return .Err(msg)
+        },
+    }
+    if target_st_opt is .Some(tst) {
+        if tst.kind is .Symlink || !(tst.kind is .File) {
+            let _ = wimp_remove_tree_quiet(stage_dir)
+            return .Err("refusing symlink or non-regular snapshot target at commit")
+        }
+        if wsd_check_no_hash_collision(snap_dir, file_name, snap.owner, snap.world_key, snap.id) is .Err(msg) {
+            let _ = wimp_remove_tree_quiet(stage_dir)
+            return .Err(msg)
+        }
+    }
+    if wimp_rename(stage_file, target_path, "commit world snapshot") is .Err(msg) {
+        wimp_remove_tree_quiet(stage_dir)
+        return .Err(msg)
+    }
+    wimp_remove_tree_quiet(stage_dir)
+    .Ok(())
+}
+
+/// Loads and strictly validates a persisted snapshot matching `(owner, world_key, id)`.
+priv fn ws_disk_load(
+    srv: ServerState,
+    owner: str,
+    world_key: str,
+    id: str,
+) -> Result<WorldSnapshotData, str> needs { std.sys.Fs } {
+    let world_root = wimp_world_root(srv)?
+    let flavor = std.path.host_flavor()
+    let .Some(rst) = wimp_lstat_opt(world_root, "stat world root")? else {
+        return .Err("snapshot not found: $id")
+    }
+    if rst.kind is .Symlink || !(rst.kind is .Dir) {
+        return .Err("refusing symlink or non-directory world root")
+    }
+    let snap_dir = std.path.join_in(flavor, world_root, WSD_DIR_NAME)
+    let .Some(dst) = wimp_lstat_opt(snap_dir, "stat world snapshots directory")? else {
+        return .Err("snapshot not found: $id")
+    }
+    if dst.kind is .Symlink || !(dst.kind is .Dir) {
+        return .Err("refusing symlink or non-directory snapshots root")
+    }
+    let file_name = ws_disk_filename(owner, world_key, id)
+    let target_path = std.path.join_in(flavor, snap_dir, file_name)
+    let .Some(fst) = wimp_lstat_opt(target_path, "stat world snapshot")? else {
+        return .Err("snapshot not found: $id")
+    }
+    if fst.kind is .Symlink || !(fst.kind is .File) {
+        return .Err("refusing symlink or non-regular snapshot file")
+    }
+    let raw = wsd_read_file_bytes(snap_dir, file_name)?
+    wsd_decode_snapshot(srv, raw.view_of(), owner, world_key, id)
+}

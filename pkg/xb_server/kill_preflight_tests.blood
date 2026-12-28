@@ -1,0 +1,133 @@
+/// Focused regression tests for operator `/kill` routing through the
+/// pre-commit player damage path (`generic_kill` / `.Void`).
+namespace xb_server
+
+priv layer HotLoader.KillPreflightRules: xb_plugins.HotLoader {
+    fn open(_path: str) -> u64 { 741u64 }
+    fn abi_version(_lib: u64) -> u32 { xb_api.HOT_ABI_VERSION }
+    fn resolve_on_event(_lib: u64) -> u64 { 741u64 }
+    fn invoke_on_event(_fn_ptr: u64, ctx_handle: u64) -> i32 {
+        std.hot.with_box_mut<xb_api.HotPluginContext, i32>(ctx_handle) { mut ctx =>
+            if ctx.event_kind != xb_api.HOT_EVENT_PLAYER_DAMAGE {
+                return xb_api.HOT_RET_ALLOW
+            }
+            if ctx.text_arg == "generic_kill" {
+                if ctx.actor_name == "Vetoed" {
+                    ctx.cancel_event = true
+                } else if ctx.actor_name == "Zeroed" {
+                    ctx.float_arg = 0.0
+                } else if ctx.actor_name == "HealedThenKill" {
+                    ctx.emit_set_health(ctx.actor_id, 15.0f32, 20)
+                }
+            }
+            xb_api.HOT_RET_ALLOW
+        }
+    }
+    fn invoke_unguarded(_fn_ptr: u64, _ctx_handle: u64) -> i32 { xb_api.HOT_RET_ALLOW }
+    fn close(_lib: u64) -> i32 { 0i32 }
+    fn last_error() -> str { "" }
+}
+
+priv fn kp_stage_player(mut srv: ServerState, conn_raw: u64, resistance_amp: Option<u8>, gm: xb_player.GameMode) {
+    if srv.sessions.remove(conn_raw) is .Some(s) {
+        s.vitals.gamemode = gm
+        s.vitals.dead = false
+        s.vitals.health = 20.0f32
+        s.vitals.max_health = 20.0f32
+        s.vitals.absorption = 0.0f32
+        s.hurt_invuln_ticks = 0u8
+        s.last_hurt_raw = 0.0f32
+        if resistance_amp is .Some(amp) {
+            xb_player.apply(mut s.vitals.effects, xb_player.EffectInstance.new(.Resistance, amp, 200))
+        }
+        sync_session_to_entity_table(mut srv, s)
+        srv.sessions.insert(conn_raw, move s)
+    } else {
+        assert false
+    }
+}
+
+priv fn kp_is_dead(srv: ServerState, conn_raw: u64) -> bool {
+    match srv.sessions.get_view(conn_raw) {
+        .Some(s) => s.vitals.dead,
+        .None => false,
+    }
+}
+
+priv fn kp_hp(srv: ServerState, conn_raw: u64) -> f32 {
+    match srv.sessions.get_view(conn_raw) {
+        .Some(s) => s.vitals.health,
+        .None => -1.0f32,
+    }
+}
+
+test "kill preflight: guest veto and zero-edit protect player with Resistance without death or item loss" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs, HotLoader.KillPreflightRules, xb_net.NetTransport.Loopback(hub_lay) } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        let (loaded, _) = handle_rcon_command(mut srv, "xload kp sim://kp.so")
+        assert loaded == "Loaded plugin kp from sim://kp.so"
+
+        let vetoed = join_offline_player(mut srv, hub, "Vetoed")
+        let zeroed = join_offline_player(mut srv, hub, "Zeroed")
+        kp_stage_player(mut srv, vetoed.raw, .Some(255u8), .Adventure)
+        kp_stage_player(mut srv, zeroed.raw, .Some(255u8), .Adventure)
+        let _ = test_drain_packets(hub, vetoed)
+        let _ = test_drain_packets(hub, zeroed)
+
+        let (r1, stop1) = handle_rcon_command(mut srv, "kill Vetoed")
+        assert !stop1 && r1 == "Killed Vetoed"
+        assert !kp_is_dead(srv, vetoed.raw) && kp_hp(srv, vetoed.raw) == 20.0f32
+
+        let (r2, stop2) = handle_rcon_command(mut srv, "kill Zeroed")
+        assert !stop2 && r2 == "Killed Zeroed"
+        assert !kp_is_dead(srv, zeroed.raw) && kp_hp(srv, zeroed.raw) == 20.0f32
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "kill preflight: unprotected player with Resistance dies with generic_kill death message" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs, HotLoader.KillPreflightRules, xb_net.NetTransport.Loopback(hub_lay) } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        let (loaded, _) = handle_rcon_command(mut srv, "xload kp sim://kp.so")
+        assert loaded == "Loaded plugin kp from sim://kp.so"
+
+        let victim = join_offline_player(mut srv, hub, "Victim")
+        kp_stage_player(mut srv, victim.raw, .Some(255u8), .Survival)
+        let _ = test_drain_packets(hub, victim)
+
+        let (reply, stop) = handle_rcon_command(mut srv, "kill Victim")
+        assert !stop && reply == "Killed Victim"
+        assert kp_is_dead(srv, victim.raw)
+        let chats = pwr_decode_system_chats(test_drain_packets(hub, victim))
+        assert chats.len() == 1u64 && chats[0] == "death.attack.genericKill:Victim"
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "kill preflight: unprotected kill without plugins bypasses Resistance, Creative, and i-frames" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        let target = join_offline_player(mut srv, hub, "Target")
+        kp_stage_player(mut srv, target.raw, .Some(255u8), .Creative)
+        if srv.sessions.remove(target.raw) is .Some(s) {
+            s.hurt_invuln_ticks = 20u8
+            s.last_hurt_raw = 6.0f32
+            srv.sessions.insert(target.raw, move s)
+        }
+        let _ = test_drain_packets(hub, target)
+
+        let (reply, stop) = handle_rcon_command(mut srv, "kill Target")
+        assert !stop && reply == "Killed Target"
+        assert kp_is_dead(srv, target.raw)
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}

@@ -1,0 +1,179 @@
+/// Structured proxy chat messages, backend disconnect reason extraction,
+/// and CommandSuggestions wire encoding helpers.
+namespace xb_proxy_core
+
+pub const CANON_PLAY_S2C_COMMAND_SUGGESTIONS: u16 = 20
+
+pub fn proxy_hub_denied_text() -> str {
+    "&c[北辰] &7No tienes permiso para &e/hub&7."
+}
+
+pub fn proxy_hub_switch_text(target: str) -> str {
+    "&a[北辰] &7Volviendo a &e$target&7..."
+}
+
+pub fn proxy_command_denied_text(cmd: str) -> str {
+    let clean = xb_proxy_addons.strip_command_namespace(cmd)
+    let canon = xb_proxy_addons.canonical_command_name(clean)
+    if canon == "hub" {
+        proxy_hub_denied_text()
+    } else if canon == "list" {
+        "&c[北辰] &7No tienes permiso para &e/glist&7."
+    } else if canon == "viaver" {
+        "&c[北辰] &7No tienes permiso para &e/viaver&7."
+    } else {
+        "&c[北辰] &7No tienes permiso para &e/$clean&7."
+    }
+}
+
+/// Sends a legacy-colored proxy message as a structured JSON/NBT text component
+/// (Network NBT for protocol 765+, JSON string for 763..=764).
+pub fn send_proxy_formatted_chat(state: ServerState, mut c: ClientConn, legacy_msg: str) -> bool needs { xb_ossl.Ossl } {
+    send_raw_json_chat_mapped(state, mut c, motd_component_json(legacy_msg))
+}
+
+priv fn flatten_nbt_text(v: xb_via.NbtVal, mut out: str, depth: u64) {
+    if depth > 64u64 {
+        return
+    }
+    if xb_via.nbt_as_str(v) is .Some(s) {
+        out.push(s)
+        return
+    }
+    if v is .List(_) {
+        if xb_via.nbt_list_items(v) is .Some(items) {
+            for i in 0u64..items.len() {
+                flatten_nbt_text(items[i], mut out, depth + 1u64)
+            }
+        }
+        return
+    }
+    if v is .Comp(entries) {
+        // Network NBT makes a list homogeneous by wrapping primitives in
+        // an anonymous one-field compound. Preserve those siblings, too.
+        if entries.len() == 1u64 && entries[0].0.is_empty() {
+            flatten_nbt_text(entries[0].1, mut out, depth + 1u64)
+            return
+        }
+        let handled = false
+        if xb_via.nbt_comp_lookup(v, "text") is .Some(tv) {
+            if xb_via.nbt_as_str(tv) is .Some(t) {
+                out.push(t)
+                handled = true
+            }
+        }
+        if !handled {
+            if xb_via.nbt_comp_lookup(v, "fallback") is .Some(fv) {
+                if xb_via.nbt_as_str(fv) is .Some(fb) {
+                    out.push(fb)
+                    handled = true
+                }
+            }
+        }
+        if !handled {
+            if xb_via.nbt_comp_lookup(v, "translate") is .Some(trv) {
+                if xb_via.nbt_as_str(trv) is .Some(tr) {
+                    let has_with = false
+                    if xb_via.nbt_comp_lookup(v, "with") is .Some(wv) {
+                        if xb_via.nbt_list_items(wv) is .Some(items) {
+                            has_with = true
+                            let args: Vec<str> = Vec.with_capacity(items.len())
+                            for i in 0u64..items.len() {
+                                let part = ""
+                                flatten_nbt_text(items[i], mut part, depth + 1u64)
+                                args.push(part)
+                            }
+                            if tr.contains("%") {
+                                format_translate_template(tr, args, mut out)
+                            } else {
+                                out.push(tr)
+                                for i in 0u64..args.len() {
+                                    if args[i].len() > 0u64 {
+                                        out.push(" ")
+                                        out.push(args[i].clone())
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if !has_with {
+                        out.push(tr)
+                    }
+                }
+            }
+        }
+        if xb_via.nbt_comp_lookup(v, "extra") is .Some(ev) {
+            if xb_via.nbt_list_items(ev) is .Some(items) {
+                for i in 0u64..items.len() {
+                    flatten_nbt_text(items[i], mut out, depth + 1u64)
+                }
+            }
+        }
+    }
+}
+
+/// Extracts plain text from a Play/Configuration Disconnect packet body in `proto`'s
+/// wire encoding (nameless Network NBT for 765+, JSON string for <765).
+pub fn extract_disconnect_reason(body: [u8], proto: i32) -> str {
+    let out = ""
+    if proto >= 765 {
+        let r = xb_via.Reader.new(body)
+        if xb_via.nbt_read(mut r, true) is .Some(tag) {
+            flatten_nbt_text(tag, mut out, 0u64)
+        }
+    } else if read_string(body, 0u64, 32767u64) is .Some((raw, _)) {
+        out = extract_plain_text_from_json(raw)
+    }
+    let trimmed = out.trim()
+    if trimmed.is_empty() {
+        "Disconnected by server."
+    } else {
+        trimmed.clone()
+    }
+}
+
+pub fn utf16_len(s: str) -> i32 {
+    let n: u64 = 0
+    for c in s.chars() {
+        n += if c > 0xFFFFu32 { 2u64 } else { 1u64 }
+    }
+    n.to_i32()
+}
+
+/// Resolves the clientbound `CommandSuggestions` raw packet ID for `proto` without
+/// fabricating IDs for out-of-range protocols or suppressed mapping archives.
+pub fn command_suggestions_raw_id(state: ServerState, proto: i32) -> Option<i32> {
+    if proto < 763 || proto > 779 {
+        return .None
+    }
+    match canon_to_raw_id(state, 2u8, true, proto, CANON_PLAY_S2C_COMMAND_SUGGESTIONS) {
+        .Some(v) => .Some(v),
+        .None => match state.maps {
+            .Some(_) => .None,
+            .None => if proto == 778 || proto == 779 { .Some(16) } else { .None },
+        },
+    }
+}
+
+pub fn send_command_suggestions(
+    state: ServerState,
+    mut c: ClientConn,
+    tx_id: i32,
+    start: i32,
+    length: i32,
+    suggestions: [str],
+) -> bool needs { xb_ossl.Ossl } {
+    let .Some(sugg_id) = command_suggestions_raw_id(state, c.proto) else {
+        return false
+    }
+    let out = std.bytes.Bytes.with_capacity(32u64 + suggestions.len() * 16u64)
+    write_varint(mut out, tx_id)
+    write_varint(mut out, start)
+    write_varint(mut out, length)
+    write_varint(mut out, suggestions.len().to_i32())
+    for i in 0u64..suggestions.len() {
+        write_string(mut out, suggestions[i].clone())
+        out.push_byte(0u8)
+    }
+    send_packet_to_client(mut c, sugg_id, out.view_of())
+}

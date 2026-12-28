@@ -1,0 +1,415 @@
+/// Bounded bidirectional `PlayerInfoUpdate` translator for Java 763..779.
+/// Downgrades action masks and omits unsupported fields at exact protocol
+/// cutovers (`0x40` `UPDATE_LIST_ORDER` added in 1.21.2 / 768; `0x80`
+/// `UPDATE_HAT` added in 1.21.4 / 769), rewrites `UPDATE_DISPLAY_NAME`
+/// semantically across JSON/camelCase-NBT/snake_case-NBT regimes, validates
+/// action-only no-op and malformed payloads safely, and passes compatible
+/// packets through without needless decoding or intermediate copies.
+namespace xb_via
+
+pub const PLAY_S2C_PLAYER_INFO_REMOVE: u16 = 75u16
+pub const PLAY_S2C_PLAYER_INFO_UPDATE: u16 = 76u16
+
+pub const PI_ADD_PLAYER: u8 = 0x01u8
+pub const PI_INITIALIZE_CHAT: u8 = 0x02u8
+pub const PI_UPDATE_GAME_MODE: u8 = 0x04u8
+pub const PI_UPDATE_LISTED: u8 = 0x08u8
+pub const PI_UPDATE_LATENCY: u8 = 0x10u8
+pub const PI_UPDATE_DISPLAY_NAME: u8 = 0x20u8
+pub const PI_UPDATE_LIST_ORDER: u8 = 0x40u8
+pub const PI_UPDATE_HAT: u8 = 0x80u8
+
+pub const PI_MASK_PRE_1_21_2: u8 = 0x3Fu8
+pub const PI_MASK_1_21_2: u8 = 0x7Fu8
+pub const PI_MASK_1_21_4_PLUS: u8 = 0xFFu8
+
+pub const PI_MAX_ENTRIES: u64 = 4096u64
+pub const PI_MAX_USERNAME_UNITS: u64 = 16u64
+pub const PI_MAX_PROPERTIES: u64 = 64u64
+pub const PI_MAX_PROP_NAME_UNITS: u64 = 64u64
+pub const PI_MAX_PROP_VALUE_UNITS: u64 = 32_767u64
+pub const PI_MAX_PROP_SIG_UNITS: u64 = 1_024u64
+pub const PI_MAX_CHAT_PUBKEY_BYTES: u64 = 512u64
+pub const PI_MAX_CHAT_SIG_BYTES: u64 = 4096u64
+
+pub struct PlayerInfoProperty {
+    pub name: str,
+    pub value: str,
+    pub signature: Option<str>,
+}
+
+pub struct PlayerInfoProfile {
+    pub uuid: Vec<u8>,
+    pub name: str,
+    pub properties: Vec<PlayerInfoProperty>,
+}
+
+pub struct PlayerInfoChatSession {
+    pub session_id: Vec<u8>,
+    pub expires_at: i64,
+    pub public_key: Vec<u8>,
+    pub key_signature: Vec<u8>,
+}
+
+pub struct PlayerInfoEntry {
+    pub uuid: Vec<u8>,
+    pub profile: Option<PlayerInfoProfile>,
+    pub chat_session: Option<Option<PlayerInfoChatSession>>,
+    pub game_mode: Option<i32>,
+    pub listed: Option<bool>,
+    pub latency: Option<i32>,
+    pub display_name: Option<Option<TVal>>,
+    pub list_order: Option<i32>,
+    pub show_hat: Option<bool>,
+}
+
+pub struct PlayerInfoUpdate {
+    pub actions: u8,
+    pub entries: Vec<PlayerInfoEntry>,
+}
+
+/// Supported `PlayerInfoUpdate` action bitmask for protocol `ver`:
+/// - `<= 767` (1.20.1..=1.21.1): `0x3F` (no `LIST_ORDER`, no `HAT`)
+/// - `768` (1.21.2..=1.21.3): `0x7F` (adds `LIST_ORDER`, no `HAT`)
+/// - `>= 769` (1.21.4..=26.4.1): `0xFF` (adds `HAT`)
+pub fn player_info_action_mask(ver: u32) -> u8 {
+    if ver <= P_1_21 {
+        PI_MASK_PRE_1_21_2
+    } else if ver == P_1_21_2 {
+        PI_MASK_1_21_2
+    } else {
+        PI_MASK_1_21_4_PLUS
+    }
+}
+
+/// True when `src_mask` requires action-mask downgrade or display-name text
+/// rewrite between `src` and `dst`. Avoids decoding or copying modern packets
+/// when all present actions are supported and no display component changes.
+pub fn player_info_needs_rewrite(src_mask: u8, src: u32, dst: u32) -> bool {
+    if src == dst {
+        return false
+    }
+    let dst_supported = player_info_action_mask(dst)
+    if (src_mask & dst_supported) != src_mask {
+        return true
+    }
+    (src_mask & PI_UPDATE_DISPLAY_NAME) != 0u8 && needs_text_rewrite(src, dst)
+}
+
+priv fn pi_read_bool_strict(mut r: Reader) -> Option<bool> {
+    let b = r.read_u8()?
+    if b == 0u8 {
+        .Some(false)
+    } else if b == 1u8 {
+        .Some(true)
+    } else {
+        .None
+    }
+}
+
+priv fn pi_copy_slice(xs: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(xs.len())
+    out.push_bytes(xs)
+    out
+}
+
+priv fn pi_valid_property(prop: PlayerInfoProperty) -> bool {
+    if utf16_units(prop.name) > PI_MAX_PROP_NAME_UNITS {
+        return false
+    }
+    if utf16_units(prop.value) > PI_MAX_PROP_VALUE_UNITS {
+        return false
+    }
+    if prop.signature is .Some(sig) {
+        if utf16_units(sig) > PI_MAX_PROP_SIG_UNITS {
+            return false
+        }
+    }
+    true
+}
+
+priv fn pi_decode_profile(mut r: Reader, uuid: [u8]) -> Option<PlayerInfoProfile> {
+    let name = r.read_str(PI_MAX_USERNAME_UNITS)?
+    let n_props = r.read_count(PI_MAX_PROPERTIES)?
+    let props: Vec<PlayerInfoProperty> = Vec.with_capacity(bounded_cap(n_props.to_u64(), r.remaining(), 3u64))
+    for _ in 0u64..n_props.to_u64() {
+        let pname = r.read_str(PI_MAX_PROP_NAME_UNITS)?
+        let pvalue = r.read_str(PI_MAX_PROP_VALUE_UNITS)?
+        let has_sig = pi_read_bool_strict(mut r)?
+        let sig: Option<str> = if has_sig {
+            .Some(r.read_str(PI_MAX_PROP_SIG_UNITS)?)
+        } else {
+            .None
+        }
+        props.push(PlayerInfoProperty { name: pname, value: pvalue, signature: sig })
+    }
+    .Some(PlayerInfoProfile {
+        uuid: pi_copy_slice(uuid),
+        name,
+        properties: props,
+    })
+}
+
+priv fn pi_decode_chat_session(mut r: Reader) -> Option<Option<PlayerInfoChatSession>> {
+    let has_chat = pi_read_bool_strict(mut r)?
+    if !has_chat {
+        return .Some(.None)
+    }
+    let session_id = r.read_uuid_bytes()?
+    let expires_at = r.read_i64()?
+    let public_key = pi_copy_slice(r.read_byte_array(PI_MAX_CHAT_PUBKEY_BYTES)?)
+    let key_signature = pi_copy_slice(r.read_byte_array(PI_MAX_CHAT_SIG_BYTES)?)
+    .Some(.Some(PlayerInfoChatSession {
+        session_id,
+        expires_at,
+        public_key,
+        key_signature,
+    }))
+}
+
+priv fn pi_decode_display_name(mut r: Reader, src: u32) -> Option<Option<TVal>> {
+    let has_name = pi_read_bool_strict(mut r)?
+    if !has_name {
+        return .Some(.None)
+    }
+    .Some(.Some(read_text_ver(mut r, src)?))
+}
+
+/// Strictly decodes a `PlayerInfoUpdate` body for protocol `src` into its
+/// semantic representation. Rejects unsupported source action bits, non-boolean
+/// flags, oversized counts/fields, truncated entries, and trailing bytes.
+pub fn decode_player_info_update(body: [u8], src: u32) -> Option<PlayerInfoUpdate> {
+    if body.len() == 0u64 {
+        return .None
+    }
+    let r = Reader.new(body)
+    let actions = r.read_u8()?
+    let src_supported = player_info_action_mask(src)
+    if (actions & src_supported) != actions {
+        return .None
+    }
+    let count = r.read_count(PI_MAX_ENTRIES)?
+    let entries: Vec<PlayerInfoEntry> = Vec.with_capacity(bounded_cap(count.to_u64(), r.remaining(), 16u64))
+    for _ in 0u64..count.to_u64() {
+        let uuid = r.read_uuid_bytes()?
+        let profile: Option<PlayerInfoProfile> = if (actions & PI_ADD_PLAYER) != 0u8 {
+            .Some(pi_decode_profile(mut r, uuid.view_of())?)
+        } else {
+            .None
+        }
+        let chat_session: Option<Option<PlayerInfoChatSession>> = if (actions & PI_INITIALIZE_CHAT) != 0u8 {
+            .Some(pi_decode_chat_session(mut r)?)
+        } else {
+            .None
+        }
+        let game_mode: Option<i32> = if (actions & PI_UPDATE_GAME_MODE) != 0u8 {
+            .Some(r.read_varint()?)
+        } else {
+            .None
+        }
+        let listed: Option<bool> = if (actions & PI_UPDATE_LISTED) != 0u8 {
+            .Some(pi_read_bool_strict(mut r)?)
+        } else {
+            .None
+        }
+        let latency: Option<i32> = if (actions & PI_UPDATE_LATENCY) != 0u8 {
+            .Some(r.read_varint()?)
+        } else {
+            .None
+        }
+        let display_name: Option<Option<TVal>> = if (actions & PI_UPDATE_DISPLAY_NAME) != 0u8 {
+            .Some(pi_decode_display_name(mut r, src)?)
+        } else {
+            .None
+        }
+        let list_order: Option<i32> = if (actions & PI_UPDATE_LIST_ORDER) != 0u8 {
+            .Some(r.read_varint()?)
+        } else {
+            .None
+        }
+        let show_hat: Option<bool> = if (actions & PI_UPDATE_HAT) != 0u8 {
+            .Some(pi_read_bool_strict(mut r)?)
+        } else {
+            .None
+        }
+        entries.push(PlayerInfoEntry {
+            uuid,
+            profile,
+            chat_session,
+            game_mode,
+            listed,
+            latency,
+            display_name,
+            list_order,
+            show_hat,
+        })
+    }
+    if !r.is_empty() {
+        return .None
+    }
+    .Some(PlayerInfoUpdate { actions, entries })
+}
+
+/// Encodes `msg` for target protocol `dst` (converting any `display_name`
+/// component from `src` to `dst`), masking `msg.actions` down to `dst`'s
+/// supported bits and omitting unsupported fields from every entry.
+/// Returns `.Some([])` when `dst_mask == 0` (action-only no-op).
+pub fn encode_player_info_update(msg: PlayerInfoUpdate, src: u32, dst: u32) -> Option<Vec<u8>> {
+    if msg.entries.len() > PI_MAX_ENTRIES {
+        return .None
+    }
+    let dst_mask = msg.actions & player_info_action_mask(dst)
+    if dst_mask == 0u8 {
+        let empty: Vec<u8> = []
+        return .Some(empty)
+    }
+    let out = std.bytes.Bytes.with_capacity(16u64 + msg.entries.len() * 32u64)
+    out.push_byte(dst_mask)
+    push_varint(mut out, msg.entries.len().to_i32())
+    for i in 0u64..msg.entries.len() {
+        let entry = msg.entries[i].clone()
+        if entry.uuid.len() != 16u64 {
+            return .None
+        }
+        out.push_bytes(entry.uuid.view_of())
+        if (dst_mask & PI_ADD_PLAYER) != 0u8 {
+            let .Some(prof) = entry.profile else { return .None }
+            if utf16_units(prof.name) > PI_MAX_USERNAME_UNITS || prof.properties.len() > PI_MAX_PROPERTIES {
+                return .None
+            }
+            push_str(mut out, prof.name)
+            push_varint(mut out, prof.properties.len().to_i32())
+            for j in 0u64..prof.properties.len() {
+                let prop = prof.properties[j].clone()
+                if !pi_valid_property(prop.clone()) {
+                    return .None
+                }
+                push_str(mut out, prop.name)
+                push_str(mut out, prop.value)
+                match prop.signature {
+                    .None => { push_bool(mut out, false) },
+                    .Some(sig) => {
+                        push_bool(mut out, true)
+                        push_str(mut out, sig)
+                    },
+                }
+            }
+        }
+        if (dst_mask & PI_INITIALIZE_CHAT) != 0u8 {
+            let .Some(opt_cs) = entry.chat_session else { return .None }
+            match opt_cs {
+                .None => { push_bool(mut out, false) },
+                .Some(cs) => {
+                    if cs.session_id.len() != 16u64
+                        || cs.public_key.len() > PI_MAX_CHAT_PUBKEY_BYTES
+                        || cs.key_signature.len() > PI_MAX_CHAT_SIG_BYTES {
+                        return .None
+                    }
+                    push_bool(mut out, true)
+                    out.push_bytes(cs.session_id.view_of())
+                    push_i64(mut out, cs.expires_at)
+                    push_byte_array(mut out, cs.public_key.view_of())
+                    push_byte_array(mut out, cs.key_signature.view_of())
+                },
+            }
+        }
+        if (dst_mask & PI_UPDATE_GAME_MODE) != 0u8 {
+            let .Some(gm) = entry.game_mode else { return .None }
+            push_varint(mut out, gm)
+        }
+        if (dst_mask & PI_UPDATE_LISTED) != 0u8 {
+            let .Some(listed) = entry.listed else { return .None }
+            push_bool(mut out, listed)
+        }
+        if (dst_mask & PI_UPDATE_LATENCY) != 0u8 {
+            let .Some(lat) = entry.latency else { return .None }
+            push_varint(mut out, lat)
+        }
+        if (dst_mask & PI_UPDATE_DISPLAY_NAME) != 0u8 {
+            let .Some(opt_dn) = entry.display_name else { return .None }
+            match opt_dn {
+                .None => { push_bool(mut out, false) },
+                .Some(tv) => {
+                    push_bool(mut out, true)
+                    let rewritten = translate_text_val(tv, src, dst)
+                    write_text_ver(mut out, rewritten, dst)?
+                },
+            }
+        }
+        if (dst_mask & PI_UPDATE_LIST_ORDER) != 0u8 {
+            let .Some(ord) = entry.list_order else { return .None }
+            push_varint(mut out, ord)
+        }
+        if (dst_mask & PI_UPDATE_HAT) != 0u8 {
+            let .Some(hat) = entry.show_hat else { return .None }
+            push_bool(mut out, hat)
+        }
+    }
+    .Some(finish(move out))
+}
+
+/// Translates a `PlayerInfoUpdate` body from `src` to `dst`.
+/// Returns `.None` on malformed input, `.Some([])` when no actions remain for
+/// `dst` (after validating the full source body), and `.Some(bytes)` otherwise.
+pub fn translate_player_info_update_body(body: [u8], src: u32, dst: u32) -> Option<Vec<u8>> {
+    if body.len() == 0u64 {
+        return .None
+    }
+    let src_mask = body[0]
+    if (src_mask & player_info_action_mask(src)) != src_mask {
+        return .None
+    }
+    if src_mask == 0u8 {
+        let _ = decode_player_info_update(body, src)?
+        if needs_text_rewrite(src, dst) {
+            let empty: Vec<u8> = []
+            return .Some(empty)
+        }
+        return .Some(pi_copy_slice(body))
+    }
+    if !player_info_needs_rewrite(src_mask, src, dst) {
+        if needs_text_rewrite(src, dst) {
+            let _ = decode_player_info_update(body, src)?
+        }
+        return .Some(pi_copy_slice(body))
+    }
+    let parsed = decode_player_info_update(body, src)?
+    encode_player_info_update(parsed, src, dst)
+}
+
+/// Translates a `PlayerInfoUpdate` packet for `dst_id` without allocating an
+/// intermediate copy of `body` when no mask downgrade or display-name rewrite
+/// is needed. Returns `.None` on malformed input and `.Some([])` on no-op drop.
+pub fn translate_player_info_update(
+    dst_id: i32,
+    body: [u8],
+    src: u32,
+    dst: u32,
+) -> Option<Vec<Vec<u8>>> {
+    if body.len() == 0u64 {
+        return .None
+    }
+    let src_mask = body[0]
+    if (src_mask & player_info_action_mask(src)) != src_mask {
+        return .None
+    }
+    if src_mask == 0u8 {
+        let _ = decode_player_info_update(body, src)?
+        if needs_text_rewrite(src, dst) {
+            return .Some(empty_vec())
+        }
+        return .Some(one_packet(dst_id, body))
+    }
+    if !player_info_needs_rewrite(src_mask, src, dst) {
+        if needs_text_rewrite(src, dst) {
+            let _ = decode_player_info_update(body, src)?
+        }
+        return .Some(one_packet(dst_id, body))
+    }
+    let parsed = decode_player_info_update(body, src)?
+    let out = encode_player_info_update(parsed, src, dst)?
+    if out.len() == 0u64 {
+        return .Some(empty_vec())
+    }
+    .Some(one_packet(dst_id, out.view_of()))
+}

@@ -1,0 +1,226 @@
+/// Authoritative owner-scoped chiseled bookshelf read/write operations for
+/// `WorldEditOp.ShelfRead` and `WorldEditOp.ShelfWrite`.
+///
+/// Reply contract (published to owner-only runtime input key `host.shelf.<request>`):
+/// - Success: six ordered slot strings (`slot 0..5`) separated by `'\n'` (5 separators),
+///   each encoded by `plugin_stack_encode` (`""` for an empty slot).
+/// - Failure: `error:<reason>` (single-line sanitized error message).
+///
+/// All operations resolve the named world authoritatively, swap into that dimension for
+/// the duration of the call, fail closed on invalid coordinates, unloaded chunks, wrong
+/// block types, invalid slots, invalid stack strings, or non-bookshelf items, and update
+/// `slot_<n>_occupied` block properties, chunk dirty flags, and viewer broadcasts.
+namespace xb_server
+
+pub const SHELF_SLOT_COUNT: i32 = 6
+
+priv fn shelf_is_valid_coords(srv: ServerState, x: i32, y: i32, z: i32) -> Result<(), str> {
+    if x < -MAX_WORLD_COORD || x > MAX_WORLD_COORD {
+        return .Err("shelf x coordinate out of world limits")
+    }
+    if z < -MAX_WORLD_COORD || z > MAX_WORLD_COORD {
+        return .Err("shelf z coordinate out of world limits")
+    }
+    let min_y = srv.light.min_y()
+    let max_y = srv.light.max_y()
+    if y < min_y || y >= max_y {
+        return .Err("shelf y coordinate out of world limits")
+    }
+    .Ok(())
+}
+
+priv fn shelf_encode_slots(
+    srv: ServerState,
+    slots: [xb_menu.ItemStack],
+) -> Result<str, str> {
+    let out = std.bytes.Bytes.with_capacity(64u64)
+    for i in 0..SHELF_SLOT_COUNT {
+        if i > 0 {
+            out.push_byte(10u8)
+        }
+        let ui = i.to_u64()
+        if ui < slots.len() {
+            let .Some(encoded) = plugin_stack_encode(srv, slots[ui]) else {
+                return .Err("failed to encode shelf slot $i")
+            }
+            out.push_str(encoded)
+        }
+    }
+    .Ok(out.into_str_lossy())
+}
+
+priv fn shelf_encode_empty_slots() -> str {
+    "\n\n\n\n\n"
+}
+
+priv fn shelf_read_active(
+    srv: ServerState,
+    x: i32,
+    y: i32,
+    z: i32,
+) -> Result<str, str> {
+    shelf_is_valid_coords(srv, x, y, z)?
+    let pos = xb_math.BlockPos.new(x, y, z)
+    if !srv.world.contains_chunk(pos.chunk_pos()) {
+        return .Err("chunk not loaded at ($x, $y, $z)")
+    }
+    let state = srv.world.get_block(pos)
+    if s6_block_name_for_state(srv, state) != "minecraft:chiseled_bookshelf" {
+        return .Err("block is not a chiseled bookshelf")
+    }
+    match srv.stage6.block_entities.get_view(pos) {
+        .Some(.ChiseledBookshelf(b)) => shelf_encode_slots(srv, b.slots.view_of()),
+        .Some(_) => .Err("block entity is not a chiseled bookshelf"),
+        .None => .Ok(shelf_encode_empty_slots()),
+    }
+}
+
+priv fn shelf_apply_occupied_props(
+    srv: ServerState,
+    initial_state: u32,
+    slots: [xb_menu.ItemStack],
+) -> u32 {
+    let next_state = initial_state
+    for i in 0..SHELF_SLOT_COUNT {
+        let ui = i.to_u64()
+        let occupied = ui < slots.len() && !xb_menu.is_empty(slots[ui])
+        let val = if occupied { "true" } else { "false" }
+        let key = "slot_${i}_occupied"
+        if s6_state_with_prop(srv, next_state, key, val) is .Some(updated) {
+            next_state = updated
+        }
+    }
+    next_state
+}
+
+priv fn shelf_write_active(
+    mut srv: ServerState,
+    x: i32,
+    y: i32,
+    z: i32,
+    slot: i32,
+    stack_str: str,
+) -> Result<str, str> needs { xb_net.NetTransport } {
+    if slot < 0 || slot >= SHELF_SLOT_COUNT {
+        return .Err("shelf slot must be in 0..5")
+    }
+    shelf_is_valid_coords(srv, x, y, z)?
+    let pos = xb_math.BlockPos.new(x, y, z)
+    if !srv.world.contains_chunk(pos.chunk_pos()) {
+        return .Err("chunk not loaded at ($x, $y, $z)")
+    }
+    let state = srv.world.get_block(pos)
+    if s6_block_name_for_state(srv, state) != "minecraft:chiseled_bookshelf" {
+        return .Err("block is not a chiseled bookshelf")
+    }
+    let next_stack: xb_menu.ItemStack = if stack_str.is_empty() {
+        xb_menu.ItemStack.empty()
+    } else {
+        let .Some(decoded) = plugin_stack_decode(srv, stack_str) else {
+            return .Err("invalid shelf item stack")
+        }
+        if decoded.count != 1u8 {
+            return .Err("shelf slot requires stack count 1")
+        }
+        if !uo_item_tag_has(srv, "minecraft:bookshelf_books", decoded.item_id) {
+            return .Err("item is not allowed in chiseled bookshelf")
+        }
+        move decoded
+    }
+
+    let next_slots: Vec<xb_menu.ItemStack> = Vec.with_capacity(SHELF_SLOT_COUNT.to_u64())
+    let extra: xb_nbt.NbtCompound = xb_nbt.NbtCompound.new()
+    match srv.stage6.block_entities.get_view(pos) {
+        .Some(.ChiseledBookshelf(b)) => {
+            for i in 0u64..b.slots.len() {
+                next_slots.push(xb_menu.clone_stack(b.slots[i]))
+            }
+            extra = xb_nbt.clone_compound(b.extra)
+        },
+        .Some(_) => return .Err("block entity is not a chiseled bookshelf"),
+        .None => {},
+    }
+    while next_slots.len() < SHELF_SLOT_COUNT.to_u64() {
+        next_slots.push(xb_menu.ItemStack.empty())
+    }
+    next_slots[slot.to_u64()] = move next_stack
+
+    let encoded_res = shelf_encode_slots(srv, next_slots.view_of())?
+
+    let bnew = xb_block_entities.BookshelfBe {
+        slots: move next_slots,
+        last_interacted_slot: slot,
+        extra: move extra,
+    }
+    let next_state = shelf_apply_occupied_props(srv, state, bnew.slots.view_of())
+    srv.stage6.block_entities.insert(pos, xb_block_entities.BlockEntity.ChiseledBookshelf(move bnew))
+    stage6_mark_chunk_dirty(mut srv, pos.chunk_pos())
+    if next_state != state {
+        let _ = pr_set_block_diff(mut srv, pos, next_state, .None, -1i32)
+        stage6_flush_block_updates(mut srv)
+    }
+    stage6_broadcast_be_at(mut srv, pos)
+    stage6_flush_be_broadcasts(mut srv)
+    .Ok(encoded_res)
+}
+
+/// Authoritatively reads all six ordered slots of a chiseled bookshelf in `world`.
+/// Fails closed if `world` is unknown/unloaded, coordinates are out of bounds, the chunk
+/// is unloaded, or the block/BE is not a chiseled bookshelf.
+pub fn shelf_read_op(
+    mut srv: ServerState,
+    world: str,
+    x: i32,
+    y: i32,
+    z: i32,
+) -> Result<str, str> needs { xb_net.NetTransport } {
+    let dim = we_resolve_dim(srv, world)?
+    let target_code = s8_dim_to_u8(dim)
+    let need_swap = srv.active_dim != target_code
+    let resume = if need_swap { dim_suspend(mut srv) } else { 0u8 }
+    let entered = if need_swap { dim_enter(mut srv, dim) } else { false }
+    if need_swap && target_code != 0u8 && !entered {
+        dim_resume(mut srv, resume)
+        return .Err("failed to enter world '${world.trim()}'")
+    }
+    let res = shelf_read_active(srv, x, y, z)
+    if need_swap {
+        if entered {
+            dim_leave(mut srv)
+        }
+        dim_resume(mut srv, resume)
+    }
+    res
+}
+
+/// Authoritatively writes one slot (`0..=5`) of a chiseled bookshelf in `world`.
+/// `stack_str` is a `plugin_stack_encode` string or `""` to clear the slot.
+/// Updates BE state, `slot_<n>_occupied` block visual properties, chunk dirty flags,
+/// and viewer broadcasts. Returns the resulting six ordered slot strings separated by `'\n'`.
+pub fn shelf_write_op(
+    mut srv: ServerState,
+    world: str,
+    x: i32,
+    y: i32,
+    z: i32,
+    slot: i32,
+    stack_str: str,
+) -> Result<str, str> needs { xb_net.NetTransport } {
+    let dim = we_resolve_dim(srv, world)?
+    let target_code = s8_dim_to_u8(dim)
+    let need_swap = srv.active_dim != target_code
+    let resume = if need_swap { dim_suspend(mut srv) } else { 0u8 }
+    let entered = if need_swap { dim_enter(mut srv, dim) } else { false }
+    if need_swap && target_code != 0u8 && !entered {
+        dim_resume(mut srv, resume)
+        return .Err("failed to enter world '${world.trim()}'")
+    }
+    let res = shelf_write_active(mut srv, x, y, z, slot, stack_str)
+    if need_swap {
+        if entered {
+            dim_leave(mut srv)
+        }
+        dim_resume(mut srv, resume)
+    }
+    res
+}

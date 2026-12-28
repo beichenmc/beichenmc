@@ -313,12 +313,20 @@ priv fn sc_parse_block_state_json(
         return (canon_res_id(name), Map.new())
     }
     if k is .Object {
-        let name = try { c.str_or("Name", "")? } catch { std.json.Bad { .. } => { fail sr_bad("bad block Name in $ctx") } }
+        let id_name = try { c.str_or("id", "")? } catch { std.json.Bad { .. } => { fail sr_bad("bad block id in $ctx") } }
+        let name = if id_name.is_empty() {
+            try { c.str_or("Name", "")? } catch { std.json.Bad { .. } => { fail sr_bad("bad block Name in $ctx") } }
+        } else {
+            id_name
+        }
         if name.is_empty() {
-            fail sr_bad("missing block Name in $ctx")
+            fail sr_bad("missing block id/Name in $ctx")
         }
         let props: Map<str, str> = Map.new()
-        let opt_p = try { c.opt_field("Properties")? } catch { std.json.Bad { .. } => .None }
+        let opt_p = try { c.opt_field("properties")? } catch { std.json.Bad { .. } => { fail sr_bad("bad block properties in $ctx") } }
+        if opt_p.is_none() {
+            opt_p = try { c.opt_field("Properties")? } catch { std.json.Bad { .. } => { fail sr_bad("bad block Properties in $ctx") } }
+        }
         if opt_p is .Some(pc) {
             let pcur = pc
             loop () {
@@ -748,6 +756,8 @@ pub struct CompiledSurfaceRule {
     pub vein_hi_2: i32,
     pub deep_noop_state: u32,
     pub has_deep_noop: bool,
+    /// Noise fill has already rolled the vein decisions. Default stone cannot be a hit,
+    /// so the underground stone fast path can bypass the vein instructions.
     pub skip_ore_vein_ops: bool,
     pub ow_fast_underground: bool,
     pub ow_bedrock_true: i32,
@@ -758,6 +768,7 @@ pub struct CompiledSurfaceRule {
     pub ow_deep_false: i32,
     pub ow_deep_fidx: u32,
     pub ow_deep_state: u32,
+    pub biome_zoom_seed: i64,
 }
 
 /// Pre-allocated per-worker evaluation scratch reused across blocks and chunks.
@@ -782,6 +793,8 @@ pub struct SurfaceEvalContext {
     pub noise_stamps: Vec<i64>,
     pub noise_vals: Vec<f64>,
     pub resolve_scratch: Vec<u32>,
+    pub zoom_memo: xb_worldgen_noise.ZoomFiddleMemo264,
+    pub neighbors: SurfaceNeighborBiomes,
 }
 
 pub fn SurfaceEvalContext.new(noise_sample_count: u64) -> SurfaceEvalContext {
@@ -812,6 +825,8 @@ pub fn SurfaceEvalContext.new(noise_sample_count: u64) -> SurfaceEvalContext {
         noise_stamps: stamps,
         noise_vals: vals,
         resolve_scratch: [],
+        zoom_memo: xb_worldgen_noise.ZoomFiddleMemo264.new(),
+        neighbors: SurfaceNeighborBiomes.empty(),
     }
 }
 
@@ -1015,7 +1030,7 @@ priv fn emit_rule_node(
                 mut factories,
                 mut factory_ids,
                 base_factory,
-                if is_copper { "minecraft:ore_vein_copper" } else { "minecraft:ore_vein_iron" },
+                "minecraft:ore",
             )
             let vidx = ore_veins.len().to_u32()
             ore_veins.push(CompiledOreVein {
@@ -1174,6 +1189,7 @@ pub fn CompiledSurfaceRule.compile(
         ow_deep_false: std.i32.MIN,
         ow_deep_fidx: 0u32,
         ow_deep_state: 0u32,
+        biome_zoom_seed: xb_worldgen_noise.obfuscate_seed(base_seed),
     }
 }
 
@@ -1528,6 +1544,7 @@ priv fn sc_eval_cond_fast(
     }
 }
 
+/// Legacy standalone evaluator for callers that explicitly opt out of noise-fill decisions.
 @inline(always)
 priv fn eval_ore_vein(
     vein: CompiledOreVein,
@@ -1536,7 +1553,7 @@ priv fn eval_ore_vein(
     sys: SurfaceSystem264,
 ) -> Option<u32> {
     let by = ctx.block_y
-    if by < vein.y_min || by > vein.y_max {
+    if by < vein.y_min || by >= vein.y_max {
         return .None
     }
     let scale = if vein.is_copper { 0.08 } else { 0.06 }
@@ -1595,9 +1612,19 @@ pub fn CompiledSurfaceRule.try_apply_ctx(
                 return .Some(sys.get_band(ctx.block_x, ctx.block_y, ctx.block_z))
             },
             .OreVein(vidx) => {
-                if !rule.skip_ore_vein_ops {
+                let vein = rule.ore_veins[vidx.to_u64()]
+                if rule.skip_ore_vein_ops {
+                    // Consume the noise pass's decision here, not before higher-priority
+                    // surface rules and not after the terminal stone/deepslate fallback.
+                    if ctx.block_y >= vein.y_min && ctx.block_y < vein.y_max {
+                        let state = chunk.get_block(ctx.local_x, ctx.block_y, ctx.local_z)
+                        if state != sys.default_block && (state == vein.filler_block || state == vein.ore_block || state == vein.raw_ore_block) {
+                            return .Some(state)
+                        }
+                    }
+                } else {
                     let hit = eval_ore_vein(
-                        rule.ore_veins[vidx.to_u64()],
+                        vein,
                         rule.random_factories.view_of(),
                         ctx,
                         sys,

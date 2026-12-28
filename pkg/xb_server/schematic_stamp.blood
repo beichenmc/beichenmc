@@ -1,0 +1,272 @@
+/// Atomic column-level stamping of `PreparedTemplate` chunks into a resolved dimension
+/// using the existing `dim_suspend`/`dim_enter`/`dim_leave`/`dim_resume` lifecycle.
+namespace xb_server
+
+priv fn sc_validate_template_chunk(
+    pc: PreparedChunk,
+    t: PreparedTemplate,
+    max_y_64: i64,
+) -> Result<(), str> {
+    if pc.rel_cx < 0i32 || pc.rel_cx >= t.width_chunks
+        || pc.rel_cz < 0i32 || pc.rel_cz >= t.depth_chunks
+    {
+        return .Err("prepared chunk offset (${pc.rel_cx},${pc.rel_cz}) out of template bounds")
+    }
+    if pc.column.min_y != t.min_y || pc.column.sections.len() != t.section_count {
+        return .Err("prepared chunk vertical shape mismatch")
+    }
+    let expected_light_secs = t.section_count + 2u64
+    if pc.light.sky.len() != expected_light_secs || pc.light.block.len() != expected_light_secs {
+        return .Err("prepared chunk light section count mismatch")
+    }
+    for i in 0u64..expected_light_secs {
+        if pc.light.sky[i] is .Some(arr) {
+            if arr.len() != xb_world_core.LIGHT_LAYER_BYTES {
+                return .Err("prepared chunk sky light layer length invalid")
+            }
+        }
+        if pc.light.block[i] is .Some(arr) {
+            if arr.len() != xb_world_core.LIGHT_LAYER_BYTES {
+                return .Err("prepared chunk block light layer length invalid")
+            }
+        }
+    }
+    for i in 0u64..pc.block_entities.len() {
+        let be = pc.block_entities[i]
+        let .Some(be_id) = be.get_str("id") else {
+            return .Err("prepared block entity missing string 'id'")
+        }
+        if be_id.trim().is_empty() {
+            return .Err("prepared block entity has empty 'id'")
+        }
+        let .Some(lx) = be.get_int("x") else {
+            return .Err("prepared block entity '$be_id' missing int 'x'")
+        }
+        let .Some(wy) = be.get_int("y") else {
+            return .Err("prepared block entity '$be_id' missing int 'y'")
+        }
+        let .Some(lz) = be.get_int("z") else {
+            return .Err("prepared block entity '$be_id' missing int 'z'")
+        }
+        if lx < 0i32 || lx >= 16i32 || lz < 0i32 || lz >= 16i32
+            || wy.to_i64() < t.min_y.to_i64() || wy.to_i64() >= max_y_64
+        {
+            return .Err("prepared block entity '$be_id' coordinates ($lx,$wy,$lz) out of bounds")
+        }
+        let rx = pc.rel_cx * 16i32 + lx
+        let rz = pc.rel_cz * 16i32 + lz
+        if rx >= t.width || rz >= t.length
+            || wy.to_i64() < t.base_y.to_i64()
+            || wy.to_i64() >= t.base_y.to_i64() + t.height.to_i64()
+        {
+            return .Err("prepared block entity '$be_id' coordinates ($rx,$wy,$rz) out of template bounds")
+        }
+    }
+    .Ok(())
+}
+
+/// Validates every template, dimension, alignment, coordinate, and structural invariant
+/// before any dimension swap or world mutation occurs.
+priv fn sc_validate_stamp_request(
+    t: PreparedTemplate,
+    bounds: ScDimBounds,
+    x: i32,
+    z: i32,
+) -> Result<(i32, i32), str> {
+    if t.width <= 0i32 || t.height <= 0i32 || t.length <= 0i32
+        || t.width_chunks <= 0i32 || t.depth_chunks <= 0i32
+    {
+        return .Err("prepared template has empty dimensions")
+    }
+    let wc64 = t.width_chunks.to_i64()
+    let dc64 = t.depth_chunks.to_i64()
+    let expected_wc = (t.width.to_i64() + 15i64) >> 4i64
+    let expected_dc = (t.length.to_i64() + 15i64) >> 4i64
+    if wc64 != expected_wc || dc64 != expected_dc {
+        return .Err("prepared template chunk grid mismatch")
+    }
+    if wc64 > SC_MAX_FOOTPRINT_CHUNKS || dc64 > SC_MAX_FOOTPRINT_CHUNKS || wc64 * dc64 > SC_MAX_FOOTPRINT_CHUNKS {
+        return .Err("prepared template chunk footprint exceeds cap")
+    }
+    let expected_chunks = (wc64 * dc64).to_u64()
+    if t.chunks.len() != expected_chunks {
+        return .Err("prepared template chunk count mismatch")
+    }
+    if t.min_y != bounds.min_y
+        || t.section_count != bounds.section_count
+        || t.has_skylight != bounds.has_skylight
+    {
+        return .Err("template bounds (${t.min_y}, ${t.section_count} secs, sky=${t.has_skylight}) do not match target dimension (${bounds.min_y}, ${bounds.section_count} secs, sky=${bounds.has_skylight})")
+    }
+    let min_y_64 = bounds.min_y.to_i64()
+    let max_y_64 = min_y_64 + (bounds.section_count * 16u64).to_i64()
+    if t.base_y.to_i64() < min_y_64 || t.base_y.to_i64() + t.height.to_i64() > max_y_64 {
+        return .Err("prepared template Y range exceeds target dimension bounds")
+    }
+    let origin = sc_check_stamp_coords(t.width_chunks, t.depth_chunks, x, z)?
+
+    let seen: Set<i64> = Set.new()
+    for i in 0u64..t.chunks.len() {
+        let pc = t.chunks[i]
+        sc_validate_template_chunk(pc, t, max_y_64)?
+        let rel_key = xb_math.ChunkPos.new(pc.rel_cx, pc.rel_cz).pack_long()
+        if !seen.insert(rel_key) {
+            return .Err("prepared template contains duplicate chunk (${pc.rel_cx},${pc.rel_cz})")
+        }
+    }
+    .Ok(origin)
+}
+
+/// Clears runtime state owned by `cpos` in the active dimension before installing a
+/// replacement column, preventing stale block entities, ticks, menus, or POIs.
+priv fn sc_evict_chunk_state(
+    mut srv: ServerState,
+    cpos: xb_math.ChunkPos,
+) needs { xb_net.NetTransport } {
+    sc_close_dim_menus_in_chunk(mut srv, cpos)
+    stage6_unload_chunk(mut srv, cpos)
+    let ckey = cpos.pack_long()
+    let _ = srv.stage6.stashed_block_ticks.remove(ckey)
+    let _ = srv.stage6.stashed_fluid_ticks.remove(ckey)
+    sc_purge_pos_u32_map(mut srv.stage6.lid_counts, cpos)
+    sc_purge_pos_u64_map(mut srv.stage6.lid_recheck, cpos)
+    sc_purge_pos_u64_map(mut srv.stage6.composter_ready, cpos)
+    sc_purge_pos_u64_map(mut srv.stage6.target_reset, cpos)
+    sc_purge_pos_u64_map(mut srv.stage6.arrow_buttons, cpos)
+    sc_purge_pos_u64_map(mut srv.stage6.sensor_due, cpos)
+    sc_purge_pos_u64_map(mut srv.stage6.sculk_bloom_due, cpos)
+    sc_purge_pos_u64_map(mut srv.stage6.fire_tick_due, cpos)
+    sc_purge_pos_u64_map(mut srv.stage6.dried_ghast_due, cpos)
+    sc_purge_pos_u64_map(mut srv.stage6.cauldron_drip_due, cpos)
+    sc_purge_pos_u64_map(mut srv.stage6.frosted_ice_due, cpos)
+    sc_purge_pos_u8_map(mut srv.stage6.redstone.comparator_overrides, cpos)
+    sc_purge_bell_resonations(mut srv.stage6.bell_resonations, cpos)
+    sc_purge_pos_u64_map(mut srv.stage6.announced_senders, cpos)
+    sc_purge_pos_vec(mut srv.stage6.announced_blocks, cpos)
+    sc_purge_pending_be_broadcasts(mut srv.stage6, cpos)
+    sc_purge_poi_chunk(mut srv.stage6, cpos)
+    if srv.active_dim == 0u8 {
+        let _ = srv.chunk_meta.remove(ckey)
+        if srv.stage9.enabled {
+            let _ = srv.stage9.chunk_meta.remove(ckey)
+        }
+    }
+}
+
+priv fn sc_install_chunk_block_entities(
+    mut srv: ServerState,
+    dim: xb_survival.SurvivalDim,
+    dst_cp: xb_math.ChunkPos,
+    rel_bes: [xb_nbt.NbtCompound],
+) {
+    if rel_bes.is_empty() {
+        return
+    }
+    let base_x = dst_cp.x << 4i32
+    let base_z = dst_cp.z << 4i32
+    let world_bes: Vec<xb_nbt.NbtCompound> = Vec.with_capacity(rel_bes.len())
+    let sync_positions: Vec<xb_math.BlockPos> = Vec.with_capacity(rel_bes.len())
+    for i in 0u64..rel_bes.len() {
+        let tag = xb_nbt.clone_compound(rel_bes[i])
+        let lx = tag.get_int("x") ?? 0i32
+        let wy = tag.get_int("y") ?? 0i32
+        let lz = tag.get_int("z") ?? 0i32
+        let wx = base_x + lx
+        let wz = base_z + lz
+        tag.put_int("x", wx)
+        tag.put_int("z", wz)
+        sync_positions.push(xb_math.BlockPos.new(wx, wy, wz))
+        world_bes.push(move tag)
+    }
+    let unknown_be = s6_import_block_entities(mut srv, dim, dst_cp, world_bes.view_of())
+    if !unknown_be.is_empty() && srv.active_dim == 0u8 {
+        srv.chunk_meta.insert(dst_cp.pack_long(), PersistedChunkMeta {
+            block_entities: move unknown_be,
+            extra_root: xb_nbt.NbtCompound.new(),
+            inhabited_time: 0i64,
+        })
+    }
+    if srv.stage6.obu_ready {
+        for i in 0u64..sync_positions.len() {
+            s6_live_sync_container(mut srv, sync_positions[i])
+        }
+    }
+}
+
+priv fn sc_stamp_active(
+    mut srv: ServerState,
+    dim: xb_survival.SurvivalDim,
+    t: PreparedTemplate,
+    origin_cx: i32,
+    origin_cz: i32,
+) -> Result<u64, str> needs { xb_net.NetTransport } {
+    let stamped_positions: Vec<xb_math.ChunkPos> = Vec.with_capacity(t.chunks.len())
+    let prev_silent = srv.stage6.silent_replace
+    srv.stage6.silent_replace = true
+
+    for i in 0u64..t.chunks.len() {
+        let pc = t.chunks[i]
+        let dst_cp = xb_math.ChunkPos.new(origin_cx + pc.rel_cx, origin_cz + pc.rel_cz)
+        sc_evict_chunk_state(mut srv, dst_cp)
+
+        let col = clone_chunk_column(pc.column)
+        col.pos = dst_cp
+        col.dirty = true
+        srv.world.insert_chunk(move col)
+
+        srv.light.insert_stored_light(dst_cp, clone_chunk_light_data(pc.light))
+        sc_install_chunk_block_entities(mut srv, dim, dst_cp, pc.block_entities.view_of())
+        game_event_index_chunk(mut srv, dst_cp)
+        pl_poi_scan_chunk_if_needed(mut srv, dst_cp)
+
+        if srv.active_dim == 0u8 && srv.tickets.phase_of(dst_cp) == .Unloaded {
+            srv.tickets.mark_loaded(dst_cp, true)
+        }
+        stage6_mark_chunk_dirty(mut srv, dst_cp)
+        stamped_positions.push(dst_cp)
+    }
+
+    srv.stage6.silent_replace = prev_silent
+    if !stamped_positions.is_empty() {
+        srv.block_mutation_epoch += 1u64
+        for i in 0u64..stamped_positions.len() {
+            sc_restream_chunk_to_viewers(mut srv, stamped_positions[i])
+        }
+    }
+    .Ok(stamped_positions.len())
+}
+
+/// Executes full validation, active-dimension swap/resume on every path, column-level
+/// stamping, lighting/BE installation, dirty marking, and viewer re-streaming.
+priv fn sc_stamp_template_impl(
+    mut srv: ServerState,
+    dim: xb_survival.SurvivalDim,
+    t: PreparedTemplate,
+    x: i32,
+    z: i32,
+) -> Result<u64, str> needs { std.sys.Fs, xb_net.NetTransport } {
+    let bounds = sc_dim_bounds(srv, dim)?
+    let (origin_cx, origin_cz) = sc_validate_stamp_request(t, bounds, x, z)?
+
+    let need_swap = srv.active_dim != bounds.code
+    let resume_code = if need_swap { dim_suspend(mut srv) } else { 0u8 }
+    let entered = if need_swap && bounds.code != 0u8 {
+        dim_enter(mut srv, dim)
+    } else {
+        false
+    }
+    if need_swap && bounds.code != 0u8 && !entered {
+        dim_resume(mut srv, resume_code)
+        return .Err("failed to enter target world slot ${bounds.code}")
+    }
+
+    let res = sc_stamp_active(mut srv, dim, t, origin_cx, origin_cz)
+
+    if entered {
+        dim_leave(mut srv)
+    }
+    if need_swap {
+        dim_resume(mut srv, resume_code)
+    }
+    res
+}

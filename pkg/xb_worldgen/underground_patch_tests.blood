@@ -1,0 +1,568 @@
+/// Deterministic unit tests for underground/patch feature parity fixes:
+/// `UpPosSet`, vegetation/waterlogged patches, rule-based disks, geodes,
+/// speleothems, sculk spreader, multiface growth, root system, springs,
+/// monster rooms, and lakes. Pure fallback regions (no copied assets).
+namespace xb_worldgen
+
+priv fn upt_assert(cond: bool, msg: str) {
+    if !cond {
+        let _ = dbg(msg.clone())
+        assert(false)
+    }
+}
+
+priv fn upt_flat_region(
+    biome_id: u32,
+    surface_y: i32,
+    surface_block: u32,
+    filler_block: u32,
+) -> Region3x3 {
+    let res = BlockStateResolver.from_fallback(move WorldgenBlocks.default_fallback())
+    let r = Region3x3.empty(0, 0, .Overworld, biome_id, move res)
+    for ci in 0u64..r.chunks.len() {
+        for si in 0u64..r.chunks[ci].sections.len() {
+            let base_y = r.min_y + (si * 16u64).to_i32()
+            for ly in 0u64..16u64 {
+                let wy = base_y + ly.to_i32()
+                let st = if wy == r.min_y {
+                    r.resolver.blocks.bedrock
+                } else if wy < surface_y {
+                    filler_block
+                } else if wy == surface_y {
+                    surface_block
+                } else {
+                    r.resolver.blocks.air
+                }
+                if st == r.resolver.blocks.air { continue }
+                for lz in 0u64..16u64 {
+                    for lx in 0u64..16u64 {
+                        let _ = r.chunks[ci].sections[si].set_block(lx, ly, lz, st)
+                    }
+                }
+            }
+        }
+        r.chunks[ci].recompute_heightmaps()
+    }
+    r
+}
+
+test "up_pos_set matches java bucket order and treeify resize" {
+    let s = UpPosSet.new()
+    // Insert 9 distinct positions that collide in bucket 0 under hash `(y + z*31)*31 + x`.
+    // Keeping `y + z*31*31?`: pick `y = 0, z = 0, x = 16*k` -> hash = 16*k (all low 4 bits = 0).
+    for k in 0i32..9i32 {
+        let added = s.add(xb_math.BlockPos.new(k * 16, 0, 0))
+        upt_assert(added, "expected fresh insert")
+    }
+    // 9th insert triggers binCount>=9 resize from 16 -> 32 buckets before size > 12.
+    upt_assert(s.buckets.len() == 32u64, "expected resize to 32 on 9th colliding entry")
+    upt_assert(s.threshold == 24u64, "expected threshold 24 at cap 32")
+    let ordered = s.to_ordered_vec()
+    upt_assert(ordered.len() == 9u64, "expected 9 entries")
+    // Even k stay in bucket 0 (bit 4 clear), odd k move to bucket 16 (bit 4 set).
+    upt_assert(ordered[0].x == 0 && ordered[1].x == 32 && ordered[2].x == 64, "even entries stay in lo bucket in order")
+    upt_assert(ordered[5].x == 16 && ordered[6].x == 48, "odd entries move to hi bucket in order")
+    upt_assert(!s.add(xb_math.BlockPos.new(0, 0, 0)), "duplicate insert returns false")
+}
+
+test "geode noise matches reference float bits" {
+    let noise = up_geode_noise(20260930i64)
+    let xs: [i32; 6] = [1615, 1615, 1615, 1615, 0, -17]
+    let ys: [i32; 6] = [-1, 0, 2, 3, 0, 5]
+    let zs: [i32; 6] = [1631, 1630, 1631, 1631, 0, 9]
+    let wants: [u32; 6] = [
+        1048601435u32,
+        1050962852u32,
+        1058091099u32,
+        1059461858u32,
+        3191273840u32,
+        1038970024u32,
+    ]
+    for i in 0u64..6u64 {
+        let got = noise.get(xs[i].to_f64(), ys[i].to_f64(), zs[i].to_f64())
+        upt_assert(std.f32.to_bits(got) == wants[i], "geode noise bit mismatch at index $i")
+    }
+}
+
+test "vegetation patch corners edge chance no fake grass and waterlogged exposure" {
+    let fb = WorldgenBlocks.default_fallback()
+    let r = upt_flat_region(BIOME_LUSH_CAVES, 40, fb.stone, fb.stone)
+    let pack = FeatureDataPack.empty(r.resolver)
+    let moss = r.resolver.moss_block
+    let grass = r.resolver.short_grass
+    let stone = r.resolver.blocks.stone
+    let rep_set = pack.block_sets.len().to_u32()
+    let tag_idx = pack.tags.find_tag("minecraft:lush_ground_replaceable") ?? 0u32
+    pack.block_sets.push(BlockSetDef {
+        kind: .Tag,
+        tag_idx,
+        tag_name: "minecraft:lush_ground_replaceable",
+        blocks_start: 0u32,
+        blocks_count: 0u32,
+    })
+    let gp = pack.state_arena.push_simple(moss)
+    let rad_ip = pack.int_arena.push_const(1) // x_radius = z_radius = 2
+    let dep_ip = pack.int_arena.push_const(1)
+    let cfg = VegetationPatchConfigDef {
+        waterlogged: false,
+        is_ceiling: false,
+        depth_ip: dep_ip,
+        vertical_range: 4,
+        xz_radius_ip: rad_ip,
+        ground_provider_idx: gp,
+        vegetation_placed_idx: 0u32,
+        vegetation_chance: 1.0f32,
+        replaceable_tag_idx: tag_idx,
+        has_replaceable_tag: true,
+        extra_bottom_block_chance: 0.0f32,
+        extra_edge_column_chance: 0.0f32,
+        has_replaceable_set: true,
+        replaceable_set_idx: rep_set,
+    }
+    let rng = xb_rng.WorldgenRandom.new(xb_rng.RandomSource.legacy(123))
+    let ok = place_vegetation_patch_feature(mut r, xb_math.BlockPos.new(8, 41, 8), cfg, pack.int_arena, pack.state_arena, pack.tags, mut rng)
+    upt_assert(ok, "vegetation patch should place")
+    // Inner 3x3 (dx,dz in -1..=1) must be moss; corners and zero-chance edges stay stone.
+    upt_assert(r.get_block(7, 40, 7) == moss, "interior corner should be moss")
+    upt_assert(r.get_block(9, 40, 9) == moss, "interior opposite corner should be moss")
+    upt_assert(r.get_block(6, 40, 6) == stone, "outer corner must stay stone")
+    upt_assert(r.get_block(6, 40, 8) == stone, "zero-chance edge must stay stone")
+    // Non-pack call must NOT synthesize fake short_grass.
+    upt_assert(r.get_block(8, 41, 8) != grass, "non-pack vegetation patch must not fake short_grass")
+
+    // Waterlogged patch floods only unexposed cells; open edge next to air stays clay.
+    let rw = upt_flat_region(BIOME_LUSH_CAVES, 40, fb.stone, fb.stone)
+    let _ = rw.set_block(8, 40, 9, rw.resolver.blocks.air) // expose (8,40,8) from south
+    let cp = pack.state_arena.push_simple(rw.resolver.clay)
+    let wcfg = VegetationPatchConfigDef {
+        waterlogged: true,
+        is_ceiling: false,
+        depth_ip: dep_ip,
+        vertical_range: 4,
+        xz_radius_ip: rad_ip,
+        ground_provider_idx: cp,
+        vegetation_placed_idx: 0u32,
+        vegetation_chance: 0.0f32,
+        replaceable_tag_idx: tag_idx,
+        has_replaceable_tag: true,
+        extra_bottom_block_chance: 0.0f32,
+        extra_edge_column_chance: 0.0f32,
+        has_replaceable_set: true,
+        replaceable_set_idx: rep_set,
+    }
+    let rngw = xb_rng.WorldgenRandom.new(xb_rng.RandomSource.legacy(123))
+    let _ = place_vegetation_patch_feature_in_pack(pack, mut rw, xb_math.BlockPos.new(8, 41, 8), wcfg, mut rngw, 123i64, 0)
+    upt_assert(rw.get_block(8, 40, 8) == rw.resolver.clay, "exposed cell must remain clay, not water")
+    upt_assert(rw.get_block(7, 40, 7) == rw.resolver.blocks.water, "enclosed cell must flood with water")
+}
+
+test "rule based disk respects rules and negative radius" {
+    let fb = WorldgenBlocks.default_fallback()
+    let r = upt_flat_region(BIOME_PLAINS, 64, fb.dirt, fb.stone)
+    let pack = FeatureDataPack.empty(r.resolver)
+    let sand = r.resolver.blocks.sand
+    let sandstone = r.resolver.blocks.sandstone
+    let air_tag = pack.tags.find_tag("minecraft:air") ?? 0u32
+    let below_air = pack.pred_arena.push_node(.MatchingBlockTag(0, -1, 0, air_tag))
+    let dirt_idx = pack.pred_arena.states.len().to_u32()
+    pack.pred_arena.states.push(fb.dirt)
+    let target_pred = pack.pred_arena.push_node(.MatchingBlocks(0, 0, 0, dirt_idx, 1u32))
+
+    let sand_p = pack.state_arena.push_simple(sand)
+    let ss_p = pack.state_arena.push_simple(sandstone)
+    let rb_node = pack.state_arena.push_node(.RuleBased(sand))
+    let rules_start = pack.state_arena.rule_entries.len().to_u32()
+    let truth = sp_classify_pred_static(pack.pred_arena, below_air, 0)
+    sp_push_rule_entry(mut pack.state_arena, below_air, ss_p, truth)
+    sp_finish_rule_based_meta(mut pack.state_arena, rb_node, true, sand_p, rules_start, 1u32)
+    let rules: Vec<RuleBasedStateRule> = []
+    rules.push(RuleBasedStateRule { predicate_idx: below_air, provider_idx: ss_p })
+    let def_idx = pack.rule_based_providers.len().to_u32()
+    pack.rule_based_providers.push(RuleBasedStateDef {
+        has_fallback: true,
+        fallback_provider_idx: sand_p,
+        rules,
+    })
+    pack.rule_based_provider_map.insert(rb_node, def_idx)
+
+    // Negative radius returns false without placing.
+    let neg_cfg = DiskConfigDef {
+        state_provider_idx: rb_node,
+        target_pred_idx: target_pred,
+        radius_ip: pack.int_arena.push_const(-1),
+        half_height: 1,
+    }
+    let rng = xb_rng.WorldgenRandom.new(xb_rng.RandomSource.legacy(9))
+    upt_assert(!place_disk_feature_in_pack(pack, mut r, xb_math.BlockPos.new(8, 64, 8), neg_cfg, mut rng), "negative radius must return false")
+
+    // Place air under (8,64,8) so rule picks sandstone while neighbor (9,64,8) picks sand.
+    let _ = r.set_block(8, 63, 8, r.resolver.blocks.air)
+    let cfg = DiskConfigDef {
+        state_provider_idx: rb_node,
+        target_pred_idx: target_pred,
+        radius_ip: pack.int_arena.push_const(1),
+        half_height: 0,
+    }
+    upt_assert(place_disk_feature_in_pack(pack, mut r, xb_math.BlockPos.new(8, 64, 8), cfg, mut rng), "disk should place")
+    upt_assert(r.get_block(8, 64, 8) == sandstone, "over-air cell must select sandstone rule")
+    upt_assert(r.get_block(9, 64, 8) == sand, "solid-backed cell must select sand fallback")
+}
+
+test "speleothem cluster replaces stone beneath existing dripstone" {
+    let fb = WorldgenBlocks.default_fallback()
+    let r = upt_flat_region(BIOME_DRIPSTONE_CAVES, 64, fb.stone, fb.stone)
+    // Carve cave y=20..28 and seed ceiling y=28 with dripstone_block.
+    loop (dz: i32 = -4) {
+        if dz > 4 { break }
+        loop (dx: i32 = -4) {
+            if dx > 4 { break }
+            for wy in 20u64..28u64 {
+                let _ = r.set_block(8 + dx, wy.to_i32(), 8 + dz, r.resolver.blocks.air)
+            }
+            let _ = r.set_block(8 + dx, 28, 8 + dz, r.resolver.dripstone_block)
+            continue(dx + 1)
+        }
+        continue(dz + 1)
+    }
+    let ia = IntProviderArena.new()
+    let cfg = SpeleothemConfigDef {
+        base_block: r.resolver.dripstone_block,
+        pointed_block: r.resolver.pointed_dripstone,
+        radius_ip: ia.push_const(3),
+        height_ip: ia.push_const(4),
+        floor_to_ceiling_search_range: 12,
+        has_extra: true,
+        extra_idx: 0u32,
+    }
+    let extra = SpeleothemClusterExtraDef {
+        replaceable_set_idx: 0u32,
+        max_stalagmite_stalactite_height_diff: 1,
+        height_deviation: 3,
+        speleothem_block_layer_thickness_ip: ia.push_const(2),
+        density: FloatProvider.Constant(1.0f32),
+        wetness: FloatProvider.Constant(0.0f32),
+        chance_of_speleothem_at_max_distance_from_center: 1.0f32,
+        max_distance_from_edge_affecting_chance_of_speleothem: 3,
+        max_distance_from_center_affecting_height_bias: 8,
+        allow_water_placement: false,
+        placement_mode: .FloorAndCeiling,
+        base_block_transformer: .None,
+    }
+    let tags = BlockTagTable.empty()
+    let block_sets: Vec<BlockSetDef> = [
+        BlockSetDef {
+            kind: .Blocks,
+            tag_idx: 0u32,
+            tag_name: "",
+            blocks_start: 0u32,
+            blocks_count: 2u32,
+        },
+    ]
+    let rep_with_ds: Vec<u32> = [r.resolver.blocks.stone, r.resolver.dripstone_block]
+    let rng = xb_rng.WorldgenRandom.new(xb_rng.RandomSource.legacy(42))
+    let placed = ds_place_speleothem_cluster_with_extra(mut r, xb_math.BlockPos.new(8, 24, 8), cfg, extra, block_sets, rep_with_ds, tags, ia, mut rng)
+    upt_assert(placed, "cluster should place inside cave")
+    // Verify stone at y=29 above seeded dripstone at y=28 was replaced when dripstone_block is configured replaceable.
+    let replaced_above: u64 = 0u64
+    loop (dz: i32 = -3) {
+        if dz > 3 { break }
+        loop (dx: i32 = -3) {
+            if dx > 3 { break }
+            if r.get_block(8 + dx, 29, 8 + dz) == r.resolver.dripstone_block {
+                replaced_above += 1u64
+            }
+            continue(dx + 1)
+        }
+        continue(dz + 1)
+    }
+    upt_assert(replaced_above > 0u64, "dripstone_block must be treated as replaceable when deepening layer")
+
+    // When replaceable_blocks omits dripstone_block (matches Rust replace_blocks_with_base_blocks), deepening stops at y=28.
+    let rs = upt_flat_region(BIOME_DRIPSTONE_CAVES, 64, fb.stone, fb.stone)
+    loop (dz: i32 = -4) {
+        if dz > 4 { break }
+        loop (dx: i32 = -4) {
+            if dx > 4 { break }
+            for wy in 20u64..28u64 {
+                let _ = rs.set_block(8 + dx, wy.to_i32(), 8 + dz, rs.resolver.blocks.air)
+            }
+            let _ = rs.set_block(8 + dx, 28, 8 + dz, rs.resolver.dripstone_block)
+            continue(dx + 1)
+        }
+        continue(dz + 1)
+    }
+    let strict_sets: Vec<BlockSetDef> = [
+        BlockSetDef {
+            kind: .Blocks,
+            tag_idx: 0u32,
+            tag_name: "",
+            blocks_start: 0u32,
+            blocks_count: 1u32,
+        },
+    ]
+    let rep_stone_only: Vec<u32> = [rs.resolver.blocks.stone]
+    let rng_s = xb_rng.WorldgenRandom.new(xb_rng.RandomSource.legacy(42))
+    let placed_s = ds_place_speleothem_cluster_with_extra(mut rs, xb_math.BlockPos.new(8, 24, 8), cfg, extra, strict_sets, rep_stone_only, tags, ia, mut rng_s)
+    upt_assert(placed_s, "strict cluster should still place")
+    let replaced_above_s: u64 = 0u64
+    loop (dz: i32 = -3) {
+        if dz > 3 { break }
+        loop (dx: i32 = -3) {
+            if dx > 3 { break }
+            if rs.get_block(8 + dx, 29, 8 + dz) == rs.resolver.dripstone_block {
+                replaced_above_s += 1u64
+            }
+            continue(dx + 1)
+        }
+        continue(dz + 1)
+    }
+    upt_assert(replaced_above_s == 0u64, "cluster must stop at dripstone_block when omitted from replaceable_blocks")
+
+    // Open sky must return false.
+    upt_assert(!ds_place_speleothem_cluster_with_extra(mut r, xb_math.BlockPos.new(8, 100, 8), cfg, extra, block_sets, rep_with_ds, tags, ia, mut rng), "open sky cluster must return false")
+}
+
+test "geode respects cannot_replace and invalid_blocks_threshold" {
+    let fb = WorldgenBlocks.default_fallback()
+    let r = upt_flat_region(BIOME_PLAINS, 64, fb.stone, fb.stone)
+    let cfg = GeodeConfigDef {
+        filling_state: r.resolver.blocks.air,
+        inner_layer_state: r.resolver.amethyst_block,
+        alternate_inner_state: r.resolver.budding_amethyst,
+        middle_layer_state: r.resolver.calcite,
+        outer_layer_state: r.resolver.smooth_basalt,
+        invalid_blocks_threshold: 0,
+        crack_chance: 1.0,
+        use_alternate_layer0_chance: 0.083,
+    }
+    // Air at origin+offset invalidates threshold 0.
+    let r_inv = upt_flat_region(BIOME_PLAINS, 64, fb.stone, fb.air)
+    let rng0 = xb_rng.WorldgenRandom.new(xb_rng.RandomSource.legacy(1))
+    upt_assert(!place_geode_feature(mut r_inv, xb_math.BlockPos.new(8, 32, 8), cfg, mut rng0), "geode in air must abort")
+    // In solid stone with bedrock at (12, 33, 12) (inside shell, outside [12..13, 36..37, 12..13] point box), bedrock survives and determinism holds.
+    let r1 = upt_flat_region(BIOME_PLAINS, 64, fb.stone, fb.stone)
+    let r2 = upt_flat_region(BIOME_PLAINS, 64, fb.stone, fb.stone)
+    let _ = r1.set_block(12, 33, 12, r1.resolver.blocks.bedrock)
+    let _ = r2.set_block(12, 33, 12, r2.resolver.blocks.bedrock)
+    let rng1 = xb_rng.WorldgenRandom.new(xb_rng.RandomSource.legacy(77))
+    let rng2 = xb_rng.WorldgenRandom.new(xb_rng.RandomSource.legacy(77))
+    upt_assert(place_geode_feature(mut r1, xb_math.BlockPos.new(8, 32, 8), cfg, mut rng1), "geode in stone should place")
+    upt_assert(place_geode_feature(mut r2, xb_math.BlockPos.new(8, 32, 8), cfg, mut rng2), "second geode should place")
+    upt_assert(r1.modified_blocks == r2.modified_blocks, "geode placement must be deterministic")
+    upt_assert(r1.modified_blocks > 0u64, "geode must modify blocks")
+    upt_assert(r1.get_block(12, 33, 12) == r1.resolver.blocks.bedrock, "cannot_replace bedrock must survive")
+}
+
+test "spring empty valid blocks and independent rock hole counters" {
+    let fb = WorldgenBlocks.default_fallback()
+    let r = upt_flat_region(BIOME_PLAINS, 64, fb.stone, fb.stone)
+    let empty_cfg = SpringConfigDef {
+        state_id: r.resolver.blocks.water,
+        rock_count: 4,
+        hole_count: 1,
+        requires_block_below: true,
+        valid_blocks: [],
+    }
+    upt_assert(!place_spring_feature(mut r, xb_math.BlockPos.new(8, 32, 8), empty_cfg), "empty valid_blocks must return false")
+    let _ = r.set_block(8, 32, 8, r.resolver.blocks.air)
+    let _ = r.set_block(7, 32, 8, r.resolver.blocks.air)
+    let ok_cfg = SpringConfigDef {
+        state_id: r.resolver.blocks.water,
+        rock_count: 4,
+        hole_count: 1,
+        requires_block_below: true,
+        valid_blocks: [r.resolver.blocks.stone],
+    }
+    upt_assert(place_spring_feature(mut r, xb_math.BlockPos.new(8, 32, 8), ok_cfg), "matching spring should place")
+    upt_assert(r.get_block(8, 32, 8) == r.resolver.blocks.water, "spring should write water")
+}
+
+test "sculk patch rejects unexposed origin and lake freezes cold water" {
+    let fb = WorldgenBlocks.default_fallback()
+    let r = upt_flat_region(BIOME_DEEP_DARK, 64, fb.stone, fb.stone)
+    let rng = xb_rng.WorldgenRandom.new(xb_rng.RandomSource.legacy(5))
+    upt_assert(!place_sculk_patch_feature(mut r, xb_math.BlockPos.new(8, 32, 8), 10, mut rng), "solid buried origin must reject sculk")
+
+    // Cold-biome lake freezes top water source layer at (0, origin.y, 0).
+    let rl = upt_flat_region(BIOME_SNOWY_PLAINS, 64, fb.stone, fb.stone)
+    let _ = rl.set_block(0, 56, 0, rl.resolver.blocks.water)
+    let lcfg = LakeConfigDef {
+        fluid_state: rl.resolver.blocks.water,
+        barrier_state: rl.resolver.blocks.air,
+    }
+    let rngl = xb_rng.WorldgenRandom.new(xb_rng.RandomSource.legacy(12))
+    let placed_lake = place_lake_feature(mut rl, xb_math.BlockPos.new(8, 56, 8), lcfg, mut rngl)
+    upt_assert(placed_lake, "enclosed cold lake should place")
+    upt_assert(rl.get_block(0, 56, 0) == rl.resolver.blocks.ice, "cold lake top water source must freeze to ice")
+}
+
+test "multiface growth checks origin and stone attachment" {
+    let fb = WorldgenBlocks.default_fallback()
+    let r = upt_flat_region(BIOME_PLAINS, 64, fb.stone, fb.stone)
+    let gl = r.resolver.resolve("minecraft:glow_lichen")
+    let rng = xb_rng.WorldgenRandom.new(xb_rng.RandomSource.legacy(3))
+    upt_assert(!place_multiface_growth_feature(mut r, xb_math.BlockPos.new(8, 32, 8), gl, 10, 0.5f32, mut rng), "solid origin must reject multiface")
+    let _ = r.set_block(8, 65, 8, r.resolver.blocks.air)
+    let ok = place_multiface_growth_feature(mut r, xb_math.BlockPos.new(8, 65, 8), gl, 10, 0.0f32, mut rng)
+    upt_assert(ok, "air origin above stone must attach multiface")
+}
+
+test "monster room uses cave_air and checks hole count" {
+    let fb = WorldgenBlocks.default_fallback()
+    let r = upt_flat_region(BIOME_PLAINS, 64, fb.stone, fb.stone)
+    // Carve 2 doorway openings so hole_count is in 1..=5 regardless of xr/zr in 2..=3.
+    let _ = r.set_block(5, 32, 8, r.resolver.blocks.air)
+    let _ = r.set_block(5, 33, 8, r.resolver.blocks.air)
+    let _ = r.set_block(4, 32, 8, r.resolver.blocks.air)
+    let _ = r.set_block(4, 33, 8, r.resolver.blocks.air)
+    let rng = xb_rng.WorldgenRandom.new(xb_rng.RandomSource.legacy(100))
+    let ok = place_monster_room_feature(mut r, xb_math.BlockPos.new(8, 32, 8), mut rng)
+    upt_assert(ok, "enclosed monster room with doorway should place")
+    upt_assert(r.get_block(8, 32, 8) == r.resolver.blocks.spawner, "center must be spawner")
+    upt_assert(r.get_block(8, 33, 8) == r.resolver.cave_air, "interior must use cave_air")
+}
+
+test "root system rejects non air origin and respects hanging root support" {
+    let fb = WorldgenBlocks.default_fallback()
+    let r = upt_flat_region(BIOME_LUSH_CAVES, 64, fb.stone, fb.stone)
+    let pack = FeatureDataPack.empty(r.resolver)
+    let rp = pack.state_arena.push_simple(r.resolver.rooted_dirt)
+    let hp = pack.state_arena.push_simple(r.resolver.resolve("minecraft:hanging_roots"))
+    let rng = xb_rng.WorldgenRandom.new(xb_rng.RandomSource.legacy(11))
+    upt_assert(!place_root_system_feature_in_pack(pack, 0u32, mut r, xb_math.BlockPos.new(8, 32, 8), rp, hp, 0u32, 16, mut rng, 11i64, 0), "solid origin must reject root system")
+}
+
+test "vegetation patch samples depth before extra bottom block chance" {
+    let fb = WorldgenBlocks.default_fallback()
+    let r = upt_flat_region(BIOME_LUSH_CAVES, 40, fb.stone, fb.stone)
+    let pack = FeatureDataPack.empty(r.resolver)
+    let moss = r.resolver.moss_block
+    let stone = r.resolver.blocks.stone
+    let rep_set = pack.block_sets.len().to_u32()
+    let tag_idx = pack.tags.find_tag("minecraft:lush_ground_replaceable") ?? 0u32
+    pack.block_sets.push(BlockSetDef {
+        kind: .Tag,
+        tag_idx,
+        tag_name: "minecraft:lush_ground_replaceable",
+        blocks_start: 0u32,
+        blocks_count: 0u32,
+    })
+    let gp = pack.state_arena.push_simple(moss)
+    let rad_ip = pack.int_arena.push_const(0)
+    let dep_ip = pack.int_arena.push_uniform(1, 2)
+    let cfg = VegetationPatchConfigDef {
+        waterlogged: false,
+        is_ceiling: false,
+        depth_ip: dep_ip,
+        vertical_range: 4,
+        xz_radius_ip: rad_ip,
+        ground_provider_idx: gp,
+        vegetation_placed_idx: 0u32,
+        vegetation_chance: 0.0f32,
+        replaceable_tag_idx: tag_idx,
+        has_replaceable_tag: true,
+        extra_bottom_block_chance: 0.5f32,
+        extra_edge_column_chance: 0.0f32,
+        has_replaceable_set: true,
+        replaceable_set_idx: rep_set,
+    }
+    // Under LegacyRandom(1): depth-first yields 2 + 1 = 3; swapped order yields 1 + 0 = 1.
+    let rng = xb_rng.WorldgenRandom.new(xb_rng.RandomSource.legacy(1))
+    let ok = place_vegetation_patch_feature(mut r, xb_math.BlockPos.new(8, 41, 8), cfg, pack.int_arena, pack.state_arena, pack.tags, mut rng)
+    upt_assert(ok, "vegetation patch should place")
+    upt_assert(r.get_block(8, 40, 8) == moss, "top ground block should be moss")
+    upt_assert(r.get_block(8, 39, 8) == moss, "second ground block should be moss")
+    upt_assert(r.get_block(8, 38, 8) == moss, "third ground block should be moss")
+    upt_assert(r.get_block(8, 37, 8) == stone, "fourth block must remain stone")
+    upt_assert(rng.count == 2, "expected exact two rng draws for single column")
+}
+
+priv fn upt_push_block(
+    mut b: std.bytes.Bytes,
+    comma: bool,
+    id: u64,
+    name: str,
+    min_s: u64,
+    count: u64,
+    def_off: u64,
+    prop_keys: str,
+    prop_vals: str,
+) {
+    if comma { b.push_str(",") }
+    b.push_str("{\"id\":$id,\"name\":\"$name\",\"state_min\":$min_s,\"state_max\":${min_s + count - 1u64},\"default_state\":${min_s + def_off},\"friction\":0.6,\"speed_factor\":1.0,\"jump_factor\":1.0,\"explosion_resistance\":1.0,\"has_block_entity\":false,\"property_keys\":$prop_keys,\"property_values\":$prop_vals}")
+}
+
+priv fn upt_push_state_row(mut b: std.bytes.Bytes, comma: bool, solid: bool, air: bool, liquid: bool) {
+    if comma { b.push_str(",") }
+    let s = if solid { "true" } else { "false" }
+    let a = if air { "true" } else { "false" }
+    let l = if liquid { "true" } else { "false" }
+    b.push_str("[0.0,0.0,0,0,$s,$s,$s,false,$a,$a,$l]")
+}
+
+priv fn upt_tick_registry() -> xb_data.BlockRegistry fails { xb_data.DataError } {
+    let b = std.bytes.Bytes.with_capacity(2048)
+    b.push_str("{\"state_fields\":[\"destroy_speed\",\"explosion_resistance\",\"light\",\"light_damp\",\"occludes\",\"solid\",\"blocks_motion\",\"random_tick\",\"air\",\"replaceable\",\"liquid\"],\"blocks\":[")
+    let sid: u64 = 0u64
+    upt_push_block(mut b, false, 0u64, "minecraft:air", sid, 1u64, 0u64, "[]", "[]")
+    sid += 1u64
+    upt_push_block(mut b, true, 1u64, "minecraft:stone", sid, 1u64, 0u64, "[]", "[]")
+    sid += 1u64
+    upt_push_block(mut b, true, 2u64, "minecraft:water", sid, 1u64, 0u64, "[]", "[]")
+    sid += 1u64
+    upt_push_block(mut b, true, 3u64, "minecraft:oak_leaves", sid, 14u64, 13u64, "[\"distance\",\"persistent\"]", "[[\"1\",\"2\",\"3\",\"4\",\"5\",\"6\",\"7\"],[\"true\",\"false\"]]")
+    sid += 14u64
+    b.push_str("],\"states\":[")
+    for i in 0u64..sid {
+        let is_air = i == 0u64
+        let is_liquid = i == 2u64
+        let is_solid = !is_air && !is_liquid
+        upt_push_state_row(mut b, i > 0u64, is_solid, is_air, is_liquid)
+    }
+    b.push_str("]}")
+    xb_data.BlockRegistry.parse(b.view_of(), "synthetic:tick_blocks.json")?
+}
+
+test "spring and leaf updateShape schedule generated ticks" {
+    let reg = upt_tick_registry() catch {
+        err => {
+            let _ = dbg(std.text.show(err))
+            assert(false)
+            return
+        }
+    }
+    let res = BlockStateResolver.from_registry(move reg)
+    let r = Region3x3.empty(0, 0, .Overworld, BIOME_PLAINS, move res)
+    let stone = r.resolver.blocks.stone
+    let water = r.resolver.blocks.water
+    let leaves = r.resolver.blocks.oak_leaves
+    // Spring surrounded by 4 stone (above, below, W, E, N) and 1 air hole (S).
+    let origin = xb_math.BlockPos.new(8, 40, 8)
+    let _ = r.set_block(8, 41, 8, stone)
+    let _ = r.set_block(8, 39, 8, stone)
+    let _ = r.set_block(7, 40, 8, stone)
+    let _ = r.set_block(9, 40, 8, stone)
+    let _ = r.set_block(8, 40, 7, stone)
+    let valid: Vec<u32> = []
+    valid.push(stone)
+    let cfg = SpringConfigDef {
+        state_id: water,
+        rock_count: 4,
+        hole_count: 1,
+        requires_block_below: true,
+        valid_blocks: valid,
+    }
+    upt_assert(up_place_spring_core(mut r, origin, cfg), "spring should place")
+    let center = r.chunk_slot(8, 8).to_u64()
+    upt_assert(r.chunks[center].fluid_ticks.len() == 1u64, "spring must schedule one fluid tick")
+    let ft = r.chunks[center].fluid_ticks[0]
+    upt_assert(ft.id == "minecraft:water" && ft.x == 8 && ft.y == 40 && ft.z == 8 && ft.delay == 0 && ft.priority == 0, "spring fluid tick mismatch")
+
+    // Exposed leaf cell schedules a block tick after the 3 axis cycles.
+    let _ = r.set_block(10, 50, 10, leaves)
+    let grid: Vec<u8> = [254u8]
+    td_update_vine_shapes_for_grid(mut r, grid.view_of(), 10, 50, 10, 1u64, 1u64, 1u64)
+    upt_assert(!r.chunks[center].block_ticks.is_empty(), "exposed leaf must schedule block tick")
+    let bt = r.chunks[center].block_ticks[0]
+    upt_assert(bt.id == "minecraft:oak_leaves" && bt.x == 10 && bt.y == 50 && bt.z == 10 && bt.delay == 1 && bt.priority == 0, "leaf block tick mismatch")
+}

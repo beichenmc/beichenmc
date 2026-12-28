@@ -1,0 +1,194 @@
+/// Tests for the dragon 24-node flight ring and its A* navigation.
+namespace xb_mobs
+
+priv fn nav_pos_eq(a: (i32, i32, i32), b: (i32, i32, i32)) -> bool {
+    a.0 == b.0 && a.1 == b.1 && a.2 == b.2
+}
+
+priv fn nav_world_all(height: u32) -> xb_world_core.WorldMap {
+    let world = xb_world_core.WorldMap.new()
+    let layers: Vec<xb_world_core.FlatLayer> = [
+        xb_world_core.FlatLayer.new(1u32, height),
+    ]
+    let spec = xb_world_core.FlatSpec.custom(0, 8u64, 0u32, move layers)
+    for cx in -4i32..=4i32 {
+        for cz in -4i32..=4i32 {
+            let _ = world.get_or_generate_flat(xb_math.ChunkPos.new(cx, cz), spec)
+        }
+    }
+    world
+}
+
+priv fn nav_put_chunk(mut world: xb_world_core.WorldMap, cx: i32, cz: i32, height: u32) {
+    let layers: Vec<xb_world_core.FlatLayer> = [
+        xb_world_core.FlatLayer.new(1u32, height),
+    ]
+    let spec = xb_world_core.FlatSpec.custom(0, 8u64, 0u32, move layers)
+    let chunk = xb_world_core.generate_flat_chunk(xb_math.ChunkPos.new(cx, cz), spec)
+    world.insert_chunk(move chunk)
+}
+
+priv fn nav_find_node(state: DragonState, pos: (i32, i32, i32)) -> i32 {
+    for i in 0..state.nodes.len() {
+        if nav_pos_eq(state.nodes[i], pos) {
+            return i.to_i32()
+        }
+    }
+    -1i32
+}
+
+priv fn nav_dist(a: (i32, i32, i32), b: (i32, i32, i32)) -> f32 {
+    let dx = (a.0 - b.0).to_f32()
+    let dy = (a.1 - b.1).to_f32()
+    let dz = (a.2 - b.2).to_f32()
+    (dx * dx + dy * dy + dz * dz).sqrt()
+}
+
+test "dragon navigation resolves height-aware nodes and genuine paths with extra endpoint" {
+    let world = nav_world_all(80u32)
+    let state = DragonState.new()
+    state.crystal_count = 1
+    assert dragon_path(mut state, world, 0, 2, .None)
+    assert state.node_mask == 16777215u32
+    assert state.nodes.len() == 24u64
+    assert state.nodes[0].0 == 60i32 && state.nodes[0].1 == 85i32 && state.nodes[0].2 == 0i32
+    assert state.nodes[12].1 == 95i32
+    assert state.nodes[20].1 == 85i32
+    assert state.path_index == 0u64
+    assert state.path.len() == 3u64
+    assert nav_pos_eq(state.path[0], state.nodes[0])
+    assert nav_pos_eq(state.path[1], state.nodes[1])
+    assert nav_pos_eq(state.path[2], state.nodes[2])
+
+    let same = DragonState.new()
+    same.crystal_count = 1
+    assert dragon_path(mut same, world, 4, 4, .None)
+    assert same.path.len() == 1u64
+    assert nav_pos_eq(same.path[0], same.nodes[4])
+
+    let extra = DragonState.new()
+    extra.crystal_count = 1
+    assert dragon_path(mut extra, world, 0, 2, .Some((111i32, 70i32, -222i32)))
+    assert extra.path.len() == 4u64
+    assert nav_pos_eq(extra.path[2], extra.nodes[2])
+    assert nav_pos_eq(extra.path[3], (111i32, 70i32, -222i32))
+    assert extra.path_index == 0u64
+}
+
+test "dragon navigation retries missing ring chunks and keeps resolved node heights" {
+    let world = xb_world_core.WorldMap.new()
+    let state = DragonState.new()
+    state.crystal_count = 1
+    assert dragon_closest(mut state, world, 60.2, 78.1, 0.2) == 0i32
+    assert state.nodes.len() == 24u64
+    assert state.node_mask == 0u32
+    assert nav_pos_eq(state.nodes[0], (60i32, 78i32, 0i32))
+    assert state.nodes[12].1 == 88i32
+    assert state.nodes[20].1 == 78i32
+    assert dragon_path(mut state, world, 0, 2, .None)
+    assert state.path.len() == 3u64
+    assert nav_pos_eq(state.path[0], state.nodes[0])
+
+    // Loading the center column changes the fallback base for unresolved nodes.
+    nav_put_chunk(mut world, 0, 0, 100u32)
+    assert dragon_closest(mut state, world, 0.5, 0.5, 0.5) == 20i32
+    assert state.node_mask == 0u32
+    assert nav_pos_eq(state.nodes[0], (60i32, 105i32, 0i32))
+    assert state.nodes[12].1 == 115i32
+    assert state.nodes[20].1 == 105i32
+
+    // A later loaded column resolves only that node and reuses it afterwards.
+    nav_put_chunk(mut world, 3, 0, 90u32)
+    assert dragon_closest(mut state, world, 60.2, 95.1, 0.2) == 0i32
+    assert state.node_mask == 1u32
+    assert nav_pos_eq(state.nodes[0], (60i32, 95i32, 0i32))
+    assert state.nodes[12].1 == 115i32
+    assert state.nodes[20].1 == 105i32
+
+    // Low terrain clamps to the 73 floor before adding the node adjustment.
+    nav_put_chunk(mut world, 2, 0, 60u32)
+    assert dragon_closest(mut state, world, 40.2, 88.1, 0.2) == 12i32
+    assert state.node_mask == 4097u32
+    assert nav_pos_eq(state.nodes[12], (40i32, 88i32, 0i32))
+    assert nav_pos_eq(state.nodes[0], (60i32, 95i32, 0i32))
+
+    assert dragon_path(mut state, world, 0, 12, .None)
+    assert state.path.len() == 2u64
+    assert nav_pos_eq(state.path[0], state.nodes[0])
+    assert nav_pos_eq(state.path[1], state.nodes[12])
+    assert state.path_index == 0u64
+    assert state.node_mask == 4097u32
+}
+
+test "dragon navigation returns closest frontier paths and clears invalid requests" {
+    let world = nav_world_all(80u32)
+    let state = DragonState.new()
+    state.crystal_count = 0
+    assert dragon_path(mut state, world, 0, 5, .None)
+    assert state.path.len() >= 2u64
+    assert state.path_index == 0u64
+    assert nav_pos_eq(state.path[0], state.nodes[0])
+    let last = state.path[state.path.len() - 1u64]
+    assert !nav_pos_eq(last, state.nodes[5])
+    for k in 1..state.path.len() {
+        let idx = nav_find_node(state, state.path[k])
+        assert idx >= 12i32
+    }
+    assert nav_dist(last, state.nodes[5]) < nav_dist(state.nodes[0], state.nodes[5])
+
+    let with_extra = DragonState.new()
+    with_extra.crystal_count = 0
+    assert dragon_path(mut with_extra, world, 0, 5, .Some((7i32, 8i32, 9i32)))
+    assert with_extra.path.len() == state.path.len() + 1u64
+    assert nav_pos_eq(with_extra.path[with_extra.path.len() - 1u64], (7i32, 8i32, 9i32))
+    assert nav_pos_eq(with_extra.path[with_extra.path.len() - 2u64], last)
+
+    let invalid = DragonState.new()
+    invalid.crystal_count = 1
+    assert dragon_path(mut invalid, world, 0, 2, .None)
+    assert !dragon_path(mut invalid, world, 24, 2, .None)
+    assert invalid.path.len() == 0u64
+    assert invalid.path_index == 0u64
+    assert !dragon_path(mut invalid, world, 0, -1, .Some((1i32, 2i32, 3i32)))
+    assert invalid.path.len() == 0u64
+    assert invalid.path_index == 0u64
+}
+
+test "dragon navigation closest honors crystal bounds and caches the full ring" {
+    let world = nav_world_all(80u32)
+    let all_alive = DragonState.new()
+    all_alive.crystal_count = 1
+    assert dragon_closest(mut all_alive, world, 60.2, 85.1, 0.2) == 0i32
+    assert all_alive.node_mask == 16777215u32
+
+    let none_alive = DragonState.new()
+    none_alive.crystal_count = 0
+    assert dragon_closest(mut none_alive, world, 60.2, 85.1, 0.2) == 12i32
+    assert none_alive.node_mask == 16777215u32
+
+    let inner = DragonState.new()
+    inner.crystal_count = 0
+    assert dragon_closest(mut inner, world, 20.2, 85.1, 0.2) == 20i32
+}
+
+test "dragon navigation restricts inner nodes and goal paths when no crystals are alive" {
+    let world = nav_world_all(80u32)
+    let restricted = DragonState.new()
+    restricted.crystal_count = 0
+    assert dragon_path(mut restricted, world, 12, 14, .None)
+    assert restricted.path.len() >= 2u64
+    assert nav_pos_eq(restricted.path[0], restricted.nodes[12])
+    assert nav_pos_eq(restricted.path[restricted.path.len() - 1u64], restricted.nodes[14])
+    for k in 1..restricted.path.len() {
+        let idx = nav_find_node(restricted, restricted.path[k])
+        assert idx >= 12i32
+    }
+
+    let full = DragonState.new()
+    full.crystal_count = 1
+    assert dragon_path(mut full, world, 0, 5, .None)
+    assert full.path.len() >= 2u64
+    assert nav_pos_eq(full.path[0], full.nodes[0])
+    assert nav_pos_eq(full.path[full.path.len() - 1u64], full.nodes[5])
+    assert full.path_index == 0u64
+}

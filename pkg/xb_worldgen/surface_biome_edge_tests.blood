@@ -1,0 +1,395 @@
+/// Focused deterministic tests for neighbor biome palette caching, border-aware
+/// `CompiledSurfaceRule` specialization, positive/negative chunk-boundary Voronoi
+/// zoom lookups, and Rust-matching absent-neighbor fallbacks.
+namespace xb_worldgen
+
+priv fn sbe_make_resolver() -> BlockStateResolver {
+    BlockStateResolver.from_fallback(move WorldgenBlocks.default_fallback())
+}
+
+priv fn sbe_make_solid_chunk(
+    cx: i32,
+    cz: i32,
+    biome_id: u32,
+    top_y: i32,
+    fill_state: u32,
+) -> xb_world_core.ChunkColumn {
+    let chunk = xb_world_core.ChunkColumn.empty(xb_math.ChunkPos.new(cx, cz), -64, 24u64, biome_id)
+    for si in 0u64..24u64 {
+        let base_y = -64 + si.to_i32() * 16
+        if base_y + 15 <= top_y {
+            chunk.sections[si] = xb_world_core.ChunkSection.uniform(fill_state, biome_id)
+        } else if base_y <= top_y {
+            for ly in 0u64..16u64 {
+                let wy = base_y + ly.to_i32()
+                if wy <= top_y {
+                    for lz in 0u64..16u64 {
+                        for lx in 0u64..16u64 {
+                            let _ = chunk.sections[si].set_block(lx, ly, lz, fill_state)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    chunk
+}
+
+priv fn sbe_beach_sand_rule(
+    resolver: BlockStateResolver,
+    sys: SurfaceSystem264,
+    seed: i64,
+) -> CompiledSurfaceRule {
+    let conds: Vec<CondNode> = [CondNode.Biome([BIOME_BEACH])]
+    let rules: Vec<RuleNode> = [
+        RuleNode.Block { name: "minecraft:sand", props: Map.new() },
+        RuleNode.Condition { if_true: 0u32, then_run: 0u32 },
+        RuleNode.Block { name: "minecraft:dirt", props: Map.new() },
+        RuleNode.Sequence { children: [1u32, 2u32] },
+    ]
+    let src = RuleSource { rules, conds, root: 3u32 }
+    CompiledSurfaceRule.compile(src, resolver, sys.noises, -64, 384, 63, seed, false)
+}
+
+priv fn sbe_fill_uniform_neighbors(
+    mut nb: SurfaceNeighborBiomes,
+    cx: i32,
+    cz: i32,
+    biome_id: u32,
+    skip_dx: i32,
+    skip_dz: i32,
+) {
+    nb.begin(cx, cz, -64, 24u64)
+    loop (dz: i32 = -1) {
+        if dz > 1 { break }
+        loop (dx: i32 = -1) {
+            if dx > 1 { break }
+            if !(dx == 0 && dz == 0) && !(dx == skip_dx && dz == skip_dz) {
+                let snap = ChunkBiomeSnapshot.uniform(cx + dx, cz + dz, -64, 24u64, biome_id)
+                nb.set_neighbor_snapshot(dx, dz, snap)
+            }
+            continue(dx + 1)
+        }
+        continue(dz + 1)
+    }
+}
+
+priv fn sbe_snapshot_with_quart(
+    cx: i32,
+    cz: i32,
+    base_biome: u32,
+    target_qx: u64,
+    target_qz: u64,
+    target_biome: u32,
+) -> ChunkBiomeSnapshot {
+    let ch = xb_world_core.ChunkColumn.empty(xb_math.ChunkPos.new(cx, cz), -64, 24u64, base_biome)
+    for si in 0u64..24u64 {
+        for qy in 0u64..4u64 {
+            let _ = ch.sections[si].set_biome(target_qx, qy, target_qz, target_biome)
+        }
+    }
+    ChunkBiomeSnapshot.from_chunk(ch)
+}
+
+priv fn sbe_find_west_edge_zoom(cx: i32, cz: i32, wy: i32) -> (i64, u64, u64) {
+    let bx = cx << 4
+    let min_bz = cz << 4
+    for s in 1i64..256i64 {
+        let seed = s * 7919i64 + 13i64
+        let zseed = xb_worldgen_noise.obfuscate_seed(seed)
+        for lz in 2u64..14u64 {
+            let bz = min_bz + lz.to_i32()
+            let (qx, _, qz) = xb_worldgen_noise.zoom_quart_264(zseed, bx, wy, bz)
+            if (qx >> 2) == cx - 1 && (qz >> 2) == cz {
+                return (seed, lz, (qz & 3).to_u64())
+            }
+        }
+    }
+    assert false
+    (0i64, 0u64, 0u64)
+}
+
+test "positive chunk edge lookup and specialization use cached neighbor border" {
+    let cx = 3
+    let cz = 0
+    let wy = 62
+    let (seed, target_lz, target_lqz) = sbe_find_west_edge_zoom(cx, cz, wy)
+    let bx = cx << 4
+    let bz = (cz << 4) + target_lz.to_i32()
+    let resolver = sbe_make_resolver()
+    let sys = SurfaceSystem264.new(seed, DimensionKind.Overworld, resolver, false)
+    let sand_id = resolver.resolve_with_props("minecraft:sand", Map.new())
+    let dirt_id = resolver.resolve_with_props("minecraft:dirt", Map.new())
+    let rule = sbe_beach_sand_rule(resolver, sys, seed)
+    let ctx = SurfaceEvalContext.for_rule(rule)
+
+    // Center chunk (3, 0) is uniformly forest; only west neighbor (2, 0)'s easternmost quart
+    // (lqx = 3, target_lqz) holds beach.
+    let chunk = sbe_make_solid_chunk(cx, cz, BIOME_FOREST, wy, resolver.blocks.stone)
+    sbe_fill_uniform_neighbors(mut ctx.neighbors, cx, cz, BIOME_FOREST, 0, 0)
+    let west_snap = sbe_snapshot_with_quart(cx - 1, cz, BIOME_FOREST, 3u64, target_lqz, BIOME_BEACH)
+    ctx.neighbors.set_neighbor_snapshot(-1, 0, west_snap)
+    assert ctx.neighbors.has_all_for(chunk)
+
+    let prelim: [i32; 256] = [40; 256]
+    let wg: [i32; 256] = [wy + 1; 256]
+    sys.build_surface(mut rule, mut ctx, mut chunk, prelim, wg)
+
+    // Beach rule must stay live (not pruned to dirt) because neighbor border holds beach.
+    assert rule.start_pc == 0u32
+    assert chunk.get_block(0u64, wy, target_lz) == sand_id
+    assert chunk.get_block(8u64, wy, 8u64) == dirt_id
+    assert sys.top_material(mut rule, mut ctx, chunk, wg, 40, bx, wy, bz, false) == .Some(sand_id)
+}
+
+test "non-border neighbor biome does not prevent single-biome rule specialization" {
+    let cx = 3
+    let cz = 0
+    let wy = 62
+    let (seed, target_lz, _) = sbe_find_west_edge_zoom(cx, cz, wy)
+    let resolver = sbe_make_resolver()
+    let sys = SurfaceSystem264.new(seed, DimensionKind.Overworld, resolver, false)
+    let dirt_id = resolver.resolve_with_props("minecraft:dirt", Map.new())
+    let rule = sbe_beach_sand_rule(resolver, sys, seed)
+    let ctx = SurfaceEvalContext.for_rule(rule)
+
+    // Place beach ONLY at lqx = 0 inside west neighbor (2, 0), outside chunk (3, 0)'s
+    // reachable 1-quart outer border (lqx = 3).
+    let chunk = sbe_make_solid_chunk(cx, cz, BIOME_FOREST, wy, resolver.blocks.stone)
+    sbe_fill_uniform_neighbors(mut ctx.neighbors, cx, cz, BIOME_FOREST, 0, 0)
+    let west_snap = sbe_snapshot_with_quart(cx - 1, cz, BIOME_FOREST, 0u64, 2u64, BIOME_BEACH)
+    ctx.neighbors.set_neighbor_snapshot(-1, 0, west_snap)
+    assert ctx.neighbors.has_all_for(chunk)
+
+    let prelim: [i32; 256] = [40; 256]
+    let wg: [i32; 256] = [wy + 1; 256]
+    sys.build_surface(mut rule, mut ctx, mut chunk, prelim, wg)
+
+    // Beach branch pruned straight to terminal Block(dirt_id) at pc = 2.
+    assert rule.start_pc == 2u32
+    assert chunk.get_block(0u64, wy, target_lz) == dirt_id
+    assert chunk.get_block(8u64, wy, 8u64) == dirt_id
+}
+
+test "negative chunk east edge and corner lookup cross chunk boundaries accurately" {
+    let cx = -1
+    let cz = -1
+    let wy = 62
+    let min_bx = cx << 4
+    let min_bz = cz << 4
+
+    // Find deterministic seed for east edge (bx = -1 -> qx = 0 in chunk (0, -1)).
+    let found_east = false
+    let e_seed: i64 = 0i64
+    let e_lz: u64 = 0u64
+    let e_lqz: u64 = 0u64
+    for s in 1i64..256i64 {
+        if found_east { break }
+        let seed = s * 6151i64 + 7i64
+        let zseed = xb_worldgen_noise.obfuscate_seed(seed)
+        for lz in 2u64..14u64 {
+            let bz = min_bz + lz.to_i32()
+            let (qx, _, qz) = xb_worldgen_noise.zoom_quart_264(zseed, -1, wy, bz)
+            if (qx >> 2) == 0 && (qz >> 2) == -1 {
+                e_seed = seed
+                e_lz = lz
+                e_lqz = (qz & 3).to_u64()
+                found_east = true
+                break
+            }
+        }
+    }
+    assert found_east
+
+    let resolver = sbe_make_resolver()
+    let sys_e = SurfaceSystem264.new(e_seed, DimensionKind.Overworld, resolver, false)
+    let sand_id = resolver.resolve_with_props("minecraft:sand", Map.new())
+    let dirt_id = resolver.resolve_with_props("minecraft:dirt", Map.new())
+    let rule_e = sbe_beach_sand_rule(resolver, sys_e, e_seed)
+    let ctx_e = SurfaceEvalContext.for_rule(rule_e)
+    let chunk_e = sbe_make_solid_chunk(cx, cz, BIOME_FOREST, wy, resolver.blocks.stone)
+    sbe_fill_uniform_neighbors(mut ctx_e.neighbors, cx, cz, BIOME_FOREST, 0, 0)
+    let east_snap = sbe_snapshot_with_quart(0, -1, BIOME_FOREST, 0u64, e_lqz, BIOME_BEACH)
+    ctx_e.neighbors.set_neighbor_snapshot(1, 0, east_snap)
+    let prelim: [i32; 256] = [40; 256]
+    let wg: [i32; 256] = [wy + 1; 256]
+    sys_e.build_surface(mut rule_e, mut ctx_e, mut chunk_e, prelim, wg)
+    assert rule_e.start_pc == 0u32
+    assert chunk_e.get_block(15u64, wy, e_lz) == sand_id
+    assert chunk_e.get_block(8u64, wy, 8u64) == dirt_id
+    let e_bz = min_bz + e_lz.to_i32()
+    assert sys_e.top_material(mut rule_e, mut ctx_e, chunk_e, wg, 40, -1, wy, e_bz, false) == .Some(sand_id)
+
+    // Find deterministic seed for NW corner (bx = -16, bz = -16 -> (-5, -5) in chunk (-2, -2)).
+    let found_nw = false
+    let c_seed: i64 = 0i64
+    for s in 1i64..512i64 {
+        let seed = s * 9719i64 + 3i64
+        let zseed = xb_worldgen_noise.obfuscate_seed(seed)
+        let (qx, _, qz) = xb_worldgen_noise.zoom_quart_264(zseed, min_bx, wy, min_bz)
+        if qx == -5 && qz == -5 {
+            c_seed = seed
+            found_nw = true
+            break
+        }
+    }
+    assert found_nw
+
+    let sys_c = SurfaceSystem264.new(c_seed, DimensionKind.Overworld, resolver, false)
+    let rule_c = sbe_beach_sand_rule(resolver, sys_c, c_seed)
+    let ctx_c = SurfaceEvalContext.for_rule(rule_c)
+    let chunk_c = sbe_make_solid_chunk(cx, cz, BIOME_FOREST, wy, resolver.blocks.stone)
+    sbe_fill_uniform_neighbors(mut ctx_c.neighbors, cx, cz, BIOME_FOREST, 0, 0)
+    let nw_snap = sbe_snapshot_with_quart(-2, -2, BIOME_FOREST, 3u64, 3u64, BIOME_BEACH)
+    ctx_c.neighbors.set_neighbor_snapshot(-1, -1, nw_snap)
+    sys_c.build_surface(mut rule_c, mut ctx_c, mut chunk_c, prelim, wg)
+    assert rule_c.start_pc == 0u32
+    assert chunk_c.get_block(0u64, wy, 0u64) == sand_id
+    assert chunk_c.get_block(8u64, wy, 8u64) == dirt_id
+    assert sys_c.top_material(mut rule_c, mut ctx_c, chunk_c, wg, 40, min_bx, wy, min_bz, false) == .Some(sand_id)
+}
+
+test "missing neighbor disables pruning and falls back to local quart only for absent slot" {
+    let cx = 3
+    let cz = 0
+    let wy = 62
+    let (seed, target_lz, target_lqz) = sbe_find_west_edge_zoom(cx, cz, wy)
+    let bx = cx << 4
+    let bz = (cz << 4) + target_lz.to_i32()
+    let resolver = sbe_make_resolver()
+    let sys = SurfaceSystem264.new(seed, DimensionKind.Overworld, resolver, false)
+    let sand_id = resolver.resolve_with_props("minecraft:sand", Map.new())
+    let dirt_id = resolver.resolve_with_props("minecraft:dirt", Map.new())
+    let prelim: [i32; 256] = [40; 256]
+    let wg: [i32; 256] = [wy + 1; 256]
+
+    // Case A: SE corner (1, 1) absent, west neighbor (-1, 0) present.
+    // Must stay unspecialized (matching Rust `(None, None)`), yet still read present west neighbor.
+    let rule_a = sbe_beach_sand_rule(resolver, sys, seed)
+    let ctx_a = SurfaceEvalContext.for_rule(rule_a)
+    let chunk_a = sbe_make_solid_chunk(cx, cz, BIOME_FOREST, wy, resolver.blocks.stone)
+    sbe_fill_uniform_neighbors(mut ctx_a.neighbors, cx, cz, BIOME_FOREST, 1, 1)
+    let west_snap = sbe_snapshot_with_quart(cx - 1, cz, BIOME_FOREST, 3u64, target_lqz, BIOME_BEACH)
+    ctx_a.neighbors.set_neighbor_snapshot(-1, 0, west_snap)
+    assert !ctx_a.neighbors.has_all_for(chunk_a)
+    sys.build_surface(mut rule_a, mut ctx_a, mut chunk_a, prelim, wg)
+    assert rule_a.start_pc == 0u32
+    assert chunk_a.get_block(0u64, wy, target_lz) == sand_id
+    assert sys.top_material(mut rule_a, mut ctx_a, chunk_a, wg, 40, bx, wy, bz, false) == .Some(sand_id)
+
+    // Case B: west neighbor (-1, 0) itself absent -> falls back to local forest quart (dirt).
+    let rule_b = sbe_beach_sand_rule(resolver, sys, seed)
+    let ctx_b = SurfaceEvalContext.for_rule(rule_b)
+    let chunk_b = sbe_make_solid_chunk(cx, cz, BIOME_FOREST, wy, resolver.blocks.stone)
+    sbe_fill_uniform_neighbors(mut ctx_b.neighbors, cx, cz, BIOME_FOREST, -1, 0)
+    assert !ctx_b.neighbors.has_all_for(chunk_b)
+    sys.build_surface(mut rule_b, mut ctx_b, mut chunk_b, prelim, wg)
+    assert rule_b.start_pc == 0u32
+    assert chunk_b.get_block(0u64, wy, target_lz) == dirt_id
+    assert sys.top_material(mut rule_b, mut ctx_b, chunk_b, wg, 40, bx, wy, bz, false) == .Some(dirt_id)
+
+    // Case C: stale ctx_a neighbors from (3, 0) ignored when evaluating unrelated chunk (10, 10).
+    let other_chunk = sbe_make_solid_chunk(10, 10, BIOME_FOREST, wy, resolver.blocks.stone)
+    assert !ctx_a.neighbors.matches(other_chunk)
+    assert sys.top_material(mut rule_a, mut ctx_a, other_chunk, wg, 40, 160, wy, 160 + target_lz.to_i32(), false) == .Some(dirt_id)
+}
+
+test "ChunkBiomeSnapshot compaction and direct ChunkColumn border load match" {
+    let uni = ChunkBiomeSnapshot.uniform(2, 0, -64, 24u64, BIOME_FOREST)
+    assert uni.quarts.len() == 0u64
+    assert uni.get_quart(8u64, 3u64, 2u64, 1u64) == BIOME_FOREST
+
+    let ch = xb_world_core.ChunkColumn.empty(xb_math.ChunkPos.new(2, 0), -64, 24u64, BIOME_FOREST)
+    let _ = ch.sections[8u64].set_biome(3u64, 2u64, 1u64, BIOME_BEACH)
+    let snap = ChunkBiomeSnapshot.from_chunk(ch)
+    assert snap.quarts.len() == 24u64 * 64u64
+    assert snap.get_quart(8u64, 3u64, 2u64, 1u64) == BIOME_BEACH
+    assert snap.get_quart(7u64, 3u64, 2u64, 1u64) == BIOME_FOREST
+
+    let nb_snap = SurfaceNeighborBiomes.empty()
+    nb_snap.begin(3, 0, -64, 24u64)
+    nb_snap.set_neighbor_snapshot(-1, 0, snap)
+
+    let nb_ch = SurfaceNeighborBiomes.empty()
+    nb_ch.begin(3, 0, -64, 24u64)
+    nb_ch.set_neighbor_from_chunk(-1, 0, ch)
+
+    for rel_qy in 0u64..96u64 {
+        for lqz in 0u64..4u64 {
+            assert nb_snap.lookup(-1, 0, 3u64, rel_qy, lqz) == nb_ch.lookup(-1, 0, 3u64, rel_qy, lqz)
+        }
+    }
+    assert nb_ch.lookup(-1, 0, 3u64, 34u64, 1u64) == .Some(BIOME_BEACH)
+    assert nb_ch.lookup(-1, 0, 3u64, 33u64, 1u64) == .Some(BIOME_FOREST)
+}
+
+test "BiomeClimate.default_for_biome matches vanilla_biome_climates temperatures and frozen flags" {
+    let table = vanilla_biome_climates()
+    for bid in 0u32..69u32 {
+        let c = BiomeClimate.default_for_biome(bid)
+        assert c.temperature == table[bid.to_u64()].temperature
+        assert c.frozen_modifier == table[bid.to_u64()].frozen
+    }
+    assert BiomeClimate.default_for_biome(BIOME_MEADOW).temperature == 0.5f32
+    assert BiomeClimate.default_for_biome(BIOME_FOREST).temperature == 0.7f32
+    assert BiomeClimate.default_for_biome(BIOME_DEEP_FROZEN_OCEAN).temperature == 0.5f32
+    assert BiomeClimate.default_for_biome(BIOME_DEEP_FROZEN_OCEAN).frozen_modifier
+    assert BiomeClimate.default_for_biome(BIOME_STONY_SHORE).temperature == 0.2f32
+    assert BiomeClimate.default_for_biome(BIOME_ICE_CAVES).temperature == 0.0f32
+}
+
+test "biome_height_adjusted_temperature matches SurfaceSystem264.biome_temperature" {
+    let resolver = sbe_make_resolver()
+    let sys = SurfaceSystem264.new(12345i64, DimensionKind.Overworld, resolver, false)
+    let grove = BiomeClimate.default_for_biome(BIOME_GROVE)
+    let meadow = BiomeClimate.default_for_biome(BIOME_MEADOW)
+    let frozen = BiomeClimate.default_for_biome(BIOME_FROZEN_OCEAN)
+    let ys: [i32; 3] = [63, 110, 180]
+    for yi in 0u64..3u64 {
+        let y = ys[yi]
+        assert biome_height_adjusted_temperature(grove, -113, y, -100, sys.sea_level)
+            == sys.biome_temperature(BIOME_GROVE, -113, y, -100)
+        assert biome_height_adjusted_temperature(meadow, -113, y, -100, sys.sea_level)
+            == sys.biome_temperature(BIOME_MEADOW, -113, y, -100)
+        assert biome_height_adjusted_temperature(frozen, 17, y, -29, sys.sea_level)
+            == sys.biome_temperature(BIOME_FROZEN_OCEAN, 17, y, -29)
+    }
+}
+
+test "freeze_top_layer_feature_zoomed follows Voronoi-zoomed neighbor biome and precipitation" {
+    let cx = 3
+    let cz = 0
+    let wy = 109
+    let top_y = wy + 1
+    let (seed, target_lz, target_lqz) = sbe_find_west_edge_zoom(cx, cz, top_y)
+    let zoom_seed = xb_worldgen_noise.obfuscate_seed(seed)
+    let resolver = sbe_make_resolver()
+    let grass_id = resolver.blocks.grass_block
+    let snow_id = resolver.snow
+    let snowy_grass_id = resolver.snowy_grass_block
+
+    let r = Region3x3.empty(cx, cz, DimensionKind.Overworld, BIOME_MEADOW, resolver)
+    // Build flat grass surface at wy=109 across the center chunk.
+    for lz in 0u64..16u64 {
+        for lx in 0u64..16u64 {
+            let _ = r.set_block((cx << 4) + lx.to_i32(), wy, (cz << 4) + lz.to_i32(), grass_id)
+        }
+    }
+    // Paint only the west neighbor's border quart (lqx = 3, target_lqz) as cold GROVE.
+    for si in 0u64..24u64 {
+        for qy in 0u64..4u64 {
+            let _ = r.chunks[3u64].sections[si].set_biome(3u64, qy, target_lqz, BIOME_GROVE)
+        }
+    }
+    r.chunks[4u64].recompute_heightmaps()
+    let pack = FeatureDataPack.empty(r.resolver)
+    let origin = xb_math.BlockPos.new(cx << 4, 0, cz << 4)
+    let placed = place_freeze_top_layer_feature_zoomed(mut r, origin, pack, true, zoom_seed)
+    assert placed
+    let wx = cx << 4
+    let wz = (cz << 4) + target_lz.to_i32()
+    assert r.get_block(wx, top_y, wz) == snow_id
+    assert r.get_block(wx, wy, wz) == snowy_grass_id
+    // Interior meadow column stays bare.
+    assert r.get_block(wx + 8, top_y, (cz << 4) + 8) == r.resolver.blocks.air
+}

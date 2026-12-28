@@ -43,8 +43,8 @@ priv fn fire_command(
     handle_event(mut ctx)
 }
 
-test "abi_version matches HOT_ABI_VERSION" {
-    assert abi_version() == xb_api.HOT_ABI_VERSION
+test "abi_version matches HOT_ABI_VERSION_SCHEMA" {
+    assert abi_version() == xb_api.HOT_ABI_VERSION_SCHEMA
 }
 
 test "auto captures death join quit snapshots with full lossless fields" {
@@ -181,7 +181,84 @@ test "ring buffer evicts oldest join and death snapshots and removes evicted kv 
     assert total_snapshot_count(ctx) == CAP_JOIN + CAP_DEATH
 }
 
-test "restore command emits RestoreInventory SetHealth and optional Teleport" {
+priv fn fire_click(
+    mut ctx: xb_api.HotPluginContext,
+    tick: u64,
+    actor_id: u64,
+    actor_name: str,
+    op_level: u8,
+    menu_id: str,
+    slot: i64,
+    click_mode: i32,
+) -> i32 {
+    ctx.prepare_event(xb_api.HOT_EVENT_CONTAINER_CLICK, tick, 1u64)
+    ctx.actor_id = actor_id
+    ctx.actor_name = xb_api.own_str(actor_name)
+    ctx.actor_op_level = op_level
+    ctx.menu_id = xb_api.own_str(menu_id)
+    ctx.int_arg = slot
+    ctx.click_mode = click_mode
+    handle_event(mut ctx)
+}
+
+priv fn opened_menu_id(ctx: xb_api.HotPluginContext) -> str {
+    for i in 0..ctx.actions.len() {
+        if ctx.actions[i] is .OpenChestMenu { menu_id, .. } {
+            return xb_api.own_str(menu_id)
+        }
+    }
+    xb_api.own_str("")
+}
+
+priv fn has_open_chest_menu(ctx: xb_api.HotPluginContext, want_target: u64, want_rows: u8) -> bool {
+    for i in 0..ctx.actions.len() {
+        if ctx.actions[i] is .OpenChestMenu { target, rows, .. } {
+            if target == want_target && rows == want_rows {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn has_close_menu(ctx: xb_api.HotPluginContext, want_target: u64) -> bool {
+    for i in 0..ctx.actions.len() {
+        if ctx.actions[i] is .CloseMenu { target } {
+            if target == want_target {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn has_teleport_action(
+    ctx: xb_api.HotPluginContext,
+    want_target: u64,
+    want_x: f64,
+    want_y: f64,
+    want_z: f64,
+) -> bool {
+    for i in 0..ctx.actions.len() {
+        if ctx.actions[i] is .Teleport { target, x, y, z, .. } {
+            if target == want_target && x == want_x && y == want_y && z == want_z {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn has_restore_action(ctx: xb_api.HotPluginContext) -> bool {
+    for i in 0..ctx.actions.len() {
+        if ctx.actions[i] is .RestoreInventory { .. } {
+            return true
+        }
+    }
+    false
+}
+
+test "restore command opens generic_9x3 selector and never auto-restores" {
     let ctx = xb_api.HotPluginContext.new("xb_invrollback")
     ctx.prepare_event(xb_api.HOT_EVENT_LOAD, 0u64, 0u64)
     assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
@@ -216,37 +293,168 @@ test "restore command emits RestoreInventory SetHealth and optional Teleport" {
         200.0,
     ) == xb_api.HOT_RET_ALLOW
 
-    // /ir restore Charlie death (no tp -> RestoreInventory + SetHealth only)
-    assert fire_command(mut ctx, 100u64, 1u64, "Admin", 2u8, "/ir restore Charlie death") == xb_api.HOT_RET_CANCEL
+    // /ir restore Charlie -> opens generic_9x3 category chooser, NO RestoreInventory!
+    assert fire_command(mut ctx, 100u64, 1u64, "Admin", 2u8, "/ir restore Charlie") == xb_api.HOT_RET_CANCEL
     assert ctx.handled_command && ctx.cancel_event
+    assert !has_restore_action(ctx)
+    assert has_open_chest_menu(ctx, 1u64, 3u8)
+    let player_menu = opened_menu_id(ctx)
+    assert !player_menu.is_empty()
+
+    // Click Death category (slot 11) -> opens list menu bound to [#2, #1]
+    assert fire_click(mut ctx, 101u64, 1u64, "Admin", 2u8, player_menu, 11i64, 0i32) == xb_api.HOT_RET_CANCEL
+    let list_menu = opened_menu_id(ctx)
+    assert !list_menu.is_empty()
+    assert !has_restore_action(ctx)
+
+    // Take a NEW death backup (#3) AFTER list render: clicking slot 0 MUST still open #2, not #3!
+    assert fire_snapshot_event(
+        mut ctx,
+        xb_api.HOT_EVENT_PLAYER_DEATH,
+        102u64,
+        42u64,
+        "Charlie",
+        "anvil",
+        "slot0=dirt:1",
+        2.0f32,
+        0u8,
+        0.0,
+        64.0,
+        0.0,
+    ) == xb_api.HOT_RET_ALLOW
+    assert fire_click(mut ctx, 103u64, 1u64, "Admin", 2u8, list_menu, 0i64, 0i32) == xb_api.HOT_RET_CANCEL
+    let backup_menu = opened_menu_id(ctx)
+    assert ctx.kv.get_view("ir:ui:1:snap_id") is .Some(sid) && sid == "2"
+
+    // First click on Restore (slot 47) succeeds and emits pre-restore force backup + RestoreInventory + SetHealth
+    assert fire_click(mut ctx, 104u64, 1u64, "Admin", 2u8, backup_menu, 47i64, 0i32) == xb_api.HOT_RET_CANCEL
+    assert has_restore_action(ctx)
     assert ctx.reply_text.contains("#2")
-    assert ctx.actions.len() == 2u64
-    assert ctx.actions[0] is .RestoreInventory { target, serialized }
-        && target == 42u64 && serialized == "slot0=cobblestone:64"
-    assert ctx.actions[1] is .SetHealth { target, health, food }
-        && target == 42u64 && health == 6.0f32 && food == 20i32
+    let backup_menu_2 = opened_menu_id(ctx)
 
-    // /irp restore Charlie death 1 tp -> exact ID #1 with Teleport emitted!
-    assert fire_command(mut ctx, 101u64, 1u64, "Admin", 2u8, "/irp restore Charlie death 1 tp") == xb_api.HOT_RET_CANCEL
-    assert ctx.reply_text.contains("#1")
-    assert ctx.reply_text.contains("+ tp")
-    assert ctx.actions.len() == 3u64
-    assert ctx.actions[0] is .RestoreInventory { target, serialized }
-        && target == 42u64 && serialized == "slot0=netherite_pickaxe:1"
-    assert ctx.actions[1] is .SetHealth { target, health, food }
-        && target == 42u64 && health == 14.0f32 && food == 20i32
-    assert ctx.actions[2] is .Teleport { target, x, y, z, yaw, pitch }
-        && target == 42u64 && x == 12.5 && y == 68.0 && z == -99.25 && yaw == 0.0f32 && pitch == 0.0f32
+    // Repeat normal click (click_mode 0) is REFUSED by shift repeat guard
+    assert fire_click(mut ctx, 105u64, 1u64, "Admin", 2u8, backup_menu_2, 47i64, 0i32) == xb_api.HOT_RET_CANCEL
+    assert !has_restore_action(ctx)
+    assert ctx.reply_text.contains("Shift-click")
 
-    // /inventoryrollbackplus restore Charlie death @2 -> second newest (#1)
-    assert fire_command(mut ctx, 102u64, 1u64, "Admin", 2u8, "/inventoryrollbackplus restore Charlie death @2") == xb_api.HOT_RET_CANCEL
-    assert ctx.actions.len() == 2u64
-    assert ctx.actions[0] is .RestoreInventory { serialized, .. } && serialized == "slot0=netherite_pickaxe:1"
+    // Repeat shift-click (click_mode 1) succeeds
+    assert fire_click(mut ctx, 106u64, 1u64, "Admin", 2u8, backup_menu_2, 47i64, CLICK_MODE_SHIFT) == xb_api.HOT_RET_CANCEL
+    assert has_restore_action(ctx)
+
+    // /irp restore Charlie death 1 -> opens backup #1 directly with NO auto-restore
+    assert fire_command(mut ctx, 107u64, 1u64, "Admin", 2u8, "/irp restore Charlie death 1") == xb_api.HOT_RET_CANCEL
+    assert !has_restore_action(ctx)
+    assert has_open_chest_menu(ctx, 1u64, 6u8)
+    let b1_menu = opened_menu_id(ctx)
+
+    // Teleport button (slot 48) teleports staff viewer
+    assert fire_click(mut ctx, 108u64, 1u64, "Admin", 2u8, b1_menu, 48i64, 0i32) == xb_api.HOT_RET_CANCEL
+    assert has_teleport_action(ctx, 1u64, 12.5, 68.0, -99.25)
 
     // /inventoryrollback list Charlie death
-    assert fire_command(mut ctx, 103u64, 1u64, "Admin", 2u8, "/inventoryrollback list Charlie death") == xb_api.HOT_RET_CANCEL
+    assert fire_command(mut ctx, 109u64, 1u64, "Admin", 2u8, "/inventoryrollback list Charlie death") == xb_api.HOT_RET_CANCEL
     assert ctx.reply_text.contains("#2 [death] tick=90")
     assert ctx.reply_text.contains("#1 [death] tick=50")
+}
+
+test "foreign gui click stale close viewer permission recheck unknown denial and command schema" {
+    let ctx = xb_api.HotPluginContext.new("xb_invrollback")
+    ctx.prepare_event(xb_api.HOT_EVENT_LOAD, 0u64, 0u64)
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+
+    // Command schema registers root + aliases and subcommand tree
+    assert ctx.command_schema() is .Some(schema)
+        && schema.contains("\"inventoryrollbackplus\"")
+        && schema.contains("\"inventoryrollback\"")
+        && schema.contains("\"ir\"")
+        && schema.contains("\"irp\"")
+        && schema.contains("\"restore\"")
+        && schema.contains("\"forcebackup\"")
+
+    // Non-op unknown subcommand denied
+    assert fire_command(mut ctx, 1u64, 99u64, "Guest", 0u8, "/inventoryrollbackplus bogus") == xb_api.HOT_RET_CANCEL
+    assert ctx.reply_text.contains("permission")
+
+    // Unknown player restore denied
+    assert fire_command(mut ctx, 2u64, 1u64, "Admin", 2u8, "/ir restore GhostPlayer") == xb_api.HOT_RET_CANCEL
+    assert ctx.reply_text.contains("not found")
+    assert opened_menu_id(ctx).is_empty()
+
+    // Setup player backup and open menu
+    assert fire_snapshot_event(
+        mut ctx,
+        xb_api.HOT_EVENT_PLAYER_JOIN,
+        3u64,
+        10u64,
+        "Eve",
+        "join",
+        "eve-inv",
+        20.0f32,
+        0u8,
+        0.0,
+        64.0,
+        0.0,
+    ) == xb_api.HOT_RET_ALLOW
+    assert fire_command(mut ctx, 4u64, 1u64, "Admin", 2u8, "/ir restore Eve") == xb_api.HOT_RET_CANCEL
+    let active = opened_menu_id(ctx)
+    assert !active.is_empty()
+
+    // Foreign GUI click is ignored (not cancelled)
+    assert fire_click(mut ctx, 5u64, 1u64, "Admin", 2u8, "other_plugin:menu:9", 11i64, 0i32) == xb_api.HOT_RET_ALLOW
+    assert !ctx.cancel_event
+
+    // Stale ContainerClose for another menu_id does NOT clear active menu
+    ctx.prepare_event(xb_api.HOT_EVENT_CONTAINER_CLOSE, 6u64, 1u64)
+    ctx.actor_id = 1u64
+    ctx.menu_id = xb_api.own_str("ir:v1:s0:stale")
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+    assert ctx.kv.get_view("ir:ui:1:menu_id") is .Some(m) && m == active
+
+    // Viewer losing permission on click closes menu and denies action
+    assert fire_click(mut ctx, 7u64, 1u64, "Admin", 0u8, active, 11i64, 0i32) == xb_api.HOT_RET_CANCEL
+    assert ctx.reply_text.contains("permission")
+    assert has_close_menu(ctx, 1u64)
+    assert ctx.kv.get_view("ir:ui:1:menu_id") is .None
+}
+
+test "snapshots enabled flag and restore marks persist across cold boot" {
+    let boot1 = xb_api.HotPluginContext.new("xb_invrollback")
+    boot1.prepare_event(xb_api.HOT_EVENT_LOAD, 0u64, 0u64)
+    assert handle_event(mut boot1) == xb_api.HOT_RET_ALLOW
+
+    assert fire_snapshot_event(
+        mut boot1,
+        xb_api.HOT_EVENT_PLAYER_DEATH,
+        10u64,
+        7u64,
+        "Frank",
+        "fall",
+        "frank-inv",
+        16.0f32,
+        0u8,
+        3.0,
+        70.0,
+        -4.0,
+    ) == xb_api.HOT_RET_ALLOW
+    assert fire_command(mut boot1, 11u64, 1u64, "Admin", 2u8, "/ir disable") == xb_api.HOT_RET_CANCEL
+    mark_restored(mut boot1, 1u64, "Admin", 12u64, "inventory")
+
+    // Simulate cold restart: fresh context with ONLY persisted_data carried over
+    let boot2 = xb_api.HotPluginContext.new("xb_invrollback")
+    let pkeys = boot1.persisted_data.keys_view()
+    for i in 0..pkeys.len() {
+        let k = pkeys[i]
+        if boot1.persisted_data.get_view(k) is .Some(v) {
+            boot2.persisted_data.insert(xb_api.own_str(k), xb_api.own_str(v))
+        }
+    }
+    boot2.prepare_event(xb_api.HOT_EVENT_LOAD, 0u64, 0u64)
+    assert handle_event(mut boot2) == xb_api.HOT_RET_ALLOW
+
+    assert !is_enabled(boot2)
+    assert total_snapshot_count(boot2) == 1u64
+    assert load_snapshot(boot2, 1u64) is .Some(s) && s.inv == "frank-inv" && s.player == "Frank"
+    assert last_restore_mark(boot2, 1u64).contains("Admin")
 }
 
 test "forcebackup single and all plus cap enforcement" {
@@ -513,4 +721,183 @@ test "player quit clears stale ir:pid mapping" {
     ctx.actor_id = 0u64
     ctx.actor_name = xb_api.own_str("Admin")
     assert resolve_player_id(ctx, "Alice") == 0u64
+}
+
+test "invrollback schema uses sub array and permissions for all four roots" {
+    let ctx = xb_api.HotPluginContext.new("xb_invrollback")
+    ctx.prepare_event(xb_api.HOT_EVENT_LOAD, 0u64, 0u64)
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+    let .Some(raw) = ctx.command_schema() else {
+        assert false
+        return
+    }
+    assert !raw.contains("\"subcommands\"")
+    let doc = std.json.Value.parse(raw) catch {
+        std.json.Bad { .. } => {
+            assert false
+            return
+        },
+    }
+    assert doc.get_view("game") is .Some(.Bool { value }) && !value
+    assert doc.get_view("command-permissions").is_some()
+    assert doc.get_view("permissions").is_some()
+    let .Some(cmds) = doc.get_view("commands") else {
+        assert false
+        return
+    }
+    let roots: Vec<str> = ["inventoryrollbackplus", "inventoryrollback", "ir", "irp"]
+    for i in 0u64..roots.len() {
+        let .Some(entry) = cmds.get_view(roots[i]) else {
+            assert false
+            return
+        }
+        assert entry.get_view("op") is .Some(.Number { value }) && value.text == "2"
+        assert entry.get_view("subcommands").is_none()
+        let .Some(.List { items: subs }) = entry.get_view("sub") else {
+            assert false
+            return
+        }
+        assert subs.len() == 7u64
+        assert subs[0].get_view("path") is .Some(.Str { value }) && value == "restore"
+        assert subs[0].get_view("args") is .Some(.List { items: rargs }) && rargs.len() == 1u64
+        assert subs[1].get_view("path") is .Some(.Str { value }) && value == "forcebackup"
+        assert subs[1].get_view("args") is .Some(.List { items: fargs }) && fargs.len() == 1u64
+        assert subs[2].get_view("path") is .Some(.Str { value }) && value == "forcebackup all"
+        assert subs[3].get_view("path") is .Some(.Str { value }) && value == "enable"
+        assert subs[4].get_view("path") is .Some(.Str { value }) && value == "disable"
+        assert subs[5].get_view("path") is .Some(.Str { value }) && value == "reload"
+        assert subs[6].get_view("path") is .Some(.Str { value }) && value == "help"
+    }
+}
+
+priv fn collect_menu_slots(ctx: xb_api.HotPluginContext) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0u64..ctx.actions.len() {
+        if ctx.actions[i] is .SetMenuSlot { slot, .. } {
+            out.push(slot)
+        }
+    }
+    out
+}
+
+test "restore selector exposes slots 11..=15 and 22, slot 15 opens 6-row force list and restores on both boots" {
+    for boot in 0u64..2u64 {
+        let ctx = xb_api.HotPluginContext.new("xb_invrollback")
+        ctx.prepare_event(xb_api.HOT_EVENT_LOAD, 0u64, 0u64)
+        assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+
+        // Capture initial inventory marker via forcebackup
+        ctx.prepare_event(xb_api.HOT_EVENT_COMMAND, 1u64 + boot * 10u64, 2u64)
+        ctx.actor_id = 7u64
+        ctx.actor_name = xb_api.own_str("OpActor")
+        ctx.actor_op_level = 2u8
+        ctx.text_arg = xb_api.own_str("/ir forcebackup")
+        ctx.actor_inventory_snap = xb_api.own_str("sel=0;0:minecraft:diamond:1:0:0")
+        assert handle_event(mut ctx) == xb_api.HOT_RET_CANCEL
+
+        // Change inventory and open /ir restore OpActor
+        ctx.prepare_event(xb_api.HOT_EVENT_COMMAND, 2u64 + boot * 10u64, 2u64)
+        ctx.actor_inventory_snap = xb_api.own_str("sel=0")
+        ctx.actor_id = 7u64
+        ctx.actor_name = xb_api.own_str("OpActor")
+        ctx.actor_op_level = 2u8
+        ctx.text_arg = xb_api.own_str("/ir restore OpActor")
+        assert handle_event(mut ctx) == xb_api.HOT_RET_CANCEL
+        assert has_open_chest_menu(ctx, 7u64, 3u8)
+        let selector_slots = collect_menu_slots(ctx)
+        assert selector_slots.len() == 6u64
+            && selector_slots[0] == 11u8
+            && selector_slots[1] == 12u8
+            && selector_slots[2] == 13u8
+            && selector_slots[3] == 14u8
+            && selector_slots[4] == 15u8
+            && selector_slots[5] == 22u8
+        let player_menu = opened_menu_id(ctx)
+
+        // Click slot 15 (force) -> opens 6-row list (90 wire slots) with slot 0 and 49
+        assert fire_click(mut ctx, 3u64 + boot * 10u64, 7u64, "OpActor", 2u8, player_menu, 15i64, 0i32) == xb_api.HOT_RET_CANCEL
+        assert has_open_chest_menu(ctx, 7u64, 6u8)
+        let list_slots = collect_menu_slots(ctx)
+        assert list_slots.contains(0u8) && list_slots.contains(49u8)
+        let list_menu = opened_menu_id(ctx)
+
+        // Click slot 0 -> opens 6-row backup detail menu, then click slot 47 (restore)
+        assert fire_click(mut ctx, 4u64 + boot * 10u64, 7u64, "OpActor", 2u8, list_menu, 0i64, 0i32) == xb_api.HOT_RET_CANCEL
+        assert has_open_chest_menu(ctx, 7u64, 6u8)
+        let backup_menu = opened_menu_id(ctx)
+        assert fire_click(mut ctx, 5u64 + boot * 10u64, 7u64, "OpActor", 2u8, backup_menu, 47i64, 0i32) == xb_api.HOT_RET_CANCEL
+        assert has_restore_action(ctx)
+    }
+}
+
+priv fn count_send_messages(ctx: xb_api.HotPluginContext, target_id: u64, needle: str) -> u64 {
+    let count: u64 = 0u64
+    for i in 0u64..ctx.actions.len() {
+        if ctx.actions[i] is .SendMessage { target, text } && target == target_id && text.contains(needle) {
+            count += 1u64
+        }
+    }
+    count
+}
+
+test "gui restore emits SendMessage acknowledgments on first restore, repeat guard, shift repeat, teleport, and health" {
+    let ctx = xb_api.HotPluginContext.new("xb_invrollback")
+    ctx.prepare_event(xb_api.HOT_EVENT_LOAD, 0u64, 0u64)
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+
+    assert fire_snapshot_event(
+        mut ctx,
+        xb_api.HOT_EVENT_PLAYER_JOIN,
+        10u64,
+        7u64,
+        "OpActor",
+        "login",
+        "sel=0;36:minecraft:emerald:4:0:0",
+        20.0f32,
+        0u8,
+        4.0,
+        65.0,
+        -2.0,
+    ) == xb_api.HOT_RET_ALLOW
+
+    ctx.prepare_event(xb_api.HOT_EVENT_COMMAND, 11u64, 1u64)
+    ctx.actor_id = 7u64
+    ctx.actor_name = xb_api.own_str("OpActor")
+    ctx.actor_op_level = 2u8
+    ctx.text_arg = xb_api.own_str("/ir forcebackup")
+    ctx.actor_inventory_snap = xb_api.own_str("sel=0;36:minecraft:emerald:4:0:0")
+    assert handle_event(mut ctx) == xb_api.HOT_RET_CANCEL
+
+    assert fire_command(mut ctx, 12u64, 7u64, "OpActor", 2u8, "/ir restore OpActor") == xb_api.HOT_RET_CANCEL
+    let player_menu = opened_menu_id(ctx)
+    assert fire_click(mut ctx, 13u64, 7u64, "OpActor", 2u8, player_menu, 15i64, 0i32) == xb_api.HOT_RET_CANCEL
+    let list_menu = opened_menu_id(ctx)
+    assert fire_click(mut ctx, 14u64, 7u64, "OpActor", 2u8, list_menu, 0i64, 0i32) == xb_api.HOT_RET_CANCEL
+    let backup_menu = opened_menu_id(ctx)
+
+    // First restore click emits RestoreInventory AND a SendMessage acknowledgment.
+    assert fire_click(mut ctx, 15u64, 7u64, "OpActor", 2u8, backup_menu, 47i64, 0i32) == xb_api.HOT_RET_CANCEL
+    assert has_restore_action(ctx)
+    assert ctx.reply_text.contains("Restored backup #2")
+    assert count_send_messages(ctx, 7u64, "Restored backup #2") == 1u64
+    let backup_menu_2 = opened_menu_id(ctx)
+
+    // Repeat normal click refuses restore AND emits SendMessage already-restored warning.
+    assert fire_click(mut ctx, 16u64, 7u64, "OpActor", 2u8, backup_menu_2, 47i64, 0i32) == xb_api.HOT_RET_CANCEL
+    assert !has_restore_action(ctx)
+    assert ctx.reply_text.contains("already restored")
+    assert count_send_messages(ctx, 7u64, "already restored") == 1u64
+    assert count_send_messages(ctx, 7u64, "Shift-click") == 1u64
+
+    // Repeat shift-click restores again AND emits SendMessage acknowledgment.
+    assert fire_click(mut ctx, 17u64, 7u64, "OpActor", 2u8, backup_menu_2, 47i64, CLICK_MODE_SHIFT) == xb_api.HOT_RET_CANCEL
+    assert has_restore_action(ctx)
+    assert count_send_messages(ctx, 7u64, "Restored backup #2") == 1u64
+    let backup_menu_3 = opened_menu_id(ctx)
+
+    // Teleport and health restore buttons also emit SendMessage acknowledgments.
+    assert fire_click(mut ctx, 18u64, 7u64, "OpActor", 2u8, backup_menu_3, 48i64, 0i32) == xb_api.HOT_RET_CANCEL
+    assert count_send_messages(ctx, 7u64, "Teleported to backup #2") == 1u64
+    assert fire_click(mut ctx, 19u64, 7u64, "OpActor", 2u8, backup_menu_3, 50i64, 0i32) == xb_api.HOT_RET_CANCEL
+    assert count_send_messages(ctx, 7u64, "Restored health from backup #2") == 1u64
 }

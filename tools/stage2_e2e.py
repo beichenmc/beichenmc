@@ -141,6 +141,9 @@ RCON_EXEC = 2
 RCON_RESPONSE = 0
 RCON_MIN_PACKET_LEN = 10
 RCON_MAX_PACKET_LEN = 4110
+# Server responses are split at 4096 UTF-16 code units, not bytes. A BMP
+# scalar may occupy three UTF-8 bytes; the envelope remains ten bytes.
+RCON_MAX_REPLY_LEN = 4096 * 3 + RCON_MIN_PACKET_LEN
 
 OVERWORLD_SECTIONS = 24
 LIGHT_LAYER_BYTES = 2048
@@ -774,8 +777,11 @@ def _parse_paletted_container(r: PacketReader, is_block: bool) -> dict[str, Any]
     if bits == 0:
         val = r.read_varint()
         return {"mode": "single", "bits": 0, "value": val}
-    indirect_max = 8 if is_block else 3
-    if bits <= indirect_max:
+    # 26.4 packs 4096 entries in both containers. Biomes start at one
+    # bit, but share the same eight-bit maximum local palette as blocks.
+    if is_block and bits < 4:
+        raise E2EError(f"invalid local block width {bits}")
+    if bits <= 8:
         palette_len = r.read_varint()
         if palette_len < 0:
             raise E2EError(f"negative palette len {palette_len}")
@@ -1233,7 +1239,7 @@ def decode_rcon_packet(buf: bytearray) -> Optional[tuple[int, int, str, int]]:
     if len(buf) < 4:
         return None
     (pkt_len,) = struct.unpack_from("<i", buf, 0)
-    if pkt_len < RCON_MIN_PACKET_LEN or pkt_len > RCON_MAX_PACKET_LEN:
+    if pkt_len < RCON_MIN_PACKET_LEN or pkt_len > RCON_MAX_REPLY_LEN:
         raise ValueError(f"RCON bad packet length {pkt_len}")
     total = 4 + pkt_len
     if len(buf) < total:
@@ -2444,6 +2450,13 @@ def run_self_test() -> None:
     parsed = parse_level_chunk_with_light(chunk_wire, expected_sections=OVERWORLD_SECTIONS)
     assert parsed["x"] == -2 and parsed["z"] == 3 and parsed["section_count"] == 24
     assert parsed["sky_light_count"] == 26 and parsed["block_light_count"] == 0
+    for bits, indirect in ((4, True), (8, True), (9, False)):
+        palette = b"\x02\x00\x01" if indirect else b""
+        data = bytes(8 * _packed_long_count(bits, 4096))
+        reader = PacketReader(bytes([bits]) + palette + data + b"\x7b")
+        section = _parse_paletted_container(reader, is_block=False)
+        assert section["mode"] == ("indirect" if indirect else "direct")
+        assert reader.read_u8() == 123 and reader.remaining() == 0
 
     # 9. Play packets: AddEntity, PlayerInfoUpdate, EntityPositionSync, MoveEntityPosRot, SystemChat, Remove*
     aw = PacketWriter()
@@ -2507,6 +2520,13 @@ def run_self_test() -> None:
     assert dec is None
     dec = decode_rcon_packet(bytearray(raw_rcon))
     assert dec == (42, RCON_EXEC, "list", len(raw_rcon))
+    # The complete frame can arrive in fragments, and may be immediately
+    # followed by the status sentinel for a multi-part response.
+    unicode_part = "界" * 4096
+    wire = bytearray(struct.pack("<iii", RCON_MAX_REPLY_LEN, 73, RCON_RESPONSE))
+    wire.extend(unicode_part.encode("utf-8") + b"\x00\x00")
+    assert decode_rcon_packet(wire[:-1]) is None
+    assert decode_rcon_packet(wire + wire[:4]) == (73, RCON_RESPONSE, unicode_part, len(wire))
 
     # 11. Proxy TOML builder sanity
     toml_txt = build_proxy_toml(25577, 25566, "/tmp/forwarding.secret")

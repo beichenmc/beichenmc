@@ -1,0 +1,410 @@
+/// Bounded, owner-isolated, append-only plugin event stream (`plugins/<owner>/events.jsonl`).
+///
+/// Each record is one compact UTF-8 JSON line:
+/// `{"ts_epoch":<seconds>,"type":<kind>,"payload":<valid object>}\n`
+/// using `srv.unix_millis / 1000` (clamped at 0) captured at enqueue time.
+/// Malformed owners, kinds, JSON payloads, non-object roots, multiline/control
+/// injection, and oversized entries are rejected before queuing so bad input
+/// never corrupts the stream. `plugin_events_flush` touches no disk when idle,
+/// preserves FIFO order per owner, batches appends without full-file rewrites,
+/// rotates backups with upstream semantics (`events.jsonl.1`..`.5`), and logs
+/// sanitized receipts for real append failures.
+namespace xb_server
+
+pub const PLUGIN_EVENTS_FILE_NAME: str = "events.jsonl"
+pub const PLUGIN_EVENTS_DEFAULT_MAX_FILE_BYTES: u64 = 52428800u64
+pub const PLUGIN_EVENTS_DEFAULT_MAX_BACKUPS: u64 = 5u64
+pub const PLUGIN_EVENTS_MAX_QUEUE: u64 = 4096u64
+pub const PLUGIN_EVENTS_MAX_QUEUE_BYTES: u64 = 8388608u64
+pub const PLUGIN_EVENTS_MAX_FLUSH_EVENTS: u64 = 512u64
+pub const PLUGIN_EVENTS_MAX_KIND_LEN: u64 = 64u64
+pub const PLUGIN_EVENTS_MAX_PAYLOAD_BYTES: u64 = 16384u64
+pub const PLUGIN_EVENTS_MAX_LINE_BYTES: u64 = 24576u64
+pub const PLUGIN_EVENTS_MAX_JSON_DEPTH: u64 = 32u64
+priv const PEVT_LOG_REASON_CAP: u64 = 160u64
+priv const PEVT_REJECT_LOG_INTERVAL: u64 = 64u64
+priv const PEVT_DROP_LOG_INTERVAL: u64 = 256u64
+
+priv struct PendingPluginEventLine {
+    owner: str,
+    line: str,
+}
+
+/// Server-owned bounded FIFO queue and accounting for per-plugin `events.jsonl` streams.
+pub struct PluginEvents {
+    priv pending: Vec<PendingPluginEventLine>,
+    priv pending_bytes: u64,
+    priv max_file_bytes: u64,
+    priv max_backups: u64,
+    pub written_events: u64,
+    pub dropped_events: u64,
+    pub rejected_events: u64,
+    pub failed_writes: u64,
+}
+
+/// Creates an empty `PluginEvents` queue with upstream default rotation limits (50 MiB, 5 backups).
+pub fn PluginEvents.new() -> PluginEvents {
+    PluginEvents {
+        pending: [],
+        pending_bytes: 0u64,
+        max_file_bytes: PLUGIN_EVENTS_DEFAULT_MAX_FILE_BYTES,
+        max_backups: PLUGIN_EVENTS_DEFAULT_MAX_BACKUPS,
+        written_events: 0u64,
+        dropped_events: 0u64,
+        rejected_events: 0u64,
+        failed_writes: 0u64,
+    }
+}
+
+pub fn PluginEvents.pending_len(ev: PluginEvents) -> u64 {
+    ev.pending.len()
+}
+
+pub fn PluginEvents.is_empty(ev: PluginEvents) -> bool {
+    ev.pending.is_empty()
+}
+
+priv fn pevt_set_rotation_limits(mut ev: PluginEvents, max_file_bytes: u64, max_backups: u64) {
+    ev.max_file_bytes = max_file_bytes
+    ev.max_backups = max_backups
+}
+
+priv fn pevt_is_safe_kind_byte(b: u8) -> bool {
+    (b >= 97u8 && b <= 122u8)
+        || (b >= 65u8 && b <= 90u8)
+        || (b >= 48u8 && b <= 57u8)
+        || b == 95u8
+        || b == 45u8
+        || b == 46u8
+}
+
+priv fn pevt_is_safe_kind(kind: str) -> bool {
+    let n = kind.len()
+    if n == 0u64 || n > PLUGIN_EVENTS_MAX_KIND_LEN {
+        return false
+    }
+    for i in 0u64..n {
+        if !pevt_is_safe_kind_byte(kind.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn pevt_has_disallowed_raw_byte(s: str) -> bool {
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if (b < 32u8 && b != 9u8) || b == 127u8 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn pevt_hex_lower(n: u8) -> u8 {
+    let v = n & 0x0fu8
+    if v < 10u8 { 48u8 + v } else { 87u8 + v }
+}
+
+priv fn pevt_push_json_str(mut out: std.bytes.Bytes, s: str) -> Result<(), str> {
+    if out.len() >= PLUGIN_EVENTS_MAX_LINE_BYTES {
+        return .Err("event line exceeds size limit")
+    }
+    out.push_byte(34u8)
+    let n = s.len()
+    loop (i: u64 = 0u64) {
+        if i >= n {
+            break
+        }
+        if out.len() >= PLUGIN_EVENTS_MAX_LINE_BYTES {
+            return .Err("event line exceeds size limit")
+        }
+        let b = s.byte(i)
+        if b == 34u8 {
+            out.push_str("\\\"")
+            continue(i + 1u64)
+        }
+        if b == 92u8 {
+            out.push_str("\\\\")
+            continue(i + 1u64)
+        }
+        if b == 8u8 {
+            out.push_str("\\b")
+            continue(i + 1u64)
+        }
+        if b == 12u8 {
+            out.push_str("\\f")
+            continue(i + 1u64)
+        }
+        if b == 10u8 {
+            out.push_str("\\n")
+            continue(i + 1u64)
+        }
+        if b == 13u8 {
+            out.push_str("\\r")
+            continue(i + 1u64)
+        }
+        if b == 9u8 {
+            out.push_str("\\t")
+            continue(i + 1u64)
+        }
+        if b < 32u8 || b == 127u8 {
+            out.push_str("\\u00")
+            out.push_byte(pevt_hex_lower(b >> 4u8))
+            out.push_byte(pevt_hex_lower(b))
+            continue(i + 1u64)
+        }
+        // Escape Unicode line/paragraph separators so line-splitting readers keep one record per line.
+        if b == 0xe2u8 && i + 2u64 < n && s.byte(i + 1u64) == 0x80u8 {
+            let b2 = s.byte(i + 2u64)
+            if b2 == 0xa8u8 {
+                out.push_str("\\u2028")
+                continue(i + 3u64)
+            }
+            if b2 == 0xa9u8 {
+                out.push_str("\\u2029")
+                continue(i + 3u64)
+            }
+        }
+        out.push_byte(b)
+        continue(i + 1u64)
+    }
+    if out.len() >= PLUGIN_EVENTS_MAX_LINE_BYTES {
+        return .Err("event line exceeds size limit")
+    }
+    out.push_byte(34u8)
+    .Ok(())
+}
+
+priv fn pevt_encode_value(
+    v: view std.json.Value,
+    depth: u64,
+    mut out: std.bytes.Bytes,
+) -> Result<(), str> {
+    if depth > PLUGIN_EVENTS_MAX_JSON_DEPTH {
+        return .Err("payload JSON exceeds max nesting depth")
+    }
+    if out.len() >= PLUGIN_EVENTS_MAX_LINE_BYTES {
+        return .Err("event line exceeds size limit")
+    }
+    match v {
+        .Null => out.push_str("null"),
+        .Bool { value } => out.push_str(if value { "true" } else { "false" }),
+        .Number { value } => {
+            if value.text.is_empty() {
+                return .Err("invalid JSON number token")
+            }
+            if out.len() + value.text.len() >= PLUGIN_EVENTS_MAX_LINE_BYTES {
+                return .Err("event line exceeds size limit")
+            }
+            out.push_str(value.text)
+        },
+        .Str { value } => pevt_push_json_str(mut out, value)?,
+        .List { items } => {
+            out.push_byte(91u8)
+            for i in 0u64..items.len() {
+                if i > 0u64 {
+                    out.push_byte(44u8)
+                }
+                pevt_encode_value(items[i], depth + 1u64, mut out)?
+            }
+            out.push_byte(93u8)
+        },
+        .Object { keys, values } => {
+            out.push_byte(123u8)
+            for i in 0u64..keys.len() {
+                if i >= values.len() {
+                    return .Err("malformed JSON object")
+                }
+                if i > 0u64 {
+                    out.push_byte(44u8)
+                }
+                pevt_push_json_str(mut out, keys[i])?
+                if out.len() >= PLUGIN_EVENTS_MAX_LINE_BYTES {
+                    return .Err("event line exceeds size limit")
+                }
+                out.push_byte(58u8)
+                pevt_encode_value(values[i], depth + 1u64, mut out)?
+            }
+            out.push_byte(125u8)
+        },
+    }
+    if out.len() >= PLUGIN_EVENTS_MAX_LINE_BYTES {
+        return .Err("event line exceeds size limit")
+    }
+    .Ok(())
+}
+
+priv fn pevt_sanitize_log_text(raw: str) -> str {
+    let limit = if raw.len() < PEVT_LOG_REASON_CAP { raw.len() } else { PEVT_LOG_REASON_CAP }
+    let out = std.bytes.Bytes.with_capacity(limit)
+    for i in 0u64..limit {
+        let b = raw.byte(i)
+        if b == 10u8 || b == 13u8 {
+            out.push_byte(32u8)
+        } else if b >= 32u8 && b != 127u8 {
+            out.push_byte(b)
+        }
+    }
+    let clean = out.into_str_lossy().trim()
+    if clean.is_empty() { "failed" } else { clean }
+}
+
+priv fn pevt_format_event_line(
+    ts_epoch: i64,
+    kind: str,
+    payload_json: str,
+) -> Result<str, str> {
+    if !pevt_is_safe_kind(kind) {
+        return .Err("invalid event kind")
+    }
+    if payload_json.is_empty() || payload_json.len() > PLUGIN_EVENTS_MAX_PAYLOAD_BYTES {
+        return .Err("payload empty or exceeds size limit")
+    }
+    // Check raw untrimmed input so leading/trailing newlines cannot slip past trim().
+    if pevt_has_disallowed_raw_byte(payload_json) {
+        return .Err("payload contains raw newline or control byte")
+    }
+    let trimmed = payload_json.trim()
+    if trimmed.is_empty() {
+        return .Err("payload JSON is empty")
+    }
+    let doc_opt: Option<std.json.Value> = try {
+        .Some(std.json.Value.parse(trimmed)?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    let .Some(doc) = move doc_opt else {
+        return .Err("malformed payload JSON")
+    }
+    if !doc.is_object() {
+        return .Err("payload JSON must be an object")
+    }
+    let out = std.bytes.Bytes.with_capacity(trimmed.len() + kind.len() + 48u64)
+    out.push_str("{\"ts_epoch\":")
+    out.push_i64(ts_epoch)
+    out.push_str(",\"type\":")
+    pevt_push_json_str(mut out, kind)?
+    out.push_str(",\"payload\":")
+    pevt_encode_value(doc, 0u64, mut out)?
+    if out.len() + 2u64 > PLUGIN_EVENTS_MAX_LINE_BYTES {
+        return .Err("event line exceeds size limit")
+    }
+    out.push_str("}\n")
+    try {
+        .Ok(std.bytes.Bytes.into_str(move out)?)
+    } catch {
+        std.Malformed { .. } => .Err("event line is not valid UTF-8"),
+    }
+}
+
+priv fn pevt_record_reject(mut srv: ServerState, owner: str, reason: str) {
+    srv.plugin_events.rejected_events += 1u64
+    let count = srv.plugin_events.rejected_events
+    if count == 1u64 || (count % PEVT_REJECT_LOG_INTERVAL) == 0u64 {
+        let safe_owner = pevt_sanitize_log_text(owner)
+        let clean = pevt_sanitize_log_text(reason)
+        srv.log_line("[plugin-events] rejected event owner=$safe_owner total_rejected=$count: $clean")
+    }
+}
+
+/// Validates and enqueues one compact JSONL event for `owner` without touching disk.
+pub fn plugin_queue_event(mut srv: ServerState, owner: str, kind: str, payload_json: str) {
+    if !xb_plugins.is_safe_plugin_name(owner) {
+        pevt_record_reject(mut srv, owner, "unsafe plugin owner")
+        return
+    }
+    let ts_epoch: i64 = if srv.unix_millis > 0i64 { srv.unix_millis / 1000i64 } else { 0i64 }
+    let line = match pevt_format_event_line(ts_epoch, kind, payload_json) {
+        .Ok(formatted) => formatted,
+        .Err(reason) => {
+            pevt_record_reject(mut srv, owner, reason)
+            return
+        },
+    }
+    let line_len = line.len()
+    if srv.plugin_events.pending.len() >= PLUGIN_EVENTS_MAX_QUEUE
+        || line_len > PLUGIN_EVENTS_MAX_QUEUE_BYTES
+        || srv.plugin_events.pending_bytes > PLUGIN_EVENTS_MAX_QUEUE_BYTES - line_len
+    {
+        srv.plugin_events.dropped_events += 1u64
+        let dropped = srv.plugin_events.dropped_events
+        if dropped == 1u64 || (dropped % PEVT_DROP_LOG_INTERVAL) == 0u64 {
+            srv.log_line("[plugin-events] dropped event owner=$owner total_dropped=$dropped: queue full")
+        }
+        return
+    }
+    srv.plugin_events.pending_bytes += line_len
+    srv.plugin_events.pending.push(PendingPluginEventLine {
+        owner: xb_api.own_str(owner),
+        line: move line,
+    })
+}
+
+/// Drains a bounded batch of queued plugin events, grouped per owner in FIFO order,
+/// and appends each owner's batch to `plugins/<owner>/events.jsonl` with rotation.
+/// Does zero allocations and zero disk I/O when the queue is empty.
+pub fn plugin_events_flush(mut srv: ServerState) needs { std.sys.Fs } {
+    if srv.plugin_events.pending.is_empty() {
+        return
+    }
+    let max_file_bytes = srv.plugin_events.max_file_bytes
+    let max_backups = srv.plugin_events.max_backups
+    let queue = std.mem.replace(mut srv.plugin_events.pending, [])
+    srv.plugin_events.pending_bytes = 0u64
+
+    let next_pending: Vec<PendingPluginEventLine> = []
+    let next_bytes: u64 = 0u64
+    let owner_order: Vec<str> = []
+    let by_owner: Map<str, Vec<str>> = Map.new()
+    let drained: u64 = 0u64
+
+    for elem in move queue {
+        if drained >= PLUGIN_EVENTS_MAX_FLUSH_EVENTS {
+            next_bytes += elem.line.len()
+            next_pending.push(move elem)
+            continue
+        }
+        drained += 1u64
+        let PendingPluginEventLine { owner, line } = move elem
+        let bucket_opt = by_owner.remove(owner)
+        match move bucket_opt {
+            .Some(bucket) => {
+                bucket.push(move line)
+                by_owner.insert(move owner, move bucket)
+            },
+            .None => {
+                let bucket: Vec<str> = Vec.with_capacity(4u64)
+                bucket.push(move line)
+                owner_order.push(owner.clone())
+                by_owner.insert(move owner, move bucket)
+            },
+        }
+    }
+
+    if !next_pending.is_empty() {
+        srv.plugin_events.pending = move next_pending
+        srv.plugin_events.pending_bytes = next_bytes
+    }
+
+    for i in 0u64..owner_order.len() {
+        let owner = owner_order[i]
+        let bucket_opt = by_owner.remove(owner)
+        let .Some(bucket) = move bucket_opt else { continue }
+        let total = bucket.len()
+        let (written, err_opt) = pevt_write_owner_events(
+            srv,
+            owner,
+            bucket.view_of(),
+            max_file_bytes,
+            max_backups,
+        )
+        srv.plugin_events.written_events += written
+        if err_opt is .Some(reason) {
+            let failed = if total >= written { total - written } else { 0u64 }
+            srv.plugin_events.failed_writes += failed
+            let clean = pevt_sanitize_log_text(reason)
+            srv.log_line("[plugin-events] owner=$owner failed to append events.jsonl (failed=$failed): $clean")
+        }
+    }
+}

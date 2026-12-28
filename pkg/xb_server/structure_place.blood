@@ -679,6 +679,7 @@ priv fn sp_place_template_core(
     integrity: f32,
     seed: i64,
     structure_mode: bool,
+    strict: bool,
     mut loaded_chunks: Set<i64>,
     mut dirty_chunks: Set<i64>,
     budget_left: u64,
@@ -767,6 +768,15 @@ priv fn sp_place_template_core(
             continue
         }
         let sid = pal_ids[p_idx]
+        if strict {
+            if bpos.y >= srv.light.min_y() && bpos.y < srv.light.max_y() && s7_valid_block_xz(bpos.x, bpos.z) {
+                let old = srv.world.get_block(bpos)
+                if s7_strict_block_input(mut srv, bpos, old, sid, entry.name, blk.nbt, dim) {
+                    stats.placed += 1u64
+                }
+            }
+            continue
+        }
         let (changed, be_ok) = sp_set_single_block(
             mut srv, dim, bpos, sid, entry.name, blk.nbt, seed, mut loaded_chunks, mut dirty_chunks,
         )
@@ -856,7 +866,6 @@ priv fn sp_pick_weighted_location(entries: [SpPoolEntry], rng_seed: u64) -> Opti
 }
 
 priv fn sp_find_matching_jigsaw(tpl: SpTemplate, target_name: str) -> Option<(i32, i32, i32, str)> {
-    let fallback: Option<(i32, i32, i32, str)> = .None
     let want = sp_norm_id(target_name)
     for i in 0..tpl.blocks.len() {
         let blk = tpl.blocks[i]
@@ -875,11 +884,8 @@ priv fn sp_find_matching_jigsaw(tpl: SpTemplate, target_name: str) -> Option<(i3
                 return .Some((blk.x, blk.y, blk.z, front))
             }
         }
-        if fallback is .None {
-            fallback = .Some((blk.x, blk.y, blk.z, front))
-        }
     }
-    fallback
+    .None
 }
 
 priv fn sp_bounds_overlap(a: SpBounds, b: SpBounds) -> bool {
@@ -892,25 +898,32 @@ priv fn sp_place_jigsaw_from_pool(
     mut srv: ServerState,
     dim: xb_survival.SurvivalDim,
     vd_dir: str,
-    start_pool: str,
-    origin: xb_math.BlockPos,
+    start_entries: [SpPoolEntry],
+    start_target: Option<str>,
+    max_depth: u32,
+    requested: xb_math.BlockPos,
     seed: i64,
     mut loaded_chunks: Set<i64>,
     mut dirty_chunks: Set<i64>,
 ) -> Option<SpPlaceStats> needs { std.sys.Fs, xb_net.NetTransport } {
-    let start_entries = sp_load_pool_entries(vd_dir, start_pool)
-    let .Some(start_loc) = sp_pick_weighted_location(start_entries.view_of(), seed.cast_unsigned()) else {
+    let .Some(start_loc) = sp_pick_weighted_location(start_entries, seed.cast_unsigned()) else {
         return .None
     }
     let .Some(start_tpl) = sp_load_template_from_vd(vd_dir, start_loc) else {
         return .None
+    }
+    let origin = if start_target is .Some(target) {
+        let .Some((x, y, z, _)) = sp_find_matching_jigsaw(start_tpl, target) else { return .None }
+        requested.offset(-x, -y, -z)
+    } else {
+        requested
     }
     let total_stats = SpPlaceStats { placed: 0u64, block_entities: 0u64 }
     let placed_boxes: Vec<SpBounds> = []
     let queue: Vec<SpJigsawAnchor> = []
 
     let (st0, j0) = sp_place_template_core(
-        mut srv, dim, start_tpl, origin, "none", "none", 1.0f32, seed, true,
+        mut srv, dim, start_tpl, origin, "none", "none", 1.0f32, seed, true, false,
         mut loaded_chunks, mut dirty_chunks, SP_MAX_TOTAL_BLOCKS,
     )
     total_stats.placed += st0.placed
@@ -951,7 +964,7 @@ priv fn sp_place_jigsaw_from_pool(
         let atarget = queue[q_idx].target.clone()
         let adepth = queue[q_idx].depth
         q_idx += 1u64
-        if adepth > SP_MAX_JIGSAW_DEPTH {
+        if adepth > max_depth {
             continue
         }
         let child_entries = sp_load_pool_entries(vd_dir, apool)
@@ -1004,13 +1017,13 @@ priv fn sp_place_jigsaw_from_pool(
         let budget = SP_MAX_TOTAL_BLOCKS - total_stats.placed
         let (cst, cj) = sp_place_template_core(
             mut srv, dim, child_tpl, child_origin, child_rot, "none", 1.0f32,
-            child_seed.cast_signed(), true, mut loaded_chunks, mut dirty_chunks, budget,
+            child_seed.cast_signed(), true, false, mut loaded_chunks, mut dirty_chunks, budget,
         )
         total_stats.placed += cst.placed
         total_stats.block_entities += cst.block_entities
         placed_boxes.push(cbox)
         placed_pieces += 1u64
-        if adepth < SP_MAX_JIGSAW_DEPTH {
+        if adepth < max_depth {
             for ji in 0..cj.len() {
                 let a = cj[ji]
                 queue.push(SpJigsawAnchor {
@@ -1235,7 +1248,7 @@ priv fn sp_place_piece(
     let budget = if stats.placed < SP_MAX_TOTAL_BLOCKS { SP_MAX_TOTAL_BLOCKS - stats.placed } else { 0u64 }
     let sz = sp_transformed_size(tpl.size_x, tpl.size_y, tpl.size_z, rot)
     let (st, _) = sp_place_template_core(
-        mut srv, dim, tpl, pos, rot, "none", 1.0f32, seed, true,
+        mut srv, dim, tpl, pos, rot, "none", 1.0f32, seed, true, false,
         mut loaded_chunks, mut dirty_chunks, budget,
     )
     stats.placed += st.placed
@@ -1371,10 +1384,31 @@ pub fn exec_s7_place(
     cmd: xb_commands.PlaceCmd,
     ctx: CmdExecCtx,
 ) -> str needs { std.sys.Fs, xb_net.NetTransport } {
-    let entered = dim_enter(mut srv, ctx.dim)
-    let reply = exec_s7_place_here(mut srv, cmd, ctx)
-    if entered {
-        dim_leave(mut srv)
+    match sp_command_result(mut srv, cmd, ctx) {
+        .Ok(reply) => reply,
+        .Err(reason) => reason,
+    }
+}
+
+priv fn sp_command_result(
+    mut srv: ServerState,
+    cmd: xb_commands.PlaceCmd,
+    ctx: CmdExecCtx,
+) -> Result<str, str> needs { std.sys.Fs, xb_net.NetTransport } {
+    let target_code = s8_dim_to_u8(ctx.dim)
+    let need_swap = srv.active_dim != target_code
+    let resume = if need_swap { dim_suspend(mut srv) } else { 0u8 }
+    let entered = if need_swap { dim_enter(mut srv, ctx.dim) } else { false }
+    if need_swap && target_code != 0u8 && !entered {
+        dim_resume(mut srv, resume)
+        return .Err("Failed: unable to enter target dimension")
+    }
+    let reply = sp_place_result_here(mut srv, cmd, ctx)
+    if need_swap {
+        if entered {
+            dim_leave(mut srv)
+        }
+        dim_resume(mut srv, resume)
     }
     reply
 }
@@ -1384,54 +1418,83 @@ priv fn exec_s7_place_here(
     cmd: xb_commands.PlaceCmd,
     ctx: CmdExecCtx,
 ) -> str needs { std.sys.Fs, xb_net.NetTransport } {
+    match sp_place_result_here(mut srv, cmd, ctx) {
+        .Ok(reply) => reply,
+        .Err(reason) => reason,
+    }
+}
+
+priv fn sp_place_result_here(
+    mut srv: ServerState,
+    cmd: xb_commands.PlaceCmd,
+    ctx: CmdExecCtx,
+) -> Result<str, str> needs { std.sys.Fs, xb_net.NetTransport } {
     let loaded_chunks: Set<i64> = Set.new()
     let dirty_chunks: Set<i64> = Set.new()
     let default_seed = srv.level_dat.seed ^ srv.tick.cast_signed()
 
     match cmd {
-        .Template { id, pos, rotation, mirror, integrity, seed } => {
-            let bpos = match pos {
-                .Some(c) => s7_resolve_block_pos(c, ctx),
-                .None => xb_math.BlockPos.new(floor_to_i32(ctx.ox), floor_to_i32(ctx.oy), floor_to_i32(ctx.oz)),
+        .Feature { id, pos } => sp_feature(mut srv, id, "", sp_command_pos(pos, ctx), ctx.dim),
+        .InlineFeature { json, pos } => sp_feature(mut srv, "", json, sp_command_pos(pos, ctx), ctx.dim),
+        .Jigsaw { pool, target, depth, pos } => {
+            let bpos = sp_command_pos(pos, ctx)
+            if !sp_in_world(srv, bpos) { return .Err("That position is out of this world") }
+            if !srv.world.contains_chunk(bpos.chunk_pos()) { return .Err("That position is not loaded") }
+            let missing = "Can't find element '$pool' in registry 'minecraft:template_pool'"
+            let .Some(dir) = srv.config.vanilla_data_dir else { return .Err(missing) }
+            let entries = sp_load_pool_entries(dir, pool)
+            if entries.is_empty() {
+                let rel = sp_strip_ns(pool)
+                if !sp_is_safe_rel_path(rel) || sp_read_json_file(std.path.join(dir, "worldgen/worldgen/template_pool/$rel.json")).is_none() {
+                    return .Err(missing)
+                }
+                return .Err("Failed to generate jigsaw")
             }
-            if !s7_valid_block_xz(bpos.x, bpos.z) || bpos.y < srv.light.min_y() || bpos.y >= srv.light.max_y() {
-                return "Failed: position (${bpos.x}, ${bpos.y}, ${bpos.z}) is out of world bounds"
+            let .Some(stats) = sp_place_jigsaw_from_pool(
+                mut srv, ctx.dim, dir, entries.view_of(), .Some(target.clone()), depth, bpos, default_seed,
+                mut loaded_chunks, mut dirty_chunks,
+            ) else { return .Err("Failed to generate jigsaw") }
+            sp_flush_dirty_chunks(mut srv, dirty_chunks)
+            if stats.placed == 0 && stats.block_entities == 0 { return .Err("Failed to generate jigsaw") }
+            .Ok("Generated jigsaw at ${bpos.x}, ${bpos.y}, ${bpos.z}")
+        },
+        .Template { id, pos, rotation, mirror, integrity, seed, strict } => {
+            let bpos = sp_command_pos(pos, ctx)
+            if !sp_in_world(srv, bpos) { return .Err("That position is out of this world") }
+            let missing = "There is no template with ID \"$id\""
+            let .Some(vd_dir) = srv.config.vanilla_data_dir else { return .Err(missing) }
+            let .Some(tpl) = sp_load_template_from_vd(vd_dir, id) else { return .Err(missing) }
+            let (sx, _, sz) = sp_transformed_size(tpl.size_x, tpl.size_y, tpl.size_z, rotation)
+            if !sp_loaded_box(srv, bpos, tpl.size_x, tpl.size_z)
+                || ((sx != tpl.size_x || sz != tpl.size_z) && !sp_loaded_box(srv, bpos, sx, sz)) {
+                return .Err("That position is not loaded")
             }
-            let .Some(vd_dir) = srv.config.vanilla_data_dir else {
-                return "Failed: --vanilla-data is required to load template '$id'"
-            }
-            let .Some(tpl) = sp_load_template_from_vd(vd_dir, id) else {
-                return "There is no template with type \"$id\""
-            }
-            let use_seed = seed ?? default_seed
+            let input_seed = seed ?? 0i64
+            let use_seed = if input_seed == 0 { default_seed } else { input_seed }
             let (stats, _) = sp_place_template_core(
-                mut srv, ctx.dim, tpl, bpos, rotation, mirror, integrity, use_seed, false,
+                mut srv, ctx.dim, tpl, bpos, rotation, mirror, integrity, use_seed, false, strict,
                 mut loaded_chunks, mut dirty_chunks, SP_MAX_TOTAL_BLOCKS,
             )
             sp_flush_dirty_chunks(mut srv, dirty_chunks)
-            "Placed the template \"$id\" at ${bpos.x}, ${bpos.y}, ${bpos.z} (${stats.placed} blocks, ${stats.block_entities} block entities)"
+            if stats.placed == 0 && stats.block_entities == 0 { return .Err("Failed to place template") }
+            .Ok("Loaded template \"$id\" at ${bpos.x}, ${bpos.y}, ${bpos.z}")
         },
         .Structure { id, pos } => {
-            let bpos = match pos {
-                .Some(c) => s7_resolve_block_pos(c, ctx),
-                .None => xb_math.BlockPos.new(floor_to_i32(ctx.ox), floor_to_i32(ctx.oy), floor_to_i32(ctx.oz)),
-            }
-            if !s7_valid_block_xz(bpos.x, bpos.z) || bpos.y < srv.light.min_y() || bpos.y >= srv.light.max_y() {
-                return "Failed: position (${bpos.x}, ${bpos.y}, ${bpos.z}) is out of world bounds"
-            }
+            let bpos = sp_command_pos(pos, ctx)
+            if !sp_in_world(srv, bpos) { return .Err("That position is out of this world") }
             let bare = sp_strip_ns(id)
             if bare == "fortress" {
                 let stats = sp_build_nether_fortress(mut srv, ctx.dim, bpos, default_seed, mut loaded_chunks, mut dirty_chunks)
                 sp_flush_dirty_chunks(mut srv, dirty_chunks)
-                return "Placed the structure \"$id\" at ${bpos.x}, ${bpos.y}, ${bpos.z} (${stats.placed} blocks, ${stats.block_entities} block entities)"
+                return sp_structure_result(stats, id, bpos)
             }
             if bare == "monument" {
                 let stats = sp_build_ocean_monument(mut srv, ctx.dim, bpos, default_seed, mut loaded_chunks, mut dirty_chunks)
                 sp_flush_dirty_chunks(mut srv, dirty_chunks)
-                return "Placed the structure \"$id\" at ${bpos.x}, ${bpos.y}, ${bpos.z} (${stats.placed} blocks, ${stats.block_entities} block entities)"
+                return sp_structure_result(stats, id, bpos)
             }
             let .Some(vd_dir) = srv.config.vanilla_data_dir else {
-                return "Failed: --vanilla-data is required to place structure '$id'"
+                return .Err("Failed: --vanilla-data is required to place structure '$id'")
             }
 
             let stats_opt: Option<SpPlaceStats> = match bare {
@@ -1444,7 +1507,7 @@ priv fn exec_s7_place_here(
             }
             if stats_opt is .Some(stats) {
                 sp_flush_dirty_chunks(mut srv, dirty_chunks)
-                return "Placed the structure \"$id\" at ${bpos.x}, ${bpos.y}, ${bpos.z} (${stats.placed} blocks, ${stats.block_entities} block entities)"
+                return sp_structure_result(stats, id, bpos)
             }
 
             // Generic worldgen/worldgen/structure/<bare>.json -> start_pool -> jigsaw expansion.
@@ -1453,12 +1516,13 @@ priv fn exec_s7_place_here(
                 if sp_read_json_file(json_path) is .Some(sjson) {
                     if sjson.get_view("start_pool") is .Some(spv) {
                         if spv.as_str() is .Some(start_pool) {
+                            let entries = sp_load_pool_entries(vd_dir, start_pool)
                             if sp_place_jigsaw_from_pool(
-                                mut srv, ctx.dim, vd_dir, start_pool, bpos, default_seed,
+                                mut srv, ctx.dim, vd_dir, entries.view_of(), .None, SP_MAX_JIGSAW_DEPTH, bpos, default_seed,
                                 mut loaded_chunks, mut dirty_chunks,
                             ) is .Some(stats) {
                                 sp_flush_dirty_chunks(mut srv, dirty_chunks)
-                                return "Placed the structure \"$id\" at ${bpos.x}, ${bpos.y}, ${bpos.z} (${stats.placed} blocks, ${stats.block_entities} block entities)"
+                                return sp_structure_result(stats, id, bpos)
                             }
                         }
                     }
@@ -1468,24 +1532,24 @@ priv fn exec_s7_place_here(
             // Direct template fallback: worldgen/structure/<bare>.nbt or first .nbt in directory.
             if sp_load_template_from_vd(vd_dir, id) is .Some(tpl) {
                 let (stats, _) = sp_place_template_core(
-                    mut srv, ctx.dim, tpl, bpos, "none", "none", 1.0f32, default_seed, true,
+                    mut srv, ctx.dim, tpl, bpos, "none", "none", 1.0f32, default_seed, true, false,
                     mut loaded_chunks, mut dirty_chunks, SP_MAX_TOTAL_BLOCKS,
                 )
                 sp_flush_dirty_chunks(mut srv, dirty_chunks)
-                return "Placed the structure \"$id\" at ${bpos.x}, ${bpos.y}, ${bpos.z} (${stats.placed} blocks, ${stats.block_entities} block entities)"
+                return sp_structure_result(stats, id, bpos)
             }
             if sp_first_nbt_in_dir(vd_dir, bare) is .Some(first_rel) {
                 if sp_load_template_from_vd(vd_dir, first_rel) is .Some(tpl) {
                     let (stats, _) = sp_place_template_core(
-                        mut srv, ctx.dim, tpl, bpos, "none", "none", 1.0f32, default_seed, true,
+                        mut srv, ctx.dim, tpl, bpos, "none", "none", 1.0f32, default_seed, true, false,
                         mut loaded_chunks, mut dirty_chunks, SP_MAX_TOTAL_BLOCKS,
                     )
                     sp_flush_dirty_chunks(mut srv, dirty_chunks)
-                    return "Placed the structure \"$id\" at ${bpos.x}, ${bpos.y}, ${bpos.z} (${stats.placed} blocks, ${stats.block_entities} block entities)"
+                    return sp_structure_result(stats, id, bpos)
                 }
             }
 
-            "There is no structure with type \"$id\""
+            .Err("There is no structure with type \"$id\"")
         },
     }
 }
@@ -1522,9 +1586,22 @@ pub fn plugin_place_structure(
     z: i32,
     rotation: str,
 ) -> str needs { std.sys.Fs, xb_net.NetTransport } {
-    let dim = sp_dim_for_world(world)
+    let w = world.trim()
+    if w.is_empty() {
+        return "Failed: unknown world ''"
+    }
+    let .Some(dim) = managed_resolve(srv, w) else {
+        return "Failed: unknown world '$w'"
+    }
     let rot = sp_norm_rotation(rotation)
-    let entered = dim_enter(mut srv, dim)
+    let target_code = s8_dim_to_u8(dim)
+    let need_swap = srv.active_dim != target_code
+    let resume = if need_swap { dim_suspend(mut srv) } else { 0u8 }
+    let entered = if need_swap { dim_enter(mut srv, dim) } else { false }
+    if need_swap && target_code != 0u8 && !entered {
+        dim_resume(mut srv, resume)
+        return "Failed: unable to enter world '$w'"
+    }
     let bpos = xb_math.BlockPos.new(x, y, z)
     let loaded_chunks: Set<i64> = Set.new()
     let dirty_chunks: Set<i64> = Set.new()
@@ -1536,7 +1613,7 @@ pub fn plugin_place_structure(
             .Some(vd_dir) => {
                 if sp_load_template_from_vd(vd_dir, structure_id) is .Some(tpl) {
                     let (stats, _) = sp_place_template_core(
-                        mut srv, dim, tpl, bpos, rot, "none", 1.0f32, default_seed, true,
+                        mut srv, dim, tpl, bpos, rot, "none", 1.0f32, default_seed, true, false,
                         mut loaded_chunks, mut dirty_chunks, SP_MAX_TOTAL_BLOCKS,
                     )
                     sp_flush_dirty_chunks(mut srv, dirty_chunks)
@@ -1546,7 +1623,7 @@ pub fn plugin_place_structure(
                     if sp_first_nbt_in_dir(vd_dir, bare) is .Some(first_rel) {
                         if sp_load_template_from_vd(vd_dir, first_rel) is .Some(tpl2) {
                             let (stats, _) = sp_place_template_core(
-                                mut srv, dim, tpl2, bpos, rot, "none", 1.0f32, default_seed, true,
+                                mut srv, dim, tpl2, bpos, rot, "none", 1.0f32, default_seed, true, false,
                                 mut loaded_chunks, mut dirty_chunks, SP_MAX_TOTAL_BLOCKS,
                             )
                             sp_flush_dirty_chunks(mut srv, dirty_chunks)
@@ -1581,8 +1658,11 @@ pub fn plugin_place_structure(
         )
     }
     stage6_flush_block_updates(mut srv)
-    if entered {
-        dim_leave(mut srv)
+    if need_swap {
+        if entered {
+            dim_leave(mut srv)
+        }
+        dim_resume(mut srv, resume)
     }
     reply
 }
@@ -1641,6 +1721,42 @@ pub fn plugin_regen_region(
     z2: i32,
     seed_or_fill: str,
 ) -> str needs { xb_net.NetTransport } {
+    let w = world.trim()
+    if w.is_empty() {
+        return "RegenRegion failed: unknown world ''"
+    }
+    let .Some(dim) = managed_resolve(srv, w) else {
+        return "RegenRegion failed: unknown world '$w'"
+    }
+    let target_code = s8_dim_to_u8(dim)
+    let need_swap = srv.active_dim != target_code
+    let resume = if need_swap { dim_suspend(mut srv) } else { 0u8 }
+    let entered = if need_swap { dim_enter(mut srv, dim) } else { false }
+    if need_swap && target_code != 0u8 && !entered {
+        dim_resume(mut srv, resume)
+        return "RegenRegion failed: unable to enter world '$w'"
+    }
+    let reply = plugin_regen_region_here(mut srv, world, x1, y1, z1, x2, y2, z2, seed_or_fill)
+    if need_swap {
+        if entered {
+            dim_leave(mut srv)
+        }
+        dim_resume(mut srv, resume)
+    }
+    reply
+}
+
+priv fn plugin_regen_region_here(
+    mut srv: ServerState,
+    world: str,
+    x1: i32,
+    y1: i32,
+    z1: i32,
+    x2: i32,
+    y2: i32,
+    z2: i32,
+    seed_or_fill: str,
+) -> str needs { xb_net.NetTransport } {
     let min_x = if x1 <= x2 { x1 } else { x2 }
     let max_x = if x1 <= x2 { x2 } else { x1 }
     let raw_min_y = if y1 <= y2 { y1 } else { y2 }
@@ -1660,8 +1776,6 @@ pub fn plugin_regen_region(
     if dx <= 0i64 || dy <= 0i64 || dz <= 0i64 || dx * dy * dz > 65536i64 {
         return "RegenRegion skipped: box volume exceeds 65536 limit"
     }
-    let dim = sp_dim_for_world(world)
-    let entered = dim_enter(mut srv, dim)
     let min_cx = min_x >> 4
     let max_cx = max_x >> 4
     let min_cz = min_z >> 4
@@ -1730,9 +1844,6 @@ pub fn plugin_regen_region(
     if changed > 0u64 {
         srv.stage6.block_updates_pending = true
         stage6_flush_block_updates(mut srv)
-    }
-    if entered {
-        dim_leave(mut srv)
     }
     "RegenRegion $world ($min_x,$min_y,$min_z)..($max_x,$max_y,$max_z): $changed blocks, $cleared_bes block entities cleared"
 }

@@ -39,123 +39,6 @@ pub struct SectionLightInput {
     pub block: Option<Vec<u8>>,
 }
 
-// ---------------------------------------------------------------------------
-// Packed coordinates (vanilla BlockPos / SectionPos bit layout)
-// ---------------------------------------------------------------------------
-
-priv fn sign_extend(v: u64, bits: u64) -> i64 {
-    let m = (1u64 << bits) - 1u64
-    let x = v & m
-    let sign = 1u64 << (bits - 1u64)
-    if (x & sign) != 0u64 {
-        x.to_i64() - (1u64 << bits).to_i64()
-    } else {
-        x.to_i64()
-    }
-}
-
-priv fn block_node(x: i32, y: i32, z: i32) -> i64 {
-    let xu = x.cast_unsigned().to_u64() & 0x3FFFFFFu64
-    let zu = z.cast_unsigned().to_u64() & 0x3FFFFFFu64
-    let yu = y.cast_unsigned().to_u64() & 0xFFFu64
-    ((xu << 38u64) | (zu << 12u64) | yu).cast_signed()
-}
-
-priv fn node_x(n: i64) -> i32 {
-    sign_extend(n.cast_unsigned() >> 38u64, 26u64).to_i32()
-}
-
-priv fn node_y(n: i64) -> i32 {
-    sign_extend(n.cast_unsigned(), 12u64).to_i32()
-}
-
-priv fn node_z(n: i64) -> i32 {
-    sign_extend(n.cast_unsigned() >> 12u64, 26u64).to_i32()
-}
-
-priv fn sec_node(x: i32, y: i32, z: i32) -> i64 {
-    let xu = x.cast_unsigned().to_u64() & 0x3FFFFFu64
-    let zu = z.cast_unsigned().to_u64() & 0x3FFFFFu64
-    let yu = y.cast_unsigned().to_u64() & 0xFFFFFu64
-    ((xu << 42u64) | (zu << 20u64) | yu).cast_signed()
-}
-
-priv fn sec_x(n: i64) -> i32 {
-    sign_extend(n.cast_unsigned() >> 42u64, 22u64).to_i32()
-}
-
-priv fn sec_y(n: i64) -> i32 {
-    sign_extend(n.cast_unsigned(), 20u64).to_i32()
-}
-
-priv fn sec_z(n: i64) -> i32 {
-    sign_extend(n.cast_unsigned() >> 20u64, 22u64).to_i32()
-}
-
-priv fn sec_of_block(n: i64) -> i64 {
-    sec_node(node_x(n) >> 4i32, node_y(n) >> 4i32, node_z(n) >> 4i32)
-}
-
-priv fn zero_node(n: i64) -> i64 {
-    sec_node(sec_x(n), 0i32, sec_z(n))
-}
-
-priv fn zero_node_of(x: i32, z: i32) -> i64 {
-    sec_node(x, 0i32, z)
-}
-
-priv fn sec_offset(n: i64, dx: i32, dy: i32, dz: i32) -> i64 {
-    sec_node(sec_x(n) + dx, sec_y(n) + dy, sec_z(n) + dz)
-}
-
-@overflow(wrap)
-priv fn chunk_pack(x: i32, z: i32) -> i64 {
-    (x.cast_unsigned().to_u64() | (z.cast_unsigned().to_u64() << 32u64)).cast_signed()
-}
-
-@overflow(wrap)
-priv fn chunk_unpack_x(p: i64) -> i32 {
-    (p.cast_unsigned() & 0xFFFFFFFFu64).to_u32().cast_signed()
-}
-
-@overflow(wrap)
-priv fn chunk_unpack_z(p: i64) -> i32 {
-    (p.cast_unsigned() >> 32u64).to_u32().cast_signed()
-}
-
-@overflow(wrap)
-priv fn light_sec_bit(light_sec: u64) -> u64 {
-    if light_sec < 64u64 {
-        1u64 << light_sec
-    } else {
-        0u64
-    }
-}
-
-priv fn node_offset(n: i64, d: u8) -> i64 {
-    let x = node_x(n)
-    let y = node_y(n)
-    let z = node_z(n)
-    if d == 0u8 {
-        block_node(x, y - 1i32, z)
-    } else if d == 1u8 {
-        block_node(x, y + 1i32, z)
-    } else if d == 2u8 {
-        block_node(x, y, z - 1i32)
-    } else if d == 3u8 {
-        block_node(x, y, z + 1i32)
-    } else if d == 4u8 {
-        block_node(x - 1i32, y, z)
-    } else {
-        block_node(x + 1i32, y, z)
-    }
-}
-
-priv fn local_index(node: i64) -> u64 {
-    (((node_y(node) & 15i32).to_u64()) << 8u64)
-        | (((node_z(node) & 15i32).to_u64()) << 4u64)
-        | ((node_x(node) & 15i32).to_u64())
-}
 
 // ---------------------------------------------------------------------------
 // QueueEntry bit packing
@@ -505,12 +388,13 @@ priv fn fill_sky_from_column(
     if top_idx < 0i32 {
         return SkyChunkData { sky_raw, sky_populated: false }
     }
-    let air_raw = opacity.raw(0u32)
+    let (air_raw, air_shape) = opacity.raw_and_shape(0u32)
     for col_i in 0..256u64 {
         let x = col_i & 15u64
         let z = col_i >> 4u64
         let top_y = (min_section + top_idx + 1i32) * 16i32
         let top_raw = air_raw
+        let top_shape = air_shape
         let found = min_y_src
         let hit = false
         let si = top_idx
@@ -521,13 +405,14 @@ priv fn fill_sky_from_column(
                 let yy: i32 = 15i32
                 while yy >= 0i32 {
                     let bs = sec.get_block(x, yy.to_u64(), z)
-                    let bs_raw = opacity.raw(bs)
-                    if opacity_edge_occludes(top_raw, bs_raw) {
+                    let (bs_raw, bs_shape) = opacity.raw_and_shape(bs)
+                    if opacity_shape_edge_occludes(top_raw, top_shape, bs_raw, bs_shape) {
                         found = top_y
                         hit = true
                         break
                     }
                     top_raw = bs_raw
+                    top_shape = bs_shape
                     top_y -= 1i32
                     yy -= 1i32
                 }
@@ -536,6 +421,7 @@ priv fn fill_sky_from_column(
                 }
             } else {
                 top_raw = air_raw
+                top_shape = air_shape
                 top_y = (min_section + si) * 16i32
             }
             si -= 1i32
@@ -560,19 +446,22 @@ priv fn find_lowest_below(
     z: i32,
     start_y: i32,
     start_raw: u16,
+    start_shape: u8,
     opacity: LightOpacityTable,
 ) -> i32 {
     let lx = (x & 15i32).to_u64()
     let lz = (z & 15i32).to_u64()
     let top_y = start_y
     let top_raw = start_raw
+    let top_shape = start_shape
     let bottom_y = start_y - 1i32
     while bottom_y >= min_y_src {
-        let bottom_raw = opacity.raw(col.get_block(lx, bottom_y, lz))
-        if opacity_edge_occludes(top_raw, bottom_raw) {
+        let (bottom_raw, bottom_shape) = opacity.raw_and_shape(col.get_block(lx, bottom_y, lz))
+        if opacity_shape_edge_occludes(top_raw, top_shape, bottom_raw, bottom_shape) {
             return top_y
         }
         top_raw = bottom_raw
+        top_shape = bottom_shape
         top_y = bottom_y
         bottom_y -= 1i32
     }
@@ -595,29 +484,29 @@ priv fn sky_update_col(
     }
     let lx = x.to_u64()
     let lz = z.to_u64()
-    let top_raw = opacity.raw(col.get_block(lx, y + 1i32, lz))
-    let middle_raw = opacity.raw(col.get_block(lx, y, lz))
+    let (top_raw, top_shape) = opacity.raw_and_shape(col.get_block(lx, y + 1i32, lz))
+    let (middle_raw, middle_shape) = opacity.raw_and_shape(col.get_block(lx, y, lz))
     let handled = false
-    if opacity_edge_occludes(top_raw, middle_raw) {
+    if opacity_shape_edge_occludes(top_raw, top_shape, middle_raw, middle_shape) {
         if y + 1i32 > current {
             sky_set_raw(mut sc, min_y_src, x, z, y + 1i32)
             handled = true
         }
     } else if y + 1i32 == current {
-        let v = find_lowest_below(col, min_y_src, x, z, y, middle_raw, opacity)
+        let v = find_lowest_below(col, min_y_src, x, z, y, middle_raw, middle_shape, opacity)
         sky_set_raw(mut sc, min_y_src, x, z, v)
         handled = true
     }
     if handled {
         return
     }
-    let bottom_raw = opacity.raw(col.get_block(lx, y - 1i32, lz))
-    if opacity_edge_occludes(middle_raw, bottom_raw) {
+    let (bottom_raw, bottom_shape) = opacity.raw_and_shape(col.get_block(lx, y - 1i32, lz))
+    if opacity_shape_edge_occludes(middle_raw, middle_shape, bottom_raw, bottom_shape) {
         if y > current {
             sky_set_raw(mut sc, min_y_src, x, z, y)
         }
     } else if y == current {
-        let v = find_lowest_below(col, min_y_src, x, z, y - 1i32, bottom_raw, opacity)
+        let v = find_lowest_below(col, min_y_src, x, z, y - 1i32, bottom_raw, bottom_shape, opacity)
         sky_set_raw(mut sc, min_y_src, x, z, v)
     }
 }
@@ -638,6 +527,7 @@ pub struct LightEngine {
     min_y_src: i32,
     has_skylight: bool,
     probe_mode: bool,
+    offline: bool,
     opacity: LightOpacityTable,
     loaded: Set<i64>,
     lit: Set<i64>,
@@ -707,6 +597,7 @@ priv fn new_engine_inner(
         min_y_src: min_y - 1i32,
         has_skylight,
         probe_mode,
+        offline: false,
         opacity,
         loaded: Set.new(),
         lit: Set.new(),
@@ -767,6 +658,51 @@ pub fn LightEngine.new_deferred_sync(
     move opacity: LightOpacityTable,
 ) -> LightEngine {
     new_engine_inner(min_y, section_count, has_skylight, true, move opacity)
+}
+
+/// Initial lighting for a closed region, in section creation order. Unlike live
+/// installs, all border heights are available before the first source is queued.
+pub fn LightEngine.light_region(
+    world: xb_world_core.WorldMap,
+    order: [xb_math.ChunkPos],
+    min_y: i32,
+    section_count: u64,
+    has_skylight: bool,
+    move opacity: LightOpacityTable,
+) -> LightEngine {
+    let eng = LightEngine.new_deferred_sync(min_y, section_count, has_skylight, move opacity)
+    eng.offline = true
+    for i in 0..order.len() {
+        let pos = order[i]
+        let pack = pos.pack_long()
+        let .Some(col) = world.get_chunk_view(pos) else { continue }
+        let _ = eng.loaded.insert(pack)
+        if has_skylight {
+            let sc = fill_sky_from_column(
+                col, eng.min_section, eng.section_count_i32, eng.min_y_src, eng.opacity,
+            )
+            eng.sky_chunks.insert(pack, move sc)
+        }
+    }
+    // A later neighbor can create a filled sky layer but cannot retroactively
+    // seed rays from it. Drain both queues only after all layers exist.
+    for i in 0..order.len() {
+        let pos = order[i]
+        let .Some(col) = world.get_chunk_view(pos) else { continue }
+        for si in 0..std.num.min(section_count, col.sections.len()) {
+            if !col.sections[si].has_only_air() {
+                let node = sec_node(pos.x, eng.min_section + si.to_i32(), pos.z)
+                silent_update_section_status(mut eng, node, false)
+            }
+        }
+        propagate_sources_block(mut eng, world, LAYER_BLOCK, pos.x, pos.z)
+        if has_skylight {
+            propagate_sources_sky(mut eng, world, LAYER_SKY, pos.x, pos.z)
+        }
+        let _ = eng.lit.insert(pos.pack_long())
+    }
+    let _ = eng.run_updates(world)
+    eng
 }
 
 pub fn LightEngine.overworld(move opacity: LightOpacityTable) -> LightEngine {
@@ -869,53 +805,33 @@ priv fn level_in(eng: LightEngine, layer: u8, node: i64) -> Option<i32> {
 
 priv fn slot_write(mut eng: LightEngine, layer: u8, key: i64, idx: u64, val: u8) -> bool {
     if layer == LAYER_SKY {
-        if eng.slot_sky.contains(key) {
-            let old = eng.slot_sky.remove(key)
-            match old {
-                .Some(l) => {
-                    layer_set(mut l, idx, val)
-                    eng.slot_sky.insert(key, move l)
-                    true
-                },
-                .None => false,
+        if eng.slot_sky.index_of_opt(key) is .Some(map_idx) {
+            eng.slot_sky.with_value_mut(map_idx) { mut l =>
+                layer_set(mut l, idx, val)
             }
-        } else if eng.s_deferred.contains(key) {
-            let old = eng.s_deferred.remove(key)
-            match old {
-                .Some(l) => {
-                    layer_set(mut l, idx, val)
-                    eng.s_deferred.insert(key, move l)
-                    true
-                },
-                .None => false,
-            }
-        } else {
-            false
+            return true
         }
+        if eng.s_deferred.index_of_opt(key) is .Some(map_idx) {
+            eng.s_deferred.with_value_mut(map_idx) { mut l =>
+                layer_set(mut l, idx, val)
+            }
+            return true
+        }
+        false
     } else {
-        if eng.slot_block.contains(key) {
-            let old = eng.slot_block.remove(key)
-            match old {
-                .Some(l) => {
-                    layer_set(mut l, idx, val)
-                    eng.slot_block.insert(key, move l)
-                    true
-                },
-                .None => false,
+        if eng.slot_block.index_of_opt(key) is .Some(map_idx) {
+            eng.slot_block.with_value_mut(map_idx) { mut l =>
+                layer_set(mut l, idx, val)
             }
-        } else if eng.b_deferred.contains(key) {
-            let old = eng.b_deferred.remove(key)
-            match old {
-                .Some(l) => {
-                    layer_set(mut l, idx, val)
-                    eng.b_deferred.insert(key, move l)
-                    true
-                },
-                .None => false,
-            }
-        } else {
-            false
+            return true
         }
+        if eng.b_deferred.index_of_opt(key) is .Some(map_idx) {
+            eng.b_deferred.with_value_mut(map_idx) { mut l =>
+                layer_set(mut l, idx, val)
+            }
+            return true
+        }
+        false
     }
 }
 
@@ -956,7 +872,7 @@ priv fn set_stored_level(mut eng: LightEngine, layer: u8, node: i64, level: i32)
     let sec = sec_of_block(node)
     let idx = local_index(node)
     let ok = slot_write(mut eng, layer, sec, idx, level.to_u8())
-    if ok {
+    if ok && !eng.offline {
         affected_add_around(mut eng, layer, node)
     }
     ok
@@ -1006,20 +922,14 @@ priv fn remove_layer(mut eng: LightEngine, layer: u8, node: i64) {
     let has_idx = light_idx(eng, sec_y(node)).is_some()
     if loaded && has_idx {
         if layer == LAYER_SKY {
-            if eng.slot_sky.contains(node) {
-                let old = eng.slot_sky.remove(node)
-                match old {
-                    .Some(l) => { stored = l },
-                    .None => {},
-                }
+            match eng.slot_sky.remove(node) {
+                .Some(l) => { stored = l },
+                .None => {},
             }
         } else {
-            if eng.slot_block.contains(node) {
-                let old = eng.slot_block.remove(node)
-                match old {
-                    .Some(l) => { stored = l },
-                    .None => {},
-                }
+            match eng.slot_block.remove(node) {
+                .Some(l) => { stored = l },
+                .None => {},
             }
         }
     }
@@ -1325,8 +1235,11 @@ priv fn silent_update_section_status(mut eng: LightEngine, node: i64, empty: boo
     put_section_state_silent(mut eng, node, new_state)
     let inc = if empty { -1i32 } else { 1i32 }
     for dx in -1i32..=1i32 {
-        for dy in -1i32..=1i32 {
-            for dz in -1i32..=1i32 {
+        for dz in -1i32..=1i32 {
+            if eng.offline && !eng.loaded.contains(chunk_pack(sec_x(node) + dx, sec_z(node) + dz)) {
+                continue
+            }
+            for dy in -1i32..=1i32 {
                 if dx != 0i32 || dy != 0i32 || dz != 0i32 {
                     let n = sec_offset(node, dx, dy, dz)
                     let ns = match eng.section_states.lookup(n) {
@@ -1569,18 +1482,22 @@ priv fn lowest_source_y(eng: LightEngine, x: i32, z: i32, default: i32) -> i32 {
     }
 }
 
-priv fn raw_at_node(eng: LightEngine, world: xb_world_core.WorldMap, node: i64) -> u16 {
+priv fn raw_shape_at_node(eng: LightEngine, world: xb_world_core.WorldMap, node: i64) -> (u16, u8) {
     let x = node_x(node)
     let y = node_y(node)
     let z = node_z(node)
     let pack = chunk_pack(x >> 4i32, z >> 4i32)
     if !eng.loaded.contains(pack) {
-        return eng.opacity.unknown_raw()
+        return (eng.opacity.unknown_raw(), 0u8)
     }
     match world.chunks.get_view(pack) {
-        .Some(col) => eng.opacity.raw(col.get_block((x & 15i32).to_u64(), y, (z & 15i32).to_u64())),
-        .None => eng.opacity.unknown_raw(),
+        .Some(col) => eng.opacity.raw_and_shape(col.get_block((x & 15i32).to_u64(), y, (z & 15i32).to_u64())),
+        .None => (eng.opacity.unknown_raw(), 0u8),
     }
+}
+
+priv fn raw_at_node(eng: LightEngine, world: xb_world_core.WorldMap, node: i64) -> u16 {
+    raw_shape_at_node(eng, world, node).0
 }
 
 priv fn get_emission(eng: LightEngine, layer: u8, node: i64, raw: u16) -> i32 {
@@ -1809,6 +1726,10 @@ priv fn propagate_from_empty_sections(
             while ly >= 0i32 {
                 let bn = block_node(x, min_y + ly, z)
                 if increase {
+                    if eng.offline && to_level <= get_stored_level(eng, layer, bn) {
+                        ly -= 1i32
+                        continue
+                    }
                     let _ = set_stored_level(mut eng, layer, bn, to_level)
                     if to_level > 1i32 {
                         enq_inc(
@@ -1858,11 +1779,12 @@ priv fn gather_increase(
     from_node: i64,
     data: i64,
     from_level: i32,
-) -> Vec<IncHit> {
-    let hits: Vec<IncHit> = Vec.with_capacity(6u64)
+    mut hits: Vec<IncHit>,
+) {
+    hits.clear()
     let from_empty = is_from_empty_shape(data)
-    let from_raw = 0u16
-    let from_raw_valid = false
+    let from_shape = 0u8
+    let from_shape_valid = false
     let max_new = from_level - 1i32
     let d = 0u8
     while d < 6u8 {
@@ -1872,21 +1794,21 @@ priv fn gather_increase(
             match lvl_opt {
                 .Some(to_level) => {
                     if max_new > to_level {
-                        let to_raw = raw_at_node(eng, world, to)
+                        let (to_raw, to_shape) = raw_shape_at_node(eng, world, to)
                         let att = light_attenuation(opacity_damp(to_raw)).to_i32()
                         let nl = from_level - att
                         if nl > to_level {
                             let ok = true
                             if from_empty {
-                                if opacity_shape_occludes_from_empty(to_raw, d) {
+                                if opacity_shape_occludes_from_empty_id(to_shape, d) {
                                     ok = false
                                 }
                             } else {
-                                if !from_raw_valid {
-                                    from_raw = raw_at_node(eng, world, from_node)
-                                    from_raw_valid = true
+                                if !from_shape_valid {
+                                    from_shape = raw_shape_at_node(eng, world, from_node).1
+                                    from_shape_valid = true
                                 }
-                                if opacity_shape_occludes(from_raw, to_raw, d) {
+                                if opacity_shape_occludes_id(from_shape, to_shape, d) {
                                     ok = false
                                 }
                             }
@@ -1906,7 +1828,6 @@ priv fn gather_increase(
         }
         d += 1u8
     }
-    hits
 }
 
 priv fn gather_decrease(
@@ -1963,13 +1884,14 @@ priv fn propagate_increase(
     from_node: i64,
     data: i64,
     from_level: i32,
+    mut hits: Vec<IncHit>,
 ) {
     let empty_below = if layer == LAYER_SKY {
         count_empty_sections_below_if_at_border(eng, layer, from_node)
     } else {
         0i32
     }
-    let hits = gather_increase(eng, world, layer, from_node, data, from_level)
+    gather_increase(eng, world, layer, from_node, data, from_level, mut hits)
     for i in 0..hits.len() {
         let h = hits[i]
         let _ = set_stored_level(mut eng, layer, h.to, h.new_level)
@@ -2200,19 +2122,15 @@ priv fn sky_border(eng: LightEngine, cx: i32, cz: i32, which: u8) -> (Vec<i32>, 
 priv fn sky_take_slot(mut eng: LightEngine, sec: i64) -> (u8, SparseLayer) {
     let loaded = eng.loaded.contains(chunk_pack(sec_x(sec), sec_z(sec)))
     let has_idx = light_idx(eng, sec_y(sec)).is_some()
-    if loaded && has_idx && eng.slot_sky.contains(sec) {
-        let old = eng.slot_sky.remove(sec)
-        match old {
+    if loaded && has_idx {
+        match eng.slot_sky.remove(sec) {
             .Some(l) => return (1u8, l),
             .None => {},
         }
     }
-    if eng.s_deferred.contains(sec) {
-        let old = eng.s_deferred.remove(sec)
-        match old {
-            .Some(l) => return (2u8, l),
-            .None => {},
-        }
+    match eng.s_deferred.remove(sec) {
+        .Some(l) => return (2u8, l),
+        .None => {},
     }
     (0u8, layer_absent())
 }
@@ -2295,8 +2213,9 @@ priv fn propagate_sources_sky(
         let (slot_kind, slot) = sky_take_slot(mut eng, sec)
         if own_highest <= section_min_y {
             if slot_kind != 0u8 {
-                let already = slot.kind == 4u8 && all_ff(slot)
-                if !already {
+                if eng.offline {
+                    layer_fill(mut slot, 15u8)
+                } else if !all_ff(slot) {
                     slot.kind = 4u8
                     slot.fill = 0u8
                     slot.data = xb_world_core.new_light_layer(0xFFu8)
@@ -2454,7 +2373,9 @@ priv fn propagate_sources_sky(
         }
         if slot_kind != 0u8 {
             sky_put_slot(mut eng, sec, slot_kind, move slot)
-            affected_insert(mut eng, layer, sec)
+            if !eng.offline {
+                affected_insert(mut eng, layer, sec)
+            }
         }
         if !sources_below {
             break
@@ -2589,6 +2510,7 @@ priv fn run_layer(mut eng: LightEngine, world: xb_world_core.WorldMap, layer: u8
         propagate_decrease(mut eng, world, layer, fr, data)
     }
     q_clear(mut eng, layer, false)
+    let hits: Vec<IncHit> = Vec.new()
     while q_head(eng, layer, true) < q_len(eng, layer, true) {
         let head = q_head(eng, layer, true)
         let fr = q_get(eng, layer, true, head)
@@ -2602,9 +2524,9 @@ priv fn run_layer(mut eng: LightEngine, world: xb_world_core.WorldMap, layer: u8
         }
         if is_increase_from_emission(data) && fl < target {
             let _ = set_stored_level(mut eng, layer, fr, target)
-            propagate_increase(mut eng, world, layer, fr, data, target)
+            propagate_increase(mut eng, world, layer, fr, data, target, mut hits)
         } else if fl == target {
-            propagate_increase(mut eng, world, layer, fr, data, fl)
+            propagate_increase(mut eng, world, layer, fr, data, fl, mut hits)
         }
     }
     q_clear(mut eng, layer, true)
@@ -2615,59 +2537,39 @@ priv fn run_layer(mut eng: LightEngine, world: xb_world_core.WorldMap, layer: u8
 
 priv fn fill_empty_layer(mut eng: LightEngine, layer: u8, node: i64) {
     if layer == LAYER_SKY {
-        if eng.slot_sky.contains(node) {
+        if eng.slot_sky.index_of_opt(node) is .Some(map_idx) {
             affected_insert(mut eng, layer, node)
-            let old = eng.slot_sky.remove(node)
-            match old {
-                .Some(l) => {
-                    if layer_is_empty(l) {
-                        layer_fill(mut l, 15u8)
-                    }
-                    eng.slot_sky.insert(node, move l)
-                },
-                .None => {},
+            eng.slot_sky.with_value_mut(map_idx) { mut l =>
+                if layer_is_empty(l) {
+                    layer_fill(mut l, 15u8)
+                }
             }
             return
         }
-        if eng.s_deferred.contains(node) {
+        if eng.s_deferred.index_of_opt(node) is .Some(map_idx) {
             affected_insert(mut eng, layer, node)
-            let old = eng.s_deferred.remove(node)
-            match old {
-                .Some(l) => {
-                    if layer_is_empty(l) {
-                        layer_fill(mut l, 15u8)
-                    }
-                    eng.s_deferred.insert(node, move l)
-                },
-                .None => {},
+            eng.s_deferred.with_value_mut(map_idx) { mut l =>
+                if layer_is_empty(l) {
+                    layer_fill(mut l, 15u8)
+                }
             }
         }
     } else {
-        if eng.slot_block.contains(node) {
+        if eng.slot_block.index_of_opt(node) is .Some(map_idx) {
             affected_insert(mut eng, layer, node)
-            let old = eng.slot_block.remove(node)
-            match old {
-                .Some(l) => {
-                    if layer_is_empty(l) {
-                        layer_fill(mut l, 15u8)
-                    }
-                    eng.slot_block.insert(node, move l)
-                },
-                .None => {},
+            eng.slot_block.with_value_mut(map_idx) { mut l =>
+                if layer_is_empty(l) {
+                    layer_fill(mut l, 15u8)
+                }
             }
             return
         }
-        if eng.b_deferred.contains(node) {
+        if eng.b_deferred.index_of_opt(node) is .Some(map_idx) {
             affected_insert(mut eng, layer, node)
-            let old = eng.b_deferred.remove(node)
-            match old {
-                .Some(l) => {
-                    if layer_is_empty(l) {
-                        layer_fill(mut l, 15u8)
-                    }
-                    eng.b_deferred.insert(node, move l)
-                },
-                .None => {},
+            eng.b_deferred.with_value_mut(map_idx) { mut l =>
+                if layer_is_empty(l) {
+                    layer_fill(mut l, 15u8)
+                }
             }
         }
     }
@@ -2780,16 +2682,12 @@ priv fn unload_chunk_core(mut eng: LightEngine, cx: i32, cz: i32) {
     if eng.loaded.contains(chunk_pack(cx, cz)) {
         for i in 0i32..ls {
             let node = sec_node(cx, min_ls + i, cz)
-            if eng.slot_block.contains(node) {
-                let old = eng.slot_block.remove(node)
-                match old {
-                    .Some(l) => { eng.b_deferred.insert(node, move l) },
-                    .None => {},
-                }
+            match eng.slot_block.remove(node) {
+                .Some(l) => { eng.b_deferred.insert(node, move l) },
+                .None => {},
             }
-            if eng.has_skylight && eng.slot_sky.contains(node) {
-                let old = eng.slot_sky.remove(node)
-                match old {
+            if eng.has_skylight {
+                match eng.slot_sky.remove(node) {
                     .Some(l) => { eng.s_deferred.insert(node, move l) },
                     .None => {},
                 }
@@ -3462,14 +3360,14 @@ priv fn pull_from_loaded_neighbors(
             pulls.clear()
             for i in 0..direct_pulls.len() {
                 let dp = direct_pulls[i]
-                let i_raw = raw_at_node(eng, world, dp.i_node)
+                let (i_raw, i_shape) = raw_shape_at_node(eng, world, dp.i_node)
                 let nl = dp.n_level - light_attenuation(opacity_damp(i_raw)).to_i32()
                 if nl > get_stored_level(eng, LAYER_SKY, dp.i_node) {
                     let ok = if dp.n_air_above_top {
-                        !opacity_shape_occludes_from_empty(i_raw, dp.dir)
+                        !opacity_shape_occludes_from_empty_id(i_shape, dp.dir)
                     } else {
-                        let n_raw = raw_at_node(eng, world, dp.n_node)
-                        !opacity_shape_occludes(n_raw, i_raw, dp.dir)
+                        let n_shape = raw_shape_at_node(eng, world, dp.n_node).1
+                        !opacity_shape_occludes_id(n_shape, i_shape, dp.dir)
                     }
                     if ok {
                         let _ = set_stored_level(mut eng, LAYER_SKY, dp.i_node, nl)

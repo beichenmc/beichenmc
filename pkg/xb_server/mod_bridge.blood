@@ -137,28 +137,90 @@ pub fn mod_is_allowed_mod_path(srv: ServerState, path: str) -> bool {
 
 /// Returns the `beichen:item_id` custom item ID attached to the player's currently held stack.
 pub fn mod_held_custom_item_id(srv: ServerState, conn_raw: u64) -> Option<str> {
-    if conn_raw == 0u64 || srv.hot_plugins.mod_runtime.registry.items.is_empty() {
+    mod_hand_item_id(srv, conn_raw, 0)
+}
+
+/// Returns the verified registered custom item ID attached to `st` (or `.None`).
+pub fn mod_custom_item_id_of_stack(srv: ServerState, st: xb_menu.ItemStack) -> Option<str> {
+    if srv.hot_plugins.mod_runtime.registry.items.is_empty() {
         return .None
     }
-    let .Some(s) = srv.sessions.get_view(conn_raw) else {
-        return .None
+    let .Some(id) = mod_stack_id(st) else { return .None }
+    let .Some(reg) = srv.hot_plugins.mod_runtime.registry.get_item(id) else { return .None }
+    if reg.mod_id.is_empty() { return .None }
+    let expected_name = if !reg.def.base_material.is_empty() {
+        reg.def.base_material
+    } else {
+        "minecraft:stone"
     }
-    let slot_idx = s.inventory.selected.to_u64()
-    if slot_idx >= s.inventory.slots.len() {
-        return .None
-    }
-    let st = s.inventory.slots[slot_idx]
-    if xb_menu.is_empty(st) {
-        return .None
-    }
-    if st.components.get_compound("minecraft:custom_data") is .Some(cd) {
-        if cd.get_str("beichen:item_id") is .Some(cid) {
-            if !cid.is_empty() {
-                return .Some(cid)
-            }
+    if resolve_item_id(srv, expected_name) is .Some(expected_id) {
+        if st.item_id != expected_id {
+            return .None
         }
+    } else if item_name_by_id(srv, st.item_id) != "minecraft:stone" && st.item_id != 1u32 {
+        return .None
     }
-    .None
+    .Some(move id)
+}
+
+priv fn mod_stack_id(st: xb_menu.ItemStack) -> Option<str> {
+    if xb_menu.is_empty(st) { return .None }
+    let .Some(.Compound(data)) = st.components.get_view("minecraft:custom_data") else { return .None }
+    data.get_str("beichen:item_id")
+}
+
+priv fn mod_hand_item_owner(srv: ServerState, conn_raw: u64, hand: i32) -> Option<(str, str)> {
+    if (hand != 0 && hand != 1) || srv.hot_plugins.mod_runtime.registry.items.is_empty() {
+        return .None
+    }
+    let .Some(s) = srv.sessions.get_view(conn_raw) else { return .None }
+    let .Some(st) = s.inventory.slots.get_view(wi_held_slot_index(s, hand)) else { return .None }
+    let .Some(id) = mod_stack_id(st) else { return .None }
+    let .Some(reg) = srv.hot_plugins.mod_runtime.registry.get_item(id) else { return .None }
+    if reg.mod_id.is_empty() { return .None }
+    let expected_name = if !reg.def.base_material.is_empty() {
+        reg.def.base_material
+    } else {
+        "minecraft:stone"
+    }
+    if resolve_item_id(srv, expected_name) is .Some(expected_id) {
+        if st.item_id != expected_id {
+            return .None
+        }
+    } else if item_name_by_id(srv, st.item_id) != "minecraft:stone" && st.item_id != 1u32 {
+        return .None
+    }
+    .Some((move id, xb_api.own_str(reg.mod_id)))
+}
+
+priv fn mod_hand_item_id(srv: ServerState, conn_raw: u64, hand: i32) -> Option<str> {
+    let .Some((id, _owner)) = mod_hand_item_owner(srv, conn_raw, hand) else { return .None }
+    .Some(move id)
+}
+
+priv fn mod_item_owner(srv: ServerState, custom_item_id: str) -> Option<str> {
+    if custom_item_id.is_empty() { return .None }
+    let .Some(reg) = srv.hot_plugins.mod_runtime.registry.get_item(custom_item_id) else {
+        return .None
+    }
+    if reg.mod_id.is_empty() { return .None }
+    .Some(xb_api.own_str(reg.mod_id))
+}
+
+priv fn mod_actor_rotation(srv: ServerState, conn_raw: u64) -> (f32, f32) {
+    let .Some(s) = srv.sessions.get_view(conn_raw) else {
+        return (0.0f32, 0.0f32)
+    }
+    let yaw = if std.f32.is_finite(s.yaw) { s.yaw } else { 0.0f32 }
+    let pitch = if std.f32.is_finite(s.pitch) { s.pitch } else { 0.0f32 }
+    (yaw, pitch)
+}
+
+priv fn mod_actor_can_act(srv: ServerState, conn_raw: u64) -> bool {
+    match srv.sessions.get_view(conn_raw) {
+        .Some(s) => !s.vitals.dead && s.vitals.gamemode != .Spectator,
+        .None => false,
+    }
 }
 
 /// Boot-time Phase 1 discovery and loading of `.xbmod` bundles in `<work_dir>/mods/`.
@@ -197,7 +259,7 @@ pub fn mod_boot_load_bundles(
         ) {
             .Ok(actions) => {
                 if !actions.is_empty() {
-                    apply_plugin_actions(mut srv, actions.view_of())
+                    mod_apply_actions_for_owner(mut srv, mod_id, move actions)
                 }
             },
             .Err(err) => {
@@ -244,7 +306,11 @@ pub fn mod_maybe_register_loaded_plugin(
     }
     let actions = take_actions_buf(mut srv)
     srv.hot_plugins.dispatch_mod_register_for(name, srv.tick, mut actions)
-    apply_and_restore_actions(mut srv, move actions)
+    if !actions.is_empty() {
+        mod_apply_actions_for_owner(mut srv, name, move actions)
+    } else {
+        restore_actions_buf(mut srv, move actions)
+    }
     mod_flush_safety_notices(mut srv)
 }
 
@@ -454,14 +520,6 @@ pub fn mod_on_player_join(
     }
 }
 
-priv fn mod_inv_slot_to_container_slot(inv_slot: u64) -> i16 {
-    if inv_slot < 9u64 {
-        (36u64 + inv_slot).to_i16()
-    } else {
-        inv_slot.to_i16()
-    }
-}
-
 priv fn mod_attach_item_components(
     mut stack: xb_menu.ItemStack,
     reg: xb_mod.RegisteredItem,
@@ -506,109 +564,577 @@ priv fn mod_attach_item_components(
         stack.components.put_compound("minecraft:custom_model_data", move cmd)
     }
     if def.enchantment_glint {
+        let _ = stack.components.remove("!minecraft:enchantment_glint_override")
         stack.components.put_bool("minecraft:enchantment_glint_override", true)
+    }
+    fm_attach_custom_item_food_and_meta(mut stack, def)
+}
+
+priv fn mod_sync_changed_slot(mut srv: ServerState, s: Session, slot: u64) needs { xb_net.NetTransport } {
+    if srv.play_conns.contains(s.conn_id.raw) {
+        let _ = send_rich_container_slot(mut srv, s.conn_id, 0, s.inventory.state_id, slot.to_i16(), s.inventory.slots[slot])
+        broadcast_player_equipment_slot(mut srv, s, slot)
     }
 }
 
-priv fn mod_send_custom_item_slot_pkt(
-    mut srv: ServerState,
-    target: u64,
-    slot: i16,
-    item_id: i32,
-    count: u8,
-    reg: xb_mod.RegisteredItem,
-) needs { xb_net.NetTransport } {
-    if !srv.play_conns.contains(target) {
-        return
+priv fn mod_clear_custom_item(mut srv: ServerState, mut s: Session, id: str) needs { xb_net.NetTransport } {
+    let refresh_preview = false
+    for slot in 0..s.inventory.slots.len() {
+        let .Some(cid) = mod_stack_id(s.inventory.slots[slot]) else { continue }
+        if cid != id { continue }
+        xb_menu.clear_stack(mut s.inventory.slots[slot])
+        let _ = xb_menu.bump_state(mut s.inventory)
+        mod_sync_changed_slot(mut srv, s, slot)
+        if slot >= xb_menu.SLOT_CRAFT_START && slot <= xb_menu.SLOT_CRAFT_END {
+            refresh_preview = true
+        }
     }
-    let def = reg.def
-    let has_max_stack = def.max_stack_size > 0u8 && def.max_stack_size != 64u8
-    let has_max_damage = def.max_damage > 0u16
-    let has_name = !def.display_name.is_empty()
-    let has_model = !def.item_model.is_empty()
-    let has_lore = !def.lore.is_empty()
-    let has_cmd = def.custom_model_data != 0
-    let has_glint = def.enchantment_glint
-
-    let added: i32 = 1
-        + (if has_max_stack { 1 } else { 0 })
-        + (if has_max_damage { 1 } else { 0 })
-        + (if has_name { 1 } else { 0 })
-        + (if has_model { 1 } else { 0 })
-        + (if has_lore { 1 } else { 0 })
-        + (if has_cmd { 1 } else { 0 })
-        + (if has_glint { 1 } else { 0 })
-
-    let custom_data = xb_nbt.NbtCompound.new()
-    custom_data.put_str("beichen:item_id", xb_api.own_str(def.id))
-    custom_data.put_int("beichen:numeric_id", reg.numeric_id.cast_signed())
-
-    srv.writer.clear()
-    srv.writer.write_varint(0)
-    srv.writer.write_varint(1)
-    srv.writer.write_i16_be(slot)
-    srv.writer.write_varint(count.to_i32())
-    srv.writer.write_varint(item_id)
-    srv.writer.write_varint(added)
-    srv.writer.write_varint(0)
-
-    let enc_ok = try {
-        // 0: minecraft:custom_data
-        srv.writer.write_varint(xb_proto.COMP_CUSTOM_DATA)
-        srv.writer.write_nbt_network(custom_data)?
-        // 1: minecraft:max_stack_size
-        if has_max_stack {
-            srv.writer.write_varint(xb_proto.COMP_MAX_STACK_SIZE)
-            srv.writer.write_varint(def.max_stack_size.to_i32())
-        }
-        // 2: minecraft:max_damage
-        if has_max_damage {
-            srv.writer.write_varint(xb_proto.COMP_MAX_DAMAGE)
-            srv.writer.write_varint(def.max_damage.to_i32())
-        }
-        // 6: minecraft:custom_name
-        if has_name {
-            srv.writer.write_varint(xb_proto.COMP_CUSTOM_NAME)
-            srv.writer.write_text_component(xb_proto.TextComponent.plain(def.display_name))?
-        }
-        // 10: minecraft:item_model
-        if has_model {
-            srv.writer.write_varint(xb_proto.COMP_ITEM_MODEL)
-            srv.writer.write_str(def.item_model)
-        }
-        // 11: minecraft:lore
-        if has_lore {
-            srv.writer.write_varint(xb_proto.COMP_LORE)
-            srv.writer.write_varint(def.lore.len().to_i32())
-            for li in 0..def.lore.len() {
-                srv.writer.write_text_component(xb_proto.TextComponent.plain(def.lore[li]))?
+    if mod_stack_id(s.inventory.cursor) is .Some(cid) {
+        if cid == id {
+            xb_menu.clear_stack(mut s.inventory.cursor)
+            let _ = xb_menu.bump_state(mut s.inventory)
+            if srv.play_conns.contains(s.conn_id.raw) {
+                let _ = send_set_cursor_item(mut srv, s.conn_id, s.inventory.cursor)
+                menu_remote_set_cursor(mut srv, s.conn_id.raw, xb_proto.WireItemStack.empty())
             }
         }
-        // 17: minecraft:custom_model_data (MC 26.4.1 lists: floats, flags, strings, colors)
-        if has_cmd {
-            srv.writer.write_varint(xb_proto.COMP_CUSTOM_MODEL_DATA)
-            srv.writer.write_varint(1)
-            srv.writer.write_f32_be(def.custom_model_data.to_f32())
-            srv.writer.write_varint(0)
-            srv.writer.write_varint(1)
-            srv.writer.write_str(def.id)
-            srv.writer.write_varint(0)
+    }
+    if refresh_preview && srv.play_conns.contains(s.conn_id.raw) {
+        let _ = sync_rich_container_slots_and_cursor(mut srv, s.conn_id, s.inventory, xb_menu.SLOT_CRAFT_RESULT, false)
+    }
+}
+
+priv fn mod_build_custom_item_stack(
+    srv: ServerState,
+    reg: xb_mod.RegisteredItem,
+    count: u8,
+) -> Option<xb_menu.ItemStack> {
+    if count == 0u8 {
+        return .None
+    }
+    let max_stack = if reg.def.max_stack_size > 0u8 { reg.def.max_stack_size } else { 64u8 }
+    let eff_count = if count > max_stack { max_stack } else { count }
+    let base_name = if !reg.def.base_material.is_empty() {
+        reg.def.base_material
+    } else {
+        "minecraft:stone"
+    }
+    let base_stack: xb_menu.ItemStack = match new_item_stack_by_name(srv, base_name, eff_count) {
+        .Some(st) => move st,
+        .None => match new_item_stack_by_name(srv, "minecraft:stone", eff_count) {
+            .Some(st2) => move st2,
+            .None => xb_menu.ItemStack.new(1u32, eff_count, max_stack),
+        },
+    }
+    mod_attach_item_components(mut base_stack, reg)
+    fm_ensure_consumable_if_missing(srv, mut base_stack, reg.def)
+    .Some(move base_stack)
+}
+
+priv fn mod_resolve_custom_ingredient(
+    srv: ServerState,
+    raw_spec: str,
+) -> Option<xb_menu.CustomIngredient> {
+    let spec = raw_spec.trim()
+    if spec.is_empty() {
+        return .None
+    }
+    if spec.starts_with("vanilla:") {
+        let base = spec[8..spec.len()]
+        let .Some(item_id) = resolve_item_id(srv, base) else {
+            return .None
         }
-        // 21: minecraft:enchantment_glint_override
-        if has_glint {
-            srv.writer.write_varint(xb_proto.COMP_ENCHANTMENT_GLINT_OVERRIDE)
-            srv.writer.write_bool(true)
+        return .Some(xb_menu.CustomIngredient {
+            item_ids: [item_id],
+            custom_item_id: "",
+            require_vanilla_only: true,
+            tag: "",
+        })
+    }
+    if spec.starts_with("#") {
+        let tag_name = spec[1..spec.len()]
+        let ids: Vec<u32> = []
+        if srv.tags is .Some(treg) {
+            if treg.tag_ids("minecraft:item", tag_name) is .Some(tids) {
+                for i in 0..tids.len() {
+                    ids.push(tids[i])
+                }
+            }
         }
+        if ids.is_empty() {
+            return .None
+        }
+        return .Some(xb_menu.CustomIngredient {
+            item_ids: move ids,
+            custom_item_id: "",
+            require_vanilla_only: false,
+            tag: xb_api.own_str(tag_name),
+        })
+    }
+    let at_opt: Option<u64> = try {
+        .Some(spec.find("@")?)
+    } catch {
+        NotFound { .. } => .None,
+    }
+    if at_opt is .Some(at_idx) {
+        if at_idx == 0u64 || at_idx + 1u64 >= spec.len() {
+            return .None
+        }
+        let base = spec[0..at_idx]
+        let tag_id = spec[(at_idx + 1u64)..spec.len()]
+        let .Some(item_id) = resolve_item_id(srv, base) else {
+            return .None
+        }
+        return .Some(xb_menu.CustomIngredient {
+            item_ids: [item_id],
+            custom_item_id: xb_api.own_str(tag_id),
+            require_vanilla_only: false,
+            tag: "",
+        })
+    }
+    if srv.hot_plugins.mod_runtime.registry.get_item(spec) is .Some(reg) {
+        let base = if !reg.def.base_material.is_empty() {
+            reg.def.base_material
+        } else {
+            "minecraft:stone"
+        }
+        let .Some(item_id) = resolve_item_id(srv, base) else {
+            return .None
+        }
+        return .Some(xb_menu.CustomIngredient {
+            item_ids: [item_id],
+            custom_item_id: xb_api.own_str(reg.def.id),
+            require_vanilla_only: false,
+            tag: "",
+        })
+    }
+    let .Some(item_id) = resolve_item_id(srv, spec) else {
+        return .None
+    }
+    .Some(xb_menu.CustomIngredient {
+        item_ids: [item_id],
+        custom_item_id: "",
+        require_vanilla_only: false,
+        tag: "",
+    })
+}
+
+priv fn mod_resolve_recipe_result(
+    srv: ServerState,
+    result_item: str,
+    result_count: u8,
+) -> Option<xb_menu.ItemStack> {
+    if result_item.is_empty() || result_count == 0u8 {
+        return .None
+    }
+    if srv.hot_plugins.mod_runtime.registry.get_item(result_item) is .Some(reg) {
+        return mod_build_custom_item_stack(srv, reg, result_count)
+    }
+    // Never substitute a vanilla item when a non-vanilla custom item ID is missing.
+    if !result_item.starts_with("minecraft:") && !resolve_item_id(srv, result_item).is_some() {
+        return .None
+    }
+    new_item_stack_by_name(srv, result_item, result_count)
+}
+
+priv fn mod_compile_custom_recipe(
+    srv: ServerState,
+    owner: str,
+    def: xb_api.CustomRecipeDef,
+) -> Option<xb_menu.CustomRecipeEntry> {
+    if def.id.is_empty() || def.result_count == 0u8 {
+        return .None
+    }
+    let .Some(result_stack) = mod_resolve_recipe_result(srv, def.result_item, def.result_count) else {
+        return .None
+    }
+    let eff_kind = if def.kind.is_empty() { "shaped" } else { def.kind }
+    if eff_kind == "shaped" {
+        let height = def.pattern.len()
+        if height == 0u64 || height > 3u64 {
+            return .None
+        }
+        let width = def.pattern[0].len()
+        if width == 0u64 || width > 3u64 {
+            return .None
+        }
+        for r in 0..height {
+            if def.pattern[r].len() != width {
+                return .None
+            }
+        }
+        let key_map: Map<u8, xb_menu.CustomIngredient> = Map.new()
+        let has_key_entries = false
+        for i in 0..def.ingredients.len() {
+            let raw = def.ingredients[i]
+            let eq_opt: Option<u64> = try {
+                .Some(raw.find("=")?)
+            } catch {
+                NotFound { .. } => .None,
+            }
+            if eq_opt is .Some(eq_idx) {
+                if eq_idx != 1u64 || eq_idx + 1u64 >= raw.len() {
+                    return .None
+                }
+                let key_b = raw.byte(0u64)
+                let spec = raw[(eq_idx + 1u64)..raw.len()]
+                let .Some(ing) = mod_resolve_custom_ingredient(srv, spec) else {
+                    return .None
+                }
+                key_map.insert(key_b, move ing)
+                has_key_entries = true
+            }
+        }
+        let compiled_pattern: Vec<xb_menu.CustomIngredient> = Vec.with_capacity(width * height)
+        if has_key_entries {
+            for r in 0..height {
+                let row = def.pattern[r]
+                for c in 0..width {
+                    let ch = row.byte(c)
+                    if ch == ' ' {
+                        compiled_pattern.push(xb_menu.CustomIngredient.empty())
+                    } else if key_map.get_view(ch) is .Some(ing) {
+                        compiled_pattern.push(xb_menu.clone_custom_ingredient(ing))
+                    } else {
+                        return .None
+                    }
+                }
+            }
+        } else {
+            // Flat positional fallback: ingredients vector aligns cell-by-cell with pattern.
+            if def.ingredients.len() != width * height {
+                return .None
+            }
+            for i in 0..def.ingredients.len() {
+                if def.ingredients[i].trim().is_empty() {
+                    compiled_pattern.push(xb_menu.CustomIngredient.empty())
+                } else {
+                    let .Some(ing) = mod_resolve_custom_ingredient(srv, def.ingredients[i]) else {
+                        return .None
+                    }
+                    compiled_pattern.push(move ing)
+                }
+            }
+        }
+        return .Some(xb_menu.CustomRecipeEntry {
+            id: xb_api.own_str(def.id),
+            owner: xb_api.own_str(owner),
+            kind: xb_api.own_str("shaped"),
+            width,
+            height,
+            pattern: move compiled_pattern,
+            ingredients: [],
+            result: move result_stack,
+            enabled: true,
+        })
+    }
+    if eff_kind == "shapeless" {
+        if def.ingredients.is_empty() || def.ingredients.len() > 9u64 {
+            return .None
+        }
+        let compiled_ings: Vec<xb_menu.CustomIngredient> = Vec.with_capacity(def.ingredients.len())
+        for i in 0..def.ingredients.len() {
+            let .Some(ing) = mod_resolve_custom_ingredient(srv, def.ingredients[i]) else {
+                return .None
+            }
+            compiled_ings.push(move ing)
+        }
+        return .Some(xb_menu.CustomRecipeEntry {
+            id: xb_api.own_str(def.id),
+            owner: xb_api.own_str(owner),
+            kind: xb_api.own_str("shapeless"),
+            width: 0u64,
+            height: 0u64,
+            pattern: [],
+            ingredients: move compiled_ings,
+            result: move result_stack,
+            enabled: true,
+        })
+    }
+    .None
+}
+
+/// Compiles and installs a custom recipe definition into the authoritative `srv.recipes`
+/// table and resynchronizes online players' recipe books and open crafting previews.
+pub fn mod_sync_recipe_to_book(
+    mut srv: ServerState,
+    owner: str,
+    def: xb_api.CustomRecipeDef,
+) -> bool needs { xb_net.NetTransport } {
+    let .Some(entry) = mod_compile_custom_recipe(srv, owner, def) else {
+        srv.log_line("[mod-reg] rejected live recipe '${def.id}': invalid shape, ingredient, or missing result item '${def.result_item}'")
+        return false
+    }
+    let rid = xb_api.own_str(def.id)
+    if !srv.recipes.upsert_custom_recipe(entry) {
+        return false
+    }
+    let no_removed: Vec<str> = []
+    let added: Vec<str> = [rid]
+    rb_resync_online_players(mut srv, no_removed.view_of(), added.view_of())
+    true
+}
+
+/// Registers (or reloads/replaces) a custom recipe in both `mod_runtime.registry`
+/// and the live authoritative `srv.recipes` table, resynchronizing online recipe books.
+/// Validates definition and ownership before mutating either table.
+pub fn mod_register_custom_recipe(
+    mut srv: ServerState,
+    owner: str,
+    def: xb_api.CustomRecipeDef,
+) -> bool needs { xb_net.NetTransport } {
+    let eff_owner = if !owner.is_empty() { xb_api.own_str(owner) } else { mod_ns_of(def.id) }
+    if srv.hot_plugins.mod_runtime.registry.get_recipe(def.id) is .Some(existing) {
+        if !existing.mod_id.is_empty() && existing.mod_id != eff_owner {
+            srv.log_line("[mod-reg] rejected custom recipe '${def.id}': owned by '${existing.mod_id}', not '$eff_owner'")
+            return false
+        }
+    }
+    if srv.recipes.find_custom_recipe_by_id(def.id) is .Some(bidx) {
+        let book_owner = srv.recipes.custom_recipes[bidx].owner
+        if !book_owner.is_empty() && book_owner != eff_owner {
+            srv.log_line("[mod-reg] rejected custom recipe '${def.id}': book entry owned by '$book_owner', not '$eff_owner'")
+            return false
+        }
+    }
+    let (base_kind, _) = xb_api.split_custom_recipe_owner_kind(def.kind)
+    let clean_def = xb_api.CustomRecipeDef.own(def)
+    clean_def.kind = base_kind
+    let .Some(entry) = mod_compile_custom_recipe(srv, eff_owner, clean_def) else {
+        srv.log_line("[mod-reg] rejected custom recipe '${clean_def.id}': invalid definition")
+        return false
+    }
+    let prev_reg: Option<xb_api.CustomRecipeDef> = match srv.hot_plugins.mod_runtime.registry.get_recipe(clean_def.id) {
+        .Some(prev) => .Some(xb_api.CustomRecipeDef.own(prev.def)),
+        .None => .None,
+    }
+    let reg_ok = try {
+        let _ = srv.hot_plugins.mod_runtime.registry.upsert_recipe(eff_owner, clean_def)?
         true
     } catch {
         err => {
-            srv.log_line("mod custom item slot encode error: ${std.text.show(err)}")
+            srv.log_line("[mod-reg] rejected recipe '${clean_def.id}': ${std.text.show(err)}")
             false
         },
     }
-    if enc_ok {
-        let _ = send_packet_from_writer(mut srv, xb_net.ConnId { raw: target }, xb_proto.PLAY_CB_CONTAINER_SET_SLOT)
+    if !reg_ok {
+        return false
     }
+    let rid = xb_api.own_str(clean_def.id)
+    if !srv.recipes.upsert_custom_recipe(entry) {
+        match prev_reg {
+            .Some(prev_def) => {
+                try {
+                    let _ = srv.hot_plugins.mod_runtime.registry.upsert_recipe(eff_owner, prev_def)?
+                } catch {
+                    err => { let _ = err },
+                }
+            },
+            .None => {
+                let _ = srv.hot_plugins.mod_runtime.registry.remove_recipe_for_owner(eff_owner, rid)
+            },
+        }
+        return false
+    }
+    let no_removed: Vec<str> = []
+    let added: Vec<str> = [rid]
+    rb_resync_online_players(mut srv, no_removed.view_of(), added.view_of())
+    true
+}
+
+/// Removes a custom recipe from both `mod_runtime.registry` and `srv.recipes`,
+/// enforcing owner matching when `owner` is non-empty, and resynchronizes online players.
+pub fn mod_remove_custom_recipe_for_owner(
+    mut srv: ServerState,
+    owner: str,
+    id: str,
+) -> bool needs { xb_net.NetTransport } {
+    if id.is_empty() {
+        return false
+    }
+    if !owner.is_empty() {
+        if srv.hot_plugins.mod_runtime.registry.get_recipe(id) is .Some(existing) {
+            if !existing.mod_id.is_empty() && existing.mod_id != owner {
+                srv.log_line("[mod-reg] rejected remove recipe '$id': owned by '${existing.mod_id}', not '$owner'")
+                return false
+            }
+        }
+        if srv.recipes.find_custom_recipe_by_id(id) is .Some(bidx) {
+            let book_owner = srv.recipes.custom_recipes[bidx].owner
+            if !book_owner.is_empty() && book_owner != owner {
+                srv.log_line("[mod-reg] rejected remove recipe '$id': book entry owned by '$book_owner', not '$owner'")
+                return false
+            }
+        }
+    }
+    let r1 = srv.hot_plugins.mod_runtime.registry.remove_recipe_for_owner(owner, id)
+    let r2 = srv.recipes.remove_custom_recipe(id)
+    if !r1 && !r2 {
+        return false
+    }
+    let removed: Vec<str> = [xb_api.own_str(id)]
+    let no_added: Vec<str> = []
+    rb_resync_online_players(mut srv, removed.view_of(), no_added.view_of())
+    true
+}
+
+/// Removes a custom recipe from both `mod_runtime.registry` and `srv.recipes`,
+/// and resynchronizes online players' recipe books and crafting previews.
+pub fn mod_remove_custom_recipe(
+    mut srv: ServerState,
+    id: str,
+) -> bool needs { xb_net.NetTransport } {
+    mod_remove_custom_recipe_for_owner(mut srv, "", id)
+}
+
+/// Enables or disables any recipe ID (vanilla or custom) in the live `srv.recipes` table
+/// and resynchronizes online players' recipe books and crafting previews.
+pub fn mod_set_recipe_enabled(
+    mut srv: ServerState,
+    id: str,
+    enabled: bool,
+) -> bool needs { xb_net.NetTransport } {
+    if !srv.recipes.set_recipe_enabled(id, enabled) {
+        return false
+    }
+    if enabled {
+        let no_removed: Vec<str> = []
+        let added: Vec<str> = [xb_api.own_str(id)]
+        rb_resync_online_players(mut srv, no_removed.view_of(), added.view_of())
+    } else {
+        let removed: Vec<str> = [xb_api.own_str(id)]
+        let no_added: Vec<str> = []
+        rb_resync_online_players(mut srv, removed.view_of(), no_added.view_of())
+    }
+    true
+}
+
+/// Owner-safe enable/disable for custom and vanilla recipes.
+/// Custom recipes require matching ownership. Vanilla recipe suppressions are
+/// ref-counted per owner in `mod_runtime.suppressed_vanilla_recipes` so one owner
+/// cannot lift another owner's suppression.
+pub fn mod_set_recipe_enabled_for_owner(
+    mut srv: ServerState,
+    owner: str,
+    id: str,
+    enabled: bool,
+) -> bool needs { xb_net.NetTransport } {
+    if id.is_empty() {
+        return false
+    }
+    let reg_opt = srv.hot_plugins.mod_runtime.registry.get_recipe(id)
+    let book_idx_opt = srv.recipes.find_custom_recipe_by_id(id)
+    let is_custom = reg_opt.is_some() || book_idx_opt.is_some()
+    if is_custom {
+        if !owner.is_empty() {
+            if reg_opt is .Some(existing) {
+                if !existing.mod_id.is_empty() && existing.mod_id != owner {
+                    srv.log_line("[mod-reg] rejected recipe toggle '$id': owned by '${existing.mod_id}', not '$owner'")
+                    return false
+                }
+            }
+            if book_idx_opt is .Some(bidx) {
+                let book_owner = srv.recipes.custom_recipes[bidx].owner
+                if !book_owner.is_empty() && book_owner != owner {
+                    srv.log_line("[mod-reg] rejected recipe toggle '$id': book entry owned by '$book_owner', not '$owner'")
+                    return false
+                }
+            }
+        }
+        return mod_set_recipe_enabled(mut srv, id, enabled)
+    }
+    // Vanilla recipe suppression must reference a known recipe ID.
+    let known = srv.recipes.meta.contains(id)
+        || srv.recipes.display_by_recipe.contains(id)
+        || srv.recipes.disabled_recipes.contains(id)
+    if !known {
+        return false
+    }
+    if owner.is_empty() {
+        if enabled {
+            let _ = srv.hot_plugins.mod_runtime.suppressed_vanilla_recipes.remove(id)
+        }
+        return mod_set_recipe_enabled(mut srv, id, enabled)
+    }
+    if !enabled {
+        match srv.hot_plugins.mod_runtime.suppressed_vanilla_recipes.remove(id) {
+            .Some(owners) => {
+                let _ = owners.insert(xb_api.own_str(owner))
+                srv.hot_plugins.mod_runtime.suppressed_vanilla_recipes.insert(xb_api.own_str(id), owners)
+            },
+            .None => {
+                let owners: Set<str> = Set.new()
+                let _ = owners.insert(xb_api.own_str(owner))
+                srv.hot_plugins.mod_runtime.suppressed_vanilla_recipes.insert(xb_api.own_str(id), owners)
+            },
+        }
+        if srv.recipes.is_recipe_disabled(id) {
+            return true
+        }
+        return mod_set_recipe_enabled(mut srv, id, false)
+    }
+    // Re-enabling: only remove this owner's suppression; re-enable only if no other owner remains.
+    let still_suppressed = false
+    let had_owner = false
+    if srv.hot_plugins.mod_runtime.suppressed_vanilla_recipes.remove(id) is .Some(owners) {
+        had_owner = owners.remove(owner)
+        if !owners.is_empty() {
+            still_suppressed = true
+            srv.hot_plugins.mod_runtime.suppressed_vanilla_recipes.insert(xb_api.own_str(id), owners)
+        }
+    }
+    if !had_owner || still_suppressed {
+        return false
+    }
+    mod_set_recipe_enabled(mut srv, id, true)
+}
+
+/// Removes all custom recipes registered by `owner` across both `mod_runtime.registry`
+/// and `srv.recipes`, releases vanilla recipe suppressions held exclusively by `owner`,
+/// and resynchronizes online players' recipe books and crafting previews.
+pub fn mod_remove_owner_recipes(
+    mut srv: ServerState,
+    owner: str,
+) -> u64 needs { xb_net.NetTransport } {
+    let reg_removed = srv.hot_plugins.mod_runtime.registry.remove_recipes_by_owner(owner)
+    let book_removed = srv.recipes.remove_custom_recipes_by_owner(owner)
+    let all_removed: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    for i in 0..reg_removed.len() {
+        let id = reg_removed[i]
+        if seen.insert(id.clone()) {
+            all_removed.push(id.clone())
+        }
+    }
+    for i in 0..book_removed.len() {
+        let id = book_removed[i]
+        if seen.insert(id.clone()) {
+            all_removed.push(id.clone())
+        }
+    }
+    // Release vanilla recipe suppressions owned by `owner`.
+    let vanilla_keys: Vec<str> = []
+    let vkv = srv.hot_plugins.mod_runtime.suppressed_vanilla_recipes.keys_view()
+    for i in 0..vkv.len() {
+        vanilla_keys.push(xb_api.own_str(vkv[i]))
+    }
+    let reenabled: Vec<str> = []
+    for i in 0..vanilla_keys.len() {
+        let vid = vanilla_keys[i]
+        if srv.hot_plugins.mod_runtime.suppressed_vanilla_recipes.remove(vid) is .Some(owners) {
+            let had = owners.remove(owner)
+            if !owners.is_empty() {
+                srv.hot_plugins.mod_runtime.suppressed_vanilla_recipes.insert(vid.clone(), owners)
+            } else if had && srv.recipes.set_recipe_enabled(vid, true) {
+                reenabled.push(vid.clone())
+            }
+        }
+    }
+    if all_removed.is_empty() && reenabled.is_empty() {
+        return 0u64
+    }
+    rb_resync_online_players(mut srv, all_removed.view_of(), reenabled.view_of())
+    all_removed.len() + reenabled.len()
 }
 
 priv fn mod_give_custom_item(
@@ -617,54 +1143,42 @@ priv fn mod_give_custom_item(
     custom_item_id: str,
     count: u8,
 ) needs { xb_net.NetTransport } {
-    if count == 0u8 {
-        return
-    }
     let .Some(reg) = srv.hot_plugins.mod_runtime.registry.get_item(custom_item_id) else {
         srv.log_line("GiveCustomItem: unknown custom item '$custom_item_id'")
         return
     }
-    let max_stack = if reg.def.max_stack_size > 0u8 { reg.def.max_stack_size } else { 64u8 }
-    let eff_count = if count > max_stack { max_stack } else { count }
-    let base_stack: xb_menu.ItemStack = match new_item_stack_by_name(srv, reg.def.base_material, eff_count) {
-        .Some(st) => move st,
-        .None => match new_item_stack_by_name(srv, "minecraft:stone", eff_count) {
-            .Some(st2) => move st2,
-            .None => xb_menu.ItemStack.new(1u32, eff_count, max_stack),
-        },
+    let .Some(s) = srv.sessions.remove(target) else { return }
+    if count == 0u8 {
+        mod_clear_custom_item(mut srv, mut s, custom_item_id)
+        srv.sessions.insert(target, move s)
+        return
     }
-    let item_id = base_stack.item_id
-    mod_attach_item_components(mut base_stack, reg)
-
-    let wire_slot: i16 = 36i16
-    if srv.sessions.remove(target) is .Some(s) {
-        let sel_idx = s.inventory.selected.to_u64()
-        let placed_idx = sel_idx
-        if sel_idx < s.inventory.slots.len() && xb_menu.is_empty(s.inventory.slots[sel_idx]) {
-            s.inventory.slots[sel_idx] = move base_stack
-            let _ = xb_menu.bump_state(mut s.inventory)
-            placed_idx = sel_idx
-        } else {
-            let ov = xb_menu.give_item(mut s.inventory, move base_stack)
-            if !xb_menu.is_empty(ov) {
-                let _ = spawn_ground_item(mut srv, s.x, s.y + 0.5, s.z, 0.0, 0.1, 0.0, move ov, DROP_PICKUP_DELAY_PLAYER)
-            }
-            for si in 0..s.inventory.slots.len() {
-                if s.inventory.slots[si].components.get_compound("minecraft:custom_data") is .Some(cd) {
-                    if cd.get_str("beichen:item_id") is .Some(cid) {
-                        if cid == custom_item_id {
-                            placed_idx = si
-                            break
-                        }
-                    }
-                }
+    let .Some(base_stack) = mod_build_custom_item_stack(srv, reg, count) else {
+        srv.sessions.insert(target, move s)
+        return
+    }
+    let selected = xb_menu.selected_slot_index(s.inventory)
+    if xb_menu.is_empty(s.inventory.slots[selected]) {
+        s.inventory.slots[selected] = move base_stack
+        let _ = xb_menu.bump_state(mut s.inventory)
+        mod_sync_changed_slot(mut srv, s, selected)
+    } else {
+        // give_item only increases counts in main inventory and hotbar.
+        let before: [u8; 46] = [0u8; 46]
+        for slot in xb_menu.SLOT_MAIN_START..=xb_menu.SLOT_HOTBAR_END {
+            before[slot] = s.inventory.slots[slot].count
+        }
+        let ov = xb_menu.give_item(mut s.inventory, move base_stack)
+        for slot in xb_menu.SLOT_MAIN_START..=xb_menu.SLOT_HOTBAR_END {
+            if before[slot] != s.inventory.slots[slot].count {
+                mod_sync_changed_slot(mut srv, s, slot)
             }
         }
-        wire_slot = mod_inv_slot_to_container_slot(placed_idx)
-        srv.sessions.insert(target, move s)
+        if !xb_menu.is_empty(ov) {
+            let _ = spawn_ground_item(mut srv, s.x, s.y + 0.5, s.z, 0.0, 0.1, 0.0, move ov, DROP_PICKUP_DELAY_PLAYER)
+        }
     }
-
-    mod_send_custom_item_slot_pkt(mut srv, target, wire_slot, item_id.cast_signed(), eff_count, reg)
+    srv.sessions.insert(target, move s)
 }
 
 priv fn mod_resolve_polymer_state(srv: ServerState, spec: str) -> u32 {
@@ -898,16 +1412,19 @@ priv fn mod_send_payload(
     send_custom_payload_to_target(mut srv, target, channel, frame.view_of())
 }
 
-/// Applies any of the 12 Modding SDK `PluginAction` variants.
+/// Applies any of the 12 Modding SDK `PluginAction` variants, attributing
+/// registrations to `owner` when non-empty (falling back to the ID namespace).
 /// Returns `true` if `action` was handled by `mod_bridge`.
-pub fn mod_apply_action(
+pub fn mod_apply_action_for_owner(
     mut srv: ServerState,
+    owner: str,
     action: xb_api.PluginAction,
 ) -> bool needs { xb_net.NetTransport, xb_plugins.HotLoader } {
     match action {
         .ModRegisterItem { def } => {
+            let eff_owner = if !owner.is_empty() { xb_api.own_str(owner) } else { mod_ns_of(def.id) }
             try {
-                let _ = srv.hot_plugins.mod_runtime.registry.register_item(mod_ns_of(def.id), def)?
+                let _ = srv.hot_plugins.mod_runtime.registry.register_item(eff_owner, def)?
             } catch {
                 err => {
                     srv.log_line("[mod-reg] rejected item '${def.id}': ${std.text.show(err)}")
@@ -916,18 +1433,35 @@ pub fn mod_apply_action(
             true
         },
         .ModRegisterRecipe { def } => {
-            try {
-                let _ = srv.hot_plugins.mod_runtime.registry.register_recipe(mod_ns_of(def.id), def)?
-            } catch {
-                err => {
-                    srv.log_line("[mod-reg] rejected recipe '${def.id}': ${std.text.show(err)}")
-                },
+            let (base_kind, stamped_owner) = xb_api.split_custom_recipe_owner_kind(def.kind)
+            if !owner.is_empty() && !stamped_owner.is_empty() && stamped_owner != owner {
+                srv.log_line("[mod-reg] rejected recipe action '${def.id}': owner mismatch '$stamped_owner' vs '$owner'")
+                return true
+            }
+            let eff_owner = if !owner.is_empty() {
+                xb_api.own_str(owner)
+            } else if !stamped_owner.is_empty() {
+                xb_api.own_str(stamped_owner)
+            } else {
+                mod_ns_of(def.id)
+            }
+            if base_kind == xb_api.CUSTOM_RECIPE_KIND_REMOVE {
+                let _ = mod_remove_custom_recipe_for_owner(mut srv, eff_owner, def.id)
+            } else if base_kind == xb_api.CUSTOM_RECIPE_KIND_ENABLE {
+                let _ = mod_set_recipe_enabled_for_owner(mut srv, eff_owner, def.id, true)
+            } else if base_kind == xb_api.CUSTOM_RECIPE_KIND_DISABLE {
+                let _ = mod_set_recipe_enabled_for_owner(mut srv, eff_owner, def.id, false)
+            } else {
+                let clean = xb_api.CustomRecipeDef.own(def)
+                clean.kind = base_kind
+                let _ = mod_register_custom_recipe(mut srv, eff_owner, clean)
             }
             true
         },
         .ModRegisterBlock { def } => {
+            let eff_owner = if !owner.is_empty() { xb_api.own_str(owner) } else { mod_ns_of(def.id) }
             try {
-                let _ = srv.hot_plugins.mod_runtime.registry.register_block(mod_ns_of(def.id), def)?
+                let _ = srv.hot_plugins.mod_runtime.registry.register_block(eff_owner, def)?
             } catch {
                 err => {
                     srv.log_line("[mod-reg] rejected block '${def.id}': ${std.text.show(err)}")
@@ -936,8 +1470,9 @@ pub fn mod_apply_action(
             true
         },
         .ModRegisterEntity { def } => {
+            let eff_owner = if !owner.is_empty() { xb_api.own_str(owner) } else { mod_ns_of(def.id) }
             try {
-                let _ = srv.hot_plugins.mod_runtime.registry.register_entity(mod_ns_of(def.id), def)?
+                let _ = srv.hot_plugins.mod_runtime.registry.register_entity(eff_owner, def)?
             } catch {
                 err => {
                     srv.log_line("[mod-reg] rejected entity '${def.id}': ${std.text.show(err)}")
@@ -946,8 +1481,9 @@ pub fn mod_apply_action(
             true
         },
         .ModRegisterSyncedEntry { def } => {
+            let eff_owner = if !owner.is_empty() { xb_api.own_str(owner) } else { mod_ns_of(def.entry_id) }
             try {
-                srv.hot_plugins.mod_runtime.registry.register_synced_entry(mod_ns_of(def.entry_id), def)?
+                srv.hot_plugins.mod_runtime.registry.register_synced_entry(eff_owner, def)?
             } catch {
                 err => {
                     srv.log_line("[mod-reg] rejected synced entry '${def.entry_id}': ${std.text.show(err)}")
@@ -994,20 +1530,43 @@ pub fn mod_apply_action(
     }
 }
 
+/// Applies actions in order, attributing mod registrations to `owner`.
+pub fn mod_apply_actions_for_owner(
+    mut srv: ServerState,
+    owner: str,
+    move actions: Vec<xb_api.PluginAction>,
+) needs { xb_net.NetTransport, xb_plugins.HotLoader } {
+    if actions.is_empty() {
+        return
+    }
+    apply_plugin_actions_owned(mut srv, actions.view_of(), owner)
+}
+
+/// Applies any of the 12 Modding SDK `PluginAction` variants.
+/// Returns `true` if `action` was handled by `mod_bridge`.
+pub fn mod_apply_action(
+    mut srv: ServerState,
+    action: xb_api.PluginAction,
+) -> bool needs { xb_net.NetTransport, xb_plugins.HotLoader } {
+    mod_apply_action_for_owner(mut srv, "", action)
+}
+
 /// Forwards block interaction on placed custom blocks (`HOT_EVENT_MOD_BLOCK_INTERACT`)
-/// and right-click use of held custom items (`HOT_EVENT_MOD_ITEM_USE`).
-pub fn mod_on_block_interact(
+/// and right-click use of the registered custom item held in `hand` (`HOT_EVENT_MOD_ITEM_USE`),
+/// routed strictly to the item's owner plugin.
+pub fn mod_on_block_interact_hand(
     mut srv: ServerState,
     conn_raw: u64,
+    hand: i32,
     x: i32,
     y: i32,
     z: i32,
     state_id: u32,
-) needs { xb_net.NetTransport, xb_plugins.HotLoader } {
+) -> xb_api.EventDecision needs { xb_net.NetTransport, xb_plugins.HotLoader } {
     if srv.hot_plugins.mod_runtime.placed_blocks.is_empty()
         && srv.hot_plugins.mod_runtime.registry.items.is_empty()
     {
-        return
+        return .Allow
     }
     let world = srv.hot_plugins.player_world_of(conn_raw)
     let bkey = xb_mod.block_pos_key(world, x, y, z)
@@ -1018,7 +1577,7 @@ pub fn mod_on_block_interact(
             .None => xb_plugins.HotActorMeta.empty(),
         }
         let actions = take_actions_buf(mut srv)
-        let _ = srv.hot_plugins.dispatch_mod_block_event(
+        let decision = srv.hot_plugins.dispatch_mod_block_event(
             xb_api.HOT_EVENT_MOD_BLOCK_INTERACT,
             srv.tick,
             srv.play_conns.len(),
@@ -1032,26 +1591,101 @@ pub fn mod_on_block_interact(
         )
         apply_and_restore_actions(mut srv, move actions)
         mod_flush_safety_notices(mut srv)
+        if decision is .Cancel { .. } { return decision }
     }
-    if mod_held_custom_item_id(srv, conn_raw) is .Some(cid) {
-        let actor = match build_actor_meta_by_conn(srv, conn_raw) {
-            .Some(m) => m,
-            .None => xb_plugins.HotActorMeta.empty(),
-        }
-        let actions = take_actions_buf(mut srv)
-        let _ = srv.hot_plugins.dispatch_mod_item_event(
-            xb_api.HOT_EVENT_MOD_ITEM_USE,
-            srv.tick,
-            srv.play_conns.len(),
-            actor,
-            cid,
-            0u64,
-            "",
-            mut actions,
-        )
-        apply_and_restore_actions(mut srv, move actions)
-        mod_flush_safety_notices(mut srv)
+    if mod_hand_item_owner(srv, conn_raw, hand) is .Some((cid, _)) {
+        return mod_dispatch_item_use_hand(mut srv, conn_raw, hand, cid)
     }
+    .Allow
+}
+
+priv fn mod_dispatch_item_event_hand(
+    mut srv: ServerState,
+    event_kind: u32,
+    conn_raw: u64,
+    hand: i32,
+    expected_item_id: str,
+    target_id: u64,
+    target_name: str,
+) -> xb_api.EventDecision needs { xb_net.NetTransport, xb_plugins.HotLoader } {
+    if srv.hot_plugins.is_empty() || (hand != 0 && hand != 1) {
+        return .Allow
+    }
+    let .Some((actual_id, owner)) = mod_hand_item_owner(srv, conn_raw, hand) else {
+        return .Allow
+    }
+    if !expected_item_id.is_empty() && actual_id != expected_item_id {
+        return .Allow
+    }
+    if !srv.hot_plugins.has_plugin(owner) || srv.hot_plugins.is_quarantined(owner) {
+        return .Allow
+    }
+    let (yaw, pitch) = mod_actor_rotation(srv, conn_raw)
+    let actor = match build_actor_meta_by_conn(srv, conn_raw) {
+        .Some(m) => m,
+        .None => xb_plugins.HotActorMeta.empty(),
+    }
+    let actions = take_actions_buf(mut srv)
+    let decision = srv.hot_plugins.dispatch_mod_item_for_owner(
+        owner,
+        event_kind,
+        srv.tick,
+        srv.play_conns.len(),
+        actor,
+        actual_id,
+        hand,
+        yaw,
+        pitch,
+        target_id,
+        target_name,
+        mut actions,
+    )
+    apply_and_restore_actions(mut srv, move actions)
+    mod_flush_safety_notices(mut srv)
+    decision
+}
+
+/// Dispatches `HOT_EVENT_MOD_ITEM_USE` strictly to the owner of the registered
+/// custom item verified to be held in `hand`.
+pub fn mod_dispatch_item_use_hand(
+    mut srv: ServerState,
+    conn_raw: u64,
+    hand: i32,
+    cid: str,
+) -> xb_api.EventDecision needs { xb_net.NetTransport, xb_plugins.HotLoader } {
+    if !mod_actor_can_act(srv, conn_raw) {
+        return .Allow
+    }
+    mod_dispatch_item_event_hand(
+        mut srv,
+        xb_api.HOT_EVENT_MOD_ITEM_USE,
+        conn_raw,
+        hand,
+        cid,
+        0u64,
+        "",
+    )
+}
+
+/// Dispatches `HOT_EVENT_MOD_ITEM_SWING` strictly to the owner of the registered custom item
+/// verified to be held in `hand` for an alive, non-spectator player.
+pub fn mod_dispatch_item_swing(
+    mut srv: ServerState,
+    conn_raw: u64,
+    hand: i32,
+) -> xb_api.EventDecision needs { xb_net.NetTransport, xb_plugins.HotLoader } {
+    if !mod_actor_can_act(srv, conn_raw) {
+        return .Allow
+    }
+    mod_dispatch_item_event_hand(
+        mut srv,
+        xb_api.HOT_EVENT_MOD_ITEM_SWING,
+        conn_raw,
+        hand,
+        "",
+        0u64,
+        "",
+    )
 }
 
 /// Forwards break events on placed custom blocks (`HOT_EVENT_MOD_BLOCK_BREAK`) and removes
@@ -1095,33 +1729,23 @@ pub fn mod_on_block_event(
     mod_flush_safety_notices(mut srv)
 }
 
-/// Forwards combat hits made while holding a custom item (`HOT_EVENT_MOD_ITEM_ATTACK`).
+/// Forwards combat hits made while holding a registered custom item (`HOT_EVENT_MOD_ITEM_ATTACK`)
+/// strictly to that item's owner plugin.
 pub fn mod_on_combat_attack(
     mut srv: ServerState,
     attacker_conn_raw: u64,
     target_id: u64,
     target_name: str,
 ) needs { xb_net.NetTransport, xb_plugins.HotLoader } {
-    let .Some(cid) = mod_held_custom_item_id(srv, attacker_conn_raw) else {
-        return
-    }
-    let actor = match build_actor_meta_by_conn(srv, attacker_conn_raw) {
-        .Some(m) => m,
-        .None => xb_plugins.HotActorMeta.basic(attacker_conn_raw, ""),
-    }
-    let actions = take_actions_buf(mut srv)
-    let _ = srv.hot_plugins.dispatch_mod_item_event(
+    let _ = mod_dispatch_item_event_hand(
+        mut srv,
         xb_api.HOT_EVENT_MOD_ITEM_ATTACK,
-        srv.tick,
-        srv.play_conns.len(),
-        actor,
-        cid,
+        attacker_conn_raw,
+        0,
+        "",
         target_id,
         target_name,
-        mut actions,
     )
-    apply_and_restore_actions(mut srv, move actions)
-    mod_flush_safety_notices(mut srv)
 }
 
 /// Forwards entity interaction on spawned custom entities (`HOT_EVENT_MOD_ENTITY_INTERACT`).
@@ -1322,13 +1946,24 @@ pub fn mod_handle_rcon_command(
         if cid.is_empty() {
             return .Some("Player $player is not holding a custom item")
         }
+        let .Some(owner) = mod_item_owner(srv, cid) else {
+            return .Some("Unknown custom item: $cid")
+        }
+        if !srv.hot_plugins.has_plugin(owner) || srv.hot_plugins.is_quarantined(owner) {
+            return .Some("No active owner plugin for custom item: $cid")
+        }
+        let (yaw, pitch) = mod_actor_rotation(srv, actor.actor_id)
         let actions = take_actions_buf(mut srv)
-        let _ = srv.hot_plugins.dispatch_mod_item_event(
+        let _ = srv.hot_plugins.dispatch_mod_item_for_owner(
+            owner,
             xb_api.HOT_EVENT_MOD_ITEM_USE,
             srv.tick,
             srv.play_conns.len(),
             actor,
             cid,
+            0,
+            yaw,
+            pitch,
             0u64,
             "",
             mut actions,
@@ -1434,6 +2069,9 @@ pub fn mod_handle_rcon_command(
         let name = toks[1]
         return match srv.hot_plugins.rollback_plugin(name, srv.tick, srv.play_conns.len()) {
             .Ok(msg) => {
+                let _ = mod_remove_owner_recipes(mut srv, name)
+                voice_forget_owner(mut srv, name)
+                forget_plugin_session_state(mut srv, name)
                 mod_flush_safety_notices(mut srv)
                 .Some(msg)
             },
@@ -1459,287 +2097,3 @@ pub fn mod_handle_rcon_command(
     .None
 }
 
-// ---------------------------------------------------------------------------
-// Tests
-// ---------------------------------------------------------------------------
-
-priv fn mod_test_bytes_contains(hay: [u8], needle: [u8]) -> bool {
-    let nlen = needle.len()
-    if nlen == 0u64 {
-        return true
-    }
-    if hay.len() < nlen {
-        return false
-    }
-    let last = hay.len() - nlen
-    for i in 0..(last + 1u64) {
-        let matched = for j in 0..nlen {
-            if hay[i + j] != needle[j] {
-                break false
-            }
-        } else {
-            true
-        }
-        if matched {
-            return true
-        }
-    }
-    false
-}
-
-priv fn mod_test_read_varint_str(mut r: xb_proto.PacketReader) -> str fails { xb_proto.ProtoError } {
-    let n = r.read_varint()?
-    let bytes = r.read_bytes(n.to_u64())?
-    std.text.from_utf8_lossy(bytes)
-}
-
-test "mod_bridge phase 1 registration, freeze, synced registry merge, and post-freeze reject" {
-    let cfg = ServerConfig.default()
-    let srv = ServerState.minimal(move cfg)
-    let reg_acts: Vec<xb_api.PluginAction> = [
-        .ModRegisterItem {
-            def: xb_api.CustomItemDef.new("demo:ruby_sword", "minecraft:diamond_sword", "Ruby Sword"),
-        },
-        .ModRegisterBlock {
-            def: xb_api.CustomBlockDef.new("demo:ruby_altar", "Ruby Altar"),
-        },
-        .ModRegisterEntity {
-            def: xb_api.CustomEntityDef.new("demo:ruby_golem", "Ruby Golem", "minecraft:iron_golem"),
-        },
-        .ModRegisterSyncedEntry {
-            def: xb_api.SyncedRegEntryDef {
-                registry_id: "minecraft:worldgen/biome",
-                entry_id: "demo:ruby_valley",
-                snbt: "{downfall:0.4f,has_precipitation:1b,temperature:0.8f}",
-            },
-        },
-        .ModRegisterChannel { channel: "beichen:mod/demo" },
-    ]
-    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
-    let hub_lay = hub.share()
-    provide { xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
-        apply_plugin_actions(mut srv, reg_acts.view_of())
-        assert srv.hot_plugins.mod_runtime.registry.items.len() == 1u64
-        assert srv.hot_plugins.mod_runtime.registry.blocks.len() == 1u64
-        assert srv.hot_plugins.mod_runtime.registry.entities.len() == 1u64
-        assert srv.hot_plugins.mod_runtime.registry.synced_entries.len() == 1u64
-        assert srv.hot_plugins.mod_runtime.registry.channels.len() == 1u64
-
-        mod_freeze_and_build_pack(mut srv)
-        assert srv.hot_plugins.mod_runtime.registry.frozen
-        assert srv.hot_plugins.mod_runtime.frozen_fingerprint != 0u64
-        assert srv.synced_registries.entry_index("minecraft:worldgen/biome", "demo:ruby_valley").is_some()
-        assert srv.biome_names.contains("demo:ruby_valley")
-        assert srv.hot_plugins.mod_runtime.built_pack.is_some()
-
-        // Verify BOTH reg_cache_with_nbt and reg_cache_no_nbt stream the custom entry with full NBT
-        let needles = std.bytes.of_str("demo:ruby_valley")
-        let saw_with_nbt = false
-        for i in 0..srv.reg_cache_with_nbt.len() {
-            let pkt = srv.reg_cache_with_nbt[i]
-            if mod_test_bytes_contains(pkt.view_of(), needles.view_of()) {
-                saw_with_nbt = true
-                break
-            }
-        }
-        let saw_no_nbt = false
-        for i in 0..srv.reg_cache_no_nbt.len() {
-            let pkt = srv.reg_cache_no_nbt[i]
-            if mod_test_bytes_contains(pkt.view_of(), needles.view_of()) {
-                saw_no_nbt = true
-                break
-            }
-        }
-        assert saw_with_nbt
-        assert saw_no_nbt
-
-        // Post-freeze mutation must be rejected without changing frozen registry count
-        let late_acts: Vec<xb_api.PluginAction> = [
-            .ModRegisterItem {
-                def: xb_api.CustomItemDef.new("demo:late_item", "minecraft:stick", "Late"),
-            },
-        ]
-        apply_plugin_actions(mut srv, late_acts.view_of())
-        assert srv.hot_plugins.mod_runtime.registry.items.len() == 1u64
-    }
-    std.sync.Shared.release_mutex(move hub_lay)
-    std.sync.Shared.release_mutex(move hub)
-}
-
-test "mod_bridge join pack push, handshake, custom item wire components, block, entity, and payload" {
-    let cfg = ServerConfig.default()
-    let srv = ServerState.minimal(move cfg)
-    let blade = xb_api.CustomItemDef.new("demo:blood_blade", "minecraft:netherite_sword", "Blood Blade")
-    blade.item_model = xb_api.own_str("demo:blood_blade")
-    blade.custom_model_data = 26401
-    blade.max_stack_size = 1u8
-    blade.max_damage = 2031u16
-    blade.lore.push(xb_api.own_str("Pure-Blood blade"))
-    blade.enchantment_glint = true
-
-    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
-    let hub_lay = hub.share()
-    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
-        let p1 = xb_net.client_connect(hub, "127.0.0.1:41001")
-        let _ = srv.play_conns.insert(p1.raw)
-
-        let reg_acts: Vec<xb_api.PluginAction> = [
-            .ModRegisterItem { def: blade },
-            .ModRegisterBlock { def: xb_api.CustomBlockDef.new("demo:altar", "Altar") },
-            .ModRegisterEntity { def: xb_api.CustomEntityDef.new("demo:sentinel", "Sentinel", "minecraft:iron_golem") },
-            .ModRegisterChannel { channel: "beichen:mod/demo" },
-        ]
-        apply_plugin_actions(mut srv, reg_acts.view_of())
-        mod_freeze_and_build_pack(mut srv)
-        mod_ensure_pack_http_started(mut srv)
-        assert !srv.hot_plugins.mod_runtime.pack_url.is_empty()
-
-        // Join pushes PLAY_CB_RESOURCE_PACK_PUSH (83) and beichen:mod/handshake (25)
-        mod_on_player_join(mut srv, p1.raw)
-        let join_pkts = test_drain_packets(hub, p1)
-        assert test_count_pkt(join_pkts.view_of(), xb_mod.PLAY_CB_RESOURCE_PACK_PUSH) == 1u64
-        assert test_count_pkt(join_pkts.view_of(), PLAY_CB_CUSTOM_PAYLOAD_ID) == 1u64
-
-        let saw_pack_url = false
-        let saw_handshake = false
-        for i in 0..join_pkts.len() {
-            let (pid, payload) = join_pkts[i]
-            if pid == xb_mod.PLAY_CB_RESOURCE_PACK_PUSH {
-                let ok = try {
-                    let r = xb_proto.PacketReader.new(payload.view_of())
-                    let _uuid = r.read_bytes(16u64)?
-                    let url = mod_test_read_varint_str(mut r)?
-                    let sha1 = mod_test_read_varint_str(mut r)?
-                    url == srv.hot_plugins.mod_runtime.pack_url && sha1.len() == 40u64
-                } catch {
-                    xb_proto.ProtoError.UnexpectedEof | xb_proto.ProtoError.VarIntTooLong
-                        | xb_proto.ProtoError.StringTooLong | xb_proto.ProtoError.InvalidUtf8
-                        | xb_proto.ProtoError.InvalidPacketId(_) | xb_proto.ProtoError.PacketTooLarge
-                        | xb_proto.ProtoError.DecompressError | xb_proto.ProtoError.InvalidForwarding
-                        | xb_proto.ProtoError.Nbt(_) | xb_proto.ProtoError.InvalidData(_) => false,
-                }
-                if ok { saw_pack_url = true }
-            } else if pid == PLAY_CB_CUSTOM_PAYLOAD_ID {
-                let ok = try {
-                    let r = xb_proto.PacketReader.new(payload.view_of())
-                    let ch = mod_test_read_varint_str(mut r)?
-                    let rest = r.read_remaining()
-                    ch == xb_api.MOD_HANDSHAKE_CHANNEL && xb_api.decode_mod_payload(rest).is_some()
-                } catch {
-                    xb_proto.ProtoError.UnexpectedEof | xb_proto.ProtoError.VarIntTooLong
-                        | xb_proto.ProtoError.StringTooLong | xb_proto.ProtoError.InvalidUtf8
-                        | xb_proto.ProtoError.InvalidPacketId(_) | xb_proto.ProtoError.PacketTooLarge
-                        | xb_proto.ProtoError.DecompressError | xb_proto.ProtoError.InvalidForwarding
-                        | xb_proto.ProtoError.Nbt(_) | xb_proto.ProtoError.InvalidData(_) => false,
-                }
-                if ok { saw_handshake = true }
-            }
-        }
-        assert saw_pack_url
-        assert saw_handshake
-
-        // GiveCustomItem emits component-patched PLAY_CB_CONTAINER_SET_SLOT
-        let give_acts: Vec<xb_api.PluginAction> = [
-            .GiveCustomItem { target: p1.raw, custom_item_id: "demo:blood_blade", count: 1u8 },
-        ]
-        apply_plugin_actions(mut srv, give_acts.view_of())
-        let item_pkts = test_drain_packets(hub, p1)
-        assert test_count_pkt(item_pkts.view_of(), xb_proto.PLAY_CB_CONTAINER_SET_SLOT) == 1u64
-        let saw_custom_item_comps = false
-        for i in 0..item_pkts.len() {
-            let (pid, payload) = item_pkts[i]
-            if pid == xb_proto.PLAY_CB_CONTAINER_SET_SLOT {
-                let ok = try {
-                    let r = xb_proto.PacketReader.new(payload.view_of())
-                    let _cid = r.read_varint()?
-                    let _sid = r.read_varint()?
-                    let _slot = r.read_i16_be()?
-                    let cnt = r.read_varint()?
-                    let _iid = r.read_varint()?
-                    let added = r.read_varint()?
-                    let removed = r.read_varint()?
-                    let first_comp = r.read_varint()?
-                    let has_marker = mod_test_bytes_contains(payload.view_of(), std.bytes.of_str("beichen:item_id").view_of())
-                    let has_model = mod_test_bytes_contains(payload.view_of(), std.bytes.of_str("demo:blood_blade").view_of())
-                    cnt == 1 && added == 8 && removed == 0 && first_comp == xb_proto.COMP_CUSTOM_DATA && has_marker && has_model
-                } catch {
-                    xb_proto.ProtoError.UnexpectedEof | xb_proto.ProtoError.VarIntTooLong
-                        | xb_proto.ProtoError.StringTooLong | xb_proto.ProtoError.InvalidUtf8
-                        | xb_proto.ProtoError.InvalidPacketId(_) | xb_proto.ProtoError.PacketTooLarge
-                        | xb_proto.ProtoError.DecompressError | xb_proto.ProtoError.InvalidForwarding
-                        | xb_proto.ProtoError.Nbt(_) | xb_proto.ProtoError.InvalidData(_) => false,
-                }
-                if ok { saw_custom_item_comps = true }
-            }
-        }
-        assert saw_custom_item_comps
-
-        // PlaceCustomBlock, SpawnCustomEntity, SendModPayload, and RemoveCustomBlock
-        let world_acts: Vec<xb_api.PluginAction> = [
-            .PlaceCustomBlock { world: "world", x: 5, y: 64, z: 5, custom_block_id: "demo:altar" },
-            .SpawnCustomEntity {
-                entity_key: "sent:1",
-                custom_entity_id: "demo:sentinel",
-                world: "world",
-                x: 6.5,
-                y: 64.0,
-                z: 6.5,
-                yaw: 0.0f32,
-                pitch: 0.0f32,
-            },
-            .SendModPayload {
-                target: p1.raw,
-                mod_id: "demo",
-                msg_type: "hello",
-                format: xb_api.MOD_PAYLOAD_FMT_JSON,
-                body: std.bytes.of_str("{\"ok\":true}"),
-            },
-        ]
-        apply_plugin_actions(mut srv, world_acts.view_of())
-        assert srv.hot_plugins.mod_runtime.placed_blocks.contains("world:5:64:5")
-        assert srv.hot_plugins.mod_runtime.custom_entities.contains("sent:1")
-        let wp = test_drain_packets(hub, p1)
-        assert test_count_pkt(wp.view_of(), xb_proto.PLAY_CB_ADD_ENTITY) == 1u64
-        assert test_count_pkt(wp.view_of(), PLAY_CB_CUSTOM_PAYLOAD_ID) == 1u64
-        let saw_mod_payload = false
-        for i in 0..wp.len() {
-            let (pid, payload) = wp[i]
-            if pid == PLAY_CB_CUSTOM_PAYLOAD_ID {
-                let ok = try {
-                    let r = xb_proto.PacketReader.new(payload.view_of())
-                    let ch = mod_test_read_varint_str(mut r)?
-                    let dec_opt = xb_api.decode_mod_payload(r.read_remaining())
-                    match dec_opt {
-                        .Some(m) => ch == "beichen:mod/demo" && m.msg_type == "hello" && m.format == xb_api.MOD_PAYLOAD_FMT_JSON,
-                        .None => false,
-                    }
-                } catch {
-                    xb_proto.ProtoError.UnexpectedEof | xb_proto.ProtoError.VarIntTooLong
-                        | xb_proto.ProtoError.StringTooLong | xb_proto.ProtoError.InvalidUtf8
-                        | xb_proto.ProtoError.InvalidPacketId(_) | xb_proto.ProtoError.PacketTooLarge
-                        | xb_proto.ProtoError.DecompressError | xb_proto.ProtoError.InvalidForwarding
-                        | xb_proto.ProtoError.Nbt(_) | xb_proto.ProtoError.InvalidData(_) => false,
-                }
-                if ok { saw_mod_payload = true }
-            }
-        }
-        assert saw_mod_payload
-
-        // Handshake message registers player channel and RCON xmods/xmod_pack succeed
-        let hs_frame = xb_api.encode_mod_json_payload("client_hello", "beichen:mod/demo")
-        mod_on_plugin_message(mut srv, p1.raw, xb_api.MOD_HANDSHAKE_CHANNEL, hs_frame.view_of())
-        assert srv.hot_plugins.mod_runtime.player_supports_channel(p1.raw, "beichen:mod/demo")
-
-        assert handle_plugin_rcon_command(mut srv, "xmods") is .Some(mrep) && mrep.contains("items=1") && mrep.contains("frozen=true")
-        assert handle_plugin_rcon_command(mut srv, "xmod_pack") is .Some(prep) && prep.contains("sha1=") && prep.contains("bedrock=")
-        assert handle_plugin_rcon_command(mut srv, "xmod_safety") is .Some(srep) && srep.contains("dlopen_total=")
-
-        let rm_acts: Vec<xb_api.PluginAction> = [
-            .RemoveCustomBlock { world: "world", x: 5, y: 64, z: 5 },
-        ]
-        apply_plugin_actions(mut srv, rm_acts.view_of())
-        assert !srv.hot_plugins.mod_runtime.placed_blocks.contains("world:5:64:5")
-    }
-    std.sync.Shared.release_mutex(move hub_lay)
-    std.sync.Shared.release_mutex(move hub)
-}

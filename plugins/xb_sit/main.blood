@@ -7,23 +7,16 @@
 /// posed (`/skin`, `/nick`), and automatic dismount on seat block break, damage, death, or quit.
 namespace xb_sit
 
-priv fn current_abi_version() -> u32 {
-    xb_api.HOT_ABI_VERSION
-}
-
 @export("xb_plugin_abi_version")
 pub fn abi_version() -> u32 {
-    current_abi_version()
+    xb_api.HOT_ABI_VERSION_SCHEMA
 }
 
 @export("xb_plugin_on_event")
 pub fn on_event(ctx_handle: u64) -> i32 {
-    // Sentinel handle 0 probes ABI version (Blood --emit dylib roots one @export entry).
-    if ctx_handle == 0u64 {
-        return current_abi_version().cast_signed()
-    }
-    if current_abi_version() != xb_api.HOT_ABI_VERSION {
-        return xb_api.HOT_RET_ALLOW
+    // Verify BOTH HOT_ABI_VERSION_SCHEMA and full 64-bit ABI_SCHEMA_HASH BEFORE touching the box.
+    if xb_api.handle_abi_probes(ctx_handle) is .Some(probe_ret) {
+        return probe_ret
     }
     std.hot.with_box_mut<xb_api.HotPluginContext, i32>(ctx_handle) { mut ctx =>
         handle_event(mut ctx)
@@ -51,6 +44,10 @@ priv fn split_command(raw: str) -> (str, str) {
 priv fn handle_pose_command(mut ctx: xb_api.HotPluginContext, pose: u8) -> i32 {
     ctx.handled_command = true
     ctx.cancel_event = true
+    if ctx.actor_gamemode == 3u8 {
+        ctx.emit_message(ctx.actor_id, "[sit] Spectators cannot sit or pose.")
+        return xb_api.HOT_RET_CANCEL
+    }
     if !is_enabled(ctx) {
         ctx.emit_message(ctx.actor_id, "[sit] Sitting and poses are currently disabled.")
         return xb_api.HOT_RET_CANCEL
@@ -63,7 +60,12 @@ priv fn handle_pose_command(mut ctx: xb_api.HotPluginContext, pose: u8) -> i32 {
     let bx = floor_to_i32(ctx.pos_x)
     let by = floor_to_i32(ctx.pos_y)
     let bz = floor_to_i32(ctx.pos_z)
-    let (sx, sy, sz) = compute_seat_pos(bx, by, bz, DEFAULT_SEAT_OFFSET)
+    let (sx, sy, sz) = if pose == POSE_SIT {
+        // Rust 0.1.3 `/sit` centers X/Z on the block under feet at the player's feet Y.
+        (bx.to_f64() + 0.5, ctx.pos_y, bz.to_f64() + 0.5)
+    } else {
+        compute_seat_pos(bx, by, bz, DEFAULT_SEAT_OFFSET)
+    }
     mount_player(mut ctx, ctx.actor_id, bx, by, bz, sx, sy, sz, pose, true)
     ctx.emit_message(ctx.actor_id, "[sit] Pose set to ${pose_name(pose)}.")
     xb_api.HOT_RET_CANCEL
@@ -73,20 +75,17 @@ priv fn handle_gsit_command(mut ctx: xb_api.HotPluginContext, args: str) -> i32 
     ctx.handled_command = true
     ctx.cancel_event = true
     let sub = to_ascii_lower(args.trim())
+    let pkey = player_persist_key(ctx.actor_uuid, ctx.actor_id)
     if sub == "toggle" {
-        if ctx.actor_op_level < 2u8 {
-            ctx.emit_message(ctx.actor_id, "[sit] Permission denied (requires op level 2+).")
-            return xb_api.HOT_RET_CANCEL
-        }
-        let next = !is_enabled(ctx)
-        set_enabled(mut ctx, next)
-        ctx.emit_message(ctx.actor_id, "[sit] Global sitting enabled=$next.")
+        let next = !is_click_sit_enabled_for(ctx, ctx.actor_id, pkey)
+        set_click_sit_enabled_for(mut ctx, ctx.actor_id, pkey, next)
+        ctx.emit_message(ctx.actor_id, "[sit] Block-click sitting enabled=$next.")
         return xb_api.HOT_RET_CANCEL
     }
     if sub == "playertoggle" {
-        let next = !is_player_click_sit_enabled(ctx, ctx.actor_id)
-        set_player_click_sit_enabled(mut ctx, ctx.actor_id, next)
-        ctx.emit_message(ctx.actor_id, "[sit] Block-click sitting enabled=$next.")
+        let next = !is_player_sit_enabled_for(ctx, ctx.actor_id, pkey)
+        set_player_sit_enabled_for(mut ctx, ctx.actor_id, pkey, next)
+        ctx.emit_message(ctx.actor_id, "[sit] Player sitting enabled=$next.")
         return xb_api.HOT_RET_CANCEL
     }
     if sub == "reload" {
@@ -105,7 +104,7 @@ priv fn handle_gsit_command(mut ctx: xb_api.HotPluginContext, args: str) -> i32 
     }
     if sub.is_empty() || sub == "status" {
         let reloads = ctx.counters.lookup(KEY_CFG_RELOADS) ?? 0i64
-        let pt = is_player_click_sit_enabled(ctx, ctx.actor_id)
+        let pt = is_click_sit_enabled_for(ctx, ctx.actor_id, pkey)
         ctx.emit_message(
             ctx.actor_id,
             "[sit] v$PLUGIN_VERSION enabled=${is_enabled(ctx)} click_sit=$pt active=${active_count(ctx)} reloads=$reloads",
@@ -147,13 +146,20 @@ priv fn handle_command(mut ctx: xb_api.HotPluginContext) -> i32 {
 }
 
 priv fn handle_interact(mut ctx: xb_api.HotPluginContext) -> i32 {
+    if ctx.event_hand == 1 {
+        return xb_api.HOT_RET_ALLOW
+    }
+    if ctx.actor_gamemode == 3u8 {
+        return xb_api.HOT_RET_ALLOW
+    }
     if !is_enabled(ctx) {
         return xb_api.HOT_RET_ALLOW
     }
-    if !is_player_click_sit_enabled(ctx, ctx.actor_id) {
+    let pkey = player_persist_key(ctx.actor_uuid, ctx.actor_id)
+    if !is_click_sit_enabled_for(ctx, ctx.actor_id, pkey) {
         return xb_api.HOT_RET_ALLOW
     }
-    if !is_empty_hand(ctx.actor_inventory_snap, ctx.int_arg) {
+    if !is_event_hand_empty(ctx.event_stack, ctx.actor_inventory_snap, ctx.int_arg) {
         return xb_api.HOT_RET_ALLOW
     }
     let block_name = resolve_interact_block_name(ctx.text_arg, ctx.block_state_id)
@@ -167,12 +173,44 @@ priv fn handle_interact(mut ctx: xb_api.HotPluginContext) -> i32 {
     xb_api.HOT_RET_CANCEL
 }
 
+priv fn handle_entity_interact(mut ctx: xb_api.HotPluginContext) -> i32 {
+    if ctx.int_arg != 0i64 || ctx.event_hand == 1 {
+        return xb_api.HOT_RET_ALLOW
+    }
+    if ctx.entity_kind != "player" {
+        return xb_api.HOT_RET_ALLOW
+    }
+    if ctx.target_id == 0u64 || ctx.target_id == ctx.actor_id {
+        return xb_api.HOT_RET_ALLOW
+    }
+    if ctx.actor_sneaking || ctx.actor_gamemode == 3u8 {
+        return xb_api.HOT_RET_ALLOW
+    }
+    if !is_enabled(ctx) || is_player_posed(ctx, ctx.actor_id) {
+        return xb_api.HOT_RET_ALLOW
+    }
+    let pkey = player_persist_key(ctx.actor_uuid, ctx.actor_id)
+    if !is_player_sit_enabled_for(ctx, ctx.actor_id, pkey) {
+        return xb_api.HOT_RET_ALLOW
+    }
+    if !is_player_sit_enabled_for(ctx, ctx.target_id, "${ctx.target_id}") {
+        return xb_api.HOT_RET_ALLOW
+    }
+    if !is_event_hand_empty(ctx.event_stack, ctx.actor_inventory_snap, 0i64) {
+        return xb_api.HOT_RET_ALLOW
+    }
+    ctx.emit_mount_player_stack(ctx.actor_id, ctx.target_id)
+    ctx.cancel_event = true
+    xb_api.HOT_RET_CANCEL
+}
+
 /// Pure, deterministic event handler shared by `on_event` and tests.
 pub fn handle_event(mut ctx: xb_api.HotPluginContext) -> i32 {
     ctx.events_handled += 1
 
     if ctx.event_kind == xb_api.HOT_EVENT_LOAD {
         ctx.kv.insert(xb_api.own_str(KEY_VERSION), xb_api.own_str(PLUGIN_VERSION))
+        ctx.register_command_schema(COMMAND_SCHEMA_JSON)
         if !ctx.flags.contains(KEY_ENABLED) {
             set_enabled(mut ctx, true)
         }
@@ -181,6 +219,7 @@ pub fn handle_event(mut ctx: xb_api.HotPluginContext) -> i32 {
 
     if ctx.event_kind == xb_api.HOT_EVENT_RELOAD {
         ctx.kv.insert(xb_api.own_str(KEY_VERSION), xb_api.own_str(PLUGIN_VERSION))
+        ctx.register_command_schema(COMMAND_SCHEMA_JSON)
         return xb_api.HOT_RET_ALLOW
     }
 
@@ -196,13 +235,25 @@ pub fn handle_event(mut ctx: xb_api.HotPluginContext) -> i32 {
         return handle_interact(mut ctx)
     }
 
+    if ctx.event_kind == xb_api.HOT_EVENT_ENTITY_INTERACT {
+        return handle_entity_interact(mut ctx)
+    }
+
     if ctx.event_kind == xb_api.HOT_EVENT_BLOCK_BREAK {
         let _ = dismount_block(mut ctx, ctx.block_x, ctx.block_y, ctx.block_z)
         return xb_api.HOT_RET_ALLOW
     }
 
-    if ctx.event_kind == xb_api.HOT_EVENT_PLAYER_DAMAGE
-        || ctx.event_kind == xb_api.HOT_EVENT_PLAYER_DEATH
+    if ctx.event_kind == xb_api.HOT_EVENT_PLAYER_DAMAGE {
+        // Rust 0.1.3: damage ends frozen poses (lay, bellyflop), not crawl.
+        let pose = active_pose(ctx, ctx.actor_id)
+        if is_frozen_pose(pose) || pose == POSE_SIT {
+            let _ = dismount_player(mut ctx, ctx.actor_id)
+        }
+        return xb_api.HOT_RET_ALLOW
+    }
+
+    if ctx.event_kind == xb_api.HOT_EVENT_PLAYER_DEATH
         || ctx.event_kind == xb_api.HOT_EVENT_PLAYER_QUIT {
         if is_player_posed(ctx, ctx.actor_id) {
             let _ = dismount_player(mut ctx, ctx.actor_id)

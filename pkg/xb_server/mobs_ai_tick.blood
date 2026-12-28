@@ -5,7 +5,7 @@ namespace xb_server
 /// Steps all live Stage 8 mobs, AI pathfinding, attacks, deaths, loot drops, and
 /// diff-before-send position sync packets.
 /// Strictly zero heap allocations when `srv.stage8.mobs.is_empty()`.
-pub fn step_stage8_tick(mut srv: ServerState) needs { std.sys.Fs, xb_net.NetTransport } {
+pub fn step_stage8_tick(mut srv: ServerState) needs { std.sys.Fs, xb_net.NetTransport, xb_plugins.HotLoader } {
     entity_pushing_tick(mut srv)
     entity_tracking_tick(mut srv)
     if !srv.stage8.mob_effects.is_empty() {
@@ -22,6 +22,9 @@ pub fn step_stage8_tick(mut srv: ServerState) needs { std.sys.Fs, xb_net.NetTran
     }
     if srv.stage8.mobs.is_empty() {
         srv.stage8.pending_mob_first_tick.clear()
+        if !srv.plugin_target_suppressed.is_empty() {
+            srv.plugin_target_suppressed.clear()
+        }
         if !srv.stage8.dirty_passenger_vehicles.is_empty() || !srv.stage8.rider_vehicle.is_empty() {
             s8_tick_riders(mut srv)
         }
@@ -60,37 +63,53 @@ pub fn step_stage8_tick(mut srv: ServerState) needs { std.sys.Fs, xb_net.NetTran
     ear_nether_players.clear()
     let ear_end_players = std.mem.replace(mut srv.stage8.ear_end_players_buf, [])
     ear_end_players.clear()
+    let custom_ear_players: Map<u8, Vec<xb_ai.EarPlayerPos>> = Map.new()
+    let custom_players: Map<u8, Vec<xb_mobs.PlayerSnapshot>> = Map.new()
+    let custom_mob_dims: Vec<u8> = []
     let ids = srv.play_conns.items_view()
     for i in 0..ids.len() {
         if srv.sessions.get_view(ids[i]) is .Some(s) {
             if !s.vitals.dead {
-                let pdim = s8_dim_to_u8(stage10_player_dim(srv.stage10, ids[i]))
+                let pdim = ml_dim_code(stage10_player_dim(srv.stage10, ids[i]))
                 let epp = xb_ai.EarPlayerPos.new(s.x, s.y, s.z, s.vitals.gamemode == .Spectator)
                 if pdim == 1u8 {
                     ear_nether_players.push(epp)
                 } else if pdim == 2u8 {
                     ear_end_players.push(epp)
+                } else if pdim >= MANAGED_SLOT_MIN {
+                    let bucket: Vec<xb_ai.EarPlayerPos> = match custom_ear_players.remove(pdim) {
+                        .Some(v) => move v,
+                        .None => [],
+                    }
+                    bucket.push(epp)
+                    custom_ear_players.insert(pdim, move bucket)
                 } else {
                     ear_players.push(epp)
                 }
-            }
-            if !s.vitals.dead && (s.vitals.gamemode == .Survival || s.vitals.gamemode == .Adventure) {
-                let snap = xb_mobs.PlayerSnapshot.new(s.entity_id.cast_unsigned(), s.x, s.y, s.z)
-                let g0 = item_name_by_id(srv, s.inventory.slots[xb_menu.SLOT_ARMOR_START].item_id)
-                let g1 = item_name_by_id(srv, s.inventory.slots[xb_menu.SLOT_ARMOR_START + 1u64].item_id)
-                let g2 = item_name_by_id(srv, s.inventory.slots[xb_menu.SLOT_ARMOR_START + 2u64].item_id)
-                let g3 = item_name_by_id(srv, s.inventory.slots[xb_menu.SLOT_ARMOR_START + 3u64].item_id)
-                snap.wears_gold = g0 == "minecraft:golden_helmet"
-                    || g1 == "minecraft:golden_chestplate"
-                    || g2 == "minecraft:golden_leggings"
-                    || g3 == "minecraft:golden_boots"
-                let pdim = s8_dim_to_u8(stage10_player_dim(srv.stage10, ids[i]))
-                if pdim == 1u8 {
-                    nether_players.push(snap)
-                } else if pdim == 2u8 {
-                    end_players.push(snap)
-                } else {
-                    players.push(snap)
+                if s.vitals.gamemode == .Survival || s.vitals.gamemode == .Adventure {
+                    let snap = xb_mobs.PlayerSnapshot.new(s.entity_id.cast_unsigned(), s.x, s.y, s.z)
+                    let g0 = item_name_by_id(srv, s.inventory.slots[xb_menu.SLOT_ARMOR_START].item_id)
+                    let g1 = item_name_by_id(srv, s.inventory.slots[xb_menu.SLOT_ARMOR_START + 1u64].item_id)
+                    let g2 = item_name_by_id(srv, s.inventory.slots[xb_menu.SLOT_ARMOR_START + 2u64].item_id)
+                    let g3 = item_name_by_id(srv, s.inventory.slots[xb_menu.SLOT_ARMOR_START + 3u64].item_id)
+                    snap.wears_gold = g0 == "minecraft:golden_helmet"
+                        || g1 == "minecraft:golden_chestplate"
+                        || g2 == "minecraft:golden_leggings"
+                        || g3 == "minecraft:golden_boots"
+                    if pdim == 1u8 {
+                        nether_players.push(snap)
+                    } else if pdim == 2u8 {
+                        end_players.push(snap)
+                    } else if pdim >= MANAGED_SLOT_MIN {
+                        let bucket: Vec<xb_mobs.PlayerSnapshot> = match custom_players.remove(pdim) {
+                            .Some(v) => move v,
+                            .None => [],
+                        }
+                        bucket.push(snap)
+                        custom_players.insert(pdim, move bucket)
+                    } else {
+                        players.push(snap)
+                    }
                 }
             }
         }
@@ -126,6 +145,7 @@ pub fn step_stage8_tick(mut srv: ServerState) needs { std.sys.Fs, xb_net.NetTran
         let k_warden = xb_mobs.MobKind.Warden.to_id()
         let k_elder = xb_mobs.MobKind.ElderGuardian.to_id()
         let k_villager = xb_mobs.MobKind.Villager.to_id()
+        let empty_ear: Vec<xb_ai.EarPlayerPos> = []
         let hv = srv.stage8.mobs.hot.view_of()
         let hn = srv.stage8.mobs.hot.len()
         for ei in 0..hn {
@@ -158,17 +178,14 @@ pub fn step_stage8_tick(mut srv: ServerState) needs { std.sys.Fs, xb_net.NetTran
                 bits = bits | xb_ai.EAR_IMM_HAS_TARGET
             }
             let edim = if has_dims_e { srv.stage8.entity_dims.lookup(seid) ?? 0u8 } else { 0u8 }
+            if edim >= MANAGED_SLOT_MIN && !custom_mob_dims.contains(edim) && srv.stage10.managed.contains(edim) {
+                custom_mob_dims.push(edim)
+            }
             if !hv.on_ground[ei] {
                 bits = bits | xb_ai.EAR_IMM_AIRBORNE_OR_FALLING
             }
             let fpos = xb_math.BlockPos.new(floor_to_i32(mx), floor_to_i32(my), floor_to_i32(mz))
-            let fst = if edim == 1u8 {
-                srv.stage10.nether_world.get_block(fpos)
-            } else if edim == 2u8 {
-                srv.stage10.end_world.get_block(fpos)
-            } else {
-                srv.world.get_block(fpos)
-            }
+            let fst = dim_get_block(srv, edim, fpos)
             if srv.stage8.node_table.fluid_amount(fst) > 0u8 {
                 bits = bits | xb_ai.EAR_IMM_IN_WATER
             }
@@ -203,14 +220,18 @@ pub fn step_stage8_tick(mut srv: ServerState) needs { std.sys.Fs, xb_net.NetTran
                 bits = bits | xb_ai.EAR_IMM_FARM_ACTIVE
             }
             let slot = srv.stage8.ear.ensure_mob(seid, kid)
-            let p_view = if edim == 1u8 {
-                ear_nether_players.view_of()
+            let is_active = if edim == 1u8 {
+                srv.stage8.ear.eval_mob(slot, age_u, mx, my, mz, 0.3, xb_ai.EarImmunityFlags.from_bits(bits), ear_nether_players.view_of())
             } else if edim == 2u8 {
-                ear_end_players.view_of()
+                srv.stage8.ear.eval_mob(slot, age_u, mx, my, mz, 0.3, xb_ai.EarImmunityFlags.from_bits(bits), ear_end_players.view_of())
+            } else if edim >= MANAGED_SLOT_MIN {
+                match custom_ear_players.get_view(edim) {
+                    .Some(cv) => srv.stage8.ear.eval_mob(slot, age_u, mx, my, mz, 0.3, xb_ai.EarImmunityFlags.from_bits(bits), cv.view_of()),
+                    .None => srv.stage8.ear.eval_mob(slot, age_u, mx, my, mz, 0.3, xb_ai.EarImmunityFlags.from_bits(bits), empty_ear.view_of()),
+                }
             } else {
-                ear_players.view_of()
+                srv.stage8.ear.eval_mob(slot, age_u, mx, my, mz, 0.3, xb_ai.EarImmunityFlags.from_bits(bits), ear_players.view_of())
             }
-            let is_active = srv.stage8.ear.eval_mob(slot, age_u, mx, my, mz, 0.3, xb_ai.EarImmunityFlags.from_bits(bits), p_view)
             if !is_active && !srv.stage8.ear.should_tick_ai(seid) {
                 no_ai_ids.push(seid)
             }
@@ -223,6 +244,8 @@ pub fn step_stage8_tick(mut srv: ServerState) needs { std.sys.Fs, xb_net.NetTran
     ear_end_players.clear()
     srv.stage8.ear_end_players_buf = move ear_end_players
 
+    let s8_need_suspend = srv.active_dim != 0u8
+    let s8_resume = if s8_need_suspend { dim_suspend(mut srv) } else { 0u8 }
     s8_refresh_mob_piston_shapes(mut srv)
     let es_fall_snap: Vec<(u32, f64)> = Vec.new()
     if !srv.stage8.mobs.fall_distance.is_empty() {
@@ -234,8 +257,24 @@ pub fn step_stage8_tick(mut srv: ServerState) needs { std.sys.Fs, xb_net.NetTran
     }
 
     et_sync_blue_sheep(mut srv)
+    let suppressed_ids: Vec<u32> = []
+    if !srv.plugin_target_suppressed.is_empty() {
+        let stale_suppressed: Vec<u32> = []
+        let skeys = srv.plugin_target_suppressed.items_view()
+        for si in 0u64..skeys.len() {
+            let seid = skeys[si]
+            if srv.stage8.mobs.contains(seid) {
+                suppressed_ids.push(seid)
+            } else {
+                stale_suppressed.push(seid)
+            }
+        }
+        for si in 0u64..stale_suppressed.len() {
+            let _ = srv.plugin_target_suppressed.remove(stale_suppressed[si])
+        }
+    }
     let tick_events = xb_mobs.MobTickEvents.new()
-    xb_mobs.step_mobs_tick_with_nav_no_ai_dim(
+    xb_mobs.step_mobs_tick_with_nav_no_ai_dim_suppressed(
         mut srv.stage8.mobs,
         srv.world,
         srv.stage8.node_table,
@@ -250,10 +289,11 @@ pub fn step_stage8_tick(mut srv: ServerState) needs { std.sys.Fs, xb_net.NetTran
         frozen_ids.view_of(),
         0,
         srv.stage8.entity_dims,
+        suppressed_ids.view_of(),
         mut tick_events,
     )
     if has_nether_mobs {
-        xb_mobs.step_mobs_tick_with_nav_no_ai_dim(
+        xb_mobs.step_mobs_tick_with_nav_no_ai_dim_suppressed(
             mut srv.stage8.mobs,
             srv.stage10.nether_world,
             srv.stage8.node_table,
@@ -268,11 +308,12 @@ pub fn step_stage8_tick(mut srv: ServerState) needs { std.sys.Fs, xb_net.NetTran
             frozen_ids.view_of(),
             1,
             srv.stage8.entity_dims,
+            suppressed_ids.view_of(),
             mut tick_events,
         )
     }
     if has_end_mobs {
-        xb_mobs.step_mobs_tick_with_nav_no_ai_dim(
+        xb_mobs.step_mobs_tick_with_nav_no_ai_dim_suppressed(
             mut srv.stage8.mobs,
             srv.stage10.end_world,
             srv.stage8.node_table,
@@ -287,8 +328,63 @@ pub fn step_stage8_tick(mut srv: ServerState) needs { std.sys.Fs, xb_net.NetTran
             frozen_ids.view_of(),
             2,
             srv.stage8.entity_dims,
+            suppressed_ids.view_of(),
             mut tick_events,
         )
+    }
+    let empty_snaps: Vec<xb_mobs.PlayerSnapshot> = []
+    for cdi in 0..custom_mob_dims.len() {
+        let cdim = custom_mob_dims[cdi]
+        let c_day = if managed_env(srv, .Custom(cdim)) == "normal" { is_day } else { false }
+        if dim_enter(mut srv, .Custom(cdim)) {
+            let cp_opt = custom_players.remove(cdim)
+            match move cp_opt {
+                .Some(cv) => {
+                    xb_mobs.step_mobs_tick_with_nav_no_ai_dim_suppressed(
+                        mut srv.stage8.mobs,
+                        srv.world,
+                        srv.stage8.node_table,
+                        cv.view_of(),
+                        c_day,
+                        srv.stage8.difficulty,
+                        srv.stage7.gamerules,
+                        srv.stage7.loot_reg,
+                        mut srv.stage8.loot_rng,
+                        srv.tick,
+                        no_ai_ids.view_of(),
+                        frozen_ids.view_of(),
+                        cdim.to_i32(),
+                        srv.stage8.entity_dims,
+                        suppressed_ids.view_of(),
+                        mut tick_events,
+                    )
+                },
+                .None => {
+                    xb_mobs.step_mobs_tick_with_nav_no_ai_dim_suppressed(
+                        mut srv.stage8.mobs,
+                        srv.world,
+                        srv.stage8.node_table,
+                        empty_snaps.view_of(),
+                        c_day,
+                        srv.stage8.difficulty,
+                        srv.stage7.gamerules,
+                        srv.stage7.loot_reg,
+                        mut srv.stage8.loot_rng,
+                        srv.tick,
+                        no_ai_ids.view_of(),
+                        frozen_ids.view_of(),
+                        cdim.to_i32(),
+                        srv.stage8.entity_dims,
+                        suppressed_ids.view_of(),
+                        mut tick_events,
+                    )
+                },
+            }
+            dim_leave(mut srv)
+        }
+    }
+    if s8_need_suspend && s8_resume != 0u8 {
+        dim_resume(mut srv, s8_resume)
     }
 
     for fi in 0..es_fall_snap.len() {
@@ -299,6 +395,7 @@ pub fn step_stage8_tick(mut srv: ServerState) needs { std.sys.Fs, xb_net.NetTran
         }
     }
     enderman_tick_post(mut srv)
+    dragon_tick_crystals(mut srv)
     shulker_tick(mut srv)
     et_sync_shulker_peek(mut srv)
     players.clear()
@@ -338,16 +435,8 @@ pub fn step_stage8_tick(mut srv: ServerState) needs { std.sys.Fs, xb_net.NetTran
                         .Some((ax, ay, az)) => .Some(xb_proto.WireVec3 { x: ax, y: ay, z: az }),
                         .None => .None,
                     }
-                    let landed = s8_apply_mob_damage_to_player_ex(
-                        mut srv,
-                        target_id.cast_signed(),
-                        damage,
-                        .Generic,
-                        attacker_id.cast_signed(),
-                        src_pos,
-                        false,
-                        false,
-                        "was slain by a mob",
+                    let landed = s8_mob_melee_player(
+                        mut srv, target_id.cast_signed(), damage, attacker_id.cast_signed(), src_pos, "was slain by a mob",
                     )
                     if landed {
                         s8_mob_melee_post_hit(mut srv, attacker_id, target_id.cast_signed())
@@ -356,37 +445,46 @@ pub fn step_stage8_tick(mut srv: ServerState) needs { std.sys.Fs, xb_net.NetTran
             },
             .RangedShot { attacker_id, target_id, kind, origin: (ox, oy, oz), target_pos: (tx, ty, tz) } => {
                 let adim = srv.stage8.entity_dims.lookup(attacker_id.cast_signed()) ?? 0u8
-                game_event_dispatch(mut srv, adim, GE_PROJECTILE_SHOOT, ox, oy, oz, attacker_id.cast_signed())
-                if et_fire_mob_projectile(mut srv, attacker_id, target_id, kind, (ox, oy, oz), (tx, ty, tz)) {
-                    // Projectile/spell spawned by the extra-entity path.
-                } else if srv.stage8.mobs.contains(target_id) {
-                    let ap = srv.stage8.mobs.pos_of(attacker_id) ?? (ox, oy, oz)
-                    let tp = srv.stage8.mobs.pos_of(target_id) ?? (ox, oy, oz)
-                    let tkind = srv.stage8.mobs.kind_of(target_id)
-                    let outcome = hurt_mob(mut srv, target_id, MobHit {
-                        amount: 3.0f32, kind: .Arrow, attacker: attacker_id.cast_signed(), direct: attacker_id.cast_signed(),
-                        from_x: ap.0, from_z: ap.2,
-                    })
-                    if outcome.applied && !outcome.died {
-                        s8_mob_ranged_post_hit(mut srv, attacker_id, kind, target_id.cast_signed())
-                        if tkind is .Some(tk) {
-                            s8_broadcast_mob_hurt(mut srv, target_id, tk, tp.0, tp.1, tp.2, outcome.remaining_hp, false)
-                        }
+                if kind == .Skeleton {
+                    let (launched, _handled) = et_fire_skeleton_arrow(mut srv, attacker_id, target_id, (ox, oy, oz), (tx, ty, tz))
+                    if launched {
+                        game_event_dispatch(mut srv, adim, GE_PROJECTILE_SHOOT, ox, oy, oz, attacker_id.cast_signed())
                     }
+                } else if kind == .Drowned {
+                    s8_drowned_attack(mut srv, attacker_id, target_id, (ox, oy, oz), (tx, ty, tz))
                 } else {
-                    let landed = s8_apply_mob_damage_to_player_ex(
-                        mut srv,
-                        target_id.cast_signed(),
-                        3.0f32,
-                        .Arrow,
-                        attacker_id.cast_signed(),
-                        .Some(xb_proto.WireVec3 { x: ox, y: oy, z: oz }),
-                        false,
-                        false,
-                        "was shot by a mob",
-                    )
-                    if landed {
-                        s8_mob_ranged_post_hit(mut srv, attacker_id, kind, target_id.cast_signed())
+                    game_event_dispatch(mut srv, adim, GE_PROJECTILE_SHOOT, ox, oy, oz, attacker_id.cast_signed())
+                    if et_fire_mob_projectile(mut srv, attacker_id, target_id, kind, (ox, oy, oz), (tx, ty, tz)) {
+                        // Projectile/spell spawned by the extra-entity path.
+                    } else if srv.stage8.mobs.contains(target_id) {
+                        let ap = srv.stage8.mobs.pos_of(attacker_id) ?? (ox, oy, oz)
+                        let tp = srv.stage8.mobs.pos_of(target_id) ?? (ox, oy, oz)
+                        let tkind = srv.stage8.mobs.kind_of(target_id)
+                        let outcome = hurt_mob(mut srv, target_id, MobHit {
+                            amount: 3.0f32, kind: .Arrow, attacker: attacker_id.cast_signed(), direct: attacker_id.cast_signed(),
+                            from_x: ap.0, from_z: ap.2,
+                        })
+                        if outcome.applied && !outcome.died {
+                            s8_mob_ranged_post_hit(mut srv, attacker_id, kind, target_id.cast_signed())
+                            if tkind is .Some(tk) {
+                                s8_broadcast_mob_hurt(mut srv, target_id, tk, tp.0, tp.1, tp.2, outcome.remaining_hp, false)
+                            }
+                        }
+                    } else {
+                        let landed = s8_apply_mob_damage_to_player_ex(
+                            mut srv,
+                            target_id.cast_signed(),
+                            3.0f32,
+                            .Arrow,
+                            attacker_id.cast_signed(),
+                            .Some(xb_proto.WireVec3 { x: ox, y: oy, z: oz }),
+                            false,
+                            false,
+                            "was shot by a mob",
+                        )
+                        if landed {
+                            s8_mob_ranged_post_hit(mut srv, attacker_id, kind, target_id.cast_signed())
+                        }
                     }
                 }
             },
@@ -403,17 +501,29 @@ pub fn step_stage8_tick(mut srv: ServerState) needs { std.sys.Fs, xb_net.NetTran
                 let _ = target_id
                 et_spawn_dragon_fireball(mut srv, attacker_id, (ox, oy, oz), (tx, ty, tz))
             },
+            .DragonPhaseChanged { entity_id, phase: _ } => {
+                dragon_sync_phase_metadata(mut srv, entity_id)
+            },
+            .DragonBreath { entity_id, origin: (ox, oy, oz), end } => {
+                if end {
+                    let _ = dragon_cloud_remove(mut srv, entity_id)
+                } else {
+                    let _ = dragon_cloud_spawn(mut srv, entity_id, (ox, oy, oz))
+                }
+            },
             .WardenSonicBoom { warden_id, target_id, origin: (ox, oy, oz), target_pos: _, damage } => {
-                s8_apply_mob_damage_to_player(
+                let _ = s8_apply_mob_damage_to_player_direct_kind(
                     mut srv,
                     target_id.cast_signed(),
                     damage,
                     .Generic,
                     warden_id.cast_signed(),
+                    warden_id.cast_signed(),
                     .Some(xb_proto.WireVec3 { x: ox, y: oy, z: oz }),
                     true,
                     true,
                     "was obliterated by a sonically-charged shriek",
+                    "sonic_boom",
                 )
             },
             .CreeperSwell { entity_id, pos: (cx, cy, cz), primed } => {
@@ -449,10 +559,12 @@ pub fn step_stage8_tick(mut srv: ServerState) needs { std.sys.Fs, xb_net.NetTran
                 blast.breaks_blocks = mob_griefing
                 blast.drop_all = creeper_drop_all
                 blast.death_message = "was blown up by Creeper"
+                blast.direct_kind = "creeper"
                 let kills = explode(mut srv, blast)
                 s8_broadcast_mob_remove_at(mut srv, entity_id, ex, ez)
                 let _ = srv.stage8.last_sent_pos.remove(entity_id)
                 let _ = srv.stage8.last_sent_on_fire.remove(entity_id)
+                let _ = srv.plugin_target_suppressed.remove(entity_id)
                 if powered {
                     s8_drop_blast_head(mut srv, cdim, kills)
                 }
@@ -461,6 +573,7 @@ pub fn step_stage8_tick(mut srv: ServerState) needs { std.sys.Fs, xb_net.NetTran
                 }
             },
             .MobDied { entity_id, kind, pos, killer_id, xp, drops } => {
+                let _ = srv.plugin_target_suppressed.remove(entity_id)
                 let killer = if killer_id != 0u32 { killer_id.cast_signed() } else { -1i32 }
                 if killer >= 0 && find_conn_by_entity_id(srv, killer) is .Some(conn) {
                     s8_note_player_hurt(mut srv, entity_id, conn)
@@ -504,13 +617,24 @@ pub fn step_stage8_tick(mut srv: ServerState) needs { std.sys.Fs, xb_net.NetTran
                     }
                 }
             },
+            .CubeContact { entity_id, kind, landed, x, y, z } => {
+                if !s8_mob_is_silent(srv, entity_id) {
+                    let base = if kind == .Slime { "minecraft:entity.slime" } else { "minecraft:entity.magma_cube" }
+                    let cue = if landed { "$base.squish" } else { "$base.jump" }
+                    let previous = srv.stage8.pending_dim
+                    srv.stage8.pending_dim = srv.stage8.entity_dims.lookup(entity_id.cast_signed()) ?? 0u8
+                    tr_broadcast_sound(mut srv, entity_id.cast_signed(), cue, xb_proto.SOUND_SRC_HOSTILE, x, y + 0.5, z, 1.6f32, 1.0f32)
+                    srv.stage8.pending_dim = previous
+                }
+            },
             .MobDespawned { entity_id } => {
                 s8_broadcast_mob_remove(mut srv, entity_id)
                 let _ = srv.stage8.last_sent_pos.remove(entity_id)
                 let _ = srv.stage8.last_sent_on_fire.remove(entity_id)
+                let _ = srv.plugin_target_suppressed.remove(entity_id)
                 s8_cleanup_entity_state(mut srv, entity_id.cast_signed())
             },
-            .LeashBroken { entity_id: _, holder_id: _ } => {},
+            .LeashBroken { entity_id, holder_id: _ } => leash_snapped(mut srv, entity_id),
         }
     }
 
@@ -564,7 +688,8 @@ pub fn step_stage8_tick(mut srv: ServerState) needs { std.sys.Fs, xb_net.NetTran
             let myaw = v.yaw[i]
             let mpitch = v.pitch[i]
             let og = v.on_ground[i]
-            let age_s = v.age_ticks[i]
+            // Breeding age stays at zero for adults; schedule sounds on the simulation clock.
+            let age_s = (srv.tick % 2147483647u64).to_i32()
             let vx = v.vx[i]
             let vy = v.vy[i]
             let vz = v.vz[i]
@@ -581,7 +706,7 @@ pub fn step_stage8_tick(mut srv: ServerState) needs { std.sys.Fs, xb_net.NetTran
                 .Some(k) => s8_entity_type_id(srv.stage8, k),
                 .None => 0i32,
             }
-            let age_u: u32 = if age_s < 0 { 0u32 } else { age_s.to_u32() }
+            let age_u = if v.age_ticks[i] < 0 { 0u32 } else { v.age_ticks[i].to_u32() }
             if s8_type_due(age_u, s8_type_update_interval(srv, t_id)) {
                 let old_pos = srv.stage8.last_sent_pos.lookup(eid)
                 let old_ang = srv.stage8.last_sent_ang.lookup(eid)
@@ -611,17 +736,24 @@ pub fn step_stage8_tick(mut srv: ServerState) needs { std.sys.Fs, xb_net.NetTran
                 ((age_s.to_u32() + eid) % 80u32) == 0u32
                 || (kid == xb_mobs.MobKind.Warden.to_id() && (age_s % 10) == 0)
             )
-            let need_slime = og && age_s > 0 && (
-                kid == xb_mobs.MobKind.Slime.to_id() || kid == xb_mobs.MobKind.MagmaCube.to_id()
-            ) && ((age_s.to_u32() + eid) % 20u32) < 2u32
-            let need_step = og && age_s > 0 && (age_s % 20) == 0 && (vx * vx + vz * vz) > 0.0025
+
+            let need_step = false
+            if og && kid != xb_mobs.MobKind.Slime.to_id() && kid != xb_mobs.MobKind.MagmaCube.to_id() {
+                let dx = v.last_dx[i]
+                let dz = v.last_dz[i]
+                if dx != 0.0 || dz != 0.0 {
+                    let distance = (srv.stage8.mobs.step_distance.lookup(eid) ?? 0.0) + (dx * dx + dz * dz).sqrt() * 0.6
+                    need_step = distance >= 1.0
+                    srv.stage8.mobs.step_distance.insert(eid, distance - distance.floor())
+                }
+            }
             let need_bat = kid == xb_mobs.MobKind.Bat.to_id()
             let need_door = kid == xb_mobs.MobKind.Zombie.to_id() && (diff_ge_3 || has_extra)
-            if need_ambient || need_slime || need_step || need_bat || need_door {
+            if need_ambient || need_step || need_bat || need_door {
                 sound_due.push(PendingMobSound {
                     eid, kind_id: kid, age_s, x: mx, y: my, z: mz, yaw: myaw, on_ground: og,
                     moving: (vx * vx + vz * vz) > 0.0025,
-                    need_ambient, need_slime, need_step, need_bat, need_door,
+                    need_ambient, need_step, need_bat, need_door,
                 })
             }
         }
@@ -675,20 +807,19 @@ pub fn step_stage8_tick(mut srv: ServerState) needs { std.sys.Fs, xb_net.NetTran
             if sd.need_ambient {
                 s8_play_mob_sound_at(mut srv, eid_u, mk, 2u8, sx, sy, sz)
             }
-            if sd.need_slime {
-                let sl_snd = if mk == .Slime { "minecraft:entity.slime.jump" } else { "minecraft:entity.magma_cube.jump" }
-                if !s8_mob_is_silent(srv, eid_u) {
-                    tr_broadcast_sound(mut srv, eid_u.cast_signed(), sl_snd, xb_proto.SOUND_SRC_HOSTILE, sx, sy + 0.5, sz, 1.6f32, 1.0f32)
-                }
-            }
+
             if sd.need_step {
                 s8_play_mob_step(mut srv, eid_u, mk)
             }
             if sd.need_bat && (srv.stage8.mobs.bat_resting.lookup(eid_u) ?? false) {
+                let bdim = srv.stage8.entity_dims.lookup(eid_u.cast_signed()) ?? 0u8
                 let near = false
-                let sids = srv.sessions.keys_view()
-                for pi in 0..sids.len() {
-                    if srv.sessions.get_view(sids[pi]) is .Some(ps) {
+                let pids = srv.play_conns.items_view()
+                for pi in 0..pids.len() {
+                    if ml_dim_code(stage10_player_dim(srv.stage10, pids[pi])) != bdim {
+                        continue
+                    }
+                    if srv.sessions.get_view(pids[pi]) is .Some(ps) {
                         if ps.vitals.gamemode != .Spectator {
                             let ddx = ps.x - sx
                             let ddy = ps.y - sy
@@ -702,14 +833,14 @@ pub fn step_stage8_tick(mut srv: ServerState) needs { std.sys.Fs, xb_net.NetTran
                 }
                 if near {
                     srv.stage8.mobs.bat_resting.insert(eid_u, false)
-                    broadcast_level_event(
-                        mut srv,
-                        1025,
-                        xb_math.BlockPos.new(xb_math.floor_f64(sx), xb_math.floor_f64(sy), xb_math.floor_f64(sz)),
-                        0,
-                        false,
-                        .None,
-                    )
+                    srv.writer.clear()
+                    xb_proto.LevelEvent {
+                        event_type: 1025,
+                        pos: xb_math.BlockPos.new(xb_math.floor_f64(sx), xb_math.floor_f64(sy), xb_math.floor_f64(sz)),
+                        data: 0,
+                        global: false,
+                    }.encode(mut srv.writer)
+                    s8_broadcast_to_viewers_dim(mut srv, bdim, sx, sz, xb_proto.PLAY_CB_LEVEL_EVENT)
                     let bmeta = xb_proto.EntityDataBuilder.new()
                     bmeta.push_bool(16u8, false)
                     srv.writer.clear()
@@ -730,13 +861,14 @@ pub fn step_stage8_tick(mut srv: ServerState) needs { std.sys.Fs, xb_net.NetTran
                     .None => srv.stage8.difficulty >= 3u8,
                 }
                 if zcan_break {
+                    let zdim = srv.stage8.entity_dims.lookup(eid_u.cast_signed()) ?? 0u8
                     let fdx = -xb_math.sin_f32(syaw * xb_math.DEG_TO_RAD).to_f64()
                     let fdz = xb_math.cos_f32(syaw * xb_math.DEG_TO_RAD).to_f64()
                     let fx = xb_math.floor_f64(sx + fdx * 0.8)
                     let fz = xb_math.floor_f64(sz + fdz * 0.8)
                     let fy = xb_math.floor_f64(sy)
                     let dpos = xb_math.BlockPos.new(fx, fy, fz)
-                    let dst = srv.world.get_block(dpos)
+                    let dst = dim_get_block(srv, zdim, dpos)
                     let dnm = s6_block_name_for_state(srv, dst)
                     if dnm.ends_with("_door") {
                         let prev = srv.stage8.zombie_door_ticks.lookup(eid_u) ?? 0u16
@@ -744,20 +876,41 @@ pub fn step_stage8_tick(mut srv: ServerState) needs { std.sys.Fs, xb_net.NetTran
                         srv.stage8.zombie_door_ticks.insert(eid_u, nxt)
                         let is_iron = dnm.contains("iron")
                         if (nxt % 20u16) == 1u16 {
-                            broadcast_level_event(mut srv, if is_iron { 1020i32 } else { 1019i32 }, dpos, 0, false, .None)
+                            srv.writer.clear()
+                            xb_proto.LevelEvent {
+                                event_type: if is_iron { 1020i32 } else { 1019i32 },
+                                pos: dpos,
+                                data: 0,
+                                global: false,
+                            }.encode(mut srv.writer)
+                            s8_broadcast_to_viewers_dim(mut srv, zdim, sx, sz, xb_proto.PLAY_CB_LEVEL_EVENT)
                         }
                         if !is_iron && nxt >= 240u16 {
-                            broadcast_level_event(mut srv, 1021, dpos, 0, false, .None)
+                            srv.writer.clear()
+                            xb_proto.LevelEvent {
+                                event_type: 1021,
+                                pos: dpos,
+                                data: 0,
+                                global: false,
+                            }.encode(mut srv.writer)
+                            s8_broadcast_to_viewers_dim(mut srv, zdim, sx, sz, xb_proto.PLAY_CB_LEVEL_EVENT)
                             let air = srv.stage6.blocks.ids.air
                             let above = dpos.offset(0, 1, 0)
                             let below = dpos.offset(0, -1, 0)
-                            if s6_block_name_for_state(srv, srv.world.get_block(above)).ends_with("_door") {
-                                wi_set_block_state(mut srv, above, air)
+                            let door_need_switch = zdim != srv.active_dim
+                            let door_resume = if door_need_switch { dim_suspend(mut srv) } else { 0u8 }
+                            let door_entered = if door_need_switch && zdim != 0u8 { dim_enter(mut srv, dim_of_code(zdim)) } else { false }
+                            if zdim == srv.active_dim {
+                                if s6_block_name_for_state(srv, srv.world.get_block(above)).ends_with("_door") {
+                                    wi_set_block_state(mut srv, above, air)
+                                }
+                                if s6_block_name_for_state(srv, srv.world.get_block(below)).ends_with("_door") {
+                                    wi_set_block_state(mut srv, below, air)
+                                }
+                                wi_set_block_state(mut srv, dpos, air)
                             }
-                            if s6_block_name_for_state(srv, srv.world.get_block(below)).ends_with("_door") {
-                                wi_set_block_state(mut srv, below, air)
-                            }
-                            wi_set_block_state(mut srv, dpos, air)
+                            if door_entered { dim_leave(mut srv) }
+                            if door_need_switch && door_resume != 0u8 { dim_resume(mut srv, door_resume) }
                             let _ = srv.stage8.zombie_door_ticks.remove(eid_u)
                         }
                     } else if srv.stage8.zombie_door_ticks.contains(eid_u) {
@@ -791,7 +944,7 @@ pub fn step_stage8_tick(mut srv: ServerState) needs { std.sys.Fs, xb_net.NetTran
 // ---------------------------------------------------------------------------
 
 priv const S8_FB_SHEARS: u32 = 4101u32;
-priv const S8_FB_WHITE_WOOL: u32 = 4102u32;
+
 priv const S8_FB_BUCKET: u32 = 4103u32;
 priv const S8_FB_MILK_BUCKET: u32 = 4104u32;
 priv const S8_FB_WHEAT: u32 = 4105u32;
@@ -813,7 +966,7 @@ priv fn s8_item_name_for_stack(srv: ServerState, stack: xb_menu.ItemStack) -> st
     }
     match stack.item_id {
         S8_FB_SHEARS => "minecraft:shears",
-        S8_FB_WHITE_WOOL => "minecraft:white_wool",
+
         S8_FB_BUCKET => "minecraft:bucket",
         S8_FB_MILK_BUCKET => "minecraft:milk_bucket",
         S8_FB_WHEAT => "minecraft:wheat",
@@ -893,6 +1046,9 @@ pub fn handle_stage8_mob_interact(
     if !srv.stage8.mobs.contains(mob_eid) {
         return false
     }
+    if !ir_can_interact_mob(srv, conn_raw, target_eid) {
+        return false
+    }
     let .Some(kind) = srv.stage8.mobs.kind_of(mob_eid) else { return false }
     let .Some((mx, my, mz)) = srv.stage8.mobs.pos_of(mob_eid) else { return false }
     let alive: bool = false
@@ -905,7 +1061,7 @@ pub fn handle_stage8_mob_interact(
     if !alive {
         return false
     }
-    let pdim = srv.stage8.entity_dims.lookup(mob_eid.cast_signed()) ?? srv.active_dim
+    let pdim = ir_mob_dim_u8(srv, target_eid)
     let peid_inter: i32 = if srv.sessions.get_view(conn_raw) is .Some(ps) {
         ps.entity_id
     } else {
@@ -951,42 +1107,7 @@ pub fn handle_stage8_mob_interact(
                 if !held_name.is_empty() {
                 if s8_try_species_mob_interact(mut srv, mut s, mob_eid, kind, mx, my, mz, slot_idx, held_name) {
                     handled = true
-                } else if kind == .Sheep && held_name == "minecraft:shears" {
-                    let wool_count = (srv.stage8.rng.next_int_bounded(3) + 1i32).to_u8()
-                    let wool = s8_make_item_stack(
-                        srv,
-                        "minecraft:white_wool",
-                        wool_count,
-                        S8_FB_WHITE_WOOL,
-                        64u8,
-                    )
-                    let _ = drop_at(mut srv, mx, my + 1.0, mz, move wool)
-                    if s.vitals.gamemode != .Creative {
-                        if s.inventory.slots[slot_idx].max_damage == 0u16 {
-                            s.inventory.slots[slot_idx].max_damage = 238u16
-                            s.inventory.slots[slot_idx].max_stack = 1u8
-                        }
-                        let broke = cf_damage_item_slot_session(mut srv, mut s, slot_idx, 1u16)
-                        if broke {
-                            xb_menu.clear_stack(mut s.inventory.slots[slot_idx])
-                        }
-                        let _ = xb_menu.bump_state(mut s.inventory)
-                        let _ = send_container_content(mut srv, s.conn_id, s.inventory)
-                        broadcast_player_equipment(mut srv, s, false)
-                    }
-                    broadcast_sound(
-                        mut srv,
-                        "minecraft:entity.sheep.shear",
-                        xb_proto.SOUND_SRC_NEUTRAL,
-                        mx,
-                        my + 0.8,
-                        mz,
-                        1.0f32,
-                        1.0f32,
-                        .None,
-                    )
-                    game_event_dispatch(mut srv, srv.active_dim, GE_SHEAR, mx, my, mz, s.entity_id)
-                    handled = true
+
                 } else if kind == .Cow && held_name == "minecraft:bucket" {
                     let milk = s8_make_item_stack(
                         srv,
@@ -1081,12 +1202,14 @@ priv fn s8_entity_portal_destination(
         ez,
         from_dim,
         to_dim,
-        srv.stage7.world_border,
+        wb_for_dim(srv, to_dim),
         srv.tick,
     )
     let tx = floor_to_i32(sx)
     let tz = floor_to_i32(sz)
-    if to_dim == .Nether {
+    let ep_need_suspend = srv.active_dim != 0u8
+    let ep_resume = if ep_need_suspend { dim_suspend(mut srv) } else { 0u8 }
+    let dest_pos = if to_dim == .Nether {
         let target_cpos = xb_math.BlockPos.new(tx, 64, tz).chunk_pos()
         dim_ensure_chunk(mut srv, 1u8, target_cpos)
         let p = xb_survival.find_or_create_nether_portal_with_bedrock(
@@ -1129,6 +1252,10 @@ priv fn s8_entity_portal_destination(
         }
         (p.x.to_f64() + 0.5, p.y.to_f64(), p.z.to_f64() + 0.5)
     }
+    if ep_need_suspend && ep_resume != 0u8 {
+        dim_resume(mut srv, ep_resume)
+    }
+    dest_pos
 }
 
 priv fn s8_entity_in_portal(srv: ServerState, dim: u8, x: f64, y: f64, z: f64) -> bool {
@@ -1184,12 +1311,12 @@ priv fn s8_tick_entity_portals(mut srv: ServerState) needs { std.sys.Fs, xb_net.
     }
     for i in 0..mobs_tele.len() {
         let (eid, dim, mx, my, mz, myaw, mpitch) = mobs_tele[i]
-        let from_dim = s8_u8_to_dim(dim)
+        let from_dim = dim_of_code(dim)
         let to_dim = if dim == 0u8 { xb_survival.SurvivalDim.Nether } else { xb_survival.SurvivalDim.Overworld }
         let dest = s8_entity_portal_destination(mut srv, from_dim, to_dim, mx, mz)
         s8_broadcast_mob_remove_at_dim(mut srv, eid, dim, mx, mz)
         let _ = srv.stage8.last_sent_pos.remove(eid)
-        let new_dim = s8_dim_to_u8(to_dim)
+        let new_dim = ml_dim_code(to_dim)
         if new_dim == 0u8 {
             let _ = srv.stage8.entity_dims.remove(eid.cast_signed())
         } else {
@@ -1226,7 +1353,7 @@ priv fn s8_tick_entity_portals(mut srv: ServerState) needs { std.sys.Fs, xb_net.
     for k in 0..extra_tele.len() {
         let i = extra_tele[k]
         let e = srv.stage8.extras[i]
-        let from_dim = s8_u8_to_dim(e.dim)
+        let from_dim = dim_of_code(e.dim)
         let to_dim = if e.dim == 0u8 { xb_survival.SurvivalDim.Nether } else { xb_survival.SurvivalDim.Overworld }
         let dest = s8_entity_portal_destination(mut srv, from_dim, to_dim, e.x, e.z)
         s8_broadcast_extra_remove(mut srv, e.entity_id, e.dim, e.x, e.z)
@@ -1235,7 +1362,7 @@ priv fn s8_tick_entity_portals(mut srv: ServerState) needs { std.sys.Fs, xb_net.
         ne.x = dest.0
         ne.y = dest.1
         ne.z = dest.2
-        ne.dim = s8_dim_to_u8(to_dim)
+        ne.dim = ml_dim_code(to_dim)
         srv.stage8.extras[i] = ne
         s8_broadcast_extra_add(mut srv, ne)
         s10_place_portal_ticket(mut srv, to_dim, ne.x, ne.z)
@@ -1264,7 +1391,7 @@ priv fn s8_tick_entity_portals(mut srv: ServerState) needs { std.sys.Fs, xb_net.
     for k in 0..orb_tele.len() {
         let i = orb_tele[k]
         let o = srv.stage8.xp_orbs[i]
-        let from_dim = s8_u8_to_dim(o.dim)
+        let from_dim = dim_of_code(o.dim)
         let to_dim = if o.dim == 0u8 { xb_survival.SurvivalDim.Nether } else { xb_survival.SurvivalDim.Overworld }
         let dest = s8_entity_portal_destination(mut srv, from_dim, to_dim, o.x, o.z)
         s8_broadcast_orb_remove(mut srv, o.entity_id, o.dim, o.x, o.z)
@@ -1273,7 +1400,7 @@ priv fn s8_tick_entity_portals(mut srv: ServerState) needs { std.sys.Fs, xb_net.
         no.x = dest.0
         no.y = dest.1
         no.z = dest.2
-        no.dim = s8_dim_to_u8(to_dim)
+        no.dim = ml_dim_code(to_dim)
         no.vx = 0.0
         no.vy = 0.0
         no.vz = 0.0
@@ -1345,7 +1472,7 @@ priv fn s8_tick_entity_portals(mut srv: ServerState) needs { std.sys.Fs, xb_net.
             continue
         }
         let dim = srv.stage8.entity_dims.lookup(eid) ?? 0u8
-        let from_dim = s8_u8_to_dim(dim)
+        let from_dim = dim_of_code(dim)
         let to_dim = if dim == 0u8 { xb_survival.SurvivalDim.Nether } else { xb_survival.SurvivalDim.Overworld }
         let dest = s8_entity_portal_destination(mut srv, from_dim, to_dim, ix, iz)
         let _ = srv.stage8.item_portal_inside.remove(eid)
@@ -1362,7 +1489,7 @@ priv fn s8_tick_entity_portals(mut srv: ServerState) needs { std.sys.Fs, xb_net.
         }
         s8_set_entity_dim(mut srv, eid, to_dim)
         s10_place_portal_ticket(mut srv, to_dim, dest.0, dest.2)
-        let new_dim = s8_dim_to_u8(to_dim)
+        let new_dim = ml_dim_code(to_dim)
         if !srv.play_conns.is_empty() {
             let uuid = entity_uuid(srv, eid.cast_unsigned())
             srv.writer.clear()
@@ -1675,6 +1802,9 @@ priv fn s8_clip_block_axis(
     let by_f = by.to_f64()
     let bz_f = bz.to_f64()
     if special == xb_data.SHAPE_SPECIAL_MOVING_PISTON {
+        if dim_code != srv.active_dim {
+            return (dist, false)
+        }
         let parts = s8_moving_piston_boxes(srv, reg, bx, by, bz)
         if parts.len() == 0u64 {
             return (dist, false)
@@ -1778,7 +1908,7 @@ priv fn s8_clip_axis_reg(
     let max_y = xb_math.floor_f64(swept.max_y + xb_math.COLLIDE_EPS) + 1
     let min_z = xb_math.floor_f64(swept.min_z - xb_math.COLLIDE_EPS) - 1
     let max_z = xb_math.floor_f64(swept.max_z + xb_math.COLLIDE_EPS) + 1
-    let has_pistons = srv.stage6.redstone.moving_pistons.len() > 0
+    let has_pistons = dim_code == srv.active_dim && srv.stage6.redstone.moving_pistons.len() > 0
     let clipped = dist
     for bz in min_z..=max_z {
         for by in min_y..=max_y {
@@ -1885,7 +2015,7 @@ priv fn s8_box_collides(srv: ServerState, box: xb_math.Aabb) -> bool {
         let max_y = xb_math.floor_f64(box.max_y + xb_math.COLLIDE_EPS) + 1
         let min_z = xb_math.floor_f64(box.min_z - xb_math.COLLIDE_EPS) - 1
         let max_z = xb_math.floor_f64(box.max_z + xb_math.COLLIDE_EPS) + 1
-        let has_pistons = srv.stage6.redstone.moving_pistons.len() > 0
+        let has_pistons = dim_code == srv.active_dim && srv.stage6.redstone.moving_pistons.len() > 0
         for bz in min_z..=max_z {
             for by in min_y..=max_y {
                 for bx in min_x..=max_x {
@@ -1908,6 +2038,9 @@ priv fn s8_box_collides(srv: ServerState, box: xb_math.Aabb) -> bool {
                         continue
                     }
                     if special == xb_data.SHAPE_SPECIAL_MOVING_PISTON {
+                        if dim_code != srv.active_dim {
+                            continue
+                        }
                         let parts = s8_moving_piston_boxes(srv, reg, bx, by, bz)
                         for i in 0..parts.len() {
                             if s8_aabb_intersects(box, parts[i]) {
@@ -2140,5 +2273,189 @@ priv fn s8_restitute_move(
         after_y = (gravity_comp - req_y) * mut_drag * restitution
     }
     (after_x, after_y, after_z)
+}
+
+priv fn s8_drowned_attack(
+    mut srv: ServerState, attacker_id: u32, target_id: u32,
+    origin: (f64, f64, f64), target: (f64, f64, f64),
+) needs { xb_net.NetTransport, xb_plugins.HotLoader } {
+    if !s8_drowned_has_trident(srv, attacker_id) {
+        srv.stage8.mobs.equipment_ranged.insert(attacker_id, false)
+        s8_drowned_unarmed_melee(mut srv, attacker_id, target_id)
+        return
+    }
+    let (launched, _) = s8_fire_drowned_trident(mut srv, attacker_id, target_id, origin, target)
+    if launched {
+        let dim = srv.stage8.entity_dims.lookup(attacker_id.cast_signed()) ?? 0u8
+        game_event_dispatch(mut srv, dim, GE_PROJECTILE_SHOOT, origin.0, origin.1, origin.2, attacker_id.cast_signed())
+    }
+}
+
+/// Returns true when the drowned currently holds a trident in its main hand.
+priv fn s8_drowned_has_trident(srv: ServerState, eid: u32) -> bool {
+    let .Some(extra) = srv.stage8.mob_nbt_extra.get_view(eid) else {
+        return false
+    }
+    let .Some(eq) = extra.get_compound("equipment") else {
+        return false
+    }
+    sf_strip_mc(sf_item_name(srv, eq, "mainhand")) == "trident"
+}
+
+/// Launches a real drowned trident projectile (`S8_EXTRA_TRIDENT`, speed 1.6,
+/// uncertainty `14 - difficulty * 4`, min 2.0) and broadcasts `minecraft:entity.drowned.shoot`.
+priv fn s8_fire_drowned_trident(
+    mut srv: ServerState,
+    attacker_id: u32,
+    target_id: u32,
+    origin: (f64, f64, f64),
+    target_pos: (f64, f64, f64),
+) -> (bool, bool) needs { xb_net.NetTransport, xb_plugins.HotLoader } {
+    let dim = srv.stage8.entity_dims.lookup(attacker_id.cast_signed()) ?? 0u8
+    let (ox, oy, oz) = origin
+    let shooter_eid = attacker_id.cast_signed()
+    let tgt_eid = target_id.cast_signed()
+    let preview_eid = srv.next_entity_id
+    if !srv.hot_plugins.is_empty() {
+        let target_conn: u64 = if tgt_eid > 0i32 { find_conn_by_entity_id(srv, tgt_eid) ?? 0u64 } else { 0u64 }
+        let target_name: str = if target_conn != 0u64 {
+            match srv.sessions.get_view(target_conn) {
+                .Some(ts) => ts.name.clone(),
+                .None => "",
+            }
+        } else {
+            ""
+        }
+        let world_name = canonical_player_world_for_srv_dim(srv, dim_of_code(dim))
+        let actor = xb_plugins.HotActorMeta.empty()
+        let actions = take_actions_buf(mut srv)
+        let dec = srv.hot_plugins.dispatch_projectile_launch(
+            srv.tick,
+            srv.play_conns.len(),
+            actor,
+            world_name,
+            preview_eid,
+            "minecraft:trident",
+            shooter_eid,
+            tgt_eid,
+            target_conn,
+            target_name,
+            ox,
+            oy,
+            oz,
+            mut actions,
+        )
+        apply_and_restore_actions(mut srv, move actions)
+        if dec is .Cancel { .. } {
+            return (false, true)
+        }
+    }
+    let xd = target_pos.0 - ox
+    let zd = target_pos.2 - oz
+    let horiz = (xd * xd + zd * zd).sqrt()
+    // RangedShot supplies the adult eye and a target one block above feet.
+    // Drowned aim one third up the target, before the launch-height offset.
+    let eye_y = if s8_mob_is_baby(srv, attacker_id) {
+        oy - xb_mobs.mob_spec(.Drowned).height * 0.425
+    } else { oy }
+    let target_height = if find_conn_by_entity_id(srv, tgt_eid) is .Some(cid) {
+        match srv.sessions.get_view(cid) {
+            .Some(p) => ir_player_box(srv, p).max_y - p.y,
+            .None => xb_player.PLAYER_HEIGHT,
+        }
+    } else if srv.virtual_players.entries.get_view(tgt_eid) is .Some(vp) {
+        vp_bounding_box(vp).max_y - vp.y
+    } else if srv.stage8.mobs.kind_of(target_id) is .Some(mk) {
+        xb_mobs.mob_spec(mk).height
+    } else { xb_player.PLAYER_HEIGHT }
+    let yd = target_pos.1 - 1.0 + target_height / 3.0 - (eye_y - 0.1) + horiz * 0.20000000298023224
+    let spawn_y = eye_y - 0.1 + 0.25
+    let unc_raw = 14.0 - srv.stage8.difficulty.to_f64() * 4.0
+    let unc = if unc_raw < 2.0 { 2.0 } else { unc_raw }
+    // Projectile.getMovementToShoot uses independent triangular spread.
+    let len = (xd * xd + yd * yd + zd * zd).sqrt()
+    let inv = if len < 9.999999747378752e-6 { 0.0 } else { 1.0 / len }
+    let dev = 0.0172275 * unc
+    let speed = 1.6f32.to_f64()
+    let vx = (xd * inv + dev * (srv.stage8.rng.next_double() - srv.stage8.rng.next_double())) * speed
+    let vy = (yd * inv + dev * (srv.stage8.rng.next_double() - srv.stage8.rng.next_double())) * speed
+    let vz = (zd * inv + dev * (srv.stage8.rng.next_double() - srv.stage8.rng.next_double())) * speed
+    let horiz_v = (vx * vx + vz * vz).sqrt()
+    let yaw = (xb_ai.atan2(vx, vz) * 57.29577951308232).to_f32()
+    let pitch = (xb_ai.atan2(vy, horiz_v) * 57.29577951308232).to_f32()
+    let nbt = xb_nbt.NbtCompound.new()
+    let mot = xb_nbt.NbtList.new()
+    mot.push(.Double(vx))
+    mot.push(.Double(vy))
+    mot.push(.Double(vz))
+    nbt.put_list("Motion", move mot)
+    let rot = xb_nbt.NbtList.new()
+    rot.push(.Float(yaw))
+    rot.push(.Float(pitch))
+    nbt.put_list("Rotation", move rot)
+    nbt.put_byte("pickup", 0i8)
+    nbt.put_double("damage", 8.0)
+    nbt.put_int("User", shooter_eid)
+    let eid = et_load_extra(mut srv, "minecraft:trident", dim, ox, spawn_y, oz, .Some(move nbt))
+    if eid < 0 {
+        return (false, true)
+    }
+    et_announce_extra(mut srv, eid)
+    let prev_dim = srv.stage8.pending_dim
+    srv.stage8.pending_dim = dim
+    let sound_pitch = 1.0f32 / (srv.stage8.rng.next_float() * 0.4f32 + 0.8f32)
+    broadcast_sound(mut srv, "minecraft:entity.drowned.shoot", xb_proto.SOUND_SRC_HOSTILE, ox, eye_y, oz, 1.0f32, sound_pitch, .None)
+    srv.stage8.pending_dim = prev_dim
+    (true, true)
+}
+
+/// Melee fallback for unarmed drowned instead of ranged arrow damage.
+priv fn s8_drowned_unarmed_melee(
+    mut srv: ServerState,
+    attacker_id: u32,
+    target_id: u32,
+) needs { xb_net.NetTransport, xb_plugins.HotLoader } {
+    let .Some((ax, ay, az)) = srv.stage8.mobs.pos_of(attacker_id) else { return }
+    let tpos_opt: Option<(f64, f64, f64)> = if srv.stage8.mobs.contains(target_id) {
+        srv.stage8.mobs.pos_of(target_id)
+    } else {
+        match find_conn_by_entity_id(srv, target_id.cast_signed()) {
+            .Some(cid) => match srv.sessions.get_view(cid) {
+                .Some(ts) => .Some((ts.x, ts.y, ts.z)),
+                .None => .None,
+            },
+            .None => .None,
+        }
+    }
+    let .Some((tx, ty, tz)) = tpos_opt else { return }
+    let dx = tx - ax
+    let dy = ty - ay
+    let dz = tz - az
+    if dx * dx + dy * dy + dz * dz > 2.2 * 2.2 {
+        return
+    }
+    broadcast_swing(mut srv, attacker_id.cast_signed(), 0, .None)
+    let dmg = xb_mobs.mob_spec(.Drowned).attack_damage + (srv.stage8.mobs.equipment_attack.lookup(attacker_id) ?? 0.0f32)
+    if srv.stage8.mobs.contains(target_id) {
+        let tkind = srv.stage8.mobs.kind_of(target_id)
+        let outcome = hurt_mob(mut srv, target_id, MobHit {
+            amount: dmg, kind: .Generic, attacker: attacker_id.cast_signed(), direct: attacker_id.cast_signed(),
+            from_x: ax, from_z: az,
+        })
+        if outcome.applied && !outcome.died {
+            if tkind is .Some(tk) {
+                s8_broadcast_mob_hurt(mut srv, target_id, tk, tx, ty, tz, outcome.remaining_hp, false)
+            }
+            s8_mob_melee_post_hit(mut srv, attacker_id, target_id.cast_signed())
+        }
+    } else {
+        let landed = s8_mob_melee_player(
+            mut srv, target_id.cast_signed(), dmg, attacker_id.cast_signed(),
+            .Some(xb_proto.WireVec3 { x: ax, y: ay, z: az }), "was slain by a mob",
+        )
+        if landed {
+            s8_mob_melee_post_hit(mut srv, attacker_id, target_id.cast_signed())
+        }
+    }
 }
 

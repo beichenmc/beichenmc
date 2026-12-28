@@ -1,0 +1,287 @@
+/// Behavioral tests for `/pregen`: selection validation, walk geometry,
+/// `.properties` roundtrips, real Anvil persistence, existing-terrain safety,
+/// target restrictions, bounded tick budgets, and pause/resume/cancel flows.
+namespace xb_server
+
+priv fn ap_test_server(world_dir: Option<str>) -> ServerState needs { std.sys.Fs } {
+    let cfg = ServerConfig.default()
+    cfg.world_dir = world_dir.clone()
+    cfg.generator_mode = .Flat
+    let srv = ServerState.minimal(cfg)
+    if srv.config.world_dir is .Some(dir) {
+        srv.anvil = .Some(xb_anvil.AnvilWorldStore.open(dir) catch {
+            err => {
+                let _ = err
+                return srv
+            },
+        })
+    }
+    srv
+}
+
+priv fn ap_test_console(srv: ServerState) -> RuntimeActor {
+    rt_console_actor(srv)
+}
+
+priv fn ap_test_exec(
+    mut srv: ServerState,
+    raw_cmd: str,
+    rest: str,
+) -> RuntimeCmdOutcome needs { std.sys.Fs, xb_net.NetTransport, xb_plugins.HotLoader } {
+    let actor = ap_test_console(srv)
+    admin_pregen_command(mut srv, actor, raw_cmd, "pregen", rest)
+}
+
+priv fn ap_test_tick_until_done(
+    mut srv: ServerState,
+    max_ticks: u64,
+) -> u64 needs { std.sys.Fs, xb_net.NetTransport } {
+    let ticks: u64 = 0u64
+    while ticks < max_ticks && !srv.admin_ops.pregen.tasks.is_empty() {
+        srv.tick += 1u64
+        srv.unix_millis += 50i64
+        admin_pregen_tick(mut srv)
+        ticks += 1u64
+    }
+    ticks
+}
+
+test "admin_pregen walk covers exact square and circle sets in region order" {
+    let sq = PregenWalk.new(.Square, 0.0, 0.0, 48)
+    assert(sq.total() == 49u64)
+    assert(sq.contains(-3, -3))
+    assert(sq.contains(3, 3))
+    assert(!sq.contains(4, 0))
+    assert(sq.slot_at_ordinal(0u64) < sq.slots)
+    assert(sq.ordinal_at(sq.slot_at_ordinal(24u64)) == 24u64)
+    assert(sq.slot_at_ordinal(49u64) == sq.slots)
+
+    let ci = PregenWalk.new(.Circle, 0.0, 0.0, 48)
+    assert(ci.total() < sq.total())
+    assert(ci.contains(0, 0))
+    assert(!ci.contains(3, 3))
+
+    let wide = PregenWalk.new(.Square, 0.0, 0.0, 600)
+    let cur: u64 = 0u64
+    let seen_regions: Vec<(i32, i32)> = Vec.new()
+    let count: u64 = 0u64
+    while wide.next_in_range(cur, wide.slots) is .Some((slot, pos)) {
+        let r = xb_anvil.region_coords(pos)
+        if seen_regions.is_empty() || seen_regions[seen_regions.len() - 1u64] != r {
+            for j in 0..seen_regions.len() {
+                assert(seen_regions[j] != r)
+            }
+            seen_regions.push(r)
+        }
+        cur = slot + 1u64
+        count += 1u64
+    }
+    assert(seen_regions.len() > 1u64)
+    assert(count == wide.total())
+}
+
+test "admin_pregen saved properties roundtrip escapes, lanes, and rejects bad patterns" {
+    let lanes: Vec<(u64, u64)> = Vec.new()
+    lanes.push((10u64, 50u64))
+    lanes.push((100u64, 200u64))
+    let saved = PregenSavedTask {
+        world: "minecraft:overworld",
+        cancelled: false,
+        center_x: 123.5,
+        center_z: -456.25,
+        radius: 64,
+        shape: .Circle,
+        chunks: 7u64,
+        lanes: .Some(move lanes),
+        time_ms: 9876u64,
+        owner: .Some("Player One"),
+    }
+    let encoded = saved.encode()
+    let decoded = match PregenSavedTask.decode(encoded) {
+        .Ok(d) => d,
+        .Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    assert(decoded.world == "minecraft:overworld")
+    assert(!decoded.cancelled)
+    assert(decoded.center_x == 123.5)
+    assert(decoded.center_z == -456.25)
+    assert(decoded.radius == 64)
+    assert(decoded.shape == .Circle)
+    assert(decoded.chunks == 7u64)
+    assert(decoded.time_ms == 9876u64)
+    assert(decoded.owner == .Some("Player One"))
+    if decoded.lanes is .Some(dl) {
+        assert(dl.len() == 2u64)
+        assert(dl[0].0 == 10u64 && dl[0].1 == 50u64)
+        assert(dl[1].0 == 100u64 && dl[1].1 == 200u64)
+    } else {
+        assert(false)
+    }
+    let bad = encoded.replace("pattern=region", "pattern=concentric")
+    assert(PregenSavedTask.decode(bad).is_err())
+}
+
+test "admin_pregen never reports progress on nonexistent work and validates selection" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let srv = ap_test_server(.Some("/ap_validation_world"))
+        let prog0 = ap_test_exec(mut srv, "/pregen progress", "progress")
+        assert(prog0.ok)
+        assert(prog0.reply.contains("No hay tareas en curso"))
+        assert(!prog0.reply.contains("Tarea en curso"))
+
+        let bad_actor = ap_test_console(srv)
+        let bad_alias = admin_pregen_command(mut srv, bad_actor, "/pregenerate", "pregenerate", "")
+        assert(!bad_alias.ok)
+
+        assert(!ap_test_exec(mut srv, "/pregen start", "start").ok)
+        assert(!ap_test_exec(mut srv, "/pregen radius 0", "radius 0").ok)
+        assert(!ap_test_exec(mut srv, "/pregen radius 30001", "radius 30001").ok)
+        assert(!ap_test_exec(mut srv, "/pregen center 29999985 0", "center 29999985 0").ok)
+        assert(!ap_test_exec(mut srv, "/pregen shape triangle", "shape triangle").ok)
+        assert(!ap_test_exec(mut srv, "/pregen world missing_world", "world missing_world").ok)
+        assert(srv.admin_ops.pregen.tasks.is_empty())
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "admin_pregen generates persisted region chunks under tick cap and respects existing terrain" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let dir = "/ap_persist_world"
+        let srv = ap_test_server(.Some(dir))
+        let .Some(store) = srv.anvil else { assert(false); return }
+        let sentinel_pos = xb_math.ChunkPos.new(0, 0)
+        let sentinel_col = xb_world_core.ChunkColumn.empty(sentinel_pos, -64, 24, 0u32)
+        let _ = sentinel_col.set_block(3u64, 80, 3u64, 77u32)
+        let sentinel_nbt = xb_anvil.encode_chunk_nbt(
+            sentinel_col,
+            .None,
+            123i64,
+            456i64,
+            xb_anvil.DEFAULT_CHUNK_STATUS,
+            [],
+            .None,
+            srv.biome_names.view_of(),
+        )
+        let sentinel_batch: Vec<(xb_math.ChunkPos, xb_nbt.NbtCompound)> = Vec.with_capacity(1u64)
+        sentinel_batch.push((sentinel_pos, move sentinel_nbt))
+        assert(pb_write_region_nbt_batch(store.region_dir, sentinel_batch, 9u32).is_ok())
+
+        assert(ap_test_exec(mut srv, "/pregen start world square 0 0 32", "start world square 0 0 32").ok)
+        assert(srv.admin_ops.pregen.tasks.len() == 1u64)
+        let total = srv.admin_ops.pregen.tasks[0].total
+        assert(total == 25u64)
+        // Duplicate start on the same world is rejected.
+        assert(!ap_test_exec(mut srv, "/pregen start world", "start world").ok)
+
+        // With an online player, tick generation is capped at PREGEN_MAX_CHUNKS_PER_TICK (4).
+        let _ = srv.play_conns.insert(1u64)
+        admin_pregen_tick(mut srv)
+        assert(srv.admin_ops.pregen.tasks.len() == 1u64)
+        assert(srv.admin_ops.pregen.tasks[0].persisted <= PREGEN_MAX_CHUNKS_PER_TICK)
+        let mid_prog = ap_test_exec(mut srv, "/pregen progress", "progress")
+        assert(mid_prog.ok)
+        assert(mid_prog.reply.contains("Tarea en curso para minecraft:overworld"))
+
+        let _ = srv.play_conns.remove(1u64)
+        let ticks = ap_test_tick_until_done(mut srv, 32u64)
+        assert(ticks > 0u64)
+        assert(srv.admin_ops.pregen.tasks.is_empty())
+
+        // After completion, progress reports no active tasks again.
+        let done_prog = ap_test_exec(mut srv, "/pregen progress", "progress")
+        assert(done_prog.reply.contains("No hay tareas en curso"))
+
+        // Existing sentinel chunk must remain intact (never overwritten).
+        let loaded_sentinel = xb_anvil.read_region_chunk_nbt(store.region_dir, sentinel_pos) catch { _ => { assert false; .None } }
+        let .Some(sn) = loaded_sentinel else { assert(false); return }
+        assert(sn.root.get_long("InhabitedTime") == .Some(123i64))
+        // Neighboring missing chunk was generated and persisted to Anvil.
+        let loaded_nb = xb_anvil.read_region_chunk_nbt(store.region_dir, xb_math.ChunkPos.new(1, 0)) catch { _ => { assert false; .None } }
+        assert(loaded_nb.is_some())
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "admin_pregen enforces target restrictions and isolates custom worlds" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        // Without Anvil store, starting must fail.
+        let no_disk = ap_test_server(.None)
+        assert(!ap_test_exec(mut no_disk, "/pregen start world square 0 0 16", "start world square 0 0 16").ok)
+
+        // Legacy flat root must refuse Nether/End aliasing overworld region/.
+        let flat_dir = "/ap_legacy_flat"
+        xb_anvil.ensure_dir_all(std.path.join(flat_dir, "region")) catch { _ => { assert(false); return } }
+        let flat_srv = ap_test_server(.Some(flat_dir))
+        assert(!ap_test_exec(mut flat_srv, "/pregen start nether square 0 0 16", "start nether square 0 0 16").ok)
+        assert(!ap_test_exec(mut flat_srv, "/pregen start end square 0 0 16", "start end square 0 0 16").ok)
+
+        // Custom immutable region world is refused; custom void world isolates writes.
+        let dir = "/ap_custom_worlds"
+        let srv = ap_test_server(.Some(dir.clone()))
+        assert(ms_insert_managed_level(mut srv, 4u8, "imported_hub", "normal", "region", 1i64))
+        assert(!ap_test_exec(mut srv, "/pregen start imported_hub square 0 0 16", "start imported_hub square 0 0 16").ok)
+        assert(managed_create(mut srv, "arena_void", "normal", "void", 7i64))
+        assert(ap_test_exec(mut srv, "/pregen start arena_void square 0 0 16", "start arena_void square 0 0 16").ok)
+        let _ = ap_test_tick_until_done(mut srv, 16u64)
+        assert(srv.admin_ops.pregen.tasks.is_empty())
+        let .Some(void_dim) = managed_resolve(srv, "arena_void") else { assert(false); return }
+        let void_code = match void_dim {
+            .Custom(c) => c,
+            .Overworld | .Nether | .TheEnd => {
+                assert(false)
+                return
+            },
+        }
+        assert(void_code != 4u8)
+        let .Some(dd) = ms_custom_dim_dirs(srv, dir, void_code) else { assert(false); return }
+        assert(dd.name == "minecraft:arena_void")
+        let custom_ch = xb_anvil.read_region_chunk_nbt(dd.region_dir, xb_math.ChunkPos.new(0, 0)) catch { _ => { assert false; .None } }
+        assert(custom_ch.is_some())
+        let .Some(store) = srv.anvil else { assert(false); return }
+        let ow_ch = xb_anvil.read_region_chunk_nbt(store.region_dir, xb_math.ChunkPos.new(0, 0)) catch { _ => { assert false; .None } }
+        assert(ow_ch.is_none())
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "admin_pregen pause persists across reload and cancel blocks continue" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let dir = "/ap_resume_world"
+        let srv = ap_test_server(.Some(dir.clone()))
+        assert(ap_test_exec(mut srv, "/pregen start world square 0 0 64", "start world square 0 0 64").ok)
+        let _ = srv.play_conns.insert(1u64)
+        admin_pregen_tick(mut srv)
+        let saved_done = srv.admin_ops.pregen.tasks[0].processed
+        assert(saved_done > 0u64)
+        assert(ap_test_exec(mut srv, "/pregen pause world", "pause world").ok)
+
+        // Fresh server resumes saved task from disk at saved progress.
+        let srv2 = ap_test_server(.Some(dir))
+        assert(ap_test_exec(mut srv2, "/pregen continue world", "continue world").ok)
+        assert(srv2.admin_ops.pregen.tasks.len() == 1u64)
+        assert(srv2.admin_ops.pregen.tasks[0].processed == saved_done)
+
+        // Cancel marks task cancelled on disk so continue refuses to resurrect it.
+        assert(ap_test_exec(mut srv2, "/pregen cancel world", "cancel world").ok)
+        assert(srv2.admin_ops.pregen.tasks.is_empty())
+        let res = ap_test_exec(mut srv2, "/pregen continue world", "continue world")
+        assert(res.reply.contains("No hay tareas para continuar"))
+        assert(srv2.admin_ops.pregen.tasks.is_empty())
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}

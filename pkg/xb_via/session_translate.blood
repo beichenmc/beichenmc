@@ -1,0 +1,612 @@
+/// Play login/respawn/position and 778 <-> 779 game-rule translators.
+namespace xb_via
+
+// ---- Login / Respawn play packets ----
+
+struct SpawnInfo {
+    dim_type_id: i32,
+    dim_type_name: str,
+    dim_name: str,
+    hashed_seed: i64,
+    gamemode: i32,
+    prev_gamemode: i32,
+    has_prev: bool,
+    is_debug: bool,
+    is_flat: bool,
+    has_death: bool,
+    death_dim: str,
+    death_pos: i64,
+    portal_cooldown: i32,
+    sea_level: i32,
+}
+
+fn dim_id_for_name(state: ConfigState, name: str) -> i32 {
+    cfg_dimension_id(state, name)
+}
+
+fn dim_name_for_id(state: ConfigState, id: i32) -> str {
+    cfg_dimension_name(state, id) ?? "minecraft:overworld"
+}
+
+fn read_spawn_info(
+    mut r: Reader,
+    src: u32,
+    dst: u32,
+    state: ConfigState,
+) -> Option<SpawnInfo> {
+    let (dim_type_id, dim_type_name) = if src <= P_1_20_3 {
+        let nm = r.read_str(32767u64)?
+        (-1i32, nm.clone())
+    } else {
+        let backend_dim = r.read_varint()?
+        (backend_dim, dim_name_for_id(state, backend_dim))
+    }
+    let dim_name = r.read_str(32767u64)?
+    let hashed_seed = if src < P_26_4 { r.read_i64()? } else { 0i64 }
+    let (gamemode, prev_gamemode, has_prev) = if src >= P_26_3 {
+        let g = r.read_varint()?
+        let pg_raw = r.read_varint()?
+        if pg_raw == 0i32 {
+            (g, -1i32, false)
+        } else {
+            (g, pg_raw - 1i32, true)
+        }
+    } else {
+        let g = r.read_u8()?.to_i32()
+        let pg_raw = r.read_i8()?
+        if pg_raw < 0i8 {
+            (g, -1i32, false)
+        } else {
+            (g, pg_raw.to_i32(), true)
+        }
+    }
+    let is_debug = if src < P_26_4 { r.read_bool()? } else { false }
+    let is_flat = r.read_bool()?
+    let has_death = r.read_bool()?
+    let (death_dim, death_pos) = if has_death {
+        (r.read_str(32767u64)?, r.read_i64()?)
+    } else {
+        ("", 0i64)
+    }
+    let portal_cooldown = r.read_varint()?
+    let sea_level = if src >= P_1_21_2 { r.read_varint()? } else { 63 }
+    .Some(SpawnInfo {
+        dim_type_id,
+        dim_type_name,
+        dim_name,
+        hashed_seed,
+        gamemode,
+        prev_gamemode,
+        has_prev,
+        is_debug,
+        is_flat,
+        has_death,
+        death_dim,
+        death_pos,
+        portal_cooldown,
+        sea_level,
+    })
+}
+
+fn write_spawn_info(mut out: std.bytes.Bytes, dst: u32, info: SpawnInfo, state: ConfigState) {
+    if dst <= P_1_20_3 {
+        push_str(mut out, info.dim_type_name)
+    } else {
+        let id = dim_id_for_name(state, info.dim_type_name)
+        push_varint(mut out, id)
+    }
+    push_str(mut out, info.dim_name)
+    if dst < P_26_4 {
+        push_i64(mut out, info.hashed_seed)
+    }
+    if dst >= P_26_3 {
+        push_varint(mut out, info.gamemode)
+        if info.has_prev {
+            push_varint(mut out, info.prev_gamemode + 1i32)
+        } else {
+            push_varint(mut out, 0)
+        }
+    } else {
+        push_i8(mut out, info.gamemode.to_u8().to_i8())
+        if info.has_prev {
+            push_i8(mut out, info.prev_gamemode.to_i8())
+        } else {
+            push_i8(mut out, -1i8)
+        }
+    }
+    if dst < P_26_4 {
+        push_bool(mut out, info.is_debug)
+    }
+    push_bool(mut out, info.is_flat)
+    push_bool(mut out, info.has_death)
+    if info.has_death {
+        push_str(mut out, info.death_dim)
+        push_i64(mut out, info.death_pos)
+    }
+    push_varint(mut out, info.portal_cooldown)
+    if dst >= P_1_21_2 {
+        push_varint(mut out, info.sea_level)
+    }
+}
+
+fn translate_play_login(
+    mut session: ViaSession,
+    maps: Mappings,
+    dst_id: i32,
+    body: [u8],
+    src: u32,
+    dst: u32,
+) -> Option<Vec<Vec<u8>>> {
+    let r = Reader.new(body)
+    let player_eid = r.read_i32()?
+    let hardcore = r.read_bool()?
+    let worlds: Vec<str> = []
+    let (max_players, view_distance, simulation_distance, reduced_debug, respawn_screen, limited_crafting, spawn, online_mode, enforces_secure) = if src == P_1_20 {
+        let gm = r.read_u8()?.to_i32()
+        let prev_raw = r.read_i8()?
+        let prev_gm = if prev_raw < 0i8 { -1i32 } else { prev_raw.to_i32() }
+        let has_prev = prev_raw >= 0i8
+        let n_lvl = r.read_count(4096u64)?
+        for _ in 0..n_lvl.to_u64() {
+            worlds.push(r.read_str(32767u64)?)
+        }
+        let codec = nbt_read(mut r, ver_has_nameless_nbt(src))?
+        let _ = ingest_legacy_registry_codec(maps, codec, src, dst, mut session.config)
+        let dim_type_name = r.read_str(32767u64)?
+        let dim_name = r.read_str(32767u64)?
+        let hashed_seed = r.read_i64()?
+        let mp = r.read_varint()?
+        let vd = r.read_varint()?
+        let sd = r.read_varint()?
+        let rd = r.read_bool()?
+        let rs = r.read_bool()?
+        let is_debug = r.read_bool()?
+        let is_flat = r.read_bool()?
+        let has_death = r.read_bool()?
+        let (death_dim, death_pos) = if has_death {
+            (r.read_str(32767u64)?, r.read_i64()?)
+        } else {
+            ("", 0i64)
+        }
+        let portal_cooldown = r.read_varint()?
+        let sp = SpawnInfo {
+            dim_type_id: -1i32,
+            dim_type_name,
+            dim_name,
+            hashed_seed,
+            gamemode: gm,
+            prev_gamemode: prev_gm,
+            has_prev,
+            is_debug,
+            is_flat,
+            has_death,
+            death_dim,
+            death_pos,
+            portal_cooldown,
+            sea_level: 63,
+        }
+        (mp, vd, sd, rd, rs, false, sp, false, false)
+    } else {
+        let n_lvl = r.read_count(4096u64)?
+        for _ in 0..n_lvl.to_u64() {
+            worlds.push(r.read_str(32767u64)?)
+        }
+        let mp = r.read_varint()?
+        let vd = r.read_varint()?
+        let sd = r.read_varint()?
+        let rd = r.read_bool()?
+        let rs = r.read_bool()?
+        let lc = r.read_bool()?
+        let sp = read_spawn_info(mut r, src, dst, session.config)?
+        let om = if src >= P_26_2 { r.read_bool()? } else { false }
+        let es = if src >= P_1_20_5 { r.read_bool()? } else { false }
+        (mp, vd, sd, rd, rs, lc, sp, om, es)
+    }
+    session.play.player_entity_id = player_eid
+    session.play.entity_types.clear()
+    play_set_entity_type(mut session.play, player_eid, "minecraft:player")
+    session.play.pending_teleports = Map.new()
+    session.play.teleport_echo = .None
+    session.play.needs_synthetic_player_loaded = src >= P_1_21_4 && dst < P_1_21_4
+    session.play.gamemode = clamp_gm(spawn.gamemode)
+    update_dim_sections_for(mut session.play, session.config, spawn.dim_type_id, spawn.dim_type_name)
+
+    let out = std.bytes.Bytes.with_capacity(body.len() + 128u64)
+    push_i32(mut out, player_eid)
+    push_bool(mut out, hardcore)
+    if dst == P_1_20 {
+        push_i8(mut out, spawn.gamemode.to_u8().to_i8())
+        if spawn.has_prev {
+            push_i8(mut out, spawn.prev_gamemode.to_i8())
+        } else {
+            push_i8(mut out, -1i8)
+        }
+        push_varint(mut out, worlds.len().to_i32())
+        for i in 0..worlds.len() {
+            push_str(mut out, worlds[i])
+        }
+        let codec = maps.legacy_registry_codec_bytes(P_1_20)
+        out.push_bytes(codec.view_of())
+        push_str(mut out, spawn.dim_type_name)
+        push_str(mut out, spawn.dim_name)
+        push_i64(mut out, spawn.hashed_seed)
+        push_varint(mut out, max_players)
+        push_varint(mut out, view_distance)
+        push_varint(mut out, simulation_distance)
+        push_bool(mut out, reduced_debug)
+        push_bool(mut out, respawn_screen)
+        push_bool(mut out, spawn.is_debug)
+        push_bool(mut out, spawn.is_flat)
+        push_bool(mut out, spawn.has_death)
+        if spawn.has_death {
+            push_str(mut out, spawn.death_dim)
+            push_i64(mut out, spawn.death_pos)
+        }
+        push_varint(mut out, spawn.portal_cooldown)
+        let pkts: Vec<Vec<u8>> = Vec.with_capacity(2u64)
+        pkts.push(wrap_packet(dst_id, finish(move out)))
+        let deferred = session.config.deferred_update_tags.clone()
+        if deferred is .Some(tags) {
+            if maps.canon_to_raw(2u8, true, dst, PLAY_S2C_UPDATE_TAGS) is .Some(tags_id) {
+                pkts.push(wrap_packet(tags_id, tags))
+                session.config.deferred_update_tags = .None
+            }
+        }
+        return .Some(pkts)
+    }
+    push_varint(mut out, worlds.len().to_i32())
+    for i in 0..worlds.len() {
+        push_str(mut out, worlds[i])
+    }
+    push_varint(mut out, max_players)
+    push_varint(mut out, view_distance)
+    push_varint(mut out, simulation_distance)
+    push_bool(mut out, reduced_debug)
+    push_bool(mut out, respawn_screen)
+    push_bool(mut out, limited_crafting)
+    write_spawn_info(mut out, dst, spawn, session.config)
+    if dst >= P_26_2 {
+        push_bool(mut out, online_mode)
+    }
+    if dst >= P_1_20_5 {
+        push_bool(mut out, enforces_secure)
+    }
+    .Some(one_packet(dst_id, finish(move out)))
+}
+
+fn translate_play_respawn(
+    mut session: ViaSession,
+    maps: Mappings,
+    dst_id: i32,
+    body: [u8],
+    src: u32,
+    dst: u32,
+) -> Option<Vec<Vec<u8>>> {
+    let r = Reader.new(body)
+    let (spawn, data_to_keep) = if src == P_1_20 {
+        let dim_type_name = r.read_str(32767u64)?
+        let dim_name = r.read_str(32767u64)?
+        let hashed_seed = r.read_i64()?
+        let gamemode = r.read_u8()?.to_i32()
+        let prev_raw = r.read_i8()?
+        let prev_gm = if prev_raw < 0i8 { -1i32 } else { prev_raw.to_i32() }
+        let has_prev = prev_raw >= 0i8
+        let is_debug = r.read_bool()?
+        let is_flat = r.read_bool()?
+        let dtk = r.read_u8()?
+        let has_death = r.read_bool()?
+        let (death_dim, death_pos) = if has_death {
+            (r.read_str(32767u64)?, r.read_i64()?)
+        } else {
+            ("", 0i64)
+        }
+        let portal_cooldown = r.read_varint()?
+        let sp = SpawnInfo {
+            dim_type_id: -1i32,
+            dim_type_name,
+            dim_name,
+            hashed_seed,
+            gamemode: gamemode,
+            prev_gamemode: prev_gm,
+            has_prev,
+            is_debug,
+            is_flat,
+            has_death,
+            death_dim,
+            death_pos,
+            portal_cooldown,
+            sea_level: 63,
+        }
+        (sp, dtk)
+    } else {
+        let sp = read_spawn_info(mut r, src, dst, session.config)?
+        let dtk = r.read_u8()?
+        (sp, dtk)
+    }
+    session.play.entity_types.clear()
+    play_set_entity_type(mut session.play, session.play.player_entity_id, "minecraft:player")
+    session.play.pending_teleports = Map.new()
+    session.play.teleport_echo = .None
+    session.play.needs_synthetic_player_loaded = src >= P_1_21_4 && dst < P_1_21_4
+    session.play.gamemode = clamp_gm(spawn.gamemode)
+    update_dim_sections_for(mut session.play, session.config, spawn.dim_type_id, spawn.dim_type_name)
+
+    let out = std.bytes.Bytes.with_capacity(body.len() + 64u64)
+    if dst == P_1_20 {
+        push_str(mut out, spawn.dim_type_name)
+        push_str(mut out, spawn.dim_name)
+        push_i64(mut out, spawn.hashed_seed)
+        push_i8(mut out, spawn.gamemode.to_u8().to_i8())
+        if spawn.has_prev {
+            push_i8(mut out, spawn.prev_gamemode.to_i8())
+        } else {
+            push_i8(mut out, -1i8)
+        }
+        push_bool(mut out, spawn.is_debug)
+        push_bool(mut out, spawn.is_flat)
+        out.push_byte(data_to_keep)
+        push_bool(mut out, spawn.has_death)
+        if spawn.has_death {
+            push_str(mut out, spawn.death_dim)
+            push_i64(mut out, spawn.death_pos)
+        }
+        push_varint(mut out, spawn.portal_cooldown)
+    } else {
+        write_spawn_info(mut out, dst, spawn, session.config)
+        out.push_byte(data_to_keep)
+    }
+    .Some(one_packet(dst_id, finish(move out)))
+}
+
+fn translate_player_position(
+    mut session: ViaSession,
+    dst_id: i32,
+    body: [u8],
+    src: u32,
+    dst: u32,
+) -> Option<Vec<Vec<u8>>> {
+    let r = Reader.new(body)
+    let src_new = src >= P_1_21_2
+    let dst_new = dst >= P_1_21_2
+    let tid = 0i32
+    let x = 0.0f64
+    let y = 0.0f64
+    let z = 0.0f64
+    let dx = 0.0f64
+    let dy = 0.0f64
+    let dz = 0.0f64
+    let yaw = 0.0f32
+    let pitch = 0.0f32
+    let rel = 0i32
+    if src_new {
+        tid = r.read_varint()?
+        x = r.read_f64()?
+        y = r.read_f64()?
+        z = r.read_f64()?
+        dx = r.read_f64()?
+        dy = r.read_f64()?
+        dz = r.read_f64()?
+        yaw = r.read_f32()?
+        pitch = r.read_f32()?
+        rel = r.read_i32()?
+    } else {
+        x = r.read_f64()?
+        y = r.read_f64()?
+        z = r.read_f64()?
+        yaw = r.read_f32()?
+        pitch = r.read_f32()?
+        rel = r.read_i8()?.to_i32()
+        tid = r.read_varint()?
+    }
+    let cur = play_player_pos(session.play)
+    let nx = if (rel & 1i32) != 0i32 { cur.x + x } else { x }
+    let ny = if (rel & 2i32) != 0i32 { cur.y + y } else { y }
+    let nz = if (rel & 4i32) != 0i32 { cur.z + z } else { z }
+    let nyaw = if (rel & 8i32) != 0i32 { cur.yaw + yaw } else { yaw }
+    let npitch = if (rel & 16i32) != 0i32 { cur.pitch + pitch } else { pitch }
+    let pos = TeleportPos { x: nx, y: ny, z: nz, yaw: nyaw, pitch: npitch }
+    play_set_player_pos(mut session.play, pos)
+    play_record_teleport(mut session.play, tid, pos)
+    if src_new == dst_new {
+        return .Some(one_packet(dst_id, body))
+    }
+    let out = std.bytes.Bytes.with_capacity(body.len() + 16u64)
+    if dst_new {
+        push_varint(mut out, tid)
+        push_f64(mut out, x)
+        push_f64(mut out, y)
+        push_f64(mut out, z)
+        push_f64(mut out, dx)
+        push_f64(mut out, dy)
+        push_f64(mut out, dz)
+        push_f32(mut out, yaw)
+        push_f32(mut out, pitch)
+        push_i32(mut out, rel & 0x1Fi32)
+    } else {
+        push_f64(mut out, x)
+        push_f64(mut out, y)
+        push_f64(mut out, z)
+        push_f32(mut out, yaw)
+        push_f32(mut out, pitch)
+        push_i8(mut out, (rel & 0x1Fi32).to_i8())
+        push_varint(mut out, tid)
+    }
+    .Some(one_packet(dst_id, finish(move out)))
+}
+
+fn clamp_gm(g: i32) -> u8 {
+    if g < 0i32 {
+        0u8
+    } else if g > 3i32 {
+        3u8
+    } else {
+        g.to_u8()
+    }
+}
+
+fn update_dim_sections(mut play: PlayState, dim_type_name: str) {
+    if dim_type_name == "minecraft:the_nether" || dim_type_name == "minecraft:the_end" {
+        play.sections = 16u64
+        play.min_y = 0
+    } else {
+        play.sections = 24u64
+        play.min_y = -64
+    }
+}
+
+fn update_dim_sections_for(
+    mut play: PlayState,
+    state: ConfigState,
+    dim_type_id: i32,
+    dim_type_name: str,
+) {
+    if dim_type_id >= 0i32 {
+        let h = cfg_dimension_height(state, dim_type_id)
+        let min_y = cfg_dimension_min_y(state, dim_type_id)
+        if h > 0i64 {
+            play.sections = (h / 16i64).to_u64()
+            play.min_y = min_y.to_i32()
+            return
+        }
+    }
+    update_dim_sections(mut play, dim_type_name)
+}
+
+// ---- 778 <-> 779 SetGameRule ----
+
+fn game_rules_2641() -> Vec<str> {
+    let v: Vec<str> = []
+    v.push("advance_time")
+    v.push("advance_weather")
+    v.push("allow_entering_nether_using_portals")
+    v.push("block_drops")
+    v.push("block_explosion_drop_decay")
+    v.push("command_blocks_work")
+    v.push("command_block_output")
+    v.push("drowning_damage")
+    v.push("elytra_movement_check")
+    v.push("ender_pearls_vanish_on_death")
+    v.push("entity_drops")
+    v.push("fall_damage")
+    v.push("fire_damage")
+    v.push("fire_spread_radius_around_player")
+    v.push("forgive_dead_players")
+    v.push("freeze_damage")
+    v.push("global_sound_events")
+    v.push("immediate_respawn")
+    v.push("keep_inventory")
+    v.push("lava_source_conversion")
+    v.push("limited_crafting")
+    v.push("locator_bar")
+    v.push("log_admin_commands")
+    v.push("max_block_modifications")
+    v.push("max_command_forks")
+    v.push("max_command_sequence_length")
+    v.push("max_entity_cramming")
+    v.push("max_minecart_speed")
+    v.push("max_snow_accumulation_height")
+    v.push("mob_drops")
+    v.push("mob_explosion_drop_decay")
+    v.push("mob_griefing")
+    v.push("natural_health_regeneration")
+    v.push("player_movement_check")
+    v.push("players_nether_portal_creative_delay")
+    v.push("players_nether_portal_default_delay")
+    v.push("players_sleeping_percentage")
+    v.push("projectiles_can_break_blocks")
+    v.push("pvp")
+    v.push("raids")
+    v.push("random_tick_speed")
+    v.push("reduced_debug_info")
+    v.push("respawn_radius")
+    v.push("send_command_feedback")
+    v.push("show_advancement_messages")
+    v.push("show_death_messages")
+    v.push("spawner_blocks_work")
+    v.push("spawn_mobs")
+    v.push("spawn_monsters")
+    v.push("spawn_patrols")
+    v.push("spawn_phantoms")
+    v.push("spawn_wandering_traders")
+    v.push("spawn_wardens")
+    v.push("spectators_generate_chunks")
+    v.push("spread_vines")
+    v.push("tnt_explodes")
+    v.push("tnt_explosion_drop_decay")
+    v.push("universal_anger")
+    v.push("water_source_conversion")
+    v
+}
+
+fn game_rule_id(name: str) -> Option<i32> {
+    let bare = std.text.strip_prefix(name, "minecraft:") catch { std.NotFound { .. } => name.clone() }
+    let rules = game_rules_2641()
+    for i in 0..rules.len() {
+        if rules[i] == bare {
+            return .Some(i.to_i32())
+        }
+    }
+    .None
+}
+
+fn translate_set_game_rule_patch(
+    dst_id: i32,
+    body: [u8],
+    src: u32,
+    dst: u32,
+) -> Option<Vec<Vec<u8>>> {
+    let r = Reader.new(body)
+    let count = r.read_count(1024u64)?
+    if src == P_26_4_1 {
+        // 779 (id, value) -> 778 (key, value)
+        let out = std.bytes.Bytes.with_capacity(body.len() + 32u64)
+        let entries: Vec<(str, str)> = Vec.with_capacity(count.to_u64())
+        let rules = game_rules_2641()
+        for _ in 0..count.to_u64() {
+            let id = r.read_varint()?
+            let value = r.read_str(32767u64)?
+            if id >= 0i32 && id.to_u64() < rules.len() {
+                let bare = rules[id.to_u64()]
+                entries.push(("minecraft:$bare", value))
+            }
+        }
+        if entries.len() == 0u64 {
+            return .Some(empty_vec())
+        }
+        push_varint(mut out, entries.len().to_i32())
+        for i in 0..entries.len() {
+            push_str(mut out, entries[i].0)
+            push_str(mut out, entries[i].1)
+        }
+        return .Some(one_packet(dst_id, finish(move out)))
+    }
+    // 778 (key, value) -> 779 (id, value), dropping unknown keys and long values.
+    let mapped: Vec<(i32, str)> = Vec.with_capacity(count.to_u64())
+    for _ in 0..count.to_u64() {
+        let key = r.read_str(32767u64)?
+        let value = r.read_str(32767u64)?
+        if utf16_units(value) > 64u64 {
+            continue
+        }
+        if game_rule_id(key) is .Some(id) {
+            mapped.push((id, value))
+        }
+    }
+    if mapped.len() == 0u64 {
+        return .Some(empty_vec())
+    }
+    let pkts: Vec<Vec<u8>> = []
+    let start = 0u64
+    while start < mapped.len() {
+        let end = if start + 256u64 < mapped.len() { start + 256u64 } else { mapped.len() }
+        let out = std.bytes.Bytes.with_capacity(16u64 + (end - start) * 16u64)
+        push_varint(mut out, (end - start).to_i32())
+        for i in start..end {
+            push_varint(mut out, mapped[i].0)
+            push_str(mut out, mapped[i].1)
+        }
+        pkts.push(wrap_packet(dst_id, finish(move out)))
+        start = end
+    }
+    .Some(pkts)
+}

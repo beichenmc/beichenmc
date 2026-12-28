@@ -1,0 +1,408 @@
+/// Direct tests for `plugin_vital_actions.blood` against realistic server sessions.
+namespace xb_server
+
+priv fn pva_stage_player(
+    mut srv: ServerState,
+    cid: u64,
+    mode: xb_player.GameMode,
+    dead: bool,
+    hp: f32,
+    max_hp: f32,
+    food: i32,
+    sat: f32,
+    exh: f32,
+    abs: f32,
+    fire_ticks: i32,
+) {
+    if srv.sessions.remove(cid) is .Some(s) {
+        s.vitals.gamemode = mode
+        s.vitals.dead = dead
+        s.vitals.health = hp
+        s.vitals.max_health = max_hp
+        s.vitals.food.food = food
+        s.vitals.food.saturation = sat
+        s.vitals.food.exhaustion = exh
+        s.vitals.absorption = abs
+        s.vitals.fire_ticks = fire_ticks
+        sync_session_to_entity_table(mut srv, s)
+        srv.sessions.insert(cid, move s)
+    } else {
+        assert false
+    }
+}
+
+priv fn pva_decode_set_health_pkts(pkts: [(i32, Vec<u8>)]) -> Vec<xb_proto.SetHealth> {
+    let out: Vec<xb_proto.SetHealth> = []
+    for i in 0u64..pkts.len() {
+        let (pid, payload) = pkts[i]
+        if pid == xb_proto.PLAY_CB_SET_HEALTH {
+            let dec: Option<xb_proto.SetHealth> = try {
+                let r = xb_proto.PacketReader.new(payload.view_of())
+                .Some(xb_proto.SetHealth.decode(mut r)?)
+            } catch {
+                xb_proto.ProtoError.UnexpectedEof | xb_proto.ProtoError.VarIntTooLong
+                    | xb_proto.ProtoError.StringTooLong | xb_proto.ProtoError.InvalidUtf8
+                    | xb_proto.ProtoError.InvalidPacketId(_) | xb_proto.ProtoError.PacketTooLarge
+                    | xb_proto.ProtoError.DecompressError | xb_proto.ProtoError.InvalidForwarding
+                    | xb_proto.ProtoError.Nbt(_) | xb_proto.ProtoError.InvalidData(_) => .None,
+            }
+            if dec is .Some(pkt) {
+                out.push(pkt)
+            }
+        }
+    }
+    out
+}
+
+priv fn pva_entity_table_health(srv: ServerState, cid: u64) -> Option<f32> {
+    match srv.sessions.get_view(cid) {
+        .Some(s) => match s.entity_handle {
+            .Some(h) => {
+                let idx = h.slot.to_u64()
+                if idx < srv.entities.rows.len() {
+                    .Some(srv.entities.rows.view_of().health[idx])
+                } else {
+                    .None
+                }
+            },
+            .None => .None,
+        },
+        .None => .None,
+    }
+}
+
+priv fn pva_add_tag(mut srv: ServerState, eid: i32, tag: str) {
+    let tset: Set<str> = match srv.stage7.entity_tags.remove(eid) {
+        .Some(existing) => move existing,
+        .None => Set.new(),
+    }
+    let _ = tset.insert(tag.clone())
+    srv.stage7.entity_tags.insert(eid, move tset)
+}
+
+priv fn pva_mob_target_is(srv: ServerState, ueid: u32, want_target: u32, want_anger: u16) -> bool {
+    match srv.stage8.mobs.row_of(ueid) {
+        .Some(row) => {
+            let v = srv.stage8.mobs.hot.view_of()
+            v.target_entity_id[row] == want_target && v.anger_ticks[row] == want_anger
+        },
+        .None => false,
+    }
+}
+
+test "plugin_heal_player adds positive finite HP, clamps max, preserves food/absorption, diffs, and never resurrects" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(lay), xb_plugins.HotLoader.Noop } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        let alice = join_offline_player(mut srv, hub, "Alice")
+        let dead_p = join_offline_player(mut srv, hub, "Ghost")
+        pva_stage_player(mut srv, alice.raw, .Survival, false, 8.0f32, 20.0f32, 9, 2.5f32, 1.25f32, 4.0f32, 0)
+        pva_stage_player(mut srv, dead_p.raw, .Survival, true, 0.0f32, 20.0f32, 5, 0.0f32, 0.0f32, 0.0f32, 0)
+        let _ = test_drain_packets(hub, alice)
+        let _ = test_drain_packets(hub, dead_p)
+
+        // Reject invalid target and non-positive/non-finite amounts.
+        plugin_heal_player(mut srv, 0u64, 5.0f32)
+        plugin_heal_player(mut srv, alice.raw, 0.0f32)
+        plugin_heal_player(mut srv, alice.raw, -4.0f32)
+        plugin_heal_player(mut srv, alice.raw, 0.0f32 / 0.0f32)
+        plugin_heal_player(mut srv, alice.raw, 1.0f32 / 0.0f32)
+        assert test_drain_packets(hub, alice).is_empty()
+        assert srv.sessions.get_view(alice.raw) is .Some(s0) && s0.vitals.health == 8.0f32
+
+        // Valid heal updates session, entity table cache, and sends exactly one SetHealth without touching food/absorption.
+        plugin_heal_player(mut srv, alice.raw, 6.0f32)
+        let pkts1 = pva_decode_set_health_pkts(test_drain_packets(hub, alice).view_of())
+        assert pkts1.len() == 1u64
+        assert pkts1[0].health == 14.0f32
+        assert pkts1[0].food == 9
+        assert pkts1[0].saturation == 2.5f32
+        assert pva_entity_table_health(srv, alice.raw) is .Some(eh) && eh == 14.0f32
+        assert srv.sessions.get_view(alice.raw) is .Some(s1)
+            && s1.vitals.health == 14.0f32
+            && s1.vitals.food.food == 9
+            && s1.vitals.food.saturation == 2.5f32
+            && s1.vitals.food.exhaustion == 1.25f32
+            && s1.vitals.absorption == 4.0f32
+
+        // Huge finite addition overflowing f32 clamps cleanly to max_health.
+        plugin_heal_player(mut srv, alice.raw, 1.0e38f32)
+        let pkts2 = pva_decode_set_health_pkts(test_drain_packets(hub, alice).view_of())
+        assert pkts2.len() == 1u64 && pkts2[0].health == 20.0f32
+        assert pva_entity_table_health(srv, alice.raw) is .Some(eh2) && eh2 == 20.0f32
+
+        // Diff-before-send suppresses packets at max_health or when rounded sum adds nothing.
+        plugin_heal_player(mut srv, alice.raw, 4.0f32)
+        assert test_drain_packets(hub, alice).is_empty()
+        pva_stage_player(mut srv, alice.raw, .Survival, false, 16.0f32, 20.0f32, 9, 2.5f32, 1.25f32, 4.0f32, 0)
+        plugin_heal_player(mut srv, alice.raw, 1.0e-9f32)
+        assert test_drain_packets(hub, alice).is_empty()
+
+        // Existing overheal (> max_health) is never reduced.
+        pva_stage_player(mut srv, alice.raw, .Survival, false, 24.0f32, 20.0f32, 9, 2.5f32, 1.25f32, 4.0f32, 0)
+        plugin_heal_player(mut srv, alice.raw, 2.0f32)
+        assert test_drain_packets(hub, alice).is_empty()
+        assert srv.sessions.get_view(alice.raw) is .Some(s_ov) && s_ov.vitals.health == 24.0f32
+
+        // Never resurrects dead players or zero-HP players.
+        plugin_heal_player(mut srv, dead_p.raw, 10.0f32)
+        assert test_drain_packets(hub, dead_p).is_empty()
+        assert srv.sessions.get_view(dead_p.raw) is .Some(d1) && d1.vitals.dead && d1.vitals.health == 0.0f32
+        pva_stage_player(mut srv, dead_p.raw, .Survival, false, 0.0f32, 20.0f32, 5, 0.0f32, 0.0f32, 0.0f32, 0)
+        plugin_heal_player(mut srv, dead_p.raw, 10.0f32)
+        assert test_drain_packets(hub, dead_p).is_empty()
+        assert srv.sessions.get_view(dead_p.raw) is .Some(d2) && d2.vitals.health == 0.0f32
+    }
+    std.sync.Shared.release_mutex(move lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "plugin_set_fire_ticks diffs metadata to player and trackers, preserves immunity on clear, and respects fp_tick_player" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(lay), xb_plugins.HotLoader.Noop } {
+        let cfg = ServerConfig.default()
+        cfg.compression_threshold = -1
+        cfg.view_distance = 2u8
+        let srv = ServerState.minimal(move cfg)
+        let alice = peq_join(mut srv, hub, "Alice")
+        let bob = peq_join(mut srv, hub, "Bob")
+        let alice_eid = peq_entity_id(srv, alice.raw)
+        peq_pair_players(mut srv, hub, alice, bob, alice_eid)
+        pva_stage_player(mut srv, alice.raw, .Survival, false, 20.0f32, 20.0f32, 20, 5.0f32, 0.0f32, 0.0f32, -20)
+        let _ = drain_s2c(hub, alice)
+        let _ = drain_s2c(hub, bob)
+
+        // Clearing while in -20 immunity window preserves -20 and emits no packets.
+        plugin_set_fire_ticks(mut srv, alice.raw, 0)
+        plugin_set_fire_ticks(mut srv, alice.raw, -10)
+        assert srv.sessions.get_view(alice.raw) is .Some(s0) && s0.vitals.fire_ticks == -20
+        assert drain_s2c(hub, alice).is_empty()
+        assert drain_s2c(hub, bob).is_empty()
+
+        // Ignite sends ON_FIRE metadata to both player and tracker.
+        plugin_set_fire_ticks(mut srv, alice.raw, 100)
+        assert srv.sessions.get_view(alice.raw) is .Some(s1)
+            && s1.vitals.fire_ticks == 100
+            && (s1.last_sent_entity_flags & xb_proto.ENTITY_FLAG_ON_FIRE) != 0u8
+        let a_on = drain_s2c(hub, alice)
+        let b_on = drain_s2c(hub, bob)
+        assert fpt_last_entity_flags(a_on.view_of(), alice_eid) is .Some(af1)
+            && (af1 & xb_proto.ENTITY_FLAG_ON_FIRE) != 0u8
+        assert fpt_last_entity_flags(b_on.view_of(), alice_eid) is .Some(bf1)
+            && (bf1 & xb_proto.ENTITY_FLAG_ON_FIRE) != 0u8
+
+        // Updating duration while still burning sends zero metadata packets.
+        plugin_set_fire_ticks(mut srv, alice.raw, 60)
+        plugin_set_fire_ticks(mut srv, alice.raw, 60)
+        assert srv.sessions.get_view(alice.raw) is .Some(s2) && s2.vitals.fire_ticks == 60
+        assert drain_s2c(hub, alice).is_empty()
+        assert drain_s2c(hub, bob).is_empty()
+
+        // `fp_tick_player` keeps authoritative countdown from plugin-set value (60 -> 59).
+        fp_tick_players(mut srv)
+        assert srv.sessions.get_view(alice.raw) is .Some(s3) && s3.vitals.fire_ticks == 59
+        let _ = drain_s2c(hub, alice)
+        let _ = drain_s2c(hub, bob)
+
+        // Negative clear extinguishes immediately, clears ON_FIRE flag, and sends to player + tracker.
+        plugin_set_fire_ticks(mut srv, alice.raw, -5)
+        assert srv.sessions.get_view(alice.raw) is .Some(s4)
+            && s4.vitals.fire_ticks == 0
+            && (s4.last_sent_entity_flags & xb_proto.ENTITY_FLAG_ON_FIRE) == 0u8
+        let a_off = drain_s2c(hub, alice)
+        let b_off = drain_s2c(hub, bob)
+        assert fpt_last_entity_flags(a_off.view_of(), alice_eid) is .Some(af2)
+            && (af2 & xb_proto.ENTITY_FLAG_ON_FIRE) == 0u8
+        assert fpt_last_entity_flags(b_off.view_of(), alice_eid) is .Some(bf2)
+            && (bf2 & xb_proto.ENTITY_FLAG_ON_FIRE) == 0u8
+
+        // Next `fp_tick_player` re-arms -20 without emitting a spurious extinguish sound.
+        fp_tick_players(mut srv)
+        assert srv.sessions.get_view(alice.raw) is .Some(s5) && s5.vitals.fire_ticks == -20
+        let sounds = fpt_collect_sounds(drain_s2c(hub, alice).view_of())
+        assert fpt_count_sound(sounds.view_of(), "minecraft:entity.generic.extinguish_fire") == 0u64
+
+        // Dead and Spectator players cannot be ignited, but active fire can still be cleared.
+        pva_stage_player(mut srv, bob.raw, .Spectator, false, 20.0f32, 20.0f32, 20, 5.0f32, 0.0f32, 0.0f32, 0)
+        let _ = drain_s2c(hub, bob)
+        plugin_set_fire_ticks(mut srv, bob.raw, 80)
+        assert srv.sessions.get_view(bob.raw) is .Some(bs1) && bs1.vitals.fire_ticks == 0
+        assert drain_s2c(hub, bob).is_empty()
+
+        pva_stage_player(mut srv, bob.raw, .Spectator, false, 20.0f32, 20.0f32, 20, 5.0f32, 0.0f32, 0.0f32, 50)
+        plugin_set_fire_ticks(mut srv, bob.raw, 0)
+        assert srv.sessions.get_view(bob.raw) is .Some(bs2) && bs2.vitals.fire_ticks == 0
+    }
+    std.sync.Shared.release_mutex(move lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "plugin_target_tagged_mob isolates dimensions, enforces living same-world targets, updates anger/wither state, and clears" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(lay), xb_plugins.HotLoader.Noop } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        assert managed_create(mut srv, "arena_va", "normal", "void", 0i64)
+        let .Some(arena_dim) = managed_resolve(srv, "arena_va") else {
+            assert false
+            return
+        }
+        let arena_u8 = s8_dim_to_u8(arena_dim)
+
+        let alice = join_offline_player(mut srv, hub, "Alice")
+        let bob = join_offline_player(mut srv, hub, "Bob")
+        let carol = join_offline_player(mut srv, hub, "Carol")
+        let dave = join_offline_player(mut srv, hub, "Dave")
+        let alice_eid = peq_entity_id(srv, alice.raw).cast_unsigned()
+        let bob_eid = peq_entity_id(srv, bob.raw).cast_unsigned()
+        srv.stage10.player_dims.insert(bob.raw, arena_dim)
+        pva_stage_player(mut srv, carol.raw, .Survival, true, 0.0f32, 20.0f32, 20, 5.0f32, 0.0f32, 0.0f32, 0)
+        pva_stage_player(mut srv, dave.raw, .Spectator, false, 20.0f32, 20.0f32, 20, 5.0f32, 0.0f32, 0.0f32, 0)
+
+        let ow_hostile = srv.stage8.mobs.spawn_mob(.Zombie, 1.5, 64.0, 1.5)
+        let ow_neutral = srv.stage8.mobs.spawn_mob(.Wolf, 2.5, 64.0, 1.5)
+        let ow_untagged = srv.stage8.mobs.spawn_mob(.Zombie, 3.5, 64.0, 1.5)
+        let ow_wither = srv.stage8.mobs.spawn_mob(.Wither, 4.5, 64.0, 1.5)
+        let arena_hostile = srv.stage8.mobs.spawn_mob(.Zombie, 1.5, 64.0, 1.5)
+        srv.stage8.entity_dims.insert(arena_hostile.cast_signed(), arena_u8)
+        srv.stage8.mobs.wither_state.insert(ow_wither, xb_mobs.WitherMemory.new(1i64))
+
+        pva_add_tag(mut srv, ow_hostile.cast_signed(), "guard_a")
+        pva_add_tag(mut srv, ow_neutral.cast_signed(), "guard_a")
+        pva_add_tag(mut srv, ow_wither.cast_signed(), "guard_a")
+        pva_add_tag(mut srv, arena_hostile.cast_signed(), "guard_a")
+
+        // Target Alice in Overworld: updates only matching Overworld mobs, including neutral anger and wither target_a.
+        plugin_target_tagged_mob(mut srv, "world", "guard_a", alice.raw)
+        assert pva_mob_target_is(srv, ow_hostile, alice_eid, 0u16)
+        assert pva_mob_target_is(srv, ow_neutral, alice_eid, xb_mobs.NEUTRAL_ANGER_TICKS)
+        assert pva_mob_target_is(srv, ow_untagged, 0u32, 0u16)
+        assert pva_mob_target_is(srv, arena_hostile, 0u32, 0u16)
+        assert pva_mob_target_is(srv, ow_wither, alice_eid, 0u16)
+        assert srv.stage8.mobs.wither_state.get_view(ow_wither) is .Some(ws1)
+            && ws1.target_a == alice_eid.cast_signed()
+
+        // Invalid targets (unknown world, empty tag, cross-dim, dead, spectator, offline) leave existing targets intact.
+        plugin_target_tagged_mob(mut srv, "missing_world", "guard_a", alice.raw)
+        plugin_target_tagged_mob(mut srv, "world", "", alice.raw)
+        plugin_target_tagged_mob(mut srv, "world", "guard_a", bob.raw)
+        plugin_target_tagged_mob(mut srv, "world", "guard_a", carol.raw)
+        plugin_target_tagged_mob(mut srv, "world", "guard_a", dave.raw)
+        plugin_target_tagged_mob(mut srv, "world", "guard_a", 999999u64)
+        assert pva_mob_target_is(srv, ow_hostile, alice_eid, 0u16)
+        assert pva_mob_target_is(srv, ow_neutral, alice_eid, xb_mobs.NEUTRAL_ANGER_TICKS)
+        assert pva_mob_target_is(srv, arena_hostile, 0u32, 0u16)
+
+        // Targeting Bob inside arena_va affects only arena_va tagged mob.
+        plugin_target_tagged_mob(mut srv, "arena_va", "guard_a", bob.raw)
+        assert pva_mob_target_is(srv, arena_hostile, bob_eid, 0u16)
+        assert pva_mob_target_is(srv, ow_hostile, alice_eid, 0u16)
+
+        // Clearing in Overworld clears Overworld targets, neutral anger, and wither targets without touching arena_va.
+        if srv.stage8.mobs.wither_state.remove(ow_wither) is .Some(previous) {
+            let wpre = previous
+            wpre.target_b = 42
+            wpre.target_c = 43
+            srv.stage8.mobs.wither_state.insert(ow_wither, move wpre)
+        }
+        plugin_target_tagged_mob(mut srv, "world", "guard_a", 0u64)
+        assert pva_mob_target_is(srv, ow_hostile, 0u32, 0u16)
+        assert pva_mob_target_is(srv, ow_neutral, 0u32, 0u16)
+        assert pva_mob_target_is(srv, ow_wither, 0u32, 0u16)
+        assert srv.stage8.mobs.wither_state.get_view(ow_wither) is .Some(ws2)
+            && ws2.target_a == 0 && ws2.target_b == 0 && ws2.target_c == 0
+        assert pva_mob_target_is(srv, arena_hostile, bob_eid, 0u16)
+    }
+    std.sync.Shared.release_mutex(move lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "summoned skeleton targets the requested player before its first AI step" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(lay), xb_plugins.HotLoader.Noop } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        srv.stage7.gamerules.do_mob_spawning = false
+        srv.stage8.difficulty = 2u8
+        let owner = join_offline_player(mut srv, hub, "Owner")
+        let rival = join_offline_player(mut srv, hub, "Rival")
+        let initial_mobs = srv.stage8.mobs.hot.len()
+        let actions: Vec<xb_api.PluginAction> = [
+            .RunConsoleCommand { command: "summon minecraft:skeleton 1 64 1 {Tags:[\"guard\"]}" },
+            .TargetTaggedMob { world: "world", tag: "guard", target: rival.raw },
+        ]
+        apply_plugin_actions(mut srv, actions.view_of())
+        flush_pending_console_cmds(mut srv)
+        assert srv.stage8.mobs.hot.len() == initial_mobs + 1u64
+        let mobs = srv.stage8.mobs.hot.view_of()
+        assert mobs.kind_id[initial_mobs] == xb_mobs.MobKind.Skeleton.to_id()
+        let target = mobs.target_entity_id[initial_mobs]
+        assert target == peq_entity_id(srv, rival.raw).cast_unsigned()
+        assert target != peq_entity_id(srv, owner.raw).cast_unsigned()
+    }
+    std.sync.Shared.release_mutex(move lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "apply_plugin_actions routes HealPlayer, SetFireTicks, and TargetTaggedMob with vital edge guards" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(lay), xb_plugins.HotLoader.Noop } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        let alice = join_offline_player(mut srv, hub, "Alice")
+        let ghost = join_offline_player(mut srv, hub, "Ghost")
+        let alice_eid = peq_entity_id(srv, alice.raw).cast_unsigned()
+        pva_stage_player(mut srv, alice.raw, .Survival, false, 6.0f32, 20.0f32, 12, 3.0f32, 0.5f32, 2.0f32, 0)
+        pva_stage_player(mut srv, ghost.raw, .Survival, true, 0.0f32, 20.0f32, 10, 0.0f32, 0.0f32, 0.0f32, 0)
+
+        let ow_mob = srv.stage8.mobs.spawn_mob(.Zombie, 1.5, 64.0, 1.5)
+        let ow_wither = srv.stage8.mobs.spawn_mob(.Wither, 2.5, 64.0, 1.5)
+        srv.stage8.mobs.wither_state.insert(ow_wither, xb_mobs.WitherMemory.new(1i64))
+        pva_add_tag(mut srv, ow_mob.cast_signed(), "escort")
+        pva_add_tag(mut srv, ow_wither.cast_signed(), "escort")
+
+        let _ = test_drain_packets(hub, alice)
+        let _ = test_drain_packets(hub, ghost)
+
+        // Dispatch all three new actions through apply_plugin_actions (including dead-player fire rejection).
+        let acts: Vec<xb_api.PluginAction> = [
+            .HealPlayer { target: alice.raw, amount: 5.0f32 },
+            .SetFireTicks { target: alice.raw, ticks: 40 },
+            .SetFireTicks { target: ghost.raw, ticks: 80 },
+            .TargetTaggedMob { world: "world", tag: "escort", target: alice.raw },
+        ]
+        apply_plugin_actions(mut srv, acts.view_of())
+
+        assert srv.sessions.get_view(alice.raw) is .Some(a1)
+            && a1.vitals.health == 11.0f32
+            && a1.vitals.fire_ticks == 40
+            && a1.vitals.food.food == 12
+            && a1.vitals.absorption == 2.0f32
+        assert srv.sessions.get_view(ghost.raw) is .Some(g1) && g1.vitals.fire_ticks == 0
+        assert pva_mob_target_is(srv, ow_mob, alice_eid, 0u16)
+        assert pva_mob_target_is(srv, ow_wither, alice_eid, 0u16)
+        assert srv.stage8.mobs.wither_state.get_view(ow_wither) is .Some(ws)
+            && ws.target_a == alice_eid.cast_signed()
+
+        // Non-finite max_health cannot be healed, and negative SetFireTicks clears burning through dispatch.
+        pva_stage_player(mut srv, alice.raw, .Survival, false, 11.0f32, 0.0f32 / 0.0f32, 12, 3.0f32, 0.5f32, 2.0f32, 40)
+        let clear_acts: Vec<xb_api.PluginAction> = [
+            .HealPlayer { target: alice.raw, amount: 5.0f32 },
+            .SetFireTicks { target: alice.raw, ticks: -1 },
+            .TargetTaggedMob { world: "world", tag: "escort", target: 0u64 },
+        ]
+        apply_plugin_actions(mut srv, clear_acts.view_of())
+
+        assert srv.sessions.get_view(alice.raw) is .Some(a2)
+            && a2.vitals.health == 11.0f32
+            && a2.vitals.fire_ticks == 0
+        assert pva_mob_target_is(srv, ow_mob, 0u32, 0u16)
+        assert pva_mob_target_is(srv, ow_wither, 0u32, 0u16)
+        assert srv.stage8.mobs.wither_state.get_view(ow_wither) is .Some(ws2)
+            && ws2.target_a == 0 && ws2.target_b == 0 && ws2.target_c == 0
+    }
+    std.sync.Shared.release_mutex(move lay)
+    std.sync.Shared.release_mutex(move hub)
+}

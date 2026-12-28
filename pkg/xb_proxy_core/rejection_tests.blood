@@ -1,0 +1,558 @@
+/// Regression tests for mapped and unmapped wire packet IDs across Login,
+/// Configuration, and Play rejection, FinishConfiguration, SystemChat, and
+/// closed-registration rejection ID/order (763..779).
+namespace xb_proxy_core
+
+priv fn rej_drain_frames(mut buf: std.bytes.Bytes) -> Vec<(i32, Vec<u8>)> {
+    let out: Vec<(i32, Vec<u8>)> = []
+    loop {
+        let frame_opt = take_frame(mut buf, -1)
+        let .Some(payload) = frame_opt else { break }
+        let .Some((id, at)) = packet_id_of(payload.view_of()) else {
+            assert false
+            break
+        }
+        out.push((id, copy_bytes(payload[at..payload.len()])))
+    }
+    out
+}
+
+priv fn rej_push_frame(mut into: std.bytes.Bytes, id: i32, body: [u8]) {
+    let p = std.bytes.Bytes.with_capacity(body.len() + 8)
+    write_varint(mut p, id)
+    p.push_bytes(body)
+    let frame_opt = encode_frame(p.view_of(), -1)
+    let .Some(frame) = frame_opt else {
+        assert false
+        return
+    }
+    into.push_bytes(frame.view_of())
+}
+
+priv fn rej_read_nbt_text(body: [u8]) -> Option<str> {
+    if body.len() < 3u64 || body[0] != 8u8 {
+        return .None
+    }
+    let .Some((len_u16, p1)) = read_u16_be(body, 1u64) else { return .None }
+    let len = len_u16.to_u64()
+    if p1 + len > body.len() {
+        return .None
+    }
+    let s = std.text.from_utf8_slice(body[p1..p1 + len]) catch {
+        std.Malformed { .. } => return .None,
+    }
+    .Some(s)
+}
+
+priv fn rej_make_state(move maps: Option<xb_via.Mappings>) -> Option<ServerState> needs { std.sys.Poll } {
+    let poll_opt: Option<std.sys.Poller> = try {
+        .Some(std.sys.Poll.open()?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let .Some(poll) = poll_opt else { return .None }
+    let cfg = Config.defaults()
+    let ab_cfg = xb_proxy_addons.AntiBotConfig {
+        enabled: false,
+        max_per_ip: 16,
+        max_global: 2000,
+        connections_per_ip_per_minute: 30,
+        ping_before_join: false,
+        ping_ttl_secs: 120,
+        blocked_ips: [],
+    }
+    let limbo_cfg = xb_proxy_addons.LimboConfig {
+        enabled: false,
+        reconnect_on_backend_drop: false,
+        verify_timeout_secs: 60,
+        verify_cache_ttl_secs: 3600,
+        reconnect_max_wait_secs: 180,
+        brand: cfg.limbo_brand.clone(),
+    }
+    let plhide = xb_proxy_addons.PlHideConfig {
+        enabled: false,
+        mode: "blacklist",
+        commands: [],
+        bypass_permission: "beichen.plhide.bypass",
+    }
+    .Some(ServerState {
+        auth_next: 0u64,
+        auth_pending: Map.new(),
+        auth_registry: [],
+        listener_fd: -1,
+        poll: move poll,
+        conns: Map.new(),
+        backend_to_client: Map.new(),
+        maps: move maps,
+        firewall: xb_proxy_addons.AntiBotFirewall.new(ab_cfg),
+        perms: xb_proxy_addons.PermissionStore.from_json(false, ""),
+        skins: xb_proxy_addons.SkinService.from_json(false, ""),
+        limbo: xb_proxy_addons.LimboGate.new(limbo_cfg),
+        plhide: plhide,
+        metrics: xb_proxy_addons.ProxyMetrics.new(),
+        favicon_b64: "",
+        ready: [],
+        console: ConsoleBuffer.new(),
+        console_watched: false,
+        stop: false,
+        metrics_fd: -1,
+        metrics_conns: Map.new(),
+        started_ms: 0u64,
+        seen_bus_version: 0u64,
+        pending_reloads: [],
+        reload_epoch: 0u64,
+        policy_generation: 1u64,
+        refreshed_generation: 1u64,
+        metrics_started: Map.new(),
+    })
+}
+
+priv fn rej_close_state(mut state: ServerState) needs { std.sys.Poll } {
+    std.sys.Poll.close(mut state.poll) ?? ()
+}
+
+priv fn rej_make_runtime() -> SharedRuntime {
+    let mod_init = xb_proxy_addons.ModerationStore.from_json(false, "")
+    let hub_init = ProxyHub.new(1u64)
+    SharedRuntime {
+        mod_store: std.sync.Shared.new_mutex(move mod_init),
+        hub: std.sync.Shared.new_mutex(move hub_init),
+        bus_version: std.sync.Shared.new_atomic(0u64),
+        login_jobs: .None,
+        login_state: .None,
+        worker_id: 0u64,
+        worker_count: 1u64,
+        punishments_path: "",
+    }
+}
+
+priv fn rej_wire_id_for_archive(ti: u64, ver: i32, canon: u64) -> i32 {
+    if ti == 0u64 {
+        if canon == 0u64 { if ver >= 778 { 6 } else { -1 } }
+        else if canon == 1u64 { if ver >= 766 { 5 } else { -1 } }
+        else if canon == 2u64 { 4 }
+        else if canon == 3u64 { if ver < 778 { 1 } else { -1 } }
+        else if canon == 4u64 { if ver >= 778 { 1 } else { -1 } }
+        else if canon == 5u64 { if ver < 778 { 3 } else { -1 } }
+        else if canon == 6u64 { 0 }
+        else if canon == 7u64 { 2 }
+        else if canon == 8u64 { if ver >= 778 { 3 } else { -1 } }
+        else { -1 }
+    } else if ti == 1u64 {
+        if canon == 0u64 { if ver >= 766 { 4 } else { -1 } }
+        else if canon == 1u64 { 2 }
+        else if canon == 2u64 { 0 }
+        else if canon == 3u64 { 1 }
+        else if canon == 4u64 { if ver >= 764 { 3 } else { -1 } }
+        else if canon == 5u64 { if ver >= 778 { 5 } else { -1 } }
+        else { -1 }
+    } else if ti == 2u64 {
+        if canon == 4u64 { if ver == 764 || ver == 765 { 0 } else if ver >= 766 { 1 } else { -1 } }
+        else if canon == 6u64 { if ver == 764 || ver == 765 { 1 } else if ver >= 766 { 2 } else { -1 } }
+        else if canon == 7u64 { if ver == 764 || ver == 765 { 2 } else if ver >= 766 { 3 } else { -1 } }
+        else { -1 }
+    } else if ti == 3u64 {
+        if canon == 4u64 { if ver == 764 || ver == 765 { 1 } else if ver >= 766 { 2 } else { -1 } }
+        else if canon == 5u64 { if ver == 764 || ver == 765 { 2 } else if ver >= 766 { 3 } else { -1 } }
+        else { -1 }
+    } else if ti == 4u64 {
+        if canon == 38u64 {
+            if ver == 763 { 26 }
+            else if ver == 764 || ver == 765 { 27 }
+            else if ver <= 769 { 29 }
+            else if ver <= 772 { 28 }
+            else if ver <= 777 { 32 }
+            else { 33 }
+        } else if canon == 131u64 {
+            if ver == 763 { -1 }
+            else if ver == 764 { 101 }
+            else if ver == 765 { 103 }
+            else if ver <= 767 { 105 }
+            else if ver <= 769 { 112 }
+            else if ver <= 772 { 111 }
+            else if ver <= 774 { 116 }
+            else if ver <= 776 { 118 }
+            else if ver == 777 { 120 }
+            else { 121 }
+        } else if canon == 135u64 {
+            if ver == 763 { 100 }
+            else if ver == 764 { 103 }
+            else if ver == 765 { 105 }
+            else if ver <= 767 { 108 }
+            else if ver <= 769 { 115 }
+            else if ver <= 772 { 114 }
+            else if ver <= 774 { 119 }
+            else if ver <= 776 { 121 }
+            else if ver == 777 { 124 }
+            else { 125 }
+        } else {
+            -1
+        }
+    } else {
+        if canon == 16u64 {
+            if ver == 763 { -1 }
+            else if ver <= 765 { 11 }
+            else if ver <= 767 { 12 }
+            else if ver <= 770 { 14 }
+            else if ver <= 774 { 15 }
+            else { 16 }
+        } else {
+            -1
+        }
+    }
+}
+
+priv fn rej_build_mappings(include_disconnects: bool) -> Option<xb_via.Mappings> {
+    let out = std.bytes.Bytes.with_capacity(32768u64)
+    out.push_bytes(std.bytes.of_str("BVIA0002").view_of())
+    out.push_u32_le(16u32) // 763..=778; parser extends to 779
+    out.push_u32_le(6u32)
+    let counts: [u64; 6] = [9, 6, 23, 10, 151, 73]
+    for t in 0..6u64 {
+        let nc = counts[t]
+        out.push_u32_le(nc.to_u32())
+        for vi in 0..16u64 {
+            let ver = 763 + vi.to_i32()
+            for c in 0..nc {
+                let raw = rej_wire_id_for_archive(t, ver, c)
+                let suppressed = !include_disconnects && (
+                    (t == 0u64 && c == 6u64)
+                    || (t == 2u64 && c == 6u64)
+                    || (t == 4u64 && c == 38u64)
+                )
+                if raw < 0 || suppressed {
+                    out.push_u16_le(0xFFFFu16)
+                } else {
+                    out.push_u16_le(raw.to_u16())
+                }
+            }
+        }
+    }
+    // 15 empty block-state hops.
+    for _ in 0..15u64 {
+        out.push_u32_le(0u32)
+        out.push_u32_le(0u32)
+    }
+    // 19 empty static registries.
+    out.push_u32_le(19u32)
+    for _ in 0..19u64 {
+        for _ in 0..15u64 {
+            out.push_u32_le(0u32)
+            out.push_u32_le(0u32)
+        }
+    }
+    out.push_u32_le(0u32) // named registries
+    out.push_u32_le(0u32) // json pool
+    for _ in 0..16u64 {
+        out.push_u32_le(0u32) // synced registries
+    }
+    let bytes = std.bytes.Bytes.into_vec(move out)
+    xb_via.parse_archive(bytes.view_of())
+}
+
+test "closed registration rejection emits single LoginDisconnect 0 before closing on 779 and legacy" {
+    provide { std.sys.Host, xb_ossl.Ossl } {
+    let .Some(maps) = rej_build_mappings(true) else { assert false; return }
+    let .Some(unmapped) = rej_make_state(.None) else { assert false; return }
+    let .Some(mapped) = rej_make_state(.Some(move maps)) else { rej_close_state(mut unmapped); assert false; return }
+    let cfg = Config.defaults()
+    let rt = rej_make_runtime()
+    let reason = "Registration is currently closed."
+    let expected_json = "{\"text\":\"Registration is currently closed.\"}"
+
+    let protos: Vec<i32> = [763, 764, 766, 777, 778, 779]
+    for mode in 0..2 {
+        for i in 0..protos.len() {
+            let c = ClientConn.new(10 + i.to_i32(), 1000u64)
+            c.proto = protos[i]
+            c.phase = Phase.AuthPending
+            c.username = "NewPlayer"
+            c.auth.token = 1u64
+            c.auth.deadline = 60_000u64
+            let job = LoginJob {
+                token: 1u64,
+                worker: 0u64,
+                kind: "start",
+                name: "NewPlayer",
+                ip: "127.0.0.1",
+                password: "",
+                confirm: "",
+                id: "",
+                old_name: "",
+                now: 1000i64,
+            }
+            let answer = reject_answer(job, reason)
+            if mode == 0 {
+                login_apply(mut unmapped, mut c, cfg, rt, answer, 1000u64)
+            } else {
+                login_apply(mut mapped, mut c, cfg, rt, answer, 1000u64)
+            }
+            assert c.closing
+            // Second disconnect attempt must stay silent (idempotent single rejection frame).
+            if mode == 0 {
+                assert send_disconnect_mapped(unmapped, mut c, "late duplicate")
+            } else {
+                assert send_disconnect_mapped(mapped, mut c, "late duplicate")
+            }
+            let pkts = rej_drain_frames(mut c.outbox)
+            assert pkts.len() == 1
+            assert pkts[0].0 == 0 // LoginDisconnect, never 6=ApplyOptions
+            let .Some((txt, end)) = read_string(pkts[0].1.view_of(), 0u64, 1024u64) else {
+                rej_close_state(mut unmapped)
+                rej_close_state(mut mapped)
+                SharedRuntime.release(move rt)
+                assert false
+                return
+            }
+            assert txt == expected_json && end == pkts[0].1.len()
+        }
+    }
+    assert unmapped.metrics.logins_failed == protos.len()
+    assert mapped.metrics.logins_failed == protos.len()
+
+    // Direct unmapped login rejections (duplicate / handshake / out-of-range).
+    let raw_protos: Vec<i32> = [47, 762, 763, 778, 779, 780]
+    for i in 0..raw_protos.len() {
+        let c = ClientConn.new(50 + i.to_i32(), 1000u64)
+        c.proto = raw_protos[i]
+        c.phase = Phase.Login
+        assert send_disconnect(mut c, "An account with that name is already connected.")
+        assert c.closing
+        let pkts = rej_drain_frames(mut c.outbox)
+        assert pkts.len() == 1 && pkts[0].0 == 0
+    }
+
+    rej_close_state(mut unmapped)
+    rej_close_state(mut mapped)
+    SharedRuntime.release(move rt)
+    }
+}
+
+test "config, play, FinishConfiguration, SystemChat and absent-map ids match wire tables" {
+    provide { std.sys.Host, xb_ossl.Ossl } {
+    let .Some(maps) = rej_build_mappings(true) else { assert false; return }
+    let .Some(absent_maps) = rej_build_mappings(false) else { assert false; return }
+    let .Some(unmapped) = rej_make_state(.None) else { assert false; return }
+    let .Some(mapped) = rej_make_state(.Some(move maps)) else { rej_close_state(mut unmapped); assert false; return }
+    let .Some(suppressed) = rej_make_state(.Some(move absent_maps)) else {
+        rej_close_state(mut unmapped)
+        rej_close_state(mut mapped)
+        assert false
+        return
+    }
+
+    // FinishConfiguration wire IDs (2 for 764..765, 3 for 766..779).
+    assert finish_config_id(764) == 2
+    assert finish_config_id(765) == 2
+    assert finish_config_id(766) == 3
+    assert finish_config_id(777) == 3
+    assert finish_config_id(778) == 3
+    assert finish_config_id(779) == 3
+
+    // Unmapped lookup tables: 778 and 779 use wire IDs; Config/Play <778 and >779 return None.
+    assert canon_to_raw_id(unmapped, 0u8, true, 779, CANON_LOGIN_S2C_DISCONNECT) is .Some(0)
+    assert canon_to_raw_id(unmapped, 0u8, true, 779, CANON_LOGIN_S2C_APPLY_OPTIONS) is .Some(6)
+    assert canon_to_raw_id(unmapped, 0u8, true, 779, CANON_LOGIN_S2C_KEY) is .Some(1)
+    assert canon_to_raw_id(unmapped, 0u8, true, 779, CANON_LOGIN_S2C_HELLO) is .None
+    assert canon_to_raw_id(unmapped, 0u8, true, 779, CANON_LOGIN_S2C_SETUP_COMPRESSION) is .Some(3)
+    assert canon_to_raw_id(unmapped, 0u8, true, 779, CANON_LOGIN_S2C_LOGIN_COMPRESSION) is .None
+    assert canon_to_raw_id(unmapped, 0u8, true, 779, CANON_LOGIN_S2C_FINISHED) is .Some(2)
+    assert canon_to_raw_id(unmapped, 0u8, true, 779, CANON_LOGIN_S2C_COOKIE_REQUEST) is .Some(5)
+    assert canon_to_raw_id(unmapped, 0u8, true, 779, CANON_LOGIN_S2C_CUSTOM_QUERY) is .Some(4)
+    assert canon_to_raw_id(unmapped, 0u8, false, 779, CANON_LOGIN_C2S_HELLO) is .Some(0)
+    assert canon_to_raw_id(unmapped, 0u8, false, 779, CANON_LOGIN_C2S_CUSTOM_QUERY_ANSWER) is .Some(2)
+    assert canon_to_raw_id(unmapped, 0u8, false, 779, CANON_LOGIN_C2S_ACK) is .Some(3)
+    assert canon_to_raw_id(unmapped, 0u8, false, 779, CANON_LOGIN_C2S_COOKIE_RESPONSE) is .Some(4)
+    assert canon_to_raw_id(unmapped, 0u8, false, 779, CANON_LOGIN_C2S_OPTIONS_APPLIED) is .Some(5)
+    assert canon_to_raw_id(unmapped, 0u8, true, 763, CANON_LOGIN_S2C_HELLO) is .Some(1)
+    assert canon_to_raw_id(unmapped, 0u8, true, 763, CANON_LOGIN_S2C_COOKIE_REQUEST) is .None
+    assert canon_to_raw_id(unmapped, 0u8, false, 763, CANON_LOGIN_C2S_ACK) is .None
+    assert canon_to_raw_id(unmapped, 0u8, true, 765, CANON_LOGIN_S2C_COOKIE_REQUEST) is .None
+    assert canon_to_raw_id(unmapped, 0u8, true, 766, CANON_LOGIN_S2C_COOKIE_REQUEST) is .Some(5)
+    assert canon_to_raw_id(unmapped, 0u8, true, 777, CANON_LOGIN_S2C_APPLY_OPTIONS) is .None
+    assert raw_to_canon_id(unmapped, 0u8, true, 779, 0) is .Some(CANON_LOGIN_S2C_DISCONNECT)
+    assert raw_to_canon_id(unmapped, 0u8, true, 779, 6) is .Some(CANON_LOGIN_S2C_APPLY_OPTIONS)
+    assert raw_to_canon_id(unmapped, 0u8, true, -1, 0) is .None
+    assert canon_to_raw_id(unmapped, 0u8, true, 780, CANON_LOGIN_S2C_DISCONNECT) is .None
+
+    assert canon_to_raw_id(unmapped, 1u8, true, 779, CANON_CONFIG_S2C_DISCONNECT) is .Some(2)
+    assert canon_to_raw_id(unmapped, 1u8, true, 779, CANON_CONFIG_S2C_FINISH) is .Some(3)
+    assert canon_to_raw_id(unmapped, 1u8, false, 779, CANON_CONFIG_C2S_FINISH) is .Some(3)
+    assert canon_to_raw_id(unmapped, 2u8, true, 779, CANON_PLAY_S2C_DISCONNECT) is .Some(33)
+    assert canon_to_raw_id(unmapped, 2u8, true, 779, CANON_PLAY_S2C_SYSTEM_CHAT) is .Some(125)
+    assert canon_to_raw_id(unmapped, 2u8, true, 779, CANON_PLAY_S2C_START_CONFIGURATION) is .Some(121)
+    assert canon_to_raw_id(unmapped, 2u8, true, 777, CANON_PLAY_S2C_DISCONNECT) is .None
+    assert canon_to_raw_id(unmapped, 2u8, true, 780, CANON_PLAY_S2C_DISCONNECT) is .None
+
+    // Config & Play disconnects (mapped and unmapped, including 763 Config->Play fallback).
+    let cfg_protos: Vec<i32> = [763, 764, 765, 766, 777, 778, 779]
+    let cfg_expected: Vec<i32> = [26, 1, 1, 2, 2, 2, 2]
+    for i in 0..cfg_protos.len() {
+        let cu = ClientConn.new(100 + i.to_i32(), 1000u64)
+        cu.proto = cfg_protos[i]
+        cu.phase = Phase.Config
+        assert send_disconnect_mapped(unmapped, mut cu, "bye")
+        let pu = rej_drain_frames(mut cu.outbox)
+        assert pu.len() == 1 && pu[0].0 == cfg_expected[i]
+
+        let cm = ClientConn.new(120 + i.to_i32(), 1000u64)
+        cm.proto = cfg_protos[i]
+        cm.phase = Phase.AuthConfig
+        assert send_disconnect_mapped(mapped, mut cm, "bye")
+        let pm = rej_drain_frames(mut cm.outbox)
+        assert pm.len() == 1 && pm[0].0 == cfg_expected[i]
+
+        let cd = ClientConn.new(140 + i.to_i32(), 1000u64)
+        cd.proto = cfg_protos[i]
+        cd.phase = Phase.Config
+        assert send_disconnect(mut cd, "bye")
+        let pd = rej_drain_frames(mut cd.outbox)
+        assert pd.len() == 1 && pd[0].0 == cfg_expected[i]
+    }
+
+    let play_protos: Vec<i32> = [763, 764, 765, 766, 769, 770, 772, 773, 777, 778, 779]
+    let play_expected: Vec<i32> = [26, 27, 27, 29, 29, 28, 28, 32, 32, 33, 33]
+    let chat_expected: Vec<i32> = [100, 103, 105, 108, 115, 114, 114, 119, 124, 125, 125]
+    for i in 0..play_protos.len() {
+        let cu = ClientConn.new(200 + i.to_i32(), 1000u64)
+        cu.proto = play_protos[i]
+        cu.phase = Phase.Play
+        assert send_disconnect_mapped(unmapped, mut cu, "kick")
+        let pu = rej_drain_frames(mut cu.outbox)
+        assert pu.len() == 1 && pu[0].0 == play_expected[i]
+
+        let cm = ClientConn.new(220 + i.to_i32(), 1000u64)
+        cm.proto = play_protos[i]
+        cm.phase = Phase.AuthPlay
+        assert send_disconnect_mapped(mapped, mut cm, "kick")
+        let pm = rej_drain_frames(mut cm.outbox)
+        assert pm.len() == 1 && pm[0].0 == play_expected[i]
+
+        let sc = ClientConn.new(240 + i.to_i32(), 1000u64)
+        sc.proto = play_protos[i]
+        sc.phase = Phase.Play
+        assert send_system_chat_mapped(mapped, mut sc, "hi")
+        let ps = rej_drain_frames(mut sc.outbox)
+        assert ps.len() == 1 && ps[0].0 == chat_expected[i]
+        if play_protos[i] >= 765 {
+                let .Some(txt) = rej_read_nbt_text(ps[0].1.view_of()) else { assert false; break }
+                assert txt == "hi"
+                assert ps[0].1[ps[0].1.len() - 1u64] == 0u8
+        } else {
+            let .Some((txt, _)) = read_string(ps[0].1.view_of(), 0u64, 128u64) else { assert false; break }
+            assert txt == "{\"text\":\"hi\"}"
+        }
+    }
+
+    // Unmapped SystemChat: 778/779 emit 125; <778 and >779 emit nothing.
+    let sc779 = ClientConn.new(300, 1000u64)
+    sc779.proto = 779
+    assert send_system_chat(mut sc779, "ok")
+    let p779 = rej_drain_frames(mut sc779.outbox)
+    assert p779.len() == 1 && p779[0].0 == 125
+    let sc777 = ClientConn.new(301, 1000u64)
+    sc777.proto = 777
+    assert send_system_chat(mut sc777, "skip")
+    assert rej_drain_frames(mut sc777.outbox).len() == 0
+    let sc780 = ClientConn.new(302, 1000u64)
+    sc780.proto = 780
+    assert send_system_chat(mut sc780, "skip")
+    assert rej_drain_frames(mut sc780.outbox).len() == 0
+
+    // Mapped archive omitting Disconnect entries must not emit fabricated IDs.
+    let sl = ClientConn.new(310, 1000u64)
+    sl.proto = 779
+    sl.phase = Phase.Login
+    assert send_disconnect_mapped(suppressed, mut sl, "none")
+    assert sl.closing && rej_drain_frames(mut sl.outbox).len() == 0
+    let scf = ClientConn.new(311, 1000u64)
+    scf.proto = 779
+    scf.phase = Phase.Config
+    assert send_disconnect_mapped(suppressed, mut scf, "none")
+    assert scf.closing && rej_drain_frames(mut scf.outbox).len() == 0
+    let spl = ClientConn.new(312, 1000u64)
+    spl.proto = 779
+    spl.phase = Phase.Play
+    assert send_disconnect_mapped(suppressed, mut spl, "none")
+    assert spl.closing && rej_drain_frames(mut spl.outbox).len() == 0
+
+    // Unsupported >779 in Config/Play emits nothing and closes cleanly.
+    let hi_cfg = ClientConn.new(320, 1000u64)
+    hi_cfg.proto = 780
+    hi_cfg.phase = Phase.Config
+    assert send_disconnect(mut hi_cfg, "nope")
+    assert hi_cfg.closing && rej_drain_frames(mut hi_cfg.outbox).len() == 0
+    let hi_play = ClientConn.new(321, 1000u64)
+    hi_play.proto = 780
+    hi_play.phase = Phase.Play
+    assert send_disconnect(mut hi_play, "nope")
+    assert hi_play.closing && rej_drain_frames(mut hi_play.outbox).len() == 0
+
+    rej_close_state(mut unmapped)
+    rej_close_state(mut mapped)
+    rej_close_state(mut suppressed)
+    }
+}
+
+test "backend login on unmapped 779 uses wire IDs for Hello, Query, Cookie, ApplyOptions, and Ack" {
+    provide { std.sys.Host, xb_ossl.Ossl } {
+    let .Some(state) = rej_make_state(.None) else { assert false; return }
+    let cfg = Config.defaults()
+    let c = ClientConn.new(400, 1000u64)
+    c.proto = 779
+    c.backend_proto = 779
+    c.username = "Steve"
+    c.uuid = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+
+    assert send_backend_login_start(mut state, mut c, cfg, 779)
+    let start_pkts = rej_drain_frames(mut c.backend_outbox)
+    assert start_pkts.len() == 2
+    assert start_pkts[0].0 == 0 // Handshake
+    assert start_pkts[1].0 == 0 // Login Hello (never canon 2)
+
+    // Raw 0 (LoginDisconnect) must abort instead of decoding as ApplyOptions.
+    let disc_body = std.bytes.Bytes.with_capacity(16)
+    write_string(mut disc_body, "{\"text\":\"no\"}")
+    let disc_vec = std.bytes.Bytes.into_vec(move disc_body)
+    rej_push_frame(mut c.backend_inbox, 0, disc_vec.view_of())
+    assert !process_backend_login_packets(mut state, mut c, cfg)
+
+    // Raw 4 (CustomQuery), 5 (CookieRequest), 6 (ApplyOptions), 2 (LoginFinished)
+    // must reply with wire IDs 2, 4, 5, 3 respectively.
+    c.backend_inbox.clear()
+    let q_body = std.bytes.Bytes.with_capacity(32)
+    write_varint(mut q_body, 7)
+    write_string(mut q_body, "example:channel")
+    let q_vec = std.bytes.Bytes.into_vec(move q_body)
+    rej_push_frame(mut c.backend_inbox, 4, q_vec.view_of())
+
+    let ck_body = std.bytes.Bytes.with_capacity(32)
+    write_string(mut ck_body, "example:cookie")
+    let ck_vec = std.bytes.Bytes.into_vec(move ck_body)
+    rej_push_frame(mut c.backend_inbox, 5, ck_vec.view_of())
+
+    let ao_body: [u8; 1] = [0u8]
+    rej_push_frame(mut c.backend_inbox, 6, ao_body)
+
+    let fin_body = std.bytes.Bytes.with_capacity(64)
+    for _ in 0..16 {
+        fin_body.push_byte(0u8)
+    }
+    write_string(mut fin_body, "Steve")
+    write_varint(mut fin_body, 0)
+    fin_body.push_byte(0u8)
+    let fin_vec = std.bytes.Bytes.into_vec(move fin_body)
+    rej_push_frame(mut c.backend_inbox, 2, fin_vec.view_of())
+
+    assert process_backend_login_packets(mut state, mut c, cfg)
+    assert c.backend_phase == BackendPhase.Config
+    let replies = rej_drain_frames(mut c.backend_outbox)
+    assert replies.len() == 4
+    assert replies[0].0 == 2 // CustomQueryAnswer
+    assert replies[1].0 == 4 // CookieResponse
+    assert replies[2].0 == 5 // OptionsApplied
+    assert replies[3].0 == 3 // LoginAcknowledged
+
+    rej_close_state(mut state)
+    }
+}

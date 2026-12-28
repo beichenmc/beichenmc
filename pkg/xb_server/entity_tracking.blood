@@ -9,6 +9,9 @@ pub const TR_KIND_ORB: u8 = 2u8
 pub const TR_KIND_ITEM: u8 = 3u8
 pub const TR_KIND_PLAYER: u8 = 4u8
 pub const TR_KIND_TABLE: u8 = 5u8
+priv const TR_KIND_DYING: u8 = 6u8
+priv const TR_DEATH_TICKS: u64 = 20u64
+priv const TR_EVENT_DEATH_PARTICLES: i8 = 60i8
 
 @derive(Copy, Show)
 pub struct TrCandidate {
@@ -19,6 +22,8 @@ pub struct TrCandidate {
     pub x: f64,
     pub z: f64,
     pub aux: u64,
+    pub flags: u8,
+    pub vanish_see_level: u8,
 }
 
 pub struct EntityTrackingState {
@@ -26,12 +31,30 @@ pub struct EntityTrackingState {
     pub scan_now: Set<u64>,
     pub item_dims: Map<i32, u8>,
     pub entity_types: Map<i32, i32>,
+    // Wire-only survivors of gameplay removal. `aux` is the expiry tick, not a live row.
+    dying: Map<i32, DyingBody>,
+    scan_deferred: bool,
     buckets: Map<i64, Vec<TrCandidate>>,
     used_keys: Vec<i64>,
     free_buckets: Vec<Vec<TrCandidate>>,
     desired: Set<i32>,
     conn_buf: Vec<u64>,
     tmp_ids: Vec<i32>,
+    cand_list: Vec<TrCandidate>,
+    cand_idx: Map<i32, u64>,
+    cand_types: Map<i32, i32>,
+    rider_ranges: Map<i32, f64>,
+    to_add_buf: Vec<TrCandidate>,
+    emit_done: Set<i32>,
+    emit_stack: Set<i32>,
+    bfs_queue: Vec<i32>,
+    bfs_seen: Set<i32>,
+    last_spectate_sig: u64,
+    last_spectate_count: u64,
+    last_vanish_sig: u64,
+    last_vanish_count: u64,
+    last_passenger_sig: u64,
+    last_passenger_count: u64,
 }
 
 pub fn EntityTrackingState.new() -> EntityTrackingState {
@@ -40,12 +63,29 @@ pub fn EntityTrackingState.new() -> EntityTrackingState {
         scan_now: Set.new(),
         item_dims: Map.new(),
         entity_types: Map.new(),
+        dying: Map.new(),
+        scan_deferred: false,
         buckets: Map.new(),
         used_keys: Vec.with_capacity(32),
         free_buckets: Vec.with_capacity(32),
         desired: Set.new(),
         conn_buf: Vec.with_capacity(8),
         tmp_ids: Vec.with_capacity(32),
+        cand_list: Vec.with_capacity(64),
+        cand_idx: Map.new(),
+        cand_types: Map.new(),
+        rider_ranges: Map.new(),
+        to_add_buf: Vec.with_capacity(32),
+        emit_done: Set.new(),
+        emit_stack: Set.new(),
+        bfs_queue: Vec.with_capacity(16),
+        bfs_seen: Set.new(),
+        last_spectate_sig: 0u64,
+        last_spectate_count: 0u64,
+        last_vanish_sig: 0u64,
+        last_vanish_count: 0u64,
+        last_passenger_sig: 0u64,
+        last_passenger_count: 0u64,
     }
 }
 
@@ -67,11 +107,13 @@ pub fn tr_forget_conn(mut srv: ServerState, conn_raw: u64) {
 
 pub fn tr_note_item_spawn(mut srv: ServerState, eid: i32, dim: u8) {
     srv.stage8.tracking.item_dims.insert(eid, dim)
+    s8_set_entity_dim_u8(mut srv, eid, dim)
 }
 
 pub fn tr_forget_item(mut srv: ServerState, eid: i32) {
     let _ = srv.stage8.tracking.item_dims.remove(eid)
     let _ = srv.stage8.tracking.entity_types.remove(eid)
+    give_clear_item_target(mut srv, eid)
 }
 
 pub fn tr_note_entity_spawn(mut srv: ServerState, eid: i32, type_id: i32) {
@@ -81,6 +123,7 @@ pub fn tr_note_entity_spawn(mut srv: ServerState, eid: i32, type_id: i32) {
 pub fn tr_note_table_entity(mut srv: ServerState, eid: i32, dim: u8, type_id: i32) {
     srv.stage8.tracking.entity_types.insert(eid, type_id)
     srv.stage8.tracking.item_dims.insert(eid, dim)
+    s8_set_entity_dim_u8(mut srv, eid, dim)
 }
 
 pub fn tr_is_tracked(srv: ServerState, conn_raw: u64, eid: i32) -> bool {
@@ -154,20 +197,28 @@ priv fn tr_add_candidate(
     x: f64,
     z: f64,
     aux: u64,
+    flags: u8,
+    vanish_see_level: u8,
 ) {
     if type_id < 0 {
         return
     }
+    let cand = TrCandidate { eid, kind, type_id, dim, x, z, aux, flags, vanish_see_level }
+    let ci = srv.stage8.tracking.cand_list.len()
+    srv.stage8.tracking.cand_list.push(cand)
+    srv.stage8.tracking.cand_idx.insert(eid, ci)
+    srv.stage8.tracking.cand_types.insert(eid, type_id)
     let key = tr_chunk_key(x, z)
-    tr_bucket_push(
-        mut srv,
-        key,
-        TrCandidate { eid, kind, type_id, dim, x, z, aux },
-    )
+    tr_bucket_push(mut srv, key, cand)
 }
 
-priv fn tr_build_index(mut srv: ServerState) {
+// Handlers temporarily own sessions while spawning drops and projectiles.
+// A partial index would both unpair the actor and omit their own spawn.
+priv fn tr_build_index(mut srv: ServerState) -> bool {
     tr_clear_buckets(mut srv)
+    srv.stage8.tracking.cand_list.clear()
+    srv.stage8.tracking.cand_idx.clear()
+    srv.stage8.tracking.cand_types.clear()
     let ids = std.mem.replace(mut srv.stage8.tracking.conn_buf, [])
     ids.clear()
     {
@@ -180,6 +231,7 @@ priv fn tr_build_index(mut srv: ServerState) {
         let conn_raw = ids[i]
         if srv.sessions.get_view(conn_raw) is .Some(s) {
             let dim = s8_dim_to_u8(stage10_player_dim(srv.stage10, conn_raw))
+            let (flags, vanish_lvl) = tr_player_flags(srv, conn_raw, s)
             tr_add_candidate(
                 mut srv,
                 s.entity_id,
@@ -189,7 +241,13 @@ priv fn tr_build_index(mut srv: ServerState) {
                 s.x,
                 s.z,
                 conn_raw,
+                flags,
+                vanish_lvl,
             )
+        } else {
+            srv.stage8.tracking.conn_buf = move ids
+            srv.stage8.tracking.scan_deferred = true
+            return false
         }
     }
     {
@@ -202,9 +260,29 @@ priv fn tr_build_index(mut srv: ServerState) {
             let eid = v.entity_id[i]
             if xb_mobs.MobKind.from_id(v.kind_id[i]) is .Some(kind) {
                 let dim = srv.stage8.entity_dims.lookup(eid.cast_signed()) ?? 0u8
-                let tid = s8_entity_type_id(srv.stage8, kind)
-                tr_add_candidate(mut srv, eid.cast_signed(), TR_KIND_MOB, tid, dim, v.x[i], v.z[i], i)
+                let tid = tr_mob_type_id(srv, eid, kind)
+                tr_add_candidate(
+                    mut srv,
+                    eid.cast_signed(),
+                    TR_KIND_MOB,
+                    tid,
+                    dim,
+                    v.x[i],
+                    v.z[i],
+                    i,
+                    TR_FLAG_CAMERA_SELF,
+                    0u8,
+                )
             }
+        }
+    }
+    // Keep the ordinary chunk, world and tracking-range tests, but never make
+    // a dead mob available to the passenger/spawn lookup.
+    for i in 0..srv.stage8.tracking.dying.len() {
+        let eid = srv.stage8.tracking.dying.keys_view()[i]
+        if srv.stage8.tracking.dying.lookup(eid) is .Some(body) {
+            let cand = body.candidate
+            tr_bucket_push(mut srv, tr_chunk_key(cand.x, cand.z), cand)
         }
     }
     let en = srv.stage8.extras.len()
@@ -214,7 +292,18 @@ priv fn tr_build_index(mut srv: ServerState) {
             continue
         }
         let tid = s8_extra_type_id(e.kind)
-        tr_add_candidate(mut srv, e.entity_id, TR_KIND_EXTRA, tid, e.dim, e.x, e.z, i)
+        tr_add_candidate(
+            mut srv,
+            e.entity_id,
+            TR_KIND_EXTRA,
+            tid,
+            e.dim,
+            e.x,
+            e.z,
+            i,
+            TR_FLAG_CAMERA_SELF,
+            0u8,
+        )
     }
     let on = srv.stage8.xp_orbs.len()
     for i in 0..on {
@@ -231,6 +320,8 @@ priv fn tr_build_index(mut srv: ServerState) {
             o.x,
             o.z,
             i,
+            TR_FLAG_CAMERA_SELF,
+            0u8,
         )
     }
     let in_n = srv.entities.rows.len()
@@ -241,8 +332,8 @@ priv fn tr_build_index(mut srv: ServerState) {
                 continue
             }
             let eid = v.entity_id[i]
-            let dim = srv.stage8.tracking.item_dims.lookup(eid) ?? 0u8
             if v.kind[i] == xb_entity.EntityKind.DroppedItem {
+                let dim = srv.stage8.tracking.item_dims.lookup(eid) ?? 0u8
                 tr_add_candidate(
                     mut srv,
                     eid,
@@ -252,8 +343,14 @@ priv fn tr_build_index(mut srv: ServerState) {
                     v.x[i],
                     v.z[i],
                     i,
+                    TR_FLAG_CAMERA_SELF,
+                    0u8,
                 )
             } else {
+                let dim = match srv.stage8.tracking.item_dims.lookup(eid) {
+                    .Some(d) => d,
+                    .None => srv.stage8.entity_dims.lookup(eid) ?? 0u8,
+                }
                 let fallback_tid = match v.kind[i] {
                     .Trident => 141i32,
                     .EnderPearl => 45i32,
@@ -262,11 +359,24 @@ priv fn tr_build_index(mut srv: ServerState) {
                     _ => 6i32,
                 }
                 let tid = srv.stage8.tracking.entity_types.lookup(eid) ?? fallback_tid
-                tr_add_candidate(mut srv, eid, TR_KIND_TABLE, tid, dim, v.x[i], v.z[i], i)
+                tr_add_candidate(
+                    mut srv,
+                    eid,
+                    TR_KIND_TABLE,
+                    tid,
+                    dim,
+                    v.x[i],
+                    v.z[i],
+                    i,
+                    TR_FLAG_CAMERA_SELF,
+                    0u8,
+                )
             }
         }
     }
+    tr_rel_compute_effective_ranges(mut srv)
     srv.stage8.tracking.conn_buf = move ids
+    true
 }
 
 priv fn tr_chunk_sent(srv: ServerState, conn_raw: u64, dim: u8, cpos: xb_math.ChunkPos) -> bool {
@@ -279,25 +389,145 @@ priv fn tr_chunk_sent(srv: ServerState, conn_raw: u64, dim: u8, cpos: xb_math.Ch
 
 pub fn tr_type_range_blocks(srv: ServerState, type_id: i32) -> f64 {
     let idx = if type_id < 0 { 999999u64 } else { type_id.to_u64() }
-    let chunks: u32 = if idx < srv.stage8.entity_tracking_ranges.len() {
-        srv.stage8.entity_tracking_ranges[idx]
+    if idx < srv.stage8.entity_tracking_ranges.len() {
+        (srv.stage8.entity_tracking_ranges[idx] * 16u32).to_f64()
     } else {
-        0u32
-    }
-    if chunks == 0u32 {
-        let d = s8_tracking_range_sq(srv).sqrt()
-        d
-    } else {
-        (chunks * 16u32).to_f64()
+        s8_tracking_range_sq(srv).sqrt()
     }
 }
 
-priv fn tr_send_add(mut srv: ServerState, conn_raw: u64, cand: TrCandidate) needs { xb_net.NetTransport } {
+priv fn tr_tid_eq(tid: i32, target: i32) -> bool {
+    tid >= 0i32 && target >= 0i32 && tid == target
+}
+
+priv fn tr_tid_is_owner_linked_extra(tid: i32) -> bool {
+    if tid < 0i32 {
+        return false
+    }
+    tr_tid_eq(tid, s8_extra_type_id(S8_EXTRA_BREEZE_WIND_CHARGE))
+        || tr_tid_eq(tid, s8_extra_type_id(S8_EXTRA_DRAGON_FIREBALL))
+        || tr_tid_eq(tid, s8_extra_type_id(S8_EXTRA_ICE_BALL))
+        || tr_tid_eq(tid, s8_extra_type_id(S8_EXTRA_LLAMA_SPIT))
+        || tr_tid_eq(tid, s8_extra_type_id(S8_EXTRA_SHULKER_BULLET))
+        || tr_tid_eq(tid, s8_extra_type_id(S8_EXTRA_ARROW))
+        || tr_tid_eq(tid, s8_extra_type_id(S8_EXTRA_TRIDENT))
+        || tr_tid_eq(tid, s8_extra_type_id(S8_EXTRA_FISHING_BOBBER))
+}
+
+priv fn tr_owner_add_data(owner_eid: i32, self_eid: i32, is_bobber: bool) -> i32 {
+    if owner_eid > 0i32 {
+        owner_eid
+    } else if is_bobber {
+        self_eid
+    } else {
+        0i32
+    }
+}
+
+priv fn tr_viewer_eid_of(srv: ServerState, conn_raw: u64) -> i32 {
+    if srv.sessions.get_view(conn_raw) is .Some(s) {
+        s.entity_id
+    } else {
+        -1i32
+    }
+}
+
+priv fn tr_conn_sees_any_passenger(
+    srv: ServerState,
+    conn_raw: u64,
+    viewer_eid: i32,
+    vid: u32,
+    require_desired: bool,
+) -> bool {
+    if srv.stage8.vehicle_passengers.get_view(vid) is .Some(list) {
+        for i in 0..list.len() {
+            let pid = list[i]
+            if pid <= 0i32 {
+                continue
+            }
+            if pid == viewer_eid {
+                return true
+            }
+            if tr_is_tracked(srv, conn_raw, pid) {
+                if !require_desired || srv.stage8.tracking.desired.contains(pid) {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn tr_send_set_passengers_empty(
+    mut srv: ServerState,
+    conn_raw: u64,
+    vehicle_eid: i32,
+) needs { xb_net.NetTransport } {
+    let empty: Vec<i32> = []
+    srv.writer.clear()
+    xb_proto.SetPassengers { vehicle_id: vehicle_eid, passenger_ids: move empty }.encode(mut srv.writer)
+    let _ = send_packet_from_writer(mut srv, xb_net.ConnId { raw: conn_raw }, xb_proto.PLAY_CB_SET_PASSENGERS)
+}
+
+priv fn tr_send_remaining_passengers_to(
+    mut srv: ServerState,
+    conn_raw: u64,
+    viewer_eid: i32,
+    vid: u32,
+    exclude_eid: i32,
+    require_desired: bool,
+) needs { xb_net.NetTransport } {
+    let rem: Vec<i32> = []
+    if srv.stage8.vehicle_passengers.get_view(vid) is .Some(list) {
+        for i in 0..list.len() {
+            let pid = list[i]
+            if pid <= 0i32 || pid == exclude_eid {
+                continue
+            }
+            if srv.stage8.rider_vehicle.lookup(pid) != .Some(vid) {
+                continue
+            }
+            if pid == viewer_eid {
+                rem.push(pid)
+            } else if tr_is_tracked(srv, conn_raw, pid) {
+                if !require_desired || srv.stage8.tracking.desired.contains(pid) {
+                    rem.push(pid)
+                }
+            }
+        }
+    }
+    srv.writer.clear()
+    xb_proto.SetPassengers { vehicle_id: vid.cast_signed(), passenger_ids: move rem }.encode(mut srv.writer)
+    let _ = send_packet_from_writer(mut srv, xb_net.ConnId { raw: conn_raw }, xb_proto.PLAY_CB_SET_PASSENGERS)
+}
+
+priv fn tr_send_remove_with_relations(
+    mut srv: ServerState,
+    conn_raw: u64,
+    viewer_eid: i32,
+    eid: i32,
+) needs { xb_net.NetTransport } {
+    if eid > 0i32 && (!srv.stage8.rider_vehicle.is_empty() || !srv.stage8.vehicle_passengers.is_empty()) {
+        if srv.stage8.rider_vehicle.lookup(eid) is .Some(vid) {
+            let vid_i = vid.cast_signed()
+            if vid_i != eid && tr_is_tracked(srv, conn_raw, vid_i) {
+                tr_send_remaining_passengers_to(mut srv, conn_raw, viewer_eid, vid, eid, false)
+            }
+        }
+        if tr_conn_sees_any_passenger(srv, conn_raw, viewer_eid, eid.cast_unsigned(), false) {
+            tr_send_set_passengers_empty(mut srv, conn_raw, eid)
+        }
+    }
+    tr_send_remove_to(mut srv, conn_raw, eid)
+    tr_set_remove(mut srv, conn_raw, eid)
+}
+
+priv fn tr_send_add(mut srv: ServerState, conn_raw: u64, viewer_eid: i32, cand: TrCandidate) -> bool needs { xb_net.NetTransport } {
     let conn_id = xb_net.ConnId { raw: conn_raw }
     if cand.kind == TR_KIND_MOB {
         let ueid = cand.eid.cast_unsigned()
-        let .Some(kind) = srv.stage8.mobs.kind_of(ueid) else { return }
-        let .Some(row) = srv.stage8.mobs.row_of(ueid) else { return }
+        let .Some(kind) = srv.stage8.mobs.kind_of(ueid) else { return false }
+        let .Some(row) = srv.stage8.mobs.row_of(ueid) else { return false }
         let vx: f64 = 0.0
         let vy: f64 = 0.0
         let vz: f64 = 0.0
@@ -329,30 +559,32 @@ priv fn tr_send_add(mut srv: ServerState, conn_raw: u64, cand: TrCandidate) need
         s8_send_mob_metadata_to(mut srv, conn_id, ueid)
         s8_send_mob_attributes_to(mut srv, conn_id, cand.eid, kind)
         s8_send_mob_equipment_to(mut srv, conn_id, ueid)
-        let carry = match srv.stage8.vehicle_passengers.lookup(ueid) {
-            .Some(l) => !l.is_empty(),
-            .None => false,
-        }
-        if carry {
-            s8_send_set_passengers_to(mut srv, conn_id, ueid)
-        }
+        tr_send_set_passengers_to(mut srv, conn_id, viewer_eid, ueid)
         srv.writer.clear()
         let _ = send_packet_from_writer(mut srv, conn_id, xb_proto.PLAY_CB_BUNDLE_DELIMITER)
+        return true
     } else if cand.kind == TR_KIND_EXTRA {
         let idx = cand.aux
         if idx >= srv.stage8.extras.len() {
-            return
+            return false
         }
         let e = srv.stage8.extras[idx]
         let etid = s8_extra_type_id(e.kind)
         let uuid = entity_uuid(srv, e.entity_id.cast_unsigned())
         let add_data: i32 = if e.kind == S8_EXTRA_BREEZE_WIND_CHARGE || e.kind == S8_EXTRA_DRAGON_FIREBALL
             || e.kind == S8_EXTRA_ICE_BALL || e.kind == S8_EXTRA_LLAMA_SPIT || e.kind == S8_EXTRA_SHULKER_BULLET
+            || e.kind == S8_EXTRA_ARROW || e.kind == S8_EXTRA_TRIDENT || e.kind == S8_EXTRA_FISHING_BOBBER
         {
-            s8_extra_meta_of(srv, e.entity_id, e.kind).owner_eid
+            tr_owner_add_data(
+                s8_extra_meta_of(srv, e.entity_id, e.kind).owner_eid,
+                e.entity_id,
+                e.kind == S8_EXTRA_FISHING_BOBBER,
+            )
         } else {
             0i32
         }
+        srv.writer.clear()
+        let _ = send_packet_from_writer(mut srv, conn_id, xb_proto.PLAY_CB_BUNDLE_DELIMITER)
         srv.writer.clear()
         xb_proto.AddEntity {
             id: e.entity_id,
@@ -370,12 +602,15 @@ priv fn tr_send_add(mut srv: ServerState, conn_raw: u64, cand: TrCandidate) need
             data: add_data,
         }.encode(mut srv.writer)
         let _ = send_packet_from_writer(mut srv, conn_id, xb_proto.PLAY_CB_ADD_ENTITY)
-        if e.kind == S8_EXTRA_FIREWORK && !s8_mob_is_silent(srv, e.entity_id.cast_unsigned()) {
-            tr_broadcast_sound(mut srv, e.entity_id, "minecraft:entity.firework_rocket.launch", xb_proto.SOUND_SRC_AMBIENT, e.x, e.y, e.z, 1.0f32, 1.0f32)
-        }
         if e.kind == S8_EXTRA_SLIME || e.kind == S8_EXTRA_MAGMA_CUBE {
             let hp = s8_extra_slime_hp(srv, e)
             let b = xb_proto.EntityDataBuilder.new()
+            if s8_mob_is_silent(srv, e.entity_id.cast_unsigned()) {
+                b.push_bool(xb_proto.META_SILENT, true)
+            }
+            if s8_mob_no_gravity(srv, e.entity_id.cast_unsigned()) {
+                b.push_bool(xb_proto.META_NO_GRAVITY, true)
+            }
             b.push_float(9u8, hp)
             if e.no_ai || srv.stage7.entity_no_ai.contains(e.entity_id) {
                 b.push_byte(15u8, 1u8)
@@ -384,25 +619,50 @@ priv fn tr_send_add(mut srv: ServerState, conn_raw: u64, cand: TrCandidate) need
             srv.writer.clear()
             b.finish(e.entity_id).encode(mut srv.writer)
             let _ = send_packet_from_writer(mut srv, conn_id, xb_proto.PLAY_CB_SET_ENTITY_DATA)
-        }
-        if e.kind == S8_EXTRA_WITHER_SKULL && e.fuse == 1 {
+            let max_hp = (e.size * e.size).to_f64()
+            let spd = 0.2 + 0.1 * e.size.to_f64()
+            tr_send_basic_living_attributes_to(mut srv, conn_id, e.entity_id, max_hp, spd, true)
+        } else if e.kind == S8_EXTRA_WITHER_SKULL && e.fuse == 1 {
             let b = xb_proto.EntityDataBuilder.new()
             b.push_bool(8u8, true)
             srv.writer.clear()
             b.finish(e.entity_id).encode(mut srv.writer)
             let _ = send_packet_from_writer(mut srv, conn_id, xb_proto.PLAY_CB_SET_ENTITY_DATA)
-        }
-        if decor_is_kind(e.kind) {
+        } else if e.kind == S8_EXTRA_END_CRYSTAL {
+            // Summoned crystals show the bottom by default; item placement
+            // hides it, including when a viewer enters tracking range later.
+            if srv.stage7.extra_summon_nbt.get_view(e.entity_id.cast_unsigned()) is .Some(nbt)
+                && !(nbt.get_bool("ShowBottom") ?? true) {
+                let b = xb_proto.EntityDataBuilder.new()
+                b.push_bool(9u8, false)
+                srv.writer.clear()
+                b.finish(e.entity_id).encode(mut srv.writer)
+                let _ = send_packet_from_writer(mut srv, conn_id, xb_proto.PLAY_CB_SET_ENTITY_DATA)
+            }
+        } else if e.kind == S8_EXTRA_ARMOR_STAND {
+            tr_send_armor_stand_pairing(mut srv, conn_id, e)
+        } else if decor_is_kind(e.kind) {
             decor_send_metadata_to_conn(mut srv, conn_id, e.entity_id)
+        } else if e.kind == S8_EXTRA_MANNEQUIN {
+            et_send_metadata_to_conn(mut srv, conn_id, e.entity_id)
+            tr_send_basic_living_attributes_to(mut srv, conn_id, e.entity_id, 20.0, 0.1, true)
+            et_send_equipment_to_conn(mut srv, conn_id, e.entity_id)
+        } else {
+            et_on_joiner(mut srv, conn_id, e.entity_id)
         }
-        et_on_joiner(mut srv, conn_id, e.entity_id)
+        tr_send_set_passengers_to(mut srv, conn_id, viewer_eid, e.entity_id.cast_unsigned())
+        srv.writer.clear()
+        let _ = send_packet_from_writer(mut srv, conn_id, xb_proto.PLAY_CB_BUNDLE_DELIMITER)
+        return true
     } else if cand.kind == TR_KIND_ORB {
         let idx = cand.aux
         if idx >= srv.stage8.xp_orbs.len() {
-            return
+            return false
         }
         let orb = srv.stage8.xp_orbs[idx]
         let uuid = entity_uuid(srv, orb.entity_id.cast_unsigned())
+        srv.writer.clear()
+        let _ = send_packet_from_writer(mut srv, conn_id, xb_proto.PLAY_CB_BUNDLE_DELIMITER)
         srv.writer.clear()
         xb_proto.AddEntity {
             id: orb.entity_id,
@@ -425,11 +685,15 @@ priv fn tr_send_add(mut srv: ServerState, conn_raw: u64, cand: TrCandidate) need
         srv.writer.clear()
         b.finish(orb.entity_id).encode(mut srv.writer)
         let _ = send_packet_from_writer(mut srv, conn_id, xb_proto.PLAY_CB_SET_ENTITY_DATA)
+        tr_send_set_passengers_to(mut srv, conn_id, viewer_eid, orb.entity_id.cast_unsigned())
+        srv.writer.clear()
+        let _ = send_packet_from_writer(mut srv, conn_id, xb_proto.PLAY_CB_BUNDLE_DELIMITER)
+        return true
     } else if cand.kind == TR_KIND_ITEM {
         let idx = cand.aux
         let in_n = srv.entities.rows.len()
         if idx >= in_n {
-            return
+            return false
         }
         let eid: i32 = 0i32
         let x: f64 = 0.0
@@ -438,6 +702,7 @@ priv fn tr_send_add(mut srv: ServerState, conn_raw: u64, cand: TrCandidate) need
         let vx: f64 = 0.0
         let vy: f64 = 0.0
         let vz: f64 = 0.0
+        let on_ground = false
         {
             let v = srv.entities.rows.view_of()
             eid = v.entity_id[idx]
@@ -447,8 +712,11 @@ priv fn tr_send_add(mut srv: ServerState, conn_raw: u64, cand: TrCandidate) need
             vx = v.vx[idx]
             vy = v.vy[idx]
             vz = v.vz[idx]
+            on_ground = v.on_ground[idx]
         }
         let uuid = entity_uuid(srv, eid.cast_unsigned())
+        srv.writer.clear()
+        let _ = send_packet_from_writer(mut srv, conn_id, xb_proto.PLAY_CB_BUNDLE_DELIMITER)
         srv.writer.clear()
         xb_proto.AddEntity {
             id: eid,
@@ -469,31 +737,70 @@ priv fn tr_send_add(mut srv: ServerState, conn_raw: u64, cand: TrCandidate) need
         if srv.ground_stacks.get_cloned(eid) is .Some(stack) {
             send_item_entity_metadata_to(mut srv, conn_id, eid, stack)
         }
+        // AddEntity carries no ground flag. Only the newly paired viewer missed the landing.
+        if on_ground {
+            srv.writer.clear()
+            s8_encode_absolute_move(mut srv.writer, eid, (x, y, z), 0.0f32, 0.0f32, true)
+            let _ = send_packet_from_writer(mut srv, conn_id, xb_proto.PLAY_CB_ENTITY_POSITION_SYNC)
+        }
+        tr_send_set_passengers_to(mut srv, conn_id, viewer_eid, eid.cast_unsigned())
+        srv.writer.clear()
+        let _ = send_packet_from_writer(mut srv, conn_id, xb_proto.PLAY_CB_BUNDLE_DELIMITER)
+        return true
     } else if cand.kind == TR_KIND_TABLE {
         let idx = cand.aux
         let in_n = srv.entities.rows.len()
         if idx >= in_n {
-            return
+            return false
         }
         let eid: i32 = 0i32
+        let row_kind = xb_entity.EntityKind.Generic
+        let row_owner: i32 = 0i32
         let x: f64 = 0.0
         let y: f64 = 0.0
         let z: f64 = 0.0
         let vx: f64 = 0.0
         let vy: f64 = 0.0
         let vz: f64 = 0.0
+        let yaw: f32 = 0.0f32
+        let pitch: f32 = 0.0f32
         {
             let v = srv.entities.rows.view_of()
             eid = v.entity_id[idx]
+            row_kind = v.kind[idx]
+            row_owner = v.owner_entity_id[idx]
             x = v.x[idx]
             y = v.y[idx]
             z = v.z[idx]
             vx = v.vx[idx]
             vy = v.vy[idx]
             vz = v.vz[idx]
+            yaw = v.yaw[idx]
+            pitch = v.pitch[idx]
         }
         let tid = srv.stage8.tracking.entity_types.lookup(eid) ?? cand.type_id
+        let is_bobber = tr_tid_eq(tid, s8_extra_type_id(S8_EXTRA_FISHING_BOBBER))
+        let is_owner_linked = row_kind == xb_entity.EntityKind.Arrow
+            || row_kind == xb_entity.EntityKind.CrossbowBolt
+            || row_kind == xb_entity.EntityKind.Trident
+            || is_bobber
+            || tr_tid_is_owner_linked_extra(tid)
+        let add_data: i32 = if is_owner_linked {
+            let owner_eid: i32 = if row_owner > 0i32 {
+                row_owner
+            } else if srv.stage8.extra_meta.lookup(eid) is .Some(meta) {
+                meta.owner_eid
+            } else {
+                0i32
+            }
+            tr_owner_add_data(owner_eid, eid, is_bobber)
+        } else {
+            0i32
+        }
         let uuid = xb_proto.Uuid.offline_player("xb_proj_$eid")
+        let y_byte = xb_proto.pack_angle_byte(yaw)
+        srv.writer.clear()
+        let _ = send_packet_from_writer(mut srv, conn_id, xb_proto.PLAY_CB_BUNDLE_DELIMITER)
         srv.writer.clear()
         xb_proto.AddEntity {
             id: eid,
@@ -505,19 +812,27 @@ priv fn tr_send_add(mut srv: ServerState, conn_raw: u64, cand: TrCandidate) need
             vx,
             vy,
             vz,
-            x_rot: 0u8,
-            y_rot: 0u8,
-            y_head_rot: 0u8,
-            data: 0,
+            x_rot: xb_proto.pack_angle_byte(pitch),
+            y_rot: y_byte,
+            y_head_rot: y_byte,
+            data: add_data,
         }.encode(mut srv.writer)
         let _ = send_packet_from_writer(mut srv, conn_id, xb_proto.PLAY_CB_ADD_ENTITY)
+        et_on_joiner(mut srv, conn_id, eid)
+        tr_send_set_passengers_to(mut srv, conn_id, viewer_eid, eid.cast_unsigned())
+        srv.writer.clear()
+        let _ = send_packet_from_writer(mut srv, conn_id, xb_proto.PLAY_CB_BUNDLE_DELIMITER)
+        return true
     } else if cand.kind == TR_KIND_PLAYER {
         let target_raw = cand.aux
         if target_raw == conn_raw {
-            return
+            return false
         }
         if srv.sessions.remove(target_raw) is .Some(ps) {
+            let peid = ps.entity_id
             let add = make_add_entity(ps, srv.player_entity_type_id)
+            srv.writer.clear()
+            let _ = send_packet_from_writer(mut srv, conn_id, xb_proto.PLAY_CB_BUNDLE_DELIMITER)
             srv.writer.clear()
             add.encode(mut srv.writer)
             let _ = send_packet_from_writer(mut srv, conn_id, xb_proto.PLAY_CB_ADD_ENTITY)
@@ -525,11 +840,22 @@ priv fn tr_send_add(mut srv: ServerState, conn_raw: u64, cand: TrCandidate) need
             let _ = send_player_attributes_to(mut srv, conn_id, ps)
             let _ = send_player_equipment_to(mut srv, conn_id, ps)
             srv.sessions.insert(target_raw, move ps)
+            tr_send_set_passengers_to(mut srv, conn_id, viewer_eid, peid.cast_unsigned())
+            seat_wire_replay_to_viewer(mut srv, conn_raw, target_raw, peid)
+            srv.writer.clear()
+            let _ = send_packet_from_writer(mut srv, conn_id, xb_proto.PLAY_CB_BUNDLE_DELIMITER)
+            return true
         }
     }
+    false
 }
 
 priv fn tr_send_remove_to(mut srv: ServerState, conn_raw: u64, eid: i32) needs { xb_net.NetTransport } {
+    if srv.stage8.tracking.dying.get_view(eid) is .Some(cand) {
+        if s8_dim_to_u8(stage10_player_dim(srv.stage10, conn_raw)) != cand.candidate.dim {
+            return
+        }
+    }
     srv.writer.clear()
     xb_proto.RemoveEntities { entity_ids: [eid] }.encode(mut srv.writer)
     let _ = send_packet_from_writer(mut srv, xb_net.ConnId { raw: conn_raw }, xb_proto.PLAY_CB_REMOVE_ENTITIES)
@@ -541,6 +867,8 @@ priv fn tr_scan_conn(mut srv: ServerState, conn_raw: u64) needs { xb_net.NetTran
     let peid: i32 = -1
     let vd: u8 = 2u8
     let dim: u8 = 0u8
+    let viewer_is_spec = false
+    let viewer_op: u8 = 0u8
     let have = false
     if srv.sessions.get_view(conn_raw) is .Some(s) {
         px = s.x
@@ -548,12 +876,16 @@ priv fn tr_scan_conn(mut srv: ServerState, conn_raw: u64) needs { xb_net.NetTran
         peid = s.entity_id
         vd = player_view_distance(srv, s)
         dim = s8_dim_to_u8(stage10_player_dim(srv.stage10, conn_raw))
+        viewer_is_spec = s.vitals.gamemode == .Spectator
+        viewer_op = if !srv.vanished_players.is_empty() { ac_op_level(srv, s) } else { 0u8 }
         have = true
     }
     if !have {
         return
     }
     srv.stage8.tracking.desired.clear()
+    let to_add = std.mem.replace(mut srv.stage8.tracking.to_add_buf, [])
+    to_add.clear()
     let vdb = vd.to_f64() * 16.0
     let vdb2 = vdb * vdb
     let view_chunks = vd.to_i32()
@@ -576,27 +908,52 @@ priv fn tr_scan_conn(mut srv: ServerState, conn_raw: u64) needs { xb_net.NetTran
                     if cand.kind == TR_KIND_PLAYER && cand.eid == peid {
                         continue
                     }
+                    if !tr_cand_visible_to_viewer(viewer_is_spec, viewer_op, cand) {
+                        let keep = cand.kind == TR_KIND_PLAYER
+                            && tr_is_tracked(srv, conn_raw, cand.eid)
+                            && tr_player_keep_tracked(viewer_is_spec, viewer_op, cand.flags, cand.vanish_see_level)
+                        if !keep {
+                            continue
+                        }
+                    }
                     let dxp = cand.x - px
                     let dzp = cand.z - pz
                     let d2 = dxp * dxp + dzp * dzp
                     if d2 > vdb2 {
                         continue
                     }
-                    let trange = tr_type_range_blocks(srv, cand.type_id)
-                    let lim = if trange < vdb { trange } else { vdb }
+                    let eff = tr_effective_range_blocks(srv, cand.eid, cand.type_id)
+                    if eff <= 0.0 {
+                        continue
+                    }
+                    let lim = if eff < vdb { eff } else { vdb }
                     if d2 > lim * lim {
                         continue
                     }
                     let _ = srv.stage8.tracking.desired.insert(cand.eid)
-                    if !tr_is_tracked(srv, conn_raw, cand.eid) {
-                        tr_send_add(mut srv, conn_raw, cand)
-                        tr_set_insert(mut srv, conn_raw, cand.eid)
+                    if cand.kind != TR_KIND_DYING && !tr_is_tracked(srv, conn_raw, cand.eid) {
+                        to_add.push(cand)
                     }
                 }
                 srv.stage8.tracking.buckets.insert(key, move bucket)
             }
         }
     }
+    if !to_add.is_empty() {
+        let emit_done = std.mem.replace(mut srv.stage8.tracking.emit_done, Set.new())
+        let emit_stack = std.mem.replace(mut srv.stage8.tracking.emit_stack, Set.new())
+        emit_done.clear()
+        emit_stack.clear()
+        for i in 0..to_add.len() {
+            tr_emit_cand_passengers_first(mut srv, conn_raw, peid, to_add[i], mut emit_done, mut emit_stack)
+        }
+        emit_done.clear()
+        emit_stack.clear()
+        srv.stage8.tracking.emit_done = move emit_done
+        srv.stage8.tracking.emit_stack = move emit_stack
+    }
+    to_add.clear()
+    srv.stage8.tracking.to_add_buf = move to_add
     let tmp = std.mem.replace(mut srv.stage8.tracking.tmp_ids, [])
     tmp.clear()
     if srv.stage8.tracking.tracked.get_view(conn_raw) is .Some(set) {
@@ -605,9 +962,27 @@ priv fn tr_scan_conn(mut srv: ServerState, conn_raw: u64) needs { xb_net.NetTran
             tmp.push(iv[i])
         }
     }
+    let has_rel = !srv.stage8.rider_vehicle.is_empty() || !srv.stage8.vehicle_passengers.is_empty()
+    let updated_vids: Vec<u32> = []
     for i in 0..tmp.len() {
         let eid = tmp[i]
         if !srv.stage8.tracking.desired.contains(eid) {
+            if has_rel && eid > 0i32 {
+                if srv.stage8.rider_vehicle.lookup(eid) is .Some(vid) {
+                    let vid_i = vid.cast_signed()
+                    // Clear the rider from a tracked vehicle before the rider's
+                    // RemoveEntities, even when the vehicle is leaving view too.
+                    if vid_i != eid && tr_is_tracked(srv, conn_raw, vid_i) {
+                        if !updated_vids.contains(vid) {
+                            updated_vids.push(vid)
+                            tr_send_remaining_passengers_to(mut srv, conn_raw, peid, vid, eid, true)
+                        }
+                    }
+                }
+                if tr_conn_sees_any_passenger(srv, conn_raw, peid, eid.cast_unsigned(), false) {
+                    tr_send_set_passengers_empty(mut srv, conn_raw, eid)
+                }
+            }
             tr_send_remove_to(mut srv, conn_raw, eid)
             tr_set_remove(mut srv, conn_raw, eid)
         }
@@ -615,16 +990,139 @@ priv fn tr_scan_conn(mut srv: ServerState, conn_raw: u64) needs { xb_net.NetTran
     srv.stage8.tracking.tmp_ids = move tmp
 }
 
+/// The mob has left gameplay but its death sequence has not finished yet.
+pub fn tr_mob_dying(srv: ServerState, eid: u32) -> bool {
+    srv.stage8.tracking.dying.contains(eid.cast_signed())
+}
+
+@derive(Copy)
+priv struct DyingBody {
+    candidate: TrCandidate,
+    y: f64, vx: f64, vy: f64, vz: f64,
+    width: f64, height: f64, yaw: f32, pitch: f32,
+    grounded: bool, no_ai: bool, no_gravity: bool,
+    last_tick: u64, split: Option<S8ExtraEntity>,
+}
+
+priv fn tr_begin_mob_death(
+    mut srv: ServerState, eid: i32, kind: xb_mobs.MobKind, dim: u8, x: f64, y: f64, z: f64,
+) {
+    let spec = xb_mobs.mob_spec(kind)
+    let type_id = s8_entity_type_id(srv.stage8, kind)
+    // Wire lifetime only. No live row, AI, interactions, or second loot event.
+    let no_ai = srv.stage7.entity_no_ai.contains(eid)
+    let no_gravity = s8_mob_no_gravity(srv, eid.cast_unsigned())
+    let end = srv.tick + (TR_DEATH_TICKS - 1u64)
+    srv.stage8.tracking.dying.insert(eid, DyingBody {
+        candidate: TrCandidate { eid, kind: TR_KIND_DYING, type_id, dim, x, z, aux: end, flags: 0u8, vanish_see_level: 0u8 },
+        y, vx: 0.0, vy: 0.0, vz: 0.0, width: spec.width, height: spec.height,
+        yaw: 0.0f32, pitch: 0.0f32, grounded: false, no_ai, no_gravity, last_tick: srv.tick, split: .None,
+    })
+}
+
+priv fn tr_start_slime_death(mut srv: ServerState, e: S8ExtraEntity) needs { xb_net.NetTransport } {
+    let kind = if e.kind == S8_EXTRA_SLIME { xb_mobs.MobKind.Slime } else { xb_mobs.MobKind.MagmaCube }
+    let eid = e.entity_id
+    tr_begin_mob_death(mut srv, eid, kind, e.dim, e.x, e.y, e.z)
+    if srv.stage8.tracking.dying.lookup(eid) is .Some(initial) {
+        let body = initial
+        body.candidate.type_id = s8_extra_type_id(e.kind)
+        body.width = 0.52 * e.size.to_f64()
+        body.height = body.width
+        body.split = .Some(e)
+        body.no_ai = e.no_ai
+        body.grounded = e.on_ground
+        body.vx = e.vx
+        body.vy = e.vy
+        body.vz = e.vz
+        body.yaw = e.yaw
+        body.pitch = e.pitch
+        srv.stage8.tracking.dying.insert(eid, body)
+    }
+    srv.writer.clear()
+    xb_proto.EntityEvent { entity_id: eid, event_id: xb_proto.ENTITY_EVENT_DEATH }.encode(mut srv.writer)
+    tr_broadcast_to_trackers(mut srv, eid, xb_proto.PLAY_CB_ENTITY_EVENT)
+    let data = xb_proto.EntityDataBuilder.new()
+    data.push_float(9u8, 0.0f32)
+    srv.writer.clear()
+    data.finish(eid).encode(mut srv.writer)
+    tr_broadcast_to_trackers(mut srv, eid, xb_proto.PLAY_CB_SET_ENTITY_DATA)
+    s8_extra_slime_drop(mut srv, e)
+    s8_play_mob_sound_at(mut srv, eid.cast_unsigned(), kind, 1u8, e.x, e.y, e.z)
+}
+
+priv fn tr_move_body(mut srv: ServerState, mut body: DyingBody) needs { xb_net.NetTransport } {
+    if body.no_ai || body.last_tick == srv.tick { return }
+    body.last_tick = srv.tick
+    let prev_dim = srv.stage8.phys_dim
+    srv.stage8.phys_dim = body.candidate.dim
+    let c = body.candidate
+    let r = body.width * 0.5
+    let box = xb_math.Aabb.new(c.x - r, body.y, c.z - r, c.x + r, body.y + body.height, c.z + r)
+    let friction = if body.grounded {
+        s8_block_friction(srv, xb_math.floor_f64(c.x), xb_math.floor_f64(body.y - 0.500001), xb_math.floor_f64(c.z)).to_f64()
+    } else { 1.0 }
+    let mv = s8_sweep_aabb_ctx(srv, box, body.vx, body.vy, body.vz, s8_ctx_moving(box.min_y))
+    srv.stage8.phys_dim = prev_dim
+    body.candidate.x += mv.x
+    body.y += mv.y
+    body.candidate.z += mv.z
+    body.grounded = mv.on_ground
+    body.vx = if s8_mth_equal(mv.x, body.vx) { mv.x * friction * 0.91 } else { 0.0 }
+    body.vz = if s8_mth_equal(mv.z, body.vz) { mv.z * friction * 0.91 } else { 0.0 }
+    let gravity = if body.no_gravity { 0.0 } else { 0.08 }
+    body.vy = (mv.y - gravity) * 0.9800000190734863
+    if body.vx.abs() < 0.003 { body.vx = 0.0 }
+    if body.vz.abs() < 0.003 { body.vz = 0.0 }
+    if mv.x != 0.0 || mv.y != 0.0 || mv.z != 0.0 {
+        s8_broadcast_mob_move_sync(mut srv, c.eid.cast_unsigned(), body.candidate.x, body.y, body.candidate.z, body.yaw, body.pitch, body.grounded)
+    }
+}
+
+priv fn tr_tick_mob_deaths(mut srv: ServerState) needs { xb_net.NetTransport } {
+    let i = srv.stage8.tracking.dying.len()
+    while i > 0u64 {
+        i -= 1u64
+        let eid = srv.stage8.tracking.dying.keys_view()[i]
+        let .Some(body) = srv.stage8.tracking.dying.lookup(eid) else { continue }
+        tr_move_body(mut srv, mut body)
+        if srv.tick < body.candidate.aux {
+            srv.stage8.tracking.dying.insert(eid, body)
+            continue
+        }
+        if !srv.play_conns.is_empty() {
+            srv.writer.clear()
+            xb_proto.EntityEvent { entity_id: eid, event_id: TR_EVENT_DEATH_PARTICLES }.encode(mut srv.writer)
+            tr_broadcast_to_trackers(mut srv, eid, xb_proto.PLAY_CB_ENTITY_EVENT)
+            tr_remove_entity(mut srv, eid)
+        }
+        if body.split is .Some(slime) {
+            let parent = slime
+            parent.x = body.candidate.x
+            parent.y = body.y
+            parent.z = body.candidate.z
+            s8_slime_split(mut srv, parent)
+        }
+        let _ = srv.stage8.tracking.dying.remove(eid)
+    }
+}
+
 pub fn entity_tracking_tick(mut srv: ServerState) needs { xb_net.NetTransport } {
+    tr_tick_mob_deaths(mut srv)
+    if srv.stage8.tracking.scan_deferred {
+        tr_reconcile_all_now(mut srv)
+        return
+    }
     if srv.play_conns.is_empty() {
         return
     }
-    if srv.play_conns.len() <= 1u64 && srv.stage8.mobs.is_empty()
+    if srv.play_conns.len() <= 1u64 && srv.stage8.mobs.is_empty() && srv.stage8.tracking.dying.is_empty()
         && srv.stage8.extras.is_empty() && srv.stage8.xp_orbs.is_empty()
         && srv.entities.rows.len() <= srv.play_conns.len()
     {
         return
     }
+    let _ = tr_rel_refresh_watchers(mut srv)
     let periodic = srv.tick > 0u64 && (srv.tick % 3u64) == 0u64
     if !periodic && srv.stage8.tracking.scan_now.is_empty() {
         return
@@ -637,7 +1135,10 @@ pub fn entity_tracking_tick(mut srv: ServerState) needs { xb_net.NetTransport } 
             conns.push(pv[i])
         }
     }
-    tr_build_index(mut srv)
+    if !tr_build_index(mut srv) {
+        srv.stage8.tracking.conn_buf = move conns
+        return
+    }
     for i in 0..conns.len() {
         let cid = conns[i]
         if periodic || srv.stage8.tracking.scan_now.contains(cid) {
@@ -654,7 +1155,7 @@ pub fn tr_reconcile_conn_now(mut srv: ServerState, conn_raw: u64) needs { xb_net
     if srv.play_conns.is_empty() {
         return
     }
-    tr_build_index(mut srv)
+    if !tr_build_index(mut srv) { return }
     tr_scan_conn(mut srv, conn_raw)
     if srv.sessions.get_view(conn_raw).is_some() {
         let _ = srv.stage8.tracking.scan_now.remove(conn_raw)
@@ -662,10 +1163,10 @@ pub fn tr_reconcile_conn_now(mut srv: ServerState, conn_raw: u64) needs { xb_net
 }
 
 pub fn tr_reconcile_all_now(mut srv: ServerState) needs { xb_net.NetTransport } {
-    if srv.play_conns.is_empty() {
+    srv.stage8.tracking.scan_deferred = false
+    if srv.play_conns.is_empty() || !tr_build_index(mut srv) {
         return
     }
-    tr_build_index(mut srv)
     let conns = std.mem.replace(mut srv.stage8.tracking.conn_buf, [])
     conns.clear()
     {
@@ -685,32 +1186,30 @@ pub fn tr_reconcile_all_now(mut srv: ServerState) needs { xb_net.NetTransport } 
 }
 
 pub fn tr_broadcast_to_trackers(mut srv: ServerState, eid: i32, packet_id: i32) needs { xb_net.NetTransport } {
-    if srv.play_conns.is_empty() {
-        return
-    }
-    let buf = std.mem.replace(mut srv.tx_buf, std.bytes.Bytes.new())
-    buf.clear()
-    xb_compat.encode_varint(packet_id.cast_unsigned(), mut buf)
-    buf.push_bytes(srv.writer.view_of())
-    let conns = std.mem.replace(mut srv.stage8.tracking.conn_buf, [])
-    conns.clear()
-    {
-        let pv = srv.play_conns.items_view()
-        for i in 0..pv.len() {
-            conns.push(pv[i])
-        }
-    }
-    for i in 0..conns.len() {
-        let cid = conns[i]
-        if tr_is_tracked(srv, cid, eid) {
-            let _ = send_raw_packet(mut srv, xb_net.ConnId { raw: cid }, buf.view_of())
-        }
-    }
-    srv.stage8.tracking.conn_buf = move conns
-    srv.tx_buf = move buf
+    tr_fanout(mut srv, eid, .None, packet_id, false, false)
+}
+
+pub fn tr_broadcast_move_to_trackers(
+    mut srv: ServerState,
+    eid: i32,
+    target_is_spectator: bool,
+    packet_id: i32,
+) needs { xb_net.NetTransport } {
+    tr_fanout(mut srv, eid, .None, packet_id, true, target_is_spectator)
 }
 
 pub fn tr_broadcast_to_trackers_and_conn(mut srv: ServerState, eid: i32, extra_conn: u64, packet_id: i32) needs { xb_net.NetTransport } {
+    tr_fanout(mut srv, eid, .Some(extra_conn), packet_id, false, false)
+}
+
+priv fn tr_fanout(
+    mut srv: ServerState,
+    eid: i32,
+    extra_conn: Option<u64>,
+    packet_id: i32,
+    is_move: bool,
+    target_is_spectator: bool,
+) needs { xb_net.NetTransport } {
     if srv.play_conns.is_empty() {
         return
     }
@@ -718,6 +1217,13 @@ pub fn tr_broadcast_to_trackers_and_conn(mut srv: ServerState, eid: i32, extra_c
     buf.clear()
     xb_compat.encode_varint(packet_id.cast_unsigned(), mut buf)
     buf.push_bytes(srv.writer.view_of())
+    let target_conn_opt = srv.entity_to_conn.lookup(eid)
+    // A mob's viewers can transfer dimensions before the next tracking scan.
+    let mob_dim: Option<u8> = if srv.stage8.tracking.dying.get_view(eid) is .Some(cand) {
+        .Some(cand.candidate.dim)
+    } else if packet_id == xb_proto.PLAY_CB_SET_ENTITY_DATA && srv.stage8.mobs.contains(eid.cast_unsigned()) {
+        .Some(srv.stage8.entity_dims.lookup(eid) ?? 0u8)
+    } else { .None }
     let conns = std.mem.replace(mut srv.stage8.tracking.conn_buf, [])
     conns.clear()
     {
@@ -728,7 +1234,33 @@ pub fn tr_broadcast_to_trackers_and_conn(mut srv: ServerState, eid: i32, extra_c
     }
     for i in 0..conns.len() {
         let cid = conns[i]
-        if cid == extra_conn || tr_is_tracked(srv, cid, eid) {
+        if extra_conn is .Some(extra) && cid == extra {
+            let _ = send_raw_packet(mut srv, xb_net.ConnId { raw: cid }, buf.view_of())
+        } else if tr_is_tracked(srv, cid, eid) {
+            if mob_dim is .Some(dim) && s8_dim_to_u8(stage10_player_dim(srv.stage10, cid)) != dim {
+                continue
+            }
+            if target_conn_opt is .Some(tc) {
+                // A transfer can precede the next tracker scan. Never send
+                // old-world updates, even while the target session is borrowed.
+                if stage10_player_dim(srv.stage10, cid) != stage10_player_dim(srv.stage10, tc) {
+                    continue
+                }
+                if is_move {
+                    if tc != cid && !tr_player_visible_to_viewer_with_mode(srv, cid, tc, eid, target_is_spectator) {
+                        tr_send_remove_with_relations(mut srv, cid, tr_viewer_eid_of(srv, cid), eid)
+                        continue
+                    }
+                } else if tc != cid && !tr_player_visible_to_conn(srv, cid, tc) {
+                    if tr_player_hidden_force_unpair(srv, cid, tc) {
+                        tr_send_remove_with_relations(mut srv, cid, tr_viewer_eid_of(srv, cid), eid)
+                        continue
+                    }
+                    if packet_id != xb_proto.PLAY_CB_SET_ENTITY_DATA {
+                        continue
+                    }
+                }
+            }
             let _ = send_raw_packet(mut srv, xb_net.ConnId { raw: cid }, buf.view_of())
         }
     }
@@ -766,8 +1298,7 @@ pub fn tr_remove_entity(mut srv: ServerState, eid: i32) needs { xb_net.NetTransp
     for i in 0..conns.len() {
         let cid = conns[i]
         if tr_is_tracked(srv, cid, eid) {
-            tr_send_remove_to(mut srv, cid, eid)
-            tr_set_remove(mut srv, cid, eid)
+            tr_send_remove_with_relations(mut srv, cid, tr_viewer_eid_of(srv, cid), eid)
         }
     }
     srv.stage8.tracking.conn_buf = move conns

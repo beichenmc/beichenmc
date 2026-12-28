@@ -1,0 +1,710 @@
+/// Generic item and component policy for scoped creative mode windows.
+/// Validates player inventory slots (craft result, 2x2 crafting grid, armor,
+/// main inventory, hotbar, offhand), the carried cursor stack, and open
+/// workstation slots against the loaded item registry, default component
+/// table, and explicit allowlist of exact resource IDs.
+namespace xb_server
+
+priv const MWI_MAX_COMPONENT_DEPTH: u32 = 8u32
+
+@derive(Copy, Eq)
+priv enum MwiIdCheck {
+    AllowVanilla
+    AllowListed
+    AllowUnverified
+    Deny
+}
+
+/// Returns canonical `namespace:path` form, or `""` when empty or malformed.
+/// Unnamespaced IDs normalize to `minecraft:<id>`; whitespace, control bytes,
+/// non-ASCII bytes, empty segments, and multiple colons are rejected.
+priv fn mwi_normalize_id(raw: str) -> str {
+    let n = raw.len()
+    if n == 0u64 {
+        return ""
+    }
+    let colon_count: u64 = 0u64
+    let colon_idx: u64 = 0u64
+    for i in 0..n {
+        let b = raw.byte(i)
+        if b <= 0x20u8 || b >= 0x7Fu8 {
+            return ""
+        }
+        if b == ':' {
+            if colon_count == 0u64 {
+                colon_idx = i
+            }
+            colon_count += 1u64
+            if colon_count > 1u64 {
+                return ""
+            }
+        }
+    }
+    if colon_count == 0u64 {
+        return "minecraft:$raw"
+    }
+    if colon_idx == 0u64 || colon_idx + 1u64 >= n {
+        return ""
+    }
+    raw.clone()
+}
+
+priv fn mwi_is_vanilla_id(norm: str) -> bool {
+    norm.starts_with("minecraft:") && norm.len() > 10u64
+}
+
+priv fn mwi_in_allowlist(norm: str, allowed_items: [str]) -> bool {
+    if norm.is_empty() {
+        return false
+    }
+    for i in 0..allowed_items.len() {
+        let entry = mwi_normalize_id(allowed_items[i])
+        if !entry.is_empty() && entry == norm {
+            return true
+        }
+    }
+    false
+}
+
+priv fn mwi_classify_item_id(
+    srv: ServerState,
+    item_id: u32,
+    allowed_items: [str],
+) -> (MwiIdCheck, str) {
+    if item_id == 0u32 {
+        return (.Deny, "")
+    }
+    if srv.item_registry is .Some(reg) {
+        return match reg.by_id(item_id) {
+            .Some(rec) => {
+                let norm = mwi_normalize_id(rec.name.clone())
+                if norm.is_empty() {
+                    (.Deny, "")
+                } else if mwi_in_allowlist(norm, allowed_items) {
+                    (.AllowListed, norm)
+                } else if mwi_is_vanilla_id(norm) {
+                    (.AllowVanilla, norm)
+                } else {
+                    (.Deny, norm)
+                }
+            },
+            .None => (.Deny, ""),
+        }
+    }
+    // Registry is not loaded: preserve unresolvable IDs outside the fallback
+    // table so legitimate vanilla items are not stripped unintentionally.
+    let norm = mwi_normalize_id(item_name_by_id(srv, item_id))
+    if !norm.is_empty() {
+        if mwi_in_allowlist(norm, allowed_items) {
+            (.AllowListed, norm)
+        } else if mwi_is_vanilla_id(norm) {
+            (.AllowVanilla, norm)
+        } else {
+            (.Deny, norm)
+        }
+    } else {
+        (.AllowUnverified, "")
+    }
+}
+
+priv fn mwi_classify_item_name(
+    srv: ServerState,
+    raw_name: str,
+    allowed_items: [str],
+) -> (MwiIdCheck, str, Option<u32>) {
+    let norm = mwi_normalize_id(raw_name)
+    if norm.is_empty() {
+        return (.Deny, "", .None)
+    }
+    if srv.item_registry is .Some(reg) {
+        return match reg.id_by_name(norm) {
+            .Some(nid) => {
+                if mwi_in_allowlist(norm, allowed_items) {
+                    (.AllowListed, norm, .Some(nid))
+                } else if mwi_is_vanilla_id(norm) {
+                    (.AllowVanilla, norm, .Some(nid))
+                } else {
+                    (.Deny, norm, .Some(nid))
+                }
+            },
+            .None => (.Deny, norm, .None),
+        }
+    }
+    let nid_opt = resolve_item_id(srv, norm)
+    if mwi_in_allowlist(norm, allowed_items) {
+        (.AllowListed, norm, nid_opt)
+    } else if mwi_is_vanilla_id(norm) {
+        (.AllowVanilla, norm, nid_opt)
+    } else {
+        (.Deny, norm, nid_opt)
+    }
+}
+
+priv fn mwi_component_eq_default(
+    defaults: Option<view xb_nbt.NbtCompound>,
+    raw_key: str,
+    norm_key: str,
+    val: view xb_nbt.NbtTag,
+) -> bool {
+    let .Some(defs) = defaults else {
+        return false
+    }
+    match defs.get_view(raw_key) {
+        .Some(dv) => xb_nbt.eq_tag(val, dv),
+        .None => match defs.get_view(norm_key) {
+            .Some(dv) => xb_nbt.eq_tag(val, dv),
+            .None => false,
+        },
+    }
+}
+
+priv fn mwi_ref_id_allowed(
+    raw: str,
+    item_norm: str,
+    allowed_items: [str],
+) -> bool {
+    let norm = mwi_normalize_id(raw)
+    if norm.is_empty() {
+        return false
+    }
+    mwi_is_vanilla_id(norm)
+        || (!item_norm.is_empty() && norm == item_norm)
+        || mwi_in_allowlist(norm, allowed_items)
+}
+
+priv fn mwi_model_id_allowed(
+    raw_model: str,
+    item_norm: str,
+    allowlisted: bool,
+    defaults: Option<view xb_nbt.NbtCompound>,
+    raw_key: str,
+    norm_key: str,
+    val: view xb_nbt.NbtTag,
+    allowed_items: [str],
+) -> bool {
+    let model_norm = mwi_normalize_id(raw_model)
+    if model_norm.is_empty() {
+        return false
+    }
+    if mwi_component_eq_default(defaults, raw_key, norm_key, val)
+        && (allowlisted || mwi_is_vanilla_id(model_norm))
+    {
+        return true
+    }
+    if !item_norm.is_empty() && model_norm == item_norm {
+        return true
+    }
+    if mwi_in_allowlist(model_norm, allowed_items) {
+        return true
+    }
+    allowlisted && mwi_is_vanilla_id(model_norm)
+}
+
+priv fn mwi_check_defaults_only(
+    defaults: Option<view xb_nbt.NbtCompound>,
+    item_norm: str,
+    allowlisted: bool,
+    allowed_items: [str],
+) -> bool {
+    let .Some(defs) = defaults else {
+        return true
+    }
+    if !allowlisted {
+        if defs.contains("minecraft:custom_data") || defs.contains("minecraft:custom_model_data") {
+            return false
+        }
+    }
+    if defs.get_view("minecraft:item_model") is .Some(dv) {
+        match dv {
+            xb_nbt.NbtTag.String(ms) => {
+                let mn = mwi_normalize_id(ms.clone())
+                if mn.is_empty() {
+                    return false
+                }
+                if !allowlisted
+                    && !mwi_is_vanilla_id(mn)
+                    && (item_norm.is_empty() || mn != item_norm)
+                    && !mwi_in_allowlist(mn, allowed_items)
+                {
+                    return false
+                }
+            },
+            _ => return false,
+        }
+    }
+    true
+}
+
+priv fn mwi_check_opt_str_ref(
+    c: view xb_nbt.NbtCompound,
+    field: str,
+    item_norm: str,
+    allowed_items: [str],
+) -> bool {
+    if c.get_view(field) is .Some(t) {
+        return match t {
+            xb_nbt.NbtTag.String(s) => mwi_ref_id_allowed(s.clone(), item_norm, allowed_items),
+            _ => false,
+        }
+    }
+    true
+}
+
+priv fn mwi_check_equippable_tag(
+    tag: view xb_nbt.NbtTag,
+    item_norm: str,
+    allowed_items: [str],
+) -> bool {
+    let xb_nbt.NbtTag.Compound(c) = tag else {
+        return false
+    }
+    if !mwi_check_opt_str_ref(c, "asset_id", item_norm, allowed_items) {
+        return false
+    }
+    if !mwi_check_opt_str_ref(c, "model", item_norm, allowed_items) {
+        return false
+    }
+    if !mwi_check_opt_str_ref(c, "camera_overlay", item_norm, allowed_items) {
+        return false
+    }
+    if c.get_view("equip_sound") is .Some(es) {
+        match es {
+            xb_nbt.NbtTag.String(s) => {
+                if !mwi_ref_id_allowed(s.clone(), item_norm, allowed_items) {
+                    return false
+                }
+            },
+            xb_nbt.NbtTag.Compound(sc) => {
+                if !mwi_check_opt_str_ref(sc, "sound_id", item_norm, allowed_items) {
+                    return false
+                }
+            },
+            _ => return false,
+        }
+    }
+    true
+}
+
+priv fn mwi_check_trim_tag(
+    tag: view xb_nbt.NbtTag,
+    item_norm: str,
+    allowed_items: [str],
+) -> bool {
+    let xb_nbt.NbtTag.Compound(c) = tag else {
+        return false
+    }
+    mwi_check_opt_str_ref(c, "pattern", item_norm, allowed_items)
+        && mwi_check_opt_str_ref(c, "material", item_norm, allowed_items)
+}
+
+priv fn mwi_check_bucket_entity_data(
+    tag: view xb_nbt.NbtTag,
+    item_norm: str,
+    allowed_items: [str],
+) -> bool {
+    let xb_nbt.NbtTag.Compound(c) = tag else {
+        return false
+    }
+    mwi_check_opt_str_ref(c, "id", item_norm, allowed_items)
+}
+
+priv fn mwi_check_attr_modifier_list(
+    list: view xb_nbt.NbtList,
+    item_norm: str,
+    allowed_items: [str],
+) -> bool {
+    for i in 0..list.len() {
+        if list.get_view(i) is .Some(xb_nbt.NbtTag.Compound(mc)) {
+            if !mwi_check_opt_str_ref(mc, "id", item_norm, allowed_items) {
+                return false
+            }
+            if !mwi_check_opt_str_ref(mc, "type", item_norm, allowed_items) {
+                return false
+            }
+        }
+    }
+    true
+}
+
+priv fn mwi_check_attribute_modifiers(
+    tag: view xb_nbt.NbtTag,
+    item_norm: str,
+    allowed_items: [str],
+) -> bool {
+    match tag {
+        xb_nbt.NbtTag.List(list) => mwi_check_attr_modifier_list(list, item_norm, allowed_items),
+        xb_nbt.NbtTag.Compound(c) => match c.get_view("modifiers") {
+            .Some(xb_nbt.NbtTag.List(list)) => mwi_check_attr_modifier_list(list, item_norm, allowed_items),
+            .Some(_) => false,
+            .None => true,
+        },
+        _ => false,
+    }
+}
+
+priv fn mwi_check_container_tag(
+    srv: ServerState,
+    tag: view xb_nbt.NbtTag,
+    allowed_items: [str],
+    depth: u32,
+) -> bool {
+    let xb_nbt.NbtTag.List(list) = tag else {
+        return false
+    }
+    for i in 0..list.len() {
+        let .Some(xb_nbt.NbtTag.Compound(entry)) = list.get_view(i) else {
+            return false
+        }
+        if entry.get_view("item") is .Some(it) {
+            let xb_nbt.NbtTag.Compound(ic) = it else {
+                return false
+            }
+            if !mwi_check_nested_item_compound(srv, ic, allowed_items, depth + 1u32) {
+                return false
+            }
+        } else if entry.contains("id") {
+            if !mwi_check_nested_item_compound(srv, entry, allowed_items, depth + 1u32) {
+                return false
+            }
+        } else {
+            return false
+        }
+    }
+    true
+}
+
+priv fn mwi_check_item_list_tag(
+    srv: ServerState,
+    tag: view xb_nbt.NbtTag,
+    allowed_items: [str],
+    depth: u32,
+) -> bool {
+    let xb_nbt.NbtTag.List(list) = tag else {
+        return false
+    }
+    for i in 0..list.len() {
+        let .Some(xb_nbt.NbtTag.Compound(ic)) = list.get_view(i) else {
+            return false
+        }
+        if !mwi_check_nested_item_compound(srv, ic, allowed_items, depth + 1u32) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn mwi_check_use_remainder_tag(
+    srv: ServerState,
+    tag: view xb_nbt.NbtTag,
+    allowed_items: [str],
+    depth: u32,
+) -> bool {
+    if depth >= MWI_MAX_COMPONENT_DEPTH {
+        return false
+    }
+    match tag {
+        xb_nbt.NbtTag.Compound(ic) => mwi_check_nested_item_compound(srv, ic, allowed_items, depth + 1u32),
+        xb_nbt.NbtTag.String(rs) => {
+            let (cls, rn, nid_opt) = mwi_classify_item_name(srv, rs.clone(), allowed_items)
+            if cls == .Deny {
+                return false
+            }
+            let defaults: Option<view xb_nbt.NbtCompound> = match nid_opt {
+                .Some(nid) => srv.item_components.get_view(nid.to_u64()),
+                .None => .None,
+            }
+            mwi_check_defaults_only(defaults, rn, cls == .AllowListed, allowed_items)
+        },
+        _ => false,
+    }
+}
+
+priv fn mwi_check_nested_item_compound(
+    srv: ServerState,
+    ic: view xb_nbt.NbtCompound,
+    allowed_items: [str],
+    depth: u32,
+) -> bool {
+    if depth >= MWI_MAX_COMPONENT_DEPTH {
+        return false
+    }
+    let .Some(xb_nbt.NbtTag.String(raw_id)) = ic.get_view("id") else {
+        return false
+    }
+    let (cls, item_norm, nested_id_opt) = mwi_classify_item_name(srv, raw_id.clone(), allowed_items)
+    if cls == .Deny {
+        return false
+    }
+    let allowlisted = cls == .AllowListed
+    let defaults: Option<view xb_nbt.NbtCompound> = match nested_id_opt {
+        .Some(nid) => srv.item_components.get_view(nid.to_u64()),
+        .None => .None,
+    }
+    match ic.get_view("components") {
+        .Some(xb_nbt.NbtTag.Compound(nc)) => {
+            mwi_check_components_compound(srv, nc, defaults, item_norm, allowlisted, allowed_items, depth)
+        },
+        .Some(_) => false,
+        .None => mwi_check_defaults_only(defaults, item_norm, allowlisted, allowed_items),
+    }
+}
+
+priv fn mwi_check_components_compound(
+    srv: ServerState,
+    comps: view xb_nbt.NbtCompound,
+    defaults: Option<view xb_nbt.NbtCompound>,
+    item_norm: str,
+    allowlisted: bool,
+    allowed_items: [str],
+    depth: u32,
+) -> bool {
+    if comps.is_empty() {
+        return mwi_check_defaults_only(defaults, item_norm, allowlisted, allowed_items)
+    }
+    let saw_item_model = false
+    let keys = comps.keys_view()
+    for i in 0..keys.len() {
+        let raw_key = keys[i]
+        let norm_key = mwi_normalize_id(raw_key)
+        if norm_key.is_empty() {
+            return false
+        }
+        let .Some(val) = comps.get_view(raw_key) else {
+            continue
+        }
+        if !mwi_is_vanilla_id(norm_key) {
+            if !(allowlisted && mwi_component_eq_default(defaults, raw_key, norm_key, val)) {
+                return false
+            }
+            continue
+        }
+        if norm_key == "minecraft:item_model" {
+            saw_item_model = true
+            let ok = match val {
+                xb_nbt.NbtTag.String(ms) => mwi_model_id_allowed(
+                    ms.clone(),
+                    item_norm,
+                    allowlisted,
+                    defaults,
+                    raw_key,
+                    norm_key,
+                    val,
+                    allowed_items,
+                ),
+                _ => false,
+            }
+            if !ok {
+                return false
+            }
+        } else if norm_key == "minecraft:custom_model_data" || norm_key == "minecraft:custom_data" {
+            if !allowlisted {
+                return false
+            }
+        } else if norm_key == "minecraft:entity_data" || norm_key == "minecraft:block_entity_data" {
+            if !allowlisted && !mwi_component_eq_default(defaults, raw_key, norm_key, val) {
+                return false
+            }
+        } else if norm_key == "minecraft:equippable" {
+            if !mwi_component_eq_default(defaults, raw_key, norm_key, val)
+                && !mwi_check_equippable_tag(val, item_norm, allowed_items)
+            {
+                return false
+            }
+        } else if norm_key == "minecraft:trim" {
+            if !mwi_component_eq_default(defaults, raw_key, norm_key, val)
+                && !mwi_check_trim_tag(val, item_norm, allowed_items)
+            {
+                return false
+            }
+        } else if norm_key == "minecraft:bucket_entity_data" {
+            if !mwi_component_eq_default(defaults, raw_key, norm_key, val)
+                && !mwi_check_bucket_entity_data(val, item_norm, allowed_items)
+            {
+                return false
+            }
+        } else if norm_key == "minecraft:attribute_modifiers" {
+            if !mwi_component_eq_default(defaults, raw_key, norm_key, val)
+                && !mwi_check_attribute_modifiers(val, item_norm, allowed_items)
+            {
+                return false
+            }
+        } else if norm_key == "minecraft:container" {
+            if !mwi_component_eq_default(defaults, raw_key, norm_key, val)
+                && !mwi_check_container_tag(srv, val, allowed_items, depth)
+            {
+                return false
+            }
+        } else if norm_key == "minecraft:bundle_contents" || norm_key == "minecraft:charged_projectiles" {
+            if !mwi_component_eq_default(defaults, raw_key, norm_key, val)
+                && !mwi_check_item_list_tag(srv, val, allowed_items, depth)
+            {
+                return false
+            }
+        } else if norm_key == "minecraft:use_remainder" {
+            if !mwi_component_eq_default(defaults, raw_key, norm_key, val)
+                && !mwi_check_use_remainder_tag(srv, val, allowed_items, depth)
+            {
+                return false
+            }
+        }
+    }
+    if saw_item_model {
+        if !allowlisted {
+            if defaults is .Some(defs) {
+                if defs.contains("minecraft:custom_data") || defs.contains("minecraft:custom_model_data") {
+                    return false
+                }
+            }
+        }
+        return true
+    }
+    mwi_check_defaults_only(defaults, item_norm, allowlisted, allowed_items)
+}
+
+/// Returns `true` when `stack` is allowed during or after a scoped creative window.
+/// Note: `xb_menu.ItemStack` is the server's actual stack type (no `xb_item` package exists).
+/// When `srv.item_registry` is `.None`, IDs outside the fallback table are kept unless
+/// their components fail validation, avoiding unintended removal of vanilla items.
+pub fn mode_window_item_allowed(
+    srv: ServerState,
+    stack: xb_menu.ItemStack,
+    allowed_items: [str],
+) -> bool {
+    if xb_menu.is_empty(stack) {
+        return true
+    }
+    let (cls, item_norm) = mwi_classify_item_id(srv, stack.item_id, allowed_items)
+    if cls == .Deny {
+        return false
+    }
+    let allowlisted = cls == .AllowListed
+    let defaults = srv.item_components.get_view(stack.item_id.to_u64())
+    mwi_check_components_compound(srv, stack.components, defaults, item_norm, allowlisted, allowed_items, 0u32)
+}
+
+priv fn mwi_sweep_stack(
+    srv: ServerState,
+    mut stack: xb_menu.ItemStack,
+    allowed_items: [str],
+) -> bool {
+    if xb_menu.is_empty(stack) {
+        return false
+    }
+    if mode_window_item_allowed(srv, stack, allowed_items) {
+        return false
+    }
+    xb_menu.clear_stack(mut stack)
+    true
+}
+
+priv fn mwi_sweep_workstations(
+    mut srv: ServerState,
+    conn_raw: u64,
+    allowed_items: [str],
+) -> bool {
+    let changed = false
+    if srv.craft_tables.contains(conn_raw) {
+        if srv.craft_tables.remove(conn_raw) is .Some(ct) {
+            let grid_changed = false
+            for gi in 0..ct.grid.len() {
+                if mwi_sweep_stack(srv, mut ct.grid[gi], allowed_items) {
+                    grid_changed = true
+                    changed = true
+                }
+            }
+            if grid_changed && !xb_menu.is_empty(ct.result) {
+                xb_menu.clear_stack(mut ct.result)
+                changed = true
+            } else if mwi_sweep_stack(srv, mut ct.result, allowed_items) {
+                changed = true
+            }
+            srv.craft_tables.insert(conn_raw, move ct)
+        }
+    }
+    if srv.anvils.contains(conn_raw) {
+        if srv.anvils.remove(conn_raw) is .Some(an) {
+            if mwi_sweep_stack(srv, mut an.left, allowed_items) {
+                changed = true
+            }
+            if mwi_sweep_stack(srv, mut an.right, allowed_items) {
+                changed = true
+            }
+            srv.anvils.insert(conn_raw, move an)
+        }
+    }
+    if srv.enchant_sessions.contains(conn_raw) {
+        if srv.enchant_sessions.remove(conn_raw) is .Some(es) {
+            if mwi_sweep_stack(srv, mut es.item, allowed_items) {
+                changed = true
+            }
+            if mwi_sweep_stack(srv, mut es.lapis, allowed_items) {
+                changed = true
+            }
+            srv.enchant_sessions.insert(conn_raw, move es)
+        }
+    }
+    if srv.stonecutter_sessions.contains(conn_raw) {
+        if srv.stonecutter_sessions.remove(conn_raw) is .Some(sc) {
+            if mwi_sweep_stack(srv, mut sc.input, allowed_items) {
+                changed = true
+            }
+            srv.stonecutter_sessions.insert(conn_raw, move sc)
+        }
+    }
+    if srv.grindstone_sessions.contains(conn_raw) {
+        if srv.grindstone_sessions.remove(conn_raw) is .Some(gs) {
+            if mwi_sweep_stack(srv, mut gs.top, allowed_items) {
+                changed = true
+            }
+            if mwi_sweep_stack(srv, mut gs.bottom, allowed_items) {
+                changed = true
+            }
+            srv.grindstone_sessions.insert(conn_raw, move gs)
+        }
+    }
+    changed
+}
+
+/// Sweeps every player inventory slot (craft result `0`, 2x2 crafting grid `1..=4`,
+/// armor `5..=8`, main `9..=35`, hotbar `36..=44`, offhand `45`), the carried cursor
+/// stack, and any open workstation slots owned by `s.conn_id.raw`.
+/// Returns `true` when any slot or cursor stack was cleared.
+pub fn mode_window_sweep(
+    mut srv: ServerState,
+    mut s: Session,
+    allowed_items: [str],
+) -> bool {
+    let inv_changed = false
+    let sel_idx = xb_menu.selected_slot_index(s.inventory)
+    let active_slot = if s.use_item_hand == 1 {
+        xb_menu.SLOT_OFFHAND
+    } else {
+        s.use_item_slot.to_u64()
+    }
+    let cleared_active = false
+    for i in 0..s.inventory.slots.len() {
+        if mwi_sweep_stack(srv, mut s.inventory.slots[i], allowed_items) {
+            inv_changed = true
+            if i == active_slot || (s.use_item_hand != 1 && i == sel_idx) {
+                cleared_active = true
+            }
+        }
+    }
+    if mwi_sweep_stack(srv, mut s.inventory.cursor, allowed_items) {
+        inv_changed = true
+        s.inventory.quickcraft_type = 0
+        s.inventory.quickcraft_status = 0
+        s.inventory.quickcraft_slots.clear()
+    }
+    if cleared_active && (s.is_using_item || s.shield_blocking) {
+        s.is_using_item = false
+        s.shield_blocking = false
+        s.use_item_ticks_remaining = 0
+        s.use_item_elapsed = 0
+    }
+    if inv_changed {
+        let _ = xb_menu.bump_state(mut s.inventory)
+    }
+    let ws_changed = mwi_sweep_workstations(mut srv, s.conn_id.raw, allowed_items)
+    inv_changed || ws_changed
+}

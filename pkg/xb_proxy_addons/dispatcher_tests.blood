@@ -1,0 +1,619 @@
+/// Parity tests for proxy command dispatch, aliases, permissions ranking,
+/// typed moderation verbs, skin command syntax and role gating, and PlHide filtering.
+namespace xb_proxy_addons
+
+test "proxy command names match Rust PROXY_COMMANDS plus proxy aliases without auth hijacking" {
+    let expected = [
+        "server", "hub", "lobby", "glist", "list", "help", "viaver", "viaversion", "vvbukkit",
+        "find", "send", "alert", "proxy", "velocity", "skin",
+        "ban", "tempban", "ipban", "banip", "tempipban", "mute", "tempmute",
+        "warn", "tempwarn", "kick", "unban", "unipban", "pardon", "unmute", "unwarn",
+        "check", "baninfo", "history", "warns", "banlist", "alts",
+        "note", "notes", "delnote", "change-reason", "changereason",
+    ]
+    for i in 0..expected.len() {
+        assert is_proxy_command(expected[i])
+    }
+    assert is_proxy_command("/advancedban:banip")
+    assert is_proxy_command("beichen:viaversion")
+    assert is_proxy_command("velocity:glist")
+    assert !is_proxy_command("stop")
+    assert !is_proxy_command("end")
+    assert !is_proxy_command("shutdown")
+    assert !is_proxy_command("beichen:stop")
+    assert !is_proxy_command("reload")
+    assert !is_proxy_command("login")
+    assert !is_proxy_command("register")
+    assert !is_proxy_command("beichenauth")
+}
+
+test "server, hub, glist, send, and find preserve canonical casing and truthful responses" {
+    let player_ctx = CommandContext {
+        sender: "Alice",
+        is_console: false,
+        current_server: "Lobby",
+        servers: ["Lobby", "Survival"],
+        players: ["Alice", "Bob"],
+        via_min: 763,
+        via_max: 779,
+    }
+    let bare = dispatch("/server", player_ctx)
+    assert bare.handled && bare.switch_target == "" && bare.reply.len() == 2
+    assert bare.reply[0u64].contains("Lobby") && bare.reply[1u64].contains("Survival")
+
+    let same = dispatch("/server lobby", player_ctx)
+    assert same.handled && same.switch_target == "" && same.reply[0u64].contains("already connected to Lobby")
+
+    let sw = dispatch("/beichen:server\tsurvival", player_ctx)
+    assert sw.handled && sw.switch_target == "Survival" && sw.reply[0u64].contains("Survival")
+
+    let unk = dispatch("/server nope", player_ctx)
+    assert unk.handled && unk.switch_target == "" && unk.reply[0u64].contains("nope")
+
+    let dup_hub_ctx = CommandContext {
+        sender: "Alice",
+        is_console: false,
+        current_server: "other",
+        servers: ["hub", "HUB"],
+        players: ["Alice"],
+        via_min: 763,
+        via_max: 779,
+    }
+    assert !dispatch("/hub", dup_hub_ctx).handled
+
+    let gl_all = dispatch("/glist all", player_ctx)
+    assert gl_all.handled && gl_all.reply[0u64].contains("(2)") && gl_all.reply[0u64].contains("Bob")
+    let gl_unk = dispatch("/glist nope", player_ctx)
+    assert gl_unk.handled && gl_unk.reply[0u64].contains("Unknown server: nope")
+    let gl_scoped = dispatch("/glist survival", player_ctx)
+    assert gl_scoped.handled && gl_scoped.reply[0u64].contains("Survival") && gl_scoped.reply[0u64].contains("unavailable")
+
+    let send_ok = dispatch("/send ALL survival", player_ctx)
+    assert send_ok.handled && send_ok.send_target == "all" && send_ok.send_server == "Survival"
+    let send_player = dispatch("/send bob lobby", player_ctx)
+    assert send_player.handled && send_player.send_target == "Bob" && send_player.send_server == "Lobby"
+
+    let found = dispatch("/find bob", player_ctx)
+    assert found.handled && found.reply[0u64].contains("Bob") && found.reply[0u64].contains("online")
+    let missing = dispatch("/find Ghost", player_ctx)
+    assert missing.handled && missing.reply[0u64].contains("not online")
+}
+
+test "viaver aliases, velocity/proxy, skin, and moderation aliases handle modes truthfully" {
+    let ctx = CommandContext {
+        sender: "Staff",
+        is_console: false,
+        current_server: "Lobby",
+        servers: ["Lobby", "Survival"],
+        players: ["Staff", "OldClient"],
+        via_min: 763,
+        via_max: 779,
+    }
+    let aliases = ["viaver", "viaversion", "vvbukkit"]
+    for i in 0..aliases.len() {
+        let a = aliases[i]
+        let bare = dispatch("/$a", ctx)
+        assert bare.handled && bare.reply.len() == 2 && bare.reply[0u64].contains("/$a list")
+        let bad_sub = dispatch("/$a bogus", ctx)
+        assert bad_sub.handled && bad_sub.reply[0u64].contains("Usage: /$a list")
+        let bad_srv = dispatch("/$a list nope", ctx)
+        assert bad_srv.handled && bad_srv.reply[0u64].contains("Unknown server: nope")
+        let list_all = dispatch("/$a list", ctx)
+        assert list_all.handled && list_all.reply[1u64].contains("OldClient") && list_all.reply[1u64].contains("unavailable")
+        let list_srv = dispatch("/$a list survival", ctx)
+        assert list_srv.handled && list_srv.reply[1u64].contains("Survival")
+    }
+
+    let p_status = dispatch("/proxy", ctx)
+    assert p_status.handled && p_status.show_status && !p_status.reload && !p_status.stop && p_status.reply.len() == 0u64
+    let p_status_sub = dispatch("/proxy status", ctx)
+    assert p_status_sub.handled && p_status_sub.show_status && !p_status_sub.reload && !p_status_sub.stop && p_status_sub.reply.len() == 0u64
+    let v_status = dispatch("/velocity STATUS", ctx)
+    assert v_status.handled && v_status.show_status && !v_status.reload && !v_status.stop && v_status.reply.len() == 0u64
+    let v_info = dispatch("/velocity info", ctx)
+    assert v_info.handled && !v_info.show_status && !v_info.reload && v_info.reply[0u64].contains("763..=779")
+    assert v_info.reply[0u64].contains("servers: 2") && v_info.reply[0u64].contains("players: 2")
+    let v_ver = dispatch("/proxy version", ctx)
+    assert v_ver.handled && !v_ver.show_status && !v_ver.reload && v_ver.reply[0u64].contains("763..=779")
+    let v_reload = dispatch("/velocity reload", ctx)
+    assert v_reload.handled && v_reload.reload && !v_reload.show_status && !v_reload.stop && v_reload.reply.len() == 0u64
+    let p_proxy_reload = dispatch("/beichen:proxy RELOAD", ctx)
+    assert p_proxy_reload.handled && p_proxy_reload.reload && !p_proxy_reload.show_status && !p_proxy_reload.stop && p_proxy_reload.reply.len() == 0u64
+    let v_bad = dispatch("/velocity bogus", ctx)
+    assert v_bad.handled && !v_bad.reload && !v_bad.show_status && v_bad.reply[0u64].contains("Usage: /velocity")
+    assert v_bad.reply[0u64].contains("[status|info|version|reload]")
+
+    let p_reload = dispatch("/reload", ctx)
+    assert !p_reload.handled && !p_reload.reload && !p_reload.show_status && !p_reload.stop
+    let p_ns_reload = dispatch("/beichen:reload", ctx)
+    assert !p_ns_reload.handled && !p_ns_reload.reload && !p_ns_reload.show_status && !p_ns_reload.stop
+    let con_ctx = CommandContext {
+        sender: "CONSOLE",
+        is_console: true,
+        current_server: "Lobby",
+        servers: ["Lobby"],
+        players: [],
+        via_min: 763,
+        via_max: 779,
+    }
+    let c_reload = dispatch("reload", con_ctx)
+    assert c_reload.handled && c_reload.reload && !c_reload.show_status && !c_reload.stop && c_reload.reply.len() == 0u64
+    let c_ns_reload = dispatch("beichen:reload", con_ctx)
+    assert c_ns_reload.handled && c_ns_reload.reload && !c_ns_reload.show_status && !c_ns_reload.stop && c_ns_reload.reply.len() == 0u64
+    let c_help = dispatch("?", con_ctx)
+    assert c_help.handled && c_help.reply.len() == 3u64
+    assert c_help.reply[0u64].contains("/send <player|all> <server>") && c_help.reply[0u64].contains("/skin <set|clear|refresh> <player>")
+    assert c_help.reply[1u64].contains("/tempipban") && c_help.reply[1u64].contains("/tempwarn") && c_help.reply[1u64].contains("/unwarn")
+    assert c_help.reply[1u64].contains("/warns") && c_help.reply[1u64].contains("/banlist") && c_help.reply[1u64].contains("/alts")
+    assert c_help.reply[1u64].contains("/note") && c_help.reply[1u64].contains("/notes") && c_help.reply[1u64].contains("/delnote")
+    assert c_help.reply[1u64].contains("/change-reason") && c_help.reply[1u64].contains("/changereason")
+    assert c_help.reply[2u64].contains("reload") && c_help.reply[2u64].contains("?")
+    let p_qmark = dispatch("/?", ctx)
+    assert !p_qmark.handled && !p_qmark.reload && !p_qmark.show_status
+    let p_help = dispatch("/help", ctx)
+    assert p_help.handled && p_help.reply.len() == 2u64
+    assert p_help.reply[0u64].contains("/send <player|all|current>") && p_help.reply[0u64].contains("/skin [clear|reset|refresh|update|url|set|<name>]")
+    assert p_help.reply[1u64].contains("/tempipban") && p_help.reply[1u64].contains("/changereason")
+    let c_skin = dispatch("skin", con_ctx)
+    assert c_skin.handled && !c_skin.refresh_skin && c_skin.skin_op == "" && c_skin.reply[0u64].contains("Usage: /skin set")
+
+    let r_banip = dispatch("/advancedban:banip -s 198.51.100.7 evasion", ctx)
+    assert r_banip.handled && r_banip.mod_action == "ipban" && r_banip.broadcast == ""
+    assert r_banip.staff_notify_msg.contains("[silent]")
+    let r_unipban = dispatch("/unipban 198.51.100.7", ctx)
+    assert r_unipban.handled && r_unipban.mod_action == "unban"
+    let r_baninfo = dispatch("/baninfo Bob", ctx)
+    assert r_baninfo.handled && r_baninfo.mod_action == "check"
+    let r_bad_dur = dispatch("/tempban Bob bogus reason", ctx)
+    assert r_bad_dur.handled && !r_bad_dur.reply[0u64].contains("`") && r_bad_dur.mod_action == ""
+}
+
+test "extended moderation verbs emit typed routes and reject malformed inputs" {
+    let ctx = CommandContext {
+        sender: "Staff",
+        is_console: false,
+        current_server: "Lobby",
+        servers: ["Lobby", "Survival"],
+        players: ["Staff", "Bob"],
+        via_min: 763,
+        via_max: 779,
+    }
+    let con_ctx = CommandContext {
+        sender: "CONSOLE",
+        is_console: true,
+        current_server: "Lobby",
+        servers: ["Lobby"],
+        players: ["Bob"],
+        via_min: 763,
+        via_max: 779,
+    }
+    let verbs = ["tempipban", "tempwarn", "unwarn", "warns", "banlist", "alts", "note", "notes", "delnote", "changereason"]
+    for i in 0..verbs.len() {
+        assert !is_unsupported_mod_command(verbs[i])
+    }
+
+    let r_tip = dispatch("/tempipban -s 198.51.100.0/24 2h evasion ring", ctx)
+    assert r_tip.handled && r_tip.mod_action == "tempipban" && r_tip.mod_target == "198.51.100.0/24"
+    assert r_tip.mod_duration_ms == 7_200_000i64 && r_tip.mod_reason == "evasion ring"
+    assert r_tip.broadcast == "" && r_tip.staff_notify_perm == "ab.notify.tempipban" && r_tip.staff_notify_msg.contains("[silent]")
+    assert !dispatch("/tempipban 198.51.100.7", ctx).mod_action.contains("temp")
+    let r_tip_bad_cidr = dispatch("/tempipban 198.51.100.0/99 2h bad", ctx)
+    assert r_tip_bad_cidr.handled && r_tip_bad_cidr.mod_action == "" && r_tip_bad_cidr.reply[0u64].contains("Invalid IP or CIDR")
+    let r_tip_bad_ip = dispatch("/tempipban 999.0.0.1 2h bad", ctx)
+    assert r_tip_bad_ip.handled && r_tip_bad_ip.mod_action == "" && r_tip_bad_ip.reply[0u64].contains("Invalid IP or CIDR")
+    let r_tip_bad_dur = dispatch("/tempipban Bob nope bad", ctx)
+    assert r_tip_bad_dur.handled && r_tip_bad_dur.mod_action == "" && r_tip_bad_dur.reply[0u64].contains("Invalid duration")
+    let r_tip_s1 = dispatch("/tempipban Bob -s 10m alt", ctx)
+    assert r_tip_s1.handled && r_tip_s1.mod_action == "tempipban" && r_tip_s1.mod_target == "Bob" && r_tip_s1.staff_notify_msg.contains("[silent]")
+
+    let r_tw = dispatch("/tempwarn -s Bob 30m watch spam", ctx)
+    assert r_tw.handled && r_tw.mod_action == "tempwarn" && r_tw.mod_target == "Bob"
+    assert r_tw.mod_duration_ms == 1_800_000i64 && r_tw.mod_reason == "watch spam"
+    assert r_tw.notify_target == "Bob" && r_tw.broadcast == "" && r_tw.staff_notify_perm == "ab.notify.tempwarn"
+    assert r_tw.staff_notify_msg.contains("[silent]")
+    let r_tw_def = dispatch("/tempwarn Bob 10m", ctx)
+    assert r_tw_def.handled && r_tw_def.mod_action == "tempwarn" && r_tw_def.mod_reason.len() > 0u64
+    let r_tw_bad = dispatch("/tempwarn Bob", ctx)
+    assert r_tw_bad.handled && r_tw_bad.mod_action == "" && r_tw_bad.reply[0u64].contains("Usage: /tempwarn")
+    let r_tw_dur = dispatch("/tempwarn Bob 0s bad", ctx)
+    assert r_tw_dur.handled && r_tw_dur.mod_action == "" && r_tw_dur.reply[0u64].contains("Invalid duration")
+
+    let r_uw_id = dispatch("/unwarn #42", ctx)
+    assert r_uw_id.handled && r_uw_id.mod_action == "unwarn" && r_uw_id.mod_target == "42"
+    assert r_uw_id.staff_notify_perm == "ab.notify.unwarn"
+    let r_uw_p = dispatch("/unwarn Bob", ctx)
+    assert r_uw_p.handled && r_uw_p.mod_action == "unwarn" && r_uw_p.mod_target == "Bob"
+    let r_uw_bad0 = dispatch("/unwarn 0", ctx)
+    assert r_uw_bad0.handled && r_uw_bad0.mod_action == "" && r_uw_bad0.reply[0u64].contains("Invalid warning ID")
+    let r_uw_badh = dispatch("/unwarn #abc", ctx)
+    assert r_uw_badh.handled && r_uw_badh.mod_action == "" && r_uw_badh.reply[0u64].contains("Invalid warning ID")
+    let r_uw_u = dispatch("/unwarn", ctx)
+    assert r_uw_u.handled && r_uw_u.mod_action == "" && r_uw_u.reply[0u64].contains("Usage: /unwarn")
+
+    let r_w_self = dispatch("/warns", ctx)
+    assert r_w_self.handled && r_w_self.mod_action == "warns" && r_w_self.mod_target == "Staff" && r_w_self.staff_notify_msg == ""
+    let r_w_other = dispatch("/warns bob", ctx)
+    assert r_w_other.handled && r_w_other.mod_action == "warns" && r_w_other.mod_target == "Bob" && r_w_other.staff_notify_msg == ""
+    let r_w_con = dispatch("warns", con_ctx)
+    assert r_w_con.handled && r_w_con.mod_action == "" && r_w_con.reply[0u64].contains("Usage: /warns <player>")
+    let r_w_extra = dispatch("/warns Bob extra", ctx)
+    assert r_w_extra.handled && r_w_extra.mod_action == "" && r_w_extra.reply[0u64].contains("Usage: /warns")
+
+    let r_bl_def = dispatch("/banlist", ctx)
+    assert r_bl_def.handled && r_bl_def.mod_action == "banlist" && r_bl_def.mod_target == "1" && r_bl_def.staff_notify_msg == ""
+    let r_bl_p2 = dispatch("/banlist 02", ctx)
+    assert r_bl_p2.handled && r_bl_p2.mod_action == "banlist" && r_bl_p2.mod_target == "2" && r_bl_p2.staff_notify_msg == ""
+    let r_bl_0 = dispatch("/banlist 0", ctx)
+    assert r_bl_0.handled && r_bl_0.mod_action == "" && r_bl_0.reply[0u64].contains("Invalid page")
+    let r_bl_abc = dispatch("/banlist abc", ctx)
+    assert r_bl_abc.handled && r_bl_abc.mod_action == "" && r_bl_abc.reply[0u64].contains("Invalid page")
+    let r_bl_extra = dispatch("/banlist 2 extra", ctx)
+    assert r_bl_extra.handled && r_bl_extra.mod_action == "" && r_bl_extra.reply[0u64].contains("Usage: /banlist")
+
+    let r_alts_p = dispatch("/alts Bob", ctx)
+    assert r_alts_p.handled && r_alts_p.mod_action == "alts" && r_alts_p.mod_target == "Bob" && r_alts_p.staff_notify_msg == ""
+    let r_alts_ip = dispatch("/alts 198.51.100.7", ctx)
+    assert r_alts_ip.handled && r_alts_ip.mod_action == "alts" && r_alts_ip.mod_target == "198.51.100.7"
+    let r_alts_cidr = dispatch("/alts 198.51.100.0/24", ctx)
+    assert r_alts_cidr.handled && r_alts_cidr.mod_action == "" && r_alts_cidr.reply[0u64].contains("Invalid player or IP")
+    let r_alts_u = dispatch("/alts", ctx)
+    assert r_alts_u.handled && r_alts_u.mod_action == "" && r_alts_u.reply[0u64].contains("Usage: /alts")
+
+    let r_note = dispatch("/note Bob check alts", ctx)
+    assert r_note.handled && r_note.mod_action == "note" && r_note.mod_target == "Bob" && r_note.mod_reason == "check alts"
+    assert r_note.staff_notify_msg == "" && r_note.broadcast == ""
+    let r_note_usage = dispatch("/note", ctx)
+    assert r_note_usage.handled && r_note_usage.mod_action == "" && r_note_usage.reply[0u64].contains("Usage: /note")
+
+    let r_notes = dispatch("/notes Bob", ctx)
+    assert r_notes.handled && r_notes.mod_action == "notes" && r_notes.mod_target == "Bob" && r_notes.staff_notify_msg == ""
+    let r_notes_u = dispatch("/notes", ctx)
+    assert r_notes_u.handled && r_notes_u.mod_action == "" && r_notes_u.reply[0u64].contains("Usage: /notes")
+
+    let r_del = dispatch("/delnote #7", ctx)
+    assert r_del.handled && r_del.mod_action == "delnote" && r_del.mod_target == "7" && r_del.staff_notify_msg == ""
+    let r_del_bad = dispatch("/delnote 0", ctx)
+    assert r_del_bad.handled && r_del_bad.mod_action == "" && r_del_bad.reply[0u64].contains("Invalid note ID")
+    let r_del_u = dispatch("/delnote", ctx)
+    assert r_del_u.handled && r_del_u.mod_action == "" && r_del_u.reply[0u64].contains("Usage: /delnote")
+
+    let r_cr = dispatch("/change-reason #9 updated   reason", ctx)
+    assert r_cr.handled && r_cr.mod_action == "changereason" && r_cr.mod_target == "9" && r_cr.mod_reason == "updated reason"
+    assert r_cr.staff_notify_msg == "" && r_cr.broadcast == ""
+    let r_cr2 = dispatch("/changereason 12 appeal", ctx)
+    assert r_cr2.handled && r_cr2.mod_action == "changereason" && r_cr2.mod_target == "12" && r_cr2.mod_reason == "appeal"
+    let r_cr_bad = dispatch("/change-reason abc reason", ctx)
+    assert r_cr_bad.handled && r_cr_bad.mod_action == "" && r_cr_bad.reply[0u64].contains("Invalid punishment ID")
+    let r_cr_u = dispatch("/change-reason 9", ctx)
+    assert r_cr_u.handled && r_cr_u.mod_action == "" && r_cr_u.reply[0u64].contains("Usage: /change-reason")
+}
+
+test "skin syntax, validation, aliases, defaults, and explicit target permissions" {
+    let ctx = CommandContext {
+        sender: "Alice",
+        is_console: false,
+        current_server: "Lobby",
+        servers: ["Lobby", "Survival"],
+        players: ["Alice", "Bob"],
+        via_min: 763,
+        via_max: 779,
+    }
+    let con_ctx = CommandContext {
+        sender: "CONSOLE",
+        is_console: true,
+        current_server: "Lobby",
+        servers: ["Lobby"],
+        players: ["Alice", "Bob"],
+        via_min: 763,
+        via_max: 779,
+    }
+
+    let s_bare = dispatch("/skin", ctx)
+    assert s_bare.handled && s_bare.refresh_skin && s_bare.skin_op == "refresh" && s_bare.skin_target == "Alice" && s_bare.skin_value == ""
+    let s_clear = dispatch("/skin clear", ctx)
+    assert s_clear.handled && s_clear.refresh_skin && s_clear.skin_op == "clear" && s_clear.skin_target == "Alice" && s_clear.skin_value == ""
+    let s_reset = dispatch("/skin reset", ctx)
+    assert s_reset.handled && s_reset.refresh_skin && s_reset.skin_op == "clear" && s_reset.skin_target == "Alice" && s_reset.skin_value == ""
+    let s_ref = dispatch("/skin refresh", ctx)
+    assert s_ref.handled && s_ref.refresh_skin && s_ref.skin_op == "refresh" && s_ref.skin_target == "Alice" && s_ref.skin_value == ""
+    let s_upd = dispatch("/skin update", ctx)
+    assert s_upd.handled && s_upd.refresh_skin && s_upd.skin_op == "refresh" && s_upd.skin_target == "Alice" && s_upd.skin_value == ""
+    let s_name = dispatch("/skin Steve", ctx)
+    assert s_name.handled && s_name.refresh_skin && s_name.skin_op == "set" && s_name.skin_target == "Alice" && s_name.skin_value == "Steve"
+    let s_url = dispatch("/skin url https://example.com/a.png", ctx)
+    assert s_url.handled && s_url.refresh_skin && s_url.skin_op == "url" && s_url.skin_target == "Alice" && s_url.skin_value == "https://example.com/a.png"
+    let s_url_slim = dispatch("/skin url https://example.com/a.png SLIM", ctx)
+    assert s_url_slim.handled && s_url_slim.refresh_skin && s_url_slim.skin_op == "url" && s_url_slim.skin_value == "https://example.com/a.png slim"
+    let s_url_classic = dispatch("/skin url https://example.com/a.png classic", ctx)
+    assert s_url_classic.handled && s_url_classic.refresh_skin && s_url_classic.skin_op == "url" && s_url_classic.skin_value == "https://example.com/a.png classic"
+
+    let s_set = dispatch("/skin set bob Steve", ctx)
+    assert s_set.handled && s_set.refresh_skin && s_set.skin_op == "set" && s_set.skin_target == "Bob" && s_set.skin_value == "Steve"
+    let s_set_con = dispatch("skin set Bob clear", con_ctx)
+    assert s_set_con.handled && s_set_con.refresh_skin && s_set_con.skin_op == "clear" && s_set_con.skin_target == "Bob" && s_set_con.skin_value == ""
+    let s_set_url = dispatch("skin set bob url https://example.com/a.png slim", con_ctx)
+    assert s_set_url.handled && s_set_url.refresh_skin && s_set_url.skin_op == "url" && s_set_url.skin_target == "Bob" && s_set_url.skin_value == "https://example.com/a.png slim"
+    let s_con_clear = dispatch("skin clear bob", con_ctx)
+    assert s_con_clear.handled && s_con_clear.refresh_skin && s_con_clear.skin_op == "clear" && s_con_clear.skin_target == "Bob"
+    let s_con_ref = dispatch("skin refresh bob", con_ctx)
+    assert s_con_ref.handled && s_con_ref.refresh_skin && s_con_ref.skin_op == "refresh" && s_con_ref.skin_target == "Bob"
+
+    let bad_cmds = [
+        "/skin set Bob",
+        "/skin set Bob url",
+        "/skin set Bob ../bad",
+        "/skin set ../bad Steve",
+        "/skin set Bob clear extra",
+        "/skin set Bob Steve extra",
+        "/skin set Bob url https://example.com/a.png wide",
+        "/skin clear Bob extra",
+        "/skin refresh Bob extra",
+        "/skin url",
+        "/skin url https://example.com/a.png wide",
+        "/skin url http://127.0.0.1/a.png",
+        "/skin url http://127.1/a.png",
+        "/skin url http://localhost/a.png",
+        "/skin url http://[::ffff:169.254.169.254]/meta",
+        "/skin url http://[::1]/a.png",
+        "/skin url file:///etc/passwd",
+        "/skin url https://user:pass@example.com/a.png",
+        "/skin ../bad",
+        "/skin Steve extra",
+    ]
+    for i in 0..bad_cmds.len() {
+        let r = dispatch(bad_cmds[i], ctx)
+        assert r.handled && !r.refresh_skin && r.skin_op == "" && r.skin_target == "" && r.skin_value == ""
+    }
+    let bad_con = ["skin", "skin clear", "skin refresh", "skin url https://example.com/a.png", "skin Steve"]
+    for i in 0..bad_con.len() {
+        let r = dispatch(bad_con[i], con_ctx)
+        assert r.handled && !r.refresh_skin && r.skin_op == "" && r.reply[0u64].contains("Usage: /skin")
+    }
+
+    let perm_json = "{\"default_group\":\"default\",\"groups\":{\"default\":[]},\"users\":{\"SkinUser\":[\"beichen.proxy.skin\"],\"NoUrl\":[\"beichen.proxy.skin\",\"-beichen.proxy.skin.url\"],\"SkinAdmin\":[\"beichen.proxy.skin.admin\"],\"WarnsOwn\":[\"ab.warns.own\"],\"WarnsOther\":[\"ab.warns.other\"],\"AltsUser\":[\"beichen.mod.alts\"]}}"
+    let perms = PermissionStore.from_json(true, perm_json)
+
+    let su_ctx = CommandContext { sender: "SkinUser", is_console: false, current_server: "Lobby", servers: ["Lobby"], players: ["SkinUser", "Bob"], via_min: 763, via_max: 779 }
+    assert dispatch_with_permissions("/skin clear", su_ctx, perms).refresh_skin
+    assert dispatch_with_permissions("/skin url https://example.com/a.png", su_ctx, perms).refresh_skin
+    let su_set_bob = dispatch_with_permissions("/skin set Bob Steve", su_ctx, perms)
+    assert su_set_bob.handled && !su_set_bob.refresh_skin && su_set_bob.skin_target == "" && su_set_bob.reply[0u64].contains("permission")
+    let su_set_self = dispatch_with_permissions("/skin set SkinUser Steve", su_ctx, perms)
+    assert su_set_self.handled && !su_set_self.refresh_skin && su_set_self.reply[0u64].contains("permission")
+    let su_clear_bob = dispatch_with_permissions("/skin clear Bob", su_ctx, perms)
+    assert su_clear_bob.handled && !su_clear_bob.refresh_skin && su_clear_bob.reply[0u64].contains("permission")
+    let su_ref_bob = dispatch_with_permissions("/skin refresh Bob", su_ctx, perms)
+    assert su_ref_bob.handled && !su_ref_bob.refresh_skin && su_ref_bob.reply[0u64].contains("permission")
+
+    let nu_ctx = CommandContext { sender: "NoUrl", is_console: false, current_server: "Lobby", servers: ["Lobby"], players: ["NoUrl"], via_min: 763, via_max: 779 }
+    assert dispatch_with_permissions("/skin clear", nu_ctx, perms).refresh_skin
+    let nu_url = dispatch_with_permissions("/skin url https://example.com/a.png", nu_ctx, perms)
+    assert nu_url.handled && !nu_url.refresh_skin && nu_url.reply[0u64].contains("permission")
+
+    let sa_ctx = CommandContext { sender: "SkinAdmin", is_console: false, current_server: "Lobby", servers: ["Lobby"], players: ["SkinAdmin", "Bob"], via_min: 763, via_max: 779 }
+    assert dispatch_with_permissions("/skin set Bob Steve", sa_ctx, perms).refresh_skin
+    assert dispatch_with_permissions("/skin clear Bob", sa_ctx, perms).refresh_skin
+    assert dispatch_with_permissions("/skin refresh Bob", sa_ctx, perms).refresh_skin
+    assert dispatch_with_permissions("/skin set Bob url https://example.com/a.png slim", sa_ctx, perms).refresh_skin
+    let sa_self = dispatch_with_permissions("/skin Steve", sa_ctx, perms)
+    assert sa_self.handled && !sa_self.refresh_skin && sa_self.reply[0u64].contains("permission")
+
+    let wo_ctx = CommandContext { sender: "WarnsOwn", is_console: false, current_server: "Lobby", servers: ["Lobby"], players: ["WarnsOwn", "Bob"], via_min: 763, via_max: 779 }
+    let wo_self = dispatch_with_permissions("/warns", wo_ctx, perms)
+    assert wo_self.handled && wo_self.mod_action == "warns" && wo_self.mod_target == "WarnsOwn"
+    let wo_other = dispatch_with_permissions("/warns Bob", wo_ctx, perms)
+    assert wo_other.handled && wo_other.mod_action == "" && wo_other.reply[0u64].contains("permission")
+
+    let wot_ctx = CommandContext { sender: "WarnsOther", is_console: false, current_server: "Lobby", servers: ["Lobby"], players: ["WarnsOther", "Bob"], via_min: 763, via_max: 779 }
+    let wot_bob = dispatch_with_permissions("/warns Bob", wot_ctx, perms)
+    assert wot_bob.handled && wot_bob.mod_action == "warns" && wot_bob.mod_target == "Bob"
+
+    let alts_ok = CommandContext { sender: "AltsUser", is_console: false, current_server: "Lobby", servers: ["Lobby"], players: ["AltsUser", "Bob"], via_min: 763, via_max: 779 }
+    let a_ok = dispatch_with_permissions("/alts Bob", alts_ok, perms)
+    assert a_ok.handled && a_ok.mod_action == "alts" && a_ok.mod_target == "Bob"
+    let a_no = dispatch_with_permissions("/alts Bob", su_ctx, perms)
+    assert a_no.handled && a_no.mod_action == "" && a_no.reply[0u64].contains("permission")
+
+    let disabled = PermissionStore.new(false, "default")
+    assert !dispatch_with_permissions("/skin", su_ctx, disabled).refresh_skin
+    assert !dispatch_with_permissions("/skin set Bob Steve", sa_ctx, disabled).refresh_skin
+    assert dispatch_with_permissions("/warns", wo_ctx, disabled).mod_action == ""
+    assert dispatch_with_permissions("/alts Bob", alts_ok, disabled).mod_action == ""
+    assert dispatch_with_permissions("skin set Bob Steve", con_ctx, disabled).refresh_skin
+}
+
+test "permissions match Rust explicit aliases, per-root hub denials, ranking, and shorthand" {
+    let json = "{\"default_group\":\"default\",\"groups\":{\"default\":[],\"alpha\":[\"weight.20\",\"perm.a\"],\"zeta\":[\"weight.20\",\"perm.z\"],\"shorthand\":[\"beichen.proxy.(server|hub|glist)\",\"uhc.slot.(1-3)\"]},\"users\":{\"ProxyAdmin\":[\"beichen.proxy.admin\"],\"NoLobby\":[\"beichen.proxy.hub\",\"-beichen.proxy.lobby\"],\"LobbyOnly\":[\"beichen.proxy.lobby\"],\"HubNoWild\":[\"beichen.proxy.hub\",\"-beichen.proxy.*\"],\"ListOnly\":[\"beichen.proxy.list\"],\"GlistNoList\":[\"beichen.proxy.glist\",\"-beichen.proxy.list\"],\"HubOnly\":[\"beichen.proxy.hub\"],\"NoProxyBan\":[\"beichen.proxy.ban\"],\"NoProxyKick\":[\"beichen.proxy.kick\"],\"NoAbUnban\":[\"ab.unban.*\"],\"ModBan\":[\"beichen.mod.ban\"],\"RealKick\":[\"ab.kick.use\"],\"RealUnban\":[\"ab.ban.undo\"],\"NoVelSrv\":[\"beichen.proxy.server\",\"-velocity.command.server\"],\"DenyVia\":[\"beichen.proxy.viaver\",\"-viaversion.admin\"],\"TieUser\":[\"group.alpha\",\"group.zeta\"],\"ShortUser\":[\"group.shorthand\"]}}"
+    let s = PermissionStore.from_json(true, json)
+
+    assert !s.has_command_permission("ProxyAdmin", "server")
+    assert !s.has_command_permission("ProxyAdmin", "hub")
+    assert !s.has_command_permission("ProxyAdmin", "glist")
+    assert !s.has_command_permission("ProxyAdmin", "find")
+    assert !s.has_command_permission("ProxyAdmin", "send")
+    assert !s.has_command_permission("ProxyAdmin", "alert")
+    assert !s.has_command_permission("ProxyAdmin", "skin")
+    assert s.has_command_permission("ProxyAdmin", "viaver")
+    assert s.has_command_permission("ProxyAdmin", "viaversion")
+    assert s.has_command_permission("ProxyAdmin", "vvbukkit")
+    assert s.has_command_permission("ProxyAdmin", "proxy")
+    assert s.has_command_permission("ProxyAdmin", "velocity")
+    assert s.has_command_permission("ProxyAdmin", "ban")
+
+    assert s.has_command_permission("NoLobby", "hub")
+    assert !s.has_command_permission("NoLobby", "lobby")
+    assert !s.has_command_permission("LobbyOnly", "hub")
+    assert !s.has_command_permission("LobbyOnly", "lobby")
+    assert s.has_command_permission("HubNoWild", "hub")
+    assert s.has_command_permission("HubNoWild", "lobby")
+    assert !s.has_command_permission("ListOnly", "glist")
+    assert !s.has_command_permission("ListOnly", "list")
+    assert s.has_command_permission("GlistNoList", "glist")
+    assert !s.has_command_permission("GlistNoList", "list")
+    assert s.has_command_permission("HubOnly", "hub")
+    assert s.has_command_permission("HubOnly", "lobby")
+    assert !s.has_command_permission("HubOnly", "server")
+    assert !s.has_command_permission("HubOnly", "glist")
+    assert !s.has_command_permission("HubOnly", "skin")
+    assert !s.has_command_permission("HubOnly", "help")
+    assert !s.has_command_permission("NoProxyBan", "ban")
+    assert !s.has_command_permission("NoProxyKick", "kick")
+    assert !s.has_command_permission("NoAbUnban", "unban")
+    assert s.has_command_permission("ModBan", "ban")
+    assert s.has_command_permission("RealKick", "kick")
+    assert s.has_command_permission("RealUnban", "unban")
+    assert !s.has_command_permission("NoVelSrv", "server")
+    assert !s.has_command_permission("DenyVia", "viaver")
+    assert !s.has_command_permission("DenyVia", "viaversion")
+    assert !s.has_command_permission("DenyVia", "vvbukkit")
+
+    let tie = s.user_groups("TieUser")
+    assert tie.len() >= 2u64 && tie[0u64] == "zeta" && tie[1u64] == "alpha"
+
+    assert s.has_command_permission("ShortUser", "server")
+    assert s.has_command_permission("ShortUser", "hub")
+    assert s.has_command_permission("ShortUser", "glist")
+    assert s.has_permission("ShortUser", "uhc.slot.1")
+    assert s.has_permission("ShortUser", "uhc.slot.3")
+    assert !s.has_permission("ShortUser", "uhc.slot.4")
+}
+
+test "plhide enforces case-insensitive mode, subcommands, multi-colon namespaces, and group rules" {
+    let cfg = PlHideConfig {
+        enabled: true,
+        mode: "blacklist",
+        commands: ["plugins", "bukkit:*", "help plugins"],
+        bypass_permission: "beichen.plhide.bypass",
+    }
+    assert is_root_blocked("/plugins", cfg, false)
+    assert is_root_blocked("a:b:plugins", cfg, false)
+    assert is_root_blocked("bukkit:ver", cfg, false)
+    assert !is_root_blocked("help", cfg, false)
+
+    assert is_command_blocked("/help   plugins", cfg, false)
+    assert is_command_blocked("/help plugins extra", cfg, false)
+    assert is_command_blocked("/bukkit:help plugins", cfg, false)
+    assert !is_command_blocked("/help", cfg, false)
+    assert !is_command_blocked("/help spawn", cfg, false)
+
+    let roots = blocked_roots(cfg, ["help", "plugins", "bukkit:ver"])
+    assert roots.len() == 2u64 && roots[0u64] == "plugins" && roots[1u64] == "bukkit:ver"
+
+    let wl = PlHideConfig {
+        enabled: true,
+        mode: "Whitelist",
+        commands: ["spawn"],
+        bypass_permission: "beichen.plhide.bypass",
+    }
+    assert is_command_blocked("/plugins", wl, false)
+    assert !is_command_blocked("/spawn now", wl, false)
+
+    let group_rules: Map<str, PlHideGroupRule> = Map.new()
+    group_rules.insert("staff", PlHideGroupRule { mode: "blacklist", commands: ["icanhasbukkit"] })
+    assert !is_command_blocked_for("/plugins", cfg, group_rules, ["staff", "default"], false)
+    assert is_command_blocked_for("/icanhasbukkit", cfg, group_rules, ["staff", "default"], false)
+    assert is_root_blocked_for("plugins", cfg, group_rules, ["default"], false)
+    assert !is_root_blocked_for("plugins", cfg, group_rules, ["staff", "default"], false)
+}
+
+test "proxy flags do not invent counts or activate when denied and alert omits sender" {
+    let base_none = CommandResult.none()
+    assert !base_none.handled && !base_none.reload && !base_none.show_status && !base_none.stop
+    assert !base_none.refresh_skin && base_none.skin_op == "" && base_none.skin_target == "" && base_none.skin_value == ""
+    let base_handled = CommandResult.handled([])
+    assert base_handled.handled && !base_handled.reload && !base_handled.show_status && !base_handled.stop
+    assert !base_handled.refresh_skin && base_handled.skin_op == "" && base_handled.skin_target == "" && base_handled.skin_value == ""
+
+    let alt_ctx = CommandContext {
+        sender: "SenderName",
+        is_console: false,
+        current_server: "Alpha",
+        servers: ["Alpha", "Beta", "Gamma"],
+        players: ["One"],
+        via_min: 765,
+        via_max: 778,
+    }
+    let empty_ctx = CommandContext {
+        sender: "SenderName",
+        is_console: false,
+        current_server: "",
+        servers: [],
+        players: [],
+        via_min: 763,
+        via_max: 779,
+    }
+    let con_alt_ctx = CommandContext {
+        sender: "CONSOLE",
+        is_console: true,
+        current_server: "Alpha",
+        servers: ["Alpha", "Beta", "Gamma"],
+        players: ["One"],
+        via_min: 765,
+        via_max: 778,
+    }
+
+    let st_alt = dispatch("/proxy status", alt_ctx)
+    let st_empty = dispatch("/proxy status", empty_ctx)
+    assert st_alt.handled && st_alt.show_status && !st_alt.reload && st_alt.reply.len() == 0u64
+    assert st_empty.handled && st_empty.show_status && !st_empty.reload && st_empty.reply.len() == 0u64
+
+    let info_alt = dispatch("/proxy info", alt_ctx)
+    assert info_alt.handled && !info_alt.show_status && !info_alt.reload
+    assert info_alt.reply[0u64].contains("765..=778") && info_alt.reply[0u64].contains("servers: 3") && info_alt.reply[0u64].contains("players: 1")
+    let info_empty = dispatch("/proxy info", empty_ctx)
+    assert info_empty.handled && !info_empty.show_status && !info_empty.reload
+    assert info_empty.reply[0u64].contains("763..=779") && info_empty.reply[0u64].contains("servers: 0") && info_empty.reply[0u64].contains("players: 0")
+
+    let rl_alt = dispatch("/proxy reload", alt_ctx)
+    let rl_con = dispatch("reload", con_alt_ctx)
+    assert rl_alt.handled && rl_alt.reload && !rl_alt.show_status && rl_alt.reply.len() == 0u64
+    assert rl_con.handled && rl_con.reload && !rl_con.show_status && rl_con.reply.len() == 0u64
+
+    let a_player = dispatch("/beichen:alert   Server  maintenance  now ", alt_ctx)
+    assert a_player.handled && a_player.broadcast == "Server maintenance now"
+    assert !a_player.broadcast.contains("SenderName") && !a_player.broadcast.contains("[")
+    assert a_player.reply.len() == 1u64 && a_player.reply[0u64] == "Broadcast sent."
+    assert !a_player.reload && !a_player.show_status && !a_player.stop
+    assert a_player.staff_notify_msg == "" && a_player.notify_target == ""
+    let a_con = dispatch("alert Hello all", con_alt_ctx)
+    assert a_con.handled && a_con.broadcast == "Hello all" && !a_con.broadcast.contains("CONSOLE")
+    assert a_con.reply.len() == 1u64 && a_con.reply[0u64] == "Broadcast sent."
+    let a_empty = dispatch("/alert   ", alt_ctx)
+    assert a_empty.handled && a_empty.broadcast == "" && a_empty.reply[0u64].contains("Usage: /alert <message>")
+
+    let json = "{\"default_group\":\"default\",\"groups\":{\"default\":[]},\"users\":{\"Plain\":[\"group:default\"],\"HubOnly\":[\"beichen.proxy.hub\"],\"PluginView\":[\"velocity.command.plugins\"],\"Reloader\":[\"velocity.command.reload\"],\"DeniedAdmin\":[\"beichen.proxy.admin\",\"-velocity.command.reload\"],\"DeniedPlugins\":[\"beichen.proxy.admin\",\"-velocity.command.plugins\"],\"ProxyAdmin\":[\"beichen.proxy.admin\"]}}"
+    let s = PermissionStore.from_json(true, json)
+    let denied_users = ["Plain", "HubOnly", "DeniedAdmin", "DeniedPlugins"]
+    for i in 0..denied_users.len() {
+        let u = denied_users[i]
+        assert !s.has_command_permission(u, "proxy")
+        assert !s.has_command_permission(u, "velocity")
+        assert !s.has_command_permission(u, "reload")
+        assert !s.has_command_permission(u, "stop")
+        let gated_reload = if s.has_command_permission(u, "proxy") { dispatch("/proxy reload", alt_ctx) } else { CommandResult.none() }
+        assert !gated_reload.handled && !gated_reload.reload && !gated_reload.show_status && !gated_reload.stop
+        let gated_status = if s.has_command_permission(u, "proxy") { dispatch("/proxy status", alt_ctx) } else { CommandResult.none() }
+        assert !gated_status.handled && !gated_status.reload && !gated_status.show_status && !gated_status.stop
+    }
+    assert s.has_command_permission("HubOnly", "hub")
+    assert s.has_command_permission("HubOnly", "lobby")
+    assert !s.has_command_permission("HubOnly", "server")
+    let allowed_users = ["PluginView", "Reloader", "ProxyAdmin"]
+    for i in 0..allowed_users.len() {
+        let u = allowed_users[i]
+        assert s.has_command_permission(u, "proxy")
+        assert s.has_command_permission(u, "velocity")
+        assert !s.has_command_permission(u, "reload")
+        assert !s.has_command_permission(u, "stop")
+        assert !s.has_command_permission(u, "end")
+        assert !s.has_command_permission(u, "shutdown")
+    }
+    let p_stop = dispatch("stop", alt_ctx)
+    let p_end = dispatch("end", alt_ctx)
+    let p_shutdown = dispatch("shutdown", alt_ctx)
+    assert !p_stop.handled && !p_stop.stop && !p_stop.reload && !p_stop.show_status
+    assert !p_end.handled && !p_end.stop && !p_end.reload && !p_end.show_status
+    assert !p_shutdown.handled && !p_shutdown.stop && !p_shutdown.reload && !p_shutdown.show_status
+    let c_stop = dispatch("stop", con_alt_ctx)
+    assert c_stop.handled && c_stop.stop && !c_stop.reload && !c_stop.show_status
+}

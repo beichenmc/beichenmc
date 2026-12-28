@@ -1,0 +1,510 @@
+/// Focused tests for virtual player Totem of Undying saves (C-SDK-016):
+/// offhand vs main-hand priority, single-unit consumption, equipment sync,
+/// effect clearing and grants, status 35 / sound observer packets,
+/// Void bypass and non-lethal / shield-block controls, virtual-vs-virtual,
+/// and virtual-vs-human paths.
+namespace xb_server
+
+priv fn vtt_count_entity_event(
+    frames: [Vec<u8>],
+    want_eid: i32,
+    want_event: i8,
+) -> u64 fails { xb_proto.ProtoError } {
+    let n: u64 = 0u64
+    for i in 0..frames.len() {
+        let (pid, r) = read_pkt_id(frames[i].view_of())?
+        if pid == xb_proto.PLAY_CB_ENTITY_EVENT {
+            let ev = xb_proto.EntityEvent.decode(mut r)?
+            if ev.entity_id == want_eid && ev.event_id == want_event {
+                n += 1u64
+            }
+        }
+    }
+    n
+}
+
+priv fn vtt_count_sound(frames: [Vec<u8>], want_name: str) -> u64 fails { xb_proto.ProtoError } {
+    let n: u64 = 0u64
+    for i in 0..frames.len() {
+        let (pid, r) = read_pkt_id(frames[i].view_of())?
+        if pid == xb_proto.PLAY_CB_SOUND {
+            let pkt = xb_proto.SoundPacket.decode(mut r)?
+            if pkt.sound.name == want_name {
+                n += 1u64
+            }
+        }
+    }
+    n
+}
+
+priv fn vtt_has_equipment_slot(
+    frames: [Vec<u8>],
+    want_eid: i32,
+    want_slot: u8,
+    want_count: i32,
+) -> bool fails { xb_proto.ProtoError } {
+    for i in 0..frames.len() {
+        let (pid, r) = read_pkt_id(frames[i].view_of())?
+        if pid == xb_proto.PLAY_CB_SET_EQUIPMENT {
+            let eq = xb_proto.SetEquipment.decode(mut r)?
+            if eq.entity_id == want_eid {
+                for j in 0..eq.entries.len() {
+                    let e = eq.entries[j]
+                    if e.slot == want_slot && e.stack.count == want_count {
+                        return true
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn vtt_reset_vp_combat(
+    mut srv: ServerState,
+    eid: i32,
+    hp: f32,
+    absorption: f32,
+) {
+    if srv.virtual_players.entries.remove(eid) is .Some(vp) {
+        vp.health = hp
+        vp.absorption = absorption
+        vp.dead = false
+        vp.hurt_invuln_ticks = 0u8
+        vp.last_hurt_raw = 0.0f32
+        vp.ticks_since_attack = 100u32
+        vp.using_item = false
+        vp.shield_cooldown_ticks = 0u16
+        srv.virtual_players.entries.insert(eid, move vp)
+    }
+}
+
+priv fn vtt_set_vp_effect(
+    mut srv: ServerState,
+    eid: i32,
+    kind: xb_player.EffectKind,
+    amp: u8,
+    duration: i32,
+) {
+    if srv.virtual_players.entries.remove(eid) is .Some(vp) {
+        xb_player.apply(mut vp.effects, xb_player.EffectInstance.new(kind, amp, duration))
+        srv.virtual_players.entries.insert(eid, move vp)
+    }
+}
+
+priv fn vtt_set_vp_equip_stack(
+    mut srv: ServerState,
+    eid: i32,
+    equip_slot: i32,
+    item_name: str,
+    count: u8,
+) {
+    let st = if count == 0u8 || item_name.is_empty() {
+        xb_menu.ItemStack.empty()
+    } else {
+        new_item_stack_by_name(srv, item_name, count) ?? xb_menu.ItemStack.empty()
+    }
+    if srv.virtual_players.entries.remove(eid) is .Some(vp) {
+        let sidx = equip_slot.to_u64()
+        if sidx < vp.equipment.len() {
+            vp.equipment[sidx] = xb_menu.clone_stack(st)
+        }
+        if vp_wire_slot_for_equip(vp, equip_slot) is .Some(ws) {
+            let widx = ws.to_u64()
+            if widx < vp.inventory.len() {
+                vp.inventory[widx] = xb_menu.clone_stack(st)
+            }
+        }
+        srv.virtual_players.entries.insert(eid, move vp)
+    }
+}
+
+priv fn vtt_assert_totem_effects(vp: VirtualPlayerEntry) {
+    assert !xb_player.has(vp.effects, .Poison)
+    let .Some(regen) = xb_player.get_effect(vp.effects, .Regeneration) else { assert false; return }
+    assert regen.amplifier == 1u8 && regen.duration_ticks == 900
+    let .Some(abs_eff) = xb_player.get_effect(vp.effects, .Absorption) else { assert false; return }
+    assert abs_eff.amplifier == 1u8 && abs_eff.duration_ticks == 100
+    let .Some(fire_res) = xb_player.get_effect(vp.effects, .FireResistance) else { assert false; return }
+    assert fire_res.amplifier == 0u8 && fire_res.duration_ticks == 800
+}
+
+test "virtual totem helper prefers offhand, consumes one, and mirrors inventory" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    vtt_test_helper_priority(hub, hub_lay)
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+priv fn vtt_test_helper_priority(
+    hub: std.sync.Shared<std.sync.Mutex<xb_net.LoopbackHub>>,
+    hub_lay: std.sync.Shared<std.sync.Mutex<xb_net.LoopbackHub>>,
+) {
+    let cfg = ServerConfig.default()
+    cfg.compression_threshold = -1
+    cfg.view_distance = 6u8
+    let srv = ServerState.minimal(move cfg)
+    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs, HotLoader.VirtualPlayerMock, xb_net.NetTransport.Loopback(hub_lay) } {
+        assert handle_plugin_rcon_command(mut srv, "xload vp1 sim://vp1.so") == .Some("Loaded plugin vp1 from sim://vp1.so")
+        virtual_apply(mut srv, "vp1", .Spawn {
+            key: "tbot", name: "TotemBot", world: "world",
+            x: 2.5, y: 64.0, z: 0.5, yaw: 90.0f32, pitch: 0.0f32, health: 20.0f32, listed: true,
+        })
+        let .Some(eid) = vp_entity_id_for(srv, "vp1", "tbot") else { assert false; return }
+        if srv.virtual_players.entries.remove(eid) is .Some(vp) {
+            vp.selected_slot = 2u8
+            assert !vp_has_totem(srv, vp)
+            assert vp_totem_equip_slot(srv, vp).is_none()
+            assert vp_consume_one_totem(srv, mut vp).is_none()
+
+            // Stacked offhand (explicit max_stack=2) + main-hand totem: offhand wins and only 1 is consumed.
+            let off_tot = new_item_stack_by_name(srv, "minecraft:totem_of_undying", 1u8) ?? xb_menu.ItemStack.empty()
+            off_tot.max_stack = 2u8
+            off_tot.count = 2u8
+            let main_tot = new_item_stack_by_name(srv, "minecraft:totem_of_undying", 1u8) ?? xb_menu.ItemStack.empty()
+            assert off_tot.count == 2u8 && main_tot.count == 1u8
+            vp.equipment[xb_api.VIRTUAL_SLOT_OFFHAND.to_u64()] = xb_menu.clone_stack(off_tot)
+            vp.inventory[xb_api.VIRTUAL_WIRE_OFFHAND.to_u64()] = xb_menu.clone_stack(off_tot)
+            vp.equipment[xb_api.VIRTUAL_SLOT_MAIN.to_u64()] = xb_menu.clone_stack(main_tot)
+            vp.inventory[(xb_api.VIRTUAL_WIRE_HOTBAR_START + 2u8).to_u64()] = xb_menu.clone_stack(main_tot)
+
+            assert vp_has_totem(srv, vp)
+            assert vp_totem_equip_slot(srv, vp) == .Some(xb_api.VIRTUAL_SLOT_OFFHAND)
+            assert vp_consume_one_totem(srv, mut vp) == .Some(xb_api.VIRTUAL_SLOT_OFFHAND)
+            assert vp.equipment[1].count == 1u8
+            assert vp.inventory[xb_api.VIRTUAL_WIRE_OFFHAND.to_u64()].count == 1u8
+            assert vp.equipment[0].count == 1u8
+
+            // Second consume clears offhand completely, leaving main hand intact.
+            assert vp_consume_one_totem(srv, mut vp) == .Some(xb_api.VIRTUAL_SLOT_OFFHAND)
+            assert xb_menu.is_empty(vp.equipment[1])
+            assert xb_menu.is_empty(vp.inventory[xb_api.VIRTUAL_WIRE_OFFHAND.to_u64()])
+            assert vp.equipment[0].count == 1u8
+
+            // Third consume falls back to main hand and clears selected hotbar mirror slot.
+            assert vp_totem_equip_slot(srv, vp) == .Some(xb_api.VIRTUAL_SLOT_MAIN)
+            assert vp_consume_one_totem(srv, mut vp) == .Some(xb_api.VIRTUAL_SLOT_MAIN)
+            assert xb_menu.is_empty(vp.equipment[0])
+            assert xb_menu.is_empty(vp.inventory[(xb_api.VIRTUAL_WIRE_HOTBAR_START + 2u8).to_u64()])
+            assert !vp_has_totem(srv, vp)
+            srv.virtual_players.entries.insert(eid, move vp)
+        }
+    }
+}
+
+test "human vs virtual lethal totem saves both hands, emits status 35, and respects controls" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    vtt_test_human_vs_virtual(hub, hub_lay)
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+priv fn vtt_test_human_vs_virtual(
+    hub: std.sync.Shared<std.sync.Mutex<xb_net.LoopbackHub>>,
+    hub_lay: std.sync.Shared<std.sync.Mutex<xb_net.LoopbackHub>>,
+) {
+    let cfg = ServerConfig.default()
+    cfg.compression_threshold = -1
+    cfg.view_distance = 6u8
+    let srv = ServerState.minimal(move cfg)
+    let err_seen = false
+    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs, HotLoader.VirtualPlayerMock, xb_net.NetTransport.Loopback(hub_lay) } {
+      try {
+        srv.stage7.gamerules.pvp = true
+        assert handle_plugin_rcon_command(mut srv, "xload vp1 sim://vp1.so") == .Some("Loaded plugin vp1 from sim://vp1.so")
+        let alice = join_offline_player(mut srv, hub, "Alice")
+        send_c2s_empty(hub, alice, xb_proto.PLAY_SB_PLAYER_LOADED)
+        vcrt_set_dim_with_chunk(mut srv, alice.raw, .Overworld)
+        vcrt_prepare_player(mut srv, alice.raw, 0.5, 64.0, 0.5, -90.0f32, .Survival, 20.0f32)
+        let (give_sw, _) = handle_rcon_command(mut srv, "xgive Alice minecraft:diamond_sword 1 36")
+        assert give_sw != ""
+
+        virtual_apply(mut srv, "vp1", .Spawn {
+            key: "bot", name: "TotemTarget", world: "world",
+            x: 2.5, y: 64.0, z: 0.5, yaw: 90.0f32, pitch: 0.0f32, health: 2.0f32, listed: true,
+        })
+        let .Some(eid) = vp_entity_id_for(srv, "vp1", "bot") else { assert false; return }
+        virtual_tick(mut srv)
+        assert vp_is_watched_by(srv, alice.raw, eid)
+
+        // Control 1: Void bypasses totem even when held.
+        vtt_set_vp_equip_stack(mut srv, eid, xb_api.VIRTUAL_SLOT_OFFHAND, "minecraft:totem_of_undying", 1u8)
+        if srv.virtual_players.entries.get_view(eid) is .Some(vp_v) {
+            let h_void = vp_hurt_state(srv, vp_v)
+            assert h_void.has_totem
+            let r_void = xb_combat.apply_hurt_with_iframes(h_void, 100.0f32, .Void, xb_combat.ArmorProfile.empty(), .None)
+            assert !r_void.totem_triggered && r_void.died
+        } else {
+            assert false
+        }
+
+        // Control 2: Non-lethal hit does not consume totem or emit status 35.
+        vtt_reset_vp_combat(mut srv, eid, 20.0f32, 0.0f32)
+        vtt_set_vp_effect(mut srv, eid, .Poison, 0u8, 200)
+        let _ = drain_s2c(hub, alice)
+        assert virtual_attack(mut srv, alice.raw, eid)
+        let nl_frames = drain_s2c(hub, alice)
+        assert vtt_count_entity_event(nl_frames.view_of(), eid, xb_proto.ENTITY_EVENT_TOTEM)? == 0u64
+        assert vtt_count_entity_event(nl_frames.view_of(), eid, xb_proto.ENTITY_EVENT_DEATH)? == 0u64
+        assert vtt_count_sound(nl_frames.view_of(), "minecraft:item.totem.use")? == 0u64
+        if srv.virtual_players.entries.get_view(eid) is .Some(vp_nl) {
+            assert !vp_nl.dead && vp_nl.health < 20.0f32
+            assert vp_totem_equip_slot(srv, vp_nl) == .Some(xb_api.VIRTUAL_SLOT_OFFHAND)
+            assert xb_player.has(vp_nl.effects, .Poison)
+        } else {
+            assert false
+        }
+
+        // Both hands hold totems: first lethal hit consumes offhand only, keeps main hand.
+        vtt_set_vp_equip_stack(mut srv, eid, xb_api.VIRTUAL_SLOT_MAIN, "minecraft:totem_of_undying", 1u8)
+        vtt_reset_vp_combat(mut srv, eid, 2.0f32, 0.0f32)
+        vcrt_prepare_player(mut srv, alice.raw, 0.5, 64.0, 0.5, -90.0f32, .Survival, 20.0f32)
+        let _ = drain_s2c(hub, alice)
+        assert virtual_attack(mut srv, alice.raw, eid)
+        let off_frames = drain_s2c(hub, alice)
+        assert vtt_count_entity_event(off_frames.view_of(), eid, xb_proto.ENTITY_EVENT_TOTEM)? == 1u64
+        assert vtt_count_entity_event(off_frames.view_of(), eid, xb_proto.ENTITY_EVENT_DEATH)? == 0u64
+        assert vtt_count_sound(off_frames.view_of(), "minecraft:item.totem.use")? == 1u64
+        assert vtt_has_equipment_slot(off_frames.view_of(), eid, xb_api.VIRTUAL_SLOT_OFFHAND.to_u8(), 0i32)?
+        if srv.virtual_players.entries.get_view(eid) is .Some(vp_off) {
+            assert !vp_off.dead
+            assert vp_off.health == xb_combat.TOTEM_HEALTH
+            assert vp_off.absorption == xb_combat.TOTEM_ABSORPTION
+            assert xb_menu.is_empty(vp_off.equipment[1])
+            assert xb_menu.is_empty(vp_off.inventory[xb_api.VIRTUAL_WIRE_OFFHAND.to_u64()])
+            assert vp_off.equipment[0].count == 1u8
+            vtt_assert_totem_effects(vp_off)
+        } else {
+            assert false
+        }
+
+        // Second lethal hit consumes main hand.
+        vtt_reset_vp_combat(mut srv, eid, 2.0f32, 0.0f32)
+        vtt_set_vp_effect(mut srv, eid, .Poison, 0u8, 200)
+        vcrt_prepare_player(mut srv, alice.raw, 0.5, 64.0, 0.5, -90.0f32, .Survival, 20.0f32)
+        let _ = drain_s2c(hub, alice)
+        assert virtual_attack(mut srv, alice.raw, eid)
+        let main_frames = drain_s2c(hub, alice)
+        assert vtt_count_entity_event(main_frames.view_of(), eid, xb_proto.ENTITY_EVENT_TOTEM)? == 1u64
+        assert vtt_count_entity_event(main_frames.view_of(), eid, xb_proto.ENTITY_EVENT_DEATH)? == 0u64
+        assert vtt_count_sound(main_frames.view_of(), "minecraft:item.totem.use")? == 1u64
+        assert vtt_has_equipment_slot(main_frames.view_of(), eid, xb_api.VIRTUAL_SLOT_MAIN.to_u8(), 0i32)?
+        if srv.virtual_players.entries.get_view(eid) is .Some(vp_main) {
+            assert !vp_main.dead
+            assert vp_main.health == xb_combat.TOTEM_HEALTH
+            assert vp_main.absorption == xb_combat.TOTEM_ABSORPTION
+            assert !vp_has_totem(srv, vp_main)
+            vtt_assert_totem_effects(vp_main)
+        } else {
+            assert false
+        }
+
+        // Third lethal hit with no totems kills virtual player and emits death event.
+        vtt_reset_vp_combat(mut srv, eid, 2.0f32, 0.0f32)
+        vcrt_prepare_player(mut srv, alice.raw, 0.5, 64.0, 0.5, -90.0f32, .Survival, 20.0f32)
+        let _ = drain_s2c(hub, alice)
+        assert virtual_attack(mut srv, alice.raw, eid)
+        let die_frames = drain_s2c(hub, alice)
+        assert vtt_count_entity_event(die_frames.view_of(), eid, xb_proto.ENTITY_EVENT_TOTEM)? == 0u64
+        assert vtt_count_entity_event(die_frames.view_of(), eid, xb_proto.ENTITY_EVENT_DEATH)? == 1u64
+        if srv.virtual_players.entries.get_view(eid) is .Some(vp_dead) {
+            assert vp_dead.dead && vp_dead.health == 0.0f32
+        } else {
+            assert false
+        }
+
+        // Control 3: Shield blocking prevents totem trigger.
+        vtt_reset_vp_combat(mut srv, eid, 2.0f32, 0.0f32)
+        vtt_set_vp_equip_stack(mut srv, eid, xb_api.VIRTUAL_SLOT_OFFHAND, "minecraft:shield", 1u8)
+        vtt_set_vp_equip_stack(mut srv, eid, xb_api.VIRTUAL_SLOT_MAIN, "minecraft:totem_of_undying", 1u8)
+        if srv.virtual_players.entries.remove(eid) is .Some(vp_sh) {
+            vp_sh.using_item = true
+            srv.virtual_players.entries.insert(eid, move vp_sh)
+        }
+        vcrt_prepare_player(mut srv, alice.raw, 0.5, 64.0, 0.5, -90.0f32, .Survival, 20.0f32)
+        let _ = drain_s2c(hub, alice)
+        assert virtual_attack(mut srv, alice.raw, eid)
+        let sh_frames = drain_s2c(hub, alice)
+        assert vtt_count_entity_event(sh_frames.view_of(), eid, xb_proto.ENTITY_EVENT_TOTEM)? == 0u64
+        assert vtt_count_entity_event(sh_frames.view_of(), eid, xb_proto.ENTITY_EVENT_SHIELD_BLOCK)? == 0u64
+        assert vtt_count_sound(sh_frames.view_of(), "minecraft:item.shield.block")? == 1u64
+        if srv.virtual_players.entries.get_view(eid) is .Some(vp_after_sh) {
+            assert !vp_after_sh.dead && vp_after_sh.health == 2.0f32
+            assert vp_totem_equip_slot(srv, vp_after_sh) == .Some(xb_api.VIRTUAL_SLOT_MAIN)
+        } else {
+            assert false
+        }
+      } catch {
+        err => { let _ = err; err_seen = true },
+      }
+    }
+    assert !err_seen
+}
+
+test "virtual vs virtual and virtual vs human lethal totems trigger status 35" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    vtt_test_virtual_vs_virtual_and_human(hub, hub_lay)
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+priv fn vtt_test_virtual_vs_virtual_and_human(
+    hub: std.sync.Shared<std.sync.Mutex<xb_net.LoopbackHub>>,
+    hub_lay: std.sync.Shared<std.sync.Mutex<xb_net.LoopbackHub>>,
+) {
+    let cfg = ServerConfig.default()
+    cfg.compression_threshold = -1
+    cfg.view_distance = 6u8
+    let srv = ServerState.minimal(move cfg)
+    let err_seen = false
+    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs, HotLoader.VirtualPlayerMock, xb_net.NetTransport.Loopback(hub_lay) } {
+      try {
+        srv.stage7.gamerules.pvp = true
+        assert handle_plugin_rcon_command(mut srv, "xload vp1 sim://vp1.so") == .Some("Loaded plugin vp1 from sim://vp1.so")
+        let obs = join_offline_player(mut srv, hub, "Observer")
+        send_c2s_empty(hub, obs, xb_proto.PLAY_SB_PLAYER_LOADED)
+        vcrt_set_dim_with_chunk(mut srv, obs.raw, .Overworld)
+        vcrt_prepare_player(mut srv, obs.raw, 0.5, 64.0, 0.5, -90.0f32, .Survival, 20.0f32)
+
+        virtual_apply(mut srv, "vp1", .Spawn {
+            key: "att", name: "AttBot", world: "world",
+            x: 1.5, y: 64.0, z: 0.5, yaw: -90.0f32, pitch: 0.0f32, health: 20.0f32, listed: true,
+        })
+        virtual_apply(mut srv, "vp1", .Spawn {
+            key: "def", name: "DefBot", world: "world",
+            x: 3.0, y: 64.0, z: 0.5, yaw: 90.0f32, pitch: 0.0f32, health: 2.0f32, listed: true,
+        })
+        let .Some(att_eid) = vp_entity_id_for(srv, "vp1", "att") else { assert false; return }
+        let .Some(def_eid) = vp_entity_id_for(srv, "vp1", "def") else { assert false; return }
+        vtt_set_vp_equip_stack(mut srv, att_eid, xb_api.VIRTUAL_SLOT_MAIN, "minecraft:diamond_sword", 1u8)
+        vtt_set_vp_equip_stack(mut srv, def_eid, xb_api.VIRTUAL_SLOT_OFFHAND, "minecraft:totem_of_undying", 1u8)
+        vtt_set_vp_effect(mut srv, def_eid, .Poison, 0u8, 200)
+        virtual_tick(mut srv)
+        assert vp_is_watched_by(srv, obs.raw, def_eid)
+
+        // Bot vs bot lethal hit triggers offhand totem save and broadcasts status 35 + equipment + sound.
+        vtt_reset_vp_combat(mut srv, att_eid, 20.0f32, 0.0f32)
+        let _ = drain_s2c(hub, obs)
+        vp_handle_attack_entity(mut srv, "vp1", "att", def_eid)
+        let bvb_frames = drain_s2c(hub, obs)
+        assert vtt_count_entity_event(bvb_frames.view_of(), def_eid, xb_proto.ENTITY_EVENT_TOTEM)? == 1u64
+        assert vtt_count_entity_event(bvb_frames.view_of(), def_eid, xb_proto.ENTITY_EVENT_DEATH)? == 0u64
+        assert vtt_count_sound(bvb_frames.view_of(), "minecraft:item.totem.use")? == 1u64
+        assert vtt_has_equipment_slot(bvb_frames.view_of(), def_eid, xb_api.VIRTUAL_SLOT_OFFHAND.to_u8(), 0i32)?
+        if srv.virtual_players.entries.get_view(def_eid) is .Some(def_after) {
+            assert !def_after.dead
+            assert def_after.health == xb_combat.TOTEM_HEALTH
+            assert def_after.absorption == xb_combat.TOTEM_ABSORPTION
+            assert !vp_has_totem(srv, def_after)
+            vtt_assert_totem_effects(def_after)
+        } else {
+            assert false
+        }
+
+        // Bot vs human lethal hit triggers human offhand totem via existing real damage commit path.
+        let obs_eid = vcrt_eid_of(srv, obs.raw)
+        vcrt_prepare_player(mut srv, obs.raw, 0.5, 64.0, 0.5, -90.0f32, .Survival, 2.0f32)
+        let (give_tot, _) = handle_rcon_command(mut srv, "xgive Observer minecraft:totem_of_undying 1 45")
+        assert give_tot != ""
+        vtt_reset_vp_combat(mut srv, att_eid, 20.0f32, 0.0f32)
+        let _ = drain_s2c(hub, obs)
+        virtual_apply(mut srv, "vp1", .Attack { key: "att", target: obs.raw, damage: 10.0f32 })
+        let bvh_frames = drain_s2c(hub, obs)
+        assert vtt_count_entity_event(bvh_frames.view_of(), obs_eid, xb_proto.ENTITY_EVENT_TOTEM)? == 1u64
+        assert vtt_count_entity_event(bvh_frames.view_of(), obs_eid, xb_proto.ENTITY_EVENT_DEATH)? == 0u64
+        if srv.sessions.get_view(obs.raw) is .Some(s_after) {
+            assert !s_after.vitals.dead
+            assert s_after.vitals.health == xb_combat.TOTEM_HEALTH
+            assert s_after.vitals.absorption == xb_combat.TOTEM_ABSORPTION
+            assert xb_menu.is_empty(s_after.inventory.slots[xb_menu.SLOT_OFFHAND])
+        } else {
+            assert false
+        }
+      } catch {
+        err => { let _ = err; err_seen = true },
+      }
+    }
+    assert !err_seen
+}
+
+test "virtual pearl landing and lethal effect tick trigger totem save" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    vtt_test_pearl_and_effect_totem(hub, hub_lay)
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+priv fn vtt_test_pearl_and_effect_totem(
+    hub: std.sync.Shared<std.sync.Mutex<xb_net.LoopbackHub>>,
+    hub_lay: std.sync.Shared<std.sync.Mutex<xb_net.LoopbackHub>>,
+) {
+    let cfg = ServerConfig.default()
+    cfg.compression_threshold = -1
+    cfg.view_distance = 6u8
+    let srv = ServerState.minimal(move cfg)
+    let err_seen = false
+    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs, HotLoader.VirtualPlayerMock, xb_net.NetTransport.Loopback(hub_lay) } {
+      try {
+        assert handle_plugin_rcon_command(mut srv, "xload vp1 sim://vp1.so") == .Some("Loaded plugin vp1 from sim://vp1.so")
+        let obs = join_offline_player(mut srv, hub, "Observer")
+        send_c2s_empty(hub, obs, xb_proto.PLAY_SB_PLAYER_LOADED)
+        vcrt_set_dim_with_chunk(mut srv, obs.raw, .Overworld)
+        vcrt_prepare_player(mut srv, obs.raw, 0.5, 64.0, 0.5, -90.0f32, .Survival, 20.0f32)
+
+        virtual_apply(mut srv, "vp1", .Spawn {
+            key: "pbot", name: "PearlBot", world: "world",
+            x: 2.5, y: 64.0, z: 0.5, yaw: 90.0f32, pitch: 0.0f32, health: 2.0f32, listed: true,
+        })
+        let .Some(eid) = vp_entity_id_for(srv, "vp1", "pbot") else { assert false; return }
+        virtual_tick(mut srv)
+        assert vp_is_watched_by(srv, obs.raw, eid)
+
+        // Lethal ender pearl landing triggers offhand totem save and status 35.
+        vtt_set_vp_equip_stack(mut srv, eid, xb_api.VIRTUAL_SLOT_OFFHAND, "minecraft:totem_of_undying", 1u8)
+        vtt_set_vp_effect(mut srv, eid, .Poison, 0u8, 200)
+        let _ = drain_s2c(hub, obs)
+        vp_pearl_on_impact(mut srv, eid, .Some(0u8), 3.0, 64.0, 0.5)
+        let p_frames = drain_s2c(hub, obs)
+        assert vtt_count_entity_event(p_frames.view_of(), eid, xb_proto.ENTITY_EVENT_TOTEM)? == 1u64
+        assert vtt_count_entity_event(p_frames.view_of(), eid, xb_proto.ENTITY_EVENT_DEATH)? == 0u64
+        assert vtt_count_sound(p_frames.view_of(), "minecraft:item.totem.use")? == 1u64
+        if srv.virtual_players.entries.get_view(eid) is .Some(vp_p) {
+            assert !vp_p.dead && vp_p.health == xb_combat.TOTEM_HEALTH && vp_p.absorption == xb_combat.TOTEM_ABSORPTION
+            assert !vp_has_totem(srv, vp_p)
+            vtt_assert_totem_effects(vp_p)
+        } else {
+            assert false
+        }
+
+        // Lethal wither effect tick triggers main-hand totem save and status 35.
+        vtt_reset_vp_combat(mut srv, eid, 0.5f32, 0.0f32)
+        vtt_set_vp_equip_stack(mut srv, eid, xb_api.VIRTUAL_SLOT_MAIN, "minecraft:totem_of_undying", 1u8)
+        if srv.virtual_players.entries.remove(eid) is .Some(vp_w) {
+            xb_player.clear(mut vp_w.effects)
+            xb_player.apply(mut vp_w.effects, xb_player.EffectInstance.new(.Wither, 1u8, 100))
+            let _ = drain_s2c(hub, obs)
+            let i: u64 = 0u64
+            while i < 40u64 && vp_has_totem(srv, vp_w) {
+                vp_tick_effects(mut srv, mut vp_w)
+                i += 1u64
+            }
+            assert !vp_w.dead && vp_w.health == xb_combat.TOTEM_HEALTH && vp_w.absorption == xb_combat.TOTEM_ABSORPTION
+            assert !vp_has_totem(srv, vp_w)
+            srv.virtual_players.entries.insert(eid, move vp_w)
+        } else {
+            assert false
+        }
+        let w_frames = drain_s2c(hub, obs)
+        assert vtt_count_entity_event(w_frames.view_of(), eid, xb_proto.ENTITY_EVENT_TOTEM)? == 1u64
+        assert vtt_count_entity_event(w_frames.view_of(), eid, xb_proto.ENTITY_EVENT_DEATH)? == 0u64
+        assert vtt_count_sound(w_frames.view_of(), "minecraft:item.totem.use")? == 1u64
+      } catch {
+        err => { let _ = err; err_seen = true },
+      }
+    }
+    assert !err_seen
+}

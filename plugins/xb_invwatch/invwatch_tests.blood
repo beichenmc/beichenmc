@@ -46,8 +46,8 @@ priv fn run_cmd(
     handle_event(mut ctx)
 }
 
-test "abi_version matches HOT_ABI_VERSION" {
-    assert abi_version() == xb_api.HOT_ABI_VERSION
+test "abi_version matches HOT_ABI_VERSION_SCHEMA" {
+    assert abi_version() == xb_api.HOT_ABI_VERSION_SCHEMA
 }
 
 test "invsee views online and offline snapshots and opens viewer session" {
@@ -65,12 +65,22 @@ test "invsee views online and offline snapshots and opens viewer session" {
         "sel=0;0:minecraft:diamond:16:0:0;36:minecraft:diamond_sword:1:12:1561",
     ) == xb_api.HOT_RET_ALLOW
 
-    // Online view via alias /isee
+    // Online view via alias /isee opens 9x6 editable mirror with locked padding and contents.
+    // Wire slot 0 (crafting output) is excluded from the mirror; wire 36 (hotbar 0) maps to mirror 0.
     assert run_cmd(mut ctx, 3u64, 1u64, "Admin", 2u8, "/isee steve") == xb_api.HOT_RET_CANCEL
     assert ctx.handled_command && ctx.cancel_event
-    assert ctx.reply_text.contains("Steve (online) inventory (2 stacks)")
-    assert ctx.reply_text.contains("[0] minecraft:diamond x16")
-    assert ctx.reply_text.contains("[36] minecraft:diamond_sword x1")
+    assert ctx.reply_text.is_empty()
+    assert ctx.actions.len() == 2u64
+    assert ctx.actions[0] is .OpenEditableChestMenu { owner, target, menu_id, title, rows, locked_slots, action_tag }
+        && owner == "xb_invwatch"
+        && target == 1u64
+        && rows == 6u8
+        && title == "Steve's inventory"
+        && locked_slots == INV_LOCKED_MASK
+        && action_tag == MIRROR_ACTION_TAG
+        && menu_id.starts_with("invwatch:inv:steve:")
+    assert ctx.actions[1] is .SetMenuStack { owner, target, slot, encoded, .. }
+        && owner == "xb_invwatch" && target == 1u64 && slot == 0u8 && encoded == "minecraft:diamond_sword|1|"
     assert ctx.kv.get_view("viewer:admin") is .Some(v) && v == "inv:steve"
 
     // Container click updates snapshot before quit
@@ -82,15 +92,20 @@ test "invsee views online and offline snapshots and opens viewer session" {
     assert ctx.kv.get_view("inv:steve") is .Some(s) && s == "sel=1;1:minecraft:golden_apple:4:0:0"
 
     // Quit preserves latest snapshot and closes viewer if any
-    assert quit_player(mut ctx, 5u64, 2u64, "Steve", "sel=2;2:minecraft:emerald:7:0:0") == xb_api.HOT_RET_ALLOW
+    assert quit_player(mut ctx, 5u64, 2u64, "Steve", "sel=2;10:minecraft:emerald:7:0:0") == xb_api.HOT_RET_ALLOW
 
-    // Offline view via /inventorysee
+    // Offline view via /inventorysee opens 9x6 mirror (no chat dump)
     assert run_cmd(mut ctx, 6u64, 1u64, "Admin", 2u8, "/inventorysee Steve") == xb_api.HOT_RET_CANCEL
-    assert ctx.reply_text.contains("Steve (offline) inventory (1 stacks)")
-    assert ctx.reply_text.contains("[2] minecraft:emerald x7")
+    assert ctx.reply_text.is_empty()
+    assert ctx.actions.len() == 2u64
+    assert ctx.actions[0] is .OpenEditableChestMenu { rows, title, .. }
+        && rows == 6u8 && title == "Steve's inventory"
+    assert ctx.actions[1] is .SetMenuStack { owner, target, slot, encoded, .. }
+        && owner == "xb_invwatch" && target == 1u64 && slot == 10u8 && encoded == "minecraft:emerald|7|"
 
-    // Unknown target reports missing snapshot
+    // Unknown offline target reports missing snapshot and opens no menu
     assert run_cmd(mut ctx, 7u64, 1u64, "Admin", 2u8, "/inv nobody") == xb_api.HOT_RET_CANCEL
+    assert ctx.actions.is_empty()
     assert ctx.reply_text.contains("No inventory snapshot found for nobody.")
 }
 
@@ -163,6 +178,56 @@ test "invclear supports full and filtered clear on online and offline players" {
     assert ctx.kv.get_view("inv:alice") is .Some(empty) && empty == "sel=1"
 }
 
+test "serialize_snap preserves and updates ;c= on swaps, edits, removals, and rejects stale" {
+    let raw = "sel=0;0:minecraft:diamond_sword:1:12:1561;1:minecraft:stone:8:0:0;2:minecraft:cobblestone:4:0:0;c=0|minecraft:diamond_sword|1|0a00;c=1|minecraft:stone|8|0a01;c=2|minecraft:dirt|4|0a02;c=9|minecraft:stone|1|0a03"
+    let parsed = parse_snap(raw)
+    assert parsed.entries.len() == 3u64
+    assert parsed.entries[0].comp == "minecraft:diamond_sword|1|0a00"
+    assert parsed.entries[1].comp == "minecraft:stone|8|0a01"
+    // Mismatched item/missing slot ;c= never attached
+    assert parsed.entries[2].comp.is_empty()
+
+    // Swap slots 0 and 1: ;c= moves with each entry to its new slot
+    parsed.entries[0].slot = 1u64
+    parsed.entries[1].slot = 0u64
+    let swapped = serialize_snap(parsed)
+    assert swapped.contains(";c=1|minecraft:diamond_sword|1|0a00")
+    assert swapped.contains(";c=0|minecraft:stone|8|0a01")
+    assert !swapped.contains("0a02") && !swapped.contains("0a03")
+
+    // Filtered clear removes cobblestone without dropping sword/stone ;c=
+    let (cleared, rem_stacks, rem_items) = clear_snap(raw, "cobblestone")
+    assert rem_stacks == 1u64 && rem_items == 4u64
+    assert cleared.contains(";c=0|minecraft:diamond_sword|1|0a00")
+    assert cleared.contains(";c=1|minecraft:stone|8|0a01")
+
+    // add_item_to_snap does not merge plain stone into component-tagged stone stack
+    let (added, overflow) = add_item_to_snap(cleared, "minecraft:stone", 2u64, INV_SLOT_COUNT)
+    assert overflow == 0u64
+    assert added.contains(";1:minecraft:stone:8:0:0")
+    assert added.contains(";2:minecraft:stone:2:0:0")
+    assert added.contains(";c=1|minecraft:stone|8|0a01")
+
+    // Changed stack count drops stale ;c=
+    let p_cnt = parse_snap(raw)
+    p_cnt.entries[1].count = 9u64
+    assert !serialize_snap(p_cnt).contains(";c=1|")
+
+    // Same-base damage edit drops stale ;c= while preserving untouched slot ;c=
+    let p_dmg = parse_snap(raw)
+    p_dmg.entries[0].damage = 50u64
+    let s_dmg = serialize_snap(p_dmg)
+    assert !s_dmg.contains(";c=0|")
+    assert s_dmg.contains(";c=1|minecraft:stone|8|0a01")
+
+    // Removal (count = 0) drops entry and its ;c=
+    let p_rm = parse_snap(raw)
+    p_rm.entries[0].count = 0u64
+    let s_rm = serialize_snap(p_rm)
+    assert !s_rm.contains("diamond_sword")
+    assert !s_rm.contains(";c=0|")
+}
+
 test "invclone emits RestoreInventory onto online target and handles offline and missing source" {
     let ctx = xb_api.HotPluginContext.new("xb_invwatch")
     ctx.prepare_event(xb_api.HOT_EVENT_LOAD, 0u64, 0u64)
@@ -197,18 +262,24 @@ test "enderchest suite endersee endergive enderclear enderclone" {
     assert join_player(mut ctx, 1u64, 1u64, "Admin", 2u8, "sel=0") == xb_api.HOT_RET_ALLOW
     assert join_player(mut ctx, 2u64, 2u64, "Alex", 0u8, "sel=0") == xb_api.HOT_RET_ALLOW
 
-    // Initially empty
+    // Initially empty: opens 9x3 enderchest mirror with no chat dump
     assert run_cmd(mut ctx, 3u64, 1u64, "Admin", 2u8, "/esee Alex") == xb_api.HOT_RET_CANCEL
-    assert ctx.reply_text.contains("Alex (online) enderchest: empty")
+    assert ctx.reply_text.is_empty()
+    assert ctx.actions.len() == 1u64
+    assert ctx.actions[0] is .OpenEditableChestMenu { owner, target, rows, title, locked_slots, .. }
+        && owner == "xb_invwatch" && target == 1u64 && rows == 3u8
+        && title == "Alex's enderchest" && locked_slots == 0u64
     assert ctx.kv.get_view("viewer:admin") is .Some(v) && v == "ec:alex"
 
     // Give items (merges into existing stack and spills to slot 1)
     assert run_cmd(mut ctx, 4u64, 1u64, "Admin", 2u8, "/egive Alex shulker_box 10") == xb_api.HOT_RET_CANCEL
     assert run_cmd(mut ctx, 5u64, 1u64, "Admin", 2u8, "/enderchestgive Alex emerald 100") == xb_api.HOT_RET_CANCEL
     assert run_cmd(mut ctx, 6u64, 1u64, "Admin", 2u8, "/enderchestsee Alex") == xb_api.HOT_RET_CANCEL
-    assert ctx.reply_text.contains("[0] minecraft:shulker_box x10")
-    assert ctx.reply_text.contains("[1] minecraft:emerald x64")
-    assert ctx.reply_text.contains("[2] minecraft:emerald x36")
+    assert ctx.reply_text.is_empty()
+    assert ctx.actions.len() == 4u64
+    assert ctx.actions[1] is .SetMenuStack { slot, encoded, .. } && slot == 0u8 && encoded == "minecraft:shulker_box|10|"
+    assert ctx.actions[2] is .SetMenuStack { slot, encoded, .. } && slot == 1u8 && encoded == "minecraft:emerald|64|"
+    assert ctx.actions[3] is .SetMenuStack { slot, encoded, .. } && slot == 2u8 && encoded == "minecraft:emerald|36|"
 
     // Clone Alex's enderchest onto Admin
     assert run_cmd(mut ctx, 7u64, 1u64, "Admin", 2u8, "/eclone Alex Admin") == xb_api.HOT_RET_CANCEL
@@ -218,8 +289,9 @@ test "enderchest suite endersee endergive enderclear enderclone" {
     assert run_cmd(mut ctx, 8u64, 1u64, "Admin", 2u8, "/eclear Alex emerald") == xb_api.HOT_RET_CANCEL
     assert ctx.reply_text.contains("Cleared 100 x minecraft:emerald")
     assert run_cmd(mut ctx, 9u64, 1u64, "Admin", 2u8, "/endersee Alex") == xb_api.HOT_RET_CANCEL
-    assert ctx.reply_text.contains("minecraft:shulker_box x10")
-    assert !ctx.reply_text.contains("emerald")
+    assert ctx.reply_text.is_empty()
+    assert ctx.actions.len() == 2u64
+    assert ctx.actions[1] is .SetMenuStack { slot, encoded, .. } && slot == 0u8 && encoded == "minecraft:shulker_box|10|"
 
     // Full clear empties Admin's cloned enderchest
     assert run_cmd(mut ctx, 10u64, 1u64, "Admin", 2u8, "/enderchestclear Admin") == xb_api.HOT_RET_CANCEL
@@ -261,20 +333,21 @@ test "reload preserves snapshots queues viewer sessions and audit log stays boun
     assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
 
     assert join_player(mut ctx, 1u64, 1u64, "Admin", 2u8, "sel=0;0:minecraft:diamond:3:0:0") == xb_api.HOT_RET_ALLOW
-    assert run_cmd(mut ctx, 2u64, 1u64, "Admin", 2u8, "/invgive OfflineUser emerald 5") == xb_api.HOT_RET_CANCEL
-    assert run_cmd(mut ctx, 3u64, 1u64, "Admin", 2u8, "/invsee Admin") == xb_api.HOT_RET_CANCEL
+    assert join_player(mut ctx, 2u64, 2u64, "Target", 0u8, "sel=0;36:minecraft:emerald:2:0:0") == xb_api.HOT_RET_ALLOW
+    assert run_cmd(mut ctx, 3u64, 1u64, "Admin", 2u8, "/invgive OfflineUser emerald 5") == xb_api.HOT_RET_CANCEL
+    assert run_cmd(mut ctx, 4u64, 1u64, "Admin", 2u8, "/invsee Target") == xb_api.HOT_RET_CANCEL
 
     // Reload preserves everything
     ctx.reload_count = 1u64
-    ctx.prepare_event(xb_api.HOT_EVENT_RELOAD, 4u64, 1u64)
+    ctx.prepare_event(xb_api.HOT_EVENT_RELOAD, 5u64, 2u64)
     assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
     assert ctx.kv.get_view("inv:admin") is .Some(inv_a) && inv_a == "sel=0;0:minecraft:diamond:3:0:0"
-    assert ctx.kv.get_view("viewer:admin") is .Some(v) && v == "inv:admin"
+    assert ctx.kv.get_view("viewer:admin") is .Some(v) && v == "inv:target"
     assert ctx.lists.get_view("queue:offlineuser") is .Some(q) && q.len() == 1u64
 
     // Exceed AUDIT_LOG_CAP (256) and assert exact cap
     for i in 0u64..270u64 {
-        let _ = run_cmd(mut ctx, 10u64 + i, 1u64, "Admin", 2u8, "/invsee Admin")
+        let _ = run_cmd(mut ctx, 10u64 + i, 1u64, "Admin", 2u8, "/invsee Target")
     }
     assert ctx.lists.get_view(AUDIT_LOG_KEY) is .Some(log) && log.len() == AUDIT_LOG_CAP
     // Latest entry matches final tick 279
@@ -371,4 +444,283 @@ test "offline invgive queue is capped at MAX_OFFLINE_QUEUE" {
     }
     assert q_len == MAX_OFFLINE_QUEUE
     assert ctx.reply_text.contains("queue full")
+}
+
+priv fn run_tab(
+    mut ctx: xb_api.HotPluginContext,
+    tick: u64,
+    op_level: u8,
+    input: str,
+    online: [str],
+    seed: [str],
+) -> i32 {
+    ctx.prepare_event(xb_api.HOT_EVENT_TAB_COMPLETE, tick, online.len())
+    ctx.actor_op_level = op_level
+    ctx.text_arg = xb_api.own_str(input)
+    ctx.online_players.clear()
+    for i in 0..online.len() {
+        ctx.online_players.push(xb_api.own_str(online[i]))
+    }
+    ctx.suggestions.clear()
+    for i in 0..seed.len() {
+        ctx.suggestions.push(xb_api.own_str(seed[i]))
+    }
+    handle_event(mut ctx)
+}
+
+test "load and reload register invsee inv isee schema with op 2" {
+    let ctx = xb_api.HotPluginContext.new("xb_invwatch")
+    ctx.prepare_event(xb_api.HOT_EVENT_LOAD, 0u64, 0u64)
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+
+    let .Some(schema) = ctx.command_schema() else {
+        assert false
+        return
+    }
+    let doc = std.json.Value.parse(schema) catch {
+        _ => {
+            assert false
+            return
+        },
+    }
+    assert doc.get_view("permissions").is_none()
+    assert doc.get_view("command-permissions").is_some()
+    let .Some(cmds) = doc.get_view("commands") else {
+        assert false
+        return
+    }
+    for alias in ["invsee", "inv", "isee"] {
+        let .Some(entry) = cmds.get_view(alias) else {
+            assert false
+            return
+        }
+        assert entry.get_view("op") is .Some(ov) && ov.as_i64() == .Some(2i64)
+        assert entry.get_view("denied") is .Some(.Str { value }) && value == "[InvWatch] You do not have permission to use this command."
+        assert entry.get_view("args") is .Some(av) && av is .List { .. }
+    }
+
+    ctx.clear_command_schema()
+    assert ctx.command_schema().is_none()
+    ctx.prepare_event(xb_api.HOT_EVENT_RELOAD, 1u64, 0u64)
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+    assert ctx.command_schema() is .Some(reloaded) && reloaded == schema
+}
+
+test "tab complete offers online names only when authorized for root and player arg" {
+    let ctx = xb_api.HotPluginContext.new("xb_invwatch")
+    ctx.prepare_event(xb_api.HOT_EVENT_LOAD, 0u64, 0u64)
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+
+    let online = ["Alice", "Alex", "Bob", "Alice"]
+    let seed = ["Alice", "Bob"]
+
+    // Authorized op receives case-insensitive, deduped player completions on registered aliases.
+    assert run_tab(mut ctx, 1u64, 2u8, "/invsee ", online, []) == xb_api.HOT_RET_ALLOW
+    assert ctx.suggestions.len() == 3u64
+    assert ctx.suggestions[0] == "Alice" && ctx.suggestions[1] == "Alex" && ctx.suggestions[2] == "Bob"
+
+    assert run_tab(mut ctx, 2u64, 2u8, "/inv al", online, []) == xb_api.HOT_RET_ALLOW
+    assert ctx.suggestions.len() == 2u64
+    assert ctx.suggestions[0] == "Alice" && ctx.suggestions[1] == "Alex"
+
+    assert run_tab(mut ctx, 3u64, 2u8, "/ISEE b", online, []) == xb_api.HOT_RET_ALLOW
+    assert ctx.suggestions.len() == 1u64 && ctx.suggestions[0] == "Bob"
+
+    // Unauthorized caller never sees names on owned roots, even if seeded.
+    assert run_tab(mut ctx, 4u64, 0u8, "/invsee ", online, seed) == xb_api.HOT_RET_ALLOW
+    assert ctx.suggestions.is_empty()
+    assert run_tab(mut ctx, 5u64, 1u8, "/inv ", online, seed) == xb_api.HOT_RET_ALLOW
+    assert ctx.suggestions.is_empty()
+    assert run_tab(mut ctx, 6u64, 0u8, "/isee Al", online, seed) == xb_api.HOT_RET_ALLOW
+    assert ctx.suggestions.is_empty()
+
+    // Non-player trailing arguments do not expose player names even for authorized ops.
+    assert run_tab(mut ctx, 7u64, 2u8, "/invsee Alice ", online, seed) == xb_api.HOT_RET_ALLOW
+    assert ctx.suggestions.is_empty()
+    assert run_tab(mut ctx, 8u64, 2u8, "/invgive Alice ", online, seed) == xb_api.HOT_RET_ALLOW
+    assert ctx.suggestions.is_empty()
+    assert run_tab(mut ctx, 9u64, 2u8, "/invclone Alice Bob ", online, seed) == xb_api.HOT_RET_ALLOW
+    assert ctx.suggestions.is_empty()
+
+    // Clone second argument accepts a player name when authorized, never when unauthorized.
+    assert run_tab(mut ctx, 10u64, 2u8, "/invclone Alice b", online, []) == xb_api.HOT_RET_ALLOW
+    assert ctx.suggestions.len() == 1u64 && ctx.suggestions[0] == "Bob"
+    assert run_tab(mut ctx, 11u64, 0u8, "/invclone Alice ", online, seed) == xb_api.HOT_RET_ALLOW
+    assert ctx.suggestions.is_empty()
+
+    // Unrelated commands and bare roots without trailing space leave seeded suggestions untouched.
+    assert run_tab(mut ctx, 12u64, 0u8, "/help ", online, ["help_topic"]) == xb_api.HOT_RET_ALLOW
+    assert ctx.suggestions.len() == 1u64 && ctx.suggestions[0] == "help_topic"
+    assert run_tab(mut ctx, 13u64, 0u8, "/inv", online, ["invsee"]) == xb_api.HOT_RET_ALLOW
+    assert ctx.suggestions.len() == 1u64 && ctx.suggestions[0] == "invsee"
+}
+
+test "invwatch give and clear commands declare typed item and integer_range args" {
+    let ctx = xb_api.HotPluginContext.new("xb_invwatch")
+    ctx.prepare_event(xb_api.HOT_EVENT_LOAD, 0u64, 0u64)
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+    let .Some(raw) = ctx.command_schema() else {
+        assert false
+        return
+    }
+    let doc = std.json.Value.parse(raw) catch {
+        std.json.Bad { .. } => {
+            assert false
+            return
+        },
+    }
+    let .Some(cmds) = doc.get_view("commands") else {
+        assert false
+        return
+    }
+    assert doc.get_view("game") is .Some(.Bool { value }) && !value
+    assert doc.get_view("command-permission-op") is .Some(.Number { value }) && value.text == "2"
+    let .Some(cperms) = doc.get_view("command-permissions") else {
+        assert false
+        return
+    }
+    let inv_view_cmds: Vec<str> = ["invsee", "inv", "isee", "inventorysee"]
+    for i in 0u64..inv_view_cmds.len() {
+        let .Some(cp) = cperms.get_view(inv_view_cmds[i]) else {
+            assert false
+            return
+        }
+        assert cp.get_view("node") is .Some(.Str { value }) && value == "invseeplusplus.invsee.view"
+        assert cp.get_view("parent") is .Some(.Str { value }) && value == "invseeplusplus.view"
+        let .Some(entry) = cmds.get_view(inv_view_cmds[i]) else {
+            assert false
+            return
+        }
+        let .Some(.List { items: args }) = entry.get_view("args") else {
+            assert false
+            return
+        }
+        assert args.len() == 1u64
+        assert args[0].get_view("type") is .Some(.Str { value }) && value == "player"
+        assert args[0].get_view("optional").is_none()
+    }
+    let ec_view_cmds: Vec<str> = ["endersee", "esee", "enderchestsee"]
+    for i in 0u64..ec_view_cmds.len() {
+        let .Some(cp) = cperms.get_view(ec_view_cmds[i]) else {
+            assert false
+            return
+        }
+        assert cp.get_view("node") is .Some(.Str { value }) && value == "invseeplusplus.endersee.view"
+        assert cp.get_view("parent") is .Some(.Str { value }) && value == "invseeplusplus.view"
+    }
+    let give_cmds: Vec<str> = [
+        "invgive", "igive", "inventorygive", "endergive", "egive", "enderchestgive",
+    ]
+    for i in 0u64..give_cmds.len() {
+        let .Some(entry) = cmds.get_view(give_cmds[i]) else {
+            assert false
+            return
+        }
+        assert entry.get_view("op") is .Some(.Number { value }) && value.text == "2"
+        let .Some(.List { items: args }) = entry.get_view("args") else {
+            assert false
+            return
+        }
+        assert args.len() == 3u64
+        assert args[0].get_view("type") is .Some(.Str { value }) && value == "player"
+        assert args[0].get_view("optional").is_none()
+        assert args[1].get_view("type") is .Some(.Str { value }) && value == "item"
+        assert args[1].get_view("exec") is .Some(.Bool { value }) && value
+        assert args[1].get_view("optional").is_none()
+        assert args[2].get_view("type") is .Some(.Str { value }) && value == "integer_range"
+        assert args[2].get_view("min") is .Some(.Number { value }) && value.text == "1"
+        assert args[2].get_view("max").is_none()
+        assert args[2].get_view("optional").is_none()
+    }
+    let clear_cmds: Vec<str> = [
+        "invclear", "iclear", "inventoryclear", "enderclear", "eclear", "enderchestclear",
+    ]
+    for i in 0u64..clear_cmds.len() {
+        let .Some(entry) = cmds.get_view(clear_cmds[i]) else {
+            assert false
+            return
+        }
+        assert entry.get_view("op") is .Some(.Number { value }) && value.text == "2"
+        let .Some(.List { items: args }) = entry.get_view("args") else {
+            assert false
+            return
+        }
+        assert args.len() == 2u64
+        assert args[0].get_view("type") is .Some(.Str { value }) && value == "player"
+        assert args[0].get_view("exec") is .Some(.Bool { value }) && value
+        assert args[0].get_view("optional").is_none()
+        assert args[1].get_view("type") is .Some(.Str { value }) && value == "item"
+        assert args[1].get_view("optional").is_none()
+    }
+    let clone_cmds: Vec<str> = [
+        "invclone", "iclone", "inventoryclone", "enderclone", "eclone", "enderchestclone",
+    ]
+    for i in 0u64..clone_cmds.len() {
+        let .Some(entry) = cmds.get_view(clone_cmds[i]) else {
+            assert false
+            return
+        }
+        assert entry.get_view("op") is .Some(.Number { value }) && value.text == "2"
+        let .Some(.List { items: args }) = entry.get_view("args") else {
+            assert false
+            return
+        }
+        assert args.len() == 2u64
+        assert args[0].get_view("name") is .Some(.Str { value }) && value == "source"
+        assert args[0].get_view("type") is .Some(.Str { value }) && value == "player"
+        assert args[0].get_view("exec") is .Some(.Bool { value }) && value
+        assert args[0].get_view("optional").is_none()
+        assert args[1].get_view("name") is .Some(.Str { value }) && value == "target"
+        assert args[1].get_view("type") is .Some(.Str { value }) && value == "player"
+        assert args[1].get_view("optional").is_none()
+    }
+}
+
+test "view grant allows ordinary readonly invsee without write or tab leaks" {
+    let ctx = xb_api.HotPluginContext.new("xb_invwatch")
+    ctx.prepare_event(xb_api.HOT_EVENT_LOAD, 0u64, 0u64)
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+
+    assert join_player(mut ctx, 1u64, 1u64, "Alice", 0u8, "sel=0;0:minecraft:diamond:3:0:0") == xb_api.HOT_RET_ALLOW
+    assert join_player(mut ctx, 2u64, 2u64, "Bob", 0u8, "sel=0") == xb_api.HOT_RET_ALLOW
+    let perm_key = "${xb_api.HOST_PERM_FLAG_PREFIX}invseeplusplus.invsee.view"
+    let online: Vec<str> = ["Alice", "Bob"]
+
+    // Without grant: ordinary Bob cannot run /invsee or get suggestions.
+    assert run_cmd(mut ctx, 3u64, 2u64, "Bob", 0u8, "/invsee Alice") == xb_api.HOT_RET_CANCEL
+    assert ctx.reply_text.contains("do not have permission")
+    assert run_tab(mut ctx, 4u64, 0u8, "/invsee ", online, ["Alice", "Bob"]) == xb_api.HOT_RET_ALLOW
+    assert ctx.suggestions.is_empty()
+
+    // With view grant: ordinary Bob opens Alice's inventory strictly read-only.
+    ctx.flags.insert(xb_api.own_str(perm_key), true)
+    assert run_cmd(mut ctx, 5u64, 2u64, "Bob", 0u8, "/invsee Alice") == xb_api.HOT_RET_CANCEL
+    assert ctx.reply_text.is_empty()
+    let saw_readonly = false
+    for i in 0u64..ctx.actions.len() {
+        if ctx.actions[i] is .OpenChestMenu { .. } {
+            saw_readonly = true
+        }
+    }
+    assert saw_readonly
+    assert !actor_can_edit_mirror(ctx, "bob", false)
+    assert run_tab(mut ctx, 6u64, 0u8, "/invsee ", online, []) == xb_api.HOT_RET_ALLOW
+    assert ctx.suggestions.len() == 2u64
+
+    // View grant does NOT escalate to write, endersee, or their tab completions.
+    for denied in ["/invgive Alice diamond 1", "/invclear Alice", "/invclone Alice Bob", "/endersee Alice"] {
+        assert run_cmd(mut ctx, 7u64, 2u64, "Bob", 0u8, denied) == xb_api.HOT_RET_CANCEL
+        assert ctx.reply_text.contains("do not have permission")
+    }
+    for denied_tab in ["/invgive ", "/invclear ", "/invclone ", "/endersee "] {
+        assert run_tab(mut ctx, 8u64, 0u8, denied_tab, online, ["Alice", "Bob"]) == xb_api.HOT_RET_ALLOW
+        assert ctx.suggestions.is_empty()
+    }
+
+    // Revoking the grant immediately blocks /invsee and clears suggestions again.
+    ctx.flags.insert(xb_api.own_str(perm_key), false)
+    assert run_cmd(mut ctx, 9u64, 2u64, "Bob", 0u8, "/invsee Alice") == xb_api.HOT_RET_CANCEL
+    assert ctx.reply_text.contains("do not have permission")
+    assert run_tab(mut ctx, 10u64, 0u8, "/invsee ", online, ["Alice", "Bob"]) == xb_api.HOT_RET_ALLOW
+    assert ctx.suggestions.is_empty()
 }

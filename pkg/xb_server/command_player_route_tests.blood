@@ -1,0 +1,1068 @@
+/// Deterministic tests for actor-aware unsigned and signed player command
+/// routing, dynamic permissions, selector authorization, vanish visibility,
+/// `/msg` -> `admin_note_whisper` -> `/reply` + disconnect cleanup, reserved
+/// `/gamemode`, and unknown `/admin` error output.
+namespace xb_server
+
+priv fn cpr_test_server(work_dir: str) -> ServerState {
+    let cfg = ServerConfig.default()
+    cfg.work_dir = work_dir.clone()
+    cfg.world_dir = .None
+    cfg.command_spam_threshold_seconds = 0
+    let srv = ServerState.minimal(move cfg)
+    srv.access.loaded = true
+    srv.unix_millis = 1766620800_000i64
+    srv
+}
+
+priv fn cpr_test_attach_with_uuid(
+    mut srv: ServerState,
+    hub: std.sync.Shared<std.sync.Mutex<xb_net.LoopbackHub>>,
+    addr: str,
+    name: str,
+    uuid: xb_proto.Uuid,
+    eid: i32,
+    op_level: u8,
+) -> xb_net.ConnId {
+    let conn = xb_net.client_connect(hub, addr)
+    let s = Session.new(conn, addr)
+    s.phase = .Play
+    s.loaded = true
+    s.entity_id = eid
+    s.name = xb_api.own_str(name)
+    s.uuid = uuid
+    s.op_level = op_level
+    s.x = 0.5
+    s.y = 64.0
+    s.z = 0.5
+    let _ = srv.play_conns.insert(conn.raw)
+    srv.entity_to_conn.insert(eid, conn.raw)
+    srv.sessions.insert(conn.raw, move s)
+    conn
+}
+
+priv fn cpr_test_attach(
+    mut srv: ServerState,
+    hub: std.sync.Shared<std.sync.Mutex<xb_net.LoopbackHub>>,
+    addr: str,
+    name: str,
+    eid: i32,
+    op_level: u8,
+) -> (xb_net.ConnId, xb_proto.Uuid) {
+    let uuid = xb_proto.Uuid.offline_player(name)
+    let conn = cpr_test_attach_with_uuid(mut srv, hub, addr, name, uuid, eid, op_level)
+    (conn, uuid)
+}
+
+priv fn cpr_test_send_unsigned(
+    mut srv: ServerState,
+    conn: xb_net.ConnId,
+    cmd: str,
+) needs { std.sys.Fs, xb_net.NetTransport, xb_plugins.HotLoader } {
+    let w = xb_proto.PacketWriter.new()
+    w.write_varint(xb_proto.PLAY_SB_CHAT_COMMAND)
+    xb_proto.ChatCommand { command: cmd.clone() }.encode(mut w)
+    handle_frame(mut srv, conn, w.view_of())
+}
+
+priv fn cpr_test_send_signed(
+    mut srv: ServerState,
+    conn: xb_net.ConnId,
+    cmd: str,
+) needs { std.sys.Fs, xb_net.NetTransport, xb_plugins.HotLoader } {
+    let w = xb_proto.PacketWriter.new()
+    w.write_varint(xb_proto.PLAY_SB_CHAT_COMMAND_SIGNED)
+    w.write_str(cmd)
+    w.write_i64_be(0i64)
+    w.write_i64_be(0i64)
+    w.write_varint(0i32)
+    w.write_varint(0i32)
+    w.write_u8(0u8)
+    w.write_u8(0u8)
+    w.write_u8(0u8)
+    w.write_i8(0i8)
+    handle_frame(mut srv, conn, w.view_of())
+}
+
+priv fn cpr_test_collect_component_text(tc: xb_proto.TextComponent, mut b: std.text.Builder) {
+    if !tc.text.is_empty() {
+        b.push_str(tc.text)
+    }
+    if tc.translate is .Some(key) {
+        b.push_str(key)
+        for arg in tc.translate_with.view_of() {
+            cpr_test_collect_component_text(arg, mut b)
+        }
+    }
+    for i in 0..tc.extra.len() {
+        cpr_test_collect_component_text(tc.extra[i], mut b)
+    }
+}
+
+priv fn cpr_test_syschat_text(pkts: [(i32, Vec<u8>)]) -> str {
+    let b = std.text.Builder.with_capacity(64u64)
+    let first = true
+    for i in 0..pkts.len() {
+        let (pid, payload) = pkts[i]
+        if pid == xb_proto.PLAY_CB_SYSTEM_CHAT {
+            let decoded: Option<xb_proto.SystemChat> = try {
+                let r = xb_proto.PacketReader.new(payload.view_of())
+                .Some(xb_proto.SystemChat.decode(mut r)?)
+            } catch {
+                err => {
+                    let _ = err
+                    .None
+                },
+            }
+            if decoded is .Some(sc) {
+                if !first {
+                    b.push_str("\n")
+                }
+                cpr_test_collect_component_text(sc.content, mut b)
+                first = false
+            }
+        }
+    }
+    b.finish()
+}
+
+priv struct CprDecodedWhisper {
+    type_id: i32,
+    msg_text: str,
+    msg_click: str,
+    msg_hover: str,
+    name_text: str,
+    name_click: str,
+    name_hover: str,
+    has_target: bool,
+    target_text: str,
+}
+
+priv fn cpr_test_tag_text_and_click(tag: xb_nbt.NbtTag) -> (str, str, str) {
+    match tag {
+        .String(s) => (s.clone(), "", ""),
+        .Compound(c) => {
+            let txt = c.get_str("text") ?? ""
+            let click = match c.get_compound("click_event") {
+                .Some(cc) => cc.get_str("command") ?? "",
+                .None => "",
+            }
+            let hover = match c.get_compound("hover_event") {
+                .Some(hc) => hc.get_str("value") ?? "",
+                .None => "",
+            }
+            (txt, click, hover)
+        },
+        _ => ("", "", ""),
+    }
+}
+
+priv fn cpr_test_decode_disguised(pkts: [(i32, Vec<u8>)]) -> Option<CprDecodedWhisper> {
+    for i in 0..pkts.len() {
+        let (pid, payload) = pkts[i]
+        if pid == xb_proto.PLAY_CB_DISGUISED_CHAT {
+            let decoded: Option<CprDecodedWhisper> = try {
+                let r = xb_proto.PacketReader.new(payload.view_of())
+                let msg = r.read_nbt_network_tag()?
+                let type_id = r.read_varint()? - 1i32
+                let name = r.read_nbt_network_tag()?
+                let has_target_flag = r.read_bool()?
+                let target_text = if has_target_flag {
+                    let ttag = r.read_nbt_network_tag()?
+                    let (tt, _, _) = cpr_test_tag_text_and_click(ttag)
+                    tt
+                } else {
+                    ""
+                }
+                let (msg_text, msg_click, msg_hover) = cpr_test_tag_text_and_click(msg)
+                let (name_text, name_click, name_hover) = cpr_test_tag_text_and_click(name)
+                .Some(CprDecodedWhisper {
+                    type_id,
+                    msg_text,
+                    msg_click,
+                    msg_hover,
+                    name_text,
+                    name_click,
+                    name_hover,
+                    has_target: has_target_flag,
+                    target_text,
+                })
+            } catch {
+                err => {
+                    let _ = err
+                    .None
+                },
+            }
+            return decoded
+        }
+    }
+    .None
+}
+
+priv fn cpr_test_chat_component(pkts: [(i32, Vec<u8>)], index: u64) -> xb_nbt.NbtCompound {
+    let seen = 0u64
+    for i in 0..pkts.len() {
+        let (pid, payload) = pkts[i]
+        if pid != xb_proto.PLAY_CB_SYSTEM_CHAT { continue }
+        if seen == index {
+            let r = xb_proto.PacketReader.new(payload.view_of())
+            let tag = r.read_nbt_network_tag() ?? xb_nbt.NbtTag.End
+            match move tag {
+                .Compound(c) => return move c,
+                _ => break,
+            }
+        }
+        seen += 1u64
+    }
+    assert false
+    xb_nbt.NbtCompound.new()
+}
+
+priv fn cpr_test_unknown(pkts: [(i32, Vec<u8>)], cmd: str) {
+    assert test_count_pkt(pkts, xb_proto.PLAY_CB_SYSTEM_CHAT) == 2u64
+    let error = cpr_test_chat_component(pkts, 0u64)
+    assert error.get_str("text") == .Some("Unknown or incomplete command. See below for error")
+    assert error.get_str("color") == .Some("red")
+    let context = cpr_test_chat_component(pkts, 1u64)
+    assert context.get_str("color") == .Some("gray")
+    let .Some(click) = context.get_compound("click_event") else { assert false; return }
+    assert click.get_str("action") == .Some("suggest_command")
+    assert click.get_str("command") == .Some("/$cmd")
+    let .Some(extra) = context.get_list("extra") else { assert false; return }
+    assert extra.get_str(0u64) == .Some("")
+    let .Some(rest) = extra.get_compound(1u64) else { assert false; return }
+    let .Some(here) = extra.get_compound(2u64) else { assert false; return }
+    assert rest.get_str("text") is .Some(text) && text == cmd
+    assert rest.get_str("color") == .Some("red")
+    assert (rest.get_bool("underlined") ?? false)
+    assert here.get_str("translate") == .Some("command.context.here")
+    assert here.get_str("color") == .Some("red")
+    assert (here.get_bool("italic") ?? false)
+}
+
+priv fn cpr_test_admin_source(pkts: [(i32, Vec<u8>)], source: str) {
+    assert test_count_pkt(pkts, xb_proto.PLAY_CB_SYSTEM_CHAT) == 1u64
+    let admin = cpr_test_chat_component(pkts, 0u64)
+    assert admin.get_str("translate") == .Some("chat.type.admin")
+    let .Some(args) = admin.get_list("with") else { assert false; return }
+    let .Some(actor) = args.get_compound(0u64) else { assert false; return }
+    assert actor.get_str("text") is .Some(text) && text == source
+}
+
+test "plugin effects are silent while RCON and player feedback identify the source to other admins" {
+    provide { std.sys.MemFs, xb_plugins.HotLoader.Noop } {
+        let srv = cpr_test_server("/cpr_feedback")
+        let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+        let hub_lay = hub.share()
+        provide { xb_net.NetTransport.Loopback(hub_lay) } {
+            let (alice, a) = cpr_test_attach(mut srv, hub, "127.0.0.1:46201", "Alice", 41, 0u8)
+            let (bob, b) = cpr_test_attach(mut srv, hub, "127.0.0.1:46202", "Bob", 42, 0u8)
+            let _ = access_op_add(mut srv, a.to_dashed_str(), "Alice", 2u8)
+            let _ = access_op_add(mut srv, b.to_dashed_str(), "Bob", 3u8)
+            let _ = test_drain_packets(hub, alice)
+            let _ = test_drain_packets(hub, bob)
+
+            srv.pending_console_cmds.push(.Command("effect give Alice speed infinite 1"))
+            flush_pending_console_cmds(mut srv)
+            assert test_count_pkt(test_drain_packets(hub, alice).view_of(), xb_proto.PLAY_CB_UPDATE_MOB_EFFECT) == 1u64
+            assert test_count_pkt(test_drain_packets(hub, bob).view_of(), xb_proto.PLAY_CB_SYSTEM_CHAT) == 0u64
+
+            let (reply, _) = handle_rcon_command(mut srv, "effect give Alice speed infinite 2")
+            assert reply.contains("Alice")
+            cpr_test_admin_source(test_drain_packets(hub, bob).view_of(), "rcon")
+            assert test_count_pkt(test_drain_packets(hub, alice).view_of(), xb_proto.PLAY_CB_SYSTEM_CHAT) == 0u64
+
+            cpr_test_send_unsigned(mut srv, alice, "effect give Alice speed infinite 3")
+            cpr_test_admin_source(test_drain_packets(hub, bob).view_of(), "Alice")
+            assert test_count_pkt(test_drain_packets(hub, alice).view_of(), xb_proto.PLAY_CB_SYSTEM_CHAT) == 1u64
+
+            srv.stage7.gamerules.send_command_feedback = false
+            let unknown = "whisper Bob private"
+            cpr_test_send_signed(mut srv, alice, unknown)
+            cpr_test_unknown(test_drain_packets(hub, alice).view_of(), unknown)
+            let other = test_drain_packets(hub, bob)
+            assert test_count_pkt(other.view_of(), xb_proto.PLAY_CB_SYSTEM_CHAT) == 0u64
+            assert test_count_pkt(other.view_of(), xb_proto.PLAY_CB_DISGUISED_CHAT) == 0u64
+        }
+        std.sync.Shared.release_mutex(move hub_lay)
+        std.sync.Shared.release_mutex(move hub)
+    }
+}
+
+test "unsigned and signed player routes gate runtime commands and keep dynamic OP/gamemode" {
+    provide { std.sys.MemFs, xb_plugins.HotLoader.Noop } {
+        let srv = cpr_test_server("/cpr_roles")
+        let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+        let hub_lay = hub.share()
+        provide { xb_net.NetTransport.Loopback(hub_lay) } {
+            // Stale session op_level=4 with access.loaded=true and empty ops => effective OP 0.
+            let (alice, alice_u) = cpr_test_attach(mut srv, hub, "127.0.0.1:46101", "Alice", 21, 4u8)
+            let alice_uuid = alice_u.to_dashed_str()
+
+            cpr_test_send_unsigned(mut srv, alice, "tps")
+            cpr_test_unknown(test_drain_packets(hub, alice).view_of(), "tps")
+
+            cpr_test_send_signed(mut srv, alice, "version")
+            cpr_test_unknown(test_drain_packets(hub, alice).view_of(), "version")
+
+            cpr_test_send_unsigned(mut srv, alice, "return 42")
+            cpr_test_unknown(test_drain_packets(hub, alice).view_of(), "return 42")
+            cpr_test_send_signed(mut srv, alice, "return run list")
+            cpr_test_unknown(test_drain_packets(hub, alice).view_of(), "return run list")
+
+            // Grant then revoke bukkit.command.tps dynamically.
+            let tps_node = perm_node_key(alice_uuid, "bukkit.command.tps")
+            srv.plugin_perm_nodes.insert(tps_node.clone(), true)
+            cpr_test_send_signed(mut srv, alice, "tps")
+            let tps_allowed = cpr_test_syschat_text(test_drain_packets(hub, alice).view_of())
+            assert tps_allowed.contains("TPS:")
+
+            let _ = srv.plugin_perm_nodes.remove(tps_node)
+            cpr_test_send_unsigned(mut srv, alice, "tps")
+            let tps_revoked = cpr_test_syschat_text(test_drain_packets(hub, alice).view_of())
+            assert tps_revoked.contains("Unknown or incomplete command")
+
+            // Reserved native /gamemode: denied at OP 0, applied at OP 2, denied again after revoke.
+            cpr_test_send_unsigned(mut srv, alice, "gamemode creative")
+            cpr_test_unknown(test_drain_packets(hub, alice).view_of(), "gamemode creative")
+            assert (match srv.sessions.get_view(alice.raw) {
+                .Some(s) => s.vitals.gamemode == .Survival,
+                .None => false,
+            })
+
+            let _ = access_op_add(mut srv, alice_uuid, "Alice", 2u8)
+            cpr_test_send_signed(mut srv, alice, "return 42")
+            assert test_count_pkt(test_drain_packets(hub, alice).view_of(), xb_proto.PLAY_CB_SYSTEM_CHAT) == 0u64
+            cpr_test_send_signed(mut srv, alice, "gamemode creative")
+            let _ = test_drain_packets(hub, alice)
+            assert (match srv.sessions.get_view(alice.raw) {
+                .Some(s) => s.vitals.gamemode == .Creative,
+                .None => false,
+            })
+
+            let _ = access_op_remove(mut srv, alice_uuid, "Alice")
+            cpr_test_send_unsigned(mut srv, alice, "gamemode survival")
+            cpr_test_unknown(test_drain_packets(hub, alice).view_of(), "gamemode survival")
+            assert (match srv.sessions.get_view(alice.raw) {
+                .Some(s) => s.vitals.gamemode == .Creative,
+                .None => false,
+            })
+
+            // Unknown /admin is never short-circuited on unsigned or signed routes.
+            cpr_test_send_unsigned(mut srv, alice, "admin")
+            cpr_test_unknown(test_drain_packets(hub, alice).view_of(), "admin")
+
+            cpr_test_send_signed(mut srv, alice, "admin")
+            cpr_test_unknown(test_drain_packets(hub, alice).view_of(), "admin")
+            assert handle_parity_command_as(mut srv, .Some(alice.raw), "admin").is_none()
+
+            // Cursor-0 masking omits leading '/' and '...' and still delivers failures with send_command_feedback=false.
+            assert cpr_mask_player_denial("/admin", false, "You do not have permission to use this command") == "Unknown or incomplete command. See below for error\nadmin<--[HERE]"
+            assert cpr_mask_player_denial("execute if entity @a", false, "Failed: permission denied") == "Unknown or incomplete command. See below for error\nexecute if entity @a<--[HERE]"
+            assert cpr_mask_player_denial("/tps", true, "You do not have permission to use this command") == "You do not have permission to use this command"
+            srv.stage7.gamerules.send_command_feedback = false
+            if rt_player_actor(srv, alice.raw, false) is .Some(act) {
+                let quiet_deny = rt_deliver_feedback(mut srv, act, "/tps", RuntimeCmdOutcome.permission_denied(false))
+                assert quiet_deny == "Unknown or incomplete command. See below for error\ntps<--[HERE]"
+                cpr_test_unknown(test_drain_packets(hub, alice).view_of(), "tps")
+            } else {
+                assert false
+            }
+            srv.stage7.gamerules.send_command_feedback = true
+        }
+        std.sync.Shared.release_mutex(move hub_lay)
+        std.sync.Shared.release_mutex(move hub)
+    }
+}
+
+test "/msg records whisper partners, enforces vanish and selector perms, enables /reply, and clears on disconnect" {
+    provide { std.sys.MemFs, xb_plugins.HotLoader.Noop } {
+        let srv = cpr_test_server("/cpr_whisper")
+        let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+        let hub_lay = hub.share()
+        provide { xb_net.NetTransport.Loopback(hub_lay) } {
+            let (alice, alice_u) = cpr_test_attach(mut srv, hub, "127.0.0.1:46102", "Alice", 31, 0u8)
+            let (bob, bob_u) = cpr_test_attach(mut srv, hub, "127.0.0.1:46103", "Bob", 32, 0u8)
+            let alice_uuid = alice_u.to_dashed_str()
+
+            // Selector blocked for non-OP without minecraft.command.selector.
+            cpr_test_send_unsigned(mut srv, alice, "msg @a secret")
+            let denied = test_drain_packets(hub, alice)
+            assert test_count_pkt(denied.view_of(), xb_proto.PLAY_CB_SYSTEM_CHAT) == 2u64
+            assert cpr_test_chat_component(denied.view_of(), 0u64).get_str("text") == .Some("Selector not allowed")
+            let context = cpr_test_chat_component(denied.view_of(), 1u64)
+            let .Some(parts) = context.get_list("extra") else { assert false; return }
+            assert parts.get_str(0u64) == .Some("msg ")
+            let .Some(tail) = parts.get_compound(1u64) else { assert false; return }
+            assert tail.get_str("text") == .Some("@a secret")
+            assert (tail.get_bool("underlined") ?? false)
+            let .Some(suggest) = context.get_compound("click_event") else { assert false; return }
+            assert suggest.get_str("action") == .Some("suggest_command")
+            assert suggest.get_str("command") == .Some("/msg @a secret")
+            assert test_count_pkt(test_drain_packets(hub, bob).view_of(), xb_proto.PLAY_CB_DISGUISED_CHAT) == 0u64
+            assert srv.admin_ops.last_whisper_partner.is_empty()
+
+            // Vanished target is hidden from OP 0 sender and never recorded.
+            srv.vanished_players.insert(bob.raw, 2u8)
+            cpr_test_send_unsigned(mut srv, alice, "msg Bob hidden")
+            let van_reply = cpr_test_syschat_text(test_drain_packets(hub, alice).view_of())
+            assert van_reply.contains("No player was found")
+            assert test_count_pkt(test_drain_packets(hub, bob).view_of(), xb_proto.PLAY_CB_DISGUISED_CHAT) == 0u64
+            assert srv.admin_ops.last_whisper_partner.is_empty()
+            let _ = srv.vanished_players.remove(bob.raw)
+
+            // Successful unsigned /msg records UUID whisper partners and delivers plain outgoing + clickable incoming.
+            cpr_test_send_unsigned(mut srv, alice, "msg Bob hello")
+            let alice_pkts = test_drain_packets(hub, alice)
+            let bob_pkts = test_drain_packets(hub, bob)
+            assert test_count_pkt(alice_pkts.view_of(), xb_proto.PLAY_CB_DISGUISED_CHAT) == 1u64
+            assert test_count_pkt(bob_pkts.view_of(), xb_proto.PLAY_CB_DISGUISED_CHAT) == 1u64
+            if cpr_test_decode_disguised(alice_pkts.view_of()) is .Some(out_w) {
+                assert out_w.type_id == 3i32 && out_w.name_text == "Alice" && out_w.name_click.is_empty() && out_w.has_target && out_w.target_text == "Bob"
+            } else {
+                assert false
+            }
+            if cpr_test_decode_disguised(bob_pkts.view_of()) is .Some(in_w) {
+                assert in_w.type_id == 2i32 && in_w.name_text == "Alice" && in_w.name_click == "/msg Alice " && in_w.name_hover == "Click to reply"
+                assert in_w.msg_text == "hello" && in_w.msg_click == "/msg Alice " && in_w.msg_hover == "Click to reply" && !in_w.has_target
+            } else {
+                assert false
+            }
+            assert srv.admin_ops.last_whisper_partner.lookup(alice_u) == .Some(bob_u)
+            assert srv.admin_ops.last_whisper_partner.lookup(bob_u) == .Some(alice_u)
+
+            // Direct ExtraCommand.Msg matches plain names, click/hover interaction, and exact error handling.
+            let parsed_extra: Option<xb_commands.ExtraCommand> = try {
+                .Some(xb_commands.parse_extra_command("msg Bob extra hi")?)
+            } catch {
+                xb_commands.ParseError { message, cursor } => {
+                    let _ = message
+                    let _ = cursor
+                    .None
+                },
+            }
+            match move parsed_extra {
+                .Some(ec_msg) => {
+                    assert handle_extra_command(mut srv, alice, "Alice", 0.5, 64.0, 0.5, 0.0f32, 0.0f32, move ec_msg).is_empty()
+                    let ex_a = test_drain_packets(hub, alice)
+                    let ex_b = test_drain_packets(hub, bob)
+                    if cpr_test_decode_disguised(ex_a.view_of()) is .Some(ex_out) {
+                        assert ex_out.type_id == 3i32 && ex_out.name_text == "Alice" && ex_out.name_click.is_empty() && ex_out.has_target && ex_out.target_text == "Bob"
+                    } else {
+                        assert false
+                    }
+                    if cpr_test_decode_disguised(ex_b.view_of()) is .Some(ex_in) {
+                        assert ex_in.type_id == 2i32 && ex_in.name_text == "Alice" && ex_in.name_click == "/msg Alice " && ex_in.name_hover == "Click to reply"
+                        assert ex_in.msg_text == "extra hi" && ex_in.msg_click == "/msg Alice " && ex_in.msg_hover == "Click to reply" && !ex_in.has_target
+                    } else {
+                        assert false
+                    }
+                },
+                .None => {
+                    assert false
+                },
+            }
+
+            // Too-long whisper returns exact Rust error and still delivers it when send_command_feedback=false.
+            let long_buf = std.text.Builder.with_capacity(260u64)
+            for _ in 0..257u64 {
+                long_buf.push_str("x")
+            }
+            let over_msg = long_buf.finish()
+            srv.stage7.gamerules.send_command_feedback = false
+            cpr_test_send_unsigned(mut srv, alice, "msg Bob $over_msg")
+            let tl_pkts = test_drain_packets(hub, alice)
+            assert test_count_pkt(tl_pkts.view_of(), xb_proto.PLAY_CB_SYSTEM_CHAT) == 1u64
+            assert cpr_test_syschat_text(tl_pkts.view_of()) == "Chat message was too long (257 > maximum 256 characters)"
+            let parsed_over: Option<xb_commands.ExtraCommand> = try {
+                .Some(xb_commands.parse_extra_command("msg Bob $over_msg")?)
+            } catch {
+                xb_commands.ParseError { message, cursor } => {
+                    let _ = message
+                    let _ = cursor
+                    .None
+                },
+            }
+            match move parsed_over {
+                .Some(ec_over) => {
+                    assert handle_extra_command(mut srv, alice, "Alice", 0.5, 64.0, 0.5, 0.0f32, 0.0f32, move ec_over) == "Chat message was too long (257 > maximum 256 characters)"
+                    let ex_tl_pkts = test_drain_packets(hub, alice)
+                    assert test_count_pkt(ex_tl_pkts.view_of(), xb_proto.PLAY_CB_SYSTEM_CHAT) == 1u64
+                    assert cpr_test_syschat_text(ex_tl_pkts.view_of()) == "Chat message was too long (257 > maximum 256 characters)"
+                },
+                .None => {
+                    assert false
+                },
+            }
+            srv.stage7.gamerules.send_command_feedback = true
+
+            // RCON source casing is lowercase "rcon" with no reply click event.
+            access_set_in_rcon(mut srv, true)
+            assert cpr_try_whisper_command(mut srv, .None, "Server", 0.0, 64.0, 0.0, 0.0f32, 0.0f32, "msg Bob fromrcon") == .Some("You whisper to Bob: fromrcon")
+            let rcon_w_opt = cpr_test_decode_disguised(test_drain_packets(hub, bob).view_of())
+            access_set_in_rcon(mut srv, false)
+            if rcon_w_opt is .Some(rcon_w) {
+                assert rcon_w.type_id == 2i32 && rcon_w.name_text == "rcon" && rcon_w.name_click.is_empty() && rcon_w.msg_click.is_empty() && !rcon_w.has_target
+            } else {
+                assert false
+            }
+
+            // Signed /reply reaches the last whisper partner.
+            cpr_test_send_signed(mut srv, bob, "reply hey")
+            assert test_count_pkt(test_drain_packets(hub, bob).view_of(), xb_proto.PLAY_CB_DISGUISED_CHAT) == 1u64
+            assert test_count_pkt(test_drain_packets(hub, alice).view_of(), xb_proto.PLAY_CB_DISGUISED_CHAT) == 1u64
+
+            // Selector grant unlocks @a whisper for non-OP sender.
+            srv.plugin_perm_nodes.insert(perm_node_key(alice_uuid, "minecraft.command.selector"), true)
+            let parity_msg = handle_parity_command_as(mut srv, .Some(alice.raw), "msg @a ping")
+            assert parity_msg == .Some("")
+            assert test_count_pkt(test_drain_packets(hub, bob).view_of(), xb_proto.PLAY_CB_DISGUISED_CHAT) == 1u64
+            let _ = test_drain_packets(hub, alice)
+
+            // Disconnect preserves UUID-keyed whisper partners; with announce_join_leave=false
+            // (default matching Rust), no leave broadcast is emitted. Verify offline /reply refuses
+            // (even with send_command_feedback=false) without clearing or leaking to third parties
+            // or same-name UUID impostors, and verify rename/rejoin restores /reply both ways.
+            remove_session(mut srv, alice.raw)
+            assert cpr_test_syschat_text(test_drain_packets(hub, bob).view_of()) == ""
+            assert srv.admin_ops.last_whisper_partner.lookup(alice_u) == .Some(bob_u)
+            assert srv.admin_ops.last_whisper_partner.lookup(bob_u) == .Some(alice_u)
+            let (charlie, _) = cpr_test_attach(mut srv, hub, "127.0.0.1:46104", "Charlie", 33, 0u8)
+            let impostor = cpr_test_attach_with_uuid(
+                mut srv,
+                hub,
+                "127.0.0.1:46105",
+                "Alice",
+                xb_proto.Uuid.offline_player("AliceImpostor"),
+                34,
+                0u8,
+            )
+            cpr_test_send_signed(mut srv, bob, "reply after")
+            let bob_off = test_drain_packets(hub, bob)
+            assert test_count_pkt(bob_off.view_of(), xb_proto.PLAY_CB_DISGUISED_CHAT) == 0u64
+            assert cpr_test_syschat_text(bob_off.view_of()) == "No player was found"
+            assert test_count_pkt(test_drain_packets(hub, charlie).view_of(), xb_proto.PLAY_CB_DISGUISED_CHAT) == 0u64
+            assert test_count_pkt(test_drain_packets(hub, impostor).view_of(), xb_proto.PLAY_CB_DISGUISED_CHAT) == 0u64
+            assert srv.admin_ops.last_whisper_partner.lookup(bob_u) == .Some(alice_u)
+
+            srv.stage7.gamerules.send_command_feedback = false
+            cpr_test_send_signed(mut srv, bob, "reply quiet")
+            let bob_quiet = test_drain_packets(hub, bob)
+            assert test_count_pkt(bob_quiet.view_of(), xb_proto.PLAY_CB_DISGUISED_CHAT) == 0u64
+            assert cpr_test_syschat_text(bob_quiet.view_of()) == "No player was found"
+            assert test_count_pkt(test_drain_packets(hub, charlie).view_of(), xb_proto.PLAY_CB_DISGUISED_CHAT) == 0u64
+            assert test_count_pkt(test_drain_packets(hub, impostor).view_of(), xb_proto.PLAY_CB_DISGUISED_CHAT) == 0u64
+            srv.stage7.gamerules.send_command_feedback = true
+
+            remove_session(mut srv, impostor.raw)
+            assert cpr_test_syschat_text(test_drain_packets(hub, bob).view_of()) == ""
+            assert cpr_test_syschat_text(test_drain_packets(hub, charlie).view_of()) == ""
+
+            let alice2 = cpr_test_attach_with_uuid(mut srv, hub, "127.0.0.1:46106", "AliceNew", alice_u, 35, 0u8)
+            cpr_test_send_signed(mut srv, bob, "reply reconn")
+            let bob_reconn = test_drain_packets(hub, bob)
+            let a2_reconn = test_drain_packets(hub, alice2)
+            assert test_count_pkt(bob_reconn.view_of(), xb_proto.PLAY_CB_DISGUISED_CHAT) == 1u64
+            assert test_count_pkt(a2_reconn.view_of(), xb_proto.PLAY_CB_DISGUISED_CHAT) == 1u64
+            assert test_count_pkt(test_drain_packets(hub, charlie).view_of(), xb_proto.PLAY_CB_DISGUISED_CHAT) == 0u64
+            if cpr_test_decode_disguised(bob_reconn.view_of()) is .Some(rb_out) {
+                assert rb_out.type_id == 3i32 && rb_out.name_text == "Bob" && rb_out.has_target && rb_out.target_text == "AliceNew"
+            } else {
+                assert false
+            }
+            if cpr_test_decode_disguised(a2_reconn.view_of()) is .Some(rb_in) {
+                assert rb_in.type_id == 2i32 && rb_in.name_text == "Bob" && rb_in.name_click == "/msg Bob " && rb_in.name_hover == "Click to reply"
+                assert rb_in.msg_text == "reconn" && rb_in.msg_click == "/msg Bob " && rb_in.msg_hover == "Click to reply" && !rb_in.has_target
+            } else {
+                assert false
+            }
+            cpr_test_send_signed(mut srv, alice2, "reply bothways")
+            let a2_both = test_drain_packets(hub, alice2)
+            let bob_both = test_drain_packets(hub, bob)
+            assert test_count_pkt(a2_both.view_of(), xb_proto.PLAY_CB_DISGUISED_CHAT) == 1u64
+            assert test_count_pkt(bob_both.view_of(), xb_proto.PLAY_CB_DISGUISED_CHAT) == 1u64
+            assert test_count_pkt(test_drain_packets(hub, charlie).view_of(), xb_proto.PLAY_CB_DISGUISED_CHAT) == 0u64
+            if cpr_test_decode_disguised(a2_both.view_of()) is .Some(ab_out) {
+                assert ab_out.type_id == 3i32 && ab_out.name_text == "AliceNew" && ab_out.has_target && ab_out.target_text == "Bob"
+            } else {
+                assert false
+            }
+            if cpr_test_decode_disguised(bob_both.view_of()) is .Some(ab_in) {
+                assert ab_in.type_id == 2i32 && ab_in.name_text == "AliceNew" && ab_in.name_click == "/msg AliceNew " && ab_in.name_hover == "Click to reply"
+                assert ab_in.msg_text == "bothways" && ab_in.msg_click == "/msg AliceNew " && ab_in.msg_hover == "Click to reply" && !ab_in.has_target
+            } else {
+                assert false
+            }
+            cpr_test_send_unsigned(mut srv, bob, "msg Alice stale")
+            let bob_stale = test_drain_packets(hub, bob)
+            assert test_count_pkt(bob_stale.view_of(), xb_proto.PLAY_CB_DISGUISED_CHAT) == 0u64
+            assert cpr_test_syschat_text(bob_stale.view_of()) == "No player was found"
+            assert test_count_pkt(test_drain_packets(hub, alice2).view_of(), xb_proto.PLAY_CB_DISGUISED_CHAT) == 0u64
+            assert test_count_pkt(test_drain_packets(hub, charlie).view_of(), xb_proto.PLAY_CB_DISGUISED_CHAT) == 0u64
+        }
+        std.sync.Shared.release_mutex(move hub_lay)
+        std.sync.Shared.release_mutex(move hub)
+    }
+}
+
+test "list and list uuids respect vanish, forwarded identities, console visibility, and execute result counts" {
+    provide { std.sys.MemFs, xb_plugins.HotLoader.Noop } {
+        let srv = cpr_test_server("/cpr_list_uuids")
+        let max_p = srv.config.max_players
+        let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+        let hub_lay = hub.share()
+        provide { xb_net.NetTransport.Loopback(hub_lay) } {
+            let (alice, alice_u) = cpr_test_attach(mut srv, hub, "127.0.0.1:46301", "Alice", 51, 0u8)
+            let fwd_u = xb_proto.Uuid.new(0x1122334455667788u64, 0x99aabbccddeeff00u64)
+            let _ = cpr_test_attach_with_uuid(mut srv, hub, "127.0.0.1:46302", "FwdName", fwd_u, 52, 0u8)
+            let (staff, staff_u) = cpr_test_attach(mut srv, hub, "127.0.0.1:46303", "Staff", 53, 0u8)
+            let (ghost, ghost_u) = cpr_test_attach(mut srv, hub, "127.0.0.1:46304", "Ghost", 54, 0u8)
+            let _ = access_op_add(mut srv, staff_u.to_dashed_str(), "Staff", 2u8)
+            srv.vanished_players.insert(staff.raw, 2u8)
+            srv.vanished_players.insert(ghost.raw, 4u8)
+
+            let alice_entry = "Alice (${alice_u.to_dashed_str()})"
+            let fwd_entry = "FwdName (${fwd_u.to_dashed_str()})"
+            let staff_entry = "Staff (${staff_u.to_dashed_str()})"
+            let ghost_entry = "Ghost (${ghost_u.to_dashed_str()})"
+
+            // Ordinary player sees self and visible forwarded player without vanished staff/ghost.
+            cpr_test_send_unsigned(mut srv, alice, "list")
+            let p_plain = cpr_test_syschat_text(test_drain_packets(hub, alice).view_of())
+            assert p_plain.starts_with("There are 2 of a max of $max_p players online: ")
+            assert p_plain.contains("Alice") && p_plain.contains("FwdName")
+            assert !p_plain.contains("Staff") && !p_plain.contains("Ghost")
+            assert !p_plain.contains(fwd_u.to_dashed_str())
+
+            cpr_test_send_signed(mut srv, alice, "list uuids")
+            let p_uuids = cpr_test_syschat_text(test_drain_packets(hub, alice).view_of())
+            assert p_uuids.starts_with("There are 2 of a max of $max_p players online: ")
+            assert p_uuids.contains(alice_entry) && p_uuids.contains(fwd_entry)
+            assert !p_uuids.contains("Staff") && !p_uuids.contains("Ghost")
+
+            // Vanished ordinary player still sees self but not other vanished players.
+            cpr_test_send_signed(mut srv, ghost, "list uuids")
+            let g_uuids = cpr_test_syschat_text(test_drain_packets(hub, ghost).view_of())
+            assert g_uuids.starts_with("There are 3 of a max of $max_p players online: ")
+            assert g_uuids.contains(alice_entry) && g_uuids.contains(fwd_entry) && g_uuids.contains(ghost_entry)
+            assert !g_uuids.contains("Staff")
+
+            // Staff (op 2) sees vanish level 2 but not vanish level 4.
+            cpr_test_send_unsigned(mut srv, staff, "list uuids")
+            let s_uuids = cpr_test_syschat_text(test_drain_packets(hub, staff).view_of())
+            assert s_uuids.starts_with("There are 3 of a max of $max_p players online: ")
+            assert s_uuids.contains(alice_entry) && s_uuids.contains(fwd_entry) && s_uuids.contains(staff_entry)
+            assert !s_uuids.contains("Ghost")
+
+            // Unexpected trailing argument is rejected with a red syntax error and context line.
+            cpr_test_send_unsigned(mut srv, alice, "list extra")
+            let extra_err = test_drain_packets(hub, alice)
+            assert test_count_pkt(extra_err.view_of(), xb_proto.PLAY_CB_SYSTEM_CHAT) == 2u64
+            assert cpr_test_chat_component(extra_err.view_of(), 0u64).get_str("color") == .Some("red")
+
+            // Console/RCON sees all real online players directly and after /execute as Alice.
+            let (rcon_uuids, _) = handle_rcon_command(mut srv, "list uuids")
+            assert rcon_uuids.starts_with("There are 4 of a max of $max_p players online: ")
+            assert rcon_uuids.contains(alice_entry) && rcon_uuids.contains(fwd_entry)
+            assert rcon_uuids.contains(staff_entry) && rcon_uuids.contains(ghost_entry)
+
+            let (rcon_exec, _) = handle_rcon_command(mut srv, "execute as Alice run list uuids")
+            assert rcon_exec.starts_with("There are 4 of a max of $max_p players online: ")
+            assert rcon_exec.contains(alice_entry) && rcon_exec.contains(fwd_entry)
+            assert rcon_exec.contains(staff_entry) && rcon_exec.contains(ghost_entry)
+
+            // /execute result count matches total real online players while text counts visible entries.
+            let budget = s7_initial_execute_budget(srv)
+            let p_ctx = CmdExecCtx {
+                origin_id: 51,
+                origin_name: "Alice",
+                ox: 0.5, oy: 64.0, oz: 0.5,
+                yaw: 0.0f32, pitch: 0.0f32,
+                is_rcon: false, op_level: 0u8, depth: 0u32, dim: .Overworld,
+            }
+            let (ex_p, _, ex_p_ok, ex_p_res) = exec_s7_parsed_result(
+                mut srv,
+                xb_commands.ParsedCommand.List { uuids: true },
+                p_ctx,
+                mut budget,
+            )
+            assert ex_p_ok && ex_p_res == 4i32
+            assert ex_p.starts_with("There are 2 of a max of $max_p players online: ")
+            assert ex_p.contains(alice_entry) && ex_p.contains(fwd_entry)
+            assert !ex_p.contains("Staff") && !ex_p.contains("Ghost")
+
+            let (ex_plain, _, ex_plain_ok, ex_plain_res) = exec_s7_parsed_result(
+                mut srv,
+                xb_commands.ParsedCommand.List { uuids: false },
+                p_ctx,
+                mut budget,
+            )
+            assert ex_plain_ok && ex_plain_res == 4i32
+            assert ex_plain.starts_with("There are 2 of a max of $max_p players online: ")
+            assert ex_plain.contains("Alice") && ex_plain.contains("FwdName")
+            assert !ex_plain.contains(fwd_u.to_dashed_str())
+
+            // Non-console origin without a player connection must not escalate to console visibility.
+            let ent_ctx = CmdExecCtx {
+                origin_id: 9999,
+                origin_name: "Stand",
+                ox: 0.5, oy: 64.0, oz: 0.5,
+                yaw: 0.0f32, pitch: 0.0f32,
+                is_rcon: false, op_level: 2u8, depth: 0u32, dim: .Overworld,
+            }
+            let (ex_e, _, ex_e_ok, ex_e_res) = exec_s7_parsed_result(
+                mut srv,
+                xb_commands.ParsedCommand.List { uuids: true },
+                ent_ctx,
+                mut budget,
+            )
+            assert ex_e_ok && ex_e_res == 4i32
+            assert ex_e.starts_with("There are 3 of a max of $max_p players online: ")
+            assert ex_e.contains(staff_entry) && !ex_e.contains("Ghost")
+
+            let r_ctx = make_rcon_ctx(srv)
+            let (ex_r, _, ex_r_ok, ex_r_res) = exec_s7_parsed_result(
+                mut srv,
+                xb_commands.ParsedCommand.List { uuids: true },
+                r_ctx,
+                mut budget,
+            )
+            assert ex_r_ok && ex_r_res == 4i32
+            assert ex_r.starts_with("There are 4 of a max of $max_p players online: ")
+            assert ex_r.contains(ghost_entry)
+        }
+        std.sync.Shared.release_mutex(move hub_lay)
+        std.sync.Shared.release_mutex(move hub)
+    }
+}
+
+priv fn cpr_test_disconnect_key(pkts: [(i32, Vec<u8>)]) -> Option<str> {
+    for i in 0..pkts.len() {
+        let (pid, payload) = pkts[i]
+        if pid == xb_proto.PLAY_CB_DISCONNECT {
+            let decoded: Option<str> = try {
+                let r = xb_proto.PacketReader.new(payload.view_of())
+                let pd = xb_proto.PlayDisconnect.decode(mut r)?
+                pd.reason.translate
+            } catch {
+                err => {
+                    let _ = err
+                    .None
+                },
+            }
+            return decoded
+        }
+    }
+    .None
+}
+
+priv fn cpr_test_drain_captured(
+    tap: std.sync.Shared<std.sync.Mutex<CaptureTap>>,
+    id: xb_net.ConnId,
+) -> Vec<(i32, Vec<u8>)> {
+    let frames = std.sync.Shared.with_mutex(tap) { mut t => t.frames.remove(id.raw) ?? [] }
+    let out: Vec<(i32, Vec<u8>)> = []
+    for i in 0..frames.len() {
+        let res: Option<(i32, Vec<u8>)> = try {
+            let r = xb_proto.PacketReader.new(frames[i].view_of())
+            let pid = r.read_varint()?
+            let rest = r.read_remaining()
+            let payload: Vec<u8> = Vec.with_capacity(rest.len())
+            if !rest.is_empty() {
+                payload.push_bytes(rest)
+            }
+            .Some((pid, move payload))
+        } catch {
+            err => {
+                let _ = err
+                .None
+            },
+        }
+        if res is .Some(pair) {
+            out.push(move pair)
+        }
+    }
+    out
+}
+
+test "command spam limiter disconnects non-ops including denials, exempts ops, decays lazily, and respects zero disable and exclusions" {
+    provide { std.sys.MemFs, xb_plugins.HotLoader.Noop } {
+        let srv = cpr_test_server("/cpr_cmd_spam")
+        assert ServerConfig.default().command_spam_threshold_seconds == 10
+        let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+        let hub_lay = hub.share()
+        let tap = std.sync.Shared.new_mutex(CaptureTap { frames: Map.new() })
+        let tap_lay = tap.share()
+        provide { CapturingLoopback(hub_lay, tap_lay) } {
+            // Threshold 0 disables the limiter completely.
+            srv.config.command_spam_threshold_seconds = 0
+            srv.tick = 10u64
+            let (zero_p, _) = cpr_test_attach(mut srv, hub, "127.0.0.1:46401", "ZeroP", 61, 0u8)
+            for _ in 0..12 {
+                cpr_test_send_unsigned(mut srv, zero_p, "tps")
+                let _ = cpr_test_drain_captured(tap, zero_p)
+            }
+            cpr_test_send_signed(mut srv, zero_p, "version")
+            let _ = cpr_test_drain_captured(tap, zero_p)
+            assert srv.sessions.contains(zero_p.raw)
+
+            // Non-OP (even with stale session op_level=4) is charged on denials and disconnected at threshold * 20.
+            srv.config.command_spam_threshold_seconds = 2
+            srv.tick = 100u64
+            let (alice, _) = cpr_test_attach(mut srv, hub, "127.0.0.1:46402", "SpamAlice", 62, 4u8)
+            cpr_test_send_unsigned(mut srv, alice, "tps")
+            let a1 = cpr_test_drain_captured(tap, alice)
+            cpr_test_unknown(a1.view_of(), "tps")
+            assert test_count_pkt(a1.view_of(), xb_proto.PLAY_CB_DISCONNECT) == 0u64
+            assert srv.sessions.contains(alice.raw)
+            assert (match srv.sessions.get_view(alice.raw) {
+                .Some(s) => s.command_spam_count == 20 && s.command_spam_last_tick == 100u64,
+                .None => false,
+            })
+
+            cpr_test_send_signed(mut srv, alice, "version")
+            let a2 = cpr_test_drain_captured(tap, alice)
+            assert test_count_pkt(a2.view_of(), xb_proto.PLAY_CB_DISCONNECT) == 1u64
+            assert cpr_test_disconnect_key(a2.view_of()) == .Some("disconnect.spam")
+            assert !srv.sessions.contains(alice.raw)
+            assert xb_net.is_client_disconnected(hub, alice)
+
+            // Lazy decay subtracts 1 count per elapsed tick.
+            srv.tick = 100u64
+            let (bob, _) = cpr_test_attach(mut srv, hub, "127.0.0.1:46403", "SpamBob", 63, 0u8)
+            cpr_test_send_unsigned(mut srv, bob, "list")
+            let _ = cpr_test_drain_captured(tap, bob)
+            srv.tick = 110u64
+            cpr_test_send_unsigned(mut srv, bob, "list")
+            let b2 = cpr_test_drain_captured(tap, bob)
+            assert test_count_pkt(b2.view_of(), xb_proto.PLAY_CB_DISCONNECT) == 0u64
+            assert srv.sessions.contains(bob.raw)
+            assert (match srv.sessions.get_view(bob.raw) {
+                .Some(s) => s.command_spam_count == 30 && s.command_spam_last_tick == 110u64,
+                .None => false,
+            })
+            srv.tick = 115u64
+            cpr_test_send_unsigned(mut srv, bob, "list")
+            let b3 = cpr_test_drain_captured(tap, bob)
+            assert test_count_pkt(b3.view_of(), xb_proto.PLAY_CB_DISCONNECT) == 1u64
+            assert cpr_test_disconnect_key(b3.view_of()) == .Some("disconnect.spam")
+            assert !srv.sessions.contains(bob.raw)
+            assert xb_net.is_client_disconnected(hub, bob)
+
+            // Operators are exempt even at threshold 1 (budget 20).
+            srv.config.command_spam_threshold_seconds = 1
+            srv.tick = 200u64
+            let (op_p, op_u) = cpr_test_attach(mut srv, hub, "127.0.0.1:46404", "SpamOp", 64, 0u8)
+            let _ = access_op_add(mut srv, op_u.to_dashed_str(), "SpamOp", 2u8)
+            cpr_test_send_unsigned(mut srv, op_p, "list")
+            cpr_test_send_signed(mut srv, op_p, "tps")
+            let op_pkts = cpr_test_drain_captured(tap, op_p)
+            assert test_count_pkt(op_pkts.view_of(), xb_proto.PLAY_CB_DISCONNECT) == 0u64
+            assert !xb_net.is_client_disconnected(hub, op_p)
+            assert srv.sessions.contains(op_p.raw)
+            assert (match srv.sessions.get_view(op_p.raw) {
+                .Some(s) => s.command_spam_count == 40,
+                .None => false,
+            })
+
+            // Spam exclusions exempt exact command prefixes only when enabled.
+            srv.config.enable_spam_exclusions = true
+            srv.config.spam_exclusions = ["/help"]
+            srv.tick = 300u64
+            let (dana, _) = cpr_test_attach(mut srv, hub, "127.0.0.1:46405", "SpamDana", 65, 0u8)
+            cpr_test_send_unsigned(mut srv, dana, "/help")
+            cpr_test_send_unsigned(mut srv, dana, "/HELP extra")
+            let d_ok = cpr_test_drain_captured(tap, dana)
+            assert test_count_pkt(d_ok.view_of(), xb_proto.PLAY_CB_DISCONNECT) == 0u64
+            assert srv.sessions.contains(dana.raw)
+            cpr_test_send_unsigned(mut srv, dana, "/helpx")
+            let d_kick = cpr_test_drain_captured(tap, dana)
+            assert test_count_pkt(d_kick.view_of(), xb_proto.PLAY_CB_DISCONNECT) == 1u64
+            assert cpr_test_disconnect_key(d_kick.view_of()) == .Some("disconnect.spam")
+            assert !srv.sessions.contains(dana.raw)
+            assert xb_net.is_client_disconnected(hub, dana)
+        }
+        std.sync.Shared.release_mutex(move tap_lay)
+        std.sync.Shared.release_mutex(move tap)
+        std.sync.Shared.release_mutex(move hub_lay)
+        std.sync.Shared.release_mutex(move hub)
+    }
+}
+
+priv const CPR_RELOAD_TEST_SCHEMA: str = """
+{
+    "permissions": {
+        "sample.reload": "op"
+    },
+    "command-permission-op": 2,
+    "command-permissions": {
+        "scmd reload": "sample.reload",
+        "sc reload": "sample.reload"
+    },
+    "commands": {
+        "scmd": {
+            "op": 0,
+            "aliases": ["sc"],
+            "sub": [
+                { "path": "status" },
+                { "path": "reload" }
+            ]
+        }
+    }
+}
+"""
+
+priv fn cpr_reload_mock_dispatch(fn_ptr: u64, ctx_handle: u64) -> i32 {
+    std.hot.with_box_mut<xb_api.HotPluginContext, i32>(ctx_handle) { mut ctx =>
+        if fn_ptr == 311u64 {
+            if ctx.event_kind == xb_api.HOT_EVENT_LOAD || ctx.event_kind == xb_api.HOT_EVENT_RELOAD {
+                ctx.register_command_schema(CPR_RELOAD_TEST_SCHEMA)
+                return xb_api.HOT_RET_ALLOW
+            }
+            if ctx.event_kind == xb_api.HOT_EVENT_COMMAND {
+                let raw = cpr_normalize_cmd(ctx.text_arg)
+                let root = cpr_root_word(raw)
+                if root == "scmd" || root == "sc" {
+                    let cfg = ctx.persisted_data.lookup("host.asset.config.yml") ?? "<missing>"
+                    ctx.kv.insert(xb_api.own_str("last_seen_cfg"), xb_api.own_str(cfg))
+                    ctx.handled_command = true
+                    ctx.reply_text = xb_api.own_str("cfg=$cfg")
+                    return xb_api.HOT_RET_ALLOW
+                }
+            }
+        }
+        xb_api.HOT_RET_ALLOW
+    }
+}
+
+layer HotLoader.CprReloadMock: xb_plugins.HotLoader {
+    fn open(path: str) -> u64 {
+        if path == "sim://cpr_reload.so" { 311u64 } else { 0u64 }
+    }
+    fn abi_version(lib: u64) -> u32 {
+        if lib == 311u64 { xb_api.HOT_ABI_VERSION } else { 0u32 }
+    }
+    fn resolve_on_event(lib: u64) -> u64 { lib }
+    fn invoke_on_event(fn_ptr: u64, ctx_handle: u64) -> i32 { cpr_reload_mock_dispatch(fn_ptr, ctx_handle) }
+    fn invoke_unguarded(fn_ptr: u64, ctx_handle: u64) -> i32 { cpr_reload_mock_dispatch(fn_ptr, ctx_handle) }
+    fn close(_lib: u64) -> i32 { 0i32 }
+    fn last_error() -> str { "" }
+}
+
+test "D7-ANVIL-01 generic reload command reindexes safe owner config only when authorized" {
+    let srv = cpr_test_server("/case-d7-reload")
+    let pdir = "/case-d7-reload/plugins/sample_reload"
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), HotLoader.CprReloadMock } {
+        let fs_ok = try {
+            std.sys.Fs.make_dir_all(pdir)?
+            std.sys.Fs.write("$pdir/config.yml", std.bytes.of_str("mode: v1\n"))?
+            std.sys.Fs.write("$pdir/secret.env", std.bytes.of_str("TOKEN=hidden\n"))?
+
+            let seeded: Map<str, str> = Map.new()
+            seeded.insert("user.keep", "keep-me")
+            srv.hot_plugins.preload_plugin_data("sample_reload", move seeded)
+            plugin_index_resources(mut srv, "sample_reload")
+            let _ = srv.hot_plugins.load_plugin("sample_reload", "sim://cpr_reload.so", 1u64, 0u64)
+            let _ = perm_sync_command_registry(mut srv)
+
+            // Ordinary commands, unknown roots, and unsafe owner names never resolve.
+            assert hot_reload_command_owner(srv.hot_command_registry, "scmd").is_none()
+            assert hot_reload_command_owner(srv.hot_command_registry, "scmd status").is_none()
+            assert hot_reload_command_owner(srv.hot_command_registry, "unknown reload").is_none()
+            assert hot_reload_command_owner(srv.hot_command_registry, "/scmd reload") == .Some("sample_reload")
+            assert hot_reload_command_owner(srv.hot_command_registry, "/SC ReLoAd") == .Some("sample_reload")
+
+            let (alice, _) = cpr_test_attach(mut srv, hub, "127.0.0.1:47101", "Alice", 801, 0u8)
+            let (admin, admin_id) = cpr_test_attach(mut srv, hub, "127.0.0.1:47102", "Admin", 802, 2u8)
+            let _ = access_op_add(mut srv, admin_id.to_dashed_str(), "Admin", 2u8)
+
+            // Update live disk to v2; unprivileged reload must NOT reindex or dispatch.
+            std.sys.Fs.write("$pdir/config.yml", std.bytes.of_str("mode: v2\n"))?
+            dispatch_player_command(mut srv, alice, "scmd reload")
+            assert srv.hot_plugins.dirty_persisted_plugins.is_empty()
+            assert srv.hot_plugins.persisted_store.contains("sample_reload")
+            if srv.hot_plugins.persisted_store.get_view("sample_reload") is .Some(s1) {
+                assert s1.lookup("host.asset.config.yml") == .Some("mode: v1\n")
+                assert s1.lookup("user.keep") == .Some("keep-me")
+            }
+
+            // Authorized ordinary command must NOT reindex either.
+            dispatch_player_command(mut srv, admin, "scmd status")
+            assert srv.hot_plugins.persisted_store.contains("sample_reload")
+            if srv.hot_plugins.persisted_store.get_view("sample_reload") is .Some(s2) {
+                assert s2.lookup("host.asset.config.yml") == .Some("mode: v1\n")
+            }
+
+            // Authorized reload reindexes from live disk BEFORE dispatch.
+            dispatch_player_command(mut srv, admin, "scmd reload")
+            assert srv.hot_plugins.dirty_persisted_plugins.is_empty()
+            assert srv.hot_plugins.persisted_store.contains("sample_reload")
+            if srv.hot_plugins.persisted_store.get_view("sample_reload") is .Some(s3) {
+                assert s3.lookup("host.asset.config.yml") == .Some("mode: v2\n")
+                assert s3.lookup("user.keep") == .Some("keep-me")
+            }
+            let seen_v2 = ""
+            let kept_v2 = ""
+            for i in 0u64..srv.hot_plugins.entries.len() {
+                if srv.hot_plugins.entries[i].name == "sample_reload" {
+                    seen_v2 = std.hot.with_box<xb_api.HotPluginContext, str>(srv.hot_plugins.entries[i].ctx_handle) { ctx =>
+                        ctx.kv.lookup("last_seen_cfg") ?? ""
+                    }
+                    kept_v2 = std.hot.with_box<xb_api.HotPluginContext, str>(srv.hot_plugins.entries[i].ctx_handle) { ctx =>
+                        ctx.persisted_data.lookup("user.keep") ?? ""
+                    }
+                    break
+                }
+            }
+            assert seen_v2 == "mode: v2\n"
+            assert kept_v2 == "keep-me"
+
+            // Alias reload also reindexes live owner config before dispatch.
+            std.sys.Fs.write("$pdir/config.yml", std.bytes.of_str("mode: v3\n"))?
+            dispatch_player_command(mut srv, admin, "sc reload")
+            let seen_v3 = ""
+            for i in 0u64..srv.hot_plugins.entries.len() {
+                if srv.hot_plugins.entries[i].name == "sample_reload" {
+                    seen_v3 = std.hot.with_box<xb_api.HotPluginContext, str>(srv.hot_plugins.entries[i].ctx_handle) { ctx =>
+                        ctx.kv.lookup("last_seen_cfg") ?? ""
+                    }
+                    break
+                }
+            }
+            assert seen_v3 == "mode: v3\n"
+
+            // Console reload reindexes live disk before dispatch as well.
+            std.sys.Fs.write("$pdir/config.yml", std.bytes.of_str("mode: v4\n"))?
+            assert dispatch_registered_console_command(mut srv, "scmd reload") == .Some("cfg=mode: v4\n")
+
+            // Replacing config.yml with a symlink purges stale asset and never exposes target bytes.
+            std.sys.Fs.remove("$pdir/config.yml")?
+            std.sys.Fs.symlink("$pdir/secret.env", "$pdir/config.yml")?
+            dispatch_player_command(mut srv, admin, "scmd reload")
+            assert srv.hot_plugins.dirty_persisted_plugins.is_empty()
+            assert srv.hot_plugins.persisted_store.contains("sample_reload")
+            if srv.hot_plugins.persisted_store.get_view("sample_reload") is .Some(s4) {
+                assert s4.lookup("host.asset.config.yml") == .None
+                assert s4.lookup("user.keep") == .Some("keep-me")
+            }
+            let seen_sym = ""
+            for i in 0u64..srv.hot_plugins.entries.len() {
+                if srv.hot_plugins.entries[i].name == "sample_reload" {
+                    seen_sym = std.hot.with_box<xb_api.HotPluginContext, str>(srv.hot_plugins.entries[i].ctx_handle) { ctx =>
+                        ctx.kv.lookup("last_seen_cfg") ?? ""
+                    }
+                    break
+                }
+            }
+            assert seen_sym == "<missing>"
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        assert fs_ok
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}

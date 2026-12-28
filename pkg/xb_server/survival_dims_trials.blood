@@ -193,6 +193,11 @@ pub struct Stage10State {
     pub brushables: Map<i64, S10Brushable>,
     pub brush_targets: Map<u64, i64>,
     pub brush_elapsed: Map<u64, i32>,
+    pub managed: Map<u8, ManagedLevel>,
+    pub managed_names: Map<str, u8>,
+    priv next_managed_code: u16,
+    priv managed_gens: Map<u8, xb_worldgen.WorldGenerator>,
+    priv managed_saved_chunks: Map<u8, Map<i64, SavedChunk>>,
     priv trial_spawner_block_id: Option<u32>,
     priv vault_block_id: Option<u32>,
     priv scanned_chunks: Set<i64>,
@@ -210,6 +215,9 @@ pub struct Stage10State {
     priv vault_cfgs: Map<S10DimKey, S10VaultConfig>,
     priv vault_servers: Map<S10DimKey, S10VaultServer>,
     priv vault_shared: Map<S10DimKey, S10VaultShared>,
+    priv dim_trial_spawners: Map<u8, Map<i64, xb_survival.TrialSpawnerState>>,
+    priv dim_vaults: Map<u8, Map<i64, xb_survival.VaultState>>,
+    priv dim_scanned_chunks: Map<u8, Set<i64>>,
 }
 
 priv fn s10_lookup_block(reg: Option<view xb_data.BlockRegistry>, name: str, fallback: u32) -> u32 {
@@ -296,6 +304,11 @@ pub fn Stage10State.new(
         brushables: Map.new(),
         brush_targets: Map.new(),
         brush_elapsed: Map.new(),
+        managed: Map.new(),
+        managed_names: Map.new(),
+        next_managed_code: 3u16,
+        managed_gens: Map.new(),
+        managed_saved_chunks: Map.new(),
         trial_spawner_block_id: s10_lookup_block_id(block_reg, "minecraft:trial_spawner"),
         vault_block_id: s10_lookup_block_id(block_reg, "minecraft:vault"),
         scanned_chunks: Set.new(),
@@ -313,6 +326,9 @@ pub fn Stage10State.new(
         vault_cfgs: Map.new(),
         vault_servers: Map.new(),
         vault_shared: Map.new(),
+        dim_trial_spawners: Map.new(),
+        dim_vaults: Map.new(),
+        dim_scanned_chunks: Map.new(),
     }
 }
 
@@ -771,16 +787,26 @@ priv fn s10_trial_config_to_nbt(c: S10TrialConfig, pots: Vec<S10TrialPot>) -> xb
 }
 
 priv fn s10_spawn_data_to_nbt(sd: S10SpawnData) -> xb_nbt.NbtCompound {
-    let out = xb_nbt.NbtCompound.new()
-    let extra = xb_nbt.clone_compound(sd.extra)
-    let ekeys = extra.keys_view()
-    for ki in 0..ekeys.len() {
-        if extra.get_cloned(ekeys[ki]) is .Some(tv) {
-            out.insert(ekeys[ki].clone(), move tv)
-        }
-    }
+    let out = xb_nbt.clone_compound(sd.extra)
     out.put_compound("entity", xb_nbt.clone_compound(sd.entity))
     out
+}
+
+// The client renders the selected spawn, not the weighted potentials or reward tables.
+// During a trial tick the deadline lives in the detached trial, not in trial_data.
+priv fn s10_broadcast_trial_update(
+    mut srv: ServerState,
+    pos: xb_math.BlockPos,
+    key: S10DimKey,
+    active: bool,
+    deadline: i64,
+) needs { xb_net.NetTransport } {
+    let tag = xb_nbt.NbtCompound.new()
+    if active { tag.put_long("next_mob_spawns_at", deadline) }
+    if srv.stage10.trial_next_spawn.get_view(key) is .Some(sd) && !sd.kind.is_empty() {
+        tag.put_compound("spawn_data", s10_spawn_data_to_nbt(sd))
+    }
+    s6_broadcast_be_update_tag(mut srv, pos, 43i32, tag)
 }
 
 priv fn s10_trial_to_be_nbt(srv: ServerState, pos: xb_math.BlockPos, key: S10DimKey) -> xb_nbt.NbtCompound {
@@ -794,7 +820,11 @@ priv fn s10_trial_to_be_nbt(srv: ServerState, pos: xb_math.BlockPos, key: S10Dim
     if srv.stage10.trial_data.get_view(key) is .Some(d) {
         let reg = xb_nbt.NbtList.new()
         for i in 0..d.detected.len() {
-            if srv.sessions.get_view(d.detected[i]) is .Some(s) {
+            let cid = d.detected[i]
+            if s8_dim_to_u8(stage10_player_dim(srv.stage10, cid)) != key.dim {
+                continue
+            }
+            if srv.sessions.get_view(cid) is .Some(s) {
                 reg.push(s10_uuid_tag(s.uuid))
             }
         }
@@ -805,6 +835,9 @@ priv fn s10_trial_to_be_nbt(srv: ServerState, pos: xb_math.BlockPos, key: S10Dim
         let mobs = xb_nbt.NbtList.new()
         for i in 0..d.current_mobs.len() {
             let eid = d.current_mobs[i]
+            if (srv.stage8.entity_dims.lookup(eid.cast_signed()) ?? 0u8) != key.dim {
+                continue
+            }
             let u = entity_uuid(srv, eid)
             mobs.push(s10_uuid_tag(u))
         }
@@ -890,6 +923,9 @@ priv fn s10_trial_load_nbt(mut srv: ServerState, pos: xb_math.BlockPos, comp: xb
                         let cids = snapshot_play_conns(srv)
                         for ci in 0..cids.len() {
                             let cid = cids[ci]
+                            if s8_dim_to_u8(stage10_player_dim(srv.stage10, cid)) != key.dim {
+                                continue
+                            }
                             if srv.sessions.get_view(cid) is .Some(s) {
                                 if s.uuid.hi == u.hi && s.uuid.lo == u.lo {
                                     d.detected.push(cid)
@@ -914,6 +950,9 @@ priv fn s10_trial_load_nbt(mut srv: ServerState, pos: xb_math.BlockPos, comp: xb
                         let n = srv.stage8.mobs.hot.len()
                         for mi in 0..n {
                             let meid = v.entity_id[mi]
+                            if (srv.stage8.entity_dims.lookup(meid.cast_signed()) ?? 0u8) != key.dim {
+                                continue
+                            }
                             let mu = entity_uuid(srv, meid)
                             if mu.hi == u.hi && mu.lo == u.lo {
                                 d.current_mobs.push(meid)
@@ -1308,7 +1347,7 @@ priv fn s10_trial_contains_liquid(
                 }
                 let bp = xb_math.BlockPos.new(bx, by, bz)
                 let st = srv.world.get_block(bp)
-                if ns_state_liquid(srv, st) || ns_is_water_at(srv, 0u8, bp) {
+                if ns_state_liquid(srv, st) || ns_is_water_at(srv, srv.active_dim, bp) {
                     return true
                 }
             }
@@ -1561,10 +1600,72 @@ priv fn s10_trial_spawn_mob(
             v.yaw[row] = yaw
         }
     }
+    // Commit the successful spawn and publish the next cage before tracking
+    // the new mob. A rejected spawn must not advance the timer or the draw.
+    d.current_mobs.push(eid)
+    d.total_mobs_spawned += 1i32
+    let interval = if ominous { d.ominous_cfg.ticks_between_spawn } else { d.normal.ticks_between_spawn }
+    d.next_mob_spawns_at = srv.tick.cast_signed() + interval.to_i64()
+    if s10_trial_potentials_nonempty(srv, key, ominous) {
+        let rng = srv.stage10.trial_rng
+        let (pot_opt, rng_after) = s10_trial_draw_pot(srv, key, ominous, mut rng)
+        srv.stage10.trial_rng = rng_after
+        if pot_opt is .Some(sd) {
+            d.has_next_spawn = !sd.kind.is_empty()
+            d.next_spawn_kind = sd.kind.clone()
+            srv.stage10.trial_next_spawn.insert(key, move sd)
+        }
+    }
+    s10_broadcast_trial_update(mut srv, pos, key, true, d.next_mob_spawns_at)
     srv.stage8.last_sent_pos.insert(eid, (sx, sy, sz))
     s8_broadcast_mob_add(mut srv, eid, kind, sx, sy, sz, yaw, 0.0f32)
     s8_spawn_jockey_for(mut srv, eid, kind, tdim, sx, sy, sz)
+    s10_trial_emit_spawn_cues(mut srv, pos, sx, sy, sz, ominous)
     .Some(eid)
+}
+
+priv fn s10_trial_emit_spawn_cues(
+    mut srv: ServerState,
+    pos: xb_math.BlockPos,
+    sx: f64,
+    sy: f64,
+    sz: f64,
+    ominous: bool,
+) needs { xb_net.NetTransport } {
+    let event_data = if ominous { 1i32 } else { 0i32 }
+    broadcast_level_event(mut srv, 3011, pos, event_data, false, .None)
+    let mpos = xb_math.BlockPos.new(
+        xb_math.floor_f64(sx),
+        xb_math.floor_f64(sy),
+        xb_math.floor_f64(sz),
+    )
+    broadcast_level_event(mut srv, 3012, mpos, event_data, false, .None)
+}
+
+priv fn s10_trial_emit_shutter_sound(
+    mut srv: ServerState,
+    pos: xb_math.BlockPos,
+    current_phase: u8,
+    next_phase: u8,
+) needs { xb_net.NetTransport } {
+    let sound_id = if current_phase == 3u8 && next_phase == 4u8 {
+        "minecraft:block.trial_spawner.open_shutter"
+    } else if current_phase == 4u8 && next_phase == 5u8 {
+        "minecraft:block.trial_spawner.close_shutter"
+    } else {
+        return
+    }
+    broadcast_sound(
+        mut srv,
+        sound_id,
+        xb_proto.SOUND_SRC_BLOCKS,
+        pos.x.to_f64() + 0.5,
+        pos.y.to_f64() + 0.5,
+        pos.z.to_f64() + 0.5,
+        1.0f32,
+        1.0f32,
+        .None,
+    )
 }
 
 priv fn s10_trial_eject(
@@ -1649,6 +1750,10 @@ priv fn s10_trial_detect_players(
     if state_phase == 5u8 && ominous {
         return false
     }
+    let dim = srv.active_dim
+    if !s10_any_player_in_dim(srv, dim) {
+        return false
+    }
     let range = d.required_player_range.to_f64()
     let r2 = range * range
     let ids = snapshot_play_conns(srv)
@@ -1658,7 +1763,7 @@ priv fn s10_trial_detect_players(
         let info: Option<(f64, f64, f64)> = match srv.sessions.get_view(cid) {
             .Some(s) => {
                 if s.vitals.dead || s.vitals.gamemode == .Spectator || s.vitals.gamemode == .Creative
-                    || s8_dim_to_u8(stage10_player_dim(srv.stage10, cid)) != 0u8 {
+                    || s8_dim_to_u8(stage10_player_dim(srv.stage10, cid)) != dim {
                     .None
                 } else {
                     .Some((s.x, s.y, s.z))
@@ -1764,7 +1869,7 @@ priv fn s10_trial_detect_players(
                 let info: Option<(f64, f64, f64)> = match srv.sessions.get_view(cid) {
                     .Some(s) => {
                         if s.vitals.dead || s.vitals.gamemode == .Spectator || s.vitals.gamemode == .Creative
-                            || s8_dim_to_u8(stage10_player_dim(srv.stage10, cid)) != 0u8 {
+                            || s8_dim_to_u8(stage10_player_dim(srv.stage10, cid)) != dim {
                             .None
                         } else {
                             .Some((s.x, s.y, s.z))
@@ -1816,9 +1921,13 @@ priv fn s10_trial_ominous_spawn_pos(
     let cz = pos.z.to_f64() + 0.5
     let range = d.required_player_range.to_f64()
     let r2 = range * range
+    let dim = srv.active_dim
     let near_players: u64 = 0u64
     for i in 0..d.detected.len() {
         let cid = d.detected[i]
+        if s8_dim_to_u8(stage10_player_dim(srv.stage10, cid)) != dim {
+            continue
+        }
         if srv.sessions.get_view(cid) is .Some(s) {
             if s.vitals.dead || s.vitals.gamemode == .Spectator || s.vitals.gamemode == .Creative {
                 continue
@@ -1837,6 +1946,9 @@ priv fn s10_trial_ominous_spawn_pos(
     let near_mobs: u64 = 0u64
     for i in 0..d.current_mobs.len() {
         let meid = d.current_mobs[i]
+        if (srv.stage8.entity_dims.lookup(meid.cast_signed()) ?? 0u8) != dim {
+            continue
+        }
         if srv.stage8.mobs.pos_of(meid) is .Some((mx, my, mz)) {
             let dx = mx - cx
             let dy = my - cy
@@ -1864,6 +1976,9 @@ priv fn s10_trial_ominous_spawn_pos(
         let seen = 0u64
         for i in 0..d.current_mobs.len() {
             let meid = d.current_mobs[i]
+            if (srv.stage8.entity_dims.lookup(meid.cast_signed()) ?? 0u8) != dim {
+                continue
+            }
             if srv.stage8.mobs.pos_of(meid) is .Some((mx, my, mz)) {
                 let dx = mx - cx
                 let dy = my - cy
@@ -1888,6 +2003,9 @@ priv fn s10_trial_ominous_spawn_pos(
         let seen = 0u64
         for i in 0..d.detected.len() {
             let cid = d.detected[i]
+            if s8_dim_to_u8(stage10_player_dim(srv.stage10, cid)) != dim {
+                continue
+            }
             if srv.sessions.get_view(cid) is .Some(s) {
                 if s.vitals.dead || s.vitals.gamemode == .Spectator || s.vitals.gamemode == .Creative {
                     continue
@@ -1956,7 +2074,7 @@ priv fn s10_trial_spawn_ominous_item(
             let ly = xb_math.floor_f32(pos.y.to_f32() / 20.0f32)
             let lz = xb_math.floor_f32(pos.z.to_f32() / 30.0f32)
             let low = xb_math.BlockPos.new(lx, ly, lz)
-            let seed = srv.level_dat.seed + low.pack_long()
+            let seed = s10_dim_world_seed(srv, key.dim) + low.pack_long()
             let rng = xb_rng.LegacyRandom.new(seed)
             let item_reg_view: Option<view xb_data.ItemRegistry> = match srv.item_registry {
                 .Some(reg) => .Some(reg),
@@ -2053,326 +2171,374 @@ priv fn s10_trial_spawn_ominous_item(
     )
 }
 
-priv fn s10_tick_trial_spawners(mut srv: ServerState) needs { xb_net.NetTransport } {
-    if srv.stage10.trial_spawners.is_empty() {
-        return
+priv fn s10_tick_one_trial(
+    mut srv: ServerState,
+    pos: xb_math.BlockPos,
+) -> (bool, bool, xb_survival.TrialPhase, u32, u32, Option<S10TrialData>) needs { xb_net.NetTransport } {
+    if srv.world.get_chunk_view(pos.chunk_pos()).is_none() {
+        return (true, false, .Inactive, 0u32, 0u32, .None)
     }
-    let n = srv.stage10.trial_spawners.len()
-    for i in 0..n {
-        let pos = srv.stage10.trial_spawners[i].pos
-        let key = s10_dim_key(srv, pos)
-        let st = srv.world.get_block(pos)
-        if !s6_state_name_is(srv, st, "minecraft:trial_spawner") {
+    let key = s10_dim_key(srv, pos)
+    let st = srv.world.get_block(pos)
+    if !s6_state_name_is(srv, st, "minecraft:trial_spawner") {
+        s10_remove_trial_data_at(mut srv, key)
+        return (false, false, .Inactive, 0u32, 0u32, .None)
+    }
+    // Resolve coalesced placement edits before selecting the first potential.
+    if key.dim == 0u8 && srv.stage6.pending_be_set.contains(key.pos) {
+        let _ = srv.stage6.pending_be_set.remove(key.pos)
+        stage6_send_be_now(mut srv, pos)
+    }
+    let game_time = srv.tick.cast_signed()
+    let d = match srv.stage10.trial_data.remove(key) {
+        .Some(old) => old,
+        .None => s10_trial_data_default(),
+    }
+    let ominous = s6_prop_bool(srv, st, "ominous")
+    let cur_name: str = match s6_prop_value(srv, st, "trial_spawner_state") {
+        .Some(v) => v,
+        .None => "inactive",
+    }
+    let current_phase = s10_phase_from_name(cur_name)
+    d.phase = current_phase
+    let previous_deadline = d.next_mob_spawns_at
+    let spawned = false
+    let before = d.current_mobs.len()
+    let kept = std.mem.replace(mut srv.stage10.trial_mob_track, [])
+    kept.clear()
+    for mi in 0..d.current_mobs.len() {
+        let meid = d.current_mobs[mi]
+        // Death removes the gameplay row and dimension mapping immediately.
+        // Keep only the trial slot until trackers send smoke and removal.
+        if tr_mob_dying(srv, meid) {
+            kept.push(meid)
             continue
         }
-        let game_time = srv.tick.cast_signed()
-        let d = match srv.stage10.trial_data.remove(key) {
-            .Some(old) => old,
-            .None => s10_trial_data_default(),
+        if (srv.stage8.entity_dims.lookup(meid.cast_signed()) ?? 0u8) != key.dim {
+            continue
         }
-        let ominous = false
-        ominous = s6_prop_bool(srv, st, "ominous")
-        srv.stage10.trial_spawners[i].ominous = ominous
-        let cur_name: str = match s6_prop_value(srv, st, "trial_spawner_state") {
-            .Some(v) => v,
-            .None => "inactive",
-        }
-        let current_phase = s10_phase_from_name(cur_name)
-        d.phase = current_phase
-        let before = d.current_mobs.len()
-        let kept = std.mem.replace(mut srv.stage10.trial_mob_track, [])
-        kept.clear()
-        for mi in 0..d.current_mobs.len() {
-            let meid = d.current_mobs[mi]
-            if srv.stage8.mobs.contains(meid) {
-                if srv.stage8.mobs.pos_of(meid) is .Some((mx, my, mz)) {
-                    let dx = (xb_math.floor_f64(mx) - pos.x).to_f64()
-                    let dy = (xb_math.floor_f64(my) - pos.y).to_f64()
-                    let dz = (xb_math.floor_f64(mz) - pos.z).to_f64()
-                    if dx * dx + dy * dy + dz * dz <= 2209.0 {
-                        kept.push(meid)
-                    }
+        if srv.stage8.mobs.contains(meid) {
+            if srv.stage8.mobs.pos_of(meid) is .Some((mx, my, mz)) {
+                let dx = (xb_math.floor_f64(mx) - pos.x).to_f64()
+                let dy = (xb_math.floor_f64(my) - pos.y).to_f64()
+                let dz = (xb_math.floor_f64(mz) - pos.z).to_f64()
+                if dx * dx + dy * dy + dz * dz <= 2209.0 {
+                    kept.push(meid)
                 }
             }
         }
-        d.current_mobs.clear()
-        for mi in 0..kept.len() {
-            d.current_mobs.push(kept[mi])
-        }
-        let after_mobs = kept.len()
-        srv.stage10.trial_mob_track = move kept
-        if after_mobs != before {
-            let tb = if ominous { d.ominous_cfg.ticks_between_spawn } else { d.normal.ticks_between_spawn }
-            d.next_mob_spawns_at = game_time + tb.to_i64()
-        }
-        let next_phase = current_phase
-        match current_phase {
-            0u8 => {
+    }
+    d.current_mobs.clear()
+    for mi in 0..kept.len() {
+        d.current_mobs.push(kept[mi])
+    }
+    let after_mobs = kept.len()
+    srv.stage10.trial_mob_track = move kept
+    if after_mobs != before {
+        let tb = if ominous { d.ominous_cfg.ticks_between_spawn } else { d.normal.ticks_between_spawn }
+        d.next_mob_spawns_at = game_time + tb.to_i64()
+    }
+    let next_phase = current_phase
+    match current_phase {
+        0u8 => {
+            let res = s10_trial_ensure_spawn(mut srv, key, ominous, mut d)
+            if res.0 {
+                next_phase = 1u8
+            } else {
+                next_phase = 0u8
+            }
+        },
+        1u8 => {
+            if !s10_trial_can_spawn_in_level(srv) {
+                d.detected.clear()
+                d.total_mobs_spawned = 0i32
+                d.next_mob_spawns_at = 0i64
+                d.cooldown_ends_at = 0i64
+                next_phase = 1u8
+            } else {
                 let res = s10_trial_ensure_spawn(mut srv, key, ominous, mut d)
-                if res.0 {
-                    next_phase = 1u8
-                } else {
+                if !res.1 {
                     next_phase = 0u8
-                }
-            },
-            1u8 => {
-                if !s10_trial_can_spawn_in_level(srv) {
-                    d.detected.clear()
-                    d.total_mobs_spawned = 0i32
-                    d.next_mob_spawns_at = 0i64
-                    d.cooldown_ends_at = 0i64
-                    next_phase = 1u8
                 } else {
-                    let res = s10_trial_ensure_spawn(mut srv, key, ominous, mut d)
-                    if !res.1 {
-                        next_phase = 0u8
+                    let became = s10_trial_detect_players(mut srv, pos, mut d, game_time, ominous, 1u8)
+                    if became {
+                        ominous = true
+                    }
+                    if d.detected.is_empty() {
+                        next_phase = 1u8
                     } else {
-                        let became = s10_trial_detect_players(mut srv, pos, mut d, game_time, ominous, 1u8)
-                        if became {
-                            ominous = true
-                            srv.stage10.trial_spawners[i].ominous = true
-                        }
-                        if d.detected.is_empty() {
-                            next_phase = 1u8
+                        next_phase = 2u8
+                    }
+                }
+            }
+        },
+        2u8 => {
+            if !s10_trial_can_spawn_in_level(srv) {
+                d.detected.clear()
+                d.total_mobs_spawned = 0i32
+                d.next_mob_spawns_at = 0i64
+                d.cooldown_ends_at = 0i64
+                next_phase = 1u8
+            } else {
+                let res = s10_trial_ensure_spawn(mut srv, key, ominous, mut d)
+                if !res.1 {
+                    next_phase = 0u8
+                } else {
+                    let additional = if d.detected.len() > 0u64 {
+                        d.detected.len().to_i32() - 1i32
+                    } else {
+                        0i32
+                    }
+                    let became = s10_trial_detect_players(mut srv, pos, mut d, game_time, ominous, 2u8)
+                    if became {
+                        ominous = true
+                    }
+                    if ominous {
+                        s10_trial_spawn_ominous_item(mut srv, pos, key, mut d, game_time)
+                    }
+                    let cfg_total = if ominous { d.ominous_cfg.total_mobs } else { d.normal.total_mobs }
+                    let cfg_total_add = if ominous { d.ominous_cfg.total_mobs_added_per_player } else { d.normal.total_mobs_added_per_player }
+                    let cfg_simul = if ominous { d.ominous_cfg.simultaneous_mobs } else { d.normal.simultaneous_mobs }
+                    let cfg_simul_add = if ominous { d.ominous_cfg.simultaneous_mobs_added_per_player } else { d.normal.simultaneous_mobs_added_per_player }
+                    let add_f = additional.to_f32()
+                    let target_total = xb_math.floor_f32(cfg_total + cfg_total_add * add_f)
+                    let target_simul = xb_math.floor_f32(cfg_simul + cfg_simul_add * add_f)
+                    if d.total_mobs_spawned >= target_total {
+                        if d.current_mobs.is_empty() {
+                            d.cooldown_ends_at = game_time + d.target_cooldown_length.to_i64()
+                            d.total_mobs_spawned = 0i32
+                            d.next_mob_spawns_at = 0i64
+                            next_phase = 3u8
                         } else {
                             next_phase = 2u8
                         }
+                    } else {
+                        if game_time >= d.next_mob_spawns_at && d.current_mobs.len().to_i32() < target_simul {
+                            spawned = s10_trial_spawn_mob(mut srv, pos, key, ominous, mut d).is_some()
+                        }
+                        next_phase = 2u8
                     }
                 }
-            },
-            2u8 => {
-                if !s10_trial_can_spawn_in_level(srv) {
-                    d.detected.clear()
-                    d.total_mobs_spawned = 0i32
-                    d.next_mob_spawns_at = 0i64
-                    d.cooldown_ends_at = 0i64
-                    next_phase = 1u8
+            }
+        },
+        3u8 => {
+            let started = d.cooldown_ends_at - d.target_cooldown_length.to_i64()
+            if game_time.to_f32() >= started.to_f32() + 40.0f32 {
+                let elapsed = if game_time > started { game_time - started } else { 0i64 }
+                d.next_mob_spawns_at = started + (elapsed / 30i64 + 1i64) * 30i64
+                next_phase = 4u8
+            } else {
+                next_phase = 3u8
+            }
+        },
+        4u8 => {
+            let need_latch = d.next_mob_spawns_at == 0i64 && d.cooldown_ends_at != 0i64
+            if need_latch {
+                let started = d.cooldown_ends_at - d.target_cooldown_length.to_i64()
+                let elapsed = if game_time > started { game_time - started } else { 0i64 }
+                d.next_mob_spawns_at = started + (elapsed / 30i64 + 1i64) * 30i64
+                next_phase = 4u8
+            } else {
+                let ready = if d.next_mob_spawns_at != 0i64 {
+                    game_time >= d.next_mob_spawns_at
                 } else {
-                    let res = s10_trial_ensure_spawn(mut srv, key, ominous, mut d)
-                    if !res.1 {
-                        next_phase = 0u8
-                    } else {
-                        let additional = if d.detected.len() > 0u64 {
-                            d.detected.len().to_i32() - 1i32
-                        } else {
-                            0i32
-                        }
-                        let became = s10_trial_detect_players(mut srv, pos, mut d, game_time, ominous, 2u8)
-                        if became {
-                            ominous = true
-                            srv.stage10.trial_spawners[i].ominous = true
-                        }
+                    let started = d.cooldown_ends_at - d.target_cooldown_length.to_i64()
+                    ((game_time - started).to_f32() % 30.0f32) == 0.0f32
+                }
+                if !ready {
+                    next_phase = 4u8
+                } else if d.detected.is_empty() {
+                    d.has_ejecting = false
+                    d.ejecting_table = ""
+                    d.next_mob_spawns_at = 0i64
+                    next_phase = 5u8
+                } else {
+                    if d.next_mob_spawns_at != 0i64 {
+                        d.next_mob_spawns_at += 30i64
+                    }
+                    if !d.has_ejecting {
+                        let total_t: i64 = 0i64
                         if ominous {
-                            s10_trial_spawn_ominous_item(mut srv, pos, key, mut d, game_time)
-                        }
-                        let cfg_total = if ominous { d.ominous_cfg.total_mobs } else { d.normal.total_mobs }
-                        let cfg_total_add = if ominous { d.ominous_cfg.total_mobs_added_per_player } else { d.normal.total_mobs_added_per_player }
-                        let cfg_simul = if ominous { d.ominous_cfg.simultaneous_mobs } else { d.normal.simultaneous_mobs }
-                        let cfg_simul_add = if ominous { d.ominous_cfg.simultaneous_mobs_added_per_player } else { d.normal.simultaneous_mobs_added_per_player }
-                        let cfg_ticks = if ominous { d.ominous_cfg.ticks_between_spawn } else { d.normal.ticks_between_spawn }
-                        let add_f = additional.to_f32()
-                        let target_total = xb_math.floor_f32(cfg_total + cfg_total_add * add_f)
-                        let target_simul = xb_math.floor_f32(cfg_simul + cfg_simul_add * add_f)
-                        if d.total_mobs_spawned >= target_total {
-                            if d.current_mobs.is_empty() {
-                                d.cooldown_ends_at = game_time + d.target_cooldown_length.to_i64()
-                                d.total_mobs_spawned = 0i32
-                                d.next_mob_spawns_at = 0i64
-                                next_phase = 3u8
-                            } else {
-                                next_phase = 2u8
-                            }
-                        } else {
-                            if game_time >= d.next_mob_spawns_at && d.current_mobs.len().to_i32() < target_simul {
-                                let spawn_opt = s10_trial_spawn_mob(mut srv, pos, key, ominous, mut d)
-                                if spawn_opt is .Some(eid) {
-                                    d.current_mobs.push(eid)
-                                    d.total_mobs_spawned += 1i32
-                                    d.next_mob_spawns_at = game_time + cfg_ticks.to_i64()
-                                    if s10_trial_potentials_nonempty(srv, key, ominous) {
-                                        let rng = srv.stage10.trial_rng
-                                        let draw = s10_trial_draw_pot(srv, key, ominous, mut rng)
-                                        let (pot_opt, rng_after) = draw
-                                        srv.stage10.trial_rng = rng_after
-                                        if pot_opt is .Some(sd) {
-                                            let kind = sd.kind.clone()
-                                            srv.stage10.trial_next_spawn.insert(key, move sd)
-                                            d.has_next_spawn = !kind.is_empty()
-                                            d.next_spawn_kind = kind
-                                        }
-                                    }
+                            for ti in 0..d.ominous_cfg.loot_tables.len() {
+                                let w = d.ominous_cfg.loot_tables[ti].1
+                                if w > 0i32 {
+                                    total_t += w.to_i64()
                                 }
                             }
-                            next_phase = 2u8
+                        } else {
+                            for ti in 0..d.normal.loot_tables.len() {
+                                let w = d.normal.loot_tables[ti].1
+                                if w > 0i32 {
+                                    total_t += w.to_i64()
+                                }
+                            }
                         }
-                    }
-                }
-            },
-            3u8 => {
-                let started = d.cooldown_ends_at - d.target_cooldown_length.to_i64()
-                if game_time.to_f32() >= started.to_f32() + 40.0f32 {
-                    let elapsed = if game_time > started { game_time - started } else { 0i64 }
-                    d.next_mob_spawns_at = started + (elapsed / 30i64 + 1i64) * 30i64
-                    next_phase = 4u8
-                } else {
-                    next_phase = 3u8
-                }
-            },
-            4u8 => {
-                let need_latch = d.next_mob_spawns_at == 0i64 && d.cooldown_ends_at != 0i64
-                if need_latch {
-                    let started = d.cooldown_ends_at - d.target_cooldown_length.to_i64()
-                    let elapsed = if game_time > started { game_time - started } else { 0i64 }
-                    d.next_mob_spawns_at = started + (elapsed / 30i64 + 1i64) * 30i64
-                    next_phase = 4u8
-                } else {
-                    let ready = if d.next_mob_spawns_at != 0i64 {
-                        game_time >= d.next_mob_spawns_at
-                    } else {
-                        let started = d.cooldown_ends_at - d.target_cooldown_length.to_i64()
-                        ((game_time - started).to_f32() % 30.0f32) == 0.0f32
-                    }
-                    if !ready {
-                        next_phase = 4u8
-                    } else if d.detected.is_empty() {
-                        d.has_ejecting = false
-                        d.ejecting_table = ""
-                        d.next_mob_spawns_at = 0i64
-                        next_phase = 5u8
-                    } else {
-                        if d.next_mob_spawns_at != 0i64 {
-                            d.next_mob_spawns_at += 30i64
-                        }
-                        if !d.has_ejecting {
-                            let total_t: i64 = 0i64
+                        if total_t > 0i64 {
+                            let rng = srv.stage10.trial_rng
+                            let roll = rng.next_int_bounded(total_t.to_i32()).to_i64()
+                            let rem = roll
+                            let picked = ""
                             if ominous {
                                 for ti in 0..d.ominous_cfg.loot_tables.len() {
+                                    let tbl = d.ominous_cfg.loot_tables[ti].0.clone()
                                     let w = d.ominous_cfg.loot_tables[ti].1
-                                    if w > 0i32 {
-                                        total_t += w.to_i64()
+                                    if w <= 0i32 {
+                                        continue
                                     }
+                                    if rem < w.to_i64() {
+                                        picked = tbl
+                                        break
+                                    }
+                                    rem -= w.to_i64()
                                 }
                             } else {
                                 for ti in 0..d.normal.loot_tables.len() {
+                                    let tbl = d.normal.loot_tables[ti].0.clone()
                                     let w = d.normal.loot_tables[ti].1
-                                    if w > 0i32 {
-                                        total_t += w.to_i64()
+                                    if w <= 0i32 {
+                                        continue
                                     }
+                                    if rem < w.to_i64() {
+                                        picked = tbl
+                                        break
+                                    }
+                                    rem -= w.to_i64()
                                 }
                             }
-                            if total_t > 0i64 {
-                                let rng = srv.stage10.trial_rng
-                                let roll = rng.next_int_bounded(total_t.to_i32()).to_i64()
-                                let rem = roll
-                                let picked = ""
-                                if ominous {
-                                    for ti in 0..d.ominous_cfg.loot_tables.len() {
-                                        let tbl = d.ominous_cfg.loot_tables[ti].0.clone()
-                                        let w = d.ominous_cfg.loot_tables[ti].1
-                                        if w <= 0i32 {
-                                            continue
-                                        }
-                                        if rem < w.to_i64() {
-                                            picked = tbl
-                                            break
-                                        }
-                                        rem -= w.to_i64()
-                                    }
-                                } else {
-                                    for ti in 0..d.normal.loot_tables.len() {
-                                        let tbl = d.normal.loot_tables[ti].0.clone()
-                                        let w = d.normal.loot_tables[ti].1
-                                        if w <= 0i32 {
-                                            continue
-                                        }
-                                        if rem < w.to_i64() {
-                                            picked = tbl
-                                            break
-                                        }
-                                        rem -= w.to_i64()
-                                    }
-                                }
-                                srv.stage10.trial_rng = rng
-                                if !picked.is_empty() {
-                                    d.ejecting_table = picked
-                                    d.has_ejecting = true
-                                }
+                            srv.stage10.trial_rng = rng
+                            if !picked.is_empty() {
+                                d.ejecting_table = picked
+                                d.has_ejecting = true
                             }
                         }
-                        if d.has_ejecting {
-                            let table = d.ejecting_table.clone()
-                            s10_trial_eject(mut srv, pos, table)
-                        }
-                        if !d.detected.is_empty() {
-                            let rest: Vec<u64> = Vec.with_capacity(d.detected.len() - 1u64)
-                            for di in 1..d.detected.len() {
-                                rest.push(d.detected[di])
-                            }
-                            d.detected.clear()
-                            for di in 0..rest.len() {
-                                d.detected.push(rest[di])
-                            }
-                            rest.clear()
-                        }
-                        next_phase = 4u8
                     }
+                    if d.has_ejecting {
+                        let table = d.ejecting_table.clone()
+                        s10_trial_eject(mut srv, pos, table)
+                    }
+                    if !d.detected.is_empty() {
+                        let rest: Vec<u64> = Vec.with_capacity(d.detected.len() - 1u64)
+                        for di in 1..d.detected.len() {
+                            rest.push(d.detected[di])
+                        }
+                        d.detected.clear()
+                        for di in 0..rest.len() {
+                            d.detected.push(rest[di])
+                        }
+                        rest.clear()
+                    }
+                    next_phase = 4u8
                 }
-            },
-            5u8 => {
-                let became = s10_trial_detect_players(mut srv, pos, mut d, game_time, ominous, 5u8)
-                if became {
-                    ominous = true
-                    srv.stage10.trial_spawners[i].ominous = true
+            }
+        },
+        5u8 => {
+            let became = s10_trial_detect_players(mut srv, pos, mut d, game_time, ominous, 5u8)
+            if became {
+                ominous = true
+            }
+            if !d.detected.is_empty() {
+                d.total_mobs_spawned = 0i32
+                d.next_mob_spawns_at = 0i64
+                next_phase = 2u8
+            } else if game_time >= d.cooldown_ends_at {
+                s10_trial_set_ominous_block(mut srv, pos, false)
+                ominous = false
+                d.current_mobs.clear()
+                let _ = srv.stage10.trial_next_spawn.remove(key)
+                d.has_next_spawn = false
+                d.next_spawn_kind = ""
+                d.detected.clear()
+                d.total_mobs_spawned = 0i32
+                d.next_mob_spawns_at = 0i64
+                d.cooldown_ends_at = 0i64
+                next_phase = 1u8
+            } else {
+                next_phase = 5u8
+            }
+        },
+        _ => {},
+    }
+    if next_phase != current_phase {
+        s10_sync_trial_block_state(mut srv, pos, s10_phase_name(next_phase))
+        s10_trial_emit_shutter_sound(mut srv, pos, current_phase, next_phase)
+    }
+    if next_phase != current_phase || (!spawned && next_phase == 2u8 && previous_deadline != d.next_mob_spawns_at) {
+        s10_broadcast_trial_update(mut srv, pos, key, next_phase == 2u8, d.next_mob_spawns_at)
+    }
+    d.phase = next_phase
+    let mobs_rem = d.current_mobs.len().to_u32()
+    let phase_enum: xb_survival.TrialPhase = if d.phase == 0u8 {
+        .Inactive
+    } else if d.phase == 1u8 {
+        .WaitingForPlayers
+    } else if d.phase <= 3u8 {
+        .Active
+    } else if d.phase == 4u8 {
+        .EjectingReward
+    } else {
+        .Cooldown
+    }
+    let cd_ticks = if d.phase == 5u8 && d.cooldown_ends_at > game_time {
+        (d.cooldown_ends_at - game_time).to_u32()
+    } else {
+        0u32
+    }
+    (true, ominous, phase_enum, mobs_rem, cd_ticks, .Some(move d))
+}
+
+priv fn s10_tick_trial_spawners(mut srv: ServerState) needs { xb_net.NetTransport } {
+    let dim = srv.active_dim
+    if dim == 0u8 {
+        if srv.stage10.trial_spawners.is_empty() {
+            return
+        }
+        let n = srv.stage10.trial_spawners.len()
+        for i in 0..n {
+            let pos = srv.stage10.trial_spawners[i].pos
+            let (keep, new_om, phase_enum, mobs_rem, cd_ticks, d_opt) = s10_tick_one_trial(mut srv, pos)
+            if keep && d_opt is .Some(d) {
+                srv.stage10.trial_spawners[i].ominous = new_om
+                srv.stage10.trial_spawners[i].mobs_remaining = mobs_rem
+                srv.stage10.trial_spawners[i].state = phase_enum
+                srv.stage10.trial_spawners[i].cooldown_ticks = cd_ticks
+                s10_sync_detected_u32(mut srv.stage10.trial_spawners[i].detected_players, d.detected.view_of())
+                srv.stage10.trial_data.insert(S10DimKey { dim: 0u8, pos: pos.pack_long() }, move d)
+            }
+        }
+        return
+    }
+    let pkeys: Vec<i64> = []
+    if srv.stage10.dim_trial_spawners.get_view(dim) is .Some(bucket) {
+        if bucket.is_empty() {
+            return
+        }
+        let kv = bucket.keys_view()
+        for i in 0..kv.len() {
+            pkeys.push(kv[i])
+        }
+    } else {
+        return
+    }
+    for i in 0..pkeys.len() {
+        let pkey = pkeys[i]
+        let pos = xb_math.BlockPos.unpack_long(pkey)
+        let (keep, new_om, phase_enum, mobs_rem, cd_ticks, d_opt) = s10_tick_one_trial(mut srv, pos)
+        if !keep {
+            s10_remove_trial_at(mut srv, pos)
+        } else if d_opt is .Some(d) {
+            if srv.stage10.dim_trial_spawners.remove(dim) is .Some(bucket) {
+                if bucket.remove(pkey) is .Some(sp) {
+                    sp.ominous = new_om
+                    sp.mobs_remaining = mobs_rem
+                    sp.state = phase_enum
+                    sp.cooldown_ticks = cd_ticks
+                    s10_sync_detected_u32(mut sp.detected_players, d.detected.view_of())
+                    bucket.insert(pkey, move sp)
                 }
-                if !d.detected.is_empty() {
-                    d.total_mobs_spawned = 0i32
-                    d.next_mob_spawns_at = 0i64
-                    next_phase = 2u8
-                } else if game_time >= d.cooldown_ends_at {
-                    s10_trial_set_ominous_block(mut srv, pos, false)
-                    ominous = false
-                    srv.stage10.trial_spawners[i].ominous = false
-                    d.current_mobs.clear()
-                    let _ = srv.stage10.trial_next_spawn.remove(key)
-                    d.has_next_spawn = false
-                    d.next_spawn_kind = ""
-                    d.detected.clear()
-                    d.total_mobs_spawned = 0i32
-                    d.next_mob_spawns_at = 0i64
-                    d.cooldown_ends_at = 0i64
-                    next_phase = 1u8
-                } else {
-                    next_phase = 5u8
-                }
-            },
-            _ => {},
+                srv.stage10.dim_trial_spawners.insert(dim, move bucket)
+            }
+            srv.stage10.trial_data.insert(S10DimKey { dim, pos: pkey }, move d)
         }
-        if next_phase != current_phase {
-            s10_sync_trial_block_state(mut srv, pos, s10_phase_name(next_phase))
-        }
-        d.phase = next_phase
-        srv.stage10.trial_spawners[i].mobs_remaining = d.current_mobs.len().to_u32()
-        srv.stage10.trial_spawners[i].detected_players.clear()
-        for di in 0..d.detected.len() {
-            srv.stage10.trial_spawners[i].detected_players.push(d.detected[di].to_u32())
-        }
-        srv.stage10.trial_spawners[i].state = if d.phase == 0u8 {
-            .Inactive
-        } else if d.phase == 1u8 {
-            .WaitingForPlayers
-        } else if d.phase <= 3u8 {
-            .Active
-        } else if d.phase == 4u8 {
-            .EjectingReward
-        } else {
-            .Cooldown
-        }
-        srv.stage10.trial_spawners[i].cooldown_ticks = if d.phase == 5u8 && d.cooldown_ends_at > game_time {
-            (d.cooldown_ends_at - game_time).to_u32()
-        } else {
-            0u32
-        }
-        srv.stage10.trial_data.insert(key, move d)
     }
 }
 

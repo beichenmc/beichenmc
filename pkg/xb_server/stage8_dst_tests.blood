@@ -9,8 +9,27 @@
 namespace xb_server
 
 @budget(max_heap_allocs: 0)
-priv fn bench_idle_stage8_tick(mut srv: ServerState) needs { std.sys.Fs, xb_net.NetTransport } {
+priv fn bench_idle_stage8_tick(mut srv: ServerState) needs { std.sys.Fs, xb_net.NetTransport, xb_plugins.HotLoader } {
     step_stage8_tick(mut srv)
+}
+
+test "vehicle tracking never sends UpdateAttributes but living tracking still does" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let layer_hub = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(layer_hub), xb_plugins.HotLoader.Noop } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        let client = join_offline_player(mut srv, hub, "Viewer")
+        let _ = drain_s2c(hub, client)
+        s8_send_mob_attributes_to(mut srv, client, 97, .Minecart)
+        s8_send_mob_attributes_to(mut srv, client, 98, .Boat)
+        let vehicles = drain_s2c(hub, client)
+        assert s5_count_pkt(vehicles.view_of(), xb_proto.PLAY_CB_UPDATE_ATTRIBUTES) == 0u64
+        s8_send_mob_attributes_to(mut srv, client, 99, .Zombie)
+        let living = drain_s2c(hub, client)
+        assert s5_count_pkt(living.view_of(), xb_proto.PLAY_CB_UPDATE_ATTRIBUTES) == 1u64
+    }
+    std.sync.Shared.release_mutex(move layer_hub)
+    std.sync.Shared.release_mutex(move hub)
 }
 
 test "stage8_summon_add_entity_chase_and_kill_loot" {
@@ -74,16 +93,27 @@ test "stage8_summon_add_entity_chase_and_kill_loot" {
         let move_frames = drain_s2c(hub, alice)
         assert(s5_count_pkt(move_frames.view_of(), xb_proto.PLAY_CB_ENTITY_POSITION_SYNC) >= 1u64)
 
-        // Kill zombie via RCON s8_kill_mob and confirm RemoveEntities & count drop.
+        // Gameplay death precedes removal of the client-side animation.
         let (rk, _) = handle_rcon_command(mut srv, "s8_kill_mob $zid")
         assert(rk.starts_with("Killed mob id=$zid type=minecraft:zombie drops="))
 
         let kill_frames = drain_s2c(hub, alice)
-        assert(s5_count_pkt(kill_frames.view_of(), xb_proto.PLAY_CB_REMOVE_ENTITIES) >= 1u64)
+        assert(s5_count_pkt(kill_frames.view_of(), xb_proto.PLAY_CB_REMOVE_ENTITIES) == 0u64)
+        assert(tr_is_tracked(srv, alice.raw, zid.cast_signed()))
 
         let (mobs_after, _) = handle_rcon_command(mut srv, "s8_mobs")
         assert(mobs_after.starts_with("mobs count=1"))
         assert(!mobs_after.contains("id=$zid "))
+
+        for death_tick in 1..=20 {
+            if death_tick > 1 {
+                srv.tick += 1u64
+            }
+            entity_tracking_tick(mut srv)
+        }
+        let removed = drain_s2c(hub, alice)
+        assert(s5_count_pkt(removed.view_of(), xb_proto.PLAY_CB_REMOVE_ENTITIES) == 1u64)
+        assert(!tr_is_tracked(srv, alice.raw, zid.cast_signed()))
 
         // Confirm killing multiple zombies via s8_kill_mob rolls real xb_loot drops
         // and emits AddEntity for dropped items.

@@ -1,0 +1,174 @@
+/// Minimal bounded HTTP/1.1 responder for the Prometheus `/metrics` endpoint.
+namespace xb_proxy_core
+
+pub const MAX_METRICS_CONNS: u64 = 32u64
+pub const MAX_METRICS_HEADER_BYTES: u64 = 4096u64
+pub const METRICS_IO_TIMEOUT_MS: u64 = 2000u64
+pub const METRICS_READ_CHUNK_BYTES: u64 = 512u64
+
+@derive(Copy, Eq, Show)
+pub enum MetricsReadState {
+    NeedMore
+    Complete
+    TooLarge
+}
+
+@derive(Copy, Eq, Show)
+pub enum MetricsHttpRoute {
+    OkMetrics
+    BadRequest
+    NotFound
+    MethodNotAllowed
+    HeaderTooLarge
+}
+
+pub fn metrics_can_accept(active_conns: u64) -> bool {
+    active_conns < MAX_METRICS_CONNS
+}
+
+pub fn metrics_deadline_expired(started_ms: u64, now_ms: u64) -> bool {
+    now_ms >= started_ms && now_ms - started_ms >= METRICS_IO_TIMEOUT_MS
+}
+
+pub fn metrics_remaining_read_cap(buffered_len: u64) -> u64 {
+    if buffered_len >= MAX_METRICS_HEADER_BYTES {
+        return 0u64
+    }
+    let remaining = MAX_METRICS_HEADER_BYTES - buffered_len
+    let needed = if remaining < std.u64.MAX { remaining + 1u64 } else { remaining }
+    std.num.min(METRICS_READ_CHUNK_BYTES, needed)
+}
+
+pub fn contains_header_end_from(bytes: [u8], start: u64) -> bool {
+    let n = bytes.len()
+    if n < 2u64 || start >= n - 1u64 {
+        return false
+    }
+    for i in start..n - 1u64 {
+        if bytes[i] == '\n' && bytes[i + 1u64] == '\n' {
+            return true
+        }
+        if i + 3u64 < n && bytes[i] == '\r' && bytes[i + 1u64] == '\n' && bytes[i + 2u64] == '\r' && bytes[i + 3u64] == '\n' {
+            return true
+        }
+    }
+    false
+}
+
+pub fn contains_header_end(bytes: [u8]) -> bool {
+    contains_header_end_from(bytes, 0u64)
+}
+
+/// Appends one incoming HTTP request chunk while enforcing `MAX_METRICS_HEADER_BYTES`
+/// before growing `buf`.
+pub fn metrics_append_request_chunk(mut buf: std.bytes.Bytes, chunk: [u8]) -> MetricsReadState {
+    let prev_len = buf.len()
+    if prev_len > MAX_METRICS_HEADER_BYTES {
+        return .TooLarge
+    }
+    let remaining = MAX_METRICS_HEADER_BYTES - prev_len
+    if chunk.len() > remaining {
+        return .TooLarge
+    }
+    if chunk.len() == 0u64 {
+        return if prev_len >= MAX_METRICS_HEADER_BYTES { .TooLarge } else { .NeedMore }
+    }
+    buf.push_bytes(chunk)
+    let scan_from = if prev_len >= 3u64 { prev_len - 3u64 } else { 0u64 }
+    if contains_header_end_from(buf.view_of(), scan_from) {
+        return .Complete
+    }
+    if buf.len() >= MAX_METRICS_HEADER_BYTES {
+        return .TooLarge
+    }
+    .NeedMore
+}
+
+priv fn is_http_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r'
+}
+
+priv fn parse_request_method_target(line: str) -> (str, str) {
+    let n = line.len()
+    let i = 0u64
+    while i < n && is_http_ws(line.byte(i)) {
+        i += 1u64
+    }
+    let m_start = i
+    while i < n && !is_http_ws(line.byte(i)) {
+        i += 1u64
+    }
+    let m_end = i
+    while i < n && is_http_ws(line.byte(i)) {
+        i += 1u64
+    }
+    let t_start = i
+    while i < n && !is_http_ws(line.byte(i)) {
+        i += 1u64
+    }
+    let t_end = i
+    let method = if m_end > m_start { line[m_start..m_end].clone() } else { "" }
+    let target = if t_end > t_start { line[t_start..t_end].clone() } else { "" }
+    (method, target)
+}
+
+pub fn metrics_classify_request(request: [u8]) -> MetricsHttpRoute {
+    if request.len() > MAX_METRICS_HEADER_BYTES {
+        return .HeaderTooLarge
+    }
+    let text_opt: Option<str> = try {
+        let request_text = std.text.from_utf8_slice(request)?
+        .Some(request_text)
+    } catch {
+        std.Malformed { .. } => .None
+    }
+    let .Some(text) = text_opt else {
+        return .BadRequest
+    }
+    let line_end = try {
+        text.find("\n")?
+    } catch {
+        std.NotFound {} => text.len(),
+    }
+    let first = text[0u64..line_end].clone()
+    let (method, target) = parse_request_method_target(first)
+    if method != "GET" {
+        return .MethodNotAllowed
+    }
+    let q_at = try {
+        target.find("?")?
+    } catch {
+        std.NotFound {} => target.len(),
+    }
+    let path: view str = target[0u64..q_at]
+    if path != "/metrics" && path != "/" {
+        return .NotFound
+    }
+    .OkMetrics
+}
+
+pub fn metrics_http_431_response() -> Vec<u8> {
+    std.bytes.of_str("HTTP/1.1 431 Request Header Fields Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+}
+
+pub fn metrics_http_503_response() -> Vec<u8> {
+    std.bytes.of_str("HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+}
+
+pub fn metrics_http_response(request: [u8], body: str) -> Vec<u8> {
+    match metrics_classify_request(request) {
+        .OkMetrics => http_response_bytes("200 OK", "text/plain; version=0.0.4; charset=utf-8", body),
+        .BadRequest => http_response_bytes("400 Bad Request", "text/plain", ""),
+        .NotFound => http_response_bytes("404 Not Found", "text/plain", ""),
+        .MethodNotAllowed => http_response_bytes("405 Method Not Allowed", "text/plain", ""),
+        .HeaderTooLarge => metrics_http_431_response(),
+    }
+}
+
+pub fn http_response_bytes(status: str, content_type: str, body: str) -> Vec<u8> {
+    let header = "HTTP/1.1 $status\r\nContent-Type: $content_type\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n"
+    let out = std.bytes.Bytes.with_capacity(header.len() + body.len())
+    out.push_str(header)
+    out.push_str(body)
+    std.bytes.Bytes.into_vec(move out)
+}

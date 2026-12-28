@@ -35,8 +35,8 @@ priv fn run_cmd(
     (rc, ctx.handled_command, xb_api.own_str(ctx.reply_text))
 }
 
-test "abi_version matches HOT_ABI_VERSION" {
-    assert abi_version() == xb_api.HOT_ABI_VERSION
+test "abi_version matches HOT_ABI_VERSION_SCHEMA" {
+    assert abi_version() == xb_api.HOT_ABI_VERSION_SCHEMA
 }
 
 test "seeded default groups and admin wildcard resolution" {
@@ -259,6 +259,39 @@ priv fn run_normal_tick(mut ctx: xb_api.HotPluginContext) -> i32 {
     handle_event(mut ctx)
 }
 
+test "verbose logs check and write results only while enabled and rejects revoked callers" {
+    let ctx = new_loaded_ctx()
+    let on = run_cmd(mut ctx, 7u64, 4u8, "Admin", "/lp verbose on", 1u64)
+    assert on.0 == xb_api.HOT_RET_CANCEL && on.1
+    assert ctx.actions.len() == 1u64
+    assert ctx.actions[0] is .SendMessage { target, text } && target == 7u64 && text == "Verbose activado"
+    assert on.2 == "Las comprobaciones /lp check y el resultado de las escrituras se registrarán en el log del servidor."
+    let denied = run_cmd(mut ctx, 7u64, 0u8, "Admin", "/lp verbose off", 2u64)
+    assert denied.2.contains("do not have permission") && ctx.actions.is_empty()
+    let invalid = run_cmd(mut ctx, 7u64, 4u8, "Admin", "/lp verbose other", 3u64)
+    assert invalid.2.starts_with("Usage:") && ctx.actions.is_empty()
+    let _ = run_cmd(mut ctx, 7u64, 4u8, "Admin", "/lp user Guest permission set example.read true", 4u64)
+    assert ctx.actions.len() == 1u64
+    assert ctx.actions[0] is .LogTelemetry { stream, json_line } && stream == "perms.verbose"
+        && json_line == "{\"operation\":\"user.permission.set\",\"result\":\"success\"}"
+    let _ = run_cmd(mut ctx, 7u64, 4u8, "Admin", "/lp check Guest example.read", 5u64)
+    assert ctx.actions.len() == 1u64
+    assert ctx.actions[0] is .LogTelemetry { stream, json_line } && stream == "perms.verbose"
+        && json_line == "{\"operation\":\"check\",\"result\":\"ALLOW\"}"
+    let _ = run_cmd(mut ctx, 7u64, 4u8, "Admin", "/lp group delete default", 6u64)
+    assert ctx.actions.len() == 1u64
+    assert ctx.actions[0] is .LogTelemetry { stream, json_line } && stream == "perms.verbose"
+        && json_line == "{\"operation\":\"group.delete\",\"result\":\"failure\"}"
+    let off = run_cmd(mut ctx, 7u64, 4u8, "Admin", "/lp verbose off", 7u64)
+    assert off.2 == "Las comprobaciones ya no se registrarán en el log del servidor."
+    assert ctx.actions.len() == 1u64
+    assert ctx.actions[0] is .SendMessage { target, text } && target == 7u64 && text == "Verbose desactivado"
+    let _ = run_cmd(mut ctx, 7u64, 4u8, "Admin", "/lp user Guest permission unset example.read", 8u64)
+    assert ctx.actions.is_empty()
+    let after = run_cmd(mut ctx, 7u64, 4u8, "Admin", "/lp check Guest example.read", 9u64)
+    assert after.2.ends_with("UNSET") && ctx.actions.is_empty()
+}
+
 test "normal tick allocates zero bytes" {
     let ctx = new_loaded_ctx()
     ctx.prepare_event(xb_api.HOT_EVENT_TICK, 42u64, 10u64)
@@ -356,4 +389,106 @@ test "actor_id 0 requires CONSOLE name and malformed expiry_ticks is rejected" {
     let bad_g = run_cmd(mut ctx, 0u64, 4u8, "CONSOLE", "/lp group staff permission set staff.ban true 999999999999999999999999999", 13u64)
     assert bad_g.2.contains("out of range")
     assert check_perm(mut ctx, "staff", "staff.ban", 13u64) == xb_api.PERM_UNSET
+}
+
+test "D5-PERMS-01 info sync default protection aliases server context and schema" {
+    let ctx = new_loaded_ctx()
+
+    // Schema registers all 6 lp aliases.
+    assert ctx.command_schema() is .Some(schema)
+        && schema.contains("\"lp\"")
+        && schema.contains("\"luckperms\"")
+        && schema.contains("\"perm\"")
+        && schema.contains("\"perms\"")
+        && schema.contains("\"permission\"")
+        && schema.contains("\"permissions\"")
+
+    // No-node ordinary actor is denied even on /lp info and /lp help.
+    let denied_info = run_cmd(mut ctx, 7u64, 0u8, "Guest", "/lp info", 1u64)
+    assert denied_info.0 == xb_api.HOT_RET_CANCEL && denied_info.2.contains("do not have permission")
+    let denied_help = run_cmd(mut ctx, 7u64, 0u8, "Guest", "/lp help", 2u64)
+    assert denied_help.0 == xb_api.HOT_RET_CANCEL && denied_help.2.contains("do not have permission")
+
+    // Explicit deny of perms.admin wins over op level >= 2.
+    set_user_perm(mut ctx, "DeniedOp", "perms.admin", false, "", 0u64)
+    let denied_op = run_cmd(mut ctx, 8u64, 4u8, "DeniedOp", "/lp info", 3u64)
+    assert denied_op.0 == xb_api.HOT_RET_CANCEL && denied_op.2.contains("do not have permission")
+
+    // /lp info identifies resolver; /lp sync reports reload requested.
+    let info = run_cmd(mut ctx, 0u64, 4u8, "CONSOLE", "/lp info", 4u64)
+    assert info.1 && info.2.contains("xb_perms RBAC resolver")
+    let sync = run_cmd(mut ctx, 0u64, 4u8, "CONSOLE", "/lp sync", 5u64)
+    assert sync.1 && sync.2.contains("Reload requested")
+
+    // All 6 aliases dispatch identically.
+    let aliases = ["/luckperms info", "/perm info", "/perms info", "/permission info", "/permissions info"]
+    for i in 0u64..aliases.len() {
+        let r = run_cmd(mut ctx, 0u64, 4u8, "CONSOLE", aliases[i], 6u64 + i)
+        assert r.1 && r.2.contains("xb_perms RBAC resolver")
+    }
+
+    // Default group delete is explicitly refused in both Rust and Blood orders.
+    let del_rust = run_cmd(mut ctx, 0u64, 4u8, "CONSOLE", "/lp group delete default", 20u64)
+    assert del_rust.1 && del_rust.2.contains("protected") && group_exists(ctx, "default")
+    let del_alt = run_cmd(mut ctx, 0u64, 4u8, "CONSOLE", "/lp group default delete", 21u64)
+    assert del_alt.1 && del_alt.2.contains("protected") && group_exists(ctx, "default")
+
+    // Non-default group can be created and deleted in Rust order.
+    let mk = run_cmd(mut ctx, 0u64, 4u8, "CONSOLE", "/lp group create tempgrp", 22u64)
+    assert mk.1 && group_exists(ctx, "tempgrp")
+    let rm = run_cmd(mut ctx, 0u64, 4u8, "CONSOLE", "/lp group delete tempgrp", 23u64)
+    assert rm.1 && !group_exists(ctx, "tempgrp")
+
+    // Server context (server=<name>) is accepted as context, not rejected as invalid expiry.
+    let ctx_set = run_cmd(mut ctx, 0u64, 4u8, "CONSOLE", "/lp user Alice permission set kit.use true server=lobby", 24u64)
+    assert ctx_set.1 && !ctx_set.2.contains("Invalid expiry_ticks") && ctx_set.2.contains("server=lobby")
+
+    ctx.prepare_event(xb_api.HOT_EVENT_PERM_CHECK, 25u64, 1u64)
+    ctx.actor_name = "Alice"
+    ctx.text_arg = "kit.use"
+    ctx.channel = "lobby"
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+    assert ctx.perm_result == xb_api.PERM_ALLOW
+
+    ctx.prepare_event(xb_api.HOT_EVENT_PERM_CHECK, 26u64, 1u64)
+    ctx.actor_name = "Alice"
+    ctx.text_arg = "kit.use"
+    ctx.channel = "uhc"
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+    assert ctx.perm_result == xb_api.PERM_UNSET
+}
+
+test "command schema declares non-game permissions table for all lp aliases" {
+    let ctx = xb_api.HotPluginContext.new("xb_perms")
+    ctx.prepare_event(xb_api.HOT_EVENT_LOAD, 0u64, 0u64)
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+    let .Some(raw) = ctx.command_schema() else {
+        assert false
+        return
+    }
+    let doc = std.json.Value.parse(raw) catch {
+        std.json.Bad { .. } => {
+            assert false
+            return
+        },
+    }
+    assert doc.get_view("game") is .Some(.Bool { value }) && !value
+    assert doc.get_view("command-permission-op") is .Some(.Number { value }) && value.text == "2"
+    let .Some(cperms) = doc.get_view("command-permissions") else {
+        assert false
+        return
+    }
+    let .Some(cmds) = doc.get_view("commands") else {
+        assert false
+        return
+    }
+    for root in ["lp", "luckperms", "perm", "perms", "permission", "permissions"] {
+        assert cperms.get_view(root) is .Some(.Str { value }) && value == "perms.admin"
+        let .Some(entry) = cmds.get_view(root) else {
+            assert false
+            return
+        }
+        assert entry.get_view("op") is .Some(.Number { value }) && value.text == "2"
+        assert entry.get_view("denied") is .Some(.Str { value }) && value == "You do not have permission to use /$root (perms.admin)."
+    }
 }

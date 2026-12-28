@@ -1,0 +1,457 @@
+/// Bounded off-tick REST/JSON service relay bridging caller threads (via a
+/// `std.hot` handle from `attach`) to a scoped worker task that takes ownership
+/// of immutable operator-pinned routes once and calls `exchange_service`.
+///
+/// Design invariants:
+/// - Caller threads never block on network, DNS, TLS, or queue capacity;
+///   `enqueue_service` and `poll_service` are strictly non-blocking.
+/// - Immutable `routes` are borrowed read-only by `ServiceRelay.run` for the
+///   lifetime of the scoped worker and never stored in `ServiceRelay` or
+///   exposed through the `std.hot` handle.
+/// - Every queued job resolves `(owner, service)` by exact unique match before
+///   calling `exchange_service`; invalid, misrouted, duplicate-route, and
+///   shutdown-drained jobs emit ticket-bound local failure replies instead.
+/// - Strictly at most `SERVICE_MAX_OUTSTANDING` (16) jobs are outstanding across
+///   queued, in-flight, and unread replies combined, so replies never overflow.
+/// - Reply bodies are capped at `SERVICE_MAX_RESPONSE_BODY_LEN` (256 KiB; at most
+///   4 MiB across all 16 outstanding replies). HTTP statuses `100..=599` (including
+///   4xx/5xx errors) and their bodies are preserved; negative failures drop bodies.
+/// - Idle worker parks on `Channel.recv` (zero polling) and wakes on `close()`;
+///   shutdown drain is bounded by `SERVICE_QUEUE_CAP`.
+/// - Separate from `PostRelay`; never calls global `xb_http_tls.shutdown()` and
+///   never logs hostnames, paths, headers, credentials, or bodies.
+namespace xb_http_tls
+
+pub const SERVICE_QUEUE_CAP: u64 = 16u64
+pub const SERVICE_REPLY_CAP: u64 = 16u64
+pub const SERVICE_MAX_OUTSTANDING: u64 = 16u64
+pub const SERVICE_MAX_OWNER_LEN: u64 = 128u64
+pub const SERVICE_MAX_RESPONSE_BODY_LEN: u64 = 262144u64
+
+pub const SERVICE_ERR_SHUTDOWN: i32 = -7i32
+pub const SERVICE_ERR_MISROUTED: i32 = -9i32
+pub const SERVICE_ERR_RESPONSE_TOO_LARGE: i32 = -10i32
+pub const SERVICE_ERR_BAD_STATUS: i32 = -11i32
+
+/// Owned service request moved through the bounded relay without cloning bodies.
+pub struct ServiceJob {
+    pub ticket: u64,
+    pub owner: str,
+    pub service: str,
+    pub method: str,
+    pub path: str,
+    pub json_body: str,
+    pub timeout_ms: u32,
+}
+
+/// Ticket-bound completion or local failure reply drained in strict FIFO order.
+pub struct ServiceReply {
+    pub ticket: u64,
+    pub code: i32,
+    pub body: str,
+}
+
+priv struct ServiceQueuePair {
+    jobs: std.sync.Channel<ServiceJob>,
+    replies: std.sync.Channel<ServiceReply>,
+    stop_flag: std.sync.WaitFlag,
+    outstanding: std.sync.Mutex<u64>,
+}
+
+priv struct ServiceRelayBox {
+    queues: std.sync.Shared<ServiceQueuePair>,
+}
+
+/// Linear owner of the bounded FIFO service job and reply channels.
+/// Pass to a scoped `fork { relay.run(routes) }` with `Native` provided,
+/// call `relay.close()` to wake and stop the worker, join the task, then call
+/// `ServiceRelay.release(move relay, key)`.
+pub struct ServiceRelay {
+    priv queues: std.sync.Shared<ServiceQueuePair>,
+    priv started: std.sync.Mutex<bool>,
+}
+
+priv enum SvcRecvOutcome {
+    Job { job: ServiceJob }
+    StopWithJob { job: ServiceJob }
+    Closed
+}
+
+priv fn svc_validate_owner(owner: str) -> bool {
+    let n = owner.len()
+    if n == 0u64 || n > SERVICE_MAX_OWNER_LEN {
+        return false
+    }
+    for i in 0u64..n {
+        let b = owner.byte(i)
+        if b < 33u8 || b > 126u8 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn svc_validate_job(job: ServiceJob) -> bool {
+    if !svc_validate_owner(job.owner) {
+        return false
+    }
+    service_request_valid(job.service, job.method, job.path, job.json_body, job.timeout_ms)
+}
+
+priv fn svc_find_unique_route_index(
+    routes: [ServiceRoute],
+    owner: str,
+    service: str,
+) -> Option<u64> {
+    let found: Option<u64> = .None
+    let n = routes.len()
+    for i in 0u64..n {
+        let route = routes[i]
+        if route.owner == owner && route.service == service {
+            if found.is_some() {
+                return .None
+            }
+            found = .Some(i)
+        }
+    }
+    found
+}
+
+priv fn svc_fail_reply(ticket: u64, code: i32) -> ServiceReply {
+    ServiceReply {
+        ticket,
+        code,
+        body: "",
+    }
+}
+
+priv fn svc_normalize_reply(ticket: u64, move reply: ServiceReply) -> ServiceReply {
+    let code = reply.code
+    if code < 0i32 {
+        return svc_fail_reply(ticket, code)
+    }
+    if code < 100i32 || code > 599i32 {
+        return svc_fail_reply(ticket, SERVICE_ERR_BAD_STATUS)
+    }
+    if reply.body.len() > SERVICE_MAX_RESPONSE_BODY_LEN {
+        return svc_fail_reply(ticket, SERVICE_ERR_RESPONSE_TOO_LARGE)
+    }
+    match move reply {
+        ServiceReply { ticket: _, code: _, body } => ServiceReply {
+            ticket,
+            code,
+            body: move body,
+        },
+    }
+}
+
+priv fn svc_process_job(
+    routes: [ServiceRoute],
+    move job: ServiceJob,
+) -> ServiceReply needs { Native } {
+    let ticket = job.ticket
+    if !svc_validate_job(job) {
+        return svc_fail_reply(ticket, SERVICE_ERR_INVALID)
+    }
+    let idx = match svc_find_unique_route_index(routes, job.owner, job.service) {
+        .Some(i) => i,
+        .None => return svc_fail_reply(ticket, SERVICE_ERR_MISROUTED),
+    }
+    let route = routes[idx]
+    let raw = exchange_service(route, job)
+    svc_normalize_reply(ticket, move raw)
+}
+
+priv fn svc_release_queue_pair(move q: ServiceQueuePair) {
+    match move q {
+        ServiceQueuePair { jobs, replies, stop_flag, outstanding } => {
+            std.sync.Channel.release(move jobs)
+            std.sync.Channel.release(move replies)
+            std.sync.WaitFlag.close(move stop_flag)
+            let _ = std.sync.Mutex.into_inner(move outstanding)
+        },
+    }
+}
+
+priv fn svc_release_queues(move queues: std.sync.Shared<ServiceQueuePair>) {
+    std.sync.Shared.release_with(move queues, { move q => svc_release_queue_pair(move q) })
+}
+
+priv fn svc_release_relay_box(move b: ServiceRelayBox) {
+    match move b {
+        ServiceRelayBox { queues } => svc_release_queues(move queues),
+    }
+}
+
+priv fn svc_take_shared_queues(key: u64) -> Option<std.sync.Shared<ServiceQueuePair>> {
+    if key == 0u64 {
+        return .None
+    }
+    std.hot.try_with_box<ServiceRelayBox, std.sync.Shared<ServiceQueuePair>>(key) { b =>
+        b.queues.share()
+    }
+}
+
+priv fn svc_try_reserve_outstanding(outstanding: std.sync.Mutex<u64>) -> bool {
+    outstanding.with { mut n =>
+        if n >= SERVICE_MAX_OUTSTANDING {
+            false
+        } else {
+            n += 1u64
+            true
+        }
+    }
+}
+
+priv fn svc_release_outstanding(outstanding: std.sync.Mutex<u64>) {
+    outstanding.with { mut n =>
+        if n > 0u64 {
+            n -= 1u64
+        }
+    }
+}
+
+priv fn svc_try_mark_started(started: std.sync.Mutex<bool>) -> bool {
+    started.with { mut flag =>
+        if flag {
+            false
+        } else {
+            flag = true
+            true
+        }
+    }
+}
+
+priv fn svc_close_jobs_and_flag(queues: std.sync.Shared<ServiceQueuePair>) {
+    std.sync.Shared.with(queues) { q =>
+        std.sync.Channel.close(q.jobs)
+        std.sync.WaitFlag.notify_all(q.stop_flag)
+    }
+}
+
+priv fn svc_close_replies(queues: std.sync.Shared<ServiceQueuePair>) {
+    std.sync.Shared.with(queues) { q =>
+        std.sync.Channel.close(q.replies)
+    }
+}
+
+priv fn svc_recv_next_job(queues: std.sync.Shared<ServiceQueuePair>) -> SvcRecvOutcome {
+    std.sync.Shared.with(queues) { q =>
+        if std.sync.WaitFlag.is_set(q.stop_flag) || std.sync.Channel.is_closed(q.jobs) {
+            .Closed
+        } else {
+            // Parks without polling when idle; wakes on enqueue or close().
+            try {
+                let job = q.jobs.recv()?
+                if std.sync.WaitFlag.is_set(q.stop_flag) || std.sync.Channel.is_closed(q.jobs) {
+                    .StopWithJob { job: move job }
+                } else {
+                    .Job { job: move job }
+                }
+            } catch {
+                std.sync.ChannelClosed { .. } => .Closed,
+            }
+        }
+    }
+}
+
+priv fn svc_try_recv_job(queues: std.sync.Shared<ServiceQueuePair>) -> Option<ServiceJob> {
+    std.sync.Shared.with(queues) { q =>
+        let r = q.jobs.try_recv()
+        match move r {
+            .Ok(job) => .Some(move job),
+            .Err(_) => .None,
+        }
+    }
+}
+
+priv fn svc_try_send_reply(queues: std.sync.Shared<ServiceQueuePair>, move reply: ServiceReply) {
+    let slot: Option<ServiceReply> = .Some(move reply)
+    std.sync.Shared.with(queues) { q =>
+        let taken = std.mem.replace(mut slot, .None)
+        match move taken {
+            .Some(item) => {
+                let _ = q.replies.try_send(move item)
+            },
+            .None => (),
+        }
+    }
+}
+
+priv fn svc_try_recv_reply(queues: std.sync.Shared<ServiceQueuePair>) -> Option<ServiceReply> {
+    std.sync.Shared.with(queues) { q =>
+        let r = q.replies.try_recv()
+        match move r {
+            .Ok(reply) => {
+                svc_release_outstanding(q.outstanding)
+                .Some(move reply)
+            },
+            .Err(_) => .None,
+        }
+    }
+}
+
+/// Creates a new bounded `ServiceRelay` owning the job and reply channels.
+pub fn ServiceRelay.new() -> ServiceRelay {
+    let jobs: std.sync.Channel<ServiceJob> = std.sync.Channel.new(SERVICE_QUEUE_CAP)
+    let replies: std.sync.Channel<ServiceReply> = std.sync.Channel.new(SERVICE_REPLY_CAP)
+    let stop_flag = std.sync.WaitFlag.new()
+    let outstanding: std.sync.Mutex<u64> = std.sync.Mutex.new(0u64)
+    let pair = ServiceQueuePair {
+        jobs: move jobs,
+        replies: move replies,
+        stop_flag: move stop_flag,
+        outstanding: move outstanding,
+    }
+    ServiceRelay {
+        queues: std.sync.Shared.new<ServiceQueuePair>(move pair),
+        started: std.sync.Mutex.new<bool>(false),
+    }
+}
+
+/// Boxes a queue-only handle in `std.hot` for non-blocking caller threads.
+/// Returns `0u64` if boxing fails. Caller pairs non-zero keys with
+/// `ServiceRelay.release(move r, key)` after the worker task joins.
+pub fn ServiceRelay.attach(r: ServiceRelay) -> u64 {
+    let box_val = ServiceRelayBox { queues: r.queues.share() }
+    let res = std.hot.try_box_new<ServiceRelayBox>(move box_val)
+    match move res {
+        .Ok(key) => key,
+        .Err(back) => {
+            svc_release_relay_box(move back)
+            0u64
+        },
+    }
+}
+
+/// Closes the job channel and sets the stop flag so an idle worker wakes immediately.
+/// Safe to call repeatedly. Never blocks or touches network I/O.
+pub fn ServiceRelay.close(r: ServiceRelay) {
+    svc_close_jobs_and_flag(r.queues)
+}
+
+/// Releases both the `std.hot` handle (when non-zero) and the relay's own handle.
+/// Must only be called AFTER the scoped worker task running `r.run(routes)` joins.
+pub fn ServiceRelay.release(move relay: ServiceRelay, key: u64) {
+    if key != 0u64 {
+        let inner = std.hot.try_box_into_inner<ServiceRelayBox>(key)
+        match move inner {
+            .Some(b) => svc_release_relay_box(move b),
+            .None => (),
+        }
+    }
+    match move relay {
+        ServiceRelay { queues, started } => {
+            svc_release_queues(move queues)
+            let _ = std.sync.Mutex.into_inner(move started)
+        },
+    }
+}
+
+/// Worker entry point for a scoped `fork { relay.run(routes) }`.
+/// Borrows immutable `routes` for the scoped worker lifetime, parks on
+/// `Channel.recv` when idle, resolves `(owner, service)` by exact unique match
+/// before calling `exchange_service`, and performs a bounded drain before
+/// closing replies. A second call is a safe no-op leaving `routes` untouched.
+pub fn ServiceRelay.run(
+    r: ServiceRelay,
+    routes: Vec<ServiceRoute>,
+) -> () needs { Native } {
+    if !svc_try_mark_started(r.started) {
+        return
+    }
+    svc_run_worker(r.queues, routes)
+}
+
+priv fn svc_run_worker(
+    queues: std.sync.Shared<ServiceQueuePair>,
+    routes: Vec<ServiceRoute>,
+) -> () needs { Native } {
+    let routes_view = routes.view_of()
+
+    loop {
+        let next_job = svc_recv_next_job(queues)
+        match move next_job {
+            .Job { job } => {
+                let reply = svc_process_job(routes_view, move job)
+                svc_try_send_reply(queues, move reply)
+            },
+            .StopWithJob { job } => {
+                svc_try_send_reply(queues, svc_fail_reply(job.ticket, SERVICE_ERR_SHUTDOWN))
+                break
+            },
+            .Closed => break,
+        }
+    }
+
+    // Bounded shutdown drain: at most SERVICE_QUEUE_CAP queued jobs can exist.
+    let drained: u64 = 0u64
+    while drained < SERVICE_QUEUE_CAP {
+        let opt = svc_try_recv_job(queues)
+        match move opt {
+            .Some(leftover) => {
+                drained += 1u64
+                svc_try_send_reply(queues, svc_fail_reply(leftover.ticket, SERVICE_ERR_SHUTDOWN))
+            },
+            .None => break,
+        }
+    }
+    svc_close_replies(queues)
+}
+
+/// Non-blocking caller enqueue onto the service relay identified by `key`.
+/// Moves `job` into the bounded queue without cloning `json_body`; returns `false`
+/// on missing/released relay, invalid request, saturation (16 outstanding), or close.
+pub fn enqueue_service(key: u64, move job: ServiceJob) -> bool {
+    if key == 0u64 {
+        return false
+    }
+    if !svc_validate_job(job) {
+        return false
+    }
+    let queues = match move svc_take_shared_queues(key) {
+        .Some(q) => move q,
+        .None => return false,
+    }
+    let slot: Option<ServiceJob> = .Some(move job)
+    let accepted = std.sync.Shared.with(queues) { q =>
+        let taken = std.mem.replace(mut slot, .None)
+        match move taken {
+            .Some(item) => {
+                if std.sync.WaitFlag.is_set(q.stop_flag) || std.sync.Channel.is_closed(q.jobs) {
+                    false
+                } else if !svc_try_reserve_outstanding(q.outstanding) {
+                    false
+                } else {
+                    let send_res = std.sync.Channel.try_send(q.jobs, move item)
+                    match move send_res {
+                        .Ok(()) => true,
+                        .Err(_) => {
+                            svc_release_outstanding(q.outstanding)
+                            false
+                        },
+                    }
+                }
+            },
+            .None => false,
+        }
+    }
+    svc_release_queues(move queues)
+    accepted
+}
+
+/// Non-blocking caller drain of the next FIFO ticket-bound `ServiceReply`.
+/// Releases the slot counted against `SERVICE_MAX_OUTSTANDING` only when a reply
+/// is actually removed from the queue.
+pub fn poll_service(key: u64) -> Option<ServiceReply> {
+    if key == 0u64 {
+        return .None
+    }
+    let queues = match move svc_take_shared_queues(key) {
+        .Some(q) => move q,
+        .None => return .None,
+    }
+    let reply = svc_try_recv_reply(queues)
+    svc_release_queues(move queues)
+    reply
+}

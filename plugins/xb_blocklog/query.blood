@@ -40,6 +40,50 @@ pub enum ParseQueryResult {
     Err { message: str }
 }
 
+pub enum PurgeParseResult {
+    Ok { ticks: u64, label: str }
+    Err { message: str }
+}
+
+/// Parses `/co purge` arguments, requiring a single cutoff duration (`t:<dur>`)
+/// and explicitly refusing time ranges (e.g. `t:2h-1h`) or spatial/unknown filters.
+pub fn parse_purge_args(args: str) -> PurgeParseResult {
+    let tokens = args.trim().split(" ")
+    let found_ticks: Option<u64> = .None
+    let found_label: str = ""
+    for i in 0u64..tokens.len() {
+        let tok = tokens[i].trim()
+        if tok.is_empty() {
+            continue
+        }
+        let lower = ascii_lower(tok)
+        if lower == "#optimize" {
+            continue
+        }
+        if lower.starts_with("t:") || lower.starts_with("time:") {
+            let colon = lower.find(":") catch { NotFound { .. } => 0u64 }
+            let val = tok[colon + 1u64..tok.len()].trim()
+            if val.is_empty() {
+                return .Err { message: xb_api.own_str("Usage: /co purge t:<duration> (e.g. t:5m, t:2h, t:1d)") }
+            }
+            if val.contains("-") {
+                return .Err { message: xb_api.own_str("Purge expects a single cutoff duration (e.g. t:30d), not a time range.") }
+            }
+            let .Some(ticks) = parse_duration_ticks(val) else {
+                return .Err { message: xb_api.own_str("Invalid purge duration: $val") }
+            }
+            found_ticks = .Some(ticks)
+            found_label = xb_api.own_str(val)
+        } else {
+            return .Err { message: xb_api.own_str("Purge expects only t:<duration> (e.g. t:30d); unsupported argument '$tok'.") }
+        }
+    }
+    if found_ticks is .Some(ticks) {
+        return .Ok { ticks, label: found_label }
+    }
+    .Err { message: xb_api.own_str("Please specify a cutoff duration (e.g. /co purge t:30d).") }
+}
+
 @derive(Eq, Show)
 pub struct LookupResult {
     pub total: u64,
@@ -355,7 +399,7 @@ pub fn execute_lookup(ctx: xb_api.HotPluginContext, q: BlockQuery, page_size: u6
                         continue
                     }
                 }
-                if entry_matches_query(e, q, ctx.tick) {
+                if entry_matches_query(e, q, journal_now(ctx)) {
                     matched.push(e)
                 }
             }
@@ -416,7 +460,7 @@ pub fn execute_rollback(
         global: q.global,
     }
     let candidates = query_candidate_ids(ctx, bq)
-    let now_tick = ctx.tick
+    let now_tick = journal_now(ctx)
     let changed: u64 = 0u64
     let truncated = false
     let ids: Vec<u64> = []
@@ -489,7 +533,9 @@ pub fn execute_rollback(
                     detail: e.detail,
                     rolled_back: true,
                 }
-                entries[i] = encode_entry(updated)
+                let updated_line = encode_entry(updated)
+                entries[i] = updated_line.clone()
+                persist_entry(mut ctx, e.id, updated_line)
                 changed += 1u64
             }
         }
@@ -542,7 +588,7 @@ pub fn execute_restore(
         global: q.global,
     }
     let candidates = query_candidate_ids(ctx, bq)
-    let now_tick = ctx.tick
+    let now_tick = journal_now(ctx)
     let changed: u64 = 0u64
     let truncated = false
     let ids: Vec<u64> = []
@@ -611,7 +657,9 @@ pub fn execute_restore(
                     detail: e.detail,
                     rolled_back: false,
                 }
-                entries[i] = encode_entry(updated)
+                let updated_line = encode_entry(updated)
+                entries[i] = updated_line.clone()
+                persist_entry(mut ctx, e.id, updated_line)
                 changed += 1u64
             }
         }
@@ -670,7 +718,9 @@ pub fn execute_undo(mut ctx: xb_api.HotPluginContext, actor_lower: str) -> Chang
                         detail: e.detail,
                         rolled_back: false,
                     }
-                    entries[i] = encode_entry(updated)
+                    let updated_line = encode_entry(updated)
+                    entries[i] = updated_line.clone()
+                    persist_entry(mut ctx, e.id, updated_line)
                     changed += 1u64
                 }
             }
@@ -697,7 +747,9 @@ pub fn execute_undo(mut ctx: xb_api.HotPluginContext, actor_lower: str) -> Chang
                         detail: e.detail,
                         rolled_back: true,
                     }
-                    entries[i] = encode_entry(updated)
+                    let updated_line = encode_entry(updated)
+                    entries[i] = updated_line.clone()
+                    persist_entry(mut ctx, e.id, updated_line)
                     changed += 1u64
                 }
             }
@@ -714,10 +766,11 @@ pub fn execute_undo(mut ctx: xb_api.HotPluginContext, actor_lower: str) -> Chang
     }
 }
 
-/// Drops all log entries strictly older than `older_than_ticks` before `ctx.tick`
+/// Drops all log entries strictly older than `older_than_ticks` before `journal_now(ctx)`
 /// and prunes their IDs from spatial chunk buckets.
 pub fn execute_purge(mut ctx: xb_api.HotPluginContext, older_than_ticks: u64) -> u64 {
-    let cutoff = if ctx.tick > older_than_ticks { ctx.tick - older_than_ticks } else { 0u64 }
+    let now_tick = journal_now(ctx)
+    let cutoff = if now_tick > older_than_ticks { now_tick - older_than_ticks } else { 0u64 }
     let entries = ctx.lists.remove(LIST_LOG_ENTRIES) ?? []
     let kept: Vec<str> = Vec.with_capacity(entries.len())
     let purged_ids: Set<u64> = Set.new()
@@ -728,6 +781,7 @@ pub fn execute_purge(mut ctx: xb_api.HotPluginContext, older_than_ticks: u64) ->
         if decode_entry(raw) is .Some(e) {
             if e.tick < cutoff {
                 let _ = purged_ids.insert(e.id)
+                delete_persisted_entry(mut ctx, e.id)
                 purged_count += 1u64
             } else {
                 kept.push(raw)
@@ -760,7 +814,8 @@ pub fn execute_purge(mut ctx: xb_api.HotPluginContext, older_than_ticks: u64) ->
                 }
             }
         }
-        let _ = add_counter(mut ctx, COUNTER_PURGED, purged_count.cast_signed())
+        let next_purged = add_counter(mut ctx, COUNTER_PURGED, purged_count.cast_signed())
+        persist_counter(mut ctx, PERSIST_PURGED, next_purged)
     }
     purged_count
 }

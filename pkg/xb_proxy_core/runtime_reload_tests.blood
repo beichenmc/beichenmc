@@ -1,0 +1,638 @@
+/// Tests for live reload queueing, startup-only refusals, bounded JSON/icon
+/// validation, generation appliers, FD/username reply guards, cross-worker
+/// reload publication/wakeup, and multidimensional metrics aggregation.
+namespace xb_proxy_core
+
+priv fn rr_make_state() -> ServerState {
+    let ab_cfg = xb_proxy_addons.AntiBotConfig.disabled()
+    let limbo_cfg = xb_proxy_addons.LimboConfig.disabled()
+    let plhide = xb_proxy_addons.PlHideConfig.disabled()
+    ServerState {
+        auth_next: 0u64,
+        auth_pending: Map.new(),
+        auth_registry: [],
+        listener_fd: -1,
+        poll: std.sys.test_poller(),
+        conns: Map.new(),
+        backend_to_client: Map.new(),
+        maps: .None,
+        firewall: xb_proxy_addons.AntiBotFirewall.new(ab_cfg),
+        perms: xb_proxy_addons.PermissionStore.defaults(),
+        skins: xb_proxy_addons.SkinService.new(false),
+        limbo: xb_proxy_addons.LimboGate.new(limbo_cfg),
+        plhide: plhide,
+        metrics: xb_proxy_addons.ProxyMetrics.new(),
+        favicon_b64: "",
+        ready: [],
+        console: ConsoleBuffer.new(),
+        console_watched: false,
+        stop: false,
+        metrics_fd: -1,
+        metrics_conns: Map.new(),
+        metrics_started: Map.new(),
+        started_ms: 1_000u64,
+        seen_bus_version: 0u64,
+        pending_reloads: [],
+        reload_epoch: 0u64,
+        policy_generation: 1u64,
+        refreshed_generation: 1u64,
+    }
+}
+
+priv fn rr_make_rt(move hub: std.sync.Shared<std.sync.Mutex<ProxyHub>>, move bus: std.sync.Shared<std.sync.Atomic<u64>>, worker_id: u64, worker_count: u64) -> SharedRuntime {
+    let mod_init = xb_proxy_addons.ModerationStore.from_json(false, "")
+    SharedRuntime {
+        mod_store: std.sync.Shared.new_mutex(move mod_init),
+        hub: move hub,
+        bus_version: move bus,
+        login_jobs: .None,
+        login_state: .None,
+        worker_id: worker_id,
+        worker_count: worker_count,
+        punishments_path: "",
+    }
+}
+
+priv fn rr_base_cfg(dir: str) -> Config {
+    let cfg = Config.defaults()
+    cfg.config_dir = dir.clone()
+    cfg.data_dir = dir.clone()
+    cfg.backends.insert("lobby", "127.0.0.1:25566")
+    cfg.try_order.push("lobby")
+    cfg.server_name = "lobby"
+    cfg.backend = "127.0.0.1:25566"
+    cfg
+}
+
+test "proxy_reload_requested normalizes console, deduplicates, and bounds queue" {
+    provide { std.sys.Host, xb_ossl.Ossl } {
+        let state = rr_make_state()
+        proxy_reload_requested(mut state, -1, "ignored")
+        proxy_reload_requested(mut state, 12, "")
+        proxy_reload_requested(mut state, 12, "   ")
+        assert state.pending_reloads.len() == 1u64
+        assert state.pending_reloads[0].0 == -1 && state.pending_reloads[0].1 == ""
+
+        proxy_reload_requested(mut state, 10, "Alice")
+        proxy_reload_requested(mut state, 10, "Alice")
+        proxy_reload_requested(mut state, 10, "Bob")
+        assert state.pending_reloads.len() == 3u64
+        assert state.pending_reloads[1].0 == 10 && state.pending_reloads[1].1 == "Alice"
+        assert state.pending_reloads[2].0 == 10 && state.pending_reloads[2].1 == "Bob"
+
+        for fd in 20i32..140i32 {
+            proxy_reload_requested(mut state, fd, "P$fd")
+        }
+        assert state.pending_reloads.len() == MAX_PENDING_RELOADS
+        std.sys.Poll.close(mut state.poll) ?? ()
+    }
+}
+
+test "startup_only_change_reason refuses startup-only edits without leaking secrets" {
+    let base = rr_base_cfg("/tmp")
+    base.secret = "super-secret-value"
+    base.auth.database = "mysql://user:pw@db/auth"
+
+    let ok_next = base.clone()
+    ok_next.motd = "Updated MOTD"
+    ok_next.max_players = 123u64
+    ok_next.antibot_enabled = true
+    ok_next.antibot_max_per_ip = 4u64
+    ok_next.plhide_enabled = true
+    ok_next.plhide_mode = "whitelist"
+    ok_next.plhide_groups.insert("staff", xb_proxy_addons.PlHideGroupRule { mode: "whitelist", commands: ["hub"] })
+    ok_next.limbo_enabled = true
+    ok_next.skins_enabled = true
+    ok_next.backends.insert("uhc", "127.0.0.1:25567")
+    assert startup_only_change_reason(base, ok_next) is .None
+
+    let bad_bind = base.clone()
+    bad_bind.bind = "0.0.0.0:25578"
+    assert startup_only_change_reason(base, bad_bind) is .Some(_)
+
+    let bad_data = base.clone()
+    bad_data.data_dir = "/other"
+    assert startup_only_change_reason(base, bad_data) is .Some(_)
+
+    let bad_online = base.clone()
+    bad_online.online_mode = true
+    assert startup_only_change_reason(base, bad_online) is .Some(_)
+
+    let bad_fwd = base.clone()
+    bad_fwd.secret = "different-secret"
+    let .Some(fwd_msg) = startup_only_change_reason(base, bad_fwd) else { assert false; return }
+    assert !fwd_msg.contains("super-secret-value") && !fwd_msg.contains("different-secret")
+
+    let bad_haproxy = base.clone()
+    bad_haproxy.haproxy_protocol = true
+    assert startup_only_change_reason(base, bad_haproxy) is .Some(_)
+
+    let bad_auth = base.clone()
+    bad_auth.auth.database = "mysql://other:pw@db/auth"
+    let .Some(auth_msg) = startup_only_change_reason(base, bad_auth) else { assert false; return }
+    assert !auth_msg.contains("pw@db")
+
+    let bad_bans = base.clone()
+    bad_bans.bans_enabled = true
+    assert startup_only_change_reason(base, bad_bans) is .Some(_)
+
+    let bad_metrics = base.clone()
+    bad_metrics.telemetry_metrics_bind = "127.0.0.1:9100"
+    assert startup_only_change_reason(base, bad_metrics) is .Some(_)
+}
+
+test "validate_reload_json_object accepts valid objects and rejects malformed input" {
+    assert validate_reload_json_object("")
+    assert validate_reload_json_object("   \n")
+    assert validate_reload_json_object("{}")
+    assert validate_reload_json_object("{\"groups\":{\"default\":[\"beichen.proxy.hub\"]}}\n")
+    assert !validate_reload_json_object("[]")
+    assert !validate_reload_json_object("123")
+    assert !validate_reload_json_object("{\"a\":1} trailing")
+    assert !validate_reload_json_object("{\"a\":")
+}
+
+test "build_reload_snapshot validates files and refuses corrupt json or invalid modes" {
+    provide { std.sys.MemFs } {
+        let dir = "reload"
+        let prev = rr_base_cfg(dir)
+        let next = prev.clone()
+        next.motd = "Reloaded"
+        next.skins_enabled = true
+        next.antibot_enabled = true
+        next.antibot_blocked_ips.push("10.9.8.7")
+
+        let bad_mode = next.clone()
+        bad_mode.plhide_mode = "invalid"
+        assert build_reload_snapshot(prev, bad_mode) is .Err(_)
+
+        let bad_via = next.clone()
+        bad_via.via_min_protocol = 779u32
+        bad_via.via_max_protocol = 763u32
+        assert build_reload_snapshot(prev, bad_via) is .Err(_)
+
+        let perms_path = "reload/permissions.json"
+        let skins_path = "reload/skins.json"
+        let icon_path = "reload/server-icon.png"
+        write_mem_file(perms_path, "{bad json")
+        assert build_reload_snapshot(prev, next) is .Err(_)
+
+        write_mem_file(perms_path, "{\"default_group\":\"default\",\"groups\":{\"default\":[\"beichen.proxy.hub\"]},\"users\":{\"Mod\":[\"beichen.proxy.admin\"]}}")
+        write_mem_file(skins_path, "[]")
+        assert build_reload_snapshot(prev, next) is .Err(_)
+
+        write_mem_file(skins_path, "{\"alice\":{\"value\":\"abc\",\"signature\":\"sig\"}}")
+        write_mem_file(icon_path, "PNG")
+        let .Ok(snap) = build_reload_snapshot(prev, next) else { assert false; return }
+        assert snap.perms.has_command_permission("Mod", "proxy")
+        assert !snap.perms.has_command_permission("Visitor", "server")
+        assert snap.favicon_b64 == base64_encode(std.bytes.of_str("PNG").view_of())
+        assert snap.ab_cfg.enabled && snap.ab_cfg.blocked_ips.len() == 1u64
+    }
+}
+
+test "apply_reload_snapshot preserves live permits and sessions while purging transient caches" {
+    provide { std.sys.Host, xb_ossl.Ossl } {
+        let state = rr_make_state()
+        let active_cfg = rr_base_cfg("/tmp")
+        assert state.firewall.try_accept("10.0.0.5", 1000u64) is .None
+        state.limbo.cfg.enabled = true
+        state.limbo.cfg.reconnect_on_backend_drop = true
+        assert state.limbo.park("ParkedPlayer", 1000u64)
+        state.skins.put_cached_at("OldSkin", xb_proxy_addons.SkinTexture { value: "old", signature: "s" }, 1000u64)
+        let c = ClientConn.new(42, 1000u64)
+        c.username = "Alice"
+        c.phase = Phase.Play
+        state.conns.insert(42, move c)
+        let tcp_info_last: Map<i32, u64> = Map.new()
+        tcp_info_last.insert(42, 999u64)
+
+        let next_cfg = active_cfg.clone()
+        next_cfg.motd = "EpochTwo"
+        next_cfg.skins_enabled = true
+        next_cfg.antibot_enabled = true
+        next_cfg.antibot_blocked_ips.push("10.0.0.9")
+        next_cfg.plhide_enabled = true
+        next_cfg.plhide_mode = "blacklist"
+        next_cfg.plhide_commands.push("plugins")
+        let snap = ReloadSnapshot {
+            epoch: 2u64,
+            cfg: next_cfg,
+            perms: xb_proxy_addons.PermissionStore.from_json(true, "{\"default_group\":\"default\",\"groups\":{\"default\":[\"beichen.proxy.hub\"]}}"),
+            skins_text: "{\"newskin\":{\"value\":\"nv\",\"signature\":\"ns\"}}",
+            favicon_b64: "UE5H",
+            ab_cfg: xb_proxy_addons.AntiBotConfig {
+                enabled: true,
+                max_per_ip: 8u64,
+                max_global: 100u64,
+                connections_per_ip_per_minute: 20u64,
+                ping_before_join: false,
+                ping_ttl_secs: 60u64,
+                blocked_ips: ["10.0.0.9"],
+            },
+            limbo_cfg: xb_proxy_addons.LimboConfig {
+                enabled: true,
+                reconnect_on_backend_drop: true,
+                verify_timeout_secs: 30u64,
+                verify_cache_ttl_secs: 120u64,
+                reconnect_max_wait_secs: 60u64,
+                brand: "NewBrand",
+            },
+            plhide: xb_proxy_addons.PlHideConfig {
+                enabled: true,
+                mode: "blacklist",
+                commands: ["plugins"],
+                bypass_permission: "beichen.plhide.bypass",
+            },
+        }
+
+        assert apply_reload_snapshot(mut state, mut active_cfg, snap.clone(), mut tcp_info_last)
+        assert !apply_reload_snapshot(mut state, mut active_cfg, snap, mut tcp_info_last)
+        assert state.reload_epoch == 2u64
+        assert state.policy_generation == 2u64
+        assert state.refreshed_generation == 1u64
+        assert active_cfg.motd == "EpochTwo"
+        assert state.favicon_b64 == "UE5H"
+        assert state.firewall.active_connections() == 1u64
+        assert state.firewall.ip_blocked("10.0.0.9")
+        assert state.limbo.parked_count() == 1u64
+        assert state.conns.contains(42)
+        assert state.skins.cached("OldSkin") is .None
+        assert state.skins.cached("NewSkin") is .Some(_)
+        assert state.skins.enabled
+        assert tcp_info_last.len() == 0u64
+        assert state.plhide.enabled && xb_proxy_addons.is_command_blocked("/plugins", state.plhide, false)
+        assert !state.perms.has_command_permission("Visitor", "server")
+        std.sys.Poll.close(mut state.poll) ?? ()
+    }
+}
+
+test "deliver_reload_reply guards exact FD and username identity" {
+    provide { std.sys.Host, xb_ossl.Ossl } {
+        let state = rr_make_state()
+        let c = ClientConn.new(99, 1000u64)
+        c.username = "Bob"
+        c.phase = Phase.Play
+        c.proto = 778
+        state.conns.insert(99, move c)
+
+        assert !deliver_reload_reply(mut state, 99, "Alice", "Reloaded")
+        assert !deliver_reload_reply(mut state, 99, "bob", "Reloaded")
+        assert state.conns.get_view(99) is .Some(v) && v.outbox.len() == 0u64
+        assert deliver_reload_reply(mut state, 99, "Bob", "Reloaded")
+        assert state.conns.get_view(99) is .Some(v2) && v2.outbox.len() > 0u64
+        std.sys.Poll.close(mut state.poll) ?? ()
+    }
+}
+
+test "multi-worker reload publication reaches the peer and preserves exact metrics" {
+    provide { std.sys.Host, xb_ossl.Ossl } {
+        let hub = std.sync.Shared.new_mutex(ProxyHub.new(2u64))
+        let bus = std.sync.Shared.new_atomic(0u64)
+        let rt0 = rr_make_rt(hub.share(), bus.share(), 0u64, 2u64)
+        let rt1 = rr_make_rt(hub.share(), bus.share(), 1u64, 2u64)
+
+        let s0 = rr_make_state()
+        let s1 = rr_make_state()
+        let cfg0 = rr_base_cfg("/tmp")
+        let cfg1 = rr_base_cfg("/tmp")
+        let tcp1: Map<i32, u64> = Map.new()
+
+
+        // Register same player on both workers; global presence must deduplicate to 1.
+        std.sync.Shared.with_mutex(rt0.hub) { h =>
+            h.register_session(0u64, 10, "Alice", "10.0.0.1")
+            h.set_presence(0u64, 10, "Alice", "00000000-0000-4000-8000-000000000001", "lobby")
+            h.register_session(1u64, 20, "Alice", "10.0.0.2")
+            h.set_presence(1u64, 20, "Alice", "00000000-0000-4000-8000-000000000001", "uhc\"1")
+        }
+
+        s0.metrics.packets_passthrough = 10u64
+        s0.metrics.packets_client_to_backend = 4u64
+        s0.metrics.bytes_client_to_backend = 400u64
+        assert s0.firewall.try_accept("10.0.0.1", 1000u64) is .None
+
+        s1.metrics.packets_passthrough = 15u64
+        s1.metrics.packets_translated = 3u64
+        s1.metrics.packets_backend_to_client = 7u64
+        s1.metrics.bytes_backend_to_client = 700u64
+        s1.metrics.logins_failed = 2u64
+        assert s1.firewall.try_accept("10.0.0.2", 1000u64) is .None
+        publish_worker_metrics(s1, rt1)
+
+        let next_cfg = cfg0.clone()
+        next_cfg.motd = "ClusterEpoch1"
+        let snap = ReloadSnapshot {
+            epoch: 0u64,
+            cfg: next_cfg,
+            perms: xb_proxy_addons.PermissionStore.defaults(),
+            skins_text: "",
+            favicon_b64: "",
+            ab_cfg: xb_proxy_addons.AntiBotConfig.disabled(),
+            limbo_cfg: xb_proxy_addons.LimboConfig.disabled(),
+            plhide: xb_proxy_addons.PlHideConfig.disabled(),
+        }
+        let epoch = publish_reload_snapshot_shared(rt0, move snap)
+        assert epoch == 1u64
+        let published = std.sync.Shared.with(rt1.bus_version) { a => a.load(std.sync.Ordering.Acquire) }
+        assert published > s1.seen_bus_version
+
+        drain_hub_and_reload(mut s1, mut cfg1, rt1, mut tcp1)
+        assert s1.reload_epoch == 1u64
+        assert s1.policy_generation == 2u64
+        assert s1.refreshed_generation == 1u64
+        assert cfg1.motd == "ClusterEpoch1"
+        assert s0.reload_epoch == 0u64
+        assert s0.policy_generation == 1u64
+
+        record_reload_failure_shared(rt0)
+        let prom = render_runtime_prometheus(s0, rt0)
+        assert prom.contains("beichen_proxy_active_players 1\n")
+        assert prom.contains("beichen_proxy_active_connections 2\n")
+        assert prom.contains("beichen_proxy_packets_passthrough_total 25\n")
+        assert prom.contains("beichen_proxy_packets_translated_total 3\n")
+        assert prom.contains("beichen_proxy_logins_failed_total 2\n")
+        assert prom.contains("beichen_proxy_packets_total{direction=\"c2b\"} 4\n")
+        assert prom.contains("beichen_proxy_packets_total{direction=\"b2c\"} 7\n")
+        assert prom.contains("beichen_proxy_bytes_total{direction=\"c2b\"} 400\n")
+        assert prom.contains("beichen_proxy_bytes_total{direction=\"b2c\"} 700\n")
+        assert prom.contains("beichen_proxy_reload_epoch 1\n")
+        assert prom.contains("beichen_proxy_reload_failures_total 1\n")
+        assert prom.contains("beichen_proxy_worker_reload_epoch{worker=\"0\"} 0\n")
+        assert prom.contains("beichen_proxy_worker_reload_epoch{worker=\"1\"} 1\n")
+        assert prom.contains("beichen_proxy_backend_players{server=\"uhc\\\"1\"} 1\n")
+        assert !prom.contains("beichen_proxy_players_online")
+
+        let status = proxy_runtime_status(s0, cfg0, rt0, 6_000u64)
+        assert status.contains("uptime=5s")
+        assert status.contains("workers=2")
+        assert status.contains("epoch=0/1")
+        assert status.contains("reload_failures=1")
+        assert status.contains("players=1")
+        assert status.contains("conns=2")
+        assert status.contains("passthrough=25")
+
+        std.sys.Poll.close(mut s0.poll) ?? ()
+        std.sys.Poll.close(mut s1.poll) ?? ()
+        SharedRuntime.release(move rt0)
+        SharedRuntime.release(move rt1)
+        std.sync.Shared.release_mutex(move hub)
+        std.sync.Shared.release_atomic(move bus)
+    }
+}
+
+test "merge_worker_snapshot keeps counters monotonic and rejects stale or final overwrites" {
+    let hub = ProxyHub.new(2u64)
+
+    let empty = WorkerMetricsSnapshot.empty()
+    let m1 = xb_proxy_addons.ProxyMetrics.new()
+    m1.connections_accepted = 10u64
+    m1.status_pings = 9u64
+    m1.packets_passthrough = 4u64
+    let s1 = WorkerMetricsSnapshot {
+        metrics: move m1,
+        active_connections: 2u64,
+        rejected_total: 1u64,
+        reload_epoch: 1u64,
+        publish_seq: 2u64,
+        has_data: true,
+        is_final: false,
+    }
+    hub.record_worker_metrics(1u64, move s1)
+    hub.record_worker_metrics(1u64, move empty)
+
+    // Stale lower-seq snapshot must not regress counters or overwrite active_connections.
+    let m_stale_seq = xb_proxy_addons.ProxyMetrics.new()
+    m_stale_seq.connections_accepted = 8u64
+    m_stale_seq.status_pings = 7u64
+    let stale_seq = WorkerMetricsSnapshot {
+        metrics: move m_stale_seq,
+        active_connections: 5u64,
+        rejected_total: 0u64,
+        reload_epoch: 1u64,
+        publish_seq: 1u64,
+        has_data: true,
+        is_final: false,
+    }
+    hub.record_worker_metrics(1u64, move stale_seq)
+
+    // Overlapping partial snapshot merges losslessly per counter.
+    let m_partial = xb_proxy_addons.ProxyMetrics.new()
+    m_partial.connections_accepted = 11u64
+    m_partial.status_pings = 10u64
+    m_partial.packets_passthrough = 3u64
+    let partial = WorkerMetricsSnapshot {
+        metrics: move m_partial,
+        active_connections: 0u64,
+        rejected_total: 1u64,
+        reload_epoch: 1u64,
+        publish_seq: 3u64,
+        has_data: true,
+        is_final: false,
+    }
+    hub.record_worker_metrics(1u64, move partial)
+
+    // Stale lower-counter snapshot without publish_seq cannot resurrect active_connections.
+    let m_stale_cnt = xb_proxy_addons.ProxyMetrics.new()
+    m_stale_cnt.connections_accepted = 9u64
+    m_stale_cnt.status_pings = 9u64
+    let stale_cnt = WorkerMetricsSnapshot {
+        metrics: move m_stale_cnt,
+        active_connections: 4u64,
+        rejected_total: 0u64,
+        reload_epoch: 1u64,
+        publish_seq: 0u64,
+        has_data: true,
+        is_final: false,
+    }
+    hub.record_worker_metrics(1u64, move stale_cnt)
+
+    let agg1 = hub.aggregate_metrics(0u64, WorkerMetricsSnapshot.empty())
+    assert agg1.metrics.connections_accepted == 11u64
+    assert agg1.metrics.status_pings == 10u64
+    assert agg1.metrics.packets_passthrough == 4u64
+    assert agg1.active_connections == 0u64
+    assert agg1.rejected_total == 1u64
+
+    // Final snapshot pins active_connections to 0 against any late non-final snapshot.
+    let m_fin = xb_proxy_addons.ProxyMetrics.new()
+    m_fin.connections_accepted = 11u64
+    m_fin.status_pings = 10u64
+    let fin = WorkerMetricsSnapshot {
+        metrics: move m_fin,
+        active_connections: 3u64,
+        rejected_total: 1u64,
+        reload_epoch: 1u64,
+        publish_seq: 4u64,
+        has_data: true,
+        is_final: true,
+    }
+    hub.record_worker_metrics(1u64, move fin)
+    let m_late = xb_proxy_addons.ProxyMetrics.new()
+    m_late.connections_accepted = 12u64
+    m_late.status_pings = 11u64
+    let late = WorkerMetricsSnapshot {
+        metrics: move m_late,
+        active_connections: 2u64,
+        rejected_total: 2u64,
+        reload_epoch: 1u64,
+        publish_seq: 5u64,
+        has_data: true,
+        is_final: false,
+    }
+    hub.record_worker_metrics(1u64, move late)
+
+    let agg2 = hub.aggregate_metrics(0u64, WorkerMetricsSnapshot.empty())
+    assert agg2.metrics.connections_accepted == 12u64
+    assert agg2.metrics.status_pings == 11u64
+    assert agg2.rejected_total == 2u64
+    assert agg2.active_connections == 0u64
+    assert agg2.worker_snapshots.len() == 2u64
+    assert agg2.worker_snapshots[1].is_final
+}
+
+test "four-worker status ping aggregation is timely, lossless, and avoids hot-path writes" {
+    provide { std.sys.Host, xb_ossl.Ossl } {
+        let hub = std.sync.Shared.new_mutex(ProxyHub.new(4u64))
+        let bus = std.sync.Shared.new_atomic(0u64)
+        let rt0 = rr_make_rt(hub.share(), bus.share(), 0u64, 4u64)
+        let rt1 = rr_make_rt(hub.share(), bus.share(), 1u64, 4u64)
+        let rt2 = rr_make_rt(hub.share(), bus.share(), 2u64, 4u64)
+        let rt3 = rr_make_rt(hub.share(), bus.share(), 3u64, 4u64)
+
+        let s0 = rr_make_state()
+        let s1 = rr_make_state()
+        let s2 = rr_make_state()
+        let s3 = rr_make_state()
+        let cfg1 = rr_base_cfg("/tmp")
+        let tcp1: Map<i32, u64> = Map.new()
+
+        // Match the 12-ping baseline (13 accepted connections across 4 workers).
+        s0.metrics.connections_accepted = 4u64
+        s0.metrics.status_pings = 3u64
+        s1.metrics.connections_accepted = 3u64
+        s1.metrics.status_pings = 3u64
+        s2.metrics.connections_accepted = 3u64
+        s2.metrics.status_pings = 3u64
+        s3.metrics.connections_accepted = 3u64
+        s3.metrics.status_pings = 3u64
+        publish_worker_metrics(s0, rt0)
+        publish_worker_metrics(s1, rt1)
+        publish_worker_metrics(s2, rt2)
+        publish_worker_metrics(s3, rt3)
+
+        let before = snapshot_aggregated_metrics(s0, rt0)
+        assert before.metrics.connections_accepted == 13u64
+        assert before.metrics.status_pings == 12u64
+
+        // Pure packet/byte relay increments do not trigger discrete publish.
+        let prev1 = worker_metrics_from_state(s1)
+        s1.metrics.packets_passthrough += 5u64
+        s1.metrics.packets_client_to_backend += 5u64
+        s1.metrics.bytes_client_to_backend += 500u64
+        publish_worker_metrics_if_discrete_changed(s1, rt1, prev1)
+        assert snapshot_aggregated_metrics(s0, rt0).metrics.packets_passthrough == 0u64
+        let after_batch1 = publish_worker_metrics_if_changed(s1, rt1, prev1)
+        assert snapshot_aggregated_metrics(s0, rt0).metrics.packets_passthrough == 5u64
+        assert after_batch1.metrics.packets_passthrough == 5u64
+
+        // 50 pings spread across all 4 workers must appear immediately without duplicates.
+        let prev2 = worker_metrics_from_state(s2)
+        let prev3 = worker_metrics_from_state(s3)
+        s0.metrics.connections_accepted += 13u64
+        s0.metrics.status_pings += 13u64
+        s1.metrics.connections_accepted += 12u64
+        s1.metrics.status_pings += 12u64
+        s2.metrics.connections_accepted += 13u64
+        s2.metrics.status_pings += 13u64
+        s3.metrics.connections_accepted += 12u64
+        s3.metrics.status_pings += 12u64
+        publish_worker_metrics_if_discrete_changed(s2, rt2, prev2)
+        publish_worker_metrics_if_discrete_changed(s3, rt3, prev3)
+
+        // Worker 1 also flushes pending counters inside drain_hub_and_reload on a peer action.
+        publish_peer_action(rt0, .Broadcast { message: "ping" })
+        drain_hub_and_reload(mut s1, mut cfg1, rt1, mut tcp1)
+
+        let after = snapshot_aggregated_metrics(s0, rt0)
+        assert after.metrics.connections_accepted == 63u64
+        assert after.metrics.status_pings == 62u64
+        assert after.metrics.connections_accepted - before.metrics.connections_accepted == 50u64
+        assert after.metrics.status_pings - before.metrics.status_pings == 50u64
+
+        std.sys.Poll.close(mut s0.poll) ?? ()
+        std.sys.Poll.close(mut s1.poll) ?? ()
+        std.sys.Poll.close(mut s2.poll) ?? ()
+        std.sys.Poll.close(mut s3.poll) ?? ()
+        SharedRuntime.release(move rt0)
+        SharedRuntime.release(move rt1)
+        SharedRuntime.release(move rt2)
+        SharedRuntime.release(move rt3)
+        std.sync.Shared.release_mutex(move hub)
+        std.sync.Shared.release_atomic(move bus)
+    }
+}
+
+test "plhide_groups validation, comparison, deletion, and policy_generation ordering" {
+    let dir = "reload_groups"
+    let prev = rr_base_cfg(dir)
+    let g1 = prev.clone()
+    g1.plhide_enabled = true
+    g1.plhide_groups.insert("staff", xb_proxy_addons.PlHideGroupRule { mode: "whitelist", commands: ["hub"] })
+    g1.plhide_groups.insert("vip", xb_proxy_addons.PlHideGroupRule { mode: "blacklist", commands: ["pl"] })
+    assert !plhide_groups_eq(prev.plhide_groups, g1.plhide_groups)
+
+    let g1_same = prev.clone()
+    g1_same.plhide_groups.insert("vip", xb_proxy_addons.PlHideGroupRule { mode: "blacklist", commands: ["pl"] })
+    g1_same.plhide_groups.insert("staff", xb_proxy_addons.PlHideGroupRule { mode: "whitelist", commands: ["hub"] })
+    assert plhide_groups_eq(g1.plhide_groups, g1_same.plhide_groups)
+
+    let g1_diff_mode = g1.clone()
+    g1_diff_mode.plhide_groups.insert("vip", xb_proxy_addons.PlHideGroupRule { mode: "whitelist", commands: ["pl"] })
+    assert !plhide_groups_eq(g1.plhide_groups, g1_diff_mode.plhide_groups)
+
+    let g1_diff_cmds = g1.clone()
+    g1_diff_cmds.plhide_groups.insert("vip", xb_proxy_addons.PlHideGroupRule { mode: "blacklist", commands: ["ver"] })
+    assert !plhide_groups_eq(g1.plhide_groups, g1_diff_cmds.plhide_groups)
+
+    let g2 = g1.clone()
+    let _ = g2.plhide_groups.remove("vip")
+    let r1: Result<ReloadSnapshot, str> = provide { std.sys.MemFs } {
+        let bad_mode = prev.clone()
+        bad_mode.plhide_groups.insert("staff", xb_proxy_addons.PlHideGroupRule { mode: "bogus", commands: ["hub"] })
+        assert build_reload_snapshot(prev, bad_mode) is .Err(_)
+
+        let empty_name = prev.clone()
+        empty_name.plhide_groups.insert("   ", xb_proxy_addons.PlHideGroupRule { mode: "whitelist", commands: [] })
+        assert build_reload_snapshot(prev, empty_name) is .Err(_)
+
+        build_reload_snapshot(prev, g1)
+    }
+    let r2: Result<ReloadSnapshot, str> = provide { std.sys.MemFs } {
+        build_reload_snapshot(g1, g2)
+    }
+    let .Ok(snap1) = r1 else { assert false; return }
+    let .Ok(snap2) = r2 else { assert false; return }
+    snap1.epoch = 1u64
+    snap2.epoch = 2u64
+
+    provide { std.sys.Host, xb_ossl.Ossl } {
+        let state = rr_make_state()
+        let active_cfg = prev.clone()
+        let tcp: Map<i32, u64> = Map.new()
+        assert state.policy_generation == 1u64 && state.refreshed_generation == 1u64
+        assert apply_reload_snapshot(mut state, mut active_cfg, snap1.clone(), mut tcp)
+        assert state.policy_generation == 2u64 && state.refreshed_generation == 1u64
+        assert active_cfg.plhide_groups.len() == 2u64
+        assert !apply_reload_snapshot(mut state, mut active_cfg, snap1, mut tcp)
+        assert state.policy_generation == 2u64
+
+        assert apply_reload_snapshot(mut state, mut active_cfg, snap2, mut tcp)
+        assert state.policy_generation == 3u64 && state.refreshed_generation == 1u64
+        assert active_cfg.plhide_groups.len() == 1u64
+        assert active_cfg.plhide_groups.get_view("vip") is .None
+        assert active_cfg.plhide_groups.get_view("staff") is .Some(_)
+
+        std.sys.Poll.close(mut state.poll) ?? ()
+    }
+}

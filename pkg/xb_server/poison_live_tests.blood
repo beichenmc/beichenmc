@@ -1,0 +1,83 @@
+namespace xb_server
+
+test "saturation tick refreshes health only when crossing zero or changing food" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        srv.stage7.gamerules.do_mob_spawning = false
+        let alice = join_offline_player(mut srv, hub, "Alice")
+        let _ = handle_rcon_command(mut srv, "xgamemode Alice survival")
+        let _ = test_drain_packets(hub, alice)
+        for start in [5.0f32, 0.0f32] {
+            apply_plugin_actions(mut srv, [.SetFood { target: alice.raw, food: 20, saturation: start }])
+            let _ = handle_rcon_command(mut srv, "effect give Alice saturation 1 255")
+            let _ = test_drain_packets(hub, alice)
+            step_tick(mut srv, .None)
+            let frames = test_drain_packets(hub, alice)
+            let expected = if start == 0.0f32 { 1u64 } else { 0u64 }
+            assert test_count_pkt(frames.view_of(), xb_proto.PLAY_CB_SET_HEALTH) == expected
+            assert srv.sessions.get_view(alice.raw) is .Some(s) && s.vitals.food.saturation == 20.0f32
+        }
+        let .Some(s) = srv.sessions.remove(alice.raw) else { assert false; return }
+        s.vitals.food.saturation = 1.0f32
+        s.vitals.food.exhaustion = 4.5f32
+        srv.sessions.insert(alice.raw, move s)
+        step_tick(mut srv, .None)
+        let empty = test_drain_packets(hub, alice)
+        assert sf_test_last_health(empty.view_of()) is .Some((_, food, sat)) && food == 20 && sat == 0.0f32
+        apply_plugin_actions(mut srv, [.SetFood { target: alice.raw, food: 17, saturation: 2.0f32 }])
+        let _ = handle_rcon_command(mut srv, "effect give Alice saturation 1 0")
+        let _ = test_drain_packets(hub, alice)
+        step_tick(mut srv, .None)
+        let fed = test_drain_packets(hub, alice)
+        assert sf_test_last_health(fed.view_of()) is .Some((_, food, sat)) && food == 18 && sat > 2.0f32
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "effect give restores poison survivor health and food in one tick and removes both icons" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        srv.stage7.gamerules.do_mob_spawning = false
+        let alice = join_offline_player(mut srv, hub, "Alice")
+        let _ = handle_rcon_command(mut srv, "xgamemode Alice survival")
+        if srv.sessions.remove(alice.raw) is .Some(s) {
+            s.vitals.health = 1.0f32
+            s.vitals.food.food = 16
+            s.vitals.food.saturation = 0.0f32
+            srv.sessions.insert(alice.raw, move s)
+        } else { assert false }
+        let _ = test_drain_packets(hub, alice)
+        let _ = handle_rcon_command(mut srv, "effect give Alice minecraft:instant_health 1 4")
+        let _ = handle_rcon_command(mut srv, "effect give Alice minecraft:saturation 1 4")
+        if srv.sessions.get_view(alice.raw) is .Some(s) {
+            assert xb_player.get_effect(s.vitals.effects, .InstantHealth) is .Some(h) && h.duration_ticks == 1
+            assert xb_player.get_effect(s.vitals.effects, .Saturation) is .Some(f) && f.duration_ticks == 1
+        } else { assert false }
+        step_tick(mut srv, .None)
+        if srv.sessions.get_view(alice.raw) is .Some(s) {
+            assert s.vitals.health == 20.0f32 && s.vitals.food.food == 20
+            assert !xb_player.has(s.vitals.effects, .InstantHealth)
+            assert !xb_player.has(s.vitals.effects, .Saturation)
+        } else { assert false }
+        let packets = test_drain_packets(hub, alice)
+        assert test_count_pkt(packets.view_of(), xb_proto.PLAY_CB_REMOVE_MOB_EFFECT) == 2u64
+
+        let _ = handle_rcon_command(mut srv, "effect give Alice instant_health")
+        let _ = handle_rcon_command(mut srv, "effect give Alice instant_damage 3")
+        let _ = handle_rcon_command(mut srv, "effect give Alice saturation infinite")
+        let _ = handle_rcon_command(mut srv, "effect give Alice poison 6")
+        if srv.sessions.get_view(alice.raw) is .Some(s) {
+            assert xb_player.get_effect(s.vitals.effects, .InstantHealth) is .Some(h) && h.duration_ticks == 1
+            assert xb_player.get_effect(s.vitals.effects, .InstantDamage) is .Some(d) && d.duration_ticks == 3
+            assert xb_player.get_effect(s.vitals.effects, .Saturation) is .Some(f) && f.duration_ticks == -1
+            assert xb_player.get_effect(s.vitals.effects, .Poison) is .Some(p) && p.duration_ticks == 120
+        } else { assert false }
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}

@@ -1,0 +1,864 @@
+/// Diff-based per-player and shared sidebar wire encoding with stable unique
+/// slot owners (`ml00`..), optional caller objective identity prefixes,
+/// `label TAB value` splitting, per-line `Blank`/`Fixed` number formats,
+/// objective `number_format = None`, and `plugin_text_component_nbt`.
+/// Owned exclusively by the plugin HUD layer so `stage7.scoreboard` flushes
+/// never overwrite rich wire titles, objective IDs, or formatted rows.
+namespace xb_server
+
+priv fn sidebar_slot_owner(slot: u64) -> str {
+    if slot < 10u64 {
+        "ml0$slot"
+    } else {
+        "ml$slot"
+    }
+}
+
+priv fn sidebar_capped_len(len: u64) -> u64 {
+    if len > PLUGIN_SIDEBAR_MAX_LINES { PLUGIN_SIDEBAR_MAX_LINES } else { len }
+}
+
+priv fn sidebar_own_capped_lines(lines: [str], cap: u64) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(cap)
+    for i in 0u64..cap {
+        out.push(xb_api.own_str(lines[i]))
+    }
+    out
+}
+
+priv fn sidebar_own_capped_scores(scores: [i32], cap: u64) -> Vec<i32> {
+    if scores.is_empty() {
+        return []
+    }
+    let out: Vec<i32> = Vec.with_capacity(cap)
+    for i in 0u64..cap {
+        out.push(scores[i])
+    }
+    out
+}
+
+priv fn sidebar_effective_score(scores: [i32], count: u64, idx: u64) -> i32 {
+    if scores.is_empty() {
+        (count - 1u64 - idx).to_i32()
+    } else {
+        scores[idx]
+    }
+}
+
+priv fn sidebar_line_eq(a: str, b: str) -> bool {
+    if a == b {
+        return true
+    }
+    let (a_label, a_val) = plugin_split_sidebar_line(a)
+    let (b_label, b_val) = plugin_split_sidebar_line(b)
+    if !plugin_text_component_eq(a_label, b_label) {
+        return false
+    }
+    match a_val {
+        .None => b_val.is_none(),
+        .Some(va) => match b_val {
+            .Some(vb) => plugin_text_component_eq(va, vb),
+            .None => false,
+        },
+    }
+}
+
+priv fn send_sidebar_objective_pkt(
+    mut srv: ServerState,
+    conn: xb_net.ConnId,
+    obj_name: str,
+    method: i8,
+    title: str,
+) -> bool needs { xb_net.NetTransport } {
+    srv.writer.clear()
+    srv.writer.write_str(obj_name)
+    srv.writer.write_i8(method)
+    if method == 0i8 || method == 2i8 {
+        let enc_ok = try {
+            srv.writer.write_nbt_network_tag(plugin_text_component_nbt(title))?
+            true
+        } catch {
+            err => {
+                srv.log_line("plugin sidebar objective encode error: ${std.text.show(err)}")
+                false
+            },
+        }
+        if !enc_ok { return false }
+        srv.writer.write_varint(0)
+        srv.writer.write_bool(false)
+    }
+    send_packet_from_writer(mut srv, conn, PLAY_CB_SET_OBJECTIVE_ID)
+}
+
+priv fn send_sidebar_display_pkt(
+    mut srv: ServerState,
+    conn: xb_net.ConnId,
+    objective: str,
+) needs { xb_net.NetTransport } {
+    srv.writer.clear()
+    srv.writer.write_varint(1)
+    srv.writer.write_str(objective)
+    let _ = send_packet_from_writer(mut srv, conn, PLAY_CB_SET_DISPLAY_OBJECTIVE_ID)
+}
+
+priv fn send_sidebar_reset_slot(
+    mut srv: ServerState,
+    conn: xb_net.ConnId,
+    obj_name: str,
+    owner: str,
+) needs { xb_net.NetTransport } {
+    srv.writer.clear()
+    srv.writer.write_str(owner)
+    srv.writer.write_bool(true)
+    srv.writer.write_str(obj_name)
+    let _ = send_packet_from_writer(mut srv, conn, PLAY_CB_RESET_SCORE_ID)
+}
+
+priv fn send_sidebar_score_slot(
+    mut srv: ServerState,
+    conn: xb_net.ConnId,
+    obj_name: str,
+    owner: str,
+    score_val: i32,
+    raw_line: str,
+) needs { xb_net.NetTransport } {
+    let (label, value_opt) = plugin_split_sidebar_line(raw_line)
+    let label_tag = if plugin_is_empty_hud_text(label) {
+        xb_nbt.NbtTag.String("")
+    } else {
+        plugin_text_component_nbt(label)
+    }
+    srv.writer.clear()
+    srv.writer.write_str(owner)
+    srv.writer.write_str(obj_name)
+    srv.writer.write_varint(score_val)
+    let enc_ok = try {
+        srv.writer.write_bool(true)
+        srv.writer.write_nbt_network_tag(label_tag)?
+        match value_opt {
+            .Some(val) => {
+                srv.writer.write_bool(true)
+                srv.writer.write_varint(2)
+                srv.writer.write_nbt_network_tag(plugin_text_component_nbt(val))?
+            },
+            .None => {
+                srv.writer.write_bool(true)
+                srv.writer.write_varint(0)
+            },
+        }
+        true
+    } catch {
+        err => {
+            srv.log_line("plugin sidebar score encode error: ${std.text.show(err)}")
+            false
+        },
+    }
+    if enc_ok {
+        let _ = send_packet_from_writer(mut srv, conn, PLAY_CB_SET_SCORE_ID)
+    }
+}
+
+priv fn send_sidebar_to_conn(
+    mut srv: ServerState,
+    cid: u64,
+    title: str,
+    lines: [str],
+    scores: [i32],
+) needs { xb_net.NetTransport } {
+    if !scores.is_empty() && scores.len() != lines.len() {
+        srv.log_line("rejected plugin sidebar update: lines.len()=${lines.len()} != scores.len()=${scores.len()}")
+        return
+    }
+    let has_obj = srv.hot_plugins.sidebar_has_obj.contains(cid)
+    let conn = xb_net.ConnId { raw: cid }
+    let cap_n = sidebar_capped_len(lines.len())
+    if cap_n == 0u64 {
+        if has_obj {
+            let prev_obj = match srv.hot_plugins.sidebars.get_view(cid) {
+                .Some(prev_entry) => {
+                    let (id, _) = plugin_split_sidebar_objective(prev_entry.0)
+                    move id
+                },
+                .None => PLUGIN_SIDEBAR_DEFAULT_OBJECTIVE,
+            }
+            send_sidebar_display_pkt(mut srv, conn, "")
+            let _ = send_sidebar_objective_pkt(mut srv, conn, prev_obj, 1i8, "")
+            let _ = srv.hot_plugins.sidebar_has_obj.remove(cid)
+        }
+        let _ = srv.hot_plugins.sidebars.remove(cid)
+        return
+    }
+    if has_obj {
+        if srv.hot_plugins.sidebars.get_view(cid) is .Some(prev_entry) {
+            if prev_entry.0 == title && prev_entry.1.len() == cap_n {
+                let all_same = true
+                for i in 0u64..cap_n {
+                    if prev_entry.1[i] != lines[i]
+                        || sidebar_effective_score(prev_entry.2.view_of(), cap_n, i) != sidebar_effective_score(scores, cap_n, i)
+                    {
+                        all_same = false
+                        break
+                    }
+                }
+                if all_same {
+                    return
+                }
+            }
+        }
+    }
+    let (new_obj, new_title) = plugin_split_sidebar_objective(title)
+    let prev_obj = PLUGIN_SIDEBAR_DEFAULT_OBJECTIVE
+    let title_same = false
+    let prev_n = 0u64
+    // Keep only the dirty slots across mutable sends; the sidebar is capped at 15.
+    let dirty = 0u64
+    if has_obj {
+        if srv.hot_plugins.sidebars.get_view(cid) is .Some(prev_entry) {
+            let (parsed_id, parsed_title) = plugin_split_sidebar_objective(prev_entry.0)
+            prev_obj = move parsed_id
+            if prev_obj == new_obj {
+                title_same = plugin_text_component_eq(parsed_title, new_title)
+                prev_n = prev_entry.1.len()
+                for i in 0u64..cap_n {
+                    if i >= prev_n
+                        || sidebar_effective_score(prev_entry.2.view_of(), prev_n, i) != sidebar_effective_score(scores, cap_n, i)
+                        || !sidebar_line_eq(prev_entry.1[i], lines[i])
+                    {
+                        dirty = dirty | (1u64 << i)
+                    }
+                }
+                if title_same && prev_n == cap_n && dirty == 0u64 { return }
+            }
+        }
+    }
+    let switching_obj = has_obj && prev_obj != new_obj
+    if !has_obj || switching_obj {
+        if !send_sidebar_objective_pkt(mut srv, conn, new_obj, 0i8, new_title) { return }
+        send_sidebar_display_pkt(mut srv, conn, new_obj)
+        if !has_obj {
+            let _ = srv.hot_plugins.sidebar_has_obj.insert(cid)
+        }
+    } else if !title_same {
+        if !send_sidebar_objective_pkt(mut srv, conn, new_obj, 2i8, new_title) { return }
+    }
+    if prev_n > cap_n {
+        for slot in cap_n..prev_n {
+            send_sidebar_reset_slot(mut srv, conn, new_obj, sidebar_slot_owner(slot))
+        }
+    }
+    for idx in 0u64..cap_n {
+        if prev_n == 0u64 || (dirty & (1u64 << idx)) != 0u64 {
+            let new_score = sidebar_effective_score(scores, cap_n, idx)
+            send_sidebar_score_slot(mut srv, conn, new_obj, sidebar_slot_owner(idx), new_score, lines[idx])
+        }
+    }
+    if switching_obj {
+        let _ = send_sidebar_objective_pkt(mut srv, conn, prev_obj, 1i8, "")
+    }
+    srv.hot_plugins.sidebars.insert(
+        cid,
+        (
+            xb_api.own_str(title),
+            sidebar_own_capped_lines(lines, cap_n),
+            sidebar_own_capped_scores(scores, cap_n),
+        ),
+    )
+}
+
+priv fn apply_plugin_set_sidebar_with_scores(
+    mut srv: ServerState,
+    target: u64,
+    title: str,
+    lines: [str],
+    scores: [i32],
+) needs { xb_net.NetTransport } {
+    if !scores.is_empty() && scores.len() != lines.len() {
+        srv.log_line("rejected plugin sidebar update: lines.len()=${lines.len()} != scores.len()=${scores.len()}")
+        return
+    }
+    let cap_n = sidebar_capped_len(lines.len())
+    if target == 0u64 {
+        if cap_n == 0u64 {
+            let _ = srv.hot_plugins.sidebars.remove(0u64)
+        } else {
+            srv.hot_plugins.sidebars.insert(
+                0u64,
+                (
+                    xb_api.own_str(title),
+                    sidebar_own_capped_lines(lines, cap_n),
+                    sidebar_own_capped_scores(scores, cap_n),
+                ),
+            )
+        }
+        let conns = snapshot_play_conns(srv)
+        for ci in 0u64..conns.len() {
+            send_sidebar_to_conn(mut srv, conns[ci], title, lines, scores)
+        }
+    } else if srv.play_conns.contains(target) {
+        send_sidebar_to_conn(mut srv, target, title, lines, scores)
+    } else if cap_n == 0u64 {
+        let _ = srv.hot_plugins.sidebars.remove(target)
+    } else {
+        srv.hot_plugins.sidebars.insert(
+            target,
+            (
+                xb_api.own_str(title),
+                sidebar_own_capped_lines(lines, cap_n),
+                sidebar_own_capped_scores(scores, cap_n),
+            ),
+        )
+    }
+}
+
+priv fn apply_plugin_set_sidebar(
+    mut srv: ServerState,
+    target: u64,
+    title: str,
+    lines: [str],
+) needs { xb_net.NetTransport } {
+    apply_plugin_set_sidebar_with_scores(mut srv, target, title, lines, [])
+}
+
+priv fn apply_plugin_set_scored_sidebar(
+    mut srv: ServerState,
+    target: u64,
+    title: str,
+    lines: [str],
+    scores: [i32],
+) needs { xb_net.NetTransport } {
+    if lines.len() != scores.len() {
+        srv.log_line("rejected plugin SetScoredSidebar: lines.len()=${lines.len()} != scores.len()=${scores.len()}")
+        return
+    }
+    apply_plugin_set_sidebar_with_scores(mut srv, target, title, lines, scores)
+}
+
+priv fn replay_plugin_sidebar_on_join(
+    mut srv: ServerState,
+    conn_raw: u64,
+) needs { xb_net.NetTransport } {
+    if srv.hot_plugins.sidebars.is_empty() || !srv.play_conns.contains(conn_raw) {
+        return
+    }
+    let entry_opt: Option<(str, Vec<str>, Vec<i32>)> = match srv.hot_plugins.sidebars.get_view(conn_raw) {
+        .Some(p) => .Some((xb_api.own_str(p.0), xb_api.own_str_vec(p.1.view_of()), xb_api.own_i32_vec(p.2.view_of()))),
+        .None => match srv.hot_plugins.sidebars.get_view(0u64) {
+            .Some(p) => .Some((xb_api.own_str(p.0), xb_api.own_str_vec(p.1.view_of()), xb_api.own_i32_vec(p.2.view_of()))),
+            .None => .None,
+        },
+    }
+    let .Some((title, lines, scores)) = entry_opt else { return }
+    if lines.is_empty() { return }
+    let _ = srv.hot_plugins.sidebar_has_obj.remove(conn_raw)
+    send_sidebar_to_conn(mut srv, conn_raw, title, lines.view_of(), scores.view_of())
+}
+
+// ---------------------------------------------------------------------------
+// Per-viewer health objectives on slot 0 (player list) and slot 2 (below name).
+// Slot 1 (sidebar) is owned exclusively by the sidebar functions above.
+// ---------------------------------------------------------------------------
+
+pub const HEALTH_DISPLAY_SLOT_LIST: i32 = 0
+pub const HEALTH_DISPLAY_SLOT_BELOW_NAME: i32 = 2
+
+/// Desired configuration for one health display slot (0 = player list, 2 = below name).
+@derive(Eq, Show)
+pub struct HealthObjectiveSlot {
+    pub objective: str,
+    pub render: u8,
+    pub display_name: str,
+    pub number_color: str,
+}
+
+pub fn HealthObjectiveSlot.empty() -> HealthObjectiveSlot {
+    HealthObjectiveSlot {
+        objective: "",
+        render: xb_api.HEALTH_RENDER_INTEGER,
+        display_name: "",
+        number_color: "",
+    }
+}
+
+pub fn HealthObjectiveSlot.owned(slot: HealthObjectiveSlot) -> HealthObjectiveSlot {
+    HealthObjectiveSlot {
+        objective: xb_api.own_str(slot.objective),
+        render: slot.render,
+        display_name: xb_api.own_str(slot.display_name),
+        number_color: xb_api.own_str(slot.number_color),
+    }
+}
+
+pub fn HealthObjectiveSlot.is_enabled(slot: HealthObjectiveSlot) -> bool {
+    !slot.objective.is_empty()
+}
+
+pub fn HealthObjectiveSlot.eq_slot(a: HealthObjectiveSlot, b: HealthObjectiveSlot) -> bool {
+    a.objective == b.objective
+        && a.render == b.render
+        && plugin_text_component_eq(a.display_name, b.display_name)
+        && a.number_color == b.number_color
+}
+
+/// Desired health objective pair for a viewer (slot 0 = tab/list, slot 2 = below name).
+@derive(Eq, Show)
+pub struct HealthObjectivesConfig {
+    pub tab: HealthObjectiveSlot,
+    pub below: HealthObjectiveSlot,
+}
+
+pub fn HealthObjectivesConfig.empty() -> HealthObjectivesConfig {
+    HealthObjectivesConfig {
+        tab: HealthObjectiveSlot.empty(),
+        below: HealthObjectiveSlot.empty(),
+    }
+}
+
+pub fn HealthObjectivesConfig.owned(cfg: HealthObjectivesConfig) -> HealthObjectivesConfig {
+    HealthObjectivesConfig {
+        tab: HealthObjectiveSlot.owned(cfg.tab),
+        below: HealthObjectiveSlot.owned(cfg.below),
+    }
+}
+
+/// Tracks global default (`viewer == 0`), per-viewer overrides, last wire state sent
+/// per connected viewer, and cached rounded health scores per online player.
+pub struct HealthSlotsState {
+    pub default_cfg: Option<HealthObjectivesConfig>,
+    pub per_viewer: Map<u64, HealthObjectivesConfig>,
+    pub sent: Map<u64, HealthObjectivesConfig>,
+    pub scores: Map<u64, (str, i32)>,
+}
+
+pub fn HealthSlotsState.new() -> HealthSlotsState {
+    HealthSlotsState {
+        default_cfg: .None,
+        per_viewer: Map.new(),
+        sent: Map.new(),
+        scores: Map.new(),
+    }
+}
+
+priv fn health_score_for_vitals(health: f32, absorption: f32) -> i32 {
+    let total = health + absorption
+    if total <= 0.0f32 {
+        return 0
+    }
+    let whole = total.to_i32()
+    if whole.to_f32() < total {
+        whole + 1
+    } else {
+        whole
+    }
+}
+
+priv fn send_health_objective_pkt(
+    mut srv: ServerState,
+    conn: xb_net.ConnId,
+    obj_name: str,
+    method: i8,
+    slot_cfg: HealthObjectiveSlot,
+) -> bool needs { xb_net.NetTransport } {
+    srv.writer.clear()
+    srv.writer.write_str(obj_name)
+    srv.writer.write_i8(method)
+    if method == 0i8 || method == 2i8 {
+        let render_id = if slot_cfg.render == xb_api.HEALTH_RENDER_HEARTS { 1 } else { 0 }
+        let enc_ok = try {
+            srv.writer.write_nbt_network_tag(plugin_text_component_nbt(slot_cfg.display_name))?
+            srv.writer.write_varint(render_id)
+            if !slot_cfg.number_color.is_empty() {
+                let style_comp = xb_nbt.NbtCompound.new()
+                style_comp.put_str("color", xb_api.own_str(slot_cfg.number_color))
+                srv.writer.write_bool(true)
+                srv.writer.write_varint(1)
+                srv.writer.write_nbt_network_tag(xb_nbt.NbtTag.Compound(move style_comp))?
+            } else {
+                srv.writer.write_bool(false)
+            }
+            true
+        } catch {
+            err => {
+                srv.log_line("plugin health objective encode error: ${std.text.show(err)}")
+                false
+            },
+        }
+        if !enc_ok { return false }
+    }
+    send_packet_from_writer(mut srv, conn, PLAY_CB_SET_OBJECTIVE_ID)
+}
+
+priv fn send_health_display_slot_pkt(
+    mut srv: ServerState,
+    conn: xb_net.ConnId,
+    slot: i32,
+    objective: str,
+) needs { xb_net.NetTransport } {
+    srv.writer.clear()
+    srv.writer.write_varint(slot)
+    srv.writer.write_str(objective)
+    let _ = send_packet_from_writer(mut srv, conn, PLAY_CB_SET_DISPLAY_OBJECTIVE_ID)
+}
+
+priv fn send_health_score_pkt(
+    mut srv: ServerState,
+    conn: xb_net.ConnId,
+    obj_name: str,
+    owner: str,
+    score_val: i32,
+) needs { xb_net.NetTransport } {
+    srv.writer.clear()
+    srv.writer.write_str(owner)
+    srv.writer.write_str(obj_name)
+    srv.writer.write_varint(score_val)
+    srv.writer.write_bool(false)
+    srv.writer.write_bool(false)
+    let _ = send_packet_from_writer(mut srv, conn, PLAY_CB_SET_SCORE_ID)
+}
+
+priv fn send_health_reset_score_pkt(
+    mut srv: ServerState,
+    conn: xb_net.ConnId,
+    obj_name: str,
+    owner: str,
+) needs { xb_net.NetTransport } {
+    srv.writer.clear()
+    srv.writer.write_str(owner)
+    srv.writer.write_bool(true)
+    srv.writer.write_str(obj_name)
+    let _ = send_packet_from_writer(mut srv, conn, PLAY_CB_RESET_SCORE_ID)
+}
+
+priv fn snapshot_health_scores(mut srv: ServerState) -> Vec<(str, i32)> {
+    let conns = snapshot_play_conns(srv)
+    let out: Vec<(str, i32)> = Vec.with_capacity(conns.len())
+    for i in 0u64..conns.len() {
+        let cid = conns[i]
+        if srv.sessions.get_view(cid) is .Some(s) {
+            if !s.name.is_empty() {
+                let score = health_score_for_vitals(s.vitals.health, s.vitals.absorption)
+                let owner = xb_api.own_str(s.name)
+                srv.health_slots.scores.insert(cid, (xb_api.own_str(owner), score))
+                out.push((move owner, score))
+            }
+        }
+    }
+    out
+}
+
+priv fn effective_health_objectives_for_viewer(
+    srv: ServerState,
+    cid: u64,
+) -> Option<HealthObjectivesConfig> {
+    match srv.health_slots.per_viewer.get_view(cid) {
+        .Some(cfg) => .Some(HealthObjectivesConfig.owned(cfg)),
+        .None => match srv.health_slots.default_cfg {
+            .Some(cfg) => .Some(HealthObjectivesConfig.owned(cfg)),
+            .None => .None,
+        },
+    }
+}
+
+priv fn sync_health_slot_to_conn(
+    mut srv: ServerState,
+    conn: xb_net.ConnId,
+    display_slot: i32,
+    prev_slot: HealthObjectiveSlot,
+    next_slot: HealthObjectiveSlot,
+    other_next_obj: str,
+    scores: [(str, i32)],
+) -> bool needs { xb_net.NetTransport } {
+    let prev_on = prev_slot.is_enabled()
+    let next_on = next_slot.is_enabled()
+    if !next_on {
+        if prev_on {
+            send_health_display_slot_pkt(mut srv, conn, display_slot, "")
+            if prev_slot.objective != other_next_obj {
+                let _ = send_health_objective_pkt(mut srv, conn, prev_slot.objective, 1i8, prev_slot)
+            }
+        }
+        return true
+    }
+    if prev_on && HealthObjectiveSlot.eq_slot(prev_slot, next_slot) {
+        return true
+    }
+    if prev_on && prev_slot.objective != other_next_obj {
+        let _ = send_health_objective_pkt(mut srv, conn, prev_slot.objective, 1i8, prev_slot)
+    }
+    if !send_health_objective_pkt(mut srv, conn, next_slot.objective, 0i8, next_slot) {
+        return false
+    }
+    send_health_display_slot_pkt(mut srv, conn, display_slot, next_slot.objective)
+    for si in 0u64..scores.len() {
+        send_health_score_pkt(mut srv, conn, next_slot.objective, scores[si].0, scores[si].1)
+    }
+    true
+}
+
+priv fn send_health_objectives_to_conn(
+    mut srv: ServerState,
+    cid: u64,
+    next_cfg: HealthObjectivesConfig,
+    scores: [(str, i32)],
+) needs { xb_net.NetTransport } {
+    if !srv.play_conns.contains(cid) {
+        return
+    }
+    let prev_cfg = match srv.health_slots.sent.get_view(cid) {
+        .Some(p) => HealthObjectivesConfig.owned(p),
+        .None => HealthObjectivesConfig.empty(),
+    }
+    let conn = xb_net.ConnId { raw: cid }
+    let tab_ok = sync_health_slot_to_conn(
+        mut srv,
+        conn,
+        HEALTH_DISPLAY_SLOT_LIST,
+        prev_cfg.tab,
+        next_cfg.tab,
+        next_cfg.below.objective,
+        scores,
+    )
+    if !tab_ok {
+        return
+    }
+    let below_ok = sync_health_slot_to_conn(
+        mut srv,
+        conn,
+        HEALTH_DISPLAY_SLOT_BELOW_NAME,
+        prev_cfg.below,
+        next_cfg.below,
+        next_cfg.tab.objective,
+        scores,
+    )
+    if !below_ok {
+        return
+    }
+    if next_cfg.tab.is_enabled() || next_cfg.below.is_enabled() {
+        srv.health_slots.sent.insert(cid, HealthObjectivesConfig.owned(next_cfg))
+    } else {
+        let _ = srv.health_slots.sent.remove(cid)
+    }
+}
+
+priv fn apply_plugin_set_health_objectives(
+    mut srv: ServerState,
+    viewer: u64,
+    tab_objective: str,
+    tab_render: u8,
+    tab_display_name: str,
+    tab_number_color: str,
+    below_objective: str,
+    below_render: u8,
+    below_display_name: str,
+) needs { xb_net.NetTransport } {
+    let next_cfg = HealthObjectivesConfig {
+        tab: HealthObjectiveSlot {
+            objective: xb_api.own_str(tab_objective),
+            render: tab_render,
+            display_name: xb_api.own_str(tab_display_name),
+            number_color: xb_api.own_str(tab_number_color),
+        },
+        below: HealthObjectiveSlot {
+            objective: xb_api.own_str(below_objective),
+            render: below_render,
+            display_name: xb_api.own_str(below_display_name),
+            number_color: "",
+        },
+    }
+    let scores = snapshot_health_scores(mut srv)
+    if viewer == 0u64 {
+        if next_cfg.tab.is_enabled() || next_cfg.below.is_enabled() {
+            srv.health_slots.default_cfg = .Some(HealthObjectivesConfig.owned(next_cfg))
+        } else {
+            srv.health_slots.default_cfg = .None
+        }
+        let conns = snapshot_play_conns(srv)
+        for ci in 0u64..conns.len() {
+            let cid = conns[ci]
+            if !srv.health_slots.per_viewer.contains(cid) {
+                send_health_objectives_to_conn(mut srv, cid, next_cfg, scores.view_of())
+            }
+        }
+    } else {
+        srv.health_slots.per_viewer.insert(viewer, HealthObjectivesConfig.owned(next_cfg))
+        if srv.play_conns.contains(viewer) {
+            send_health_objectives_to_conn(mut srv, viewer, next_cfg, scores.view_of())
+        }
+    }
+}
+
+/// Pushes a single player's health score update to all viewers with active health
+/// objectives if the rounded score changed (diff-before-send).
+pub fn sync_health_score_for_player(
+    mut srv: ServerState,
+    conn_raw: u64,
+) needs { xb_net.NetTransport } {
+    let name_and_score: Option<(str, i32)> = match srv.sessions.get_view(conn_raw) {
+        .Some(s) => {
+            if s.name.is_empty() {
+                .None
+            } else {
+                .Some((xb_api.own_str(s.name), health_score_for_vitals(s.vitals.health, s.vitals.absorption)))
+            }
+        },
+        .None => .None,
+    }
+    let .Some((owner, score)) = name_and_score else { return }
+    if srv.health_slots.scores.get_view(conn_raw) is .Some(prev) {
+        if prev.0 == owner && prev.1 == score {
+            return
+        }
+    }
+    srv.health_slots.scores.insert(conn_raw, (xb_api.own_str(owner), score))
+    if srv.health_slots.sent.is_empty() {
+        return
+    }
+    let conns = snapshot_play_conns(srv)
+    for ci in 0u64..conns.len() {
+        let vcid = conns[ci]
+        let tabs_opt: Option<(str, str)> = match srv.health_slots.sent.get_view(vcid) {
+            .Some(cfg) => .Some((xb_api.own_str(cfg.tab.objective), xb_api.own_str(cfg.below.objective))),
+            .None => .None,
+        }
+        if tabs_opt is .Some((tab_obj, below_obj)) {
+            let conn = xb_net.ConnId { raw: vcid }
+            if !tab_obj.is_empty() {
+                send_health_score_pkt(mut srv, conn, tab_obj, owner, score)
+            }
+            if !below_obj.is_empty() && below_obj != tab_obj {
+                send_health_score_pkt(mut srv, conn, below_obj, owner, score)
+            }
+        }
+    }
+}
+
+/// Scans all online play connections once and broadcasts only changed rounded health scores
+/// (incl. regen and absorption) to viewers with active health objectives.
+pub fn sync_health_scores_all(mut srv: ServerState) needs { xb_net.NetTransport } {
+    if srv.health_slots.sent.is_empty() || srv.play_conns.is_empty() {
+        return
+    }
+    let conns = snapshot_play_conns(srv)
+    let changed: Vec<(str, i32)> = []
+    for i in 0u64..conns.len() {
+        let cid = conns[i]
+        if srv.sessions.get_view(cid) is .Some(s) {
+            if !s.name.is_empty() {
+                let score = health_score_for_vitals(s.vitals.health, s.vitals.absorption)
+                let same = match srv.health_slots.scores.get_view(cid) {
+                    .Some(prev) => prev.0 == s.name && prev.1 == score,
+                    .None => false,
+                }
+                if !same {
+                    let owner = xb_api.own_str(s.name)
+                    srv.health_slots.scores.insert(cid, (xb_api.own_str(owner), score))
+                    changed.push((move owner, score))
+                }
+            }
+        }
+    }
+    if changed.is_empty() {
+        return
+    }
+    for ci in 0u64..conns.len() {
+        let vcid = conns[ci]
+        let tabs_opt: Option<(str, str)> = match srv.health_slots.sent.get_view(vcid) {
+            .Some(cfg) => .Some((xb_api.own_str(cfg.tab.objective), xb_api.own_str(cfg.below.objective))),
+            .None => .None,
+        }
+        if tabs_opt is .Some((tab_obj, below_obj)) {
+            let conn = xb_net.ConnId { raw: vcid }
+            for si in 0u64..changed.len() {
+                let (owner, score) = changed[si]
+                if !tab_obj.is_empty() {
+                    send_health_score_pkt(mut srv, conn, tab_obj, owner, score)
+                }
+                if !below_obj.is_empty() && below_obj != tab_obj {
+                    send_health_score_pkt(mut srv, conn, below_obj, owner, score)
+                }
+            }
+        }
+    }
+}
+
+priv fn replay_health_objectives_on_join(
+    mut srv: ServerState,
+    conn_raw: u64,
+) needs { xb_net.NetTransport } {
+    if !srv.play_conns.contains(conn_raw) {
+        return
+    }
+    let _ = srv.health_slots.sent.remove(conn_raw)
+    sync_health_score_for_player(mut srv, conn_raw)
+    if effective_health_objectives_for_viewer(srv, conn_raw) is .Some(cfg) {
+        let scores = snapshot_health_scores(mut srv)
+        send_health_objectives_to_conn(mut srv, conn_raw, cfg, scores.view_of())
+    }
+}
+
+priv fn cleanup_health_objectives_on_quit(
+    mut srv: ServerState,
+    conn_raw: u64,
+) needs { xb_net.NetTransport } {
+    let _ = srv.health_slots.per_viewer.remove(conn_raw)
+    let _ = srv.health_slots.sent.remove(conn_raw)
+    let removed = srv.health_slots.scores.remove(conn_raw)
+    let .Some((owner, _)) = removed else { return }
+    if srv.health_slots.sent.is_empty() {
+        return
+    }
+    let conns = snapshot_play_conns(srv)
+    for ci in 0u64..conns.len() {
+        let vcid = conns[ci]
+        if vcid == conn_raw { continue }
+        let tabs_opt: Option<(str, str)> = match srv.health_slots.sent.get_view(vcid) {
+            .Some(cfg) => .Some((xb_api.own_str(cfg.tab.objective), xb_api.own_str(cfg.below.objective))),
+            .None => .None,
+        }
+        if tabs_opt is .Some((tab_obj, below_obj)) {
+            let conn = xb_net.ConnId { raw: vcid }
+            if !tab_obj.is_empty() {
+                send_health_reset_score_pkt(mut srv, conn, tab_obj, owner)
+            }
+            if !below_obj.is_empty() && below_obj != tab_obj {
+                send_health_reset_score_pkt(mut srv, conn, below_obj, owner)
+            }
+        }
+    }
+}
+
+/// Drops any disconnected connection IDs from `health_slots` maps.
+/// Periodic maintenance hook for hosts that drop sessions outside `on_player_quit`.
+pub fn prune_stale_health_slots(mut srv: ServerState) {
+    let pv_keys = srv.health_slots.per_viewer.keys_view()
+    let pv_drop: Vec<u64> = []
+    for i in 0u64..pv_keys.len() {
+        if !srv.play_conns.contains(pv_keys[i]) {
+            pv_drop.push(pv_keys[i])
+        }
+    }
+    for i in 0u64..pv_drop.len() {
+        let _ = srv.health_slots.per_viewer.remove(pv_drop[i])
+    }
+
+    let sent_keys = srv.health_slots.sent.keys_view()
+    let sent_drop: Vec<u64> = []
+    for i in 0u64..sent_keys.len() {
+        if !srv.play_conns.contains(sent_keys[i]) {
+            sent_drop.push(sent_keys[i])
+        }
+    }
+    for i in 0u64..sent_drop.len() {
+        let _ = srv.health_slots.sent.remove(sent_drop[i])
+    }
+
+    let score_keys = srv.health_slots.scores.keys_view()
+    let score_drop: Vec<u64> = []
+    for i in 0u64..score_keys.len() {
+        if !srv.play_conns.contains(score_keys[i]) {
+            score_drop.push(score_keys[i])
+        }
+    }
+    for i in 0u64..score_drop.len() {
+        let _ = srv.health_slots.scores.remove(score_drop[i])
+    }
+}

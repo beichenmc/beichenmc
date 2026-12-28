@@ -1,0 +1,2422 @@
+/// Owner-scoped schematic template coordinator (`WorldEdits.template_jobs`).
+///
+/// Handles `.Bake` and `.Stamp` validation, bounded symlink-safe file reads via
+/// `wimp_*`, async worker dispatch/polling (even when `WorldEdits.pending` is empty),
+/// request coalescing, LRU + upper-byte cache eviction, monotonic per-owner stamp
+/// request tracking, exact-owner runtime input reporting, and reload/unload resets.
+namespace xb_server
+
+pub const TEMPLATE_ID_MAX_LEN: u64 = 96u64
+pub const TEMPLATE_MAX_FILE_BYTES: u64 = 4u64 * 1024u64 * 1024u64
+pub const TEMPLATE_MAX_QUEUE: u64 = 256u64
+pub const TEMPLATE_MAX_INFLIGHT: u64 = SCHEMATIC_MAX_INFLIGHT
+pub const TEMPLATE_MAX_CACHE_ENTRIES: u64 = 64u64
+pub const TEMPLATE_MAX_CACHE_BYTES: u64 = 128u64 * 1024u64 * 1024u64
+pub const TEMPLATE_MAX_ENTRY_BYTES: u64 = 64u64 * 1024u64 * 1024u64
+pub const TEMPLATE_DISPATCH_PER_TICK: u64 = 2u64
+pub const TEMPLATE_PREPARE_PER_TICK: u64 = 1u64
+pub const TEMPLATE_INLINE_PER_TICK: u64 = 1u64
+pub const TEMPLATE_POLL_PER_TICK: u64 = 16u64
+pub const TEMPLATE_JOB_TIMEOUT_TICKS: u64 = 6000u64
+pub const TEMPLATE_MAX_BASE_Y_ABS: i32 = 4096
+
+priv struct TemplateOwnerState {
+    epoch: u64,
+    observed_loaded: bool,
+    observed_rev: u64,
+    enqueued_stamp_req: u64,
+    applied_stamp_req: u64,
+}
+
+@derive(Copy, Eq)
+priv enum TemplateSlotPhase {
+    Pending
+    Ready
+    Evicted
+    Failed
+    Stale
+}
+
+priv struct TemplateSlotMeta {
+    owner: str,
+    world: str,
+    id: str,
+    owner_epoch: u64,
+    phase: TemplateSlotPhase,
+    bake_gen: u64,
+    relative_path: str,
+    base_y: i32,
+    dim_code: u8,
+    world_key: str,
+    submitted_tick: u64,
+    has_active_bake: bool,
+    ever_evicted: bool,
+    last_error: str,
+}
+
+priv struct CachedTemplate {
+    slot_key: str,
+    owner: str,
+    world: str,
+    id: str,
+    owner_epoch: u64,
+    bake_gen: u64,
+    dim_code: u8,
+    world_key: str,
+    relative_path: str,
+    base_y: i32,
+    chunks: u64,
+    bytes: u64,
+    last_used_seq: u64,
+    prepared: PreparedTemplate,
+}
+
+priv struct PendingBakeItem {
+    slot_key: str,
+    owner: str,
+    owner_epoch: u64,
+    world: str,
+    id: str,
+    relative_path: str,
+    base_y: i32,
+    bake_gen: u64,
+    submitted_tick: u64,
+    dim_code: u8,
+    world_key: str,
+    raw_bytes: Option<Vec<u8>>,
+}
+
+@derive(Copy, Eq)
+priv enum TemplateWorkStage {
+    DecodeInflight
+    BakeReady
+    BakeInflight
+}
+
+priv struct InflightBakeMeta {
+    job_id: u64,
+    slot_key: str,
+    owner: str,
+    owner_epoch: u64,
+    world: str,
+    id: str,
+    relative_path: str,
+    base_y: i32,
+    bake_gen: u64,
+    submitted_tick: u64,
+    dim_code: u8,
+    world_key: str,
+    stage: TemplateWorkStage,
+    pending_bake: Option<SchematicBakeJob>,
+}
+
+/// Non-linear template bake/stamp store and scheduler embedded in `WorldEdits`.
+/// Holds only a generation-tagged `std.hot` pool handle (`pool_key`) so `ServerState`
+/// remains non-linear and drops cleanly in tests and shutdown paths.
+pub struct TemplateJobs {
+    priv pool_key: u64,
+    priv max_file_bytes: u64,
+    priv max_cache_entries: u64,
+    priv max_cache_bytes: u64,
+    priv max_entry_bytes: u64,
+    priv next_job_id: u64,
+    priv next_lru_seq: u64,
+    priv total_cache_bytes: u64,
+    priv owners: Map<str, TemplateOwnerState>,
+    priv slots: Map<str, TemplateSlotMeta>,
+    priv cache: Map<str, CachedTemplate>,
+    priv bake_queue: std.VecDeque<PendingBakeItem>,
+    priv inflight: Map<u64, InflightBakeMeta>,
+    priv ready_to_prepare: std.VecDeque<SchematicDecodeResult>,
+    pub completed_bakes: u64,
+    pub failed_bakes: u64,
+    pub completed_stamps: u64,
+    pub failed_stamps: u64,
+    pub evicted_count: u64,
+    pub stale_dropped: u64,
+    pub coalesced_bakes: u64,
+}
+
+pub fn TemplateJobs.new() -> TemplateJobs {
+    TemplateJobs {
+        pool_key: 0u64,
+        max_file_bytes: TEMPLATE_MAX_FILE_BYTES,
+        max_cache_entries: TEMPLATE_MAX_CACHE_ENTRIES,
+        max_cache_bytes: TEMPLATE_MAX_CACHE_BYTES,
+        max_entry_bytes: TEMPLATE_MAX_ENTRY_BYTES,
+        next_job_id: 1u64,
+        next_lru_seq: 1u64,
+        total_cache_bytes: 0u64,
+        owners: Map.new(),
+        slots: Map.new(),
+        cache: Map.new(),
+        bake_queue: std.VecDeque.new(),
+        inflight: Map.new(),
+        ready_to_prepare: std.VecDeque.new(),
+        completed_bakes: 0u64,
+        failed_bakes: 0u64,
+        completed_stamps: 0u64,
+        failed_stamps: 0u64,
+        evicted_count: 0u64,
+        stale_dropped: 0u64,
+        coalesced_bakes: 0u64,
+    }
+}
+
+pub fn TemplateJobs.cache_len(tj: TemplateJobs) -> u64 {
+    tj.cache.len()
+}
+
+pub fn TemplateJobs.cache_bytes(tj: TemplateJobs) -> u64 {
+    tj.total_cache_bytes
+}
+
+pub fn TemplateJobs.queued_bakes(tj: TemplateJobs) -> u64 {
+    tj.bake_queue.len()
+}
+
+pub fn TemplateJobs.inflight_bakes(tj: TemplateJobs) -> u64 {
+    tj.inflight.len()
+}
+
+pub fn TemplateJobs.is_idle(tj: TemplateJobs) -> bool {
+    tj.owners.is_empty()
+        && tj.slots.is_empty()
+        && tj.cache.is_empty()
+        && tj.bake_queue.is_empty()
+        && tj.inflight.is_empty()
+        && tj.ready_to_prepare.is_empty()
+}
+
+/// Attaches a `SchematicPool` box handle for off-tick decode and bake.
+/// Fails any inflight jobs tied to a previously attached handle.
+pub fn template_jobs_attach_pool(mut srv: ServerState, pool_key: u64) {
+    let prev = srv.world_edits.template_jobs.pool_key
+    if prev != 0u64 && prev != pool_key {
+        tj_fail_all_inflight(mut srv, "schematic worker replaced")
+    }
+    srv.world_edits.template_jobs.pool_key = pool_key
+}
+
+/// Detaches any attached `SchematicPool` handle and fails outstanding inflight jobs.
+pub fn template_jobs_detach_pool(mut srv: ServerState) {
+    srv.world_edits.template_jobs.pool_key = 0u64
+    tj_fail_all_inflight(mut srv, "schematic worker closed")
+}
+
+/// Overrides size and LRU cache limits (for constrained hosts or deterministic tests).
+pub fn template_jobs_set_limits(
+    mut srv: ServerState,
+    max_file_bytes: u64,
+    max_cache_entries: u64,
+    max_cache_bytes: u64,
+    max_entry_bytes: u64,
+) {
+    srv.world_edits.template_jobs.max_file_bytes = max_file_bytes
+    srv.world_edits.template_jobs.max_cache_entries = max_cache_entries
+    srv.world_edits.template_jobs.max_cache_bytes = max_cache_bytes
+    srv.world_edits.template_jobs.max_entry_bytes = max_entry_bytes
+}
+
+// ---------------------------------------------------------------------------
+// Strict validation and exact-owner reporting helpers
+// ---------------------------------------------------------------------------
+
+priv fn tj_make_slot_key(owner: str, world: str, id: str) -> str {
+    "${owner.len()}:$owner\n${world.len()}:$world\n${id.len()}:$id"
+}
+
+priv fn tj_is_safe_id_byte(b: u8) -> bool {
+    (b >= 97u8 && b <= 122u8)
+        || (b >= 65u8 && b <= 90u8)
+        || (b >= 48u8 && b <= 57u8)
+        || b == 95u8
+        || b == 64u8
+        || b == 46u8
+        || b == 45u8
+}
+
+priv fn tj_validate_owner(owner: str) -> Result<str, str> {
+    if !xb_plugins.is_safe_plugin_name(owner) {
+        return .Err("unsafe plugin owner identifier")
+    }
+    .Ok(xb_api.own_str(owner))
+}
+
+priv fn tj_validate_id(id: str) -> Result<str, str> {
+    let n = id.len()
+    if n == 0u64 || n > TEMPLATE_ID_MAX_LEN {
+        return .Err("template id length must be 1..96")
+    }
+    if id == "." || id == ".." || id.contains("..") {
+        return .Err("template id must not contain path traversal")
+    }
+    for i in 0u64..n {
+        if !tj_is_safe_id_byte(id.byte(i)) {
+            return .Err("template id contains disallowed character")
+        }
+    }
+    .Ok(xb_api.own_str(id))
+}
+
+priv fn tj_validate_world_syntax(world: str) -> Result<str, str> {
+    if world.is_empty() {
+        return .Err("empty world name")
+    }
+    if world != world.trim() {
+        return .Err("world name must not have surrounding whitespace")
+    }
+    if wimp_has_control_or_nul(world) {
+        return .Err("world name contains control or NUL byte")
+    }
+    if world.contains("\\") || wimp_has_dot_dot_segment(world) {
+        return .Err("world name contains disallowed path syntax")
+    }
+    if world.contains(" ") || world.contains("\t") {
+        return .Err("world name must not contain whitespace")
+    }
+    .Ok(xb_api.own_str(world))
+}
+
+priv fn tj_resolve_world_exact(
+    srv: ServerState,
+    world: str,
+) -> Result<(xb_survival.SurvivalDim, u8, str), str> {
+    let exact = tj_validate_world_syntax(world)?
+    let .Some(dim) = managed_resolve(srv, exact) else {
+        return .Err("unknown world '$exact'")
+    }
+    let dim_code = s8_dim_to_u8(dim)
+    let world_key = xb_api.own_str(managed_key(srv, dim))
+    if world_key.is_empty() {
+        return .Err("unknown world '$exact'")
+    }
+    .Ok((dim, dim_code, move world_key))
+}
+
+priv fn tj_validate_rel_schem_path(relative_path: str) -> Result<Vec<str>, str> {
+    let segs = wimp_validate_rel_segments(relative_path, false)?
+    if !relative_path.ends_with(".schem") {
+        return .Err("schematic path must end with .schem")
+    }
+    let leaf = segs[segs.len() - 1u64]
+    if leaf.len() <= 6u64 || leaf.byte(0u64) == 46u8 || leaf.contains("..") {
+        return .Err("invalid schematic filename")
+    }
+    .Ok(move segs)
+}
+
+priv fn tj_validate_base_y(base_y: i32) -> Result<(), str> {
+    if base_y < -TEMPLATE_MAX_BASE_Y_ABS || base_y > TEMPLATE_MAX_BASE_Y_ABS {
+        return .Err("base_y out of allowed range")
+    }
+    .Ok(())
+}
+
+priv fn tj_validate_stamp_coords(x: i32, z: i32) -> Result<(), str> {
+    if (x & 15) != 0 || (z & 15) != 0 {
+        return .Err("stamp coordinates must be chunk-aligned")
+    }
+    if x < -MAX_WORLD_COORD || x > MAX_WORLD_COORD || z < -MAX_WORLD_COORD || z > MAX_WORLD_COORD {
+        return .Err("stamp coordinates out of world limits")
+    }
+    .Ok(())
+}
+
+priv fn tj_report_bake(
+    mut srv: ServerState,
+    owner: str,
+    world: str,
+    id: str,
+    value: str,
+) {
+    // Never pass an empty owner to set_runtime_input (empty broadcasts to all plugins).
+    if owner.is_empty() || world.is_empty() || id.is_empty() {
+        return
+    }
+    if tj_validate_owner(owner).is_err()
+        || tj_validate_world_syntax(world).is_err()
+        || tj_validate_id(id).is_err()
+    {
+        return
+    }
+    srv.hot_plugins.set_runtime_input(owner, "host.bake.$world.$id.result", value)
+}
+
+priv fn tj_report_stamp(
+    mut srv: ServerState,
+    owner: str,
+    world: str,
+    id: str,
+    request: u64,
+    value: str,
+) {
+    if owner.is_empty() || world.is_empty() || id.is_empty() {
+        return
+    }
+    if tj_validate_owner(owner).is_err()
+        || tj_validate_world_syntax(world).is_err()
+        || tj_validate_id(id).is_err()
+    {
+        return
+    }
+    srv.hot_plugins.set_runtime_input(owner, "host.stamp.$world.$id.result", "$request:$value")
+}
+
+priv fn tj_bump_lru(mut tj: TemplateJobs) -> u64 {
+    let seq = tj.next_lru_seq
+    tj.next_lru_seq += 1u64
+    seq
+}
+
+priv fn tj_next_job_id(mut tj: TemplateJobs) -> u64 {
+    let jid = tj.next_job_id
+    tj.next_job_id += 1u64
+    jid
+}
+
+priv fn tj_sub_bytes(cur: u64, delta: u64) -> u64 {
+    if cur >= delta { cur - delta } else { 0u64 }
+}
+
+priv fn tj_is_timed_out(now_tick: u64, submitted_tick: u64) -> bool {
+    now_tick > submitted_tick && now_tick - submitted_tick >= TEMPLATE_JOB_TIMEOUT_TICKS
+}
+
+// ---------------------------------------------------------------------------
+// Owner lifecycle, reload/rollback/unload detection, and reset
+// ---------------------------------------------------------------------------
+
+priv fn tj_lookup_plugin_rev(srv: ServerState, owner: str) -> Option<u64> {
+    if !srv.hot_plugins.runtime_owner_loaded(owner) {
+        return .None
+    }
+    let summaries = srv.hot_plugins.list_summaries()
+    for i in 0u64..summaries.len() {
+        if summaries[i].name == owner {
+            return .Some(summaries[i].revision)
+        }
+    }
+    .Some(0u64)
+}
+
+priv fn tj_current_epoch(srv: ServerState, owner: str) -> u64 {
+    match srv.world_edits.template_jobs.owners.get_view(owner) {
+        .Some(st) => st.epoch,
+        .None => 0u64,
+    }
+}
+
+priv fn tj_ensure_owner(mut srv: ServerState, owner: str, is_loaded: bool, rev: u64) -> u64 {
+    if srv.world_edits.template_jobs.owners.get_view(owner) is .Some(st) {
+        return st.epoch
+    }
+    let owned = xb_api.own_str(owner)
+    srv.world_edits.template_jobs.owners.insert(owned, TemplateOwnerState {
+        epoch: 1u64,
+        observed_loaded: is_loaded,
+        observed_rev: rev,
+        enqueued_stamp_req: 0u64,
+        applied_stamp_req: 0u64,
+    })
+    1u64
+}
+
+priv fn tj_reconcile_owner(mut srv: ServerState, owner: str) -> u64 {
+    let rev_opt = tj_lookup_plugin_rev(srv, owner)
+    let is_loaded = rev_opt.is_some()
+    let cur_rev = rev_opt ?? 0u64
+    let need_reset = false
+    let found = false
+    let existing_epoch: u64 = 0u64
+    if srv.world_edits.template_jobs.owners.get_view(owner) is .Some(st) {
+        found = true
+        existing_epoch = st.epoch
+        if st.observed_loaded != is_loaded || (is_loaded && st.observed_rev != cur_rev) {
+            need_reset = true
+        }
+    }
+    if need_reset {
+        tj_reset_owner_internal(mut srv, owner, is_loaded, cur_rev)
+        if is_loaded {
+            tj_current_epoch(srv, owner)
+        } else {
+            tj_ensure_owner(mut srv, owner, false, 0u64)
+        }
+    } else if found {
+        existing_epoch
+    } else {
+        tj_ensure_owner(mut srv, owner, is_loaded, cur_rev)
+    }
+}
+
+priv fn tj_reconcile_all_owners(mut srv: ServerState) {
+    if srv.world_edits.template_jobs.owners.is_empty() {
+        return
+    }
+    let loaded_revs: Map<str, u64> = Map.new()
+    if !srv.hot_plugins.is_empty() {
+        let summaries = srv.hot_plugins.list_summaries()
+        for i in 0u64..summaries.len() {
+            loaded_revs.insert(xb_api.own_str(summaries[i].name), summaries[i].revision)
+        }
+    }
+    let to_reset: Vec<(str, bool, u64)> = []
+    let keys = srv.world_edits.template_jobs.owners.keys_view()
+    for i in 0u64..keys.len() {
+        let owner = keys[i]
+        if srv.world_edits.template_jobs.owners.get_view(owner) is .Some(st) {
+            match loaded_revs.lookup(owner) {
+                .Some(rev) => {
+                    if !st.observed_loaded || st.observed_rev != rev {
+                        to_reset.push((xb_api.own_str(owner), true, rev))
+                    }
+                },
+                .None => {
+                    if st.observed_loaded {
+                        to_reset.push((xb_api.own_str(owner), false, 0u64))
+                    }
+                },
+            }
+        }
+    }
+    for i in 0u64..to_reset.len() {
+        let (owner, is_loaded, rev) = to_reset[i]
+        tj_reset_owner_internal(mut srv, owner, is_loaded, rev)
+    }
+}
+
+priv fn tj_reset_owner_internal(
+    mut srv: ServerState,
+    owner: str,
+    is_loaded: bool,
+    cur_rev: u64,
+) {
+    if owner.is_empty() {
+        return
+    }
+    let reported_bakes: Set<str> = Set.new()
+    let prev_epoch: u64 = 0u64
+    if srv.world_edits.template_jobs.owners.remove(owner) is .Some(st) {
+        prev_epoch = st.epoch
+    }
+    let next_epoch = prev_epoch + 1u64
+    if is_loaded {
+        srv.world_edits.template_jobs.owners.insert(xb_api.own_str(owner), TemplateOwnerState {
+            epoch: next_epoch,
+            observed_loaded: true,
+            observed_rev: cur_rev,
+            enqueued_stamp_req: 0u64,
+            applied_stamp_req: 0u64,
+        })
+    }
+
+    // 1. Remove pending `.Bake`/`.Stamp` ops for `owner` while preserving FIFO order
+    //    and leaving all other ops (including this owner's non-template edits) intact.
+    if !srv.world_edits.pending.is_empty() {
+        let old_pending = std.mem.replace(mut srv.world_edits.pending, [])
+        let keep_pending: Vec<PendingWorldEdit> = Vec.with_capacity(old_pending.len())
+        let stale_bakes: Vec<(str, str)> = []
+        let stale_stamps: Vec<(str, str, u64)> = []
+        for elem in move old_pending {
+            if elem.owner == owner {
+                match elem.op {
+                    .Bake { world, id, .. } => {
+                        stale_bakes.push((xb_api.own_str(world), xb_api.own_str(id)))
+                        srv.world_edits.template_jobs.stale_dropped += 1u64
+                        srv.world_edits.template_jobs.failed_bakes += 1u64
+                        srv.world_edits.failed_ops += 1u64
+                        continue
+                    },
+                    .Stamp { world, id, request, .. } => {
+                        stale_stamps.push((xb_api.own_str(world), xb_api.own_str(id), request))
+                        srv.world_edits.template_jobs.stale_dropped += 1u64
+                        srv.world_edits.template_jobs.failed_stamps += 1u64
+                        srv.world_edits.failed_ops += 1u64
+                        continue
+                    },
+                    _ => {},
+                }
+            }
+            keep_pending.push(move elem)
+        }
+        srv.world_edits.pending = move keep_pending
+        if is_loaded {
+            for i in 0u64..stale_bakes.len() {
+                let (w, id) = stale_bakes[i]
+                let sk = tj_make_slot_key(owner, w, id)
+                if reported_bakes.insert(sk) {
+                    tj_report_bake(mut srv, owner, w, id, "error:stale")
+                }
+            }
+            for i in 0u64..stale_stamps.len() {
+                let (w, id, req) = stale_stamps[i]
+                tj_report_stamp(mut srv, owner, w, id, req, "error:stale")
+            }
+        }
+    }
+
+    // 2. Drop queued bakes for `owner` preserving FIFO order of other owners.
+    if !srv.world_edits.template_jobs.bake_queue.is_empty() {
+        let old_q = std.mem.replace(mut srv.world_edits.template_jobs.bake_queue, std.VecDeque.new())
+        let keep_q: std.VecDeque<PendingBakeItem> = std.VecDeque.new()
+        let dropped_q: Vec<(str, str, str)> = []
+        while old_q.pop_front() is .Some(item) {
+            if item.owner == owner {
+                dropped_q.push((move item.slot_key, move item.world, move item.id))
+                srv.world_edits.template_jobs.stale_dropped += 1u64
+                srv.world_edits.template_jobs.failed_bakes += 1u64
+                srv.world_edits.failed_ops += 1u64
+            } else {
+                keep_q.push_back(move item)
+            }
+        }
+        srv.world_edits.template_jobs.bake_queue = move keep_q
+        if is_loaded {
+            for i in 0u64..dropped_q.len() {
+                let (sk, w, id) = dropped_q[i]
+                if reported_bakes.insert(xb_api.own_str(sk)) {
+                    tj_report_bake(mut srv, owner, w, id, "error:stale")
+                }
+            }
+        }
+    }
+
+    // 3. Remove inflight tracking for `owner`; late worker completions fail epoch check.
+    if !srv.world_edits.template_jobs.inflight.is_empty() {
+        let rm_ids: Vec<u64> = []
+        let keys = srv.world_edits.template_jobs.inflight.keys_view()
+        for i in 0u64..keys.len() {
+            if srv.world_edits.template_jobs.inflight.get_view(keys[i]) is .Some(meta) {
+                if meta.owner == owner {
+                    rm_ids.push(keys[i])
+                }
+            }
+        }
+        let dropped_inf: Vec<(str, str, str)> = []
+        for i in 0u64..rm_ids.len() {
+            if srv.world_edits.template_jobs.inflight.remove(rm_ids[i]) is .Some(meta) {
+                dropped_inf.push((move meta.slot_key, move meta.world, move meta.id))
+                srv.world_edits.template_jobs.stale_dropped += 1u64
+                srv.world_edits.template_jobs.failed_bakes += 1u64
+                srv.world_edits.failed_ops += 1u64
+            }
+        }
+        if is_loaded {
+            for i in 0u64..dropped_inf.len() {
+                let (sk, w, id) = dropped_inf[i]
+                if reported_bakes.insert(xb_api.own_str(sk)) {
+                    tj_report_bake(mut srv, owner, w, id, "error:stale")
+                }
+            }
+        }
+    }
+
+    // 4. Drop decoded results awaiting immutable capture and worker bake.
+    if !srv.world_edits.template_jobs.ready_to_prepare.is_empty() {
+        let old_r = std.mem.replace(mut srv.world_edits.template_jobs.ready_to_prepare, std.VecDeque.new())
+        let keep_r: std.VecDeque<SchematicDecodeResult> = std.VecDeque.new()
+        let dropped_r: Vec<(str, str, str)> = []
+        while old_r.pop_front() is .Some(res) {
+            if res.owner == owner {
+                let sk = tj_make_slot_key(res.owner, res.world, res.id)
+                dropped_r.push((move sk, move res.world, move res.id))
+                srv.world_edits.template_jobs.stale_dropped += 1u64
+                srv.world_edits.template_jobs.failed_bakes += 1u64
+                srv.world_edits.failed_ops += 1u64
+            } else {
+                keep_r.push_back(move res)
+            }
+        }
+        srv.world_edits.template_jobs.ready_to_prepare = move keep_r
+        if is_loaded {
+            for i in 0u64..dropped_r.len() {
+                let (sk, w, id) = dropped_r[i]
+                if reported_bakes.insert(xb_api.own_str(sk)) {
+                    tj_report_bake(mut srv, owner, w, id, "error:stale")
+                }
+            }
+        }
+    }
+
+    // 5. Evict all cached templates owned by `owner` and overwrite surviving `ok:` results.
+    if !srv.world_edits.template_jobs.cache.is_empty() {
+        let rm_keys: Vec<str> = []
+        let keys = srv.world_edits.template_jobs.cache.keys_view()
+        for i in 0u64..keys.len() {
+            if srv.world_edits.template_jobs.cache.get_view(keys[i]) is .Some(entry) {
+                if entry.owner == owner {
+                    rm_keys.push(xb_api.own_str(keys[i]))
+                }
+            }
+        }
+        let dropped_cache: Vec<(str, str, str)> = []
+        for i in 0u64..rm_keys.len() {
+            if srv.world_edits.template_jobs.cache.remove(rm_keys[i]) is .Some(entry) {
+                srv.world_edits.template_jobs.total_cache_bytes = tj_sub_bytes(
+                    srv.world_edits.template_jobs.total_cache_bytes,
+                    entry.bytes,
+                )
+                dropped_cache.push((move entry.slot_key, move entry.world, move entry.id))
+            }
+        }
+        if is_loaded {
+            for i in 0u64..dropped_cache.len() {
+                let (sk, w, id) = dropped_cache[i]
+                if reported_bakes.insert(xb_api.own_str(sk)) {
+                    tj_report_bake(mut srv, owner, w, id, "error:stale")
+                }
+            }
+        }
+    }
+
+    // 6. Drop slot metadata owned by `owner`, emitting `error:stale` for any surviving
+    //    Pending/Ready slot whose KV entry was not already updated above.
+    if !srv.world_edits.template_jobs.slots.is_empty() {
+        let rm_slots: Vec<str> = []
+        let keys = srv.world_edits.template_jobs.slots.keys_view()
+        for i in 0u64..keys.len() {
+            if srv.world_edits.template_jobs.slots.get_view(keys[i]) is .Some(slot) {
+                if slot.owner == owner {
+                    rm_slots.push(xb_api.own_str(keys[i]))
+                }
+            }
+        }
+        let stale_slots: Vec<(str, str, str)> = []
+        for i in 0u64..rm_slots.len() {
+            let sk = rm_slots[i]
+            if srv.world_edits.template_jobs.slots.remove(sk) is .Some(slot) {
+                if is_loaded && (slot.phase == .Pending || slot.phase == .Ready) {
+                    stale_slots.push((xb_api.own_str(sk), move slot.world, move slot.id))
+                }
+            }
+        }
+        if is_loaded {
+            for i in 0u64..stale_slots.len() {
+                let (sk, w, id) = stale_slots[i]
+                if reported_bakes.insert(xb_api.own_str(sk)) {
+                    tj_report_bake(mut srv, owner, w, id, "error:stale")
+                }
+            }
+        }
+    }
+}
+
+/// Immediately invalidates cached templates, queued/inflight bakes, queued stamps,
+/// and request watermarks for `owner`. Call from `plugin_bridge.blood` (and command
+/// reload/unload handlers) on plugin reload, rollback, and unload.
+pub fn world_edit_reset_owner(mut srv: ServerState, owner: str) {
+    if owner.is_empty() {
+        return
+    }
+    let rev_opt = tj_lookup_plugin_rev(srv, owner)
+    let is_loaded = rev_opt.is_some()
+    let cur_rev = rev_opt ?? 0u64
+    let tracked = srv.world_edits.template_jobs.owners.contains(owner)
+        || srv.world_edits.template_jobs.cache.keys_view().len() > 0u64
+        || srv.world_edits.template_jobs.slots.keys_view().len() > 0u64
+        || !srv.world_edits.template_jobs.bake_queue.is_empty()
+        || !srv.world_edits.template_jobs.inflight.is_empty()
+        || !srv.world_edits.template_jobs.ready_to_prepare.is_empty()
+        || !srv.world_edits.pending.is_empty()
+    if !tracked {
+        return
+    }
+    tj_reset_owner_internal(mut srv, owner, is_loaded, cur_rev)
+}
+
+// ---------------------------------------------------------------------------
+// Queue admission (called by `world_edit_queue`)
+// ---------------------------------------------------------------------------
+
+/// Validates and enqueues `.Bake` or `.Stamp` onto `srv.world_edits.pending`.
+/// Never marks a queued `.Bake` as `ok:` synchronously.
+priv fn tj_queue_op(mut srv: ServerState, owner: str, move op: xb_api.WorldEditOp) {
+    if tj_validate_owner(owner) is .Err(reason) {
+        srv.world_edits.failed_ops += 1u64
+        srv.log_line("[world-edit] rejected template op for unsafe owner: $reason")
+        return
+    }
+    let epoch = tj_reconcile_owner(mut srv, owner)
+    match op {
+        .Bake { world, id, relative_path, base_y } => {
+            let can_report = tj_validate_world_syntax(world).is_ok() && tj_validate_id(id).is_ok()
+            if tj_validate_id(id) is .Err(reason) {
+                srv.world_edits.failed_ops += 1u64
+                srv.world_edits.template_jobs.failed_bakes += 1u64
+                srv.log_line("[world-edit] owner=$owner bake rejected: $reason")
+                return
+            }
+            if tj_resolve_world_exact(srv, world) is .Err(reason) {
+                srv.world_edits.failed_ops += 1u64
+                srv.world_edits.template_jobs.failed_bakes += 1u64
+                if can_report {
+                    tj_report_bake(mut srv, owner, world, id, "error:${we_sanitize_reason(reason)}")
+                }
+                srv.log_line("[world-edit] owner=$owner world=$world id=$id bake error=${we_sanitize_reason(reason)}")
+                return
+            }
+            if tj_validate_rel_schem_path(relative_path) is .Err(reason) {
+                srv.world_edits.failed_ops += 1u64
+                srv.world_edits.template_jobs.failed_bakes += 1u64
+                if can_report {
+                    tj_report_bake(mut srv, owner, world, id, "error:${we_sanitize_reason(reason)}")
+                }
+                srv.log_line("[world-edit] owner=$owner world=$world id=$id bake error=${we_sanitize_reason(reason)}")
+                return
+            }
+            if tj_validate_base_y(base_y) is .Err(reason) {
+                srv.world_edits.failed_ops += 1u64
+                srv.world_edits.template_jobs.failed_bakes += 1u64
+                if can_report {
+                    tj_report_bake(mut srv, owner, world, id, "error:${we_sanitize_reason(reason)}")
+                }
+                srv.log_line("[world-edit] owner=$owner world=$world id=$id bake error=${we_sanitize_reason(reason)}")
+                return
+            }
+            if srv.world_edits.pending.len() >= WORLD_EDIT_MAX_QUEUE {
+                srv.world_edits.dropped_ops += 1u64
+                srv.world_edits.failed_ops += 1u64
+                srv.world_edits.template_jobs.failed_bakes += 1u64
+                if can_report {
+                    tj_report_bake(mut srv, owner, world, id, "error:world edit queue full")
+                }
+                srv.log_line("[world-edit] dropped bake for owner=$owner world=$world id=$id: queue full")
+                return
+            }
+            let report_world = xb_api.own_str(world)
+            let report_id = xb_api.own_str(id)
+            let owned_owner = xb_api.own_str(owner)
+            srv.world_edits.pending.push(PendingWorldEdit {
+                owner: owned_owner,
+                owner_epoch: epoch,
+                op: .Bake {
+                    world: xb_api.own_str(world),
+                    id: xb_api.own_str(id),
+                    relative_path: xb_api.own_str(relative_path),
+                    base_y,
+                },
+            })
+            tj_report_bake(mut srv, owner, report_world, report_id, "pending")
+        },
+        .Stamp { world, id, x, z, request } => {
+            let can_report = tj_validate_world_syntax(world).is_ok() && tj_validate_id(id).is_ok()
+            if tj_validate_id(id) is .Err(reason) {
+                srv.world_edits.failed_ops += 1u64
+                srv.world_edits.template_jobs.failed_stamps += 1u64
+                srv.log_line("[world-edit] owner=$owner stamp rejected: $reason")
+                return
+            }
+            if request == 0u64 {
+                srv.world_edits.failed_ops += 1u64
+                srv.world_edits.template_jobs.failed_stamps += 1u64
+                if can_report {
+                    tj_report_stamp(mut srv, owner, world, id, 0u64, "error:invalid request id")
+                }
+                srv.log_line("[world-edit] owner=$owner world=$world id=$id stamp rejected: zero request")
+                return
+            }
+            let last_enq: u64 = match srv.world_edits.template_jobs.owners.get_view(owner) {
+                .Some(st) => st.enqueued_stamp_req,
+                .None => 0u64,
+            }
+            if request <= last_enq {
+                srv.world_edits.failed_ops += 1u64
+                srv.world_edits.template_jobs.failed_stamps += 1u64
+                srv.world_edits.template_jobs.stale_dropped += 1u64
+                if can_report {
+                    tj_report_stamp(mut srv, owner, world, id, request, "error:stale request")
+                }
+                srv.log_line("[world-edit] owner=$owner world=$world id=$id stamp req=$request rejected: stale")
+                return
+            }
+            // Advance enqueue watermark so a rejected non-stale request id cannot be replayed.
+            if srv.world_edits.template_jobs.owners.remove(owner) is .Some(st) {
+                st.enqueued_stamp_req = request
+                srv.world_edits.template_jobs.owners.insert(xb_api.own_str(owner), move st)
+            }
+            if tj_resolve_world_exact(srv, world) is .Err(reason) {
+                srv.world_edits.failed_ops += 1u64
+                srv.world_edits.template_jobs.failed_stamps += 1u64
+                if can_report {
+                    tj_report_stamp(mut srv, owner, world, id, request, "error:${we_sanitize_reason(reason)}")
+                }
+                srv.log_line("[world-edit] owner=$owner world=$world id=$id stamp req=$request error=${we_sanitize_reason(reason)}")
+                return
+            }
+            if tj_validate_stamp_coords(x, z) is .Err(reason) {
+                srv.world_edits.failed_ops += 1u64
+                srv.world_edits.template_jobs.failed_stamps += 1u64
+                if can_report {
+                    tj_report_stamp(mut srv, owner, world, id, request, "error:${we_sanitize_reason(reason)}")
+                }
+                srv.log_line("[world-edit] owner=$owner world=$world id=$id stamp req=$request error=${we_sanitize_reason(reason)}")
+                return
+            }
+            if srv.world_edits.pending.len() >= WORLD_EDIT_MAX_QUEUE {
+                srv.world_edits.dropped_ops += 1u64
+                srv.world_edits.failed_ops += 1u64
+                srv.world_edits.template_jobs.failed_stamps += 1u64
+                if can_report {
+                    tj_report_stamp(mut srv, owner, world, id, request, "error:world edit queue full")
+                }
+                srv.log_line("[world-edit] dropped stamp for owner=$owner world=$world id=$id: queue full")
+                return
+            }
+            let owned_owner = xb_api.own_str(owner)
+            srv.world_edits.pending.push(PendingWorldEdit {
+                owner: owned_owner,
+                owner_epoch: epoch,
+                op: .Stamp {
+                    world: xb_api.own_str(world),
+                    id: xb_api.own_str(id),
+                    x,
+                    z,
+                    request,
+                },
+            })
+        },
+        _ => {},
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Queue/slot helpers for bake replacement, failure, and LRU eviction
+// ---------------------------------------------------------------------------
+
+priv fn tj_drop_queued_for_slot(mut tj: TemplateJobs, slot_key: str) {
+    if tj.bake_queue.is_empty() {
+        return
+    }
+    let old_q = std.mem.replace(mut tj.bake_queue, std.VecDeque.new())
+    let keep_q: std.VecDeque<PendingBakeItem> = std.VecDeque.new()
+    while old_q.pop_front() is .Some(item) {
+        if item.slot_key != slot_key {
+            keep_q.push_back(move item)
+        }
+    }
+    tj.bake_queue = move keep_q
+}
+
+priv fn tj_drop_ready_for_slot(mut tj: TemplateJobs, owner: str, world: str, id: str) {
+    if tj.ready_to_prepare.is_empty() {
+        return
+    }
+    let old_r = std.mem.replace(mut tj.ready_to_prepare, std.VecDeque.new())
+    let keep_r: std.VecDeque<SchematicDecodeResult> = std.VecDeque.new()
+    while old_r.pop_front() is .Some(res) {
+        if !(res.owner == owner && res.world == world && res.id == id) {
+            keep_r.push_back(move res)
+        }
+    }
+    tj.ready_to_prepare = move keep_r
+}
+
+priv fn tj_prepend_bake_item(mut tj: TemplateJobs, move front: PendingBakeItem) {
+    let old_q = std.mem.replace(mut tj.bake_queue, std.VecDeque.new())
+    let next_q: std.VecDeque<PendingBakeItem> = std.VecDeque.new()
+    next_q.push_back(move front)
+    while old_q.pop_front() is .Some(item) {
+        next_q.push_back(move item)
+    }
+    tj.bake_queue = move next_q
+}
+
+priv fn tj_remove_cache_entry(mut tj: TemplateJobs, slot_key: str) {
+    if tj.cache.remove(slot_key) is .Some(prev) {
+        tj.total_cache_bytes = tj_sub_bytes(tj.total_cache_bytes, prev.bytes)
+    }
+}
+
+priv fn tj_slot_matches_active(
+    srv: ServerState,
+    slot_key: str,
+    owner: str,
+    owner_epoch: u64,
+    bake_gen: u64,
+) -> bool {
+    let cur_epoch = tj_current_epoch(srv, owner)
+    if cur_epoch == 0u64 || owner_epoch != cur_epoch {
+        return false
+    }
+    match srv.world_edits.template_jobs.slots.get_view(slot_key) {
+        .Some(slot) => {
+            slot.owner_epoch == owner_epoch
+                && slot.bake_gen == bake_gen
+                && slot.phase == .Pending
+                && slot.has_active_bake
+        },
+        .None => false,
+    }
+}
+
+priv fn tj_fail_slot(
+    mut srv: ServerState,
+    slot_key: str,
+    owner: str,
+    owner_epoch: u64,
+    world: str,
+    id: str,
+    bake_gen: u64,
+    bump_gen: bool,
+    reason: str,
+) {
+    let clean = we_sanitize_reason(reason)
+    if !tj_slot_matches_active(srv, slot_key, owner, owner_epoch, bake_gen) {
+        srv.world_edits.template_jobs.stale_dropped += 1u64
+        return
+    }
+    if srv.world_edits.template_jobs.slots.remove(slot_key) is .Some(slot) {
+        slot.phase = .Failed
+        slot.has_active_bake = false
+        slot.last_error = xb_api.own_str(clean)
+        if bump_gen {
+            slot.bake_gen += 1u64
+        }
+        srv.world_edits.template_jobs.slots.insert(xb_api.own_str(slot_key), move slot)
+    }
+    srv.world_edits.template_jobs.failed_bakes += 1u64
+    srv.world_edits.failed_ops += 1u64
+    srv.log_line("[world-edit] owner=$owner world=$world id=$id bake error=$clean")
+    tj_report_bake(mut srv, owner, world, id, "error:$clean")
+}
+
+priv fn tj_fail_all_inflight(mut srv: ServerState, reason: str) {
+    if srv.world_edits.template_jobs.inflight.is_empty() {
+        return
+    }
+    let old = std.mem.replace(mut srv.world_edits.template_jobs.inflight, Map.new())
+    let rm_ids: Vec<u64> = []
+    let keys = old.keys_view()
+    for i in 0u64..keys.len() {
+        rm_ids.push(keys[i])
+    }
+    let metas: Vec<InflightBakeMeta> = []
+    for i in 0u64..rm_ids.len() {
+        if old.remove(rm_ids[i]) is .Some(meta) {
+            metas.push(move meta)
+        }
+    }
+    for meta in move metas {
+        tj_fail_slot(
+            mut srv,
+            meta.slot_key,
+            meta.owner,
+            meta.owner_epoch,
+            meta.world,
+            meta.id,
+            meta.bake_gen,
+            true,
+            reason,
+        )
+    }
+}
+
+priv fn tj_evict_lru_for(mut srv: ServerState, needed_bytes: u64) {
+    let max_entries = srv.world_edits.template_jobs.max_cache_entries
+    let max_bytes = srv.world_edits.template_jobs.max_cache_bytes
+    loop {
+        if srv.world_edits.template_jobs.cache.is_empty() {
+            break
+        }
+        let over_count = srv.world_edits.template_jobs.cache.len() >= max_entries
+        let over_bytes = needed_bytes > max_bytes
+            || srv.world_edits.template_jobs.total_cache_bytes > max_bytes - needed_bytes
+        if !over_count && !over_bytes {
+            break
+        }
+        let keys = srv.world_edits.template_jobs.cache.keys_view()
+        let victim_key = ""
+        let victim_seq = std.u64.MAX
+        let found = false
+        for i in 0u64..keys.len() {
+            if srv.world_edits.template_jobs.cache.get_view(keys[i]) is .Some(entry) {
+                if !found || entry.last_used_seq < victim_seq {
+                    found = true
+                    victim_seq = entry.last_used_seq
+                    victim_key = xb_api.own_str(keys[i])
+                }
+            }
+        }
+        if !found {
+            break
+        }
+        let .Some(evicted) = srv.world_edits.template_jobs.cache.remove(victim_key) else {
+            break
+        }
+        srv.world_edits.template_jobs.total_cache_bytes = tj_sub_bytes(
+            srv.world_edits.template_jobs.total_cache_bytes,
+            evicted.bytes,
+        )
+        srv.world_edits.template_jobs.evicted_count += 1u64
+        let cur_epoch = tj_current_epoch(srv, evicted.owner)
+        if cur_epoch != 0u64 && cur_epoch == evicted.owner_epoch {
+            let match_slot = match srv.world_edits.template_jobs.slots.get_view(evicted.slot_key) {
+                .Some(sv) => sv.owner_epoch == evicted.owner_epoch && sv.bake_gen == evicted.bake_gen,
+                .None => false,
+            }
+            if match_slot {
+                if srv.world_edits.template_jobs.slots.remove(evicted.slot_key) is .Some(slot) {
+                    slot.phase = .Evicted
+                    slot.has_active_bake = false
+                    slot.ever_evicted = true
+                    slot.last_error = xb_api.own_str("evicted")
+                    srv.world_edits.template_jobs.slots.insert(xb_api.own_str(evicted.slot_key), move slot)
+                }
+                tj_report_bake(mut srv, evicted.owner, evicted.world, evicted.id, "error:evicted")
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Bounded confined file acquisition (reusing `wimp_*`)
+// ---------------------------------------------------------------------------
+
+priv fn tj_read_schematic_bytes(
+    srv: ServerState,
+    owner: str,
+    relative_path: str,
+    max_bytes: u64,
+) -> Result<Vec<u8>, str> needs { std.sys.Fs } {
+    if max_bytes == 0u64 {
+        return .Err("schematic file size limit is zero")
+    }
+    let rel_segs = tj_validate_rel_schem_path(relative_path)?
+    let (_, owner_dir) = wimp_plugin_owner_dir(srv, owner)?
+    let (fd, st) = wimp_open_confined_regular_nofollow(
+        owner_dir,
+        rel_segs.view_of(),
+        max_bytes,
+        "schematic template",
+    )?
+    if st.len == 0u64 {
+        std.sys.Fs.close_quiet(move fd)
+        return .Err("schematic template is empty")
+    }
+    let bytes_res: Result<std.bytes.Bytes, str> = try {
+        .Ok(std.sys.Fs.read_regular_bounded_fd(fd, max_bytes)?)
+    } catch {
+        err => .Err(wimp_format_io_error("read schematic template", err)),
+    }
+    std.sys.Fs.close_quiet(move fd)
+    match move bytes_res {
+        .Ok(b) => {
+            if b.len() == 0u64 {
+                .Err("schematic template is empty")
+            } else if b.len() > max_bytes {
+                .Err("schematic template exceeds maximum allowed size")
+            } else {
+                .Ok(std.bytes.Bytes.into_vec(move b))
+            }
+        },
+        .Err(msg) => .Err(msg),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// FIFO execution for `.Bake` and `.Stamp`
+// ---------------------------------------------------------------------------
+
+priv fn tj_exec_bake(
+    mut srv: ServerState,
+    owner: str,
+    owner_epoch: u64,
+    world: str,
+    id: str,
+    relative_path: str,
+    base_y: i32,
+) {
+    let cur_epoch = tj_current_epoch(srv, owner)
+    if cur_epoch == 0u64 || owner_epoch != cur_epoch {
+        srv.world_edits.template_jobs.stale_dropped += 1u64
+        srv.world_edits.failed_ops += 1u64
+        return
+    }
+    let valid_key = tj_validate_world_syntax(world).is_ok() && tj_validate_id(id).is_ok()
+    if tj_validate_id(id) is .Err(reason) {
+        srv.world_edits.template_jobs.failed_bakes += 1u64
+        srv.world_edits.failed_ops += 1u64
+        srv.log_line("[world-edit] owner=$owner bake error=$reason")
+        return
+    }
+    let (_, dim_code, world_key) = match tj_resolve_world_exact(srv, world) {
+        .Ok(v) => v,
+        .Err(reason) => {
+            let clean = we_sanitize_reason(reason)
+            srv.world_edits.template_jobs.failed_bakes += 1u64
+            srv.world_edits.failed_ops += 1u64
+            if valid_key {
+                tj_report_bake(mut srv, owner, world, id, "error:$clean")
+            }
+            srv.log_line("[world-edit] owner=$owner world=$world id=$id bake error=$clean")
+            return
+        },
+    }
+    if tj_validate_rel_schem_path(relative_path) is .Err(reason) {
+        let clean = we_sanitize_reason(reason)
+        srv.world_edits.template_jobs.failed_bakes += 1u64
+        srv.world_edits.failed_ops += 1u64
+        tj_report_bake(mut srv, owner, world, id, "error:$clean")
+        return
+    }
+    if tj_validate_base_y(base_y) is .Err(reason) {
+        let clean = we_sanitize_reason(reason)
+        srv.world_edits.template_jobs.failed_bakes += 1u64
+        srv.world_edits.failed_ops += 1u64
+        tj_report_bake(mut srv, owner, world, id, "error:$clean")
+        return
+    }
+
+    let slot_key = tj_make_slot_key(owner, world, id)
+    let next_gen: u64 = 1u64
+    let hit_chunks: Option<u64> = .None
+    let coalesce = false
+    if srv.world_edits.template_jobs.slots.get_view(slot_key) is .Some(slot) {
+        if slot.owner_epoch == owner_epoch {
+            let same_spec = slot.relative_path == relative_path
+                && slot.base_y == base_y
+                && slot.dim_code == dim_code
+                && slot.world_key == world_key
+            if same_spec && slot.phase == .Pending && slot.has_active_bake {
+                coalesce = true
+            } else if same_spec && slot.phase == .Ready {
+                if srv.world_edits.template_jobs.cache.get_view(slot_key) is .Some(ce) {
+                    if ce.owner_epoch == owner_epoch
+                        && ce.bake_gen == slot.bake_gen
+                        && ce.dim_code == dim_code
+                        && ce.world_key == world_key
+                    {
+                        hit_chunks = .Some(ce.chunks)
+                    }
+                }
+            }
+            if !coalesce {
+                next_gen = slot.bake_gen + 1u64
+            }
+        }
+    }
+    if coalesce {
+        srv.world_edits.template_jobs.coalesced_bakes += 1u64
+        tj_report_bake(mut srv, owner, world, id, "pending")
+        return
+    }
+
+    if hit_chunks is .Some(chunks) {
+        let seq = tj_bump_lru(mut srv.world_edits.template_jobs)
+        if srv.world_edits.template_jobs.cache.remove(slot_key) is .Some(ce) {
+            ce.last_used_seq = seq
+            srv.world_edits.template_jobs.cache.insert(xb_api.own_str(slot_key), move ce)
+        }
+        srv.world_edits.completed_ops += 1u64
+        tj_report_bake(mut srv, owner, world, id, "ok:$chunks")
+        return
+    }
+
+    if srv.world_edits.template_jobs.bake_queue.len() >= TEMPLATE_MAX_QUEUE {
+        srv.world_edits.template_jobs.failed_bakes += 1u64
+        srv.world_edits.failed_ops += 1u64
+        srv.world_edits.dropped_ops += 1u64
+        tj_report_bake(mut srv, owner, world, id, "error:bake queue full")
+        return
+    }
+
+    // Supersede any prior cached entry, queued bake, or decoded result for this slot.
+    tj_remove_cache_entry(mut srv.world_edits.template_jobs, slot_key)
+    tj_drop_queued_for_slot(mut srv.world_edits.template_jobs, slot_key)
+    tj_drop_ready_for_slot(mut srv.world_edits.template_jobs, owner, world, id)
+
+    srv.world_edits.template_jobs.slots.insert(xb_api.own_str(slot_key), TemplateSlotMeta {
+        owner: xb_api.own_str(owner),
+        world: xb_api.own_str(world),
+        id: xb_api.own_str(id),
+        owner_epoch,
+        phase: .Pending,
+        bake_gen: next_gen,
+        relative_path: xb_api.own_str(relative_path),
+        base_y,
+        dim_code,
+        world_key: xb_api.own_str(world_key),
+        submitted_tick: srv.tick,
+        has_active_bake: true,
+        ever_evicted: false,
+        last_error: "",
+    })
+    srv.world_edits.template_jobs.bake_queue.push_back(PendingBakeItem {
+        slot_key: move slot_key,
+        owner: xb_api.own_str(owner),
+        owner_epoch,
+        world: xb_api.own_str(world),
+        id: xb_api.own_str(id),
+        relative_path: xb_api.own_str(relative_path),
+        base_y,
+        bake_gen: next_gen,
+        submitted_tick: srv.tick,
+        dim_code,
+        world_key: move world_key,
+        raw_bytes: .None,
+    })
+    tj_report_bake(mut srv, owner, world, id, "pending")
+}
+
+priv fn tj_stamp_fail(
+    mut srv: ServerState,
+    owner: str,
+    world: str,
+    id: str,
+    request: u64,
+    reason: str,
+    report: bool,
+) {
+    let clean = we_sanitize_reason(reason)
+    srv.world_edits.template_jobs.failed_stamps += 1u64
+    srv.world_edits.failed_ops += 1u64
+    srv.log_line("[world-edit] owner=$owner world=$world id=$id stamp req=$request error=$clean")
+    if report {
+        tj_report_stamp(mut srv, owner, world, id, request, "error:$clean")
+    }
+}
+
+priv fn tj_exec_stamp(
+    mut srv: ServerState,
+    owner: str,
+    owner_epoch: u64,
+    world: str,
+    id: str,
+    x: i32,
+    z: i32,
+    request: u64,
+) needs { std.sys.Fs, xb_net.NetTransport } {
+    let cur_epoch = tj_current_epoch(srv, owner)
+    if cur_epoch == 0u64 || owner_epoch != cur_epoch {
+        srv.world_edits.template_jobs.stale_dropped += 1u64
+        srv.world_edits.template_jobs.failed_stamps += 1u64
+        srv.world_edits.failed_ops += 1u64
+        return
+    }
+    let can_report = tj_validate_world_syntax(world).is_ok() && tj_validate_id(id).is_ok()
+    if request == 0u64 {
+        tj_stamp_fail(mut srv, owner, world, id, 0u64, "invalid request id", can_report)
+        return
+    }
+    let last_applied: u64 = match srv.world_edits.template_jobs.owners.get_view(owner) {
+        .Some(st) => st.applied_stamp_req,
+        .None => 0u64,
+    }
+    if request <= last_applied {
+        srv.world_edits.template_jobs.stale_dropped += 1u64
+        tj_stamp_fail(mut srv, owner, world, id, request, "stale request", can_report)
+        return
+    }
+    if srv.world_edits.template_jobs.owners.remove(owner) is .Some(st) {
+        st.applied_stamp_req = request
+        srv.world_edits.template_jobs.owners.insert(xb_api.own_str(owner), move st)
+    }
+    if !can_report {
+        tj_stamp_fail(mut srv, owner, world, id, request, "invalid world or template id", false)
+        return
+    }
+    let (dim, dim_code, world_key) = match tj_resolve_world_exact(srv, world) {
+        .Ok(v) => v,
+        .Err(reason) => {
+            tj_stamp_fail(mut srv, owner, world, id, request, reason, true)
+            return
+        },
+    }
+    if tj_validate_stamp_coords(x, z) is .Err(reason) {
+        tj_stamp_fail(mut srv, owner, world, id, request, reason, true)
+        return
+    }
+
+    let slot_key = tj_make_slot_key(owner, world, id)
+    let slot_err: Option<str> = match srv.world_edits.template_jobs.slots.get_view(slot_key) {
+        .None => .Some("unready"),
+        .Some(slot) => {
+            if slot.owner_epoch != cur_epoch || slot.phase == .Stale {
+                .Some("stale")
+            } else if slot.phase == .Evicted {
+                .Some("evicted")
+            } else if slot.phase == .Pending {
+                .Some("unready")
+            } else if slot.phase == .Failed {
+                .Some("unready")
+            } else if slot.dim_code != dim_code || slot.world_key != world_key {
+                .Some("stale world")
+            } else {
+                .None
+            }
+        },
+    }
+    if slot_err is .Some(err_reason) {
+        if err_reason == "stale world" {
+            if srv.world_edits.template_jobs.slots.remove(slot_key) is .Some(slot) {
+                slot.phase = .Stale
+                slot.has_active_bake = false
+                slot.last_error = xb_api.own_str("stale world")
+                srv.world_edits.template_jobs.slots.insert(xb_api.own_str(slot_key), move slot)
+            }
+            tj_remove_cache_entry(mut srv.world_edits.template_jobs, slot_key)
+            tj_report_bake(mut srv, owner, world, id, "error:stale world")
+        }
+        tj_stamp_fail(mut srv, owner, world, id, request, err_reason, true)
+        return
+    }
+
+    let .Some(entry) = srv.world_edits.template_jobs.cache.remove(slot_key) else {
+        if srv.world_edits.template_jobs.slots.remove(slot_key) is .Some(slot) {
+            slot.phase = .Evicted
+            slot.has_active_bake = false
+            slot.ever_evicted = true
+            slot.last_error = xb_api.own_str("evicted")
+            srv.world_edits.template_jobs.slots.insert(xb_api.own_str(slot_key), move slot)
+        }
+        tj_report_bake(mut srv, owner, world, id, "error:evicted")
+        tj_stamp_fail(mut srv, owner, world, id, request, "evicted", true)
+        return
+    }
+    srv.world_edits.template_jobs.total_cache_bytes = tj_sub_bytes(
+        srv.world_edits.template_jobs.total_cache_bytes,
+        entry.bytes,
+    )
+    if entry.owner_epoch != cur_epoch
+        || entry.owner != owner
+        || entry.world != world
+        || entry.id != id
+        || entry.dim_code != dim_code
+        || entry.world_key != world_key
+    {
+        tj_report_bake(mut srv, owner, world, id, "error:stale")
+        tj_stamp_fail(mut srv, owner, world, id, request, "stale", true)
+        return
+    }
+
+    let lru_seq = tj_bump_lru(mut srv.world_edits.template_jobs)
+    entry.last_used_seq = lru_seq
+    let stamp_res = stamp_template(mut srv, dim, entry.prepared, x, z)
+
+    // Reinsert only if the slot still belongs to this exact owner epoch and bake generation.
+    let still_current = tj_current_epoch(srv, owner) == entry.owner_epoch
+        && !srv.world_edits.template_jobs.cache.contains(slot_key)
+        && match srv.world_edits.template_jobs.slots.get_view(slot_key) {
+            .Some(sv) => sv.owner_epoch == entry.owner_epoch && sv.bake_gen == entry.bake_gen && sv.phase == .Ready,
+            .None => false,
+        }
+    if still_current {
+        let entry_bytes = entry.bytes
+        srv.world_edits.template_jobs.cache.insert(move slot_key, move entry)
+        srv.world_edits.template_jobs.total_cache_bytes += entry_bytes
+    }
+
+    match stamp_res {
+        .Ok(chunks) => {
+            srv.world_edits.template_jobs.completed_stamps += 1u64
+            srv.world_edits.completed_ops += 1u64
+            tj_report_stamp(mut srv, owner, world, id, request, "ok:$chunks")
+        },
+        .Err(reason) => {
+            tj_stamp_fail(mut srv, owner, world, id, request, reason, true)
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Per-tick polling, two-pass bake installation, timeouts, and dispatch
+// ---------------------------------------------------------------------------
+
+priv fn tj_slot_submitted_tick(srv: ServerState, slot_key: str) -> u64 {
+    match srv.world_edits.template_jobs.slots.get_view(slot_key) {
+        .Some(slot) => slot.submitted_tick,
+        .None => 0u64,
+    }
+}
+
+priv fn tj_install_baked_result(
+    mut srv: ServerState,
+    move meta: InflightBakeMeta,
+    move baked: Result<PreparedTemplate, str>,
+) {
+    if !tj_slot_matches_active(srv, meta.slot_key, meta.owner, meta.owner_epoch, meta.bake_gen) {
+        srv.world_edits.template_jobs.stale_dropped += 1u64
+        return
+    }
+    if tj_is_timed_out(srv.tick, meta.submitted_tick) {
+        tj_fail_slot(
+            mut srv,
+            meta.slot_key,
+            meta.owner,
+            meta.owner_epoch,
+            meta.world,
+            meta.id,
+            meta.bake_gen,
+            true,
+            "bake timed out",
+        )
+        return
+    }
+    let (_, dim_code, world_key) = match tj_resolve_world_exact(srv, meta.world) {
+        .Ok(v) => v,
+        .Err(_) => {
+            tj_fail_slot(
+                mut srv,
+                meta.slot_key,
+                meta.owner,
+                meta.owner_epoch,
+                meta.world,
+                meta.id,
+                meta.bake_gen,
+                false,
+                "stale world",
+            )
+            return
+        },
+    }
+    if dim_code != meta.dim_code || world_key != meta.world_key {
+        tj_fail_slot(
+            mut srv,
+            meta.slot_key,
+            meta.owner,
+            meta.owner_epoch,
+            meta.world,
+            meta.id,
+            meta.bake_gen,
+            false,
+            "stale world",
+        )
+        return
+    }
+    let prepared = match move baked {
+        .Ok(p) => move p,
+        .Err(msg) => {
+            tj_fail_slot(
+                mut srv,
+                meta.slot_key,
+                meta.owner,
+                meta.owner_epoch,
+                meta.world,
+                meta.id,
+                meta.bake_gen,
+                false,
+                msg,
+            )
+            return
+        },
+    }
+    let chunks = template_chunks(prepared)
+    let bytes = template_bytes(prepared)
+    if chunks == 0u64 {
+        tj_fail_slot(
+            mut srv,
+            meta.slot_key,
+            meta.owner,
+            meta.owner_epoch,
+            meta.world,
+            meta.id,
+            meta.bake_gen,
+            false,
+            "empty template",
+        )
+        return
+    }
+    let max_entries = srv.world_edits.template_jobs.max_cache_entries
+    let max_bytes = srv.world_edits.template_jobs.max_cache_bytes
+    let max_entry = srv.world_edits.template_jobs.max_entry_bytes
+    if max_entries == 0u64 || max_bytes == 0u64 {
+        tj_fail_slot(
+            mut srv,
+            meta.slot_key,
+            meta.owner,
+            meta.owner_epoch,
+            meta.world,
+            meta.id,
+            meta.bake_gen,
+            false,
+            "template cache disabled",
+        )
+        return
+    }
+    if bytes > max_entry || bytes > max_bytes {
+        tj_fail_slot(
+            mut srv,
+            meta.slot_key,
+            meta.owner,
+            meta.owner_epoch,
+            meta.world,
+            meta.id,
+            meta.bake_gen,
+            false,
+            "template exceeds cache limit",
+        )
+        return
+    }
+
+    // Recheck supersession and exact dimension after worker return, capacity checks,
+    // and LRU eviction so a stale result never partially activates a slot.
+    if !tj_slot_matches_active(srv, meta.slot_key, meta.owner, meta.owner_epoch, meta.bake_gen) {
+        srv.world_edits.template_jobs.stale_dropped += 1u64
+        return
+    }
+    let still_exact = match tj_resolve_world_exact(srv, meta.world) {
+        .Ok((_, dc, wk)) => dc == meta.dim_code && wk == meta.world_key,
+        .Err(_) => false,
+    }
+    if !still_exact {
+        tj_fail_slot(
+            mut srv,
+            meta.slot_key,
+            meta.owner,
+            meta.owner_epoch,
+            meta.world,
+            meta.id,
+            meta.bake_gen,
+            false,
+            "stale world",
+        )
+        return
+    }
+    tj_remove_cache_entry(mut srv.world_edits.template_jobs, meta.slot_key)
+    tj_evict_lru_for(mut srv, bytes)
+    if !tj_slot_matches_active(srv, meta.slot_key, meta.owner, meta.owner_epoch, meta.bake_gen)
+        || srv.world_edits.template_jobs.cache.contains(meta.slot_key)
+    {
+        srv.world_edits.template_jobs.stale_dropped += 1u64
+        return
+    }
+    let .Some(slot) = srv.world_edits.template_jobs.slots.remove(meta.slot_key) else {
+        srv.world_edits.template_jobs.stale_dropped += 1u64
+        return
+    }
+    let lru_seq = tj_bump_lru(mut srv.world_edits.template_jobs)
+    let slot_key = xb_api.own_str(meta.slot_key)
+    let report_owner = xb_api.own_str(meta.owner)
+    let report_world = xb_api.own_str(meta.world)
+    let report_id = xb_api.own_str(meta.id)
+    let entry = CachedTemplate {
+        slot_key: xb_api.own_str(meta.slot_key),
+        owner: move meta.owner,
+        world: move meta.world,
+        id: move meta.id,
+        owner_epoch: meta.owner_epoch,
+        bake_gen: meta.bake_gen,
+        dim_code: meta.dim_code,
+        world_key: move meta.world_key,
+        relative_path: move meta.relative_path,
+        base_y: meta.base_y,
+        chunks,
+        bytes,
+        last_used_seq: lru_seq,
+        prepared: move prepared,
+    }
+    srv.world_edits.template_jobs.cache.insert(xb_api.own_str(slot_key), move entry)
+    srv.world_edits.template_jobs.total_cache_bytes += bytes
+    slot.phase = .Ready
+    slot.has_active_bake = false
+    slot.ever_evicted = false
+    slot.last_error = ""
+    srv.world_edits.template_jobs.slots.insert(move slot_key, move slot)
+    srv.world_edits.template_jobs.completed_bakes += 1u64
+    srv.world_edits.completed_ops += 1u64
+    tj_report_bake(mut srv, report_owner, report_world, report_id, "ok:$chunks")
+}
+
+priv fn tj_flush_ready_bakes(mut srv: ServerState) {
+    let pool_key = srv.world_edits.template_jobs.pool_key
+    if pool_key == 0u64 {
+        return
+    }
+    let sent_now: u64 = 0u64
+    while sent_now < TEMPLATE_DISPATCH_PER_TICK {
+        let ready_id: u64 = 0u64
+        let found = false
+        let keys = srv.world_edits.template_jobs.inflight.keys_view()
+        for i in 0u64..keys.len() {
+            if srv.world_edits.template_jobs.inflight.get_view(keys[i]) is .Some(meta) {
+                if meta.stage == .BakeReady {
+                    ready_id = keys[i]
+                    found = true
+                    break
+                }
+            }
+        }
+        if !found {
+            break
+        }
+        let .Some(meta) = srv.world_edits.template_jobs.inflight.remove(ready_id) else {
+            break
+        }
+        if meta.stage != .BakeReady {
+            srv.world_edits.template_jobs.inflight.insert(ready_id, move meta)
+            break
+        }
+        if !tj_slot_matches_active(srv, meta.slot_key, meta.owner, meta.owner_epoch, meta.bake_gen) {
+            srv.world_edits.template_jobs.stale_dropped += 1u64
+            continue
+        }
+        if tj_is_timed_out(srv.tick, meta.submitted_tick) {
+            tj_fail_slot(
+                mut srv,
+                meta.slot_key,
+                meta.owner,
+                meta.owner_epoch,
+                meta.world,
+                meta.id,
+                meta.bake_gen,
+                true,
+                "bake timed out",
+            )
+            continue
+        }
+        let still_exact = match tj_resolve_world_exact(srv, meta.world) {
+            .Ok((_, dc, wk)) => dc == meta.dim_code && wk == meta.world_key,
+            .Err(_) => false,
+        }
+        if !still_exact {
+            tj_fail_slot(
+                mut srv,
+                meta.slot_key,
+                meta.owner,
+                meta.owner_epoch,
+                meta.world,
+                meta.id,
+                meta.bake_gen,
+                false,
+                "stale world",
+            )
+            continue
+        }
+        let pending = std.mem.replace(mut meta.pending_bake, .None)
+        let job = match move pending {
+            .Some(job) => move job,
+            .None => {
+                tj_fail_slot(
+                    mut srv,
+                    meta.slot_key,
+                    meta.owner,
+                    meta.owner_epoch,
+                    meta.world,
+                    meta.id,
+                    meta.bake_gen,
+                    false,
+                    "schematic bake input missing",
+                )
+                continue
+            },
+        }
+        let job_id = job.job_id
+        let (status, back) = schematic_pool_try_send(pool_key, .Bake(move job))
+        match status {
+            .Accepted => {
+                meta.stage = .BakeInflight
+                meta.pending_bake = .None
+                srv.world_edits.template_jobs.inflight.insert(job_id, move meta)
+                sent_now += 1u64
+            },
+            .Full => {
+                match move back {
+                    .Some(.Bake(back_job)) => {
+                        meta.pending_bake = .Some(move back_job)
+                        meta.stage = .BakeReady
+                        srv.world_edits.template_jobs.inflight.insert(job_id, move meta)
+                    },
+                    _ => {
+                        tj_fail_slot(
+                            mut srv,
+                            meta.slot_key,
+                            meta.owner,
+                            meta.owner_epoch,
+                            meta.world,
+                            meta.id,
+                            meta.bake_gen,
+                            false,
+                            "schematic worker unavailable",
+                        )
+                    },
+                }
+                break
+            },
+            .Closed => {
+                tj_fail_slot(
+                    mut srv,
+                    meta.slot_key,
+                    meta.owner,
+                    meta.owner_epoch,
+                    meta.world,
+                    meta.id,
+                    meta.bake_gen,
+                    false,
+                    "schematic worker closed",
+                )
+                break
+            },
+            .NoPool => {
+                tj_fail_slot(
+                    mut srv,
+                    meta.slot_key,
+                    meta.owner,
+                    meta.owner_epoch,
+                    meta.world,
+                    meta.id,
+                    meta.bake_gen,
+                    false,
+                    "schematic worker unavailable",
+                )
+                break
+            },
+        }
+    }
+}
+
+priv fn tj_drain_worker_results(mut srv: ServerState) {
+    let pool_key = srv.world_edits.template_jobs.pool_key
+    if pool_key == 0u64 {
+        return
+    }
+    let drained: u64 = 0u64
+    let baked_now: u64 = 0u64
+    while drained < TEMPLATE_POLL_PER_TICK {
+        let .Some(resp) = schematic_pool_try_recv(pool_key) else { break }
+        drained += 1u64
+        match move resp {
+            .Decoded(res) => {
+                let inf_opt = srv.world_edits.template_jobs.inflight.remove(res.job_id)
+                let .Some(inf) = inf_opt else {
+                    srv.world_edits.template_jobs.stale_dropped += 1u64
+                    continue
+                }
+                if inf.stage != .DecodeInflight
+                    || res.owner != inf.owner
+                    || res.owner_epoch != inf.owner_epoch
+                    || res.world != inf.world
+                    || res.id != inf.id
+                    || res.bake_gen != inf.bake_gen
+                    || res.dim_code != inf.dim_code
+                    || res.world_key != inf.world_key
+                    || res.relative_path != inf.relative_path
+                    || res.base_y != inf.base_y
+                {
+                    srv.world_edits.template_jobs.stale_dropped += 1u64
+                    continue
+                }
+                if !tj_slot_matches_active(srv, inf.slot_key, inf.owner, inf.owner_epoch, inf.bake_gen) {
+                    srv.world_edits.template_jobs.stale_dropped += 1u64
+                    continue
+                }
+                if tj_is_timed_out(srv.tick, inf.submitted_tick) {
+                    tj_fail_slot(
+                        mut srv,
+                        inf.slot_key,
+                        inf.owner,
+                        inf.owner_epoch,
+                        inf.world,
+                        inf.id,
+                        inf.bake_gen,
+                        true,
+                        "bake timed out",
+                    )
+                    continue
+                }
+                let res_decoded = std.mem.replace(mut res.decoded, .Err(""))
+                match move res_decoded {
+                    .Err(msg) => {
+                        tj_fail_slot(
+                            mut srv,
+                            inf.slot_key,
+                            inf.owner,
+                            inf.owner_epoch,
+                            inf.world,
+                            inf.id,
+                            inf.bake_gen,
+                            false,
+                            msg,
+                        )
+                    },
+                    .Ok(source) => {
+                        srv.world_edits.template_jobs.ready_to_prepare.push_back(SchematicDecodeResult {
+                            job_id: res.job_id,
+                            owner: move res.owner,
+                            owner_epoch: res.owner_epoch,
+                            world: move res.world,
+                            dim_code: res.dim_code,
+                            world_key: move res.world_key,
+                            id: move res.id,
+                            relative_path: move res.relative_path,
+                            base_y: res.base_y,
+                            bake_gen: res.bake_gen,
+                            decoded: .Ok(move source),
+                        })
+                    },
+                }
+            },
+            .Baked(bres) => {
+                baked_now += 1u64
+                let inf_opt = srv.world_edits.template_jobs.inflight.remove(bres.job_id)
+                let .Some(inf) = inf_opt else {
+                    srv.world_edits.template_jobs.stale_dropped += 1u64
+                    continue
+                }
+                if inf.stage != .BakeInflight {
+                    srv.world_edits.template_jobs.stale_dropped += 1u64
+                    continue
+                }
+                tj_install_baked_result(mut srv, move inf, move bres.baked)
+            },
+        }
+        if baked_now >= TEMPLATE_PREPARE_PER_TICK {
+            break
+        }
+    }
+    if drained < TEMPLATE_POLL_PER_TICK
+        && !srv.world_edits.template_jobs.inflight.is_empty()
+        && schematic_pool_is_closed(pool_key)
+    {
+        tj_fail_all_inflight(mut srv, "schematic worker closed")
+    }
+}
+
+priv fn tj_prepare_ready_templates(mut srv: ServerState) {
+    let prepared_now: u64 = 0u64
+    while prepared_now < TEMPLATE_PREPARE_PER_TICK {
+        let .Some(res) = srv.world_edits.template_jobs.ready_to_prepare.pop_front() else {
+            break
+        }
+        let slot_key = tj_make_slot_key(res.owner, res.world, res.id)
+        if !tj_slot_matches_active(srv, slot_key, res.owner, res.owner_epoch, res.bake_gen) {
+            srv.world_edits.template_jobs.stale_dropped += 1u64
+            continue
+        }
+        let (dim, dim_code, world_key) = match tj_resolve_world_exact(srv, res.world) {
+            .Ok(v) => v,
+            .Err(_) => {
+                tj_fail_slot(
+                    mut srv,
+                    slot_key,
+                    res.owner,
+                    res.owner_epoch,
+                    res.world,
+                    res.id,
+                    res.bake_gen,
+                    false,
+                    "stale world",
+                )
+                continue
+            },
+        }
+        if dim_code != res.dim_code || world_key != res.world_key {
+            tj_fail_slot(
+                mut srv,
+                slot_key,
+                res.owner,
+                res.owner_epoch,
+                res.world,
+                res.id,
+                res.bake_gen,
+                false,
+                "stale world",
+            )
+            continue
+        }
+        let submitted_tick = tj_slot_submitted_tick(srv, slot_key)
+        if tj_is_timed_out(srv.tick, submitted_tick) {
+            tj_fail_slot(
+                mut srv,
+                slot_key,
+                res.owner,
+                res.owner_epoch,
+                res.world,
+                res.id,
+                res.bake_gen,
+                true,
+                "bake timed out",
+            )
+            continue
+        }
+        let res_decoded = std.mem.replace(mut res.decoded, .Err(""))
+        let source = match move res_decoded {
+            .Ok(s) => move s,
+            .Err(msg) => {
+                tj_fail_slot(
+                    mut srv,
+                    slot_key,
+                    res.owner,
+                    res.owner_epoch,
+                    res.world,
+                    res.id,
+                    res.bake_gen,
+                    false,
+                    msg,
+                )
+                continue
+            },
+        }
+        prepared_now += 1u64
+        let captured = match capture_schematic_bake(srv, dim, res.base_y, move source) {
+            .Ok(input) => move input,
+            .Err(msg) => {
+                tj_fail_slot(
+                    mut srv,
+                    slot_key,
+                    res.owner,
+                    res.owner_epoch,
+                    res.world,
+                    res.id,
+                    res.bake_gen,
+                    false,
+                    msg,
+                )
+                continue
+            },
+        }
+        if !tj_slot_matches_active(srv, slot_key, res.owner, res.owner_epoch, res.bake_gen) {
+            srv.world_edits.template_jobs.stale_dropped += 1u64
+            continue
+        }
+        let still_exact = match tj_resolve_world_exact(srv, res.world) {
+            .Ok((_, dc, wk)) => dc == res.dim_code && wk == world_key,
+            .Err(_) => false,
+        }
+        if !still_exact {
+            tj_fail_slot(
+                mut srv,
+                slot_key,
+                res.owner,
+                res.owner_epoch,
+                res.world,
+                res.id,
+                res.bake_gen,
+                false,
+                "stale world",
+            )
+            continue
+        }
+        let job_id = res.job_id
+        let owner_epoch = res.owner_epoch
+        let base_y = res.base_y
+        let bake_gen = res.bake_gen
+        let dim_code = res.dim_code
+        let meta = InflightBakeMeta {
+            job_id,
+            slot_key: xb_api.own_str(slot_key),
+            owner: move res.owner,
+            owner_epoch,
+            world: move res.world,
+            id: move res.id,
+            relative_path: move res.relative_path,
+            base_y,
+            bake_gen,
+            submitted_tick,
+            dim_code,
+            world_key: move res.world_key,
+            stage: .BakeInflight,
+            pending_bake: .None,
+        }
+        let pool_key = srv.world_edits.template_jobs.pool_key
+        if pool_key != 0u64 {
+            let job = SchematicBakeJob {
+                job_id,
+                input: move captured,
+            }
+            let (status, back) = schematic_pool_try_send(pool_key, .Bake(move job))
+            match status {
+                .Accepted => {
+                    srv.world_edits.template_jobs.inflight.insert(job_id, move meta)
+                },
+                .Full => {
+                    match move back {
+                        .Some(.Bake(back_job)) => {
+                            meta.stage = .BakeReady
+                            meta.pending_bake = .Some(move back_job)
+                            srv.world_edits.template_jobs.inflight.insert(job_id, move meta)
+                        },
+                        _ => {
+                            tj_fail_slot(
+                                mut srv,
+                                meta.slot_key,
+                                meta.owner,
+                                meta.owner_epoch,
+                                meta.world,
+                                meta.id,
+                                meta.bake_gen,
+                                false,
+                                "schematic worker unavailable",
+                            )
+                        },
+                    }
+                },
+                .Closed => {
+                    tj_fail_slot(
+                        mut srv,
+                        meta.slot_key,
+                        meta.owner,
+                        meta.owner_epoch,
+                        meta.world,
+                        meta.id,
+                        meta.bake_gen,
+                        false,
+                        "schematic worker closed",
+                    )
+                },
+                .NoPool => {
+                    tj_fail_slot(
+                        mut srv,
+                        meta.slot_key,
+                        meta.owner,
+                        meta.owner_epoch,
+                        meta.world,
+                        meta.id,
+                        meta.bake_gen,
+                        false,
+                        "schematic worker unavailable",
+                    )
+                },
+            }
+        } else {
+            let baked = bake_schematic_input(move captured)
+            tj_install_baked_result(mut srv, move meta, move baked)
+        }
+    }
+}
+
+priv fn tj_check_timeouts(mut srv: ServerState) {
+    let now = srv.tick
+    if now == 0u64 {
+        return
+    }
+    if !srv.world_edits.template_jobs.bake_queue.is_empty() {
+        let old_q = std.mem.replace(mut srv.world_edits.template_jobs.bake_queue, std.VecDeque.new())
+        let keep_q: std.VecDeque<PendingBakeItem> = std.VecDeque.new()
+        let timed_out: Vec<PendingBakeItem> = []
+        while old_q.pop_front() is .Some(item) {
+            if tj_is_timed_out(now, item.submitted_tick) {
+                timed_out.push(move item)
+            } else {
+                keep_q.push_back(move item)
+            }
+        }
+        srv.world_edits.template_jobs.bake_queue = move keep_q
+        for item in move timed_out {
+            tj_fail_slot(
+                mut srv,
+                item.slot_key,
+                item.owner,
+                item.owner_epoch,
+                item.world,
+                item.id,
+                item.bake_gen,
+                true,
+                "bake timed out",
+            )
+        }
+    }
+    if !srv.world_edits.template_jobs.inflight.is_empty() {
+        let expired: Vec<u64> = []
+        let keys = srv.world_edits.template_jobs.inflight.keys_view()
+        for i in 0u64..keys.len() {
+            if srv.world_edits.template_jobs.inflight.get_view(keys[i]) is .Some(meta) {
+                if tj_is_timed_out(now, meta.submitted_tick) {
+                    expired.push(keys[i])
+                }
+            }
+        }
+        for i in 0u64..expired.len() {
+            if srv.world_edits.template_jobs.inflight.remove(expired[i]) is .Some(meta) {
+                tj_fail_slot(
+                    mut srv,
+                    meta.slot_key,
+                    meta.owner,
+                    meta.owner_epoch,
+                    meta.world,
+                    meta.id,
+                    meta.bake_gen,
+                    true,
+                    "bake timed out",
+                )
+            }
+        }
+    }
+}
+
+/// Polls owner lifecycle, ready bake sends, worker completions, immutable captures,
+/// full installations, and timeouts. Safe and allocation-free when `template_jobs` is idle.
+pub fn template_jobs_poll(mut srv: ServerState) {
+    if srv.world_edits.template_jobs.is_idle() {
+        return
+    }
+    tj_reconcile_all_owners(mut srv)
+    tj_flush_ready_bakes(mut srv)
+    tj_drain_worker_results(mut srv)
+    tj_prepare_ready_templates(mut srv)
+    tj_check_timeouts(mut srv)
+}
+
+/// Dispatches queued `.Bake` jobs to the attached `SchematicPool` (or performs at most
+/// one bounded decode into `ready_to_prepare` per tick when no pool is attached).
+/// Never marks a dispatched job as `ok:` in the same call.
+pub fn template_jobs_dispatch(mut srv: ServerState) needs { std.sys.Fs } {
+    if srv.world_edits.template_jobs.bake_queue.is_empty() {
+        return
+    }
+    let pool_key = srv.world_edits.template_jobs.pool_key
+    if pool_key != 0u64 {
+        let sent_now: u64 = 0u64
+        while sent_now < TEMPLATE_DISPATCH_PER_TICK {
+            let outstanding = srv.world_edits.template_jobs.inflight.len()
+                + srv.world_edits.template_jobs.ready_to_prepare.len()
+            if outstanding >= TEMPLATE_MAX_INFLIGHT {
+                break
+            }
+            let .Some(item) = srv.world_edits.template_jobs.bake_queue.pop_front() else {
+                break
+            }
+            if !tj_slot_matches_active(srv, item.slot_key, item.owner, item.owner_epoch, item.bake_gen) {
+                srv.world_edits.template_jobs.stale_dropped += 1u64
+                continue
+            }
+            let (_, dim_code, world_key) = match tj_resolve_world_exact(srv, item.world) {
+                .Ok(v) => v,
+                .Err(_) => {
+                    tj_fail_slot(
+                        mut srv,
+                        item.slot_key,
+                        item.owner,
+                        item.owner_epoch,
+                        item.world,
+                        item.id,
+                        item.bake_gen,
+                        false,
+                        "stale world",
+                    )
+                    continue
+                },
+            }
+            if dim_code != item.dim_code || world_key != item.world_key {
+                tj_fail_slot(
+                    mut srv,
+                    item.slot_key,
+                    item.owner,
+                    item.owner_epoch,
+                    item.world,
+                    item.id,
+                    item.bake_gen,
+                    false,
+                    "stale world",
+                )
+                continue
+            }
+            let prefetched = std.mem.replace(mut item.raw_bytes, .None)
+            let raw = match move prefetched {
+                .Some(bytes) => move bytes,
+                .None => {
+                    let max_file = srv.world_edits.template_jobs.max_file_bytes
+                    match tj_read_schematic_bytes(srv, item.owner, item.relative_path, max_file) {
+                        .Ok(b) => move b,
+                        .Err(msg) => {
+                            tj_fail_slot(
+                                mut srv,
+                                item.slot_key,
+                                item.owner,
+                                item.owner_epoch,
+                                item.world,
+                                item.id,
+                                item.bake_gen,
+                                false,
+                                msg,
+                            )
+                            continue
+                        },
+                    }
+                },
+            }
+            let job_id = tj_next_job_id(mut srv.world_edits.template_jobs)
+            let job = SchematicDecodeJob {
+                job_id,
+                owner: xb_api.own_str(item.owner),
+                owner_epoch: item.owner_epoch,
+                world: xb_api.own_str(item.world),
+                dim_code: item.dim_code,
+                world_key: xb_api.own_str(item.world_key),
+                id: xb_api.own_str(item.id),
+                relative_path: xb_api.own_str(item.relative_path),
+                base_y: item.base_y,
+                bake_gen: item.bake_gen,
+                raw_bytes: move raw,
+            }
+            let (status, back) = schematic_pool_try_send(pool_key, .Decode(move job))
+            match status {
+                .Accepted => {
+                    sent_now += 1u64
+                    srv.world_edits.template_jobs.inflight.insert(job_id, InflightBakeMeta {
+                        job_id,
+                        slot_key: move item.slot_key,
+                        owner: move item.owner,
+                        owner_epoch: item.owner_epoch,
+                        world: move item.world,
+                        id: move item.id,
+                        relative_path: move item.relative_path,
+                        base_y: item.base_y,
+                        bake_gen: item.bake_gen,
+                        submitted_tick: item.submitted_tick,
+                        dim_code: item.dim_code,
+                        world_key: move item.world_key,
+                        stage: .DecodeInflight,
+                        pending_bake: .None,
+                    })
+                },
+                .Full => {
+                    let kept: Option<Vec<u8>> = match move back {
+                        .Some(.Decode(back_job)) => .Some(move back_job.raw_bytes),
+                        _ => .None,
+                    }
+                    let .Some(raw_back) = kept else {
+                        tj_fail_slot(
+                            mut srv,
+                            item.slot_key,
+                            item.owner,
+                            item.owner_epoch,
+                            item.world,
+                            item.id,
+                            item.bake_gen,
+                            false,
+                            "schematic worker unavailable",
+                        )
+                        break
+                    }
+                    item.raw_bytes = .Some(move raw_back)
+                    tj_prepend_bake_item(mut srv.world_edits.template_jobs, move item)
+                    break
+                },
+                .Closed => {
+                    tj_fail_slot(
+                        mut srv,
+                        item.slot_key,
+                        item.owner,
+                        item.owner_epoch,
+                        item.world,
+                        item.id,
+                        item.bake_gen,
+                        false,
+                        "schematic worker closed",
+                    )
+                    break
+                },
+                .NoPool => {
+                    tj_fail_slot(
+                        mut srv,
+                        item.slot_key,
+                        item.owner,
+                        item.owner_epoch,
+                        item.world,
+                        item.id,
+                        item.bake_gen,
+                        false,
+                        "schematic worker unavailable",
+                    )
+                    break
+                },
+            }
+        }
+        return
+    }
+
+    // No worker pool attached: decode at most one queued schematic per tick into
+    // `ready_to_prepare`, leaving immutable capture + bake + `ok:` for the next poll.
+    if !srv.world_edits.template_jobs.ready_to_prepare.is_empty() {
+        return
+    }
+    let decoded_now: u64 = 0u64
+    while decoded_now < TEMPLATE_INLINE_PER_TICK {
+        let .Some(item) = srv.world_edits.template_jobs.bake_queue.pop_front() else {
+            break
+        }
+        if !tj_slot_matches_active(srv, item.slot_key, item.owner, item.owner_epoch, item.bake_gen) {
+            srv.world_edits.template_jobs.stale_dropped += 1u64
+            continue
+        }
+        let (_, dim_code, world_key) = match tj_resolve_world_exact(srv, item.world) {
+            .Ok(v) => v,
+            .Err(_) => {
+                tj_fail_slot(
+                    mut srv,
+                    item.slot_key,
+                    item.owner,
+                    item.owner_epoch,
+                    item.world,
+                    item.id,
+                    item.bake_gen,
+                    false,
+                    "stale world",
+                )
+                continue
+            },
+        }
+        if dim_code != item.dim_code || world_key != item.world_key {
+            tj_fail_slot(
+                mut srv,
+                item.slot_key,
+                item.owner,
+                item.owner_epoch,
+                item.world,
+                item.id,
+                item.bake_gen,
+                false,
+                "stale world",
+            )
+            continue
+        }
+        let prefetched = std.mem.replace(mut item.raw_bytes, .None)
+        let raw = match move prefetched {
+            .Some(bytes) => move bytes,
+            .None => {
+                let max_file = srv.world_edits.template_jobs.max_file_bytes
+                match tj_read_schematic_bytes(srv, item.owner, item.relative_path, max_file) {
+                    .Ok(b) => move b,
+                    .Err(msg) => {
+                        tj_fail_slot(
+                            mut srv,
+                            item.slot_key,
+                            item.owner,
+                            item.owner_epoch,
+                            item.world,
+                            item.id,
+                            item.bake_gen,
+                            false,
+                            msg,
+                        )
+                        continue
+                    },
+                }
+            },
+        }
+        decoded_now += 1u64
+        let decoded = decode_template(raw.view_of())
+        match move decoded {
+            .Err(msg) => {
+                tj_fail_slot(
+                    mut srv,
+                    item.slot_key,
+                    item.owner,
+                    item.owner_epoch,
+                    item.world,
+                    item.id,
+                    item.bake_gen,
+                    false,
+                    msg,
+                )
+            },
+            .Ok(source) => {
+                let job_id = tj_next_job_id(mut srv.world_edits.template_jobs)
+                srv.world_edits.template_jobs.ready_to_prepare.push_back(SchematicDecodeResult {
+                    job_id,
+                    owner: move item.owner,
+                    owner_epoch: item.owner_epoch,
+                    world: move item.world,
+                    dim_code: item.dim_code,
+                    world_key: move item.world_key,
+                    id: move item.id,
+                    relative_path: move item.relative_path,
+                    base_y: item.base_y,
+                    bake_gen: item.bake_gen,
+                    decoded: .Ok(move source),
+                })
+            },
+        }
+    }
+}

@@ -3,97 +3,664 @@
 /// `container_loot`, `pot_decorations`).
 namespace xb_server
 
+priv fn mbed_be_id_compatible(base_id: str, bed_id: str) -> bool {
+    if base_id.is_empty() || bed_id.is_empty() {
+        return false
+    }
+    let bn = if base_id.contains(":") { base_id.clone() } else { "minecraft:$base_id" }
+    let dn = if bed_id.contains(":") { bed_id.clone() } else { "minecraft:$bed_id" }
+    if bn == dn {
+        return true
+    }
+    match (
+        xb_block_entities.BlockEntityKind.from_registry_name(bn),
+        xb_block_entities.BlockEntityKind.from_registry_name(dn),
+    ) {
+        (.Some(a), .Some(b)) => a == b,
+        _ => false,
+    }
+}
+
+priv fn mbed_resolve_be_id(srv: ServerState, tag: view xb_nbt.NbtTag) -> Option<str> {
+    match tag {
+        .String(s) => {
+            if s.is_empty() {
+                .None
+            } else {
+                .Some(s.clone())
+            }
+        },
+        _ => {
+            if ip_nbt_int_opt(tag) is .Some(id_i) {
+                if id_i < 0 {
+                    return .None
+                }
+                let reg_name = menu_registry_name(srv, "minecraft:block_entity_type", id_i)
+                if !reg_name.is_empty() {
+                    return .Some(reg_name)
+                }
+                let tok = xb_proto.table_token(xb_proto.BLOCK_ENTITY_TYPE_NAMES, id_i.to_u64())
+                if !tok.is_empty() {
+                    return .Some("minecraft:$tok")
+                }
+            }
+            .None
+        },
+    }
+}
+
+priv fn mbed_key_in(keys: [str], needle: str) -> bool {
+    for i in 0..keys.len() {
+        if keys[i] == needle {
+            return true
+        }
+    }
+    false
+}
+
+priv fn mbed_entry_slot(entry: xb_nbt.NbtCompound) -> Option<i32> {
+    match entry.get_view("Slot") {
+        .Some(t) => ip_nbt_int_opt(t),
+        .None => match entry.get_view("slot") {
+            .Some(t) => ip_nbt_int_opt(t),
+            .None => .None,
+        },
+    }
+}
+
+priv fn mbed_container_slot(entry: xb_nbt.NbtCompound) -> Option<i32> {
+    match entry.get_view("slot") {
+        .Some(t) => ip_nbt_int_opt(t),
+        .None => .None,
+    }
+}
+
+priv fn mbed_apply_nbt_items_list(
+    srv: ServerState,
+    mut slots: Vec<xb_menu.ItemStack>,
+    list: xb_nbt.NbtList,
+) {
+    let _ = mbed_clear_slots(mut slots)
+    for i in 0..list.len() {
+        if list.get_compound(i) is .Some(entry) {
+            let .Some(slot) = mbed_entry_slot(entry) else { continue }
+            if slot < 0 {
+                continue
+            }
+            let slot_u = slot.to_u64()
+            if slot_u >= slots.len() {
+                continue
+            }
+            slots[slot_u] = mbed_parse_item(srv, entry)
+        }
+    }
+}
+
+/// Restores real stored `ItemStack`s (including `max_stack_size` overrides,
+/// `!` removal markers, and `written_book_content.resolved=false`) and runtime
+/// state that `xb_block_entities.decode_block_entity_nbt` would otherwise drop
+/// or rewrite, while decoding any explicitly patched `Items`/`RecordItem`/`Book`
+/// /`item` entries through `ip_stack_from_nbt`.
+priv fn mbed_preserve_stored_state(
+    srv: ServerState,
+    move orig_be: xb_block_entities.BlockEntity,
+    move be2: xb_block_entities.BlockEntity,
+    patch: xb_nbt.NbtCompound,
+    clear_keys: [str],
+) -> xb_block_entities.BlockEntity {
+    let touches_items = patch.contains("Items") || mbed_key_in(clear_keys, "Items")
+    let touches_record = patch.contains("RecordItem") || mbed_key_in(clear_keys, "RecordItem")
+    let touches_book = patch.contains("Book") || mbed_key_in(clear_keys, "Book")
+    let touches_pot_item = patch.contains("item") || mbed_key_in(clear_keys, "item")
+    match move orig_be {
+        .Chest(ob) => match move be2 {
+            .Chest(nb) => {
+                if touches_items {
+                    if patch.get_list("Items") is .Some(list) {
+                        mbed_apply_nbt_items_list(srv, mut nb.slots, list)
+                    } else {
+                        let _ = mbed_clear_slots(mut nb.slots)
+                    }
+                } else {
+                    nb.slots = std.mem.replace(mut ob.slots, [])
+                }
+                xb_block_entities.BlockEntity.Chest(move nb)
+            },
+            other => move other,
+        },
+        .Barrel(ob) => match move be2 {
+            .Barrel(nb) => {
+                if touches_items {
+                    if patch.get_list("Items") is .Some(list) {
+                        mbed_apply_nbt_items_list(srv, mut nb.slots, list)
+                    } else {
+                        let _ = mbed_clear_slots(mut nb.slots)
+                    }
+                } else {
+                    nb.slots = std.mem.replace(mut ob.slots, [])
+                }
+                xb_block_entities.BlockEntity.Barrel(move nb)
+            },
+            other => move other,
+        },
+        .ShulkerBox(ob) => match move be2 {
+            .ShulkerBox(nb) => {
+                if touches_items {
+                    if patch.get_list("Items") is .Some(list) {
+                        mbed_apply_nbt_items_list(srv, mut nb.slots, list)
+                    } else {
+                        let _ = mbed_clear_slots(mut nb.slots)
+                    }
+                } else {
+                    nb.slots = std.mem.replace(mut ob.slots, [])
+                }
+                xb_block_entities.BlockEntity.ShulkerBox(move nb)
+            },
+            other => move other,
+        },
+        .Hopper(ob) => match move be2 {
+            .Hopper(nb) => {
+                if touches_items {
+                    if patch.get_list("Items") is .Some(list) {
+                        mbed_apply_nbt_items_list(srv, mut nb.slots, list)
+                    } else {
+                        let _ = mbed_clear_slots(mut nb.slots)
+                    }
+                } else {
+                    nb.slots = std.mem.replace(mut ob.slots, [])
+                }
+                if !patch.contains("facing") && !mbed_key_in(clear_keys, "facing") {
+                    nb.facing_dir = ob.facing_dir
+                }
+                if !patch.contains("redstone_locked") && !mbed_key_in(clear_keys, "redstone_locked") {
+                    nb.redstone_locked = ob.redstone_locked
+                }
+                if !patch.contains("last_ticked") && !mbed_key_in(clear_keys, "last_ticked") {
+                    nb.last_ticked = ob.last_ticked
+                    nb.has_ticked = ob.has_ticked
+                }
+                xb_block_entities.BlockEntity.Hopper(move nb)
+            },
+            other => move other,
+        },
+        .Dispenser(ob) => match move be2 {
+            .Dispenser(nb) => {
+                if touches_items {
+                    if patch.get_list("Items") is .Some(list) {
+                        mbed_apply_nbt_items_list(srv, mut nb.slots, list)
+                    } else {
+                        let _ = mbed_clear_slots(mut nb.slots)
+                    }
+                } else {
+                    nb.slots = std.mem.replace(mut ob.slots, [])
+                }
+                xb_block_entities.BlockEntity.Dispenser(move nb)
+            },
+            other => move other,
+        },
+        .Dropper(ob) => match move be2 {
+            .Dropper(nb) => {
+                if touches_items {
+                    if patch.get_list("Items") is .Some(list) {
+                        mbed_apply_nbt_items_list(srv, mut nb.slots, list)
+                    } else {
+                        let _ = mbed_clear_slots(mut nb.slots)
+                    }
+                } else {
+                    nb.slots = std.mem.replace(mut ob.slots, [])
+                }
+                xb_block_entities.BlockEntity.Dropper(move nb)
+            },
+            other => move other,
+        },
+        .Crafter(ob) => match move be2 {
+            .Crafter(nb) => {
+                if touches_items {
+                    if patch.get_list("Items") is .Some(list) {
+                        mbed_apply_nbt_items_list(srv, mut nb.slots, list)
+                    } else {
+                        let _ = mbed_clear_slots(mut nb.slots)
+                    }
+                } else {
+                    nb.slots = std.mem.replace(mut ob.slots, [])
+                }
+                nb.crafting = ob.crafting
+                if !patch.contains("crafting_ticks_remaining") && !mbed_key_in(clear_keys, "crafting_ticks_remaining") {
+                    nb.crafting_ticks_remaining = ob.crafting_ticks_remaining
+                }
+                xb_block_entities.BlockEntity.Crafter(move nb)
+            },
+            other => move other,
+        },
+        .ChiseledBookshelf(ob) => match move be2 {
+            .ChiseledBookshelf(nb) => {
+                if touches_items {
+                    if patch.get_list("Items") is .Some(list) {
+                        mbed_apply_nbt_items_list(srv, mut nb.slots, list)
+                    } else {
+                        let _ = mbed_clear_slots(mut nb.slots)
+                    }
+                } else {
+                    nb.slots = std.mem.replace(mut ob.slots, [])
+                }
+                xb_block_entities.BlockEntity.ChiseledBookshelf(move nb)
+            },
+            other => move other,
+        },
+        .Campfire(ob) => match move be2 {
+            .Campfire(nb) => {
+                if touches_items {
+                    if patch.get_list("Items") is .Some(list) {
+                        mbed_apply_nbt_items_list(srv, mut nb.items, list)
+                    } else {
+                        let _ = mbed_clear_slots(mut nb.items)
+                    }
+                } else {
+                    nb.items = std.mem.replace(mut ob.items, [])
+                }
+                xb_block_entities.BlockEntity.Campfire(move nb)
+            },
+            other => move other,
+        },
+        .Furnace(ob) => match move be2 {
+            .Furnace(nb) => {
+                if touches_items {
+                    xb_menu.clear_stack(mut nb.input)
+                    xb_menu.clear_stack(mut nb.fuel)
+                    xb_menu.clear_stack(mut nb.output)
+                    if patch.get_list("Items") is .Some(list) {
+                        for i in 0..list.len() {
+                            if list.get_compound(i) is .Some(entry) {
+                                let .Some(slot) = mbed_entry_slot(entry) else { continue }
+                                let st = mbed_parse_item(srv, entry)
+                                if slot == 0 {
+                                    nb.input = move st
+                                } else if slot == 1 {
+                                    nb.fuel = move st
+                                } else if slot == 2 {
+                                    nb.output = move st
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    nb.input = std.mem.replace(mut ob.input, xb_menu.ItemStack.empty())
+                    nb.fuel = std.mem.replace(mut ob.fuel, xb_menu.ItemStack.empty())
+                    nb.output = std.mem.replace(mut ob.output, xb_menu.ItemStack.empty())
+                }
+                if !patch.contains("stored_xp") && !mbed_key_in(clear_keys, "stored_xp") {
+                    nb.stored_xp = ob.stored_xp
+                }
+                nb.last_sent_lit = ob.last_sent_lit
+                nb.last_sent_lit_total = ob.last_sent_lit_total
+                nb.last_sent_cook = ob.last_sent_cook
+                nb.last_sent_cook_total = ob.last_sent_cook_total
+                xb_block_entities.BlockEntity.Furnace(move nb)
+            },
+            other => move other,
+        },
+        .BrewingStand(ob) => match move be2 {
+            .BrewingStand(nb) => {
+                if touches_items {
+                    for i in 0..nb.bottles.len() {
+                        xb_menu.clear_stack(mut nb.bottles[i])
+                    }
+                    xb_menu.clear_stack(mut nb.ingredient)
+                    xb_menu.clear_stack(mut nb.blaze_powder)
+                    nb.blaze_powder_id = 0u32
+                    if patch.get_list("Items") is .Some(list) {
+                        for i in 0..list.len() {
+                            if list.get_compound(i) is .Some(entry) {
+                                let .Some(slot) = mbed_entry_slot(entry) else { continue }
+                                let st = mbed_parse_item(srv, entry)
+                                if slot >= 0 && slot < 3 && slot.to_u64() < nb.bottles.len() {
+                                    nb.bottles[slot.to_u64()] = move st
+                                } else if slot == 3 {
+                                    nb.ingredient = move st
+                                } else if slot == 4 {
+                                    nb.blaze_powder_id = st.item_id
+                                    nb.blaze_powder = move st
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    nb.bottles = std.mem.replace(mut ob.bottles, [])
+                    nb.ingredient = std.mem.replace(mut ob.ingredient, xb_menu.ItemStack.empty())
+                    nb.blaze_powder = std.mem.replace(mut ob.blaze_powder, xb_menu.ItemStack.empty())
+                    nb.blaze_powder_id = ob.blaze_powder_id
+                }
+                if !patch.contains("BrewTime")
+                    && !mbed_key_in(clear_keys, "BrewTime")
+                    && !patch.contains("total_brew_time")
+                    && !mbed_key_in(clear_keys, "total_brew_time")
+                {
+                    nb.brew_time = ob.brew_time
+                    nb.brew_total = ob.brew_total
+                    nb.ingredient_id = ob.ingredient_id
+                }
+                nb.pending_drop = std.mem.replace(mut ob.pending_drop, xb_menu.ItemStack.empty())
+                xb_block_entities.BlockEntity.BrewingStand(move nb)
+            },
+            other => move other,
+        },
+        .Jukebox(ob) => match move be2 {
+            .Jukebox(nb) => {
+                if touches_record {
+                    xb_menu.clear_stack(mut nb.record_item)
+                    if patch.get_compound("RecordItem") is .Some(rc) {
+                        nb.record_item = mbed_parse_item(srv, rc)
+                    }
+                } else {
+                    nb.record_item = std.mem.replace(mut ob.record_item, xb_menu.ItemStack.empty())
+                }
+                if !patch.contains("ticks_since_song_started")
+                    && !mbed_key_in(clear_keys, "ticks_since_song_started")
+                    && !patch.contains("playing")
+                    && !mbed_key_in(clear_keys, "playing")
+                {
+                    nb.playing = ob.playing
+                    nb.ticks_since_song_started = ob.ticks_since_song_started
+                }
+                if !patch.contains("comparator_signal") && !mbed_key_in(clear_keys, "comparator_signal") {
+                    nb.comparator_signal = ob.comparator_signal
+                }
+                xb_block_entities.BlockEntity.Jukebox(move nb)
+            },
+            other => move other,
+        },
+        .DecoratedPot(ob) => match move be2 {
+            .DecoratedPot(nb) => {
+                if touches_pot_item {
+                    xb_menu.clear_stack(mut nb.item)
+                    if patch.get_compound("item") is .Some(ic) {
+                        nb.item = mbed_parse_item(srv, ic)
+                    }
+                } else {
+                    nb.item = std.mem.replace(mut ob.item, xb_menu.ItemStack.empty())
+                }
+                xb_block_entities.BlockEntity.DecoratedPot(move nb)
+            },
+            other => move other,
+        },
+        .Lectern(ob) => match move be2 {
+            .Lectern(nb) => {
+                if touches_book {
+                    xb_menu.clear_stack(mut nb.book)
+                    if patch.get_compound("Book") is .Some(bc) {
+                        nb.book = mbed_parse_item(srv, bc)
+                    }
+                    nb.page_count = menu_lectern_page_count(nb.book)
+                } else {
+                    nb.book = std.mem.replace(mut ob.book, xb_menu.ItemStack.empty())
+                    nb.page_count = ob.page_count
+                }
+                xb_block_entities.BlockEntity.Lectern(move nb)
+            },
+            other => move other,
+        },
+        .Conduit(ob) => match move be2 {
+            .Conduit(nb) => {
+                nb.active = ob.active
+                nb.frame_blocks = ob.frame_blocks
+                nb.hunting_range = ob.hunting_range
+                xb_block_entities.BlockEntity.Conduit(move nb)
+            },
+            other => move other,
+        },
+        _ => move be2,
+    }
+}
+
 priv fn mbed_patch_be_nbt(
     mut srv: ServerState,
     pos: xb_math.BlockPos,
     patch: xb_nbt.NbtCompound,
-) {
-    let base_opt: Option<xb_nbt.NbtCompound> = match srv.stage6.block_entities.get_view(pos) {
-        .Some(be) => {
-            let items_reg: Option<view xb_data.ItemRegistry> = match srv.item_registry {
-                .Some(reg) => .Some(reg),
-                .None => .None,
-            }
-            .Some(xb_block_entities.encode_block_entity_nbt(pos, be, items_reg))
-        },
-        .None => .None,
+    clear_keys: [str],
+    check_be_id: bool,
+) -> bool {
+    let .Some(orig_be) = srv.stage6.block_entities.remove(pos) else { return false }
+    let base = if srv.item_registry is .Some(reg) {
+        xb_block_entities.encode_block_entity_nbt(pos, orig_be, .Some(reg))
+    } else {
+        xb_block_entities.encode_block_entity_nbt(pos, orig_be, .None)
     }
-    let .Some(base) = base_opt else { return }
+    if check_be_id {
+        let bed_id_opt: Option<str> = match patch.get_view("id") {
+            .Some(id_tag) => mbed_resolve_be_id(srv, id_tag),
+            .None => .None,
+        }
+        let .Some(bed_id) = bed_id_opt else {
+            srv.stage6.block_entities.insert(pos, move orig_be)
+            return false
+        }
+        let base_id = base.get_str("id") ?? ""
+        if !mbed_be_id_compatible(base_id, bed_id) {
+            srv.stage6.block_entities.insert(pos, move orig_be)
+            return false
+        }
+    }
+    let changed = false
+    for i in 0..clear_keys.len() {
+        if base.remove(clear_keys[i]) is .Some(_) {
+            changed = true
+        }
+    }
     let keys = patch.keys_view()
     for i in 0..keys.len() {
         let k = keys[i]
-        if k == "id" || k == "x" || k == "y" || k == "z" {
+        if k == "id" || k == "x" || k == "y" || k == "z" || k == "keepPacked" {
             continue
         }
         if patch.get_cloned(k) is .Some(tag) {
-            base.insert(k.clone(), move tag)
+            let same = match base.get_view(k) {
+                .Some(prev) => xb_nbt.eq_tag(prev, tag),
+                .None => false,
+            }
+            if !same {
+                base.insert(k.clone(), move tag)
+                changed = true
+            }
         }
     }
-    let items_reg: Option<view xb_data.ItemRegistry> = match srv.item_registry {
-        .Some(reg) => .Some(reg),
-        .None => .None,
+    if !changed {
+        srv.stage6.block_entities.insert(pos, move orig_be)
+        return false
     }
-    if xb_block_entities.decode_block_entity_nbt(base, items_reg) is .Some(pair) {
-        let (_, be2) = pair
-        srv.stage6.block_entities.insert(pos, move be2)
+    let be2_opt: Option<(xb_math.BlockPos, xb_block_entities.BlockEntity)> = if srv.item_registry is .Some(reg) {
+        xb_block_entities.decode_block_entity_nbt(base, .Some(reg))
+    } else {
+        xb_block_entities.decode_block_entity_nbt(base, .None)
+    }
+    match move be2_opt {
+        .Some(pair) => {
+            let (_, be2) = pair
+            let merged = mbed_preserve_stored_state(srv, move orig_be, move be2, patch, clear_keys)
+            srv.stage6.block_entities.insert(pos, move merged)
+            true
+        },
+        .None => {
+            srv.stage6.block_entities.insert(pos, move orig_be)
+            false
+        },
     }
 }
 
 priv fn mbed_parse_item(srv: ServerState, comp: xb_nbt.NbtCompound) -> xb_menu.ItemStack {
-    let st = pb_parse_item_stack(srv, comp)
-    if xb_menu.is_empty(st) {
-        return st
+    ip_stack_from_nbt(srv, comp, IP_MAX_COMPONENT_COUNT, true)
+}
+
+priv fn mbed_parse_item_tag(srv: ServerState, tag: view xb_nbt.NbtTag) -> xb_menu.ItemStack {
+    match tag {
+        .Compound(c) => mbed_parse_item(srv, c),
+        .String(id_name) => {
+            if id_name.is_empty() {
+                return xb_menu.ItemStack.empty()
+            }
+            let .Some(item_id) = resolve_item_id(srv, id_name) else {
+                return xb_menu.ItemStack.empty()
+            }
+            if item_id == 0u32 {
+                return xb_menu.ItemStack.empty()
+            }
+            menu_make_stack(srv, item_id, 1u8)
+        },
+        _ => xb_menu.ItemStack.empty(),
     }
-    xb_menu.extract_typed_item_components(mut st)
-    st
+}
+
+priv fn mbed_clear_slots(mut slots: Vec<xb_menu.ItemStack>) -> bool {
+    let had = false
+    for i in 0..slots.len() {
+        if !xb_menu.is_empty(slots[i]) {
+            xb_menu.clear_stack(mut slots[i])
+            had = true
+        }
+    }
+    had
+}
+
+priv fn mbed_clear_container_be(mut srv: ServerState, pos: xb_math.BlockPos) -> bool {
+    let be_opt = srv.stage6.block_entities.remove(pos)
+    let .Some(be) = be_opt else { return false }
+    let changed = false
+    match move be {
+        .Chest(c) => {
+            changed = mbed_clear_slots(mut c.slots)
+            srv.stage6.block_entities.insert(pos, xb_block_entities.BlockEntity.Chest(move c))
+        },
+        .Barrel(c) => {
+            changed = mbed_clear_slots(mut c.slots)
+            srv.stage6.block_entities.insert(pos, xb_block_entities.BlockEntity.Barrel(move c))
+        },
+        .ShulkerBox(c) => {
+            changed = mbed_clear_slots(mut c.slots)
+            srv.stage6.block_entities.insert(pos, xb_block_entities.BlockEntity.ShulkerBox(move c))
+        },
+        .Hopper(h) => {
+            changed = mbed_clear_slots(mut h.slots)
+            srv.stage6.block_entities.insert(pos, xb_block_entities.BlockEntity.Hopper(move h))
+        },
+        .Dispenser(d) => {
+            changed = mbed_clear_slots(mut d.slots)
+            srv.stage6.block_entities.insert(pos, xb_block_entities.BlockEntity.Dispenser(move d))
+        },
+        .Dropper(d) => {
+            changed = mbed_clear_slots(mut d.slots)
+            srv.stage6.block_entities.insert(pos, xb_block_entities.BlockEntity.Dropper(move d))
+        },
+        .Crafter(c) => {
+            changed = mbed_clear_slots(mut c.slots)
+            srv.stage6.block_entities.insert(pos, xb_block_entities.BlockEntity.Crafter(move c))
+        },
+        .ChiseledBookshelf(b) => {
+            changed = mbed_clear_slots(mut b.slots)
+            srv.stage6.block_entities.insert(pos, xb_block_entities.BlockEntity.ChiseledBookshelf(move b))
+        },
+        .Furnace(f) => {
+            if !xb_menu.is_empty(f.input) {
+                xb_menu.clear_stack(mut f.input)
+                changed = true
+            }
+            if !xb_menu.is_empty(f.fuel) {
+                xb_menu.clear_stack(mut f.fuel)
+                changed = true
+            }
+            if !xb_menu.is_empty(f.output) {
+                xb_menu.clear_stack(mut f.output)
+                changed = true
+            }
+            srv.stage6.block_entities.insert(pos, xb_block_entities.BlockEntity.Furnace(move f))
+        },
+        .Jukebox(j) => {
+            if !xb_menu.is_empty(j.record_item) {
+                xb_menu.clear_stack(mut j.record_item)
+                changed = true
+            }
+            srv.stage6.block_entities.insert(pos, xb_block_entities.BlockEntity.Jukebox(move j))
+        },
+        .BrewingStand(bs) => {
+            for i in 0..bs.bottles.len() {
+                if !xb_menu.is_empty(bs.bottles[i]) {
+                    xb_menu.clear_stack(mut bs.bottles[i])
+                    changed = true
+                }
+            }
+            if !xb_menu.is_empty(bs.ingredient) {
+                xb_menu.clear_stack(mut bs.ingredient)
+                changed = true
+            }
+            if !xb_menu.is_empty(bs.blaze_powder) {
+                xb_menu.clear_stack(mut bs.blaze_powder)
+                bs.blaze_powder_id = 0u32
+                changed = true
+            }
+            srv.stage6.block_entities.insert(pos, xb_block_entities.BlockEntity.BrewingStand(move bs))
+        },
+        .Campfire(cf) => {
+            changed = mbed_clear_slots(mut cf.items)
+            srv.stage6.block_entities.insert(pos, xb_block_entities.BlockEntity.Campfire(move cf))
+        },
+        other => {
+            srv.stage6.block_entities.insert(pos, move other)
+        },
+    }
+    changed
 }
 
 priv fn mbed_apply_container_component(
     mut srv: ServerState,
     pos: xb_math.BlockPos,
     list: xb_nbt.NbtList,
-) {
+) -> bool {
     let be_opt = srv.stage6.block_entities.remove(pos)
-    let .Some(be) = be_opt else { return }
+    let .Some(be) = be_opt else { return false }
+    let changed = false
     match move be {
         .Chest(c) => {
-            mbed_fill_container_slots(srv, mut c.slots, list)
+            changed = mbed_fill_container_slots(srv, mut c.slots, list)
             srv.stage6.block_entities.insert(pos, xb_block_entities.BlockEntity.Chest(move c))
         },
         .Barrel(c) => {
-            mbed_fill_container_slots(srv, mut c.slots, list)
+            changed = mbed_fill_container_slots(srv, mut c.slots, list)
             srv.stage6.block_entities.insert(pos, xb_block_entities.BlockEntity.Barrel(move c))
         },
         .ShulkerBox(c) => {
-            mbed_fill_container_slots(srv, mut c.slots, list)
+            changed = mbed_fill_container_slots(srv, mut c.slots, list)
             srv.stage6.block_entities.insert(pos, xb_block_entities.BlockEntity.ShulkerBox(move c))
         },
         .Hopper(h) => {
-            mbed_fill_container_slots(srv, mut h.slots, list)
+            changed = mbed_fill_container_slots(srv, mut h.slots, list)
             srv.stage6.block_entities.insert(pos, xb_block_entities.BlockEntity.Hopper(move h))
         },
         .Dispenser(d) => {
-            mbed_fill_container_slots(srv, mut d.slots, list)
+            changed = mbed_fill_container_slots(srv, mut d.slots, list)
             srv.stage6.block_entities.insert(pos, xb_block_entities.BlockEntity.Dispenser(move d))
         },
         .Dropper(d) => {
-            mbed_fill_container_slots(srv, mut d.slots, list)
+            changed = mbed_fill_container_slots(srv, mut d.slots, list)
             srv.stage6.block_entities.insert(pos, xb_block_entities.BlockEntity.Dropper(move d))
         },
         .Crafter(c) => {
-            mbed_fill_container_slots(srv, mut c.slots, list)
+            changed = mbed_fill_container_slots(srv, mut c.slots, list)
             srv.stage6.block_entities.insert(pos, xb_block_entities.BlockEntity.Crafter(move c))
         },
         .ChiseledBookshelf(b) => {
-            mbed_fill_container_slots(srv, mut b.slots, list)
+            changed = mbed_fill_container_slots(srv, mut b.slots, list)
             srv.stage6.block_entities.insert(pos, xb_block_entities.BlockEntity.ChiseledBookshelf(move b))
         },
         .Furnace(f) => {
+            let prev_in = xb_menu.clone_stack(f.input)
+            let prev_fuel = xb_menu.clone_stack(f.fuel)
+            let prev_out = xb_menu.clone_stack(f.output)
+            xb_menu.clear_stack(mut f.input)
+            xb_menu.clear_stack(mut f.fuel)
+            xb_menu.clear_stack(mut f.output)
             for i in 0..list.len() {
                 if list.get_compound(i) is .Some(entry) {
-                    let slot = entry.get_int("slot") ?? -1i32
-                    if entry.get_compound("item") is .Some(item_c) {
-                        let st = mbed_parse_item(srv, item_c)
+                    let .Some(slot) = mbed_container_slot(entry) else { continue }
+                    if entry.get_view("item") is .Some(it) {
+                        let st = mbed_parse_item_tag(srv, it)
                         if slot == 0 {
                             f.input = st
                         } else if slot == 1 {
@@ -104,32 +671,86 @@ priv fn mbed_apply_container_component(
                     }
                 }
             }
+            changed = !ip_stacks_equal(prev_in, f.input)
+                || !ip_stacks_equal(prev_fuel, f.fuel)
+                || !ip_stacks_equal(prev_out, f.output)
             srv.stage6.block_entities.insert(pos, xb_block_entities.BlockEntity.Furnace(move f))
         },
         .Jukebox(j) => {
+            let prev_rec = xb_menu.clone_stack(j.record_item)
+            xb_menu.clear_stack(mut j.record_item)
             for i in 0..list.len() {
                 if list.get_compound(i) is .Some(entry) {
-                    if entry.get_compound("item") is .Some(item_c) {
-                        j.record_item = mbed_parse_item(srv, item_c)
+                    let slot = mbed_container_slot(entry) ?? 0i32
+                    if slot == 0 {
+                        if entry.get_view("item") is .Some(it) {
+                            j.record_item = mbed_parse_item_tag(srv, it)
+                        }
                     }
                 }
             }
+            changed = !ip_stacks_equal(prev_rec, j.record_item)
             srv.stage6.block_entities.insert(pos, xb_block_entities.BlockEntity.Jukebox(move j))
+        },
+        .BrewingStand(bs) => {
+            let prev_b0 = xb_menu.clone_stack(bs.bottles[0])
+            let prev_b1 = xb_menu.clone_stack(bs.bottles[1])
+            let prev_b2 = xb_menu.clone_stack(bs.bottles[2])
+            let prev_ing = xb_menu.clone_stack(bs.ingredient)
+            let prev_bp = xb_menu.clone_stack(bs.blaze_powder)
+            for i in 0..bs.bottles.len() {
+                xb_menu.clear_stack(mut bs.bottles[i])
+            }
+            xb_menu.clear_stack(mut bs.ingredient)
+            xb_menu.clear_stack(mut bs.blaze_powder)
+            bs.blaze_powder_id = 0u32
+            for i in 0..list.len() {
+                if list.get_compound(i) is .Some(entry) {
+                    let .Some(slot) = mbed_container_slot(entry) else { continue }
+                    if entry.get_view("item") is .Some(it) {
+                        let st = mbed_parse_item_tag(srv, it)
+                        if slot >= 0 && slot < 3 && slot.to_u64() < bs.bottles.len() {
+                            bs.bottles[slot.to_u64()] = move st
+                        } else if slot == 3 {
+                            bs.ingredient = move st
+                        } else if slot == 4 {
+                            bs.blaze_powder_id = st.item_id
+                            bs.blaze_powder = move st
+                        }
+                    }
+                }
+            }
+            changed = !ip_stacks_equal(prev_b0, bs.bottles[0])
+                || !ip_stacks_equal(prev_b1, bs.bottles[1])
+                || !ip_stacks_equal(prev_b2, bs.bottles[2])
+                || !ip_stacks_equal(prev_ing, bs.ingredient)
+                || !ip_stacks_equal(prev_bp, bs.blaze_powder)
+            srv.stage6.block_entities.insert(pos, xb_block_entities.BlockEntity.BrewingStand(move bs))
+        },
+        .Campfire(cf) => {
+            changed = mbed_fill_container_slots(srv, mut cf.items, list)
+            srv.stage6.block_entities.insert(pos, xb_block_entities.BlockEntity.Campfire(move cf))
         },
         other => {
             srv.stage6.block_entities.insert(pos, move other)
         },
     }
+    changed
 }
 
 priv fn mbed_fill_container_slots(
     srv: ServerState,
     mut slots: Vec<xb_menu.ItemStack>,
     list: xb_nbt.NbtList,
-) {
+) -> bool {
+    let prev: Vec<xb_menu.ItemStack> = Vec.with_capacity(slots.len())
+    for i in 0..slots.len() {
+        prev.push(xb_menu.clone_stack(slots[i]))
+        xb_menu.clear_stack(mut slots[i])
+    }
     for i in 0..list.len() {
         if list.get_compound(i) is .Some(entry) {
-            let slot = entry.get_int("slot") ?? -1i32
+            let .Some(slot) = mbed_container_slot(entry) else { continue }
             if slot < 0 {
                 continue
             }
@@ -137,11 +758,57 @@ priv fn mbed_fill_container_slots(
             if slot_u >= slots.len() {
                 continue
             }
-            if entry.get_compound("item") is .Some(item_c) {
-                slots[slot_u] = mbed_parse_item(srv, item_c)
+            if entry.get_view("item") is .Some(it) {
+                slots[slot_u] = mbed_parse_item_tag(srv, it)
             }
         }
     }
+    let changed = false
+    for i in 0..slots.len() {
+        if !ip_stacks_equal(prev[i], slots[i]) {
+            changed = true
+            break
+        }
+    }
+    changed
+}
+
+priv fn mbed_extract_text_into(tag: view xb_nbt.NbtTag, depth: u32, mut out: std.text.Builder) {
+    if depth > 16u32 {
+        return
+    }
+    match tag {
+        .String(s) => out.push_str(s),
+        .Compound(c) => {
+            if c.get_view("text") is .Some(.String(t)) {
+                out.push_str(t)
+            }
+            if c.get_view("extra") is .Some(.List(extra)) {
+                for i in 0..extra.len() {
+                    if extra.get_view(i) is .Some(el) {
+                        mbed_extract_text_into(el, depth + 1u32, mut out)
+                    }
+                }
+            }
+        },
+        .List(items) => {
+            for i in 0..items.len() {
+                if items.get_view(i) is .Some(el) {
+                    mbed_extract_text_into(el, depth + 1u32, mut out)
+                }
+            }
+        },
+        _ => {},
+    }
+}
+
+priv fn mbed_extract_text(tag: xb_nbt.NbtTag) -> str {
+    if tag is .String(s) {
+        return s.clone()
+    }
+    let out = std.text.Builder.with_capacity(0u64)
+    mbed_extract_text_into(tag, 0u32, mut out)
+    out.finish()
 }
 
 /// Applies a block item's block-entity components to the freshly placed block
@@ -162,60 +829,124 @@ pub fn menu_apply_item_block_entity_data(
     if !has_be {
         return
     }
-    // Only blocks with a capable block entity consume these components.
-    let _ = block_name
-    // 1. `minecraft:block_entity_data` replaces/imposes full BE data.
-    if stack.components.get_compound("minecraft:block_entity_data") is .Some(bed) {
-        mbed_patch_be_nbt(mut srv, pos, bed)
+    let changed = false
+    let is_skull = block_name == "minecraft:skull"
+        || block_name == "skull"
+        || block_name.ends_with("_head")
+        || block_name.ends_with("_skull")
+    // 1. `minecraft:block_entity_data` applies when its `id` matches the placed BE.
+    if !stack.components.contains("!minecraft:block_entity_data") {
+        if stack.components.get_compound("minecraft:block_entity_data") is .Some(bed) {
+            if mbed_patch_be_nbt(mut srv, pos, bed, [], true) {
+                changed = true
+            }
+        }
     }
-    // 2. `minecraft:container`: slot contents.
-    if stack.components.get_list("minecraft:container") is .Some(cont) {
-        mbed_apply_container_component(mut srv, pos, cont)
+    // 2. `minecraft:container`: replaces all slot contents (clearing unspecified slots).
+    if stack.components.contains("!minecraft:container") {
+        if mbed_clear_container_be(mut srv, pos) {
+            changed = true
+        }
+    } else if stack.components.get_list("minecraft:container") is .Some(cont) {
+        if mbed_apply_container_component(mut srv, pos, cont) {
+            changed = true
+        }
     }
-    // 3. custom_name / lock / container_loot / pot_decorations.
+    // 3. Implicit BE components and explicit `!minecraft:*` / empty clears.
     let patch = xb_nbt.NbtCompound.new()
-    if stack.components.get_cloned("minecraft:custom_name") is .Some(tag) {
-        match tag {
-            .String(s) => patch.put_str("CustomName", s.clone()),
-            .Compound(c) => {
-                if c.get_str("text") is .Some(t) {
-                    patch.put_str("CustomName", t.clone())
-                }
-            },
-            _ => {},
+    let clears: Vec<str> = []
+    if stack.components.contains("!minecraft:custom_name") {
+        clears.push("CustomName")
+        clears.push("custom_name")
+    } else if stack.components.get_cloned("minecraft:custom_name") is .Some(tag) {
+        let txt = mbed_extract_text(tag)
+        if txt.is_empty() {
+            clears.push("CustomName")
+            clears.push("custom_name")
+        } else {
+            patch.put_str("CustomName", move txt)
         }
     }
-    if stack.components.get_cloned("minecraft:lock") is .Some(tag) {
-        match tag {
-            .String(s) => patch.put_str("lock", s.clone()),
-            .Compound(c) => {
-                if c.get_str("text") is .Some(t) {
-                    patch.put_str("lock", t.clone())
-                }
-            },
-            _ => {},
+    if stack.components.contains("!minecraft:lock") {
+        clears.push("lock")
+    } else if stack.components.get_cloned("minecraft:lock") is .Some(tag) {
+        let txt = mbed_extract_text(tag)
+        if txt.is_empty() {
+            clears.push("lock")
+        } else {
+            patch.put_str("lock", move txt)
         }
     }
-    if stack.components.get_compound("minecraft:container_loot") is .Some(cl) {
+    if stack.components.contains("!minecraft:container_loot") {
+        clears.push("LootTable")
+        clears.push("LootTableSeed")
+    } else if stack.components.get_compound("minecraft:container_loot") is .Some(cl) {
         if cl.get_str("loot_table") is .Some(lt) {
-            patch.put_str("LootTable", lt.clone())
+            if lt.is_empty() {
+                clears.push("LootTable")
+                clears.push("LootTableSeed")
+            } else {
+                patch.put_str("LootTable", lt.clone())
+                if cl.get_long("seed") is .Some(seed) {
+                    patch.put_long("LootTableSeed", seed)
+                } else {
+                    clears.push("LootTableSeed")
+                }
+            }
+        } else {
+            clears.push("LootTable")
+            clears.push("LootTableSeed")
         }
-        if cl.get_long("seed") is .Some(seed) {
-            patch.put_long("LootTableSeed", seed)
+    }
+    if stack.components.contains("!minecraft:pot_decorations") {
+        clears.push("sherds")
+    } else if stack.components.get_cloned("minecraft:pot_decorations") is .Some(tag) {
+        if (tag is .List(items) && items.is_empty()) || (tag is .Compound(fields) && fields.is_empty()) {
+            clears.push("sherds")
+        } else {
+            patch.insert("sherds", move tag)
         }
     }
-    if stack.components.get_cloned("minecraft:pot_decorations") is .Some(tag) {
-        patch.insert("sherds", move tag)
+    if stack.components.contains("!minecraft:banner_patterns") {
+        clears.push("patterns")
+        clears.push("Patterns")
+    } else if stack.components.get_cloned("minecraft:banner_patterns") is .Some(tag) {
+        if tag is .List(items) && items.is_empty() {
+            clears.push("patterns")
+            clears.push("Patterns")
+        } else {
+            clears.push("Patterns")
+            patch.insert("patterns", move tag)
+        }
     }
-    if stack.components.get_cloned("minecraft:banner_patterns") is .Some(tag) {
-        patch.insert("patterns", move tag)
+    if stack.components.contains("!minecraft:bees") {
+        clears.push("bees")
+    } else if stack.components.get_cloned("minecraft:bees") is .Some(tag) {
+        if tag is .List(items) && items.is_empty() {
+            clears.push("bees")
+        } else {
+            patch.insert("bees", move tag)
+        }
     }
-    if stack.components.get_cloned("minecraft:bees") is .Some(tag) {
-        patch.insert("bees", move tag)
+    if is_skull {
+        if stack.components.contains("!minecraft:profile") {
+            clears.push("profile")
+        } else if stack.components.get_cloned("minecraft:profile") is .Some(tag) {
+            patch.insert("profile", move tag)
+        }
+        if stack.components.contains("!minecraft:note_block_sound") {
+            clears.push("note_block_sound")
+        } else if stack.components.get_cloned("minecraft:note_block_sound") is .Some(tag) {
+            patch.insert("note_block_sound", move tag)
+        }
     }
-    if !patch.is_empty() {
-        mbed_patch_be_nbt(mut srv, pos, patch)
+    if !patch.is_empty() || !clears.is_empty() {
+        if mbed_patch_be_nbt(mut srv, pos, patch, clears.view_of(), false) {
+            changed = true
+        }
     }
-    stage6_mark_chunk_dirty(mut srv, pos.chunk_pos())
-    stage6_broadcast_be_at(mut srv, pos)
+    if changed {
+        stage6_mark_chunk_dirty(mut srv, pos.chunk_pos())
+        stage6_broadcast_be_at(mut srv, pos)
+    }
 }

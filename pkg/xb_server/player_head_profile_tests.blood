@@ -1,0 +1,367 @@
+/// End-to-end tests for skull block entities, typed profile enrichment via
+/// `s7_merge_block_entity_nbt`, Anvil save/load round-trips, and viewer sync
+/// (Overworld coalescing and Nether single-broadcast delivery).
+namespace xb_server
+
+priv fn ph_setup_server() -> (bool, ServerState) {
+    let srv = ServerState.minimal(ServerConfig.default())
+    let blocks_json = """
+    {"state_fields":["props","destroy_speed","explosion_resistance","light","light_damp","occludes","solid","blocks_motion","random_tick","air","replaceable","liquid","extra"],"shapes":[],"blocks":[{"name":"minecraft:air","id":0,"friction":0.6,"speed_factor":1.0,"jump_factor":1.0,"explosion_resistance":0.0,"bounce_restitution":0.0,"property_keys":[],"property_values":[],"state_min":0,"state_max":0,"default_state":0,"has_block_entity":false},{"name":"minecraft:stone","id":1,"item":"minecraft:stone","friction":0.6,"speed_factor":1.0,"jump_factor":1.0,"explosion_resistance":6.0,"bounce_restitution":0.0,"property_keys":[],"property_values":[],"state_min":1,"state_max":1,"default_state":1,"has_block_entity":false},{"name":"minecraft:player_head","id":2,"item":"minecraft:player_head","friction":0.6,"speed_factor":1.0,"jump_factor":1.0,"explosion_resistance":1.0,"bounce_restitution":0.0,"property_keys":[],"property_values":[],"state_min":2,"state_max":2,"default_state":2,"has_block_entity":true},{"name":"minecraft:player_wall_head","id":3,"item":"minecraft:player_head","friction":0.6,"speed_factor":1.0,"jump_factor":1.0,"explosion_resistance":1.0,"bounce_restitution":0.0,"property_keys":[],"property_values":[],"state_min":3,"state_max":3,"default_state":3,"has_block_entity":true},{"name":"minecraft:skeleton_skull","id":4,"item":"minecraft:skeleton_skull","friction":0.6,"speed_factor":1.0,"jump_factor":1.0,"explosion_resistance":1.0,"bounce_restitution":0.0,"property_keys":[],"property_values":[],"state_min":4,"state_max":4,"default_state":4,"has_block_entity":true},{"name":"minecraft:piston_head","id":5,"friction":0.6,"speed_factor":1.0,"jump_factor":1.0,"explosion_resistance":1.5,"bounce_restitution":0.0,"property_keys":[],"property_values":[],"state_min":5,"state_max":5,"default_state":5,"has_block_entity":false}],"states":[[[],0.0,0.0,0,0,false,false,false,false,true,true,false,0],[[],1.5,6.0,0,15,true,true,true,false,false,false,false,1],[[],1.0,1.0,0,0,false,false,true,false,false,false,false,2],[[],1.0,1.0,0,0,false,false,true,false,false,false,false,3],[[],1.0,1.0,0,0,false,false,true,false,false,false,false,4],[[],1.5,1.5,0,0,false,false,true,false,false,false,false,5]]}
+    """
+    let breg_opt: Option<xb_data.BlockRegistry> = try {
+        .Some(xb_data.BlockRegistry.parse(std.bytes.of_str(blocks_json).view_of(), "mem:blocks.json")?)
+    } catch {
+        err => { let _ = err; .None },
+    }
+    let .Some(breg) = move breg_opt else { return (false, move srv) }
+    let breg_view: Option<view xb_data.BlockRegistry> = .Some(breg)
+    srv.stage6 = Stage6State.new_seeded(breg_view, 0i64)
+    srv.block_registry = .Some(move breg)
+    (true, move srv)
+}
+
+priv fn ph_set_session_profile(
+    mut srv: ServerState,
+    conn_raw: u64,
+    uuid: xb_proto.Uuid,
+    move props: Vec<xb_proto.ProfileProperty>,
+) {
+    let .Some(s) = srv.sessions.remove(conn_raw) else {
+        assert(false)
+        return
+    }
+    s.uuid = uuid
+    s.properties = move props
+    srv.sessions.insert(conn_raw, move s)
+}
+
+priv fn ph_decode_be_packets(
+    frames: [Vec<u8>],
+) -> Vec<(xb_math.BlockPos, i32, xb_nbt.NbtCompound)> {
+    let out: Vec<(xb_math.BlockPos, i32, xb_nbt.NbtCompound)> = []
+    for i in 0..frames.len() {
+        let dec: Option<(xb_math.BlockPos, i32, xb_nbt.NbtCompound)> = try {
+            let (pid, r) = read_pkt_id(frames[i].view_of())?
+            if pid != PLAY_CB_BLOCK_ENTITY_DATA {
+                .None
+            } else {
+                let pos = r.read_position()?
+                let type_id = r.read_varint()?
+                let tag = r.read_nbt_network()?
+                .Some((pos, type_id, move tag))
+            }
+        } catch {
+            xb_proto.ProtoError.UnexpectedEof
+            | xb_proto.ProtoError.VarIntTooLong
+            | xb_proto.ProtoError.StringTooLong
+            | xb_proto.ProtoError.InvalidUtf8
+            | xb_proto.ProtoError.InvalidPacketId(_)
+            | xb_proto.ProtoError.PacketTooLarge
+            | xb_proto.ProtoError.DecompressError
+            | xb_proto.ProtoError.InvalidForwarding
+            | xb_proto.ProtoError.Nbt(_)
+            | xb_proto.ProtoError.InvalidData(_) => .None,
+        }
+        if dec is .Some(entry) {
+            out.push(move entry)
+        }
+    }
+    out
+}
+
+priv fn ph_assert_ada_profile(
+    comp: xb_nbt.NbtCompound,
+    expected_name: str,
+    expected_sig: Option<str>,
+    expected_val: str,
+) {
+    let prof_opt = comp.get_compound("profile")
+    assert(prof_opt.is_some())
+    let .Some(prof) = prof_opt else { return }
+    match prof.get_str("name") {
+        .Some(name) => assert(name == expected_name),
+        .None => assert(false),
+    }
+    let id_tag = prof.get_cloned("id")
+    assert(id_tag is .Some(.IntArray(_)))
+    let .Some(.IntArray(id_arr)) = id_tag else { return }
+    assert(id_arr.len() == 4u64)
+    assert(id_arr[0] == 0x01020304i32)
+    assert(id_arr[1] == 0x05060708i32)
+    assert(id_arr[2] == 0x11121314i32)
+    assert(id_arr[3] == 0x15161718i32)
+    let pl_opt = prof.get_list("properties")
+    assert(pl_opt.is_some())
+    let .Some(pl) = pl_opt else { return }
+    assert(pl.len() == 1u64)
+    let p0_opt = pl.get_compound(0u64)
+    assert(p0_opt.is_some())
+    let .Some(p0) = p0_opt else { return }
+    assert(p0.get_str("name") == .Some("textures"))
+    match p0.get_str("value") {
+        .Some(val) => assert(val == expected_val),
+        .None => assert(false),
+    }
+    match expected_sig {
+        .Some(sig) => {
+            match p0.get_str("signature") {
+                .Some(actual_sig) => assert(actual_sig == sig),
+                .None => assert(false),
+            }
+        },
+        .None => assert(!p0.contains("signature")),
+    }
+}
+
+test "skull registration excludes piston_head and overworld setblock merges saves and syncs enriched profile once" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let (ok, srv) = ph_setup_server()
+        assert(ok)
+        assert(s6_be_registry_name("minecraft:player_head") == "minecraft:skull")
+        assert(s6_be_registry_name("minecraft:player_wall_head") == "minecraft:skull")
+        assert(s6_be_registry_name("minecraft:skeleton_skull") == "minecraft:skull")
+        assert(s6_be_registry_name("minecraft:skeleton_wall_skull") == "minecraft:skull")
+        assert(s6_be_registry_name("minecraft:wither_skeleton_skull") == "minecraft:skull")
+        assert(s6_be_registry_name("minecraft:wither_skeleton_wall_skull") == "minecraft:skull")
+        assert(s6_be_registry_name("minecraft:zombie_head") == "minecraft:skull")
+        assert(s6_be_registry_name("minecraft:zombie_wall_head") == "minecraft:skull")
+        assert(s6_be_registry_name("minecraft:creeper_head") == "minecraft:skull")
+        assert(s6_be_registry_name("minecraft:creeper_wall_head") == "minecraft:skull")
+        assert(s6_be_registry_name("minecraft:dragon_head") == "minecraft:skull")
+        assert(s6_be_registry_name("minecraft:dragon_wall_head") == "minecraft:skull")
+        assert(s6_be_registry_name("minecraft:piglin_head") == "minecraft:skull")
+        assert(s6_be_registry_name("minecraft:piglin_wall_head") == "minecraft:skull")
+        assert(s6_be_registry_name("minecraft:piston_head") == "")
+
+        let ada = join_offline_player(mut srv, hub, "Ada")
+        let viewer = join_offline_player(mut srv, hub, "Viewer")
+        let uuid = xb_proto.Uuid.new(0x0102030405060708u64, 0x1112131415161718u64)
+        let props: Vec<xb_proto.ProfileProperty> = [xb_proto.ProfileProperty {
+            name: "textures",
+            value: "eyJ0ZXh0dXJlcyI6e319",
+            signature: .Some("sig123"),
+        }]
+        ph_set_session_profile(mut srv, ada.raw, uuid, move props)
+        let _ = drain_s2c(hub, viewer)
+
+        let pos = xb_math.BlockPos.new(2, 65, 3)
+        srv.pending_console_cmds.push(
+            .Command("setblock 2 65 3 minecraft:player_head{profile:{name:\"Ada\"},custom_name:\"Altar\",note_block_sound:\"minecraft:block.note_block.harp\"} keep"),
+        )
+        flush_pending_console_cmds(mut srv)
+
+        // Stored as typed BlockEntity.Skull with registry name minecraft:skull.
+        let stored_ok = match srv.stage6.block_entities.get_view(pos) {
+            .Some(.Skull(_)) => true,
+            _ => false,
+        }
+        assert(stored_ok)
+        if srv.stage6.block_entities.get_view(pos) is .Some(be) {
+            assert(be.registry_name() == "minecraft:skull")
+        }
+
+        // Overworld coalesces to a single PLAY_CB_BLOCK_ENTITY_DATA packet carrying enriched NBT.
+        stage6_flush_be_broadcasts(mut srv)
+        let packets = ph_decode_be_packets(drain_s2c(hub, viewer).view_of())
+        assert(packets.len() == 1u64)
+        assert(packets[0].0 == pos)
+        assert(packets[0].1 == 16i32)
+        ph_assert_ada_profile(packets[0].2, "Ada", .Some("sig123"), "eyJ0ZXh0dXJlcyI6e319")
+        assert(packets[0].2.get_str("custom_name") == .Some("Altar"))
+        assert(packets[0].2.get_str("note_block_sound") == .Some("minecraft:block.note_block.harp"))
+
+        // Anvil save -> unload -> reload preserves SkullBe profile, custom_name, and note_block_sound.
+        let cpos = pos.chunk_pos()
+        let exported = stage6_export_chunk_block_entities(srv, cpos, [])
+        assert(exported.len() == 1u64)
+        stage6_unload_chunk(mut srv, cpos)
+        assert(srv.stage6.block_entities.get_view(pos).is_none())
+        let unknown = stage6_import_chunk_block_entities(mut srv, .Overworld, cpos, exported.view_of())
+        assert(unknown.is_empty())
+        let reloaded_comp = s7_data_block_compound(srv, .Overworld, pos)
+        assert(reloaded_comp.get_str("id") == .Some("minecraft:skull"))
+        ph_assert_ada_profile(reloaded_comp, "Ada", .Some("sig123"), "eyJ0ZXh0dXJlcyI6e319")
+        assert(reloaded_comp.get_str("custom_name") == .Some("Altar"))
+        assert(reloaded_comp.get_str("note_block_sound") == .Some("minecraft:block.note_block.harp"))
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "nether wall head setblock sends single merged skull packet and survives roundtrip" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let (ok, srv) = ph_setup_server()
+        assert(ok)
+        let ada = join_offline_player(mut srv, hub, "Ada")
+        let viewer = join_offline_player(mut srv, hub, "Viewer")
+        let uuid = xb_proto.Uuid.new(0x0102030405060708u64, 0x1112131415161718u64)
+        let props: Vec<xb_proto.ProfileProperty> = [xb_proto.ProfileProperty {
+            name: "textures",
+            value: "eyJ0ZXh0dXJlcyI6e319",
+            signature: .Some("sig-nether"),
+        }]
+        ph_set_session_profile(mut srv, ada.raw, uuid, move props)
+
+        let cpos = xb_math.ChunkPos.new(0, 0)
+        let col = xb_world_core.ChunkColumn.empty(cpos, S10_NETHER_MIN_Y, S10_NETHER_SECTIONS, 0u32)
+        srv.stage10.nether_world.insert_chunk(move col)
+        srv.stage10.player_dims.insert(viewer.raw, .Nether)
+        s10_send_dim_chunks(mut srv, viewer, .Nether, 0.5, 0.5)
+        let _ = drain_s2c(hub, viewer)
+
+        let pos = xb_math.BlockPos.new(1, 65, 2)
+        let (reply, _) = handle_rcon_command(
+            mut srv,
+            "execute in minecraft:the_nether run setblock 1 65 2 minecraft:player_wall_head{profile:{name:\"Ada\"},custom_name:\"NetherAltar\",note_block_sound:\"minecraft:block.note_block.bass\"} keep",
+        )
+        assert(reply.starts_with("Changed the block"))
+
+        // Nether broadcasts immediately, exactly once, with the merged + enriched profile (no empty flash).
+        let packets = ph_decode_be_packets(drain_s2c(hub, viewer).view_of())
+        assert(packets.len() == 1u64)
+        assert(packets[0].0 == pos)
+        assert(packets[0].1 == 16i32)
+        ph_assert_ada_profile(packets[0].2, "Ada", .Some("sig-nether"), "eyJ0ZXh0dXJlcyI6e319")
+        assert(packets[0].2.get_str("custom_name") == .Some("NetherAltar"))
+        assert(packets[0].2.get_str("note_block_sound") == .Some("minecraft:block.note_block.bass"))
+
+        // Confirm Nether save/load round-trip preserves SkullBe intact.
+        let entered = dim_enter(mut srv, .Nether)
+        assert(entered)
+        let exported = stage6_export_chunk_block_entities(srv, cpos, [])
+        assert(exported.len() == 1u64)
+        stage6_unload_chunk(mut srv, cpos)
+        assert(srv.stage6.block_entities.get_view(pos).is_none())
+        let unknown = stage6_import_chunk_block_entities(mut srv, .Nether, cpos, exported.view_of())
+        assert(unknown.is_empty())
+        let reloaded_comp = s7_data_block_compound(srv, .Nether, pos)
+        ph_assert_ada_profile(reloaded_comp, "Ada", .Some("sig-nether"), "eyJ0ZXh0dXJlcyI6e319")
+        assert(reloaded_comp.get_str("custom_name") == .Some("NetherAltar"))
+        assert(reloaded_comp.get_str("note_block_sound") == .Some("minecraft:block.note_block.bass"))
+        dim_leave(mut srv)
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "typed skull merge preserves bare heads populated profiles masked owners textureless sessions and non-player skulls" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let (ok, srv) = ph_setup_server()
+        assert(ok)
+        let ada = join_offline_player(mut srv, hub, "Ada")
+        let _ = join_offline_player(mut srv, hub, "Bob")
+        let viewer = join_offline_player(mut srv, hub, "Viewer")
+        let ada_uuid = xb_proto.Uuid.new(0x1020304050607080u64, 0x0102030405060708u64)
+        let ada_props: Vec<xb_proto.ProfileProperty> = [xb_proto.ProfileProperty {
+            name: "textures",
+            value: "dGV4",
+            signature: .None,
+        }]
+        ph_set_session_profile(mut srv, ada.raw, ada_uuid, move ada_props)
+        let _ = drain_s2c(hub, viewer)
+
+        // 1. Bare player_head stays profile-free while keeping custom_name.
+        let bare_pos = xb_math.BlockPos.new(0, 65, 0)
+        let _ = handle_rcon_command(mut srv, "setblock 0 65 0 minecraft:player_head{custom_name:\"Bare\"} keep")
+        let bare_comp = s7_data_block_compound(srv, .Overworld, bare_pos)
+        assert(!bare_comp.contains("profile"))
+        assert(bare_comp.get_str("custom_name") == .Some("Bare"))
+
+        // 2. Populated profile is preserved verbatim without overwriting id/properties.
+        let pop_pos = xb_math.BlockPos.new(1, 65, 0)
+        let _ = handle_rcon_command(
+            mut srv,
+            "setblock 1 65 0 minecraft:player_head{profile:{id:[I;1,2,3,4],name:\"Ada\",properties:[]}} keep",
+        )
+        let pop_comp = s7_data_block_compound(srv, .Overworld, pop_pos)
+        let .Some(pop_prof) = pop_comp.get_compound("profile") else {
+            assert(false)
+            return
+        }
+        let .Some(.IntArray(pop_id)) = pop_prof.get_cloned("id") else {
+            assert(false)
+            return
+        }
+        assert(pop_id.len() == 4u64 && pop_id[0] == 1i32 && pop_id[3] == 4i32)
+        let .Some(pop_props) = pop_prof.get_list("properties") else {
+            assert(false)
+            return
+        }
+        assert(pop_props.is_empty())
+
+        // 3. Textureless online session Bob stays name-only (never id with empty properties).
+        let bob_pos = xb_math.BlockPos.new(2, 65, 0)
+        let _ = handle_rcon_command(mut srv, "setblock 2 65 0 minecraft:player_head{profile:{name:\"Bob\"}} keep")
+        let bob_comp = s7_data_block_compound(srv, .Overworld, bob_pos)
+        let .Some(bob_prof) = bob_comp.get_compound("profile") else {
+            assert(false)
+            return
+        }
+        assert(bob_prof.get_str("name") == .Some("Bob"))
+        assert(!bob_prof.contains("id"))
+        assert(!bob_prof.contains("properties"))
+
+        // 4. Non-player skeleton_skull does not enrich profile from Ada's session.
+        let skel_pos = xb_math.BlockPos.new(3, 65, 0)
+        let _ = handle_rcon_command(mut srv, "setblock 3 65 0 minecraft:skeleton_skull{profile:{name:\"Ada\"}} keep")
+        let skel_comp = s7_data_block_compound(srv, .Overworld, skel_pos)
+        let .Some(skel_prof) = skel_comp.get_compound("profile") else {
+            assert(false)
+            return
+        }
+        assert(skel_prof.get_str("name") == .Some("Ada"))
+        assert(!skel_prof.contains("id"))
+        assert(!skel_prof.contains("properties"))
+
+        // 5. Masked online owner Ada never leaks id or real skin textures via merge/sync.
+        let norm_uuid = normalize_uuid_key(ada_uuid.to_dashed_str())
+        let vmap: Map<str, xb_plugins.HostViewerProfileMask> = Map.new()
+        vmap.insert(xb_api.own_str(norm_uuid), xb_plugins.HostViewerProfileMask {
+            viewer: viewer.raw,
+            target_uuid: xb_api.own_str(norm_uuid),
+            display_name: xb_api.own_str("Hidden"),
+            skin_value: "",
+            skin_signature: "",
+        })
+        srv.hot_plugins.viewer_profile_masks.insert(viewer.raw, move vmap)
+        let masked_pos = xb_math.BlockPos.new(4, 65, 0)
+        let _ = handle_rcon_command(mut srv, "setblock 4 65 0 minecraft:player_head keep")
+        let masked_nbt = xb_nbt.NbtCompound.new()
+        let mp = xb_nbt.NbtCompound.new()
+        mp.put_str("name", "Ada")
+        masked_nbt.put_compound("profile", move mp)
+        assert(s7_merge_block_entity_nbt(mut srv, .Overworld, masked_pos, masked_nbt))
+        let masked_comp = s7_data_block_compound(srv, .Overworld, masked_pos)
+        let .Some(masked_prof) = masked_comp.get_compound("profile") else {
+            assert(false)
+            return
+        }
+        assert(masked_prof.get_str("name") == .Some("Ada"))
+        assert(!masked_prof.contains("id"))
+        assert(!masked_prof.contains("properties"))
+        stage6_flush_be_broadcasts(mut srv)
+        let pkts = ph_decode_be_packets(drain_s2c(hub, viewer).view_of())
+        let saw_masked = false
+        for i in 0..pkts.len() {
+            if pkts[i].0 == masked_pos {
+                saw_masked = true
+                let .Some(wp) = pkts[i].2.get_compound("profile") else {
+                    assert(false)
+                    return
+                }
+                assert(wp.get_str("name") == .Some("Ada"))
+                assert(!wp.contains("id"))
+                assert(!wp.contains("properties"))
+            }
+        }
+        assert(saw_masked)
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}

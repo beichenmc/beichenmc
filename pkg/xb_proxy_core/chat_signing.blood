@@ -1,0 +1,126 @@
+/// Native chat-signature stripping for `advanced.strip-chat-signing`:
+/// Login `enforces_secure_chat` flag, S2C PlayerChat -> DisguisedChat, DeleteChat drop,
+/// C2S Chat signature stripping, and signed command downgrade.
+namespace xb_proxy_core
+
+pub fn write_plain_text_component(mut out: std.bytes.Bytes, text: str, ver: i32) {
+    if ver >= 765 {
+        let n = text.len()
+        let cap = if n > 65535u64 { text.floor_char_boundary(65535u64) } else { n }
+        out.push_byte(8u8)
+        out.push_u16_be(cap.to_u16())
+        out.push_str(text[0..cap])
+    } else {
+        let json = "{\"text\":\"${json_escape(text)}\"}"
+        write_string(mut out, json)
+    }
+}
+
+pub fn strip_login_enforces_secure_chat(body: [u8]) -> Option<Vec<u8>> {
+    if body.len() == 0 {
+        return .None
+    }
+    if body[body.len() - 1] == 0u8 {
+        return .None
+    }
+    let out = copy_bytes(body)
+    out[out.len() - 1] = 0u8
+    .Some(out)
+}
+
+pub fn player_chat_to_disguised_chat(body: [u8], ver: i32) -> Option<Vec<u8>> {
+    let r = xb_via.Reader.new(body)
+    if ver >= 770 {
+        let _ = r.read_varint()?
+    }
+    let _ = r.read_uuid_bytes()?
+    let _ = r.read_varint()?
+    if r.read_bool()? {
+        let _ = r.read_bytes(256u64)?
+    }
+    let plain = r.read_str(32767u64)?
+    let _ = r.read_i64()?
+    let _ = r.read_i64()?
+    let n_prev = r.read_count(64u64)?
+    for _ in 0..n_prev.to_u64() {
+        let id_plus_1 = r.read_varint()?
+        if id_plus_1 == 0 {
+            let _ = r.read_bytes(256u64)?
+        }
+    }
+    let out = std.bytes.Bytes.with_capacity(body.len() + 16u64)
+    if r.read_bool()? {
+        xb_via.copy_text_nbt(mut r, mut out, ver.to_u32(), ver.to_u32())?
+    } else {
+        write_plain_text_component(mut out, plain, ver)
+    }
+    let filter_type = r.read_varint()?
+    if filter_type == 1 {
+        return .None
+    }
+    if filter_type == 2 {
+        if ver >= 777 {
+            let n = r.read_count(4_194_304u64)?
+            let _ = r.read_bytes(n.to_u64())?
+        } else {
+            let n_longs = r.read_count(1_048_576u64)?
+            let _ = r.read_bytes(n_longs.to_u64() * 8u64)?
+        }
+    } else if filter_type != 0 {
+        return .None
+    }
+    let rest = r.rest()
+    if rest.len() == 0 {
+        return .None
+    }
+    out.push_bytes(rest)
+    .Some(std.bytes.Bytes.into_vec(move out))
+}
+
+pub fn strip_serverbound_chat(body: [u8], ver: i32) -> Option<Vec<u8>> {
+    let r = xb_via.Reader.new(body)
+    let message = r.read_str(32767u64)?
+    let timestamp = r.read_i64()?
+    let _ = r.read_i64()?
+    if r.read_bool()? {
+        let _ = r.read_bytes(256u64)?
+    }
+    let _ = r.read_varint()?
+    let _ = r.read_bytes(3u64)?
+    if ver >= 770 {
+        let _ = r.read_u8()?
+    }
+    let out = std.bytes.Bytes.with_capacity(message.len() + 32u64)
+    write_string(mut out, message)
+    write_i64_be(mut out, timestamp)
+    write_i64_be(mut out, 0i64)
+    out.push_byte(0u8)
+    write_varint(mut out, 0)
+    out.push_byte(0u8)
+    out.push_byte(0u8)
+    out.push_byte(0u8)
+    if ver >= 770 {
+        out.push_byte(0u8)
+    }
+    .Some(std.bytes.Bytes.into_vec(move out))
+}
+
+pub fn signed_command_to_unsigned_body(body: [u8]) -> Option<Vec<u8>> {
+    let r = xb_via.Reader.new(body)
+    let command = r.read_str(32767u64)?
+    let out = std.bytes.Bytes.with_capacity(command.len() + 8u64)
+    write_string(mut out, command)
+    .Some(std.bytes.Bytes.into_vec(move out))
+}
+
+pub fn random_uuid_v4() -> Option<Vec<u8>> needs { xb_ossl.Ossl } {
+    let raw_opt = xb_ossl.random(16)
+    let .Some(raw) = raw_opt else { return .None }
+    if raw.len() != 16 {
+        return .None
+    }
+    let out = copy_bytes(raw.view_of())
+    out[6] = (out[6] & 0x0fu8) | 0x40u8
+    out[8] = (out[8] & 0x3fu8) | 0x80u8
+    .Some(out)
+}

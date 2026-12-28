@@ -1,0 +1,1685 @@
+/// Mounting, seat placement, synchronization and safe dismounts.
+namespace xb_server
+
+// ---------------------------------------------------------------------------
+// Vehicle mounting, dismounting, seat positions and packets
+// ---------------------------------------------------------------------------
+
+/// Enters `vdim` for vehicle/dismount world and block-entity reads while saving `phys_dim`.
+priv fn s8_veh_dim_enter(mut srv: ServerState, vdim: u8) -> (bool, u8, u8) {
+    let prev_phys = srv.stage8.phys_dim
+    let prev_active = srv.active_dim
+    srv.stage8.phys_dim = vdim
+    if vdim == prev_active {
+        return (false, prev_active, prev_phys)
+    }
+    if prev_active != 0u8 {
+        let _ = dim_suspend(mut srv)
+    }
+    let entered = if vdim != 0u8 { dim_enter(mut srv, dim_of_code(vdim)) } else { false }
+    (entered || prev_active != 0u8, prev_active, prev_phys)
+}
+
+/// Restores the active dimension and `phys_dim` saved by `s8_veh_dim_enter`.
+priv fn s8_veh_dim_leave(mut srv: ServerState, swapped: bool, prev_active: u8, prev_phys: u8) {
+    if swapped {
+        if srv.active_dim != 0u8 {
+            dim_leave(mut srv)
+        }
+        if prev_active != 0u8 {
+            dim_resume(mut srv, prev_active)
+        }
+    }
+    srv.stage8.phys_dim = prev_phys
+}
+
+/// Position and yaw of any live entity (player, mob, extra, orb or ground item).
+priv fn s8_entity_pos_yaw(srv: ServerState, eid: i32) -> Option<(f64, f64, f64, f32)> {
+    if find_conn_by_entity_id(srv, eid) is .Some(cid) {
+        if srv.sessions.get_view(cid) is .Some(s) {
+            if !s.vitals.dead {
+                return .Some((s.x, s.y, s.z, s.yaw))
+            }
+        }
+        return .None
+    }
+    let ueid = eid.cast_unsigned()
+    if srv.stage8.mobs.row_of(ueid) is .Some(row) {
+        let v = srv.stage8.mobs.hot.view_of()
+        if row < srv.stage8.mobs.hot.len() && v.alive[row] {
+            return .Some((v.x[row], v.y[row], v.z[row], v.yaw[row]))
+        }
+        return .None
+    }
+    for i in 0..srv.stage8.extras.len() {
+        let e = srv.stage8.extras[i]
+        if e.entity_id == eid && e.alive {
+            return .Some((e.x, e.y, e.z, e.yaw))
+        }
+    }
+    for i in 0..srv.stage8.xp_orbs.len() {
+        let o = srv.stage8.xp_orbs[i]
+        if o.entity_id == eid && o.alive {
+            return .Some((o.x, o.y, o.z, o.yaw))
+        }
+    }
+    if srv.entities.slot_by_entity_id(eid) is .Some(slot) {
+        let v = srv.entities.rows.view_of()
+        let idx = slot.to_u64()
+        if idx < srv.entities.rows.len() && v.alive[idx] {
+            return .Some((v.x[idx], v.y[idx], v.z[idx], v.yaw[idx]))
+        }
+    }
+    .None
+}
+
+priv fn s8_player_pose_height(s: Session) -> f64 {
+    let pose = compute_session_pose(s)
+    if pose == xb_proto.POSE_CROUCHING {
+        1.5
+    } else if pose == xb_proto.POSE_SLEEPING || pose == xb_proto.POSE_DYING {
+        0.2
+    } else {
+        1.8
+    }
+}
+
+priv fn s8_entity_height(srv: ServerState, eid: i32) -> f64 {
+    if find_conn_by_entity_id(srv, eid) is .Some(cid) {
+        if srv.sessions.get_view(cid) is .Some(s) {
+            return s8_player_pose_height(s)
+        }
+        return 1.8
+    }
+    let ueid = eid.cast_unsigned()
+    if srv.stage8.mobs.kind_of(ueid) is .Some(kind) {
+        if kind == .Boat || kind == .Minecart {
+            return s8_veh_dims(kind).1
+        }
+        return xb_mobs.mob_spec(kind).height
+    }
+    for i in 0..srv.stage8.extras.len() {
+        let e = srv.stage8.extras[i]
+        if e.entity_id == eid && e.alive {
+            if e.kind == S8_EXTRA_SLIME || e.kind == S8_EXTRA_MAGMA_CUBE {
+                return 0.52 * e.size.to_f64()
+            }
+            return 0.5
+        }
+    }
+    0.25
+}
+
+priv fn s8_entity_alive(srv: ServerState, eid: i32) -> bool {
+    if eid <= 0 {
+        return false
+    }
+    if find_conn_by_entity_id(srv, eid) is .Some(cid) {
+        if srv.sessions.get_view(cid) is .Some(s) {
+            return !s.vitals.dead
+        }
+        return false
+    }
+    let ueid = eid.cast_unsigned()
+    if srv.stage8.mobs.row_of(ueid) is .Some(row) {
+        let v = srv.stage8.mobs.hot.view_of()
+        return row < srv.stage8.mobs.hot.len() && v.alive[row]
+    }
+    for i in 0..srv.stage8.extras.len() {
+        if srv.stage8.extras[i].entity_id == eid {
+            return srv.stage8.extras[i].alive
+        }
+    }
+    for i in 0..srv.stage8.xp_orbs.len() {
+        if srv.stage8.xp_orbs[i].entity_id == eid {
+            return srv.stage8.xp_orbs[i].alive
+        }
+    }
+    if srv.entities.slot_by_entity_id(eid) is .Some(slot) {
+        let v = srv.entities.rows.view_of()
+        let idx = slot.to_u64()
+        return idx < srv.entities.rows.len() && v.alive[idx]
+    }
+    false
+}
+
+priv fn s8_passenger_index(srv: ServerState, vehicle_u: u32, passenger: i32) -> u64 {
+    match srv.stage8.vehicle_passengers.lookup(vehicle_u) {
+        .Some(list) => {
+            for i in 0..list.len() {
+                if list[i] == passenger {
+                    return i
+                }
+            }
+            0u64
+        },
+        .None => 0u64,
+    }
+}
+
+priv fn s8_vehicle_max_passengers(srv: ServerState, vehicle_u: u32) -> u64 {
+    if srv.stage8.mobs.kind_of(vehicle_u) is .Some(kind) {
+        if kind == .Boat {
+            let name = match srv.stage8.vehicle_kinds.lookup(vehicle_u) {
+                .Some(n) => n.clone(),
+                .None => "minecraft:boat",
+            }
+            if name.contains("chest_boat") || name.contains("chest_raft") {
+                return 1u64
+            }
+            return 2u64
+        }
+        if kind == .Camel || kind == .CamelHusk {
+            return 3u64
+        }
+        if kind == .HappyGhast {
+            return 4u64
+        }
+    }
+    1u64
+}
+
+priv fn s8_vehicle_can_add(srv: ServerState, vehicle_u: u32, passenger_u: u32) -> bool {
+    if vehicle_u == passenger_u || passenger_u == 0u32 {
+        return false
+    }
+    let cursor = vehicle_u
+    let steps: u64 = 0u64
+    while steps < 64u64 {
+        if srv.stage8.rider_vehicle.lookup(cursor.cast_signed()) is .Some(up) {
+            if up == passenger_u {
+                return false
+            }
+            cursor = up
+            steps += 1u64
+        } else {
+            steps = 64u64
+        }
+    }
+    if !s8_entity_alive(srv, vehicle_u.cast_signed()) {
+        return false
+    }
+    if find_conn_by_entity_id(srv, vehicle_u.cast_signed()) is .Some(vc) {
+        if srv.sessions.get_view(vc) is .Some(vs) {
+            if vs.vitals.dead || vs.vitals.gamemode == .Spectator {
+                return false
+            }
+        }
+    }
+    if find_conn_by_entity_id(srv, passenger_u.cast_signed()) is .Some(pc) {
+        if srv.spectate_targets.contains(pc) {
+            return false
+        }
+        if srv.sessions.get_view(pc) is .Some(ps) {
+            if ps.vitals.dead || ps.vitals.gamemode == .Spectator {
+                return false
+            }
+        }
+    }
+    let vdim = s8_entity_dim_u8(srv, vehicle_u.cast_signed())
+    let pdim = s8_entity_dim_u8(srv, passenger_u.cast_signed())
+    if vdim != pdim {
+        return false
+    }
+    if srv.stage8.mobs.kind_of(vehicle_u) is .Some(kind) {
+        let adult_only = kind == .Horse || kind == .Donkey || kind == .Mule || kind == .SkeletonHorse
+            || kind == .ZombieHorse || kind == .Llama || kind == .TraderLlama
+            || kind == .Camel || kind == .CamelHusk || kind == .HappyGhast
+        if adult_only {
+            let .Some(row) = srv.stage8.mobs.row_of(vehicle_u) else { return false }
+            let v = srv.stage8.mobs.hot.view_of()
+            if row >= srv.stage8.mobs.hot.len() || !v.alive[row] || v.age_ticks[row] < 0 {
+                return false
+            }
+        }
+        if kind == .Boat {
+            let .Some(vpos) = s8_entity_pos_yaw(srv, vehicle_u.cast_signed()) else { return false }
+            let spec = xb_mobs.mob_spec(kind)
+            let bx = xb_math.floor_f64(vpos.0)
+            let by = xb_math.floor_f64(vpos.1 + spec.height * 0.9)
+            let bz = xb_math.floor_f64(vpos.2)
+            if s8_dim_is_water(srv, vdim, bx, by, bz) {
+                return false
+            }
+        }
+    }
+    let cur = s8_veh_live_passenger_count(srv, vehicle_u)
+    cur < s8_vehicle_max_passengers(srv, vehicle_u)
+}
+
+/// `Entity.positionRider` feet position for a passenger seat.
+priv fn s8_vehicle_seat_pos(srv: ServerState, vehicle: i32, passenger: i32, index: u64, count: u64) -> (f64, f64, f64) {
+    let .Some(vpos) = s8_entity_pos_yaw(srv, vehicle) else { return (0.0, 0.0, 0.0) }
+    let ueid = vehicle.cast_unsigned()
+    let passenger_u = passenger.cast_unsigned()
+    if srv.stage8.mobs.kind_of(ueid) is .Some(kind) {
+        let spec = xb_mobs.mob_spec(kind)
+        let vname = match srv.stage8.vehicle_kinds.lookup(ueid) {
+            .Some(n) => n.clone(),
+            .None => if kind == .Boat { "minecraft:boat" } else { spec.registry_name.clone() },
+        }
+        let is_animal = match srv.stage8.mobs.kind_of(passenger_u) {
+            .Some(pk) => xb_mobs.kind_is_animal(pk),
+            .None => false,
+        }
+        let off = xb_mobs.passenger_seat_offset(kind, vname, spec.height, vpos.3, index, count, is_animal)
+        return (vpos.0 + off.0, vpos.1 + off.1, vpos.2 + off.2)
+    }
+    let h = s8_entity_height(srv, vehicle)
+    (vpos.0, vpos.1 + h, vpos.2)
+}
+
+/// Returns true when `pid` may appear in `SetPassengers` sent to `viewer_conn`.
+/// The viewer always sees itself; every other rider must already be tracked and,
+/// for players, currently visible (never leaking vanished or spectator riders).
+priv fn s8_passenger_visible_to(
+    srv: ServerState,
+    viewer_conn: u64,
+    viewer_eid: i32,
+    pid: i32,
+) -> bool {
+    if pid == viewer_eid {
+        return true
+    }
+    if !tr_is_tracked(srv, viewer_conn, pid) {
+        return false
+    }
+    if find_conn_by_entity_id(srv, pid) is .Some(pc) {
+        return tr_player_visible_to_conn(srv, viewer_conn, pc)
+    }
+    true
+}
+
+priv fn s8_visible_passenger_ids(
+    srv: ServerState,
+    viewer_conn: u64,
+    viewer_eid: i32,
+    ueid: u32,
+) -> Vec<i32> {
+    let ids: Vec<i32> = Vec.new()
+    if srv.stage8.vehicle_passengers.get_view(ueid) is .Some(l) {
+        for i in 0..l.len() {
+            let pid = l[i]
+            if s8_veh_passenger_live(srv, ueid, pid)
+                && s8_passenger_visible_to(srv, viewer_conn, viewer_eid, pid)
+            {
+                ids.push(pid)
+            }
+        }
+    }
+    ids
+}
+
+priv fn s8_send_set_passengers_to(mut srv: ServerState, conn_id: xb_net.ConnId, ueid: u32) needs { xb_net.NetTransport } {
+    let viewer_eid = match srv.sessions.get_view(conn_id.raw) {
+        .Some(s) => s.entity_id,
+        .None => -1i32,
+    }
+    let ids = s8_visible_passenger_ids(srv, conn_id.raw, viewer_eid, ueid)
+    if ids.is_empty() {
+        return
+    }
+    srv.writer.clear()
+    xb_proto.SetPassengers {
+        vehicle_id: ueid.cast_signed(),
+        passenger_ids: move ids,
+    }.encode(mut srv.writer)
+    let _ = send_packet_from_writer(mut srv, conn_id, xb_proto.PLAY_CB_SET_PASSENGERS)
+}
+
+priv fn s8_send_vehicle_metadata_passengers_for(
+    mut srv: ServerState,
+    ueid: u32,
+    self_eid: i32,
+) needs { xb_net.NetTransport } {
+    if srv.play_conns.is_empty() {
+        return
+    }
+    let veh_eid = ueid.cast_signed()
+    if !s8_entity_alive(srv, veh_eid) {
+        return
+    }
+    let veh_conn_opt = find_conn_by_entity_id(srv, veh_eid)
+    let self_conn_opt: Option<u64> = if self_eid > 0i32 && self_eid != veh_eid {
+        find_conn_by_entity_id(srv, self_eid)
+    } else {
+        .None
+    }
+    let is_mount_of_self = self_eid > 0i32 && srv.stage8.rider_vehicle.lookup(self_eid) == .Some(ueid)
+    let conns = snapshot_play_conns(srv)
+    for i in 0..conns.len() {
+        let cid = conns[i]
+        // Players never track themselves: for a player-mounted vehicle, deliver
+        // directly to the owner and to a distinct player rider when untracked.
+        let is_owner = veh_conn_opt == .Some(cid)
+        let is_player_veh_rider = veh_conn_opt.is_some() && self_conn_opt == .Some(cid)
+        let tracked_veh = tr_is_tracked(srv, cid, veh_eid)
+        if !tracked_veh && !is_owner && !is_player_veh_rider {
+            continue
+        }
+        if !is_owner {
+            if veh_conn_opt is .Some(vc) {
+                if !tr_player_visible_to_conn(srv, cid, vc) {
+                    continue
+                }
+            }
+        }
+        // Skip unrelated observers when the sole changed rider is untracked by them,
+        // avoiding private rider timing leaks and unsolicited empty SetPassengers.
+        if self_eid > 0i32 && !is_owner && self_conn_opt != .Some(cid) && self_eid != veh_eid {
+            if !tr_is_tracked(srv, cid, self_eid) {
+                continue
+            }
+        }
+        let viewer_eid = match srv.sessions.get_view(cid) {
+            .Some(s) => s.entity_id,
+            .None => -1i32,
+        }
+        let ids = s8_visible_passenger_ids(srv, cid, viewer_eid, ueid)
+        if is_owner && is_mount_of_self && ids.is_empty() {
+            continue
+        }
+        srv.writer.clear()
+        xb_proto.SetPassengers {
+            vehicle_id: veh_eid,
+            passenger_ids: move ids,
+        }.encode(mut srv.writer)
+        let _ = send_packet_from_writer(mut srv, xb_net.ConnId { raw: cid }, xb_proto.PLAY_CB_SET_PASSENGERS)
+    }
+}
+
+priv fn s8_send_vehicle_metadata_passengers(mut srv: ServerState, ueid: u32) needs { xb_net.NetTransport } {
+    s8_send_vehicle_metadata_passengers_for(mut srv, ueid, 0i32)
+}
+
+priv fn s8_flush_dirty_passengers(mut srv: ServerState) needs { xb_net.NetTransport } {
+    if srv.stage8.dirty_passenger_vehicles.is_empty() {
+        return
+    }
+    let list = std.mem.replace(mut srv.stage8.dirty_passenger_vehicles, [])
+    for i in 0..list.len() {
+        let vid = list[i]
+        let seen = false
+        for j in 0..i {
+            if list[j] == vid {
+                seen = true
+            }
+        }
+        if !seen && s8_entity_alive(srv, vid.cast_signed()) {
+            s8_send_vehicle_metadata_passengers(mut srv, vid)
+        }
+    }
+    list.clear()
+    srv.stage8.dirty_passenger_vehicles = move list
+}
+
+/// Places a rider at its vehicle's seat. Players are teleported only when moved or on mount.
+priv fn s8_position_rider(
+    mut srv: ServerState,
+    passenger: i32,
+    vehicle: i32,
+    index: u64,
+    count: u64,
+    teleport_player: bool,
+) needs { xb_net.NetTransport } {
+    let seat = s8_vehicle_seat_pos(srv, vehicle, passenger, index, count)
+    if find_conn_by_entity_id(srv, passenger) is .Some(conn_raw) {
+        let have = false
+        let yaw0: f32 = 0.0f32
+        if srv.sessions.get_view(conn_raw) is .Some(s) {
+            yaw0 = s.yaw
+            have = true
+        }
+        if !have {
+            return
+        }
+        let yaw = yaw0
+        let nyaw = yaw
+        if srv.stage8.mobs.kind_of(vehicle.cast_unsigned()) is .Some(.Boat) {
+            if s8_entity_pos_yaw(srv, vehicle) is .Some(vp) {
+                let diff = xb_math.wrap_degrees_f32(yaw - vp.3)
+                let target = if diff < -105.0f32 {
+                    -105.0f32
+                } else if diff > 105.0f32 {
+                    105.0f32
+                } else {
+                    diff
+                }
+                nyaw = yaw + target - diff
+            }
+        }
+        let .Some(s) = srv.sessions.remove(conn_raw) else { return }
+        let pitch = s.pitch
+        if teleport_player {
+            s8_teleport_session(mut srv, mut s, seat.0, seat.1, seat.2, nyaw, pitch, S8_MOUNT_RELATIVES)
+        } else {
+            s.x = seat.0
+            s.y = seat.1
+            s.z = seat.2
+            s.yaw = nyaw
+            s.vel_x = 0.0
+            s.vel_y = 0.0
+            s.vel_z = 0.0
+            s.vx_horiz = 0.0
+            s.vz_horiz = 0.0
+            s.on_ground = false
+            sync_session_to_entity_table(mut srv, s)
+        }
+        srv.sessions.insert(conn_raw, move s)
+        return
+    }
+    let pu = passenger.cast_unsigned()
+    if srv.stage8.mobs.row_of(pu) is .Some(row) {
+        if row < srv.stage8.mobs.hot.len() {
+            let v = srv.stage8.mobs.hot.view_of_mut()
+            v.x[row] = seat.0
+            v.y[row] = seat.1
+            v.z[row] = seat.2
+            v.vx[row] = 0.0
+            v.vy[row] = 0.0
+            v.vz[row] = 0.0
+        }
+        return
+    }
+    for i in 0..srv.stage8.extras.len() {
+        if srv.stage8.extras[i].entity_id == passenger && srv.stage8.extras[i].alive {
+            srv.stage8.extras[i].x = seat.0
+            srv.stage8.extras[i].y = seat.1
+            srv.stage8.extras[i].z = seat.2
+            srv.stage8.extras[i].vx = 0.0
+            srv.stage8.extras[i].vy = 0.0
+            srv.stage8.extras[i].vz = 0.0
+            return
+        }
+    }
+    for i in 0..srv.stage8.xp_orbs.len() {
+        if srv.stage8.xp_orbs[i].entity_id == passenger && srv.stage8.xp_orbs[i].alive {
+            srv.stage8.xp_orbs[i].x = seat.0
+            srv.stage8.xp_orbs[i].y = seat.1
+            srv.stage8.xp_orbs[i].z = seat.2
+            srv.stage8.xp_orbs[i].vx = 0.0
+            srv.stage8.xp_orbs[i].vy = 0.0
+            srv.stage8.xp_orbs[i].vz = 0.0
+            return
+        }
+    }
+    if srv.entities.slot_by_entity_id(passenger) is .Some(slot) {
+        if srv.entities.handle_of_slot(slot) is .Some(h) {
+            let _ = srv.entities.set_pose(h, seat.0, seat.1, seat.2, 0.0f32, 0.0f32, false)
+        }
+        let _ = srv.spatial.update(slot, seat.0, seat.2)
+    }
+}
+
+/// Mounts any entity onto any live entity (`Entity.startRiding` / `positionRider`).
+pub fn s8_mount_entity(
+    mut srv: ServerState,
+    passenger: i32,
+    vehicle: i32,
+) -> bool needs { xb_net.NetTransport } {
+    if passenger <= 0 || vehicle <= 0 || passenger == vehicle {
+        return false
+    }
+    let ueid = vehicle.cast_unsigned()
+    if srv.stage8.rider_vehicle.lookup(passenger) is .Some(cur) {
+        if cur == ueid {
+            return true
+        }
+    }
+    if !s8_vehicle_can_add(srv, ueid, passenger.cast_unsigned()) {
+        return false
+    }
+    if srv.stage8.rider_vehicle.lookup(passenger).is_some() {
+        let _ = s8_dismount_entity(mut srv, passenger, true, true)
+    }
+    let peid_u = passenger.cast_unsigned()
+    let is_player = find_conn_by_entity_id(srv, passenger).is_some()
+    let old_list: Vec<i32> = match srv.stage8.vehicle_passengers.remove(ueid) {
+        .Some(l) => move l,
+        .None => Vec.new(),
+    }
+    let list: Vec<i32> = Vec.with_capacity(old_list.len() + 1u64)
+    let put_first = is_player && !old_list.is_empty() && find_conn_by_entity_id(srv, old_list[0]).is_none()
+    if put_first {
+        list.push(passenger)
+        for i in 0..old_list.len() {
+            list.push(old_list[i])
+        }
+    } else {
+        for i in 0..old_list.len() {
+            list.push(old_list[i])
+        }
+        list.push(passenger)
+    }
+    srv.stage8.vehicle_passengers.insert(ueid, move list)
+    srv.stage8.rider_vehicle.insert(passenger, ueid)
+    if srv.stage8.mobs.contains(peid_u) {
+        let _ = xb_mobs.mount_vehicle(mut srv.stage8.mobs, peid_u, ueid)
+        if srv.stage8.mobs.row_of(peid_u) is .Some(row) {
+            if row < srv.stage8.mobs.hot.len() {
+                let v = srv.stage8.mobs.hot.view_of_mut()
+                v.vx[row] = 0.0
+                v.vy[row] = 0.0
+                v.vz[row] = 0.0
+            }
+        }
+    } else if is_player {
+        let _ = srv.stage8.player_input.remove(passenger)
+    }
+    let _ = srv.stage8.player_vehicle_last_good.remove(passenger)
+    let idx = s8_passenger_index(srv, ueid, passenger)
+    let count = match srv.stage8.vehicle_passengers.lookup(ueid) {
+        .Some(l) => l.len(),
+        .None => 0u64,
+    }
+    s8_send_vehicle_metadata_passengers_for(mut srv, ueid, passenger)
+    s8_position_rider(mut srv, passenger, vehicle, idx, count, true)
+    if is_player {
+        if s8_entity_pos_yaw(srv, vehicle) is .Some(vp) {
+            srv.stage8.player_vehicle_last_good.insert(passenger, (vp.0, vp.1, vp.2))
+        }
+    }
+    if s8_entity_pos_yaw(srv, vehicle) is .Some(vp) {
+        let vdim = s8_entity_dim_u8(srv, vehicle)
+        game_event_dispatch(mut srv, vdim, GE_ENTITY_MOUNT, vp.0, vp.1, vp.2, passenger)
+    }
+    tr_note_relationship_change(mut srv, vehicle)
+    true
+}
+
+/// Sets a loaded passenger's position without sending packets.
+priv fn s8_set_entity_pos(mut srv: ServerState, passenger: i32, x: f64, y: f64, z: f64) {
+    let pu = passenger.cast_unsigned()
+    if srv.stage8.mobs.row_of(pu) is .Some(row) {
+        if row < srv.stage8.mobs.hot.len() {
+            let v = srv.stage8.mobs.hot.view_of_mut()
+            v.x[row] = x
+            v.y[row] = y
+            v.z[row] = z
+            v.vx[row] = 0.0
+            v.vy[row] = 0.0
+            v.vz[row] = 0.0
+        }
+        return
+    }
+    for i in 0..srv.stage8.extras.len() {
+        if srv.stage8.extras[i].entity_id == passenger && srv.stage8.extras[i].alive {
+            srv.stage8.extras[i].x = x
+            srv.stage8.extras[i].y = y
+            srv.stage8.extras[i].z = z
+            srv.stage8.extras[i].vx = 0.0
+            srv.stage8.extras[i].vy = 0.0
+            srv.stage8.extras[i].vz = 0.0
+            return
+        }
+    }
+    for i in 0..srv.stage8.xp_orbs.len() {
+        if srv.stage8.xp_orbs[i].entity_id == passenger && srv.stage8.xp_orbs[i].alive {
+            srv.stage8.xp_orbs[i].x = x
+            srv.stage8.xp_orbs[i].y = y
+            srv.stage8.xp_orbs[i].z = z
+            srv.stage8.xp_orbs[i].vx = 0.0
+            srv.stage8.xp_orbs[i].vy = 0.0
+            srv.stage8.xp_orbs[i].vz = 0.0
+            return
+        }
+    }
+    if srv.entities.slot_by_entity_id(passenger) is .Some(slot) {
+        if srv.entities.handle_of_slot(slot) is .Some(h) {
+            let _ = srv.entities.set_pose(h, x, y, z, 0.0f32, 0.0f32, false)
+        }
+        let _ = srv.spatial.update(slot, x, z)
+    }
+}
+
+/// Mounts a loaded entity tree (`Passengers`) without sending packets.
+pub fn s8_mount_entity_loaded(mut srv: ServerState, passenger: i32, vehicle: i32) -> bool {
+    if passenger <= 0 || vehicle <= 0 || passenger == vehicle {
+        return false
+    }
+    let ueid = vehicle.cast_unsigned()
+    if srv.stage8.rider_vehicle.lookup(passenger).is_some() {
+        return false
+    }
+    if !s8_vehicle_can_add(srv, ueid, passenger.cast_unsigned()) {
+        return false
+    }
+    let peid_u = passenger.cast_unsigned()
+    let old_list: Vec<i32> = match srv.stage8.vehicle_passengers.remove(ueid) {
+        .Some(l) => move l,
+        .None => Vec.new(),
+    }
+    let list: Vec<i32> = Vec.with_capacity(old_list.len() + 1u64)
+    for i in 0..old_list.len() {
+        list.push(old_list[i])
+    }
+    list.push(passenger)
+    srv.stage8.vehicle_passengers.insert(ueid, move list)
+    srv.stage8.rider_vehicle.insert(passenger, ueid)
+    if srv.stage8.mobs.contains(peid_u) {
+        let _ = xb_mobs.mount_vehicle(mut srv.stage8.mobs, peid_u, ueid)
+        if srv.stage8.mobs.row_of(peid_u) is .Some(row) {
+            if row < srv.stage8.mobs.hot.len() {
+                let v = srv.stage8.mobs.hot.view_of_mut()
+                v.vx[row] = 0.0
+                v.vy[row] = 0.0
+                v.vz[row] = 0.0
+            }
+        }
+    }
+    // The saved position stays until the first tick seats the passenger.
+    true
+}
+
+/// Dismounts `passenger` from whatever vehicle it rides.
+priv fn s8_dismount_entity(
+    mut srv: ServerState,
+    passenger: i32,
+    relocate: bool,
+    send_packet: bool,
+) -> bool needs { xb_net.NetTransport } {
+    let .Some(vid) = srv.stage8.rider_vehicle.remove(passenger) else { return false }
+    let vid_i = vid.cast_signed()
+    let veh_alive = s8_entity_alive(srv, vid_i)
+    let veh_pos_opt = s8_entity_pos_yaw(srv, vid_i)
+    let vdim = s8_entity_dim_u8(srv, vid_i)
+    let _ = xb_mobs.dismount_vehicle(mut srv.stage8.mobs, passenger.cast_unsigned())
+    if veh_pos_opt is .Some(vp) {
+        game_event_dispatch(mut srv, vdim, GE_ENTITY_DISMOUNT, vp.0, vp.1, vp.2, passenger)
+    }
+    if srv.stage8.vehicle_passengers.remove(vid) is .Some(list) {
+        let nl: Vec<i32> = Vec.with_capacity(list.len())
+        for i in 0..list.len() {
+            if list[i] != passenger {
+                nl.push(list[i])
+            }
+        }
+        if !nl.is_empty() {
+            srv.stage8.vehicle_passengers.insert(vid, move nl)
+        }
+    }
+    let _ = srv.stage8.player_vehicle_last_good.remove(passenger)
+    if send_packet {
+        s8_send_vehicle_metadata_passengers_for(mut srv, vid, passenger)
+    }
+    if relocate {
+        let pyaw: f32 = 0.0f32
+        let ppos_y: f64 = 0.0
+        let ppos_x: f64 = 0.0
+        let ppos_z: f64 = 0.0
+        let is_player = find_conn_by_entity_id(srv, passenger).is_some()
+        let is_living_mob = match srv.stage8.mobs.kind_of(passenger.cast_unsigned()) {
+            .Some(pk) => pk != .Boat && pk != .Minecart,
+            .None => false,
+        }
+        if is_player {
+            if find_conn_by_entity_id(srv, passenger) is .Some(conn_raw) {
+                if srv.sessions.get_view(conn_raw) is .Some(ps) {
+                    pyaw = ps.yaw
+                    ppos_x = ps.x
+                    ppos_y = ps.y
+                    ppos_z = ps.z
+                }
+            }
+        } else if srv.stage8.mobs.row_of(passenger.cast_unsigned()) is .Some(row) {
+            let v = srv.stage8.mobs.hot.view_of()
+            if row < srv.stage8.mobs.hot.len() {
+                pyaw = v.yaw[row]
+                ppos_x = v.x[row]
+                ppos_y = v.y[row]
+                ppos_z = v.z[row]
+            }
+        }
+        // Non-living passengers (boats, minecarts, extras, orbs, items) stop riding in place.
+        if !is_player && !is_living_mob {
+            return true
+        }
+        let kind_opt = srv.stage8.mobs.kind_of(vid)
+        let (dim_swapped, prev_active, prev_phys) = s8_veh_dim_enter(mut srv, vdim)
+        let veh_in_portal = match veh_pos_opt {
+            .Some(vp) => s8_dim_is_portal(srv, vdim, xb_math.floor_f64(vp.0), xb_math.floor_f64(vp.1), xb_math.floor_f64(vp.2)),
+            .None => false,
+        }
+        let loc = if !veh_alive || veh_in_portal {
+            let base_y = match veh_pos_opt {
+                .Some(vp) => vp.1,
+                .None => ppos_y,
+            }
+            let target_y = std.f64.max(ppos_y, base_y)
+            let p_h = if is_player {
+                1.8
+            } else if srv.stage8.mobs.kind_of(passenger.cast_unsigned()) is .Some(mk) {
+                xb_mobs.mob_spec(mk).height
+            } else {
+                1.8
+            }
+            let p_hw = if is_player {
+                0.3
+            } else if srv.stage8.mobs.kind_of(passenger.cast_unsigned()) is .Some(mk) {
+                xb_mobs.mob_spec(mk).width * 0.5
+            } else {
+                0.3
+            }
+            let cand_box = xb_math.Aabb.new(ppos_x - p_hw, target_y, ppos_z - p_hw, ppos_x + p_hw, target_y + p_h, ppos_z + p_hw)
+            if s8_can_dismount_to_dim(srv, vdim, cand_box) {
+                (ppos_x, target_y, ppos_z)
+            } else {
+                let low_box = xb_math.Aabb.new(ppos_x - p_hw, base_y, ppos_z - p_hw, ppos_x + p_hw, base_y + p_h, ppos_z + p_hw)
+                if s8_can_dismount_to_dim(srv, vdim, low_box) {
+                    (ppos_x, base_y, ppos_z)
+                } else {
+                    (ppos_x, target_y, ppos_z)
+                }
+            }
+        } else {
+            s8_dismount_location_for_passenger(srv, vid, kind_opt, passenger, pyaw, vdim)
+        }
+        s8_veh_dim_leave(mut srv, dim_swapped, prev_active, prev_phys)
+        if is_player {
+            if find_conn_by_entity_id(srv, passenger) is .Some(conn_raw) {
+                if srv.sessions.remove(conn_raw) is .Some(s) {
+                    let pitch = s.pitch
+                    s8_teleport_session(mut srv, mut s, loc.0, loc.1, loc.2, pyaw, pitch, S8_DISMOUNT_RELATIVES)
+                    srv.sessions.insert(conn_raw, move s)
+                }
+            }
+        } else {
+            let pu = passenger.cast_unsigned()
+            if srv.stage8.mobs.row_of(pu) is .Some(row) {
+                if row < srv.stage8.mobs.hot.len() {
+                    let v = srv.stage8.mobs.hot.view_of_mut()
+                    v.x[row] = loc.0
+                    v.y[row] = loc.1
+                    v.z[row] = loc.2
+                    v.vx[row] = 0.0
+                    v.vy[row] = 0.0
+                    v.vz[row] = 0.0
+                    v.on_ground[row] = false
+                }
+            }
+        }
+    }
+    true
+}
+
+/// Per-tick `Entity.rideTick`: prunes stale links, seats every rider on its
+/// vehicle and delivers passenger-list changes.
+priv fn s8_tick_riders(mut srv: ServerState) needs { xb_net.NetTransport } {
+    s8_flush_dirty_passengers(mut srv)
+    if srv.stage8.rider_vehicle.is_empty() {
+        return
+    }
+    let buf = std.mem.replace(mut srv.stage8.rider_tick_buf, [])
+    buf.clear()
+    let keys = srv.stage8.rider_vehicle.keys_view()
+    for i in 0..keys.len() {
+        buf.push(keys[i])
+    }
+    for bi in 0..buf.len() {
+        let peid = buf[bi]
+        let .Some(vid_u) = srv.stage8.rider_vehicle.lookup(peid) else { continue }
+        let vid = vid_u.cast_signed()
+        if !s8_entity_alive(srv, vid) {
+            let _ = srv.stage8.rider_vehicle.remove(peid)
+            let _ = xb_mobs.dismount_vehicle(mut srv.stage8.mobs, peid.cast_unsigned())
+            if srv.stage8.vehicle_passengers.remove(vid_u) is .Some(list) {
+                let nl: Vec<i32> = Vec.with_capacity(list.len())
+                for i in 0..list.len() {
+                    if list[i] != peid {
+                        nl.push(list[i])
+                    }
+                }
+                if !nl.is_empty() {
+                    srv.stage8.vehicle_passengers.insert(vid_u, move nl)
+                }
+            }
+            let _ = srv.stage8.player_vehicle_last_good.remove(peid)
+            tr_note_relationship_change(mut srv, vid)
+            continue
+        }
+        if !s8_entity_alive(srv, peid) || !s8_veh_passenger_live(srv, vid_u, peid) {
+            let _ = srv.stage8.rider_vehicle.remove(peid)
+            let _ = xb_mobs.dismount_vehicle(mut srv.stage8.mobs, peid.cast_unsigned())
+            let _ = srv.stage8.player_vehicle_last_good.remove(peid)
+            let _ = srv.stage8.player_input.remove(peid)
+            if srv.stage8.vehicle_passengers.remove(vid_u) is .Some(list) {
+                let nl: Vec<i32> = Vec.with_capacity(list.len())
+                for i in 0..list.len() {
+                    if list[i] != peid {
+                        nl.push(list[i])
+                    }
+                }
+                if !nl.is_empty() {
+                    srv.stage8.vehicle_passengers.insert(vid_u, move nl)
+                }
+            }
+            s8_send_vehicle_metadata_passengers_for(mut srv, vid_u, peid)
+            tr_note_relationship_change(mut srv, vid)
+            continue
+        }
+        let idx = s8_passenger_index(srv, vid_u, peid)
+        let count = match srv.stage8.vehicle_passengers.lookup(vid_u) {
+            .Some(l) => l.len(),
+            .None => 0u64,
+        }
+        s8_position_rider(mut srv, peid, vid, idx, count, false)
+    }
+    buf.clear()
+    srv.stage8.rider_tick_buf = move buf
+}
+
+/// Collects `root` and every passenger below it, breadth-first.
+pub fn s8_collect_tree_eids(srv: ServerState, root_u: u32, mut out: Vec<u32>) {
+    out.push(root_u)
+    let idx: u64 = 0u64
+    let steps: u64 = 0u64
+    while idx < out.len() && steps < 4096u64 {
+        let cur = out[idx]
+        if srv.stage8.vehicle_passengers.lookup(cur) is .Some(list) {
+            for j in 0..list.len() {
+                let pid = list[j]
+                if pid > 0 {
+                    let pu = pid.cast_unsigned()
+                    let seen = false
+                    for k in 0..out.len() {
+                        if out[k] == pu {
+                            seen = true
+                        }
+                    }
+                    if !seen {
+                        out.push(pu)
+                    }
+                }
+            }
+        }
+        idx += 1u64
+        steps += 1u64
+    }
+}
+
+/// Whether any player rides in the vehicle tree of `root_u`.
+pub fn s8_tree_has_player(srv: ServerState, root_u: u32) -> bool {
+    let ids: Vec<u32> = []
+    s8_collect_tree_eids(srv, root_u, mut ids)
+    for i in 0..ids.len() {
+        if find_conn_by_entity_id(srv, ids[i].cast_signed()).is_some() {
+            return true
+        }
+    }
+    false
+}
+
+/// `Entity.hasExactlyOnePlayerPassenger`: the tree under `root_u` carries one player.
+pub fn s8_tree_has_one_player(srv: ServerState, root_u: u32) -> bool {
+    let ids: Vec<u32> = Vec.with_capacity(4)
+    s8_collect_tree_eids(srv, root_u, mut ids)
+    let count: u64 = 0u64
+    for i in 0..ids.len() {
+        if find_conn_by_entity_id(srv, ids[i].cast_signed()).is_some() {
+            count += 1u64
+        }
+    }
+    count == 1u64
+}
+
+/// Topmost vehicle of `eid`'s vehicle chain (`Entity.getRootVehicle`).
+pub fn s8_root_vehicle_of(srv: ServerState, eid: i32) -> Option<i32> {
+    let cur = eid
+    let steps: u64 = 0u64
+    let any = false
+    while steps < 64u64 {
+        if srv.stage8.rider_vehicle.lookup(cur) is .Some(up) {
+            cur = up.cast_signed()
+            any = true
+            steps += 1u64
+        } else {
+            if any {
+                return .Some(cur)
+            }
+            return .None
+        }
+    }
+    if any { .Some(cur) } else { .None }
+}
+
+/// Detaches `eid` from its parent vehicle and ejects its passengers (last to first)
+/// before removal so `SetPassengers` is delivered while the entities are still tracked.
+priv fn s8_detach_for_removal(
+    mut srv: ServerState,
+    eid: i32,
+    relocate_riders: bool,
+) needs { xb_net.NetTransport } {
+    let ueid = eid.cast_unsigned()
+    if srv.stage8.vehicle_passengers.get_view(ueid) is .Some(raw) {
+        let plist: Vec<i32> = Vec.with_capacity(raw.len())
+        for i in 0..raw.len() {
+            plist.push(raw[i])
+        }
+        let pi: u64 = plist.len()
+        while pi > 0u64 {
+            pi -= 1u64
+            let pid = plist[pi]
+            if srv.stage8.rider_vehicle.lookup(pid) == .Some(ueid) {
+                let _ = s8_dismount_entity(mut srv, pid, relocate_riders, true)
+            }
+        }
+        let _ = srv.stage8.vehicle_passengers.remove(ueid)
+    }
+    if srv.stage8.rider_vehicle.lookup(eid).is_some() {
+        let _ = s8_dismount_entity(mut srv, eid, false, true)
+    }
+}
+
+/// Removes a vehicle and every non-player entity in its passenger tree.
+pub fn s8_remove_entity_tree(mut srv: ServerState, root_u: u32) needs { xb_net.NetTransport } {
+    let ids: Vec<u32> = Vec.with_capacity(4)
+    s8_collect_tree_eids(srv, root_u, mut ids)
+    let i: u64 = ids.len()
+    while i > 0u64 {
+        i -= 1u64
+        let u = ids[i]
+        let eid = u.cast_signed()
+        if find_conn_by_entity_id(srv, eid).is_some() {
+            continue
+        }
+        if srv.stage8.mobs.row_of(u) is .Some(row) {
+            let alive = false
+            let mx: f64 = 0.0
+            let mz: f64 = 0.0
+            {
+                let v = srv.stage8.mobs.hot.view_of()
+                if row < srv.stage8.mobs.hot.len() {
+                    alive = v.alive[row]
+                    mx = v.x[row]
+                    mz = v.z[row]
+                }
+            }
+            if alive {
+                s8_detach_for_removal(mut srv, eid, false)
+                s8_broadcast_mob_remove_at(mut srv, u, mx, mz)
+                let _ = srv.stage8.last_sent_pos.remove(u)
+                let _ = srv.stage8.last_sent_on_fire.remove(u)
+                s8_cleanup_entity_state(mut srv, eid)
+                let _ = srv.stage8.mobs.despawn_mob(u)
+            }
+            continue
+        }
+        let found_extra = for j in 0..srv.stage8.extras.len() {
+            if srv.stage8.extras[j].entity_id == eid && srv.stage8.extras[j].alive {
+                s8_detach_for_removal(mut srv, eid, false)
+                srv.stage8.extras[j].alive = false
+                let _ = srv.stage8.last_sent_extra_pos.remove(eid)
+                let _ = srv.stage8.extra_meta.remove(eid)
+                let _ = srv.stage7.entity_tags.remove(eid)
+                if !srv.play_conns.is_empty() {
+                    tr_remove_entity(mut srv, eid)
+                }
+                break true
+            }
+        } else {
+            false
+        }
+        if found_extra {
+            continue
+        }
+        let found_orb = for j in 0..srv.stage8.xp_orbs.len() {
+            if srv.stage8.xp_orbs[j].entity_id == eid && srv.stage8.xp_orbs[j].alive {
+                let o0 = srv.stage8.xp_orbs[j]
+                s8_detach_for_removal(mut srv, eid, false)
+                srv.stage8.xp_orbs[j].alive = false
+                let _ = srv.stage8.last_sent_extra_pos.remove(eid)
+                let _ = srv.stage7.entity_tags.remove(eid)
+                s8_broadcast_orb_remove(mut srv, eid, o0.dim, o0.x, o0.z)
+                break true
+            }
+        } else {
+            false
+        }
+        if found_orb {
+            continue
+        }
+        let found_fb = for j in 0..srv.stage7.falling_blocks.len() {
+            if srv.stage7.falling_blocks[j].entity_id == eid && srv.stage7.falling_blocks[j].alive {
+                s8_detach_for_removal(mut srv, eid, false)
+                srv.stage7.falling_blocks[j].alive = false
+                let _ = srv.stage7.entity_tags.remove(eid)
+                let _ = srv.stage8.entity_dims.remove(eid)
+                break true
+            }
+        } else {
+            false
+        }
+        if found_fb {
+            continue
+        }
+        if srv.ground_stacks.contains(eid) {
+            s8_detach_for_removal(mut srv, eid, false)
+            if srv.ground_stacks.remove(eid) is .Some(_) {
+                let pos = s8_entity_pos_yaw(srv, eid)
+                if srv.entities.slot_by_entity_id(eid) is .Some(slot) {
+                    if srv.entities.handle_of_slot(slot) is .Some(h) {
+                        let _ = srv.entities.despawn(h)
+                    }
+                    srv.spatial.remove(slot)
+                }
+                if pos is .Some(p) && !srv.play_conns.is_empty() {
+                    tr_remove_entity(mut srv, eid)
+                }
+                tr_forget_item(mut srv, eid)
+                let _ = srv.stage8.entity_dims.remove(eid)
+                let _ = srv.stage8.mob_nbt_extra.remove(u)
+                let _ = srv.stage7.entity_tags.remove(eid)
+            }
+            continue
+        }
+    }
+}
+
+/// Completes a `RootVehicle` mount once the player's session is in the world.
+priv fn s8_finish_pending_root_mount(
+    mut srv: ServerState,
+    conn_raw: u64,
+    peid: i32,
+) needs { xb_net.NetTransport } {
+    let _ = conn_raw
+    let .Some(pm) = srv.stage8.pending_root_mount.remove(peid) else { return }
+    let attach = pm.0
+    let fresh = pm.1
+    if attach > 0 && srv.stage8.mobs.contains(attach.cast_unsigned()) {
+        if s8_mount_entity(mut srv, peid, attach) {
+            return
+        }
+    }
+    if fresh > 0 && fresh != peid {
+        s8_remove_entity_tree(mut srv, fresh.cast_unsigned())
+    }
+}
+
+priv fn s8_dismount_location_for(
+    srv: ServerState,
+    vehicle_u: u32,
+    kind_opt: Option<xb_mobs.MobKind>,
+    pyaw: f32,
+) -> (f64, f64, f64) {
+    if kind_opt is .Some(kind) {
+        return s8_dismount_location(srv, vehicle_u, kind, pyaw)
+    }
+    let .Some(vp) = s8_entity_pos_yaw(srv, vehicle_u.cast_signed()) else { return (0.0, 0.0, 0.0) }
+    (vp.0, vp.1 + s8_entity_height(srv, vehicle_u.cast_signed()), vp.2)
+}
+
+priv fn s8_teleport_session(
+    mut srv: ServerState,
+    mut s: Session,
+    x: f64,
+    y: f64,
+    z: f64,
+    yaw: f32,
+    pitch: f32,
+    relatives: i32,
+) needs { xb_net.NetTransport } {
+    let old_x = s.x
+    let old_y = s.y
+    let old_z = s.z
+    let old_dim = s8_dim_to_u8(stage10_player_dim(srv.stage10, s.conn_id.raw))
+    game_event_dispatch(mut srv, old_dim, GE_TELEPORT, old_x, old_y, old_z, s.entity_id)
+    s.x = x
+    s.y = y
+    s.z = z
+    s.last_tick_x = x
+    s.last_tick_y = y
+    s.last_tick_z = z
+    s.yaw = yaw
+    s.pitch = pitch
+    s.vel_x = 0.0
+    s.vel_y = 0.0
+    s.vel_z = 0.0
+    s.vx_horiz = 0.0
+    s.vz_horiz = 0.0
+    s.on_ground = false
+    s.fall_distance = 0.0
+    sync_session_to_entity_table(mut srv, s)
+    let tid = srv.next_teleport_id
+    srv.next_teleport_id += 1
+    if srv.next_teleport_id <= 0 {
+        srv.next_teleport_id = 1
+    }
+    let wire_yaw = if (relatives & xb_proto.REL_Y_ROT) != 0 { 0.0f32 } else { yaw }
+    let wire_pitch = if (relatives & xb_proto.REL_X_ROT) != 0 { 0.0f32 } else { pitch }
+    srv.writer.clear()
+    xb_proto.PlayerPosition {
+        teleport_id: tid,
+        change: xb_proto.PositionMoveRotation {
+            x, y, z,
+            dx: 0.0, dy: 0.0, dz: 0.0,
+            y_rot: wire_yaw, x_rot: wire_pitch,
+        },
+        relatives,
+    }.encode(mut srv.writer)
+    let _ = send_packet_from_writer(mut srv, s.conn_id, xb_proto.PLAY_CB_PLAYER_POSITION)
+}
+
+priv fn s8_send_move_vehicle_cb(mut srv: ServerState, conn_id: xb_net.ConnId, x: f64, y: f64, z: f64, yaw: f32, pitch: f32) needs { xb_net.NetTransport } {
+    srv.writer.clear()
+    xb_proto.MoveVehicleCb {
+        x, y, z,
+        y_rot: yaw,
+        x_rot: pitch,
+    }.encode(mut srv.writer)
+    let _ = send_packet_from_writer(mut srv, conn_id, xb_proto.PLAY_CB_MOVE_VEHICLE)
+}
+
+priv fn s8_mount_player(
+    mut srv: ServerState,
+    conn_raw: u64,
+    peid: i32,
+    ueid: u32,
+    kind: xb_mobs.MobKind,
+) -> bool needs { xb_net.NetTransport } {
+    let _ = conn_raw
+    let _ = kind
+    let _ = srv.stage8.player_input.remove(peid)
+    let mounted = s8_mount_entity(mut srv, peid, ueid.cast_signed())
+    if mounted {
+        adv_on_started_riding(mut srv, conn_raw)
+    }
+    mounted
+}
+
+priv fn s8_dim_is_water(srv: ServerState, dim_code: u8, bx: i32, by: i32, bz: i32) -> bool {
+    let st = dim_get_block(srv, dim_code, xb_math.BlockPos.new(bx, by, bz))
+    if st == 0u32 {
+        return false
+    }
+    s8_is_water_state(srv.stage6.fluids.table.fluid_of(st))
+}
+
+priv fn s8_dim_is_portal(srv: ServerState, dim_code: u8, bx: i32, by: i32, bz: i32) -> bool {
+    let st = dim_get_block(srv, dim_code, xb_math.BlockPos.new(bx, by, bz))
+    if st == 0u32 {
+        return false
+    }
+    if srv.block_registry is .Some(reg) {
+        if reg.state_by_id(st) is .Some(srec) {
+            if reg.block_by_id(srec.block_id) is .Some(brec) {
+                return brec.name == "minecraft:nether_portal"
+                    || brec.name == "minecraft:end_portal"
+                    || brec.name == "minecraft:end_gateway"
+            }
+        }
+    }
+    false
+}
+
+priv fn s8_non_climbable_max_y(srv: ServerState, dim_code: u8, bx: i32, by: i32, bz: i32) -> f64 {
+    let st = dim_get_block(srv, dim_code, xb_math.BlockPos.new(bx, by, bz))
+    if st == 0u32 {
+        return 0.0
+    }
+    if srv.block_registry is .Some(reg) {
+        if reg.state_by_id(st) is .Some(srec) {
+            if reg.block_by_id(srec.block_id) is .Some(brec) {
+                let nm = brec.name
+                if nm == "minecraft:ladder" || nm == "minecraft:vine"
+                    || nm == "minecraft:scaffolding" || nm == "minecraft:weeping_vines"
+                    || nm == "minecraft:weeping_vines_plant" || nm == "minecraft:twisting_vines"
+                    || nm == "minecraft:twisting_vines_plant" || nm == "minecraft:cave_vines"
+                    || nm == "minecraft:cave_vines_plant"
+                {
+                    return 0.0
+                }
+                if nm.ends_with("_trapdoor") {
+                    if reg.state_props(st) is .Some(props) {
+                        for pi in 0..props.len() {
+                            if props[pi].0 == "open" && props[pi].1 == "true" {
+                                return 0.0
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let boxes = reg.shapes.boxes(st)
+        let max_y = 0.0
+        for i in 0..boxes.len() {
+            if boxes[i].max_y > max_y {
+                max_y = boxes[i].max_y
+            }
+        }
+        return max_y
+    }
+    if s8_state_is_solid(srv, st) { 1.0 } else { 0.0 }
+}
+
+priv fn s8_is_block_floor_valid(h: f64) -> bool {
+    std.f64.is_finite(h) && h < 1.0
+}
+
+priv fn s8_floor_height_dim(srv: ServerState, dim_code: u8, bx: i32, by: i32, bz: i32) -> f64 {
+    let here = s8_non_climbable_max_y(srv, dim_code, bx, by, bz)
+    if here > 0.0 {
+        return here
+    }
+    let below = s8_non_climbable_max_y(srv, dim_code, bx, by - 1, bz)
+    if below >= 1.0 { below - 1.0 } else { -std.f64.INFINITY }
+}
+
+priv fn s8_floor_height(srv: ServerState, bx: i32, by: i32, bz: i32) -> f64 {
+    let dim_code = if srv.stage8.phys_dim != 0u8 { srv.stage8.phys_dim } else { srv.active_dim }
+    s8_floor_height_dim(srv, dim_code, bx, by, bz)
+}
+
+priv fn s8_dim_box_collides(srv: ServerState, dim_code: u8, box: xb_math.Aabb) -> bool {
+    if srv.block_registry is .Some(reg) {
+        let min_x = xb_math.floor_f64(box.min_x - xb_math.COLLIDE_EPS) - 1
+        let max_x = xb_math.floor_f64(box.max_x + xb_math.COLLIDE_EPS) + 1
+        let min_y = xb_math.floor_f64(box.min_y - xb_math.COLLIDE_EPS) - 1
+        let max_y = xb_math.floor_f64(box.max_y + xb_math.COLLIDE_EPS) + 1
+        let min_z = xb_math.floor_f64(box.min_z - xb_math.COLLIDE_EPS) - 1
+        let max_z = xb_math.floor_f64(box.max_z + xb_math.COLLIDE_EPS) + 1
+        let check_pistons = dim_code == srv.active_dim && srv.stage6.redstone.moving_pistons.len() > 0
+        for bz in min_z..=max_z {
+            for by in min_y..=max_y {
+                for bx in min_x..=max_x {
+                    let shell: i32 = (if bx == min_x || bx == max_x { 1 } else { 0 })
+                        + (if by == min_y || by == max_y { 1 } else { 0 })
+                        + (if bz == min_z || bz == max_z { 1 } else { 0 })
+                    if shell == 3 || (shell == 2 && !check_pistons) {
+                        continue
+                    }
+                    let state = dim_get_block(srv, dim_code, xb_math.BlockPos.new(bx, by, bz))
+                    if state == 0u32 {
+                        continue
+                    }
+                    let special = reg.shapes.special(state)
+                    if shell == 2 && special != xb_data.SHAPE_SPECIAL_MOVING_PISTON {
+                        continue
+                    }
+                    if shell == 1 && !reg.shapes.is_large(state) {
+                        continue
+                    }
+                    if special == xb_data.SHAPE_SPECIAL_MOVING_PISTON {
+                        if check_pistons {
+                            let parts = s8_moving_piston_boxes(srv, reg, bx, by, bz)
+                            for i in 0..parts.len() {
+                                if s8_aabb_intersects(box, parts[i]) {
+                                    return true
+                                }
+                            }
+                        }
+                        continue
+                    }
+                    if special == xb_data.SHAPE_SPECIAL_POWDER_SNOW || special == xb_data.SHAPE_SPECIAL_LAVA {
+                        continue
+                    }
+                    let boxes = reg.shapes.boxes(state)
+                    if boxes.len() == 0u64 {
+                        continue
+                    }
+                    let (odx, odz) = reg.shapes.offset_delta(state, bx, bz)
+                    for i in 0..boxes.len() {
+                        let obs = s8_blockbox_world(boxes[i], bx.to_f64() + odx, by.to_f64(), bz.to_f64() + odz)
+                        if s8_aabb_intersects(box, obs) {
+                            return true
+                        }
+                    }
+                }
+            }
+        }
+        return false
+    }
+    let min_x = xb_math.floor_f64(box.min_x)
+    let max_x = xb_math.floor_f64(box.max_x)
+    let min_y = xb_math.floor_f64(box.min_y)
+    let max_y = xb_math.floor_f64(box.max_y)
+    let min_z = xb_math.floor_f64(box.min_z)
+    let max_z = xb_math.floor_f64(box.max_z)
+    for by in min_y..=max_y {
+        for bz in min_z..=max_z {
+            for bx in min_x..=max_x {
+                let st = dim_get_block(srv, dim_code, xb_math.BlockPos.new(bx, by, bz))
+                if s8_state_is_solid(srv, st) {
+                    let obs = xb_math.Aabb.new(
+                        bx.to_f64(), by.to_f64(), bz.to_f64(),
+                        bx.to_f64() + 1.0, by.to_f64() + 1.0, bz.to_f64() + 1.0,
+                    )
+                    if s8_aabb_intersects(box, obs) {
+                        return true
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn s8_can_dismount_to_dim(srv: ServerState, dim_code: u8, box: xb_math.Aabb) -> bool {
+    if s8_dim_box_collides(srv, dim_code, box) {
+        return false
+    }
+    let wb = wb_for_dim(srv, s8_u8_to_dim(dim_code))
+    let half = wb.current_size(srv.tick) * 0.5
+    let min_x = wb.center_x - half
+    let max_x = wb.center_x + half
+    let min_z = wb.center_z - half
+    let max_z = wb.center_z + half
+    if box.min_x < min_x || box.max_x > max_x || box.min_z < min_z || box.max_z > max_z {
+        return false
+    }
+    let cx = (box.min_x + box.max_x) * 0.5
+    let cz = (box.min_z + box.max_z) * 0.5
+    cx >= min_x && cx < max_x && cz >= min_z && cz < max_z
+}
+
+priv fn s8_can_dismount_to(srv: ServerState, box: xb_math.Aabb) -> bool {
+    let dim_code = if srv.stage8.phys_dim != 0u8 { srv.stage8.phys_dim } else { srv.active_dim }
+    s8_can_dismount_to_dim(srv, dim_code, box)
+}
+
+/// Deep state reader for an entity in any dimension (Overworld, Nether, End, or Custom `3..=254`).
+/// Combines live entity NBT with dimension block/floor/water/portal state and live passengers.
+pub fn s8_read_custom_dim_entity_data(srv: ServerState, eid: i32) -> Option<xb_nbt.NbtCompound> {
+    if !s8_entity_alive(srv, eid) {
+        return .None
+    }
+    let dim_code = s8_entity_dim_u8(srv, eid)
+    let dim = s8_u8_to_dim(dim_code)
+    let comp = s7_data_entity_compound(srv, eid)
+    comp.put_int("DimensionCode", dim_code.to_i32())
+    comp.put_str("DimensionKey", managed_key(srv, dim))
+    if s8_entity_pos_yaw(srv, eid) is .Some(pos) {
+        let bx = xb_math.floor_f64(pos.0)
+        let by = xb_math.floor_f64(pos.1)
+        let bz = xb_math.floor_f64(pos.2)
+        let bstate = dim_get_block(srv, dim_code, xb_math.BlockPos.new(bx, by, bz))
+        let floor_h = s8_floor_height_dim(srv, dim_code, bx, by, bz)
+        comp.put_int("FeetBlockState", bstate.cast_signed())
+        comp.insert("FeetFloorHeight", xb_nbt.NbtTag.Double(floor_h))
+        comp.put_bool("FeetInWater", s8_dim_is_water(srv, dim_code, bx, by, bz))
+        comp.put_bool("FeetInPortal", s8_dim_is_portal(srv, dim_code, bx, by, bz))
+    }
+    let plist = xb_nbt.NbtList.new()
+    let ueid = eid.cast_unsigned()
+    if srv.stage8.vehicle_passengers.get_view(ueid) is .Some(raw) {
+        for i in 0..raw.len() {
+            let pid = raw[i]
+            if s8_veh_passenger_live(srv, ueid, pid) {
+                plist.push(xb_nbt.NbtTag.Int(pid))
+            }
+        }
+    }
+    comp.put_list("LivePassengers", move plist)
+    .Some(comp)
+}
+
+priv fn s8_boat_dismount_pos_for(
+    srv: ServerState,
+    ueid: u32,
+    vdim: u8,
+    pyaw: f32,
+    is_player: bool,
+    passenger_w: f32,
+    passenger_h: f64,
+) -> Option<(f64, f64, f64)> {
+    let .Some((vx, feet, vz)) = srv.stage8.mobs.pos_of(ueid) else { return .None }
+    let aabb = s8_veh_aabb(.Boat, vx, feet, vz)
+    let width = 1.375f32
+    let sq2 = 1.4142135381698608f32
+    // Match `Entity.getCollisionHorizontalEscapeVector(getBbWidth() * SQRT_OF_TWO, passengerWidth, yRot)`.
+    let distance = ((width * sq2).to_f64() + passenger_w.to_f64() + 1.0e-5f32.to_f64()) / 2.0
+    let rad = pyaw * 0.017453292f32
+    let dx_f = -xb_math.sin_f32(rad)
+    let dz_f = xb_math.cos_f32(rad)
+    let scale = std.f32.max(std.f32.abs(dx_f), std.f32.abs(dz_f)).to_f64()
+    let ex = dx_f.to_f64() * distance / scale
+    let ez = dz_f.to_f64() * distance / scale
+    let target_x = vx + ex
+    let target_z = vz + ez
+    let target_bx = xb_math.floor_f64(target_x)
+    let target_by = xb_math.floor_f64(aabb.max_y)
+    let target_bz = xb_math.floor_f64(target_z)
+    let below_y = target_by - 1
+    if s8_dim_is_water(srv, vdim, target_bx, below_y, target_bz) {
+        return .None
+    }
+    let targets: Vec<(f64, f64, f64)> = []
+    let here_floor = s8_floor_height_dim(srv, vdim, target_bx, target_by, target_bz)
+    if s8_is_block_floor_valid(here_floor) {
+        targets.push((target_x, target_by.to_f64() + here_floor, target_z))
+    }
+    let below_floor = s8_floor_height_dim(srv, vdim, target_bx, below_y, target_bz)
+    if s8_is_block_floor_valid(below_floor) {
+        targets.push((target_x, below_y.to_f64() + below_floor, target_z))
+    }
+    let pose_count: u64 = if is_player { 3u64 } else { 1u64 }
+    let hw = passenger_w.to_f64() / 2.0
+    for pose in 0..pose_count {
+        let ph = if !is_player {
+            passenger_h
+        } else if pose == 0u64 {
+            1.8
+        } else if pose == 1u64 {
+            1.5
+        } else {
+            0.6
+        }
+        for ti in 0..targets.len() {
+            let t = targets[ti]
+            let b = xb_math.Aabb.new(t.0 - hw, t.1, t.2 - hw, t.0 + hw, t.1 + ph, t.2 + hw)
+            if s8_can_dismount_to_dim(srv, vdim, b) {
+                return .Some(t)
+            }
+        }
+    }
+    .None
+}
+
+priv fn s8_boat_dismount_pos(srv: ServerState, ueid: u32, pyaw: f32) -> Option<(f64, f64, f64)> {
+    let vdim = s8_entity_dim_u8(srv, ueid.cast_signed())
+    s8_boat_dismount_pos_for(srv, ueid, vdim, pyaw, true, 0.6f32, 1.8)
+}
+
+priv fn s8_minecart_dismount_pos_for(
+    srv: ServerState,
+    ueid: u32,
+    vdim: u8,
+    is_player: bool,
+    passenger_w: f64,
+    passenger_h: f64,
+) -> Option<(f64, f64, f64)> {
+    let .Some((vx, feet, vz)) = srv.stage8.mobs.pos_of(ueid) else { return .None }
+    let yaw = if srv.stage8.mobs.row_of(ueid) is .Some(r) {
+        let v = srv.stage8.mobs.hot.view_of()
+        if r < srv.stage8.mobs.hot.len() { v.yaw[r] } else { 0.0f32 }
+    } else { 0.0f32 }
+    let i = xb_math.floor_f64(yaw.to_f64() / 90.0 + 0.5) & 3i32
+    let dx: i32 = 0
+    let dz: i32 = 1
+    if i == 1 {
+        dx = -1
+        dz = 0
+    } else if i == 2 {
+        dx = 0
+        dz = -1
+    } else if i == 3 {
+        dx = 1
+        dz = 0
+    }
+    let flipped = srv.stage8.vehicle_state.lookup(ueid) ?? s8_veh_default_state(.Minecart)
+    let mdx = if flipped.cart_flipped { -dx } else { dx }
+    let mdz = if flipped.cart_flipped { -dz } else { dz }
+    // `OldMinecartBehavior.getMotionDirection`: clockwise(from_y_rot, flipped).
+    let fwd_x: i32 = 0
+    let fwd_z: i32 = 1
+    if mdx == 0 && mdz == 1 {
+        fwd_x = -1
+        fwd_z = 0
+    } else if mdx == -1 && mdz == 0 {
+        fwd_x = 0
+        fwd_z = -1
+    } else if mdx == 0 && mdz == -1 {
+        fwd_x = 1
+        fwd_z = 0
+    } else {
+        fwd_x = 0
+        fwd_z = 1
+    }
+    // clockwise(forward)
+    let right_x: i32 = 0
+    let right_z: i32 = 1
+    if fwd_x == 0 && fwd_z == 1 {
+        right_x = -1
+        right_z = 0
+    } else if fwd_x == -1 && fwd_z == 0 {
+        right_x = 0
+        right_z = -1
+    } else if fwd_x == 0 && fwd_z == -1 {
+        right_x = 1
+        right_z = 0
+    } else {
+        right_x = 0
+        right_z = 1
+    }
+    let left_x = -right_x
+    let left_z = -right_z
+    let back_x = -fwd_x
+    let back_z = -fwd_z
+    let offsets: Vec<(i32, i32)> = [
+        (right_x, right_z),
+        (left_x, left_z),
+        (back_x + right_x, back_z + right_z),
+        (back_x + left_x, back_z + left_z),
+        (fwd_x + right_x, fwd_z + right_z),
+        (fwd_x + left_x, fwd_z + left_z),
+        (back_x, back_z),
+        (fwd_x, fwd_z),
+    ]
+    let bp_x = xb_math.floor_f64(vx)
+    let bp_y = xb_math.floor_f64(feet)
+    let bp_z = xb_math.floor_f64(vz)
+    let pose_count: u64 = if is_player { 3u64 } else { 1u64 }
+    let reach = std.f64.min(passenger_w, 1.0) / 2.0
+    for pose in 0..pose_count {
+        let ph = if !is_player {
+            passenger_h
+        } else if pose == 0u64 {
+            1.8
+        } else if pose == 1u64 {
+            1.5
+        } else {
+            0.6
+        }
+        let oy_count: u64 = if is_player && pose == 2u64 { 2u64 } else { 3u64 }
+        for hi in 0..oy_count {
+            let oy = if is_player && pose == 2u64 {
+                if hi == 0u64 { 0 } else { 1 }
+            } else {
+                if hi == 0u64 { 0 } else if hi == 1u64 { 1 } else { -1 }
+            }
+            for oi in 0..offsets.len() {
+                let ox = offsets[oi].0
+                let oz = offsets[oi].1
+                let tx = bp_x + ox
+                let ty = bp_y + oy
+                let tz = bp_z + oz
+                let floor = s8_floor_height_dim(srv, vdim, tx, ty, tz)
+                if !s8_is_block_floor_valid(floor) {
+                    continue
+                }
+                let lx = tx.to_f64() + 0.5
+                let ly = ty.to_f64() + floor
+                let lz = tz.to_f64() + 0.5
+                let mb = xb_math.Aabb.new(lx - reach, ly, lz - reach, lx + reach, ly + ph, lz + reach)
+                if s8_can_dismount_to_dim(srv, vdim, mb) {
+                    return .Some((lx, ly, lz))
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn s8_minecart_dismount_pos(srv: ServerState, ueid: u32) -> Option<(f64, f64, f64)> {
+    let vdim = s8_entity_dim_u8(srv, ueid.cast_signed())
+    s8_minecart_dismount_pos_for(srv, ueid, vdim, true, 0.6, 1.8)
+}
+
+priv fn s8_dismount_location_for_passenger(
+    srv: ServerState,
+    vehicle_u: u32,
+    kind_opt: Option<xb_mobs.MobKind>,
+    passenger: i32,
+    pyaw: f32,
+    vdim: u8,
+) -> (f64, f64, f64) {
+    let .Some(kind) = kind_opt else {
+        let .Some(vp) = s8_entity_pos_yaw(srv, vehicle_u.cast_signed()) else { return (0.0, 0.0, 0.0) }
+        return (vp.0, vp.1 + s8_entity_height(srv, vehicle_u.cast_signed()), vp.2)
+    }
+    let is_player = find_conn_by_entity_id(srv, passenger).is_some()
+    let (pw, ph): (f64, f64) = if is_player {
+        (0.6, 1.8)
+    } else if srv.stage8.mobs.kind_of(passenger.cast_unsigned()) is .Some(pk) {
+        let spec = xb_mobs.mob_spec(pk)
+        (spec.width, spec.height)
+    } else {
+        (0.6, 1.8)
+    }
+    let base = match srv.stage8.mobs.pos_of(vehicle_u) {
+        .Some(p) => p,
+        .None => (0.0f64, 0.0f64, 0.0f64),
+    }
+    if kind == .Boat {
+        if s8_boat_dismount_pos_for(srv, vehicle_u, vdim, pyaw, is_player, pw.to_f32(), ph) is .Some(p) {
+            return p
+        }
+        return (base.0, base.1 + s8_veh_dims(.Boat).1, base.2)
+    } else if kind == .Minecart {
+        if s8_minecart_dismount_pos_for(srv, vehicle_u, vdim, is_player, pw, ph) is .Some(p) {
+            return p
+        }
+        return (base.0, base.1 + s8_veh_dims(.Minecart).1, base.2)
+    }
+    (base.0, base.1 + xb_mobs.mob_spec(kind).height, base.2)
+}
+
+priv fn s8_dismount_location(srv: ServerState, ueid: u32, kind: xb_mobs.MobKind, pyaw: f32) -> (f64, f64, f64) {
+    let vdim = s8_entity_dim_u8(srv, ueid.cast_signed())
+    let base = match srv.stage8.mobs.pos_of(ueid) {
+        .Some(p) => p,
+        .None => (0.0f64, 0.0f64, 0.0f64),
+    }
+    if kind == .Boat {
+        if s8_boat_dismount_pos_for(srv, ueid, vdim, pyaw, true, 0.6f32, 1.8) is .Some(p) {
+            return p
+        }
+        return (base.0, base.1 + s8_veh_dims(.Boat).1, base.2)
+    } else if kind == .Minecart {
+        if s8_minecart_dismount_pos_for(srv, ueid, vdim, true, 0.6, 1.8) is .Some(p) {
+            return p
+        }
+        return (base.0, base.1 + s8_veh_dims(.Minecart).1, base.2)
+    }
+    (base.0, base.1 + xb_mobs.mob_spec(kind).height, base.2)
+}
+
+priv fn s8_dismount_player(mut srv: ServerState, conn_raw: u64, peid: i32) -> bool needs { xb_net.NetTransport } {
+    let _ = conn_raw
+    s8_dismount_entity(mut srv, peid, true, true)
+}
+
+test "s8_can_dismount_to_dim_uses_target_dimension_border" {
+    let cfg = ServerConfig.default()
+    let srv = ServerState.minimal(move cfg)
+    wb_store_dim(mut srv, s8_u8_to_dim(0u8), xb_rules.WorldBorder.with_center_and_size(0.0, 0.0, 2.0))
+    wb_store_dim(mut srv, s8_u8_to_dim(1u8), xb_rules.WorldBorder.with_center_and_size(0.0, 0.0, 8.0))
+    let box_nether_only = xb_math.Aabb.new(1.5, 64.0, -0.3, 2.1, 65.8, 0.3)
+    let box_nether_edge = xb_math.Aabb.new(3.4, 64.0, -0.3, 4.0, 65.8, 0.3)
+    let box_outside_nether = xb_math.Aabb.new(3.5, 64.0, -0.3, 4.1, 65.8, 0.3)
+    assert !s8_can_dismount_to_dim(srv, 0u8, box_nether_only)
+    assert s8_can_dismount_to_dim(srv, 1u8, box_nether_only)
+    assert s8_can_dismount_to_dim(srv, 1u8, box_nether_edge)
+    assert !s8_can_dismount_to_dim(srv, 1u8, box_outside_nether)
+    assert s8_can_dismount_to_dim(srv, 2u8, box_outside_nether)
+}
+

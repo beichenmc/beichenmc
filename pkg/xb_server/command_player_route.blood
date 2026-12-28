@@ -1,0 +1,281 @@
+/// Shared actor-aware player command routing for unsigned and signed chat
+/// commands, whisper delivery with `admin_note_whisper` tracking, and
+/// permission-error masking matching Rust `beichen-commands`.
+namespace xb_server
+
+priv const CPR_WHISPER_MAX_CHARS: u64 = 256u64
+
+/// Trims surrounding whitespace and strips one optional leading `/`.
+pub fn cpr_normalize_cmd(raw_cmd: str) -> str {
+    let trimmed = raw_cmd.trim()
+    if trimmed.starts_with("/") {
+        trimmed[1u64..trimmed.len()].trim().clone()
+    } else {
+        trimmed.clone()
+    }
+}
+
+/// Returns the ASCII-lowercased first token of a normalized command line.
+pub fn cpr_root_word(cmd: str) -> str {
+    let n = cmd.len()
+    let end: u64 = 0u64
+    while end < n {
+        let b = cmd.byte(end)
+        if b == 32u8 || b == 9u8 {
+            break
+        }
+        end += 1u64
+    }
+    if end == 0u64 {
+        ""
+    } else {
+        xb_commands.ascii_lower_str(cmd[0u64..end].clone())
+    }
+}
+
+/// Returns `true` when `cmd` invokes `/msg`, `/tell`, or `/w`.
+pub fn cpr_is_whisper_root(cmd: str) -> bool {
+    let root = cpr_root_word(cmd)
+    root == "msg" || root == "tell" || root == "w"
+}
+
+priv fn cpr_unknown_or_denied(reply: str) -> bool {
+    reply == "Unknown or incomplete command. See below for error"
+        || reply.starts_with("You do not have permission")
+        || reply.starts_with("Failed: permission denied")
+}
+
+/// Masks permission denials for players as Vanilla's unknown-command error
+/// with a UTF-8-safe `<--[HERE]` hint; leaves console output untouched.
+pub fn cpr_mask_player_denial(cmd: str, is_console: bool, reply: str) -> str {
+    if is_console {
+        return reply.clone()
+    }
+    if cpr_unknown_or_denied(reply) {
+        return rt_append_here_hint(cmd, rt_format_permission_error(false))
+    }
+    reply.clone()
+}
+
+/// Direct parity and ExtraCommand callers relay normal feedback themselves,
+/// but errors must still reach a player with command feedback disabled.
+priv fn cpr_whisper_feedback(
+    mut srv: ServerState,
+    caller_conn: Option<u64>,
+    cmd: str,
+    move outcome: RuntimeCmdOutcome,
+) -> str needs { xb_net.NetTransport } {
+    if !outcome.ok && !srv.stage7.gamerules.send_command_feedback {
+        if caller_conn is .Some(cid) {
+            if rt_player_actor(srv, cid, false) is .Some(act) {
+                return rt_deliver_feedback(mut srv, act, cmd, outcome)
+            }
+        }
+    }
+    outcome.reply
+}
+
+/// Shared whisper delivery used by `/msg`, `/tell`, `/w`, and `ExtraCommand.Msg`:
+/// live caller lookup, selector permission checks, vanish-aware target filtering,
+/// 256-char limit with exact Rust error wording, plain sender/target names,
+/// click-to-reply metadata for player senders, `rcon` source casing, error delivery
+/// even when `send_command_feedback` is false, and UUID-keyed partner tracking.
+pub fn cpr_deliver_whisper(
+    mut srv: ServerState,
+    caller_conn: Option<u64>,
+    player_name: str,
+    px: f64,
+    py: f64,
+    pz: f64,
+    yaw: f32,
+    pitch: f32,
+    raw_cmd: str,
+    targets: xb_commands.EntitySelector,
+    text: str,
+) -> RuntimeCmdOutcome needs { xb_net.NetTransport, xb_plugins.HotLoader } {
+    let sender_conn: u64 = match caller_conn {
+        .Some(cid) => cid,
+        .None => 0u64,
+    }
+    let sender_is_player = sender_conn != 0u64
+    let actor_name = player_name.clone()
+    if sender_is_player {
+        let live_opt: Option<str> = match srv.sessions.get_view(sender_conn) {
+            .Some(ss) => .Some(ss.name.clone()),
+            .None => .None,
+        }
+        let .Some(live_name) = live_opt else {
+            return RuntimeCmdOutcome.error("No player was found")
+        }
+        actor_name = live_name
+    }
+    let conns = match cmd_resolve_visible_player_targets(
+        mut srv,
+        caller_conn,
+        targets,
+        actor_name,
+        px,
+        py,
+        pz,
+        yaw,
+        pitch,
+    ) {
+        .Ok(list) => list,
+        .Err(err) => {
+            // The selector permission failure is a syntax error at the target,
+            // not an execution failure like an offline or hidden player.
+            if err == "Selector not allowed" && !raw_cmd.is_empty() {
+                let at = raw_cmd.find("@") ?? raw_cmd.len()
+                return RuntimeCmdOutcome.syntax_error(raw_cmd, err, at)
+            }
+            return RuntimeCmdOutcome.error(err)
+        },
+    }
+    let char_len = rt_count_utf8_chars(text)
+    if char_len > CPR_WHISPER_MAX_CHARS {
+        return RuntimeCmdOutcome.error("Chat message was too long ($char_len > maximum $CPR_WHISPER_MAX_CHARS characters)")
+    }
+    let sender_name = if !sender_is_player && (srv.access.in_rcon || actor_name.is_empty()) { "rcon" } else { actor_name }
+    let sender_tag: xb_nbt.NbtTag = .String(sender_name.clone())
+    let feedback = std.text.Builder.with_capacity(if sender_is_player { 0u64 } else { 64u64 })
+    let delivered: u64 = 0u64
+    for i in 0..conns.len() {
+        let target_conn = conns[i]
+        let tname = ""
+        let target_alive = false
+        match srv.sessions.get_view(target_conn) {
+            .Some(ts) => {
+                tname = ts.name.clone()
+                target_alive = true
+            },
+            .None => {},
+        }
+        if !target_alive {
+            continue
+        }
+        if sender_is_player {
+            let target_tag: xb_nbt.NbtTag = .String(tname.clone())
+            chat_send_disguised_to(
+                mut srv,
+                sender_conn,
+                3i32,
+                text,
+                xb_nbt.clone_tag(sender_tag),
+                .Some(target_tag),
+            )
+            let in_sender_tag = chat_reply_message_tag(sender_name, sender_name)
+            let msg_tag = chat_reply_message_tag(text, sender_name)
+            chat_send_disguised_tag_to(
+                mut srv,
+                target_conn,
+                2i32,
+                msg_tag,
+                in_sender_tag,
+                .None,
+            )
+            if sender_conn != target_conn {
+                admin_note_whisper(mut srv, sender_conn, target_conn)
+            }
+        } else {
+            chat_send_disguised_to(
+                mut srv,
+                target_conn,
+                2i32,
+                text,
+                xb_nbt.clone_tag(sender_tag),
+                .None,
+            )
+        }
+        if !sender_is_player {
+            if delivered > 0u64 {
+                feedback.push_str("\n")
+            }
+            feedback.push_str("You whisper to $tname: $text")
+        }
+        delivered += 1u64
+    }
+    if delivered == 0u64 {
+        return RuntimeCmdOutcome.error("No player was found")
+    }
+    RuntimeCmdOutcome.query(if sender_is_player { "" } else { feedback.finish() })
+}
+
+/// Dispatches `/msg`, `/tell`, and `/w` via `cpr_deliver_whisper`.
+/// Returns `.None` when `cmd` is not a whisper root.
+pub fn cpr_try_whisper_command(
+    mut srv: ServerState,
+    caller_conn: Option<u64>,
+    player_name: str,
+    px: f64,
+    py: f64,
+    pz: f64,
+    yaw: f32,
+    pitch: f32,
+    cmd: str,
+) -> Option<str> needs { xb_net.NetTransport, xb_plugins.HotLoader } {
+    if !cpr_is_whisper_root(cmd) { return .None }
+    let outcome = cpr_whisper_input(mut srv, caller_conn, player_name, px, py, pz, yaw, pitch, cmd)
+    .Some(cpr_whisper_feedback(mut srv, caller_conn, cmd, move outcome))
+}
+
+priv fn cpr_whisper_input(
+    mut srv: ServerState,
+    caller_conn: Option<u64>,
+    player_name: str,
+    px: f64,
+    py: f64,
+    pz: f64,
+    yaw: f32,
+    pitch: f32,
+    cmd: str,
+) -> RuntimeCmdOutcome needs { xb_net.NetTransport, xb_plugins.HotLoader } {
+    let ec = xb_commands.parse_extra_command(cmd) catch {
+        xb_commands.ParseError { message, cursor } => {
+            return RuntimeCmdOutcome.syntax_error(cmd, message, cursor)
+        },
+    }
+    let (targets, text) = match move ec {
+        .Msg { targets, text } => (move targets, move text),
+        _ => return RuntimeCmdOutcome.pass(),
+    }
+    cpr_deliver_whisper(mut srv, caller_conn, player_name, px, py, pz, yaw, pitch, cmd, targets, text)
+}
+
+/// Dispatches a player command to registered native plugins first, forwarding
+/// any non-empty output as system chat. Returns `true` if claimed.
+pub fn cpr_try_native_player_command(
+    mut srv: ServerState,
+    conn_id: xb_net.ConnId,
+    raw_cmd: str,
+) -> bool needs { xb_net.NetTransport, xb_plugins.HotLoader } {
+    let (nat_handled, nat_out) = dispatch_native_command(mut srv, .Some(conn_id.raw), raw_cmd)
+    if nat_handled {
+        if !nat_out.is_empty() && srv.sessions.contains(conn_id.raw) {
+            let _ = send_system_chat(mut srv, conn_id, nat_out, .None, false)
+        }
+        return true
+    }
+    false
+}
+
+/// Both command packet forms use the same permission gate and one pre-hook
+/// snapshot. A plugin that disconnects the sender terminates dispatch.
+priv fn dispatch_player_command(
+    mut srv: ServerState, conn_id: xb_net.ConnId, raw_cmd: str,
+) needs { std.sys.Fs, xb_net.NetTransport, xb_plugins.HotLoader } {
+    let route = hot_player_command_route(mut srv, conn_id, raw_cmd)
+    if route != .Rejected && srv.sessions.get_view(conn_id.raw) is .Some(s) {
+        let snap = player_snapshot_from_session(s)
+        if route == .Plugins {
+            reindex_plugin_resources_for_command(mut srv, raw_cmd)
+        }
+        let claimed = route == .Plugins && (dispatch_plugin_command(mut srv, snap, raw_cmd)
+            || (srv.sessions.contains(conn_id.raw) && cpr_try_native_player_command(mut srv, conn_id, raw_cmd)))
+        if !claimed && srv.sessions.contains(conn_id.raw) {
+            let _ = execute_command_line(
+                mut srv, conn_id, snap.name, snap.x, snap.y, snap.z, snap.yaw, snap.pitch, raw_cmd, false, false,
+            )
+        }
+    }
+    flush_pending_console_cmds(mut srv)
+}

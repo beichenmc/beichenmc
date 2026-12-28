@@ -1493,6 +1493,16 @@ pub fn trading_interact_villager(
         srv.sessions.insert(conn_raw, move s)
         return false
     }
+    let viewers = srv.merchant_sessions.keys_view()
+    for i in 0..viewers.len() {
+        let other = viewers[i]
+        if other != conn_raw && srv.merchant_sessions.get_view(other) is .Some(ms)
+            && ms.entity_id == entity_id && srv.sessions.get_view(other) is .Some(viewer)
+            && viewer.open_container_kind == OPEN_CONT_TRADING && !viewer.vitals.dead {
+            srv.sessions.insert(conn_raw, move s)
+            return false
+        }
+    }
     let handled = trading_open_villager(mut srv, mut s, entity_id)
     srv.sessions.insert(conn_raw, move s)
     handled
@@ -1575,6 +1585,7 @@ pub fn trading_click(
     ms.offer_index = if ms.offer_index < 0 && !vd.offers.is_empty() { 0i32 } else { ms.offer_index }
     trading_recompute_result(srv, s, mut ms, vd)
     let drops: Vec<xb_menu.GroundDrop> = []
+    let previous_level = vd.level
     let changed_offers = false
     if cc.slot_num == 2i16 {
         let can_do = match mode {
@@ -1596,6 +1607,9 @@ pub fn trading_click(
             let loops: u64 = if mode == .QuickMove { 64u64 } else { 1u64 }
             let done: u64 = 0u64
             let cont = true
+            let observe_trades = srv.hot_plugins.observing_commits
+            let traded_item_id = 0u32
+            let traded_count = 0i32
             while done < loops && cont {
                 trading_recompute_result(srv, s, mut ms, vd)
                 if xb_menu.is_empty(ms.result) {
@@ -1612,6 +1626,8 @@ pub fn trading_click(
                 let offer_xp = offer.xp
                 let offer_reward = offer.reward_exp
                 let adv_res = xb_menu.clone_stack(ms.result)
+                let res_item_id = adv_res.item_id
+                let res_count = adv_res.count
                 let cost_a = trading_effective_a(vd, s, offer)
                 let cost_b = if offer.buy_b_count > 0i32 { offer.buy_b_count } else { 0i32 }
                 if mode == .Pickup {
@@ -1636,6 +1652,23 @@ pub fn trading_click(
                         wi_spawn_drop_from_player(mut srv, s, move rem)
                     }
                     tr_take_payment(mut ms, cost_a, cost_b)
+                }
+                if observe_trades && res_item_id != 0u32 && res_count > 0u8 {
+                    if traded_count > 0i32 && res_item_id != traded_item_id {
+                        let trade_dim = srv.stage8.entity_dims.lookup(ms.entity_id) ?? 0u8
+                        queue_plugin_trade_complete(
+                            mut srv,
+                            conn_raw,
+                            trade_dim,
+                            ueid,
+                            xb_mobs.mob_spec(kind).registry_name,
+                            traded_item_id.cast_signed(),
+                            traded_count,
+                        )
+                        traded_count = 0i32
+                    }
+                    traded_item_id = res_item_id
+                    traded_count += res_count.to_i32()
                 }
                 adv_on_villager_trade_session(mut srv, s, ms.entity_id, adv_res)
                 adv_on_inventory_changed_session(mut srv, s, -1i64)
@@ -1675,7 +1708,7 @@ pub fn trading_click(
                             }
                         }
                         pop_xp += 5i32
-                        smp_apply_effect_to_entity(mut srv, ueid.cast_signed(), .Regeneration, 0u8, 200)
+                        smp_apply_effect_to_mob(mut srv, ueid.cast_signed(), .Regeneration, 0u8, 200)
                         broadcast_sound(mut srv, "minecraft:entity.villager.levelup", xb_proto.SOUND_SRC_NEUTRAL, mx, my + 0.8, mz, 1.0f32, 1.0f32, .None)
                     }
                 } else if offer_reward {
@@ -1699,6 +1732,18 @@ pub fn trading_click(
                 if mode == .Pickup {
                     cont = false
                 }
+            }
+            if observe_trades && traded_count > 0i32 {
+                let trade_dim = srv.stage8.entity_dims.lookup(ms.entity_id) ?? 0u8
+                queue_plugin_trade_complete(
+                    mut srv,
+                    conn_raw,
+                    trade_dim,
+                    ueid,
+                    xb_mobs.mob_spec(kind).registry_name,
+                    traded_item_id.cast_signed(),
+                    traded_count,
+                )
             }
         }
     } else {
@@ -1734,8 +1779,12 @@ pub fn trading_click(
     }
     trading_recompute_result(srv, s, mut ms, vd)
     let _ = drops
+    let changed_level = previous_level != vd.level
     srv.stage8.mobs.villagers.insert(ueid, move vd)
     srv.merchant_sessions.insert(conn_raw, move ms)
+    if changed_level {
+        s8_sync_villager_data(mut srv, ueid)
+    }
     if changed_offers {
         let ms2 = srv.merchant_sessions.remove(conn_raw)
         if ms2 is .Some(mm) {

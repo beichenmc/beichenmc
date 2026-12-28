@@ -1,0 +1,819 @@
+namespace xb_server
+
+// Slot ids are shared between the block and entity providers. A named range
+// selects only slots backed by the particular target, including empty slots.
+priv fn item_range(name: str) -> Vec<u64> {
+    match name {
+        "contents" => return [0u64],
+        "weapon" | "weapon.mainhand" => return [98u64],
+        "weapon.offhand" => return [99u64],
+        "weapon.*" => return [98u64, 99u64],
+        "armor.head" => return [103u64],
+        "armor.chest" => return [102u64],
+        "armor.legs" => return [101u64],
+        "armor.feet" => return [100u64],
+        "armor.body" => return [105u64],
+        "armor.*" => return [103u64, 102u64, 101u64, 100u64, 105u64],
+        "saddle" => return [106u64],
+        "horse.chest" | "player.cursor" => return [499u64],
+        _ => {},
+    }
+    let (prefix, base, size) = if name.starts_with("container.") { ("container.", 0u64, 54u64) }
+        else if name.starts_with("hotbar.") { ("hotbar.", 0u64, 9u64) }
+        else if name.starts_with("inventory.") { ("inventory.", 9u64, 27u64) }
+        else if name.starts_with("enderchest.") { ("enderchest.", 200u64, 27u64) }
+        else if name.starts_with("mob.inventory.") { ("mob.inventory.", 300u64, 8u64) }
+        else if name.starts_with("player.crafting.") { ("player.crafting.", 500u64, 4u64) }
+        else if name.starts_with("horse.") { ("horse.", 500u64, 15u64) }
+        else { return [] }
+    let tail = name[prefix.len()..name.len()]
+    if tail == "*" {
+        let ids: Vec<u64> = Vec.with_capacity(size)
+        for i in 0..size { ids.push(base + i) }
+        return ids
+    }
+    let n = std.num.parse_u64(tail) catch { std.Malformed { .. } | std.Overflow { .. } => return [] }
+    if n < size && tail == "$n" { [base + n] } else { [] }
+}
+
+priv struct ItemSelection {
+    ids: Vec<u64>,
+    use_origin: bool,
+}
+
+priv fn item_selection(raw: str) -> Result<ItemSelection, str> {
+    if raw.starts_with("{") || raw.starts_with("[") {
+        let tag = xb_nbt.parse_snbt(raw) catch { _ => return .Err("Failed to parse structure: invalid slot source") }
+        let .Compound(c) = tag else { return .Err("Failed to parse structure: expected slot source") }
+        let kind = s7_norm_id(c.get_str("type") ?? "")
+        if kind == "minecraft:empty" { return .Ok(ItemSelection { ids: [], use_origin: false }) }
+        if kind != "minecraft:slot_range" { return .Err("Failed to parse structure: unsupported slot source '$kind'") }
+        let name = c.get_str("slots") ?? ""
+        let ids = item_range(name)
+        if ids.is_empty() { return .Err("Unknown slot '$name'") }
+        let from = c.get_str("source") ?? "container"
+        if from != "container" && from != "this" { return .Ok(ItemSelection { ids: [], use_origin: false }) }
+        return .Ok(ItemSelection { ids: move ids, use_origin: from == "this" })
+    }
+    let ids = item_range(raw)
+    if ids.is_empty() {
+        return .Err("Can't find element '${s7_norm_id(raw)}' in registry 'minecraft:slot_source'")
+    }
+    .Ok(ItemSelection { ids: move ids, use_origin: false })
+}
+
+priv fn item_no_slot(role: str, raw: str) -> str {
+    if raw.starts_with("{") || raw.starts_with("[") { return "The $role does not have the requested slots" }
+    "The $role does not have slot $raw"
+}
+
+@derive(Copy)
+priv enum ItemOwner {
+    Player { cid: u64, eid: i32 }
+    Mob(i32)
+    Block(xb_math.BlockPos)
+}
+
+priv fn item_entity_owner(srv: ServerState, eid: i32) -> ItemOwner {
+    if find_conn_by_entity_id(srv, eid) is .Some(cid) { return .Player { cid, eid } }
+    .Mob(eid)
+}
+
+priv fn item_owners(mut srv: ServerState, target: xb_commands.ItemTarget, ctx: CmdExecCtx) -> Result<Vec<ItemOwner>, str> {
+    match target {
+        .Entity(sel) => {
+            let eids = resolve_selector_entities(mut srv, sel, ctx)
+            if eids.is_empty() { return .Err("No entity was found") }
+            let out: Vec<ItemOwner> = Vec.with_capacity(eids.len())
+            for i in 0..eids.len() { out.push(item_entity_owner(srv, eids[i])) }
+            .Ok(move out)
+        },
+        .Block(coords) => {
+            let pos = s7_resolve_block_pos(coords, ctx)
+            if !s7_valid_block_xz(pos.x, pos.z) || pos.y < srv.light.min_y() || pos.y >= srv.light.max_y() {
+                return .Err("That position is out of this world!")
+            }
+            if !cmd_world_has_chunk(srv, ctx.dim, pos.chunk_pos()) { return .Err("That position is not loaded") }
+            .Ok([ItemOwner.Block(pos)])
+        },
+    }
+}
+
+priv fn item_player_index(inv: xb_menu.PlayerInventory, id: u64) -> Option<u64> {
+    if id < 9u64 { return .Some(xb_menu.SLOT_HOTBAR_START + id) }
+    if id < 36u64 { return .Some(xb_menu.SLOT_MAIN_START + id - 9u64) }
+    if id == 98u64 { return .Some(xb_menu.selected_slot_index(inv)) }
+    if id == 99u64 { return .Some(xb_menu.SLOT_OFFHAND) }
+    if id >= 100u64 && id <= 103u64 { return .Some(xb_menu.SLOT_ARMOR_START + 103u64 - id) }
+    if id >= 500u64 && id <= 503u64 { return .Some(xb_menu.SLOT_CRAFT_START + id - 500u64) }
+    .None
+}
+
+priv fn item_equip_key(id: u64) -> str {
+    match id {
+        98 => "mainhand", 99 => "offhand", 100 => "feet", 101 => "legs",
+        102 => "chest", 103 => "head", 105 => "body", 106 => "saddle", _ => "",
+    }
+}
+
+priv fn item_read(mut srv: ServerState, owner: ItemOwner, id: u64) -> Option<xb_menu.ItemStack> {
+    match owner {
+        .Block(pos) => {
+            if srv.stage6.block_entities.get_view(pos) is .Some(be) {
+                match be {
+                    .Chest(c) | .Barrel(c) | .ShulkerBox(c) => return c.slots.get_cloned(id),
+                    .Hopper(h) => return h.slots.get_cloned(id),
+                    .Dispenser(d) | .Dropper(d) => return d.slots.get_cloned(id),
+                    .Crafter(c) => return c.slots.get_cloned(id),
+                    .ChiseledBookshelf(b) => return b.slots.get_cloned(id),
+                    .Jukebox(j) => return if id == 0u64 { .Some(xb_menu.clone_stack(j.record_item)) } else { .None },
+                    .DecoratedPot(p) => return if id == 0u64 { .Some(xb_menu.clone_stack(p.item)) } else { .None },
+                    _ => {},
+                }
+            }
+            s7_be_get_slot(mut srv, pos, "$id")
+        },
+        .Player { cid, eid: _ } => {
+            if id >= 200u64 && id < 227u64 { return s7_get_enderchest_slot(srv, cid, id - 200u64) }
+            let .Some(s) = srv.sessions.get_view(cid) else { return .None }
+            if id == 499u64 { return .Some(xb_menu.clone_stack(s.inventory.cursor)) }
+            let .Some(i) = item_player_index(s.inventory, id) else { return .None }
+            s.inventory.slots.get_cloned(i)
+        },
+        .Mob(eid) => {
+            if id < 54u64 {
+                if !srv.stage6.cart_items.contains(eid) {
+                    let size = s8_veh_container_slots(srv, eid.cast_unsigned())
+                    if id >= size { return .None }
+                    s6_cart_ensure(mut srv, eid, size)
+                }
+                let .Some(slots) = srv.stage6.cart_items.get_view(eid) else { return .None }
+                return slots.get_cloned(id)
+            }
+            if id >= 300u64 && id < 308u64 {
+                let uid = eid.cast_unsigned()
+                let .Some(kind) = srv.stage8.mobs.kind_of(uid) else { return .None }
+                if kind != .Villager && kind != .WanderingTrader { return .None }
+                if srv.stage8.mob_inventory.get_view(uid) is .Some(inv) {
+                    if id - 300u64 < inv.len() { return inv.get_cloned(id - 300u64) }
+                }
+                return .Some(xb_menu.ItemStack.empty())
+            }
+            let key = item_equip_key(id)
+            if key.is_empty() { return .None }
+            let .Some(kind) = srv.stage8.mobs.kind_of(eid.cast_unsigned()) else { return .None }
+            if !s8_has_living_wire_data(kind) { return .None }
+            .Some(s7_entity_slot_stack(srv, eid, key) ?? xb_menu.ItemStack.empty())
+        },
+    }
+}
+
+// Resolve the complete modifier before a source is touched. Inline values use
+// the typed codec; enabled packs can also carry the legacy "function" key.
+priv enum ItemEffect {
+    Count { amount: i32, add: bool }
+    Limit { low: i32, high: i32 }
+    Damage { fraction: f64, add: bool }
+    Components(xb_nbt.NbtCompound)
+    Potion(str)
+    Enchantments { levels: Vec<(str, i32)>, add: bool }
+    Smelt(bool)
+}
+
+priv fn item_pack_modifier(srv: ServerState, raw: str) -> Option<str> needs { std.sys.Fs } {
+    let reader = xb_commands.CmdReader.new(raw.clone())
+    let id = reader.read_resource_location() catch { xb_commands.ParseError { .. } => return .None }
+    if reader.can_read() || id.contains("..") || id.contains("//") { return .None }
+    let parts = id.split(":")
+    if parts.len() != 2u64 || parts[0] == "." || parts[1].starts_with("/") { return .None }
+    let rel = "data/${parts[0]}/item_modifier/${parts[1]}.json"
+    let n = srv.extra.packs.len()
+    for i in 0..n {
+        let pack = srv.extra.packs[n - 1u64 - i]
+        if pack.enabled && !pack.is_builtin {
+            if extra_read_text_opt(std.path.join(pack.path, rel)) is .Some(body) { return .Some(move body) }
+        }
+    }
+    .None
+}
+
+priv fn item_decode_effects(
+    srv: ServerState, tag: xb_nbt.NbtTag, pack: bool, depth: u32, mut out: Vec<ItemEffect>,
+) -> str needs { std.sys.Fs } {
+    if depth >= 32u32 || out.len() >= 4096u64 { return "item modifier too complex" }
+    match tag {
+        .List(list) => {
+            for i in 0..list.len() {
+                let .Some(child) = list.get_view(i) else { return "invalid sequence" }
+                let err = item_decode_effects(srv, child, pack, depth + 1u32, mut out)
+                if !err.is_empty() { return err }
+            }
+        },
+        .Compound(c) => {
+            let name = match c.get_str("type") {
+                .Some(id) => id,
+                .None => if pack { c.get_str("function") ?? "" } else { "" },
+            }
+            if name.is_empty() { return "missing item modifier type" }
+            if c.get_view("conditions").is_some() || c.get_view("condition").is_some() {
+                return "unsupported item modifier condition"
+            }
+            let add = c.get_bool("add") ?? false
+            if c.get_view("add").is_some() && c.get_bool("add").is_none() { return "invalid add flag" }
+            match s7_norm_id(name) {
+                "minecraft:set_count" => {
+                    let .Some(amount) = extra_c_int(c, "count") else { return "expected numeric count" }
+                    out.push(.Count { amount, add })
+                },
+                "minecraft:limit_count" => {
+                    if extra_c_int(c, "limit") is .Some(n) {
+                        out.push(.Limit { low: n, high: n })
+                    } else {
+                        let .Some(limit) = c.get_compound("limit") else { return "expected count limit" }
+                        let low = extra_c_int(limit, "min") ?? 0i32
+                        let high = extra_c_int(limit, "max") ?? std.i32.MAX
+                        if low > high || (extra_c_int(limit, "min").is_none() && extra_c_int(limit, "max").is_none()) {
+                            return "invalid count limit"
+                        }
+                        out.push(.Limit { low, high })
+                    }
+                },
+                "minecraft:set_damage" => {
+                    let .Some(fraction) = extra_c_num(c, "damage") else { return "expected numeric damage" }
+                    out.push(.Damage { fraction, add })
+                },
+                "minecraft:set_components" => {
+                    let .Some(components) = c.get_compound("components") else { return "expected components" }
+                    out.push(.Components(move components))
+                },
+                "minecraft:set_name" => {
+                    let .Some(text) = c.get_cloned("name") else { return "expected name" }
+                    let target = c.get_str("target") ?? "custom_name"
+                    if target != "custom_name" && target != "item_name" { return "invalid name target" }
+                    let patch = xb_nbt.NbtCompound.new()
+                    patch.insert(s7_norm_id(target), move text)
+                    out.push(.Components(move patch))
+                },
+                "minecraft:set_potion" => {
+                    let .Some(id) = c.get_str("id") else { return "expected potion id" }
+                    out.push(.Potion(s7_norm_id(id)))
+                },
+                "minecraft:set_enchantments" => {
+                    let .Some(entries) = c.get_compound("enchantments") else { return "expected enchantments" }
+                    let keys = entries.keys_view()
+                    let levels: Vec<(str, i32)> = Vec.with_capacity(keys.len())
+                    for i in 0..keys.len() {
+                        let .Some(level) = extra_c_int(entries, keys[i]) else { return "expected numeric enchantment level" }
+                        levels.push((s7_norm_id(keys[i]), level))
+                    }
+                    out.push(.Enchantments { levels: move levels, add })
+                },
+                "minecraft:furnace_smelt" => {
+                    if c.contains("use_input_count") && c.get_bool("use_input_count").is_none() {
+                        return "invalid use_input_count flag"
+                    }
+                    out.push(.Smelt(c.get_bool("use_input_count") ?? true))
+                },
+                "minecraft:sequence" => {
+                    let .Some(functions) = c.get_view("functions") else { return "expected functions" }
+                    return item_decode_effects(srv, functions, pack, depth + 1u32, mut out)
+                },
+                "minecraft:reference" => {
+                    let .Some(id) = c.get_str("name") else { return "expected modifier name" }
+                    let .Some(body) = item_pack_modifier(srv, id) else { return "unknown item modifier '$id'" }
+                    let inner = xb_nbt.parse_snbt(body) catch {
+                        xb_nbt.NbtError.SnbtError { .. } => return "invalid item modifier '$id'",
+                        err => return "Failed to parse structure: ${std.text.show(err)}",
+                    }
+                    return item_decode_effects(srv, inner, true, depth + 1u32, mut out)
+                },
+                _ => return "unknown item modifier type '$name'",
+            }
+        },
+        _ => return "expected item modifier compound or sequence",
+    }
+    ""
+}
+
+priv fn item_modifier(srv: ServerState, raw: str, mut effects: Vec<ItemEffect>) -> str needs { std.sys.Fs } {
+    let pack = !raw.starts_with("{") && !raw.starts_with("[")
+    let body = if pack {
+        let .Some(text) = item_pack_modifier(srv, raw) else {
+            return "Can't find element '${s7_norm_id(raw)}' in registry 'minecraft:item_modifier'"
+        }
+        text
+    } else { raw.clone() }
+    let tag = xb_nbt.parse_snbt(body) catch {
+        xb_nbt.NbtError.SnbtError { .. } => return "Failed to parse structure: invalid item modifier",
+        err => return "Failed to parse structure: ${std.text.show(err)}",
+    }
+    let err = item_decode_effects(srv, tag, pack, 0u32, mut effects)
+    if err.is_empty() { return "" }
+    if pack { return "Can't find element '${s7_norm_id(raw)}' in registry 'minecraft:item_modifier'" }
+    "Failed to parse structure: $err"
+}
+
+priv fn item_apply(srv: ServerState, effects: Vec<ItemEffect>, mut st: xb_menu.ItemStack) {
+    if xb_menu.is_empty(st) { return }
+    let count = st.count.to_i64()
+    for i in 0..effects.len() {
+        match effects[i] {
+            .Count { amount, add } => {
+                count = if add { std.num.max(0i64, count) + amount.to_i64() } else { amount.to_i64() }
+            },
+            .Limit { low, high } => {
+                count = std.num.clamp(count, low.to_i64(), high.to_i64())
+            },
+            .Damage { fraction, add } => {
+                if st.max_damage > 0u16 && !st.components.contains("minecraft:unbreakable") {
+                    let max = st.max_damage.to_f32()
+                    let base = if add { 1.0f32 - st.damage.to_f32() / max } else { 0.0f32 }
+                    st.damage = ((1.0f32 - std.num.clamp(base + fraction.to_f32(), 0.0f32, 1.0f32)) * max).to_u16()
+                }
+            },
+            .Components(patch) => {
+                let keys = patch.keys_view()
+                for j in 0..keys.len() {
+                    let key = keys[j]
+                    let remove = key.starts_with("!")
+                    let id = if remove { s7_norm_id(key[1..key.len()]) } else { s7_norm_id(key) }
+                    match id {
+                        "minecraft:enchantments" | "minecraft:stored_enchantments" => st.enchants.clear(),
+                        "minecraft:potion_contents" => st.potion_id = 0u8,
+                        "minecraft:damage" => st.damage = 0u16,
+                        "minecraft:max_damage" => st.max_damage = 0u16,
+                        "minecraft:max_stack_size" => st.max_stack = 1u8,
+                        _ => {},
+                    }
+                    if remove {
+                        let _ = st.components.remove(id)
+                    } else if patch.get_cloned(key) is .Some(value) {
+                        st.components.insert(move id, move value)
+                    }
+                }
+                if st.components.get_int("minecraft:max_stack_size") is .Some(n) {
+                    st.max_stack = std.num.clamp(n, 1i32, 99i32).to_u8()
+                }
+                if st.components.get_int("minecraft:max_damage") is .Some(n) {
+                    st.max_damage = std.num.clamp(n, 0i32, 65535i32).to_u16()
+                }
+                xb_menu.extract_typed_item_components(mut st)
+            },
+            .Potion(id) => {
+                let potion = xb_menu.potion_id_of(id)
+                if potion != 0u8 {
+                    let contents = st.components.get_compound("minecraft:potion_contents") ?? xb_nbt.NbtCompound.new()
+                    contents.put_str("potion", id.clone())
+                    st.components.put_compound("minecraft:potion_contents", move contents)
+                    st.potion_id = potion
+                }
+            },
+            .Enchantments { levels, add } => {
+                if item_name_by_id(srv, st.item_id) == "minecraft:book" {
+                    if resolve_item_id(srv, "minecraft:enchanted_book") is .Some(book) {
+                        st.item_id = book
+                        st.max_stack = item_max_stack(srv, book, "minecraft:enchanted_book")
+                    }
+                }
+                for j in 0..levels.len() {
+                    let (name, level) = levels[j]
+                    let prior = if add { xb_menu.enchant_level_named(st, name).to_i64() } else { 0i64 }
+                    xb_menu.set_enchant_named(mut st, name, std.num.clamp(prior + level.to_i64(), 0i64, 255i64).to_u8())
+                }
+            },
+            .Smelt(use_input_count) => {
+                if count > 0i64 && xb_menu.lookup_smelting(srv.recipes, st.item_id) is .Some(recipe) {
+                    let multiplier = if use_input_count { count } else { 1i64 }
+                    count = std.num.min(multiplier * recipe.result_count.to_i64(), recipe.result_max_stack.to_i64())
+                    st = xb_menu.ItemStack.new(recipe.result_item_id, recipe.result_count, recipe.result_max_stack)
+                }
+            },
+        }
+    }
+    if count <= 0i64 {
+        st = xb_menu.ItemStack.empty()
+    } else {
+        st.count = std.num.min(count, xb_menu.max_stack_size(st).to_i64()).to_u8()
+    }
+}
+
+priv struct ItemUpdates {
+    inventory: bool,
+    equipment: Vec<u64>,
+    container: bool,
+}
+
+priv fn item_block_put(mut srv: ServerState, pos: xb_math.BlockPos, id: u64, next: xb_menu.ItemStack) -> bool needs { xb_net.NetTransport } {
+    let kind = match srv.stage6.block_entities.get_view(pos) {
+        .Some(be) => be.kind(),
+        .None => return false,
+    }
+    let empty = xb_menu.is_empty(next)
+    let prop = match kind {
+        .ChiseledBookshelf => "slot_${id}_occupied",
+        .Jukebox => "has_record",
+        .DecoratedPot | .Crafter => "",
+        _ => return s7_be_set_slot(mut srv, pos, "$id", xb_menu.clone_stack(next)),
+    }
+    let .Some(be) = srv.stage6.block_entities.remove(pos) else { return false }
+    match move be {
+        .ChiseledBookshelf(b) => {
+            b.last_interacted_slot = id.to_i32()
+            b.slots[id] = xb_menu.clone_stack(next)
+            srv.stage6.block_entities.insert(pos, .ChiseledBookshelf(move b))
+        },
+        .Jukebox(j) => {
+            xb_block_entities.jukebox_insert_record(mut j, xb_menu.clone_stack(next), 1u8)
+            srv.stage6.block_entities.insert(pos, .Jukebox(move j))
+            if empty {
+                broadcast_level_event(mut srv, 1011, pos, 0, false, .None)
+            } else {
+                let song = uo_jukebox_song_id(srv, next)
+                broadcast_level_event(mut srv, 1010, pos, song, false, .None)
+            }
+        },
+        .DecoratedPot(p) => {
+            p.item = xb_menu.clone_stack(next)
+            srv.stage6.block_entities.insert(pos, .DecoratedPot(move p))
+        },
+        .Crafter(c) => {
+            c.disabled_slots = c.disabled_slots & (0xFFFFu16 ^ (1u16 << id.to_u16()))
+            c.slots[id] = xb_menu.clone_stack(next)
+            srv.stage6.block_entities.insert(pos, .Crafter(move c))
+        },
+        other => {
+            srv.stage6.block_entities.insert(pos, move other)
+            return false
+        },
+    }
+    if !prop.is_empty() {
+        let state = srv.world.get_block(pos)
+        if s6_state_with_prop(srv, state, prop, if empty { "false" } else { "true" }) is .Some(ns) {
+            let _ = pr_set_block_diff(mut srv, pos, ns, .None, -1i32)
+        }
+        stage6_broadcast_be_at(mut srv, pos)
+    }
+    true
+}
+
+priv fn item_put(mut srv: ServerState, owner: ItemOwner, id: u64, current: xb_menu.ItemStack, next: xb_menu.ItemStack, mut updates: ItemUpdates) -> bool needs { xb_net.NetTransport } {
+    match owner {
+        .Block(pos) => {
+            if xb_menu.stacks_match(current, next) { return true }
+            // A bookshelf declines non-books internally; its slot accessor
+            // still accepts the write without changing the existing book.
+            if !xb_menu.is_empty(next) && srv.stage6.block_entities.get_view(pos) is .Some(.ChiseledBookshelf(_)) {
+                if !uo_item_tag_has(srv, "minecraft:bookshelf_books", next.item_id) { return true }
+            }
+            if !item_block_put(mut srv, pos, id, next) { return false }
+            updates.container = true
+            true
+        },
+        .Mob(eid) => {
+            if id < 54u64 {
+                if xb_menu.stacks_match(current, next) { return true }
+                if !s6_cart_replace_slot(mut srv, eid, id, xb_menu.clone_stack(next)) { return false }
+                updates.container = true
+                return true
+            }
+            if id >= 300u64 && id < 308u64 {
+                if xb_menu.stacks_match(current, next) { return true }
+                let uid = eid.cast_unsigned()
+                let inv = srv.stage8.mob_inventory.remove(uid) ?? []
+                let idx = id - 300u64
+                while inv.len() <= idx { inv.push(xb_menu.ItemStack.empty()) }
+                inv[idx] = xb_menu.clone_stack(next)
+                srv.stage8.mob_inventory.insert(uid, move inv)
+                smp_sync_inventory_nbt(mut srv, uid)
+                return true
+            }
+            s7_write_mob_equipment(mut srv, eid, item_equip_key(id), next)
+        },
+        .Player { cid, eid: _ } => {
+            if id >= 100u64 && id <= 102u64 && !xb_menu.is_empty(next) {
+                let .Some(def) = equippable_of(srv, next) else { return false }
+                if def.slot != item_equip_key(id) { return false }
+            }
+            if xb_menu.stacks_match(current, next) { return true }
+            if id >= 200u64 && id < 227u64 {
+                return s7_set_enderchest_slot(mut srv, cid, id - 200u64, next)
+            }
+            let .Some(s) = srv.sessions.remove(cid) else { return false }
+            if id == 499u64 {
+                s.inventory.cursor = xb_menu.clone_stack(next)
+            } else {
+                let .Some(i) = item_player_index(s.inventory, id) else {
+                    srv.sessions.insert(cid, move s)
+                    return false
+                }
+                s.inventory.slots[i] = xb_menu.clone_stack(next)
+                if i == xb_menu.selected_slot_index(s.inventory) || i == xb_menu.SLOT_OFFHAND || (i >= xb_menu.SLOT_ARMOR_START && i <= xb_menu.SLOT_ARMOR_END) {
+                    updates.equipment.push(i)
+                }
+                if !xb_menu.is_empty(next) && id >= 99u64 && id <= 103u64 {
+                    let name = item_name_by_id(srv, next.item_id)
+                    if id != 99u64 || name == "minecraft:shield" {
+                        let sound = if name.contains("elytra") { "minecraft:item.armor.equip_elytra" }
+                            else if name.contains("diamond_") { "minecraft:item.armor.equip_diamond" }
+                            else { "minecraft:item.armor.equip_generic" }
+                        broadcast_sound(mut srv, sound, xb_proto.SOUND_SRC_PLAYERS, s.x, s.y + 1.0, s.z, 1.0f32, 1.0f32, .None)
+                    }
+                }
+            }
+            updates.inventory = true
+            srv.sessions.insert(cid, move s)
+            true
+        },
+    }
+}
+
+priv fn item_sync(mut srv: ServerState, owner: ItemOwner, updates: ItemUpdates) needs { xb_net.NetTransport } {
+    match owner {
+        .Block(pos) => {
+            if updates.container {
+                srv.stage6.block_entities.touch()
+                stage6_mark_chunk_dirty(mut srv, pos.chunk_pos())
+                s6_live_sync_container(mut srv, pos)
+            }
+        },
+        .Mob(eid) => {
+            if updates.container { s8_veh_sync_container(mut srv, eid.cast_unsigned()) }
+        },
+        .Player { cid, eid } => {
+            if !updates.inventory { return }
+            let .Some(s) = srv.sessions.remove(cid) else { return }
+            let _ = xb_menu.bump_state(mut s.inventory)
+            let _ = send_container_content(mut srv, s.conn_id, s.inventory)
+            sync_session_to_entity_table(mut srv, s)
+            srv.sessions.insert(cid, move s)
+            for i in 0..updates.equipment.len() {
+                s7_sync_player_equipment_slot(mut srv, cid, eid, updates.equipment[i])
+            }
+        },
+    }
+}
+
+// Commands open pending containers without a player, luck bonus or advancement.
+priv fn item_roll_pending(mut srv: ServerState, mut extra: xb_nbt.NbtCompound) -> Vec<xb_menu.ItemStack> {
+    let table = extra.get_str("LootTable") ?? ""
+    let seed = extra.get_long("LootTableSeed") ?? 0i64
+    let _ = extra.remove("LootTable")
+    let _ = extra.remove("LootTableSeed")
+    let drops: Vec<xb_menu.ItemStack> = []
+    let reg: Option<view xb_data.ItemRegistry> = match srv.item_registry {
+        .Some(items) => .Some(items),
+        .None => .None,
+    }
+    let ctx = xb_loot.LootContext.default()
+    if seed != 0i64 {
+        let rng = xb_loot.LootRandom.new(seed, srv.level_dat.seed)
+        xb_loot.roll_loot(srv.stage7.loot_reg, table, ctx, reg, mut rng, mut drops)
+    } else {
+        xb_loot.roll_loot(srv.stage7.loot_reg, table, ctx, reg, mut srv.stage8.loot_rng, mut drops)
+    }
+    drops
+}
+
+priv fn item_roll_slots(mut srv: ServerState, mut extra: xb_nbt.NbtCompound, mut slots: Vec<xb_menu.ItemStack>) {
+    let drops = item_roll_pending(mut srv, mut extra)
+    let slot = 0u64
+    for i in 0..drops.len() {
+        if xb_menu.is_empty(drops[i]) { continue }
+        while slot < slots.len() && !xb_menu.is_empty(slots[slot]) { slot += 1u64 }
+        if slot == slots.len() { break }
+        slots[slot] = std.mem.replace(mut drops[i], xb_menu.ItemStack.empty())
+        slot += 1u64
+    }
+}
+
+priv fn item_prepare(mut srv: ServerState, owner: ItemOwner, spec: ItemSelection, ctx: CmdExecCtx, role: str) -> str {
+    let .Block(pos) = owner else { return "" }
+    if spec.ids.is_empty() { return "" }
+    s7_item_ensure_container(mut srv, pos, ctx)
+    let (size, pending) = match srv.stage6.block_entities.get_view(pos) {
+        .Some(.Chest(c)) | .Some(.Barrel(c)) | .Some(.ShulkerBox(c)) => (c.slots.len(), c.extra.contains("LootTable")),
+        .Some(.Hopper(h)) => (h.slots.len(), h.extra.contains("LootTable")),
+        .Some(.Dispenser(d)) | .Some(.Dropper(d)) => (d.slots.len(), d.extra.contains("LootTable")),
+        .Some(.Crafter(c)) => (c.slots.len(), c.extra.contains("LootTable")),
+        .Some(.DecoratedPot(p)) => (1u64, p.extra.contains("LootTable")),
+        .Some(.Furnace(_)) | .Some(.BrewingStand(_)) | .Some(.ChiseledBookshelf(_)) | .Some(.Jukebox(_)) => return "",
+        _ => return "$role position ${pos.x}, ${pos.y}, ${pos.z} is not a container",
+    }
+    if !pending || spec.ids[0] >= size { return "" }
+    let .Some(be) = srv.stage6.block_entities.remove(pos) else { return "" }
+    let rolled: xb_block_entities.BlockEntity = match move be {
+        .Chest(c) => {
+            item_roll_slots(mut srv, mut c.extra, mut c.slots)
+            xb_block_entities.BlockEntity.Chest(move c)
+        },
+        .Barrel(c) => {
+            item_roll_slots(mut srv, mut c.extra, mut c.slots)
+            xb_block_entities.BlockEntity.Barrel(move c)
+        },
+        .ShulkerBox(c) => {
+            item_roll_slots(mut srv, mut c.extra, mut c.slots)
+            xb_block_entities.BlockEntity.ShulkerBox(move c)
+        },
+        .Hopper(h) => {
+            item_roll_slots(mut srv, mut h.extra, mut h.slots)
+            xb_block_entities.BlockEntity.Hopper(move h)
+        },
+        .Dispenser(d) => {
+            item_roll_slots(mut srv, mut d.extra, mut d.slots)
+            xb_block_entities.BlockEntity.Dispenser(move d)
+        },
+        .Dropper(d) => {
+            item_roll_slots(mut srv, mut d.extra, mut d.slots)
+            xb_block_entities.BlockEntity.Dropper(move d)
+        },
+        .Crafter(c) => {
+            item_roll_slots(mut srv, mut c.extra, mut c.slots)
+            for i in 0..c.slots.len() {
+                if !xb_menu.is_empty(c.slots[i]) {
+                    c.disabled_slots = c.disabled_slots & (0xFFFFu16 ^ (1u16 << i.to_u16()))
+                }
+            }
+            xb_block_entities.BlockEntity.Crafter(move c)
+        },
+        .DecoratedPot(p) => {
+            let drops = item_roll_pending(mut srv, mut p.extra)
+            if !drops.is_empty() { p.item = std.mem.replace(mut drops[0], xb_menu.ItemStack.empty()) }
+            xb_block_entities.BlockEntity.DecoratedPot(move p)
+        },
+        other => other,
+    }
+    srv.stage6.block_entities.insert(pos, move rolled)
+    srv.stage6.block_entities.touch()
+    stage6_mark_chunk_dirty(mut srv, pos.chunk_pos())
+    s6_live_sync_container(mut srv, pos)
+    ""
+}
+
+priv fn item_select_owner(srv: ServerState, owner: ItemOwner, spec: ItemSelection, ctx: CmdExecCtx) -> ItemOwner {
+    if spec.use_origin { return item_entity_owner(srv, ctx.origin_id) }
+    owner
+}
+
+// Read the entire source before the first write. This also handles overlapping
+// source/destination ranges and a selector matching more than one source.
+priv fn item_copies(
+    mut srv: ServerState, source: xb_commands.ItemTarget, slots: str, modifier: Option<str>,
+    ctx: CmdExecCtx, mut items: Vec<xb_menu.ItemStack>,
+) -> str needs { std.sys.Fs } {
+    let owners = match item_owners(mut srv, source, ctx) {
+        .Ok(v) => v,
+        .Err(err) => return err,
+    }
+    let spec = match item_selection(slots) {
+        .Ok(v) => v,
+        .Err(err) => return err,
+    }
+    let effects: Vec<ItemEffect> = []
+    if modifier is .Some(raw) {
+        let err = item_modifier(srv, raw, mut effects)
+        if !err.is_empty() { return err }
+    }
+    for i in 0..owners.len() {
+        let owner = item_select_owner(srv, owners[i], spec, ctx)
+        let err = item_prepare(mut srv, owner, spec, ctx, "Source")
+        if !err.is_empty() { return err }
+        for j in 0..spec.ids.len() {
+            if item_read(mut srv, owner, spec.ids[j]) is .Some(st) {
+                if modifier.is_some() { item_apply(srv, effects, mut st) }
+                items.push(move st)
+            }
+        }
+    }
+    if items.is_empty() { return item_no_slot("source", slots) }
+    ""
+}
+
+priv fn item_write_target(
+    mut srv: ServerState, owner: ItemOwner, spec: ItemSelection, mode: xb_commands.ItemMode,
+    items: Vec<xb_menu.ItemStack>, effects: Vec<ItemEffect>, mut selected: bool,
+) -> i32 needs { xb_net.NetTransport } {
+    // A write always has a nonempty provider. Only modify draws its input
+    // from the destination, skipping empty slots.
+    let modify = items.is_empty()
+    let updates = ItemUpdates { inventory: false, equipment: [], container: false }
+    let accepted = 0i32
+    let index = 0u64
+    for j in 0..spec.ids.len() {
+        if !modify && mode == .Replace && index == items.len() { break }
+        let id = spec.ids[j]
+        let .Some(current) = item_read(mut srv, owner, id) else { continue }
+        if modify && xb_menu.is_empty(current) { continue }
+        selected = true
+        let wrote = if modify {
+            let next = xb_menu.clone_stack(current)
+            item_apply(srv, effects, mut next)
+            item_put(mut srv, owner, id, current, next, mut updates)
+        } else if index < items.len() {
+            let ok = item_put(mut srv, owner, id, current, items[index], mut updates)
+            index += 1u64
+            if mode == .Fill && index == items.len() { index = 0u64 }
+            ok
+        } else {
+            // Override continues with empty stacks after provider exhaustion.
+            item_put(mut srv, owner, id, current, xb_menu.ItemStack.empty(), mut updates)
+        }
+        if wrote { accepted += 1i32 }
+    }
+    item_sync(mut srv, owner, updates)
+    accepted
+}
+
+priv fn item_owner_label(srv: ServerState, owner: ItemOwner) -> str {
+    match owner {
+        .Block(pos) => "at ${pos.x}, ${pos.y}, ${pos.z}",
+        .Player { cid, eid: _ } => {
+            let .Some(s) = srv.sessions.get_view(cid) else { return "" }
+            "on ${s.name}"
+        },
+        .Mob(eid) => "on ${s7_entity_display_name(srv, eid)}",
+    }
+}
+
+priv fn exec_s7_item_here(
+    mut srv: ServerState, cmd: xb_commands.ItemCmd, ctx: CmdExecCtx,
+) -> (str, i32) needs { std.sys.Fs, xb_net.NetTransport } {
+    let owners = match item_owners(mut srv, cmd.target, ctx) {
+        .Ok(v) => v,
+        .Err(err) => return (err, 0i32),
+    }
+    let spec = match item_selection(cmd.slots) {
+        .Ok(v) => v,
+        .Err(err) => return (err, 0i32),
+    }
+    let items: Vec<xb_menu.ItemStack> = []
+    let effects: Vec<ItemEffect> = []
+    let known = false
+    let mode: xb_commands.ItemMode = match cmd.action {
+        .With { mode, item, count } => {
+            let name = s7_norm_id(xb_commands.ocm_item_base(item))
+            let air = name == "minecraft:air"
+            if !air {
+                let err = s7_item_spec_error(srv, item)
+                if !err.is_empty() { return (err, 0i32) }
+            }
+            let .Some(stack) = s7_parse_item_spec(srv, item, count) else { return ("Unknown item '$item'", 0i32) }
+            // The constructor clamps against the prototype before the component
+            // patch. Validate the requested quantity against the resulting stack.
+            let max = if air { item_max_stack(srv, 0u32, name).to_u32() } else { xb_menu.max_stack_size(stack).to_u32() }
+            if count > max { return ("$name can only stack up to $max", 0i32) }
+            if !air { stack.count = count.to_u8() }
+            items.push(move stack)
+            known = true
+            mode
+        },
+        .From { mode, source, slots, modifier } => {
+            let err = item_copies(mut srv, source, slots, modifier, ctx, mut items)
+            if !err.is_empty() { return (err, 0i32) }
+            mode
+        },
+        .Modify(raw) => {
+            let err = item_modifier(srv, raw, mut effects)
+            if !err.is_empty() { return (err, 0i32) }
+            xb_commands.ItemMode.Replace
+        },
+    }
+    let total = 0i32
+    let hits = 0u64
+    let selected = false
+    let last = 0u64
+    for i in 0..owners.len() {
+        let owner = item_select_owner(srv, owners[i], spec, ctx)
+        let err = item_prepare(mut srv, owner, spec, ctx, "Target")
+        if !err.is_empty() { return (err, 0i32) }
+        let changed = item_write_target(mut srv, owner, spec, mode, items, effects, mut selected)
+        if changed > 0i32 {
+            total += changed
+            last = i
+            hits += 1u64
+        }
+    }
+    if !selected { return (item_no_slot("target", cmd.slots), 0i32) }
+    if hits == 0u64 {
+        if known {
+            let name = if xb_menu.is_empty(items[0]) { "minecraft:air" } else { item_name_by_id(srv, items[0].item_id) }
+            return ("No targets accepted item ${items[0].count} $name into the specified slots", 0i32)
+        }
+        return ("No targets accepted items into the specified slots", 0i32)
+    }
+    let verb = if items.is_empty() { "Modified" } else { "Replaced" }
+    let suffix = if known { " with [${s7_item_display_name(srv, items[0])}]" } else { "" }
+    if hits == 1u64 {
+        let label = item_owner_label(srv, owners[last])
+        return ("$verb $total slot(s) $label$suffix", total)
+    }
+    ("$verb slot(s) on $hits entities$suffix", total)
+}
+
+priv fn exec_s7_item(
+    mut srv: ServerState, cmd: xb_commands.ItemCmd, ctx: CmdExecCtx,
+) -> (str, i32) needs { std.sys.Fs, xb_net.NetTransport } {
+    let entered = dim_enter(mut srv, ctx.dim)
+    let result = exec_s7_item_here(mut srv, cmd, ctx)
+    if entered { dim_leave(mut srv) }
+    result
+}

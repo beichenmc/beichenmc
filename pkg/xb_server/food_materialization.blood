@@ -1,0 +1,382 @@
+/// Materialization helpers for `CustomItemDef` food, rarity, glint, custom-data
+/// SNBT, and typed `minecraft:suspicious_stew_effects` components.
+namespace xb_server
+
+priv fn fm_ascii_lower_str(raw: str) -> str {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return ""
+    }
+    let out = std.bytes.Bytes.with_capacity(trimmed.len())
+    for i in 0u64..trimmed.len() {
+        let b = trimmed.byte(i)
+        if b >= 65u8 && b <= 90u8 {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.into_str_lossy()
+}
+
+/// Validates and normalizes a `minecraft:rarity` string (`common`, `uncommon`,
+/// `rare`, `epic`), accepting an optional `minecraft:` prefix and mixed case.
+pub fn fm_normalize_rarity(raw: str) -> Option<str> {
+    let lower = fm_ascii_lower_str(raw)
+    if lower.is_empty() {
+        return .None
+    }
+    let short = if lower.starts_with("minecraft:") {
+        lower[10u64..lower.len()].clone()
+    } else {
+        lower
+    }
+    match short {
+        "common" => .Some("common"),
+        "uncommon" => .Some("uncommon"),
+        "rare" => .Some("rare"),
+        "epic" => .Some("epic"),
+        _ => .None,
+    }
+}
+
+/// Qualifies a mob effect ID for `minecraft:suspicious_stew_effects`, prepending
+/// `minecraft:` to bare effect names. Returns `.None` for empty or malformed IDs.
+pub fn fm_qualify_effect_id(raw: str) -> Option<str> {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    if trimmed.contains(":") {
+        let colon_opt: Option<u64> = try {
+            .Some(trimmed.find(":")?)
+        } catch {
+            NotFound { .. } => .None,
+        }
+        let .Some(colon) = colon_opt else { return .None }
+        if colon == 0u64 || colon + 1u64 >= trimmed.len() {
+            return .None
+        }
+        return .Some(xb_api.own_str(trimmed))
+    }
+    let lower = fm_ascii_lower_str(trimmed)
+    .Some(xb_api.own_str("minecraft:$lower"))
+}
+
+/// Returns `true` when `def` specifies food properties or suspicious stew effects.
+pub fn fm_def_has_food(def: xb_api.CustomItemDef) -> bool {
+    def.consumable_nutrition > 0
+        || (std.f32.is_finite(def.consumable_saturation) && def.consumable_saturation > 0.0f32)
+        || def.always_edible
+}
+
+/// Returns `true` when `def` should be consumable (food properties, stew effects, or explicit consumable override).
+pub fn fm_def_needs_consumable(def: xb_api.CustomItemDef) -> bool {
+    fm_def_has_food(def) || !def.stew_effects.is_empty() || def.consumable.is_some()
+}
+
+priv fn fm_normalize_consume_animation(raw: str) -> str {
+    let lower = fm_ascii_lower_str(raw)
+    if lower.is_empty() {
+        return "eat"
+    }
+    let short = if lower.starts_with("minecraft:") {
+        lower[10u64..lower.len()].clone()
+    } else {
+        lower
+    }
+    match short {
+        "none" => "none",
+        "eat" => "eat",
+        "drink" => "drink",
+        "block" => "block",
+        "bow" => "bow",
+        "trident" => "trident",
+        "crossbow" => "crossbow",
+        "spyglass" => "spyglass",
+        "toot_horn" => "toot_horn",
+        "brush" => "brush",
+        "bundle" => "bundle",
+        "spear" => "spear",
+        _ => "eat",
+    }
+}
+
+priv fn fm_build_consumable_compound(cdef: xb_api.CustomConsumableDef) -> xb_nbt.NbtCompound {
+    let consumable = xb_nbt.NbtCompound.new()
+    let seconds = if std.f32.is_finite(cdef.consume_seconds) && cdef.consume_seconds >= 0.0f32 {
+        cdef.consume_seconds
+    } else {
+        1.6f32
+    }
+    consumable.put_float("consume_seconds", seconds)
+    consumable.put_str("animation", fm_normalize_consume_animation(cdef.animation))
+    let raw_sound = cdef.sound.trim()
+    if !raw_sound.is_empty() {
+        let sound = if raw_sound.contains(":") {
+            xb_api.own_str(raw_sound)
+        } else {
+            xb_api.own_str("minecraft:${fm_ascii_lower_str(raw_sound)}")
+        }
+        consumable.put_str("sound", move sound)
+    }
+    if !cdef.has_consume_particles {
+        consumable.put_bool("has_consume_particles", false)
+    }
+    if !cdef.effects.is_empty() {
+        let eff_list = xb_nbt.NbtList.with_capacity(cdef.effects.len())
+        for i in 0u64..cdef.effects.len() {
+            let eff = cdef.effects[i]
+            let .Some(eff_id) = fm_qualify_effect_id(eff.id) else { continue }
+            let dur = if eff.duration == -1i32 {
+                -1i32
+            } else if eff.duration <= 0i32 {
+                1i32
+            } else {
+                eff.duration
+            }
+            let entry = xb_nbt.NbtCompound.new()
+            entry.put_str("id", move eff_id)
+            if eff.amplifier != 0u8 {
+                entry.put_int("amplifier", eff.amplifier.to_i32())
+            }
+            entry.put_int("duration", dur)
+            if eff.ambient {
+                entry.put_bool("ambient", true)
+            }
+            if !eff.show_particles {
+                entry.put_bool("show_particles", false)
+            }
+            entry.put_bool("show_icon", eff.show_icon)
+            eff_list.push(.Compound(move entry))
+        }
+        if !eff_list.is_empty() {
+            let apply = xb_nbt.NbtCompound.new()
+            apply.put_str("type", "minecraft:apply_effects")
+            let prob = if std.f32.is_finite(cdef.probability) {
+                std.f32.max(0.0f32, std.f32.min(1.0f32, cdef.probability))
+            } else {
+                1.0f32
+            }
+            if prob != 1.0f32 {
+                apply.put_float("probability", prob)
+            }
+            apply.put_list("effects", move eff_list)
+            let on_consume = xb_nbt.NbtList.with_capacity(1u64)
+            on_consume.push(.Compound(move apply))
+            consumable.put_list("on_consume_effects", move on_consume)
+        }
+    }
+    consumable
+}
+
+priv fn fm_is_snbt_key_char(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8)
+        || (b >= 97u8 && b <= 122u8)
+        || (b >= 48u8 && b <= 57u8)
+        || b == 95u8
+        || b == 45u8
+        || b == 46u8
+        || b == 43u8
+}
+
+priv fn fm_is_snbt_ws(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8
+}
+
+/// Quotes unquoted namespaced compound keys (`ns:path: val` -> `"ns:path": val`)
+/// so `xb_nbt.parse_snbt_compound` accepts them without modifying `xb_nbt`.
+priv fn fm_quote_namespaced_snbt_keys(snbt: str) -> str {
+    let n = snbt.len()
+    let out = std.bytes.Bytes.with_capacity(n + 16u64)
+    let stack: Vec<bool> = [] // true = inside compound '{', false = inside list '['
+    let expect_key = false
+    let in_quote: u8 = 0u8
+    let escaped = false
+    let i: u64 = 0u64
+    while i < n {
+        let b = snbt.byte(i)
+        if in_quote != 0u8 {
+            out.push_byte(b)
+            if escaped {
+                escaped = false
+            } else if b == 92u8 {
+                escaped = true
+            } else if b == in_quote {
+                in_quote = 0u8
+            }
+            i += 1u64
+            continue
+        }
+        if expect_key && fm_is_snbt_ws(b) {
+            out.push_byte(b)
+            i += 1u64
+            continue
+        }
+        if expect_key && fm_is_snbt_key_char(b) {
+            let p = i
+            while p < n && fm_is_snbt_key_char(snbt.byte(p)) {
+                p += 1u64
+            }
+            if p < n && snbt.byte(p) == 58u8 && p + 1u64 < n && fm_is_snbt_key_char(snbt.byte(p + 1u64)) {
+                let q = p + 1u64
+                while q < n && fm_is_snbt_key_char(snbt.byte(q)) {
+                    q += 1u64
+                }
+                let ws = q
+                while ws < n && fm_is_snbt_ws(snbt.byte(ws)) {
+                    ws += 1u64
+                }
+                if ws < n && snbt.byte(ws) == 58u8 {
+                    out.push_byte(34u8)
+                    for k in i..q {
+                        out.push_byte(snbt.byte(k))
+                    }
+                    out.push_byte(34u8)
+                    expect_key = false
+                    i = q
+                    continue
+                }
+            }
+            expect_key = false
+        }
+        if b == 34u8 || b == 39u8 {
+            in_quote = b
+            expect_key = false
+        } else if b == 123u8 {
+            stack.push(true)
+            expect_key = true
+        } else if b == 91u8 {
+            stack.push(false)
+            expect_key = false
+        } else if b == 125u8 || b == 93u8 {
+            if !stack.is_empty() {
+                let _ = stack.pop() catch { NotFound => return xb_api.own_str(snbt) }
+            }
+            expect_key = false
+        } else if b == 44u8 {
+            expect_key = !stack.is_empty() && stack[stack.len() - 1u64]
+        } else if b == 58u8 {
+            expect_key = false
+        }
+        out.push_byte(b)
+        i += 1u64
+    }
+    out.into_str_lossy()
+}
+
+/// Merges a mod's `custom_data_snbt` entries into `custom_data` without allowing
+/// overrides of authoritative `beichen:item_id` or `beichen:numeric_id` markers.
+priv fn fm_merge_custom_data_snbt(mut custom_data: xb_nbt.NbtCompound, snbt: str) {
+    let trimmed = snbt.trim()
+    if trimmed.is_empty() {
+        return
+    }
+    let normalized = fm_quote_namespaced_snbt_keys(trimmed)
+    let parsed_opt: Option<xb_nbt.NbtCompound> = try {
+        .Some(xb_nbt.parse_snbt_compound(normalized)?)
+    } catch {
+        err => {
+            let _ = err
+            .None
+        },
+    }
+    let .Some(parsed) = parsed_opt else { return }
+    let keys = parsed.keys_view()
+    for i in 0u64..keys.len() {
+        let key = keys[i]
+        if key == "beichen:item_id" || key == "beichen:numeric_id" {
+            continue
+        }
+        if parsed.get_cloned(key) is .Some(val) {
+            custom_data.insert(xb_api.own_str(key), move val)
+        }
+    }
+}
+
+/// Attaches `custom_data_snbt`, `minecraft:food`, `minecraft:rarity`, and typed
+/// `minecraft:suspicious_stew_effects` from `def` onto an authoritative stack.
+pub fn fm_attach_custom_item_food_and_meta(
+    mut stack: xb_menu.ItemStack,
+    def: xb_api.CustomItemDef,
+) {
+    // Merge custom_data_snbt while keeping authoritative beichen:item_id / numeric_id.
+    if !def.custom_data_snbt.trim().is_empty() {
+        let existing = match stack.components.remove("minecraft:custom_data") {
+            .Some(.Compound(c)) => move c,
+            _ => xb_nbt.NbtCompound.new(),
+        }
+        fm_merge_custom_data_snbt(mut existing, def.custom_data_snbt)
+        stack.components.put_compound("minecraft:custom_data", move existing)
+    }
+
+    if fm_def_has_food(def) {
+        let _ = stack.components.remove("!minecraft:food")
+        let food = xb_nbt.NbtCompound.new()
+        let nutrition = if def.consumable_nutrition < 0 { 0i32 } else { def.consumable_nutrition }
+        let saturation = if std.f32.is_finite(def.consumable_saturation) && def.consumable_saturation > 0.0f32 {
+            def.consumable_saturation
+        } else {
+            0.0f32
+        }
+        food.put_int("nutrition", nutrition)
+        food.put_float("saturation", saturation)
+        if def.always_edible {
+            food.put_bool("can_always_eat", true)
+        }
+        stack.components.put_compound("minecraft:food", move food)
+    }
+
+    if fm_normalize_rarity(def.rarity) is .Some(rarity) {
+        let _ = stack.components.remove("!minecraft:rarity")
+        stack.components.put_str("minecraft:rarity", move rarity)
+    }
+
+    if !def.stew_effects.is_empty() {
+        let stew_list = xb_nbt.NbtList.with_capacity(def.stew_effects.len())
+        for i in 0u64..def.stew_effects.len() {
+            let eff = def.stew_effects[i]
+            let .Some(eff_id) = fm_qualify_effect_id(eff.id) else { continue }
+            let dur = if eff.duration == -1i32 {
+                -1i32
+            } else if eff.duration <= 0i32 {
+                160i32
+            } else {
+                eff.duration
+            }
+            let entry = xb_nbt.NbtCompound.new()
+            entry.put_str("id", move eff_id)
+            entry.put_int("duration", dur)
+            stew_list.push(.Compound(move entry))
+        }
+        if !stew_list.is_empty() {
+            let _ = stack.components.remove("!minecraft:suspicious_stew_effects")
+            stack.components.put_list("minecraft:suspicious_stew_effects", move stew_list)
+        }
+    }
+
+    if def.consumable is .Some(cdef) {
+        let _ = stack.components.remove("!minecraft:consumable")
+        stack.components.put_compound("minecraft:consumable", fm_build_consumable_compound(cdef))
+    }
+}
+
+/// Ensures `minecraft:consumable` is present on a custom food/stew stack when
+/// the base item does not already provide a default consumable component.
+pub fn fm_ensure_consumable_if_missing(
+    srv: ServerState,
+    mut stack: xb_menu.ItemStack,
+    def: xb_api.CustomItemDef,
+) {
+    if !fm_def_needs_consumable(def) {
+        return
+    }
+    if item_has_component(srv, stack, "minecraft:consumable") {
+        return
+    }
+    let _ = stack.components.remove("!minecraft:consumable")
+    let consumable = xb_nbt.NbtCompound.new()
+    consumable.put_float("consume_seconds", 1.6f32)
+    consumable.put_str("animation", "eat")
+    stack.components.put_compound("minecraft:consumable", move consumable)
+}

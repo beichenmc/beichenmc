@@ -1,0 +1,384 @@
+/// Offline validation, parsing, grant-projection, and startup-load tests for
+/// `xb_http_tls` service routes (no external network I/O or real secrets).
+namespace xb_http_tls
+
+priv fn srt_repeat_byte(ch: u8, n: u64) -> str {
+    let b = std.bytes.Bytes.with_capacity(n)
+    for _ in 0u64..n {
+        b.push_byte(ch)
+    }
+    b.to_str() ?? ""
+}
+
+test "route identifiers enforce safe charset and 1..64 bounds" {
+    assert validate_route_id("a").is_ok()
+    assert validate_route_id("Owner_1-Service_2").is_ok()
+    assert validate_route_id(srt_repeat_byte('A', MAX_ROUTE_ID_LEN)).is_ok()
+
+    assert validate_route_id("").is_err()
+    assert validate_route_id(srt_repeat_byte('a', MAX_ROUTE_ID_LEN + 1u64)).is_err()
+    assert validate_route_id("bad.id").is_err()
+    assert validate_route_id("bad/id").is_err()
+    assert validate_route_id("bad id").is_err()
+    assert validate_route_id("bad:id").is_err()
+    assert validate_route_id("bad%20id").is_err()
+    assert validate_route_id("bad\nid").is_err()
+    let nul_id = std.bytes.Bytes.with_capacity(8u64)
+    nul_id.push_str("ok")
+    nul_id.push_byte(0u8)
+    nul_id.push_str("id")
+    assert validate_route_id(nul_id.to_str() ?? "").is_err()
+}
+
+test "route host enforces strict bare lowercase dns labels within xb_connect_tls limits" {
+    assert validate_route_host("api.example.com").is_ok()
+    assert validate_route_host("sub-1.svc-2.example.org").is_ok()
+    assert validate_route_host("a.bc").is_ok()
+
+    let max_host = std.bytes.Bytes.with_capacity(MAX_ROUTE_HOST_LEN)
+    max_host.push_str(srt_repeat_byte('a', 59u64))
+    max_host.push_str(".com")
+    assert validate_route_host(max_host.to_str() ?? "").is_ok()
+
+    let over_host = std.bytes.Bytes.with_capacity(MAX_ROUTE_HOST_LEN + 1u64)
+    over_host.push_str(srt_repeat_byte('a', 60u64))
+    over_host.push_str(".com")
+    assert validate_route_host(over_host.to_str() ?? "").is_err()
+
+    assert validate_route_host("").is_err()
+    assert validate_route_host("localhost").is_err()
+    assert validate_route_host("api.localhost").is_err()
+    assert validate_route_host("api.local").is_err()
+    assert validate_route_host("1.0.0.127.in-addr.arpa").is_err()
+    assert validate_route_host("metadata.google.internal").is_err()
+    assert validate_route_host("127.0.0.1").is_err()
+    assert validate_route_host("10.0.0.1").is_err()
+    assert validate_route_host("0x7f.0.0.01").is_err()
+    assert validate_route_host("a.b").is_err()
+    assert validate_route_host("API.EXAMPLE.COM").is_err()
+    assert validate_route_host("Api.example.com").is_err()
+    assert validate_route_host("api.example.com.").is_err()
+    assert validate_route_host(".api.example.com").is_err()
+    assert validate_route_host("api..example.com").is_err()
+    assert validate_route_host("-api.example.com").is_err()
+    assert validate_route_host("api-.example.com").is_err()
+    assert validate_route_host("api_1.example.com").is_err()
+    assert validate_route_host("api.example.com:443").is_err()
+    assert validate_route_host("https://api.example.com").is_err()
+    assert validate_route_host("api.example.com/path").is_err()
+    assert validate_route_host("player@example.org").is_err()
+    assert validate_route_host("[::1]").is_err()
+    assert validate_route_host("::1").is_err()
+    assert validate_route_host("api.example.com ").is_err()
+}
+
+test "base_path and relative paths accept safe forms and reject traversals or trailing slashes" {
+    assert validate_route_base_path("").is_ok()
+    assert validate_route_base_path("/api").is_ok()
+    assert validate_route_base_path("/api/v1").is_ok()
+    assert validate_route_base_path("/v1.0/service_a").is_ok()
+    assert validate_route_base_path("/api/a..b").is_ok()
+
+    assert validate_route_base_path("/").is_err()
+    assert validate_route_base_path("/api/").is_err()
+    assert validate_route_base_path("api/v1").is_err()
+    assert validate_route_base_path("//evil.example.com/api").is_err()
+    assert validate_route_base_path("/api//v1").is_err()
+    assert validate_route_base_path("/api/.").is_err()
+    assert validate_route_base_path("/api/..").is_err()
+    assert validate_route_base_path("/api/./v1").is_err()
+    assert validate_route_base_path("/api/../v1").is_err()
+    assert validate_route_base_path("/api/v1?x=1").is_err()
+    assert validate_route_base_path("/api/v1#frag").is_err()
+    assert validate_route_base_path("/api/%2e%2e/v1").is_err()
+    assert validate_route_base_path("/api/..;/v1").is_err()
+    assert validate_route_base_path("/api\\v1").is_err()
+
+    assert validate_relative_path("/").is_ok()
+    assert validate_relative_path("/api/v1/player?uuid=550e8400-e29b-41d4-a716-446655440000&x=..").is_ok()
+    assert validate_relative_path("/api/v1/player?uuid=550e8400-e29b-41d4-a716-446655440000&x=abc_1.2~3").is_ok()
+    assert validate_relative_path("/api/v1/items?id=ns:entry&fields=name,count").is_ok()
+    assert validate_relative_path("/api/v1/hooks/1?wait=true").is_ok()
+    assert validate_relative_path("/api/v1/status?verbose").is_ok()
+
+    assert validate_relative_path("").is_err()
+    assert validate_relative_path("api/v1").is_err()
+    assert validate_relative_path("?uuid=1").is_err()
+    assert validate_relative_path("https://evil.example.com/api").is_err()
+    assert validate_relative_path("//evil.example.com/api").is_err()
+    assert validate_relative_path("/api//v1").is_err()
+    assert validate_relative_path("/api/../admin").is_err()
+    assert validate_relative_path("/api/./admin").is_err()
+    assert validate_relative_path("/api/..;/admin").is_err()
+    assert validate_relative_path("/api/%2e%2e/admin").is_err()
+    assert validate_relative_path("/api/%2fadmin").is_err()
+    assert validate_relative_path("/api/%5cadmin").is_err()
+    assert validate_relative_path("/api/v1?").is_err()
+    assert validate_relative_path("/api/v1?&a=1").is_err()
+    assert validate_relative_path("/api/v1?a=1&").is_err()
+    assert validate_relative_path("/api/v1?a=1&&b=2").is_err()
+    assert validate_relative_path("/api/v1?=1").is_err()
+    assert validate_relative_path("/api/v1?a=1=2").is_err()
+    assert validate_relative_path("/api/v1?a=1&a=2").is_err()
+    assert validate_relative_path("/api/v1?a=1&A=2").is_err()
+    assert validate_relative_path("/api/v1?a=1?b=2").is_err()
+    assert validate_relative_path("/api/v1?a=1#frag").is_err()
+    assert validate_relative_path("/api/v1?next=https://evil.example.com").is_err()
+    assert validate_relative_path("/api/v1?q=%2e%2e%2f").is_err()
+    assert validate_relative_path("/api/v1?q=%252e").is_err()
+    assert validate_relative_path("/api/v1?q=%20").is_err()
+    assert validate_relative_path("/api/v1?q=%0d%0a").is_err()
+    assert validate_relative_path("/api/v1?q=hello world").is_err()
+    assert validate_relative_path("/api/v1?q=hello+world").is_err()
+    assert validate_relative_path("/api/v1\r\nHost: evil.example.com").is_err()
+    assert validate_relative_path("/api/v1\n").is_err()
+    assert validate_relative_path("/api/v1\t").is_err()
+
+    let nul_path = std.bytes.Bytes.with_capacity(16u64)
+    nul_path.push_str("/api/v1")
+    nul_path.push_byte(0u8)
+    nul_path.push_str("x")
+    assert validate_relative_path(nul_path.to_str() ?? "").is_err()
+
+    let over_path = std.bytes.Bytes.with_capacity(MAX_PATH_LEN + 8u64)
+    over_path.push_str("/")
+    over_path.push_str(srt_repeat_byte('a', MAX_PATH_LEN))
+    assert validate_relative_path(over_path.to_str() ?? "").is_err()
+}
+
+test "extension headers allow safe non-routing X headers and reject arbitrary or routing names" {
+    assert validate_extension_header_name("X-A").is_ok()
+    assert validate_extension_header_name("X-Service-Key").is_ok()
+    assert validate_extension_header_name("X-Api-Key").is_ok()
+    assert validate_extension_header_name("X-Auth-Token").is_ok()
+    assert validate_extension_header_name("X-Request-Id").is_ok()
+    assert validate_extension_header_name("X-Client-Version").is_ok()
+    let max_hname = std.bytes.Bytes.with_capacity(MAX_EXT_HEADER_NAME_LEN)
+    max_hname.push_str("X-")
+    max_hname.push_str(srt_repeat_byte('a', MAX_EXT_HEADER_NAME_LEN - 2u64))
+    assert validate_extension_header_name(max_hname.to_str() ?? "").is_ok()
+
+    assert validate_extension_header_name("Host").is_err()
+    assert validate_extension_header_name("Authorization").is_err()
+    assert validate_extension_header_name("Cookie").is_err()
+    assert validate_extension_header_name("Content-Length").is_err()
+    assert validate_extension_header_name("Transfer-Encoding").is_err()
+    assert validate_extension_header_name("Connection").is_err()
+    assert validate_extension_header_name("Location").is_err()
+    assert validate_extension_header_name("Forwarded").is_err()
+    assert validate_extension_header_name("Origin").is_err()
+    assert validate_extension_header_name("Referer").is_err()
+
+    assert validate_extension_header_name("X-").is_err()
+    assert validate_extension_header_name("X--A").is_err()
+    assert validate_extension_header_name("X-A-").is_err()
+    assert validate_extension_header_name("X-Bad_Header").is_err()
+    assert validate_extension_header_name("X-Bad Header").is_err()
+    assert validate_extension_header_name("X-Bad:Header").is_err()
+    assert validate_extension_header_name("X-Forwarded-For").is_err()
+    assert validate_extension_header_name("X-Forwarded-Host").is_err()
+    assert validate_extension_header_name("X-Forwarded-Proto").is_err()
+    assert validate_extension_header_name("X-Real-IP").is_err()
+    assert validate_extension_header_name("X-Original-URL").is_err()
+    assert validate_extension_header_name("X-Rewrite-URL").is_err()
+    assert validate_extension_header_name("X-HTTP-Method-Override").is_err()
+    assert validate_extension_header_name("X-Host").is_err()
+    assert validate_extension_header_name("X-Host-Override").is_err()
+    assert validate_extension_header_name("X-Redirect-To").is_err()
+    assert validate_extension_header_name("X-Proxy-Host").is_err()
+    assert validate_extension_header_name("X-Target-Host").is_err()
+    assert validate_extension_header_name("X-Route-To").is_err()
+    assert validate_extension_header_name("X-Upstream-Host").is_err()
+    assert validate_extension_header_name("X-Backend-Host").is_err()
+    assert validate_extension_header_name("X-Accel-Redirect").is_err()
+    assert validate_extension_header_name("X-Envoy-Original-Path").is_err()
+    assert validate_extension_header_name("X-Cookie").is_err()
+
+    let over_hname = std.bytes.Bytes.with_capacity(MAX_EXT_HEADER_NAME_LEN + 1u64)
+    over_hname.push_str("X-")
+    over_hname.push_str(srt_repeat_byte('a', MAX_EXT_HEADER_NAME_LEN - 1u64))
+    assert validate_extension_header_name(over_hname.to_str() ?? "").is_err()
+
+    assert validate_service_credential_value("tok_123-abc.def=456").is_ok()
+    assert validate_service_credential_value(srt_repeat_byte('v', MAX_AUTH_HEADER_LEN)).is_ok()
+    assert validate_service_credential_value("").is_err()
+    assert validate_service_credential_value(srt_repeat_byte('v', MAX_AUTH_HEADER_LEN + 1u64)).is_err()
+    assert validate_service_credential_value("tok 123").is_err()
+    assert validate_service_credential_value("tok\t123").is_err()
+    assert validate_service_credential_value("tok\r\nX-Evil:1").is_err()
+    assert validate_service_credential_value("tok<123>").is_err()
+    assert validate_service_credential_value("<script>").is_err()
+}
+
+test "parse_service_routes and service_grants enforce 6-field TSV bounds uniqueness and no secret leaks" {
+    let text = "# operator config\r\n\nowner_a\tlookup\tapi.example.com\t/api/v1\tX-Service-Key\tplaceholder_val_1\r\nowner_b\tnotify\thooks.example.org\t\tX-Api-Key\tplaceholder_val_2\n"
+    let routes = match parse_service_routes(text) {
+        .Ok(rs) => rs,
+        .Err(_) => {
+            assert false
+            return
+        },
+    }
+    assert routes.len() == 2u64
+    assert routes[0].owner == "owner_a"
+    assert routes[0].service == "lookup"
+    assert routes[0].host == "api.example.com"
+    assert routes[0].base_path == "/api/v1"
+    assert routes[0].header_name == "X-Service-Key"
+    assert routes[1].base_path == ""
+
+    let grants = service_grants(routes)
+    assert grants.len() == 2u64
+    assert grants[0] == ServiceGrant { owner: "owner_a", service: "lookup", base_path: "/api/v1" }
+    assert grants[1] == ServiceGrant { owner: "owner_b", service: "notify", base_path: "" }
+
+    // Empty or comments-only text yields no services.
+    let empty = match parse_service_routes("# none\n\n") {
+        .Ok(rs) => rs,
+        .Err(_) => {
+            assert false
+            return
+        },
+    }
+    assert empty.is_empty()
+
+    // Exact 64 unique (owner, service) records allowed; 65th rejected.
+    let b64 = std.bytes.Bytes.with_capacity(4096u64)
+    for i in 0u64..MAX_SERVICE_ROUTES {
+        b64.push_str("owner_")
+        b64.push_u64(i)
+        b64.push_str("\tsvc\tapi.example.com\t/api/v1\tX-Service-Key\tdummy_val\n")
+    }
+    assert parse_service_routes(b64.to_str() ?? "").is_ok()
+    b64.push_str("owner_extra\tsvc\tapi.example.com\t/api/v1\tX-Service-Key\tdummy_val\n")
+    assert parse_service_routes(b64.to_str() ?? "").is_err()
+
+    // Duplicate and case-ambiguous (owner, service) records rejected.
+    assert parse_service_routes("a\ts\tapi.example.com\t/api\tX-Key\tv1\na\ts\tapi.example.com\t/api\tX-Key\tv2\n").is_err()
+    assert parse_service_routes("Owner\tSvc\tapi.example.com\t/api\tX-Key\tv1\nowner\tsvc\tapi.example.com\t/api\tX-Key\tv2\n").is_err()
+
+    // Wrong field counts, delimiters, whitespace lines, bare CR, and bad fields rejected without leaking value.
+    let marker = "DO_NOT_ECHO_CRED_VALUE_999"
+    let bad_err = match parse_service_routes("a\ts\tapi.example.com\t/api/\tX-Key\t$marker\n") {
+        .Ok(_) => "",
+        .Err(e) => e,
+    }
+    assert !bad_err.is_empty()
+    assert !bad_err.contains(marker)
+
+    assert parse_service_routes("a\ts\tapi.example.com\t/api\tX-Key\n").is_err()
+    assert parse_service_routes("a\ts\tapi.example.com\t/api\tX-Key\tv\textra\n").is_err()
+    assert parse_service_routes("a\ts\tapi.example.com\t/api\tX-Key\tv\t\n").is_err()
+    assert parse_service_routes("a s api.example.com /api X-Key v\n").is_err()
+    assert parse_service_routes("a\ts\tapi.example.com\t/api\tAuthorization\tv\n").is_err()
+    assert parse_service_routes("a\ts\tapi.example.com\t/api\tX-Forwarded-For\tv\n").is_err()
+    assert parse_service_routes("a\ts\tapi.example.com\t/api\tX-Key\tv bad\n").is_err()
+    assert parse_service_routes("a\ts\tapi.example.com\t/api\tX-Key\t<v>\n").is_err()
+    assert parse_service_routes("a\ts\tapi.example.com\t/api\tX-Key\t\n").is_err()
+    assert parse_service_routes("a\ts\t127.0.0.1\t/api\tX-Key\tv\n").is_err()
+    assert parse_service_routes("   \n").is_err()
+    assert parse_service_routes(" # indented comment\n").is_err()
+    assert parse_service_routes("a\ts\tapi.example.com\t/api\tX-Key\tv\r").is_err()
+
+    // service_grants skips invalid and duplicate entries.
+    let mixed: Vec<ServiceRoute> = Vec.new()
+    mixed.push(ServiceRoute {
+        owner: "ok_owner",
+        service: "ok_svc",
+        host: "api.example.com",
+        base_path: "/api/v1",
+        header_name: "X-Service-Key",
+        header_value: "dummy_tok",
+    })
+    mixed.push(ServiceRoute {
+        owner: "OK_OWNER",
+        service: "OK_SVC",
+        host: "api.example.com",
+        base_path: "/other",
+        header_name: "X-Service-Key",
+        header_value: "dummy_tok",
+    })
+    mixed.push(ServiceRoute {
+        owner: "bad_owner",
+        service: "bad_svc",
+        host: "127.0.0.1",
+        base_path: "/api/v1",
+        header_name: "X-Service-Key",
+        header_value: "dummy_tok",
+    })
+    let filtered = service_grants(mixed)
+    assert filtered.len() == 1u64
+    assert filtered[0] == ServiceGrant { owner: "ok_owner", service: "ok_svc", base_path: "/api/v1" }
+}
+
+test "service_request_valid enforces method body timeout and safe relative query rules" {
+    assert service_request_valid("lookup", "GET", "/api/v1/player?uuid=550e8400-e29b-41d4-a716-446655440000&x=..", "", 1u32)
+    assert service_request_valid("notify", "POST", "/events", "", 10000u32)
+    assert service_request_valid("notify", "POST", "/events", "", 15000u32)
+    assert service_request_valid("notify", "POST", "/events?wait=true", srt_repeat_byte('a', MAX_POST_BODY_LEN), 5000u32)
+
+    assert !service_request_valid("", "GET", "/api", "", 1000u32)
+    assert !service_request_valid("bad.svc", "GET", "/api", "", 1000u32)
+    assert !service_request_valid("lookup", "get", "/api", "", 1000u32)
+    assert !service_request_valid("lookup", "PUT", "/api", "", 1000u32)
+    assert !service_request_valid("lookup", "GET", "/api", "{}", 1000u32)
+    assert !service_request_valid("notify", "POST", "/events", srt_repeat_byte('a', MAX_POST_BODY_LEN + 1u64), 1000u32)
+    assert !service_request_valid("lookup", "GET", "/api", "", 0u32)
+    assert !service_request_valid("lookup", "GET", "/api", "", 15001u32)
+    assert !service_request_valid("lookup", "GET", "https://evil.example.com/api", "", 1000u32)
+    assert !service_request_valid("lookup", "GET", "//evil.example.com/api", "", 1000u32)
+    assert !service_request_valid("lookup", "GET", "/api/../secret", "", 1000u32)
+    assert !service_request_valid("lookup", "GET", "/api/%2e%2e/secret", "", 1000u32)
+    assert !service_request_valid("lookup", "GET", "/api?q=%20", "", 1000u32)
+    assert !service_request_valid("lookup", "GET", "/api\r\nX-Evil: 1", "", 1000u32)
+}
+
+test "operator routes file loader requires absolute non-plugin path and reads once" {
+    assert validate_operator_routes_path("/etc/app/service-routes.tsv").is_ok()
+
+    assert validate_operator_routes_path("").is_err()
+    assert validate_operator_routes_path("config/service-routes.tsv").is_err()
+    assert validate_operator_routes_path("plugins/routes.tsv").is_err()
+    assert validate_operator_routes_path("/srv/app/plugins/foo/routes.tsv").is_err()
+    assert validate_operator_routes_path("/srv/native_plugins/routes.tsv").is_err()
+    assert validate_operator_routes_path("/srv/mods/foo/routes.tsv").is_err()
+    assert validate_operator_routes_path("/srv/addons/foo/routes.tsv").is_err()
+    assert validate_operator_routes_path("/etc/app/../routes.tsv").is_err()
+    assert validate_operator_routes_path("/etc/app/./routes.tsv").is_err()
+    assert validate_operator_routes_path("/etc/app/routes.so").is_err()
+    assert validate_operator_routes_path("/etc/app/routes.xbmod").is_err()
+    assert validate_operator_routes_path("/etc/app/routes.blood").is_err()
+    assert validate_operator_routes_path("/etc/app/routes.wasm").is_err()
+    assert validate_operator_routes_path("/etc/app/").is_err()
+    assert validate_operator_routes_path("/etc//app/routes.tsv").is_err()
+
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/etc/app")?
+        std.sys.Fs.make_dir_all("/etc/app/plugins")?
+        std.sys.write_text("/etc/app/routes.tsv", "ops\tcheck\tapi.example.com\t/api/v1\tX-Service-Key\tdummy_val\n")?
+        std.sys.write_text("/etc/app/plugins/routes.tsv", "ops\tcheck\tapi.example.com\t/api/v1\tX-Service-Key\tdummy_val\n")?
+
+        let loaded = match load_service_routes_file("/etc/app/routes.tsv") {
+            .Ok(rs) => rs,
+            .Err(_) => {
+                assert false
+                return
+            },
+        }
+        assert loaded.len() == 1u64
+        assert load_service_routes_file("/etc/app/plugins/routes.tsv").is_err()
+        assert load_service_routes_file("/etc/app/missing.tsv").is_err()
+
+        let bad_fd = std.sys.Fs.open("/etc/app/bad_utf8.tsv", .CreateNew)?
+        let bad_bytes: [u8; 2] = [255u8, 254u8]
+        let write_result = try std.sys.Fs.write_all(bad_fd, bad_bytes)
+        let close_result = try std.sys.Fs.close(move bad_fd)
+        let _ = write_result?
+        let _ = close_result?
+        assert load_service_routes_file("/etc/app/bad_utf8.tsv").is_err()
+
+        let huge = srt_repeat_byte('#', MAX_SERVICE_ROUTES_FILE_BYTES + 1u64)
+        std.sys.write_text("/etc/app/huge.tsv", huge)?
+        assert load_service_routes_file("/etc/app/huge.tsv").is_err()
+    }
+}

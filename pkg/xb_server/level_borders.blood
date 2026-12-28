@@ -1,0 +1,160 @@
+/// Authoritative per-level world-border storage, interpolation timing helpers,
+/// damage lookup, and viewer-scoped broadcast packets for `xb_server`.
+///
+/// Overworld (code 0) stays in `srv.stage7.world_border`; nonzero dimension slot
+/// codes live in `srv.stage7.world_borders`. Absent nonzero codes return the default
+/// border with `warning_time = 300` ticks (15s on the wire).
+namespace xb_server
+
+priv const WB_DEFAULT_WARNING_TIME_TICKS: i32 = 300i32
+priv const WB_MAX_WIRE_LERP_TICKS: u64 = 9223372036854775807u64
+
+priv fn wb_copy(b: xb_rules.WorldBorder) -> xb_rules.WorldBorder {
+    xb_rules.WorldBorder {
+        center_x: b.center_x,
+        center_z: b.center_z,
+        size: b.size,
+        target_size: b.target_size,
+        lerp_start_tick: b.lerp_start_tick,
+        lerp_duration_ticks: b.lerp_duration_ticks,
+        damage_per_block: b.damage_per_block,
+        damage_safe_zone: b.damage_safe_zone,
+        warning_blocks: b.warning_blocks,
+        warning_time: b.warning_time,
+    }
+}
+
+priv fn wb_default_border() -> xb_rules.WorldBorder {
+    let b = xb_rules.WorldBorder.default()
+    b.warning_time = WB_DEFAULT_WARNING_TIME_TICKS
+    b
+}
+
+priv fn wb_remaining_lerp_ticks(wb: xb_rules.WorldBorder, tick: u64) -> u64 {
+    if wb.lerp_duration_ticks == 0u64 {
+        return 0u64
+    }
+    let elapsed = tick.saturating_sub(wb.lerp_start_tick)
+    if wb.lerp_duration_ticks > elapsed {
+        wb.lerp_duration_ticks - elapsed
+    } else {
+        0u64
+    }
+}
+
+priv fn wb_lerp_wire_ticks(remaining: u64) -> i64 {
+    if remaining > WB_MAX_WIRE_LERP_TICKS {
+        WB_MAX_WIRE_LERP_TICKS.cast_signed()
+    } else {
+        remaining.cast_signed()
+    }
+}
+
+priv fn wb_is_unbounded_stationary(wb: xb_rules.WorldBorder) -> bool {
+    wb.lerp_duration_ticks == 0u64
+        && wb.target_size >= xb_rules.WORLD_BORDER_MAX_SIZE
+        && wb.center_x == 0.0
+        && wb.center_z == 0.0
+}
+
+priv fn wb_damage_for_dim(
+    srv: ServerState,
+    dim: xb_survival.SurvivalDim,
+    tick: u64,
+    x: f64,
+    z: f64,
+) -> f32 {
+    let code = ml_dim_code(dim)
+    if code == 0u8 {
+        return srv.stage7.world_border.damage_for_pos(tick, x, z)
+    }
+    match srv.stage7.world_borders.get_view(code) {
+        .Some(wb) => wb.damage_for_pos(tick, x, z),
+        .None => 0.0f32,
+    }
+}
+
+priv fn wb_has_viewer_in_dim(srv: ServerState, dim: xb_survival.SurvivalDim) -> bool {
+    let ids = srv.play_conns.items_view()
+    for i in 0..ids.len() {
+        if stage10_player_dim(srv.stage10, ids[i]) == dim {
+            return true
+        }
+    }
+    false
+}
+
+/// Returns the authoritative world border for `dim` by value without cloning maps.
+/// Overworld (code 0) reads `srv.stage7.world_border`; absent nonzero codes return
+/// the default border with `warning_time = 300`.
+pub fn wb_for_dim(srv: ServerState, dim: xb_survival.SurvivalDim) -> xb_rules.WorldBorder {
+    let code = ml_dim_code(dim)
+    if code == 0u8 {
+        return wb_copy(srv.stage7.world_border)
+    }
+    match srv.stage7.world_borders.get_view(code) {
+        .Some(b) => wb_copy(b),
+        .None => wb_default_border(),
+    }
+}
+
+/// Stores `b` as the authoritative world border for `dim`.
+/// Overworld (code 0) writes `srv.stage7.world_border`; other codes write `srv.stage7.world_borders`.
+pub fn wb_store_dim(mut srv: ServerState, dim: xb_survival.SurvivalDim, b: xb_rules.WorldBorder) {
+    let code = ml_dim_code(dim)
+    if code == 0u8 {
+        srv.stage7.world_border = wb_copy(b)
+    } else {
+        srv.stage7.world_borders.insert(code, wb_copy(b))
+    }
+}
+
+/// Broadcasts world-border delta packets for `dim` only to players currently in `dim`.
+/// `kind`: 0 size/lerp, 1 center, 2 warning distance, 3 warning time.
+pub fn wb_broadcast_dim(
+    mut srv: ServerState,
+    dim: xb_survival.SurvivalDim,
+    kind: i32,
+) needs { xb_net.NetTransport } {
+    if srv.play_conns.is_empty() || kind < 0 || kind > 3 {
+        return
+    }
+    let target_dim = dim_of_code(ml_dim_code(dim))
+    if !wb_has_viewer_in_dim(srv, target_dim) {
+        return
+    }
+    let wb = wb_for_dim(srv, target_dim)
+    srv.writer.clear()
+    let pkt_id = if kind == 0 {
+        let cur = wb.current_size(srv.tick)
+        let remaining = wb_remaining_lerp_ticks(wb, srv.tick)
+        if remaining > 0u64 {
+            xb_proto.SetBorderLerpSizeCb {
+                old_size: cur,
+                new_size: wb.target_size,
+                lerp_time: wb_lerp_wire_ticks(remaining),
+            }.encode(mut srv.writer)
+            xb_proto.PLAY_CB_SET_BORDER_LERP_SIZE
+        } else {
+            xb_proto.SetBorderSizeCb { size: cur }.encode(mut srv.writer)
+            xb_proto.PLAY_CB_SET_BORDER_SIZE
+        }
+    } else if kind == 1 {
+        xb_proto.SetBorderCenterCb {
+            new_center_x: wb.center_x,
+            new_center_z: wb.center_z,
+        }.encode(mut srv.writer)
+        xb_proto.PLAY_CB_SET_BORDER_CENTER
+    } else if kind == 2 {
+        xb_proto.SetBorderWarningDistanceCb {
+            warning_blocks: wb.warning_blocks,
+        }.encode(mut srv.writer)
+        xb_proto.PLAY_CB_SET_BORDER_WARNING_DISTANCE
+    } else {
+        xb_proto.SetBorderWarningDelayCb {
+            warning_delay: wb.warning_time,
+        }.encode(mut srv.writer)
+        xb_proto.PLAY_CB_SET_BORDER_WARNING_DELAY
+    }
+    broadcast_dim_packet(mut srv, target_dim, pkt_id)
+}

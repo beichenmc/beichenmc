@@ -1,0 +1,1348 @@
+/// Deterministic DST tests for entity tracking visibility gating, indirect
+/// passenger range inheritance, chunk viewer range, balanced pairing bundles,
+/// metadata defaults/types, and boat/mount invariants.
+namespace xb_server
+
+priv fn tv_decode_ids(frames: [Vec<u8>]) -> Vec<i32> fails { xb_proto.ProtoError } {
+    let ids: Vec<i32> = []
+    for i in 0..frames.len() {
+        let (pid, _) = read_pkt_id(frames[i].view_of())?
+        ids.push(pid)
+    }
+    ids
+}
+
+priv fn tv_bundles_balanced(frames: [Vec<u8>]) -> bool fails { xb_proto.ProtoError } {
+    let open = false
+    for i in 0..frames.len() {
+        let (pid, _) = read_pkt_id(frames[i].view_of())?
+        if pid == xb_proto.PLAY_CB_BUNDLE_DELIMITER {
+            open = !open
+        }
+    }
+    !open
+}
+
+priv fn tv_bundle_for_eid(frames: [Vec<u8>], want_eid: i32) -> (bool, Vec<i32>) fails { xb_proto.ProtoError } {
+    let in_bundle = false
+    let cur: Vec<i32> = []
+    let matched = false
+    for i in 0..frames.len() {
+        let (pid, r) = read_pkt_id(frames[i].view_of())?
+        if pid == xb_proto.PLAY_CB_BUNDLE_DELIMITER {
+            if in_bundle {
+                if matched {
+                    return (true, move cur)
+                }
+                cur.clear()
+                in_bundle = false
+            } else {
+                cur.clear()
+                matched = false
+                in_bundle = true
+            }
+        } else if in_bundle {
+            cur.push(pid)
+            if pid == xb_proto.PLAY_CB_ADD_ENTITY {
+                let add = xb_proto.AddEntity.decode(mut r)?
+                if add.id == want_eid {
+                    matched = true
+                }
+            }
+        }
+    }
+    (false, [])
+}
+
+priv fn tv_has_add_entity(frames: [Vec<u8>], want_eid: i32) -> bool fails { xb_proto.ProtoError } {
+    for i in 0..frames.len() {
+        let (pid, r) = read_pkt_id(frames[i].view_of())?
+        if pid == xb_proto.PLAY_CB_ADD_ENTITY {
+            let add = xb_proto.AddEntity.decode(mut r)?
+            if add.id == want_eid {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn tv_has_remove_entity(frames: [Vec<u8>], want_eid: i32) -> bool fails { xb_proto.ProtoError } {
+    for i in 0..frames.len() {
+        let (pid, r) = read_pkt_id(frames[i].view_of())?
+        if pid == xb_proto.PLAY_CB_REMOVE_ENTITIES {
+            let rem = xb_proto.RemoveEntities.decode(mut r)?
+            for j in 0..rem.entity_ids.len() {
+                if rem.entity_ids[j] == want_eid {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn tv_last_set_passengers(frames: [Vec<u8>], vehicle_eid: i32) -> Option<Vec<i32>> fails { xb_proto.ProtoError } {
+    let out: Option<Vec<i32>> = .None
+    for i in 0..frames.len() {
+        let (pid, r) = read_pkt_id(frames[i].view_of())?
+        if pid == xb_proto.PLAY_CB_SET_PASSENGERS {
+            let sp = xb_proto.SetPassengers.decode(mut r)?
+            if sp.vehicle_id == vehicle_eid {
+                out = .Some(move sp.passenger_ids)
+            }
+        }
+    }
+    out
+}
+
+priv fn tv_first_meta_for(frames: [Vec<u8>], want_eid: i32) -> Option<xb_proto.SetEntityData> fails { xb_proto.ProtoError } {
+    for i in 0..frames.len() {
+        let (pid, r) = read_pkt_id(frames[i].view_of())?
+        if pid == xb_proto.PLAY_CB_SET_ENTITY_DATA {
+            let md = xb_proto.SetEntityData.decode(mut r)?
+            if md.entity_id == want_eid {
+                return .Some(move md)
+            }
+        }
+    }
+    .None
+}
+
+priv fn tv_add_index_for(frames: [Vec<u8>], want_eid: i32) -> Option<u64> fails { xb_proto.ProtoError } {
+    for i in 0..frames.len() {
+        let (pid, r) = read_pkt_id(frames[i].view_of())?
+        if pid == xb_proto.PLAY_CB_ADD_ENTITY {
+            let add = xb_proto.AddEntity.decode(mut r)?
+            if add.id == want_eid {
+                return .Some(i)
+            }
+        }
+    }
+    .None
+}
+
+priv fn tv_index_of(ids: [i32], want: i32) -> Option<u64> {
+    for i in 0..ids.len() {
+        if ids[i] == want {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn tv_set_range(mut srv: ServerState, type_id: i32, chunks: u32) {
+    let idx = type_id.to_u64()
+    while srv.stage8.entity_tracking_ranges.len() <= idx {
+        srv.stage8.entity_tracking_ranges.push(8u32)
+    }
+    srv.stage8.entity_tracking_ranges[idx] = chunks
+}
+
+priv fn tv_mark_chunk_sent(mut srv: ServerState, conn_raw: u64, cx: i32, cz: i32) {
+    let key = xb_math.ChunkPos.new(cx, cz).pack_long()
+    srv.streamer.restore_loaded_keys(conn_raw, [key])
+}
+
+priv fn tv_set_pos(mut srv: ServerState, conn_raw: u64, x: f64, y: f64, z: f64) {
+    if srv.sessions.remove(conn_raw) is .Some(ps) {
+        ps.x = x
+        ps.y = y
+        ps.z = z
+        srv.sessions.insert(conn_raw, move ps)
+    }
+}
+
+priv fn tv_set_mode_and_op(mut srv: ServerState, conn_raw: u64, mode: xb_player.GameMode, op: u8) needs { std.sys.Fs } {
+    let (uuid, name) = match srv.sessions.get_view(conn_raw) {
+        .Some(s) => (s.uuid.to_dashed_str(), s.name.clone()),
+        .None => return,
+    }
+    if srv.sessions.remove(conn_raw) is .Some(ps) {
+        ps.vitals.gamemode = mode
+        ps.op_level = op
+        srv.sessions.insert(conn_raw, move ps)
+    }
+    let _ = access_op_remove(mut srv, uuid, name)
+    if op > 0u8 {
+        assert access_op_add(mut srv, uuid, name, op)
+    }
+}
+
+test "tracking gates spectator, camera, and vanish per viewer on initial and mode re-entry" {
+    let cfg = ServerConfig.default()
+    cfg.compression_threshold = -1
+    cfg.view_distance = 6u8
+    cfg.work_dir = "/tv_vis_srv"
+    let srv = ServerState.minimal(move cfg)
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    let err_seen = false
+    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs, xb_plugins.HotLoader.Noop, xb_net.NetTransport.Loopback(hub_lay) } {
+      try {
+        let surv = join_offline_player(mut srv, hub, "Surv")
+        let spec_a = join_offline_player(mut srv, hub, "SpecA")
+        let spec_c = join_offline_player(mut srv, hub, "SpecC")
+        send_c2s_empty(hub, surv, xb_proto.PLAY_SB_PLAYER_LOADED)
+        send_c2s_empty(hub, spec_a, xb_proto.PLAY_SB_PLAYER_LOADED)
+        send_c2s_empty(hub, spec_c, xb_proto.PLAY_SB_PLAYER_LOADED)
+        step_tick(mut srv, .Some(0u64))
+        let surv_eid = match srv.sessions.get_view(surv.raw) { .Some(s) => s.entity_id, .None => 0i32 }
+        let spec_a_eid = match srv.sessions.get_view(spec_a.raw) { .Some(s) => s.entity_id, .None => 0i32 }
+        tv_set_mode_and_op(mut srv, surv.raw, .Survival, 0u8)
+        tv_set_mode_and_op(mut srv, spec_a.raw, .Spectator, 0u8)
+        tv_set_mode_and_op(mut srv, spec_c.raw, .Spectator, 0u8)
+        tr_reconcile_all_now(mut srv)
+        let _ = drain_s2c(hub, surv)
+        let _ = drain_s2c(hub, spec_a)
+        let _ = drain_s2c(hub, spec_c)
+
+        // Steady already-tracked spectator stays tracked on non-spectator viewer (no remove/re-add churn),
+        // while visibility predicate hides it for movement/suggestions/waypoints.
+        assert tr_is_tracked(srv, surv.raw, spec_a_eid)
+        assert !tr_player_visible_to_conn(srv, surv.raw, spec_a.raw)
+        assert tr_is_tracked(srv, spec_c.raw, spec_a_eid)
+
+        // Fresh/initial pairing while SpecA is already Spectator: Survival must not pair SpecA;
+        // spectator SpecC must track SpecA.
+        tr_remove_entity(mut srv, spec_a_eid)
+        tr_reconcile_all_now(mut srv)
+        let _ = drain_s2c(hub, surv)
+        let _ = drain_s2c(hub, spec_a)
+        let _ = drain_s2c(hub, spec_c)
+        assert !tr_is_tracked(srv, surv.raw, spec_a_eid)
+        assert tr_is_tracked(srv, spec_c.raw, spec_a_eid)
+
+        // SpecA enters Surv's camera: SpecC must unpair SpecA immediately on next tick.
+        assert spectator_enter_pov(mut srv, spec_a.raw, surv_eid, false)
+        entity_tracking_tick(mut srv)
+        let spec_c_cam = drain_s2c(hub, spec_c)
+        assert !tr_is_tracked(srv, spec_c.raw, spec_a_eid)
+        assert tv_has_remove_entity(spec_c_cam.view_of(), spec_a_eid)?
+
+        // SpecA leaves camera: SpecC re-pairs SpecA with a balanced bundle; Surv still hides SpecA.
+        let _ = spectator_clear_camera(mut srv, spec_a.raw, false)
+        entity_tracking_tick(mut srv)
+        let spec_c_back = drain_s2c(hub, spec_c)
+        assert tr_is_tracked(srv, spec_c.raw, spec_a_eid)
+        assert tv_bundles_balanced(spec_c_back.view_of())?
+        assert tv_has_add_entity(spec_c_back.view_of(), spec_a_eid)?
+        assert !tr_is_tracked(srv, surv.raw, spec_a_eid)
+
+        // Mode re-entry: SpecA switches back to Survival -> Surv pairs SpecA with full player bundle.
+        tv_set_mode_and_op(mut srv, spec_a.raw, .Survival, 0u8)
+        tr_reconcile_conn_now(mut srv, surv.raw)
+        let surv_reentry = drain_s2c(hub, surv)
+        assert tr_is_tracked(srv, surv.raw, spec_a_eid)
+        assert tv_bundles_balanced(surv_reentry.view_of())?
+        let (found_p, p_ids) = tv_bundle_for_eid(surv_reentry.view_of(), spec_a_eid)?
+        assert found_p
+        let i_add = tv_index_of(p_ids.view_of(), xb_proto.PLAY_CB_ADD_ENTITY) ?? 99u64
+        let i_meta = tv_index_of(p_ids.view_of(), xb_proto.PLAY_CB_SET_ENTITY_DATA) ?? 99u64
+        let i_attr = tv_index_of(p_ids.view_of(), xb_proto.PLAY_CB_UPDATE_ATTRIBUTES) ?? 99u64
+        let i_eq = tv_index_of(p_ids.view_of(), xb_proto.PLAY_CB_SET_EQUIPMENT) ?? 99u64
+        assert i_add < i_meta && i_meta < i_attr && i_attr < i_eq
+
+        // Vanish hides target from lower op_level viewer and keeps it visible to op >= see_level.
+        srv.vanished_players.insert(spec_a.raw, 2u8)
+        tv_set_mode_and_op(mut srv, spec_c.raw, .Survival, 2u8)
+        entity_tracking_tick(mut srv)
+        assert !tr_is_tracked(srv, surv.raw, spec_a_eid)
+        assert tr_is_tracked(srv, spec_c.raw, spec_a_eid)
+
+        // Deop revokes vanish visibility even when cached session op_level is stale.
+        let spec_c_uuid = match srv.sessions.get_view(spec_c.raw) {
+            .Some(s) => s.uuid.to_dashed_str(),
+            .None => "",
+        }
+        assert !spec_c_uuid.is_empty()
+        assert access_op_remove(mut srv, spec_c_uuid, "SpecC")
+        tr_mark_scan_now(mut srv, spec_c.raw)
+        entity_tracking_tick(mut srv)
+        assert !tr_is_tracked(srv, spec_c.raw, spec_a_eid)
+      } catch {
+          err => { let _ = err; err_seen = true },
+      }
+    }
+    assert !err_seen
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "vehicle inherits indirect passenger range and bundles passengers-first on re-pair" {
+    let cfg = ServerConfig.default()
+    cfg.compression_threshold = -1
+    cfg.view_distance = 8u8
+    let srv = ServerState.minimal(move cfg)
+    srv.stage7.gamerules.do_mob_spawning = false
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    let err_seen = false
+    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs, xb_plugins.HotLoader.Noop, xb_net.NetTransport.Loopback(hub_lay) } {
+      try {
+        let rider = join_offline_player(mut srv, hub, "Rider")
+        let watcher = join_offline_player(mut srv, hub, "Watcher")
+        let rider_eid = match srv.sessions.get_view(rider.raw) { .Some(s) => s.entity_id, .None => 0i32 }
+        let horse_tid = s8_entity_type_id(srv.stage8, .Horse)
+        let pig_tid = s8_entity_type_id(srv.stage8, .Pig)
+        tv_set_range(mut srv, horse_tid, 4u32)
+        tv_set_range(mut srv, pig_tid, 4u32)
+        tv_set_range(mut srv, srv.player_entity_type_id, 12u32)
+        tv_set_pos(mut srv, rider.raw, 500.5, -60.0, 0.5)
+        tv_set_pos(mut srv, watcher.raw, 100.5, -60.0, 0.5)
+        tv_mark_chunk_sent(mut srv, watcher.raw, 0, 0)
+
+        let horse_u = srv.stage8.mobs.spawn_mob(.Horse, 0.5, -60.0, 0.5)
+        let horse_eid = horse_u.cast_signed()
+        let pig_u = srv.stage8.mobs.spawn_mob(.Pig, 0.5, -60.0, 0.5)
+        let pig_eid = pig_u.cast_signed()
+
+        // Unridden horse (64b) is not tracked at 100b; rider starts out of range so
+        // the post-mount reconcile pairs the entire chain in passengers-first order.
+        tr_reconcile_conn_now(mut srv, watcher.raw)
+        assert !tr_is_tracked(srv, watcher.raw, horse_eid)
+        assert !tr_is_tracked(srv, watcher.raw, rider_eid)
+
+        // Indirect chain: rider -> pig -> horse gives horse rider's 192b range (capped by vd=128b).
+        assert s8_mount_entity(mut srv, pig_eid, horse_eid)
+        assert s8_mount_entity(mut srv, rider_eid, pig_eid)
+        let _ = drain_s2c(hub, watcher)
+        tr_reconcile_conn_now(mut srv, watcher.raw)
+        let paired = drain_s2c(hub, watcher)
+        assert tr_is_tracked(srv, watcher.raw, horse_eid)
+        assert tr_is_tracked(srv, watcher.raw, pig_eid)
+        assert tr_is_tracked(srv, watcher.raw, rider_eid)
+        assert tv_bundles_balanced(paired.view_of())?
+        let idx_rider_opt = tv_add_index_for(paired.view_of(), rider_eid)?
+        let idx_pig_opt = tv_add_index_for(paired.view_of(), pig_eid)?
+        let idx_horse_opt = tv_add_index_for(paired.view_of(), horse_eid)?
+        assert idx_rider_opt.is_some()
+        assert idx_pig_opt.is_some()
+        assert idx_horse_opt.is_some()
+        let idx_rider = idx_rider_opt ?? 0u64
+        let idx_pig = idx_pig_opt ?? 0u64
+        let idx_horse = idx_horse_opt ?? 0u64
+        assert idx_rider < idx_pig && idx_pig < idx_horse
+        let (found_h, h_ids) = tv_bundle_for_eid(paired.view_of(), horse_eid)?
+        assert found_h
+        assert tv_index_of(h_ids.view_of(), xb_proto.PLAY_CB_SET_PASSENGERS).is_some()
+
+        // Dismount and reconcile: horse drops back to 64b and unpairs at 100b.
+        let _ = s8_dismount_entity(mut srv, rider_eid, false, true)
+        let _ = s8_dismount_entity(mut srv, pig_eid, false, true)
+        tr_reconcile_conn_now(mut srv, watcher.raw)
+        let lost = drain_s2c(hub, watcher)
+        assert !tr_is_tracked(srv, watcher.raw, horse_eid)
+        assert tv_has_remove_entity(lost.view_of(), horse_eid)?
+      } catch {
+          err => { let _ = err; err_seen = true },
+      }
+    }
+    assert !err_seen
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+priv fn tv_villager_frames(
+    frames: [Vec<u8>], eid: i32, profession: i32, level: i32, pairing: bool,
+) fails { xb_proto.ProtoError } {
+    if pairing { assert tv_has_add_entity(frames, eid)? }
+    let count = 0u64
+    for i in 0..frames.len() {
+        let (pid, r) = read_pkt_id(frames[i].view_of())?
+        if pid != xb_proto.PLAY_CB_SET_ENTITY_DATA { continue }
+        let md = xb_proto.SetEntityData.decode(mut r)?
+        if md.entity_id != eid { continue }
+        if !pairing { assert md.raw_entries.len() == 5u64 }
+        let data = xb_proto.PacketReader.new(md.raw_entries.view_of())
+        while !data.is_empty() {
+            let idx = data.read_u8()?
+            let ser = data.read_varint()?
+            if idx == 19u8 {
+                assert ser == 18i32
+                assert data.read_varint()? == 2i32
+                assert data.read_varint()? == profession
+                assert data.read_varint()? == level
+                count += 1u64
+            } else {
+                let (cont, _, _) = s8_meta_skip_and_is_default(.Villager, idx, ser, mut data)?
+                assert cont
+            }
+        }
+    }
+    assert count == 1u64
+}
+
+test "villager metadata keeps the biome variant but uses live job and level over spawn NBT" {
+    let srv = mw_test_server()
+    let id = tc_spawn_villager(mut srv, .Farmer, 3u8, 70u32, 1u32)
+    let vc = xb_nbt.NbtCompound.new()
+    vc.put_str("type", "minecraft:taiga")
+    vc.put_str("profession", "minecraft:none")
+    vc.put_int("level", 1i32)
+    let extra = xb_nbt.NbtCompound.new()
+    extra.put_compound("VillagerData", move vc)
+    srv.stage8.mob_nbt_extra.insert(id, move extra)
+    let b = xb_proto.EntityDataBuilder.new()
+    sf_push_live_villager_data(srv, mut b, id)
+    let md = b.finish(id.cast_signed())
+    let expected: [u8; 5] = [19, 18, 6, 5, 3]
+    assert eb_bytes_eq(md.raw_entries.view_of(), expected)
+}
+
+test "villager pairing, lectern changes and paid level updates reach both trackers exactly once" {
+    let srv = mw_test_server()
+    srv.stage7.gamerules.do_mob_spawning = false
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let lay = hub.share()
+    let err_seen = false
+    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs, xb_plugins.HotLoader.Noop, xb_net.NetTransport.Loopback(lay) } {
+      try {
+        let buyer = join_offline_player(mut srv, hub, "Buyer")
+        let watcher = join_offline_player(mut srv, hub, "Watcher")
+        let away = join_offline_player(mut srv, hub, "Away")
+        let viewers = [buyer, watcher, away]
+        let blocks = mi_block_reg_json().replace("minecraft:chest", "minecraft:lectern")
+        srv.block_registry = .Some(xb_data.BlockRegistry.parse(std.bytes.of_str(blocks).view_of(), "mem:villager_blocks.json")?)
+        let id = srv.stage8.mobs.spawn_mob(.Villager, 0.5, 64.0, 0.5)
+        let eid = id.cast_signed()
+        for i in 0..viewers.len() {
+            tv_mark_chunk_sent(mut srv, viewers[i].raw, 0, 0)
+            let _ = drain_s2c(hub, viewers[i])
+            tr_reconcile_conn_now(mut srv, viewers[i].raw)
+            tv_villager_frames(drain_s2c(hub, viewers[i]).view_of(), eid, 0, 1, true)?
+        }
+        // Transfer before the tracker scan: stale membership must not leak a job change.
+        srv.stage10.player_dims.insert(away.raw, .Nether)
+        srv.tick += (20u64 - (srv.tick + id.to_u64()) % 20u64) % 20u64
+        for pass in 0..2u64 {
+            q8_set_block(mut srv, 1, 64, 0, 1u32)
+            smp_tick_villagers(mut srv)
+            smp_tick_villagers(mut srv)
+            for i in 0..2u64 {
+                tv_villager_frames(drain_s2c(hub, viewers[i]).view_of(), eid, 9, 1, false)?
+            }
+            let .Some(vd) = srv.stage8.mobs.villagers.remove(id) else { assert false; return }
+            vd.offers.clear()
+            vd.offers.push(xb_mobs.MerchantOffer.new("minecraft:gold_ingot", 1, "minecraft:bread", 1, 8, 5, 0.0f32))
+            srv.stage8.mobs.villagers.insert(id, move vd)
+            let .Some(s) = srv.sessions.remove(buyer.raw) else { assert false; return }
+            assert trading_open_villager(mut srv, mut s, eid)
+            if pass == 0u64 {
+                wi_close_open_container(mut srv, mut s, true)
+            }
+            srv.sessions.insert(buyer.raw, move s)
+            if pass == 1u64 {
+                let .Some(ms) = srv.merchant_sessions.remove(buyer.raw) else { assert false; return }
+                let .Some(pay) = new_item_stack_by_name(srv, "minecraft:gold_ingot", 2u8) else { assert false; return }
+                ms.payment_a = move pay
+                ms.offer_index = 0
+                srv.merchant_sessions.insert(buyer.raw, move ms)
+                pcs_run_trade_click(mut srv, buyer.raw, .Pickup)
+            }
+            q8_set_block(mut srv, 1, 64, 0, 0u32)
+            smp_tick_villagers(mut srv)
+            smp_tick_villagers(mut srv)
+            for i in 0..2u64 {
+                let frames = drain_s2c(hub, viewers[i])
+                if pass == 0u64 {
+                    tv_villager_frames(frames.view_of(), eid, 0, 1, false)?
+                } else {
+                    assert tv_first_meta_for(frames.view_of(), eid)?.is_none()
+                }
+            }
+        }
+        let .Some(traded) = srv.stage8.mobs.villagers.get_view(id) else { assert false; return }
+        assert traded.xp == 5u32 && traded.profession == .Librarian && traded.job_site.is_none()
+        pcs_run_trade_click(mut srv, buyer.raw, .Pickup)
+        for i in 0..2u64 {
+            tv_villager_frames(drain_s2c(hub, viewers[i]).view_of(), eid, 9, 2, false)?
+        }
+        assert tv_first_meta_for(drain_s2c(hub, away).view_of(), eid)?.is_none()
+        tr_reconcile_conn_now(mut srv, away.raw)
+        assert !tr_is_tracked(srv, away.raw, eid)
+        srv.stage10.player_dims.insert(away.raw, .Overworld)
+        tr_reconcile_conn_now(mut srv, away.raw)
+        tv_villager_frames(drain_s2c(hub, away).view_of(), eid, 9, 2, true)?
+      } catch {
+          err => { let _ = err; err_seen = true },
+      }
+    }
+    assert !err_seen
+    std.sync.Shared.release_mutex(move lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "nonliving vehicles omit living packets and empty default metadata while living mobs stay complete" {
+    let cfg = ServerConfig.default()
+    cfg.compression_threshold = -1
+    cfg.view_distance = 4u8
+    let srv = ServerState.minimal(move cfg)
+    srv.stage7.gamerules.do_mob_spawning = false
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    let err_seen = false
+    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs, xb_plugins.HotLoader.Noop, xb_net.NetTransport.Loopback(hub_lay) } {
+      try {
+        let viewer = join_offline_player(mut srv, hub, "Viewer")
+        let boat_u = srv.stage8.mobs.spawn_mob(.Boat, 1.5, -60.0, 0.5)
+        let boat_eid = boat_u.cast_signed()
+        let fox_u = srv.stage8.mobs.spawn_mob(.Fox, 2.5, -60.0, 0.5)
+        let fox_eid = fox_u.cast_signed()
+        let fox_nbt = xb_nbt.NbtCompound.new()
+        fox_nbt.put_byte("Sleeping", 1i8)
+        srv.stage8.mob_nbt_extra.insert(fox_u, move fox_nbt)
+        let _ = drain_s2c(hub, viewer)
+        tr_reconcile_conn_now(mut srv, viewer.raw)
+        let frames = drain_s2c(hub, viewer)
+        assert tv_bundles_balanced(frames.view_of())?
+
+        let (fb, b_ids) = tv_bundle_for_eid(frames.view_of(), boat_eid)?
+        assert fb
+        assert tv_index_of(b_ids.view_of(), xb_proto.PLAY_CB_SET_ENTITY_DATA).is_none()
+        assert tv_index_of(b_ids.view_of(), xb_proto.PLAY_CB_UPDATE_ATTRIBUTES).is_none()
+        assert tv_index_of(b_ids.view_of(), xb_proto.PLAY_CB_SET_EQUIPMENT).is_none()
+
+        let (ff, f_ids) = tv_bundle_for_eid(frames.view_of(), fox_eid)?
+        assert ff
+        let fi_add = tv_index_of(f_ids.view_of(), xb_proto.PLAY_CB_ADD_ENTITY) ?? 99u64
+        let fi_meta = tv_index_of(f_ids.view_of(), xb_proto.PLAY_CB_SET_ENTITY_DATA) ?? 99u64
+        let fi_attr = tv_index_of(f_ids.view_of(), xb_proto.PLAY_CB_UPDATE_ATTRIBUTES) ?? 99u64
+        assert fi_add < fi_meta && fi_meta < fi_attr
+        let .Some(fmd) = tv_first_meta_for(frames.view_of(), fox_eid)? else {
+            assert false
+            return
+        }
+        let r = xb_proto.PacketReader.new(fmd.raw_entries.view_of())
+        let saw_sleep = false
+        while !r.is_empty() {
+            let idx = r.read_u8()?
+            let ser = r.read_varint()?
+            if idx == 9u8 && ser == xb_proto.META_SER_FLOAT {
+                let _ = r.read_f32_be()?
+            } else if idx == 19u8 && ser == xb_proto.META_SER_BYTE {
+                let b = r.read_u8()?
+                saw_sleep = (b & 32u8) != 0u8
+            } else {
+                let (cont, _, _) = s8_meta_skip_and_is_default(.Fox, idx, ser, mut r)?
+                assert cont
+            }
+        }
+        assert saw_sleep
+      } catch {
+          err => { let _ = err; err_seen = true },
+      }
+    }
+    assert !err_seen
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "non-controlling boat passenger cannot spoof paddles and vertical clip is rejected" {
+    let cfg = ServerConfig.default()
+    cfg.compression_threshold = -1
+    cfg.view_distance = 4u8
+    let srv = ServerState.minimal(move cfg)
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs, xb_plugins.HotLoader.Noop, xb_net.NetTransport.Loopback(hub_lay) } {
+        let p1 = join_offline_player(mut srv, hub, "Driver")
+        let p2 = join_offline_player(mut srv, hub, "Passenger")
+        let p1_eid = match srv.sessions.get_view(p1.raw) { .Some(s) => s.entity_id, .None => 0i32 }
+        let p2_eid = match srv.sessions.get_view(p2.raw) { .Some(s) => s.entity_id, .None => 0i32 }
+        let boat_u = srv.stage8.mobs.spawn_mob(.Boat, 0.5, 64.0, 0.5)
+        srv.stage8.vehicle_kinds.insert(boat_u, "minecraft:oak_boat")
+        srv.stage8.vehicle_state.insert(boat_u, s8_veh_default_state(.Boat))
+        assert s8_mount_entity(mut srv, p1_eid, boat_u.cast_signed())
+        assert s8_mount_entity(mut srv, p2_eid, boat_u.cast_signed())
+
+        handle_paddle_boat_pkt(mut srv, p2.raw, xb_proto.PaddleBoat { left: true, right: true })
+        let st_after_p2 = s8_veh_state(srv, boat_u, .Boat)
+        assert !st_after_p2.paddle_left && !st_after_p2.paddle_right
+
+        handle_paddle_boat_pkt(mut srv, p1.raw, xb_proto.PaddleBoat { left: true, right: false })
+        let st_after_p1 = s8_veh_state(srv, boat_u, .Boat)
+        assert st_after_p1.paddle_left && !st_after_p1.paddle_right
+
+        // Large vertical boat jump (> 0.5 blocks off swept position) must snap back.
+        let before_y = match srv.stage8.mobs.pos_of(boat_u) { .Some(p) => p.1, .None => 0.0 }
+        handle_move_vehicle_pkt(
+            mut srv,
+            p1.raw,
+            xb_proto.MoveVehicleSb { x: 0.5, y: before_y + 4.0, z: 0.5, y_rot: 0.0f32, x_rot: 0.0f32, on_ground: false },
+        )
+        let after_y = match srv.stage8.mobs.pos_of(boat_u) { .Some(p) => p.1, .None => 0.0 }
+        assert std.f64.abs(after_y - before_y) < 0.01
+
+        // Destroying a cart cleans passenger back-links in rider_vehicle.
+        let cart_u = srv.stage8.mobs.spawn_mob(.Minecart, 4.5, 64.0, 0.5)
+        srv.stage8.vehicle_kinds.insert(cart_u, "minecraft:chest_minecart")
+        let cow_u = srv.stage8.mobs.spawn_mob(.Cow, 4.5, 64.0, 0.5)
+        let cow_eid = cow_u.cast_signed()
+        assert s8_mount_entity(mut srv, cow_eid, cart_u.cast_signed())
+        assert srv.stage8.rider_vehicle.lookup(cow_eid) == .Some(cart_u)
+        s8_cart_destroy_drops(mut srv, cart_u, 4.5, 64.0, 0.5, false)
+        assert !srv.stage8.rider_vehicle.contains(cow_eid)
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+priv fn tv_first_attrs_for(frames: [Vec<u8>], want_eid: i32) -> Option<Vec<u8>> fails { xb_proto.ProtoError } {
+    for i in 0..frames.len() {
+        let (pid, r) = read_pkt_id(frames[i].view_of())?
+        if pid == xb_proto.PLAY_CB_UPDATE_ATTRIBUTES {
+            let eid = r.read_varint()?
+            if eid == want_eid {
+                let rest = r.read_remaining()
+                let out: Vec<u8> = Vec.with_capacity(rest.len())
+                for j in 0..rest.len() {
+                    out.push(rest[j])
+                }
+                return .Some(move out)
+            }
+        }
+    }
+    .None
+}
+
+priv fn tv_push_attr_entry(
+    mut attrs: xb_nbt.NbtList,
+    id: str,
+    base: f64,
+    mod_id: str,
+    mod_amt: f64,
+    mod_op: str,
+) {
+    let c = xb_nbt.NbtCompound.new()
+    c.put_str("id", id.clone())
+    c.put_double("base", base)
+    if !mod_id.is_empty() {
+        let ml = xb_nbt.NbtList.new()
+        let mc = xb_nbt.NbtCompound.new()
+        mc.put_str("id", mod_id.clone())
+        mc.put_double("amount", mod_amt)
+        mc.put_str("operation", mod_op.clone())
+        ml.push(.Compound(move mc))
+        c.put_list("modifiers", move ml)
+    }
+    attrs.push(.Compound(move c))
+}
+
+priv fn tv_assert_zombie_attrs(frames: [Vec<u8>], z_eid: i32) fails { xb_proto.ProtoError } {
+    let .Some(raw) = tv_first_attrs_for(frames, z_eid)? else {
+        assert false
+        return
+    }
+    let r = xb_proto.PacketReader.new(raw.view_of())
+    let count = r.read_varint()?
+    let saw_fr = false
+    let saw_kb = false
+    let saw_hp = false
+    let saw_spd = false
+    let saw_reinf = false
+    for _ in 0..count.to_u64() {
+        let aid = r.read_varint()?
+        let base = r.read_f64_be()?
+        let mc = r.read_varint()?
+        let mod_id = ""
+        let mod_amt = 0.0
+        let mod_op = -1i32
+        for _ in 0..mc.to_u64() {
+            mod_id = r.read_str(32767u64)?
+            mod_amt = r.read_f64_be()?
+            mod_op = r.read_varint()?
+        }
+        if aid == 16i32 {
+            assert mc == 1i32
+            assert mod_id == "minecraft:random_spawn_bonus"
+            assert mod_op == 1i32
+            assert std.f64.abs(mod_amt - 0.1) < 1.0e-6
+            assert std.f64.abs(base * (1.0 + mod_amt) - 35.0 * 1.1 * 1.5) < 1.0e-3
+            saw_fr = true
+        } else if aid == 20i32 {
+            assert mc == 1i32
+            assert mod_id == "minecraft:random_spawn_bonus"
+            assert mod_op == 0i32
+            assert std.f64.abs(mod_amt - 0.04) < 1.0e-6
+            saw_kb = true
+        } else if aid == 23i32 {
+            assert mc == 1i32
+            assert std.f64.abs(base - 20.0) < 1.0e-6
+            assert mod_id == "minecraft:leader_zombie_bonus"
+            assert mod_op == 2i32
+            assert std.f64.abs(mod_amt - 1.5) < 1.0e-6
+            saw_hp = true
+        } else if aid == 26i32 {
+            assert std.f64.abs(base - 0.345) < 1.0e-6
+            saw_spd = true
+        } else if aid == 32i32 {
+            assert mc == 1i32
+            assert std.f64.abs(base - 0.08) < 1.0e-6
+            assert mod_id == "minecraft:leader_zombie_bonus"
+            assert mod_op == 0i32
+            assert std.f64.abs(mod_amt - 0.5) < 1.0e-6
+            saw_reinf = true
+        }
+    }
+    assert saw_fr && saw_kb && saw_hp && saw_spd && saw_reinf
+}
+
+priv fn tv_assert_horse_attrs(frames: [Vec<u8>], h_eid: i32) fails { xb_proto.ProtoError } {
+    let .Some(raw) = tv_first_attrs_for(frames, h_eid)? else {
+        assert false
+        return
+    }
+    let r = xb_proto.PacketReader.new(raw.view_of())
+    let count = r.read_varint()?
+    let saw_fr = false
+    let saw_jump = false
+    let saw_hp = false
+    let saw_spd = false
+    for _ in 0..count.to_u64() {
+        let aid = r.read_varint()?
+        let base = r.read_f64_be()?
+        let mc = r.read_varint()?
+        for _ in 0..mc.to_u64() {
+            let _ = r.read_str(32767u64)?
+            let _ = r.read_f64_be()?
+            let _ = r.read_varint()?
+        }
+        if aid == 16i32 {
+            saw_fr = true
+        } else if aid == 19i32 {
+            assert std.f64.abs(base - 0.77) < 1.0e-6
+            saw_jump = true
+        } else if aid == 23i32 {
+            assert std.f64.abs(base - 28.0) < 1.0e-6
+            saw_hp = true
+        } else if aid == 26i32 {
+            assert std.f64.abs(base - 0.27) < 1.0e-6
+            saw_spd = true
+        }
+    }
+    assert saw_fr && saw_jump && saw_hp && saw_spd
+}
+
+test "living attributes and modifiers materialize on spawn, re-track, and reconnect without duplicate resend" {
+    let cfg = ServerConfig.default()
+    cfg.compression_threshold = -1
+    cfg.view_distance = 4u8
+    let srv = ServerState.minimal(move cfg)
+    srv.stage7.gamerules.do_mob_spawning = false
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    let err_seen = false
+    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs, xb_plugins.HotLoader.Noop, xb_net.NetTransport.Loopback(hub_lay) } {
+      try {
+        let viewer = join_offline_player(mut srv, hub, "AttrWatch")
+        let z_u = srv.stage8.mobs.spawn_mob(.Zombie, 2.5, -60.0, 0.5)
+        let z_eid = z_u.cast_signed()
+        let z_ex = xb_nbt.NbtCompound.new()
+        let z_attrs = xb_nbt.NbtList.new()
+        tv_push_attr_entry(mut z_attrs, "minecraft:max_health", 20.0, "minecraft:leader_zombie_bonus", 1.5, "add_multiplied_total")
+        tv_push_attr_entry(mut z_attrs, "minecraft:follow_range", 35.0, "minecraft:random_spawn_bonus", 0.1, "add_multiplied_base")
+        tv_push_attr_entry(mut z_attrs, "minecraft:knockback_resistance", 0.0, "minecraft:random_spawn_bonus", 0.04, "add_value")
+        tv_push_attr_entry(mut z_attrs, "minecraft:spawn_reinforcements", 0.08, "minecraft:leader_zombie_bonus", 0.5, "add_value")
+        z_ex.put_list("attributes", move z_attrs)
+        srv.stage8.mob_nbt_extra.insert(z_u, move z_ex)
+        if srv.stage8.mobs.row_of(z_u) is .Some(zrow) {
+            let v = srv.stage8.mobs.hot.view_of_mut()
+            v.max_hp[zrow] = 50.0f32
+            v.hp[zrow] = 50.0f32
+        }
+        srv.stage8.mobs.follow_range_override.insert(z_u, 35.0 * 1.1 * 1.5)
+        srv.stage8.mobs.movement_speed_override.insert(z_u, 0.345)
+
+        let h_u = srv.stage8.mobs.spawn_mob(.Horse, 4.5, -60.0, 0.5)
+        let h_eid = h_u.cast_signed()
+        let h_ex = xb_nbt.NbtCompound.new()
+        let h_attrs = xb_nbt.NbtList.new()
+        tv_push_attr_entry(mut h_attrs, "minecraft:max_health", 28.0, "", 0.0, "")
+        tv_push_attr_entry(mut h_attrs, "minecraft:movement_speed", 0.27, "", 0.0, "")
+        tv_push_attr_entry(mut h_attrs, "minecraft:jump_strength", 0.77, "", 0.0, "")
+        h_ex.put_list("attributes", move h_attrs)
+        srv.stage8.mob_nbt_extra.insert(h_u, move h_ex)
+        if srv.stage8.mobs.row_of(h_u) is .Some(hrow) {
+            let v = srv.stage8.mobs.hot.view_of_mut()
+            v.max_hp[hrow] = 28.0f32
+            v.hp[hrow] = 28.0f32
+        }
+        srv.stage8.mobs.movement_speed_override.insert(h_u, 0.27)
+
+        let _ = drain_s2c(hub, viewer)
+        s8_broadcast_mob_add(mut srv, z_u, .Zombie, 2.5, -60.0, 0.5, 0.0f32, 0.0f32)
+        let first = drain_s2c(hub, viewer)
+        assert tv_bundles_balanced(first.view_of())?
+        let (fz, z_ids) = tv_bundle_for_eid(first.view_of(), z_eid)?
+        assert fz
+        let zi_add = tv_index_of(z_ids.view_of(), xb_proto.PLAY_CB_ADD_ENTITY) ?? 99u64
+        let zi_meta = tv_index_of(z_ids.view_of(), xb_proto.PLAY_CB_SET_ENTITY_DATA) ?? 99u64
+        let zi_attr = tv_index_of(z_ids.view_of(), xb_proto.PLAY_CB_UPDATE_ATTRIBUTES) ?? 99u64
+        assert zi_add < zi_meta && zi_meta < zi_attr
+        tv_assert_zombie_attrs(first.view_of(), z_eid)?
+        tv_assert_horse_attrs(first.view_of(), h_eid)?
+
+        // First-tick flush must not resend unchanged attributes or metadata.
+        srv.tick += 1u64
+        s8_flush_first_tick_mob_sync(mut srv)
+        let tick_frames = drain_s2c(hub, viewer)
+        assert tick_frames.is_empty()
+
+        // Out-of-range then re-track delivers the same attributes and modifiers.
+        tv_set_pos(mut srv, viewer.raw, 500.5, -60.0, 0.5)
+        tr_reconcile_conn_now(mut srv, viewer.raw)
+        let lost = drain_s2c(hub, viewer)
+        assert tv_has_remove_entity(lost.view_of(), z_eid)?
+        assert tv_has_remove_entity(lost.view_of(), h_eid)?
+        tv_set_pos(mut srv, viewer.raw, 0.5, -60.0, 0.5)
+        tr_reconcile_conn_now(mut srv, viewer.raw)
+        let retracked = drain_s2c(hub, viewer)
+        assert tv_bundles_balanced(retracked.view_of())?
+        tv_assert_zombie_attrs(retracked.view_of(), z_eid)?
+        tv_assert_horse_attrs(retracked.view_of(), h_eid)?
+
+        // Reconnect delivers the same ordered bundle and attributes.
+        remove_session(mut srv, viewer.raw)
+        let viewer2 = join_offline_player(mut srv, hub, "AttrRejoin")
+        let rejoined = drain_s2c(hub, viewer2)
+        assert tv_bundles_balanced(rejoined.view_of())?
+        let (frz, rz_ids) = tv_bundle_for_eid(rejoined.view_of(), z_eid)?
+        assert frz
+        let rzi_add = tv_index_of(rz_ids.view_of(), xb_proto.PLAY_CB_ADD_ENTITY) ?? 99u64
+        let rzi_meta = tv_index_of(rz_ids.view_of(), xb_proto.PLAY_CB_SET_ENTITY_DATA) ?? 99u64
+        let rzi_attr = tv_index_of(rz_ids.view_of(), xb_proto.PLAY_CB_UPDATE_ATTRIBUTES) ?? 99u64
+        assert rzi_add < rzi_meta && rzi_meta < rzi_attr
+        tv_assert_zombie_attrs(rejoined.view_of(), z_eid)?
+        tv_assert_horse_attrs(rejoined.view_of(), h_eid)?
+      } catch {
+          err => { let _ = err; err_seen = true },
+      }
+    }
+    assert !err_seen
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "vehicle metadata 8 9 10 syncs non-default on spawn and emits zeros on live reset without living attrs" {
+    let cfg = ServerConfig.default()
+    cfg.compression_threshold = -1
+    cfg.view_distance = 4u8
+    let srv = ServerState.minimal(move cfg)
+    srv.stage7.gamerules.do_mob_spawning = false
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    let err_seen = false
+    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs, xb_plugins.HotLoader.Noop, xb_net.NetTransport.Loopback(hub_lay) } {
+      try {
+        let viewer = join_offline_player(mut srv, hub, "VehMeta")
+        let kinds: Vec<xb_mobs.MobKind> = [.Boat, .Minecart]
+        for ki in 0..kinds.len() {
+            let kind = kinds[ki]
+            let vu = srv.stage8.mobs.spawn_mob(kind, 1.5 + ki.to_f64(), -60.0, 0.5)
+            let veid = vu.cast_signed()
+            let vst = s8_veh_default_state(kind)
+            vst.hurt_time = 7i32
+            vst.hurt_dir = -1i32
+            vst.hurt_damage = 12.5f32
+            srv.stage8.vehicle_state.insert(vu, vst)
+
+            let _ = drain_s2c(hub, viewer)
+            tr_reconcile_conn_now(mut srv, viewer.raw)
+            let spawn_frames = drain_s2c(hub, viewer)
+            assert tv_bundles_balanced(spawn_frames.view_of())?
+            let (fv, v_ids) = tv_bundle_for_eid(spawn_frames.view_of(), veid)?
+            assert fv
+            assert tv_index_of(v_ids.view_of(), xb_proto.PLAY_CB_UPDATE_ATTRIBUTES).is_none()
+            assert tv_index_of(v_ids.view_of(), xb_proto.PLAY_CB_SET_EQUIPMENT).is_none()
+            let .Some(smd) = tv_first_meta_for(spawn_frames.view_of(), veid)? else {
+                assert false
+                return
+            }
+            let sr = xb_proto.PacketReader.new(smd.raw_entries.view_of())
+            let saw8 = false
+            let saw9 = false
+            let saw10 = false
+            while !sr.is_empty() {
+                let idx = sr.read_u8()?
+                let ser = sr.read_varint()?
+                if idx == 8u8 && ser == 1i32 {
+                    assert sr.read_varint()? == 7i32
+                    saw8 = true
+                } else if idx == 9u8 && ser == 1i32 {
+                    assert sr.read_varint()? == -1i32
+                    saw9 = true
+                } else if idx == 10u8 && ser == 3i32 {
+                    assert std.f64.abs(sr.read_f32_be()?.to_f64() - 12.5) < 1.0e-5
+                    saw10 = true
+                } else {
+                    let (cont, _, _) = s8_meta_skip_and_is_default(kind, idx, ser, mut sr)?
+                    assert cont
+                }
+            }
+            assert saw8 && saw9 && saw10
+
+            // Explicit live reset emits 8=0, 9=1, 10=0.0f32 via s8_sync_mob_metadata.
+            vst.hurt_time = 0i32
+            vst.hurt_dir = 1i32
+            vst.hurt_damage = 0.0f32
+            srv.stage8.vehicle_state.insert(vu, vst)
+            s8_sync_mob_metadata(mut srv, vu)
+            let reset_frames = drain_s2c(hub, viewer)
+            let .Some(rmd) = tv_first_meta_for(reset_frames.view_of(), veid)? else {
+                assert false
+                return
+            }
+            let rr = xb_proto.PacketReader.new(rmd.raw_entries.view_of())
+            let rsaw8 = false
+            let rsaw9 = false
+            let rsaw10 = false
+            while !rr.is_empty() {
+                let idx = rr.read_u8()?
+                let ser = rr.read_varint()?
+                if idx == 8u8 && ser == 1i32 {
+                    assert rr.read_varint()? == 0i32
+                    rsaw8 = true
+                } else if idx == 9u8 && ser == 1i32 {
+                    assert rr.read_varint()? == 1i32
+                    rsaw9 = true
+                } else if idx == 10u8 && ser == 3i32 {
+                    assert std.f64.abs(rr.read_f32_be()?.to_f64()) < 1.0e-6
+                    rsaw10 = true
+                } else {
+                    let (cont, _, _) = s8_meta_skip_and_is_default(kind, idx, ser, mut rr)?
+                    assert cont
+                }
+            }
+            assert rsaw8 && rsaw9 && rsaw10
+
+            // Re-tracking after reset omits default 8/9/10 metadata.
+            tv_set_pos(mut srv, viewer.raw, 500.5, -60.0, 0.5)
+            tr_reconcile_conn_now(mut srv, viewer.raw)
+            let _ = drain_s2c(hub, viewer)
+            tv_set_pos(mut srv, viewer.raw, 0.5, -60.0, 0.5)
+            tr_reconcile_conn_now(mut srv, viewer.raw)
+            let retrack_frames = drain_s2c(hub, viewer)
+            let (frv, rv_ids) = tv_bundle_for_eid(retrack_frames.view_of(), veid)?
+            assert frv
+            assert tv_index_of(rv_ids.view_of(), xb_proto.PLAY_CB_SET_ENTITY_DATA).is_none()
+            assert tv_index_of(rv_ids.view_of(), xb_proto.PLAY_CB_UPDATE_ATTRIBUTES).is_none()
+        }
+      } catch {
+          err => { let _ = err; err_seen = true },
+      }
+    }
+    assert !err_seen
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "D5-OPS-TRACK-01 controls preserve airborne flight, grounded clearing, deop denial, and vanish" {
+    let cfg = ServerConfig.default()
+    cfg.compression_threshold = -1
+    cfg.view_distance = 6u8
+    cfg.work_dir = "/tv_ops_ctrl"
+    let srv = ServerState.minimal(move cfg)
+    srv.stage7.gamerules.do_mob_spawning = false
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    let err_seen = false
+    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs, xb_plugins.HotLoader.Noop, xb_net.NetTransport.Loopback(hub_lay) } {
+      try {
+        let stone = ml_test_stone_id(srv)
+        let _ = srv.world.set_block(xb_math.BlockPos.new(0, 63, 0), stone)
+        let op = join_offline_player(mut srv, hub, "OpsActor")
+        let obs = join_offline_player(mut srv, hub, "OpsObs")
+        let op_eid = match srv.sessions.get_view(op.raw) { .Some(s) => s.entity_id, .None => 0i32 }
+        let op_uuid = match srv.sessions.get_view(op.raw) { .Some(s) => s.uuid.to_dashed_str(), .None => "" }
+        let obs_uuid = match srv.sessions.get_view(obs.raw) { .Some(s) => s.uuid.to_dashed_str(), .None => "" }
+        tv_set_mode_and_op(mut srv, op.raw, .Creative, 4u8)
+        tv_set_mode_and_op(mut srv, obs.raw, .Survival, 0u8)
+        tv_set_pos(mut srv, op.raw, 0.5, 64.0, 0.5)
+        tv_set_pos(mut srv, obs.raw, 2.5, 64.0, 0.5)
+        tr_reconcile_all_now(mut srv)
+        let _ = drain_s2c(hub, op)
+        let _ = drain_s2c(hub, obs)
+
+        // Grounded Creative -> Spectator -> Creative clears flying with no observer remove/re-add.
+        if srv.sessions.remove(op.raw) is .Some(s) {
+            s.flying = true
+            set_session_game_mode(mut srv, mut s, .Spectator)
+            assert s.flying
+            srv.sessions.insert(op.raw, move s)
+        } else {
+            assert false
+        }
+        entity_tracking_tick(mut srv)
+        let obs_g_spec = drain_s2c(hub, obs)
+        assert !tv_has_remove_entity(obs_g_spec.view_of(), op_eid)?
+        assert !tv_has_add_entity(obs_g_spec.view_of(), op_eid)?
+        assert tr_is_tracked(srv, obs.raw, op_eid)
+        if srv.sessions.remove(op.raw) is .Some(s) {
+            set_session_game_mode(mut srv, mut s, .Creative)
+            assert !s.flying
+            srv.sessions.insert(op.raw, move s)
+        } else {
+            assert false
+        }
+        entity_tracking_tick(mut srv)
+        let obs_g_back = drain_s2c(hub, obs)
+        assert !tv_has_remove_entity(obs_g_back.view_of(), op_eid)?
+        assert !tv_has_add_entity(obs_g_back.view_of(), op_eid)?
+        assert tr_is_tracked(srv, obs.raw, op_eid)
+
+        // Airborne +2 while flying Creative -> Spectator -> Creative preserves flying with no observer remove/re-add.
+        tv_set_pos(mut srv, op.raw, 0.5, 66.0, 0.5)
+        if srv.sessions.remove(op.raw) is .Some(s) {
+            s.flying = true
+            set_session_game_mode(mut srv, mut s, .Spectator)
+            assert s.flying
+            srv.sessions.insert(op.raw, move s)
+        } else {
+            assert false
+        }
+        entity_tracking_tick(mut srv)
+        let obs_a_spec = drain_s2c(hub, obs)
+        assert !tv_has_remove_entity(obs_a_spec.view_of(), op_eid)?
+        assert !tv_has_add_entity(obs_a_spec.view_of(), op_eid)?
+        assert tr_is_tracked(srv, obs.raw, op_eid)
+        if srv.sessions.remove(op.raw) is .Some(s) {
+            set_session_game_mode(mut srv, mut s, .Creative)
+            assert s.flying
+            srv.sessions.insert(op.raw, move s)
+        } else {
+            assert false
+        }
+        entity_tracking_tick(mut srv)
+        let obs_a_back = drain_s2c(hub, obs)
+        assert !tv_has_remove_entity(obs_a_back.view_of(), op_eid)?
+        assert !tv_has_add_entity(obs_a_back.view_of(), op_eid)?
+        assert tr_is_tracked(srv, obs.raw, op_eid)
+
+        // Vanish hides actor from non-op observer; op_level >= vanish level still sees it.
+        srv.vanished_players.insert(op.raw, 2u8)
+        entity_tracking_tick(mut srv)
+        assert !tr_is_tracked(srv, obs.raw, op_eid)
+        tv_set_mode_and_op(mut srv, obs.raw, .Survival, 2u8)
+        tr_mark_scan_now(mut srv, obs.raw)
+        entity_tracking_tick(mut srv)
+        assert tr_is_tracked(srv, obs.raw, op_eid)
+
+        // Deop revokes both op level and vanish visibility despite stale cached session op_level.
+        assert !op_uuid.is_empty() && !obs_uuid.is_empty()
+        assert access_op_remove(mut srv, obs_uuid, "OpsObs")
+        if srv.sessions.get_view(obs.raw) is .Some(os) {
+            assert ac_op_level(srv, os) == 0u8
+        }
+        tr_mark_scan_now(mut srv, obs.raw)
+        entity_tracking_tick(mut srv)
+        assert !tr_is_tracked(srv, obs.raw, op_eid)
+        assert access_op_remove(mut srv, op_uuid, "OpsActor")
+        if srv.sessions.get_view(op.raw) is .Some(ops) {
+            assert ac_op_level(srv, ops) == 0u8
+        }
+      } catch {
+          err => { let _ = err; err_seen = true },
+      }
+    }
+    assert !err_seen
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+priv fn tv_has_any_move_pkt(frames: [Vec<u8>], want_eid: i32) -> bool fails { xb_proto.ProtoError } {
+    for i in 0..frames.len() {
+        let (pid, r) = read_pkt_id(frames[i].view_of())?
+        if pid == xb_proto.PLAY_CB_ENTITY_POSITION_SYNC
+            || pid == xb_proto.PLAY_CB_MOVE_ENTITY_POS
+            || pid == xb_proto.PLAY_CB_MOVE_ENTITY_POS_ROT
+            || pid == xb_proto.PLAY_CB_MOVE_ENTITY_ROT
+            || pid == xb_proto.PLAY_CB_ROTATE_HEAD
+        {
+            if r.read_varint()? == want_eid {
+                return true
+            }
+        }
+    }
+    false
+}
+
+test "spectator movement drops ordinary viewer pair without mode-toggle churn" {
+    let cfg = ServerConfig.default()
+    cfg.compression_threshold = -1
+    cfg.view_distance = 6u8
+    cfg.work_dir = "/tv_spec_move_srv"
+    let srv = ServerState.minimal(move cfg)
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    let err_seen = false
+    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs, xb_plugins.HotLoader.Noop, xb_net.NetTransport.Loopback(hub_lay) } {
+      try {
+        let actor = join_offline_player(mut srv, hub, "MoveActor")
+        let obs = join_offline_player(mut srv, hub, "MoveObs")
+        let spec_v = join_offline_player(mut srv, hub, "MoveSpec")
+        send_c2s_empty(hub, actor, xb_proto.PLAY_SB_PLAYER_LOADED)
+        send_c2s_empty(hub, obs, xb_proto.PLAY_SB_PLAYER_LOADED)
+        send_c2s_empty(hub, spec_v, xb_proto.PLAY_SB_PLAYER_LOADED)
+        step_tick(mut srv, .Some(0u64))
+
+        let actor_eid = match srv.sessions.get_view(actor.raw) { .Some(s) => s.entity_id, .None => 0i32 }
+        let obs_eid = match srv.sessions.get_view(obs.raw) { .Some(s) => s.entity_id, .None => 0i32 }
+        assert actor_eid > 0i32 && obs_eid > 0i32
+        tv_set_mode_and_op(mut srv, actor.raw, .Creative, 2u8)
+        tv_set_mode_and_op(mut srv, obs.raw, .Survival, 0u8)
+        tv_set_mode_and_op(mut srv, spec_v.raw, .Spectator, 0u8)
+        tv_set_pos(mut srv, actor.raw, 0.5, 66.0, 0.5)
+        tv_set_pos(mut srv, obs.raw, 2.5, 64.0, 0.5)
+        tv_set_pos(mut srv, spec_v.raw, 1.5, 66.0, 2.5)
+        tr_reconcile_all_now(mut srv)
+        let _ = drain_s2c(hub, actor)
+        let _ = drain_s2c(hub, obs)
+        let _ = drain_s2c(hub, spec_v)
+        assert tr_is_tracked(srv, obs.raw, actor_eid)
+        assert tr_is_tracked(srv, spec_v.raw, actor_eid)
+
+        // Toggle Creative -> Spectator alone: no immediate remove/re-add on ordinary viewer.
+        if srv.sessions.remove(actor.raw) is .Some(s) {
+            s.flying = true
+            set_session_game_mode(mut srv, mut s, .Spectator)
+            srv.sessions.insert(actor.raw, move s)
+        } else {
+            assert false
+        }
+        entity_tracking_tick(mut srv)
+        let obs_toggle = drain_s2c(hub, obs)
+        assert !tv_has_remove_entity(obs_toggle.view_of(), actor_eid)?
+        assert !tv_has_add_entity(obs_toggle.view_of(), actor_eid)?
+        assert tr_is_tracked(srv, obs.raw, actor_eid)
+
+        // Committed spectator movement while session is borrowed:
+        // ordinary viewer receives NO movement packet and drops the pair;
+        // self-camera spectator viewer stays paired and receives the move.
+        let w = xb_proto.PacketWriter.new()
+        xb_proto.MovePlayerPosRot {
+            x: 1.5,
+            y: 66.0,
+            z: 0.5,
+            y_rot: 45.0,
+            x_rot: 5.0,
+            on_ground: false,
+            horizontal_collision: false,
+        }.encode(mut w)
+        send_c2s(hub, actor, xb_proto.PLAY_SB_MOVE_PLAYER_POS_ROT, w)
+        step_tick(mut srv, .Some(1u64))
+        let obs_spec_move = drain_s2c(hub, obs)
+        let spec_v_move = drain_s2c(hub, spec_v)
+        assert !tv_has_any_move_pkt(obs_spec_move.view_of(), actor_eid)?
+        assert tv_has_remove_entity(obs_spec_move.view_of(), actor_eid)?
+        assert !tr_is_tracked(srv, obs.raw, actor_eid)
+        assert tr_is_tracked(srv, spec_v.raw, actor_eid)
+        assert tv_has_any_move_pkt(spec_v_move.view_of(), actor_eid)?
+
+        // Return to Creative and nudge: ordinary viewer re-pairs and sees movement.
+        if srv.sessions.remove(actor.raw) is .Some(s) {
+            set_session_game_mode(mut srv, mut s, .Creative)
+            srv.sessions.insert(actor.raw, move s)
+        } else {
+            assert false
+        }
+        w.clear()
+        xb_proto.MovePlayerPosRot {
+            x: 2.0,
+            y: 66.0,
+            z: 0.5,
+            y_rot: 90.0,
+            x_rot: 0.0,
+            on_ground: false,
+            horizontal_collision: false,
+        }.encode(mut w)
+        send_c2s(hub, actor, xb_proto.PLAY_SB_MOVE_PLAYER_POS_ROT, w)
+        step_tick(mut srv, .Some(2u64))
+        tr_reconcile_conn_now(mut srv, obs.raw)
+        let obs_back = drain_s2c(hub, obs)
+        let _ = drain_s2c(hub, spec_v)
+        assert tr_is_tracked(srv, obs.raw, actor_eid)
+        assert tv_has_add_entity(obs_back.view_of(), actor_eid)?
+
+        // Camera-PoV mismatch while session borrowed drops pair for spectator viewer too.
+        tv_set_mode_and_op(mut srv, actor.raw, .Spectator, 2u8)
+        srv.spectate_targets.insert(actor.raw, obs_eid)
+        w.clear()
+        xb_proto.MovePlayerPosRot {
+            x: 2.5,
+            y: 66.0,
+            z: 0.5,
+            y_rot: 120.0,
+            x_rot: 0.0,
+            on_ground: false,
+            horizontal_collision: false,
+        }.encode(mut w)
+        send_c2s(hub, actor, xb_proto.PLAY_SB_MOVE_PLAYER_POS_ROT, w)
+        step_tick(mut srv, .Some(3u64))
+        let spec_v_cam = drain_s2c(hub, spec_v)
+        assert !tv_has_any_move_pkt(spec_v_cam.view_of(), actor_eid)?
+        assert tv_has_remove_entity(spec_v_cam.view_of(), actor_eid)?
+        assert !tr_is_tracked(srv, spec_v.raw, actor_eid)
+      } catch {
+          err => { let _ = err; err_seen = true },
+      }
+    }
+    assert !err_seen
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "airborne spectator return defers re-add until movement across tracking epochs" {
+    let cfg = ServerConfig.default()
+    cfg.compression_threshold = -1
+    cfg.view_distance = 6u8
+    cfg.work_dir = "/tv_air_return_srv"
+    let srv = ServerState.minimal(move cfg)
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    let err_seen = false
+    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs, xb_plugins.HotLoader.Noop, xb_net.NetTransport.Loopback(hub_lay) } {
+      try {
+        let stone = ml_test_stone_id(srv)
+        let _ = srv.world.set_block(xb_math.BlockPos.new(0, 63, 0), stone)
+        let actor = join_offline_player(mut srv, hub, "AirActor")
+        let obs = join_offline_player(mut srv, hub, "AirObs")
+        let idle = join_offline_player(mut srv, hub, "AirIdle")
+        send_c2s_empty(hub, actor, xb_proto.PLAY_SB_PLAYER_LOADED)
+        send_c2s_empty(hub, obs, xb_proto.PLAY_SB_PLAYER_LOADED)
+        send_c2s_empty(hub, idle, xb_proto.PLAY_SB_PLAYER_LOADED)
+        step_tick(mut srv, .Some(0u64))
+
+        let actor_eid = match srv.sessions.get_view(actor.raw) { .Some(s) => s.entity_id, .None => 0i32 }
+        let idle_eid = match srv.sessions.get_view(idle.raw) { .Some(s) => s.entity_id, .None => 0i32 }
+        assert actor_eid > 0i32 && idle_eid > 0i32
+
+        tv_set_mode_and_op(mut srv, actor.raw, .Creative, 2u8)
+        tv_set_mode_and_op(mut srv, obs.raw, .Survival, 0u8)
+        tv_set_mode_and_op(mut srv, idle.raw, .Survival, 0u8)
+        tv_set_pos(mut srv, actor.raw, 0.5, 66.0, 0.5)
+        tv_set_pos(mut srv, obs.raw, 2.5, 64.0, 0.5)
+        tv_set_pos(mut srv, idle.raw, 3.5, 64.0, 0.5)
+        tr_reconcile_all_now(mut srv)
+        let _ = drain_s2c(hub, actor)
+        let _ = drain_s2c(hub, obs)
+        let _ = drain_s2c(hub, idle)
+        assert tr_is_tracked(srv, obs.raw, actor_eid)
+        assert tr_is_tracked(srv, obs.raw, idle_eid)
+        assert !tr_player_readd_deferred(srv, actor.raw, actor_eid)
+
+        // Epoch 1: Airborne Creative -> Spectator without movement keeps observer tracking.
+        if srv.sessions.remove(actor.raw) is .Some(s) {
+            s.flying = true
+            set_session_game_mode(mut srv, mut s, .Spectator)
+            srv.sessions.insert(actor.raw, move s)
+        } else {
+            assert false
+        }
+        step_tick(mut srv, .Some(1u64))
+        step_tick(mut srv, .Some(2u64))
+        step_tick(mut srv, .Some(3u64))
+        let obs_spec = drain_s2c(hub, obs)
+        assert !tv_has_remove_entity(obs_spec.view_of(), actor_eid)?
+        assert !tv_has_add_entity(obs_spec.view_of(), actor_eid)?
+        assert tr_is_tracked(srv, obs.raw, actor_eid)
+
+        // Epoch 2: Spectator hover nudge removes actor from non-spectator observer.
+        let w = xb_proto.PacketWriter.new()
+        xb_proto.MovePlayerPosRot {
+            x: 1.0,
+            y: 66.0,
+            z: 0.5,
+            y_rot: 30.0,
+            x_rot: 0.0,
+            on_ground: false,
+            horizontal_collision: false,
+        }.encode(mut w)
+        send_c2s(hub, actor, xb_proto.PLAY_SB_MOVE_PLAYER_POS_ROT, w)
+        step_tick(mut srv, .Some(4u64))
+        let obs_hide = drain_s2c(hub, obs)
+        assert tv_has_remove_entity(obs_hide.view_of(), actor_eid)?
+        assert !tv_has_any_move_pkt(obs_hide.view_of(), actor_eid)?
+        assert !tr_is_tracked(srv, obs.raw, actor_eid)
+
+        // Epoch 3: Return to Creative while airborne without moving defers re-add across periodic scans.
+        if srv.sessions.remove(actor.raw) is .Some(s) {
+            set_session_game_mode(mut srv, mut s, .Creative)
+            assert s.flying
+            srv.sessions.insert(actor.raw, move s)
+        } else {
+            assert false
+        }
+        assert tr_player_readd_deferred(srv, actor.raw, actor_eid)
+        step_tick(mut srv, .Some(5u64))
+        step_tick(mut srv, .Some(6u64))
+        step_tick(mut srv, .Some(9u64))
+        let obs_wait = drain_s2c(hub, obs)
+        assert !tv_has_add_entity(obs_wait.view_of(), actor_eid)?
+        assert !tr_is_tracked(srv, obs.raw, actor_eid)
+        // Stationary non-spectator remains tracked across the same epochs.
+        assert tr_is_tracked(srv, obs.raw, idle_eid)
+
+        // Epoch 4: Post-return movement clears deferral and observer re-adds on the next periodic scan.
+        w.clear()
+        xb_proto.MovePlayerPosRot {
+            x: 1.5,
+            y: 66.0,
+            z: 0.5,
+            y_rot: 60.0,
+            x_rot: 0.0,
+            on_ground: false,
+            horizontal_collision: false,
+        }.encode(mut w)
+        send_c2s(hub, actor, xb_proto.PLAY_SB_MOVE_PLAYER_POS_ROT, w)
+        step_tick(mut srv, .Some(10u64))
+        assert !tr_player_readd_deferred(srv, actor.raw, actor_eid)
+        step_tick(mut srv, .Some(12u64))
+        let obs_readd = drain_s2c(hub, obs)
+        assert tv_has_add_entity(obs_readd.view_of(), actor_eid)?
+        assert tr_is_tracked(srv, obs.raw, actor_eid)
+
+        // Epoch 5: Clearing deferral on Survival transition avoids getting stuck invisible.
+        if srv.sessions.remove(actor.raw) is .Some(s) {
+            set_session_game_mode(mut srv, mut s, .Spectator)
+            srv.sessions.insert(actor.raw, move s)
+        } else {
+            assert false
+        }
+        w.clear()
+        xb_proto.MovePlayerPosRot {
+            x: 2.0,
+            y: 66.0,
+            z: 0.5,
+            y_rot: 90.0,
+            x_rot: 0.0,
+            on_ground: false,
+            horizontal_collision: false,
+        }.encode(mut w)
+        send_c2s(hub, actor, xb_proto.PLAY_SB_MOVE_PLAYER_POS_ROT, w)
+        step_tick(mut srv, .Some(13u64))
+        assert !tr_is_tracked(srv, obs.raw, actor_eid)
+        if srv.sessions.remove(actor.raw) is .Some(s) {
+            set_session_game_mode(mut srv, mut s, .Creative)
+            srv.sessions.insert(actor.raw, move s)
+        } else {
+            assert false
+        }
+        assert tr_player_readd_deferred(srv, actor.raw, actor_eid)
+        if srv.sessions.remove(actor.raw) is .Some(s) {
+            set_session_game_mode(mut srv, mut s, .Survival)
+            srv.sessions.insert(actor.raw, move s)
+        } else {
+            assert false
+        }
+        assert !tr_player_readd_deferred(srv, actor.raw, actor_eid)
+        step_tick(mut srv, .Some(15u64))
+        assert tr_is_tracked(srv, obs.raw, actor_eid)
+      } catch {
+          err => { let _ = err; err_seen = true },
+      }
+    }
+    assert !err_seen
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}

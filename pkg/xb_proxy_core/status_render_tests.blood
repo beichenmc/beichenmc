@@ -1,0 +1,114 @@
+/// Focused rendering, escaping, noisy-sample, alias, and effective
+/// PermissionStore tests for `status`, `status_format`, and `session_commands`.
+namespace xb_proxy_core
+
+test "json_escape matches RFC 8259 and serde_json control escapes" {
+    let buf = std.bytes.Bytes.new()
+    buf.push_byte(8u8)
+    buf.push_byte(12u8)
+    buf.push_byte(1u8)
+    buf.push_byte(31u8)
+    let ctrl = buf.to_str() catch {
+        std.Malformed { .. } => {
+            assert false
+            return
+        },
+    }
+    assert json_escape(ctrl) == "\\b\\f\\u0001\\u001f"
+    assert json_escape("a\"b\\c\n\r\t北辰") == "a\\\"b\\\\c\\n\\r\\t北辰"
+}
+
+test "minimessage_to_component_json matches upstream style preservation, aliases, and gradients" {
+    let hex_keep = minimessage_to_component_json("<bold><#12AB34>Hi</bold><em >?</em>")
+    assert hex_keep.contains("{\"text\":\"Hi\",\"color\":\"#12ab34\",\"bold\":true}")
+    // An unrecognized opener is text. Rust recognizes the independent
+    // closing token regardless of whether an italic style was active.
+    assert hex_keep.contains("<em >?")
+    assert !hex_keep.contains("</em>")
+
+    let em_flip = minimessage_to_component_json("<em>A</em><r>B")
+    assert em_flip.contains("{\"text\":\"A\",\"italic\":true}")
+    assert em_flip.contains("{\"text\":\"B\"}")
+
+    let legacy_reset = minimessage_to_component_json("&l&cA&aB&mC&kD")
+    // A legacy color starts a new format; unlike MiniMessage colors it
+    // clears bold/italic/decoration even on the first visible character.
+    assert legacy_reset.contains("{\"text\":\"A\",\"color\":\"red\"}")
+    assert legacy_reset.contains("{\"text\":\"B\",\"color\":\"green\"}")
+    assert legacy_reset.contains("{\"text\":\"C\",\"color\":\"green\",\"strikethrough\":true}")
+    assert legacy_reset.contains("{\"text\":\"D\",\"color\":\"green\",\"strikethrough\":true,\"obfuscated\":true}")
+
+    let color_alias = minimessage_to_component_json("<color:DARK_GREY>X</DARK_GREY><GRADIENT:red:blue>Y</GRADIENT><gradient:#ff0000:#00ff00:#0000ff>ABCDE</gradient>")
+    assert color_alias.contains("{\"text\":\"X\",\"color\":\"dark_gray\"}")
+    assert color_alias.contains("{\"text\":\"Y\",\"color\":\"#ff5555\"}")
+    assert color_alias.contains("{\"text\":\"A\",\"color\":\"#ff0000\"}")
+    assert color_alias.contains("{\"text\":\"B\",\"color\":\"#808000\"}")
+    assert color_alias.contains("{\"text\":\"C\",\"color\":\"#00ff00\"}")
+    assert color_alias.contains("{\"text\":\"D\",\"color\":\"#008080\"}")
+    assert color_alias.contains("{\"text\":\"E\",\"color\":\"#0000ff\"}")
+
+    assert minimessage_to_component_json("<gradient:#ff0000>Solo</gradient>") == "{\"text\":\"<gradient:#ff0000>Solo\"}"
+    assert minimessage_to_component_json("<br>") == "{\"text\":\"\\n\"}"
+    assert minimessage_to_component_json("<>") == "{\"text\":\"<>\"}"
+}
+
+test "motd_component_json converges with minimessage_to_component_json and rejects padded hex tags" {
+    assert motd_component_json("") == "{\"text\":\"\"}"
+    assert motd_component_json("Plain") == "{\"text\":\"Plain\"}"
+    assert motd_component_json("§6§lHi") == "{\"text\":\"Hi\",\"color\":\"gold\",\"bold\":true}"
+    assert motd_component_json("&l&cA&mB&kC") == minimessage_to_component_json("&l&cA&mB&kC")
+    assert motd_component_json("<grey>A</grey><dark_grey>B</dark_grey>") == "{\"text\":\"\",\"extra\":[{\"text\":\"A\",\"color\":\"gray\"},{\"text\":\"B\",\"color\":\"dark_gray\"}]}"
+    assert motd_component_json("&#12AB34X&x&a&b&c&d&e&fY") == "{\"text\":\"\",\"extra\":[{\"text\":\"X\",\"color\":\"#12ab34\"},{\"text\":\"Y\",\"color\":\"#abcdef\"}]}"
+    assert motd_component_json("<gradient:#ff0000:#0000ff>ABC</gradient>") == minimessage_to_component_json("<gradient:#ff0000:#0000ff>ABC</gradient>")
+    assert minimessage_to_component_json("<#12ab34 >Hi") == "{\"text\":\"<#12ab34 >Hi\"}"
+    assert minimessage_to_component_json("<color: #12ab34>Hi") == "{\"text\":\"<color: #12ab34>Hi\"}"
+    assert minimessage_to_component_json("<<<hi") == "{\"text\":\"<<<hi\"}"
+}
+
+test "status_json_for_proxy escapes noisy player samples and preserves scoped counts" {
+    let rt = pr_make_rt(1u64)
+    let cfg = parse_config_text("motd = \"<grey>Net</grey>\"\nsample-players-in-ping = true\n[servers]\nmain = \"127.0.0.1:25566\"\n[via]\nenabled = true\nmin-protocol = 763\nmax-protocol = 779\n", "/tmp")
+    status_publish_player(rt, 1, "Q\"u\\o\nte", "00112233445566778899aabbccddeeff", "main")
+    status_publish_player(rt, 2, "北辰", "11112233445566778899aabbccddeeff", "main")
+    let j = status_json_for_proxy(cfg, rt, "play.example.test", "", 779, true)
+    assert j.contains("\"online\":2")
+    assert j.contains("{\"name\":\"Q\\\"u\\\\o\\nte\",\"id\":\"00112233-4455-6677-8899-aabbccddeeff\"}")
+    assert j.contains("{\"name\":\"北辰\",\"id\":\"11112233-4455-6677-8899-aabbccddeeff\"}")
+    SharedRuntime.release(move rt)
+}
+
+test "session_commands completions and visibility match effective PermissionStore and upstream aliases" {
+    let cfg = parse_config_text("bind = \"127.0.0.1:25577\"\n[servers]\nlobby = \"127.0.0.1:25566\"\nuhc = \"127.0.0.1:25567\"\ntry = [\"lobby\", \"uhc\"]\n[bans]\nenabled = true\n", "/tmp")
+    let no_bans = parse_config_text("bind = \"127.0.0.1:25577\"\n[servers]\nlobby = \"127.0.0.1:25566\"\nuhc = \"127.0.0.1:25567\"\ntry = [\"lobby\", \"uhc\"]\n[bans]\nenabled = false\n", "/tmp")
+    let perms_json = "{\"default_group\":\"default\",\"groups\":{\"default\":[\"beichen.proxy.server\",\"beichen.proxy.hub\",\"beichen.proxy.skin\"],\"mod\":[\"group:default\",\"beichen.proxy.find\",\"beichen.proxy.viaver\",\"beichen.mod.tempban\",\"beichen.mod.ban\",\"beichen.mod.alts\"],\"admin\":[\"*\"]},\"users\":{\"Mod\":[\"group:mod\"],\"Owner\":[\"group:admin\"],\"NoLobby\":[\"group:default\",\"-beichen.proxy.lobby\"]}}"
+    let perms = xb_proxy_addons.PermissionStore.from_json(true, perms_json)
+    let online: Vec<str> = ["Alice", "Bob"]
+
+    assert is_active_proxy_command(no_bans, "", "uhc", "alts")
+    assert proxy_command_allowed_for(perms, no_bans, "", "uhc", "Mod", "alts")
+    assert !proxy_command_allowed_for(perms, cfg, "", "uhc", "NoLobby", "lobby")
+
+    let .Some((_, _, vv1)) = complete_proxy_command_for(perms, cfg, "", "uhc", "Mod", online.view_of(), "/viaversion ") else { assert false; return }
+    assert vv1.len() == 1u64 && vv1[0] == "list"
+    let .Some((_, _, vv2)) = complete_proxy_command_for(perms, cfg, "", "uhc", "Mod", online.view_of(), "/vvbukkit list ") else { assert false; return }
+    assert vv2.len() == 3u64 && vv2[0] == "all" && vv2[1] == "lobby" && vv2[2] == "uhc"
+
+    let .Some((_, _, vel)) = complete_proxy_command_for(perms, cfg, "", "uhc", "Owner", online.view_of(), "/velocity ") else { assert false; return }
+    assert vel.len() == 3u64 && vel[0] == "info" && vel[1] == "reload" && vel[2] == "status"
+
+    assert suggestion_needs_players(perms, cfg, "", "uhc", "Mod", "/find ")
+    assert suggestion_needs_players(perms, cfg, "", "uhc", "Mod", "/alts ")
+    assert suggestion_needs_players(perms, cfg, "", "uhc", "Mod", "/skin ")
+    let .Some((_, _, tb1)) = complete_proxy_command_for(perms, cfg, "", "uhc", "Mod", online.view_of(), "/tempban -s ") else { assert false; return }
+    assert tb1.len() == 2u64 && tb1[0] == "Alice" && tb1[1] == "Bob"
+    let .Some((_, _, tb2)) = complete_proxy_command_for(perms, cfg, "", "uhc", "Mod", online.view_of(), "/tempban -s Alice ") else { assert false; return }
+    assert tb2.len() == 7u64 && tb2[0] == "10m"
+
+    let .Some((_, _, bs)) = complete_proxy_command_for(perms, cfg, "", "uhc", "Mod", online.view_of(), "/ban -") else { assert false; return }
+    assert bs.len() == 1u64 && bs[0] == "-s"
+
+    let disabled = xb_proxy_addons.PermissionStore.new(false, "default")
+    let (dis_hide, dis_add) = proxy_command_lists_for(disabled, cfg, "", "uhc", "Owner")
+    assert dis_add.len() == 0u64 && list_contains_ci(dis_hide.view_of(), "alts")
+    assert !proxy_command_allowed_for(disabled, cfg, "", "uhc", "Owner", "server")
+}

@@ -1,0 +1,57 @@
+/// Generic host action for dimension-scoped explosions routed through `Blast.normal` / `explode`.
+///
+/// Current engine constraints:
+/// - `s6_apply_explosion_blocks` only mutates blocks, drops, and fire when `dim == srv.active_dim`;
+///   for any non-active dimension (e.g. Nether, The End, or a managed world while `active_dim`
+///   points elsewhere), it silently returns `0u32`.
+/// - `explode` calls `s6_apply_explosion_blocks` only when `b.breaks_blocks` is `true`, so
+///   `causes_fire: true` with `breaks_blocks: false` currently places no fire.
+/// - `er_world(srv, dim)` maps `dim == 0` to `srv.active_dim` whenever `srv.active_dim != 0`,
+///   rather than addressing a separate inactive Overworld `WorldMap`.
+/// - `explode` dispatches `PLAY_CB_EXPLODE` and `PLAY_CB_ADD_ENTITY_MOTION` only to Play-phase
+///   players in `b.dim` within `BLAST_PACKET_RANGE_SQ` (4096.0, 64 blocks) and queues mortal
+///   player velocity in `srv.stage8.blast_motion` for `blast_flush_motion` (one tick-step of
+///   gravity `-0.0784` later).
+/// - `plugin_explode` rejects empty/unknown worlds without falling back to Overworld, rejects
+///   non-finite or out-of-bounds coordinates via `is_valid_coord`, rejects non-finite or
+///   non-positive power, and clamps positive finite power to `PLUGIN_EXPLOSION_MAX_POWER`.
+namespace xb_server
+
+/// Upper bound on finite plugin explosion power to keep entity scans and packet bursts bounded.
+priv const PLUGIN_EXPLOSION_MAX_POWER: f32 = 16.0f32
+
+/// Triggers a dimension-scoped explosion via `Blast.normal` and `explode`.
+/// Resolves only loaded worlds via `managed_resolve` with no fallback for unknown or empty names.
+priv fn plugin_explode(
+    mut srv: ServerState,
+    world: str,
+    x: f64,
+    y: f64,
+    z: f64,
+    power: f32,
+    causes_fire: bool,
+    breaks_blocks: bool,
+) needs { xb_net.NetTransport, xb_plugins.HotLoader } {
+    let trimmed_world = world.trim()
+    if trimmed_world.is_empty() {
+        return
+    }
+    if !is_valid_coord(x) || !is_valid_coord(y) || !is_valid_coord(z) {
+        return
+    }
+    if !std.f32.is_finite(power) || power <= 0.0f32 {
+        return
+    }
+    let .Some(dim) = managed_resolve(srv, trimmed_world) else {
+        return
+    }
+    let dim_u8 = s8_dim_to_u8(dim)
+    if er_world(srv, dim_u8).is_none() {
+        return
+    }
+    let clamped_power = xb_math.clamp_finite_f32(power, 0.0f32, PLUGIN_EXPLOSION_MAX_POWER)
+    let b = Blast.normal(dim_u8, x, y, z, clamped_power)
+    b.causes_fire = causes_fire
+    b.breaks_blocks = breaks_blocks
+    let _ = explode(mut srv, b)
+}

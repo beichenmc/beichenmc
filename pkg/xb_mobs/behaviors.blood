@@ -19,8 +19,9 @@ pub const WARDEN_SONIC_COOLDOWN: u8 = 40u8
 
 pub const WITHER_REGEN_INTERVAL: u64 = 20
 pub const WITHER_REGEN_AMOUNT: f32 = 1.0f32
-pub const DRAGON_PHASE_INTERVAL: u64 = 200
-pub const DRAGON_CIRCLE_RADIUS: f64 = 24.0
+priv const DRAGON_MAX_HEALTH: f32 = 200.0f32
+priv const DRAGON_SITTING_ALLOWED_DAMAGE_PERCENTAGE: f32 = 0.25f32
+priv const DRAGON_DEATH_TICKS: u32 = 200u32
 
 pub const LEASH_PULL_DIST: f64 = 6.0
 pub const LEASH_BREAK_DIST: f64 = 10.0
@@ -47,6 +48,7 @@ pub fn PlayerSnapshot.new(entity_id: u32, x: f64, y: f64, z: f64) -> PlayerSnaps
 
 /// Gameplay event emitted during `step_mobs_tick`.
 pub enum MobTickEvent {
+    CubeContact { entity_id: u32, kind: MobKind, landed: bool, x: f64, y: f64, z: f64 }
     MeleeHit {
         attacker_id: u32,
         target_id: u32,
@@ -89,6 +91,15 @@ pub enum MobTickEvent {
         target_id: u32,
         origin: (f64, f64, f64),
         target_pos: (f64, f64, f64),
+    }
+    DragonPhaseChanged {
+        entity_id: u32,
+        phase: u8,
+    }
+    DragonBreath {
+        entity_id: u32,
+        origin: (f64, f64, f64),
+        end: bool,
     }
     MobDied {
         entity_id: u32,
@@ -202,24 +213,132 @@ pub struct DamageMobOutcome {
     pub applied: bool,
     /// False when the hit only topped up the previous one inside the invulnerability window.
     pub fresh: bool,
+    pub death_motion: Option<(f64, f64, f64, f32, f32, bool)>,
     pub died: bool,
     pub final_damage: f32,
     pub remaining_hp: f32,
     pub xp: u32,
     pub drops: Vec<xb_menu.ItemStack>,
     pub provoked: bool,
+    pub dragon_phase_changed: Option<u8>,
 }
 
 priv fn ignored_damage(hp: f32) -> DamageMobOutcome {
     DamageMobOutcome {
         applied: false,
         fresh: false,
+        death_motion: .None,
         died: false,
         final_damage: 0.0f32,
         remaining_hp: hp,
         xp: 0u32,
         drops: [],
         provoked: false,
+        dragon_phase_changed: .None,
+    }
+}
+
+/// Applies EnderDragon-specific hurt rules and reports external phase changes.
+priv fn damage_dragon(
+    mut mobs: MobWorld,
+    entity_id: u32,
+    row: u64,
+    hp: f32,
+    raw_damage: f32,
+    kind: xb_combat.DamageKind,
+    attacker_id: u32,
+) -> DamageMobOutcome {
+    let phase = mobs.dragon_phase.lookup(entity_id) ?? 0u8
+    if phase == 9u8 {
+        return ignored_damage(hp)
+    }
+    if kind == .Fire || kind == .OnFire || kind == .Lava {
+        return ignored_damage(hp)
+    }
+    let player_caused = attacker_id != 0u32 && mobs.kind_of(attacker_id).is_none()
+    if !player_caused && kind != .Explosion {
+        return ignored_damage(hp)
+    }
+    let sitting = dragon_sitting(phase)
+    if sitting && (kind == .Arrow || kind == .Trident) {
+        // A direct projectile hit while sitting deals no damage. The Blood
+        // damage call has no projectile entity id to ignite, so no burn is
+        // attached to the shooter.
+        return ignored_damage(hp)
+    }
+    let invuln_ticks: u8 = match mobs.hurt_window.lookup(entity_id) {
+        .Some(win) => win.0,
+        .None => 0u8,
+    }
+    let last_hurt_raw: f32 = match mobs.hurt_window.lookup(entity_id) {
+        .Some(win) => win.1,
+        .None => 0.0f32,
+    }
+    let hurt_state = xb_combat.HurtState {
+        health: hp,
+        max_health: DRAGON_MAX_HEALTH,
+        absorption: 0.0f32,
+        invuln_ticks,
+        last_hurt_raw,
+        has_totem: false,
+        shield_blocking: false,
+        shield_cooldown_ticks: 0u16,
+        is_creative_or_spectator: false,
+    }
+    let adj_raw = std.f32.max(0.0f32, raw_damage)
+    let res = xb_combat.apply_hurt_with_iframes(hurt_state, adj_raw, kind, xb_combat.ArmorProfile.empty(), .None)
+    if !res.applied {
+        return ignored_damage(hp)
+    }
+    mobs.hurt_window.insert(entity_id, (res.new_invuln_ticks, res.new_last_hurt_raw))
+    if player_caused {
+        mobs.provoked_pending.insert(entity_id, attacker_id)
+    }
+    let state = match mobs.dragon_state.remove(entity_id) {
+        .Some(s) => s
+        .None => DragonState.new()
+    }
+    let capped_after = if res.new_health < 0.0f32 { 0.0f32 } else { res.new_health }
+    let delta = std.f32.max(0.0f32, hp - capped_after)
+    let health_after = capped_after
+    let new_phase = phase
+    let changed: Option<u8> = .None
+    if capped_after <= 0.0f32 && !sitting {
+        health_after = 1.0f32
+        new_phase = 9u8
+        changed = .Some(9u8)
+        dragon_begin(mut state, 9u8)
+    }
+    if dragon_sitting(new_phase) {
+        state.sitting_damage += delta
+        if state.sitting_damage > DRAGON_SITTING_ALLOWED_DAMAGE_PERCENTAGE * DRAGON_MAX_HEALTH {
+            state.sitting_damage = 0.0f32
+            new_phase = 4u8
+            changed = .Some(4u8)
+            dragon_begin(mut state, 4u8)
+        }
+    }
+    mobs.dragon_state.insert(entity_id, move state)
+    if new_phase != phase {
+        mobs.dragon_phase.insert(entity_id, new_phase)
+    }
+    {
+        let v = mobs.hot.view_of_mut()
+        v.hp[row] = health_after
+        v.hurt_time[row] = 10u8
+        v.no_action_ticks[row] = 0u32
+    }
+    DamageMobOutcome {
+        applied: true,
+        fresh: res.knockback_allowed,
+        death_motion: .None,
+        died: false,
+        final_damage: res.final_damage,
+        remaining_hp: health_after,
+        xp: 0u32,
+        drops: [],
+        provoked: false,
+        dragon_phase_changed: changed,
     }
 }
 
@@ -301,24 +420,41 @@ priv fn mob_env_hurt(
 }
 
 priv fn roll_mob_drops(
-    kind: MobKind,
+    default_table: str,
+    mobs: MobWorld,
+    eid: u32,
     killed_by_player: bool,
     on_fire: bool,
     loot_reg: xb_loot.LootTableRegistry,
     mut rng: xb_loot.LootRandom,
 ) -> Vec<xb_menu.ItemStack> {
-    let spec = mob_spec(kind)
-    let drops: Vec<xb_menu.ItemStack> = []
-    if spec.loot_table_id.is_empty() {
-        return drops
-    }
-    if loot_reg.get_view(spec.loot_table_id).is_none() {
-        return drops
-    }
     let ctx = xb_loot.LootContext.default()
     ctx.killed_by_player = killed_by_player
     ctx.on_fire = on_fire
-    xb_loot.roll_loot(loot_reg, spec.loot_table_id, ctx, .None, mut rng, mut drops)
+    let seed = 0i64
+    if mobs.death_loot.get_view(eid) is .Some(pair) {
+        seed = pair.1
+        if !pair.0.is_empty() {
+            return roll_death_table(pair.0, seed, ctx, loot_reg, mut rng)
+        }
+    }
+    roll_death_table(default_table, seed, ctx, loot_reg, mut rng)
+}
+
+priv fn roll_death_table(
+    table: str, seed: i64, ctx: xb_loot.LootContext,
+    loot_reg: xb_loot.LootTableRegistry, mut rng: xb_loot.LootRandom,
+) -> Vec<xb_menu.ItemStack> {
+    let drops: Vec<xb_menu.ItemStack> = []
+    if table.is_empty() || loot_reg.get_view(table).is_none() {
+        return drops
+    }
+    if seed != 0i64 {
+        let seeded = xb_rng.LegacyRandom.new(seed)
+        xb_loot.roll_loot_table(loot_reg, table, ctx, .None, mut seeded, mut drops)
+    } else {
+        xb_loot.roll_loot(loot_reg, table, ctx, .None, mut rng, mut drops)
+    }
     drops
 }
 
@@ -411,6 +547,9 @@ pub fn damage_mob(
     }
 
     let spec = mob_spec(mob_kind)
+    if mob_kind == .EnderDragon {
+        return damage_dragon(mut mobs, entity_id, row, hp, raw_damage, kind, attacker_id)
+    }
     if mob_kind == .Wither {
         let st0: WitherMemory = match mobs.wither_state.lookup(entity_id) {
             .Some(s) => s,
@@ -523,29 +662,37 @@ pub fn damage_mob(
             }
         }
         let on_fire = (mobs.fire_ticks.lookup(entity_id) ?? 0i32) > 0 && !spec.fire_immune
-        let drops = roll_mob_drops(mob_kind, attacker_id != 0u32, on_fire, loot_reg, mut rng)
+        let drops = roll_mob_drops(spec.loot_table_id, mobs, entity_id, attacker_id != 0u32, on_fire, loot_reg, mut rng)
+        let death_motion: Option<(f64, f64, f64, f32, f32, bool)> = {
+            let v = mobs.hot.view_of()
+            .Some((v.vx[row], v.vy[row], v.vz[row], v.yaw[row], v.pitch[row], v.on_ground[row]))
+        }
         let _ = mobs.despawn_mob(entity_id)
         return DamageMobOutcome {
             applied: true,
             fresh: res.knockback_allowed,
+            death_motion,
             died: true,
             final_damage: res.final_damage,
             remaining_hp: 0.0f32,
             xp: spec.xp_reward,
             drops,
             provoked,
+            dragon_phase_changed: .None,
         }
     }
 
     DamageMobOutcome {
         applied: true,
         fresh: res.knockback_allowed,
+        death_motion: .None,
         died: false,
         final_damage: res.final_damage,
         remaining_hp: res.new_health,
         xp: 0u32,
         drops: [],
         provoked,
+        dragon_phase_changed: .None,
     }
 }
 
@@ -961,6 +1108,15 @@ priv fn melee_in_reach(
         && y < ty + th && ty < y + spec.height
 }
 
+priv fn slice_has_u32(xs: [u32], id: u32) -> bool {
+    for i in 0u64..xs.len() {
+        if xs[i] == id {
+            return true
+        }
+    }
+    false
+}
+
 priv fn hunted_target_gated(
     mut mobs: MobWorld,
     world: xb_world_core.WorldMap,
@@ -974,6 +1130,7 @@ priv fn hunted_target_gated(
     z: f64,
     has_villager_or_golem: bool,
     has_endermite: bool,
+    suppress_auto: bool,
 ) -> Option<(u32, f64, f64, f64, f64)> {
     let range = mob_spec(kind).follow_range
     if target_id != 0u32 {
@@ -990,6 +1147,9 @@ priv fn hunted_target_gated(
                 return .Some(t)
             }
         }
+    }
+    if suppress_auto {
+        return .None
     }
     // Match Vanilla's `NearestAttackableTargetGoal` per-entity `LegacyRandom` 1/10 roll per tick.
     let mob_rng = mobs.entity_rng.lookup(eid) ?? xb_rng.LegacyRandom.new(mob_rng_seed(eid))
@@ -2063,7 +2223,7 @@ priv fn mob_tick_hostile(
     mx: f64, my: f64, mz: f64, attack_cd: u8, target_id: u32, eff_speed: f64, eff_dmg: f32,
     difficulty: u8, current_tick: u64, sensor_tick: bool, has_villager_or_golem: bool,
     has_endermite: bool, has_selectors: bool, has_spear_map: bool, has_spear_state: bool,
-    has_eq_ranged: bool, has_eq_attack: bool, mut rng: xb_loot.LootRandom, mut out: MobTickEvents,
+    has_eq_ranged: bool, has_eq_attack: bool, suppress_auto: bool, mut rng: xb_loot.LootRandom, mut out: MobTickEvents,
 ) -> u32 {
     let target_info: Option<(u32, f64, f64, f64, f64)> = if kind == .Piglin && mob_dim_u8 == 1u8 {
         let cur_ok = false
@@ -2096,7 +2256,7 @@ priv fn mob_tick_hostile(
         if found is .None { found = find_nearest_target_mob(mobs, eid, kind, mx, my, mz, fr) }
         found
     } else {
-        hunted_target_gated(mut mobs, world, node_table, players, eid, kind, target_id, mx, my, mz, has_villager_or_golem, has_endermite)
+        hunted_target_gated(mut mobs, world, node_table, players, eid, kind, target_id, mx, my, mz, has_villager_or_golem, has_endermite, suppress_auto)
     }
     let cur_target = target_id
     if target_info is .Some((pid, px, py, pz, d2)) {
@@ -2152,7 +2312,42 @@ priv fn mob_tick_hostile(
             if chasing && !is_ranged {
                 mob_follow_or_direct(mut mobs, world, node_table, eid, kind, spec.width, mx, my, mz, px, py, pz, has_los, !in_reach, mob_move_speed(mobs, eid, kind) * eff_speed)
             }
-            if is_ranged {
+            if is_ranged && kind == .Skeleton {
+                let (prior, age, clockwise, backward) = mobs.bow_strafe.lookup(eid) ?? (pid, 0, false, false)
+                let speed = mob_move_speed(mobs, eid, kind) * eff_speed
+                let seen = if !has_los || dist > MOB_RANGED_RANGE { 0 } else if prior == pid { age + 1 } else { 1 }
+                if seen < 20 {
+                    mob_follow_or_direct(mut mobs, world, node_table, eid, kind, spec.width, mx, my, mz, px, py, pz, has_los, true, speed)
+                } else {
+                    if seen >= 40 && seen % 20 == 0 {
+                        if rng.next_int_bounded(10) < 3 { clockwise = !clockwise }
+                        if rng.next_int_bounded(10) < 3 { backward = !backward }
+                    }
+                    let range_sq = MOB_RANGED_RANGE * MOB_RANGED_RANGE
+                    if d2 > range_sq * 0.75 { backward = false }
+                    if d2 < range_sq * 0.25 { backward = true }
+                    let dx = px - mx
+                    let dz = pz - mz
+                    let horiz = (dx * dx + dz * dz).sqrt()
+                    if horiz > 0.0001 {
+                        let front = if backward { -1.0 } else { 1.0 }
+                        let side = if clockwise { 1.0 } else { -1.0 }
+                        mob_walk_to(mut mobs, eid, mx + (dx * front - dz * side) / horiz, my,
+                            mz + (dz * front + dx * side) / horiz, speed * 0.7071067811865476)
+                    }
+                }
+                mobs.bow_strafe.insert(eid, (pid, seen, clockwise, backward))
+                if difficulty != 0u8 && seen >= 20 && attack_cd == 0u8 {
+                    let height = if mobs.kind_of(pid) is .Some(target) { mob_spec(target).height } else { 1.8 }
+                    let v = mobs.hot.view_of_mut()
+                    // A fresh 20-tick draw follows the difficulty-dependent recovery.
+                    v.attack_cooldown[row] = if difficulty >= 3u8 { 40u8 } else { 60u8 }
+                    out.events.push(.RangedShot {
+                        attacker_id: eid, target_id: pid, kind,
+                        origin: (mx, my + spec.height * 0.85, mz), target_pos: (px, py + height / 3.0, pz),
+                    })
+                }
+            } else if is_ranged {
                 if has_los && dist <= MOB_RANGED_RANGE && attack_cd == 0u8 {
                     let v = mobs.hot.view_of_mut()
                     v.attack_cooldown[row] = MOB_RANGED_COOLDOWN_TICKS
@@ -2171,6 +2366,7 @@ priv fn mob_tick_hostile(
     } else {
         melee_stop(mut mobs, eid)
         if has_spear_state { let _ = mobs.spear_state.remove(eid) }
+        if kind == .Skeleton { let _ = mobs.bow_strafe.remove(eid) }
         if kind == .Shulker {
             let _ = mobs.shulker_attack_time.remove(eid)
             mobs.shulker_peek.insert(eid, 0u8)
@@ -2238,6 +2434,23 @@ pub fn step_mobs_tick_with_nav_no_ai_dim(
     loot_reg: xb_loot.LootTableRegistry, mut rng: xb_loot.LootRandom, current_tick: u64,
     no_ai_ids: [i32], frozen_ids: [i32], dim_filter: i32, dims: Map<i32, u8>, mut out: MobTickEvents,
 ) {
+    let empty_suppressed: Vec<u32> = []
+    step_mobs_tick_with_nav_no_ai_dim_suppressed(
+        mut mobs, world, node_table, players, is_day, difficulty, rules,
+        loot_reg, mut rng, current_tick, no_ai_ids, frozen_ids, dim_filter, dims,
+        empty_suppressed.view_of(), mut out,
+    )
+}
+
+/// Same as `step_mobs_tick_with_nav_no_ai_dim`, additionally suppressing autonomous
+/// hostile target acquisition for every entity id in `suppressed_ids`.
+pub fn step_mobs_tick_with_nav_no_ai_dim_suppressed(
+    mut mobs: MobWorld, world: xb_world_core.WorldMap, node_table: xb_ai.PathNodeTable,
+    players: [PlayerSnapshot], is_day: bool, difficulty: u8, rules: xb_rules.GameRules,
+    loot_reg: xb_loot.LootTableRegistry, mut rng: xb_loot.LootRandom, current_tick: u64,
+    no_ai_ids: [i32], frozen_ids: [i32], dim_filter: i32, dims: Map<i32, u8>,
+    suppressed_ids: [u32], mut out: MobTickEvents,
+) {
     let _ = rules
     if difficulty == 0u8 {
         let to_remove: Vec<u32> = []
@@ -2267,6 +2480,8 @@ pub fn step_mobs_tick_with_nav_no_ai_dim(
     let to_explode: Vec<(u32, f64, f64, f64, f32, bool)> = []
     let to_burn_die: Vec<PendingBurnDeath> = []
     let to_leash_break: Vec<(u32, u32)> = []
+    let to_dragon_dead: Vec<(u32, f64, f64, f64, u32, u32)> = []
+    let dragon_deltas: Vec<(u32, f64, f64, f64)> = []
     let pending_births: Vec<PendingBirth> = []
     let love_rows: Vec<u64> = []
     let day_time = (current_tick % VILLAGER_DAY_TICKS).to_i64()
@@ -2288,6 +2503,7 @@ pub fn step_mobs_tick_with_nav_no_ai_dim(
     let has_spear_state = !mobs.spear_state.is_empty()
     let has_eq_ranged = !mobs.equipment_ranged.is_empty()
     let has_eq_attack = !mobs.equipment_attack.is_empty()
+    let has_suppressed = !suppressed_ids.is_empty()
     let has_villager_or_golem = false
     let has_endermite = false
     {
@@ -2328,6 +2544,40 @@ pub fn step_mobs_tick_with_nav_no_ai_dim(
         let spec = mob_spec(kind)
         let eff_speed = if has_eff_speed { mobs.effect_speed.lookup(eid) ?? 1.0 } else { 1.0 }
         let eff_dmg = if has_eff_dmg { mobs.effect_damage.lookup(eid) ?? 0.0f32 } else { 0.0f32 }
+        if kind == .EnderDragon {
+            let hp_pre = {
+                let v = mobs.hot.view_of()
+                v.hp[i]
+            }
+            if hp_pre <= 0.0f32 {
+                if mobs.dragon_state.remove(eid) is .Some(dead_state) {
+                    dead_state.age += 1u64
+                    mobs.dragon_state.insert(eid, move dead_state)
+                }
+                let death_t = (mobs.tick_counts.lookup(eid) ?? 0u32) + 1u32
+                mobs.tick_counts.insert(eid, death_t)
+                {
+                    let v = mobs.hot.view_of_mut()
+                    v.y[i] += 0.1
+                    v.vx[i] = 0.0
+                    v.vy[i] = 0.0
+                    v.vz[i] = 0.0
+                    v.on_ground[i] = false
+                }
+                if death_t >= DRAGON_DEATH_TICKS {
+                    let killer = mobs.provoked_pending.lookup(eid) ?? 0u32
+                    let fight = if mobs.dragon_state.get_view(eid) is .Some(st) { st.fight } else { false }
+                    let xp = if fight { 12000u32 } else { mob_spec(.EnderDragon).xp_reward }
+                    to_dragon_dead.push((eid, mx, my + 0.1, mz, killer, xp))
+                    {
+                        let v = mobs.hot.view_of_mut()
+                        v.alive[i] = false
+                    }
+                }
+                dragon_deltas.push((eid, 0.0, 0.1, 0.0))
+                continue
+            }
+        }
         if kind == .Evoker {
             if mob_tick_evoker(mut mobs, world, node_table, players, i, eid, mx, my, mz, fuse_ticks, fuse_active, target_id, love_ticks, breed_cd, mut out) {
                 continue
@@ -2408,28 +2658,47 @@ pub fn step_mobs_tick_with_nav_no_ai_dim(
         }
         if kind == .Wither || spec.is_vehicle { continue }
         if kind == .EnderDragon {
-            let phase = mobs.dragon_phase.lookup(eid) ?? 0u8
-            if (current_tick % DRAGON_PHASE_INTERVAL) == 0 && current_tick > 0 {
-                phase = if phase == 0u8 { 1u8 } else { 0u8 }
+            let prev_phase = mobs.dragon_phase.lookup(eid) ?? 0u8
+            let phase = if prev_phase <= 10u8 { prev_phase } else { 0u8 }
+            if phase != prev_phase {
                 mobs.dragon_phase.insert(eid, phase)
+                out.events.push(.DragonPhaseChanged { entity_id: eid, phase })
             }
-            if phase == 0u8 {
-                let angle = (current_tick % 200).to_f64() * 0.03141592653589793
-                let tx = angle.cos() * DRAGON_CIRCLE_RADIUS
-                let tz = angle.sin() * DRAGON_CIRCLE_RADIUS
-                let v = mobs.hot.view_of_mut()
-                v.x[i] = mx + (tx - mx) * 0.1; v.z[i] = mz + (tz - mz) * 0.1
-                if (current_tick % 40u64) == 0u64 {
-                    if find_nearest_player(players, mx, my, mz, 64.0) is .Some((pid, px, py, pz, _)) {
-                        out.events.push(.DragonFireball {
-                            attacker_id: eid, target_id: pid, origin: (mx, my + 4.0, mz), target_pos: (px, py, pz),
-                        })
-                    }
-                }
-            } else {
-                let v = mobs.hot.view_of_mut()
-                v.x[i] = mx * 0.9; v.z[i] = mz * 0.9
+            let yaw_now = {
+                let v = mobs.hot.view_of()
+                v.yaw[i]
             }
+            let state = match mobs.dragon_state.remove(eid) {
+                .Some(s) => s
+                .None => DragonState.new()
+            }
+            if phase != prev_phase {
+                dragon_begin(mut state, 0u8)
+            }
+            let final_phase = dragon_advance(
+                mut state, phase, eid, mx, my, mz, yaw_now, world, players, mut rng, mut out,
+            )
+            if final_phase != prev_phase {
+                mobs.dragon_phase.insert(eid, final_phase)
+            }
+            if final_phase == 9u8 && state.has_target {
+                let ddx = state.tx - mx
+                let ddy = state.ty - my
+                let ddz = state.tz - mz
+                let dist_sq = ddx * ddx + ddy * ddy + ddz * ddz
+                let in_arena = dist_sq >= 100.0 && dist_sq <= 22500.0
+                let next_hp = if in_arena { 1.0f32 } else { 0.0f32 }
+                let v = mobs.hot.view_of_mut()
+                v.hp[i] = next_hp
+            }
+            let next_yaw_accel = dragon_steer(mut mobs, i, state, final_phase)
+            state.yaw_accel = next_yaw_accel
+            mobs.dragon_state.insert(eid, move state)
+            let (nx, ny, nz) = {
+                let v = mobs.hot.view_of()
+                (v.x[i], v.y[i], v.z[i])
+            }
+            dragon_deltas.push((eid, nx - mx, ny - my, nz - mz))
             continue
         }
         if spec.category != .Monster && !is_hostile_aggressor(kind, target_id, anger_ticks) && hurt_time > 0u8 {
@@ -2470,11 +2739,12 @@ pub fn step_mobs_tick_with_nav_no_ai_dim(
             }
         }
         if is_hostile_aggressor(kind, target_id, anger_ticks) || kind == .Enderman || kind == .Piglin {
+            let suppress_auto = has_suppressed && slice_has_u32(suppressed_ids, eid)
             target_id = mob_tick_hostile(
                 mut mobs, world, node_table, players, i, eid, kind, spec, mob_dim_u8,
                 mx, my, mz, attack_cd, target_id, eff_speed, eff_dmg, difficulty, current_tick,
                 sensor_tick, has_villager_or_golem, has_endermite, has_selectors, has_spear_map,
-                has_spear_state, has_eq_ranged, has_eq_attack, mut rng, mut out,
+                has_spear_state, has_eq_ranged, has_eq_attack, suppress_auto, mut rng, mut out,
             )
         }
         if target_id == 0u32 && !is_hostile_aggressor(kind, target_id, anger_ticks) {
@@ -2482,6 +2752,30 @@ pub fn step_mobs_tick_with_nav_no_ai_dim(
         }
     }
     travel_mobs(mut mobs, world, node_table, no_ai_ids, dim_filter, dims, current_tick, loot_reg, mut rng, mut out)
+    let dragon_row_count = mobs.hot.len()
+    for i in 0..dragon_deltas.len() {
+        let (deid, ddx, ddy, ddz) = dragon_deltas[i]
+        if mobs.row_of(deid) is .Some(drow) {
+            if drow < dragon_row_count {
+                let v = mobs.hot.view_of_mut()
+                v.last_dx[drow] = ddx
+                v.last_dy[drow] = ddy
+                v.last_dz[drow] = ddz
+            }
+        }
+    }
+    for i in 0..to_dragon_dead.len() {
+        let (deid, dx, dy, dz, killer, xp) = to_dragon_dead[i]
+        let drops = roll_mob_drops(
+            mob_spec(.EnderDragon).loot_table_id, mobs, deid, killer != 0u32, false, loot_reg, mut rng,
+        )
+        if mobs.despawn_mob(deid) {
+            out.events.push(.MobDied {
+                entity_id: deid, kind: .EnderDragon, pos: (dx, dy, dz),
+                killer_id: killer, xp, drops,
+            })
+        }
+    }
     push_mobs_apart(mut mobs, dim_filter, dims)
     if love_rows.len() >= 2u64 {
         mob_tick_breeding(mut mobs, love_rows.view_of(), mut pending_births)
@@ -2499,7 +2793,7 @@ pub fn step_mobs_tick_with_nav_no_ai_dim(
     }
     for i in 0..to_burn_die.len() {
         let bd = to_burn_die[i]
-        let drops = roll_mob_drops(bd.kind, false, true, loot_reg, mut rng)
+        let drops = roll_mob_drops(mob_spec(bd.kind).loot_table_id, mobs, bd.entity_id, false, true, loot_reg, mut rng)
         if mobs.despawn_mob(bd.entity_id) {
             out.events.push(.MobDied {
                 entity_id: bd.entity_id, kind: bd.kind, pos: (bd.x, bd.y, bd.z),

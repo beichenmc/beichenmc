@@ -109,7 +109,7 @@ priv layer HotLoader.Sim(st: std.sync.Shared<std.sync.Mutex<SimHotState>>): xb_p
             std.sync.Shared.with_mutex(st) { mut s => s.last_err = "simulated abi mismatch" }
             999u32
         } else {
-            xb_api.HOT_ABI_VERSION
+            xb_api.HOT_ABI_VERSION_SCHEMA
         }
     }
     fn resolve_on_event(lib: u64) -> u64 {
@@ -120,6 +120,9 @@ priv layer HotLoader.Sim(st: std.sync.Shared<std.sync.Mutex<SimHotState>>): xb_p
         }
     }
     fn invoke_on_event(fn_ptr: u64, ctx_handle: u64) -> i32 {
+        if xb_api.handle_abi_probes(ctx_handle) is .Some(ret) {
+            return ret
+        }
         std.hot.with_box_mut<xb_api.HotPluginContext, i32>(ctx_handle) { mut ctx =>
             if fn_ptr == SIM_LIB_V2 {
                 sim_handle_event_v2(mut ctx)
@@ -184,6 +187,12 @@ priv fn drain_system_chats(
             if pid == xb_proto.PLAY_CB_SYSTEM_CHAT {
                 let sc = xb_proto.SystemChat.decode(mut r)?
                 .Some(sc.content.text)
+            } else if pid == xb_proto.PLAY_CB_PLAYER_CHAT {
+                let _ = r.read_varint()?
+                let _ = r.read_uuid()?
+                let _ = r.read_varint()?
+                let _ = r.read_bool()?
+                .Some(r.read_str(256)?)
             } else {
                 .None
             }
@@ -1042,6 +1051,30 @@ test "wave0 confirmed block break passes block name and RCON tps exposes ring st
         // Place solid stone (state 1) at (8,-60,0) and (9,-60,0)
         let _ = handle_rcon_command(mut srv, "xsetblock 8 -60 0 1")
         let _ = handle_rcon_command(mut srv, "xsetblock 9 -60 0 1")
+        let _ = handle_rcon_command(mut srv, "xgamemode Alice creative")
+        let _ = drain_s2c(hub, alice)
+
+        // Failure control: out-of-reach Creative break from spawn (distance 7.5 > 6.0) is rejected
+        let w_far = xb_proto.PacketWriter.new()
+        xb_proto.PlayerAction {
+            action: xb_proto.PLAYER_ACTION_START_DESTROY_BLOCK,
+            pos: xb_math.BlockPos.new(8, -60, 0),
+            direction: 1,
+            sequence: 0,
+        }.encode(mut w_far)
+        send_c2s(hub, alice, xb_proto.PLAY_SB_PLAYER_ACTION, w_far)
+        step_tick(mut srv, .Some(0u64))
+        assert srv.world.get_block(xb_math.BlockPos.new(8, -60, 0)) == 1u32
+        let (rfar, _) = handle_rcon_command(mut srv, "xplugin_cmd Alice read_w0")
+        assert rfar.contains("reply=breaks=0 name= actor=")
+
+        // Move Alice within reach of (8,-60,0) and (9,-60,0)
+        if srv.sessions.remove(alice.raw) is .Some(s) {
+            s.x = 6.5
+            s.y = -60.0
+            s.z = 0.5
+            srv.sessions.insert(alice.raw, move s)
+        }
         let _ = handle_rcon_command(mut srv, "xgamemode Alice survival")
         let _ = drain_s2c(hub, alice)
 
@@ -1105,11 +1138,13 @@ test "wave0 confirmed block break passes block name and RCON tps exposes ring st
         srv.record_tick_ms(2.0)
         srv.record_tick_ms(3.0)
         let (tps_out, _) = handle_rcon_command(mut srv, "tps")
-        assert tps_out.contains("TPS: 20.0 (tick=")
-        assert tps_out.contains("mean=")
-        assert tps_out.contains("p95=")
-        assert tps_out.contains("p99=")
-        assert tps_out.contains("n=3)")
+        assert tps_out.contains("TPS: 20.00 (tick=")
+        assert tps_out.contains("mspt=3.00ms")
+        assert tps_out.contains("mean=2.00ms")
+        assert tps_out.contains("p50=2.00ms")
+        assert tps_out.contains("p95=2.00ms")
+        assert tps_out.contains("p99=2.00ms")
+        assert tps_out.contains("n=3, players=")
 
         shutdown_plugins(mut srv)
     }

@@ -119,6 +119,12 @@ priv fn is_occlusion_blocker(
     meta.occludes || meta.solid_support
 }
 
+priv fn next_boundary(cell: i32, pos: f64, dir: f64) -> f64 {
+    if dir == 0.0 { return std.f64.INFINITY }
+    let edge = if dir > 0.0 { cell.to_f64() + 1.0 } else { cell.to_f64() }
+    (edge - pos) / dir
+}
+
 priv fn ray_unoccluded(
     world: xb_world_core.WorldMap,
     semantics: xb_blocks.BlockSemanticsTable,
@@ -127,31 +133,30 @@ priv fn ray_unoccluded(
     target: xb_math.Vec3,
     air_id: u32,
 ) -> bool {
-    let delta = target.sub(origin)
-    let dist = delta.length()
-    if dist < 1.0e-5 {
-        return true
+    // Registryless simulations only have full-cube semantics. Step to the next
+    // cell boundary, not a fixed spatial increment that can miss a grazed cell.
+    let dx = target.x - origin.x
+    let dy = target.y - origin.y
+    let dz = target.z - origin.z
+    let x = xb_math.floor_f64(origin.x)
+    let y = xb_math.floor_f64(origin.y)
+    let z = xb_math.floor_f64(origin.z)
+    let sx = if dx > 0.0 { 1 } else { -1 }
+    let sy = if dy > 0.0 { 1 } else { -1 }
+    let sz = if dz > 0.0 { 1 } else { -1 }
+    let limit = xb_math.ceil_f64(dx.abs() + dy.abs() + dz.abs()) + 4
+    for _ in 0..limit {
+        if is_occlusion_blocker(semantics, fluids, world.get_block(xb_math.BlockPos.new(x,y,z)), air_id) { return false }
+        let tx = next_boundary(x, origin.x, dx)
+        let ty = next_boundary(y, origin.y, dy)
+        let tz = next_boundary(z, origin.z, dz)
+        let t = std.f64.min(tx, std.f64.min(ty,tz))
+        if t >= 1.0 { return true }
+        if tx == t { x += sx }
+        if ty == t { y += sy }
+        if tz == t { z += sz }
     }
-    let step_len = 0.25
-    let steps = xb_math.ceil_f64(dist / step_len)
-    if steps <= 0 {
-        return true
-    }
-    let inv = 1.0 / steps.to_f64()
-    let sx = delta.x * inv
-    let sy = delta.y * inv
-    let sz = delta.z * inv
-    for i in 1..steps {
-        let px = origin.x + sx * i.to_f64()
-        let py = origin.y + sy * i.to_f64()
-        let pz = origin.z + sz * i.to_f64()
-        let bp = xb_math.BlockPos.new(xb_math.floor_f64(px), xb_math.floor_f64(py), xb_math.floor_f64(pz))
-        let st = world.get_block(bp)
-        if is_occlusion_blocker(semantics, fluids, st, air_id) {
-            return false
-        }
-    }
-    true
+    false
 }
 
 /// Vanilla multi-sample ray-cast exposure fraction in `[0.0, 1.0]` for an entity AABB.
@@ -159,6 +164,7 @@ pub fn compute_entity_exposure(
     world: xb_world_core.WorldMap,
     semantics: xb_blocks.BlockSemanticsTable,
     fluids: xb_fluids.FluidTable,
+    shapes: Option<view xb_data.CollisionShapes>,
     origin: xb_math.Vec3,
     box: xb_math.Aabb,
     air_id: u32,
@@ -185,7 +191,11 @@ pub fn compute_entity_exposure(
                 let py = xb_math.lerp(fy, box.min_y, box.max_y)
                 let pz = xb_math.lerp(fz, box.min_z, box.max_z) + off_z
                 let pt = xb_math.Vec3.new(px, py, pz)
-                if ray_unoccluded(world, semantics, fluids, origin, pt, air_id) {
+                let clear = match shapes {
+                    .Some(sh) => xb_combat.segment_clear(world, sh, pt, origin),
+                    .None => ray_unoccluded(world, semantics, fluids, pt, origin, air_id),
+                }
+                if clear {
                     visible += 1u32
                 }
                 total += 1u32
@@ -215,6 +225,7 @@ pub fn resolve_explosion(
     spec: ExplosionSpec,
     semantics: xb_blocks.BlockSemanticsTable,
     fluids: xb_fluids.FluidTable,
+    shapes: Option<view xb_data.CollisionShapes>,
     targets: [ExplosionEntityTarget],
     fire_id: u32,
     mut rng: xb_rng.LegacyRandom,
@@ -302,7 +313,7 @@ pub fn resolve_explosion(
                 continue
             }
             let dist_frac = dist / diameter
-            let exposure = compute_entity_exposure(world, semantics, fluids, origin, tgt.aabb, air_id)
+            let exposure = compute_entity_exposure(world, semantics, fluids, shapes, origin, tgt.aabb, air_id)
             let impact = (1.0f32 - dist_frac.to_f32()) * exposure
             let raw_damage = if impact > 0.0f32 {
                 explosion_raw_damage(impact, spec.power)

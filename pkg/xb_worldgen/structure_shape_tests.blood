@@ -1,0 +1,534 @@
+/// Regression tests for `st_update_template_edges_and_ticks` matching
+/// Rust `StructureTemplate::place_in_world` + `update_shape_at_edge` and
+/// `worldgen_shape.rs` (`pending_leaf_ticks` multiplicity, delay=1, priority=0).
+namespace xb_worldgen
+
+priv fn ss_add_block(
+    mut blocks: Vec<xb_data.BlockRecord>,
+    mut states: Vec<xb_data.BlockStateRecord>,
+    mut by_name: Map<str, u32>,
+    name: str,
+    is_air: bool,
+) -> u32 {
+    let bid = blocks.len().to_u32()
+    let sid = states.len().to_u32()
+    blocks.push(xb_data.BlockRecord {
+        id: bid,
+        name: name.clone(),
+        item: .None,
+        default_state_id: sid,
+        min_state_id: sid,
+        max_state_id: sid,
+        friction: 0.6f32,
+        speed_factor: 1.0f32,
+        jump_factor: 1.0f32,
+        explosion_resistance: 0.0f32,
+        bounce_restitution: 0.0f32,
+        has_block_entity: false,
+        property_keys: [],
+        property_values: [],
+    })
+    states.push(xb_data.BlockStateRecord {
+        block_id: bid,
+        destroy_speed: if is_air { 0.0f32 } else { 0.5f32 },
+        explosion_resistance: 0.0f32,
+        light_emission: 0u8,
+        light_damp: 0u8,
+        sky_down: is_air,
+        is_air,
+        is_solid: !is_air,
+        blocks_motion: !is_air,
+        occludes: !is_air,
+        redstone_conductor: !is_air,
+        replaceable: is_air,
+        liquid: false,
+        random_tick: false,
+        collision_shape: xb_data.NO_SHAPE_DATA,
+        has_offset: false,
+        special_shape: xb_data.SHAPE_SPECIAL_NONE,
+        instrument: 0u8,
+    })
+    by_name.insert(name.clone(), bid)
+    sid
+}
+
+priv fn ss_make_region() -> (Region3x3, u32, u32, u32) {
+    let blocks: Vec<xb_data.BlockRecord> = []
+    let states: Vec<xb_data.BlockStateRecord> = []
+    let by_name: Map<str, u32> = Map.new()
+    let air = ss_add_block(mut blocks, mut states, mut by_name, "minecraft:air", true)
+    let sand = ss_add_block(mut blocks, mut states, mut by_name, "minecraft:sand", false)
+    let sus_sand = ss_add_block(mut blocks, mut states, mut by_name, "minecraft:suspicious_sand", false)
+    let stone = ss_add_block(mut blocks, mut states, mut by_name, "minecraft:stone", false)
+    let _ = ss_add_block(mut blocks, mut states, mut by_name, "minecraft:water", false)
+    let _ = ss_add_block(mut blocks, mut states, mut by_name, "minecraft:magma_block", false)
+    let _ = ss_add_block(mut blocks, mut states, mut by_name, "minecraft:soul_sand", false)
+    let reg = xb_data.BlockRegistry {
+        blocks,
+        states,
+        by_name,
+        shapes: xb_data.CollisionShapes.default(),
+    }
+    let resolver = BlockStateResolver.from_registry(reg)
+    let r = Region3x3.empty(0, 0, .Overworld, 1u32, move resolver)
+    let _ = air
+    (move r, sand, sus_sand, stone)
+}
+
+test "water above a magma or soul sand template gets a directional block tick, not water above stone" {
+    let (r, _, _, stone) = ss_make_region()
+    let placed: Vec<(i32, i32, i32)> = [(4, 9, 4), (5, 9, 4), (6, 9, 4)]
+    let _ = r.set_block(4, 9, 4, r.resolver.magma_block)
+    let _ = r.set_block(5, 9, 4, stone)
+    let _ = r.set_block(6, 9, 4, r.resolver.blocks.soul_sand)
+    for x in 4i32..7i32 {
+        let _ = r.set_block(x, 10, 4, r.resolver.blocks.water)
+    }
+    let canvas87 = ChunkCanvas.new(r.chunks[4], r.resolver.blocks, r.resolver.clone())
+    st_update_template_edges_and_ticks(mut r, canvas87, placed.view_of())
+    let ticks = r.chunks[4].block_ticks.view_of()
+    assert ticks.len() == 2u64
+    assert ticks[0].x == 4 && ticks[0].id == "minecraft:water" && ticks[0].y == 10
+    assert ticks[1].x == 6 && ticks[1].id == "minecraft:water" && ticks[1].y == 10
+}
+
+test "st_schedule_template_shape_ticks emits exact edge and 6-face multiplicity" {
+    let (r, sand, sus_sand, stone) = ss_make_region()
+    // Single placed sand at (4, 10, 4) with 6 exterior faces -> 6 (edge) + 6 (shape pass) = 12 ticks.
+    // Adjacent outside suspicious_sand at (4, 9, 4) touched on 1 face -> 1 tick.
+    // Adjacent outside stone at (4, 11, 4) -> 0 ticks.
+    let _ = r.set_block(4, 10, 4, sand)
+    let _ = r.set_block(4, 9, 4, sus_sand)
+    let _ = r.set_block(4, 11, 4, stone)
+
+    let placed: Vec<(i32, i32, i32)> = [(4, 10, 4)]
+    let canvas104 = ChunkCanvas.new(r.chunks[4], r.resolver.blocks, r.resolver.clone())
+    st_update_template_edges_and_ticks(mut r, canvas104, placed.view_of())
+
+    let bt = r.chunks[4].block_ticks.view_of()
+    assert bt.len() == 13u64
+    // First edge face is Down: emits (4,10,4) then neighbor (4,9,4).
+    assert bt[0].x == 4 && bt[0].y == 10 && bt[0].z == 4 && bt[0].id == "minecraft:sand" && bt[0].delay == 1 && bt[0].priority == 0
+    assert bt[1].x == 4 && bt[1].y == 9 && bt[1].z == 4 && bt[1].id == "minecraft:suspicious_sand" && bt[1].delay == 1 && bt[1].priority == 0
+    let c_sand = 0u64
+    let c_sus = 0u64
+    for i in 0u64..bt.len() {
+        if bt[i].id == "minecraft:sand" { c_sand += 1u64 }
+        if bt[i].id == "minecraft:suspicious_sand" { c_sus += 1u64 }
+    }
+    assert c_sand == 12u64
+    assert c_sus == 1u64
+}
+
+test "st_schedule_template_shape_ticks sorts cells and skips out-of-region edges" {
+    let (r, sand, _, _) = ss_make_region()
+    // Two adjacent sand cells given in reverse order: sorted order visits (4,10,4) before (5,10,4).
+    // Each has 5 exterior faces -> 5 + 6 = 11 ticks each = 22 total.
+    let _ = r.set_block(4, 10, 4, sand)
+    let _ = r.set_block(5, 10, 4, sand)
+    let placed: Vec<(i32, i32, i32)> = [(5, 10, 4), (4, 10, 4)]
+    let canvas128 = ChunkCanvas.new(r.chunks[4], r.resolver.blocks, r.resolver.clone())
+    st_update_template_edges_and_ticks(mut r, canvas128, placed.view_of())
+
+    let bt = r.chunks[4].block_ticks.view_of()
+    assert bt.len() == 22u64
+    // Edge pass starts at sorted minimum (4, 10, 4).
+    assert bt[0].x == 4 && bt[0].y == 10 && bt[0].z == 4
+    // Unqualified empty placed list emits nothing.
+    let r2_pair = ss_make_region()
+    let r2 = r2_pair.0
+    let empty_placed: Vec<(i32, i32, i32)> = []
+    let canvas138 = ChunkCanvas.new(r2.chunks[4], r2.resolver.blocks, r2.resolver.clone())
+    st_update_template_edges_and_ticks(mut r2, canvas138, empty_placed.view_of())
+    assert r2.chunks[4].block_ticks.is_empty()
+}
+
+priv fn ss_empty_pack() -> StructureDataPack {
+    StructureDataPack {
+        vanilla_root: "",
+        structure_sets: [],
+        set_index_by_id: Map.new(),
+        structures: [],
+        structure_index_by_id: Map.new(),
+        template_pools: Map.new(),
+        processor_lists: Map.new(),
+        biome_tags: Map.new(),
+        template_cache: Map.new(),
+        template_missing: Map.new(),
+    }
+}
+
+priv fn ss_make_waterlog_region() -> (Region3x3, u32, u32, u32) {
+    let blocks: Vec<xb_data.BlockRecord> = []
+    let states: Vec<xb_data.BlockStateRecord> = []
+    let by_name: Map<str, u32> = Map.new()
+    let flat_boxes: Vec<xb_data.BlockBox> = [
+        xb_data.BlockBox { min_x: 0.0, min_y: 0.0, min_z: 0.0, max_x: 1.0, max_y: 1.0, max_z: 1.0 },
+    ]
+    let ranges: Vec<(u32, u32)> = [(0u32, 1u32)]
+    let state_shape: Vec<u32> = []
+    let no_shape = xb_data.NO_SHAPE_DATA
+    let _ = ms_test_push_block(mut blocks, mut states, mut by_name, mut state_shape, "minecraft:air", [], [], 0u32, true, false, false, false, no_shape)
+    let stone = ms_test_push_block(mut blocks, mut states, mut by_name, mut state_shape, "minecraft:stone", [], [], 0u32, false, true, true, false, 0u32)
+    let water = ms_test_push_block(mut blocks, mut states, mut by_name, mut state_shape, "minecraft:water", ["level"], [["0", "1"]], 0u32, false, false, false, true, no_shape)
+    let _ = ms_test_push_block(mut blocks, mut states, mut by_name, mut state_shape, "minecraft:lava", ["level"], [["0", "1"]], 0u32, false, false, false, true, no_shape)
+    let stairs = ms_test_push_block(
+        mut blocks, mut states, mut by_name, mut state_shape,
+        "minecraft:stone_brick_stairs",
+        ["facing", "half", "shape", "waterlogged"],
+        [["north", "east", "south", "west"], ["bottom", "top"], ["straight"], ["false", "true"]],
+        0u32, false, false, true, false, 0u32,
+    )
+    let shapes = xb_data.CollisionShapes {
+        flat_boxes,
+        ranges,
+        state_shape,
+        state_offset: [],
+        state_special: [],
+        state_large: [],
+        state_scaffold_unstable: [],
+        state_lava_source: [],
+        unit_shape: 0u32,
+    }
+    let reg = xb_data.BlockRegistry {
+        blocks,
+        states,
+        by_name,
+        shapes,
+    }
+    let resolver = BlockStateResolver.from_registry(reg)
+    let r = Region3x3.empty(0, 0, .Overworld, 1u32, move resolver)
+    (move r, stone, water, stairs)
+}
+
+test "sparse stairs processor output waterlogs and schedules fluid_ticks in order" {
+    let (r, stone, water, _) = ss_make_waterlog_region()
+    let pack = ss_empty_pack()
+    // BlockAge-style rule replacing stone with stone_brick_stairs carrying only facing+half (no waterlogged key).
+    let out_props: Map<str, str> = Map.new()
+    out_props.insert("facing", "west")
+    out_props.insert("half", "top")
+    let pl = ProcessorListDef {
+        id: "test:sparse_stairs",
+        processors: [
+            StructureProcessorDef.Rule {
+                rules: [
+                    ProcessorRuleDef {
+                        input_predicate: BlockPredicateDef.BlockMatch { block: "minecraft:stone" },
+                        location_predicate: BlockPredicateDef.AlwaysTrue,
+                        position_predicate: PosPredicateDef.AlwaysTrue,
+                        output_block: "minecraft:stone_brick_stairs",
+                        output_props: out_props,
+                        block_entity_modifier: BlockEntityModifierDef.Passthrough,
+                    },
+                ],
+            },
+        ],
+    }
+    pack.processor_lists.insert("test:sparse_stairs", pl)
+
+    let pal: Vec<TemplatePaletteEntry> = [
+        TemplatePaletteEntry { name: "minecraft:stone", props: Map.new(), state_id: stone },
+    ]
+    let tblocks: Vec<TemplateBlockInfo> = [
+        TemplateBlockInfo {
+            x: 0, y: 0, z: 0, palette_index: 0u32,
+            name: "minecraft:stone", props: Map.new(), state_id: stone, has_nbt: false, nbt: .None,
+        },
+        TemplateBlockInfo {
+            x: 1, y: 0, z: 0, palette_index: 0u32,
+            name: "minecraft:stone", props: Map.new(), state_id: stone, has_nbt: false, nbt: .None,
+        },
+    ]
+    let tpl = StructureTemplate {
+        id: "test:sparse_stairs_tpl",
+        size_x: 2, size_y: 1, size_z: 1,
+        palette: pal,
+        extra_palettes: [],
+        blocks: tblocks,
+        entities: [],
+        jigsaw_blocks: [],
+    }
+    pack.template_cache.insert("test:sparse_stairs_tpl", tpl)
+
+    // Pre-fill both cells with water source (level=0).
+    let _ = r.set_block(4, 62, 4, water)
+    let _ = r.set_block(5, 62, 4, water)
+
+    let piece = StructurePiece.new_template(
+        "test:sparse_stairs_tpl", "test:sparse_stairs",
+        BoundingBox.new(4, 62, 4, 5, 62, 4),
+        4, 62, 4,
+        Rotation.None, Mirror.None, Projection.Rigid, 0,
+    )
+    let writable_area = BoundingBox.new(0, -63, 0, 15, 319, 15)
+    let rolls = StructureRolls { seed: 1, streams: Map.new() }
+    let markers: Vec<StructureChestMarker> = []
+    st_place_cached_single_template_in_region(
+        mut r, writable_area, piece, "test:sparse_stairs_tpl", pack,
+        "minecraft:end_city", 4, 62, 4, mut rolls, mut markers,
+    )
+
+    assert st_state_is_waterlogged_true(r.resolver, r.get_block(4, 62, 4))
+    assert st_state_is_waterlogged_true(r.resolver, r.get_block(5, 62, 4))
+    let ft = r.chunks[4].fluid_ticks.view_of()
+    assert ft.len() == 2u64
+    assert ft[0].x == 4 && ft[0].y == 62 && ft[0].z == 4 && ft[0].id == "minecraft:water"
+    assert ft[1].x == 5 && ft[1].y == 62 && ft[1].z == 4 && ft[1].id == "minecraft:water"
+}
+
+test "flowing water and locked template waterlogged match template flood order" {
+    let (r, _, water, _) = ss_make_waterlog_region()
+    let flowing_props: Map<str, str> = Map.new()
+    flowing_props.insert("level", "1")
+    let flowing_water = r.resolver.resolve_with_props("minecraft:water", flowing_props)
+    let _ = r.set_block(4, 62, 4, flowing_water)
+    let _ = r.set_block(6, 62, 4, water)
+
+    let pack = ss_empty_pack()
+    let dry_stair_props: Map<str, str> = Map.new()
+    dry_stair_props.insert("facing", "north")
+    dry_stair_props.insert("half", "bottom")
+    dry_stair_props.insert("shape", "straight")
+    dry_stair_props.insert("waterlogged", "false")
+    let wl_stair_props = dry_stair_props.clone()
+    wl_stair_props.insert("waterlogged", "true")
+    let dry_stair_state = r.resolver.resolve_with_props("minecraft:stone_brick_stairs", dry_stair_props)
+    let wl_stair_state = r.resolver.resolve_with_props("minecraft:stone_brick_stairs", wl_stair_props)
+
+    let pal: Vec<TemplatePaletteEntry> = [
+        TemplatePaletteEntry { name: "minecraft:stone_brick_stairs", props: dry_stair_props.clone(), state_id: dry_stair_state },
+        TemplatePaletteEntry { name: "minecraft:stone_brick_stairs", props: wl_stair_props.clone(), state_id: wl_stair_state },
+    ]
+    let tblocks: Vec<TemplateBlockInfo> = [
+        // Placed into flowing water -> hydrated directly (not locked), queued for flood pass.
+        TemplateBlockInfo {
+            x: 0, y: 0, z: 0, palette_index: 0u32,
+            name: "minecraft:stone_brick_stairs", props: dry_stair_props.clone(), state_id: dry_stair_state, has_nbt: false, nbt: .None,
+        },
+        // Placed into air between unlocked (4) and locked template waterlogged stair (6).
+        TemplateBlockInfo {
+            x: 1, y: 0, z: 0, palette_index: 0u32,
+            name: "minecraft:stone_brick_stairs", props: dry_stair_props, state_id: dry_stair_state, has_nbt: false, nbt: .None,
+        },
+        // Explicit template waterlogged=true -> locked, no fluid tick scheduled.
+        TemplateBlockInfo {
+            x: 2, y: 0, z: 0, palette_index: 1u32,
+            name: "minecraft:stone_brick_stairs", props: wl_stair_props, state_id: wl_stair_state, has_nbt: false, nbt: .None,
+        },
+    ]
+    let tpl = StructureTemplate {
+        id: "test:flowing_vs_locked",
+        size_x: 3, size_y: 1, size_z: 1,
+        palette: pal,
+        extra_palettes: [],
+        blocks: tblocks,
+        entities: [],
+        jigsaw_blocks: [],
+    }
+    pack.template_cache.insert("test:flowing_vs_locked", tpl)
+
+    let piece = StructurePiece.new_template(
+        "test:flowing_vs_locked", "",
+        BoundingBox.new(4, 62, 4, 6, 62, 4),
+        4, 62, 4,
+        Rotation.None, Mirror.None, Projection.Rigid, 0,
+    )
+    let writable_area = BoundingBox.new(0, -63, 0, 15, 319, 15)
+    let rolls = StructureRolls { seed: 1, streams: Map.new() }
+    let markers: Vec<StructureChestMarker> = []
+    st_place_cached_single_template_in_region(
+        mut r, writable_area, piece, "test:flowing_vs_locked", pack,
+        "minecraft:end_city", 4, 62, 4, mut rolls, mut markers,
+    )
+
+    assert st_state_is_waterlogged_true(r.resolver, r.get_block(4, 62, 4))
+    assert st_state_is_waterlogged_true(r.resolver, r.get_block(5, 62, 4))
+    assert st_state_is_waterlogged_true(r.resolver, r.get_block(6, 62, 4))
+    let ft = r.chunks[4].fluid_ticks.view_of()
+    // Tick 0: (4,62,4) pass 1; Tick 1: (4,62,4) flood self-check; Tick 2: (5,62,4) flooded from unlocked (4,62,4).
+    // (6,62,4) is locked template source so it emits no fluid tick.
+    assert ft.len() == 3u64
+    assert ft[0].x == 4 && ft[1].x == 4 && ft[2].x == 5
+}
+
+test "fence connects to multi-box stair full face but not open side or exception block" {
+    let blocks: Vec<xb_data.BlockRecord> = []
+    let states: Vec<xb_data.BlockStateRecord> = []
+    let by_name: Map<str, u32> = Map.new()
+    let flat_boxes: Vec<xb_data.BlockBox> = [
+        // shape 0: full unit cube
+        xb_data.BlockBox { min_x: 0.0, min_y: 0.0, min_z: 0.0, max_x: 1.0, max_y: 1.0, max_z: 1.0 },
+        // shape 1: facing=west, half=bottom, shape=straight (full West face via union of 2 boxes)
+        xb_data.BlockBox { min_x: 0.0, min_y: 0.0, min_z: 0.0, max_x: 1.0, max_y: 0.5, max_z: 1.0 },
+        xb_data.BlockBox { min_x: 0.0, min_y: 0.5, min_z: 0.0, max_x: 0.5, max_y: 1.0, max_z: 1.0 },
+    ]
+    let ranges: Vec<(u32, u32)> = [(0u32, 1u32), (1u32, 3u32)]
+    let state_shape: Vec<u32> = []
+    let no_shape = xb_data.NO_SHAPE_DATA
+    let _ = ms_test_push_block(mut blocks, mut states, mut by_name, mut state_shape, "minecraft:air", [], [], 0u32, true, false, false, false, no_shape)
+    let _ = ms_test_push_block(mut blocks, mut states, mut by_name, mut state_shape, "minecraft:stone", [], [], 0u32, false, true, true, false, 0u32)
+    let _ = ms_test_push_block(mut blocks, mut states, mut by_name, mut state_shape, "minecraft:water", ["level"], [["0"]], 0u32, false, false, false, true, no_shape)
+    let _ = ms_test_push_block(mut blocks, mut states, mut by_name, mut state_shape, "minecraft:lava", ["level"], [["0"]], 0u32, false, false, false, true, no_shape)
+    let pumpkin = ms_test_push_block(mut blocks, mut states, mut by_name, mut state_shape, "minecraft:carved_pumpkin", [], [], 0u32, false, true, true, false, 0u32)
+    let stair = ms_test_push_block(
+        mut blocks, mut states, mut by_name, mut state_shape,
+        "minecraft:spruce_stairs",
+        ["facing", "half", "shape", "waterlogged"],
+        [["west"], ["bottom"], ["straight"], ["true"]],
+        0u32, false, false, true, false, 1u32,
+    )
+    let fence = ms_test_push_block(
+        mut blocks, mut states, mut by_name, mut state_shape,
+        "minecraft:jungle_fence",
+        ["east", "north", "south", "waterlogged", "west"],
+        [["false", "true"], ["false", "true"], ["false", "true"], ["false", "true"], ["false", "true"]],
+        0u32, false, false, true, false, no_shape,
+    )
+    let shapes = xb_data.CollisionShapes {
+        flat_boxes,
+        ranges,
+        state_shape,
+        state_offset: [],
+        state_special: [],
+        state_large: [],
+        state_scaffold_unstable: [],
+        state_lava_source: [],
+        unit_shape: 0u32,
+    }
+    let reg = xb_data.BlockRegistry {
+        blocks,
+        states,
+        by_name,
+        shapes,
+    }
+    let resolver = BlockStateResolver.from_registry(reg)
+    let r = Region3x3.empty(0, 0, .Overworld, 1u32, move resolver)
+    let _ = r.set_block(4, 54, 4, fence)
+    let _ = r.set_block(5, 54, 4, stair)
+    let _ = r.set_block(6, 54, 4, fence)
+    let _ = r.set_block(4, 54, 5, pumpkin)
+
+    let canvas = ChunkCanvas.new(r.chunks[4], r.resolver.blocks, r.resolver.clone())
+    let writable_area = BoundingBox.new(0, -63, 0, 15, 319, 15)
+    let placed: Vec<(i32, i32, i32)> = [(4, 54, 4), (6, 54, 4)]
+    st_update_template_shapes_in_region(mut r, canvas, writable_area, placed.view_of())
+
+    let st_w = r.get_block(4, 54, 4)
+    assert (st_prop_value(canvas, st_w, "east") ?? "false") == "true"
+    assert (st_prop_value(canvas, st_w, "south") ?? "false") == "false"
+    assert (st_prop_value(canvas, st_w, "north") ?? "false") == "false"
+    assert (st_prop_value(canvas, st_w, "west") ?? "false") == "false"
+
+    let st_e = r.get_block(6, 54, 4)
+    assert (st_prop_value(canvas, st_e, "west") ?? "false") == "false"
+
+    // Multi-box full face sturdiness helper matches union cover directly.
+    assert st_state_is_face_sturdy_full(canvas, stair, Direction.West)
+    assert !st_state_is_face_sturdy_full(canvas, stair, Direction.East)
+}
+
+@tag("vanilla")
+test "submerged fence connects to back of rotated spruce stair" {
+        let reg = provide { std.sys.SystemFs } {
+            xb_data.BlockRegistry.load("vanilla-data") catch {
+                xb_data.DataError.Io { .. } => { assert(false); return },
+                xb_data.DataError.Malformed { .. } => { assert(false); return },
+                xb_data.DataError.MissingField { .. } => { assert(false); return },
+                xb_data.DataError.InvalidSchema { .. } => { assert(false); return },
+                xb_data.DataError.NotFound { .. } => { assert(false); return },
+            }
+        }
+    let resolver = BlockStateResolver.from_registry(reg)
+    let r = Region3x3.empty(0, 0, .Overworld, 1u32, move resolver)
+    let fp: Map<str, str> = Map.new()
+    fp.insert("waterlogged", "true")
+    let fence = r.resolver.resolve_with_props("minecraft:jungle_fence", fp)
+    let props: Map<str, str> = Map.new()
+    props.insert("waterlogged", "true")
+    props.insert("facing", "west")
+    props.insert("half", "bottom")
+    props.insert("shape", "outer_right")
+    let stair = r.resolver.resolve_with_props("minecraft:spruce_stairs", props)
+    let pumpkin = r.resolver.resolve("minecraft:carved_pumpkin")
+    let _ = r.set_block(4, 54, 4, fence)
+    let _ = r.set_block(5, 54, 4, stair)
+    let _ = r.set_block(6, 54, 4, fence)
+    let _ = r.set_block(4, 54, 5, pumpkin)
+
+    let canvas = ChunkCanvas.new(r.chunks[4], r.resolver.blocks, r.resolver.clone())
+    let writable_area = BoundingBox.new(0, -63, 0, 15, 319, 15)
+    let placed: Vec<(i32, i32, i32)> = [(4, 54, 4), (6, 54, 4), (5, 54, 4)]
+    st_update_template_edges_and_ticks(mut r, canvas, placed.view_of())
+    st_update_template_shapes_in_region(mut r, canvas, writable_area, placed.view_of())
+
+    let st_w = r.get_block(4, 54, 4)
+    assert (st_prop_value(canvas, st_w, "east") ?? "false") == "true"
+    assert (st_prop_value(canvas, st_w, "south") ?? "false") == "false"
+    assert (st_prop_value(canvas, st_w, "north") ?? "false") == "false"
+    assert (st_prop_value(canvas, st_w, "west") ?? "false") == "false"
+
+    let st_e = r.get_block(6, 54, 4)
+    assert (st_prop_value(canvas, st_e, "west") ?? "false") == "false"
+
+    // Multi-box full face sturdiness helper matches union cover directly.
+    let settled = r.get_block(5, 54, 4)
+    assert st_prop_value(canvas, settled, "shape") == .Some("straight")
+    assert st_state_is_face_sturdy_full(canvas, settled, Direction.West)
+    assert !st_state_is_face_sturdy_full(canvas, settled, Direction.East)
+}
+
+test "wall side becomes tall when full block sits directly above" {
+    let blocks: Vec<xb_data.BlockRecord> = []
+    let states: Vec<xb_data.BlockStateRecord> = []
+    let by_name: Map<str, u32> = Map.new()
+    let flat_boxes: Vec<xb_data.BlockBox> = [
+        xb_data.BlockBox { min_x: 0.0, min_y: 0.0, min_z: 0.0, max_x: 1.0, max_y: 1.0, max_z: 1.0 },
+    ]
+    let ranges: Vec<(u32, u32)> = [(0u32, 1u32)]
+    let state_shape: Vec<u32> = []
+    let no_shape = xb_data.NO_SHAPE_DATA
+    let _ = ms_test_push_block(mut blocks, mut states, mut by_name, mut state_shape, "minecraft:air", [], [], 0u32, true, false, false, false, no_shape)
+    let _ = ms_test_push_block(mut blocks, mut states, mut by_name, mut state_shape, "minecraft:stone", [], [], 0u32, false, true, true, false, 0u32)
+    let _ = ms_test_push_block(mut blocks, mut states, mut by_name, mut state_shape, "minecraft:water", ["level"], [["0"]], 0u32, false, false, false, true, no_shape)
+    let _ = ms_test_push_block(mut blocks, mut states, mut by_name, mut state_shape, "minecraft:lava", ["level"], [["0"]], 0u32, false, false, false, true, no_shape)
+    let leaves = ms_test_push_block(mut blocks, mut states, mut by_name, mut state_shape, "minecraft:spruce_leaves", [], [], 0u32, false, true, true, false, 0u32)
+    let wall = ms_test_push_block(
+        mut blocks, mut states, mut by_name, mut state_shape,
+        "minecraft:mossy_cobblestone_wall",
+        ["east", "north", "south", "up", "waterlogged", "west"],
+        [["none", "low", "tall"], ["none", "low", "tall"], ["none", "low", "tall"], ["true", "false"], ["false", "true"], ["none", "low", "tall"]],
+        0u32, false, false, true, false, no_shape,
+    )
+    let shapes = xb_data.CollisionShapes {
+        flat_boxes,
+        ranges,
+        state_shape,
+        state_offset: [],
+        state_special: [],
+        state_large: [],
+        state_scaffold_unstable: [],
+        state_lava_source: [],
+        unit_shape: 0u32,
+    }
+    let reg = xb_data.BlockRegistry {
+        blocks,
+        states,
+        by_name,
+        shapes,
+    }
+    let resolver = BlockStateResolver.from_registry(reg)
+    let stripped = resolver.without_registry()
+    let r = Region3x3.empty(0, 0, .Overworld, 1u32, move stripped)
+    let _ = r.set_block(4, 79, 4, wall)
+    let _ = r.set_block(5, 79, 4, wall)
+    let _ = r.set_block(4, 80, 4, leaves)
+
+    let canvas = ChunkCanvas.new(r.chunks[4], resolver.blocks, resolver.clone())
+    let writable_area = BoundingBox.new(0, -63, 0, 15, 319, 15)
+    let placed: Vec<(i32, i32, i32)> = [(4, 79, 4), (5, 79, 4)]
+    st_update_template_shapes_in_region(mut r, canvas, writable_area, placed.view_of())
+
+    assert (st_prop_value(canvas, r.get_block(4, 79, 4), "east") ?? "none") == "tall"
+    assert (st_prop_value(canvas, r.get_block(5, 79, 4), "west") ?? "none") == "low"
+}

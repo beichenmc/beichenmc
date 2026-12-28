@@ -1,0 +1,476 @@
+/// Targeted unit tests for `login_store.blood`: validators, UUID normalization,
+/// hex literal SQL encoding, binary result decoding, account mapping, and
+/// guarded transactional SQL builders.
+namespace xb_proxy_core
+
+priv fn test_push_u32_le(mut out: std.bytes.Bytes, v: u32) {
+    out.push_byte((v & 255u32).to_u8())
+    out.push_byte(((v >> 8u32) & 255u32).to_u8())
+    out.push_byte(((v >> 16u32) & 255u32).to_u8())
+    out.push_byte(((v >> 24u32) & 255u32).to_u8())
+}
+
+priv fn test_push_u64_le(mut out: std.bytes.Bytes, v: u64) {
+    for i in 0..8u64 {
+        out.push_byte(((v >> (i * 8u64).to_u32()) & 255u64).to_u8())
+    }
+}
+
+priv fn test_push_cell(mut out: std.bytes.Bytes, is_null: bool, val: str) {
+    if is_null {
+        test_push_u32_le(mut out, LOGIN_SQL_NULL_LEN)
+        return
+    }
+    let b = std.bytes.of_str(val)
+    test_push_u32_le(mut out, b.len().to_u32())
+    out.push_bytes(b.view_of())
+}
+
+priv fn test_policy() -> LoginPolicy {
+    let p = LoginPolicy.new()
+    p.database = "mysql://user:pass@127.0.0.1:3306/authme_db"
+    p.authme_table = "authme"
+    p.fastlogin_table = "premium"
+    p.schema = "authme_fastlogin"
+    p.max_reg_per_ip = 3u64
+    p
+}
+
+test "login_store validates identifiers, names, IPs, hashes, DSNs, and UUIDs" {
+    assert login_store_valid_ident("authme")
+    assert login_store_valid_ident("authme_v2")
+    assert !login_store_valid_ident("")
+    assert !login_store_valid_ident("authme; DROP TABLE x")
+    assert !login_store_valid_ident("authme`")
+
+    assert login_store_valid_name("Steve_01")
+    assert login_store_valid_name(".BedrockPlayer")
+    assert !login_store_valid_name("")
+    assert !login_store_valid_name("Steve' OR '1'='1")
+    assert !login_store_valid_name("Steve Smith")
+
+    assert login_store_valid_ip("203.0.113.7")
+    assert login_store_valid_ip("2001:db8::1")
+    assert !login_store_valid_ip("1.2.3.4' --")
+
+    assert login_store_valid_hash(r"$SHA$0123456789abcdef$deadbeef")
+    assert !login_store_valid_hash("bad\nhash")
+
+    assert login_store_valid_dsn("mysql://u:p@127.0.0.1:3306/db")
+    assert login_store_valid_dsn("MARIADB://u@localhost/db?socket=/tmp/m.sock")
+    assert !login_store_valid_dsn("sqlite:auth.db")
+    assert !login_store_valid_dsn("")
+
+    let .Some(u1) = login_store_normalize_uuid("00112233-4455-6677-8899-AABBCCDDEEFF") else { assert false; return }
+    assert u1 == "00112233445566778899aabbccddeeff"
+    let .Some(d1) = login_store_uuid_dashed(u1) else { assert false; return }
+    assert d1 == "00112233-4455-6677-8899-aabbccddeeff"
+    assert login_store_normalize_uuid("00112233445566778899aabbccddeef") is .None
+    assert login_store_normalize_uuid("00112233-44556677-8899-aabbccddeeff") is .None
+}
+
+test "login_store parses binary SQL frames and maps AuthMe+FastLogin rows" {
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    test_push_u32_le(mut out, 1u32)
+    test_push_u32_le(mut out, 13u32)
+    test_push_u64_le(mut out, 0u64)
+    // AuthMe columns
+    test_push_cell(mut out, false, "alice")
+    test_push_cell(mut out, false, "Alice")
+    test_push_cell(mut out, false, r"$SHA$salt$hash")
+    test_push_cell(mut out, false, "203.0.113.9")
+    test_push_cell(mut out, false, "1700000000123")
+    test_push_cell(mut out, false, "203.0.113.1")
+    test_push_cell(mut out, false, "1")
+    test_push_cell(mut out, false, " JBSWY3DPEHPK3PXP ")
+    // FastLogin columns
+    test_push_cell(mut out, false, "00112233-4455-6677-8899-AABBCCDDEEFF")
+    test_push_cell(mut out, false, "Alice")
+    test_push_cell(mut out, false, "1")
+    test_push_cell(mut out, false, "203.0.113.8")
+    test_push_cell(mut out, false, "0")
+
+    let vec = std.bytes.Bytes.into_vec(move out)
+    let .Some(res) = login_store_parse_result(vec.view_of()) else { assert false; return }
+    assert res.row_count == 1u64 && res.col_count == 13u64
+    let .Some(acc) = login_store_decode_account(res) else { assert false; return }
+    assert acc.name == "Alice"
+    assert acc.password == r"$SHA$salt$hash"
+    assert acc.premium
+    assert acc.premium_id == "00112233445566778899aabbccddeeff"
+    assert acc.ip == "203.0.113.9"
+    assert acc.last_ms == 1700000000123i64
+    assert acc.session
+    assert acc.totp == "JBSWY3DPEHPK3PXP"
+    assert !acc.floodgate
+    assert acc.registered
+
+    res.cells[8] = LoginSqlCell { is_null: false, value: "malformed" }
+    assert login_store_decode_account(res).is_none()
+    res.cells[8] = LoginSqlCell { is_null: true, value: "" }
+    let .Some(unlinked) = login_store_decode_account(res) else { assert false; return }
+    assert unlinked.premium && unlinked.premium_id.is_empty()
+
+    // Without an AuthMe login IP, neither regip nor LastIp can resume it.
+    res.cells[3] = LoginSqlCell { is_null: true, value: "" }
+    res.cells[10] = LoginSqlCell { is_null: false, value: "0" }
+    let .Some(missing_ip) = login_store_decode_account(res) else { assert false; return }
+    assert !is_login_session_valid(test_policy(), missing_ip, "203.0.113.1", 1700000000124i64)
+    assert !is_login_session_valid(test_policy(), missing_ip, "203.0.113.8", 1700000000124i64)
+    // Truncated frame must fail closed.
+    assert login_store_parse_result(vec.view_of()[0..12]) is .None
+}
+
+test "login_store decodes lone FastLogin rows properly" {
+    let out = std.bytes.Bytes.with_capacity(128u64)
+    test_push_u32_le(mut out, 1u32)
+    test_push_u32_le(mut out, 13u32)
+    test_push_u64_le(mut out, 0u64)
+    for _i in 0..8u64 {
+        test_push_cell(mut out, true, "")
+    }
+    test_push_cell(mut out, false, "0123456789abcdef0123456789abcdef")
+    test_push_cell(mut out, false, "Notch")
+    test_push_cell(mut out, false, "1")
+    test_push_cell(mut out, false, "198.51.100.5")
+    test_push_cell(mut out, false, "1")
+    let vec = std.bytes.Bytes.into_vec(move out)
+    let .Some(res) = login_store_parse_result(vec.view_of()) else { assert false; return }
+    let .Some(acc) = login_store_decode_account(res) else { assert false; return }
+    assert acc.name == "Notch"
+    assert acc.premium && !acc.registered && acc.floodgate
+    assert acc.premium_id == "0123456789abcdef0123456789abcdef"
+    res.cells[8] = LoginSqlCell { is_null: false, value: "bad-id" }
+    assert login_store_decode_account(res).is_none()
+    assert acc.ip == "198.51.100.5"
+}
+
+test "login_store rejects cracked-only FastLogin row and handles empty result" {
+    let out = std.bytes.Bytes.with_capacity(128u64)
+    test_push_u32_le(mut out, 1u32)
+    test_push_u32_le(mut out, 13u32)
+    test_push_u64_le(mut out, 0u64)
+    for _i in 0..8u64 {
+        test_push_cell(mut out, true, "")
+    }
+    test_push_cell(mut out, true, "")
+    test_push_cell(mut out, false, "CrackedOnly")
+    test_push_cell(mut out, false, "0")
+    test_push_cell(mut out, false, "198.51.100.9")
+    test_push_cell(mut out, false, "0")
+    let vec = std.bytes.Bytes.into_vec(move out)
+    let .Some(res) = login_store_parse_result(vec.view_of()) else { assert false; return }
+    let .Some(acc) = login_store_decode_account(res) else { assert false; return }
+    assert acc.name == "" && !acc.premium && !acc.registered
+}
+
+test "login_store SQL builders use hex literals, allowlisted tables, transactions, and guards" {
+    let p = test_policy()
+
+    assert login_store_sql_hex_str("") == "_utf8mb4 X''"
+    assert login_store_sql_hex_str("Ab") == "_utf8mb4 X'4162'"
+    assert login_store_sql_hex_bin("") == "BINARY ''"
+    assert login_store_sql_hex_bin("Ab") == "X'4162'"
+
+    let .Some(lookup_sql) = login_store_build_lookup_sql(p, "Alice") else { assert false; return }
+    assert lookup_sql.contains("`authme`") && lookup_sql.contains("`premium`")
+    assert lookup_sql.contains("_utf8mb4 X'616c696365'")
+    assert !lookup_sql.contains("Alice")
+
+    let .Some(reg_sql) = login_store_build_register_sql(p, "Alice", "203.0.113.7", r"$SHA$abc$def", 1700000000000i64) else { assert false; return }
+    assert reg_sql.starts_with("START TRANSACTION;")
+    assert reg_sql.contains("FOR UPDATE")
+    assert reg_sql.contains("@ip_cnt < 3")
+    assert reg_sql.contains("@f_prem = 0")
+    assert reg_sql.ends_with("COMMIT; SELECT @ok")
+    assert !reg_sql.contains("Alice") && !reg_sql.contains(r"$SHA$")
+
+    let .Some(touch_sql) = login_store_build_touch_sql(p, "Alice", "203.0.113.7", r"$SHA$abc$def", 1700000001000i64) else { assert false; return }
+    assert touch_sql.starts_with("START TRANSACTION;")
+    assert touch_sql.contains("CAST(`password` AS BINARY) = X'")
+    assert touch_sql.contains("`Premium` <> 0 FOR UPDATE")
+    assert touch_sql.ends_with("COMMIT; SELECT @ok")
+
+    let .Some(prem_sql) = login_store_build_premium_sql(p, "Alice", "00112233-4455-6677-8899-aabbccddeeff", "", "203.0.113.7", r"$SHA$rnd$h", 1700000002000i64) else { assert false; return }
+    assert prem_sql.contains("@f_name_cnt = 0 AND @a_cnt = 0")
+    assert prem_sql.contains("@f_name_prem = 1 AND @f_name_id_ok = 1")
+    assert prem_sql.ends_with("COMMIT; SELECT @ok")
+
+    let .Some(ren_sql) = login_store_build_premium_sql(p, "NewName", "00112233445566778899aabbccddeeff", "OldName", "203.0.113.7", r"$SHA$rnd$h", 1700000003000i64) else { assert false; return }
+    assert ren_sql.contains("@f_old_ok = 1 AND @f_new_cnt = 0 AND @f_other_uuid = 0 AND @a_new_cnt = 0")
+    assert ren_sql.contains("SET `username` = ")
+    assert ren_sql.ends_with("COMMIT; SELECT @ok")
+
+    // Reject unsafe inputs and bad table names.
+    let bad = test_policy()
+    bad.authme_table = "authme;drop"
+    assert login_store_build_lookup_sql(bad, "Alice") is .None
+    assert login_store_build_register_sql(p, "Alice", "", r"$SHA$a$b", 1i64) is .None
+    assert login_store_build_premium_sql(p, "Alice", "not-a-uuid", "", "203.0.113.7", r"$SHA$a$b", 1i64) is .None
+    assert login_store_build_register_sql(p, "Alice", "203.0.113.7", "", 1i64) is .None
+}
+
+test "login_store_build_end_sql scopes logout and disconnect by username and IP" {
+    let p = test_policy()
+
+    let .Some(logout_sql) = login_store_build_end_sql(p, "Alice", "203.0.113.7", true) else { assert false; return }
+    assert logout_sql.starts_with("START TRANSACTION;")
+    assert logout_sql.contains("WHERE `username` = _utf8mb4 X'616c696365' AND `ip` = _utf8mb4 X'3230332e302e3131332e37' FOR UPDATE;")
+    assert logout_sql.contains("SET `isLogged` = 0, `hasSession` = 0 WHERE @ok = 1 AND `username` = ")
+    assert logout_sql.ends_with("COMMIT; SELECT @ok")
+    assert !logout_sql.contains("Alice") && !logout_sql.contains("203.0.113.7")
+
+    let .Some(disc_sql) = login_store_build_end_sql(p, "Alice", "203.0.113.7", false) else { assert false; return }
+    assert disc_sql.starts_with("START TRANSACTION;")
+    assert disc_sql.contains("SET `isLogged` = 0 WHERE @ok = 1 AND `username` = ")
+    assert !disc_sql.contains("hasSession")
+    assert disc_sql.ends_with("COMMIT; SELECT @ok")
+
+    // Empty IP, invalid table, and fastlogin-only schema must fail closed.
+    assert login_store_build_end_sql(p, "Alice", "", true) is .None
+    let bad = test_policy()
+    bad.authme_table = "authme;drop"
+    assert login_store_build_end_sql(bad, "Alice", "203.0.113.7", true) is .None
+    let fl_only = test_policy()
+    fl_only.schema = "fastlogin"
+    assert login_store_build_end_sql(fl_only, "Alice", "203.0.113.7", true) is .None
+}
+
+test "login_store_build_upgrade_sql guards hash, UUID collisions, non-premium state, and clears hasSession" {
+    let p = test_policy()
+    let .Some(sql) = login_store_build_upgrade_sql(p, "Alice", "00112233-4455-6677-8899-AABBCCDDEEFF", "203.0.113.7", r"$SHA$abc$def", 1700000004000i64) else { assert false; return }
+    assert sql.starts_with("START TRANSACTION;")
+    assert sql.contains("SELECT COUNT(*) INTO @a_total FROM `authme` WHERE `username` = _utf8mb4 X'616c696365' FOR UPDATE;")
+    assert sql.contains("CAST(`password` AS BINARY) = X'")
+    assert sql.contains("@f_other_uuid = 0")
+    assert sql.contains("`Premium` = 0 AND (`UUID` IS NULL OR `UUID` = '')")
+    assert sql.contains("@a_total = 1 AND @a_ok = 1 AND @f_other_uuid = 0 AND (@f_name_cnt = 0 OR (@f_name_cnt = 1 AND @f_name_cracked_ok = 1))")
+    assert sql.contains("`isLogged` = 1, `hasSession` = 0")
+    assert !sql.contains("SET `password`") && !sql.contains("`totp` =")
+    assert !sql.contains("Alice") && !sql.contains(r"$SHA$") && !sql.contains("203.0.113.7")
+    assert sql.ends_with("COMMIT; SELECT @ok")
+
+    // Reject missing hash, empty IP, invalid UUID, bad table, and single-table schemas.
+    assert login_store_build_upgrade_sql(p, "Alice", "00112233445566778899aabbccddeeff", "203.0.113.7", "", 1i64) is .None
+    assert login_store_build_upgrade_sql(p, "Alice", "00112233445566778899aabbccddeeff", "", r"$SHA$a$b", 1i64) is .None
+    assert login_store_build_upgrade_sql(p, "Alice", "bad-uuid", "203.0.113.7", r"$SHA$a$b", 1i64) is .None
+    let am_only = test_policy()
+    am_only.schema = "authme"
+    assert login_store_build_upgrade_sql(am_only, "Alice", "00112233445566778899aabbccddeeff", "203.0.113.7", r"$SHA$a$b", 1i64) is .None
+    let fl_only = test_policy()
+    fl_only.schema = "fastlogin"
+    assert login_store_build_upgrade_sql(fl_only, "Alice", "00112233445566778899aabbccddeeff", "203.0.113.7", r"$SHA$a$b", 1i64) is .None
+}
+
+priv fn test_empty_meta_policy(move schema: str) -> LoginPolicy {
+    let p = LoginPolicy.new()
+    p.database = ""
+    p.authme_table = "authme"
+    p.fastlogin_table = "premium"
+    p.schema = schema
+    p.max_reg_per_ip = 0u64
+    p
+}
+
+priv fn test_frame_13(cells: Vec<LoginSqlCell>) -> Option<LoginSqlResult> {
+    let out = std.bytes.Bytes.with_capacity(128u64)
+    test_push_u32_le(mut out, 1u32)
+    test_push_u32_le(mut out, 13u32)
+    test_push_u64_le(mut out, 0u64)
+    for i in 0..cells.len() {
+        let .Some(c) = cells.get_view(i) else { return .None }
+        test_push_cell(mut out, c.is_null, c.value.clone())
+    }
+    let vec = std.bytes.Bytes.into_vec(move out)
+    login_store_parse_result(vec.view_of())
+}
+
+test "login_store enforces supported Rust schema names and touch empty-hash guard" {
+    let both = login_store_schema_tables("authme_fastlogin")
+    assert both.valid && both.use_authme && both.use_fastlogin
+    let auto_t = login_store_schema_tables("AUTO")
+    assert auto_t.valid && auto_t.use_authme && auto_t.use_fastlogin
+    let blank_t = login_store_schema_tables("")
+    assert blank_t.valid && blank_t.use_authme && blank_t.use_fastlogin
+    let dash_t = login_store_schema_tables("authme-fastlogin")
+    assert dash_t.valid && dash_t.use_authme && dash_t.use_fastlogin
+    let and_t = login_store_schema_tables("authme_and_fastlogin")
+    assert and_t.valid && and_t.use_authme && and_t.use_fastlogin
+
+    let am_t = login_store_schema_tables("authme")
+    assert am_t.valid && am_t.use_authme && !am_t.use_fastlogin
+    let fl_t = login_store_schema_tables("fastlogin")
+    assert fl_t.valid && !fl_t.use_authme && fl_t.use_fastlogin
+
+    assert !login_store_schema_tables("limboauth").valid
+    assert !login_store_schema_tables("veloauth").valid
+    assert !login_store_schema_tables("limbo-auth").valid
+    assert !login_store_schema_tables("nlogin").valid
+    assert !login_store_schema_tables("sqlite").valid
+
+    let p_both = test_empty_meta_policy("authme_fastlogin")
+    let p_am = test_empty_meta_policy("authme")
+    let p_fl = test_empty_meta_policy("fastlogin")
+    let p_limbo = test_empty_meta_policy("limboauth")
+    let p_nlogin = test_empty_meta_policy("nlogin")
+
+    assert login_store_build_authme_only_sql(p_both, "player").is_some()
+    assert login_store_build_authme_only_sql(p_am, "player").is_some()
+    assert login_store_build_authme_only_sql(p_fl, "player") is .None
+    assert login_store_build_authme_only_sql(p_limbo, "player") is .None
+    assert login_store_build_authme_only_sql(p_nlogin, "player") is .None
+
+    assert login_store_build_lookup_sql(p_limbo, "player") is .None
+    assert login_store_build_lookup_sql(p_nlogin, "player") is .None
+    assert login_store_build_uuid_sql(p_am, "00000000000000000000000000000000") is .None
+    assert login_store_build_uuid_sql(p_limbo, "00000000000000000000000000000000") is .None
+    assert login_store_build_touch_sql(p_both, "player", "", "", 0i64) is .None
+    assert login_store_build_touch_sql(p_am, "player", "", "", 0i64) is .None
+    assert login_store_build_touch_sql(p_fl, "player", "", "", 0i64).is_some()
+}
+
+test "login_store maps nullable/default AuthMe+FastLogin fixtures and fails closed on corrupt cells" {
+    // All-NULL LEFT JOIN miss yields empty account.
+    let all_null: Vec<LoginSqlCell> = Vec.with_capacity(13u64)
+    for _i in 0..13u64 {
+        all_null.push(LoginSqlCell { is_null: true, value: "" })
+    }
+    let .Some(null_res) = test_frame_13(all_null) else { assert false; return }
+    let .Some(empty_acc) = login_store_decode_account(null_res) else { assert false; return }
+    assert empty_acc.name == "" && !empty_acc.registered && !empty_acc.premium && !empty_acc.floodgate
+    assert empty_acc.ip == "" && empty_acc.last_ms == 0i64 && !empty_acc.session && empty_acc.totp == ""
+
+    // Normal AuthMe row with nullable/empty metadata and AuthMe-only FastLogin projection defaults.
+    let am_cells: Vec<LoginSqlCell> = Vec.with_capacity(13u64)
+    am_cells.push(LoginSqlCell { is_null: false, value: "player" })
+    am_cells.push(LoginSqlCell { is_null: false, value: "" })
+    am_cells.push(LoginSqlCell { is_null: false, value: "" })
+    am_cells.push(LoginSqlCell { is_null: true, value: "" })
+    am_cells.push(LoginSqlCell { is_null: true, value: "" })
+    am_cells.push(LoginSqlCell { is_null: true, value: "" })
+    am_cells.push(LoginSqlCell { is_null: true, value: "" })
+    am_cells.push(LoginSqlCell { is_null: true, value: "" })
+    am_cells.push(LoginSqlCell { is_null: true, value: "" })
+    am_cells.push(LoginSqlCell { is_null: true, value: "" })
+    am_cells.push(LoginSqlCell { is_null: false, value: "0" })
+    am_cells.push(LoginSqlCell { is_null: true, value: "" })
+    am_cells.push(LoginSqlCell { is_null: false, value: "0" })
+    let .Some(am_res) = test_frame_13(am_cells) else { assert false; return }
+    let .Some(am_acc) = login_store_decode_account(am_res) else { assert false; return }
+    assert am_acc.name == "player" && am_acc.registered && !am_acc.premium && !am_acc.floodgate
+    assert am_acc.password == "" && am_acc.ip == "" && am_acc.last_ms == 0i64 && !am_acc.session && am_acc.totp == ""
+
+    // Fail closed on corrupt numeric/identity/consistency cells.
+    am_res.cells[4] = LoginSqlCell { is_null: false, value: "not-an-int" }
+    assert login_store_decode_account(am_res).is_none()
+    am_res.cells[4] = LoginSqlCell { is_null: true, value: "" }
+    am_res.cells[6] = LoginSqlCell { is_null: false, value: "maybe" }
+    assert login_store_decode_account(am_res).is_none()
+    am_res.cells[6] = LoginSqlCell { is_null: true, value: "" }
+    am_res.cells[10] = LoginSqlCell { is_null: false, value: "1" }
+    assert login_store_decode_account(am_res).is_none()
+    am_res.cells[10] = LoginSqlCell { is_null: false, value: "0" }
+    am_res.cells[8] = LoginSqlCell { is_null: false, value: "00000000000000000000000000000000" }
+    assert login_store_decode_account(am_res).is_none()
+    am_res.cells[8] = LoginSqlCell { is_null: true, value: "" }
+    am_res.cells[12] = LoginSqlCell { is_null: false, value: "1" }
+    assert login_store_decode_account(am_res).is_none()
+    am_res.cells[12] = LoginSqlCell { is_null: false, value: "0" }
+    am_res.cells[9] = LoginSqlCell { is_null: false, value: "   " }
+    assert login_store_decode_account(am_res).is_none()
+    am_res.cells[9] = LoginSqlCell { is_null: false, value: "other" }
+    assert login_store_decode_account(am_res).is_none()
+    am_res.cells[9] = LoginSqlCell { is_null: false, value: "Player" }
+    am_res.cells[10] = LoginSqlCell { is_null: true, value: "" }
+    assert login_store_decode_account(am_res).is_none()
+    am_res.cells[10] = LoginSqlCell { is_null: false, value: "2" }
+    am_res.cells[8] = LoginSqlCell { is_null: false, value: "00000000-0000-0000-0000-000000000000" }
+    am_res.cells[12] = LoginSqlCell { is_null: true, value: "" }
+    let .Some(prem_acc) = login_store_decode_account(am_res) else { assert false; return }
+    assert prem_acc.premium && prem_acc.premium_id == "00000000000000000000000000000000" && !prem_acc.floodgate
+    am_res.cells[0] = LoginSqlCell { is_null: false, value: "   " }
+    assert login_store_decode_account(am_res).is_none()
+
+    // Short cell list must fail closed.
+    let short_cells: Vec<LoginSqlCell> = Vec.new()
+    short_cells.push(LoginSqlCell { is_null: true, value: "" })
+    let short_res = LoginSqlResult { row_count: 1u64, col_count: 13u64, affected_rows: 0u64, cells: short_cells }
+    assert login_store_decode_account(short_res).is_none()
+}
+
+test "login_store UUID decode and AuthMe overlay round trip safely with empty metadata" {
+    let empty_id = "00000000000000000000000000000000"
+    let dashed_id = "00000000-0000-0000-0000-000000000000"
+
+    let no_rows = LoginSqlResult { row_count: 0u64, col_count: 5u64, affected_rows: 0u64, cells: Vec.new() }
+    let .Some(absent) = login_store_decode_uuid_result(no_rows, empty_id) else { assert false; return }
+    assert absent.name == "" && !absent.premium && !absent.registered
+
+    let trunc_fl = LoginSqlResult { row_count: 1u64, col_count: 4u64, affected_rows: 0u64, cells: Vec.new() }
+    assert login_store_decode_uuid_result(trunc_fl, empty_id).is_none()
+
+    let fl_out = std.bytes.Bytes.with_capacity(128u64)
+    test_push_u32_le(mut fl_out, 1u32)
+    test_push_u32_le(mut fl_out, 5u32)
+    test_push_u64_le(mut fl_out, 0u64)
+    test_push_cell(mut fl_out, false, dashed_id)
+    test_push_cell(mut fl_out, false, "Player")
+    test_push_cell(mut fl_out, false, "1")
+    test_push_cell(mut fl_out, false, "placeholder-last")
+    test_push_cell(mut fl_out, true, "")
+    let fl_vec = std.bytes.Bytes.into_vec(move fl_out)
+    let .Some(fl_res) = login_store_parse_result(fl_vec.view_of()) else { assert false; return }
+    let .Some(fl_only) = login_store_decode_uuid_result(fl_res, empty_id) else { assert false; return }
+    assert fl_only.name == "Player" && fl_only.premium && fl_only.premium_id == empty_id
+    assert !fl_only.registered && !fl_only.floodgate && fl_only.ip == "placeholder-last"
+
+    // Mismatched UUID, non-premium, NULL premium, blank name, and bad floodgate fail closed.
+    assert login_store_decode_uuid_result(fl_res, "11111111111111111111111111111111").is_none()
+    fl_res.cells[2] = LoginSqlCell { is_null: false, value: "0" }
+    assert login_store_decode_uuid_result(fl_res, empty_id).is_none()
+    fl_res.cells[2] = LoginSqlCell { is_null: true, value: "" }
+    assert login_store_decode_uuid_result(fl_res, empty_id).is_none()
+    fl_res.cells[2] = LoginSqlCell { is_null: false, value: "1" }
+    fl_res.cells[1] = LoginSqlCell { is_null: false, value: "   " }
+    assert login_store_decode_uuid_result(fl_res, empty_id).is_none()
+    fl_res.cells[1] = LoginSqlCell { is_null: false, value: "Player" }
+    fl_res.cells[4] = LoginSqlCell { is_null: false, value: "bad" }
+    assert login_store_decode_uuid_result(fl_res, empty_id).is_none()
+    fl_res.cells[4] = LoginSqlCell { is_null: true, value: "" }
+
+    // Missing AuthMe row keeps FastLogin-only premium state; truncated AuthMe row fails closed.
+    let .Some(fl_keep_in) = login_store_decode_uuid_result(fl_res, empty_id) else { assert false; return }
+    let no_am = LoginSqlResult { row_count: 0u64, col_count: 8u64, affected_rows: 0u64, cells: Vec.new() }
+    let .Some(fl_keep) = login_store_decode_uuid_account(move fl_keep_in, no_am) else { assert false; return }
+    assert fl_keep.premium && !fl_keep.registered && fl_keep.premium_id == empty_id
+
+    let .Some(fl_trunc_in) = login_store_decode_uuid_result(fl_res, empty_id) else { assert false; return }
+    let trunc_am = LoginSqlResult { row_count: 1u64, col_count: 7u64, affected_rows: 0u64, cells: Vec.new() }
+    assert login_store_decode_uuid_account(move fl_trunc_in, trunc_am).is_none()
+
+    // Full 8-col AuthMe overlay keeps durable premium metadata and never copies regip or LastIp into ip.
+    let am_out = std.bytes.Bytes.with_capacity(128u64)
+    test_push_u32_le(mut am_out, 1u32)
+    test_push_u32_le(mut am_out, 8u32)
+    test_push_u64_le(mut am_out, 0u64)
+    test_push_cell(mut am_out, false, "player")
+    test_push_cell(mut am_out, true, "")
+    test_push_cell(mut am_out, false, "")
+    test_push_cell(mut am_out, true, "")
+    test_push_cell(mut am_out, true, "")
+    test_push_cell(mut am_out, false, "placeholder-reg")
+    test_push_cell(mut am_out, true, "")
+    test_push_cell(mut am_out, true, "")
+    let am_vec = std.bytes.Bytes.into_vec(move am_out)
+    let .Some(am_res) = login_store_parse_result(am_vec.view_of()) else { assert false; return }
+    let .Some(fl_merge_in) = login_store_decode_uuid_result(fl_res, empty_id) else { assert false; return }
+    let .Some(merged) = login_store_decode_uuid_account(move fl_merge_in, am_res) else { assert false; return }
+    assert merged.name == "player" && merged.registered && merged.premium && merged.premium_id == empty_id
+    assert merged.ip == "" && merged.last_ms == 0i64 && !merged.session && merged.totp == "" && !merged.floodgate
+
+    // Mismatched AuthMe username and unverified FastLogin input fail closed.
+    am_res.cells[0] = LoginSqlCell { is_null: false, value: "other" }
+    let .Some(fl_mismatch_in) = login_store_decode_uuid_result(fl_res, empty_id) else { assert false; return }
+    assert login_store_decode_uuid_account(move fl_mismatch_in, am_res).is_none()
+    assert login_store_decode_uuid_account(LoginAccount.empty(), no_am).is_none()
+}

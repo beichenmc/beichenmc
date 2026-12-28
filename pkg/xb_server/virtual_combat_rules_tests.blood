@@ -1,0 +1,622 @@
+/// Focused regression tests for per-world PvP/combat rules across virtual-player
+/// melee combat, spear piercing/crystals, and `/damage` attribution and gating.
+namespace xb_server
+
+priv fn vcrt_prepare_player(
+    mut srv: ServerState,
+    conn_raw: u64,
+    x: f64,
+    y: f64,
+    z: f64,
+    yaw: f32,
+    gm: xb_player.GameMode,
+    hp: f32,
+) {
+    if srv.sessions.remove(conn_raw) is .Some(s) {
+        s.loaded = true
+        s.x = x
+        s.y = y
+        s.z = z
+        s.last_tick_x = x
+        s.last_tick_y = y
+        s.last_tick_z = z
+        s.yaw = yaw
+        s.pitch = 0.0f32
+        s.on_ground = true
+        s.vitals.gamemode = gm
+        s.vitals.dead = false
+        s.vitals.health = hp
+        s.vitals.absorption = 0.0f32
+        s.hurt_invuln_ticks = 0u8
+        s.last_hurt_raw = 0.0f32
+        s.ticks_since_attack = 100u32
+        s.shield_blocking = false
+        s.sprinting = false
+        s.sneaking = false
+        srv.sessions.insert(conn_raw, move s)
+    }
+}
+
+priv fn vcrt_set_dim_with_chunk(
+    mut srv: ServerState,
+    conn_raw: u64,
+    dim: xb_survival.SurvivalDim,
+) {
+    let cpos = xb_math.ChunkPos.new(0i32, 0i32)
+    if dim == .Overworld {
+        let _ = srv.stage10.player_dims.remove(conn_raw)
+        tv_mark_chunk_sent(mut srv, conn_raw, 0i32, 0i32)
+    } else {
+        srv.stage10.player_dims.insert(conn_raw, dim)
+        if srv.stage10.dim_streamer.get_player_view(conn_raw).is_none() {
+            let entered: Vec<xb_math.ChunkPos> = []
+            srv.stage10.dim_streamer.add_player(
+                conn_raw,
+                cpos,
+                srv.config.clamped_view_distance(),
+                mut entered,
+            )
+        }
+        srv.stage10.dim_streamer.restore_loaded_keys(conn_raw, [cpos.pack_long()])
+    }
+}
+
+priv fn vcrt_hp_of(srv: ServerState, conn_raw: u64) -> f32 {
+    match srv.sessions.get_view(conn_raw) {
+        .Some(s) => s.vitals.health,
+        .None => -1.0f32,
+    }
+}
+
+priv fn vcrt_eid_of(srv: ServerState, conn_raw: u64) -> i32 {
+    match srv.sessions.get_view(conn_raw) {
+        .Some(s) => s.entity_id,
+        .None => -1i32,
+    }
+}
+
+priv fn vcrt_vp_hp_of(srv: ServerState, eid: i32) -> f32 {
+    match srv.virtual_players.entries.get_view(eid) {
+        .Some(vp) => vp.health,
+        .None => -1.0f32,
+    }
+}
+
+priv fn vcrt_set_team_ff(mut srv: ServerState, team: str, ff: bool) {
+    if srv.stage7.scoreboard.teams.remove(team) is .Some(t) {
+        t.friendly_fire = ff
+        srv.stage7.scoreboard.teams.insert(xb_api.own_str(team), move t)
+    }
+}
+
+priv fn vcrt_count_pid(frames: [Vec<u8>], want_pid: i32) -> u64 fails { xb_proto.ProtoError } {
+    let n: u64 = 0u64
+    for i in 0..frames.len() {
+        let (pid, _) = read_pkt_id(frames[i].view_of())?
+        if pid == want_pid {
+            n += 1u64
+        }
+    }
+    n
+}
+
+priv fn vcrt_contains_eid(ids: [i32], target: i32) -> bool {
+    for i in 0..ids.len() {
+        if ids[i] == target {
+            return true
+        }
+    }
+    false
+}
+
+test "virtual combat uses authoritative per-world pvp instead of stale player_worlds" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    vcrt_test_per_world_pvp(hub, hub_lay)
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+priv fn vcrt_test_per_world_pvp(
+    hub: std.sync.Shared<std.sync.Mutex<xb_net.LoopbackHub>>,
+    hub_lay: std.sync.Shared<std.sync.Mutex<xb_net.LoopbackHub>>,
+) {
+    let cfg = ServerConfig.default()
+    cfg.compression_threshold = -1
+    cfg.view_distance = 6u8
+    let srv = ServerState.minimal(move cfg)
+    let err_seen = false
+    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs, HotLoader.VirtualPlayerMock, xb_net.NetTransport.Loopback(hub_lay) } {
+      try {
+        assert handle_plugin_rcon_command(mut srv, "xload vp1 sim://vp1.so") == .Some("Loaded plugin vp1 from sim://vp1.so")
+        apply_plugin_actions(mut srv, [
+            .CreateWorld { name: "arena_pvp", env: "normal", generator: "flat", seed: 501i64 },
+            .CreateWorld { name: "arena_nopvp", env: "normal", generator: "flat", seed: 502i64 },
+            .SetWorldGamerule { world: "arena_pvp", rule: "pvp", value: "true" },
+            .SetWorldGamerule { world: "arena_nopvp", rule: "pvp", value: "false" },
+            .SetWorldGamerule { world: "the_nether", rule: "pvp", value: "false" },
+            .SetWorldGamerule { world: "the_end", rule: "pvp", value: "false" },
+        ])
+        let alice = join_offline_player(mut srv, hub, "Alice")
+        send_c2s_empty(hub, alice, xb_proto.PLAY_SB_PLAYER_LOADED)
+        let arena_pvp_dim = managed_resolve(srv, "arena_pvp") ?? .Overworld
+        let arena_nopvp_dim = managed_resolve(srv, "arena_nopvp") ?? .Overworld
+
+        // Global pvp=false, arena_pvp=true, stale player_worlds="arena_nopvp" -> both directions allowed.
+        srv.stage7.gamerules.pvp = false
+        vcrt_set_dim_with_chunk(mut srv, alice.raw, arena_pvp_dim)
+        vcrt_prepare_player(mut srv, alice.raw, 0.5, -60.0, 0.5, -90.0f32, .Survival, 20.0f32)
+        srv.hot_plugins.player_worlds.insert(alice.raw, xb_api.own_str("arena_nopvp"))
+        virtual_apply(mut srv, "vp1", .Spawn {
+            key: "bot", name: "ArenaBot", world: "arena_pvp",
+            x: 2.5, y: -60.0, z: 0.5, yaw: 90.0f32, pitch: 0.0f32, health: 20.0f32, listed: true,
+        })
+        let .Some(eid_pvp) = vp_entity_id_for(srv, "vp1", "bot") else { assert false; return }
+        virtual_tick(mut srv)
+        assert vp_is_watched_by(srv, alice.raw, eid_pvp)
+        let _ = drain_s2c(hub, alice)
+        assert virtual_attack(mut srv, alice.raw, eid_pvp)
+        assert vcrt_vp_hp_of(srv, eid_pvp) < 20.0f32
+        let frames_hit = drain_s2c(hub, alice)
+        assert vcrt_count_pid(frames_hit.view_of(), xb_proto.PLAY_CB_HURT_ANIMATION)? == 1u64
+        assert vcrt_count_pid(frames_hit.view_of(), xb_proto.PLAY_CB_DAMAGE_EVENT)? == 1u64
+        assert vcrt_count_pid(frames_hit.view_of(), xb_proto.PLAY_CB_PLAYER_COMBAT_ENTER)? == 0u64
+        virtual_apply(mut srv, "vp1", .Attack { key: "bot", target: alice.raw, damage: 4.0f32 })
+        assert vcrt_hp_of(srv, alice.raw) == 16.0f32
+
+        // Global pvp=true, the_nether pvp=false with player_worlds="minecraft:the_nether" -> both blocked.
+        srv.stage7.gamerules.pvp = true
+        vcrt_set_dim_with_chunk(mut srv, alice.raw, .Nether)
+        vcrt_prepare_player(mut srv, alice.raw, 0.5, 64.0, 0.5, -90.0f32, .Survival, 20.0f32)
+        srv.hot_plugins.player_worlds.insert(alice.raw, xb_api.own_str("minecraft:the_nether"))
+        virtual_apply(mut srv, "vp1", .Spawn {
+            key: "nbot", name: "NetherBot", world: "the_nether",
+            x: 2.5, y: 64.0, z: 0.5, yaw: 90.0f32, pitch: 0.0f32, health: 20.0f32, listed: true,
+        })
+        let .Some(eid_n) = vp_entity_id_for(srv, "vp1", "nbot") else { assert false; return }
+        virtual_tick(mut srv)
+        assert vp_is_watched_by(srv, alice.raw, eid_n)
+        let _ = drain_s2c(hub, alice)
+        assert virtual_attack(mut srv, alice.raw, eid_n)
+        assert vcrt_vp_hp_of(srv, eid_n) == 20.0f32
+        let frames_n = drain_s2c(hub, alice)
+        assert vcrt_count_pid(frames_n.view_of(), xb_proto.PLAY_CB_HURT_ANIMATION)? == 0u64
+        assert vcrt_count_pid(frames_n.view_of(), xb_proto.PLAY_CB_DAMAGE_EVENT)? == 0u64
+        virtual_apply(mut srv, "vp1", .Attack { key: "nbot", target: alice.raw, damage: 4.0f32 })
+        assert vcrt_hp_of(srv, alice.raw) == 20.0f32
+
+        // Global pvp=true, the_end pvp=false with stale player_worlds="world" -> both blocked.
+        vcrt_set_dim_with_chunk(mut srv, alice.raw, .TheEnd)
+        vcrt_prepare_player(mut srv, alice.raw, 0.5, 64.0, 0.5, -90.0f32, .Survival, 20.0f32)
+        srv.hot_plugins.player_worlds.insert(alice.raw, xb_api.own_str("world"))
+        virtual_apply(mut srv, "vp1", .Spawn {
+            key: "ebot", name: "EndBot", world: "the_end",
+            x: 2.5, y: 64.0, z: 0.5, yaw: 90.0f32, pitch: 0.0f32, health: 20.0f32, listed: true,
+        })
+        let .Some(eid_e) = vp_entity_id_for(srv, "vp1", "ebot") else { assert false; return }
+        virtual_tick(mut srv)
+        assert vp_is_watched_by(srv, alice.raw, eid_e)
+        let _ = drain_s2c(hub, alice)
+        assert virtual_attack(mut srv, alice.raw, eid_e)
+        assert vcrt_vp_hp_of(srv, eid_e) == 20.0f32
+        let frames_e = drain_s2c(hub, alice)
+        assert vcrt_count_pid(frames_e.view_of(), xb_proto.PLAY_CB_HURT_ANIMATION)? == 0u64
+        assert vcrt_count_pid(frames_e.view_of(), xb_proto.PLAY_CB_DAMAGE_EVENT)? == 0u64
+        virtual_apply(mut srv, "vp1", .Attack { key: "ebot", target: alice.raw, damage: 4.0f32 })
+        assert vcrt_hp_of(srv, alice.raw) == 20.0f32
+
+        // Global pvp=true, arena_nopvp=false with stale player_worlds="arena_pvp" -> both blocked.
+        vcrt_set_dim_with_chunk(mut srv, alice.raw, arena_nopvp_dim)
+        vcrt_prepare_player(mut srv, alice.raw, 0.5, -60.0, 0.5, -90.0f32, .Survival, 20.0f32)
+        srv.hot_plugins.player_worlds.insert(alice.raw, xb_api.own_str("arena_pvp"))
+        virtual_apply(mut srv, "vp1", .Spawn {
+            key: "qbot", name: "QuietBot", world: "arena_nopvp",
+            x: 2.5, y: -60.0, z: 0.5, yaw: 90.0f32, pitch: 0.0f32, health: 20.0f32, listed: true,
+        })
+        let .Some(eid_q) = vp_entity_id_for(srv, "vp1", "qbot") else { assert false; return }
+        virtual_tick(mut srv)
+        assert vp_is_watched_by(srv, alice.raw, eid_q)
+        let _ = drain_s2c(hub, alice)
+        assert virtual_attack(mut srv, alice.raw, eid_q)
+        assert vcrt_vp_hp_of(srv, eid_q) == 20.0f32
+        let frames_q = drain_s2c(hub, alice)
+        assert vcrt_count_pid(frames_q.view_of(), xb_proto.PLAY_CB_HURT_ANIMATION)? == 0u64
+        assert vcrt_count_pid(frames_q.view_of(), xb_proto.PLAY_CB_DAMAGE_EVENT)? == 0u64
+        virtual_apply(mut srv, "vp1", .Attack { key: "qbot", target: alice.raw, damage: 4.0f32 })
+        assert vcrt_hp_of(srv, alice.raw) == 20.0f32
+      } catch {
+        err => { let _ = err; err_seen = true },
+      }
+    }
+    assert !err_seen
+}
+
+test "virtual mace smash against a real player respects veto and sends impact and Wind Burst" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let lay = hub.share()
+    let cfg = ServerConfig.default()
+    cfg.compression_threshold = -1
+    let srv = ServerState.minimal(move cfg)
+    let err_seen = false
+    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs, HotLoader.VirtualPlayerMock, xb_net.NetTransport.Loopback(lay) } {
+      try {
+        assert handle_plugin_rcon_command(mut srv, "xload vp1 sim://vp1.so") == .Some("Loaded plugin vp1 from sim://vp1.so")
+        let player = join_offline_player(mut srv, hub, "Defender")
+        send_c2s_empty(hub, player, xb_proto.PLAY_SB_PLAYER_LOADED)
+        vcrt_set_dim_with_chunk(mut srv, player.raw, .Overworld)
+        vcrt_prepare_player(mut srv, player.raw, 0.5, 64.0, 0.5, 0.0f32, .Survival, 40.0f32)
+        let target = vcrt_eid_of(srv, player.raw)
+        let items = """
+        {"items":[{"id":0,"name":"minecraft:air","class":"AirItem","max_stack_size":64,"components":"{}"},{"id":1,"name":"minecraft:mace","class":"MaceItem","max_stack_size":1,"components":"{}"}]}
+        """
+        let reg = xb_data.ItemRegistry.parse(std.bytes.of_str(items).view_of(), "mem:weapons.json")?
+        srv.item_components = load_item_components(reg)
+        srv.item_registry = .Some(move reg)
+        let burst = xb_menu.EnchantDef.new("minecraft:wind_burst", 3, 1, 1)
+        burst.wind_burst_knockback.push(0.7f32)
+        let ench = xb_menu.EnchantmentRegistry.new()
+        ench.by_name.insert("minecraft:wind_burst", 0)
+        ench.defs.push(move burst)
+        srv.stage7.loot_reg.enchantments = move ench
+        virtual_apply(mut srv, "vp1", .Spawn {
+            key: "smash", name: "Smash", world: "world",
+            x: 2.0, y: 65.0, z: 0.5, yaw: 90.0f32, pitch: 0.0f32, health: 20.0f32, listed: true,
+        })
+        let .Some(eid) = vp_entity_id_for(srv, "vp1", "smash") else { assert false; return }
+        virtual_apply(mut srv, "vp1", .Spawn {
+            key: "near", name: "Nearby", world: "world",
+            x: 0.5, y: 64.0, z: 2.0, yaw: 0.0f32, pitch: 0.0f32, health: 20.0f32, listed: true,
+        })
+        let .Some(near) = vp_entity_id_for(srv, "vp1", "near") else { assert false; return }
+        let lore: Vec<str> = []
+        let enchants: Vec<str> = ["minecraft:wind_burst=1"]
+        vp_handle_equip_stack(mut srv, "vp1", "smash", xb_api.VIRTUAL_SLOT_MAIN, "minecraft:mace", 1, "", lore.view_of(), enchants.view_of(), "")
+        virtual_tick(mut srv)
+        let _ = drain_s2c(hub, player)
+
+        // Both charged hits crit. At the threshold there is no smash or burst.
+        let .Some(att) = srv.virtual_players.entries.remove(eid) else { assert false; return }
+        att.on_ground = false
+        att.fall_distance = 1.5
+        att.vy = -0.5
+        att.ticks_since_attack = 100u32
+        srv.virtual_players.entries.insert(eid, move att)
+        virtual_apply(mut srv, "vp1", .AttackEntity { key: "smash", target_eid: target })
+        let plain_hp = vcrt_hp_of(srv, player.raw)
+        assert plain_hp < 40.0f32 && plain_hp > 18.0f32
+        let plain = drain_s2c(hub, player)
+        assert vpt_count_pid(plain.view_of(), xb_proto.PLAY_CB_EXPLODE)? == 0u64
+        assert srv.virtual_players.entries.get_view(eid) is .Some(plain_att) && plain_att.vy == -0.5
+        assert srv.virtual_players.entries.get_view(near) is .Some(still) && still.vz == 0.0
+
+        vcrt_prepare_player(mut srv, player.raw, 0.5, 64.0, 0.5, 0.0f32, .Survival, 40.0f32)
+        let .Some(fall) = srv.virtual_players.entries.remove(eid) else { assert false; return }
+        fall.fall_distance = 3.0
+        fall.ticks_since_attack = 100u32
+        srv.virtual_players.entries.insert(eid, move fall)
+        let _ = vpt_find_cmd_reply(mut srv, player.raw, "vpt_cancel_player_on")
+        virtual_apply(mut srv, "vp1", .AttackEntity { key: "smash", target_eid: target })
+        assert vcrt_hp_of(srv, player.raw) == 40.0f32
+        assert srv.virtual_players.entries.get_view(eid) is .Some(blocked) && blocked.fall_distance == 3.0 && blocked.vy == -0.5
+        let veto = drain_s2c(hub, player)
+        assert vpt_count_pid(veto.view_of(), xb_proto.PLAY_CB_EXPLODE)? == 0u64
+        assert vtt_count_sound(veto.view_of(), "minecraft:item.mace.smash_ground")? == 0u64
+
+        let _ = vpt_find_cmd_reply(mut srv, player.raw, "vpt_cancel_player_off")
+        vtt_reset_vp_combat(mut srv, eid, 20.0f32, 0.0f32)
+        virtual_apply(mut srv, "vp1", .AttackEntity { key: "smash", target_eid: target })
+        assert plain_hp - vcrt_hp_of(srv, player.raw) == 18.0f32
+        assert srv.virtual_players.entries.get_view(eid) is .Some(bounced) && bounced.fall_distance == 0.0 && bounced.vy > 0.1
+        // At 1.5 blocks from the victim, the ring adds 1.4 before the burst.
+        assert srv.virtual_players.entries.get_view(near) is .Some(pushed) && pushed.vz >= 1.39 && pushed.health == 20.0f32
+        let packets = drain_s2c(hub, player)
+        assert vtt_count_sound(packets.view_of(), "minecraft:item.mace.smash_ground")? == 1u64
+        assert vpt_count_pid(packets.view_of(), xb_proto.PLAY_CB_EXPLODE)? == 1u64
+        let events = fb_collect_level_events(packets.view_of())
+        let impact = false
+        for i in 0..events.len() {
+            if events[i].event_type == 2013 && events[i].data == 750 && events[i].pos.y == 63 {
+                impact = true
+            }
+        }
+        assert impact
+      } catch {
+        err => { let _ = err; err_seen = true },
+      }
+    }
+    std.sync.Shared.release_mutex(move lay)
+    std.sync.Shared.release_mutex(move hub)
+    assert !err_seen
+}
+
+test "virtual combat enforces owner isolation, team ff, spectator/creative gates, and armor wear" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    vcrt_test_guards_and_armor(hub, hub_lay)
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+priv fn vcrt_test_guards_and_armor(
+    hub: std.sync.Shared<std.sync.Mutex<xb_net.LoopbackHub>>,
+    hub_lay: std.sync.Shared<std.sync.Mutex<xb_net.LoopbackHub>>,
+) {
+    let cfg = ServerConfig.default()
+    cfg.compression_threshold = -1
+    cfg.view_distance = 6u8
+    let srv = ServerState.minimal(move cfg)
+    let err_seen = false
+    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs, HotLoader.VirtualPlayerMock, xb_net.NetTransport.Loopback(hub_lay) } {
+      try {
+        assert handle_plugin_rcon_command(mut srv, "xload vp1 sim://vp1.so") == .Some("Loaded plugin vp1 from sim://vp1.so")
+        assert handle_plugin_rcon_command(mut srv, "xload vp2 sim://vp2.so") == .Some("Loaded plugin vp2 from sim://vp2.so")
+        let alice = join_offline_player(mut srv, hub, "Alice")
+        send_c2s_empty(hub, alice, xb_proto.PLAY_SB_PLAYER_LOADED)
+        vcrt_set_dim_with_chunk(mut srv, alice.raw, .Overworld)
+        vcrt_prepare_player(mut srv, alice.raw, 0.0, 64.0, 0.0, -90.0f32, .Survival, 20.0f32)
+        virtual_apply(mut srv, "vp1", .Spawn {
+            key: "bot", name: "DuelBot", world: "world",
+            x: 2.0, y: 64.0, z: 0.0, yaw: 90.0f32, pitch: 0.0f32, health: 20.0f32, listed: true,
+        })
+        let .Some(eid) = vp_entity_id_for(srv, "vp1", "bot") else { assert false; return }
+        virtual_tick(mut srv)
+        let _ = drain_s2c(hub, alice)
+
+        // Non-owner plugin cannot drive vp1's virtual player.
+        virtual_apply(mut srv, "vp2", .Attack { key: "bot", target: alice.raw, damage: 4.0f32 })
+        assert vcrt_hp_of(srv, alice.raw) == 20.0f32
+
+        // Team friendly fire=false blocks both directions; true allows both.
+        let _ = srv.stage7.scoreboard.add_team("red")
+        vcrt_set_team_ff(mut srv, "red", false)
+        let _ = srv.stage7.scoreboard.add_team_member("red", "Alice")
+        let _ = srv.stage7.scoreboard.add_team_member("red", "DuelBot")
+        assert virtual_attack(mut srv, alice.raw, eid)
+        assert vcrt_vp_hp_of(srv, eid) == 20.0f32
+        virtual_apply(mut srv, "vp1", .Attack { key: "bot", target: alice.raw, damage: 4.0f32 })
+        assert vcrt_hp_of(srv, alice.raw) == 20.0f32
+        vcrt_set_team_ff(mut srv, "red", true)
+
+        // Spectator and camera-attached observer cannot attack or be attacked.
+        vcrt_prepare_player(mut srv, alice.raw, 0.0, 64.0, 0.0, -90.0f32, .Spectator, 20.0f32)
+        assert virtual_attack(mut srv, alice.raw, eid)
+        assert vcrt_vp_hp_of(srv, eid) == 20.0f32
+        virtual_apply(mut srv, "vp1", .Attack { key: "bot", target: alice.raw, damage: 4.0f32 })
+        assert vcrt_hp_of(srv, alice.raw) == 20.0f32
+
+        vcrt_prepare_player(mut srv, alice.raw, 0.0, 64.0, 0.0, -90.0f32, .Survival, 20.0f32)
+        srv.spectate_targets.insert(alice.raw, eid)
+        assert virtual_attack(mut srv, alice.raw, eid)
+        assert vcrt_vp_hp_of(srv, eid) == 20.0f32
+        virtual_apply(mut srv, "vp1", .Attack { key: "bot", target: alice.raw, damage: 4.0f32 })
+        assert vcrt_hp_of(srv, alice.raw) == 20.0f32
+        let _ = srv.spectate_targets.remove(alice.raw)
+
+        // Creative target is invulnerable to virtual player attacks (no swing/damage event).
+        vcrt_prepare_player(mut srv, alice.raw, 0.0, 64.0, 0.0, -90.0f32, .Creative, 20.0f32)
+        let _ = drain_s2c(hub, alice)
+        virtual_apply(mut srv, "vp1", .Attack { key: "bot", target: alice.raw, damage: 8.0f32 })
+        assert vcrt_hp_of(srv, alice.raw) == 20.0f32
+        let cframes = drain_s2c(hub, alice)
+        assert vcrt_count_pid(cframes.view_of(), xb_proto.PLAY_CB_SWING_ANIMATION)? == 0u64
+        assert vcrt_count_pid(cframes.view_of(), xb_proto.PLAY_CB_DAMAGE_EVENT)? == 0u64
+
+        // Survival target with diamond chestplate mitigates damage and wears armor durability.
+        vcrt_prepare_player(mut srv, alice.raw, 0.0, 64.0, 0.0, -90.0f32, .Survival, 20.0f32)
+        if srv.sessions.remove(alice.raw) is .Some(s) {
+            s.inventory.slots[xb_menu.SLOT_ARMOR_START + 1u64] = xb_menu.ItemStack.new_tool(FALLBACK_DIAMOND_CHESTPLATE, 528u16)
+            srv.sessions.insert(alice.raw, move s)
+        }
+        virtual_apply(mut srv, "vp1", .Attack { key: "bot", target: alice.raw, damage: 8.0f32 })
+        let hp_armored = vcrt_hp_of(srv, alice.raw)
+        assert hp_armored > 12.0f32 && hp_armored < 20.0f32
+        let chest_dmg = match srv.sessions.get_view(alice.raw) {
+            .Some(s) => s.inventory.slots[xb_menu.SLOT_ARMOR_START + 1u64].damage,
+            .None => 0u16,
+        }
+        assert chest_dmg == 2u16
+
+        // Lethal player attack clears virtual player absorption along with death flags.
+        if srv.virtual_players.entries.remove(eid) is .Some(vp) {
+            vp.health = 0.5f32
+            vp.absorption = 0.25f32
+            srv.virtual_players.entries.insert(eid, move vp)
+        }
+        vcrt_prepare_player(mut srv, alice.raw, 0.0, 64.0, 0.0, -90.0f32, .Survival, 20.0f32)
+        assert virtual_attack(mut srv, alice.raw, eid)
+        if srv.virtual_players.entries.get_view(eid) is .Some(vp_dead) {
+            assert vp_dead.dead && vp_dead.health == 0.0f32 && vp_dead.absorption == 0.0f32
+        } else {
+            assert false
+        }
+      } catch {
+        err => { let _ = err; err_seen = true },
+      }
+    }
+    assert !err_seen
+}
+
+test "spear rules enforce per-world pvp, friendly fire, spectators, and crystal drop decay" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        apply_plugin_actions(mut srv, [
+            .CreateWorld { name: "sp_pvp", env: "normal", generator: "flat", seed: 601i64 },
+            .SetWorldGamerule { world: "sp_pvp", rule: "pvp", value: "true" },
+            .SetWorldGamerule { world: "sp_pvp", rule: "blockExplosionDropDecay", value: "false" },
+            .SetWorldGamerule { world: "the_nether", rule: "pvp", value: "false" },
+        ])
+        let sp_dim = managed_resolve(srv, "sp_pvp") ?? .Overworld
+        let sp_code = s8_dim_to_u8(sp_dim)
+        let alice = join_offline_player(mut srv, hub, "Alice")
+        let bob = join_offline_player(mut srv, hub, "Bob")
+        let bob_eid = vcrt_eid_of(srv, bob.raw)
+        let comps = SpearComponents {
+            kinetic: .None,
+            piercing: .Some(SpearPiercingWeapon { deals_knockback: true, dismounts: false }),
+            attack_range: .None,
+            attack_animation: .None,
+        }
+        let spear_stack = xb_menu.ItemStack.new(xb_menu.FALLBACK_DIAMOND_SWORD, 1u8, 1u8)
+
+        // Global pvp=false, sp_pvp=true -> ray_hits_for and stab_attack allow hit.
+        srv.stage7.gamerules.pvp = false
+        vcrt_set_dim_with_chunk(mut srv, alice.raw, sp_dim)
+        vcrt_set_dim_with_chunk(mut srv, bob.raw, sp_dim)
+        vcrt_prepare_player(mut srv, alice.raw, 0.5, -60.0, 0.5, -90.0f32, .Survival, 20.0f32)
+        vcrt_prepare_player(mut srv, bob.raw, 2.5, -60.0, 0.5, 90.0f32, .Survival, 20.0f32)
+        let .Some(att) = (match srv.sessions.get_view(alice.raw) {
+            .Some(att_s) => .Some(player_attacker(srv, att_s, alice.raw, spear_stack, comps)),
+            .None => .None,
+        }) else { assert false; return }
+        assert vcrt_contains_eid(ray_hits_for(srv, att, "Alice").view_of(), bob_eid)
+        let out_ok = stab_attack(mut srv, att, spear_stack, bob_eid, 4.0f32, true, true, false, alice.raw, "Alice")
+        assert out_ok.hit
+        assert vcrt_hp_of(srv, bob.raw) < 20.0f32
+
+        // Same team friendlyFire=false blocks both ray_hits_for and stab_attack.
+        let _ = srv.stage7.scoreboard.add_team("blue")
+        vcrt_set_team_ff(mut srv, "blue", false)
+        let _ = srv.stage7.scoreboard.add_team_member("blue", "Alice")
+        let _ = srv.stage7.scoreboard.add_team_member("blue", "Bob")
+        vcrt_prepare_player(mut srv, bob.raw, 2.5, -60.0, 0.5, 90.0f32, .Survival, 20.0f32)
+        assert !vcrt_contains_eid(ray_hits_for(srv, att, "Alice").view_of(), bob_eid)
+        let out_ff = stab_attack(mut srv, att, spear_stack, bob_eid, 4.0f32, true, true, false, alice.raw, "Alice")
+        assert !out_ff.hit
+        assert vcrt_hp_of(srv, bob.raw) == 20.0f32
+        vcrt_set_team_ff(mut srv, "blue", true)
+
+        // Camera-attached observer cannot be targeted by spear.
+        srv.spectate_targets.insert(bob.raw, vcrt_eid_of(srv, alice.raw))
+        assert !vcrt_contains_eid(ray_hits_for(srv, att, "Alice").view_of(), bob_eid)
+        let out_obs = stab_attack(mut srv, att, spear_stack, bob_eid, 4.0f32, true, true, false, alice.raw, "Alice")
+        assert !out_obs.hit
+        let _ = srv.spectate_targets.remove(bob.raw)
+
+        // Global pvp=true, the_nether pvp=false -> ray_hits_for and stab_attack block hit.
+        srv.stage7.gamerules.pvp = true
+        vcrt_set_dim_with_chunk(mut srv, alice.raw, .Nether)
+        vcrt_set_dim_with_chunk(mut srv, bob.raw, .Nether)
+        vcrt_prepare_player(mut srv, alice.raw, 0.5, 64.0, 0.5, -90.0f32, .Survival, 20.0f32)
+        vcrt_prepare_player(mut srv, bob.raw, 2.5, 64.0, 0.5, 90.0f32, .Survival, 20.0f32)
+        let .Some(att_n) = (match srv.sessions.get_view(alice.raw) {
+            .Some(att_n_s) => .Some(player_attacker(srv, att_n_s, alice.raw, spear_stack, comps)),
+            .None => .None,
+        }) else { assert false; return }
+        assert !vcrt_contains_eid(ray_hits_for(srv, att_n, "Alice").view_of(), bob_eid)
+        let out_n = stab_attack(mut srv, att_n, spear_stack, bob_eid, 4.0f32, true, true, false, alice.raw, "Alice")
+        assert !out_n.hit
+        assert vcrt_hp_of(srv, bob.raw) == 20.0f32
+
+        // End crystal stabbed in sp_pvp removes crystal and uses sp_pvp blockExplosionDropDecay.
+        let crystal_eid = 9101i32
+        srv.stage8.extras.push(S8ExtraEntity {
+            entity_id: crystal_eid,
+            kind: S8_EXTRA_END_CRYSTAL,
+            dim: sp_code,
+            x: 2.5,
+            y: -60.0,
+            z: 0.5,
+            vx: 0.0,
+            vy: 0.0,
+            vz: 0.0,
+            yaw: 0.0f32,
+            pitch: 0.0f32,
+            on_ground: true,
+            age: 0u32,
+            fuse: 0,
+            size: 0,
+            no_ai: false,
+            in_ground: false,
+            alive: true,
+        })
+        srv.stage8.entity_dims.insert(crystal_eid, sp_code)
+        srv.stage7.gamerules.block_explosion_drop_decay = true
+        let out_cr = stab_attack(mut srv, att, spear_stack, crystal_eid, 1.0f32, true, true, false, alice.raw, "Alice")
+        assert out_cr.hit
+        assert !srv.stage8.extras[0].alive
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "damage command rules use authoritative per-world dim and virtual player attribution" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    vcrt_test_damage_rules(hub, hub_lay)
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+priv fn vcrt_test_damage_rules(
+    hub: std.sync.Shared<std.sync.Mutex<xb_net.LoopbackHub>>,
+    hub_lay: std.sync.Shared<std.sync.Mutex<xb_net.LoopbackHub>>,
+) {
+    let cfg = ServerConfig.default()
+    cfg.compression_threshold = -1
+    cfg.view_distance = 6u8
+    let srv = ServerState.minimal(move cfg)
+    let err_seen = false
+    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs, HotLoader.VirtualPlayerMock, xb_net.NetTransport.Loopback(hub_lay) } {
+      try {
+        assert handle_plugin_rcon_command(mut srv, "xload vp1 sim://vp1.so") == .Some("Loaded plugin vp1 from sim://vp1.so")
+        apply_plugin_actions(mut srv, [
+            .CreateWorld { name: "dmg_pvp", env: "normal", generator: "flat", seed: 701i64 },
+            .SetWorldGamerule { world: "dmg_pvp", rule: "pvp", value: "true" },
+            .SetWorldGamerule { world: "the_nether", rule: "pvp", value: "false" },
+            .SetWorldGamerule { world: "the_nether", rule: "fireDamage", value: "false" },
+        ])
+        let dmg_dim = managed_resolve(srv, "dmg_pvp") ?? .Overworld
+        let alice = join_offline_player(mut srv, hub, "Alice")
+        let bob = join_offline_player(mut srv, hub, "Bob")
+        send_c2s_empty(hub, alice, xb_proto.PLAY_SB_PLAYER_LOADED)
+        send_c2s_empty(hub, bob, xb_proto.PLAY_SB_PLAYER_LOADED)
+
+        // Nether with stale player_worlds="world" still blocks pvp and fireDamage, keeps self-damage and fall.
+        srv.stage7.gamerules.pvp = true
+        srv.stage7.gamerules.fire_damage = true
+        vcrt_set_dim_with_chunk(mut srv, alice.raw, .Nether)
+        vcrt_set_dim_with_chunk(mut srv, bob.raw, .Nether)
+        vcrt_prepare_player(mut srv, alice.raw, 0.5, 64.0, 0.5, 0.0f32, .Survival, 20.0f32)
+        vcrt_prepare_player(mut srv, bob.raw, 2.5, 64.0, 0.5, 0.0f32, .Survival, 20.0f32)
+        srv.hot_plugins.player_worlds.insert(alice.raw, xb_api.own_str("world"))
+        srv.hot_plugins.player_worlds.insert(bob.raw, xb_api.own_str("world"))
+        {
+            let .Some(b_n) = srv.sessions.get_view(bob.raw) else { assert false; return }
+            assert !s7_damage_allowed(srv, b_n, alice.raw, "player_attack", .PlayerAttack, 4.0f32)
+            assert !s7_damage_allowed(srv, b_n, 0u64, "in_fire", .Fire, 4.0f32)
+            assert s7_damage_allowed(srv, b_n, bob.raw, "generic", .Generic, 4.0f32)
+            assert s7_damage_allowed(srv, b_n, 0u64, "fall", .Fall, 4.0f32)
+        }
+
+        // Global pvp=false, dmg_pvp=true -> virtual attacker allowed unless teammate with ff=false.
+        srv.stage7.gamerules.pvp = false
+        vcrt_set_dim_with_chunk(mut srv, bob.raw, dmg_dim)
+        vcrt_prepare_player(mut srv, bob.raw, 0.5, -60.0, 0.5, 0.0f32, .Survival, 20.0f32)
+        virtual_apply(mut srv, "vp1", .Spawn {
+            key: "dbot", name: "DmgBot", world: "dmg_pvp",
+            x: 2.5, y: -60.0, z: 0.5, yaw: 90.0f32, pitch: 0.0f32, health: 20.0f32, listed: true,
+        })
+        let .Some(vp_eid) = vp_entity_id_for(srv, "vp1", "dbot") else { assert false; return }
+        let _ = drain_s2c(hub, bob)
+        let landed = s7_damage_player(mut srv, bob.raw, 4.0f32, "player_attack", .PlayerAttack, 0u64, vp_eid, vp_eid)
+        assert landed
+        assert vcrt_hp_of(srv, bob.raw) == 16.0f32
+        let dframes = drain_s2c(hub, bob)
+        assert vcrt_count_pid(dframes.view_of(), xb_proto.PLAY_CB_DAMAGE_EVENT)? == 1u64
+
+        let _ = srv.stage7.scoreboard.add_team("green")
+        vcrt_set_team_ff(mut srv, "green", false)
+        let _ = srv.stage7.scoreboard.add_team_member("green", "Bob")
+        let _ = srv.stage7.scoreboard.add_team_member("green", "DmgBot")
+        {
+            let .Some(b_g) = srv.sessions.get_view(bob.raw) else { assert false; return }
+            assert !s7_damage_allowed_actor(srv, b_g, 0u64, vp_eid, "player_attack", .PlayerAttack, 4.0f32)
+        }
+      } catch {
+        err => { let _ = err; err_seen = true },
+      }
+    }
+    assert !err_seen
+}

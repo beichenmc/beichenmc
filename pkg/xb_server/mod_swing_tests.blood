@@ -1,0 +1,283 @@
+/// Server-side owner-only custom-item swing/use routing tests verifying air swing
+/// (`handle_punch_pkt`), hand selection, authoritative yaw/pitch propagation,
+/// unregistered tag rejection, dead/spectator gating, and quarantine isolation.
+namespace xb_server
+
+priv struct ModSwingRec {
+    calls: u64 = 0u64,
+    mode: u32 = 0u32,
+    last_kind: u32 = 0u32,
+    last_channel: str = "",
+    last_hand: i64 = -1i64,
+    last_yaw: f32 = 0.0f32,
+    last_pitch: f32 = 0.0f32,
+}
+
+priv fn ModSwingRec.new() -> ModSwingRec {
+    ModSwingRec {
+        calls: 0u64,
+        mode: 0u32,
+        last_kind: 0u32,
+        last_channel: "",
+        last_hand: -1i64,
+        last_yaw: 0.0f32,
+        last_pitch: 0.0f32,
+    }
+}
+
+priv struct ModSwingState {
+    alpha: ModSwingRec,
+    beta: ModSwingRec,
+}
+
+priv fn ModSwingState.new() -> ModSwingState {
+    ModSwingState {
+        alpha: ModSwingRec.new(),
+        beta: ModSwingRec.new(),
+    }
+}
+
+priv fn mod_swing_record(mut rec: ModSwingRec, ctx: xb_api.HotPluginContext) -> u32 {
+    rec.calls += 1u64
+    rec.last_kind = ctx.event_kind
+    rec.last_channel = xb_api.own_str(ctx.channel)
+    rec.last_hand = ctx.int_arg
+    rec.last_yaw = ctx.actor_yaw
+    rec.last_pitch = ctx.actor_pitch
+    rec.mode
+}
+
+priv layer HotLoader.ModSwingMock(
+    st: std.sync.Shared<std.sync.Mutex<ModSwingState>>,
+): xb_plugins.HotLoader {
+    fn open(path: str) -> u64 {
+        if path == "/tmp/ms_alpha.so" { 5201u64 }
+        else if path == "/tmp/ms_beta.so" { 5202u64 }
+        else { 0u64 }
+    }
+    fn abi_version(lib: u64) -> u32 {
+        if lib == 5201u64 || lib == 5202u64 { xb_api.HOT_ABI_VERSION } else { 0u32 }
+    }
+    fn resolve_on_event(lib: u64) -> u64 { lib }
+    fn invoke_on_event(fn_ptr: u64, ctx_handle: u64) -> i32 {
+        let ev = std.hot.with_box<xb_api.HotPluginContext, u32>(ctx_handle) { ctx => ctx.event_kind }
+        if ev == xb_api.HOT_EVENT_LOAD || ev == xb_api.HOT_EVENT_UNLOAD {
+            return xb_api.HOT_RET_ALLOW
+        }
+        let mode = std.hot.with_box<xb_api.HotPluginContext, u32>(ctx_handle) { ctx =>
+            std.sync.Shared.with_mutex(st) { mut s =>
+                if fn_ptr == 5201u64 {
+                    mod_swing_record(mut s.alpha, ctx)
+                } else {
+                    mod_swing_record(mut s.beta, ctx)
+                }
+            }
+        }
+        if mode == 1u32 {
+            return xb_api.HOT_RET_CANCEL
+        }
+        if mode == 2u32 {
+            return xb_api.HOT_RET_ERROR
+        }
+        xb_api.HOT_RET_ALLOW
+    }
+    fn invoke_unguarded(_fn_ptr: u64, _ctx_handle: u64) -> i32 { xb_api.HOT_RET_ALLOW }
+    fn close(_lib: u64) -> i32 { 0i32 }
+    fn last_error() -> str { "mock_swing_fault" }
+}
+
+priv fn ms_setup_items(
+    mut srv: ServerState,
+    swinger_raw: u64,
+) needs { xb_net.NetTransport, xb_plugins.HotLoader } {
+    let alpha_acts: Vec<xb_api.PluginAction> = [
+        .ModRegisterItem { def: xb_api.CustomItemDef.new("alpha_ns:wand", "minecraft:stone", "Wand") },
+    ]
+    let beta_acts: Vec<xb_api.PluginAction> = [
+        .ModRegisterItem { def: xb_api.CustomItemDef.new("beta_ns:orb", "minecraft:stone", "Orb") },
+    ]
+    mod_apply_actions_for_owner(mut srv, "alpha", move alpha_acts)
+    mod_apply_actions_for_owner(mut srv, "beta", move beta_acts)
+    assert mod_item_owner(srv, "alpha_ns:wand") == .Some("alpha")
+    assert mod_item_owner(srv, "beta_ns:orb") == .Some("beta")
+
+    if srv.sessions.remove(swinger_raw) is .Some(s) {
+        s.inventory.selected = 0u8
+        s.yaw = 42.5f32
+        s.pitch = -18.25f32
+        srv.sessions.insert(swinger_raw, move s)
+    }
+    mod_give_custom_item(mut srv, swinger_raw, "alpha_ns:wand", 1u8)
+    if srv.sessions.remove(swinger_raw) is .Some(s) {
+        s.inventory.selected = 1u8
+        srv.sessions.insert(swinger_raw, move s)
+    }
+    mod_give_custom_item(mut srv, swinger_raw, "beta_ns:orb", 1u8)
+    if srv.sessions.remove(swinger_raw) is .Some(s) {
+        s.inventory.slots[xb_menu.SLOT_OFFHAND] = xb_menu.clone_stack(s.inventory.slots[xb_menu.SLOT_HOTBAR_START + 1u64])
+        xb_menu.clear_stack(mut s.inventory.slots[xb_menu.SLOT_HOTBAR_START + 1u64])
+        s.inventory.selected = 0u8
+        srv.sessions.insert(swinger_raw, move s)
+    }
+}
+
+test "air swing and use route strictly to item owner with hand and authoritative rotation" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    let st = std.sync.Shared.new_mutex(ModSwingState.new())
+    let plug_lay = st.share()
+    provide { HotLoader.ModSwingMock(plug_lay), xb_net.NetTransport.Loopback(hub_lay) } {
+        let (ok, srv) = ip_test_server()
+        assert ok
+        let swinger = ip_test_attach_player(mut srv, hub, "127.0.0.1:44101", "Swinger", 11)
+        let watcher = ip_test_attach_player(mut srv, hub, "127.0.0.1:44102", "Watcher", 12)
+        assert srv.hot_plugins.load_plugin("alpha", "/tmp/ms_alpha.so", srv.tick, srv.play_conns.len()).is_ok()
+        assert srv.hot_plugins.load_plugin("beta", "/tmp/ms_beta.so", srv.tick, srv.play_conns.len()).is_ok()
+        tr_set_insert(mut srv, watcher.raw, 11)
+        ms_setup_items(mut srv, swinger.raw)
+        let _ = test_drain_packets(hub, watcher)
+
+        // Air swing dispatches HOT_EVENT_MOD_ITEM_SWING strictly to alpha (mainhand).
+        handle_punch_pkt(mut srv, swinger.raw)
+        let swing_pkts = test_drain_packets(hub, watcher)
+        assert test_count_pkt(swing_pkts.view_of(), xb_proto.PLAY_CB_SWING_ANIMATION) == 1u64
+        std.sync.Shared.with_mutex(st) { mut s =>
+            assert s.alpha.calls == 1u64
+            assert s.beta.calls == 0u64
+            assert s.alpha.last_kind == xb_api.HOT_EVENT_MOD_ITEM_SWING
+            assert s.alpha.last_channel == "alpha_ns:wand"
+            assert s.alpha.last_hand == 0i64
+            assert s.alpha.last_yaw == 42.5f32
+            assert s.alpha.last_pitch == -18.25f32
+        }
+
+        // Offhand block interact routes HOT_EVENT_MOD_ITEM_USE strictly to beta (hand 1).
+        std.sync.Shared.with_mutex(st) { mut s => s.beta.mode = 1u32 }
+        let dec = mod_on_block_interact_hand(mut srv, swinger.raw, 1, 0, 64, 0, 1u32)
+        assert dec is .Cancel { .. }
+        std.sync.Shared.with_mutex(st) { mut s =>
+            assert s.alpha.calls == 1u64
+            assert s.beta.calls == 1u64
+            assert s.beta.last_kind == xb_api.HOT_EVENT_MOD_ITEM_USE
+            assert s.beta.last_channel == "beta_ns:orb"
+            assert s.beta.last_hand == 1i64
+            assert s.beta.last_yaw == 42.5f32
+            assert s.beta.last_pitch == -18.25f32
+        }
+
+        // Mismatched hand/item id and invalid hand are rejected without dispatch.
+        assert mod_dispatch_item_use_hand(mut srv, swinger.raw, 0, "beta_ns:orb") is .Allow
+        assert mod_dispatch_item_swing(mut srv, swinger.raw, 2) is .Allow
+        // Explicit offhand dispatch routes strictly to beta (hand 1).
+        let _ = mod_dispatch_item_use_hand(mut srv, swinger.raw, 1, "beta_ns:orb")
+        std.sync.Shared.with_mutex(st) { mut s =>
+            assert s.alpha.calls == 1u64
+            assert s.beta.calls == 2u64
+            assert s.beta.last_hand == 1i64
+        }
+
+        // Unregistered custom_data tag swings visually without dispatching plugin events.
+        if srv.sessions.remove(swinger.raw) is .Some(s) {
+            let fake = xb_nbt.NbtCompound.new()
+            fake.put_str("beichen:item_id", "alpha_ns:unregistered")
+            s.inventory.slots[xb_menu.SLOT_HOTBAR_START].components.put_compound("minecraft:custom_data", move fake)
+            srv.sessions.insert(swinger.raw, move s)
+        }
+        handle_punch_pkt(mut srv, swinger.raw)
+        let fake_pkts = test_drain_packets(hub, watcher)
+        assert test_count_pkt(fake_pkts.view_of(), xb_proto.PLAY_CB_SWING_ANIMATION) == 1u64
+        std.sync.Shared.with_mutex(st) { mut s =>
+            assert s.alpha.calls == 1u64
+            assert s.beta.calls == 2u64
+        }
+
+        // Registered tag on wrong base material is rejected without dispatching plugin events.
+        if srv.sessions.remove(swinger.raw) is .Some(s) {
+            let wrong_mat = xb_menu.ItemStack.new(xb_menu.FALLBACK_STICK, 1u8, 64u8)
+            let spoof = xb_nbt.NbtCompound.new()
+            spoof.put_str("beichen:item_id", "alpha_ns:wand")
+            wrong_mat.components.put_compound("minecraft:custom_data", move spoof)
+            s.inventory.slots[xb_menu.SLOT_HOTBAR_START] = move wrong_mat
+            srv.sessions.insert(swinger.raw, move s)
+        }
+        handle_punch_pkt(mut srv, swinger.raw)
+        assert mod_dispatch_item_use_hand(mut srv, swinger.raw, 0, "alpha_ns:wand") is .Allow
+        std.sync.Shared.with_mutex(st) { mut s =>
+            assert s.alpha.calls == 1u64
+            assert s.beta.calls == 2u64
+        }
+
+        srv.hot_plugins.close_all()
+    }
+    std.sync.Shared.release_mutex(move plug_lay)
+    std.sync.Shared.release_mutex(move st)
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "dead, spectator, and quarantined owner suppress custom-item swing and use dispatch" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    let st = std.sync.Shared.new_mutex(ModSwingState.new())
+    let plug_lay = st.share()
+    provide { HotLoader.ModSwingMock(plug_lay), xb_net.NetTransport.Loopback(hub_lay) } {
+        let (ok, srv) = ip_test_server()
+        assert ok
+        let swinger = ip_test_attach_player(mut srv, hub, "127.0.0.1:44103", "Swinger2", 21)
+        let watcher = ip_test_attach_player(mut srv, hub, "127.0.0.1:44104", "Watcher2", 22)
+        assert srv.hot_plugins.load_plugin("alpha", "/tmp/ms_alpha.so", srv.tick, srv.play_conns.len()).is_ok()
+        assert srv.hot_plugins.load_plugin("beta", "/tmp/ms_beta.so", srv.tick, srv.play_conns.len()).is_ok()
+        ms_setup_items(mut srv, swinger.raw)
+        let _ = test_drain_packets(hub, watcher)
+
+        // Dead player: no swing packet and no plugin event.
+        if srv.sessions.remove(swinger.raw) is .Some(s) {
+            s.vitals.dead = true
+            srv.sessions.insert(swinger.raw, move s)
+        }
+        handle_punch_pkt(mut srv, swinger.raw)
+        assert mod_dispatch_item_use_hand(mut srv, swinger.raw, 0, "alpha_ns:wand") is .Allow
+        assert test_count_pkt(test_drain_packets(hub, watcher).view_of(), xb_proto.PLAY_CB_SWING_ANIMATION) == 0u64
+
+        // Spectator player: no swing packet and no plugin event.
+        if srv.sessions.remove(swinger.raw) is .Some(s) {
+            s.vitals.dead = false
+            s.vitals.gamemode = .Spectator
+            srv.sessions.insert(swinger.raw, move s)
+        }
+        handle_punch_pkt(mut srv, swinger.raw)
+        assert mod_dispatch_item_use_hand(mut srv, swinger.raw, 1, "beta_ns:orb") is .Allow
+        assert test_count_pkt(test_drain_packets(hub, watcher).view_of(), xb_proto.PLAY_CB_SWING_ANIMATION) == 0u64
+        std.sync.Shared.with_mutex(st) { mut s =>
+            assert s.alpha.calls == 0u64
+            assert s.beta.calls == 0u64
+        }
+
+        // Restore Survival; repeated faults auto-quarantine alpha without ever routing to beta.
+        if srv.sessions.remove(swinger.raw) is .Some(s) {
+            s.vitals.gamemode = .Survival
+            srv.sessions.insert(swinger.raw, move s)
+        }
+        std.sync.Shared.with_mutex(st) { mut s => s.alpha.mode = 2u32 }
+        for _i in 0..10u64 {
+            if srv.hot_plugins.is_quarantined("alpha") {
+                break
+            }
+            handle_punch_pkt(mut srv, swinger.raw)
+        }
+        assert srv.hot_plugins.is_quarantined("alpha")
+        let calls_at_q = std.sync.Shared.with_mutex(st) { mut s => s.alpha.calls }
+        handle_punch_pkt(mut srv, swinger.raw)
+        assert mod_dispatch_item_use_hand(mut srv, swinger.raw, 0, "alpha_ns:wand") is .Allow
+        std.sync.Shared.with_mutex(st) { mut s =>
+            assert s.alpha.calls == calls_at_q
+            assert s.beta.calls == 0u64
+        }
+
+        srv.hot_plugins.close_all()
+    }
+    std.sync.Shared.release_mutex(move plug_lay)
+    std.sync.Shared.release_mutex(move st)
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}

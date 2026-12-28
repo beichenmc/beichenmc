@@ -1,0 +1,2085 @@
+/// Managed world lifecycle, dimension-aware display entities, container loot,
+/// structure/regen world gating, and typed cross-world transfer helpers split
+/// from `plugin_bridge.blood`.
+namespace xb_server
+
+priv const GAME_EVENT_IMMEDIATE_RESPAWN: u8 = 11u8
+// Strictly outside `is_valid_coord` (`[-30000000.0, 30000000.0]`), so it can never
+// collide with any explicit `TeleportWorld` target Y.
+priv const SURFACE_RESOLVE_SENTINEL_Y: f64 = -30000001.0
+priv const SURFACE_WORLD_BORDER_LIM: i32 = 29999984
+priv const SURFACE_NETHER_HEADROOM_CAP: i32 = 120
+priv const SURFACE_MAX_FALLBACK_CHUNKS: u64 = 4u64
+
+priv fn is_default_world_name(world: str) -> bool {
+    world.is_empty() || world == "world" || world == "overworld" || world == "minecraft:overworld"
+}
+
+priv fn resolve_native_dim_name(world: str) -> Option<xb_survival.SurvivalDim> {
+    let low = ascii_lower_str(world.trim())
+    if low.is_empty() || low == "world" || low == "overworld" || low == "minecraft:overworld" {
+        .Some(.Overworld)
+    } else if low == "nether" || low == "the_nether" || low == "world_nether" || low == "minecraft:the_nether" || low == "minecraft:nether" {
+        .Some(.Nether)
+    } else if low == "end" || low == "the_end" || low == "world_the_end" || low == "minecraft:the_end" || low == "minecraft:end" {
+        .Some(.TheEnd)
+    } else {
+        .None
+    }
+}
+
+priv fn canonical_player_world_for_dim(dim: xb_survival.SurvivalDim) -> str {
+    match dim {
+        .Overworld => "world",
+        .Nether => "minecraft:the_nether",
+        .TheEnd => "minecraft:the_end",
+        .Custom(_) => "",
+    }
+}
+
+priv fn canonical_player_world_for_srv_dim(srv: ServerState, dim: xb_survival.SurvivalDim) -> str {
+    match dim {
+        .Overworld => "world",
+        .Nether => "minecraft:the_nether",
+        .TheEnd => "minecraft:the_end",
+        .Custom(_) => managed_name(srv, dim),
+    }
+}
+
+priv fn resolve_managed_world_or_default(
+    srv: ServerState,
+    world: str,
+) -> Option<xb_survival.SurvivalDim> {
+    let trimmed = world.trim()
+    if trimmed.is_empty() {
+        .Some(.Overworld)
+    } else {
+        managed_resolve(srv, trimmed)
+    }
+}
+
+priv fn sync_player_world_for_dim(
+    mut srv: ServerState,
+    conn_raw: u64,
+    dim: xb_survival.SurvivalDim,
+) {
+    let name = canonical_player_world_for_srv_dim(srv, dim)
+    srv.hot_plugins.player_worlds.insert(conn_raw, xb_api.own_str(name))
+}
+
+priv fn is_valid_world_transfer_pose(
+    x: f64,
+    y: f64,
+    z: f64,
+    yaw: f32,
+    pitch: f32,
+) -> bool {
+    is_valid_coord(x) && is_valid_coord(y) && is_valid_coord(z)
+        && is_valid_angle(yaw) && is_valid_angle(pitch)
+}
+
+priv fn player_in_world_dim(srv: ServerState, cid: u64, world: str) -> bool {
+    let .Some(dim) = resolve_managed_world_or_default(srv, world) else {
+        return false
+    }
+    stage10_player_dim(srv.stage10, cid) == dim
+}
+
+priv fn broadcast_dim_packet(
+    mut srv: ServerState,
+    dim: xb_survival.SurvivalDim,
+    packet_id: i32,
+) needs { xb_net.NetTransport } {
+    if srv.play_conns.is_empty() {
+        return
+    }
+    let buf = std.mem.replace(mut srv.tx_buf, std.bytes.Bytes.new())
+    buf.clear()
+    xb_compat.encode_varint(packet_id.cast_unsigned(), mut buf)
+    buf.push_bytes(srv.writer.view_of())
+    let conns = snapshot_play_conns(srv)
+    for i in 0..conns.len() {
+        let cid = conns[i]
+        if stage10_player_dim(srv.stage10, cid) == dim {
+            let _ = send_raw_packet(mut srv, xb_net.ConnId { raw: cid }, buf.view_of())
+        }
+    }
+    srv.tx_buf = move buf
+}
+
+priv fn broadcast_dim_game_event(
+    mut srv: ServerState,
+    dim: xb_survival.SurvivalDim,
+    event: u8,
+    param: f32,
+) needs { xb_net.NetTransport } {
+    srv.writer.clear()
+    xb_proto.GameEvent { event, param }.encode(mut srv.writer)
+    broadcast_dim_packet(mut srv, dim, xb_proto.PLAY_CB_GAME_EVENT)
+}
+
+priv fn send_writer_to_dim(
+    mut srv: ServerState,
+    target_opt: Option<u64>,
+    world: str,
+    packet_id: i32,
+) needs { xb_net.NetTransport } {
+    let .Some(dim) = resolve_managed_world_or_default(srv, world) else {
+        return
+    }
+    match target_opt {
+        .Some(cid) => {
+            if srv.play_conns.contains(cid) && stage10_player_dim(srv.stage10, cid) == dim {
+                let _ = send_packet_from_writer(mut srv, xb_net.ConnId { raw: cid }, packet_id)
+            }
+        },
+        .None => broadcast_dim_packet(mut srv, dim, packet_id),
+    }
+}
+
+priv fn send_display_entity_data(
+    mut srv: ServerState,
+    target_opt: Option<u64>,
+    ent: xb_plugins.HostDisplayEntity,
+) needs { xb_net.NetTransport } {
+    srv.writer.clear()
+    srv.writer.write_varint(ent.entity_id)
+    // Entry 0: META_ENTITY_FLAGS (ser 0 BYTE); 0x40 = glowing
+    srv.writer.write_u8(0u8)
+    srv.writer.write_varint(0)
+    srv.writer.write_u8(if ent.glowing { 0x40u8 } else { 0u8 })
+    // Entry 5: META_NO_GRAVITY (ser 8 BOOLEAN)
+    srv.writer.write_u8(5u8)
+    srv.writer.write_varint(8)
+    srv.writer.write_bool(true)
+    let kind_short = normalize_display_kind(ent.entity_kind)
+    let sc = if ent.scale > 0.0f32 { ent.scale } else { 1.0f32 }
+    let bb = if ent.billboard <= 3u8 { ent.billboard } else { 3u8 }
+    let enc_ok = try {
+        if kind_short == "text_display" {
+            // Entry 12: DATA_SCALE_ID (ser 39 VECTOR3)
+            srv.writer.write_u8(12u8)
+            srv.writer.write_varint(39)
+            srv.writer.write_f32_be(sc)
+            srv.writer.write_f32_be(sc)
+            srv.writer.write_f32_be(sc)
+            // Entry 15: DATA_BILLBOARD (ser 0 BYTE)
+            srv.writer.write_u8(15u8)
+            srv.writer.write_varint(0)
+            srv.writer.write_u8(bb)
+            // Entry 23: DATA_TEXT_ID (ser 5 COMPONENT)
+            srv.writer.write_u8(23u8)
+            srv.writer.write_varint(5)
+            srv.writer.write_nbt_network_tag(xb_proto.styled_text_nbt(ent.text))?
+        } else if kind_short == "item_display" || kind_short == "block_display" {
+            srv.writer.write_u8(12u8)
+            srv.writer.write_varint(39)
+            srv.writer.write_f32_be(sc)
+            srv.writer.write_f32_be(sc)
+            srv.writer.write_f32_be(sc)
+            srv.writer.write_u8(15u8)
+            srv.writer.write_varint(0)
+            srv.writer.write_u8(bb)
+            if !ent.text.is_empty() {
+                srv.writer.write_u8(2u8)
+                srv.writer.write_varint(6)
+                srv.writer.write_bool(true)
+                srv.writer.write_nbt_network_tag(xb_proto.styled_text_nbt(ent.text))?
+                srv.writer.write_u8(3u8)
+                srv.writer.write_varint(8)
+                srv.writer.write_bool(true)
+            }
+        } else if !ent.text.is_empty() {
+            srv.writer.write_u8(2u8)
+            srv.writer.write_varint(6)
+            srv.writer.write_bool(true)
+            srv.writer.write_nbt_network_tag(xb_proto.styled_text_nbt(ent.text))?
+            srv.writer.write_u8(3u8)
+            srv.writer.write_varint(8)
+            srv.writer.write_bool(true)
+        }
+        true
+    } catch {
+        err => {
+            srv.log_line("plugin display entity data encode error: ${std.text.show(err)}")
+            false
+        },
+    }
+    if !enc_ok { return }
+    srv.writer.write_u8(0xFFu8)
+    send_writer_to_dim(mut srv, target_opt, ent.world, xb_proto.PLAY_CB_SET_ENTITY_DATA)
+}
+
+priv fn send_display_spawn_and_meta(
+    mut srv: ServerState,
+    target_opt: Option<u64>,
+    ent: xb_plugins.HostDisplayEntity,
+) needs { xb_net.NetTransport } {
+    let etype = resolve_display_entity_type_id(srv, ent.entity_kind)
+    let y_rot_b = angle_deg_to_u8(ent.yaw)
+    srv.writer.clear()
+    xb_proto.AddEntity {
+        id: ent.entity_id,
+        uuid: xb_proto.Uuid.offline_player("xb_disp:${ent.entity_key}"),
+        entity_type: etype,
+        x: ent.x,
+        y: ent.y,
+        z: ent.z,
+        vx: 0.0,
+        vy: 0.0,
+        vz: 0.0,
+        x_rot: angle_deg_to_u8(ent.pitch),
+        y_rot: y_rot_b,
+        y_head_rot: y_rot_b,
+        data: 0,
+    }.encode(mut srv.writer)
+    send_writer_to_dim(mut srv, target_opt, ent.world, xb_proto.PLAY_CB_ADD_ENTITY)
+    send_display_entity_data(mut srv, target_opt, ent)
+}
+
+priv fn apply_spawn_display_entity(
+    mut srv: ServerState,
+    entity_key: str,
+    entity_kind: str,
+    world: str,
+    x: f64,
+    y: f64,
+    z: f64,
+    yaw: f32,
+    pitch: f32,
+    text: str,
+    scale: f32,
+    billboard: u8,
+    glowing: bool,
+) needs { xb_net.NetTransport } {
+    let eff_world = if world.is_empty() { "world" } else { world }
+    let .Some(disp_dim) = resolve_managed_world_or_default(srv, eff_world) else {
+        srv.log_line("dropped plugin SpawnDisplayEntity: unknown world '$eff_world'")
+        return
+    }
+    let canon_world = xb_api.own_str(managed_name(srv, disp_dim))
+    let eid = match srv.hot_plugins.display_entities.get_view(entity_key) {
+        .Some(existing) => existing.entity_id,
+        .None => alloc_plugin_entity_id(mut srv),
+    }
+    let ent = xb_plugins.HostDisplayEntity {
+        entity_id: eid,
+        entity_key: xb_api.own_str(entity_key),
+        entity_kind: xb_api.own_str(entity_kind),
+        world: move canon_world,
+        x,
+        y,
+        z,
+        yaw,
+        pitch,
+        text: xb_api.own_str(text),
+        scale,
+        billboard,
+        glowing,
+    }
+    srv.hot_plugins.display_id_to_key.insert(eid, xb_api.own_str(entity_key))
+    send_display_spawn_and_meta(mut srv, .None, ent)
+    srv.hot_plugins.display_entities.insert(xb_api.own_str(entity_key), move ent)
+}
+
+priv fn apply_update_display_entity(
+    mut srv: ServerState,
+    entity_key: str,
+    x: f64,
+    y: f64,
+    z: f64,
+    yaw: f32,
+    pitch: f32,
+    text: str,
+    scale: f32,
+    billboard: u8,
+    glowing: bool,
+) needs { xb_net.NetTransport } {
+    let .Some(ent) = srv.hot_plugins.display_entities.remove(entity_key) else { return }
+    let moved = ent.x != x || ent.y != y || ent.z != z || ent.yaw != yaw || ent.pitch != pitch
+    ent.x = x
+    ent.y = y
+    ent.z = z
+    ent.yaw = yaw
+    ent.pitch = pitch
+    ent.text = xb_api.own_str(text)
+    ent.scale = scale
+    ent.billboard = billboard
+    ent.glowing = glowing
+    if moved && !srv.play_conns.is_empty() {
+        srv.writer.clear()
+        xb_proto.TeleportEntity {
+            id: ent.entity_id,
+            change: xb_proto.PositionMoveRotation {
+                x: ent.x,
+                y: ent.y,
+                z: ent.z,
+                dx: 0.0,
+                dy: 0.0,
+                dz: 0.0,
+                y_rot: ent.yaw,
+                x_rot: ent.pitch,
+            },
+            relatives: 0,
+            on_ground: false,
+        }.encode(mut srv.writer)
+        send_writer_to_dim(mut srv, .None, ent.world, xb_proto.PLAY_CB_TELEPORT_ENTITY)
+    }
+    send_display_entity_data(mut srv, .None, ent)
+    srv.hot_plugins.display_entities.insert(xb_api.own_str(entity_key), move ent)
+}
+
+priv fn apply_remove_display_entity(
+    mut srv: ServerState,
+    entity_key: str,
+) needs { xb_net.NetTransport } {
+    let .Some(ent) = srv.hot_plugins.display_entities.remove(entity_key) else { return }
+    let _ = srv.hot_plugins.display_id_to_key.remove(ent.entity_id)
+    if !srv.play_conns.is_empty() {
+        srv.writer.clear()
+        xb_proto.RemoveEntities { entity_ids: [ent.entity_id] }.encode(mut srv.writer)
+        send_writer_to_dim(mut srv, .None, ent.world, xb_proto.PLAY_CB_REMOVE_ENTITIES)
+    }
+}
+
+priv fn host_level_ready_key(name: str) -> str {
+    "host.level.ready.$name"
+}
+
+priv fn set_host_level_ready(mut srv: ServerState, name: str, ready: bool) {
+    let clean = name.trim()
+    if clean.is_empty() {
+        return
+    }
+    let key = host_level_ready_key(clean)
+    if ready {
+        srv.hot_plugins.set_runtime_input("", key, "1")
+    } else {
+        srv.hot_plugins.remove_runtime_input("", key)
+    }
+}
+
+priv fn publish_host_level_ready(
+    mut srv: ServerState,
+    canon: str,
+    full_key: str,
+    clean: str,
+    ready: bool,
+) {
+    if !canon.is_empty() {
+        set_host_level_ready(mut srv, canon, ready)
+    }
+    if !full_key.is_empty() && full_key != canon {
+        set_host_level_ready(mut srv, full_key, ready)
+    }
+    if !clean.is_empty() && clean != canon && clean != full_key {
+        set_host_level_ready(mut srv, clean, ready)
+    }
+}
+
+priv fn apply_plugin_create_world(
+    mut srv: ServerState,
+    name: str,
+    env: str,
+    generator: str,
+    seed: i64,
+) {
+    let clean = name.trim()
+    if clean.is_empty() {
+        srv.log_line("dropped plugin CreateWorld: empty world name")
+        return
+    }
+    let eff_env = if env.trim().is_empty() { "normal" } else { env.trim() }
+    let eff_gen = if generator.trim().is_empty() { "flat" } else { generator.trim() }
+    if ml_normalize_env(eff_env).is_none() || ml_normalize_generator(eff_gen).is_none() {
+        srv.log_line("dropped plugin CreateWorld: unsupported env/generator '$eff_env'/'$eff_gen' for '$clean'")
+        if managed_resolve(srv, clean).is_none() {
+            let (canon, full_key): (str, str) = match ml_normalize_path(clean) {
+                .Some(norm) => if ml_is_builtin_path(norm) { ("", "") } else { (norm.clone(), "minecraft:$norm") },
+                .None => ("", ""),
+            }
+            publish_host_level_ready(mut srv, canon, full_key, clean, false)
+        }
+        return
+    }
+    if managed_create(mut srv, clean, eff_env, eff_gen, seed) {
+        let (canon, full_key): (str, str) = match managed_resolve(srv, clean) {
+            .Some(dim) => (xb_api.own_str(managed_name(srv, dim)), xb_api.own_str(managed_key(srv, dim))),
+            .None => (xb_api.own_str(clean), ""),
+        }
+        if !srv.hot_plugins.managed_worlds.contains(canon) {
+            srv.hot_plugins.managed_worlds.insert(
+                canon.clone(),
+                xb_plugins.HostWorldMeta {
+                    name: canon.clone(),
+                    env: xb_api.own_str(eff_env),
+                    generator: xb_api.own_str(eff_gen),
+                    seed,
+                    gamerules: Map.new(),
+                    day_time: 6000i64,
+                    weather: xb_api.own_str("clear"),
+                    duration_ticks: 0,
+                },
+            )
+        }
+        publish_host_level_ready(mut srv, canon, full_key, clean, true)
+        return
+    }
+    if managed_resolve(srv, clean) is .Some(.Custom(code)) {
+        let canon = xb_api.own_str(managed_name(srv, .Custom(code)))
+        let full_key = xb_api.own_str(managed_key(srv, .Custom(code)))
+        if !srv.hot_plugins.managed_worlds.contains(canon) {
+            if srv.stage10.managed.get_view(code) is .Some(ml) {
+                srv.hot_plugins.managed_worlds.insert(
+                    canon.clone(),
+                    xb_plugins.HostWorldMeta {
+                        name: canon.clone(),
+                        env: xb_api.own_str(ml.env),
+                        generator: xb_api.own_str(ml.generator),
+                        seed: ml.seed,
+                        gamerules: Map.new(),
+                        day_time: 6000i64,
+                        weather: xb_api.own_str("clear"),
+                        duration_ticks: 0,
+                    },
+                )
+            }
+        }
+        publish_host_level_ready(mut srv, canon, full_key, clean, true)
+        return
+    }
+    srv.log_line("dropped plugin CreateWorld: managed_create refused '$clean'")
+    if managed_resolve(srv, clean).is_none() {
+        let (canon, full_key): (str, str) = match ml_normalize_path(clean) {
+            .Some(norm) => if ml_is_builtin_path(norm) { ("", "") } else { (norm.clone(), "minecraft:$norm") },
+            .None => ("", ""),
+        }
+        publish_host_level_ready(mut srv, canon, full_key, clean, false)
+    }
+}
+
+priv fn apply_plugin_unload_world(mut srv: ServerState, name: str) {
+    let clean = name.trim()
+    if clean.is_empty() || is_default_world_name(clean) || ml_builtin_alias(clean).is_some() {
+        return
+    }
+    let resolved = managed_resolve(srv, clean)
+    let (canon, full_key): (str, str) = match resolved {
+        .Some(dim) => (xb_api.own_str(managed_name(srv, dim)), xb_api.own_str(managed_key(srv, dim))),
+        .None => match ml_normalize_path(clean) {
+            .Some(norm) => if ml_is_builtin_path(norm) { ("", "") } else { (norm.clone(), "minecraft:$norm") },
+            .None => ("", ""),
+        },
+    }
+    if !managed_unload(mut srv, clean) {
+        if resolved.is_none() {
+            publish_host_level_ready(mut srv, canon, full_key, clean, false)
+        }
+        return
+    }
+    let _ = srv.hot_plugins.managed_worlds.remove(canon)
+    if canon != clean {
+        let _ = srv.hot_plugins.managed_worlds.remove(clean)
+    }
+    publish_host_level_ready(mut srv, canon, full_key, clean, false)
+}
+
+priv fn parse_gamerule_bool_str(raw: str) -> Option<bool> {
+    if raw == "true" || raw == "1" {
+        return .Some(true)
+    }
+    if raw == "false" || raw == "0" {
+        return .Some(false)
+    }
+    let trimmed = raw.trim()
+    if trimmed == "true" || trimmed == "1" {
+        return .Some(true)
+    }
+    if trimmed == "false" || trimmed == "0" {
+        return .Some(false)
+    }
+    let low = ascii_lower_str(trimmed)
+    if low == "true" || low == "1" {
+        .Some(true)
+    } else if low == "false" || low == "0" {
+        .Some(false)
+    } else {
+        .None
+    }
+}
+
+priv fn lookup_tnt_explodes_in_world(
+    srv: ServerState,
+    world_key: str,
+) -> Option<bool> {
+    let .Some(wm) = srv.hot_plugins.managed_worlds.get_view(world_key) else {
+        return .None
+    }
+    if wm.gamerules.is_empty() {
+        return .None
+    }
+    if wm.gamerules.lookup("tntExplodes") is .Some(v) {
+        return parse_gamerule_bool_str(v)
+    }
+    if wm.gamerules.lookup("tnt_explodes") is .Some(v2) {
+        return parse_gamerule_bool_str(v2)
+    }
+    if wm.gamerules.lookup("minecraft:tnt_explodes") is .Some(v3) {
+        return parse_gamerule_bool_str(v3)
+    }
+    if wm.gamerules.lookup("minecraft:tntExplodes") is .Some(v4) {
+        return parse_gamerule_bool_str(v4)
+    }
+    .None
+}
+
+priv fn lookup_world_tnt_explodes_override(
+    srv: ServerState,
+    dim: xb_survival.SurvivalDim,
+) -> Option<bool> {
+    if srv.hot_plugins.managed_worlds.is_empty() {
+        return .None
+    }
+    match dim {
+        .Overworld => lookup_tnt_explodes_in_world(srv, "world"),
+        .Nether => lookup_tnt_explodes_in_world(srv, "the_nether"),
+        .TheEnd => lookup_tnt_explodes_in_world(srv, "the_end"),
+        .Custom(code) => {
+            if !ml_is_valid_slot_code(code) {
+                return .None
+            }
+            match srv.stage10.managed.get_view(code) {
+                .Some(ml) => lookup_tnt_explodes_in_world(srv, ml.name),
+                .None => .None,
+            }
+        },
+    }
+}
+
+priv fn effective_world_tnt_explodes(srv: ServerState) -> bool {
+    let dim = dim_of_code(srv.active_dim)
+    lookup_world_tnt_explodes_override(srv, dim) ?? srv.stage7.gamerules.tnt_explodes
+}
+
+priv fn lookup_world_immediate_respawn_override(
+    srv: ServerState,
+    dim: xb_survival.SurvivalDim,
+) -> Option<bool> {
+    if srv.hot_plugins.managed_worlds.is_empty() {
+        return .None
+    }
+    let canon = managed_name(srv, dim)
+    if canon.is_empty() {
+        return .None
+    }
+    let .Some(wm) = srv.hot_plugins.managed_worlds.get_view(canon) else {
+        return .None
+    }
+    if wm.gamerules.is_empty() {
+        return .None
+    }
+    if wm.gamerules.lookup("doImmediateRespawn") is .Some(v) {
+        return parse_gamerule_bool_str(v)
+    }
+    if wm.gamerules.lookup("immediate_respawn") is .Some(v2) {
+        return parse_gamerule_bool_str(v2)
+    }
+    if wm.gamerules.lookup("do_immediate_respawn") is .Some(v3) {
+        return parse_gamerule_bool_str(v3)
+    }
+    if wm.gamerules.lookup("minecraft:immediate_respawn") is .Some(v4) {
+        return parse_gamerule_bool_str(v4)
+    }
+    if wm.gamerules.lookup("minecraft:do_immediate_respawn") is .Some(v5) {
+        return parse_gamerule_bool_str(v5)
+    }
+    .None
+}
+
+priv fn effective_world_immediate_respawn(
+    srv: ServerState,
+    dim: xb_survival.SurvivalDim,
+) -> bool {
+    lookup_world_immediate_respawn_override(srv, dim) ?? srv.stage7.gamerules.do_immediate_respawn
+}
+
+/// A global rule change must not overwrite an explicit per-world client setting.
+priv fn broadcast_default_immediate_respawn(mut srv: ServerState) needs { xb_net.NetTransport } {
+    let enabled = srv.stage7.gamerules.do_immediate_respawn
+    let ids = snapshot_play_conns(srv)
+    for i in 0..ids.len() {
+        let dim = stage10_player_dim(srv.stage10, ids[i])
+        if lookup_world_immediate_respawn_override(srv, dim) is .None {
+            send_immediate_respawn_event_to_player(mut srv, ids[i], enabled)
+        }
+    }
+}
+
+priv fn send_immediate_respawn_event_to_player(
+    mut srv: ServerState,
+    target: u64,
+    enabled: bool,
+) needs { xb_net.NetTransport } {
+    if !srv.play_conns.contains(target) {
+        return
+    }
+    srv.writer.clear()
+    xb_proto.GameEvent {
+        event: GAME_EVENT_IMMEDIATE_RESPAWN,
+        param: if enabled { 1.0f32 } else { 0.0f32 },
+    }.encode(mut srv.writer)
+    let _ = send_packet_from_writer(mut srv, xb_net.ConnId { raw: target }, xb_proto.PLAY_CB_GAME_EVENT)
+}
+
+priv fn insert_world_gamerule_aliases(
+    mut gamerules: Map<str, str>,
+    rule_key: str,
+    canonical: str,
+    norm_value: str,
+    is_imm_respawn: bool,
+    is_tnt_explodes: bool,
+    is_spectators_gen: bool,
+    is_natural_regen: bool,
+    is_daylight_cycle: bool,
+    is_weather_cycle: bool,
+    is_mob_spawning: bool,
+) {
+    gamerules.insert(xb_api.own_str(rule_key), norm_value.clone())
+    if canonical != rule_key {
+        gamerules.insert(xb_api.own_str(canonical), norm_value.clone())
+    }
+    if is_imm_respawn {
+        gamerules.insert(xb_api.own_str("immediate_respawn"), norm_value.clone())
+        gamerules.insert(xb_api.own_str("do_immediate_respawn"), norm_value.clone())
+    } else if is_tnt_explodes {
+        gamerules.insert(xb_api.own_str("tntExplodes"), norm_value.clone())
+        gamerules.insert(xb_api.own_str("tnt_explodes"), norm_value.clone())
+    } else if is_spectators_gen {
+        gamerules.insert(xb_api.own_str("spectatorsGenerateChunks"), norm_value.clone())
+        gamerules.insert(xb_api.own_str("spectators_generate_chunks"), norm_value.clone())
+    } else if is_natural_regen {
+        gamerules.insert(xb_api.own_str("naturalRegeneration"), norm_value.clone())
+        gamerules.insert(xb_api.own_str("natural_regeneration"), norm_value.clone())
+        gamerules.insert(xb_api.own_str("natural_health_regeneration"), norm_value.clone())
+    } else if is_daylight_cycle {
+        gamerules.insert(xb_api.own_str("doDaylightCycle"), norm_value.clone())
+        gamerules.insert(xb_api.own_str("do_daylight_cycle"), norm_value.clone())
+        gamerules.insert(xb_api.own_str("advance_time"), norm_value.clone())
+    } else if is_weather_cycle {
+        gamerules.insert(xb_api.own_str("doWeatherCycle"), norm_value.clone())
+        gamerules.insert(xb_api.own_str("do_weather_cycle"), norm_value.clone())
+        gamerules.insert(xb_api.own_str("advance_weather"), norm_value.clone())
+    } else if is_mob_spawning {
+        gamerules.insert(xb_api.own_str("doMobSpawning"), norm_value.clone())
+        gamerules.insert(xb_api.own_str("do_mob_spawning"), norm_value.clone())
+        gamerules.insert(xb_api.own_str("spawn_mobs"), norm_value.clone())
+    }
+}
+
+priv fn remove_world_gamerule_aliases(
+    mut gamerules: Map<str, str>,
+    rule_key: str,
+    canonical: str,
+    is_imm_respawn: bool,
+    is_tnt_explodes: bool,
+    is_spectators_gen: bool,
+    is_natural_regen: bool,
+    is_daylight_cycle: bool,
+    is_weather_cycle: bool,
+    is_mob_spawning: bool,
+) {
+    let _ = gamerules.remove(rule_key)
+    if canonical != rule_key {
+        let _ = gamerules.remove(canonical)
+    }
+    if is_imm_respawn {
+        let _ = gamerules.remove("doImmediateRespawn")
+        let _ = gamerules.remove("immediate_respawn")
+        let _ = gamerules.remove("do_immediate_respawn")
+        let _ = gamerules.remove("minecraft:immediate_respawn")
+        let _ = gamerules.remove("minecraft:do_immediate_respawn")
+        let _ = gamerules.remove("minecraft:doImmediateRespawn")
+    } else if is_tnt_explodes {
+        let _ = gamerules.remove("tntExplodes")
+        let _ = gamerules.remove("tnt_explodes")
+        let _ = gamerules.remove("minecraft:tntExplodes")
+        let _ = gamerules.remove("minecraft:tnt_explodes")
+    } else if is_spectators_gen {
+        let _ = gamerules.remove("spectatorsGenerateChunks")
+        let _ = gamerules.remove("spectators_generate_chunks")
+        let _ = gamerules.remove("minecraft:spectatorsGenerateChunks")
+        let _ = gamerules.remove("minecraft:spectators_generate_chunks")
+    } else if is_natural_regen {
+        let _ = gamerules.remove("naturalRegeneration")
+        let _ = gamerules.remove("natural_regeneration")
+        let _ = gamerules.remove("natural_health_regeneration")
+    } else if is_daylight_cycle {
+        let _ = gamerules.remove("doDaylightCycle")
+        let _ = gamerules.remove("do_daylight_cycle")
+        let _ = gamerules.remove("advance_time")
+    } else if is_weather_cycle {
+        let _ = gamerules.remove("doWeatherCycle")
+        let _ = gamerules.remove("do_weather_cycle")
+        let _ = gamerules.remove("advance_weather")
+    } else if is_mob_spawning {
+        let _ = gamerules.remove("doMobSpawning")
+        let _ = gamerules.remove("do_mob_spawning")
+        let _ = gamerules.remove("spawn_mobs")
+    }
+}
+
+priv fn clear_locator_bar_metadata_shadows(mut srv: ServerState) {
+    if srv.hot_plugins.managed_worlds.is_empty() {
+        return
+    }
+    let wkeys: Vec<str> = []
+    {
+        let kv = srv.hot_plugins.managed_worlds.keys_view()
+        for i in 0..kv.len() {
+            wkeys.push(kv[i].clone())
+        }
+    }
+    for i in 0..wkeys.len() {
+        let wk = wkeys[i].clone()
+        if srv.hot_plugins.managed_worlds.remove(wk) is .Some(wm) {
+            let _ = wm.gamerules.remove("locatorBar")
+            let _ = wm.gamerules.remove("locator_bar")
+            let _ = wm.gamerules.remove("minecraft:locatorBar")
+            let _ = wm.gamerules.remove("minecraft:locator_bar")
+            srv.hot_plugins.managed_worlds.insert(move wk, move wm)
+        }
+    }
+}
+
+priv fn apply_global_locator_bar(
+    mut srv: ServerState,
+    enabled: bool,
+) needs { xb_net.NetTransport } {
+    let prev = srv.stage7.gamerules.locator_bar
+    srv.stage7.gamerules.locator_bar = enabled
+    clear_locator_bar_metadata_shadows(mut srv)
+    if enabled != prev {
+        s8_sync_locator_bar(mut srv, enabled)
+    }
+}
+
+priv fn world_gamerule_value_for_dim(
+    srv: ServerState,
+    dim: xb_survival.SurvivalDim,
+    canonical: str,
+) -> Option<str> {
+    if canonical == "locatorBar" {
+        return .Some(if srv.stage7.gamerules.locator_bar { "true" } else { "false" })
+    }
+    let .Some(def_val) = srv.stage7.gamerules.get_by_name(canonical) else {
+        return .None
+    }
+    let canon_world = managed_name(srv, dim)
+    if canon_world.is_empty() {
+        return .Some(def_val)
+    }
+    if srv.stage7.gamerules.get_bool(canonical) is .Some(def_b) {
+        let eff = if canonical == "tntExplodes" {
+            lookup_world_tnt_explodes_override(srv, dim) ?? def_b
+        } else if canonical == "doImmediateRespawn" {
+            lookup_world_immediate_respawn_override(srv, dim) ?? def_b
+        } else {
+            srv.hot_plugins.world_gamerule_bool(canon_world, canonical, def_b)
+        }
+        return .Some(if eff { "true" } else { "false" })
+    }
+    match srv.hot_plugins.world_gamerule_override(canon_world, canonical) {
+        .Some(ov) => .Some(ov),
+        .None => .Some(def_val),
+    }
+}
+
+/// Stores a per-world gamerule override in `managed_worlds` without mutating
+/// global server defaults (`srv.stage7.gamerules`). An empty `norm_value`
+/// removes the override so `dim` follows the global default again.
+priv fn store_world_gamerule_for_dim(
+    mut srv: ServerState,
+    dim: xb_survival.SurvivalDim,
+    rule_key: str,
+    canonical: str,
+    norm_value: str,
+) -> bool {
+    let canon = xb_api.own_str(managed_name(srv, dim))
+    if canon.is_empty() {
+        return false
+    }
+    let is_imm_respawn = canonical == "doImmediateRespawn"
+    let is_tnt_explodes = canonical == "tntExplodes" || canonical == "tnt_explodes"
+    let is_spectators_gen = canonical == "spectatorsGenerateChunks" || canonical == "spectators_generate_chunks"
+    let is_natural_regen = canonical == "naturalRegeneration"
+    let is_daylight_cycle = canonical == "doDaylightCycle"
+    let is_weather_cycle = canonical == "doWeatherCycle"
+    let is_mob_spawning = canonical == "doMobSpawning"
+    let is_reset = norm_value.trim().is_empty()
+    if srv.hot_plugins.managed_worlds.remove(canon) is .Some(wm) {
+        if is_reset {
+            remove_world_gamerule_aliases(
+                mut wm.gamerules,
+                rule_key,
+                canonical,
+                is_imm_respawn,
+                is_tnt_explodes,
+                is_spectators_gen,
+                is_natural_regen,
+                is_daylight_cycle,
+                is_weather_cycle,
+                is_mob_spawning,
+            )
+        } else {
+            insert_world_gamerule_aliases(
+                mut wm.gamerules,
+                rule_key,
+                canonical,
+                norm_value,
+                is_imm_respawn,
+                is_tnt_explodes,
+                is_spectators_gen,
+                is_natural_regen,
+                is_daylight_cycle,
+                is_weather_cycle,
+                is_mob_spawning,
+            )
+        }
+        srv.hot_plugins.managed_worlds.insert(canon.clone(), move wm)
+        true
+    } else if is_reset {
+        !(dim is .Custom(_))
+    } else if !(dim is .Custom(_)) {
+        let gamerules: Map<str, str> = Map.new()
+        insert_world_gamerule_aliases(
+            mut gamerules,
+            rule_key,
+            canonical,
+            norm_value,
+            is_imm_respawn,
+            is_tnt_explodes,
+            is_spectators_gen,
+            is_natural_regen,
+            is_daylight_cycle,
+            is_weather_cycle,
+            is_mob_spawning,
+        )
+        srv.hot_plugins.managed_worlds.insert(
+            canon.clone(),
+            xb_plugins.HostWorldMeta {
+                name: canon.clone(),
+                env: xb_api.own_str(managed_env(srv, dim)),
+                generator: xb_api.own_str("default"),
+                seed: srv.level_dat.seed,
+                gamerules: move gamerules,
+                day_time: srv.stage7.world_time.day_time,
+                weather: xb_api.own_str("clear"),
+                duration_ticks: 0,
+            },
+        )
+        true
+    } else {
+        false
+    }
+}
+
+priv fn apply_plugin_set_world_gamerule(
+    mut srv: ServerState,
+    world: str,
+    rule: str,
+    value: str,
+) needs { xb_net.NetTransport } {
+    let rule_key = rule.trim()
+    let canonical = xb_rules.normalize_gamerule_name(rule_key)
+    if canonical == "locatorBar" {
+        let .Some(enabled) = parse_gamerule_bool_str(value) else {
+            srv.log_line("dropped plugin SetWorldGamerule: invalid boolean '$value' for '$rule_key'")
+            return
+        }
+        apply_global_locator_bar(mut srv, enabled)
+        return
+    }
+    let .Some(dim) = resolve_managed_world_or_default(srv, world) else {
+        srv.log_line("dropped plugin SetWorldGamerule: unknown world '$world'")
+        return
+    }
+    let is_imm_respawn = canonical == "doImmediateRespawn"
+    let is_known_bool = srv.stage7.gamerules.get_bool(canonical).is_some()
+    let is_known_int = !is_known_bool && srv.stage7.gamerules.get_int(canonical).is_some()
+    let value_trimmed = value.trim()
+    let is_reset = value_trimmed.is_empty()
+    let parsed_bool: Option<bool> = if is_known_bool && !is_reset {
+        parse_gamerule_bool_str(value)
+    } else {
+        .None
+    }
+    if is_known_bool && !is_reset && parsed_bool.is_none() {
+        srv.log_line("dropped plugin SetWorldGamerule: invalid boolean '$value' for '$rule_key'")
+        return
+    }
+    let norm_value = if is_reset {
+        ""
+    } else if parsed_bool is .Some(b) {
+        if b { "true" } else { "false" }
+    } else if is_known_int {
+        let probe = srv.stage7.gamerules
+        match probe.set_by_name(canonical, value.trim()) {
+            .Ok(applied) => applied,
+            .Err(err) => {
+                srv.log_line("dropped plugin SetWorldGamerule: $err")
+                return
+            },
+        }
+    } else {
+        xb_api.own_str(value)
+    }
+    let prev_imm = if is_imm_respawn {
+        effective_world_immediate_respawn(srv, dim)
+    } else {
+        false
+    }
+    let canon = xb_api.own_str(managed_name(srv, dim))
+    let updated_meta = climate_store_gamerule_for_dim(mut srv, dim, rule_key, canonical, norm_value)
+    if !updated_meta {
+        srv.log_line("dropped plugin SetWorldGamerule: no managed metadata for world '$canon'")
+    } else if is_imm_respawn {
+        let next_imm = effective_world_immediate_respawn(srv, dim)
+        if next_imm != prev_imm {
+            broadcast_dim_game_event(
+                mut srv,
+                dim,
+                GAME_EVENT_IMMEDIATE_RESPAWN,
+                if next_imm { 1.0f32 } else { 0.0f32 },
+            )
+        }
+    }
+}
+
+priv fn apply_plugin_set_world_time_weather(
+    mut srv: ServerState,
+    world: str,
+    day_time: i64,
+    weather: str,
+    duration_ticks: i32,
+) needs { xb_net.NetTransport } {
+    if day_time < 0i64 {
+        climate_apply_plugin_world_update(mut srv, world, day_time, weather, duration_ticks)
+        return
+    }
+    let .Some(dim) = resolve_managed_world_or_default(srv, world) else {
+        climate_apply_plugin_world_update(mut srv, world, day_time, weather, duration_ticks)
+        return
+    }
+    let canon = xb_api.own_str(managed_name(srv, dim))
+    let is_primary = dim == .Overworld
+    let prev_day_time = world_climate_time_for_dim(srv, dim).0
+    if !weather.trim().is_empty() {
+        climate_apply_plugin_world_update(mut srv, world, -1i64, weather, duration_ticks)
+    }
+    if srv.hot_plugins.managed_worlds.remove(canon) is .Some(wm) {
+        wm.day_time = day_time
+        srv.hot_plugins.managed_worlds.insert(canon.clone(), move wm)
+    } else if !(dim is .Custom(_)) && !canon.is_empty() {
+        srv.hot_plugins.managed_worlds.insert(
+            canon.clone(),
+            xb_plugins.HostWorldMeta {
+                name: canon.clone(),
+                env: xb_api.own_str(managed_env(srv, dim)),
+                generator: xb_api.own_str("default"),
+                seed: srv.level_dat.seed,
+                gamerules: Map.new(),
+                day_time,
+                weather: xb_api.own_str("clear"),
+                duration_ticks: 0,
+            },
+        )
+    }
+    if is_primary {
+        srv.stage7.world_time.day_time = day_time
+        if day_time != prev_day_time {
+            world_climate_broadcast_default_time(mut srv)
+        }
+    } else if world_climate_time_for_dim(srv, dim).0 != prev_day_time {
+        world_climate_broadcast_dim_time(mut srv, dim)
+    }
+}
+
+priv fn clamp_surface_coord(v: f64) -> f64 {
+    let lim = SURFACE_WORLD_BORDER_LIM.to_f64()
+    if v < -lim {
+        -lim
+    } else if v > lim {
+        lim
+    } else {
+        v
+    }
+}
+
+priv fn clamp_surface_block_coord(v: i32) -> i32 {
+    if v < -SURFACE_WORLD_BORDER_LIM {
+        -SURFACE_WORLD_BORDER_LIM
+    } else if v > SURFACE_WORLD_BORDER_LIM {
+        SURFACE_WORLD_BORDER_LIM
+    } else {
+        v
+    }
+}
+
+priv fn is_unsafe_surface_hazard_name(bname: str) -> bool {
+    bname == "minecraft:water"
+        || bname == "minecraft:lava"
+        || bname == "minecraft:powder_snow"
+        || bname == "minecraft:fire"
+        || bname == "minecraft:soul_fire"
+        || bname == "minecraft:magma_block"
+        || bname == "minecraft:campfire"
+        || bname == "minecraft:soul_campfire"
+        || bname == "minecraft:cactus"
+        || bname == "minecraft:sweet_berry_bush"
+        || bname == "minecraft:wither_rose"
+}
+
+priv fn is_lethal_surface_block(srv: ServerState, state_id: u32) -> bool {
+    if state_id == 0u32 {
+        return false
+    }
+    let meta = srv.stage6.blocks.meta(state_id)
+    if meta.kind == xb_blocks.BlockKind.Lava || meta.kind == xb_blocks.BlockKind.Fire {
+        return true
+    }
+    let fs = srv.stage6.fluids.table.fluid_of(state_id)
+    if fs.kind == xb_fluids.FluidKind.Lava {
+        return true
+    }
+    let bname = s6_block_name_for_state(srv, state_id)
+    bname == "minecraft:lava"
+        || bname == "minecraft:fire"
+        || bname == "minecraft:soul_fire"
+        || bname == "minecraft:magma_block"
+        || bname == "minecraft:campfire"
+        || bname == "minecraft:soul_campfire"
+        || bname == "minecraft:cactus"
+        || bname == "minecraft:powder_snow"
+        || bname == "minecraft:sweet_berry_bush"
+        || bname == "minecraft:wither_rose"
+}
+
+priv fn is_safe_surface_support(srv: ServerState, state_id: u32) -> bool {
+    if state_id == 0u32 {
+        return false
+    }
+    let meta = srv.stage6.blocks.meta(state_id)
+    if meta.is_air
+        || meta.liquid
+        || !meta.solid_support
+        || meta.kind == xb_blocks.BlockKind.Water
+        || meta.kind == xb_blocks.BlockKind.Lava
+        || meta.kind == xb_blocks.BlockKind.Fire
+    {
+        return false
+    }
+    let fs = srv.stage6.fluids.table.fluid_of(state_id)
+    if fs.kind != xb_fluids.FluidKind.Empty {
+        return false
+    }
+    if srv.block_registry is .Some(reg) {
+        if reg.state_by_id(state_id) is .Some(srec) {
+            if !srec.blocks_motion {
+                return false
+            }
+        }
+    }
+    let bname = s6_block_name_for_state(srv, state_id)
+    !is_unsafe_surface_hazard_name(bname)
+}
+
+priv fn is_clear_surface_body_block(srv: ServerState, state_id: u32) -> bool {
+    if state_id == 0u32 {
+        return true
+    }
+    let meta = srv.stage6.blocks.meta(state_id)
+    if meta.is_air {
+        return true
+    }
+    if meta.liquid
+        || meta.solid_support
+        || meta.occludes
+        || !meta.replaceable
+        || meta.kind == xb_blocks.BlockKind.Water
+        || meta.kind == xb_blocks.BlockKind.Lava
+        || meta.kind == xb_blocks.BlockKind.Fire
+    {
+        return false
+    }
+    let fs = srv.stage6.fluids.table.fluid_of(state_id)
+    if fs.kind != xb_fluids.FluidKind.Empty || fs.waterlogged {
+        return false
+    }
+    if srv.block_registry is .Some(reg) {
+        if reg.state_by_id(state_id) is .Some(srec) {
+            if srec.blocks_motion {
+                return false
+            }
+        }
+    }
+    let bname = s6_block_name_for_state(srv, state_id)
+    !is_unsafe_surface_hazard_name(bname)
+        && bname != "minecraft:cobweb"
+        && bname != "minecraft:nether_portal"
+        && bname != "minecraft:end_portal"
+}
+
+priv fn column_motion_blocking_top(col: xb_world_core.ChunkColumn, lx: u64, lz: u64) -> i32 {
+    if col.motion_blocking.get_offset(lx, lz) != 0u32 {
+        return col.motion_blocking.first_available(lx, lz)
+    }
+    let nsec = col.sections.len()
+    loop (si_plus_1: u64 = nsec) {
+        if si_plus_1 == 0u64 {
+            break col.min_y
+        }
+        let si = si_plus_1 - 1u64
+        if !col.sections[si].has_only_air() {
+            let found_y: Option<i32> = .None
+            loop (ly_plus_1: u64 = 16u64) {
+                if ly_plus_1 == 0u64 {
+                    break
+                }
+                let ly = ly_plus_1 - 1u64
+                if col.sections[si].get_block(lx, ly, lz) != 0u32 {
+                    found_y = .Some(col.min_y + (si * 16u64 + ly).to_i32() + 1)
+                    break
+                }
+                continue(ly)
+            }
+            if found_y is .Some(top_y) {
+                break top_y
+            }
+        }
+        continue(si)
+    }
+}
+
+priv fn dim_chunk_surface_info(
+    srv: ServerState,
+    dim: xb_survival.SurvivalDim,
+    bx: i32,
+    bz: i32,
+) -> Option<(i32, i32, i32)> {
+    let code = ml_dim_code(dim)
+    let cpos = xb_math.BlockPos.new(bx, 0, bz).chunk_pos()
+    let lx = (bx & 15).to_u64()
+    let lz = (bz & 15).to_u64()
+    if code == srv.active_dim {
+        let .Some(col) = srv.world.get_chunk_view(cpos) else { return .None }
+        return .Some((col.min_y, col.max_y(), column_motion_blocking_top(col, lx, lz)))
+    }
+    let slot = if code == 0u8 { srv.active_dim } else { code }
+    if slot == 1u8 {
+        let .Some(col) = srv.stage10.nether_world.get_chunk_view(cpos) else { return .None }
+        .Some((col.min_y, col.max_y(), column_motion_blocking_top(col, lx, lz)))
+    } else if slot == 2u8 {
+        let .Some(col) = srv.stage10.end_world.get_chunk_view(cpos) else { return .None }
+        .Some((col.min_y, col.max_y(), column_motion_blocking_top(col, lx, lz)))
+    } else if slot >= MANAGED_SLOT_MIN {
+        let .Some(ml) = srv.stage10.managed.get_view(slot) else { return .None }
+        let .Some(col) = ml.world.get_chunk_view(cpos) else { return .None }
+        .Some((col.min_y, col.max_y(), column_motion_blocking_top(col, lx, lz)))
+    } else {
+        .None
+    }
+}
+
+priv fn surface_headroom_limit(is_nether: bool, ceiling: i32) -> i32 {
+    let c2 = ceiling - 2
+    if is_nether && c2 > SURFACE_NETHER_HEADROOM_CAP {
+        SURFACE_NETHER_HEADROOM_CAP
+    } else {
+        c2
+    }
+}
+
+priv fn is_safe_surface_stand(
+    srv: ServerState,
+    code: u8,
+    bx: i32,
+    y: i32,
+    bz: i32,
+) -> bool {
+    let below = dim_get_block(srv, code, xb_math.BlockPos.new(bx, y - 1, bz))
+    if !is_safe_surface_support(srv, below) {
+        return false
+    }
+    let feet = dim_get_block(srv, code, xb_math.BlockPos.new(bx, y, bz))
+    if !is_clear_surface_body_block(srv, feet) {
+        return false
+    }
+    let head = dim_get_block(srv, code, xb_math.BlockPos.new(bx, y + 1, bz))
+    is_clear_surface_body_block(srv, head)
+}
+
+priv fn column_safe_surface_y(
+    srv: ServerState,
+    dim: xb_survival.SurvivalDim,
+    bx: i32,
+    bz: i32,
+) -> Option<i32> {
+    let .Some((floor, ceiling, top_avail)) = dim_chunk_surface_info(srv, dim, bx, bz) else {
+        return .None
+    }
+    if top_avail <= floor {
+        return .None
+    }
+    let is_nether = managed_env(srv, dim) == "nether"
+    let min_stand = floor + 1
+    let headroom_limit = surface_headroom_limit(is_nether, ceiling)
+    if headroom_limit < min_stand {
+        return .None
+    }
+    let code = ml_dim_code(dim)
+    let start_y = if top_avail < headroom_limit { top_avail } else { headroom_limit }
+    if !is_nether && top_avail <= headroom_limit && is_safe_surface_stand(srv, code, bx, top_avail, bz) {
+        return .Some(top_avail)
+    }
+    loop (y: i32 = start_y) {
+        if y < min_stand {
+            break .None
+        }
+        if is_safe_surface_stand(srv, code, bx, y, bz) {
+            break .Some(y)
+        }
+        continue(y - 1)
+    }
+}
+
+priv fn column_non_lethal_surface_fallback_y(
+    srv: ServerState,
+    dim: xb_survival.SurvivalDim,
+    bx: i32,
+    bz: i32,
+) -> Option<i32> {
+    let .Some((floor, ceiling, top_avail)) = dim_chunk_surface_info(srv, dim, bx, bz) else {
+        return .None
+    }
+    let is_nether = managed_env(srv, dim) == "nether"
+    let min_stand = floor + 1
+    let headroom_limit = surface_headroom_limit(is_nether, ceiling)
+    if top_avail < min_stand || top_avail > headroom_limit {
+        return .None
+    }
+    let code = ml_dim_code(dim)
+    let below = dim_get_block(srv, code, xb_math.BlockPos.new(bx, top_avail - 1, bz))
+    if below == 0u32 || is_lethal_surface_block(srv, below) {
+        return .None
+    }
+    let feet = dim_get_block(srv, code, xb_math.BlockPos.new(bx, top_avail, bz))
+    let head = dim_get_block(srv, code, xb_math.BlockPos.new(bx, top_avail + 1, bz))
+    if is_clear_surface_body_block(srv, feet) && is_clear_surface_body_block(srv, head) {
+        .Some(top_avail)
+    } else {
+        .None
+    }
+}
+
+priv fn insert_generated_overworld_chunk_no_fs(
+    mut srv: ServerState,
+    pos: xb_math.ChunkPos,
+    move gc: xb_worldgen.GeneratedChunk,
+) {
+    let meta = s9_compute_meta_from_generated(gc)
+    live_record_origin_spawn_y(mut srv.stage9, pos, gc.surface_y)
+    s9_trim_generated_block_palettes(mut gc.chunk)
+    let item_reg_view: Option<view xb_data.ItemRegistry> = match srv.item_registry {
+        .Some(ir) => .Some(ir),
+        .None => .None,
+    }
+    s9_populate_chest_markers(
+        mut srv.stage6,
+        srv.stage7.loot_reg,
+        item_reg_view,
+        srv.stage9.seed,
+        gc.chest_markers.view_of(),
+    )
+    srv.stage9.chunk_meta.insert(pos.pack_long(), meta)
+    let col = move gc.chunk
+    s9_remap_chunk_biomes(mut col, srv.gen_biome_ids.view_of())
+    srv.world.insert_chunk(move col)
+    s9_preindex_chunk_tracking(mut srv, pos)
+}
+
+priv fn generate_overworld_chunk_no_fs(
+    mut srv: ServerState,
+    pos: xb_math.ChunkPos,
+) -> bool {
+    if !srv.stage9.boot_results.is_empty() {
+        if srv.stage9.boot_results.remove(pos.pack_long()) is .Some(prep) {
+            return s9_apply_prepared_chunk(mut srv, pos, move prep)
+        }
+    }
+    if srv.stage9.vanilla_gen.is_some() {
+        let vg_held = std.mem.replace(mut srv.stage9.vanilla_gen, .None)
+        if vg_held is .Some(vgen) {
+            let scratch = xb_worldgen.VanillaChunkScratch.new(vgen.data)
+            let gc = vgen.generate_chunk_with_scratch(mut scratch, pos.x, pos.z)
+            srv.stage9.vanilla_gen = .Some(move vgen)
+            insert_generated_overworld_chunk_no_fs(mut srv, pos, move gc)
+            return true
+        }
+    }
+    if srv.stage9.gen is .Some(gen) {
+        let gc = xb_worldgen.generate_chunk(gen, pos.x, pos.z)
+        insert_generated_overworld_chunk_no_fs(mut srv, pos, move gc)
+        return true
+    }
+    false
+}
+
+priv fn ensure_overworld_chunk_no_fs(mut srv: ServerState, pos: xb_math.ChunkPos) -> bool {
+    let resume = dim_suspend(mut srv)
+    if srv.world.contains_chunk(pos) {
+        dim_resume(mut srv, resume)
+        return true
+    }
+    if srv.anvil.is_some() {
+        dim_resume(mut srv, resume)
+        return false
+    }
+    let (restored, restored_light) = persistence_restore_chunk_memory(mut srv, .Overworld, pos)
+    if !restored {
+        if srv.stage9.enabled {
+            let generated = generate_overworld_chunk_no_fs(mut srv, pos)
+            if generated && srv.stage7.gamerules.do_mob_spawning {
+                srv.stage8.nat_generated.push(pos.pack_long())
+            }
+        }
+        if !srv.world.contains_chunk(pos) {
+            let _ = srv.world.get_or_generate_flat(pos, srv.flat_spec)
+        }
+    }
+    if !restored_light {
+        s9_init_light(mut srv, pos)
+    }
+    srv.block_mutation_epoch += 1u64
+    srv.tickets.mark_loaded(pos, false)
+    let _ = srv.chunk_cache.remove(pos.pack_long())
+    game_event_index_chunk(mut srv, pos)
+    let _ = srv.light.take_dirty_chunks()
+    dim_resume(mut srv, resume)
+    dim_has_chunk(srv, 0u8, pos)
+}
+
+priv fn ensure_dim_chunk_no_fs(
+    mut srv: ServerState,
+    dim: xb_survival.SurvivalDim,
+    pos: xb_math.ChunkPos,
+) -> bool {
+    let code = ml_dim_code(dim)
+    if code == 0u8 {
+        return ensure_overworld_chunk_no_fs(mut srv, pos)
+    }
+    if code >= MANAGED_SLOT_MIN {
+        return ml_ensure_chunk_no_fs(mut srv, code, pos)
+    }
+    if dim_has_chunk(srv, code, pos) {
+        return true
+    }
+    if srv.anvil.is_some() {
+        return false
+    }
+    let resume = dim_suspend(mut srv)
+    let (restored, _) = persistence_restore_chunk_memory(mut srv, dim, pos)
+    if !restored {
+        if srv.block_registry.is_none() {
+            if code == 1u8 {
+                s10_ensure_nether_chunk(mut srv.stage10, pos)
+            } else {
+                s10_ensure_end_chunk(mut srv.stage10, pos)
+            }
+        } else if dim_enter(mut srv, dim) {
+            dim_generate_chunk(mut srv, code, pos)
+            dim_leave(mut srv)
+        }
+    }
+    if dim_has_chunk(srv, code, pos) && dim_enter(mut srv, dim) {
+        game_event_index_chunk(mut srv, pos)
+        dim_leave(mut srv)
+    }
+    dim_resume(mut srv, resume)
+    dim_has_chunk(srv, code, pos)
+}
+
+priv fn ensure_dim_chunk_fs(
+    mut srv: ServerState,
+    dim: xb_survival.SurvivalDim,
+    pos: xb_math.ChunkPos,
+) -> bool needs { std.sys.Fs, xb_net.NetTransport } {
+    let code = ml_dim_code(dim)
+    if code == 0u8 {
+        let resume = dim_suspend(mut srv)
+        ensure_chunk_loaded(mut srv, pos)
+        let ok = srv.world.contains_chunk(pos)
+        dim_resume(mut srv, resume)
+        return ok
+    }
+    dim_ensure_chunk(mut srv, code, pos)
+    dim_has_chunk(srv, code, pos)
+}
+
+priv fn resolve_surface_target_no_fs(
+    mut srv: ServerState,
+    dim: xb_survival.SurvivalDim,
+    tx: f64,
+    tz: f64,
+) -> Option<(f64, f64, f64)> {
+    let bx = clamp_surface_block_coord(floor_to_i32(tx))
+    let bz = clamp_surface_block_coord(floor_to_i32(tz))
+    let cpos = xb_math.BlockPos.new(bx, 0, bz).chunk_pos()
+    if !ensure_dim_chunk_no_fs(mut srv, dim, cpos) {
+        return .None
+    }
+    if column_safe_surface_y(srv, dim, bx, bz) is .Some(sy) {
+        return .Some((tx, sy.to_f64(), tz))
+    }
+    let code = ml_dim_code(dim)
+    let radii: [i32; 5] = [1, 2, 4, 8, 16]
+    let dirs: [(i32, i32); 8] = [(1, 0), (0, 1), (-1, 0), (0, -1), (1, 1), (-1, 1), (-1, -1), (1, -1)]
+    let extra_loads: u64 = 0u64
+    let failed_chunks: Vec<i64> = []
+    for ri in 0..5 {
+        let rad = radii[ri]
+        for di in 0..8 {
+            let (dx, dz) = dirs[di]
+            let nx = clamp_surface_block_coord(bx + rad * dx)
+            let nz = clamp_surface_block_coord(bz + rad * dz)
+            if nx == bx && nz == bz {
+                continue
+            }
+            let ncpos = xb_math.BlockPos.new(nx, 0, nz).chunk_pos()
+            if !dim_has_chunk(srv, code, ncpos) {
+                let nkey = ncpos.pack_long()
+                if extra_loads >= SURFACE_MAX_FALLBACK_CHUNKS || failed_chunks.contains(nkey) {
+                    continue
+                }
+                extra_loads += 1u64
+                if !ensure_dim_chunk_no_fs(mut srv, dim, ncpos) {
+                    failed_chunks.push(nkey)
+                    continue
+                }
+            }
+            if column_safe_surface_y(srv, dim, nx, nz) is .Some(fy) {
+                return .Some((nx.to_f64() + 0.5, fy.to_f64(), nz.to_f64() + 0.5))
+            }
+        }
+    }
+    match column_non_lethal_surface_fallback_y(srv, dim, bx, bz) {
+        .Some(wy) => .Some((tx, wy.to_f64(), tz)),
+        .None => .None,
+    }
+}
+
+priv fn resolve_surface_target_fs(
+    mut srv: ServerState,
+    dim: xb_survival.SurvivalDim,
+    tx: f64,
+    tz: f64,
+) -> Option<(f64, f64, f64)> needs { std.sys.Fs, xb_net.NetTransport } {
+    let bx = clamp_surface_block_coord(floor_to_i32(tx))
+    let bz = clamp_surface_block_coord(floor_to_i32(tz))
+    let cpos = xb_math.BlockPos.new(bx, 0, bz).chunk_pos()
+    if !ensure_dim_chunk_fs(mut srv, dim, cpos) {
+        return .None
+    }
+    if column_safe_surface_y(srv, dim, bx, bz) is .Some(sy) {
+        return .Some((tx, sy.to_f64(), tz))
+    }
+    let code = ml_dim_code(dim)
+    let radii: [i32; 5] = [1, 2, 4, 8, 16]
+    let dirs: [(i32, i32); 8] = [(1, 0), (0, 1), (-1, 0), (0, -1), (1, 1), (-1, 1), (-1, -1), (1, -1)]
+    let extra_loads: u64 = 0u64
+    let failed_chunks: Vec<i64> = []
+    for ri in 0..5 {
+        let rad = radii[ri]
+        for di in 0..8 {
+            let (dx, dz) = dirs[di]
+            let nx = clamp_surface_block_coord(bx + rad * dx)
+            let nz = clamp_surface_block_coord(bz + rad * dz)
+            if nx == bx && nz == bz {
+                continue
+            }
+            let ncpos = xb_math.BlockPos.new(nx, 0, nz).chunk_pos()
+            if !dim_has_chunk(srv, code, ncpos) {
+                let nkey = ncpos.pack_long()
+                if extra_loads >= SURFACE_MAX_FALLBACK_CHUNKS || failed_chunks.contains(nkey) {
+                    continue
+                }
+                extra_loads += 1u64
+                if !ensure_dim_chunk_fs(mut srv, dim, ncpos) {
+                    failed_chunks.push(nkey)
+                    continue
+                }
+            }
+            if column_safe_surface_y(srv, dim, nx, nz) is .Some(fy) {
+                return .Some((nx.to_f64() + 0.5, fy.to_f64(), nz.to_f64() + 0.5))
+            }
+        }
+    }
+    match column_non_lethal_surface_fallback_y(srv, dim, bx, bz) {
+        .Some(wy) => .Some((tx, wy.to_f64(), tz)),
+        .None => .None,
+    }
+}
+
+/// Teleports `target` to a verified safe surface position in `world` near `(x, z)`
+/// with two clear blocks above non-hazardous support (falling back to a bounded
+/// nearby ring, or a non-lethal clear surface on ocean-only terrain). Preserves
+/// explicit `(x, z)` when in bounds and safe. Defers disk-backed unloaded chunks
+/// to `drain_teleport_dimension_op` so region reads run with `std.sys.Fs` first.
+pub fn apply_plugin_teleport_surface(
+    mut srv: ServerState,
+    target: u64,
+    world: str,
+    x: f64,
+    z: f64,
+    yaw: f32,
+    pitch: f32,
+) needs { xb_net.NetTransport } {
+    let .Some(to_dim) = resolve_managed_world_or_default(srv, world) else {
+        srv.log_line("dropped plugin TeleportSurface: unknown world '$world'")
+        return
+    }
+    if !is_valid_coord(x) || !is_valid_coord(z) || !is_valid_angle(yaw) || !is_valid_angle(pitch) {
+        srv.log_line("dropped plugin TeleportSurface: invalid coordinates or angles")
+        return
+    }
+    if !srv.sessions.contains(target) {
+        return
+    }
+    let tx = clamp_surface_coord(x)
+    let tz = clamp_surface_coord(z)
+    let eff_pitch = clamp_player_pitch(pitch)
+    let bx = floor_to_i32(tx)
+    let bz = floor_to_i32(tz)
+    let cpos = xb_math.BlockPos.new(bx, 0, bz).chunk_pos()
+    let code = ml_dim_code(to_dim)
+    let cur_dim = stage10_player_dim(srv.stage10, target)
+    let defer_surface = (!dim_has_chunk(srv, code, cpos) && srv.anvil.is_some())
+        || !srv.world_edits.is_empty()
+        || (to_dim == cur_dim && to_dim != .Overworld)
+    if defer_surface {
+        if srv.pending_console_cmds.len() < MAX_PENDING_CONSOLE_CMDS {
+            srv.pending_console_cmds.push(.TeleportDimension {
+                target,
+                dim: to_dim,
+                x: tx,
+                y: SURFACE_RESOLVE_SENTINEL_Y,
+                z: tz,
+                yaw,
+                pitch: eff_pitch,
+            })
+        } else {
+            srv.log_line("dropped plugin TeleportSurface deferred transfer: console command queue full")
+        }
+        return
+    }
+    let .Some((dest_x, dest_y, dest_z)) = resolve_surface_target_no_fs(mut srv, to_dim, tx, tz) else {
+        if srv.anvil.is_some() {
+            if srv.pending_console_cmds.len() < MAX_PENDING_CONSOLE_CMDS {
+                srv.pending_console_cmds.push(.TeleportDimension {
+                    target,
+                    dim: to_dim,
+                    x: tx,
+                    y: SURFACE_RESOLVE_SENTINEL_Y,
+                    z: tz,
+                    yaw,
+                    pitch: eff_pitch,
+                })
+            } else {
+                srv.log_line("dropped plugin TeleportSurface deferred transfer: console command queue full")
+            }
+        } else {
+            let key = xb_api.own_str(managed_key(srv, to_dim))
+            srv.log_line("plugin TeleportSurface found no safe surface for conn=$target dim=$key at ($tx,$tz)")
+        }
+        return
+    }
+    if to_dim != cur_dim || to_dim != .Overworld || !srv.world_edits.is_empty() {
+        if srv.pending_console_cmds.len() < MAX_PENDING_CONSOLE_CMDS {
+            srv.pending_console_cmds.push(.TeleportDimension {
+                target,
+                dim: to_dim,
+                x: dest_x,
+                y: dest_y,
+                z: dest_z,
+                yaw,
+                pitch: eff_pitch,
+            })
+        } else {
+            srv.log_line("dropped plugin TeleportSurface transfer: console command queue full")
+        }
+    } else {
+        sync_player_world_for_dim(mut srv, target, to_dim)
+        teleport_player_raw(mut srv, target, dest_x, dest_y, dest_z, yaw, eff_pitch)
+    }
+}
+
+priv fn apply_plugin_teleport_world(
+    mut srv: ServerState,
+    target: u64,
+    world: str,
+    x: f64,
+    y: f64,
+    z: f64,
+    yaw: f32,
+    pitch: f32,
+) needs { xb_net.NetTransport } {
+    let .Some(to_dim) = resolve_managed_world_or_default(srv, world) else {
+        srv.log_line("dropped plugin TeleportWorld: unknown world '$world'")
+        return
+    }
+    if !is_valid_world_transfer_pose(x, y, z, yaw, pitch) {
+        srv.log_line("dropped plugin TeleportWorld transfer: invalid coordinates or angles")
+        return
+    }
+    if !srv.sessions.contains(target) {
+        return
+    }
+    let cur_dim = stage10_player_dim(srv.stage10, target)
+    // Defer cross-dim, non-Overworld, and post-WorldEdit teleports so edits flush first
+    // and `drain_teleport_dimension_op` updates `dim_streamer` instead of `s10_reset_streamer_center`.
+    if to_dim != cur_dim || to_dim != .Overworld || !srv.world_edits.is_empty() {
+        if srv.pending_console_cmds.len() < MAX_PENDING_CONSOLE_CMDS {
+            srv.pending_console_cmds.push(.TeleportDimension {
+                target,
+                dim: to_dim,
+                x,
+                y,
+                z,
+                yaw,
+                pitch,
+            })
+        } else {
+            srv.log_line("dropped plugin TeleportWorld transfer: console command queue full")
+        }
+    } else {
+        sync_player_world_for_dim(mut srv, target, to_dim)
+        teleport_player_raw(mut srv, target, x, y, z, yaw, pitch)
+    }
+}
+
+priv fn drain_teleport_dimension_op(
+    mut srv: ServerState,
+    target: u64,
+    dim: xb_survival.SurvivalDim,
+    x: f64,
+    y: f64,
+    z: f64,
+    yaw: f32,
+    pitch: f32,
+) needs { std.sys.Fs, xb_net.NetTransport, xb_plugins.HotLoader } {
+    if !srv.sessions.contains(target) {
+        return
+    }
+    let dest_x = x
+    let dest_y = y
+    let dest_z = z
+    let eff_pitch = pitch
+    if y == SURFACE_RESOLVE_SENTINEL_Y {
+        if !is_valid_coord(x) || !is_valid_coord(z) || !is_valid_angle(yaw) || !is_valid_angle(pitch) {
+            return
+        }
+        if dim is .Custom(code) {
+            if code < MANAGED_SLOT_MIN || !srv.stage10.managed.contains(code) {
+                srv.log_line("dropped plugin TeleportSurface: custom dimension slot $code unavailable")
+                return
+            }
+        }
+        let tx = clamp_surface_coord(x)
+        let tz = clamp_surface_coord(z)
+        eff_pitch = clamp_player_pitch(pitch)
+        let .Some((sx, sy, sz)) = resolve_surface_target_fs(mut srv, dim, tx, tz) else {
+            let key = xb_api.own_str(managed_key(srv, dim))
+            srv.log_line("plugin TeleportSurface found no safe surface for conn=$target dim=$key at ($tx,$tz)")
+            return
+        }
+        dest_x = sx
+        dest_y = sy
+        dest_z = sz
+    } else if !is_valid_world_transfer_pose(dest_x, dest_y, dest_z, yaw, eff_pitch) {
+        return
+    }
+    let same_dim = stage10_player_dim(srv.stage10, target) == dim
+    if managed_transfer(mut srv, target, dim, dest_x, dest_y, dest_z, yaw, eff_pitch) {
+        if srv.sessions.remove(target) is .Some(s) {
+            s.last_plugin_move_x = dest_x
+            s.last_plugin_move_y = dest_y
+            s.last_plugin_move_z = dest_z
+            srv.sessions.insert(target, move s)
+        }
+        sync_player_world_for_dim(mut srv, target, dim)
+        if same_dim && dim != .Overworld {
+            let code = ml_dim_code(dim)
+            if srv.stage10.dim_streamer.get_player_view(target).is_none() {
+                s10_send_dim_chunks(mut srv, xb_net.ConnId { raw: target }, dim, dest_x, dest_z)
+            } else {
+                let _ = dim_stream_player(mut srv, target, code, 1u64)
+            }
+        }
+        refresh_plugin_actor_if_loaded(mut srv, target)
+    } else {
+        let key = xb_api.own_str(managed_key(srv, dim))
+        srv.log_line("plugin TeleportWorld transfer failed for conn=$target dim=$key")
+    }
+}
+
+priv fn apply_pending_structures(
+    mut srv: ServerState,
+) needs { std.sys.Fs, xb_net.NetTransport } {
+    if srv.hot_plugins.pending_structures.is_empty() {
+        return
+    }
+    let structs = std.mem.replace(mut srv.hot_plugins.pending_structures, [])
+    for si in 0..structs.len() {
+        let ps = structs[si]
+        if resolve_managed_world_or_default(srv, ps.world).is_none() {
+            srv.log_line("[plugin-structure] unknown world '${ps.world}'")
+            continue
+        }
+        let srep = plugin_place_structure(mut srv, ps.world, ps.structure_id, ps.x, ps.y, ps.z, ps.rotation)
+        srv.log_line("[plugin-structure] $srep")
+    }
+}
+
+priv fn apply_plugin_regen_region(
+    mut srv: ServerState,
+    world: str,
+    x1: i32,
+    y1: i32,
+    z1: i32,
+    x2: i32,
+    y2: i32,
+    z2: i32,
+    seed_or_fill: str,
+) needs { xb_net.NetTransport } {
+    if resolve_managed_world_or_default(srv, world).is_none() {
+        srv.log_line("[plugin-regen] unknown world '$world'")
+        return
+    }
+    let rep = plugin_regen_region(mut srv, world, x1, y1, z1, x2, y2, z2, seed_or_fill)
+    srv.log_line("[plugin-regen] $rep")
+}
+
+priv fn format_xworlds_reply(srv: ServerState) -> str {
+    let keys = managed_key_list(srv)
+    let parts: Vec<str> = Vec.with_capacity(keys.len())
+    for i in 0..keys.len() {
+        let key = keys[i]
+        let short_name = match managed_resolve(srv, key) {
+            .Some(dim) => xb_api.own_str(managed_name(srv, dim)),
+            .None => xb_api.own_str(key),
+        }
+        match srv.hot_plugins.managed_worlds.get_view(short_name) {
+            .Some(w) => {
+                parts.push("$key(name=$short_name,env=${w.env},gen=${w.generator},time=${w.day_time},weather=${w.weather},rules=${w.gamerules.len()})")
+            },
+            .None => {
+                parts.push("$key(name=$short_name)")
+            },
+        }
+    }
+    "worlds=${parts.len()}: ${std.text.join(parts, "; ")}"
+}
+
+priv fn is_protected_chest_destination(srv: ServerState, state_id: u32) -> bool {
+    if state_id == 0u32 {
+        return false
+    }
+    let bname = s6_block_name_for_state(srv, state_id)
+    bname == "minecraft:bedrock"
+        || bname == "minecraft:barrier"
+        || bname == "minecraft:end_portal_frame"
+        || bname == "minecraft:end_portal"
+        || bname == "minecraft:end_gateway"
+        || bname == "minecraft:command_block"
+        || bname == "minecraft:repeating_command_block"
+        || bname == "minecraft:chain_command_block"
+        || bname == "minecraft:structure_block"
+        || bname == "minecraft:jigsaw"
+        || bname == "minecraft:light"
+}
+
+priv fn ensure_chest_block_at(
+    mut srv: ServerState,
+    pos: xb_math.BlockPos,
+) -> bool needs { xb_net.NetTransport } {
+    let already_container = match srv.stage6.block_entities.get_view(pos) {
+        .Some(.Chest(_)) | .Some(.Barrel(_)) | .Some(.ShulkerBox(_)) => true,
+        _ => false,
+    }
+    if already_container {
+        return true
+    }
+    let old = srv.world.get_block(pos)
+    if is_protected_chest_destination(srv, old) {
+        return false
+    }
+    let chest_state = match s7_resolve_block_spec(srv, "minecraft:chest") {
+        .Some((_, st)) => st,
+        .None => 0u32,
+    }
+    if chest_state != 0u32 {
+        let _ = srv.world.set_block_checked(pos, chest_state)
+        srv.light.on_block_changed(srv.world, pos, old, chest_state)
+        s6_send_block_update(mut srv, pos, chest_state)
+    }
+    srv.stage6.block_entities.insert(pos, xb_block_entities.BlockEntity.Chest(xb_block_entities.ContainerBe.new()))
+    stage6_mark_chunk_dirty(mut srv, pos.chunk_pos())
+    stage6_broadcast_be_at(mut srv, pos)
+    true
+}
+
+priv fn insert_stacks_into_single_chest(
+    mut srv: ServerState,
+    pos: xb_math.BlockPos,
+    move stacks: Vec<xb_menu.ItemStack>,
+) -> Vec<xb_menu.ItemStack> needs { xb_net.NetTransport } {
+    if !ensure_chest_block_at(mut srv, pos) {
+        return stacks
+    }
+    let leftover: Vec<xb_menu.ItemStack> = []
+    let .Some(owned) = srv.stage6.block_entities.remove(pos) else {
+        return stacks
+    }
+    match move owned {
+        .Chest(c) => {
+            for elem in move stacks {
+                if xb_menu.is_empty(elem) {
+                    continue
+                }
+                let free_idx: Option<u64> = for si in 0..c.slots.len() {
+                    if xb_menu.is_empty(c.slots[si]) {
+                        break .Some(si)
+                    }
+                } else {
+                    .None
+                }
+                if free_idx is .Some(fs) {
+                    c.slots[fs] = move elem
+                } else {
+                    leftover.push(move elem)
+                }
+            }
+            srv.stage6.block_entities.insert(pos, xb_block_entities.BlockEntity.Chest(move c))
+        },
+        .Barrel(c) => {
+            for elem in move stacks {
+                if xb_menu.is_empty(elem) {
+                    continue
+                }
+                let free_idx: Option<u64> = for si in 0..c.slots.len() {
+                    if xb_menu.is_empty(c.slots[si]) {
+                        break .Some(si)
+                    }
+                } else {
+                    .None
+                }
+                if free_idx is .Some(fs) {
+                    c.slots[fs] = move elem
+                } else {
+                    leftover.push(move elem)
+                }
+            }
+            srv.stage6.block_entities.insert(pos, xb_block_entities.BlockEntity.Barrel(move c))
+        },
+        .ShulkerBox(c) => {
+            for elem in move stacks {
+                if xb_menu.is_empty(elem) {
+                    continue
+                }
+                let free_idx: Option<u64> = for si in 0..c.slots.len() {
+                    if xb_menu.is_empty(c.slots[si]) {
+                        break .Some(si)
+                    }
+                } else {
+                    .None
+                }
+                if free_idx is .Some(fs) {
+                    c.slots[fs] = move elem
+                } else {
+                    leftover.push(move elem)
+                }
+            }
+            srv.stage6.block_entities.insert(pos, xb_block_entities.BlockEntity.ShulkerBox(move c))
+        },
+        other => {
+            srv.stage6.block_entities.insert(pos, move other)
+            return stacks
+        },
+    }
+    srv.stage6.block_entities.content_revision += 1u64
+    stage6_mark_chunk_dirty(mut srv, pos.chunk_pos())
+    stage6_broadcast_be_at(mut srv, pos)
+    leftover
+}
+
+priv fn deposit_stacks_into_chest(
+    mut srv: ServerState,
+    cx: i32,
+    cy: i32,
+    cz: i32,
+    move stacks: Vec<xb_menu.ItemStack>,
+) -> Vec<xb_menu.ItemStack> needs { xb_net.NetTransport } {
+    if stacks.is_empty() {
+        return []
+    }
+    let pos1 = xb_math.BlockPos.new(cx, cy, cz)
+    let rem = insert_stacks_into_single_chest(mut srv, pos1, move stacks)
+    if rem.is_empty() {
+        return []
+    }
+    let pos2 = xb_math.BlockPos.new(cx + 1, cy, cz)
+    insert_stacks_into_single_chest(mut srv, pos2, move rem)
+}
+
+priv fn parse_container_loot_spec(
+    srv: ServerState,
+    spec: str,
+) -> Vec<(Option<u64>, xb_menu.ItemStack)> {
+    let out: Vec<(Option<u64>, xb_menu.ItemStack)> = []
+    let parts = spec.split(";")
+    for i in 0..parts.len() {
+        let p = parts[i].trim()
+        if p.is_empty() {
+            continue
+        }
+        let fields = p.split(":")
+        let n = fields.len()
+        let explicit_slot: Option<u64> = .None
+        let item_name = ""
+        let count: u8 = 1u8
+        if n == 1u64 {
+            item_name = fields[0].trim()
+        } else if n == 2u64 {
+            match parse_u64_safe(fields[1].trim()) {
+                .Some(c) => {
+                    item_name = fields[0].trim()
+                    count = if c == 0u64 { 1u8 } else if c > 64u64 { 64u8 } else { c.to_u8() }
+                },
+                .None => {
+                    item_name = p
+                },
+            }
+        } else if n == 3u64 {
+            if parse_u64_safe(fields[0].trim()) is .Some(sl) {
+                explicit_slot = .Some(sl)
+                item_name = fields[1].trim()
+                if parse_u64_safe(fields[2].trim()) is .Some(c) {
+                    count = if c == 0u64 { 1u8 } else if c > 64u64 { 64u8 } else { c.to_u8() }
+                }
+            } else {
+                item_name = "${fields[0].trim()}:${fields[1].trim()}"
+                if parse_u64_safe(fields[2].trim()) is .Some(c) {
+                    count = if c == 0u64 { 1u8 } else if c > 64u64 { 64u8 } else { c.to_u8() }
+                }
+            }
+        } else {
+            if parse_u64_safe(fields[0].trim()) is .Some(sl) {
+                explicit_slot = .Some(sl)
+                item_name = "${fields[1].trim()}:${fields[2].trim()}"
+                if parse_u64_safe(fields[n - 1u64].trim()) is .Some(c) {
+                    count = if c == 0u64 { 1u8 } else if c > 64u64 { 64u8 } else { c.to_u8() }
+                }
+            } else {
+                item_name = "${fields[0].trim()}:${fields[1].trim()}"
+                if parse_u64_safe(fields[n - 1u64].trim()) is .Some(c) {
+                    count = if c == 0u64 { 1u8 } else if c > 64u64 { 64u8 } else { c.to_u8() }
+                }
+            }
+        }
+        if !item_name.is_empty() {
+            if new_item_stack_by_name(srv, item_name, count) is .Some(st) {
+                if !xb_menu.is_empty(st) {
+                    out.push((explicit_slot, move st))
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn place_container_loot_action(
+    mut srv: ServerState,
+    world: str,
+    x: i32,
+    y: i32,
+    z: i32,
+    items_spec: str,
+) needs { xb_net.NetTransport } {
+    let .Some(dim) = resolve_managed_world_or_default(srv, world) else {
+        srv.log_line("dropped plugin PlaceContainerLoot: unknown world '$world'")
+        return
+    }
+    let entered = dim_enter(mut srv, dim)
+    let pos = xb_math.BlockPos.new(x, y, z)
+    ensure_chunk_loaded_no_fs(mut srv, pos.chunk_pos())
+    if !ensure_chest_block_at(mut srv, pos) {
+        if entered {
+            dim_leave(mut srv)
+        }
+        return
+    }
+    let parsed = parse_container_loot_spec(srv, items_spec)
+    if !parsed.is_empty() {
+        if srv.stage6.block_entities.remove(pos) is .Some(owned) {
+            match move owned {
+                .Chest(c) => {
+                    for pair in move parsed {
+                        let (slot_opt, st) = pair
+                        if slot_opt is .Some(si) && si < c.slots.len() {
+                            c.slots[si] = move st
+                        } else {
+                            for fi in 0..c.slots.len() {
+                                if xb_menu.is_empty(c.slots[fi]) {
+                                    c.slots[fi] = move st
+                                    break
+                                }
+                            }
+                        }
+                    }
+                    srv.stage6.block_entities.insert(pos, xb_block_entities.BlockEntity.Chest(move c))
+                },
+                .Barrel(c) => {
+                    for pair in move parsed {
+                        let (slot_opt, st) = pair
+                        if slot_opt is .Some(si) && si < c.slots.len() {
+                            c.slots[si] = move st
+                        } else {
+                            for fi in 0..c.slots.len() {
+                                if xb_menu.is_empty(c.slots[fi]) {
+                                    c.slots[fi] = move st
+                                    break
+                                }
+                            }
+                        }
+                    }
+                    srv.stage6.block_entities.insert(pos, xb_block_entities.BlockEntity.Barrel(move c))
+                },
+                other => {
+                    srv.stage6.block_entities.insert(pos, move other)
+                },
+            }
+            srv.stage6.block_entities.content_revision += 1u64
+            stage6_mark_chunk_dirty(mut srv, pos.chunk_pos())
+            stage6_broadcast_be_at(mut srv, pos)
+        }
+    }
+    if entered {
+        dim_leave(mut srv)
+    }
+}
+
+priv fn ensure_chunk_loaded_no_fs(mut srv: ServerState, cpos: xb_math.ChunkPos) {
+    if !srv.world.contains_chunk(cpos) {
+        let col = xb_world_core.generate_flat_chunk(cpos, srv.flat_spec)
+        srv.world.insert_chunk(move col)
+    }
+}

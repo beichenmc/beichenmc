@@ -1,0 +1,162 @@
+/// Authoritative MC 26.4.1 tree ground-placement rules, decorator parameter
+/// resolution, direction sampling, and solid-render approximation helpers
+/// shared by `tree_decorators.blood` and deterministic tests.
+/// Pure package (`caps: []`).
+namespace xb_worldgen
+
+/// True iff `boxes` is exactly the unit cube `[0, 0, 0]..[1, 1, 1]`.
+pub fn tg_is_unit_cube_boxes(boxes: [xb_data.BlockBox]) -> bool {
+    if boxes.len() != 1u64 {
+        return false
+    }
+    let b0 = boxes[0]
+    b0.min_x == 0.0
+        && b0.min_y == 0.0
+        && b0.min_z == 0.0
+        && b0.max_x == 1.0
+        && b0.max_y == 1.0
+        && b0.max_z == 1.0
+}
+
+/// Checks `BlockBehaviour.BlockStateBase.isSolidRender` for `PlaceOnGroundDecorator`.
+/// Uses `occludes`, non-air/non-liquid, non-special, non-leaf, and full unit-cube
+/// collision shape (plus `mud`/`soul_sand`, whose occlusion shapes remain full cubes).
+/// Note: `xb_data.BlockStateRecord` does not yet parse the `solid_render` column
+/// already present in `data/blocks.json`.
+pub fn tg_is_solid_render(r: Region3x3, state: u32) -> bool {
+    if r.resolver.registry is .Some(reg) {
+        if reg.state_by_id(state) is .Some(sr) {
+            if !sr.occludes || sr.is_air || sr.liquid {
+                return false
+            }
+            if reg.special_shape(state) != xb_data.SHAPE_SPECIAL_NONE {
+                return false
+            }
+            if reg.block_by_id(sr.block_id) is .Some(b) {
+                if b.name.ends_with("_leaves") {
+                    return false
+                }
+                if b.name == "minecraft:mud" || b.name == "minecraft:soul_sand" {
+                    return true
+                }
+                if b.name == "minecraft:snow" {
+                    if reg.state_props(state) is .Some(props) {
+                        for i in 0u64..props.len() {
+                            if props[i].0 == "layers" {
+                                return props[i].1 == "8"
+                            }
+                        }
+                    }
+                    return false
+                }
+            }
+            return tg_is_unit_cube_boxes(reg.collision_boxes(state))
+        }
+    }
+    r.is_solid_state(state) && !r.is_leaf_state(state)
+}
+
+/// Resolves `PlaceOnGroundDecorator` `(tries, radius, height)` honoring parsed
+/// JSON values from `TreeDecoratorDef` and falling back to codec defaults
+/// `(128, 2, 1)` only for legacy structs without extra fields populated.
+pub fn tg_place_on_ground_params(dec: TreeDecoratorDef) -> (u64, i32, i32) {
+    if dec.has_extra_fields || dec.tries != 0 || dec.radius != 0 || dec.height != 0 {
+        let tries = if dec.tries > 0 { dec.tries.to_u64() } else { 0u64 }
+        (tries, dec.radius, dec.height)
+    } else {
+        (128u64, 2, 1)
+    }
+}
+
+/// Computes the inclusive `PlaceOnGroundDecorator` sampling bounding box
+/// `(bb_min_x, bb_max_x, bb_min_y, bb_max_y, bb_min_z, bb_max_z)` from the
+/// lowest-Y positions in `positions`.
+pub fn tg_ground_bbox(
+    positions: [xb_math.BlockPos],
+    radius: i32,
+    height: i32,
+) -> (i32, i32, i32, i32, i32, i32) {
+    let min_y = positions[0].y
+    let min_x = positions[0].x
+    let max_x = positions[0].x
+    let min_z = positions[0].z
+    let max_z = positions[0].z
+    for pi in 0u64..positions.len() {
+        let p = positions[pi]
+        if p.y == min_y {
+            if p.x < min_x { min_x = p.x }
+            if p.x > max_x { max_x = p.x }
+            if p.z < min_z { min_z = p.z }
+            if p.z > max_z { max_z = p.z }
+        }
+    }
+    (
+        min_x - radius,
+        max_x + radius,
+        min_y - height,
+        min_y + height,
+        min_z - radius,
+        max_z + radius,
+    )
+}
+
+/// Matches `PlaceOnGroundDecorator.attemptToPlaceBlockAbove`: the cell above
+/// `(px, py, pz)` must be air or vine, `(px, py, pz)` must satisfy `isSolidRender`,
+/// and `MOTION_BLOCKING_NO_LEAVES` at `(px, pz)` must be `<= py + 1`.
+pub fn tg_place_on_ground_can_place(r: Region3x3, px: i32, py: i32, pz: i32) -> bool {
+    let above_st = r.get_block(px, py + 1, pz)
+    let above_ok = r.resolver.is_air(above_st) || td_is_vine_state(r, above_st)
+    above_ok
+        && tg_is_solid_render(r, r.get_block(px, py, pz))
+        && r.get_heightmap(.MotionBlockingNoLeaves, px, pz) <= py + 1
+}
+
+/// Resolves `AttachedToLeavesDecorator` `(exclusion_xz, exclusion_y,
+/// required_empty_blocks, use_dec_dirs)` honoring parsed JSON fields and
+/// keeping mangrove defaults `(1, 0, 2, false)` only for legacy structs.
+pub fn tg_attached_to_leaves_params(dec: TreeDecoratorDef) -> (i32, i32, i32, bool) {
+    if dec.has_extra_fields {
+        (dec.exclusion_radius_xz, dec.exclusion_radius_y, dec.required_empty_blocks, true)
+    } else if dec.exclusion_radius_xz == 0
+        && dec.exclusion_radius_y == 0
+        && dec.required_empty_blocks == 0
+        && dec.dir_count == 0u8 {
+        (1, 0, 2, false)
+    } else {
+        (dec.exclusion_radius_xz, dec.exclusion_radius_y, dec.required_empty_blocks, dec.dir_count > 0u8)
+    }
+}
+
+/// Samples a `Direction` ordinal (`0=D, 1=U, 2=N, 3=S, 4=W, 5=E`) from
+/// `dec.directions` in exact JSON order, consuming `next_int_bounded(dir_count)`.
+/// Returns `.None` when `use_dec_dirs` is true and `dir_count == 0`.
+pub fn tg_pick_decorator_dir(
+    dec: TreeDecoratorDef,
+    use_dec_dirs: bool,
+    fallback_horiz: bool,
+    mut rng: xb_rng.WorldgenRandom,
+) -> Option<i32> {
+    if use_dec_dirs {
+        if dec.dir_count == 0u8 {
+            return .None
+        }
+        let di = rng.next_int_bounded(dec.dir_count.to_i32()).to_u64()
+        let code = dec.direction_at(di) ?? 0u8
+        .Some(code.to_i32())
+    } else if fallback_horiz {
+        .Some(td_horiz_to_val(rng.next_int_bounded(4)))
+    } else {
+        let _ = rng.next_int_bounded(1)
+        .Some(0)
+    }
+}
+
+/// Resolves `PaleMossDecorator` `(ground_probability, trunk_probability,
+/// leaves_probability)` honoring parsed JSON fields.
+pub fn tg_pale_moss_probs(dec: TreeDecoratorDef) -> (f32, f32, f32) {
+    if dec.has_extra_fields || dec.trunk_probability != 0.0f32 || dec.ground_probability != 0.0f32 {
+        (dec.ground_probability, dec.trunk_probability, dec.probability)
+    } else {
+        (dec.probability, dec.probability, dec.probability)
+    }
+}

@@ -1,0 +1,117 @@
+/// Scoped per-world and default climate action helpers for `xb_server`.
+namespace xb_server
+
+/// Stores a per-world gamerule override in `dim` and broadcasts `SetTime` strictly
+/// to `dim` when the effective daylight-cycle rate changes.
+priv fn climate_store_gamerule_for_dim(
+    mut srv: ServerState,
+    dim: xb_survival.SurvivalDim,
+    rule_key: str,
+    canonical: str,
+    norm_value: str,
+) -> bool needs { xb_net.NetTransport } {
+    let is_daylight = canonical == "doDaylightCycle"
+    let prev_daylight = if is_daylight {
+        world_climate_daylight_cycle(srv, dim)
+    } else {
+        false
+    }
+    let updated = store_world_gamerule_for_dim(mut srv, dim, rule_key, canonical, norm_value)
+    if updated && is_daylight && world_climate_daylight_cycle(srv, dim) != prev_daylight {
+        world_climate_broadcast_dim_time(mut srv, dim)
+    }
+    updated
+}
+
+/// Applies a plugin `SetWorldTimeWeather` update and broadcasts the authoritative
+/// time or weather state to the affected dimension(s) without redundant repeats.
+priv fn climate_apply_plugin_world_update(
+    mut srv: ServerState,
+    world: str,
+    day_time: i64,
+    weather: str,
+    duration_ticks: i32,
+) needs { xb_net.NetTransport } {
+    let .Some(dim) = resolve_managed_world_or_default(srv, world) else {
+        srv.log_line("dropped plugin SetWorldTimeWeather: unknown world '$world'")
+        return
+    }
+    let canon = xb_api.own_str(managed_name(srv, dim))
+    let is_primary = dim == .Overworld
+    let dur = if duration_ticks <= 0 { 6000 } else { duration_ticks }
+    let has_time = day_time >= 0i64
+    let norm_time = if has_time { xb_rules.normalize_day_time(day_time) } else { 0i64 }
+    let wtrim = weather.trim()
+    let wlow = if wtrim.is_empty() { "" } else { ascii_lower_str(wtrim) }
+    let has_weather = wlow == "clear" || wlow == "rain" || wlow == "thunder"
+    if !wtrim.is_empty() && !has_weather {
+        srv.log_line("dropped plugin SetWorldTimeWeather: invalid weather '$weather' for '$world'")
+    }
+    if !has_time && !has_weather {
+        return
+    }
+    let prev_day_time = if has_time { world_climate_time_for_dim(srv, dim).0 } else { 0i64 }
+    let prev_weather = world_climate_weather_for_dim(srv, dim)
+    if srv.hot_plugins.managed_worlds.remove(canon) is .Some(wm) {
+        if has_time {
+            wm.day_time = norm_time
+        }
+        if has_weather {
+            wm.weather = xb_api.own_str(wlow)
+            wm.duration_ticks = dur
+        }
+        srv.hot_plugins.managed_worlds.insert(canon.clone(), move wm)
+    } else if !(dim is .Custom(_)) && !canon.is_empty() {
+        srv.hot_plugins.managed_worlds.insert(
+            canon.clone(),
+            xb_plugins.HostWorldMeta {
+                name: canon.clone(),
+                env: xb_api.own_str(managed_env(srv, dim)),
+                generator: xb_api.own_str("default"),
+                seed: srv.level_dat.seed,
+                gamerules: Map.new(),
+                day_time: if has_time { norm_time } else { srv.stage7.world_time.day_time },
+                weather: if has_weather { xb_api.own_str(wlow) } else { xb_api.own_str("clear") },
+                duration_ticks: if has_weather { dur } else { 0 },
+            },
+        )
+    }
+    if has_time {
+        if is_primary {
+            srv.stage7.world_time.day_time = norm_time
+            if norm_time != prev_day_time {
+                world_climate_broadcast_default_time(mut srv)
+            }
+        } else if world_climate_time_for_dim(srv, dim).0 != prev_day_time {
+            world_climate_broadcast_dim_time(mut srv, dim)
+        }
+    }
+    if has_weather {
+        if is_primary {
+            let prev_raining = srv.stage7.weather.raining
+            let prev_thundering = srv.stage7.weather.thundering
+            if wlow == "clear" {
+                srv.stage7.weather.set_clear(dur)
+            } else if wlow == "rain" {
+                srv.stage7.weather.set_rain(dur)
+            } else {
+                srv.stage7.weather.set_thunder(dur)
+            }
+            let now_raining = srv.stage7.weather.raining
+            let now_thundering = srv.stage7.weather.thundering
+            let cur_weather = world_climate_weather_for_dim(srv, dim)
+            let changed = prev_raining != now_raining
+                || prev_thundering != now_thundering
+                || !world_climate_same_weather(prev_weather, cur_weather)
+            if changed {
+                world_climate_broadcast_default_weather(mut srv)
+                srv.stage7.weather.sent_raining = now_raining
+            }
+        } else {
+            let cur_weather = world_climate_weather_for_dim(srv, dim)
+            if !world_climate_same_weather(prev_weather, cur_weather) {
+                world_climate_broadcast_dim_weather(mut srv, dim)
+            }
+        }
+    }
+}

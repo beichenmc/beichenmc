@@ -1,0 +1,552 @@
+/// Focused tests for active proxy ownership, announced root exposure,
+/// completion gating, and stale-grant handling aligned with Rust `beichen-proxy`.
+namespace xb_proxy_core
+
+test "help, list, and disabled-bans kick stay backend-owned while glist and hub/server stay preserved" {
+    let multi_no_bans = parse_config_text("bind = \"127.0.0.1:25577\"\n[servers]\nlobby = \"127.0.0.1:25566\"\nuhc = \"127.0.0.1:25567\"\ntry = [\"lobby\", \"uhc\"]\n[bans]\nenabled = false\n", "/tmp")
+    let multi_bans = parse_config_text("bind = \"127.0.0.1:25577\"\n[servers]\nlobby = \"127.0.0.1:25566\"\nuhc = \"127.0.0.1:25567\"\ntry = [\"lobby\", \"uhc\"]\n[bans]\nenabled = true\n", "/tmp")
+    let single_no_bans = parse_config_text("bind = \"127.0.0.1:25577\"\n[servers]\nuhc = \"127.0.0.1:25567\"\ntry = [\"uhc\"]\n[bans]\nenabled = false\n", "/tmp")
+
+    assert !is_active_proxy_command(multi_bans, "", "uhc", "help")
+    assert !is_active_proxy_command(multi_bans, "", "uhc", "minecraft:help")
+    assert !is_active_proxy_command(multi_bans, "", "uhc", "list")
+    assert !is_active_proxy_command(multi_bans, "", "uhc", "minecraft:list")
+    assert is_active_proxy_command(multi_bans, "", "uhc", "glist")
+    assert is_active_proxy_command(multi_no_bans, "", "uhc", "glist")
+
+    assert !is_active_proxy_command(multi_no_bans, "", "uhc", "kick")
+    assert !is_active_proxy_command(single_no_bans, "", "uhc", "kick")
+    assert is_active_proxy_command(multi_bans, "", "uhc", "kick")
+    assert is_active_proxy_command(multi_no_bans, "", "uhc", "alts")
+
+    assert is_active_proxy_command(multi_no_bans, "", "uhc", "server")
+    assert is_active_proxy_command(multi_no_bans, "", "uhc", "hub")
+    assert is_active_proxy_command(multi_no_bans, "", "uhc", "lobby")
+    assert !is_active_proxy_command(multi_no_bans, "", "lobby", "hub")
+    assert !is_active_proxy_command(multi_no_bans, "", "lobby", "lobby")
+    assert !is_active_proxy_command(single_no_bans, "", "uhc", "hub")
+    assert !is_active_proxy_command(single_no_bans, "", "uhc", "lobby")
+
+    let perms = xb_proxy_addons.PermissionStore.from_json(true, "{\"default_group\":\"default\",\"groups\":{\"default\":[\"beichen.proxy.hub\",\"beichen.proxy.glist\"],\"staff\":[\"group:default\",\"beichen.mod.kick\"]},\"users\":{\"Mod\":[\"group:staff\"]}}")
+    let (hide_nb, add_nb) = proxy_command_lists_for(perms, multi_no_bans, "", "uhc", "Mod")
+    assert !list_contains_ci(hide_nb.view_of(), "help")
+    assert !list_contains_ci(add_nb.view_of(), "help")
+    assert !list_contains_ci(hide_nb.view_of(), "list")
+    assert !list_contains_ci(add_nb.view_of(), "list")
+    assert !list_contains_ci(hide_nb.view_of(), "kick")
+    assert !list_contains_ci(add_nb.view_of(), "kick")
+    assert list_contains_ci(add_nb.view_of(), "hub")
+    assert list_contains_ci(add_nb.view_of(), "glist")
+    assert list_contains_ci(hide_nb.view_of(), "server")
+
+    let (hide_b, add_b) = proxy_command_lists_for(perms, multi_bans, "", "uhc", "Mod")
+    assert list_contains_ci(add_b.view_of(), "kick")
+    assert !list_contains_ci(hide_b.view_of(), "help")
+    assert !list_contains_ci(hide_b.view_of(), "list")
+}
+
+test "announced_proxy_command_roots exposes skin without granting denied or stale roots" {
+    let cfg_multi = parse_config_text("bind = \"127.0.0.1:25577\"\n[servers]\nlobby = \"127.0.0.1:25566\"\nuhc = \"127.0.0.1:25567\"\ntry = [\"lobby\", \"uhc\"]\n[bans]\nenabled = true\n", "/tmp")
+    let disabled = xb_proxy_addons.PermissionStore.empty(false, "default")
+    let dis_roots = announced_proxy_command_roots(disabled, cfg_multi, "", "uhc", "Anyone")
+    assert dis_roots.len() == 1u64 && dis_roots[0] == "skin"
+    assert !proxy_command_allowed_for(disabled, cfg_multi, "", "uhc", "Anyone", "skin")
+
+    let perms = xb_proxy_addons.PermissionStore.from_json(true, "{\"default_group\":\"default\",\"groups\":{\"default\":[\"beichen.proxy.hub\"]},\"users\":{\"HubOnly\":[\"group:default\"],\"NoSkin\":[\"group:default\",\"-beichen.proxy.skin\"],\"NoProxyWild\":[\"-beichen.proxy.*\"]}}")
+    let hub_roots = announced_proxy_command_roots(perms, cfg_multi, "", "uhc", "HubOnly")
+    assert list_contains_ci(hub_roots.view_of(), "hub")
+    assert list_contains_ci(hub_roots.view_of(), "lobby")
+    assert list_contains_ci(hub_roots.view_of(), "skin")
+    assert !list_contains_ci(hub_roots.view_of(), "server")
+    assert !list_contains_ci(hub_roots.view_of(), "glist")
+    assert !list_contains_ci(hub_roots.view_of(), "help")
+    assert !list_contains_ci(hub_roots.view_of(), "list")
+    assert !list_contains_ci(hub_roots.view_of(), "kick")
+
+    let on_hub_roots = announced_proxy_command_roots(perms, cfg_multi, "", "lobby", "HubOnly")
+    assert !list_contains_ci(on_hub_roots.view_of(), "hub")
+    assert !list_contains_ci(on_hub_roots.view_of(), "lobby")
+    assert list_contains_ci(on_hub_roots.view_of(), "skin")
+
+    let no_skin_roots = announced_proxy_command_roots(perms, cfg_multi, "", "uhc", "NoSkin")
+    assert !list_contains_ci(no_skin_roots.view_of(), "skin")
+    assert list_contains_ci(no_skin_roots.view_of(), "hub")
+
+    let no_wild_roots = announced_proxy_command_roots(perms, cfg_multi, "", "uhc", "NoProxyWild")
+    assert !list_contains_ci(no_wild_roots.view_of(), "skin")
+}
+
+test "complete_proxy_command_for passes backend roots through and gates proxy player lists" {
+    let cfg_no_bans = parse_config_text("bind = \"127.0.0.1:25577\"\n[servers]\nlobby = \"127.0.0.1:25566\"\nuhc = \"127.0.0.1:25567\"\ntry = [\"lobby\", \"uhc\"]\n[bans]\nenabled = false\n", "/tmp")
+    let cfg_bans = parse_config_text("bind = \"127.0.0.1:25577\"\n[servers]\nlobby = \"127.0.0.1:25566\"\nuhc = \"127.0.0.1:25567\"\ntry = [\"lobby\", \"uhc\"]\n[bans]\nenabled = true\n", "/tmp")
+    let perms = xb_proxy_addons.PermissionStore.from_json(true, "{\"default_group\":\"default\",\"groups\":{\"default\":[\"beichen.proxy.glist\"]},\"users\":{\"Plain\":[\"group:default\"],\"Kicker\":[\"group:default\",\"beichen.mod.kick\",\"beichen.proxy.skin\"]}}")
+    let online: Vec<str> = ["Alice", "Bob"]
+
+    assert complete_proxy_command_for(perms, cfg_no_bans, "", "uhc", "Plain", online.view_of(), "/help ") is .None
+    assert complete_proxy_command_for(perms, cfg_no_bans, "", "uhc", "Plain", online.view_of(), "/list ") is .None
+    assert complete_proxy_command_for(perms, cfg_no_bans, "", "uhc", "Plain", online.view_of(), "/minecraft:list ") is .None
+    assert complete_proxy_command_for(perms, cfg_no_bans, "", "uhc", "Plain", online.view_of(), "/kick ") is .None
+    assert !suggestion_needs_players(perms, cfg_no_bans, "", "uhc", "Kicker", "/kick ")
+    assert !suggestion_needs_players(perms, cfg_bans, "", "uhc", "Plain", "/skin ")
+
+    let .Some((sk_s, sk_l, sk_items)) = complete_proxy_command_for(perms, cfg_bans, "", "uhc", "Plain", online.view_of(), "/skin ") else {
+        assert false
+        return
+    }
+    assert sk_s == 6 && sk_l == 0 && sk_items.len() == 0u64
+
+    let .Some((_, _, gl_items)) = complete_proxy_command_for(perms, cfg_no_bans, "", "uhc", "Plain", online.view_of(), "/glist ") else {
+        assert false
+        return
+    }
+    assert gl_items.len() == 3u64 && gl_items[0] == "all" && gl_items[1] == "lobby" && gl_items[2] == "uhc"
+
+    assert suggestion_needs_players(perms, cfg_bans, "", "uhc", "Kicker", "/kick ")
+    let .Some((_, _, k_items)) = complete_proxy_command_for(perms, cfg_bans, "", "uhc", "Kicker", online.view_of(), "/kick A") else {
+        assert false
+        return
+    }
+    assert k_items.len() == 1u64 && k_items[0] == "Alice"
+}
+
+test "session_commands enforce effective_plhide groups, namespaces, revoke, bypass, and caller context" {
+    let cfg = parse_config_text("bind = \"127.0.0.1:25577\"\n[servers]\nlobby = \"127.0.0.1:25566\"\nuhc = \"127.0.0.1:25567\"\ntry = [\"lobby\", \"uhc\"]\n[bans]\nenabled = true\n[plhide]\nenabled = true\nmode = \"blacklist\"\ncommands = [\"alert\"]\nbypass-permission = \"beichen.plhide.bypass\"\n", "/tmp")
+    cfg.plhide_groups.insert("low", xb_proxy_addons.PlHideGroupRule { mode: "whitelist", commands: ["glist", "hub"] })
+    cfg.plhide_groups.insert("parent", xb_proxy_addons.PlHideGroupRule { mode: "blacklist", commands: ["server", "minecraft:kick", "proxy reload"] })
+    cfg.plhide_groups.insert("high", xb_proxy_addons.PlHideGroupRule { mode: "whitelist", commands: ["glist", "server", "proxy", "skin"] })
+    cfg.plhide_groups.insert("deny_all", xb_proxy_addons.PlHideGroupRule { mode: "whitelist", commands: [] })
+
+    let perms = xb_proxy_addons.PermissionStore.from_json(true, "{\"default_group\":\"default\",\"groups\":{\"default\":[],\"low\":[\"weight.10\",\"beichen.proxy.hub\",\"beichen.proxy.glist\",\"beichen.proxy.server\",\"beichen.mod.kick\"],\"parent\":[\"weight.40\",\"beichen.proxy.glist\",\"beichen.proxy.server\",\"beichen.mod.kick\"],\"child\":[\"weight.5\",\"group.parent\"],\"high\":[\"weight.100\",\"group:low\",\"beichen.proxy.glist\",\"beichen.proxy.server\",\"beichen.proxy.admin\"],\"deny_all\":[\"weight.200\",\"beichen.proxy.glist\"]},\"users\":{\"LowUser\":[\"group:low\"],\"NestedUser\":[\"group:child\"],\"HighUser\":[\"group:high\"],\"RevokedUser\":[\"group:deny_all\"],\"BypassUser\":[\"group:deny_all\",\"beichen.plhide.bypass\"],\"PlainBase\":[]}}")
+    let online: Vec<str> = ["Alice", "Bob"]
+
+    // Lower priority whitelist allows glist/hub on uhc, hides lobby/server/kick/skin, and omits inactive hub on lobby.
+    let low_uhc = announced_proxy_command_roots(perms, cfg, "", "uhc", "LowUser")
+    assert list_contains_ci(low_uhc.view_of(), "glist")
+    assert list_contains_ci(low_uhc.view_of(), "hub")
+    assert !list_contains_ci(low_uhc.view_of(), "lobby")
+    assert !list_contains_ci(low_uhc.view_of(), "server")
+    assert !list_contains_ci(low_uhc.view_of(), "kick")
+    assert !list_contains_ci(low_uhc.view_of(), "skin")
+    assert proxy_command_allowed_for(perms, cfg, "", "uhc", "LowUser", "hub")
+    assert !proxy_command_allowed_for(perms, cfg, "", "lobby", "LowUser", "hub")
+    assert !proxy_command_allowed_for(perms, cfg, "", "uhc", "LowUser", "server")
+
+    let (low_hide, low_add) = proxy_command_lists_for(perms, cfg, "", "uhc", "LowUser")
+    assert list_contains_ci(low_add.view_of(), "glist")
+    assert list_contains_ci(low_add.view_of(), "hub")
+    assert list_contains_ci(low_hide.view_of(), "server")
+    assert list_contains_ci(low_hide.view_of(), "kick")
+    assert !list_contains_ci(low_hide.view_of(), "help")
+    assert !list_contains_ci(low_hide.view_of(), "list")
+
+    let (low_lobby_hide, low_lobby_add) = proxy_command_lists_for(perms, cfg, "", "lobby", "LowUser")
+    assert !list_contains_ci(low_lobby_hide.view_of(), "hub")
+    assert !list_contains_ci(low_lobby_add.view_of(), "hub")
+
+    // Transitive weighted parent blacklist blocks server and namespaced minecraft:kick while keeping bare kick.
+    let nested_roots = announced_proxy_command_roots(perms, cfg, "", "uhc", "NestedUser")
+    assert list_contains_ci(nested_roots.view_of(), "glist")
+    assert list_contains_ci(nested_roots.view_of(), "kick")
+    assert list_contains_ci(nested_roots.view_of(), "skin")
+    assert !list_contains_ci(nested_roots.view_of(), "server")
+    assert !proxy_command_allowed_for(perms, cfg, "", "uhc", "NestedUser", "server")
+    assert !proxy_command_allowed_for(perms, cfg, "", "uhc", "NestedUser", "minecraft:kick")
+    assert proxy_command_allowed_for(perms, cfg, "", "uhc", "NestedUser", "kick")
+    assert !suggestion_needs_players(perms, cfg, "", "uhc", "NestedUser", "/minecraft:kick ")
+    assert suggestion_needs_players(perms, cfg, "", "uhc", "NestedUser", "/kick ")
+    let .Some((nk_s, nk_l, nk_items)) = complete_proxy_command_for(perms, cfg, "", "uhc", "NestedUser", online.view_of(), "/minecraft:kick ") else {
+        assert false
+        return
+    }
+    assert nk_s == 16 && nk_l == 0 && nk_items.len() == 0u64
+
+    // Upper priority group overrides lower priority whitelist.
+    let high_roots = announced_proxy_command_roots(perms, cfg, "", "uhc", "HighUser")
+    assert list_contains_ci(high_roots.view_of(), "glist")
+    assert list_contains_ci(high_roots.view_of(), "server")
+    assert list_contains_ci(high_roots.view_of(), "proxy")
+    assert list_contains_ci(high_roots.view_of(), "skin")
+    assert !list_contains_ci(high_roots.view_of(), "hub")
+
+    // Revoked/deny_all blocks even granted glist and returns empty suggestions without backend leak.
+    assert announced_proxy_command_roots(perms, cfg, "", "uhc", "RevokedUser").len() == 0u64
+    assert !proxy_command_allowed_for(perms, cfg, "", "uhc", "RevokedUser", "glist")
+    let .Some((rev_s, rev_l, rev_items)) = complete_proxy_command_for(perms, cfg, "", "uhc", "RevokedUser", online.view_of(), "/glist ") else {
+        assert false
+        return
+    }
+    assert rev_s == 7 && rev_l == 0 && rev_items.len() == 0u64
+
+    // Granted bypass lifts PlHide for permitted glist without widening unpermitted server.
+    assert proxy_command_allowed_for(perms, cfg, "", "uhc", "BypassUser", "glist")
+    assert !proxy_command_allowed_for(perms, cfg, "", "uhc", "BypassUser", "server")
+    let .Some((_, _, bp_items)) = complete_proxy_command_for(perms, cfg, "", "uhc", "BypassUser", online.view_of(), "/glist ") else {
+        assert false
+        return
+    }
+    assert bp_items.len() == 3u64 && bp_items[0] == "all" && bp_items[1] == "lobby" && bp_items[2] == "uhc"
+
+    // Unmatched user falls back to base blacklist (skin remains announced).
+    let plain_roots = announced_proxy_command_roots(perms, cfg, "", "uhc", "PlainBase")
+    assert plain_roots.len() == 1u64 && plain_roots[0] == "skin"
+}
+
+test "complete_proxy_command_for applies subcommand opt-out, namespace matching, and bypass" {
+    let cfg = parse_config_text("bind = \"127.0.0.1:25577\"\n[servers]\nlobby = \"127.0.0.1:25566\"\nuhc = \"127.0.0.1:25567\"\ntry = [\"lobby\", \"uhc\"]\n[bans]\nenabled = true\n[plhide]\nenabled = true\nmode = \"blacklist\"\ncommands = [\"proxy reload\", \"kick -s\", \"minecraft:glist\"]\nbypass-permission = \"beichen.plhide.bypass\"\n", "/tmp")
+    let perms = xb_proxy_addons.PermissionStore.from_json(true, "{\"default_group\":\"default\",\"groups\":{\"default\":[]},\"users\":{\"Staff\":[\"beichen.proxy.admin\",\"beichen.proxy.glist\",\"beichen.mod.kick\"],\"AdminBypass\":[\"beichen.proxy.admin\",\"beichen.proxy.glist\",\"beichen.mod.kick\",\"beichen.plhide.bypass\"]}}")
+    let online: Vec<str> = ["Alice", "Bob"]
+
+    let .Some((_, _, p_items)) = complete_proxy_command_for(perms, cfg, "", "uhc", "Staff", online.view_of(), "/proxy ") else {
+        assert false
+        return
+    }
+    assert p_items.len() == 2u64 && p_items[0] == "info" && p_items[1] == "status"
+
+    let .Some((pr_s, pr_l, pr_items)) = complete_proxy_command_for(perms, cfg, "", "uhc", "Staff", online.view_of(), "/proxy r") else {
+        assert false
+        return
+    }
+    assert pr_s == 8 && pr_l == 0 && pr_items.len() == 0u64
+
+    let .Some((prl_s, prl_l, prl_items)) = complete_proxy_command_for(perms, cfg, "", "uhc", "Staff", online.view_of(), "/proxy reload") else {
+        assert false
+        return
+    }
+    assert prl_s == 13 && prl_l == 0 && prl_items.len() == 0u64
+
+    let .Some((_, _, k_items)) = complete_proxy_command_for(perms, cfg, "", "uhc", "Staff", online.view_of(), "/kick ") else {
+        assert false
+        return
+    }
+    assert k_items.len() == 2u64 && k_items[0] == "Alice" && k_items[1] == "Bob"
+
+    assert !suggestion_needs_players(perms, cfg, "", "uhc", "Staff", "/kick -s ")
+    let .Some((ks_s, ks_l, ks_items)) = complete_proxy_command_for(perms, cfg, "", "uhc", "Staff", online.view_of(), "/kick -s ") else {
+        assert false
+        return
+    }
+    assert ks_s == 9 && ks_l == 0 && ks_items.len() == 0u64
+
+    let .Some((ng_s, ng_l, ng_items)) = complete_proxy_command_for(perms, cfg, "", "uhc", "Staff", online.view_of(), "/minecraft:glist") else {
+        assert false
+        return
+    }
+    assert ng_s == 16 && ng_l == 0 && ng_items.len() == 0u64
+
+    let .Some((_, _, gl_items)) = complete_proxy_command_for(perms, cfg, "", "uhc", "Staff", online.view_of(), "/glist ") else {
+        assert false
+        return
+    }
+    assert gl_items.len() == 3u64 && gl_items[0] == "all" && gl_items[1] == "lobby" && gl_items[2] == "uhc"
+
+    // Bypass restores filtered subcommands and namespaced suggestions.
+    let .Some((_, _, bp_p_items)) = complete_proxy_command_for(perms, cfg, "", "uhc", "AdminBypass", online.view_of(), "/proxy ") else {
+        assert false
+        return
+    }
+    assert bp_p_items.len() == 3u64 && bp_p_items[0] == "info" && bp_p_items[1] == "reload" && bp_p_items[2] == "status"
+
+    let .Some((_, _, bp_k_items)) = complete_proxy_command_for(perms, cfg, "", "uhc", "AdminBypass", online.view_of(), "/kick ") else {
+        assert false
+        return
+    }
+    assert bp_k_items.len() == 3u64 && bp_k_items[0] == "-s" && bp_k_items[1] == "Alice" && bp_k_items[2] == "Bob"
+
+    let .Some((_, _, bp_ng_items)) = complete_proxy_command_for(perms, cfg, "", "uhc", "AdminBypass", online.view_of(), "/minecraft:glist ") else {
+        assert false
+        return
+    }
+    assert bp_ng_items.len() == 3u64 && bp_ng_items[0] == "all" && bp_ng_items[1] == "lobby" && bp_ng_items[2] == "uhc"
+    assert complete_proxy_command_for(perms, cfg, "", "uhc", "Staff", online.view_of(), "/help ") is .None
+    assert complete_proxy_command_for(perms, cfg, "", "uhc", "Staff", online.view_of(), "/list ") is .None
+}
+
+test "auth root discovery and completion expose only implemented active actions and gate staff info" {
+    let base = "bind = \"127.0.0.1:25577\"\n[servers]\nlobby = \"127.0.0.1:25566\"\nuhc = \"127.0.0.1:25567\"\ntry = [\"lobby\", \"uhc\"]\n[bans]\nenabled = true\n"
+    let hybrid = parse_config_text(base, "/tmp")
+    hybrid.auth_mode = "hybrid"
+    let offline = parse_config_text(base, "/tmp")
+    offline.auth_mode = "offline"
+    let online = parse_config_text(base, "/tmp")
+    online.auth_mode = "online"
+    let disabled = parse_config_text(base, "/tmp")
+
+    let perms = xb_proxy_addons.PermissionStore.from_json(true, "{\"default_group\":\"default\",\"groups\":{\"default\":[]},\"users\":{\"Player\":[],\"AdminAuth\":[\"beichen.auth.admin\"],\"AdminAuthme\":[\"authme.admin\"],\"AdminLimbo\":[\"limboauth.admin\"],\"AdminProxy\":[\"beichen.proxy.admin\"],\"DeniedAdmin\":[\"beichen.proxy.admin\",\"-authme.admin\"],\"RevokedAdmin\":[\"beichen.auth.admin\",\"-beichen.proxy.admin\"]}}")
+    let online_players: Vec<str> = ["Alice", "Bob"]
+
+    assert login_admin_root("beichenauth") && login_admin_root("AUTHME") && login_admin_root("minecraft:limboauth") && login_admin_root("fastlogin")
+    assert !login_admin_root("changepassword") && !login_admin_root("proxy") && !login_admin_root("velocity") && !login_admin_root("login")
+    assert login_admin_visible(perms, "AdminAuth") && login_admin_visible(perms, "AdminAuthme")
+    assert login_admin_visible(perms, "AdminLimbo") && login_admin_visible(perms, "AdminProxy")
+    assert !login_admin_visible(perms, "Player") && !login_admin_visible(perms, "DeniedAdmin") && !login_admin_visible(perms, "RevokedAdmin")
+    assert !login_admin_visible(xb_proxy_addons.PermissionStore.new(false, "default"), "AdminAuth")
+
+    assert is_active_proxy_command(hybrid, "", "uhc", "logout")
+    assert is_active_proxy_command(hybrid, "", "uhc", "changepassword")
+    assert is_active_proxy_command(hybrid, "", "uhc", "cpw")
+    assert is_active_proxy_command(hybrid, "", "uhc", "cp")
+    assert is_active_proxy_command(hybrid, "", "uhc", "premium")
+    assert is_active_proxy_command(hybrid, "", "uhc", "beichenauth")
+    assert is_active_proxy_command(hybrid, "", "uhc", "authme")
+    assert is_active_proxy_command(hybrid, "", "uhc", "limboauth")
+    assert is_active_proxy_command(hybrid, "", "uhc", "fastlogin")
+    let unsupported_roots: Vec<str> = ["unregister", "cracked", "2fa", "totp", "email", "login", "register"]
+    for i in 0..unsupported_roots.len() {
+        assert !is_active_proxy_command(hybrid, "", "uhc", unsupported_roots[i])
+    }
+    assert is_active_proxy_command(offline, "", "uhc", "logout")
+    assert is_active_proxy_command(offline, "", "uhc", "changepassword")
+    assert is_active_proxy_command(offline, "", "uhc", "cpw")
+    assert !is_active_proxy_command(offline, "", "uhc", "premium")
+    assert is_active_proxy_command(offline, "", "uhc", "authme")
+    assert is_active_proxy_command(disabled, "", "uhc", "beichenauth")
+    assert !is_active_proxy_command(disabled, "", "uhc", "logout")
+    assert !is_active_proxy_command(disabled, "", "uhc", "premium")
+    assert !is_active_proxy_command(disabled, "", "uhc", "changepassword")
+    assert !is_active_proxy_command(disabled, "", "uhc", "authme")
+    assert !is_active_proxy_command(disabled, "", "uhc", "limboauth")
+    assert !is_active_proxy_command(disabled, "", "uhc", "fastlogin")
+    assert !is_active_proxy_command(online, "", "uhc", "logout")
+    assert !is_active_proxy_command(online, "", "uhc", "authme")
+
+    let player_roots = announced_proxy_command_roots(perms, hybrid, "", "uhc", "Player")
+    assert list_contains_ci(player_roots.view_of(), "changepassword")
+    assert list_contains_ci(player_roots.view_of(), "logout")
+    assert list_contains_ci(player_roots.view_of(), "premium")
+    assert !list_contains_ci(player_roots.view_of(), "cpw")
+    assert !list_contains_ci(player_roots.view_of(), "cp")
+    assert !list_contains_ci(player_roots.view_of(), "beichenauth")
+    assert !list_contains_ci(player_roots.view_of(), "authme")
+    assert !list_contains_ci(player_roots.view_of(), "limboauth")
+    assert !list_contains_ci(player_roots.view_of(), "fastlogin")
+    assert !list_contains_ci(player_roots.view_of(), "velocity")
+    let offline_roots = announced_proxy_command_roots(perms, offline, "", "uhc", "Player")
+    assert list_contains_ci(offline_roots.view_of(), "changepassword")
+    assert list_contains_ci(offline_roots.view_of(), "logout")
+    assert !list_contains_ci(offline_roots.view_of(), "premium")
+    let disabled_roots = announced_proxy_command_roots(perms, disabled, "", "uhc", "AdminProxy")
+    assert !list_contains_ci(disabled_roots.view_of(), "beichenauth")
+    assert !list_contains_ci(disabled_roots.view_of(), "authme")
+    assert !list_contains_ci(disabled_roots.view_of(), "logout")
+    let admin_roots = announced_proxy_command_roots(perms, hybrid, "", "uhc", "AdminProxy")
+    assert list_contains_ci(admin_roots.view_of(), "beichenauth")
+    assert list_contains_ci(admin_roots.view_of(), "authme")
+    assert list_contains_ci(admin_roots.view_of(), "limboauth")
+    assert list_contains_ci(admin_roots.view_of(), "fastlogin")
+    let denied_roots = announced_proxy_command_roots(perms, hybrid, "", "uhc", "DeniedAdmin")
+    assert !list_contains_ci(denied_roots.view_of(), "beichenauth")
+    assert !list_contains_ci(denied_roots.view_of(), "authme")
+    let revoked_roots = announced_proxy_command_roots(perms, hybrid, "", "uhc", "RevokedAdmin")
+    assert !list_contains_ci(revoked_roots.view_of(), "authme")
+    let (plain_hide, plain_add) = proxy_command_lists_for(perms, hybrid, "", "uhc", "Player")
+    assert list_contains_ci(plain_add.view_of(), "changepassword")
+    assert list_contains_ci(plain_add.view_of(), "logout")
+    assert list_contains_ci(plain_add.view_of(), "premium")
+    assert list_contains_ci(plain_hide.view_of(), "authme")
+    assert list_contains_ci(plain_hide.view_of(), "beichenauth")
+    let (admin_hide, admin_add) = proxy_command_lists_for(perms, hybrid, "", "uhc", "AdminProxy")
+    assert list_contains_ci(admin_add.view_of(), "authme")
+    assert list_contains_ci(admin_add.view_of(), "beichenauth")
+    assert !list_contains_ci(admin_hide.view_of(), "authme")
+    assert !list_contains_ci(admin_add.view_of(), "velocity")
+    assert !list_contains_ci(admin_hide.view_of(), "velocity")
+
+    let roots_to_check: Vec<str> = ["beichenauth", "authme", "limboauth", "fastlogin"]
+    for i in 0..roots_to_check.len() {
+        let root = roots_to_check[i].clone()
+        let ordinary_input = "/$root "
+        let .Some((_, _, ordinary_items)) = complete_proxy_command_for(perms, hybrid, "", "uhc", "Player", online_players.view_of(), ordinary_input) else {
+            assert false
+            return
+        }
+        assert ordinary_items.len() == 0u64
+        let admin_input = "/$root "
+        let .Some((_, _, admin_items)) = complete_proxy_command_for(perms, hybrid, "", "uhc", "AdminProxy", online_players.view_of(), admin_input) else {
+            assert false
+            return
+        }
+        assert admin_items.len() == 2u64 && admin_items[0] == "help" && admin_items[1] == "info"
+    }
+    let .Some((_, _, info_prefix)) = complete_proxy_command_for(perms, hybrid, "", "uhc", "AdminProxy", online_players.view_of(), "/beichenauth i") else {
+        assert false
+        return
+    }
+    assert info_prefix.len() == 1u64 && info_prefix[0] == "info"
+    let .Some((_, _, help_prefix)) = complete_proxy_command_for(perms, hybrid, "", "uhc", "AdminAuth", online_players.view_of(), "/authme h") else {
+        assert false
+        return
+    }
+    assert help_prefix.len() == 1u64 && help_prefix[0] == "help"
+    assert !suggestion_needs_players(perms, hybrid, "", "uhc", "AdminProxy", "/beichenauth info")
+    assert suggestion_needs_players(perms, hybrid, "", "uhc", "AdminProxy", "/beichenauth info ")
+    assert suggestion_needs_players(perms, hybrid, "", "uhc", "AdminProxy", "/beichenauth info A")
+    assert !suggestion_needs_players(perms, hybrid, "", "uhc", "Player", "/beichenauth info ")
+    let .Some((_, _, info_targets)) = complete_proxy_command_for(perms, hybrid, "", "uhc", "AdminProxy", online_players.view_of(), "/beichenauth info ") else {
+        assert false
+        return
+    }
+    assert info_targets.len() == 2u64 && info_targets[0] == "Alice" && info_targets[1] == "Bob"
+    let .Some((_, _, info_alice)) = complete_proxy_command_for(perms, hybrid, "", "uhc", "AdminProxy", online_players.view_of(), "/beichenauth info A") else {
+        assert false
+        return
+    }
+    assert info_alice.len() == 1u64 && info_alice[0] == "Alice"
+    let .Some((_, _, invented)) = complete_proxy_command_for(perms, hybrid, "", "uhc", "AdminProxy", online_players.view_of(), "/beichenauth password x y") else {
+        assert false
+        return
+    }
+    assert invented.len() == 0u64
+
+    let sensitive: Vec<str> = ["/changepassword ", "/changepassword secret", "/cpw old new", "/cp secret", "/logout ", "/logout now", "/premium ", "/premium 123456"]
+    for i in 0..sensitive.len() {
+        let .Some((_, _, items)) = complete_proxy_command_for(perms, hybrid, "", "uhc", "Player", online_players.view_of(), sensitive[i]) else {
+            assert false
+            return
+        }
+        assert items.len() == 0u64
+        assert !suggestion_needs_players(perms, hybrid, "", "uhc", "Player", sensitive[i])
+    }
+    assert complete_proxy_command_for(perms, offline, "", "uhc", "Player", online_players.view_of(), "/premium ") is .None
+    assert complete_proxy_command_for(perms, online, "", "uhc", "Player", online_players.view_of(), "/logout ") is .None
+    assert complete_proxy_command_for(perms, online, "", "uhc", "Player", online_players.view_of(), "/changepassword ") is .None
+    assert complete_proxy_command_for(perms, online, "", "uhc", "Player", online_players.view_of(), "/authme ") is .None
+    assert complete_proxy_command_for(perms, disabled, "", "uhc", "Player", online_players.view_of(), "/logout ") is .None
+    assert complete_proxy_command_for(perms, disabled, "", "uhc", "Player", online_players.view_of(), "/limboauth ") is .None
+    assert complete_proxy_command_for(perms, disabled, "", "uhc", "Player", online_players.view_of(), "/cpw ") is .None
+    let .Some((_, _, reserved_items)) = complete_proxy_command_for(perms, disabled, "", "uhc", "Player", online_players.view_of(), "/beichenauth ") else {
+        assert false
+        return
+    }
+    assert reserved_items.len() == 0u64
+    let sensitive_unsupported: Vec<str> = ["/unregister secret", "/cracked newpass", "/2fa 123456", "/totp remove", "/email add player@example.org", "/login secret", "/register a b"]
+    for i in 0..sensitive_unsupported.len() {
+        let .Some((_, _, hidden_items)) = complete_proxy_command_for(perms, hybrid, "", "uhc", "Player", online_players.view_of(), sensitive_unsupported[i]) else {
+            assert false
+            return
+        }
+        assert hidden_items.len() == 0u64
+        assert complete_proxy_command_for(perms, disabled, "", "uhc", "Player", online_players.view_of(), sensitive_unsupported[i]) is .None
+    }
+
+    let pl = parse_config_text("bind = \"127.0.0.1:25577\"\n[servers]\nlobby = \"127.0.0.1:25566\"\nuhc = \"127.0.0.1:25567\"\ntry = [\"lobby\", \"uhc\"]\n[bans]\nenabled = true\n[plhide]\nenabled = true\nmode = \"blacklist\"\ncommands = [\"authme\", \"logout\", \"beichenauth info\"]\nbypass-permission = \"beichen.plhide.bypass\"\n", "/tmp")
+    pl.auth_mode = "hybrid"
+    let pl_roots = announced_proxy_command_roots(perms, pl, "", "uhc", "AdminProxy")
+    assert !list_contains_ci(pl_roots.view_of(), "authme")
+    assert !list_contains_ci(pl_roots.view_of(), "logout")
+    assert list_contains_ci(pl_roots.view_of(), "limboauth")
+    let .Some((_, _, blocked_authme)) = complete_proxy_command_for(perms, pl, "", "uhc", "AdminProxy", online_players.view_of(), "/authme ") else {
+        assert false
+        return
+    }
+    assert blocked_authme.len() == 0u64
+    let .Some((_, _, blocked_info)) = complete_proxy_command_for(perms, pl, "", "uhc", "AdminProxy", online_players.view_of(), "/beichenauth info ") else {
+        assert false
+        return
+    }
+    assert blocked_info.len() == 0u64
+}
+
+test "proxy visibility carries to typed velocity alias without announcing it" {
+    let cfg = parse_config_text("bind = \"127.0.0.1:25577\"\n[servers]\nlobby = \"127.0.0.1:25566\"\nuhc = \"127.0.0.1:25567\"\ntry = [\"lobby\", \"uhc\"]\n[bans]\nenabled = true\n", "/tmp")
+    let cfg_whitelist = parse_config_text("bind = \"127.0.0.1:25577\"\n[servers]\nlobby = \"127.0.0.1:25566\"\nuhc = \"127.0.0.1:25567\"\ntry = [\"lobby\", \"uhc\"]\n[bans]\nenabled = true\n[plhide]\nenabled = true\nmode = \"whitelist\"\ncommands = [\"proxy\", \"skin\", \"glist\"]\nbypass-permission = \"beichen.plhide.bypass\"\n", "/tmp")
+    let cfg_blacklist = parse_config_text("bind = \"127.0.0.1:25577\"\n[servers]\nlobby = \"127.0.0.1:25566\"\nuhc = \"127.0.0.1:25567\"\ntry = [\"lobby\", \"uhc\"]\n[bans]\nenabled = true\n[plhide]\nenabled = true\nmode = \"blacklist\"\ncommands = [\"proxy\", \"glist\"]\nbypass-permission = \"beichen.plhide.bypass\"\n", "/tmp")
+    let cfg_whitelist_velocity = parse_config_text("bind = \"127.0.0.1:25577\"\n[servers]\nlobby = \"127.0.0.1:25566\"\nuhc = \"127.0.0.1:25567\"\ntry = [\"lobby\", \"uhc\"]\n[bans]\nenabled = true\n[plhide]\nenabled = true\nmode = \"whitelist\"\ncommands = [\"velocity\"]\nbypass-permission = \"beichen.plhide.bypass\"\n", "/tmp")
+    let cfg_reload_block = parse_config_text("bind = \"127.0.0.1:25577\"\n[servers]\nlobby = \"127.0.0.1:25566\"\nuhc = \"127.0.0.1:25567\"\ntry = [\"lobby\", \"uhc\"]\n[bans]\nenabled = true\n[plhide]\nenabled = true\nmode = \"blacklist\"\ncommands = [\"proxy reload\"]\nbypass-permission = \"beichen.plhide.bypass\"\n", "/tmp")
+    let perms = xb_proxy_addons.PermissionStore.from_json(true, "{\"default_group\":\"default\",\"groups\":{\"default\":[],\"proxyteam\":[\"velocity.command.plugins\",\"beichen.proxy.skin\"]},\"users\":{\"ProxyAdmin\":[\"beichen.proxy.admin\"],\"Mix\":[\"group:proxyteam\"],\"RevokedMix\":[\"group:proxyteam\",\"-velocity.command.plugins\"],\"MixedAdmin\":[\"beichen.proxy.admin\",\"-velocity.command.reload\"]}}")
+    let online_players: Vec<str> = ["Alice", "Bob"]
+
+    assert is_active_proxy_command(cfg, "", "uhc", "velocity")
+    assert is_active_proxy_command(cfg, "", "uhc", "minecraft:velocity")
+    let admin_roots = announced_proxy_command_roots(perms, cfg, "", "uhc", "ProxyAdmin")
+    assert list_contains_ci(admin_roots.view_of(), "proxy")
+    assert !list_contains_ci(admin_roots.view_of(), "velocity")
+    assert proxy_command_allowed_for(perms, cfg, "", "uhc", "ProxyAdmin", "proxy")
+    assert proxy_command_allowed_for(perms, cfg, "", "uhc", "ProxyAdmin", "velocity")
+    let .Some((_, _, vel_items)) = complete_proxy_command_for(perms, cfg, "", "uhc", "ProxyAdmin", online_players.view_of(), "/velocity ") else {
+        assert false
+        return
+    }
+    assert vel_items.len() == 3u64 && vel_items[0] == "info" && vel_items[1] == "reload" && vel_items[2] == "status"
+
+    // Whitelist allows proxy and the typed velocity alias, but only proxy is announced.
+    let wl_roots = announced_proxy_command_roots(perms, cfg_whitelist, "", "uhc", "ProxyAdmin")
+    assert list_contains_ci(wl_roots.view_of(), "proxy")
+    assert !list_contains_ci(wl_roots.view_of(), "velocity")
+    assert proxy_command_allowed_for(perms, cfg_whitelist, "", "uhc", "ProxyAdmin", "proxy")
+    assert proxy_command_allowed_for(perms, cfg_whitelist, "", "uhc", "ProxyAdmin", "velocity")
+    let .Some((_, _, wl_vel)) = complete_proxy_command_for(perms, cfg_whitelist, "", "uhc", "ProxyAdmin", online_players.view_of(), "/velocity ") else {
+        assert false
+        return
+    }
+    assert wl_vel.len() == 3u64
+
+    // Live role change whitelist -> blacklist [proxy, ...] must not expose velocity or widen it.
+    let bl_roots = announced_proxy_command_roots(perms, cfg_blacklist, "", "uhc", "ProxyAdmin")
+    assert !list_contains_ci(bl_roots.view_of(), "proxy")
+    assert !list_contains_ci(bl_roots.view_of(), "velocity")
+    assert !proxy_command_allowed_for(perms, cfg_blacklist, "", "uhc", "ProxyAdmin", "proxy")
+    assert !proxy_command_allowed_for(perms, cfg_blacklist, "", "uhc", "ProxyAdmin", "velocity")
+    let .Some((_, _, bl_vel)) = complete_proxy_command_for(perms, cfg_blacklist, "", "uhc", "ProxyAdmin", online_players.view_of(), "/velocity ") else {
+        assert false
+        return
+    }
+    assert bl_vel.len() == 0u64
+
+    // Whitelisting only the alias cannot widen /proxy or /velocity.
+    assert !proxy_command_allowed_for(perms, cfg_whitelist_velocity, "", "uhc", "ProxyAdmin", "proxy")
+    assert !proxy_command_allowed_for(perms, cfg_whitelist_velocity, "", "uhc", "ProxyAdmin", "velocity")
+    let wl_vel_only_roots = announced_proxy_command_roots(perms, cfg_whitelist_velocity, "", "uhc", "ProxyAdmin")
+    assert !list_contains_ci(wl_vel_only_roots.view_of(), "proxy")
+    assert !list_contains_ci(wl_vel_only_roots.view_of(), "velocity")
+    let .Some((_, _, wl_only_items)) = complete_proxy_command_for(perms, cfg_whitelist_velocity, "", "uhc", "ProxyAdmin", online_players.view_of(), "/velocity ") else {
+        assert false
+        return
+    }
+    assert wl_only_items.len() == 0u64
+
+    // Subcommand restrictions on /proxy reload carry to the typed alias.
+    assert proxy_command_allowed_for(perms, cfg_reload_block, "", "uhc", "ProxyAdmin", "proxy")
+    assert proxy_command_allowed_for(perms, cfg_reload_block, "", "uhc", "ProxyAdmin", "velocity")
+    let .Some((_, _, reload_vel)) = complete_proxy_command_for(perms, cfg_reload_block, "", "uhc", "ProxyAdmin", online_players.view_of(), "/velocity ") else {
+        assert false
+        return
+    }
+    assert reload_vel.len() == 2u64 && reload_vel[0] == "info" && reload_vel[1] == "status"
+    let .Some((_, _, reload_exact)) = complete_proxy_command_for(perms, cfg_reload_block, "", "uhc", "ProxyAdmin", online_players.view_of(), "/velocity reload") else {
+        assert false
+        return
+    }
+    assert reload_exact.len() == 0u64
+
+    // Mixed grants allow proxy; explicit revocation of one candidate node denies every alias.
+    assert proxy_command_allowed_for(perms, cfg, "", "uhc", "Mix", "proxy")
+    assert proxy_command_allowed_for(perms, cfg, "", "uhc", "Mix", "velocity")
+    let mix_roots = announced_proxy_command_roots(perms, cfg, "", "uhc", "Mix")
+    assert list_contains_ci(mix_roots.view_of(), "proxy")
+    assert !list_contains_ci(mix_roots.view_of(), "velocity")
+    let .Some((_, _, mix_vel)) = complete_proxy_command_for(perms, cfg, "", "uhc", "Mix", online_players.view_of(), "/velocity ") else {
+        assert false
+        return
+    }
+    assert mix_vel.len() == 3u64
+    assert !proxy_command_allowed_for(perms, cfg, "", "uhc", "RevokedMix", "proxy")
+    assert !proxy_command_allowed_for(perms, cfg, "", "uhc", "RevokedMix", "velocity")
+    let revoked_roots = announced_proxy_command_roots(perms, cfg, "", "uhc", "RevokedMix")
+    assert !list_contains_ci(revoked_roots.view_of(), "proxy")
+    assert !list_contains_ci(revoked_roots.view_of(), "velocity")
+    let .Some((_, _, revoked_vel)) = complete_proxy_command_for(perms, cfg, "", "uhc", "RevokedMix", online_players.view_of(), "/velocity ") else {
+        assert false
+        return
+    }
+    assert revoked_vel.len() == 0u64
+    assert !proxy_command_allowed_for(perms, cfg, "", "uhc", "MixedAdmin", "proxy")
+    assert !proxy_command_allowed_for(perms, cfg, "", "uhc", "MixedAdmin", "velocity")
+    let mixed_roots = announced_proxy_command_roots(perms, cfg, "", "uhc", "MixedAdmin")
+    assert !list_contains_ci(mixed_roots.view_of(), "proxy")
+    assert !list_contains_ci(mixed_roots.view_of(), "velocity")
+    let .Some((_, _, mixed_vel)) = complete_proxy_command_for(perms, cfg, "", "uhc", "MixedAdmin", online_players.view_of(), "/velocity ") else {
+        assert false
+        return
+    }
+    assert mixed_vel.len() == 0u64
+}

@@ -1,0 +1,211 @@
+/// Focused regression tests for drowned trident ranged attacks,
+/// `minecraft:entity.drowned.shoot` sound, and unarmed drowned melee fallback.
+namespace xb_server
+
+priv fn dtr_setup_world(dir: str) -> ServerState needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(dir)?
+    let cfg = ServerConfig.default()
+    cfg.work_dir = xb_api.own_str(dir)
+    cfg.world_dir = .None
+    cfg.compression_threshold = -1
+    cfg.view_distance = 2u8
+    let srv = ServerState.minimal(move cfg)
+    srv.stage7.gamerules.do_mob_spawning = false
+    srv.difficulty = 2u8
+    srv.stage8.difficulty = 2u8
+    srv
+}
+
+priv fn dtr_spawn_drowned_unique(mut srv: ServerState, x: f64, y: f64, z: f64) -> u32 {
+    s8_sync_next_id_in(mut srv)
+    let eid = srv.stage8.mobs.spawn_mob(.Drowned, x, y, z)
+    s8_sync_next_id_out(mut srv)
+    srv.stage8.entity_dims.insert(eid.cast_signed(), 0u8)
+    eid
+}
+
+priv fn dtr_count_trident_adds_and_sound(
+    frames: [Vec<u8>],
+) -> (u64, bool, i32) fails { xb_proto.ProtoError } {
+    let trident_tid = s8_extra_type_id(S8_EXTRA_TRIDENT)
+    let tridents: u64 = 0u64
+    let saw_sound = false
+    let last_eid = -1i32
+    for i in 0u64..frames.len() {
+        let (pid, r) = read_pkt_id(frames[i].view_of())?
+        if pid == xb_proto.PLAY_CB_ADD_ENTITY {
+            let pkt = xb_proto.AddEntity.decode(mut r)?
+            if pkt.entity_type == trident_tid {
+                tridents += 1u64
+                last_eid = pkt.id
+            }
+        } else if pid == xb_proto.PLAY_CB_SOUND {
+            let bs = frames[i].view_of()
+            let txt = std.text.from_utf8_lossy(bs)
+            if txt.contains("entity.drowned.shoot") {
+                saw_sound = true
+            }
+        }
+    }
+    (tridents, saw_sound, last_eid)
+}
+
+test "wet adult and baby drowned throw tracked tridents that damage a survival player" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_plugins.HotLoader.Noop, xb_net.NetTransport.Loopback(hub_lay) } {
+        for age in 0u64..2u64 {
+            let srv = ServerState.minimal(ServerConfig.default())
+            srv.stage8.difficulty = 3u8
+            srv.difficulty = 3u8
+            srv.world.insert_chunk(xb_world_core.ChunkColumn.empty(xb_math.ChunkPos.new(0, 0), -64, 24u64, 0u32))
+            for x in 0u64..6u64 {
+                let _ = srv.world.set_block(xb_math.BlockPos.new(x.to_i32(), 64, 0), xb_fluids.SYM_WATER_BASE)
+            }
+            assert s8_is_water_at_pos(srv, 4.5, 64.1, 0.5)
+            let victim = xb_net.client_connect(hub, "127.0.0.1:45103")
+            ir_test_attach_player(mut srv, victim, "Swimmer", 30, 0.5, 64.1, 0.5, .Survival)
+            pe_test_mark_chunk_sent(mut srv, victim.raw, 0, 0)
+            let eid = dtr_spawn_drowned_unique(mut srv, 4.5, 64.1, 0.5)
+            if age == 1u64 {
+                if srv.stage8.mobs.row_of(eid) is .Some(row) {
+                    let v = srv.stage8.mobs.hot.view_of_mut()
+                    v.age_ticks[row] = -24000i32
+                }
+                assert s8_mob_is_baby(srv, eid)
+            }
+            tr_reconcile_all_now(mut srv)
+            let _ = drain_s2c(hub, victim)
+            s8_drowned_attack(mut srv, eid, 30u32, (4.5, 65.7575, 0.5), (0.5, 65.1, 0.5))
+            assert srv.stage8.extras.is_empty()
+            let unarmed = try dtr_count_trident_adds_and_sound(drain_s2c(hub, victim).view_of())
+            if unarmed is .Ok(control) {
+                assert control.0 == 0u64 && !control.1
+            } else { assert false }
+            assert tr_player_hp(srv, victim.raw) == 20.0f32
+            s8_set_mob_equipment_slot(mut srv, eid, "mainhand", "minecraft:trident", 0.0f32)
+            s8_drowned_attack(mut srv, eid, 30u32, (4.5, 65.7575, 0.5), (0.5, 65.1, 0.5))
+            let launched = try dtr_count_trident_adds_and_sound(drain_s2c(hub, victim).view_of())
+            if launched is .Ok(info) {
+                assert info.0 == 1u64 && info.1
+                assert tr_player_hp(srv, victim.raw) == 20.0f32
+                for _ in 0u64..4u64 {
+                    srv.tick += 1u64
+                    s8_tick_extras(mut srv)
+                }
+                // The drowned owns the trident: Hard scales its 8 damage to 12.
+                assert tr_player_hp(srv, victim.raw) == 8.0f32
+                if pev_test_drain_damage_event(hub, victim, 30) is .Some(ev) {
+                    assert ev.source_type == damage_type_wire_id(srv, .Trident)
+                    assert ev.source_direct_id == info.2
+                    assert ev.source_cause_id == eid.cast_signed()
+                } else { assert false }
+                assert s8_drowned_has_trident(srv, eid)
+            } else { assert false }
+        }
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "drowned with trident launches real trident projectile and drowned.shoot sound" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    let err_seen = false
+    provide {
+        std.tasks.Tasks.Deterministic,
+        std.sys.MemFs,
+        xb_plugins.HotLoader.Noop,
+        xb_net.NetTransport.Loopback(hub_lay),
+    } {
+        try {
+            let srv = dtr_setup_world("/dtr_armed")?
+            let viewer = join_offline_player(mut srv, hub, "TargetPlayer")
+            send_c2s_empty(hub, viewer, xb_proto.PLAY_SB_PLAYER_LOADED)
+            step_tick(mut srv, .Some(0u64))
+            tr_place_player(mut srv, viewer.raw, 0.5, 64.0, 0.5, .Survival)
+            let _ = drain_s2c(hub, viewer)
+            let p_eid = match srv.sessions.get_view(viewer.raw) {
+                .Some(s) => s.entity_id,
+                .None => 0i32,
+            }
+            assert p_eid > 0i32
+
+            let d_eid = dtr_spawn_drowned_unique(mut srv, 6.0, 64.0, 0.0)
+            s8_set_mob_equipment_slot(mut srv, d_eid, "mainhand", "minecraft:trident", 0.0f32)
+            assert s8_drowned_has_trident(srv, d_eid)
+
+            let (launched, handled) = s8_fire_drowned_trident(
+                mut srv,
+                d_eid,
+                p_eid.cast_unsigned(),
+                (6.0, 65.6575, 0.0),
+                (0.5, 65.0, 0.5),
+            )
+            assert launched && handled
+
+            let (tridents, saw_sound, t_eid) = dtr_count_trident_adds_and_sound(drain_s2c(hub, viewer).view_of())?
+            assert tridents == 1u64
+            assert saw_sound
+            assert t_eid > 0i32
+            let meta = s8_extra_meta_of(srv, t_eid, S8_EXTRA_TRIDENT)
+            assert meta.owner_eid == d_eid.cast_signed()
+            assert meta.damage == 8.0
+        } catch {
+            err => { let _ = err; err_seen = true },
+        }
+    }
+    assert !err_seen
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "unarmed drowned has no trident and falls back to melee without arrow damage" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    let err_seen = false
+    provide {
+        std.tasks.Tasks.Deterministic,
+        std.sys.MemFs,
+        xb_plugins.HotLoader.Noop,
+        xb_net.NetTransport.Loopback(hub_lay),
+    } {
+        try {
+            let srv = dtr_setup_world("/dtr_unarmed")?
+            let viewer = join_offline_player(mut srv, hub, "TargetPlayer")
+            send_c2s_empty(hub, viewer, xb_proto.PLAY_SB_PLAYER_LOADED)
+            step_tick(mut srv, .Some(0u64))
+            tr_place_player(mut srv, viewer.raw, 0.5, 64.0, 0.5, .Survival)
+            let _ = drain_s2c(hub, viewer)
+            let p_eid = match srv.sessions.get_view(viewer.raw) {
+                .Some(s) => s.entity_id,
+                .None => 0i32,
+            }
+            let d_eid = dtr_spawn_drowned_unique(mut srv, 6.0, 64.0, 0.0)
+            assert !s8_drowned_has_trident(srv, d_eid)
+
+            let before_hp = match srv.sessions.get_view(viewer.raw) {
+                .Some(s) => s.vitals.health,
+                .None => 0.0f32,
+            }
+            s8_drowned_attack(mut srv, d_eid, p_eid.cast_unsigned(), (6.0, 65.6575, 0.0), (0.5, 65.0, 0.5))
+            for _ in 0u64..5u64 {
+                srv.tick += 1u64
+                s8_tick_extras(mut srv)
+            }
+            let (tridents, saw_sound, _) = dtr_count_trident_adds_and_sound(drain_s2c(hub, viewer).view_of())?
+            assert tridents == 0u64
+            assert !saw_sound
+            let after_far_hp = match srv.sessions.get_view(viewer.raw) {
+                .Some(s) => s.vitals.health,
+                .None => 0.0f32,
+            }
+            assert after_far_hp == before_hp
+        } catch {
+            err => { let _ = err; err_seen = true },
+        }
+    }
+    assert !err_seen
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}

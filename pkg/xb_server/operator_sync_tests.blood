@@ -1,0 +1,412 @@
+/// Packet-level tests for operator permission synchronization and persistence.
+namespace xb_server
+
+priv fn op_test_decode_entity_event(payload: [u8]) -> Option<xb_proto.EntityEvent> {
+    try {
+        let r = xb_proto.PacketReader.new(payload)
+        let ev = xb_proto.EntityEvent.decode(mut r)?
+        if r.is_empty() { .Some(ev) } else { .None }
+    } catch {
+        err => {
+            let _ = err
+            .None
+        }
+    }
+}
+
+priv fn op_test_decode_commands(payload: [u8]) -> Option<xb_proto.CommandsCb> {
+    try {
+        let r = xb_proto.PacketReader.new(payload)
+        let tree = xb_proto.CommandsCb.decode(mut r)?
+        if r.is_empty() { .Some(move tree) } else { .None }
+    } catch {
+        err => {
+            let _ = err
+            .None
+        }
+    }
+}
+
+priv fn op_test_tree_has_literal(tree: xb_proto.CommandsCb, name: str) -> bool {
+    for i in 0..tree.entries.len() {
+        let e = tree.entries[i]
+        if e.kind == .Literal && e.name == name {
+            return true
+        }
+    }
+    false
+}
+
+priv fn op_test_perm_events(pkts: [(i32, Vec<u8>)]) -> Vec<(u64, xb_proto.EntityEvent)> {
+    let out: Vec<(u64, xb_proto.EntityEvent)> = []
+    for i in 0..pkts.len() {
+        let (pid, payload) = pkts[i]
+        if pid == xb_proto.PLAY_CB_ENTITY_EVENT {
+            if op_test_decode_entity_event(payload.view_of()) is .Some(ev) {
+                if ev.event_id >= 24i8 && ev.event_id <= 28i8 {
+                    out.push((i, ev))
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn op_test_last_commands(pkts: [(i32, Vec<u8>)]) -> Option<(u64, xb_proto.CommandsCb)> {
+    let best: Option<(u64, xb_proto.CommandsCb)> = .None
+    for i in 0..pkts.len() {
+        let (pid, payload) = pkts[i]
+        if pid == xb_proto.PLAY_CB_COMMANDS {
+            if op_test_decode_commands(payload.view_of()) is .Some(tree) {
+                best = .Some((i, move tree))
+            }
+        }
+    }
+    best
+}
+
+priv fn op_test_assert_perm_before_commands(
+    pkts: [(i32, Vec<u8>)],
+    expected_eid: i32,
+    expected_event: i8,
+    want_gamemode: bool,
+) {
+    let perms = op_test_perm_events(pkts)
+    assert perms.len() == 1u64
+    let (perm_idx, ev) = perms[0]
+    assert ev.entity_id == expected_eid
+    assert ev.event_id == expected_event
+    let .Some((cmd_idx, tree)) = op_test_last_commands(pkts) else {
+        assert false
+        return
+    }
+    assert perm_idx < cmd_idx
+    assert test_count_pkt(pkts, xb_proto.PLAY_CB_COMMANDS) == 1u64
+    assert op_test_tree_has_literal(tree, "gamemode") == want_gamemode
+}
+
+priv fn op_test_attach_player(
+    mut srv: ServerState,
+    hub: std.sync.Shared<std.sync.Mutex<xb_net.LoopbackHub>>,
+    addr: str,
+    name: str,
+    eid: i32,
+    op_level: u8,
+) -> (xb_net.ConnId, xb_proto.Uuid) {
+    let conn = xb_net.client_connect(hub, addr)
+    let uuid = xb_proto.Uuid.offline_player(name)
+    let s = Session.new(conn, addr)
+    s.phase = .Play
+    s.entity_id = eid
+    s.name = name.clone()
+    s.uuid = uuid
+    s.op_level = op_level
+    let _ = srv.play_conns.insert(conn.raw)
+    srv.entity_to_conn.insert(eid, conn.raw)
+    srv.sessions.insert(conn.raw, move s)
+    (conn, uuid)
+}
+
+test "operator_sync clamps levels, ignores stale legacy ops after load, and skips missing sessions" {
+    assert op_clamp_level(0u8) == 0u8
+    assert op_clamp_level(2u8) == 2u8
+    assert op_clamp_level(4u8) == 4u8
+    assert op_clamp_level(9u8) == 4u8
+    assert op_permission_event_id(0u8) == 24i8
+    assert op_permission_event_id(1u8) == 25i8
+    assert op_permission_event_id(2u8) == 26i8
+    assert op_permission_event_id(3u8) == 27i8
+    assert op_permission_event_id(4u8) == 28i8
+    assert op_permission_event_id(9u8) == 28i8
+
+    provide { std.sys.MemFs, xb_plugins.HotLoader.Noop } {
+        let dir = "/op_sync_unit"
+        let srv = ac_test_server(dir, 1766620800i64, .None)
+        let alice_u = xb_proto.Uuid.offline_player("Alice")
+        let _ = srv.ops.insert("Alice")
+        assert op_session_level_for(srv, alice_u, "Alice") == 4u8
+        assert extra_session_op_level(srv, alice_u, "Alice") == 4u8
+
+        access_ensure_loaded(mut srv)
+        assert srv.access.loaded
+        let _ = srv.ops.insert("Alice")
+        assert op_session_level_for(srv, alice_u, "Alice") == 0u8
+        assert extra_session_op_level(srv, alice_u, "Alice") == 0u8
+
+        let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+        let hub_lay = hub.share()
+        provide { xb_net.NetTransport.Loopback(hub_lay) } {
+            let (watch, _) = op_test_attach_player(mut srv, hub, "127.0.0.1:43001", "Watch", 10, 0u8)
+            op_send_permission_level(mut srv, 999999u64)
+            assert test_drain_packets(hub, watch).is_empty()
+        }
+        std.sync.Shared.release_mutex(move hub_lay)
+        std.sync.Shared.release_mutex(move hub)
+    }
+}
+
+test "operator_sync enter_play sends own EntityEvent 24+level before Commands and keeps other players quiet" {
+    provide { std.sys.MemFs, xb_plugins.HotLoader.Noop } {
+        let dir = "/op_sync_join"
+        let now: i64 = 1766620800i64
+        std.sys.Fs.make_dir_all(dir)?
+        let op_u = xb_proto.Uuid.offline_player("JoinOp")
+        let mod_u = xb_proto.Uuid.offline_player("JoinMod")
+        let ops_json = std.text.join([
+            "[",
+            "  {\"uuid\":\"${op_u.to_dashed_str()}\",\"name\":\"JoinOp\",\"level\":4,\"bypassesPlayerLimit\":false},",
+            "  {\"uuid\":\"${mod_u.to_dashed_str()}\",\"name\":\"JoinMod\",\"level\":2,\"bypassesPlayerLimit\":false}",
+            "]\n",
+        ], "\n")
+        std.sys.write_text("$dir/ops.json", ops_json)?
+
+        let srv = ac_test_server(dir, now, .None)
+        let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+        let hub_lay = hub.share()
+        provide { xb_net.NetTransport.Loopback(hub_lay) } {
+            let (watch, _) = op_test_attach_player(mut srv, hub, "127.0.0.1:43100", "Watch", 1, 0u8)
+
+            let guest_c = xb_net.client_connect(hub, "127.0.0.1:43101")
+            let guest_s = Session.new(guest_c, "127.0.0.1:43101")
+            guest_s.name = "JoinGuest"
+            guest_s.uuid = xb_proto.Uuid.offline_player("JoinGuest")
+            assert !srv.sessions.contains(guest_c.raw)
+            assert enter_play(mut srv, move guest_s)
+            assert srv.sessions.contains(guest_c.raw)
+            let guest_eid = match srv.sessions.get_view(guest_c.raw) {
+                .Some(gs) => gs.entity_id,
+                .None => 0,
+            }
+            op_test_assert_perm_before_commands(test_drain_packets(hub, guest_c).view_of(), guest_eid, 24i8, false)
+            assert op_test_perm_events(test_drain_packets(hub, watch).view_of()).is_empty()
+
+            let op_c = xb_net.client_connect(hub, "127.0.0.1:43102")
+            let op_s = Session.new(op_c, "127.0.0.1:43102")
+            op_s.name = "JoinOp"
+            op_s.uuid = op_u
+            assert enter_play(mut srv, move op_s)
+            let op_eid = match srv.sessions.get_view(op_c.raw) {
+                .Some(os) => os.entity_id,
+                .None => 0,
+            }
+            op_test_assert_perm_before_commands(test_drain_packets(hub, op_c).view_of(), op_eid, 28i8, true)
+            assert op_test_perm_events(test_drain_packets(hub, guest_c).view_of()).is_empty()
+            assert op_test_perm_events(test_drain_packets(hub, watch).view_of()).is_empty()
+
+            let mod_c = xb_net.client_connect(hub, "127.0.0.1:43103")
+            let mod_s = Session.new(mod_c, "127.0.0.1:43103")
+            mod_s.name = "JoinMod"
+            mod_s.uuid = mod_u
+            assert enter_play(mut srv, move mod_s)
+            let mod_eid = match srv.sessions.get_view(mod_c.raw) {
+                .Some(ms) => ms.entity_id,
+                .None => 0,
+            }
+            op_test_assert_perm_before_commands(test_drain_packets(hub, mod_c).view_of(), mod_eid, 26i8, true)
+            assert op_test_perm_events(test_drain_packets(hub, op_c).view_of()).is_empty()
+            assert op_test_perm_events(test_drain_packets(hub, watch).view_of()).is_empty()
+        }
+        std.sync.Shared.release_mutex(move hub_lay)
+        std.sync.Shared.release_mutex(move hub)
+    }
+}
+
+test "operator_sync /op @a and /deop @a persist every target, unicast packets, and survive restart" {
+    provide { std.sys.MemFs, xb_plugins.HotLoader.Noop } {
+        let dir = "/op_sync_all"
+        let now: i64 = 1766620800i64
+        let srv = ac_test_server(dir, now, .None)
+        let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+        let hub_lay = hub.share()
+        provide { xb_net.NetTransport.Loopback(hub_lay) } {
+            let (alpha, alpha_u) = op_test_attach_player(mut srv, hub, "127.0.0.1:43201", "Alpha", 11, 0u8)
+            let (beta, beta_u) = op_test_attach_player(mut srv, hub, "127.0.0.1:43202", "Beta", 12, 0u8)
+            let (reply_op, _) = execute_command_line(
+                mut srv,
+                xb_net.ConnId { raw: 0u64 },
+                "Server",
+                0.0, 64.0, 0.0, 0.0f32, 0.0f32,
+                "/op @a",
+                true,
+                true,
+            )
+            assert reply_op.contains("Made Alpha a server operator")
+            assert reply_op.contains("Made Beta a server operator")
+
+            let ops_disk = std.sys.Fs.read_text("$dir/ops.json") catch { _ => { assert false; "" } }
+            assert ops_disk.contains(alpha_u.to_dashed_str())
+            assert ops_disk.contains(beta_u.to_dashed_str())
+            // A subsequent permission reconciliation must not replay the op transition.
+            perm_push_changed_viewers(mut srv)
+            op_test_assert_perm_before_commands(test_drain_packets(hub, alpha).view_of(), 11, 28i8, true)
+            op_test_assert_perm_before_commands(test_drain_packets(hub, beta).view_of(), 12, 28i8, true)
+
+            // Adding a third player while Alpha and Beta are already ops only updates Gamma.
+            let (gamma, gamma_u) = op_test_attach_player(mut srv, hub, "127.0.0.1:43203", "Gamma", 13, 0u8)
+            let (reply_mixed, _) = execute_command_line(
+                mut srv,
+                xb_net.ConnId { raw: 0u64 },
+                "Server",
+                0.0, 64.0, 0.0, 0.0f32, 0.0f32,
+                "/op @a",
+                true,
+                true,
+            )
+            assert reply_mixed == "Made Gamma a server operator"
+            assert test_drain_packets(hub, alpha).is_empty()
+            assert test_drain_packets(hub, beta).is_empty()
+            op_test_assert_perm_before_commands(test_drain_packets(hub, gamma).view_of(), 13, 28i8, true)
+
+            let restarted = ac_test_server(dir, now + 10i64, .None)
+            access_ensure_loaded(mut restarted)
+            assert op_session_level_for(restarted, alpha_u, "Alpha") == 4u8
+            assert op_session_level_for(restarted, beta_u, "Beta") == 4u8
+            assert op_session_level_for(restarted, gamma_u, "Gamma") == 4u8
+
+            // /deop @a removes and syncs all targets, never just the first.
+            let (reply_deop, _) = execute_command_line(
+                mut srv,
+                xb_net.ConnId { raw: 0u64 },
+                "Server",
+                0.0, 64.0, 0.0, 0.0f32, 0.0f32,
+                "/deop @a",
+                true,
+                true,
+            )
+            assert reply_deop.contains("Made Alpha no longer a server operator")
+            assert reply_deop.contains("Made Beta no longer a server operator")
+            assert reply_deop.contains("Made Gamma no longer a server operator")
+            let ops_after = std.sys.Fs.read_text("$dir/ops.json") catch { _ => { assert false; "" } }
+            assert !ops_after.contains(alpha_u.to_dashed_str())
+            assert !ops_after.contains(beta_u.to_dashed_str())
+            assert !ops_after.contains(gamma_u.to_dashed_str())
+            perm_push_changed_viewers(mut srv)
+            op_test_assert_perm_before_commands(test_drain_packets(hub, alpha).view_of(), 11, 24i8, false)
+            op_test_assert_perm_before_commands(test_drain_packets(hub, beta).view_of(), 12, 24i8, false)
+            op_test_assert_perm_before_commands(test_drain_packets(hub, gamma).view_of(), 13, 24i8, false)
+
+            let restarted2 = ac_test_server(dir, now + 20i64, .None)
+            access_ensure_loaded(mut restarted2)
+            assert op_session_level_for(restarted2, alpha_u, "Alpha") == 0u8
+            assert op_session_level_for(restarted2, beta_u, "Beta") == 0u8
+            assert op_session_level_for(restarted2, gamma_u, "Gamma") == 0u8
+
+            // Protected ops.json must not mutate session op_level or send packets.
+            srv.access.ops_protected = true
+            let fail_reply = op_handle_targets(mut srv, true, [alpha.raw])
+            assert fail_reply == "Nothing changed. The player is already an operator"
+            assert test_drain_packets(hub, alpha).is_empty()
+            if srv.sessions.get_view(alpha.raw) is .Some(a_after) {
+                assert a_after.op_level == 0u8
+            } else {
+                assert false
+            }
+        }
+        std.sync.Shared.release_mutex(move hub_lay)
+        std.sync.Shared.release_mutex(move hub)
+    }
+}
+
+test "operator_sync honors op-permission-level, uuid identity isolation, reload refresh, and deop whitelist kick" {
+    provide { std.sys.MemFs, xb_plugins.HotLoader.Noop } {
+        let dir = "/op_sync_edges"
+        let now: i64 = 1766620800i64
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.write_text("$dir/server.properties", "op-permission-level=2\nwhite-list=true\nenforce-whitelist=true\n")?
+
+        let srv = ac_test_server(dir, now, .None)
+        let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+        let hub_lay = hub.share()
+        provide { xb_net.NetTransport.Loopback(hub_lay) } {
+            let (alice, alice_u) = op_test_attach_player(mut srv, hub, "127.0.0.1:43301", "Alice", 21, 0u8)
+            let (watch, watch_u) = op_test_attach_player(mut srv, hub, "127.0.0.1:43302", "Watch", 22, 0u8)
+            assert access_whitelist_add(mut srv, watch_u.to_dashed_str(), "Watch")
+
+            let op_msg = op_handle_names(mut srv, 0u64, "Server", 0.0, 64.0, 0.0, 0.0f32, 0.0f32, true, ["Alice"])
+            assert op_msg == "Made Alice a server operator"
+            let ops_disk = std.sys.Fs.read_text("$dir/ops.json") catch { _ => { assert false; "" } }
+            assert ops_disk.contains("\"level\":2")
+            op_test_assert_perm_before_commands(test_drain_packets(hub, alice).view_of(), 21, 26i8, true)
+            assert test_drain_packets(hub, watch).is_empty()
+
+            // Different UUID with same name must not collide with Alice's op entry.
+            let other_u = "11111111-2222-3333-4444-555555555555"
+            assert access_op_add(mut srv, other_u, "Alice", 3u8)
+            assert access_op_remove(mut srv, other_u, "Alice")
+            assert ac_op_level_for(srv, ac_uuid_norm(alice_u.to_dashed_str()), "Alice") == 2u8
+
+            // Refresh sends EntityEvent only when cached session level drifted.
+            op_refresh_session_level(mut srv, alice.raw)
+            let steady = test_drain_packets(hub, alice)
+            assert op_test_perm_events(steady.view_of()).is_empty()
+            assert test_count_pkt(steady.view_of(), xb_proto.PLAY_CB_COMMANDS) == 1u64
+
+            if srv.sessions.remove(alice.raw) is .Some(asess) {
+                asess.op_level = 0u8
+                srv.sessions.insert(alice.raw, move asess)
+            }
+            op_refresh_session_level(mut srv, alice.raw)
+            op_test_assert_perm_before_commands(test_drain_packets(hub, alice).view_of(), 21, 26i8, true)
+            assert test_drain_packets(hub, watch).is_empty()
+
+            // Deopping an unlisted player under enforce-whitelist disconnects them after sync while keeping Watch online.
+            let deop_msg = op_handle_names(mut srv, 0u64, "Server", 0.0, 64.0, 0.0, 0.0f32, 0.0f32, false, ["Alice"])
+            assert deop_msg == "Made Alice no longer a server operator"
+            assert !srv.sessions.contains(alice.raw)
+            assert srv.sessions.contains(watch.raw)
+            assert op_test_perm_events(test_drain_packets(hub, watch).view_of()).is_empty()
+        }
+        std.sync.Shared.release_mutex(move hub_lay)
+        std.sync.Shared.release_mutex(move hub)
+    }
+}
+
+test "operator_sync op_send_initial_permission_level fingerprints detached session and avoids duplicate join pair" {
+    provide { std.sys.MemFs, xb_plugins.HotLoader.Noop } {
+        let dir = "/op_sync_initial_fp"
+        let srv = ac_test_server(dir, 1766620800i64, .None)
+        let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+        let hub_lay = hub.share()
+        provide { xb_net.NetTransport.Loopback(hub_lay) } {
+            let detached_c = xb_net.client_connect(hub, "127.0.0.1:43401")
+            let detached_s = Session.new(detached_c, "127.0.0.1:43401")
+            detached_s.phase = .Play
+            detached_s.entity_id = 31
+            detached_s.name = xb_api.own_str("DetachedGuest")
+            detached_s.uuid = xb_proto.Uuid.offline_player("DetachedGuest")
+            detached_s.op_level = 0u8
+            detached_s.hidden_command_paths = [xb_api.own_str("help")]
+
+            let dv = command_viewer_for_session(srv, detached_s, 0u8)
+            assert dv.name == "DetachedGuest"
+            assert dv.uuid == detached_s.uuid.to_dashed_str()
+            assert dv.hidden_paths.len() == 1u64 && dv.hidden_paths[0] == "help"
+
+            op_send_initial_permission_level(mut srv, detached_s)
+            assert !srv.sessions.contains(detached_c.raw)
+            assert srv.hot_plugins.viewer_perm_fps.lookup(detached_c.raw).is_some()
+            let init_pkts = test_drain_packets(hub, detached_c)
+            op_test_assert_perm_before_commands(init_pkts.view_of(), 31, 24i8, false)
+            match op_test_last_commands(init_pkts.view_of()) {
+                .Some(pair) => { assert !op_test_tree_has_literal(pair.1, "help") },
+                .None => { assert false },
+            }
+
+            let _ = srv.play_conns.insert(detached_c.raw)
+            srv.entity_to_conn.insert(31, detached_c.raw)
+            srv.sessions.insert(detached_c.raw, move detached_s)
+            perm_on_player_join_after(mut srv, detached_c.raw)
+            assert test_drain_packets(hub, detached_c).is_empty()
+
+            // Anonymous detached send without an explicit viewer still clears any stale fingerprint.
+            let anon_c = xb_net.client_connect(hub, "127.0.0.1:43402")
+            srv.hot_plugins.viewer_perm_fps.insert(anon_c.raw, (1u64, 0u8, 0u64))
+            assert command_viewer_for(srv, anon_c, 0u8).name.is_empty()
+            perm_push_op_commands(mut srv, anon_c, 32, 0u8, true)
+            assert srv.hot_plugins.viewer_perm_fps.lookup(anon_c.raw).is_none()
+            op_test_assert_perm_before_commands(test_drain_packets(hub, anon_c).view_of(), 32, 24i8, false)
+        }
+        std.sync.Shared.release_mutex(move hub_lay)
+        std.sync.Shared.release_mutex(move hub)
+    }
+}

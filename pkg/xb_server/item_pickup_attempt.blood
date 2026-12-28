@@ -1,0 +1,56 @@
+/// Pre-pickup plugin gate (`HOT_EVENT_ITEM_PICKUP_ATTEMPT`) for dropped items.
+/// Preserves the live `Session` in `srv.sessions` across plugin dispatch and
+/// action application so actions observe the player consistently and a veto
+/// leaves the ground stack untouched with zero side effects.
+namespace xb_server
+
+/// Builds `HotActorMeta` for a pickup attempt with encoded `event_stack` and
+/// main-hand `held_custom_id` populated before pickup mutates inventory.
+priv fn build_pickup_attempt_actor(
+    srv: ServerState,
+    conn_raw: u64,
+    stack: xb_menu.ItemStack,
+) -> Option<xb_plugins.HotActorMeta> {
+    let .Some(actor) = build_actor_meta_by_conn(srv, conn_raw) else {
+        return .None
+    }
+    actor.event_stack = plugin_stack_encode(srv, stack) ?? ""
+    if mod_hand_item_id(srv, conn_raw, 0) is .Some(cid) {
+        actor.held_custom_id = move cid
+    }
+    .Some(move actor)
+}
+
+/// Dispatches `HOT_EVENT_ITEM_PICKUP_ATTEMPT` while `s` is parked back in
+/// `srv.sessions`, applies returned plugin actions safely, and returns the
+/// decision along with the updated session (or `.None` if an action removed it).
+priv fn pickup_dispatch_attempt_for_stack(
+    mut srv: ServerState,
+    conn_raw: u64,
+    move s: Session,
+    stack: xb_menu.ItemStack,
+    item_id: u32,
+    item_name: str,
+    count: i64,
+) -> (xb_api.EventDecision, Option<Session>) needs { xb_net.NetTransport, xb_plugins.HotLoader } {
+    if srv.hot_plugins.is_empty() || xb_menu.is_empty(stack) {
+        return (.Allow, .Some(move s))
+    }
+    srv.sessions.insert(conn_raw, move s)
+    refresh_plugin_actor_if_loaded(mut srv, conn_raw)
+    let .Some(actor) = build_pickup_attempt_actor(srv, conn_raw, stack) else {
+        return (.Allow, srv.sessions.remove(conn_raw))
+    }
+    let actions = take_actions_buf(mut srv)
+    let dec = srv.hot_plugins.dispatch_pickup_attempt(
+        srv.tick,
+        srv.play_conns.len(),
+        actor,
+        item_id,
+        item_name,
+        count,
+        mut actions,
+    )
+    apply_and_restore_actions(mut srv, move actions)
+    (dec, srv.sessions.remove(conn_raw))
+}

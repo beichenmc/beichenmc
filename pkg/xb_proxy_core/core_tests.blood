@@ -1,0 +1,523 @@
+/// Targeted tests for framing, Velocity forwarding, HAProxy parsing, config parsing,
+/// status formatting, and wire codec edge cases.
+namespace xb_proxy_core
+
+test "varint handles boundaries, negatives, partial and oversized input" {
+    let out = std.bytes.Bytes.with_capacity(16)
+    write_varint(mut out, 0)
+    write_varint(mut out, 127)
+    write_varint(mut out, 128)
+    write_varint(mut out, -1)
+    let buf = std.bytes.Bytes.into_vec(move out)
+    let .Some((v0, p1)) = read_varint(buf.view_of(), 0) else { assert false; return }
+    assert v0 == 0 && p1 == 1
+    let .Some((v1, p2)) = read_varint(buf.view_of(), p1) else { assert false; return }
+    assert v1 == 127 && p2 == 2
+    let .Some((v2, p3)) = read_varint(buf.view_of(), p2) else { assert false; return }
+    assert v2 == 128 && p3 == 4
+    let .Some((v3, p4)) = read_varint(buf.view_of(), p3) else { assert false; return }
+    assert v3 == -1 && p4 == buf.len()
+    // Truncated multi-byte VarInt needs more; 6 continuation bytes is invalid.
+    assert var_read(buf.view_of()[0..0], 0) is .NeedMore
+    let partial = std.bytes.of_str("")
+    partial.push(0x80u8)
+    assert var_read(partial.view_of(), 0) is .NeedMore
+    let bad = std.bytes.of_str("")
+    for i in 0..5 {
+        bad.push(0x80u8)
+    }
+    assert var_read(bad.view_of(), 0) is .Invalid
+}
+
+test "frame codec round trips uncompressed and threshold-compressed frames" {
+    let payload_small = std.bytes.of_str("small-payload")
+    let wire = encode_frame(payload_small.view_of(), -1) ?? { assert false; return }
+    let inbox = std.bytes.Bytes.with_capacity(64)
+    inbox.push_bytes(wire.view_of())
+    let .Some(got) = take_frame(mut inbox, -1) else { assert false; return }
+    assert bytes_eq(got.view_of(), payload_small.view_of())
+    assert inbox.len() == 0
+
+    // Below threshold: uncompressed body prefixed by zero data length.
+    let wire2 = encode_frame(payload_small.view_of(), 256) ?? { assert false; return }
+    let inbox2 = std.bytes.Bytes.with_capacity(64)
+    inbox2.push_bytes(wire2.view_of())
+    let .Some(got2) = take_frame(mut inbox2, 256) else { assert false; return }
+    assert bytes_eq(got2.view_of(), payload_small.view_of())
+
+    // Above threshold: zlib-compressed.
+    let big: Vec<u8> = Vec.with_capacity(2048)
+    for i in 0..2048 {
+        big.push((i % 251).to_u8())
+    }
+    let wire3 = encode_frame(big.view_of(), 256) ?? { assert false; return }
+    let inbox3 = std.bytes.Bytes.with_capacity(4096)
+    inbox3.push_bytes(wire3.view_of())
+    let .Some(got3) = take_frame(mut inbox3, 256) else { assert false; return }
+    assert bytes_eq(got3.view_of(), big.view_of())
+}
+
+test "take_frame handles partial input and multiple frames in one read" {
+    let a = std.bytes.of_str("first-packet")
+    let b = std.bytes.of_str("second-packet")
+    let fa = encode_frame(a.view_of(), -1) ?? { assert false; return }
+    let fb = encode_frame(b.view_of(), -1) ?? { assert false; return }
+    let inbox = std.bytes.Bytes.with_capacity(64)
+    inbox.push_bytes(fa.view_of())
+    // Feed a partial second frame; first must decode and leave the tail.
+    let cut = fb.len() / 2
+    for i in 0..cut {
+        inbox.push_byte(fb[i])
+    }
+    let .Some(g1) = take_frame(mut inbox, -1) else { assert false; return }
+    assert bytes_eq(g1.view_of(), a.view_of())
+    assert take_frame(mut inbox, -1) is .None
+    for i in cut..fb.len() {
+        inbox.push_byte(fb[i])
+    }
+    let .Some(g2) = take_frame(mut inbox, -1) else { assert false; return }
+    assert bytes_eq(g2.view_of(), b.view_of())
+    assert inbox.len() == 0
+
+    // Empty payload and zero-length frame are invalid.
+    assert encode_frame([], -1) is .None
+    let zero = std.bytes.Bytes.new()
+    zero.push_byte(0u8)
+    let .Some(empty) = take_frame(mut zero, -1) else { assert false; return }
+    assert empty.len() == 0
+}
+
+test "take_frame rejects corrupt zlib and oversized declared lengths" {
+    // Frame length 2: data_len=1 (compressed) followed by garbage.
+    let corrupt = std.bytes.Bytes.new()
+    corrupt.push_byte(2u8)
+    corrupt.push_byte(1u8)
+    corrupt.push_byte(0x78u8)
+    let .Some(empty2) = take_frame(mut corrupt, 0) else { assert false; return }
+    assert empty2.len() == 0
+
+    // Declared uncompressed length above the 8 MiB bound.
+    let huge = std.bytes.Bytes.with_capacity(16)
+    huge.push_byte(5u8)
+    write_varint(mut huge, 9_000_000)
+    huge.push_byte(0u8)
+    let .Some(empty3) = take_frame(mut huge, 0) else { assert false; return }
+    assert empty3.len() == 0
+}
+
+test "velocity_payload v4 signs data with HMAC-SHA256 and no properties" {
+    provide { xb_ossl.Ossl } {
+    let secret = "test-secret-key"
+    let uuid = std.bytes.of_str("0123456789abcdef")
+    let payload_opt = velocity_payload(secret, "203.0.113.7", "Alice", uuid.view_of())
+    let .Some(payload) = payload_opt else { assert false; return }
+    assert payload.len() > 32
+    let sig = payload[0..32]
+    let data = payload[32..payload.len()]
+    let expected_opt = xb_ossl.hmac_sha256(secret, data)
+    let .Some(expected) = expected_opt else { assert false; return }
+    assert expected.len() == 32
+    assert xb_ossl.equal(sig, expected.view_of())
+
+    let .Some((ver, p1)) = read_varint(data, 0) else { assert false; return }
+    assert ver == 4
+    let .Some((ip, p2)) = read_string(data, p1, 128) else { assert false; return }
+    assert ip == "203.0.113.7"
+    let .Some((got_uuid, p3)) = read_uuid(data, p2) else { assert false; return }
+    assert bytes_eq(got_uuid.view_of(), uuid.view_of())
+    let .Some((name, p4)) = read_string(data, p3, 16) else { assert false; return }
+    assert name == "Alice"
+    let .Some((props, p5)) = read_varint(data, p4) else { assert false; return }
+    assert props == 0 && p5 == data.len()
+
+    assert velocity_payload("", "1.2.3.4", "Alice", uuid.view_of()) is .None
+    assert velocity_payload(secret, "1.2.3.4", "Alice", uuid.view_of()[0..15]) is .None
+
+    }
+}
+
+test "parse_config_text reads Velocity and XBeichen sections" {
+    let text = "bind = \"127.0.0.1:25577\"\nmotd = \"XBeichen &aProxy\"\nshow-max-players = 10\nonline-mode = false\nplayer-info-forwarding-mode = \"modern\"\nforwarding-secret-file = \"/tmp/secret\"\n\n[servers]\nxbeichen = \"127.0.0.1:25566\"\ntry = [\"xbeichen\"]\n\n[advanced]\ncompression-threshold = 256\ncompression-level = 2\nlogin-ratelimit = 0\nconnection-timeout = 5000\nread-timeout = 15000\n\n[via]\nenabled = true\nmin-protocol = 763\nmax-protocol = 779\ndefault-backend-protocol = 778\n\n[via.backend-protocols]\nxbeichen = 778\n\n[geyser]\nenabled = false\nbind = \"0.0.0.0:19132\"\n\n[antibot]\nenabled = false\n\n[limbo]\nenabled = false\n\n[skins]\nenabled = false\n\n[luckperms]\nenabled = false\n\n[plhide]\nenabled = true\nmode = \"blacklist\"\ncommands = [\"plugins\", \"ver\"]\n\n[telemetry]\ntcp-info-enabled = false\n"
+    let cfg = parse_config_text(text, "/tmp")
+    assert cfg.bind == "127.0.0.1:25577"
+    assert cfg.motd == "XBeichen &aProxy"
+    assert cfg.max_players == 10
+    assert !cfg.online_mode
+    assert cfg.forwarding_mode == "modern"
+    assert cfg.secret_file == "/tmp/secret"
+    let .Some(addr) = cfg.backends.lookup("xbeichen") else { assert false; return }
+    assert addr == "127.0.0.1:25566"
+    assert cfg.try_order.len() == 1 && cfg.try_order[0] == "xbeichen"
+    assert cfg.compression_threshold == 256 && cfg.compression_level == 2u8
+    assert cfg.login_ratelimit_ms == 0 && cfg.read_timeout_ms == 15000
+    assert cfg.via_min_protocol == 763 && cfg.via_max_protocol == 779
+    assert cfg.via_default_backend_protocol == 778
+    let .Some(vp) = cfg.via_backend_protocols.lookup("xbeichen") else { assert false; return }
+    assert vp == 778
+    assert cfg.legacy_bridge_error.is_empty() && validate_legacy_bridge_stanzas(text).is_empty()
+    assert !cfg.antibot_enabled && !cfg.limbo_enabled && !cfg.skins_enabled
+    assert !cfg.luckperms_enabled
+    assert cfg.plhide_enabled && cfg.plhide_mode == "blacklist" && cfg.plhide_commands.len() == 2
+    assert !cfg.telemetry_tcp_info_enabled
+}
+
+test "haproxy v1, v2 and local headers parse and consume exact lengths" {
+    let v1 = std.bytes.of_str("PROXY TCP4 203.0.113.42 10.0.0.1 54321 25565\r\nNEXT")
+    let h1 = parse_proxy_header(v1.view_of())
+    match h1 {
+        .Remote { ip, port, consumed } => {
+            assert ip == "203.0.113.42" && port == 54321u16 && consumed == 46
+        },
+        _ => { assert false },
+    }
+    let partial = std.bytes.of_str("PROXY TCP4 203.0.113.42")
+    assert parse_proxy_header(partial.view_of()) is .NeedMore
+    let local_v1 = std.bytes.of_str("PROXY UNKNOWN\r\n")
+    assert parse_proxy_header(local_v1.view_of()) is .Local
+
+    let v2 = std.bytes.of_str("")
+    let sig: Vec<u8> = Vec.with_capacity(12)
+    sig.push(13u8)
+    sig.push(10u8)
+    sig.push(13u8)
+    sig.push(10u8)
+    sig.push(0u8)
+    sig.push(13u8)
+    sig.push(10u8)
+    sig.push(81u8)
+    sig.push(85u8)
+    sig.push(73u8)
+    sig.push(84u8)
+    sig.push(10u8)
+    v2.push_bytes(sig.view_of())
+    v2.push_byte(0x21u8)
+    v2.push_byte(0x11u8)
+    v2.push_byte(0u8)
+    v2.push_byte(12u8)
+    v2.push_byte(203u8)
+    v2.push_byte(0u8)
+    v2.push_byte(113u8)
+    v2.push_byte(42u8)
+    v2.push_byte(10u8)
+    v2.push_byte(0u8)
+    v2.push_byte(0u8)
+    v2.push_byte(1u8)
+    v2.push_byte(0xD4u8)
+    v2.push_byte(0x31u8)
+    v2.push_byte(0x63u8)
+    v2.push_byte(0xDDu8)
+    v2.push_bytes(std.bytes.of_str("MC").view_of())
+    let h2 = parse_proxy_header(v2.view_of())
+    match h2 {
+        .Remote { ip, port, consumed } => {
+            assert ip == "203.0.113.42" && port == 54321u16 && consumed == 28
+        },
+        _ => { assert false },
+    }
+    // Truncated v2 body needs more.
+    assert parse_proxy_header(v2.view_of()[0..20]) is .NeedMore
+    let junk = std.bytes.of_str("GET / HTTP/1.1\r\n")
+    assert parse_proxy_header(junk.view_of()) is .Invalid
+}
+
+test "status helpers escape JSON, convert MOTD codes, and base64 encode" {
+    assert json_escape("a\"b\\c\n") == "a\\\"b\\\\c\\n"
+    let comp = motd_component_json("&aHello <bold>World</bold> 北辰")
+    assert comp.contains("\"color\":\"green\"")
+    assert !comp.contains("#55ff55")
+    assert comp.contains("\"bold\":true")
+    assert comp.contains("北辰")
+    let hex_comp = motd_component_json("&#FF55AA&lHi&cNo")
+    assert hex_comp.contains("\"text\":\"Hi\",\"color\":\"#ff55aa\",\"bold\":true")
+    assert hex_comp.contains("{\"text\":\"No\",\"color\":\"red\"}")
+    let x_comp = motd_component_json("&x&A&B&C&D&E&FX<bold><#112233>Z</color>")
+    assert x_comp.contains("{\"text\":\"X\",\"color\":\"#abcdef\"}")
+    assert x_comp.contains("{\"text\":\"Z\",\"color\":\"#112233\",\"bold\":true}")
+    assert base64_encode(std.bytes.of_str("hi").view_of()) == "aGk="
+    let empty_bytes: Vec<u8> = Vec.new()
+    assert base64_encode(empty_bytes.view_of()) == ""
+}
+
+test "uuid helpers format and parse dashed and plain hex" {
+    let hex = "00112233445566778899aabbccddeeff"
+    let .Some(uuid) = uuid_from_hex(hex) else { assert false; return }
+    assert uuid_nodash(uuid.view_of()) == hex
+    let dashed = "00112233-4455-6677-8899-aabbccddeeff"
+    let .Some(u2) = uuid_from_hex(dashed) else { assert false; return }
+    assert bytes_eq(uuid.view_of(), u2.view_of())
+    assert uuid_from_hex("0011") is .None
+    assert uuid_from_hex("zz112233445566778899aabbccddeeff") is .None
+}
+
+test "parse_config_text reads bans section for local moderation store" {
+    let text = "bind = \"127.0.0.1:25577\"\n[servers]\nlobby = \"127.0.0.1:25566\"\n[bans]\nenabled = true\nfile = \"custom-punishments.json\"\n"
+    let cfg = parse_config_text(text, "/tmp")
+    assert cfg.bans_enabled
+    assert cfg.bans_file == "custom-punishments.json"
+}
+
+test "ProxyHub tracks cross-worker sessions and dispatches actions to peers" {
+    let hub = ProxyHub.new(4u64)
+    hub.register_session(0u64, 10, "Staff1", "10.0.0.1")
+    hub.register_session(1u64, 20, "Target", "10.0.0.2")
+    hub.register_session(2u64, 30, "Target", "10.0.0.3")
+    // Closing the stale session on worker 1 must not remove worker 2's session.
+    hub.unregister_session(1u64, 20, "Target")
+    assert hub.find_player_ip("target") == "10.0.0.3"
+    assert hub.all_player_names().len() == 2
+
+    hub.enqueue_peers(0u64, .KickPlayer { target: "Target", reason: "test" })
+    assert hub.drain_worker(0u64).len() == 0
+    assert hub.drain_worker(1u64).len() == 1
+    assert hub.drain_worker(2u64).len() == 1
+    assert hub.drain_worker(3u64).len() == 1
+    assert hub.drain_worker(1u64).len() == 0
+
+    hub.enqueue_all(.NotifyStaff { perm: "ab.notify.kick", message: "[Mod] Staff1 kicked Target" })
+    for w in 0..4u64 {
+        assert hub.drain_worker(w).len() == 1
+    }
+}
+
+test "kick still succeeds with staff notify when bans are disabled" {
+    let store = xb_proxy_addons.ModerationStore.new(false)
+    let kick_out = apply_moderation_store(mut store, "kick", "Target", 0i64, "rule break", "Staff1", "", 1_700_000_000_000i64)
+    assert kick_out.ok
+    assert !kick_out.suppress_notify
+    assert !store.dirty
+    assert store.records.len() == 0
+
+    let ban_out = apply_moderation_store(mut store, "ban", "Target", 0i64, "cheats", "Staff1", "", 1_700_000_000_000i64)
+    assert !ban_out.ok
+    assert ban_out.suppress_notify
+    assert ban_out.reply_override.len() == 1
+}
+
+test "hub_switch_target_for_host uses try_order, forced hosts, and preserves server_names" {
+    let empty_cfg = Config.defaults()
+    assert hub_switch_target_for_host(empty_cfg, "", "lobby") is .None
+
+    let single_cfg = parse_config_text("bind = \"127.0.0.1:25577\"\n[servers]\nlobby = \"127.0.0.1:25566\"\ntry = [\"lobby\"]\n", "/tmp")
+    assert hub_switch_target_for_host(single_cfg, "", "other") is .None
+    assert hub_switch_target_for_host(single_cfg, "", "LOBBY") is .None
+
+    let rev_cfg = parse_config_text("bind = \"127.0.0.1:25577\"\n[servers]\nold_lobby = \"127.0.0.1:25566\"\nnew_hub = \"127.0.0.1:25567\"\ntry = [\"New_Hub\", \"old_lobby\"]\n", "/tmp")
+    let listed = server_names(rev_cfg)
+    assert listed.len() == 2 && listed[0] == "old_lobby" && listed[1] == "new_hub"
+    let .Some(rev_t) = hub_switch_target_for_host(rev_cfg, "", "old_lobby") else { assert false; return }
+    assert rev_t == "new_hub"
+    assert hub_switch_target_for_host(rev_cfg, "", "NEW_HUB") is .None
+    assert hub_switch_target_for_host(rev_cfg, "", "new_hub") is .None
+
+    let skip_cfg = parse_config_text("bind = \"127.0.0.1:25577\"\n[servers]\nold_lobby = \"127.0.0.1:25566\"\nnew_hub = \"127.0.0.1:25567\"\ntry = [\"\", \"missing\", \"new_hub\"]\n", "/tmp")
+    let .Some(skip_t) = hub_switch_target_for_host(skip_cfg, "", "old_lobby") else { assert false; return }
+    assert skip_t == "new_hub"
+
+    let invalid_try_cfg = parse_config_text("bind = \"127.0.0.1:25577\"\n[servers]\nold_lobby = \"127.0.0.1:25566\"\nnew_hub = \"127.0.0.1:25567\"\ntry = [\"missing1\", \"missing2\"]\n", "/tmp")
+    assert hub_switch_target_for_host(invalid_try_cfg, "", "old_lobby") is .None
+
+    let no_try_cfg = parse_config_text("bind = \"127.0.0.1:25577\"\n[servers]\nold_lobby = \"127.0.0.1:25566\"\nnew_hub = \"127.0.0.1:25567\"\n", "/tmp")
+    let .Some(fallback_t) = hub_switch_target_for_host(no_try_cfg, "", "new_hub") else { assert false; return }
+    assert fallback_t == "old_lobby"
+    assert hub_switch_target_for_host(no_try_cfg, "", "OLD_LOBBY") is .None
+
+    let forced_cfg = parse_config_text("bind = \"127.0.0.1:25577\"\n[servers]\nmain = \"127.0.0.1:25566\"\nalt_hub = \"127.0.0.1:25567\"\narena = \"127.0.0.1:25568\"\ntry = [\"main\"]\n[forced-hosts]\nalt.example.com = [\"Alt_Hub\"]\n\"dq.example.com\" = [\"Alt_Hub\"]\n'sq.example.com' = [\"Alt_Hub\"]\n\"seg\".'mix.example.com' = [\"Alt_Hub\"]\nstale.example.com = [\"missing\"]\n", "/tmp")
+    // Parsed forced-host keys are unquoted and lowercased across bare, double, single, and dotted-segment forms.
+    assert forced_cfg.forced_hosts.lookup("dq.example.com") is .Some(_)
+    assert forced_cfg.forced_hosts.lookup("sq.example.com") is .Some(_)
+    assert forced_cfg.forced_hosts.lookup("seg.mix.example.com") is .Some(_)
+    // Forced host matching alt_hub still targets global try_order[0] ("main") for /hub, matching Rust commands.rs:80.
+    let .Some(fh_from_alt) = hub_switch_target_for_host(forced_cfg, "ALT.EXAMPLE.COM\0extra", "alt_hub") else { assert false; return }
+    assert fh_from_alt == "main"
+    let .Some(fh_dq) = hub_switch_target_for_host(forced_cfg, "dq.example.com", "alt_hub") else { assert false; return }
+    assert fh_dq == "main"
+    let .Some(fh_sq) = hub_switch_target_for_host(forced_cfg, "sq.example.com\0extra", "ALT_HUB") else { assert false; return }
+    assert fh_sq == "main"
+    let .Some(fh_seg) = hub_switch_target_for_host(forced_cfg, "seg.mix.example.com", "arena") else { assert false; return }
+    assert fh_seg == "main"
+    // Already on global hub passes through regardless of handshake host.
+    assert hub_switch_target_for_host(forced_cfg, "alt.example.com", "main") is .None
+    assert hub_switch_target_for_host(forced_cfg, "play.example.com", "MAIN") is .None
+    let .Some(global_from_arena) = hub_switch_target_for_host(forced_cfg, "play.example.com", "arena") else { assert false; return }
+    assert global_from_arena == "main"
+    let .Some(stale_fallback) = hub_switch_target_for_host(forced_cfg, "stale.example.com", "alt_hub") else { assert false; return }
+    assert stale_fallback == "main"
+    let forced_listed = server_names(forced_cfg)
+    assert forced_listed.len() == 3 && forced_listed[0] == "main" && forced_listed[1] == "alt_hub" && forced_listed[2] == "arena"
+    assert normalize_handshake_host("  ALT.EXAMPLE.COM.:25565///meta?x=1\0FML\0") == "alt.example.com"
+    assert normalize_handshake_host("[::1]:25565") == "::1"
+    let (en, ea, ep) = resolve_entry_server(forced_cfg, "ALT.EXAMPLE.COM.:25565\0FML\0")
+    assert en == "alt_hub" && ea == "127.0.0.1:25567" && ep == 778
+}
+
+test "telemetry defaults, channel sanitization, and failover route traversal" {
+    let def = Config.defaults()
+    assert def.telemetry_tcp_info_enabled
+    assert def.telemetry_channel == "beichen:tcp_info"
+    assert def.telemetry_tcp_info_interval_ms == 250u64
+    assert def.failover_on_unexpected_server_disconnect
+    assert parse_config_text("[servers]\nhub = \"127.0.0.1:25566\"\n", "/tmp").telemetry_tcp_info_enabled
+    assert !parse_config_text("[servers]\nhub = \"127.0.0.1:25566\"\n[telemetry]\ntcp-info-enabled = false\n", "/tmp").telemetry_tcp_info_enabled
+    provide { xb_ossl.Ossl } {
+        let sample = xb_proxy_addons.TelemetrySample {
+            timestamp_us: 1u64,
+            rtt_us: 100u32,
+            rttvar_us: 10u32,
+            min_rtt_us: 50u32,
+            total_retrans: 0u32,
+            lost: 0u32,
+            retrans: 0u32,
+            last_ack_age_us: 0u32,
+        }
+        assert build_tcp_info_packet_body("beichen:tcp_info", sample, []) is .None
+        assert build_tcp_info_packet_body("beichen:client_meta", sample, []) is .None
+    }
+
+    let text = "bind = \"127.0.0.1:25577\"\n[servers]\nhub = \"127.0.0.1:25566\"\ngame = \"127.0.0.1:25567\"\ntry = [\"hub\", \"game\"]\n[forced-hosts]\ngame.bp26.local = [\"game\", \"hub\"]\n[advanced]\nfailover-on-unexpected-server-disconnect = true\n[telemetry]\ntcp-info-enabled = true\ntcp-info-channel = \"beichen:client_meta\"\ntcp-info-interval-ms = 10\n"
+    let cfg = parse_config_text(text, "/tmp")
+    assert cfg.telemetry_tcp_info_enabled
+    assert cfg.telemetry_channel == "beichen:tcp_info"
+    assert cfg.telemetry_tcp_info_interval_ms == 50u64
+    assert reserved_c2s_channel(cfg, "beichen:tcp_info")
+    assert reserved_c2s_channel(cfg, "BEICHEN:CLIENT_META")
+
+    let entry_routes = candidate_route_list(cfg, "entry.bp26.local")
+    assert entry_routes.len() == 2 && entry_routes[0] == "hub" && entry_routes[1] == "game"
+    let fh_routes = candidate_route_list(cfg, "GAME.BP26.LOCAL:25565")
+    assert fh_routes.len() == 2 && fh_routes[0] == "game" && fh_routes[1] == "hub"
+    let .Some(fb1) = next_failover_backend(cfg, "entry.bp26.local", "hub", []) else { assert false; return }
+    assert fb1 == "game"
+    let tried1: Vec<str> = []
+    tried1.push("hub")
+    tried1.push("game")
+    assert next_failover_backend(cfg, "entry.bp26.local", "game", tried1.view_of()) is .None
+    let .Some(fb_fh) = next_failover_backend(cfg, "game.bp26.local", "game", []) else { assert false; return }
+    assert fb_fh == "hub"
+    let .Some(hub_from_game) = hub_switch_target_for_host(cfg, "game.bp26.local", "game") else { assert false; return }
+    assert hub_from_game == "hub"
+}
+
+test "client_meta and status_advertised_protocol cover translated and unknown clients" {
+    let native_meta = build_edge_client_meta(778, 778, false)
+    assert native_meta.protocol_version == 778 && !native_meta.is_bedrock && native_meta.translator_kind == xb_proxy_addons.TRANSLATOR_KIND_NATIVE
+    let via_meta = build_edge_client_meta(769, 778, false)
+    assert via_meta.protocol_version == 769 && !via_meta.is_bedrock && via_meta.translator_kind == xb_proxy_addons.TRANSLATOR_KIND_BEICHEN_VIA
+    let bedrock_meta = build_edge_client_meta(778, 778, true)
+    assert bedrock_meta.is_bedrock && bedrock_meta.translator_kind == xb_proxy_addons.TRANSLATOR_KIND_GEYSER
+
+    let cfg = Config.defaults()
+    cfg.via_min_protocol = 769
+    cfg.via_max_protocol = 779
+    cfg.via_default_backend_protocol = 778
+    assert status_advertised_protocol(cfg, "localhost", 777, true) == 777
+    assert status_advertised_protocol(cfg, "localhost", 779, true) == 779
+    assert status_advertised_protocol(cfg, "localhost", 47, true) == 779
+    assert status_advertised_protocol(cfg, "localhost", 999, true) == 779
+    assert status_advertised_protocol(cfg, "localhost", 763, true) == 779
+    assert status_advertised_protocol(cfg, "localhost", 777, false) == 778
+    cfg.via_enabled = false
+    assert status_advertised_protocol(cfg, "localhost", 47, true) == 778
+}
+
+test "hub, lobby, and proxy command denials format exact structured text" {
+    let hub_denied = motd_component_json(proxy_hub_denied_text())
+    assert extract_plain_text_from_json(hub_denied) == "[北辰] No tienes permiso para /hub."
+    assert hub_denied.contains("\"color\":\"red\"")
+    assert hub_denied.contains("\"color\":\"gray\"")
+    assert hub_denied.contains("\"color\":\"yellow\"")
+    assert !hub_denied.contains("#ff5555")
+    assert !hub_denied.contains("#ffff55")
+    assert extract_plain_text_from_json(motd_component_json(proxy_command_denied_text("lobby"))) == "[北辰] No tienes permiso para /hub."
+    assert extract_plain_text_from_json(motd_component_json(proxy_command_denied_text("beichen:hub"))) == "[北辰] No tienes permiso para /hub."
+    assert extract_plain_text_from_json(motd_component_json(proxy_hub_switch_text("lobby"))) == "[北辰] Volviendo a lobby..."
+    assert extract_plain_text_from_json(motd_component_json(proxy_command_denied_text("list"))) == "[北辰] No tienes permiso para /glist."
+    assert extract_plain_text_from_json(motd_component_json(proxy_command_denied_text("viaver"))) == "[北辰] No tienes permiso para /viaver."
+    assert extract_plain_text_from_json(motd_component_json(proxy_command_denied_text("server"))) == "[北辰] No tienes permiso para /server."
+    assert strip_namespace_prefix_in_line("/advancedban:ban Steve grief", "ban") == "ban Steve grief"
+    assert strip_namespace_prefix_in_line("/beichen:hub", "hub") == "hub"
+    assert utf16_len("/hub 北辰") == 7
+}
+
+test "command visibility and suggestions match roles, denials, bans flag, and ordinary commands" {
+    let cfg = parse_config_text("bind = \"127.0.0.1:25577\"\n[servers]\nlobby = \"127.0.0.1:25566\"\nuhc = \"127.0.0.1:25567\"\ntry = [\"lobby\", \"uhc\"]\n[bans]\nenabled = true\n", "/tmp")
+    let perms_json = "{\"default_group\":\"default\",\"groups\":{\"default\":[\"beichen.proxy.server\",\"beichen.proxy.hub\",\"beichen.proxy.glist\",\"beichen.proxy.skin\",\"beichen.proxy.list\",\"beichen.proxy.help\"],\"staff\":[\"group:default\",\"beichen.mod.ban\",\"beichen.mod.kick\",\"beichen.proxy.kick\"],\"admin\":[\"*\"]},\"users\":{\"Mod\":[\"group:staff\"],\"Owner\":[\"group:admin\"],\"NoHub\":[\"group:default\",\"-beichen.proxy.hub\"]}}"
+    let perms = xb_proxy_addons.PermissionStore.from_json(true, perms_json)
+    let online: Vec<str> = ["Alice", "Bob"]
+
+    // Multi-backend off-hub: default gets hub/lobby/server, not ban/send/alert/viaver.
+    let (def_hide, def_add) = proxy_command_lists_for(perms, cfg, "", "uhc", "Regular")
+    assert list_contains_ci(def_add.view_of(), "hub")
+    assert list_contains_ci(def_add.view_of(), "lobby")
+    assert list_contains_ci(def_add.view_of(), "server")
+    assert list_contains_ci(def_hide.view_of(), "ban")
+    assert list_contains_ci(def_hide.view_of(), "send")
+    assert list_contains_ci(def_hide.view_of(), "alert")
+    assert list_contains_ci(def_hide.view_of(), "viaver")
+
+    // Explicit -beichen.proxy.hub denies hub/lobby in lists and suggestions.
+    let (nh_hide, nh_add) = proxy_command_lists_for(perms, cfg, "", "uhc", "NoHub")
+    assert list_contains_ci(nh_hide.view_of(), "hub")
+    assert list_contains_ci(nh_hide.view_of(), "lobby")
+    assert !list_contains_ci(nh_add.view_of(), "hub")
+    let nh_sugg = complete_proxy_command_for(perms, cfg, "", "uhc", "NoHub", online.view_of(), "/hub ")
+    let .Some((nh_start, nh_len, nh_items)) = nh_sugg else { assert false; return }
+    assert nh_start == 5 && nh_len == 0 && nh_items.len() == 0
+
+    // At hub backend: /hub and /lobby stay inactive (ordinary backend commands pass through).
+    let (at_hide, at_add) = proxy_command_lists_for(perms, cfg, "", "lobby", "NoHub")
+    assert !list_contains_ci(at_hide.view_of(), "hub")
+    assert !list_contains_ci(at_add.view_of(), "hub")
+    assert !is_active_proxy_command(cfg, "", "lobby", "hub")
+    assert !is_active_proxy_command(cfg, "", "lobby", "lobby")
+    assert complete_proxy_command_for(perms, cfg, "", "lobby", "NoHub", online.view_of(), "/hub ") is .None
+    assert complete_proxy_command_for(perms, cfg, "", "uhc", "Regular", online.view_of(), "/spawn ") is .None
+
+    // Staff gets ban/kick suggestions; default gets empty proxy-owned suggestion response.
+    let def_ban = complete_proxy_command_for(perms, cfg, "", "uhc", "Regular", online.view_of(), "/ban ")
+    let .Some((_, _, def_ban_items)) = def_ban else { assert false; return }
+    assert def_ban_items.len() == 0
+    let mod_ban = complete_proxy_command_for(perms, cfg, "", "uhc", "Mod", online.view_of(), "/ban a")
+    let .Some((mb_start, mb_len, mb_items)) = mod_ban else { assert false; return }
+    assert mb_start == 5 && mb_len == 1 && mb_items.len() == 1 && mb_items[0] == "Alice"
+    let mod_send = complete_proxy_command_for(perms, cfg, "", "uhc", "Mod", online.view_of(), "/send ")
+    let .Some((_, _, mod_send_items)) = mod_send else { assert false; return }
+    assert mod_send_items.len() == 0
+
+    // Admin completes /send targets and servers; /server completes configured backends.
+    let own_send = complete_proxy_command_for(perms, cfg, "", "uhc", "Owner", online.view_of(), "/send all ")
+    let .Some((_, _, own_send_srvs)) = own_send else { assert false; return }
+    assert own_send_srvs.len() == 2 && own_send_srvs[0] == "lobby" && own_send_srvs[1] == "uhc"
+
+    // With moderation disabled the backend owns both ban and kick.
+    let no_bans = parse_config_text("bind = \"127.0.0.1:25577\"\n[servers]\nlobby = \"127.0.0.1:25566\"\nuhc = \"127.0.0.1:25567\"\ntry = [\"lobby\", \"uhc\"]\n[bans]\nenabled = false\n", "/tmp")
+    assert !is_active_proxy_command(no_bans, "", "uhc", "ban")
+    assert !is_active_proxy_command(no_bans, "", "uhc", "kick")
+    assert complete_proxy_command_for(perms, no_bans, "", "uhc", "Mod", online.view_of(), "/kick ") is .None
+    assert complete_proxy_command_for(perms, no_bans, "", "uhc", "Mod", online.view_of(), "/ban ") is .None
+
+    // Disabled permissions fail closed for proxy commands while leaving ordinary commands alone.
+    let disabled = xb_proxy_addons.PermissionStore.new(false, "default")
+    let (dis_hide, dis_add) = proxy_command_lists_for(disabled, cfg, "", "uhc", "Owner")
+    assert dis_add.len() == 0 && list_contains_ci(dis_hide.view_of(), "server")
+    assert complete_proxy_command_for(disabled, cfg, "", "uhc", "Owner", online.view_of(), "/spawn ") is .None
+}
+
+test "extract_disconnect_reason preserves original JSON and NBT reasons" {
+    let legacy = std.bytes.Bytes.with_capacity(64u64)
+    write_string(mut legacy, "{\"text\":\"\",\"extra\":[{\"text\":\"Kicked: \"},{\"text\":\"Rule 1\"}]}")
+    let leg_vec = std.bytes.Bytes.into_vec(move legacy)
+    assert extract_disconnect_reason(leg_vec.view_of(), 763) == "Kicked: Rule 1"
+
+    let nbt_buf = std.bytes.Bytes.with_capacity(64u64)
+    let entries: Vec<(str, xb_via.NbtVal)> = []
+    entries.push(("text", xb_via.NbtVal.Str("Banned")))
+    let extra: Vec<xb_via.NbtVal> = []
+    extra.push(xb_via.NbtVal.Str(": reason"))
+    entries.push(("extra", xb_via.NbtVal.List(extra)))
+    xb_via.nbt_write(mut nbt_buf, xb_via.NbtVal.Comp(entries), true)
+    let nbt_vec = std.bytes.Bytes.into_vec(move nbt_buf)
+    assert extract_disconnect_reason(nbt_vec.view_of(), 778) == "Banned: reason"
+
+    let empty_vec: Vec<u8> = []
+    assert extract_disconnect_reason(empty_vec.view_of(), 778) == "Disconnected by server."
+}

@@ -1,0 +1,264 @@
+/// Placement-time ocean ruin helpers matching Rust `ocean_ruin.rs`
+/// (`OceanRuinPiece::post_process`, `get_height`, and `archy_rule_processor`).
+/// Pure package (`caps: []`).
+namespace xb_worldgen
+
+/// Returns `true` for air, water-tagged states (including waterlogged blocks),
+/// and ice-tagged blocks — the states `OceanRuinPiece.getHeight` scans through.
+/// Lava stops the scan.
+priv fn or_is_water_air_or_ice(resolver: BlockStateResolver, canvas: ChunkCanvas, state: u32) -> bool {
+    if resolver.is_air(state) || state == resolver.blocks.water {
+        return true
+    }
+    if resolver.registry is .Some(reg) {
+        if reg.state_props(state) is .Some(props) {
+            for i in 0u64..props.len() {
+                if props[i].0 == "waterlogged" && props[i].1 == "true" {
+                    return true
+                }
+            }
+        }
+    }
+    let name = st_existing_block_name(canvas, state)
+    name == "minecraft:water"
+        || name == "minecraft:flowing_water"
+        || name == "minecraft:seagrass"
+        || name == "minecraft:tall_seagrass"
+        || name == "minecraft:kelp"
+        || name == "minecraft:kelp_plant"
+        || name == "minecraft:bubble_column"
+        || name == "minecraft:ice"
+        || name == "minecraft:packed_ice"
+        || name == "minecraft:blue_ice"
+        || name == "minecraft:frosted_ice"
+}
+
+/// Unlike shipwreck markers, an ocean ruin DATA marker *creates* the chest
+/// after template processing, even if the previous state was solid.
+priv fn or_place_chests(
+    mut chunk: xb_world_core.ChunkColumn, canvas: ChunkCanvas, pack: StructureDataPack,
+    structure_id: str, positions: [xb_math.BlockPos], loot: Map<i64, str>,
+    mut markers: Vec<StructureChestMarker>, mut rolls: StructureRolls,
+) {
+    for i in 0..positions.len() {
+        let p = positions[i]
+        let prev = chunk.get_block((p.x & 15).to_u64(), p.y, (p.z & 15).to_u64())
+        let name = st_existing_block_name(canvas, prev)
+        let water = name == "minecraft:water" || ft_is_always_water_name(name)
+        if canvas.resolver.registry is .Some(reg) {
+            if reg.state_props(prev) is .Some(props) {
+                for j in 0..props.len() {
+                    if props[j].0 == "waterlogged" && props[j].1 == "true" { water = true }
+                }
+            }
+        }
+        let props: Map<str, str> = Map.new()
+        props.insert("waterlogged", if water { "true" } else { "false" })
+        let state = canvas.resolver.resolve_with_props("minecraft:chest", props)
+        st_put_world_clipped_force_be(mut chunk, canvas, p.x, p.y, p.z, state)
+        st_restore_template_entity(mut chunk, pack, structure_id, p, "minecraft:chest", .None,
+            loot, structure_kind_from_id(structure_id), mut markers, mut rolls)
+    }
+}
+
+priv fn or_has_capped_processor(procs: [StructureProcessorDef]) -> bool {
+    for i in 0..procs.len() {
+        if procs[i] is .Capped { .. } {
+            return true
+        }
+    }
+    false
+}
+
+/// Returns the Vanilla `CappedProcessor(RuleProcessor(AppendLoot), 5)` for
+/// warm (`sand` -> `suspicious_sand`) or cold (`gravel` -> `suspicious_gravel`)
+/// ocean ruins.
+priv fn or_archy_processor(is_warm: bool) -> StructureProcessorDef {
+    let candidate = if is_warm { "minecraft:sand" } else { "minecraft:gravel" }
+    let replacement = if is_warm { "minecraft:suspicious_sand" } else { "minecraft:suspicious_gravel" }
+    let loot_table = if is_warm {
+        "minecraft:archaeology/ocean_ruin_warm"
+    } else {
+        "minecraft:archaeology/ocean_ruin_cold"
+    }
+    let rule = ProcessorRuleDef {
+        input_predicate: BlockPredicateDef.BlockMatch { block: candidate },
+        location_predicate: BlockPredicateDef.AlwaysTrue,
+        position_predicate: PosPredicateDef.AlwaysTrue,
+        output_block: replacement,
+        output_props: Map.new(),
+        block_entity_modifier: BlockEntityModifierDef.AppendLoot { loot_table },
+    }
+    StructureProcessorDef.Capped {
+        delegate: [StructureProcessorDef.Rule { rules: [rule] }],
+        limit: 5,
+    }
+}
+
+/// Computes the placement-time ocean-floor Y for an `OceanRuinPiece` inside a
+/// 3x3 decoration region, matching `OceanRuinPiece.postProcess` + `getHeight`.
+priv fn or_snap_ocean_ruin_y_in_region(
+    r: Region3x3,
+    canvas: ChunkCanvas,
+    tpl_size_x: i32,
+    tpl_size_z: i32,
+    pos_x: i32,
+    initial_y: i32,
+    pos_z: i32,
+    rot: Rotation,
+    pivot_x: i32,
+    pivot_z: i32,
+) -> i32 {
+    let base_y = if r.is_in_bounds(pos_x, r.min_y + 1, pos_z) {
+        r.get_heightmap(HeightmapKind.OceanFloorWg, pos_x, pos_z)
+    } else {
+        initial_y
+    }
+    let (crx, _, crz) = transform_local_pos_with_pivot(
+        tpl_size_x - 1,
+        0,
+        tpl_size_z - 1,
+        Mirror.None,
+        rot,
+        pivot_x,
+        pivot_z,
+    )
+    let corner_x = pos_x + crx
+    let corner_z = pos_z + crz
+    or_get_height_in_region(r, canvas, pos_x, base_y, pos_z, corner_x, corner_z)
+}
+
+/// Scans down through air, water, and ice across the footprint
+/// `[min(pos_x, corner_x)..=max(pos_x, corner_x)] x [min(pos_z, corner_z)..=max(pos_z, corner_z)]`
+/// in a 3x3 region, matching `OceanRuinPiece.getHeight`.
+priv fn or_get_height_in_region(
+    r: Region3x3,
+    canvas: ChunkCanvas,
+    pos_x: i32,
+    pos_y: i32,
+    pos_z: i32,
+    corner_x: i32,
+    corner_z: i32,
+) -> i32 {
+    let new_y = pos_y
+    let min_y_floor = 512
+    let top_y = new_y - 1
+    let area: i32 = 0
+    let fx0 = if pos_x < corner_x { pos_x } else { corner_x }
+    let fx1 = if pos_x > corner_x { pos_x } else { corner_x }
+    let fz0 = if pos_z < corner_z { pos_z } else { corner_z }
+    let fz1 = if pos_z > corner_z { pos_z } else { corner_z }
+    loop (fx: i32 = fx0) {
+        if fx > fx1 { break }
+        loop (fz: i32 = fz0) {
+            if fz > fz1 { break }
+            let floor_y = pos_y - 1
+            while floor_y > r.min_y + 1 {
+                if !r.is_in_bounds(fx, floor_y, fz) {
+                    break
+                }
+                let ts = r.get_block(fx, floor_y, fz)
+                if !or_is_water_air_or_ice(r.resolver, canvas, ts) {
+                    break
+                }
+                floor_y -= 1
+            }
+            if floor_y < min_y_floor {
+                min_y_floor = floor_y
+            }
+            if floor_y < top_y - 2 {
+                area += 1
+            }
+            continue(fz + 1)
+        }
+        continue(fx + 1)
+    }
+    let width = pos_x - corner_x
+    if width < 0 { width = -width }
+    if top_y - min_y_floor > 2 && area > width - 2 {
+        new_y = min_y_floor + 1
+    }
+    new_y
+}
+
+/// Chunk-local counterpart of `or_snap_ocean_ruin_y_in_region` for single-chunk
+/// template placement.
+priv fn or_snap_ocean_ruin_y_in_chunk(
+    chunk: xb_world_core.ChunkColumn,
+    canvas: ChunkCanvas,
+    tpl_size_x: i32,
+    tpl_size_z: i32,
+    pos_x: i32,
+    initial_y: i32,
+    pos_z: i32,
+    rot: Rotation,
+    pivot_x: i32,
+    pivot_z: i32,
+) -> i32 {
+    let base_y = if pos_x >= canvas.chunk_min_x && pos_x <= canvas.chunk_max_x
+        && pos_z >= canvas.chunk_min_z && pos_z <= canvas.chunk_max_z
+    {
+        st_chunk_ocean_floor_wg(
+            chunk,
+            canvas,
+            (pos_x - canvas.chunk_min_x).to_u64(),
+            (pos_z - canvas.chunk_min_z).to_u64(),
+        )
+    } else {
+        initial_y
+    }
+    let (crx, _, crz) = transform_local_pos_with_pivot(
+        tpl_size_x - 1,
+        0,
+        tpl_size_z - 1,
+        Mirror.None,
+        rot,
+        pivot_x,
+        pivot_z,
+    )
+    let corner_x = pos_x + crx
+    let corner_z = pos_z + crz
+    let new_y = base_y
+    let min_y_floor = 512
+    let top_y = new_y - 1
+    let area: i32 = 0
+    let fx0 = if pos_x < corner_x { pos_x } else { corner_x }
+    let fx1 = if pos_x > corner_x { pos_x } else { corner_x }
+    let fz0 = if pos_z < corner_z { pos_z } else { corner_z }
+    let fz1 = if pos_z > corner_z { pos_z } else { corner_z }
+    loop (fx: i32 = fx0) {
+        if fx > fx1 { break }
+        loop (fz: i32 = fz0) {
+            if fz > fz1 { break }
+            if fx < canvas.chunk_min_x || fx > canvas.chunk_max_x
+                || fz < canvas.chunk_min_z || fz > canvas.chunk_max_z
+            {
+                continue(fz + 1)
+            }
+            let lx = (fx - canvas.chunk_min_x).to_u64()
+            let lz = (fz - canvas.chunk_min_z).to_u64()
+            let floor_y = base_y - 1
+            while floor_y > chunk.min_y + 1 {
+                let ts = chunk.get_block(lx, floor_y, lz)
+                if !or_is_water_air_or_ice(canvas.resolver, canvas, ts) {
+                    break
+                }
+                floor_y -= 1
+            }
+            if floor_y < min_y_floor {
+                min_y_floor = floor_y
+            }
+            if floor_y < top_y - 2 {
+                area += 1
+            }
+            continue(fz + 1)
+        }
+        continue(fx + 1)
+    }
+    let width = pos_x - corner_x
+    if width < 0 { width = -width }
+    if top_y - min_y_floor > 2 && area > width - 2 {
+        new_y = min_y_floor + 1
+    }
+    new_y
+}

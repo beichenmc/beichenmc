@@ -1,0 +1,581 @@
+/// Standalone reusable Anvil relight comparison mode (`xb_pregen --relight`).
+/// Reads a real reference Anvil chunk bank (`cx,cz` default `-8..=8`) and matching
+/// `--vanilla-data` (no fallback approximations), recomputes `xb_light` via the exact
+/// `relight_world_region` pregen path with identical block sections, and reports raw
+/// sky/block nibble counts while distinguishing effective omitted arrays and
+/// center vs padding chunks.
+namespace xb_pregen
+
+const RELIGHT_DEFAULT_MIN_CX: i32 = -8
+const RELIGHT_DEFAULT_MAX_CX: i32 = 8
+const RELIGHT_DEFAULT_MIN_CZ: i32 = -8
+const RELIGHT_DEFAULT_MAX_CZ: i32 = 8
+const RELIGHT_DEFAULT_PAD: i32 = 1
+const RELIGHT_ROW_BYTES: u64 = 128u64
+const RELIGHT_SECTION_NIBBLES: u64 = 4096u64
+
+pub struct RelightArgs {
+    pub bank_dir: str,
+    pub vanilla_data: str,
+    pub cx0: i32,
+    pub cx1: i32,
+    pub cz0: i32,
+    pub cz1: i32,
+    pub pad: i32,
+    pub dim: xb_worldgen.DimensionKind,
+    pub out_path: Option<str>,
+}
+
+fn relight_usage() -> str {
+    "usage: xb_pregen --relight --bank <dir> --vanilla-data <dir>\n                           [--cx0 <i32> (default: -8)] [--cx1 <i32> (default: 8)]\n                           [--cz0 <i32> (default: -8)] [--cz1 <i32> (default: 8)]\n                           [--pad <i32> (default: 1)] [--dimension overworld|nether|the_end]\n                           [--out <path>]\n"
+}
+
+pub fn parse_relight_cli(argv: [str]) -> Result<Option<RelightArgs>, str> {
+    let bank_opt: Option<str> = .None
+    let vdata_opt: Option<str> = .None
+    let cx0: i32 = RELIGHT_DEFAULT_MIN_CX
+    let cx1: i32 = RELIGHT_DEFAULT_MAX_CX
+    let cz0: i32 = RELIGHT_DEFAULT_MIN_CZ
+    let cz1: i32 = RELIGHT_DEFAULT_MAX_CZ
+    let pad: i32 = RELIGHT_DEFAULT_PAD
+    let dim = xb_worldgen.DimensionKind.Overworld
+    let out_path: Option<str> = .None
+
+    let n = argv.len()
+    loop (i: u64 = 0u64) {
+        if i >= n {
+            break
+        }
+        let flag = argv[i]
+        if flag == "--help" || flag == "-h" {
+            return .Ok(.None)
+        } else if flag == "--bank" || flag == "--world" {
+            if i + 1u64 >= n { return .Err("$flag needs a directory path") }
+            bank_opt = .Some(argv[i + 1u64].clone())
+            continue(i + 2u64)
+        } else if flag == "--vanilla-data" {
+            if i + 1u64 >= n { return .Err("--vanilla-data needs a directory path") }
+            vdata_opt = .Some(argv[i + 1u64].clone())
+            continue(i + 2u64)
+        } else if flag == "--cx0" {
+            if i + 1u64 >= n { return .Err("--cx0 needs an i32") }
+            let v = std.num.parse_i64(argv[i + 1u64]) catch { _ => return .Err("invalid --cx0: ${argv[i + 1u64]}") }
+            cx0 = v.to_i32()
+            continue(i + 2u64)
+        } else if flag == "--cx1" {
+            if i + 1u64 >= n { return .Err("--cx1 needs an i32") }
+            let v = std.num.parse_i64(argv[i + 1u64]) catch { _ => return .Err("invalid --cx1: ${argv[i + 1u64]}") }
+            cx1 = v.to_i32()
+            continue(i + 2u64)
+        } else if flag == "--cz0" {
+            if i + 1u64 >= n { return .Err("--cz0 needs an i32") }
+            let v = std.num.parse_i64(argv[i + 1u64]) catch { _ => return .Err("invalid --cz0: ${argv[i + 1u64]}") }
+            cz0 = v.to_i32()
+            continue(i + 2u64)
+        } else if flag == "--cz1" {
+            if i + 1u64 >= n { return .Err("--cz1 needs an i32") }
+            let v = std.num.parse_i64(argv[i + 1u64]) catch { _ => return .Err("invalid --cz1: ${argv[i + 1u64]}") }
+            cz1 = v.to_i32()
+            continue(i + 2u64)
+        } else if flag == "--pad" {
+            if i + 1u64 >= n { return .Err("--pad needs a non-negative i32") }
+            let v = std.num.parse_i64(argv[i + 1u64]) catch { _ => return .Err("invalid --pad: ${argv[i + 1u64]}") }
+            if v < 0i64 { return .Err("--pad must be >= 0") }
+            pad = v.to_i32()
+            continue(i + 2u64)
+        } else if flag == "--dimension" {
+            if i + 1u64 >= n { return .Err("--dimension needs overworld, nether, or the_end") }
+            match parse_dimension(argv[i + 1u64]) {
+                .Ok(d) => { dim = d },
+                .Err(msg) => return .Err(msg),
+            }
+            continue(i + 2u64)
+        } else if flag == "--out" {
+            if i + 1u64 >= n { return .Err("--out needs a file path") }
+            out_path = .Some(argv[i + 1u64].clone())
+            continue(i + 2u64)
+        } else {
+            return .Err("unknown argument: $flag")
+        }
+    }
+
+    let .Some(bank_dir) = bank_opt else {
+        return .Err("--bank is required")
+    }
+    let .Some(vanilla_data) = vdata_opt else {
+        return .Err("--vanilla-data is required (no fallback approximations)")
+    }
+    if cx1 < cx0 || cz1 < cz0 {
+        return .Err("chunk range must satisfy cx0 <= cx1 and cz0 <= cz1")
+    }
+    .Ok(.Some(RelightArgs {
+        bank_dir,
+        vanilla_data,
+        cx0,
+        cx1,
+        cz0,
+        cz1,
+        pad,
+        dim,
+        out_path,
+    }))
+}
+
+@derive(Copy, Eq, Show)
+priv struct RelightChannelStats {
+    sections: u64,
+    total_nibbles: u64,
+    raw_mismatch_nibbles: u64,
+    eff_mismatch_nibbles: u64,
+    ref_present_layers: u64,
+    ref_omitted_layers: u64,
+    ref_zero_present_layers: u64,
+    got_writable_layers: u64,
+    got_omitted_layers: u64,
+    got_data_zero_layers: u64,
+    got_filled_nonzero_layers: u64,
+    got_data_layers: u64,
+    presence_mismatch_layers: u64,
+    omitted_eff_eq_zero_layers: u64,
+    omitted_eff_diff_layers: u64,
+    omitted_eff_diff_nibbles: u64,
+}
+
+priv fn zero_channel_stats() -> RelightChannelStats {
+    RelightChannelStats {
+        sections: 0u64,
+        total_nibbles: 0u64,
+        raw_mismatch_nibbles: 0u64,
+        eff_mismatch_nibbles: 0u64,
+        ref_present_layers: 0u64,
+        ref_omitted_layers: 0u64,
+        ref_zero_present_layers: 0u64,
+        got_writable_layers: 0u64,
+        got_omitted_layers: 0u64,
+        got_data_zero_layers: 0u64,
+        got_filled_nonzero_layers: 0u64,
+        got_data_layers: 0u64,
+        presence_mismatch_layers: 0u64,
+        omitted_eff_eq_zero_layers: 0u64,
+        omitted_eff_diff_layers: 0u64,
+        omitted_eff_diff_nibbles: 0u64,
+    }
+}
+
+priv fn add_channel_stats(mut dst: RelightChannelStats, src: RelightChannelStats) {
+    dst.sections += src.sections
+    dst.total_nibbles += src.total_nibbles
+    dst.raw_mismatch_nibbles += src.raw_mismatch_nibbles
+    dst.eff_mismatch_nibbles += src.eff_mismatch_nibbles
+    dst.ref_present_layers += src.ref_present_layers
+    dst.ref_omitted_layers += src.ref_omitted_layers
+    dst.ref_zero_present_layers += src.ref_zero_present_layers
+    dst.got_writable_layers += src.got_writable_layers
+    dst.got_omitted_layers += src.got_omitted_layers
+    dst.got_data_zero_layers += src.got_data_zero_layers
+    dst.got_filled_nonzero_layers += src.got_filled_nonzero_layers
+    dst.got_data_layers += src.got_data_layers
+    dst.presence_mismatch_layers += src.presence_mismatch_layers
+    dst.omitted_eff_eq_zero_layers += src.omitted_eff_eq_zero_layers
+    dst.omitted_eff_diff_layers += src.omitted_eff_diff_layers
+    dst.omitted_eff_diff_nibbles += src.omitted_eff_diff_nibbles
+}
+
+@derive(Copy, Eq, Show)
+priv struct RelightBucketStats {
+    chunks: u64,
+    sky: RelightChannelStats,
+    block: RelightChannelStats,
+}
+
+priv fn zero_bucket_stats() -> RelightBucketStats {
+    RelightBucketStats {
+        chunks: 0u64,
+        sky: zero_channel_stats(),
+        block: zero_channel_stats(),
+    }
+}
+
+priv fn relight_is_center(args: RelightArgs, pos: xb_math.ChunkPos) -> bool {
+    let min_x = args.cx0 + args.pad
+    let max_x = args.cx1 - args.pad
+    let min_z = args.cz0 + args.pad
+    let max_z = args.cz1 - args.pad
+    if max_x < min_x || max_z < min_z {
+        return false
+    }
+    pos.x >= min_x && pos.x <= max_x && pos.z >= min_z && pos.z <= max_z
+}
+
+/// Extracts raw `SkyLight` and `BlockLight` layers directly from chunk NBT `sections`
+/// before `decode_chunk_nbt` runs `fill_missing_sky_layers`, preserving omitted tags.
+priv fn extract_raw_ref_light_layers(
+    root: xb_nbt.NbtCompound,
+    min_section: i32,
+    section_count: u64,
+) -> ChunkLightLayers {
+    let layers = empty_chunk_light_layers(section_count)
+    let total = section_count + 2u64
+    let .Some(sections_list) = root.get_list("sections") else {
+        return layers
+    }
+    let min_light_sec = min_section - 1
+    for i in 0..sections_list.len() {
+        if sections_list.get_compound(i) is .Some(sec_comp) {
+            if sec_comp.get_byte("Y") is .Some(yb) {
+                let sy = yb.to_i32()
+                let li_i32 = sy - min_light_sec
+                if li_i32 >= 0 && li_i32.to_u64() < total {
+                    let li = li_i32.to_u64()
+                    if sec_comp.get_byte_array("SkyLight") is .Some(sky_i8) {
+                        if sky_i8.len() == xb_world_core.LIGHT_LAYER_BYTES {
+                            layers.sky[li] = raw_light_from_i8_bytes(sky_i8.view_of())
+                        }
+                    }
+                    if sec_comp.get_byte_array("BlockLight") is .Some(blk_i8) {
+                        if blk_i8.len() == xb_world_core.LIGHT_LAYER_BYTES {
+                            layers.block[li] = raw_light_from_i8_bytes(blk_i8.view_of())
+                        }
+                    }
+                }
+            }
+        }
+    }
+    layers
+}
+
+priv fn row_nibble_at(row: [u8], lx: u64, lz: u64) -> u8 {
+    let bi = ((lz & 15u64) << 3) | ((lx & 15u64) >> 1)
+    let shift: u8 = ((lx & 1u64) << 2).to_u8()
+    (row[bi] >> shift) & 0x0Fu8
+}
+
+priv fn row_is_all_zero(row: [u8]) -> bool {
+    for i in 0..row.len() {
+        if row[i] != 0u8 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn init_sky_row_ff() -> Vec<u8> {
+    let row: Vec<u8> = Vec.with_capacity(RELIGHT_ROW_BYTES)
+    for _ in 0..RELIGHT_ROW_BYTES {
+        row.push(0xFFu8)
+    }
+    row
+}
+
+/// Compares one chunk's raw reference light layers against recomputed `ChunkLightLayers`.
+/// For sky, effective omitted layers follow MC 26.4's top-down bottom-row inheritance rule.
+/// For block, omitted layers always have effective value `0`.
+priv fn compare_chunk_light_layers(
+    ref_layers: ChunkLightLayers,
+    got_layers: ChunkLightLayers,
+    is_sky: bool,
+    has_skylight: bool,
+) -> RelightChannelStats {
+    let stats = zero_channel_stats()
+    let ref_arr = if is_sky { ref_layers.sky } else { ref_layers.block }
+    let got_arr = if is_sky { got_layers.sky } else { got_layers.block }
+    let total = ref_arr.len()
+
+    let ref_row = init_sky_row_ff()
+    let got_row = init_sky_row_ff()
+    let saw_ref_sky = false
+    let saw_got_sky = false
+    if is_sky {
+        for k in 0..total {
+            if raw_light_is_writable(ref_arr[k]) { saw_ref_sky = true }
+            if raw_light_is_writable(got_arr[k]) { saw_got_sky = true }
+        }
+    }
+
+    loop (left: u64 = total) {
+        if left == 0u64 {
+            break
+        }
+        let li = left - 1u64
+        let rl = ref_arr[li]
+        let gl = got_arr[li]
+        let ref_present = raw_light_is_writable(rl)
+        let got_writable = raw_light_is_writable(gl)
+        let ref_omitted = !ref_present
+        let got_omitted = !got_writable
+
+        stats.sections += 1u64
+        stats.total_nibbles += RELIGHT_SECTION_NIBBLES
+        if ref_present {
+            stats.ref_present_layers += 1u64
+            if raw_light_is_all_zero(rl) {
+                stats.ref_zero_present_layers += 1u64
+            }
+        } else {
+            stats.ref_omitted_layers += 1u64
+        }
+        if got_writable {
+            stats.got_writable_layers += 1u64
+            if gl.kind == LIGHT_KIND_DATA_ZERO {
+                stats.got_data_zero_layers += 1u64
+            } else if gl.kind == LIGHT_KIND_FILLED {
+                stats.got_filled_nonzero_layers += 1u64
+            } else if gl.kind == LIGHT_KIND_DATA {
+                stats.got_data_layers += 1u64
+            }
+        } else {
+            stats.got_omitted_layers += 1u64
+        }
+        if ref_present != got_writable {
+            stats.presence_mismatch_layers += 1u64
+        }
+
+        let use_ref_row = is_sky && has_skylight && saw_ref_sky && ref_omitted && !row_is_all_zero(ref_row.view_of())
+        let use_got_row = is_sky && has_skylight && saw_got_sky && got_omitted && !row_is_all_zero(got_row.view_of())
+
+        let layer_eff_diff: u64 = 0u64
+        for ly in 0..16u64 {
+            for lz in 0..16u64 {
+                for lx in 0..16u64 {
+                    let r_raw = if ref_present { raw_light_read_nibble(rl, lx, ly, lz) } else { 0u8 }
+                    let g_raw = if got_writable { raw_light_read_nibble(gl, lx, ly, lz) } else { 0u8 }
+                    if r_raw != g_raw {
+                        stats.raw_mismatch_nibbles += 1u64
+                    }
+                    let r_eff = if ref_present {
+                        r_raw
+                    } else if use_ref_row {
+                        row_nibble_at(ref_row.view_of(), lx, lz)
+                    } else {
+                        0u8
+                    }
+                    let g_eff = if got_writable {
+                        g_raw
+                    } else if use_got_row {
+                        row_nibble_at(got_row.view_of(), lx, lz)
+                    } else {
+                        0u8
+                    }
+                    if r_eff != g_eff {
+                        stats.eff_mismatch_nibbles += 1u64
+                        layer_eff_diff += 1u64
+                    }
+                }
+            }
+        }
+
+        if ref_omitted || got_omitted {
+            if layer_eff_diff > 0u64 {
+                stats.omitted_eff_diff_layers += 1u64
+                stats.omitted_eff_diff_nibbles += layer_eff_diff
+            } else if ref_present != got_writable {
+                stats.omitted_eff_eq_zero_layers += 1u64
+            }
+        }
+
+        if is_sky {
+            if ref_present {
+                raw_light_copy_row0(rl, mut ref_row)
+            }
+            if got_writable {
+                raw_light_copy_row0(gl, mut got_row)
+            }
+        }
+        continue(li)
+    }
+    stats
+}
+
+priv fn push_channel_report(mut out: std.bytes.Bytes, prefix: str, ch: str, s: RelightChannelStats) {
+    out.push_str("$prefix.$ch.sections=${s.sections}\n")
+    out.push_str("$prefix.$ch.total_nibbles=${s.total_nibbles}\n")
+    out.push_str("$prefix.$ch.raw_mismatch_nibbles=${s.raw_mismatch_nibbles}\n")
+    out.push_str("$prefix.$ch.eff_mismatch_nibbles=${s.eff_mismatch_nibbles}\n")
+    out.push_str("$prefix.$ch.ref_present_layers=${s.ref_present_layers}\n")
+    out.push_str("$prefix.$ch.ref_omitted_layers=${s.ref_omitted_layers}\n")
+    out.push_str("$prefix.$ch.ref_zero_present_layers=${s.ref_zero_present_layers}\n")
+    out.push_str("$prefix.$ch.got_writable_layers=${s.got_writable_layers}\n")
+    out.push_str("$prefix.$ch.got_omitted_layers=${s.got_omitted_layers}\n")
+    out.push_str("$prefix.$ch.got_data_zero_layers=${s.got_data_zero_layers}\n")
+    out.push_str("$prefix.$ch.got_filled_nonzero_layers=${s.got_filled_nonzero_layers}\n")
+    out.push_str("$prefix.$ch.got_data_layers=${s.got_data_layers}\n")
+    out.push_str("$prefix.$ch.presence_mismatch_layers=${s.presence_mismatch_layers}\n")
+    out.push_str("$prefix.$ch.omitted_eff_eq_zero_layers=${s.omitted_eff_eq_zero_layers}\n")
+    out.push_str("$prefix.$ch.omitted_eff_diff_layers=${s.omitted_eff_diff_layers}\n")
+    out.push_str("$prefix.$ch.omitted_eff_diff_nibbles=${s.omitted_eff_diff_nibbles}\n")
+}
+
+priv fn push_bucket_report(mut out: std.bytes.Bytes, name: str, b: RelightBucketStats) {
+    out.push_str("$name.chunks=${b.chunks}\n")
+    push_channel_report(mut out, name, "sky", b.sky)
+    push_channel_report(mut out, name, "block", b.block)
+}
+
+priv fn resolve_relight_region_dir(bank_dir: str, dim: xb_worldgen.DimensionKind) -> str needs { std.sys.Fs } fails { xb_anvil.AnvilError } {
+    let direct_r00 = std.path.join(bank_dir, "r.0.0.mca")
+    let has_direct = std.sys.Fs.exists(direct_r00) catch {
+        err => fail .Io("cannot probe '$direct_r00': ${std.text.show(err)}"),
+    }
+    if has_direct {
+        return bank_dir.clone()
+    }
+    let layout = xb_anvil.WorldLayout.resolve(bank_dir)?
+    layout.dim_dirs(dim_code(dim)).region_dir
+}
+
+pub fn run_relight(argv: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let parsed = match parse_relight_cli(argv) {
+        .Ok(opt) => opt,
+        .Err(msg) => {
+            write_err("xb_pregen.relight: error: $msg")
+            write_err(relight_usage())
+            return 2u8
+        },
+    }
+    let .Some(args) = parsed else {
+        write_out(relight_usage())
+        return 0u8
+    }
+
+    let blocks_path = std.path.join(args.vanilla_data, "data/blocks.json")
+    let has_blocks_json = std.sys.Fs.exists(blocks_path) catch {
+        err => {
+            write_err("xb_pregen.relight: error: cannot probe '$blocks_path': ${std.text.show(err)}")
+            return 1u8
+        },
+    }
+    if !has_blocks_json {
+        write_err("xb_pregen.relight: error: missing '$blocks_path' (no fallback approximations)")
+        return 1u8
+    }
+    let reg = xb_data.BlockRegistry.load(args.vanilla_data) catch {
+        err => {
+            write_err("xb_pregen.relight: error: failed loading BlockRegistry from '${args.vanilla_data}': ${std.text.show(err)}")
+            return 1u8
+        },
+    }
+
+    let region_dir = resolve_relight_region_dir(args.bank_dir, args.dim) catch {
+        err => {
+            write_err("xb_pregen.relight: error: failed resolving region dir from '${args.bank_dir}': ${std.text.show(err)}")
+            return 1u8
+        },
+    }
+
+    let biome_names = xb_worldgen.vanilla_biome_names()
+    let has_skylight = args.dim is .Overworld
+    let world = xb_world_core.WorldMap.new()
+    let positions: Vec<xb_math.ChunkPos> = Vec.new()
+    let ref_by_key: Map<i64, ChunkLightLayers> = Map.new()
+    let min_y: i32 = args.dim.min_y()
+    let section_count: u64 = args.dim.section_count()
+    let saw_first = false
+
+    loop (cz: i32 = args.cz0) {
+        if cz > args.cz1 {
+            break
+        }
+        loop (cx: i32 = args.cx0) {
+            if cx > args.cx1 {
+                break
+            }
+            let pos = xb_math.ChunkPos.new(cx, cz)
+            let named_opt = xb_anvil.read_region_chunk_nbt(region_dir, pos) catch {
+                err => {
+                    write_err("xb_pregen.relight: error: failed reading chunk ($cx, $cz) from '$region_dir': ${std.text.show(err)}")
+                    return 1u8
+                },
+            }
+            let .Some(named) = named_opt else {
+                write_err("xb_pregen.relight: error: missing chunk ($cx, $cz) in '$region_dir'")
+                return 1u8
+            }
+            let rec = xb_anvil.decode_chunk_nbt(named.root, Option.Some(reg), biome_names.view_of()) catch {
+                err => {
+                    write_err("xb_pregen.relight: error: failed decoding chunk ($cx, $cz): ${std.text.show(err)}")
+                    return 1u8
+                },
+            }
+            if !saw_first {
+                min_y = rec.chunk.min_y
+                section_count = rec.chunk.sections.len()
+                saw_first = true
+            } else if rec.chunk.min_y != min_y || rec.chunk.sections.len() != section_count {
+                write_err("xb_pregen.relight: error: inconsistent chunk height span at ($cx, $cz)")
+                return 1u8
+            }
+            let raw_ref = extract_raw_ref_light_layers(named.root, min_y >> 4, section_count)
+            ref_by_key.insert(pos.pack_long(), move raw_ref)
+            positions.push(pos)
+            world.insert_chunk(move rec.chunk)
+            continue(cx + 1)
+        }
+        continue(cz + 1)
+    }
+
+    positions.sort_by(cmp_chunk_pos_zx)
+    let opacity = build_opacity_table(Option.Some(reg))
+    let got_list = relight_world_region(
+        world,
+        positions.view_of(),
+        positions.view_of(),
+        min_y,
+        section_count,
+        has_skylight,
+        move opacity,
+    )
+
+    let all_stats = zero_bucket_stats()
+    let center_stats = zero_bucket_stats()
+    let padding_stats = zero_bucket_stats()
+
+    for i in 0..positions.len() {
+        let pos = positions[i]
+        let .Some(ref_layers) = ref_by_key.remove(pos.pack_long()) else {
+            continue
+        }
+        let sky_cmp = compare_chunk_light_layers(ref_layers, got_list[i], true, has_skylight)
+        let blk_cmp = compare_chunk_light_layers(ref_layers, got_list[i], false, has_skylight)
+        all_stats.chunks += 1u64
+        add_channel_stats(mut all_stats.sky, sky_cmp)
+        add_channel_stats(mut all_stats.block, blk_cmp)
+        if relight_is_center(args, pos) {
+            center_stats.chunks += 1u64
+            add_channel_stats(mut center_stats.sky, sky_cmp)
+            add_channel_stats(mut center_stats.block, blk_cmp)
+        } else {
+            padding_stats.chunks += 1u64
+            add_channel_stats(mut padding_stats.sky, sky_cmp)
+            add_channel_stats(mut padding_stats.block, blk_cmp)
+        }
+    }
+
+    let out = std.bytes.Bytes.with_capacity(2048u64)
+    out.push_str("relight.bank=${args.bank_dir}\n")
+    out.push_str("relight.region_dir=$region_dir\n")
+    out.push_str("relight.vanilla_data=${args.vanilla_data}\n")
+    out.push_str("relight.range.cx=${args.cx0}..=${args.cx1}\n")
+    out.push_str("relight.range.cz=${args.cz0}..=${args.cz1}\n")
+    out.push_str("relight.pad=${args.pad}\n")
+    out.push_str("relight.min_y=$min_y\n")
+    out.push_str("relight.section_count=$section_count\n")
+    push_bucket_report(mut out, "all", all_stats)
+    push_bucket_report(mut out, "center", center_stats)
+    push_bucket_report(mut out, "padding", padding_stats)
+    let report = out.to_str() ?? ""
+
+    match args.out_path {
+        .Some(path) => {
+            write_text_file(path, report) catch {
+                err => {
+                    write_err("xb_pregen.relight: error: failed writing '$path': ${std.text.show(err)}")
+                    return 1u8
+                },
+            }
+        },
+        .None => {
+            write_out(report)
+        },
+    }
+    0u8
+}

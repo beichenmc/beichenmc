@@ -1,0 +1,201 @@
+/// Operator-configured outbound service file loader bound to `xb_http_tls` contracts.
+///
+/// Opt-in strictly via `BEICHEN_SERVICE_FILE` (absolute regular non-symlink file path).
+/// Non-secret `xb_http_tls.ServiceGrant` entries go onto `ServerConfig`; move-only
+/// `xb_http_tls.ServiceRoute` entries stay with the driver and are borrowed
+/// read-only by the scoped relay worker task, never exposed through `std.hot`.
+namespace xbeichen
+
+const SERVICE_FILE_ENV: str = "BEICHEN_SERVICE_FILE"
+const MAX_SERVICE_PATH_LEN: u64 = 4096u64
+const MAX_SERVICE_FILE_BYTES: u64 = 65_536u64
+
+/// Attached `xb_http_tls.ServiceRelay` handle paired with private move-only routes.
+pub struct ServiceDriver {
+    pub relay: xb_http_tls.ServiceRelay,
+    pub key: u64,
+    pub routes: Vec<xb_http_tls.ServiceRoute>,
+}
+
+priv enum ServiceLoadOutcome {
+    Disabled
+    Loaded {
+        grants: Vec<xb_http_tls.ServiceGrant>,
+        routes: Vec<xb_http_tls.ServiceRoute>,
+    }
+    Error {
+        exit_code: u8,
+        message: str,
+    }
+}
+
+priv fn svc_format_io_error(op: str, err: std.sys.IoError) -> str {
+    let kind_name = match err.kind {
+        .NotFound => "not found",
+        .Denied => "permission denied",
+        .Exists => "already exists",
+        .NotDir => "not a directory",
+        .IsDir => "is a directory",
+        .Invalid => "invalid argument",
+        .NotEmpty => "directory not empty",
+        .TimedOut => "timed out",
+        .BrokenPipe => "broken pipe",
+        .UnexpectedEof => "unexpected eof",
+        .WouldBlock => "would block",
+        .Other { code } => "os error $code",
+    }
+    "$SERVICE_FILE_ENV: $op failed ($kind_name)"
+}
+
+priv fn svc_has_ctl_or_nul(s: str) -> bool {
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b < 32u8 || b == 127u8 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn svc_has_dot_dot_segment(p: str) -> bool {
+    let n = p.len()
+    let start: u64 = 0u64
+    for i in 0u64..=n {
+        let is_sep = i == n || p.byte(i) == '/' || p.byte(i) == '\\'
+        if is_sep {
+            if i - start == 2u64 && p.byte(start) == '.' && p.byte(start + 1u64) == '.' {
+                return true
+            }
+            start = i + 1u64
+        }
+    }
+    false
+}
+
+priv fn svc_validate_operator_path(raw: str) -> Result<(), str> {
+    let n = raw.len()
+    if n == 0u64 || n > MAX_SERVICE_PATH_LEN || svc_has_ctl_or_nul(raw) {
+        return .Err("$SERVICE_FILE_ENV: invalid path")
+    }
+    if raw.byte(0u64) == ' ' || raw.byte(n - 1u64) == ' ' {
+        return .Err("$SERVICE_FILE_ENV: invalid path")
+    }
+    if !raw.starts_with("/") || raw.ends_with("/") {
+        return .Err("$SERVICE_FILE_ENV: path must be an absolute file path")
+    }
+    if raw.contains("\\") || svc_has_dot_dot_segment(raw) {
+        return .Err("$SERVICE_FILE_ENV: path traversal or backslash rejected")
+    }
+    .Ok(())
+}
+
+priv fn svc_file_ids_match(a: std.sys.Stat, b: std.sys.Stat) -> bool {
+    match a.file_id() {
+        .Some(ida) => match b.file_id() {
+            .Some(idb) => ida.dev == idb.dev && ida.low == idb.low && ida.high == idb.high,
+            .None => true,
+        },
+        .None => true,
+    }
+}
+
+priv fn svc_read_file_bounded(path: str) -> Result<str, (u8, str)> needs { std.sys.Fs } {
+    let lst = try {
+        std.sys.Fs.lstat(path)?
+    } catch {
+        err => return .Err((1u8, svc_format_io_error("stat", err))),
+    }
+    if lst.kind is .Symlink || !(lst.kind is .File) {
+        return .Err((1u8, "$SERVICE_FILE_ENV: must be a regular non-symlink file"))
+    }
+    if lst.len > MAX_SERVICE_FILE_BYTES {
+        return .Err((1u8, "$SERVICE_FILE_ENV: file exceeds maximum size"))
+    }
+
+    let fd = try {
+        std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+    } catch {
+        err => return .Err((1u8, svc_format_io_error("open", err))),
+    }
+    let fst_res: Result<std.sys.Stat, str> = try {
+        .Ok(std.sys.Fs.stat_fd(fd)?)
+    } catch {
+        err => .Err(svc_format_io_error("fstat", err)),
+    }
+    let fst = match fst_res {
+        .Ok(s) => s,
+        .Err(msg) => {
+            std.sys.Fs.close_quiet(move fd)
+            return .Err((1u8, move msg))
+        },
+    }
+    if !(fst.kind is .File) || fst.len > MAX_SERVICE_FILE_BYTES || !svc_file_ids_match(lst, fst) {
+        std.sys.Fs.close_quiet(move fd)
+        return .Err((1u8, "$SERVICE_FILE_ENV: file changed or is not a bounded regular file"))
+    }
+
+    let read_res: Result<std.bytes.Bytes, str> = try {
+        .Ok(std.sys.Fs.read_regular_bounded_fd(fd, MAX_SERVICE_FILE_BYTES)?)
+    } catch {
+        err => .Err(svc_format_io_error("read", err)),
+    }
+    let close_res: Result<(), str> = try {
+        std.sys.Fs.close(move fd)?
+        .Ok(())
+    } catch {
+        err => .Err(svc_format_io_error("close", err)),
+    }
+    let bytes = match move read_res {
+        .Ok(b) => b,
+        .Err(msg) => {
+            let err_msg = msg.clone()
+            if close_res is .Err(cmsg) {
+                err_msg.push("; ")
+                err_msg.push(cmsg)
+            }
+            return .Err((1u8, move err_msg))
+        },
+    }
+    if close_res is .Err(cmsg) {
+        return .Err((1u8, cmsg.clone()))
+    }
+    if bytes.len() > MAX_SERVICE_FILE_BYTES {
+        return .Err((1u8, "$SERVICE_FILE_ENV: file exceeds maximum size"))
+    }
+    let text = try {
+        std.text.from_utf8_slice(bytes.view_of())?
+    } catch {
+        std.Malformed { .. } => return .Err((2u8, "$SERVICE_FILE_ENV: file is not valid UTF-8")),
+    }
+    for i in 0u64..text.len() {
+        if text.byte(i) == 0u8 {
+            return .Err((2u8, "$SERVICE_FILE_ENV: file contains NUL byte"))
+        }
+    }
+    .Ok(move text)
+}
+
+priv fn load_service_config_from_env() -> ServiceLoadOutcome needs { std.sys.Env, std.sys.Fs } {
+    let .Some(raw_path) = std.sys.Env.var(SERVICE_FILE_ENV) else {
+        return .Disabled
+    }
+    if svc_validate_operator_path(raw_path) is .Err(msg) {
+        return .Error { exit_code: 2u8, message: msg.clone() }
+    }
+    let text = match move svc_read_file_bounded(raw_path) {
+        .Ok(t) => t,
+        .Err((code, msg)) => return .Error { exit_code: code, message: msg.clone() },
+    }
+    let routes: Vec<xb_http_tls.ServiceRoute> = match xb_http_tls.parse_service_routes(text) {
+        .Ok(rs) => rs,
+        .Err(_) => return .Error {
+            exit_code: 2u8,
+            message: "$SERVICE_FILE_ENV: invalid service route configuration",
+        },
+    }
+    if routes.is_empty() {
+        return .Disabled
+    }
+    let grants = xb_http_tls.service_grants(routes.view_of())
+    .Loaded { grants: move grants, routes: move routes }
+}

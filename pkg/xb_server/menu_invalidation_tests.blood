@@ -1,0 +1,303 @@
+/// Regression tests for server-initiated menu invalidation (`ContainerClose`),
+/// BE-kind mismatch detection, button-click validation, and client close non-echo.
+namespace xb_server
+
+priv fn mi_block_reg_json() -> str {
+    """
+    {"state_fields":["props","destroy_speed","explosion_resistance","light","light_damp","occludes","solid","blocks_motion","random_tick","air","replaceable","liquid","extra"],"shapes":[],"blocks":[{"name":"minecraft:air","id":0,"friction":0.6,"speed_factor":1.0,"jump_factor":1.0,"explosion_resistance":0.0,"bounce_restitution":0.0,"property_keys":[],"property_values":[],"state_min":0,"state_max":0,"default_state":0,"has_block_entity":false},{"name":"minecraft:chest","id":1,"item":"minecraft:chest","friction":0.6,"speed_factor":1.0,"jump_factor":1.0,"explosion_resistance":2.5,"bounce_restitution":0.0,"property_keys":[],"property_values":[],"state_min":1,"state_max":1,"default_state":1,"has_block_entity":true},{"name":"minecraft:barrel","id":2,"item":"minecraft:barrel","friction":0.6,"speed_factor":1.0,"jump_factor":1.0,"explosion_resistance":2.5,"bounce_restitution":0.0,"property_keys":[],"property_values":[],"state_min":2,"state_max":2,"default_state":2,"has_block_entity":true},{"name":"minecraft:crafting_table","id":3,"item":"minecraft:crafting_table","friction":0.6,"speed_factor":1.0,"jump_factor":1.0,"explosion_resistance":2.5,"bounce_restitution":0.0,"property_keys":[],"property_values":[],"state_min":3,"state_max":3,"default_state":3,"has_block_entity":false},{"name":"minecraft:furnace","id":4,"item":"minecraft:furnace","friction":0.6,"speed_factor":1.0,"jump_factor":1.0,"explosion_resistance":3.5,"bounce_restitution":0.0,"property_keys":[],"property_values":[],"state_min":4,"state_max":4,"default_state":4,"has_block_entity":true},{"name":"minecraft:stone","id":5,"item":"minecraft:stone","friction":0.6,"speed_factor":1.0,"jump_factor":1.0,"explosion_resistance":6.0,"bounce_restitution":0.0,"property_keys":[],"property_values":[],"state_min":5,"state_max":5,"default_state":5,"has_block_entity":false},{"name":"minecraft:blast_furnace","id":6,"item":"minecraft:blast_furnace","friction":0.6,"speed_factor":1.0,"jump_factor":1.0,"explosion_resistance":3.5,"bounce_restitution":0.0,"property_keys":[],"property_values":[],"state_min":6,"state_max":6,"default_state":6,"has_block_entity":true},{"name":"minecraft:stonecutter","id":7,"item":"minecraft:stonecutter","friction":0.6,"speed_factor":1.0,"jump_factor":1.0,"explosion_resistance":3.5,"bounce_restitution":0.0,"property_keys":[],"property_values":[],"state_min":7,"state_max":7,"default_state":7,"has_block_entity":false}],"states":[[[],0.0,0.0,0,0,false,false,false,false,true,true,false,0],[[],2.5,2.5,0,0,false,true,true,false,false,false,false,0],[[],2.5,2.5,0,0,false,true,true,false,false,false,false,0],[[],2.5,2.5,0,0,false,true,true,false,false,false,false,0],[[],3.5,3.5,0,0,false,true,true,false,false,false,false,0],[[],1.5,6.0,0,0,true,true,true,false,false,false,false,0],[[],3.5,3.5,0,0,false,true,true,false,false,false,false,0],[[],3.5,3.5,0,0,false,true,true,false,false,false,false,0]]}
+    """
+}
+
+priv fn mi_setup_server() -> ServerState {
+    let srv = ServerState.minimal(ServerConfig.default())
+    let reg_opt: Option<xb_data.BlockRegistry> = try {
+        .Some(xb_data.BlockRegistry.parse(std.bytes.of_str(mi_block_reg_json()).view_of(), "mem:mi_blocks.json")?)
+    } catch {
+        err => { let _ = err; .None },
+    }
+    assert reg_opt.is_some()
+    srv.block_registry = move reg_opt
+    srv
+}
+
+priv fn mi_decode_close(frames: [Vec<u8>]) -> Option<xb_proto.ContainerClose> {
+    for i in 0..frames.len() {
+        let res: Option<xb_proto.ContainerClose> = try {
+            let (pid, r) = read_pkt_id(frames[i].view_of())?
+            if pid == xb_proto.PLAY_CB_CONTAINER_CLOSE {
+                .Some(xb_proto.ContainerClose.decode(mut r)?)
+            } else {
+                .None
+            }
+        } catch {
+            err => { let _ = err; .None },
+        }
+        if res is .Some(pkt) {
+            return .Some(pkt)
+        }
+    }
+    .None
+}
+
+priv fn mi_count_inv_item(srv: ServerState, conn_raw: u64, item_id: u32) -> u64 {
+    let total: u64 = 0u64
+    if srv.sessions.get_view(conn_raw) is .Some(sv) {
+        for i in 0..sv.inventory.slots.len() {
+            let st = sv.inventory.slots[i]
+            if st.item_id == item_id {
+                total += st.count.to_u64()
+            }
+        }
+    }
+    total
+}
+
+priv fn mi_assert_closed(srv: ServerState, conn_raw: u64, frames: [Vec<u8>], expected_cid: i32) {
+    assert s5_count_pkt(frames, xb_proto.PLAY_CB_CONTAINER_CLOSE) == 1u64
+    assert s5_count_pkt(frames, xb_proto.PLAY_CB_CONTAINER_SET_CONTENT) == 1u64
+    if mi_decode_close(frames) is .Some(pkt) {
+        assert pkt.container_id == expected_cid
+    } else {
+        assert false
+    }
+    if srv.sessions.get_view(conn_raw) is .Some(sv) {
+        assert sv.open_container_id == 0
+        assert sv.open_container_kind == OPEN_CONT_NONE
+        assert sv.open_container_pos == 0i64
+        assert sv.inventory.open_aux_pos == 0i64
+    } else {
+        assert false
+    }
+}
+
+test "menu_air_wrong_block_and_crafting_return_send_close" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let srv = mi_setup_server()
+        let alice = join_offline_player(mut srv, hub, "Alice")
+        let cpos = xb_math.BlockPos.new(2, -60, 0)
+        let tpos = xb_math.BlockPos.new(3, -60, 0)
+        ensure_chunk_loaded(mut srv, cpos.chunk_pos())
+        if srv.sessions.remove(alice.raw) is .Some(s) {
+            s.x = 2.5
+            s.y = -60.0
+            s.z = 2.5
+            srv.sessions.insert(alice.raw, move s)
+        }
+
+        // Chest replaced by air sends ContainerClose atomically.
+        let _ = srv.world.set_block(cpos, 1u32)
+        assert menu_open_for_block(mut srv, alice.raw, cpos, 1u32)
+        let cid_air = 0
+        if srv.sessions.get_view(alice.raw) is .Some(sv) {
+            cid_air = sv.open_container_id
+        }
+        assert cid_air > 0
+        let _ = drain_s2c(hub, alice)
+        s6_place_and_broadcast(mut srv, cpos, 0u32)
+        let f_air = drain_s2c(hub, alice)
+        mi_assert_closed(srv, alice.raw, f_air.view_of(), cid_air)
+
+        // Chest replaced by wrong block (stone) sends ContainerClose atomically.
+        s6_place_and_broadcast(mut srv, cpos, 1u32)
+        assert menu_open_for_block(mut srv, alice.raw, cpos, 1u32)
+        let cid_stone = 0
+        if srv.sessions.get_view(alice.raw) is .Some(sv) {
+            cid_stone = sv.open_container_id
+        }
+        assert cid_stone > 0
+        let _ = drain_s2c(hub, alice)
+        s6_place_and_broadcast(mut srv, cpos, 5u32)
+        let f_stone = drain_s2c(hub, alice)
+        mi_assert_closed(srv, alice.raw, f_stone.view_of(), cid_stone)
+
+        // Chest replaced by barrel (BE kind mismatch before BE swap) sends ContainerClose.
+        s6_place_and_broadcast(mut srv, cpos, 1u32)
+        assert menu_open_for_block(mut srv, alice.raw, cpos, 1u32)
+        let cid_barrel = 0
+        if srv.sessions.get_view(alice.raw) is .Some(sv) {
+            cid_barrel = sv.open_container_id
+        }
+        assert cid_barrel > 0
+        let _ = drain_s2c(hub, alice)
+        s6_place_and_broadcast(mut srv, cpos, 2u32)
+        let f_barrel = drain_s2c(hub, alice)
+        mi_assert_closed(srv, alice.raw, f_barrel.view_of(), cid_barrel)
+
+        // Crafting table replaced by air returns grid items and sends ContainerClose.
+        let _ = srv.world.set_block(tpos, 3u32)
+        let cid_craft = 0
+        if srv.sessions.remove(alice.raw) is .Some(s) {
+            assert wi_open_workstation(mut srv, mut s, "minecraft:crafting_table", tpos)
+            cid_craft = s.open_container_id
+            srv.sessions.insert(alice.raw, move s)
+        }
+        assert cid_craft > 0
+        if srv.craft_tables.remove(alice.raw) is .Some(ct) {
+            ct.grid[0] = xb_menu.ItemStack.new(xb_menu.FALLBACK_OAK_LOG, 4u8, 64u8)
+            srv.craft_tables.insert(alice.raw, move ct)
+        } else {
+            assert false
+        }
+        let _ = drain_s2c(hub, alice)
+        s6_place_and_broadcast(mut srv, tpos, 0u32)
+        let f_craft = drain_s2c(hub, alice)
+        mi_assert_closed(srv, alice.raw, f_craft.view_of(), cid_craft)
+        assert mi_count_inv_item(srv, alice.raw, xb_menu.FALLBACK_OAK_LOG) == 4u64
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "menu_client_close_no_echo_and_switch_no_duplicate" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let srv = mi_setup_server()
+        let alice = join_offline_player(mut srv, hub, "Alice")
+        let cpos = xb_math.BlockPos.new(2, -60, 0)
+        let bpos = xb_math.BlockPos.new(3, -60, 0)
+        ensure_chunk_loaded(mut srv, cpos.chunk_pos())
+        if srv.sessions.remove(alice.raw) is .Some(s) {
+            s.x = 2.5
+            s.y = -60.0
+            s.z = 2.5
+            srv.sessions.insert(alice.raw, move s)
+        }
+        let _ = srv.world.set_block(cpos, 1u32)
+        let _ = srv.world.set_block(bpos, 2u32)
+
+        // Switching from a valid chest to a valid barrel sends exactly one close.
+        assert menu_open_for_block(mut srv, alice.raw, cpos, 1u32)
+        let chest_cid = 0
+        if srv.sessions.get_view(alice.raw) is .Some(sv) {
+            chest_cid = sv.open_container_id
+        }
+        let _ = drain_s2c(hub, alice)
+        assert menu_open_for_block(mut srv, alice.raw, bpos, 2u32)
+        let f_switch = drain_s2c(hub, alice)
+        assert s5_count_pkt(f_switch.view_of(), xb_proto.PLAY_CB_CONTAINER_CLOSE) == 1u64
+        if mi_decode_close(f_switch.view_of()) is .Some(pkt) {
+            assert pkt.container_id == chest_cid
+        } else {
+            assert false
+        }
+
+        // Client-initiated close on a valid barrel does not echo ContainerClose.
+        let barrel_cid = 0
+        if srv.sessions.get_view(alice.raw) is .Some(sv) {
+            barrel_cid = sv.open_container_id
+        }
+        let _ = drain_s2c(hub, alice)
+        handle_container_close_pkt(mut srv, alice.raw, barrel_cid)
+        let f_close = drain_s2c(hub, alice)
+        assert s5_count_pkt(f_close.view_of(), xb_proto.PLAY_CB_CONTAINER_CLOSE) == 0u64
+
+        // Client-initiated close after the block vanished still does not echo ContainerClose.
+        assert menu_open_for_block(mut srv, alice.raw, cpos, 1u32)
+        let chest_cid2 = 0
+        if srv.sessions.get_view(alice.raw) is .Some(sv) {
+            chest_cid2 = sv.open_container_id
+        }
+        let _ = drain_s2c(hub, alice)
+        let _ = srv.world.set_block(cpos, 0u32)
+        handle_container_close_pkt(mut srv, alice.raw, chest_cid2)
+        let f_close_air = drain_s2c(hub, alice)
+        assert s5_count_pkt(f_close_air.view_of(), xb_proto.PLAY_CB_CONTAINER_CLOSE) == 0u64
+        if srv.sessions.get_view(alice.raw) is .Some(sv) {
+            assert sv.open_container_id == 0
+            assert sv.open_container_kind == OPEN_CONT_NONE
+        } else {
+            assert false
+        }
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "menu_furnace_variant_button_click_aux_and_move_away" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let srv = mi_setup_server()
+        let alice = join_offline_player(mut srv, hub, "Alice")
+        let fpos = xb_math.BlockPos.new(2, -60, 0)
+        let spos = xb_math.BlockPos.new(3, -60, 0)
+        let c1 = xb_math.BlockPos.new(4, -60, 0)
+        let c2 = xb_math.BlockPos.new(5, -60, 0)
+        ensure_chunk_loaded(mut srv, fpos.chunk_pos())
+        if srv.sessions.remove(alice.raw) is .Some(s) {
+            s.x = 3.5
+            s.y = -60.0
+            s.z = 2.5
+            srv.sessions.insert(alice.raw, move s)
+        }
+
+        // Furnace replaced by blast furnace invalidates BE variant and sends ContainerClose.
+        let _ = srv.world.set_block(fpos, 4u32)
+        srv.stage6.block_entities.insert(fpos, xb_block_entities.BlockEntity.Furnace(xb_block_entities.FurnaceBe.new(.Regular)))
+        let furn_cid = 0
+        if srv.sessions.remove(alice.raw) is .Some(s) {
+            assert wi_open_workstation(mut srv, mut s, "minecraft:furnace", fpos)
+            furn_cid = s.open_container_id
+            srv.sessions.insert(alice.raw, move s)
+        }
+        assert furn_cid > 0
+        let _ = drain_s2c(hub, alice)
+        s6_place_and_broadcast(mut srv, fpos, 6u32)
+        let f_furn = drain_s2c(hub, alice)
+        mi_assert_closed(srv, alice.raw, f_furn.view_of(), furn_cid)
+
+        // Button click on a vanished stonecutter closes and sends ContainerClose.
+        let _ = srv.world.set_block(spos, 7u32)
+        let sc_cid = 0
+        if srv.sessions.remove(alice.raw) is .Some(s) {
+            assert wi_open_workstation(mut srv, mut s, "minecraft:stonecutter", spos)
+            sc_cid = s.open_container_id
+            srv.sessions.insert(alice.raw, move s)
+        }
+        assert sc_cid > 0
+        let _ = drain_s2c(hub, alice)
+        let _ = srv.world.set_block(spos, 0u32)
+        handle_container_button_click_pkt(mut srv, alice.raw, xb_proto.ContainerButtonClick {
+            container_id: sc_cid,
+            button_id: 0,
+        })
+        let f_btn = drain_s2c(hub, alice)
+        mi_assert_closed(srv, alice.raw, f_btn.view_of(), sc_cid)
+
+        // Double chest aux half replaced by air sends ContainerClose.
+        s6_place_and_broadcast(mut srv, c1, 1u32)
+        s6_place_and_broadcast(mut srv, c2, 1u32)
+        assert menu_open_for_block(mut srv, alice.raw, c1, 1u32)
+        let dbl_cid = 0
+        if srv.sessions.remove(alice.raw) is .Some(s) {
+            s.inventory.open_aux_pos = c2.pack_long()
+            dbl_cid = s.open_container_id
+            assert menu_still_valid(srv, s)
+            srv.sessions.insert(alice.raw, move s)
+        }
+        assert dbl_cid > 0
+        let _ = drain_s2c(hub, alice)
+        s6_place_and_broadcast(mut srv, c2, 0u32)
+        let f_dbl = drain_s2c(hub, alice)
+        mi_assert_closed(srv, alice.raw, f_dbl.view_of(), dbl_cid)
+
+        // Moving out of range triggers tick_open_containers close + ContainerClose.
+        assert menu_open_for_block(mut srv, alice.raw, c1, 1u32)
+        let far_cid = 0
+        if srv.sessions.remove(alice.raw) is .Some(s) {
+            far_cid = s.open_container_id
+            s.x = 20.5
+            srv.sessions.insert(alice.raw, move s)
+        }
+        assert far_cid > 0
+        let _ = drain_s2c(hub, alice)
+        tick_open_containers(mut srv)
+        let f_far = drain_s2c(hub, alice)
+        mi_assert_closed(srv, alice.raw, f_far.view_of(), far_cid)
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}

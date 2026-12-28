@@ -1,0 +1,354 @@
+/// Focused Loopback wire tests for `ServerboundEditBookPacket` limits and
+/// fail-closed `disconnect.genericReason` handling (B-BOOK-090).
+namespace xb_server
+
+priv fn bl_repeat(unit: str, count: u64) -> str {
+    let b = std.text.Builder.with_capacity(unit.len() * count)
+    for _ in 0..count {
+        b.push_str(unit)
+    }
+    b.finish()
+}
+
+priv fn bl_write_raw_str(mut w: xb_proto.PacketWriter, s: str) {
+    w.write_varint(s.len().to_i32())
+    for i in 0..s.len() {
+        w.write_u8(s.byte(i))
+    }
+}
+
+priv fn bl_encode_edit_book(slot: i32, pages: [str], title: Option<str>) -> Vec<u8> {
+    let w = xb_proto.PacketWriter.new()
+    w.write_varint(xb_proto.PLAY_SB_EDIT_BOOK)
+    w.write_varint(slot)
+    w.write_varint(pages.len().to_i32())
+    for i in 0..pages.len() {
+        bl_write_raw_str(mut w, pages[i])
+    }
+    if title is .Some(t) {
+        w.write_bool(true)
+        bl_write_raw_str(mut w, t)
+    } else {
+        w.write_bool(false)
+    }
+    let out: Vec<u8> = Vec.with_capacity(w.view_of().len())
+    out.push_bytes(w.view_of())
+    out
+}
+
+priv fn bl_drain_captured(
+    tap: std.sync.Shared<std.sync.Mutex<CaptureTap>>,
+    id: xb_net.ConnId,
+) -> Vec<(i32, Vec<u8>)> {
+    let frames = std.sync.Shared.with_mutex(tap) { mut t => t.frames.remove(id.raw) ?? [] }
+    let out: Vec<(i32, Vec<u8>)> = []
+    for i in 0..frames.len() {
+        let res: Option<(i32, Vec<u8>)> = try {
+            let r = xb_proto.PacketReader.new(frames[i].view_of())
+            let pid = r.read_varint()?
+            let rest = r.read_remaining()
+            let payload: Vec<u8> = Vec.with_capacity(rest.len())
+            if !rest.is_empty() {
+                payload.push_bytes(rest)
+            }
+            .Some((pid, move payload))
+        } catch {
+            err => {
+                let _ = err
+                .None
+            },
+        }
+        if res is .Some(pair) {
+            out.push(move pair)
+        }
+    }
+    out
+}
+
+priv fn bl_disconnect_key(pkts: [(i32, Vec<u8>)]) -> Option<str> {
+    for i in 0..pkts.len() {
+        let (pid, payload) = pkts[i]
+        if pid == xb_proto.PLAY_CB_DISCONNECT {
+            let decoded: Option<str> = try {
+                let r = xb_proto.PacketReader.new(payload.view_of())
+                let pd = xb_proto.PlayDisconnect.decode(mut r)?
+                pd.reason.translate
+            } catch {
+                err => {
+                    let _ = err
+                    .None
+                },
+            }
+            return decoded
+        }
+    }
+    .None
+}
+
+priv fn bl_count_pkt(pkts: [(i32, Vec<u8>)], want: i32) -> u64 {
+    let n: u64 = 0u64
+    for i in 0..pkts.len() {
+        if pkts[i].0 == want {
+            n += 1u64
+        }
+    }
+    n
+}
+
+priv fn bl_assert_disconnected_before_mutation(
+    mut srv: ServerState,
+    hub: std.sync.Shared<std.sync.Mutex<xb_net.LoopbackHub>>,
+    tap: std.sync.Shared<std.sync.Mutex<CaptureTap>>,
+    addr: str,
+    name: str,
+    eid: i32,
+    frame: [u8],
+) needs { std.sys.Fs, xb_net.NetTransport, xb_plugins.HotLoader } {
+    let (conn, _) = cpr_test_attach(mut srv, hub, addr, name, eid, 0u8)
+    let _ = it_give_writable_book(mut srv, conn.raw, 1u8)
+    handle_frame(mut srv, conn, frame)
+    let pkts = bl_drain_captured(tap, conn)
+    assert bl_count_pkt(pkts.view_of(), xb_proto.PLAY_CB_DISCONNECT) == 1u64
+    assert bl_disconnect_key(pkts.view_of()) == .Some("disconnect.genericReason")
+    assert bl_count_pkt(pkts.view_of(), xb_proto.PLAY_CB_CONTAINER_SET_SLOT) == 0u64
+    assert !srv.sessions.contains(conn.raw)
+    assert xb_net.is_client_disconnected(hub, conn)
+}
+
+test "edit_book disconnects with genericReason on overlong and malformed wire packets before mutation" {
+    provide { std.sys.MemFs, xb_plugins.HotLoader.Noop } {
+        let srv = cpr_test_server("/bl_edit_book_invalid")
+        let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+        let hub_lay = hub.share()
+        let tap = std.sync.Shared.new_mutex(CaptureTap { frames: Map.new() })
+        let tap_lay = tap.share()
+        provide { CapturingLoopback(hub_lay, tap_lay) } {
+            // 33 ASCII char title (>32 UTF-16 code units).
+            let title_33 = bl_repeat("a", 33u64)
+            let f_title33 = bl_encode_edit_book(0, ["p1", "p2"], .Some(title_33))
+            bl_assert_disconnected_before_mutation(
+                mut srv, hub, tap, "127.0.0.1:46801", "BookT33", 81, f_title33.view_of(),
+            )
+
+            // 17 emoji title (34 UTF-16 code units > 32).
+            let title_u16_34 = bl_repeat("\u{1F600}", 17u64)
+            let f_title_u16 = bl_encode_edit_book(0, ["ok"], .Some(title_u16_34))
+            bl_assert_disconnected_before_mutation(
+                mut srv, hub, tap, "127.0.0.1:46802", "BookU16", 82, f_title_u16.view_of(),
+            )
+
+            // 101 pages (>100 limit).
+            let pages_101: Vec<str> = Vec.with_capacity(101u64)
+            for _ in 0..101 {
+                pages_101.push("x")
+            }
+            let f_p101 = bl_encode_edit_book(0, pages_101.view_of(), .None)
+            bl_assert_disconnected_before_mutation(
+                mut srv, hub, tap, "127.0.0.1:46803", "BookP101", 83, f_p101.view_of(),
+            )
+
+            // 1025 ASCII char page (>1024 limit).
+            let page_1025 = bl_repeat("b", 1025u64)
+            let f_page1025 = bl_encode_edit_book(0, [page_1025], .None)
+            bl_assert_disconnected_before_mutation(
+                mut srv, hub, tap, "127.0.0.1:46804", "BookPg1025", 84, f_page1025.view_of(),
+            )
+
+            // Negative page count.
+            let w_neg = xb_proto.PacketWriter.new()
+            w_neg.write_varint(xb_proto.PLAY_SB_EDIT_BOOK)
+            w_neg.write_varint(0)
+            w_neg.write_varint(-1)
+            bl_assert_disconnected_before_mutation(
+                mut srv, hub, tap, "127.0.0.1:46805", "BookNeg", 85, w_neg.view_of(),
+            )
+
+            // Truncated packet (missing has_title bool).
+            let w_trunc = xb_proto.PacketWriter.new()
+            w_trunc.write_varint(xb_proto.PLAY_SB_EDIT_BOOK)
+            w_trunc.write_varint(0)
+            w_trunc.write_varint(1)
+            bl_write_raw_str(mut w_trunc, "ok")
+            bl_assert_disconnected_before_mutation(
+                mut srv, hub, tap, "127.0.0.1:46806", "BookTrunc", 86, w_trunc.view_of(),
+            )
+
+            // Invalid UTF-8 bytes in page body.
+            let w_utf8 = xb_proto.PacketWriter.new()
+            w_utf8.write_varint(xb_proto.PLAY_SB_EDIT_BOOK)
+            w_utf8.write_varint(0)
+            w_utf8.write_varint(1)
+            w_utf8.write_varint(2)
+            w_utf8.write_u8(0xFFu8)
+            w_utf8.write_u8(0xFEu8)
+            w_utf8.write_bool(false)
+            bl_assert_disconnected_before_mutation(
+                mut srv, hub, tap, "127.0.0.1:46807", "BookUtf8", 87, w_utf8.view_of(),
+            )
+        }
+        std.sync.Shared.release_mutex(move tap_lay)
+        std.sync.Shared.release_mutex(move tap)
+        std.sync.Shared.release_mutex(move hub_lay)
+        std.sync.Shared.release_mutex(move hub)
+    }
+}
+
+test "edit_book accepts exact max limits, valid 2-page title, and 3-space whitespace title over wire" {
+    provide { std.sys.MemFs, xb_plugins.HotLoader.Noop } {
+        let srv = cpr_test_server("/bl_edit_book_valid")
+        let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+        let hub_lay = hub.share()
+        let tap = std.sync.Shared.new_mutex(CaptureTap { frames: Map.new() })
+        let tap_lay = tap.share()
+        provide { CapturingLoopback(hub_lay, tap_lay) } {
+            // Exact max unsigned: 100 pages of 1024 ASCII chars.
+            let (c1, _) = cpr_test_attach(mut srv, hub, "127.0.0.1:46811", "BookMaxP", 91, 0u8)
+            let f1 = it_give_writable_book(mut srv, c1.raw, 1u8)
+            let page_1024 = bl_repeat("z", 1024u64)
+            let pages_100: Vec<str> = Vec.with_capacity(100u64)
+            for _ in 0..100 {
+                pages_100.push(page_1024.clone())
+            }
+            let pkt_max_p = bl_encode_edit_book(0, pages_100.view_of(), .None)
+            handle_frame(mut srv, c1, pkt_max_p.view_of())
+            let p1 = bl_drain_captured(tap, c1)
+            assert bl_count_pkt(p1.view_of(), xb_proto.PLAY_CB_DISCONNECT) == 0u64
+            assert srv.sessions.contains(c1.raw)
+            assert !xb_net.is_client_disconnected(hub, c1)
+            if srv.sessions.get_view(c1.raw) is .Some(s1) {
+                let st1 = xb_menu.clone_stack(s1.inventory.slots[f1])
+                assert item_name_by_id(srv, st1.item_id) == "minecraft:writable_book"
+                if st1.components.get_compound("minecraft:writable_book_content") is .Some(wc1) {
+                    if wc1.get_list("pages") is .Some(pl1) {
+                        assert pl1.len() == 100u64
+                        if pl1.get_compound(0u64) is .Some(pg0) {
+                            assert (pg0.get_str("raw") ?? "").len() == 1024u64
+                        } else {
+                            assert false
+                        }
+                    } else {
+                        assert false
+                    }
+                } else {
+                    assert false
+                }
+            } else {
+                assert false
+            }
+
+            // Exact max signed: 32 ASCII char title.
+            let (c2, _) = cpr_test_attach(mut srv, hub, "127.0.0.1:46812", "BookMaxT32", 92, 0u8)
+            let f2 = it_give_writable_book(mut srv, c2.raw, 1u8)
+            let title_32 = bl_repeat("t", 32u64)
+            let pkt_t32 = bl_encode_edit_book(0, ["p1", "p2"], .Some(title_32.clone()))
+            handle_frame(mut srv, c2, pkt_t32.view_of())
+            let p2 = bl_drain_captured(tap, c2)
+            assert bl_count_pkt(p2.view_of(), xb_proto.PLAY_CB_DISCONNECT) == 0u64
+            assert srv.sessions.contains(c2.raw)
+            if srv.sessions.get_view(c2.raw) is .Some(s2) {
+                let st2 = xb_menu.clone_stack(s2.inventory.slots[f2])
+                assert item_name_by_id(srv, st2.item_id) == "minecraft:written_book"
+                if st2.components.get_compound("minecraft:written_book_content") is .Some(wc2) {
+                    if wc2.get_compound("title") is .Some(tc2) {
+                        assert tc2.get_str("raw") == .Some(title_32)
+                    } else {
+                        assert false
+                    }
+                } else {
+                    assert false
+                }
+            } else {
+                assert false
+            }
+
+            // Exact max UTF-16 signed: 16 emoji (32 UTF-16 code units).
+            let (c3, _) = cpr_test_attach(mut srv, hub, "127.0.0.1:46813", "BookU16Max", 93, 0u8)
+            let f3 = it_give_writable_book(mut srv, c3.raw, 1u8)
+            let title_u16_32 = bl_repeat("\u{1F600}", 16u64)
+            let pkt_u16 = bl_encode_edit_book(0, ["p1"], .Some(title_u16_32.clone()))
+            handle_frame(mut srv, c3, pkt_u16.view_of())
+            let p3 = bl_drain_captured(tap, c3)
+            assert bl_count_pkt(p3.view_of(), xb_proto.PLAY_CB_DISCONNECT) == 0u64
+            assert srv.sessions.contains(c3.raw)
+            if srv.sessions.get_view(c3.raw) is .Some(s3) {
+                let st3 = xb_menu.clone_stack(s3.inventory.slots[f3])
+                assert item_name_by_id(srv, st3.item_id) == "minecraft:written_book"
+                if st3.components.get_compound("minecraft:written_book_content") is .Some(wc3) {
+                    if wc3.get_compound("title") is .Some(tc3) {
+                        assert tc3.get_str("raw") == .Some(title_u16_32)
+                    } else {
+                        assert false
+                    }
+                } else {
+                    assert false
+                }
+            } else {
+                assert false
+            }
+
+            // Legal 2-page signed book with valid title.
+            let (c4, _) = cpr_test_attach(mut srv, hub, "127.0.0.1:46814", "BookPos", 94, 0u8)
+            let f4 = it_give_writable_book(mut srv, c4.raw, 1u8)
+            let pkt_pos = bl_encode_edit_book(0, ["page one", "page two"], .Some("Test Book"))
+            handle_frame(mut srv, c4, pkt_pos.view_of())
+            let p4 = bl_drain_captured(tap, c4)
+            assert bl_count_pkt(p4.view_of(), xb_proto.PLAY_CB_DISCONNECT) == 0u64
+            assert srv.sessions.contains(c4.raw)
+            if srv.sessions.get_view(c4.raw) is .Some(s4) {
+                let st4 = xb_menu.clone_stack(s4.inventory.slots[f4])
+                assert item_name_by_id(srv, st4.item_id) == "minecraft:written_book"
+                if st4.components.get_compound("minecraft:written_book_content") is .Some(wc4) {
+                    assert (wc4.get_int("generation") ?? -1) == 0
+                    if wc4.get_list("pages") is .Some(pl4) {
+                        assert pl4.len() == 2u64
+                    } else {
+                        assert false
+                    }
+                    if wc4.get_compound("title") is .Some(tc4) {
+                        assert tc4.get_str("raw") == .Some("Test Book")
+                    } else {
+                        assert false
+                    }
+                } else {
+                    assert false
+                }
+            } else {
+                assert false
+            }
+
+            // Legal 2-page signed book with 3-space whitespace title (B-BOOK-090).
+            let (c5, _) = cpr_test_attach(mut srv, hub, "127.0.0.1:46815", "BookWs", 95, 0u8)
+            let f5 = it_give_writable_book(mut srv, c5.raw, 1u8)
+            let pkt_ws = bl_encode_edit_book(0, ["page one", "page two"], .Some("   "))
+            handle_frame(mut srv, c5, pkt_ws.view_of())
+            let p5 = bl_drain_captured(tap, c5)
+            assert bl_count_pkt(p5.view_of(), xb_proto.PLAY_CB_DISCONNECT) == 0u64
+            assert srv.sessions.contains(c5.raw)
+            if srv.sessions.get_view(c5.raw) is .Some(s5) {
+                let st5 = xb_menu.clone_stack(s5.inventory.slots[f5])
+                assert item_name_by_id(srv, st5.item_id) == "minecraft:written_book"
+                if st5.components.get_compound("minecraft:written_book_content") is .Some(wc5) {
+                    assert (wc5.get_int("generation") ?? -1) == 0
+                    if wc5.get_list("pages") is .Some(pl5) {
+                        assert pl5.len() == 2u64
+                    } else {
+                        assert false
+                    }
+                    if wc5.get_compound("title") is .Some(tc5) {
+                        assert tc5.get_str("raw") == .Some("   ")
+                    } else {
+                        assert false
+                    }
+                } else {
+                    assert false
+                }
+            } else {
+                assert false
+            }
+        }
+        std.sync.Shared.release_mutex(move tap_lay)
+        std.sync.Shared.release_mutex(move tap)
+        std.sync.Shared.release_mutex(move hub_lay)
+        std.sync.Shared.release_mutex(move hub)
+    }
+}

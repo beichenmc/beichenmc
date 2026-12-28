@@ -1,0 +1,576 @@
+/// Viewer-scoped, wire-tree-backed command suggestion filtering and augmentation.
+/// Keeps root/subcommand visibility strictly aligned with the player's effective
+/// `ClientboundCommandsPacket` tree, resolves redirects/aliases, and filters
+/// player names by live visibility (`tr_player_visible_to_conn`).
+namespace xb_server
+
+/// Builds the viewer identity and effective pruned/deduped wire command tree for `conn_id`.
+pub fn vs_visible_wire_tree(
+    srv: ServerState,
+    conn_id: xb_net.ConnId,
+    op_level: u8,
+) -> (CommandViewer, xb_proto.CommandsCb) {
+    let viewer = command_viewer_for(srv, conn_id, op_level)
+    let tree = cwt_effective_wire_tree(srv, viewer.op)
+    if !viewer.hidden_paths.is_empty() {
+        // The post-dispatch filter receives paths, not the redirect graph. A
+        // provider must not reintroduce a hidden child via its parent's alias.
+        let count = viewer.hidden_paths.len()
+        for alias in viewer.alias_targets.keys_view() {
+            let .Some(target) = viewer.alias_targets.get_view(alias) else { continue }
+            for i in 0..count {
+                let path = viewer.hidden_paths[i]
+                let split = path.find(" ") ?? path.len()
+                if path[0u64..split] == target {
+                    let expanded = "${alias}${path[split..path.len()]}"
+                    viewer.hidden_paths.push(move expanded)
+                }
+            }
+        }
+        prune_hidden_wire_nodes(mut tree, viewer.hidden_paths.view_of())
+    }
+    dedup_wire_root_children(mut tree)
+    (viewer, move tree)
+}
+
+/// Splits `txt` (optional leading `/`) into completed words before the last ASCII
+/// space and the active token prefix after it.
+pub fn vs_split_suggestion_input(txt: str) -> (Vec<str>, str) {
+    let body = if txt.starts_with("/") {
+        txt[1u64..txt.len()]
+    } else {
+        txt
+    }
+    let last_sp: i64 = -1i64
+    for i in 0..body.len() {
+        if body.byte(i) == 32u8 {
+            last_sp = i.to_i64()
+        }
+    }
+    if last_sp < 0i64 {
+        return ([], xb_api.own_str(body))
+    }
+    let split = last_sp.to_u64()
+    let completed = hot_split_unicode_ws(body[0u64..split])
+    let prefix = xb_api.own_str(body[(split + 1u64)..body.len()])
+    (move completed, move prefix)
+}
+
+priv fn vs_follow_redirect(tree: xb_proto.CommandsCb, idx: i32) -> i32 {
+    let n = tree.entries.len()
+    if idx < 0i32 || idx.to_u64() >= n {
+        return -1i32
+    }
+    let cur = idx.to_u64()
+    let visited: Set<u64> = Set.new()
+    let _ = visited.insert(cur)
+    let hops: u64 = 0u64
+    while hops < 16u64 {
+        let red = tree.entries[cur].redirect
+        if red < 0i32 || red.to_u64() >= n {
+            break
+        }
+        let ru = red.to_u64()
+        if !visited.insert(ru) {
+            break
+        }
+        cur = ru
+        hops += 1u64
+    }
+    cur.to_i32()
+}
+
+/// Walks `completed` words through `tree`, following redirect edges, and returns
+/// the landed wire node index (with any trailing alias redirect resolved), or `-1`.
+pub fn vs_node_at_path(tree: xb_proto.CommandsCb, completed: [str]) -> i32 {
+    let n = tree.entries.len()
+    if n == 0u64 || tree.root_index < 0i32 {
+        return -1i32
+    }
+    let cur = tree.root_index
+    if cur.to_u64() >= n {
+        return -1i32
+    }
+    for depth in 0..completed.len() {
+        cur = vs_follow_redirect(tree, cur)
+        if cur < 0i32 || cur.to_u64() >= n {
+            return -1i32
+        }
+        let tok = completed[depth]
+        let tok_low = hot_unicode_lower_str(tok)
+        let cu = cur.to_u64()
+        let next_lit: i32 = -1i32
+        let next_arg: i32 = -1i32
+        let kids = tree.entries[cu].children.view_of()
+        for k in 0..kids.len() {
+            let ci = kids[k]
+            if ci < 0i32 || ci.to_u64() >= n {
+                continue
+            }
+            let kid_u = ci.to_u64()
+            if tree.entries[kid_u].kind == xb_proto.CmdNodeKind.Literal {
+                let matched = if depth == 0u64 {
+                    hot_unicode_lower_str(tree.entries[kid_u].name) == tok_low
+                } else {
+                    tree.entries[kid_u].name == tok
+                }
+                if matched {
+                    next_lit = ci
+                    break
+                }
+            } else if tree.entries[kid_u].kind == xb_proto.CmdNodeKind.Argument && next_arg < 0i32 {
+                next_arg = ci
+            }
+        }
+        cur = if next_lit >= 0i32 { next_lit } else { next_arg }
+        if cur < 0i32 {
+            return -1i32
+        }
+    }
+    vs_follow_redirect(tree, cur)
+}
+
+priv fn vs_is_match_sep(b: u8) -> bool {
+    b == 58u8 || b == 46u8 || b == 95u8 || b == 47u8
+}
+
+priv fn vs_ascii_lower_byte(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+priv fn vs_ascii_starts_with_ic_at(hay: str, at: u64, needle: str) -> bool {
+    let nlen = needle.len()
+    if at > hay.len() || hay.len() - at < nlen {
+        return false
+    }
+    for i in 0..nlen {
+        if vs_ascii_lower_byte(hay.byte(at + i)) != vs_ascii_lower_byte(needle.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+/// Registry arguments can match at a namespace or path component boundary.
+pub fn vs_matches_sub_str(partial: str, value: str) -> bool {
+    if partial.is_empty() {
+        return true
+    }
+    if hot_is_ascii(partial) && hot_is_ascii(value) {
+        if vs_ascii_starts_with_ic_at(value, 0u64, partial) {
+            return true
+        }
+        let vlen = value.len()
+        for i in 0..vlen {
+            if vs_is_match_sep(value.byte(i)) {
+                let start = i + 1u64
+                if start < vlen && vs_ascii_starts_with_ic_at(value, start, partial) {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+    let p = hot_unicode_lower_str(partial)
+    let v = hot_unicode_lower_str(value)
+    if v.starts_with(p) {
+        return true
+    }
+    let vlen = v.len()
+    for i in 0..vlen {
+        if vs_is_match_sep(v.byte(i)) {
+            let start = i + 1u64
+            if start < vlen && v[start..vlen].starts_with(p) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn vs_push_unique_raw(mut out: Vec<str>, cand: str) {
+    for i in 0..out.len() {
+        if out[i] == cand {
+            return
+        }
+    }
+    out.push(xb_api.own_str(cand))
+}
+
+priv fn vs_push_literal(mut out: Vec<str>, cand: str, prefix: str) {
+    if !prefix.is_empty() && cand == prefix {
+        return
+    }
+    if !hot_starts_with_ignore_case_unicode(cand, prefix) {
+        return
+    }
+    vs_push_unique_raw(mut out, cand)
+}
+
+priv fn vs_push_match(mut out: Vec<str>, cand: str, prefix: str) {
+    if !prefix.is_empty() && cand == prefix {
+        return
+    }
+    if !vs_matches_sub_str(prefix, cand) {
+        return
+    }
+    vs_push_unique_raw(mut out, cand)
+}
+
+priv fn vs_sort_suggestions(mut out: Vec<str>) {
+    out.sort_by { a, b =>
+        hot_cmp_ignore_case_utf16(a, b)
+    }
+}
+
+priv fn vs_is_selector_literal(s: str) -> bool {
+    s == "@a" || s == "@e" || s == "@n" || s == "@p" || s == "@r" || s == "@s"
+}
+
+priv fn vs_viewer_allows_selectors(srv: ServerState, viewer_conn: u64) -> bool {
+    if viewer_conn == 0u64 {
+        return true
+    }
+    let .Some(s) = srv.sessions.get_view(viewer_conn) else {
+        return false
+    }
+    if !srv.plugin_perm_nodes.is_empty() {
+        let uuid_dashed = s.uuid.to_dashed_str()
+        let uuid_norm = ac_uuid_norm(uuid_dashed)
+        let name_trim = s.name.trim()
+        let name_low = hot_ascii_lower_str(name_trim)
+        let node = "minecraft.command.selector"
+        if !uuid_dashed.is_empty() {
+            if srv.plugin_perm_nodes.lookup(hot_perm_node_key(uuid_dashed, node)) is .Some(v) {
+                return v
+            }
+        }
+        if !uuid_norm.is_empty() && uuid_norm != uuid_dashed {
+            if srv.plugin_perm_nodes.lookup(hot_perm_node_key(uuid_norm, node)) is .Some(v) {
+                return v
+            }
+        }
+        if !name_trim.is_empty() {
+            if srv.plugin_perm_nodes.lookup(hot_perm_node_key(name_trim, node)) is .Some(v) {
+                return v
+            }
+        }
+        if !name_low.is_empty() && name_low != name_trim {
+            if srv.plugin_perm_nodes.lookup(hot_perm_node_key(name_low, node)) is .Some(v) {
+                return v
+            }
+        }
+        if srv.plugin_perm_nodes.lookup(hot_perm_node_key("*", node)) is .Some(v) {
+            return v
+        }
+    }
+    ac_op_level(srv, s) >= 2u8
+}
+
+priv fn vs_is_online_player_name(srv: ServerState, name: str) -> bool {
+    let keys = srv.sessions.keys_view()
+    for i in 0..keys.len() {
+        if srv.sessions.get_view(keys[i]) is .Some(ps) {
+            if ps.loaded && ps.name == name {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn vs_is_placeholder_name(srv: ServerState, cand: str) -> bool {
+    (cand == "Alex" || cand == "Player" || cand == "Steve") && !vs_is_online_player_name(srv, cand)
+}
+
+priv fn vs_visible_online_names(srv: ServerState, viewer_conn: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let keys = srv.sessions.keys_view()
+    for i in 0..keys.len() {
+        if srv.sessions.get_view(keys[i]) is .Some(ps) {
+            if !ps.loaded {
+                continue
+            }
+            if viewer_conn == 0u64
+                || ps.conn_id.raw == viewer_conn
+                || tr_player_visible_to_conn(srv, viewer_conn, ps.conn_id.raw) {
+                out.push(xb_api.own_str(ps.name))
+            }
+        }
+    }
+    out
+}
+
+priv fn vs_push_suggest_table(mut out: Vec<str>, table: str, prefix: str, namespaced: bool) {
+    let i: u64 = 0u64
+    while i < 2000u64 {
+        let tok = xb_proto.table_token(table, i)
+        if tok.is_empty() {
+            break
+        }
+        if namespaced {
+            vs_push_match(mut out, "minecraft:$tok", prefix)
+        } else {
+            vs_push_match(mut out, tok, prefix)
+        }
+        i += 1u64
+    }
+}
+
+priv fn vs_push_summonable_entities(mut out: Vec<str>, prefix: str) {
+    let i: u64 = 0u64
+    while i < 2000u64 {
+        let tok = xb_proto.table_token(xb_proto.ENTITY_TYPE_NAMES, i)
+        if tok.is_empty() {
+            break
+        }
+        if tok != "fishing_bobber" && tok != "player" {
+            vs_push_match(mut out, "minecraft:$tok", prefix)
+        }
+        i += 1u64
+    }
+}
+
+priv fn vs_push_suggest_synced(srv: ServerState, registry: str, prefix: str, mut out: Vec<str>) {
+    for i in 0..srv.synced_registries.registries.len() {
+        let reg = srv.synced_registries.registries[i]
+        if reg.registry_id == registry {
+            for j in 0..reg.entries.len() {
+                vs_push_match(mut out, reg.entries[j].id, prefix)
+            }
+            return
+        }
+    }
+}
+
+/// Augments dynamic registry and online-player suggestions for a verified visible
+/// canonical command root. Never emits placeholder player names or unauthorized
+/// selectors.
+priv fn vs_augment_canonical_arg(
+    srv: ServerState,
+    viewer_conn: u64,
+    canon_root: str,
+    arg_idx: u64,
+    completed: [str],
+    body: str,
+    prefix: str,
+    entity_arg: bool,
+    allow_selectors: bool,
+    mut out: Vec<str>,
+) {
+    if entity_arg && allow_selectors {
+        let sels = ["@p", "@a", "@r", "@s", "@e", "@n"]
+        for k in 0..sels.len() {
+            vs_push_match(mut out, sels[k], prefix)
+        }
+    }
+    if entity_arg {
+        let names = vs_visible_online_names(srv, viewer_conn)
+        for k in 0..names.len() {
+            vs_push_match(mut out, names[k], prefix)
+        }
+    }
+    if arg_idx == 2u64 && (canon_root == "give" || canon_root == "clear") {
+        if srv.item_registry is .Some(reg) {
+            for k in 0..reg.items.len() {
+                if reg.items.get_view(k) is .Some(rec) {
+                    vs_push_match(mut out, rec.name, prefix)
+                }
+            }
+        }
+    }
+    if (arg_idx == 1u64 && canon_root == "setblock")
+        || (arg_idx == 7u64 && canon_root == "fill") {
+        if srv.block_registry is .Some(reg) {
+            for k in 0..reg.blocks.len() {
+                if reg.blocks.get_view(k) is .Some(rec) {
+                    vs_push_match(mut out, rec.name, prefix)
+                }
+            }
+        }
+    }
+    if arg_idx == 1u64 && canon_root == "summon" {
+        vs_push_summonable_entities(mut out, prefix)
+    }
+    if arg_idx == 3u64 && canon_root == "effect" {
+        vs_push_suggest_table(mut out, xb_proto.MOB_EFFECT_NAMES, prefix, true)
+    }
+    if arg_idx == 2u64 && canon_root == "enchant" {
+        vs_push_suggest_synced(srv, "minecraft:enchantment", prefix, mut out)
+    }
+    if (arg_idx == 2u64 || arg_idx == 3u64) && canon_root == "attribute" {
+        vs_push_suggest_table(mut out, xb_proto.ATTRIBUTE_NAMES, prefix, true)
+    }
+    if arg_idx == 1u64 && canon_root == "fillbiome" {
+        vs_push_suggest_synced(srv, "minecraft:worldgen/biome", prefix, mut out)
+    }
+    if arg_idx == 2u64 && canon_root == "execute" && body.starts_with("execute in ") {
+        vs_push_suggest_synced(srv, "minecraft:dimension_type", prefix, mut out)
+    }
+    if arg_idx == 2u64 && completed.len() == 2u64 && canon_root == "locate" && completed[1u64] == "structure" {
+        if prefix.is_empty() || prefix.starts_with("#") {
+            for k in 0..srv.locate_structures.tags.len() {
+                vs_push_match(mut out, srv.locate_structures.tags[k], prefix)
+            }
+        }
+        for k in 0..srv.locate_structures.ids.len() {
+            vs_push_match(mut out, srv.locate_structures.ids[k], prefix)
+        }
+    }
+    if canon_root == "time"
+        && ((arg_idx == 2u64 && completed.len() == 2u64 && completed[1u64] == "set")
+            || (arg_idx == 4u64 && completed.len() == 4u64 && completed[1u64] == "of" && completed[3u64] == "set")) {
+        let markers = ["minecraft:day", "minecraft:midnight", "minecraft:night", "minecraft:noon"]
+        for k in 0..markers.len() {
+            vs_push_match(mut out, markers[k], prefix)
+        }
+    }
+}
+
+/// Computes viewer-visible command suggestions strictly from `tree` (plus all
+/// non-hidden, non-plugin-replaced builtin roots at depth 0, matching Vanilla
+/// `getCompletionSuggestions`), live online player visibility, selector
+/// permissions, and registry data. Subcommand completions for excluded roots
+/// never leak suggestions or spans, and aliases match their canonical targets.
+pub fn vs_filter_and_augment_suggestions(
+    srv: ServerState,
+    viewer_conn: u64,
+    tree: xb_proto.CommandsCb,
+    txt: str,
+    raw_matches: [str],
+) -> Vec<str> {
+    let n = tree.entries.len()
+    if n == 0u64 || tree.root_index < 0i32 || tree.root_index.to_u64() >= n {
+        return []
+    }
+    let body = if txt.starts_with("/") {
+        txt[1u64..txt.len()]
+    } else {
+        txt
+    }
+    let (completed, prefix) = vs_split_suggestion_input(txt)
+    let out: Vec<str> = []
+
+    if completed.is_empty() {
+        let root_u = tree.root_index.to_u64()
+        let kids = tree.entries[root_u].children.view_of()
+        for k in 0..kids.len() {
+            let ci = kids[k]
+            if ci >= 0i32 && ci.to_u64() < n {
+                let cu = ci.to_u64()
+                if tree.entries[cu].kind == xb_proto.CmdNodeKind.Literal {
+                    vs_push_literal(mut out, tree.entries[cu].name, prefix)
+                }
+            }
+        }
+        if viewer_conn != 0u64 {
+            let all_roots = cwt_effective_wire_tree(srv, 4u8)
+            let viewer = command_viewer_for(srv, xb_net.ConnId { raw: viewer_conn }, 4u8)
+            if !viewer.hidden_paths.is_empty() {
+                prune_hidden_wire_nodes(mut all_roots, viewer.hidden_paths.view_of())
+            }
+            let an = all_roots.entries.len()
+            if an > 0u64 && all_roots.root_index >= 0i32 && all_roots.root_index.to_u64() < an {
+                let a_kids = all_roots.entries[all_roots.root_index.to_u64()].children.view_of()
+                for k in 0..a_kids.len() {
+                    let ci = a_kids[k]
+                    if ci >= 0i32 && ci.to_u64() < an {
+                        let cu = ci.to_u64()
+                        if all_roots.entries[cu].kind == xb_proto.CmdNodeKind.Literal {
+                            let name = all_roots.entries[cu].name
+                            let key = hot_unicode_lower_str(name)
+                            if !srv.hot_command_registry.root_index.contains(key) {
+                                vs_push_literal(mut out, name, prefix)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        vs_sort_suggestions(mut out)
+        return out
+    }
+
+    let root_low = hot_unicode_lower_str(completed[0u64])
+    if !cwt_has_root(tree, root_low) {
+        return []
+    }
+    let canon_root = cwt_resolve_alias_target(tree, root_low)
+    let node_idx = vs_node_at_path(tree, completed.view_of())
+    if node_idx < 0i32 || node_idx.to_u64() >= n {
+        return []
+    }
+    let nu = node_idx.to_u64()
+    let kids = tree.entries[nu].children.view_of()
+    let entity_pid = xb_proto.command_argument_type_id("minecraft:entity")
+    let has_entity_arg = false
+    let has_arg_child = false
+    for k in 0..kids.len() {
+        let ci = kids[k]
+        if ci < 0i32 || ci.to_u64() >= n {
+            continue
+        }
+        let cu = ci.to_u64()
+        if tree.entries[cu].kind == xb_proto.CmdNodeKind.Literal {
+            vs_push_literal(mut out, tree.entries[cu].name, prefix)
+        } else if tree.entries[cu].kind == xb_proto.CmdNodeKind.Argument {
+            has_arg_child = true
+            if tree.entries[cu].parser_id == entity_pid {
+                has_entity_arg = true
+            }
+        }
+    }
+
+    // For /help, /reply, /r, and /teammsg message text, keep server completions quiet.
+    if canon_root == "help" || canon_root == "reply" || canon_root == "teammsg" {
+        vs_sort_suggestions(mut out)
+        return out
+    }
+    let allow_selectors = vs_viewer_allows_selectors(srv, viewer_conn)
+    let arg_idx = completed.len()
+    if canon_root == "msg" {
+        if arg_idx == 1u64 {
+            vs_augment_canonical_arg(
+                srv,
+                viewer_conn,
+                canon_root,
+                arg_idx,
+                completed.view_of(),
+                body,
+                prefix,
+                true,
+                allow_selectors,
+                mut out,
+            )
+            vs_sort_suggestions(mut out)
+        }
+        return out
+    }
+
+    if has_arg_child {
+        for i in 0..raw_matches.len() {
+            let cand = raw_matches[i]
+            if vs_is_placeholder_name(srv, cand) {
+                continue
+            }
+            if vs_is_selector_literal(cand) && !allow_selectors {
+                continue
+            }
+            vs_push_match(mut out, cand, prefix)
+        }
+        vs_augment_canonical_arg(
+            srv,
+            viewer_conn,
+            canon_root,
+            arg_idx,
+            completed.view_of(),
+            body,
+            prefix,
+            has_entity_arg,
+            allow_selectors,
+            mut out,
+        )
+    }
+    vs_sort_suggestions(mut out)
+    out
+}

@@ -1,0 +1,77 @@
+namespace xb_server
+
+test "RCON separates execute branches but concatenates feedback inside a single leaf" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_plugins.HotLoader.Noop, xb_net.NetTransport.Loopback(hub_lay) } {
+        let srv = cpr_test_server("/exec_feedback")
+        let _ = cpr_test_attach(mut srv, hub, "127.0.0.1:46221", "Alice", 41, 0u8)
+        let _ = cpr_test_attach(mut srv, hub, "127.0.0.1:46222", "Bob", 42, 0u8)
+        let _ = srv.stage7.scoreboard.add_objective("rv", "dummy", "rv")
+        let (stored, _) = handle_rcon_command(mut srv, "execute as @a store result score @s rv if entity @s")
+        assert stored == "Test passed. Count: 1\nTest passed. Count: 1"
+        assert srv.stage7.scoreboard.get_score("rv", "Alice") == .Some(1)
+        assert srv.stage7.scoreboard.get_score("rv", "Bob") == .Some(1)
+        let (nested, _) = handle_rcon_command(mut srv, "execute run execute as @a run execute if entity @s")
+        assert nested == stored
+        let (single, _) = handle_rcon_command(mut srv, "execute run gamemode creative @a")
+        assert single.contains("Alice") && single.contains("Bob") && !single.contains("\n")
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+priv fn assert_mode_notice(pkts: [(i32, Vec<u8>)], mode: str) {
+    assert test_count_pkt(pkts, xb_proto.PLAY_CB_SYSTEM_CHAT) == 1u64
+    let notice = cpr_test_chat_component(pkts, 0u64)
+    assert notice.get_str("translate") == .Some("gameMode.changed")
+    let .Some(args) = notice.get_list("with") else { assert false; return }
+    let .Some(arg) = args.get_compound(0u64) else { assert false; return }
+    assert arg.get_str("translate") is .Some(key) && key == mode
+}
+
+test "gamemode notifies a changed target with the translated mode for console and player sources" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_plugins.HotLoader.Noop, xb_net.NetTransport.Loopback(hub_lay) } {
+        let srv = cpr_test_server("/mode_feedback")
+        let (alice, id) = cpr_test_attach(mut srv, hub, "127.0.0.1:46223", "Alice", 41, 0u8)
+        let (bob, _) = cpr_test_attach(mut srv, hub, "127.0.0.1:46224", "Bob", 42, 0u8)
+        let _ = access_op_add(mut srv, id.to_dashed_str(), "Alice", 2u8)
+        let _ = test_drain_packets(hub, bob)
+        let (reply, _) = handle_rcon_command(mut srv, "gamemode spectator Bob")
+        assert reply == "Set Bob's game mode to Spectator Mode"
+        assert_mode_notice(test_drain_packets(hub, bob).view_of(), "gameMode.spectator")
+        let (unchanged, _) = handle_rcon_command(mut srv, "gamemode spectator Bob")
+        assert unchanged.is_empty()
+        assert test_count_pkt(test_drain_packets(hub, bob).view_of(), xb_proto.PLAY_CB_SYSTEM_CHAT) == 0u64
+        cpr_test_send_unsigned(mut srv, alice, "gamemode survival Bob")
+        assert_mode_notice(test_drain_packets(hub, bob).view_of(), "gameMode.survival")
+        srv.stage7.gamerules.send_command_feedback = false
+        cpr_test_send_unsigned(mut srv, alice, "gamemode spectator Bob")
+        assert srv.sessions.get_view(bob.raw) is .Some(s) && s.vitals.gamemode == .Spectator
+        assert test_count_pkt(test_drain_packets(hub, bob).view_of(), xb_proto.PLAY_CB_SYSTEM_CHAT) == 0u64
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "a vetoed effect names the resolved target and stores zero success" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs, HotLoader.DamageRules, xb_net.NetTransport.Loopback(hub_lay) } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        let (loaded, _) = handle_rcon_command(mut srv, "xload rules sim://rules.so")
+        assert loaded.contains("Loaded")
+        let bob = join_offline_player(mut srv, hub, "Bob")
+        let (reply, _) = handle_rcon_command(mut srv, "effect give Bob minecraft:weakness 30 1")
+        assert reply == "Unable to apply 1 effect(s) (Bob is either immune to effects, or has something stronger)"
+        let _ = srv.stage7.scoreboard.add_objective("rv", "dummy", "rv")
+        let _ = srv.stage7.scoreboard.set_score("rv", "Bob", 1)
+        let _ = handle_rcon_command(mut srv, "execute store success score Bob rv run effect give Bob minecraft:weakness 30 1")
+        assert srv.stage7.scoreboard.get_score("rv", "Bob") == .Some(0)
+        assert srv.sessions.get_view(bob.raw) is .Some(s) && !xb_player.has(s.vitals.effects, .Weakness)
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}

@@ -1,0 +1,99 @@
+/// Wire text component encoding shared by SystemChat, Disconnect, and raw JSON chat.
+/// Protocol 763..=764 uses VarInt-prefixed JSON text strings; protocol 765+ uses
+/// nameless Network NBT (never JSON bytes wrapped inside `TAG_String`).
+namespace xb_proxy_core
+
+pub fn is_json_text_component(v: std.json.Value) -> bool {
+    match v {
+        .Str { .. } => true,
+        .Object { .. } => true,
+        .List { .. } => true,
+        _ => false,
+    }
+}
+
+/// Encodes plain text in `proto`'s wire format: `{"text":"..."}` JSON string for
+/// 763..=764, and nameless Network NBT `TAG_String` (capped at 65535 UTF-8 bytes) for 765+.
+pub fn encode_plain_text_component(proto: i32, message: str) -> Vec<u8> {
+    if proto >= 765 {
+        let n = message.len()
+        let cap = if n > 65535u64 { message.floor_char_boundary(65535u64) } else { n }
+        let out = std.bytes.Bytes.with_capacity(cap + 3u64)
+        out.push_byte(8u8)
+        out.push_u16_be(cap.to_u16())
+        out.push_str(message[0..cap])
+        std.bytes.Bytes.into_vec(move out)
+    } else {
+        let json = reason_json(message)
+        let out = std.bytes.Bytes.with_capacity(json.len() + 5u64)
+        write_string(mut out, json)
+        std.bytes.Bytes.into_vec(move out)
+    }
+}
+
+priv fn single_text_object_value(v: std.json.Value) -> Option<str> {
+    if v is .Object { keys, values: _ } {
+        if std.buf.len(keys) == 1u64 {
+            if v.get_view("text") is .Some(tv) {
+                return tv.as_str()
+            }
+        }
+    }
+    .None
+}
+
+/// Encodes a Minecraft JSON text component (or plain fallback) as nameless Network NBT.
+/// When `unwrap_plain_object` is true, a single-key `{"text":"..."}` object unwraps to
+/// `TAG_String` instead of wrapping JSON text in a string tag; richer components stay
+/// structured NBT compounds/lists.
+pub fn encode_json_component_nbt(raw_json: str, unwrap_plain_object: bool) -> Vec<u8> {
+    let parsed_opt: Option<std.json.Value> = try {
+        .Some(std.json.Value.parse(raw_json)?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    let tag = match parsed_opt {
+        .Some(val) => {
+            if unwrap_plain_object {
+                if single_text_object_value(val) is .Some(text) {
+                    return encode_plain_text_component(765, text)
+                }
+            }
+            if is_json_text_component(val) {
+                let conv = json_to_nbt_val(val, 0u64)
+                if xb_via.nbt_tag(conv) == 0u8 {
+                    xb_via.NbtVal.Str(capped_nbt_str(raw_json))
+                } else {
+                    conv
+                }
+            } else {
+                xb_via.NbtVal.Str(capped_nbt_str(raw_json))
+            }
+        },
+        .None => xb_via.NbtVal.Str(capped_nbt_str(raw_json)),
+    }
+    let out = std.bytes.Bytes.with_capacity(raw_json.len() + 16u64)
+    xb_via.nbt_write(mut out, tag, true)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Encodes a Minecraft JSON text component (or plain fallback) in `proto`'s wire format:
+/// structured nameless Network NBT for 765+, JSON string for 763..=764.
+pub fn encode_json_text_component(proto: i32, raw_json: str, unwrap_plain_object: bool) -> Vec<u8> {
+    if proto >= 765 {
+        return encode_json_component_nbt(raw_json, unwrap_plain_object)
+    }
+    let parsed_opt: Option<std.json.Value> = try {
+        .Some(std.json.Value.parse(raw_json)?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    let valid_comp = match parsed_opt {
+        .Some(val) => is_json_text_component(val),
+        .None => false,
+    }
+    let json = if valid_comp { raw_json.clone() } else { reason_json(raw_json) }
+    let out = std.bytes.Bytes.with_capacity(json.len() + 5u64)
+    write_string(mut out, json)
+    std.bytes.Bytes.into_vec(move out)
+}

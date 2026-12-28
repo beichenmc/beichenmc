@@ -1,0 +1,189 @@
+/// Focused controls for decoration phase ordering (vs Rust `chunkgen/driver.rs`),
+/// `eval_placement_chain_biome_aware` / `eval_placement_chain_scratch` wiring and RNG parity,
+/// preloaded frozen `*_WG` snapshot preservation, tag override, and surface refresh.
+namespace xb_worldgen
+
+test "vanilla deco phase order matches driver.rs and separates conflicting chunks" {
+    assert VANILLA_DECO_PHASE_MOD == 4
+    assert vanilla_deco_phase_precedes(0, 1, 1, 0)
+    assert vanilla_deco_phase_precedes(0, 0, -1, 0)
+    loop (ax: i32 = -4) {
+        if ax > 4 { break }
+        loop (az: i32 = -4) {
+            if az > 4 { break }
+            let pa = vanilla_deco_phase_of(ax, az)
+            let want = rem_euclid_i32(ax, 4) * 4 + rem_euclid_i32(az, 4)
+            assert pa == want
+            assert pa >= 0 && pa < 16
+            loop (dx: i32 = -3) {
+                if dx > 3 { break }
+                loop (dz: i32 = -3) {
+                    if dz > 3 { break }
+                    if dx != 0 || dz != 0 {
+                        assert vanilla_deco_phase_of(ax + dx, az + dz) != pa
+                    }
+                    continue(dz + 1)
+                }
+                continue(dx + 1)
+            }
+            continue(az + 1)
+        }
+        continue(ax + 1)
+    }
+    loop (ax: i32 = -4) {
+        if ax > 4 { break }
+        loop (az: i32 = -4) {
+            if az > 4 { break }
+            let pa = vanilla_deco_phase_of(ax, az)
+            loop (bx: i32 = -4) {
+                if bx > 4 { break }
+                loop (bz: i32 = -4) {
+                    if bz > 4 { break }
+                    if (ax != bx || az != bz) && vanilla_deco_phase_of(bx, bz) == pa {
+                        let adx = if ax >= bx { ax - bx } else { bx - ax }
+                        let adz = if az >= bz { az - bz } else { bz - az }
+                        assert adx > 3 || adz > 3
+                    }
+                    continue(bz + 1)
+                }
+                continue(bx + 1)
+            }
+            continue(az + 1)
+        }
+        continue(ax + 1)
+    }
+}
+
+test "biome_id_to_slot lookup and eval_placement_chain_scratch rng parity" {
+    let resolver = BlockStateResolver.from_fallback(move WorldgenBlocks.default_fallback())
+    let r = Region3x3.empty(0, 0, .Overworld, 300u32, move resolver)
+    let int_a = IntProviderArena.new()
+    let height_a = HeightProviderArena.new()
+    let pred_a = BlockPredicateArena.new()
+    let tags = BlockTagTable.default_fallback(r.resolver)
+
+    let empty_lut: Vec<i32> = []
+    let empty_fixed: Vec<xb_math.BlockPos> = []
+    let id_to_slot: Map<u32, u32> = Map.new()
+    id_to_slot.insert(300u32, 0u32)
+    let m0: Vec<u64> = [1u64]
+    let masks: Vec<Vec<u64>> = [move m0]
+    let cur: Vec<xb_math.BlockPos> = []
+    let nxt: Vec<xb_math.BlockPos> = []
+    let out: Vec<xb_math.BlockPos> = []
+    let rng = xb_rng.WorldgenRandom.new(xb_rng.RandomSource.xoroshiro(777))
+    let origin = xb_math.BlockPos.new(0, 64, 0)
+    let biome_mod: Vec<PlacementModifier> = [.Biome]
+
+    eval_placement_chain_biome_aware(
+        biome_mod,
+        empty_fixed,
+        int_a,
+        height_a,
+        pred_a,
+        tags,
+        empty_lut,
+        id_to_slot,
+        masks,
+        .CheckPerPosition,
+        r,
+        mut rng,
+        origin,
+        0u32,
+        777,
+        mut cur,
+        mut nxt,
+        mut out,
+    )
+    assert out.len() == 1
+
+    eval_placement_chain_biome_aware(
+        biome_mod,
+        empty_fixed,
+        int_a,
+        height_a,
+        pred_a,
+        tags,
+        empty_lut,
+        id_to_slot,
+        masks,
+        .CheckPerPosition,
+        r,
+        mut rng,
+        origin,
+        1u32,
+        777,
+        mut cur,
+        mut nxt,
+        mut out,
+    )
+    assert out.is_empty()
+
+    let cnt_ip = int_a.push_const(2)
+    let mods: Vec<PlacementModifier> = [.RarityFilter(1), .Count(cnt_ip), .InSquare]
+    let s_rng = xb_rng.WorldgenRandom.new(xb_rng.RandomSource.xoroshiro(999))
+    let ctrl = xb_rng.WorldgenRandom.new(xb_rng.RandomSource.xoroshiro(999))
+    let _ = ctrl.next_float()
+    let x0 = ctrl.next_int_bounded(16)
+    let z0 = ctrl.next_int_bounded(16)
+    let x1 = ctrl.next_int_bounded(16)
+    let z1 = ctrl.next_int_bounded(16)
+    eval_placement_chain_scratch(
+        mods,
+        empty_fixed,
+        int_a,
+        height_a,
+        pred_a,
+        tags,
+        r,
+        mut s_rng,
+        origin,
+        0u32,
+        true,
+        999,
+        mut cur,
+        mut nxt,
+        mut out,
+    )
+    assert out.len() == 2
+    assert out[0].x == x0 && out[0].z == z0
+    assert out[1].x == x1 && out[1].z == z1
+    assert s_rng.count == ctrl.count
+}
+
+test "apply_vanilla_decoration_with_scratch preserves preloaded wg snapshot" {
+    let res = BlockStateResolver.from_fallback(move WorldgenBlocks.default_fallback())
+    let res_copy = res.clone()
+    let leaf = res_copy.dark_oak_leaves
+    let r = Region3x3.empty(0, 0, .Overworld, BIOME_PLAINS, move res)
+    let pack = FeatureDataPack.empty(res_copy)
+    r.wg_world_surface = Vec.filled(2304u64, 65)
+    r.wg_ocean_floor = Vec.filled(2304u64, 65)
+    r.wg_snapshot_valid = true
+    let _ = r.set_block(8, 74, 8, leaf)
+    let ds = DecorationScratch.new()
+    apply_vanilla_decoration_with_scratch(123, .Overworld, pack, res_copy, mut r, mut ds, true)
+    assert r.get_heightmap(.WorldSurfaceWg, 8, 8) == 65
+    assert r.get_heightmap(.OceanFloorWg, 8, 8) == 65
+    assert r.get_heightmap(.WorldSurface, 8, 8) == 75
+}
+
+test "block tag override and clear_unmatched surface refresh controls" {
+    let res = BlockStateResolver.from_fallback(move WorldgenBlocks.default_fallback())
+    let tags = BlockTagTable.default_fallback(res)
+    let ds_ids: Vec<u32> = [res.blocks.deepslate]
+    let _ = tags.add_tag("minecraft:deepslate_ore_replaceables", mut ds_ids)
+    let ti = tags.find_tag("minecraft:deepslate_ore_replaceables") ?? 9999u32
+    assert tags.contains_id(ti, res.blocks.deepslate)
+    assert !tags.contains_id(ti, res.tuff)
+
+    let plains = xb_world_core.ChunkColumn.empty(xb_math.ChunkPos.new(0, 0), -64, 24u64, BIOME_PLAINS)
+    let _ = plains.set_block(0u64, 80, 0u64, res.blocks.stone)
+    let stale: [i32; 256] = [60; 256]
+    let sys = SurfaceSystem264.new(0, .Overworld, res, false)
+    let untouched = pg_refresh_ws_wg_if_needed(sys, plains, stale)
+    assert untouched[0u64] == 60
+    sys.clear_unmatched_to_air = true
+    let refreshed = pg_refresh_ws_wg_if_needed(sys, plains, stale)
+    assert refreshed[0u64] == 81
+}

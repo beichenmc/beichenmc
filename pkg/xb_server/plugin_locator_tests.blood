@@ -1,0 +1,229 @@
+/// Loopback tests for global `locatorBar` / `minecraft:locator_bar` plugin
+/// API behavior, stationary receiver sync, metadata shadow clearing,
+/// cross-dimension guards, and hidden-player visibility gating (B-RULE-017).
+namespace xb_server
+
+priv fn loc_decode_waypoints(pkts: [(i32, Vec<u8>)]) -> Vec<xb_proto.WaypointPacket> {
+    let out: Vec<xb_proto.WaypointPacket> = []
+    for i in 0..pkts.len() {
+        let (pid, payload) = pkts[i]
+        if pid == xb_proto.PLAY_CB_WAYPOINT {
+            let decoded: Option<xb_proto.WaypointPacket> = try {
+                let r = xb_proto.PacketReader.new(payload.view_of())
+                .Some(xb_proto.WaypointPacket.decode(mut r)?)
+            } catch {
+                xb_proto.ProtoError.UnexpectedEof | xb_proto.ProtoError.VarIntTooLong
+                    | xb_proto.ProtoError.StringTooLong | xb_proto.ProtoError.InvalidUtf8
+                    | xb_proto.ProtoError.InvalidPacketId(_) | xb_proto.ProtoError.PacketTooLarge
+                    | xb_proto.ProtoError.DecompressError | xb_proto.ProtoError.InvalidForwarding
+                    | xb_proto.ProtoError.Nbt(_) | xb_proto.ProtoError.InvalidData(_) => .None,
+            }
+            if decoded is .Some(wp) {
+                out.push(move wp)
+            }
+        }
+    }
+    out
+}
+
+priv fn loc_has_op_for_uuid(
+    pkts: [xb_proto.WaypointPacket],
+    op: u8,
+    hi: u64,
+    lo: u64,
+) -> bool {
+    for i in 0..pkts.len() {
+        let p = pkts[i]
+        if p.operation == op && p.id_most == hi && p.id_least == lo {
+            return true
+        }
+    }
+    false
+}
+
+priv fn loc_count_op(pkts: [xb_proto.WaypointPacket], op: u8) -> u64 {
+    let n: u64 = 0u64
+    for i in 0..pkts.len() {
+        if pkts[i].operation == op {
+            n += 1u64
+        }
+    }
+    n
+}
+
+priv fn loc_uuid_of(srv: ServerState, conn_raw: u64) -> (u64, u64) {
+    match srv.sessions.get_view(conn_raw) {
+        .Some(s) => (s.uuid.hi, s.uuid.lo),
+        .None => (0u64, 0u64),
+    }
+}
+
+priv fn loc_eid_of(srv: ServerState, conn_raw: u64) -> i32 {
+    match srv.sessions.get_view(conn_raw) {
+        .Some(s) => s.entity_id,
+        .None => 0i32,
+    }
+}
+
+test "plugin locator_bar ignores world arg, syncs stationary receivers globally, and skips repeats" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        assert srv.stage7.gamerules.locator_bar
+
+        apply_plugin_actions(mut srv, [
+            .CreateWorld { name: "arena_loc", env: "normal", generator: "flat", seed: 11i64 },
+        ])
+        let .Some(arena_dim) = managed_resolve(srv, "arena_loc") else {
+            assert false
+            return
+        }
+
+        let alice = join_offline_player(mut srv, hub, "Alice")
+        let bob = join_offline_player(mut srv, hub, "Bob")
+        let carol = join_offline_player(mut srv, hub, "Carol")
+        let dave = join_offline_player(mut srv, hub, "Dave")
+
+        // Move Carol and Dave into arena_loc so two worlds have active pairs.
+        apply_plugin_teleport_world(mut srv, carol.raw, "arena_loc", 0.5, -60.0, 0.5, 0.0f32, 0.0f32)
+        apply_plugin_teleport_world(mut srv, dave.raw, "arena_loc", 4.5, -60.0, 0.5, 0.0f32, 0.0f32)
+        flush_pending_console_cmds(mut srv)
+        s8_sync_locator_bar(mut srv, true)
+
+        // Drain join/teleport traffic so only subsequent locator_bar toggle packets remain.
+        let _ = test_drain_packets(hub, alice)
+        let _ = test_drain_packets(hub, bob)
+        let _ = test_drain_packets(hub, carol)
+        let _ = test_drain_packets(hub, dave)
+
+        let (a_hi, a_lo) = loc_uuid_of(srv, alice.raw)
+        let (b_hi, b_lo) = loc_uuid_of(srv, bob.raw)
+        let (c_hi, c_lo) = loc_uuid_of(srv, carol.raw)
+        let (d_hi, d_lo) = loc_uuid_of(srv, dave.raw)
+
+        // Seed stale per-world metadata shadows to verify they cannot shadow queries.
+        if srv.hot_plugins.managed_worlds.remove("arena_loc") is .Some(wm) {
+            wm.gamerules.insert(xb_api.own_str("locatorBar"), xb_api.own_str("false"))
+            wm.gamerules.insert(xb_api.own_str("minecraft:locator_bar"), xb_api.own_str("false"))
+            srv.hot_plugins.managed_worlds.insert(xb_api.own_str("arena_loc"), move wm)
+        }
+        assert game_rule_effective_for_dim(srv, arena_dim, "locatorBar") is .Some(q0) && q0 == "true"
+
+        // Invalid boolean is ignored and leaves global state intact with no packets.
+        apply_plugin_set_world_gamerule(mut srv, "nonexistent_world", "minecraft:locator_bar", "maybe")
+        apply_plugin_set_world_gamerule(mut srv, "nonexistent_world", "locatorBar", "")
+        assert srv.stage7.gamerules.locator_bar
+        assert loc_decode_waypoints(test_drain_packets(hub, alice).view_of()).is_empty()
+        assert loc_decode_waypoints(test_drain_packets(hub, carol).view_of()).is_empty()
+
+        // Disable via namespaced key and nonexistent world: applies globally and immediately
+        // untracks stationary receivers in both Overworld and arena_loc.
+        apply_plugin_set_world_gamerule(mut srv, "nonexistent_world", "minecraft:locator_bar", "false")
+        assert !srv.stage7.gamerules.locator_bar
+        assert game_rule_effective_for_dim(srv, .Overworld, "locatorBar") is .Some(q1) && q1 == "false"
+        assert game_rule_effective_for_dim(srv, arena_dim, "locatorBar") is .Some(q2) && q2 == "false"
+        assert srv.hot_plugins.world_gamerule_override("arena_loc", "locatorBar").is_none()
+        assert srv.hot_plugins.world_gamerule_override("arena_loc", "minecraft:locator_bar").is_none()
+
+        let a_off = loc_decode_waypoints(test_drain_packets(hub, alice).view_of())
+        let b_off = loc_decode_waypoints(test_drain_packets(hub, bob).view_of())
+        let c_off = loc_decode_waypoints(test_drain_packets(hub, carol).view_of())
+        let d_off = loc_decode_waypoints(test_drain_packets(hub, dave).view_of())
+        assert loc_has_op_for_uuid(a_off.view_of(), xb_proto.WAYPOINT_OP_UNTRACK, b_hi, b_lo)
+        assert loc_has_op_for_uuid(b_off.view_of(), xb_proto.WAYPOINT_OP_UNTRACK, a_hi, a_lo)
+        assert loc_has_op_for_uuid(c_off.view_of(), xb_proto.WAYPOINT_OP_UNTRACK, d_hi, d_lo)
+        assert loc_has_op_for_uuid(d_off.view_of(), xb_proto.WAYPOINT_OP_UNTRACK, c_hi, c_lo)
+        assert loc_count_op(a_off.view_of(), xb_proto.WAYPOINT_OP_TRACK) == 0u64
+        assert loc_count_op(c_off.view_of(), xb_proto.WAYPOINT_OP_TRACK) == 0u64
+
+        // Repeated disable emits no duplicate packets.
+        apply_plugin_set_world_gamerule(mut srv, "arena_loc", "locatorBar", "false")
+        assert loc_decode_waypoints(test_drain_packets(hub, alice).view_of()).is_empty()
+        assert loc_decode_waypoints(test_drain_packets(hub, bob).view_of()).is_empty()
+        assert loc_decode_waypoints(test_drain_packets(hub, carol).view_of()).is_empty()
+        assert loc_decode_waypoints(test_drain_packets(hub, dave).view_of()).is_empty()
+
+        // Re-enable via camelCase key and wrong world: stationary receivers in every world
+        // re-track only same-dimension peers.
+        apply_plugin_set_world_gamerule(mut srv, "wrong_world", "locatorBar", "true")
+        assert srv.stage7.gamerules.locator_bar
+        assert game_rule_effective_for_dim(srv, .Overworld, "locatorBar") is .Some(q3) && q3 == "true"
+        assert game_rule_effective_for_dim(srv, arena_dim, "locatorBar") is .Some(q4) && q4 == "true"
+
+        let a_on = loc_decode_waypoints(test_drain_packets(hub, alice).view_of())
+        let b_on = loc_decode_waypoints(test_drain_packets(hub, bob).view_of())
+        let c_on = loc_decode_waypoints(test_drain_packets(hub, carol).view_of())
+        let d_on = loc_decode_waypoints(test_drain_packets(hub, dave).view_of())
+        assert loc_has_op_for_uuid(a_on.view_of(), xb_proto.WAYPOINT_OP_TRACK, b_hi, b_lo)
+        assert !loc_has_op_for_uuid(a_on.view_of(), xb_proto.WAYPOINT_OP_TRACK, c_hi, c_lo)
+        assert !loc_has_op_for_uuid(a_on.view_of(), xb_proto.WAYPOINT_OP_TRACK, d_hi, d_lo)
+        assert loc_has_op_for_uuid(b_on.view_of(), xb_proto.WAYPOINT_OP_TRACK, a_hi, a_lo)
+        assert loc_has_op_for_uuid(c_on.view_of(), xb_proto.WAYPOINT_OP_TRACK, d_hi, d_lo)
+        assert !loc_has_op_for_uuid(c_on.view_of(), xb_proto.WAYPOINT_OP_TRACK, a_hi, a_lo)
+        assert !loc_has_op_for_uuid(c_on.view_of(), xb_proto.WAYPOINT_OP_TRACK, b_hi, b_lo)
+        assert loc_has_op_for_uuid(d_on.view_of(), xb_proto.WAYPOINT_OP_TRACK, c_hi, c_lo)
+
+        // Repeated enable emits no duplicate packets.
+        apply_plugin_set_world_gamerule(mut srv, "world", "minecraft:locator_bar", "1")
+        assert loc_decode_waypoints(test_drain_packets(hub, alice).view_of()).is_empty()
+        assert loc_decode_waypoints(test_drain_packets(hub, carol).view_of()).is_empty()
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "waypoints block hidden and cross-dimension sources and untrack stale rows" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        apply_plugin_actions(mut srv, [
+            .CreateWorld { name: "arena_hide", env: "normal", generator: "flat", seed: 19i64 },
+        ])
+        let .Some(_) = managed_resolve(srv, "arena_hide") else {
+            assert false
+            return
+        }
+
+        let alice = join_offline_player(mut srv, hub, "Alice")
+        let bob = join_offline_player(mut srv, hub, "Bob")
+        let eve = join_offline_player(mut srv, hub, "Eve")
+        let _ = test_drain_packets(hub, alice)
+        let _ = test_drain_packets(hub, bob)
+        let _ = test_drain_packets(hub, eve)
+
+        let a_eid = loc_eid_of(srv, alice.raw)
+        let b_eid = loc_eid_of(srv, bob.raw)
+        let (b_hi, b_lo) = loc_uuid_of(srv, bob.raw)
+        let (e_hi, e_lo) = loc_uuid_of(srv, eve.raw)
+
+        // Vanish Eve so Alice cannot see her; re-evaluating Alice must untrack Eve.
+        srv.vanished_players.insert(eve.raw, 2u8)
+        s8_waypoint_eval_receiver(mut srv, alice.raw, a_eid)
+        let a_after_vanish = loc_decode_waypoints(test_drain_packets(hub, alice).view_of())
+        assert loc_has_op_for_uuid(a_after_vanish.view_of(), xb_proto.WAYPOINT_OP_UNTRACK, e_hi, e_lo)
+
+        // Move Bob to arena_hide; re-evaluating Alice must untrack the stale cross-dim row.
+        apply_plugin_teleport_world(mut srv, bob.raw, "arena_hide", 0.5, -60.0, 0.5, 0.0f32, 0.0f32)
+        flush_pending_console_cmds(mut srv)
+        let _ = test_drain_packets(hub, alice)
+        s8_waypoint_eval_receiver(mut srv, alice.raw, a_eid)
+        let a_after_dim = loc_decode_waypoints(test_drain_packets(hub, alice).view_of())
+        assert loc_has_op_for_uuid(a_after_dim.view_of(), xb_proto.WAYPOINT_OP_UNTRACK, b_hi, b_lo)
+
+        // Re-enabling locator_bar globally must not leak hidden Eve or cross-dim Bob to Alice.
+        apply_plugin_set_world_gamerule(mut srv, "arena_hide", "locatorBar", "false")
+        let _ = test_drain_packets(hub, alice)
+        let _ = test_drain_packets(hub, bob)
+        apply_plugin_set_world_gamerule(mut srv, "arena_hide", "locatorBar", "true")
+        let a_reenable = loc_decode_waypoints(test_drain_packets(hub, alice).view_of())
+        let b_reenable = loc_decode_waypoints(test_drain_packets(hub, bob).view_of())
+        assert !loc_has_op_for_uuid(a_reenable.view_of(), xb_proto.WAYPOINT_OP_TRACK, e_hi, e_lo)
+        assert !loc_has_op_for_uuid(a_reenable.view_of(), xb_proto.WAYPOINT_OP_TRACK, b_hi, b_lo)
+        assert !loc_has_op_for_uuid(b_reenable.view_of(), xb_proto.WAYPOINT_OP_TRACK, e_hi, e_lo)
+        assert b_eid != 0i32
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}

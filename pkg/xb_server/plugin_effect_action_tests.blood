@@ -1,0 +1,469 @@
+/// Direct tests for `plugin_effect_action.blood`.
+namespace xb_server
+
+priv fn pea_decode_update_mob_effect_pkts(pkts: [(i32, Vec<u8>)]) -> Vec<xb_proto.UpdateMobEffect> {
+    let out: Vec<xb_proto.UpdateMobEffect> = []
+    for i in 0u64..pkts.len() {
+        let (pid, payload) = pkts[i]
+        if pid == xb_proto.PLAY_CB_UPDATE_MOB_EFFECT {
+            let dec: Option<xb_proto.UpdateMobEffect> = try {
+                let r = xb_proto.PacketReader.new(payload.view_of())
+                .Some(xb_proto.UpdateMobEffect.decode(mut r)?)
+            } catch {
+                xb_proto.ProtoError.UnexpectedEof | xb_proto.ProtoError.VarIntTooLong
+                    | xb_proto.ProtoError.StringTooLong | xb_proto.ProtoError.InvalidUtf8
+                    | xb_proto.ProtoError.InvalidPacketId(_) | xb_proto.ProtoError.PacketTooLarge
+                    | xb_proto.ProtoError.DecompressError | xb_proto.ProtoError.InvalidForwarding
+                    | xb_proto.ProtoError.Nbt(_) | xb_proto.ProtoError.InvalidData(_) => .None,
+            }
+            if dec is .Some(pkt) {
+                out.push(pkt)
+            }
+        }
+    }
+    out
+}
+
+priv fn pea_mark_dead(mut srv: ServerState, cid: u64) {
+    if srv.sessions.remove(cid) is .Some(s) {
+        s.vitals.dead = true
+        s.vitals.health = 0.0f32
+        srv.sessions.insert(cid, move s)
+    } else {
+        assert false
+    }
+}
+
+layer HotLoader.EffectPreflightRules: xb_plugins.HotLoader {
+    fn open(_path: str) -> u64 { 1u64 }
+    fn abi_version(_lib: u64) -> u32 { xb_api.HOT_ABI_VERSION }
+    fn resolve_on_event(_lib: u64) -> u64 { 1u64 }
+    fn invoke_on_event(_fn_ptr: u64, ctx_handle: u64) -> i32 {
+        std.hot.with_box_mut<xb_api.HotPluginContext, i32>(ctx_handle) { mut ctx =>
+            if ctx.event_kind == xb_api.HOT_EVENT_PLAYER_EFFECT
+                && ctx.actor_name == "Bob"
+                && ctx.text_arg == "minecraft:weakness"
+                && ctx.float_arg == 1.0
+            {
+                ctx.cancel_event = true
+            }
+            if ctx.event_kind == xb_api.HOT_EVENT_PLAYER_EFFECT
+                && ctx.actor_name == "Alice"
+                && ctx.text_arg == "minecraft:speed"
+            {
+                ctx.emit_message(ctx.actor_id, "effect-allowed")
+            }
+            xb_api.HOT_RET_ALLOW
+        }
+    }
+    fn invoke_unguarded(_fn_ptr: u64, _ctx_handle: u64) -> i32 { xb_api.HOT_RET_ALLOW }
+    fn close(_lib: u64) -> i32 { 0i32 }
+    fn last_error() -> str { "" }
+}
+
+test "plugin_add_effect rejects invalid inputs, unknown effects, dead players, and never queues console commands" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(lay), xb_plugins.HotLoader.Noop } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        let alice = join_offline_player(mut srv, hub, "Alice")
+        let ghost = join_offline_player(mut srv, hub, "Ghost")
+        pea_mark_dead(mut srv, ghost.raw)
+        let _ = test_drain_packets(hub, alice)
+        let _ = test_drain_packets(hub, ghost)
+
+        // Invalid target, unknown/empty effect names, invalid durations, dead player.
+        plugin_add_effect(mut srv, 0u64, "speed", 100, 0u8, false, true, true)
+        plugin_add_effect(mut srv, 999999u64, "speed", 100, 0u8, false, true, true)
+        plugin_add_effect(mut srv, alice.raw, "", 100, 0u8, false, true, true)
+        plugin_add_effect(mut srv, alice.raw, "   ", 100, 0u8, false, true, true)
+        plugin_add_effect(mut srv, alice.raw, "minecraft:does_not_exist", 100, 0u8, false, true, true)
+        plugin_add_effect(mut srv, alice.raw, "speed", 0, 0u8, false, true, true)
+        plugin_add_effect(mut srv, alice.raw, "speed", -2, 0u8, false, true, true)
+        plugin_add_effect(mut srv, alice.raw, "speed", -100, 0u8, false, true, true)
+        plugin_add_effect(mut srv, ghost.raw, "speed", 100, 0u8, false, true, true)
+
+        assert test_drain_packets(hub, alice).is_empty()
+        assert test_drain_packets(hub, ghost).is_empty()
+        assert srv.sessions.get_view(alice.raw) is .Some(a) && a.vitals.effects.is_empty()
+        assert srv.sessions.get_view(ghost.raw) is .Some(g) && g.vitals.effects.is_empty()
+        assert srv.pending_console_cmds.is_empty()
+    }
+    std.sync.Shared.release_mutex(move lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "plugin_add_effect preserves independent flags and infinite duration" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(lay), xb_plugins.HotLoader.Noop } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        let alice = join_offline_player(mut srv, hub, "Alice")
+        let _ = test_drain_packets(hub, alice)
+
+        // particles only (no icon, non-ambient)
+        plugin_add_effect(mut srv, alice.raw, "speed", 120, 1u8, false, true, false)
+        let pkts1 = pea_decode_update_mob_effect_pkts(test_drain_packets(hub, alice).view_of())
+        assert pkts1.len() == 1u64
+        assert pkts1[0].effect_id == xb_player.EffectKind.Speed.to_mc_id().cast_signed()
+        assert pkts1[0].amplifier == 1
+        assert pkts1[0].duration_ticks == 120
+        assert (pkts1[0].flags & xb_proto.MOB_EFFECT_VISIBLE) != 0u8
+        assert (pkts1[0].flags & xb_proto.MOB_EFFECT_SHOW_ICON) == 0u8
+        assert (pkts1[0].flags & xb_proto.MOB_EFFECT_AMBIENT) == 0u8
+        assert srv.sessions.get_view(alice.raw) is .Some(s1)
+            && xb_player.get_effect(s1.vitals.effects, .Speed) is .Some(e1)
+            && !e1.ambient && e1.show_particles && !e1.show_icon && e1.duration_ticks == 120
+
+        // icon only + infinite duration (-1) + minecraft: prefix
+        plugin_add_effect(mut srv, alice.raw, "minecraft:night_vision", -1, 0u8, false, false, true)
+        let pkts2 = pea_decode_update_mob_effect_pkts(test_drain_packets(hub, alice).view_of())
+        assert pkts2.len() == 1u64
+        assert pkts2[0].effect_id == xb_player.EffectKind.NightVision.to_mc_id().cast_signed()
+        assert pkts2[0].duration_ticks == -1
+        assert (pkts2[0].flags & xb_proto.MOB_EFFECT_VISIBLE) == 0u8
+        assert (pkts2[0].flags & xb_proto.MOB_EFFECT_SHOW_ICON) != 0u8
+        assert (pkts2[0].flags & xb_proto.MOB_EFFECT_AMBIENT) == 0u8
+        assert srv.sessions.get_view(alice.raw) is .Some(s2)
+            && xb_player.get_effect(s2.vitals.effects, .NightVision) is .Some(e2)
+            && !e2.ambient && !e2.show_particles && e2.show_icon && e2.duration_ticks == -1
+
+        // ambient only
+        plugin_add_effect(mut srv, alice.raw, "haste", 80, 0u8, true, false, false)
+        let pkts3 = pea_decode_update_mob_effect_pkts(test_drain_packets(hub, alice).view_of())
+        assert pkts3.len() == 1u64
+        assert pkts3[0].effect_id == xb_player.EffectKind.Haste.to_mc_id().cast_signed()
+        assert (pkts3[0].flags & xb_proto.MOB_EFFECT_AMBIENT) != 0u8
+        assert (pkts3[0].flags & xb_proto.MOB_EFFECT_VISIBLE) == 0u8
+        assert (pkts3[0].flags & xb_proto.MOB_EFFECT_SHOW_ICON) == 0u8
+        assert srv.sessions.get_view(alice.raw) is .Some(s3)
+            && xb_player.get_effect(s3.vitals.effects, .Haste) is .Some(e3)
+            && e3.ambient && !e3.show_particles && !e3.show_icon && e3.duration_ticks == 80
+        assert srv.pending_console_cmds.is_empty()
+    }
+    std.sync.Shared.release_mutex(move lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "plugin_add_effect merges existing effects and signals active instance only on change" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(lay), xb_plugins.HotLoader.Noop } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        let alice = join_offline_player(mut srv, hub, "Alice")
+        let _ = test_drain_packets(hub, alice)
+
+        // Initial Speed II for 200 ticks.
+        plugin_add_effect(mut srv, alice.raw, "speed", 200, 1u8, false, true, true)
+        let p0 = pea_decode_update_mob_effect_pkts(test_drain_packets(hub, alice).view_of())
+        assert p0.len() == 1u64 && p0[0].amplifier == 1 && p0[0].duration_ticks == 200
+
+        // Weaker/shorter Speed I with identical flags leaves active instance unchanged: no packet.
+        plugin_add_effect(mut srv, alice.raw, "speed", 100, 0u8, false, true, true)
+        let p1 = pea_decode_update_mob_effect_pkts(test_drain_packets(hub, alice).view_of())
+        assert p1.is_empty()
+
+        // Weaker/longer Speed I with particles=false merges flag onto active Speed II (200 ticks).
+        // Packet must carry the *active* instance (amp 1, dur 200), not raw incoming (amp 0, dur 600).
+        plugin_add_effect(mut srv, alice.raw, "speed", 600, 0u8, false, false, true)
+        let p2 = pea_decode_update_mob_effect_pkts(test_drain_packets(hub, alice).view_of())
+        assert p2.len() == 1u64
+        assert p2[0].amplifier == 1
+        assert p2[0].duration_ticks == 200
+        assert (p2[0].flags & xb_proto.MOB_EFFECT_VISIBLE) == 0u8
+        assert (p2[0].flags & xb_proto.MOB_EFFECT_SHOW_ICON) != 0u8
+
+        // Same amplifier with infinite duration (-1) upgrades active instance to infinite.
+        plugin_add_effect(mut srv, alice.raw, "speed", -1, 1u8, false, false, true)
+        let p3 = pea_decode_update_mob_effect_pkts(test_drain_packets(hub, alice).view_of())
+        assert p3.len() == 1u64 && p3[0].amplifier == 1 && p3[0].duration_ticks == -1
+
+        // Higher amplifier replaces visible slot.
+        plugin_add_effect(mut srv, alice.raw, "speed", 300, 2u8, true, true, false)
+        let p4 = pea_decode_update_mob_effect_pkts(test_drain_packets(hub, alice).view_of())
+        assert p4.len() == 1u64 && p4[0].amplifier == 2 && p4[0].duration_ticks == 300
+        assert (p4[0].flags & xb_proto.MOB_EFFECT_AMBIENT) != 0u8
+        assert (p4[0].flags & xb_proto.MOB_EFFECT_VISIBLE) != 0u8
+        assert (p4[0].flags & xb_proto.MOB_EFFECT_SHOW_ICON) == 0u8
+
+        // Absorption grants absorption hearts alongside the effect packet.
+        plugin_add_effect(mut srv, alice.raw, "absorption", 100, 1u8, false, true, true)
+        assert srv.sessions.get_view(alice.raw) is .Some(sa)
+            && sa.vitals.absorption == xb_player.absorption_for_amplifier(1)
+            && xb_player.has(sa.vitals.effects, .Absorption)
+        assert srv.pending_console_cmds.is_empty()
+    }
+    std.sync.Shared.release_mutex(move lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "plugin_add_effect runs HOT_EVENT_PLAYER_EFFECT preflight and respects recursion guard" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let lay = hub.share()
+    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs, HotLoader.EffectPreflightRules, xb_net.NetTransport.Loopback(lay) } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        let (loaded, _) = handle_rcon_command(mut srv, "xload effectrules sim://effectrules.so")
+        assert loaded.contains("Loaded")
+        let alice = join_offline_player(mut srv, hub, "Alice")
+        let bob = join_offline_player(mut srv, hub, "Bob")
+        let _ = test_drain_packets(hub, alice)
+        let _ = test_drain_packets(hub, bob)
+
+        // Cancelled by HOT_EVENT_PLAYER_EFFECT before mutation.
+        plugin_add_effect(mut srv, bob.raw, "minecraft:weakness", 200, 1u8, false, true, true)
+        assert pea_decode_update_mob_effect_pkts(test_drain_packets(hub, bob).view_of()).is_empty()
+        assert srv.sessions.get_view(bob.raw) is .Some(b) && !xb_player.has(b.vitals.effects, .Weakness)
+        assert srv.console_cmd_depth == 0u32
+
+        // Allowed by preflight, guest reaction message delivered, depth restored.
+        plugin_add_effect(mut srv, alice.raw, "speed", 200, 0u8, false, true, true)
+        let ap = pea_decode_update_mob_effect_pkts(test_drain_packets(hub, alice).view_of())
+        assert ap.len() == 1u64 && ap[0].effect_id == xb_player.EffectKind.Speed.to_mc_id().cast_signed()
+        assert srv.sessions.get_view(alice.raw) is .Some(a1) && xb_player.has(a1.vitals.effects, .Speed)
+        assert srv.console_cmd_depth == 0u32
+
+        // Bounded recursion guard blocks dispatch and mutation at MAX_CONSOLE_CMD_DEPTH.
+        srv.console_cmd_depth = MAX_CONSOLE_CMD_DEPTH
+        plugin_add_effect(mut srv, alice.raw, "minecraft:haste", 100, 0u8, false, true, true)
+        assert pea_decode_update_mob_effect_pkts(test_drain_packets(hub, alice).view_of()).is_empty()
+        assert srv.sessions.get_view(alice.raw) is .Some(a2) && !xb_player.has(a2.vitals.effects, .Haste)
+        assert srv.console_cmd_depth == MAX_CONSOLE_CMD_DEPTH
+        srv.console_cmd_depth = 0u32
+        assert srv.pending_console_cmds.is_empty()
+        shutdown_plugins(mut srv)
+    }
+    std.sync.Shared.release_mutex(move lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "plugin_add_effect sets MOB_EFFECT_BLEND on initial send (flags 14) and clears on update delta" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(lay), xb_plugins.HotLoader.Noop } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        let alice = join_offline_player(mut srv, hub, "Alice")
+        let _ = test_drain_packets(hub, alice)
+
+        // Initial applications carry VISIBLE(2) | SHOW_ICON(4) | BLEND(8) == 14.
+        plugin_add_effect(mut srv, alice.raw, "blindness", -1, 1u8, false, true, true)
+        plugin_add_effect(mut srv, alice.raw, "slowness", -1, 100u8, false, true, true)
+        plugin_add_effect(mut srv, alice.raw, "jump_boost", -1, 250u8, false, true, true)
+        let init_pkts = pea_decode_update_mob_effect_pkts(test_drain_packets(hub, alice).view_of())
+        assert init_pkts.len() == 3u64
+        assert init_pkts[0].flags == 14u8 && init_pkts[0].duration_ticks == -1 && init_pkts[0].amplifier == 1
+        assert init_pkts[1].flags == 14u8 && init_pkts[1].duration_ticks == -1 && init_pkts[1].amplifier == 100
+        assert init_pkts[2].flags == 14u8 && init_pkts[2].duration_ticks == -1 && init_pkts[2].amplifier == 250
+
+        // Repeated update delta omits MOB_EFFECT_BLEND (flags 6, not 14).
+        plugin_add_effect(mut srv, alice.raw, "blindness", -1, 2u8, false, true, true)
+        let upd_pkts = pea_decode_update_mob_effect_pkts(test_drain_packets(hub, alice).view_of())
+        assert upd_pkts.len() == 1u64
+        assert upd_pkts[0].effect_id == xb_player.EffectKind.Blindness.to_mc_id().cast_signed()
+        assert upd_pkts[0].amplifier == 2
+        assert upd_pkts[0].flags == 6u8
+        assert (upd_pkts[0].flags & xb_proto.MOB_EFFECT_BLEND) == 0u8
+    }
+    std.sync.Shared.release_mutex(move lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "plugin_add_attribute_modifier and remove sync movement_speed and jump_strength on packet 135" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(lay), xb_plugins.HotLoader.Noop } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        let alice = join_offline_player(mut srv, hub, "Alice")
+        let _ = test_drain_packets(hub, alice)
+
+        plugin_add_attribute_modifier(mut srv, alice.raw, "minecraft:movement_speed", "example:freeze_hold", -1.0, 2)
+        plugin_add_attribute_modifier(mut srv, alice.raw, "minecraft:jump_strength", "example:freeze_hold", -1.0, 2)
+        let pkts_add = test_drain_packets(hub, alice)
+        let add_attr_count: u64 = 0u64
+        for i in 0u64..pkts_add.len() {
+            if pkts_add[i].0 == xb_proto.PLAY_CB_UPDATE_ATTRIBUTES {
+                add_attr_count += 1u64
+            }
+        }
+        assert add_attr_count == 2u64
+
+        // Removing both modifiers emits two UpdateAttributes packets and clears storage.
+        plugin_remove_attribute_modifier(mut srv, alice.raw, "minecraft:movement_speed", "example:freeze_hold")
+        plugin_remove_attribute_modifier(mut srv, alice.raw, "minecraft:jump_strength", "example:freeze_hold")
+        let pkts_rem = test_drain_packets(hub, alice)
+        let rem_attr_count: u64 = 0u64
+        for i in 0u64..pkts_rem.len() {
+            if pkts_rem[i].0 == xb_proto.PLAY_CB_UPDATE_ATTRIBUTES {
+                rem_attr_count += 1u64
+            }
+        }
+        assert rem_attr_count == 2u64
+        assert srv.stage7.attr_modifiers.is_empty()
+
+        // Invalid operations or missing removal do not emit packets.
+        plugin_add_attribute_modifier(mut srv, alice.raw, "minecraft:movement_speed", "example:bad", -1.0, 99)
+        plugin_remove_attribute_modifier(mut srv, alice.raw, "minecraft:movement_speed", "example:missing")
+        assert test_drain_packets(hub, alice).is_empty()
+    }
+    std.sync.Shared.release_mutex(move lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "plugin_play_sound delivers broadcast cue and rejects invalid inputs" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(lay), xb_plugins.HotLoader.Noop } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        let alice = join_offline_player(mut srv, hub, "Alice")
+        let bob = join_offline_player(mut srv, hub, "Bob")
+        let _ = test_drain_packets(hub, alice)
+        let _ = test_drain_packets(hub, bob)
+
+        plugin_play_sound(mut srv, 0u64, "", "minecraft:entity.illusioner.prepare_mirror", 0, 0.0, 64.0, 0.0, 1.0f32, 1.0f32)
+        let ap = test_drain_packets(hub, alice)
+        let bp = test_drain_packets(hub, bob)
+        let a_sounds: u64 = 0u64
+        let b_sounds: u64 = 0u64
+        for i in 0u64..ap.len() { if ap[i].0 == xb_proto.PLAY_CB_SOUND { a_sounds += 1u64 } }
+        for i in 0u64..bp.len() { if bp[i].0 == xb_proto.PLAY_CB_SOUND { b_sounds += 1u64 } }
+        assert a_sounds == 1u64 && b_sounds == 1u64
+
+        // Sound pitch is the final float before the random seed on the wire.
+        for (requested, expected) in [(0.1f32, 0.5f32), (1.3f32, 1.3f32), (3.0f32, 2.0f32)] {
+            plugin_play_sound(mut srv, alice.raw, "", "entity.dragon_fireball.explode", 0, 0.0, 64.0, 0.0, 1.0f32, requested)
+            let events = test_drain_packets(hub, alice)
+            assert events.len() == 1u64 && events[0].0 == xb_proto.PLAY_CB_SOUND
+            let body = events[0].1.view_of()
+            let r = xb_proto.PacketReader.new(body[(body.len() - 12u64)..body.len()])
+            let value: Option<f32> = try { .Some(r.read_f32_be()?) } catch { err => { let _ = err; .None }, }
+            assert value == .Some(expected)
+            assert test_drain_packets(hub, bob).is_empty()
+        }
+
+        // Empty sound ID and non-positive volume are ignored.
+        plugin_play_sound(mut srv, 0u64, "", "", 0, 0.0, 64.0, 0.0, 1.0f32, 1.0f32)
+        plugin_play_sound(mut srv, 0u64, "", "minecraft:entity.illusioner.prepare_mirror", 0, 0.0, 64.0, 0.0, 0.0f32, 1.0f32)
+        assert test_drain_packets(hub, alice).is_empty()
+        assert test_drain_packets(hub, bob).is_empty()
+    }
+    std.sync.Shared.release_mutex(move lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "effect particles and ambience metadata dirty-diff on add and removal" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(lay), xb_plugins.HotLoader.Noop } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        let alice = join_offline_player(mut srv, hub, "Alice")
+        let _ = test_drain_packets(hub, alice)
+
+        // Add ambient Speed: particle list has 1 ambient color (alpha 38), ambience == true.
+        plugin_add_effect(mut srv, alice.raw, "speed", 200, 0u8, true, true, true)
+        assert srv.sessions.get_view(alice.raw) is .Some(s1)
+            && s1.last_sent_effect_ambience
+            && s1.last_sent_effect_particles.len() == 1u64
+            && ((s1.last_sent_effect_particles[0].cast_unsigned() >> 24u32) == 38u32)
+
+        // Remove effect and flush metadata: both particle list and ambience clear.
+        if srv.sessions.remove(alice.raw) is .Some(s) {
+            let _ = xb_player.remove_effect(mut s.vitals, .Speed)
+            flush_player_metadata_if_dirty(mut srv, mut s)
+            assert !s.last_sent_effect_ambience
+            assert s.last_sent_effect_particles.is_empty()
+            srv.sessions.insert(alice.raw, move s)
+        } else {
+            assert false
+        }
+        let rem_pkts = test_drain_packets(hub, alice)
+        let saw_meta = false
+        for i in 0u64..rem_pkts.len() {
+            if rem_pkts[i].0 == xb_proto.PLAY_CB_SET_ENTITY_DATA {
+                saw_meta = true
+            }
+        }
+        assert saw_meta
+    }
+    std.sync.Shared.release_mutex(move lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "jump_strength removal sends fallback id 19 default base and preserves effect speed modifier" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(lay), xb_plugins.HotLoader.Noop } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        let alice = join_offline_player(mut srv, hub, "Alice")
+        let _ = test_drain_packets(hub, alice)
+
+        // Apply Speed effect, then add/remove movement_speed modifier: effect.speed stays merged once.
+        plugin_add_effect(mut srv, alice.raw, "speed", 200, 1u8, false, true, true)
+        let _ = test_drain_packets(hub, alice)
+        plugin_add_attribute_modifier(mut srv, alice.raw, "minecraft:movement_speed", "example:slow_tag", -0.2, 2)
+        let _ = test_drain_packets(hub, alice)
+        plugin_remove_attribute_modifier(mut srv, alice.raw, "minecraft:movement_speed", "example:slow_tag")
+        let spd_pkts = test_drain_packets(hub, alice)
+        let saw_speed_eff = false
+        let speed_eff_count: u64 = 0u64
+        for i in 0u64..spd_pkts.len() {
+            if spd_pkts[i].0 == xb_proto.PLAY_CB_UPDATE_ATTRIBUTES {
+                let dec: Option<xb_proto.UpdateAttributes> = try {
+                    let r = xb_proto.PacketReader.new(spd_pkts[i].1.view_of())
+                    .Some(xb_proto.UpdateAttributes.decode(mut r)?)
+                } catch {
+                    xb_proto.ProtoError.UnexpectedEof | xb_proto.ProtoError.VarIntTooLong
+                        | xb_proto.ProtoError.StringTooLong | xb_proto.ProtoError.InvalidUtf8
+                        | xb_proto.ProtoError.InvalidPacketId(_) | xb_proto.ProtoError.PacketTooLarge
+                        | xb_proto.ProtoError.DecompressError | xb_proto.ProtoError.InvalidForwarding
+                        | xb_proto.ProtoError.Nbt(_) | xb_proto.ProtoError.InvalidData(_) => .None,
+                }
+                if dec is .Some(ua) {
+                    for p in 0u64..ua.properties.len() {
+                        if ua.properties[p].attr_id == 26 {
+                            for m in 0u64..ua.properties[p].modifiers.len() {
+                                if ua.properties[p].modifiers[m].id == "minecraft:effect.speed" {
+                                    saw_speed_eff = true
+                                    speed_eff_count += 1u64
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert saw_speed_eff && speed_eff_count == 1u64
+
+        // Add & remove jump_strength modifier: removal emits attr_id 19, base 0.42, empty modifiers.
+        plugin_add_attribute_modifier(mut srv, alice.raw, "minecraft:jump_strength", "example:freeze_hold", -1.0, 2)
+        let _ = test_drain_packets(hub, alice)
+        plugin_remove_attribute_modifier(mut srv, alice.raw, "minecraft:jump_strength", "example:freeze_hold")
+        let jmp_pkts = test_drain_packets(hub, alice)
+        let saw_jump_reset = false
+        for i in 0u64..jmp_pkts.len() {
+            if jmp_pkts[i].0 == xb_proto.PLAY_CB_UPDATE_ATTRIBUTES {
+                let dec: Option<xb_proto.UpdateAttributes> = try {
+                    let r = xb_proto.PacketReader.new(jmp_pkts[i].1.view_of())
+                    .Some(xb_proto.UpdateAttributes.decode(mut r)?)
+                } catch {
+                    xb_proto.ProtoError.UnexpectedEof | xb_proto.ProtoError.VarIntTooLong
+                        | xb_proto.ProtoError.StringTooLong | xb_proto.ProtoError.InvalidUtf8
+                        | xb_proto.ProtoError.InvalidPacketId(_) | xb_proto.ProtoError.PacketTooLarge
+                        | xb_proto.ProtoError.DecompressError | xb_proto.ProtoError.InvalidForwarding
+                        | xb_proto.ProtoError.Nbt(_) | xb_proto.ProtoError.InvalidData(_) => .None,
+                }
+                if dec is .Some(ua) {
+                    for p in 0u64..ua.properties.len() {
+                        if ua.properties[p].attr_id == 19
+                            && ua.properties[p].base == 0.42
+                            && ua.properties[p].modifiers.is_empty()
+                        {
+                            saw_jump_reset = true
+                        }
+                    }
+                }
+            }
+        }
+        assert saw_jump_reset
+    }
+    std.sync.Shared.release_mutex(move lay)
+    std.sync.Shared.release_mutex(move hub)
+}

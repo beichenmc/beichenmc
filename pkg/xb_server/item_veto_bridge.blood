@@ -1,0 +1,321 @@
+/// Item veto & authoritative event stack bridge for `xb_server`.
+///
+/// Wires:
+/// - C-SDK-015 use-air (`PLAY_SB_USE_ITEM`): dispatches `HOT_EVENT_PLAYER_INTERACT`
+///   for custom, vanilla, empty, and invalid hands with hand control in `channel`
+///   and authoritative `actor.event_hand`, `actor.event_stack`, `actor.held_custom_id`,
+///   then routes registered custom items to `mod_dispatch_item_use_hand` if allowed.
+/// - B-ITEM-COMPONENTS/STEW: resolves authoritative craft preview stacks (2x2 & 3x3)
+///   and actual consume stacks with hand identity BEFORE veto, consumes the actual
+///   stack materialized by `food_materialization.blood` / `mod_bridge.blood` without
+///   overlaying pre-veto snapshots, and resyncs slots/cursor cleanly so no stale item
+///   or preview survives a veto.
+namespace xb_server
+
+/// Normalizes a packet/session hand code to the SDK convention:
+/// `0` = main hand, `1` = off hand, `-1` = unknown/invalid.
+pub fn ivb_hand_code(hand: i32) -> i32 {
+    if hand == 0 || hand == 1 {
+        hand
+    } else {
+        -1i32
+    }
+}
+
+/// Resolves the authoritative inventory slot index for `hand`, or `.None` if invalid.
+pub fn ivb_hand_slot_index(s: Session, hand: i32) -> Option<u64> {
+    if hand == 0 {
+        let slot = xb_menu.selected_slot_index(s.inventory)
+        if slot < s.inventory.slots.len() {
+            return .Some(slot)
+        }
+        return .None
+    }
+    if hand == 1 {
+        if xb_menu.SLOT_OFFHAND < s.inventory.slots.len() {
+            return .Some(xb_menu.SLOT_OFFHAND)
+        }
+        return .None
+    }
+    .None
+}
+
+/// Returns a cloned copy of the player's authoritative stack in `hand`, if valid.
+pub fn ivb_authoritative_hand_stack(
+    srv: ServerState,
+    conn_raw: u64,
+    hand: i32,
+) -> Option<xb_menu.ItemStack> {
+    let .Some(s) = srv.sessions.get_view(conn_raw) else { return .None }
+    let .Some(slot) = ivb_hand_slot_index(s, hand) else { return .None }
+    .Some(xb_menu.clone_stack(s.inventory.slots[slot]))
+}
+
+/// Formats the `ctx.channel` string for right-click use-air (`PLAY_SB_USE_ITEM`),
+/// matching `sp_use_item_on_held_channel` (`"right:<item>"`) when holding an item
+/// and using `"right_air"` for an empty or invalid hand.
+pub fn ivb_use_air_channel(held_name: str) -> str {
+    if !held_name.is_empty() {
+        "right:$held_name"
+    } else {
+        "right_air"
+    }
+}
+
+/// Populates `actor.event_hand`, `actor.event_stack`, and `actor.held_custom_id`
+/// from an explicit `stack` and `hand` code (used for craft preview and consume vetoes).
+/// Encodes the actual materialized stack as-is without inventing overlays.
+pub fn ivb_apply_actor_stack_meta(
+    srv: ServerState,
+    mut actor: xb_plugins.HotActorMeta,
+    stack: xb_menu.ItemStack,
+    hand: i32,
+) {
+    actor.event_hand = ivb_hand_code(hand)
+    if xb_menu.is_empty(stack) {
+        actor.event_stack = ""
+        actor.held_custom_id = ""
+        return
+    }
+    actor.event_stack = plugin_stack_encode(srv, stack) ?? ""
+    actor.held_custom_id = mod_custom_item_id_of_stack(srv, stack) ?? ""
+}
+
+/// Populates `actor.event_hand`, `actor.event_stack`, and `actor.held_custom_id`
+/// from the player's authoritative slot for `hand`.
+/// Encodes the actual materialized stack as-is without inventing overlays.
+pub fn ivb_apply_actor_hand_meta(
+    srv: ServerState,
+    mut actor: xb_plugins.HotActorMeta,
+    conn_raw: u64,
+    hand: i32,
+) {
+    let hand_code = ivb_hand_code(hand)
+    actor.event_hand = hand_code
+    if hand_code == -1i32 {
+        actor.event_stack = ""
+        actor.held_custom_id = ""
+        return
+    }
+    match ivb_authoritative_hand_stack(srv, conn_raw, hand_code) {
+        .Some(st) => {
+            actor.event_stack = plugin_stack_encode(srv, st) ?? ""
+            actor.held_custom_id = mod_hand_item_id(srv, conn_raw, hand_code) ?? ""
+        },
+        .None => {
+            actor.event_stack = ""
+            actor.held_custom_id = ""
+        },
+    }
+}
+
+/// Dispatches C-SDK-015 use-air (`PLAY_SB_USE_ITEM`) for custom, vanilla, empty,
+/// and invalid hands. Populates `actor.event_hand`, `actor.event_stack`, and
+/// `actor.held_custom_id` from the authoritative hand and encodes the hand control
+/// in `ctx.channel`. Registered custom items also dispatch `HOT_EVENT_MOD_ITEM_USE`
+/// if `HOT_EVENT_PLAYER_INTERACT` is not cancelled.
+pub fn ivb_dispatch_use_item_air(
+    mut srv: ServerState,
+    conn_raw: u64,
+    x: i32,
+    y: i32,
+    z: i32,
+    hand: i32,
+    y_rot: f32,
+    x_rot: f32,
+) -> xb_api.EventDecision needs { xb_net.NetTransport, xb_plugins.HotLoader } {
+    if srv.hot_plugins.is_empty() {
+        return .Allow
+    }
+    let custom_opt = mod_hand_item_id(srv, conn_raw, hand)
+    if custom_opt.is_some() {
+        if srv.sessions.remove(conn_raw) is .Some(us) {
+            if !us.vitals.dead && us.vitals.gamemode != .Spectator
+                && is_valid_angle(y_rot) && is_valid_angle(x_rot)
+            {
+                us.yaw = y_rot
+                us.pitch = x_rot
+            }
+            srv.sessions.insert(conn_raw, move us)
+        }
+    }
+    refresh_plugin_actor_if_loaded(mut srv, conn_raw)
+    let hand_code = ivb_hand_code(hand)
+    let held_name = match ivb_authoritative_hand_stack(srv, conn_raw, hand_code) {
+        .Some(st) => {
+            if !xb_menu.is_empty(st) {
+                item_name_by_id(srv, st.item_id)
+            } else {
+                ""
+            }
+        },
+        .None => "",
+    }
+    let actor = match build_actor_meta_by_conn(srv, conn_raw) {
+        .Some(m) => m,
+        .None => xb_plugins.HotActorMeta.basic(conn_raw, ""),
+    }
+    ivb_apply_actor_hand_meta(srv, mut actor, conn_raw, hand_code)
+    let channel = ivb_use_air_channel(held_name)
+    let actions = take_actions_buf(mut srv)
+    let dec = srv.hot_plugins.dispatch_block_event_with_detail(
+        xb_api.HOT_EVENT_PLAYER_INTERACT,
+        srv.tick,
+        srv.play_conns.len(),
+        actor,
+        x,
+        y,
+        z,
+        0u32,
+        "",
+        channel,
+        hand_code.to_i64(),
+        mut actions,
+    )
+    apply_and_restore_actions(mut srv, move actions)
+    if dec is .Cancel { .. } {
+        return dec
+    }
+    if custom_opt is .Some(cid) {
+        return mod_dispatch_item_use_hand(mut srv, conn_raw, hand_code, cid)
+    }
+    .Allow
+}
+
+/// Computes the authoritative 2x2 crafting preview stack directly from the player's
+/// current grid slots (avoiding stale preview after recipe/cursor changes).
+pub fn ivb_authoritative_craft_preview_2x2(
+    srv: ServerState,
+    inv: xb_menu.PlayerInventory,
+) -> Option<xb_menu.ItemStack> {
+    let grid: Vec<xb_menu.ItemStack> = Vec.with_capacity(4)
+    for gi in 1u64..=4u64 {
+        grid.push(xb_menu.clone_stack(inv.slots[gi]))
+    }
+    xb_menu.match_crafting_grid(srv.recipes, 2u64, 2u64, grid.view_of())
+}
+
+/// Computes the authoritative 3x3 crafting preview stack directly from the crafting
+/// table's current grid slots (avoiding stale `ct.result` after recipe/cursor changes).
+pub fn ivb_authoritative_craft_preview_3x3(
+    srv: ServerState,
+    ct: xb_menu.CraftingTableSession,
+) -> Option<xb_menu.ItemStack> {
+    xb_menu.match_crafting_grid(srv.recipes, 3u64, 3u64, ct.grid.view_of())
+}
+
+/// Dispatches `HOT_EVENT_ITEM_CRAFT` with the authoritative preview stack metadata
+/// (`actor.event_stack`, `actor.held_custom_id`, `actor.event_hand = -1`) set BEFORE veto.
+pub fn ivb_dispatch_item_craft_stack(
+    mut srv: ServerState,
+    conn_raw: u64,
+    preview_stack: xb_menu.ItemStack,
+    item_id: u32,
+    item_name: str,
+    count: i64,
+    grid_kind: str,
+) -> (xb_api.EventDecision, str) needs { xb_net.NetTransport, xb_plugins.HotLoader } {
+    if srv.hot_plugins.is_empty() {
+        return (.Allow, "")
+    }
+    refresh_plugin_actor_if_loaded(mut srv, conn_raw)
+    let actor = match build_actor_meta_by_conn(srv, conn_raw) {
+        .Some(m) => m,
+        .None => xb_plugins.HotActorMeta.basic(conn_raw, ""),
+    }
+    ivb_apply_actor_stack_meta(srv, mut actor, preview_stack, -1i32)
+    let actions = take_actions_buf(mut srv)
+    let (dec, override_spec) = srv.hot_plugins.dispatch_item_craft(
+        srv.tick,
+        srv.play_conns.len(),
+        actor,
+        item_id,
+        item_name,
+        count,
+        grid_kind,
+        mut actions,
+    )
+    apply_and_restore_actions(mut srv, move actions)
+    (dec, override_spec)
+}
+
+/// Dispatches `HOT_EVENT_ITEM_CONSUME` with the actual consumed stack and hand identity
+/// (`actor.event_hand`, `actor.event_stack`, `actor.held_custom_id`) set BEFORE veto.
+pub fn ivb_dispatch_item_consume_stack(
+    mut srv: ServerState,
+    conn_raw: u64,
+    stack: xb_menu.ItemStack,
+    hand: i32,
+    item_id: u32,
+    item_name: str,
+    count: i64,
+) -> xb_api.EventDecision needs { xb_net.NetTransport, xb_plugins.HotLoader } {
+    if srv.hot_plugins.is_empty() {
+        return .Allow
+    }
+    refresh_plugin_actor_if_loaded(mut srv, conn_raw)
+    let actor = match build_actor_meta_by_conn(srv, conn_raw) {
+        .Some(m) => m,
+        .None => xb_plugins.HotActorMeta.basic(conn_raw, ""),
+    }
+    ivb_apply_actor_stack_meta(srv, mut actor, stack, hand)
+    let actions = take_actions_buf(mut srv)
+    let dec = srv.hot_plugins.dispatch_item_consume(
+        srv.tick,
+        srv.play_conns.len(),
+        actor,
+        item_id,
+        item_name,
+        count,
+        mut actions,
+    )
+    apply_and_restore_actions(mut srv, move actions)
+    dec
+}
+
+/// Resyncs container contents, cursor, and clears any stale crafting preview slot 0
+/// after a `HOT_EVENT_ITEM_CRAFT` veto.
+pub fn ivb_resync_craft_after_veto(
+    mut srv: ServerState,
+    conn_raw: u64,
+    container_id: i32,
+) needs { xb_net.NetTransport } {
+    let .Some(cs) = srv.sessions.remove(conn_raw) else { return }
+    if container_id == 0i32 {
+        let _ = send_container_content(mut srv, cs.conn_id, cs.inventory)
+    } else {
+        let _ = wi_send_open_content(mut srv, mut cs)
+    }
+    let _ = send_rich_container_slot(
+        mut srv,
+        cs.conn_id,
+        container_id,
+        cs.inventory.state_id,
+        0i16,
+        xb_menu.ItemStack.empty(),
+    )
+    let _ = send_set_cursor_item(mut srv, cs.conn_id, cs.inventory.cursor)
+    srv.sessions.insert(conn_raw, move cs)
+}
+
+/// Resyncs the authoritative stack (including rich components/stew metadata) and
+/// equipment slot after a `HOT_EVENT_ITEM_CONSUME` veto so no stale state remains.
+pub fn ivb_resync_consume_after_veto(
+    mut srv: ServerState,
+    conn_raw: u64,
+    slot: u64,
+) needs { xb_net.NetTransport } {
+    let .Some(cs) = srv.sessions.remove(conn_raw) else { return }
+    cs.is_using_item = false
+    cs.shield_blocking = false
+    cs.use_item_ticks_remaining = 0
+    cs.use_item_elapsed = 0
+    sync_session_to_entity_table(mut srv, cs)
+    flush_player_metadata_if_dirty(mut srv, mut cs)
+    if slot < cs.inventory.slots.len() {
+        let cur_st = xb_menu.clone_stack(cs.inventory.slots[slot])
+        let _ = send_rich_container_slot(mut srv, cs.conn_id, 0, cs.inventory.state_id, slot.to_i16(), cur_st)
+        broadcast_player_equipment_slot(mut srv, cs, slot)
+    }
+    srv.sessions.insert(conn_raw, move cs)
+}

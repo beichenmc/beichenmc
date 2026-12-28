@@ -1,8 +1,8 @@
 /// Unit and VM-fuzz tests for `xb_anvilcolors`.
 namespace xb_anvilcolors
 
-test "abi_version matches HOT_ABI_VERSION" {
-    assert abi_version() == xb_api.HOT_ABI_VERSION
+test "abi_version matches HOT_ABI_VERSION_SCHEMA" {
+    assert abi_version() == xb_api.HOT_ABI_VERSION_SCHEMA
 }
 
 test "legacy color and formatting codes translate to section codes" {
@@ -99,37 +99,68 @@ test "anvil rename event respects op level and kv italics config" {
     let ctx = xb_api.HotPluginContext.new("xb_anvilcolors")
     ctx.prepare_event(xb_api.HOT_EVENT_LOAD, 0u64, 1u64)
     assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
-    assert ctx.kv.get_view(KV_ITALICS_KEY) is .Some(m) && m == "remove"
+    assert ctx.kv.get_view(KV_ITALICS_KEY) is .Some(m) && m == "force"
+    assert ctx.command_schema() == .Some(COMMAND_SCHEMA_JSON)
+    assert COMMAND_SCHEMA_JSON.contains("\"command-permissions\"")
+    assert COMMAND_SCHEMA_JSON.contains("\"command-permission-op\":2")
+    assert COMMAND_SCHEMA_JSON.contains("\"anvilcolors.admin\"")
+    assert COMMAND_SCHEMA_JSON.contains("\"anvilcolors\":{\"op\":2}")
+    assert !COMMAND_SCHEMA_JSON.contains("\"sub\":[")
+    assert !COMMAND_SCHEMA_JSON.contains("\"subcommands\":")
+    assert !COMMAND_SCHEMA_JSON.contains("\"permission\":")
+    assert !COMMAND_SCHEMA_JSON.contains("\"type\":\"literal\"")
+    assert !COMMAND_SCHEMA_JSON.contains("\"options\":")
 
-    // Unauthorized player (op 0) gets raw text untouched
+    // Unauthorized player (op 0) gets raw text untouched (D5-ANVIL-01 negative control)
     ctx.prepare_event(xb_api.HOT_EVENT_ANVIL_RENAME, 1u64, 1u64)
     ctx.actor_op_level = 0u8
-    ctx.text_arg = "&cSword &#FF00AA"
+    ctx.text_arg = "#FF8800Plain"
     assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
-    assert ctx.reply_text == "&cSword &#FF00AA"
+    assert ctx.reply_text == "#FF8800Plain"
 
-    // Op player (op 2) gets translated text with default Remove italics mode
+    // Op player (op 2) gets structured JSON component with default Force italics mode
     ctx.prepare_event(xb_api.HOT_EVENT_ANVIL_RENAME, 2u64, 1u64)
     ctx.actor_op_level = 2u8
-    ctx.text_arg = "&cSword"
+    ctx.text_arg = "&c&lBlade"
     assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
-    assert ctx.reply_text == "§r§cSword"
+    assert ctx.reply_text == "{\"text\":\"Blade\",\"color\":\"red\",\"bold\":true,\"italic\":true}"
     assert ctx.counters.lookup(COUNTER_RENAMES) is .Some(c) && c == 1i64
+
+    // Both hex forms emit lowercase RGB JSON component
+    ctx.prepare_event(xb_api.HOT_EVENT_ANVIL_RENAME, 3u64, 1u64)
+    ctx.actor_op_level = 2u8
+    ctx.text_arg = "&#FF8800HexBlade"
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+    assert ctx.reply_text == "{\"text\":\"HexBlade\",\"color\":\"#ff8800\",\"italic\":true}"
+
+    ctx.prepare_event(xb_api.HOT_EVENT_ANVIL_RENAME, 4u64, 1u64)
+    ctx.actor_op_level = 2u8
+    ctx.text_arg = "#FF8800BareHex"
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+    assert ctx.reply_text == "{\"text\":\"BareHex\",\"color\":\"#ff8800\",\"italic\":true}"
+
+    // Ordinary plain text in Force mode stays unchanged and literal
+    ctx.prepare_event(xb_api.HOT_EVENT_ANVIL_RENAME, 5u64, 1u64)
+    ctx.actor_op_level = 2u8
+    ctx.text_arg = "PlainBlade"
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+    assert ctx.reply_text == "PlainBlade"
 }
 
 test "anvilcolors commands update config and survive reload" {
     let ctx = xb_api.HotPluginContext.new("xb_anvilcolors")
     ctx.prepare_event(xb_api.HOT_EVENT_LOAD, 0u64, 1u64)
     assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+    assert ctx.kv.get_view(KV_ITALICS_KEY) is .Some(m_init) && m_init == "force"
 
     // Non-op denied
     ctx.prepare_event(xb_api.HOT_EVENT_COMMAND, 1u64, 1u64)
     ctx.actor_op_level = 1u8
-    ctx.text_arg = "/anvilcolors italics force"
+    ctx.text_arg = "/anvilcolors reload"
     assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
     assert ctx.handled_command
     assert ctx.reply_text.contains("Permission denied")
-    assert ctx.kv.get_view(KV_ITALICS_KEY) is .Some(m0) && m0 == "remove"
+    assert ctx.kv.get_view(KV_ITALICS_KEY) is .Some(m0) && m0 == "force"
 
     // Unrelated command ignored
     ctx.prepare_event(xb_api.HOT_EVENT_COMMAND, 2u64, 1u64)
@@ -139,52 +170,123 @@ test "anvilcolors commands update config and survive reload" {
     assert !ctx.handled_command
     assert ctx.reply_text.is_empty()
 
-    // Op sets italics force
+    // Op sets italics remove
     ctx.prepare_event(xb_api.HOT_EVENT_COMMAND, 3u64, 1u64)
     ctx.actor_op_level = 2u8
-    ctx.text_arg = "/anvilcolors italics force"
+    ctx.text_arg = "/anvilcolors italics remove"
     assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
     assert ctx.handled_command
-    assert ctx.reply_text.contains("force")
-    assert ctx.kv.get_view(KV_ITALICS_KEY) is .Some(m1) && m1 == "force"
+    assert ctx.reply_text.contains("remove")
+    assert ctx.kv.get_view(KV_ITALICS_KEY) is .Some(m1) && m1 == "remove"
 
-    // Reload command & HOT_EVENT_RELOAD preserve italics=force
+    // Reload command & HOT_EVENT_RELOAD preserve italics=remove and re-register schema
     ctx.prepare_event(xb_api.HOT_EVENT_COMMAND, 4u64, 1u64)
     ctx.actor_op_level = 2u8
     ctx.text_arg = "/anvilcolors reload"
     assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
     assert ctx.handled_command
-    assert ctx.reply_text.contains("italics=force")
+    assert ctx.reply_text.contains("italics=remove")
 
     ctx.reload_count += 1u64
     ctx.prepare_event(xb_api.HOT_EVENT_RELOAD, 5u64, 1u64)
     assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
-    assert ctx.kv.get_view(KV_ITALICS_KEY) is .Some(m2) && m2 == "force"
+    assert ctx.kv.get_view(KV_ITALICS_KEY) is .Some(m2) && m2 == "remove"
+    assert ctx.command_schema() == .Some(COMMAND_SCHEMA_JSON)
+    assert COMMAND_SCHEMA_JSON.contains("\"command-permissions\"")
+    assert COMMAND_SCHEMA_JSON.contains("\"command-permission-op\":2")
+    assert COMMAND_SCHEMA_JSON.contains("\"anvilcolors.admin\"")
+    assert COMMAND_SCHEMA_JSON.contains("\"anvilcolors\":{\"op\":2}")
+    assert !COMMAND_SCHEMA_JSON.contains("\"sub\":[")
+    assert !COMMAND_SCHEMA_JSON.contains("\"subcommands\":")
+    assert !COMMAND_SCHEMA_JSON.contains("\"permission\":")
+    assert !COMMAND_SCHEMA_JSON.contains("\"type\":\"literal\"")
+    assert !COMMAND_SCHEMA_JSON.contains("\"options\":")
 
-    // Anvil rename reflects persisted force mode
+    // Anvil rename after reload sets italic=false for BOTH plain and colored outputs
     ctx.prepare_event(xb_api.HOT_EVENT_ANVIL_RENAME, 6u64, 1u64)
     ctx.actor_op_level = 2u8
-    ctx.text_arg = "&cAxe"
+    ctx.text_arg = "PlainBlade"
     assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
-    assert ctx.reply_text == "§c§oAxe"
+    assert ctx.reply_text == "{\"text\":\"PlainBlade\",\"italic\":false}"
+
+    ctx.prepare_event(xb_api.HOT_EVENT_ANVIL_RENAME, 7u64, 1u64)
+    ctx.actor_op_level = 2u8
+    ctx.text_arg = "&aGreenBlade"
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+    assert ctx.reply_text == "{\"text\":\"GreenBlade\",\"color\":\"green\",\"italic\":false}"
 
     // Invalid italics value shows usage
-    ctx.prepare_event(xb_api.HOT_EVENT_COMMAND, 7u64, 1u64)
+    ctx.prepare_event(xb_api.HOT_EVENT_COMMAND, 8u64, 1u64)
     ctx.actor_op_level = 2u8
     ctx.text_arg = "/anvilcolors italics bogus"
     assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
     assert ctx.handled_command
     assert ctx.reply_text.contains("Usage:")
 
-    // Status reflects current config
-    ctx.prepare_event(xb_api.HOT_EVENT_COMMAND, 8u64, 1u64)
+    // Unknown subcommand `status` prints usage (D5-ANVIL-01 / xb_anvilcolors.05)
+    ctx.prepare_event(xb_api.HOT_EVENT_COMMAND, 9u64, 1u64)
     ctx.actor_op_level = 2u8
     ctx.text_arg = "/anvilcolors status"
     assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
     assert ctx.handled_command
-    assert ctx.reply_text.contains("italics=force")
-    assert ctx.reply_text.contains("translated=1")
-    assert ctx.reply_text.contains("reloads=1")
+    assert ctx.reply_text.contains("Usage:")
+
+    // Bare command prints usage
+    ctx.prepare_event(xb_api.HOT_EVENT_COMMAND, 10u64, 1u64)
+    ctx.actor_op_level = 2u8
+    ctx.text_arg = "/anvilcolors"
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+    assert ctx.handled_command
+    assert ctx.reply_text.contains("Usage:")
+}
+
+test "structured component JSON escapes markup and prevents injection" {
+    let all = AnvilPerms.all()
+    let (plain_tag, changed_tag) = format_anvil_component_json_perms("<red>Blade", .Force, all)
+    assert !changed_tag
+    assert plain_tag == "<red>Blade"
+
+    let (mixed_tag, changed_mixed) = format_anvil_component_json_perms("&c<red>\"Blade\"\\x", .Remove, all)
+    assert changed_mixed
+    assert mixed_tag == "{\"text\":\"<red>\\\"Blade\\\"\\\\x\",\"color\":\"red\",\"italic\":false}"
+
+    let (json_lit, changed_json) = format_anvil_component_json_perms("{\"text\":\"fake\"}", .Force, all)
+    assert !changed_json
+    assert json_lit == "{\"text\":\"fake\"}"
+
+    // Per-code permission grant for hex only
+    let hex_only = AnvilPerms {
+        allow_0: false, allow_1: false, allow_2: false, allow_3: false,
+        allow_4: false, allow_5: false, allow_6: false, allow_7: false,
+        allow_8: false, allow_9: false, allow_a: false, allow_b: false,
+        allow_c: false, allow_d: false, allow_e: false, allow_f: false,
+        hex: true, obfuscated: false, bold: false, strikethrough: false,
+        underlined: false, italic: false, reset: false,
+    }
+    let (hex_out, hex_changed) = format_anvil_component_json_perms("&c#112233Blade", .Force, hex_only)
+    assert hex_changed
+    assert hex_out == "{\"text\":\"\",\"italic\":true,\"extra\":[{\"text\":\"&c\",\"italic\":true},{\"text\":\"Blade\",\"color\":\"#112233\",\"italic\":true}]}"
+}
+
+test "explicit host permission deny overrides op level" {
+    let ctx = xb_api.HotPluginContext.new("xb_anvilcolors")
+    ctx.prepare_event(xb_api.HOT_EVENT_LOAD, 0u64, 1u64)
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+
+    ctx.flags.insert(xb_api.own_str("${xb_api.HOST_PERM_FLAG_PREFIX}$PERM_ADMIN"), false)
+    ctx.prepare_event(xb_api.HOT_EVENT_COMMAND, 1u64, 1u64)
+    ctx.actor_op_level = 4u8
+    ctx.text_arg = "/anvilcolors reload"
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+    assert ctx.handled_command
+    assert ctx.reply_text.contains("Permission denied")
+
+    ctx.flags.insert(xb_api.own_str("${xb_api.HOST_PERM_FLAG_PREFIX}$PERM_COLOR_HEX"), false)
+    ctx.prepare_event(xb_api.HOT_EVENT_ANVIL_RENAME, 2u64, 1u64)
+    ctx.actor_op_level = 4u8
+    ctx.text_arg = "#FF8800Plain"
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+    assert ctx.reply_text == "#FF8800Plain"
 }
 
 priv fn fuzz_alphabet(b: u8) -> u8 {
@@ -253,4 +355,138 @@ test "raw section codes are stripped when policy denies them" {
     assert translate_anvil_name("§c§lSword", .None, fmt_only) == "§lSword"
     assert translate_anvil_name("§x§f§f§0§0§0§0Red", .None, color_only) == "§f§f§0§0§0§0Red"
     assert translate_anvil_name("§x§f§f§0§0§0§0Red", .None, AnvilPermPolicy.none()) == "Red"
+}
+
+test "cold boot loads host.asset.config.yml italics remove over stale kv" {
+    let ctx = xb_api.HotPluginContext.new("xb_anvilcolors")
+    ctx.kv.insert(xb_api.own_str(KV_ITALICS_KEY), xb_api.own_str("force"))
+    ctx.persisted_data.insert(
+        xb_api.own_str("host.asset.config.yml"),
+        xb_api.own_str("# Anvil color formatting configuration\r\nrequire-permissions: true\r\nitalics: remove # strip italics\r\n"),
+    )
+    ctx.prepare_event(xb_api.HOT_EVENT_LOAD, 0u64, 1u64)
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+    assert ctx.kv.get_view(KV_ITALICS_KEY) is .Some(m) && m == "remove"
+    assert ctx.kv.get_view(KV_REQUIRE_PERMS_KEY) is .Some(r) && r == "true"
+
+    // Op plain and green both emit explicit italic=false
+    ctx.prepare_event(xb_api.HOT_EVENT_ANVIL_RENAME, 1u64, 1u64)
+    ctx.actor_op_level = 2u8
+    ctx.text_arg = "PlainBlade"
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+    assert ctx.reply_text == "{\"text\":\"PlainBlade\",\"italic\":false}"
+
+    ctx.prepare_event(xb_api.HOT_EVENT_ANVIL_RENAME, 2u64, 1u64)
+    ctx.actor_op_level = 2u8
+    ctx.text_arg = "&aGreenBlade"
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+    assert ctx.reply_text == "{\"text\":\"GreenBlade\",\"color\":\"green\",\"italic\":false}"
+
+    // Non-op controls stay literal (no color/hex translation) with explicit italic=false per Rust
+    ctx.prepare_event(xb_api.HOT_EVENT_ANVIL_RENAME, 3u64, 1u64)
+    ctx.actor_op_level = 0u8
+    ctx.text_arg = "#FF8800Plain"
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+    assert ctx.reply_text == "{\"text\":\"#FF8800Plain\",\"italic\":false}"
+
+    ctx.prepare_event(xb_api.HOT_EVENT_ANVIL_RENAME, 4u64, 1u64)
+    ctx.actor_op_level = 0u8
+    ctx.text_arg = "&aGreenBlade"
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+    assert ctx.reply_text == "{\"text\":\"&aGreenBlade\",\"italic\":false}"
+}
+
+test "reload command and HOT_EVENT_RELOAD apply updated config.yml" {
+    let ctx = xb_api.HotPluginContext.new("xb_anvilcolors")
+    ctx.persisted_data.insert(
+        xb_api.own_str("host.asset.config.yml"),
+        xb_api.own_str("require-permissions: true\nitalics: force\n"),
+    )
+    ctx.prepare_event(xb_api.HOT_EVENT_LOAD, 0u64, 1u64)
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+    assert ctx.kv.get_view(KV_ITALICS_KEY) is .Some(m0) && m0 == "force"
+
+    // Non-op force control stays literal untouched; op green has italic=true
+    ctx.prepare_event(xb_api.HOT_EVENT_ANVIL_RENAME, 1u64, 1u64)
+    ctx.actor_op_level = 0u8
+    ctx.text_arg = "#FF8800Plain"
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+    assert ctx.reply_text == "#FF8800Plain"
+
+    ctx.prepare_event(xb_api.HOT_EVENT_ANVIL_RENAME, 2u64, 1u64)
+    ctx.actor_op_level = 2u8
+    ctx.text_arg = "&aGreenBlade"
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+    assert ctx.reply_text == "{\"text\":\"GreenBlade\",\"color\":\"green\",\"italic\":true}"
+
+    // Update staged config.yml to italics: remove and reload via op command
+    ctx.persisted_data.insert(
+        xb_api.own_str("host.asset.config.yml"),
+        xb_api.own_str("require-permissions: true\nitalics: \"remove\"\n"),
+    )
+    ctx.prepare_event(xb_api.HOT_EVENT_COMMAND, 3u64, 1u64)
+    ctx.actor_op_level = 2u8
+    ctx.text_arg = "/anvilcolors reload"
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+    assert ctx.handled_command
+    assert ctx.reply_text.contains("italics=remove")
+    assert ctx.kv.get_view(KV_ITALICS_KEY) is .Some(m1) && m1 == "remove"
+
+    ctx.prepare_event(xb_api.HOT_EVENT_ANVIL_RENAME, 4u64, 1u64)
+    ctx.actor_op_level = 2u8
+    ctx.text_arg = "PlainBlade"
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+    assert ctx.reply_text == "{\"text\":\"PlainBlade\",\"italic\":false}"
+
+    ctx.prepare_event(xb_api.HOT_EVENT_ANVIL_RENAME, 5u64, 1u64)
+    ctx.actor_op_level = 2u8
+    ctx.text_arg = "&aGreenBlade"
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+    assert ctx.reply_text == "{\"text\":\"GreenBlade\",\"color\":\"green\",\"italic\":false}"
+
+    ctx.prepare_event(xb_api.HOT_EVENT_ANVIL_RENAME, 6u64, 1u64)
+    ctx.actor_op_level = 0u8
+    ctx.text_arg = "&aGreenBlade"
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+    assert ctx.reply_text == "{\"text\":\"&aGreenBlade\",\"italic\":false}"
+
+    // HOT_EVENT_RELOAD picks up single-quoted italics and require-permissions: false
+    ctx.persisted_data.insert(
+        xb_api.own_str("host.asset.config.yml"),
+        xb_api.own_str("require-permissions: false\nitalics: 'none'\n"),
+    )
+    ctx.reload_count += 1u64
+    ctx.prepare_event(xb_api.HOT_EVENT_RELOAD, 7u64, 1u64)
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+    assert ctx.kv.get_view(KV_ITALICS_KEY) is .Some(m2) && m2 == "none"
+    assert ctx.kv.get_view(KV_REQUIRE_PERMS_KEY) is .Some(r2) && r2 == "false"
+
+    // With require-permissions: false, non-op gets green translated without italic field
+    ctx.prepare_event(xb_api.HOT_EVENT_ANVIL_RENAME, 8u64, 1u64)
+    ctx.actor_op_level = 0u8
+    ctx.text_arg = "&aGreenBlade"
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+    assert ctx.reply_text == "{\"text\":\"GreenBlade\",\"color\":\"green\"}"
+}
+
+test "config.yml parsing handles fallback keys comments unknown italics and indentation" {
+    let ctx = xb_api.HotPluginContext.new("xb_anvilcolors")
+    ctx.persisted_data.insert(
+        xb_api.own_str("config.yml"),
+        xb_api.own_str("italics: REMOVE  # trailing comment\n  require-permissions: false\n"),
+    )
+    ctx.prepare_event(xb_api.HOT_EVENT_LOAD, 0u64, 1u64)
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+    assert ctx.kv.get_view(KV_ITALICS_KEY) is .Some(m0) && m0 == "remove"
+    // Indented nested line must not override default require-permissions: true
+    assert ctx.kv.get_view(KV_REQUIRE_PERMS_KEY) is .Some(r0) && r0 == "true"
+
+    // Unknown italics value defaults to force per Rust Config::italics_mode()
+    ctx.persisted_data.insert(
+        xb_api.own_str("config.yml"),
+        xb_api.own_str("italics: unexpected\n"),
+    )
+    ctx.prepare_event(xb_api.HOT_EVENT_RELOAD, 1u64, 1u64)
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+    assert ctx.kv.get_view(KV_ITALICS_KEY) is .Some(m1) && m1 == "force"
 }

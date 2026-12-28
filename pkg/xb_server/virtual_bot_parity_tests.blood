@@ -1,0 +1,436 @@
+/// Targeted edge regression tests for Wave 5 virtual bot parity (C-SDK-003).
+/// Covers profile UUID/skin, owner isolation, physics input, bot-vs-bot attack,
+/// item use/release/consumables, container-0 inventory/potions, block placement,
+/// and bounded owner-scoped queries (raycast, pathfind, explosion damage, effects).
+namespace xb_server
+
+test "virtual bot spawn_profile parses valid uuid, falls back on bad uuid, and attaches signed skin" {
+    let valid_u = vp_parse_uuid("550e8400-e29b-41d4-a716-446655440000")
+    let .Some(parsed) = valid_u else { assert false; return }
+    assert parsed.to_dashed_str() == "550e8400-e29b-41d4-a716-446655440000"
+    assert vp_parse_uuid("not-a-uuid") is .None
+    assert vp_parse_uuid("550e8400e29b41d4a716446655440000") is .None
+
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { xb_net.NetTransport.Loopback(hub_lay), HotLoader.VirtualPlayerMock } {
+        let (ok, srv) = wet_setup_server()
+        assert ok
+        assert srv.hot_plugins.load_plugin("vp1", "sim://vp1.so", srv.tick, srv.play_conns.len()) is .Ok(_)
+        virtual_apply(mut srv, "vp1", .SpawnProfile {
+            key: "skinned",
+            name: "BotSkin",
+            uuid: "550e8400-e29b-41d4-a716-446655440000",
+            skin_value: "eyJ0ZXh0dXJlcyI6e319",
+            skin_signature: "c2lnbmF0dXJl",
+            world: "world",
+            x: 0.0,
+            y: 64.0,
+            z: 0.0,
+            yaw: 0.0f32,
+            pitch: 0.0f32,
+            health: 20.0f32,
+            listed: true,
+        })
+        if vp_entity_id_for(srv, "vp1", "skinned") is .Some(eid) {
+            if srv.virtual_players.entries.get_view(eid) is .Some(vp) {
+                assert vp.uuid.to_dashed_str() == "550e8400-e29b-41d4-a716-446655440000"
+                let prof = vp_make_profile_entry(vp)
+                assert prof.properties.len() == 1u64
+                assert prof.properties[0].name == "textures"
+                assert prof.properties[0].value == "eyJ0ZXh0dXJlcyI6e319"
+                assert prof.properties[0].signature == .Some("c2lnbmF0dXJl")
+                assert vp_is_bot(srv, "vp1", "skinned")
+                assert !vp_is_bot(srv, "vp2", "skinned")
+            } else {
+                assert false
+            }
+        } else {
+            assert false
+        }
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "virtual bot set_input rejects NaN and steps physics deterministically" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { xb_net.NetTransport.Loopback(hub_lay), HotLoader.VirtualPlayerMock } {
+        let (ok, srv) = wet_setup_server()
+        assert ok
+        assert srv.hot_plugins.load_plugin("vp1", "sim://vp1.so", srv.tick, srv.play_conns.len()) is .Ok(_)
+        virtual_apply(mut srv, "vp1", .Spawn {
+            key: "runner",
+            name: "Runner",
+            world: "world",
+            x: 0.0,
+            y: 65.0,
+            z: 0.0,
+            yaw: 0.0f32,
+            pitch: 0.0f32,
+            health: 20.0f32,
+            listed: false,
+        })
+        if vp_entity_id_for(srv, "vp1", "runner") is .Some(eid) {
+            // NaN input must be ignored cleanly.
+            virtual_apply(mut srv, "vp1", .SetInput {
+                key: "runner",
+                forward: std.f32.NAN,
+                strafe: 0.0f32,
+                jump: false,
+                sprint: false,
+                sneak: false,
+                yaw: 0.0f32,
+                pitch: 0.0f32,
+            })
+            assert srv.virtual_players.entries.get_view(eid) is .Some(vp_nan) && !vp_nan.input_active
+
+            virtual_apply(mut srv, "vp1", .SetInput {
+                key: "runner",
+                forward: 1.0f32,
+                strafe: 0.0f32,
+                jump: false,
+                sprint: true,
+                sneak: false,
+                yaw: 0.0f32,
+                pitch: 0.0f32,
+            })
+            srv.tick += 1u64
+            virtual_tick(mut srv)
+            if srv.virtual_players.entries.get_view(eid) is .Some(vp_after) {
+                assert vp_after.z != 0.0 || vp_after.y != 65.0
+            } else {
+                assert false
+            }
+        } else {
+            assert false
+        }
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "virtual bot attack_entity damages another bot and rejects self-attack" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { xb_net.NetTransport.Loopback(hub_lay), HotLoader.VirtualPlayerMock } {
+        let (ok, srv) = wet_setup_server()
+        assert ok
+        assert srv.hot_plugins.load_plugin("vp1", "sim://vp1.so", srv.tick, srv.play_conns.len()) is .Ok(_)
+        virtual_apply(mut srv, "vp1", .Spawn {
+            key: "att", name: "Att", world: "world",
+            x: 0.0, y: 64.0, z: 0.0, yaw: 0.0f32, pitch: 0.0f32, health: 20.0f32, listed: false,
+        })
+        virtual_apply(mut srv, "vp1", .Spawn {
+            key: "tgt", name: "Tgt", world: "world",
+            x: 0.0, y: 64.0, z: 1.5, yaw: 180.0f32, pitch: 0.0f32, health: 20.0f32, listed: false,
+        })
+        if vp_entity_id_for(srv, "vp1", "att") is .Some(att_eid) && vp_entity_id_for(srv, "vp1", "tgt") is .Some(tgt_eid) {
+            // Self-attack is a no-op.
+            virtual_apply(mut srv, "vp1", .AttackEntity { key: "att", target_eid: att_eid })
+            assert srv.virtual_players.entries.get_view(att_eid) is .Some(a0) && a0.health == 20.0f32
+
+            // Valid bot-vs-bot attack reduces target health via host-computed melee resolution.
+            virtual_apply(mut srv, "vp1", .AttackEntity { key: "att", target_eid: tgt_eid })
+            assert srv.virtual_players.entries.get_view(tgt_eid) is .Some(t1) && t1.health < 20.0f32
+        } else {
+            assert false
+        }
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "virtual bot inventory swap_slots, select_slot, swap_offhand, and set_slot_potion enforce bounds" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { xb_net.NetTransport.Loopback(hub_lay), HotLoader.VirtualPlayerMock } {
+        let (ok, srv) = wet_setup_server()
+        assert ok
+        assert srv.hot_plugins.load_plugin("vp1", "sim://vp1.so", srv.tick, srv.play_conns.len()) is .Ok(_)
+        virtual_apply(mut srv, "vp1", .Spawn {
+            key: "invbot", name: "InvBot", world: "world",
+            x: 0.0, y: 64.0, z: 0.0, yaw: 0.0f32, pitch: 0.0f32, health: 20.0f32, listed: false,
+        })
+        virtual_apply(mut srv, "vp1", .Equip {
+            key: "invbot", slot: xb_api.VIRTUAL_SLOT_MAIN, item: "minecraft:potion", count: 1i32,
+        })
+        virtual_apply(mut srv, "vp1", .SetSlotPotion {
+            target: "invbot", slot: xb_api.VIRTUAL_WIRE_HOTBAR_START, potion: "minecraft:strong_healing",
+        })
+        virtual_apply(mut srv, "vp1", .SwapOffhand { key: "invbot" })
+        if vp_entity_id_for(srv, "vp1", "invbot") is .Some(eid) {
+            assert srv.virtual_players.entries.get_view(eid) is .Some(vp1) && xb_menu.is_empty(vp1.equipment[0]) && vp1.equipment[1].potion_id == xb_menu.POTION_HEALING_STRONG
+            // Out-of-bounds slot swap and select are ignored safely.
+            virtual_apply(mut srv, "vp1", .SelectSlot { key: "invbot", slot: 99u8 })
+            virtual_apply(mut srv, "vp1", .SwapSlots { key: "invbot", slot_a: 0u8, slot_b: 99u8 })
+            assert srv.virtual_players.entries.get_view(eid) is .Some(vp2) && vp2.selected_slot == 0u8
+        } else {
+            assert false
+        }
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "virtual attack strength resets only when the main hand changes item type" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let lay = hub.share()
+    provide { xb_net.NetTransport.Loopback(lay), HotLoader.VirtualPlayerMock } {
+        let (ok, srv) = wet_setup_server()
+        assert ok
+        assert srv.hot_plugins.load_plugin("vp1", "sim://vp1.so", srv.tick, srv.play_conns.len()) is .Ok(_)
+        virtual_apply(mut srv, "vp1", .Spawn {
+            key: "swap", name: "Swap", world: "world",
+            x: 0.5, y: 64.0, z: 0.5, yaw: 0.0f32, pitch: 0.0f32, health: 20.0f32, listed: false,
+        })
+        let .Some(eid) = vp_entity_id_for(srv, "vp1", "swap") else { assert false; return }
+        virtual_apply(mut srv, "vp1", .Equip {
+            key: "swap", slot: xb_api.VIRTUAL_SLOT_MAIN, item: "minecraft:wind_charge", count: 2,
+        })
+        assert srv.virtual_players.entries.get_view(eid) is .Some(fresh) && fresh.ticks_since_attack == 0u32
+        virtual_apply(mut srv, "vp1", .SelectSlot { key: "swap", slot: 1u8 })
+        virtual_apply(mut srv, "vp1", .Equip {
+            key: "swap", slot: xb_api.VIRTUAL_SLOT_MAIN, item: "minecraft:wind_charge", count: 1,
+        })
+        vtt_reset_vp_combat(mut srv, eid, 20.0f32, 0.0f32)
+        virtual_apply(mut srv, "vp1", .SelectSlot { key: "swap", slot: 0u8 })
+        virtual_apply(mut srv, "vp1", .Equip {
+            key: "swap", slot: xb_api.VIRTUAL_SLOT_OFFHAND, item: "minecraft:diamond_sword", count: 1,
+        })
+        assert srv.virtual_players.entries.get_view(eid) is .Some(same) && same.equipment[0].count == 2u8 && same.ticks_since_attack == 100u32
+        virtual_apply(mut srv, "vp1", .SwapOffhand { key: "swap" })
+        assert srv.virtual_players.entries.get_view(eid) is .Some(swapped) && swapped.ticks_since_attack == 0u32
+        vtt_reset_vp_combat(mut srv, eid, 20.0f32, 0.0f32)
+        virtual_apply(mut srv, "vp1", .SelectSlot { key: "swap", slot: 1u8 })
+        assert srv.virtual_players.entries.get_view(eid) is .Some(changed) && changed.ticks_since_attack == 0u32
+    }
+    std.sync.Shared.release_mutex(move lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "virtual bot golden apple use_item completes consumption and applies regeneration and absorption" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { xb_net.NetTransport.Loopback(hub_lay), HotLoader.VirtualPlayerMock } {
+        let (ok, srv) = wet_setup_server()
+        assert ok
+        assert srv.hot_plugins.load_plugin("vp1", "sim://vp1.so", srv.tick, srv.play_conns.len()) is .Ok(_)
+        virtual_apply(mut srv, "vp1", .Spawn {
+            key: "eater", name: "Eater", world: "world",
+            x: 0.0, y: 64.0, z: 0.0, yaw: 0.0f32, pitch: 0.0f32, health: 20.0f32, listed: false,
+        })
+        virtual_apply(mut srv, "vp1", .Equip {
+            key: "eater", slot: xb_api.VIRTUAL_SLOT_MAIN, item: "minecraft:golden_apple", count: 2i32,
+        })
+        virtual_apply(mut srv, "vp1", .UseItem { key: "eater", hand: 0u8 })
+        for _ in 0..33u64 {
+            srv.tick += 1u64
+            virtual_tick(mut srv)
+        }
+        if vp_entity_id_for(srv, "vp1", "eater") is .Some(eid) {
+            if srv.virtual_players.entries.get_view(eid) is .Some(vp) {
+                assert !vp.using_item
+                assert vp.absorption >= 4.0f32
+                assert vp_has_effect(srv, "vp1", "eater", "minecraft:regeneration")
+                assert vp.equipment[0].count == 1u8
+            } else {
+                assert false
+            }
+        } else {
+            assert false
+        }
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "virtual bot raycast, pathfind, and explosion damage honor solid obstacles" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { xb_net.NetTransport.Loopback(hub_lay), HotLoader.VirtualPlayerMock } {
+        let (ok, srv) = wet_setup_server()
+        assert ok
+        let wall_pos = xb_math.BlockPos.new(2, 64, 0)
+        let _ = srv.world.set_block(wall_pos, 1u32)
+
+        let open_box = xb_math.Aabb.new(2.7, 64.0, -0.3, 3.3, 65.8, 0.3)
+        let unarmored = xb_combat.ArmorProfile.new(0.0f32, 0.0f32, 0.0f32, 0u8, 0u8)
+        let blocked_dmg = vp_estimate_explosion_damage_dim(srv, 0u8, 0.0, 64.5, 0.0, 6.0f32, open_box, unarmored)
+        let open_dmg = vp_estimate_explosion_damage_dim(srv, 0u8, 0.0, 64.5, 0.0, 6.0f32, xb_math.Aabb.new(-0.3, 64.0, -3.3, 0.3, 65.8, -2.7), unarmored)
+        assert open_dmg > blocked_dmg
+
+        let miss = vp_raycast_dim(srv, 0u8, 0.0, 64.5, 0.0, 0.0, 0.0, -1.0, 10.0)
+        assert miss is .None
+        let path_empty = vp_pathfind_dim(srv, 0u8, 0, 64, 0, 50, 64, 50, 16u32)
+        assert path_empty.is_empty()
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "virtual bot equip_stack and durable owner kit persist across despawn and isolate owners" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { xb_net.NetTransport.Loopback(hub_lay), HotLoader.VirtualPlayerMock } {
+        let (ok, srv) = wet_setup_server()
+        assert ok
+        assert srv.hot_plugins.load_plugin("vp1", "sim://vp1.so", srv.tick, srv.play_conns.len()) is .Ok(_)
+        assert srv.hot_plugins.load_plugin("vp2", "sim://vp2.so", srv.tick, srv.play_conns.len()) is .Ok(_)
+        assert !vp_is_valid_kit_id("../escape")
+        assert !vp_is_valid_kit_id("")
+        assert vp_is_valid_kit_id("duel_kit-1")
+
+        let slots: Vec<xb_api.VirtualKitSlot> = [
+            xb_api.VirtualKitSlot {
+                slot: xb_api.VIRTUAL_SLOT_MAIN,
+                item: "minecraft:diamond_sword",
+                count: 1i32,
+                display_name: "Blade",
+                lore: ["Line A", "Line B"],
+                enchants: ["minecraft:sharpness=3", "unbreaking:2"],
+                potion: "",
+            },
+            xb_api.VirtualKitSlot {
+                slot: xb_api.VIRTUAL_SLOT_OFFHAND,
+                item: "minecraft:potion",
+                count: 1i32,
+                display_name: "Elixir",
+                lore: ["Sip"],
+                enchants: [],
+                potion: "minecraft:strong_healing",
+            },
+        ]
+        virtual_apply(mut srv, "vp1", .SaveKit { kit_id: "duel_kit-1", slots: move slots })
+        assert srv.hot_plugins.dirty_persisted_plugins.contains("vp1")
+
+        // Cross-owner apply must fail.
+        virtual_apply(mut srv, "vp2", .Spawn {
+            key: "other", name: "Other", world: "world",
+            x: 0.0, y: 64.0, z: 0.0, yaw: 0.0f32, pitch: 0.0f32, health: 20.0f32, listed: false,
+        })
+        assert !vp_handle_apply_kit(mut srv, "vp2", "other", "duel_kit-1")
+
+        // Owner spawns, applies persisted kit, despawns, respawns, and re-applies.
+        virtual_apply(mut srv, "vp1", .Spawn {
+            key: "kbot", name: "KitBot", world: "world",
+            x: 0.0, y: 64.0, z: 0.0, yaw: 0.0f32, pitch: 0.0f32, health: 20.0f32, listed: false,
+        })
+        virtual_apply(mut srv, "vp1", .ApplyKit { key: "kbot", kit_id: "duel_kit-1" })
+        if vp_entity_id_for(srv, "vp1", "kbot") is .Some(eid1) {
+            if srv.virtual_players.entries.get_view(eid1) is .Some(vp1) {
+                assert xb_menu.enchant_level_named(vp1.equipment[0], "minecraft:sharpness") == 3u8
+                assert xb_menu.enchant_level_named(vp1.equipment[0], "minecraft:unbreaking") == 2u8
+                assert vp1.equipment[0].components.get_str("minecraft:custom_name") == .Some("Blade")
+                assert vp1.equipment[1].potion_id == xb_menu.POTION_HEALING_STRONG
+                assert vp1.equipment[1].components.get_str("minecraft:custom_name") == .Some("Elixir")
+            } else {
+                assert false
+            }
+        } else {
+            assert false
+        }
+
+        virtual_apply(mut srv, "vp1", .Remove { key: "kbot" })
+        assert vp_entity_id_for(srv, "vp1", "kbot") is .None
+        assert vp_load_kit_entries(srv, "vp1", "duel_kit-1") is .Some(_)
+
+        virtual_apply(mut srv, "vp1", .DeleteKit { kit_id: "duel_kit-1" })
+        assert vp_load_kit_entries(srv, "vp1", "duel_kit-1") is .None
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "virtual bot rejects real account spoof, cross-bot uuid collision, and unsigned skins" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), HotLoader.VirtualPlayerMock } {
+        let (ok, srv) = wet_setup_server()
+        assert ok
+        assert srv.hot_plugins.load_plugin("vp1", "sim://vp1.so", srv.tick, srv.play_conns.len()) is .Ok(_)
+        assert srv.hot_plugins.load_plugin("vp2", "sim://vp2.so", srv.tick, srv.play_conns.len()) is .Ok(_)
+
+        let real_conn = join_offline_player(mut srv, hub, "RealPlayer")
+        let real_uuid = match srv.sessions.get_view(real_conn.raw) {
+            .Some(rs) => rs.uuid,
+            .None => xb_proto.Uuid.offline_player("RealPlayer"),
+        }
+
+        // Spoof by matching real player name (case-insensitive) must be rejected.
+        virtual_apply(mut srv, "vp1", .SpawnProfile {
+            key: "spoof_name", name: "realplayer", uuid: "",
+            skin_value: "", skin_signature: "", world: "world",
+            x: 0.0, y: 64.0, z: 0.0, yaw: 0.0f32, pitch: 0.0f32, health: 20.0f32, listed: false,
+        })
+        assert vp_entity_id_for(srv, "vp1", "spoof_name") is .None
+
+        // Spoof by matching real player UUID must be rejected.
+        virtual_apply(mut srv, "vp1", .SpawnProfile {
+            key: "spoof_uuid", name: "OtherName", uuid: real_uuid.to_dashed_str(),
+            skin_value: "", skin_signature: "", world: "world",
+            x: 0.0, y: 64.0, z: 0.0, yaw: 0.0f32, pitch: 0.0f32, health: 20.0f32, listed: false,
+        })
+        assert vp_entity_id_for(srv, "vp1", "spoof_uuid") is .None
+
+        // Unsigned skin value without signature must be stripped, never fabricated.
+        virtual_apply(mut srv, "vp1", .SpawnProfile {
+            key: "unsigned_bot", name: "CleanBot", uuid: "123e4567-e89b-12d3-a456-426614174000",
+            skin_value: "eyJ0ZXh0dXJlcyI6e319", skin_signature: "", world: "world",
+            x: 0.0, y: 64.0, z: 0.0, yaw: 0.0f32, pitch: 0.0f32, health: 20.0f32, listed: false,
+        })
+        if vp_entity_id_for(srv, "vp1", "unsigned_bot") is .Some(eid) {
+            if srv.virtual_players.entries.get_view(eid) is .Some(vp) {
+                assert vp.skin_value.is_empty() && vp.skin_signature.is_empty()
+                assert vp_make_profile_entry(vp).properties.is_empty()
+            } else {
+                assert false
+            }
+        } else {
+            assert false
+        }
+
+        // Cross-bot UUID collision from another owner must be rejected.
+        virtual_apply(mut srv, "vp2", .SpawnProfile {
+            key: "collide", name: "OtherBot", uuid: "123e4567-e89b-12d3-a456-426614174000",
+            skin_value: "", skin_signature: "", world: "world",
+            x: 0.0, y: 64.0, z: 0.0, yaw: 0.0f32, pitch: 0.0f32, health: 20.0f32, listed: false,
+        })
+        assert vp_entity_id_for(srv, "vp2", "collide") is .None
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "virtual bot query_is_bot and query_has_effect use events 80 and 81" {
+    assert xb_api.HOT_EVENT_VIRTUAL_QUERY_IS_BOT == 80u32
+    assert xb_api.HOT_EVENT_VIRTUAL_QUERY_HAS_EFFECT == 81u32
+    assert vp_potion_id_from_name("") == xb_menu.POTION_NONE
+    assert vp_potion_id_from_name("speed") == xb_menu.POTION_SPEED
+    assert vp_potion_id_from_name("minecraft:strong_healing") == xb_menu.POTION_HEALING_STRONG
+
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { xb_net.NetTransport.Loopback(hub_lay), HotLoader.VirtualPlayerMock } {
+        let (ok, srv) = wet_setup_server()
+        assert ok
+        assert srv.hot_plugins.load_plugin("vp1", "sim://vp1.so", srv.tick, srv.play_conns.len()) is .Ok(_)
+        virtual_apply(mut srv, "vp1", .Spawn {
+            key: "qbot", name: "QBot", world: "world",
+            x: 0.0, y: 64.0, z: 0.0, yaw: 0.0f32, pitch: 0.0f32, health: 20.0f32, listed: false,
+        })
+        virtual_apply(mut srv, "vp1", .QueryIsBot { request: 1u64, target: "qbot" })
+        virtual_apply(mut srv, "vp1", .QueryHasEffect { request: 2u64, target: "qbot", effect: "minecraft:regeneration" })
+        // Unknown world and non-finite inputs are rejected cleanly.
+        virtual_apply(mut srv, "vp1", .QueryNearbyEntities { request: 3u64, world: "missing", x: 0.0, y: 64.0, z: 0.0, radius: 8.0 })
+        virtual_apply(mut srv, "vp1", .QueryNearbyEntities { request: 4u64, world: "world", x: std.f64.NAN, y: 64.0, z: 0.0, radius: 8.0 })
+        virtual_apply(mut srv, "vp1", .QueryExplosionDamage { request: 5u64, world: "world", x: 0.0, y: 64.0, z: 0.0, power: -1.0f32, target: "qbot" })
+        // Owner isolation: vp2 cannot observe vp1's bot as its own.
+        assert !vp_is_bot(srv, "vp2", "qbot")
+        assert vp_is_bot(srv, "vp1", "qbot")
+        assert !vp_has_effect(srv, "vp1", "qbot", "minecraft:regeneration")
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}

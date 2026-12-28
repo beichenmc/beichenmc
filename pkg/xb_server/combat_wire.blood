@@ -1,0 +1,108 @@
+/// Wire-field normalization helpers for Stage 5 combat packets:
+/// CB26 (`DamageEvent`), CB44 (`HurtAnimation`), and victim-only delivery.
+///
+/// Matches pinned Beichen Rust (`beichen-combat/src/combat.rs`,
+/// `health/damage.rs`, `combat_tracker_support.rs`):
+/// - `player_attack` sets no `direct_eid` and no raw `source_position`, so CB26
+///   omits `source_cause_id` (`-1` -> VarInt `0`), `source_direct_id` (`-1` ->
+///   VarInt `0`), and `source_position` (`.None`).
+/// - `arrow` and `trident` retain entity references and omit raw `source_position`.
+/// - `HurtAnimation` (CB44) is delivered strictly to the victim's own connection.
+namespace xb_server
+
+pub struct DamageEventWireFields {
+    pub source_cause_id: i32,
+    pub source_direct_id: i32,
+    pub source_position: Option<xb_proto.WireVec3>,
+}
+
+/// Resolves wire-level source fields for `ClientboundDamageEventPacket` (CB26).
+pub fn combat_damage_event_wire_fields(
+    kind: xb_combat.DamageKind,
+    cause_eid: i32,
+    direct_eid: i32,
+    src_pos: Option<xb_proto.WireVec3>,
+) -> DamageEventWireFields {
+    match kind {
+        .PlayerAttack => DamageEventWireFields {
+            source_cause_id: -1,
+            source_direct_id: -1,
+            source_position: .None,
+        },
+        .Arrow | .Trident => DamageEventWireFields {
+            source_cause_id: cause_eid,
+            source_direct_id: direct_eid,
+            source_position: .None,
+        },
+        _ => DamageEventWireFields {
+            source_cause_id: cause_eid,
+            source_direct_id: direct_eid,
+            source_position: src_pos,
+        },
+    }
+}
+
+/// Broadcasts `DamageEvent` (CB26) to the victim and all tracking viewers using
+/// normalized source fields for `kind`.
+pub fn combat_send_damage_event(
+    mut srv: ServerState,
+    victim_eid: i32,
+    victim_conn_raw: u64,
+    kind: xb_combat.DamageKind,
+    cause: str,
+    direct_kind: str,
+    cause_eid: i32,
+    direct_eid: i32,
+    src_pos: Option<xb_proto.WireVec3>,
+) needs { xb_net.NetTransport } {
+    // DamageKind groups sources by mitigation, not by registry identity.
+    let specific = match cause {
+        "generic_kill" => "minecraft:generic_kill",
+        "mob_attack" => "minecraft:mob_attack",
+        "sonic_boom" => "minecraft:sonic_boom",
+        "bad_respawn_point" => "minecraft:bad_respawn_point",
+        "player_explosion" => "minecraft:player_explosion",
+        "explosion" => match direct_kind {
+            "respawn_anchor" | "bed" => "minecraft:bad_respawn_point",
+            "firework_rocket" => "minecraft:fireworks",
+            _ => if cause_eid > 0i32 { "minecraft:player_explosion" } else { "" },
+        },
+        _ => "",
+    }
+    let dtype_id = if !specific.is_empty() && srv.synced_registries.entry_index("minecraft:damage_type", specific) is .Some(id) {
+        id.cast_signed()
+    } else {
+        damage_type_wire_id(srv, kind)
+    }
+    let wf = if cause == "mob_attack" {
+        DamageEventWireFields { source_cause_id: cause_eid, source_direct_id: direct_eid, source_position: .None }
+    } else if cause == "sonic_boom" {
+        DamageEventWireFields { source_cause_id: -1, source_direct_id: -1, source_position: .None }
+    } else if kind == .Explosion && specific != "minecraft:bad_respawn_point" {
+        combat_damage_event_wire_fields(kind, cause_eid, direct_eid, .None)
+    } else {
+        combat_damage_event_wire_fields(kind, cause_eid, direct_eid, src_pos)
+    }
+    srv.writer.clear()
+    xb_proto.DamageEvent {
+        entity_id: victim_eid,
+        source_type: dtype_id,
+        source_cause_id: wf.source_cause_id,
+        source_direct_id: wf.source_direct_id,
+        source_position: wf.source_position,
+    }.encode(mut srv.writer)
+    tr_broadcast_to_trackers_and_conn(mut srv, victim_eid, victim_conn_raw, xb_proto.PLAY_CB_DAMAGE_EVENT)
+}
+
+/// Sends `HurtAnimation` (CB44) strictly to the victim's own connection
+/// (`ServerPlayer.indicateDamage`).
+pub fn combat_send_victim_hurt_animation(
+    mut srv: ServerState,
+    victim_conn: xb_net.ConnId,
+    victim_eid: i32,
+    yaw: f32,
+) needs { xb_net.NetTransport } {
+    srv.writer.clear()
+    xb_proto.HurtAnimation { entity_id: victim_eid, yaw }.encode(mut srv.writer)
+    let _ = send_packet_from_writer(mut srv, victim_conn, xb_proto.PLAY_CB_HURT_ANIMATION)
+}

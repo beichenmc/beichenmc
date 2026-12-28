@@ -17,6 +17,7 @@ pub const KEY_VERSION: str = "version"
 pub const KEY_SEEN_PREFIX: str = "seen:"
 pub const KEY_PERM_PREFIX: str = "perm:"
 pub const KEY_PEND_PREFIX: str = "pend:"
+pub const AS_PLAYER_CMD_PREFIX: str = "__xb_as_player__:"
 pub const TICKS_PER_SEC: u64 = 20u64
 pub const MAX_DELAY_SECS: f64 = 86400.0
 pub const MAX_DELAY_TICKS: u64 = 1728000u64
@@ -30,6 +31,7 @@ pub struct ParsedCommand {
     pub first_join_only: bool,
     pub as_player: bool,
     pub perm: Option<str>,
+    pub world: Option<str>,
     pub command: str,
 }
 
@@ -133,6 +135,7 @@ priv fn parse_delay_ticks(raw: str) -> Option<u64> {
 /// - `f;` or `first;` — run only on a player's first join
 /// - `p;` or `player;` — mark command as run-as-player
 /// - `perm=<node>;` — require permission node `<node>` on join
+/// - `w=<world>;` or `world=<world>;` — restrict join rule to matching world
 pub fn parse_rule(raw: str) -> Option<ParsedCommand> {
     let trimmed = raw.trim()
     if trimmed.is_empty() {
@@ -142,6 +145,7 @@ pub fn parse_rule(raw: str) -> Option<ParsedCommand> {
     let first_join_only = false
     let as_player = false
     let perm: Option<str> = .None
+    let world: Option<str> = .None
     let rest = trimmed
 
     while true {
@@ -175,6 +179,19 @@ pub fn parse_rule(raw: str) -> Option<ParsedCommand> {
                 perm = .Some(xb_api.own_str(node))
                 consumed = true
             }
+        } else {
+            let w_val: Option<str> = if strip_prefix_ascii_ci(prefix, "w=") is .Some(v) {
+                .Some(v)
+            } else {
+                strip_prefix_ascii_ci(prefix, "world=")
+            }
+            if w_val is .Some(v) {
+                let w = v.trim()
+                if !w.is_empty() {
+                    world = .Some(xb_api.own_str(w))
+                    consumed = true
+                }
+            }
         }
 
         if consumed {
@@ -193,6 +210,7 @@ pub fn parse_rule(raw: str) -> Option<ParsedCommand> {
         first_join_only,
         as_player,
         perm,
+        world,
         command: xb_api.own_str(cmd),
     })
 }
@@ -288,7 +306,8 @@ priv fn clone_rule_list(ctx: xb_api.HotPluginContext, list_key: str) -> Vec<str>
     out
 }
 
-/// Ensures baseline keys exist in `ctx` without overwriting existing state.
+/// Ensures baseline keys, command schema registration, and listener mute state
+/// exist in `ctx` without overwriting existing state.
 pub fn ensure_state(mut ctx: xb_api.HotPluginContext) {
     if !ctx.lists.contains(KEY_START_CMDS) {
         ctx.lists.insert(xb_api.own_str(KEY_START_CMDS), [])
@@ -300,6 +319,18 @@ pub fn ensure_state(mut ctx: xb_api.HotPluginContext) {
         ctx.counters.insert(xb_api.own_str(KEY_NEXT_TASK_ID), 0i64)
     }
     ctx.kv.insert(xb_api.own_str(KEY_VERSION), xb_api.own_str(PLUGIN_VERSION_LABEL))
+    ctx.register_command_schema(COMMAND_SCHEMA_JSON)
+    sync_listener_mute(mut ctx)
+}
+
+priv fn world_matches(current_world: str, rule_world: str) -> bool {
+    if eq_ascii_ci(current_world, rule_world) {
+        return true
+    }
+    if strip_prefix_ascii_ci(current_world, "minecraft:") is .Some(stripped) {
+        return eq_ascii_ci(stripped, rule_world)
+    }
+    false
 }
 
 /// Dispatches all configured `start_commands` (respecting `d=<sec>;` delays).
@@ -319,29 +350,63 @@ pub fn dispatch_start_commands(mut ctx: xb_api.HotPluginContext) -> u64 {
     dispatched
 }
 
-/// Dispatches matching `join_commands` for the joining actor and records `seen:<lower_name>`.
+/// Dispatches matching `join_commands` for the joining actor and durably records
+/// seen markers (`seen.<uuid>` in `persisted_data` plus `seen:<lower_name>` flag).
 pub fn dispatch_join_commands(mut ctx: xb_api.HotPluginContext) -> u64 {
+    let specs = clone_rule_list(ctx, KEY_JOIN_CMDS)
+    if specs.is_empty() {
+        return 0u64
+    }
     let actor_name = xb_api.own_str(ctx.actor_name)
     let actor_uuid = xb_api.own_str(ctx.actor_uuid)
+    let current_world = xb_api.own_str(ctx.world_name)
     let has_name = !actor_name.is_empty()
+    let has_uuid = !actor_uuid.is_empty()
     let skey = if has_name { seen_key(actor_name) } else { "" }
-    let is_first_join = if has_name {
-        !(ctx.flags.lookup(skey) ?? false)
+    let persist_key = if has_uuid {
+        xb_api.own_str("$KEY_SEEN_PERSIST_PREFIX$actor_uuid")
+    } else if has_name {
+        xb_api.own_str(skey)
+    } else {
+        ""
+    }
+    let seen_in_flags = if has_name {
+        ctx.flags.lookup(skey) ?? false
+    } else {
+        false
+    }
+    let seen_in_persist = if !persist_key.is_empty() {
+        ctx.get_persisted_data(persist_key).is_some()
+    } else {
+        false
+    }
+    let is_first_join = if has_name || has_uuid {
+        !seen_in_flags && !seen_in_persist
     } else {
         false
     }
 
-    let specs = clone_rule_list(ctx, KEY_JOIN_CMDS)
+    if is_first_join && (!has_name || is_valid_player_name(actor_name)) {
+        if has_name {
+            ctx.flags.insert(skey, true)
+        }
+        if !persist_key.is_empty() {
+            ctx.emit_save_plugin_data(persist_key, "1")
+        }
+    }
+
     let dispatched: u64 = 0u64
     for i in 0..specs.len() {
         let .Some(rule) = parse_rule(specs[i]) else {
             continue
         }
-        if rule.as_player {
-            continue
-        }
         if rule.first_join_only && !is_first_join {
             continue
+        }
+        if rule.world is .Some(w) {
+            if !world_matches(current_world, w) {
+                continue
+            }
         }
         if rule.perm is .Some(node) {
             if !has_perm(ctx, actor_name, node) {
@@ -353,12 +418,16 @@ pub fn dispatch_join_commands(mut ctx: xb_api.HotPluginContext) -> u64 {
             continue
         }
         let rendered = render_command(rule.command, actor_name, actor_uuid)
-        let _ = enqueue_or_run(mut ctx, rule.delay_ticks, rendered)
+        if rule.as_player {
+            if ctx.actor_id == 0u64 {
+                continue
+            }
+            let payload = xb_api.own_str("$AS_PLAYER_CMD_PREFIX${ctx.actor_id}:$rendered")
+            let _ = enqueue_or_run(mut ctx, rule.delay_ticks, payload)
+        } else {
+            let _ = enqueue_or_run(mut ctx, rule.delay_ticks, rendered)
+        }
         dispatched += 1u64
-    }
-
-    if has_name && is_first_join {
-        ctx.flags.insert(skey, true)
     }
     dispatched
 }
@@ -381,13 +450,13 @@ pub fn handle_task_event(mut ctx: xb_api.HotPluginContext) -> bool {
 }
 
 /// Validates and appends a command spec to the given rule list.
-/// Refuses `p;`/`player;` rules cleanly until a player-context dispatch action exists.
+/// Refuses `p;`/`player;` rules only for `KEY_START_CMDS` (no player actor at boot).
 pub fn add_rule(mut ctx: xb_api.HotPluginContext, list_key: str, spec: str) -> bool {
     let trimmed = spec.trim()
     let .Some(rule) = parse_rule(trimmed) else {
         return false
     }
-    if rule.as_player {
+    if rule.as_player && list_key == KEY_START_CMDS {
         return false
     }
     let items = ctx.lists.remove(list_key) ?? []
@@ -449,6 +518,12 @@ pub fn format_rule_summary(rule: ParsedCommand) -> str {
         if has_flag { b.push_str(" ") }
         b.push_str("perm=")
         b.push_str(node)
+        has_flag = true
+    }
+    if rule.world is .Some(w) {
+        if has_flag { b.push_str(" ") }
+        b.push_str("w=")
+        b.push_str(w)
         has_flag = true
     }
     if !has_flag {
@@ -524,6 +599,7 @@ pub fn match_plugin_command(raw_cmd: str) -> Option<str> {
 /// Executes a `/ajstartcommands` or `/startcommands` subcommand.
 pub fn handle_admin_command(mut ctx: xb_api.HotPluginContext, args: str) {
     ctx.handled_command = true
+    ctx.cancel_event = true
     if ctx.actor_op_level < MIN_OP_LEVEL {
         ctx.reply_text = xb_api.own_str("[StartCommands] Permission denied (requires op level 2+).")
         return
@@ -572,10 +648,9 @@ pub fn handle_admin_command(mut ctx: xb_api.HotPluginContext, args: str) {
             return
         }
         if add_rule(mut ctx, KEY_JOIN_CMDS, rest) {
+            sync_listener_mute(mut ctx)
             let n = list_len(ctx, KEY_JOIN_CMDS)
             ctx.reply_text = xb_api.own_str("[StartCommands] Added join rule #$n: $rest")
-        } else if parse_rule(rest) is .Some(r) && r.as_player {
-            ctx.reply_text = xb_api.own_str("[StartCommands] Refused: p;/player; rules are not supported (no player-context dispatch).")
         } else {
             ctx.reply_text = xb_api.own_str("[StartCommands] Invalid command spec: $rest")
         }
@@ -583,6 +658,7 @@ pub fn handle_admin_command(mut ctx: xb_api.HotPluginContext, args: str) {
     }
     if eq_ascii_ci(sub, "clear") {
         let (s_n, j_n) = clear_rules(mut ctx)
+        sync_listener_mute(mut ctx)
         ctx.reply_text = xb_api.own_str("[StartCommands] Cleared $s_n start and $j_n join rules.")
         return
     }
@@ -592,11 +668,13 @@ pub fn handle_admin_command(mut ctx: xb_api.HotPluginContext, args: str) {
         return
     }
     if eq_ascii_ci(sub, "reload") {
+        let _ = load_config_into_ctx(mut ctx)
         ensure_state(mut ctx)
         let s_n = list_len(ctx, KEY_START_CMDS)
         let j_n = list_len(ctx, KEY_JOIN_CMDS)
         let p_n = count_pending_tasks(ctx)
-        ctx.reply_text = xb_api.own_str("[StartCommands] Reloaded $PLUGIN_VERSION_LABEL (start=$s_n, join=$j_n, pending=$p_n).")
+        let listening = is_join_listening(ctx)
+        ctx.reply_text = xb_api.own_str("[StartCommands] Reloaded $PLUGIN_VERSION_LABEL (start=$s_n, join=$j_n, pending=$p_n, listening=$listening).")
         return
     }
     ctx.reply_text = xb_api.own_str("[StartCommands] Usage: /ajstartcommands <addstart|addjoin|list|clear|runstart|reload>")

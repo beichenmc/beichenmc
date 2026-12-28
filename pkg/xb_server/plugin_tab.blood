@@ -1,0 +1,718 @@
+/// Plugin tab-list header/footer and per-viewer/broadcast tab display-name routing.
+/// Uses `plugin_text_component_nbt` for wire text, maps connection IDs to target UUIDs,
+/// diffs before sending to prevent duplicate packets, and replays on join/reconnect.
+namespace xb_server
+
+priv fn tab_desired_key(norm_uuid: str) -> str {
+    "tab:$norm_uuid"
+}
+
+priv fn tab_sent_key(norm_uuid: str) -> str {
+    "tab_sent:$norm_uuid"
+}
+
+priv fn tab_hidden_key(norm_uuid: str) -> str {
+    "tab_hidden:$norm_uuid"
+}
+
+priv fn tab_map_contains(srv: ServerState, bucket_key: u64, map_key: str) -> bool {
+    let .Some(inner) = srv.hot_plugins.viewer_profile_masks.get_view(bucket_key) else {
+        return false
+    }
+    inner.contains(map_key)
+}
+
+priv fn tab_map_has_tag(srv: ServerState, bucket_key: u64, map_key: str, target_tag: str) -> bool {
+    let .Some(inner) = srv.hot_plugins.viewer_profile_masks.get_view(bucket_key) else {
+        return false
+    }
+    match inner.get_view(map_key) {
+        .Some(entry) => entry.skin_value == target_tag,
+        .None => false,
+    }
+}
+
+priv fn tab_desired_is_clear(text: str) -> bool {
+    plugin_is_empty_hud_text(text)
+}
+
+priv fn tab_map_matches(srv: ServerState, bucket_key: u64, map_key: str, expected: str) -> bool {
+    let exp_clear = tab_desired_is_clear(expected)
+    let .Some(inner) = srv.hot_plugins.viewer_profile_masks.get_view(bucket_key) else {
+        return exp_clear
+    }
+    match inner.get_view(map_key) {
+        .Some(entry) => {
+            if exp_clear {
+                tab_desired_is_clear(entry.display_name)
+            } else {
+                plugin_text_component_eq(entry.display_name, expected)
+            }
+        },
+        .None => exp_clear,
+    }
+}
+
+priv fn tab_map_lookup(srv: ServerState, bucket_key: u64, map_key: str) -> Option<str> {
+    let .Some(inner) = srv.hot_plugins.viewer_profile_masks.get_view(bucket_key) else {
+        return .None
+    }
+    match inner.get_view(map_key) {
+        .Some(entry) => .Some(entry.display_name.clone()),
+        .None => .None,
+    }
+}
+
+priv fn tab_map_set(
+    mut srv: ServerState,
+    bucket_key: u64,
+    map_key: str,
+    norm_uuid: str,
+    text: str,
+    target_conn_tag: str,
+) {
+    let inner: Map<str, xb_plugins.HostViewerProfileMask> = match srv.hot_plugins.viewer_profile_masks.remove(bucket_key) {
+        .Some(m) => move m,
+        .None => Map.new(),
+    }
+    inner.insert(
+        xb_api.own_str(map_key),
+        xb_plugins.HostViewerProfileMask {
+            viewer: bucket_key,
+            target_uuid: xb_api.own_str(norm_uuid),
+            display_name: xb_api.own_str(text),
+            skin_value: xb_api.own_str(target_conn_tag),
+            skin_signature: xb_api.own_str(""),
+        },
+    )
+    srv.hot_plugins.viewer_profile_masks.insert(bucket_key, move inner)
+}
+
+priv fn tab_map_remove(mut srv: ServerState, bucket_key: u64, map_key: str) {
+    let .Some(inner) = srv.hot_plugins.viewer_profile_masks.remove(bucket_key) else {
+        return
+    }
+    let _ = inner.remove(map_key)
+    if !inner.is_empty() {
+        srv.hot_plugins.viewer_profile_masks.insert(bucket_key, move inner)
+    }
+}
+
+priv fn tab_header_matches(srv: ServerState, cid: u64, header: str, footer: str) -> bool {
+    match srv.hot_plugins.tab_headers.get_view(cid) {
+        .Some(pair) => plugin_text_component_eq(pair.0, header) && plugin_text_component_eq(pair.1, footer),
+        .None => false,
+    }
+}
+
+priv fn encode_tab_list_writer(mut srv: ServerState, header: str, footer: str) -> bool {
+    srv.writer.clear()
+    try {
+        srv.writer.write_nbt_network_tag(plugin_text_component_nbt(header))?
+        srv.writer.write_nbt_network_tag(plugin_text_component_nbt(footer))?
+        true
+    } catch {
+        err => {
+            srv.log_line("plugin tab_list packet encode error: ${std.text.show(err)}")
+            false
+        },
+    }
+}
+
+priv fn apply_plugin_tab_header_footer(
+    mut srv: ServerState,
+    target: u64,
+    header: str,
+    footer: str,
+) needs { xb_net.NetTransport } {
+    if target == 0u64 {
+        if !tab_header_matches(srv, 0u64, header, footer) {
+            srv.hot_plugins.tab_headers.insert(0u64, (xb_api.own_str(header), xb_api.own_str(footer)))
+        }
+        let ids = srv.play_conns.items_view()
+        if ids.is_empty() { return }
+        let any_dirty = false
+        for i in 0u64..ids.len() {
+            if !tab_header_matches(srv, ids[i], header, footer) {
+                any_dirty = true
+                break
+            }
+        }
+        if !any_dirty { return }
+        let conns = snapshot_play_conns(srv)
+        if !encode_tab_list_writer(mut srv, header, footer) { return }
+        let buf = std.mem.replace(mut srv.tx_buf, std.bytes.Bytes.new())
+        buf.clear()
+        xb_compat.encode_varint(PLAY_CB_TAB_LIST_ID.cast_unsigned(), mut buf)
+        buf.push_bytes(srv.writer.view_of())
+        for i in 0u64..conns.len() {
+            let cid = conns[i]
+            if tab_header_matches(srv, cid, header, footer) { continue }
+            let _ = send_raw_packet(mut srv, xb_net.ConnId { raw: cid }, buf.view_of())
+            srv.hot_plugins.tab_headers.insert(cid, (xb_api.own_str(header), xb_api.own_str(footer)))
+        }
+        srv.tx_buf = move buf
+        return
+    }
+    if !srv.play_conns.contains(target) { return }
+    if tab_header_matches(srv, target, header, footer) { return }
+    if !encode_tab_list_writer(mut srv, header, footer) { return }
+    let _ = send_packet_from_writer(mut srv, xb_net.ConnId { raw: target }, PLAY_CB_TAB_LIST_ID)
+    srv.hot_plugins.tab_headers.insert(target, (xb_api.own_str(header), xb_api.own_str(footer)))
+}
+
+priv fn replay_plugin_tab_on_join(mut srv: ServerState, conn_raw: u64) needs { xb_net.NetTransport } {
+    if srv.hot_plugins.tab_headers.is_empty() || !srv.play_conns.contains(conn_raw) {
+        return
+    }
+    let pair_opt: Option<(str, str)> = match srv.hot_plugins.tab_headers.get_view(conn_raw) {
+        .Some(p) => .Some((p.0.clone(), p.1.clone())),
+        .None => match srv.hot_plugins.tab_headers.get_view(0u64) {
+            .Some(p) => .Some((p.0.clone(), p.1.clone())),
+            .None => .None,
+        },
+    }
+    let .Some((header, footer)) = pair_opt else { return }
+    if plugin_is_blank_rendered_hud_text(header) && plugin_is_blank_rendered_hud_text(footer) {
+        return
+    }
+    if !encode_tab_list_writer(mut srv, header, footer) { return }
+    let _ = send_packet_from_writer(mut srv, xb_net.ConnId { raw: conn_raw }, PLAY_CB_TAB_LIST_ID)
+    srv.hot_plugins.tab_headers.insert(conn_raw, (xb_api.own_str(header), xb_api.own_str(footer)))
+}
+
+priv fn encode_tab_display_writer(
+    mut srv: ServerState,
+    target_uuid: xb_proto.Uuid,
+    text: str,
+) -> bool {
+    srv.writer.clear()
+    srv.writer.write_u8(xb_proto.PI_UPDATE_DISPLAY_NAME)
+    srv.writer.write_varint(1)
+    srv.writer.write_uuid(target_uuid)
+    if tab_desired_is_clear(text) {
+        srv.writer.write_bool(false)
+        return true
+    }
+    try {
+        srv.writer.write_bool(true)
+        srv.writer.write_nbt_network_tag(plugin_text_component_nbt(text))?
+        true
+    } catch {
+        err => {
+            srv.log_line("plugin tab display name encode error: ${std.text.show(err)}")
+            false
+        },
+    }
+}
+
+priv fn tab_viewer_can_see_target(srv: ServerState, viewer_cid: u64, target_conn: u64) -> bool {
+    if viewer_cid == target_conn {
+        return true
+    }
+    let viewer_op = match srv.sessions.get_view(viewer_cid) {
+        .Some(vs) => ac_op_level(srv, vs),
+        .None => 0u8,
+    }
+    list_player_visible(srv, .Some(viewer_cid), viewer_op, target_conn)
+}
+
+priv fn encode_tab_initial_player_info_writer(
+    mut srv: ServerState,
+    viewer_cid: u64,
+    target_conn: u64,
+    target_uuid: xb_proto.Uuid,
+    norm_uuid: str,
+) -> bool {
+    let has_mask = match srv.hot_plugins.viewer_profile_masks.get_view(viewer_cid) {
+        .Some(vmap) => vmap.contains(norm_uuid),
+        .None => false,
+    }
+    let .Some(ts) = srv.sessions.remove(target_conn) else {
+        return false
+    }
+    let actions = xb_proto.PI_ADD_PLAYER
+        | xb_proto.PI_INITIALIZE_CHAT
+        | xb_proto.PI_UPDATE_GAME_MODE
+        | xb_proto.PI_UPDATE_LISTED
+        | xb_proto.PI_UPDATE_LATENCY
+        | xb_proto.PI_UPDATE_DISPLAY_NAME
+        | xb_proto.PI_UPDATE_LIST_ORDER
+        | xb_proto.PI_UPDATE_HAT
+    let enc_ok = false
+    if has_mask {
+        if srv.hot_plugins.viewer_profile_masks.remove(viewer_cid) is .Some(vmap) {
+            if vmap.remove(norm_uuid) is .Some(mask) {
+                srv.writer.clear()
+                srv.writer.write_u8(actions)
+                srv.writer.write_varint(1)
+                srv.writer.write_uuid(target_uuid)
+                if !mask.display_name.is_empty() {
+                    let masked_name = sanitize_profile_mask_name(mask.display_name)
+                    srv.writer.write_str(masked_name)
+                } else {
+                    srv.writer.write_str(ts.name)
+                }
+                if !mask.skin_value.is_empty() {
+                    srv.writer.write_varint(1)
+                    srv.writer.write_str("textures")
+                    srv.writer.write_str(mask.skin_value)
+                    if mask.skin_signature.is_empty() {
+                        srv.writer.write_bool(false)
+                    } else {
+                        srv.writer.write_bool(true)
+                        srv.writer.write_str(mask.skin_signature)
+                    }
+                } else {
+                    xb_proto.write_profile_properties(ts.properties.view_of(), mut srv.writer)
+                }
+                srv.writer.write_bool(false)
+                srv.writer.write_varint(ts.vitals.gamemode.to_wire_u8().to_i32())
+                srv.writer.write_bool(true)
+                srv.writer.write_varint(0)
+                if !mask.display_name.is_empty() {
+                    enc_ok = try {
+                        srv.writer.write_bool(true)
+                        srv.writer.write_text_component(xb_proto.TextComponent.plain(mask.display_name))?
+                        true
+                    } catch {
+                        err => {
+                            srv.log_line("plugin tab player info encode error: ${std.text.show(err)}")
+                            false
+                        },
+                    }
+                } else {
+                    srv.writer.write_bool(false)
+                    enc_ok = true
+                }
+                if enc_ok {
+                    srv.writer.write_varint(0)
+                    srv.writer.write_bool(true)
+                }
+                vmap.insert(xb_api.own_str(norm_uuid), move mask)
+            }
+            srv.hot_plugins.viewer_profile_masks.insert(viewer_cid, move vmap)
+        }
+    } else {
+        srv.writer.clear()
+        srv.writer.write_u8(actions)
+        srv.writer.write_varint(1)
+        srv.writer.write_uuid(target_uuid)
+        srv.writer.write_str(ts.name)
+        xb_proto.write_profile_properties(ts.properties.view_of(), mut srv.writer)
+        srv.writer.write_bool(false)
+        srv.writer.write_varint(ts.vitals.gamemode.to_wire_u8().to_i32())
+        srv.writer.write_bool(true)
+        srv.writer.write_varint(0)
+        srv.writer.write_bool(false)
+        srv.writer.write_varint(0)
+        srv.writer.write_bool(true)
+        enc_ok = true
+    }
+    srv.sessions.insert(target_conn, move ts)
+    if !enc_ok {
+        srv.writer.clear()
+    }
+    enc_ok
+}
+
+priv fn tab_retract_from_viewer(
+    mut srv: ServerState,
+    viewer_cid: u64,
+    target_uuid: xb_proto.Uuid,
+    norm_uuid: str,
+    target_tag: str,
+    dkey: str,
+    skey: str,
+    hkey: str,
+) needs { xb_net.NetTransport } {
+    tab_map_remove(mut srv, viewer_cid, dkey)
+    tab_map_remove(mut srv, viewer_cid, skey)
+    if !srv.play_conns.contains(viewer_cid) {
+        return
+    }
+    if tab_map_has_tag(srv, viewer_cid, hkey, target_tag) {
+        return
+    }
+    srv.writer.clear()
+    xb_proto.PlayerInfoRemove { profile_ids: [target_uuid] }.encode(mut srv.writer)
+    if send_packet_from_writer(mut srv, xb_net.ConnId { raw: viewer_cid }, xb_proto.PLAY_CB_PLAYER_INFO_REMOVE) {
+        tab_map_set(mut srv, viewer_cid, hkey, norm_uuid, "", target_tag)
+    }
+}
+
+priv fn tab_reveal_to_viewer(
+    mut srv: ServerState,
+    viewer_cid: u64,
+    target_conn: u64,
+    target_uuid: xb_proto.Uuid,
+    norm_uuid: str,
+    hkey: str,
+    skey: str,
+) -> bool needs { xb_net.NetTransport } {
+    if !encode_tab_initial_player_info_writer(mut srv, viewer_cid, target_conn, target_uuid, norm_uuid) {
+        return false
+    }
+    if !send_packet_from_writer(mut srv, xb_net.ConnId { raw: viewer_cid }, xb_proto.PLAY_CB_PLAYER_INFO_UPDATE) {
+        return false
+    }
+    tab_map_remove(mut srv, viewer_cid, hkey)
+    tab_map_remove(mut srv, viewer_cid, skey)
+    true
+}
+
+priv fn tab_sync_visibility_with_key(
+    mut srv: ServerState,
+    viewer_cid: u64,
+    target_conn: u64,
+    target_uuid: xb_proto.Uuid,
+    norm_uuid: str,
+    target_tag: str,
+    dkey: str,
+    skey: str,
+    hkey: str,
+) needs { xb_net.NetTransport } {
+    if viewer_cid == 0u64 || target_conn == 0u64 || norm_uuid.is_empty() {
+        return
+    }
+    if !tab_viewer_can_see_target(srv, viewer_cid, target_conn) {
+        tab_retract_from_viewer(mut srv, viewer_cid, target_uuid, norm_uuid, target_tag, dkey, skey, hkey)
+        return
+    }
+    if !srv.play_conns.contains(viewer_cid) {
+        return
+    }
+    if tab_map_has_tag(srv, viewer_cid, hkey, target_tag) {
+        if !tab_reveal_to_viewer(mut srv, viewer_cid, target_conn, target_uuid, norm_uuid, hkey, skey) {
+            return
+        }
+    } else if tab_map_contains(srv, viewer_cid, hkey) {
+        tab_map_remove(mut srv, viewer_cid, hkey)
+    }
+    let eff = tab_map_lookup(srv, viewer_cid, dkey) ?? (tab_map_lookup(srv, 0u64, dkey) ?? "")
+    if !tab_desired_is_clear(eff) {
+        sync_tab_display_to_viewer(mut srv, viewer_cid, target_uuid, norm_uuid, target_conn, eff)
+    }
+}
+
+/// Synchronizes tab-list visibility for `target_conn` against `viewer_cid`
+/// (or all connected play viewers when `viewer_cid == 0u64`).
+priv fn tab_sync_visibility(
+    mut srv: ServerState,
+    viewer_cid: u64,
+    target_conn: u64,
+) needs { xb_net.NetTransport } {
+    if target_conn == 0u64 || !srv.play_conns.contains(target_conn) {
+        return
+    }
+    let target_uuid_opt: Option<xb_proto.Uuid> = match srv.sessions.get_view(target_conn) {
+        .Some(ts) => .Some(ts.uuid),
+        .None => .None,
+    }
+    let .Some(target_uuid) = target_uuid_opt else { return }
+    let norm_uuid = normalize_uuid_key(target_uuid.to_dashed_str())
+    if norm_uuid.is_empty() { return }
+    let dkey = tab_desired_key(norm_uuid)
+    let skey = tab_sent_key(norm_uuid)
+    let hkey = tab_hidden_key(norm_uuid)
+    let target_tag = "$target_conn"
+    if viewer_cid == 0u64 {
+        let conns = snapshot_play_conns(srv)
+        for i in 0u64..conns.len() {
+            tab_sync_visibility_with_key(
+                mut srv,
+                conns[i],
+                target_conn,
+                target_uuid,
+                norm_uuid,
+                target_tag,
+                dkey,
+                skey,
+                hkey,
+            )
+        }
+        return
+    }
+    tab_sync_visibility_with_key(
+        mut srv,
+        viewer_cid,
+        target_conn,
+        target_uuid,
+        norm_uuid,
+        target_tag,
+        dkey,
+        skey,
+        hkey,
+    )
+}
+
+priv fn tab_drop_hidden_viewer_overrides(
+    mut srv: ServerState,
+    target_conn: u64,
+    target_uuid: xb_proto.Uuid,
+    norm_uuid: str,
+    target_tag: str,
+    dkey: str,
+    skey: str,
+    hkey: str,
+) needs { xb_net.NetTransport } {
+    if !srv.vanished_players.contains(target_conn) {
+        return
+    }
+    let conns = snapshot_play_conns(srv)
+    for i in 0u64..conns.len() {
+        let vcid = conns[i]
+        if vcid != 0u64 && !tab_viewer_can_see_target(srv, vcid, target_conn) {
+            tab_retract_from_viewer(mut srv, vcid, target_uuid, norm_uuid, target_tag, dkey, skey, hkey)
+        }
+    }
+}
+
+priv fn sync_tab_display_to_viewer(
+    mut srv: ServerState,
+    viewer_cid: u64,
+    target_uuid: xb_proto.Uuid,
+    norm_uuid: str,
+    target_conn: u64,
+    desired: str,
+) needs { xb_net.NetTransport } {
+    if !srv.play_conns.contains(viewer_cid) { return }
+    let is_clear = tab_desired_is_clear(desired)
+    let desired_norm = if is_clear { "" } else { desired }
+    let skey = tab_sent_key(norm_uuid)
+    if tab_map_matches(srv, viewer_cid, skey, desired_norm) { return }
+    if !encode_tab_display_writer(mut srv, target_uuid, desired_norm) { return }
+    if !send_packet_from_writer(mut srv, xb_net.ConnId { raw: viewer_cid }, xb_proto.PLAY_CB_PLAYER_INFO_UPDATE) {
+        return
+    }
+    if is_clear {
+        tab_map_remove(mut srv, viewer_cid, skey)
+    } else {
+        tab_map_set(mut srv, viewer_cid, skey, norm_uuid, desired, "$target_conn")
+    }
+}
+
+priv fn apply_plugin_tab_display_name(
+    mut srv: ServerState,
+    viewer: u64,
+    target: u64,
+    text: str,
+) needs { xb_net.NetTransport } {
+    if !srv.play_conns.contains(target) { return }
+    let target_uuid_opt: Option<xb_proto.Uuid> = match srv.sessions.get_view(target) {
+        .Some(ts) => .Some(ts.uuid),
+        .None => .None,
+    }
+    let .Some(target_uuid) = target_uuid_opt else { return }
+    let norm_uuid = normalize_uuid_key(target_uuid.to_dashed_str())
+    if norm_uuid.is_empty() { return }
+    let dkey = tab_desired_key(norm_uuid)
+    let skey = tab_sent_key(norm_uuid)
+    let hkey = tab_hidden_key(norm_uuid)
+    let target_tag = "$target"
+    let is_clear = tab_desired_is_clear(text)
+    let desired_norm = if is_clear { "" } else { text }
+    if viewer == 0u64 {
+        tab_drop_hidden_viewer_overrides(mut srv, target, target_uuid, norm_uuid, target_tag, dkey, skey, hkey)
+        let ids = srv.play_conns.items_view()
+        let any_dirty = false
+        for i in 0u64..ids.len() {
+            let vcid = ids[i]
+            if !tab_viewer_can_see_target(srv, vcid, target) {
+                continue
+            }
+            if tab_map_has_tag(srv, vcid, hkey, target_tag) {
+                continue
+            }
+            if tab_map_contains(srv, vcid, dkey) {
+                continue
+            }
+            if !tab_map_matches(srv, vcid, skey, desired_norm) {
+                any_dirty = true
+                break
+            }
+        }
+        if !any_dirty {
+            if !tab_map_matches(srv, 0u64, dkey, desired_norm) {
+                if is_clear {
+                    tab_map_remove(mut srv, 0u64, dkey)
+                } else {
+                    tab_map_set(mut srv, 0u64, dkey, norm_uuid, text, target_tag)
+                }
+            }
+            return
+        }
+        if !encode_tab_display_writer(mut srv, target_uuid, desired_norm) { return }
+        if !tab_map_matches(srv, 0u64, dkey, desired_norm) {
+            if is_clear {
+                tab_map_remove(mut srv, 0u64, dkey)
+            } else {
+                tab_map_set(mut srv, 0u64, dkey, norm_uuid, text, target_tag)
+            }
+        }
+        let conns = snapshot_play_conns(srv)
+        let buf = std.mem.replace(mut srv.tx_buf, std.bytes.Bytes.new())
+        buf.clear()
+        xb_compat.encode_varint(xb_proto.PLAY_CB_PLAYER_INFO_UPDATE.cast_unsigned(), mut buf)
+        buf.push_bytes(srv.writer.view_of())
+        for i in 0u64..conns.len() {
+            let vcid = conns[i]
+            if !tab_viewer_can_see_target(srv, vcid, target) {
+                continue
+            }
+            if tab_map_has_tag(srv, vcid, hkey, target_tag) {
+                continue
+            }
+            if tab_map_contains(srv, vcid, dkey) {
+                continue
+            }
+            if tab_map_matches(srv, vcid, skey, desired_norm) { continue }
+            if send_raw_packet(mut srv, xb_net.ConnId { raw: vcid }, buf.view_of()) {
+                if is_clear {
+                    tab_map_remove(mut srv, vcid, skey)
+                } else {
+                    tab_map_set(mut srv, vcid, skey, norm_uuid, text, target_tag)
+                }
+            }
+        }
+        srv.tx_buf = move buf
+        return
+    }
+    if !tab_viewer_can_see_target(srv, viewer, target) {
+        tab_retract_from_viewer(mut srv, viewer, target_uuid, norm_uuid, target_tag, dkey, skey, hkey)
+        return
+    }
+    if !srv.play_conns.contains(viewer) { return }
+    if !is_clear && !encode_tab_display_writer(mut srv, target_uuid, text) {
+        return
+    }
+    if tab_map_has_tag(srv, viewer, hkey, target_tag) {
+        if !tab_reveal_to_viewer(mut srv, viewer, target, target_uuid, norm_uuid, hkey, skey) {
+            return
+        }
+    }
+    if !tab_map_matches(srv, viewer, dkey, desired_norm) {
+        if is_clear {
+            tab_map_remove(mut srv, viewer, dkey)
+        } else {
+            tab_map_set(mut srv, viewer, dkey, norm_uuid, text, target_tag)
+        }
+    }
+    let eff = if !is_clear {
+        text
+    } else {
+        tab_map_lookup(srv, 0u64, dkey) ?? ""
+    }
+    sync_tab_display_to_viewer(mut srv, viewer, target_uuid, norm_uuid, target, eff)
+}
+
+priv fn replay_plugin_tab_display_on_join(
+    mut srv: ServerState,
+    joiner_cid: u64,
+) needs { xb_net.NetTransport } {
+    if !srv.play_conns.contains(joiner_cid) {
+        return
+    }
+    if srv.hot_plugins.viewer_profile_masks.is_empty()
+        && srv.vanished_players.is_empty()
+        && srv.hot_plugins.viewer_list_overrides.is_empty()
+    {
+        return
+    }
+    let conns = snapshot_play_conns(srv)
+    for i in 0..conns.len() {
+        let tconn = conns[i]
+        let t_uuid_opt: Option<xb_proto.Uuid> = match srv.sessions.get_view(tconn) {
+            .Some(ts) => .Some(ts.uuid),
+            .None => .None,
+        }
+        let .Some(t_uuid) = t_uuid_opt else { continue }
+        let norm = normalize_uuid_key(t_uuid.to_dashed_str())
+        if norm.is_empty() { continue }
+        let dkey = tab_desired_key(norm)
+        let skey = tab_sent_key(norm)
+        let hkey = tab_hidden_key(norm)
+        let ttag = "$tconn"
+        if tab_viewer_can_see_target(srv, joiner_cid, tconn) {
+            tab_map_remove(mut srv, joiner_cid, skey)
+        }
+        tab_sync_visibility_with_key(mut srv, joiner_cid, tconn, t_uuid, norm, ttag, dkey, skey, hkey)
+    }
+    let j_uuid_opt: Option<xb_proto.Uuid> = match srv.sessions.get_view(joiner_cid) {
+        .Some(js) => .Some(js.uuid),
+        .None => .None,
+    }
+    let .Some(j_uuid) = j_uuid_opt else { return }
+    let j_norm = normalize_uuid_key(j_uuid.to_dashed_str())
+    if j_norm.is_empty() { return }
+    let jdkey = tab_desired_key(j_norm)
+    let jskey = tab_sent_key(j_norm)
+    let jhkey = tab_hidden_key(j_norm)
+    let jtag = "$joiner_cid"
+    for i in 0..conns.len() {
+        let vconn = conns[i]
+        if vconn == joiner_cid { continue }
+        if tab_viewer_can_see_target(srv, vconn, joiner_cid) {
+            tab_map_remove(mut srv, vconn, jskey)
+        }
+        tab_sync_visibility_with_key(mut srv, vconn, joiner_cid, j_uuid, j_norm, jtag, jdkey, jskey, jhkey)
+    }
+}
+
+priv fn cleanup_plugin_tab_display_on_quit(mut srv: ServerState, left_conn_raw: u64) {
+    let _ = srv.hot_plugins.tab_headers.remove(left_conn_raw)
+    if !srv.hot_plugins.viewer_list_overrides.is_empty() {
+        let _ = srv.hot_plugins.viewer_list_overrides.remove(left_conn_raw)
+        let lo_keys: Vec<u64> = []
+        let raw_lo = srv.hot_plugins.viewer_list_overrides.keys_view()
+        for i in 0..raw_lo.len() {
+            lo_keys.push(raw_lo[i])
+        }
+        for i in 0..lo_keys.len() {
+            let vk = lo_keys[i]
+            if srv.hot_plugins.viewer_list_overrides.remove(vk) is .Some(inner) {
+                let _ = inner.remove(left_conn_raw)
+                if !inner.is_empty() {
+                    srv.hot_plugins.viewer_list_overrides.insert(vk, move inner)
+                }
+            }
+        }
+    }
+    if srv.hot_plugins.viewer_profile_masks.is_empty() {
+        return
+    }
+    let _ = srv.hot_plugins.viewer_profile_masks.remove(left_conn_raw)
+    let target_tag = "$left_conn_raw"
+    let vkeys: Vec<u64> = []
+    let raw_keys = srv.hot_plugins.viewer_profile_masks.keys_view()
+    for i in 0..raw_keys.len() {
+        vkeys.push(raw_keys[i])
+    }
+    for i in 0..vkeys.len() {
+        let vk = vkeys[i]
+        let drop_keys: Vec<str> = []
+        if srv.hot_plugins.viewer_profile_masks.get_view(vk) is .Some(inner) {
+            let mkeys = inner.keys_view()
+            for j in 0..mkeys.len() {
+                let mk = mkeys[j]
+                if mk.starts_with("tab_sent:") || mk.starts_with("tab:") || mk.starts_with("tab_hidden:") {
+                    if inner.get_view(mk) is .Some(entry) {
+                        if entry.skin_value == target_tag {
+                            drop_keys.push(xb_api.own_str(mk))
+                        }
+                    }
+                }
+            }
+        }
+        if !drop_keys.is_empty() {
+            if srv.hot_plugins.viewer_profile_masks.remove(vk) is .Some(inner) {
+                for j in 0..drop_keys.len() {
+                    let _ = inner.remove(drop_keys[j])
+                }
+                if !inner.is_empty() {
+                    srv.hot_plugins.viewer_profile_masks.insert(vk, move inner)
+                }
+            }
+        }
+    }
+}

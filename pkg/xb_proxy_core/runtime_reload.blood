@@ -1,0 +1,885 @@
+/// Worker-safe live configuration reload, generation appliers, runtime status,
+/// and multidimensional cross-worker Prometheus metrics aggregation.
+namespace xb_proxy_core
+
+pub const MAX_PENDING_RELOADS: u64 = 64u64
+pub const MAX_RELOAD_JSON_BYTES: u64 = 1_048_576u64
+pub const MAX_RELOAD_FAVICON_BYTES: u64 = 1_048_576u64
+/// Relay traffic batches on this cadence. Lifecycle counters publish on change.
+pub const METRICS_PUBLISH_INTERVAL_MS: u64 = 250u64
+
+pub struct ReloadSnapshot {
+    pub epoch: u64
+    pub cfg: Config
+    pub perms: xb_proxy_addons.PermissionStore
+    pub skins_text: str
+    pub favicon_b64: str
+    pub ab_cfg: xb_proxy_addons.AntiBotConfig
+    pub limbo_cfg: xb_proxy_addons.LimboConfig
+    pub plhide: xb_proxy_addons.PlHideConfig
+}
+
+pub struct WorkerMetricsSnapshot {
+    pub metrics: xb_proxy_addons.ProxyMetrics
+    pub active_connections: u64
+    pub rejected_total: u64
+    pub reload_epoch: u64
+    pub publish_seq: u64
+    pub has_data: bool
+    pub is_final: bool
+}
+
+pub fn WorkerMetricsSnapshot.empty() -> WorkerMetricsSnapshot {
+    WorkerMetricsSnapshot {
+        metrics: xb_proxy_addons.ProxyMetrics.new(),
+        active_connections: 0u64,
+        rejected_total: 0u64,
+        reload_epoch: 0u64,
+        publish_seq: 0u64,
+        has_data: false,
+        is_final: false,
+    }
+}
+
+pub struct AggregatedMetrics {
+    pub metrics: xb_proxy_addons.ProxyMetrics
+    pub online_players: u64
+    pub active_connections: u64
+    pub rejected_total: u64
+    pub reload_epoch: u64
+    pub reload_failures: u64
+    pub worker_snapshots: Vec<WorkerMetricsSnapshot>
+    pub backend_players: Vec<(str, u64)>
+}
+
+priv fn sat_add_u64(a: u64, b: u64) -> u64 {
+    if b > std.u64.MAX - a {
+        std.u64.MAX
+    } else {
+        a + b
+    }
+}
+
+priv fn max_u64(a: u64, b: u64) -> u64 {
+    if a >= b { a } else { b }
+}
+
+priv fn max_metrics(a: xb_proxy_addons.ProxyMetrics, b: xb_proxy_addons.ProxyMetrics) -> xb_proxy_addons.ProxyMetrics {
+    xb_proxy_addons.ProxyMetrics {
+        connections_accepted: max_u64(a.connections_accepted, b.connections_accepted),
+        status_pings: max_u64(a.status_pings, b.status_pings),
+        logins_succeeded: max_u64(a.logins_succeeded, b.logins_succeeded),
+        logins_failed: max_u64(a.logins_failed, b.logins_failed),
+        packets_client_to_backend: max_u64(a.packets_client_to_backend, b.packets_client_to_backend),
+        packets_backend_to_client: max_u64(a.packets_backend_to_client, b.packets_backend_to_client),
+        bytes_client_to_backend: max_u64(a.bytes_client_to_backend, b.bytes_client_to_backend),
+        bytes_backend_to_client: max_u64(a.bytes_backend_to_client, b.bytes_backend_to_client),
+        backends_connected: max_u64(a.backends_connected, b.backends_connected),
+        backends_failed: max_u64(a.backends_failed, b.backends_failed),
+        packets_passthrough: max_u64(a.packets_passthrough, b.packets_passthrough),
+        packets_translated: max_u64(a.packets_translated, b.packets_translated),
+        server_switches: max_u64(a.server_switches, b.server_switches),
+        limbo_reconnect_catches: max_u64(a.limbo_reconnect_catches, b.limbo_reconnect_catches),
+        tcp_info_frames_sent: max_u64(a.tcp_info_frames_sent, b.tcp_info_frames_sent),
+        spoofed_tcp_info_dropped: max_u64(a.spoofed_tcp_info_dropped, b.spoofed_tcp_info_dropped),
+        auth_premium_logins: max_u64(a.auth_premium_logins, b.auth_premium_logins),
+        auth_cracked_logins: max_u64(a.auth_cracked_logins, b.auth_cracked_logins),
+        auth_session_resumes: max_u64(a.auth_session_resumes, b.auth_session_resumes),
+        auth_totp_challenges: max_u64(a.auth_totp_challenges, b.auth_totp_challenges),
+        auth_rejections: max_u64(a.auth_rejections, b.auth_rejections),
+        auth_bruteforce_bans: max_u64(a.auth_bruteforce_bans, b.auth_bruteforce_bans),
+        bans_login_blocked: max_u64(a.bans_login_blocked, b.bans_login_blocked),
+        mutes_messages_blocked: max_u64(a.mutes_messages_blocked, b.mutes_messages_blocked),
+    }
+}
+
+/// Compares all low-frequency lifecycle/security counters, excluding high-rate
+/// packet and byte relay counters so hot Play forwarding stays lock-free.
+pub fn discrete_metrics_eq(a: xb_proxy_addons.ProxyMetrics, b: xb_proxy_addons.ProxyMetrics) -> bool {
+    a.connections_accepted == b.connections_accepted
+        && a.status_pings == b.status_pings
+        && a.logins_succeeded == b.logins_succeeded
+        && a.logins_failed == b.logins_failed
+        && a.backends_connected == b.backends_connected
+        && a.backends_failed == b.backends_failed
+        && a.server_switches == b.server_switches
+        && a.limbo_reconnect_catches == b.limbo_reconnect_catches
+        && a.tcp_info_frames_sent == b.tcp_info_frames_sent
+        && a.spoofed_tcp_info_dropped == b.spoofed_tcp_info_dropped
+        && a.auth_premium_logins == b.auth_premium_logins
+        && a.auth_cracked_logins == b.auth_cracked_logins
+        && a.auth_session_resumes == b.auth_session_resumes
+        && a.auth_totp_challenges == b.auth_totp_challenges
+        && a.auth_rejections == b.auth_rejections
+        && a.auth_bruteforce_bans == b.auth_bruteforce_bans
+        && a.bans_login_blocked == b.bans_login_blocked
+        && a.mutes_messages_blocked == b.mutes_messages_blocked
+}
+
+priv fn metrics_eq(a: xb_proxy_addons.ProxyMetrics, b: xb_proxy_addons.ProxyMetrics) -> bool {
+    discrete_metrics_eq(a, b)
+        && a.packets_client_to_backend == b.packets_client_to_backend
+        && a.packets_backend_to_client == b.packets_backend_to_client
+        && a.bytes_client_to_backend == b.bytes_client_to_backend
+        && a.bytes_backend_to_client == b.bytes_backend_to_client
+        && a.packets_passthrough == b.packets_passthrough
+        && a.packets_translated == b.packets_translated
+}
+
+priv fn metrics_any_greater(a: xb_proxy_addons.ProxyMetrics, b: xb_proxy_addons.ProxyMetrics) -> bool {
+    a.connections_accepted > b.connections_accepted
+        || a.status_pings > b.status_pings
+        || a.logins_succeeded > b.logins_succeeded
+        || a.logins_failed > b.logins_failed
+        || a.packets_client_to_backend > b.packets_client_to_backend
+        || a.packets_backend_to_client > b.packets_backend_to_client
+        || a.bytes_client_to_backend > b.bytes_client_to_backend
+        || a.bytes_backend_to_client > b.bytes_backend_to_client
+        || a.backends_connected > b.backends_connected
+        || a.backends_failed > b.backends_failed
+        || a.packets_passthrough > b.packets_passthrough
+        || a.packets_translated > b.packets_translated
+        || a.server_switches > b.server_switches
+        || a.limbo_reconnect_catches > b.limbo_reconnect_catches
+        || a.tcp_info_frames_sent > b.tcp_info_frames_sent
+        || a.spoofed_tcp_info_dropped > b.spoofed_tcp_info_dropped
+        || a.auth_premium_logins > b.auth_premium_logins
+        || a.auth_cracked_logins > b.auth_cracked_logins
+        || a.auth_session_resumes > b.auth_session_resumes
+        || a.auth_totp_challenges > b.auth_totp_challenges
+        || a.auth_rejections > b.auth_rejections
+        || a.auth_bruteforce_bans > b.auth_bruteforce_bans
+        || a.bans_login_blocked > b.bans_login_blocked
+        || a.mutes_messages_blocked > b.mutes_messages_blocked
+}
+
+pub fn worker_metrics_snapshot_eq(a: WorkerMetricsSnapshot, b: WorkerMetricsSnapshot) -> bool {
+    a.has_data == b.has_data
+        && a.is_final == b.is_final
+        && a.active_connections == b.active_connections
+        && a.rejected_total == b.rejected_total
+        && a.reload_epoch == b.reload_epoch
+        && a.publish_seq == b.publish_seq
+        && metrics_eq(a.metrics, b.metrics)
+}
+
+/// Losslessly merges a worker snapshot into the previously recorded slot.
+/// Monotonic counters and reload epochs take the per-field maximum so delayed
+/// or partial snapshots never lose increments, while the active-connection gauge
+/// ignores stale non-final snapshots and stays pinned at 0 once finalized.
+pub fn merge_worker_snapshot(prev: WorkerMetricsSnapshot, next: WorkerMetricsSnapshot) -> WorkerMetricsSnapshot {
+    if !next.has_data {
+        return prev.clone()
+    }
+    if !prev.has_data {
+        let first_active = if next.is_final { 0u64 } else { next.active_connections }
+        return WorkerMetricsSnapshot {
+            metrics: next.metrics.clone(),
+            active_connections: first_active,
+            rejected_total: next.rejected_total,
+            reload_epoch: next.reload_epoch,
+            publish_seq: next.publish_seq,
+            has_data: true,
+            is_final: next.is_final,
+        }
+    }
+    let merged_metrics = max_metrics(prev.metrics, next.metrics)
+    let merged_rejected = max_u64(prev.rejected_total, next.rejected_total)
+    let merged_epoch = max_u64(prev.reload_epoch, next.reload_epoch)
+    let merged_seq = max_u64(prev.publish_seq, next.publish_seq)
+    let is_stale_by_seq = prev.publish_seq > 0u64 && next.publish_seq > 0u64 && next.publish_seq < prev.publish_seq
+    let is_stale_by_epoch = next.reload_epoch < prev.reload_epoch
+    let next_newer_counter = next.rejected_total > prev.rejected_total || metrics_any_greater(next.metrics, prev.metrics)
+    let prev_newer_counter = prev.rejected_total > next.rejected_total || metrics_any_greater(prev.metrics, next.metrics)
+    let is_stale_by_counters = prev_newer_counter && !next_newer_counter
+    let merged_final = prev.is_final || next.is_final
+    let merged_active = if merged_final {
+        0u64
+    } else if is_stale_by_seq || is_stale_by_epoch || is_stale_by_counters {
+        prev.active_connections
+    } else {
+        next.active_connections
+    }
+    WorkerMetricsSnapshot {
+        metrics: move merged_metrics,
+        active_connections: merged_active,
+        rejected_total: merged_rejected,
+        reload_epoch: merged_epoch,
+        publish_seq: merged_seq,
+        has_data: true,
+        is_final: merged_final,
+    }
+}
+
+priv fn add_metrics(mut dst: xb_proxy_addons.ProxyMetrics, src: xb_proxy_addons.ProxyMetrics) {
+    dst.connections_accepted = sat_add_u64(dst.connections_accepted, src.connections_accepted)
+    dst.status_pings = sat_add_u64(dst.status_pings, src.status_pings)
+    dst.logins_succeeded = sat_add_u64(dst.logins_succeeded, src.logins_succeeded)
+    dst.logins_failed = sat_add_u64(dst.logins_failed, src.logins_failed)
+    dst.packets_client_to_backend = sat_add_u64(dst.packets_client_to_backend, src.packets_client_to_backend)
+    dst.packets_backend_to_client = sat_add_u64(dst.packets_backend_to_client, src.packets_backend_to_client)
+    dst.bytes_client_to_backend = sat_add_u64(dst.bytes_client_to_backend, src.bytes_client_to_backend)
+    dst.bytes_backend_to_client = sat_add_u64(dst.bytes_backend_to_client, src.bytes_backend_to_client)
+    dst.backends_connected = sat_add_u64(dst.backends_connected, src.backends_connected)
+    dst.backends_failed = sat_add_u64(dst.backends_failed, src.backends_failed)
+    dst.packets_passthrough = sat_add_u64(dst.packets_passthrough, src.packets_passthrough)
+    dst.packets_translated = sat_add_u64(dst.packets_translated, src.packets_translated)
+    dst.server_switches = sat_add_u64(dst.server_switches, src.server_switches)
+    dst.limbo_reconnect_catches = sat_add_u64(dst.limbo_reconnect_catches, src.limbo_reconnect_catches)
+    dst.tcp_info_frames_sent = sat_add_u64(dst.tcp_info_frames_sent, src.tcp_info_frames_sent)
+    dst.spoofed_tcp_info_dropped = sat_add_u64(dst.spoofed_tcp_info_dropped, src.spoofed_tcp_info_dropped)
+    dst.auth_premium_logins = sat_add_u64(dst.auth_premium_logins, src.auth_premium_logins)
+    dst.auth_cracked_logins = sat_add_u64(dst.auth_cracked_logins, src.auth_cracked_logins)
+    dst.auth_session_resumes = sat_add_u64(dst.auth_session_resumes, src.auth_session_resumes)
+    dst.auth_totp_challenges = sat_add_u64(dst.auth_totp_challenges, src.auth_totp_challenges)
+    dst.auth_rejections = sat_add_u64(dst.auth_rejections, src.auth_rejections)
+    dst.auth_bruteforce_bans = sat_add_u64(dst.auth_bruteforce_bans, src.auth_bruteforce_bans)
+    dst.bans_login_blocked = sat_add_u64(dst.bans_login_blocked, src.bans_login_blocked)
+    dst.mutes_messages_blocked = sat_add_u64(dst.mutes_messages_blocked, src.mutes_messages_blocked)
+}
+
+priv fn sort_backend_counts(mut items: Vec<(str, u64)>) {
+    let n = items.len()
+    let i = 1u64
+    while i < n {
+        let cur_name = items[i].0.clone()
+        let cur_count = items[i].1
+        let j = i
+        while j > 0u64 {
+            let prev_name = items[j - 1u64].0.clone()
+            let prev_count = items[j - 1u64].1
+            if !(std.text.cmp(prev_name, cur_name) is .Greater) {
+                break
+            }
+            items[j] = (prev_name, prev_count)
+            j -= 1u64
+        }
+        items[j] = (cur_name, cur_count)
+        i += 1u64
+    }
+}
+
+priv fn write_reload_console(msg: str) needs { std.sys.Stdio } {
+    let line = "$msg\n"
+    let _ = try { std.sys.Stdio.write_out(line)? } catch {
+        std.sys.IoError { .. } => { std.sys.Stdio.eprintln("error: failed to write reload output") },
+    }
+}
+
+/// Queues a single reload request for the reactor loop to process outside
+/// connection iteration. Console requests pass `reply_fd = -1` or empty `player_name`.
+pub fn proxy_reload_requested(mut state: ServerState, reply_fd: i32, player_name: str) {
+    let is_console = reply_fd < 0 || player_name.trim().is_empty()
+    let entry_fd = if is_console { -1 } else { reply_fd }
+    let entry_name = if is_console { "" } else { player_name.clone() }
+    for i in 0..state.pending_reloads.len() {
+        if state.pending_reloads[i].0 == entry_fd && state.pending_reloads[i].1 == entry_name {
+            return
+        }
+    }
+    if state.pending_reloads.len() >= MAX_PENDING_RELOADS {
+        return
+    }
+    state.pending_reloads.push((entry_fd, entry_name))
+}
+
+pub fn worker_metrics_from_state(state: ServerState) -> WorkerMetricsSnapshot {
+    WorkerMetricsSnapshot {
+        metrics: state.metrics.clone(),
+        active_connections: state.firewall.active_connections(),
+        rejected_total: state.firewall.rejected_total(),
+        reload_epoch: state.reload_epoch,
+        publish_seq: 0u64,
+        has_data: true,
+        is_final: false,
+    }
+}
+
+pub fn publish_worker_metrics(state: ServerState, rt: SharedRuntime) {
+    let snap = worker_metrics_from_state(state)
+    std.sync.Shared.with_mutex(rt.hub) { h =>
+        h.record_worker_metrics(rt.worker_id, move snap)
+    }
+}
+
+/// Publishes the calling worker's snapshot only when it differs from `prev`,
+/// avoiding idle hub mutex writes while keeping batch-end updates timely.
+pub fn publish_worker_metrics_if_changed(state: ServerState, rt: SharedRuntime, prev: WorkerMetricsSnapshot) -> WorkerMetricsSnapshot {
+    let cur = worker_metrics_from_state(state)
+    if rt.worker_count > 1u64 && !worker_metrics_snapshot_eq(prev, cur) {
+        let snap_copy = cur.clone()
+        std.sync.Shared.with_mutex(rt.hub) { h =>
+            h.record_worker_metrics(rt.worker_id, move snap_copy)
+        }
+    }
+    cur
+}
+
+/// Publishes immediately when any discrete lifecycle/security counter, active
+/// connection count, rejection count, or reload epoch changed relative to `prev`.
+/// Pure Play-packet and byte relay increments are skipped here and flushed at
+/// event-batch end so packet forwarding takes no hub mutex lock.
+pub fn publish_worker_metrics_if_discrete_changed(state: ServerState, rt: SharedRuntime, prev: WorkerMetricsSnapshot) {
+    if rt.worker_count <= 1u64 {
+        return
+    }
+    if discrete_metrics_eq(prev.metrics, state.metrics)
+        && prev.active_connections == state.firewall.active_connections()
+        && prev.rejected_total == state.firewall.rejected_total()
+        && prev.reload_epoch == state.reload_epoch
+    {
+        return
+    }
+    publish_worker_metrics(state, rt)
+}
+
+pub fn publish_worker_metrics_final(state: ServerState, rt: SharedRuntime) {
+    let snap = WorkerMetricsSnapshot {
+        metrics: state.metrics.clone(),
+        active_connections: 0u64,
+        rejected_total: state.firewall.rejected_total(),
+        reload_epoch: state.reload_epoch,
+        publish_seq: 0u64,
+        has_data: true,
+        is_final: true,
+    }
+    std.sync.Shared.with_mutex(rt.hub) { h =>
+        h.record_worker_metrics(rt.worker_id, move snap)
+    }
+}
+
+pub fn snapshot_aggregated_metrics(state: ServerState, rt: SharedRuntime) -> AggregatedMetrics {
+    let self_snap = worker_metrics_from_state(state)
+    std.sync.Shared.with_mutex(rt.hub) { h =>
+        let snap_copy = self_snap.clone()
+        h.record_worker_metrics(rt.worker_id, move snap_copy)
+        h.aggregate_metrics(rt.worker_id, self_snap)
+    }
+}
+
+/// Formats live cross-worker proxy status without requiring host services or exposing secrets.
+pub fn proxy_runtime_status(state: ServerState, cfg: Config, rt: SharedRuntime, now_ms: u64) -> str {
+    let snap = snapshot_aggregated_metrics(state, rt)
+    let up_secs = if now_ms >= state.started_ms { (now_ms - state.started_ms) / 1000u64 } else { 0u64 }
+    let srv_count = cfg.backends.len()
+    let m = snap.metrics
+    "Proxy status: uptime=${up_secs}s workers=${rt.worker_count} epoch=${state.reload_epoch}/${snap.reload_epoch} reload_failures=${snap.reload_failures} servers=$srv_count players=${snap.online_players} conns=${snap.active_connections} rejected=${snap.rejected_total} protocol=${cfg.via_min_protocol}..=${cfg.via_max_protocol} auth=${cfg.auth_mode} bans=${cfg.bans_enabled} passthrough=${m.packets_passthrough} via=${m.packets_translated} switches=${m.server_switches} logins=${m.logins_succeeded} logins_failed=${m.logins_failed} bans_blk=${m.bans_login_blocked} mutes_blk=${m.mutes_messages_blocked} tcp_info=${m.tcp_info_frames_sent} limbo_catches=${m.limbo_reconnect_catches}"
+}
+
+pub fn prom_escape_label(s: str) -> str {
+    let out = ""
+    for c in s.chars() {
+        if c == '\\' {
+            out.push("\\\\")
+        } else if c == '"' {
+            out.push("\\\"")
+        } else if c == '\n' {
+            out.push("\\n")
+        } else {
+            out.push_char(c)
+        }
+    }
+    out
+}
+
+pub fn render_aggregated_prometheus(agg: AggregatedMetrics) -> str {
+    let out = agg.metrics.render_prometheus(agg.online_players, agg.active_connections, agg.rejected_total)
+    let m = agg.metrics
+    out.push("# HELP beichen_proxy_logins_failed_total Total failed or rejected client logins.\n")
+    out.push("# TYPE beichen_proxy_logins_failed_total counter\n")
+    out.push("beichen_proxy_logins_failed_total ${m.logins_failed}\n")
+    out.push("# HELP beichen_proxy_backends_connected_total Total backend login handshakes completed.\n")
+    out.push("# TYPE beichen_proxy_backends_connected_total counter\n")
+    out.push("beichen_proxy_backends_connected_total ${m.backends_connected}\n")
+    out.push("# HELP beichen_proxy_backends_failed_total Total failed backend connection attempts.\n")
+    out.push("# TYPE beichen_proxy_backends_failed_total counter\n")
+    out.push("beichen_proxy_backends_failed_total ${m.backends_failed}\n")
+    out.push("# HELP beichen_proxy_spoofed_tcp_info_dropped_total Spoofed client TCP_INFO plugin messages dropped.\n")
+    out.push("# TYPE beichen_proxy_spoofed_tcp_info_dropped_total counter\n")
+    out.push("beichen_proxy_spoofed_tcp_info_dropped_total ${m.spoofed_tcp_info_dropped}\n")
+    out.push("# HELP beichen_proxy_packets_total Total relayed packets by direction.\n")
+    out.push("# TYPE beichen_proxy_packets_total counter\n")
+    out.push("beichen_proxy_packets_total{direction=\"c2b\"} ${m.packets_client_to_backend}\n")
+    out.push("beichen_proxy_packets_total{direction=\"b2c\"} ${m.packets_backend_to_client}\n")
+    out.push("# HELP beichen_proxy_bytes_total Total relayed packet bytes by direction.\n")
+    out.push("# TYPE beichen_proxy_bytes_total counter\n")
+    out.push("beichen_proxy_bytes_total{direction=\"c2b\"} ${m.bytes_client_to_backend}\n")
+    out.push("beichen_proxy_bytes_total{direction=\"b2c\"} ${m.bytes_backend_to_client}\n")
+    out.push("# HELP beichen_proxy_reload_epoch Latest accepted live-reload configuration epoch.\n")
+    out.push("# TYPE beichen_proxy_reload_epoch gauge\n")
+    out.push("beichen_proxy_reload_epoch ${agg.reload_epoch}\n")
+    out.push("# HELP beichen_proxy_reload_failures_total Total refused or failed live-reload attempts.\n")
+    out.push("# TYPE beichen_proxy_reload_failures_total counter\n")
+    out.push("beichen_proxy_reload_failures_total ${agg.reload_failures}\n")
+    out.push("# HELP beichen_proxy_backend_players Visible Play-state players by backend server.\n")
+    out.push("# TYPE beichen_proxy_backend_players gauge\n")
+    for i in 0..agg.backend_players.len() {
+        let srv = prom_escape_label(agg.backend_players[i].0)
+        let cnt = agg.backend_players[i].1
+        out.push("beichen_proxy_backend_players{server=\"$srv\"} $cnt\n")
+    }
+    out.push("# HELP beichen_proxy_worker_active_connections Active client TCP sockets per worker.\n")
+    out.push("# TYPE beichen_proxy_worker_active_connections gauge\n")
+    for i in 0..agg.worker_snapshots.len() {
+        out.push("beichen_proxy_worker_active_connections{worker=\"$i\"} ${agg.worker_snapshots[i].active_connections}\n")
+    }
+    out.push("# HELP beichen_proxy_worker_rejected_total Connections rejected by firewall per worker.\n")
+    out.push("# TYPE beichen_proxy_worker_rejected_total counter\n")
+    for i in 0..agg.worker_snapshots.len() {
+        out.push("beichen_proxy_worker_rejected_total{worker=\"$i\"} ${agg.worker_snapshots[i].rejected_total}\n")
+    }
+    out.push("# HELP beichen_proxy_worker_reload_epoch Applied live-reload epoch per worker.\n")
+    out.push("# TYPE beichen_proxy_worker_reload_epoch gauge\n")
+    for i in 0..agg.worker_snapshots.len() {
+        out.push("beichen_proxy_worker_reload_epoch{worker=\"$i\"} ${agg.worker_snapshots[i].reload_epoch}\n")
+    }
+    out
+}
+
+pub fn render_runtime_prometheus(state: ServerState, rt: SharedRuntime) -> str {
+    render_aggregated_prometheus(snapshot_aggregated_metrics(state, rt))
+}
+
+priv fn plhide_groups_eq(
+    a: Map<str, xb_proxy_addons.PlHideGroupRule>,
+    b: Map<str, xb_proxy_addons.PlHideGroupRule>,
+) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let keys = a.keys_view()
+    for i in 0u64..keys.len() {
+        let k = keys[i]
+        let .Some(ra) = a.get_view(k) else { return false }
+        let .Some(rb) = b.get_view(k) else { return false }
+        if ra.mode != rb.mode || !str_vec_eq(ra.commands.view_of(), rb.commands.view_of()) {
+            return false
+        }
+    }
+    true
+}
+
+pub fn login_policy_eq(a: LoginPolicy, b: LoginPolicy) -> bool {
+    a.database == b.database
+        && a.authme_table == b.authme_table
+        && a.fastlogin_table == b.fastlogin_table
+        && a.auto_detect_mojang_premium == b.auto_detect_mojang_premium
+        && a.auto_register_unknown == b.auto_register_unknown
+        && a.auto_login_premium == b.auto_login_premium
+        && a.premium_uuid == b.premium_uuid
+        && a.name_change_check == b.name_change_check
+        && a.fail_closed_on_mojang_error == b.fail_closed_on_mojang_error
+        && a.sessions_enabled == b.sessions_enabled
+        && a.session_ttl_secs == b.session_ttl_secs
+        && a.auth_timeout_secs == b.auth_timeout_secs
+        && a.reminder_interval_secs == b.reminder_interval_secs
+        && a.max_login_attempts == b.max_login_attempts
+        && a.kick_on_wrong_password == b.kick_on_wrong_password
+        && a.force_single_session == b.force_single_session
+        && a.prevent_other_case == b.prevent_other_case
+        && a.max_reg_per_ip == b.max_reg_per_ip
+        && a.min_password_len == b.min_password_len
+        && a.max_password_len == b.max_password_len
+        && a.register_require_confirm == b.register_require_confirm
+        && a.registration_enabled == b.registration_enabled
+        && a.kick_non_registered == b.kick_non_registered
+        && a.switch_mode == b.switch_mode
+        && a.bruteforce_max_attempts == b.bruteforce_max_attempts
+        && a.bruteforce_window_secs == b.bruteforce_window_secs
+        && a.bruteforce_tempban_secs == b.bruteforce_tempban_secs
+        && a.mojang_request_limit_per_10m == b.mojang_request_limit_per_10m
+        && a.require_totp_for_premium == b.require_totp_for_premium
+        && a.write_hash == b.write_hash
+        && a.schema == b.schema
+        && a.rehash_on_login == b.rehash_on_login
+        && a.isolate_premium_collisions == b.isolate_premium_collisions
+        && a.registry_path == b.registry_path
+}
+
+/// Returns a safe operator-facing reason if `next` modifies any startup-only field.
+/// Never echoes credentials, DSNs, or secret material.
+pub fn startup_only_change_reason(previous: Config, next: Config) -> Option<str> {
+    if previous.bind != next.bind {
+        return .Some("bind (requires restart)")
+    }
+    if previous.data_dir != next.data_dir {
+        return .Some("data-dir (requires restart)")
+    }
+    if previous.config_dir != next.config_dir {
+        return .Some("config directory (requires restart)")
+    }
+    if previous.online_mode != next.online_mode
+        || previous.force_key_authentication != next.force_key_authentication
+    {
+        return .Some("online-mode/key authentication policy (requires restart)")
+    }
+    if previous.forwarding_mode != next.forwarding_mode
+        || previous.secret != next.secret
+        || previous.secret_file != next.secret_file
+    {
+        return .Some("forwarding mode or credentials (requires restart)")
+    }
+    if previous.haproxy_protocol != next.haproxy_protocol
+        || !str_vec_eq(previous.haproxy_trusted.view_of(), next.haproxy_trusted.view_of())
+    {
+        return .Some("haproxy trust policy (requires restart)")
+    }
+    if previous.auth_mode != next.auth_mode
+        || !login_policy_eq(previous.auth, next.auth)
+    {
+        return .Some("auth login trust policy (requires restart)")
+    }
+    if previous.bans_enabled != next.bans_enabled
+        || previous.bans_file != next.bans_file
+    {
+        return .Some("bans store settings (requires restart)")
+    }
+    if previous.telemetry_metrics_bind != next.telemetry_metrics_bind {
+        return .Some("telemetry.metrics-bind (requires restart)")
+    }
+    .None
+}
+
+pub fn validate_reload_json_object(text: str) -> bool {
+    let trimmed = text.trim()
+    if trimmed.is_empty() {
+        return true
+    }
+    if trimmed.len() > MAX_RELOAD_JSON_BYTES {
+        return false
+    }
+    let raw = std.bytes.of_str(trimmed)
+    let p = std.json.Pull.new(raw.view_of())
+    try {
+        p.enter_object()?
+        loop {
+            let key_opt = p.next_field_key()?
+            let .Some(_) = key_opt else { break }
+            p.skip_value()?
+        }
+        p.at_end()
+    } catch {
+        std.json.Bad { .. } => false,
+    }
+}
+
+priv fn reload_fs_exists(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn read_reload_bytes_checked(path: str, max_bytes: u64, label: str) -> Result<Option<Vec<u8>>, str> needs { std.sys.Fs } {
+    let bytes_res: Result<std.bytes.Bytes, std.sys.IoError> = try {
+        .Ok(std.sys.Fs.read_regular_bounded(path, max_bytes)?)
+    } catch {
+        err => .Err(err),
+    }
+    match move bytes_res {
+        .Ok(b) => .Ok(.Some(std.bytes.Bytes.into_vec(move b))),
+        .Err(err) => match err.kind {
+            .NotFound => .Ok(.None),
+            _ => .Err("$label unreadable or exceeds $max_bytes bytes"),
+        },
+    }
+}
+
+priv fn read_reload_text_checked(path: str, max_bytes: u64, label: str) -> Result<Option<str>, str> needs { std.sys.Fs } {
+    let raw_opt = read_reload_bytes_checked(path, max_bytes, label)?
+    let .Some(raw) = raw_opt else { return .Ok(.None) }
+    if raw.len() > max_bytes {
+        return .Err("$label exceeds $max_bytes bytes")
+    }
+    let text_res: Result<str, str> = try {
+        .Ok(std.text.from_utf8_slice(raw.view_of())?)
+    } catch {
+        std.Malformed { .. } => .Err("$label contains invalid UTF-8"),
+    }
+    match text_res {
+        .Ok(s) => .Ok(.Some(s)),
+        .Err(e) => .Err(e),
+    }
+}
+
+priv fn read_reload_favicon_checked(next_cfg: Config) -> Result<str, str> needs { std.sys.Fs } {
+    let path = if !next_cfg.favicon_path.is_empty() {
+        next_cfg.favicon_path.clone()
+    } else {
+        let icon_a = join_path(next_cfg.config_dir, "server-icon.png")
+        let icon_b = join_path(next_cfg.data_dir, "server-icon.png")
+        if reload_fs_exists(icon_a.clone()) {
+            icon_a
+        } else if reload_fs_exists(icon_b.clone()) {
+            icon_b
+        } else {
+            ""
+        }
+    }
+    if path.is_empty() {
+        return .Ok("")
+    }
+    let bytes_opt = read_reload_bytes_checked(path, MAX_RELOAD_FAVICON_BYTES, "server-icon.png")?
+    let .Some(bytes) = bytes_opt else { return .Ok("") }
+    if bytes.is_empty() {
+        return .Err("server-icon.png is empty")
+    }
+    .Ok(base64_encode(bytes.view_of()))
+}
+
+/// Validates `next_cfg` against `previous` and builds an immutable `ReloadSnapshot`
+/// from bounded disk files without mutating live worker state.
+pub fn build_reload_snapshot(previous: Config, next_cfg: Config) -> Result<ReloadSnapshot, str> needs { std.sys.Fs } {
+    if !next_cfg.auth_error.is_empty() {
+        return .Err("reload refused: invalid auth configuration")
+    }
+    if startup_only_change_reason(previous, next_cfg) is .Some(reason) {
+        return .Err("reload refused: cannot change startup-only setting $reason")
+    }
+    if next_cfg.backends.is_empty() || next_cfg.backend.trim().is_empty() {
+        return .Err("reload refused: no backend server configured under [servers]")
+    }
+    if next_cfg.via_min_protocol > next_cfg.via_max_protocol {
+        return .Err("reload refused: [via].min-protocol exceeds max-protocol")
+    }
+    let plhide_mode = std.text.ascii_lower_str(next_cfg.plhide_mode.trim())
+    if plhide_mode != "blacklist" && plhide_mode != "whitelist" {
+        return .Err("reload refused: unsupported [plhide].mode")
+    }
+    let plhide_mode = std.text.ascii_lower_str(next_cfg.plhide_mode.trim())
+    if plhide_mode != "blacklist" && plhide_mode != "whitelist" {
+        return .Err("reload refused: unsupported [plhide].mode")
+    }
+    let group_keys = next_cfg.plhide_groups.keys_view()
+    for gi in 0u64..group_keys.len() {
+        let gk = group_keys[gi]
+        if gk.trim().is_empty() {
+            return .Err("reload refused: empty group name under [plhide.groups]")
+        }
+        if next_cfg.plhide_groups.get_view(gk) is .Some(rule) {
+            let gmode = std.text.ascii_lower_str(rule.mode)
+            if gmode != "blacklist" && gmode != "whitelist" {
+                return .Err("reload refused: unsupported [plhide.groups.$gk].mode")
+            }
+        }
+    }
+    if next_cfg.compression_level > 9u8 {
+        return .Err("reload refused: [advanced].compression-level must be 0..=9")
+    }
+
+    let perms_text = if next_cfg.luckperms_enabled && !next_cfg.explicit_groups && !next_cfg.explicit_users {
+        let p_opt = read_reload_text_checked(join_path(next_cfg.data_dir, "permissions.json"), MAX_RELOAD_JSON_BYTES, "permissions.json")?
+        let pt = p_opt ?? ""
+        if !validate_reload_json_object(pt) {
+            return .Err("reload refused: permissions.json is not a valid JSON object")
+        }
+        pt
+    } else {
+        ""
+    }
+    let perms = configured_permissions(next_cfg, perms_text)
+
+    let skins_opt = read_reload_text_checked(join_path(next_cfg.data_dir, "skins.json"), MAX_RELOAD_JSON_BYTES, "skins.json")?
+    let skins_text = skins_opt ?? ""
+    if !validate_reload_json_object(skins_text) {
+        return .Err("reload refused: skins.json is not a valid JSON object")
+    }
+
+    let favicon_b64 = read_reload_favicon_checked(next_cfg)?
+
+    let ab_cfg = xb_proxy_addons.AntiBotConfig {
+        enabled: next_cfg.antibot_enabled,
+        max_per_ip: next_cfg.antibot_max_per_ip,
+        max_global: next_cfg.antibot_max_global,
+        connections_per_ip_per_minute: next_cfg.antibot_connections_per_minute,
+        ping_before_join: next_cfg.antibot_ping_before_join,
+        ping_ttl_secs: next_cfg.antibot_ping_ttl_secs,
+        blocked_ips: next_cfg.antibot_blocked_ips.clone(),
+    }
+    let limbo_cfg = xb_proxy_addons.LimboConfig {
+        enabled: next_cfg.limbo_enabled,
+        reconnect_on_backend_drop: next_cfg.limbo_reconnect,
+        verify_timeout_secs: next_cfg.limbo_verify_timeout_secs,
+        verify_cache_ttl_secs: next_cfg.limbo_verify_cache_ttl_secs,
+        reconnect_max_wait_secs: next_cfg.limbo_reconnect_max_wait_secs,
+        brand: next_cfg.limbo_brand.clone(),
+    }
+    let plhide = xb_proxy_addons.PlHideConfig {
+        enabled: next_cfg.plhide_enabled,
+        mode: plhide_mode,
+        commands: next_cfg.plhide_commands.clone(),
+        bypass_permission: next_cfg.plhide_bypass_permission.clone(),
+    }
+    .Ok(ReloadSnapshot {
+        epoch: 0u64,
+        cfg: next_cfg.clone(),
+        perms: move perms,
+        skins_text: skins_text,
+        favicon_b64: favicon_b64,
+        ab_cfg: move ab_cfg,
+        limbo_cfg: move limbo_cfg,
+        plhide: move plhide,
+    })
+}
+
+pub fn reload_from_disk(previous: Config) -> Result<ReloadSnapshot, str> needs { std.sys.Fs } {
+    let next_cfg = parse_reload_config(previous)?
+    build_reload_snapshot(previous, next_cfg)
+}
+
+/// Applies a validated generation snapshot locally without disconnecting clients,
+/// clearing live firewall permit/rejection counters, or touching durable moderation/sessions.
+/// Transient caches (`skins` cache/negative entries and `tcp_info_last`) are purged.
+pub fn apply_reload_snapshot(
+    mut state: ServerState,
+    mut active_cfg: Config,
+    snap: ReloadSnapshot,
+    mut tcp_info_last: Map<i32, u64>,
+) -> bool {
+    if snap.epoch == 0u64 || snap.epoch <= state.reload_epoch {
+        return false
+    }
+    let next_level = snap.cfg.compression_level
+    if next_level > 9u8 {
+        return false
+    }
+    let next_cfg = snap.cfg.clone()
+    let next_perms = snap.perms.clone()
+    let next_skins = xb_proxy_addons.SkinService.from_json(next_cfg.skins_enabled, snap.skins_text)
+    let next_ab_cfg = snap.ab_cfg.clone()
+    let next_limbo_cfg = snap.limbo_cfg.clone()
+    let next_plhide = snap.plhide.clone()
+    let next_favicon = snap.favicon_b64.clone()
+
+    active_cfg = move next_cfg
+    state.firewall.cfg = move next_ab_cfg
+    state.perms = move next_perms
+    state.skins = move next_skins
+    state.limbo.cfg = move next_limbo_cfg
+    state.plhide = move next_plhide
+    state.favicon_b64 = move next_favicon
+    // Existing streams keep their negotiated settings. New sockets use active_cfg.
+    tcp_info_last.clear()
+    state.reload_epoch = snap.epoch
+    state.policy_generation = sat_add_u64(state.policy_generation, 1u64)
+    true
+}
+
+/// Fast atomic-checked drain of cross-worker reload snapshots and `WorkerAction`s.
+/// Reload snapshots apply BEFORE peer actions so subsequent notifications/checks
+/// always observe the latest accepted permissions and configuration.
+pub fn drain_hub_and_reload(
+    mut state: ServerState,
+    mut active_cfg: Config,
+    rt: SharedRuntime,
+    mut tcp_info_last: Map<i32, u64>,
+) needs { std.sys.Poll, std.sys.Net, xb_ossl.Ossl } {
+    let cur = std.sync.Shared.with(rt.bus_version) { a => a.load(std.sync.Ordering.Acquire) }
+    if cur == state.seen_bus_version {
+        return
+    }
+    state.seen_bus_version = cur
+    let local_snap = worker_metrics_from_state(state)
+    let (actions, snap_opt): (Vec<WorkerAction>, Option<ReloadSnapshot>) = std.sync.Shared.with_mutex(rt.hub) { h =>
+        h.record_worker_metrics(rt.worker_id, move local_snap)
+        let drained = h.drain_worker(rt.worker_id)
+        let pending_snap: Option<ReloadSnapshot> = if h.reload_epoch > state.reload_epoch {
+            h.reload_snapshot.clone()
+        } else {
+            .None
+        }
+        (move drained, move pending_snap)
+    }
+    if snap_opt is .Some(snap) {
+        if apply_reload_snapshot(mut state, mut active_cfg, snap, mut tcp_info_last) {
+            publish_worker_metrics(state, rt)
+        }
+    }
+    for i in 0..actions.len() {
+        match actions[i] {
+            .KickPlayer { target, reason } => {
+                let _ = kick_player(mut state, target, reason)
+            },
+            .KickIp { ip, reason } => {
+                let _ = kick_ip(mut state, ip, reason)
+            },
+            .NotifyPlayer { target, message } => {
+                let _ = notify_player_by_name(mut state, target, message)
+            },
+            .NotifyStaff { perm, message } => {
+                notify_staff(mut state, perm, message)
+            },
+            .Broadcast { message } => {
+                broadcast_chat(mut state, message)
+            },
+            .Stop => {
+                state.stop = true
+            },
+        }
+    }
+}
+
+/// Sends a reload outcome only to the console or the exact `(fd, username)` requester
+/// in Play state, guarding against FD reuse and disconnects.
+pub fn deliver_reload_reply(
+    mut state: ServerState,
+    reply_fd: i32,
+    expected_name: str,
+    msg: str,
+) -> bool needs { std.sys.Stdio, std.sys.Poll, std.sys.Net, xb_ossl.Ossl } {
+    if reply_fd < 0 || expected_name.is_empty() {
+        write_reload_console(msg)
+        return true
+    }
+    let held = state.conns.remove(reply_fd)
+    let .Some(conn_val) = held else { return false }
+    let c = conn_val
+    if c.closing || c.phase != Phase.Play || c.username != expected_name {
+        state.conns.insert(reply_fd, move c)
+        return false
+    }
+    let _ = send_system_chat_mapped(state, mut c, msg)
+    if c.outbox.len() > 0 {
+        if !flush_outbox(reply_fd, mut c.outbox) {
+            c.closing = true
+        }
+    }
+    let _ = watch_token(mut state.poll, reply_fd, reply_fd.to_u64() + 1, client_interest(c))
+    state.conns.insert(reply_fd, move c)
+    true
+}
+
+/// Processes queued reload requests strictly outside connection iteration.
+/// On failure, the last accepted config and epoch stay intact and each requester
+/// receives the refusal reason; on success, an immutable snapshot is published
+/// to all workers via `SharedRuntime.hub` and bus wake before local replies.
+pub fn process_pending_reloads(
+    mut state: ServerState,
+    mut active_cfg: Config,
+    rt: SharedRuntime,
+    mut tcp_info_last: Map<i32, u64>,
+) needs { std.sys.Fs, std.sys.Stdio, std.sys.Poll, std.sys.Net, xb_ossl.Ossl } {
+    if state.pending_reloads.is_empty() {
+        return
+    }
+    let reqs = std.mem.take(mut state.pending_reloads)
+    let outcome = reload_from_disk(active_cfg)
+    let reply_msg = match move outcome {
+        .Ok(snap) => {
+            let local_snap = snap.clone()
+            let next_epoch = publish_reload_snapshot_shared(rt, move snap)
+            local_snap.epoch = next_epoch
+            let _ = apply_reload_snapshot(mut state, mut active_cfg, local_snap, mut tcp_info_last)
+            publish_worker_metrics(state, rt)
+            "Proxy config reloaded (epoch ${state.reload_epoch}, workers=${rt.worker_count})."
+        },
+        .Err(reason) => {
+            record_reload_failure_shared(rt)
+            "Reload refused (kept epoch ${state.reload_epoch}): $reason"
+        },
+    }
+    for i in 0..reqs.len() {
+        let _ = deliver_reload_reply(mut state, reqs[i].0, reqs[i].1, reply_msg)
+    }
+}

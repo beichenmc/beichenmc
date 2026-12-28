@@ -1,0 +1,629 @@
+/// Generic unit tests for tree placement, canopy geometry, clearance bounds,
+/// Java `HashSet` ordering, `betweenClosed`, decorators, shortest-path leaf
+/// distances across overlaps, vine shape updates, and fallen trees.
+/// Pure package tests (`caps: []`).
+namespace xb_worldgen
+
+priv fn tc_flat_region(surface_y: i32) -> Region3x3 {
+    let resolver = BlockStateResolver.from_fallback(move WorldgenBlocks.default_fallback())
+    let r = Region3x3.empty(0, 0, .Overworld, BIOME_FOREST, move resolver)
+    loop (cz: i32 = -16) {
+        if cz >= 32 { break }
+        loop (cx: i32 = -16) {
+            if cx >= 32 { break }
+            let _ = r.set_block(cx, surface_y, cz, r.resolver.blocks.grass_block)
+            let _ = r.set_block(cx, surface_y - 1, cz, r.resolver.blocks.dirt)
+            continue(cx + 1)
+        }
+        continue(cz + 1)
+    }
+    r.recompute_all_heightmaps()
+    r
+}
+
+priv fn tc_dark_oak_config(
+    r: Region3x3,
+    mut int_arena: IntProviderArena,
+    mut state_arena: StateProviderArena,
+    decorators: Vec<TreeDecoratorDef>,
+) -> TreeConfigDef {
+    let tp = state_arena.push_simple(r.resolver.dark_oak_log)
+    let fp = state_arena.push_simple(r.resolver.dark_oak_leaves)
+    let bp = state_arena.push_simple(r.resolver.blocks.dirt)
+    TreeConfigDef {
+        trunk_provider_idx: tp,
+        foliage_provider_idx: fp,
+        below_trunk_provider_idx: bp,
+        has_root_placer: false,
+        root_provider_idx: bp,
+        trunk: TrunkPlacerDef {
+            kind: .DarkOak,
+            base_height: 6,
+            height_rand_a: 0,
+            height_rand_b: 0,
+            extra_int_a: 0,
+            extra_int_b: 0,
+            bend_chance: 0.0f32,
+        },
+        foliage: FoliagePlacerDef {
+            kind: .DarkOak,
+            radius_ip: int_arena.push_const(0),
+            offset_ip: int_arena.push_const(0),
+            height: 4,
+            crown_height_ip: int_arena.push_const(0),
+            hanging_leaves_chance: 0.0f32,
+            corner_hole_chance: 0.0f32,
+        },
+        decorators: decorators.clone(),
+        ignore_vines: true,
+    }
+}
+
+test "java hash set order matches trunk, 3x3x3, resize, duplicates, and treeified bins" {
+    let trunk_in = [
+        xb_math.BlockPos.new(12, 63, 4),
+        xb_math.BlockPos.new(12, 64, 4),
+        xb_math.BlockPos.new(12, 65, 4),
+        xb_math.BlockPos.new(12, 66, 4),
+        xb_math.BlockPos.new(12, 67, 4),
+        xb_math.BlockPos.new(6, 63, 2),
+    ]
+    let trunk_want = [
+        xb_math.BlockPos.new(12, 64, 4),
+        xb_math.BlockPos.new(12, 63, 4),
+        xb_math.BlockPos.new(6, 63, 2),
+        xb_math.BlockPos.new(12, 67, 4),
+        xb_math.BlockPos.new(12, 66, 4),
+        xb_math.BlockPos.new(12, 65, 4),
+    ]
+    let trunk_got = td_hash_set_order(trunk_in)
+    assert(trunk_got.len() == trunk_want.len())
+    for i in 0u64..trunk_want.len() {
+        assert(trunk_got[i] == trunk_want[i])
+    }
+
+    let dup_in = [
+        xb_math.BlockPos.new(12, 63, 4),
+        xb_math.BlockPos.new(12, 64, 4),
+        xb_math.BlockPos.new(12, 63, 4),
+    ]
+    let dup_got = td_hash_set_order(dup_in)
+    assert(dup_got.len() == 2u64)
+    assert(dup_got[0] == xb_math.BlockPos.new(12, 64, 4))
+    assert(dup_got[1] == xb_math.BlockPos.new(12, 63, 4))
+
+    let grid_in: Vec<xb_math.BlockPos> = []
+    for i in 0i32..9i32 {
+        grid_in.push(xb_math.BlockPos.new(1 + (i % 3), 64 + (i / 3), 1))
+    }
+    let grid_want = [
+        xb_math.BlockPos.new(1, 66, 1),
+        xb_math.BlockPos.new(1, 65, 1),
+        xb_math.BlockPos.new(2, 66, 1),
+        xb_math.BlockPos.new(1, 64, 1),
+        xb_math.BlockPos.new(2, 65, 1),
+        xb_math.BlockPos.new(3, 66, 1),
+        xb_math.BlockPos.new(2, 64, 1),
+        xb_math.BlockPos.new(3, 65, 1),
+        xb_math.BlockPos.new(3, 64, 1),
+    ]
+    let grid_got = td_hash_set_order(grid_in)
+    assert(grid_got.len() == 9u64)
+    for i in 0u64..9u64 {
+        assert(grid_got[i] == grid_want[i])
+    }
+
+    let resize_in = [
+        xb_math.BlockPos.new(12, 63, 4), xb_math.BlockPos.new(12, 64, 4),
+        xb_math.BlockPos.new(12, 65, 4), xb_math.BlockPos.new(12, 66, 4),
+        xb_math.BlockPos.new(12, 67, 4), xb_math.BlockPos.new(6, 63, 2),
+        xb_math.BlockPos.new(6, 64, 2), xb_math.BlockPos.new(6, 65, 2),
+        xb_math.BlockPos.new(6, 66, 2), xb_math.BlockPos.new(13, 63, 0),
+        xb_math.BlockPos.new(13, 64, 0), xb_math.BlockPos.new(13, 65, 0),
+        xb_math.BlockPos.new(13, 66, 0), xb_math.BlockPos.new(13, 67, 0),
+        xb_math.BlockPos.new(6, 63, 7), xb_math.BlockPos.new(6, 64, 7),
+        xb_math.BlockPos.new(6, 65, 7), xb_math.BlockPos.new(6, 66, 7),
+        xb_math.BlockPos.new(6, 67, 7), xb_math.BlockPos.new(6, 68, 7),
+    ]
+    let resize_want = [
+        xb_math.BlockPos.new(6, 66, 2), xb_math.BlockPos.new(6, 65, 2),
+        xb_math.BlockPos.new(6, 64, 2), xb_math.BlockPos.new(6, 63, 2),
+        xb_math.BlockPos.new(6, 68, 7), xb_math.BlockPos.new(13, 67, 0),
+        xb_math.BlockPos.new(6, 67, 7), xb_math.BlockPos.new(13, 66, 0),
+        xb_math.BlockPos.new(6, 66, 7), xb_math.BlockPos.new(13, 65, 0),
+        xb_math.BlockPos.new(6, 65, 7), xb_math.BlockPos.new(12, 67, 4),
+        xb_math.BlockPos.new(13, 64, 0), xb_math.BlockPos.new(6, 64, 7),
+        xb_math.BlockPos.new(12, 66, 4), xb_math.BlockPos.new(13, 63, 0),
+        xb_math.BlockPos.new(6, 63, 7), xb_math.BlockPos.new(12, 65, 4),
+        xb_math.BlockPos.new(12, 64, 4), xb_math.BlockPos.new(12, 63, 4),
+    ]
+    let resize_got = td_hash_set_order(resize_in)
+    assert(resize_got.len() == resize_want.len())
+    for i in 0u64..resize_want.len() {
+        assert(resize_got[i] == resize_want[i])
+    }
+
+    // Treeified bucket path (300 items sharing low 6 spread bits).
+    let tree_in: Vec<xb_math.BlockPos> = []
+    for i in 0i32..300i32 {
+        tree_in.push(xb_math.BlockPos.new(64 * i - 9600, 0, 0))
+    }
+    let tree_got = td_hash_set_order(tree_in)
+    assert(tree_got.len() == 300u64)
+}
+
+test "between closed walks x fastest then y then z and stable y sort preserves order" {
+    let cells = td_between_closed(xb_math.BlockPos.new(0, 0, 0), xb_math.BlockPos.new(1, 1, 1))
+    let want = [
+        xb_math.BlockPos.new(0, 0, 0),
+        xb_math.BlockPos.new(1, 0, 0),
+        xb_math.BlockPos.new(0, 1, 0),
+        xb_math.BlockPos.new(1, 1, 0),
+        xb_math.BlockPos.new(0, 0, 1),
+        xb_math.BlockPos.new(1, 0, 1),
+        xb_math.BlockPos.new(0, 1, 1),
+        xb_math.BlockPos.new(1, 1, 1),
+    ]
+    assert(cells.len() == want.len())
+    for i in 0u64..want.len() {
+        assert(cells[i] == want[i])
+    }
+
+    let same_y: Vec<xb_math.BlockPos> = []
+    for z in 0i32..18i32 {
+        same_y.push(xb_math.BlockPos.new(0, 70, z))
+    }
+    let sorted = td_sorted_by_y(same_y)
+    assert(sorted.len() == 18u64)
+    assert(sorted[0] == xb_math.BlockPos.new(0, 70, 6))
+    assert(sorted[12] == xb_math.BlockPos.new(0, 70, 0))
+    assert(sorted[17] == xb_math.BlockPos.new(0, 70, 5))
+}
+
+test "fancy trunk math matches reference bit patterns" {
+    for h in 3i32..=40i32 {
+        assert(ft_fancy_clusters_per_y(h) == 1)
+    }
+    let g7: [i32; 8] = [-1082130432, -1082130432, -1082130432, 1071494103, 1071494103, 1070228162, 1067238513, 0]
+    for y in 0u64..8u64 {
+        let got = ft_fancy_tree_shape(7, y.to_i32()).to_f32().to_bits().cast_signed()
+        assert(got == g7[y])
+    }
+    let r_got = ft_fancy_cluster_radius(3.0, std.f32.from_bits(1039980254u32)).to_bits()
+    assert(r_got == 4608778359872436568u64)
+    let a_got = ft_fancy_cluster_angle(std.f32.from_bits(1039980254u32)).to_bits()
+    assert(a_got == 4605162116020928628u64)
+    assert(ft_fancy_cluster_angle(0.0f32).to_bits() == 0u64)
+}
+
+test "dark oak clearance is symmetric without plus-one halo bias and respects ignore_vines" {
+    let r = tc_flat_region(64)
+    let ia = IntProviderArena.new()
+    let sa = StateProviderArena.new()
+    let cfg = tc_dark_oak_config(r, mut ia, mut sa, [])
+    // Blocker at x+3 (outside symmetric [-2..=2] canopy clearance, inside old biased [-2..=3]).
+    let _ = r.set_block(11, 70, 8, r.resolver.blocks.stone)
+    assert(ft_check_tree_clearance(r, xb_math.BlockPos.new(8, 65, 8), cfg.trunk, 6, true, false))
+    // Blocker inside symmetric [-2..=2] at top rejects clearance.
+    let _ = r.set_block(10, 70, 8, r.resolver.blocks.stone)
+    assert(!ft_check_tree_clearance(r, xb_math.BlockPos.new(8, 65, 8), cfg.trunk, 6, true, false))
+    let _ = r.set_block(10, 70, 8, r.resolver.blocks.air)
+    // Blocker at dy = check_h - 2 (upper_limit = 1) with dx = 2 is outside middle_size = 1.
+    let _ = r.set_block(10, 69, 8, r.resolver.blocks.stone)
+    assert(ft_check_tree_clearance(r, xb_math.BlockPos.new(8, 65, 8), cfg.trunk, 6, true, false))
+    let _ = r.set_block(10, 69, 8, r.resolver.blocks.air)
+    // Vine inside clearance passes when ignore_vines=true and fails when ignore_vines=false.
+    let _ = r.set_block(9, 68, 8, r.resolver.vine)
+    assert(ft_check_tree_clearance(r, xb_math.BlockPos.new(8, 65, 8), cfg.trunk, 6, true, false))
+    assert(!ft_check_tree_clearance(r, xb_math.BlockPos.new(8, 65, 8), cfg.trunk, 6, false, false))
+}
+
+test "dark oak places full canopy and leaf_litter decorator runs full rng budget" {
+    let r1 = tc_flat_region(64)
+    let r2 = tc_flat_region(64)
+    let ia1 = IntProviderArena.new()
+    let sa1 = StateProviderArena.new()
+    let cfg1 = tc_dark_oak_config(r1, mut ia1, mut sa1, [])
+    let rng1 = xb_rng.WorldgenRandom.new(xb_rng.RandomSource.xoroshiro(777))
+    assert(place_tree_feature(mut r1, xb_math.BlockPos.new(8, 65, 8), cfg1, ia1, sa1, mut rng1))
+    let leaf_count: u64 = 0u64
+    let log_count: u64 = 0u64
+    loop (wy: i32 = 65) {
+        if wy > 74 { break }
+        loop (wz: i32 = 3) {
+            if wz > 14 { break }
+            loop (wx: i32 = 3) {
+                if wx > 14 { break }
+                let st = r1.get_block(wx, wy, wz)
+                if r1.is_leaf_state(st) { leaf_count += 1u64 }
+                if td_is_log_state(r1, st) { log_count += 1u64 }
+                continue(wx + 1)
+            }
+            continue(wz + 1)
+        }
+        continue(wy + 1)
+    }
+    assert(log_count >= 24u64)
+    assert(leaf_count >= 100u64)
+    // Below-trunk grass converted to dirt.
+    assert(r1.get_block(8, 64, 8) == r1.resolver.blocks.dirt)
+    assert(r1.get_block(9, 64, 9) == r1.resolver.blocks.dirt)
+
+    let ia2 = IntProviderArena.new()
+    let sa2 = StateProviderArena.new()
+    let lit_prov = sa2.push_simple(r2.resolver.podzol)
+    let decs: Vec<TreeDecoratorDef> = [TreeDecoratorDef { kind: .PlaceOnGround, probability: 1.0f32, provider_idx: lit_prov }]
+    let cfg2 = tc_dark_oak_config(r2, mut ia2, mut sa2, decs)
+    let rng2 = xb_rng.WorldgenRandom.new(xb_rng.RandomSource.xoroshiro(777))
+    assert(place_tree_feature(mut r2, xb_math.BlockPos.new(8, 65, 8), cfg2, ia2, sa2, mut rng2))
+    // Default PlaceOnGround performs 128 tries * 3 nextInt draws = >=384 more draws than undecorated.
+    assert(rng2.count >= rng1.count + 384)
+}
+
+test "dark oak signed corner skip and poplar rhombus shuffle" {
+    let r = tc_flat_region(64)
+    let sa = StateProviderArena.new()
+    let fp = sa.push_simple(r.resolver.dark_oak_leaves)
+    let rng = xb_rng.WorldgenRandom.new(xb_rng.RandomSource.xoroshiro(99))
+    let leaves: Vec<xb_math.BlockPos> = []
+    let empty_tags = BlockTagTable.empty()
+    let empty_bs: Vec<BlockSetDef> = []
+    let empty_bss: Vec<u32> = []
+    ft_place_leaves_row_kind(mut r, .DarkOak, 8, 70, 8, 3, 0, true, fp, sa, 0.0f32, 0.0f32, mut rng, false, empty_tags, ft_tree_tag_ids_empty(), empty_bs, empty_bss, mut leaves)
+    // 8x8 = 64 cells minus 9 signed corners ({-3, 3, 4} x {-3, 3, 4}) = 55 leaves.
+    assert(leaves.len() == 55u64)
+
+    let r2 = tc_flat_region(64)
+    let ia2 = IntProviderArena.new()
+    let sa2 = StateProviderArena.new()
+    let tp2 = sa2.push_simple(r2.resolver.blocks.birch_log)
+    let fp2 = sa2.push_simple(r2.resolver.blocks.birch_leaves)
+    let bp2 = sa2.push_simple(r2.resolver.blocks.dirt)
+    let pop_cfg = TreeConfigDef {
+        trunk_provider_idx: tp2,
+        foliage_provider_idx: fp2,
+        below_trunk_provider_idx: bp2,
+        has_root_placer: false,
+        root_provider_idx: bp2,
+        trunk: TrunkPlacerDef {
+            kind: .Poplar,
+            base_height: 8,
+            height_rand_a: 0,
+            height_rand_b: 0,
+            extra_int_a: 2,
+            extra_int_b: 2,
+            bend_chance: 0.0f32,
+        },
+        foliage: FoliagePlacerDef {
+            kind: .Poplar,
+            radius_ip: ia2.push_const(4),
+            offset_ip: ia2.push_const(0),
+            height: 6,
+            crown_height_ip: ia2.push_const(0),
+            hanging_leaves_chance: 0.0f32,
+            corner_hole_chance: 0.2f32,
+        },
+        decorators: [],
+        ignore_vines: true,
+    }
+    let rng2 = xb_rng.WorldgenRandom.new(xb_rng.RandomSource.xoroshiro(123))
+    assert(place_tree_feature(mut r2, xb_math.BlockPos.new(8, 65, 8), pop_cfg, ia2, sa2, mut rng2))
+    assert(rng2.count > 40)
+
+    // A branch plane below the first log must not be clamped up onto that log.
+    pop_cfg.trunk.extra_int_a = pop_cfg.trunk.base_height
+    let short = tc_flat_region(64)
+    assert(place_tree_feature(mut short, xb_math.BlockPos.new(8, 65, 8), pop_cfg, ia2, sa2, mut rng2))
+    for h in 0i32..4i32 {
+        let (dx, dz) = td_dir_step_xz(h)
+        assert(!td_is_log_state(short, short.get_block(8 + dx, 65, 8 + dz)))
+    }
+}
+
+test "cherry hanging leaves use perimeter edges and distance bound" {
+    let r = tc_flat_region(64)
+    let ia = IntProviderArena.new()
+    let sa = StateProviderArena.new()
+    let tp = sa.push_simple(r.resolver.cherry_log)
+    let fp = sa.push_simple(r.resolver.cherry_leaves)
+    let bp = sa.push_simple(r.resolver.blocks.dirt)
+    let cfg = TreeConfigDef {
+        trunk_provider_idx: tp,
+        foliage_provider_idx: fp,
+        below_trunk_provider_idx: bp,
+        has_root_placer: false,
+        root_provider_idx: bp,
+        trunk: TrunkPlacerDef {
+            kind: .Cherry,
+            base_height: 7,
+            height_rand_a: 0,
+            height_rand_b: 0,
+            extra_int_a: 0,
+            extra_int_b: 2,
+            bend_chance: 0.0f32,
+        },
+        foliage: FoliagePlacerDef {
+            kind: .Cherry,
+            radius_ip: ia.push_const(4),
+            offset_ip: ia.push_const(0),
+            height: 5,
+            crown_height_ip: ia.push_const(0),
+            hanging_leaves_chance: 1.0f32,
+            corner_hole_chance: 0.0f32,
+        },
+        decorators: [],
+        ignore_vines: true,
+    }
+    let rng = xb_rng.WorldgenRandom.new(xb_rng.RandomSource.xoroshiro(55))
+    assert(place_tree_feature(mut r, xb_math.BlockPos.new(8, 65, 8), cfg, ia, sa, mut rng))
+
+    // Isolate one canopy so another branch cannot cover its hanging tips.
+    cfg.trunk.kind = .Straight
+    cfg.foliage_provider_idx = sa.push_simple(r.resolver.blocks.oak_leaves)
+    for extend in 0i32..2i32 {
+        cfg.foliage.hanging_leaves_extension_chance = extend.to_f32()
+        let single = tc_flat_region(64)
+        let stream = xb_rng.WorldgenRandom.new(xb_rng.RandomSource.xoroshiro(55))
+        assert(place_tree_feature(mut single, xb_math.BlockPos.new(8, 65, 8), cfg, ia, sa, mut stream))
+        // At radius three only the outer row can contribute hanging leaves.
+        assert(single.is_leaf_state(single.get_block(11, 70, 8)))
+        assert(single.is_leaf_state(single.get_block(11, 69, 8)) == (extend == 1))
+        assert(!single.is_leaf_state(single.get_block(11, 69, 10)))
+    }
+}
+
+test "megapine samples crown_height once before leaf_radius" {
+    let r = tc_flat_region(64)
+    let ia = IntProviderArena.new()
+    let sa = StateProviderArena.new()
+    let tp = sa.push_simple(r.resolver.blocks.spruce_log)
+    let fp = sa.push_simple(r.resolver.blocks.spruce_leaves)
+    let bp = sa.push_simple(r.resolver.blocks.dirt)
+    let crown_ip = ia.push_uniform(3, 7)
+    let cfg = TreeConfigDef {
+        trunk_provider_idx: tp,
+        foliage_provider_idx: fp,
+        below_trunk_provider_idx: bp,
+        has_root_placer: false,
+        root_provider_idx: bp,
+        trunk: TrunkPlacerDef {
+            kind: .Straight,
+            base_height: 10,
+            height_rand_a: 0,
+            height_rand_b: 0,
+            extra_int_a: 0,
+            extra_int_b: 0,
+            bend_chance: 0.0f32,
+        },
+        foliage: FoliagePlacerDef {
+            kind: .MegaPine,
+            radius_ip: ia.push_const(0),
+            offset_ip: ia.push_const(0),
+            height: 0,
+            crown_height_ip: crown_ip,
+            hanging_leaves_chance: 0.0f32,
+            corner_hole_chance: 0.0f32,
+        },
+        decorators: [],
+        ignore_vines: true,
+    }
+    let rng = xb_rng.WorldgenRandom.new(xb_rng.RandomSource.xoroshiro(19))
+    assert(place_tree_feature(mut r, xb_math.BlockPos.new(8, 65, 8), cfg, ia, sa, mut rng))
+    // Exactly 2 height draws + 1 crown_height draw (never re-sampled inside ft_place_foliage).
+    assert(rng.count == 3)
+}
+
+test "overlap leaf distance keeps shortest path and fallen tree follows horizontal plane" {
+    let has_blocks = provide { std.sys.SystemFs } {
+        (try { std.sys.Fs.exists(std.path.join("vanilla-data", "data/blocks.json"))? } catch { std.sys.IoError { .. } => false })
+    }
+    if has_blocks {
+        let reg = provide { std.sys.SystemFs } {
+            xb_data.BlockRegistry.load("vanilla-data") catch {
+                xb_data.DataError.Io { .. } => { assert(false); return },
+                xb_data.DataError.Malformed { .. } => { assert(false); return },
+                xb_data.DataError.MissingField { .. } => { assert(false); return },
+                xb_data.DataError.InvalidSchema { .. } => { assert(false); return },
+                xb_data.DataError.NotFound { .. } => { assert(false); return },
+            }
+        }
+        let resolver = BlockStateResolver.from_registry(reg)
+        let r = Region3x3.empty(0, 0, .Overworld, BIOME_FOREST, move resolver)
+        let log = r.resolver.mangrove_log
+        let leaf = r.resolver.mangrove_leaves
+        let _ = r.set_block(0, 65, 0, log)
+        let _ = r.set_block(1, 65, 0, log)
+        let _ = r.set_block(0, 66, 0, leaf)
+        let _ = r.set_block(1, 66, 0, leaf)
+        let _ = r.set_block(0, 67, 0, leaf)
+        let _ = r.set_block(1, 67, 0, leaf)
+        let logs = [xb_math.BlockPos.new(0, 65, 0), xb_math.BlockPos.new(1, 65, 0)]
+        let leaves = [
+            xb_math.BlockPos.new(0, 66, 0), xb_math.BlockPos.new(1, 66, 0),
+            xb_math.BlockPos.new(0, 67, 0), xb_math.BlockPos.new(1, 67, 0),
+        ]
+        td_update_tree_leaves(mut r, logs, leaves, [], [], false)
+        assert(td_optional_distance_at(r, r.get_block(0, 66, 0)) == 1)
+        assert(td_optional_distance_at(r, r.get_block(1, 66, 0)) == 1)
+        assert(td_optional_distance_at(r, r.get_block(0, 67, 0)) == 2)
+        assert(td_optional_distance_at(r, r.get_block(1, 67, 0)) == 2)
+        // Log overwritten by a decoration still seeds distance=0 to neighboring leaves.
+        let _ = r.set_block(10, 65, 10, r.resolver.creaking_heart)
+        let _ = r.set_block(10, 66, 10, leaf)
+        td_update_tree_leaves(
+            mut r,
+            [xb_math.BlockPos.new(10, 65, 10)],
+            [xb_math.BlockPos.new(10, 66, 10)],
+            [xb_math.BlockPos.new(10, 65, 10)],
+            [], false,
+        )
+        assert(td_optional_distance_at(r, r.get_block(10, 66, 10)) == 1)
+    }
+
+    let r_f = tc_flat_region(64)
+    let ia = IntProviderArena.new()
+    let sa = StateProviderArena.new()
+    let tp = sa.push_simple(r_f.resolver.blocks.oak_log)
+    let len_ip = ia.push_const(6)
+    let rng = xb_rng.WorldgenRandom.new(xb_rng.RandomSource.xoroshiro(31))
+    assert(place_fallen_tree_feature(mut r_f, xb_math.BlockPos.new(8, 65, 8), tp, len_ip, ia, sa, mut rng))
+    assert(r_f.get_block(8, 65, 8) == r_f.resolver.blocks.oak_log)
+}
+
+test "decorators consume expected rng draws for vines, beehive, alter_ground, and creaking_heart" {
+    let r = tc_flat_region(64)
+    let sa = StateProviderArena.new()
+    let podzol_prov = sa.push_simple(r.resolver.podzol)
+    let logs = [
+        xb_math.BlockPos.new(8, 65, 8),
+        xb_math.BlockPos.new(8, 66, 8),
+        xb_math.BlockPos.new(8, 67, 8),
+    ]
+    let leaves = [xb_math.BlockPos.new(8, 68, 8)]
+    for i in 0u64..logs.len() {
+        let p = logs[i]
+        let _ = r.set_block(p.x, p.y, p.z, r.resolver.blocks.oak_log)
+    }
+    let _ = r.set_block(8, 68, 8, r.resolver.blocks.oak_leaves)
+
+    let rng_v = xb_rng.WorldgenRandom.new(xb_rng.RandomSource.xoroshiro(11))
+    let (v_decs, has_vines) = td_apply_tree_decorators(
+        mut r,
+        [TreeDecoratorDef { kind: .TrunkVine, probability: 1.0f32, provider_idx: podzol_prov }],
+        sa, logs, leaves, [], mut rng_v,
+    )
+    assert(has_vines)
+    // 3 logs * 4 horizontal faces = 12 draws.
+    assert(rng_v.count == 12)
+    let _ = v_decs
+
+    let r_h = tc_flat_region(64)
+    for i in 0u64..logs.len() {
+        let p = logs[i]
+        let _ = r_h.set_block(p.x, p.y, p.z, r_h.resolver.blocks.oak_log)
+    }
+    let _ = r_h.set_block(8, 68, 8, r_h.resolver.blocks.oak_leaves)
+    let rng_h = xb_rng.WorldgenRandom.new(xb_rng.RandomSource.xoroshiro(23))
+    let (h_decs, h_vines) = td_apply_tree_decorators(
+        mut r_h,
+        [TreeDecoratorDef { kind: .Beehive, probability: 1.0f32, provider_idx: podzol_prov }],
+        sa, logs, leaves, [], mut rng_h,
+    )
+    assert(!h_vines)
+    assert(h_decs.len() == 1u64)
+    assert(rng_h.count >= 4)
+
+    let r_a = tc_flat_region(64)
+    let rng_a = xb_rng.WorldgenRandom.new(xb_rng.RandomSource.xoroshiro(29))
+    let _ = td_apply_tree_decorators(
+        mut r_a,
+        [TreeDecoratorDef { kind: .AlterGround, probability: 1.0f32, provider_idx: podzol_prov }],
+        sa, logs, leaves, [], mut rng_a,
+    )
+    // 5 perimeter samples drawn for the lowest trunk position.
+    assert(rng_a.count == 5)
+}
+
+test "leave vine precedes place on ground and vine face updates preserve supported sides" {
+    let r = tc_flat_region(64)
+    let sa = StateProviderArena.new()
+    let litter_prov = sa.push_simple(r.resolver.podzol)
+    let _ = r.set_block(8, 65, 8, r.resolver.blocks.oak_log)
+    let _ = r.set_block(7, 66, 8, r.resolver.blocks.oak_leaves)
+    let logs = [xb_math.BlockPos.new(8, 65, 8)]
+    let leaves = [xb_math.BlockPos.new(7, 66, 8)]
+    let decs: Vec<TreeDecoratorDef> = [
+        TreeDecoratorDef { kind: .LeaveVine, probability: 1.0f32, provider_idx: litter_prov },
+        TreeDecoratorDef { kind: .PlaceOnGround, probability: 1.0f32, provider_idx: litter_prov },
+    ]
+    let rng = xb_rng.WorldgenRandom.new(xb_rng.RandomSource.xoroshiro(17))
+    let (placed, has_vines) = td_apply_tree_decorators(mut r, decs, sa, logs, leaves, [], mut rng)
+    assert(has_vines)
+    assert(!placed.is_empty())
+    assert(r.get_block(8, 65, 8) == r.resolver.blocks.oak_log)
+
+    // With full registry, verify vine shape updates keep supported faces and drop unsupported ones,
+    // and AlterGround recognizes pale_moss_block / muddy_mangrove_roots.
+    let has_blocks = provide { std.sys.SystemFs } {
+        (try { std.sys.Fs.exists(std.path.join("vanilla-data", "data/blocks.json"))? } catch { std.sys.IoError { .. } => false })
+    }
+    if has_blocks {
+        let reg = provide { std.sys.SystemFs } {
+            xb_data.BlockRegistry.load("vanilla-data") catch {
+                xb_data.DataError.Io { .. } => { assert(false); return },
+                xb_data.DataError.Malformed { .. } => { assert(false); return },
+                xb_data.DataError.MissingField { .. } => { assert(false); return },
+                xb_data.DataError.InvalidSchema { .. } => { assert(false); return },
+                xb_data.DataError.NotFound { .. } => { assert(false); return },
+            }
+        }
+        let resolver = BlockStateResolver.from_registry(reg)
+        let rr = Region3x3.empty(0, 0, .Overworld, BIOME_DARK_FOREST, move resolver)
+        let pale_moss = rr.resolver.resolve("minecraft:pale_moss_block")
+        let muddy_roots = rr.resolver.resolve("minecraft:muddy_mangrove_roots")
+        assert(td_is_alter_ground_target(rr, pale_moss))
+        assert(td_is_alter_ground_target(rr, muddy_roots))
+
+        let _ = rr.set_block(1, 64, 0, rr.resolver.blocks.stone)
+        let vp: Map<str, str> = Map.new()
+        vp.insert("east", "true")
+        vp.insert("north", "true")
+        let v_both = rr.resolver.resolve_with_props("minecraft:vine", vp)
+        let _ = rr.set_block(0, 64, 0, v_both)
+        let upd = td_vine_update_shape(rr, 0, 64, 0, v_both, 2)
+        let (u, n, e, s, w) = td_vine_faces(rr, upd)
+        assert(!u && !n && e && !s && !w)
+    }
+}
+
+@tag("vanilla")
+test "tree_edge_update_raises_adjacent_wall_side_to_tall_under_leaves" {
+    {
+        let reg = provide { std.sys.SystemFs } {
+            xb_data.BlockRegistry.load("vanilla-data") catch {
+                xb_data.DataError.Io { .. } => { assert(false); return },
+                xb_data.DataError.Malformed { .. } => { assert(false); return },
+                xb_data.DataError.MissingField { .. } => { assert(false); return },
+                xb_data.DataError.InvalidSchema { .. } => { assert(false); return },
+                xb_data.DataError.NotFound { .. } => { assert(false); return },
+            }
+        }
+        let resolver = BlockStateResolver.from_registry(reg)
+        let rr = Region3x3.empty(0, 0, .Overworld, BIOME_DARK_FOREST, move resolver)
+        let wp: Map<str, str> = Map.new()
+        wp.insert("east", "low")
+        wp.insert("north", "none")
+        wp.insert("south", "none")
+        wp.insert("west", "none")
+        wp.insert("up", "true")
+        wp.insert("waterlogged", "false")
+        let wall_low = rr.resolver.resolve_with_props("minecraft:mossy_cobblestone_wall", wp)
+        let lp: Map<str, str> = Map.new()
+        lp.insert("distance", "3")
+        lp.insert("persistent", "false")
+        lp.insert("waterlogged", "false")
+        let leaves = rr.resolver.resolve_with_props("minecraft:spruce_leaves", lp)
+        let _ = rr.set_block(5, 64, 5, wall_low)
+        let _ = rr.set_block(5, 65, 5, leaves)
+        let scheduled: Vec<xb_math.BlockPos> = []
+        td_update_vine_face(mut rr, 5, 65, 5, 0, mut scheduled)
+        let after = rr.get_block(5, 64, 5)
+        if rr.resolver.registry is .Some(r2) {
+            assert(ft_block_prop_val_eq(r2, after, "east", "tall"))
+            assert(ft_block_prop_val_eq(r2, after, "up", "true"))
+            assert(ft_block_prop_val_eq(r2, after, "west", "none"))
+        } else {
+            assert(false)
+        }
+        // Removing the leaf above drops the east side back to low.
+        let _ = rr.set_block(5, 65, 5, rr.resolver.blocks.air)
+        td_update_vine_face(mut rr, 5, 65, 5, 0, mut scheduled)
+        let dropped = rr.get_block(5, 64, 5)
+        if rr.resolver.registry is .Some(r3) {
+            assert(ft_block_prop_val_eq(r3, dropped, "east", "low"))
+            assert(ft_block_prop_val_eq(r3, dropped, "up", "true"))
+        } else {
+            assert(false)
+        }
+    }
+}

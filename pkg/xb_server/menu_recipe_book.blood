@@ -62,6 +62,18 @@ priv fn rb_slot_stack(mut w: xb_proto.PacketWriter, item_id: u32, count: u8) {
     w.write_varint(0)
 }
 
+priv fn rb_slot_rich_stack(
+    srv: ServerState,
+    mut w: xb_proto.PacketWriter,
+    st: xb_menu.ItemStack,
+) {
+    let wire = to_wire_item_stack(srv, st)
+    w.write_varint(5)
+    w.write_varint(wire.item_id)
+    w.write_varint(wire.count)
+    xb_proto.write_wire_patch(wire, mut w)
+}
+
 priv fn rb_slot_choice(mut w: xb_proto.PacketWriter, choice: xb_menu.IngredientChoice) {
     if xb_menu.choice_is_empty(choice) {
         rb_slot_empty(mut w)
@@ -98,6 +110,30 @@ priv fn rb_write_recipe_display(
             rb_slot_choice(mut w, r.ingredients[i])
         }
         rb_slot_stack(mut w, r.result_item_id, r.result_count)
+        rb_slot_item(mut w, station_crafting)
+        return
+    }
+    if dref.kind == 8u8 {
+        let r = book.custom_recipes[dref.idx.to_u64()]
+        w.write_varint(1)
+        w.write_varint(r.width.to_i32())
+        w.write_varint(r.height.to_i32())
+        w.write_varint(r.pattern.len().to_i32())
+        for i in 0..r.pattern.len() {
+            rb_slot_choice(mut w, xb_menu.custom_ingredient_to_choice(r.pattern[i]))
+        }
+        rb_slot_rich_stack(srv, mut w, r.result)
+        rb_slot_item(mut w, station_crafting)
+        return
+    }
+    if dref.kind == 9u8 {
+        let r = book.custom_recipes[dref.idx.to_u64()]
+        w.write_varint(0)
+        w.write_varint(r.ingredients.len().to_i32())
+        for i in 0..r.ingredients.len() {
+            rb_slot_choice(mut w, xb_menu.custom_ingredient_to_choice(r.ingredients[i]))
+        }
+        rb_slot_rich_stack(srv, mut w, r.result)
         rb_slot_item(mut w, station_crafting)
         return
     }
@@ -308,6 +344,18 @@ priv fn rb_write_requirements(
         for i in 0..r.ingredients.len() {
             rb_push_choice(mut reqs, r.ingredients[i])
         }
+    } else if dref.kind == 8u8 {
+        let r = book.custom_recipes[dref.idx.to_u64()]
+        for i in 0..r.pattern.len() {
+            if !xb_menu.custom_ingredient_is_empty(r.pattern[i]) {
+                reqs.push(xb_menu.custom_ingredient_to_choice(r.pattern[i]))
+            }
+        }
+    } else if dref.kind == 9u8 {
+        let r = book.custom_recipes[dref.idx.to_u64()]
+        for i in 0..r.ingredients.len() {
+            reqs.push(xb_menu.custom_ingredient_to_choice(r.ingredients[i]))
+        }
     } else if dref.kind == 5u8 {
         let r = book.transmutes[dref.idx.to_u64()]
         rb_push_choice(mut reqs, r.input)
@@ -391,7 +439,7 @@ priv fn rb_write_requirements(
 }
 
 priv fn rb_category_name(dref: xb_menu.RecipeDisplayRef) -> str {
-    if dref.kind <= 1u8 || dref.kind == 5u8 || dref.kind == 6u8 || dref.kind == 7u8 {
+    if dref.kind <= 1u8 || dref.kind == 5u8 || dref.kind == 6u8 || dref.kind == 7u8 || dref.kind == 8u8 || dref.kind == 9u8 {
         if dref.category == "building" { return "crafting_building_blocks" }
         if dref.category == "redstone" { return "crafting_redstone" }
         if dref.category == "equipment" { return "crafting_equipment" }
@@ -590,6 +638,17 @@ pub fn menu_send_recipe_book_on_join(mut srv: ServerState, conn_raw: u64) needs 
         if srv.recipes.display_by_recipe.contains(id) {
             s.inventory.recipe_book.known.insert(id.clone(), true)
             s.inventory.recipe_book.highlight.insert(id, true)
+        }
+    }
+    // Include all enabled live custom recipes so the initial replace-all Add packet
+    // carries their displays and output data components on join (D4-BOOK-01).
+    for i in 0..srv.recipes.custom_recipes.len() {
+        let entry = srv.recipes.custom_recipes[i]
+        if entry.enabled && !srv.recipes.disabled_recipes.contains(entry.id) {
+            if srv.recipes.display_by_recipe.contains(entry.id) {
+                s.inventory.recipe_book.known.insert(entry.id.clone(), true)
+                s.inventory.recipe_book.highlight.insert(entry.id.clone(), true)
+            }
         }
     }
     let _ = rb_send_update_recipes(mut srv, conn)
@@ -1226,7 +1285,7 @@ pub fn menu_place_recipe_pkt(
         srv.sessions.insert(conn_raw, move s)
         return
     }
-    if dref.kind != 0u8 && dref.kind != 1u8 {
+    if dref.kind != 0u8 && dref.kind != 1u8 && dref.kind != 8u8 && dref.kind != 9u8 {
         srv.sessions.insert(conn_raw, move s)
         return
     }
@@ -1234,6 +1293,20 @@ pub fn menu_place_recipe_pkt(
     if dref.kind == 1u8 {
         let r = srv.recipes.shaped[dref.idx.to_u64()]
         if r.width > grid_w || r.height > grid_w {
+            menu_send_place_ghost(mut srv, s.conn_id, pr.container_id, did)
+            srv.sessions.insert(conn_raw, move s)
+            return
+        }
+    } else if dref.kind == 8u8 {
+        let r = srv.recipes.custom_recipes[dref.idx.to_u64()]
+        if r.width > grid_w || r.height > grid_w {
+            menu_send_place_ghost(mut srv, s.conn_id, pr.container_id, did)
+            srv.sessions.insert(conn_raw, move s)
+            return
+        }
+    } else if dref.kind == 9u8 {
+        let r = srv.recipes.custom_recipes[dref.idx.to_u64()]
+        if r.ingredients.len() > grid_w * grid_w {
             menu_send_place_ghost(mut srv, s.conn_id, pr.container_id, did)
             srv.sessions.insert(conn_raw, move s)
             return
@@ -1254,4 +1327,73 @@ pub fn menu_place_recipe_pkt(
     }
     menu_place_crafting(mut srv, mut s, family, did, dref, pr.use_max_items)
     srv.sessions.insert(conn_raw, move s)
+}
+
+/// Resynchronizes all online players' recipe books and live crafting grid previews
+/// after custom recipe register/reload/remove/disable/enable mutations.
+pub fn rb_resync_online_players(
+    mut srv: ServerState,
+    removed_ids: [str],
+    added_ids: [str],
+) needs { xb_net.NetTransport } {
+    if srv.play_conns.is_empty() {
+        return
+    }
+    let conns: Vec<u64> = []
+    let keys = srv.play_conns.items_view()
+    for i in 0..keys.len() {
+        conns.push(keys[i])
+    }
+    for ci in 0..conns.len() {
+        let conn_raw = conns[ci]
+        let .Some(s) = srv.sessions.remove(conn_raw) else { continue }
+        for ri in 0..removed_ids.len() {
+            let rid = removed_ids[ri]
+            let _ = s.inventory.recipe_book.known.remove(rid)
+            let _ = s.inventory.recipe_book.highlight.remove(rid)
+        }
+        for ai in 0..added_ids.len() {
+            let aid = added_ids[ai]
+            if !aid.is_empty() && srv.recipes.display_by_recipe.contains(aid) {
+                s.inventory.recipe_book.known.insert(aid.clone(), true)
+                s.inventory.recipe_book.highlight.insert(aid.clone(), true)
+            }
+        }
+        let conn = s.conn_id
+        let _ = rb_send_update_recipes(mut srv, conn)
+        let specs: Vec<RbAddSpec> = Vec.with_capacity(64)
+        let known_keys = s.inventory.recipe_book.known.keys_view()
+        for ki in 0..known_keys.len() {
+            let kid = known_keys[ki]
+            if !(s.inventory.recipe_book.known.lookup(kid) ?? false) {
+                continue
+            }
+            if srv.recipes.display_by_recipe.get_view(kid) is .Some(dids) {
+                let h = s.inventory.recipe_book.highlight.lookup(kid) ?? false
+                for j in 0..dids.len() {
+                    specs.push(RbAddSpec { display_id: dids[j], notify: false, highlight: h })
+                }
+            }
+        }
+        let _ = rb_send_add(mut srv, conn, specs.view_of(), true)
+        if s.open_container_kind == OPEN_CONT_CRAFTING {
+            if srv.craft_tables.remove(conn_raw) is .Some(ct) {
+                xb_menu.update_crafting_table(mut ct, srv.recipes)
+                let preview = xb_menu.clone_stack(ct.result)
+                let cid = s.open_container_id
+                let st_id = s.inventory.state_id
+                srv.craft_tables.insert(conn_raw, move ct)
+                let _ = send_rich_container_slot(mut srv, conn, cid, st_id, 0i16, preview)
+            }
+        } else if s.open_container_kind == OPEN_CONT_NONE {
+            let grid: Vec<xb_menu.ItemStack> = Vec.with_capacity(4)
+            for gi in 1u64..=4u64 {
+                grid.push(xb_menu.clone_stack(s.inventory.slots[gi]))
+            }
+            let preview = xb_menu.match_crafting_grid(srv.recipes, 2, 2, grid.view_of()) ?? xb_menu.ItemStack.empty()
+            s.inventory.slots[xb_menu.SLOT_CRAFT_RESULT] = xb_menu.clone_stack(preview)
+            let _ = send_rich_container_slot(mut srv, conn, 0, s.inventory.state_id, 0i16, preview)
+        }
+        srv.sessions.insert(conn_raw, move s)
+    }
 }

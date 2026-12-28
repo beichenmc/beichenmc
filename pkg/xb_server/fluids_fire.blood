@@ -209,7 +209,8 @@ priv fn s6_tick_precipitation(
             if below_name == "minecraft:cauldron" {
                 let target = if is_snow { "minecraft:powder_snow_cauldron" } else { "minecraft:water_cauldron" }
                 if s6_resolve_block_state(srv, target) is .Some(pair) {
-                    wi_set_block_state(mut srv, below, pair.1)
+                    let ns = s6_state_with_prop(srv, pair.1, "level", "1") ?? pair.1
+                    wi_set_block_state(mut srv, below, ns)
                 }
             } else if below_name == "minecraft:water_cauldron" && !is_snow {
                 let lvl = s6_prop_i32(srv, below_state, "level")
@@ -855,20 +856,6 @@ priv fn s6_fire_set(mut srv: ServerState, pos: xb_math.BlockPos, new_state: u32)
     }
 }
 
-priv fn s6_fire_prime_tnt(mut srv: ServerState, pos: xb_math.BlockPos) needs { xb_net.NetTransport } {
-    let nbt = xb_nbt.NbtCompound.new()
-    nbt.put_int("fuse", 80)
-    let _ = s8_summon_extra(
-        mut srv,
-        "minecraft:tnt",
-        pos.x.to_f64() + 0.5,
-        pos.y.to_f64(),
-        pos.z.to_f64() + 0.5,
-        .Some(move nbt),
-    )
-    s6_fire_set(mut srv, pos, srv.stage6.blocks.ids.air)
-}
-
 priv fn s6_fire_valid_location(srv: ServerState, pos: xb_math.BlockPos) -> bool {
     if s6_fire_can_burn(srv, srv.world.get_block(pos.offset(0, -1, 0))) { return true }
     if s6_fire_can_burn(srv, srv.world.get_block(pos.offset(0, 1, 0))) { return true }
@@ -912,7 +899,8 @@ priv fn s6_fire_check_burn_out(
         s6_fire_set(mut srv, nb_pos, srv.stage6.blocks.ids.air)
     }
     if s6_block_name_for_state(srv, old) == "minecraft:tnt" {
-        s6_fire_prime_tnt(mut srv, nb_pos)
+        // Burnout has already replaced the block, independently of priming.
+        let _ = s8_prime_tnt(mut srv, nb_pos, -1, GE_PRIME_FUSE)
     }
 }
 
@@ -1061,7 +1049,7 @@ priv fn s6_tick_fire_due(mut srv: ServerState, cur_tick: u64) needs { xb_net.Net
 
 /// Steps falling blocks, fluids, redstone, and block entities for the current `srv.tick`.
 /// Strictly zero heap allocations when no Stage 6 mechanics are active.
-pub fn step_stage6_tick(mut srv: ServerState) needs { xb_net.NetTransport } {
+pub fn step_stage6_tick(mut srv: ServerState) needs { xb_net.NetTransport, xb_plugins.HotLoader } {
     // `server.blood` advances `srv.tick` before this phase (`ServerLevel.tickTime`),
     // so `cur_tick` is this tick's game time for scheduling and draining alike.
     let cur_tick = srv.tick
@@ -1641,6 +1629,11 @@ pub fn step_stage6_tick(mut srv: ServerState) needs { xb_net.NetTransport } {
         s6_tick_fire_due(mut srv, cur_tick)
     }
 
+    // Player fire/lava/water/cauldron/rain contact and swimming pose sync
+    // (runs before `es_tick` so powder-snow extinguish sound and campfire
+    // ignition ramp / FireResistance are applied before legacy sensor checks).
+    fp_tick_players(mut srv)
+
     // Entity sensors: scheduled rechecks (plates, tripwire, dripleaf, sculk
     // sensors, frogspawn) and standing player contact.
     es_tick(mut srv, cur_tick)
@@ -1711,6 +1704,8 @@ pub fn step_stage6_tick(mut srv: ServerState) needs { xb_net.NetTransport } {
             srv.stage6.bucket_ids_synced = true
             if srv.item_registry is .Some(ireg) {
                 srv.stage6.block_entities.lava_bucket_id = ireg.id_by_name("minecraft:lava_bucket") ?? 0u32
+                srv.stage6.block_entities.water_bucket_id = ireg.id_by_name("minecraft:water_bucket") ?? 0u32
+                srv.stage6.block_entities.wet_sponge_id = ireg.id_by_name("minecraft:wet_sponge") ?? 0u32
                 srv.stage6.block_entities.empty_bucket_id = ireg.id_by_name("minecraft:bucket") ?? 0u32
                 srv.stage6.block_entities.blaze_powder_id = ireg.id_by_name("minecraft:blaze_powder") ?? xb_menu.FALLBACK_BLAZE_POWDER
                 srv.stage6.block_entities.glass_bottle_id = ireg.id_by_name("minecraft:glass_bottle") ?? xb_menu.FALLBACK_GLASS_BOTTLE
@@ -1883,33 +1878,16 @@ pub fn step_stage6_tick(mut srv: ServerState) needs { xb_net.NetTransport } {
                 .HopperTransferred { pos, target_pos, pushed, pulled } => {
                     stage6_mark_chunk_dirty(mut srv, pos.chunk_pos())
                     if pushed {
+                        sync_bottle_flags(mut srv, target_pos)
                         stage6_mark_chunk_dirty(mut srv, target_pos.chunk_pos())
                     }
                     if pulled {
+                        sync_bottle_flags(mut srv, pos.offset(0, 1, 0))
                         stage6_mark_chunk_dirty(mut srv, pos.offset(0, 1, 0).chunk_pos())
                     }
                 },
                 .FurnaceLitChanged { pos, lit } => {
-                    if lit {
-                        let pkey = pos.pack_long()
-                        let fix_ignition = match srv.stage6.block_entities.entries.get_view(pkey) {
-                            .Some(.Furnace(f)) => f.burn_time == f.burn_duration && f.cook_time == 1u32,
-                            _ => false,
-                        }
-                        if fix_ignition {
-                            if srv.stage6.block_entities.remove(pos) is .Some(be) {
-                                match move be {
-                                    .Furnace(f) => {
-                                        f.cook_time = 0u32
-                                        srv.stage6.block_entities.insert(pos, xb_block_entities.BlockEntity.Furnace(move f))
-                                    },
-                                    other => {
-                                        srv.stage6.block_entities.insert(pos, move other)
-                                    },
-                                }
-                            }
-                        }
-                    }
+
                     stage6_mark_chunk_dirty(mut srv, pos.chunk_pos())
                     set_furnace_block_lit(mut srv, pos, lit)
                 },
@@ -1920,6 +1898,7 @@ pub fn step_stage6_tick(mut srv: ServerState) needs { xb_net.NetTransport } {
                     s6_hopper_pull_ground(mut srv, pos)
                 },
                 .BrewingChanged { pos, brewed, drop } => {
+                    sync_bottle_flags(mut srv, pos)
                     stage6_mark_chunk_dirty(mut srv, pos.chunk_pos())
                     if brewed {
                         broadcast_level_event(mut srv, 1035, pos, 0, false, .None)

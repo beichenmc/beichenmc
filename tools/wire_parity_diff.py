@@ -250,6 +250,9 @@ RCON_EXEC = 2
 RCON_RESPONSE = 0
 RCON_MIN_PACKET_LEN = 10
 RCON_MAX_PACKET_LEN = 4110
+# Server responses are split at 4096 UTF-16 code units, not bytes. A BMP
+# scalar may occupy three UTF-8 bytes; the envelope remains ten bytes.
+RCON_MAX_REPLY_LEN = 4096 * 3 + RCON_MIN_PACKET_LEN
 
 READY_XB_RE = re.compile(
     r"^READY\s+port=(\d+)\s+rcon_port=(\d+)\s+forwarding=(\S+)\s+vanilla_data=(\S+)\s*$"
@@ -2291,7 +2294,7 @@ def decode_rcon_packet(buf: bytearray) -> Optional[tuple[int, int, str, int]]:
     if len(buf) < 4:
         return None
     (pkt_len,) = struct.unpack_from("<i", buf, 0)
-    if pkt_len < RCON_MIN_PACKET_LEN or pkt_len > RCON_MAX_PACKET_LEN:
+    if pkt_len < RCON_MIN_PACKET_LEN or pkt_len > RCON_MAX_REPLY_LEN:
         raise E2EError(f"RCON bad packet length {pkt_len}")
     total = 4 + pkt_len
     if len(buf) < total:
@@ -5848,6 +5851,13 @@ def run_self_test() -> int:
     rp = encode_rcon_packet(7, RCON_EXEC, "tick query")
     dec = decode_rcon_packet(bytearray(rp))
     t("rcon_packet_roundtrip", dec == (7, RCON_EXEC, "tick query", len(rp)), str(dec))
+    # The complete frame can arrive in fragments, and may be immediately
+    # followed by the status sentinel for a multi-part response.
+    unicode_part = "界" * 4096
+    wire = bytearray(struct.pack("<iii", RCON_MAX_REPLY_LEN, 73, RCON_RESPONSE))
+    wire.extend(unicode_part.encode("utf-8") + b"\x00\x00")
+    assert decode_rcon_packet(wire[:-1]) is None
+    assert decode_rcon_packet(wire + wire[:4]) == (73, RCON_RESPONSE, unicode_part, len(wire))
 
     # CLI scenario parsing / registry
     try:

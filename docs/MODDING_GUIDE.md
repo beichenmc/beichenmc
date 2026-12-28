@@ -71,7 +71,7 @@ Parsed by `xb_mod.parse_mod_toml` (supports optional `[mod]` section header, `#`
 id = "example"
 version = "0.1.0"
 sdk_semver = "0.1.0"
-abi_hash = "93c4a7457c255bc0"
+abi_hash = "e43357fb19c54cb5"
 mc_version = "26.4.1"
 caps = []
 dependencies = []
@@ -84,7 +84,7 @@ authors = ["BeichenMC Contributors"]
 | `id` | Yes | 1–64 bytes matching `[a-z0-9_-]` (`MAX_MOD_ID_LEN = 64`) |
 | `version` | Yes | Non-empty string |
 | `sdk_semver` | Yes | Non-empty string |
-| `abi_hash` | Yes | 16 lowercase/uppercase hex chars (optional `0x` prefix) matching `xb_api.ABI_SCHEMA_HASH` (`93c4a7457c255bc0`) |
+| `abi_hash` | Yes | 16 lowercase/uppercase hex chars (optional `0x` prefix) matching `xb_api.ABI_SCHEMA_HASH` (`e43357fb19c54cb5`) |
 | `mc_version` | Yes | Must equal `REQUIRED_MC_VERSION` (`"26.4.1"`) |
 | `caps` | Yes | Must be `[]` (any entry fails with `ModError.UnsupportedCaps`) |
 | `dependencies` | No | Array of mod `id` strings; ordered deterministically before dependents |
@@ -101,14 +101,9 @@ authors = ["BeichenMC Contributors"]
 
 ### 3.1 64-bit `ABI_SCHEMA_HASH` Sentinel Verification
 
-`pkg/xb_api/hot_abi.blood` preserves `HOT_ABI_VERSION = 0x5842_0002u32` (for backwards compatibility with existing Tier-B plugins) and adds schema-probing version `HOT_ABI_VERSION_SCHEMA = 0x5842_0102u32`.
+The server requires `HOT_ABI_VERSION_SCHEMA = 0x5842_0102u32` on every native plugin and mod, including hot reloads. A guest that exports only `HOT_ABI_VERSION` cannot prove its context layout. Rebuild it against the SDK shipped with the server and use the entry point below.
 
-`ABI_SCHEMA_HASH` (`0x93C4A7457C255BC0u64`, hex `"93c4a7457c255bc0"`) is the deterministic 64-bit FNV-1a hash of `ABI_SCHEMA_CANONICAL`, which encodes:
-- `HOT_ABI_VERSION` (`0x58420002`),
-- all **57** `HotPluginContext` fields (names and types in exact order),
-- all **41** `HOT_EVENT_*` constants (`0..=40`),
-- all **63** `PluginAction` variants, and
-- the **5** declarative modding SDK structs (`CustomItemDef`, `CustomRecipeDef`, `CustomBlockDef`, `CustomEntityDef`, `SyncedRegEntryDef`).
+`pkg/xb_api/hot_abi.blood` defines `ABI_SCHEMA_HASH`, the 64-bit FNV-1a hash of `ABI_SCHEMA_CANONICAL`. It covers the context fields in order, event IDs, action variants, typed operations and declarative mod definitions. Use the SDK constant rather than hardcoding a hash from another build.
 
 Before the host ever dereferences `HotPluginContext`, it probes the `.so` using sentinel `ctx_handle` values:
 
@@ -138,7 +133,7 @@ pub fn on_event(ctx_handle: u64) -> i32 {
 }
 ```
 
-The host reconstructs the 64-bit hash with `xb_api.reconstruct_schema_hash(lo, mid, hi)` and immediately `dlclose()`s any `.so` whose hash does not match. Pure-Blood mods loaded with `load_mod_plugin` strictly require `HOT_ABI_VERSION_SCHEMA` and reject legacy v2 plugins that omit schema probing.
+The host reconstructs the 64-bit hash with `xb_api.reconstruct_schema_hash(lo, mid, hi)` and immediately `dlclose()`s any `.so` whose hash does not match.
 
 ### 3.2 Mandatory `.rodata` Ownership Rule
 
@@ -312,8 +307,8 @@ When mods supply `assets/` files or register custom items/blocks, `xb_mod.Resour
      - `GET /bedrock-manifest.json` (`application/json`)
      - `GET /healthz` (`text/plain`, `ok`)
    - On player join, sends MC 26.4.1 **`PLAY_CB_RESOURCE_PACK_PUSH` (packet ID `83`)** via `encode_resource_pack_push_body` (`CONFIG_CB_RESOURCE_PACK_PUSH = 9` is also exported). Mods can trigger pushes manually via `ctx.emit_push_resource_pack(target, url, sha1_hex, forced, prompt)`.
-5. **Bedrock-ready manifest for `xbeichen-proxy`:**
-   - Emits `bedrock-manifest.json` with `format_version: 2`, `min_engine_version: [1, 26, 70]`, deterministic pack/module UUIDs, and `"xbeichen_java_sha1": "<sha1_hex>"` so `xbeichen-proxy` can correlate and convert the pack for Bedrock 1.26.70 clients.
+5. **Bedrock manifest metadata:**
+   - `bedrock-manifest.json` contains `format_version: 2`, `min_engine_version: [1, 26, 70]`, deterministic pack/module UUIDs, and `"xbeichen_java_sha1": "<sha1_hex>"`. The Java gateway does not convert resource packs. For Bedrock crossplay, see the [external Java GeyserMC setup](GEYSER.md).
 
 ---
 
@@ -368,7 +363,7 @@ if ctx.event_kind == xb_api.HOT_EVENT_MOD_PAYLOAD && ctx.channel == "beichen:mod
 
 ## 7. Walkthrough: `plugins/xb_mod_example`
 
-[`plugins/xb_mod_example/`](../plugins/xb_mod_example/) is the complete reference Pure-Blood mod. In `HOT_EVENT_MOD_REGISTER`, it declares:
+`plugins/xb_mod_example/` (in the source repository; not included in the release archive) is the complete reference Pure-Blood mod. In `HOT_EVENT_MOD_REGISTER`, it declares:
 1. Custom item `example:blood_blade` (`minecraft:netherite_sword`, `custom_model_data: 26401`, glint, lore)
 2. Custom shaped recipe `example:blood_blade_craft`
 3. Custom Polymer block `example:blood_altar` (`note_block`, light level `9`, tick interval `20`)
@@ -485,7 +480,29 @@ xunquarantine example
 
 ---
 
-## 8. Pre-Commit & Release Checklist
+## 8. Match Recording Operations (`MatchRecordOp`)
+
+Plugins with `caps: []` emit deferred `PluginAction.RecordMatch` actions via `ctx.emit_record_match(move op)`. Multiple recordings may run concurrently per owner, keyed by `id`, each with an ordered list of gameplay worlds. Conflicting `Begin` calls are rejected rather than silently discarding an active recording.
+
+| Variant | Fields | Behavior |
+|---|---|---|
+| `Begin` | `id: str, worlds: Vec<str>, mode: str, origin_x: i32, origin_z: i32, half_size: u16, meta_json: str` | Start a new recording scoped to `(owner, id)` across `worlds`; omit waiting lobbies. Samples retain their dimension. Terrain truncation is marked with `archive.gap` |
+| `Marker` | `id: str, kind: str, label: str` | Append a timeline marker to recording `id` |
+| `Finish` | `id: str, meta_json: str` | Finalize and flush recording `id` to disk |
+| `Discard` | `id: str` | Abort active recording `id` without saving |
+| `Delete` | `id: str` | Delete a persisted recording file for `id` |
+
+Every string field is deep-owned via `MatchRecordOp.owned(...)` before crossing the host boundary. Completion and error receipts are published to `ctx.kv["host.replay.<id>.result"]` and parsed via `ctx.match_record_receipt(id) -> Option<MatchRecordReceipt>`:
+
+| Receipt Value | Parsed Variant | Path / Meaning |
+|---|---|---|
+| `ok:<path>` | `MatchRecordReceipt.Saved { path }` | Durable save at `replays/<owner>/<mode>/<id>.bcreplay` |
+| `deleted:<path>` | `MatchRecordReceipt.Deleted { path }` | Successful `Delete` of `replays/<owner>/<mode>/<id>.bcreplay` |
+| `error:<reason>` | `MatchRecordReceipt.Rejected { reason }` | Rejected operation with host reason |
+
+---
+
+## 9. Pre-Commit & Release Checklist
 
 Before publishing or committing a mod or SDK change:
 

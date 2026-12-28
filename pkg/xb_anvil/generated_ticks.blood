@@ -1,0 +1,207 @@
+/// NBT serialization and deserialization for `xb_world_core.GeneratedTick` lists
+/// (`block_ticks` and `fluid_ticks` on MC 26.4 chunks).
+namespace xb_anvil
+
+priv fn is_known_tick_key(key: str) -> bool {
+    key == "i"
+        || key == "x"
+        || key == "y"
+        || key == "z"
+        || key == "t"
+        || key == "p"
+}
+
+/// Encodes scheduled ticks into a compound `NbtList` (`i`, `x`, `y`, `z`, `t`, `p`, plus preserved extra keys).
+pub fn encode_generated_ticks_list(ticks: [xb_world_core.GeneratedTick]) -> xb_nbt.NbtList {
+    let list = xb_nbt.NbtList.with_capacity(ticks.len())
+    for i in 0..ticks.len() {
+        let t = ticks[i]
+        let comp = xb_nbt.NbtCompound.new()
+        comp.put_str("i", t.id.clone())
+        comp.put_int("x", t.x)
+        comp.put_int("y", t.y)
+        comp.put_int("z", t.z)
+        comp.put_int("t", t.delay)
+        comp.put_int("p", t.priority)
+        if t.extra_nbt is .Some(raw) {
+            if !raw.is_empty() {
+                let ex_opt: Option<xb_nbt.NbtCompound> = try {
+                    Option.Some(xb_nbt.decode_network(raw.view_of())?)
+                } catch {
+                    xb_nbt.NbtError.UnexpectedEof
+                    | xb_nbt.NbtError.InvalidTagId(_)
+                    | xb_nbt.NbtError.InvalidMutf8(_)
+                    | xb_nbt.NbtError.StringTooLong(_)
+                    | xb_nbt.NbtError.RootNotCompound
+                    | xb_nbt.NbtError.ListMissingType
+                    | xb_nbt.NbtError.NegativeListLength(_)
+                    | xb_nbt.NbtError.NegativeArrayLength(_)
+                    | xb_nbt.NbtError.QuotaExceeded { .. }
+                    | xb_nbt.NbtError.DepthExceeded(_)
+                    | xb_nbt.NbtError.InflateError(_)
+                    | xb_nbt.NbtError.SnbtError { .. } => Option.None,
+                }
+                if ex_opt is .Some(ex) {
+                    let ekeys = ex.keys_view()
+                    for ki in 0..ekeys.len() {
+                        let k = ekeys[ki]
+                        if !is_known_tick_key(k) {
+                            if ex.get_cloned(k) is .Some(v) {
+                                comp.insert(k.clone(), move v)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        list.push(.Compound(move comp))
+    }
+    list
+}
+
+/// Streams a `block_ticks` or `fluid_ticks` NBT list directly to `out`.
+/// Empty lists emit no key (matching Vanilla `SavedTick.codec`).
+pub fn write_generated_ticks_direct(
+    key: str,
+    ticks: [xb_world_core.GeneratedTick],
+    mut out: std.bytes.Bytes,
+) fails { AnvilError } {
+    if ticks.is_empty() {
+        return
+    }
+    out.push_byte(xb_nbt.TAG_LIST)
+    out.push_u16_be(key.len().to_u16())
+    out.push_str(key)
+    out.push_byte(xb_nbt.TAG_COMPOUND)
+    out.push_u32_be(ticks.len().to_u32())
+    for i in 0..ticks.len() {
+        let t = ticks[i]
+        out.push_byte(xb_nbt.TAG_STRING)
+        out.push_u16_be(1u16)
+        out.push_str("i")
+        xb_nbt.mutf8_write_utf(t.id, mut out) catch {
+            err => { fail .Nbt(err) }
+        }
+        out.push_byte(xb_nbt.TAG_INT)
+        out.push_u16_be(1u16)
+        out.push_str("x")
+        out.push_u32_be(t.x.cast_unsigned())
+        out.push_byte(xb_nbt.TAG_INT)
+        out.push_u16_be(1u16)
+        out.push_str("y")
+        out.push_u32_be(t.y.cast_unsigned())
+        out.push_byte(xb_nbt.TAG_INT)
+        out.push_u16_be(1u16)
+        out.push_str("z")
+        out.push_u32_be(t.z.cast_unsigned())
+        out.push_byte(xb_nbt.TAG_INT)
+        out.push_u16_be(1u16)
+        out.push_str("t")
+        out.push_u32_be(t.delay.cast_unsigned())
+        out.push_byte(xb_nbt.TAG_INT)
+        out.push_u16_be(1u16)
+        out.push_str("p")
+        out.push_u32_be(t.priority.cast_unsigned())
+        if t.extra_nbt is .Some(raw) {
+            if raw.len() > 2u64 && raw[0] == xb_nbt.TAG_COMPOUND && raw[raw.len() - 1u64] == xb_nbt.TAG_END {
+                let ex = xb_nbt.decode_network(raw.view_of()) catch {
+                    err => { fail .Nbt(err) }
+                }
+                let ekeys = ex.keys_view()
+                let filtered = xb_nbt.NbtCompound.new()
+                for ki in 0..ekeys.len() {
+                    let k = ekeys[ki]
+                    if !is_known_tick_key(k) {
+                        if ex.get_cloned(k) is .Some(v) {
+                            filtered.insert(k.clone(), move v)
+                        }
+                    }
+                }
+                if !filtered.is_empty() {
+                    let ebuf = std.bytes.Bytes.new()
+                    xb_nbt.encode_network(filtered, mut ebuf) catch {
+                        err => { fail .Nbt(err) }
+                    }
+                    if ebuf.len() > 2u64 {
+                        out.push_bytes(ebuf.view_range(1u64, ebuf.len() - 1u64))
+                    }
+                }
+            }
+        }
+        out.push_byte(xb_nbt.TAG_END)
+    }
+}
+
+/// Decodes a `block_ticks` or `fluid_ticks` list from `root` in place without cloning.
+/// Non-list roots and malformed entries (missing any of `i`/`x`/`y`/`z`/`t`/`p`) are skipped.
+/// Unknown per-tick keys (e.g. `dp_keep`) are preserved in `extra_nbt`.
+pub fn decode_generated_ticks_list(
+    root: xb_nbt.NbtCompound,
+    key: str,
+) -> Vec<xb_world_core.GeneratedTick> {
+    let out: Vec<xb_world_core.GeneratedTick> = Vec.new()
+    let .Some(xb_nbt.NbtTag.List(entries)) = root.get_view(key) else {
+        return out
+    }
+    for i in 0..entries.len() {
+        if entries.get_view(i) is .Some(xb_nbt.NbtTag.Compound(tc)) {
+            if tc.get_str("i") is .Some(id)
+                && tc.get_int("x") is .Some(x)
+                && tc.get_int("y") is .Some(y)
+                && tc.get_int("z") is .Some(z)
+                && tc.get_int("t") is .Some(delay)
+                && tc.get_int("p") is .Some(priority)
+            {
+                let extras_opt: Option<xb_nbt.NbtCompound> = .None
+                let keys = tc.keys_view()
+                for ki in 0..keys.len() {
+                    let k = keys[ki]
+                    if !is_known_tick_key(k) {
+                        if tc.get_cloned(k) is .Some(v) {
+                            let ex = match std.mem.replace(mut extras_opt, .None) {
+                                .Some(c) => c,
+                                .None => xb_nbt.NbtCompound.new(),
+                            }
+                            ex.insert(k.clone(), move v)
+                            extras_opt = .Some(move ex)
+                        }
+                    }
+                }
+                let extra_nbt: Option<Vec<u8>> = .None
+                if extras_opt is .Some(ex) {
+                    let buf = std.bytes.Bytes.new()
+                    let ok = try {
+                        xb_nbt.encode_network(ex, mut buf)?
+                        true
+                    } catch {
+                        xb_nbt.NbtError.UnexpectedEof
+                        | xb_nbt.NbtError.InvalidTagId(_)
+                        | xb_nbt.NbtError.InvalidMutf8(_)
+                        | xb_nbt.NbtError.StringTooLong(_)
+                        | xb_nbt.NbtError.RootNotCompound
+                        | xb_nbt.NbtError.ListMissingType
+                        | xb_nbt.NbtError.NegativeListLength(_)
+                        | xb_nbt.NbtError.NegativeArrayLength(_)
+                        | xb_nbt.NbtError.QuotaExceeded { .. }
+                        | xb_nbt.NbtError.DepthExceeded(_)
+                        | xb_nbt.NbtError.InflateError(_)
+                        | xb_nbt.NbtError.SnbtError { .. } => false,
+                    }
+                    if ok {
+                        extra_nbt = .Some(std.bytes.Bytes.into_vec(move buf))
+                    }
+                }
+                out.push(xb_world_core.GeneratedTick {
+                    id,
+                    x,
+                    y,
+                    z,
+                    delay,
+                    priority,
+                    extra_nbt: move extra_nbt,
+                })
+            }
+        }
+    }
+    out
+}

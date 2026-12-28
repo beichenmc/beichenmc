@@ -1,0 +1,350 @@
+/// Focused tests for C-SDK-016 human combat state fields in `QueryCombatState`
+/// and owner-only authoritative bot inventory queries (`QueryInventory`, event 85).
+/// Note: Tests are intentionally not executed in this edit-only assignment.
+namespace xb_server
+
+priv struct Q8CapturedEvent {
+    calls: u64,
+    last_fn: u64,
+    last_kind: u32,
+    last_world: str,
+    last_channel: str,
+    last_text: str,
+    last_int_arg: i64,
+    last_float_arg: f64,
+}
+
+priv fn Q8CapturedEvent.new() -> Q8CapturedEvent {
+    Q8CapturedEvent {
+        calls: 0u64,
+        last_fn: 0u64,
+        last_kind: 0u32,
+        last_world: "",
+        last_channel: "",
+        last_text: "",
+        last_int_arg: 0i64,
+        last_float_arg: 0.0,
+    }
+}
+
+priv fn q8_record(
+    st: std.sync.Shared<std.sync.Mutex<Q8CapturedEvent>>,
+    fn_ptr: u64,
+    ctx_handle: u64,
+) -> i32 {
+    std.hot.with_box<xb_api.HotPluginContext, ()>(ctx_handle) { ctx =>
+        if ctx.event_kind != 85u32 && ctx.event_kind != xb_api.HOT_EVENT_VIRTUAL_QUERY_COMBAT {
+            return
+        }
+        std.sync.Shared.with_mutex(st) { mut cap =>
+            cap.calls += 1u64
+            cap.last_fn = fn_ptr
+            cap.last_kind = ctx.event_kind
+            cap.last_world = xb_api.own_str(ctx.world_name)
+            cap.last_channel = xb_api.own_str(ctx.channel)
+            cap.last_text = xb_api.own_str(ctx.text_arg)
+            cap.last_int_arg = ctx.int_arg
+            cap.last_float_arg = ctx.float_arg
+        }
+    }
+    xb_api.HOT_RET_ALLOW
+}
+
+layer HotLoader.Q8Mock(st: std.sync.Shared<std.sync.Mutex<Q8CapturedEvent>>): xb_plugins.HotLoader {
+    fn open(path: str) -> u64 {
+        if path == "sim://q8_vp1.so" { 801u64 }
+        else if path == "sim://q8_vp2.so" { 802u64 }
+        else { 0u64 }
+    }
+    fn abi_version(lib: u64) -> u32 {
+        if lib == 801u64 || lib == 802u64 { xb_api.HOT_ABI_VERSION } else { 0u32 }
+    }
+    fn resolve_on_event(lib: u64) -> u64 { lib }
+    fn invoke_on_event(fn_ptr: u64, ctx_handle: u64) -> i32 { q8_record(st, fn_ptr, ctx_handle) }
+    fn invoke_unguarded(fn_ptr: u64, ctx_handle: u64) -> i32 { q8_record(st, fn_ptr, ctx_handle) }
+    fn close(_lib: u64) -> i32 { 0i32 }
+    fn last_error() -> str { "" }
+}
+
+priv fn q8_setup_server() -> (bool, ServerState) {
+    let srv = ServerState.minimal(ServerConfig.default())
+    let blocks_json = """
+    {"state_fields":["props","destroy_speed","explosion_resistance","light","light_damp","occludes","solid","blocks_motion","random_tick","air","replaceable","liquid","extra"],"shapes":[],"blocks":[{"name":"minecraft:air","id":0,"friction":0.6,"speed_factor":1.0,"jump_factor":1.0,"explosion_resistance":0.0,"bounce_restitution":0.0,"property_keys":[],"property_values":[],"state_min":0,"state_max":0,"default_state":0,"has_block_entity":false},{"name":"minecraft:stone","id":1,"item":"minecraft:stone","friction":0.6,"speed_factor":1.0,"jump_factor":1.0,"explosion_resistance":6.0,"bounce_restitution":0.0,"property_keys":[],"property_values":[],"state_min":1,"state_max":1,"default_state":1,"has_block_entity":false},{"name":"minecraft:water","id":2,"friction":0.6,"speed_factor":1.0,"jump_factor":1.0,"explosion_resistance":100.0,"bounce_restitution":0.0,"property_keys":[],"property_values":[],"state_min":2,"state_max":2,"default_state":2,"has_block_entity":false},{"name":"minecraft:cobweb","id":3,"item":"minecraft:cobweb","friction":0.6,"speed_factor":1.0,"jump_factor":1.0,"explosion_resistance":4.0,"bounce_restitution":0.0,"property_keys":[],"property_values":[],"state_min":3,"state_max":3,"default_state":3,"has_block_entity":false}],"states":[[[],0.0,0.0,0,0,false,false,false,false,true,true,false,0],[[],1.5,6.0,0,15,true,true,true,false,false,false,false,1],[[],100.0,100.0,0,1,false,false,false,false,false,true,true,2],[[],4.0,4.0,0,1,false,false,false,false,false,false,false,3]]}
+    """
+    let items_json = """
+    {"items":[{"id":0,"name":"minecraft:air","class":"AirItem","max_stack_size":64,"components":"{}"},{"id":1,"name":"minecraft:diamond_sword","class":"SwordItem","max_stack_size":1,"components":"{}"},{"id":2,"name":"minecraft:totem_of_undying","class":"Item","max_stack_size":1,"components":"{}"},{"id":3,"name":"minecraft:potion","class":"PotionItem","max_stack_size":1,"components":"{}"}]}
+    """
+    let breg_opt: Option<xb_data.BlockRegistry> = try {
+        .Some(xb_data.BlockRegistry.parse(std.bytes.of_str(blocks_json).view_of(), "mem:q8_blocks.json")?)
+    } catch {
+        err => { let _ = err; .None },
+    }
+    let ireg_opt: Option<xb_data.ItemRegistry> = try {
+        .Some(xb_data.ItemRegistry.parse(std.bytes.of_str(items_json).view_of(), "mem:q8_items.json")?)
+    } catch {
+        err => { let _ = err; .None },
+    }
+    let .Some(breg) = move breg_opt else { return (false, move srv) }
+    let .Some(ireg) = move ireg_opt else { return (false, move srv) }
+    let breg_view: Option<view xb_data.BlockRegistry> = .Some(breg)
+    let opacity = build_light_opacity(breg_view, 1u32, 1u32, 1u32)
+    srv.light = xb_light.LightEngine.new(srv.flat_spec.min_y, srv.flat_spec.section_count, true, move opacity)
+    srv.stage6 = Stage6State.new_seeded(breg_view, 0i64)
+    srv.block_registry = .Some(move breg)
+    srv.item_components = load_item_components(ireg)
+    srv.item_registry = .Some(move ireg)
+    (true, move srv)
+}
+
+priv fn q8_set_block(mut srv: ServerState, x: i32, y: i32, z: i32, state_id: u32) {
+    let pos = xb_math.BlockPos.new(x, y, z)
+    let chunk_min_y = (y >> 4) * 16
+    let _ = srv.world.get_or_generate_void(pos.chunk_pos(), chunk_min_y, 2u64, 0u32)
+    let _ = srv.world.set_block(pos, state_id)
+}
+
+test "VirtualPlayerOp.owned preserves QueryInventory fields" {
+    let owned = xb_api.VirtualPlayerOp.owned(.QueryInventory {
+        request: 42u64,
+        key: "bot_a",
+    })
+    match owned {
+        .QueryInventory { request, key } => {
+            assert request == 42u64
+            assert key == "bot_a"
+        },
+        _ => assert false,
+    }
+    assert VP_EVENT_VIRTUAL_QUERY_INVENTORY == 85u32
+}
+
+test "vp_format_inventory_payload encodes bot slots with plugin_stack_encode and round-trips components" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    let cap = std.sync.Shared.new_mutex(Q8CapturedEvent.new())
+    let cap_lay = cap.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), HotLoader.Q8Mock(cap_lay) } {
+        let (ok, srv) = q8_setup_server()
+        assert ok
+        assert srv.hot_plugins.load_plugin("vp1", "sim://q8_vp1.so", srv.tick, srv.play_conns.len()) is .Ok(_)
+        virtual_apply(mut srv, "vp1", .Spawn {
+            key: "invbot",
+            name: "InvBot",
+            world: "world",
+            x: 0.5,
+            y: 64.0,
+            z: 0.5,
+            yaw: 0.0f32,
+            pitch: 0.0f32,
+            health: 20.0f32,
+            listed: false,
+        })
+        let .Some(eid) = vp_entity_id_for(srv, "vp1", "invbot") else {
+            assert false
+            return
+        }
+        // Empty inventory yields empty payload and count 0.
+        if srv.virtual_players.entries.get_view(eid) is .Some(vp) {
+            let (empty_p, empty_n) = vp_format_inventory_payload(srv, vp)
+            assert empty_p.is_empty()
+            assert empty_n == 0i64
+        } else {
+            assert false
+        }
+
+        // Populate hotbar slot 36 (enchanted sword), offhand 45 (totem), main slot 9 (speed potion).
+        let .Some(sword_id) = resolve_item_id(srv, "minecraft:diamond_sword") else {
+            assert false
+            return
+        }
+        let .Some(totem_id) = resolve_item_id(srv, "minecraft:totem_of_undying") else {
+            assert false
+            return
+        }
+        let .Some(pot_id) = resolve_item_id(srv, "minecraft:potion") else {
+            assert false
+            return
+        }
+        if srv.virtual_players.entries.remove(eid) is .Some(vp) {
+            let sword = menu_make_stack(srv, sword_id, 1u8)
+            sword.enchants.push(xb_menu.EnchantEntry { name: "minecraft:sharpness", level: 5u8 })
+            let pot = menu_make_stack(srv, pot_id, 1u8)
+            pot.potion_id = xb_menu.POTION_SPEED
+            vp.inventory[9u64] = move pot
+            vp.inventory[36u64] = move sword
+            vp.inventory[45u64] = menu_make_stack(srv, totem_id, 1u8)
+            let (payload, count) = vp_format_inventory_payload(srv, vp)
+            srv.virtual_players.entries.insert(eid, move vp)
+            assert count == 3i64
+            let lines = payload.lines()
+            assert lines.len() == 3u64
+            let saw_9 = false
+            let saw_36 = false
+            let saw_45 = false
+            for i in 0u64..lines.len() {
+                let line = lines[i]
+                let sep_opt: Option<u64> = try { .Some(line.find("|")?) } catch { NotFound => .None }
+                let .Some(sep) = sep_opt else {
+                    assert false
+                    return
+                }
+                let slot_s = line[0u64..sep]
+                let enc = line[(sep + 1u64)..line.len()]
+                let .Some(decoded) = plugin_stack_decode(srv, enc) else {
+                    assert false
+                    return
+                }
+                if slot_s == "9" {
+                    saw_9 = true
+                    assert item_name_by_id(srv, decoded.item_id) == "minecraft:potion"
+                    assert decoded.potion_id == xb_menu.POTION_SPEED
+                } else if slot_s == "36" {
+                    saw_36 = true
+                    assert item_name_by_id(srv, decoded.item_id) == "minecraft:diamond_sword"
+                    assert xb_menu.level_of(decoded, "minecraft:sharpness") == 5i32
+                } else if slot_s == "45" {
+                    saw_45 = true
+                    assert item_name_by_id(srv, decoded.item_id) == "minecraft:totem_of_undying"
+                } else {
+                    assert false
+                }
+            }
+            assert saw_9 && saw_36 && saw_45
+        } else {
+            assert false
+        }
+    }
+    std.sync.Shared.release_mutex(move cap_lay)
+    std.sync.Shared.release_mutex(move cap)
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "QueryInventory dispatches event 85 with decimal request channel, int_arg count, and owner isolation" {
+    // Requires xb_plugins/hot_host_lifecycle.blood is_virtual_query_event to accept 85u32.
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    let cap = std.sync.Shared.new_mutex(Q8CapturedEvent.new())
+    let cap_lay = cap.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), HotLoader.Q8Mock(cap_lay) } {
+        let (ok, srv) = q8_setup_server()
+        assert ok
+        assert srv.hot_plugins.load_plugin("vp1", "sim://q8_vp1.so", srv.tick, srv.play_conns.len()) is .Ok(_)
+        assert srv.hot_plugins.load_plugin("vp2", "sim://q8_vp2.so", srv.tick, srv.play_conns.len()) is .Ok(_)
+        virtual_apply(mut srv, "vp1", .Spawn {
+            key: "owned",
+            name: "OwnedBot",
+            world: "world",
+            x: 0.5,
+            y: 64.0,
+            z: 0.5,
+            yaw: 0.0f32,
+            pitch: 0.0f32,
+            health: 20.0f32,
+            listed: false,
+        })
+        virtual_apply(mut srv, "vp1", .Equip {
+            key: "owned",
+            slot: xb_api.VIRTUAL_SLOT_MAIN,
+            item: "minecraft:diamond_sword",
+            count: 1i32,
+        })
+
+        // Owner receives event 85 with decimal request ID in channel and slot count in int_arg.
+        virtual_apply(mut srv, "vp1", .QueryInventory { request: 707u64, key: "owned" })
+        std.sync.Shared.with_mutex(cap) { c =>
+            assert c.calls == 1u64
+            assert c.last_fn == 801u64
+            assert c.last_kind == 85u32
+            assert c.last_channel == "707"
+            assert c.last_int_arg == 1i64
+            assert c.last_world == "world"
+            assert c.last_text.starts_with("36|minecraft:diamond_sword|1|")
+        }
+
+        // Non-owner receives empty reply without leaking vp1's bot inventory.
+        virtual_apply(mut srv, "vp2", .QueryInventory { request: 708u64, key: "owned" })
+        std.sync.Shared.with_mutex(cap) { c =>
+            assert c.calls == 2u64
+            assert c.last_fn == 802u64
+            assert c.last_kind == 85u32
+            assert c.last_channel == "708"
+            assert c.last_int_arg == 0i64
+            assert c.last_text.is_empty()
+            assert c.last_world.is_empty()
+        }
+    }
+    std.sync.Shared.release_mutex(move cap_lay)
+    std.sync.Shared.release_mutex(move cap)
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "human QueryCombatState dispatches water, cobweb, using, use_ticks, shield_cd, hurt, and hotbar slot (C-SDK-016)" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    let cap = std.sync.Shared.new_mutex(Q8CapturedEvent.new())
+    let cap_lay = cap.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), HotLoader.Q8Mock(cap_lay) } {
+        let (ok, srv) = q8_setup_server()
+        assert ok
+        assert srv.hot_plugins.load_plugin("vp1", "sim://q8_vp1.so", srv.tick, srv.play_conns.len()) is .Ok(_)
+        // Place water at (2, 64, 2) and cobweb at (6, 64, 2).
+        q8_set_block(mut srv, 2, 64, 2, 2u32)
+        q8_set_block(mut srv, 6, 64, 2, 3u32)
+
+        let conn = join_offline_player(mut srv, hub, "CombatHuman")
+        if srv.sessions.remove(conn.raw) is .Some(s) {
+            s.x = 2.5
+            s.y = 64.0
+            s.z = 2.5
+            s.hurt_invuln_ticks = 9u8
+            s.is_using_item = true
+            s.use_item_elapsed = 14i32
+            s.shield_cooldown_ticks = 60u16
+            s.inventory.selected = 2u8
+            srv.sessions.insert(conn.raw, move s)
+        } else {
+            assert false
+            return
+        }
+
+        virtual_apply(mut srv, "vp1", .QueryCombatState { request: 901u64, target: "CombatHuman" })
+        std.sync.Shared.with_mutex(cap) { c =>
+            assert c.calls == 1u64
+            assert c.last_kind == xb_api.HOT_EVENT_VIRTUAL_QUERY_COMBAT
+            assert c.last_channel == "901"
+            assert c.last_int_arg == 0i64
+            assert c.last_text.contains("is_bot=false;")
+            assert c.last_text.contains("water=true;")
+            assert c.last_text.contains("cobweb=false;")
+            assert c.last_text.contains("using=true;")
+            assert c.last_text.contains("use_ticks=14;")
+            assert c.last_text.contains("shield_cd=60;")
+            assert c.last_text.contains("hurt=9;")
+            assert c.last_text.contains("slot=2;")
+        }
+
+        if srv.sessions.remove(conn.raw) is .Some(s) {
+            s.x = 6.5
+            s.y = 64.0
+            s.z = 2.5
+            srv.sessions.insert(conn.raw, move s)
+        } else {
+            assert false
+            return
+        }
+
+        virtual_apply(mut srv, "vp1", .QueryCombatState { request: 902u64, target: "CombatHuman" })
+        std.sync.Shared.with_mutex(cap) { c =>
+            assert c.calls == 2u64
+            assert c.last_channel == "902"
+            assert c.last_text.contains("water=false;")
+            assert c.last_text.contains("cobweb=true;")
+        }
+    }
+    std.sync.Shared.release_mutex(move cap_lay)
+    std.sync.Shared.release_mutex(move cap)
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}

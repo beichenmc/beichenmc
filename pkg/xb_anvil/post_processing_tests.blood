@@ -1,0 +1,684 @@
+/// Edge-case and roundtrip tests for Anvil `PostProcessing` serialization.
+namespace xb_anvil
+
+priv fn pp_expect_some<T>(move opt: Option<T>) -> T fails { AnvilError } {
+    let .Some(v) = opt else {
+        fail .MissingField("expected Some")
+    }
+    v
+}
+
+priv fn pp_encode_named(root: xb_nbt.NbtCompound) -> Vec<u8> fails { AnvilError } {
+    let buf = std.bytes.Bytes.new()
+    xb_nbt.encode_named("", root, mut buf) catch {
+        err => { fail .Nbt(err) }
+    }
+    std.bytes.Bytes.into_vec(move buf)
+}
+
+priv fn pp_decode_named(bytes: [u8]) -> xb_nbt.NbtCompound fails { AnvilError } {
+    let named = xb_nbt.decode_named(bytes) catch {
+        err => { fail .Nbt(err) }
+    }
+    move named.root
+}
+
+priv fn pp_assert_bytes_equal(a: [u8], b: [u8]) {
+    assert a.len() == b.len()
+    for i in 0..a.len() {
+        assert a[i] == b[i]
+    }
+}
+
+priv fn pp_make_base_root(cx: i32, min_section: i32, cz: i32, section_ys: [i8]) -> xb_nbt.NbtCompound {
+    let root = xb_nbt.NbtCompound.new()
+    root.put_int("DataVersion", MC_26_4_DATA_VERSION)
+    root.put_int("xPos", cx)
+    root.put_int("yPos", min_section)
+    root.put_int("zPos", cz)
+    root.put_str("status", DEFAULT_CHUNK_STATUS.clone())
+    let secs = xb_nbt.NbtList.with_capacity(section_ys.len())
+    for i in 0..section_ys.len() {
+        let sc = xb_nbt.NbtCompound.new()
+        sc.put_byte("Y", section_ys[i])
+        let bs = xb_nbt.NbtCompound.new()
+        let pal = xb_nbt.NbtList.with_capacity(1)
+        pal.push(.String("minecraft:air"))
+        bs.put_list("palette", move pal)
+        sc.put_compound("block_states", move bs)
+        secs.push(.Compound(move sc))
+    }
+    root.put_list("sections", move secs)
+    root
+}
+
+priv fn pp_section_marks_equal(chunk: xb_world_core.ChunkColumn, si: u64, expected: [u16]) {
+    if expected.len() == 0 {
+        if chunk.post_processing.get_view(si) is .Some(marks) {
+            assert marks.is_empty()
+        }
+        return
+    }
+    assert chunk.post_processing.len() == chunk.sections.len()
+    if chunk.post_processing.get_view(si) is .Some(marks) {
+        assert marks.len() == expected.len()
+        for i in 0..expected.len() {
+            assert marks[i] == expected[i]
+        }
+    } else {
+        assert false
+    }
+}
+
+test "PostProcessing absent, empty, and non-list root stay idle and consumed" {
+    let ys: [i8; 3] = [-4i8, -3i8, -2i8]
+
+    // Absent field.
+    let r_absent = pp_make_base_root(0, -4, 0, ys[0..3])
+    let rec_absent = decode_chunk_nbt(r_absent, .None, [])?
+    assert !rec_absent.chunk.has_post_processing()
+    assert rec_absent.chunk.post_processing.is_empty()
+    assert !rec_absent.extra_root.contains("PostProcessing")
+
+    // Empty outer list.
+    let r_empty = pp_make_base_root(0, -4, 0, ys[0..3])
+    r_empty.put_list("PostProcessing", xb_nbt.NbtList.new())
+    let rec_empty = decode_chunk_nbt(r_empty, .None, [])?
+    assert !rec_empty.chunk.has_post_processing()
+    assert rec_empty.chunk.post_processing.is_empty()
+    assert !rec_empty.extra_root.contains("PostProcessing")
+
+    // Outer list containing only empty section lists.
+    let r_inner_empty = pp_make_base_root(0, -4, 0, ys[0..3])
+    let empty_outer = xb_nbt.NbtList.with_capacity(3)
+    for _ in 0..3 {
+        empty_outer.push(.List(xb_nbt.NbtList.new()))
+    }
+    r_inner_empty.put_list("PostProcessing", move empty_outer)
+    let rec_inner_empty = decode_chunk_nbt(r_inner_empty, .None, [])?
+    assert !rec_inner_empty.chunk.has_post_processing()
+    assert rec_inner_empty.chunk.post_processing.is_empty()
+    assert !rec_inner_empty.extra_root.contains("PostProcessing")
+
+    // Non-list root PostProcessing (Int and Compound) is tolerated and consumed, not copied to extra_root.
+    let r_int = pp_make_base_root(0, -4, 0, ys[0..3])
+    r_int.put_int("PostProcessing", 7)
+    let rec_int = decode_chunk_nbt(r_int, .None, [])?
+    assert !rec_int.chunk.has_post_processing()
+    assert !rec_int.extra_root.contains("PostProcessing")
+
+    let r_comp = pp_make_base_root(0, -4, 0, ys[0..3])
+    let bad_c = xb_nbt.NbtCompound.new()
+    bad_c.put_int("stale", 1)
+    r_comp.put_compound("PostProcessing", move bad_c)
+    let rec_comp = decode_chunk_nbt(r_comp, .None, [])?
+    assert !rec_comp.chunk.has_post_processing()
+    assert !rec_comp.extra_root.contains("PostProcessing")
+}
+
+test "PostProcessing preserves duplicates, insertion order, negative coords, and ignores border light sections" {
+    let pos = xb_math.ChunkPos.new(-7, -3)
+    let col = xb_world_core.ChunkColumn.empty(pos, -64, 5, 0u32)
+    // Light layers include below-world (index 0) and above-world (index 6) border sections.
+    let light = xb_world_core.ChunkLightData.empty(7)
+    let blk_below = xb_world_core.new_light_layer(0u8)
+    blk_below[0] = 0x05u8
+    light.block[0] = .Some(move blk_below)
+    let sky_above = xb_world_core.new_light_layer(0xFFu8)
+    sky_above[0] = 0xE0u8
+    light.sky[6] = .Some(move sky_above)
+
+    let p0a = xb_math.BlockPos.new(pos.x * 16 + 0, -64, pos.z * 16 + 0)
+    let p0b = xb_math.BlockPos.new(pos.x * 16 + 15, -49, pos.z * 16 + 15)
+    let p2a = xb_math.BlockPos.new(pos.x * 16 + 3, -30, pos.z * 16 + 9)
+    let p2b = xb_math.BlockPos.new(pos.x * 16 + 11, -17, pos.z * 16 + 2)
+    let p4a = xb_math.BlockPos.new(pos.x * 16 + 7, 15, pos.z * 16 + 4)
+
+    // Deliberate duplicates and non-sorted insertion order across non-adjacent sections.
+    col.mark_post_processing(p0b)
+    col.mark_post_processing(p0a)
+    col.mark_post_processing(p0b)
+    col.mark_post_processing(p2a)
+    col.mark_post_processing(p2b)
+    col.mark_post_processing(p2a)
+    col.mark_post_processing(p4a)
+
+    let ref_root = encode_chunk_nbt(col, .Some(light), 10i64, 20i64, DEFAULT_CHUNK_STATUS, [], .None, [])
+    let ref_bytes = pp_encode_named(ref_root)?
+    let fast_bytes = encode_save_chunk_bytes(SaveChunkInput {
+        chunk: move col,
+        light: .Some(move light),
+        inhabited_time: 10i64,
+        last_update: 20i64,
+        status: DEFAULT_CHUNK_STATUS,
+        block_entities: Vec.new(),
+        extra_root: xb_nbt.NbtCompound.new(),
+        codec: CODEC_NONE,
+        timestamp: 1u32,
+    }, .None, [])?
+    pp_assert_bytes_equal(fast_bytes.view_of(), ref_bytes.view_of())
+
+    let wire_root = pp_decode_named(fast_bytes.view_of())?
+    let pp_wire = pp_expect_some(wire_root.get_list("PostProcessing"))?
+    // Exactly 5 content sections, NOT 7 with border light sections.
+    assert pp_wire.len() == 5
+
+    let rec = decode_chunk_nbt(wire_root, .None, [])?
+    assert rec.chunk.has_post_processing()
+    assert rec.chunk.post_processing.len() == 5
+    assert !rec.extra_root.contains("PostProcessing")
+
+    let exp0: [u16; 3] = [4095u16, 0u16, 4095u16]
+    let exp2_0: u16 = (3u64 | (2u64 << 4u64) | (9u64 << 8u64)).to_u16()
+    let exp2_1: u16 = (11u64 | (15u64 << 4u64) | (2u64 << 8u64)).to_u16()
+    let exp2: [u16; 3] = [exp2_0, exp2_1, exp2_0]
+    let exp4_0: u16 = (7u64 | (15u64 << 4u64) | (4u64 << 8u64)).to_u16()
+    let exp4: [u16; 1] = [exp4_0]
+
+    pp_section_marks_equal(rec.chunk, 0, exp0[0..3])
+    pp_section_marks_equal(rec.chunk, 1, [])
+    pp_section_marks_equal(rec.chunk, 2, exp2[0..3])
+    pp_section_marks_equal(rec.chunk, 3, [])
+    pp_section_marks_equal(rec.chunk, 4, exp4[0..1])
+
+    assert xb_world_core.unpack_post_processing_pos(pos, -64, 0, exp0[0]) == p0b
+    assert xb_world_core.unpack_post_processing_pos(pos, -64, 0, exp0[1]) == p0a
+    assert xb_world_core.unpack_post_processing_pos(pos, -64, 2, exp2_0) == p2a
+    assert xb_world_core.unpack_post_processing_pos(pos, -64, 2, exp2_1) == p2b
+    assert xb_world_core.unpack_post_processing_pos(pos, -64, 4, exp4_0) == p4a
+}
+
+test "PostProcessing maps negative non-overworld min_y with sparse out-of-order sections" {
+    let ys: [i8; 2] = [-6i8, -8i8]
+    let root = pp_make_base_root(2, -8, -4, ys[0..2])
+    // Add a light-only section at Y = -9 below min_section (-8).
+    if root.get_list("sections") is .Some(secs) {
+        let below = xb_nbt.NbtCompound.new()
+        below.put_byte("Y", -9i8)
+        let sky: Vec<i8> = Vec.with_capacity(xb_world_core.LIGHT_LAYER_BYTES)
+        for _ in 0..xb_world_core.LIGHT_LAYER_BYTES { sky.push(0i8) }
+        below.put_byte_array("SkyLight", move sky)
+        secs.push(.Compound(move below))
+        root.put_list("sections", move secs)
+    }
+
+    let pp = xb_nbt.NbtList.with_capacity(3)
+    let s0 = xb_nbt.NbtList.with_capacity(1)
+    let off0: u16 = (4u64 | (3u64 << 4u64) | (5u64 << 8u64)).to_u16()
+    s0.push(.Short(off0.to_i16()))
+    pp.push(.List(move s0))
+    pp.push(.List(xb_nbt.NbtList.new()))
+    let s2 = xb_nbt.NbtList.with_capacity(1)
+    let off2: u16 = (12u64 | (1u64 << 4u64) | (6u64 << 8u64)).to_u16()
+    s2.push(.Short(off2.to_i16()))
+    pp.push(.List(move s2))
+    root.put_list("PostProcessing", move pp)
+
+    let rec = decode_chunk_nbt(root, .None, [])?
+    assert rec.chunk.min_y == -128
+    assert rec.chunk.sections.len() == 3
+    let exp0: [u16; 1] = [off0]
+    let exp2: [u16; 1] = [off2]
+    pp_section_marks_equal(rec.chunk, 0, exp0[0..1])
+    pp_section_marks_equal(rec.chunk, 1, [])
+    pp_section_marks_equal(rec.chunk, 2, exp2[0..1])
+
+    let p0 = xb_world_core.unpack_post_processing_pos(rec.chunk.pos, rec.chunk.min_y, 0, off0)
+    let p2 = xb_world_core.unpack_post_processing_pos(rec.chunk.pos, rec.chunk.min_y, 2, off2)
+    assert p0 == xb_math.BlockPos.new(32 + 4, -128 + 3, -64 + 5)
+    assert p2 == xb_math.BlockPos.new(32 + 12, -96 + 1, -64 + 6)
+
+    // Re-encode via both writers and verify byte-for-byte parity.
+    let ref_bytes = pp_encode_named(encode_chunk_nbt(rec.chunk, .None, 0i64, 0i64, DEFAULT_CHUNK_STATUS, [], .None, []))?
+    let fast_bytes = encode_save_chunk_bytes(SaveChunkInput {
+        chunk: move rec.chunk,
+        light: .None,
+        inhabited_time: 0i64,
+        last_update: 0i64,
+        status: DEFAULT_CHUNK_STATUS,
+        block_entities: Vec.new(),
+        extra_root: xb_nbt.NbtCompound.new(),
+        codec: CODEC_NONE,
+        timestamp: 1u32,
+    }, .None, [])?
+    pp_assert_bytes_equal(fast_bytes.view_of(), ref_bytes.view_of())
+}
+
+test "PostProcessing tolerates invalid nested entries, preserves section index, keeps raw shorts, drops extra sections" {
+    let ys: [i8; 3] = [-4i8, -3i8, -2i8]
+    let root = pp_make_base_root(1, -4, 1, ys[0..3])
+
+    // Heterogeneous outer list: index 0 is Int (skipped, must NOT shift index 1 to 0);
+    // index 1 is a heterogeneous inner list mixing Byte/Short/Int/String/negative Short;
+    // index 2 is empty; indices 3 and 4 exceed section_count (3) and are dropped.
+    let outer = xb_nbt.NbtList.new()
+    outer.push(.Int(99))
+    let inner1 = xb_nbt.NbtList.new()
+    inner1.push(.Byte(1i8))
+    inner1.push(.Short(514i16))
+    inner1.push(.Int(77))
+    inner1.push(.String("ignored"))
+    inner1.push(.Short(-1i16))
+    inner1.push(.Short(514i16))
+    outer.push(.List(move inner1))
+    outer.push(.List(xb_nbt.NbtList.new()))
+    let extra3 = xb_nbt.NbtList.new()
+    extra3.push(.Short(4095i16))
+    outer.push(.List(move extra3))
+    let extra4 = xb_nbt.NbtList.new()
+    extra4.push(.Short(12i16))
+    outer.push(.List(move extra4))
+    root.put_list("PostProcessing", move outer)
+
+    // Roundtrip through binary NBT so heterogeneous {"": ...} wrappers are exercised.
+    let wire = pp_encode_named(root)?
+    let decoded_root = pp_decode_named(wire.view_of())?
+    let rec = decode_chunk_nbt(decoded_root, .None, [])?
+    assert rec.chunk.sections.len() == 3
+    assert rec.chunk.post_processing.len() == 3
+    assert !rec.extra_root.contains("PostProcessing")
+
+    let exp1: [u16; 3] = [514u16, 65535u16, 514u16]
+    pp_section_marks_equal(rec.chunk, 0, [])
+    pp_section_marks_equal(rec.chunk, 1, exp1[0..3])
+    pp_section_marks_equal(rec.chunk, 2, [])
+}
+
+test "PostProcessing re-save after clear cannot be revived by stale extra_root on either writer" {
+    let pos = xb_math.ChunkPos.new(3, -5)
+    let col = xb_world_core.ChunkColumn.empty(pos, -64, 4, 0u32)
+    col.mark_post_processing(xb_math.BlockPos.new(48, -64, -80))
+    assert col.has_post_processing()
+
+    // Clear marks as post-processing completion does.
+    col.post_processing = []
+    assert !col.has_post_processing()
+
+    let stale_pp = xb_nbt.NbtList.with_capacity(2)
+    let stale_s0 = xb_nbt.NbtList.with_capacity(1)
+    stale_s0.push(.Short(123i16))
+    stale_pp.push(.List(move stale_s0))
+    let stale_s1 = xb_nbt.NbtList.with_capacity(1)
+    stale_s1.push(.Short(456i16))
+    stale_pp.push(.List(move stale_s1))
+
+    // 1. Standard DOM writer emits empty per-section lists.
+    let dom_root = encode_chunk_nbt(col, .None, 0i64, 0i64, DEFAULT_CHUNK_STATUS, [], .None, [])
+    let dom_pp = pp_expect_some(dom_root.get_list("PostProcessing"))?
+    assert dom_pp.len() == 4
+    for si in 0..4 {
+        let .Some(xb_nbt.NbtTag.List(inner)) = dom_pp.get_view(si) else {
+            assert false
+            return
+        }
+        assert inner.is_empty()
+    }
+    let dom_rec = decode_chunk_nbt(dom_root, .None, [])?
+    assert !dom_rec.chunk.has_post_processing()
+    assert !dom_rec.extra_root.contains("PostProcessing")
+
+    // 2. Direct streaming writer (empty extra_root) emits empty per-section lists.
+    let direct_bytes = encode_save_chunk_bytes(SaveChunkInput {
+        chunk: move col,
+        light: .None,
+        inhabited_time: 0i64,
+        last_update: 0i64,
+        status: DEFAULT_CHUNK_STATUS,
+        block_entities: Vec.new(),
+        extra_root: xb_nbt.NbtCompound.new(),
+        codec: CODEC_NONE,
+        timestamp: 1u32,
+    }, .None, [])?
+    let direct_root = pp_decode_named(direct_bytes.view_of())?
+    let direct_rec = decode_chunk_nbt(direct_root, .None, [])?
+    assert !direct_rec.chunk.has_post_processing()
+    assert !direct_rec.extra_root.contains("PostProcessing")
+
+    // 3. Fallback extra_root writer ignores stale PostProcessing while preserving unrelated keys.
+    let extra = xb_nbt.NbtCompound.new()
+    extra.put_list("PostProcessing", move stale_pp)
+    extra.put_str("custom_keep", "yes")
+    let fallback_bytes = encode_save_chunk_bytes(SaveChunkInput {
+        chunk: move direct_rec.chunk,
+        light: .None,
+        inhabited_time: 0i64,
+        last_update: 0i64,
+        status: DEFAULT_CHUNK_STATUS,
+        block_entities: Vec.new(),
+        extra_root: move extra,
+        codec: CODEC_NONE,
+        timestamp: 2u32,
+    }, .None, [])?
+    let fb_root = pp_decode_named(fallback_bytes.view_of())?
+    let fb_pp = pp_expect_some(fb_root.get_list("PostProcessing"))?
+    assert fb_pp.len() == 4
+    for si in 0..4 {
+        let .Some(xb_nbt.NbtTag.List(inner)) = fb_pp.get_view(si) else {
+            assert false
+            return
+        }
+        assert inner.is_empty()
+    }
+    let fb_rec = decode_chunk_nbt(fb_root, .None, [])?
+    assert !fb_rec.chunk.has_post_processing()
+    assert fb_rec.extra_root.get_str("custom_keep") == .Some("yes")
+    assert !fb_rec.extra_root.contains("PostProcessing")
+}
+
+test "PostProcessing roundtrips through AnvilWorldStore save_chunk, batch, and precompressed pipeline" {
+    provide { std.sys.MemFs() } {
+        let store = AnvilWorldStore.open("/pp_world")?
+        let p1 = xb_math.ChunkPos.new(0, 0)
+        let p2 = xb_math.ChunkPos.new(1, 0)
+
+        let c1 = xb_world_core.ChunkColumn.empty(p1, -64, 4, 0u32)
+        let m1a = xb_math.BlockPos.new(2, -64, 3)
+        let m1b = xb_math.BlockPos.new(9, -33, 14)
+        c1.mark_post_processing(m1a)
+        c1.mark_post_processing(m1b)
+        c1.mark_post_processing(m1a)
+
+        let _ = store.save_chunk(SaveChunkInput {
+            chunk: move c1,
+            light: .None,
+            inhabited_time: 1i64,
+            last_update: 2i64,
+            status: DEFAULT_CHUNK_STATUS,
+            block_entities: Vec.new(),
+            extra_root: xb_nbt.NbtCompound.new(),
+            codec: CODEC_ZLIB,
+            timestamp: 10u32,
+        }, .None, [], 10u32)?
+
+        let loaded1 = pp_expect_some(store.load_chunk(p1, .None, [])?)?
+        assert loaded1.chunk.has_post_processing()
+        assert !loaded1.extra_root.contains("PostProcessing")
+        let off1a: u16 = (2u64 | (0u64 << 4u64) | (3u64 << 8u64)).to_u16()
+        let off1b: u16 = (9u64 | (15u64 << 4u64) | (14u64 << 8u64)).to_u16()
+        let exp_s0: [u16; 2] = [off1a, off1a]
+        let exp_s1: [u16; 1] = [off1b]
+        pp_section_marks_equal(loaded1.chunk, 0, exp_s0[0..2])
+        pp_section_marks_equal(loaded1.chunk, 1, exp_s1[0..1])
+        pp_section_marks_equal(loaded1.chunk, 2, [])
+        pp_section_marks_equal(loaded1.chunk, 3, [])
+
+        // Clear marks, attach stale extra_root PostProcessing, and re-save via prepare + commit_precompressed_batch.
+        loaded1.chunk.post_processing = []
+        let stale = xb_nbt.NbtList.with_capacity(1)
+        let stale_inner = xb_nbt.NbtList.with_capacity(1)
+        stale_inner.push(.Short(off1a.to_i16()))
+        stale.push(.List(move stale_inner))
+        loaded1.extra_root.put_list("PostProcessing", move stale)
+
+        let prepared = prepare_save_chunk_entry(SaveChunkInput {
+            chunk: move loaded1.chunk,
+            light: .None,
+            inhabited_time: loaded1.inhabited_time,
+            last_update: loaded1.last_update,
+            status: loaded1.status,
+            block_entities: move loaded1.block_entities,
+            extra_root: move loaded1.extra_root,
+            codec: CODEC_LZ4,
+            timestamp: 20u32,
+        }, .None, [], RegionOptions.default())?
+        let pre_batch: Vec<PrecompressedRegionEntry> = Vec.with_capacity(1)
+        pre_batch.push(move prepared)
+        let _ = store.commit_precompressed_batch(move pre_batch, 20u32)?
+
+        let reloaded1 = pp_expect_some(store.load_chunk(p1, .None, [])?)?
+        assert !reloaded1.chunk.has_post_processing()
+        assert !reloaded1.extra_root.contains("PostProcessing")
+
+        // Batch save mixes a cleared chunk and a newly marked chunk in the same region.
+        let c2 = xb_world_core.ChunkColumn.empty(p2, -64, 4, 0u32)
+        let m2 = xb_math.BlockPos.new(16 + 5, -16 + 7, 8)
+        c2.mark_post_processing(m2)
+        let batch: Vec<SaveChunkInput> = Vec.with_capacity(2)
+        batch.push(SaveChunkInput {
+            chunk: move reloaded1.chunk,
+            light: .None,
+            inhabited_time: 0i64,
+            last_update: 0i64,
+            status: DEFAULT_CHUNK_STATUS,
+            block_entities: Vec.new(),
+            extra_root: xb_nbt.NbtCompound.new(),
+            codec: CODEC_ZLIB,
+            timestamp: 30u32,
+        })
+        batch.push(SaveChunkInput {
+            chunk: move c2,
+            light: .None,
+            inhabited_time: 0i64,
+            last_update: 0i64,
+            status: DEFAULT_CHUNK_STATUS,
+            block_entities: Vec.new(),
+            extra_root: xb_nbt.NbtCompound.new(),
+            codec: CODEC_ZLIB,
+            timestamp: 30u32,
+        })
+        let _ = store.save_chunks_batch(batch.view_of(), .None, [], 30u32)?
+        let got1 = pp_expect_some(store.load_chunk(p1, .None, [])?)?
+        let got2 = pp_expect_some(store.load_chunk(p2, .None, [])?)?
+        assert !got1.chunk.has_post_processing()
+        assert got2.chunk.has_post_processing()
+        let off2: u16 = (5u64 | (7u64 << 4u64) | (8u64 << 8u64)).to_u16()
+        let exp2_s3: [u16; 1] = [off2]
+        pp_section_marks_equal(got2.chunk, 0, [])
+        pp_section_marks_equal(got2.chunk, 1, [])
+        pp_section_marks_equal(got2.chunk, 2, [])
+        pp_section_marks_equal(got2.chunk, 3, exp2_s3[0..1])
+    }
+}
+
+priv fn pp_assert_ticks_equal(a: [xb_world_core.GeneratedTick], b: [xb_world_core.GeneratedTick]) {
+    assert a.len() == b.len()
+    for i in 0..a.len() {
+        assert a[i].id == b[i].id
+        assert a[i].x == b[i].x
+        assert a[i].y == b[i].y
+        assert a[i].z == b[i].z
+        assert a[i].delay == b[i].delay
+        assert a[i].priority == b[i].priority
+    }
+}
+
+priv fn pp_assert_u64_equal(a: [u64], b: [u64]) {
+    assert a.len() == b.len()
+    for i in 0..a.len() {
+        assert a[i] == b[i]
+    }
+}
+
+test "AT08-10 roundtrip OCEAN_FLOOR, block_ticks, fluid_ticks, and PostProcessing without registry" {
+    let pos = xb_math.ChunkPos.new(-2, 4)
+    let col = xb_world_core.ChunkColumn.empty(pos, -64, 4, 0u32)
+    // Distinct values across all 4 heightmaps so OCEAN_FLOOR cannot alias MOTION_BLOCKING.
+    col.world_surface.set_offset(1, 2, 60u32)
+    col.ocean_floor.set_offset(1, 2, 42u32)
+    col.motion_blocking.set_offset(1, 2, 55u32)
+    col.motion_blocking_no_leaves.set_offset(1, 2, 51u32)
+    col.mark_post_processing(xb_math.BlockPos.new(-32 + 3, -64 + 5, 64 + 7))
+    col.block_ticks = [
+        xb_world_core.GeneratedTick {
+            id: "minecraft:birch_leaves",
+            x: -31,
+            y: -50,
+            z: 66,
+            delay: 1,
+            priority: -1,
+        },
+    ]
+    col.fluid_ticks = [
+        xb_world_core.GeneratedTick {
+            id: "minecraft:water",
+            x: -29,
+            y: -60,
+            z: 70,
+            delay: 5,
+            priority: 0,
+        },
+    ]
+
+    let expected_of = col.ocean_floor.data.clone()
+    let expected_ws = col.world_surface.data.clone()
+    let expected_mb = col.motion_blocking.data.clone()
+    let expected_nl = col.motion_blocking_no_leaves.data.clone()
+    let expected_bt = col.block_ticks.clone()
+    let expected_ft = col.fluid_ticks.clone()
+
+    // Both DOM and direct streaming encoders emit all 4 heightmaps + PostProcessing + ticks byte-for-byte.
+    let dom_root = encode_chunk_nbt(col, .None, 7i64, 9i64, DEFAULT_CHUNK_STATUS, [], .None, [])
+    let dom_bytes = pp_encode_named(dom_root)?
+    let fast_bytes = encode_save_chunk_bytes(SaveChunkInput {
+        chunk: move col,
+        light: .None,
+        inhabited_time: 7i64,
+        last_update: 9i64,
+        status: DEFAULT_CHUNK_STATUS,
+        block_entities: Vec.new(),
+        extra_root: xb_nbt.NbtCompound.new(),
+        codec: CODEC_NONE,
+        timestamp: 1u32,
+    }, .None, [])?
+    pp_assert_bytes_equal(fast_bytes.view_of(), dom_bytes.view_of())
+
+    let wire_root = pp_decode_named(fast_bytes.view_of())?
+    let hm = pp_expect_some(wire_root.get_compound("Heightmaps"))?
+    assert hm.get_long_array("WORLD_SURFACE").is_some()
+    assert hm.get_long_array("OCEAN_FLOOR").is_some()
+    assert hm.get_long_array("MOTION_BLOCKING").is_some()
+    assert hm.get_long_array("MOTION_BLOCKING_NO_LEAVES").is_some()
+    assert pp_expect_some(wire_root.get_list("block_ticks"))?.len() == 1
+    assert pp_expect_some(wire_root.get_list("fluid_ticks"))?.len() == 1
+    assert pp_expect_some(wire_root.get_list("PostProcessing"))?.len() == 4
+
+    // Decode into ChunkColumn: all modeled keys live on ChunkColumn, none move to extra_root.
+    let rec = decode_chunk_nbt(wire_root, .None, [])?
+    pp_assert_u64_equal(rec.chunk.world_surface.data.view_of(), expected_ws.view_of())
+    pp_assert_u64_equal(rec.chunk.ocean_floor.data.view_of(), expected_of.view_of())
+    pp_assert_u64_equal(rec.chunk.motion_blocking.data.view_of(), expected_mb.view_of())
+    pp_assert_u64_equal(rec.chunk.motion_blocking_no_leaves.data.view_of(), expected_nl.view_of())
+    pp_assert_ticks_equal(rec.chunk.block_ticks.view_of(), expected_bt.view_of())
+    pp_assert_ticks_equal(rec.chunk.fluid_ticks.view_of(), expected_ft.view_of())
+    assert rec.chunk.has_post_processing()
+    assert !rec.extra_root.contains("Heightmaps")
+    assert !rec.extra_root.contains("PostProcessing")
+    assert !rec.extra_root.contains("block_ticks")
+    assert !rec.extra_root.contains("fluid_ticks")
+
+    // Re-encoding immediately without ticking matches the original bytes exactly.
+    let resaved_bytes = encode_save_chunk_bytes(SaveChunkInput {
+        chunk: move rec.chunk,
+        light: .None,
+        inhabited_time: rec.inhabited_time,
+        last_update: rec.last_update,
+        status: rec.status,
+        block_entities: move rec.block_entities,
+        extra_root: move rec.extra_root,
+        codec: CODEC_NONE,
+        timestamp: 1u32,
+    }, .None, [])?
+    pp_assert_bytes_equal(resaved_bytes.view_of(), dom_bytes.view_of())
+}
+
+test "AT08-10 cleared ticks cannot be revived by stale extra_root and unrelated metadata persists" {
+    let pos = xb_math.ChunkPos.new(1, -1)
+    let col = xb_world_core.ChunkColumn.empty(pos, -64, 2, 0u32)
+    col.ocean_floor.set_offset(0, 0, 12u32)
+
+    let stale_bt = xb_nbt.NbtList.new()
+    let sbt = xb_nbt.NbtCompound.new()
+    sbt.put_str("i", "minecraft:oak_leaves")
+    sbt.put_int("x", 16)
+    sbt.put_int("y", -60)
+    sbt.put_int("z", -16)
+    sbt.put_int("t", 2)
+    sbt.put_int("p", 0)
+    stale_bt.push(.Compound(move sbt))
+
+    let stale_ft = xb_nbt.NbtList.new()
+    let sft = xb_nbt.NbtCompound.new()
+    sft.put_str("i", "minecraft:lava")
+    sft.put_int("x", 17)
+    sft.put_int("y", -60)
+    sft.put_int("z", -16)
+    sft.put_int("t", 30)
+    sft.put_int("p", 0)
+    stale_ft.push(.Compound(move sft))
+
+    let extra_hm = xb_nbt.NbtCompound.new()
+    let wg_arr: Vec<i64> = Vec.with_capacity(col.world_surface.data.len())
+    for i in 0..col.world_surface.data.len() {
+        wg_arr.push(col.world_surface.data[i].cast_signed())
+    }
+    extra_hm.put_long_array("WORLD_SURFACE_WG", move wg_arr)
+
+    let extra = xb_nbt.NbtCompound.new()
+    extra.put_list("block_ticks", move stale_bt)
+    extra.put_list("fluid_ticks", move stale_ft)
+    extra.put_compound("Heightmaps", move extra_hm)
+    extra.put_str("custom_keep", "alive")
+
+    let wire = encode_save_chunk_bytes(SaveChunkInput {
+        chunk: move col,
+        light: .None,
+        inhabited_time: 0i64,
+        last_update: 0i64,
+        status: DEFAULT_CHUNK_STATUS,
+        block_entities: Vec.new(),
+        extra_root: move extra,
+        codec: CODEC_NONE,
+        timestamp: 1u32,
+    }, .None, [])?
+    let root = pp_decode_named(wire.view_of())?
+    assert !root.contains("block_ticks")
+    assert !root.contains("fluid_ticks")
+    let hm = pp_expect_some(root.get_compound("Heightmaps"))?
+    assert hm.get_long_array("OCEAN_FLOOR").is_some()
+    assert hm.get_long_array("WORLD_SURFACE_WG").is_some()
+
+    let rec = decode_chunk_nbt(root, .None, [])?
+    assert rec.chunk.block_ticks.is_empty()
+    assert rec.chunk.fluid_ticks.is_empty()
+    assert !rec.extra_root.contains("block_ticks")
+    assert !rec.extra_root.contains("fluid_ticks")
+    assert rec.extra_root.get_str("custom_keep") == .Some("alive")
+    let rec_hm = pp_expect_some(rec.extra_root.get_compound("Heightmaps"))?
+    assert !rec_hm.contains("OCEAN_FLOOR")
+    assert rec_hm.get_long_array("WORLD_SURFACE_WG").is_some()
+}
+
+test "AT08-10 malformed tick entries are skipped safely and valid entries decode" {
+    let ys: [i8; 2] = [-4i8, -3i8]
+    let root = pp_make_base_root(0, -4, 0, ys[0..2])
+    let mixed = xb_nbt.NbtList.new()
+    mixed.push(.Int(42))
+    let incomplete = xb_nbt.NbtCompound.new()
+    incomplete.put_str("i", "minecraft:stone")
+    incomplete.put_int("x", 1)
+    mixed.push(.Compound(move incomplete))
+    let valid = xb_nbt.NbtCompound.new()
+    valid.put_str("i", "minecraft:sand")
+    valid.put_int("x", 2)
+    valid.put_int("y", -50)
+    valid.put_int("z", 3)
+    valid.put_int("t", 4)
+    valid.put_int("p", -2)
+    mixed.push(.Compound(move valid))
+    root.put_list("block_ticks", move mixed)
+    root.put_int("fluid_ticks", 99)
+
+    let wire = pp_encode_named(root)?
+    let decoded_root = pp_decode_named(wire.view_of())?
+    let rec = decode_chunk_nbt(decoded_root, .None, [])?
+    assert rec.chunk.block_ticks.len() == 1
+    assert rec.chunk.block_ticks[0].id == "minecraft:sand"
+    assert rec.chunk.block_ticks[0].x == 2
+    assert rec.chunk.block_ticks[0].y == -50
+    assert rec.chunk.block_ticks[0].z == 3
+    assert rec.chunk.block_ticks[0].delay == 4
+    assert rec.chunk.block_ticks[0].priority == -2
+    assert rec.chunk.fluid_ticks.is_empty()
+    assert !rec.extra_root.contains("block_ticks")
+    assert !rec.extra_root.contains("fluid_ticks")
+}

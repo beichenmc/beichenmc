@@ -1,0 +1,369 @@
+/// Consumer-visible tests for the two-stage schematic bake split:
+/// main-thread capture of compact immutable settings and pure worker bake.
+namespace xb_server
+
+priv fn sdt_setup_server() -> (bool, ServerState) {
+    let cfg = ServerConfig.default()
+    cfg.compression_threshold = -1
+    cfg.view_distance = 2u8
+    let srv = ServerState.minimal(move cfg)
+    let blocks_json = """
+    {"state_fields":["props","destroy_speed","explosion_resistance","light","light_damp","occludes","solid","blocks_motion","random_tick","air","replaceable","liquid","extra"],"shapes":[],"blocks":[{"name":"minecraft:air","id":0,"friction":0.6,"speed_factor":1.0,"jump_factor":1.0,"explosion_resistance":0.0,"bounce_restitution":0.0,"property_keys":[],"property_values":[],"state_min":0,"state_max":0,"default_state":0,"has_block_entity":false},{"name":"minecraft:stone","id":1,"item":"minecraft:stone","friction":0.6,"speed_factor":1.0,"jump_factor":1.0,"explosion_resistance":6.0,"bounce_restitution":0.0,"property_keys":[],"property_values":[],"state_min":1,"state_max":1,"default_state":1,"has_block_entity":false},{"name":"minecraft:glowstone","id":2,"item":"minecraft:glowstone","friction":0.6,"speed_factor":1.0,"jump_factor":1.0,"explosion_resistance":0.3,"bounce_restitution":0.0,"property_keys":[],"property_values":[],"state_min":2,"state_max":2,"default_state":2,"has_block_entity":false},{"name":"minecraft:chest","id":3,"item":"minecraft:chest","friction":0.6,"speed_factor":1.0,"jump_factor":1.0,"explosion_resistance":2.5,"bounce_restitution":0.0,"property_keys":[],"property_values":[],"state_min":3,"state_max":3,"default_state":3,"has_block_entity":true},{"name":"minecraft:oak_stairs","id":4,"item":"minecraft:oak_stairs","friction":0.6,"speed_factor":1.0,"jump_factor":1.0,"explosion_resistance":3.0,"bounce_restitution":0.0,"property_keys":["facing","half"],"property_values":[["north","south","east","west"],["bottom","top"]],"state_min":4,"state_max":11,"default_state":4,"has_block_entity":false}],"states":[[[],0.0,0.0,0,0,false,false,false,false,true,true,false,0],[[],1.5,6.0,0,15,true,true,true,false,false,false,false,1],[[],0.3,0.3,15,15,true,true,true,false,false,false,false,2],[[],2.5,2.5,0,0,false,true,true,false,false,false,false,3],[["north","bottom"],2.0,3.0,0,0,false,true,true,false,false,false,false,4],[["north","top"],2.0,3.0,0,0,false,true,true,false,false,false,false,4],[["south","bottom"],2.0,3.0,0,0,false,true,true,false,false,false,false,4],[["south","top"],2.0,3.0,0,0,false,true,true,false,false,false,false,4],[["east","bottom"],2.0,3.0,0,0,false,true,true,false,false,false,false,4],[["east","top"],2.0,3.0,0,0,false,true,true,false,false,false,false,4],[["west","bottom"],2.0,3.0,0,0,false,true,true,false,false,false,false,4],[["west","top"],2.0,3.0,0,0,false,true,true,false,false,false,false,4]]}
+    """
+    let breg_opt: Option<xb_data.BlockRegistry> = try {
+        .Some(xb_data.BlockRegistry.parse(std.bytes.of_str(blocks_json).view_of(), "mem:sdt_blocks.json")?)
+    } catch {
+        err => { let _ = err; .None },
+    }
+    let .Some(breg) = move breg_opt else { return (false, move srv) }
+    let breg_view: Option<view xb_data.BlockRegistry> = .Some(breg)
+    let opacity = build_light_opacity(breg_view, 1u32, 1u32, 1u32)
+    srv.light = xb_light.LightEngine.new(srv.flat_spec.min_y, srv.flat_spec.section_count, true, move opacity)
+    srv.stage6 = Stage6State.new_seeded(breg_view, 0i64)
+    srv.block_registry = .Some(move breg)
+    srv.biome_names = ["minecraft:plains", "minecraft:desert"]
+    srv.plains_biome_id = 0u32
+    (true, move srv)
+}
+
+priv fn sdt_make_chest_be(rx: i32, ry: i32, rz: i32, item_count: i32) -> xb_nbt.NbtCompound {
+    let be = xb_nbt.NbtCompound.new()
+    be.put_str("id", "minecraft:chest")
+    be.put_int("x", rx)
+    be.put_int("y", ry)
+    be.put_int("z", rz)
+    let item = xb_nbt.NbtCompound.new()
+    item.put_byte("Slot", 0i8)
+    item.put_str("id", "xbeichen:item_7")
+    item.put_int("count", item_count)
+    let items = xb_nbt.NbtList.new()
+    items.push(.Compound(move item))
+    be.put_list("Items", move items)
+    be
+}
+
+priv fn sdt_make_source() -> TemplateSource {
+    let w = 18i32
+    let h = 2i32
+    let l = 2i32
+    let vol = (w * h * l).to_u64()
+    let blocks: Vec<u32> = Vec.with_capacity(vol)
+    for _ in 0u64..vol {
+        blocks.push(0u32)
+    }
+    blocks[0u64] = 1u32
+    blocks[1u64] = 2u32
+    blocks[2u64] = 3u32
+    blocks[16u64] = 4u32
+    blocks[vol - 1u64] = 5u32
+
+    let biomes: Vec<u32> = Vec.with_capacity(vol)
+    for y in 0i32..h {
+        for z in 0i32..l {
+            for x in 0i32..w {
+                let bid: u32 = if x == 17i32 && y == 1i32 && z == 1i32 { 1u32 } else { 0u32 }
+                biomes.push(bid)
+            }
+        }
+    }
+
+    TemplateSource {
+        width: w,
+        height: h,
+        length: l,
+        palette: [
+            "minecraft:air",
+            "minecraft:stone",
+            "minecraft:glowstone",
+            "minecraft:chest",
+            "minecraft:oak_stairs[facing=east,half=top]",
+            "minecraft:oak_stairs[facing=west,half=bottom]",
+        ],
+        blocks: move blocks,
+        biome_palette: ["minecraft:plains", "minecraft:desert"],
+        biomes: move biomes,
+        block_entities: [sdt_make_chest_be(2i32, 0i32, 0i32, 4i32)],
+    }
+}
+
+priv fn sdt_light_layers_equal(a: [Option<Vec<u8>>], b: [Option<Vec<u8>>]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0u64..a.len() {
+        if a[i] is .Some(la) {
+            if b[i] is .Some(lb) {
+                let lav = la.view_of()
+                let lbv = lb.view_of()
+                if lav.len() != lbv.len() {
+                    return false
+                }
+                for j in 0u64..lav.len() {
+                    if lav[j] != lbv[j] {
+                        return false
+                    }
+                }
+            } else {
+                return false
+            }
+        } else if b[i] is .Some(_) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn sdt_templates_equivalent(a: PreparedTemplate, b: PreparedTemplate) -> bool {
+    if a.min_y != b.min_y
+        || a.section_count != b.section_count
+        || a.has_skylight != b.has_skylight
+        || a.width != b.width
+        || a.height != b.height
+        || a.length != b.length
+        || a.width_chunks != b.width_chunks
+        || a.depth_chunks != b.depth_chunks
+        || a.base_y != b.base_y
+        || a.estimated_bytes != b.estimated_bytes
+        || a.chunks.len() != b.chunks.len()
+    {
+        return false
+    }
+    for ci in 0u64..a.chunks.len() {
+        let ca = a.chunks[ci]
+        let cb = b.chunks[ci]
+        if ca.rel_cx != cb.rel_cx || ca.rel_cz != cb.rel_cz {
+            return false
+        }
+        if ca.column.sections.len() != cb.column.sections.len() {
+            return false
+        }
+        for si in 0u64..ca.column.sections.len() {
+            let sa = ca.column.sections[si]
+            let sb = cb.column.sections[si]
+            if sa.non_empty_block_count != sb.non_empty_block_count
+                || sa.fluid_count != sb.fluid_count
+            {
+                return false
+            }
+            for cell in 0u64..xb_world_core.BLOCK_SECTION_ENTRIES {
+                if xb_world_core.BlockPalette.get_at(sa.blocks, cell)
+                    != xb_world_core.BlockPalette.get_at(sb.blocks, cell)
+                {
+                    return false
+                }
+                if xb_world_core.BiomePalette.get_cell(sa.biomes, cell)
+                    != xb_world_core.BiomePalette.get_cell(sb.biomes, cell)
+                {
+                    return false
+                }
+            }
+        }
+        for hx in 0u64..16u64 {
+            for hz in 0u64..16u64 {
+                if ca.column.world_surface.get_offset(hx, hz) != cb.column.world_surface.get_offset(hx, hz)
+                    || ca.column.motion_blocking.get_offset(hx, hz) != cb.column.motion_blocking.get_offset(hx, hz)
+                    || ca.column.motion_blocking_no_leaves.get_offset(hx, hz) != cb.column.motion_blocking_no_leaves.get_offset(hx, hz)
+                {
+                    return false
+                }
+            }
+        }
+        if !sdt_light_layers_equal(ca.light.sky.view_of(), cb.light.sky.view_of())
+            || !sdt_light_layers_equal(ca.light.block.view_of(), cb.light.block.view_of())
+        {
+            return false
+        }
+        if ca.block_entities.len() != cb.block_entities.len() {
+            return false
+        }
+        for bi in 0u64..ca.block_entities.len() {
+            let bea = ca.block_entities[bi]
+            let beb = cb.block_entities[bi]
+            if (bea.get_str("id") ?? "") != (beb.get_str("id") ?? "")
+                || (bea.get_int("x") ?? 0i32) != (beb.get_int("x") ?? 0i32)
+                || (bea.get_int("y") ?? 0i32) != (beb.get_int("y") ?? 0i32)
+                || (bea.get_int("z") ?? 0i32) != (beb.get_int("z") ?? 0i32)
+            {
+                return false
+            }
+        }
+    }
+    true
+}
+
+test "capture and detached bake match prepare_template for native and managed worlds" {
+    let (ok, srv) = sdt_setup_server()
+    assert ok
+
+    // Native negative-base equivalence.
+    let .Ok(native_neg) = prepare_template(srv, .Overworld, -16i32, sdt_make_source()) else {
+        assert false
+        return
+    }
+    let .Ok(cap_neg) = capture_schematic_bake(srv, .Overworld, -16i32, sdt_make_source()) else {
+        assert false
+        return
+    }
+    let .Ok(detached_neg) = bake_schematic_input(move cap_neg) else {
+        assert false
+        return
+    }
+    assert sdt_templates_equivalent(native_neg, detached_neg)
+
+    // Managed native-world equivalence.
+    assert managed_create(mut srv, "arena_detached", "normal", "void", 77i64)
+    let .Some(dim_managed) = managed_resolve(srv, "arena_detached") else {
+        assert false
+        return
+    }
+    let .Ok(native_managed) = prepare_template(srv, dim_managed, 16i32, sdt_make_source()) else {
+        assert false
+        return
+    }
+    let .Ok(cap_managed) = capture_schematic_bake(srv, dim_managed, 16i32, sdt_make_source()) else {
+        assert false
+        return
+    }
+    let .Ok(detached_managed) = bake_schematic_input(move cap_managed) else {
+        assert false
+        return
+    }
+    assert sdt_templates_equivalent(native_managed, detached_managed)
+}
+
+test "capture rejects palette and shape faults while bake rejects deferred data faults" {
+    let (ok, srv) = sdt_setup_server()
+    assert ok
+
+    let missing_palette = TemplateSource {
+        width: 1i32, height: 1i32, length: 1i32,
+        palette: [], blocks: [0u32], biome_palette: [], biomes: [], block_entities: [],
+    }
+    assert capture_schematic_bake(srv, .Overworld, 16i32, move missing_palette).is_err()
+
+    let missing_biome_palette = TemplateSource {
+        width: 1i32, height: 1i32, length: 1i32,
+        palette: ["minecraft:stone"], blocks: [0u32],
+        biome_palette: [], biomes: [0u32], block_entities: [],
+    }
+    assert capture_schematic_bake(srv, .Overworld, 16i32, move missing_biome_palette).is_err()
+
+    let bad_block = TemplateSource {
+        width: 1i32, height: 1i32, length: 1i32,
+        palette: ["minecraft:does_not_exist"], blocks: [0u32],
+        biome_palette: [], biomes: [], block_entities: [],
+    }
+    assert capture_schematic_bake(srv, .Overworld, 16i32, move bad_block).is_err()
+
+    let bad_prop = TemplateSource {
+        width: 1i32, height: 1i32, length: 1i32,
+        palette: ["minecraft:oak_stairs[facing=diagonal]"], blocks: [0u32],
+        biome_palette: [], biomes: [], block_entities: [],
+    }
+    assert capture_schematic_bake(srv, .Overworld, 16i32, move bad_prop).is_err()
+
+    let bad_biome = TemplateSource {
+        width: 1i32, height: 1i32, length: 1i32,
+        palette: ["minecraft:stone"], blocks: [0u32],
+        biome_palette: ["minecraft:no_such_biome"], biomes: [0u32], block_entities: [],
+    }
+    assert capture_schematic_bake(srv, .Overworld, 16i32, move bad_biome).is_err()
+
+    let bad_biome_len = TemplateSource {
+        width: 2i32, height: 2i32, length: 1i32,
+        palette: ["minecraft:stone"], blocks: [0u32, 0u32, 0u32, 0u32],
+        biome_palette: ["minecraft:plains"], biomes: [0u32, 0u32, 0u32], block_entities: [],
+    }
+    assert capture_schematic_bake(srv, .Overworld, 16i32, move bad_biome_len).is_err()
+
+    assert capture_schematic_bake(srv, .Overworld, -65i32, sdt_make_source()).is_err()
+    assert capture_schematic_bake(srv, .Custom(0u8), 16i32, sdt_make_source()).is_err()
+
+    // Index and block-entity validity is intentionally deferred to the pure bake phase.
+    let bad_idx = TemplateSource {
+        width: 1i32, height: 1i32, length: 1i32,
+        palette: ["minecraft:stone"], blocks: [1u32],
+        biome_palette: [], biomes: [], block_entities: [],
+    }
+    let .Ok(cap_bad_idx) = capture_schematic_bake(srv, .Overworld, 16i32, move bad_idx) else {
+        assert false
+        return
+    }
+    assert bake_schematic_input(move cap_bad_idx).is_err()
+
+    let bad_biome_idx = TemplateSource {
+        width: 1i32, height: 1i32, length: 1i32,
+        palette: ["minecraft:stone"], blocks: [0u32],
+        biome_palette: ["minecraft:plains"], biomes: [1u32], block_entities: [],
+    }
+    let .Ok(cap_bad_biome_idx) = capture_schematic_bake(srv, .Overworld, 16i32, move bad_biome_idx) else {
+        assert false
+        return
+    }
+    assert bake_schematic_input(move cap_bad_biome_idx).is_err()
+
+    let bad_be_pos = TemplateSource {
+        width: 1i32, height: 1i32, length: 1i32,
+        palette: ["minecraft:chest"], blocks: [0u32],
+        biome_palette: [], biomes: [],
+        block_entities: [sdt_make_chest_be(1i32, 0i32, 0i32, 1i32)],
+    }
+    let .Ok(cap_bad_be) = capture_schematic_bake(srv, .Overworld, 16i32, move bad_be_pos) else {
+        assert false
+        return
+    }
+    assert bake_schematic_input(move cap_bad_be).is_err()
+}
+
+test "captured bake input owns source and resolved settings across consumer mutation" {
+    let (ok, srv) = sdt_setup_server()
+    assert ok
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let mutated = sdt_make_source()
+        mutated.blocks[1u64] = 0u32
+        let .Ok(native) = prepare_template(srv, .Overworld, 16i32, move mutated) else {
+            assert false
+            return
+        }
+
+        let captured_src = sdt_make_source()
+        captured_src.blocks[1u64] = 0u32
+        let .Ok(cap) = capture_schematic_bake(srv, .Overworld, 16i32, move captured_src) else {
+            assert false
+            return
+        }
+
+        // Server-side names/settings may change after capture; the input keeps resolved data.
+        srv.biome_names = ["minecraft:desert"]
+        srv.plains_biome_id = 1u32
+        srv.stage10.bedrock_state_id = 7u32
+
+        let .Ok(detached) = bake_schematic_input(move cap) else {
+            assert false
+            return
+        }
+        assert sdt_templates_equivalent(native, detached)
+
+        assert stamp_template(mut srv, .Overworld, detached, 32i32, 0i32) == .Ok(2u64)
+        assert srv.world.get_block(xb_math.BlockPos.new(32, 16, 0)) == 1u32
+        assert srv.world.get_block(xb_math.BlockPos.new(33, 16, 0)) == 0u32
+        assert srv.world.get_block(xb_math.BlockPos.new(34, 16, 0)) == 3u32
+
+        // Mutating a previous consumer does not affect the immutable template on re-stamp.
+        assert srv.world.set_block_checked(xb_math.BlockPos.new(32, 16, 0), 0u32)
+        let stale_chest = xb_math.BlockPos.new(34, 16, 0)
+        let empty_chest = xb_block_entities.ContainerBe.new()
+        srv.stage6.block_entities.insert(stale_chest, xb_block_entities.BlockEntity.Chest(move empty_chest))
+        assert stamp_template(mut srv, .Overworld, detached, 32i32, 0i32) == .Ok(2u64)
+        assert srv.world.get_block(xb_math.BlockPos.new(32, 16, 0)) == 1u32
+        let restored = match srv.stage6.block_entities.get_view(stale_chest) {
+            .Some(be) => be.total_items(),
+            .None => 0u64,
+        }
+        assert restored == 4u64
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}

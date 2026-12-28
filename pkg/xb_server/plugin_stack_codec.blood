@@ -1,0 +1,285 @@
+/// Strict binary-NBT stack codec and sparse snapshot helper for plugin-owned
+/// editable chest menus (`'minecraft:name|count|hex'` and `'v1;slot|...'`).
+namespace xb_server
+
+pub const PLUGIN_STACK_MAX_NAME_LEN: u64 = 256u64
+pub const PLUGIN_STACK_MAX_NBT_BYTES: u64 = 65536u64
+pub const PLUGIN_STACK_MAX_NBT_QUOTA: u64 = 262144u64
+pub const PLUGIN_STACK_MAX_NBT_DEPTH: u32 = 32u32
+
+priv fn psc_hex_lower(n: u8) -> u8 {
+    let v = n & 0x0fu8
+    if v < 10u8 { 48u8 + v } else { 87u8 + v }
+}
+
+priv fn psc_hex_nibble(b: u8) -> Option<u8> {
+    if b >= 48u8 && b <= 57u8 {
+        .Some(b - 48u8)
+    } else if b >= 97u8 && b <= 102u8 {
+        .Some(b - 87u8)
+    } else if b >= 65u8 && b <= 70u8 {
+        .Some(b - 55u8)
+    } else {
+        .None
+    }
+}
+
+priv fn psc_find_pipe(s: str, start: u64) -> Option<u64> {
+    let n = s.len()
+    loop (i: u64 = start) {
+        if i >= n {
+            break .None
+        }
+        if s.byte(i) == 124u8 {
+            break .Some(i)
+        }
+        continue(i + 1u64)
+    }
+}
+
+priv fn psc_is_valid_wire_name(name: str) -> bool {
+    if name.is_empty() || name.len() > PLUGIN_STACK_MAX_NAME_LEN {
+        return false
+    }
+    if !name.contains(":") || name == "minecraft:air" {
+        return false
+    }
+    for i in 0u64..name.len() {
+        let b = name.byte(i)
+        if b == 124u8 || b == 59u8 || b < 32u8 || b == 127u8 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn psc_resolve_exact_item_id(srv: ServerState, name: str) -> Option<u32> {
+    if !psc_is_valid_wire_name(name) {
+        return .None
+    }
+    if srv.item_registry is .Some(reg) {
+        let .Some(id) = reg.by_name.lookup(name) else {
+            return .None
+        }
+        if id == 0u32 {
+            return .None
+        }
+        let .Some(rec) = reg.by_id(id) else {
+            return .None
+        }
+        if rec.name != name {
+            return .None
+        }
+        return .Some(id)
+    }
+    let .Some(id) = resolve_item_id(srv, name) else {
+        return .None
+    }
+    if id == 0u32 || item_name_by_id(srv, id) != name {
+        return .None
+    }
+    .Some(id)
+}
+
+priv fn psc_parse_count(raw: str) -> Option<u8> {
+    let n = raw.len()
+    if n == 1u64 {
+        let d = raw.byte(0u64)
+        if d >= 49u8 && d <= 57u8 {
+            return .Some(d - 48u8)
+        }
+        return .None
+    }
+    if n == 2u64 {
+        let d0 = raw.byte(0u64)
+        let d1 = raw.byte(1u64)
+        if d0 >= 49u8 && d0 <= 57u8 && d1 >= 48u8 && d1 <= 57u8 {
+            let v = (d0 - 48u8) * 10u8 + (d1 - 48u8)
+            if v >= 1u8 && v <= IP_MAX_COMPONENT_COUNT {
+                return .Some(v)
+            }
+        }
+        return .None
+    }
+    .None
+}
+
+/// A control is marked by key presence, even if a copied control's payload
+/// changed type. A removed `minecraft:custom_data` component is not active.
+pub fn plugin_stack_tagged(stack: xb_menu.ItemStack, tag: str) -> bool {
+    if tag.is_empty() || xb_menu.is_empty(stack) {
+        return false
+    }
+    if stack.components.contains("!minecraft:custom_data") {
+        return false
+    }
+    match stack.components.get_view("minecraft:custom_data") {
+        .Some(.Compound(cd)) => cd.contains(tag),
+        _ => false,
+    }
+}
+
+/// Encodes `stack` as `'minecraft:name|count|hex'` with lowercase hex of the
+/// rootless network NBT compound returned by `ip_project_stack_components`.
+/// Returns `.Some("")` for an empty stack and `.None` on encoding failure
+/// (unknown/invalid item, out-of-range count, oversized NBT, or NBT error).
+pub fn plugin_stack_encode(srv: ServerState, stack: xb_menu.ItemStack) -> Option<str> {
+    if xb_menu.is_empty(stack) {
+        return .Some("")
+    }
+    let name = item_name_by_id(srv, stack.item_id)
+    if !psc_is_valid_wire_name(name) {
+        return .None
+    }
+    let eff_cap = ip_effective_max_stack(stack)
+    if stack.count == 0u8 || stack.count > IP_MAX_COMPONENT_COUNT || stack.count > eff_cap {
+        return .None
+    }
+    if stack.components.is_empty()
+        && stack.damage == 0u16
+        && stack.enchants.is_empty()
+        && stack.potion_id == 0u8
+    {
+        return .Some("${name}|${stack.count}|")
+    }
+    let comps = ip_project_stack_components(srv, stack, "")
+    if comps.is_empty() {
+        return .Some("${name}|${stack.count}|")
+    }
+    let raw = std.bytes.Bytes.new()
+    let enc_res: Result<(), xb_nbt.NbtError> = try {
+        xb_nbt.encode_network(comps, mut raw)?
+        .Ok(())
+    } catch {
+        err => .Err(err),
+    }
+    if enc_res.is_err() {
+        return .None
+    }
+    let n = raw.len()
+    if n > PLUGIN_STACK_MAX_NBT_BYTES {
+        return .None
+    }
+    let out = std.bytes.Bytes.with_capacity(name.len() + 4u64 + n * 2u64)
+    out.push_str(name)
+    out.push_byte(124u8)
+    out.push_u64(stack.count.to_u64())
+    out.push_byte(124u8)
+    let raw_view = raw.view_of()
+    for i in 0u64..n {
+        let b = raw_view[i]
+        out.push_byte(psc_hex_lower(b >> 4u8))
+        out.push_byte(psc_hex_lower(b & 0x0fu8))
+    }
+    .Some(out.into_str_lossy())
+}
+
+/// Strictly decodes an untrusted `'minecraft:name|count|hex'` plugin string
+/// into a non-empty `xb_menu.ItemStack`. Empty strings (`""`) return `.None`
+/// so callers never confuse slot-clearing with a grant or valid stack.
+pub fn plugin_stack_decode(srv: ServerState, encoded: str) -> Option<xb_menu.ItemStack> {
+    let .Some(p1) = psc_find_pipe(encoded, 0u64) else {
+        return .None
+    }
+    let .Some(p2) = psc_find_pipe(encoded, p1 + 1u64) else {
+        return .None
+    }
+    let name = encoded[0u64..p1]
+    let count_str = encoded[p1 + 1u64..p2]
+    let hex_str = encoded[p2 + 1u64..encoded.len()]
+    let .Some(item_id) = psc_resolve_exact_item_id(srv, name) else {
+        return .None
+    }
+    let .Some(count) = psc_parse_count(count_str) else {
+        return .None
+    }
+    let st = menu_make_stack(srv, item_id, 1u8)
+    if xb_menu.is_empty(st) {
+        return .None
+    }
+    if !hex_str.is_empty() {
+        let hex_len = hex_str.len()
+        if (hex_len & 1u64) != 0u64 {
+            return .None
+        }
+        let byte_len = hex_len / 2u64
+        if byte_len > PLUGIN_STACK_MAX_NBT_BYTES {
+            return .None
+        }
+        let raw: Vec<u8> = Vec.with_capacity(byte_len)
+        loop (i: u64 = 0u64) {
+            if i >= hex_len {
+                break
+            }
+            let .Some(hi) = psc_hex_nibble(hex_str.byte(i)) else {
+                return .None
+            }
+            let .Some(lo) = psc_hex_nibble(hex_str.byte(i + 1u64)) else {
+                return .None
+            }
+            raw.push((hi << 4u8) | lo)
+            continue(i + 2u64)
+        }
+        let acc = xb_nbt.Accounter.with_depth(PLUGIN_STACK_MAX_NBT_QUOTA, PLUGIN_STACK_MAX_NBT_DEPTH)
+        let dec_res: Result<(xb_nbt.NbtCompound, u64), xb_nbt.NbtError> = try {
+            .Ok(xb_nbt.decode_network_with(raw.view_of(), 0u64, mut acc)?)
+        } catch {
+            err => .Err(err),
+        }
+        let .Ok((comp, consumed)) = dec_res else {
+            return .None
+        }
+        if consumed != raw.len() {
+            return .None
+        }
+        st.components = move comp
+        ip_extract_typed_components(mut st, name)
+    }
+    let eff_cap = ip_effective_max_stack(st)
+    if count > eff_cap {
+        return .None
+    }
+    st.count = count
+    .Some(move st)
+}
+
+/// Serializes the sparse unlocked, non-empty, untagged slots of `editor.top`
+/// as `'v1;'` followed by semicolon-separated `'slot|minecraft:name|count|hex'`
+/// entries using zero-based physical slot indices (no trailing `;` except empty
+/// `'v1;'`). Returns `""` on snapshot failure (distinct from empty `'v1;'`).
+pub fn plugin_editor_snapshot(srv: ServerState, editor: PluginEditor) -> str {
+    if editor.top.len() > 64u64 {
+        return ""
+    }
+    let out = std.bytes.Bytes.with_capacity(32u64)
+    out.push_str("v1;")
+    let wrote_any = false
+    for slot in 0u64..editor.top.len() {
+        if plugin_editor_locked(editor.locked_slots, slot) {
+            continue
+        }
+        let .Some(stack) = editor.top.get_view(slot) else {
+            continue
+        }
+        if xb_menu.is_empty(stack) {
+            continue
+        }
+        if plugin_stack_tagged(stack, editor.action_tag) {
+            continue
+        }
+        let .Some(encoded) = plugin_stack_encode(srv, stack) else {
+            return ""
+        }
+        if encoded.is_empty() {
+            return ""
+        }
+        if wrote_any {
+            out.push_byte(59u8)
+        }
+        out.push_u64(slot)
+        out.push_byte(124u8)
+        out.push_str(encoded)
+        wrote_any = true
+    }
+    out.into_str_lossy()
+}

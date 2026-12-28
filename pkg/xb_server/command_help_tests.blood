@@ -1,0 +1,336 @@
+/// End-to-end client-frame tests for `/help [<command>]` smart usage against
+/// the viewer's real `ClientboundCommandsPacket` declarations (including hot
+/// plugins, permission grants/denials, redirect aliases, hidden-path pruning,
+/// case/invalid paths, per-line chat delivery, and console/RCON semantics).
+namespace xb_server
+
+priv struct ChSysChatLine {
+    text: str,
+    color: Option<str>,
+}
+
+priv fn ch_test_drain_syschat(
+    hub: std.sync.Shared<std.sync.Mutex<xb_net.LoopbackHub>>,
+    conn: xb_net.ConnId,
+) -> Vec<ChSysChatLine> {
+    let pkts = test_drain_packets(hub, conn)
+    let out: Vec<ChSysChatLine> = []
+    for i in 0..pkts.len() {
+        let (pid, payload) = pkts[i]
+        if pid != xb_proto.PLAY_CB_SYSTEM_CHAT {
+            continue
+        }
+        let decoded: Option<xb_proto.SystemChat> = try {
+            let r = xb_proto.PacketReader.new(payload.view_of())
+            .Some(xb_proto.SystemChat.decode(mut r)?)
+        } catch {
+            err => {
+                let _ = err
+                .None
+            },
+        }
+        if decoded is .Some(sc) {
+            let b = std.text.Builder.with_capacity(64u64)
+            cpr_test_collect_component_text(sc.content, mut b)
+            out.push(ChSysChatLine { text: b.finish(), color: sc.content.color })
+        }
+    }
+    out
+}
+
+priv fn ch_test_lines_text(lines: [ChSysChatLine]) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(lines.len())
+    for i in 0..lines.len() {
+        out.push(xb_api.own_str(lines[i].text))
+    }
+    out
+}
+
+priv fn ch_test_count_prefix(lines: [str], prefix: str) -> u64 {
+    let count: u64 = 0u64
+    for i in 0..lines.len() {
+        if lines[i] == prefix || lines[i].starts_with("$prefix ") {
+            count += 1u64
+        }
+    }
+    count
+}
+
+priv fn ch_test_has_line(lines: [str], expected: str) -> bool {
+    for i in 0..lines.len() {
+        if lines[i] == expected {
+            return true
+        }
+    }
+    false
+}
+
+priv fn ch_test_root_names(tree: xb_proto.CommandsCb) -> Vec<str> {
+    let out: Vec<str> = []
+    let root_u = tree.root_index.to_u64()
+    let kids = tree.entries[root_u].children.view_of()
+    for i in 0..kids.len() {
+        let cu = kids[i].to_u64()
+        out.push(xb_api.own_str(tree.entries[cu].name))
+    }
+    out
+}
+
+priv fn ch_test_send_cmd_frame(
+    mut srv: ServerState,
+    conn: xb_net.ConnId,
+    cmd: str,
+) needs { std.sys.Fs, xb_net.NetTransport, xb_plugins.HotLoader } {
+    let w = xb_proto.PacketWriter.new()
+    w.write_varint(xb_proto.PLAY_SB_CHAT_COMMAND)
+    xb_proto.ChatCommand { command: cmd.clone() }.encode(mut w)
+    handle_frame(mut srv, conn, w.view_of())
+}
+
+test "command_help matches viewer CommandsCb roots, sends one packet per line, and does not spam ops" {
+    provide { std.sys.MemFs } {
+        let dir = "/ch_roots_parity"
+        let srv = ac_test_server(dir, 1766620800i64, .None)
+        let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+        let hub_lay = hub.share()
+        let mock_st = std.sync.Shared.new_mutex(cv_test_make_mock_state())
+        let mock_lay = mock_st.share()
+        provide { xb_net.NetTransport.Loopback(hub_lay), CvSchemaLoader(mock_lay) } {
+            let _ = srv.hot_plugins.load_plugin("cv_primary", "cv_primary.so", 1u64, 0u64)
+            let _ = srv.hot_plugins.load_plugin("cv_mode", "cv_mode.so", 1u64, 0u64)
+
+            let (viewer_c, _) = cv_test_attach_player(mut srv, hub, "127.0.0.1:45101", "PlainHelp", 71, 0u8)
+            let (admin_c, _) = cv_test_attach_player(mut srv, hub, "127.0.0.1:45102", "AdminWatch", 72, 4u8)
+
+            perm_push_op_commands(mut srv, viewer_c, 71, 0u8, false)
+            let .Some(wire_tree) = cv_test_last_commands(test_drain_packets(hub, viewer_c).view_of()) else {
+                assert false
+                return
+            }
+            let wire_roots = ch_test_root_names(wire_tree)
+            let _ = ch_test_drain_syschat(hub, admin_c)
+
+            // Real client command frame: `/help`
+            ch_test_send_cmd_frame(mut srv, viewer_c, "help")
+            let help_pkts = ch_test_drain_syschat(hub, viewer_c)
+            let help_lines = ch_test_lines_text(help_pkts.view_of())
+
+            // One SystemChat packet per visible root in exact registration order.
+            assert help_lines.len() == wire_roots.len()
+            for i in 0..wire_roots.len() {
+                let expected = "/${wire_roots[i]}"
+                assert help_lines[i] == expected || help_lines[i].starts_with("$expected ")
+            }
+            // No admin broadcast for `/help`.
+            assert ch_test_drain_syschat(hub, admin_c).is_empty()
+
+            // Includes runtime + plugin roots visible at op=0; excludes op-gated/staff roots.
+            assert ch_test_has_line(help_lines.view_of(), "/help [<command>]")
+            assert ch_test_has_line(help_lines.view_of(), "/list [uuids]")
+            assert ch_test_has_line(help_lines.view_of(), "/reply <message>")
+            assert ch_test_has_line(help_lines.view_of(), "/r -> reply")
+            assert ch_test_count_prefix(help_lines.view_of(), "/team") == 1u64
+            assert ch_test_count_prefix(help_lines.view_of(), "/join") == 1u64
+            assert ch_test_count_prefix(help_lines.view_of(), "/queue") == 1u64
+            assert ch_test_count_prefix(help_lines.view_of(), "/announce") == 0u64
+            assert ch_test_count_prefix(help_lines.view_of(), "/respond") == 0u64
+            assert ch_test_count_prefix(help_lines.view_of(), "/modnote") == 0u64
+            assert ch_test_count_prefix(help_lines.view_of(), "/gamemode") == 0u64
+            assert ch_test_count_prefix(help_lines.view_of(), "/tick") == 0u64
+            assert ch_test_count_prefix(help_lines.view_of(), "/plugin") == 0u64
+        }
+        std.sync.Shared.release_mutex(move mock_lay)
+        std.sync.Shared.release_mutex(move mock_st)
+        std.sync.Shared.release_mutex(move hub_lay)
+        std.sync.Shared.release_mutex(move hub)
+    }
+}
+
+test "command_help handles subpaths, redirects, case, invalid paths, and feedback-off errors" {
+    provide { std.sys.MemFs } {
+        let dir = "/ch_paths_and_errors"
+        let srv = ac_test_server(dir, 1766620800i64, .None)
+        let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+        let hub_lay = hub.share()
+        let mock_st = std.sync.Shared.new_mutex(cv_test_make_mock_state())
+        let mock_lay = mock_st.share()
+        provide { xb_net.NetTransport.Loopback(hub_lay), CvSchemaLoader(mock_lay) } {
+            let _ = srv.hot_plugins.load_plugin("cv_primary", "cv_primary.so", 1u64, 0u64)
+            let _ = srv.hot_plugins.load_plugin("cv_mode", "cv_mode.so", 1u64, 0u64)
+
+            let (op_c, _) = cv_test_attach_player(mut srv, hub, "127.0.0.1:45201", "OpHelp", 81, 4u8)
+            let (low_c, _) = cv_test_attach_player(mut srv, hub, "127.0.0.1:45202", "LowHelp", 82, 0u8)
+
+            // `/help r` follows redirect alias `r -> reply`.
+            ch_test_send_cmd_frame(mut srv, low_c, "help r")
+            let r_lines = ch_test_lines_text(ch_test_drain_syschat(hub, low_c).view_of())
+            assert r_lines.len() == 1u64
+            assert r_lines[0] == "/r <message>"
+
+            // Uppercase `/HELP` command root still dispatches cleanly.
+            ch_test_send_cmd_frame(mut srv, low_c, "HELP list")
+            let list_lines = ch_test_lines_text(ch_test_drain_syschat(hub, low_c).view_of())
+            assert list_lines.len() == 1u64
+            assert list_lines[0] == "/list [uuids]"
+
+            // `/help tp` follows redirect alias `tp -> teleport` for op viewer.
+            ch_test_send_cmd_frame(mut srv, op_c, "help tp")
+            let tp_lines = ch_test_lines_text(ch_test_drain_syschat(hub, op_c).view_of())
+            assert !tp_lines.is_empty()
+            for i in 0..tp_lines.len() {
+                assert tp_lines[i].starts_with("/tp ")
+            }
+
+            // `/help` on op-only command fails for low viewer.
+            ch_test_send_cmd_frame(mut srv, low_c, "help tp")
+            let deny_pkts = ch_test_drain_syschat(hub, low_c)
+            assert deny_pkts.len() == 1u64
+            assert deny_pkts[0].text == HELP_FAILED_MSG
+            assert deny_pkts[0].color == .Some("red")
+
+            // Exact literal matching: wrong case argument path fails (matches Rust `parsed_tail`).
+            ch_test_send_cmd_frame(mut srv, op_c, "help LIST")
+            let case_pkts = ch_test_drain_syschat(hub, op_c)
+            assert case_pkts.len() == 1u64
+            assert case_pkts[0].text == HELP_FAILED_MSG
+            assert case_pkts[0].color == .Some("red")
+
+            // Unknown command path fails without `<--[HERE]`.
+            ch_test_send_cmd_frame(mut srv, op_c, "help definitely_not_a_command")
+            let unk_pkts = ch_test_drain_syschat(hub, op_c)
+            assert unk_pkts.len() == 1u64
+            assert unk_pkts[0].text == HELP_FAILED_MSG
+            assert unk_pkts[0].color == .Some("red")
+
+            // Terminal node with no children fails.
+            ch_test_send_cmd_frame(mut srv, low_c, "help reply hello")
+            let leaf_pkts = ch_test_drain_syschat(hub, low_c)
+            assert leaf_pkts.len() == 1u64
+            assert leaf_pkts[0].text == HELP_FAILED_MSG
+            assert leaf_pkts[0].color == .Some("red")
+
+            // `/help` plugin subcommands follow real permissions.
+            ch_test_send_cmd_frame(mut srv, op_c, "help game")
+            let game_lines = ch_test_lines_text(ch_test_drain_syschat(hub, op_c).view_of())
+            assert ch_test_has_line(game_lines.view_of(), "/game [host]")
+            assert ch_test_has_line(game_lines.view_of(), "/game [staff]")
+            assert ch_test_has_line(game_lines.view_of(), "/game [spec] [list|add]")
+            assert ch_test_has_line(game_lines.view_of(), "/game [status]")
+
+            // Error still reaches the player when `send_command_feedback` is false.
+            srv.stage7.gamerules.send_command_feedback = false
+            ch_test_send_cmd_frame(mut srv, low_c, "help definitely_not_a_command")
+            let off_pkts = ch_test_drain_syschat(hub, low_c)
+            assert off_pkts.len() == 1u64
+            assert off_pkts[0].text == HELP_FAILED_MSG
+            assert off_pkts[0].color == .Some("red")
+        }
+        std.sync.Shared.release_mutex(move mock_lay)
+        std.sync.Shared.release_mutex(move mock_st)
+        std.sync.Shared.release_mutex(move hub_lay)
+        std.sync.Shared.release_mutex(move hub)
+    }
+}
+
+test "command_help honors explicit plugin grants and hidden-path pruning including redirect aliases" {
+    provide { std.sys.MemFs } {
+        let dir = "/ch_grants_hidden"
+        let srv = ac_test_server(dir, 1766620800i64, .None)
+        let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+        let hub_lay = hub.share()
+        let mock_st = std.sync.Shared.new_mutex(cv_test_make_mock_state())
+        let mock_lay = mock_st.share()
+        provide { xb_net.NetTransport.Loopback(hub_lay), CvSchemaLoader(mock_lay) } {
+            let _ = srv.hot_plugins.load_plugin("cv_primary", "cv_primary.so", 1u64, 0u64)
+            let _ = srv.hot_plugins.load_plugin("cv_mode", "cv_mode.so", 1u64, 0u64)
+
+            let (host_c, host_u) = cv_test_attach_player(mut srv, hub, "127.0.0.1:45301", "HostHelp", 91, 0u8)
+            let host_uuid = host_u.to_dashed_str()
+            srv.plugin_perm_nodes.insert(hot_perm_node_key(host_uuid, "app.host"), true)
+            srv.plugin_perm_nodes.insert(hot_perm_node_key(host_uuid, "mode.host"), true)
+
+            ch_test_send_cmd_frame(mut srv, host_c, "help")
+            let granted_lines = ch_test_lines_text(ch_test_drain_syschat(hub, host_c).view_of())
+            assert ch_test_count_prefix(granted_lines.view_of(), "/announce") == 1u64
+            assert ch_test_count_prefix(granted_lines.view_of(), "/respond") == 1u64
+            assert ch_test_count_prefix(granted_lines.view_of(), "/modnote") == 0u64
+
+            ch_test_send_cmd_frame(mut srv, host_c, "help game")
+            let game_before = ch_test_lines_text(ch_test_drain_syschat(hub, host_c).view_of())
+            assert ch_test_has_line(game_before.view_of(), "/game [host]")
+            assert !ch_test_has_line(game_before.view_of(), "/game [staff]")
+            assert ch_test_has_line(game_before.view_of(), "/game [spec] [list|add]")
+
+            // Hiding `reply` also hides redirect alias `r`; hiding `game host` and `announce` prunes them.
+            assert command_viewer_set_hidden(mut srv, host_c.raw, ["reply", "game host", "announce"], true)
+            ch_test_send_cmd_frame(mut srv, host_c, "help")
+            let hidden_lines = ch_test_lines_text(ch_test_drain_syschat(hub, host_c).view_of())
+            assert ch_test_count_prefix(hidden_lines.view_of(), "/reply") == 0u64
+            assert ch_test_count_prefix(hidden_lines.view_of(), "/r") == 0u64
+            assert ch_test_count_prefix(hidden_lines.view_of(), "/announce") == 0u64
+
+            ch_test_send_cmd_frame(mut srv, host_c, "help r")
+            let r_denied = ch_test_drain_syschat(hub, host_c)
+            assert r_denied.len() == 1u64 && r_denied[0].text == HELP_FAILED_MSG
+
+            ch_test_send_cmd_frame(mut srv, host_c, "help game host")
+            let gh_denied = ch_test_drain_syschat(hub, host_c)
+            assert gh_denied.len() == 1u64 && gh_denied[0].text == HELP_FAILED_MSG
+
+            ch_test_send_cmd_frame(mut srv, host_c, "help game")
+            let game_after = ch_test_lines_text(ch_test_drain_syschat(hub, host_c).view_of())
+            assert !ch_test_has_line(game_after.view_of(), "/game [host]")
+            assert ch_test_has_line(game_after.view_of(), "/game [spec] [list|add]")
+        }
+        std.sync.Shared.release_mutex(move mock_lay)
+        std.sync.Shared.release_mutex(move mock_st)
+        std.sync.Shared.release_mutex(move hub_lay)
+        std.sync.Shared.release_mutex(move hub)
+    }
+}
+
+test "command_help preserves newlines for console and RCON without broadcasting to ops" {
+    provide { std.sys.MemFs } {
+        let dir = "/ch_console_rcon"
+        let srv = ac_test_server(dir, 1766620800i64, .None)
+        let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+        let hub_lay = hub.share()
+        let mock_st = std.sync.Shared.new_mutex(cv_test_make_mock_state())
+        let mock_lay = mock_st.share()
+        provide { xb_net.NetTransport.Loopback(hub_lay), CvSchemaLoader(mock_lay) } {
+            let _ = srv.hot_plugins.load_plugin("cv_primary", "cv_primary.so", 1u64, 0u64)
+            let (op_c, _) = cv_test_attach_player(mut srv, hub, "127.0.0.1:45401", "OpWatch", 101, 4u8)
+
+            let (console_reply, _) = execute_command_line(
+                mut srv, xb_net.ConnId { raw: 0u64 }, "Server",
+                0.0, 64.0, 0.0, 0.0f32, 0.0f32, "help", true, false,
+            )
+            assert console_reply.contains("\n")
+            let console_lines = console_reply.split("\n")
+            assert ch_test_has_line(console_lines.view_of(), "/help [<command>]")
+            assert ch_test_has_line(console_lines.view_of(), "/plugin [list|load|reload|unload]")
+            assert ch_test_drain_syschat(hub, op_c).is_empty()
+
+            srv.access.in_rcon = true
+            let (rcon_reply, _) = execute_command_line(
+                mut srv, xb_net.ConnId { raw: 0u64 }, "Server",
+                0.0, 64.0, 0.0, 0.0f32, 0.0f32, "help plugin", true, false,
+            )
+            srv.access.in_rcon = false
+            assert rcon_reply.contains("\n")
+            let rcon_lines = rcon_reply.split("\n")
+            assert ch_test_has_line(rcon_lines.view_of(), "/plugin [list]")
+            assert ch_test_drain_syschat(hub, op_c).is_empty()
+
+            // Console helper respects an explicit lower op level.
+            let low_reply = command_help_reply(mut srv, xb_net.ConnId { raw: 0u64 }, 0u8, true, "")
+            let low_lines = low_reply.split("\n")
+            assert ch_test_has_line(low_lines.view_of(), "/help [<command>]")
+            assert ch_test_count_prefix(low_lines.view_of(), "/plugin") == 0u64
+        }
+        std.sync.Shared.release_mutex(move mock_lay)
+        std.sync.Shared.release_mutex(move mock_st)
+        std.sync.Shared.release_mutex(move hub_lay)
+        std.sync.Shared.release_mutex(move hub)
+    }
+}

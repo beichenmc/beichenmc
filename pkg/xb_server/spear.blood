@@ -687,13 +687,66 @@ priv fn same_vehicle(srv: ServerState, a: i32, b: i32) -> bool {
     root_vehicle(srv, a) == root_vehicle(srv, b)
 }
 
-priv fn player_hit_eligible(srv: ServerState, att: SpearAttacker, conn_raw: u64) -> bool {
+priv fn spear_pvp_allows_dims(
+    srv: ServerState,
+    att_dim: xb_survival.SurvivalDim,
+    tgt_dim: xb_survival.SurvivalDim,
+) -> bool {
+    let att_world = managed_name(srv, att_dim)
+    let tgt_world = managed_name(srv, tgt_dim)
+    if att_world.is_empty() || tgt_world.is_empty() {
+        return false
+    }
+    srv.hot_plugins.world_gamerule_bool(att_world, "pvp", srv.stage7.gamerules.pvp)
+        && srv.hot_plugins.world_gamerule_bool(tgt_world, "pvp", srv.stage7.gamerules.pvp)
+}
+
+priv fn spear_team_allows(srv: ServerState, att_name: str, tgt_name: str) -> bool {
+    if att_name.is_empty() {
+        return true
+    }
+    if srv.stage7.scoreboard.team_of(att_name) is .Some(ta) {
+        if srv.stage7.scoreboard.team_of(tgt_name) is .Some(tb) && ta == tb {
+            if srv.stage7.scoreboard.get_team_view(ta) is .Some(tv) && !tv.friendly_fire {
+                return false
+            }
+        }
+    }
+    true
+}
+
+priv fn player_hit_eligible_named(
+    srv: ServerState,
+    att: SpearAttacker,
+    att_name: str,
+    conn_raw: u64,
+) -> bool {
     if conn_raw == att.conn_raw { return false }
     let .Some(p) = srv.sessions.get_view(conn_raw) else { return false }
-    if !p.loaded || p.vitals.dead || p.vitals.gamemode == .Spectator { return false }
-    if s8_dim_to_u8(stage10_player_dim(srv.stage10, conn_raw)) != att.dim { return false }
-    if att.is_player && !srv.stage7.gamerules.pvp { return false }
+    if !p.loaded || p.vitals.dead || p.vitals.gamemode == .Spectator || srv.spectate_targets.contains(conn_raw) {
+        return false
+    }
+    let tgt_dim = stage10_player_dim(srv.stage10, conn_raw)
+    if s8_dim_to_u8(tgt_dim) != att.dim { return false }
+    if att.is_player {
+        if !spear_pvp_allows_dims(srv, dim_of_code(att.dim), tgt_dim) {
+            return false
+        }
+        if !att_name.is_empty() {
+            if !spear_team_allows(srv, att_name, p.name) {
+                return false
+            }
+        } else if srv.sessions.get_view(att.conn_raw) is .Some(att_s) {
+            if !spear_team_allows(srv, att_s.name, p.name) {
+                return false
+            }
+        }
+    }
     !same_vehicle(srv, att.id, p.entity_id)
+}
+
+priv fn player_hit_eligible(srv: ServerState, att: SpearAttacker, conn_raw: u64) -> bool {
+    player_hit_eligible_named(srv, att, "", conn_raw)
 }
 priv fn mob_hit_eligible(srv: ServerState, ueid: u32) -> bool {
     let .Some(kind) = srv.stage8.mobs.kind_of(ueid) else { return false }
@@ -707,6 +760,10 @@ priv fn mob_hit_eligible(srv: ServerState, ueid: u32) -> bool {
 
 /// Entities along the spear ray, ordered players, mobs, then other extras.
 pub fn ray_hits(srv: ServerState, att: SpearAttacker) -> Vec<i32> {
+    ray_hits_for(srv, att, "")
+}
+
+priv fn ray_hits_for(srv: ServerState, att: SpearAttacker, att_name: str) -> Vec<i32> {
     let out: Vec<i32> = []
     let reach = att.attack_range()
     let min_r = reach.effective_min(att.is_player, att.creative).to_f64()
@@ -744,7 +801,7 @@ pub fn ray_hits(srv: ServerState, att: SpearAttacker) -> Vec<i32> {
     let pconns = srv.play_conns.items_view()
     for i in 0..pconns.len() {
         let conn = pconns[i]
-        if !player_hit_eligible(srv, att, conn) { continue }
+        if !player_hit_eligible_named(srv, att, att_name, conn) { continue }
         let .Some(p) = srv.sessions.get_view(conn) else { continue }
         let h = if p.sneaking { 1.5 } else { 1.8 }
         let pminx = p.x - 0.3
@@ -811,7 +868,7 @@ pub fn ray_hits(srv: ServerState, att: SpearAttacker) -> Vec<i32> {
     {
         for i in 0..srv.stage8.extras.len() {
             let e = srv.stage8.extras[i]
-            if !e.alive || e.dim != att.dim { continue }
+            if !e.alive || ir_extra_dim_u8(srv, e) != att.dim { continue }
             if e.kind != S8_EXTRA_ARMOR_STAND && e.kind != S8_EXTRA_END_CRYSTAL
                 && e.kind != S8_EXTRA_SLIME && e.kind != S8_EXTRA_MAGMA_CUBE
             {
@@ -936,8 +993,8 @@ priv fn broadcast_entity_event_id(
 }
 
 /// 5-tick attack-charge tolerance gate, then stab animation and sound.
-pub fn handle_stab(mut srv: ServerState, mut s: Session, conn_raw: u64) needs { xb_net.NetTransport } {
-    if !s.loaded || s.vitals.dead || s.vitals.gamemode == .Spectator {
+pub fn handle_stab(mut srv: ServerState, mut s: Session, conn_raw: u64) needs { xb_net.NetTransport, xb_plugins.HotLoader } {
+    if !s.loaded || s.vitals.dead || s.vitals.gamemode == .Spectator || srv.spectate_targets.contains(conn_raw) {
         return
     }
     let sel = xb_menu.selected_slot_index(s.inventory)
@@ -962,7 +1019,7 @@ pub fn handle_stab(mut srv: ServerState, mut s: Session, conn_raw: u64) needs { 
         return
     }
     let att = player_attacker(srv, s, conn_raw, stack, comps)
-    let hits = ray_hits(srv, att)
+    let hits = ray_hits_for(srv, att, s.name)
     let att_name_str = s.name.clone()
     let hit_something = false
     for i in 0..hits.len() {
@@ -1215,15 +1272,34 @@ pub fn stab_attack(
     dismounts: bool,
     attacker_conn_raw: u64,
     attacker_name: str,
-) -> StabOutcome needs { xb_net.NetTransport } {
+) -> StabOutcome needs { xb_net.NetTransport, xb_plugins.HotLoader } {
     let outcome = StabOutcome { hit: false, living: false, knocked: false }
     let reg = srv.stage7.loot_reg.enchantments
     let target_conn_opt = find_conn_by_entity_id(srv, target)
     if target_conn_opt is .Some(target_conn) {
         let .Some(tgt_s) = srv.sessions.remove(target_conn) else { return outcome }
-        if tgt_s.vitals.dead || tgt_s.vitals.gamemode == .Spectator {
+        let tgt_dim = stage10_player_dim(srv.stage10, target_conn)
+        if (att.is_player && target_conn == att.conn_raw)
+            || tgt_s.vitals.dead
+            || tgt_s.vitals.gamemode == .Spectator
+            || srv.spectate_targets.contains(target_conn)
+            || s8_dim_to_u8(tgt_dim) != att.dim
+        {
             srv.sessions.insert(target_conn, move tgt_s)
             return outcome
+        }
+        if att.is_player {
+            let team_ok = if !attacker_name.is_empty() {
+                spear_team_allows(srv, attacker_name, tgt_s.name)
+            } else if srv.sessions.get_view(att.conn_raw) is .Some(att_s) {
+                spear_team_allows(srv, att_s.name, tgt_s.name)
+            } else {
+                true
+            }
+            if !team_ok || !spear_pvp_allows_dims(srv, dim_of_code(att.dim), tgt_dim) {
+                srv.sessions.insert(target_conn, move tgt_s)
+                return outcome
+            }
         }
         outcome.living = true
         let magic = weapon_damage_bonus(reg, stack, 0u8)
@@ -1254,6 +1330,9 @@ pub fn stab_attack(
         }
         let applied = res.applied && total > 0.0f32
         if applied || res.blocked_by_shield {
+            if res.applied && !res.blocked_by_shield {
+                wear_target_armor(mut srv, mut tgt_s, total)
+            }
             let tgt_name = tgt_s.name.clone()
             let src_pos = xb_proto.WireVec3 { x: att.pos_x, y: att.pos_y, z: att.pos_z }
             let death_msg = if attacker_name.is_empty() {
@@ -1265,9 +1344,6 @@ pub fn stab_attack(
                 mut srv, mut tgt_s, res, .Spear, att.id, att.id,
                 .Some(src_pos), att.yaw, death_msg,
             )
-            if res.applied && !res.blocked_by_shield {
-                wear_target_armor(mut srv, mut tgt_s, total)
-            }
             broadcast_sound(mut srv, "minecraft:entity.player.hurt", xb_proto.SOUND_SRC_PLAYERS, tgt_s.x, tgt_s.y, tgt_s.z, 1.0f32, 1.0f32, .None)
             outcome.hit = true
         }
@@ -1435,20 +1511,9 @@ pub fn stab_attack(
         return outcome
     }
     if ex.kind == S8_EXTRA_END_CRYSTAL {
-        if deals_damage || deals_knockback {
-            let dim = ex.dim
-            let x = ex.x
-            let y = ex.y
-            let z = ex.z
-            srv.stage8.extras[idx.to_u64()].alive = false
-            let _ = srv.stage8.last_sent_extra_pos.remove(target)
-            let _ = srv.stage8.extra_meta.remove(target)
-            s8_broadcast_extra_remove(mut srv, target, dim, x, z)
-            let spear_drop_all = !srv.stage7.gamerules.block_explosion_drop_decay
-            let blast = Blast.normal(dim, x, y, z, 6.0f32)
-            blast.attacker = att.id
-            blast.drop_all = spear_drop_all
-            let _ = explode(mut srv, blast)
+        if deals_damage && ir_extra_dim_u8(srv, ex) == att.dim && (att.creative || !crystal_invulnerable(srv, target)) {
+            let blast = break_end_crystal(mut srv, idx.to_u64(), if att.is_player { att.id } else { -1i32 })
+            let _ = vp_explode_in_dim(mut srv, blast)
             outcome.hit = true
         }
         return outcome
@@ -1535,7 +1600,7 @@ priv fn charge_loop_player(
     sel: u64,
     conn_raw: u64,
     attacker_name: str,
-) -> bool needs { xb_net.NetTransport } {
+) -> bool needs { xb_net.NetTransport, xb_plugins.HotLoader } {
     let duration = kinetic_use_duration(srv, stack)
     let ticks_used = duration - ticks_remaining
     if ticks_used < kinetic.delay_ticks {
@@ -1547,7 +1612,7 @@ priv fn charge_loop_player(
     let az = att.known_z * 20.0
     let attacker_speed = dot3(ax, ay, az, att.look_x, att.look_y, att.look_z)
     let factor = 1.0f64
-    let hits = ray_hits(srv, att)
+    let hits = ray_hits_for(srv, att, attacker_name)
     let affected = false
     for i in 0..hits.len() {
         let target = hits[i]
@@ -1576,9 +1641,26 @@ priv fn charge_loop_player(
         }
         let bonus = (relative_speed * kinetic.damage_multiplier.to_f64()).floor().to_f32()
         let dmg = att.base_attack_damage + bonus
+        // The use tick owns the session. Put it back for a crystal blast so
+        // the attacker participates in the same sweep as everyone else.
+        let crystal_hit = if damage && ir_find_extra_index(srv, target) is .Some(idx) {
+            srv.stage8.extras[idx].kind == S8_EXTRA_END_CRYSTAL
+        } else {
+            false
+        }
+        if crystal_hit {
+            let conn = s.conn_id
+            let owned = std.mem.replace(mut s, Session.new(conn, ""))
+            srv.sessions.insert(conn_raw, move owned)
+        }
         let outcome = stab_attack(
             mut srv, att, stack, target, dmg, damage, knockback, dismount, conn_raw, attacker_name,
         )
+        if crystal_hit {
+            let .Some(back) = srv.sessions.remove(conn_raw) else { return affected }
+            let _ = std.mem.replace(mut s, move back)
+            if s.vitals.dead { return affected || outcome.hit }
+        }
         if outcome.hit {
             affected = true
             if outcome.living {
@@ -1606,8 +1688,8 @@ pub fn charge_player_tick(
     mut s: Session,
     conn_raw: u64,
     ticks_remaining: i32,
-) needs { xb_net.NetTransport } {
-    if !s.loaded || s.vitals.dead || s.vitals.gamemode == .Spectator {
+) needs { xb_net.NetTransport, xb_plugins.HotLoader } {
+    if !s.loaded || s.vitals.dead || s.vitals.gamemode == .Spectator || srv.spectate_targets.contains(conn_raw) {
         return
     }
     let hand = s.use_item_hand
@@ -1634,7 +1716,7 @@ pub fn charge_player_tick(
 }
 
 /// Charges every mob currently using a kinetic spear.
-pub fn tick_mob_charges(mut srv: ServerState) needs { xb_net.NetTransport } {
+pub fn tick_mob_charges(mut srv: ServerState) needs { xb_net.NetTransport, xb_plugins.HotLoader } {
     let ueids: Vec<u32> = []
     {
         let keys = srv.stage8.mobs.spear_state.keys_view()

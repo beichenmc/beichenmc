@@ -8,10 +8,21 @@
 namespace xb_server
 
 /// Makes `dim` the active dimension. Returns false when it already is, or when another one is
-/// active; the caller leaves only after a true result.
+/// active, or when a custom slot is out of range or unloaded; the caller leaves only after a true result.
 pub fn dim_enter(mut srv: ServerState, dim: xb_survival.SurvivalDim) -> bool {
-    let code = s8_dim_to_u8(dim)
+    let code = ml_dim_code(dim)
     if srv.active_dim != 0u8 || code == 0u8 {
+        return false
+    }
+    match dim {
+        .Custom(c) => {
+            if c < MANAGED_SLOT_MIN || c > MANAGED_SLOT_MAX {
+                return false
+            }
+        },
+        _ => {},
+    }
+    if code >= MANAGED_SLOT_MIN && !srv.stage10.managed.contains(code) {
         return false
     }
     dim_swap(mut srv, code)
@@ -22,12 +33,14 @@ pub fn dim_enter(mut srv: ServerState, dim: xb_survival.SurvivalDim) -> bool {
     true
 }
 
-/// Dimension with code `code` (1 = Nether, 2 = End, else Overworld).
-priv fn dim_of_code(code: u8) -> xb_survival.SurvivalDim {
+/// Dimension with code `code` (0 = Overworld, 1 = Nether, 2 = End, 3..255 = Custom).
+pub fn dim_of_code(code: u8) -> xb_survival.SurvivalDim {
     if code == 1u8 {
         .Nether
     } else if code == 2u8 {
         .TheEnd
+    } else if code >= MANAGED_SLOT_MIN {
+        .Custom(code)
     } else {
         .Overworld
     }
@@ -69,6 +82,31 @@ priv fn dim_new_blocks(srv: ServerState, code: u8) -> Stage6State {
 
 /// Exchanges the active world and block state with those stored for dimension `code`.
 priv fn dim_swap(mut srv: ServerState, code: u8) {
+    if code >= MANAGED_SLOT_MIN {
+        let .Some(ml) = srv.stage10.managed.remove(code) else {
+            return
+        }
+        let other = std.mem.replace(mut ml.world, xb_world_core.WorldMap.new())
+        ml.world = std.mem.replace(mut srv.world, move other)
+        let stored = std.mem.replace(mut ml.blocks, .None)
+        let incoming = match move stored {
+            .Some(s) => move s,
+            .None => ml_new_blocks(srv, code, ml.env, ml.seed),
+        }
+        // Minecart contents follow the cart's entity id, not a dimension.
+        incoming.cart_items = std.mem.replace(mut srv.stage6.cart_items, Map.new())
+        let outgoing = std.mem.replace(mut srv.stage6, move incoming)
+        let stored_light = std.mem.replace(mut ml.light, .None)
+        let incoming_light = match move stored_light {
+            .Some(l) => move l,
+            .None => ml_new_light(srv, ml.env),
+        }
+        let outgoing_light = std.mem.replace(mut srv.light, move incoming_light)
+        ml.blocks = .Some(move outgoing)
+        ml.light = .Some(move outgoing_light)
+        srv.stage10.managed.insert(code, move ml)
+        return
+    }
     if code == 1u8 {
         let other = std.mem.replace(mut srv.stage10.nether_world, xb_world_core.WorldMap.new())
         srv.stage10.nether_world = std.mem.replace(mut srv.world, move other)
@@ -128,8 +166,15 @@ pub fn dim_get_block(srv: ServerState, code: u8, pos: xb_math.BlockPos) -> u32 {
     let slot = if code == 0u8 { srv.active_dim } else { code }
     if slot == 1u8 {
         srv.stage10.nether_world.get_block(pos)
-    } else {
+    } else if slot == 2u8 {
         srv.stage10.end_world.get_block(pos)
+    } else if slot >= MANAGED_SLOT_MIN {
+        match srv.stage10.managed.get_view(slot) {
+            .Some(ml) => ml.world.get_block(pos),
+            .None => 0u32,
+        }
+    } else {
+        0u32
     }
 }
 
@@ -141,8 +186,15 @@ pub fn dim_has_chunk(srv: ServerState, code: u8, pos: xb_math.ChunkPos) -> bool 
     let slot = if code == 0u8 { srv.active_dim } else { code }
     if slot == 1u8 {
         srv.stage10.nether_world.contains_chunk(pos)
-    } else {
+    } else if slot == 2u8 {
         srv.stage10.end_world.contains_chunk(pos)
+    } else if slot >= MANAGED_SLOT_MIN {
+        match srv.stage10.managed.get_view(slot) {
+            .Some(ml) => ml.world.contains_chunk(pos),
+            .None => false,
+        }
+    } else {
+        false
     }
 }
 
@@ -152,7 +204,7 @@ priv fn in_active_dim(srv: ServerState, eid: i32) -> bool {
 }
 
 priv fn player_in_active_dim(srv: ServerState, conn_raw: u64) -> bool {
-    s8_dim_to_u8(stage10_player_dim(srv.stage10, conn_raw)) == srv.active_dim
+    ml_dim_code(stage10_player_dim(srv.stage10, conn_raw)) == srv.active_dim
 }
 
 /// Connections that hold chunk `cpos` of the active dimension.
@@ -256,13 +308,18 @@ priv fn dim_generate_chunk(mut srv: ServerState, code: u8, pos: xb_math.ChunkPos
     }
 }
 
-/// Loads chunk `pos` of the Nether (1) or End (2): from disk, from memory, or newly generated.
+/// Loads chunk `pos` of the Nether (1), End (2), or managed level (3..255):
+/// from disk, from memory, or newly generated.
 pub fn dim_ensure_chunk(
     mut srv: ServerState,
     code: u8,
     pos: xb_math.ChunkPos,
 ) needs { std.sys.Fs } {
     if code == 0u8 || dim_has_chunk(srv, code, pos) {
+        return
+    }
+    if code >= MANAGED_SLOT_MIN {
+        ml_ensure_chunk(mut srv, code, pos)
         return
     }
     let dim = dim_of_code(code)
@@ -318,6 +375,7 @@ pub fn s10_send_dim_chunks(
     let _ = send_packet_from_writer(mut srv, conn_id, xb_proto.PLAY_CB_SET_CHUNK_CACHE_CENTER)
 
     dim_stop_streams(mut srv, conn_id.raw)
+    chunk_batch_reset_window(mut srv, conn_id.raw)
     let entered = std.mem.replace(mut srv.stream_entered_buf, [])
     entered.clear()
     let vd = match srv.sessions.get_view(conn_id.raw) {
@@ -341,7 +399,7 @@ pub fn s10_send_dim_chunks(
     } else {
         srv.stage10.dim_streamer.add_player(conn_id.raw, center, vd, mut entered)
         // The chunk under the player first; the rest follows tick by tick.
-        dim_stream_player(mut srv, conn_id.raw, s8_dim_to_u8(dim), 1u64)
+        dim_stream_player(mut srv, conn_id.raw, ml_dim_code(dim), 1u64)
     }
     entered.clear()
     srv.stream_entered_buf = move entered
@@ -371,7 +429,14 @@ pub fn dim_unload_chunks(
     if keys.is_empty() || dim == .Overworld {
         return
     }
-    let code_u8 = s8_dim_to_u8(dim)
+    let code_u8 = ml_dim_code(dim)
+    if code_u8 == 0u8 {
+        return
+    }
+    if code_u8 >= MANAGED_SLOT_MIN {
+        ml_unload_chunks(mut srv, code_u8, keys)
+        return
+    }
     let resume_dim = dim_suspend(mut srv)
     let any_dirty = false
     for i in 0..keys.len() {
@@ -387,7 +452,7 @@ pub fn dim_unload_chunks(
                     any_dirty = true
                 }
             },
-            .Overworld => {},
+            .Overworld | .Custom(_) => {},
         }
     }
     if any_dirty && srv.anvil.is_some() {
@@ -401,7 +466,7 @@ pub fn dim_unload_chunks(
         let still_dirty = match dim {
             .Nether => srv.stage10.nether_world.chunks.get_view(key) is .Some(c) && c.dirty,
             .TheEnd => srv.stage10.end_world.chunks.get_view(key) is .Some(c) && c.dirty,
-            .Overworld => false,
+            .Overworld | .Custom(_) => false,
         }
         if srv.anvil.is_some() && still_dirty {
             continue
@@ -419,7 +484,7 @@ pub fn dim_unload_chunks(
             match dim {
                 .Nether => { let _ = srv.stage10.nether_world.unload_chunk(cpos) },
                 .TheEnd => { let _ = srv.stage10.end_world.unload_chunk(cpos) },
-                .Overworld => {},
+                .Overworld | .Custom(_) => {},
             }
         }
         if dim_enter(mut srv, dim) {
@@ -462,7 +527,7 @@ priv fn dim_move_center(
             xb_proto.ForgetLevelChunk { pos: left_loaded[i] }.encode(mut srv.writer)
             let _ = send_packet_from_writer(mut srv, conn_id, xb_proto.PLAY_CB_FORGET_LEVEL_CHUNK)
         }
-        let code_u8 = s8_dim_to_u8(dim)
+        let code_u8 = ml_dim_code(dim)
         let cand_keys: Vec<i64> = Vec.new()
         for i in 0..left_loaded.len() {
             let cpos = left_loaded[i]
@@ -491,7 +556,11 @@ priv fn dim_move_center(
         if !cand_keys.is_empty() {
             dim_unload_chunks(mut srv, dim, cand_keys.view_of())
         }
-        s10_enforce_dim_chunk_bound(mut srv, dim)
+        if code_u8 >= MANAGED_SLOT_MIN {
+            ml_enforce_chunk_bound(mut srv, code_u8)
+        } else {
+            s10_enforce_dim_chunk_bound(mut srv, dim)
+        }
     }
     entered.clear()
     left_loaded.clear()
@@ -526,17 +595,16 @@ priv fn dim_stream_player(
         .None => 0u64,
     }
     while batch.len() < limit {
-        let next: Option<xb_math.ChunkPos> = match srv.stage10.dim_streamer.get_player_view(conn_raw) {
-            .Some(p) => if p.pending_send.is_empty() { .None } else { .Some(p.pending_send[0]) },
-            .None => .None,
-        }
-        let .Some(pos) = next else { break }
+        let .Some(pos) = srv.stage10.dim_streamer.peek_pending_send(conn_raw) else { break }
         if !dim_has_chunk(srv, code, pos) {
             if loaded >= max_new {
                 break
             }
             loaded += 1u64
             dim_ensure_chunk(mut srv, code, pos)
+            if !dim_has_chunk(srv, code, pos) {
+                break
+            }
         }
         srv.stage10.dim_streamer.pop_send_batch(conn_raw, 1u64, mut batch)
     }
@@ -544,23 +612,37 @@ priv fn dim_stream_player(
         srv.writer.clear()
         xb_proto.ChunkBatchStart {}.encode(mut srv.writer)
         let _ = send_packet_from_writer(mut srv, conn_id, xb_proto.PLAY_CB_CHUNK_BATCH_START)
+        let pkt = std.mem.replace(mut srv.tx_buf, std.bytes.Bytes.new())
+        let sent_chunks: i32 = 0
         for i in 0..batch.len() {
+            if srv.world.get_chunk_view(batch[i]).is_none() {
+                continue
+            }
             dim_ensure_light(mut srv, batch[i])
-            let pkt = std.bytes.Bytes.with_capacity(8192)
+            pkt.clear()
             xb_compat.encode_varint(xb_proto.PLAY_CB_LEVEL_CHUNK_WITH_LIGHT.cast_unsigned(), mut pkt)
             let bes = s6_chunk_block_entity_wires(srv, batch[i])
+            let encoded = false
             if srv.world.get_chunk_view(batch[i]) is .Some(col) {
                 match srv.light.get_chunk_light(batch[i]) {
                     .Some(ld) => xb_world_core.encode_level_chunk_with_light_body_with_light_bes(col, ld, bes.view_of(), mut pkt),
                     .None => xb_world_core.encode_level_chunk_with_light_body_bes(col, bes.view_of(), mut pkt),
                 }
+                encoded = true
             }
-            let _ = send_raw_packet(mut srv, conn_id, pkt.view_of())
+            if encoded {
+                let _ = send_raw_packet(mut srv, conn_id, pkt.view_of())
+                sent_chunks += 1
+            }
         }
+        srv.tx_buf = move pkt
         srv.writer.clear()
-        xb_proto.ChunkBatchFinished { batch_size: batch.len().to_i32() }.encode(mut srv.writer)
+        xb_proto.ChunkBatchFinished { batch_size: sent_chunks }.encode(mut srv.writer)
         let _ = send_packet_from_writer(mut srv, conn_id, xb_proto.PLAY_CB_CHUNK_BATCH_FINISHED)
         dim_leave(mut srv)
+        if sent_chunks > 0 {
+            chunk_batch_on_sent(mut srv, conn_raw, sent_chunks.cast_unsigned().to_u64())
+        }
     }
     batch.clear()
     srv.stream_send_buf = move batch
@@ -577,7 +659,7 @@ priv fn dim_flush_streams(mut srv: ServerState) needs { std.sys.Fs, xb_net.NetTr
     let n = srv.play_conns.len()
     for i in 0..n {
         let cid = srv.play_conns.items_view()[i]
-        let code = s8_dim_to_u8(stage10_player_dim(srv.stage10, cid))
+        let code = ml_dim_code(stage10_player_dim(srv.stage10, cid))
         if code == 0u8 {
             continue
         }
@@ -588,7 +670,9 @@ priv fn dim_flush_streams(mut srv: ServerState) needs { std.sys.Fs, xb_net.NetTr
 
 /// Drops the block state and light of chunks removed from dimension `code`.
 priv fn dim_forget_chunks(mut srv: ServerState, code: u8, keys: [i64]) needs { xb_net.NetTransport } {
-    persistence_suspend_chunk_entities(mut srv, code, keys)
+    if code < MANAGED_SLOT_MIN {
+        persistence_suspend_chunk_entities(mut srv, code, keys)
+    }
     if keys.is_empty() || !dim_enter(mut srv, dim_of_code(code)) {
         return
     }
@@ -600,20 +684,70 @@ priv fn dim_forget_chunks(mut srv: ServerState, code: u8, keys: [i64]) needs { x
     dim_leave(mut srv)
 }
 
-/// Runs one block tick in each of the Nether and End that has loaded block state.
-priv fn step_other_dimensions(mut srv: ServerState) needs { xb_net.NetTransport } {
+/// Runs one block, trial-spawner, and vault tick in each active Nether, End, and managed level.
+priv fn step_other_dimensions(mut srv: ServerState) needs { xb_net.NetTransport, xb_plugins.HotLoader } {
     for code in 1u8..3u8 {
-        let used = if code == 1u8 {
-            srv.stage10.nether_blocks.is_some() && !srv.stage10.nether_world.chunks.is_empty()
+        let chunks = if code == 1u8 {
+            srv.stage10.nether_world.chunks.len()
         } else {
-            srv.stage10.end_blocks.is_some() && !srv.stage10.end_world.chunks.is_empty()
+            srv.stage10.end_world.chunks.len()
         }
-        if !used {
+        if chunks == 0u64 {
+            continue
+        }
+        let has_blocks = if code == 1u8 {
+            srv.stage10.nether_blocks.is_some()
+        } else {
+            srv.stage10.end_blocks.is_some()
+        }
+        let run_trials = s10_has_trial_vault_in_dim(srv, code) || s10_dim_needs_scan(srv, code, chunks)
+        if !has_blocks && !run_trials {
             continue
         }
         let dim: xb_survival.SurvivalDim = if code == 1u8 { .Nether } else { .TheEnd }
         if dim_enter(mut srv, dim) {
-            step_stage6_tick(mut srv)
+            if has_blocks {
+                step_stage6_tick(mut srv)
+            }
+            step_dim_trials_and_vaults(mut srv)
+            if srv.stage6.block_updates_pending {
+                stage6_flush_block_updates(mut srv)
+            }
+            dim_leave(mut srv)
+        }
+    }
+    if srv.stage10.managed.is_empty() {
+        return
+    }
+    let active_codes: Vec<(u8, bool)> = []
+    {
+        let keys = srv.stage10.managed.keys_view()
+        for i in 0..keys.len() {
+            let code = keys[i]
+            if code >= MANAGED_SLOT_MIN && code <= MANAGED_SLOT_MAX {
+                if srv.stage10.managed.get_view(code) is .Some(ml) {
+                    let chunks = ml.world.chunks.len()
+                    if chunks > 0u64 {
+                        let has_blocks = ml.blocks.is_some()
+                        let run_trials = s10_has_trial_vault_in_dim(srv, code) || s10_dim_needs_scan(srv, code, chunks)
+                        if has_blocks || run_trials {
+                            active_codes.push((code, has_blocks))
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for i in 0..active_codes.len() {
+        let (code, has_blocks) = active_codes[i]
+        if dim_enter(mut srv, .Custom(code)) {
+            if has_blocks {
+                step_stage6_tick(mut srv)
+            }
+            step_dim_trials_and_vaults(mut srv)
+            if srv.stage6.block_updates_pending {
+                stage6_flush_block_updates(mut srv)
+            }
             dim_leave(mut srv)
         }
     }

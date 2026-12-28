@@ -1,0 +1,541 @@
+/// Unit tests for explicit-score sidebars, empty-label safety, team flags, and
+/// SDK emitter ownership across hot-reload boundaries.
+namespace xb_server
+
+priv fn sb_test_decode_objectives(
+    pkts: [(i32, Vec<u8>)],
+) -> Vec<(str, i8, xb_nbt.NbtTag)> {
+    let out: Vec<(str, i8, xb_nbt.NbtTag)> = []
+    for i in 0u64..pkts.len() {
+        let (pid, payload) = pkts[i]
+        if pid == PLAY_CB_SET_OBJECTIVE_ID {
+            let parsed: Option<(str, i8, xb_nbt.NbtTag)> = try {
+                let r = xb_proto.PacketReader.new(payload.view_of())
+                let name = r.read_str(64)?
+                let method = r.read_i8()?
+                let tag = if method == 0i8 || method == 2i8 {
+                    r.read_nbt_network_tag()?
+                } else {
+                    xb_nbt.NbtTag.End
+                }
+                .Some((move name, method, move tag))
+            } catch {
+                err => { let _ = err; .None },
+            }
+            if parsed is .Some(entry) {
+                out.push(move entry)
+            }
+        }
+    }
+    out
+}
+
+priv fn sb_test_decode_scores(
+    pkts: [(i32, Vec<u8>)],
+) -> Vec<(str, i32, bool, xb_nbt.NbtTag, i32)> {
+    let out: Vec<(str, i32, bool, xb_nbt.NbtTag, i32)> = []
+    for i in 0u64..pkts.len() {
+        let (pid, payload) = pkts[i]
+        if pid == PLAY_CB_SET_SCORE_ID {
+            let parsed: Option<(str, i32, bool, xb_nbt.NbtTag, i32)> = try {
+                let r = xb_proto.PacketReader.new(payload.view_of())
+                let owner = r.read_str(64)?
+                let _obj = r.read_str(64)?
+                let score = r.read_varint()?
+                let has_disp = r.read_bool()?
+                let dtag = if has_disp { r.read_nbt_network_tag()? } else { xb_nbt.NbtTag.End }
+                let has_nf = r.read_bool()?
+                let nf_id = if has_nf { r.read_varint()? } else { -1 }
+                if nf_id == 2 {
+                    let _ftag = r.read_nbt_network_tag()?
+                }
+                .Some((move owner, score, has_disp, move dtag, nf_id))
+            } catch {
+                err => { let _ = err; .None },
+            }
+            if parsed is .Some(entry) {
+                out.push(move entry)
+            }
+        }
+    }
+    out
+}
+
+priv fn sb_test_decode_team_flags(pkts: [(i32, Vec<u8>)], want_method: i8) -> Option<i8> {
+    let found: Option<i8> = .None
+    for i in 0u64..pkts.len() {
+        let (pid, payload) = pkts[i]
+        if pid == PLAY_CB_SET_PLAYER_TEAM_ID {
+            let parsed: Option<i8> = try {
+                let r = xb_proto.PacketReader.new(payload.view_of())
+                let _name = r.read_str(64)?
+                let method = r.read_i8()?
+                if method != want_method || (method != 0i8 && method != 2i8) {
+                    .None
+                } else {
+                    let _disp = r.read_nbt_network_tag()?
+                    let _pref = r.read_nbt_network_tag()?
+                    let _suff = r.read_nbt_network_tag()?
+                    let _vis = r.read_varint()?
+                    let _coll = r.read_varint()?
+                    let has_color = r.read_bool()?
+                    if has_color {
+                        let _col = r.read_varint()?
+                    }
+                    .Some(r.read_i8()?)
+                }
+            } catch {
+                err => { let _ = err; .None },
+            }
+            if parsed is .Some(v) {
+                found = .Some(v)
+            }
+        }
+    }
+    found
+}
+
+test "plugin_sidebar explicit scores preserve values, diff, reset, reject mismatches, and replay" {
+    let cfg = ServerConfig.default()
+    let srv = ServerState.minimal(move cfg)
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let p1 = xb_net.client_connect(hub, "127.0.0.1:41051")
+        let p2 = xb_net.client_connect(hub, "127.0.0.1:41052")
+        hud_test_insert_session(mut srv, p1, "Alice", xb_proto.Uuid.offline_player("Alice"))
+        hud_test_insert_session(mut srv, p2, "Bob", xb_proto.Uuid.offline_player("Bob"))
+
+        let title = xb_api.hud_rich("<gold>Board</gold>")
+        let r0 = xb_api.hud_row("<gray>Top</gray>", "<white>1</white>")
+        let r1 = xb_api.hud_row("<gray>Mid</gray>", "")
+        let r2 = xb_api.hud_row("<gray>Bot</gray>", "<green>0</green>")
+
+        // Sparse explicit i32 scores emit only provided rows (never materialize gaps).
+        apply_plugin_actions(mut srv, [
+            .SetScoredSidebar {
+                target: p1.raw,
+                title: title.clone(),
+                lines: [r0.clone(), r1.clone(), r2.clone()],
+                scores: [100i32, -5i32, 0i32],
+            },
+        ])
+        let s1 = test_drain_packets(hub, p1)
+        assert test_count_pkt(s1.view_of(), PLAY_CB_SET_OBJECTIVE_ID) == 1u64
+        assert test_count_pkt(s1.view_of(), PLAY_CB_SET_DISPLAY_OBJECTIVE_ID) == 1u64
+        assert test_count_pkt(s1.view_of(), PLAY_CB_SET_SCORE_ID) == 3u64
+        let rows1 = sb_test_decode_scores(s1.view_of())
+        assert rows1.len() == 3u64
+        assert rows1[0].0 == "ml00" && rows1[0].1 == 100i32 && rows1[0].4 == 2
+        assert rows1[1].0 == "ml01" && rows1[1].1 == -5i32 && rows1[1].4 == 0
+        assert rows1[2].0 == "ml02" && rows1[2].1 == 0i32 && rows1[2].4 == 2
+
+        // Identical resend sends zero packets.
+        apply_plugin_actions(mut srv, [
+            .SetScoredSidebar {
+                target: p1.raw,
+                title: title.clone(),
+                lines: [r0.clone(), r1.clone(), r2.clone()],
+                scores: [100i32, -5i32, 0i32],
+            },
+        ])
+        assert test_drain_packets(hub, p1).is_empty()
+
+        // Inconsistent lengths are rejected without packets or state mutation.
+        apply_plugin_actions(mut srv, [
+            .SetScoredSidebar { target: p1.raw, title: title.clone(), lines: [r0.clone(), r1.clone()], scores: [10i32] },
+            .SetScoredSidebar { target: p1.raw, title: title.clone(), lines: [r0.clone()], scores: [] },
+            .SetScoredSidebar { target: p1.raw, title: title.clone(), lines: [], scores: [10i32] },
+        ])
+        assert test_drain_packets(hub, p1).is_empty()
+        assert srv.hot_plugins.sidebars.get_view(p1.raw) is .Some(keep) && keep.1.len() == 3u64 && keep.2.len() == 3u64
+
+        // Score-only change emits exactly one SetScore for ml01.
+        apply_plugin_actions(mut srv, [
+            .SetScoredSidebar {
+                target: p1.raw,
+                title: title.clone(),
+                lines: [r0.clone(), r1.clone(), r2.clone()],
+                scores: [100i32, -3i32, 0i32],
+            },
+        ])
+        let s_diff = test_drain_packets(hub, p1)
+        assert test_count_pkt(s_diff.view_of(), PLAY_CB_SET_OBJECTIVE_ID) == 0u64
+        assert test_count_pkt(s_diff.view_of(), PLAY_CB_RESET_SCORE_ID) == 0u64
+        let rows_diff = sb_test_decode_scores(s_diff.view_of())
+        assert rows_diff.len() == 1u64
+        assert rows_diff[0].0 == "ml01" && rows_diff[0].1 == -3i32
+
+        // Shortening resets ml02 and updates only changed slot ml01.
+        apply_plugin_actions(mut srv, [
+            .SetScoredSidebar {
+                target: p1.raw,
+                title: title.clone(),
+                lines: [r0.clone(), r2.clone()],
+                scores: [100i32, 0i32],
+            },
+        ])
+        let s_short = test_drain_packets(hub, p1)
+        assert test_count_pkt(s_short.view_of(), PLAY_CB_RESET_SCORE_ID) == 1u64
+        let rows_short = sb_test_decode_scores(s_short.view_of())
+        assert rows_short.len() == 1u64
+        assert rows_short[0].0 == "ml01" && rows_short[0].1 == 0i32
+
+        // Shared explicit scores replay verbatim on join.
+        apply_plugin_actions(mut srv, [
+            .SetScoredSidebar {
+                target: 0u64,
+                title: title.clone(),
+                lines: [r0.clone(), r2.clone()],
+                scores: [42i32, 7i32],
+            },
+        ])
+        let _ = test_drain_packets(hub, p1)
+        let _ = test_drain_packets(hub, p2)
+        let p3 = xb_net.client_connect(hub, "127.0.0.1:41053")
+        hud_test_insert_session(mut srv, p3, "Carol", xb_proto.Uuid.offline_player("Carol"))
+        replay_plugin_sidebar_on_join(mut srv, p3.raw)
+        let j3_rows = sb_test_decode_scores(test_drain_packets(hub, p3).view_of())
+        assert j3_rows.len() == 2u64
+        assert j3_rows[0].0 == "ml00" && j3_rows[0].1 == 42i32
+        assert j3_rows[1].0 == "ml01" && j3_rows[1].1 == 7i32
+
+        // Dense SetSidebarLines preserves descending slot scores, and empty SetScoredSidebar clears.
+        apply_plugin_actions(mut srv, [
+            .SetSidebarLines { target: p1.raw, title: title.clone(), lines: [r0.clone(), r1.clone()] },
+        ])
+        let dense_rows = sb_test_decode_scores(test_drain_packets(hub, p1).view_of())
+        assert dense_rows.len() == 2u64
+        assert dense_rows[0].0 == "ml00" && dense_rows[0].1 == 1i32
+        assert dense_rows[1].0 == "ml01" && dense_rows[1].1 == 0i32
+
+        apply_plugin_actions(mut srv, [
+            .SetScoredSidebar { target: p1.raw, title: title.clone(), lines: [], scores: [] },
+        ])
+        let cleared = test_drain_packets(hub, p1)
+        assert test_count_pkt(cleared.view_of(), PLAY_CB_SET_OBJECTIVE_ID) == 1u64
+        assert !srv.hot_plugins.sidebar_has_obj.contains(p1.raw)
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "plugin_sidebar empty labels write empty component and never expose slot owners" {
+    let cfg = ServerConfig.default()
+    let srv = ServerState.minimal(move cfg)
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let p1 = xb_net.client_connect(hub, "127.0.0.1:41061")
+        hud_test_insert_session(mut srv, p1, "Alice", xb_proto.Uuid.offline_player("Alice"))
+
+        apply_plugin_actions(mut srv, [
+            .SetScoredSidebar {
+                target: p1.raw,
+                title: "Blank",
+                lines: ["", "\x1exb:", "\t\x1exb:<green>9</green>"],
+                scores: [5i32, 4i32, 3i32],
+            },
+        ])
+        let rows = sb_test_decode_scores(test_drain_packets(hub, p1).view_of())
+        assert rows.len() == 3u64
+        for i in 0u64..3u64 {
+            assert rows[i].2
+            let empty_ok = match rows[i].3 {
+                .String(s) => s.is_empty(),
+                _ => false,
+            }
+            assert empty_ok
+        }
+        assert rows[0].1 == 5i32 && rows[0].4 == 0
+        assert rows[1].1 == 4i32 && rows[1].4 == 0
+        assert rows[2].1 == 3i32 && rows[2].4 == 2
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "plugin_sidebar emitters own payloads and team friendly_flags diff and replay" {
+    let ctx = xb_api.HotPluginContext.new("hud_test")
+    let src_lines: Vec<str> = ["Row A", "Row B"]
+    let src_scores: Vec<i32> = [10i32, -2i32]
+    ctx.emit_scored_sidebar(7u64, "Board", src_lines.view_of(), src_scores.view_of())
+    src_lines.clear()
+    src_scores.clear()
+    ctx.emit_scored_sidebar(7u64, "Board", ["X", "Y"], [1i32])
+    ctx.emit_set_team_meta("t_def", "Default", "[D] ", "", 6u8, xb_api.NAMETAG_ALWAYS, ["Alice"])
+    ctx.emit_team_flags("t_inv", "Invis", "[I] ", "", 7u8, xb_api.NAMETAG_HIDE_FOR_OTHER_TEAMS, 2u8, ["Alice"])
+    ctx.emit_teleport_surface(7u64, "world", 12.5, -24.5, 90.0f32, 0.0f32)
+    assert ctx.actions.len() == 4u64
+    assert ctx.actions[0] is .SetScoredSidebar { target, title, lines, scores }
+        && target == 7u64
+        && title == "Board"
+        && lines.len() == 2u64
+        && lines[0] == "Row A"
+        && scores.len() == 2u64
+        && scores[0] == 10i32
+        && scores[1] == -2i32
+    assert ctx.actions[1] is .SetTeamMeta { friendly_flags: def_flags, .. } && def_flags == 1u8
+    assert ctx.actions[2] is .SetTeamMeta { friendly_flags: inv_flags, .. } && inv_flags == 2u8
+    assert ctx.actions[3] is .TeleportSurface { target: tp_t, world: tp_w, x: tp_x, z: tp_z, .. }
+        && tp_t == 7u64
+        && tp_w == "world"
+        && tp_x == 12.5
+        && tp_z == -24.5
+
+    let cfg = ServerConfig.default()
+    let srv = ServerState.minimal(move cfg)
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let p1 = xb_net.client_connect(hub, "127.0.0.1:41071")
+        hud_test_insert_session(mut srv, p1, "Alice", xb_proto.Uuid.offline_player("Alice"))
+
+        apply_plugin_actions(mut srv, [
+            .SetTeamMeta {
+                team_name: "t1",
+                display_name: "One",
+                prefix: "[1] ",
+                suffix: "",
+                color: 6u8,
+                nametag_vis: 0u8,
+                friendly_flags: 2u8,
+                members: ["Alice"],
+            },
+        ])
+        assert sb_test_decode_team_flags(test_drain_packets(hub, p1).view_of(), 0i8) is .Some(f0) && f0 == 2i8
+
+        // Identical flags resend sends nothing.
+        apply_plugin_actions(mut srv, [
+            .SetTeamMeta {
+                team_name: "t1",
+                display_name: "One",
+                prefix: "[1] ",
+                suffix: "",
+                color: 6u8,
+                nametag_vis: 0u8,
+                friendly_flags: 2u8,
+                members: ["Alice"],
+            },
+        ])
+        assert test_drain_packets(hub, p1).is_empty()
+
+        // Changing only friendly_flags emits Remove + Add with updated wire byte.
+        apply_plugin_actions(mut srv, [
+            .SetTeamMeta {
+                team_name: "t1",
+                display_name: "One",
+                prefix: "[1] ",
+                suffix: "",
+                color: 6u8,
+                nametag_vis: 0u8,
+                friendly_flags: 3u8,
+                members: ["Alice"],
+            },
+        ])
+        let upd = test_drain_packets(hub, p1)
+        assert test_count_pkt(upd.view_of(), PLAY_CB_SET_PLAYER_TEAM_ID) == 2u64
+        assert sb_test_decode_team_flags(upd.view_of(), 0i8) is .Some(f1) && f1 == 3i8
+
+        // Join replay preserves friendly_flags.
+        let p2 = xb_net.client_connect(hub, "127.0.0.1:41072")
+        hud_test_insert_session(mut srv, p2, "Bob", xb_proto.Uuid.offline_player("Bob"))
+        let snap_opt: Option<xb_api.PlayerSnapshot> = match srv.sessions.get_view(p2.raw) {
+            .Some(s) => .Some(player_snapshot_from_session(s)),
+            .None => .None,
+        }
+        if snap_opt is .Some(snap) {
+            dispatch_plugin_player_join(mut srv, snap)
+        } else {
+            assert false
+        }
+        assert sb_test_decode_team_flags(test_drain_packets(hub, p2).view_of(), 0i8) is .Some(f2) && f2 == 3i8
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "plugin_sidebar compares canonical NBT components, preserves Blank, and emits style changes" {
+    let cfg = ServerConfig.default()
+    let srv = ServerState.minimal(move cfg)
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let p1 = xb_net.client_connect(hub, "127.0.0.1:41081")
+        let p2 = xb_net.client_connect(hub, "127.0.0.1:41082")
+        hud_test_insert_session(mut srv, p1, "Alice", xb_proto.Uuid.offline_player("Alice"))
+        hud_test_insert_session(mut srv, p2, "Bob", xb_proto.Uuid.offline_player("Bob"))
+
+        apply_plugin_actions(mut srv, [
+            .SetScoredSidebar {
+                target: p1.raw,
+                title: "\x1exb:objective=canon_sb;<red>a</red><red>b</red>",
+                lines: [
+                    "",
+                    "Plain\t",
+                    xb_api.hud_row("<gray>K</gray><gray>ey</gray>", "<white>1</white><white>2</white>"),
+                    "\x1exb:<red>L</red>\t\x1exb:<red></red>",
+                ],
+                scores: [40i32, 30i32, 20i32, 10i32],
+            },
+        ])
+        let init_pkts = test_drain_packets(hub, p1)
+        assert test_count_pkt(init_pkts.view_of(), PLAY_CB_SET_OBJECTIVE_ID) == 1u64
+        assert test_count_pkt(init_pkts.view_of(), PLAY_CB_SET_DISPLAY_OBJECTIVE_ID) == 1u64
+        let init_rows = sb_test_decode_scores(init_pkts.view_of())
+        assert init_rows.len() == 4u64
+        assert init_rows[0].4 == 0 && init_rows[1].4 == 0 && init_rows[2].4 == 2 && init_rows[3].4 == 0
+
+        // Equivalent empty, rich-empty, plain, and tag-normalized components emit zero packets.
+        apply_plugin_actions(mut srv, [
+            .SetScoredSidebar {
+                target: p1.raw,
+                title: "\x1exb:objective=canon_sb;\x1exb:<red>ab</red>",
+                lines: [
+                    "\x1exb:<red></red>\t\x1exb:",
+                    "\x1exb:Plain\t\x1exb:<red></red>",
+                    xb_api.hud_row("<gray>Key</gray>", "<white>12</white>"),
+                    "\x1exb:<red>L</red>",
+                ],
+                scores: [40i32, 30i32, 20i32, 10i32],
+            },
+            .SetScoredSidebar {
+                target: p1.raw,
+                title: "\x1exb:objective=canon_sb;\x1exb:<red>ab</red>",
+                lines: [
+                    "\x1exb:",
+                    "Plain",
+                    xb_api.hud_row("<gray>Key</gray>", "<white>12</white>"),
+                    "\x1exb:<red>L</red>\t",
+                ],
+                scores: [40i32, 30i32, 20i32, 10i32],
+            },
+        ])
+        assert test_drain_packets(hub, p1).is_empty()
+
+        // Title style change emits only SetObjective method 2.
+        apply_plugin_actions(mut srv, [
+            .SetScoredSidebar {
+                target: p1.raw,
+                title: "\x1exb:objective=canon_sb;<blue>ab</blue>",
+                lines: [
+                    "\x1exb:",
+                    "Plain",
+                    xb_api.hud_row("<gray>Key</gray>", "<white>12</white>"),
+                    "\x1exb:<red>L</red>",
+                ],
+                scores: [40i32, 30i32, 20i32, 10i32],
+            },
+        ])
+        let title_upd = test_drain_packets(hub, p1)
+        assert test_count_pkt(title_upd.view_of(), PLAY_CB_SET_DISPLAY_OBJECTIVE_ID) == 0u64
+        assert test_count_pkt(title_upd.view_of(), PLAY_CB_SET_SCORE_ID) == 0u64
+        assert test_count_pkt(title_upd.view_of(), PLAY_CB_RESET_SCORE_ID) == 0u64
+        let title_objs = sb_test_decode_objectives(title_upd.view_of())
+        assert title_objs.len() == 1u64 && title_objs[0].0 == "canon_sb" && title_objs[0].1 == 2i8
+
+        // Value style change emits only ml02 (Fixed), with zero objective updates.
+        apply_plugin_actions(mut srv, [
+            .SetScoredSidebar {
+                target: p1.raw,
+                title: "\x1exb:objective=canon_sb;<blue>a</blue><blue>b</blue>",
+                lines: [
+                    "",
+                    "Plain\t\x1exb:",
+                    xb_api.hud_row("<gray>K</gray><gray>ey</gray>", "<yellow>12</yellow>"),
+                    "\x1exb:<red>L</red>\t\x1exb:<red></red>",
+                ],
+                scores: [40i32, 30i32, 20i32, 10i32],
+            },
+        ])
+        let val_upd = test_drain_packets(hub, p1)
+        assert test_count_pkt(val_upd.view_of(), PLAY_CB_SET_OBJECTIVE_ID) == 0u64
+        assert test_count_pkt(val_upd.view_of(), PLAY_CB_RESET_SCORE_ID) == 0u64
+        let val_rows = sb_test_decode_scores(val_upd.view_of())
+        assert val_rows.len() == 1u64 && val_rows[0].0 == "ml02" && val_rows[0].1 == 20i32 && val_rows[0].4 == 2
+
+        // Label style change emits only ml03 and preserves NumberFormat Blank.
+        apply_plugin_actions(mut srv, [
+            .SetScoredSidebar {
+                target: p1.raw,
+                title: "\x1exb:objective=canon_sb;<blue>ab</blue>",
+                lines: [
+                    "\x1exb:",
+                    "Plain",
+                    xb_api.hud_row("<gray>Key</gray>", "<yellow>12</yellow>"),
+                    "\x1exb:<green>L</green>\t\x1exb:",
+                ],
+                scores: [40i32, 30i32, 20i32, 10i32],
+            },
+        ])
+        let lbl_upd = test_drain_packets(hub, p1)
+        assert test_count_pkt(lbl_upd.view_of(), PLAY_CB_SET_OBJECTIVE_ID) == 0u64
+        assert test_count_pkt(lbl_upd.view_of(), PLAY_CB_RESET_SCORE_ID) == 0u64
+        let lbl_rows = sb_test_decode_scores(lbl_upd.view_of())
+        assert lbl_rows.len() == 1u64 && lbl_rows[0].0 == "ml03" && lbl_rows[0].1 == 10i32 && lbl_rows[0].4 == 0
+
+        // Blank <-> Fixed transitions emit only the changed rows with updated format IDs.
+        apply_plugin_actions(mut srv, [
+            .SetScoredSidebar {
+                target: p1.raw,
+                title: "\x1exb:objective=canon_sb;<blue>ab</blue>",
+                lines: [
+                    "\x1exb:",
+                    "Plain\t\x1exb:<aqua>9</aqua>",
+                    xb_api.hud_row("<gray>Key</gray>", "<red></red>"),
+                    "\x1exb:<green>L</green>",
+                ],
+                scores: [40i32, 30i32, 20i32, 10i32],
+            },
+        ])
+        let fmt_upd = test_drain_packets(hub, p1)
+        assert test_count_pkt(fmt_upd.view_of(), PLAY_CB_SET_OBJECTIVE_ID) == 0u64
+        let fmt_rows = sb_test_decode_scores(fmt_upd.view_of())
+        assert fmt_rows.len() == 2u64
+        assert fmt_rows[0].0 == "ml01" && fmt_rows[0].4 == 2
+        assert fmt_rows[1].0 == "ml02" && fmt_rows[1].4 == 0
+
+        // Default-objective empty/plain equivalence vs literal-vs-rich distinction.
+        apply_plugin_actions(mut srv, [
+            .SetScoredSidebar { target: p2.raw, title: "Board", lines: ["A"], scores: [1i32] },
+        ])
+        let _ = test_drain_packets(hub, p2)
+        apply_plugin_actions(mut srv, [
+            .SetScoredSidebar {
+                target: p2.raw,
+                title: "\x1exb:objective=xb_sb;\x1exb:Board",
+                lines: ["\x1exb:A\t\x1exb:"],
+                scores: [1i32],
+            },
+        ])
+        assert test_drain_packets(hub, p2).is_empty()
+
+        apply_plugin_actions(mut srv, [
+            .SetScoredSidebar { target: p2.raw, title: "", lines: ["\x1exb:A"], scores: [1i32] },
+        ])
+        let empty_title_upd = test_drain_packets(hub, p2)
+        let empty_objs = sb_test_decode_objectives(empty_title_upd.view_of())
+        assert empty_objs.len() == 1u64 && empty_objs[0].0 == "xb_sb" && empty_objs[0].1 == 2i8
+        assert test_count_pkt(empty_title_upd.view_of(), PLAY_CB_SET_SCORE_ID) == 0u64
+
+        apply_plugin_actions(mut srv, [
+            .SetScoredSidebar { target: p2.raw, title: "\x1exb:", lines: ["A\t\x1exb:<red></red>"], scores: [1i32] },
+            .SetScoredSidebar { target: p2.raw, title: "\x1exb:objective=xb_sb;", lines: ["A"], scores: [1i32] },
+        ])
+        assert test_drain_packets(hub, p2).is_empty()
+
+        apply_plugin_actions(mut srv, [
+            .SetScoredSidebar { target: p2.raw, title: "\x1exb:", lines: ["<red>plain"], scores: [1i32] },
+        ])
+        let lit_rows = sb_test_decode_scores(test_drain_packets(hub, p2).view_of())
+        assert lit_rows.len() == 1u64 && lit_rows[0].4 == 0
+
+        apply_plugin_actions(mut srv, [
+            .SetScoredSidebar { target: p2.raw, title: "\x1exb:", lines: ["\x1exb:<red>plain"], scores: [1i32] },
+        ])
+        let rich_rows = sb_test_decode_scores(test_drain_packets(hub, p2).view_of())
+        assert rich_rows.len() == 1u64 && rich_rows[0].4 == 0
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}

@@ -1,0 +1,217 @@
+/// Regression tests for ruined portal template entity placement and RNG stream
+/// parity across 3x3 decoration region chunk boundaries.
+namespace xb_worldgen
+
+test "st_region_chunk_index maps neighbor and center chunks" {
+    let resolver = ms_test_resolver()
+    let r = Region3x3.empty(5, 1, DimensionKind.Overworld, BIOME_PLAINS, resolver)
+    // Center chunk (5, 1) -> wx in [80..95], wz in [16..31] -> index 4.
+    assert st_region_chunk_index(r, 80, 16) == .Some(4u64)
+    assert st_region_chunk_index(r, 95, 31) == .Some(4u64)
+    // North neighbor chunk (5, 0) -> wx in [80..95], wz in [0..15] -> index 1.
+    assert st_region_chunk_index(r, 85, 15) == .Some(1u64)
+    // South neighbor chunk (5, 2) -> wx in [80..95], wz in [32..47] -> index 7.
+    assert st_region_chunk_index(r, 85, 32) == .Some(7u64)
+    // East neighbor chunk (6, 1) -> wx in [96..111], wz in [16..31] -> index 5.
+    assert st_region_chunk_index(r, 96, 20) == .Some(5u64)
+    // Out of 3x3 bounds -> None.
+    assert st_region_chunk_index(r, 80, -1) == .None
+    assert st_region_chunk_index(r, 112, 20) == .None
+}
+
+test "rp_spread_prob_f32 matches Rust f32-to-f64 probability table" {
+    assert rp_spread_prob_f32(0) == 1.0
+    assert rp_spread_prob_f32(6) == 1.0
+    assert rp_spread_prob_f32(7) == 0.9f32.to_f64()
+    assert rp_spread_prob_f32(8) == 0.9f32.to_f64()
+    assert rp_spread_prob_f32(9) == 0.8f32.to_f64()
+    assert rp_spread_prob_f32(10) == 0.7f32.to_f64()
+    assert rp_spread_prob_f32(11) == 0.6f32.to_f64()
+    assert rp_spread_prob_f32(12) == 0.4f32.to_f64()
+    assert rp_spread_prob_f32(13) == 0.2f32.to_f64()
+}
+
+test "ruined portal neighbor-chunk chest restores NBT and consumes shared RNG" {
+    let resolver = ms_test_resolver()
+    let blocks = resolver.blocks.duplicate()
+    let chest_state = resolver.resolve("minecraft:chest")
+    let netherrack = blocks.netherrack
+    let r = Region3x3.empty(5, 1, DimensionKind.Overworld, BIOME_PLAINS, resolver)
+    // Fill y=60..62 with water/stone so spread_netherrack has replaceable surface blocks.
+    loop (wx: i32 = 76) {
+        if wx > 96 { break }
+        loop (wz: i32 = 10) {
+            if wz > 30 { break }
+            let _ = r.set_block(wx, 60, wz, blocks.stone)
+            let _ = r.set_block(wx, 61, wz, blocks.water)
+            let _ = r.set_block(wx, 62, wz, blocks.water)
+            continue(wz + 1)
+        }
+        continue(wx + 1)
+    }
+    let pack = StructureDataPack {
+        vanilla_root: "",
+        structure_sets: [],
+        set_index_by_id: Map.new(),
+        structures: [],
+        structure_index_by_id: Map.new(),
+        template_pools: Map.new(),
+        processor_lists: Map.new(),
+        biome_tags: Map.new(),
+        template_cache: Map.new(),
+        template_missing: Map.new(),
+    }
+    let sdef = StructureDef {
+        id: "minecraft:ruined_portal_ocean",
+        structure_type: StructureType.RuinedPortal,
+        step: "surface_structures",
+        terrain_adaptation: TerrainAdaptation.None,
+        biomes_ref: "",
+        biome_ids: [],
+        biome_mask_lo: 0u64,
+        biome_mask_hi: 0u64,
+        start_pool: "",
+        start_jigsaw_name: "",
+        size: 0,
+        max_distance_from_center: 80,
+        max_distance_vertical: 80,
+        use_expansion_hack: false,
+        project_start_to_heightmap: "",
+        start_height: HeightProvider.ConstantAbsolute(62),
+        dimension_padding_bottom: 0,
+        dimension_padding_top: 0,
+        liquid_settings: LiquidSettings.ApplyWaterlogging,
+        pool_aliases: [],
+        is_mesa_mineshaft: false,
+        is_beached: false,
+        is_warm_ocean_ruin: false,
+        large_probability: 0.0f32,
+        cluster_probability: 0.0f32,
+        ruined_portal_setups: [],
+    }
+    pack.structures.push(sdef)
+    pack.structure_index_by_id.insert("minecraft:ruined_portal_ocean", 0u64)
+
+    // Place template starting at (84, 62, 14) with center inside chunk (5, 1) (z=16..31)
+    // Keep the chest in the north neighbor above the three-block spread band.
+    let chest_nbt = xb_nbt.NbtCompound.new()
+    chest_nbt.put_str("LootTable", "minecraft:chests/ruined_portal")
+    let pal: Vec<TemplatePaletteEntry> = [
+        TemplatePaletteEntry { name: "minecraft:netherrack", props: Map.new(), state_id: netherrack },
+        TemplatePaletteEntry { name: "minecraft:chest", props: Map.new(), state_id: chest_state },
+    ]
+    let tblocks: Vec<TemplateBlockInfo> = [
+        TemplateBlockInfo {
+            x: 0, y: 4, z: 1,
+            palette_index: 1u32,
+            name: "minecraft:chest",
+            props: Map.new(),
+            state_id: chest_state,
+            has_nbt: true,
+            nbt: .Some(chest_nbt),
+        },
+        TemplateBlockInfo {
+            x: 0, y: 0, z: 5,
+            palette_index: 0u32,
+            name: "minecraft:netherrack",
+            props: Map.new(),
+            state_id: netherrack,
+            has_nbt: false,
+            nbt: .None,
+        },
+    ]
+    let tpl_id = "test:portal_neighbor_chest"
+    let tpl = StructureTemplate {
+        id: tpl_id.clone(),
+        size_x: 3, size_y: 5, size_z: 7,
+        palette: pal,
+        extra_palettes: [],
+        blocks: tblocks,
+        entities: [],
+        jigsaw_blocks: [],
+    }
+    pack.template_cache.insert(tpl_id.clone(), tpl)
+
+    let piece = StructurePiece.new_template(
+        tpl_id.clone(), "",
+        BoundingBox.new(84, 62, 14, 86, 66, 20),
+        84, 62, 14,
+        Rotation.None, Mirror.None, Projection.Rigid, 0,
+    )
+    piece.seed_salt = rp_encode_flags(0, false, false, false, false, false, false, 0.0f32)
+    let writable_area = BoundingBox.new(80, -63, 16, 95, 319, 31)
+    let rolls = StructureRolls { seed: 20260930, streams: Map.new() }
+    let init_rng = st_decoration_stream(20260930, xb_math.ChunkPos.new(5, 1), 0, 4)
+    let expected_rng = init_rng
+    let expected_loot_seed = expected_rng.next_long()
+    rolls.streams.insert(0u64, init_rng)
+    let markers: Vec<StructureChestMarker> = []
+
+    st_place_cached_single_template_in_region(
+        mut r, writable_area, piece, tpl_id, pack,
+        "minecraft:ruined_portal_ocean", 85, 62, 17, mut rolls, mut markers,
+    )
+
+    let chest_pos = xb_math.BlockPos.new(84, 66, 15)
+    let be_idx_opt = r.chunks[1].generated_entity_index(chest_pos)
+    assert be_idx_opt is .Some(_)
+    if be_idx_opt is .Some(be_idx) {
+        assert r.chunks[1].generated_entities[be_idx].tag.get_str("LootTable") == .Some("minecraft:chests/ruined_portal")
+        assert r.chunks[1].generated_entities[be_idx].tag.get_long("LootTableSeed") == .Some(expected_loot_seed)
+    }
+    assert markers.len() == 1u64
+    assert markers[0].pos == chest_pos
+}
+
+test "ruined portal breaks orphaned tall_seagrass lower half at bottom edge" {
+    let blocks: Vec<xb_data.BlockRecord> = []
+    let states: Vec<xb_data.BlockStateRecord> = []
+    let by_name: Map<str, u32> = Map.new()
+    let flat_boxes: Vec<xb_data.BlockBox> = [
+        xb_data.BlockBox { min_x: 0.0, min_y: 0.0, min_z: 0.0, max_x: 1.0, max_y: 1.0, max_z: 1.0 },
+    ]
+    let ranges: Vec<(u32, u32)> = [(0u32, 1u32)]
+    let state_shape: Vec<u32> = []
+    let no_shape = xb_data.NO_SHAPE_DATA
+    let _ = ms_test_push_block(mut blocks, mut states, mut by_name, mut state_shape, "minecraft:air", [], [], 0u32, true, false, false, false, no_shape)
+    let _ = ms_test_push_block(mut blocks, mut states, mut by_name, mut state_shape, "minecraft:stone", [], [], 0u32, false, true, true, false, 0u32)
+    let _ = ms_test_push_block(mut blocks, mut states, mut by_name, mut state_shape, "minecraft:water", [], [], 0u32, false, false, false, true, no_shape)
+    let _ = ms_test_push_block(mut blocks, mut states, mut by_name, mut state_shape, "minecraft:netherrack", [], [], 0u32, false, true, true, false, 0u32)
+    let _ = ms_test_push_block(mut blocks, mut states, mut by_name, mut state_shape, "minecraft:tall_seagrass", ["half"], [["lower", "upper"]], 0u32, false, false, false, false, no_shape)
+    let shapes = xb_data.CollisionShapes {
+        flat_boxes,
+        ranges,
+        state_shape,
+        state_offset: [],
+        state_special: [],
+        state_large: [],
+        state_scaffold_unstable: [],
+        state_lava_source: [],
+        unit_shape: 0u32,
+    }
+    let reg = xb_data.BlockRegistry { blocks, states, by_name, shapes }
+    let resolver = BlockStateResolver.from_registry(reg)
+    let p_lo: Map<str, str> = Map.new()
+    p_lo.insert("half", "lower")
+    let p_hi: Map<str, str> = Map.new()
+    p_hi.insert("half", "upper")
+    let ts_lo = resolver.resolve_with_props("minecraft:tall_seagrass", p_lo)
+    let ts_hi = resolver.resolve_with_props("minecraft:tall_seagrass", p_hi)
+    let netherrack = resolver.resolve("minecraft:netherrack")
+    let air = resolver.blocks.air
+
+    let r = Region3x3.empty(5, 1, DimensionKind.Overworld, BIOME_PLAINS, resolver.clone())
+    let _ = r.set_block(80, 60, 17, resolver.blocks.stone)
+    let _ = r.set_block(80, 61, 17, ts_lo)
+    let _ = r.set_block(80, 62, 17, ts_hi)
+    let canvas = ChunkCanvas.new(r.chunks[4], resolver.blocks, resolver.clone())
+    let placed_pos: Vec<(i32, i32, i32)> = [(80, 62, 17)]
+    let placed_set: Set<i64> = Set.new()
+    placed_set.insert(xb_math.BlockPos.new(80, 62, 17).pack_long())
+    let _ = r.set_block(80, 62, 17, netherrack)
+
+    st_update_double_plant_edges_in_region(mut r, canvas, placed_pos.view_of(), placed_set)
+
+    assert r.get_block(80, 61, 17) == air
+    assert r.get_block(80, 62, 17) == netherrack
+}

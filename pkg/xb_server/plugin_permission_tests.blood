@@ -1,0 +1,636 @@
+/// Regression tests for unified plugin permission grant sync, `xb_perms` KV/list
+/// role-grant projection into `host.permission.<node>`, per-viewer command push,
+/// reload/unload/expiry revocation, capability-gated snapshot rejection, and
+/// `host.dedicated` game-profile vs commands-only/support classification.
+namespace xb_server
+
+priv const PPT_GAME_SCHEMA: str = "{\"commands\":[\"hostcmd\",\"playcmd\"],\"command-permissions\":{\"hostcmd\":\"game.host\",\"playcmd\":\"game.play\"},\"permissions\":{\"game.admin\":{\"children\":[\"game.host\"],\"default\":\"op\"},\"game.host\":{\"default\":\"op\",\"denied\":\"Requires a host\"},\"game.play\":\"true\",\"game.ban\":\"false\"}}"
+priv const PPT_GAME2_SCHEMA: str = "{\"commands\":[\"arenacmd\"],\"command-permissions\":{\"arenacmd\":\"arena.play\"},\"permissions\":{\"arena.play\":\"true\"}}"
+priv const PPT_CMD_ONLY_SCHEMA: str = "{\"command\":[{\"name\":\"helpercmd\"},{\"name\":\"team\",\"replaces-builtin\":true,\"literals\":[\"leave\"]}]}"
+priv const PPT_CMD_PERMS_NO_TABLE: str = "{\"commands\":[\"utilcmd\"],\"command-permissions\":{\"utilcmd\":\"util.use\"}}"
+
+priv fn ppt_repeat_ascii(ch: u8, count: u64) -> str {
+    let b = std.bytes.Bytes.with_capacity(count)
+    for _ in 0u64..count {
+        b.push_byte(ch)
+    }
+    b.into_str_lossy()
+}
+
+priv fn ppt_seed_rbac_ctx(mut ctx: xb_api.HotPluginContext) {
+    ctx.flags.insert(xb_api.own_str("seeded"), true)
+    let groups: Vec<str> = [xb_api.own_str("default"), xb_api.own_str("host"), xb_api.own_str("admin")]
+    let users: Vec<str> = [xb_api.own_str("alice"), xb_api.own_str("carol")]
+    ctx.lists.insert(xb_api.own_str("groups"), move groups)
+    ctx.lists.insert(xb_api.own_str("users"), move users)
+
+    ctx.kv.insert(xb_api.own_str("g:default:weight"), xb_api.own_str("0"))
+    ctx.lists.insert(xb_api.own_str("g:default:parents"), [])
+    ctx.lists.insert(xb_api.own_str("g:default:nodes"), [])
+
+    ctx.kv.insert(xb_api.own_str("g:host:weight"), xb_api.own_str("50"))
+    ctx.lists.insert(xb_api.own_str("g:host:parents"), [xb_api.own_str("default")])
+    ctx.lists.insert(
+        xb_api.own_str("g:host:nodes"),
+        [
+            xb_api.own_str("1|0||game.host"),
+            xb_api.own_str("1|100||game.temp"),
+        ],
+    )
+
+    ctx.kv.insert(xb_api.own_str("g:admin:weight"), xb_api.own_str("100"))
+    ctx.lists.insert(xb_api.own_str("g:admin:parents"), [xb_api.own_str("host")])
+    ctx.lists.insert(xb_api.own_str("g:admin:nodes"), [xb_api.own_str("1|0||*")])
+
+    ctx.lists.insert(xb_api.own_str("u:alice:parents"), [xb_api.own_str("host")])
+    ctx.lists.insert(xb_api.own_str("u:alice:nodes"), [])
+    ctx.lists.insert(xb_api.own_str("u:carol:parents"), [xb_api.own_str("admin")])
+    ctx.lists.insert(xb_api.own_str("u:carol:nodes"), [xb_api.own_str("0|0||game.ban")])
+}
+
+priv fn ppt_record_flag(mut ctx: xb_api.HotPluginContext, key: str, out_key: str) {
+    let label = match ctx.flags.lookup(key) {
+        .Some(true) => "true",
+        .Some(false) => "false",
+        .None => "unset",
+    }
+    ctx.kv.insert(xb_api.own_str(out_key), xb_api.own_str(label))
+}
+
+priv fn ppt_mock_dispatch(fn_ptr: u64, ctx_handle: u64) -> i32 {
+    std.hot.with_box_mut<xb_api.HotPluginContext, i32>(ctx_handle) { mut ctx =>
+        if fn_ptr == 101u64 {
+            // Mock RBAC plugin mirroring `xb_perms` KV/list layout.
+            if ctx.event_kind == xb_api.HOT_EVENT_LOAD || ctx.event_kind == xb_api.HOT_EVENT_RELOAD {
+                if !(ctx.flags.lookup("seeded") is .Some(true)) {
+                    ppt_seed_rbac_ctx(mut ctx)
+                }
+                if ctx.event_kind == xb_api.HOT_EVENT_RELOAD && (ctx.flags.lookup("revoke_on_reload") is .Some(true)) {
+                    ctx.lists.insert(xb_api.own_str("u:carol:parents"), [])
+                    ctx.lists.insert(xb_api.own_str("u:carol:nodes"), [])
+                }
+                return xb_api.HOT_RET_ALLOW
+            }
+            if ctx.event_kind == xb_api.HOT_EVENT_COMMAND && ctx.text_arg == "revoke_alice" {
+                ctx.lists.insert(xb_api.own_str("u:alice:parents"), [])
+                ctx.handled_command = true
+                ctx.reply_text = xb_api.own_str("revoked")
+                return xb_api.HOT_RET_ALLOW
+            }
+            if ctx.event_kind == xb_api.HOT_EVENT_COMMAND && ctx.text_arg == "add_uhc_ctx" {
+                ctx.lists.insert(
+                    xb_api.own_str("g:host:nodes"),
+                    [
+                        xb_api.own_str("1|0||game.host"),
+                        xb_api.own_str("1|0|uhc|game.ctx"),
+                    ],
+                )
+                ctx.handled_command = true
+                ctx.reply_text = xb_api.own_str("ctx_added")
+                return xb_api.HOT_RET_ALLOW
+            }
+            if ctx.event_kind == xb_api.HOT_EVENT_COMMAND && ctx.text_arg == "arm_reload_revoke" {
+                ctx.flags.insert(xb_api.own_str("revoke_on_reload"), true)
+                ctx.handled_command = true
+                ctx.reply_text = xb_api.own_str("armed")
+                return xb_api.HOT_RET_ALLOW
+            }
+            if ctx.event_kind == xb_api.HOT_EVENT_COMMAND && ctx.text_arg == "grant_bob_host" {
+                let users: Vec<str> = [xb_api.own_str("alice"), xb_api.own_str("carol"), xb_api.own_str("bob")]
+                ctx.lists.insert(xb_api.own_str("users"), move users)
+                ctx.lists.insert(xb_api.own_str("u:bob:parents"), [xb_api.own_str("host")])
+                ctx.lists.insert(xb_api.own_str("u:bob:nodes"), [])
+                ctx.handled_command = true
+                ctx.reply_text = xb_api.own_str("granted")
+                return xb_api.HOT_RET_ALLOW
+            }
+            return xb_api.HOT_RET_ALLOW
+        }
+        if fn_ptr == 102u64 || fn_ptr == 105u64 {
+            // Mock game profile plugin(s).
+            if ctx.event_kind == xb_api.HOT_EVENT_LOAD || ctx.event_kind == xb_api.HOT_EVENT_RELOAD {
+                let schema = if fn_ptr == 102u64 { PPT_GAME_SCHEMA } else { PPT_GAME2_SCHEMA }
+                ctx.register_command_schema(schema)
+                return xb_api.HOT_RET_ALLOW
+            }
+            if ctx.event_kind == xb_api.HOT_EVENT_SERVER_START || ctx.event_kind == xb_api.HOT_EVENT_PLAYER_JOIN {
+                ppt_record_flag(mut ctx, xb_api.HOST_FLAG_DEDICATED, "seen.dedicated")
+            }
+            if ctx.event_kind == xb_api.HOT_EVENT_COMMAND || ctx.event_kind == xb_api.HOT_EVENT_PLAYER_JOIN {
+                ppt_record_flag(mut ctx, "host.permission.game.host", "seen.host")
+                ppt_record_flag(mut ctx, "host.permission.game.ban", "seen.ban")
+                ppt_record_flag(mut ctx, "host.permission.game.temp", "seen.temp")
+                ppt_record_flag(mut ctx, "host.permission.override.node", "seen.override")
+                ppt_record_flag(mut ctx, "host.permission.game.ctx", "seen.ctx")
+                if ctx.text_arg == "probe" {
+                    let h = ctx.kv.lookup("seen.host") ?? "unset"
+                    let b = ctx.kv.lookup("seen.ban") ?? "unset"
+                    let t = ctx.kv.lookup("seen.temp") ?? "unset"
+                    let o = ctx.kv.lookup("seen.override") ?? "unset"
+                    let c = ctx.kv.lookup("seen.ctx") ?? "unset"
+                    let d = ctx.kv.lookup("seen.dedicated") ?? "unset"
+                    ctx.handled_command = true
+                    ctx.reply_text = xb_api.own_str("host=$h ban=$b temp=$t ov=$o ctx=$c ded=$d")
+                }
+            }
+            return xb_api.HOT_RET_ALLOW
+        }
+        if fn_ptr == 103u64 {
+            // Commands-only helper plugin (no permissions table).
+            if ctx.event_kind == xb_api.HOT_EVENT_LOAD || ctx.event_kind == xb_api.HOT_EVENT_RELOAD {
+                ctx.register_command_schema(PPT_CMD_ONLY_SCHEMA)
+            }
+            if ctx.event_kind == xb_api.HOT_EVENT_COMMAND && ctx.text_arg.starts_with("team ") {
+                ctx.handled_command = true
+                ctx.reply_text = xb_api.own_str("guest: ${ctx.text_arg}")
+            }
+            if ctx.event_kind == xb_api.HOT_EVENT_SERVER_START || ctx.event_kind == xb_api.HOT_EVENT_PLAYER_JOIN {
+                ppt_record_flag(mut ctx, xb_api.HOST_FLAG_DEDICATED, "seen.dedicated")
+            }
+            return xb_api.HOT_RET_ALLOW
+        }
+        if fn_ptr == 104u64 {
+            // Commands + command-permissions without a permissions table.
+            if ctx.event_kind == xb_api.HOT_EVENT_LOAD || ctx.event_kind == xb_api.HOT_EVENT_RELOAD {
+                ctx.register_command_schema(PPT_CMD_PERMS_NO_TABLE)
+            }
+            if ctx.event_kind == xb_api.HOT_EVENT_SERVER_START || ctx.event_kind == xb_api.HOT_EVENT_PLAYER_JOIN {
+                ppt_record_flag(mut ctx, xb_api.HOST_FLAG_DEDICATED, "seen.dedicated")
+            }
+            return xb_api.HOT_RET_ALLOW
+        }
+        xb_api.HOT_RET_ALLOW
+    }
+}
+
+layer HotLoader.PermParityMock: xb_plugins.HotLoader {
+    fn open(path: str) -> u64 {
+        if path == "sim://rbac.so" { 101u64 }
+        else if path == "sim://game1.so" { 102u64 }
+        else if path == "sim://cmdonly.so" { 103u64 }
+        else if path == "sim://cmdperms.so" { 104u64 }
+        else if path == "sim://game2.so" { 105u64 }
+        else { 0u64 }
+    }
+    fn abi_version(lib: u64) -> u32 {
+        if lib >= 101u64 && lib <= 105u64 { xb_api.HOT_ABI_VERSION } else { 0u32 }
+    }
+    fn resolve_on_event(lib: u64) -> u64 { lib }
+    fn invoke_on_event(fn_ptr: u64, ctx_handle: u64) -> i32 { ppt_mock_dispatch(fn_ptr, ctx_handle) }
+    fn invoke_unguarded(fn_ptr: u64, ctx_handle: u64) -> i32 { ppt_mock_dispatch(fn_ptr, ctx_handle) }
+    fn close(_lib: u64) -> i32 { 0i32 }
+    fn last_error() -> str { "" }
+}
+
+test "merged command keeps native siblings and commits literal errors on both command frames" {
+    let srv = cpr_test_server("/case-merged")
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, HotLoader.PermParityMock, xb_net.NetTransport.Loopback(hub_lay) } {
+        let _ = srv.hot_plugins.load_plugin("extra", "sim://cmdonly.so", 0u64, 0u64)
+        let (admin, user_id) = cpr_test_attach(mut srv, hub, "127.0.0.1:46051", "Orion", 501, 4u8)
+        let (viewer, _) = cpr_test_attach(mut srv, hub, "127.0.0.1:46052", "Mica", 502, 0u8)
+        let _ = access_op_add(mut srv, user_id.to_dashed_str(), "Orion", 4u8)
+        cpr_test_send_unsigned(mut srv, admin, "team add Archive")
+        let added = cpr_test_syschat_text(test_drain_packets(hub, admin).view_of())
+        assert added.contains("commands.team.add.success") && added.contains("Archive") && !added.contains("guest:")
+        cpr_test_send_signed(mut srv, admin, "team list")
+        let listed = cpr_test_syschat_text(test_drain_packets(hub, admin).view_of())
+        assert listed.contains("commands.team.list.teams.success") && listed.contains("Archive") && !listed.contains("guest:")
+        cpr_test_send_unsigned(mut srv, admin, "team list Archive extra")
+        let malformed = cpr_test_syschat_text(test_drain_packets(hub, admin).view_of())
+        assert !malformed.is_empty() && !malformed.contains("guest:")
+        cpr_test_send_unsigned(mut srv, viewer, "team create Blue")
+        assert cpr_test_syschat_text(test_drain_packets(hub, viewer).view_of()).contains("guest: team create Blue")
+        cpr_test_send_signed(mut srv, admin, "team leave Orion")
+        assert cpr_test_syschat_text(test_drain_packets(hub, admin).view_of()).contains("guest: team leave Orion")
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "plugin_permission unifies SetPermissionNode, permission_grants, wildcards, and revocation" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    let srv = ServerState.minimal(ServerConfig.default())
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), HotLoader.PermParityMock } {
+        let alice = join_offline_player(mut srv, hub, "Alice")
+        let bob = join_offline_player(mut srv, hub, "Bob")
+        let alice_uuid = match srv.sessions.get_view(alice.raw) {
+            .Some(s) => s.uuid.to_dashed_str(),
+            .None => "",
+        }
+        let alice_compact = xb_plugins.hi_norm_uuid_compact(alice_uuid)
+        let _ = test_drain_packets(hub, alice)
+        let _ = test_drain_packets(hub, bob)
+
+        // Direct permission_grants write is immediately visible to check_plugin_permission.
+        srv.hot_plugins.set_permission_grant("Alice", "Grant.Read", true)
+        let (gr_ok, gr_src) = check_plugin_permission(mut srv, alice.raw, "Alice", alice_uuid, "grant.read")
+        assert gr_ok && gr_src == "plugin"
+
+        // SetPermissionNode syncs both stores, rejects invalid/overlong nodes, and pushes only to Alice.
+        let overlong = ppt_repeat_ascii(97u8, 257u64)
+        apply_plugin_actions(mut srv, [
+            .SetPermissionNode { subject: "Alice", node: "Override.Node", allowed: true },
+            .SetPermissionNode { subject: "Alice", node: "bad node", allowed: true },
+            .SetPermissionNode { subject: "Alice", node: overlong, allowed: true },
+            .SetPermissionNode { subject: "", node: "empty.subj", allowed: true },
+        ])
+        assert srv.plugin_perm_nodes.len() == 1u64
+        assert srv.hot_plugins.lookup_permission_grant("Alice", alice_uuid, "override.node") == .Some(true)
+        assert test_count_pkt(test_drain_packets(hub, alice).view_of(), xb_proto.PLAY_CB_COMMANDS) == 1u64
+        assert test_count_pkt(test_drain_packets(hub, bob).view_of(), xb_proto.PLAY_CB_COMMANDS) == 0u64
+
+        // Identical repeat emits zero redundant packets.
+        apply_plugin_actions(mut srv, [
+            .SetPermissionNode { subject: "Alice", node: "override.node", allowed: true },
+        ])
+        assert test_count_pkt(test_drain_packets(hub, alice).view_of(), xb_proto.PLAY_CB_COMMANDS) == 0u64
+
+        // UUID compact override outranks name override, which outranks wildcard "*".
+        apply_plugin_actions(mut srv, [
+            .SetPermissionNode { subject: "*", node: "tier.*", allowed: true },
+            .SetPermissionNode { subject: "Alice", node: "tier.mod", allowed: false },
+            .SetPermissionNode { subject: alice_compact.clone(), node: "tier.mod", allowed: true },
+        ])
+        let (t_ok, _) = check_plugin_permission(mut srv, alice.raw, "Alice", alice_uuid, "tier.mod")
+        assert t_ok
+        let (b_ok, _) = check_plugin_permission(mut srv, bob.raw, "Bob", "", "tier.vip")
+        assert b_ok
+
+        // Higher-tier wildcard outranks lower-tier exact denial (`Alice` > `*`).
+        apply_plugin_actions(mut srv, [
+            .SetPermissionNode { subject: "*", node: "scope.mod", allowed: false },
+            .SetPermissionNode { subject: "Alice", node: "scope.*", allowed: true },
+        ])
+        let chain_scope: Map<str, (Vec<Map<str, bool>>, Map<str, bool>, u64)> = Map.new()
+        let (scoped_map, _, _) = perm_resolve_viewer_map_with_index(
+            srv,
+            alice.raw,
+            "Alice",
+            alice_uuid,
+            perm_index_plugin_perm_nodes(srv.plugin_perm_nodes),
+            .None,
+            mut chain_scope,
+        )
+        assert scoped_map.lookup(hot_perm_node_key(alice_uuid, "scope.mod")).is_none()
+        assert scoped_map.lookup(hot_perm_node_key(alice_uuid, "scope.*")) == .Some(true)
+        let (sc_ok, _) = check_plugin_permission(mut srv, alice.raw, "Alice", alice_uuid, "scope.mod")
+        assert sc_ok
+
+        // Revocation and clear remove from both stores with no stale verdict.
+        assert perm_revoke_node(mut srv, alice_compact, "tier.mod")
+        let (after_rev, _) = check_plugin_permission(mut srv, alice.raw, "Alice", alice_uuid, "tier.mod")
+        assert !after_rev
+        perm_clear_subject(mut srv, "Alice")
+        assert srv.hot_plugins.lookup_permission_grant("Alice", alice_uuid, "override.node").is_none()
+        assert srv.hot_plugins.lookup_permission_grant("Alice", alice_uuid, "grant.read").is_none()
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "plugin_permission projects xb_perms role grants into host.permission, commands, reload, expiry, and unload" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    let srv = ServerState.minimal(ServerConfig.default())
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), HotLoader.PermParityMock } {
+        let l_rbac = handle_plugin_rcon_command(mut srv, "xload rbac sim://rbac.so") ?? ""
+        let l_game = handle_plugin_rcon_command(mut srv, "xload mygame sim://game1.so") ?? ""
+        assert l_rbac.starts_with("Loaded plugin ") && l_game.starts_with("Loaded plugin ")
+        dispatch_plugin_server_start(mut srv)
+
+        let alice = join_offline_player(mut srv, hub, "Alice")
+        let bob = join_offline_player(mut srv, hub, "Bob")
+        let carol = join_offline_player(mut srv, hub, "Carol")
+        let _ = test_drain_packets(hub, alice)
+        let _ = test_drain_packets(hub, bob)
+        let _ = test_drain_packets(hub, carol)
+
+        // Explicit SetPermissionNode survives RBAC unload.
+        apply_plugin_actions(mut srv, [
+            .SetPermissionNode { subject: "Alice", node: "override.node", allowed: true },
+        ])
+        let _ = test_drain_packets(hub, alice)
+
+        // Alice inherits game.host + expiring game.temp; Carol gets wildcard * minus explicit deny game.ban.
+        let r_alice = handle_plugin_rcon_command(mut srv, "xplugin_cmd Alice probe") ?? ""
+        assert r_alice.contains("host=true") && r_alice.contains("temp=true") && r_alice.contains("ov=true")
+        let r_carol = handle_plugin_rcon_command(mut srv, "xplugin_cmd Carol probe") ?? ""
+        assert r_carol.contains("host=true") && r_carol.contains("ban=false")
+        let r_bob = handle_plugin_rcon_command(mut srv, "xplugin_cmd Bob probe") ?? ""
+        assert r_bob.contains("host=unset") && r_bob.contains("temp=unset")
+
+        // Command tree and suggestions filter strictly by effective grants.
+        let alice_tree = command_viewer_wire_tree(mut srv, alice, 0u8)
+        let bob_tree = command_viewer_wire_tree(mut srv, bob, 0u8)
+        let alice_has_host = false
+        for i in 0u64..alice_tree.entries.len() {
+            if alice_tree.entries[i].name == "hostcmd" { alice_has_host = true }
+        }
+        let bob_has_host = false
+        for i in 0u64..bob_tree.entries.len() {
+            if bob_tree.entries[i].name == "hostcmd" { bob_has_host = true }
+        }
+        assert alice_has_host && !bob_has_host
+
+        // Dropping operator status must retain inherited plugin commands in
+        // the very same tree, without a second push to correct permissions.
+        let eid: i32 = match srv.sessions.get_view(alice.raw) {
+            .Some(session) => session.entity_id,
+            .None => { assert false; 0 },
+        }
+        op_send_permission_level_for(mut srv, alice, eid, 4u8)
+        op_test_assert_perm_before_commands(test_drain_packets(hub, alice).view_of(), eid, 28i8, true)
+        op_send_permission_level_for(mut srv, alice, eid, 0u8)
+        perm_push_viewer_if_changed(mut srv, alice.raw)
+        let reverted = test_drain_packets(hub, alice)
+        op_test_assert_perm_before_commands(reverted.view_of(), eid, 24i8, false)
+        match op_test_last_commands(reverted.view_of()) {
+            .Some(pair) => { assert op_test_tree_has_literal(pair.1, "hostcmd") },
+            .None => { assert false },
+        }
+
+        play_handle_command_suggestion(mut srv, alice, 31i32, "/")
+        play_handle_command_suggestion(mut srv, bob, 32i32, "/")
+        let .Some(s_alice) = cv_test_last_suggestions(test_drain_packets(hub, alice).view_of()) else { assert false; return }
+        let .Some(s_bob) = cv_test_last_suggestions(test_drain_packets(hub, bob).view_of()) else { assert false; return }
+        assert s_alice.suggestions.contains("hostcmd") && s_alice.suggestions.contains("playcmd")
+        assert !s_bob.suggestions.contains("hostcmd") && s_bob.suggestions.contains("playcmd")
+        assert hot_player_command_route(mut srv, alice, "hostcmd") == .Plugins
+        cpr_test_send_unsigned(mut srv, bob, "hostcmd")
+        cpr_test_send_signed(mut srv, bob, "hostcmd")
+        let denied = ch_test_drain_syschat(hub, bob)
+        assert denied.len() == 2u64
+        assert denied[0].text == "Requires a host" && denied[1].text == "Requires a host"
+
+        // Granting Bob host pushes Commands only to Bob, not Alice/Carol.
+        let _ = handle_plugin_rcon_command(mut srv, "xplugin_cmd CONSOLE grant_bob_host")
+        assert test_count_pkt(test_drain_packets(hub, bob).view_of(), xb_proto.PLAY_CB_COMMANDS) == 1u64
+        assert test_count_pkt(test_drain_packets(hub, alice).view_of(), xb_proto.PLAY_CB_COMMANDS) == 0u64
+        assert test_count_pkt(test_drain_packets(hub, carol).view_of(), xb_proto.PLAY_CB_COMMANDS) == 0u64
+
+        // Expiring node (expiry_tick = 100) clears automatically on tick 100.
+        srv.tick = 100u64
+        dispatch_plugin_tick(mut srv)
+        let r_alice_exp = handle_plugin_rcon_command(mut srv, "xplugin_cmd Alice probe") ?? ""
+        assert r_alice_exp.contains("temp=unset") && r_alice_exp.contains("host=true")
+
+        // Context-scoped node grants only in the matching player world context.
+        let _ = handle_plugin_rcon_command(mut srv, "xplugin_cmd CONSOLE add_uhc_ctx")
+        srv.hot_plugins.player_worlds.insert(alice.raw, xb_api.own_str("uhc"))
+        let r_alice_uhc = handle_plugin_rcon_command(mut srv, "xplugin_cmd Alice probe") ?? ""
+        assert r_alice_uhc.contains("ctx=true")
+        srv.hot_plugins.player_worlds.insert(alice.raw, xb_api.own_str("arena"))
+        let r_alice_arena = handle_plugin_rcon_command(mut srv, "xplugin_cmd Alice probe") ?? ""
+        assert r_alice_arena.contains("ctx=unset")
+
+        // Reload preserves RBAC state; revoking Alice clears her role grant without touching Carol.
+        let rl_rbac = handle_plugin_rcon_command(mut srv, "xreload rbac") ?? ""
+        assert rl_rbac.starts_with("Reloaded plugin ")
+        let _ = handle_plugin_rcon_command(mut srv, "xplugin_cmd CONSOLE revoke_alice")
+        let r_alice_rev = handle_plugin_rcon_command(mut srv, "xplugin_cmd Alice probe") ?? ""
+        assert r_alice_rev.contains("host=unset") && r_alice_rev.contains("ov=true")
+        let r_carol_ok = handle_plugin_rcon_command(mut srv, "xplugin_cmd Carol probe") ?? ""
+        assert r_carol_ok.contains("host=true")
+
+        // Reload-time revocation immediately drops Carol's role grants.
+        let _ = handle_plugin_rcon_command(mut srv, "xplugin_cmd CONSOLE arm_reload_revoke")
+        let rl_rev = handle_plugin_rcon_command(mut srv, "xreload rbac") ?? ""
+        assert rl_rev.starts_with("Reloaded plugin ")
+        let r_carol_rev = handle_plugin_rcon_command(mut srv, "xplugin_cmd Carol probe") ?? ""
+        assert r_carol_rev.contains("host=unset") && r_carol_rev.contains("ban=unset")
+
+        // Unloading RBAC drops all RBAC role grants while keeping explicit SetPermissionNode.
+        let ul_rbac = handle_plugin_rcon_command(mut srv, "xunload rbac") ?? ""
+        assert ul_rbac.starts_with("Unloaded plugin ")
+        let r_carol_gone = handle_plugin_rcon_command(mut srv, "xplugin_cmd Carol probe") ?? ""
+        assert r_carol_gone.contains("host=unset") && r_carol_gone.contains("ban=unset")
+        let r_alice_ov = handle_plugin_rcon_command(mut srv, "xplugin_cmd Alice probe") ?? ""
+        assert r_alice_ov.contains("ov=true")
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "plugin_permission enforces snapshot capability bounds and host.dedicated game-profile rules" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    let srv = ServerState.minimal(ServerConfig.default())
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), HotLoader.PermParityMock } {
+        let alice = join_offline_player(mut srv, hub, "Alice")
+        let _ = test_drain_packets(hub, alice)
+
+        // Missing capability refuses publication.
+        let denied_snap = PermSnapshotInput {
+            nodes: [(xb_api.own_str("cap.test"), true)],
+            primary_group: xb_api.own_str("vip"),
+            prefix: .None,
+            suffix: .None,
+            weight: 10,
+        }
+        assert !perm_set_player_snapshot(mut srv, "untrusted", "Alice", .Some(denied_snap))
+        assert srv.hot_plugins.lookup_player_snapshot("Alice", "", "cap.test").is_none()
+
+        // Granted capability still refuses offline targets and oversized text/nodes.
+        srv.hot_plugins.set_perm_snapshot_writer("perms_writer", true)
+        let off_snap = PermSnapshotInput {
+            nodes: [(xb_api.own_str("cap.test"), true)],
+            primary_group: xb_api.own_str("vip"),
+            prefix: .None,
+            suffix: .None,
+            weight: 10,
+        }
+        assert !perm_set_player_snapshot(mut srv, "perms_writer", "OfflineNobody", .Some(off_snap))
+        let bad_text_snap = PermSnapshotInput {
+            nodes: [(xb_api.own_str("cap.test"), true)],
+            primary_group: ppt_repeat_ascii(103u8, 257u64),
+            prefix: .None,
+            suffix: .None,
+            weight: 10,
+        }
+        assert !perm_set_player_snapshot(mut srv, "perms_writer", "Alice", .Some(bad_text_snap))
+
+        // Valid snapshot stores, duplicates keep last verdict, pushes Commands, and .None clears.
+        let good_snap = PermSnapshotInput {
+            nodes: [
+                (xb_api.own_str("Cap.Test"), true),
+                (xb_api.own_str("cap.test"), false),
+                (xb_api.own_str("cap.other"), true),
+            ],
+            primary_group: xb_api.own_str("vip"),
+            prefix: .Some(xb_api.own_str("[VIP] ")),
+            suffix: .None,
+            weight: 10,
+        }
+        assert perm_set_player_snapshot(mut srv, "perms_writer", "Alice", .Some(good_snap))
+        let (ct_ok, _) = check_plugin_permission(mut srv, alice.raw, "Alice", "", "cap.test")
+        let (co_ok, _) = check_plugin_permission(mut srv, alice.raw, "Alice", "", "cap.other")
+        assert !ct_ok && co_ok
+        // Explicit mismatched UUID must not fall back to Alice's session snapshot.
+        let (other_u_ok, _) = check_plugin_permission(mut srv, alice.raw, "Alice", "11111111-2222-3333-4444-555555555555", "cap.other")
+        assert !other_u_ok
+        assert test_count_pkt(test_drain_packets(hub, alice).view_of(), xb_proto.PLAY_CB_COMMANDS) == 1u64
+        // Metadata-only snapshot change updates stored metadata without pushing duplicate Commands.
+        let meta_snap = PermSnapshotInput {
+            nodes: [
+                (xb_api.own_str("cap.test"), false),
+                (xb_api.own_str("cap.other"), true),
+            ],
+            primary_group: xb_api.own_str("mvp"),
+            prefix: .Some(xb_api.own_str("[MVP] ")),
+            suffix: .None,
+            weight: 20,
+        }
+        assert perm_set_player_snapshot(mut srv, "perms_writer", "Alice", .Some(meta_snap))
+        assert test_count_pkt(test_drain_packets(hub, alice).view_of(), xb_proto.PLAY_CB_COMMANDS) == 0u64
+        let alice_u = match srv.sessions.get_view(alice.raw) {
+            .Some(s) => s.uuid.to_dashed_str(),
+            .None => "",
+        }
+        if srv.hot_plugins.find_player_snapshot_key("Alice", alice_u) is .Some(sk) {
+            if srv.hot_plugins.player_perm_snapshots.get_view(sk) is .Some(ps) {
+                assert ps.primary_group == "mvp" && ps.weight == 20
+            } else {
+                assert false
+            }
+        } else {
+            assert false
+        }
+        assert perm_set_player_snapshot(mut srv, "perms_writer", "Alice", .None)
+        let (after_clr, _) = check_plugin_permission(mut srv, alice.raw, "Alice", "", "cap.other")
+        assert !after_clr
+
+        // Commands-only plugins never mark a game server dedicated, even if targeted.
+        let l_cmdonly = handle_plugin_rcon_command(mut srv, "xload cmdonly sim://cmdonly.so") ?? ""
+        let l_cmdperms = handle_plugin_rcon_command(mut srv, "xload cmdperms sim://cmdperms.so") ?? ""
+        assert l_cmdonly.starts_with("Loaded plugin ") && l_cmdperms.starts_with("Loaded plugin ")
+        srv.hot_plugins.set_dedicated_plugin("cmdonly")
+        dispatch_plugin_server_start(mut srv)
+        assert !srv.hot_plugins.is_plugin_dedicated("cmdonly")
+        assert !srv.hot_plugins.is_plugin_dedicated("cmdperms")
+
+        // One game profile + support + commands-only plugins => sole game gets host.dedicated = true.
+        srv.hot_plugins.set_dedicated_plugin("")
+        let l_rbac2 = handle_plugin_rcon_command(mut srv, "xload rbac sim://rbac.so") ?? ""
+        let l_game1 = handle_plugin_rcon_command(mut srv, "xload game1 sim://game1.so") ?? ""
+        assert l_rbac2.starts_with("Loaded plugin ") && l_game1.starts_with("Loaded plugin ")
+        dispatch_plugin_server_start(mut srv)
+        assert srv.hot_plugins.is_plugin_dedicated("game1")
+        assert !srv.hot_plugins.is_plugin_dedicated("rbac")
+        assert !srv.hot_plugins.is_plugin_dedicated("cmdonly")
+        assert !srv.hot_plugins.is_plugin_dedicated("cmdperms")
+
+        // Shared override disables dedicated even with one game profile.
+        srv.hot_plugins.set_dedicated_override(.Some(false))
+        assert !srv.hot_plugins.is_plugin_dedicated("game1")
+        srv.hot_plugins.set_dedicated_override(.None)
+        assert srv.hot_plugins.is_plugin_dedicated("game1")
+
+        // Adding a second game profile marks both non-dedicated; unloading restores sole game.
+        let l_game2 = handle_plugin_rcon_command(mut srv, "xload game2 sim://game2.so") ?? ""
+        assert l_game2.starts_with("Loaded plugin ")
+        assert !srv.hot_plugins.is_plugin_dedicated("game1")
+        assert !srv.hot_plugins.is_plugin_dedicated("game2")
+        let ul_game2 = handle_plugin_rcon_command(mut srv, "xunload game2") ?? ""
+        assert ul_game2.starts_with("Unloaded plugin ")
+        assert srv.hot_plugins.is_plugin_dedicated("game1")
+
+        // Marking game1 as support removes its dedicated flag.
+        srv.hot_plugins.register_support_plugin("game1")
+        assert !srv.hot_plugins.is_plugin_dedicated("game1")
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "plugin_permission detached initial join sends resolved tree once, keeps expiry and real changes, and reconnects cleanly" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    let srv = ServerState.minimal(ServerConfig.default())
+    srv.tick = 1u64
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), HotLoader.PermParityMock } {
+        let l_rbac = handle_plugin_rcon_command(mut srv, "xload rbac sim://rbac.so") ?? ""
+        let l_game = handle_plugin_rcon_command(mut srv, "xload mygame sim://game1.so") ?? ""
+        assert l_rbac.starts_with("Loaded plugin ") && l_game.starts_with("Loaded plugin ")
+        dispatch_plugin_server_start(mut srv)
+
+        let alice_c = xb_net.client_connect(hub, "127.0.0.1:44501")
+        let alice_s = Session.new(alice_c, "127.0.0.1:44501")
+        alice_s.phase = .Play
+        alice_s.entity_id = 41
+        alice_s.name = xb_api.own_str("Alice")
+        alice_s.uuid = xb_proto.Uuid.offline_player("Alice")
+        alice_s.op_level = 0u8
+        alice_s.hidden_command_paths = [xb_api.own_str("playcmd")]
+
+        // First detached send resolves RBAC grants + hidden paths and records fingerprint/expiry
+        // without temporarily inserting the session.
+        op_send_initial_permission_level(mut srv, alice_s)
+        assert !srv.sessions.contains(alice_c.raw)
+        assert srv.hot_plugins.viewer_perm_fps.lookup(alice_c.raw).is_some()
+        assert srv.hot_plugins.perm_next_expiry_tick == 100u64
+        let init_pkts = test_drain_packets(hub, alice_c)
+        op_test_assert_perm_before_commands(init_pkts.view_of(), 41, 24i8, false)
+        match op_test_last_commands(init_pkts.view_of()) {
+            .Some(pair) => {
+                assert op_test_tree_has_literal(pair.1, "hostcmd")
+                assert !op_test_tree_has_literal(pair.1, "playcmd")
+            },
+            .None => { assert false },
+        }
+
+        // Post-join reconciliation and unchanged repeat send zero extra pairs.
+        let join_snap = player_snapshot_from_session(alice_s)
+        let _ = srv.play_conns.insert(alice_c.raw)
+        srv.entity_to_conn.insert(41, alice_c.raw)
+        srv.sessions.insert(alice_c.raw, move alice_s)
+        dispatch_plugin_player_join(mut srv, join_snap)
+        assert test_drain_packets(hub, alice_c).is_empty()
+
+        // Real permission grant change pushes updated tree; identical repeat stays quiet.
+        apply_plugin_actions(mut srv, [
+            .SetPermissionNode { subject: "Alice", node: "override.node", allowed: true },
+        ])
+        assert test_count_pkt(test_drain_packets(hub, alice_c).view_of(), xb_proto.PLAY_CB_COMMANDS) == 1u64
+        apply_plugin_actions(mut srv, [
+            .SetPermissionNode { subject: "Alice", node: "override.node", allowed: true },
+        ])
+        assert test_count_pkt(test_drain_packets(hub, alice_c).view_of(), xb_proto.PLAY_CB_COMMANDS) == 0u64
+
+        // Expiring RBAC node (tick 100) still fires after initial detached fingerprint arming.
+        srv.tick = 100u64
+        dispatch_plugin_tick(mut srv)
+        assert test_count_pkt(test_drain_packets(hub, alice_c).view_of(), xb_proto.PLAY_CB_COMMANDS) == 1u64
+
+        // Disconnect clears fingerprint; reconnect again sends exactly one initial pair.
+        let _ = srv.sessions.remove(alice_c.raw)
+        let _ = srv.play_conns.remove(alice_c.raw)
+        perm_on_player_quit(mut srv, alice_c.raw)
+        assert srv.hot_plugins.viewer_perm_fps.lookup(alice_c.raw).is_none()
+
+        let alice_c2 = xb_net.client_connect(hub, "127.0.0.1:44502")
+        let alice_s2 = Session.new(alice_c2, "127.0.0.1:44502")
+        alice_s2.phase = .Play
+        alice_s2.entity_id = 42
+        alice_s2.name = xb_api.own_str("Alice")
+        alice_s2.uuid = xb_proto.Uuid.offline_player("Alice")
+        alice_s2.op_level = 0u8
+        op_send_initial_permission_level(mut srv, alice_s2)
+        let re_pkts = test_drain_packets(hub, alice_c2)
+        op_test_assert_perm_before_commands(re_pkts.view_of(), 42, 24i8, false)
+        match op_test_last_commands(re_pkts.view_of()) {
+            .Some(pair) => { assert op_test_tree_has_literal(pair.1, "hostcmd") },
+            .None => { assert false },
+        }
+        let join_snap2 = player_snapshot_from_session(alice_s2)
+        let _ = srv.play_conns.insert(alice_c2.raw)
+        srv.entity_to_conn.insert(42, alice_c2.raw)
+        srv.sessions.insert(alice_c2.raw, move alice_s2)
+        dispatch_plugin_player_join(mut srv, join_snap2)
+        assert test_drain_packets(hub, alice_c2).is_empty()
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}

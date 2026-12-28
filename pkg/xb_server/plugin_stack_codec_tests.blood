@@ -1,0 +1,447 @@
+/// Focused deterministic tests for `plugin_stack_codec`: plain encoding,
+/// count/max-stack bounds, exact registry names, component roundtrips
+/// (damage, enchantments, custom_name, custom_data, potion, removals),
+/// malformed/trailing/oversized/deep NBT rejection, action-tag filtering,
+/// and sparse editor snapshots with distinct failed vs empty results.
+namespace xb_server
+
+priv fn psc_test_server() -> (bool, ServerState) {
+    let srv = ServerState.minimal(ServerConfig.default())
+    let items_json = """
+    {"items":[{"id":0,"name":"minecraft:air","class":"AirItem","max_stack_size":64,"components":"{}"},{"id":1,"name":"minecraft:stone","class":"BlockItem","max_stack_size":64,"components":"{}"},{"id":2,"name":"minecraft:dirt","class":"BlockItem","max_stack_size":64,"components":"{}"},{"id":3,"name":"minecraft:diamond_sword","class":"SwordItem","max_stack_size":1,"components":"{\\"minecraft:max_damage\\":1561}"},{"id":4,"name":"minecraft:enchanted_book","class":"EnchantedBookItem","max_stack_size":1,"components":"{}"},{"id":5,"name":"minecraft:potion","class":"PotionItem","max_stack_size":1,"components":"{}"},{"id":6,"name":"minecraft:ender_pearl","class":"EnderpearlItem","max_stack_size":16,"components":"{}"},{"id":7,"name":"minecraft:bundle","class":"BundleItem","max_stack_size":1,"components":"{\\"minecraft:bundle_contents\\":[]}"}]}
+    """
+    let ireg_opt: Option<xb_data.ItemRegistry> = try {
+        .Some(xb_data.ItemRegistry.parse(std.bytes.of_str(items_json).view_of(), "mem:psc_items.json")?)
+    } catch {
+        err => { let _ = err; .None },
+    }
+    let .Some(ireg) = move ireg_opt else { return (false, move srv) }
+    srv.item_components = load_item_components(ireg)
+    srv.item_registry = .Some(move ireg)
+    (true, move srv)
+}
+
+priv fn psc_test_hex_is_lower(s: str) -> bool {
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        let ok = (b >= 48u8 && b <= 57u8) || (b >= 97u8 && b <= 102u8)
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+priv fn psc_test_hex_part(encoded: str) -> str {
+    let .Some(p1) = psc_find_pipe(encoded, 0u64) else { return "" }
+    let .Some(p2) = psc_find_pipe(encoded, p1 + 1u64) else { return "" }
+    encoded[p2 + 1u64..encoded.len()].clone()
+}
+
+priv fn psc_test_make_bytes_hex(bytes: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(bytes.len() * 2u64)
+    for i in 0u64..bytes.len() {
+        let b = bytes[i]
+        out.push_byte(psc_hex_lower(b >> 4u8))
+        out.push_byte(psc_hex_lower(b & 0x0fu8))
+    }
+    out.into_str_lossy()
+}
+
+priv fn psc_test_repeat_byte_str(ch: u8, count: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(count)
+    for _ in 0u64..count {
+        out.push_byte(ch)
+    }
+    out.into_str_lossy()
+}
+
+test "typed item grants preserve mixed stack order, recipient scope, and one sync per content change" {
+    let (ok, srv) = psc_test_server()
+    assert ok
+    srv.config.compression_threshold = -1
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { xb_plugins.HotLoader.Noop, xb_net.NetTransport.Loopback(hub_lay) } {
+        let (a, _) = cpr_test_attach(mut srv, hub, "127.0.0.1:46663", "Aster", 115, 0u8)
+        let (b, _) = cpr_test_attach(mut srv, hub, "127.0.0.1:46664", "Birch", 116, 0u8)
+        apply_plugin_actions(mut srv, [
+            .GiveItem { target: a.raw, item_name: "diamond_sword[minecraft:enchantments={\"minecraft:sharpness\":4}]", count: 1u8 },
+            .GiveItem { target: a.raw, item_name: "stone[invalid]", count: 1u8 },
+            .GiveStack { target: a.raw, encoded: "minecraft:dirt|2|" },
+            .GiveItem { target: a.raw, item_name: "stone", count: 5u8 },
+            .GiveItem { target: b.raw, item_name: "minecraft:stone", count: 3u8 },
+            .GiveItem { target: a.raw, item_name: "dirt", count: 0u8 },
+            .GiveItem { target: a.raw, item_name: "stone[unbreakable={}", count: 1u8 },
+        ])
+        let .Some(sa) = srv.sessions.get_view(a.raw) else { assert false; return }
+        assert sa.inventory.slots[36].item_id == 3u32
+        assert xb_menu.enchant_level_named(sa.inventory.slots[36], "minecraft:sharpness") == 4u8
+        assert sa.inventory.slots[37].item_id == 2u32 && sa.inventory.slots[37].count == 2u8
+        assert sa.inventory.slots[38].item_id == 1u32 && sa.inventory.slots[38].count == 5u8
+        assert xb_menu.is_empty(sa.inventory.slots[39])
+        let .Some(sb) = srv.sessions.get_view(b.raw) else { assert false; return }
+        assert sb.inventory.slots[36].item_id == 1u32 && sb.inventory.slots[36].count == 3u8
+        assert srv.pending_console_cmds.is_empty()
+        assert test_count_pkt(test_drain_packets(hub, a).view_of(), xb_proto.PLAY_CB_CONTAINER_SET_CONTENT) == 1u64
+        assert test_count_pkt(test_drain_packets(hub, b).view_of(), xb_proto.PLAY_CB_CONTAINER_SET_CONTENT) == 1u64
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "plugin_stack_codec plain stacks, count bounds, and exact registry names" {
+    let (ok, srv) = psc_test_server()
+    assert ok
+
+    // Empty stack encodes to Some(""); decoding "" is always None (never a grant).
+    assert plugin_stack_encode(srv, xb_menu.ItemStack.empty()) == .Some("")
+    assert plugin_stack_decode(srv, "").is_none()
+
+    // Plain stacks retain the second '|' with empty hex.
+    let stone1 = menu_make_stack(srv, 1u32, 1u8)
+    assert plugin_stack_encode(srv, stone1) == .Some("minecraft:stone|1|")
+    let stone64 = menu_make_stack(srv, 1u32, 64u8)
+    assert plugin_stack_encode(srv, stone64) == .Some("minecraft:stone|64|")
+    assert plugin_stack_decode(srv, "minecraft:stone|64|") is .Some(dec64)
+        && ip_stacks_equal(stone64, dec64)
+
+    // Actual max stack cap enforced (no truncation).
+    let pearl16 = menu_make_stack(srv, 6u32, 16u8)
+    assert plugin_stack_encode(srv, pearl16) == .Some("minecraft:ender_pearl|16|")
+    assert plugin_stack_decode(srv, "minecraft:ender_pearl|16|") is .Some(dp16)
+        && dp16.count == 16u8
+    assert plugin_stack_decode(srv, "minecraft:ender_pearl|17|").is_none()
+    let bad_pearl = menu_make_stack(srv, 6u32, 1u8)
+    bad_pearl.count = 17u8
+    assert plugin_stack_encode(srv, bad_pearl).is_none()
+
+    assert plugin_stack_decode(srv, "minecraft:diamond_sword|2|").is_none()
+    let bad_sword = menu_make_stack(srv, 3u32, 1u8)
+    bad_sword.count = 2u8
+    assert plugin_stack_encode(srv, bad_sword).is_none()
+
+    // max_stack_size=99 allows 80 and 99, while 100 is strictly rejected.
+    let stone99 = menu_make_stack(srv, 1u32, 1u8)
+    stone99.components.put_int("minecraft:max_stack_size", 99)
+    stone99.max_stack = 99u8
+    stone99.count = 99u8
+    let .Some(enc99) = plugin_stack_encode(srv, stone99) else {
+        assert false
+        return
+    }
+    assert plugin_stack_decode(srv, enc99) is .Some(dec99)
+        && dec99.count == 99u8
+        && dec99.max_stack == 99u8
+    let stone100 = xb_menu.clone_stack(stone99)
+    stone100.count = 100u8
+    assert plugin_stack_encode(srv, stone100).is_none()
+    let hex99 = psc_test_hex_part(enc99)
+    assert plugin_stack_decode(srv, "minecraft:stone|100|$hex99").is_none()
+
+    // Removal of max_stack_size drops effective cap to 1.
+    let capped1 = menu_make_stack(srv, 1u32, 1u8)
+    ip_remove_component(mut capped1.components, "minecraft:max_stack_size")
+    let .Some(enc_cap1) = plugin_stack_encode(srv, capped1) else {
+        assert false
+        return
+    }
+    let hex_cap1 = psc_test_hex_part(enc_cap1)
+    assert plugin_stack_decode(srv, "minecraft:stone|1|$hex_cap1") is .Some(dc1)
+        && dc1.count == 1u8
+        && dc1.max_stack == 1u8
+    assert plugin_stack_decode(srv, "minecraft:stone|2|$hex_cap1").is_none()
+    let bad_cap1 = xb_menu.clone_stack(capped1)
+    bad_cap1.count = 2u8
+    assert plugin_stack_encode(srv, bad_cap1).is_none()
+
+    // Unknown item ID fails encoding distinctly from empty.
+    let bogus = xb_menu.ItemStack.new(9999u32, 1u8, 64u8)
+    assert plugin_stack_encode(srv, bogus).is_none()
+
+    // Invalid count tokens.
+    assert plugin_stack_decode(srv, "minecraft:stone||").is_none()
+    assert plugin_stack_decode(srv, "minecraft:stone|0|").is_none()
+    assert plugin_stack_decode(srv, "minecraft:stone|01|").is_none()
+    assert plugin_stack_decode(srv, "minecraft:stone|65|").is_none()
+    assert plugin_stack_decode(srv, "minecraft:stone|100|").is_none()
+    assert plugin_stack_decode(srv, "minecraft:stone|-1|").is_none()
+    assert plugin_stack_decode(srv, "minecraft:stone|+1|").is_none()
+    assert plugin_stack_decode(srv, "minecraft:stone| 1|").is_none()
+    assert plugin_stack_decode(srv, "minecraft:stone|1 |").is_none()
+    assert plugin_stack_decode(srv, "minecraft:stone|1a|").is_none()
+
+    // Exact registry name validation and pipe structure.
+    assert plugin_stack_decode(srv, "stone|1|").is_none()
+    assert plugin_stack_decode(srv, "minecraft:air|1|").is_none()
+    assert plugin_stack_decode(srv, "minecraft:STONE|1|").is_none()
+    assert plugin_stack_decode(srv, "minecraft:stone |1|").is_none()
+    assert plugin_stack_decode(srv, "minecraft:missing|1|").is_none()
+    assert plugin_stack_decode(srv, "|1|").is_none()
+    assert plugin_stack_decode(srv, "minecraft:stone|1").is_none()
+    assert plugin_stack_decode(srv, "minecraft:stone|1|0a00|extra").is_none()
+}
+
+test "plugin_stack_codec roundtrips damage, enchantments, custom_name, custom_data, potion, and removals" {
+    let (ok, srv) = psc_test_server()
+    assert ok
+
+    // Rich sword with damage, enchants, custom_name, and custom_data.
+    let sword = menu_make_stack(srv, 3u32, 1u8)
+    sword.damage = 123u16
+    xb_menu.set_enchant_named(mut sword, "minecraft:sharpness", 4u8)
+    xb_menu.set_enchant_named(mut sword, "minecraft:unbreaking", 3u8)
+    sword.components.put_str("minecraft:custom_name", "Excalibur")
+    let cd = xb_nbt.NbtCompound.new()
+    cd.put_byte("ui_action", 1i8)
+    cd.put_int("tier", 7)
+    sword.components.put_compound("minecraft:custom_data", move cd)
+    let .Some(enc_sword) = plugin_stack_encode(srv, sword) else {
+        assert false
+        return
+    }
+    let hex_sword = psc_test_hex_part(enc_sword)
+    assert !hex_sword.is_empty()
+    assert psc_test_hex_is_lower(hex_sword)
+    let .Some(dec_sword) = plugin_stack_decode(srv, enc_sword) else {
+        assert false
+        return
+    }
+    assert ip_stacks_equal(sword, dec_sword)
+    assert dec_sword.damage == 123u16
+    assert xb_menu.enchant_level_named(dec_sword, "minecraft:sharpness") == 4u8
+    assert xb_menu.enchant_level_named(dec_sword, "minecraft:unbreaking") == 3u8
+    assert dec_sword.components.get_str("minecraft:custom_name") == .Some("Excalibur")
+    assert plugin_stack_tagged(dec_sword, "ui_action")
+    assert dec_sword.components.get_compound("minecraft:custom_data") is .Some(dec_cd)
+        && dec_cd.get_int("tier") == .Some(7)
+
+    // Enchanted book uses stored_enchantments.
+    let book = menu_make_stack(srv, 4u32, 1u8)
+    xb_menu.set_enchant_named(mut book, "minecraft:mending", 1u8)
+    let .Some(enc_book) = plugin_stack_encode(srv, book) else {
+        assert false
+        return
+    }
+    assert plugin_stack_decode(srv, enc_book) is .Some(dec_book)
+        && ip_stacks_equal(book, dec_book)
+        && ip_enchant_level_named(dec_book, "minecraft:enchanted_book", "minecraft:mending") == 1u8
+
+    // Potion with custom_color extra survives roundtrip.
+    let pot = menu_make_stack(srv, 5u32, 1u8)
+    pot.potion_id = 3u8
+    let pc = xb_nbt.NbtCompound.new()
+    pc.put_str("potion", "minecraft:swiftness")
+    pc.put_int("custom_color", 16711680)
+    pot.components.put_compound("minecraft:potion_contents", move pc)
+    let .Some(enc_pot) = plugin_stack_encode(srv, pot) else {
+        assert false
+        return
+    }
+    assert plugin_stack_decode(srv, enc_pot) is .Some(dec_pot)
+        && ip_stacks_equal(pot, dec_pot)
+        && dec_pot.components.get_compound("minecraft:potion_contents") is .Some(dpc)
+        && dpc.get_int("custom_color") == .Some(16711680)
+
+    // Explicit removal markers survive encode/decode and shadow conflicting additions.
+    let stripped = menu_make_stack(srv, 3u32, 1u8)
+    stripped.damage = 50u16
+    ip_remove_component(mut stripped.components, "minecraft:damage")
+    ip_remove_component(mut stripped.components, "minecraft:max_damage")
+    ip_remove_component(mut stripped.components, "minecraft:custom_name")
+    stripped.components.put_str("minecraft:custom_name", "Shadowed")
+    let .Some(enc_stripped) = plugin_stack_encode(srv, stripped) else {
+        assert false
+        return
+    }
+    let .Some(dec_stripped) = plugin_stack_decode(srv, enc_stripped) else {
+        assert false
+        return
+    }
+    assert dec_stripped.damage == 0u16
+    assert dec_stripped.max_damage == 0u16
+    assert dec_stripped.components.contains("!minecraft:damage")
+    assert dec_stripped.components.contains("!minecraft:max_damage")
+    assert dec_stripped.components.contains("!minecraft:custom_name")
+    assert !dec_stripped.components.contains("minecraft:custom_name")
+
+    // Empty bundle_contents normalizes cleanly to empty hex.
+    let bundle = menu_make_stack(srv, 7u32, 1u8)
+    bundle.components.insert("minecraft:bundle_contents", .List(xb_nbt.NbtList.new()))
+    assert plugin_stack_encode(srv, bundle) == .Some("minecraft:bundle|1|")
+}
+
+test "plugin_stack_codec rejects malformed, non-compound, trailing, oversized, and deep NBT" {
+    let (ok, srv) = psc_test_server()
+    assert ok
+
+    // Empty compound is a valid network NBT compound with no entries.
+    assert plugin_stack_decode(srv, "minecraft:stone|1|0a00") is .Some(ec)
+        && ec.item_id == 1u32
+        && ec.count == 1u8
+        && ec.components.is_empty()
+
+    // Malformed hex tokens.
+    assert plugin_stack_decode(srv, "minecraft:stone|1|0a0").is_none()
+    assert plugin_stack_decode(srv, "minecraft:stone|1|zz").is_none()
+    assert plugin_stack_decode(srv, "minecraft:stone|1|0a0g").is_none()
+    assert plugin_stack_decode(srv, "minecraft:stone|1| 0a00").is_none()
+    assert plugin_stack_decode(srv, "minecraft:stone|1|0x0a00").is_none()
+
+    // Non-compound roots and truncated compound.
+    assert plugin_stack_decode(srv, "minecraft:stone|1|00").is_none()
+    assert plugin_stack_decode(srv, "minecraft:stone|1|0101").is_none()
+    assert plugin_stack_decode(srv, "minecraft:stone|1|0300000001").is_none()
+    assert plugin_stack_decode(srv, "minecraft:stone|1|0a").is_none()
+
+    // Trailing data after valid compound and named-root compound form.
+    assert plugin_stack_decode(srv, "minecraft:stone|1|0a0000").is_none()
+    assert plugin_stack_decode(srv, "minecraft:stone|1|0a000000").is_none()
+    let tagged = menu_make_stack(srv, 1u32, 1u8)
+    tagged.components.put_str("minecraft:custom_name", "Hello")
+    let .Some(enc_tagged) = plugin_stack_encode(srv, tagged) else {
+        assert false
+        return
+    }
+    assert plugin_stack_decode(srv, "${enc_tagged}ff").is_none()
+
+    // Depth exceeding PLUGIN_STACK_MAX_NBT_DEPTH is rejected.
+    let deep_bytes: Vec<u8> = []
+    let depth = PLUGIN_STACK_MAX_NBT_DEPTH + 2u32
+    deep_bytes.push(xb_nbt.TAG_COMPOUND)
+    for _ in 0u32..depth {
+        deep_bytes.push(xb_nbt.TAG_COMPOUND)
+        deep_bytes.push(0u8)
+        deep_bytes.push(1u8)
+        deep_bytes.push(97u8)
+    }
+    deep_bytes.push(xb_nbt.TAG_END)
+    for _ in 0u32..depth {
+        deep_bytes.push(xb_nbt.TAG_END)
+    }
+    let deep_hex = psc_test_make_bytes_hex(deep_bytes.view_of())
+    assert plugin_stack_decode(srv, "minecraft:stone|1|$deep_hex").is_none()
+
+    // Oversized NBT fails encode and decode without truncation.
+    let big = menu_make_stack(srv, 1u32, 1u8)
+    let big_cd = xb_nbt.NbtCompound.new()
+    big_cd.put_str("a", psc_test_repeat_byte_str(120u8, 40000u64))
+    big_cd.put_str("b", psc_test_repeat_byte_str(121u8, 40000u64))
+    big.components.put_compound("minecraft:custom_data", move big_cd)
+    assert plugin_stack_encode(srv, big).is_none()
+    let huge_hex = psc_test_repeat_byte_str(48u8, (PLUGIN_STACK_MAX_NBT_BYTES + 1u64) * 2u64)
+    assert plugin_stack_decode(srv, "minecraft:stone|1|$huge_hex").is_none()
+}
+
+test "plugin_stack_tagged matches key presence only in active custom_data" {
+    let (ok, srv) = psc_test_server()
+    assert ok
+
+    assert !plugin_stack_tagged(xb_menu.ItemStack.empty(), "ui_action")
+
+    let st = menu_make_stack(srv, 3u32, 1u8)
+    let cd = xb_nbt.NbtCompound.new()
+    cd.put_byte("ui_action", 1i8)
+    cd.put_byte("zero_b", 0i8)
+    cd.put_byte("two_b", 2i8)
+    cd.put_byte("neg_b", -1i8)
+    cd.put_short("one_s", 1i16)
+    cd.put_int("one_i", 1i32)
+    cd.put_long("one_l", 1i64)
+    cd.put_str("one_str", "1")
+    cd.put_byte("", 1i8)
+    st.components.put_compound("minecraft:custom_data", move cd)
+
+    assert plugin_stack_tagged(st, "ui_action")
+    assert !plugin_stack_tagged(st, "")
+    assert !plugin_stack_tagged(st, "missing")
+    for marker in ["zero_b", "two_b", "neg_b", "one_s", "one_i", "one_l", "one_str"] {
+        assert plugin_stack_tagged(st, marker)
+    }
+
+    // Shadowed by !minecraft:custom_data removal marker.
+    st.components.insert("!minecraft:custom_data", .Compound(xb_nbt.NbtCompound.new()))
+    assert !plugin_stack_tagged(st, "ui_action")
+}
+
+test "plugin_editor_snapshot emits sparse v1 entries, preserves untagged same-material, and distinguishes failure" {
+    let (ok, srv) = psc_test_server()
+    assert ok
+
+    // Empty editor emits "v1;".
+    let empty_ed = PluginEditor {
+        owner: "test",
+        action_tag: "ui_action",
+        locked_slots: 0u64,
+        top: [xb_menu.ItemStack.empty(), xb_menu.ItemStack.empty(), xb_menu.ItemStack.empty()],
+    }
+    assert plugin_editor_snapshot(srv, empty_ed) == "v1;"
+
+    // Build tagged sword, untagged sword (same material!), and int-tagged sword.
+    let tagged_sword = menu_make_stack(srv, 3u32, 1u8)
+    let tcd = xb_nbt.NbtCompound.new()
+    tcd.put_byte("ui_action", 1i8)
+    tagged_sword.components.put_compound("minecraft:custom_data", move tcd)
+
+    let untagged_sword = menu_make_stack(srv, 3u32, 1u8)
+    untagged_sword.damage = 7u16
+    let .Some(enc_untagged_sword) = plugin_stack_encode(srv, untagged_sword) else {
+        assert false
+        return
+    }
+
+    let wrong_type_sword = menu_make_stack(srv, 3u32, 1u8)
+    let wcd = xb_nbt.NbtCompound.new()
+    wcd.put_int("ui_action", 1i32)
+    wrong_type_sword.components.put_compound("minecraft:custom_data", move wcd)
+    assert plugin_stack_tagged(wrong_type_sword, "ui_action")
+
+    let stone12 = menu_make_stack(srv, 1u32, 12u8)
+    let corrupt = xb_menu.ItemStack.new(9999u32, 1u8, 64u8)
+
+    // Slot 0 locked (even with corrupt stack inside: ignored!).
+    // Slot 1 empty.
+    // Slot 2 tagged sword (filtered out).
+    // Slot 3 untagged sword (kept despite sharing material with slot 2!).
+    // Slot 4 has the action key with an integer payload (still a control).
+    // Slot 5 plain stone x12 (kept!).
+    let ed = PluginEditor {
+        owner: "test",
+        action_tag: "ui_action",
+        locked_slots: 1u64,
+        top: [
+            move corrupt,
+            xb_menu.ItemStack.empty(),
+            move tagged_sword,
+            move untagged_sword,
+            move wrong_type_sword,
+            move stone12,
+        ],
+    }
+    let want = "v1;3|$enc_untagged_sword;5|minecraft:stone|12|"
+    assert plugin_editor_snapshot(srv, ed) == want
+
+    // Only locked + tagged slots yields valid empty snapshot "v1;".
+    let only_ctrl = menu_make_stack(srv, 3u32, 1u8)
+    let ocd = xb_nbt.NbtCompound.new()
+    ocd.put_byte("ui_action", 1i8)
+    only_ctrl.components.put_compound("minecraft:custom_data", move ocd)
+    let ed_empty = PluginEditor {
+        owner: "test",
+        action_tag: "ui_action",
+        locked_slots: 1u64,
+        top: [menu_make_stack(srv, 1u32, 1u8), move only_ctrl],
+    }
+    assert plugin_editor_snapshot(srv, ed_empty) == "v1;"
+
+    // Corrupt unlocked untagged slot produces "" (failed snapshot, distinct from "v1;").
+    let bad_count = menu_make_stack(srv, 1u32, 1u8)
+    bad_count.count = 65u8
+    let ed_fail = PluginEditor {
+        owner: "test",
+        action_tag: "ui_action",
+        locked_slots: 0u64,
+        top: [menu_make_stack(srv, 1u32, 1u8), move bad_count],
+    }
+    assert plugin_editor_snapshot(srv, ed_fail) == ""
+}

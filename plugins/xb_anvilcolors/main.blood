@@ -8,33 +8,33 @@ namespace xb_anvilcolors
 
 pub const PLUGIN_VERSION_LABEL: str = "1.0.0-alpha.1"
 pub const KV_ITALICS_KEY: str = "italics"
+pub const KV_REQUIRE_PERMS_KEY: str = "require_permissions"
 pub const KV_MIN_OP_KEY: str = "min_op"
 pub const KV_ALLOW_COLOR_KEY: str = "allow_color"
 pub const KV_ALLOW_HEX_KEY: str = "allow_hex"
 pub const KV_ALLOW_FORMAT_KEY: str = "allow_format"
 pub const COUNTER_RENAMES: str = "renames_translated"
 pub const COUNTER_RELOADS: str = "config_reloads"
+pub const PERM_ADMIN: str = "anvilcolors.admin"
+pub const PERM_ALL: str = "anvilcolors.*"
+pub const PERM_COLOR_ALL: str = "anvilcolors.color.*"
+pub const PERM_COLOR_HEX: str = "anvilcolors.color.hex"
+pub const PERM_FORMAT_ALL: str = "anvilcolors.format.*"
+pub const COMMAND_SCHEMA_JSON: str = "{\"command-permission-op\":2,\"command-permissions\":{\"anvilcolors\":\"anvilcolors.admin\"},\"commands\":{\"anvilcolors\":{\"op\":2}}}"
 
 priv const CMD_PREFIX: str = "anvilcolors"
 priv const CMD_PREFIX_SPACE: str = "anvilcolors "
 
-priv fn current_abi_version() -> u32 {
-    xb_api.HOT_ABI_VERSION
-}
-
 @export("xb_plugin_abi_version")
 pub fn abi_version() -> u32 {
-    current_abi_version()
+    xb_api.HOT_ABI_VERSION_SCHEMA
 }
 
 @export("xb_plugin_on_event")
 pub fn on_event(ctx_handle: u64) -> i32 {
-    // Sentinel handle 0 probes the ABI version (Blood --emit dylib roots one @export entry).
-    if ctx_handle == 0u64 {
-        return current_abi_version().cast_signed()
-    }
-    if current_abi_version() != xb_api.HOT_ABI_VERSION {
-        return xb_api.HOT_RET_ALLOW
+    // Verify BOTH HOT_ABI_VERSION_SCHEMA and full 64-bit ABI_SCHEMA_HASH BEFORE touching the box.
+    if xb_api.handle_abi_probes(ctx_handle) is .Some(probe_ret) {
+        return probe_ret
     }
     std.hot.with_box_mut<xb_api.HotPluginContext, i32>(ctx_handle) { mut ctx =>
         handle_event(mut ctx)
@@ -47,7 +47,7 @@ priv fn read_italics_mode(ctx: xb_api.HotPluginContext) -> ItalicsMode {
             return mode
         }
     }
-    .Remove
+    DEFAULT_ITALICS_MODE
 }
 
 priv fn read_min_op(ctx: xb_api.HotPluginContext) -> u8 {
@@ -76,21 +76,194 @@ priv fn resolve_flag_override(ctx: xb_api.HotPluginContext, key: str, fallback: 
     fallback
 }
 
-priv fn resolve_perm_policy(ctx: xb_api.HotPluginContext) -> AnvilPermPolicy {
+priv fn has_host_perm(ctx: xb_api.HotPluginContext, node: str, fallback: bool) -> bool {
+    let key = "${xb_api.HOST_PERM_FLAG_PREFIX}$node"
+    match ctx.flags.lookup(key) {
+        .Some(false) => false,
+        .Some(true) => true,
+        .None => fallback,
+    }
+}
+
+priv fn has_admin_perm(ctx: xb_api.HotPluginContext, min_op: u8) -> bool {
+    has_host_perm(ctx, PERM_ADMIN, ctx.actor_op_level >= min_op)
+}
+
+priv fn resolve_code_perm(
+    ctx: xb_api.HotPluginContext,
+    node: str,
+    group_allow: bool,
+    base_allow: bool,
+) -> bool {
+    let key = "${xb_api.HOST_PERM_FLAG_PREFIX}$node"
+    match ctx.flags.lookup(key) {
+        .Some(false) => false,
+        .Some(true) => true,
+        .None => group_allow || base_allow,
+    }
+}
+
+priv fn read_require_permissions(ctx: xb_api.HotPluginContext) -> bool {
+    if ctx.kv.get_view(KV_REQUIRE_PERMS_KEY) is .Some(raw) {
+        if parse_bool_scalar(raw) is .Some(flag) {
+            return flag
+        }
+    }
+    true
+}
+
+priv fn strip_yaml_comment(raw: str) -> str {
+    let n = raw.len()
+    let in_single = false
+    let in_double = false
+    for i in 0u64..n {
+        let b = raw.byte(i)
+        if in_double {
+            if b == 34u8 { in_double = false }
+        } else if in_single {
+            if b == 39u8 { in_single = false }
+        } else if b == 34u8 {
+            in_double = true
+        } else if b == 39u8 {
+            in_single = true
+        } else if b == 35u8 {
+            if i == 0u64 || raw.byte(i - 1u64) == 32u8 || raw.byte(i - 1u64) == 9u8 {
+                return raw[0u64..i].trim()
+            }
+        }
+    }
+    raw.trim()
+}
+
+priv fn unquote_scalar(raw: str) -> str {
+    let s = strip_yaml_comment(raw)
+    let n = s.len()
+    if n >= 2u64
+        && ((s.byte(0u64) == 34u8 && s.byte(n - 1u64) == 34u8)
+            || (s.byte(0u64) == 39u8 && s.byte(n - 1u64) == 39u8))
+    {
+        return xb_api.own_str(s[1u64..(n - 1u64)])
+    }
+    xb_api.own_str(s)
+}
+
+priv fn parse_bool_scalar(raw: str) -> Option<bool> {
+    let s = ascii_lower(unquote_scalar(raw))
+    if s == "true" || s == "1" {
+        .Some(true)
+    } else if s == "false" || s == "0" {
+        .Some(false)
+    } else {
+        .None
+    }
+}
+
+priv fn lookup_raw_config(ctx: xb_api.HotPluginContext) -> Option<str> {
+    for key in ["host.asset.config.yml", "config.yml", "config", "config_yml"] {
+        if ctx.persisted_data.lookup(key) is .Some(val) && !val.trim().is_empty() {
+            return .Some(xb_api.own_str(val))
+        }
+    }
+    for key in ["host.asset.config.yml", "config.yml", "config"] {
+        if ctx.kv.lookup(key) is .Some(val) && !val.trim().is_empty() {
+            return .Some(xb_api.own_str(val))
+        }
+    }
+    .None
+}
+
+priv fn parse_config_yaml(raw: str) -> (bool, ItalicsMode) {
+    let require_perms = true
+    let mode: ItalicsMode = DEFAULT_ITALICS_MODE
+    let lines = raw.lines()
+    for i in 0u64..lines.len() {
+        let line = lines[i]
+        let no_cr = if line.len() > 0u64 && line.byte(line.len() - 1u64) == 13u8 {
+            line[0u64..(line.len() - 1u64)]
+        } else {
+            line
+        }
+        if no_cr.is_empty() {
+            continue
+        }
+        // Only top-level keys belong to the flat config.yml schema.
+        let first = no_cr.byte(0u64)
+        if first == 32u8 || first == 9u8 || first == 35u8 {
+            continue
+        }
+        let colon = no_cr.find(":") catch {
+            NotFound { .. } => no_cr.len(),
+        }
+        if colon >= no_cr.len() {
+            continue
+        }
+        let key = ascii_lower(no_cr[0u64..colon].trim())
+        let val = unquote_scalar(no_cr[(colon + 1u64)..no_cr.len()])
+        if key == "italics" {
+            mode = parse_italics_mode(val) ?? DEFAULT_ITALICS_MODE
+        } else if key == "require-permissions" || key == "require_permissions" {
+            if parse_bool_scalar(val) is .Some(flag) {
+                require_perms = flag
+            }
+        }
+    }
+    (require_perms, mode)
+}
+
+priv fn resolve_anvil_perms(ctx: xb_api.HotPluginContext) -> AnvilPerms {
+    if !read_require_permissions(ctx) {
+        return AnvilPerms.all()
+    }
     let min_op = read_min_op(ctx)
-    let base = ctx.actor_op_level >= min_op
-    AnvilPermPolicy {
-        allow_color: resolve_flag_override(ctx, KV_ALLOW_COLOR_KEY, base),
-        allow_hex: resolve_flag_override(ctx, KV_ALLOW_HEX_KEY, base),
-        allow_format: resolve_flag_override(ctx, KV_ALLOW_FORMAT_KEY, base),
+    let op_ok = ctx.actor_op_level >= min_op
+    let all_flag = ctx.flags.lookup("${xb_api.HOST_PERM_FLAG_PREFIX}$PERM_ALL")
+    if all_flag is .Some(true) {
+        return AnvilPerms.all()
+    }
+    let base_color = resolve_flag_override(ctx, KV_ALLOW_COLOR_KEY, op_ok)
+    let base_hex = resolve_flag_override(ctx, KV_ALLOW_HEX_KEY, op_ok)
+    let base_fmt = resolve_flag_override(ctx, KV_ALLOW_FORMAT_KEY, op_ok)
+    let all_colors = ctx.flags.lookup("${xb_api.HOST_PERM_FLAG_PREFIX}$PERM_COLOR_ALL") is .Some(true)
+    let all_formats = ctx.flags.lookup("${xb_api.HOST_PERM_FLAG_PREFIX}$PERM_FORMAT_ALL") is .Some(true)
+    AnvilPerms {
+        allow_0: resolve_code_perm(ctx, "anvilcolors.color.0", all_colors, base_color),
+        allow_1: resolve_code_perm(ctx, "anvilcolors.color.1", all_colors, base_color),
+        allow_2: resolve_code_perm(ctx, "anvilcolors.color.2", all_colors, base_color),
+        allow_3: resolve_code_perm(ctx, "anvilcolors.color.3", all_colors, base_color),
+        allow_4: resolve_code_perm(ctx, "anvilcolors.color.4", all_colors, base_color),
+        allow_5: resolve_code_perm(ctx, "anvilcolors.color.5", all_colors, base_color),
+        allow_6: resolve_code_perm(ctx, "anvilcolors.color.6", all_colors, base_color),
+        allow_7: resolve_code_perm(ctx, "anvilcolors.color.7", all_colors, base_color),
+        allow_8: resolve_code_perm(ctx, "anvilcolors.color.8", all_colors, base_color),
+        allow_9: resolve_code_perm(ctx, "anvilcolors.color.9", all_colors, base_color),
+        allow_a: resolve_code_perm(ctx, "anvilcolors.color.a", all_colors, base_color),
+        allow_b: resolve_code_perm(ctx, "anvilcolors.color.b", all_colors, base_color),
+        allow_c: resolve_code_perm(ctx, "anvilcolors.color.c", all_colors, base_color),
+        allow_d: resolve_code_perm(ctx, "anvilcolors.color.d", all_colors, base_color),
+        allow_e: resolve_code_perm(ctx, "anvilcolors.color.e", all_colors, base_color),
+        allow_f: resolve_code_perm(ctx, "anvilcolors.color.f", all_colors, base_color),
+        hex: resolve_code_perm(ctx, PERM_COLOR_HEX, all_colors, base_hex),
+        obfuscated: resolve_code_perm(ctx, "anvilcolors.format.k", all_formats, base_fmt),
+        bold: resolve_code_perm(ctx, "anvilcolors.format.l", all_formats, base_fmt),
+        strikethrough: resolve_code_perm(ctx, "anvilcolors.format.m", all_formats, base_fmt),
+        underlined: resolve_code_perm(ctx, "anvilcolors.format.n", all_formats, base_fmt),
+        italic: resolve_code_perm(ctx, "anvilcolors.format.o", all_formats, base_fmt),
+        reset: resolve_code_perm(ctx, "anvilcolors.format.r", all_formats, base_fmt),
     }
 }
 
 priv fn ensure_default_config(mut ctx: xb_api.HotPluginContext) {
-    let mode = read_italics_mode(ctx)
+    let (require_perms, mode) = if lookup_raw_config(ctx) is .Some(raw) {
+        parse_config_yaml(raw)
+    } else {
+        (read_require_permissions(ctx), read_italics_mode(ctx))
+    }
     ctx.kv.insert(xb_api.own_str(KV_ITALICS_KEY), xb_api.own_str(italics_mode_label(mode)))
+    let req_label = if require_perms { "true" } else { "false" }
+    ctx.kv.insert(xb_api.own_str(KV_REQUIRE_PERMS_KEY), xb_api.own_str(req_label))
     let min_op = read_min_op(ctx)
     ctx.kv.insert(xb_api.own_str(KV_MIN_OP_KEY), xb_api.own_str("${min_op}"))
+    ctx.register_command_schema(COMMAND_SCHEMA_JSON)
 }
 
 priv fn bump_counter(mut ctx: xb_api.HotPluginContext, key: str) {
@@ -105,13 +278,14 @@ priv fn handle_anvil_command(mut ctx: xb_api.HotPluginContext, raw_cmd: str) -> 
     } else {
         trimmed
     }
-    if cmd != CMD_PREFIX && !cmd.starts_with(CMD_PREFIX_SPACE) {
+    let cmd_lower = ascii_lower(cmd)
+    if cmd_lower != CMD_PREFIX && !cmd_lower.starts_with(CMD_PREFIX_SPACE) {
         return xb_api.HOT_RET_ALLOW
     }
 
     let min_op = read_min_op(ctx)
     ctx.handled_command = true
-    if ctx.actor_op_level < min_op {
+    if !has_admin_perm(ctx, min_op) {
         ctx.reply_text = xb_api.own_str("§c[AnvilColors] Permission denied (requires op >= ${min_op}).")
         return xb_api.HOT_RET_ALLOW
     }
@@ -121,16 +295,9 @@ priv fn handle_anvil_command(mut ctx: xb_api.HotPluginContext, raw_cmd: str) -> 
     } else {
         ""
     }
+    let rest_lower = ascii_lower(rest)
 
-    if rest.is_empty() || rest == "status" {
-        let mode_label = italics_mode_label(read_italics_mode(ctx))
-        let translated = ctx.counters.lookup(COUNTER_RENAMES) ?? 0i64
-        let reloads = ctx.counters.lookup(COUNTER_RELOADS) ?? 0i64
-        ctx.reply_text = xb_api.own_str("§a[AnvilColors v${PLUGIN_VERSION_LABEL}] italics=${mode_label} min_op=${min_op} translated=${translated} reloads=${reloads}")
-        return xb_api.HOT_RET_ALLOW
-    }
-
-    if rest == "reload" {
+    if rest_lower == "reload" {
         ensure_default_config(mut ctx)
         bump_counter(mut ctx, COUNTER_RELOADS)
         let mode_label = italics_mode_label(read_italics_mode(ctx))
@@ -139,7 +306,7 @@ priv fn handle_anvil_command(mut ctx: xb_api.HotPluginContext, raw_cmd: str) -> 
         return xb_api.HOT_RET_ALLOW
     }
 
-    if rest == "italics" || rest.starts_with("italics ") {
+    if rest_lower == "italics" || rest_lower.starts_with("italics ") {
         let arg = if rest.len() > 7u64 {
             rest[7..rest.len()].trim()
         } else {
@@ -155,7 +322,7 @@ priv fn handle_anvil_command(mut ctx: xb_api.HotPluginContext, raw_cmd: str) -> 
         return xb_api.HOT_RET_ALLOW
     }
 
-    ctx.reply_text = xb_api.own_str("§cUsage: /anvilcolors [reload|italics <force|remove|none>|status]")
+    ctx.reply_text = xb_api.own_str("§cUsage: /anvilcolors [reload|italics <force|remove|none>]")
     xb_api.HOT_RET_ALLOW
 }
 
@@ -179,9 +346,9 @@ pub fn handle_event(mut ctx: xb_api.HotPluginContext) -> i32 {
 
     if ctx.event_kind == xb_api.HOT_EVENT_ANVIL_RENAME {
         let mode = read_italics_mode(ctx)
-        let policy = resolve_perm_policy(ctx)
-        let result = translate_anvil_name(ctx.text_arg, mode, policy)
-        if result != ctx.text_arg {
+        let perms = resolve_anvil_perms(ctx)
+        let (result, changed) = format_anvil_component_json_perms(ctx.text_arg, mode, perms)
+        if changed {
             bump_counter(mut ctx, COUNTER_RENAMES)
         }
         ctx.reply_text = xb_api.own_str(result)

@@ -1,0 +1,952 @@
+/// Bounded, owner-scoped host relay tracking for operator-pinned REST/JSON
+/// service requests. Publishes only capability flags (`host.service.<svc>.enabled`
+/// and `host.service.<svc>.base_path`) for matching active owners when a relay is
+/// attached, correlates replies by monotonic ticket rather than FIFO position,
+/// enforces per-owner generation invalidation (including unload-reload at the
+/// same revision), and stores ephemeral validated responses in runtime KV only.
+namespace xb_server
+
+priv const SERVICE_RESULT_INVALID: i32 = xb_http_tls.POST_ERR_INVALID
+priv const SERVICE_RESULT_NO_RELAY: i32 = -10i32
+priv const SERVICE_RESULT_QUEUE_FULL: i32 = -11i32
+priv const SERVICE_RESULT_EXPIRED: i32 = -12i32
+
+priv const SERVICE_POLL_PER_TICK: u64 = 16u64
+priv const SERVICE_EXPIRE_SWEEP_PER_TICK: u64 = 16u64
+priv const SERVICE_MAX_INFLIGHT: u64 = 64u64
+priv const SERVICE_MAX_OWNERS: u64 = 64u64
+priv const SERVICE_MAX_DELIVERED: u64 = 64u64
+priv const SERVICE_MAX_DELIVERED_BYTES: u64 = 1048576u64
+priv const SERVICE_MAX_BODY_BYTES: u64 = xb_http_tls.MAX_POST_BODY_LEN
+priv const SERVICE_MIN_TIMEOUT_TICKS: u64 = 100u64
+priv const SERVICE_GRACE_TICKS: u64 = 40u64
+priv const SERVICE_MAX_TIMEOUT_TICKS: u64 = 1240u64
+priv const SERVICE_RESULT_TTL_TICKS: u64 = 1200u64
+priv const SERVICE_MAX_NAME_LEN: u64 = 64u64
+priv const SERVICE_MAX_BASE_PATH_LEN: u64 = xb_http_tls.MAX_PATH_LEN
+
+@derive(Copy)
+priv struct ServiceOwnerState {
+    epoch: u64,
+    observed_rev: u64,
+}
+
+priv struct InflightServiceReq {
+    owner: str,
+    request: u64,
+    revision: u64,
+    epoch: u64,
+    deadline_tick: u64,
+}
+
+priv struct DeliveredServiceReceipt {
+    owner: str,
+    request: u64,
+    revision: u64,
+    epoch: u64,
+    result_key: str,
+    body_key: str,
+    body_bytes: u64,
+    delivered_tick: u64,
+}
+
+/// Bounded server-owned state for pinned outbound plugin service calls.
+/// Embedded in `HttpEgressState` so `ServerState` requires no new field.
+pub struct PluginServices {
+    priv inflight: Map<u64, InflightServiceReq>,
+    priv inflight_order: std.VecDeque<u64>,
+    priv active_requests: Set<str>,
+    priv owners: Map<str, ServiceOwnerState>,
+    priv next_owner_epoch: u64,
+    priv next_ticket: u64,
+    priv dropped_inflight: u64,
+    priv delivered: std.VecDeque<DeliveredServiceReceipt>,
+    priv delivered_bytes: u64,
+    priv published_services: Map<str, Vec<str>>,
+}
+
+pub fn PluginServices.new() -> PluginServices {
+    PluginServices {
+        inflight: Map.new(),
+        inflight_order: std.VecDeque.new(),
+        active_requests: Set.new(),
+        owners: Map.new(),
+        next_owner_epoch: 1u64,
+        next_ticket: 1u64,
+        dropped_inflight: 0u64,
+        delivered: std.VecDeque.new(),
+        delivered_bytes: 0u64,
+        published_services: Map.new(),
+    }
+}
+
+priv fn service_req_key(owner: str, request: u64) -> str {
+    "${owner.len()}:$owner:$request"
+}
+
+priv fn service_enabled_key(service: str) -> str {
+    "host.service.$service.enabled"
+}
+
+priv fn service_base_path_key(service: str) -> str {
+    "host.service.$service.base_path"
+}
+
+priv fn service_result_key(request: u64) -> str {
+    "host.service.$request.result"
+}
+
+priv fn service_body_key(request: u64) -> str {
+    "host.service.$request.body"
+}
+
+priv fn service_is_timed_out_span(now_tick: u64, start_tick: u64, limit: u64) -> bool {
+    now_tick > start_tick && now_tick - start_tick >= limit
+}
+
+priv fn service_deadline_tick(now_tick: u64, timeout_ms: u32) -> u64 {
+    let req_ticks = (timeout_ms.to_u64() + 49u64) / 50u64
+    let raw = req_ticks + SERVICE_GRACE_TICKS
+    let span = if raw < SERVICE_MIN_TIMEOUT_TICKS {
+        SERVICE_MIN_TIMEOUT_TICKS
+    } else if raw > SERVICE_MAX_TIMEOUT_TICKS {
+        SERVICE_MAX_TIMEOUT_TICKS
+    } else {
+        raw
+    }
+    if now_tick > std.u64.MAX - span {
+        std.u64.MAX
+    } else {
+        now_tick + span
+    }
+}
+
+priv fn svc_is_safe_service_name(service: str) -> bool {
+    let n = service.len()
+    if n == 0u64 || n > SERVICE_MAX_NAME_LEN {
+        return false
+    }
+    for i in 0u64..n {
+        let b = service.byte(i)
+        let ok = (b >= 97u8 && b <= 122u8)
+            || (b >= 65u8 && b <= 90u8)
+            || (b >= 48u8 && b <= 57u8)
+            || b == 95u8
+            || b == 45u8
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+priv fn svc_is_safe_base_path(base_path: str) -> bool {
+    let n = base_path.len()
+    if n == 0u64 {
+        return true
+    }
+    if n < 2u64 || n > SERVICE_MAX_BASE_PATH_LEN {
+        return false
+    }
+    if base_path.byte(0u64) != 47u8 || base_path.byte(n - 1u64) == 47u8 {
+        return false
+    }
+    let seg_start = 1u64
+    for i in 1u64..n {
+        let b = base_path.byte(i)
+        if b < 33u8 || b > 126u8 || b == 92u8 || b == 63u8 || b == 35u8 {
+            return false
+        }
+        if b == 47u8 {
+            let seg_len = i - seg_start
+            if seg_len == 0u64 {
+                return false
+            }
+            if seg_len == 1u64 && base_path.byte(seg_start) == 46u8 {
+                return false
+            }
+            if seg_len == 2u64 && base_path.byte(seg_start) == 46u8 && base_path.byte(seg_start + 1u64) == 46u8 {
+                return false
+            }
+            seg_start = i + 1u64
+        }
+    }
+    let tail_len = n - seg_start
+    if tail_len == 0u64 {
+        return false
+    }
+    if tail_len == 1u64 && base_path.byte(seg_start) == 46u8 {
+        return false
+    }
+    if tail_len == 2u64 && base_path.byte(seg_start) == 46u8 && base_path.byte(seg_start + 1u64) == 46u8 {
+        return false
+    }
+    true
+}
+
+priv fn service_has_grant(srv: ServerState, owner: str, service: str) -> bool {
+    if !svc_is_safe_service_name(service) {
+        return false
+    }
+    for i in 0u64..srv.config.service_grants.len() {
+        let g = srv.config.service_grants[i]
+        if g.owner == owner && g.service == service && svc_is_safe_base_path(g.base_path) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn service_str_vec_contains(items: [str], needle: str) -> bool {
+    for i in 0u64..items.len() {
+        if items[i] == needle {
+            return true
+        }
+    }
+    false
+}
+
+priv fn service_sub_delivered_bytes(mut svc: PluginServices, amount: u64) {
+    if amount >= svc.delivered_bytes {
+        svc.delivered_bytes = 0u64
+    } else {
+        svc.delivered_bytes -= amount
+    }
+}
+
+priv fn service_remove_inflight_order(mut svc: PluginServices, ticket: u64) {
+    let n = svc.inflight_order.len()
+    if n == 0u64 {
+        return
+    }
+    for _ in 0u64..n {
+        let .Some(t) = svc.inflight_order.pop_front() else { break }
+        if t != ticket {
+            svc.inflight_order.push_back(t)
+        }
+    }
+}
+
+priv fn service_owner_has_inflight(mut svc: PluginServices, owner: str) -> bool {
+    let n = svc.inflight_order.len()
+    let found = false
+    for _ in 0u64..n {
+        let .Some(t) = svc.inflight_order.pop_front() else { break }
+        if !found {
+            if svc.inflight.get_view(t) is .Some(req) {
+                if req.owner == owner {
+                    found = true
+                }
+            }
+        }
+        svc.inflight_order.push_back(t)
+    }
+    found
+}
+
+priv fn service_owner_has_delivered(mut svc: PluginServices, owner: str) -> bool {
+    let n = svc.delivered.len()
+    let found = false
+    for _ in 0u64..n {
+        let .Some(rec) = svc.delivered.pop_front() else { break }
+        if rec.owner == owner {
+            found = true
+        }
+        svc.delivered.push_back(move rec)
+    }
+    found
+}
+
+priv fn service_prune_owner_if_idle(mut srv: ServerState, owner: str) {
+    if owner.is_empty() || !srv.http_egress.services.owners.contains(owner) {
+        return
+    }
+    if !service_owner_has_inflight(mut srv.http_egress.services, owner)
+        && !service_owner_has_delivered(mut srv.http_egress.services, owner)
+    {
+        let _ = srv.http_egress.services.owners.remove(owner)
+    }
+}
+
+priv fn service_owner_matches_active(
+    srv: ServerState,
+    owner: str,
+    revision: u64,
+    epoch: u64,
+) -> bool {
+    if owner.is_empty() || epoch == 0u64 {
+        return false
+    }
+    if !srv.hot_plugins.runtime_owner_loaded(owner) || srv.hot_plugins.is_quarantined(owner) {
+        return false
+    }
+    let .Some(cur_rev) = tj_lookup_plugin_rev(srv, owner) else {
+        return false
+    }
+    if cur_rev != revision {
+        return false
+    }
+    match srv.http_egress.services.owners.get_view(owner) {
+        .Some(st) => st.epoch == epoch && st.observed_rev == revision,
+        .None => false,
+    }
+}
+
+priv fn service_current_owner_epoch(srv: ServerState, owner: str) -> u64 {
+    match srv.http_egress.services.owners.get_view(owner) {
+        .Some(st) => st.epoch,
+        .None => 0u64,
+    }
+}
+
+priv fn service_remove_delivered_for_request(
+    mut svc: PluginServices,
+    owner: str,
+    request: u64,
+) {
+    let n = svc.delivered.len()
+    if n == 0u64 {
+        return
+    }
+    for _ in 0u64..n {
+        let .Some(rec) = svc.delivered.pop_front() else { break }
+        if rec.owner == owner && rec.request == request {
+            service_sub_delivered_bytes(mut svc, rec.body_bytes)
+        } else {
+            svc.delivered.push_back(move rec)
+        }
+    }
+}
+
+priv fn service_remove_receipt_kv_if_same_gen(
+    mut srv: ServerState,
+    owner: str,
+    revision: u64,
+    epoch: u64,
+    result_key: str,
+    body_key: str,
+) {
+    if !srv.hot_plugins.runtime_owner_loaded(owner) {
+        return
+    }
+    let .Some(cur_rev) = tj_lookup_plugin_rev(srv, owner) else {
+        return
+    }
+    if cur_rev != revision {
+        return
+    }
+    if epoch != 0u64 {
+        match srv.http_egress.services.owners.get_view(owner) {
+            .Some(st) => {
+                if st.epoch != epoch || st.observed_rev != revision {
+                    return
+                }
+            },
+            .None => return,
+        }
+    } else if srv.http_egress.services.owners.get_view(owner) is .Some(st) {
+        if st.observed_rev != revision {
+            return
+        }
+    }
+    srv.hot_plugins.remove_runtime_input(owner, result_key)
+    srv.hot_plugins.remove_runtime_input(owner, body_key)
+}
+
+priv fn service_evict_delivered_over_cap(mut srv: ServerState) {
+    while srv.http_egress.services.delivered.len() > SERVICE_MAX_DELIVERED
+        || (srv.http_egress.services.delivered.len() > 1u64
+            && srv.http_egress.services.delivered_bytes > SERVICE_MAX_DELIVERED_BYTES)
+    {
+        let .Some(rec) = srv.http_egress.services.delivered.pop_front() else { break }
+        service_sub_delivered_bytes(mut srv.http_egress.services, rec.body_bytes)
+        service_remove_receipt_kv_if_same_gen(
+            mut srv,
+            rec.owner,
+            rec.revision,
+            rec.epoch,
+            rec.result_key,
+            rec.body_key,
+        )
+        service_prune_owner_if_idle(mut srv, rec.owner)
+    }
+}
+
+priv fn service_prune_delivered(mut srv: ServerState) {
+    if srv.http_egress.services.delivered.is_empty() {
+        return
+    }
+    service_evict_delivered_over_cap(mut srv)
+    let n = srv.http_egress.services.delivered.len()
+    for _ in 0u64..n {
+        let .Some(rec) = srv.http_egress.services.delivered.pop_front() else { break }
+        let expired = service_is_timed_out_span(srv.tick, rec.delivered_tick, SERVICE_RESULT_TTL_TICKS)
+        let gen_gone = if rec.epoch != 0u64 {
+            !service_owner_matches_active(srv, rec.owner, rec.revision, rec.epoch)
+        } else {
+            !srv.hot_plugins.runtime_owner_loaded(rec.owner)
+                || srv.hot_plugins.is_quarantined(rec.owner)
+                || tj_lookup_plugin_rev(srv, rec.owner) != .Some(rec.revision)
+        }
+        if expired || gen_gone {
+            service_sub_delivered_bytes(mut srv.http_egress.services, rec.body_bytes)
+            service_remove_receipt_kv_if_same_gen(
+                mut srv,
+                rec.owner,
+                rec.revision,
+                rec.epoch,
+                rec.result_key,
+                rec.body_key,
+            )
+            service_prune_owner_if_idle(mut srv, rec.owner)
+        } else {
+            srv.http_egress.services.delivered.push_back(move rec)
+        }
+    }
+}
+
+priv fn service_clear_request_kv(mut srv: ServerState, owner: str, request: u64) {
+    service_remove_delivered_for_request(mut srv.http_egress.services, owner, request)
+    srv.hot_plugins.remove_runtime_input(owner, service_result_key(request))
+    srv.hot_plugins.remove_runtime_input(owner, service_body_key(request))
+}
+
+priv fn service_record_delivered_result(
+    mut srv: ServerState,
+    owner: str,
+    request: u64,
+    revision: u64,
+    epoch: u64,
+    code: i32,
+    move body: str,
+) {
+    if owner.is_empty() || request == 0u64 {
+        return
+    }
+    let result_key = service_result_key(request)
+    let body_key = service_body_key(request)
+    let val = "$code"
+    let body_len = body.len()
+    // Keep at most one receipt entry per (owner, request) so eviction never wipes a reused request.
+    service_remove_delivered_for_request(mut srv.http_egress.services, owner, request)
+    srv.hot_plugins.set_runtime_input(owner, result_key, val)
+    srv.hot_plugins.set_runtime_input(owner, body_key, body)
+    srv.http_egress.services.delivered_bytes += body_len
+    srv.http_egress.services.delivered.push_back(DeliveredServiceReceipt {
+        owner: xb_api.own_str(owner),
+        request,
+        revision,
+        epoch,
+        result_key: move result_key,
+        body_key: move body_key,
+        body_bytes: body_len,
+        delivered_tick: srv.tick,
+    })
+    service_evict_delivered_over_cap(mut srv)
+}
+
+priv fn service_validate_reply_body(body: str) -> Option<str> {
+    if body.len() > SERVICE_MAX_BODY_BYTES {
+        return .None
+    }
+    if body.is_empty() {
+        return .Some("")
+    }
+    let raw = std.bytes.of_str(body)
+    try {
+        .Some(std.text.from_utf8_slice(raw.view_of())?)
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+}
+
+priv fn service_normalize_reply(code: i32, body: str) -> (i32, str) {
+    if code < 0i32 {
+        return (code, "")
+    }
+    if code < 100i32 || code > 599i32 {
+        return (SERVICE_RESULT_INVALID, "")
+    }
+    let body_opt = service_validate_reply_body(body)
+    match move body_opt {
+        .Some(clean) => (code, move clean),
+        .None => (SERVICE_RESULT_INVALID, ""),
+    }
+}
+
+priv fn service_deliver_reply(mut srv: ServerState, reply: xb_http_tls.ServiceReply) {
+    let ticket = reply.ticket
+    if ticket == 0u64 {
+        return
+    }
+    let .Some(req) = srv.http_egress.services.inflight.remove(ticket) else {
+        if srv.http_egress.services.dropped_inflight > 0u64 {
+            srv.http_egress.services.dropped_inflight -= 1u64
+        }
+        return
+    }
+    let _ = srv.http_egress.services.active_requests.remove(service_req_key(req.owner, req.request))
+    service_remove_inflight_order(mut srv.http_egress.services, ticket)
+
+    if !service_owner_matches_active(srv, req.owner, req.revision, req.epoch) {
+        let rev_mismatch = match srv.http_egress.services.owners.get_view(req.owner) {
+            .Some(st) => st.observed_rev != req.revision,
+            .None => false,
+        }
+        if rev_mismatch {
+            service_forget_owner(mut srv, req.owner)
+        } else {
+            service_prune_owner_if_idle(mut srv, req.owner)
+        }
+        return
+    }
+    let (norm_code, norm_body) = service_normalize_reply(reply.code, reply.body)
+    srv.log_line("service reply req=${req.request} status=$norm_code len=${norm_body.len()}")
+    service_record_delivered_result(
+        mut srv,
+        req.owner,
+        req.request,
+        req.revision,
+        req.epoch,
+        norm_code,
+        move norm_body,
+    )
+    service_prune_owner_if_idle(mut srv, req.owner)
+}
+
+priv fn service_ticket_for(srv: ServerState, owner: str, request: u64) -> Option<u64> {
+    if owner.is_empty() || request == 0u64 {
+        return .None
+    }
+    let keys = srv.http_egress.services.inflight.keys_view()
+    for i in 0u64..keys.len() {
+        let t = keys[i]
+        if srv.http_egress.services.inflight.get_view(t) is .Some(req) {
+            if req.owner == owner && req.request == request {
+                return .Some(t)
+            }
+        }
+    }
+    .None
+}
+
+priv fn service_clear_published_for_owner(mut srv: ServerState, owner: str) {
+    let .Some(svcs) = srv.http_egress.services.published_services.remove(owner) else {
+        return
+    }
+    if srv.hot_plugins.runtime_owner_loaded(owner) {
+        for i in 0u64..svcs.len() {
+            srv.hot_plugins.remove_runtime_input(owner, service_enabled_key(svcs[i]))
+            srv.hot_plugins.remove_runtime_input(owner, service_base_path_key(svcs[i]))
+        }
+    }
+}
+
+priv fn service_clear_all_published(mut srv: ServerState) {
+    let old = std.mem.replace(mut srv.http_egress.services.published_services, Map.new())
+    let keys = old.keys_view()
+    for i in 0u64..keys.len() {
+        let owner = keys[i]
+        if srv.hot_plugins.runtime_owner_loaded(owner) {
+            if old.get_view(owner) is .Some(svcs) {
+                for j in 0u64..svcs.len() {
+                    srv.hot_plugins.remove_runtime_input(owner, service_enabled_key(svcs[j]))
+                    srv.hot_plugins.remove_runtime_input(owner, service_base_path_key(svcs[j]))
+                }
+            }
+        }
+    }
+}
+
+priv fn service_reconcile_existing_owner(mut srv: ServerState, owner: str, cur_rev: u64) {
+    let stale = false
+    if srv.http_egress.services.owners.get_view(owner) is .Some(st) {
+        if st.observed_rev != cur_rev {
+            stale = true
+        }
+    }
+    if !stale && !srv.http_egress.services.delivered.is_empty() {
+        let n = srv.http_egress.services.delivered.len()
+        for _ in 0u64..n {
+            let .Some(rec) = srv.http_egress.services.delivered.pop_front() else { break }
+            if rec.owner == owner && rec.revision != cur_rev {
+                stale = true
+            }
+            srv.http_egress.services.delivered.push_back(move rec)
+        }
+    }
+    if stale {
+        service_forget_owner(mut srv, owner)
+    }
+}
+
+priv fn service_ensure_owner(mut srv: ServerState, owner: str, cur_rev: u64) -> Option<u64> {
+    let existing: Option<(u64, u64)> = match srv.http_egress.services.owners.get_view(owner) {
+        .Some(st) => .Some((st.epoch, st.observed_rev)),
+        .None => .None,
+    }
+    if existing is .Some((ep, obs_rev)) {
+        if obs_rev == cur_rev {
+            return .Some(ep)
+        }
+        service_forget_owner(mut srv, owner)
+    }
+    if srv.http_egress.services.owners.len() >= SERVICE_MAX_OWNERS {
+        return .None
+    }
+    let epoch = srv.http_egress.services.next_owner_epoch
+    if epoch == std.u64.MAX {
+        return .None
+    }
+    srv.http_egress.services.next_owner_epoch += 1u64
+    srv.http_egress.services.owners.insert(
+        xb_api.own_str(owner),
+        ServiceOwnerState {
+            epoch,
+            observed_rev: cur_rev,
+        },
+    )
+    .Some(epoch)
+}
+
+priv fn service_fail_all_inflight(mut srv: ServerState, code: i32) {
+    let order = std.mem.replace(mut srv.http_egress.services.inflight_order, std.VecDeque.new())
+    let touched_owners: Vec<str> = []
+    while order.pop_front() is .Some(ticket) {
+        if srv.http_egress.services.inflight.remove(ticket) is .Some(req) {
+            let _ = srv.http_egress.services.active_requests.remove(service_req_key(req.owner, req.request))
+            if service_owner_matches_active(srv, req.owner, req.revision, req.epoch) {
+                srv.log_line("service failed req=${req.request} status=$code")
+                service_record_delivered_result(
+                    mut srv,
+                    req.owner,
+                    req.request,
+                    req.revision,
+                    req.epoch,
+                    code,
+                    "",
+                )
+            }
+            if !service_str_vec_contains(touched_owners.view_of(), req.owner) {
+                touched_owners.push(xb_api.own_str(req.owner))
+            }
+        }
+    }
+    srv.http_egress.services.active_requests.clear()
+    srv.http_egress.services.inflight.clear()
+    for i in 0u64..touched_owners.len() {
+        service_prune_owner_if_idle(mut srv, touched_owners[i])
+    }
+}
+
+priv fn service_expire_stale(mut srv: ServerState) {
+    let n = srv.http_egress.services.inflight_order.len()
+    if n == 0u64 {
+        return
+    }
+    let checks = if n < SERVICE_EXPIRE_SWEEP_PER_TICK { n } else { SERVICE_EXPIRE_SWEEP_PER_TICK }
+    let forget_owners: Vec<str> = []
+    let touched_owners: Vec<str> = []
+    for _ in 0u64..checks {
+        let .Some(ticket) = srv.http_egress.services.inflight_order.pop_front() else { break }
+        let (state, req_owner): (u8, str) = match srv.http_egress.services.inflight.get_view(ticket) {
+            .Some(req) => {
+                let active = service_owner_matches_active(srv, req.owner, req.revision, req.epoch)
+                if !active {
+                    (2u8, xb_api.own_str(req.owner))
+                } else if srv.tick >= req.deadline_tick {
+                    (1u8, xb_api.own_str(req.owner))
+                } else {
+                    (0u8, "")
+                }
+            },
+            .None => (3u8, ""),
+        }
+        if state == 0u8 {
+            srv.http_egress.services.inflight_order.push_back(ticket)
+        } else if state == 1u8 {
+            if srv.http_egress.services.inflight.remove(ticket) is .Some(req) {
+                let _ = srv.http_egress.services.active_requests.remove(service_req_key(req.owner, req.request))
+                srv.http_egress.services.dropped_inflight += 1u64
+                srv.log_line("service expired req=${req.request} status=$SERVICE_RESULT_EXPIRED")
+                service_record_delivered_result(
+                    mut srv,
+                    req.owner,
+                    req.request,
+                    req.revision,
+                    req.epoch,
+                    SERVICE_RESULT_EXPIRED,
+                    "",
+                )
+                if !service_str_vec_contains(touched_owners.view_of(), req_owner) {
+                    touched_owners.push(move req_owner)
+                }
+            }
+        } else if state == 2u8 {
+            if srv.http_egress.services.inflight.remove(ticket) is .Some(req) {
+                let _ = srv.http_egress.services.active_requests.remove(service_req_key(req.owner, req.request))
+                srv.http_egress.services.dropped_inflight += 1u64
+            }
+            if !service_str_vec_contains(forget_owners.view_of(), req_owner) {
+                forget_owners.push(move req_owner)
+            }
+        }
+    }
+    for i in 0u64..forget_owners.len() {
+        service_forget_owner(mut srv, forget_owners[i])
+    }
+    for i in 0u64..touched_owners.len() {
+        service_prune_owner_if_idle(mut srv, touched_owners[i])
+    }
+}
+
+/// Publishes `host.service.<service>.enabled = "true"` and
+/// `host.service.<service>.base_path` strictly for matching configured grants of
+/// an active, non-quarantined plugin when a live service relay is attached.
+/// Never publishes secrets, hostnames, header names, or another owner's grants.
+pub fn publish_services(mut srv: ServerState, owner: str) {
+    if owner.is_empty() || !xb_plugins.is_safe_plugin_name(owner) {
+        return
+    }
+    let active = srv.config.service_relay != 0u64
+        && srv.hot_plugins.runtime_owner_loaded(owner)
+        && !srv.hot_plugins.is_quarantined(owner)
+    let rev_opt: Option<u64> = if active { tj_lookup_plugin_rev(srv, owner) } else { .None }
+    let .Some(cur_rev) = rev_opt else {
+        service_clear_published_for_owner(mut srv, owner)
+        return
+    }
+    service_reconcile_existing_owner(mut srv, owner, cur_rev)
+
+    let next_svcs: Vec<str> = []
+    let next_bases: Vec<str> = []
+    for i in 0u64..srv.config.service_grants.len() {
+        let g = srv.config.service_grants[i]
+        if g.owner == owner
+            && svc_is_safe_service_name(g.service)
+            && svc_is_safe_base_path(g.base_path)
+            && !service_str_vec_contains(next_svcs.view_of(), g.service)
+        {
+            next_svcs.push(xb_api.own_str(g.service))
+            next_bases.push(xb_api.own_str(g.base_path))
+        }
+    }
+
+    if srv.http_egress.services.published_services.remove(owner) is .Some(prev_svcs) {
+        for i in 0u64..prev_svcs.len() {
+            if !service_str_vec_contains(next_svcs.view_of(), prev_svcs[i]) {
+                srv.hot_plugins.remove_runtime_input(owner, service_enabled_key(prev_svcs[i]))
+                srv.hot_plugins.remove_runtime_input(owner, service_base_path_key(prev_svcs[i]))
+            }
+        }
+    }
+    if next_svcs.is_empty() {
+        return
+    }
+    for i in 0u64..next_svcs.len() {
+        srv.hot_plugins.set_runtime_input(owner, service_enabled_key(next_svcs[i]), "true")
+        srv.hot_plugins.set_runtime_input(owner, service_base_path_key(next_svcs[i]), next_bases[i])
+    }
+    srv.http_egress.services.published_services.insert(xb_api.own_str(owner), move next_svcs)
+}
+
+/// Drops all active service tickets, clears ephemeral result/body KV entries and
+/// published service capability flags for `owner`, and invalidates its epoch so
+/// late replies can never land on a subsequent generation (even at the same revision).
+pub fn service_forget_owner(mut srv: ServerState, owner: str) {
+    if owner.is_empty() || !xb_plugins.is_safe_plugin_name(owner) {
+        return
+    }
+    let has_owner = srv.http_egress.services.owners.contains(owner)
+    let has_inflight = !srv.http_egress.services.inflight.is_empty()
+    let has_delivered = !srv.http_egress.services.delivered.is_empty()
+    let has_published = srv.http_egress.services.published_services.contains(owner)
+    if !has_owner && !has_inflight && !has_delivered && !has_published {
+        return
+    }
+    if has_inflight {
+        let n = srv.http_egress.services.inflight_order.len()
+        for _ in 0u64..n {
+            let .Some(ticket) = srv.http_egress.services.inflight_order.pop_front() else { break }
+            let is_owner = match srv.http_egress.services.inflight.get_view(ticket) {
+                .Some(req) => req.owner == owner,
+                .None => false,
+            }
+            if is_owner {
+                if srv.http_egress.services.inflight.remove(ticket) is .Some(req) {
+                    let _ = srv.http_egress.services.active_requests.remove(service_req_key(req.owner, req.request))
+                    srv.http_egress.services.dropped_inflight += 1u64
+                }
+            } else {
+                srv.http_egress.services.inflight_order.push_back(ticket)
+            }
+        }
+    }
+    if has_delivered {
+        let n = srv.http_egress.services.delivered.len()
+        let clear_keys: Vec<str> = []
+        for _ in 0u64..n {
+            let .Some(rec) = srv.http_egress.services.delivered.pop_front() else { break }
+            if rec.owner == owner {
+                let DeliveredServiceReceipt {
+                    owner: _,
+                    request: _,
+                    revision: _,
+                    epoch: _,
+                    result_key,
+                    body_key,
+                    body_bytes,
+                    delivered_tick: _,
+                } = rec
+                service_sub_delivered_bytes(mut srv.http_egress.services, body_bytes)
+                clear_keys.push(move result_key)
+                clear_keys.push(move body_key)
+            } else {
+                srv.http_egress.services.delivered.push_back(move rec)
+            }
+        }
+        if srv.hot_plugins.runtime_owner_loaded(owner) {
+            for i in 0u64..clear_keys.len() {
+                srv.hot_plugins.remove_runtime_input(owner, clear_keys[i])
+            }
+        }
+    }
+    if has_published {
+        service_clear_published_for_owner(mut srv, owner)
+    }
+    let _ = srv.http_egress.services.owners.remove(owner)
+}
+
+/// Validates and enqueues one owner-bound pinned service request without blocking.
+/// Rejects unauthorized, unconfigured, invalid, and busy duplicate requests, and
+/// delivers negative statuses with empty bodies to valid requesting generations so
+/// prior bodies and stale successes are never orphaned.
+pub fn apply_service_request(
+    mut srv: ServerState,
+    owner: str,
+    request: u64,
+    service: str,
+    method: str,
+    path: str,
+    json_body: str,
+    timeout_ms: u32,
+) {
+    if owner.is_empty() || !xb_plugins.is_safe_plugin_name(owner) {
+        srv.log_line("dropped plugin ServiceRequest reason=invalid_owner")
+        return
+    }
+    if !srv.hot_plugins.runtime_owner_loaded(owner) || srv.hot_plugins.is_quarantined(owner) {
+        srv.log_line("dropped plugin ServiceRequest reason=owner_not_active")
+        return
+    }
+    let .Some(cur_rev) = tj_lookup_plugin_rev(srv, owner) else {
+        srv.log_line("dropped plugin ServiceRequest reason=owner_not_loaded")
+        return
+    }
+    if request == 0u64 {
+        srv.log_line("dropped plugin ServiceRequest reason=invalid_request_id")
+        return
+    }
+    service_prune_delivered(mut srv)
+    service_reconcile_existing_owner(mut srv, owner, cur_rev)
+
+    let qkey = service_req_key(owner, request)
+    if srv.http_egress.services.active_requests.contains(qkey) {
+        srv.log_line("dropped plugin ServiceRequest reason=duplicate_request")
+        return
+    }
+    let cur_epoch = service_current_owner_epoch(srv, owner)
+    let relay_key = srv.config.service_relay
+    if relay_key == 0u64 {
+        srv.log_line("blocked plugin ServiceRequest req=$request reason=relay_unavailable")
+        service_record_delivered_result(mut srv, owner, request, cur_rev, cur_epoch, SERVICE_RESULT_NO_RELAY, "")
+        return
+    }
+    if !service_has_grant(srv, owner, service) {
+        srv.log_line("blocked plugin ServiceRequest req=$request reason=service_not_granted")
+        service_record_delivered_result(mut srv, owner, request, cur_rev, cur_epoch, SERVICE_RESULT_INVALID, "")
+        return
+    }
+    if json_body.len() > SERVICE_MAX_BODY_BYTES
+        || !xb_http_tls.service_request_valid(service, method, path, json_body, timeout_ms)
+    {
+        srv.log_line("blocked plugin ServiceRequest req=$request reason=invalid_request")
+        service_record_delivered_result(mut srv, owner, request, cur_rev, cur_epoch, SERVICE_RESULT_INVALID, "")
+        return
+    }
+    if srv.http_egress.services.inflight.len() >= SERVICE_MAX_INFLIGHT
+        || srv.http_egress.services.next_ticket == std.u64.MAX
+    {
+        srv.log_line("blocked plugin ServiceRequest req=$request reason=queue_full")
+        service_record_delivered_result(mut srv, owner, request, cur_rev, cur_epoch, SERVICE_RESULT_QUEUE_FULL, "")
+        return
+    }
+    let .Some(epoch) = service_ensure_owner(mut srv, owner, cur_rev) else {
+        srv.log_line("blocked plugin ServiceRequest req=$request reason=owner_cap")
+        service_record_delivered_result(mut srv, owner, request, cur_rev, cur_epoch, SERVICE_RESULT_QUEUE_FULL, "")
+        return
+    }
+
+    // Clear prior result and body before enqueueing so callers never observe stale data while pending.
+    service_clear_request_kv(mut srv, owner, request)
+
+    let ticket = srv.http_egress.services.next_ticket
+    srv.http_egress.services.next_ticket += 1u64
+    let job = xb_http_tls.ServiceJob {
+        ticket,
+        owner: xb_api.own_str(owner),
+        service: xb_api.own_str(service),
+        method: xb_api.own_str(method),
+        path: xb_api.own_str(path),
+        json_body: xb_api.own_str(json_body),
+        timeout_ms,
+    }
+    if !xb_http_tls.enqueue_service(relay_key, move job) {
+        srv.log_line("blocked plugin ServiceRequest req=$request reason=enqueue_rejected")
+        service_record_delivered_result(mut srv, owner, request, cur_rev, epoch, SERVICE_RESULT_QUEUE_FULL, "")
+        return
+    }
+    srv.http_egress.services.active_requests.insert(move qkey)
+    srv.http_egress.services.inflight.insert(
+        ticket,
+        InflightServiceReq {
+            owner: xb_api.own_str(owner),
+            request,
+            revision: cur_rev,
+            epoch,
+            deadline_tick: service_deadline_tick(srv.tick, timeout_ms),
+        },
+    )
+    srv.http_egress.services.inflight_order.push_back(ticket)
+}
+
+/// Drains completed service replies and sweeps bounded FIFO expirations.
+/// Does zero allocations and zero relay calls when unconfigured or completely idle.
+pub fn pump_services(mut srv: ServerState) {
+    let relay_key = srv.config.service_relay
+    let has_inflight = !srv.http_egress.services.inflight.is_empty()
+    let has_delivered = !srv.http_egress.services.delivered.is_empty()
+    if relay_key == 0u64 {
+        if has_inflight {
+            service_fail_all_inflight(mut srv, SERVICE_RESULT_NO_RELAY)
+        }
+        if has_delivered {
+            service_prune_delivered(mut srv)
+        }
+        if !srv.http_egress.services.published_services.is_empty() {
+            service_clear_all_published(mut srv)
+        }
+        return
+    }
+    if !has_inflight && !has_delivered && srv.http_egress.services.dropped_inflight == 0u64 {
+        return
+    }
+    for _ in 0u64..SERVICE_POLL_PER_TICK {
+        match xb_http_tls.poll_service(relay_key) {
+            .Some(reply) => service_deliver_reply(mut srv, reply),
+            .None => break,
+        }
+    }
+    service_expire_stale(mut srv)
+    service_prune_delivered(mut srv)
+}

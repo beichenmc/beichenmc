@@ -1,0 +1,381 @@
+/// Strict JSON-to-NBT component and field helpers for MC 26.4 (protocol 779) dialogs.
+/// Pure `caps: []` helpers shared by `plugin_dialog.blood`; never substitutes chat JSON.
+namespace xb_server
+
+priv const DIALOG_MAX_DEPTH: u32 = 32u32
+priv const DIALOG_MAX_JSON_BYTES: u64 = 65536u64
+priv const DIALOG_MAX_LIST_LEN: u64 = 256u64
+priv const DIALOG_MAX_OBJ_KEYS: u64 = 128u64
+priv const DIALOG_MAX_URL_BYTES: u64 = 2048u64
+
+priv fn dialog_str_has_ctrl(s: str, allow_nl: bool) -> bool {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == 0u8 || b == 127u8 {
+            return true
+        }
+        if b < 32u8 {
+            if !allow_nl || (b != 9u8 && b != 10u8 && b != 13u8) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn dialog_is_safe_url(url: str) -> bool {
+    if url.is_empty() || url.len() > DIALOG_MAX_URL_BYTES {
+        return false
+    }
+    if !url.starts_with("http://") && !url.starts_with("https://") {
+        return false
+    }
+    for i in 0..url.len() {
+        let b = url.byte(i)
+        if b <= 32u8 || b >= 127u8 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn dialog_norm_id(raw: str) -> Result<str, str> {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() || dialog_str_has_ctrl(trimmed, false) {
+        return .Err("invalid resource location")
+    }
+    let nid = s7_norm_id(trimmed)
+    if !extra_is_valid_rl(nid) {
+        return .Err("invalid resource location '$trimmed'")
+    }
+    .Ok(nid)
+}
+
+priv fn dialog_is_valid_tag_ref(raw: str) -> Result<str, str> {
+    let trimmed = raw.trim()
+    if !trimmed.starts_with("#") || trimmed.len() <= 1u64 {
+        return .Err("invalid dialog tag reference")
+    }
+    let nid = dialog_norm_id(trimmed[1u64..trimmed.len()])?
+    .Ok("#$nid")
+}
+
+priv fn dialog_id_namespace(nid: str) -> str {
+    let colon_opt: Option<u64> = try {
+        .Some(nid.find(":")?)
+    } catch {
+        NotFound { .. } => .None,
+    }
+    match colon_opt {
+        .Some(idx) => {
+            if idx == 0u64 { "" } else { xb_api.own_str(nid[0u64..idx]) }
+        },
+        .None => "",
+    }
+}
+
+priv fn dialog_json_number_to_nbt(v: view std.json.Value, raw_text: str) -> Result<xb_nbt.NbtTag, str> {
+    let has_frac = raw_text.contains(".") || raw_text.contains("e") || raw_text.contains("E")
+    if !has_frac {
+        if hot_json_i32_strict(v) is .Some(n32) {
+            return .Ok(.Int(n32))
+        }
+        if hot_json_i64_strict(v) is .Some(n64) {
+            return .Ok(.Long(n64))
+        }
+    }
+    let .Some(f) = hot_json_f64_strict(v) else {
+        return .Err("invalid JSON number")
+    }
+    if !std.f64.is_finite(f) {
+        return .Err("non-finite JSON number")
+    }
+    .Ok(.Double(f))
+}
+
+priv fn dialog_json_to_nbt(v: view std.json.Value, depth: u32) -> Result<xb_nbt.NbtTag, str> {
+    if depth > DIALOG_MAX_DEPTH {
+        return .Err("dialog NBT nesting limit exceeded")
+    }
+    if v.as_str() is .Some(s) {
+        return .Ok(.String(xb_api.own_str(s)))
+    }
+    match v {
+        .Null => .Err("null value not allowed in dialog NBT"),
+        .Bool { value } => .Ok(.Byte(if value { 1i8 } else { 0i8 })),
+        .Number { value } => dialog_json_number_to_nbt(v, value.text),
+        .List { items } => {
+            if items.len() > DIALOG_MAX_LIST_LEN {
+                return .Err("dialog list exceeds max length")
+            }
+            let out = xb_nbt.NbtList.with_capacity(items.len())
+            for i in 0..items.len() {
+                let elem = dialog_json_to_nbt(items[i], depth + 1u32)?
+                out.push(move elem)
+            }
+            .Ok(.List(move out))
+        },
+        .Object { keys, values } => {
+            if keys.len() > DIALOG_MAX_OBJ_KEYS {
+                return .Err("dialog compound exceeds max keys")
+            }
+            let out = xb_nbt.NbtCompound.with_capacity(keys.len())
+            for i in 0..keys.len() {
+                let k = xb_api.own_str(keys[i])
+                let val = dialog_json_to_nbt(values[i], depth + 1u32)?
+                out.insert(move k, move val)
+            }
+            .Ok(.Compound(move out))
+        },
+        _ => .Err("unsupported JSON value in dialog NBT"),
+    }
+}
+
+priv fn dialog_json_to_compound(v: view std.json.Value, depth: u32) -> Result<xb_nbt.NbtCompound, str> {
+    let tag = dialog_json_to_nbt(v, depth)?
+    match move tag {
+        .Compound(c) => .Ok(move c),
+        _ => .Err("expected JSON object"),
+    }
+}
+
+priv fn dialog_json_text_list(v: view std.json.Value, depth: u32) -> Result<xb_nbt.NbtList, str> {
+    if depth > DIALOG_MAX_DEPTH {
+        return .Err("dialog component nesting limit exceeded")
+    }
+    match v {
+        .List { items } => {
+            if items.len() == 0u64 {
+                return .Err("text component list cannot be empty")
+            }
+            if items.len() > DIALOG_MAX_LIST_LEN {
+                return .Err("text component list exceeds max length")
+            }
+            let out = xb_nbt.NbtList.with_capacity(items.len())
+            for i in 0..items.len() {
+                let elem = dialog_json_text_component(items[i], depth + 1u32)?
+                out.push(move elem)
+            }
+            .Ok(move out)
+        },
+        _ => .Err("expected text component list"),
+    }
+}
+
+priv fn dialog_json_hover_event(v: view std.json.Value, depth: u32) -> Result<xb_nbt.NbtCompound, str> {
+    if depth > DIALOG_MAX_DEPTH {
+        return .Err("dialog hover_event nesting limit exceeded")
+    }
+    match v {
+        .Object { keys, values } => {
+            if keys.len() > DIALOG_MAX_OBJ_KEYS {
+                return .Err("hover_event exceeds max keys")
+            }
+            let out = xb_nbt.NbtCompound.with_capacity(keys.len())
+            for i in 0..keys.len() {
+                let key = keys[i]
+                let val: xb_nbt.NbtTag = if key == "value" || key == "name" {
+                    dialog_json_text_component(values[i], depth + 1u32)?
+                } else {
+                    dialog_json_to_nbt(values[i], depth + 1u32)?
+                }
+                out.insert(xb_api.own_str(key), move val)
+            }
+            .Ok(move out)
+        },
+        _ => .Err("hover_event must be an object"),
+    }
+}
+
+/// Converts a protocol 779 JSON text component into compacted NBT form.
+priv fn dialog_json_text_component(v: view std.json.Value, depth: u32) -> Result<xb_nbt.NbtTag, str> {
+    if depth > DIALOG_MAX_DEPTH {
+        return .Err("dialog component nesting limit exceeded")
+    }
+    if v.as_str() is .Some(s) {
+        return .Ok(.String(xb_api.own_str(s)))
+    }
+    match v {
+        .Null => .Err("text component cannot be null"),
+        .Bool { value } => .Ok(.String(if value { "true" } else { "false" })),
+        .Number { value } => .Ok(.String(xb_api.own_str(value.text))),
+        .List { .. } => {
+            let list = dialog_json_text_list(v, depth)?
+            .Ok(.List(move list))
+        },
+        .Object { keys, values } => {
+            if keys.len() > DIALOG_MAX_OBJ_KEYS {
+                return .Err("text component exceeds max keys")
+            }
+            let out = xb_nbt.NbtCompound.with_capacity(keys.len())
+            for i in 0..keys.len() {
+                let key = keys[i]
+                let val: xb_nbt.NbtTag = if key == "extra" || key == "with" {
+                    let list = dialog_json_text_list(values[i], depth + 1u32)?
+                    .List(move list)
+                } else if key == "separator" {
+                    dialog_json_text_component(values[i], depth + 1u32)?
+                } else if key == "hover_event" {
+                    let hc = dialog_json_hover_event(values[i], depth + 1u32)?
+                    .Compound(move hc)
+                } else {
+                    dialog_json_to_nbt(values[i], depth + 1u32)?
+                }
+                out.insert(xb_api.own_str(key), move val)
+            }
+            .Ok(xb_proto.compact_text_component(.Compound(move out)))
+        },
+        _ => .Err("invalid text component"),
+    }
+}
+
+priv fn dialog_req_text_field(obj: view std.json.Value, key: str, depth: u32) -> Result<xb_nbt.NbtTag, str> {
+    let .Some(v) = obj.get_view(key) else {
+        return .Err("missing required text field '$key'")
+    }
+    dialog_json_text_component(v, depth)
+}
+
+priv fn dialog_opt_text_field(obj: view std.json.Value, key: str, depth: u32) -> Result<Option<xb_nbt.NbtTag>, str> {
+    let .Some(v) = obj.get_view(key) else {
+        return .Ok(.None)
+    }
+    let tag = dialog_json_text_component(v, depth)?
+    .Ok(.Some(move tag))
+}
+
+priv fn dialog_opt_bool(obj: view std.json.Value, key: str, default_val: bool) -> Result<bool, str> {
+    let .Some(v) = obj.get_view(key) else {
+        return .Ok(default_val)
+    }
+    match v {
+        .Bool { value } => .Ok(value),
+        _ => .Err("expected boolean field '$key'"),
+    }
+}
+
+priv fn dialog_req_i32_range(obj: view std.json.Value, key: str, lo: i32, hi: i32) -> Result<i32, str> {
+    let .Some(v) = obj.get_view(key) else {
+        return .Err("missing required integer field '$key'")
+    }
+    let .Some(n) = hot_json_i32_strict(v) else {
+        return .Err("expected integer field '$key'")
+    }
+    if n < lo || n > hi {
+        return .Err("integer field '$key' out of range")
+    }
+    .Ok(n)
+}
+
+priv fn dialog_opt_i32_range(obj: view std.json.Value, key: str, default_val: i32, lo: i32, hi: i32) -> Result<i32, str> {
+    let .Some(v) = obj.get_view(key) else {
+        return .Ok(default_val)
+    }
+    let .Some(n) = hot_json_i32_strict(v) else {
+        return .Err("expected integer field '$key'")
+    }
+    if n < lo || n > hi {
+        return .Err("integer field '$key' out of range")
+    }
+    .Ok(n)
+}
+
+priv fn dialog_req_str(obj: view std.json.Value, key: str, allow_empty: bool, allow_nl: bool) -> Result<str, str> {
+    let .Some(v) = obj.get_view(key) else {
+        return .Err("missing required string field '$key'")
+    }
+    let .Some(s) = v.as_str() else {
+        return .Err("expected string field '$key'")
+    }
+    if (!allow_empty && s.is_empty()) || dialog_str_has_ctrl(s, allow_nl) {
+        return .Err("invalid string field '$key'")
+    }
+    .Ok(xb_api.own_str(s))
+}
+
+priv fn dialog_opt_str_default(obj: view std.json.Value, key: str, default_val: str, allow_nl: bool) -> Result<str, str> {
+    let .Some(v) = obj.get_view(key) else {
+        return .Ok(xb_api.own_str(default_val))
+    }
+    let .Some(s) = v.as_str() else {
+        return .Err("expected string field '$key'")
+    }
+    if dialog_str_has_ctrl(s, allow_nl) {
+        return .Err("invalid string field '$key'")
+    }
+    .Ok(xb_api.own_str(s))
+}
+
+priv fn dialog_req_f32(obj: view std.json.Value, key: str) -> Result<f32, str> {
+    let .Some(v) = obj.get_view(key) else {
+        return .Err("missing required float field '$key'")
+    }
+    let .Some(f) = hot_json_f64_strict(v) else {
+        return .Err("expected float field '$key'")
+    }
+    let f32v = f.to_f32()
+    if !std.f64.is_finite(f) || !std.f32.is_finite(f32v) {
+        return .Err("non-finite float field '$key'")
+    }
+    .Ok(f32v)
+}
+
+priv fn dialog_opt_f32(obj: view std.json.Value, key: str) -> Result<Option<f32>, str> {
+    let .Some(v) = obj.get_view(key) else {
+        return .Ok(.None)
+    }
+    let .Some(f) = hot_json_f64_strict(v) else {
+        return .Err("expected float field '$key'")
+    }
+    let f32v = f.to_f32()
+    if !std.f64.is_finite(f) || !std.f32.is_finite(f32v) {
+        return .Err("non-finite float field '$key'")
+    }
+    .Ok(.Some(f32v))
+}
+
+priv fn dialog_parse_item_template(v: view std.json.Value, depth: u32) -> Result<xb_nbt.NbtCompound, str> {
+    if depth > DIALOG_MAX_DEPTH {
+        return .Err("dialog item nesting limit exceeded")
+    }
+    if v.as_str() is .Some(raw_id) {
+        let nid = dialog_norm_id(raw_id)?
+        let out = xb_nbt.NbtCompound.new()
+        out.put_str("id", move nid)
+        return .Ok(move out)
+    }
+    if !v.is_object() {
+        return .Err("item body field must be string or object")
+    }
+    let raw_id = dialog_req_str(v, "id", false, false)?
+    let nid = dialog_norm_id(raw_id)?
+    let out = xb_nbt.NbtCompound.new()
+    out.put_str("id", move nid)
+    let count = dialog_opt_i32_range(v, "count", 1, 1, 99)?
+    if count != 1 {
+        out.put_int("count", count)
+    }
+    if v.get_view("components") is .Some(cv) {
+        let comps = dialog_json_to_compound(cv, depth + 1u32)?
+        if !comps.is_empty() {
+            out.put_compound("components", move comps)
+        }
+    }
+    .Ok(move out)
+}
+
+priv fn dialog_clone_str_set(src: Set<str>) -> Set<str> {
+    let out: Set<str> = Set.new()
+    let items = src.items_view()
+    for i in 0..items.len() {
+        let _ = out.insert(xb_api.own_str(items[i]))
+    }
+    out
+}
+
+priv fn dialog_merge_str_set(mut dst: Set<str>, src: Set<str>) {
+    let items = src.items_view()
+    for i in 0..items.len() {
+        let _ = dst.insert(xb_api.own_str(items[i]))
+    }
+}

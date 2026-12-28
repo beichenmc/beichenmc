@@ -1,0 +1,364 @@
+/// Filesystem-safe batched appender and backup rotator for `plugins/<owner>/events.jsonl`.
+///
+/// Reuses `wimp_plugins_base_dir`, `wimp_lstat_opt`, `wimp_ensure_dir_nofollow`,
+/// `wimp_file_ids_match`, and `wimp_format_io_error` so event storage matches existing
+/// plugin directory layout, rejects symlinks and non-regular files, confines all paths
+/// canonically under the owner directory, verifies `file_id` across open, checks `close`
+/// errors, and avoids leaking host filesystem paths in errors.
+namespace xb_server
+
+priv fn pevt_ensure_owner_dir(srv: ServerState, owner: str) -> Result<(str, str), str> needs { std.sys.Fs } {
+    if !xb_plugins.is_safe_plugin_name(owner) {
+        return .Err("unsafe plugin owner identifier")
+    }
+    let flavor = std.path.host_flavor()
+    let plugins_dir = wimp_plugins_base_dir(srv)?
+    let st_plugins_opt = wimp_lstat_opt(plugins_dir, "stat plugins directory")?
+    if st_plugins_opt is .Some(st_plugins) {
+        if st_plugins.kind is .Symlink || !(st_plugins.kind is .Dir) {
+            return .Err("refusing symlink or non-directory plugins root")
+        }
+    } else {
+        try {
+            std.sys.Fs.make_dir_all(plugins_dir)?
+        } catch {
+            err => return .Err(wimp_format_io_error("create plugins directory", err)),
+        }
+        let created_opt = wimp_lstat_opt(plugins_dir, "verify plugins directory")?
+        let .Some(created) = created_opt else {
+            return .Err("created plugins directory vanished")
+        }
+        if created.kind is .Symlink || !(created.kind is .Dir) {
+            return .Err("created plugins root is not a regular directory")
+        }
+    }
+    let owner_dir = std.path.join_in(flavor, plugins_dir, owner)
+    wimp_ensure_dir_nofollow(owner_dir, "plugin events directory")?
+    let res_plugins = try {
+        std.sys.Fs.resolve(plugins_dir)?
+    } catch {
+        err => return .Err(wimp_format_io_error("resolve plugins root", err)),
+    }
+    let res_owner = try {
+        std.sys.Fs.resolve(owner_dir)?
+    } catch {
+        err => return .Err(wimp_format_io_error("resolve plugin events directory", err)),
+    }
+    if res_owner == res_plugins || !std.path.is_under_in(flavor, res_owner, res_plugins) {
+        return .Err("plugin events directory escapes plugins root")
+    }
+    .Ok((move res_owner, move owner_dir))
+}
+
+priv fn pevt_check_regular_confined_opt(
+    res_owner: str,
+    path: str,
+    flavor: std.path.PathFlavor,
+    label: str,
+) -> Result<bool, str> needs { std.sys.Fs } {
+    let lst_opt = wimp_lstat_opt(path, "stat $label")?
+    let .Some(lst) = lst_opt else {
+        return .Ok(false)
+    }
+    if lst.kind is .Symlink || !(lst.kind is .File) {
+        return .Err("refusing symlink or non-regular file for $label")
+    }
+    let res_path = try {
+        std.sys.Fs.resolve(path)?
+    } catch {
+        err => return .Err(wimp_format_io_error("resolve $label", err)),
+    }
+    if res_path == res_owner || !std.path.is_under_in(flavor, res_path, res_owner) {
+        return .Err("$label escapes plugin events directory")
+    }
+    .Ok(true)
+}
+
+priv fn pevt_open_live_append(
+    res_owner: str,
+    live_path: str,
+    flavor: std.path.PathFlavor,
+) -> Result<(std.os.Fd, u64), str> needs { std.sys.Fs } {
+    let lst_opt = wimp_lstat_opt(live_path, "stat events.jsonl")?
+    match lst_opt {
+        .Some(lst) => {
+            if lst.kind is .Symlink || !(lst.kind is .File) {
+                return .Err("refusing symlink or non-regular events.jsonl")
+            }
+            let res_live = try {
+                std.sys.Fs.resolve(live_path)?
+            } catch {
+                err => return .Err(wimp_format_io_error("resolve events.jsonl", err)),
+            }
+            if res_live == res_owner || !std.path.is_under_in(flavor, res_live, res_owner) {
+                return .Err("events.jsonl escapes plugin events directory")
+            }
+            let fd = try {
+                std.sys.Fs.open(live_path, .Append)?
+            } catch {
+                err => return .Err(wimp_format_io_error("open events.jsonl", err)),
+            }
+            let fst_res: Result<std.sys.Stat, str> = try {
+                .Ok(std.sys.Fs.stat_fd(fd)?)
+            } catch {
+                err => .Err(wimp_format_io_error("fstat events.jsonl", err)),
+            }
+            let fst = match move fst_res {
+                .Ok(s) => s,
+                .Err(msg) => {
+                    std.sys.Fs.close_quiet(move fd)
+                    return .Err(msg)
+                },
+            }
+            if !(fst.kind is .File) || !wimp_file_ids_match(lst, fst) {
+                std.sys.Fs.close_quiet(move fd)
+                return .Err("events.jsonl changed or is not a regular file")
+            }
+            .Ok((move fd, fst.len))
+        },
+        .None => {
+            let fd = try {
+                std.sys.Fs.open(live_path, .CreateNew)?
+            } catch {
+                err => return .Err(wimp_format_io_error("create events.jsonl", err)),
+            }
+            let fst_res: Result<std.sys.Stat, str> = try {
+                .Ok(std.sys.Fs.stat_fd(fd)?)
+            } catch {
+                err => .Err(wimp_format_io_error("fstat created events.jsonl", err)),
+            }
+            let fst = match move fst_res {
+                .Ok(s) => s,
+                .Err(msg) => {
+                    std.sys.Fs.close_quiet(move fd)
+                    return .Err(msg)
+                },
+            }
+            if !(fst.kind is .File) {
+                std.sys.Fs.close_quiet(move fd)
+                return .Err("created events.jsonl is not a regular file")
+            }
+            let res_live_res: Result<str, str> = try {
+                .Ok(std.sys.Fs.resolve(live_path)?)
+            } catch {
+                err => .Err(wimp_format_io_error("resolve created events.jsonl", err)),
+            }
+            let res_live = match move res_live_res {
+                .Ok(p) => p,
+                .Err(msg) => {
+                    std.sys.Fs.close_quiet(move fd)
+                    return .Err(msg)
+                },
+            }
+            if res_live == res_owner || !std.path.is_under_in(flavor, res_live, res_owner) {
+                std.sys.Fs.close_quiet(move fd)
+                return .Err("events.jsonl escapes plugin events directory")
+            }
+            .Ok((move fd, fst.len))
+        },
+    }
+}
+
+priv fn pevt_flush_batch_bytes(
+    res_owner: str,
+    live_path: str,
+    data: [u8],
+    flavor: std.path.PathFlavor,
+) -> Result<u64, str> needs { std.sys.Fs } {
+    let (fd, existing_size) = pevt_open_live_append(res_owner, live_path, flavor)?
+    let write_res: Result<u64, str> = try {
+        std.sys.Fs.write_all(fd, data)?
+        std.sys.Fs.sync(fd, .Stable)?
+        let fst = std.sys.Fs.stat_fd(fd)?
+        if !(fst.kind is .File) || fst.len < existing_size || fst.len - existing_size < data.len() {
+            .Err("incomplete append to events.jsonl")
+        } else {
+            .Ok(fst.len)
+        }
+    } catch {
+        err => .Err(wimp_format_io_error("append events.jsonl", err)),
+    }
+    let close_res: Result<(), str> = try {
+        std.sys.Fs.close(move fd)?
+        .Ok(())
+    } catch {
+        err => .Err(wimp_format_io_error("close events.jsonl", err)),
+    }
+    match write_res {
+        .Err(msg) => .Err(msg),
+        .Ok(new_size) => match close_res {
+            .Err(msg) => .Err(msg),
+            .Ok(()) => .Ok(new_size),
+        },
+    }
+}
+
+priv fn pevt_sibling_path(live_path: str, index: u64) -> str {
+    "$live_path.$index"
+}
+
+priv fn pevt_remove_file_if_present(
+    res_owner: str,
+    path: str,
+    flavor: std.path.PathFlavor,
+    label: str,
+) -> Result<(), str> needs { std.sys.Fs } {
+    if !pevt_check_regular_confined_opt(res_owner, path, flavor, label)? {
+        return .Ok(())
+    }
+    try {
+        std.sys.Fs.remove(path)?
+        .Ok(())
+    } catch {
+        std.sys.IoError { kind, path: ep } => {
+            if kind is .NotFound {
+                .Ok(())
+            } else {
+                .Err(wimp_format_io_error("remove $label", std.sys.IoError { kind, path: ep }))
+            }
+        },
+    }
+}
+
+priv fn pevt_rename_if_safe(
+    res_owner: str,
+    src: str,
+    dst: str,
+    flavor: std.path.PathFlavor,
+    label: str,
+) -> Result<(), str> needs { std.sys.Fs } {
+    if !pevt_check_regular_confined_opt(res_owner, src, flavor, label)? {
+        return .Ok(())
+    }
+    let _ = pevt_check_regular_confined_opt(res_owner, dst, flavor, "$label target")?
+    try {
+        std.sys.Fs.rename(src, dst)?
+        .Ok(())
+    } catch {
+        std.sys.IoError { kind, path: ep } => {
+            if kind is .NotFound {
+                .Ok(())
+            } else {
+                .Err(wimp_format_io_error("rotate $label", std.sys.IoError { kind, path: ep }))
+            }
+        },
+    }
+}
+
+/// Drops the oldest backup, shifts `.i` to `.i+1`, and moves `events.jsonl` to `.1`.
+priv fn pevt_rotate(
+    res_owner: str,
+    live_path: str,
+    max_backups: u64,
+    flavor: std.path.PathFlavor,
+) -> Result<(), str> needs { std.sys.Fs } {
+    if max_backups == 0u64 {
+        return pevt_remove_file_if_present(res_owner, live_path, flavor, "events.jsonl")
+    }
+    // Validate live file and every backup slot before deleting or shifting anything.
+    let _ = pevt_check_regular_confined_opt(res_owner, live_path, flavor, "events.jsonl")?
+    loop (i: u64 = 1u64) {
+        let slot = pevt_sibling_path(live_path, i)
+        let _ = pevt_check_regular_confined_opt(res_owner, slot, flavor, "event backup")?
+        if i == max_backups {
+            break
+        }
+        continue(i + 1u64)
+    }
+    let oldest = pevt_sibling_path(live_path, max_backups)
+    pevt_remove_file_if_present(res_owner, oldest, flavor, "oldest event backup")?
+    loop (i: u64 = max_backups - 1u64) {
+        if i == 0u64 {
+            break
+        }
+        let src = pevt_sibling_path(live_path, i)
+        let dst = pevt_sibling_path(live_path, i + 1u64)
+        pevt_rename_if_safe(res_owner, src, dst, flavor, "event backup")?
+        continue(i - 1u64)
+    }
+    let slot1 = pevt_sibling_path(live_path, 1u64)
+    pevt_rename_if_safe(res_owner, live_path, slot1, flavor, "events.jsonl")
+}
+
+/// Appends one owner's FIFO lines in batched writes, rotating whenever the live file
+/// exceeds `max_file_bytes`. Returns `(written_count, optional_error_message)`.
+priv fn pevt_write_owner_events(
+    srv: ServerState,
+    owner: str,
+    lines: [str],
+    max_file_bytes: u64,
+    max_backups: u64,
+) -> (u64, Option<str>) needs { std.sys.Fs } {
+    if lines.is_empty() {
+        return (0u64, .None)
+    }
+    let (res_owner, owner_dir) = match pevt_ensure_owner_dir(srv, owner) {
+        .Ok(pair) => pair,
+        .Err(msg) => return (0u64, .Some(msg)),
+    }
+    let flavor = std.path.host_flavor()
+    let live_path = std.path.join_in(flavor, owner_dir, PLUGIN_EVENTS_FILE_NAME)
+    let lst_opt = match wimp_lstat_opt(live_path, "stat events.jsonl") {
+        .Ok(v) => v,
+        .Err(msg) => return (0u64, .Some(msg)),
+    }
+    let cur_size: u64 = match lst_opt {
+        .Some(lst) => {
+            if lst.kind is .Symlink || !(lst.kind is .File) {
+                return (0u64, .Some("refusing symlink or non-regular events.jsonl"))
+            }
+            let res_live_res: Result<str, str> = try {
+                .Ok(std.sys.Fs.resolve(live_path)?)
+            } catch {
+                err => .Err(wimp_format_io_error("resolve events.jsonl", err)),
+            }
+            let res_live = match move res_live_res {
+                .Ok(p) => p,
+                .Err(msg) => return (0u64, .Some(msg)),
+            }
+            if res_live == res_owner || !std.path.is_under_in(flavor, res_live, res_owner) {
+                return (0u64, .Some("events.jsonl escapes plugin events directory"))
+            }
+            lst.len
+        },
+        .None => 0u64,
+    }
+
+    let batch = std.bytes.Bytes.with_capacity(512u64)
+    let batch_count: u64 = 0u64
+    let written: u64 = 0u64
+    for i in 0u64..lines.len() {
+        let need_rotate = (cur_size > 0u64 || batch.len() > 0u64)
+            && (cur_size > max_file_bytes || batch.len() > max_file_bytes - cur_size)
+        if need_rotate {
+            if batch_count > 0u64 {
+                match pevt_flush_batch_bytes(res_owner, live_path, batch.view_of(), flavor) {
+                    .Ok(new_size) => {
+                        cur_size = new_size
+                        written += batch_count
+                        batch.clear()
+                        batch_count = 0u64
+                    },
+                    .Err(msg) => return (written, .Some(msg)),
+                }
+            }
+            match pevt_rotate(res_owner, live_path, max_backups, flavor) {
+                .Ok(()) => {
+                    cur_size = 0u64
+                },
+                .Err(msg) => return (written, .Some(msg)),
+            }
+        }
+        batch.push_str(lines[i])
+        batch_count += 1u64
+    }
+    if batch_count > 0u64 {
+        match pevt_flush_batch_bytes(res_owner, live_path, batch.view_of(), flavor) {
+            .Ok(_) => {
+                written += batch_count
+            },
+            .Err(msg) => return (written, .Some(msg)),
+        }
+    }
+    (written, .None)
+}

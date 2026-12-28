@@ -1,0 +1,218 @@
+/// Unit tests for deferred post-processing marks emitted by `Region3x3`,
+/// native four-block self/above hooks, `flags & 16` suppression, duplicate and
+/// insertion-order preservation, painter change metrics, negative coordinates
+/// and sections, `mark_above_for_post_processing`, and tree/fallen-tree flags.
+/// Pure package tests (`caps: []`).
+namespace xb_worldgen
+
+priv fn fpp_test_region(center_cx: i32, center_cz: i32) -> Region3x3 {
+    let resolver = BlockStateResolver.from_fallback(move WorldgenBlocks.default_fallback())
+    Region3x3.empty(center_cx, center_cz, .Overworld, BIOME_PLAINS, move resolver)
+}
+
+priv fn fpp_collect_marks(chunk: xb_world_core.ChunkColumn) -> Vec<xb_math.BlockPos> {
+    let out: Vec<xb_math.BlockPos> = []
+    if chunk.post_processing.is_empty() {
+        return out
+    }
+    for si in 0u64..chunk.post_processing.len() {
+        for mi in 0u64..chunk.post_processing[si].len() {
+            out.push(xb_world_core.unpack_post_processing_pos(chunk.pos, chunk.min_y, si, chunk.post_processing[si][mi]))
+        }
+    }
+    out
+}
+
+test "region_set_block_marks_four_hooks_and_stays_empty_for_other_blocks" {
+    let r = fpp_test_region(0, 0)
+    let brown = r.resolver.brown_mushroom
+    let red = r.resolver.red_mushroom
+    let soul_sand = r.resolver.blocks.soul_sand
+    let magma = r.resolver.magma_block
+    let stone = r.resolver.blocks.stone
+
+    // Non-hooked writes must never allocate `post_processing`.
+    assert r.set_block(1, 64, 1, stone)
+    assert r.set_block(2, 64, 2, r.resolver.blocks.water)
+    assert !r.chunks[4].has_post_processing()
+
+    // Exact four hooks: self for mushrooms, above for soul_sand and magma_block.
+    assert r.set_block(1, 64, 2, brown)
+    assert r.set_block(2, 64, 2, red)
+    assert r.set_block(3, 64, 2, soul_sand)
+    assert r.set_block(4, 64, 2, magma)
+
+    let marks = fpp_collect_marks(r.chunks[4])
+    assert marks.len() == 4u64
+    assert marks[0] == xb_math.BlockPos.new(1, 64, 2)
+    assert marks[1] == xb_math.BlockPos.new(2, 64, 2)
+    assert marks[2] == xb_math.BlockPos.new(3, 65, 2)
+    assert marks[3] == xb_math.BlockPos.new(4, 65, 2)
+
+    // Above hooks at build ceiling must not mark out-of-bounds Y or panic.
+    let top_y = r.max_y - 1
+    assert r.set_block(5, top_y, 5, magma)
+    assert r.set_block(6, top_y, 5, soul_sand)
+    assert fpp_collect_marks(r.chunks[4]).len() == 4u64
+}
+
+test "region_set_block_preserves_duplicates_without_false_painter_changes_and_honors_flag_16" {
+    let r = fpp_test_region(0, 0)
+    let magma = r.resolver.magma_block
+    let brown = r.resolver.brown_mushroom
+
+    // First write records a real change and one deferred mark at y + 1.
+    assert r.set_block(4, 70, 5, magma)
+    assert r.modified_blocks == 1u64
+    assert r.modified_mask == (1u16 << 4u16)
+    assert r.chunks[4].dirty
+
+    // Reset painter flags, then repeat identical writes. Marks preserve
+    // duplicates and insertion order, while painter metrics report no change.
+    r.chunks[4].dirty = false
+    r.modified_blocks = 0u64
+    r.modified_mask = 0u16
+    assert !r.set_block_with_flags(4, 70, 5, magma, 2)
+    assert r.modified_blocks == 0u64
+    assert r.modified_mask == 0u16
+    assert !r.chunks[4].dirty
+
+    // Bit 16 suppresses post-processing marks on both new and repeated writes.
+    assert !r.set_block_with_flags(4, 70, 5, magma, 16)
+    assert r.set_block_with_flags(6, 70, 5, brown, 19)
+    assert r.chunks[4].get_block(6u64, 70, 5u64) == brown
+
+    // Another unmasked write appends after the two earlier marks in order.
+    assert r.set_block(7, 70, 5, brown)
+    let marks = fpp_collect_marks(r.chunks[4])
+    assert marks.len() == 3u64
+    assert marks[0] == xb_math.BlockPos.new(4, 71, 5)
+    assert marks[1] == xb_math.BlockPos.new(4, 71, 5)
+    assert marks[2] == xb_math.BlockPos.new(7, 70, 5)
+}
+
+test "region_post_processing_handles_negative_coordinates_sections_and_cross_chunk_boundaries" {
+    let r = fpp_test_region(-2, -3)
+    let soul_sand = r.resolver.blocks.soul_sand
+    let red = r.resolver.red_mushroom
+    let stone = r.resolver.blocks.stone
+
+    // Section boundary inside negative chunk (-2, -3): x in [-32, -17], z in [-48, -33].
+    // soul_sand at y = -49 (top of section 0) marks y = -48 (bottom of section 1).
+    assert r.set_block(-32, -49, -48, soul_sand)
+    // red_mushroom at y = -1 (top of section 3).
+    assert r.set_block(-17, -1, -33, red)
+
+    let center_marks = fpp_collect_marks(r.chunks[4])
+    assert center_marks.len() == 2u64
+    assert center_marks[0] == xb_math.BlockPos.new(-32, -48, -48)
+    assert center_marks[1] == xb_math.BlockPos.new(-17, -1, -33)
+    assert r.chunks[4].post_processing[0].is_empty()
+    assert r.chunks[4].post_processing[1].len() == 1u64
+    assert r.chunks[4].post_processing[3].len() == 1u64
+
+    // Neighbor chunk (-3, -4) is slot 0 (dx = -1, dz = -1).
+    assert r.set_block(-33, -64, -49, red)
+    let slot0_marks = fpp_collect_marks(r.chunks[0])
+    assert slot0_marks.len() == 1u64
+    assert slot0_marks[0] == xb_math.BlockPos.new(-33, -64, -49)
+
+    // Out-of-region write/mark is ignored safely.
+    assert !r.set_block(-64, -32, -64, red)
+    assert r.out_of_region_writes == 1u64
+    r.mark_pos_for_post_processing(-64, -32, -64)
+    assert r.out_of_region_writes == 1u64
+
+    // `mark_above_for_post_processing` marks up to 2 contiguous non-air blocks
+    // across a negative section boundary, stopping at air.
+    let _ = r.set_block(-20, -48, -40, stone)
+    let _ = r.set_block(-20, -47, -40, stone)
+    r.mark_above_for_post_processing(-20, -49, -40)
+    // Gap at y = -45 prevents marking stone at y = -44.
+    let _ = r.set_block(-21, -44, -40, stone)
+    r.mark_above_for_post_processing(-21, -46, -40)
+
+    let updated = fpp_collect_marks(r.chunks[4])
+    assert updated.len() == 4u64
+    assert updated[1] == xb_math.BlockPos.new(-20, -48, -40)
+    assert updated[2] == xb_math.BlockPos.new(-20, -47, -40)
+    assert updated[3] == xb_math.BlockPos.new(-17, -1, -33)
+}
+
+test "fallen_tree_marks_above_stump_and_logs_while_tree_and_decorator_writes_suppress_flag_16" {
+    let r = fpp_test_region(0, 0)
+    let int_arena = IntProviderArena.new()
+    let state_arena = StateProviderArena.new()
+    let stone = r.resolver.blocks.stone
+    let magma = r.resolver.magma_block
+    let brown = r.resolver.brown_mushroom
+
+    // Non-air blocks directly above the stump so `mark_above_for_post_processing`
+    // emits marks at y + 1 and y + 2 even though logs themselves have no hook.
+    let _ = r.set_block(4, 65, 4, stone)
+    let _ = r.set_block(4, 66, 4, stone)
+    let trunk_prov = state_arena.push_simple(r.resolver.blocks.oak_log)
+    let len_ip = int_arena.push_const(4)
+    let rng = xb_rng.WorldgenRandom.new(xb_rng.RandomSource.xoroshiro(42i64))
+    assert place_fallen_tree_feature(mut r, xb_math.BlockPos.new(4, 64, 4), trunk_prov, len_ip, int_arena, state_arena, mut rng)
+
+    let marks = fpp_collect_marks(r.chunks[4])
+    assert marks.len() >= 2u64
+    assert marks[0] == xb_math.BlockPos.new(4, 65, 4)
+    assert marks[1] == xb_math.BlockPos.new(4, 66, 4)
+
+    // Tree trunk/leaf/below-trunk/decorator writes pass flags = 19, so even a
+    // hooked state placed via those paths leaves `post_processing` empty.
+    let r2 = fpp_test_region(0, 0)
+    let grass = r2.resolver.blocks.grass_block
+    let _ = r2.set_block(4, 63, 4, grass)
+    let _ = r2.set_block(3, 63, 3, grass)
+    let _ = r2.set_block(5, 63, 3, grass)
+    let hooked_prov = state_arena.push_simple(magma)
+    let leaf_prov = state_arena.push_simple(brown)
+    let decs: Vec<TreeDecoratorDef> = [
+        TreeDecoratorDef { kind: .AlterGround, probability: 1.0f32, provider_idx: hooked_prov },
+    ]
+    let cfg = TreeConfigDef {
+        trunk_provider_idx: hooked_prov,
+        foliage_provider_idx: leaf_prov,
+        below_trunk_provider_idx: hooked_prov,
+        has_root_placer: false,
+        root_provider_idx: hooked_prov,
+        trunk: TrunkPlacerDef {
+            kind: .Straight,
+            base_height: 4,
+            height_rand_a: 0,
+            height_rand_b: 0,
+            extra_int_a: 0,
+            extra_int_b: 0,
+            bend_chance: 0.0f32,
+        },
+        foliage: FoliagePlacerDef {
+            kind: .Blob,
+            radius_ip: int_arena.push_const(2),
+            offset_ip: int_arena.push_const(0),
+            height: 3,
+            crown_height_ip: int_arena.push_const(0),
+            hanging_leaves_chance: 0.0f32,
+            corner_hole_chance: 0.0f32,
+        },
+        decorators: decs,
+        ignore_vines: true,
+    }
+    let rng2 = xb_rng.WorldgenRandom.new(xb_rng.RandomSource.xoroshiro(7i64))
+    assert place_tree_feature(mut r2, xb_math.BlockPos.new(4, 64, 4), cfg, int_arena, state_arena, mut rng2)
+    assert r2.chunks[4].get_block(4u64, 64, 4u64) == magma
+    assert !r2.chunks[4].has_post_processing()
+
+    // Direct `td_apply_tree_decorators` with a hooked provider also suppresses marks.
+    let logs = [xb_math.BlockPos.new(4, 64, 4)]
+    let leaves: Vec<xb_math.BlockPos> = []
+    let rng3 = xb_rng.WorldgenRandom.new(xb_rng.RandomSource.xoroshiro(11i64))
+    let _ = td_apply_tree_decorators(
+        mut r2,
+        [TreeDecoratorDef { kind: .AlterGround, probability: 1.0f32, provider_idx: leaf_prov }],
+        state_arena, logs, leaves, [], mut rng3,
+    )
+    assert !r2.chunks[4].has_post_processing()
+}

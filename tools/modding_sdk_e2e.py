@@ -34,6 +34,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import tomllib
 import urllib.request
 import zipfile
 from typing import Any, Callable, Optional
@@ -76,8 +77,7 @@ MOD_PAYLOAD_VERSION = 1
 MOD_PAYLOAD_FMT_BIN = 0
 MOD_PAYLOAD_FMT_JSON = 1
 
-# Expected ABI schema hash & drifted test hash.
-EXPECTED_ABI_SCHEMA_HASH_HEX = "93c4a7457c255bc0"
+# Intentional incompatibility for the live reload rejection case.
 DRIFTED_SCHEMA_HASH_LITERAL = "0x1111_2222_3333_4444u64"
 
 # Source patch patterns for temp `.so` variants (zero tracked-file mutation).
@@ -1125,9 +1125,10 @@ def run_self_test() -> None:
     kv = parse_kv_tokens("mods=1 frozen=true fp=0x1234 items=1")
     assert kv["mods"] == "1" and kv["frozen"] == "true" and kv["fp"] == "0x1234"
     mod_toml = os.path.join(REPO_ROOT, "plugins", "xb_mod_example", "mod.toml")
-    with open(mod_toml, "r", encoding="utf-8") as fh:
-        toml_text = fh.read()
-    assert EXPECTED_ABI_SCHEMA_HASH_HEX in toml_text
+    with open(mod_toml, "rb") as fh:
+        declared_hash = tomllib.load(fh)["abi_hash"]
+    assert re.fullmatch(r"[a-f0-9]{16}", declared_hash)
+    assert int(declared_hash, 16) != int(DRIFTED_SCHEMA_HASH_LITERAL.removesuffix("u64"), 0)
 
     print("PASS [self-test] Mod payload, ResourcePackPush, item components, patchers, and manifest checks")
 

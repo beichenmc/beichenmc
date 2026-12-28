@@ -25,15 +25,21 @@ priv fn native_ascii_lower(s: str) -> str {
     }
 }
 
-priv fn native_world_kind(world: str) -> u8 {
+pub fn native_resolve_dim(srv: ServerState, world: str) -> Option<xb_survival.SurvivalDim> {
     let lower = native_ascii_lower(world.trim())
-    if lower == "world_nether" || lower == "the_nether" || lower == "nether" || lower == "minecraft:the_nether" {
-        1u8
-    } else if lower == "world_the_end" || lower == "the_end" || lower == "end" || lower == "minecraft:the_end" {
-        2u8
-    } else {
-        0u8
+    if lower.is_empty() {
+        return .None
     }
+    if lower == "world" || lower == "overworld" || lower == "minecraft:overworld" {
+        return .Some(.Overworld)
+    }
+    if lower == "world_nether" || lower == "the_nether" || lower == "nether" || lower == "minecraft:the_nether" {
+        return .Some(.Nether)
+    }
+    if lower == "world_the_end" || lower == "the_end" || lower == "end" || lower == "minecraft:the_end" {
+        return .Some(.TheEnd)
+    }
+    managed_resolve(srv, lower)
 }
 
 pub fn native_world_name_for_dim(dim: xb_survival.SurvivalDim) -> str {
@@ -41,6 +47,19 @@ pub fn native_world_name_for_dim(dim: xb_survival.SurvivalDim) -> str {
         .Overworld => "world",
         .Nether => "world_nether",
         .TheEnd => "world_the_end",
+        .Custom(_) => "",
+    }
+}
+
+pub fn native_world_name_in(srv: ServerState, dim: xb_survival.SurvivalDim) -> str {
+    match dim {
+        .Overworld => "world",
+        .Nether => "world_nether",
+        .TheEnd => "world_the_end",
+        .Custom(code) => match srv.stage10.managed.get_view(code) {
+            .Some(lv) => lv.name.clone(),
+            .None => "",
+        },
     }
 }
 
@@ -106,7 +125,11 @@ pub fn native_broadcast_raw_packet(
     body: [u8],
 ) -> bool needs { xb_net.NetTransport } {
     let filter_world = !world.is_empty()
-    let want_kind = if filter_world { native_world_kind(world) } else { 0u8 }
+    let want_code: u8 = 0u8
+    if filter_world {
+        let .Some(wdim) = native_resolve_dim(srv, world) else { return false }
+        want_code = s8_dim_to_u8(wdim)
+    }
     let buf = std.mem.replace(mut srv.tx_buf, std.bytes.Bytes.new())
     buf.clear()
     xb_compat.encode_varint(packet_id.cast_unsigned(), mut buf)
@@ -119,13 +142,7 @@ pub fn native_broadcast_raw_packet(
         let matches = if !filter_world {
             true
         } else {
-            let pdim = stage10_player_dim(srv.stage10, cid)
-            let pkind: u8 = match pdim {
-                .Overworld => 0u8,
-                .Nether => 1u8,
-                .TheEnd => 2u8,
-            }
-            pkind == want_kind
+            s8_dim_to_u8(stage10_player_dim(srv.stage10, cid)) == want_code
         }
         if matches {
             let _ = send_raw_packet(mut srv, xb_net.ConnId { raw: cid }, buf.view_of())
@@ -142,19 +159,14 @@ pub fn native_get_block_state_if_loaded(
     y: i32,
     z: i32,
 ) -> Option<u32> {
+    let .Some(dim) = native_resolve_dim(srv, world) else { return .None }
+    let code = s8_dim_to_u8(dim)
     let pos = xb_math.BlockPos { x, y, z }
     let cp = pos.chunk_pos()
-    let wk = native_world_kind(world)
-    if wk == 1u8 {
-        if !srv.stage10.nether_world.contains_chunk(cp) { return .None }
-        .Some(srv.stage10.nether_world.get_block(pos))
-    } else if wk == 2u8 {
-        if !srv.stage10.end_world.contains_chunk(cp) { return .None }
-        .Some(srv.stage10.end_world.get_block(pos))
-    } else {
-        if !srv.world.contains_chunk(cp) { return .None }
-        .Some(srv.world.get_block(pos))
+    if !dim_has_chunk(srv, code, cp) {
+        return .None
     }
+    .Some(dim_get_block(srv, code, pos))
 }
 
 pub fn native_set_block_state(
@@ -166,60 +178,71 @@ pub fn native_set_block_state(
     state_id: u32,
     flags: u8,
 ) -> bool needs { std.sys.Fs, xb_net.NetTransport } {
+    let .Some(dim) = native_resolve_dim(srv, world) else { return false }
+    let code = s8_dim_to_u8(dim)
     let pos = xb_math.BlockPos { x, y, z }
     let cp = pos.chunk_pos()
-    let wk = native_world_kind(world)
-    if wk == 1u8 {
-        if !srv.stage10.nether_world.contains_chunk(cp) { return false }
-        srv.stage10.nether_world.set_block_checked(pos, state_id)
-    } else if wk == 2u8 {
-        if !srv.stage10.end_world.contains_chunk(cp) { return false }
-        srv.stage10.end_world.set_block_checked(pos, state_id)
-    } else {
+    if code == 0u8 {
+        let resume = dim_suspend(mut srv)
         ensure_chunk_loaded(mut srv, cp)
         let old = srv.world.get_block(pos)
         let changed = set_block_and_propagate(mut srv, pos, state_id)
         if changed && (flags & 1u8) != 0u8 {
             stage6_on_block_mutated(mut srv, pos, old, state_id)
         }
-        changed || old == state_id
+        dim_resume(mut srv, resume)
+        return changed || old == state_id
     }
+    if !dim_has_chunk(srv, code, cp) {
+        return false
+    }
+    if code == srv.active_dim {
+        let old = srv.world.get_block(pos)
+        let changed = set_block_and_propagate(mut srv, pos, state_id)
+        if changed && (flags & 1u8) != 0u8 {
+            stage6_on_block_mutated(mut srv, pos, old, state_id)
+        }
+        return changed || old == state_id
+    }
+    let resume = dim_suspend(mut srv)
+    let ok = false
+    if dim_enter(mut srv, dim) {
+        let old = srv.world.get_block(pos)
+        let changed = set_block_and_propagate(mut srv, pos, state_id)
+        if changed && (flags & 1u8) != 0u8 {
+            stage6_on_block_mutated(mut srv, pos, old, state_id)
+        }
+        ok = changed || old == state_id
+        dim_leave(mut srv)
+    }
+    dim_resume(mut srv, resume)
+    ok
 }
 
 pub fn native_is_chunk_loaded(srv: ServerState, world: str, cx: i32, cz: i32) -> bool {
-    let cp = xb_math.ChunkPos { x: cx, z: cz }
-    let wk = native_world_kind(world)
-    if wk == 1u8 {
-        srv.stage10.nether_world.contains_chunk(cp)
-    } else if wk == 2u8 {
-        srv.stage10.end_world.contains_chunk(cp)
-    } else {
-        srv.world.contains_chunk(cp)
-    }
+    let .Some(dim) = native_resolve_dim(srv, world) else { return false }
+    dim_has_chunk(srv, s8_dim_to_u8(dim), xb_math.ChunkPos { x: cx, z: cz })
 }
 
 pub fn native_request_chunk(mut srv: ServerState, world: str, cx: i32, cz: i32) -> bool needs { std.sys.Fs, xb_net.NetTransport } {
+    let .Some(dim) = native_resolve_dim(srv, world) else { return false }
+    let code = s8_dim_to_u8(dim)
     let cp = xb_math.ChunkPos { x: cx, z: cz }
-    let wk = native_world_kind(world)
-    if wk == 0u8 {
+    if code == 0u8 {
+        let resume = dim_suspend(mut srv)
         ensure_chunk_loaded(mut srv, cp)
-        true
-    } else {
-        native_is_chunk_loaded(srv, world, cx, cz)
+        dim_resume(mut srv, resume)
+        return true
     }
+    dim_ensure_chunk(mut srv, code, cp)
+    dim_has_chunk(srv, code, cp)
 }
 
 pub fn native_highest_block_y(srv: ServerState, world: str, x: i32, z: i32) -> i32 {
+    let .Some(dim) = native_resolve_dim(srv, world) else { return -64 }
+    let code = s8_dim_to_u8(dim)
     let cp = xb_math.BlockPos { x, y: 0, z }.chunk_pos()
-    let wk = native_world_kind(world)
-    let loaded = if wk == 1u8 {
-        srv.stage10.nether_world.contains_chunk(cp)
-    } else if wk == 2u8 {
-        srv.stage10.end_world.contains_chunk(cp)
-    } else {
-        srv.world.contains_chunk(cp)
-    }
-    if !loaded {
+    if !dim_has_chunk(srv, code, cp) {
         return -64
     }
     loop (y: i32 = 319) {
@@ -227,14 +250,7 @@ pub fn native_highest_block_y(srv: ServerState, world: str, x: i32, z: i32) -> i
             return -64
         }
         let pos = xb_math.BlockPos { x, y, z }
-        let st = if wk == 1u8 {
-            srv.stage10.nether_world.get_block(pos)
-        } else if wk == 2u8 {
-            srv.stage10.end_world.get_block(pos)
-        } else {
-            srv.world.get_block(pos)
-        }
-        if st != 0u32 {
+        if dim_get_block(srv, code, pos) != 0u32 {
             return y
         }
         continue(y - 1)
@@ -376,16 +392,14 @@ pub fn native_set_gamemode(
     eid: i32,
     mode: i32,
 ) -> bool needs { xb_net.NetTransport } {
+    if mode < 0 || mode > 3 {
+        return false
+    }
+    let .Some(gm) = xb_player.GameMode.from_wire_u8(mode.to_u8()) else { return false }
     let .Some(cid) = native_find_conn_by_eid(srv, eid) else { return false }
     let .Some(s) = srv.sessions.remove(cid) else { return false }
-    let gm = xb_player.GameMode.from_wire_u8(mode.to_u8()) ?? xb_player.GameMode.Survival
-    s.vitals.gamemode = gm
-    let conn_id = s.conn_id
+    set_session_game_mode_safe(mut srv, mut s, gm)
     srv.sessions.insert(cid, move s)
-    let _ = send_player_abilities_for_mode(mut srv, conn_id, gm)
-    srv.writer.clear()
-    xb_proto.GameEvent { event: 3u8, param: gm.to_wire_u8().to_f32() }.encode(mut srv.writer)
-    let _ = send_packet_from_writer(mut srv, conn_id, xb_proto.PLAY_CB_GAME_EVENT)
     true
 }
 
@@ -568,7 +582,7 @@ pub fn native_run_command(
         return ""
     }
     let _ = sender_eid
-    let (reply, _stop) = handle_rcon_command(mut srv, clean)
+    let (reply, _stop) = run_server_command(mut srv, clean, false)
     reply
 }
 
@@ -590,17 +604,11 @@ pub fn native_world_time(srv: ServerState) -> i64 {
 }
 
 pub fn native_set_world_time(mut srv: ServerState, time: i64) needs { xb_net.NetTransport } {
-    srv.stage7.world_time.day_time = time
-    let conns = snapshot_play_conns(srv)
-    for i in 0..conns.len() {
-        let _ = send_set_time(
-            mut srv,
-            xb_net.ConnId { raw: conns[i] },
-            srv.stage7.world_time.world_age,
-            srv.stage7.world_time.day_time,
-            srv.stage7.gamerules.do_daylight_cycle,
-        )
+    if srv.stage7.world_time.day_time == time {
+        return
     }
+    srv.stage7.world_time.day_time = time
+    world_climate_broadcast_default_time(mut srv)
 }
 
 pub fn native_item_stack_to_wire_bytes(srv: ServerState, st: xb_menu.ItemStack) -> Vec<u8> {
@@ -653,7 +661,7 @@ pub fn native_item_stack_from_wire_bytes(srv: ServerState, bytes: [u8]) -> xb_me
 
 pub fn native_build_player_dto(srv: ServerState, s: Session) -> xb_native_abi.PlayerDto {
     let dim = stage10_player_dim(srv.stage10, s.conn_id.raw)
-    let world_name = native_world_name_for_dim(dim)
+    let world_name = native_world_name_in(srv, dim)
     let props: Vec<xb_native_abi.ProfilePropertyDto> = Vec.with_capacity(s.properties.len())
     for i in 0..s.properties.len() {
         let p = s.properties[i]
@@ -696,7 +704,7 @@ pub fn native_build_player_dto(srv: ServerState, s: Session) -> xb_native_abi.Pl
         sneaking: s.sneaking,
         sprinting: s.sprinting,
         allow_flight: allow_fly,
-        flying: false,
+        flying: s.flying,
         fly_speed: 0.05f32,
         invulnerable: invuln,
         dead: s.vitals.dead,
@@ -715,7 +723,7 @@ pub fn native_build_player_dto(srv: ServerState, s: Session) -> xb_native_abi.Pl
 
 pub fn native_build_player_tick_dto(srv: ServerState, s: Session) -> xb_native_abi.PlayerTickDto {
     let dim = stage10_player_dim(srv.stage10, s.conn_id.raw)
-    let world_name = native_world_name_for_dim(dim)
+    let world_name = native_world_name_in(srv, dim)
     let gm_wire = s.vitals.gamemode.to_wire_u8().to_i32()
     xb_native_abi.PlayerTickDto {
         eid: s.entity_id,
@@ -742,7 +750,7 @@ pub fn native_build_player_tick_dto(srv: ServerState, s: Session) -> xb_native_a
         sneaking: s.sneaking,
         sprinting: s.sprinting,
         allow_flight: s.vitals.gamemode.allows_flying(),
-        flying: false,
+        flying: s.flying,
         fly_speed: 0.05f32,
         invulnerable: s.vitals.gamemode.is_invulnerable(),
         dead: s.vitals.dead,
@@ -928,7 +936,7 @@ priv fn dispatch_native_block_break(
     }
     let .Some(s) = srv.sessions.get_view(conn_raw) else { return false }
     let dim = stage10_player_dim(srv.stage10, conn_raw)
-    let world_name = native_world_name_for_dim(dim)
+    let world_name = native_world_name_in(srv, dim)
     let state_str = native_format_block_state(srv, old_state)
     let payload = xb_native_abi.encode_native_event(xb_native_abi.NativeEvent.BlockBreak {
         eid: s.entity_id,
@@ -956,7 +964,7 @@ priv fn dispatch_native_block_place(
     }
     let .Some(s) = srv.sessions.get_view(conn_raw) else { return false }
     let dim = stage10_player_dim(srv.stage10, conn_raw)
-    let world_name = native_world_name_for_dim(dim)
+    let world_name = native_world_name_in(srv, dim)
     let state_str = native_format_block_state(srv, state_id)
     let payload = xb_native_abi.encode_native_event(xb_native_abi.NativeEvent.BlockPlace {
         eid: s.entity_id,
@@ -985,7 +993,7 @@ priv fn dispatch_native_block_interact(
     }
     let .Some(s) = srv.sessions.get_view(conn_raw) else { return false }
     let dim = stage10_player_dim(srv.stage10, conn_raw)
-    let world_name = native_world_name_for_dim(dim)
+    let world_name = native_world_name_in(srv, dim)
     let payload = xb_native_abi.encode_native_event(xb_native_abi.NativeEvent.BlockInteract {
         eid: s.entity_id,
         world: world_name,

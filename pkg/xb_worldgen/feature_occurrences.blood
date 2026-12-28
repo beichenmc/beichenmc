@@ -1,0 +1,508 @@
+/// Exact MC 26.4.1 placement implementations for `replace_single_block`,
+/// `fill_layer`, `nether_forest_vegetation`, `single_block_pillar`,
+/// `projected_random_patchy_square`, and `stepped_column_cluster`, mirroring
+/// Rust `worldgen/src/feature/{misc,vegetation}.rs`. Pure package (`caps: []`).
+namespace xb_worldgen
+
+@overflow(wrap)
+priv fn occ_abs_i32(v: i32) -> i32 {
+    if v < 0 { 0 - v } else { v }
+}
+
+/// `ReplaceBlockFeature.place` (`misc.rs::place_replace_single_block`).
+pub fn place_replace_single_block_feature(
+    pack: FeatureDataPack,
+    extra_idx: u32,
+    mut r: Region3x3,
+    origin: xb_math.BlockPos,
+    mut rng: xb_rng.WorldgenRandom,
+) -> bool {
+    let eu = extra_idx.to_u64()
+    if eu >= pack.replace_single_block_extras.len() {
+        return false
+    }
+    if !r.is_in_bounds(origin.x, origin.y, origin.z) {
+        return false
+    }
+    let n = pack.replace_single_block_extras[eu].targets.len()
+    for i in 0u64..n {
+        let target = pack.replace_single_block_extras[eu].targets[i]
+        if target.rule_test_idx.to_u64() >= pack.rule_arena.nodes.len() {
+            continue
+        }
+        let state = r.get_block(origin.x, origin.y, origin.z)
+        if pack.rule_arena.test(target.rule_test_idx, state, origin.y, pack.tags, mut rng) {
+            let _ = r.set_block(origin.x, origin.y, origin.z, target.state_id)
+            break
+        }
+    }
+    true
+}
+
+/// `FillLayerFeature.place` (`misc.rs::place_fill_layer`).
+@overflow(wrap)
+pub fn place_fill_layer_feature(
+    mut r: Region3x3,
+    origin: xb_math.BlockPos,
+    config: FillLayerExtraDef,
+) -> bool {
+    if config.height < 0 {
+        return false
+    }
+    let wy_i64 = r.min_y.to_i64() + config.height.to_i64()
+    if wy_i64 < r.min_y.to_i64() || wy_i64 >= r.max_y.to_i64() {
+        return false
+    }
+    let wy = wy_i64.to_i32()
+    let in_bounds_any = false
+    loop (dx: i32 = 0) {
+        if dx >= 16 { break }
+        loop (dz: i32 = 0) {
+            if dz >= 16 { break }
+            let wx = origin.x + dx
+            let wz = origin.z + dz
+            if r.is_in_bounds(wx, wy, wz) {
+                in_bounds_any = true
+                if r.is_air(wx, wy, wz) {
+                    let _ = r.set_block(wx, wy, wz, config.state)
+                }
+            }
+            continue(dz + 1)
+        }
+        continue(dx + 1)
+    }
+    in_bounds_any
+}
+
+/// `NetherForestVegetationFeature.place` (`vegetation.rs::place_nether_forest_vegetation`).
+@overflow(wrap)
+pub fn place_nether_forest_vegetation_feature(
+    pack: FeatureDataPack,
+    mut r: Region3x3,
+    origin: xb_math.BlockPos,
+    config: NetherForestVegExtraDef,
+    mut rng: xb_rng.WorldgenRandom,
+) -> bool {
+    if config.state_provider_idx.to_u64() >= pack.state_arena.nodes.len() {
+        return false
+    }
+    if config.spread_width <= 0 || config.spread_height <= 0 {
+        return false
+    }
+    let sw_u = config.spread_width.to_u64()
+    if sw_u > 128u64 {
+        return false
+    }
+    if !r.is_in_bounds(origin.x, origin.y, origin.z) {
+        return false
+    }
+    if origin.y < r.min_y + 1 || origin.y >= r.max_y - 1 {
+        return false
+    }
+    let below = r.get_block(origin.x, origin.y - 1, origin.z)
+    let fallback_nylium = below == r.resolver.blocks.crimson_nylium || below == r.resolver.blocks.warped_nylium
+    if !ft_tag_allows(pack.tags, "minecraft:nylium", fallback_nylium, below) {
+        return false
+    }
+    let placed: u64 = 0u64
+    let attempts = sw_u * sw_u
+    for _ in 0u64..attempts {
+        let ox = rng.next_int_bounded(config.spread_width) - rng.next_int_bounded(config.spread_width)
+        let oy = rng.next_int_bounded(config.spread_height) - rng.next_int_bounded(config.spread_height)
+        let oz = rng.next_int_bounded(config.spread_width) - rng.next_int_bounded(config.spread_width)
+        let fx = origin.x + ox
+        let fy = origin.y + oy
+        let fz = origin.z + oz
+        let st_opt = pack.state_arena.get_optional_state_in_region(
+            config.state_provider_idx,
+            pack.pred_arena,
+            pack.tags,
+            r,
+            false,
+            0i64,
+            mut rng,
+            fx,
+            fy,
+            fz,
+        )
+        if st_opt is .Some(st) {
+            if r.is_in_bounds(fx, fy, fz)
+                && r.is_air(fx, fy, fz)
+                && fy > r.min_y
+                && gc_simple_block_can_survive(r, pack.tags, fx, fy, fz, st) {
+                let _ = r.set_block(fx, fy, fz, st)
+                placed += 1u64
+            }
+        }
+    }
+    placed > 0u64
+}
+
+/// `SingleBlockPillarFeature.place` (`vegetation.rs::place_single_block_pillar`).
+@overflow(wrap)
+pub fn place_single_block_pillar_feature(
+    pack: FeatureDataPack,
+    mut r: Region3x3,
+    origin: xb_math.BlockPos,
+    config: SingleBlockPillarExtraDef,
+    mut rng: xb_rng.WorldgenRandom,
+    seed: i64,
+    depth: i32,
+) -> bool {
+    if config.block_provider_idx.to_u64() >= pack.state_arena.nodes.len() {
+        return false
+    }
+    if config.can_replace_pred_idx.to_u64() >= pack.pred_arena.nodes.len() {
+        return false
+    }
+    if config.direction != 0u8 && config.direction != 1u8 {
+        return false
+    }
+    if config.has_cap_feature && config.cap_feature_placed_idx.to_u64() >= pack.placed.len() {
+        return false
+    }
+    if !r.is_in_bounds(origin.x, origin.y, origin.z) {
+        return false
+    }
+    let (dx, dy, dz) = up_dir_step(config.direction)
+    let px = origin.x
+    let py = origin.y
+    let pz = origin.z
+    loop () {
+        if !pack.pred_arena.test(config.can_replace_pred_idx, r, pack.tags, px, py, pz) {
+            break
+        }
+        if !(rng.next_float() < config.chance_to_continue) {
+            break
+        }
+        if py < r.min_y || py >= r.max_y {
+            break
+        }
+        let st_opt = pack.state_arena.get_optional_state_in_region(
+            config.block_provider_idx,
+            pack.pred_arena,
+            pack.tags,
+            r,
+            false,
+            0i64,
+            mut rng,
+            px,
+            py,
+            pz,
+        )
+        if st_opt is .Some(st) {
+            let _ = r.set_block(px, py, pz, st)
+        }
+        px += dx
+        py += dy
+        pz += dz
+        continue()
+    }
+    let (odx, ody, odz) = up_dir_step(up_dir_opp(config.direction))
+    px += odx
+    py += ody
+    pz += odz
+    if config.has_cap_feature {
+        let _ = execute_placed_feature(
+            pack,
+            config.cap_feature_placed_idx,
+            mut r,
+            xb_math.BlockPos.new(px, py, pz),
+            mut rng,
+            seed,
+            true,
+            depth + 1,
+        )
+    }
+    true
+}
+
+/// `ProjectedRandomPatchySquare.place` (`vegetation.rs::place_projected_random_patchy_square`).
+@overflow(wrap)
+pub fn place_projected_random_patchy_square_feature(
+    pack: FeatureDataPack,
+    mut r: Region3x3,
+    origin: xb_math.BlockPos,
+    config: ProjectedPatchySquareExtraDef,
+    mut rng: xb_rng.WorldgenRandom,
+) -> bool {
+    if config.block_provider_idx.to_u64() >= pack.state_arena.nodes.len() {
+        return false
+    }
+    if config.project_through_pred_idx.to_u64() >= pack.pred_arena.nodes.len() {
+        return false
+    }
+    if config.size_ip.to_u64() >= pack.int_arena.nodes.len() {
+        return false
+    }
+    if r.chunk_slot(origin.x, origin.z) < 0 || origin.y < r.min_y || origin.y > r.max_y {
+        return false
+    }
+    let size = pack.int_arena.sample(config.size_ip, mut rng)
+    if size < 0 {
+        return true
+    }
+    let bound_i64 = size.to_i64() * size.to_i64() + 1
+    if size > 256 || bound_i64 > 2147483647 {
+        return false
+    }
+    let bound = bound_i64.to_i32()
+    loop (dx: i32 = -size) {
+        if dx > size { break }
+        loop (dz: i32 = -size) {
+            if dz > size { break }
+            let probability = occ_abs_i32(dx) * occ_abs_i32(dz)
+            if rng.next_int_bounded(bound) < bound - probability {
+                let base_x = origin.x + dx
+                let base_y = origin.y
+                let base_z = origin.z + dz
+                let drop = config.max_projection_height
+                loop () {
+                    let below_y = base_y - 1
+                    if below_y < r.min_y {
+                        break
+                    }
+                    if !pack.pred_arena.test(config.project_through_pred_idx, r, pack.tags, base_x, below_y, base_z) {
+                        break
+                    }
+                    base_y = below_y
+                    drop -= 1
+                    if drop <= 0 {
+                        break
+                    }
+                    continue()
+                }
+                let st_opt = pack.state_arena.get_optional_state_in_region(
+                    config.block_provider_idx,
+                    pack.pred_arena,
+                    pack.tags,
+                    r,
+                    false,
+                    0i64,
+                    mut rng,
+                    base_x,
+                    base_y,
+                    base_z,
+                )
+                if st_opt is .Some(st) {
+                    if r.is_in_bounds(base_x, base_y, base_z) {
+                        let _ = r.set_block(base_x, base_y, base_z, st)
+                    }
+                }
+            }
+            continue(dz + 1)
+        }
+        continue(dx + 1)
+    }
+    true
+}
+
+priv fn occ_stepped_can_place_at(
+    pack: FeatureDataPack,
+    config: SteppedColumnClusterExtraDef,
+    r: Region3x3,
+    x: i32,
+    y: i32,
+    z: i32,
+) -> bool {
+    if !r.is_in_bounds(x, y, z) {
+        return false
+    }
+    if !pack.pred_arena.test(config.can_replace_pred_idx, r, pack.tags, x, y, z) {
+        return false
+    }
+    let below = r.get_block(x, y - 1, z)
+    !r.resolver.is_air(below)
+        && !ft_block_set_matches_state(
+            r,
+            pack.block_sets,
+            pack.block_set_states,
+            pack.tags,
+            config.cannot_place_on_set_idx,
+            below,
+        )
+}
+
+priv fn occ_stepped_find_surface(
+    pack: FeatureDataPack,
+    config: SteppedColumnClusterExtraDef,
+    r: Region3x3,
+    x: i32,
+    start_y: i32,
+    z: i32,
+    limit: i32,
+) -> Option<i32> {
+    let cy = start_y
+    let rem = limit
+    while cy > r.min_y + 1 && rem > 0 {
+        rem -= 1
+        if occ_stepped_can_place_at(pack, config, r, x, cy, z) {
+            return .Some(cy)
+        }
+        cy -= 1
+    }
+    .None
+}
+
+priv fn occ_stepped_find_air(
+    pack: FeatureDataPack,
+    config: SteppedColumnClusterExtraDef,
+    r: Region3x3,
+    x: i32,
+    start_y: i32,
+    z: i32,
+    limit: i32,
+) -> Option<i32> {
+    let cy = start_y
+    let rem = limit
+    let max_y = r.max_y - 1
+    while cy <= max_y && rem > 0 {
+        rem -= 1
+        let st = r.get_block(x, cy, z)
+        if ft_block_set_matches_state(
+            r,
+            pack.block_sets,
+            pack.block_set_states,
+            pack.tags,
+            config.cannot_place_on_set_idx,
+            st,
+        ) {
+            return .None
+        }
+        if r.resolver.is_air(st) {
+            return .Some(cy)
+        }
+        cy += 1
+    }
+    .None
+}
+
+@overflow(wrap)
+priv fn occ_stepped_place_column(
+    pack: FeatureDataPack,
+    config: SteppedColumnClusterExtraDef,
+    mut r: Region3x3,
+    ox: i32,
+    oy: i32,
+    oz: i32,
+    column_height: i32,
+    reach: i32,
+    mut rng: xb_rng.WorldgenRandom,
+) -> bool {
+    let placed_any = false
+    loop (dz: i32 = -reach) {
+        if dz > reach { break }
+        loop (dx: i32 = -reach) {
+            if dx > reach { break }
+            let wx = ox + dx
+            let wz = oz + dz
+            if r.chunk_slot(wx, wz) >= 0 {
+                let step_limit = occ_abs_i32(dx) + occ_abs_i32(dz)
+                let found: Option<i32> = if pack.pred_arena.test(config.can_replace_pred_idx, r, pack.tags, wx, oy, wz) {
+                    occ_stepped_find_surface(pack, config, r, wx, oy, wz, step_limit)
+                } else {
+                    occ_stepped_find_air(pack, config, r, wx, oy, wz, step_limit)
+                }
+                if found is .Some(col_y) {
+                    let blocks_y = column_height - step_limit / 2
+                    let cy = col_y
+                    while blocks_y >= 0 {
+                        if cy < r.min_y || cy >= r.max_y {
+                            break
+                        }
+                        if pack.pred_arena.test(config.can_replace_pred_idx, r, pack.tags, wx, cy, wz) {
+                            let st_opt = pack.state_arena.get_optional_state_in_region(
+                                config.block_provider_idx,
+                                pack.pred_arena,
+                                pack.tags,
+                                r,
+                                false,
+                                0i64,
+                                mut rng,
+                                wx,
+                                cy,
+                                wz,
+                            )
+                            if st_opt is .Some(st) {
+                                let _ = r.set_block(wx, cy, wz, st)
+                                placed_any = true
+                            }
+                            cy += 1
+                        } else {
+                            if !pack.pred_arena.test(config.continue_through_pred_idx, r, pack.tags, wx, cy, wz) {
+                                break
+                            }
+                            cy += 1
+                        }
+                        blocks_y -= 1
+                    }
+                }
+            }
+            continue(dx + 1)
+        }
+        continue(dz + 1)
+    }
+    placed_any
+}
+
+/// `SteppedColumnClusterFeature.place` (`vegetation.rs::place_stepped_column_cluster`).
+@overflow(wrap)
+pub fn place_stepped_column_cluster_feature(
+    pack: FeatureDataPack,
+    mut r: Region3x3,
+    origin: xb_math.BlockPos,
+    config: SteppedColumnClusterExtraDef,
+    mut rng: xb_rng.WorldgenRandom,
+) -> bool {
+    if config.block_provider_idx.to_u64() >= pack.state_arena.nodes.len() {
+        return false
+    }
+    if config.continue_through_pred_idx.to_u64() >= pack.pred_arena.nodes.len() {
+        return false
+    }
+    if config.can_replace_pred_idx.to_u64() >= pack.pred_arena.nodes.len() {
+        return false
+    }
+    if config.cannot_place_on_set_idx.to_u64() >= pack.block_sets.len() {
+        return false
+    }
+    if config.cluster_reach_ip.to_u64() >= pack.int_arena.nodes.len() {
+        return false
+    }
+    if config.column_count_ip.to_u64() >= pack.int_arena.nodes.len() {
+        return false
+    }
+    if config.column_reach_ip.to_u64() >= pack.int_arena.nodes.len() {
+        return false
+    }
+    if config.height_ip.to_u64() >= pack.int_arena.nodes.len() {
+        return false
+    }
+    if !occ_stepped_can_place_at(pack, config, r, origin.x, origin.y, origin.z) {
+        return false
+    }
+    let column_height = pack.int_arena.sample(config.height_ip, mut rng)
+    let cluster_reach = std.num.min(column_height, pack.int_arena.sample(config.cluster_reach_ip, mut rng))
+    let count = pack.int_arena.sample(config.column_count_ip, mut rng)
+    if cluster_reach < 0 || cluster_reach > 64 || count <= 0 || count > 1024 {
+        return false
+    }
+    let placed = false
+    let span = 2 * cluster_reach + 1
+    for _ in 0u64..count.to_u64() {
+        let px = origin.x - cluster_reach + rng.next_int_bounded(span)
+        let py = origin.y + rng.next_int_bounded(1)
+        let pz = origin.z - cluster_reach + rng.next_int_bounded(span)
+        let dist = occ_abs_i32(px - origin.x) + occ_abs_i32(py - origin.y) + occ_abs_i32(pz - origin.z)
+        let blocks_to_place_y = column_height - dist
+        if blocks_to_place_y >= 0 {
+            let reach = pack.int_arena.sample(config.column_reach_ip, mut rng)
+            if reach >= 0 && reach <= 64 {
+                if occ_stepped_place_column(pack, config, mut r, px, py, pz, blocks_to_place_y, reach, mut rng) {
+                    placed = true
+                }
+            }
+        }
+    }
+    placed
+}

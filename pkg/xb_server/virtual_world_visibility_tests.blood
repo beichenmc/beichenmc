@@ -1,0 +1,235 @@
+/// Regression tests for same-dimension custom-world `TeleportWorld` / `TeleportSurface`
+/// chunk-center re-streaming after `WorldEdit` flush and delivered-chunk virtual-player gating.
+/// Note: Intentionally not executed in this edit-only assignment.
+namespace xb_server
+
+test "same-dim custom-world TeleportWorld flushes edits, moves dim_streamer center, delivers arrival chunk, and reveals virtual player" {
+    let (ok, srv) = wet_setup_server()
+    assert ok
+    srv.config.compression_threshold = -1
+    srv.config.view_distance = 3u8
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    let err_seen = false
+    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs, HotLoader.VirtualPlayerMock, xb_net.NetTransport.Loopback(hub_lay) } {
+      try {
+        assert handle_plugin_rcon_command(mut srv, "xload vp1 sim://vp1.so") == .Some("Loaded plugin vp1 from sim://vp1.so")
+        assert managed_create(mut srv, "pvp_bots", "normal", "void", 0i64)
+        let .Some(bots_dim) = managed_resolve(srv, "pvp_bots") else { assert false; return }
+        let code = ml_dim_code(bots_dim)
+        let viewer = join_offline_player(mut srv, hub, "Viewer")
+        send_c2s_empty(hub, viewer, xb_proto.PLAY_SB_PLAYER_LOADED)
+        tv_set_range(mut srv, srv.player_entity_type_id, 4u32)
+        let _ = test_drain_packets(hub, viewer)
+
+        // Enter pvp_bots lobby at chunk (0, 0).
+        apply_plugin_teleport_world(mut srv, viewer.raw, "pvp_bots", 0.5, 65.0, 0.5, 0.0f32, 0.0f32)
+        flush_pending_console_cmds(mut srv)
+        let lobby_cpos = xb_math.ChunkPos.new(0i32, 0i32)
+        let arrival_cpos = xb_math.ChunkPos.new(0i32, 31i32)
+        let bot_cpos = xb_math.ChunkPos.new(0i32, 32i32)
+        assert srv.stage10.dim_streamer.has_chunk_loaded(viewer.raw, lobby_cpos)
+        let _ = test_drain_packets(hub, viewer)
+
+        // Queue arena floor writes in (0, 31) and (0, 32), spawn virtual bot in (0, 32),
+        // then issue a same-dimension TeleportWorld to (0.5, 65.0, 502.5).
+        world_edit_queue(mut srv, "vp1", .Fill {
+            world: "pvp_bots", x1: 0, y1: 64, z1: 502, x2: 0, y2: 64, z2: 502, block: "minecraft:stone",
+        })
+        world_edit_queue(mut srv, "vp1", .Fill {
+            world: "pvp_bots", x1: 0, y1: 64, z1: 521, x2: 0, y2: 64, z2: 521, block: "minecraft:stone",
+        })
+        virtual_apply(mut srv, "vp1", .Spawn {
+            key: "bot", name: "Easy_UHC1", world: "pvp_bots",
+            x: 0.5, y: 65.0, z: 521.5, yaw: 180.0f32, pitch: 0.0f32, health: 20.0f32, listed: true,
+        })
+        let .Some(bot_eid) = vp_entity_id_for(srv, "vp1", "bot") else { assert false; return }
+        apply_plugin_teleport_world(mut srv, viewer.raw, "pvp_bots", 0.5, 65.0, 502.5, 0.0f32, 0.0f32)
+        assert srv.pending_console_cmds.len() == 1u64
+
+        // Bot stays hidden before the destination chunk is delivered.
+        virtual_tick(mut srv)
+        assert !vp_is_watched_by(srv, viewer.raw, bot_eid)
+        let _ = test_drain_packets(hub, viewer)
+
+        flush_pending_console_cmds(mut srv)
+        assert srv.pending_console_cmds.is_empty()
+        assert dim_get_block(srv, code, xb_math.BlockPos.new(0i32, 64i32, 502i32)) == 1u32
+        assert srv.stage10.dim_streamer.has_chunk_loaded(viewer.raw, arrival_cpos)
+        assert !srv.stage10.dim_streamer.has_chunk_loaded(viewer.raw, lobby_cpos)
+        let tp_pkts = test_drain_packets(hub, viewer)
+        assert test_count_pkt(tp_pkts.view_of(), xb_proto.PLAY_CB_RESPAWN) == 0u64
+        assert test_count_pkt(tp_pkts.view_of(), xb_proto.PLAY_CB_SET_CHUNK_CACHE_CENTER) == 1u64
+        assert test_count_pkt(tp_pkts.view_of(), xb_proto.PLAY_CB_LEVEL_CHUNK_WITH_LIGHT) >= 1u64
+
+        for _ in 0..4 {
+            dim_flush_streams(mut srv)
+            srv.tick += 1u64
+            virtual_tick(mut srv)
+        }
+        assert srv.stage10.dim_streamer.has_chunk_loaded(viewer.raw, bot_cpos)
+        assert vp_is_watched_by(srv, viewer.raw, bot_eid)
+        let bot_frames = drain_s2c(hub, viewer)
+        assert tv_has_add_entity(bot_frames.view_of(), bot_eid)?
+      } catch {
+        err => { let _ = err; err_seen = true },
+      }
+    }
+    assert !err_seen
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "non-listed custom-world bot hides PlayerInfo from bystanders and late joiners while keeping owner info before body" {
+    let (ok, srv) = wet_setup_server()
+    assert ok
+    srv.config.compression_threshold = -1
+    srv.config.view_distance = 3u8
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    let err_seen = false
+    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs, HotLoader.VirtualPlayerMock, xb_net.NetTransport.Loopback(hub_lay) } {
+      try {
+        assert handle_plugin_rcon_command(mut srv, "xload vp1 sim://vp1.so") == .Some("Loaded plugin vp1 from sim://vp1.so")
+        assert managed_create(mut srv, "pvp_bots", "normal", "void", 0i64)
+        let owner = join_offline_player(mut srv, hub, "Owner")
+        let bystander = join_offline_player(mut srv, hub, "Bystander")
+        let lobby_watcher = join_offline_player(mut srv, hub, "Lobby")
+        send_c2s_empty(hub, owner, xb_proto.PLAY_SB_PLAYER_LOADED)
+        send_c2s_empty(hub, bystander, xb_proto.PLAY_SB_PLAYER_LOADED)
+        send_c2s_empty(hub, lobby_watcher, xb_proto.PLAY_SB_PLAYER_LOADED)
+        tv_set_range(mut srv, srv.player_entity_type_id, 4u32)
+
+        apply_plugin_teleport_world(mut srv, owner.raw, "pvp_bots", 0.5, 65.0, 0.5, 0.0f32, 0.0f32)
+        apply_plugin_teleport_world(mut srv, lobby_watcher.raw, "pvp_bots", 0.5, 65.0, 0.5, 0.0f32, 0.0f32)
+        flush_pending_console_cmds(mut srv)
+        let _ = test_drain_packets(hub, owner)
+        let _ = test_drain_packets(hub, bystander)
+        let _ = test_drain_packets(hub, lobby_watcher)
+
+        let bot_uuid = vp_uuid_for("vp1", "s0a")
+        let listed_uuid = vp_uuid_for("vp1", "listed_npc")
+        virtual_apply(mut srv, "vp1", .Spawn {
+            key: "s0a", name: "Easy_Sword1", world: "pvp_bots",
+            x: 0.5, y: 65.0, z: 521.5, yaw: 180.0f32, pitch: 0.0f32, health: 20.0f32, listed: false,
+        })
+        virtual_apply(mut srv, "vp1", .Spawn {
+            key: "listed_npc", name: "ArenaHost", world: "pvp_bots",
+            x: 0.5, y: 65.0, z: 521.5, yaw: 180.0f32, pitch: 0.0f32, health: 20.0f32, listed: true,
+        })
+        let .Some(bot_eid) = vp_entity_id_for(srv, "vp1", "s0a") else { assert false; return }
+        let .Some(listed_eid) = vp_entity_id_for(srv, "vp1", "listed_npc") else { assert false; return }
+        apply_plugin_teleport_world(mut srv, owner.raw, "pvp_bots", 0.5, 65.0, 502.5, 0.0f32, 0.0f32)
+
+        // Before arrival chunk delivery, non-listed bot stays hidden from everyone;
+        // legitimately listed actor keeps PlayerInfo visible without spawning an entity.
+        virtual_tick(mut srv)
+        let owner_pre = drain_s2c(hub, owner)
+        let by_pre = drain_s2c(hub, bystander)
+        let lobby_pre = drain_s2c(hub, lobby_watcher)
+        assert vpt_index_of_profile_add(owner_pre.view_of(), bot_uuid)?.is_none()
+        assert vpt_index_of_profile_add(by_pre.view_of(), bot_uuid)?.is_none()
+        assert vpt_index_of_profile_add(lobby_pre.view_of(), bot_uuid)?.is_none()
+        assert vpt_index_of_profile_add(by_pre.view_of(), listed_uuid)?.is_some()
+        assert !tv_has_add_entity(by_pre.view_of(), listed_eid)?
+
+        // Deliver arena chunks to owner only.
+        flush_pending_console_cmds(mut srv)
+        let _ = test_drain_packets(hub, owner)
+        for _ in 0..4 {
+            dim_flush_streams(mut srv)
+            srv.tick += 1u64
+            virtual_tick(mut srv)
+        }
+        assert vp_is_watched_by(srv, owner.raw, bot_eid)
+        assert !vp_is_watched_by(srv, bystander.raw, bot_eid)
+        assert !vp_is_watched_by(srv, lobby_watcher.raw, bot_eid)
+        let owner_frames = drain_s2c(hub, owner)
+        assert tv_bundles_balanced(owner_frames.view_of())?
+        let .Some(owner_pi) = vpt_index_of_profile_add(owner_frames.view_of(), bot_uuid)? else { assert false; return }
+        let .Some(owner_add) = tv_add_index_for(owner_frames.view_of(), bot_eid)? else { assert false; return }
+        assert owner_pi < owner_add
+        let .Some(owner_entry) = vpt_find_profile_add(owner_frames.view_of(), bot_uuid)? else { assert false; return }
+        assert !owner_entry.listed && owner_entry.show_hat
+        let by_after = drain_s2c(hub, bystander)
+        let lobby_after = drain_s2c(hub, lobby_watcher)
+        assert vpt_index_of_profile_add(by_after.view_of(), bot_uuid)?.is_none()
+        assert vpt_index_of_profile_add(lobby_after.view_of(), bot_uuid)?.is_none()
+        assert !tv_has_add_entity(by_after.view_of(), bot_eid)?
+        assert !tv_has_add_entity(lobby_after.view_of(), bot_eid)?
+
+        // Late joiner in Overworld receives listed profile only, never the non-listed bot.
+        // Keep join frames: join_offline_player steps dispatch_plugin_tick -> virtual_tick.
+        let late = join_offline_player(mut srv, hub, "LateJoin")
+        send_c2s_empty(hub, late, xb_proto.PLAY_SB_PLAYER_LOADED)
+        srv.tick += 1u64
+        virtual_tick(mut srv)
+        let late_frames = drain_s2c(hub, late)
+        assert vpt_index_of_profile_add(late_frames.view_of(), bot_uuid)?.is_none()
+        assert !tv_has_add_entity(late_frames.view_of(), bot_eid)?
+        assert vpt_index_of_profile_add(late_frames.view_of(), listed_uuid)?.is_some()
+        assert !tv_has_add_entity(late_frames.view_of(), listed_eid)?
+
+        // Owner leaves arena back to lobby: non-listed bot removes entity before PlayerInfo;
+        // listed actor removes entity only.
+        apply_plugin_teleport_world(mut srv, owner.raw, "pvp_bots", 0.5, 65.0, 0.5, 0.0f32, 0.0f32)
+        flush_pending_console_cmds(mut srv)
+        let _ = test_drain_packets(hub, owner)
+        srv.tick += 1u64
+        virtual_tick(mut srv)
+        let leave_frames = drain_s2c(hub, owner)
+        let .Some(rem_ent) = vpt_index_of_remove_entity(leave_frames.view_of(), bot_eid)? else { assert false; return }
+        let .Some(rem_pi) = vpt_index_of_profile_remove(leave_frames.view_of(), bot_uuid)? else { assert false; return }
+        assert rem_ent < rem_pi
+        assert tv_has_remove_entity(leave_frames.view_of(), listed_eid)?
+        assert vpt_index_of_profile_remove(leave_frames.view_of(), listed_uuid)?.is_none()
+
+        // Steady-state ticks emit no repeated profile or spawn packets.
+        srv.tick += 1u64
+        virtual_tick(mut srv)
+        let quiet = drain_s2c(hub, owner)
+        assert vpt_count_pid(quiet.view_of(), xb_proto.PLAY_CB_PLAYER_INFO_UPDATE)? == 0u64
+        assert vpt_count_pid(quiet.view_of(), xb_proto.PLAY_CB_PLAYER_INFO_REMOVE)? == 0u64
+        assert vpt_count_pid(quiet.view_of(), xb_proto.PLAY_CB_ADD_ENTITY)? == 0u64
+
+        // Re-entering arena replays PlayerInfo before AddEntity for the non-listed bot.
+        apply_plugin_teleport_world(mut srv, owner.raw, "pvp_bots", 0.5, 65.0, 502.5, 0.0f32, 0.0f32)
+        flush_pending_console_cmds(mut srv)
+        let _ = test_drain_packets(hub, owner)
+        for _ in 0..4 {
+            dim_flush_streams(mut srv)
+            srv.tick += 1u64
+            virtual_tick(mut srv)
+        }
+        let replay_frames = drain_s2c(hub, owner)
+        let .Some(rep_pi) = vpt_index_of_profile_add(replay_frames.view_of(), bot_uuid)? else { assert false; return }
+        let .Some(rep_add) = tv_add_index_for(replay_frames.view_of(), bot_eid)? else { assert false; return }
+        assert rep_pi < rep_add
+
+        // Removing actors clears owner cleanly without sending non-listed removes to bystanders.
+        let _ = drain_s2c(hub, bystander)
+        let _ = drain_s2c(hub, lobby_watcher)
+        let _ = drain_s2c(hub, late)
+        virtual_apply(mut srv, "vp1", .Remove { key: "s0a" })
+        virtual_apply(mut srv, "vp1", .Remove { key: "listed_npc" })
+        let owner_rem = drain_s2c(hub, owner)
+        let .Some(o_rem_ent) = vpt_index_of_remove_entity(owner_rem.view_of(), bot_eid)? else { assert false; return }
+        let .Some(o_rem_pi) = vpt_index_of_profile_remove(owner_rem.view_of(), bot_uuid)? else { assert false; return }
+        assert o_rem_ent < o_rem_pi
+        assert vpt_index_of_profile_remove(owner_rem.view_of(), listed_uuid)?.is_some()
+        let by_rem = drain_s2c(hub, bystander)
+        let lobby_rem = drain_s2c(hub, lobby_watcher)
+        let late_rem = drain_s2c(hub, late)
+        assert vpt_index_of_profile_remove(by_rem.view_of(), bot_uuid)?.is_none()
+        assert vpt_index_of_profile_remove(lobby_rem.view_of(), bot_uuid)?.is_none()
+        assert vpt_index_of_profile_remove(late_rem.view_of(), bot_uuid)?.is_none()
+        assert vpt_index_of_profile_remove(by_rem.view_of(), listed_uuid)?.is_some()
+        assert vpt_index_of_profile_remove(late_rem.view_of(), listed_uuid)?.is_some()
+      } catch {
+        err => { let _ = err; err_seen = true },
+      }
+    }
+    assert !err_seen
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}

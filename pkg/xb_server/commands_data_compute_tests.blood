@@ -1,0 +1,48 @@
+namespace xb_server
+
+priv fn dc_test_modify(mut srv: ServerState, tail: str) -> str {
+    let parsed = xb_commands.parse_command("data modify storage test:out $tail") catch { _ => { assert false; return "" } }
+    let .Data(.ModifyStorage { id, path, spec }) = parsed else { assert false; return "" }
+    let ctx = make_rcon_ctx(srv)
+    exec_s7_data_modify_storage(mut srv, id, path, spec, ctx)
+}
+
+test "data compute uses typed operands and refuses invalid sources without writing" {
+    let srv = ServerState.minimal(ServerConfig.default())
+    let result = dc_test_modify(mut srv, "a set compute default integer {type:div,left:-7,right:2}")
+    assert result == "Modified storage test:out"
+    let _ = dc_test_modify(mut srv, "b set compute default float {type:div,left:-7,right:2}")
+    let _ = dc_test_modify(mut srv, "xs append compute default integer {type:add,inputs:[1,2]}")
+    let _ = dc_test_modify(mut srv, "xs insert -2 compute default integer {type:constant,value:9}")
+    let before = s7_data_storage_compound(srv, "test:out")
+    assert before.get_int("a") == .Some(-3)
+    assert before.get_float("b") == .Some(-3.5f32)
+    let .Some(xs) = before.get_list("xs") else { assert false; return }
+    assert xs.items[0] == .Int(9) && xs.items[1] == .Int(3)
+    assert exec_is_reply_failure(dc_test_modify(mut srv, "a set compute default integer {type:constant}"))
+    assert exec_is_reply_failure(dc_test_modify(mut srv, "a set compute default float test:unknown"))
+    assert exec_is_reply_failure(dc_test_modify(mut srv, "a set compute entity @s integer {type:constant,value:8}"))
+    assert exec_is_reply_failure(dc_test_modify(mut srv, "a merge compute default integer {type:constant,value:8}"))
+    assert s7_data_storage_compound(srv, "test:out") == before
+}
+
+test "data string uses UTF-16 indices, including negative offsets and split pairs" {
+    let srv = ServerState.minimal(ServerConfig.default())
+    let _ = dc_test_modify(mut srv, "text set value 'a𝄞b'")
+    let _ = dc_test_modify(mut srv, "middle set string storage test:out text 1 -1")
+    let _ = dc_test_modify(mut srv, "half set string storage test:out text 2 3")
+    let _ = dc_test_modify(mut srv, "words set value ['one','two','three']")
+    let _ = dc_test_modify(mut srv, "letters append string storage test:out words[] 0 1")
+    let _ = dc_test_modify(mut srv, "last set from storage test:out words[]")
+    let invalid = dc_test_modify(mut srv, "text set string storage test:out text -5 1")
+    assert exec_is_reply_failure(invalid)
+    let out = s7_data_storage_compound(srv, "test:out")
+    assert out.get_str("middle") == .Some("𝄞")
+    assert out.get_str("half") == .Some("�")
+    assert out.get_str("text") == .Some("a𝄞b")
+    assert out.get_str("last") == .Some("three")
+    let .Some(letters) = out.get_list("letters") else { assert false; return }
+    assert letters.get_str(0) == .Some("o")
+    assert letters.get_str(1) == .Some("t")
+    assert letters.get_str(2) == .Some("t")
+}

@@ -1,0 +1,831 @@
+/// Regression tests for plugin chest-menu snapshots, batched top-slot writes,
+/// stateful slot diffs, real player-inventory bottoms, bounds, reopen/close and
+/// click validation, driven through the hot guest context emitters and decoded
+/// from the real Loopback wire packets.
+namespace xb_server
+
+priv fn pmw_insert_session(mut srv: ServerState, conn: xb_net.ConnId, name: str) {
+    let s = Session.new(conn, "127.0.0.1:41900")
+    s.phase = .Play
+    s.name = xb_api.own_str(name)
+    s.uuid = xb_proto.Uuid.offline_player(name)
+    s.entity_id = conn.raw.to_i32() + 200
+    s.loaded = true
+    let _ = srv.play_conns.insert(conn.raw)
+    srv.sessions.insert(conn.raw, move s)
+}
+
+priv fn pmw_item(srv: ServerState, name: str, count: u8) -> xb_menu.ItemStack {
+    match new_item_stack_by_name(srv, name, count) {
+        .Some(st) => st,
+        .None => {
+            assert false
+            xb_menu.ItemStack.empty()
+        },
+    }
+}
+
+priv fn pmw_open_screen(pkts: [(i32, Vec<u8>)]) -> Option<xb_proto.OpenScreen> {
+    for i in 0..pkts.len() {
+        let (pid, payload) = pkts[i]
+        if pid == xb_proto.PLAY_CB_OPEN_SCREEN {
+            let res: Option<xb_proto.OpenScreen> = try {
+                let r = xb_proto.PacketReader.new(payload.view_of())
+                .Some(xb_proto.OpenScreen.decode(mut r)?)
+            } catch {
+                err => { let _ = err; .None },
+            }
+            if res is .Some(pkt) {
+                return .Some(move pkt)
+            }
+        }
+    }
+    .None
+}
+
+priv fn pmw_content(pkts: [(i32, Vec<u8>)]) -> Option<xb_proto.ContainerSetContent> {
+    for i in 0..pkts.len() {
+        let (pid, payload) = pkts[i]
+        if pid == xb_proto.PLAY_CB_CONTAINER_SET_CONTENT {
+            let res: Option<xb_proto.ContainerSetContent> = try {
+                let r = xb_proto.PacketReader.new(payload.view_of())
+                .Some(xb_proto.ContainerSetContent.decode(mut r)?)
+            } catch {
+                err => { let _ = err; .None },
+            }
+            if res is .Some(pkt) {
+                return .Some(move pkt)
+            }
+        }
+    }
+    .None
+}
+
+priv fn pmw_close(pkts: [(i32, Vec<u8>)]) -> Option<xb_proto.ContainerClose> {
+    for i in 0..pkts.len() {
+        let (pid, payload) = pkts[i]
+        if pid == xb_proto.PLAY_CB_CONTAINER_CLOSE {
+            let res: Option<xb_proto.ContainerClose> = try {
+                let r = xb_proto.PacketReader.new(payload.view_of())
+                .Some(xb_proto.ContainerClose.decode(mut r)?)
+            } catch {
+                err => { let _ = err; .None },
+            }
+            if res is .Some(pkt) {
+                return .Some(move pkt)
+            }
+        }
+    }
+    .None
+}
+
+priv fn pmw_slots(pkts: [(i32, Vec<u8>)]) -> Vec<xb_proto.ContainerSetSlot> {
+    let out: Vec<xb_proto.ContainerSetSlot> = []
+    for i in 0..pkts.len() {
+        let (pid, payload) = pkts[i]
+        if pid == xb_proto.PLAY_CB_CONTAINER_SET_SLOT {
+            let res: Option<xb_proto.ContainerSetSlot> = try {
+                let r = xb_proto.PacketReader.new(payload.view_of())
+                .Some(xb_proto.ContainerSetSlot.decode(mut r)?)
+            } catch {
+                err => { let _ = err; .None },
+            }
+            if res is .Some(pkt) {
+                out.push(move pkt)
+            }
+        }
+    }
+    out
+}
+
+priv fn pmw_component_bytes(wire: xb_proto.WireItemStack, want_id: i32) -> Option<Vec<u8>> {
+    for i in 0..wire.added.len() {
+        let comp = wire.added[i]
+        if comp.id == want_id && comp.len > 0u64 && comp.offset + comp.len <= wire.payload.len() {
+            let out: Vec<u8> = Vec.with_capacity(comp.len)
+            let j = comp.offset
+            let end = comp.offset + comp.len
+            while j < end {
+                out.push(wire.payload[j])
+                j += 1u64
+            }
+            return .Some(move out)
+        }
+    }
+    .None
+}
+
+priv fn pmw_name_matches(wire: xb_proto.WireItemStack, want_id: i32, want: str) -> bool {
+    match pmw_component_bytes(wire, want_id) {
+        .Some(bytes) => try {
+            let r = xb_proto.PacketReader.new(bytes.view_of())
+            let tag = r.read_nbt_network_tag()?
+            tag is .String(s) && s == want
+        } catch {
+            err => { let _ = err; false },
+        },
+        .None => false,
+    }
+}
+
+priv fn pmw_lore_matches(wire: xb_proto.WireItemStack, a: str, b: str, c: str) -> bool {
+    match pmw_component_bytes(wire, xb_proto.COMP_LORE) {
+        .Some(bytes) => try {
+            let r = xb_proto.PacketReader.new(bytes.view_of())
+            let n = r.read_varint()?
+            let t0 = r.read_nbt_network_tag()?
+            let t1 = r.read_nbt_network_tag()?
+            let t2 = r.read_nbt_network_tag()?
+            let ok0 = t0 is .String(s0) && s0 == a
+            let ok1 = t1 is .String(s1) && s1 == b
+            let ok2 = t2 is .String(s2) && s2 == c
+            n == 3i32 && ok0 && ok1 && ok2
+        } catch {
+            err => { let _ = err; false },
+        },
+        .None => false,
+    }
+}
+
+test "plugin_menu_window batches initial snapshot, diffs, bounds, reopen and close" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        let p1 = xb_net.client_connect(hub, "127.0.0.1:41901")
+        let p2 = xb_net.client_connect(hub, "127.0.0.1:41902")
+        pmw_insert_session(mut srv, p1, "Alice")
+        pmw_insert_session(mut srv, p2, "Bob")
+        let diamond = pmw_item(srv, "minecraft:diamond", 3u8)
+        let bread = pmw_item(srv, "minecraft:bread", 5u8)
+        let arrows = pmw_item(srv, "minecraft:arrow", 7u8)
+        let cursor_stack = pmw_item(srv, "minecraft:golden_apple", 2u8)
+        let diamond_id = diamond.item_id
+        let bread_id = bread.item_id
+        let arrow_id = arrows.item_id
+        let cursor_id = cursor_stack.item_id
+        if srv.sessions.remove(p1.raw) is .Some(s) {
+            s.inventory.slots[9u64] = move diamond
+            s.inventory.slots[13u64] = move bread
+            s.inventory.slots[40u64] = move arrows
+            s.inventory.cursor = move cursor_stack
+            srv.sessions.insert(p1.raw, move s)
+        }
+
+        // Real hot guest emitters: open plus two in-grid button slots, two writes
+        // aimed at the player-inventory bottom (must be rejected).
+        let ctx = xb_api.HotPluginContext.new("menu_plugin")
+        ctx.emit_open_chest_menu(p1.raw, "decide", xb_api.hud_rich("<b><dark_gray>Join <gray>— <gold>Now</gold>"), 1u8)
+        ctx.emit_set_menu_slot(p1.raw, "decide", 2u8, "minecraft:emerald", 1u8, "Join", "Late\n\nLine")
+        ctx.emit_set_menu_slot(p1.raw, "decide", 6u8, "minecraft:ender_eye", 1u8, "", "")
+        ctx.emit_set_menu_slot(p1.raw, "decide", 9u8, "minecraft:stone", 4u8, "", "")
+        ctx.emit_set_menu_slot(p1.raw, "decide", 13u8, "minecraft:stone", 4u8, "", "")
+        apply_plugin_actions(mut srv, ctx.actions.view_of())
+
+        let a1 = test_drain_packets(hub, p1)
+        let b1 = test_drain_packets(hub, p2)
+        assert b1.is_empty()
+        assert test_count_pkt(a1.view_of(), xb_proto.PLAY_CB_OPEN_SCREEN) == 1u64
+        assert test_count_pkt(a1.view_of(), xb_proto.PLAY_CB_CONTAINER_SET_CONTENT) == 1u64
+        assert test_count_pkt(a1.view_of(), xb_proto.PLAY_CB_CONTAINER_SET_SLOT) == 0u64
+        let .Some(open1) = pmw_open_screen(a1.view_of()) else { assert false; return }
+        let open_cid = open1.container_id
+        assert open1.menu_type == 0i32
+        let rich_title = open1.title.to_json()
+        assert rich_title.contains("Join ") && rich_title.contains("Now")
+        assert rich_title.contains("dark_gray") && rich_title.contains("gold")
+        assert rich_title.contains("\"bold\":true")
+        assert !rich_title.contains("xb:") && !rich_title.contains("<b>")
+        assert open_cid > 0i32
+        if pmw_content(a1.view_of()) is .Some(c) {
+            // 9 top slots + the 36-slot real player inventory bottom.
+            assert c.container_id == open_cid
+            assert c.state_id == 1
+            assert c.items.len() == 45u64
+            assert c.items[2].item_id > 0 && c.items[2].count == 1
+            assert pmw_name_matches(c.items[2], xb_proto.COMP_CUSTOM_NAME, "Join")
+            assert pmw_lore_matches(c.items[2], "Late", "", "Line")
+            assert c.items[6].item_id > 0 && c.items[6].count == 1
+            assert c.items[6].added.len() == 0u64
+            assert xb_proto.WireItemStack.is_empty(c.items[0])
+            assert xb_proto.WireItemStack.is_empty(c.items[8])
+            assert c.items[9].item_id.cast_unsigned() == diamond_id && c.items[9].count == 3
+            assert c.items[13].item_id.cast_unsigned() == bread_id && c.items[13].count == 5
+            assert c.items[40].item_id.cast_unsigned() == arrow_id && c.items[40].count == 7
+            assert c.carried.item_id.cast_unsigned() == cursor_id && c.carried.count == 2
+        } else {
+            assert false
+        }
+        if srv.hot_plugins.open_menus.get_view(p1.raw) is .Some(menu1) {
+            assert menu1.container_id == open_cid
+            // Out-of-bounds writes are not stored in the tracked top grid.
+            assert menu1.slots.len() == 2u64
+        } else {
+            assert false
+        }
+        if srv.sessions.get_view(p1.raw) is .Some(sv) {
+            assert sv.inventory.slots[9u64].item_id == diamond_id && sv.inventory.slots[9u64].count == 3
+            assert sv.inventory.slots[13u64].item_id == bread_id && sv.inventory.slots[13u64].count == 5
+            assert sv.inventory.slots[40u64].item_id == arrow_id && sv.inventory.slots[40u64].count == 7
+            assert sv.inventory.cursor.item_id == cursor_id && sv.inventory.cursor.count == 2
+        } else {
+            assert false
+        }
+
+        assert plugin_menu_click_valid(srv, p1.raw, open_cid, 2i16)
+        assert plugin_menu_click_valid(srv, p1.raw, open_cid, 44i16)
+        assert !plugin_menu_click_valid(srv, p1.raw, open_cid, 45i16)
+        assert plugin_menu_click_valid(srv, p1.raw, open_cid, -999i16)
+        assert !plugin_menu_click_valid(srv, p1.raw, open_cid + 100i32, 2i16)
+        assert plugin_menu_click_state_current(srv, p1.raw, open_cid, 1i32)
+        assert !plugin_menu_click_state_current(srv, p1.raw, open_cid, -1i32)
+        assert !plugin_menu_click_state_current(srv, p1.raw, open_cid, 0i32)
+
+        // Later edits emit only changed top-slot diffs, each with a fresh state id.
+        let ctx2 = xb_api.HotPluginContext.new("menu_plugin")
+        ctx2.emit_set_menu_slot(p1.raw, "decide", 2u8, "minecraft:emerald", 1u8, "Join now", "")
+        ctx2.emit_set_menu_slot(p1.raw, "decide", 6u8, "minecraft:air", 0u8, "", "")
+        ctx2.emit_set_menu_slot(p1.raw, "decide", 4u8, "minecraft:stone", 2u8, "", "")
+        ctx2.emit_set_menu_slot(p1.raw, "decide", 4u8, "minecraft:stone", 4u8, "", "")
+        apply_plugin_actions(mut srv, ctx2.actions.view_of())
+        let a2 = test_drain_packets(hub, p1)
+        assert test_drain_packets(hub, p2).is_empty()
+        assert test_count_pkt(a2.view_of(), xb_proto.PLAY_CB_CONTAINER_SET_CONTENT) == 0u64
+        assert test_count_pkt(a2.view_of(), xb_proto.PLAY_CB_CONTAINER_SET_SLOT) == 3u64
+        let diffs = pmw_slots(a2.view_of())
+        assert diffs.len() == 3u64
+        if diffs.len() == 3u64 {
+            assert diffs[0].container_id == open_cid && diffs[0].state_id == 2 && diffs[0].slot == 2i16
+            assert diffs[0].stack.count == 1
+            assert pmw_name_matches(diffs[0].stack, xb_proto.COMP_CUSTOM_NAME, "Join now")
+            assert diffs[1].container_id == open_cid && diffs[1].state_id == 3 && diffs[1].slot == 6i16
+            assert xb_proto.WireItemStack.is_empty(diffs[1].stack)
+            assert diffs[2].container_id == open_cid && diffs[2].state_id == 4 && diffs[2].slot == 4i16
+            assert diffs[2].stack.count == 4
+        }
+        assert !plugin_menu_click_state_current(srv, p1.raw, open_cid, 1i32)
+        assert plugin_menu_click_state_current(srv, p1.raw, open_cid, 4i32)
+        if srv.sessions.get_view(p1.raw) is .Some(sv2) {
+            assert sv2.inventory.slots[9u64].item_id == diamond_id && sv2.inventory.slots[9u64].count == 3
+            assert sv2.inventory.slots[13u64].item_id == bread_id && sv2.inventory.slots[13u64].count == 5
+        }
+
+        // Re-writing the same value produces no packet.
+        let ctx3 = xb_api.HotPluginContext.new("menu_plugin")
+        ctx3.emit_set_menu_slot(p1.raw, "decide", 2u8, "minecraft:emerald", 1u8, "Join now", "")
+        apply_plugin_actions(mut srv, ctx3.actions.view_of())
+        assert test_drain_packets(hub, p1).is_empty()
+
+        // A stale click state resyncs the full open menu for that viewer only.
+        assert plugin_menu_click_state_current(srv, p1.raw, open_cid, 4i32)
+        plugin_menu_handle_click(mut srv, p1.raw, xb_proto.ContainerClick {
+            container_id: open_cid, state_id: 1, slot_num: 2i16, button_num: 0i8,
+            container_input: 0, changed_slots: [], carried_item: .Empty,
+        })
+        let a3 = test_drain_packets(hub, p1)
+        assert test_drain_packets(hub, p2).is_empty()
+        assert test_count_pkt(a3.view_of(), xb_proto.PLAY_CB_CONTAINER_SET_CONTENT) == 1u64
+        if pmw_content(a3.view_of()) is .Some(c3) {
+            assert c3.container_id == open_cid && c3.state_id == 5
+            assert xb_proto.WireItemStack.is_empty(c3.items[6])
+            assert c3.items[4].count == 4
+            assert c3.items[9].item_id.cast_unsigned() == diamond_id && c3.items[9].count == 3
+        } else {
+            assert false
+        }
+        assert !plugin_menu_click_state_current(srv, p1.raw, open_cid, 4i32)
+        assert plugin_menu_click_state_current(srv, p1.raw, open_cid, 5i32)
+
+        // Wrong menu id and out-of-grid writes are ignored without leakage.
+        let ctx4 = xb_api.HotPluginContext.new("menu_plugin")
+        ctx4.emit_set_menu_slot(p1.raw, "wrong", 0u8, "minecraft:stone", 1u8, "", "")
+        ctx4.emit_set_menu_slot(p1.raw, "decide", 30u8, "minecraft:stone", 1u8, "", "")
+        apply_plugin_actions(mut srv, ctx4.actions.view_of())
+        assert test_drain_packets(hub, p1).is_empty()
+        assert test_drain_packets(hub, p2).is_empty()
+
+        // Reopen closes the previous window, opens a fresh id and sends one
+        // state-1 full snapshot for the new 2-row grid.
+        let ctx5 = xb_api.HotPluginContext.new("menu_plugin")
+        ctx5.emit_open_chest_menu(p1.raw, "next", "<b>Next", 2u8)
+        ctx5.emit_set_menu_slot(p1.raw, "next", 0u8, "minecraft:stone", 1u8, "", "")
+        apply_plugin_actions(mut srv, ctx5.actions.view_of())
+        let a5 = test_drain_packets(hub, p1)
+        assert test_drain_packets(hub, p2).is_empty()
+        assert test_count_pkt(a5.view_of(), xb_proto.PLAY_CB_CONTAINER_CLOSE) == 1u64
+        assert test_count_pkt(a5.view_of(), xb_proto.PLAY_CB_OPEN_SCREEN) == 1u64
+        assert test_count_pkt(a5.view_of(), xb_proto.PLAY_CB_CONTAINER_SET_CONTENT) == 1u64
+        assert test_count_pkt(a5.view_of(), xb_proto.PLAY_CB_CONTAINER_SET_SLOT) == 0u64
+        let .Some(closed1) = pmw_close(a5.view_of()) else { assert false; return }
+        assert closed1.container_id == open_cid
+        let .Some(open2) = pmw_open_screen(a5.view_of()) else { assert false; return }
+        assert open2.title.is_plain() && open2.title.text == "<b>Next"
+        let next_cid = open2.container_id
+        assert next_cid != open_cid
+        if pmw_content(a5.view_of()) is .Some(c5) {
+            assert c5.container_id == next_cid && c5.state_id == 1
+            assert c5.items.len() == 54u64
+            assert c5.items[0].item_id > 0 && c5.items[0].count == 1
+            assert c5.items[18].item_id.cast_unsigned() == diamond_id && c5.items[18].count == 3
+            assert c5.items[22].item_id.cast_unsigned() == bread_id && c5.items[22].count == 5
+            assert c5.items[49].item_id.cast_unsigned() == arrow_id && c5.items[49].count == 7
+            assert c5.carried.item_id.cast_unsigned() == cursor_id
+        } else {
+            assert false
+        }
+        assert !plugin_menu_click_valid(srv, p1.raw, open_cid, 2i16)
+        assert plugin_menu_click_valid(srv, p1.raw, next_cid, 0i16)
+        assert !plugin_menu_click_state_current(srv, p1.raw, next_cid, 5i32)
+        assert plugin_menu_click_state_current(srv, p1.raw, next_cid, 1i32)
+
+        // A late packet for the old screen cannot refresh or activate the new one.
+        plugin_menu_handle_click(mut srv, p1.raw, xb_proto.ContainerClick {
+            container_id: open_cid, state_id: 5, slot_num: 2i16, button_num: 1i8,
+            container_input: 0, changed_slots: [], carried_item: .Empty,
+        })
+        assert test_drain_packets(hub, p1).is_empty()
+        assert plugin_menu_click_state_current(srv, p1.raw, next_cid, 1i32)
+
+        // Stale menu-id edit after reopen is dropped.
+        let ctx6 = xb_api.HotPluginContext.new("menu_plugin")
+        ctx6.emit_set_menu_slot(p1.raw, "decide", 1u8, "minecraft:emerald", 1u8, "", "")
+        apply_plugin_actions(mut srv, ctx6.actions.view_of())
+        assert test_drain_packets(hub, p1).is_empty()
+
+        // Close sends ContainerClose and later edits are ignored.
+        let ctx7 = xb_api.HotPluginContext.new("menu_plugin")
+        ctx7.emit_close_menu(p1.raw)
+        apply_plugin_actions(mut srv, ctx7.actions.view_of())
+        let a7 = test_drain_packets(hub, p1)
+        assert test_drain_packets(hub, p2).is_empty()
+        assert test_count_pkt(a7.view_of(), xb_proto.PLAY_CB_CONTAINER_CLOSE) == 1u64
+        if pmw_close(a7.view_of()) is .Some(closed2) {
+            assert closed2.container_id == next_cid
+        } else {
+            assert false
+        }
+        assert !srv.hot_plugins.open_menus.contains(p1.raw)
+        assert !plugin_menu_click_valid(srv, p1.raw, next_cid, 0i16)
+        let ctx8 = xb_api.HotPluginContext.new("menu_plugin")
+        ctx8.emit_set_menu_slot(p1.raw, "next", 0u8, "minecraft:stone", 1u8, "", "")
+        apply_plugin_actions(mut srv, ctx8.actions.view_of())
+        assert test_drain_packets(hub, p1).is_empty()
+        assert test_drain_packets(hub, p2).is_empty()
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "plugin_menu_open_screen_decodes_b_and_c_rich_titles_and_literal_negative" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        let p1 = xb_net.client_connect(hub, "127.0.0.1:41951")
+        pmw_insert_session(mut srv, p1, "Alice")
+
+        // B-style rich gradient title: must decode as styled components without raw markup.
+        let ctx_b = xb_api.HotPluginContext.new("title_b")
+        ctx_b.emit_open_chest_menu(
+            p1.raw,
+            "class_selector",
+            xb_api.hud_rich("<gradient:dark_purple:light_purple>Class Selector"),
+            6u8,
+        )
+        apply_plugin_actions(mut srv, ctx_b.actions.view_of())
+        let pkts_b = test_drain_packets(hub, p1)
+        let .Some(open_b) = pmw_open_screen(pkts_b.view_of()) else { assert false; return }
+        let json_b = open_b.title.to_json()
+        assert !json_b.contains("xb:")
+        assert !json_b.contains("\u{1e}")
+        assert !json_b.contains("<gradient:")
+        assert json_b.contains("\"extra\"")
+        assert json_b.contains("\"color\"")
+
+        // C-style rich bold multi-color title with em-dash.
+        let ctx_c = xb_api.HotPluginContext.new("title_c")
+        ctx_c.emit_open_chest_menu(
+            p1.raw,
+            "pve_structures",
+            xb_api.hud_rich("<b><dark_gray>PvE <gray>— <gold>Structures</gold>"),
+            3u8,
+        )
+        apply_plugin_actions(mut srv, ctx_c.actions.view_of())
+        let pkts_c = test_drain_packets(hub, p1)
+        let .Some(open_c) = pmw_open_screen(pkts_c.view_of()) else { assert false; return }
+        let json_c = open_c.title.to_json()
+        assert json_c.contains("PvE ") && json_c.contains("Structures")
+        assert json_c.contains("dark_gray") && json_c.contains("gold")
+        assert json_c.contains("\"bold\":true")
+        assert !json_c.contains("xb:")
+        assert !json_c.contains("\u{1e}")
+        assert !json_c.contains("<b>")
+
+        // Negative control (C): unmarked title containing tags stays literal plain text.
+        let raw_c = "<b><dark_gray>PvE <gray>— <gold>Structures</gold>"
+        let ctx_neg_c = xb_api.HotPluginContext.new("title_neg_c")
+        ctx_neg_c.emit_open_chest_menu(p1.raw, "pve_literal", raw_c, 3u8)
+        apply_plugin_actions(mut srv, ctx_neg_c.actions.view_of())
+        let pkts_neg_c = test_drain_packets(hub, p1)
+        let .Some(open_neg_c) = pmw_open_screen(pkts_neg_c.view_of()) else { assert false; return }
+        assert open_neg_c.title.is_plain()
+        assert open_neg_c.title.text == raw_c
+        let json_neg_c = open_neg_c.title.to_json()
+        assert !json_neg_c.contains("\"bold\":true")
+        assert !json_neg_c.contains("xb:")
+        assert !json_neg_c.contains("\u{1e}")
+
+        // Negative control (B): unmarked gradient tag stays literal plain text.
+        let raw_b = "<gradient:dark_purple:light_purple>Class Selector"
+        let ctx_neg_b = xb_api.HotPluginContext.new("title_neg_b")
+        ctx_neg_b.emit_open_chest_menu(p1.raw, "class_literal", raw_b, 6u8)
+        apply_plugin_actions(mut srv, ctx_neg_b.actions.view_of())
+        let pkts_neg_b = test_drain_packets(hub, p1)
+        let .Some(open_neg_b) = pmw_open_screen(pkts_neg_b.view_of()) else { assert false; return }
+        assert open_neg_b.title.is_plain()
+        assert open_neg_b.title.text == raw_b
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+priv struct PmwCloseMockState {
+    close_events: u64,
+    emit_close_on_close: bool,
+    reopen_on_close: bool,
+}
+
+priv layer HotLoader.PmwCloseMock(
+    st: std.sync.Shared<std.sync.Mutex<PmwCloseMockState>>,
+): xb_plugins.HotLoader {
+    fn open(_path: str) -> u64 { 971u64 }
+    fn abi_version(_lib: u64) -> u32 { xb_api.HOT_ABI_VERSION }
+    fn resolve_on_event(lib: u64) -> u64 { lib }
+    fn invoke_on_event(_fn_ptr: u64, ctx_handle: u64) -> i32 {
+        if xb_api.handle_abi_probes(ctx_handle) is .Some(ret) { return ret }
+        std.hot.with_box_mut<xb_api.HotPluginContext, i32>(ctx_handle) { mut ctx =>
+            if ctx.event_kind == xb_api.HOT_EVENT_CONTAINER_CLOSE {
+                let (do_close, do_reopen) = std.sync.Shared.with_mutex(st) { mut m =>
+                    m.close_events += 1u64
+                    (m.emit_close_on_close, m.reopen_on_close)
+                }
+                if do_close {
+                    ctx.emit_close_menu(ctx.actor_id)
+                }
+                if do_reopen {
+                    ctx.emit_open_chest_menu(ctx.actor_id, "chest_reopen", "Reopened", 3u8)
+                }
+            }
+            xb_api.HOT_RET_ALLOW
+        }
+    }
+    fn invoke_unguarded(_fn_ptr: u64, _ctx_handle: u64) -> i32 { xb_api.HOT_RET_ALLOW }
+    fn close(_lib: u64) -> i32 { 0i32 }
+    fn last_error() -> str { "" }
+}
+
+priv fn pmw_send_wire_close(
+    hub: std.sync.Shared<std.sync.Mutex<xb_net.LoopbackHub>>,
+    conn: xb_net.ConnId,
+    container_id: i32,
+) {
+    let w = xb_proto.PacketWriter.new()
+    xb_proto.ContainerCloseSb { container_id }.encode(mut w)
+    send_c2s(hub, conn, xb_proto.PLAY_SB_CONTAINER_CLOSE, w)
+}
+
+test "plugin_menu_client_close_does_not_echo_while_server_close_sends_packet" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    let mstate = std.sync.Shared.new_mutex(PmwCloseMockState {
+        close_events: 0u64,
+        emit_close_on_close: true,
+        reopen_on_close: false,
+    })
+    let mlay = mstate.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), HotLoader.PmwCloseMock(mlay) } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        assert srv.hot_plugins.load_plugin("close_test", "pmw_close_mock.so", 0u64, 0u64).is_ok()
+        let p1 = xb_net.client_connect(hub, "127.0.0.1:41952")
+        step_tick(mut srv, .Some(0u64))
+        pmw_insert_session(mut srv, p1, "Alice")
+
+        // 1. Open menu A, send real wire ContainerClose; plugin emits CloseMenu in handler.
+        let ctx_open = xb_api.HotPluginContext.new("close_test")
+        ctx_open.emit_open_chest_menu(p1.raw, "chest_a", "Chest A", 3u8)
+        apply_plugin_actions(mut srv, ctx_open.actions.view_of())
+        let .Some(open_a) = pmw_open_screen(test_drain_packets(hub, p1).view_of()) else { assert false; return }
+        let cid_a = open_a.container_id
+
+        pmw_send_wire_close(hub, p1, cid_a)
+        step_tick(mut srv, .Some(0u64))
+        assert !srv.hot_plugins.open_menus.contains(p1.raw)
+        assert std.sync.Shared.with_mutex(mstate) { m => m.close_events } == 1u64
+        assert test_count_pkt(test_drain_packets(hub, p1).view_of(), xb_proto.PLAY_CB_CONTAINER_CLOSE) == 0u64
+
+        // 2. Duplicate wire ContainerClose for cid_a must not echo or re-fire.
+        pmw_send_wire_close(hub, p1, cid_a)
+        step_tick(mut srv, .Some(0u64))
+        assert std.sync.Shared.with_mutex(mstate) { m => m.close_events } == 1u64
+        assert test_count_pkt(test_drain_packets(hub, p1).view_of(), xb_proto.PLAY_CB_CONTAINER_CLOSE) == 0u64
+
+        // 3. Reopen inside client close handler emits OpenScreen without ContainerClose echo,
+        //    and a delayed duplicate close for the old container ID leaves the reopened menu intact.
+        std.sync.Shared.with_mutex(mstate) { mut m =>
+            m.emit_close_on_close = false
+            m.reopen_on_close = true
+        }
+        let ctx_open2 = xb_api.HotPluginContext.new("close_test")
+        ctx_open2.emit_open_chest_menu(p1.raw, "chest_b", "Chest B", 3u8)
+        apply_plugin_actions(mut srv, ctx_open2.actions.view_of())
+        let .Some(open_b) = pmw_open_screen(test_drain_packets(hub, p1).view_of()) else { assert false; return }
+        let cid_b = open_b.container_id
+
+        pmw_send_wire_close(hub, p1, cid_b)
+        step_tick(mut srv, .Some(0u64))
+        let reopen_pkts = test_drain_packets(hub, p1)
+        assert test_count_pkt(reopen_pkts.view_of(), xb_proto.PLAY_CB_CONTAINER_CLOSE) == 0u64
+        let .Some(open_r) = pmw_open_screen(reopen_pkts.view_of()) else { assert false; return }
+        let cid_r = open_r.container_id
+        assert cid_r != cid_b && srv.hot_plugins.open_menus.contains(p1.raw)
+
+        pmw_send_wire_close(hub, p1, cid_b)
+        step_tick(mut srv, .Some(0u64))
+        assert test_count_pkt(test_drain_packets(hub, p1).view_of(), xb_proto.PLAY_CB_CONTAINER_CLOSE) == 0u64
+        assert srv.hot_plugins.open_menus.contains(p1.raw)
+
+        // 4. Explicit server-initiated close retains ContainerClose with the matching container ID.
+        let ctx_srv_close = xb_api.HotPluginContext.new("close_test")
+        ctx_srv_close.emit_close_menu(p1.raw)
+        apply_plugin_actions(mut srv, ctx_srv_close.actions.view_of())
+        let srv_close_pkts = test_drain_packets(hub, p1)
+        assert test_count_pkt(srv_close_pkts.view_of(), xb_proto.PLAY_CB_CONTAINER_CLOSE) == 1u64
+        let .Some(pkt_r) = pmw_close(srv_close_pkts.view_of()) else { assert false; return }
+        assert pkt_r.container_id == cid_r
+    }
+    std.sync.Shared.release_mutex(move mlay)
+    std.sync.Shared.release_mutex(move mstate)
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "plugin_menu_hopper_readonly_open_slots_click_update_close" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        let p1 = xb_net.client_connect(hub, "127.0.0.1:41961")
+        pmw_insert_session(mut srv, p1, "Alice")
+        let diamond = pmw_item(srv, "minecraft:diamond", 3u8)
+        let arrow = pmw_item(srv, "minecraft:arrow", 7u8)
+        let diamond_id = diamond.item_id
+        let arrow_id = arrow.item_id
+        if srv.sessions.remove(p1.raw) is .Some(s) {
+            s.inventory.slots[9u64] = move diamond
+            s.inventory.slots[44u64] = move arrow
+            srv.sessions.insert(p1.raw, move s)
+        }
+
+        // Layout invariants: sentinel selects 5-slot hopper; 5 stays 5-row chest; 0 clamps to 1-row chest.
+        assert plugin_menu_is_hopper(PLUGIN_MENU_ROWS_HOPPER)
+        assert plugin_menu_rows_valid(PLUGIN_MENU_ROWS_HOPPER)
+        assert plugin_menu_top_slots(PLUGIN_MENU_ROWS_HOPPER) == 5u64
+        assert plugin_menu_screen_type(PLUGIN_MENU_ROWS_HOPPER) == MENU_TYPE_HOPPER
+        assert !plugin_menu_is_hopper(5u8)
+        assert plugin_menu_top_slots(5u8) == 45u64
+        assert plugin_menu_screen_type(5u8) == 4i32
+        assert !plugin_menu_is_hopper(0u8)
+        assert plugin_menu_top_slots(0u8) == 9u64
+        assert plugin_menu_screen_type(0u8) == 0i32
+
+        // Open read-only 5-slot hopper via typed SDK helper reusing OpenChestMenu.
+        let ctx = xb_api.HotPluginContext.new("hopper_ro")
+        ctx.emit_open_hopper_menu(p1.raw, "team_inv", "Team Hopper")
+        ctx.emit_set_menu_slot(p1.raw, "team_inv", 0u8, "minecraft:emerald", 1u8, "Slot0", "")
+        ctx.emit_set_menu_slot(p1.raw, "team_inv", 4u8, "minecraft:gold_ingot", 2u8, "Slot4", "")
+        // Slot 5 is player inventory start inside a hopper and must be rejected.
+        ctx.emit_set_menu_slot(p1.raw, "team_inv", 5u8, "minecraft:stone", 4u8, "", "")
+        apply_plugin_actions(mut srv, ctx.actions.view_of())
+
+        let pkts1 = test_drain_packets(hub, p1)
+        assert test_count_pkt(pkts1.view_of(), xb_proto.PLAY_CB_OPEN_SCREEN) == 1u64
+        assert test_count_pkt(pkts1.view_of(), xb_proto.PLAY_CB_CONTAINER_SET_CONTENT) == 1u64
+        assert test_count_pkt(pkts1.view_of(), xb_proto.PLAY_CB_CONTAINER_SET_SLOT) == 0u64
+        let .Some(open_h) = pmw_open_screen(pkts1.view_of()) else { assert false; return }
+        let cid = open_h.container_id
+        assert open_h.menu_type == MENU_TYPE_HOPPER
+        if pmw_content(pkts1.view_of()) is .Some(c) {
+            assert c.container_id == cid && c.state_id == 1
+            // 5 hopper top slots + 36 player inventory slots = 41.
+            assert c.items.len() == 41u64
+            assert c.items[0].count == 1
+            assert pmw_name_matches(c.items[0], xb_proto.COMP_CUSTOM_NAME, "Slot0")
+            assert xb_proto.WireItemStack.is_empty(c.items[2])
+            assert c.items[4].count == 2
+            assert c.items[5].item_id.cast_unsigned() == diamond_id && c.items[5].count == 3
+            assert c.items[40].item_id.cast_unsigned() == arrow_id && c.items[40].count == 7
+        } else {
+            assert false
+        }
+
+        assert plugin_menu_click_valid(srv, p1.raw, cid, 0i16)
+        assert plugin_menu_click_valid(srv, p1.raw, cid, 4i16)
+        assert plugin_menu_click_valid(srv, p1.raw, cid, 40i16)
+        assert !plugin_menu_click_valid(srv, p1.raw, cid, 41i16)
+        assert plugin_menu_click_valid(srv, p1.raw, cid, -999i16)
+
+        // Diff update on hopper slot 2 advances state id cleanly.
+        let ctx_upd = xb_api.HotPluginContext.new("hopper_ro")
+        ctx_upd.emit_set_menu_slot(p1.raw, "team_inv", 2u8, "minecraft:stone", 3u8, "", "")
+        apply_plugin_actions(mut srv, ctx_upd.actions.view_of())
+        let pkts_upd = test_drain_packets(hub, p1)
+        let diffs = pmw_slots(pkts_upd.view_of())
+        assert diffs.len() == 1u64
+        if diffs.len() == 1u64 {
+            assert diffs[0].container_id == cid && diffs[0].state_id == 2 && diffs[0].slot == 2i16
+            assert diffs[0].stack.count == 3
+        }
+
+        // Read-only click resyncs the 41-slot snapshot without altering player inventory.
+        plugin_menu_handle_click(mut srv, p1.raw, xb_proto.ContainerClick {
+            container_id: cid, state_id: 2, slot_num: 0i16, button_num: 0i8,
+            container_input: 0, changed_slots: [], carried_item: .Empty,
+        })
+        let pkts_click = test_drain_packets(hub, p1)
+        if pmw_content(pkts_click.view_of()) is .Some(cc) {
+            assert cc.container_id == cid && cc.state_id == 3 && cc.items.len() == 41u64
+            assert cc.items[5].item_id.cast_unsigned() == diamond_id && cc.items[5].count == 3
+        } else {
+            assert false
+        }
+
+        // Reopen as a 5-row chest verifies chest path is retained and distinct from hopper.
+        let ctx_ch = xb_api.HotPluginContext.new("hopper_ro")
+        ctx_ch.emit_open_chest_menu(p1.raw, "five_rows", "Five Rows", 5u8)
+        apply_plugin_actions(mut srv, ctx_ch.actions.view_of())
+        let pkts_ch = test_drain_packets(hub, p1)
+        assert test_count_pkt(pkts_ch.view_of(), xb_proto.PLAY_CB_CONTAINER_CLOSE) == 1u64
+        let .Some(open_ch) = pmw_open_screen(pkts_ch.view_of()) else { assert false; return }
+        assert open_ch.menu_type == 4i32
+        if pmw_content(pkts_ch.view_of()) is .Some(cch) {
+            assert cch.items.len() == 81u64
+        } else {
+            assert false
+        }
+
+        // Close cleans up.
+        let ctx_close = xb_api.HotPluginContext.new("hopper_ro")
+        ctx_close.emit_close_menu(p1.raw)
+        apply_plugin_actions(mut srv, ctx_close.actions.view_of())
+        let pkts_close = test_drain_packets(hub, p1)
+        assert test_count_pkt(pkts_close.view_of(), xb_proto.PLAY_CB_CONTAINER_CLOSE) == 1u64
+        assert !srv.hot_plugins.open_menus.contains(p1.raw)
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+priv struct PmwHopperMockState {
+    click_events: u64,
+    close_events: u64,
+}
+
+priv layer HotLoader.PmwHopperEditorMock(
+    st: std.sync.Shared<std.sync.Mutex<PmwHopperMockState>>,
+): xb_plugins.HotLoader {
+    fn open(_path: str) -> u64 { 972u64 }
+    fn abi_version(_lib: u64) -> u32 { xb_api.HOT_ABI_VERSION }
+    fn resolve_on_event(lib: u64) -> u64 { lib }
+    fn invoke_on_event(_fn_ptr: u64, ctx_handle: u64) -> i32 {
+        if xb_api.handle_abi_probes(ctx_handle) is .Some(ret) { return ret }
+        std.hot.with_box_mut<xb_api.HotPluginContext, i32>(ctx_handle) { ctx =>
+            if ctx.event_kind == xb_api.HOT_EVENT_CONTAINER_CLICK {
+                std.sync.Shared.with_mutex(st) { mut m =>
+                    m.click_events += 1u64
+                }
+            } else if ctx.event_kind == xb_api.HOT_EVENT_CONTAINER_CLOSE {
+                std.sync.Shared.with_mutex(st) { mut m =>
+                    m.close_events += 1u64
+                }
+            }
+            xb_api.HOT_RET_ALLOW
+        }
+    }
+    fn invoke_unguarded(_fn_ptr: u64, _ctx_handle: u64) -> i32 { xb_api.HOT_RET_ALLOW }
+    fn close(_lib: u64) -> i32 { 0i32 }
+    fn last_error() -> str { "" }
+}
+
+test "plugin_menu_hopper_editable_slots_click_update_close" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    let mstate = std.sync.Shared.new_mutex(PmwHopperMockState {
+        click_events: 0u64,
+        close_events: 0u64,
+    })
+    let mlay = mstate.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), HotLoader.PmwHopperEditorMock(mlay) } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        assert srv.hot_plugins.load_plugin("hopper_ed", "pmw_hopper_mock.so", 0u64, 0u64).is_ok()
+        let p1 = xb_net.client_connect(hub, "127.0.0.1:41962")
+        pmw_insert_session(mut srv, p1, "Alice")
+
+        // Open a 5-slot editable hopper with slot 4 locked through real action dispatch.
+        let ctx = xb_api.HotPluginContext.new("hopper_ed")
+        ctx.emit_open_editable_hopper_menu(p1.raw, "team_hopper_ed", "Team Inventory", 16u64, "ui_action")
+        ctx.emit_set_menu_slot(p1.raw, "team_hopper_ed", 4u8, "minecraft:barrier", 1u8, "Locked", "")
+        ctx.emit_set_menu_stack(p1.raw, "team_hopper_ed", 0u8, "minecraft:diamond|2|")
+        // Out-of-bounds write into slot 5 (player inventory block) must be ignored.
+        ctx.emit_set_menu_stack(p1.raw, "team_hopper_ed", 5u8, "minecraft:stone|1|")
+        apply_plugin_actions(mut srv, ctx.actions.view_of())
+
+        let pkts1 = test_drain_packets(hub, p1)
+        let .Some(open1) = pmw_open_screen(pkts1.view_of()) else { assert false; return }
+        let cid = open1.container_id
+        assert open1.menu_type == MENU_TYPE_HOPPER
+        if pmw_content(pkts1.view_of()) is .Some(c1) {
+            assert c1.items.len() == 41u64
+            assert c1.items[0].count == 2
+            assert c1.items[4].count == 1
+            assert pmw_name_matches(c1.items[4], xb_proto.COMP_CUSTOM_NAME, "Locked")
+        } else {
+            assert false
+        }
+
+        // Shift-click / pickup on unlocked hopper slot 0 moves the stack onto the cursor.
+        plugin_editor_click(mut srv, p1.raw, xb_proto.ContainerClick {
+            container_id: cid, state_id: 1, slot_num: 0i16, button_num: 0i8,
+            container_input: 0, changed_slots: [], carried_item: .Empty,
+        })
+        let _ = test_drain_packets(hub, p1)
+        if srv.sessions.get_view(p1.raw) is .Some(s1) {
+            assert s1.inventory.cursor.count == 2
+        } else {
+            assert false
+        }
+        if srv.plugin_editors.get_view(p1.raw) is .Some(ed1) {
+            assert xb_menu.is_empty(ed1.top[0])
+        } else {
+            assert false
+        }
+
+        // Place carried stack into player inventory slot 9 (hopper wire slot 5).
+        let state_after_pick = match srv.menu_remote.get_view(p1.raw) {
+            .Some(r) => r.state_id,
+            .None => -1i32,
+        }
+        plugin_editor_click(mut srv, p1.raw, xb_proto.ContainerClick {
+            container_id: cid, state_id: state_after_pick, slot_num: 5i16, button_num: 0i8,
+            container_input: 0, changed_slots: [], carried_item: .Empty,
+        })
+        let _ = test_drain_packets(hub, p1)
+        if srv.sessions.get_view(p1.raw) is .Some(s2) {
+            assert xb_menu.is_empty(s2.inventory.cursor)
+            assert s2.inventory.slots[9u64].count == 2
+        } else {
+            assert false
+        }
+
+        // Clicking locked slot 4 leaves it intact and resyncs the 41-slot window.
+        let state_after_place = match srv.menu_remote.get_view(p1.raw) {
+            .Some(r) => r.state_id,
+            .None => -1i32,
+        }
+        plugin_editor_click(mut srv, p1.raw, xb_proto.ContainerClick {
+            container_id: cid, state_id: state_after_place, slot_num: 4i16, button_num: 0i8,
+            container_input: 0, changed_slots: [], carried_item: .Empty,
+        })
+        let pkts_lock = test_drain_packets(hub, p1)
+        if pmw_content(pkts_lock.view_of()) is .Some(cl) {
+            assert cl.items.len() == 41u64
+            assert cl.items[4].count == 1
+        } else {
+            assert false
+        }
+
+        // Update unlocked hopper slot 2 via typed SetMenuStack dispatch and emit diff.
+        let upd_ctx = xb_api.HotPluginContext.new("hopper_ed")
+        upd_ctx.emit_set_menu_stack(p1.raw, "team_hopper_ed", 2u8, "minecraft:gold_ingot|5|")
+        apply_plugin_actions(mut srv, upd_ctx.actions.view_of())
+        let diffs = pmw_slots(test_drain_packets(hub, p1).view_of())
+        assert diffs.len() == 1u64
+        if diffs.len() == 1u64 {
+            assert diffs[0].slot == 2i16 && diffs[0].stack.count == 5
+        }
+
+        // Close via real action dispatch cleans up editor and open menu.
+        let close_ctx = xb_api.HotPluginContext.new("hopper_ed")
+        close_ctx.emit_close_menu(p1.raw)
+        apply_plugin_actions(mut srv, close_ctx.actions.view_of())
+        let pkts_close = test_drain_packets(hub, p1)
+        assert test_count_pkt(pkts_close.view_of(), xb_proto.PLAY_CB_CONTAINER_CLOSE) == 1u64
+        assert !srv.hot_plugins.open_menus.contains(p1.raw)
+        assert !srv.plugin_editors.contains(p1.raw)
+        let (clicks, closes) = std.sync.Shared.with_mutex(mstate) { m => (m.click_events, m.close_events) }
+        assert clicks == 3u64 && closes == 1u64
+    }
+    std.sync.Shared.release_mutex(move mlay)
+    std.sync.Shared.release_mutex(move mstate)
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}

@@ -1,0 +1,716 @@
+/// Regression tests for command-driven player equipment mutation and
+/// observer `SetEquipment` diff-only wire sync.
+namespace xb_server
+
+@derive(Copy)
+priv struct PeqEntry {
+    slot: u8,
+    count: i32,
+    item_id: i32,
+}
+
+priv struct PeqPacket {
+    entity_id: i32,
+    entries: Vec<PeqEntry>,
+}
+
+priv fn peq_read_varint(buf: [u8], mut pos: u64) -> Option<i32> {
+    let val: u32 = 0u32
+    let shift: u32 = 0u32
+    loop {
+        if pos >= buf.len() || shift >= 35u32 {
+            return .None
+        }
+        let b = buf[pos]
+        pos += 1u64
+        if shift == 28u32 && (b & 0xf0u8) != 0u8 {
+            return .None
+        }
+        val = val | ((b & 0x7fu8).to_u32() << shift)
+        if (b & 0x80u8) == 0u8 {
+            return .Some(val.cast_signed())
+        }
+        shift += 7u32
+    }
+}
+
+priv fn peq_decode_set_equipment(frame: [u8]) -> Option<PeqPacket> {
+    let pos: u64 = 0u64
+    let .Some(pid) = peq_read_varint(frame, mut pos) else { return .None }
+    if pid != xb_proto.PLAY_CB_SET_EQUIPMENT {
+        return .None
+    }
+    let .Some(entity_id) = peq_read_varint(frame, mut pos) else { return .None }
+    let entries: Vec<PeqEntry> = []
+    loop {
+        if pos >= frame.len() {
+            return .None
+        }
+        let raw_slot = frame[pos]
+        pos += 1u64
+        let has_more = (raw_slot & 0x80u8) != 0u8
+        let slot = raw_slot & 0x7fu8
+        let .Some(count) = peq_read_varint(frame, mut pos) else { return .None }
+        if count == 0 {
+            entries.push(PeqEntry { slot, count: 0, item_id: 0 })
+        } else {
+            let .Some(item_id) = peq_read_varint(frame, mut pos) else { return .None }
+            let .Some(added_n) = peq_read_varint(frame, mut pos) else { return .None }
+            let .Some(removed_n) = peq_read_varint(frame, mut pos) else { return .None }
+            if added_n != 0 || removed_n != 0 {
+                return .None
+            }
+            entries.push(PeqEntry { slot, count, item_id })
+        }
+        if !has_more {
+            break
+        }
+    }
+    .Some(PeqPacket { entity_id, entries })
+}
+
+priv fn peq_join(
+    mut srv: ServerState,
+    hub: std.sync.Shared<std.sync.Mutex<xb_net.LoopbackHub>>,
+    name: str,
+) -> xb_net.ConnId needs { std.sys.Fs, xb_net.NetTransport, xb_plugins.HotLoader } {
+    let id = xb_net.client_connect(hub, "127.0.0.1:45000")
+    process_io_once(mut srv, .Some(0u64))
+    let s = Session.new(id, "127.0.0.1:45000")
+    s.uuid = xb_proto.Uuid.offline_player(name)
+    s.name = name.clone()
+    s.phase = .Configuration
+    s.config_sent_finish = true
+    srv.sessions.insert(id.raw, move s)
+    let w = xb_proto.PacketWriter.new()
+    w.write_varint(xb_proto.CONFIG_SB_FINISH_CONFIGURATION)
+    xb_net.client_send_raw_frame(hub, id, w.view_of())
+    step_tick(mut srv, .Some(0u64))
+    id
+}
+
+priv fn peq_send_chunk_ack(
+    hub: std.sync.Shared<std.sync.Mutex<xb_net.LoopbackHub>>,
+    id: xb_net.ConnId,
+    desired: f32,
+) {
+    let w = xb_proto.PacketWriter.new()
+    w.write_varint(xb_proto.PLAY_SB_CHUNK_BATCH_RECEIVED)
+    xb_proto.ChunkBatchReceived { desired_chunks_per_tick: desired }.encode(mut w)
+    xb_net.client_send_raw_frame(hub, id, w.view_of())
+}
+
+priv fn peq_drain_equipment(
+    hub: std.sync.Shared<std.sync.Mutex<xb_net.LoopbackHub>>,
+    id: xb_net.ConnId,
+) -> Vec<PeqPacket> {
+    let out: Vec<PeqPacket> = []
+    loop {
+        let .Some(frame) = xb_net.client_recv_frame(hub, id) else { break }
+        if peq_decode_set_equipment(frame.view_of()) is .Some(pkt) {
+            out.push(move pkt)
+        }
+    }
+    out
+}
+
+priv fn peq_filter_entity(pkts: [PeqPacket], eid: i32) -> Vec<PeqPacket> {
+    let out: Vec<PeqPacket> = []
+    for i in 0..pkts.len() {
+        if pkts[i].entity_id == eid {
+            let copied: Vec<PeqEntry> = Vec.with_capacity(pkts[i].entries.len())
+            for j in 0..pkts[i].entries.len() {
+                copied.push(pkts[i].entries[j])
+            }
+            out.push(PeqPacket { entity_id: eid, entries: move copied })
+        }
+    }
+    out
+}
+
+priv fn peq_entity_id(srv: ServerState, conn_raw: u64) -> i32 {
+    match srv.sessions.get_view(conn_raw) {
+        .Some(s) => s.entity_id,
+        .None => -1,
+    }
+}
+
+priv fn peq_pair_players(
+    mut srv: ServerState,
+    hub: std.sync.Shared<std.sync.Mutex<xb_net.LoopbackHub>>,
+    alice: xb_net.ConnId,
+    bob: xb_net.ConnId,
+    alice_eid: i32,
+) needs { std.sys.Fs, xb_net.NetTransport, xb_plugins.HotLoader } {
+    peq_send_chunk_ack(hub, alice, 64.0f32)
+    peq_send_chunk_ack(hub, bob, 64.0f32)
+    for _ in 0..10u32 {
+        step_tick(mut srv, .Some(0u64))
+        let _ = peq_drain_equipment(hub, alice)
+        let _ = peq_drain_equipment(hub, bob)
+        if tr_is_tracked(srv, bob.raw, alice_eid) {
+            break
+        }
+    }
+    assert tr_is_tracked(srv, bob.raw, alice_eid)
+}
+
+priv fn peq_set_player_z(mut srv: ServerState, conn_raw: u64, z: f64) {
+    if srv.sessions.remove(conn_raw) is .Some(s) {
+        s.z = z
+        s.last_tick_z = z
+        sync_session_to_entity_table(mut srv, s)
+        srv.sessions.insert(conn_raw, move s)
+    }
+}
+
+test "give into empty held slot syncs mainhand to observer once" {
+    let cfg = ServerConfig.default()
+    cfg.compression_threshold = -1
+    cfg.view_distance = 2u8
+    let srv = ServerState.minimal(move cfg)
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let lay = hub.share()
+
+    provide { std.sys.MemFs, xb_plugins.HotLoader.Noop, xb_net.NetTransport.Loopback(lay) } {
+        let alice = peq_join(mut srv, hub, "Alice")
+        let bob = peq_join(mut srv, hub, "Bob")
+        let alice_eid = peq_entity_id(srv, alice.raw)
+        assert alice_eid >= 0
+        peq_pair_players(mut srv, hub, alice, bob, alice_eid)
+
+        let res = handle_stage7_command(mut srv, "give Alice minecraft:diamond_sword 1", .None)
+        if res is .Some((reply, _)) {
+            assert reply.starts_with("Gave 1 ")
+        } else {
+            assert false
+        }
+        let sword_id: i32 = 0
+        if srv.sessions.get_view(alice.raw) is .Some(s) {
+            let sel = xb_menu.selected_slot_index(s.inventory)
+            assert !xb_menu.is_empty(s.inventory.slots[sel])
+            sword_id = s.inventory.slots[sel].item_id.cast_signed()
+        } else {
+            assert false
+        }
+        assert sword_id > 0
+
+        step_tick(mut srv, .Some(0u64))
+        let bob_pkts = peq_filter_entity(peq_drain_equipment(hub, bob).view_of(), alice_eid)
+        let alice_pkts = peq_filter_entity(peq_drain_equipment(hub, alice).view_of(), alice_eid)
+        assert bob_pkts.len() == 1u64
+        assert bob_pkts[0].entries.len() == 1u64
+        assert bob_pkts[0].entries[0].slot == xb_proto.EQUIP_MAIN_HAND
+        assert bob_pkts[0].entries[0].count == 1
+        assert bob_pkts[0].entries[0].item_id == sword_id
+        assert alice_pkts.is_empty()
+
+        step_tick(mut srv, .Some(0u64))
+        let dup_pkts = peq_filter_entity(peq_drain_equipment(hub, bob).view_of(), alice_eid)
+        assert dup_pkts.is_empty()
+    }
+
+    std.sync.Shared.release_mutex(move lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "give into non-held slot does not emit observer equipment packet" {
+    let cfg = ServerConfig.default()
+    cfg.compression_threshold = -1
+    cfg.view_distance = 2u8
+    let srv = ServerState.minimal(move cfg)
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let lay = hub.share()
+
+    provide { std.sys.MemFs, xb_plugins.HotLoader.Noop, xb_net.NetTransport.Loopback(lay) } {
+        let alice = peq_join(mut srv, hub, "Alice")
+        let bob = peq_join(mut srv, hub, "Bob")
+        let alice_eid = peq_entity_id(srv, alice.raw)
+        peq_pair_players(mut srv, hub, alice, bob, alice_eid)
+
+        let _ = handle_stage7_command(mut srv, "give Alice minecraft:diamond_sword 1", .None)
+        step_tick(mut srv, .Some(0u64))
+        let first_pkts = peq_filter_entity(peq_drain_equipment(hub, bob).view_of(), alice_eid)
+        let _ = peq_drain_equipment(hub, alice)
+        assert first_pkts.len() == 1u64
+
+        let _ = handle_stage7_command(mut srv, "give Alice minecraft:diamond_sword 1", .None)
+        if srv.sessions.get_view(alice.raw) is .Some(s) {
+            assert !xb_menu.is_empty(s.inventory.slots[xb_menu.SLOT_HOTBAR_START + 1u64])
+        } else {
+            assert false
+        }
+        step_tick(mut srv, .Some(0u64))
+        let second_pkts = peq_filter_entity(peq_drain_equipment(hub, bob).view_of(), alice_eid)
+        assert second_pkts.is_empty()
+    }
+
+    std.sync.Shared.release_mutex(move lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "give while untracked pairs observer with held item without duplicate" {
+    let cfg = ServerConfig.default()
+    cfg.compression_threshold = -1
+    cfg.view_distance = 2u8
+    let srv = ServerState.minimal(move cfg)
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let lay = hub.share()
+
+    provide { std.sys.MemFs, xb_plugins.HotLoader.Noop, xb_net.NetTransport.Loopback(lay) } {
+        let alice = peq_join(mut srv, hub, "Alice")
+        let bob = peq_join(mut srv, hub, "Bob")
+        let alice_eid = peq_entity_id(srv, alice.raw)
+        peq_pair_players(mut srv, hub, alice, bob, alice_eid)
+
+        // Move Bob beyond entity tracking range (32 blocks for view_distance = 2)
+        // while keeping chunk (0, 0) within his 2-chunk window.
+        peq_set_player_z(mut srv, bob.raw, 40.5)
+        tr_reconcile_all_now(mut srv)
+        let _ = peq_drain_equipment(hub, bob)
+        assert !tr_is_tracked(srv, bob.raw, alice_eid)
+
+        // Leave a stale dirty bit behind to verify untracked sync clears it before re-pairing.
+        eq_mark_dirty(mut srv, alice.raw, 1u8)
+        let _ = handle_stage7_command(mut srv, "give Alice minecraft:diamond_sword 1", .None)
+        let sword_id: i32 = 0
+        if srv.sessions.get_view(alice.raw) is .Some(s) {
+            let sel = xb_menu.selected_slot_index(s.inventory)
+            assert !xb_menu.is_empty(s.inventory.slots[sel])
+            sword_id = s.inventory.slots[sel].item_id.cast_signed()
+        } else {
+            assert false
+        }
+        let out_of_range_pkts = peq_filter_entity(peq_drain_equipment(hub, bob).view_of(), alice_eid)
+        assert out_of_range_pkts.is_empty()
+
+        peq_set_player_z(mut srv, bob.raw, 2.5)
+        tr_reconcile_all_now(mut srv)
+        assert tr_is_tracked(srv, bob.raw, alice_eid)
+        let spawn_pkts = peq_filter_entity(peq_drain_equipment(hub, bob).view_of(), alice_eid)
+        assert spawn_pkts.len() == 1u64
+        let saw_main = false
+        for i in 0..spawn_pkts[0].entries.len() {
+            let e = spawn_pkts[0].entries[i]
+            if e.slot == xb_proto.EQUIP_MAIN_HAND && e.count == 1 && e.item_id == sword_id {
+                saw_main = true
+            }
+        }
+        assert saw_main
+
+        step_tick(mut srv, .Some(0u64))
+        let dup_pkts = peq_filter_entity(peq_drain_equipment(hub, bob).view_of(), alice_eid)
+        assert dup_pkts.is_empty()
+    }
+
+    std.sync.Shared.release_mutex(move lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "clear held item syncs only changed equipment slot to observer" {
+    let cfg = ServerConfig.default()
+    cfg.compression_threshold = -1
+    cfg.view_distance = 2u8
+    let srv = ServerState.minimal(move cfg)
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let lay = hub.share()
+
+    provide { std.sys.MemFs, xb_plugins.HotLoader.Noop, xb_net.NetTransport.Loopback(lay) } {
+        let alice = peq_join(mut srv, hub, "Alice")
+        let bob = peq_join(mut srv, hub, "Bob")
+        let alice_eid = peq_entity_id(srv, alice.raw)
+        peq_pair_players(mut srv, hub, alice, bob, alice_eid)
+
+        let _ = handle_stage7_command(mut srv, "give Alice minecraft:diamond_sword 1", .None)
+        if srv.sessions.remove(alice.raw) is .Some(s) {
+            s.inventory.slots[xb_menu.SLOT_OFFHAND] = xb_menu.ItemStack.new(xb_menu.FALLBACK_SHIELD, 1u8, 1u8)
+            broadcast_player_equipment_slot(mut srv, s, xb_menu.SLOT_OFFHAND)
+            srv.sessions.insert(alice.raw, move s)
+        } else {
+            assert false
+        }
+        step_tick(mut srv, .Some(0u64))
+        let _ = peq_drain_equipment(hub, bob)
+        let _ = peq_drain_equipment(hub, alice)
+
+        let _ = handle_stage7_command(mut srv, "clear Alice minecraft:diamond_sword", .None)
+        if srv.sessions.get_view(alice.raw) is .Some(s) {
+            let sel = xb_menu.selected_slot_index(s.inventory)
+            assert xb_menu.is_empty(s.inventory.slots[sel])
+            assert !xb_menu.is_empty(s.inventory.slots[xb_menu.SLOT_OFFHAND])
+        } else {
+            assert false
+        }
+
+        step_tick(mut srv, .Some(0u64))
+        let clr_pkts = peq_filter_entity(peq_drain_equipment(hub, bob).view_of(), alice_eid)
+        assert clr_pkts.len() == 1u64
+        assert clr_pkts[0].entries.len() == 1u64
+        assert clr_pkts[0].entries[0].slot == xb_proto.EQUIP_MAIN_HAND
+        assert clr_pkts[0].entries[0].count == 0
+    }
+
+    std.sync.Shared.release_mutex(move lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "give in solo play emits zero equipment packets and keeps dirty mask clear" {
+    let cfg = ServerConfig.default()
+    cfg.compression_threshold = -1
+    cfg.view_distance = 2u8
+    let srv = ServerState.minimal(move cfg)
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let lay = hub.share()
+
+    provide { std.sys.MemFs, xb_plugins.HotLoader.Noop, xb_net.NetTransport.Loopback(lay) } {
+        let alice = peq_join(mut srv, hub, "Alice")
+        let _ = peq_drain_equipment(hub, alice)
+        assert srv.play_conns.len() == 1u64
+
+        let _ = handle_stage7_command(mut srv, "give Alice minecraft:diamond_sword 1", .None)
+        if srv.sessions.get_view(alice.raw) is .Some(s) {
+            let sel = xb_menu.selected_slot_index(s.inventory)
+            assert !xb_menu.is_empty(s.inventory.slots[sel])
+        } else {
+            assert false
+        }
+        if srv.menu_remote.get_view(alice.raw) is .Some(r) {
+            assert r.dirty_equip_mask == 0u8
+        }
+
+        step_tick(mut srv, .Some(0u64))
+        let pkts = peq_drain_equipment(hub, alice)
+        assert pkts.is_empty()
+    }
+
+    std.sync.Shared.release_mutex(move lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "give white_bed with max_stack_size=9 inserts nine and handles merge and overflow" {
+    let cfg = ServerConfig.default()
+    cfg.compression_threshold = -1
+    cfg.view_distance = 2u8
+    let srv = ServerState.minimal(move cfg)
+    let items_json = """
+    {"items":[{"id":0,"name":"minecraft:air","class":"AirItem","max_stack_size":64,"components":"{}"},{"id":1,"name":"minecraft:stone","class":"BlockItem","max_stack_size":64,"components":"{}"},{"id":2,"name":"minecraft:white_bed","class":"BedItem","max_stack_size":1,"components":"{}"}]}
+    """
+    let ireg_opt: Option<xb_data.ItemRegistry> = try {
+        .Some(xb_data.ItemRegistry.parse(std.bytes.of_str(items_json).view_of(), "mem:items.json")?)
+    } catch {
+        err => { let _ = err; .None },
+    }
+    let .Some(ireg) = move ireg_opt else { assert false; return }
+    srv.item_components = load_item_components(ireg)
+    srv.item_registry = .Some(move ireg)
+
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let lay = hub.share()
+
+    provide { std.sys.MemFs, xb_plugins.HotLoader.Noop, xb_net.NetTransport.Loopback(lay) } {
+        let alice = peq_join(mut srv, hub, "Alice")
+
+        // Exact insert: white_bed has prototype max_stack_size=1, patch raises it to 9.
+        let res1 = handle_stage7_command(mut srv, "give Alice white_bed[max_stack_size=9] 9", .None)
+        if res1 is .Some((reply, _)) {
+            assert reply.starts_with("Gave 9 ")
+        } else {
+            assert false
+        }
+        if srv.sessions.get_view(alice.raw) is .Some(s) {
+            let bed_count: u64 = 0u64
+            let bed_slots: u64 = 0u64
+            for i in xb_menu.SLOT_MAIN_START..=xb_menu.SLOT_HOTBAR_END {
+                if s.inventory.slots[i].item_id == 2u32 {
+                    bed_count += s.inventory.slots[i].count.to_u64()
+                    bed_slots += 1u64
+                    assert s.inventory.slots[i].max_stack == 9u8
+                }
+            }
+            assert bed_count == 9u64
+            assert bed_slots == 1u64
+        } else {
+            assert false
+        }
+
+        // Merge control: seed hotbar slot 36 with 5/9 white_bed, give 9 -> 9 + 5 = 14 across 2 slots.
+        if srv.sessions.remove(alice.raw) is .Some(s) {
+            for i in xb_menu.SLOT_MAIN_START..=xb_menu.SLOT_HOTBAR_END {
+                s.inventory.slots[i] = xb_menu.ItemStack.empty()
+            }
+            if s7_parse_item_spec(srv, "white_bed[max_stack_size=9]", 5u32) is .Some(seed) {
+                assert seed.count == 5u8 && seed.max_stack == 9u8
+                s.inventory.slots[xb_menu.SLOT_HOTBAR_START] = move seed
+            } else {
+                assert false
+            }
+            srv.sessions.insert(alice.raw, move s)
+        } else {
+            assert false
+        }
+        let res2 = handle_stage7_command(mut srv, "give Alice white_bed[max_stack_size=9] 9", .None)
+        if res2 is .Some((reply, _)) {
+            assert reply.starts_with("Gave 9 ")
+        } else {
+            assert false
+        }
+        if srv.sessions.get_view(alice.raw) is .Some(s) {
+            assert s.inventory.slots[xb_menu.SLOT_HOTBAR_START].item_id == 2u32
+            assert s.inventory.slots[xb_menu.SLOT_HOTBAR_START].count == 9u8
+            assert s.inventory.slots[xb_menu.SLOT_HOTBAR_START + 1u64].item_id == 2u32
+            assert s.inventory.slots[xb_menu.SLOT_HOTBAR_START + 1u64].count == 5u8
+        } else {
+            assert false
+        }
+
+        // Advance one tick so transient inventory-delivered drops from res1/res2 expire.
+        step_tick(mut srv, .Some(0u64))
+        assert srv.ground_stacks.is_empty()
+
+        // Overflow control: fill all other slots with stone, leave 5/9 white_bed in slot 36,
+        // give 9 -> slot 36 fills to 9 and the remaining 5 are dropped (never lost).
+        if srv.sessions.remove(alice.raw) is .Some(s) {
+            for i in xb_menu.SLOT_MAIN_START..=xb_menu.SLOT_HOTBAR_END {
+                if i == xb_menu.SLOT_HOTBAR_START {
+                    if s7_parse_item_spec(srv, "white_bed[max_stack_size=9]", 5u32) is .Some(seed) {
+                        s.inventory.slots[i] = move seed
+                    } else {
+                        assert false
+                    }
+                } else {
+                    s.inventory.slots[i] = xb_menu.ItemStack.new(1u32, 64u8, 64u8)
+                }
+            }
+            srv.sessions.insert(alice.raw, move s)
+        } else {
+            assert false
+        }
+        let drops_before = srv.ground_stacks.len()
+        let res3 = handle_stage7_command(mut srv, "give Alice white_bed[max_stack_size=9] 9", .None)
+        if res3 is .Some((reply, _)) {
+            assert reply.starts_with("Gave 9 ")
+        } else {
+            assert false
+        }
+        if srv.sessions.get_view(alice.raw) is .Some(s) {
+            assert s.inventory.slots[xb_menu.SLOT_HOTBAR_START].item_id == 2u32
+            assert s.inventory.slots[xb_menu.SLOT_HOTBAR_START].count == 9u8
+        } else {
+            assert false
+        }
+        assert srv.ground_stacks.len() == drops_before + 1u64
+        let dropped_beds: u64 = 0u64
+        let gkeys = srv.ground_stacks.keys_view()
+        for gi in 0u64..gkeys.len() {
+            if !give_is_transient_drop(srv, gkeys[gi]) {
+                if srv.ground_stacks.get_view(gkeys[gi]) is .Some(drop) {
+                    if drop.item_id == 2u32 {
+                        assert drop.max_stack == 9u8
+                        dropped_beds += drop.count.to_u64()
+                    }
+                }
+            }
+        }
+        assert dropped_beds == 5u64
+    }
+
+    std.sync.Shared.release_mutex(move lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+priv fn peq_drain_entity_wire(
+    hub: std.sync.Shared<std.sync.Mutex<xb_net.LoopbackHub>>,
+    id: xb_net.ConnId,
+) -> (Vec<i32>, Vec<i32>) {
+    let added: Vec<i32> = []
+    let removed: Vec<i32> = []
+    loop {
+        let .Some(frame) = xb_net.client_recv_frame(hub, id) else { break }
+        let buf = frame.view_of()
+        let pos: u64 = 0u64
+        if peq_read_varint(buf, mut pos) is .Some(pid) {
+            if pid == xb_proto.PLAY_CB_ADD_ENTITY {
+                if peq_read_varint(buf, mut pos) is .Some(eid) {
+                    added.push(eid)
+                }
+            } else if pid == xb_proto.PLAY_CB_REMOVE_ENTITIES {
+                if peq_read_varint(buf, mut pos) is .Some(n) {
+                    for _ in 0i32..n {
+                        if peq_read_varint(buf, mut pos) is .Some(eid) {
+                            removed.push(eid)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    (added, removed)
+}
+
+priv fn peq_count_item_in_inv(srv: ServerState, conn_raw: u64, item_id: u32) -> (u64, u64) {
+    let total: u64 = 0u64
+    let slots: u64 = 0u64
+    if srv.sessions.get_view(conn_raw) is .Some(s) {
+        for i in xb_menu.SLOT_MAIN_START..=xb_menu.SLOT_HOTBAR_END {
+            if s.inventory.slots[i].item_id == item_id {
+                total += s.inventory.slots[i].count.to_u64()
+                slots += 1u64
+            }
+        }
+    }
+    (slots, total)
+}
+
+priv fn peq_clear_player_inv(mut srv: ServerState, conn_raw: u64) {
+    if srv.sessions.remove(conn_raw) is .Some(s) {
+        for i in xb_menu.SLOT_MAIN_START..=xb_menu.SLOT_HOTBAR_END {
+            s.inventory.slots[i] = xb_menu.ItemStack.empty()
+        }
+        srv.sessions.insert(conn_raw, move s)
+    }
+}
+
+priv fn peq_clear_all_drops(mut srv: ServerState) needs { xb_net.NetTransport } {
+    let eids: Vec<i32> = []
+    {
+        let gkeys = srv.ground_stacks.keys_view()
+        for i in 0u64..gkeys.len() {
+            eids.push(gkeys[i])
+        }
+    }
+    for i in 0u64..eids.len() {
+        let eid = eids[i]
+        if srv.entities.slot_by_entity_id(eid) is .Some(slot) {
+            if srv.entities.handle_of_slot(slot) is .Some(h) {
+                let _ = srv.entities.despawn(h)
+                srv.spatial.remove(slot)
+            }
+        }
+        let _ = srv.ground_stacks.remove(eid)
+        give_clear_item_target(mut srv, eid)
+        srv.tracker.forget_entity(eid)
+        tr_remove_entity(mut srv, eid)
+        tr_forget_item(mut srv, eid)
+    }
+}
+
+test "give enforces 100-stack cap pre-mutation and emits transient delivery pairs to both viewers" {
+    let cfg = ServerConfig.default()
+    cfg.compression_threshold = -1
+    cfg.view_distance = 2u8
+    let srv = ServerState.minimal(move cfg)
+    let items_json = """
+    {"items":[{"id":0,"name":"minecraft:air","class":"AirItem","max_stack_size":64,"components":"{}"},{"id":1,"name":"minecraft:white_bed","class":"BedItem","max_stack_size":1,"components":"{}"}]}
+    """
+    let ireg_opt: Option<xb_data.ItemRegistry> = try {
+        .Some(xb_data.ItemRegistry.parse(std.bytes.of_str(items_json).view_of(), "mem:items.json")?)
+    } catch {
+        err => { let _ = err; .None },
+    }
+    let .Some(ireg) = move ireg_opt else { assert false; return }
+    srv.item_components = load_item_components(ireg)
+    srv.item_registry = .Some(move ireg)
+
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let lay = hub.share()
+
+    provide { std.sys.MemFs, xb_plugins.HotLoader.Noop, xb_net.NetTransport.Loopback(lay) } {
+        let alice = peq_join(mut srv, hub, "Alice")
+        let bob = peq_join(mut srv, hub, "Bob")
+        let alice_eid = peq_entity_id(srv, alice.raw)
+        peq_pair_players(mut srv, hub, alice, bob, alice_eid)
+        // Keep observer Bob within entity tracking range but outside item pickup radius.
+        peq_set_player_z(mut srv, bob.raw, 4.5)
+        tr_reconcile_all_now(mut srv)
+        let _ = peq_drain_entity_wire(hub, alice)
+        let _ = peq_drain_entity_wire(hub, bob)
+
+        // Over-limit controls: plain 101, max2 201, max9 901 must reject pre-mutation.
+        let rej_cases: Vec<(str, str)> = [
+            ("give Alice white_bed 101", "100"),
+            ("give Alice white_bed[max_stack_size=2] 201", "200"),
+            ("give Alice minecraft:white_bed[minecraft:max_stack_size=9] 901", "900"),
+        ]
+        for ci in 0u64..rej_cases.len() {
+            let (cmd, expected_max) = rej_cases[ci]
+            let res = handle_stage7_command(mut srv, cmd, .None)
+            if res is .Some((reply, _)) {
+                assert reply.contains(expected_max)
+            } else {
+                assert false
+            }
+            let (slots, total) = peq_count_item_in_inv(srv, alice.raw, 1u32)
+            assert slots == 0u64 && total == 0u64
+            assert srv.ground_stacks.is_empty()
+            let (aa, ar) = peq_drain_entity_wire(hub, alice)
+            let (ba, br) = peq_drain_entity_wire(hub, bob)
+            assert aa.is_empty() && ar.is_empty() && ba.is_empty() && br.is_empty()
+        }
+
+        // Single 9-stack: 1 transient add/remove pair on both target and observer, no duplication.
+        if handle_stage7_command(mut srv, "give Alice white_bed[max_stack_size=9] 9", .None) is .Some((reply, _)) {
+            assert reply.starts_with("Gave 9 ")
+        } else {
+            assert false
+        }
+        let (s_one, t_one) = peq_count_item_in_inv(srv, alice.raw, 1u32)
+        assert s_one == 1u64 && t_one == 9u64
+        let (a_add1, _) = peq_drain_entity_wire(hub, alice)
+        let (b_add1, _) = peq_drain_entity_wire(hub, bob)
+        assert a_add1.len() == 1u64 && b_add1.len() == 1u64
+        assert srv.ground_stacks.len() == 1u64
+        assert give_is_transient_drop(srv, a_add1[0])
+        step_tick(mut srv, .Some(0u64))
+        let (_, a_rem1) = peq_drain_entity_wire(hub, alice)
+        let (_, b_rem1) = peq_drain_entity_wire(hub, bob)
+        assert a_rem1.len() == 1u64 && b_rem1.len() == 1u64
+        assert srv.ground_stacks.is_empty()
+        let (s_after, t_after) = peq_count_item_in_inv(srv, alice.raw, 1u32)
+        assert s_after == 1u64 && t_after == 9u64
+
+        // Exact-cap controls: 100 (plain), 200 (max 2), 900 (max 9).
+        let cap_cases: Vec<(str, u64)> = [
+            ("give Alice white_bed 100", 36u64),
+            ("give Alice white_bed[max_stack_size=2] 200", 72u64),
+            ("give Alice white_bed[minecraft:max_stack_size=9] 900", 324u64),
+        ]
+        for ci in 0u64..cap_cases.len() {
+            peq_clear_player_inv(mut srv, alice.raw)
+            peq_clear_all_drops(mut srv)
+            let _ = peq_drain_entity_wire(hub, alice)
+            let _ = peq_drain_entity_wire(hub, bob)
+            let (cmd, expected_inv_total) = cap_cases[ci]
+            if handle_stage7_command(mut srv, cmd, .None) is .Some((reply, _)) {
+                assert reply.starts_with("Gave ")
+            } else {
+                assert false
+            }
+            let (inv_slots, inv_total) = peq_count_item_in_inv(srv, alice.raw, 1u32)
+            assert inv_slots == 36u64 && inv_total == expected_inv_total
+            let (a_add, _) = peq_drain_entity_wire(hub, alice)
+            let (b_add, _) = peq_drain_entity_wire(hub, bob)
+            assert a_add.len() == 100u64 && b_add.len() == 100u64
+            let persistent_cnt: u64 = 0u64
+            let transient_cnt: u64 = 0u64
+            let gkeys = srv.ground_stacks.keys_view()
+            for gi in 0u64..gkeys.len() {
+                if give_is_transient_drop(srv, gkeys[gi]) {
+                    transient_cnt += 1u64
+                } else {
+                    persistent_cnt += 1u64
+                }
+            }
+            assert transient_cnt == 36u64 && persistent_cnt == 64u64
+            step_tick(mut srv, .Some(0u64))
+            let (_, a_rem) = peq_drain_entity_wire(hub, alice)
+            let (_, b_rem) = peq_drain_entity_wire(hub, bob)
+            assert a_rem.len() == 36u64 && b_rem.len() == 36u64
+            assert srv.ground_stacks.len() == 64u64
+            let (bob_slots, bob_total) = peq_count_item_in_inv(srv, bob.raw, 1u32)
+            assert bob_slots == 0u64 && bob_total == 0u64
+        }
+    }
+
+    std.sync.Shared.release_mutex(move lay)
+    std.sync.Shared.release_mutex(move hub)
+}

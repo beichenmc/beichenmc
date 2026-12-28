@@ -1,0 +1,786 @@
+/// BungeeCord / Velocity plugin-message channel (`bungeecord:main` / `BungeeCord`)
+/// handling backend S2C messages and replying/forwarding in the C2S direction.
+namespace xb_proxy_core
+
+pub const BUNGEECORD_CHANNEL: str = "bungeecord:main"
+pub const MAX_BUNGEE_PAYLOAD: u64 = 32767
+
+priv fn read_java_utf(mut r: xb_via.Reader) -> Option<str> {
+    let len = r.read_u16()?.to_u64()
+    let xs = r.read_bytes(len)?
+    let s = std.text.from_utf8_slice(xs) catch {
+        std.Malformed { .. } => return .None
+    }
+    .Some(s)
+}
+
+priv fn write_java_utf(mut out: std.bytes.Bytes, s: str) {
+    let n = s.len()
+    let cap = if n > 65535u64 { s.floor_char_boundary(65535u64) } else { n }
+    out.push_u16_be(cap.to_u16())
+    out.push_str(s[0..cap])
+}
+
+priv fn read_u16_bytes(mut r: xb_via.Reader) -> Option<[u8]> {
+    let len = r.read_u16()?.to_u64()
+    r.read_bytes(len)
+}
+
+priv fn join_names(names: Vec<str>, budget: u64) -> str {
+    let out = ""
+    for i in 0..names.len() {
+        let sep = if out.len() == 0 { 0u64 } else { 2u64 }
+        let n = names[i].len()
+        if out.len() + sep + n > budget {
+            break
+        }
+        if out.len() > 0 {
+            out.push(", ")
+        }
+        out.push(names[i].clone())
+    }
+    out
+}
+
+priv fn capped_nbt_str(s: str) -> str {
+    let n = s.len()
+    if n > 65535u64 {
+        s[0..s.floor_char_boundary(65535u64)].clone()
+    } else {
+        s.clone()
+    }
+}
+
+priv fn format_translate_template(template: str, args: Vec<str>, mut out: str) {
+    let next_arg: u64 = 0
+    let i: u64 = 0
+    while i < template.len() {
+        let b = template.byte(i)
+        if b != '%' {
+            let d = std.text.decode_char(template, i)
+            out.push_char(d.c)
+            i += d.len
+            continue
+        }
+        if i + 1u64 >= template.len() {
+            out.push("%")
+            break
+        }
+        let n = template.byte(i + 1u64)
+        if n == '%' {
+            out.push("%")
+            i += 2u64
+            continue
+        }
+        if n == 's' {
+            if next_arg < args.len() {
+                out.push(args[next_arg].clone())
+            }
+            next_arg += 1u64
+            i += 2u64
+            continue
+        }
+        if n >= '0' && n <= '9' {
+            let j = i + 1u64
+            while j < template.len() {
+                let db = template.byte(j)
+                if db >= '0' && db <= '9' {
+                    j += 1u64
+                } else {
+                    break
+                }
+            }
+            let digits: view str = template[i + 1u64..j]
+            if j < template.len() && template.byte(j) == '$' {
+                if j + 1u64 < template.len() && template.byte(j + 1u64) == 's' {
+                    let idx_opt: Option<u64> = try {
+                        .Some(std.num.parse_u64(digits.clone())?)
+                    } catch {
+                        std.Malformed { .. } => .None,
+                        std.Overflow { .. } => .None,
+                    }
+                    if idx_opt is .Some(idx) {
+                        if idx > 0u64 && idx - 1u64 < args.len() {
+                            out.push(args[idx - 1u64].clone())
+                        }
+                    }
+                    i = j + 2u64
+                    continue
+                }
+                out.push("%")
+                out.push(digits.clone())
+                out.push("$")
+                i = j + 1u64
+                continue
+            }
+            out.push("%")
+            out.push(digits.clone())
+            i = j
+            continue
+        }
+        out.push("%")
+        i += 1u64
+    }
+}
+
+priv fn walk_plain_json(v: std.json.Value, mut out: str) {
+    match v {
+        .Str { value } => out.push(value.clone()),
+        .List { items } => {
+            let n = std.buf.len(items)
+            for i in 0u64..n {
+                walk_plain_json(std.buf.get(items, i), mut out)
+            }
+        },
+        .Object { keys: _, values: _ } => {
+            let handled = false
+            if v.get_view("text") is .Some(tv) {
+                if tv.as_str() is .Some(t) {
+                    out.push(t)
+                    handled = true
+                }
+            }
+            if !handled {
+                if v.get_view("fallback") is .Some(fv) {
+                    if fv.as_str() is .Some(fb) {
+                        out.push(fb)
+                        handled = true
+                    }
+                }
+            }
+            if !handled {
+                if v.get_view("translate") is .Some(trv) {
+                    if trv.as_str() is .Some(tr) {
+                        let has_with = false
+                        if v.get_view("with") is .Some(wv) {
+                            if wv is .List { items } {
+                                has_with = true
+                                let wn = std.buf.len(items)
+                                let args: Vec<str> = Vec.with_capacity(wn)
+                                for i in 0u64..wn {
+                                    let part = ""
+                                    walk_plain_json(std.buf.get(items, i), mut part)
+                                    args.push(part)
+                                }
+                                if tr.contains("%") {
+                                    format_translate_template(tr, args, mut out)
+                                } else {
+                                    out.push(tr)
+                                    for i in 0u64..args.len() {
+                                        if args[i].len() > 0u64 {
+                                            out.push(" ")
+                                            out.push(args[i].clone())
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if !has_with {
+                            out.push(tr)
+                        }
+                    }
+                }
+            }
+            if v.get_view("extra") is .Some(ev) {
+                if ev is .List { items } {
+                    let en = std.buf.len(items)
+                    for i in 0u64..en {
+                        walk_plain_json(std.buf.get(items, i), mut out)
+                    }
+                }
+            }
+        },
+        _ => {},
+    }
+}
+
+/// Extracts plain text from a Minecraft JSON text component, handling `text`,
+/// `fallback`, `translate` + `with` (`%%`, `%s`, `%N$s`), `extra`, and arrays.
+/// Empty components return `""`; invalid or non-component JSON falls back to `raw`.
+pub fn extract_plain_text_from_json(raw: str) -> str {
+    let val_opt: Option<std.json.Value> = try {
+        .Some(std.json.Value.parse(raw)?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    let .Some(val) = val_opt else { return raw.clone() }
+    let is_comp = match val {
+        .Str { .. } => true,
+        .Object { .. } => true,
+        .List { .. } => true,
+        _ => false,
+    }
+    if !is_comp {
+        return raw.clone()
+    }
+    let out = ""
+    walk_plain_json(val, mut out)
+    out
+}
+
+priv fn json_number_to_nbt(text: str) -> xb_via.NbtVal {
+    let i_opt: Option<i64> = try {
+        .Some(std.num.parse_i64(text)?)
+    } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow { .. } => .None,
+    }
+    if i_opt is .Some(n) {
+        if n >= -128i64 && n <= 127i64 {
+            return xb_via.NbtVal.Byte(n.to_i8())
+        }
+        if n >= -32768i64 && n <= 32767i64 {
+            return xb_via.NbtVal.Short(n.to_i16())
+        }
+        if n >= -2147483648i64 && n <= 2147483647i64 {
+            return xb_via.NbtVal.Int(n.to_i32())
+        }
+        return xb_via.NbtVal.Long(n)
+    }
+    let f_opt: Option<f64> = try {
+        .Some(std.num.parse_f64(text)?)
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+    if f_opt is .Some(f) {
+        return xb_via.NbtVal.Double(f)
+    }
+    xb_via.NbtVal.End
+}
+
+priv fn json_to_nbt_val(v: std.json.Value, depth: u64) -> xb_via.NbtVal {
+    if depth > 64u64 {
+        return xb_via.NbtVal.End
+    }
+    match v {
+        .Null => xb_via.NbtVal.End,
+        .Bool { value } => xb_via.NbtVal.Byte(if value { 1i8 } else { 0i8 }),
+        .Number { value } => json_number_to_nbt(value.text),
+        .Str { value } => xb_via.NbtVal.Str(capped_nbt_str(value)),
+        .List { items } => {
+            let n = std.buf.len(items)
+            let converted: Vec<xb_via.NbtVal> = Vec.with_capacity(n)
+            let first_tag: u8 = 0u8
+            let mixed = false
+            for i in 0u64..n {
+                let elem = json_to_nbt_val(std.buf.get(items, i), depth + 1u64)
+                let t = xb_via.nbt_tag(elem)
+                if t == 0u8 {
+                    continue
+                }
+                if first_tag == 0u8 {
+                    first_tag = t
+                } else if t != first_tag {
+                    mixed = true
+                }
+                converted.push(elem)
+            }
+            if !mixed {
+                return xb_via.NbtVal.List(converted)
+            }
+            // Mixed lists in 1.20.3+ Network NBT wrap non-compound entries as `{"": elem}`.
+            let wrapped: Vec<xb_via.NbtVal> = Vec.with_capacity(converted.len())
+            converted.reverse()
+            while (try converted.pop()).ok() is .Some(elem) {
+                if xb_via.nbt_tag(elem) == 10u8 {
+                    wrapped.push(move elem)
+                } else {
+                    let pair: Vec<(str, xb_via.NbtVal)> = Vec.with_capacity(1)
+                    pair.push(("", move elem))
+                    wrapped.push(xb_via.NbtVal.Comp(move pair))
+                }
+            }
+            xb_via.NbtVal.List(move wrapped)
+        },
+        .Object { keys, values } => {
+            let n = std.buf.len(keys)
+            let entries: Vec<(str, xb_via.NbtVal)> = Vec.with_capacity(n)
+            for i in 0u64..n {
+                let nv = json_to_nbt_val(std.buf.get(values, i), depth + 1u64)
+                if xb_via.nbt_tag(nv) != 0u8 {
+                    entries.push((capped_nbt_str(std.buf.get(keys, i)), nv))
+                }
+            }
+            xb_via.NbtVal.Comp(entries)
+        },
+    }
+}
+
+/// Encodes a raw Minecraft JSON text component as a `SystemChat` packet
+/// (structured Network NBT for protocol 765+, JSON string for <765), matching `beichen-proxy`.
+pub fn send_raw_json_chat_mapped(state: ServerState, mut c: ClientConn, raw_json: str) -> bool needs { xb_ossl.Ossl } {
+    let id_opt = canon_to_raw_id(state, 2u8, true, c.proto, CANON_PLAY_S2C_SYSTEM_CHAT)
+    let .Some(id) = id_opt else { return true }
+    let comp = encode_json_text_component(c.proto, raw_json, false)
+    let body = std.bytes.Bytes.with_capacity(comp.len() + 1u64)
+    body.push_bytes(comp.view_of())
+    body.push_byte(0u8)
+    send_packet_to_client(mut c, id, body.view_of())
+}
+
+priv fn send_bungee_reply(state: ServerState, mut c: ClientConn, channel: str, payload: [u8]) {
+    if payload.len() > MAX_BUNGEE_PAYLOAD {
+        return
+    }
+    let id_opt = canon_to_raw_id(state, 2u8, false, c.backend_proto, CANON_PLAY_C2S_CUSTOM_PAYLOAD)
+    let .Some(cp_id) = id_opt else { return }
+    let body = std.bytes.Bytes.with_capacity(channel.len() + payload.len() + 8)
+    write_string(mut body, channel.clone())
+    body.push_bytes(payload)
+    let _ = send_packet_to_backend(mut c, cp_id, body.view_of())
+}
+
+priv fn send_bungee_to_backend(state: ServerState, mut other: ClientConn, channel: str, subchannel: str, payload: [u8]) {
+    let encoded_len = 2u64 + subchannel.len() + 2u64 + payload.len()
+    if encoded_len > MAX_BUNGEE_PAYLOAD {
+        return
+    }
+    let fwd = std.bytes.Bytes.with_capacity(encoded_len)
+    write_java_utf(mut fwd, subchannel.clone())
+    write_u16_be(mut fwd, payload.len().to_u16())
+    fwd.push_bytes(payload)
+    let id_opt = canon_to_raw_id(state, 2u8, false, other.backend_proto, CANON_PLAY_C2S_CUSTOM_PAYLOAD)
+    let .Some(cp_id) = id_opt else { return }
+    let body = std.bytes.Bytes.with_capacity(channel.len() + fwd.len() + 8)
+    write_string(mut body, channel.clone())
+    body.push_bytes(fwd.view_of())
+    let _ = send_packet_to_backend(mut other, cp_id, body.view_of())
+}
+
+priv fn players_on_server_including(state: ServerState, c: ClientConn, server: str, include_all: bool) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(8)
+    let saw_self = false
+    let keys = state.conns.keys_view()
+    for i in 0..keys.len() {
+        if state.conns.get_view(keys[i]) is .Some(other) {
+            if other.fd == c.fd {
+                saw_self = true
+            }
+            if other.phase == Phase.Play && !other.closing && other.username.len() > 0
+                && (include_all || std.text.eq_ignore_ascii_case(other.server_name, server))
+            {
+                out.push(other.username.clone())
+            }
+        }
+    }
+    if !saw_self && c.phase == Phase.Play && !c.closing && c.username.len() > 0
+        && (include_all || std.text.eq_ignore_ascii_case(c.server_name, server))
+    {
+        out.push(c.username.clone())
+    }
+    out
+}
+
+priv fn count_players_including(state: ServerState, c: ClientConn, server: str, include_all: bool) -> u64 {
+    let n: u64 = 0
+    let saw_self = false
+    let keys = state.conns.keys_view()
+    for i in 0..keys.len() {
+        if state.conns.get_view(keys[i]) is .Some(other) {
+            if other.fd == c.fd {
+                saw_self = true
+            }
+            if other.phase == Phase.Play && !other.closing && other.username.len() > 0
+                && (include_all || std.text.eq_ignore_ascii_case(other.server_name, server))
+            {
+                n += 1u64
+            }
+        }
+    }
+    if !saw_self && c.phase == Phase.Play && !c.closing && c.username.len() > 0
+        && (include_all || std.text.eq_ignore_ascii_case(c.server_name, server))
+    {
+        n += 1u64
+    }
+    n
+}
+
+priv fn player_by_name(state: ServerState, name: str) -> Option<i32> {
+    find_client_by_name(state, name)
+}
+
+/// Handles one backend S2C `bungeecord:main`/`BungeeCord` payload. Returns true
+/// when the packet was consumed (never forwarded to the client).
+pub fn handle_bungee_message(mut state: ServerState, mut c: ClientConn, cfg: Config, channel: str, data: [u8], now_ms: u64) -> bool needs { std.sys.Poll, std.sys.Net, std.sys.Clock, xb_ossl.Ossl } {
+    let r = xb_via.Reader.new(data)
+    let sub_opt = read_java_utf(mut r)
+    let .Some(sub) = sub_opt else { return true }
+    if sub == "Connect" {
+        let target_opt = read_java_utf(mut r)
+        if target_opt is .Some(target) {
+            let _ = request_switch(mut state, mut c, cfg, target, now_ms)
+        }
+        return true
+    }
+    if sub == "ConnectOther" {
+        let tp_opt = read_java_utf(mut r)
+        let ts_opt = read_java_utf(mut r)
+        if tp_opt is .Some(tp) {
+            if ts_opt is .Some(ts) {
+                if std.text.eq_ignore_ascii_case(tp.clone(), c.username.clone()) {
+                    let _ = request_switch(mut state, mut c, cfg, ts, now_ms)
+                } else {
+                    let _ = switch_player(mut state, tp, ts, cfg, now_ms)
+                }
+            }
+        }
+        return true
+    }
+    if sub == "IP" {
+        let out = std.bytes.Bytes.with_capacity(64)
+        write_java_utf(mut out, "IP")
+        write_java_utf(mut out, c.peer_ip.clone())
+        out.push_u32_be(c.peer_port.to_u32())
+        send_bungee_reply(state, mut c, channel, out.view_of())
+        return true
+    }
+    if sub == "IPOther" {
+        let tp_opt = read_java_utf(mut r)
+        if tp_opt is .Some(tp) {
+            if std.text.eq_ignore_ascii_case(tp.clone(), c.username.clone()) {
+                let out = std.bytes.Bytes.with_capacity(96)
+                write_java_utf(mut out, "IPOther")
+                write_java_utf(mut out, c.username.clone())
+                write_java_utf(mut out, c.peer_ip.clone())
+                out.push_u32_be(c.peer_port.to_u32())
+                send_bungee_reply(state, mut c, channel, out.view_of())
+            } else if player_by_name(state, tp) is .Some(fd) {
+                let held = state.conns.remove(fd)
+                if held is .Some(conn_val) {
+                    let other = conn_val
+                    let out = std.bytes.Bytes.with_capacity(96)
+                    write_java_utf(mut out, "IPOther")
+                    write_java_utf(mut out, other.username.clone())
+                    write_java_utf(mut out, other.peer_ip.clone())
+                    out.push_u32_be(other.peer_port.to_u32())
+                    send_bungee_reply(state, mut c, channel, out.view_of())
+                    state.conns.insert(fd, move other)
+                }
+            }
+        }
+        return true
+    }
+    if sub == "ServerIP" {
+        let srv_opt = read_java_utf(mut r)
+        if srv_opt is .Some(srv) {
+            if cfg.backends.lookup(srv.clone()) is .Some(addr) {
+                let (host, port) = split_host_port(addr.clone())
+                let out = std.bytes.Bytes.with_capacity(96)
+                write_java_utf(mut out, "ServerIP")
+                write_java_utf(mut out, srv)
+                write_java_utf(mut out, host)
+                out.push_u16_be(port)
+                send_bungee_reply(state, mut c, channel, out.view_of())
+            }
+        }
+        return true
+    }
+    if sub == "PlayerCount" {
+        let srv_opt = read_java_utf(mut r)
+        let server = if srv_opt is .Some(s) { s } else { "ALL" }
+        let is_all = std.text.eq_ignore_ascii_case(server.clone(), "ALL")
+        let count = count_players_including(state, c, server.clone(), is_all)
+        let out = std.bytes.Bytes.with_capacity(64)
+        write_java_utf(mut out, "PlayerCount")
+        write_java_utf(mut out, server)
+        out.push_u32_be(count.to_u32())
+        send_bungee_reply(state, mut c, channel, out.view_of())
+        return true
+    }
+    if sub == "PlayerList" {
+        let srv_opt = read_java_utf(mut r)
+        let server = if srv_opt is .Some(s) { s } else { "ALL" }
+        let is_all = std.text.eq_ignore_ascii_case(server.clone(), "ALL")
+        let names = players_on_server_including(state, c, server.clone(), is_all)
+        let out = std.bytes.Bytes.with_capacity(128)
+        write_java_utf(mut out, "PlayerList")
+        write_java_utf(mut out, server)
+        let budget = if MAX_BUNGEE_PAYLOAD > out.len() + 2 { MAX_BUNGEE_PAYLOAD - out.len() - 2 } else { 0 }
+        let joined = join_names(names, budget)
+        write_java_utf(mut out, joined)
+        send_bungee_reply(state, mut c, channel, out.view_of())
+        return true
+    }
+    if sub == "GetServers" {
+        let out = std.bytes.Bytes.with_capacity(128)
+        write_java_utf(mut out, "GetServers")
+        let keys = cfg.backends.keys_view()
+        let names: Vec<str> = Vec.with_capacity(keys.len())
+        for i in 0..keys.len() {
+            names.push(keys[i].clone())
+        }
+        names.sort()
+        let budget = if MAX_BUNGEE_PAYLOAD > out.len() + 2 { MAX_BUNGEE_PAYLOAD - out.len() - 2 } else { 0 }
+        let joined = join_names(names, budget)
+        write_java_utf(mut out, joined)
+        send_bungee_reply(state, mut c, channel, out.view_of())
+        return true
+    }
+    if sub == "GetServer" {
+        let out = std.bytes.Bytes.with_capacity(64)
+        write_java_utf(mut out, "GetServer")
+        write_java_utf(mut out, c.server_name.clone())
+        send_bungee_reply(state, mut c, channel, out.view_of())
+        return true
+    }
+    if sub == "GetPlayerServer" {
+        let tp_opt = read_java_utf(mut r)
+        if tp_opt is .Some(tp) {
+            if std.text.eq_ignore_ascii_case(tp.clone(), c.username.clone()) {
+                let out = std.bytes.Bytes.with_capacity(96)
+                write_java_utf(mut out, "GetPlayerServer")
+                write_java_utf(mut out, c.username.clone())
+                write_java_utf(mut out, c.server_name.clone())
+                send_bungee_reply(state, mut c, channel, out.view_of())
+            } else if player_by_name(state, tp) is .Some(fd) {
+                if state.conns.get_view(fd) is .Some(other) {
+                    let out = std.bytes.Bytes.with_capacity(96)
+                    write_java_utf(mut out, "GetPlayerServer")
+                    write_java_utf(mut out, other.username.clone())
+                    write_java_utf(mut out, other.server_name.clone())
+                    send_bungee_reply(state, mut c, channel, out.view_of())
+                }
+            }
+        }
+        return true
+    }
+    if sub == "UUID" {
+        let out = std.bytes.Bytes.with_capacity(64)
+        write_java_utf(mut out, "UUID")
+        write_java_utf(mut out, uuid_nodash(c.uuid.view_of()))
+        send_bungee_reply(state, mut c, channel, out.view_of())
+        return true
+    }
+    if sub == "UUIDOther" {
+        let tp_opt = read_java_utf(mut r)
+        if tp_opt is .Some(tp) {
+            if std.text.eq_ignore_ascii_case(tp.clone(), c.username.clone()) {
+                let out = std.bytes.Bytes.with_capacity(96)
+                write_java_utf(mut out, "UUIDOther")
+                write_java_utf(mut out, c.username.clone())
+                write_java_utf(mut out, uuid_nodash(c.uuid.view_of()))
+                send_bungee_reply(state, mut c, channel, out.view_of())
+            } else if player_by_name(state, tp) is .Some(fd) {
+                if state.conns.get_view(fd) is .Some(other) {
+                    let out = std.bytes.Bytes.with_capacity(96)
+                    write_java_utf(mut out, "UUIDOther")
+                    write_java_utf(mut out, other.username.clone())
+                    write_java_utf(mut out, uuid_nodash(other.uuid.view_of()))
+                    send_bungee_reply(state, mut c, channel, out.view_of())
+                }
+            }
+        }
+        return true
+    }
+    if sub == "Message" || sub == "MessageRaw" {
+        let is_raw = sub == "MessageRaw"
+        let tp_opt = read_java_utf(mut r)
+        let msg_opt = read_java_utf(mut r)
+        if tp_opt is .Some(tp) {
+            if msg_opt is .Some(msg_raw) {
+                if std.text.eq_ignore_ascii_case(tp.clone(), "ALL") {
+                    let saw_self = false
+                    let keys: Vec<i32> = Vec.with_capacity(state.conns.len())
+                    let all = state.conns.keys_view()
+                    for i in 0..all.len() {
+                        keys.push(all[i])
+                    }
+                    for i in 0..keys.len() {
+                        let fd = keys[i]
+                        let held = state.conns.remove(fd)
+                        let .Some(conn_val) = held else { continue }
+                        let other = conn_val
+                        if other.fd == c.fd {
+                            saw_self = true
+                        }
+                        if other.phase == Phase.Play && !other.closing {
+                            if is_raw {
+                                let _ = send_raw_json_chat_mapped(state, mut other, msg_raw)
+                            } else {
+                                let _ = send_system_chat_mapped(state, mut other, msg_raw)
+                            }
+                            if other.outbox.len() > 0 {
+                                let _ = flush_outbox(fd, mut other.outbox)
+                            }
+                            let _ = watch_token(mut state.poll, fd, fd.to_u64() + 1, client_interest(other))
+                        }
+                        state.conns.insert(fd, move other)
+                    }
+                    if !saw_self && c.phase == Phase.Play && !c.closing {
+                        if is_raw {
+                            let _ = send_raw_json_chat_mapped(state, mut c, msg_raw)
+                        } else {
+                            let _ = send_system_chat_mapped(state, mut c, msg_raw)
+                        }
+                        if c.outbox.len() > 0 {
+                            let _ = flush_outbox(c.fd, mut c.outbox)
+                        }
+                        let _ = watch_token(mut state.poll, c.fd, c.fd.to_u64() + 1, client_interest(c))
+                    }
+                } else if std.text.eq_ignore_ascii_case(tp.clone(), c.username.clone()) {
+                    if c.phase == Phase.Play && !c.closing {
+                        if is_raw {
+                            let _ = send_raw_json_chat_mapped(state, mut c, msg_raw)
+                        } else {
+                            let _ = send_system_chat_mapped(state, mut c, msg_raw)
+                        }
+                        if c.outbox.len() > 0 {
+                            let _ = flush_outbox(c.fd, mut c.outbox)
+                        }
+                        let _ = watch_token(mut state.poll, c.fd, c.fd.to_u64() + 1, client_interest(c))
+                    }
+                } else if player_by_name(state, tp) is .Some(fd) {
+                    let held = state.conns.remove(fd)
+                    if held is .Some(conn_val) {
+                        let other = conn_val
+                        if other.phase == Phase.Play && !other.closing {
+                            if is_raw {
+                                let _ = send_raw_json_chat_mapped(state, mut other, msg_raw)
+                            } else {
+                                let _ = send_system_chat_mapped(state, mut other, msg_raw)
+                            }
+                            if other.outbox.len() > 0 {
+                                let _ = flush_outbox(fd, mut other.outbox)
+                            }
+                            let _ = watch_token(mut state.poll, fd, fd.to_u64() + 1, client_interest(other))
+                        }
+                        state.conns.insert(fd, move other)
+                    }
+                }
+            }
+        }
+        return true
+    }
+    if sub == "Forward" || sub == "ForwardToPlayer" {
+        let target_opt = read_java_utf(mut r)
+        let subch_opt = read_java_utf(mut r)
+        let payload_opt = read_u16_bytes(mut r)
+        if target_opt is .Some(target) && subch_opt is .Some(subchannel) && payload_opt is .Some(payload) {
+            if sub == "ForwardToPlayer" {
+                if std.text.eq_ignore_ascii_case(target.clone(), c.username.clone()) {
+                    if c.phase == Phase.Play && c.backend_fd > 0 {
+                        send_bungee_to_backend(state, mut c, BUNGEECORD_CHANNEL, subchannel, payload)
+                        if c.backend_outbox.len() > 0 {
+                            let _ = flush_outbox(c.backend_fd, mut c.backend_outbox)
+                        }
+                        let _ = watch_token(mut state.poll, c.backend_fd, BACKEND_BIT | (c.backend_fd.to_u64() + 1), backend_interest(c))
+                    }
+                } else if player_by_name(state, target) is .Some(fd) {
+                    let held = state.conns.remove(fd)
+                    if held is .Some(conn_val) {
+                        let other = conn_val
+                        if other.phase == Phase.Play && other.backend_fd > 0 {
+                            send_bungee_to_backend(state, mut other, BUNGEECORD_CHANNEL, subchannel, payload)
+                            if other.backend_outbox.len() > 0 {
+                                let _ = flush_outbox(other.backend_fd, mut other.backend_outbox)
+                            }
+                            let _ = watch_token(mut state.poll, other.backend_fd, BACKEND_BIT | (other.backend_fd.to_u64() + 1), backend_interest(other))
+                        }
+                        state.conns.insert(fd, move other)
+                    }
+                }
+            } else {
+                let broadcast_other = std.text.eq_ignore_ascii_case(target, "ALL")
+                    || std.text.eq_ignore_ascii_case(target, "ONLINE")
+                let keys: Vec<i32> = Vec.with_capacity(state.conns.len())
+                let all = state.conns.keys_view()
+                for i in 0..all.len() {
+                    keys.push(all[i])
+                }
+                let delivered: Map<str, bool> = Map.new()
+                for i in 0..keys.len() {
+                    let fd = keys[i]
+                    let held = state.conns.remove(fd)
+                    let .Some(conn_val) = held else { continue }
+                    let other = conn_val
+                    let should_send = false
+                    if other.phase == Phase.Play && other.backend_fd > 0 {
+                        if broadcast_other {
+                            should_send = !std.text.eq_ignore_ascii_case(other.server_name, c.server_name)
+                        } else {
+                            should_send = std.text.eq_ignore_ascii_case(other.server_name, target)
+                        }
+                    }
+                    let srv_key = std.text.ascii_lower_str(other.server_name)
+                    if should_send && !delivered.contains(srv_key) {
+                        delivered.insert(srv_key, true)
+                        send_bungee_to_backend(state, mut other, BUNGEECORD_CHANNEL, subchannel, payload)
+                        if other.backend_outbox.len() > 0 {
+                            let _ = flush_outbox(other.backend_fd, mut other.backend_outbox)
+                        }
+                        let _ = watch_token(mut state.poll, other.backend_fd, BACKEND_BIT | (other.backend_fd.to_u64() + 1), backend_interest(other))
+                    }
+                    state.conns.insert(fd, move other)
+                }
+                // Specific target matching the caller's own server may use `c` as carrier.
+                if !broadcast_other && c.phase == Phase.Play && c.backend_fd > 0
+                    && std.text.eq_ignore_ascii_case(c.server_name, target)
+                {
+                    let self_key = std.text.ascii_lower_str(c.server_name)
+                    if !delivered.contains(self_key) {
+                        delivered.insert(self_key, true)
+                        send_bungee_to_backend(state, mut c, BUNGEECORD_CHANNEL, subchannel, payload)
+                        if c.backend_outbox.len() > 0 {
+                            let _ = flush_outbox(c.backend_fd, mut c.backend_outbox)
+                        }
+                        let _ = watch_token(mut state.poll, c.backend_fd, BACKEND_BIT | (c.backend_fd.to_u64() + 1), backend_interest(c))
+                    }
+                }
+            }
+        }
+        return true
+    }
+    if sub == "KickPlayer" || sub == "KickPlayerRaw" {
+        let tp_opt = read_java_utf(mut r)
+        let reason_opt = read_java_utf(mut r)
+        if tp_opt is .Some(tp) {
+            if reason_opt is .Some(reason_raw) {
+                let reason = if sub == "KickPlayerRaw" { extract_plain_text_from_json(reason_raw) } else { reason_raw }
+                if std.text.eq_ignore_ascii_case(tp.clone(), c.username.clone()) {
+                    let _ = send_disconnect_mapped(state, mut c, reason)
+                } else if player_by_name(state, tp) is .Some(fd) {
+                    let held = state.conns.remove(fd)
+                    if held is .Some(conn_val) {
+                        let other = conn_val
+                        let _ = send_disconnect_mapped(state, mut other, reason)
+                        if other.outbox.len() > 0 {
+                            let _ = flush_outbox(fd, mut other.outbox)
+                        }
+                        let _ = watch_token(mut state.poll, fd, fd.to_u64() + 1, client_interest(other))
+                        state.conns.insert(fd, move other)
+                    }
+                }
+            }
+        }
+        return true
+    }
+    true
+}
+
+/// Splits a `host:port` backend address (bracketed IPv6 supported).
+pub fn split_host_port(addr: str) -> (str, u16) {
+    let bytes = std.bytes.of_str(addr)
+    let colon = bytes.len()
+    for i in 0..bytes.len() {
+        if bytes[i] == ':' {
+            colon = i
+        }
+    }
+    if colon == bytes.len() || colon + 1 >= bytes.len() {
+        return (addr.clone(), 25565u16)
+    }
+    let port = try {
+        std.num.parse_u64(addr[colon + 1..addr.len()].trim())?
+    } catch {
+        std.Malformed { .. } => return (addr.clone(), 25565u16),
+        std.Overflow { .. } => return (addr.clone(), 25565u16),
+    }
+    let p = if port > 65535 { 25565u16 } else { port.to_u16() }
+    let raw_host = addr[0..colon].trim().clone()
+    let host = if raw_host.starts_with("[") && raw_host.ends_with("]") && raw_host.len() >= 2 {
+        raw_host[1..raw_host.len() - 1].clone()
+    } else {
+        raw_host
+    }
+    (host, p)
+}

@@ -9,22 +9,16 @@ namespace xb_builder
 
 pub const PLUGIN_VERSION_LABEL: str = "1.0.0-alpha.1"
 
-priv fn current_abi_version() -> u32 {
-    xb_api.HOT_ABI_VERSION
-}
-
 @export("xb_plugin_abi_version")
 pub fn abi_version() -> u32 {
-    current_abi_version()
+    xb_api.HOT_ABI_VERSION_SCHEMA
 }
 
 @export("xb_plugin_on_event")
 pub fn on_event(ctx_handle: u64) -> i32 {
-    if ctx_handle == 0u64 {
-        return current_abi_version().cast_signed()
-    }
-    if current_abi_version() != xb_api.HOT_ABI_VERSION {
-        return xb_api.HOT_RET_ALLOW
+    // Verify BOTH HOT_ABI_VERSION_SCHEMA and full 64-bit ABI_SCHEMA_HASH BEFORE touching the box.
+    if xb_api.handle_abi_probes(ctx_handle) is .Some(probe_ret) {
+        return probe_ret
     }
     std.hot.with_box_mut<xb_api.HotPluginContext, i32>(ctx_handle) { mut ctx =>
         handle_event(mut ctx)
@@ -36,6 +30,8 @@ priv fn is_builder_command(cmd: str) -> bool {
         "wand" => true,
         "pos1" => true,
         "pos2" => true,
+        "hpos1" => true,
+        "hpos2" => true,
         "sel" => true,
         "size" => true,
         "expand" => true,
@@ -52,16 +48,33 @@ priv fn is_builder_command(cmd: str) -> bool {
         "outline" => true,
         "hollow" => true,
         "center" => true,
+        "overlay" => true,
+        "naturalize" => true,
+        "smooth" => true,
+        "line" => true,
         "sphere" => true,
         "hsphere" => true,
         "cyl" => true,
         "hcyl" => true,
+        "cone" => true,
+        "hcone" => true,
         "pyramid" => true,
         "hpyramid" => true,
         "drain" => true,
+        "fixwater" => true,
+        "fixlava" => true,
+        "thaw" => true,
+        "snow" => true,
+        "green" => true,
+        "flora" => true,
+        "fill" => true,
+        "fillr" => true,
         "extinguish" => true,
+        "ex" => true,
         "removenear" => true,
         "replacenear" => true,
+        "removeabove" => true,
+        "removebelow" => true,
         "stack" => true,
         "move" => true,
         "undo" => true,
@@ -72,8 +85,10 @@ priv fn is_builder_command(cmd: str) -> bool {
         "rotate" => true,
         "flip" => true,
         "brush" => true,
+        "br" => true,
         "mask" => true,
         "cancel" => true,
+        "schem" => true,
         _ => false,
     }
 }
@@ -126,7 +141,9 @@ priv fn handle_command(mut ctx: xb_api.HotPluginContext) -> i32 {
     }
     let handled = dispatch_selection_cmd(mut ctx, lower, cmd, args.view_of())
         || dispatch_ops_cmd(mut ctx, lower, cmd, args.view_of())
+        || dispatch_extra_ops_cmd(mut ctx, lower, cmd, args.view_of())
         || dispatch_clipboard_cmd(mut ctx, lower, cmd, args.view_of())
+        || dispatch_schem_cmd(mut ctx, lower, cmd, args.view_of())
     if !handled {
         ctx.handled_command = false
         ctx.cancel_event = false
@@ -147,6 +164,11 @@ priv fn handle_interact(mut ctx: xb_api.HotPluginContext) -> i32 {
     let chan_l = to_lower_ascii(ctx.channel.trim())
     let is_wand = text_l.contains("wooden_axe") || chan_l.contains("wooden_axe")
     if is_wand {
+        // Only Creative mode (gamemode 1) intercepts the selection wand;
+        // Survival (0), Adventure (2), and Spectator (3) leave clicks to vanilla.
+        if ctx.actor_gamemode != 1u8 {
+            return xb_api.HOT_RET_ALLOW
+        }
         let is_right = if text_l.contains("right") || chan_l.contains("right") {
             true
         } else if text_l.contains("left") || chan_l.contains("left") {
@@ -165,12 +187,34 @@ priv fn handle_interact(mut ctx: xb_api.HotPluginContext) -> i32 {
     xb_api.HOT_RET_ALLOW
 }
 
+priv fn handle_block_break(mut ctx: xb_api.HotPluginContext) -> i32 {
+    if ctx.actor_op_level < BUILDER_OP_LEVEL {
+        return xb_api.HOT_RET_ALLOW
+    }
+    if ctx.actor_gamemode != 1u8 {
+        return xb_api.HOT_RET_ALLOW
+    }
+    let lower = to_lower_ascii(ctx.actor_name.trim())
+    if lower.is_empty() {
+        return xb_api.HOT_RET_ALLOW
+    }
+    let chan_l = to_lower_ascii(ctx.channel.trim())
+    if !chan_l.contains("wooden_axe") {
+        return xb_api.HOT_RET_ALLOW
+    }
+    handle_wand_interact(mut ctx, lower, false)
+    ctx.cancel_event = true
+    xb_api.HOT_RET_CANCEL
+}
+
 /// Pure, deterministic builder event handler shared by `on_event` and tests.
 pub fn handle_event(mut ctx: xb_api.HotPluginContext) -> i32 {
     ctx.events_handled += 1u64
 
     if ctx.event_kind == xb_api.HOT_EVENT_LOAD || ctx.event_kind == xb_api.HOT_EVENT_RELOAD {
         ctx.kv.insert(xb_api.own_str("version"), xb_api.own_str(PLUGIN_VERSION_LABEL))
+        ctx.register_command_schema(COMMAND_SCHEMA_JSON)
+        hydrate_schematics(mut ctx)
         return xb_api.HOT_RET_ALLOW
     }
 
@@ -184,6 +228,10 @@ pub fn handle_event(mut ctx: xb_api.HotPluginContext) -> i32 {
 
     if ctx.event_kind == xb_api.HOT_EVENT_PLAYER_INTERACT {
         return handle_interact(mut ctx)
+    }
+
+    if ctx.event_kind == xb_api.HOT_EVENT_BLOCK_BREAK {
+        return handle_block_break(mut ctx)
     }
 
     xb_api.HOT_RET_ALLOW

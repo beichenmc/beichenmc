@@ -648,10 +648,11 @@ priv fn adv_collect_block_offsets(
 priv fn adv_scan(
     srv: ServerState,
     key: str,
-    move ev_in: xb_advancements.AdvEvent,
+    ev_in: xb_advancements.AdvEvent,
     ox: f64,
     oy: f64,
     oz: f64,
+    inventory: [xb_menu.ItemStack],
 ) -> Vec<AdvHit> {
     let hits: Vec<AdvHit> = []
     let .Some(index) = srv.stage7.adv_index.get_view(key) else { return hits }
@@ -688,7 +689,15 @@ priv fn adv_scan(
         if mut_skip {
             continue
         }
-        if xb_advancements.trigger_matches_event(def.cond, ev_in, ox, oy, oz, items, tags) {
+        let matched = if ev_in.kind == xb_advancements.TriggerKind.InventoryChanged {
+            xb_advancements.trigger_inventory_changed_matches(
+                def.cond, ev_in.player, inventory, ev_in.inventory_full, ev_in.changed_index,
+                ox, oy, oz, items, tags,
+            )
+        } else {
+            xb_advancements.trigger_matches_event(def.cond, ev_in, ox, oy, oz, items, tags)
+        }
+        if matched {
             hits.push(AdvHit {
                 idx: ci,
                 advancement_id: def.advancement_id.clone(),
@@ -779,7 +788,7 @@ priv fn adv_process_event(
             ev.block_offsets = adv_collect_block_offsets(srv, key, kind, dim_code, base)
         }
     }
-    let hits = adv_scan(srv, key, move ev, ox, oy, oz)
+    let hits = adv_scan(srv, key, ev, ox, oy, oz, ev.inventory.view_of())
     adv_apply_hits(mut srv, conn_raw, key, conn_id, move hits, player_name)
 }
 
@@ -1004,44 +1013,79 @@ priv fn unlock_recipes_impl(
 // Location offsets for a placed / used block event
 // ---------------------------------------------------------------------------
 
+// Both /give and pickup use xb_menu.give_item, which only merges or fills
+// main and hotbar slots. Counts and ids suffice even for component-rich stacks.
+priv fn inventory_insert_snapshot(inv: xb_menu.PlayerInventory) -> Vec<(u32, u8)> {
+    let before: Vec<(u32, u8)> = Vec.with_capacity(xb_menu.SLOT_HOTBAR_END - xb_menu.SLOT_MAIN_START + 1u64)
+    for i in xb_menu.SLOT_MAIN_START..=xb_menu.SLOT_HOTBAR_END {
+        before.push((inv.slots[i].item_id, inv.slots[i].count))
+    }
+    before
+}
+
+priv fn adv_before_give(mut srv: ServerState, s: Session) -> Vec<(u32, u8)> {
+    let key = s.uuid.to_dashed_str()
+    adv_ensure_index(mut srv, key)
+    if !adv_listens(srv, key, xb_advancements.TriggerKind.InventoryChanged) {
+        return []
+    }
+    inventory_insert_snapshot(s.inventory)
+}
+
+// Run after restoring the session so rewards and audience filtering see the
+// actual earner. Overflow, cancelled pickups and unchanged slots do not fire.
+priv fn adv_after_insert(
+    mut srv: ServerState,
+    conn_raw: u64,
+    before: [(u32, u8)],
+) needs { xb_net.NetTransport } {
+    if before.is_empty() {
+        return
+    }
+    let .Some(s) = srv.sessions.get_view(conn_raw) else { return }
+    let changed = 0u64
+    for i in 0..before.len() {
+        let slot = xb_menu.SLOT_MAIN_START + i
+        let cur = s.inventory.slots[slot]
+        if before[i].0 != cur.item_id || before[i].1 != cur.count {
+            changed = changed | (1u64 << slot)
+        }
+    }
+    for slot in xb_menu.SLOT_MAIN_START..=xb_menu.SLOT_HOTBAR_END {
+        if (changed & (1u64 << slot)) != 0u64 {
+            adv_on_inventory_changed(mut srv, conn_raw, slot.to_i64())
+        }
+    }
+}
+
+priv fn adv_inventory_hits(srv: ServerState, key: str, s: Session, changed_slot: i64) -> Vec<AdvHit> {
+    let start = xb_menu.SLOT_ARMOR_START
+    let end = xb_menu.SLOT_OFFHAND + 1u64
+    if changed_slot >= 0 && (changed_slot < start.to_i64() || changed_slot >= end.to_i64()) {
+        return []
+    }
+    let slots = s.inventory.slots.view_of()[start..end]
+    let ev = xb_advancements.AdvEvent.new(xb_advancements.TriggerKind.InventoryChanged)
+    for i in 0..slots.len() {
+        let st = slots[i]
+        if !xb_menu.is_empty(st) && st.count >= st.max_stack {
+            ev.inventory_full += 1
+        }
+    }
+    ev.changed_index = if changed_slot < 0 { -1i64 } else { changed_slot - start.to_i64() }
+    ev.player = adv_player_snap_from_session(srv, s, adv_player_dim_code(srv, s.conn_id.raw))
+    adv_scan(srv, key, ev, s.x, s.y, s.z, slots)
+}
+
 pub fn adv_on_inventory_changed(mut srv: ServerState, conn_raw: u64, changed_slot: i64) needs { xb_net.NetTransport } {
     let .Some(key) = adv_player_key(srv, conn_raw) else { return }
     adv_ensure_index(mut srv, key)
-    let kind = xb_advancements.TriggerKind.InventoryChanged
-    if !adv_listens(srv, key, kind) {
+    if !adv_listens(srv, key, xb_advancements.TriggerKind.InventoryChanged) {
         return
     }
-    let ev = xb_advancements.AdvEvent.new(kind)
-    let ox: f64 = 0.0
-    let oy: f64 = 0.0
-    let oz: f64 = 0.0
-    if srv.sessions.get_view(conn_raw) is .Some(ps) {
-        ox = ps.x
-        oy = ps.y
-        oz = ps.z
-        let n = ps.inventory.slots.len()
-        for i in 0..n {
-            ev.inventory.push(xb_menu.clone_stack(ps.inventory.slots[i]))
-        }
-        let full: i32 = 0
-        for i in 0..n {
-            let st = ps.inventory.slots[i]
-            if !xb_menu.is_empty(st) {
-                let cap = if st.max_stack == 0u8 { 1u8 } else { st.max_stack }
-                if st.count >= cap {
-                    full += 1
-                }
-            }
-        }
-        ev.inventory_full = full
-    }
-    ev.changed_index = changed_slot
-    ev.player = adv_player_snap(srv, conn_raw)
-    let conn_id = match srv.sessions.get_view(conn_raw) {
-        .Some(ps) => ps.conn_id,
-        .None => return,
-    }
-    let hits = adv_scan(srv, key, move ev, ox, oy, oz)
+    let .Some(s) = srv.sessions.get_view(conn_raw) else { return }
+    let conn_id = s.conn_id
+    let hits = adv_inventory_hits(srv, key, s, changed_slot)
     adv_apply_hits(mut srv, conn_raw, key, conn_id, move hits, "")
 }
 
@@ -2215,26 +2259,7 @@ pub fn adv_on_inventory_changed_session(
     if !adv_listens(srv, key, kind) {
         return
     }
-    let dim_code = adv_player_dim_code(srv, conn_raw)
-    let ev = xb_advancements.AdvEvent.new(kind)
-    let n = s.inventory.slots.len()
-    for i in 0..n {
-        ev.inventory.push(xb_menu.clone_stack(s.inventory.slots[i]))
-    }
-    let full: i32 = 0
-    for i in 0..n {
-        let st = s.inventory.slots[i]
-        if !xb_menu.is_empty(st) {
-            let cap = if st.max_stack == 0u8 { 1u8 } else { st.max_stack }
-            if st.count >= cap {
-                full += 1
-            }
-        }
-    }
-    ev.inventory_full = full
-    ev.changed_index = changed_slot
-    ev.player = adv_player_snap_from_session(srv, s, dim_code)
-    let hits = adv_scan(srv, key, move ev, s.x, s.y, s.z)
+    let hits = adv_inventory_hits(srv, key, s, changed_slot)
     adv_apply_hits(mut srv, conn_raw, key, conn_id, move hits, s.name.clone())
 }
 

@@ -1,0 +1,225 @@
+/// Normalizes and applies mob NBT fields arriving via `/summon`, `/data merge`,
+/// spawners, and disk load so live columns and `mob_nbt_extra` match Rust wire types.
+namespace xb_server
+
+/// Mob kinds whose vanilla `readAdditionalSaveData` owns `IsBaby`.
+pub fn s7_kind_uses_is_baby(kind: xb_mobs.MobKind) -> bool {
+    match kind {
+        .Zombie | .Husk | .Drowned | .Frostbite | .ZombieVillager
+        | .ZombifiedPiglin | .Piglin | .Zoglin => true,
+        _ => false,
+    }
+}
+
+/// Mob kinds that persist and apply an `Age` growth counter (including `Tadpole`).
+pub fn s7_kind_has_age_field(kind: xb_mobs.MobKind) -> bool {
+    match kind {
+        .Cow | .Mooshroom | .Pig | .Chicken | .Sheep | .Rabbit | .Wolf | .Cat
+        | .Ocelot | .Fox | .Parrot | .Goat | .Frog | .Axolotl | .Armadillo
+        | .Turtle | .PolarBear | .Panda | .Squid | .GlowSquid | .Dolphin
+        | .HappyGhast | .Hoglin | .Strider | .Villager | .WanderingTrader
+        | .Horse | .Donkey | .Mule | .SkeletonHorse | .ZombieHorse
+        | .Llama | .TraderLlama | .Camel | .CamelHusk
+        | .Bee | .Sniffer | .Nautilus | .ZombieNautilus | .Tadpole => true,
+        _ => false,
+    }
+}
+
+priv fn s7_norm_bool(comp: xb_nbt.NbtCompound, mut merged: xb_nbt.NbtCompound, key: str) {
+    if s8_mob_extra_bool_num(comp, key) is .Some(v) {
+        merged.put_bool(key.clone(), v)
+    }
+}
+
+priv fn s7_norm_i32(comp: xb_nbt.NbtCompound, mut merged: xb_nbt.NbtCompound, key: str) {
+    if s8_mob_extra_i32_num(comp, key) is .Some(v) {
+        merged.put_int(key.clone(), v)
+    }
+}
+
+priv fn s7_norm_i64(comp: xb_nbt.NbtCompound, mut merged: xb_nbt.NbtCompound, key: str) {
+    if s8_mob_extra_i64_num(comp, key) is .Some(v) {
+        merged.put_long(key.clone(), v)
+    }
+}
+
+priv fn s7_norm_byte_i8(comp: xb_nbt.NbtCompound, mut merged: xb_nbt.NbtCompound, key: str) {
+    if s8_mob_extra_i32_num(comp, key) is .Some(v) {
+        let clamped = xb_math.clamp_i32(v, -128i32, 127i32)
+        merged.put_byte(key.clone(), clamped.to_i8())
+    }
+}
+
+/// Applies mob age/baby flags and canonicalizes synced NBT types in `merged`
+/// so `spawn_finalize` and `mobs_wire_sync` read exact Rust-equivalent wire values.
+pub fn s7_apply_mob_extra_fields(
+    mut srv: ServerState,
+    eid: u32,
+    comp: xb_nbt.NbtCompound,
+    mut merged: xb_nbt.NbtCompound,
+) {
+    let .Some(kind) = srv.stage8.mobs.kind_of(eid) else {
+        return
+    }
+    s7_norm_bool(comp, mut merged, "LeftHanded")
+    s7_norm_bool(comp, mut merged, "AgeLocked")
+    s7_norm_bool(comp, mut merged, "NoGravity")
+    s7_norm_bool(comp, mut merged, "Silent")
+    s7_norm_bool(comp, mut merged, "CustomNameVisible")
+    s7_norm_i32(comp, mut merged, "ForcedAge")
+
+    let has_age = s8_mob_extra_i32_num(comp, "Age")
+    if has_age is .Some(age) {
+        if s7_kind_has_age_field(kind) {
+            if srv.stage8.mobs.row_of(eid) is .Some(row) {
+                if row < srv.stage8.mobs.hot.len() {
+                    let v = srv.stage8.mobs.hot.view_of_mut()
+                    v.age_ticks[row] = age
+                }
+            }
+            if kind == .Tadpole {
+                merged.put_int("Age", age)
+            }
+        }
+    }
+    if s8_mob_extra_bool_num(comp, "IsBaby") is .Some(baby) {
+        merged.put_bool("IsBaby", baby)
+        if s7_kind_uses_is_baby(kind) {
+            if srv.stage8.mobs.row_of(eid) is .Some(row) {
+                if row < srv.stage8.mobs.hot.len() {
+                    let v = srv.stage8.mobs.hot.view_of_mut()
+                    if baby {
+                        v.age_ticks[row] = -24000i32
+                    } else if v.age_ticks[row] < 0i32 {
+                        v.age_ticks[row] = 0i32
+                    }
+                }
+            }
+        } else if has_age.is_none() && baby {
+            // Preserve Blood's existing `IsBaby:1b` shorthand when `Age` is omitted.
+            if srv.stage8.mobs.row_of(eid) is .Some(row) {
+                if row < srv.stage8.mobs.hot.len() {
+                    let v = srv.stage8.mobs.hot.view_of_mut()
+                    v.age_ticks[row] = -24000i32
+                }
+            }
+        }
+    }
+
+    match kind {
+        .ZombieVillager => {
+            let has_vd = comp.get_compound("VillagerData").is_some()
+                || merged.get_compound("VillagerData").is_some()
+            let explicit = s8_mob_extra_bool_num(comp, "VillagerDataFinalized")
+                ?? s8_mob_extra_bool_num(merged, "VillagerDataFinalized")
+                ?? false
+            merged.put_bool("VillagerDataFinalized", explicit || has_vd)
+        },
+        .Villager => {
+            s7_norm_bool(comp, mut merged, "VillagerDataFinalized")
+            s7_norm_i32(comp, mut merged, "UnhappyCounter")
+            s7_norm_byte_i8(comp, mut merged, "FoodLevel")
+        },
+        .WanderingTrader | .Panda => {
+            s7_norm_i32(comp, mut merged, "UnhappyCounter")
+        },
+        .Slime | .MagmaCube => {
+            if s8_mob_extra_i32_num(comp, "Size") is .Some(raw_sz) {
+                let loaded = xb_math.clamp_i32(raw_sz + 1i32, 1i32, 127i32)
+                merged.put_int("Size", loaded - 1i32)
+            }
+        },
+        .SulfurCube => {
+            if s8_mob_extra_i32_num(comp, "Size") is .Some(raw_sz) {
+                let loaded = xb_math.clamp_i32(raw_sz + 1i32, 1i32, 127i32)
+                merged.put_int("Size", loaded - 1i32)
+            }
+            if s8_mob_extra_bool_num(comp, "FromBucket") is .Some(fb) {
+                merged.put_bool("FromBucket", fb)
+            } else if s8_mob_extra_bool_num(comp, "from_bucket") is .Some(fb2) {
+                merged.put_bool("FromBucket", fb2)
+            }
+            if s8_mob_extra_i32_num(comp, "fuse") is .Some(fval) {
+                merged.put_int("fuse", fval)
+                merged.put_int("max_fuse", fval)
+            } else {
+                s7_norm_i32(comp, mut merged, "max_fuse")
+            }
+        },
+        .Skeleton => {
+            s7_norm_i32(comp, mut merged, "StrayConversionTime")
+        },
+        .Bogged => {
+            s7_norm_bool(comp, mut merged, "Sheared")
+        },
+        .Sheep => {
+            s7_norm_bool(comp, mut merged, "Sheared")
+            s7_norm_byte_i8(comp, mut merged, "Color")
+        },
+        .Rabbit => {
+            s7_norm_i32(comp, mut merged, "RabbitType")
+        },
+        .Wolf => {
+            s7_norm_bool(comp, mut merged, "Sitting")
+            s7_norm_bool(comp, mut merged, "Tame")
+            s7_norm_bool(comp, mut merged, "Interested")
+            s7_norm_i32(comp, mut merged, "CollarColor")
+            if s8_mob_extra_i64_num(comp, "AngerEndTime") is .Some(aet) {
+                merged.put_long("AngerEndTime", aet)
+            } else if s8_mob_extra_i64_num(comp, "anger_end_time") is .Some(aet2) {
+                merged.put_long("AngerEndTime", aet2)
+            } else if s8_mob_extra_i64_num(comp, "AngerTime") is .Some(at) {
+                merged.put_long("AngerEndTime", at)
+            }
+        },
+        .Cat => {
+            s7_norm_bool(comp, mut merged, "Sitting")
+            s7_norm_bool(comp, mut merged, "Tame")
+            s7_norm_i32(comp, mut merged, "CollarColor")
+        },
+        .Parrot => {
+            s7_norm_bool(comp, mut merged, "Sitting")
+            s7_norm_bool(comp, mut merged, "Tame")
+            s7_norm_i32(comp, mut merged, "Variant")
+        },
+        .Fox => {
+            s7_norm_bool(comp, mut merged, "Sitting")
+            s7_norm_bool(comp, mut merged, "Crouching")
+            s7_norm_bool(comp, mut merged, "Interested")
+            s7_norm_bool(comp, mut merged, "Pouncing")
+            s7_norm_bool(comp, mut merged, "Sleeping")
+            s7_norm_bool(comp, mut merged, "Faceplanted")
+            s7_norm_bool(comp, mut merged, "Defending")
+        },
+        .Goat => {
+            s7_norm_bool(comp, mut merged, "IsScreamingGoat")
+            s7_norm_bool(comp, mut merged, "HasLeftHorn")
+            s7_norm_bool(comp, mut merged, "HasRightHorn")
+        },
+        .Axolotl | .TropicalFish => {
+            s7_norm_bool(comp, mut merged, "FromBucket")
+            s7_norm_i32(comp, mut merged, "Variant")
+        },
+        .Cod | .Salmon | .Pufferfish => {
+            s7_norm_bool(comp, mut merged, "FromBucket")
+        },
+        .IronGolem => {
+            s7_norm_bool(comp, mut merged, "PlayerCreated")
+        },
+        .Phantom => {
+            s7_norm_i32(comp, mut merged, "size")
+        },
+        .Horse | .Donkey | .Mule | .SkeletonHorse | .ZombieHorse
+        | .Llama | .TraderLlama | .Camel | .CamelHusk => {
+            s7_norm_bool(comp, mut merged, "Tame")
+            s7_norm_bool(comp, mut merged, "Bred")
+            s7_norm_bool(comp, mut merged, "Eating")
+            s7_norm_bool(comp, mut merged, "Standing")
+            s7_norm_bool(comp, mut merged, "MouthOpen")
+            s7_norm_bool(comp, mut merged, "ChestedHorse")
+            s7_norm_i32(comp, mut merged, "Strength")
+            s7_norm_i32(comp, mut merged, "Variant")
+        },
+        _ => {},
+    }
+}

@@ -1,0 +1,257 @@
+/// Deterministic static tests for dimension-isolated trial spawners and vaults
+/// across Overworld and runtime-managed `SurvivalDim.Custom` worlds.
+/// Note: Tests are intentionally not executed in this edit-only assignment.
+namespace xb_server
+
+@budget(max_heap_allocs: 0)
+priv fn bench_idle_other_dims_trials(mut srv: ServerState) needs { xb_net.NetTransport, xb_plugins.HotLoader } {
+    step_other_dimensions(mut srv)
+    step_dim_trials_and_vaults(mut srv)
+}
+
+priv fn mtt_setup_server() -> (bool, ServerState) {
+    let srv = ServerState.new_live(ServerConfig.default(), xb_synced_reg.SyncedRegistries.minimal_overworld_fallback(), .None)
+    srv.stage7.gamerules.spawn_radius = 0
+    let blocks_json = """
+    {"state_fields":["props","destroy_speed","explosion_resistance","light","light_damp","occludes","solid","blocks_motion","random_tick","air","replaceable","liquid","extra"],"shapes":[],"blocks":[{"name":"minecraft:air","id":0,"friction":0.6,"speed_factor":1.0,"jump_factor":1.0,"explosion_resistance":0.0,"bounce_restitution":0.0,"property_keys":[],"property_values":[],"state_min":0,"state_max":0,"default_state":0,"has_block_entity":false},{"name":"minecraft:stone","id":1,"item":"minecraft:stone","friction":0.6,"speed_factor":1.0,"jump_factor":1.0,"explosion_resistance":6.0,"bounce_restitution":0.0,"property_keys":[],"property_values":[],"state_min":1,"state_max":1,"default_state":1,"has_block_entity":false},{"name":"minecraft:trial_spawner","id":2,"item":"minecraft:trial_spawner","friction":0.6,"speed_factor":1.0,"jump_factor":1.0,"explosion_resistance":50.0,"bounce_restitution":0.0,"property_keys":["ominous","trial_spawner_state"],"property_values":[["false","true"],["inactive","waiting_for_players","active","waiting_for_reward_ejection","ejecting_reward","cooldown"]],"state_min":2,"state_max":13,"default_state":2,"has_block_entity":true},{"name":"minecraft:vault","id":3,"item":"minecraft:vault","friction":0.6,"speed_factor":1.0,"jump_factor":1.0,"explosion_resistance":50.0,"bounce_restitution":0.0,"property_keys":["ominous","vault_state"],"property_values":[["false","true"],["inactive","active","unlocking","ejecting"]],"state_min":14,"state_max":21,"default_state":14,"has_block_entity":true}],"states":[[[],0.0,0.0,0,0,false,false,false,false,true,true,false,0],[[],1.5,6.0,0,15,true,true,true,false,false,false,false,1],[["false","inactive"],50.0,50.0,4,0,false,true,true,false,false,false,false,2],[["false","waiting_for_players"],50.0,50.0,4,0,false,true,true,false,false,false,false,2],[["false","active"],50.0,50.0,8,0,false,true,true,false,false,false,false,2],[["false","waiting_for_reward_ejection"],50.0,50.0,8,0,false,true,true,false,false,false,false,2],[["false","ejecting_reward"],50.0,50.0,8,0,false,true,true,false,false,false,false,2],[["false","cooldown"],50.0,50.0,4,0,false,true,true,false,false,false,false,2],[["true","inactive"],50.0,50.0,4,0,false,true,true,false,false,false,false,2],[["true","waiting_for_players"],50.0,50.0,4,0,false,true,true,false,false,false,false,2],[["true","active"],50.0,50.0,8,0,false,true,true,false,false,false,false,2],[["true","waiting_for_reward_ejection"],50.0,50.0,8,0,false,true,true,false,false,false,false,2],[["true","ejecting_reward"],50.0,50.0,8,0,false,true,true,false,false,false,false,2],[["true","cooldown"],50.0,50.0,4,0,false,true,true,false,false,false,false,2],[["false","inactive"],50.0,50.0,6,0,false,true,true,false,false,false,false,3],[["false","active"],50.0,50.0,12,0,false,true,true,false,false,false,false,3],[["false","unlocking"],50.0,50.0,12,0,false,true,true,false,false,false,false,3],[["false","ejecting"],50.0,50.0,12,0,false,true,true,false,false,false,false,3],[["true","inactive"],50.0,50.0,6,0,false,true,true,false,false,false,false,3],[["true","active"],50.0,50.0,12,0,false,true,true,false,false,false,false,3],[["true","unlocking"],50.0,50.0,12,0,false,true,true,false,false,false,false,3],[["true","ejecting"],50.0,50.0,12,0,false,true,true,false,false,false,false,3]]}
+    """
+    let breg_opt: Option<xb_data.BlockRegistry> = try {
+        .Some(xb_data.BlockRegistry.parse(std.bytes.of_str(blocks_json).view_of(), "mem:mtt_blocks.json")?)
+    } catch {
+        err => { let _ = err; .None },
+    }
+    let .Some(breg) = move breg_opt else { return (false, move srv) }
+    // Install registry-compatible terrain before generating the spawn chunk:
+    // states 9 and 10 here are trial spawners, not grass and dirt.
+    srv.flat_spec = xb_world_core.FlatSpec.classic_overworld(1u32, 1u32, 1u32, 0u32)
+    let _ = srv.world.get_or_generate_flat(xb_math.ChunkPos.new(0, 0), srv.flat_spec)
+    let breg_view: Option<view xb_data.BlockRegistry> = .Some(breg)
+    let opacity = build_light_opacity(breg_view, 1u32, 1u32, 1u32)
+    srv.light = xb_light.LightEngine.new(srv.flat_spec.min_y, srv.flat_spec.section_count, true, move opacity)
+    srv.stage6 = Stage6State.new_seeded(breg_view, 0i64)
+    srv.stage10 = Stage10State.new(srv.level_dat.seed, breg_view, srv.synced_registries, srv.stage6.blocks)
+    srv.difficulty = 2u8
+    srv.stage8.difficulty = 2u8
+    srv.stage7.gamerules.do_mob_spawning = true
+    srv.block_registry = .Some(move breg)
+    (true, move srv)
+}
+
+priv fn mtt_trial_nbt_for_mob(mob_id: str, ominous: bool) -> xb_nbt.NbtCompound {
+    let ent = xb_nbt.NbtCompound.new()
+    ent.put_str("id", mob_id.clone())
+    let data = xb_nbt.NbtCompound.new()
+    data.put_compound("entity", move ent)
+    let entry = xb_nbt.NbtCompound.new()
+    entry.put_compound("data", move data)
+    entry.put_int("weight", 1i32)
+    let pots = xb_nbt.NbtList.new()
+    pots.push(.Compound(move entry))
+    let cfg = xb_nbt.NbtCompound.new()
+    cfg.put_list("spawn_potentials", move pots)
+    cfg.put_int("ticks_between_spawn", 40i32)
+    let root = xb_nbt.NbtCompound.new()
+    let config = if ominous { "ominous_config" } else { "normal_config" }
+    root.put_compound(config, move cfg)
+    root
+}
+
+priv fn mtt_vault_rewarded_nbt(u: xb_proto.Uuid) -> xb_nbt.NbtCompound {
+    let list = xb_nbt.NbtList.new()
+    list.push(s10_uuid_tag(u))
+    let sd = xb_nbt.NbtCompound.new()
+    sd.put_list("rewarded_players", move list)
+    let root = xb_nbt.NbtCompound.new()
+    root.put_compound("server_data", move sd)
+    root
+}
+
+priv fn mtt_stamp_chamber(
+    mut srv: ServerState,
+    dim: xb_survival.SurvivalDim,
+    trial_pos: xb_math.BlockPos,
+    vault_pos: xb_math.BlockPos,
+    ominous_trial: bool,
+    mob_id: str,
+) needs { std.sys.Fs, xb_net.NetTransport } {
+    let entered = dim_enter(mut srv, dim)
+    let trial_spec = if ominous_trial {
+        "minecraft:trial_spawner[ominous=true,trial_spawner_state=waiting_for_players]"
+    } else {
+        "minecraft:trial_spawner[ominous=false,trial_spawner_state=waiting_for_players]"
+    }
+    let blocks: Vec<xb_api.WorldEditBlock> = [
+        xb_api.WorldEditBlock {
+            x: trial_pos.x,
+            y: trial_pos.y,
+            z: trial_pos.z,
+            block: trial_spec,
+        },
+        xb_api.WorldEditBlock {
+            x: vault_pos.x,
+            y: vault_pos.y,
+            z: vault_pos.z,
+            block: "minecraft:vault[ominous=false,vault_state=inactive]",
+        },
+    ]
+    let res = we_apply_batch(mut srv, dim, blocks.view_of())
+    assert(res == .Ok(2u64))
+    assert(s10_trial_apply_nbt_ex(mut srv, trial_pos, mtt_trial_nbt_for_mob(mob_id, ominous_trial), false))
+    if entered {
+        dim_leave(mut srv)
+    }
+}
+
+priv fn mtt_trial_state_name(srv: ServerState, dim_code: u8, pos: xb_math.BlockPos) -> str {
+    s6_prop_value(srv, dim_get_block(srv, dim_code, pos), "trial_spawner_state") ?? ""
+}
+
+priv fn mtt_vault_state_name(srv: ServerState, dim_code: u8, pos: xb_math.BlockPos) -> str {
+    s6_prop_value(srv, dim_get_block(srv, dim_code, pos), "vault_state") ?? ""
+}
+
+test "managed_trials_same_xyz_isolation_bulk_stamp_advancement_and_unload" {
+    let (ok, srv) = mtt_setup_server()
+    assert(ok)
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        assert(managed_create(mut srv, "arena_a", "normal", "void", 101i64))
+        assert(managed_create(mut srv, "arena_b", "normal", "void", 202i64))
+        let dim_a = managed_resolve(srv, "arena_a") ?? .Overworld
+        let dim_b = managed_resolve(srv, "arena_b") ?? .Overworld
+        let code_a = ml_dim_code(dim_a)
+        let code_b = ml_dim_code(dim_b)
+        assert(code_a >= MANAGED_SLOT_MIN && code_b >= MANAGED_SLOT_MIN && code_a != code_b)
+
+        let trial_pos = xb_math.BlockPos.new(8, 20, 8)
+        let vault_pos = xb_math.BlockPos.new(10, 20, 8)
+        let cpos = trial_pos.chunk_pos()
+
+        // Bulk template paste stamps identical coordinates in Overworld, arena_a, and arena_b.
+        mtt_stamp_chamber(mut srv, .Overworld, trial_pos, vault_pos, false, "minecraft:zombie")
+        mtt_stamp_chamber(mut srv, dim_a, trial_pos, vault_pos, false, "minecraft:skeleton")
+        mtt_stamp_chamber(mut srv, dim_b, trial_pos, vault_pos, true, "minecraft:breeze")
+
+        assert(srv.stage10.trial_spawners.len() == 1u64)
+        assert(srv.stage10.vaults.len() == 1u64)
+        assert(!srv.stage10.trial_spawners[0].ominous)
+        assert(s10_has_trial_vault_in_dim(srv, code_a))
+        assert(s10_has_trial_vault_in_dim(srv, code_b))
+        if srv.stage10.dim_trial_spawners.get_view(code_b) is .Some(mb) {
+            if mb.get_view(trial_pos.pack_long()) is .Some(sp_b) {
+                assert(sp_b.ominous)
+            } else {
+                assert(false)
+            }
+        } else {
+            assert(false)
+        }
+
+        // Verify per-dimension NBT independence at identical xyz.
+        let key_ow = S10DimKey { dim: 0u8, pos: trial_pos.pack_long() }
+        let key_a = S10DimKey { dim: code_a, pos: trial_pos.pack_long() }
+        let key_b = S10DimKey { dim: code_b, pos: trial_pos.pack_long() }
+        assert(srv.stage10.trial_data.get_view(key_ow).is_some())
+        assert(srv.stage10.trial_data.get_view(key_a).is_some())
+        assert(srv.stage10.trial_data.get_view(key_b).is_some())
+
+        // Join Alice in Overworld standing directly on the chamber coords.
+        let alice = join_offline_player(mut srv, hub, "Alice")
+        let alice_uuid = xb_proto.Uuid.nil()
+        if srv.sessions.remove(alice.raw) is .Some(s) {
+            s.x = 8.5
+            s.y = 20.0
+            s.z = 8.5
+            s.vitals.gamemode = .Survival
+            alice_uuid = s.uuid
+            srv.sessions.insert(alice.raw, move s)
+        }
+        let _ = drain_s2c(hub, alice)
+
+        // With Alice in Overworld only, arena_a and arena_b must remain inactive/waiting.
+        for _ in 0..25 {
+            srv.tick += 1u64
+            step_other_dimensions(mut srv)
+            step_stage10_tick(mut srv)
+        }
+        assert(mtt_trial_state_name(srv, 0u8, trial_pos) == "active")
+        assert(mtt_vault_state_name(srv, 0u8, vault_pos) == "active")
+        assert(mtt_trial_state_name(srv, code_a, trial_pos) == "waiting_for_players")
+        assert(mtt_vault_state_name(srv, code_a, vault_pos) == "inactive")
+        assert(mtt_trial_state_name(srv, code_b, trial_pos) == "waiting_for_players")
+        assert(mtt_vault_state_name(srv, code_b, vault_pos) == "inactive")
+
+        // Move Alice into arena_a at the exact same coordinates.
+        assert(managed_transfer(mut srv, alice.raw, dim_a, 8.5, 20.0, 8.5, 0.0f32, 0.0f32))
+        let _ = drain_s2c(hub, alice)
+        for _ in 0..25 {
+            srv.tick += 1u64
+            step_other_dimensions(mut srv)
+            step_stage10_tick(mut srv)
+        }
+        assert(mtt_trial_state_name(srv, code_a, trial_pos) == "active")
+        assert(mtt_vault_state_name(srv, code_a, vault_pos) == "active")
+        assert(mtt_trial_state_name(srv, code_b, trial_pos) == "waiting_for_players")
+        assert(mtt_vault_state_name(srv, code_b, vault_pos) == "inactive")
+
+        // Mark Alice rewarded in arena_a's vault ONLY and verify export isolation.
+        if dim_enter(mut srv, dim_a) {
+            assert(s10_vault_apply_nbt(mut srv, vault_pos, mtt_vault_rewarded_nbt(alice_uuid), true))
+            let exp_a = s10_export_chunk_block_entities(srv, cpos)
+            let found_a = false
+            for i in 0..exp_a.len() {
+                if exp_a[i].get_str("id") is .Some(id) && id == "minecraft:vault" {
+                    if exp_a[i].get_compound("server_data") is .Some(sd) {
+                        if sd.get_list("rewarded_players") is .Some(rl) {
+                            found_a = rl.len() == 1u64
+                        }
+                    }
+                }
+            }
+            assert(found_a)
+            dim_leave(mut srv)
+        } else {
+            assert(false)
+        }
+        assert(s10_clone_vault_rewarded_uuids(srv, code_a, vault_pos).len() == 1u64)
+        assert(s10_clone_vault_rewarded_uuids(srv, code_b, vault_pos).is_empty())
+        assert(s10_clone_vault_rewarded_uuids(srv, 0u8, vault_pos).is_empty())
+
+        // Unload arena_a's chunk and verify its maps clear without disturbing arena_b or Overworld.
+        let unload_keys: Vec<i64> = [cpos.pack_long()]
+        ml_unload_chunks(mut srv, code_a, unload_keys.view_of())
+        assert(!s10_has_trial_vault_in_dim(srv, code_a))
+        assert(s10_has_trial_vault_in_dim(srv, code_b))
+        assert(srv.stage10.trial_spawners.len() == 1u64)
+        assert(srv.stage10.vaults.len() == 1u64)
+
+        // Restore arena_a's chunk and verify trial config and vault rewarded_uuids persisted.
+        assert(ml_restore_chunk_memory(mut srv, code_a, cpos))
+        assert(s10_has_trial_vault_in_dim(srv, code_a))
+        assert(s10_clone_vault_rewarded_uuids(srv, code_a, vault_pos).len() == 1u64)
+        assert(s10_clone_vault_rewarded_uuids(srv, code_b, vault_pos).is_empty())
+
+        // World-edit remove in arena_b clears arena_b ONLY.
+        if dim_enter(mut srv, dim_b) {
+            let rm = we_apply_fill(mut srv, dim_b, trial_pos.x, trial_pos.y, trial_pos.z, vault_pos.x, vault_pos.y, vault_pos.z, "minecraft:air")
+            assert(rm == .Ok(2u64))
+            dim_leave(mut srv)
+        } else {
+            assert(false)
+        }
+        assert(!s10_has_trial_vault_in_dim(srv, code_b))
+        assert(s10_has_trial_vault_in_dim(srv, code_a))
+        assert(srv.stage10.trial_spawners.len() == 1u64)
+
+        // Transfer Alice back to Overworld, unload arena_a, and verify cleanup before the next tick.
+        assert(managed_transfer(mut srv, alice.raw, .Overworld, 0.5, 20.0, 0.5, 0.0f32, 0.0f32))
+        assert(managed_unload(mut srv, "arena_a"))
+        assert(!s10_has_trial_vault_in_dim(srv, code_a))
+        assert(srv.stage10.trial_data.get_view(key_a).is_none())
+        assert(srv.stage10.trial_data.get_view(key_ow).is_some())
+        assert(srv.stage10.vaults.len() == 1u64)
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}

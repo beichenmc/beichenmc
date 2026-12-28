@@ -1,0 +1,309 @@
+/// Focused regression tests for combat packets and command feedback:
+/// - Positive melee hit delivers CB69 -> CB26 -> CB44 to the victim (CB26 only
+///   to attacker and witness).
+/// - Blocked shield hit emits no CB35:29, no CB69/CB26/CB44, retains the block
+///   sound packet, and leaves victim health unchanged.
+/// - `/give` above `max_allowed` emits `commands.give.failed.toomanyitems` with
+///   `color == .Some("red")` and marks the feedback entry as an error.
+namespace xb_server
+
+priv fn cw_count_entity_event(
+    frames: [Vec<u8>],
+    want_eid: i32,
+    want_event: i8,
+) -> u64 fails { xb_proto.ProtoError } {
+    let n: u64 = 0u64
+    for i in 0..frames.len() {
+        let (pid, r) = read_pkt_id(frames[i].view_of())?
+        if pid == xb_proto.PLAY_CB_ENTITY_EVENT {
+            let ev = xb_proto.EntityEvent.decode(mut r)?
+            if ev.entity_id == want_eid && ev.event_id == want_event {
+                n += 1u64
+            }
+        }
+    }
+    n
+}
+
+priv fn cw_count_sound(frames: [Vec<u8>]) -> u64 fails { xb_proto.ProtoError } {
+    let n: u64 = 0u64
+    for i in 0..frames.len() {
+        let (pid, _) = read_pkt_id(frames[i].view_of())?
+        if pid == xb_proto.PLAY_CB_SOUND {
+            n += 1u64
+        }
+    }
+    n
+}
+
+test "combat_wire_victim_order_69_26_44" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    let cfg = ServerConfig.default()
+    cfg.compression_threshold = -1
+    cfg.view_distance = 3u8
+    let err_seen = false
+    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs, xb_plugins.HotLoader.Noop, xb_net.NetTransport.Loopback(hub_lay) } {
+      try {
+        let srv = ServerState.minimal(move cfg)
+        srv.stage7.gamerules.do_mob_spawning = false
+        srv.stage7.gamerules.pvp = true
+        let alice = join_offline_player(mut srv, hub, "Alice")
+        let bob = join_offline_player(mut srv, hub, "Bob")
+        let witness = join_offline_player(mut srv, hub, "Witness")
+        let _ = handle_rcon_command(mut srv, "xgamemode Alice survival")
+        let _ = handle_rcon_command(mut srv, "xgamemode Bob survival")
+        let _ = handle_rcon_command(mut srv, "xgamemode Witness survival")
+        let _ = handle_rcon_command(mut srv, "xgive Alice minecraft:iron_sword 1 36")
+        let bob_eid = 0i32
+        if srv.sessions.remove(alice.raw) is .Some(s) {
+            s.loaded = true
+            s.x = 0.5
+            s.y = -60.0
+            s.z = 0.5
+            s.yaw = -90.0f32
+            s.on_ground = true
+            s.ticks_since_attack = 100u32
+            s.vitals.health = 20.0f32
+            srv.sessions.insert(alice.raw, move s)
+        }
+        if srv.sessions.remove(bob.raw) is .Some(s) {
+            bob_eid = s.entity_id
+            s.loaded = true
+            s.x = 2.5
+            s.y = -60.0
+            s.z = 0.5
+            s.yaw = 90.0f32
+            s.on_ground = true
+            s.vitals.health = 20.0f32
+            srv.sessions.insert(bob.raw, move s)
+        }
+        if srv.sessions.remove(witness.raw) is .Some(s) {
+            s.loaded = true
+            s.x = 1.5
+            s.y = -60.0
+            s.z = 4.5
+            s.yaw = 180.0f32
+            s.on_ground = true
+            srv.sessions.insert(witness.raw, move s)
+        }
+        tr_reconcile_all_now(mut srv)
+        for _ in 0..25 {
+            step_tick(mut srv, .Some(0u64))
+        }
+        let _ = drain_s2c(hub, alice)
+        let _ = drain_s2c(hub, bob)
+        let _ = drain_s2c(hub, witness)
+
+        let w = xb_proto.PacketWriter.new()
+        xb_proto.Attack { entity_id: bob_eid }.encode(mut w)
+        send_c2s(hub, alice, xb_proto.PLAY_SB_ATTACK, w)
+        step_tick(mut srv, .Some(0u64))
+
+        let a_ids = ca_decode_ids(drain_s2c(hub, alice).view_of())?
+        let b_ids = ca_decode_ids(drain_s2c(hub, bob).view_of())?
+        let w_ids = ca_decode_ids(drain_s2c(hub, witness).view_of())?
+
+        assert ca_player_health(srv, bob.raw) < 20.0f32
+        assert ca_count_id(b_ids.view_of(), xb_proto.PLAY_CB_PLAYER_COMBAT_ENTER) == 1u64
+        assert ca_count_id(b_ids.view_of(), xb_proto.PLAY_CB_DAMAGE_EVENT) == 1u64
+        assert ca_count_id(b_ids.view_of(), xb_proto.PLAY_CB_HURT_ANIMATION) == 1u64
+        if ca_first_index(b_ids.view_of(), xb_proto.PLAY_CB_PLAYER_COMBAT_ENTER) is .Some(i69) {
+            if ca_first_index(b_ids.view_of(), xb_proto.PLAY_CB_DAMAGE_EVENT) is .Some(i26) {
+                if ca_first_index(b_ids.view_of(), xb_proto.PLAY_CB_HURT_ANIMATION) is .Some(i44) {
+                    assert i69 < i26
+                    assert i26 < i44
+                } else {
+                    assert false
+                }
+            } else {
+                assert false
+            }
+        } else {
+            assert false
+        }
+
+        assert ca_count_id(a_ids.view_of(), xb_proto.PLAY_CB_PLAYER_COMBAT_ENTER) == 0u64
+        assert ca_count_id(a_ids.view_of(), xb_proto.PLAY_CB_HURT_ANIMATION) == 0u64
+        assert ca_count_id(a_ids.view_of(), xb_proto.PLAY_CB_DAMAGE_EVENT) == 1u64
+        assert ca_count_id(w_ids.view_of(), xb_proto.PLAY_CB_PLAYER_COMBAT_ENTER) == 0u64
+        assert ca_count_id(w_ids.view_of(), xb_proto.PLAY_CB_HURT_ANIMATION) == 0u64
+        assert ca_count_id(w_ids.view_of(), xb_proto.PLAY_CB_DAMAGE_EVENT) == 1u64
+      } catch {
+        err => {
+            let _ = err
+            err_seen = true
+        },
+      }
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+    assert !err_seen
+}
+
+test "combat_wire_shield_block_no_event29_retains_sound" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    let cfg = ServerConfig.default()
+    cfg.compression_threshold = -1
+    cfg.view_distance = 3u8
+    let err_seen = false
+    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs, xb_plugins.HotLoader.Noop, xb_net.NetTransport.Loopback(hub_lay) } {
+      try {
+        let srv = ServerState.minimal(move cfg)
+        srv.stage7.gamerules.do_mob_spawning = false
+        srv.stage7.gamerules.pvp = true
+        let alice = join_offline_player(mut srv, hub, "Alice")
+        let bob = join_offline_player(mut srv, hub, "Bob")
+        let witness = join_offline_player(mut srv, hub, "Witness")
+        let _ = handle_rcon_command(mut srv, "xgamemode Alice survival")
+        let _ = handle_rcon_command(mut srv, "xgamemode Bob survival")
+        let _ = handle_rcon_command(mut srv, "xgamemode Witness survival")
+        let _ = handle_rcon_command(mut srv, "xgive Alice minecraft:iron_sword 1 36")
+        let bob_eid = 0i32
+        if srv.sessions.remove(alice.raw) is .Some(s) {
+            s.loaded = true
+            s.x = 0.5
+            s.y = -60.0
+            s.z = 0.5
+            s.yaw = -90.0f32
+            s.on_ground = true
+            s.ticks_since_attack = 100u32
+            s.vitals.health = 20.0f32
+            srv.sessions.insert(alice.raw, move s)
+        }
+        if srv.sessions.remove(bob.raw) is .Some(s) {
+            bob_eid = s.entity_id
+            s.loaded = true
+            s.x = 2.5
+            s.y = -60.0
+            s.z = 0.5
+            s.yaw = 90.0f32
+            s.on_ground = true
+            s.vitals.health = 20.0f32
+            s.shield_blocking = true
+            s.shield_cooldown_ticks = 0u16
+            s.is_using_item = true
+            s.use_item_hand = 1
+            s.use_item_slot = xb_menu.SLOT_OFFHAND.to_u8()
+            s.use_item_total_ticks = 72000
+            s.use_item_ticks_remaining = 72000
+            s.use_item_elapsed = xb_combat.SHIELD_BLOCK_DELAY_TICKS + 1
+            let shield_id = resolve_item_id(srv, "minecraft:shield") ?? xb_menu.FALLBACK_SHIELD
+            s.inventory.slots[xb_menu.SLOT_OFFHAND] = xb_menu.ItemStack.new(shield_id, 1u8, 1u8)
+            srv.sessions.insert(bob.raw, move s)
+        }
+        if srv.sessions.remove(witness.raw) is .Some(s) {
+            s.loaded = true
+            s.x = 1.5
+            s.y = -60.0
+            s.z = 4.5
+            s.yaw = 180.0f32
+            s.on_ground = true
+            srv.sessions.insert(witness.raw, move s)
+        }
+        tr_reconcile_all_now(mut srv)
+        for _ in 0..25 {
+            step_tick(mut srv, .Some(0u64))
+        }
+        let _ = drain_s2c(hub, alice)
+        let _ = drain_s2c(hub, bob)
+        let _ = drain_s2c(hub, witness)
+
+        let ws = xb_proto.PacketWriter.new()
+        xb_proto.Attack { entity_id: bob_eid }.encode(mut ws)
+        send_c2s(hub, alice, xb_proto.PLAY_SB_ATTACK, ws)
+        step_tick(mut srv, .Some(0u64))
+
+        let a_f = drain_s2c(hub, alice)
+        let b_f = drain_s2c(hub, bob)
+        let w_f = drain_s2c(hub, witness)
+        let a_ids = ca_decode_ids(a_f.view_of())?
+        let b_ids = ca_decode_ids(b_f.view_of())?
+        let w_ids = ca_decode_ids(w_f.view_of())?
+
+        assert ca_player_health(srv, bob.raw) == 20.0f32
+        assert cw_count_entity_event(a_f.view_of(), bob_eid, xb_proto.ENTITY_EVENT_SHIELD_BLOCK)? == 0u64
+        assert cw_count_entity_event(b_f.view_of(), bob_eid, xb_proto.ENTITY_EVENT_SHIELD_BLOCK)? == 0u64
+        assert cw_count_entity_event(w_f.view_of(), bob_eid, xb_proto.ENTITY_EVENT_SHIELD_BLOCK)? == 0u64
+        assert cw_count_sound(b_f.view_of())? >= 1u64
+        assert ca_count_id(a_ids.view_of(), xb_proto.PLAY_CB_PLAYER_COMBAT_ENTER) == 0u64
+        assert ca_count_id(a_ids.view_of(), xb_proto.PLAY_CB_HURT_ANIMATION) == 0u64
+        assert ca_count_id(a_ids.view_of(), xb_proto.PLAY_CB_DAMAGE_EVENT) == 0u64
+        assert ca_count_id(b_ids.view_of(), xb_proto.PLAY_CB_PLAYER_COMBAT_ENTER) == 0u64
+        assert ca_count_id(b_ids.view_of(), xb_proto.PLAY_CB_HURT_ANIMATION) == 0u64
+        assert ca_count_id(b_ids.view_of(), xb_proto.PLAY_CB_DAMAGE_EVENT) == 0u64
+        assert ca_count_id(w_ids.view_of(), xb_proto.PLAY_CB_PLAYER_COMBAT_ENTER) == 0u64
+        assert ca_count_id(w_ids.view_of(), xb_proto.PLAY_CB_HURT_ANIMATION) == 0u64
+        assert ca_count_id(w_ids.view_of(), xb_proto.PLAY_CB_DAMAGE_EVENT) == 0u64
+      } catch {
+        err => {
+            let _ = err
+            err_seen = true
+        },
+      }
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+    assert !err_seen
+}
+
+test "give_toomanyitems_error_is_red_translatable" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    let cfg = ServerConfig.default()
+    cfg.compression_threshold = -1
+    let err_seen = false
+    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs, xb_plugins.HotLoader.Noop, xb_net.NetTransport.Loopback(hub_lay) } {
+      try {
+        let srv = ServerState.minimal(move cfg)
+        let items_json = """
+        {"items":[{"id":0,"name":"minecraft:air","class":"AirItem","max_stack_size":64,"components":"{}"},{"id":1,"name":"minecraft:stone","class":"BlockItem","max_stack_size":64,"components":"{}"},{"id":2,"name":"minecraft:white_bed","class":"BedItem","max_stack_size":1,"components":"{}"}]}
+        """
+        let ireg = xb_data.ItemRegistry.parse(std.bytes.of_str(items_json).view_of(), "mem:items.json")?
+        srv.item_components = load_item_components(ireg)
+        srv.item_registry = .Some(move ireg)
+        let alice = join_offline_player(mut srv, hub, "Alice")
+        let _ = drain_s2c(hub, alice)
+
+        let ctx = CmdExecCtx {
+            origin_id: -1,
+            origin_name: "Alice",
+            ox: 0.0,
+            oy: 0.0,
+            oz: 0.0,
+            yaw: 0.0f32,
+            pitch: 0.0f32,
+            is_rcon: false,
+            op_level: 4u8,
+            depth: 0u32,
+            dim: xb_survival.SurvivalDim.Overworld,
+        }
+        let parsed = xb_commands.parse_command("give Alice minecraft:white_bed 101")?
+        let prev_cap = srv.stage7.fb_capture
+        let prev_pkts = std.mem.replace(mut srv.stage7.fb_packets, [])
+        let prev_errs = std.mem.replace(mut srv.stage7.fb_errs, [])
+        let prev_fbs = std.mem.replace(mut srv.stage7.fb_fallbacks, [])
+        srv.stage7.fb_capture = true
+        let _ = exec_s7_parsed(mut srv, move parsed, ctx)
+        let pkts = std.mem.replace(mut srv.stage7.fb_packets, move prev_pkts)
+        let errs = std.mem.replace(mut srv.stage7.fb_errs, move prev_errs)
+        let _ = std.mem.replace(mut srv.stage7.fb_fallbacks, move prev_fbs)
+        srv.stage7.fb_capture = prev_cap
+
+        assert pkts.len() == 1u64
+        assert errs.len() == 1u64
+        assert errs[0]
+        assert pkts[0].color == .Some("red")
+        assert pkts[0].translate == .Some("commands.give.failed.toomanyitems")
+      } catch {
+        err => {
+            let _ = err
+            err_seen = true
+        },
+      }
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+    assert !err_seen
+}

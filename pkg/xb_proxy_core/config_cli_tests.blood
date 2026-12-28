@@ -1,0 +1,160 @@
+/// Tests for Rust-compatible CLI flags (`--config=`, `--data-dir=`,
+/// `nogui`/`--nogui`/`-nogui`), `config_path` and `brand_prefix` defaults,
+/// strict `--check-config` validation, and accepted EULA gating.
+namespace xb_proxy_core
+
+priv fn write_cli_file(path: str, content: str) needs { std.sys.Fs } {
+    let dir = parent_dir(path)
+    if !dir.is_empty() && dir != "." && dir != "/" {
+        let _ = try { std.sys.Fs.make_dir_all(dir)?; true } catch { std.sys.IoError { .. } => false }
+    }
+    let _ = try { std.sys.Fs.write(path, std.bytes.of_str(content))?; true } catch { std.sys.IoError { .. } => false }
+}
+
+test "Config defaults expose empty config_path and XBeichen brand_prefix" {
+    let cfg = Config.defaults()
+    assert cfg.config_path == ""
+    assert cfg.brand_prefix == "[XBeichen]"
+}
+
+test "parse_cli_args supports --config=, --data-dir=, nogui variants, and rejects invalid args" {
+    let args1: Vec<str> = ["nogui", "--config=conf/proxy.toml", "--data-dir=run/data", "--accept-eula", "--check-config"]
+    let .Ok(c1) = parse_cli_args(args1) else { assert false; return }
+    assert c1.config_path == "conf/proxy.toml"
+    assert c1.data_dir == "run/data"
+    assert c1.accept_eula
+    assert c1.check_only
+    assert !c1.show_help
+
+    let args2: Vec<str> = ["xbeichen_proxy", "--nogui", "-nogui", "nogui", "-c", "alt.toml", "--data-dir", "alt-data"]
+    let .Ok(c2) = parse_cli_args(args2) else { assert false; return }
+    assert c2.config_path == "alt.toml"
+    assert c2.data_dir == "alt-data"
+    assert !c2.accept_eula
+    assert !c2.check_only
+
+    let args3: Vec<str> = ["--help"]
+    let .Ok(c3) = parse_cli_args(args3) else { assert false; return }
+    assert c3.show_help
+
+    assert parse_cli_args(["--config="]) is .Err(_)
+    assert parse_cli_args(["--data-dir="]) is .Err(_)
+    assert parse_cli_args(["--config"]) is .Err(_)
+    assert parse_cli_args(["--data-dir"]) is .Err(_)
+    assert parse_cli_args(["--bogus"]) is .Err(_)
+}
+
+test "load_config sets config_path and brand_prefix, enforces strict parse and EULA gate" {
+    provide { std.sys.Host } {
+        let dir = "/tmp/xb_proxy_cli_test_v1"
+        let cfg_path = "$dir/proxy.toml"
+        let data_dir = "$dir/custom-data"
+        write_cli_file("$dir/forwarding.secret", "0123456789abcdef0123456789abcdef\n")
+        write_cli_file("$dir/eula.txt", "eula=true\n")
+        write_cli_file(cfg_path, "bind = \"127.0.0.1:25577\"\nmotd = \"<gold>CLI Test\"\nbrand-prefix = \"[Custom]\"\nplayer-info-forwarding-mode = \"modern\"\nforwarding-secret-file = \"forwarding.secret\"\n[servers]\nlobby = \"127.0.0.1:25565\"\n")
+
+        let args_ok: Vec<str> = ["nogui", "--config=$cfg_path", "--data-dir=$data_dir", "--nogui", "-nogui"]
+        let .Some(loaded) = load_config(args_ok) else { assert false; return }
+        assert loaded.config_path == cfg_path
+        assert loaded.data_dir == data_dir
+        assert loaded.brand_prefix == "[Custom]"
+        assert loaded.secret == "0123456789abcdef0123456789abcdef"
+
+        // --check-config returns a validated Config for status 0 without starting.
+        let args_check: Vec<str> = ["--config=$cfg_path", "--data-dir=$data_dir", "--check-config"]
+        let .Some(checked) = load_config(args_check) else { assert false; return }
+        assert checked.config_path == cfg_path
+        assert checked.data_dir == data_dir
+        assert checked.brand_prefix == "[Custom]"
+        assert checked.backend == "127.0.0.1:25565"
+        assert checked.secret == "0123456789abcdef0123456789abcdef"
+
+        // Malformed TOML fails even with --accept-eula.
+        let bad_path = "$dir/bad.toml"
+        write_cli_file(bad_path, "show-max-players = not_a_number\n[servers]\nlobby = \"127.0.0.1:25565\"\n")
+        let args_bad: Vec<str> = ["--config=$bad_path", "--accept-eula", "--check-config"]
+        assert load_config(args_bad) is .None
+        let args_bad_load: Vec<str> = ["--config=$bad_path", "--accept-eula"]
+        assert load_config(args_bad_load) is .None
+
+        // Unaccepted EULA blocks normal load_config when env override is absent,
+        // while --check-config still validates and returns Some(cfg).
+        let env_eula = std.sys.Env.var("BEICHEN_ACCEPT_EULA") ?? ""
+        if !is_truthy_env(env_eula) {
+            let no_eula_dir = "/tmp/xb_proxy_cli_test_no_eula"
+            let no_eula_cfg = "$no_eula_dir/proxy.toml"
+            write_cli_file("$no_eula_dir/eula.txt", "eula=false\n")
+            write_cli_file("$no_eula_dir/forwarding.secret", "0123456789abcdef0123456789abcdef\n")
+            write_cli_file(no_eula_cfg, "bind = \"127.0.0.1:25577\"\nplayer-info-forwarding-mode = \"modern\"\nforwarding-secret-file = \"forwarding.secret\"\n[servers]\nlobby = \"127.0.0.1:25565\"\n")
+            assert load_config(["--config=$no_eula_cfg"]) is .None
+            assert load_config(["--config=$no_eula_cfg", "--check-config"]) is .Some(_)
+            assert load_config(["--config=$no_eula_cfg", "--accept-eula"]) is .Some(_)
+        }
+    }
+}
+
+test "load_config --check-config skips EULA writes and rejects missing or invalid explicit configs" {
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs } {
+            let servers = "[servers]\nlobby = \"127.0.0.1:25565\"\n"
+            let valid = "bind = \"127.0.0.1:25577\"\nplayer-info-forwarding-mode = \"modern\"\nforwarding-secret-file = \"forwarding.secret\"\n$servers"
+            write_cli_file("conf/proxy.toml", valid)
+            write_cli_file("velocity.toml", valid)
+            write_cli_file("conf/forwarding.secret", "0123456789abcdef0123456789abcdef\n")
+
+            let .Some(checked) = load_config(["--config=conf/proxy.toml", "--data-dir=data", "--check-config"]) else {
+                assert false
+                return
+            }
+            assert checked.config_path == "conf/proxy.toml"
+            assert checked.data_dir == "data"
+            assert checked.backend == "127.0.0.1:25565"
+            assert !fs_exists("conf/eula.txt")
+
+            // Missing explicit --config must fail instead of falling back to velocity.toml.
+            assert load_config(["--config=conf/missing.toml", "--check-config"]) is .None
+            assert !fs_exists("conf/eula.txt")
+
+            // Missing forwarding secret must fail without generating one.
+            write_cli_file("nosec/proxy.toml", valid)
+            assert load_config(["--config=nosec/proxy.toml", "--check-config"]) is .None
+            assert !fs_exists("nosec/forwarding.secret")
+            assert !fs_exists("nosec/eula.txt")
+
+            // Invalid scalar types and invalid plhide.groups fail --check-config.
+            write_cli_file("badtype/proxy.toml", "show-max-players = \"500\"\nforwarding-secret = \"0123456789abcdef\"\n$servers")
+            assert load_config(["--config=badtype/proxy.toml", "--check-config"]) is .None
+            write_cli_file("badbool/proxy.toml", "sample-players-in-ping = \"yes\"\nforwarding-secret = \"0123456789abcdef\"\n$servers")
+            assert load_config(["--config=badbool/proxy.toml", "--check-config"]) is .None
+            write_cli_file("badgroup/proxy.toml", "forwarding-secret = \"0123456789abcdef\"\n$servers[plhide.groups.vip]\nmode = \"bogus\"\n")
+            assert load_config(["--config=badgroup/proxy.toml", "--check-config"]) is .None
+
+            // Normal runtime without --check-config still enforces EULA and creates eula.txt.
+            let env_eula = std.sys.Env.var("BEICHEN_ACCEPT_EULA") ?? ""
+            if !is_truthy_env(env_eula) {
+                assert load_config(["--config=conf/proxy.toml", "--data-dir=data"]) is .None
+                assert fs_exists("conf/eula.txt")
+            }
+        }
+    }
+}
+
+test "load_config checks default file and inline modern forwarding lengths in bytes" {
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs } {
+            let args: Vec<str> = ["--config=proxy.toml", "--data-dir=data", "--accept-eula"]
+            let servers = "[servers]\nlobby = \"127.0.0.1:25565\"\n"
+            std.sys.write_text("proxy.toml", servers)?
+            std.sys.write_text("forwarding.secret", "0123456789abcde\r\n")?
+            assert load_config(args) is .None
+            std.sys.write_text("forwarding.secret", "0123456789abcdef\r\n")?
+            let .Some(file) = load_config(args) else { assert false; return }
+            assert file.secret == "0123456789abcdef"
+            std.sys.write_text("proxy.toml", "forwarding-secret = '0123456789abcé'\n$servers")?
+            assert load_config(args) is .None
+            std.sys.write_text("proxy.toml", "forwarding-secret = '0123456789abcdé'\n$servers")?
+            let .Some(inline_cfg) = load_config(args) else { assert false; return }
+            assert inline_cfg.secret == "0123456789abcdé"
+        }
+    }
+}

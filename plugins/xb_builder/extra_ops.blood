@@ -1,0 +1,954 @@
+/// Remaining 18 builder command handlers matching the Rust reference behavior
+/// (`hpos1`, `hpos2`, `overlay`, `naturalize`, `smooth`, `line`, `cone`, `hcone`,
+/// `fixwater`, `fixlava`, `thaw`, `snow`, `green`, `flora`, `fill`, `fillr`,
+/// `removeabove`, `removebelow`).
+namespace xb_builder
+
+priv const MAX_UTIL_RADIUS: i32 = 64
+priv const WORLD_MIN_Y: i32 = -64
+priv const WORLD_MAX_Y_EXCL: i32 = 320
+
+priv fn parse_util_radius(text: str) -> Option<i32> {
+    let r = parse_i32_checked(text)?
+    if r <= 0 || r > MAX_UTIL_RADIUS {
+        return .None
+    }
+    .Some(r)
+}
+
+priv fn is_solid_for_surface(id: u32) -> bool {
+    id != BLOCK_AIR && !is_liquid_state(id) && !is_fire_state(id)
+}
+
+@overflow(wrap)
+priv fn flora_roll(x: i32, y: i32, z: i32, seed: u64) -> u64 {
+    let v = seed
+        ^ (x.to_i64().cast_unsigned() * 0x9e37_79b9_7f4a_7c15u64)
+        ^ (y.to_i64().cast_unsigned() * 0xbf58_476d_1ce4_e5b9u64)
+        ^ (z.to_i64().cast_unsigned() * 0x94d0_49bb_1331_11ebu64)
+    v = (v ^ (v >> 30u64)) * 0xbf58_476d_1ce4_e5b9u64
+    v = (v ^ (v >> 27u64)) * 0x94d0_49bb_1331_11ebu64
+    (v ^ (v >> 31u64)) % 1000u64
+}
+
+priv fn cmd_hpos(mut ctx: xb_api.HotPluginContext, lower: str, corner: u8) {
+    let pos = if ctx.block_x != 0 || ctx.block_y != 0 || ctx.block_z != 0 {
+        xb_math.BlockPos.new(ctx.block_x, ctx.block_y, ctx.block_z)
+    } else {
+        actor_block_pos(ctx)
+    }
+    set_corner_and_reply(mut ctx, lower, corner, pos)
+}
+
+priv fn cmd_overlay(mut ctx: xb_api.HotPluginContext, lower: str, args: [str]) {
+    if args.is_empty() {
+        reply(mut ctx, "[Builder] Usage: //overlay <pattern>")
+        return
+    }
+    let pat = match parse_pattern(args[0]) {
+        .Some(p) => p,
+        .None => {
+            reply(mut ctx, "[Builder] Invalid pattern: ${args[0]}")
+            return
+        },
+    }
+    let b = match require_bounded_selection(mut ctx, lower) {
+        .Some(bounds) => bounds,
+        .None => return,
+    }
+    let rng = next_player_rng(mut ctx, lower)
+    let batch = EditBatch.new()
+    let z = b.min_z
+    while z <= b.max_z {
+        let x = b.min_x
+        while x <= b.max_x {
+            let y = b.max_y
+            while y >= b.min_y {
+                let st = get_known_block(ctx, x, y, z)
+                if st != BLOCK_AIR {
+                    if y < b.max_y {
+                        let above = get_known_block(ctx, x, y + 1, z)
+                        if above == BLOCK_AIR {
+                            let next = pat.pick(mut rng)
+                            batch.record_set(ctx, x, y + 1, z, next)
+                        }
+                    }
+                    break
+                }
+                if y == b.min_y { break }
+                y -= 1
+            }
+            if x == b.max_x { break }
+            x += 1
+        }
+        if z == b.max_z { break }
+        z += 1
+    }
+    if batch.diffs.is_empty() {
+        reply(mut ctx, "[Builder] No exposed surface blocks inside the selection to overlay.")
+        return
+    }
+    let changed = commit_batch(mut ctx, lower, batch)
+    reply(mut ctx, "[Builder] Overlaid $changed block(s).")
+}
+
+priv fn cmd_naturalize(mut ctx: xb_api.HotPluginContext, lower: str) {
+    let b = match require_bounded_selection(mut ctx, lower) {
+        .Some(bounds) => bounds,
+        .None => return,
+    }
+    let batch = EditBatch.new()
+    let z = b.min_z
+    while z <= b.max_z {
+        let x = b.min_x
+        while x <= b.max_x {
+            let depth: i32 = 0
+            let y = b.max_y
+            while y >= b.min_y {
+                let st = get_known_block(ctx, x, y, z)
+                if st == BLOCK_AIR {
+                    depth = 0
+                } else {
+                    let target = if depth == 0 {
+                        BLOCK_GRASS_BLOCK
+                    } else if depth <= 3 {
+                        BLOCK_DIRT
+                    } else {
+                        BLOCK_STONE
+                    }
+                    if st != target {
+                        batch.record_set(ctx, x, y, z, target)
+                    }
+                    depth += 1
+                }
+                if y == b.min_y { break }
+                y -= 1
+            }
+            if x == b.max_x { break }
+            x += 1
+        }
+        if z == b.max_z { break }
+        z += 1
+    }
+    if batch.diffs.is_empty() {
+        reply(mut ctx, "[Builder] No naturalizable blocks needed changes.")
+        return
+    }
+    let changed = commit_batch(mut ctx, lower, batch)
+    reply(mut ctx, "[Builder] Naturalized $changed block(s).")
+}
+
+priv fn cmd_smooth(mut ctx: xb_api.HotPluginContext, lower: str, args: [str]) {
+    let iterations: i32 = 1
+    let mask_opt: Option<BlockMask> = .None
+    if args.len() == 1u64 {
+        match parse_i32_checked(args[0]) {
+            .Some(it) if it >= 1 && it <= 10 => { iterations = it },
+            _ => {
+                mask_opt = parse_mask(args[0])
+                if mask_opt is .None {
+                    reply(mut ctx, "[Builder] Invalid iteration count or mask: ${args[0]}")
+                    return
+                }
+            },
+        }
+    } else if args.len() >= 2u64 {
+        match parse_i32_checked(args[0]) {
+            .Some(it) if it >= 1 && it <= 10 => { iterations = it },
+            _ => {
+                reply(mut ctx, "[Builder] Iteration count must be 1..10.")
+                return
+            },
+        }
+        mask_opt = parse_mask(args[1])
+        if mask_opt is .None {
+            reply(mut ctx, "[Builder] Invalid mask: ${args[1]}")
+            return
+        }
+    }
+    let b = match require_bounded_selection(mut ctx, lower) {
+        .Some(bounds) => bounds,
+        .None => return,
+    }
+    let dx = b.dim_x().to_u64()
+    let dz = b.dim_z().to_u64()
+    let heights: Vec<i32> = Vec.with_capacity(dx * dz)
+    let surface_ids: Vec<u32> = Vec.with_capacity(dx * dz)
+    for iz in 0u64..dz {
+        let z = b.min_z + iz.to_i32()
+        for ix in 0u64..dx {
+            let x = b.min_x + ix.to_i32()
+            let top_y = b.min_y - 1
+            let top_id = BLOCK_STONE
+            let y = b.max_y
+            while y >= b.min_y {
+                let st = get_known_block(ctx, x, y, z)
+                if st != BLOCK_AIR && mask_allows(mask_opt, st) {
+                    top_y = y
+                    top_id = st
+                    break
+                }
+                if y == b.min_y { break }
+                y -= 1
+            }
+            heights.push(top_y)
+            surface_ids.push(top_id)
+        }
+    }
+    let next_heights: Vec<i32> = Vec.with_capacity(dx * dz)
+    for _ in 0u64..(dx * dz) {
+        next_heights.push(b.min_y - 1)
+    }
+    for _ in 0i32..iterations {
+        for iz in 0u64..dz {
+            for ix in 0u64..dx {
+                let idx = iz * dx + ix
+                let cur = heights[idx]
+                if cur < b.min_y {
+                    next_heights[idx] = cur
+                    continue
+                }
+                let sum = cur.to_i64()
+                let cnt = 1i64
+                if ix > 0u64 {
+                    let h = heights[iz * dx + (ix - 1u64)]
+                    if h >= b.min_y { sum += h.to_i64(); cnt += 1i64 }
+                }
+                if ix + 1u64 < dx {
+                    let h = heights[iz * dx + (ix + 1u64)]
+                    if h >= b.min_y { sum += h.to_i64(); cnt += 1i64 }
+                }
+                if iz > 0u64 {
+                    let h = heights[(iz - 1u64) * dx + ix]
+                    if h >= b.min_y { sum += h.to_i64(); cnt += 1i64 }
+                }
+                if iz + 1u64 < dz {
+                    let h = heights[(iz + 1u64) * dx + ix]
+                    if h >= b.min_y { sum += h.to_i64(); cnt += 1i64 }
+                }
+                let avg = ((sum + cnt / 2i64) / cnt).to_i32()
+                next_heights[idx] = std.num.clamp(avg, b.min_y, b.max_y)
+            }
+        }
+        for i in 0u64..(dx * dz) {
+            heights[i] = next_heights[i]
+        }
+    }
+    let batch = EditBatch.new()
+    for iz in 0u64..dz {
+        let z = b.min_z + iz.to_i32()
+        for ix in 0u64..dx {
+            let idx = iz * dx + ix
+            let target_y = heights[idx]
+            if target_y < b.min_y {
+                continue
+            }
+            let x = b.min_x + ix.to_i32()
+            let fill_id = surface_ids[idx]
+            let y = b.min_y
+            while y <= b.max_y {
+                if y <= target_y {
+                    if get_known_block(ctx, x, y, z) == BLOCK_AIR {
+                        batch.record_set(ctx, x, y, z, fill_id)
+                    }
+                } else {
+                    if get_known_block(ctx, x, y, z) != BLOCK_AIR {
+                        batch.record_set(ctx, x, y, z, BLOCK_AIR)
+                    }
+                }
+                if y == b.max_y { break }
+                y += 1
+            }
+        }
+    }
+    if batch.diffs.is_empty() {
+        reply(mut ctx, "[Builder] Selection is already smooth.")
+        return
+    }
+    let changed = commit_batch(mut ctx, lower, batch)
+    reply(mut ctx, "[Builder] Smoothed terrain ($changed block(s), $iterations pass(es)).")
+}
+
+priv fn cmd_line(mut ctx: xb_api.HotPluginContext, lower: str, args: [str]) {
+    if args.is_empty() {
+        reply(mut ctx, "[Builder] Usage: //line <pattern> [thickness]")
+        return
+    }
+    let pat = match parse_pattern(args[0]) {
+        .Some(p) => p,
+        .None => {
+            reply(mut ctx, "[Builder] Invalid pattern: ${args[0]}")
+            return
+        },
+    }
+    let thickness = if args.len() >= 2u64 {
+        match parse_i32_checked(args[1]) {
+            .Some(t) if t >= 0 && t <= 8 => t,
+            _ => {
+                reply(mut ctx, "[Builder] Thickness must be 0..8.")
+                return
+            },
+        }
+    } else {
+        0
+    }
+    let sel = load_selection(ctx, lower)
+    if !sel.has_p1 || !sel.has_p2 {
+        reply(mut ctx, "[Builder] Set both positions first (wand, //pos1 and //pos2).")
+        return
+    }
+    let dx = (sel.p2.x - sel.p1.x).to_i64()
+    let dy = (sel.p2.y - sel.p1.y).to_i64()
+    let dz = (sel.p2.z - sel.p1.z).to_i64()
+    let adx = if dx < 0i64 { -dx } else { dx }
+    let ady = if dy < 0i64 { -dy } else { dy }
+    let adz = if dz < 0i64 { -dz } else { dz }
+    let steps = std.num.max(adx, std.num.max(ady, adz))
+    if steps > MAX_EDIT_VOLUME {
+        reply(mut ctx, "[Builder] Line exceeds volume limit ($MAX_EDIT_VOLUME).")
+        return
+    }
+    let rng = next_player_rng(mut ctx, lower)
+    let gmask = load_global_mask(ctx, lower)
+    let batch = EditBatch.new()
+    let seen: Set<str> = Set.new()
+    let s = 0i64
+    while s <= steps {
+        let cx = if steps == 0i64 { sel.p1.x } else { sel.p1.x + ((dx * s) / steps).to_i32() }
+        let cy = if steps == 0i64 { sel.p1.y } else { sel.p1.y + ((dy * s) / steps).to_i32() }
+        let cz = if steps == 0i64 { sel.p1.z } else { sel.p1.z + ((dz * s) / steps).to_i32() }
+        let ox = -thickness
+        while ox <= thickness {
+            let oy = -thickness
+            while oy <= thickness {
+                let oz = -thickness
+                while oz <= thickness {
+                    if ox * ox + oy * oy + oz * oz <= thickness * thickness {
+                        let px = cx + ox
+                        let py = cy + oy
+                        let pz = cz + oz
+                        let key = xb_api.own_str("$px,$py,$pz")
+                        if seen.insert(key) {
+                            let prev = get_known_block(ctx, px, py, pz)
+                            if mask_allows(gmask, prev) {
+                                let next = pat.pick(mut rng)
+                                batch.record_set(ctx, px, py, pz, next)
+                            }
+                        }
+                    }
+                    oz += 1
+                }
+                oy += 1
+            }
+            ox += 1
+        }
+        s += 1i64
+    }
+    let changed = commit_batch(mut ctx, lower, batch)
+    reply(mut ctx, "[Builder] Drew line ($changed block(s)).")
+}
+
+priv fn cmd_cone(mut ctx: xb_api.HotPluginContext, lower: str, args: [str], hollow: bool) {
+    if args.len() < 2u64 {
+        let name = if hollow { "hcone" } else { "cone" }
+        reply(mut ctx, "[Builder] Usage: //$name <pattern> <radius> [height]")
+        return
+    }
+    let pat = match parse_pattern(args[0]) {
+        .Some(p) => p,
+        .None => {
+            reply(mut ctx, "[Builder] Invalid pattern: ${args[0]}")
+            return
+        },
+    }
+    let radius = match parse_i32_checked(args[1]) {
+        .Some(r) if r >= 0 && r <= MAX_RADIUS => r,
+        _ => {
+            reply(mut ctx, "[Builder] Cone radius must be 0..$MAX_RADIUS.")
+            return
+        },
+    }
+    let height = if args.len() >= 3u64 {
+        match parse_i32_checked(args[2]) {
+            .Some(h) if h >= 1 && h <= MAX_RADIUS * 2 => h,
+            _ => {
+                reply(mut ctx, "[Builder] Cone height must be 1..${MAX_RADIUS * 2}.")
+                return
+            },
+        }
+    } else {
+        std.num.max(1, radius)
+    }
+    let center = actor_block_pos(ctx)
+    let rng = next_player_rng(mut ctx, lower)
+    let gmask = load_global_mask(ctx, lower)
+    let batch = EditBatch.new()
+    let y = 0
+    while y < height {
+        let frac = if height <= 1 { 1.0 } else { (height - 1 - y).to_f64() / (height - 1).to_f64() }
+        let ry = radius.to_f64() * frac
+        let r_bound = ry.to_i32() + 1
+        let outer2 = ry * ry + 0.25
+        let inner = if ry > 1.0 { ry - 1.0 } else { -1.0 }
+        let inner2 = if inner >= 0.0 { inner * inner } else { -1.0 }
+        let dz = -r_bound
+        while dz <= r_bound {
+            let dx = -r_bound
+            while dx <= r_bound {
+                let d2 = (dx * dx + dz * dz).to_f64()
+                if d2 <= outer2 && (!hollow || y == 0 || d2 >= inner2) {
+                    let px = center.x + dx
+                    let py = center.y + y
+                    let pz = center.z + dz
+                    let prev = get_known_block(ctx, px, py, pz)
+                    if mask_allows(gmask, prev) {
+                        let next = pat.pick(mut rng)
+                        batch.record_set(ctx, px, py, pz, next)
+                    }
+                }
+                dx += 1
+            }
+            dz += 1
+        }
+        y += 1
+    }
+    let changed = commit_batch(mut ctx, lower, batch)
+    let label = if hollow { "hcone" } else { "cone" }
+    reply(mut ctx, "[Builder] Generated $label ($changed block(s)).")
+}
+
+priv fn cmd_fix_fluid(mut ctx: xb_api.HotPluginContext, lower: str, args: [str], is_lava: bool) {
+    let label = if is_lava { "lava" } else { "water" }
+    if args.is_empty() {
+        reply(mut ctx, "[Builder] Usage: //fix$label <radius>")
+        return
+    }
+    let r = match parse_util_radius(args[0]) {
+        .Some(v) => v,
+        .None => {
+            reply(mut ctx, "[Builder] Radius must be 1..$MAX_UTIL_RADIUS.")
+            return
+        },
+    }
+    let from_id = if is_lava { BLOCK_LAVA_FLOWING } else { BLOCK_WATER_FLOWING }
+    let to_id = if is_lava { BLOCK_LAVA } else { BLOCK_WATER }
+    let center = actor_block_pos(ctx)
+    let r2 = r.to_i64() * r.to_i64()
+    let batch = EditBatch.new()
+    let dz = -r
+    while dz <= r {
+        let dx = -r
+        while dx <= r {
+            if dx.to_i64() * dx.to_i64() + dz.to_i64() * dz.to_i64() <= r2 {
+                let dy = -r
+                while dy <= r {
+                    let px = center.x + dx
+                    let py = center.y + dy
+                    let pz = center.z + dz
+                    if get_known_block(ctx, px, py, pz) == from_id {
+                        batch.record_set(ctx, px, py, pz, to_id)
+                    }
+                    dy += 1
+                }
+            }
+            dx += 1
+        }
+        dz += 1
+    }
+    if batch.diffs.is_empty() {
+        reply(mut ctx, "[Builder] No flowing $label found to fix.")
+        return
+    }
+    let changed = commit_batch(mut ctx, lower, batch)
+    reply(mut ctx, "[Builder] Fixed $changed flowing $label block(s).")
+}
+
+priv fn cmd_thaw(mut ctx: xb_api.HotPluginContext, lower: str, args: [str]) {
+    if args.is_empty() {
+        reply(mut ctx, "[Builder] Usage: //thaw <radius>")
+        return
+    }
+    let r = match parse_util_radius(args[0]) {
+        .Some(v) => v,
+        .None => {
+            reply(mut ctx, "[Builder] Radius must be 1..$MAX_UTIL_RADIUS.")
+            return
+        },
+    }
+    let center = actor_block_pos(ctx)
+    let r2 = r.to_i64() * r.to_i64()
+    let batch = EditBatch.new()
+    let dz = -r
+    while dz <= r {
+        let dx = -r
+        while dx <= r {
+            if dx.to_i64() * dx.to_i64() + dz.to_i64() * dz.to_i64() <= r2 {
+                let dy = -r
+                while dy <= r {
+                    let px = center.x + dx
+                    let py = center.y + dy
+                    let pz = center.z + dz
+                    let st = get_known_block(ctx, px, py, pz)
+                    if st == BLOCK_SNOW {
+                        batch.record_set(ctx, px, py, pz, BLOCK_AIR)
+                    } else if st == BLOCK_ICE {
+                        batch.record_set(ctx, px, py, pz, BLOCK_WATER)
+                    }
+                    dy += 1
+                }
+            }
+            dx += 1
+        }
+        dz += 1
+    }
+    if batch.diffs.is_empty() {
+        reply(mut ctx, "[Builder] No snow or ice found to thaw.")
+        return
+    }
+    let changed = commit_batch(mut ctx, lower, batch)
+    reply(mut ctx, "[Builder] Thawed $changed block(s).")
+}
+
+priv fn cmd_snow(mut ctx: xb_api.HotPluginContext, lower: str, args: [str]) {
+    if args.is_empty() {
+        reply(mut ctx, "[Builder] Usage: //snow <radius>")
+        return
+    }
+    let r = match parse_util_radius(args[0]) {
+        .Some(v) => v,
+        .None => {
+            reply(mut ctx, "[Builder] Radius must be 1..$MAX_UTIL_RADIUS.")
+            return
+        },
+    }
+    let center = actor_block_pos(ctx)
+    let y_lo = std.num.max(WORLD_MIN_Y, center.y - r)
+    let y_hi = std.num.min(WORLD_MAX_Y_EXCL - 1, center.y + r)
+    let r2 = r.to_i64() * r.to_i64()
+    let batch = EditBatch.new()
+    let dz = -r
+    while dz <= r {
+        let dx = -r
+        while dx <= r {
+            if dx.to_i64() * dx.to_i64() + dz.to_i64() * dz.to_i64() <= r2 {
+                let px = center.x + dx
+                let pz = center.z + dz
+                let y = y_hi
+                while y >= y_lo {
+                    let st = get_known_block(ctx, px, y, pz)
+                    if st == BLOCK_AIR {
+                        if y == y_lo { break }
+                        y -= 1
+                        continue
+                    }
+                    if st == BLOCK_WATER {
+                        batch.record_set(ctx, px, y, pz, BLOCK_ICE)
+                        break
+                    }
+                    if st == BLOCK_LAVA || st == BLOCK_LAVA_FLOWING
+                        || st == BLOCK_SNOW || st == BLOCK_ICE
+                        || st == BLOCK_PACKED_ICE || st == BLOCK_BLUE_ICE
+                        || is_fire_state(st) {
+                        break
+                    }
+                    if y < y_hi {
+                        batch.record_set(ctx, px, y + 1, pz, BLOCK_SNOW)
+                    }
+                    break
+                }
+            }
+            dx += 1
+        }
+        dz += 1
+    }
+    if batch.diffs.is_empty() {
+        reply(mut ctx, "[Builder] No surfaces found to cover with snow.")
+        return
+    }
+    let changed = commit_batch(mut ctx, lower, batch)
+    reply(mut ctx, "[Builder] Covered $changed block(s) with snow/ice.")
+}
+
+priv fn cmd_green(mut ctx: xb_api.HotPluginContext, lower: str, args: [str]) {
+    let include_coarse = false
+    let rad_opt: Option<str> = .None
+    for i in 0u64..args.len() {
+        if args[i] == "-f" {
+            include_coarse = true
+        } else if rad_opt is .None {
+            rad_opt = .Some(xb_api.own_str(args[i]))
+        } else {
+            reply(mut ctx, "[Builder] Usage: //green <radius> [-f]")
+            return
+        }
+    }
+    let rad_str = match rad_opt {
+        .Some(s) => s,
+        .None => {
+            reply(mut ctx, "[Builder] Usage: //green <radius> [-f]")
+            return
+        },
+    }
+    let r = match parse_util_radius(rad_str) {
+        .Some(v) => v,
+        .None => {
+            reply(mut ctx, "[Builder] Radius must be 1..$MAX_UTIL_RADIUS.")
+            return
+        },
+    }
+    let center = actor_block_pos(ctx)
+    let y_lo = std.num.max(WORLD_MIN_Y, center.y - r)
+    let y_hi = std.num.min(WORLD_MAX_Y_EXCL - 1, center.y + r)
+    let r2 = r.to_i64() * r.to_i64()
+    let batch = EditBatch.new()
+    let dz = -r
+    while dz <= r {
+        let dx = -r
+        while dx <= r {
+            if dx.to_i64() * dx.to_i64() + dz.to_i64() * dz.to_i64() <= r2 {
+                let px = center.x + dx
+                let pz = center.z + dz
+                let y = y_lo
+                while y < y_hi {
+                    let st = get_known_block(ctx, px, y, pz)
+                    let convertible = st == BLOCK_DIRT || (include_coarse && st == BLOCK_COARSE_DIRT)
+                    if convertible && get_known_block(ctx, px, y + 1, pz) == BLOCK_AIR {
+                        batch.record_set(ctx, px, y, pz, BLOCK_GRASS_BLOCK)
+                    }
+                    y += 1
+                }
+            }
+            dx += 1
+        }
+        dz += 1
+    }
+    if batch.diffs.is_empty() {
+        reply(mut ctx, "[Builder] No exposed dirt found to grass.")
+        return
+    }
+    let changed = commit_batch(mut ctx, lower, batch)
+    reply(mut ctx, "[Builder] Greened $changed dirt block(s).")
+}
+
+priv fn cmd_flora(mut ctx: xb_api.HotPluginContext, lower: str, args: [str]) {
+    let r = if args.is_empty() {
+        10
+    } else {
+        match parse_util_radius(args[0]) {
+            .Some(v) => v,
+            .None => {
+                reply(mut ctx, "[Builder] Radius must be 1..$MAX_UTIL_RADIUS.")
+                return
+            },
+        }
+    }
+    let center = actor_block_pos(ctx)
+    let y_lo = std.num.max(WORLD_MIN_Y, center.y - r)
+    let y_hi = std.num.min(WORLD_MAX_Y_EXCL - 1, center.y + r)
+    let seed = next_player_rng(mut ctx, lower).state
+    let r2 = r.to_i64() * r.to_i64()
+    let batch = EditBatch.new()
+    let placed_cacti: Set<str> = Set.new()
+    let dz = -r
+    while dz <= r {
+        let dx = -r
+        while dx <= r {
+            if dx.to_i64() * dx.to_i64() + dz.to_i64() * dz.to_i64() <= r2 {
+                let px = center.x + dx
+                let pz = center.z + dz
+                let top_y = y_lo - 1
+                let surface = BLOCK_AIR
+                let y = y_hi
+                while y >= y_lo {
+                    let st = get_known_block(ctx, px, y, pz)
+                    if st != BLOCK_AIR {
+                        top_y = y
+                        surface = st
+                        break
+                    }
+                    if y == y_lo { break }
+                    y -= 1
+                }
+                if top_y >= y_lo && top_y + 1 <= y_hi {
+                    let py = top_y + 1
+                    let roll = flora_roll(px, py, pz, seed)
+                    if surface == BLOCK_GRASS_BLOCK && roll < 350u64 {
+                        let plant = if roll < 252u64 {
+                            BLOCK_SHORT_GRASS
+                        } else if roll < 301u64 {
+                            BLOCK_DANDELION
+                        } else {
+                            BLOCK_POPPY
+                        }
+                        batch.record_set(ctx, px, py, pz, plant)
+                    } else if (surface == BLOCK_SAND || surface == BLOCK_RED_SAND) && roll < 150u64 {
+                        let can_cactus = roll >= 98u64
+                            && !placed_cacti.contains("${px + 1},$py,$pz")
+                            && !placed_cacti.contains("${px - 1},$py,$pz")
+                            && !placed_cacti.contains("$px,$py,${pz + 1}")
+                            && !placed_cacti.contains("$px,$py,${pz - 1}")
+                            && get_known_block(ctx, px + 1, py, pz) == BLOCK_AIR
+                            && get_known_block(ctx, px - 1, py, pz) == BLOCK_AIR
+                            && get_known_block(ctx, px, py, pz + 1) == BLOCK_AIR
+                            && get_known_block(ctx, px, py, pz - 1) == BLOCK_AIR
+                        if can_cactus {
+                            let _ = placed_cacti.insert(xb_api.own_str("$px,$py,$pz"))
+                            batch.record_set(ctx, px, py, pz, BLOCK_CACTUS)
+                        } else {
+                            batch.record_set(ctx, px, py, pz, BLOCK_DEAD_BUSH)
+                        }
+                    }
+                }
+            }
+            dx += 1
+        }
+        dz += 1
+    }
+    if batch.diffs.is_empty() {
+        reply(mut ctx, "[Builder] No suitable grass or sand surfaces found for flora.")
+        return
+    }
+    let changed = commit_batch(mut ctx, lower, batch)
+    reply(mut ctx, "[Builder] Placed $changed flora block(s).")
+}
+
+priv fn cmd_fill(mut ctx: xb_api.HotPluginContext, lower: str, args: [str], recursive: bool) {
+    let label = if recursive { "fillr" } else { "fill" }
+    if args.len() < 2u64 {
+        reply(mut ctx, "[Builder] Usage: //$label <pattern> <radius> [depth]")
+        return
+    }
+    let pat = match parse_pattern(args[0]) {
+        .Some(p) => p,
+        .None => {
+            reply(mut ctx, "[Builder] Invalid pattern: ${args[0]}")
+            return
+        },
+    }
+    let r = match parse_util_radius(args[1]) {
+        .Some(v) => v,
+        .None => {
+            reply(mut ctx, "[Builder] Radius must be 1..$MAX_UTIL_RADIUS.")
+            return
+        },
+    }
+    let depth = if args.len() >= 3u64 {
+        match parse_util_radius(args[2]) {
+            .Some(d) => d,
+            .None => {
+                reply(mut ctx, "[Builder] Depth must be 1..$MAX_UTIL_RADIUS.")
+                return
+            },
+        }
+    } else if recursive {
+        r
+    } else {
+        1
+    }
+    let center = actor_block_pos(ctx)
+    if get_known_block(ctx, center.x, center.y, center.z) != BLOCK_AIR {
+        reply(mut ctx, "[Builder] No air cavity found at your position to fill.")
+        return
+    }
+    let y_lo = std.num.max(WORLD_MIN_Y, center.y - depth + 1)
+    let y_hi = std.num.min(WORLD_MAX_Y_EXCL - 1, center.y)
+    let r2 = r.to_i64() * r.to_i64()
+    let visited: Set<str> = Set.new()
+    let queue: Vec<xb_math.BlockPos> = []
+    let _ = visited.insert(xb_api.own_str("${center.x},${center.y},${center.z}"))
+    queue.push(center)
+    let head: u64 = 0u64
+    let rng = next_player_rng(mut ctx, lower)
+    let batch = EditBatch.new()
+    while head < queue.len() && batch.diffs.len() < MAX_EDIT_VOLUME.to_u64() {
+        let p = queue[head]
+        head += 1u64
+        batch.record_set(ctx, p.x, p.y, p.z, pat.pick(mut rng))
+        let nbs: Vec<xb_math.BlockPos> = [
+            xb_math.BlockPos.new(p.x + 1, p.y, p.z),
+            xb_math.BlockPos.new(p.x - 1, p.y, p.z),
+            xb_math.BlockPos.new(p.x, p.y, p.z + 1),
+            xb_math.BlockPos.new(p.x, p.y, p.z - 1),
+            xb_math.BlockPos.new(p.x, p.y - 1, p.z),
+        ]
+        if recursive {
+            nbs.push(xb_math.BlockPos.new(p.x, p.y + 1, p.z))
+        }
+        for i in 0u64..nbs.len() {
+            let np = nbs[i]
+            let dx = (np.x - center.x).to_i64()
+            let dz = (np.z - center.z).to_i64()
+            if dx * dx + dz * dz > r2 || np.y < y_lo || np.y > y_hi {
+                continue
+            }
+            if get_known_block(ctx, np.x, np.y, np.z) != BLOCK_AIR {
+                continue
+            }
+            let key = xb_api.own_str("${np.x},${np.y},${np.z}")
+            if visited.insert(key) {
+                queue.push(np)
+            }
+        }
+    }
+    let changed = commit_batch(mut ctx, lower, batch)
+    reply(mut ctx, "[Builder] Filled $changed block(s).")
+}
+
+priv fn cmd_remove_vertical(mut ctx: xb_api.HotPluginContext, lower: str, args: [str], above: bool) {
+    let label = if above { "above" } else { "below" }
+    let size = if args.is_empty() {
+        1
+    } else {
+        match parse_util_radius(args[0]) {
+            .Some(v) => v,
+            .None => {
+                reply(mut ctx, "[Builder] Size must be 1..$MAX_UTIL_RADIUS.")
+                return
+            },
+        }
+    }
+    let has_height = args.len() >= 2u64
+    let height = if has_height {
+        match parse_i32_checked(args[1]) {
+            .Some(h) if h >= 1 => h,
+            _ => {
+                reply(mut ctx, "[Builder] Height must be at least 1.")
+                return
+            },
+        }
+    } else {
+        0
+    }
+    let center = actor_block_pos(ctx)
+    let half = size - 1
+    let top_y = WORLD_MAX_Y_EXCL - 1
+    let y_lo = if above {
+        std.num.max(WORLD_MIN_Y, center.y)
+    } else if has_height {
+        std.num.max(WORLD_MIN_Y, center.y - height)
+    } else {
+        WORLD_MIN_Y
+    }
+    let y_hi = if above {
+        if has_height {
+            std.num.min(top_y, center.y + height - 1)
+        } else {
+            top_y
+        }
+    } else {
+        std.num.min(top_y, center.y - 1)
+    }
+    if y_lo > y_hi {
+        reply(mut ctx, "[Builder] Target range is outside world build height.")
+        return
+    }
+    let side = (half * 2 + 1).to_i64()
+    let dy = (y_hi - y_lo + 1).to_i64()
+    if checked_volume_i64(side, dy, side, MAX_EDIT_VOLUME) is .None {
+        reply(mut ctx, "[Builder] Volume exceeds limit ($MAX_EDIT_VOLUME).")
+        return
+    }
+    let batch = EditBatch.new()
+    let y = y_lo
+    while y <= y_hi {
+        let dz = -half
+        while dz <= half {
+            let dx = -half
+            while dx <= half {
+                let px = center.x + dx
+                let pz = center.z + dz
+                if get_known_block(ctx, px, y, pz) != BLOCK_AIR {
+                    batch.record_set(ctx, px, y, pz, BLOCK_AIR)
+                }
+                dx += 1
+            }
+            dz += 1
+        }
+        if y == y_hi { break }
+        y += 1
+    }
+    let changed = commit_batch(mut ctx, lower, batch)
+    reply(mut ctx, "[Builder] Removed $changed block(s) $label.")
+}
+
+/// Dispatches the 18 extended builder commands matching the Rust command table.
+pub fn dispatch_extra_ops_cmd(
+    mut ctx: xb_api.HotPluginContext,
+    lower: str,
+    cmd: str,
+    args: [str],
+) -> bool {
+    if cmd == "hpos1" {
+        cmd_hpos(mut ctx, lower, 1u8)
+        return true
+    }
+    if cmd == "hpos2" {
+        cmd_hpos(mut ctx, lower, 2u8)
+        return true
+    }
+    if cmd == "overlay" {
+        cmd_overlay(mut ctx, lower, args)
+        return true
+    }
+    if cmd == "naturalize" {
+        cmd_naturalize(mut ctx, lower)
+        return true
+    }
+    if cmd == "smooth" {
+        cmd_smooth(mut ctx, lower, args)
+        return true
+    }
+    if cmd == "line" {
+        cmd_line(mut ctx, lower, args)
+        return true
+    }
+    if cmd == "cone" {
+        cmd_cone(mut ctx, lower, args, false)
+        return true
+    }
+    if cmd == "hcone" {
+        cmd_cone(mut ctx, lower, args, true)
+        return true
+    }
+    if cmd == "fixwater" {
+        cmd_fix_fluid(mut ctx, lower, args, false)
+        return true
+    }
+    if cmd == "fixlava" {
+        cmd_fix_fluid(mut ctx, lower, args, true)
+        return true
+    }
+    if cmd == "thaw" {
+        cmd_thaw(mut ctx, lower, args)
+        return true
+    }
+    if cmd == "snow" {
+        cmd_snow(mut ctx, lower, args)
+        return true
+    }
+    if cmd == "green" {
+        cmd_green(mut ctx, lower, args)
+        return true
+    }
+    if cmd == "flora" {
+        cmd_flora(mut ctx, lower, args)
+        return true
+    }
+    if cmd == "fill" {
+        cmd_fill(mut ctx, lower, args, false)
+        return true
+    }
+    if cmd == "fillr" {
+        cmd_fill(mut ctx, lower, args, true)
+        return true
+    }
+    if cmd == "removeabove" {
+        cmd_remove_vertical(mut ctx, lower, args, true)
+        return true
+    }
+    if cmd == "removebelow" {
+        cmd_remove_vertical(mut ctx, lower, args, false)
+        return true
+    }
+    false
+}

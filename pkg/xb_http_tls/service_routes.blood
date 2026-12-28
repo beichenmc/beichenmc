@@ -1,0 +1,768 @@
+/// Operator-configured outbound HTTPS service routes and minimal secret-free grants
+/// for `xb_http_tls`.
+///
+/// Format for operator-supplied `BEICHEN_SERVICE_FILE` contents:
+/// - Empty lines and lines beginning with `#` at column 0 are ignored.
+/// - Every nonempty non-`#` line has exactly 6 tab-separated fields:
+///   `owner\tservice\thost\tbase_path\theader_name\theader_value`
+/// - `owner` and `service` match `[A-Za-z0-9_-]` with length `1..=64`.
+/// - `host` is a strict lowercase bare DNS hostname within `xb_connect_tls` limits
+///   (`1..=63` bytes, port 443 fixed, at least 2 labels, alphabetic TLD, no IP
+///   literals, no scheme/port/path/trailing dot, no local/internal/arpa suffixes).
+/// - `base_path` is empty (`""`) or a normalized safe origin path with no trailing
+///   slash, no query/fragment, no dot-segments, no `%`, `\`, `;`, or whitespace.
+/// - `header_name` is a safe non-routing `X-...` extension header (`3..=64` bytes,
+///   `[A-Za-z0-9-]`). `header_value` is safe visible ASCII (`1..=2048` bytes) with
+///   no whitespace, controls, non-ASCII, or markup (`<`, `>`).
+/// - At most 64 unique `(owner, service)` records (exact and ASCII case-folding
+///   duplicates rejected). Error strings never echo secrets, headers, or paths.
+/// - `load_service_routes_file` requires an absolute non-plugin file path and reads
+///   one bounded snapshot once at startup without reload or existence pre-checks.
+namespace xb_http_tls
+
+pub const MAX_SERVICE_ROUTES: u64 = 64u64
+pub const MIN_ROUTE_ID_LEN: u64 = 1u64
+pub const MAX_ROUTE_ID_LEN: u64 = 64u64
+pub const MAX_ROUTE_HOST_LEN: u64 = 63u64
+pub const MAX_DNS_LABEL_LEN: u64 = 63u64
+pub const MIN_ROUTE_TIMEOUT_MS: u32 = 1u32
+pub const MAX_ROUTE_TIMEOUT_MS: u32 = 15000u32
+pub const MIN_EXT_HEADER_NAME_LEN: u64 = 3u64
+pub const MAX_EXT_HEADER_NAME_LEN: u64 = 64u64
+pub const MAX_SERVICE_LINE_LEN: u64 = 4608u64
+pub const MAX_SERVICE_ROUTES_FILE_BYTES: u64 = 327680u64
+
+/// Operator-pinned outbound HTTPS route definition.
+/// Intentionally does not derive `Show` so `header_value` is not formatted accidentally.
+pub struct ServiceRoute {
+    pub owner: str
+    pub service: str
+    pub host: str
+    pub base_path: str
+    pub header_name: str
+    pub header_value: str
+}
+
+/// Minimal secret-free grant derived from a `ServiceRoute`.
+/// Structurally `Clone` in Blood; intentionally omits host and header credentials.
+@derive(Eq)
+pub struct ServiceGrant {
+    pub owner: str
+    pub service: str
+    pub base_path: str
+}
+
+priv fn sr_ascii_lower_byte(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+}
+
+priv fn sr_is_lower_alpha(b: u8) -> bool {
+    b >= 'a' && b <= 'z'
+}
+
+priv fn sr_is_alpha(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+priv fn sr_is_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn sr_is_alnum(b: u8) -> bool {
+    sr_is_alpha(b) || sr_is_digit(b)
+}
+
+priv fn sr_is_lower_alnum(b: u8) -> bool {
+    sr_is_lower_alpha(b) || sr_is_digit(b)
+}
+
+priv fn sr_is_id_byte(b: u8) -> bool {
+    sr_is_alnum(b) || b == '_' || b == '-'
+}
+
+priv fn sr_is_unreserved_byte(b: u8) -> bool {
+    sr_is_alnum(b) || b == '-' || b == '_' || b == '.' || b == '~'
+}
+
+priv fn sr_is_path_byte(b: u8) -> bool {
+    sr_is_unreserved_byte(b) || b == '/'
+}
+
+priv fn sr_is_query_key_byte(b: u8) -> bool {
+    sr_is_unreserved_byte(b)
+}
+
+priv fn sr_is_query_val_byte(b: u8) -> bool {
+    sr_is_unreserved_byte(b) || b == ':' || b == ','
+}
+
+priv fn sr_is_header_name_byte(b: u8) -> bool {
+    sr_is_alnum(b) || b == '-'
+}
+
+priv fn sr_eq_ci(a: str, b: str) -> bool {
+    let n = a.len()
+    if n != b.len() {
+        return false
+    }
+    for i in 0u64..n {
+        if sr_ascii_lower_byte(a.byte(i)) != sr_ascii_lower_byte(b.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn sr_range_eq_ci(s: str, start: u64, end: u64, needle_lower: str) -> bool {
+    let n = needle_lower.len()
+    if end < start || (end - start) != n {
+        return false
+    }
+    for i in 0u64..n {
+        if sr_ascii_lower_byte(s.byte(start + i)) != needle_lower.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn sr_range_starts_with_ci(s: str, start: u64, end: u64, prefix_lower: str) -> bool {
+    let n = prefix_lower.len()
+    if end < start || (end - start) < n {
+        return false
+    }
+    for i in 0u64..n {
+        if sr_ascii_lower_byte(s.byte(start + i)) != prefix_lower.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn sr_range_contains_ci(s: str, start: u64, end: u64, needle_lower: str) -> bool {
+    let n = needle_lower.len()
+    if n == 0u64 {
+        return true
+    }
+    if end < start || (end - start) < n {
+        return false
+    }
+    let last = end - n
+    for i in start..=last {
+        let matched = true
+        for j in 0u64..n {
+            if sr_ascii_lower_byte(s.byte(i + j)) != needle_lower.byte(j) {
+                matched = false
+                break
+            }
+        }
+        if matched {
+            return true
+        }
+    }
+    false
+}
+
+priv fn sr_ends_with_ci(s: str, suffix_lower: str) -> bool {
+    let sn = s.len()
+    let pn = suffix_lower.len()
+    if sn < pn {
+        return false
+    }
+    sr_range_eq_ci(s, sn - pn, sn, suffix_lower)
+}
+
+// Call only on byte ranges already verified to hold pure ASCII bytes (<= 126).
+priv fn sr_slice_owned(s: str, start: u64, end: u64) -> str {
+    let part: view str = s[start..end]
+    part.to_owned()
+}
+
+priv fn sr_find_query_start(path: str) -> u64 {
+    let n = path.len()
+    for i in 0u64..n {
+        if path.byte(i) == '?' {
+            return i
+        }
+    }
+    n
+}
+
+priv fn sr_is_blocked_routing_header(name: str) -> bool {
+    let n = name.len()
+    if sr_range_starts_with_ci(name, 0u64, n, "x-forwarded-") ||
+        sr_range_starts_with_ci(name, 0u64, n, "x-forward-") ||
+        sr_range_starts_with_ci(name, 0u64, n, "x-http-method") ||
+        sr_range_starts_with_ci(name, 0u64, n, "x-original-") ||
+        sr_range_starts_with_ci(name, 0u64, n, "x-rewrite-") ||
+        sr_range_starts_with_ci(name, 0u64, n, "x-host") ||
+        sr_range_starts_with_ci(name, 0u64, n, "x-vhost") ||
+        sr_range_starts_with_ci(name, 0u64, n, "x-proxy-") ||
+        sr_range_starts_with_ci(name, 0u64, n, "x-redirect") ||
+        sr_range_starts_with_ci(name, 0u64, n, "x-target") ||
+        sr_range_starts_with_ci(name, 0u64, n, "x-route") ||
+        sr_range_starts_with_ci(name, 0u64, n, "x-upstream") ||
+        sr_range_starts_with_ci(name, 0u64, n, "x-backend") ||
+        sr_range_starts_with_ci(name, 0u64, n, "x-dest") ||
+        sr_range_starts_with_ci(name, 0u64, n, "x-origin") ||
+        sr_range_starts_with_ci(name, 0u64, n, "x-envoy-") ||
+        sr_range_starts_with_ci(name, 0u64, n, "x-accel-") ||
+        sr_range_starts_with_ci(name, 0u64, n, "x-sendfile") ||
+        sr_range_starts_with_ci(name, 0u64, n, "x-middleware-") ||
+        sr_range_starts_with_ci(name, 0u64, n, "x-override-") ||
+        sr_range_starts_with_ci(name, 0u64, n, "x-remote-") ||
+        sr_range_starts_with_ci(name, 0u64, n, "x-cookie") ||
+        sr_range_starts_with_ci(name, 0u64, n, "x-set-cookie") {
+        return true
+    }
+    sr_eq_ci(name, "x-forwarded") ||
+        sr_eq_ci(name, "x-real-ip") ||
+        sr_eq_ci(name, "x-client-ip") ||
+        sr_eq_ci(name, "x-true-client-ip") ||
+        sr_eq_ci(name, "x-cluster-client-ip") ||
+        sr_eq_ci(name, "x-user-ip") ||
+        sr_eq_ci(name, "x-method-override") ||
+        sr_eq_ci(name, "x-url-scheme") ||
+        sr_eq_ci(name, "x-scheme") ||
+        sr_eq_ci(name, "x-uri") ||
+        sr_eq_ci(name, "x-url") ||
+        sr_eq_ci(name, "x-path") ||
+        sr_eq_ci(name, "x-authority") ||
+        sr_eq_ci(name, "x-location") ||
+        sr_eq_ci(name, "x-proxy") ||
+        sr_eq_ci(name, "x-base-url") ||
+        sr_eq_ci(name, "x-server-name") ||
+        sr_eq_ci(name, "x-server-port") ||
+        sr_eq_ci(name, "x-port") ||
+        sr_eq_ci(name, "x-proto") ||
+        sr_eq_ci(name, "x-protocol") ||
+        sr_eq_ci(name, "x-ssl") ||
+        sr_eq_ci(name, "x-https") ||
+        sr_eq_ci(name, "x-upgrade") ||
+        sr_eq_ci(name, "x-connection") ||
+        sr_eq_ci(name, "x-transfer-encoding") ||
+        sr_eq_ci(name, "x-content-length")
+}
+
+priv fn sr_is_plugin_segment(path: str, start: u64, end: u64) -> bool {
+    sr_range_contains_ci(path, start, end, "plugin") ||
+        sr_range_contains_ci(path, start, end, "xbmod") ||
+        sr_range_eq_ci(path, start, end, "mod") ||
+        sr_range_eq_ci(path, start, end, "mods") ||
+        sr_range_eq_ci(path, start, end, "addon") ||
+        sr_range_eq_ci(path, start, end, "addons")
+}
+
+priv fn sr_validate_path_range(s: str, start: u64, end: u64) -> Result<(), str> {
+    if end <= start {
+        return .Err("path must not be empty")
+    }
+    let n = end - start
+    if n > MAX_PATH_LEN {
+        return .Err("path exceeds maximum length")
+    }
+    if s.byte(start) != '/' {
+        return .Err("path must start with '/'")
+    }
+    if n > 1u64 && s.byte(start + 1u64) == '/' {
+        return .Err("path must not start with '//'")
+    }
+    let seg_start = start + 1u64
+    for i in (start + 1u64)..end {
+        let b = s.byte(i)
+        if b == '/' {
+            let slen = i - seg_start
+            if slen == 0u64 {
+                return .Err("path must not contain empty segment '//'")
+            }
+            if slen == 1u64 && s.byte(seg_start) == '.' {
+                return .Err("path must not contain '.' segment")
+            }
+            if slen == 2u64 && s.byte(seg_start) == '.' && s.byte(seg_start + 1u64) == '.' {
+                return .Err("path must not contain '..' segment")
+            }
+            seg_start = i + 1u64
+        } else if !sr_is_path_byte(b) {
+            return .Err("path contains disallowed character")
+        }
+    }
+    let flen = end - seg_start
+    if flen == 1u64 && s.byte(seg_start) == '.' {
+        return .Err("path must not end with '/.'")
+    }
+    if flen == 2u64 && s.byte(seg_start) == '.' && s.byte(seg_start + 1u64) == '.' {
+        return .Err("path must not end with '/..'")
+    }
+    .Ok(())
+}
+
+priv fn sr_key_range_eq_ci(s: str, a_start: u64, a_end: u64, b_start: u64, b_end: u64) -> bool {
+    let alen = a_end - a_start
+    if alen != (b_end - b_start) {
+        return false
+    }
+    for i in 0u64..alen {
+        if sr_ascii_lower_byte(s.byte(a_start + i)) != sr_ascii_lower_byte(s.byte(b_start + i)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn sr_validate_query_pair(
+    s: str,
+    p_start: u64,
+    p_end: u64,
+    mut key_starts: Vec<u64>,
+    mut key_ends: Vec<u64>,
+) -> Result<(), str> {
+    if p_end <= p_start {
+        return .Err("query parameter must not be empty")
+    }
+    let eq = p_end
+    for i in p_start..p_end {
+        if s.byte(i) == '=' {
+            eq = i
+            break
+        }
+    }
+    if eq == p_start {
+        return .Err("query parameter key must not be empty")
+    }
+    for i in p_start..eq {
+        if !sr_is_query_key_byte(s.byte(i)) {
+            return .Err("query parameter key contains disallowed character")
+        }
+    }
+    if eq < p_end {
+        for i in (eq + 1u64)..p_end {
+            if !sr_is_query_val_byte(s.byte(i)) {
+                return .Err("query parameter value contains disallowed character")
+            }
+        }
+    }
+    for j in 0u64..key_starts.len() {
+        if sr_key_range_eq_ci(s, key_starts[j], key_ends[j], p_start, eq) {
+            return .Err("duplicate or ambiguous query parameter key")
+        }
+    }
+    key_starts.push(p_start)
+    key_ends.push(eq)
+    .Ok(())
+}
+
+priv fn sr_validate_query_range(s: str, start: u64, end: u64) -> Result<(), str> {
+    if end <= start {
+        return .Err("query string must not be empty")
+    }
+    let key_starts: Vec<u64> = Vec.new()
+    let key_ends: Vec<u64> = Vec.new()
+    let pair_start = start
+    for i in start..end {
+        if s.byte(i) == '&' {
+            sr_validate_query_pair(s, pair_start, i, mut key_starts, mut key_ends)?
+            pair_start = i + 1u64
+        }
+    }
+    sr_validate_query_pair(s, pair_start, end, mut key_starts, mut key_ends)
+}
+
+priv fn sr_split_six_tabs(line: str) -> Result<Vec<str>, str> {
+    let n = line.len()
+    if n == 0u64 || n > MAX_SERVICE_LINE_LEN {
+        return .Err("service route line length invalid")
+    }
+    let out: Vec<str> = Vec.with_capacity(6u64)
+    let start: u64 = 0u64
+    for i in 0u64..n {
+        let b = line.byte(i)
+        if b == '\t' {
+            out.push(sr_slice_owned(line, start, i))
+            start = i + 1u64
+        } else if b < 32u8 || b > 126u8 {
+            return .Err("service route line contains control or non-ASCII character")
+        }
+    }
+    out.push(sr_slice_owned(line, start, n))
+    if out.len() != 6u64 {
+        return .Err("service route line must have exactly 6 tab-separated fields")
+    }
+    .Ok(move out)
+}
+
+priv fn sr_validate_route_fields(route: ServiceRoute) -> Result<(), str> {
+    validate_route_id(route.owner)?
+    validate_route_id(route.service)?
+    validate_route_host(route.host)?
+    validate_route_base_path(route.base_path)?
+    validate_extension_header_name(route.header_name)?
+    validate_service_credential_value(route.header_value)
+}
+
+priv fn sr_parse_text_line(
+    text: str,
+    start: u64,
+    end: u64,
+    mut routes: Vec<ServiceRoute>,
+) -> Result<(), str> {
+    if end == start {
+        return .Ok(())
+    }
+    if text.byte(start) == '#' {
+        for i in start..end {
+            let b = text.byte(i)
+            if (b < 32u8 && b != '\t') || b == 127u8 {
+                return .Err("comment line contains disallowed control character")
+            }
+        }
+        return .Ok(())
+    }
+    if end - start > MAX_SERVICE_LINE_LEN {
+        return .Err("service route line exceeds maximum length")
+    }
+    for i in start..end {
+        let b = text.byte(i)
+        if b != '\t' && (b < 32u8 || b > 126u8) {
+            return .Err("service route line contains control or non-ASCII character")
+        }
+    }
+    if routes.len() >= MAX_SERVICE_ROUTES {
+        return .Err("service routes exceed maximum of 64 entries")
+    }
+    let line = sr_slice_owned(text, start, end)
+    let fields = sr_split_six_tabs(line)?
+    let route = ServiceRoute {
+        owner: fields[0].clone(),
+        service: fields[1].clone(),
+        host: fields[2].clone(),
+        base_path: fields[3].clone(),
+        header_name: fields[4].clone(),
+        header_value: fields[5].clone(),
+    }
+    sr_validate_route_fields(route)?
+    for i in 0u64..routes.len() {
+        if sr_eq_ci(routes[i].owner, route.owner) &&
+            sr_eq_ci(routes[i].service, route.service) {
+            return .Err("duplicate or case-ambiguous (owner, service) route")
+        }
+    }
+    routes.push(move route)
+    .Ok(())
+}
+
+/// Validates an owner or service identifier (`[A-Za-z0-9_-]`, length `1..=64`).
+pub fn validate_route_id(id: str) -> Result<(), str> {
+    let n = id.len()
+    if n < MIN_ROUTE_ID_LEN || n > MAX_ROUTE_ID_LEN {
+        return .Err("route identifier length must be 1..64")
+    }
+    for i in 0u64..n {
+        if !sr_is_id_byte(id.byte(i)) {
+            return .Err("route identifier must match [A-Za-z0-9_-]")
+        }
+    }
+    .Ok(())
+}
+
+/// Validates a strict lowercase bare DNS hostname within `xb_connect_tls` limits
+/// (`1..=63` bytes, at least 2 labels, alphabetic TLD, no IP literals or reserved
+/// local/internal/arpa suffixes, no scheme/port/path/trailing dot).
+pub fn validate_route_host(host: str) -> Result<(), str> {
+    let n = host.len()
+    if n == 0u64 || n > MAX_ROUTE_HOST_LEN {
+        return .Err("route host length must be 1..63")
+    }
+    if host == "localhost" {
+        return .Err("route host must not be localhost")
+    }
+    let label_start: u64 = 0u64
+    let label_count: u64 = 0u64
+    for i in 0u64..n {
+        let b = host.byte(i)
+        if b == '.' {
+            let llen = i - label_start
+            if llen == 0u64 || llen > MAX_DNS_LABEL_LEN {
+                return .Err("route host contains invalid DNS label length")
+            }
+            if !sr_is_lower_alnum(host.byte(label_start)) || !sr_is_lower_alnum(host.byte(i - 1u64)) {
+                return .Err("route host label must start and end with [a-z0-9]")
+            }
+            label_count += 1u64
+            label_start = i + 1u64
+        } else if !sr_is_lower_alnum(b) && b != '-' {
+            return .Err("route host must contain only lowercase DNS label characters")
+        }
+    }
+    let flen = n - label_start
+    if flen == 0u64 || flen > MAX_DNS_LABEL_LEN {
+        return .Err("route host contains empty or oversized final DNS label")
+    }
+    if !sr_is_lower_alnum(host.byte(label_start)) || !sr_is_lower_alnum(host.byte(n - 1u64)) {
+        return .Err("route host final label must start and end with [a-z0-9]")
+    }
+    label_count += 1u64
+    if label_count < 2u64 {
+        return .Err("route host must contain at least two DNS labels")
+    }
+    if flen < 2u64 {
+        return .Err("route host top-level label must be at least two letters")
+    }
+    for i in label_start..n {
+        if !sr_is_lower_alpha(host.byte(i)) {
+            return .Err("route host top-level label must contain only [a-z]")
+        }
+    }
+    if sr_ends_with_ci(host, ".localhost") ||
+        sr_ends_with_ci(host, ".local") ||
+        sr_ends_with_ci(host, ".arpa") ||
+        sr_ends_with_ci(host, ".internal") {
+        return .Err("route host must not use reserved local/internal/arpa suffix")
+    }
+    .Ok(())
+}
+
+/// Validates a route `base_path`: empty (`""`) or a normalized safe origin path
+/// with no trailing slash, query, fragment, `%`, `\`, `;`, dot-segments, or spaces.
+pub fn validate_route_base_path(base_path: str) -> Result<(), str> {
+    let n = base_path.len()
+    if n == 0u64 {
+        return .Ok(())
+    }
+    if n < 2u64 || n > MAX_PATH_LEN {
+        return .Err("route base_path length invalid")
+    }
+    if base_path.byte(n - 1u64) == '/' {
+        return .Err("route base_path must not end with '/'")
+    }
+    sr_validate_path_range(base_path, 0u64, n)
+}
+
+/// Validates an absolute relative path with optional safe query string.
+/// Accepts safe forms such as `/api/...?...uuid=...&x=..` while rejecting
+/// protocol-relative URLs, dot-segments, `%`-encoded sequences, backslashes,
+/// matrix `;`, fragments, empty/duplicate query keys, controls, and whitespace.
+pub fn validate_relative_path(path: str) -> Result<(), str> {
+    let n = path.len()
+    if n == 0u64 || n > MAX_PATH_LEN {
+        return .Err("relative path length must be 1..2048")
+    }
+    let q = sr_find_query_start(path)
+    if q == n {
+        sr_validate_path_range(path, 0u64, n)
+    } else {
+        sr_validate_path_range(path, 0u64, q)?
+        sr_validate_query_range(path, q + 1u64, n)
+    }
+}
+
+/// Validates a safe non-routing `X-...` extension header name (`3..=64` bytes,
+/// `[A-Za-z0-9-]`, alphanumeric edge characters). Rejects all non-`X-` names and
+/// routing, proxy, host, redirect, origin, framing, method-override, or cookie headers.
+pub fn validate_extension_header_name(name: str) -> Result<(), str> {
+    let n = name.len()
+    if n < MIN_EXT_HEADER_NAME_LEN || n > MAX_EXT_HEADER_NAME_LEN {
+        return .Err("extension header name length must be 3..64")
+    }
+    if sr_ascii_lower_byte(name.byte(0u64)) != 'x' || name.byte(1u64) != '-' {
+        return .Err("extension header name must start with 'X-'")
+    }
+    if !sr_is_alnum(name.byte(2u64)) || !sr_is_alnum(name.byte(n - 1u64)) {
+        return .Err("extension header name has invalid edge character")
+    }
+    for i in 2u64..n {
+        if !sr_is_header_name_byte(name.byte(i)) {
+            return .Err("extension header name must match X-[A-Za-z0-9-]+")
+        }
+    }
+    if sr_is_blocked_routing_header(name) {
+        return .Err("extension header name is routing-sensitive or forbidden")
+    }
+    .Ok(())
+}
+
+/// Validates an operator-pinned extension header credential value: safe visible
+/// ASCII (`1..=2048` bytes), no whitespace, controls, non-ASCII, or markup (`<`, `>`).
+pub fn validate_service_credential_value(value: str) -> Result<(), str> {
+    let n = value.len()
+    if n == 0u64 || n > MAX_AUTH_HEADER_LEN {
+        return .Err("service header value length invalid")
+    }
+    for i in 0u64..n {
+        let b = value.byte(i)
+        if b < 33u8 || b > 126u8 || b == '<' || b == '>' {
+            return .Err("service header value contains disallowed character")
+        }
+    }
+    .Ok(())
+}
+
+/// Validates that `path` is a private absolute operator config path and never
+/// points into plugin, mod, or addon directories or native/plugin artifact files.
+pub fn validate_operator_routes_path(path: str) -> Result<(), str> {
+    let n = path.len()
+    if n < 2u64 || n > MAX_PATH_LEN {
+        return .Err("routes file path length invalid")
+    }
+    if path.byte(0u64) != '/' {
+        return .Err("routes file path must be absolute")
+    }
+    for i in 0u64..n {
+        let b = path.byte(i)
+        if b < 33u8 || b > 126u8 || b == '\\' || b == '%' || b == '?' || b == '#' {
+            return .Err("routes file path contains disallowed character")
+        }
+    }
+    if path.byte(n - 1u64) == '/' {
+        return .Err("routes file path must name a file, not a directory")
+    }
+    let seg_start: u64 = 1u64
+    for i in 1u64..n {
+        if path.byte(i) == '/' {
+            if i == seg_start {
+                return .Err("routes file path must not contain empty segment '//'")
+            }
+            if (i - seg_start) == 1u64 && path.byte(seg_start) == '.' {
+                return .Err("routes file path must not contain '.' segment")
+            }
+            if (i - seg_start) == 2u64 &&
+                path.byte(seg_start) == '.' &&
+                path.byte(seg_start + 1u64) == '.' {
+                return .Err("routes file path must not contain '..' traversal")
+            }
+            if sr_is_plugin_segment(path, seg_start, i) {
+                return .Err("plugin, mod, and addon paths are forbidden for route configuration")
+            }
+            seg_start = i + 1u64
+        }
+    }
+    let flen = n - seg_start
+    if flen == 1u64 && path.byte(seg_start) == '.' {
+        return .Err("routes file path must name a file, not '.'")
+    }
+    if flen == 2u64 && path.byte(seg_start) == '.' && path.byte(seg_start + 1u64) == '.' {
+        return .Err("routes file path must not contain '..' traversal")
+    }
+    if sr_is_plugin_segment(path, seg_start, n) {
+        return .Err("plugin, mod, and addon paths are forbidden for route configuration")
+    }
+    if sr_ends_with_ci(path, ".so") ||
+        sr_ends_with_ci(path, ".dylib") ||
+        sr_ends_with_ci(path, ".dll") ||
+        sr_ends_with_ci(path, ".wasm") ||
+        sr_ends_with_ci(path, ".jar") ||
+        sr_ends_with_ci(path, ".xbmod") ||
+        sr_ends_with_ci(path, ".blood") {
+        return .Err("plugin or binary artifact extensions are forbidden for route configuration")
+    }
+    .Ok(())
+}
+
+/// Derives minimal secret-free grants (`owner`, `service`, `base_path` only)
+/// from valid unique operator routes, preserving order and dropping invalid or
+/// duplicate entries.
+pub fn service_grants(routes: [ServiceRoute]) -> Vec<ServiceGrant> {
+    let out: Vec<ServiceGrant> = Vec.with_capacity(routes.len())
+    for i in 0u64..routes.len() {
+        if out.len() >= MAX_SERVICE_ROUTES {
+            break
+        }
+        if sr_validate_route_fields(routes[i]).is_err() {
+            continue
+        }
+        let dup = false
+        for j in 0u64..out.len() {
+            if sr_eq_ci(out[j].owner, routes[i].owner) &&
+                sr_eq_ci(out[j].service, routes[i].service) {
+                dup = true
+                break
+            }
+        }
+        if !dup {
+            out.push(ServiceGrant {
+                owner: routes[i].owner.clone(),
+                service: routes[i].service.clone(),
+                base_path: routes[i].base_path.clone(),
+            })
+        }
+    }
+    out
+}
+
+/// Parses operator-supplied `BEICHEN_SERVICE_FILE` text into validated unique
+/// `ServiceRoute` records. Each nonempty non-`#` line must contain exactly 6
+/// tab-separated fields: `owner\tservice\thost\tbase_path\theader_name\theader_value`.
+/// Empty or comment-only input yields an empty list. Malformed, oversized, or
+/// duplicate/case-ambiguous input returns `.Err` without echoing secret values.
+pub fn parse_service_routes(text: str) -> Result<Vec<ServiceRoute>, str> {
+    let n = text.len()
+    if n > MAX_SERVICE_ROUTES_FILE_BYTES {
+        return .Err("service routes text exceeds maximum size")
+    }
+    let routes: Vec<ServiceRoute> = Vec.new()
+    let line_start: u64 = 0u64
+    for i in 0u64..n {
+        if text.byte(i) == '\n' {
+            let eff_end = if i > line_start && text.byte(i - 1u64) == '\r' {
+                i - 1u64
+            } else {
+                i
+            }
+            sr_parse_text_line(text, line_start, eff_end, mut routes)?
+            line_start = i + 1u64
+        }
+    }
+    if line_start < n {
+        sr_parse_text_line(text, line_start, n, mut routes)?
+    }
+    .Ok(move routes)
+}
+
+/// Reads one bounded snapshot of an operator `BEICHEN_SERVICE_FILE` once at
+/// startup and parses its routes. Rejects non-absolute or plugin/mod/addon paths
+/// before opening the file and never echoes paths or credential text on error.
+pub fn load_service_routes_file(path: str) -> Result<Vec<ServiceRoute>, str> needs { std.sys.Fs } {
+    validate_operator_routes_path(path)?
+    let raw = try {
+        std.sys.Fs.read(path)?
+    } catch {
+        std.sys.IoError { .. } => return .Err("failed to read service routes file"),
+    }
+    if raw.len() > MAX_SERVICE_ROUTES_FILE_BYTES {
+        return .Err("service routes file exceeds maximum size")
+    }
+    let text = try {
+        std.text.from_utf8_slice(raw.view_of())?
+    } catch {
+        std.Malformed { .. } => return .Err("service routes file must be valid UTF-8"),
+    }
+    parse_service_routes(text)
+}
+
+/// Validates a caller-supplied relative service request (no host, scheme, port,
+/// or redirect parameters). Allows safe `/api/...?...uuid=...&x=..` queries,
+/// requires empty body on `GET`, caps `POST` body at 262144 bytes, and requires
+/// `timeout_ms` in `1..=15000`.
+pub fn service_request_valid(
+    service: str,
+    method: str,
+    path: str,
+    json_body: str,
+    timeout_ms: u32,
+) -> bool {
+    if validate_route_id(service).is_err() {
+        return false
+    }
+    if timeout_ms < MIN_ROUTE_TIMEOUT_MS || timeout_ms > MAX_ROUTE_TIMEOUT_MS {
+        return false
+    }
+    if validate_relative_path(path).is_err() {
+        return false
+    }
+    if method == "GET" {
+        json_body.is_empty()
+    } else if method == "POST" {
+        json_body.len() <= MAX_POST_BODY_LEN
+    } else {
+        false
+    }
+}

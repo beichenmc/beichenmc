@@ -1,0 +1,418 @@
+/// Settle ready columns before lighting. Leave the incomplete outer rim
+/// marked for the first live tick with all of its neighbors resident.
+namespace xb_pregen
+
+/// Scheduled block and fluid ticks generated during deferred settlement for one chunk.
+pub struct ChunkGenerationTicks {
+    pub block_ticks: Vec<xb_blocks.ObuGenerationTick>,
+    pub fluid_ticks: Vec<xb_blocks.ObuGenerationTick>,
+}
+
+/// Result of running deferred settlement directly on an owned `WorldMap`.
+pub struct GenerationReplayResult {
+    pub world: xb_world_core.WorldMap,
+    pub ticks_by_chunk: Map<i64, ChunkGenerationTicks>,
+    pub replayed: u64,
+}
+
+/// Zero-allocation check for whether any loaded slot carries deferred generation marks.
+priv fn chunk_slots_have_post_processing(slots: [Option<xb_world_core.ChunkColumn>]) -> bool {
+    for i in 0..slots.len() {
+        if slots[i] is .Some(ch) {
+            if ch.has_post_processing() {
+                return true
+            }
+        }
+    }
+    false
+}
+
+
+
+/// Buckets drained generation tick queues by owning `ChunkPos.pack_long()` by move.
+/// Allocates no map entries when both queues are empty.
+priv fn bucket_generation_ticks(
+    move block_ticks: Vec<xb_blocks.ObuGenerationTick>,
+    move fluid_ticks: Vec<xb_blocks.ObuGenerationTick>,
+) -> Map<i64, ChunkGenerationTicks> {
+    let out: Map<i64, ChunkGenerationTicks> = Map.new()
+    if block_ticks.is_empty() && fluid_ticks.is_empty() {
+        return out
+    }
+    for t in move block_ticks {
+        let key = t.pos.chunk_pos().pack_long()
+        match out.remove(key) {
+            .Some(entry) => {
+                entry.block_ticks.push(move t)
+                out.insert(key, move entry)
+            },
+            .None => {
+                let bt: Vec<xb_blocks.ObuGenerationTick> = Vec.with_capacity(4u64)
+                bt.push(move t)
+                out.insert(key, ChunkGenerationTicks { block_ticks: bt, fluid_ticks: [] })
+            },
+        }
+    }
+    for t in move fluid_ticks {
+        let key = t.pos.chunk_pos().pack_long()
+        match out.remove(key) {
+            .Some(entry) => {
+                entry.fluid_ticks.push(move t)
+                out.insert(key, move entry)
+            },
+            .None => {
+                let ft: Vec<xb_blocks.ObuGenerationTick> = Vec.with_capacity(4u64)
+                ft.push(move t)
+                out.insert(key, ChunkGenerationTicks { block_ticks: [], fluid_ticks: ft })
+            },
+        }
+    }
+    out
+}
+
+/// Builds `ObuFacts` from the loaded `BlockRegistry` plus optional `tags.json`
+/// and `items.json` under `vanilla_data` (loot tables omitted for pregeneration).
+priv fn load_generation_replay_facts(
+    vanilla_data: str,
+    reg: xb_data.BlockRegistry,
+) -> Option<xb_blocks.ObuFacts> needs { std.sys.Fs, std.sys.Stdio } {
+    let tags_path = std.path.join(vanilla_data, "data/tags.json")
+    let has_tags = std.sys.Fs.exists(tags_path) catch {
+        std.sys.IoError { .. } => false,
+    }
+    let tags_opt: Option<xb_data.TagRegistry> = if has_tags {
+        try {
+            Option.Some(xb_data.TagRegistry.load(vanilla_data)?)
+        } catch {
+            err => {
+                std.sys.Stdio.eprintln("xb_pregen: warning: failed to load tags.json from '$vanilla_data': ${std.text.show(err)}")
+                Option.None
+            },
+        }
+    } else {
+        Option.None
+    }
+    let items_path = std.path.join(vanilla_data, "data/items.json")
+    let has_items = std.sys.Fs.exists(items_path) catch {
+        std.sys.IoError { .. } => false,
+    }
+    let items_opt: Option<xb_data.ItemRegistry> = if has_items {
+        try {
+            Option.Some(xb_data.ItemRegistry.load(vanilla_data)?)
+        } catch {
+            err => {
+                std.sys.Stdio.eprintln("xb_pregen: warning: failed to load items.json from '$vanilla_data': ${std.text.show(err)}")
+                Option.None
+            },
+        }
+    } else {
+        Option.None
+    }
+    let facts = match tags_opt {
+        .Some(tags) => match items_opt {
+            .Some(items) => xb_blocks.ObuFacts.from_registry(reg, .Some(tags), .Some(items), .None),
+            .None => xb_blocks.ObuFacts.from_registry(reg, .Some(tags), .None, .None),
+        },
+        .None => match items_opt {
+            .Some(items) => xb_blocks.ObuFacts.from_registry(reg, .None, .Some(items), .None),
+            .None => xb_blocks.ObuFacts.from_registry(reg, .None, .None, .None),
+        },
+    }
+    Option.Some(move facts)
+}
+
+/// Appends drained replay ticks after existing dormant saved ticks, matching Rust
+/// `pregen.rs:1623` (`PendingTickKeys::from_saved`) + `ticks.rs:728` (`container.scheduled`):
+/// preserves all duplicates already inside `dst`, while deduplicating incoming live ticks
+/// against `dst` and earlier live ticks.
+priv fn append_unique_generated_ticks(
+    mut dst: Vec<xb_world_core.GeneratedTick>,
+    incoming: [xb_blocks.ObuGenerationTick],
+) {
+    if incoming.is_empty() {
+        return
+    }
+    let seen: Set<str> = Set.new()
+    for i in 0..dst.len() {
+        let t = dst[i]
+        let _ = seen.insert("${t.x},${t.y},${t.z},${t.id}")
+    }
+    for i in 0..incoming.len() {
+        let t = incoming[i]
+        if seen.insert("${t.pos.x},${t.pos.y},${t.pos.z},${t.name}") {
+            dst.push(xb_world_core.GeneratedTick {
+                id: t.name.clone(),
+                x: t.pos.x,
+                y: t.pos.y,
+                z: t.pos.z,
+                delay: t.delay,
+                priority: t.priority,
+            })
+        }
+    }
+}
+
+/// Copies drained replay ticks onto non-context `ChunkColumn` fields so any
+/// `xb_anvil` or `xb_pregen` encoder sees them directly on the column.
+priv fn attach_generation_ticks_to_world(
+    mut world: xb_world_core.WorldMap,
+    ticks_by_chunk: Map<i64, ChunkGenerationTicks>,
+    context_only: Set<i64>,
+) {
+    if ticks_by_chunk.is_empty() {
+        return
+    }
+    let keys = ticks_by_chunk.keys_view()
+    for i in 0..keys.len() {
+        let key = keys[i]
+        if context_only.contains(key) {
+            continue
+        }
+        let .Some(entry) = ticks_by_chunk.get_view(key) else { continue }
+        let pos = xb_math.ChunkPos.unpack_long(key)
+        let .Some(ch) = world.unload_chunk(pos) else { continue }
+        let bt_before = ch.block_ticks.len()
+        let ft_before = ch.fluid_ticks.len()
+        append_unique_generated_ticks(mut ch.block_ticks, entry.block_ticks.view_of())
+        append_unique_generated_ticks(mut ch.fluid_ticks, entry.fluid_ticks.view_of())
+        if ch.block_ticks.len() != bt_before || ch.fluid_ticks.len() != ft_before {
+            ch.dirty = true
+        }
+        world.insert_chunk(move ch)
+    }
+}
+
+/// Resolves worldgen `pending_leaf_ticks` (`delay == 1, priority == 0`) and
+/// `pending_fluid_ticks` (`delay == 0, priority == 0`) from the final block
+/// state at each position after decoration, matching Rust
+/// `chunkgen.rs::proto_to_chunk`. Preserves exact order and duplicates; discards
+/// fluid ticks whose fluid is now gone.
+priv fn resolve_pending_worldgen_ticks(
+    mut world: xb_world_core.WorldMap,
+    facts: xb_blocks.ObuFacts,
+    positions: [xb_math.ChunkPos],
+    context_only: Set<i64>,
+) {
+    for i in 0u64..positions.len() {
+        let pos = positions[i]
+        let key = pos.pack_long()
+        if context_only.contains(key) {
+            continue
+        }
+        let .Some(ch) = world.get_chunk_view(pos) else { continue }
+        if ch.block_ticks.is_empty() && ch.fluid_ticks.is_empty() {
+            continue
+        }
+        let bt_changed = false
+        let new_bt: Vec<xb_world_core.GeneratedTick> = Vec.with_capacity(ch.block_ticks.len())
+        for ti in 0u64..ch.block_ticks.len() {
+            let t = ch.block_ticks[ti]
+            if t.delay == 1 && t.priority == 0 {
+                let st = world.get_block(xb_math.BlockPos.new(t.x, t.y, t.z))
+                let final_name = xb_blocks.obu_state_name(facts, st)
+                if final_name != t.id {
+                    bt_changed = true
+                }
+                new_bt.push(xb_world_core.GeneratedTick.new(final_name, t.x, t.y, t.z, t.delay, t.priority))
+            } else {
+                new_bt.push(xb_world_core.GeneratedTick.new(t.id.clone(), t.x, t.y, t.z, t.delay, t.priority))
+            }
+        }
+        let ft_changed = false
+        let new_ft: Vec<xb_world_core.GeneratedTick> = Vec.with_capacity(ch.fluid_ticks.len())
+        for ti in 0u64..ch.fluid_ticks.len() {
+            let t = ch.fluid_ticks[ti]
+            if t.delay == 0 && t.priority == 0 {
+                let st = world.get_block(xb_math.BlockPos.new(t.x, t.y, t.z))
+                match ls_resolve_final_fluid_id(facts, st) {
+                    .Some(fname) => {
+                        if fname != t.id {
+                            ft_changed = true
+                        }
+                        new_ft.push(xb_world_core.GeneratedTick.new(fname, t.x, t.y, t.z, t.delay, t.priority))
+                    },
+                    .None => {
+                        ft_changed = true
+                    },
+                }
+            } else {
+                new_ft.push(xb_world_core.GeneratedTick.new(t.id.clone(), t.x, t.y, t.z, t.delay, t.priority))
+            }
+        }
+        if bt_changed || ft_changed {
+            let .Some(mut_ch) = world.unload_chunk(pos) else { continue }
+            if bt_changed {
+                mut_ch.block_ticks = move new_bt
+            }
+            if ft_changed {
+                mut_ch.fluid_ticks = move new_ft
+            }
+            mut_ch.dirty = true
+            world.insert_chunk(move mut_ch)
+        }
+    }
+}
+
+/// Settles `delay == 1` leaf-distance ticks in place for all non-context chunks
+/// with a full 3x3 neighborhood using `ls_exact_leaf_distance` (order-independent
+/// <= 6-hop BFS from logs through `#minecraft:leaves`), drops settled real leaf
+/// ticks in those chunks, and prunes provably no-op `delay == 1` leaf ticks on
+/// remaining non-context chunks while preserving all other ticks and duplicates.
+priv fn settle_and_prune_leaf_ticks(
+    mut world: xb_world_core.WorldMap,
+    facts: xb_blocks.ObuFacts,
+    positions: [xb_math.ChunkPos],
+    context_only: Set<i64>,
+    leaf_settle_set: Set<i64>,
+    live_ticks: Map<i64, ChunkGenerationTicks>,
+) {
+    let cache = ls_cache_new()
+    let seen_leaf_pos: Set<str> = Set.new()
+    let leaf_pos_list: Vec<xb_math.BlockPos> = []
+    let leaf_state_list: Vec<u32> = []
+    let candidate_chunks: Vec<xb_math.ChunkPos> = []
+
+    for i in 0u64..positions.len() {
+        let pos = positions[i]
+        let key = pos.pack_long()
+        if context_only.contains(key) {
+            continue
+        }
+        let .Some(ch) = world.get_chunk_view(pos) else { continue }
+        if ch.block_ticks.is_empty() {
+            continue
+        }
+        // Rust scan_one visits a rim chunk only if replay scheduled live ticks
+        // there. Untouched rim proto ticks retain their exact order and duplicates.
+        if !leaf_settle_set.contains(key) {
+            if live_ticks.get_view(key) is .Some(_) {
+                candidate_chunks.push(pos)
+            }
+            continue
+        }
+        candidate_chunks.push(pos)
+        for ti in 0u64..ch.block_ticks.len() {
+            let t = ch.block_ticks[ti]
+            if t.delay != 1 {
+                continue
+            }
+            let bp = xb_math.BlockPos.new(t.x, t.y, t.z)
+            let st = world.get_block(bp)
+            if ls_tag_kind(facts, mut cache, st) == 2u8 && xb_blocks.obu_state_name(facts, st) == t.id {
+                let pkey = "${bp.x},${bp.y},${bp.z}"
+                if seen_leaf_pos.insert(pkey) {
+                    leaf_pos_list.push(bp)
+                    leaf_state_list.push(st)
+                }
+            }
+        }
+    }
+
+    // Read-only BFS pass so all origins observe the same unmodified block tags.
+    let upd_pos: Vec<xb_math.BlockPos> = []
+    let upd_state: Vec<u32> = []
+    for i in 0u64..leaf_pos_list.len() {
+        let bp = leaf_pos_list[i]
+        let st = leaf_state_list[i]
+        let dist = ls_exact_leaf_distance(world, facts, mut cache, bp)
+        let next = ls_leaf_state_with_distance(facts, mut cache, st, dist)
+        if next != st {
+            upd_pos.push(bp)
+            upd_state.push(next)
+        }
+    }
+    let mutated_chunks: Set<i64> = Set.new()
+    for i in 0u64..upd_pos.len() {
+        let bp = upd_pos[i]
+        if world.set_block_checked(bp, upd_state[i]) {
+            let _ = mutated_chunks.insert(bp.chunk_pos().pack_long())
+        }
+    }
+
+    // Prune settled `delay == 1` leaf ticks inside `leaf_settle_set` and
+    // provably no-op `delay == 1` leaf ticks on remaining non-context chunks.
+    for i in 0u64..candidate_chunks.len() {
+        let pos = candidate_chunks[i]
+        let key = pos.pack_long()
+        let settled_here = leaf_settle_set.contains(key)
+        let .Some(ch) = world.get_chunk_view(pos) else { continue }
+        let keep_bt: Vec<xb_world_core.GeneratedTick> = Vec.with_capacity(ch.block_ticks.len())
+        let dropped = false
+        for ti in 0u64..ch.block_ticks.len() {
+            let t = ch.block_ticks[ti]
+            let drop_it = false
+            if t.delay == 1 {
+                if settled_here {
+                    let bp = xb_math.BlockPos.new(t.x, t.y, t.z)
+                    let st = world.get_block(bp)
+                    if ls_tag_kind(facts, mut cache, st) == 2u8 && xb_blocks.obu_state_name(facts, st) == t.id {
+                        drop_it = true
+                    }
+                }
+                if !drop_it && ls_is_noop_leaf_tick(world, facts, mut cache, t) {
+                    drop_it = true
+                }
+            }
+            if drop_it {
+                dropped = true
+            } else {
+                keep_bt.push(xb_world_core.GeneratedTick.new(t.id.clone(), t.x, t.y, t.z, t.delay, t.priority))
+            }
+        }
+        let changed_blocks_here = mutated_chunks.contains(key)
+        if dropped || changed_blocks_here {
+            let .Some(mut_ch) = world.unload_chunk(pos) else { continue }
+            if dropped {
+                mut_ch.block_ticks = move keep_bt
+            }
+            mut_ch.dirty = true
+            world.insert_chunk(move mut_ch)
+        }
+    }
+}
+
+/// `positions` doubles as the lighting traversal, in canonical (z, x) order.
+/// Distance-two context participates in neighbor reads but is not itself saved.
+/// Attaches final settled/pruned ticks directly on `ChunkColumn` fields and
+/// returns an empty `ticks_by_chunk` map so `chunk_export` writes them verbatim
+/// without deduplicating preserved rim duplicates.
+pub fn replay_post_processing_world(
+    move world: xb_world_core.WorldMap,
+    facts: xb_blocks.ObuFacts,
+    seed: i64,
+    dim_name: str,
+    positions: [xb_math.ChunkPos],
+    context_only: Set<i64>,
+) -> GenerationReplayResult {
+    let level = xb_blocks.obu_live_level_new(seed, dim_name, false, false, 0i64)
+    xb_blocks.obu_live_swap_in_world(mut level, move world)
+    resolve_pending_worldgen_ticks(mut level.world, facts, positions, context_only)
+    let leaf_settle_set: Set<i64> = Set.new()
+    let replayed = 0u64
+    for i in 0..positions.len() {
+        let pos = positions[i]
+        let key = pos.pack_long()
+        if context_only.contains(key) { continue }
+        let .Some(chunk) = level.world.get_chunk_view(pos) else { continue }
+        let has_pp = chunk.has_post_processing()
+        let full_3x3 = ls_has_full_3x3(level.world, pos)
+        if full_3x3 && (has_pp || ls_has_delay1_leaf_tick(chunk)) {
+            let _ = leaf_settle_set.insert(key)
+        }
+        if !has_pp || !full_3x3 { continue }
+        xb_blocks.obu_reseed_generation(mut level, pos)
+        if xb_blocks.obu_post_process_generation(mut level, facts, pos) {
+            replayed += 1u64
+        }
+    }
+    let (bt, ft) = xb_blocks.obu_take_generation_ticks(mut level)
+    let out_world = xb_blocks.obu_live_swap_out_world(mut level)
+    let ticks_by_chunk = bucket_generation_ticks(move bt, move ft)
+    attach_generation_ticks_to_world(mut out_world, ticks_by_chunk, context_only)
+    settle_and_prune_leaf_ticks(mut out_world, facts, positions, context_only, leaf_settle_set, ticks_by_chunk)
+    GenerationReplayResult {
+        world: move out_world,
+        ticks_by_chunk: Map.new(),
+        replayed,
+    }
+}

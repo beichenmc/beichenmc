@@ -26,16 +26,86 @@ pub fn place_simple_block_feature(
     state_arena: StateProviderArena,
     mut rng: xb_rng.WorldgenRandom,
 ) -> bool {
-    if !r.is_in_bounds(origin.x, origin.y, origin.z) {
+    let empty_tags = BlockTagTable.empty()
+    place_simple_block_feature_with_tags(mut r, origin, provider_idx, state_arena, empty_tags, mut rng)
+}
+
+priv fn ft_vg_finish_simple_block(
+    mut r: Region3x3,
+    origin: xb_math.BlockPos,
+    tags: BlockTagTable,
+    st: u32,
+    mut rng: xb_rng.WorldgenRandom,
+) -> bool {
+    let cur = r.get_block(origin.x, origin.y, origin.z)
+    if !gc_simple_block_can_survive(r, tags, origin.x, origin.y, origin.z, st) {
         return false
     }
-    let st = state_arena.get_state(provider_idx, mut rng, origin.x, origin.y, origin.z)
-    let cur = r.get_block(origin.x, origin.y, origin.z)
-    if r.is_replaceable_state(cur) && !r.is_cannot_replace_state(cur) {
-        r.set_block(origin.x, origin.y, origin.z, st)
+    let is_double = if r.resolver.registry is .Some(reg) {
+        gc_is_double_plant(ft_block_name_of(reg, st))
     } else {
         false
     }
+    if is_double {
+        let above = r.get_block(origin.x, origin.y + 1, origin.z)
+        if !gc_double_plant_above_ok(r, st, above) {
+            return false
+        }
+        gc_place_double_plant_at(mut r, origin.x, origin.y, origin.z, st, cur, above)
+        return true
+    }
+    if gc_mossy_carpet_is_block(r, st) {
+        gc_place_mossy_carpet(mut r, origin.x, origin.y, origin.z, st, mut rng)
+        return true
+    }
+    let _ = r.set_block(origin.x, origin.y, origin.z, st)
+    true
+}
+
+priv fn ft_vg_place_simple_block_in_region(
+    mut r: Region3x3,
+    origin: xb_math.BlockPos,
+    provider_idx: u32,
+    state_arena: StateProviderArena,
+    pred_arena: BlockPredicateArena,
+    tags: BlockTagTable,
+    use_zoom: bool,
+    biome_zoom_seed: i64,
+    mut rng: xb_rng.WorldgenRandom,
+) -> bool {
+    if !r.is_in_bounds(origin.x, origin.y, origin.z) {
+        return false
+    }
+    let .Some(st) = state_arena.get_optional_state_in_region(
+        provider_idx,
+        pred_arena,
+        tags,
+        r,
+        use_zoom,
+        biome_zoom_seed,
+        mut rng,
+        origin.x,
+        origin.y,
+        origin.z,
+    ) else {
+        return false
+    }
+    ft_vg_finish_simple_block(mut r, origin, tags, st, mut rng)
+}
+
+pub fn place_simple_block_feature_with_tags(
+    mut r: Region3x3,
+    origin: xb_math.BlockPos,
+    provider_idx: u32,
+    state_arena: StateProviderArena,
+    tags: BlockTagTable,
+    mut rng: xb_rng.WorldgenRandom,
+) -> bool {
+    if !r.is_in_bounds(origin.x, origin.y, origin.z) {
+        return false
+    }
+    let st = state_arena.get_state_with_resolver(provider_idx, r.resolver, mut rng, origin.x, origin.y, origin.z)
+    ft_vg_finish_simple_block(mut r, origin, tags, st, mut rng)
 }
 
 pub fn place_block_blob_feature(
@@ -52,35 +122,145 @@ pub fn place_block_blob_feature(
         return false
     }
     let placed = false
+    let cur_x = origin.x
     let cur_y = wy
+    let cur_z = origin.z
     for _ in 0..3 {
         let rx = rng.next_int_bounded(2)
         let ry = rng.next_int_bounded(2)
         let rz = rng.next_int_bounded(2)
         let avg = (rx + ry + rz).to_f32() * 0.333f32 + 0.5f32
         let avg_sq = avg * avg
-        loop (dx: i32 = -rx) {
-            if dx > rx { break }
+        loop (dz: i32 = -rz) {
+            if dz > rz { break }
             loop (dy: i32 = -ry) {
                 if dy > ry { break }
-                loop (dz: i32 = -rz) {
-                    if dz > rz { break }
+                loop (dx: i32 = -rx) {
+                    if dx > rx { break }
                     if (dx * dx + dy * dy + dz * dz).to_f32() <= avg_sq {
-                        if !r.is_cannot_replace_state(r.get_block(origin.x + dx, cur_y + dy, origin.z + dz)) {
-                            if r.set_block(origin.x + dx, cur_y + dy, origin.z + dz, state_id) {
+                        if !r.is_cannot_replace_state(r.get_block(cur_x + dx, cur_y + dy, cur_z + dz)) {
+                            if r.set_block(cur_x + dx, cur_y + dy, cur_z + dz, state_id) {
                                 placed = true
                             }
                         }
                     }
-                    continue(dz + 1)
+                    continue(dx + 1)
                 }
                 continue(dy + 1)
             }
-            continue(dx + 1)
+            continue(dz + 1)
         }
+        cur_x += -1 + rng.next_int_bounded(2)
         cur_y -= rng.next_int_bounded(2)
+        cur_z += -1 + rng.next_int_bounded(2)
     }
     placed
+}
+
+priv fn ft_vg_place_block_blob_in_pack(
+    pack: FeatureDataPack,
+    feat_idx: u32,
+    mut r: Region3x3,
+    origin: xb_math.BlockPos,
+    state_id: u32,
+    seed: i64,
+    mut rng: xb_rng.WorldgenRandom,
+) -> bool {
+    let .Some(eidx) = pack.block_blob_extra_map.lookup(feat_idx) else {
+        return place_block_blob_feature(mut r, origin, state_id, mut rng)
+    }
+    if eidx.to_u64() >= pack.block_blob_extras.len() {
+        return place_block_blob_feature(mut r, origin, state_id, mut rng)
+    }
+    let cpo = pack.block_blob_extras[eidx.to_u64()].can_place_on_pred_idx
+    let biome_zoom_seed = xb_worldgen_noise.obfuscate_seed(seed)
+    let wy = origin.y
+    while wy > r.min_y + 3
+        && !pack.pred_arena.test_full(cpo, r, pack.tags, origin.x, wy - 1, origin.z, true, biome_zoom_seed) {
+        wy -= 1
+    }
+    if wy <= r.min_y + 3 {
+        return false
+    }
+    let cur_x = origin.x
+    let cur_y = wy
+    let cur_z = origin.z
+    for _ in 0..3 {
+        let rx = rng.next_int_bounded(2)
+        let ry = rng.next_int_bounded(2)
+        let rz = rng.next_int_bounded(2)
+        let avg = (rx + ry + rz).to_f32() * 0.333f32 + 0.5f32
+        let avg_sq = (avg * avg).to_f64()
+        loop (dz: i32 = -rz) {
+            if dz > rz { break }
+            loop (dy: i32 = -ry) {
+                if dy > ry { break }
+                loop (dx: i32 = -rx) {
+                    if dx > rx { break }
+                    let dxf = dx.to_f64()
+                    let dyf = dy.to_f64()
+                    let dzf = dz.to_f64()
+                    if dxf * dxf + dyf * dyf + dzf * dzf <= avg_sq {
+                        let _ = r.set_block(cur_x + dx, cur_y + dy, cur_z + dz, state_id)
+                    }
+                    continue(dx + 1)
+                }
+                continue(dy + 1)
+            }
+            continue(dz + 1)
+        }
+        cur_x += -1 + rng.next_int_bounded(2)
+        cur_y -= rng.next_int_bounded(2)
+        cur_z += -1 + rng.next_int_bounded(2)
+    }
+    true
+}
+
+priv fn ft_vg_place_block_pile_in_region(
+    mut r: Region3x3,
+    origin: xb_math.BlockPos,
+    provider_idx: u32,
+    state_arena: StateProviderArena,
+    pred_arena: BlockPredicateArena,
+    tags: BlockTagTable,
+    use_zoom: bool,
+    biome_zoom_seed: i64,
+    mut rng: xb_rng.WorldgenRandom,
+) -> bool {
+    if origin.y < r.min_y + 5 {
+        return false
+    }
+    let rx = 2 + rng.next_int_bounded(2)
+    let rz = 2 + rng.next_int_bounded(2)
+    // Vanilla `BlockPos.betweenClosed` walks x fastest, then y, then z.
+    let wz = origin.z - rz
+    while wz <= origin.z + rz {
+        let wy = origin.y
+        while wy <= origin.y + 1 {
+            let wx = origin.x - rx
+            while wx <= origin.x + rx {
+                let dx = origin.x - wx
+                let dz = origin.z - wz
+                let place = if (dx * dx + dz * dz).to_f32() <= rng.next_float() * 10.0f32 - rng.next_float() * 6.0f32 {
+                    true
+                } else {
+                    rng.next_float() < 0.031f32
+                }
+                if place && r.is_air(wx, wy, wz) && gc_block_pile_may_place_on(r, wx, wy, wz, mut rng) {
+                    let st = if use_zoom {
+                        state_arena.get_state_in_region_zoomed(provider_idx, pred_arena, tags, r, biome_zoom_seed, mut rng, wx, wy, wz)
+                    } else {
+                        state_arena.get_state_in_region(provider_idx, pred_arena, tags, r, mut rng, wx, wy, wz)
+                    }
+                    let _ = r.set_block(wx, wy, wz, st)
+                }
+                wx += 1
+            }
+            wy += 1
+        }
+        wz += 1
+    }
+    true
 }
 
 pub fn place_block_pile_feature(
@@ -90,28 +270,87 @@ pub fn place_block_pile_feature(
     state_arena: StateProviderArena,
     mut rng: xb_rng.WorldgenRandom,
 ) -> bool {
-    let rx = 2 + rng.next_int_bounded(2)
-    let rz = 2 + rng.next_int_bounded(2)
-    let placed = false
-    loop (dx: i32 = -rx) {
-        if dx > rx { break }
-        loop (dz: i32 = -rz) {
-            if dz > rz { break }
-            let wx = origin.x + dx
-            let wz = origin.z + dz
-            if dx * dx + dz * dz <= rng.next_int_bounded(10) + 1 {
-                if r.is_air(wx, origin.y, wz) && r.is_solid_state(r.get_block(wx, origin.y - 1, wz)) {
-                    let st = state_arena.get_state(provider_idx, mut rng, wx, origin.y, wz)
-                    if r.set_block(wx, origin.y, wz, st) {
-                        placed = true
-                    }
+    let empty_preds = BlockPredicateArena.new()
+    let empty_tags = BlockTagTable.empty()
+    ft_vg_place_block_pile_in_region(mut r, origin, provider_idx, state_arena, empty_preds, empty_tags, false, 0i64, mut rng)
+}
+
+priv fn ft_vg_place_block_column(
+    mut r: Region3x3,
+    origin: xb_math.BlockPos,
+    config: BlockColumnConfigDef,
+    int_arena: IntProviderArena,
+    state_arena: StateProviderArena,
+    pred_arena: BlockPredicateArena,
+    tags: BlockTagTable,
+    use_zoom: bool,
+    biome_zoom_seed: i64,
+    mut rng: xb_rng.WorldgenRandom,
+) -> bool {
+    let layer_count = config.layers.len()
+    if layer_count == 0u64 {
+        return false
+    }
+    // Sample every layer height upfront matching Vanilla `BlockColumnFeature.place`.
+    let heights: Vec<i32> = Vec.with_capacity(layer_count)
+    let total_height: i32 = 0
+    for li in 0u64..layer_count {
+        let h = std.num.max(0, int_arena.sample(config.layers[li].height_ip, mut rng))
+        heights.push(h)
+        total_height += h
+    }
+    if total_height == 0 {
+        return false
+    }
+    let dy: i32 = if config.dir_y >= 0 { 1 } else { -1 }
+    // Probe `allowed_placement` starting at `origin.relative(direction)`.
+    let next_y = origin.y + dy
+    let y: i32 = 0
+    while y < total_height {
+        if next_y < r.min_y || next_y >= r.max_y
+            || !pred_arena.test_full(config.allowed_pred_idx, r, tags, origin.x, next_y, origin.z, use_zoom, biome_zoom_seed) {
+            let to_remove = total_height - y
+            if config.prioritize_tip {
+                let i: u64 = 0u64
+                while i < layer_count && to_remove > 0 {
+                    let take = std.num.min(heights[i], to_remove)
+                    heights[i] = heights[i] - take
+                    to_remove -= take
+                    i += 1u64
+                }
+            } else {
+                let rem_idx = layer_count
+                while rem_idx > 0u64 && to_remove > 0 {
+                    rem_idx -= 1u64
+                    let take = std.num.min(heights[rem_idx], to_remove)
+                    heights[rem_idx] = heights[rem_idx] - take
+                    to_remove -= take
                 }
             }
-            continue(dz + 1)
+            break
         }
-        continue(dx + 1)
+        next_y += dy
+        y += 1
     }
-    placed
+    let place_y = origin.y
+    for li in 0u64..layer_count {
+        let count = heights[li]
+        if count > 0 {
+            let prov = config.layers[li].provider_idx
+            for _ in 0u64..count.to_u64() {
+                let st = if use_zoom {
+                    state_arena.get_state_in_region_zoomed(prov, pred_arena, tags, r, biome_zoom_seed, mut rng, origin.x, place_y, origin.z)
+                } else {
+                    state_arena.get_state_in_region(prov, pred_arena, tags, r, mut rng, origin.x, place_y, origin.z)
+                }
+                if r.is_in_bounds(origin.x, place_y, origin.z) {
+                    let _ = r.set_block(origin.x, place_y, origin.z, st)
+                }
+                place_y += dy
+            }
+        }
+    }
+    true
 }
 
 pub fn place_block_column_feature(
@@ -124,27 +363,198 @@ pub fn place_block_column_feature(
     tags: BlockTagTable,
     mut rng: xb_rng.WorldgenRandom,
 ) -> bool {
-    let dy: i32 = if config.dir_y >= 0 { 1 } else { -1 }
-    let cur_y = origin.y
-    let placed = false
-    for li in 0..config.layers.len() {
-        let layer = config.layers[li]
-        let h = xb_math.clamp_i32(int_arena.sample(layer.height_ip, mut rng), 0, 16)
-        for _ in 0..h.to_u64() {
-            if cur_y < r.min_y || cur_y >= r.max_y {
-                return placed
+    ft_vg_place_block_column(mut r, origin, config, int_arena, state_arena, pred_arena, tags, false, 0i64, mut rng)
+}
+
+priv fn ft_vg_place_mushroom_block(
+    mut r: Region3x3,
+    x: i32,
+    y: i32,
+    z: i32,
+    state: u32,
+    tags: BlockTagTable,
+) {
+    let cur = r.get_block(x, y, z)
+    if r.resolver.is_air(cur) || ft_tag_allows(tags, "minecraft:replaceable_by_mushrooms", false, cur) {
+        let _ = r.set_block(x, y, z, state)
+    }
+}
+
+priv fn ft_vg_apply_red_mushroom_props(
+    r: Region3x3,
+    state: u32,
+    up_v: bool,
+    west_v: bool,
+    east_v: bool,
+    north_v: bool,
+    south_v: bool,
+) -> u32 {
+    if r.resolver.registry is .Some(reg) {
+        if reg.state_by_id(state) is .Some(sr) {
+            if reg.block_by_id(sr.block_id) is .Some(b) {
+                if ft_block_has_prop_key(b, "west")
+                    && ft_block_has_prop_key(b, "east")
+                    && ft_block_has_prop_key(b, "north")
+                    && ft_block_has_prop_key(b, "south")
+                    && ft_block_has_prop_key(b, "up") {
+                    let s = ft_with_block_prop(reg, state, "up", if up_v { "true" } else { "false" })
+                    s = ft_with_block_prop(reg, s, "west", if west_v { "true" } else { "false" })
+                    s = ft_with_block_prop(reg, s, "east", if east_v { "true" } else { "false" })
+                    s = ft_with_block_prop(reg, s, "north", if north_v { "true" } else { "false" })
+                    s = ft_with_block_prop(reg, s, "south", if south_v { "true" } else { "false" })
+                    return s
+                }
             }
-            if !pred_arena.test(config.allowed_pred_idx, r, tags, origin.x, cur_y, origin.z) {
-                return placed
-            }
-            let st = state_arena.get_state(layer.provider_idx, mut rng, origin.x, cur_y, origin.z)
-            if r.set_block(origin.x, cur_y, origin.z, st) {
-                placed = true
-            }
-            cur_y += dy
         }
     }
-    placed
+    state
+}
+
+priv fn ft_vg_apply_brown_mushroom_props(
+    r: Region3x3,
+    state: u32,
+    west_v: bool,
+    east_v: bool,
+    north_v: bool,
+    south_v: bool,
+) -> u32 {
+    if r.resolver.registry is .Some(reg) {
+        if reg.state_by_id(state) is .Some(sr) {
+            if reg.block_by_id(sr.block_id) is .Some(b) {
+                if ft_block_has_prop_key(b, "west")
+                    && ft_block_has_prop_key(b, "east")
+                    && ft_block_has_prop_key(b, "north")
+                    && ft_block_has_prop_key(b, "south") {
+                    let s = ft_with_block_prop(reg, state, "west", if west_v { "true" } else { "false" })
+                    s = ft_with_block_prop(reg, s, "east", if east_v { "true" } else { "false" })
+                    s = ft_with_block_prop(reg, s, "north", if north_v { "true" } else { "false" })
+                    s = ft_with_block_prop(reg, s, "south", if south_v { "true" } else { "false" })
+                    return s
+                }
+            }
+        }
+    }
+    state
+}
+
+priv fn ft_vg_place_huge_mushroom_in_region(
+    mut r: Region3x3,
+    origin: xb_math.BlockPos,
+    config: HugeMushroomConfigDef,
+    state_arena: StateProviderArena,
+    pred_arena: BlockPredicateArena,
+    tags: BlockTagTable,
+    use_zoom: bool,
+    biome_zoom_seed: i64,
+    mut rng: xb_rng.WorldgenRandom,
+) -> bool {
+    let h = rng.next_int_bounded(3) + 4
+    if rng.next_int_bounded(12) == 0 {
+        h *= 2
+    }
+    if origin.y < r.min_y + 1 || origin.y + h + 1 >= r.max_y {
+        return false
+    }
+    if config.has_can_place_on {
+        if !pred_arena.test_full(config.can_place_on_pred_idx, r, tags, origin.x, origin.y - 1, origin.z, use_zoom, biome_zoom_seed) {
+            return false
+        }
+    } else {
+        let below = r.get_block(origin.x, origin.y - 1, origin.z)
+        if below != r.resolver.blocks.dirt && below != r.resolver.blocks.grass_block && below != r.resolver.mycelium && below != r.resolver.podzol {
+            return false
+        }
+    }
+    let rad = config.foliage_radius
+    let check_dy: i32 = 0
+    while check_dy <= h {
+        let cr = if config.is_red {
+            // Vanilla `AbstractHugeMushroomFeature.isValidPosition` passes
+            // `treeHeight = -1` into `getTreeRadiusForHeight`, so red returns 0 for all dy >= 0.
+            0
+        } else if check_dy <= 3 {
+            0
+        } else {
+            rad
+        }
+        let cdx = -cr
+        while cdx <= cr {
+            let cdz = -cr
+            while cdz <= cr {
+                let cst = r.get_block(origin.x + cdx, origin.y + check_dy, origin.z + cdz)
+                if !r.resolver.is_air(cst) && !ft_tag_allows(tags, "minecraft:leaves", r.is_leaf_state(cst), cst) {
+                    return false
+                }
+                cdz += 1
+            }
+            cdx += 1
+        }
+        check_dy += 1
+    }
+    if config.is_red {
+        let center = rad - 2
+        let dy = h - 3
+        while dy <= h {
+            let rr = if dy < h { rad } else { rad - 1 }
+            let dx = -rr
+            while dx <= rr {
+                let dz = -rr
+                while dz <= rr {
+                    let x_edge = dx == -rr || dx == rr
+                    let z_edge = dz == -rr || dz == rr
+                    if dy >= h || x_edge != z_edge {
+                        let raw_cap = if use_zoom {
+                            state_arena.get_state_in_region_zoomed(config.cap_provider_idx, pred_arena, tags, r, biome_zoom_seed, mut rng, origin.x, origin.y, origin.z)
+                        } else {
+                            state_arena.get_state_in_region(config.cap_provider_idx, pred_arena, tags, r, mut rng, origin.x, origin.y, origin.z)
+                        }
+                        let cap = ft_vg_apply_red_mushroom_props(r, raw_cap, dy >= h - 1, dx < -center, dx > center, dz < -center, dz > center)
+                        ft_vg_place_mushroom_block(mut r, origin.x + dx, origin.y + dy, origin.z + dz, cap, tags)
+                    }
+                    dz += 1
+                }
+                dx += 1
+            }
+            dy += 1
+        }
+    } else {
+        let dx = -rad
+        while dx <= rad {
+            let dz = -rad
+            while dz <= rad {
+                let min_x = dx == -rad
+                let max_x = dx == rad
+                let min_z = dz == -rad
+                let max_z = dz == rad
+                let x_edge = min_x || max_x
+                let z_edge = min_z || max_z
+                if !x_edge || !z_edge {
+                    let west = min_x || (z_edge && dx == 1 - rad)
+                    let east = max_x || (z_edge && dx == rad - 1)
+                    let north = min_z || (x_edge && dz == 1 - rad)
+                    let south = max_z || (x_edge && dz == rad - 1)
+                    let raw_cap = if use_zoom {
+                        state_arena.get_state_in_region_zoomed(config.cap_provider_idx, pred_arena, tags, r, biome_zoom_seed, mut rng, origin.x, origin.y, origin.z)
+                    } else {
+                        state_arena.get_state_in_region(config.cap_provider_idx, pred_arena, tags, r, mut rng, origin.x, origin.y, origin.z)
+                    }
+                    let cap = ft_vg_apply_brown_mushroom_props(r, raw_cap, west, east, north, south)
+                    ft_vg_place_mushroom_block(mut r, origin.x + dx, origin.y + h, origin.z + dz, cap, tags)
+                }
+                dz += 1
+            }
+            dx += 1
+        }
+    }
+    for dy in 0u64..h.to_u64() {
+        let stem = if use_zoom {
+            state_arena.get_state_in_region_zoomed(config.stem_provider_idx, pred_arena, tags, r, biome_zoom_seed, mut rng, origin.x, origin.y, origin.z)
+        } else {
+            state_arena.get_state_in_region(config.stem_provider_idx, pred_arena, tags, r, mut rng, origin.x, origin.y, origin.z)
+        }
+        ft_vg_place_mushroom_block(mut r, origin.x, origin.y + dy.to_i32(), origin.z, stem, tags)
+    }
+    true
 }
 
 pub fn place_huge_mushroom_feature(
@@ -154,52 +564,9 @@ pub fn place_huge_mushroom_feature(
     state_arena: StateProviderArena,
     mut rng: xb_rng.WorldgenRandom,
 ) -> bool {
-    let h = rng.next_int_bounded(3) + 4
-    let stem = state_arena.get_state(config.stem_provider_idx, mut rng, origin.x, origin.y, origin.z)
-    let cap = state_arena.get_state(config.cap_provider_idx, mut rng, origin.x, origin.y, origin.z)
-    let below = r.get_block(origin.x, origin.y - 1, origin.z)
-    if below != r.resolver.blocks.dirt && below != r.resolver.blocks.grass_block && below != r.resolver.mycelium && below != r.resolver.podzol {
-        return false
-    }
-    for dy in 0..h.to_u64() {
-        let _ = ft_vg_set_if_air(mut r, origin.x, origin.y + dy.to_i32(), origin.z, stem)
-    }
-    let rad = xb_math.clamp_i32(config.foliage_radius, 1, 4)
-    if config.is_red {
-        loop (dy: i32 = h - 3) {
-            if dy > h { break }
-            let rr = if dy < h { rad } else { std.num.max(1, rad - 1) }
-            loop (dz: i32 = -rr) {
-                if dz > rr { break }
-                loop (dx: i32 = -rr) {
-                    if dx > rr { break }
-                    let adx = if dx < 0 { -dx } else { dx }
-                    let adz = if dz < 0 { -dz } else { dz }
-                    if !(adx == rr && adz == rr) {
-                        let _ = ft_vg_set_if_air(mut r, origin.x + dx, origin.y + dy, origin.z + dz, cap)
-                    }
-                    continue(dx + 1)
-                }
-                continue(dz + 1)
-            }
-            continue(dy + 1)
-        }
-    } else {
-        loop (dz: i32 = -rad) {
-            if dz > rad { break }
-            loop (dx: i32 = -rad) {
-                if dx > rad { break }
-                let adx = if dx < 0 { -dx } else { dx }
-                let adz = if dz < 0 { -dz } else { dz }
-                if !(adx == rad && adz == rad) {
-                    let _ = ft_vg_set_if_air(mut r, origin.x + dx, origin.y + h, origin.z + dz, cap)
-                }
-                continue(dx + 1)
-            }
-            continue(dz + 1)
-        }
-    }
-    true
+    let empty_preds = BlockPredicateArena.new()
+    let empty_tags = BlockTagTable.empty()
+    ft_vg_place_huge_mushroom_in_region(mut r, origin, config, state_arena, empty_preds, empty_tags, false, 0i64, mut rng)
 }
 
 pub fn place_bamboo_feature(
@@ -208,81 +575,41 @@ pub fn place_bamboo_feature(
     probability: f32,
     mut rng: xb_rng.WorldgenRandom,
 ) -> bool {
-    if !r.is_air(origin.x, origin.y, origin.z) {
-        return false
-    }
-    let bamboo = r.resolver.bamboo
-    let podzol = r.resolver.podzol
-    let h = rng.next_int_bounded(12) + 5
-    for dy in 0..h.to_u64() {
-        if r.is_air(origin.x, origin.y + dy.to_i32(), origin.z) {
-            let _ = r.set_block(origin.x, origin.y + dy.to_i32(), origin.z, bamboo)
-        } else {
-            break
-        }
-    }
-    if rng.next_float() < probability {
-        let rad = rng.next_int_bounded(4) + 1
-        loop (dx: i32 = -rad) {
-            if dx > rad { break }
-            loop (dz: i32 = -rad) {
-                if dz > rad { break }
-                if dx * dx + dz * dz <= rad * rad {
-                    let gx = origin.x + dx
-                    let gz = origin.z + dz
-                    let gy = origin.y - 1
-                    let st = r.get_block(gx, gy, gz)
-                    if st == r.resolver.blocks.grass_block || st == r.resolver.blocks.dirt {
-                        let _ = r.set_block(gx, gy, gz, podzol)
-                    }
-                }
-                continue(dz + 1)
-            }
-            continue(dx + 1)
-        }
-    }
-    true
+    let empty_tags = BlockTagTable.empty()
+    gc_place_bamboo(mut r, origin, probability, empty_tags, mut rng)
 }
 
 pub fn place_kelp_feature(mut r: Region3x3, origin: xb_math.BlockPos, mut rng: xb_rng.WorldgenRandom) -> bool {
-    let wy = r.get_heightmap(.OceanFloorWg, origin.x, origin.z)
-    if !r.is_water(origin.x, wy, origin.z) {
-        return false
-    }
-    let h = 1 + rng.next_int_bounded(10)
-    let kelp = r.resolver.kelp
-    for dy in 0..h.to_u64() {
-        if r.is_water(origin.x, wy + dy.to_i32(), origin.z) && r.is_water(origin.x, wy + dy.to_i32() + 1, origin.z) {
-            let _ = r.set_block(origin.x, wy + dy.to_i32(), origin.z, kelp)
-        } else {
-            break
-        }
-    }
-    true
+    let empty_tags = BlockTagTable.empty()
+    place_kelp_feature_with_tags(mut r, origin, empty_tags, mut rng)
 }
 
-pub fn place_seagrass_feature(mut r: Region3x3, origin: xb_math.BlockPos, _prob: f32, mut rng: xb_rng.WorldgenRandom) -> bool {
-    let ox = rng.next_int_bounded(8) - rng.next_int_bounded(8)
-    let oz = rng.next_int_bounded(8) - rng.next_int_bounded(8)
-    let wx = origin.x + ox
-    let wz = origin.z + oz
-    let wy = r.get_heightmap(.OceanFloorWg, wx, wz)
-    ft_vg_set_if_water(mut r, wx, wy, wz, r.resolver.seagrass)
+pub fn place_kelp_feature_with_tags(
+    mut r: Region3x3,
+    origin: xb_math.BlockPos,
+    tags: BlockTagTable,
+    mut rng: xb_rng.WorldgenRandom,
+) -> bool {
+    gc_place_kelp(mut r, origin, tags, mut rng)
+}
+
+pub fn place_seagrass_feature(mut r: Region3x3, origin: xb_math.BlockPos, prob: f32, mut rng: xb_rng.WorldgenRandom) -> bool {
+    let empty_tags = BlockTagTable.empty()
+    place_seagrass_feature_with_tags(mut r, origin, prob, empty_tags, mut rng)
+}
+
+pub fn place_seagrass_feature_with_tags(
+    mut r: Region3x3,
+    origin: xb_math.BlockPos,
+    prob: f32,
+    tags: BlockTagTable,
+    mut rng: xb_rng.WorldgenRandom,
+) -> bool {
+    gc_place_seagrass(mut r, origin, prob, tags, mut rng)
 }
 
 pub fn place_sea_pickle_feature(mut r: Region3x3, origin: xb_math.BlockPos, count_ip: u32, int_arena: IntProviderArena, mut rng: xb_rng.WorldgenRandom) -> bool {
-    let pickle = r.resolver.sea_pickle
-    let n = xb_math.clamp_i32(int_arena.sample(count_ip, mut rng), 1, 16)
-    let placed = false
-    for _ in 0..n.to_u64() {
-        let wx = origin.x + rng.next_int_bounded(8) - rng.next_int_bounded(8)
-        let wz = origin.z + rng.next_int_bounded(8) - rng.next_int_bounded(8)
-        let wy = r.get_heightmap(.OceanFloorWg, wx, wz)
-        if ft_vg_set_if_water(mut r, wx, wy, wz, pickle) {
-            placed = true
-        }
-    }
-    placed
+    gc_place_sea_pickle(mut r, origin, count_ip, int_arena, mut rng)
 }
 
 pub fn place_coral_feature(mut r: Region3x3, origin: xb_math.BlockPos, kind: i32, mut rng: xb_rng.WorldgenRandom) -> bool {
@@ -339,7 +666,245 @@ pub fn place_coral_feature(mut r: Region3x3, origin: xb_math.BlockPos, kind: i32
     true
 }
 
-pub fn place_spike_feature(
+priv fn ft_vg_shuffle_horiz(mut rng: xb_rng.WorldgenRandom) -> Vec<i32> {
+    let dirs: Vec<i32> = [2, 5, 3, 4]
+    let i: u64 = 4u64
+    while i > 1u64 {
+        let j = rng.next_int_bounded(i.to_i32()).to_u64()
+        let last = i - 1u64
+        let tmp = dirs[last]
+        dirs[last] = dirs[j]
+        dirs[j] = tmp
+        i -= 1u64
+    }
+    dirs
+}
+
+priv fn ft_vg_coral_is_in_corals_tag(tags: BlockTagTable, state: u32) -> bool {
+    if tags.find_tag("minecraft:corals") is .Some(ti) {
+        return tags.contains_id(ti, state)
+    }
+    false
+}
+
+priv fn ft_vg_random_state_from_list(list: [u32], mut rng: xb_rng.WorldgenRandom) -> Option<u32> {
+    if list.is_empty() {
+        return .None
+    }
+    let idx = rng.next_int_bounded(list.len().to_i32()).to_u64()
+    .Some(list[idx])
+}
+
+/// Exact Vanilla `CoralFeature.placeCoralBlock`: checks water or `corals` tag
+/// at `pos` and water at `pos.above()`, places with flag 3, then optionally
+/// places a `corals` plant (0.25), `sea_pickle` (0.05), and `wall_corals`
+/// fans in `[NORTH, EAST, SOUTH, WEST]` order (0.2 each, flag 2).
+priv fn ft_vg_place_coral_block_in_pack(
+    pack: FeatureDataPack,
+    mut r: Region3x3,
+    pos: xb_math.BlockPos,
+    state: u32,
+    mut rng: xb_rng.WorldgenRandom,
+) -> bool {
+    let above_y = pos.y + 1
+    let target = r.get_block(pos.x, pos.y, pos.z)
+    if (!ft_is_water_block(r, target) && !ft_vg_coral_is_in_corals_tag(pack.tags, target))
+        || !ft_is_water_block(r, r.get_block(pos.x, above_y, pos.z))
+    {
+        return false
+    }
+    let _ = r.set_block_with_flags(pos.x, pos.y, pos.z, state, 3)
+    if rng.next_float() < 0.25f32 {
+        if ft_vg_random_state_from_list(pack.coral_plant_defaults.view_of(), mut rng) is .Some(coral_st) {
+            let _ = r.set_block_with_flags(pos.x, above_y, pos.z, coral_st, 2)
+        }
+    } else if rng.next_float() < 0.05f32 {
+        let pickles = rng.next_int_bounded(4) + 1
+        let pickle_st = if (pickles - 1).to_u64() < pack.sea_pickle_states.len() {
+            pack.sea_pickle_states[(pickles - 1).to_u64()]
+        } else {
+            r.resolver.sea_pickle
+        }
+        let _ = r.set_block_with_flags(pos.x, above_y, pos.z, pickle_st, 2)
+    }
+    for h in 0..4 {
+        if rng.next_float() < 0.2f32 {
+            let (dx, dz) = td_dir_step_xz(h.to_i32())
+            let rx = pos.x + dx
+            let rz = pos.z + dz
+            if ft_is_water_block(r, r.get_block(rx, pos.y, rz)) {
+                let n = pack.wall_coral_defaults.len()
+                if n > 0u64 {
+                    let wi = rng.next_int_bounded(n.to_i32()).to_u64()
+                    let fidx = wi * 4u64 + h
+                    let fan_st = if fidx < pack.wall_coral_facing_states.len() {
+                        pack.wall_coral_facing_states[fidx]
+                    } else {
+                        pack.wall_coral_defaults[wi]
+                    }
+                    let _ = r.set_block_with_flags(rx, pos.y, rz, fan_st, 2)
+                }
+            }
+        }
+    }
+    true
+}
+
+/// Exact Vanilla `CoralMushroomFeature.place` / `placeFeature`.
+priv fn ft_vg_place_coral_mushroom_in_pack(
+    pack: FeatureDataPack,
+    mut r: Region3x3,
+    origin: xb_math.BlockPos,
+    mut rng: xb_rng.WorldgenRandom,
+) -> bool {
+    let .Some(state) = ft_vg_random_state_from_list(pack.coral_block_defaults.view_of(), mut rng) else {
+        return false
+    }
+    let height = rng.next_int_bounded(3) + 3
+    let width = rng.next_int_bounded(3) + 3
+    let length = rng.next_int_bounded(3) + 3
+    let sink_value = rng.next_int_bounded(3) + 1
+    loop (x: i32 = 0) {
+        if x > width { break }
+        loop (y: i32 = 0) {
+            if y > height { break }
+            loop (z: i32 = 0) {
+                if z > length { break }
+                let px = origin.x + x
+                let py = origin.y + y - sink_value
+                let pz = origin.z + z
+                if (x != 0 && x != width || y != 0 && y != height)
+                    && (z != 0 && z != length || y != 0 && y != height)
+                    && (x != 0 && x != width || z != 0 && z != length)
+                    && (x == 0 || x == width || y == 0 || y == height || z == 0 || z == length)
+                    && !(rng.next_float() < 0.1f32)
+                {
+                    let _ = ft_vg_place_coral_block_in_pack(pack, mut r, xb_math.BlockPos.new(px, py, pz), state, mut rng)
+                }
+                continue(z + 1)
+            }
+            continue(y + 1)
+        }
+        continue(x + 1)
+    }
+    true
+}
+
+priv fn ft_vg_place_coral_tree_in_pack(
+    pack: FeatureDataPack,
+    feat_pid: u32,
+    mut r: Region3x3,
+    origin: xb_math.BlockPos,
+    seed: i64,
+    depth: i32,
+    mut rng: xb_rng.WorldgenRandom,
+) -> bool {
+    let px = origin.x
+    let py = origin.y
+    let pz = origin.z
+    let trunk_h = (rng.next_int_bounded(3) + 1).to_u64()
+    for _ in 0u64..trunk_h {
+        if !execute_placed_feature(pack, feat_pid, mut r, xb_math.BlockPos.new(px, py, pz), mut rng, seed, true, depth + 1) {
+            return true
+        }
+        py += 1
+    }
+    let top_y = py
+    let n_branches = (rng.next_int_bounded(3) + 2).to_u64()
+    let dirs = ft_vg_shuffle_horiz(mut rng)
+    for bi in 0u64..n_branches {
+        let bd = dirs[bi]
+        let (bdx, _, bdz) = td_dir_step(bd)
+        px = origin.x + bdx
+        py = top_y
+        pz = origin.z + bdz
+        let bh = rng.next_int_bounded(5) + 2
+        let seg: i32 = 0
+        let j: i32 = 0
+        while j < bh && execute_placed_feature(pack, feat_pid, mut r, xb_math.BlockPos.new(px, py, pz), mut rng, seed, true, depth + 1) {
+            seg += 1
+            py += 1
+            if j == 0 || (seg >= 2 && rng.next_float() < 0.25f32) {
+                px += bdx
+                pz += bdz
+                seg = 0
+            }
+            j += 1
+        }
+    }
+    true
+}
+
+priv fn ft_vg_place_coral_claw_in_pack(
+    pack: FeatureDataPack,
+    feat_pid: u32,
+    mut r: Region3x3,
+    origin: xb_math.BlockPos,
+    seed: i64,
+    depth: i32,
+    mut rng: xb_rng.WorldgenRandom,
+) -> bool {
+    if !execute_placed_feature(pack, feat_pid, mut r, origin, mut rng, seed, true, depth + 1) {
+        return false
+    }
+    let claw_dir = td_horiz_to_val(rng.next_int_bounded(4))
+    let n_branches = (rng.next_int_bounded(2) + 2).to_u64()
+    let cw = td_dir_clockwise(claw_dir)
+    let ccw = td_dir_opposite(cw)
+    let dirs: Vec<i32> = [claw_dir, cw, ccw]
+    let si: u64 = 3u64
+    while si > 1u64 {
+        let j = rng.next_int_bounded(si.to_i32()).to_u64()
+        let last = si - 1u64
+        let tmp = dirs[last]
+        dirs[last] = dirs[j]
+        dirs[j] = tmp
+        si -= 1u64
+    }
+    let (cdx, _, cdz) = td_dir_step(claw_dir)
+    for bi in 0u64..n_branches {
+        let bd = dirs[bi]
+        let (bdx, _, bdz) = td_dir_step(bd)
+        let px = origin.x + bdx
+        let py = origin.y
+        let pz = origin.z + bdz
+        let sideway_len = rng.next_int_bounded(2) + 1
+        let seg_dir = bd
+        let inway_len = 0
+        if bd == claw_dir {
+            seg_dir = claw_dir
+            inway_len = rng.next_int_bounded(3) + 2
+        } else {
+            py += 1
+            seg_dir = if rng.next_int_bounded(2) == 0 { bd } else { 1 }
+            inway_len = rng.next_int_bounded(3) + 3
+        }
+        let (sdx, sdy, sdz) = td_dir_step(seg_dir)
+        let i: i32 = 0
+        while i < sideway_len && execute_placed_feature(pack, feat_pid, mut r, xb_math.BlockPos.new(px, py, pz), mut rng, seed, true, depth + 1) {
+            px += sdx
+            py += sdy
+            pz += sdz
+            i += 1
+        }
+        px -= sdx
+        py = py - sdy + 1
+        pz -= sdz
+        for _ in 0u64..inway_len.to_u64() {
+            px += cdx
+            pz += cdz
+            if !execute_placed_feature(pack, feat_pid, mut r, xb_math.BlockPos.new(px, py, pz), mut rng, seed, true, depth + 1) {
+                break
+            }
+            if rng.next_float() < 0.25f32 {
+                py += 1
+            }
+        }
+    }
+    true
+}
+
+priv fn ft_vg_place_spike_in_region(
     mut r: Region3x3,
     origin: xb_math.BlockPos,
     state_id: u32,
@@ -347,13 +912,15 @@ pub fn place_spike_feature(
     can_replace: u32,
     pred_arena: BlockPredicateArena,
     tags: BlockTagTable,
+    use_zoom: bool,
+    biome_zoom_seed: i64,
     mut rng: xb_rng.WorldgenRandom,
 ) -> bool {
     let wy = origin.y
     while r.is_air(origin.x, wy, origin.z) && wy > r.min_y + 2 {
         wy -= 1
     }
-    if !pred_arena.test(can_place_on, r, tags, origin.x, wy, origin.z) {
+    if !pred_arena.test_full(can_place_on, r, tags, origin.x, wy, origin.z, use_zoom, biome_zoom_seed) {
         return false
     }
     wy += rng.next_int_bounded(4)
@@ -372,14 +939,15 @@ pub fn place_spike_feature(
                 if zo > nw { break }
                 let dx = (if xo < 0 { -xo } else { xo }).to_f32() - 0.25f32
                 let dz = (if zo < 0 { -zo } else { zo }).to_f32() - 0.25f32
-                if (xo == 0 && zo == 0) || (dx * dx + dz * dz <= scale * scale) {
+                if ((xo == 0 && zo == 0) || (dx * dx + dz * dz <= scale * scale))
+                    && ((xo != -nw && xo != nw && zo != -nw && zo != nw) || !(rng.next_float() > 0.75f32)) {
                     if r.is_air(origin.x + xo, wy + y_off, origin.z + zo)
-                        || pred_arena.test(can_replace, r, tags, origin.x + xo, wy + y_off, origin.z + zo) {
+                        || pred_arena.test_full(can_replace, r, tags, origin.x + xo, wy + y_off, origin.z + zo, use_zoom, biome_zoom_seed) {
                         let _ = r.set_block(origin.x + xo, wy + y_off, origin.z + zo, state_id)
                     }
                     if y_off != 0 && nw > 1 {
                         if r.is_air(origin.x + xo, wy - y_off, origin.z + zo)
-                            || pred_arena.test(can_replace, r, tags, origin.x + xo, wy - y_off, origin.z + zo) {
+                            || pred_arena.test_full(can_replace, r, tags, origin.x + xo, wy - y_off, origin.z + zo, use_zoom, biome_zoom_seed) {
                             let _ = r.set_block(origin.x + xo, wy - y_off, origin.z + zo, state_id)
                         }
                     }
@@ -390,7 +958,50 @@ pub fn place_spike_feature(
         }
         continue(y_off + 1)
     }
+    let pillar_w = xb_math.clamp_i32(width - 1, 0, 1)
+    loop (pxo: i32 = -pillar_w) {
+        if pxo > pillar_w { break }
+        loop (pzo: i32 = -pillar_w) {
+            if pzo > pillar_w { break }
+            let cy = wy - 1
+            let run_len = if (pxo == -1 || pxo == 1) && (pzo == -1 || pzo == 1) {
+                rng.next_int_bounded(5)
+            } else {
+                50
+            }
+            while cy > 50 {
+                let cst = r.get_block(origin.x + pxo, cy, origin.z + pzo)
+                if !r.resolver.is_air(cst)
+                    && !pred_arena.test_full(can_replace, r, tags, origin.x + pxo, cy, origin.z + pzo, use_zoom, biome_zoom_seed)
+                    && cst != state_id {
+                    break
+                }
+                let _ = r.set_block(origin.x + pxo, cy, origin.z + pzo, state_id)
+                cy -= 1
+                run_len -= 1
+                if run_len <= 0 {
+                    cy -= rng.next_int_bounded(5) + 1
+                    run_len = rng.next_int_bounded(5)
+                }
+            }
+            continue(pzo + 1)
+        }
+        continue(pxo + 1)
+    }
     true
+}
+
+pub fn place_spike_feature(
+    mut r: Region3x3,
+    origin: xb_math.BlockPos,
+    state_id: u32,
+    can_place_on: u32,
+    can_replace: u32,
+    pred_arena: BlockPredicateArena,
+    tags: BlockTagTable,
+    mut rng: xb_rng.WorldgenRandom,
+) -> bool {
+    ft_vg_place_spike_in_region(mut r, origin, state_id, can_place_on, can_replace, pred_arena, tags, false, 0i64, mut rng)
 }
 
 pub fn place_blue_ice_feature(mut r: Region3x3, origin: xb_math.BlockPos, mut rng: xb_rng.WorldgenRandom) -> bool {
@@ -433,64 +1044,181 @@ pub fn place_iceberg_feature(mut r: Region3x3, origin: xb_math.BlockPos, state_i
     true
 }
 
-pub fn place_desert_well_feature(mut r: Region3x3, origin: xb_math.BlockPos) -> bool {
+pub fn place_desert_well_feature(mut r: Region3x3, origin: xb_math.BlockPos, mut rng: xb_rng.WorldgenRandom) -> bool {
+    let y = origin.y + 1
+    while y > r.min_y + 2 && r.is_air(origin.x, y, origin.z) {
+        y -= 1
+    }
+    let sand = r.resolver.blocks.sand
+    if r.get_block(origin.x, y, origin.z) != sand { return false }
+    for dx in -2i32..3i32 {
+        for dz in -2i32..3i32 {
+            if r.is_air(origin.x + dx, y - 1, origin.z + dz) && r.is_air(origin.x + dx, y - 2, origin.z + dz) {
+                return false
+            }
+        }
+    }
     let sandstone = r.resolver.blocks.sandstone
     let water = r.resolver.blocks.water
-    let air = r.resolver.blocks.air
-    let wy = origin.y
-    loop (dz: i32 = -2) {
-        if dz > 2 { break }
-        loop (dx: i32 = -2) {
-            if dx > 2 { break }
-            let adx = if dx < 0 { -dx } else { dx }
-            let adz = if dz < 0 { -dz } else { dz }
-            let _ = r.set_block(origin.x + dx, wy - 1, origin.z + dz, sandstone)
-            if adx <= 1 && adz <= 1 {
-                let _ = r.set_block(origin.x + dx, wy, origin.z + dz, if adx == 0 || adz == 0 { water } else { sandstone })
+    let slab = if r.resolver.registry is .Some(reg) {
+        reg.default_state_id("minecraft:sandstone_slab") ?? sandstone
+    } else { sandstone }
+    for dx in -2i32..3i32 {
+        for dz in -2i32..3i32 {
+            let x = origin.x + dx
+            let z = origin.z + dz
+            let edge = dx == -2 || dx == 2 || dz == -2 || dz == 2
+            let cross = !edge && (dx == 0 || dz == 0)
+            let _ = r.set_block(x, y - 2, z, sandstone)
+            let _ = r.set_block(x, y - 1, z, if cross { sand } else { sandstone })
+            let _ = r.set_block(x, y, z, if cross { water } else { sandstone })
+            if edge {
+                let _ = r.set_block(x, y + 1, z, if dx == 0 || dz == 0 { slab } else { sandstone })
             } else {
-                let _ = r.set_block(origin.x + dx, wy, origin.z + dz, sandstone)
+                let _ = r.set_block(x, y + 4, z, if dx == 0 && dz == 0 { sandstone } else { slab })
+                if dx != 0 && dz != 0 {
+                    for dy in 1i32..4i32 {
+                        let _ = r.set_block(x, y + dy, z, sandstone)
+                    }
+                }
             }
-            if adx == 1 && adz == 1 {
-                let _ = r.set_block(origin.x + dx, wy + 1, origin.z + dz, sandstone)
-                let _ = r.set_block(origin.x + dx, wy + 2, origin.z + dz, sandstone)
-                let _ = r.set_block(origin.x + dx, wy + 3, origin.z + dz, sandstone)
-            } else if adx <= 1 && adz <= 1 {
-                let _ = r.set_block(origin.x + dx, wy + 3, origin.z + dz, sandstone)
-            } else {
-                let _ = r.set_block(origin.x + dx, wy + 1, origin.z + dz, air)
-            }
-            continue(dx + 1)
         }
-        continue(dz + 1)
+    }
+    let suspicious: Option<u32> = if r.resolver.registry is .Some(reg) {
+        reg.default_state_id("minecraft:suspicious_sand")
+    } else { .None }
+    // Sample with replacement; the archaeology seed comes from the chosen position.
+    let center = xb_math.BlockPos.new(origin.x, y - 1, origin.z)
+    for _ in 0..2 {
+        let pos = match rng.next_int_bounded(5) {
+            1 => center.offset(1, 0, 0),
+            2 => center.offset(0, 0, 1),
+            3 => center.offset(-1, 0, 0),
+            4 => center.offset(0, 0, -1),
+            _ => center,
+        }
+        if suspicious is .Some(state) {
+            let _ = r.set_block(pos.x, pos.y, pos.z, state)
+            r.set_generated_loot(pos, "minecraft:archaeology/desert_well", pos.pack_long())
+        }
     }
     true
 }
 
-pub fn place_bonus_chest_feature(mut r: Region3x3, origin: xb_math.BlockPos) -> bool {
-    if !r.is_solid_state(r.get_block(origin.x, origin.y - 1, origin.z)) {
-        return false
+priv fn bonus_chest_axis(base: i32, mut rng: xb_rng.WorldgenRandom) -> [i32; 16] {
+    let values = [0i32; 16]
+    for i in 0u64..16u64 { values[i] = base + i.to_i32() }
+    loop (n: i32 = 16) {
+        if n <= 1 { break }
+        let j = rng.next_int_bounded(n).to_u64()
+        let last = (n - 1).to_u64()
+        let tmp = values[last]
+        values[last] = values[j]
+        values[j] = tmp
+        continue(n - 1)
     }
-    let _ = r.set_block(origin.x, origin.y, origin.z, r.resolver.blocks.chest)
-    let torch = r.resolver.torch
-    let _ = ft_vg_set_if_air(mut r, origin.x + 1, origin.y, origin.z, torch)
-    let _ = ft_vg_set_if_air(mut r, origin.x - 1, origin.y, origin.z, torch)
-    let _ = ft_vg_set_if_air(mut r, origin.x, origin.y, origin.z + 1, torch)
-    let _ = ft_vg_set_if_air(mut r, origin.x, origin.y, origin.z - 1, torch)
-    true
+    values
+}
+
+pub fn place_bonus_chest_feature(mut r: Region3x3, origin: xb_math.BlockPos, mut rng: xb_rng.WorldgenRandom) -> bool {
+    let xs = bonus_chest_axis((origin.x >> 4) << 4, mut rng)
+    let zs = bonus_chest_axis((origin.z >> 4) << 4, mut rng)
+    for xi in 0u64..16u64 {
+        for zi in 0u64..16u64 {
+            let x = xs[xi]
+            let z = zs[zi]
+            let y = r.get_heightmap(.MotionBlockingNoLeaves, x, z)
+            let state = r.get_block(x, y, z)
+            if !r.resolver.is_air(state) {
+                let .Some(reg) = r.resolver.registry else { continue }
+                if !reg.collision_boxes(state).is_empty() { continue }
+            }
+            let pos = xb_math.BlockPos.new(x, y, z)
+            let _ = r.set_block(x, y, z, r.resolver.blocks.chest)
+            r.set_generated_loot(pos, "minecraft:chests/spawn_bonus_chest", rng.next_long())
+            for dir in 0..4 {
+                let side = match dir {
+                    0 => pos.offset(0, 0, -1),
+                    1 => pos.offset(1, 0, 0),
+                    2 => pos.offset(0, 0, 1),
+                    _ => pos.offset(-1, 0, 0),
+                }
+                if ft_is_face_sturdy(r, r.get_block(side.x, y - 1, side.z), 1u8) {
+                    let _ = r.set_block(side.x, y, side.z, r.resolver.torch)
+                }
+            }
+            return true
+        }
+    }
+    false
 }
 
 pub fn place_vines_feature(mut r: Region3x3, origin: xb_math.BlockPos) -> bool {
     if !r.is_air(origin.x, origin.y, origin.z) {
         return false
     }
-    if r.is_solid_state(r.get_block(origin.x + 1, origin.y, origin.z))
-        || r.is_solid_state(r.get_block(origin.x - 1, origin.y, origin.z))
-        || r.is_solid_state(r.get_block(origin.x, origin.y, origin.z + 1))
-        || r.is_solid_state(r.get_block(origin.x, origin.y, origin.z - 1)) {
-        r.set_block(origin.x, origin.y, origin.z, r.resolver.vine)
-    } else {
-        false
+    for dir_val in 1i32..6i32 {
+        let (dx, dy, dz) = td_dir_step(dir_val)
+        if td_is_acceptable_vine_support(r, origin.x + dx, origin.y + dy, origin.z + dz, dir_val) {
+            let st = td_vine_state_for_dir(r, dir_val)
+            let _ = r.set_block(origin.x, origin.y, origin.z, st)
+            return true
+        }
     }
+    false
+}
+
+priv fn ft_vg_place_random_neighbor_spread_in_pack(
+    pack: FeatureDataPack,
+    feat_idx: u32,
+    mut r: Region3x3,
+    origin: xb_math.BlockPos,
+    seed: i64,
+    mut rng: xb_rng.WorldgenRandom,
+) -> Option<bool> {
+    let .Some(eidx) = pack.random_neighbor_spread_extra_map.lookup(feat_idx) else {
+        return .None
+    }
+    if eidx.to_u64() >= pack.random_neighbor_spread_extras.len() {
+        return .None
+    }
+    let extra = pack.random_neighbor_spread_extras[eidx.to_u64()]
+    let biome_zoom_seed = xb_worldgen_noise.obfuscate_seed(seed)
+    let origin_st = pack.state_arena.get_state_in_region_zoomed(
+        extra.block_provider_idx, pack.pred_arena, pack.tags, r, biome_zoom_seed, mut rng, origin.x, origin.y, origin.z,
+    )
+    let _ = r.set_block(origin.x, origin.y, origin.z, origin_st)
+    let attempts = pack.int_arena.sample(extra.attempts_ip, mut rng)
+    let total: u64 = if attempts > 0 { attempts.to_u64() } else { 0u64 }
+    for _ in 0u64..total {
+        let dx = pack.int_arena.sample(extra.xz_offset_ip, mut rng)
+        let dy = pack.int_arena.sample(extra.y_offset_ip, mut rng)
+        let dz = pack.int_arena.sample(extra.xz_offset_ip, mut rng)
+        let wx = origin.x + dx
+        let wy = origin.y + dy
+        let wz = origin.z + dz
+        if !pack.pred_arena.test_full(extra.can_replace_pred_idx, r, pack.tags, wx, wy, wz, true, biome_zoom_seed) {
+            continue
+        }
+        let neighbours: i32 = 0
+        for d in 0i32..6i32 {
+            let (nx, ny, nz) = td_dir_step(d)
+            let nst = r.get_block(wx + nx, wy + ny, wz + nz)
+            if ft_block_set_matches_state(r, pack.block_sets, pack.block_set_states, pack.tags, extra.accepted_neighbors_set_idx, nst) {
+                neighbours += 1
+            }
+            if neighbours > 1 {
+                break
+            }
+        }
+        if neighbours == 1 {
+            let st = pack.state_arena.get_state_in_region_zoomed(
+                extra.block_provider_idx, pack.pred_arena, pack.tags, r, biome_zoom_seed, mut rng, wx, wy, wz,
+            )
+            let _ = r.set_block(wx, wy, wz, st)
+        }
+    }
+    .Some(true)
 }
 
 pub fn place_random_neighbor_spread_feature(
@@ -530,7 +1258,7 @@ pub fn execute_placed_feature(
     biome_id_match: bool,
     depth: i32,
 ) -> bool {
-    if depth > 6 || placed_idx.to_u64() >= pack.placed.len() {
+    if depth > 32 || placed_idx.to_u64() >= pack.placed.len() {
         return false
     }
     let positions: Vec<xb_math.BlockPos> = []
@@ -565,42 +1293,37 @@ pub fn execute_placed_feature_scratch(
     mut current: Vec<xb_math.BlockPos>,
     mut next_buf: Vec<xb_math.BlockPos>,
 ) -> bool {
-    if depth > 6 || placed_idx.to_u64() >= pack.placed.len() {
+    let _ = positions
+    if depth > 32 || placed_idx.to_u64() >= pack.placed.len() {
         return false
     }
-    let pf = pack.placed[placed_idx.to_u64()]
     let biome_mode: BiomePlacementFilter = if depth == 0 && biome_id_match {
         .CheckPerPosition
     } else {
         .AllowRegion
     }
-    eval_placement_chain_biome_aware(
-        pf.modifiers,
-        pack.fixed_positions,
-        pack.int_arena,
-        pack.height_arena,
-        pack.pred_arena,
-        pack.tags,
-        pack.biome_slot_lut,
-        pack.biome_feature_mask,
-        biome_mode,
-        r,
-        mut rng,
-        origin,
+    let biome_info_noise = xb_worldgen_noise.worldgen_simplex_noise_263(2345, false)
+    let biome_zoom_seed = xb_worldgen_noise.obfuscate_seed(seed)
+    let stack_mod: Vec<u64> = []
+    execute_placed_feature_dfs(
+        pack,
         placed_idx,
+        mut r,
+        origin,
+        mut rng,
         seed,
+        biome_mode,
+        biome_info_noise,
+        biome_zoom_seed,
+        0xffffffffu32,
+        0u32,
+        r.min_y,
+        0u8,
         mut current,
         mut next_buf,
-        mut positions,
+        mut stack_mod,
+        depth,
     )
-    let any = false
-    for i in 0..positions.len() {
-        let pos = positions[i]
-        if execute_configured_feature(pack, pf.feature_idx, mut r, pos, mut rng, seed, depth + 1) {
-            any = true
-        }
-    }
-    any
 }
 
 /// Dispatches any MC 26.4.1 `ConfiguredFeatureKind` with a recursion depth guard.
@@ -613,7 +1336,7 @@ pub fn execute_configured_feature(
     seed: i64,
     depth: i32,
 ) -> bool {
-    if depth > 8 || feat_idx.to_u64() >= pack.configured.len() {
+    if depth > 32 || feat_idx.to_u64() >= pack.configured.len() {
         return false
     }
     let cf = pack.configured[feat_idx.to_u64()]
@@ -621,19 +1344,26 @@ pub fn execute_configured_feature(
         .NoOp => false,
         .Ore(config) => place_ore_feature(mut r, origin, config, pack.rule_arena, pack.tags, mut rng),
         .ScatteredOre(config) => place_scattered_ore_feature(mut r, origin, config, pack.rule_arena, pack.tags, mut rng),
-        .Tree(config) => place_tree_feature(mut r, origin, config, pack.int_arena, pack.state_arena, mut rng),
-        .FallenTree(tp, len_ip) => place_fallen_tree_feature(mut r, origin, tp, len_ip, pack.int_arena, pack.state_arena, mut rng),
-        .Disk(config) => place_disk_feature(mut r, origin, config, pack.int_arena, pack.state_arena, pack.pred_arena, pack.tags, mut rng),
-        .Lake(config) => place_lake_feature(mut r, origin, config, mut rng),
-        .Spring(config) => place_spring_feature(mut r, origin, config),
-        .Geode(config) => place_geode_feature(mut r, origin, config, mut rng),
-        .SpeleothemCluster(config) => place_speleothem_cluster_feature(mut r, origin, config, pack.int_arena, mut rng),
-        .LargeSpeleothem(config) => place_large_speleothem_feature(mut r, origin, config, pack.int_arena, mut rng),
-        .SculkPatch(charges, _spread) => place_sculk_patch_feature(mut r, origin, charges, mut rng),
-        .Fossil(max_empty) => place_fossil_feature(mut r, origin, max_empty, mut rng),
+        .Tree(config) => place_tree_feature_with_pack_seeded(mut r, origin, config, pack, mut rng, seed, depth),
+        .FallenTree(tp, len_ip) => place_fallen_tree_feature_with_pack(mut r, origin, tp, len_ip, pack, feat_idx, mut rng, seed, depth),
+        .Disk(config) => place_disk_feature_in_pack(pack, mut r, origin, config, mut rng),
+        .Lake(config) => place_lake_feature_in_pack(pack, feat_idx, mut r, origin, config, mut rng),
+        .Spring(config) => place_spring_feature_in_pack(pack, feat_idx, mut r, origin, config),
+        .Geode(config) => place_geode_feature_in_pack(pack, feat_idx, mut r, origin, config, mut rng, seed),
+        .Speleothem(extra) => ds_place_speleothem_feature_with_extra(mut r, origin, extra, pack.block_sets, pack.block_set_states, pack.tags, mut rng),
+        .SpeleothemCluster(config) => place_speleothem_cluster_feature_in_pack(pack, mut r, origin, config, mut rng),
+        .LargeSpeleothem(config) => place_large_speleothem_feature_in_pack(pack, mut r, origin, config, mut rng),
+        .SculkPatch(charges, _spread) => {
+            if pack.sculk_patch_extra_map.lookup(feat_idx).is_some() {
+                place_sculk_patch_feature_in_pack(pack, feat_idx, mut r, origin, mut rng)
+            } else {
+                place_sculk_patch_feature(mut r, origin, charges, mut rng)
+            }
+        },
+        .Fossil(_max_empty) => place_fossil_feature_in_pack(pack, feat_idx, mut r, origin, mut rng),
         .MonsterRoom => place_monster_room_feature(mut r, origin, mut rng),
-        .VegetationPatch(config) => place_vegetation_patch_feature(mut r, origin, config, pack.int_arena, pack.state_arena, pack.tags, mut rng),
-        .MultifaceGrowth(blk, sr, ch, _f, _c, _w) => place_multiface_growth_feature(mut r, origin, blk, sr, ch, mut rng),
+        .VegetationPatch(config) => place_vegetation_patch_feature_in_pack(pack, mut r, origin, config, mut rng, seed, depth),
+        .MultifaceGrowth(blk, sr, ch, floor, ceiling, wall) => place_multiface_growth_feature_in_pack(pack, feat_idx, mut r, origin, blk, sr, ch, floor, ceiling, wall, mut rng),
         .GlowstoneBlob => place_glowstone_blob_feature(mut r, origin, mut rng),
         .BasaltColumns(reach, height) => place_basalt_columns_feature(mut r, origin, reach, height, pack.int_arena, mut rng),
         .BasaltPillar => place_basalt_pillar_feature(mut r, origin, mut rng),
@@ -644,16 +1374,34 @@ pub fn execute_configured_feature(
         .HugeFungus(config) => place_huge_fungus_feature(mut r, origin, config, mut rng),
         .EndSpike(spikes) => place_end_spike_feature(mut r, origin, spikes, seed),
         .EndIsland => place_end_island_feature(mut r, origin, mut rng),
-        .EndGateway(_exact, _ex, _ey, _ez) => place_end_gateway_feature(mut r, origin),
+        .EndGateway(exact, ex, ey, ez) => {
+            let placed = place_end_gateway_feature(mut r, origin)
+            if pack.end_gateway_extra_map.lookup(feat_idx) is .Some(extra) {
+                if placed && pack.end_gateway_extras[extra.to_u64()].has_exit {
+                    if r.generated_entity(origin) is .Some((slot, idx)) {
+                        r.chunks[slot].generated_entities[idx].tag.put_int_array("exit_portal", [ex, ey, ez])
+                        if exact {
+                            r.chunks[slot].generated_entities[idx].tag.put_bool("ExactTeleport", true)
+                        } else {
+                            let _ = r.chunks[slot].generated_entities[idx].tag.remove("ExactTeleport")
+                        }
+                    }
+                }
+            }
+            placed
+        },
         .EndPlatform => place_end_platform_feature(mut r, origin),
         .EndPodium(active) => place_end_podium_feature(mut r, origin, active),
         .VoidStartPlatform => place_void_start_platform_feature(mut r, origin),
         .ChorusPlant => place_chorus_plant_feature(mut r, origin, mut rng),
-        .FreezeTopLayer => place_freeze_top_layer_feature(mut r, origin, pack),
-        .SimpleBlock(sp) => place_simple_block_feature(mut r, origin, sp, pack.state_arena, mut rng),
+        .FreezeTopLayer => place_freeze_top_layer_feature_zoomed(mut r, origin, pack, true, xb_worldgen_noise.obfuscate_seed(seed)),
+        .SimpleBlock(sp) => {
+            let biome_zoom_seed = xb_worldgen_noise.obfuscate_seed(seed)
+            ft_vg_place_simple_block_in_region(mut r, origin, sp, pack.state_arena, pack.pred_arena, pack.tags, true, biome_zoom_seed, mut rng)
+        },
         .RandomPatch(tries, xz_s, y_s, sub_pid) => {
             let any = false
-            let t = xb_math.clamp_i32(tries, 1, 64)
+            let t = xb_math.clamp_i32(tries, 1, 256)
             let sub_pos: Vec<xb_math.BlockPos> = Vec.with_capacity(8)
             let sub_cur: Vec<xb_math.BlockPos> = Vec.with_capacity(8)
             let sub_next: Vec<xb_math.BlockPos> = Vec.with_capacity(8)
@@ -687,19 +1435,24 @@ pub fn execute_configured_feature(
             }
         },
         .WeightedRandomSelector(entries) => {
-            let total: f32 = 0.0f32
+            let total: i32 = 0
             for i in 0..entries.len() {
-                total += entries[i].weight_or_chance
+                let w = entries[i].weight_or_chance.to_i32()
+                if w > 0 {
+                    total += w
+                }
             }
-            if total <= 0.0f32 {
+            if total <= 0 {
                 return false
             }
-            let pick = rng.next_float() * total
-            let acc: f32 = 0.0f32
+            let choice = rng.next_int_bounded(total)
             for i in 0..entries.len() {
-                acc += entries[i].weight_or_chance
-                if pick < acc {
-                    return execute_placed_feature(pack, entries[i].placed_idx, mut r, origin, mut rng, seed, true, depth + 1)
+                let w = entries[i].weight_or_chance.to_i32()
+                if w > 0 {
+                    choice -= w
+                    if choice < 0 {
+                        return execute_placed_feature(pack, entries[i].placed_idx, mut r, origin, mut rng, seed, true, depth + 1)
+                    }
                 }
             }
             false
@@ -708,7 +1461,21 @@ pub fn execute_configured_feature(
             let sub = if rng.next_bool() { ft } else { ff }
             execute_placed_feature(pack, sub, mut r, origin, mut rng, seed, true, depth + 1)
         },
-        .Sequence(items) | .Overlay(items) => {
+        .Sequence(items) => {
+            let sub_pos: Vec<xb_math.BlockPos> = Vec.with_capacity(8)
+            let sub_cur: Vec<xb_math.BlockPos> = Vec.with_capacity(8)
+            let sub_next: Vec<xb_math.BlockPos> = Vec.with_capacity(8)
+            for i in 0..items.len() {
+                if !execute_placed_feature_scratch(
+                    pack, items[i], mut r, origin, mut rng, seed, true, depth + 1,
+                    mut sub_pos, mut sub_cur, mut sub_next,
+                ) {
+                    return false
+                }
+            }
+            true
+        },
+        .Overlay(items) => {
             let any = false
             let sub_pos: Vec<xb_math.BlockPos> = Vec.with_capacity(8)
             let sub_cur: Vec<xb_math.BlockPos> = Vec.with_capacity(8)
@@ -723,31 +1490,69 @@ pub fn execute_configured_feature(
             }
             any
         },
-        .BlockBlob(st) => place_block_blob_feature(mut r, origin, st, mut rng),
-        .BlockPile(sp) => place_block_pile_feature(mut r, origin, sp, pack.state_arena, mut rng),
-        .BlockColumn(config) => place_block_column_feature(mut r, origin, config, pack.int_arena, pack.state_arena, pack.pred_arena, pack.tags, mut rng),
-        .HugeMushroom(config) => place_huge_mushroom_feature(mut r, origin, config, pack.state_arena, mut rng),
-        .Bamboo(prob) => place_bamboo_feature(mut r, origin, prob, mut rng),
-        .Kelp => place_kelp_feature(mut r, origin, mut rng),
-        .Seagrass(prob) => place_seagrass_feature(mut r, origin, prob, mut rng),
-        .SeaPickle(count_ip) => place_sea_pickle_feature(mut r, origin, count_ip, pack.int_arena, mut rng),
-        .CoralTree => place_coral_feature(mut r, origin, 0, mut rng),
-        .CoralMushroom => place_coral_feature(mut r, origin, 1, mut rng),
-        .CoralClaw => place_coral_feature(mut r, origin, 2, mut rng),
-        .Iceberg(st) => place_iceberg_feature(mut r, origin, st, mut rng),
-        .Spike(st, cpo, cr) => place_spike_feature(mut r, origin, st, cpo, cr, pack.pred_arena, pack.tags, mut rng),
-        .BlueIce => place_blue_ice_feature(mut r, origin, mut rng),
-        .DesertWell => place_desert_well_feature(mut r, origin),
-        .BonusChest => place_bonus_chest_feature(mut r, origin),
-        .Vines => place_vines_feature(mut r, origin),
-        .RootSystem(rp, hrp, sub, max_h) => {
-            let _ = max_h
-            let _ = rp
-            let _ = hrp
-            execute_placed_feature(pack, sub, mut r, origin, mut rng, seed, true, depth + 1)
+        .BlockBlob(st) => ft_vg_place_block_blob_in_pack(pack, feat_idx, mut r, origin, st, seed, mut rng),
+        .BlockPile(sp) => {
+            let biome_zoom_seed = xb_worldgen_noise.obfuscate_seed(seed)
+            ft_vg_place_block_pile_in_region(mut r, origin, sp, pack.state_arena, pack.pred_arena, pack.tags, true, biome_zoom_seed, mut rng)
         },
+        .BlockColumn(config) => {
+            let biome_zoom_seed = xb_worldgen_noise.obfuscate_seed(seed)
+            ft_vg_place_block_column(mut r, origin, config, pack.int_arena, pack.state_arena, pack.pred_arena, pack.tags, true, biome_zoom_seed, mut rng)
+        },
+        .HugeMushroom(config) => {
+            let biome_zoom_seed = xb_worldgen_noise.obfuscate_seed(seed)
+            ft_vg_place_huge_mushroom_in_region(mut r, origin, config, pack.state_arena, pack.pred_arena, pack.tags, true, biome_zoom_seed, mut rng)
+        },
+        .Bamboo(prob) => gc_place_bamboo(mut r, origin, prob, pack.tags, mut rng),
+        .Kelp => place_kelp_feature_with_tags(mut r, origin, pack.tags, mut rng),
+        .Seagrass(prob) => place_seagrass_feature_with_tags(mut r, origin, prob, pack.tags, mut rng),
+        .SeaPickle(count_ip) => place_sea_pickle_feature(mut r, origin, count_ip, pack.int_arena, mut rng),
+        .CoralTree => {
+            if pack.coral_extra_map.lookup(feat_idx) is .Some(eidx) {
+                if eidx.to_u64() < pack.coral_extras.len() && pack.coral_extras[eidx.to_u64()].has_feature {
+                    return ft_vg_place_coral_tree_in_pack(pack, pack.coral_extras[eidx.to_u64()].feature_placed_idx, mut r, origin, seed, depth, mut rng)
+                }
+            }
+            place_coral_feature(mut r, origin, 0, mut rng)
+        },
+        .CoralMushroom => ft_vg_place_coral_mushroom_in_pack(pack, mut r, origin, mut rng),
+        .CoralClaw => {
+            if pack.coral_extra_map.lookup(feat_idx) is .Some(eidx) {
+                if eidx.to_u64() < pack.coral_extras.len() && pack.coral_extras[eidx.to_u64()].has_feature {
+                    return ft_vg_place_coral_claw_in_pack(pack, pack.coral_extras[eidx.to_u64()].feature_placed_idx, mut r, origin, seed, depth, mut rng)
+                }
+            }
+            place_coral_feature(mut r, origin, 2, mut rng)
+        },
+        .Iceberg(st) => place_iceberg_feature(mut r, origin, st, mut rng),
+        .Spike(st, cpo, cr) => {
+            let biome_zoom_seed = xb_worldgen_noise.obfuscate_seed(seed)
+            ft_vg_place_spike_in_region(mut r, origin, st, cpo, cr, pack.pred_arena, pack.tags, true, biome_zoom_seed, mut rng)
+        },
+        .BlueIce => place_blue_ice_feature(mut r, origin, mut rng),
+        .DesertWell => place_desert_well_feature(mut r, origin, mut rng),
+        .BonusChest => place_bonus_chest_feature(mut r, origin, mut rng),
+        .Vines => place_vines_feature(mut r, origin),
+        .RootSystem(rp, hrp, sub, max_h) => place_root_system_feature_in_pack(pack, feat_idx, mut r, origin, rp, hrp, sub, max_h, mut rng, seed, depth),
         .UnderwaterMagma(fsr, prad, prob) => place_underwater_magma_feature(mut r, origin, fsr, prad, prob, mut rng),
-        .Crevasse(fb, sb, depth_v) => place_crevasse_feature(mut r, origin, fb, sb, depth_v, mut rng),
-        .RandomNeighborSpread(blk, att, xzo) => place_random_neighbor_spread_feature(mut r, origin, blk, att, xzo, mut rng),
+        .Crevasse(fb, sb, depth_v) => {
+            if pack.crevasse_extra_map.lookup(feat_idx).is_some() {
+                place_crevasse_feature_in_pack(pack, feat_idx, mut r, origin, mut rng)
+            } else {
+                place_crevasse_feature(mut r, origin, fb, sb, depth_v, mut rng)
+            }
+        },
+        .RandomNeighborSpread(blk, att, xzo) => {
+            match ft_vg_place_random_neighbor_spread_in_pack(pack, feat_idx, mut r, origin, seed, mut rng) {
+                .Some(res) => res,
+                .None => place_random_neighbor_spread_feature(mut r, origin, blk, att, xzo, mut rng),
+            }
+        },
+        .ReplaceSingleBlock(extra_idx) => place_replace_single_block_feature(pack, extra_idx, mut r, origin, mut rng),
+        .FillLayer(config) => place_fill_layer_feature(mut r, origin, config),
+        .NetherForestVegetation(config) => place_nether_forest_vegetation_feature(pack, mut r, origin, config, mut rng),
+        .SingleBlockPillar(config) => place_single_block_pillar_feature(pack, mut r, origin, config, mut rng, seed, depth),
+        .ProjectedRandomPatchySquare(config) => place_projected_random_patchy_square_feature(pack, mut r, origin, config, mut rng),
+        .SteppedColumnCluster(config) => place_stepped_column_cluster_feature(pack, mut r, origin, config, mut rng),
     }
 }

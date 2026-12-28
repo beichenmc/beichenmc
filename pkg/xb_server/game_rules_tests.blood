@@ -1,0 +1,206 @@
+/// Tests for TNT, spectator and Nether portal gamerule command handling,
+/// NBT persistence, missing-key defaults, and legacy `level.dat` migration.
+namespace xb_server
+
+test "gamerule command reads and writes tnt_explodes and spectators_generate_chunks" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        assert(srv.stage7.gamerules.tnt_explodes)
+        assert(srv.stage7.gamerules.spectators_generate_chunks)
+
+        let ctx = make_rcon_ctx(srv)
+        let qt = exec_s7_gamerule(mut srv, "tnt_explodes", .None, ctx)
+        assert(qt.contains("tnt_explodes") && qt.contains("true"))
+        let qs = exec_s7_gamerule(mut srv, "spectators_generate_chunks", .None, ctx)
+        assert(qs.contains("spectators_generate_chunks") && qs.contains("true"))
+
+        let st = exec_s7_gamerule(mut srv, "minecraft:tnt_explodes", .Some("false"), ctx)
+        assert(st.contains("tnt_explodes") && st.contains("false"))
+        assert(!srv.stage7.gamerules.tnt_explodes)
+        assert(srv.stage7.gamerules.spectators_generate_chunks)
+
+        let ss = exec_s7_gamerule(mut srv, "minecraft:spectators_generate_chunks", .Some("false"), ctx)
+        assert(ss.contains("spectators_generate_chunks") && ss.contains("false"))
+        assert(!srv.stage7.gamerules.spectators_generate_chunks)
+
+        let portal = exec_s7_gamerule(mut srv, "minecraft:allow_entering_nether_using_portals", .Some("false"), ctx)
+        assert(portal.contains("allow_entering_nether_using_portals") && portal.contains("false"))
+        assert(!srv.stage7.gamerules.allow_entering_nether_using_portals)
+        assert(exec_s7_gamerule(mut srv, "allow_entering_nether_using_portals", .None, ctx).contains("false"))
+        assert(exec_s7_gamerule(mut srv, "tntExplodes", .None, ctx) == "Incorrect argument for command")
+        assert(exec_s7_gamerule(mut srv, "spectatorsGenerateChunks", .None, ctx) == "Incorrect argument for command")
+        assert(exec_s7_gamerule(mut srv, "tnt_explodes", .Some("maybe"), ctx).contains("Invalid value"))
+        assert(!srv.stage7.gamerules.tnt_explodes)
+
+        let nether_ctx = make_rcon_ctx(srv)
+        nether_ctx.dim = .Nether
+        assert(exec_s7_gamerule(mut srv, "tnt_explodes", .Some("true"), nether_ctx).contains("true"))
+        assert(!srv.stage7.gamerules.tnt_explodes)
+        assert(exec_s7_gamerule(mut srv, "tnt_explodes", .None, nether_ctx).contains("true"))
+        assert(exec_s7_gamerule(mut srv, "tnt_explodes", .None, ctx).contains("false"))
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+priv fn gr_decode_immediate_respawn_events(pkts: [(i32, Vec<u8>)]) -> Vec<f32> {
+    let out: Vec<f32> = []
+    for i in 0..pkts.len() {
+        let (pid, payload) = pkts[i]
+        if pid == xb_proto.PLAY_CB_GAME_EVENT {
+            let param_opt: Option<f32> = try {
+                let r = xb_proto.PacketReader.new(payload.view_of())
+                let ev = xb_proto.GameEvent.decode(mut r)?
+                if ev.event == 11u8 {
+                    .Some(ev.param)
+                } else {
+                    .None
+                }
+            } catch {
+                xb_proto.ProtoError.UnexpectedEof | xb_proto.ProtoError.VarIntTooLong
+                    | xb_proto.ProtoError.StringTooLong | xb_proto.ProtoError.InvalidUtf8
+                    | xb_proto.ProtoError.InvalidPacketId(_) | xb_proto.ProtoError.PacketTooLarge
+                    | xb_proto.ProtoError.DecompressError | xb_proto.ProtoError.InvalidForwarding
+                    | xb_proto.ProtoError.Nbt(_) | xb_proto.ProtoError.InvalidData(_) => .None,
+            }
+            if param_opt is .Some(p) {
+                out.push(p)
+            }
+        }
+    }
+    out
+}
+
+test "gamerule immediate_respawn apply reset and override removal emit scoped GameEvent 11 once" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        let alice = join_offline_player(mut srv, hub, "Alice")
+        let bob = join_offline_player(mut srv, hub, "Bob")
+        let _ = test_drain_packets(hub, alice)
+        let _ = test_drain_packets(hub, bob)
+        apply_plugin_actions(mut srv, [
+            .CreateWorld { name: "arena_ir", env: "normal", generator: "flat", seed: 7i64 },
+        ])
+        apply_plugin_teleport_world(mut srv, bob.raw, "arena_ir", 0.5, -60.0, 0.5, 0.0f32, 0.0f32)
+        flush_pending_console_cmds(mut srv)
+        let _ = test_drain_packets(hub, alice)
+        let _ = test_drain_packets(hub, bob)
+        let .Some(arena_dim) = managed_resolve(srv, "arena_ir") else {
+            assert false
+            return
+        }
+
+        let ctx_a = make_rcon_ctx(srv)
+        ctx_a.dim = .Overworld
+        ctx_a.depth = 1u32
+        let set_on = exec_s7_gamerule(mut srv, "immediate_respawn", .Some("true"), ctx_a)
+        assert(set_on.contains("immediate_respawn") && set_on.contains("true"))
+        assert !srv.stage7.gamerules.do_immediate_respawn
+        assert(exec_s7_gamerule(mut srv, "immediate_respawn", .None, ctx_a).contains("true"))
+        let ctx_b = make_rcon_ctx(srv)
+        ctx_b.dim = arena_dim
+        ctx_b.depth = 1u32
+        assert(exec_s7_gamerule(mut srv, "immediate_respawn", .None, ctx_b).contains("false"))
+        let a_on = gr_decode_immediate_respawn_events(test_drain_packets(hub, alice).view_of())
+        let b_on = gr_decode_immediate_respawn_events(test_drain_packets(hub, bob).view_of())
+        assert a_on.len() == 1u64 && a_on[0] == 1.0f32
+        assert b_on.is_empty()
+
+        // Duplicate apply emits nothing; resetting emits 0.0 to Overworld only.
+        let _ = exec_s7_gamerule(mut srv, "immediate_respawn", .Some("true"), ctx_a)
+        assert gr_decode_immediate_respawn_events(test_drain_packets(hub, alice).view_of()).is_empty()
+        let set_off = exec_s7_gamerule(mut srv, "immediate_respawn", .Some("false"), ctx_a)
+        assert(set_off.contains("immediate_respawn") && set_off.contains("false"))
+        assert(exec_s7_gamerule(mut srv, "immediate_respawn", .None, ctx_a).contains("false"))
+        assert(exec_s7_gamerule(mut srv, "immediate_respawn", .None, ctx_b).contains("false"))
+        let a_off = gr_decode_immediate_respawn_events(test_drain_packets(hub, alice).view_of())
+        let b_off = gr_decode_immediate_respawn_events(test_drain_packets(hub, bob).view_of())
+        assert a_off.len() == 1u64 && a_off[0] == 0.0f32
+        assert b_off.is_empty()
+
+        // The Overworld override remains false while the global default is true; removing
+        // the override forces the effective global default true for Overworld only.
+        srv.stage7.gamerules.do_immediate_respawn = true
+        assert !effective_world_immediate_respawn(srv, .Overworld)
+        assert effective_world_immediate_respawn(srv, arena_dim)
+        assert game_rule_store_for_dim(mut srv, .Overworld, "immediate_respawn", "doImmediateRespawn", "")
+        assert srv.hot_plugins.world_gamerule_override("world", "doImmediateRespawn").is_none()
+        assert game_rule_effective_for_dim(srv, .Overworld, "doImmediateRespawn") is .Some(ov) && ov == "true"
+        assert game_rule_effective_for_dim(srv, arena_dim, "doImmediateRespawn") is .Some(vb) && vb == "true"
+        let a_forced = gr_decode_immediate_respawn_events(test_drain_packets(hub, alice).view_of())
+        let b_forced = gr_decode_immediate_respawn_events(test_drain_packets(hub, bob).view_of())
+        assert a_forced.len() == 1u64 && a_forced[0] == 1.0f32
+        assert b_forced.is_empty()
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "tnt_explodes and spectators_generate_chunks persist in NBT and migrate legacy level.dat" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let dir = "/tmp/xb_test_tnt_spec_rules"
+        let cfg = ServerConfig.default()
+        cfg.world_dir = .Some(dir.clone())
+        let store = xb_anvil.AnvilWorldStore.open(dir.clone()) catch { _ => { assert(false); return } }
+        let rules = xb_nbt.NbtCompound.new()
+        rules.put_str("tntExplodes", "false")
+        rules.put_str("spectatorsGenerateChunks", "false")
+        rules.put_str("allowEnteringNetherUsingPortals", "false")
+        let ldata = xb_nbt.NbtCompound.new()
+        ldata.put_int("DataVersion", 4400i32)
+        ldata.put_compound("GameRules", move rules)
+        let root = xb_nbt.NbtCompound.new()
+        root.put_compound("Data", move ldata)
+        xb_anvil.write_named_gzip_atomic(std.path.join(dir, "level.dat"), "", root) catch { _ => { assert(false); return } }
+
+        let srv = ServerState.minimal(cfg.clone())
+        srv.anvil = .Some(move store)
+        persistence_load_world_data(mut srv)
+        assert(!srv.stage7.gamerules.tnt_explodes)
+        assert(!srv.stage7.gamerules.spectators_generate_chunks)
+        assert(!srv.stage7.gamerules.allow_entering_nether_using_portals)
+        assert(persistence_save_world_data(mut srv).is_ok())
+
+        let saved = xb_anvil.read_saved_data(dir.clone(), "data/minecraft/game_rules.dat")
+        assert(saved.is_some())
+        if saved is .Some(d) {
+            assert(d.get_bool("minecraft:tnt_explodes") == .Some(false))
+            assert(d.get_bool("minecraft:spectators_generate_chunks") == .Some(false))
+            assert(d.get_bool("minecraft:allow_entering_nether_using_portals") == .Some(false))
+        }
+
+        let srv2 = ServerState.minimal(cfg.clone())
+        srv2.anvil = .Some(xb_anvil.AnvilWorldStore.open(dir.clone()) catch { _ => { assert(false); return } })
+        persistence_load_world_data(mut srv2)
+        assert(!srv2.stage7.gamerules.tnt_explodes)
+        assert(!srv2.stage7.gamerules.spectators_generate_chunks)
+        assert(!srv2.stage7.gamerules.allow_entering_nether_using_portals)
+
+        srv2.stage7.gamerules.tnt_explodes = true
+        srv2.stage7.gamerules.spectators_generate_chunks = true
+        srv2.stage7.gamerules.allow_entering_nether_using_portals = true
+        assert(persistence_save_world_data(mut srv2).is_ok())
+
+        let srv3 = ServerState.minimal(cfg)
+        srv3.anvil = .Some(xb_anvil.AnvilWorldStore.open(dir) catch { _ => { assert(false); return } })
+        persistence_load_world_data(mut srv3)
+        assert(srv3.stage7.gamerules.tnt_explodes)
+        assert(srv3.stage7.gamerules.spectators_generate_chunks)
+        assert(srv3.stage7.gamerules.allow_entering_nether_using_portals)
+
+        // Missing keys in an older game_rules.dat preserve default true values.
+        let srv4 = ServerState.minimal(ServerConfig.default())
+        pl_load_gamerules(mut srv4, xb_nbt.NbtCompound.new())
+        assert(srv4.stage7.gamerules.tnt_explodes)
+        assert(srv4.stage7.gamerules.spectators_generate_chunks)
+        assert(srv4.stage7.gamerules.allow_entering_nether_using_portals)
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}

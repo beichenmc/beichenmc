@@ -1,0 +1,411 @@
+/// Authoritative per-dimension time, weather, and gamerule sync helpers for `xb_server`.
+///
+/// Uses `stage10_player_dim` and `managed_name` as the single source of truth for a
+/// player's world rather than `srv.active_dim` or cached `player_worlds` strings.
+/// `srv.stage7.gamerules`, `srv.stage7.world_time`, and `srv.stage7.weather` serve as
+/// global defaults for default-only worlds and never bleed into explicitly held levels.
+namespace xb_server
+
+priv const WC_GAME_EVENT_START_RAINING: u8 = 1u8
+priv const WC_GAME_EVENT_STOP_RAINING: u8 = 2u8
+priv const WC_GAME_EVENT_RAIN_LEVEL: u8 = 7u8
+priv const WC_GAME_EVENT_THUNDER_LEVEL: u8 = 8u8
+
+/// Effective weather snapshot for one dimension.
+@derive(Copy, Show)
+pub struct WorldWeatherView {
+    pub raining: bool,
+    pub rain_level: f32,
+    pub thunder_level: f32,
+    pub overridden: bool,
+}
+
+/// Authoritative dimension for `conn_raw`.
+pub fn world_climate_player_dim(srv: ServerState, conn_raw: u64) -> xb_survival.SurvivalDim {
+    stage10_player_dim(srv.stage10, conn_raw)
+}
+
+/// Authoritative short world name for `dim` (`"world"`, `"the_nether"`, `"the_end"`, or custom path).
+pub fn world_climate_dim_name(srv: ServerState, dim: xb_survival.SurvivalDim) -> str {
+    managed_name(srv, dim)
+}
+
+/// Whether `dim` supports Overworld-style sky rain/thunder.
+pub fn world_climate_has_sky_weather(srv: ServerState, dim: xb_survival.SurvivalDim) -> bool {
+    managed_env(srv, dim) == "normal"
+}
+
+priv fn wc_bool_override(
+    srv: ServerState,
+    canon: str,
+    camel_key: str,
+    snake_key: str,
+) -> Option<bool> {
+    if canon.is_empty() {
+        return .None
+    }
+    if srv.hot_plugins.world_gamerule_override(canon, camel_key) is .Some(raw) {
+        if parse_gamerule_bool_str(raw) is .Some(v) {
+            return .Some(v)
+        }
+    }
+    if !snake_key.is_empty() {
+        if srv.hot_plugins.world_gamerule_override(canon, snake_key) is .Some(raw2) {
+            if parse_gamerule_bool_str(raw2) is .Some(v2) {
+                return .Some(v2)
+            }
+        }
+    }
+    .None
+}
+
+/// Effective `doDaylightCycle` / `advance_time` / `do_daylight_cycle` rule for `dim`.
+pub fn world_climate_daylight_cycle(srv: ServerState, dim: xb_survival.SurvivalDim) -> bool {
+    let canon = managed_name(srv, dim)
+    let def = srv.stage7.gamerules.do_daylight_cycle
+    if canon.is_empty() {
+        return def
+    }
+    let inner = srv.hot_plugins.world_gamerule_bool(canon, "do_daylight_cycle", def)
+    srv.hot_plugins.world_gamerule_bool(canon, "doDaylightCycle", inner)
+}
+
+/// Effective `doWeatherCycle` / `advance_weather` / `do_weather_cycle` rule for `dim`.
+pub fn world_climate_weather_cycle(srv: ServerState, dim: xb_survival.SurvivalDim) -> bool {
+    let canon = managed_name(srv, dim)
+    let def = srv.stage7.gamerules.do_weather_cycle
+    if canon.is_empty() {
+        return def
+    }
+    let inner = srv.hot_plugins.world_gamerule_bool(canon, "do_weather_cycle", def)
+    srv.hot_plugins.world_gamerule_bool(canon, "doWeatherCycle", inner)
+}
+
+/// Returns the explicit `day_time` held by `dim`, or `.None` when `dim` follows the global clock.
+/// Overworld always uses `srv.stage7.world_time.day_time`.
+pub fn world_climate_explicit_day_time(srv: ServerState, dim: xb_survival.SurvivalDim) -> Option<i64> {
+    if dim == .Overworld {
+        return .None
+    }
+    let canon = managed_name(srv, dim)
+    if canon.is_empty() {
+        return .None
+    }
+    match srv.hot_plugins.managed_worlds.get_view(canon) {
+        .Some(wm) => .Some(wm.day_time),
+        .None => .None,
+    }
+}
+
+/// True when `dim` holds its own `day_time` instead of following the global default clock.
+pub fn world_climate_has_explicit_time(srv: ServerState, dim: xb_survival.SurvivalDim) -> bool {
+    world_climate_explicit_day_time(srv, dim).is_some()
+}
+
+/// Returns `(day_time, tick_day_time)` for `dim`, honoring per-world time and daylight-cycle overrides.
+pub fn world_climate_time_for_dim(srv: ServerState, dim: xb_survival.SurvivalDim) -> (i64, bool) {
+    let day_time = world_climate_explicit_day_time(srv, dim) ?? srv.stage7.world_time.day_time
+    let tick_day = world_climate_daylight_cycle(srv, dim)
+    (day_time, tick_day)
+}
+
+/// Resolves `(day_time, tick_day_time)` for `send_set_time` against `conn_raw`'s actual dimension:
+/// preserves explicit caller args while honoring per-world daylight-cycle overrides and preventing
+/// global `srv.stage7.world_time.day_time` from overwriting explicitly held non-Overworld levels.
+pub fn world_climate_effective_time_args(
+    srv: ServerState,
+    conn_raw: u64,
+    day_time: i64,
+    tick_day_time: bool,
+) -> (i64, bool) {
+    let dim = world_climate_player_dim(srv, conn_raw)
+    let canon = managed_name(srv, dim)
+    let eff_tick = match wc_bool_override(srv, canon, "doDaylightCycle", "do_daylight_cycle") {
+        .Some(v) => v,
+        .None => tick_day_time,
+    }
+    let eff_day = if dim != .Overworld && day_time == srv.stage7.world_time.day_time {
+        world_climate_explicit_day_time(srv, dim) ?? day_time
+    } else {
+        day_time
+    }
+    (eff_day, eff_tick)
+}
+
+priv fn wc_weather_from_meta(wm: view xb_plugins.HostWorldMeta) -> Option<WorldWeatherView> {
+    let wlow = ascii_lower_str(wm.weather.trim())
+    let explicit = wm.duration_ticks > 0 || wlow == "rain" || wlow == "thunder"
+    if !explicit {
+        return .None
+    }
+    if wlow == "thunder" {
+        .Some(WorldWeatherView {
+            raining: true,
+            rain_level: 1.0f32,
+            thunder_level: 1.0f32,
+            overridden: true,
+        })
+    } else if wlow == "rain" {
+        .Some(WorldWeatherView {
+            raining: true,
+            rain_level: 1.0f32,
+            thunder_level: 0.0f32,
+            overridden: true,
+        })
+    } else {
+        .Some(WorldWeatherView {
+            raining: false,
+            rain_level: 0.0f32,
+            thunder_level: 0.0f32,
+            overridden: true,
+        })
+    }
+}
+
+/// Effective weather view for `dim`. Non-normal environments never receive rain or thunder.
+/// Custom worlds with an explicit weather state never fall back to `srv.stage7.weather`.
+pub fn world_climate_weather_for_dim(srv: ServerState, dim: xb_survival.SurvivalDim) -> WorldWeatherView {
+    if !world_climate_has_sky_weather(srv, dim) {
+        return WorldWeatherView {
+            raining: false,
+            rain_level: 0.0f32,
+            thunder_level: 0.0f32,
+            overridden: false,
+        }
+    }
+    if dim != .Overworld {
+        let canon = managed_name(srv, dim)
+        if !canon.is_empty() {
+            if srv.hot_plugins.managed_worlds.get_view(canon) is .Some(wm) {
+                if wc_weather_from_meta(wm) is .Some(ov) {
+                    return ov
+                }
+            }
+        }
+    }
+    WorldWeatherView {
+        raining: srv.stage7.weather.raining,
+        rain_level: srv.stage7.weather.rain_level,
+        thunder_level: srv.stage7.weather.thunder_level,
+        overridden: false,
+    }
+}
+
+/// True when `dim` has an explicit per-world weather override.
+pub fn world_climate_has_explicit_weather(srv: ServerState, dim: xb_survival.SurvivalDim) -> bool {
+    world_climate_weather_for_dim(srv, dim).overridden
+}
+
+/// True when two `SetTime` payloads are identical.
+pub fn world_climate_same_time(
+    a_game_time: i64,
+    a_day_time: i64,
+    a_tick_day: bool,
+    b_game_time: i64,
+    b_day_time: i64,
+    b_tick_day: bool,
+) -> bool {
+    a_game_time == b_game_time && a_day_time == b_day_time && a_tick_day == b_tick_day
+}
+
+/// True when two weather views emit the same client weather state.
+pub fn world_climate_same_weather(a: WorldWeatherView, b: WorldWeatherView) -> bool {
+    a.raining == b.raining && a.rain_level == b.rain_level && a.thunder_level == b.thunder_level
+}
+
+/// Emits `SetTime` for `dim` to `conn_id`.
+pub fn world_climate_send_time_to(
+    mut srv: ServerState,
+    conn_id: xb_net.ConnId,
+    dim: xb_survival.SurvivalDim,
+) -> bool needs { xb_net.NetTransport } {
+    let (day_time, tick_day) = world_climate_time_for_dim(srv, dim)
+    send_set_time_raw(mut srv, conn_id, srv.stage7.world_time.world_age, day_time, tick_day)
+}
+
+/// Emits `SetTime` for `dim` to `conn_id` only when `(game_time, day_time, tick_day)` differs from previous.
+pub fn world_climate_send_time_if_changed(
+    mut srv: ServerState,
+    conn_id: xb_net.ConnId,
+    dim: xb_survival.SurvivalDim,
+    prev_game_time: i64,
+    prev_day_time: i64,
+    prev_tick_day: bool,
+) -> bool needs { xb_net.NetTransport } {
+    let game_time = srv.stage7.world_time.world_age
+    let (day_time, tick_day) = world_climate_time_for_dim(srv, dim)
+    if world_climate_same_time(prev_game_time, prev_day_time, prev_tick_day, game_time, day_time, tick_day) {
+        return false
+    }
+    send_set_time_raw(mut srv, conn_id, game_time, day_time, tick_day)
+}
+
+priv fn wc_send_game_event(
+    mut srv: ServerState,
+    conn_id: xb_net.ConnId,
+    event: u8,
+    param: f32,
+) -> bool needs { xb_net.NetTransport } {
+    srv.writer.clear()
+    xb_proto.GameEvent { event, param }.encode(mut srv.writer)
+    send_packet_from_writer(mut srv, conn_id, xb_proto.PLAY_CB_GAME_EVENT)
+}
+
+/// Emits weather `GameEvent` packets for `dim` to `conn_id`.
+/// On clear worlds, sends nothing unless `force_clear` is `true` (avoiding redundant clear packets on spawn).
+pub fn world_climate_send_weather_to(
+    mut srv: ServerState,
+    conn_id: xb_net.ConnId,
+    dim: xb_survival.SurvivalDim,
+    force_clear: bool,
+) -> bool needs { xb_net.NetTransport } {
+    let w = world_climate_weather_for_dim(srv, dim)
+    if w.raining {
+        if !wc_send_game_event(mut srv, conn_id, WC_GAME_EVENT_START_RAINING, 0.0f32) {
+            return false
+        }
+        if !wc_send_game_event(mut srv, conn_id, WC_GAME_EVENT_RAIN_LEVEL, w.rain_level) {
+            return false
+        }
+        return wc_send_game_event(mut srv, conn_id, WC_GAME_EVENT_THUNDER_LEVEL, w.thunder_level)
+    }
+    if !force_clear {
+        return true
+    }
+    if !wc_send_game_event(mut srv, conn_id, WC_GAME_EVENT_STOP_RAINING, 0.0f32) {
+        return false
+    }
+    if !wc_send_game_event(mut srv, conn_id, WC_GAME_EVENT_RAIN_LEVEL, w.rain_level) {
+        return false
+    }
+    wc_send_game_event(mut srv, conn_id, WC_GAME_EVENT_THUNDER_LEVEL, w.thunder_level)
+}
+
+/// Emits weather `GameEvent` packets for `dim` to `conn_id` only when different from `prev`.
+pub fn world_climate_send_weather_if_changed(
+    mut srv: ServerState,
+    conn_id: xb_net.ConnId,
+    dim: xb_survival.SurvivalDim,
+    prev: WorldWeatherView,
+) -> bool needs { xb_net.NetTransport } {
+    let cur = world_climate_weather_for_dim(srv, dim)
+    if world_climate_same_weather(prev, cur) {
+        return false
+    }
+    world_climate_send_weather_to(mut srv, conn_id, dim, prev.raining || !cur.raining)
+}
+
+/// Sends spawn/re-entry time and weather packets for `dim` (skips clear weather when already clear).
+pub fn world_climate_send_entry_state(
+    mut srv: ServerState,
+    conn_id: xb_net.ConnId,
+    dim: xb_survival.SurvivalDim,
+    force_clear_weather: bool,
+) needs { xb_net.NetTransport } {
+    let _ = world_climate_send_time_to(mut srv, conn_id, dim)
+    let _ = world_climate_send_weather_to(mut srv, conn_id, dim, force_clear_weather)
+}
+
+/// Periodic 20-tick time sync: sends each player the time and daylight rate of their own dimension.
+pub fn world_climate_tick_sync(mut srv: ServerState) needs { xb_net.NetTransport } {
+    if srv.play_conns.is_empty() {
+        return
+    }
+    let time_cids = std.mem.replace(mut srv.play_cids_buf, [])
+    fill_play_conns_buf(srv.play_conns, mut time_cids)
+    let game_time = srv.stage7.world_time.world_age
+    for i in 0..time_cids.len() {
+        let cid = time_cids[i]
+        let dim = world_climate_player_dim(srv, cid)
+        let (day_time, tick_day) = world_climate_time_for_dim(srv, dim)
+        let _ = send_set_time_raw(mut srv, xb_net.ConnId { raw: cid }, game_time, day_time, tick_day)
+    }
+    time_cids.clear()
+    srv.play_cids_buf = move time_cids
+}
+
+/// Sends updated global default time only to players in worlds without an explicit time hold.
+pub fn world_climate_broadcast_default_time(mut srv: ServerState) needs { xb_net.NetTransport } {
+    if srv.play_conns.is_empty() {
+        return
+    }
+    let cids = std.mem.replace(mut srv.play_cids_buf, [])
+    fill_play_conns_buf(srv.play_conns, mut cids)
+    let game_time = srv.stage7.world_time.world_age
+    for i in 0..cids.len() {
+        let cid = cids[i]
+        let dim = world_climate_player_dim(srv, cid)
+        if !world_climate_has_explicit_time(srv, dim) {
+            let tick_day = world_climate_daylight_cycle(srv, dim)
+            let _ = send_set_time_raw(
+                mut srv,
+                xb_net.ConnId { raw: cid },
+                game_time,
+                srv.stage7.world_time.day_time,
+                tick_day,
+            )
+        }
+    }
+    cids.clear()
+    srv.play_cids_buf = move cids
+}
+
+/// Sends updated global default weather only to players in sky-weather worlds without an explicit override.
+pub fn world_climate_broadcast_default_weather(mut srv: ServerState) needs { xb_net.NetTransport } {
+    if srv.play_conns.is_empty() {
+        return
+    }
+    let cids = std.mem.replace(mut srv.play_cids_buf, [])
+    fill_play_conns_buf(srv.play_conns, mut cids)
+    for i in 0..cids.len() {
+        let cid = cids[i]
+        let dim = world_climate_player_dim(srv, cid)
+        if world_climate_has_sky_weather(srv, dim) && !world_climate_has_explicit_weather(srv, dim) {
+            let _ = world_climate_send_weather_to(mut srv, xb_net.ConnId { raw: cid }, dim, true)
+        }
+    }
+    cids.clear()
+    srv.play_cids_buf = move cids
+}
+
+/// Sends `dim`'s authoritative time and daylight rate strictly to players currently in `dim`.
+pub fn world_climate_broadcast_dim_time(
+    mut srv: ServerState,
+    dim: xb_survival.SurvivalDim,
+) needs { xb_net.NetTransport } {
+    if srv.play_conns.is_empty() {
+        return
+    }
+    let cids = std.mem.replace(mut srv.play_cids_buf, [])
+    fill_play_conns_buf(srv.play_conns, mut cids)
+    let game_time = srv.stage7.world_time.world_age
+    let (day_time, tick_day) = world_climate_time_for_dim(srv, dim)
+    for i in 0..cids.len() {
+        let cid = cids[i]
+        if world_climate_player_dim(srv, cid) == dim {
+            let _ = send_set_time_raw(mut srv, xb_net.ConnId { raw: cid }, game_time, day_time, tick_day)
+        }
+    }
+    cids.clear()
+    srv.play_cids_buf = move cids
+}
+
+/// Sends `dim`'s authoritative weather trio strictly to players currently in `dim`.
+pub fn world_climate_broadcast_dim_weather(
+    mut srv: ServerState,
+    dim: xb_survival.SurvivalDim,
+) needs { xb_net.NetTransport } {
+    if srv.play_conns.is_empty() {
+        return
+    }
+    let cids = std.mem.replace(mut srv.play_cids_buf, [])
+    fill_play_conns_buf(srv.play_conns, mut cids)
+    for i in 0..cids.len() {
+        let cid = cids[i]
+        if world_climate_player_dim(srv, cid) == dim {
+            let _ = world_climate_send_weather_to(mut srv, xb_net.ConnId { raw: cid }, dim, true)
+        }
+    }
+    cids.clear()
+    srv.play_cids_buf = move cids
+}

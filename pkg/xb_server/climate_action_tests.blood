@@ -1,0 +1,275 @@
+/// Focused unit tests for scoped per-world and default climate broadcasts.
+namespace xb_server
+
+test "plugin world time weather actions isolate dimensions and skip repeats" {
+    let cfg = ServerConfig.default()
+    cfg.compression_threshold = -1
+    cfg.view_distance = 1u8
+    let srv = ServerState.minimal(move cfg)
+    let arena_dim = wc_test_insert_world_meta(mut srv, "arena", "normal", 18000i64, "clear", 6000, Map.new())
+    assert managed_create(mut srv, "sky_def", "normal", "flat", 42i64)
+    let .Some(sky_dim) = managed_resolve(srv, "sky_def") else {
+        assert false
+        return
+    }
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let lay = hub.share()
+
+    provide { std.sys.MemFs, xb_plugins.HotLoader.Noop, xb_net.NetTransport.Loopback(lay) } {
+        let alice = chunk_pacing_join(mut srv, hub, "Alice")
+        let bob = chunk_pacing_join(mut srv, hub, "Bob")
+        let carol = chunk_pacing_join(mut srv, hub, "Carol")
+        let dave = chunk_pacing_join(mut srv, hub, "Dave")
+        srv.stage10.player_dims.insert(bob.raw, arena_dim)
+        srv.stage10.player_dims.insert(carol.raw, .Nether)
+        srv.stage10.player_dims.insert(dave.raw, sky_dim)
+        let _ = wc_test_drain_raw(hub, alice)
+        let _ = wc_test_drain_raw(hub, bob)
+        let _ = wc_test_drain_raw(hub, carol)
+        let _ = wc_test_drain_raw(hub, dave)
+        srv.stage7.world_time.world_age = 20i64
+        srv.stage7.world_time.day_time = 6000i64
+
+        // Held-world time change reaches only arena; repeat sends nothing.
+        apply_plugin_set_world_time_weather(mut srv, "arena", 0i64, "", 0)
+        let b_time = wc_test_drain_raw(hub, bob)
+        assert wc_test_count_pid(b_time.view_of(), xb_proto.PLAY_CB_SET_TIME) == 1u64
+        assert wc_test_bytes_eq(b_time[0].view_of(), wc_test_encode_set_time(20i64, 0i64, true).view_of())
+        assert wc_test_count_pid(wc_test_drain_raw(hub, alice).view_of(), xb_proto.PLAY_CB_SET_TIME) == 0u64
+        assert wc_test_count_pid(wc_test_drain_raw(hub, carol).view_of(), xb_proto.PLAY_CB_SET_TIME) == 0u64
+        assert wc_test_count_pid(wc_test_drain_raw(hub, dave).view_of(), xb_proto.PLAY_CB_SET_TIME) == 0u64
+
+        apply_plugin_set_world_time_weather(mut srv, "arena", 0i64, "", 0)
+        assert wc_test_count_pid(wc_test_drain_raw(hub, bob).view_of(), xb_proto.PLAY_CB_SET_TIME) == 0u64
+
+        // Default-world time change updates Overworld and default-following dims, skipping arena.
+        apply_plugin_set_world_time_weather(mut srv, "world", 12000i64, "", 0)
+        let exp_def_time = wc_test_encode_set_time(20i64, 12000i64, true)
+        let a_time = wc_test_drain_raw(hub, alice)
+        let c_time = wc_test_drain_raw(hub, carol)
+        let d_time = wc_test_drain_raw(hub, dave)
+        assert wc_test_count_pid(a_time.view_of(), xb_proto.PLAY_CB_SET_TIME) == 1u64
+        assert wc_test_bytes_eq(a_time[0].view_of(), exp_def_time.view_of())
+        assert wc_test_count_pid(c_time.view_of(), xb_proto.PLAY_CB_SET_TIME) == 1u64
+        assert wc_test_bytes_eq(c_time[0].view_of(), exp_def_time.view_of())
+        assert wc_test_count_pid(d_time.view_of(), xb_proto.PLAY_CB_SET_TIME) == 1u64
+        assert wc_test_bytes_eq(d_time[0].view_of(), exp_def_time.view_of())
+        assert wc_test_count_pid(wc_test_drain_raw(hub, bob).view_of(), xb_proto.PLAY_CB_SET_TIME) == 0u64
+
+        apply_plugin_set_world_time_weather(mut srv, "world", 12000i64, "", 0)
+        assert wc_test_count_pid(wc_test_drain_raw(hub, alice).view_of(), xb_proto.PLAY_CB_SET_TIME) == 0u64
+        assert wc_test_count_pid(wc_test_drain_raw(hub, carol).view_of(), xb_proto.PLAY_CB_SET_TIME) == 0u64
+        assert wc_test_count_pid(wc_test_drain_raw(hub, dave).view_of(), xb_proto.PLAY_CB_SET_TIME) == 0u64
+
+        // Held-world weather sends exact trio (START_RAINING, rain=1, thunder=1) only to arena.
+        apply_plugin_set_world_time_weather(mut srv, "arena", -1i64, "thunder", 6000)
+        let b_ev = wc_test_drain_raw(hub, bob)
+        assert wc_test_count_pid(b_ev.view_of(), xb_proto.PLAY_CB_SET_TIME) == 0u64
+        assert wc_test_count_pid(b_ev.view_of(), xb_proto.PLAY_CB_GAME_EVENT) == 3u64
+        assert wc_test_bytes_eq(b_ev[0].view_of(), wc_test_encode_game_event(1u8, 0.0f32).view_of())
+        assert wc_test_bytes_eq(b_ev[1].view_of(), wc_test_encode_game_event(7u8, 1.0f32).view_of())
+        assert wc_test_bytes_eq(b_ev[2].view_of(), wc_test_encode_game_event(8u8, 1.0f32).view_of())
+        assert wc_test_count_pid(wc_test_drain_raw(hub, alice).view_of(), xb_proto.PLAY_CB_GAME_EVENT) == 0u64
+        assert wc_test_count_pid(wc_test_drain_raw(hub, carol).view_of(), xb_proto.PLAY_CB_GAME_EVENT) == 0u64
+        assert wc_test_count_pid(wc_test_drain_raw(hub, dave).view_of(), xb_proto.PLAY_CB_GAME_EVENT) == 0u64
+
+        // Repeat and invalid weather send no packets and preserve thunder.
+        apply_plugin_set_world_time_weather(mut srv, "arena", -1i64, "thunder", 6000)
+        assert wc_test_count_pid(wc_test_drain_raw(hub, bob).view_of(), xb_proto.PLAY_CB_GAME_EVENT) == 0u64
+        apply_plugin_set_world_time_weather(mut srv, "arena", -1i64, "bogus", 6000)
+        assert wc_test_count_pid(wc_test_drain_raw(hub, bob).view_of(), xb_proto.PLAY_CB_GAME_EVENT) == 0u64
+        assert world_climate_weather_for_dim(srv, arena_dim).thunder_level == 1.0f32
+
+        // Overworld weather updates default sky-weather worlds, skipping held arena and Nether.
+        apply_plugin_set_world_time_weather(mut srv, "world", -1i64, "rain", 6000)
+        assert srv.stage7.weather.sent_raining
+        let a_rain = wc_test_drain_raw(hub, alice)
+        let d_rain = wc_test_drain_raw(hub, dave)
+        assert wc_test_count_pid(a_rain.view_of(), xb_proto.PLAY_CB_GAME_EVENT) == 3u64
+        assert wc_test_bytes_eq(a_rain[0].view_of(), wc_test_encode_game_event(1u8, 0.0f32).view_of())
+        assert wc_test_bytes_eq(a_rain[1].view_of(), wc_test_encode_game_event(7u8, srv.stage7.weather.rain_level).view_of())
+        assert wc_test_bytes_eq(a_rain[2].view_of(), wc_test_encode_game_event(8u8, srv.stage7.weather.thunder_level).view_of())
+        assert wc_test_count_pid(d_rain.view_of(), xb_proto.PLAY_CB_GAME_EVENT) == 3u64
+        assert wc_test_count_pid(wc_test_drain_raw(hub, bob).view_of(), xb_proto.PLAY_CB_GAME_EVENT) == 0u64
+        assert wc_test_count_pid(wc_test_drain_raw(hub, carol).view_of(), xb_proto.PLAY_CB_GAME_EVENT) == 0u64
+
+        apply_plugin_set_world_time_weather(mut srv, "world", -1i64, "rain", 6000)
+        assert wc_test_count_pid(wc_test_drain_raw(hub, alice).view_of(), xb_proto.PLAY_CB_GAME_EVENT) == 0u64
+        assert wc_test_count_pid(wc_test_drain_raw(hub, dave).view_of(), xb_proto.PLAY_CB_GAME_EVENT) == 0u64
+
+        apply_plugin_set_world_time_weather(mut srv, "world", -1i64, "clear", 6000)
+        assert !srv.stage7.weather.sent_raining
+        let a_clr = wc_test_drain_raw(hub, alice)
+        let d_clr = wc_test_drain_raw(hub, dave)
+        assert wc_test_count_pid(a_clr.view_of(), xb_proto.PLAY_CB_GAME_EVENT) == 3u64
+        assert wc_test_bytes_eq(a_clr[0].view_of(), wc_test_encode_game_event(2u8, 0.0f32).view_of())
+        assert wc_test_count_pid(d_clr.view_of(), xb_proto.PLAY_CB_GAME_EVENT) == 3u64
+        assert wc_test_count_pid(wc_test_drain_raw(hub, bob).view_of(), xb_proto.PLAY_CB_GAME_EVENT) == 0u64
+        assert wc_test_count_pid(wc_test_drain_raw(hub, carol).view_of(), xb_proto.PLAY_CB_GAME_EVENT) == 0u64
+
+        // Non-sky-weather dimension emits no weather packets.
+        apply_plugin_set_world_time_weather(mut srv, "the_nether", -1i64, "rain", 6000)
+        assert wc_test_count_pid(wc_test_drain_raw(hub, carol).view_of(), xb_proto.PLAY_CB_GAME_EVENT) == 0u64
+        assert wc_test_count_pid(wc_test_drain_raw(hub, alice).view_of(), xb_proto.PLAY_CB_GAME_EVENT) == 0u64
+    }
+
+    std.sync.Shared.release_mutex(move lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "gamerule daylight cycle and weather commands scope packets per world" {
+    let cfg = ServerConfig.default()
+    cfg.compression_threshold = -1
+    cfg.view_distance = 1u8
+    let srv = ServerState.minimal(move cfg)
+    let arena_dim = wc_test_insert_world_meta(mut srv, "arena", "normal", 18000i64, "clear", 6000, Map.new())
+    assert managed_create(mut srv, "sky_def", "normal", "flat", 42i64)
+    let .Some(sky_dim) = managed_resolve(srv, "sky_def") else {
+        assert false
+        return
+    }
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let lay = hub.share()
+
+    provide { std.sys.MemFs, xb_plugins.HotLoader.Noop, xb_net.NetTransport.Loopback(lay) } {
+        let alice = chunk_pacing_join(mut srv, hub, "Alice")
+        let bob = chunk_pacing_join(mut srv, hub, "Bob")
+        let carol = chunk_pacing_join(mut srv, hub, "Carol")
+        let dave = chunk_pacing_join(mut srv, hub, "Dave")
+        srv.stage10.player_dims.insert(bob.raw, arena_dim)
+        srv.stage10.player_dims.insert(carol.raw, .Nether)
+        srv.stage10.player_dims.insert(dave.raw, sky_dim)
+        let _ = wc_test_drain_raw(hub, alice)
+        let _ = wc_test_drain_raw(hub, bob)
+        let _ = wc_test_drain_raw(hub, carol)
+        let _ = wc_test_drain_raw(hub, dave)
+        srv.stage7.world_time.world_age = 20i64
+        srv.stage7.world_time.day_time = 6000i64
+
+        // Plugin gamerule toggle notifies only arena and leaves defaults intact.
+        apply_plugin_set_world_gamerule(mut srv, "arena", "advance_time", "false")
+        let b_dl_off = wc_test_drain_raw(hub, bob)
+        assert wc_test_count_pid(b_dl_off.view_of(), xb_proto.PLAY_CB_SET_TIME) == 1u64
+        assert wc_test_bytes_eq(b_dl_off[0].view_of(), wc_test_encode_set_time(20i64, 18000i64, false).view_of())
+        assert wc_test_count_pid(wc_test_drain_raw(hub, alice).view_of(), xb_proto.PLAY_CB_SET_TIME) == 0u64
+        assert wc_test_count_pid(wc_test_drain_raw(hub, carol).view_of(), xb_proto.PLAY_CB_SET_TIME) == 0u64
+        assert wc_test_count_pid(wc_test_drain_raw(hub, dave).view_of(), xb_proto.PLAY_CB_SET_TIME) == 0u64
+        assert srv.stage7.gamerules.do_daylight_cycle
+        assert world_climate_daylight_cycle(srv, .Overworld)
+        assert world_climate_daylight_cycle(srv, .Nether)
+
+        apply_plugin_set_world_gamerule(mut srv, "arena", "do_daylight_cycle", "false")
+        assert wc_test_count_pid(wc_test_drain_raw(hub, bob).view_of(), xb_proto.PLAY_CB_SET_TIME) == 0u64
+
+        let arena_ctx = make_rcon_ctx(srv)
+        arena_ctx.dim = arena_dim
+        let ow_ctx = make_rcon_ctx(srv)
+        ow_ctx.dim = .Overworld
+        let nether_ctx = make_rcon_ctx(srv)
+        nether_ctx.dim = .Nether
+
+        let _ = exec_s7_gamerule(mut srv, "advance_time", .Some("true"), arena_ctx)
+        let b_dl_on = wc_test_drain_raw(hub, bob)
+        assert wc_test_count_pid(b_dl_on.view_of(), xb_proto.PLAY_CB_SET_TIME) == 1u64
+        assert wc_test_bytes_eq(b_dl_on[0].view_of(), wc_test_encode_set_time(20i64, 18000i64, true).view_of())
+        assert wc_test_count_pid(wc_test_drain_raw(hub, alice).view_of(), xb_proto.PLAY_CB_SET_TIME) == 0u64
+        assert wc_test_count_pid(wc_test_drain_raw(hub, carol).view_of(), xb_proto.PLAY_CB_SET_TIME) == 0u64
+        assert wc_test_count_pid(wc_test_drain_raw(hub, dave).view_of(), xb_proto.PLAY_CB_SET_TIME) == 0u64
+
+        let _ = exec_s7_gamerule(mut srv, "advance_time", .Some("true"), arena_ctx)
+        assert wc_test_count_pid(wc_test_drain_raw(hub, bob).view_of(), xb_proto.PLAY_CB_SET_TIME) == 0u64
+
+        let _ = s7_apply_weather_command(mut srv, .Rain(.Some(6000u32)), arena_ctx)
+        let b_rain = wc_test_drain_raw(hub, bob)
+        assert wc_test_count_pid(b_rain.view_of(), xb_proto.PLAY_CB_GAME_EVENT) == 3u64
+        assert wc_test_bytes_eq(b_rain[0].view_of(), wc_test_encode_game_event(1u8, 0.0f32).view_of())
+        assert wc_test_bytes_eq(b_rain[1].view_of(), wc_test_encode_game_event(7u8, 1.0f32).view_of())
+        assert wc_test_bytes_eq(b_rain[2].view_of(), wc_test_encode_game_event(8u8, 0.0f32).view_of())
+        assert wc_test_count_pid(wc_test_drain_raw(hub, alice).view_of(), xb_proto.PLAY_CB_GAME_EVENT) == 0u64
+        assert wc_test_count_pid(wc_test_drain_raw(hub, carol).view_of(), xb_proto.PLAY_CB_GAME_EVENT) == 0u64
+        assert wc_test_count_pid(wc_test_drain_raw(hub, dave).view_of(), xb_proto.PLAY_CB_GAME_EVENT) == 0u64
+
+        let _ = s7_apply_weather_command(mut srv, .Rain(.Some(6000u32)), arena_ctx)
+        assert wc_test_count_pid(wc_test_drain_raw(hub, bob).view_of(), xb_proto.PLAY_CB_GAME_EVENT) == 0u64
+
+        let _ = s7_apply_weather_command(mut srv, .Thunder(.Some(6000u32)), arena_ctx)
+        let b_th = wc_test_drain_raw(hub, bob)
+        assert wc_test_count_pid(b_th.view_of(), xb_proto.PLAY_CB_GAME_EVENT) == 3u64
+        assert wc_test_bytes_eq(b_th[2].view_of(), wc_test_encode_game_event(8u8, 1.0f32).view_of())
+
+        let _ = s7_apply_weather_command(mut srv, .Rain(.Some(6000u32)), ow_ctx)
+        assert srv.stage7.weather.sent_raining
+        assert wc_test_count_pid(wc_test_drain_raw(hub, alice).view_of(), xb_proto.PLAY_CB_GAME_EVENT) == 3u64
+        assert wc_test_count_pid(wc_test_drain_raw(hub, dave).view_of(), xb_proto.PLAY_CB_GAME_EVENT) == 3u64
+        assert wc_test_count_pid(wc_test_drain_raw(hub, bob).view_of(), xb_proto.PLAY_CB_GAME_EVENT) == 0u64
+        assert wc_test_count_pid(wc_test_drain_raw(hub, carol).view_of(), xb_proto.PLAY_CB_GAME_EVENT) == 0u64
+
+        let _ = s7_apply_weather_command(mut srv, .Rain(.Some(6000u32)), ow_ctx)
+        assert wc_test_count_pid(wc_test_drain_raw(hub, alice).view_of(), xb_proto.PLAY_CB_GAME_EVENT) == 0u64
+        assert wc_test_count_pid(wc_test_drain_raw(hub, dave).view_of(), xb_proto.PLAY_CB_GAME_EVENT) == 0u64
+
+        // Overworld gamerule override notifies only Overworld, not default-following dims.
+        let _ = exec_s7_gamerule(mut srv, "advance_time", .Some("false"), ow_ctx)
+        let a_dl_off = wc_test_drain_raw(hub, alice)
+        assert wc_test_count_pid(a_dl_off.view_of(), xb_proto.PLAY_CB_SET_TIME) == 1u64
+        assert wc_test_bytes_eq(a_dl_off[0].view_of(), wc_test_encode_set_time(20i64, 6000i64, false).view_of())
+        assert wc_test_count_pid(wc_test_drain_raw(hub, bob).view_of(), xb_proto.PLAY_CB_SET_TIME) == 0u64
+        assert wc_test_count_pid(wc_test_drain_raw(hub, carol).view_of(), xb_proto.PLAY_CB_SET_TIME) == 0u64
+        assert wc_test_count_pid(wc_test_drain_raw(hub, dave).view_of(), xb_proto.PLAY_CB_SET_TIME) == 0u64
+
+        let _ = s7_apply_weather_command(mut srv, .Rain(.Some(6000u32)), nether_ctx)
+        assert wc_test_count_pid(wc_test_drain_raw(hub, carol).view_of(), xb_proto.PLAY_CB_GAME_EVENT) == 0u64
+        assert wc_test_count_pid(wc_test_drain_raw(hub, alice).view_of(), xb_proto.PLAY_CB_GAME_EVENT) == 0u64
+    }
+
+    std.sync.Shared.release_mutex(move lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "native set world time updates defaults without leaking to held worlds" {
+    let cfg = ServerConfig.default()
+    cfg.compression_threshold = -1
+    cfg.view_distance = 1u8
+    let srv = ServerState.minimal(move cfg)
+    let rules: Map<str, str> = Map.new()
+    rules.insert(xb_api.own_str("advance_time"), xb_api.own_str("false"))
+    let arena_dim = wc_test_insert_world_meta(mut srv, "arena", "normal", 18000i64, "clear", 6000, move rules)
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let lay = hub.share()
+
+    provide { std.sys.MemFs, xb_plugins.HotLoader.Noop, xb_net.NetTransport.Loopback(lay) } {
+        let alice = chunk_pacing_join(mut srv, hub, "Alice")
+        let bob = chunk_pacing_join(mut srv, hub, "Bob")
+        let carol = chunk_pacing_join(mut srv, hub, "Carol")
+        srv.stage10.player_dims.insert(bob.raw, arena_dim)
+        srv.stage10.player_dims.insert(carol.raw, .Nether)
+        let _ = wc_test_drain_raw(hub, alice)
+        let _ = wc_test_drain_raw(hub, bob)
+        let _ = wc_test_drain_raw(hub, carol)
+        srv.stage7.world_time.world_age = 55i64
+        srv.stage7.world_time.day_time = 6000i64
+
+        native_set_world_time(mut srv, 6000i64)
+        assert wc_test_count_pid(wc_test_drain_raw(hub, alice).view_of(), xb_proto.PLAY_CB_SET_TIME) == 0u64
+        assert wc_test_count_pid(wc_test_drain_raw(hub, bob).view_of(), xb_proto.PLAY_CB_SET_TIME) == 0u64
+        assert wc_test_count_pid(wc_test_drain_raw(hub, carol).view_of(), xb_proto.PLAY_CB_SET_TIME) == 0u64
+
+        native_set_world_time(mut srv, 14000i64)
+        assert native_world_time(srv) == 14000i64
+        let exp = wc_test_encode_set_time(55i64, 14000i64, true)
+        let a_frames = wc_test_drain_raw(hub, alice)
+        let c_frames = wc_test_drain_raw(hub, carol)
+        assert wc_test_count_pid(a_frames.view_of(), xb_proto.PLAY_CB_SET_TIME) == 1u64
+        assert wc_test_bytes_eq(a_frames[0].view_of(), exp.view_of())
+        assert wc_test_count_pid(c_frames.view_of(), xb_proto.PLAY_CB_SET_TIME) == 1u64
+        assert wc_test_bytes_eq(c_frames[0].view_of(), exp.view_of())
+        assert wc_test_count_pid(wc_test_drain_raw(hub, bob).view_of(), xb_proto.PLAY_CB_SET_TIME) == 0u64
+
+        native_set_world_time(mut srv, 14000i64)
+        assert wc_test_count_pid(wc_test_drain_raw(hub, alice).view_of(), xb_proto.PLAY_CB_SET_TIME) == 0u64
+        assert wc_test_count_pid(wc_test_drain_raw(hub, carol).view_of(), xb_proto.PLAY_CB_SET_TIME) == 0u64
+    }
+
+    std.sync.Shared.release_mutex(move lay)
+    std.sync.Shared.release_mutex(move hub)
+}

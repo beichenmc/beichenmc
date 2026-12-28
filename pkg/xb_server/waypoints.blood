@@ -1,0 +1,760 @@
+/// Stage 8 locator-bar waypoints (track / update / untrack).
+namespace xb_server
+
+priv fn s8_chunk_visible(recv_x: f64, recv_z: f64, view_dist: i32, cx: i32, cz: i32) -> bool {
+    let rcx = xb_math.floor_f64(recv_x) >> 4
+    let rcz = xb_math.floor_f64(recv_z) >> 4
+    let dx = (cx - rcx).abs().to_i64() - 1i64
+    let dz = (cz - rcz).abs().to_i64() - 1i64
+    if dx < 0i64 { dx = 0i64 }
+    if dz < 0i64 { dz = 0i64 }
+    let vd = view_dist.to_i64()
+    dx * dx + dz * dz < vd * vd
+}
+
+priv fn s8_waypoint_attr_range(srv: ServerState, eid: i32, attr: str) -> f64 {
+    let key = s7_attr_key(eid, attr)
+    match srv.stage7.player_attributes.lookup(key) {
+        .Some(v) => v,
+        .None => S8_WAYPOINT_TRANSMIT_RANGE,
+    }
+}
+
+/// Current locator icon of a waypoint source (`style`, `has_color`, `rgb`).
+pub fn s8_waypoint_icon_of(srv: ServerState, source_eid: i32) -> (str, bool, i32) {
+    if source_eid > 0i32 {
+        if srv.stage8.waypoint_icons.get_view(source_eid) is .Some(ic) {
+            return (ic.style.clone(), ic.has_color, ic.color)
+        }
+    }
+    ("minecraft:default", false, 0i32)
+}
+
+/// Changes a source's waypoint icon and re-tracks it on every receiver.
+pub fn s8_waypoint_set_icon(
+    mut srv: ServerState,
+    source_eid: i32,
+    style: str,
+    has_color: bool,
+    color: i32,
+) needs { xb_net.NetTransport } {
+    if style == "minecraft:default" && !has_color {
+        let _ = srv.stage8.waypoint_icons.remove(source_eid)
+    } else {
+        srv.stage8.waypoint_icons.insert(
+            source_eid,
+            S8WaypointIcon { style: style.clone(), has_color, color },
+        )
+    }
+    let rkeys: Vec<i32> = []
+    {
+        let keys = srv.stage8.waypoint_rows.keys_view()
+        for i in 0..keys.len() {
+            rkeys.push(keys[i])
+        }
+    }
+    for ki in 0..rkeys.len() {
+        let recv_eid = rkeys[ki]
+        let rows_opt = srv.stage8.waypoint_rows.remove(recv_eid)
+        if rows_opt is .Some(rows) {
+            let kept: Vec<S8WaypointConn> = Vec.with_capacity(rows.len())
+            let had = false
+            for i in 0..rows.len() {
+                let r = rows[i]
+                if r.source_eid == source_eid {
+                    had = true
+                    if find_conn_by_entity_id(srv, recv_eid) is .Some(rc) {
+                        s8_waypoint_send(
+                            mut srv, rc, xb_proto.WAYPOINT_OP_UNTRACK,
+                            r.uuid_most, r.uuid_least, r.source_eid,
+                            xb_proto.WAYPOINT_KIND_EMPTY, 0, 0, 0, 0.0f32,
+                        )
+                    }
+                } else {
+                    kept.push(r)
+                }
+            }
+            if !kept.is_empty() {
+                srv.stage8.waypoint_rows.insert(recv_eid, move kept)
+            }
+            if had {
+                let _ = srv.stage8.waypoint_dirty.insert(recv_eid)
+            }
+        }
+    }
+}
+
+priv fn s8_team_color_rgb(name: str) -> Option<u32> {
+    match name {
+        "black" => .Some(0x000000u32),
+        "dark_blue" => .Some(0x0000AAu32),
+        "dark_green" => .Some(0x00AA00u32),
+        "dark_aqua" => .Some(0x00AAAAu32),
+        "dark_red" => .Some(0xAA0000u32),
+        "dark_purple" => .Some(0xAA00AAu32),
+        "gold" => .Some(0xFFAA00u32),
+        "gray" => .Some(0xAAAAAAu32),
+        "dark_gray" => .Some(0x555555u32),
+        "blue" => .Some(0x5555FFu32),
+        "green" => .Some(0x55FF55u32),
+        "aqua" => .Some(0x55FFFFu32),
+        "red" => .Some(0xFF5555u32),
+        "light_purple" => .Some(0xFF55FFu32),
+        "yellow" => .Some(0xFFFF55u32),
+        "white" => .Some(0xFFFFFFu32),
+        _ => .None,
+    }
+}
+
+/// Marks a player's waypoint source dirty after team colour/prefix/icon changes.
+pub fn s8_waypoint_mark_name_dirty(mut srv: ServerState, name: str) {
+    let conns = snapshot_play_conns(srv)
+    for i in 0..conns.len() {
+        if srv.sessions.get_view(conns[i]) is .Some(s) {
+            if s.name == name {
+                let _ = srv.stage8.waypoint_dirty.insert(s.entity_id)
+            }
+        }
+    }
+}
+
+priv fn s8_waypoint_send(
+    mut srv: ServerState,
+    conn_raw: u64,
+    op: u8,
+    id_most: u64,
+    id_least: u64,
+    source_eid: i32,
+    kind: u8,
+    x: i32,
+    y: i32,
+    z: i32,
+    azimuth: f32,
+) needs { xb_net.NetTransport } {
+    let style = "minecraft:default"
+    let color: Option<u32> = .None
+    if op != xb_proto.WAYPOINT_OP_UNTRACK && source_eid > 0i32 {
+        if srv.stage8.waypoint_icons.get_view(source_eid) is .Some(ic) {
+            style = ic.style.clone()
+            if ic.has_color {
+                color = .Some(ic.color.to_u32() & 16777215u32)
+            }
+        }
+        if color is .None {
+            if find_conn_by_entity_id(srv, source_eid) is .Some(psc) {
+                let pname = match srv.sessions.get_view(psc) {
+                    .Some(ps) => ps.name.clone(),
+                    .None => "",
+                }
+                if !pname.is_empty() {
+                    if srv.stage7.scoreboard.team_of(pname) is .Some(tn) {
+                        if srv.stage7.scoreboard.get_team_view(tn) is .Some(tv) {
+                            if !tv.color.is_empty() && tv.color != "reset" {
+                                color = s8_team_color_rgb(tv.color.clone())
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    srv.writer.clear()
+    xb_proto.WaypointPacket {
+        operation: op,
+        id_most,
+        id_least,
+        style: style.clone(),
+        color,
+        kind,
+        x,
+        y,
+        z,
+        azimuth,
+    }.encode(mut srv.writer)
+    let _ = send_packet_from_writer(mut srv, xb_net.ConnId { raw: conn_raw }, xb_proto.PLAY_CB_WAYPOINT)
+}
+
+priv fn s8_waypoint_eval_receiver(
+    mut srv: ServerState,
+    conn_raw: u64,
+    receiver_eid: i32,
+) needs { xb_net.NetTransport } {
+    let rx: f64 = 0.0
+    let ry: f64 = 0.0
+    let rz: f64 = 0.0
+    let recv_spectator = false
+    let have_recv = false
+    if srv.sessions.get_view(conn_raw) is .Some(s) {
+        if s.entity_id == receiver_eid {
+            rx = s.x
+            ry = s.y
+            rz = s.z
+            recv_spectator = s.vitals.gamemode == .Spectator
+            have_recv = true
+        }
+    }
+    if !have_recv {
+        return
+    }
+    let recv_dim = stage10_player_dim(srv.stage10, conn_raw)
+    if !srv.stage7.gamerules.locator_bar {
+        if srv.stage8.waypoint_rows.remove(receiver_eid) is .Some(old_rows) {
+            for i in 0..old_rows.len() {
+                s8_waypoint_send(
+                    mut srv,
+                    conn_raw,
+                    xb_proto.WAYPOINT_OP_UNTRACK,
+                    old_rows[i].uuid_most,
+                    old_rows[i].uuid_least,
+                    old_rows[i].source_eid,
+                    xb_proto.WAYPOINT_KIND_EMPTY,
+                    0,
+                    0,
+                    0,
+                    0.0f32,
+                )
+            }
+        }
+        let _ = srv.stage8.waypoint_last_pos.remove(receiver_eid)
+        return
+    }
+    let view_dist = srv.config.clamped_view_distance().to_i32()
+    let recv_receive = s8_waypoint_attr_range(srv, receiver_eid, "waypoint_receive_range")
+    let old_rows: Vec<S8WaypointConn> = match srv.stage8.waypoint_rows.remove(receiver_eid) {
+        .Some(r) => move r,
+        .None => [],
+    }
+    let new_rows: Vec<S8WaypointConn> = Vec.with_capacity(old_rows.len() + 4u64)
+    let matched: Vec<bool> = Vec.with_capacity(old_rows.len())
+    for _ in 0..old_rows.len() {
+        matched.push(false)
+    }
+    let conns = s8_take_conn_ids(mut srv)
+    for si in 0..conns.len() {
+        let sc = conns[si]
+        let seid: i32 = 0
+        let sx: f64 = 0.0
+        let sy: f64 = 0.0
+        let sz: f64 = 0.0
+        let src_spectator = false
+        let s_uuid_hi: u64 = 0
+        let s_uuid_lo: u64 = 0
+        let ok = false
+        if srv.sessions.get_view(sc) is .Some(src) {
+            if src.entity_id != receiver_eid {
+                seid = src.entity_id
+                sx = src.x
+                sy = src.y
+                sz = src.z
+                src_spectator = src.vitals.gamemode == .Spectator
+                s_uuid_hi = src.uuid.hi
+                s_uuid_lo = src.uuid.lo
+                ok = true
+            }
+        }
+        if !ok {
+            continue
+        }
+        let dx = (sx - rx).to_f32()
+        let dy = (sy - ry).to_f32()
+        let dz = (sz - rz).to_f32()
+        let d2 = dx * dx + dy * dy + dz * dz
+        let dist = d2.sqrt()
+        let really_far = dist > S8_WAYPOINT_REALLY_FAR
+        let sbc_x = xb_math.floor_f64(sx)
+        let sbc_y = xb_math.floor_f64(sy)
+        let sbc_z = xb_math.floor_f64(sz)
+        let scx = sbc_x >> 4
+        let scz = sbc_z >> 4
+        let chunk_vis = s8_chunk_visible(rx, rz, view_dist, scx, scz)
+        // Dimension + live visibility guard before range checks (untracks stale rows).
+        let same_dim = stage10_player_dim(srv.stage10, sc) == recv_dim
+        let ignored = !same_dim || !tr_player_visible_to_conn(srv, conn_raw, sc)
+        if !ignored && !recv_spectator {
+            if !src_spectator {
+                let tx = s8_waypoint_attr_range(srv, seid, "waypoint_transmit_range")
+                let broadcast = if tx < recv_receive { tx } else { recv_receive }
+                if dist.to_f64() >= broadcast {
+                    ignored = true
+                }
+            } else {
+                ignored = true
+            }
+        }
+        // find existing row
+        let row_idx: i64 = -1i64
+        for ri in 0..old_rows.len() {
+            if old_rows[ri].source_eid == seid {
+                row_idx = ri.to_i64()
+            }
+        }
+        if ignored {
+            if row_idx >= 0i64 {
+                let r = old_rows[row_idx.to_u64()]
+                matched[row_idx.to_u64()] = true
+                s8_waypoint_send(
+                    mut srv, conn_raw, xb_proto.WAYPOINT_OP_UNTRACK,
+                    r.uuid_most, r.uuid_least, r.source_eid,
+                    xb_proto.WAYPOINT_KIND_EMPTY, 0, 0, 0, 0.0f32,
+                )
+            }
+            continue
+        }
+        if row_idx >= 0i64 {
+            matched[row_idx.to_u64()] = true
+            let row = old_rows[row_idx.to_u64()]
+            if row.kind == xb_proto.WAYPOINT_KIND_AZIMUTH && really_far {
+                {
+                    let cur = s8_atan2(sx - rx, -(sz - rz)).to_f32()
+                    let diff = cur - row.last_azimuth
+                    if diff < 0.0f32 { diff = -diff }
+                    if diff > S8_WAYPOINT_AZIMUTH_STEP {
+                        let nr = S8WaypointConn {
+                            source_eid: row.source_eid,
+                            uuid_most: row.uuid_most,
+                            uuid_least: row.uuid_least,
+                            kind: row.kind,
+                            last_x: row.last_x,
+                            last_y: row.last_y,
+                            last_z: row.last_z,
+                            last_azimuth: cur,
+                        }
+                        s8_waypoint_send(
+                            mut srv, conn_raw, xb_proto.WAYPOINT_OP_UPDATE,
+                            nr.uuid_most, nr.uuid_least, nr.source_eid,
+                            nr.kind, 0, 0, 0, cur,
+                        )
+                        new_rows.push(nr)
+                    } else {
+                        new_rows.push(row)
+                    }
+                    continue
+                }
+            } else if row.kind == xb_proto.WAYPOINT_KIND_VEC3I && !really_far && chunk_vis {
+                let diff = (row.last_x - sbc_x).abs() + (row.last_y - sbc_y).abs() + (row.last_z - sbc_z).abs()
+                {
+                    if diff > 0i32 {
+                        let nr = S8WaypointConn {
+                            source_eid: row.source_eid,
+                            uuid_most: row.uuid_most,
+                            uuid_least: row.uuid_least,
+                            kind: row.kind,
+                            last_x: sbc_x,
+                            last_y: sbc_y,
+                            last_z: sbc_z,
+                            last_azimuth: row.last_azimuth,
+                        }
+                        s8_waypoint_send(
+                            mut srv, conn_raw, xb_proto.WAYPOINT_OP_UPDATE,
+                            nr.uuid_most, nr.uuid_least, nr.source_eid,
+                            nr.kind, sbc_x, sbc_y, sbc_z, 0.0f32,
+                        )
+                        new_rows.push(nr)
+                    } else {
+                        new_rows.push(row)
+                    }
+                    continue
+                }
+            } else if row.kind == xb_proto.WAYPOINT_KIND_CHUNK && !really_far && !chunk_vis {
+                let ddx = (row.last_x - scx).abs()
+                let ddz = (row.last_z - scz).abs()
+                let diff = if ddx > ddz { ddx } else { ddz }
+                let last_vis = s8_chunk_visible(rx, rz, view_dist, row.last_x, row.last_z)
+                if diff <= 1i32 && !last_vis {
+                    if diff > 0i32 {
+                        let nr = S8WaypointConn {
+                            source_eid: row.source_eid,
+                            uuid_most: row.uuid_most,
+                            uuid_least: row.uuid_least,
+                            kind: row.kind,
+                            last_x: scx,
+                            last_y: 0i32,
+                            last_z: scz,
+                            last_azimuth: row.last_azimuth,
+                        }
+                        s8_waypoint_send(
+                            mut srv, conn_raw, xb_proto.WAYPOINT_OP_UPDATE,
+                            nr.uuid_most, nr.uuid_least, nr.source_eid,
+                            nr.kind, scx, 0, scz, 0.0f32,
+                        )
+                        new_rows.push(nr)
+                    } else {
+                        new_rows.push(row)
+                    }
+                    continue
+                }
+            }
+            // Fall through: re-track with the desired representation.
+            let nr = s8_waypoint_desired_row(seid, s_uuid_hi, s_uuid_lo, sx, sy, sz, rx, rz, really_far, chunk_vis, sbc_x, sbc_y, sbc_z, scx, scz)
+            s8_waypoint_send(
+                mut srv, conn_raw, xb_proto.WAYPOINT_OP_TRACK,
+                nr.uuid_most, nr.uuid_least, nr.source_eid,
+                nr.kind, nr.last_x, nr.last_y, nr.last_z, nr.last_azimuth,
+            )
+            new_rows.push(nr)
+        } else {
+            let nr = s8_waypoint_desired_row(seid, s_uuid_hi, s_uuid_lo, sx, sy, sz, rx, rz, really_far, chunk_vis, sbc_x, sbc_y, sbc_z, scx, scz)
+            s8_waypoint_send(
+                mut srv, conn_raw, xb_proto.WAYPOINT_OP_TRACK,
+                nr.uuid_most, nr.uuid_least, nr.source_eid,
+                nr.kind, nr.last_x, nr.last_y, nr.last_z, nr.last_azimuth,
+            )
+            new_rows.push(nr)
+        }
+    }
+    // Rows whose source vanished (or was ignored): untrack.
+    for ri in 0..old_rows.len() {
+        if !matched[ri] {
+            let r = old_rows[ri]
+            s8_waypoint_send(
+                mut srv, conn_raw, xb_proto.WAYPOINT_OP_UNTRACK,
+                r.uuid_most, r.uuid_least, r.source_eid,
+                xb_proto.WAYPOINT_KIND_EMPTY, 0, 0, 0, 0.0f32,
+            )
+        }
+    }
+    if !new_rows.is_empty() {
+        srv.stage8.waypoint_rows.insert(receiver_eid, move new_rows)
+    }
+    srv.stage8.conn_ids_buf = move conns
+}
+
+priv fn s8_waypoint_desired_row(
+    source_eid: i32,
+    uuid_hi: u64,
+    uuid_lo: u64,
+    sx: f64,
+    sy: f64,
+    sz: f64,
+    rx: f64,
+    rz: f64,
+    really_far: bool,
+    chunk_vis: bool,
+    bx: i32,
+    by: i32,
+    bz: i32,
+    cx: i32,
+    cz: i32,
+) -> S8WaypointConn {
+    if really_far {
+        let az = s8_atan2(sx - rx, -(sz - rz)).to_f32()
+        return S8WaypointConn {
+            source_eid,
+            uuid_most: uuid_hi,
+            uuid_least: uuid_lo,
+            kind: xb_proto.WAYPOINT_KIND_AZIMUTH,
+            last_x: 0i32,
+            last_y: 0i32,
+            last_z: 0i32,
+            last_azimuth: az,
+        }
+    }
+    if !chunk_vis {
+        return S8WaypointConn {
+            source_eid,
+            uuid_most: uuid_hi,
+            uuid_least: uuid_lo,
+            kind: xb_proto.WAYPOINT_KIND_CHUNK,
+            last_x: cx,
+            last_y: 0i32,
+            last_z: cz,
+            last_azimuth: 0.0f32,
+        }
+    }
+    S8WaypointConn {
+        source_eid,
+        uuid_most: uuid_hi,
+        uuid_least: uuid_lo,
+        kind: xb_proto.WAYPOINT_KIND_VEC3I,
+        last_x: bx,
+        last_y: by,
+        last_z: bz,
+        last_azimuth: 0.0f32,
+    }
+}
+
+/// Join hook for waypoint receive/transmit sync (also records the conn -> entity mapping).
+pub fn s8_on_session_joined(
+    mut srv: ServerState,
+    conn_raw: u64,
+) needs { xb_net.NetTransport } {
+    let eid: i32 = 0
+    let jx: i32 = 0
+    let jy: i32 = 0
+    let jz: i32 = 0
+    let have = false
+    if srv.sessions.get_view(conn_raw) is .Some(s) {
+        eid = s.entity_id
+        jx = xb_math.floor_f64(s.x)
+        jy = xb_math.floor_f64(s.y)
+        jz = xb_math.floor_f64(s.z)
+        have = true
+    }
+    if !have {
+        return
+    }
+    srv.stage8.conn_entity.insert(conn_raw, eid)
+    srv.stage8.waypoint_last_pos.insert(eid, (jx, jy, jz))
+    if !srv.stage8.waypoint_rows.contains(eid) {
+        let empty: Vec<S8WaypointConn> = []
+        srv.stage8.waypoint_rows.insert(eid, move empty)
+    }
+    s8_waypoint_eval_receiver(mut srv, conn_raw, eid)
+    s8_finish_pending_root_mount(mut srv, conn_raw, eid)
+    // Existing receivers pick up the new source.
+    let conns = s8_take_conn_ids(mut srv)
+    let others: Vec<u64> = Vec.with_capacity(conns.len())
+    for i in 0..conns.len() {
+        if conns[i] != conn_raw {
+            others.push(conns[i])
+        }
+    }
+    srv.stage8.conn_ids_buf = move conns
+    for i in 0..others.len() {
+        let oc = others[i]
+        let oeid: i32 = 0
+        let ok = false
+        if srv.sessions.get_view(oc) is .Some(os) {
+            oeid = os.entity_id
+            ok = true
+        }
+        if ok {
+            s8_waypoint_eval_receiver(mut srv, oc, oeid)
+        }
+    }
+}
+
+priv fn s8_waypoint_remove_player(
+    mut srv: ServerState,
+    peid: i32,
+) needs { xb_net.NetTransport } {
+    if srv.stage8.waypoint_rows.remove(peid) is .Some(rows) {
+        if find_conn_by_entity_id(srv, peid) is .Some(pc) {
+            for i in 0..rows.len() {
+                let r = rows[i]
+                s8_waypoint_send(
+                    mut srv, pc, xb_proto.WAYPOINT_OP_UNTRACK,
+                    r.uuid_most, r.uuid_least, r.source_eid,
+                    xb_proto.WAYPOINT_KIND_EMPTY, 0, 0, 0, 0.0f32,
+                )
+            }
+        }
+    }
+    let keys: Vec<i32> = []
+    let rkeys = srv.stage8.waypoint_rows.keys_view()
+    for i in 0..rkeys.len() {
+        keys.push(rkeys[i])
+    }
+    for ki in 0..keys.len() {
+        let recv_eid = keys[ki]
+        let rows_opt = srv.stage8.waypoint_rows.remove(recv_eid)
+        if rows_opt is .Some(rows) {
+            let kept: Vec<S8WaypointConn> = []
+            for i in 0..rows.len() {
+                let r = rows[i]
+                if r.source_eid == peid {
+                    if find_conn_by_entity_id(srv, recv_eid) is .Some(rc) {
+                        s8_waypoint_send(
+                            mut srv, rc, xb_proto.WAYPOINT_OP_UNTRACK,
+                            r.uuid_most, r.uuid_least, r.source_eid,
+                            xb_proto.WAYPOINT_KIND_EMPTY, 0, 0, 0, 0.0f32,
+                        )
+                    }
+                } else {
+                    kept.push(r)
+                }
+            }
+            if !kept.is_empty() {
+                srv.stage8.waypoint_rows.insert(recv_eid, move kept)
+            }
+        }
+    }
+    let _ = srv.stage8.waypoint_last_pos.remove(peid)
+    let _ = srv.stage8.waypoint_dirty.remove(peid)
+}
+
+priv fn s8_waypoint_resend_receiver(
+    mut srv: ServerState,
+    conn_raw: u64,
+    receiver_eid: i32,
+) needs { xb_net.NetTransport } {
+    if srv.stage8.waypoint_rows.get_view(receiver_eid) is .Some(rows) {
+        for i in 0..rows.len() {
+            let r = rows[i]
+            s8_waypoint_send(
+                mut srv,
+                conn_raw,
+                xb_proto.WAYPOINT_OP_UPDATE,
+                r.uuid_most,
+                r.uuid_least,
+                r.source_eid,
+                r.kind,
+                r.last_x,
+                r.last_y,
+                r.last_z,
+                r.last_azimuth,
+            )
+        }
+    }
+}
+
+/// Immediately removes all live waypoint connections when disabled or re-evaluates
+/// every connected receiver across all worlds when enabled (including stationary ones).
+pub fn s8_sync_locator_bar(mut srv: ServerState, enabled: bool) needs { xb_net.NetTransport } {
+    if !enabled {
+        let rkeys: Vec<i32> = Vec.with_capacity(srv.stage8.waypoint_rows.len())
+        {
+            let kv = srv.stage8.waypoint_rows.keys_view()
+            for i in 0..kv.len() {
+                rkeys.push(kv[i])
+            }
+        }
+        for ki in 0..rkeys.len() {
+            let recv_eid = rkeys[ki]
+            if srv.stage8.waypoint_rows.remove(recv_eid) is .Some(old_rows) {
+                if find_conn_by_entity_id(srv, recv_eid) is .Some(rc) {
+                    if srv.play_conns.contains(rc) {
+                        for i in 0..old_rows.len() {
+                            let r = old_rows[i]
+                            s8_waypoint_send(
+                                mut srv,
+                                rc,
+                                xb_proto.WAYPOINT_OP_UNTRACK,
+                                r.uuid_most,
+                                r.uuid_least,
+                                r.source_eid,
+                                xb_proto.WAYPOINT_KIND_EMPTY,
+                                0,
+                                0,
+                                0,
+                                0.0f32,
+                            )
+                        }
+                    }
+                }
+            }
+        }
+        srv.stage8.waypoint_dirty.clear()
+        srv.stage8.waypoint_last_pos.clear()
+        return
+    }
+    let conns = snapshot_play_conns(srv)
+    let live_eids: Set<i32> = Set.new()
+    for i in 0..conns.len() {
+        let cid = conns[i]
+        let eid: i32 = 0
+        let bx: i32 = 0
+        let by: i32 = 0
+        let bz: i32 = 0
+        let ok = false
+        if srv.sessions.get_view(cid) is .Some(s) {
+            eid = s.entity_id
+            bx = xb_math.floor_f64(s.x)
+            by = xb_math.floor_f64(s.y)
+            bz = xb_math.floor_f64(s.z)
+            ok = true
+        }
+        if !ok {
+            continue
+        }
+        let _ = live_eids.insert(eid)
+        srv.stage8.conn_entity.insert(cid, eid)
+        srv.stage8.waypoint_last_pos.insert(eid, (bx, by, bz))
+        let _ = srv.stage8.waypoint_dirty.remove(eid)
+        s8_waypoint_eval_receiver(mut srv, cid, eid)
+    }
+    let stale_keys: Vec<i32> = []
+    {
+        let kv = srv.stage8.waypoint_rows.keys_view()
+        for i in 0..kv.len() {
+            if !live_eids.contains(kv[i]) {
+                stale_keys.push(kv[i])
+            }
+        }
+    }
+    for ki in 0..stale_keys.len() {
+        let _ = srv.stage8.waypoint_rows.remove(stale_keys[ki])
+        let _ = srv.stage8.waypoint_last_pos.remove(stale_keys[ki])
+        let _ = srv.stage8.waypoint_dirty.remove(stale_keys[ki])
+    }
+}
+
+priv fn s8_tick_waypoints(mut srv: ServerState) needs { xb_net.NetTransport } {
+    if srv.play_conns.is_empty() {
+        return
+    }
+    if !srv.stage7.gamerules.locator_bar && srv.stage8.waypoint_rows.is_empty() && srv.stage8.waypoint_dirty.len() == 0u64 {
+        return
+    }
+    let conns = std.mem.replace(mut srv.stage8.waypoint_conns_buf, [])
+    conns.clear()
+    {
+        let pv = srv.play_conns.items_view()
+        for i in 0..pv.len() {
+            conns.push(pv[i])
+        }
+    }
+    let moved_sources: Vec<i32> = []
+    for i in 0..conns.len() {
+        let cid = conns[i]
+        let eid: i32 = 0
+        let bx: i32 = 0
+        let by: i32 = 0
+        let bz: i32 = 0
+        let ok = false
+        if srv.sessions.get_view(cid) is .Some(s) {
+            eid = s.entity_id
+            bx = xb_math.floor_f64(s.x)
+            by = xb_math.floor_f64(s.y)
+            bz = xb_math.floor_f64(s.z)
+            ok = true
+        }
+        if !ok {
+            continue
+        }
+        if srv.stage8.conn_entity.lookup(cid) != .Some(eid) {
+            srv.stage8.conn_entity.insert(cid, eid)
+        }
+        let changed = false
+        match srv.stage8.waypoint_last_pos.lookup(eid) {
+            .Some((lx, ly, lz)) => {
+                if lx != bx || ly != by || lz != bz {
+                    changed = true
+                }
+            },
+            .None => changed = true,
+        }
+        if changed {
+            srv.stage8.waypoint_last_pos.insert(eid, (bx, by, bz))
+            moved_sources.push(eid)
+        }
+    }
+    if !moved_sources.is_empty() {
+        for i in 0..conns.len() {
+            if srv.sessions.get_view(conns[i]) is .Some(s) {
+                if !moved_sources.contains(s.entity_id) {
+                    let _ = srv.stage8.waypoint_dirty.insert(s.entity_id)
+                }
+            }
+        }
+    }
+    if srv.stage8.waypoint_dirty.len() == 0u64 {
+        conns.clear()
+        srv.stage8.waypoint_conns_buf = move conns
+        return
+    }
+    let dirty: Vec<i32> = []
+    let dv = srv.stage8.waypoint_dirty.items_view()
+    for i in 0..dv.len() {
+        dirty.push(dv[i])
+    }
+    conns.clear()
+    srv.stage8.waypoint_conns_buf = move conns
+    for i in 0..dirty.len() {
+        let eid = dirty[i]
+        let _ = srv.stage8.waypoint_dirty.remove(eid)
+        if find_conn_by_entity_id(srv, eid) is .Some(c) {
+            s8_waypoint_eval_receiver(mut srv, c, eid)
+        }
+    }
+}

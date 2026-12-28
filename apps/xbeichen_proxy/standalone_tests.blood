@@ -1,0 +1,239 @@
+/// Package-local tests for the standalone `BEICHEN_STANDALONE_*` handshake
+/// validation contract (all-or-none env, bind/backend/key mismatches, online
+/// mode requirement, secret non-leakage, and valid local/online topologies).
+namespace xbeichen_proxy
+
+priv fn make_standalone_cfg(bind: str, backend: str, online: bool, secret: str) -> xb_proxy_core.Config {
+    let cfg = xb_proxy_core.Config.defaults()
+    cfg.bind = bind.clone()
+    cfg.backend = backend.clone()
+    cfg.server_name = "standalone"
+    cfg.backends.insert("standalone", backend.clone())
+    cfg.try_order.push("standalone")
+    cfg.online_mode = online
+    cfg.forwarding_mode = "modern"
+    cfg.secret = secret.clone()
+    cfg.secret_file = "forwarding.secret"
+    cfg
+}
+
+priv fn make_standalone_env(bind: str, backend: str, secret_file: str, online: str) -> StandaloneEnv {
+    StandaloneEnv {
+        bind: bind.clone(),
+        backend: backend.clone(),
+        secret_file: secret_file.clone(),
+        online: online.clone(),
+    }
+}
+
+test "classify_standalone_env enforces all-or-none and rejects empty or control values" {
+    assert classify_standalone_env(.None, .None, .None, .None) is .Ok(.None)
+
+    assert classify_standalone_env(.Some("127.0.0.1:25565"), .None, .None, .None) is .Err(_)
+    assert classify_standalone_env(.None, .Some("127.0.0.1:25566"), .None, .None) is .Err(_)
+    assert classify_standalone_env(.None, .None, .Some("forwarding.secret"), .None) is .Err(_)
+    assert classify_standalone_env(.None, .None, .None, .Some("true")) is .Err(_)
+
+    let .Err(miss_one) = classify_standalone_env(
+        .Some("127.0.0.1:25565"),
+        .Some("127.0.0.1:25566"),
+        .Some("forwarding.secret"),
+        .None,
+    ) else {
+        assert false
+        return
+    }
+    assert miss_one.contains("BEICHEN_STANDALONE_ONLINE")
+
+    assert classify_standalone_env(.Some(""), .Some("127.0.0.1:25566"), .Some("forwarding.secret"), .Some("true")) is .Err(_)
+    assert classify_standalone_env(.Some("127.0.0.1:25565"), .Some("   "), .Some("forwarding.secret"), .Some("true")) is .Err(_)
+    assert classify_standalone_env(.Some("127.0.0.1:25565"), .Some("127.0.0.1:25566"), .Some("dir/"), .Some("true")) is .Err(_)
+    assert classify_standalone_env(.Some("127.0.0.1:25565"), .Some("127.0.0.1:25566"), .Some("bad\npath"), .Some("true")) is .Err(_)
+    assert classify_standalone_env(.Some("127.0.0.1:25565"), .Some("127.0.0.1:25566"), .Some("forwarding.secret"), .Some(" ")) is .Err(_)
+
+    let .Ok(.Some(env)) = classify_standalone_env(
+        .Some(" 127.0.0.1:25565 "),
+        .Some(" 127.0.0.1:25566 "),
+        .Some("/tmp/my dir/forwarding.secret"),
+        .Some(" false "),
+    ) else {
+        assert false
+        return
+    }
+    assert env.bind == "127.0.0.1:25565"
+    assert env.backend == "127.0.0.1:25566"
+    assert env.secret_file == "/tmp/my dir/forwarding.secret"
+    assert env.online == "false"
+}
+
+test "validate_standalone_config accepts valid local offline and online topologies" {
+    provide { std.sys.MemFs } {
+        let key = "0123456789abcdef0123456789abcdef"
+        std.sys.write_text("forwarding.secret", "$key\r\n")?
+
+        let local_cfg = make_standalone_cfg("127.0.0.1:25565", "127.0.0.1:25566", false, key)
+        let local_env = make_standalone_env("127.0.0.1:25565", "127.0.0.1:25566", "forwarding.secret", "false")
+        assert validate_standalone_config(local_cfg, local_env) is .Ok(())
+
+        let v6_cfg = make_standalone_cfg("[::1]:25565", "[0:0:0:0:0:0:0:1]:25566", false, key)
+        let v6_env = make_standalone_env("[0:0:0:0:0:0:0:1]:25565", "[::1]:25566", "forwarding.secret", "false")
+        assert validate_standalone_config(v6_cfg, v6_env) is .Ok(())
+
+        let localhost_cfg = make_standalone_cfg("127.0.0.1:25565", "localhost:25566", true, key)
+        let localhost_env = make_standalone_env("127.0.0.1:25565", "LOCALHOST.:25566", "forwarding.secret", "true")
+        assert validate_standalone_config(localhost_cfg, localhost_env) is .Ok(())
+
+        let pub_v4_cfg = make_standalone_cfg("0.0.0.0:25565", "127.0.0.1:25566", true, key)
+        let pub_v4_env = make_standalone_env("0.0.0.0:25565", "127.0.0.1:25566", "forwarding.secret", "true")
+        assert validate_standalone_config(pub_v4_cfg, pub_v4_env) is .Ok(())
+
+        let pub_v6_cfg = make_standalone_cfg("[::]:25565", "[::1]:25566", true, key)
+        let pub_v6_env = make_standalone_env("[::]:25565", "[::1]:25566", "forwarding.secret", "true")
+        assert validate_standalone_config(pub_v6_cfg, pub_v6_env) is .Ok(())
+    }
+}
+
+test "validate_standalone_config rejects mismatched backend, bind, non-loopback backend, and self-loop" {
+    provide { std.sys.MemFs } {
+        let key = "0123456789abcdef0123456789abcdef"
+        std.sys.write_text("forwarding.secret", "$key\n")?
+
+        let mismatch_cfg = make_standalone_cfg("127.0.0.1:25565", "127.0.0.1:25567", true, key)
+        let base_env = make_standalone_env("127.0.0.1:25565", "127.0.0.1:25566", "forwarding.secret", "true")
+        assert validate_standalone_config(mismatch_cfg, base_env) is .Err(_)
+
+        let extra_cfg = make_standalone_cfg("127.0.0.1:25565", "127.0.0.1:25566", true, key)
+        extra_cfg.backends.insert("other", "127.0.0.1:25567")
+        assert validate_standalone_config(extra_cfg, base_env) is .Err(_)
+
+        let bind_cfg = make_standalone_cfg("127.0.0.1:25577", "127.0.0.1:25566", true, key)
+        assert validate_standalone_config(bind_cfg, base_env) is .Err(_)
+
+        let non_loop_addrs: Vec<str> = [
+            "192.0.2.10:25566",
+            "0.0.0.0:25566",
+            "[::ffff:127.0.0.1]:25566",
+            "backend.example.test:25566",
+            "127.0.0.1:0",
+        ]
+        for i in 0u64..non_loop_addrs.len() {
+            let addr = non_loop_addrs[i]
+            let cfg = make_standalone_cfg("127.0.0.1:25565", addr, true, key)
+            let env = make_standalone_env("127.0.0.1:25565", addr, "forwarding.secret", "true")
+            assert validate_standalone_config(cfg, env) is .Err(_)
+        }
+
+        let loop_v4_cfg = make_standalone_cfg("0.0.0.0:25566", "127.0.0.1:25566", true, key)
+        let loop_v4_env = make_standalone_env("0.0.0.0:25566", "127.0.0.1:25566", "forwarding.secret", "true")
+        assert validate_standalone_config(loop_v4_cfg, loop_v4_env) is .Err(_)
+
+        let loop_v6_cfg = make_standalone_cfg("[::]:25566", "127.0.0.1:25566", true, key)
+        let loop_v6_env = make_standalone_env("[::]:25566", "127.0.0.1:25566", "forwarding.secret", "true")
+        assert validate_standalone_config(loop_v6_cfg, loop_v6_env) is .Err(_)
+
+        let loop_local_cfg = make_standalone_cfg("127.0.0.1:25566", "localhost:25566", true, key)
+        let loop_local_env = make_standalone_env("127.0.0.1:25566", "localhost:25566", "forwarding.secret", "true")
+        assert validate_standalone_config(loop_local_cfg, loop_local_env) is .Err(_)
+
+        let host_bind_cfg = make_standalone_cfg("localhost:25565", "127.0.0.1:25566", true, key)
+        let host_bind_env = make_standalone_env("localhost:25565", "127.0.0.1:25566", "forwarding.secret", "true")
+        assert validate_standalone_config(host_bind_cfg, host_bind_env) is .Err(_)
+    }
+}
+
+test "validate_standalone_config rejects mismatched or invalid keys without leaking secrets" {
+    provide { std.sys.MemFs } {
+        let cfg_key = "CFG_SECRET_SENTINEL_12345678"
+        let env_key = "ENV_SECRET_SENTINEL_87654321"
+        std.sys.write_text("expected.secret", "$env_key\n")?
+
+        let cfg = make_standalone_cfg("127.0.0.1:25565", "127.0.0.1:25566", true, cfg_key)
+        let mismatch_env = make_standalone_env("127.0.0.1:25565", "127.0.0.1:25566", "expected.secret", "true")
+        let .Err(mismatch_err) = validate_standalone_config(cfg, mismatch_env) else {
+            assert false
+            return
+        }
+        assert !mismatch_err.contains(cfg_key) && !mismatch_err.contains(env_key)
+
+        // Trailing space is a key byte and must not be stripped away.
+        std.sys.write_text("space.secret", "$cfg_key \n")?
+        let space_env = make_standalone_env("127.0.0.1:25565", "127.0.0.1:25566", "space.secret", "true")
+        let .Err(space_err) = validate_standalone_config(cfg, space_env) else {
+            assert false
+            return
+        }
+        assert !space_err.contains(cfg_key)
+
+        let missing_env = make_standalone_env("127.0.0.1:25565", "127.0.0.1:25566", "missing.secret", "true")
+        assert validate_standalone_config(cfg, missing_env) is .Err(_)
+
+        let dir_env = make_standalone_env("127.0.0.1:25565", "127.0.0.1:25566", "secrets/", "true")
+        assert validate_standalone_config(cfg, dir_env) is .Err(_)
+
+        std.sys.write_text("short.secret", "0123456789abcde\n")?
+        let short_cfg = make_standalone_cfg("127.0.0.1:25565", "127.0.0.1:25566", true, "0123456789abcde")
+        let short_env = make_standalone_env("127.0.0.1:25565", "127.0.0.1:25566", "short.secret", "true")
+        let .Err(short_err) = validate_standalone_config(short_cfg, short_env) else {
+            assert false
+            return
+        }
+        assert !short_err.contains("0123456789abcde")
+
+        std.sys.write_text("placeholder.secret", "__SET_ON_DEPLOY__\n")?
+        let ph_cfg = make_standalone_cfg("127.0.0.1:25565", "127.0.0.1:25566", true, "__SET_ON_DEPLOY__")
+        let ph_env = make_standalone_env("127.0.0.1:25565", "127.0.0.1:25566", "placeholder.secret", "true")
+        assert validate_standalone_config(ph_cfg, ph_env) is .Err(_)
+
+        let big_len = xb_proxy_core.MAX_SECRET_FILE_BYTES + 1u64
+        let big = std.bytes.Bytes.with_capacity(big_len)
+        for _i in 0u64..big_len {
+            big.push_byte('a')
+        }
+        std.sys.Fs.write("oversized.secret", std.bytes.Bytes.into_vec(move big))?
+        let big_env = make_standalone_env("127.0.0.1:25565", "127.0.0.1:25566", "oversized.secret", "true")
+        let .Err(big_err) = validate_standalone_config(cfg, big_env) else {
+            assert false
+            return
+        }
+        assert !big_err.contains(cfg_key)
+
+        let none_fwd_cfg = make_standalone_cfg("127.0.0.1:25565", "127.0.0.1:25566", true, env_key)
+        none_fwd_cfg.forwarding_mode = "none"
+        assert validate_standalone_config(none_fwd_cfg, mismatch_env) is .Err(_)
+
+        let bridge_err_cfg = make_standalone_cfg("127.0.0.1:25565", "127.0.0.1:25566", true, env_key)
+        bridge_err_cfg.legacy_bridge_error = "unsupported legacy bridge"
+        assert validate_standalone_config(bridge_err_cfg, mismatch_env) is .Err(_)
+    }
+}
+
+test "validate_standalone_config enforces online requirement and online flag match" {
+    provide { std.sys.MemFs } {
+        let key = "0123456789abcdef0123456789abcdef"
+        std.sys.write_text("forwarding.secret", "$key\n")?
+
+        let non_loop_binds: Vec<str> = [
+            "0.0.0.0:25565",
+            "[::]:25565",
+            "192.0.2.1:25565",
+            "[::ffff:127.0.0.1]:25565",
+        ]
+        for i in 0u64..non_loop_binds.len() {
+            let b = non_loop_binds[i]
+            let cfg = make_standalone_cfg(b, "127.0.0.1:25566", false, key)
+            let env = make_standalone_env(b, "127.0.0.1:25566", "forwarding.secret", "false")
+            assert validate_standalone_config(cfg, env) is .Err(_)
+        }
+
+        let online_cfg = make_standalone_cfg("127.0.0.1:25565", "127.0.0.1:25566", true, key)
+        let mismatch_off_env = make_standalone_env("127.0.0.1:25565", "127.0.0.1:25566", "forwarding.secret", "false")
+        assert validate_standalone_config(online_cfg, mismatch_off_env) is .Err(_)
+
+        let offline_cfg = make_standalone_cfg("127.0.0.1:25565", "127.0.0.1:25566", false, key)
+        let mismatch_on_env = make_standalone_env("127.0.0.1:25565", "127.0.0.1:25566", "forwarding.secret", "true")
+        assert validate_standalone_config(offline_cfg, mismatch_on_env) is .Err(_)
+
+        let bad_bool_env = make_standalone_env("127.0.0.1:25565", "127.0.0.1:25566", "forwarding.secret", "maybe")
+        assert validate_standalone_config(online_cfg, bad_bool_env) is .Err(_)
+    }
+}

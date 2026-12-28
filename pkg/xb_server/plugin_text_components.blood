@@ -1,0 +1,138 @@
+/// Pure helpers for plugin HUD text components, opt-in rich markup detection,
+/// sidebar row splitting, and optional structured objective identity prefixes.
+///
+/// Unmarked strings remain literal text everywhere on the wire. Only strings
+/// prefixed with `U+001E` + `"xb:"` are parsed as rich markup via
+/// `xb_proto.styled_text_nbt`. Scoreboard titles may optionally carry a leading
+/// `U+001E` + `"xb:objective=<safeid>;"` prefix (1..=16 ASCII `[A-Za-z0-9_.+-]`)
+/// directly before the title text; invalid or oversized prefixes are left intact.
+namespace xb_server
+
+priv const PLUGIN_HUD_MARKER_BYTE: u8 = 30u8
+priv const PLUGIN_SIDEBAR_DEFAULT_OBJECTIVE: str = "xb_sb"
+priv const PLUGIN_SIDEBAR_OBJ_PREFIX: str = "xb:objective="
+priv const PLUGIN_SIDEBAR_OBJ_PREFIX_LEN: u64 = 14u64
+priv const PLUGIN_SIDEBAR_MAX_OBJ_LEN: u64 = 16u64
+priv const PLUGIN_SIDEBAR_MAX_LINES: u64 = 15u64
+
+priv fn plugin_has_rich_marker(s: str) -> bool {
+    s.len() >= 4u64
+        && s.byte(0u64) == PLUGIN_HUD_MARKER_BYTE
+        && s.byte(1u64) == 120u8
+        && s.byte(2u64) == 98u8
+        && s.byte(3u64) == 58u8
+}
+
+priv fn plugin_is_empty_hud_text(s: str) -> bool {
+    s.is_empty() || (s.len() == 4u64 && plugin_has_rich_marker(s))
+}
+
+priv fn plugin_is_blank_rendered_hud_text(s: str) -> bool {
+    if plugin_is_empty_hud_text(s) {
+        return true
+    }
+    match plugin_text_component_nbt(s) {
+        .String(txt) => txt.is_empty(),
+        _ => false,
+    }
+}
+
+priv fn plugin_text_component_eq(a: str, b: str) -> bool {
+    if a == b {
+        return true
+    }
+    xb_nbt.eq_tag(plugin_text_component_nbt(a), plugin_text_component_nbt(b))
+}
+
+priv fn plugin_is_safe_objective_byte(b: u8) -> bool {
+    (b >= 97u8 && b <= 122u8)
+        || (b >= 65u8 && b <= 90u8)
+        || (b >= 48u8 && b <= 57u8)
+        || b == 95u8
+        || b == 45u8
+        || b == 46u8
+        || b == 43u8
+}
+
+priv fn plugin_prepend_rich_marker(body: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(4u64 + body.len())
+    out.push_byte(PLUGIN_HUD_MARKER_BYTE)
+    out.push_str("xb:")
+    out.push_str(body)
+    out.into_str_lossy()
+}
+
+priv fn plugin_has_objective_prefix(raw: str) -> bool {
+    if raw.len() < PLUGIN_SIDEBAR_OBJ_PREFIX_LEN + 2u64 {
+        return false
+    }
+    if raw.byte(0u64) != PLUGIN_HUD_MARKER_BYTE {
+        return false
+    }
+    let plen = PLUGIN_SIDEBAR_OBJ_PREFIX.len()
+    for i in 0u64..plen {
+        if raw.byte(1u64 + i) != PLUGIN_SIDEBAR_OBJ_PREFIX.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
+/// Extracts an optional `U+001E xb:objective=<safeid>;` prefix from a sidebar
+/// title. Returns `(objective_id, title_text_for_nbt)` and only strips the
+/// prefix when `<safeid>` is 1..=16 ASCII `[A-Za-z0-9_.+-]` characters.
+/// Accepts both `\x1exb:objective=<id>;\x1exb:<markup>` and
+/// `\x1exb:objective=<id>;<markup>`.
+priv fn plugin_split_sidebar_objective(raw_title: str) -> (str, str) {
+    if !plugin_has_objective_prefix(raw_title) {
+        return (PLUGIN_SIDEBAR_DEFAULT_OBJECTIVE, raw_title.clone())
+    }
+    let n = raw_title.len()
+    let max_scan = PLUGIN_SIDEBAR_OBJ_PREFIX_LEN + PLUGIN_SIDEBAR_MAX_OBJ_LEN + 1u64
+    let limit = if n < max_scan { n } else { max_scan }
+    let semi_opt: Option<u64> = loop (i: u64 = PLUGIN_SIDEBAR_OBJ_PREFIX_LEN) {
+        if i >= limit { break .None }
+        if raw_title.byte(i) == 59u8 { break .Some(i) }
+        continue(i + 1u64)
+    }
+    let .Some(semi) = semi_opt else {
+        return (PLUGIN_SIDEBAR_DEFAULT_OBJECTIVE, raw_title.clone())
+    }
+    if semi == PLUGIN_SIDEBAR_OBJ_PREFIX_LEN {
+        return (PLUGIN_SIDEBAR_DEFAULT_OBJECTIVE, raw_title.clone())
+    }
+    for i in PLUGIN_SIDEBAR_OBJ_PREFIX_LEN..semi {
+        if !plugin_is_safe_objective_byte(raw_title.byte(i)) {
+            return (PLUGIN_SIDEBAR_DEFAULT_OBJECTIVE, raw_title.clone())
+        }
+    }
+    let obj_id = raw_title[PLUGIN_SIDEBAR_OBJ_PREFIX_LEN..semi].clone()
+    let rest = raw_title[(semi + 1u64)..n].clone()
+    if rest.is_empty() || plugin_has_rich_marker(rest) {
+        return (move obj_id, move rest)
+    }
+    (move obj_id, plugin_prepend_rich_marker(rest))
+}
+
+/// Splits a sidebar row on the first ASCII TAB into `(label, optional_value)`.
+/// An empty or marker-only value half yields `.None` (`NumberFormat::Blank`).
+priv fn plugin_split_sidebar_line(raw: str) -> (str, Option<str>) {
+    let n = raw.len()
+    for i in 0u64..n {
+        if raw.byte(i) == 9u8 {
+            let label = raw[0u64..i].clone()
+            let val = raw[(i + 1u64)..n].clone()
+            if plugin_is_blank_rendered_hud_text(val) {
+                return (move label, .None)
+            }
+            return (move label, .Some(move val))
+        }
+    }
+    (raw.clone(), .None)
+}
+
+/// Converts plugin HUD text into a protocol 779 NBT text component.
+/// Unmarked strings stay literal `.String`; `U+001E xb:` strings parse as rich markup.
+priv fn plugin_text_component_nbt(text: str) -> xb_nbt.NbtTag {
+    xb_proto.styled_text_nbt(text)
+}

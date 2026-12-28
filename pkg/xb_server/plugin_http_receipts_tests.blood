@@ -1,0 +1,351 @@
+/// Deterministic in-memory unit tests for `plugin_http_receipts.blood` and
+/// tracked FIFO correlation in `plugin_runtime_actions.blood`.
+/// Uses no real network endpoints or external calls.
+namespace xb_server
+
+priv struct HttpMockState {
+    next_lib: u64,
+    next_fn: u64,
+    kv_by_plugin: Map<str, Map<str, str>>,
+    persisted_by_plugin: Map<str, Map<str, str>>,
+}
+
+priv fn HttpMockState.new() -> HttpMockState {
+    HttpMockState {
+        next_lib: 200u64,
+        next_fn: 600u64,
+        kv_by_plugin: Map.new(),
+        persisted_by_plugin: Map.new(),
+    }
+}
+
+priv layer HotLoader.HttpMock(
+    st: std.sync.Shared<std.sync.Mutex<HttpMockState>>,
+): xb_plugins.HotLoader {
+    fn open(_path: str) -> u64 {
+        std.sync.Shared.with_mutex(st) { mut s =>
+            let h = s.next_lib
+            s.next_lib += 1u64
+            h
+        }
+    }
+    fn abi_version(_lib: u64) -> u32 { xb_api.HOT_ABI_VERSION }
+    fn resolve_on_event(_lib: u64) -> u64 {
+        std.sync.Shared.with_mutex(st) { mut s =>
+            let f = s.next_fn
+            s.next_fn += 1u64
+            f
+        }
+    }
+    fn invoke_on_event(_fn_ptr: u64, ctx_handle: u64) -> i32 {
+        let (pname, ekind, kv_copy, pers_copy) = std.hot.with_box<xb_api.HotPluginContext, (str, u32, Map<str, str>, Map<str, str>)>(ctx_handle) { ctx =>
+            let kv_snap: Map<str, str> = Map.new()
+            let kv_keys = ctx.kv.keys_view()
+            for i in 0u64..kv_keys.len() {
+                if ctx.kv.get_view(kv_keys[i]) is .Some(v) {
+                    kv_snap.insert(xb_api.own_str(kv_keys[i]), xb_api.own_str(v))
+                }
+            }
+            let pers_snap: Map<str, str> = Map.new()
+            let p_keys = ctx.persisted_data.keys_view()
+            for i in 0u64..p_keys.len() {
+                if ctx.persisted_data.get_view(p_keys[i]) is .Some(v) {
+                    pers_snap.insert(xb_api.own_str(p_keys[i]), xb_api.own_str(v))
+                }
+            }
+            (xb_api.own_str(ctx.plugin_name), ctx.event_kind, move kv_snap, move pers_snap)
+        }
+        if ekind == xb_api.HOT_EVENT_TICK {
+            std.sync.Shared.with_mutex(st) { mut s =>
+                s.kv_by_plugin.insert(pname.clone(), move kv_copy)
+                s.persisted_by_plugin.insert(move pname, move pers_copy)
+            }
+        }
+        xb_api.HOT_RET_ALLOW
+    }
+    fn invoke_unguarded(_fn_ptr: u64, _ctx_handle: u64) -> i32 { xb_api.HOT_RET_ALLOW }
+    fn close(_lib: u64) -> i32 { 0i32 }
+    fn last_error() -> str { "http mock error" }
+}
+
+priv fn http_test_capture_kv(
+    mut srv: ServerState,
+    st: std.sync.Shared<std.sync.Mutex<HttpMockState>>,
+    owner: str,
+    key: str,
+) -> (Option<str>, bool) needs { xb_plugins.HotLoader } {
+    let acts: Vec<xb_api.PluginAction> = []
+    srv.hot_plugins.dispatch_tick(srv.tick, 0u64, mut acts)
+    std.sync.Shared.with_mutex(st) { mut s =>
+        let val: Option<str> = match s.kv_by_plugin.get_view(owner) {
+            .Some(m) => m.lookup(key),
+            .None => .None,
+        }
+        let pers_empty = match s.persisted_by_plugin.get_view(owner) {
+            .Some(m) => m.is_empty(),
+            .None => true,
+        }
+        (val, pers_empty)
+    }
+}
+
+test "tracked HTTP rejects absent relay, invalid inputs, and never leaks secrets or yields fake success" {
+    let st = std.sync.Shared.new_mutex(HttpMockState.new())
+    let st_lay = st.share()
+    provide { HotLoader.HttpMock(st_lay) } {
+        let cfg = ServerConfig.default()
+        cfg.http_live = false
+        cfg.http_relay = 0u64
+        let srv = ServerState.minimal(move cfg)
+        assert srv.hot_plugins.load_plugin("alpha", "/mock/alpha.so", 1u64, 0u64).is_ok()
+
+        // No live relay: must fail immediately with negative code, never queue, never touch persisted_data.
+        apply_tracked_http_post(
+            mut srv,
+            "alpha",
+            1u64,
+            "https://discord.com/api/webhooks/111/SecretTokA",
+            "{\"msg\":\"hi\"}",
+            "Bearer SecretAuthA",
+        )
+        assert srv.hot_plugins.pending_http_posts.is_empty()
+        let (r1, p1_empty) = http_test_capture_kv(mut srv, st, "alpha", "host.http.1.result")
+        assert r1 == .Some("-10")
+        assert p1_empty
+
+        // Live flag true but relay handle 0: still rejected synchronously.
+        srv.config.http_live = true
+        apply_tracked_http_post(
+            mut srv,
+            "alpha",
+            2u64,
+            "https://discord.com/api/webhooks/111/SecretTokB",
+            "{\"msg\":\"hi\"}",
+            "Bearer SecretAuthB",
+        )
+        assert srv.hot_plugins.pending_http_posts.is_empty()
+        let (r2, p2_empty) = http_test_capture_kv(mut srv, st, "alpha", "host.http.2.result")
+        assert r2 == .Some("-10")
+        assert p2_empty
+
+        // Invalid URL / auth with attached relay (no worker started, zero network calls).
+        let relay = xb_http_tls.PostRelay.new()
+        let rkey = relay.attach()
+        assert rkey != 0u64
+        srv.config.http_relay = rkey
+
+        apply_tracked_http_post(
+            mut srv,
+            "alpha",
+            3u64,
+            "https://evil.example/api/webhooks/1/EvilTok",
+            "{}",
+            "Bearer EvilAuth",
+        )
+        apply_tracked_http_post(
+            mut srv,
+            "alpha",
+            4u64,
+            "https://discord.com/api/webhooks/1/GoodTok",
+            "{}",
+            "Bearer Bad\r\nInjectTok",
+        )
+        // Unloaded owner and zero request ID are ignored safely.
+        apply_tracked_http_post(mut srv, "ghost", 5u64, "https://discord.com/api/webhooks/1/GhostTok", "{}", "")
+        apply_tracked_http_post(mut srv, "alpha", 0u64, "https://discord.com/api/webhooks/1/ZeroTok", "{}", "")
+        assert srv.hot_plugins.pending_http_posts.is_empty()
+        let (r3, _) = http_test_capture_kv(mut srv, st, "alpha", "host.http.3.result")
+        let (r4, _) = http_test_capture_kv(mut srv, st, "alpha", "host.http.4.result")
+        assert r3 == .Some("-1")
+        assert r4 == .Some("-1")
+
+        // Audit records contain no secrets, tokens, auth headers, or fake success reasons.
+        for i in 0u64..srv.hot_plugins.http_egress_log.len() {
+            let aud = srv.hot_plugins.http_egress_log[i]
+            assert !aud.allowed
+            assert aud.tag == "<redacted>"
+            assert !aud.redacted_url.contains("SecretTok")
+            assert !aud.redacted_url.contains("EvilTok")
+            assert !aud.redacted_url.contains("GoodTok")
+            assert !aud.redacted_url.contains("GhostTok")
+            assert !aud.redacted_url.contains("ZeroTok")
+            assert !aud.reason.contains("SecretAuth")
+            assert !aud.reason.contains("InjectTok")
+        }
+
+        relay.close()
+        xb_http_tls.PostRelay.release(move relay, rkey)
+    }
+    std.sync.Shared.release_mutex(move st_lay)
+    std.sync.Shared.release_mutex(move st)
+}
+
+test "tracked HTTP preserves FIFO correlation across mixed posts, duplicate rejection, and reload detach" {
+    let st = std.sync.Shared.new_mutex(HttpMockState.new())
+    let st_lay = st.share()
+    provide { HotLoader.HttpMock(st_lay) } {
+        let cfg = ServerConfig.default()
+        cfg.http_live = true
+        let srv = ServerState.minimal(move cfg)
+        assert srv.hot_plugins.load_plugin("alpha", "/mock/alpha.so", 1u64, 0u64).is_ok()
+        assert srv.hot_plugins.load_plugin("beta", "/mock/beta.so", 1u64, 0u64).is_ok()
+
+        let relay = xb_http_tls.PostRelay.new()
+        let rkey = relay.attach()
+        assert rkey != 0u64
+        srv.config.http_relay = rkey
+
+        // Queue mixed ordinary and tracked requests (redacted queued audit only).
+        apply_http_post_action(
+            mut srv,
+            "ord",
+            "https://discord.com/api/webhooks/1/OrdTok",
+            "{}",
+            "Bearer OrdAuth",
+        )
+        apply_tracked_http_post(
+            mut srv,
+            "alpha",
+            7u64,
+            "https://discord.com/api/webhooks/1/AlphaTok7",
+            "{}",
+            "Bearer AlphaAuth7",
+        )
+        // Duplicate active request ID must not enqueue twice or overwrite the active receipt.
+        apply_tracked_http_post(
+            mut srv,
+            "alpha",
+            7u64,
+            "https://discord.com/api/webhooks/1/DupTok7",
+            "{}",
+            "",
+        )
+        apply_tracked_http_post(
+            mut srv,
+            "beta",
+            9u64,
+            "https://discordapp.com/api/webhooks/2/BetaTok9",
+            "{}",
+            "",
+        )
+        assert srv.hot_plugins.pending_http_posts.len() == 3u64
+        let (dup_chk, _) = http_test_capture_kv(mut srv, st, "alpha", "host.http.7.result")
+        assert dup_chk.is_none()
+
+        // Submit into the real bounded relay queue without running any network worker.
+        pump_http_egress(mut srv)
+        assert srv.hot_plugins.pending_http_posts.is_empty()
+        assert srv.http_egress.inflight.len() == 3u64
+
+        // Queue another alpha tracked request + ordinary request, then reload alpha.
+        apply_http_post_action(
+            mut srv,
+            "ord2",
+            "https://discord.com/api/webhooks/1/OrdTok2",
+            "{}",
+            "",
+        )
+        apply_tracked_http_post(
+            mut srv,
+            "alpha",
+            8u64,
+            "https://discord.com/api/webhooks/1/AlphaTok8",
+            "{}",
+            "",
+        )
+        assert srv.hot_plugins.pending_http_posts.len() == 2u64
+        assert srv.hot_plugins.reload_plugin("alpha", .None, 2u64, 0u64).is_ok()
+        http_forget_owner(mut srv, "alpha")
+
+        // Queued alpha request was dropped while ordinary post survived; inflight FIFO slot stayed aligned.
+        assert srv.hot_plugins.pending_http_posts.len() == 1u64
+        assert srv.hot_plugins.pending_http_posts[0].delivery_request == 0u64
+        assert srv.http_egress.inflight.len() == 3u64
+
+        // Complete FIFO slots: ord->200, detached alpha#7->204, beta#9->429.
+        record_http_status(mut srv, 200)
+        record_http_status(mut srv, 204)
+        record_http_status(mut srv, 429)
+        assert srv.http_egress.inflight.is_empty()
+
+        let (a7, _) = http_test_capture_kv(mut srv, st, "alpha", "host.http.7.result")
+        let (a8, _) = http_test_capture_kv(mut srv, st, "alpha", "host.http.8.result")
+        let (b9, _) = http_test_capture_kv(mut srv, st, "beta", "host.http.9.result")
+        assert a7.is_none()
+        assert a8.is_none()
+        assert b9 == .Some("429")
+
+        relay.close()
+        xb_http_tls.PostRelay.release(move relay, rkey)
+    }
+    std.sync.Shared.release_mutex(move st_lay)
+    std.sync.Shared.release_mutex(move st)
+}
+
+test "tracked HTTP handles closed relay, timeout expiry without shifting FIFO, and bounded receipt cleanup" {
+    let st = std.sync.Shared.new_mutex(HttpMockState.new())
+    let st_lay = st.share()
+    provide { HotLoader.HttpMock(st_lay) } {
+        let cfg = ServerConfig.default()
+        cfg.http_live = true
+        let srv = ServerState.minimal(move cfg)
+        assert srv.hot_plugins.load_plugin("alpha", "/mock/alpha.so", 1u64, 0u64).is_ok()
+        assert srv.hot_plugins.load_plugin("beta", "/mock/beta.so", 1u64, 0u64).is_ok()
+
+        let relay = xb_http_tls.PostRelay.new()
+        let rkey = relay.attach()
+        assert rkey != 0u64
+        srv.config.http_relay = rkey
+
+        // Timeout expiry on inflight alpha#1 must leave beta#2 aligned with the second FIFO status.
+        apply_tracked_http_post(mut srv, "alpha", 1u64, "https://discord.com/api/webhooks/1/Tok1", "{}", "")
+        pump_http_egress(mut srv)
+        srv.tick += HTTP_TRACKED_TIMEOUT_TICKS
+        apply_tracked_http_post(mut srv, "beta", 2u64, "https://discord.com/api/webhooks/2/Tok2", "{}", "")
+        pump_http_egress(mut srv)
+
+        let (a1_exp, _) = http_test_capture_kv(mut srv, st, "alpha", "host.http.1.result")
+        assert a1_exp == .Some("-12")
+        assert srv.http_egress.inflight.len() == 2u64
+
+        // Late real status for expired alpha#1 does not overwrite -12; second status delivers to beta#2.
+        record_http_status(mut srv, 204)
+        record_http_status(mut srv, 201)
+        let (a1_after, _) = http_test_capture_kv(mut srv, st, "alpha", "host.http.1.result")
+        let (b2_after, _) = http_test_capture_kv(mut srv, st, "beta", "host.http.2.result")
+        assert a1_after == .Some("-12")
+        assert b2_after == .Some("201")
+
+        // Closed relay fails queued tracked requests immediately with -7.
+        relay.close()
+        apply_tracked_http_post(mut srv, "alpha", 3u64, "https://discord.com/api/webhooks/1/Tok3", "{}", "")
+        pump_http_egress(mut srv)
+        let (a3_closed, _) = http_test_capture_kv(mut srv, st, "alpha", "host.http.3.result")
+        assert a3_closed == .Some("-7")
+
+        // Unconsumed receipt ring stays bounded and evicts oldest receipt key from ctx.kv.
+        for i in 10u64..(10u64 + HTTP_RESULT_RING_CAP + 5u64) {
+            apply_tracked_http_post(mut srv, "alpha", i, "https://evil.example/hook", "{}", "")
+        }
+        assert srv.http_egress.delivered_receipts.len() == HTTP_RESULT_RING_CAP
+        let (evicted, _) = http_test_capture_kv(mut srv, st, "alpha", "host.http.10.result")
+        assert evicted.is_none()
+
+        // Vanished relay (handle reset to 0 while tracked posts are pending) fails without fake success.
+        srv.config.http_relay = 0u64
+        apply_tracked_http_post(mut srv, "beta", 20u64, "https://discord.com/api/webhooks/2/Tok20", "{}", "")
+        pump_http_egress(mut srv)
+        let (b20, _) = http_test_capture_kv(mut srv, st, "beta", "host.http.20.result")
+        assert b20 == .Some("-10")
+
+        // Shutdown cleans tracking maps and fails uncompleted inflight/queued tracked state.
+        shutdown_http_posts(mut srv)
+        assert srv.http_egress.owners.is_empty()
+        assert srv.http_egress.queued_meta.is_empty()
+        assert srv.http_egress.delivered_receipts.is_empty()
+
+        xb_http_tls.PostRelay.release(move relay, rkey)
+    }
+    std.sync.Shared.release_mutex(move st_lay)
+    std.sync.Shared.release_mutex(move st)
+}

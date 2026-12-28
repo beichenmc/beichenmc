@@ -1,0 +1,152 @@
+/// Regression tests for Stage 7/8 generated tick finalization (`gt_finalize_chunk_ticks`
+/// and `gt_resolve_fluid_id_with_resolver`), matching Rust `beichen-world/src/chunkgen.rs`
+/// (`proto_to_chunk`).
+namespace xb_worldgen
+
+priv fn ts_push_block(
+    mut b: std.bytes.Bytes,
+    comma: bool,
+    id: u64,
+    name: str,
+    min_s: u64,
+    count: u64,
+    def_off: u64,
+    prop_keys: str,
+    prop_vals: str,
+) {
+    if comma { b.push_str(",") }
+    b.push_str("{\"id\":$id,\"name\":\"$name\",\"state_min\":$min_s,\"state_max\":${min_s + count - 1u64},\"default_state\":${min_s + def_off},\"friction\":0.6,\"speed_factor\":1.0,\"jump_factor\":1.0,\"explosion_resistance\":1.0,\"has_block_entity\":false,\"property_keys\":$prop_keys,\"property_values\":$prop_vals}")
+}
+
+priv fn ts_push_state_row(mut b: std.bytes.Bytes, comma: bool, solid: bool, air: bool, liquid: bool) {
+    if comma { b.push_str(",") }
+    let s = if solid { "true" } else { "false" }
+    let a = if air { "true" } else { "false" }
+    let l = if liquid { "true" } else { "false" }
+    b.push_str("[0.0,0.0,0,0,$s,$s,$s,false,$a,$a,$l]")
+}
+
+priv fn ts_tick_registry() -> xb_data.BlockRegistry fails { xb_data.DataError } {
+    let b = std.bytes.Bytes.with_capacity(3072)
+    b.push_str("{\"state_fields\":[\"destroy_speed\",\"explosion_resistance\",\"light\",\"light_damp\",\"occludes\",\"solid\",\"blocks_motion\",\"random_tick\",\"air\",\"replaceable\",\"liquid\"],\"blocks\":[")
+    let sid: u64 = 0u64
+    ts_push_block(mut b, false, 0u64, "minecraft:air", sid, 1u64, 0u64, "[]", "[]")
+    sid += 1u64
+    ts_push_block(mut b, true, 1u64, "minecraft:stone", sid, 1u64, 0u64, "[]", "[]")
+    sid += 1u64
+    ts_push_block(mut b, true, 2u64, "minecraft:water", sid, 1u64, 0u64, "[]", "[]")
+    sid += 1u64
+    ts_push_block(mut b, true, 3u64, "minecraft:lava", sid, 1u64, 0u64, "[]", "[]")
+    sid += 1u64
+    ts_push_block(mut b, true, 4u64, "minecraft:oak_leaves", sid, 1u64, 0u64, "[]", "[]")
+    sid += 1u64
+    ts_push_block(mut b, true, 5u64, "minecraft:spruce_leaves", sid, 1u64, 0u64, "[]", "[]")
+    sid += 1u64
+    ts_push_block(mut b, true, 6u64, "minecraft:seagrass", sid, 1u64, 0u64, "[]", "[]")
+    sid += 1u64
+    ts_push_block(mut b, true, 7u64, "minecraft:kelp", sid, 1u64, 0u64, "[]", "[]")
+    sid += 1u64
+    ts_push_block(mut b, true, 8u64, "minecraft:bubble_column", sid, 1u64, 0u64, "[]", "[]")
+    sid += 1u64
+    ts_push_block(mut b, true, 9u64, "minecraft:oak_fence", sid, 2u64, 1u64, "[\"waterlogged\"]", "[[\"true\",\"false\"]]")
+    sid += 2u64
+    b.push_str("],\"states\":[")
+    for i in 0u64..sid {
+        let is_air = i == 0u64
+        let is_liquid = i == 2u64 || i == 3u64
+        let is_solid = !is_air && !is_liquid
+        ts_push_state_row(mut b, i > 0u64, is_solid, is_air, is_liquid)
+    }
+    b.push_str("]}")
+    xb_data.BlockRegistry.parse(b.view_of(), "synthetic:tick_seven_blocks.json")?
+}
+
+test "gt_finalize_chunk_ticks drops dry fluid ticks and updates replaced fluids and leaves" {
+    let reg = ts_tick_registry() catch {
+        _ => {
+            assert(false)
+            return
+        }
+    }
+    let res = BlockStateResolver.from_registry(move reg)
+    let stone = res.resolve("minecraft:stone")
+    let water = res.resolve("minecraft:water")
+    let lava = res.resolve("minecraft:lava")
+    let spruce_leaves = res.resolve("minecraft:spruce_leaves")
+    let seagrass = res.resolve("minecraft:seagrass")
+    let chunk = xb_world_core.ChunkColumn.empty(xb_math.ChunkPos.new(0, 0), -64, 24, BIOME_PLAINS)
+
+    // Final chunk states after decoration waves:
+    let _ = chunk.set_block(1u64, 40, 1u64, stone)         // water overwritten by stone -> drop fluid tick
+    let _ = chunk.set_block(2u64, 40, 2u64, lava)          // water overwritten by lava -> update fluid tick
+    let _ = chunk.set_block(3u64, 40, 3u64, water)         // stays water, scheduled twice (duplicate rim tick)
+    let _ = chunk.set_block(4u64, 40, 4u64, seagrass)      // seagrass carries water fluid
+    let _ = chunk.set_block(5u64, 50, 5u64, spruce_leaves) // oak_leaves replaced by spruce_leaves
+
+    chunk.schedule_fluid_tick("minecraft:water", 1, 40, 1, 0, 0)
+    chunk.schedule_fluid_tick("minecraft:water", 2, 40, 2, 0, 0)
+    chunk.schedule_fluid_tick("minecraft:water", 3, 40, 3, 0, 0)
+    chunk.schedule_fluid_tick("minecraft:water", 3, 40, 3, 0, 0)
+    chunk.schedule_fluid_tick("minecraft:lava", 4, 40, 4, 0, 0)
+
+    chunk.schedule_block_tick("minecraft:oak_leaves", 5, 50, 5, 1, 0)
+    chunk.schedule_block_tick("minecraft:oak_leaves", 5, 50, 5, 1, 0)
+
+    gt_finalize_chunk_ticks(mut chunk, res)
+
+    assert(chunk.fluid_ticks.len() == 4u64)
+    assert(chunk.fluid_ticks[0].id == "minecraft:lava" && chunk.fluid_ticks[0].x == 2 && chunk.fluid_ticks[0].delay == 0)
+    assert(chunk.fluid_ticks[1].id == "minecraft:water" && chunk.fluid_ticks[1].x == 3)
+    assert(chunk.fluid_ticks[2].id == "minecraft:water" && chunk.fluid_ticks[2].x == 3)
+    assert(chunk.fluid_ticks[3].id == "minecraft:water" && chunk.fluid_ticks[3].x == 4)
+
+    assert(chunk.block_ticks.len() == 2u64)
+    assert(chunk.block_ticks[0].id == "minecraft:spruce_leaves" && chunk.block_ticks[0].delay == 1 && chunk.block_ticks[0].priority == 0)
+    assert(chunk.block_ticks[1].id == "minecraft:spruce_leaves" && chunk.block_ticks[1].delay == 1 && chunk.block_ticks[1].priority == 0)
+}
+
+priv fn ts_expect_some_str(opt: Option<str>, expected: str) {
+    let .Some(got) = opt else {
+        assert(false)
+        return
+    }
+    assert(got == expected)
+}
+
+test "gt_resolve_fluid_id_with_resolver handles waterlogged and underwater blocks" {
+    let reg = ts_tick_registry() catch {
+        _ => {
+            assert(false)
+            return
+        }
+    }
+    let res = BlockStateResolver.from_registry(move reg)
+    let waterlogged_props: Map<str, str> = Map.new()
+    waterlogged_props.insert("waterlogged", "true")
+    let dry_props: Map<str, str> = Map.new()
+    dry_props.insert("waterlogged", "false")
+
+    let wl_fence = res.resolve_with_props("minecraft:oak_fence", waterlogged_props)
+    let dry_fence = res.resolve_with_props("minecraft:oak_fence", dry_props)
+    let kelp = res.resolve("minecraft:kelp")
+    let bubble = res.resolve("minecraft:bubble_column")
+    let stone = res.resolve("minecraft:stone")
+
+    ts_expect_some_str(gt_resolve_fluid_id_with_resolver(res, wl_fence), "minecraft:water")
+    assert(gt_resolve_fluid_id_with_resolver(res, dry_fence).is_none())
+    ts_expect_some_str(gt_resolve_fluid_id_with_resolver(res, kelp), "minecraft:water")
+    ts_expect_some_str(gt_resolve_fluid_id_with_resolver(res, bubble), "minecraft:water")
+    assert(gt_resolve_fluid_id_with_resolver(res, stone).is_none())
+}
+
+test "gt_finalize_chunk_ticks is a safe no-op without registry" {
+    let res = BlockStateResolver.from_fallback(move WorldgenBlocks.default_fallback())
+    let chunk = xb_world_core.ChunkColumn.empty(xb_math.ChunkPos.new(0, 0), -64, 24, BIOME_PLAINS)
+    chunk.schedule_fluid_tick("minecraft:water", 1, 40, 1, 0, 0)
+    chunk.schedule_block_tick("minecraft:oak_leaves", 2, 50, 2, 1, 0)
+    gt_finalize_chunk_ticks(mut chunk, res)
+    assert(chunk.fluid_ticks.len() == 1u64)
+    assert(chunk.fluid_ticks[0].id == "minecraft:water")
+    assert(chunk.block_ticks.len() == 1u64)
+    assert(chunk.block_ticks[0].id == "minecraft:oak_leaves")
+}

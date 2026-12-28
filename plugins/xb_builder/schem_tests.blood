@@ -1,0 +1,315 @@
+/// Targeted regression tests for `D5-SCHEM-01` and `D5-ROOTS-01` in `xb_builder`:
+/// - `//schem save|list|load|delete` with persistent cold-boot clipboard roundtrip
+/// - Traversal and invalid schematic name rejection (no storage writes)
+/// - Owner-scoped `PluginFile` action emission under `schematics/<name>.schem`
+/// - Survival/Adventure wand ignored; Creative wand sets pos1/pos2
+/// - `COMMAND_SCHEMA_JSON` registers all 62 Rust roots including `/pos1` and `/schem`
+namespace xb_builder
+
+priv fn schem_test_ctx() -> xb_api.HotPluginContext {
+    let ctx = xb_api.HotPluginContext.new("xb_builder")
+    ctx.event_kind = xb_api.HOT_EVENT_LOAD
+    let _ = handle_event(mut ctx)
+    ctx
+}
+
+priv fn schem_prep_cmd(
+    mut ctx: xb_api.HotPluginContext,
+    tick: u64,
+    actor_id: u64,
+    actor_name: str,
+    op_level: u8,
+    cmd: str,
+) {
+    ctx.event_kind = xb_api.HOT_EVENT_COMMAND
+    ctx.tick = tick
+    ctx.actor_id = actor_id
+    ctx.actor_name = xb_api.own_str(actor_name)
+    ctx.actor_op_level = op_level
+    ctx.actor_gamemode = 1u8
+    ctx.text_arg = xb_api.own_str(cmd)
+    ctx.cancel_event = false
+    ctx.handled_command = false
+    ctx.reply_text = xb_api.own_str("")
+    ctx.actions.clear()
+}
+
+priv fn copy_persisted_for_cold_boot(src: xb_api.HotPluginContext) -> xb_api.HotPluginContext {
+    let dst = xb_api.HotPluginContext.new("xb_builder")
+    let pkeys = src.persisted_data.keys_view()
+    for i in 0u64..pkeys.len() {
+        let k = pkeys[i]
+        if src.persisted_data.get_view(k) is .Some(v) {
+            dst.persisted_data.insert(xb_api.own_str(k), xb_api.own_str(v))
+        }
+    }
+    dst.event_kind = xb_api.HOT_EVENT_LOAD
+    let _ = handle_event(mut dst)
+    dst
+}
+
+test "schem save list load cold boot roundtrip" {
+    let ctx = schem_test_ctx()
+
+    // Select 2x1x2, fill with gold_block, copy.
+    schem_prep_cmd(mut ctx, 1u64, 1u64, "OpBuilder", 2u8, "//pos1 0,64,0")
+    assert handle_event(mut ctx) == xb_api.HOT_RET_CANCEL
+    schem_prep_cmd(mut ctx, 2u64, 1u64, "OpBuilder", 2u8, "//pos2 1,64,1")
+    assert handle_event(mut ctx) == xb_api.HOT_RET_CANCEL
+    schem_prep_cmd(mut ctx, 3u64, 1u64, "OpBuilder", 2u8, "//set minecraft:gold_block")
+    assert handle_event(mut ctx) == xb_api.HOT_RET_CANCEL
+    let gold_batch_count: u64 = 0u64
+    let saw_raw_set_block = false
+    for i in 0u64..ctx.actions.len() {
+        if ctx.actions[i] is .SetBlock { .. } {
+            saw_raw_set_block = true
+        }
+        if ctx.actions[i] is .WorldEdit { op, .. } {
+            if op is .Batch { blocks, .. } {
+                for bi in 0u64..blocks.len() {
+                    if blocks[bi].block == "minecraft:gold_block" {
+                        gold_batch_count += 1u64
+                    }
+                }
+            }
+        }
+    }
+    assert !saw_raw_set_block
+    assert gold_batch_count == 4u64
+    ctx.pos_x = 0.0
+    ctx.pos_y = 64.0
+    ctx.pos_z = 0.0
+    schem_prep_cmd(mut ctx, 4u64, 1u64, "OpBuilder", 2u8, "//copy")
+    assert handle_event(mut ctx) == xb_api.HOT_RET_CANCEL
+    assert ctx.reply_text.contains("Copied 4 blocks")
+
+    // Save schematic and verify owner-scoped PluginFile write and SavePluginData actions.
+    schem_prep_cmd(mut ctx, 5u64, 1u64, "OpBuilder", 2u8, "//schem save wt_box_01")
+    assert handle_event(mut ctx) == xb_api.HOT_RET_CANCEL
+    assert ctx.handled_command
+    assert ctx.reply_text.contains("Saved schematic 'wt_box_01'")
+    let saw_write = false
+    let saw_save_index = false
+    let saw_save_data = false
+    for i in 0u64..ctx.actions.len() {
+        if ctx.actions[i] is .SavePluginData { key, .. } {
+            if key == SCHEM_PERSIST_INDEX_KEY {
+                saw_save_index = true
+            }
+            if key == schem_data_key("wt_box_01") {
+                saw_save_data = true
+            }
+        }
+        if ctx.actions[i] is .WorldEdit { owner, op } {
+            if owner == "xb_builder" {
+                if op is .PluginFile { op: fop, path, .. } {
+                    if fop == "write" && path == "schematics/wt_box_01.schem" {
+                        saw_write = true
+                    }
+                }
+            }
+        }
+    }
+    assert saw_write
+    assert saw_save_index
+    assert saw_save_data
+
+    // List reports saved name.
+    schem_prep_cmd(mut ctx, 6u64, 1u64, "OpBuilder", 2u8, "//schem list")
+    assert handle_event(mut ctx) == xb_api.HOT_RET_CANCEL
+    assert ctx.reply_text.contains("wt_box_01")
+
+    // Simulate cold boot: empty kv, only persisted_data survives.
+    let reboot = copy_persisted_for_cold_boot(ctx)
+    schem_prep_cmd(mut reboot, 10u64, 1u64, "OpBuilder", 2u8, "//schem list")
+    assert handle_event(mut reboot) == xb_api.HOT_RET_CANCEL
+    assert reboot.reply_text.contains("wt_box_01")
+
+    schem_prep_cmd(mut reboot, 11u64, 1u64, "OpBuilder", 2u8, "//schem load wt_box_01")
+    assert handle_event(mut reboot) == xb_api.HOT_RET_CANCEL
+    assert reboot.reply_text.contains("Loaded schematic 'wt_box_01' (2x1x2)")
+
+    // Paste at (10, 64, 10) and confirm 4 blocks placed.
+    reboot.pos_x = 10.0
+    reboot.pos_y = 64.0
+    reboot.pos_z = 10.0
+    schem_prep_cmd(mut reboot, 12u64, 1u64, "OpBuilder", 2u8, "//paste")
+    assert handle_event(mut reboot) == xb_api.HOT_RET_CANCEL
+    assert reboot.reply_text.contains("Pasted 4 blocks")
+}
+
+test "schem rejects traversal and invalid names" {
+    let ctx = schem_test_ctx()
+    let bad_names: Vec<str> = [
+        "../escape",
+        "sub/name",
+        "sub\\name",
+        "house.schem",
+        "bad name",
+        "..",
+        "a/b",
+    ]
+    for i in 0u64..bad_names.len() {
+        schem_prep_cmd(mut ctx, 20u64 + i, 1u64, "OpBuilder", 2u8, "//schem save ${bad_names[i]}")
+        assert handle_event(mut ctx) == xb_api.HOT_RET_CANCEL
+        assert ctx.reply_text.contains("Invalid schematic name")
+        // Only the error SendMessage reply is legitimate; zero mutation/file actions.
+        assert ctx.actions.len() == 1u64
+        assert ctx.actions[0] is .SendMessage { .. }
+        for j in 0u64..ctx.actions.len() {
+            assert !(ctx.actions[j] is .WorldEdit { .. })
+            assert !(ctx.actions[j] is .SetBlock { .. })
+        }
+    }
+    let long_buf = std.bytes.Bytes.with_capacity(65u64)
+    for _ in 0u64..65u64 {
+        long_buf.push_byte(97u8)
+    }
+    let long_name = long_buf.into_str_lossy()
+    assert schem_path_for(long_name) is .Err(_)
+    assert schem_path_for("") is .Err(_)
+    assert ctx.persisted_data.get_view(SCHEM_PERSIST_INDEX_KEY).is_none()
+}
+
+test "schem delete removes entry and emits owner-scoped remove" {
+    let ctx = schem_test_ctx()
+    schem_prep_cmd(mut ctx, 1u64, 1u64, "OpBuilder", 2u8, "//pos1 0,64,0")
+    let _ = handle_event(mut ctx)
+    schem_prep_cmd(mut ctx, 2u64, 1u64, "OpBuilder", 2u8, "//pos2 0,64,0")
+    let _ = handle_event(mut ctx)
+    ctx.pos_x = 0.0
+    ctx.pos_y = 64.0
+    ctx.pos_z = 0.0
+    schem_prep_cmd(mut ctx, 3u64, 1u64, "OpBuilder", 2u8, "//copy")
+    let _ = handle_event(mut ctx)
+    schem_prep_cmd(mut ctx, 4u64, 1u64, "OpBuilder", 2u8, "//schem save temp_01")
+    let _ = handle_event(mut ctx)
+
+    schem_prep_cmd(mut ctx, 5u64, 1u64, "OpBuilder", 2u8, "//schem delete temp_01")
+    assert handle_event(mut ctx) == xb_api.HOT_RET_CANCEL
+    assert ctx.reply_text.contains("Deleted schematic 'temp_01'")
+    let saw_remove = false
+    let saw_delete_data = false
+    let saw_save_index = false
+    for i in 0u64..ctx.actions.len() {
+        if ctx.actions[i] is .DeletePluginData { key, .. } {
+            if key == schem_data_key("temp_01") {
+                saw_delete_data = true
+            }
+        }
+        if ctx.actions[i] is .SavePluginData { key, value, .. } {
+            if key == SCHEM_PERSIST_INDEX_KEY && value.is_empty() {
+                saw_save_index = true
+            }
+        }
+        if ctx.actions[i] is .WorldEdit { owner, op } {
+            if owner == "xb_builder" {
+                if op is .PluginFile { op: fop, path, .. } {
+                    if fop == "remove" && path == "schematics/temp_01.schem" {
+                        saw_remove = true
+                    }
+                }
+            }
+        }
+    }
+    assert saw_remove
+    assert saw_delete_data
+    assert saw_save_index
+
+    schem_prep_cmd(mut ctx, 6u64, 1u64, "OpBuilder", 2u8, "//schem list")
+    let _ = handle_event(mut ctx)
+    assert ctx.reply_text.contains("No schematics saved")
+}
+
+test "wand ignored in survival and adventure, works in creative" {
+    let ctx = schem_test_ctx()
+    ctx.event_kind = xb_api.HOT_EVENT_PLAYER_INTERACT
+    ctx.actor_id = 1u64
+    ctx.actor_name = xb_api.own_str("OpBuilder")
+    ctx.actor_op_level = 2u8
+    ctx.block_x = 5
+    ctx.block_y = 64
+    ctx.block_z = 7
+    ctx.text_arg = xb_api.own_str("minecraft:wooden_axe right")
+    ctx.cancel_event = false
+    ctx.reply_text = xb_api.own_str("")
+
+    // Survival (0) -> ignored
+    ctx.actor_gamemode = 0u8
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+    assert !ctx.cancel_event
+    assert ctx.reply_text.is_empty()
+
+    // Adventure (2) -> ignored
+    ctx.actor_gamemode = 2u8
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+    assert !ctx.cancel_event
+    assert ctx.reply_text.is_empty()
+
+    // Creative (1) -> sets pos2 and cancels
+    ctx.actor_gamemode = 1u8
+    assert handle_event(mut ctx) == xb_api.HOT_RET_CANCEL
+    assert ctx.cancel_event
+    assert !ctx.reply_text.is_empty()
+}
+
+test "command schema registers /pos1 /pos2 /schem /wand and aliases" {
+    let ctx = schem_test_ctx()
+    match ctx.command_schema() {
+        .Some(raw) => {
+            let doc = std.json.Value.parse(raw) catch {
+                std.json.Bad { .. } => {
+                    assert false
+                    return
+                },
+            }
+            match doc.get_view("commands") {
+                .Some(cmds) => {
+                    let expected: Vec<str> = [
+                        "/pos1", "/pos2", "/schem", "/wand", "/br", "/ex",
+                        "/hpos1", "/hpos2", "/overlay", "/naturalize", "/smooth",
+                        "/line", "/cone", "/hcone", "/fixwater", "/fixlava",
+                        "/thaw", "/snow", "/green", "/flora", "/fill", "/fillr",
+                        "/removeabove", "/removebelow",
+                    ]
+                    for i in 0u64..expected.len() {
+                        match cmds.get_view(expected[i]) {
+                            .Some(entry) => {
+                                match entry.get_view("op") {
+                                    .Some(.Number { value }) => assert value.text == "2",
+                                    _ => assert false,
+                                }
+                            },
+                            .None => assert false,
+                        }
+                    }
+                    // /schem matches the Rust Brigadier tree: executable root {"op":2}
+                    // with no literal subcommand nodes.
+                    assert !raw.contains("\"type\":\"literal\"")
+                    let .Some(schem_entry) = cmds.get_view("/schem") else {
+                        assert false
+                        return
+                    }
+                    assert schem_entry.get_view("args").is_none()
+                    assert schem_entry.get_view("sub").is_none()
+                    assert doc.get_view("game") is .Some(.Bool { value }) && !value
+                    assert doc.get_view("command-permission-op") is .Some(.Number { value }) && value.text == "2"
+                    let .Some(cperms) = doc.get_view("command-permissions") else {
+                        assert false
+                        return
+                    }
+                    assert cperms.get_view("/wand") is .Some(.Str { value }) && value == "worldedit.wand"
+                    assert cperms.get_view("/pos1") is .Some(.Str { value }) && value == "worldedit.selection.pos"
+                    assert cperms.get_view("/set") is .Some(.Str { value }) && value == "worldedit.region.set"
+                    assert cperms.get_view("/brush") is .Some(.List { items: bp }) && bp.len() == 9u64
+                    assert cperms.get_view("/br") is .Some(.List { items: brp }) && brp.len() == 9u64
+                    assert cperms.get_view("/undo") is .Some(.List { items: up }) && up.len() == 2u64
+                    assert cperms.get_view("/redo") is .Some(.List { items: rp }) && rp.len() == 2u64
+                    assert cperms.get_view("/schem") is .Some(.List { items: sp }) && sp.len() == 6u64
+                },
+                .None => assert false,
+            }
+        },
+        .None => assert false,
+    }
+}

@@ -1,0 +1,270 @@
+namespace xb_world_core
+
+priv fn make_marked_void_chunk(pos: xb_math.ChunkPos) -> ChunkColumn {
+    let col = generate_void_chunk(pos, OVERWORLD_MIN_Y, OVERWORLD_SECTIONS, 1u32)
+    col.mark_post_processing_local(3u64, 64i32, 7u64)
+    col
+}
+
+priv fn make_empty_slots_void_chunk(pos: xb_math.ChunkPos) -> ChunkColumn {
+    let col = generate_void_chunk(pos, OVERWORLD_MIN_Y, OVERWORLD_SECTIONS, 1u32)
+    let slots: Vec<Vec<u16>> = Vec.with_capacity(col.sections.len())
+    for _ in 0..col.sections.len() {
+        slots.push([])
+    }
+    col.post_processing = slots
+    col
+}
+
+priv fn fill_ring_except(mut w: WorldMap, center: xb_math.ChunkPos, skip: xb_math.ChunkPos) {
+    for dx in -1i32..=1i32 {
+        for dz in -1i32..=1i32 {
+            if dx == 0i32 && dz == 0i32 {
+                continue
+            }
+            let nb = xb_math.ChunkPos.new(center.x + dx, center.z + dz)
+            if nb == skip {
+                continue
+            }
+            w.insert_chunk(generate_void_chunk(nb, OVERWORLD_MIN_Y, OVERWORLD_SECTIONS, 1u32))
+        }
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn guarded_take_empty_ready(mut w: WorldMap) -> u64 {
+    w.take_post_process_ready().len()
+}
+
+test "post_process idle take is zero-alloc and ignores empty section lists" {
+    let w = WorldMap.new()
+    assert guarded_take_empty_ready(mut w) == 0u64
+
+    let center = xb_math.ChunkPos.new(0, 0)
+    let spec = FlatSpec.classic_overworld(85u32, 10u32, 9u32, 41u32)
+    for dx in -1i32..=1i32 {
+        for dz in -1i32..=1i32 {
+            let p = xb_math.ChunkPos.new(center.x + dx, center.z + dz)
+            if dx == 0i32 && dz == 0i32 {
+                w.insert_chunk(make_empty_slots_void_chunk(p))
+            } else {
+                let _ = w.get_or_generate_flat(p, spec)
+            }
+        }
+    }
+    assert guarded_take_empty_ready(mut w) == 0u64
+}
+
+test "post_process promotes on ninth neighbor across insert, flat, and void" {
+    // 1. Ninth neighbor via insert_chunk
+    let w1 = WorldMap.new()
+    let c1 = xb_math.ChunkPos.new(10, -5)
+    let ninth1 = xb_math.ChunkPos.new(11, -4)
+    w1.insert_chunk(make_marked_void_chunk(c1))
+    fill_ring_except(mut w1, c1, ninth1)
+    assert w1.take_post_process_ready().is_empty()
+    w1.insert_chunk(generate_void_chunk(ninth1, OVERWORLD_MIN_Y, OVERWORLD_SECTIONS, 1u32))
+    let r1 = w1.take_post_process_ready()
+    assert r1.len() == 1u64
+    assert r1[0] == c1
+    assert w1.take_post_process_ready().is_empty()
+
+    // 2. Ninth neighbor via get_or_generate_flat
+    let w2 = WorldMap.new()
+    let c2 = xb_math.ChunkPos.new(-3, 4)
+    let ninth2 = xb_math.ChunkPos.new(-4, 3)
+    let spec = FlatSpec.classic_overworld(85u32, 10u32, 9u32, 41u32)
+    w2.insert_chunk(make_marked_void_chunk(c2))
+    fill_ring_except(mut w2, c2, ninth2)
+    assert w2.take_post_process_ready().is_empty()
+    assert w2.get_or_generate_flat(ninth2, spec)
+    let r2 = w2.take_post_process_ready()
+    assert r2.len() == 1u64
+    assert r2[0] == c2
+
+    // 3. Ninth neighbor via get_or_generate_void
+    let w3 = WorldMap.new()
+    let c3 = xb_math.ChunkPos.new(2, 2)
+    let ninth3 = xb_math.ChunkPos.new(2, 3)
+    w3.insert_chunk(make_marked_void_chunk(c3))
+    fill_ring_except(mut w3, c3, ninth3)
+    assert w3.take_post_process_ready().is_empty()
+    assert w3.get_or_generate_void(ninth3, OVERWORLD_MIN_Y, OVERWORLD_SECTIONS, 1u32)
+    let r3 = w3.take_post_process_ready()
+    assert r3.len() == 1u64
+    assert r3[0] == c3
+}
+
+test "post_process preserves marks across unload, reload, and replace" {
+    let w = WorldMap.new()
+    let center = xb_math.ChunkPos.new(0, 0)
+    let missing = xb_math.ChunkPos.new(1, 0)
+    let other = xb_math.ChunkPos.new(-1, 0)
+
+    // Before queueing: unload one neighbor while another is missing, then complete ring.
+    w.insert_chunk(make_marked_void_chunk(center))
+    fill_ring_except(mut w, center, missing)
+    assert w.unload_chunk(other).is_some()
+    w.insert_chunk(generate_void_chunk(missing, OVERWORLD_MIN_Y, OVERWORLD_SECTIONS, 1u32))
+    assert w.take_post_process_ready().is_empty()
+
+    // Reloading completes the 3x3 and promotes center.
+    w.insert_chunk(generate_void_chunk(other, OVERWORLD_MIN_Y, OVERWORLD_SECTIONS, 1u32))
+
+    // After queueing (before draining): unloading a neighbor dequeues readiness
+    // without losing center's pending mark.
+    assert w.unload_chunk(missing).is_some()
+    assert w.take_post_process_ready().is_empty()
+
+    // Reloading the neighbor re-queues center and replacing a neighbor keeps it ready.
+    w.insert_chunk(generate_void_chunk(missing, OVERWORLD_MIN_Y, OVERWORLD_SECTIONS, 1u32))
+    w.insert_chunk(generate_void_chunk(other, OVERWORLD_MIN_Y, OVERWORLD_SECTIONS, 1u32))
+
+    // Unloading and reloading center itself preserves marks stored in the column.
+    let .Some(saved_center) = w.unload_chunk(center) else {
+        assert false
+        return
+    }
+    assert saved_center.has_post_processing()
+    assert w.take_post_process_ready().is_empty()
+    w.insert_chunk(move saved_center)
+
+    let ready = w.take_post_process_ready()
+    assert ready.len() == 1u64
+    assert ready[0] == center
+
+    // Replacing a queued marked chunk with an unmarked chunk drops it.
+    let c2 = xb_math.ChunkPos.new(20, 20)
+    let dummy = xb_math.ChunkPos.new(99, 99)
+    w.insert_chunk(make_marked_void_chunk(c2))
+    fill_ring_except(mut w, c2, dummy)
+    w.insert_chunk(generate_void_chunk(c2, OVERWORLD_MIN_Y, OVERWORLD_SECTIONS, 1u32))
+    assert w.take_post_process_ready().is_empty()
+}
+
+test "post_process orders deterministically, avoids duplicates, and guards stale entries" {
+    let w = WorldMap.new()
+    // Fill outer ring of a 5x5 block so all 9 interior chunks complete together.
+    for x in -2i32..=2i32 {
+        for z in -2i32..=2i32 {
+            let is_interior = x >= -1i32 && x <= 1i32 && z >= -1i32 && z <= 1i32
+            if !is_interior {
+                w.insert_chunk(generate_void_chunk(xb_math.ChunkPos.new(x, z), OVERWORLD_MIN_Y, OVERWORLD_SECTIONS, 1u32))
+            }
+        }
+    }
+    // Insert interior marked chunks in scrambled order, including repeated inserts.
+    let order: [i32; 18] = [
+        1, 1, -1, 0, 0, -1, 1, -1, 0, 1, -1, 1, 0, 0, 1, 0, -1, -1,
+    ]
+    for i in 0..9u64 {
+        let cp = xb_math.ChunkPos.new(order[i * 2], order[i * 2 + 1])
+        w.insert_chunk(make_marked_void_chunk(cp))
+    }
+    // Re-inserting an already-ready chunk must not duplicate it.
+    w.insert_chunk(make_marked_void_chunk(xb_math.ChunkPos.new(0, 0)))
+
+    let ready = w.take_post_process_ready()
+    assert ready.len() == 9u64
+    let idx: u64 = 0u64
+    for x in -1i32..=1i32 {
+        for z in -1i32..=1i32 {
+            assert ready[idx] == xb_math.ChunkPos.new(x, z)
+            idx += 1u64
+        }
+    }
+
+    // Unloading and reloading a neighbor after drain must not re-promote drained chunks.
+    assert w.unload_chunk(xb_math.ChunkPos.new(2, 2)).is_some()
+    w.insert_chunk(generate_void_chunk(xb_math.ChunkPos.new(2, 2), OVERWORLD_MIN_Y, OVERWORLD_SECTIONS, 1u32))
+    assert w.take_post_process_ready().is_empty()
+
+    // Stale entry guards for direct external map removal.
+    let s1 = xb_math.ChunkPos.new(40, 40)
+    let nb1 = xb_math.ChunkPos.new(41, 40)
+    let dummy = xb_math.ChunkPos.new(99, 99)
+    w.insert_chunk(make_marked_void_chunk(s1))
+    fill_ring_except(mut w, s1, dummy)
+    let _ = w.chunks.remove(nb1.pack_long())
+    assert w.take_post_process_ready().is_empty()
+    w.insert_chunk(generate_void_chunk(nb1, OVERWORLD_MIN_Y, OVERWORLD_SECTIONS, 1u32))
+    let recovered = w.take_post_process_ready()
+    assert recovered.len() == 1u64
+    assert recovered[0] == s1
+
+    let s2 = xb_math.ChunkPos.new(60, 60)
+    w.insert_chunk(make_marked_void_chunk(s2))
+    fill_ring_except(mut w, s2, dummy)
+    let _ = w.chunks.remove(s2.pack_long())
+    assert w.take_post_process_ready().is_empty()
+
+    // World coordinate bounds must not overflow i32 math.
+    let hi = xb_math.ChunkPos.new(std.i32.MAX, 0)
+    let lo = xb_math.ChunkPos.new(std.i32.MIN, 0)
+    w.insert_chunk(make_marked_void_chunk(hi))
+    w.insert_chunk(make_marked_void_chunk(lo))
+    assert w.take_post_process_ready().is_empty()
+    assert w.unload_chunk(hi).is_some()
+    assert w.unload_chunk(lo).is_some()
+}
+
+test "ocean_floor heightmap tracks blocks and recomputes" {
+    let col = generate_void_chunk(xb_math.ChunkPos.new(0, 0), OVERWORLD_MIN_Y, OVERWORLD_SECTIONS, 1u32)
+    assert col.ocean_floor.kind == HEIGHTMAP_TYPE_OCEAN_FLOOR
+    assert col.ocean_floor.first_available(2u64, 3u64) == OVERWORLD_MIN_Y
+
+    let _ = col.set_block(2u64, 64i32, 3u64, 1u32)
+    assert col.ocean_floor.first_available(2u64, 3u64) == 65i32
+    assert col.world_surface.first_available(2u64, 3u64) == 65i32
+
+    let _ = col.set_block(2u64, 80i32, 3u64, 1u32)
+    assert col.ocean_floor.first_available(2u64, 3u64) == 81i32
+
+    let _ = col.set_block(2u64, 80i32, 3u64, 0u32)
+    assert col.ocean_floor.first_available(2u64, 3u64) == 65i32
+
+    col.ocean_floor.set_offset(2u64, 3u64, 10u32)
+    col.recompute_heightmaps()
+    assert col.ocean_floor.first_available(2u64, 3u64) == 65i32
+}
+
+test "generated ticks coexist with post_processing across world handoff" {
+    let w = WorldMap.new()
+    let center = xb_math.ChunkPos.new(0, 0)
+    let col = make_marked_void_chunk(center)
+    assert !col.has_generated_ticks()
+    col.schedule_block_tick("minecraft:oak_leaves", 3i32, 72i32, 7i32, 1i32, 0i32)
+    col.schedule_fluid_tick("minecraft:water", 4i32, 62i32, 5i32, 0i32, 0i32)
+    assert col.has_generated_ticks()
+    w.insert_chunk(move col)
+
+    let dummy = xb_math.ChunkPos.new(99, 99)
+    fill_ring_except(mut w, center, dummy)
+    let ready = w.take_post_process_ready()
+    assert ready.len() == 1u64
+    let .Some((_, marks)) = w.take_generation_marks(center) else {
+        assert false
+        return
+    }
+    assert !marks.is_empty()
+
+    let .Some(saved) = w.unload_chunk(center) else {
+        assert false
+        return
+    }
+    assert !saved.has_post_processing()
+    assert saved.block_ticks.len() == 1u64
+    assert saved.block_ticks[0].id == "minecraft:oak_leaves"
+    assert saved.block_ticks[0].x == 3i32
+    assert saved.block_ticks[0].y == 72i32
+    assert saved.block_ticks[0].z == 7i32
+    assert saved.block_ticks[0].delay == 1i32
+    assert saved.block_ticks[0].priority == 0i32
+    assert saved.fluid_ticks.len() == 1u64
+    assert saved.fluid_ticks[0].id == "minecraft:water"
+    assert saved.fluid_ticks[0].x == 4i32
+    assert saved.fluid_ticks[0].y == 62i32
+    assert saved.fluid_ticks[0].z == 5i32
+    assert saved.fluid_ticks[0].delay == 0i32
+    assert saved.fluid_ticks[0].priority == 0i32
+}

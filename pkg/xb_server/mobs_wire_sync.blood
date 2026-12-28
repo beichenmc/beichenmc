@@ -49,6 +49,16 @@ pub fn s8_mob_is_silent(srv: ServerState, ueid: u32) -> bool {
     false
 }
 
+/// Whether the mob carried `NoGravity:1b` from summon NBT.
+pub fn s8_mob_no_gravity(srv: ServerState, ueid: u32) -> bool {
+    if srv.stage8.mob_nbt_extra.get_view(ueid) is .Some(c) {
+        if c.get_byte("NoGravity") is .Some(b) {
+            return b != 0i8
+        }
+    }
+    false
+}
+
 /// Whether the mob row is a baby (negative age).
 pub fn s8_mob_is_baby(srv: ServerState, ueid: u32) -> bool {
     if srv.stage8.mobs.row_of(ueid) is .Some(row) {
@@ -407,20 +417,360 @@ priv fn s8_broadcast_to_viewers_dim_range(
     srv.stage8.conn_ids_buf = move targets
 }
 
-pub fn s8_mob_attribute_snapshots(kind: xb_mobs.MobKind) -> Vec<xb_proto.AttributeSnapshot> {
+// Vehicles live in the mob table, but the client rejects UpdateAttributes
+// for any non-living target, even when its property list is empty.
+priv fn s8_has_living_wire_data(kind: xb_mobs.MobKind) -> bool {
+    kind != .Boat && kind != .Minecart
+}
+
+priv const S8_ATTR_ARMOR: i32 = 1i32
+priv const S8_ATTR_ARMOR_TOUGHNESS: i32 = 2i32
+priv const S8_ATTR_ATTACK_DAMAGE: i32 = 3i32
+priv const S8_ATTR_FOLLOW_RANGE: i32 = 16i32
+priv const S8_ATTR_MAX_HEALTH: i32 = 23i32
+priv const S8_ATTR_MOVEMENT_SPEED: i32 = 26i32
+
+priv struct S8AttrMod {
+    id: str,
+    amount: f64,
+    op: i32,
+}
+
+priv struct S8AttrProp {
+    attr_id: i32,
+    base: f64,
+    modifiers: Vec<S8AttrMod>,
+}
+
+priv fn s8_parse_attr_mod_op(comp: xb_nbt.NbtCompound) -> Option<i32> {
+    if comp.get_str("operation") is .Some(s) {
+        let op = xb_proto.table_index(xb_proto.MODIFIER_OP_NAMES, s)
+        if op >= 0i32 && op <= 2i32 {
+            return .Some(op)
+        }
+        return .None
+    }
+    if s8_mob_extra_i32_num(comp, "operation") is .Some(v) {
+        if v >= 0i32 && v <= 2i32 {
+            return .Some(v)
+        }
+    }
+    .None
+}
+
+priv fn s8_default_mob_attr_base(kind: xb_mobs.MobKind, attr_id: i32) -> Option<f64> {
     let spec = xb_mobs.mob_spec(kind)
-    let props: Vec<xb_proto.AttributeSnapshot> = Vec.with_capacity(2)
-    props.push(xb_proto.AttributeSnapshot {
-        attr_id: 23,
-        base: spec.max_hp.to_f64(),
-        modifiers: [],
-    })
-    props.push(xb_proto.AttributeSnapshot {
-        attr_id: 26,
-        base: spec.movement_speed,
-        modifiers: [],
-    })
+    if attr_id == S8_ATTR_MAX_HEALTH {
+        .Some(spec.max_hp.to_f64())
+    } else if attr_id == S8_ATTR_MOVEMENT_SPEED {
+        .Some(spec.movement_speed)
+    } else if attr_id == S8_ATTR_FOLLOW_RANGE {
+        .Some(spec.follow_range)
+    } else if attr_id == S8_ATTR_ATTACK_DAMAGE && spec.attack_damage > 0.0f32 {
+        .Some(spec.attack_damage.to_f64())
+    } else if attr_id == S8_ATTR_ARMOR && spec.armor > 0.0f32 {
+        .Some(spec.armor.to_f64())
+    } else {
+        .None
+    }
+}
+
+priv fn s8_find_attr_prop(props: [S8AttrProp], attr_id: i32) -> Option<u64> {
+    for i in 0..props.len() {
+        if props[i].attr_id == attr_id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn s8_upsert_attr_prop(
+    mut props: Vec<S8AttrProp>,
+    attr_id: i32,
+    base: f64,
+    mods: [S8AttrMod],
+) {
+    if s8_find_attr_prop(props.view_of(), attr_id) is .Some(idx) {
+        let cur = std.mem.replace(mut props[idx], S8AttrProp { attr_id: 0i32, base: 0.0, modifiers: [] })
+        cur.base = base
+        for mi in 0..mods.len() {
+            let mid = mods[mi].id.clone()
+            let mamt = mods[mi].amount
+            let mop = mods[mi].op
+            let replaced = false
+            for ei in 0..cur.modifiers.len() {
+                if cur.modifiers[ei].id == mid {
+                    cur.modifiers[ei] = S8AttrMod { id: mid.clone(), amount: mamt, op: mop }
+                    replaced = true
+                    break
+                }
+            }
+            if !replaced {
+                cur.modifiers.push(S8AttrMod { id: mid, amount: mamt, op: mop })
+            }
+        }
+        props[idx] = move cur
+        return
+    }
+    let dedup: Vec<S8AttrMod> = Vec.with_capacity(mods.len())
+    for mi in 0..mods.len() {
+        let mid = mods[mi].id.clone()
+        let mamt = mods[mi].amount
+        let mop = mods[mi].op
+        let replaced = false
+        for ei in 0..dedup.len() {
+            if dedup[ei].id == mid {
+                dedup[ei] = S8AttrMod { id: mid.clone(), amount: mamt, op: mop }
+                replaced = true
+                break
+            }
+        }
+        if !replaced {
+            dedup.push(S8AttrMod { id: mid, amount: mamt, op: mop })
+        }
+    }
+    props.push(S8AttrProp { attr_id, base, modifiers: move dedup })
+}
+
+priv fn s8_eval_attr_prop(prop: S8AttrProp) -> f64 {
+    let add_base = prop.base
+    let mult_base: f64 = 0.0
+    let mult_total: f64 = 1.0
+    for i in 0..prop.modifiers.len() {
+        let m = prop.modifiers[i]
+        if m.op == 0i32 {
+            add_base += m.amount
+        } else if m.op == 1i32 {
+            mult_base += m.amount
+        } else if m.op == 2i32 {
+            mult_total *= 1.0 + m.amount
+        }
+    }
+    add_base * (1.0 + mult_base) * mult_total
+}
+
+priv fn s8_has_only_mult_mods(mods: [S8AttrMod]) -> bool {
+    for i in 0..mods.len() {
+        if mods[i].op == 0i32 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn s8_collect_nbt_attributes(
+    nbt: xb_nbt.NbtCompound,
+    fallback_kind: Option<xb_mobs.MobKind>,
+) -> Vec<S8AttrProp> {
+    let props: Vec<S8AttrProp> = Vec.with_capacity(6)
+    let .Some(list) = nbt.get_list("attributes") else { return props }
+    for i in 0..list.len() {
+        if list.get_cloned(i) is .Some(xb_nbt.NbtTag.Compound(ac)) {
+            let .Some(id_str) = ac.get_str("id") else { continue }
+            let aid = xb_proto.table_index(xb_proto.ATTRIBUTE_NAMES, xb_proto.component_short_name(id_str))
+            if aid < 0i32 {
+                continue
+            }
+            let base_opt: Option<f64> = match s8_mob_extra_f64_num(ac, "base") {
+                .Some(v) => if v == v { .Some(v) } else { .None },
+                .None => match fallback_kind {
+                    .Some(fk) => s8_default_mob_attr_base(fk, aid),
+                    .None => .None,
+                },
+            }
+            let .Some(base) = base_opt else { continue }
+            let mods: Vec<S8AttrMod> = []
+            if ac.get_list("modifiers") is .Some(ml) {
+                for mi in 0..ml.len() {
+                    if ml.get_cloned(mi) is .Some(xb_nbt.NbtTag.Compound(mc)) {
+                        let .Some(mid) = mc.get_str("id") else { continue }
+                        if mid.is_empty() {
+                            continue
+                        }
+                        let .Some(amt) = s8_mob_extra_f64_num(mc, "amount") else { continue }
+                        if amt != amt {
+                            continue
+                        }
+                        let .Some(op) = s8_parse_attr_mod_op(mc) else { continue }
+                        mods.push(S8AttrMod { id: mid.clone(), amount: amt, op })
+                    }
+                }
+            }
+            s8_upsert_attr_prop(mut props, aid, base, mods.view_of())
+        }
+    }
     props
+}
+
+priv fn s8_apply_attr_override(mut prop: S8AttrProp, ov: f64, eps: f64) {
+    let cur = s8_eval_attr_prop(prop)
+    if (ov - cur).abs() <= eps {
+        return
+    }
+    if prop.modifiers.is_empty() {
+        prop.base = ov
+    } else if s8_has_only_mult_mods(prop.modifiers.view_of()) && cur > 1.0e-9 {
+        // Scale base so existing multiplicative modifiers (e.g. random_spawn_bonus)
+        // stay intact while the effective value matches the authoritative override.
+        prop.base = prop.base * (ov / cur)
+    } else {
+        prop.base = ov
+        prop.modifiers.clear()
+    }
+}
+
+priv fn s8_collect_mob_attributes(srv: ServerState, eid: u32, kind: xb_mobs.MobKind) -> Vec<S8AttrProp> {
+    let props: Vec<S8AttrProp> = match srv.stage8.mob_nbt_extra.get_view(eid) {
+        .Some(extra) => s8_collect_nbt_attributes(extra, .Some(kind)),
+        .None => Vec.with_capacity(5),
+    }
+    let spec = xb_mobs.mob_spec(kind)
+    let hot_max_hp: f32 = 0.0f32
+    if srv.stage8.mobs.row_of(eid) is .Some(row) {
+        if row < srv.stage8.mobs.hot.len() {
+            hot_max_hp = srv.stage8.mobs.hot.view_of().max_hp[row]
+        }
+    }
+    if s8_find_attr_prop(props.view_of(), S8_ATTR_MAX_HEALTH) is .Some(idx) {
+        if hot_max_hp > 0.0f32 && (hot_max_hp - spec.max_hp).abs() > 0.01f32 {
+            let cur = std.mem.replace(mut props[idx], S8AttrProp { attr_id: 0i32, base: 0.0, modifiers: [] })
+            let ev = s8_eval_attr_prop(cur)
+            if (hot_max_hp.to_f64() - ev).abs() > 0.01 {
+                cur.base = hot_max_hp.to_f64()
+                cur.modifiers.clear()
+            }
+            props[idx] = move cur
+        }
+    } else {
+        let base_hp = if hot_max_hp > 0.0f32 { hot_max_hp.to_f64() } else { spec.max_hp.to_f64() }
+        props.push(S8AttrProp { attr_id: S8_ATTR_MAX_HEALTH, base: base_hp, modifiers: [] })
+    }
+    let spd_ov_opt = srv.stage8.mobs.movement_speed_override.lookup(eid)
+    if s8_find_attr_prop(props.view_of(), S8_ATTR_MOVEMENT_SPEED) is .Some(idx) {
+        if spd_ov_opt is .Some(ov) {
+            if ov > 0.0 && ov == ov {
+                let cur = std.mem.replace(mut props[idx], S8AttrProp { attr_id: 0i32, base: 0.0, modifiers: [] })
+                s8_apply_attr_override(mut cur, ov, 1.0e-6)
+                props[idx] = move cur
+            }
+        }
+    } else {
+        let base_spd = match spd_ov_opt {
+            .Some(ov) => if ov > 0.0 && ov == ov { ov } else { spec.movement_speed },
+            .None => spec.movement_speed,
+        }
+        props.push(S8AttrProp { attr_id: S8_ATTR_MOVEMENT_SPEED, base: base_spd, modifiers: [] })
+    }
+    let fr_ov_opt = srv.stage8.mobs.follow_range_override.lookup(eid)
+    if s8_find_attr_prop(props.view_of(), S8_ATTR_FOLLOW_RANGE) is .Some(idx) {
+        if fr_ov_opt is .Some(ov) {
+            if ov > 0.0 && ov == ov {
+                let cur = std.mem.replace(mut props[idx], S8AttrProp { attr_id: 0i32, base: 0.0, modifiers: [] })
+                s8_apply_attr_override(mut cur, ov, 1.0e-3)
+                props[idx] = move cur
+            }
+        }
+    } else {
+        let base_fr = match fr_ov_opt {
+            .Some(ov) => if ov > 0.0 && ov == ov { ov } else { spec.follow_range },
+            .None => spec.follow_range,
+        }
+        props.push(S8AttrProp { attr_id: S8_ATTR_FOLLOW_RANGE, base: base_fr, modifiers: [] })
+    }
+    let (eq_armor, eq_tough) = srv.stage8.mobs.equipment_armor.lookup(eid) ?? (0.0f32, 0.0f32)
+    if s8_find_attr_prop(props.view_of(), S8_ATTR_ARMOR).is_none() {
+        let total_armor = spec.armor.to_f64() + eq_armor.to_f64()
+        if total_armor > 0.0 {
+            props.push(S8AttrProp { attr_id: S8_ATTR_ARMOR, base: total_armor, modifiers: [] })
+        }
+    }
+    if s8_find_attr_prop(props.view_of(), S8_ATTR_ARMOR_TOUGHNESS).is_none() && eq_tough > 0.0f32 {
+        props.push(S8AttrProp { attr_id: S8_ATTR_ARMOR_TOUGHNESS, base: eq_tough.to_f64(), modifiers: [] })
+    }
+    let eq_atk = srv.stage8.mobs.equipment_attack.lookup(eid) ?? 0.0f32
+    if s8_find_attr_prop(props.view_of(), S8_ATTR_ATTACK_DAMAGE).is_none() {
+        if spec.attack_damage > 0.0f32 || eq_atk != 0.0f32 {
+            let total_atk = spec.attack_damage.to_f64() + eq_atk.to_f64()
+            if total_atk >= 0.0 {
+                props.push(S8AttrProp { attr_id: S8_ATTR_ATTACK_DAMAGE, base: total_atk, modifiers: [] })
+            }
+        }
+    }
+    props
+}
+
+priv fn s8_write_attr_props(mut srv: ServerState, eid: i32, move props: Vec<S8AttrProp>) -> bool {
+    if props.is_empty() {
+        return false
+    }
+    let old = std.mem.replace(mut props, [])
+    let n = old.len()
+    let sorted: Vec<S8AttrProp> = Vec.with_capacity(n)
+    let used: Vec<bool> = Vec.with_capacity(n)
+    for _ in 0..n {
+        used.push(false)
+    }
+    for _ in 0..n {
+        let best_i: u64 = 0u64
+        let best_id: i32 = 2147483647i32
+        let found = false
+        for j in 0..n {
+            if !used[j] && (!found || old[j].attr_id < best_id) {
+                best_i = j
+                best_id = old[j].attr_id
+                found = true
+            }
+        }
+        if !found {
+            break
+        }
+        used[best_i] = true
+        let picked = std.mem.replace(mut old[best_i], S8AttrProp { attr_id: 0i32, base: 0.0, modifiers: [] })
+        sorted.push(move picked)
+    }
+    srv.writer.clear()
+    srv.writer.write_varint(eid)
+    srv.writer.write_varint(sorted.len().to_i32())
+    for i in 0..sorted.len() {
+        srv.writer.write_varint(sorted[i].attr_id)
+        srv.writer.write_f64_be(sorted[i].base)
+        let mod_len = sorted[i].modifiers.len()
+        srv.writer.write_varint(mod_len.to_i32())
+        for j in 0..mod_len {
+            srv.writer.write_str(sorted[i].modifiers[j].id)
+            srv.writer.write_f64_be(sorted[i].modifiers[j].amount)
+            srv.writer.write_varint(sorted[i].modifiers[j].op)
+        }
+    }
+    true
+}
+
+priv fn s8_write_mob_attributes(mut srv: ServerState, eid: i32, kind: xb_mobs.MobKind) -> bool {
+    if !s8_has_living_wire_data(kind) { return false }
+    let props = s8_collect_mob_attributes(srv, eid.cast_unsigned(), kind)
+    s8_write_attr_props(mut srv, eid, move props)
+}
+
+/// Sends `UpdateAttributes` for a living non-mob entity from its NBT `attributes`
+/// list plus authoritative fallback base values.
+pub fn s8_send_extra_attributes_to(
+    mut srv: ServerState,
+    conn_id: xb_net.ConnId,
+    eid: i32,
+    default_max_hp: f64,
+    default_speed: f64,
+    include_speed: bool,
+    nbt: xb_nbt.NbtCompound,
+) needs { xb_net.NetTransport } {
+    let props = s8_collect_nbt_attributes(nbt, .None)
+    if s8_find_attr_prop(props.view_of(), S8_ATTR_MAX_HEALTH).is_none() {
+        props.push(S8AttrProp { attr_id: S8_ATTR_MAX_HEALTH, base: default_max_hp, modifiers: [] })
+    }
+    if include_speed && s8_find_attr_prop(props.view_of(), S8_ATTR_MOVEMENT_SPEED).is_none() {
+        props.push(S8AttrProp { attr_id: S8_ATTR_MOVEMENT_SPEED, base: default_speed, modifiers: [] })
+    }
+    if !s8_write_attr_props(mut srv, eid, move props) { return }
+    let _ = send_packet_from_writer(mut srv, conn_id, xb_proto.PLAY_CB_UPDATE_ATTRIBUTES)
 }
 
 pub fn s8_send_mob_attributes_to(
@@ -429,11 +779,7 @@ pub fn s8_send_mob_attributes_to(
     eid: i32,
     kind: xb_mobs.MobKind,
 ) needs { xb_net.NetTransport } {
-    srv.writer.clear()
-    xb_proto.UpdateAttributes {
-        entity_id: eid,
-        properties: s8_mob_attribute_snapshots(kind),
-    }.encode(mut srv.writer)
+    if !s8_write_mob_attributes(mut srv, eid, kind) { return }
     let _ = send_packet_from_writer(mut srv, conn_id, xb_proto.PLAY_CB_UPDATE_ATTRIBUTES)
 }
 
@@ -445,11 +791,7 @@ pub fn s8_broadcast_mob_attributes(
     x: f64,
     z: f64,
 ) needs { xb_net.NetTransport } {
-    srv.writer.clear()
-    xb_proto.UpdateAttributes {
-        entity_id: eid.cast_signed(),
-        properties: s8_mob_attribute_snapshots(kind),
-    }.encode(mut srv.writer)
+    if !s8_write_mob_attributes(mut srv, eid.cast_signed(), kind) { return }
     tr_broadcast_to_trackers(mut srv, eid.cast_signed(), xb_proto.PLAY_CB_UPDATE_ATTRIBUTES)
 }
 
@@ -463,33 +805,17 @@ priv fn s8_broadcast_mob_add(
     yaw: f32,
     pitch: f32,
 ) needs { xb_net.NetTransport } {
+    let _ = kind
+    let _ = x
+    let _ = y
+    let _ = z
+    let _ = yaw
+    let _ = pitch
     if srv.play_conns.is_empty() {
         return
     }
     tr_reconcile_all_now(mut srv)
     srv.stage8.pending_mob_first_tick.push((eid, srv.tick))
-    return
-    let pkt = s8_make_add_entity(srv, eid, kind, x, y, z, yaw, pitch)
-    let edim = srv.stage8.entity_dims.lookup(eid.cast_signed()) ?? 0u8
-    let mtid = s8_entity_type_id(srv.stage8, kind)
-    // Bundle delimiter opens the spawn + metadata + equipment group.
-    srv.writer.clear()
-    s8_broadcast_to_viewers_dim_type(mut srv, edim, x, z, xb_proto.PLAY_CB_BUNDLE_DELIMITER, mtid)
-    srv.writer.clear()
-    pkt.encode(mut srv.writer)
-    s8_broadcast_to_viewers_dim_type(mut srv, edim, x, z, xb_proto.PLAY_CB_ADD_ENTITY, mtid)
-    send_mob_metadata_and_equipment(mut srv, eid)
-    let carry = match srv.stage8.vehicle_passengers.lookup(eid) {
-        .Some(l) => !l.is_empty(),
-        .None => false,
-    }
-    if carry {
-        s8_send_vehicle_metadata_passengers(mut srv, eid)
-    }
-    // Bundle delimiter closes the spawn group.
-    srv.writer.clear()
-    s8_broadcast_to_viewers_dim_type(mut srv, edim, x, z, xb_proto.PLAY_CB_BUNDLE_DELIMITER, mtid)
-    s8_broadcast_mob_attributes(mut srv, eid, kind, edim, x, z)
 }
 
 pub fn s8_broadcast_mob_remove_at_with_kind(
@@ -659,16 +985,181 @@ priv fn s8_entity_flags_for(burning: bool) -> u8 {
     if burning { xb_proto.ENTITY_FLAG_ON_FIRE } else { 0u8 }
 }
 
-priv fn s8_make_mob_metadata(
+priv fn s8_fox_flags(srv: ServerState, ueid: u32) -> u8 {
+    let flags: u8 = 0u8
+    if srv.stage8.passive_store.foxes.lookup(ueid) is .Some(fs) {
+        if fs.sitting { flags = flags | 1u8 }
+        if fs.crouching { flags = flags | 4u8 }
+        if fs.pouncing { flags = flags | 16u8 }
+        if fs.sleeping { flags = flags | 32u8 }
+    }
+    if srv.stage8.mob_nbt_extra.get_view(ueid) is .Some(extra) {
+        if extra.get_bool("Sitting") is .Some(v) {
+            if v { flags = flags | 1u8 } else { flags = flags & (1u8 ^ 0xFFu8) }
+        }
+        if extra.get_bool("Crouching") is .Some(v) {
+            if v { flags = flags | 4u8 } else { flags = flags & (4u8 ^ 0xFFu8) }
+        }
+        if extra.get_bool("Interested") is .Some(v) {
+            if v { flags = flags | 8u8 } else { flags = flags & (8u8 ^ 0xFFu8) }
+        }
+        if extra.get_bool("Pouncing") is .Some(v) {
+            if v { flags = flags | 16u8 } else { flags = flags & (16u8 ^ 0xFFu8) }
+        }
+        if extra.get_bool("Sleeping") is .Some(v) {
+            if v { flags = flags | 32u8 } else { flags = flags & (32u8 ^ 0xFFu8) }
+        }
+        if extra.get_bool("Faceplanted") is .Some(v) {
+            if v { flags = flags | 64u8 } else { flags = flags & (64u8 ^ 0xFFu8) }
+        }
+        if extra.get_bool("Defending") is .Some(v) {
+            if v { flags = flags | 128u8 } else { flags = flags & (128u8 ^ 0xFFu8) }
+        }
+    }
+    flags
+}
+
+priv fn s8_warden_client_anger(srv: ServerState, ueid: u32) -> i32 {
+    (srv.stage8.mobs.warden_anger.lookup(ueid) ?? 0u16).to_i32()
+}
+
+priv fn s8_minecart_display_state_id(srv: ServerState, extra: xb_nbt.NbtCompound) -> u32 {
+    let .Some(tag) = extra.get_view("DisplayState") else { return 0u32 }
+    let bname = ""
+    let props_opt: Option<xb_nbt.NbtCompound> = .None
+    match tag {
+        .String(s) => {
+            bname = s.clone()
+        },
+        .Compound(ds) => {
+            if ds.get_str("id") is .Some(id) {
+                bname = id.clone()
+                props_opt = ds.get_compound("properties")
+            } else if ds.get_str("Name") is .Some(name) {
+                bname = name.clone()
+                props_opt = ds.get_compound("Properties")
+            } else if ds.get_str("") is .Some(empty_k) {
+                bname = empty_k.clone()
+            } else {
+                return 0u32
+            }
+        },
+        _ => return 0u32,
+    }
+    if bname.is_empty() {
+        return 0u32
+    }
+    let norm = if bname.contains(":") { bname.clone() } else { "minecraft:$bname" }
+    let regs_opt: Option<view xb_data.BlockRegistry> = match srv.block_registry {
+        .Some(r) => .Some(r),
+        .None => .None,
+    }
+    let .Some(reg) = regs_opt else { return 0u32 }
+    match props_opt {
+        .Some(pc) => {
+            let props: Map<str, str> = Map.new()
+            let pk = pc.keys_view()
+            for i in 0..pk.len() {
+                if pc.get_str(pk[i]) is .Some(pv) {
+                    props.insert(pk[i].clone(), pv.clone())
+                }
+            }
+            xb_data.BlockRegistry.state_from_name_and_props(reg, norm, props) ?? 0u32
+        },
+        .None => reg.default_state_id(norm) ?? 0u32,
+    }
+}
+
+priv fn s8_chest_minecart_default_display_state_id(srv: ServerState) -> u32 {
+    let regs_opt: Option<view xb_data.BlockRegistry> = match srv.block_registry {
+        .Some(r) => .Some(r),
+        .None => .None,
+    }
+    let .Some(reg) = regs_opt else { return 0u32 }
+    let props: Map<str, str> = Map.new()
+    props.insert("facing", "north")
+    xb_data.BlockRegistry.state_from_name_and_props(reg, "minecraft:chest", props)
+        ?? (reg.default_state_id("minecraft:chest") ?? 0u32)
+}
+
+priv fn s8_push_vehicle_metadata(
+    srv: ServerState,
+    mut b: xb_proto.EntityDataBuilder,
+    entity_id: u32,
+    kind: xb_mobs.MobKind,
+) {
+    let disp_id: u32 = 0u32
+    if srv.stage8.mob_nbt_extra.get_view(entity_id) is .Some(extra) {
+        let cname = extra.get_str("CustomName") ?? ""
+        if !cname.is_empty() {
+            b.push_optional_component(2u8, true, xb_proto.TextComponent.plain(cname).to_nbt_tag())
+            if extra.get_bool("CustomNameVisible") ?? true {
+                b.push_bool(xb_proto.META_CUSTOM_NAME_VISIBLE, true)
+            }
+        }
+        if kind == .Minecart {
+            disp_id = s8_minecart_display_state_id(srv, extra)
+            if extra.get_int("DisplayOffset") is .Some(off) {
+                if off != 6i32 {
+                    b.push_varint(12u8, off)
+                }
+            }
+        }
+    }
+    if kind == .Minecart {
+        if disp_id == 0u32 && s8_veh_is_chest(srv, entity_id) {
+            disp_id = s8_chest_minecart_default_display_state_id(srv)
+        }
+        if disp_id != 0u32 {
+            b.w.write_u8(11u8)
+            b.w.write_varint(15i32)
+            b.w.write_varint(disp_id.cast_signed())
+        }
+    }
+    if srv.stage8.vehicle_state.lookup(entity_id) is .Some(vst) {
+        b.push_varint(8u8, vst.hurt_time)
+        b.push_varint(9u8, vst.hurt_dir)
+        b.push_float(10u8, vst.hurt_damage)
+        if kind == .Boat {
+            if vst.paddle_left {
+                b.push_bool(11u8, true)
+            }
+            if vst.paddle_right {
+                b.push_bool(12u8, true)
+            }
+        }
+    }
+    if kind == .Minecart && s8_veh_is_furnace(srv, entity_id) {
+        if (srv.stage8.vehicle_fuel.lookup(entity_id) ?? 0i32) > 0i32 {
+            b.push_bool(13u8, true)
+        }
+    }
+}
+
+priv fn s8_make_mob_metadata_for_kind(
     srv: ServerState,
     entity_id: u32,
+    kind: xb_mobs.MobKind,
     flags: u8,
     pose: i32,
     health: f32,
 ) -> xb_proto.SetEntityData {
     let b = xb_proto.EntityDataBuilder.new()
     b.push_byte(xb_proto.META_ENTITY_FLAGS, flags)
+    if s8_mob_is_silent(srv, entity_id) {
+        b.push_bool(xb_proto.META_SILENT, true)
+    }
+    if s8_mob_no_gravity(srv, entity_id) {
+        b.push_bool(xb_proto.META_NO_GRAVITY, true)
+    }
     b.push_pose(xb_proto.META_POSE, pose)
+    // Vehicles share the simulation table but not LivingEntity's wire schema.
+    // Index 9 on a minecart is the integer hurt direction, not float health.
+    if !s8_has_living_wire_data(kind) {
+        s8_push_vehicle_metadata(srv, mut b, entity_id, kind)
+        let raw_v = b.finish(entity_id.cast_signed())
+        return s8_normalize_mob_meta(srv, entity_id, kind, move raw_v, false)
+    }
     b.push_float(xb_proto.META_LIVING_HEALTH, health)
     let age_ticks: i32 = 0i32
     if srv.stage8.mobs.row_of(entity_id) is .Some(row) {
@@ -677,10 +1168,50 @@ priv fn s8_make_mob_metadata(
             age_ticks = v.age_ticks[row]
         }
     }
-    if srv.stage8.mobs.kind_of(entity_id) is .Some(kind) {
-        s8_push_mob_species_metadata(srv, mut b, entity_id, kind, age_ticks)
+    s8_push_mob_species_metadata(srv, mut b, entity_id, kind, age_ticks)
+    let raw_m = b.finish(entity_id.cast_signed())
+    s8_normalize_mob_meta(srv, entity_id, kind, move raw_m, false)
+}
+
+priv fn s8_make_mob_metadata(
+    srv: ServerState,
+    entity_id: u32,
+    flags: u8,
+    pose: i32,
+    health: f32,
+) -> xb_proto.SetEntityData {
+    let .Some(kind) = srv.stage8.mobs.kind_of(entity_id) else {
+        let b = xb_proto.EntityDataBuilder.new()
+        b.push_byte(xb_proto.META_ENTITY_FLAGS, flags)
+        if s8_mob_is_silent(srv, entity_id) {
+            b.push_bool(xb_proto.META_SILENT, true)
+        }
+        if s8_mob_no_gravity(srv, entity_id) {
+            b.push_bool(xb_proto.META_NO_GRAVITY, true)
+        }
+        b.push_pose(xb_proto.META_POSE, pose)
+        return b.finish(entity_id.cast_signed())
     }
-    b.finish(entity_id.cast_signed())
+    s8_make_mob_metadata_for_kind(srv, entity_id, kind, flags, pose, health)
+}
+
+test "vehicle metadata omits living health and mob flags while living mobs retain health" {
+    let srv = ServerState.minimal(ServerConfig.default())
+    let kinds: Vec<xb_mobs.MobKind> = [.Minecart, .Boat, .Zombie]
+    for kind in kinds {
+        let eid = srv.stage8.mobs.spawn_mob(kind, 0.0, 64.0, 0.0)
+        let meta = s8_make_mob_metadata(srv, eid, 1u8, xb_proto.POSE_STANDING, 6.0f32)
+        let data = meta.raw_entries
+        if kind == .Zombie {
+            assert data[6] == xb_proto.META_LIVING_HEALTH
+            assert data[7].to_i32() == xb_proto.META_SER_FLOAT
+        } else {
+            // Only base flags and pose, never LivingEntity[9] or Mob[15].
+            assert data.len() == 6u64
+            assert data[0] == xb_proto.META_ENTITY_FLAGS && data[2] == 1u8
+            assert data[3] == xb_proto.META_POSE
+        }
+    }
 }
 
 priv fn s8_strip_mc_prefix(name: str) -> str {
@@ -695,8 +1226,11 @@ priv fn s8_make_mob_equipment(
     srv: ServerState,
     entity_id: i32,
     kind: xb_mobs.MobKind,
+    cleared: str,
 ) -> xb_proto.SetEquipment {
-    let _ = kind
+    if !s8_has_living_wire_data(kind) {
+        return xb_proto.SetEquipment { entity_id, entries: [] }
+    }
     let entries: Vec<xb_proto.EquipmentEntry> = Vec.with_capacity(8)
     let keys: [str; 8] = ["mainhand", "offhand", "feet", "legs", "chest", "head", "body", "saddle"]
     let slots: [u8; 8] = [
@@ -712,23 +1246,38 @@ priv fn s8_make_mob_equipment(
     for i in 0..8u64 {
         let wire_stack = xb_proto.WireItemStack.empty()
         if srv.stage8.mob_nbt_extra.get_view(entity_id.cast_unsigned()) is .Some(extra) {
-            if extra.get_compound("equipment") is .Some(eq) {
-                if eq.get_compound(keys[i]) is .Some(ic) {
-                    let id = ic.get_str("id") ?? ""
-                    if !id.is_empty() {
-                        match new_item_stack_by_name(srv, id, 1u8) {
-                            .Some(st) => wire_stack = to_wire_item_stack(srv, st),
-                            .None => {},
-                        }
-                    }
+            if extra.get_view("equipment") is .Some(xb_nbt.NbtTag.Compound(eq)) {
+                if eq.get_view(keys[i]) is .Some(xb_nbt.NbtTag.Compound(ic)) {
+                    wire_stack = to_wire_item_stack(srv, sf_equipment_stack(srv, ic))
                 }
             }
         }
-        if !xb_proto.WireItemStack.is_empty(wire_stack) {
+        if keys[i] == cleared || !xb_proto.WireItemStack.is_empty(wire_stack) {
             entries.push(xb_proto.EquipmentEntry { slot: slots[i], stack: wire_stack })
         }
     }
     xb_proto.SetEquipment { entity_id, entries: move entries }
+}
+
+priv fn s8_send_mob_metadata_packet_for_kind(
+    mut srv: ServerState,
+    entity_id: u32,
+    kind: xb_mobs.MobKind,
+    x: f64,
+    z: f64,
+    flags: u8,
+    pose: i32,
+    health: f32,
+) needs { xb_net.NetTransport } {
+    let _ = x
+    let _ = z
+    let meta = s8_make_mob_metadata_for_kind(srv, entity_id, kind, flags, pose, health)
+    if meta.raw_entries.is_empty() {
+        return
+    }
+    srv.writer.clear()
+    meta.encode(mut srv.writer)
+    tr_broadcast_to_trackers(mut srv, entity_id.cast_signed(), xb_proto.PLAY_CB_SET_ENTITY_DATA)
 }
 
 priv fn s8_send_mob_metadata_packet(
@@ -740,10 +1289,25 @@ priv fn s8_send_mob_metadata_packet(
     pose: i32,
     health: f32,
 ) needs { xb_net.NetTransport } {
+    let _ = x
+    let _ = z
     let meta = s8_make_mob_metadata(srv, entity_id, flags, pose, health)
+    if meta.raw_entries.is_empty() {
+        return
+    }
     srv.writer.clear()
     meta.encode(mut srv.writer)
     tr_broadcast_to_trackers(mut srv, entity_id.cast_signed(), xb_proto.PLAY_CB_SET_ENTITY_DATA)
+}
+
+priv fn s8_sync_villager_data(mut srv: ServerState, eid: u32) needs { xb_net.NetTransport } {
+    if srv.play_conns.is_empty() { return }
+    let b = xb_proto.EntityDataBuilder.new()
+    sf_push_live_villager_data(srv, mut b, eid)
+    let meta = b.finish(eid.cast_signed())
+    srv.writer.clear()
+    meta.encode(mut srv.writer)
+    tr_broadcast_to_trackers(mut srv, eid.cast_signed(), xb_proto.PLAY_CB_SET_ENTITY_DATA)
 }
 
 /// Resends the mob's current full `SetEntityData` (no equipment) to its trackers.
@@ -804,7 +1368,15 @@ pub fn send_mob_metadata_and_equipment(
     let health = if alive { hp } else { 0.0f32 }
     srv.stage8.last_sent_on_fire.insert(entity_id, burning)
     s8_send_mob_metadata_packet(mut srv, entity_id, mx, mz, flags, pose, health)
-    let equip = s8_make_mob_equipment(srv, entity_id.cast_signed(), kind)
+    s8_broadcast_equipment(mut srv, entity_id, kind, "")
+}
+
+/// Omitting an empty slot leaves its last item equipped on existing viewers.
+priv fn s8_broadcast_equipment(
+    mut srv: ServerState, entity_id: u32, kind: xb_mobs.MobKind, cleared: str,
+) needs { xb_net.NetTransport } {
+    if srv.play_conns.is_empty() { return }
+    let equip = s8_make_mob_equipment(srv, entity_id.cast_signed(), kind, cleared)
     if equip.entries.len() > 0u64 {
         srv.writer.clear()
         let enc_ok = try {
@@ -828,6 +1400,33 @@ pub fn send_mob_metadata_and_equipment(
     }
 }
 
+priv fn s8_kind_has_baby_16(kind: xb_mobs.MobKind) -> bool {
+    match kind {
+        .Cow | .Mooshroom | .Pig | .Chicken | .Sheep | .Rabbit | .Wolf | .Cat
+        | .Ocelot | .Fox | .Parrot | .Goat | .Frog | .Axolotl | .Armadillo
+        | .Turtle | .PolarBear | .Panda | .Squid | .GlowSquid | .Dolphin
+        | .HappyGhast | .Hoglin | .Zoglin | .Strider | .Villager
+        | .Horse | .Donkey | .Mule | .SkeletonHorse | .ZombieHorse
+        | .Llama | .TraderLlama | .Camel | .CamelHusk
+        | .Zombie | .Husk | .Drowned | .Frostbite | .ZombieVillager | .ZombifiedPiglin
+        | .Piglin | .Slime | .MagmaCube | .SulfurCube => true,
+        _ => false,
+    }
+}
+
+priv fn s8_kind_has_age_locked_17(kind: xb_mobs.MobKind) -> bool {
+    match kind {
+        .Cow | .Mooshroom | .Pig | .Chicken | .Sheep | .Rabbit | .Wolf | .Cat
+        | .Ocelot | .Fox | .Parrot | .Goat | .Frog | .Axolotl | .Armadillo
+        | .Turtle | .PolarBear | .Panda | .Squid | .GlowSquid | .Dolphin
+        | .HappyGhast | .Hoglin | .Zoglin | .Strider | .Villager
+        | .Horse | .Donkey | .Mule | .SkeletonHorse | .ZombieHorse
+        | .Llama | .TraderLlama | .Camel | .CamelHusk
+        | .Piglin | .Slime | .MagmaCube | .SulfurCube | .Tadpole => true,
+        _ => false,
+    }
+}
+
 priv fn s8_meta_skip_and_is_default(
     kind: xb_mobs.MobKind,
     idx: u8,
@@ -838,27 +1437,53 @@ priv fn s8_meta_skip_and_is_default(
     if ser == 0i32 {
         let b = r.read_u8()?
         let omit = (idx == 0u8 && b == 0u8)
-            || (idx == 15u8 && b == 0u8)
+            || (s8_has_living_wire_data(kind) && idx == 15u8 && b == 0u8)
             || ((kind == .Sheep || kind == .Cat) && idx == 18u8 && b == 0u8)
+            || (kind == .Fox && idx == 19u8 && b == 0u8)
         return (true, omit, false)
     }
     if ser == 1i32 {
         let v = r.read_varint()?
         let is_zombie = kind == .Zombie || kind == .Husk || kind == .Drowned
             || kind == .Frostbite || kind == .ZombifiedPiglin
-        let omit = (is_zombie && idx == 17u8 && v == 0i32)
+        let omit = (idx == 1u8 && v == 300i32)
+            || (idx == 7u8 && v == 0i32)
+            || (kind == .Boat && ((idx == 8u8 && v == 0i32) || (idx == 9u8 && v == 1i32) || (idx == 13u8 && v == 0i32)))
+            || (kind == .Minecart && ((idx == 8u8 && v == 0i32) || (idx == 9u8 && v == 1i32) || (idx == 12u8 && v == 6i32)))
+            || (is_zombie && idx == 17u8 && v == 0i32)
             || (kind == .Villager && idx == 18u8 && v == 0i32)
             || (kind == .Creeper && idx == 16u8 && v == -1i32)
+            || (kind == .Panda && idx == 18u8 && v == 0i32)
+            || (kind == .Warden && idx == 16u8 && v == 0i32)
+            || (kind == .Fox && idx == 18u8 && v == 0i32)
+            || (kind == .Wolf && idx == 21u8 && v == 14i32)
             || (kind == .Cat && idx == 23u8 && v == 14i32)
         return (true, omit, false)
     }
     if ser == 2i32 {
-        let _ = r.read_varlong()?
-        return (true, false, false)
+        let v = r.read_varlong()?
+        let omit = kind == .Wolf && idx == 22u8 && v == -1i64
+        return (true, omit, false)
     }
     if ser == 3i32 {
-        let _ = r.read_f32_be()?
+        let fv = r.read_f32_be()?
+        let omit = (kind == .Boat || kind == .Minecart) && idx == 10u8 && fv == 0.0f32
+        return (true, omit, false)
+    }
+    if ser == 4i32 {
+        let _ = r.read_str(32767u64)?
         return (true, false, false)
+    }
+    if ser == 5i32 {
+        let _ = r.read_nbt_network_tag()?
+        return (true, false, false)
+    }
+    if ser == 6i32 {
+        let has = r.read_bool()?
+        if has {
+            let _ = r.read_nbt_network_tag()?
+        }
+        return (true, idx == 2u8 && !has, false)
     }
     if ser == 8i32 {
         let bv = r.read_bool()?
@@ -867,20 +1492,36 @@ priv fn s8_meta_skip_and_is_default(
         }
         let is_zombie = kind == .Zombie || kind == .Husk || kind == .Drowned
             || kind == .Frostbite || kind == .ZombifiedPiglin
-        let omit = (kind == .Sheep && !bv && (idx == 16u8 || idx == 17u8))
-            || (kind == .Cat && !bv && (idx == 16u8 || idx == 17u8 || idx == 21u8 || idx == 22u8))
-            || (is_zombie && !bv && (idx == 16u8 || idx == 18u8 || idx == 19u8))
-            || (kind == .Villager && !bv && (idx == 16u8 || idx == 17u8))
+        let omit = ((idx == 3u8 || idx == 4u8 || idx == 5u8) && !bv)
+            || (kind == .Boat && (idx == 11u8 || idx == 12u8) && !bv)
+            || (kind == .Minecart && idx == 13u8 && !bv)
+            || (s8_kind_has_baby_16(kind) && idx == 16u8 && !bv)
+            || (s8_kind_has_age_locked_17(kind) && idx == 17u8 && !bv)
+            || (kind == .Cat && !bv && (idx == 21u8 || idx == 22u8))
+            || (is_zombie && !bv && (idx == 18u8 || idx == 19u8))
+            || (kind == .Wolf && !bv && idx == 20u8)
             || (kind == .Enderman && !bv && (idx == 17u8 || idx == 18u8))
             || (kind == .Creeper && !bv && (idx == 17u8 || idx == 18u8))
         return (true, omit, false)
     }
-    if ser == 15i32 {
-        let v = r.read_varint()?
-        let omit = kind == .Enderman && idx == 16u8 && v == 0i32
-        return (true, omit, false)
+    if ser == 9i32 || ser == 39i32 {
+        let _ = r.read_f32_be()?
+        let _ = r.read_f32_be()?
+        let _ = r.read_f32_be()?
+        return (true, false, false)
     }
-    if ser == 12i32 || ser == 19i32 {
+    if ser == 10i32 {
+        let _ = r.read_position()?
+        return (true, false, false)
+    }
+    if ser == 11i32 {
+        let present = r.read_bool()?
+        if present {
+            let _ = r.read_position()?
+        }
+        return (true, false, false)
+    }
+    if ser == 12i32 || ser == 14i32 || ser == 19i32 || ser == 42i32 || ser == 43i32 {
         let _ = r.read_varint()?
         return (true, false, false)
     }
@@ -889,10 +1530,17 @@ priv fn s8_meta_skip_and_is_default(
         if present {
             let _ = r.read_bytes(16u64)?
         }
-        let omit = kind == .Cat && idx == 19u8 && !present
+        let omit = (kind == .Cat && idx == 19u8 && !present)
+            || (kind == .Fox && (idx == 20u8 || idx == 21u8) && !present)
+        return (true, omit, false)
+    }
+    if ser == 15i32 {
+        let v = r.read_varint()?
+        let omit = ((kind == .Enderman && idx == 16u8) || (kind == .Minecart && idx == 11u8)) && v == 0i32
         return (true, omit, false)
     }
     if ser == 18i32 {
+        // Pair explicitly even for a plains novice with no job.
         let _ = r.read_varint()?
         let _ = r.read_varint()?
         let _ = r.read_varint()?
@@ -902,21 +1550,29 @@ priv fn s8_meta_skip_and_is_default(
         let p = r.read_varint()?
         return (true, idx == 6u8 && p == 0i32, false)
     }
-    if (ser >= 21i32 && ser <= 32i32) || (ser >= 35i32 && ser <= 38i32) {
+    if (ser >= 21i32 && ser <= 32i32) || (ser >= 34i32 && ser <= 38i32) {
         let v = r.read_varint()?
         let omit = kind == .Cat && idx == 24u8 && v == 0i32
         return (true, omit, false)
     }
+    if ser == 40i32 {
+        let _ = r.read_f32_be()?
+        let _ = r.read_f32_be()?
+        let _ = r.read_f32_be()?
+        let _ = r.read_f32_be()?
+        return (true, false, false)
+    }
     (false, false, false)
 }
 
-priv fn s8_filter_non_default_mob_meta(
+priv fn s8_normalize_mob_meta(
     srv: ServerState,
     entity_id: u32,
     kind: xb_mobs.MobKind,
     move pkt: xb_proto.SetEntityData,
+    filter_defaults: bool,
 ) -> xb_proto.SetEntityData {
-    let has_vdata = if kind == .Villager {
+    let has_vdata = if filter_defaults && kind == .Villager {
         match srv.stage8.mob_nbt_extra.get_view(entity_id) {
             .Some(ex) => ex.get_compound("VillagerData").is_some(),
             .None => false,
@@ -925,32 +1581,79 @@ priv fn s8_filter_non_default_mob_meta(
         false
     }
     let src = pkt.raw_entries.view_of()
-    let out: Vec<u8> = Vec.with_capacity(src.len())
+    let entries: Vec<(u8, Vec<u8>)> = Vec.with_capacity(16)
+    let tail: Vec<u8> = []
     let r = xb_proto.PacketReader.new(src)
     let ok = try {
         while !r.is_empty() {
             let start = r.position()
             let idx = r.read_u8()?
             let ser = r.read_varint()?
+            if kind == .Fox && idx == 19u8 && ser == 0i32 {
+                let _ = r.read_u8()?
+                let fflags = s8_fox_flags(srv, entity_id)
+                if !(filter_defaults && fflags == 0u8) {
+                    entries.push((idx, [idx, 0u8, fflags]))
+                }
+                continue
+            }
+            if kind == .Warden && idx == 16u8 && ser == 1i32 {
+                let _ = r.read_varint()?
+                let anger = s8_warden_client_anger(srv, entity_id)
+                if !(filter_defaults && anger == 0i32) {
+                    let pw = xb_proto.PacketWriter.new()
+                    pw.write_u8(idx)
+                    pw.write_varint(1i32)
+                    pw.write_varint(anger)
+                    entries.push((idx, xb_proto.PacketWriter.into_vec(move pw)))
+                }
+                continue
+            }
+            if kind == .Tadpole && idx == 17u8 && ser == 8i32 {
+                let _ = r.read_bool()?
+                let locked = match srv.stage8.mob_nbt_extra.get_view(entity_id) {
+                    .Some(ex) => s8_mob_extra_bool_num(ex, "AgeLocked") ?? false,
+                    .None => false,
+                }
+                if !(filter_defaults && !locked) {
+                    entries.push((idx, [idx, 8u8, if locked { 1u8 } else { 0u8 }]))
+                }
+                continue
+            }
+            if kind == .Panda && idx == 18u8 && ser == 1i32 {
+                let _ = r.read_varint()?
+                let unhappy = match srv.stage8.mob_nbt_extra.get_view(entity_id) {
+                    .Some(ex) => s8_mob_extra_i32_num(ex, "UnhappyCounter") ?? 0i32,
+                    .None => 0i32,
+                }
+                if !(filter_defaults && unhappy == 0i32) {
+                    let pw = xb_proto.PacketWriter.new()
+                    pw.write_u8(idx)
+                    pw.write_varint(1i32)
+                    pw.write_varint(unhappy)
+                    entries.push((idx, xb_proto.PacketWriter.into_vec(move pw)))
+                }
+                continue
+            }
             let (cont, omit, force_v20) = s8_meta_skip_and_is_default(kind, idx, ser, mut r)?
             if !cont {
                 for j in start..src.len() {
-                    out.push(src[j])
+                    tail.push(src[j])
                 }
                 break
             }
-            if omit {
+            if filter_defaults && omit {
                 continue
             }
             let end = r.position()
-            if force_v20 && has_vdata {
-                out.push(idx)
-                out.push(8u8)
-                out.push(1u8)
+            if filter_defaults && force_v20 && has_vdata {
+                entries.push((idx, [idx, 8u8, 1u8]))
             } else {
+                let raw: Vec<u8> = Vec.with_capacity(end - start)
                 for j in start..end {
-                    out.push(src[j])
+                    raw.push(src[j])
                 }
+                entries.push((idx, move raw))
             }
         }
         true
@@ -963,7 +1666,44 @@ priv fn s8_filter_non_default_mob_meta(
     if !ok {
         return pkt
     }
+    let out: Vec<u8> = Vec.with_capacity(src.len())
+    let used: Vec<bool> = Vec.with_capacity(entries.len())
+    for _ in 0..entries.len() {
+        used.push(false)
+    }
+    for _ in 0..entries.len() {
+        let best_i: u64 = 0u64
+        let best_idx: u8 = 255u8
+        let found = false
+        for j in 0..entries.len() {
+            if !used[j] && (!found || entries[j].0 < best_idx) {
+                best_i = j
+                best_idx = entries[j].0
+                found = true
+            }
+        }
+        if !found {
+            break
+        }
+        used[best_i] = true
+        let bv = entries[best_i].1.view_of()
+        for k in 0..bv.len() {
+            out.push(bv[k])
+        }
+    }
+    for k in 0..tail.len() {
+        out.push(tail[k])
+    }
     xb_proto.SetEntityData { entity_id: pkt.entity_id, raw_entries: move out }
+}
+
+priv fn s8_filter_non_default_mob_meta(
+    srv: ServerState,
+    entity_id: u32,
+    kind: xb_mobs.MobKind,
+    move pkt: xb_proto.SetEntityData,
+) -> xb_proto.SetEntityData {
+    s8_normalize_mob_meta(srv, entity_id, kind, move pkt, true)
 }
 
 priv fn s8_send_mob_metadata_to(
@@ -990,6 +1730,9 @@ priv fn s8_send_mob_metadata_to(
     srv.stage8.last_sent_on_fire.insert(entity_id, burning)
     let raw_meta = s8_make_mob_metadata(srv, entity_id, flags, pose, health)
     let meta = s8_filter_non_default_mob_meta(srv, entity_id, kind, move raw_meta)
+    if meta.raw_entries.is_empty() {
+        return
+    }
     srv.writer.clear()
     meta.encode(mut srv.writer)
     let _ = send_packet_from_writer(mut srv, conn_id, xb_proto.PLAY_CB_SET_ENTITY_DATA)
@@ -1001,7 +1744,7 @@ priv fn s8_send_mob_equipment_to(
     entity_id: u32,
 ) needs { xb_net.NetTransport } {
     let .Some(kind) = srv.stage8.mobs.kind_of(entity_id) else { return }
-    let equip = s8_make_mob_equipment(srv, entity_id.cast_signed(), kind)
+    let equip = s8_make_mob_equipment(srv, entity_id.cast_signed(), kind, "")
     if equip.entries.len() > 0u64 {
         srv.writer.clear()
         let enc_ok = try {
@@ -1025,15 +1768,6 @@ priv fn s8_send_mob_equipment_to(
     }
 }
 
-priv fn s8_send_mob_metadata_and_equipment_to(
-    mut srv: ServerState,
-    conn_id: xb_net.ConnId,
-    entity_id: u32,
-) needs { xb_net.NetTransport } {
-    s8_send_mob_metadata_to(mut srv, conn_id, entity_id)
-    s8_send_mob_equipment_to(mut srv, conn_id, entity_id)
-}
-
 priv fn s8_broadcast_mob_death(
     mut srv: ServerState,
     entity_id: u32,
@@ -1045,10 +1779,39 @@ priv fn s8_broadcast_mob_death(
     let _ = srv.stage8.last_sent_on_fire.remove(entity_id)
     let mob_dim = srv.stage8.entity_dims.lookup(entity_id.cast_signed()) ?? 0u8
     if kind != .Boat && kind != .Minecart {
+        if srv.hot_plugins.observing_commits || srv.hot_plugins.observing_damage {
+            let kind_name = xb_mobs.mob_spec(kind).registry_name
+            let tags = snapshot_entity_tags_csv(srv, entity_id)
+            if srv.hot_plugins.observing_commits {
+                let killer_conn = mob_kill_credit(srv, entity_id) ?? 0u64
+                queue_plugin_mob_death(
+                    mut srv,
+                    killer_conn,
+                    mob_dim,
+                    entity_id,
+                    kind_name,
+                    x,
+                    y,
+                    z,
+                )
+            }
+            queue_plugin_entity_removed(
+                mut srv,
+                mob_dim,
+                entity_id,
+                kind_name,
+                x,
+                y,
+                z,
+                "death",
+                tags,
+            )
+        }
         if game_event_dispatch_death(mut srv, mob_dim, GE_ENTITY_DIE, x, y, z, entity_id.cast_signed()) {
             let _ = srv.stage8.catalyst_consumed_xp.insert(entity_id)
         }
     }
+    tr_begin_mob_death(mut srv, entity_id.cast_signed(), kind, mob_dim, x, y, z)
     if srv.play_conns.is_empty() {
         return
     }
@@ -1060,8 +1823,8 @@ priv fn s8_broadcast_mob_death(
         event_id: xb_proto.ENTITY_EVENT_DEATH,
     }.encode(mut srv.writer)
     tr_broadcast_to_trackers(mut srv, entity_id.cast_signed(), xb_proto.PLAY_CB_ENTITY_EVENT)
-    s8_send_mob_metadata_packet(mut srv, entity_id, x, z, flags, xb_proto.POSE_DYING, 0.0f32)
-    let equip = s8_make_mob_equipment(srv, entity_id.cast_signed(), kind)
+    s8_send_mob_metadata_packet_for_kind(mut srv, entity_id, kind, x, z, flags, xb_proto.POSE_DYING, 0.0f32)
+    let equip = s8_make_mob_equipment(srv, entity_id.cast_signed(), kind, "")
     if equip.entries.len() > 0u64 {
         srv.writer.clear()
         let enc_ok = try {
@@ -1084,7 +1847,6 @@ priv fn s8_broadcast_mob_death(
         }
     }
     s8_play_mob_sound_at(mut srv, entity_id, kind, 1u8, x, y, z)
-    tr_remove_entity(mut srv, entity_id.cast_signed())
 }
 
 priv fn s8_broadcast_mob_hurt(
@@ -1152,17 +1914,44 @@ priv fn s8_min_player_dist_sq(
     if found { best } else { 1000000.0 }
 }
 
-/// Takes a mob out of the world without death effects and tells its viewers.
-pub fn s8_remove_live_mob(mut srv: ServerState, ueid: u32, x: f64, z: f64) needs { xb_net.NetTransport } {
+/// Takes a mob out of the world without death effects, tells its viewers,
+/// and emits `HOT_EVENT_ENTITY_REMOVED` when `cause` is known.
+pub fn s8_remove_live_mob_with_cause(
+    mut srv: ServerState,
+    ueid: u32,
+    x: f64,
+    z: f64,
+    cause: str,
+) needs { xb_net.NetTransport } {
     let eid = ueid.cast_signed()
     let dim = srv.stage8.entity_dims.lookup(eid) ?? 0u8
+    let pos_y = match srv.stage8.mobs.pos_of(ueid) {
+        .Some((_, py, _)) => py,
+        .None => 0.0,
+    }
+    let kind_name = match srv.stage8.mobs.kind_of(ueid) {
+        .Some(k) => xb_mobs.mob_spec(k).registry_name,
+        .None => "",
+    }
+    let tags = if !cause.is_empty() && (srv.hot_plugins.observing_commits || srv.hot_plugins.observing_damage) {
+        snapshot_entity_tags_csv(srv, ueid)
+    } else {
+        ""
+    }
     let key = xb_math.ChunkPos.new(floor_to_i32(x) >> 4, floor_to_i32(z) >> 4).pack_long()
     mark_entity_chunk_dirty(mut srv, dim, key)
     s8_broadcast_mob_remove_at(mut srv, ueid, x, z)
     let _ = srv.stage8.last_sent_pos.remove(ueid)
     let _ = srv.stage8.last_sent_on_fire.remove(ueid)
     s8_cleanup_entity_state(mut srv, eid)
-    let _ = srv.stage8.mobs.despawn_mob(ueid)
+    if srv.stage8.mobs.despawn_mob(ueid) && !cause.is_empty() {
+        queue_plugin_entity_removed(mut srv, dim, ueid, kind_name, x, pos_y, z, cause, tags)
+    }
+}
+
+/// Takes a mob out of the world without death effects and tells its viewers.
+pub fn s8_remove_live_mob(mut srv: ServerState, ueid: u32, x: f64, z: f64) needs { xb_net.NetTransport } {
+    s8_remove_live_mob_with_cause(mut srv, ueid, x, z, "")
 }
 
 priv fn s8_despawn_hostiles_if_peaceful(mut srv: ServerState) needs { xb_net.NetTransport } {
@@ -1175,7 +1964,9 @@ priv fn s8_despawn_hostiles_if_peaceful(mut srv: ServerState) needs { xb_net.Net
         i -= 1u64
         let eid: u32 = 0u32
         let mx: f64 = 0.0
+        let my: f64 = 0.0
         let mz: f64 = 0.0
+        let kind_name: str = ""
         let should: bool = false
         {
             let v = srv.stage8.mobs.hot.view_of()
@@ -1185,17 +1976,26 @@ priv fn s8_despawn_hostiles_if_peaceful(mut srv: ServerState) needs { xb_net.Net
                     if xb_mobs.mob_spec(kind).category == .Monster {
                         eid = v.entity_id[i]
                         mx = v.x[i]
+                        my = v.y[i]
                         mz = v.z[i]
+                        kind_name = xb_mobs.mob_spec(kind).registry_name
                         should = true
                     }
                 }
             }
         }
         if should {
+            let dim = srv.stage8.entity_dims.lookup(eid.cast_signed()) ?? 0u8
+            let tags = if srv.hot_plugins.observing_commits || srv.hot_plugins.observing_damage {
+                snapshot_entity_tags_csv(srv, eid)
+            } else {
+                ""
+            }
             if srv.stage8.mobs.despawn_mob(eid) {
                 let _ = srv.stage8.last_sent_pos.remove(eid)
                 let _ = srv.stage8.last_sent_on_fire.remove(eid)
                 s8_broadcast_mob_remove_at(mut srv, eid, mx, mz)
+                queue_plugin_entity_removed(mut srv, dim, eid, kind_name, mx, my, mz, "peaceful", tags)
             }
         }
     }
@@ -1209,125 +2009,10 @@ pub fn stage8_send_existing_mobs_to_joiner(
     px: f64,
     pz: f64,
 ) needs { xb_net.NetTransport } {
+    let _ = conn_id
+    let _ = px
+    let _ = pz
     tr_reconcile_all_now(mut srv)
-    return
-    if srv.stage8.mobs.is_empty() && srv.stage8.extras.is_empty() {
-        return
-    }
-    let max_d2 = s8_tracking_range_sq(srv)
-    if srv.sessions.get_view(conn_id.raw) is .Some(ps) {
-        let pv = player_view_distance(srv, ps).to_f64() * 16.0
-        let pv2 = pv * pv
-        if pv2 < max_d2 {
-            max_d2 = pv2
-        }
-    }
-    // Bundle delimiter opens the spawn + metadata + equipment group.
-    srv.writer.clear()
-    let _ = send_packet_from_writer(mut srv, conn_id, xb_proto.PLAY_CB_BUNDLE_DELIMITER)
-    let to_send: Vec<xb_proto.AddEntity> = []
-    let to_sync: Vec<u32> = []
-    {
-        let v = srv.stage8.mobs.hot.view_of()
-        let n = srv.stage8.mobs.hot.len()
-        for i in 0..n {
-            if !v.alive[i] {
-                continue
-            }
-            let mx = v.x[i]
-            let mz = v.z[i]
-            let dx = mx - px
-            let dz = mz - pz
-            if dx * dx + dz * dz > max_d2 {
-                continue
-            }
-            if xb_mobs.MobKind.from_id(v.kind_id[i]) is .Some(kind) {
-                to_send.push(s8_make_add_entity(
-                    srv,
-                    v.entity_id[i],
-                    kind,
-                    mx,
-                    v.y[i],
-                    mz,
-                    v.yaw[i],
-                    v.pitch[i],
-                ))
-                to_sync.push(v.entity_id[i])
-            }
-        }
-    }
-    for i in 0..to_send.len() {
-        srv.writer.clear()
-        to_send[i].encode(mut srv.writer)
-        let _ = send_packet_from_writer(mut srv, conn_id, xb_proto.PLAY_CB_ADD_ENTITY)
-        s8_send_mob_metadata_and_equipment_to(mut srv, conn_id, to_sync[i])
-        if srv.stage8.mobs.kind_of(to_sync[i]) is .Some(k) {
-            s8_send_mob_attributes_to(mut srv, conn_id, to_sync[i].cast_signed(), k)
-        }
-        let carry = match srv.stage8.vehicle_passengers.lookup(to_sync[i]) {
-            .Some(l) => !l.is_empty(),
-            .None => false,
-        }
-        if carry {
-            s8_send_set_passengers_to(mut srv, conn_id, to_sync[i])
-        }
-    }
-    if !srv.stage8.extras.is_empty() {
-        let pdim = s8_dim_to_u8(stage10_player_dim(srv.stage10, conn_id.raw))
-        for i in 0..srv.stage8.extras.len() {
-            let e = srv.stage8.extras[i]
-            if !e.alive || e.dim != pdim {
-                continue
-            }
-            // Entries without `sent_extra_add` are announced by the next tick
-            // broadcast to every viewer in range; send only already-announced ones.
-            if !srv.stage8.sent_extra_add.contains(e.entity_id) {
-                continue
-            }
-            let dx = e.x - px
-            let dz = e.z - pz
-            if dx * dx + dz * dz > max_d2 {
-                continue
-            }
-            let uuid = entity_uuid(srv, e.entity_id.cast_unsigned())
-            srv.writer.clear()
-            xb_proto.AddEntity {
-                id: e.entity_id,
-                uuid,
-                entity_type: s8_extra_type_id(e.kind),
-                x: e.x,
-                y: e.y,
-                z: e.z,
-                vx: e.vx,
-                vy: e.vy,
-                vz: e.vz,
-                x_rot: xb_proto.pack_angle_byte(e.pitch),
-                y_rot: xb_proto.pack_angle_byte(e.yaw),
-                y_head_rot: xb_proto.pack_angle_byte(e.yaw),
-                data: 0,
-            }.encode(mut srv.writer)
-            let _ = send_packet_from_writer(mut srv, conn_id, xb_proto.PLAY_CB_ADD_ENTITY)
-            if e.kind == S8_EXTRA_SLIME || e.kind == S8_EXTRA_MAGMA_CUBE {
-                let hp = s8_extra_slime_hp(srv, e)
-                let b = xb_proto.EntityDataBuilder.new()
-                b.push_float(9u8, hp)
-                if e.no_ai || srv.stage7.entity_no_ai.contains(e.entity_id) {
-                    b.push_byte(15u8, 1u8)
-                }
-                b.push_varint(18u8, e.size)
-                srv.writer.clear()
-                b.finish(e.entity_id).encode(mut srv.writer)
-                let _ = send_packet_from_writer(mut srv, conn_id, xb_proto.PLAY_CB_SET_ENTITY_DATA)
-            }
-            if decor_is_kind(e.kind) {
-                decor_send_metadata_to_conn(mut srv, conn_id, e.entity_id)
-            }
-            et_on_joiner(mut srv, conn_id, e.entity_id)
-        }
-    }
-    // Bundle delimiter closes the join spawn group.
-    srv.writer.clear()
-    let _ = send_packet_from_writer(mut srv, conn_id, xb_proto.PLAY_CB_BUNDLE_DELIMITER)
 }
 
 /// Backwards-compatible entry point used by the play-join path.
@@ -1347,6 +2032,7 @@ priv fn s8_use_entity_dim(mut srv: ServerState, eid: i32) -> u8 {
     previous
 }
 
+/// Cart contents, projectiles and equipment already have live item IDs.
 priv fn s8_spawn_mob_drops(
     mut srv: ServerState,
     x: f64,
@@ -1354,27 +2040,41 @@ priv fn s8_spawn_mob_drops(
     z: f64,
     drops: [xb_menu.ItemStack],
 ) -> u64 needs { xb_net.NetTransport } {
-    let spawned: u64 = 0u64
-    let n = drops.len()
-    if n == 0u64 {
-        return 0u64
+    let spawned = 0u64
+    for i in 0..drops.len() {
+        if xb_menu.is_empty(drops[i]) { continue }
+        if drop_at(mut srv, x, y, z, xb_menu.clone_stack(drops[i])) > 0 {
+            spawned += 1u64
+        }
+    }
+    spawned
+}
+
+/// The mob simulation rolls tables without a live registry. Resolve only
+/// those stacks; interpreting a live ID as a hash silently loses valid loot.
+priv fn s8_spawn_table_drops(
+    mut srv: ServerState,
+    x: f64,
+    y: f64,
+    z: f64,
+    drops: [xb_menu.ItemStack],
+) -> u64 needs { xb_net.NetTransport } {
+    if !srv.stage7.gamerules.do_mob_loot || drops.is_empty() { return 0u64 }
+    if srv.item_registry.is_none() {
+        return s8_spawn_mob_drops(mut srv, x, y, z, drops)
     }
     s8_build_drop_item_ids(mut srv)
-    for i in 0..n {
-        let st = xb_menu.clone_stack(drops[i])
-        if xb_menu.is_empty(st) {
+    let spawned = 0u64
+    for i in 0..drops.len() {
+        if xb_menu.is_empty(drops[i]) { continue }
+        let .Some((item_id, max_stack)) = srv.stage8.drop_item_ids.lookup(drops[i].item_id) else {
+            srv.log_line("mob loot names an unknown item (hash ${drops[i].item_id}); not dropped")
             continue
         }
-        if srv.item_registry.is_some() {
-            let .Some((item_id, max_stack)) = srv.stage8.drop_item_ids.lookup(st.item_id) else {
-                srv.log_line("mob loot names an unknown item (hash ${st.item_id}); not dropped")
-                continue
-            }
-            st.item_id = item_id
-            st.max_stack = max_stack
-        }
-        let eid = drop_at(mut srv, x, y, z, move st)
-        if eid > 0 {
+        let st = xb_menu.clone_stack(drops[i])
+        st.item_id = item_id
+        st.max_stack = max_stack
+        if drop_at(mut srv, x, y, z, move st) > 0 {
             spawned += 1u64
         }
     }
@@ -1383,6 +2083,7 @@ priv fn s8_spawn_mob_drops(
 
 /// A charged creeper's explosion leaves the head of the first victim that has one.
 priv fn s8_drop_blast_head(mut srv: ServerState, dim: u8, kills: [BlastKill]) needs { xb_net.NetTransport } {
+    if !srv.stage7.gamerules.do_mob_loot { return }
     for i in 0..kills.len() {
         let head = s8_charged_creeper_head(kills[i].kind)
         if !head.is_empty() && new_item_stack_by_name(srv, head, 1u8) is .Some(stack) {
@@ -1434,7 +2135,7 @@ priv fn s8_apply_mob_damage_to_player(
     bypass_armor: bool,
     bypass_shield: bool,
     death_msg: str,
-) needs { xb_net.NetTransport } {
+) needs { xb_net.NetTransport, xb_plugins.HotLoader } {
     let _ = s8_apply_mob_damage_to_player_ex(
         mut srv,
         target_player_eid,
@@ -1445,6 +2146,16 @@ priv fn s8_apply_mob_damage_to_player(
         bypass_armor,
         bypass_shield,
         death_msg,
+    )
+}
+
+/// Mob melee shares the physical armor and blocking rules of player melee,
+/// but retains its own damage type and attacker on the wire.
+priv fn s8_mob_melee_player(
+    mut srv: ServerState, target: i32, amount: f32, mob: i32, pos: Option<xb_proto.WireVec3>, death_msg: str,
+) -> bool needs { xb_net.NetTransport, xb_plugins.HotLoader } {
+    s8_apply_mob_damage_to_player_direct_kind(
+        mut srv, target, amount, .PlayerAttack, mob, mob, pos, false, false, death_msg, "mob_attack",
     )
 }
 
@@ -1459,9 +2170,155 @@ priv fn s8_apply_mob_damage_to_player_ex(
     bypass_armor: bool,
     bypass_shield: bool,
     death_msg: str,
-) -> bool needs { xb_net.NetTransport } {
-    let .Some(cid) = find_conn_by_entity_id(srv, target_player_eid) else { return false }
-    let .Some(s) = srv.sessions.remove(cid) else { return false }
+) -> bool needs { xb_net.NetTransport, xb_plugins.HotLoader } {
+    s8_apply_mob_damage_to_player_direct(
+        mut srv,
+        target_player_eid,
+        raw_damage,
+        kind,
+        attacker_eid,
+        attacker_eid,
+        src_pos,
+        bypass_armor,
+        bypass_shield,
+        death_msg,
+    )
+}
+
+/// Applies mob or projectile damage to a player with an explicit direct entity id
+/// (e.g. an arrow or trident) and reports whether the hurt landed.
+priv fn s8_apply_mob_damage_to_player_direct(
+    mut srv: ServerState,
+    target_player_eid: i32,
+    raw_damage: f32,
+    kind: xb_combat.DamageKind,
+    attacker_eid: i32,
+    direct_eid: i32,
+    src_pos: Option<xb_proto.WireVec3>,
+    bypass_armor: bool,
+    bypass_shield: bool,
+    death_msg: str,
+) -> bool needs { xb_net.NetTransport, xb_plugins.HotLoader } {
+    s8_apply_mob_damage_to_player_direct_kind(
+        mut srv,
+        target_player_eid,
+        raw_damage,
+        kind,
+        attacker_eid,
+        direct_eid,
+        src_pos,
+        bypass_armor,
+        bypass_shield,
+        death_msg,
+        damage_kind_commit_cause(kind),
+    )
+}
+
+/// Applies mob, projectile, or explosion damage to a player with an explicit
+/// direct entity id and direct source identity string.
+priv fn s8_apply_mob_damage_to_player_direct_kind(
+    mut srv: ServerState,
+    target_player_eid: i32,
+    raw_damage: f32,
+    kind: xb_combat.DamageKind,
+    attacker_eid: i32,
+    direct_eid: i32,
+    src_pos: Option<xb_proto.WireVec3>,
+    bypass_armor: bool,
+    bypass_shield: bool,
+    death_msg: str,
+    direct_kind: str,
+) -> bool needs { xb_net.NetTransport, xb_plugins.HotLoader } {
+    let (applied, _) = s8_apply_mob_damage_to_player_direct_kind_checked(
+        mut srv,
+        target_player_eid,
+        raw_damage,
+        kind,
+        attacker_eid,
+        direct_eid,
+        src_pos,
+        bypass_armor,
+        bypass_shield,
+        death_msg,
+        direct_kind,
+    )
+    applied
+}
+
+/// Like `s8_apply_mob_damage_to_player_direct_kind`, but also returns `true`
+/// when a plugin vetoed the hit in `HOT_EVENT_PLAYER_DAMAGE` preflight so
+/// callers (e.g. `blast_players`) can suppress secondary effects.
+priv fn s8_apply_mob_damage_to_player_direct_kind_checked(
+    mut srv: ServerState,
+    target_player_eid: i32,
+    raw_damage: f32,
+    kind: xb_combat.DamageKind,
+    attacker_eid: i32,
+    direct_eid: i32,
+    src_pos: Option<xb_proto.WireVec3>,
+    bypass_armor: bool,
+    bypass_shield: bool,
+    death_msg: str,
+    direct_kind: str,
+) -> (bool, bool) needs { xb_net.NetTransport, xb_plugins.HotLoader } {
+    let .Some(cid) = find_conn_by_entity_id(srv, target_player_eid) else { return (false, false) }
+    // Classify the owner before deriving fallback ids for an unowned projectile.
+    let eff_damage = s8_source_player_damage(srv, raw_damage, kind, attacker_eid, direct_kind)
+    if !std.f32.is_finite(eff_damage) || eff_damage <= 0.0f32 {
+        return (false, false)
+    }
+    let cause = match direct_kind {
+        "mob_attack" => "mob_attack",
+        "sonic_boom" => "sonic_boom",
+        _ => damage_kind_commit_cause(kind),
+    }
+    let eff_direct = if direct_eid > 0i32 { direct_eid } else { attacker_eid }
+    let eff_cause = if attacker_eid > 0i32 {
+        attacker_eid
+    } else if (kind == .Arrow || kind == .Trident) && eff_direct > 0i32 {
+        eff_direct
+    } else {
+        -1i32
+    }
+    if !srv.hot_plugins.is_empty() {
+        let can_dispatch = false
+        if srv.sessions.get_view(cid) is .Some(vp) {
+            can_dispatch = !vp.vitals.dead
+                && (vp.vitals.gamemode == .Survival || vp.vitals.gamemode == .Adventure)
+                && (vp.hurt_invuln_ticks <= xb_combat.INVULN_THRESHOLD_TICKS || eff_damage > vp.last_hurt_raw)
+        }
+        if can_dispatch {
+            let att_conn = if eff_cause > 0i32 { find_conn_by_entity_id(srv, eff_cause) ?? 0u64 } else { 0u64 }
+            let att_name = if att_conn != 0u64 {
+                match srv.sessions.get_view(att_conn) {
+                    .Some(as_) => as_.name.clone(),
+                    .None => "",
+                }
+            } else {
+                ""
+            }
+            let (decision, edited) = dispatch_plugin_combat_event_with_direct(
+                mut srv,
+                xb_api.HOT_EVENT_PLAYER_DAMAGE,
+                cid,
+                att_conn,
+                att_name,
+                eff_damage.to_f64(),
+                cause,
+                direct_kind,
+                eff_direct,
+            )
+            if decision is .Cancel { .. } {
+                return (false, true)
+            }
+            let ed_f32 = edited.to_f32()
+            if !std.f32.is_finite(ed_f32) || ed_f32 <= 0.0f32 {
+                return (false, true)
+            }
+            eff_damage = ed_f32
+        }
+    }
+    let .Some(s) = srv.sessions.remove(cid) else { return (false, false) }
     let applied = false
     if !s.vitals.dead && (s.vitals.gamemode == .Survival || s.vitals.gamemode == .Adventure) {
         let hurt = session_hurt_state(srv, s)
@@ -1485,7 +2342,7 @@ priv fn s8_apply_mob_damage_to_player_ex(
         } else {
             .None
         }
-        let res = xb_combat.apply_hurt_with_iframes_blocks(hurt, raw_damage, kind, armor, blocks, shield)
+        let res = xb_combat.apply_hurt_with_iframes_blocks(hurt, eff_damage, kind, armor, blocks, shield)
         applied = res.applied
         let kb_vx = 0.0
         let kb_vy = 0.0
@@ -1520,16 +2377,19 @@ priv fn s8_apply_mob_damage_to_player_ex(
             tr_broadcast_to_trackers(mut srv, s.entity_id, xb_proto.PLAY_CB_SET_ENTITY_MOTION)
         }
         let pname = s.name.clone()
-        apply_hurt_resolution_to_session(
+        apply_hurt_resolution_with_direct(
             mut srv,
             mut s,
             res,
             kind,
-            attacker_eid,
-            attacker_eid,
+            eff_cause,
+            eff_direct,
             src_pos,
             0.0f32,
             "$pname $death_msg",
+            cause,
+            direct_kind,
+            false,
         )
         if applied && !res.blocked_by_shield && attacker_eid > 0 && attacker_eid != target_player_eid {
             let thorns_slots: Vec<u64> = []
@@ -1541,7 +2401,7 @@ priv fn s8_apply_mob_damage_to_player_ex(
         }
     }
     srv.sessions.insert(cid, move s)
-    applied
+    (applied, false)
 }
 
 /// Ignites a player or Stage 8 mob for `ticks` (longer duration wins).
@@ -1597,7 +2457,7 @@ priv fn s8_mob_melee_post_hit(
     mut srv: ServerState,
     attacker_id: u32,
     target_id: i32,
-) needs { xb_net.NetTransport } {
+) needs { xb_net.NetTransport, xb_plugins.HotLoader } {
     let .Some(kind) = srv.stage8.mobs.kind_of(attacker_id) else { return }
     let .Some((ax, ay, az)) = srv.stage8.mobs.pos_of(attacker_id) else { return }
     match kind {
@@ -1672,7 +2532,7 @@ priv fn s8_mob_ranged_post_hit(
     shooter_id: u32,
     kind: xb_mobs.MobKind,
     target_id: i32,
-) needs { xb_net.NetTransport } {
+) needs { xb_net.NetTransport, xb_plugins.HotLoader } {
     let _ = shooter_id
     match kind {
         .Stray => smp_apply_effect_to_entity(mut srv, target_id, .Slowness, 0u8, 600),
@@ -1703,10 +2563,11 @@ priv fn s8_flush_first_tick_mob_sync(mut srv: ServerState) needs { xb_net.NetTra
         }
         let .Some(row) = srv.stage8.mobs.row_of(eid) else { continue }
         let .Some(kind) = srv.stage8.mobs.kind_of(eid) else { continue }
+        if !s8_has_living_wire_data(kind) {
+            continue
+        }
         let hp: f32 = 0.0f32
         let alive: bool = false
-        let mx: f64 = 0.0
-        let mz: f64 = 0.0
         {
             let v = srv.stage8.mobs.hot.view_of()
             if row >= srv.stage8.mobs.hot.len() {
@@ -1714,48 +2575,25 @@ priv fn s8_flush_first_tick_mob_sync(mut srv: ServerState) needs { xb_net.NetTra
             }
             hp = v.hp[row]
             alive = v.alive[row]
-            mx = v.x[row]
-            mz = v.z[row]
         }
         if !alive {
             continue
         }
-        let equip = s8_make_mob_equipment(srv, eid.cast_signed(), kind)
-        let has_equip = equip.entries.len() > 0u64
-        if has_equip {
-            srv.writer.clear()
-            let enc_ok = try {
-                equip.encode(mut srv.writer)?
-                true
-            } catch {
-                xb_proto.ProtoError.UnexpectedEof
-                | xb_proto.ProtoError.VarIntTooLong
-                | xb_proto.ProtoError.StringTooLong
-                | xb_proto.ProtoError.InvalidUtf8
-                | xb_proto.ProtoError.InvalidPacketId(_)
-                | xb_proto.ProtoError.PacketTooLarge
-                | xb_proto.ProtoError.DecompressError
-                | xb_proto.ProtoError.InvalidForwarding
-                | xb_proto.ProtoError.Nbt(_)
-                | xb_proto.ProtoError.InvalidData(_) => false,
-            }
-            if enc_ok {
-                tr_broadcast_to_trackers(mut srv, eid.cast_signed(), xb_proto.PLAY_CB_SET_EQUIPMENT)
-            }
-        }
         let burning = srv.stage8.mobs.fire_ticks_of(eid) > 0
-        let flags = s8_entity_flags_for(burning)
-        let raw_meta = s8_make_mob_metadata(srv, eid, flags, xb_proto.POSE_STANDING, hp)
-        let meta = s8_filter_non_default_mob_meta(srv, eid, kind, move raw_meta)
-        srv.stage8.last_sent_on_fire.insert(eid, burning)
-        if !meta.raw_entries.is_empty() {
-            srv.writer.clear()
-            meta.encode(mut srv.writer)
-            tr_broadcast_to_trackers(mut srv, eid.cast_signed(), xb_proto.PLAY_CB_SET_ENTITY_DATA)
+        let send_meta = match srv.stage8.last_sent_on_fire.lookup(eid) {
+            .Some(prev) => prev != burning,
+            .None => false,
         }
-        if has_equip {
-            let edim = srv.stage8.entity_dims.lookup(eid.cast_signed()) ?? 0u8
-            s8_broadcast_mob_attributes(mut srv, eid, kind, edim, mx, mz)
+        if send_meta {
+            let flags = s8_entity_flags_for(burning)
+            let raw_meta = s8_make_mob_metadata(srv, eid, flags, xb_proto.POSE_STANDING, hp)
+            let meta = s8_filter_non_default_mob_meta(srv, eid, kind, move raw_meta)
+            srv.stage8.last_sent_on_fire.insert(eid, burning)
+            if !meta.raw_entries.is_empty() {
+                srv.writer.clear()
+                meta.encode(mut srv.writer)
+                tr_broadcast_to_trackers(mut srv, eid.cast_signed(), xb_proto.PLAY_CB_SET_ENTITY_DATA)
+            }
         }
     }
     pending.clear()

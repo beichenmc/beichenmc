@@ -1,0 +1,749 @@
+/// Focused tests for DeclareCommands filtering, Rust-aligned root injection
+/// (preserving backend `/help`, `/list`, OP `/kick`, and `execute run`), PlHide
+/// enforcement, argument-node safety, and no-op passthrough.
+namespace xb_proxy_core
+
+priv fn cf_build_mappings() -> Option<xb_via.Mappings> {
+    let out = std.bytes.Bytes.with_capacity(4096u64)
+    out.push_bytes(std.bytes.of_str("BVIA0002").view_of())
+    out.push_u32_le(16u32)
+    out.push_u32_le(6u32)
+    let counts: [u64; 6] = [9, 6, 23, 10, 151, 73]
+    for t in 0u64..6u64 {
+        let nc = counts[t]
+        out.push_u32_le(nc.to_u32())
+        for _ in 0u64..16u64 {
+            for _ in 0u64..nc {
+                out.push_u16_le(0xFFFFu16)
+            }
+        }
+    }
+    for _ in 0u64..15u64 {
+        out.push_u32_le(0u32)
+        out.push_u32_le(0u32)
+    }
+    out.push_u32_le(19u32)
+    for _ in 0u64..19u64 {
+        for _ in 0u64..15u64 {
+            out.push_u32_le(0u32)
+            out.push_u32_le(0u32)
+        }
+    }
+    out.push_u32_le(0u32)
+    out.push_u32_le(0u32)
+    for _ in 0u64..16u64 {
+        out.push_u32_le(0u32)
+    }
+    let bytes = std.bytes.Bytes.into_vec(move out)
+    xb_via.parse_archive(bytes.view_of())
+}
+
+priv fn cf_encode_tree(root_literals: [str], include_execute: bool, include_root_arg: bool) -> Vec<u8> {
+    let extra = (if include_execute { 1u64 } else { 0u64 }) + (if include_root_arg { 1u64 } else { 0u64 })
+    let total = 1u64 + root_literals.len() + extra
+    let out = std.bytes.Bytes.with_capacity(128u64 + total * 16u64)
+    xb_via.push_varint(mut out, total.to_i32())
+    // Node 0: root
+    out.push_byte(0u8)
+    xb_via.push_varint(mut out, (root_literals.len() + extra).to_i32())
+    for i in 0u64..root_literals.len() {
+        xb_via.push_varint(mut out, (i + 1u64).to_i32())
+    }
+    let next_idx = 1u64 + root_literals.len()
+    if include_execute {
+        xb_via.push_varint(mut out, next_idx.to_i32())
+        next_idx += 1u64
+    }
+    if include_root_arg {
+        xb_via.push_varint(mut out, next_idx.to_i32())
+    }
+    // Literal nodes 1..=root_literals.len()
+    for i in 0u64..root_literals.len() {
+        out.push_byte(5u8)
+        xb_via.push_varint(mut out, 0)
+        xb_via.push_str(mut out, root_literals[i].clone())
+    }
+    if include_execute {
+        // Redirects to root (node 0) so `execute run <cmd>` follows filtered root children.
+        out.push_byte(9u8)
+        xb_via.push_varint(mut out, 0)
+        xb_via.push_varint(mut out, 0)
+        xb_via.push_str(mut out, "execute")
+    }
+    if include_root_arg {
+        // Argument node named "ban" attached directly to root must not be filtered as a literal.
+        out.push_byte(6u8)
+        xb_via.push_varint(mut out, 0)
+        xb_via.push_str(mut out, "ban")
+        xb_via.push_varint(mut out, 5)
+        xb_via.push_varint(mut out, 0)
+    }
+    xb_via.push_varint(mut out, 0)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv struct DecodedRoots {
+    literals: Vec<str>
+    arg_children: u64
+    ask_server_roots: Vec<str>
+    execute_redirects_root: bool
+}
+
+priv fn cf_decode_roots(body: [u8], is_264: bool) -> Option<DecodedRoots> {
+    let r = xb_via.Reader.new(body)
+    let count = r.read_count(65536u64)?
+    let flags_list: Vec<u8> = Vec.with_capacity(count.to_u64())
+    let children_list: Vec<Vec<i32>> = Vec.with_capacity(count.to_u64())
+    let names_list: Vec<str> = Vec.with_capacity(count.to_u64())
+    let redirects_list: Vec<i32> = Vec.with_capacity(count.to_u64())
+    let has_ask_server: Vec<bool> = Vec.with_capacity(count.to_u64())
+    for _ in 0u64..count.to_u64() {
+        let flags = r.read_u8()?
+        let nc = r.read_count(65536u64)?
+        let ch: Vec<i32> = Vec.with_capacity(nc.to_u64())
+        for _ in 0u64..nc.to_u64() {
+            ch.push(r.read_varint()?)
+        }
+        let redir = -1i32
+        if (flags & 8u8) != 0u8 {
+            redir = r.read_varint()?
+        }
+        let nt = flags & 3u8
+        let name = ""
+        if nt == 1u8 || nt == 2u8 {
+            name = r.read_str(32767u64)?
+        }
+        let ask = false
+        if nt == 2u8 {
+            let _ = r.read_varint()?
+            if is_264 {
+                if (flags & 16u8) != 0u8 {
+                    let sid = r.read_varint()?
+                    if sid == 0 {
+                        ask = true
+                    } else if sid == 4 {
+                        let sn = r.read_count(65536u64)?
+                        for _ in 0u64..sn.to_u64() {
+                            let _ = r.read_str(32767u64)?
+                        }
+                    }
+                }
+            } else {
+                let _ = r.read_varint()?
+                if (flags & 16u8) != 0u8 {
+                    let st = r.read_str(32767u64)?
+                    if st == "minecraft:ask_server" {
+                        ask = true
+                    }
+                }
+            }
+        }
+        flags_list.push(flags)
+        children_list.push(move ch)
+        names_list.push(name)
+        redirects_list.push(redir)
+        has_ask_server.push(ask)
+    }
+    let root_idx = r.read_count(65536u64)?
+    if root_idx < 0 || root_idx.to_u64() >= flags_list.len() {
+        return .None
+    }
+    let literals: Vec<str> = []
+    let ask_server_roots: Vec<str> = []
+    let arg_children = 0u64
+    let execute_redirects_root = false
+    let rch = children_list[root_idx.to_u64()].clone()
+    for i in 0u64..rch.len() {
+        let cid = rch[i]
+        if cid < 0 || cid.to_u64() >= flags_list.len() {
+            continue
+        }
+        let idx = cid.to_u64()
+        let nt = flags_list[idx] & 3u8
+        if nt == 1u8 {
+            let nm = names_list[idx].clone()
+            literals.push(nm.clone())
+            if nm == "execute" && redirects_list[idx] == root_idx {
+                execute_redirects_root = true
+            }
+            let sub = children_list[idx].clone()
+            for j in 0u64..sub.len() {
+                let sid = sub[j]
+                if sid >= 0 && sid.to_u64() < has_ask_server.len() && has_ask_server[sid.to_u64()] {
+                    ask_server_roots.push(nm.clone())
+                    break
+                }
+            }
+        } else if nt == 2u8 {
+            arg_children += 1u64
+        }
+    }
+    .Some(DecodedRoots {
+        literals: move literals,
+        arg_children: arg_children,
+        ask_server_roots: move ask_server_roots,
+        execute_redirects_root: execute_redirects_root,
+    })
+}
+
+test "filter_commands_body_with_perms keeps backend help, list, and op kick while injecting skin" {
+    let .Some(maps) = cf_build_mappings() else {
+        assert false
+        return
+    }
+    let cfg = parse_config_text("bind = \"127.0.0.1:25577\"\n[servers]\nuhc = \"127.0.0.1:25567\"\ntry = [\"uhc\"]\n[bans]\nenabled = false\n[luckperms]\nenabled = false\n", "/tmp")
+    let disabled_perms = xb_proxy_addons.PermissionStore.empty(false, "default")
+    let plhide = xb_proxy_addons.PlHideConfig.disabled()
+
+    // Before OP on 26.4.1 (779): keep help/list, inject skin with ask_server, do not inject server/glist/kick/ban.
+    let before_roots: Vec<str> = ["help", "list", "uhc"]
+    let before_body = cf_encode_tree(before_roots.view_of(), false, false)
+    let .Some(rewritten_779) = filter_commands_body_with_perms(maps, disabled_perms, plhide, cfg, "", "uhc", "RigStyle", before_body.view_of(), 779, false) else {
+        assert false
+        return
+    }
+    let .Some(dec_before) = cf_decode_roots(rewritten_779.view_of(), true) else {
+        assert false
+        return
+    }
+    assert list_contains_ci(dec_before.literals.view_of(), "help")
+    assert list_contains_ci(dec_before.literals.view_of(), "list")
+    assert list_contains_ci(dec_before.literals.view_of(), "uhc")
+    assert list_contains_ci(dec_before.literals.view_of(), "skin")
+    assert list_contains_ci(dec_before.ask_server_roots.view_of(), "skin")
+    assert !list_contains_ci(dec_before.literals.view_of(), "server")
+    assert !list_contains_ci(dec_before.literals.view_of(), "glist")
+    assert !list_contains_ci(dec_before.literals.view_of(), "kick")
+    assert !list_contains_ci(dec_before.literals.view_of(), "ban")
+
+    // After OP on 1.21.4 (769): keep help/list/kick/pardon and execute redirect to root; inject skin.
+    let after_roots: Vec<str> = ["help", "list", "kick", "pardon", "uhc"]
+    let after_body = cf_encode_tree(after_roots.view_of(), true, false)
+    let .Some(rewritten_769) = filter_commands_body_with_perms(maps, disabled_perms, plhide, cfg, "", "uhc", "RigStyle", after_body.view_of(), 769, false) else {
+        assert false
+        return
+    }
+    let .Some(dec_after) = cf_decode_roots(rewritten_769.view_of(), false) else {
+        assert false
+        return
+    }
+    assert list_contains_ci(dec_after.literals.view_of(), "help")
+    assert list_contains_ci(dec_after.literals.view_of(), "list")
+    assert list_contains_ci(dec_after.literals.view_of(), "kick")
+    assert list_contains_ci(dec_after.literals.view_of(), "pardon")
+    assert list_contains_ci(dec_after.literals.view_of(), "skin")
+    assert list_contains_ci(dec_after.ask_server_roots.view_of(), "skin")
+    assert dec_after.execute_redirects_root
+}
+
+test "filter_commands_body_with_policy respects plhide, root argument nodes, and returns None on no-op" {
+    let .Some(maps) = cf_build_mappings() else {
+        assert false
+        return
+    }
+    let cfg = parse_config_text("bind = \"127.0.0.1:25577\"\n[servers]\nuhc = \"127.0.0.1:25567\"\ntry = [\"uhc\"]\n[bans]\nenabled = false\n", "/tmp")
+    let plhide_off = xb_proxy_addons.PlHideConfig.disabled()
+    let base_roots: Vec<str> = ["help", "list", "skin"]
+    let base_body = cf_encode_tree(base_roots.view_of(), false, false)
+
+    // Already contains skin and plhide is disabled: no rewrite needed.
+    let disabled_perms = xb_proxy_addons.PermissionStore.empty(false, "default")
+    assert filter_commands_body_with_perms(maps, disabled_perms, plhide_off, cfg, "", "uhc", "RigStyle", base_body.view_of(), 779, false) is .None
+
+    // Explicit -beichen.proxy.skin suppresses injection and returns None without hiding help/list.
+    let deny_skin = xb_proxy_addons.PermissionStore.from_json(true, "{\"default_group\":\"default\",\"groups\":{\"default\":[]},\"users\":{\"NoSkin\":[\"-beichen.proxy.skin\"]}}")
+    let no_skin_body = cf_encode_tree(["help", "list"], false, false)
+    assert filter_commands_body_with_perms(maps, deny_skin, plhide_off, cfg, "", "uhc", "NoSkin", no_skin_body.view_of(), 779, false) is .None
+
+    // PlHide whitelist drops unpermitted backend roots and blocks injecting disallowed add_roots.
+    let wl = xb_proxy_addons.PlHideConfig {
+        enabled: true,
+        mode: "whitelist",
+        commands: ["help"],
+        bypass_permission: "beichen.plhide.bypass",
+    }
+    let .Some(wl_out) = filter_commands_body_with_policy(maps, wl, base_body.view_of(), 779, false, [], ["server"]) else {
+        assert false
+        return
+    }
+    let .Some(dec_wl) = cf_decode_roots(wl_out.view_of(), true) else {
+        assert false
+        return
+    }
+    assert dec_wl.literals.len() == 1u64 && dec_wl.literals[0] == "help"
+
+    // Argument node named "ban" attached to root is never mistaken for a hidden literal.
+    let arg_body = cf_encode_tree(["help"], false, true)
+    let .Some(arg_out) = filter_commands_body_with_policy(maps, plhide_off, arg_body.view_of(), 779, false, ["ban"], ["ban", "server"]) else {
+        assert false
+        return
+    }
+    let .Some(dec_arg) = cf_decode_roots(arg_out.view_of(), true) else {
+        assert false
+        return
+    }
+    assert dec_arg.arg_children == 1u64
+    assert list_contains_ci(dec_arg.literals.view_of(), "help")
+    assert list_contains_ci(dec_arg.literals.view_of(), "server")
+    assert !list_contains_ci(dec_arg.literals.view_of(), "ban")
+}
+
+test "filter_commands_body_with_perms drops stale grants and inactive hub/kick roots" {
+    let .Some(maps) = cf_build_mappings() else {
+        assert false
+        return
+    }
+    let cfg_bans = parse_config_text("bind = \"127.0.0.1:25577\"\n[servers]\nlobby = \"127.0.0.1:25566\"\nuhc = \"127.0.0.1:25567\"\ntry = [\"lobby\", \"uhc\"]\n[bans]\nenabled = true\n", "/tmp")
+    let cfg_no_bans = parse_config_text("bind = \"127.0.0.1:25577\"\n[servers]\nlobby = \"127.0.0.1:25566\"\nuhc = \"127.0.0.1:25567\"\ntry = [\"lobby\", \"uhc\"]\n[bans]\nenabled = false\n", "/tmp")
+    let plhide_off = xb_proxy_addons.PlHideConfig.disabled()
+    let body = cf_encode_tree(["help", "list"], false, false)
+
+    let granted = xb_proxy_addons.PermissionStore.from_json(true, "{\"default_group\":\"default\",\"groups\":{\"default\":[]},\"users\":{\"Staff\":[\"beichen.proxy.hub\",\"beichen.proxy.server\",\"beichen.mod.kick\",\"beichen.mod.ban\"]}}")
+    let .Some(g_out) = filter_commands_body_with_perms(maps, granted, plhide_off, cfg_bans, "", "uhc", "Staff", body.view_of(), 779, false) else {
+        assert false
+        return
+    }
+    let .Some(dec_g) = cf_decode_roots(g_out.view_of(), true) else {
+        assert false
+        return
+    }
+    assert list_contains_ci(dec_g.literals.view_of(), "hub")
+    assert list_contains_ci(dec_g.literals.view_of(), "server")
+    assert list_contains_ci(dec_g.literals.view_of(), "kick")
+    assert list_contains_ci(dec_g.literals.view_of(), "ban")
+
+    // On hub with bans disabled: hub/lobby/kick/ban are no longer announced; server remains.
+    let .Some(nb_out) = filter_commands_body_with_perms(maps, granted, plhide_off, cfg_no_bans, "", "lobby", "Staff", body.view_of(), 779, false) else {
+        assert false
+        return
+    }
+    let .Some(dec_nb) = cf_decode_roots(nb_out.view_of(), true) else {
+        assert false
+        return
+    }
+    assert list_contains_ci(dec_nb.literals.view_of(), "server")
+    assert !list_contains_ci(dec_nb.literals.view_of(), "hub")
+    assert !list_contains_ci(dec_nb.literals.view_of(), "lobby")
+    assert !list_contains_ci(dec_nb.literals.view_of(), "kick")
+    assert !list_contains_ci(dec_nb.literals.view_of(), "ban")
+
+    // After revoking all grants: only self-service skin is announced; backend help/list remain.
+    let revoked = xb_proxy_addons.PermissionStore.from_json(true, "{\"default_group\":\"default\",\"groups\":{\"default\":[]},\"users\":{\"Staff\":[]}}")
+    let .Some(r_out) = filter_commands_body_with_perms(maps, revoked, plhide_off, cfg_bans, "", "uhc", "Staff", body.view_of(), 779, false) else {
+        assert false
+        return
+    }
+    let .Some(dec_r) = cf_decode_roots(r_out.view_of(), true) else {
+        assert false
+        return
+    }
+    assert list_contains_ci(dec_r.literals.view_of(), "help")
+    assert list_contains_ci(dec_r.literals.view_of(), "list")
+    assert list_contains_ci(dec_r.literals.view_of(), "skin")
+    assert !list_contains_ci(dec_r.literals.view_of(), "server")
+    assert !list_contains_ci(dec_r.literals.view_of(), "hub")
+    assert !list_contains_ci(dec_r.literals.view_of(), "kick")
+    assert !list_contains_ci(dec_r.literals.view_of(), "ban")
+}
+
+priv fn cf_encode_redirect_tree(root_literals: [str], alias_target_idx: i32) -> Vec<u8> {
+    let total = 1u64 + root_literals.len() + 2u64
+    let out = std.bytes.Bytes.with_capacity(128u64 + total * 16u64)
+    xb_via.push_varint(mut out, total.to_i32())
+    out.push_byte(0u8)
+    xb_via.push_varint(mut out, (root_literals.len() + 2u64).to_i32())
+    for i in 0u64..root_literals.len() {
+        xb_via.push_varint(mut out, (i + 1u64).to_i32())
+    }
+    let exec_idx = 1u64 + root_literals.len()
+    xb_via.push_varint(mut out, exec_idx.to_i32())
+    xb_via.push_varint(mut out, (exec_idx + 1u64).to_i32())
+    for i in 0u64..root_literals.len() {
+        out.push_byte(5u8)
+        xb_via.push_varint(mut out, 0)
+        xb_via.push_str(mut out, root_literals[i].clone())
+    }
+    // Redirects to root (node 0) so `execute run <cmd>` follows filtered root children.
+    out.push_byte(9u8)
+    xb_via.push_varint(mut out, 0)
+    xb_via.push_varint(mut out, 0)
+    xb_via.push_str(mut out, "execute")
+    // Redirects to `alias_target_idx` to verify node indices stay consistent after filtering.
+    out.push_byte(9u8)
+    xb_via.push_varint(mut out, 0)
+    xb_via.push_varint(mut out, alias_target_idx)
+    xb_via.push_str(mut out, "alias")
+    xb_via.push_varint(mut out, 0)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv struct RedirectCheck {
+    node_idx: i32
+    redirect_idx: i32
+    target_name: str
+}
+
+priv fn cf_find_redirect(body: [u8], is_264: bool, target_name: str) -> Option<RedirectCheck> {
+    let r = xb_via.Reader.new(body)
+    let count = r.read_count(65536u64)?
+    let flags_list: Vec<u8> = Vec.with_capacity(count.to_u64())
+    let names_list: Vec<str> = Vec.with_capacity(count.to_u64())
+    let redirects_list: Vec<i32> = Vec.with_capacity(count.to_u64())
+    for _ in 0u64..count.to_u64() {
+        let flags = r.read_u8()?
+        let nc = r.read_count(65536u64)?
+        for _ in 0u64..nc.to_u64() {
+            let _ = r.read_varint()?
+        }
+        let redir = -1i32
+        if (flags & 8u8) != 0u8 {
+            redir = r.read_varint()?
+        }
+        let nt = flags & 3u8
+        let name = ""
+        if nt == 1u8 || nt == 2u8 {
+            name = r.read_str(32767u64)?
+        }
+        if nt == 2u8 {
+            let _ = r.read_varint()?
+            if is_264 {
+                if (flags & 16u8) != 0u8 {
+                    let sid = r.read_varint()?
+                    if sid == 4 {
+                        let sn = r.read_count(65536u64)?
+                        for _ in 0u64..sn.to_u64() {
+                            let _ = r.read_str(32767u64)?
+                        }
+                    }
+                }
+            } else {
+                let _ = r.read_varint()?
+                if (flags & 16u8) != 0u8 {
+                    let _ = r.read_str(32767u64)?
+                }
+            }
+        }
+        flags_list.push(flags)
+        names_list.push(name)
+        redirects_list.push(redir)
+    }
+    for i in 0u64..flags_list.len() {
+        if (flags_list[i] & 3u8) == 1u8 && names_list[i] == target_name {
+            let redir = redirects_list[i]
+            if redir >= 0 && redir.to_u64() < names_list.len() {
+                return .Some(RedirectCheck {
+                    node_idx: i.to_i32(),
+                    redirect_idx: redir,
+                    target_name: names_list[redir.to_u64()].clone(),
+                })
+            }
+            return .None
+        }
+    }
+    .None
+}
+
+test "effective_plhide resolves transitive weighted groups, precedence, and disabled fallback" {
+    let cfg = parse_config_text("bind = \"127.0.0.1:25577\"\n[servers]\nlobby = \"127.0.0.1:25566\"\nuhc = \"127.0.0.1:25567\"\ntry = [\"lobby\", \"uhc\"]\n[bans]\nenabled = true\n", "/tmp")
+    cfg.plhide_groups.insert("default", xb_proxy_addons.PlHideGroupRule { mode: "whitelist", commands: ["about"] })
+    cfg.plhide_groups.insert("low", xb_proxy_addons.PlHideGroupRule { mode: "whitelist", commands: ["help"] })
+    cfg.plhide_groups.insert("mid", xb_proxy_addons.PlHideGroupRule { mode: "blacklist", commands: ["plugins", "minecraft:ver"] })
+    cfg.plhide_groups.insert("high", xb_proxy_addons.PlHideGroupRule { mode: "whitelist", commands: ["help", "list", "glist", "minecraft:msg"] })
+    cfg.plhide_groups.insert("parent", xb_proxy_addons.PlHideGroupRule { mode: "blacklist", commands: ["server", "bukkit:*"] })
+
+    let base = xb_proxy_addons.PlHideConfig {
+        enabled: true,
+        mode: "blacklist",
+        commands: ["alert"],
+        bypass_permission: "beichen.plhide.bypass",
+    }
+    let perms = xb_proxy_addons.PermissionStore.from_json(true, "{\"default_group\":\"guest\",\"groups\":{\"guest\":[],\"low\":[\"weight.10\"],\"mid\":[\"weight.50\"],\"high\":[\"weight.100\",\"group:mid\"],\"parent\":[\"weight.40\"],\"child\":[\"weight.5\",\"group.parent\"],\"neg_edge\":[\"group:parent\",\"-group:parent\"]},\"users\":{\"LowUser\":[\"group:low\"],\"StackUser\":[\"group:low\",\"group:high\"],\"NestedUser\":[\"group:child\"],\"RevokedUser\":[\"group:low\"],\"BypassUser\":[\"group:low\",\"beichen.plhide.bypass\"],\"DeniedEdgeUser\":[\"group:neg_edge\"]}}")
+
+    let r_low = effective_plhide(cfg, perms, base, "LowUser")
+    assert r_low.enabled && r_low.mode == "whitelist" && r_low.commands.len() == 1u64 && r_low.commands[0] == "help"
+    assert r_low.bypass_permission == "beichen.plhide.bypass"
+
+    let r_stack = effective_plhide(cfg, perms, base, "StackUser")
+    assert r_stack.mode == "whitelist" && r_stack.commands.len() == 4u64 && r_stack.commands[2] == "glist" && r_stack.commands[3] == "minecraft:msg"
+
+    let r_nested = effective_plhide(cfg, perms, base, "NestedUser")
+    assert r_nested.mode == "blacklist" && r_nested.commands.len() == 2u64 && r_nested.commands[0] == "server" && r_nested.commands[1] == "bukkit:*"
+
+    let r_revoked = effective_plhide(cfg, perms, base, "RevokedUser")
+    assert r_revoked.mode == "whitelist" && r_revoked.commands.len() == 1u64 && r_revoked.commands[0] == "help"
+
+    let r_bypass = effective_plhide(cfg, perms, base, "BypassUser")
+    assert r_bypass.mode == "whitelist" && r_bypass.commands.len() == 1u64 && r_bypass.commands[0] == "help"
+
+    let r_neg = effective_plhide(cfg, perms, base, "DeniedEdgeUser")
+    assert r_neg.mode == "blacklist" && r_neg.commands.len() == 1u64 && r_neg.commands[0] == "alert"
+
+    // Disabled base or disabled PermissionStore fails closed to base without applying group maps.
+    let base_off = xb_proxy_addons.PlHideConfig.disabled()
+    let r_base_off = effective_plhide(cfg, perms, base_off, "LowUser")
+    assert !r_base_off.enabled && r_base_off.mode == "blacklist" && r_base_off.commands.len() == 0u64
+
+    let perms_off = xb_proxy_addons.PermissionStore.empty(false, "default")
+    let r_perms_off = effective_plhide(cfg, perms_off, base, "LowUser")
+    assert r_perms_off.enabled && r_perms_off.mode == "blacklist" && r_perms_off.commands.len() == 1u64 && r_perms_off.commands[0] == "alert"
+}
+
+test "filter_commands_body_with_perms enforces group rules, namespaces, bypass grants, revocation, redirects, and caller context" {
+    let .Some(maps) = cf_build_mappings() else {
+        assert false
+        return
+    }
+    let cfg = parse_config_text("bind = \"127.0.0.1:25577\"\n[servers]\nlobby = \"127.0.0.1:25566\"\nuhc = \"127.0.0.1:25567\"\ntry = [\"lobby\", \"uhc\"]\n[bans]\nenabled = true\n", "/tmp")
+    cfg.plhide_groups.insert("low", xb_proxy_addons.PlHideGroupRule { mode: "whitelist", commands: ["help"] })
+    cfg.plhide_groups.insert("mid", xb_proxy_addons.PlHideGroupRule { mode: "blacklist", commands: ["plugins", "minecraft:ver"] })
+    cfg.plhide_groups.insert("high", xb_proxy_addons.PlHideGroupRule { mode: "whitelist", commands: ["help", "list", "glist", "minecraft:msg"] })
+    cfg.plhide_groups.insert("parent", xb_proxy_addons.PlHideGroupRule { mode: "blacklist", commands: ["server", "bukkit:*"] })
+
+    let base = xb_proxy_addons.PlHideConfig {
+        enabled: true,
+        mode: "blacklist",
+        commands: ["alert"],
+        bypass_permission: "beichen.plhide.bypass",
+    }
+    let perms = xb_proxy_addons.PermissionStore.from_json(true, "{\"default_group\":\"guest\",\"groups\":{\"guest\":[],\"low\":[\"weight.10\"],\"mid\":[\"weight.50\",\"beichen.proxy.glist\",\"beichen.proxy.server\"],\"high\":[\"weight.100\",\"group:mid\",\"beichen.proxy.glist\"],\"parent\":[\"weight.40\",\"beichen.proxy.glist\",\"beichen.proxy.server\",\"beichen.proxy.hub\"],\"child\":[\"weight.5\",\"group.parent\"]},\"users\":{\"LowUser\":[\"group:low\"],\"MidUser\":[\"group:mid\"],\"StackUser\":[\"group:low\",\"group:high\"],\"NestedUser\":[\"group:child\"],\"RevokedUser\":[\"group:low\"],\"BypassUser\":[\"group:low\",\"beichen.plhide.bypass\"]}}")
+    let body = cf_encode_redirect_tree(["help", "list", "plugins", "minecraft:ver", "minecraft:msg", "bukkit:pl", "msg"], 3)
+
+    // Lower priority whitelist drops unpermitted backend and proxy roots (including skin).
+    let .Some(low_out) = filter_commands_body_with_perms(maps, perms, base, cfg, "", "uhc", "LowUser", body.view_of(), 779, false) else {
+        assert false
+        return
+    }
+    let .Some(dec_low) = cf_decode_roots(low_out.view_of(), true) else {
+        assert false
+        return
+    }
+    assert dec_low.literals.len() == 1u64 && dec_low.literals[0] == "help"
+
+    // Upper priority whitelist overrides lower priority, honors namespaces, and never widens unpermitted server.
+    let .Some(stack_out) = filter_commands_body_with_perms(maps, perms, base, cfg, "", "uhc", "StackUser", body.view_of(), 779, false) else {
+        assert false
+        return
+    }
+    let .Some(dec_stack) = cf_decode_roots(stack_out.view_of(), true) else {
+        assert false
+        return
+    }
+    assert list_contains_ci(dec_stack.literals.view_of(), "help")
+    assert list_contains_ci(dec_stack.literals.view_of(), "list")
+    assert list_contains_ci(dec_stack.literals.view_of(), "minecraft:msg")
+    assert list_contains_ci(dec_stack.literals.view_of(), "glist")
+    assert list_contains_ci(dec_stack.ask_server_roots.view_of(), "glist")
+    assert !list_contains_ci(dec_stack.literals.view_of(), "msg")
+    assert !list_contains_ci(dec_stack.literals.view_of(), "plugins")
+    assert !list_contains_ci(dec_stack.literals.view_of(), "minecraft:ver")
+    assert !list_contains_ci(dec_stack.literals.view_of(), "bukkit:pl")
+    assert !list_contains_ci(dec_stack.literals.view_of(), "skin")
+    assert !list_contains_ci(dec_stack.literals.view_of(), "server")
+
+    // Transitive weighted parent blacklist hides bukkit:* and server, respects caller server_name for hub,
+    // and keeps execute -> root redirect intact.
+    let .Some(nested_uhc_out) = filter_commands_body_with_perms(maps, perms, base, cfg, "", "uhc", "NestedUser", body.view_of(), 779, false) else {
+        assert false
+        return
+    }
+    let .Some(dec_nested_uhc) = cf_decode_roots(nested_uhc_out.view_of(), true) else {
+        assert false
+        return
+    }
+    assert list_contains_ci(dec_nested_uhc.literals.view_of(), "help")
+    assert list_contains_ci(dec_nested_uhc.literals.view_of(), "plugins")
+    assert list_contains_ci(dec_nested_uhc.literals.view_of(), "glist")
+    assert list_contains_ci(dec_nested_uhc.literals.view_of(), "hub")
+    assert list_contains_ci(dec_nested_uhc.literals.view_of(), "skin")
+    assert !list_contains_ci(dec_nested_uhc.literals.view_of(), "bukkit:pl")
+    assert !list_contains_ci(dec_nested_uhc.literals.view_of(), "server")
+    assert dec_nested_uhc.execute_redirects_root
+
+    let .Some(nested_lobby_out) = filter_commands_body_with_perms(maps, perms, base, cfg, "", "lobby", "NestedUser", body.view_of(), 779, false) else {
+        assert false
+        return
+    }
+    let .Some(dec_nested_lobby) = cf_decode_roots(nested_lobby_out.view_of(), true) else {
+        assert false
+        return
+    }
+    assert !list_contains_ci(dec_nested_lobby.literals.view_of(), "hub")
+    assert !list_contains_ci(dec_nested_lobby.literals.view_of(), "server")
+    assert list_contains_ci(dec_nested_lobby.literals.view_of(), "glist")
+
+    // Mid blacklist drops plugins, minecraft:ver, and alias (redirects to plugins)
+    // while keeping alias redirect target index consistent in the node table.
+    let .Some(mid_out) = filter_commands_body_with_perms(maps, perms, base, cfg, "", "uhc", "MidUser", body.view_of(), 779, false) else {
+        assert false
+        return
+    }
+    let .Some(dec_mid) = cf_decode_roots(mid_out.view_of(), true) else {
+        assert false
+        return
+    }
+    assert !list_contains_ci(dec_mid.literals.view_of(), "plugins")
+    assert !list_contains_ci(dec_mid.literals.view_of(), "alias")
+    assert !list_contains_ci(dec_mid.literals.view_of(), "minecraft:ver")
+    assert list_contains_ci(dec_mid.literals.view_of(), "bukkit:pl")
+    assert list_contains_ci(dec_mid.literals.view_of(), "server")
+    assert dec_mid.execute_redirects_root
+    let .Some(alias_redir) = cf_find_redirect(mid_out.view_of(), true, "alias") else {
+        assert false
+        return
+    }
+    assert alias_redir.node_idx == 9 && alias_redir.redirect_idx == 3 && alias_redir.target_name == "plugins"
+
+    // Revoked user passing stale bypass=true is still denied bypass and restricted to low whitelist.
+    let .Some(revoked_out) = filter_commands_body_with_perms(maps, perms, base, cfg, "", "uhc", "RevokedUser", body.view_of(), 779, true) else {
+        assert false
+        return
+    }
+    let .Some(dec_revoked) = cf_decode_roots(revoked_out.view_of(), true) else {
+        assert false
+        return
+    }
+    assert dec_revoked.literals.len() == 1u64 && dec_revoked.literals[0] == "help"
+
+    // Granted bypass respects caller bypass=false and lifts PlHide on bypass=true without widening perms.
+    let .Some(bp_off_out) = filter_commands_body_with_perms(maps, perms, base, cfg, "", "uhc", "BypassUser", body.view_of(), 779, false) else {
+        assert false
+        return
+    }
+    let .Some(dec_bp_off) = cf_decode_roots(bp_off_out.view_of(), true) else {
+        assert false
+        return
+    }
+    assert dec_bp_off.literals.len() == 1u64 && dec_bp_off.literals[0] == "help"
+
+    let .Some(bp_on_out) = filter_commands_body_with_perms(maps, perms, base, cfg, "", "uhc", "BypassUser", body.view_of(), 779, true) else {
+        assert false
+        return
+    }
+    let .Some(dec_bp_on) = cf_decode_roots(bp_on_out.view_of(), true) else {
+        assert false
+        return
+    }
+    assert list_contains_ci(dec_bp_on.literals.view_of(), "plugins")
+    assert list_contains_ci(dec_bp_on.literals.view_of(), "bukkit:pl")
+    assert list_contains_ci(dec_bp_on.literals.view_of(), "skin")
+    assert dec_bp_on.execute_redirects_root
+    assert !list_contains_ci(dec_bp_on.literals.view_of(), "server")
+    assert !list_contains_ci(dec_bp_on.literals.view_of(), "glist")
+
+    // Explicit disabled base ignores cfg.plhide_groups while still injecting permitted skin.
+    let .Some(off_out) = filter_commands_body_with_perms(maps, perms, xb_proxy_addons.PlHideConfig.disabled(), cfg, "", "uhc", "LowUser", body.view_of(), 779, false) else {
+        assert false
+        return
+    }
+    let .Some(dec_off) = cf_decode_roots(off_out.view_of(), true) else {
+        assert false
+        return
+    }
+    assert list_contains_ci(dec_off.literals.view_of(), "plugins")
+    assert list_contains_ci(dec_off.literals.view_of(), "skin")
+}
+
+test "filter_commands_body_with_policy blocks redirect aliases without looping" {
+    let .Some(maps) = cf_build_mappings() else {
+        assert false
+        return
+    }
+    // Node layout:
+    // 0: root -> [1..9]
+    // 1: "help"
+    // 2: "plugins"
+    // 3: "pl" -> redirect 2 ("plugins")
+    // 4: "a2" -> redirect 2 ("plugins")
+    // 5: "a1" -> redirect 4 ("a2") -> 2 ("plugins")
+    // 6: "h" -> redirect 1 ("help")
+    // 7: "execute" -> redirect 0 (root)
+    // 8: "c1" -> redirect 9 ("c2")
+    // 9: "c2" -> redirect 8 ("c1")
+    // 10: "selfloop" -> redirect 10 ("selfloop")
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    xb_via.push_varint(mut out, 11)
+    out.push_byte(0u8)
+    xb_via.push_varint(mut out, 10)
+    for i in 1i32..=10i32 {
+        xb_via.push_varint(mut out, i)
+    }
+    out.push_byte(5u8)
+    xb_via.push_varint(mut out, 0)
+    xb_via.push_str(mut out, "help")
+
+    out.push_byte(5u8)
+    xb_via.push_varint(mut out, 0)
+    xb_via.push_str(mut out, "plugins")
+
+    out.push_byte(9u8)
+    xb_via.push_varint(mut out, 0)
+    xb_via.push_varint(mut out, 2)
+    xb_via.push_str(mut out, "pl")
+
+    out.push_byte(9u8)
+    xb_via.push_varint(mut out, 0)
+    xb_via.push_varint(mut out, 2)
+    xb_via.push_str(mut out, "a2")
+
+    out.push_byte(9u8)
+    xb_via.push_varint(mut out, 0)
+    xb_via.push_varint(mut out, 4)
+    xb_via.push_str(mut out, "a1")
+
+    out.push_byte(9u8)
+    xb_via.push_varint(mut out, 0)
+    xb_via.push_varint(mut out, 1)
+    xb_via.push_str(mut out, "h")
+
+    out.push_byte(9u8)
+    xb_via.push_varint(mut out, 0)
+    xb_via.push_varint(mut out, 0)
+    xb_via.push_str(mut out, "execute")
+
+    out.push_byte(9u8)
+    xb_via.push_varint(mut out, 0)
+    xb_via.push_varint(mut out, 9)
+    xb_via.push_str(mut out, "c1")
+
+    out.push_byte(9u8)
+    xb_via.push_varint(mut out, 0)
+    xb_via.push_varint(mut out, 8)
+    xb_via.push_str(mut out, "c2")
+
+    out.push_byte(9u8)
+    xb_via.push_varint(mut out, 0)
+    xb_via.push_varint(mut out, 10)
+    xb_via.push_str(mut out, "selfloop")
+
+    xb_via.push_varint(mut out, 0)
+    let body = std.bytes.Bytes.into_vec(move out)
+
+    let bl = xb_proxy_addons.PlHideConfig {
+        enabled: true,
+        mode: "blacklist",
+        commands: ["plugins"],
+        bypass_permission: "beichen.plhide.bypass",
+    }
+    let .Some(filtered) = filter_commands_body_with_policy(maps, bl, body.view_of(), 779, false, [], []) else {
+        assert false
+        return
+    }
+    let .Some(dec) = cf_decode_roots(filtered.view_of(), true) else {
+        assert false
+        return
+    }
+    assert !list_contains_ci(dec.literals.view_of(), "plugins")
+    assert !list_contains_ci(dec.literals.view_of(), "pl")
+    assert !list_contains_ci(dec.literals.view_of(), "a2")
+    assert !list_contains_ci(dec.literals.view_of(), "a1")
+    assert list_contains_ci(dec.literals.view_of(), "help")
+    assert list_contains_ci(dec.literals.view_of(), "h")
+    assert list_contains_ci(dec.literals.view_of(), "execute")
+    assert dec.execute_redirects_root
+    assert list_contains_ci(dec.literals.view_of(), "c1")
+    assert list_contains_ci(dec.literals.view_of(), "c2")
+    assert list_contains_ci(dec.literals.view_of(), "selfloop")
+
+    // Bypass returns None (no rewrite needed).
+    assert filter_commands_body_with_policy(maps, bl, body.view_of(), 779, true, [], []) is .None
+}

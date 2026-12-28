@@ -1,0 +1,156 @@
+/// Pure effect-free extraction of command schemas registered by loaded Tier-B
+/// hot-reload plugins via `std.hot.with_box` and `HotPluginManager.entries`.
+namespace xb_plugins
+
+/// Owned snapshot of one loaded plugin's registered command manifest JSON.
+pub struct LoadedCommandSchema {
+    pub plugin_name: str,
+    pub revision: u64,
+    pub schema_json: str,
+}
+
+/// Lightweight change-detection digest computed inside `std.hot.with_box`
+/// without cloning large manifest JSON strings (safe for 700+ command paths).
+@derive(Eq)
+pub struct LoadedCommandSchemaDigest {
+    pub plugin_name: str,
+    pub revision: u64,
+    pub len: u64,
+    pub hash: u64,
+}
+
+@overflow(wrap)
+priv fn cmd_schema_fnv1a_str(s: str) -> u64 {
+    let h: u64 = 0xCBF29CE484222325u64
+    let n = s.len()
+    for i in 0..n {
+        h = (h ^ s.byte(i).to_u64()) * 0x00000100000001B3u64
+    }
+    h
+}
+
+@overflow(wrap)
+priv fn cmd_schema_mix_u64(acc: u64, v: u64) -> u64 {
+    (acc ^ v) * 0x00000100000001B3u64
+}
+
+/// Extracts owned copies of every active (non-quarantined) loaded plugin's
+/// registered command schema JSON without requiring any effects.
+pub fn HotPluginManager.loaded_command_schemas(mgr: HotPluginManager) -> Vec<LoadedCommandSchema> {
+    let out: Vec<LoadedCommandSchema> = Vec.with_capacity(mgr.entries.len())
+    for i in 0..mgr.entries.len() {
+        if mgr.entries[i].quarantined {
+            continue
+        }
+        let ctx_handle = mgr.entries[i].ctx_handle
+        if ctx_handle == 0u64 {
+            continue
+        }
+        let schema_opt = std.hot.with_box<xb_api.HotPluginContext, Option<str>>(ctx_handle) { ctx =>
+            ctx.command_schema()
+        }
+        if schema_opt is .Some(schema_json) {
+            out.push(LoadedCommandSchema {
+                plugin_name: xb_api.own_str(mgr.entries[i].name),
+                revision: mgr.entries[i].revision,
+                schema_json: move schema_json,
+            })
+        }
+    }
+    out
+}
+
+/// Computes per-plugin digests `(name, revision, len, hash)` for all active
+/// plugins with a registered command schema, cloning zero manifest JSON bytes.
+pub fn HotPluginManager.loaded_command_schema_digests(
+    mgr: HotPluginManager,
+) -> Vec<LoadedCommandSchemaDigest> {
+    let out: Vec<LoadedCommandSchemaDigest> = Vec.with_capacity(mgr.entries.len())
+    for i in 0..mgr.entries.len() {
+        if mgr.entries[i].quarantined {
+            continue
+        }
+        let ctx_handle = mgr.entries[i].ctx_handle
+        if ctx_handle == 0u64 {
+            continue
+        }
+        let (present, len, hash) = std.hot.with_box<xb_api.HotPluginContext, (bool, u64, u64)>(ctx_handle) { ctx =>
+            match ctx.kv.get_view(xb_api.COMMAND_SCHEMA_KV_KEY) {
+                .Some(raw) => {
+                    if raw.is_empty() {
+                        (false, 0u64, 0u64)
+                    } else {
+                        (true, raw.len(), cmd_schema_fnv1a_str(raw))
+                    }
+                },
+                .None => (false, 0u64, 0u64),
+            }
+        }
+        if present {
+            out.push(LoadedCommandSchemaDigest {
+                plugin_name: xb_api.own_str(mgr.entries[i].name),
+                revision: mgr.entries[i].revision,
+                len,
+                hash,
+            })
+        }
+    }
+    out
+}
+
+/// Returns a deterministic order-sensitive fingerprint over all active loaded
+/// plugin command schemas with zero heap allocations and zero JSON clones.
+@overflow(wrap)
+pub fn HotPluginManager.command_schemas_fingerprint(mgr: HotPluginManager) -> u64 {
+    let fp: u64 = 0xCBF29CE484222325u64
+    let count: u64 = 0u64
+    for i in 0..mgr.entries.len() {
+        if mgr.entries[i].quarantined {
+            continue
+        }
+        let ctx_handle = mgr.entries[i].ctx_handle
+        if ctx_handle == 0u64 {
+            continue
+        }
+        let (present, len, hash) = std.hot.with_box<xb_api.HotPluginContext, (bool, u64, u64)>(ctx_handle) { ctx =>
+            match ctx.kv.get_view(xb_api.COMMAND_SCHEMA_KV_KEY) {
+                .Some(raw) => {
+                    if raw.is_empty() {
+                        (false, 0u64, 0u64)
+                    } else {
+                        (true, raw.len(), cmd_schema_fnv1a_str(raw))
+                    }
+                },
+                .None => (false, 0u64, 0u64),
+            }
+        }
+        if present {
+            count += 1u64
+            fp = cmd_schema_mix_u64(fp, cmd_schema_fnv1a_str(mgr.entries[i].name))
+            fp = cmd_schema_mix_u64(fp, mgr.entries[i].revision)
+            fp = cmd_schema_mix_u64(fp, len)
+            fp = cmd_schema_mix_u64(fp, hash)
+        }
+    }
+    cmd_schema_mix_u64(fp, count)
+}
+
+/// Returns an owned copy of the command schema JSON for one active plugin by name.
+pub fn HotPluginManager.command_schema_for(
+    mgr: HotPluginManager,
+    plugin_name: str,
+) -> Option<str> {
+    let .Some(idx) = find_plugin_index(mgr, plugin_name) else {
+        return .None
+    }
+    if mgr.entries[idx].quarantined {
+        return .None
+    }
+    let ctx_handle = mgr.entries[idx].ctx_handle
+    if ctx_handle == 0u64 {
+        return .None
+    }
+    std.hot.with_box<xb_api.HotPluginContext, Option<str>>(ctx_handle) { ctx =>
+        ctx.command_schema()
+    }
+}

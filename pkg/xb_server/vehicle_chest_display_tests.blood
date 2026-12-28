@@ -1,0 +1,351 @@
+/// Regression tests for D7-CART-01: explicit chest minecart display-block
+/// metadata (index 11, optional block state serializer 15) on spawn and retrack.
+namespace xb_server
+
+priv fn vcd_block_reg_json() -> str {
+    """
+    {"state_fields":["props","destroy_speed","explosion_resistance","light","light_damp","occludes","solid","blocks_motion","random_tick","air","replaceable","liquid","extra"],"shapes":[],"blocks":[{"name":"minecraft:air","id":0,"friction":0.6,"speed_factor":1.0,"jump_factor":1.0,"explosion_resistance":0.0,"bounce_restitution":0.0,"property_keys":[],"property_values":[],"state_min":0,"state_max":0,"default_state":0,"has_block_entity":false},{"name":"minecraft:chest","id":1,"item":"minecraft:chest","friction":0.6,"speed_factor":1.0,"jump_factor":1.0,"explosion_resistance":2.5,"bounce_restitution":0.0,"property_keys":["facing"],"property_values":[["north","south","east"]],"state_min":1,"state_max":3,"default_state":2,"has_block_entity":true},{"name":"minecraft:stone","id":2,"item":"minecraft:stone","friction":0.6,"speed_factor":1.0,"jump_factor":1.0,"explosion_resistance":6.0,"bounce_restitution":0.0,"property_keys":[],"property_values":[],"state_min":4,"state_max":4,"default_state":4,"has_block_entity":false},{"name":"minecraft:diamond_block","id":3,"item":"minecraft:diamond_block","friction":0.6,"speed_factor":1.0,"jump_factor":1.0,"explosion_resistance":6.0,"bounce_restitution":0.0,"property_keys":[],"property_values":[],"state_min":5,"state_max":5,"default_state":5,"has_block_entity":false}],"states":[[[],0.0,0.0,0,0,false,false,false,false,true,true,false,0],[[["facing","north"]],2.5,2.5,0,0,false,true,true,false,false,false,false,0],[[["facing","south"]],2.5,2.5,0,0,false,true,true,false,false,false,false,0],[[["facing","east"]],2.5,2.5,0,0,false,true,true,false,false,false,false,0],[[],1.5,6.0,0,0,true,true,true,false,false,false,false,0],[[],5.0,6.0,0,0,true,true,true,false,false,false,false,0]]}
+    """
+}
+
+priv fn vcd_setup_server() -> ServerState {
+    let cfg = ServerConfig.default()
+    cfg.compression_threshold = -1
+    let srv = ServerState.minimal(move cfg)
+    let reg_opt: Option<xb_data.BlockRegistry> = try {
+        .Some(xb_data.BlockRegistry.parse(std.bytes.of_str(vcd_block_reg_json()).view_of(), "mem:vcd_blocks.json")?)
+    } catch {
+        err => { let _ = err; .None },
+    }
+    assert reg_opt.is_some()
+    srv.block_registry = move reg_opt
+    srv
+}
+
+priv fn vcd_display_block_ids_for(frames: [Vec<u8>], want_eid: i32) -> Vec<i32> {
+    let found: Vec<i32> = []
+    for i in 0..frames.len() {
+        let parsed: Option<i32> = try {
+            let (pid, r) = read_pkt_id(frames[i].view_of())?
+            if pid != xb_proto.PLAY_CB_SET_ENTITY_DATA {
+                .None
+            } else {
+                let eid = r.read_varint()?
+                if eid != want_eid {
+                    .None
+                } else {
+                    let hit: Option<i32> = .None
+                    while !r.is_empty() {
+                        let idx = r.read_u8()?
+                        if idx == 255u8 {
+                            break
+                        }
+                        let ser = r.read_varint()?
+                        if ser == 0i32 {
+                            let _ = r.read_u8()?
+                        } else if ser == 1i32 || ser == 12i32 || ser == 14i32 || ser == 19i32 || ser == 20i32 || ser == 42i32 || ser == 43i32 {
+                            let _ = r.read_varint()?
+                        } else if ser == 3i32 {
+                            let _ = r.read_f32_be()?
+                        } else if ser == 6i32 {
+                            let has = r.read_bool()?
+                            if has {
+                                let _ = r.read_nbt_network_tag()?
+                            }
+                        } else if ser == 8i32 {
+                            let _ = r.read_bool()?
+                        } else if ser == 15i32 {
+                            let state_id = r.read_varint()?
+                            if idx == 11u8 {
+                                hit = .Some(state_id)
+                            }
+                        } else {
+                            break
+                        }
+                    }
+                    hit
+                }
+            }
+        } catch {
+            err => { let _ = err; .None },
+        }
+        if parsed is .Some(sid) {
+            found.push(sid)
+        }
+    }
+    found
+}
+
+priv fn vcd_minecart_cand(eid: u32, x: f64, z: f64) -> TrCandidate {
+    TrCandidate {
+        eid: eid.cast_signed(),
+        kind: TR_KIND_MOB,
+        type_id: 0i32,
+        dim: 0u8,
+        x,
+        z,
+        aux: 0u64,
+        flags: 0u8,
+        vanish_see_level: 0u8,
+    }
+}
+
+test "D7-CART-01 chest minecart sends default chest facing=north display block on spawn and retrack" {
+    let srv = vcd_setup_server()
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs, xb_plugins.HotLoader.Noop, xb_net.NetTransport.Loopback(hub_lay) } {
+        let p1 = join_offline_player(mut srv, hub, "CartObserver")
+        let p1_eid = match srv.sessions.get_view(p1.raw) { .Some(s) => s.entity_id, .None => 0i32 }
+        let cart_u = srv.stage8.mobs.spawn_mob(.Minecart, 0.5, 64.0, 0.5)
+        srv.stage8.vehicle_kinds.insert(cart_u, "minecraft:chest_minecart")
+        srv.stage8.vehicle_state.insert(cart_u, s8_veh_default_state(.Minecart))
+
+        let expected_chest_north = s8_chest_minecart_default_display_state_id(srv)
+        assert expected_chest_north == 1u32
+
+        let _ = drain_s2c(hub, p1)
+
+        // Initial spawn delivery via tr_send_add.
+        assert tr_send_add(mut srv, p1.raw, p1_eid, vcd_minecart_cand(cart_u, 0.5, 0.5))
+        let spawn_frames = drain_s2c(hub, p1)
+        let spawn_ids = vcd_display_block_ids_for(spawn_frames.view_of(), cart_u.cast_signed())
+        assert spawn_ids.len() == 1u64
+        assert spawn_ids[0] == expected_chest_north.cast_signed()
+
+        // Re-track delivery via tr_send_add after removal.
+        tr_send_remove_with_relations(mut srv, p1.raw, p1_eid, cart_u.cast_signed())
+        let _ = drain_s2c(hub, p1)
+        assert tr_send_add(mut srv, p1.raw, p1_eid, vcd_minecart_cand(cart_u, 0.5, 0.5))
+        let retrack_frames = drain_s2c(hub, p1)
+        let retrack_ids = vcd_display_block_ids_for(retrack_frames.view_of(), cart_u.cast_signed())
+        assert retrack_ids.len() == 1u64
+        assert retrack_ids[0] == expected_chest_north.cast_signed()
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "D7-CART-01 empty minecart omits display block and custom DisplayState NBT is preserved without duplicate" {
+    let srv = vcd_setup_server()
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs, xb_plugins.HotLoader.Noop, xb_net.NetTransport.Loopback(hub_lay) } {
+        let p1 = join_offline_player(mut srv, hub, "CartObserver")
+        let p1_eid = match srv.sessions.get_view(p1.raw) { .Some(s) => s.entity_id, .None => 0i32 }
+
+        // Empty rideable minecart must not send index 11.
+        let empty_u = srv.stage8.mobs.spawn_mob(.Minecart, 0.5, 64.0, 0.5)
+        srv.stage8.vehicle_kinds.insert(empty_u, "minecraft:minecart")
+        srv.stage8.vehicle_state.insert(empty_u, s8_veh_default_state(.Minecart))
+        let _ = drain_s2c(hub, p1)
+        assert tr_send_add(mut srv, p1.raw, p1_eid, vcd_minecart_cand(empty_u, 0.5, 0.5))
+        let empty_frames = drain_s2c(hub, p1)
+        let empty_ids = vcd_display_block_ids_for(empty_frames.view_of(), empty_u.cast_signed())
+        assert empty_ids.is_empty()
+
+        // Chest minecart with explicit DisplayState NBT must keep its custom block state with no duplicate packet.
+        let custom_u = srv.stage8.mobs.spawn_mob(.Minecart, 2.5, 64.0, 0.5)
+        srv.stage8.vehicle_kinds.insert(custom_u, "minecraft:chest_minecart")
+        srv.stage8.vehicle_state.insert(custom_u, s8_veh_default_state(.Minecart))
+        let ds = xb_nbt.NbtCompound.new()
+        ds.put_str("Name", "minecraft:stone")
+        let extra = xb_nbt.NbtCompound.new()
+        extra.put_compound("DisplayState", move ds)
+        srv.stage8.mob_nbt_extra.insert(custom_u, move extra)
+        let _ = drain_s2c(hub, p1)
+        assert tr_send_add(mut srv, p1.raw, p1_eid, vcd_minecart_cand(custom_u, 2.5, 0.5))
+        let custom_frames = drain_s2c(hub, p1)
+        let custom_ids = vcd_display_block_ids_for(custom_frames.view_of(), custom_u.cast_signed())
+        assert custom_ids.len() == 1u64
+        assert custom_ids[0] == 4i32
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+priv fn vcd_display_offset_ids_for(frames: [Vec<u8>], want_eid: i32) -> Vec<i32> {
+    let found: Vec<i32> = []
+    for i in 0..frames.len() {
+        let parsed: Option<i32> = try {
+            let (pid, r) = read_pkt_id(frames[i].view_of())?
+            if pid != xb_proto.PLAY_CB_SET_ENTITY_DATA {
+                .None
+            } else {
+                let eid = r.read_varint()?
+                if eid != want_eid {
+                    .None
+                } else {
+                    let hit: Option<i32> = .None
+                    while !r.is_empty() {
+                        let idx = r.read_u8()?
+                        if idx == 255u8 {
+                            break
+                        }
+                        let ser = r.read_varint()?
+                        if ser == 0i32 {
+                            let _ = r.read_u8()?
+                        } else if ser == 1i32 {
+                            let v = r.read_varint()?
+                            if idx == 12u8 {
+                                hit = .Some(v)
+                            }
+                        } else if ser == 12i32 || ser == 14i32 || ser == 19i32 || ser == 20i32 || ser == 42i32 || ser == 43i32 || ser == 15i32 {
+                            let _ = r.read_varint()?
+                        } else if ser == 3i32 {
+                            let _ = r.read_f32_be()?
+                        } else if ser == 6i32 {
+                            let has = r.read_bool()?
+                            if has {
+                                let _ = r.read_nbt_network_tag()?
+                            }
+                        } else if ser == 8i32 {
+                            let _ = r.read_bool()?
+                        } else {
+                            break
+                        }
+                    }
+                    hit
+                }
+            }
+        } catch {
+            err => { let _ = err; .None },
+        }
+        if parsed is .Some(off) {
+            found.push(off)
+        }
+    }
+    found
+}
+
+priv fn vcd_assert_one(vals: [i32], want: i32) {
+    assert vals.len() == 1u64
+    assert vals[0] == want
+}
+
+test "modern id/properties, bare string, empty key, legacy fallback, and controls on spawn and retrack" {
+    let srv = vcd_setup_server()
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs, xb_plugins.HotLoader.Noop, xb_net.NetTransport.Loopback(hub_lay) } {
+        let p1 = join_offline_player(mut srv, hub, "CartObserver")
+        let p1_eid = match srv.sessions.get_view(p1.raw) { .Some(s) => s.entity_id, .None => 0i32 }
+
+        // Modern {id:"minecraft:diamond_block"}, DisplayOffset:12 on chest minecart.
+        let c1 = srv.stage8.mobs.spawn_mob(.Minecart, 0.5, 64.0, 0.5)
+        srv.stage8.vehicle_kinds.insert(c1, "minecraft:chest_minecart")
+        srv.stage8.vehicle_state.insert(c1, s8_veh_default_state(.Minecart))
+        let ds1 = xb_nbt.NbtCompound.new()
+        ds1.put_str("id", "minecraft:diamond_block")
+        let ex1 = xb_nbt.NbtCompound.new()
+        ex1.put_compound("DisplayState", move ds1)
+        ex1.put_int("DisplayOffset", 12i32)
+        srv.stage8.mob_nbt_extra.insert(c1, move ex1)
+        let _ = drain_s2c(hub, p1)
+        assert tr_send_add(mut srv, p1.raw, p1_eid, vcd_minecart_cand(c1, 0.5, 0.5))
+        let f1 = drain_s2c(hub, p1)
+        vcd_assert_one(vcd_display_block_ids_for(f1.view_of(), c1.cast_signed()).view_of(), 5i32)
+        vcd_assert_one(vcd_display_offset_ids_for(f1.view_of(), c1.cast_signed()).view_of(), 12i32)
+        tr_send_remove_with_relations(mut srv, p1.raw, p1_eid, c1.cast_signed())
+        let _ = drain_s2c(hub, p1)
+        assert tr_send_add(mut srv, p1.raw, p1_eid, vcd_minecart_cand(c1, 0.5, 0.5))
+        let f1r = drain_s2c(hub, p1)
+        vcd_assert_one(vcd_display_block_ids_for(f1r.view_of(), c1.cast_signed()).view_of(), 5i32)
+        vcd_assert_one(vcd_display_offset_ids_for(f1r.view_of(), c1.cast_signed()).view_of(), 12i32)
+
+        // Modern {id:"minecraft:chest", properties:{facing:"east"}}, DisplayOffset:14.
+        let c2 = srv.stage8.mobs.spawn_mob(.Minecart, 1.5, 64.0, 0.5)
+        srv.stage8.vehicle_kinds.insert(c2, "minecraft:chest_minecart")
+        srv.stage8.vehicle_state.insert(c2, s8_veh_default_state(.Minecart))
+        let props2 = xb_nbt.NbtCompound.new()
+        props2.put_str("facing", "east")
+        let ds2 = xb_nbt.NbtCompound.new()
+        ds2.put_str("id", "minecraft:chest")
+        ds2.put_compound("properties", move props2)
+        let ex2 = xb_nbt.NbtCompound.new()
+        ex2.put_compound("DisplayState", move ds2)
+        ex2.put_int("DisplayOffset", 14i32)
+        srv.stage8.mob_nbt_extra.insert(c2, move ex2)
+        let _ = drain_s2c(hub, p1)
+        assert tr_send_add(mut srv, p1.raw, p1_eid, vcd_minecart_cand(c2, 1.5, 0.5))
+        let f2 = drain_s2c(hub, p1)
+        vcd_assert_one(vcd_display_block_ids_for(f2.view_of(), c2.cast_signed()).view_of(), 3i32)
+        vcd_assert_one(vcd_display_offset_ids_for(f2.view_of(), c2.cast_signed()).view_of(), 14i32)
+
+        // Empty minecart with modern {id:"minecraft:diamond_block"}, DisplayOffset:10.
+        let c3 = srv.stage8.mobs.spawn_mob(.Minecart, 2.5, 64.0, 0.5)
+        srv.stage8.vehicle_kinds.insert(c3, "minecraft:minecart")
+        srv.stage8.vehicle_state.insert(c3, s8_veh_default_state(.Minecart))
+        let ds3 = xb_nbt.NbtCompound.new()
+        ds3.put_str("id", "minecraft:diamond_block")
+        let ex3 = xb_nbt.NbtCompound.new()
+        ex3.put_compound("DisplayState", move ds3)
+        ex3.put_int("DisplayOffset", 10i32)
+        srv.stage8.mob_nbt_extra.insert(c3, move ex3)
+        let _ = drain_s2c(hub, p1)
+        assert tr_send_add(mut srv, p1.raw, p1_eid, vcd_minecart_cand(c3, 2.5, 0.5))
+        let f3 = drain_s2c(hub, p1)
+        vcd_assert_one(vcd_display_block_ids_for(f3.view_of(), c3.cast_signed()).view_of(), 5i32)
+        vcd_assert_one(vcd_display_offset_ids_for(f3.view_of(), c3.cast_signed()).view_of(), 10i32)
+
+        // Bare string DisplayState:"minecraft:stone".
+        let c4 = srv.stage8.mobs.spawn_mob(.Minecart, 3.5, 64.0, 0.5)
+        srv.stage8.vehicle_kinds.insert(c4, "minecraft:minecart")
+        srv.stage8.vehicle_state.insert(c4, s8_veh_default_state(.Minecart))
+        let ex4 = xb_nbt.NbtCompound.new()
+        ex4.put_str("DisplayState", "minecraft:stone")
+        srv.stage8.mob_nbt_extra.insert(c4, move ex4)
+        let _ = drain_s2c(hub, p1)
+        assert tr_send_add(mut srv, p1.raw, p1_eid, vcd_minecart_cand(c4, 3.5, 0.5))
+        let f4 = drain_s2c(hub, p1)
+        vcd_assert_one(vcd_display_block_ids_for(f4.view_of(), c4.cast_signed()).view_of(), 4i32)
+
+        // Legacy {Name:"minecraft:chest", Properties:{facing:"east"}}.
+        let c5 = srv.stage8.mobs.spawn_mob(.Minecart, 4.5, 64.0, 0.5)
+        srv.stage8.vehicle_kinds.insert(c5, "minecraft:chest_minecart")
+        srv.stage8.vehicle_state.insert(c5, s8_veh_default_state(.Minecart))
+        let props5 = xb_nbt.NbtCompound.new()
+        props5.put_str("facing", "east")
+        let ds5 = xb_nbt.NbtCompound.new()
+        ds5.put_str("Name", "minecraft:chest")
+        ds5.put_compound("Properties", move props5)
+        let ex5 = xb_nbt.NbtCompound.new()
+        ex5.put_compound("DisplayState", move ds5)
+        srv.stage8.mob_nbt_extra.insert(c5, move ex5)
+        let _ = drain_s2c(hub, p1)
+        assert tr_send_add(mut srv, p1.raw, p1_eid, vcd_minecart_cand(c5, 4.5, 0.5))
+        let f5 = drain_s2c(hub, p1)
+        vcd_assert_one(vcd_display_block_ids_for(f5.view_of(), c5.cast_signed()).view_of(), 3i32)
+
+        // Invalid DisplayState on chest cart falls back to default north chest while keeping offset.
+        let c6 = srv.stage8.mobs.spawn_mob(.Minecart, 5.5, 64.0, 0.5)
+        srv.stage8.vehicle_kinds.insert(c6, "minecraft:chest_minecart")
+        srv.stage8.vehicle_state.insert(c6, s8_veh_default_state(.Minecart))
+        let ds6 = xb_nbt.NbtCompound.new()
+        ds6.put_str("id", "minecraft:no_such_block")
+        let ex6 = xb_nbt.NbtCompound.new()
+        ex6.put_compound("DisplayState", move ds6)
+        ex6.put_int("DisplayOffset", 11i32)
+        srv.stage8.mob_nbt_extra.insert(c6, move ex6)
+        let _ = drain_s2c(hub, p1)
+        assert tr_send_add(mut srv, p1.raw, p1_eid, vcd_minecart_cand(c6, 5.5, 0.5))
+        let f6 = drain_s2c(hub, p1)
+        vcd_assert_one(vcd_display_block_ids_for(f6.view_of(), c6.cast_signed()).view_of(), 1i32)
+        vcd_assert_one(vcd_display_offset_ids_for(f6.view_of(), c6.cast_signed()).view_of(), 11i32)
+
+        // Empty minecart with explicit DisplayOffset:15 omits index 11 and sends index 12.
+        let c7 = srv.stage8.mobs.spawn_mob(.Minecart, 6.5, 64.0, 0.5)
+        srv.stage8.vehicle_kinds.insert(c7, "minecraft:minecart")
+        srv.stage8.vehicle_state.insert(c7, s8_veh_default_state(.Minecart))
+        let ex7 = xb_nbt.NbtCompound.new()
+        ex7.put_int("DisplayOffset", 15i32)
+        srv.stage8.mob_nbt_extra.insert(c7, move ex7)
+        let _ = drain_s2c(hub, p1)
+        assert tr_send_add(mut srv, p1.raw, p1_eid, vcd_minecart_cand(c7, 6.5, 0.5))
+        let f7 = drain_s2c(hub, p1)
+        assert vcd_display_block_ids_for(f7.view_of(), c7.cast_signed()).is_empty()
+        vcd_assert_one(vcd_display_offset_ids_for(f7.view_of(), c7.cast_signed()).view_of(), 15i32)
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}

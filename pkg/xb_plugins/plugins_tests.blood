@@ -665,6 +665,8 @@ test "HotPluginManager preloads persisted_data and dispatches Phase A container 
             2,
             "shop_main",
             "Shop",
+            "",
+            "",
             mut actions,
         )
         assert dec_click is .Cancel { .. }
@@ -682,6 +684,8 @@ test "HotPluginManager preloads persisted_data and dispatches Phase A container 
             0,
             "shop_main",
             "Shop",
+            "",
+            "",
             mut actions,
         )
         assert dec_close is .Allow
@@ -1275,4 +1279,70 @@ test "SimHost full mod lifecycle, freeze, synced registry merge, callbacks, KV, 
     let _ = host.dispatch_command(actor, "simfault")
     assert host.is_quarantined("simtest")
     assert host.safety_notices.len() == 1u64
+}
+
+priv fn persist_observer_mock_dispatch(fn_ptr: u64, ctx_handle: u64) -> i32 {
+    std.hot.with_box_mut<xb_api.HotPluginContext, i32>(ctx_handle) { mut ctx =>
+        if ctx.event_kind == xb_api.HOT_EVENT_COMMAND {
+            if fn_ptr == 401u64 {
+                ctx.emit_save_plugin_data("log", ctx.text_arg)
+                ctx.emit_delete_plugin_data("stale")
+                return xb_api.HOT_RET_ALLOW
+            }
+            if fn_ptr == 402u64 && ctx.text_arg == "claimed" {
+                ctx.emit_message(ctx.actor_id, "handler-msg")
+                ctx.handled_command = true
+                ctx.reply_text = xb_api.own_str("handled-ok")
+                return xb_api.HOT_RET_ALLOW
+            }
+        }
+        xb_api.HOT_RET_ALLOW
+    }
+}
+
+layer HotLoader.PersistObserverMock: HotLoader {
+    fn open(path: str) -> u64 {
+        if path == "sim://observer.so" {
+            401u64
+        } else if path == "sim://handler.so" {
+            402u64
+        } else {
+            0u64
+        }
+    }
+    fn abi_version(lib: u64) -> u32 {
+        if lib == 401u64 || lib == 402u64 { xb_api.HOT_ABI_VERSION } else { 0u32 }
+    }
+    fn resolve_on_event(lib: u64) -> u64 { lib }
+    fn invoke_on_event(fn_ptr: u64, ctx_handle: u64) -> i32 { persist_observer_mock_dispatch(fn_ptr, ctx_handle) }
+    fn invoke_unguarded(fn_ptr: u64, ctx_handle: u64) -> i32 { persist_observer_mock_dispatch(fn_ptr, ctx_handle) }
+    fn close(_lib: u64) -> i32 { 0i32 }
+    fn last_error() -> str { "" }
+}
+
+test "dispatch_command_with_meta lets persistence-only observer pass through in order" {
+    let mgr = HotPluginManager.new()
+    provide { HotLoader.PersistObserverMock } {
+        assert mgr.load_plugin("observer", "sim://observer.so", 1u64, 0u64).is_ok()
+        assert mgr.load_plugin("handler", "sim://handler.so", 1u64, 0u64).is_ok()
+
+        let actor = HotActorMeta.basic(7u64, "Alice")
+        let actions: Vec<xb_api.PluginAction> = []
+
+        let handled = mgr.dispatch_command_with_meta(2u64, 1u64, actor, "claimed", mut actions)
+        assert handled.handled && handled.reply_text == "handled-ok"
+        assert actions.len() == 3u64
+        assert actions[0] is .SavePluginData { plugin_name: _, key, value } && key == "log" && value == "claimed"
+        assert actions[1] is .DeletePluginData { plugin_name: _, key } && key == "stale"
+        assert actions[2] is .SendMessage { target, text } && target == 7u64 && text == "handler-msg"
+
+        actions.clear()
+        let fallthrough = mgr.dispatch_command_with_meta(3u64, 1u64, actor, "unhandled", mut actions)
+        assert !fallthrough.handled && fallthrough.decision is .Allow && fallthrough.reply_text.is_empty()
+        assert actions.len() == 2u64
+        assert actions[0] is .SavePluginData { plugin_name: _, key, value } && key == "log" && value == "unhandled"
+        assert actions[1] is .DeletePluginData { plugin_name: _, key } && key == "stale"
+
+        mgr.close_all()
+    }
 }

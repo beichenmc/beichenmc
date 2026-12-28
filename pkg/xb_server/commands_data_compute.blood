@@ -1,0 +1,400 @@
+namespace xb_server
+
+priv struct DataComputeState {
+    origin: i32
+    dim: xb_survival.SurvivalDim
+    block: Option<xb_math.BlockPos>
+    entity: Option<i32>
+    rng: xb_rng.RandomSource
+}
+
+priv fn s7_compute_tag(
+    mut srv: ServerState,
+    source: xb_commands.DataComputeContext,
+    float: bool,
+    provider: xb_nbt.NbtTag,
+    ctx: CmdExecCtx,
+) -> xb_nbt.NbtTag fails { DataSourceError } {
+    let block: Option<xb_math.BlockPos> = .None
+    let entity: Option<i32> = .None
+    match source {
+        .Default => {},
+        .Block(pos) => {
+            let bpos = s7_resolve_block_pos(pos, ctx)
+            if !cmd_world_has_chunk(srv, ctx.dim, bpos.chunk_pos()) {
+                fail s7_source_error("That position is not loaded")
+            }
+            block = .Some(bpos)
+        },
+        .Entity(target) => entity = .Some(s7_single_source_entity(mut srv, target, ctx)?),
+    }
+    let state = DataComputeState {
+        origin: ctx.origin_id, dim: ctx.dim, block, entity, rng: .Xoroshiro(srv.stage8.rng),
+    }
+    // Commit RNG draws only once an entire provider resolves successfully.
+    let value = dc_value(srv, mut state, provider, float, 0)?
+    if state.rng is .Xoroshiro(rng) { srv.stage8.rng = rng }
+    if float { .Float(value.to_f32()) } else { .Int(dc_int(value)) }
+}
+
+priv fn dc_bad(reason: str) -> DataSourceError {
+    s7_source_error("Invalid number provider: $reason")
+}
+
+priv fn dc_id(raw: str) -> str {
+    if raw.starts_with("minecraft:") { raw[10..raw.len()].clone() } else { raw.clone() }
+}
+
+priv fn dc_int(x: f64) -> i32 {
+    if x.is_nan() { return 0 }
+    if x >= 2147483647.0 { return 2147483647 }
+    if x <= -2147483648.0 { return -2147483648 }
+    x.to_i32()
+}
+
+priv fn dc_number(x: f64, float: bool) -> f64 {
+    let v = x.to_f32().to_f64()
+    if float { return v }
+    // Constants use nearest, ties away from zero. The explicit round operator
+    // instead uses floor(x + 0.5), and from_float truncates.
+    dc_int(if v < 0.0 { -((-v + 0.5).floor()) } else { (v + 0.5).floor() }).to_f64()
+}
+
+priv fn dc_named(srv: ServerState, raw: str, float: bool) -> xb_nbt.NbtTag fails { DataSourceError } {
+    let id = xb_commands.normalize_resource_location(raw)
+    let registry = if float { "minecraft:context_float_provider" } else { "minecraft:context_int_provider" }
+    if srv.synced_registries.find_registry(registry) is .Some(r) {
+        if srv.synced_registries.entry_index(registry, id) is .Some(i) {
+            if srv.synced_registries.registries[r].entries[i.to_u64()].nbt_bytes is .Some(bytes) {
+                let acc = xb_nbt.Accounter.default_quota()
+                let (tag, _) = xb_nbt.decode_network_tag(bytes, 0, mut acc) catch {
+                    _ => fail dc_bad("Malformed registry entry '$id'"),
+                }
+                return tag
+            }
+        }
+    }
+    fail s7_source_error("Can't find element '$id' in registry '$registry'")
+}
+
+priv fn dc_field(srv: ServerState, mut state: DataComputeState, c: xb_nbt.NbtCompound, key: str, float: bool, depth: u32) -> f64 fails { DataSourceError } {
+    let .Some(child) = c.get_view(key) else { fail dc_bad("Missing '$key'") }
+    dc_value(srv, mut state, child, float, depth + 1)?
+}
+
+priv fn dc_binary(kind: str, x: f64, y: f64, float: bool) -> f64 {
+    if kind == "pow" {
+        if x == 0.0 && y == 0.0 { return if float { std.f32.from_bits(0x7fc00000u32).to_f64() } else { 0.0 } }
+        if !float && x == 0.0 && y < 0.0 { return 0.0 }
+        let z = std.f64.pow(x, y)
+        return if float { z.to_f32().to_f64() } else { dc_int(z).to_f64() }
+    }
+    if kind == "sub" {
+        return if float { (x - y).to_f32().to_f64() } else { dc_int(x - y).to_f64() }
+    }
+    if float && kind == "div" { return if y == 0.0 { 0.0 } else { (x / y).to_f32().to_f64() } }
+    if float && kind == "mod" {
+        if y == 0.0 { return std.f32.from_bits(0x7fc00000u32).to_f64() }
+        let q = x / y
+        let integral = if q < 0.0 { -((-q).floor()) } else { q.floor() }
+        return (x - y * integral).to_f32().to_f64()
+    }
+    let a = dc_int((x + 0.5).floor()).to_i64()
+    let b = dc_int((y + 0.5).floor()).to_i64()
+    if b == 0 { return 0.0 }
+    let r = a % b
+    let adjust = r != 0 && ((r < 0) != (b < 0))
+    if kind == "mod" { return r.to_f64() }
+    if kind == "floor_mod" { return if adjust { (r + b).to_f64() } else { r.to_f64() } }
+    if kind == "floor_div" { return dc_int((a.to_f64() / b.to_f64()).floor()).to_f64() }
+    if a == -2147483648 && b == -1 { return -2147483648.0 }
+    (a / b).to_f64()
+}
+
+priv fn dc_aggregate(srv: ServerState, mut state: DataComputeState, c: xb_nbt.NbtCompound, kind: str, float: bool, depth: u32) -> f64 fails { DataSourceError } {
+    let key = if kind == "sum" { "summands" } else { "inputs" }
+    let .Some(tag) = c.get_view(key) else { fail dc_bad("Missing '$key'") }
+    let .Some(list) = tag.as_list_view() else { fail dc_bad("Expected list '$key'") }
+    let use_float = float || kind == "length"
+    let total: f64 = if kind == "mul" { 1.0 } else { 0.0 }
+    if kind == "min" { total = if float { 3.4028234663852886e38 } else { 2147483647.0 } }
+    if kind == "max" { total = if float { -3.4028234663852886e38 } else { -2147483648.0 } }
+    for item in list.items {
+        let x = dc_value(srv, mut state, item, use_float, depth + 1)?
+        if kind == "min" {
+            if x < total || x.is_nan() { total = x }
+        } else if kind == "max" {
+            if x > total || x.is_nan() { total = x }
+        } else if kind == "length" {
+            total += (x * x).to_f32().to_f64()
+        } else if kind == "mul" {
+            total *= x
+        } else {
+            total += x
+        }
+        if use_float { total = total.to_f32().to_f64() }
+    }
+    if kind == "avg" {
+        if list.items.is_empty() && !float { return 0.0 }
+        total /= list.items.len().to_f64()
+    }
+    if kind == "length" {
+        total = total.sqrt()
+        if !float { total = (total + 0.5).floor() }
+    }
+    if float { total.to_f32().to_f64() } else { dc_int(total).to_f64() }
+}
+
+priv fn dc_condition(srv: ServerState, mut state: DataComputeState, tag: xb_nbt.NbtTag, depth: u32) -> bool fails { DataSourceError } {
+    if depth > 64 { fail dc_bad("Condition nesting too deep") }
+    let .Some(c) = tag.as_compound_view() else { fail dc_bad("Expected a condition object") }
+    let kind = dc_id(c.get_str("condition") ?? (c.get_str("type") ?? ""))
+    if kind == "inverted" {
+        let .Some(term) = c.get_view("term") else { fail dc_bad("Missing 'term'") }
+        return !dc_condition(srv, mut state, term, depth + 1)?
+    }
+    if kind == "any_of" || kind == "all_of" {
+        let .Some(terms) = c.get_list("terms") else { fail dc_bad("Missing 'terms'") }
+        let all = kind == "all_of"
+        for term in terms.items {
+            if dc_condition(srv, mut state, term, depth + 1)? != all { return !all }
+        }
+        return all
+    }
+    if kind == "table_bonus" || kind == "random_chance_with_enchanted_bonus" {
+        if c.get_str("enchantment").is_none() { fail dc_bad("Missing 'enchantment'") }
+        let chance = if kind == "table_bonus" {
+            let .Some(chances) = c.get_list("chances") else { fail dc_bad("Missing 'chances'") }
+            if chances.items.is_empty() { fail dc_bad("Empty chances") }
+            let .Some(first) = chances.items[0].as_f64() else { fail dc_bad("Invalid chance") }
+            first
+        } else {
+            let _ = dc_level(c, "enchanted_chance", depth + 1)?
+            dc_scalar(c, "unenchanted_chance")?
+        }
+        return state.rng.next_float() < chance.to_f32()
+    }
+    if kind == "random_chance" {
+        let chance = dc_field(srv, mut state, c, "chance", true, depth)?
+        return state.rng.next_float().to_f64() < chance
+    }
+    if kind == "match_block" || kind == "block_state_property" {
+        let .Some(pos) = state.block else { return false }
+        let key = if kind == "match_block" { "blocks" } else { "block" }
+        let props = if kind == "match_block" { "state" } else { "properties" }
+        let suffix = ""
+        if c.get_compound(props) is .Some(properties) {
+            for k in properties.keys_view() {
+                let .Some(value) = properties.get_view(k) else { continue }
+                let raw = properties.get_str(k) ?? value.to_snbt()
+                let separator = if suffix.is_empty() { "[" } else { "," }
+                suffix.push(separator)
+                suffix.push("$k=$raw")
+            }
+            if !suffix.is_empty() { suffix.push("]") }
+        }
+        if c.get_str("nbt") is .Some(nbt) { suffix.push(nbt) }
+        if c.get_list(key) is .Some(blocks) {
+            for entry in blocks.items {
+                let .Some(name) = entry.as_str_view() else { fail dc_bad("Invalid block id") }
+                if s7_block_predicate_matches(srv, state.dim, pos, "$name$suffix") { return true }
+            }
+            return false
+        }
+        let name = c.get_str(key) ?? s6_block_name_for_state(srv, cmd_world_get_block(srv, state.dim, pos))
+        return s7_block_predicate_matches(srv, state.dim, pos, "$name$suffix")
+    }
+    if kind == "entity_properties" {
+        let .Some(which) = c.get_str("entity") else { fail dc_bad("Missing 'entity'") }
+        let eid = if which == "this" { state.origin } else if which == "target_entity" { state.entity ?? -1i32 } else { -1i32 }
+        if eid < 0 { return false }
+        let .Some(pred) = c.get_compound("predicate") else { return true }
+        if pred.get_str("type") is .Some(name) {
+            if entity_type_name_for_stat(srv, eid) != xb_commands.normalize_resource_location(name) { return false }
+        }
+        if pred.get_str("nbt") is .Some(raw) {
+            let expected = xb_nbt.parse_snbt(raw) catch { _ => fail dc_bad("Invalid entity NBT") }
+            let actual = xb_nbt.NbtTag.Compound(s7_data_entity_compound(srv, eid))
+            return xb_nbt.compare_nbt(expected, .Some(actual))
+        }
+        return true
+    }
+    if kind == "value_check" || kind == "int_value_check" || kind == "float_value_check" {
+        let float = kind == "float_value_check"
+        let value = dc_field(srv, mut state, c, "value", float, depth)?
+        let key = if c.get_view("range").is_some() { "range" } else { "test" }
+        if c.get_compound(key) is .Some(bounds) {
+            if bounds.get_view("min").is_some() && value < dc_field(srv, mut state, bounds, "min", float, depth)? { return false }
+            if bounds.get_view("max").is_some() && value > dc_field(srv, mut state, bounds, "max", float, depth)? { return false }
+            return true
+        }
+        return value == dc_field(srv, mut state, c, key, float, depth)?
+    }
+    if kind == "survives_explosion" { return true }
+    // Command loot contexts have neither a killer nor a tool, damage source,
+    // weather, clock, or score lookup, even when the target is a player.
+    if kind == "weather_check" {
+        return c.get_view("raining").is_none() && c.get_view("thundering").is_none()
+    }
+    if kind == "time_check" {
+        if c.get_view("value").is_none() { fail dc_bad("Missing 'value'") }
+        return false
+    }
+    if kind == "entity_scores" {
+        if c.get_str("entity").is_none() || c.get_compound("scores").is_none() { fail dc_bad("Invalid entity scores") }
+        return false
+    }
+    if kind == "killed_by_player" || kind == "match_tool" || kind == "damage_source_properties" { return false }
+    fail dc_bad("Unsupported condition '$kind'")
+}
+
+priv fn dc_select(srv: ServerState, mut state: DataComputeState, c: xb_nbt.NbtCompound, kind: str, depth: u32) -> f64 fails { DataSourceError } {
+    if kind == "conditional" {
+        if c.get_view("on_true").is_none() || c.get_view("on_false").is_none() {
+            fail dc_bad("Expected both 'on_true' and 'on_false'")
+        }
+        let .Some(condition) = c.get_view("condition") else { fail dc_bad("Missing 'condition'") }
+        let pass = dc_condition(srv, mut state, condition, depth + 1)?
+        return dc_field(srv, mut state, c, if pass { "on_true" } else { "on_false" }, true, depth)?
+    }
+    if kind == "number_dispatcher" {
+        if c.get_view("cases") is .Some(tag) {
+            let .Some(cases) = tag.as_list_view() else { fail dc_bad("Expected list 'cases'") }
+            for entry in cases.items {
+                let .Some(row) = entry.as_compound_view() else { fail dc_bad("Invalid case") }
+                let .Some(condition) = row.get_view("condition") else { fail dc_bad("Missing 'condition'") }
+                if dc_condition(srv, mut state, condition, depth + 1)? {
+                    return dc_field(srv, mut state, row, "value", true, depth)?
+                }
+            }
+        }
+        if c.get_view("default").is_none() { return 0.0 }
+        return dc_field(srv, mut state, c, "default", true, depth)?
+    }
+    let .Some(entries) = c.get_list("distribution") else { fail dc_bad("Missing 'distribution'") }
+    let total = 0i64
+    for entry in entries.items {
+        let .Some(row) = entry.as_compound_view() else { fail dc_bad("Invalid distribution entry") }
+        if row.get_view("data").is_none() { fail dc_bad("Missing 'data'") }
+        if row.get_view("weight").is_some() && row.get_int("weight").is_none() { fail dc_bad("Invalid weight") }
+        let weight = row.get_int("weight") ?? 1i32
+        if weight > 0 { total += weight.to_i64() }
+        if total > 2147483647 { fail dc_bad("Weight total too large") }
+    }
+    let pick = if total > 0 { state.rng.next_int_bounded(total.to_i32()) } else { 0i32 }
+    for i in 0..entries.items.len() {
+        let .Some(row) = entries.items[i].as_compound_view() else { fail dc_bad("Invalid distribution entry") }
+        let weight = row.get_int("weight") ?? 1i32
+        if weight > 0 { pick -= weight }
+        if pick < 0 || i + 1 == entries.items.len() {
+            return dc_field(srv, mut state, row, "data", true, depth)?
+        }
+    }
+    fail dc_bad("Empty distribution")
+}
+
+priv fn dc_scalar(c: xb_nbt.NbtCompound, key: str) -> f64 fails { DataSourceError } {
+    let .Some(tag) = c.get_view(key) else { fail dc_bad("Missing '$key'") }
+    let .Some(value) = tag.as_f64() else { fail dc_bad("Expected number '$key'") }
+    value.to_f32().to_f64()
+}
+
+// No enchantment is being applied in a command context, so level is zero.
+priv fn dc_level(parent: xb_nbt.NbtCompound, key: str, depth: u32) -> f64 fails { DataSourceError } {
+    if depth > 64 { fail dc_bad("Level expression nesting too deep") }
+    let .Some(tag) = parent.get_view(key) else { fail dc_bad("Missing '$key'") }
+    if tag.as_f64() is .Some(n) { return n.to_f32().to_f64() }
+    let .Some(c) = tag.as_compound_view() else { fail dc_bad("Expected level expression") }
+    let kind = dc_id(c.get_str("type") ?? "")
+    if kind == "constant" { return dc_scalar(c, "value")? }
+    if kind == "linear" { return dc_scalar(c, "base")? - dc_scalar(c, "per_level_above_first")? }
+    if kind == "levels_squared" { return dc_scalar(c, "added")? }
+    if kind == "clamped" {
+        let lo = dc_scalar(c, "min")?
+        let hi = dc_scalar(c, "max")?
+        if hi < lo { fail dc_bad("Invalid level bounds") }
+        let v = dc_level(c, "value", depth + 1)?
+        return if v < lo { lo } else if v > hi { hi } else { v }
+    }
+    if kind == "fraction" {
+        let top = dc_level(c, "numerator", depth + 1)?
+        let bottom = dc_level(c, "denominator", depth + 1)?
+        return if bottom == 0.0 { 0.0 } else { top / bottom }
+    }
+    if kind == "exponent" {
+        return std.f64.pow(dc_level(c, "base", depth + 1)?, dc_level(c, "power", depth + 1)?)
+    }
+    if kind == "lookup" {
+        let .Some(values) = c.get_list("values") else { fail dc_bad("Missing 'values'") }
+        for item in values.items {
+            if !item.is_numeric() { fail dc_bad("Expected numeric lookup values") }
+        }
+        return dc_level(c, "fallback", depth + 1)?
+    }
+    fail dc_bad("Unsupported level expression '$kind'")
+}
+
+priv fn dc_value(srv: ServerState, mut state: DataComputeState, tag: xb_nbt.NbtTag, float: bool, depth: u32) -> f64 fails { DataSourceError } {
+    if depth > 64 { fail dc_bad("Provider nesting too deep") }
+    if tag.as_f64() is .Some(x) { return dc_number(x, float) }
+    if tag.as_str_view() is .Some(name) {
+        let value = dc_named(srv, name, float)?
+        return dc_value(srv, mut state, value, float, depth + 1)?
+    }
+    let .Some(c) = tag.as_compound_view() else { fail dc_bad("Expected number or object") }
+    let .Some(raw) = c.get_str("type") else { fail dc_bad("Missing 'type'") }
+    let kind = dc_id(raw)
+    if kind == "constant" { return dc_number(dc_scalar(c, "value")?, float) }
+    if kind == "enchantment_level" { return dc_number(dc_level(c, "amount", depth + 1)?, float) }
+    if kind == "uniform" || kind == "binomial" {
+        let provider: xb_loot.NumberProvider = if kind == "uniform" {
+            let lo = dc_field(srv, mut state, c, "min", float, depth)?
+            let hi = dc_field(srv, mut state, c, "max", float, depth)?
+            .Uniform { min: lo.to_f32(), max: hi.to_f32() }
+        } else {
+            let count = dc_field(srv, mut state, c, "n", false, depth)?
+            let prob = dc_field(srv, mut state, c, "p", true, depth)?
+            .Binomial { n: dc_int(count), p: prob.to_f32() }
+        }
+        return if float { provider.get_float(mut state.rng).to_f64() } else { provider.get_int(mut state.rng).to_f64() }
+    }
+    if kind == "sum" || kind == "add" || kind == "mul" || kind == "avg" || kind == "min" || kind == "max" || kind == "length" {
+        return dc_aggregate(srv, mut state, c, kind, float, depth)?
+    }
+    if kind == "div" || kind == "sub" || kind == "mod" || kind == "floor_div" || kind == "floor_mod" || kind == "pow" {
+        let x = dc_field(srv, mut state, c, if kind == "pow" { "base" } else { "left" }, float, depth)?
+        let y = dc_field(srv, mut state, c, if kind == "pow" { "exponent" } else { "right" }, float, depth)?
+        return dc_binary(kind, x, y, float)
+    }
+    if kind == "conditional" || kind == "number_dispatcher" || kind == "weighted_list" {
+        return dc_number(dc_select(srv, mut state, c, kind, depth)?, float)
+    }
+    if kind == "environment_attribute" {
+        let .Some(name) = c.get_str("attribute") else { fail dc_bad("Missing 'attribute'") }
+        if srv.stat_registries is .Some(regs) {
+            if regs.id("minecraft:environment_attribute", xb_commands.normalize_resource_location(name)).is_some() {
+                // The command context has no environment lookup.
+                return 0.0
+            }
+        }
+        fail dc_bad("Unknown environment attribute '$name'")
+    }
+    let int_input = kind == "from_int" || (!float && (kind == "abs" || kind == "negate"))
+    if !int_input && kind != "from_float" && kind != "abs" && kind != "negate" && kind != "floor" && kind != "ceil" && kind != "round" && kind != "truncate" && kind != "sin" && kind != "cos" && kind != "sqrt" {
+        fail dc_bad("Unsupported number provider '$raw'")
+    }
+    let x = dc_field(srv, mut state, c, "input", !int_input, depth)?
+    let value = if kind == "floor" { x.floor() }
+        else if kind == "ceil" { dc_int(-((-x).floor())).to_f64() }
+        else if kind == "round" { dc_int((x + 0.5).floor()).to_f64() }
+        else if kind == "truncate" { if x < 0.0 { -((-x).floor()) } else { x.floor() } }
+        else if kind == "negate" { -x }
+        else if kind == "abs" { x.abs() }
+        else if kind == "sin" { xb_math.sin(x).to_f64() }
+        else if kind == "cos" { xb_math.cos(x).to_f64() }
+        else if kind == "sqrt" { x.sqrt() }
+        else { x }
+    if float { value.to_f32().to_f64() }
+    else if kind == "from_float" { dc_int(value).to_f64() }
+    else { dc_int((value + 0.5).floor()).to_f64() }
+}

@@ -1,0 +1,358 @@
+/// Pure chat-routing, permission-gating, vanish-blocking, and structured
+/// component formatting helpers for `xb_server`.
+///
+/// Closes the D5 wave-5 chat parity gaps cleanly without modifying unrelated
+/// server modules:
+/// - `D5-TEAM-CHAT-01` / `02`: strict N/N/Y team-chat isolation and no-team auto-revert
+/// - `D5-VANISH-01` / `D5-ACCESS-PAIR-01`: deny-before-broadcast vanish chat blocking
+/// - `D5-NONOP-CHAT-01`: explicit-deny-wins permission checks for `/chat` and `/cc #RRGGBB`
+/// - `D5-COLOR-01`: structured NBT colored components and neutral `!`/`@`/`/` bypass
+namespace xb_server
+
+/// Returns `true` when `message` starts with a symbol prefix (`!`, `@`, `/`)
+/// that must bypass chat color styling (D5-COLOR-01 / xb_chatcolor.03).
+pub fn is_symbol_prefix_bypass(message: str) -> bool {
+    if message.is_empty() {
+        return false
+    }
+    let first = message.byte(0u64)
+    first == 33u8 || first == 64u8 || first == 47u8 // '!', '@', '/'
+}
+
+priv fn chat_legacy_color_name(code_byte: u8) -> Option<str> {
+    match code_byte {
+        48u8 => .Some("black"),
+        49u8 => .Some("dark_blue"),
+        50u8 => .Some("dark_green"),
+        51u8 => .Some("dark_aqua"),
+        52u8 => .Some("dark_red"),
+        53u8 => .Some("dark_purple"),
+        54u8 => .Some("gold"),
+        55u8 => .Some("gray"),
+        56u8 => .Some("dark_gray"),
+        57u8 => .Some("blue"),
+        97u8 | 65u8 => .Some("green"),
+        98u8 | 66u8 => .Some("aqua"),
+        99u8 | 67u8 => .Some("red"),
+        100u8 | 68u8 => .Some("light_purple"),
+        101u8 | 69u8 => .Some("yellow"),
+        102u8 | 70u8 => .Some("white"),
+        _ => .None,
+    }
+}
+
+/// Converts a trusted legacy/hex style prefix (e.g. `"§c§l"`, `"&#FF8800"`) and
+/// literal `text` into a structured Minecraft NBT text component compound.
+/// Does NOT emit literal `§` codes inside the `text` field and never parses
+/// markup from `text`.
+pub fn parse_legacy_style_nbt(style_code: str, text: str) -> xb_nbt.NbtTag {
+    let comp = xb_nbt.NbtCompound.new()
+    comp.put_str("text", text.clone())
+    let color = ""
+    let bold = false
+    let italic = false
+    let underlined = false
+    let strikethrough = false
+    let obfuscated = false
+    let i: u64 = 0u64
+    let n = style_code.len()
+    while i < n {
+        let b = style_code.byte(i)
+        if (b == 38u8 || (b == 0xC2u8 && i + 1u64 < n && style_code.byte(i + 1u64) == 0xA7u8)) {
+            let next_idx = if b == 38u8 { i + 1u64 } else { i + 2u64 }
+            if next_idx < n && style_code.byte(next_idx) == 35u8 && next_idx + 7u64 <= n {
+                color = style_code[next_idx..next_idx + 7u64].clone()
+                i = next_idx + 7u64
+                continue
+            }
+            if next_idx < n {
+                let c = style_code.byte(next_idx)
+                if chat_legacy_color_name(c) is .Some(name) {
+                    color = name.clone()
+                } else if c == 108u8 || c == 76u8 {
+                    bold = true
+                } else if c == 111u8 || c == 79u8 {
+                    italic = true
+                } else if c == 110u8 || c == 78u8 {
+                    underlined = true
+                } else if c == 109u8 || c == 77u8 {
+                    strikethrough = true
+                } else if c == 107u8 || c == 75u8 {
+                    obfuscated = true
+                }
+                i = next_idx + 1u64
+                continue
+            }
+        }
+        i += 1u64
+    }
+    if !color.is_empty() {
+        comp.put_str("color", color)
+    }
+    if bold {
+        comp.put_bool("bold", true)
+    }
+    if italic {
+        comp.put_bool("italic", true)
+    }
+    if underlined {
+        comp.put_bool("underlined", true)
+    }
+    if strikethrough {
+        comp.put_bool("strikethrough", true)
+    }
+    if obfuscated {
+        comp.put_bool("obfuscated", true)
+    }
+    .Compound(comp)
+}
+
+/// Formats a player chat message body as a structured NBT component.
+/// Messages starting with `!`, `@`, or `/` bypass color and style flags and
+/// return a neutral gray component (D5-COLOR-01). Player-supplied text is
+/// always kept strictly literal to prevent markup injection.
+pub fn format_styled_chat_nbt(style_code: str, message: str) -> xb_nbt.NbtTag {
+    if is_symbol_prefix_bypass(message) {
+        let comp = xb_nbt.NbtCompound.new()
+        comp.put_str("text", message.clone())
+        comp.put_str("color", "gray")
+        return .Compound(comp)
+    }
+    parse_legacy_style_nbt(style_code, message)
+}
+
+/// Builds a full structured NBT chat line from trusted plugin metadata
+/// (`prefix`, `suffix`, `color_code`) and a strictly literal player `message`.
+/// Player-typed `§` or JSON/MiniMessage tags are never interpreted.
+pub fn build_trusted_chat_component_nbt(
+    prefix: str,
+    sender_name: str,
+    suffix: str,
+    color_code: str,
+    message: str,
+) -> xb_nbt.NbtTag {
+    let root = xb_nbt.NbtCompound.new()
+    root.put_str("text", "")
+    let extra = xb_nbt.NbtList.with_capacity(5)
+    if !prefix.is_empty() {
+        extra.push(parse_legacy_style_nbt(prefix, strip_legacy_codes_plain(prefix)))
+    }
+    extra.push(.String(sender_name.clone()))
+    if !suffix.is_empty() {
+        extra.push(parse_legacy_style_nbt(suffix, strip_legacy_codes_plain(suffix)))
+    }
+    extra.push(.String(": "))
+    extra.push(format_styled_chat_nbt(color_code, message))
+    root.put_list("extra", move extra)
+    .Compound(move root)
+}
+
+/// Preserves a plugin's custom `HOT_EVENT_CHAT_FORMAT` output line inside a
+/// structured NBT text component without dropping custom headers/separators
+/// (e.g. `"[VIP] Alice *> &bhi"`). Player text is never parsed as markup.
+/// When `message` starts with `!`, `@`, or `/`, applies neutral gray styling.
+pub fn build_plugin_custom_chat_nbt(
+    line: str,
+    color_code: str,
+    message: str,
+) -> xb_nbt.NbtTag {
+    let comp = xb_nbt.NbtCompound.new()
+    if is_symbol_prefix_bypass(message) {
+        comp.put_str("text", line.clone())
+        comp.put_str("color", "gray")
+        return .Compound(move comp)
+    }
+    if !color_code.is_empty() && !line.contains("§") && !line.contains("&#") {
+        let _ = color_code
+    }
+    comp.put_str("text", line.clone())
+    .Compound(move comp)
+}
+
+/// Strips legacy `§`/`&` formatting codes from trusted metadata text so the
+/// rendered `text` field holds no raw formatting sequences.
+priv fn strip_legacy_codes_plain(s: str) -> str {
+    let n = s.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        let b = s.byte(i)
+        if b == 0xC2u8 && i + 1u64 < n && s.byte(i + 1u64) == 0xA7u8 {
+            if i + 2u64 < n {
+                i += 3u64
+            } else {
+                i += 2u64
+            }
+            continue
+        }
+        if b == 38u8 && i + 1u64 < n {
+            let next = s.byte(i + 1u64)
+            if next == 35u8 && i + 8u64 <= n {
+                i += 8u64
+                continue
+            }
+            if chat_legacy_color_name(next).is_some()
+                || next == 108u8 || next == 76u8
+                || next == 111u8 || next == 79u8
+                || next == 110u8 || next == 78u8
+                || next == 109u8 || next == 77u8
+                || next == 107u8 || next == 75u8
+                || next == 114u8 || next == 82u8
+            {
+                i += 2u64
+                continue
+            }
+        }
+        out.push_byte(b)
+        i += 1u64
+    }
+    out.into_str_lossy()
+}
+
+/// Sends a structured NBT text component as `PLAY_CB_SYSTEM_CHAT` to one player.
+pub fn send_system_chat_nbt_to(
+    mut srv: ServerState,
+    conn_raw: u64,
+    tag: xb_nbt.NbtTag,
+    overlay: bool,
+) needs { xb_net.NetTransport } {
+    srv.writer.clear()
+    xb_proto.write_text_nbt(tag, mut srv.writer)
+    srv.writer.write_bool(overlay)
+    let _ = send_packet_from_writer(mut srv, xb_net.ConnId { raw: conn_raw }, xb_proto.PLAY_CB_SYSTEM_CHAT)
+}
+
+/// Broadcasts a structured NBT text component as `PLAY_CB_SYSTEM_CHAT` to all play connections.
+pub fn broadcast_system_chat_nbt(
+    mut srv: ServerState,
+    tag: xb_nbt.NbtTag,
+    overlay: bool,
+) needs { xb_net.NetTransport } {
+    srv.writer.clear()
+    xb_proto.write_text_nbt(tag, mut srv.writer)
+    srv.writer.write_bool(overlay)
+    broadcast_all_play(mut srv, xb_proto.PLAY_CB_SYSTEM_CHAT)
+}
+
+/// Host-side `@<message>` team-chat router with strict N/N/Y isolation.
+/// Always consumes the message so outsiders never receive it (D5-TEAM-CHAT-01/02).
+pub fn route_host_team_chat(
+    mut srv: ServerState,
+    sender_conn: u64,
+    sender_name: str,
+    raw_body: str,
+) needs { xb_net.NetTransport } {
+    let body = raw_body.trim()
+    if body.is_empty() {
+        let err = xb_nbt.NbtCompound.new()
+        err.put_str("text", "Incorrect argument for command")
+        err.put_str("color", "red")
+        send_system_chat_nbt_to(mut srv, sender_conn, .Compound(err), false)
+        return
+    }
+    let .Some(team_key) = srv.stage7.scoreboard.team_of(sender_name) else {
+        let noteam = xb_nbt.NbtCompound.new()
+        noteam.put_str("translate", "commands.teammsg.failed.noteam")
+        noteam.put_str("color", "red")
+        send_system_chat_nbt_to(mut srv, sender_conn, .Compound(noteam), false)
+        return
+    }
+    let .Some(team) = srv.stage7.scoreboard.get_team_view(team_key) else {
+        return
+    }
+    let target = chat_team_target_tag(team)
+    let conns = snapshot_play_conns(srv)
+    for i in 0u64..conns.len() {
+        let vcid = conns[i]
+        let vname_opt: Option<str> = match srv.sessions.get_view(vcid) {
+            .Some(vs) => .Some(vs.name.clone()),
+            .None => .None,
+        }
+        let .Some(vname) = vname_opt else { continue }
+        let vteam = srv.stage7.scoreboard.team_of(vname)
+        if !is_team_chat_allowed(.Some(team_key.clone()), vteam) {
+            continue
+        }
+        let type_id = if vcid == sender_conn { 6 } else { 5 }
+        let sender_tag: xb_nbt.NbtTag = xb_nbt.NbtTag.String(sender_name.clone())
+        chat_send_disguised_to(
+            mut srv,
+            vcid,
+            type_id,
+            body,
+            sender_tag,
+            .Some(xb_nbt.clone_tag(target)),
+        )
+    }
+}
+
+/// Strict team-chat visibility check (`N/N/Y` isolation for D5-TEAM-CHAT-01/02).
+/// Returns `true` only when BOTH sender and viewer belong to the same non-empty team.
+pub fn is_team_chat_allowed(sender_team: Option<str>, viewer_team: Option<str>) -> bool {
+    let .Some(st) = sender_team else { return false }
+    let .Some(vt) = viewer_team else { return false }
+    !st.is_empty() && st == vt
+}
+
+/// Returns `true` when a player in `/chat team` mode has no team and must
+/// automatically revert to public chat (xb_chat.04).
+pub fn should_auto_revert_team_chat(in_team_mode: bool, sender_team: Option<str>) -> bool {
+    if !in_team_mode {
+        return false
+    }
+    match sender_team {
+        .Some(t) => t.is_empty(),
+        .None => true,
+    }
+}
+
+/// Filters candidate viewer connection IDs for a team message.
+/// Outsiders and viewers with no team are never included.
+pub fn filter_team_chat_recipients(
+    sender_team: Option<str>,
+    viewers: [(u64, Option<str>)],
+) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0u64..viewers.len() {
+        let (conn_id, vteam) = viewers[i]
+        if is_team_chat_allowed(sender_team, vteam) {
+            out.push(conn_id)
+        }
+    }
+    out
+}
+
+/// Returns `true` when public chat from a vanished sender must be cancelled
+/// before broadcast (D5-VANISH-01, D5-ACCESS-PAIR-01).
+pub fn should_block_vanished_chat(is_vanished: bool, prevent_chat: bool) -> bool {
+    is_vanished && prevent_chat
+}
+
+/// Explicit-deny-wins permission check for `/chat` (`minecraft.command.teammsg`).
+/// Default is op >= 2 (D5-NONOP-CHAT-01 / xb_chat.03).
+pub fn chat_command_allowed(op_level: u8, explicit_perm: Option<bool>) -> bool {
+    match explicit_perm {
+        .Some(false) => false,
+        .Some(true) => true,
+        .None => op_level >= 2u8,
+    }
+}
+
+/// Explicit-deny-wins permission check for `/chatcolor #RRGGBB` hex colors.
+/// Default is op >= 2 or `chatcolor.admin` or `chatcolor.use-hex-codes`
+/// (D5-NONOP-CHAT-01 / xb_chatcolor.02).
+pub fn chatcolor_hex_allowed(
+    op_level: u8,
+    explicit_admin: Option<bool>,
+    explicit_hex: Option<bool>,
+) -> bool {
+    if explicit_hex is .Some(false) {
+        return false
+    }
+    if explicit_admin is .Some(false) {
+        return explicit_hex is .Some(true)
+    }
+    op_level >= 2u8
+        || explicit_admin is .Some(true)
+        || explicit_hex is .Some(true)
+}

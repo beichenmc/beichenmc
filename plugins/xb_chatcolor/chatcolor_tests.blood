@@ -15,8 +15,8 @@ priv fn run_cmd(
     handle_event(mut ctx)
 }
 
-test "abi_version matches HOT_ABI_VERSION" {
-    assert abi_version() == xb_api.HOT_ABI_VERSION
+test "abi_version matches HOT_ABI_VERSION_SCHEMA" {
+    assert abi_version() == xb_api.HOT_ABI_VERSION_SCHEMA
 }
 
 test "all 16 named colors and single-char codes parse correctly" {
@@ -119,9 +119,11 @@ test "cc and chatcolor commands persist emit rejoin clear available reload" {
     assert ctx.reply_text.contains("aqua+bold")
     assert ctx.reply_text.contains("§b§lHello world!")
     assert ctx.kv.get_view("cc:alice") is .Some(v1) && v1 == "§b§l"
-    assert ctx.actions.len() == 1
+    assert ctx.actions.len() == 2
     assert ctx.actions[0] is .SetChatColor { target_name, color_code }
         && target_name == "Alice" && color_code == "§b§l"
+    assert ctx.actions[1] is .SavePluginData { key, value, .. }
+        && key == "cc:alice" && value == "§b§l"
 
     // Query current color with bare /cc
     assert run_cmd(mut ctx, "Alice", 0u8, "/cc") == xb_api.HOT_RET_ALLOW
@@ -144,22 +146,22 @@ test "cc and chatcolor commands persist emit rejoin clear available reload" {
         && target_name == "ALICE" && color_code == "§b§l"
 
     // Non-op cannot change another player's color
-    assert run_cmd(mut ctx, "Alice", 0u8, "/cc Bob gold") == xb_api.HOT_RET_ALLOW
-    assert ctx.handled_command
+    assert run_cmd(mut ctx, "Alice", 0u8, "/cc Bob gold") == xb_api.HOT_RET_CANCEL
+    assert ctx.handled_command && ctx.cancel_event
     assert ctx.reply_text.contains("Permission denied")
     assert ctx.kv.get_view("cc:bob").is_none()
     assert ctx.actions.is_empty()
 
     // Non-op cannot reload
-    assert run_cmd(mut ctx, "Alice", 1u8, "/cc reload") == xb_api.HOT_RET_ALLOW
-    assert ctx.handled_command
+    assert run_cmd(mut ctx, "Alice", 1u8, "/cc reload") == xb_api.HOT_RET_CANCEL
+    assert ctx.handled_command && ctx.cancel_event
     assert ctx.reply_text.contains("Permission denied")
 
     // Op (>= 2) sets another player's hex color + modifier
     assert run_cmd(mut ctx, "Admin", 2u8, "/cc Bob #ff55aa italic") == xb_api.HOT_RET_ALLOW
     assert ctx.handled_command
     assert ctx.kv.get_view("cc:bob") is .Some(v3) && v3 == "&#FF55AA§o"
-    assert ctx.actions.len() == 1
+    assert ctx.actions.len() == 2
     assert ctx.actions[0] is .SetChatColor { target_name, color_code }
         && target_name == "Bob" && color_code == "&#FF55AA§o"
 
@@ -167,7 +169,7 @@ test "cc and chatcolor commands persist emit rejoin clear available reload" {
     assert run_cmd(mut ctx, "Admin", 2u8, "/cc red gold") == xb_api.HOT_RET_ALLOW
     assert ctx.handled_command
     assert ctx.kv.get_view("cc:red") is .Some(vr) && vr == "§6"
-    assert ctx.actions.len() == 1
+    assert ctx.actions.len() == 2
     assert ctx.actions[0] is .SetChatColor { target_name, color_code }
         && target_name == "red" && color_code == "§6"
 
@@ -192,8 +194,8 @@ test "cc and chatcolor commands persist emit rejoin clear available reload" {
     assert ctx.reply_text.contains("3 saved")
     assert ctx.reply_text.contains("reloads=1")
 
-    // Rainbow preset + HOT_EVENT_CHAT_FORMAT
-    assert run_cmd(mut ctx, "Alice", 0u8, "/cc rainbow") == xb_api.HOT_RET_ALLOW
+    // Rainbow preset + HOT_EVENT_CHAT_FORMAT (requires op or chatcolor.custom.rainbow)
+    assert run_cmd(mut ctx, "Alice", 2u8, "/cc rainbow") == xb_api.HOT_RET_ALLOW
     assert ctx.handled_command
     assert ctx.kv.get_view("cc:alice") is .Some(v5) && v5 == "rainbow"
     ctx.prepare_event(xb_api.HOT_EVENT_CHAT_FORMAT, 15u64, 1u64)
@@ -208,15 +210,17 @@ test "cc and chatcolor commands persist emit rejoin clear available reload" {
     assert run_cmd(mut ctx, "Alice", 0u8, "/cc clear") == xb_api.HOT_RET_ALLOW
     assert ctx.handled_command
     assert ctx.kv.get_view("cc:alice").is_none()
-    assert ctx.actions.len() == 1
+    assert ctx.actions.len() == 2
     assert ctx.actions[0] is .SetChatColor { target_name, color_code }
         && target_name == "Alice" && color_code == ""
+    assert ctx.actions[1] is .DeletePluginData { key, .. }
+        && key == "cc:alice"
 
     // /cc default on another player via op
     assert run_cmd(mut ctx, "Admin", 2u8, "/cc Bob default") == xb_api.HOT_RET_ALLOW
     assert ctx.handled_command
     assert ctx.kv.get_view("cc:bob").is_none()
-    assert ctx.actions.len() == 1
+    assert ctx.actions.len() == 2
     assert ctx.actions[0] is .SetChatColor { target_name, color_code }
         && target_name == "Bob" && color_code == ""
 
@@ -265,16 +269,17 @@ priv fn run_chatcolor_fuzz(ops: [u8]) -> (u64, u64, u64) {
 
         if action < 10u64 {
             let cmd = fuzz_color_cmd(action)
-            assert run_cmd(mut ctx, pname, 0u8, cmd) == xb_api.HOT_RET_ALLOW
+            let ret = run_cmd(mut ctx, pname, 2u8, cmd)
+            assert ret == xb_api.HOT_RET_ALLOW
             assert ctx.handled_command
             if action <= 3u64 || action == 9u64 {
                 expected_set[p_idx] = true
                 valid_changes += 1u64
-                assert ctx.actions.len() == 1
+                assert ctx.actions.len() == 2
             } else if action == 4u64 || action == 5u64 {
                 expected_set[p_idx] = false
                 valid_changes += 1u64
-                assert ctx.actions.len() == 1
+                assert ctx.actions.len() == 2
             } else {
                 assert ctx.actions.is_empty()
             }
@@ -312,7 +317,7 @@ test "apply_rainbow skips section codes and avoids double-wrapping formatted lin
     assert apply_rainbow("§eA §bB", "") == "§e§cA §b§6B"
 
     let ctx = xb_api.HotPluginContext.new("xb_chatcolor")
-    assert run_cmd(mut ctx, "Alice", 0u8, "/cc rainbow") == xb_api.HOT_RET_ALLOW
+    assert run_cmd(mut ctx, "Alice", 2u8, "/cc rainbow") == xb_api.HOT_RET_ALLOW
 
     // Already formatted by xb_chat -> leave reply_text empty so no double wrap!
     ctx.prepare_event(xb_api.HOT_EVENT_CHAT_FORMAT, 20u64, 1u64)
@@ -322,4 +327,118 @@ test "apply_rainbow skips section codes and avoids double-wrapping formatted lin
     ctx.text_arg = xb_api.own_str("§c[Admin] Alice: §ch§6i")
     assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
     assert ctx.reply_text.is_empty()
+}
+
+test "d5 non-op hex denied without write and command schema registered" {
+    let ctx = xb_api.HotPluginContext.new("xb_chatcolor")
+    ctx.prepare_event(xb_api.HOT_EVENT_LOAD, 0u64, 1u64)
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+    assert ctx.command_schema() is .Some(schema)
+        && schema.contains("\"game\":false")
+        && schema.contains("\"chatcolor\":{\"op\":0}")
+        && schema.contains("\"cc\":{\"op\":0}")
+        && schema.contains("\"command-permissions\":{\"chatcolor\":\"chatcolor.use\",\"cc\":\"chatcolor.use\"}")
+        && schema.contains("\"chatcolor.admin\":\"op\"")
+        && schema.contains("\"chatcolor.use-hex-codes\":\"op\"")
+        && !schema.contains("\"subcommands\"")
+        && !schema.contains("\"literal\"")
+
+    // D5-NONOP-CHAT-01 / xb_chatcolor.02: non-op hex denied, no kv write, no SetChatColor action.
+    assert run_cmd(mut ctx, "Guest", 0u8, "/cc #FF8800") == xb_api.HOT_RET_CANCEL
+    assert ctx.handled_command && ctx.cancel_event
+    assert ctx.reply_text.contains("hex")
+    assert ctx.kv.get_view("cc:guest").is_none()
+    assert ctx.actions.is_empty()
+
+    // Explicit grant allows non-op hex.
+    ctx.flags.insert(xb_api.own_str("${xb_api.HOST_PERM_FLAG_PREFIX}$PERM_USE_HEX"), true)
+    assert run_cmd(mut ctx, "Guest", 0u8, "/cc #FF8800") == xb_api.HOT_RET_ALLOW
+    assert ctx.kv.get_view("cc:guest") is .Some(saved) && saved == "&#FF8800"
+    let _ = ctx.flags.remove("${xb_api.HOST_PERM_FLAG_PREFIX}$PERM_USE_HEX")
+
+    // Explicit deny beats op level.
+    ctx.flags.insert(xb_api.own_str("${xb_api.HOST_PERM_FLAG_PREFIX}$PERM_USE_HEX"), false)
+    assert run_cmd(mut ctx, "DeniedOp", 4u8, "/cc #00FF00") == xb_api.HOT_RET_CANCEL
+    assert ctx.kv.get_view("cc:deniedop").is_none()
+    assert ctx.actions.is_empty()
+}
+
+test "d5 structured colored component and neutral bang bypass" {
+    assert should_bypass_color("!bang_noclr")
+    assert should_bypass_color("@team hi")
+    assert should_bypass_color("/help")
+    assert !should_bypass_color("hello_cc")
+
+    let styled = format_component_json("§c§l", "hello_cc")
+    assert styled == "{\"text\":\"hello_cc\",\"color\":\"red\",\"bold\":true}"
+
+    let bypassed = format_component_json("§c§l", "!bang_noclr")
+    assert bypassed == "{\"text\":\"!bang_noclr\",\"color\":\"gray\"}"
+
+    let ctx = xb_api.HotPluginContext.new("xb_chatcolor")
+    assert run_cmd(mut ctx, "Alice", 2u8, "/cc rainbow") == xb_api.HOT_RET_ALLOW
+    ctx.prepare_event(xb_api.HOT_EVENT_CHAT_FORMAT, 25u64, 1u64)
+    ctx.actor_id = 1u64
+    ctx.actor_name = xb_api.own_str("Alice")
+    ctx.text_arg = xb_api.own_str("!bang_noclr")
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+    assert ctx.reply_text.is_empty()
+}
+
+test "cold restart preserves chat color via persisted_data while retaining live reload and clear" {
+    let boot1 = xb_api.HotPluginContext.new("xb_chatcolor")
+    boot1.prepare_event(xb_api.HOT_EVENT_LOAD, 0u64, 1u64)
+    assert handle_event(mut boot1) == xb_api.HOT_RET_ALLOW
+
+    assert run_cmd(mut boot1, "Alice", 2u8, "/cc red bold") == xb_api.HOT_RET_ALLOW
+    assert boot1.kv.get_view("cc:alice") is .Some(v1) && v1 == "§c§l"
+    assert boot1.get_persisted_data("cc:alice") is .Some(p1) && p1 == "§c§l"
+    assert boot1.actions.len() == 2u64
+    assert boot1.actions[0] is .SetChatColor { target_name, color_code }
+        && target_name == "Alice" && color_code == "§c§l"
+    assert boot1.actions[1] is .SavePluginData { key, value, .. }
+        && key == "cc:alice" && value == "§c§l"
+
+    // Live reload preserves color and replays on join.
+    boot1.reload_count = 1u64
+    boot1.prepare_event(xb_api.HOT_EVENT_RELOAD, 11u64, 1u64)
+    assert handle_event(mut boot1) == xb_api.HOT_RET_ALLOW
+    boot1.prepare_event(xb_api.HOT_EVENT_PLAYER_JOIN, 12u64, 1u64)
+    boot1.actor_id = 1u64
+    boot1.actor_name = xb_api.own_str("Alice")
+    assert handle_event(mut boot1) == xb_api.HOT_RET_ALLOW
+    assert boot1.actions.len() == 1u64
+    assert boot1.actions[0] is .SetChatColor { target_name, color_code }
+        && target_name == "Alice" && color_code == "§c§l"
+
+    // Cold restart: fresh context carrying ONLY persisted_data.
+    let boot2 = xb_api.HotPluginContext.new("xb_chatcolor")
+    boot2.persisted_data.insert(xb_api.own_str("cc:alice"), xb_api.own_str("§c§l"))
+    boot2.prepare_event(xb_api.HOT_EVENT_LOAD, 0u64, 1u64)
+    assert handle_event(mut boot2) == xb_api.HOT_RET_ALLOW
+    assert boot2.kv.get_view("cc:alice") is .Some(v2) && v2 == "§c§l"
+
+    boot2.prepare_event(xb_api.HOT_EVENT_PLAYER_JOIN, 1u64, 1u64)
+    boot2.actor_id = 1u64
+    boot2.actor_name = xb_api.own_str("Alice")
+    assert handle_event(mut boot2) == xb_api.HOT_RET_ALLOW
+    assert boot2.actions.len() == 1u64
+    assert boot2.actions[0] is .SetChatColor { target_name, color_code }
+        && target_name == "Alice" && color_code == "§c§l"
+
+    // Clear removes from both kv and persisted_data so a subsequent boot stays cleared.
+    assert run_cmd(mut boot2, "Alice", 2u8, "/cc clear") == xb_api.HOT_RET_ALLOW
+    assert boot2.kv.get_view("cc:alice").is_none()
+    assert boot2.get_persisted_data("cc:alice").is_none()
+    assert boot2.actions.len() == 2u64
+    assert boot2.actions[1] is .DeletePluginData { key, .. } && key == "cc:alice"
+
+    let boot3 = xb_api.HotPluginContext.new("xb_chatcolor")
+    boot3.prepare_event(xb_api.HOT_EVENT_LOAD, 0u64, 1u64)
+    assert handle_event(mut boot3) == xb_api.HOT_RET_ALLOW
+    boot3.prepare_event(xb_api.HOT_EVENT_PLAYER_JOIN, 1u64, 1u64)
+    boot3.actor_id = 1u64
+    boot3.actor_name = xb_api.own_str("Alice")
+    assert handle_event(mut boot3) == xb_api.HOT_RET_ALLOW
+    assert boot3.actions.is_empty()
 }

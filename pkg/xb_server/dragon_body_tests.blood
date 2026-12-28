@@ -1,0 +1,565 @@
+/// Regression tests for C-SDK-018: EnderDragon non-head body reduction and
+/// hurt-immunity delta sequence through `/damage`, plus head/neck, arrow,
+/// cooldown-boundary, and non-dragon controls.
+///
+/// Pinned Rust trace (`wt-26/rust/crates/beichen-mobs/src/mobs/boss/dragon/mod.rs`
+/// `hurt_dragon` / `really_hurt`):
+///   - Initial HP: `200.0`, `part = None` (from `damage_cmd`).
+///   - Hit 1 (`30.0`): `30 / 4 + min(30, 1) = 8.5` -> `last_hurt = 8.5`,
+///     `damage_cooldown_time = 20`, HP `191.5`.
+///   - Hit 2 (`70.0`): `70 / 4 + min(70, 1) = 18.5`.
+///     * Inside window (`damage_cooldown_time > 10`): delta `18.5 - 8.5 = 10.0` -> HP `181.5`.
+///     * Outside window (`damage_cooldown_time <= 10`): full `18.5` -> HP `173.0`.
+///   - Neither branch produces `179.0`. The only other `d.health` write in Rust
+///     `dragon/` is `check_crystals` (`+1.0` HP per 10 ticks when a crystal is linked).
+namespace xb_server
+
+priv fn db_ctx(origin_id: i32, origin_name: str) -> CmdExecCtx {
+    CmdExecCtx {
+        origin_id,
+        origin_name: origin_name.clone(),
+        ox: 0.0,
+        oy: 80.0,
+        oz: 0.0,
+        yaw: 0.0f32,
+        pitch: 0.0f32,
+        is_rcon: false,
+        op_level: 2u8,
+        depth: 0u32,
+        dim: .TheEnd,
+    }
+}
+
+priv fn db_sel(raw: str) -> xb_commands.EntitySelector {
+    xb_commands.parse_selector_str(raw) catch {
+        xb_commands.ParseError { .. } => xb_commands.EntitySelector.empty(.SelfEntity, ""),
+    }
+}
+
+priv fn db_player_eid(srv: ServerState, conn_raw: u64) -> i32 {
+    match srv.sessions.get_view(conn_raw) {
+        .Some(s) => s.entity_id,
+        .None => 0i32,
+    }
+}
+
+test "dragon_scale_part_damage_reduces_body_and_keeps_head_neck" {
+    assert (dragon_scale_part_damage(30.0f32, DRAGON_PART_NONE) - 8.5f32).abs() < 0.001f32
+    assert (dragon_scale_part_damage(70.0f32, DRAGON_PART_BODY) - 18.5f32).abs() < 0.001f32
+    assert (dragon_scale_part_damage(0.8f32, DRAGON_PART_BODY) - 1.0f32).abs() < 0.001f32
+    assert dragon_scale_part_damage(0.005f32, DRAGON_PART_BODY) < DRAGON_MIN_EFFECTIVE_DAMAGE
+    assert (dragon_scale_part_damage(30.0f32, DRAGON_PART_HEAD) - 30.0f32).abs() < 0.001f32
+    assert (dragon_scale_part_damage(70.0f32, DRAGON_PART_HEAD) - 70.0f32).abs() < 0.001f32
+    assert (dragon_scale_part_damage(30.0f32, DRAGON_PART_NECK) - 30.0f32).abs() < 0.001f32
+    assert (dragon_scale_part_damage(0.0f32, DRAGON_PART_BODY)) == 0.0f32
+}
+
+test "damage_command_dragon_30_then_70_respects_body_reduction_and_iframes" {
+    let cfg = ServerConfig.default()
+    cfg.compression_threshold = -1
+    let srv = ServerState.minimal(move cfg)
+    srv.stage7.gamerules.do_mob_spawning = false
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs, xb_plugins.HotLoader.Noop, xb_net.NetTransport.Loopback(hub_lay) } {
+        let player = join_offline_player(mut srv, hub, "DragonSlayer")
+        let p_eid = db_player_eid(srv, player.raw)
+        srv.stage10.player_dims.insert(player.raw, .TheEnd)
+        let ctx = db_ctx(p_eid, "DragonSlayer")
+        let dragon = srv.stage8.mobs.spawn_mob(.EnderDragon, 0.0, 80.0, 0.0)
+        srv.stage8.entity_dims.insert(dragon.cast_signed(), s8_dim_to_u8(.TheEnd))
+
+        // First hit: 30.0 non-head -> 30 / 4 + 1 = 8.5 -> 191.5 HP.
+        let (r1, ok1) = exec_s7_damage_routed(
+            mut srv,
+            db_sel("@e[type=ender_dragon,limit=1]"),
+            30.0f32,
+            .Some("minecraft:player_attack"),
+            .Some(xb_commands.EntitySelector.empty(.PlayerName, "DragonSlayer")),
+            .None,
+            ctx,
+        )
+        assert ok1
+        assert r1.contains("30.0")
+        assert (dr_mob_hp(srv, dragon) - 191.5f32).abs() < 0.01f32
+
+        // Second hit inside the 10-tick hurt-immunity window: 70.0 non-head -> 18.5,
+        // delta over last_hurt (8.5) is 10.0 -> 181.5 HP (not 100.0).
+        let (r2, ok2) = exec_s7_damage_routed(
+            mut srv,
+            db_sel("@e[type=ender_dragon,limit=1]"),
+            70.0f32,
+            .Some("minecraft:player_attack"),
+            .Some(xb_commands.EntitySelector.empty(.PlayerName, "DragonSlayer")),
+            .None,
+            ctx,
+        )
+        assert ok2
+        assert r2.contains("70.0")
+        assert (dr_mob_hp(srv, dragon) - 181.5f32).abs() < 0.01f32
+
+        // After hurt-immunity expires, a fresh 70.0 non-head hit applies full 18.5 -> 163.0 HP.
+        for _ in 0..11 {
+            xb_mobs.step_mob_timers(mut srv.stage8.mobs)
+        }
+        let (_, ok3) = exec_s7_damage_routed(
+            mut srv,
+            db_sel("@e[type=ender_dragon,limit=1]"),
+            70.0f32,
+            .Some("minecraft:player_attack"),
+            .Some(xb_commands.EntitySelector.empty(.PlayerName, "DragonSlayer")),
+            .None,
+            ctx,
+        )
+        assert ok3
+        assert (dr_mob_hp(srv, dragon) - 163.0f32).abs() < 0.01f32
+
+        // Outside-window 30 then 70 on a second dragon leaves 173.0 HP.
+        let _ = srv.stage8.mobs.despawn_mob(dragon)
+        let dragon2 = srv.stage8.mobs.spawn_mob(.EnderDragon, 20.0, 80.0, 0.0)
+        srv.stage8.entity_dims.insert(dragon2.cast_signed(), s8_dim_to_u8(.TheEnd))
+        let (_, a1) = exec_s7_damage_routed(
+            mut srv,
+            db_sel("@e[type=ender_dragon,limit=1]"),
+            30.0f32,
+            .Some("minecraft:player_attack"),
+            .Some(xb_commands.EntitySelector.empty(.PlayerName, "DragonSlayer")),
+            .None,
+            ctx,
+        )
+        assert a1
+        for _ in 0..11 {
+            xb_mobs.step_mob_timers(mut srv.stage8.mobs)
+        }
+        let (_, a2) = exec_s7_damage_routed(
+            mut srv,
+            db_sel("@e[type=ender_dragon,limit=1]"),
+            70.0f32,
+            .Some("minecraft:player_attack"),
+            .Some(xb_commands.EntitySelector.empty(.PlayerName, "DragonSlayer")),
+            .None,
+            ctx,
+        )
+        assert a2
+        assert (dr_mob_hp(srv, dragon2) - 173.0f32).abs() < 0.01f32
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "dragon_head_neck_and_nondragon_negative_controls" {
+    let cfg = ServerConfig.default()
+    cfg.compression_threshold = -1
+    let srv = ServerState.minimal(move cfg)
+    srv.stage7.gamerules.do_mob_spawning = false
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs, xb_plugins.HotLoader.Noop, xb_net.NetTransport.Loopback(hub_lay) } {
+        let player = join_offline_player(mut srv, hub, "DragonControl")
+        let p_eid = db_player_eid(srv, player.raw)
+        srv.stage10.player_dims.insert(player.raw, .TheEnd)
+        let ctx = db_ctx(p_eid, "DragonControl")
+
+        // Head hit keeps full 30.0 damage -> 170.0 HP.
+        let d_head = srv.stage8.mobs.spawn_mob(.EnderDragon, 0.0, 80.0, 0.0)
+        let r_head = hurt_dragon_part(mut srv, d_head, DRAGON_PART_HEAD, 30.0f32, .PlayerAttack, p_eid, p_eid)
+        assert r_head.applied
+        assert (dr_mob_hp(srv, d_head) - 170.0f32).abs() < 0.01f32
+
+        // Neck hit keeps full 30.0 damage -> 170.0 HP.
+        let d_neck = srv.stage8.mobs.spawn_mob(.EnderDragon, 10.0, 80.0, 0.0)
+        let r_neck = hurt_dragon_part(mut srv, d_neck, DRAGON_PART_NECK, 30.0f32, .PlayerAttack, p_eid, p_eid)
+        assert r_neck.applied
+        assert (dr_mob_hp(srv, d_neck) - 170.0f32).abs() < 0.01f32
+
+        // Sub-floor body damage (< 0.01) is ignored.
+        let d_tiny = srv.stage8.mobs.spawn_mob(.EnderDragon, 20.0, 80.0, 0.0)
+        let r_tiny = hurt_dragon_part(mut srv, d_tiny, DRAGON_PART_BODY, 0.005f32, .PlayerAttack, p_eid, p_eid)
+        assert !r_tiny.applied
+        assert (dr_mob_hp(srv, d_tiny) - 200.0f32).abs() < 0.01f32
+
+        // Non-player, non-explosion /damage on dragon is rejected.
+        let _ = srv.stage8.mobs.despawn_mob(d_head)
+        let _ = srv.stage8.mobs.despawn_mob(d_neck)
+        let _ = srv.stage8.mobs.despawn_mob(d_tiny)
+        let d_np = srv.stage8.mobs.spawn_mob(.EnderDragon, 30.0, 80.0, 0.0)
+        srv.stage8.entity_dims.insert(d_np.cast_signed(), s8_dim_to_u8(.TheEnd))
+        let (_, np_ok) = exec_s7_damage_routed(
+            mut srv,
+            db_sel("@e[type=ender_dragon,limit=1]"),
+            30.0f32,
+            .Some("minecraft:generic"),
+            .None,
+            .None,
+            ctx,
+        )
+        assert !np_ok
+        assert (dr_mob_hp(srv, d_np) - 200.0f32).abs() < 0.01f32
+
+        // Non-dragon mob takes full unreduced damage through `/damage`.
+        let cow = srv.stage8.mobs.spawn_mob(.Cow, 0.0, 64.0, 0.0)
+        srv.stage8.entity_dims.insert(cow.cast_signed(), s8_dim_to_u8(.TheEnd))
+        let (_, cow_ok) = exec_s7_damage_routed(
+            mut srv,
+            db_sel("@e[type=cow,limit=1]"),
+            5.0f32,
+            .Some("minecraft:player_attack"),
+            .Some(xb_commands.EntitySelector.empty(.PlayerName, "DragonControl")),
+            .None,
+            ctx,
+        )
+        assert cow_ok
+        assert (dr_mob_hp(srv, cow) - 5.0f32).abs() < 0.01f32
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "dragon_cooldown_boundary_and_equal_or_lower_hit_controls" {
+    let cfg = ServerConfig.default()
+    cfg.compression_threshold = -1
+    let srv = ServerState.minimal(move cfg)
+    srv.stage7.gamerules.do_mob_spawning = false
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs, xb_plugins.HotLoader.Noop, xb_net.NetTransport.Loopback(hub_lay) } {
+        let player = join_offline_player(mut srv, hub, "DragonWindow")
+        let p_eid = db_player_eid(srv, player.raw)
+        srv.stage10.player_dims.insert(player.raw, .TheEnd)
+        let ctx = db_ctx(p_eid, "DragonWindow")
+
+        // Equal follow-up inside the 10-tick window (30 -> 30): accepted by
+        // `EnderDragon.hurt` (eq2 == true), but HP deduction is skipped (8.5 <= 8.5).
+        let d_eq = srv.stage8.mobs.spawn_mob(.EnderDragon, 0.0, 80.0, 0.0)
+        srv.stage8.entity_dims.insert(d_eq.cast_signed(), s8_dim_to_u8(.TheEnd))
+        let (_, eq1) = exec_s7_damage_routed(
+            mut srv,
+            db_sel("@e[type=ender_dragon,limit=1]"),
+            30.0f32,
+            .Some("minecraft:player_attack"),
+            .Some(xb_commands.EntitySelector.empty(.PlayerName, "DragonWindow")),
+            .None,
+            ctx,
+        )
+        assert eq1
+        assert (dr_mob_hp(srv, d_eq) - 191.5f32).abs() < 0.01f32
+        let (_, eq2) = exec_s7_damage_routed(
+            mut srv,
+            db_sel("@e[type=ender_dragon,limit=1]"),
+            30.0f32,
+            .Some("minecraft:player_attack"),
+            .Some(xb_commands.EntitySelector.empty(.PlayerName, "DragonWindow")),
+            .None,
+            ctx,
+        )
+        assert eq2
+        assert (dr_mob_hp(srv, d_eq) - 191.5f32).abs() < 0.01f32
+
+        // Exact window boundary: 9 timer steps leave invuln_ticks == 11 (> 10, delta only).
+        for _ in 0..9 {
+            xb_mobs.step_mob_timers(mut srv.stage8.mobs)
+        }
+        let (_, b_in) = exec_s7_damage_routed(
+            mut srv,
+            db_sel("@e[type=ender_dragon,limit=1]"),
+            70.0f32,
+            .Some("minecraft:player_attack"),
+            .Some(xb_commands.EntitySelector.empty(.PlayerName, "DragonWindow")),
+            .None,
+            ctx,
+        )
+        assert b_in
+        assert (dr_mob_hp(srv, d_eq) - 181.5f32).abs() < 0.01f32
+
+        // 10 timer steps leave invuln_ticks == 10 (<= 10, full 18.5 applied).
+        let _ = srv.stage8.mobs.despawn_mob(d_eq)
+        let d_out = srv.stage8.mobs.spawn_mob(.EnderDragon, 0.0, 80.0, 0.0)
+        srv.stage8.entity_dims.insert(d_out.cast_signed(), s8_dim_to_u8(.TheEnd))
+        let (_, o1) = exec_s7_damage_routed(
+            mut srv,
+            db_sel("@e[type=ender_dragon,limit=1]"),
+            30.0f32,
+            .Some("minecraft:player_attack"),
+            .Some(xb_commands.EntitySelector.empty(.PlayerName, "DragonWindow")),
+            .None,
+            ctx,
+        )
+        assert o1
+        for _ in 0..10 {
+            xb_mobs.step_mob_timers(mut srv.stage8.mobs)
+        }
+        let (_, o2) = exec_s7_damage_routed(
+            mut srv,
+            db_sel("@e[type=ender_dragon,limit=1]"),
+            70.0f32,
+            .Some("minecraft:player_attack"),
+            .Some(xb_commands.EntitySelector.empty(.PlayerName, "DragonWindow")),
+            .None,
+            ctx,
+        )
+        assert o2
+        assert (dr_mob_hp(srv, d_out) - 173.0f32).abs() < 0.01f32
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "dragon_head_blocks_scaled_body_followup_and_arrow_part_scaling" {
+    let cfg = ServerConfig.default()
+    cfg.compression_threshold = -1
+    let srv = ServerState.minimal(move cfg)
+    srv.stage7.gamerules.do_mob_spawning = false
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs, xb_plugins.HotLoader.Noop, xb_net.NetTransport.Loopback(hub_lay) } {
+        let player = join_offline_player(mut srv, hub, "DragonArcher")
+        let p_eid = db_player_eid(srv, player.raw)
+        srv.stage10.player_dims.insert(player.raw, .TheEnd)
+
+        // Head hit 30.0 sets last_hurt = 30.0; immediate body hit 70.0 scales to 18.5 <= 30.0 -> rejected.
+        let d_mix = srv.stage8.mobs.spawn_mob(.EnderDragon, 0.0, 80.0, 0.0)
+        let h1 = hurt_dragon_part(mut srv, d_mix, DRAGON_PART_HEAD, 30.0f32, .PlayerAttack, p_eid, p_eid)
+        assert h1.applied
+        assert (dr_mob_hp(srv, d_mix) - 170.0f32).abs() < 0.01f32
+        let b1 = hurt_dragon_part(mut srv, d_mix, DRAGON_PART_BODY, 70.0f32, .PlayerAttack, p_eid, p_eid)
+        assert !b1.applied
+        assert (dr_mob_hp(srv, d_mix) - 170.0f32).abs() < 0.01f32
+
+        // Arrow on body scales 20.0 -> 20 / 4 + 1 = 6.0 -> 194.0 HP.
+        let d_arrow_body = srv.stage8.mobs.spawn_mob(.EnderDragon, 10.0, 80.0, 0.0)
+        let ab = hurt_dragon_part(mut srv, d_arrow_body, DRAGON_PART_BODY, 20.0f32, .Arrow, p_eid, p_eid)
+        assert ab.applied
+        assert (dr_mob_hp(srv, d_arrow_body) - 194.0f32).abs() < 0.01f32
+
+        // Arrow on head retains full 20.0 -> 180.0 HP.
+        let d_arrow_head = srv.stage8.mobs.spawn_mob(.EnderDragon, 20.0, 80.0, 0.0)
+        let ah = hurt_dragon_part(mut srv, d_arrow_head, DRAGON_PART_HEAD, 20.0f32, .Arrow, p_eid, p_eid)
+        assert ah.applied
+        assert (dr_mob_hp(srv, d_arrow_head) - 180.0f32).abs() < 0.01f32
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "dragon_melee_ray_and_point_detect_head_vs_body_parts" {
+    let cfg = ServerConfig.default()
+    cfg.compression_threshold = -1
+    let srv = ServerState.minimal(move cfg)
+    srv.stage7.gamerules.do_mob_spawning = false
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs, xb_plugins.HotLoader.Noop, xb_net.NetTransport.Loopback(hub_lay) } {
+        let player = join_offline_player(mut srv, hub, "DragonParts")
+        let p_eid = db_player_eid(srv, player.raw)
+        // Dragon at (0, 80, 0), yaw 0 => head at (0, 80, -6.5), neck at (0, 80, -5.5), body at (0, 80, -0.5).
+        let dragon = srv.stage8.mobs.spawn_mob(.EnderDragon, 0.0, 80.0, 0.0)
+        assert dragon_part_at_point(srv, dragon, 0.0, 80.5, -6.5) == DRAGON_PART_HEAD
+        assert dragon_part_at_point(srv, dragon, 0.0, 81.0, -5.0) == DRAGON_PART_NECK
+        assert dragon_part_at_point(srv, dragon, 0.0, 81.5, -0.5) == DRAGON_PART_BODY
+        // Tail / wing points resolve to body (quartered damage).
+        assert dragon_part_at_point(srv, dragon, 4.5, 83.0, 0.0) == DRAGON_PART_BODY
+        assert dragon_part_at_point(srv, dragon, 0.0, 82.0, 5.5) == DRAGON_PART_BODY
+
+        // Melee ray aimed straight north (yaw 180) from (0, 80.5, -9.5) hits head first.
+        assert dragon_part_for_melee(srv, dragon, 0.0, 80.5, -9.5, 180.0f32, 0.0f32) == DRAGON_PART_HEAD
+        // Melee ray aimed east (yaw -90) from (-6.0, 81.0, -0.5) hits body.
+        assert dragon_part_for_melee(srv, dragon, -6.0, 81.0, -0.5, -90.0f32, 0.0f32) == DRAGON_PART_BODY
+
+        // Projectile point helper scales body (20 -> 6.0 -> 194.0 HP) vs head (20 -> 20.0).
+        let r_body = hurt_dragon_at_point(mut srv, dragon, 0.0, 81.5, -0.5, 20.0f32, .Arrow, p_eid, p_eid)
+        assert r_body.accepted && r_body.hit.applied
+        assert (dr_mob_hp(srv, dragon) - 194.0f32).abs() < 0.01f32
+        let dragon_h = srv.stage8.mobs.spawn_mob(.EnderDragon, 40.0, 80.0, 0.0)
+        let r_head = hurt_dragon_at_point(mut srv, dragon_h, 40.0, 80.5, -6.5, 20.0f32, .Arrow, p_eid, p_eid)
+        assert r_head.accepted && r_head.hit.applied
+        assert (dr_mob_hp(srv, dragon_h) - 180.0f32).abs() < 0.01f32
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "dragon_hurt_accepted_vs_applied_parity" {
+    let cfg = ServerConfig.default()
+    cfg.compression_threshold = -1
+    let srv = ServerState.minimal(move cfg)
+    srv.stage7.gamerules.do_mob_spawning = false
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs, xb_plugins.HotLoader.Noop, xb_net.NetTransport.Loopback(hub_lay) } {
+        let player = join_offline_player(mut srv, hub, "DragonParity")
+        let p_eid = db_player_eid(srv, player.raw)
+        let dragon = srv.stage8.mobs.spawn_mob(.EnderDragon, 0.0, 80.0, 0.0)
+
+        // Sub-floor scaled damage is rejected (accepted == false).
+        let tiny = hurt_dragon_part_ex(mut srv, dragon, DRAGON_PART_BODY, 0.005f32, .PlayerAttack, p_eid, p_eid, 0.0, 0.0)
+        assert !tiny.accepted && !tiny.hit.applied
+
+        // Non-player, non-explosion hit is rejected (accepted == false).
+        let non_player = hurt_dragon_part_ex(mut srv, dragon, DRAGON_PART_BODY, 30.0f32, .Generic, -1i32, -1i32, 0.0, 0.0)
+        assert !non_player.accepted && !non_player.hit.applied
+
+        // Fire hit by player is accepted by `hurt_dragon`, not applied by fire immunity.
+        let fire_res = hurt_dragon_part_ex(mut srv, dragon, DRAGON_PART_HEAD, 10.0f32, .Fire, p_eid, p_eid, 0.0, 0.0)
+        assert fire_res.accepted && !fire_res.hit.applied
+        assert (dr_mob_hp(srv, dragon) - 200.0f32).abs() < 0.01f32
+
+        // First player attack applies; immediate equal hit is accepted but not applied.
+        let first = hurt_dragon_part_ex(mut srv, dragon, DRAGON_PART_NONE, 30.0f32, .PlayerAttack, p_eid, p_eid, 0.0, 0.0)
+        assert first.accepted && first.hit.applied
+        assert (dr_mob_hp(srv, dragon) - 191.5f32).abs() < 0.01f32
+        let iframe = hurt_dragon_part_ex(mut srv, dragon, DRAGON_PART_NONE, 30.0f32, .PlayerAttack, p_eid, p_eid, 0.0, 0.0)
+        assert iframe.accepted && !iframe.hit.applied
+        assert (dr_mob_hp(srv, dragon) - 191.5f32).abs() < 0.01f32
+
+        // Dying phase (9) rejects hits outright (accepted == false).
+        srv.stage8.mobs.dragon_phase.insert(dragon, 9u8)
+        let dying = hurt_dragon_part_ex(mut srv, dragon, DRAGON_PART_HEAD, 50.0f32, .PlayerAttack, p_eid, p_eid, 0.0, 0.0)
+        assert !dying.accepted && !dying.hit.applied
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+// Conditional control for C-SDK-018: 30 + 70 outside the 10-tick window leaves
+// 173.0 HP; only with a live same-dim linked End crystal ticking through the
+// real `dragon_tick_crystals` path (`tick % 10 == 0`, 6 heal ticks = 60 ticks)
+// does Health reach 179.0.
+test "dragon_linked_crystal_6_pulses_conditional_179" {
+    let cfg = ServerConfig.default()
+    cfg.compression_threshold = -1
+    let srv = ServerState.minimal(move cfg)
+    srv.stage7.gamerules.do_mob_spawning = false
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs, xb_plugins.HotLoader.Noop, xb_net.NetTransport.Loopback(hub_lay) } {
+        let player = join_offline_player(mut srv, hub, "DragonCrystal")
+        let p_eid = db_player_eid(srv, player.raw)
+        srv.stage10.player_dims.insert(player.raw, .TheEnd)
+        let ctx = db_ctx(p_eid, "DragonCrystal")
+        let end_dim = s8_dim_to_u8(.TheEnd)
+
+        // Negative control: unlinked dragon ticking 60 real ticks does zero healing (173.0 HP).
+        let d_no_crystal = srv.stage8.mobs.spawn_mob(.EnderDragon, 0.0, 80.0, 0.0)
+        srv.stage8.entity_dims.insert(d_no_crystal.cast_signed(), end_dim)
+        let (_, n1) = exec_s7_damage_routed(
+            mut srv, db_sel("@e[type=ender_dragon,limit=1]"), 30.0f32,
+            .Some("minecraft:player_attack"),
+            .Some(xb_commands.EntitySelector.empty(.PlayerName, "DragonCrystal")), .None, ctx,
+        )
+        assert n1
+        for _ in 0..10 { xb_mobs.step_mob_timers(mut srv.stage8.mobs) }
+        let (_, n2) = exec_s7_damage_routed(
+            mut srv, db_sel("@e[type=ender_dragon,limit=1]"), 70.0f32,
+            .Some("minecraft:player_attack"),
+            .Some(xb_commands.EntitySelector.empty(.PlayerName, "DragonCrystal")), .None, ctx,
+        )
+        assert n2
+        assert (dr_mob_hp(srv, d_no_crystal) - 173.0f32).abs() < 0.01f32
+        for t in 1u64..=60u64 {
+            srv.tick = t
+            dragon_tick_crystals(mut srv)
+        }
+        assert srv.dragon_crystal_links.lookup(d_no_crystal).is_none()
+        assert (dr_mob_hp(srv, d_no_crystal) - 173.0f32).abs() < 0.01f32
+
+        // Conditional crystal control: real live same-dim S8_EXTRA_END_CRYSTAL within 32 blocks.
+        // Run ticks until the real `nextInt(10) == 0` scan links it (no manual link insert),
+        // reset to 173.0 HP via real non-linked damage, then tick 60 real ticks -> 179.0 HP.
+        let crystal_eid = 9901i32
+        srv.stage8.extras.push(S8ExtraEntity {
+            entity_id: crystal_eid,
+            kind: S8_EXTRA_END_CRYSTAL,
+            dim: end_dim,
+            x: 10.0,
+            y: 80.0,
+            z: 0.0,
+            vx: 0.0,
+            vy: 0.0,
+            vz: 0.0,
+            yaw: 0.0f32,
+            pitch: 0.0f32,
+            on_ground: true,
+            age: 0u32,
+            fuse: 0,
+            size: 0,
+            no_ai: false,
+            in_ground: false,
+            alive: true,
+        })
+        let linked = false
+        for t in 1u64..=200u64 {
+            srv.tick = t
+            dragon_tick_crystals(mut srv)
+            if srv.dragon_crystal_links.lookup(d_no_crystal) == .Some(crystal_eid) {
+                linked = true
+                break
+            }
+        }
+        assert linked
+        // Restore HP to exact 173.0 after scan tick and align tick to 1 (next 6 heals at 10..60).
+        if srv.stage8.mobs.row_of(d_no_crystal) is .Some(row) {
+            let v = srv.stage8.mobs.hot.view_of_mut()
+            v.hp[row] = 173.0f32
+        }
+        for t in 1u64..=60u64 {
+            srv.tick = t
+            dragon_tick_crystals(mut srv)
+        }
+        assert srv.dragon_crystal_links.lookup(d_no_crystal) == .Some(crystal_eid)
+        assert (dr_mob_hp(srv, d_no_crystal) - 179.0f32).abs() < 0.01f32
+
+        // Different-dimension crystal negative control: link clears and no healing occurs.
+        srv.stage8.extras[0].dim = 0u8
+        srv.tick = 70u64
+        dragon_tick_crystals(mut srv)
+        assert srv.dragon_crystal_links.lookup(d_no_crystal).is_none()
+        assert (dr_mob_hp(srv, d_no_crystal) - 179.0f32).abs() < 0.01f32
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "dragon_arrow_entrypoint_dispatches_part_scaling_and_keeps_nondragon_control" {
+    let cfg = ServerConfig.default()
+    cfg.compression_threshold = -1
+    let srv = ServerState.minimal(move cfg)
+    srv.stage7.gamerules.do_mob_spawning = false
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs, xb_plugins.HotLoader.Noop, xb_net.NetTransport.Loopback(hub_lay) } {
+        let player = join_offline_player(mut srv, hub, "DragonProj")
+        let p_eid = db_player_eid(srv, player.raw)
+        let end_dim = s8_dim_to_u8(.TheEnd)
+
+        // Dragon at (0, 80, 0), yaw 0: arrow entering body side at x=-8.0, y=81.5, z=-0.5 scales 20 -> 6.0 -> 194.0 HP.
+        let d_body = srv.stage8.mobs.spawn_mob(.EnderDragon, 0.0, 80.0, 0.0)
+        srv.stage8.entity_dims.insert(d_body.cast_signed(), end_dim)
+        let (hit_b, eid_b, kind_b) = s8_extra_hit_mobs_target(
+            mut srv, end_dim, -12.0, 81.5, -0.5, 10.0, 0.0, 0.0, 20.0f32, .Arrow, p_eid, 0.0, 0u8,
+        )
+        assert hit_b && eid_b == d_body.cast_signed() && kind_b == "minecraft:ender_dragon"
+        assert (dr_mob_hp(srv, d_body) - 194.0f32).abs() < 0.01f32
+
+        // Arrow entering head end at z=-8.0, x=0.0, y=80.5 deals full 20.0 -> 180.0 HP.
+        let _ = srv.stage8.mobs.despawn_mob(d_body)
+        let d_head = srv.stage8.mobs.spawn_mob(.EnderDragon, 0.0, 80.0, 0.0)
+        srv.stage8.entity_dims.insert(d_head.cast_signed(), end_dim)
+        let (hit_h, eid_h, _) = s8_extra_hit_mobs_target(
+            mut srv, end_dim, 0.0, 80.5, -12.0, 0.0, 0.0, 10.0, 20.0f32, .Arrow, p_eid, 0.0, 0u8,
+        )
+        assert hit_h && eid_h == d_head.cast_signed()
+        assert (dr_mob_hp(srv, d_head) - 180.0f32).abs() < 0.01f32
+
+        // Non-dragon control: cow takes full unreduced 5.0 arrow damage -> 5.0 HP.
+        let _ = srv.stage8.mobs.despawn_mob(d_head)
+        let cow = srv.stage8.mobs.spawn_mob(.Cow, 0.0, 80.0, 0.0)
+        srv.stage8.entity_dims.insert(cow.cast_signed(), end_dim)
+        let (hit_c, eid_c, _) = s8_extra_hit_mobs_target(
+            mut srv, end_dim, -3.0, 80.5, 0.0, 6.0, 0.0, 0.0, 5.0f32, .Arrow, p_eid, 0.0, 0u8,
+        )
+        assert hit_c && eid_c == cow.cast_signed()
+        assert (dr_mob_hp(srv, cow) - 5.0f32).abs() < 0.01f32
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}

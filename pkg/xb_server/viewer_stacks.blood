@@ -1,0 +1,343 @@
+/// Read-only typed `ItemStack` overlay for plugin chest menus (`SetMenuStack`
+/// on non-editor viewer windows and locked top slots of editable menus).
+///
+/// Display metadata in `HostOpenMenu.slots` (`HostMenuSlot`) only carries name,
+/// count, display name and lore. This module retains full typed
+/// `xb_menu.ItemStack` values (such as `minecraft:profile` and
+/// `minecraft:dyed_color`) per `(target, container_id, menu_id, slot)` inside
+/// `srv.viewer_stacks` without unlocking editor slots, mutating `editor.top`,
+/// or creating stale `srv.plugin_editors` entries.
+namespace xb_server
+
+pub struct ViewerMenuWindow {
+    pub container_id: i32,
+    pub menu_id: str,
+    pub owner: str,
+    pub rows: u8,
+    pub slots: Map<u8, xb_menu.ItemStack>,
+}
+
+pub struct ViewerMenuStacks {
+    pub windows: Map<u64, ViewerMenuWindow>,
+}
+
+pub fn viewer_stacks_new() -> ViewerMenuStacks {
+    ViewerMenuStacks { windows: Map.new() }
+}
+
+pub fn viewer_stacks_clear(mut srv: ServerState, target: u64) {
+    let _ = srv.viewer_stacks.windows.remove(target)
+}
+
+pub fn viewer_stacks_clear_for_container(mut srv: ServerState, target: u64, cid: i32) {
+    let drop_it = match srv.viewer_stacks.windows.get_view(target) {
+        .Some(win) => win.container_id == cid,
+        .None => false,
+    }
+    if drop_it {
+        let _ = srv.viewer_stacks.windows.remove(target)
+    }
+}
+
+pub fn viewer_stacks_clear_slot(mut srv: ServerState, target: u64, cid: i32, menu_id: str, slot: u8) {
+    if srv.viewer_stacks.windows.remove(target) is .Some(win) {
+        if win.container_id == cid && win.menu_id == menu_id {
+            let _ = win.slots.remove(slot)
+            srv.viewer_stacks.windows.insert(target, move win)
+        }
+    }
+}
+
+pub fn viewer_stacks_clear_owner(mut srv: ServerState, owner: str) {
+    if srv.viewer_stacks.windows.is_empty() {
+        return
+    }
+    let targets: Vec<u64> = []
+    let ids = srv.viewer_stacks.windows.keys_view()
+    for i in 0u64..ids.len() {
+        if srv.viewer_stacks.windows.get_view(ids[i]) is .Some(win) && (owner.is_empty() || win.owner == owner) {
+            targets.push(ids[i])
+        }
+    }
+    for i in 0u64..targets.len() {
+        let _ = srv.viewer_stacks.windows.remove(targets[i])
+    }
+}
+
+/// Clears viewer stacks for a closed or replaced container id and drops any
+/// orphaned `plugin_editors` entry whose `open_menus` record is gone so
+/// mid-open role transitions never carry stale editability.
+pub fn viewer_stacks_drop_role_transition(
+    mut srv: ServerState,
+    target: u64,
+    old_cid: i32,
+) needs { xb_net.NetTransport } {
+    viewer_stacks_clear_for_container(mut srv, target, old_cid)
+    if srv.plugin_editors.contains(target) && !srv.hot_plugins.open_menus.contains(target) {
+        let _ = srv.plugin_editors.remove(target)
+        plugin_editor_release_cursor(mut srv, target)
+    }
+}
+
+/// Atomically revokes editability on an already-open menu with matching
+/// `menu_id` and `owner`, releases any carried cursor item, clears stale
+/// viewer stacks for that container id, and refreshes the client on the wire
+/// with a fresh `state_id` and no leaked `editor.top` or control markers.
+pub fn plugin_menu_revoke_editor_same_window(
+    mut srv: ServerState,
+    target: u64,
+    menu_id: str,
+    owner: str,
+) -> bool needs { xb_net.NetTransport } {
+    if target == 0u64 || menu_id.is_empty() || owner.is_empty() || !srv.play_conns.contains(target) {
+        return false
+    }
+    let cid = match srv.hot_plugins.open_menus.get_view(target) {
+        .Some(menu) => {
+            if menu.menu_id != menu_id {
+                return false
+            }
+            menu.container_id
+        },
+        .None => return false,
+    }
+    let matched_editor = match srv.plugin_editors.get_view(target) {
+        .Some(ed) => ed.owner == owner,
+        .None => false,
+    }
+    if !matched_editor {
+        return false
+    }
+    let _ = srv.plugin_editors.remove(target)
+    viewer_stacks_clear_for_container(mut srv, target, cid)
+    plugin_editor_release_cursor(mut srv, target)
+    let _ = plugin_menu_resync_click(mut srv, target, cid)
+    true
+}
+
+/// Returns `true` only when `target` currently has a matching open menu backed
+/// by a consistent `PluginEditor` and `slot` is an unlocked top slot.
+pub fn viewer_stack_role_is_editable(
+    srv: ServerState,
+    target: u64,
+    cid: i32,
+    slot: u64,
+) -> bool {
+    let .Some(menu) = srv.hot_plugins.open_menus.get_view(target) else {
+        return false
+    }
+    if menu.container_id != cid {
+        return false
+    }
+    let top_size = plugin_menu_top_slots(menu.rows)
+    if slot >= top_size {
+        return false
+    }
+    let .Some(ed) = srv.plugin_editors.get_view(target) else {
+        return false
+    }
+    if ed.top.len() != top_size {
+        return false
+    }
+    !plugin_editor_locked(ed.locked_slots, slot)
+}
+
+priv fn viewer_stack_write_slot(
+    mut srv: ServerState,
+    target: u64,
+    cid: i32,
+    menu_id: str,
+    owner: str,
+    rows: u8,
+    slot: u8,
+    clear: bool,
+    move stack: xb_menu.ItemStack,
+) -> bool {
+    if srv.viewer_stacks.windows.remove(target) is .Some(win) {
+        if win.container_id == cid && win.menu_id == menu_id {
+            if !win.owner.is_empty() && win.owner != owner {
+                srv.viewer_stacks.windows.insert(target, move win)
+                return false
+            }
+            if clear {
+                let _ = win.slots.remove(slot)
+            } else {
+                win.slots.insert(slot, move stack)
+            }
+            srv.viewer_stacks.windows.insert(target, move win)
+            return true
+        }
+        // Prior window id no longer matches: discard stale stacks and rebind.
+    }
+    let slots: Map<u8, xb_menu.ItemStack> = Map.new()
+    if !clear {
+        slots.insert(slot, move stack)
+    }
+    srv.viewer_stacks.windows.insert(
+        target,
+        ViewerMenuWindow {
+            container_id: cid,
+            menu_id: xb_api.own_str(menu_id),
+            owner: xb_api.own_str(owner),
+            rows,
+            slots: move slots,
+        },
+    )
+    true
+}
+
+priv fn viewer_stack_clear_host_slot(mut srv: ServerState, target: u64, cid: i32, menu_id: str, slot: u8) {
+    if srv.hot_plugins.open_menus.remove(target) is .Some(menu) {
+        if menu.container_id == cid && menu.menu_id == menu_id {
+            let _ = menu.slots.remove(slot)
+        }
+        srv.hot_plugins.open_menus.insert(target, move menu)
+    }
+}
+
+/// Applies a verified `.SetMenuStack` update against `srv`.
+///
+/// - On an unlocked slot of an active `PluginEditor` owned by `owner`, writes
+///   the decoded stack into `editor.top[slot]` (real movable cargo).
+/// - On a locked top slot of an active `PluginEditor` owned by `owner`, stores
+///   the typed `ItemStack` in `srv.viewer_stacks` without unlocking the slot
+///   or writing `editor.top`. Tagged control payloads are rejected.
+/// - On a read-only viewer menu (no `PluginEditor`), binds/verifies `owner`
+///   per `(target, container_id, menu_id)` and stores the typed `ItemStack`
+///   in `srv.viewer_stacks` without inserting into `srv.plugin_editors`.
+pub fn viewer_stack_set(
+    mut srv: ServerState,
+    mut batch: PluginMenuBatch,
+    owner: str,
+    target: u64,
+    menu_id: str,
+    slot: u8,
+    encoded: str,
+) -> bool needs { xb_net.NetTransport } {
+    if owner.is_empty() || menu_id.is_empty() || target == 0u64 || !srv.play_conns.contains(target) {
+        return false
+    }
+    let (cid, rows, top_size) = match srv.hot_plugins.open_menus.get_view(target) {
+        .Some(menu) => {
+            if menu.menu_id != menu_id {
+                return false
+            }
+            (menu.container_id, menu.rows, plugin_menu_top_slots(menu.rows))
+        },
+        .None => return false,
+    }
+    let index = slot.to_u64()
+    if index >= top_size {
+        return false
+    }
+
+    let (has_editor, editor_owner, editor_tag, locked_mask, top_len) = match srv.plugin_editors.get_view(target) {
+        .Some(editor) => (true, xb_api.own_str(editor.owner), xb_api.own_str(editor.action_tag), editor.locked_slots, editor.top.len()),
+        .None => (false, "", "", 0u64, 0u64),
+    }
+
+    let clear = encoded.is_empty()
+    let stack = if clear {
+        xb_menu.ItemStack.empty()
+    } else {
+        let .Some(decoded) = plugin_stack_decode(srv, encoded) else {
+            return false
+        }
+        decoded
+    }
+
+    if has_editor {
+        if editor_owner != owner || top_len != top_size {
+            return false
+        }
+        if !clear && plugin_stack_tagged(stack, editor_tag) {
+            return false
+        }
+        if !plugin_editor_locked(locked_mask, index) {
+            let .Some(active) = srv.plugin_editors.remove(target) else {
+                return false
+            }
+            active.top[index] = move stack
+            srv.plugin_editors.insert(target, move active)
+            viewer_stacks_clear_slot(mut srv, target, cid, menu_id, slot)
+            plugin_menu_batch_edit(mut batch, target, cid, menu_id, slot)
+            return true
+        }
+        if !viewer_stack_write_slot(mut srv, target, cid, menu_id, owner, rows, slot, clear, move stack) {
+            return false
+        }
+        viewer_stack_clear_host_slot(mut srv, target, cid, menu_id, slot)
+        plugin_menu_batch_edit(mut batch, target, cid, menu_id, slot)
+        return true
+    }
+
+    if !viewer_stack_write_slot(mut srv, target, cid, menu_id, owner, rows, slot, clear, move stack) {
+        return false
+    }
+    viewer_stack_clear_host_slot(mut srv, target, cid, menu_id, slot)
+    plugin_menu_batch_edit(mut batch, target, cid, menu_id, slot)
+    true
+}
+
+priv fn viewer_stack_lookup_wire(
+    srv: ServerState,
+    target: u64,
+    cid: i32,
+    menu_id: str,
+    slot: u8,
+) -> Option<xb_proto.WireItemStack> {
+    let .Some(win) = srv.viewer_stacks.windows.get_view(target) else {
+        return .None
+    }
+    if win.container_id != cid || win.menu_id != menu_id {
+        return .None
+    }
+    let .Some(stack) = win.slots.get_view(slot) else {
+        return .None
+    }
+    .Some(to_wire_item_stack(srv, stack))
+}
+
+/// Resolves the wire stack for top slot `slot`, preferring typed viewer stacks
+/// on read-only menus and locked editor control slots (and keeping the editor's
+/// control marker tag on locked slots).
+pub fn viewer_stack_top_wire(
+    mut srv: ServerState,
+    menu: xb_plugins.HostOpenMenu,
+    target: u64,
+    slot: u64,
+) -> xb_proto.WireItemStack {
+    let (has_editor, locked_mask, action_tag) = match srv.plugin_editors.get_view(target) {
+        .Some(editor) => (true, editor.locked_slots, xb_api.own_str(editor.action_tag)),
+        .None => (false, 0u64, ""),
+    }
+    if has_editor {
+        if !plugin_editor_locked(locked_mask, slot) {
+            let .Some(editor) = srv.plugin_editors.get_view(target) else {
+                return xb_proto.WireItemStack.empty()
+            }
+            let .Some(stack) = editor.top.get_view(slot) else {
+                return xb_proto.WireItemStack.empty()
+            }
+            return to_wire_item_stack(srv, stack)
+        }
+        let wire = match viewer_stack_lookup_wire(srv, target, menu.container_id, menu.menu_id, slot.to_u8()) {
+            .Some(typed_wire) => typed_wire,
+            .None => {
+                let .Some(hs) = menu.slots.get_view(slot.to_u8()) else {
+                    return xb_proto.WireItemStack.empty()
+                }
+                plugin_menu_host_slot_wire(mut srv, hs)
+            },
+        }
+        plugin_editor_mark_control(mut wire, action_tag)
+        return wire
+    }
+    if viewer_stack_lookup_wire(srv, target, menu.container_id, menu.menu_id, slot.to_u8()) is .Some(typed_wire) {
+        return typed_wire
+    }
+    let .Some(hs) = menu.slots.get_view(slot.to_u8()) else {
+        return xb_proto.WireItemStack.empty()
+    }
+    plugin_menu_host_slot_wire(mut srv, hs)
+}

@@ -1,0 +1,2501 @@
+/// Client session state machine and play/config relay.
+namespace xb_proxy_core
+
+pub fn valid_username(name: str) -> bool {
+    if name.len() == 0 || name.len() > 16 {
+        return false
+    }
+    let bytes = std.bytes.of_str(name)
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        if b < 0x21 || b > 0x7e {
+            return false
+        }
+    }
+    true
+}
+
+pub fn player_names(state: ServerState) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(state.conns.len())
+    let keys = state.conns.keys_view()
+    for i in 0..keys.len() {
+        if state.conns.get_view(keys[i]) is .Some(c) {
+            if c.username.len() > 0 {
+                out.push(c.username.clone())
+            }
+        }
+    }
+    out
+}
+
+pub fn server_names(cfg: Config) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(cfg.backends.len())
+    let keys = cfg.backends.keys_view()
+    for i in 0..keys.len() {
+        out.push(keys[i].clone())
+    }
+    out
+}
+
+priv fn canonical_backend_name(cfg: Config, raw: str) -> Option<str> {
+    let trimmed = raw.trim().clone()
+    if trimmed.is_empty() {
+        return .None
+    }
+    if cfg.backends.lookup(trimmed.clone()) is .Some(addr) {
+        if addr.trim().len() > 0 {
+            return .Some(trimmed)
+        }
+        return .None
+    }
+    let lower = std.text.ascii_lower_str(trimmed)
+    if cfg.backends.lookup(lower.clone()) is .Some(addr) {
+        if addr.trim().len() > 0 {
+            return .Some(lower)
+        }
+    }
+    .None
+}
+
+priv fn resolve_hub_backend(cfg: Config) -> Option<str> {
+    if cfg.try_order.len() > 0 {
+        for i in 0..cfg.try_order.len() {
+            if canonical_backend_name(cfg, cfg.try_order[i].clone()) is .Some(name) {
+                return .Some(name)
+            }
+        }
+        return .None
+    }
+    let keys = cfg.backends.keys_view()
+    for i in 0..keys.len() {
+        if canonical_backend_name(cfg, keys[i].clone()) is .Some(name) {
+            return .Some(name)
+        }
+    }
+    .None
+}
+
+priv fn forced_host_backend(cfg: Config, host: str) -> Option<str> {
+    if host.is_empty() || cfg.forced_hosts.len() == 0 {
+        return .None
+    }
+    let lower_host = normalize_handshake_host(host)
+    if lower_host.is_empty() {
+        return .None
+    }
+    if cfg.forced_hosts.lookup(lower_host) is .Some(route) {
+        return canonical_backend_name(cfg, route)
+    }
+    .None
+}
+
+pub fn resolve_entry_server(cfg: Config, host: str) -> (str, str, i32) {
+    if forced_host_backend(cfg, host) is .Some(name) {
+        if cfg.backends.lookup(name.clone()) is .Some(addr) {
+            let proto = match cfg.via_backend_protocols.lookup(name.clone()) {
+                .Some(p) => p,
+                .None => cfg.via_backend_protocols.lookup(std.text.ascii_lower_str(name.clone())) ?? cfg.via_default_backend_protocol,
+            }
+            return (name, addr.clone(), proto.to_i32())
+        }
+    }
+    server_address_for(cfg, normalize_handshake_host(host))
+}
+
+pub fn status_advertised_protocol(cfg: Config, host: str, requested: i32, has_maps: bool) -> i32 {
+    let in_supported = requested >= 763 && requested <= 779
+        && (!cfg.via_enabled || (requested >= cfg.via_min_protocol.to_i32() && requested <= cfg.via_max_protocol.to_i32()))
+    let clean_host = normalize_handshake_host(host)
+    if in_supported {
+        return status_protocol(cfg, clean_host, requested, has_maps)
+    }
+    if cfg.via_enabled && has_maps {
+        return cfg.via_max_protocol.to_i32()
+    }
+    status_protocol(cfg, clean_host, requested, false)
+}
+
+priv const CONFIG_S2C_DISCONNECT_CANON: u16 = 6
+priv const CONFIG_S2C_FINISH_CANON: u16 = 7
+priv const CONFIG_C2S_FINISH_CANON: u16 = 5
+
+priv fn is_config_finish(state: ServerState, clientbound: bool, proto: i32, id: i32) -> bool {
+    let canon = if clientbound { CONFIG_S2C_FINISH_CANON } else { CONFIG_C2S_FINISH_CANON }
+    match raw_to_canon_id(state, 1u8, clientbound, proto, id) {
+        .Some(c) => c == canon,
+        .None => match state.maps {
+            .Some(_) => false,
+            .None => proto >= 764 && proto <= 779 && id == finish_config_id(proto),
+        },
+    }
+}
+
+priv fn config_finish_send_id(state: ServerState, proto: i32) -> Option<i32> {
+    match canon_to_raw_id(state, 1u8, true, proto, CONFIG_S2C_FINISH_CANON) {
+        .Some(id) => .Some(id),
+        .None => match state.maps {
+            .Some(_) => .None,
+            .None => if proto >= 764 && proto <= 779 { .Some(finish_config_id(proto)) } else { .None },
+        },
+    }
+}
+
+priv fn list_contains_ci(list: [str], target: str) -> bool {
+    for i in 0..list.len() {
+        if std.text.eq_ignore_ascii_case(list[i], target) {
+            return true
+        }
+    }
+    false
+}
+
+/// Ordered candidate backends for `host`: forced-host route list when it has
+/// at least one configured backend, otherwise global `try_order`, otherwise
+/// configured backend keys (deduped case-insensitively).
+pub fn candidate_route_list(cfg: Config, host: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if !host.is_empty() && cfg.forced_host_routes.len() > 0 {
+        let lower_host = normalize_handshake_host(host)
+        if !lower_host.is_empty() {
+            if cfg.forced_host_routes.lookup(lower_host) is .Some(routes) {
+                for i in 0..routes.len() {
+                    if canonical_backend_name(cfg, routes[i].clone()) is .Some(name) {
+                        if !list_contains_ci(out.view_of(), name) {
+                            out.push(name)
+                        }
+                    }
+                }
+                if out.len() > 0 {
+                    return out
+                }
+            }
+        }
+    }
+    if !host.is_empty() && cfg.forced_hosts.len() > 0 {
+        if forced_host_backend(cfg, host) is .Some(name) {
+            out.push(name)
+            return out
+        }
+    }
+    if cfg.try_order.len() > 0 {
+        for i in 0..cfg.try_order.len() {
+            if canonical_backend_name(cfg, cfg.try_order[i].clone()) is .Some(name) {
+                if !list_contains_ci(out.view_of(), name) {
+                    out.push(name)
+                }
+            }
+        }
+        return out
+    }
+    let keys = cfg.backends.keys_view()
+    for i in 0..keys.len() {
+        if canonical_backend_name(cfg, keys[i].clone()) is .Some(name) {
+            if !list_contains_ci(out.view_of(), name) {
+                out.push(name)
+            }
+        }
+    }
+    out
+}
+
+/// Returns the first untried fallback backend in `candidate_route_list` other
+/// than `current_server` (case-insensitive).
+pub fn next_failover_backend(cfg: Config, host: str, current_server: str, tried: [str]) -> Option<str> {
+    let routes = candidate_route_list(cfg, host)
+    for i in 0..routes.len() {
+        let cand = routes[i].clone()
+        if !current_server.is_empty() && std.text.eq_ignore_ascii_case(cand.clone(), current_server.trim().clone()) {
+            continue
+        }
+        if list_contains_ci(tried, cand) {
+            continue
+        }
+        return .Some(cand)
+    }
+    .None
+}
+
+priv fn is_silent_client_drop(msg: str) -> bool {
+    let lower = std.text.ascii_lower_str(msg)
+    lower.contains("timed out") || lower.contains("disconnect.timeout") || lower.contains("keepalive")
+}
+
+pub fn build_edge_client_meta(client_proto: i32, backend_proto: i32, is_bedrock: bool) -> xb_proxy_addons.ClientMeta {
+    xb_proxy_addons.build_client_meta(client_proto, is_bedrock, client_proto == backend_proto)
+}
+
+priv fn maybe_send_client_meta(mut state: ServerState, mut c: ClientConn, cfg: Config) needs { xb_ossl.Ossl } {
+    let _ = send_client_meta_if_ready(state, mut c, cfg, false)
+}
+
+/// Resolve the configured hub destination for player `/hub` or `/lobby`.
+/// Matches the Rust reference (`commands.rs:80`): always targets the global
+/// hub (`try_order[0]` or first backend), returning `.None` to pass through on
+/// single-backend deployments, when already on the global hub (case-insensitive),
+/// or when no usable target exists.
+pub fn hub_switch_target_for_host(cfg: Config, host: str, current_server: str) -> Option<str> {
+    let _ = host
+    if cfg.backends.len() <= 1 {
+        return .None
+    }
+    let .Some(target) = resolve_hub_backend(cfg) else {
+        return .None
+    }
+    if std.text.eq_ignore_ascii_case(target, current_server.trim()) {
+        return .None
+    }
+    .Some(target)
+}
+
+priv fn send_matching_conns(mut state: ServerState, cfg: Config, target_server: str, only_server: str, all_servers: bool, now_ms: u64) -> u64 needs { std.sys.Poll, std.sys.Net, std.sys.Clock, xb_ossl.Ossl } {
+    let keys: Vec<i32> = Vec.with_capacity(state.conns.len())
+    let all = state.conns.keys_view()
+    for i in 0..all.len() {
+        keys.push(all[i])
+    }
+    let switched = 0u64
+    for i in 0..keys.len() {
+        let fd = keys[i]
+        let held = state.conns.remove(fd)
+        let .Some(conn_val) = held else { continue }
+        let other = conn_val
+        let server_ok = all_servers || std.text.eq_ignore_ascii_case(other.server_name, only_server)
+        if other.phase == Phase.Play && !other.closing && server_ok && !std.text.eq_ignore_ascii_case(other.server_name, target_server) {
+            if request_switch(mut state, mut other, cfg, target_server, now_ms) {
+                switched += 1
+            }
+        }
+        state.conns.insert(fd, move other)
+    }
+    switched
+}
+
+pub fn format_alert_message(cfg: Config, message: str) -> str {
+    let prefix = cfg.brand_prefix.trim().clone()
+    if prefix.is_empty() || message.starts_with(prefix) {
+        return message.clone()
+    }
+    "$prefix $message"
+}
+
+pub fn client_reload_allowed(perms: xb_proxy_addons.PermissionStore, username: str) -> bool {
+    let reload_perms: Vec<str> = Vec.with_capacity(2u64)
+    reload_perms.push("velocity.command.reload")
+    reload_perms.push("beichen.proxy.admin")
+    perms.has_any_permission(username, reload_perms)
+}
+
+pub fn broadcast_chat_except(mut state: ServerState, exclude_fd: i32, message: str) needs { std.sys.Poll, std.sys.Net, xb_ossl.Ossl } {
+    let keys: Vec<i32> = Vec.with_capacity(state.conns.len())
+    let all = state.conns.keys_view()
+    for i in 0..all.len() {
+        keys.push(all[i])
+    }
+    for i in 0..keys.len() {
+        let fd = keys[i]
+        if fd == exclude_fd {
+            continue
+        }
+        let held = state.conns.remove(fd)
+        let .Some(conn_val) = held else { continue }
+        let c = conn_val
+        if c.phase == Phase.Play && !c.closing {
+            let _ = send_system_chat_mapped(state, mut c, message)
+            if c.outbox.len() > 0 {
+                let _ = flush_outbox(fd, mut c.outbox)
+            }
+            let _ = watch_token(mut state.poll, fd, fd.to_u64() + 1, client_interest(c))
+        }
+        state.conns.insert(fd, move c)
+    }
+}
+
+pub fn broadcast_chat(mut state: ServerState, message: str) needs { std.sys.Poll, std.sys.Net, xb_ossl.Ossl } {
+    broadcast_chat_except(mut state, -1, message)
+}
+
+pub fn kick_player(mut state: ServerState, name: str, reason: str) -> bool needs { std.sys.Poll, std.sys.Net, xb_ossl.Ossl } {
+    match find_client_by_name(state, name) {
+        .Some(fd) => {
+            let held = state.conns.remove(fd)
+            let .Some(conn_val) = held else { return false }
+            let c = conn_val
+            let _ = send_disconnect_mapped(state, mut c, reason)
+            if c.outbox.len() > 0 {
+                let _ = flush_outbox(fd, mut c.outbox)
+            }
+            let _ = watch_token(mut state.poll, fd, fd.to_u64() + 1, client_interest(c))
+            state.conns.insert(fd, move c)
+            true
+        },
+        .None => false,
+    }
+}
+
+pub fn notify_staff(mut state: ServerState, perm: str, message: str) needs { std.sys.Poll, std.sys.Net, xb_ossl.Ossl } {
+    if perm.is_empty() || message.is_empty() {
+        return
+    }
+    let keys: Vec<i32> = Vec.with_capacity(state.conns.len())
+    let all = state.conns.keys_view()
+    for i in 0..all.len() {
+        keys.push(all[i])
+    }
+    for i in 0..keys.len() {
+        let fd = keys[i]
+        let held = state.conns.remove(fd)
+        let .Some(conn_val) = held else { continue }
+        let c = conn_val
+        if c.phase == Phase.Play && !c.closing && state.perms.has_notify_permission(c.username, perm) {
+            let _ = send_system_chat_mapped(state, mut c, message)
+            if c.outbox.len() > 0 {
+                let _ = flush_outbox(fd, mut c.outbox)
+            }
+            let _ = watch_token(mut state.poll, fd, fd.to_u64() + 1, client_interest(c))
+        }
+        state.conns.insert(fd, move c)
+    }
+}
+
+pub fn kick_ip(mut state: ServerState, ip: str, reason: str) -> u64 needs { std.sys.Poll, std.sys.Net, xb_ossl.Ossl } {
+    let target_ip = ip.trim()
+    if target_ip.is_empty() {
+        return 0u64
+    }
+    let keys: Vec<i32> = Vec.with_capacity(state.conns.len())
+    let all = state.conns.keys_view()
+    for i in 0..all.len() {
+        keys.push(all[i])
+    }
+    let kicked = 0u64
+    for i in 0..keys.len() {
+        let fd = keys[i]
+        let held = state.conns.remove(fd)
+        let .Some(conn_val) = held else { continue }
+        let c = conn_val
+        if !c.closing && c.peer_ip.trim() == target_ip {
+            let _ = send_disconnect_mapped(state, mut c, reason)
+            if c.outbox.len() > 0 {
+                let _ = flush_outbox(fd, mut c.outbox)
+            }
+            let _ = watch_token(mut state.poll, fd, fd.to_u64() + 1, client_interest(c))
+            kicked += 1u64
+        }
+        state.conns.insert(fd, move c)
+    }
+    kicked
+}
+
+pub fn notify_player_by_name(mut state: ServerState, name: str, message: str) -> bool needs { std.sys.Poll, std.sys.Net, xb_ossl.Ossl } {
+    if name.is_empty() || message.is_empty() {
+        return false
+    }
+    match find_client_by_name(state, name) {
+        .Some(fd) => send_system_chat_to_player(mut state, fd, message),
+        .None => false,
+    }
+}
+
+pub fn drain_hub_actions(mut state: ServerState, rt: SharedRuntime) needs { std.sys.Poll, std.sys.Net, xb_ossl.Ossl } {
+    let cur = std.sync.Shared.with(rt.bus_version) { a => a.load(std.sync.Ordering.Acquire) }
+    if cur == state.seen_bus_version {
+        return
+    }
+    state.seen_bus_version = cur
+    let actions = std.sync.Shared.with_mutex(rt.hub) { h =>
+        h.drain_worker(rt.worker_id)
+    }
+    for i in 0..actions.len() {
+        match actions[i] {
+            .KickPlayer { target, reason } => {
+                let _ = kick_player(mut state, target, reason)
+            },
+            .KickIp { ip, reason } => {
+                let _ = kick_ip(mut state, ip, reason)
+            },
+            .NotifyPlayer { target, message } => {
+                let _ = notify_player_by_name(mut state, target, message)
+            },
+            .NotifyStaff { perm, message } => {
+                notify_staff(mut state, perm, message)
+            },
+            .Broadcast { message } => {
+                broadcast_chat(mut state, message)
+            },
+            .Stop => {
+                state.stop = true
+            },
+        }
+    }
+}
+
+priv fn log_console_line(msg: str) needs { std.sys.Stdio } {
+    let line = "$msg\n"
+    let _ = try { std.sys.Stdio.write_out(line)? } catch {
+        std.sys.IoError { .. } => { std.sys.Stdio.eprintln("error: failed to write console output") },
+    }
+}
+
+pub fn process_console(mut state: ServerState, cfg: Config, rt: SharedRuntime, lines: Vec<str>) needs { std.sys.Stdio, std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Fs, xb_ossl.Ossl, std.os.Libc } {
+    for li in 0..lines.len() {
+        let line = lines[li]
+        let ctx = xb_proxy_addons.CommandContext {
+            sender: "CONSOLE",
+            is_console: true,
+            current_server: cfg.server_name.clone(),
+            servers: server_names(cfg),
+            players: all_online_player_names(rt),
+            via_min: cfg.via_min_protocol,
+            via_max: cfg.via_max_protocol,
+        }
+        let line_words = line.trim().split(" ")
+        let raw_root = if line_words.len() > 0 { line_words[0].clone() } else { "" }
+        let clean_root = if raw_root.starts_with("/") { raw_root[1..raw_root.len()].clone() } else { raw_root }
+        let lower_root = std.text.ascii_lower_str(clean_root)
+        let res = if lower_root == "hub" || lower_root == "lobby" {
+            match resolve_hub_backend(cfg) {
+                .Some(target) => {
+                    let hub_replies: Vec<str> = []
+                    let r = xb_proxy_addons.CommandResult.handled(move hub_replies)
+                    r.switch_target = target.clone()
+                    r.reply.push("Sending you to $target...")
+                    r
+                },
+                .None => xb_proxy_addons.CommandResult.none(),
+            }
+        } else {
+            xb_proxy_addons.dispatch(line, ctx)
+        }
+        if !res.handled {
+            std.sys.Stdio.eprintln("Unknown command. Type `help`.")
+            continue
+        }
+        if res.reload {
+            proxy_reload_requested(mut state, -1, "")
+            continue
+        }
+        let mod_ok = true
+        let suppress_notify = false
+        let kick_ip_addr = ""
+        let kick_msg = res.kick_reason.clone()
+        let notify_msg = res.notify_target_msg.clone()
+        let replies = res.reply
+        if res.mod_action.len() > 0 {
+            let target_ip = find_online_player_ip(rt, res.mod_target)
+            let outcome = apply_moderation_shared(rt, res.mod_action, res.mod_target, res.mod_duration_ms, res.mod_reason, "CONSOLE", target_ip, wall_now_ms())
+            mod_ok = outcome.ok
+            suppress_notify = outcome.suppress_notify
+            kick_ip_addr = outcome.kick_ip
+            if outcome.disconnect_msg.len() > 0 {
+                kick_msg = outcome.disconnect_msg
+            }
+            if outcome.target_notice.len() > 0 {
+                notify_msg = outcome.target_notice
+            }
+            if outcome.reply_override.len() > 0 {
+                replies = outcome.reply_override
+            }
+        }
+        let is_send = res.send_target.len() > 0 && res.send_server.len() > 0
+        if !is_send && !res.show_status {
+            for i in 0..replies.len() {
+                log_console_line(replies[i])
+            }
+        }
+        if res.show_status {
+            let now_ms = std.sys.Clock.now() / 1_000_000
+            log_console_line(proxy_runtime_status(state, cfg, rt, now_ms))
+        }
+        if !suppress_notify && res.staff_notify_msg.len() > 0 && res.staff_notify_perm.len() > 0 {
+            log_console_line(res.staff_notify_msg)
+            notify_staff(mut state, res.staff_notify_perm, res.staff_notify_msg)
+            publish_peer_action(rt, .NotifyStaff { perm: res.staff_notify_perm.clone(), message: res.staff_notify_msg.clone() })
+        }
+        if res.stop {
+            state.stop = true
+            publish_peer_action(rt, .Stop)
+        }
+        if mod_ok && kick_ip_addr.len() > 0 {
+            let _ = kick_ip(mut state, kick_ip_addr, kick_msg)
+            publish_peer_action(rt, .KickIp { ip: kick_ip_addr.clone(), reason: kick_msg.clone() })
+        }
+        if mod_ok && res.kick_target.len() > 0 {
+            let _ = kick_player(mut state, res.kick_target, kick_msg)
+            publish_peer_action(rt, .KickPlayer { target: res.kick_target.clone(), reason: kick_msg.clone() })
+        }
+        if mod_ok && res.notify_target.len() > 0 && notify_msg.len() > 0 {
+            let _ = notify_player_by_name(mut state, res.notify_target, notify_msg)
+            publish_peer_action(rt, .NotifyPlayer { target: res.notify_target.clone(), message: notify_msg.clone() })
+        }
+        if res.broadcast.len() > 0 {
+            let alert_msg = format_alert_message(cfg, res.broadcast)
+            broadcast_chat(mut state, alert_msg)
+            publish_peer_action(rt, .Broadcast { message: alert_msg.clone() })
+        }
+        if is_send {
+            let now_ms = std.sys.Clock.now() / 1_000_000
+            let lower_sel = std.text.ascii_lower_str(res.send_target.clone())
+            let switched = 0u64
+            if lower_sel == "all" {
+                switched = send_matching_conns(mut state, cfg, res.send_server, "", true, now_ms)
+            } else if lower_sel == "current" {
+                switched = 0u64
+            } else if switch_player(mut state, res.send_target, res.send_server, cfg, now_ms) {
+                switched = 1u64
+            }
+            log_console_line("Sending $switched player(s) to ${res.send_server}.")
+        }
+        if res.switch_target.len() > 0 {
+            let now_ms = std.sys.Clock.now() / 1_000_000
+            let keys: Vec<i32> = Vec.with_capacity(state.conns.len())
+            let all = state.conns.keys_view()
+            for i in 0..all.len() {
+                keys.push(all[i])
+            }
+            let switched = 0u64
+            for i in 0..keys.len() {
+                let fd = keys[i]
+                let held = state.conns.remove(fd)
+                let .Some(conn_val) = held else { continue }
+                let other = conn_val
+                if other.phase == Phase.Play && !other.closing {
+                    if request_switch(mut state, mut other, cfg, res.switch_target, now_ms) {
+                        switched += 1
+                    }
+                }
+                state.conns.insert(fd, move other)
+            }
+            log_console_line("Switched $switched player(s) to ${res.switch_target}.")
+        }
+        if res.refresh_skin {
+            let now_ms = std.sys.Clock.now() / 1_000_000
+            let msg = apply_skin_command(mut state, cfg, "CONSOLE", res.skin_op, res.skin_target, res.skin_value, now_ms)
+            rearm_dirty_client_polls(mut state)
+            if !msg.is_empty() {
+                log_console_line(msg)
+            }
+        }
+    }
+}
+
+pub fn apply_client_translate(mut state: ServerState, mut c: ClientConn, cfg: Config, clientbound: bool, phase: u8, payload: [u8]) -> bool needs { xb_ossl.Ossl } {
+    let _ = cfg
+    let out_opt = apply_via_translate(state, mut c, clientbound, phase, payload)
+    let .Some(out) = out_opt else { return false }
+    if c.proto == c.backend_proto {
+        state.metrics.packets_passthrough += 1u64
+    } else {
+        state.metrics.packets_translated += 1u64
+    }
+    for i in 0..out.len() {
+        if clientbound {
+            if !send_payload_to_client(mut c, out[i].view_of()) {
+                return false
+            }
+            observe_clientbound_packet(state, mut c, phase, out[i].view_of())
+            state.metrics.packets_backend_to_client += 1
+            state.metrics.bytes_backend_to_client += out[i].len()
+        } else {
+            if !send_payload_to_backend(mut c, out[i].view_of()) {
+                return false
+            }
+            state.metrics.packets_client_to_backend += 1
+            state.metrics.bytes_client_to_backend += out[i].len()
+        }
+    }
+    true
+}
+
+pub fn complete_client_login(mut state: ServerState, mut c: ClientConn, cfg: Config, rt: SharedRuntime, now_ms: u64) needs { std.sys.Poll, std.sys.Net, std.sys.Clock, xb_ossl.Ossl } {
+    if c.username.len() > 0 && !c.hub_registered && (!login_enabled(cfg) || c.auth.admitted) {
+        register_online_player(rt, c.fd, c.username, c.peer_ip)
+        c.hub_registered = true
+    }
+    let staged = false
+    if cfg.compression_threshold >= 0 {
+        let cb = std.bytes.Bytes.with_capacity(8)
+        write_varint(mut cb, cfg.compression_threshold)
+        let comp_canon = if c.proto >= 778 { CANON_LOGIN_S2C_SETUP_COMPRESSION } else { CANON_LOGIN_S2C_LOGIN_COMPRESSION }
+        let .Some(comp_id) = canon_to_raw_id(state, 0u8, true, c.proto, comp_canon) else {
+            c.closing = true
+            return
+        }
+        if !send_packet_to_client(mut c, comp_id, cb.view_of()) {
+            return
+        }
+        if c.proto >= 778 {
+            c.pending_compression = cfg.compression_threshold
+            staged = true
+        } else {
+            c.compression = cfg.compression_threshold
+        }
+    }
+    let body = std.bytes.Bytes.with_capacity(64 + c.username.len())
+    let _ = write_uuid(mut body, c.uuid.view_of())
+    write_string(mut body, c.username.clone())
+    write_varint(mut body, c.properties.len().to_i32())
+    for i in 0..c.properties.len() {
+        let p = c.properties[i].clone()
+        write_string(mut body, p.name.clone())
+        write_string(mut body, p.value.clone())
+        if p.signature.len() > 0 {
+            body.push_byte(1u8)
+            write_string(mut body, p.signature.clone())
+        } else {
+            body.push_byte(0u8)
+        }
+    }
+    if c.proto == 766 || c.proto == 767 {
+        body.push_byte(0u8)
+    }
+    if c.proto >= 776 {
+        let sid_opt = random_uuid_v4()
+        let .Some(sid) = sid_opt else {
+            let _ = send_disconnect_mapped(state, mut c, "Could not generate session id.")
+            return
+        }
+        body.push_bytes(sid.view_of())
+    }
+    if c.proto >= 778 {
+        body.push_byte(if staged { 2u8 } else { 0u8 })
+    }
+    let .Some(fin_id) = canon_to_raw_id(state, 0u8, true, c.proto, CANON_LOGIN_S2C_FINISHED) else {
+        c.closing = true
+        return
+    }
+    if !send_packet_to_client(mut c, fin_id, body.view_of()) {
+        return
+    }
+    if c.proto >= 764 {
+        c.phase = Phase.LoginAck
+        return
+    }
+    if !c.auth.prompt.is_empty() {
+        if !login_limbo_enter(mut state, mut c, cfg, now_ms) {
+            c.closing = true
+        }
+        return
+    }
+    // 1.20.1 has no configuration phase: client is now in Play.
+    c.phase = Phase.Play
+    c.play_entered = false
+    c.telemetry_sent = false
+    let tried: Vec<str> = []
+    if !start_backend_with_failover(mut state, mut c, cfg, now_ms, mut tried) {
+        begin_reconnect_or_disconnect(mut state, mut c, cfg, now_ms, "Could not connect to the backend server.")
+    }
+}
+
+pub fn enter_play(mut state: ServerState, mut c: ClientConn, cfg: Config, rt: SharedRuntime, now_ms: u64) needs { xb_ossl.Ossl } {
+    let first_play = !c.play_entered
+    let was_reconnecting = c.reconnecting
+    c.phase = Phase.Play
+    c.play_entered = true
+    c.awaiting_config_ack = false
+    c.reconnecting = false
+    c.reconnect_deadline_ms = 0
+    c.reconnect_next_ms = 0
+    c.restart_phase = RestartLimboPhase.None
+    c.restart_target = ""
+    c.restart_target_addr = ""
+    c.restart_entered_ms = 0u64
+    c.restart_last_ui_sec = 0u64
+    c.restart_last_ka_ms = 0u64
+    c.restart_ready_since_ms = 0u64
+    c.restart_bossbar_uuid = []
+    if was_reconnecting || (!c.armed_restart_server.is_empty() && !std.text.eq_ignore_ascii_case(c.armed_restart_server, c.server_name)) {
+        c.armed_restart_server = ""
+        c.armed_restart_title = ""
+    }
+    c.pending_server = ""
+    c.config_client_done = true
+    c.config_backend_done = true
+    if c.username.len() > 0 {
+        state.limbo.unpark(c.username.clone())
+    }
+    if first_play {
+        state.metrics.logins_succeeded += 1
+    }
+    state.limbo.mark_verified(c.peer_ip.clone(), now_ms)
+    // Emit the authenticated client_meta plugin message once per backend leg.
+    maybe_send_client_meta(mut state, mut c, cfg)
+    if !c.closing && c.phase == Phase.Play && !c.reconnecting && !c.awaiting_config_ack && c.backend_fd > 0 && c.backend_phase == BackendPhase.Play && c.command_source_packet.len() > 0u64 && c.command_generation != state.policy_generation {
+        let cmd_id_cache: Map<i32, i32> = Map.new()
+        let _ = refresh_client_commands(state, mut c, cfg, state.policy_generation, mut cmd_id_cache)
+    }
+    if !c.closing && c.phase == Phase.Play && c.play_entered {
+        publish_play_presence(rt, c)
+    }
+}
+
+pub fn process_client_frames(mut state: ServerState, mut c: ClientConn, cfg: Config, rt: SharedRuntime, now_ms: u64) needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Stdio, xb_ossl.Ossl, std.os.Libc } {
+    if !c.haproxy_done && cfg.haproxy_protocol {
+        // Enforce the trusted edge allowlist BEFORE reading any PROXY header bytes.
+        if !xb_proxy_addons.ip_in_list(c.raw_peer_ip.clone(), cfg.haproxy_trusted) {
+            c.closing = true
+            return
+        }
+        let hdr = parse_proxy_header(c.inbox.view_of())
+        match hdr {
+            .NeedMore => return,
+            .Invalid => {
+                c.closing = true
+                return
+            },
+            .Local => {
+                c.closing = true
+                return
+            },
+            .Remote { ip, port, consumed } => {
+                c.peer_ip = ip.clone()
+                c.peer_port = port
+                c.inbox.consume(consumed)
+                c.haproxy_done = true
+                if !c.firewall_admitted {
+                    match state.firewall.try_accept(c.peer_ip.clone(), now_ms) {
+                        .Some(reason) => {
+                            state.metrics.logins_failed += 1
+                            let _ = send_disconnect_mapped(state, mut c, reason.message())
+                            return
+                        },
+                        .None => {},
+                    }
+                    c.firewall_admitted = true
+                    c.firewall_ip = c.peer_ip.clone()
+                }
+            },
+        }
+    } else if !c.haproxy_done {
+        c.haproxy_done = true
+    }
+    loop {
+        if c.closing {
+            break
+        }
+        let frame = take_frame(mut c.inbox, c.compression)
+        let .Some(payload) = frame else { break }
+        if payload.len() == 0 {
+            c.closing = true
+            break
+        }
+        handle_client_payload(mut state, mut c, cfg, rt, payload, now_ms)
+    }
+}
+
+pub fn handle_client_payload(mut state: ServerState, mut c: ClientConn, cfg: Config, rt: SharedRuntime, payload: Vec<u8>, now_ms: u64) needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Stdio, xb_ossl.Ossl, std.os.Libc } {
+    let .Some((id, at)) = packet_id_of(payload.view_of()) else {
+        c.closing = true
+        return
+    }
+    let body = payload[at..payload.len()]
+
+    if c.phase == Phase.AuthPending {
+        // A login challenge has not yet been issued. No packet is valid here.
+        c.closing = true
+        return
+    }
+    if c.phase == Phase.AuthConfig || c.phase == Phase.AuthPlay {
+        if !login_limbo_frame(mut state, mut c, cfg, id, body, now_ms) {
+            c.closing = true
+        } else if !c.auth.command.is_empty() {
+            login_handle_command(mut state, mut c, cfg, rt)
+        }
+        return
+    }
+    if c.phase == Phase.AuthExit {
+        if !packet_is(state, 2u8, false, c.proto, id, CANON_PLAY_C2S_CONFIGURATION_ACK) {
+            return
+        }
+        c.auth.deadline = 0u64
+        c.play_entered = false
+        c.telemetry_sent = false
+        c.phase = Phase.Play
+        c.awaiting_config_ack = true
+        handle_client_play(mut state, mut c, cfg, rt, payload, now_ms)
+        return
+    }
+
+    if c.phase == Phase.Handshake {
+        if id != 0 {
+            let _ = send_disconnect(mut c, "Expected handshake.")
+            return
+        }
+        let .Some((proto, p1)) = read_varint(body, 0) else { c.closing = true; return }
+        let .Some((host, p2)) = read_string(body, p1, 1024) else { c.closing = true; return }
+        let .Some((port, p3)) = read_u16_be(body, p2) else { c.closing = true; return }
+        let .Some((next_state, _)) = read_varint(body, p3) else { c.closing = true; return }
+        c.proto = proto
+        c.host = host
+        c.host_port = port
+        if next_state == 1 {
+            c.phase = Phase.Status
+            state.firewall.record_status_ping(c.peer_ip.clone(), now_ms)
+            return
+        }
+        if proto < 763 || proto > 779 {
+            let _ = send_disconnect(mut c, "Unsupported Minecraft protocol version.")
+            return
+        }
+        if cfg.via_enabled && (proto < cfg.via_min_protocol.to_i32() || proto > cfg.via_max_protocol.to_i32()) {
+            let _ = send_disconnect(mut c, "This Minecraft version is disabled on this proxy.")
+            return
+        }
+        if next_state != 2 && next_state != 3 {
+            c.closing = true
+            return
+        }
+        if next_state == 3 && !cfg.accepts_transfers {
+            let _ = send_disconnect(mut c, "This server does not accept transfers.")
+            return
+        }
+        match state.firewall.check_login_allowed(c.peer_ip.clone(), now_ms) {
+            .Some(reason) => {
+                state.metrics.logins_failed += 1
+                let _ = send_disconnect(mut c, reason.message())
+                return
+            },
+            .None => {},
+        }
+        match state.firewall.check_login_ratelimit(c.peer_ip.clone(), now_ms, cfg.login_ratelimit_ms) {
+            .Some(reason) => {
+                state.metrics.logins_failed += 1
+                let _ = send_disconnect(mut c, reason.message())
+                return
+            },
+            .None => {},
+        }
+        let (srv_name, addr, bproto) = resolve_entry_server(cfg, c.host.clone())
+        c.server_name = srv_name
+        c.backend_proto = if bproto == 0 { 778 } else { bproto }
+        if c.backend_proto < 763 || c.backend_proto > 779 {
+            let _ = send_disconnect(mut c, "Backend protocol version is unsupported.")
+            return
+        }
+        if c.proto != c.backend_proto && ((!cfg.via_enabled) || (state.maps is .None)) {
+            let _ = send_disconnect(mut c, "Cross-version translation is unavailable (missing via mappings).")
+            return
+        }
+        c.via = xb_via.ViaSession.new(c.proto.to_u32(), c.backend_proto.to_u32())
+        c.phase = Phase.Login
+        return
+    }
+
+    if c.phase == Phase.Status {
+        if id == 0 {
+            state.metrics.status_pings += 1u64
+            let advertised = status_advertised_protocol(cfg, c.host, c.proto, state.maps.is_some())
+            let json = status_json_for_proxy(cfg, rt, c.host, state.favicon_b64, advertised, state.maps.is_some())
+            let b = std.bytes.Bytes.with_capacity(json.len() + 8)
+            write_string(mut b, json)
+            let _ = send_packet_to_client(mut c, 0, b.view_of())
+        } else if id == 1 {
+            let _ = send_packet_to_client(mut c, 1, body)
+        } else {
+            c.closing = true
+        }
+        return
+    }
+
+    if c.phase == Phase.Login {
+        if id != 0 {
+            c.closing = true
+            return
+        }
+        let .Some((name, p1)) = read_string(body, 0, 16) else {
+            let _ = send_disconnect(mut c, "Invalid username.")
+            return
+        }
+        if !valid_username(name.clone()) {
+            let _ = send_disconnect(mut c, "Invalid username.")
+            return
+        }
+        // 1.20.1 Hello: name + bool has_uuid + optional uuid; 1.20.2+: name + uuid.
+        c.username = name.clone()
+        if cfg.bans_enabled {
+            let now_wall = wall_now_ms()
+            if check_ban_shared(rt, c.username, c.peer_ip, now_wall) is .Some(rec) {
+                state.metrics.logins_failed += 1
+                state.metrics.bans_login_blocked += 1u64
+                let _ = send_disconnect(mut c, xb_proxy_addons.format_ban_disconnect(rec, now_wall))
+                return
+            }
+        }
+        if login_enabled(cfg) {
+            let at_uuid = if c.proto == 763 { p1 + 1u64 } else { p1 }
+            let hint = if body.len() == at_uuid + 16u64 {
+                hex_of(body[at_uuid..body.len()])
+            } else { "" }
+            login_start(mut state, mut c, cfg, rt, move hint, now_ms)
+        } else {
+            begin_java_login(mut state, mut c, cfg, rt, cfg.online_mode || cfg.auth_mode == "online", now_ms)
+        }
+        return
+    }
+    handle_java_session(mut state, mut c, cfg, rt, payload, id, at, now_ms)
+}
+
+pub fn begin_java_login(mut state: ServerState, mut c: ClientConn, cfg: Config, rt: SharedRuntime, online: bool, now_ms: u64) needs { std.sys.Poll, std.sys.Net, std.sys.Clock, xb_ossl.Ossl } {
+    let name = c.username.clone()
+    if online {
+        if c.proto >= 778 {
+            // Minecraft 26.4+ login: X25519 SPKI + HKDF-SHA256 + split AES-CFB8.
+            let key = xb_ossl.x25519_new()
+            if key == 0 {
+                let _ = send_disconnect(mut c, "Encryption setup failed.")
+                return
+            }
+            let spki_opt = xb_ossl.public_der(key)
+            let .Some(spki) = spki_opt else {
+                xb_ossl.key_free(key)
+                let _ = send_disconnect(mut c, "Encryption setup failed.")
+                return
+            }
+            let salt_opt = xb_ossl.random(8)
+            let .Some(salt) = salt_opt else {
+                xb_ossl.key_free(key)
+                let _ = send_disconnect(mut c, "Encryption setup failed.")
+                return
+            }
+            let req = std.bytes.Bytes.with_capacity(spki.len() + 32)
+            req.push_bytes(salt.view_of())
+            write_string(mut req, "server")
+            write_varint(mut req, spki.len().to_i32())
+            req.push_bytes(spki.view_of())
+            req.push_byte(1u8)
+            c.rsa_key = key
+            c.public_der = spki
+            c.verify_token = salt
+            let .Some(key_id) = canon_to_raw_id(state, 0u8, true, c.proto, CANON_LOGIN_S2C_KEY) else {
+                free_crypto(mut c)
+                c.closing = true
+                return
+            }
+            if !send_packet_to_client(mut c, key_id, req.view_of()) {
+                free_crypto(mut c)
+                return
+            }
+            c.phase = Phase.LoginKey
+        } else {
+            let key = xb_ossl.rsa_new()
+            if key == 0 {
+                let _ = send_disconnect(mut c, "Encryption setup failed.")
+                return
+            }
+            let der_opt = xb_ossl.public_der(key)
+            let .Some(der) = der_opt else {
+                xb_ossl.key_free(key)
+                let _ = send_disconnect(mut c, "Encryption setup failed.")
+                return
+            }
+            let token_opt = xb_ossl.random(4)
+            let .Some(token) = token_opt else {
+                xb_ossl.key_free(key)
+                let _ = send_disconnect(mut c, "Encryption setup failed.")
+                return
+            }
+            let req_opt = encryption_request_body("", der.view_of(), token.view_of(), c.proto >= 766)
+            let .Some(req) = req_opt else {
+                xb_ossl.key_free(key)
+                let _ = send_disconnect(mut c, "Encryption setup failed.")
+                return
+            }
+            c.rsa_key = key
+            c.public_der = der
+            c.verify_token = token
+            let .Some(key_id) = canon_to_raw_id(state, 0u8, true, c.proto, CANON_LOGIN_S2C_HELLO) else {
+                free_crypto(mut c)
+                c.closing = true
+                return
+            }
+            if !send_packet_to_client(mut c, key_id, req.view_of()) {
+                free_crypto(mut c)
+                return
+            }
+            c.phase = Phase.LoginEncrypt
+        }
+        return
+    }
+    let .Some(uuid) = offline_uuid(name) else {
+        let _ = send_disconnect(mut c, "Could not derive offline UUID.")
+        return
+    }
+    c.uuid = uuid
+    c.properties = []
+    if cfg.skins_enabled {
+        if state.skins.resolve(name, c.uuid.view_of()) is .Some(t) {
+            c.properties.push(ProfileProperty { name: "textures", value: t.value.clone(), signature: t.signature.clone() })
+        }
+    }
+    complete_client_login(mut state, mut c, cfg, rt, now_ms)
+}
+
+priv fn handle_java_session(mut state: ServerState, mut c: ClientConn, cfg: Config, rt: SharedRuntime, payload: Vec<u8>, id: i32, at: u64, now_ms: u64) needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Stdio, xb_ossl.Ossl, std.os.Libc } {
+    let body = payload[at..payload.len()]
+    if c.phase == Phase.LoginKey {
+        let .Some(key_resp_id) = canon_to_raw_id(state, 0u8, false, c.proto, CANON_LOGIN_C2S_KEY) else {
+            free_crypto(mut c)
+            c.closing = true
+            return
+        }
+        if id != key_resp_id {
+            free_crypto(mut c)
+            c.closing = true
+            return
+        }
+        let .Some((client_pub, client_sig)) = decode_key_response_26_4(body) else {
+            state.metrics.logins_failed += 1
+            free_crypto(mut c)
+            let _ = send_disconnect(mut c, "Encryption verification failed.")
+            return
+        }
+        let shared_opt = xb_ossl.derive(c.rsa_key, client_pub.view_of())
+        if c.rsa_key != 0 {
+            xb_ossl.key_free(c.rsa_key)
+            c.rsa_key = 0
+        }
+        let .Some(shared) = shared_opt else {
+            state.metrics.logins_failed += 1
+            let _ = send_disconnect(mut c, "Encryption verification failed.")
+            return
+        }
+        let sess_opt = derive_session_264(shared.view_of(), c.public_der.view_of(), client_pub.view_of(), c.username.clone(), c.proto, c.verify_token.view_of(), true)
+        let .Some(sess) = sess_opt else {
+            state.metrics.logins_failed += 1
+            let _ = send_disconnect(mut c, "Encryption verification failed.")
+            return
+        }
+        let integ_opt = session264_integrity_digest(sess)
+        let .Some(integ) = integ_opt else {
+            let _ = send_disconnect(mut c, "Encryption verification failed.")
+            return
+        }
+        if !xb_ossl.equal(integ.view_of(), client_sig.view_of()) {
+            state.metrics.logins_failed += 1
+            let _ = send_disconnect(mut c, "Encryption verification failed.")
+            return
+        }
+        let auth_opt = session264_auth_digest(sess)
+        let .Some(auth_digest) = auth_opt else {
+            let _ = send_disconnect(mut c, "Authentication failed.")
+            return
+        }
+        let ip_arg = if cfg.haproxy_protocol { c.peer_ip.clone() } else { "" }
+        let prof_opt = verify_has_joined(c.username.clone(), auth_digest, ip_arg)
+        let .Some(profile) = prof_opt else {
+            state.metrics.logins_failed += 1
+            let _ = send_disconnect(mut c, "Authentication failed.")
+            return
+        }
+        if !login_profile_matches(c.username, c.auth.expected, profile) {
+            let _ = send_disconnect(mut c, "Authentication failed.")
+            return
+        }
+        c.uuid = move profile.uuid
+        c.username = move profile.name
+        c.properties = move profile.properties
+        if cfg.bans_enabled {
+            let now_wall = wall_now_ms()
+            if check_ban_shared(rt, c.username, c.peer_ip, now_wall) is .Some(rec) {
+                state.metrics.logins_failed += 1
+                let _ = send_disconnect(mut c, xb_proxy_addons.format_ban_disconnect(rec, now_wall))
+                return
+            }
+        }
+        if cfg.skins_enabled && c.properties.len() == 0 {
+            let skin_opt = state.skins.resolve(c.username.clone(), c.uuid.view_of())
+            if skin_opt is .Some(t) {
+                c.properties.push(ProfileProperty { name: "textures", value: t.value.clone(), signature: t.signature.clone() })
+            }
+        }
+        c.via26_a2b = move sess.stream_a_to_b
+        c.via26_b2a = move sess.stream_b_to_a
+        c.via26_integrity = integ
+        let apply = std.bytes.Bytes.with_capacity(1)
+        apply.push_byte(1u8)
+        let .Some(apply_id) = canon_to_raw_id(state, 0u8, true, c.proto, CANON_LOGIN_S2C_APPLY_OPTIONS) else {
+            free_crypto(mut c)
+            c.closing = true
+            return
+        }
+        if !send_packet_to_client(mut c, apply_id, apply.view_of()) {
+            c.closing = true
+            return
+        }
+        c.phase = Phase.LoginOptions
+        return
+    }
+
+    if c.phase == Phase.LoginOptions {
+        let .Some(opts_id) = canon_to_raw_id(state, 0u8, false, c.proto, CANON_LOGIN_C2S_OPTIONS_APPLIED) else {
+            free_crypto(mut c)
+            c.closing = true
+            return
+        }
+        if id != opts_id {
+            free_crypto(mut c)
+            c.closing = true
+            return
+        }
+        let iv_opt = java_random_iv_pair(c.via26_integrity.view_of())
+        let .Some((iv_s2c, iv_c2s)) = iv_opt else {
+            free_crypto(mut c)
+            let _ = send_disconnect(mut c, "Encryption setup failed.")
+            return
+        }
+        let enc = xb_ossl.cipher_new(c.via26_a2b.view_of(), iv_s2c.view_of(), true)
+        if enc == 0 {
+            free_crypto(mut c)
+            let _ = send_disconnect(mut c, "Encryption setup failed.")
+            return
+        }
+        let dec = xb_ossl.cipher_new(c.via26_b2a.view_of(), iv_c2s.view_of(), false)
+        if dec == 0 {
+            xb_ossl.cipher_free(enc)
+            let _ = send_disconnect(mut c, "Encryption setup failed.")
+            return
+        }
+        c.enc_ctx = enc
+        c.dec_ctx = dec
+        c.via26_a2b = []
+        c.via26_b2a = []
+        c.via26_integrity = []
+        let rest = copy_bytes(c.inbox.view_of())
+        if rest.len() > 0 {
+            let plain_opt = xb_ossl.crypt(c.dec_ctx, rest.view_of())
+            let .Some(plain) = plain_opt else {
+                c.closing = true
+                return
+            }
+            let nb = std.bytes.Bytes.with_capacity(plain.len())
+            nb.push_bytes(plain.view_of())
+            c.inbox = nb
+        }
+        login_after_proof(mut state, mut c, cfg, rt, now_ms)
+        return
+    }
+
+    if c.phase == Phase.LoginEncrypt {
+        let .Some(enc_resp_id) = canon_to_raw_id(state, 0u8, false, c.proto, CANON_LOGIN_C2S_KEY) else {
+            free_crypto(mut c)
+            c.closing = true
+            return
+        }
+        if id != enc_resp_id {
+            free_crypto(mut c)
+            c.closing = true
+            return
+        }
+        let dec_opt = decrypt_encryption_response(c.rsa_key, body)
+        let .Some((shared_secret, dec_token)) = dec_opt else {
+            state.metrics.logins_failed += 1
+            free_crypto(mut c)
+            let _ = send_disconnect(mut c, "Encryption verification failed.")
+            return
+        }
+        if !xb_ossl.equal(dec_token.view_of(), c.verify_token.view_of()) {
+            state.metrics.logins_failed += 1
+            free_crypto(mut c)
+            let _ = send_disconnect(mut c, "Encryption verification failed.")
+            return
+        }
+        let hash_opt = minecraft_server_hash("", shared_secret.view_of(), c.public_der.view_of())
+        let .Some(server_hash) = hash_opt else {
+            free_crypto(mut c)
+            let _ = send_disconnect(mut c, "Authentication failed.")
+            return
+        }
+        let ip_arg = if cfg.haproxy_protocol { c.peer_ip.clone() } else { "" }
+        let prof_opt = verify_has_joined(c.username.clone(), server_hash, ip_arg)
+        let .Some(profile) = prof_opt else {
+            state.metrics.logins_failed += 1
+            free_crypto(mut c)
+            let _ = send_disconnect(mut c, "Authentication failed.")
+            return
+        }
+        if !login_profile_matches(c.username, c.auth.expected, profile) {
+            let _ = send_disconnect(mut c, "Authentication failed.")
+            return
+        }
+        c.uuid = move profile.uuid
+        c.username = move profile.name
+        c.properties = move profile.properties
+        if cfg.bans_enabled {
+            let now_wall = wall_now_ms()
+            if check_ban_shared(rt, c.username, c.peer_ip, now_wall) is .Some(rec) {
+                state.metrics.logins_failed += 1
+                free_crypto(mut c)
+                let _ = send_disconnect(mut c, xb_proxy_addons.format_ban_disconnect(rec, now_wall))
+                return
+            }
+        }
+        if cfg.skins_enabled && c.properties.len() == 0 {
+            let skin_opt = state.skins.resolve(c.username.clone(), c.uuid.view_of())
+            if skin_opt is .Some(t) {
+                c.properties.push(ProfileProperty { name: "textures", value: t.value.clone(), signature: t.signature.clone() })
+            }
+        }
+        // RSA is no longer needed once the shared secret is recovered.
+        if c.rsa_key != 0 {
+            xb_ossl.key_free(c.rsa_key)
+            c.rsa_key = 0
+        }
+        let enc = xb_ossl.cipher_new(shared_secret.view_of(), shared_secret.view_of(), true)
+        if enc == 0 {
+            let _ = send_disconnect(mut c, "Encryption setup failed.")
+            return
+        }
+        let dec_cipher = xb_ossl.cipher_new(shared_secret.view_of(), shared_secret.view_of(), false)
+        if dec_cipher == 0 {
+            xb_ossl.cipher_free(enc)
+            let _ = send_disconnect(mut c, "Encryption setup failed.")
+            return
+        }
+        c.enc_ctx = enc
+        c.dec_ctx = dec_cipher
+        // Decrypt any bytes that arrived after the Encryption Response.
+        let rest = copy_bytes(c.inbox.view_of())
+        if rest.len() > 0 {
+            let plain_opt = xb_ossl.crypt(c.dec_ctx, rest.view_of())
+            let .Some(plain) = plain_opt else {
+                c.closing = true
+                return
+            }
+            let nb = std.bytes.Bytes.with_capacity(plain.len())
+            nb.push_bytes(plain.view_of())
+            c.inbox = nb
+        }
+        login_after_proof(mut state, mut c, cfg, rt, now_ms)
+        return
+    }
+
+    if c.phase == Phase.LoginAck {
+        let .Some(ack_id) = canon_to_raw_id(state, 0u8, false, c.proto, CANON_LOGIN_C2S_ACK) else {
+            c.closing = true
+            return
+        }
+        if id != ack_id {
+            let _ = send_disconnect_mapped(state, mut c, "Expected login acknowledged.")
+            return
+        }
+        if c.pending_compression >= 0 {
+            c.compression = c.pending_compression
+            c.pending_compression = -1
+        }
+        if !c.auth.prompt.is_empty() {
+            if !login_limbo_enter(mut state, mut c, cfg, now_ms) {
+                c.closing = true
+            }
+            return
+        }
+        sync_restart_policy(state, mut c, cfg)
+        c.phase = Phase.Config
+        c.config_client_done = false
+        c.config_backend_done = false
+        c.pending_c2s.clear()
+        clear_cached_commands(mut c)
+        c.telemetry_sent = false
+        let tried: Vec<str> = []
+        if !start_backend_with_failover(mut state, mut c, cfg, now_ms, mut tried) {
+            if !c.reconnecting && is_restart_server(c.restart_policy, c.server_name) && !c.restart_policy.reconnect_on_initial_offline {
+                let _ = send_disconnect_mapped(state, mut c, "Could not connect to the backend server.")
+            } else {
+                begin_reconnect_or_disconnect(mut state, mut c, cfg, now_ms, "Could not connect to the backend server.")
+            }
+            return
+        }
+        if c.backend_proto < 764 {
+            // Synthetic Configuration phase for a modern client behind a 1.20.1 backend.
+            c.config_backend_done = true
+            let .Some(finish_id) = config_finish_send_id(state, c.proto) else {
+                c.closing = true
+                return
+            }
+            let empty: Vec<u8> = Vec.new()
+            if !send_packet_to_client(mut c, finish_id, empty.view_of()) {
+                c.closing = true
+            }
+        }
+        return
+    }
+
+    if c.phase == Phase.Config {
+        if c.reconnecting && c.restart_phase == RestartLimboPhase.InConfig {
+            sync_restart_policy(state, mut c, cfg)
+            if !restart_limbo_config_frame(mut state, mut c, cfg, id, now_ms) {
+                c.closing = true
+            }
+            return
+        }
+        if is_config_finish(state, false, c.proto, id) {
+            c.config_client_done = true
+        }
+        if c.backend_proto < 764 {
+            // Synthetic configuration: absorb client config traffic until FinishConfiguration.
+            if c.config_client_done && c.config_backend_done {
+                enter_play(mut state, mut c, cfg, rt, now_ms)
+                process_backend_frames(mut state, mut c, cfg, rt, now_ms)
+            }
+            return
+        }
+        if c.backend_phase == BackendPhase.Connecting || c.backend_phase == BackendPhase.Login || c.backend_fd <= 0 {
+            if c.reconnecting && c.backend_fd <= 0 {
+                return
+            }
+            if c.pending_c2s.len() < 512u64 {
+                c.pending_c2s.push(payload.clone())
+            } else {
+                c.closing = true
+            }
+            return
+        }
+        if packet_is(state, 1u8, false, c.proto, id, CANON_CONFIG_C2S_CUSTOM_PAYLOAD) {
+            let eff_ch = effective_tcp_info_channel(cfg.telemetry_channel)
+            match inspect_c2s_custom_payload(body, eff_ch) {
+                .DropSpoofedTcpInfo => {
+                    state.metrics.spoofed_tcp_info_dropped += 1u64
+                    return
+                },
+                .Drop => return,
+                .Allow => {},
+            }
+        }
+        if !apply_client_translate(mut state, mut c, cfg, false, 1u8, payload.view_of()) {
+            let _ = send_disconnect_mapped(state, mut c, "Cross-version translation failed.")
+            return
+        }
+        if !flush_backend_pending(mut state, mut c) {
+            c.closing = true
+            return
+        }
+        if c.config_client_done && c.config_backend_done {
+            enter_play(mut state, mut c, cfg, rt, now_ms)
+            flush_pending_c2s(mut state, mut c, cfg, rt, now_ms)
+        }
+        return
+    }
+
+    if c.phase == Phase.Play {
+        handle_client_play(mut state, mut c, cfg, rt, payload, now_ms)
+        return
+    }
+}
+
+pub fn reserved_c2s_channel(cfg: Config, channel: str) -> bool {
+    is_proxy_reserved_channel(channel, effective_tcp_info_channel(cfg.telemetry_channel))
+}
+
+pub fn detach_backend(mut state: ServerState, mut c: ClientConn) needs { std.sys.Poll, std.sys.Net } {
+    if c.backend_fd > 0 {
+        let bfd = c.backend_fd
+        let _ = state.backend_to_client.remove(bfd)
+        std.sys.Poll.deregister(mut state.poll, bfd) ?? ()
+        close_raw_fd(bfd)
+        c.backend_fd = 0
+    }
+    c.backend_phase = BackendPhase.None
+    c.backend_compression = -1
+    c.backend_pending_compression = -1
+    c.backend_inbox.clear()
+    c.backend_outbox.clear()
+    c.pending_c2s.clear()
+    c.telemetry_sent = false
+    clear_cached_commands(mut c)
+}
+
+pub fn begin_reconnect(mut state: ServerState, mut c: ClientConn, cfg: Config, now_ms: u64) needs { std.sys.Poll, std.sys.Net, xb_ossl.Ossl } {
+    let was_reconnecting = c.reconnecting
+    let prior_phase = c.restart_phase
+    detach_backend(mut state, mut c)
+    close_restart_probe(mut c)
+    let target = if !c.restart_target.is_empty() && was_reconnecting {
+        c.restart_target.clone()
+    } else if !c.server_name.is_empty() {
+        c.server_name.clone()
+    } else {
+        c.restart_target.clone()
+    }
+    c.restart_target = target.clone()
+    if !target.is_empty() {
+        if backend_addr(cfg, target) is .Some(addr) {
+            c.restart_target_addr = addr
+        } else {
+            c.restart_target_addr = ""
+        }
+    }
+    if c.username.len() > 0 {
+        if state.limbo.park(c.username.clone(), now_ms) {
+            state.metrics.limbo_reconnect_catches += 1u64
+        }
+    }
+    c.reconnecting = true
+    if !was_reconnecting || c.reconnect_deadline_ms == 0u64 {
+        let wait_secs = if cfg.limbo_reconnect_max_wait_secs == 0u64 {
+            180u64
+        } else {
+            cfg.limbo_reconnect_max_wait_secs
+        }
+        c.reconnect_deadline_ms = now_ms + wait_secs * 1000u64
+    }
+    if now_ms >= c.reconnect_deadline_ms {
+        let prefix = format_restart_brand_prefix(cfg)
+        let msg = if !target.is_empty() {
+            "$prefix El servidor $target tardó demasiado en reiniciar. Intenta reconectar en unos segundos."
+        } else {
+            "Backend did not recover in time."
+        }
+        let _ = send_disconnect_mapped(state, mut c, msg)
+        return
+    }
+    let poll_ms = if c.restart_policy.reconnect_poll_ms < 100u64 { 1000u64 } else { c.restart_policy.reconnect_poll_ms }
+    c.reconnect_next_ms = now_ms + poll_ms
+    c.restart_ready_since_ms = 0u64
+
+    if c.phase == Phase.Play {
+        if prior_phase == RestartLimboPhase.AwaitEnterConfigAck || prior_phase == RestartLimboPhase.InPlay {
+            return
+        }
+        let _ = close_s2c_bundle_if_open(state, mut c)
+        if !c.awaiting_config_ack {
+            let _ = clear_resource_packs_if_needed(state, mut c)
+        }
+        if c.proto >= 764 {
+            if c.awaiting_config_ack {
+                c.restart_phase = RestartLimboPhase.AwaitEnterConfigAck
+            } else {
+                let start_opt = rl_resolve_send_id(state.maps, 2u8, true, c.proto, LIMBO_CANON_PLAY_S2C_START_CONFIG)
+                if start_opt is .Some(start_id) {
+                    let empty: Vec<u8> = Vec.new()
+                    if send_packet_to_client(mut c, start_id, empty.view_of()) {
+                        c.awaiting_config_ack = true
+                        c.restart_phase = RestartLimboPhase.AwaitEnterConfigAck
+                    } else {
+                        c.closing = true
+                    }
+                } else {
+                    let _ = send_disconnect_mapped(state, mut c, "Server switching is unavailable on this protocol.")
+                }
+            }
+        } else {
+            if !restart_limbo_enter_play(mut state, mut c, cfg, now_ms) {
+                let _ = send_disconnect_mapped(state, mut c, "Could not enter restart limbo.")
+            }
+        }
+    } else if c.phase == Phase.Config {
+        if prior_phase == RestartLimboPhase.InConfig {
+            return
+        }
+        let _ = clear_resource_packs_if_needed(state, mut c)
+        if !restart_limbo_enter_config(mut state, mut c, cfg, now_ms) {
+            let _ = send_disconnect_mapped(state, mut c, "Could not enter restart limbo.")
+        }
+    }
+}
+
+pub fn begin_reconnect_or_disconnect(mut state: ServerState, mut c: ClientConn, cfg: Config, now_ms: u64, msg: str) needs { std.sys.Poll, std.sys.Net, xb_ossl.Ossl } {
+    if cfg.limbo_enabled && cfg.limbo_reconnect && c.username.len() > 0 && (c.phase == Phase.Play || c.phase == Phase.Config) {
+        begin_reconnect(mut state, mut c, cfg, now_ms)
+    } else {
+        let _ = send_disconnect_mapped(state, mut c, msg)
+    }
+}
+
+/// Connects to `c.server_name` first, then walks remaining untried candidates
+/// in `candidate_route_list(cfg, c.host)` when failover is enabled.
+pub fn start_backend_with_failover(
+    mut state: ServerState,
+    mut c: ClientConn,
+    cfg: Config,
+    now_ms: u64,
+    mut tried: Vec<str>,
+) -> bool needs { std.sys.Poll, std.sys.Net, std.sys.Clock } {
+    if c.server_name.is_empty() {
+        let (init_srv, _, _) = resolve_entry_server(cfg, c.host.clone())
+        c.server_name = init_srv
+    }
+    loop {
+        if c.server_name.is_empty() || list_contains_ci(tried.view_of(), c.server_name) {
+            if !cfg.failover_on_unexpected_server_disconnect {
+                return false
+            }
+            let .Some(fb) = next_failover_backend(cfg, c.host, c.server_name, tried.view_of()) else {
+                return false
+            }
+            c.server_name = fb
+            c.config_backend_done = false
+            c.telemetry_sent = false
+            continue
+        }
+        c.telemetry_sent = false
+        clear_cached_commands(mut c)
+        if start_backend(mut state, mut c, cfg, now_ms) {
+            return true
+        }
+        let failed = c.server_name.clone()
+        if !failed.is_empty() && !list_contains_ci(tried.view_of(), failed) {
+            tried.push(failed)
+        }
+        if !cfg.failover_on_unexpected_server_disconnect {
+            return false
+        }
+        let .Some(fb) = next_failover_backend(cfg, c.host, c.server_name, tried.view_of()) else {
+            return false
+        }
+        c.server_name = fb
+        c.config_backend_done = false
+        c.telemetry_sent = false
+    }
+}
+
+/// Handles an unexpected backend failure while tracking already-tried servers
+/// so multi-backend `try` / forced-host routes never loop.
+pub fn handle_backend_failure_with_tried(
+    mut state: ServerState,
+    mut c: ClientConn,
+    cfg: Config,
+    now_ms: u64,
+    msg: str,
+    mut tried: Vec<str>,
+) needs { std.sys.Poll, std.sys.Net, std.sys.Clock, xb_ossl.Ossl } {
+    if c.closing {
+        detach_backend(mut state, mut c)
+        return
+    }
+    let failed_srv = c.server_name.clone()
+    let was_client_done = c.config_client_done
+    detach_backend(mut state, mut c)
+    if !failed_srv.is_empty() && !list_contains_ci(tried.view_of(), failed_srv) {
+        tried.push(failed_srv.clone())
+    }
+    let prefer_restart_limbo = should_prefer_restart_limbo(c, cfg, failed_srv)
+    let allow_failover = !prefer_restart_limbo && cfg.failover_on_unexpected_server_disconnect && !is_silent_client_drop(msg)
+    if allow_failover && (c.phase == Phase.Config || c.phase == Phase.Play) {
+        let needs_reconfig = (c.phase == Phase.Play && c.play_entered)
+            || (c.phase == Phase.Config && was_client_done)
+        if needs_reconfig && c.proto >= 764 {
+            if next_failover_backend(cfg, c.host, failed_srv.clone(), tried.view_of()) is .Some(fb) {
+                if c.phase == Phase.Config {
+                    if !clear_resource_packs_if_needed(state, mut c) {
+                        c.closing = true
+                        return
+                    }
+                    c.phase = Phase.Play
+                } else {
+                    let _ = close_s2c_bundle_if_open(state, mut c)
+                }
+                let notice = "$failed_srv disconnected ($msg). Moving you to $fb..."
+                let _ = send_system_chat_mapped(state, mut c, notice)
+                if request_switch(mut state, mut c, cfg, fb, now_ms) {
+                    return
+                }
+                if c.closing {
+                    return
+                }
+            }
+        } else if next_failover_backend(cfg, c.host, failed_srv.clone(), tried.view_of()) is .Some(fb) {
+            if c.phase == Phase.Config {
+                let _ = clear_resource_packs_if_needed(state, mut c)
+            }
+            c.server_name = fb
+            c.config_backend_done = false
+            c.telemetry_sent = false
+            if start_backend_with_failover(mut state, mut c, cfg, now_ms, mut tried) {
+                return
+            }
+        }
+    }
+    begin_reconnect_or_disconnect(mut state, mut c, cfg, now_ms, msg)
+}
+
+pub fn handle_backend_failure(mut state: ServerState, mut c: ClientConn, cfg: Config, now_ms: u64, msg: str) needs { std.sys.Poll, std.sys.Net, std.sys.Clock, xb_ossl.Ossl } {
+    let tried: Vec<str> = []
+    handle_backend_failure_with_tried(mut state, mut c, cfg, now_ms, msg, mut tried)
+}
+
+pub fn retry_backend_if_due(mut state: ServerState, mut c: ClientConn, cfg: Config, now_ms: u64) -> bool needs { std.sys.Poll, std.sys.Net, std.sys.Clock, xb_ossl.Ossl } {
+    restart_limbo_tick(mut state, mut c, cfg, now_ms)
+}
+
+pub fn on_backend_ready(mut state: ServerState, mut c: ClientConn, cfg: Config, rt: SharedRuntime, now_ms: u64) needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Stdio, xb_ossl.Ossl, std.os.Libc } {
+    sync_restart_policy(state, mut c, cfg)
+    if c.phase == Phase.Play && c.proto < 764 {
+        enter_play(mut state, mut c, cfg, rt, now_ms)
+        process_backend_frames(mut state, mut c, cfg, rt, now_ms)
+        flush_pending_c2s(mut state, mut c, cfg, rt, now_ms)
+        return
+    }
+    if c.phase == Phase.Config {
+        if c.backend_proto < 764 {
+            // Synthetic config: backend Play packets stay buffered until client FinishConfiguration.
+            return
+        }
+        process_backend_frames(mut state, mut c, cfg, rt, now_ms)
+        flush_pending_c2s(mut state, mut c, cfg, rt, now_ms)
+        return
+    }
+    if c.phase == Phase.Play {
+        maybe_send_client_meta(mut state, mut c, cfg)
+        process_backend_frames(mut state, mut c, cfg, rt, now_ms)
+        flush_pending_c2s(mut state, mut c, cfg, rt, now_ms)
+    }
+}
+
+pub fn flush_pending_c2s(mut state: ServerState, mut c: ClientConn, cfg: Config, rt: SharedRuntime, now_ms: u64) needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Stdio, xb_ossl.Ossl, std.os.Libc } {
+    if c.pending_c2s.len() == 0 {
+        return
+    }
+    let pending = c.pending_c2s.clone()
+    c.pending_c2s.clear()
+    for i in 0..pending.len() {
+        if c.closing {
+            break
+        }
+        handle_client_payload(mut state, mut c, cfg, rt, pending[i].clone(), now_ms)
+    }
+}
+
+priv fn flush_and_rearm_client(mut state: ServerState, mut c: ClientConn) needs { std.sys.Poll, std.sys.Net } {
+    if c.fd < 0 {
+        return
+    }
+    if c.outbox.len() > 0u64 {
+        if !flush_outbox(c.fd, mut c.outbox) {
+            c.closing = true
+        }
+    }
+    let _ = watch_token(mut state.poll, c.fd, c.fd.to_u64() + 1u64, client_interest(c))
+}
+
+priv fn rearm_dirty_client_polls(mut state: ServerState) needs { std.sys.Poll } {
+    let keys: Vec<i32> = Vec.with_capacity(state.conns.len())
+    let all = state.conns.keys_view()
+    for i in 0..all.len() {
+        keys.push(all[i])
+    }
+    for i in 0..keys.len() {
+        let fd = keys[i]
+        let held = state.conns.remove(fd)
+        let .Some(conn_val) = held else { continue }
+        let viewer = conn_val
+        if fd >= 0 && viewer.fd >= 0 && (viewer.closing || viewer.outbox.len() > 0u64) {
+            let _ = watch_token(mut state.poll, fd, fd.to_u64() + 1u64, client_interest(viewer))
+        }
+        state.conns.insert(fd, move viewer)
+    }
+}
+
+pub fn request_switch(mut state: ServerState, mut c: ClientConn, cfg: Config, target: str, now_ms: u64) -> bool needs { std.sys.Poll, std.sys.Net, std.sys.Clock, xb_ossl.Ossl } {
+    let trimmed = target.trim().clone()
+    let actual = ""
+    if cfg.backends.lookup(trimmed.clone()) is .Some(_) {
+        actual = trimmed.clone()
+    } else if cfg.backends.lookup(std.text.ascii_lower_str(trimmed.clone())) is .Some(_) {
+        actual = std.text.ascii_lower_str(trimmed.clone())
+    } else if !trimmed.is_empty() {
+        let keys = cfg.backends.keys_view()
+        for i in 0u64..keys.len() {
+            let k = keys[i]
+            if std.text.eq_ignore_ascii_case(k.trim(), trimmed) {
+                actual = k.clone()
+                break
+            }
+        }
+    }
+    if actual.is_empty() {
+        let _ = send_system_chat_mapped(state, mut c, "Unknown server: $trimmed")
+        flush_and_rearm_client(mut state, mut c)
+        return false
+    }
+    if std.text.eq_ignore_ascii_case(actual.clone(), c.server_name.trim().clone()) {
+        let _ = send_system_chat_mapped(state, mut c, "You are already connected to $actual.")
+        flush_and_rearm_client(mut state, mut c)
+        return true
+    }
+    if c.restart_phase == RestartLimboPhase.InPlay {
+        let _ = rl_clear_ui(state.maps, mut c)
+    }
+    reset_restart_limbo_state(mut state, mut c)
+    if c.proto >= 764 {
+        let start_opt = canon_to_raw_id(state, 2u8, true, c.proto, CANON_PLAY_S2C_START_CONFIGURATION)
+        let .Some(start_id) = start_opt else {
+            let _ = send_system_chat_mapped(state, mut c, "Server switching is unavailable on this protocol.")
+            flush_and_rearm_client(mut state, mut c)
+            return false
+        }
+        if !close_s2c_bundle_if_open(state, mut c) {
+            c.closing = true
+            return false
+        }
+        if !clear_resource_packs_if_needed(state, mut c) {
+            c.closing = true
+            return false
+        }
+        let empty: Vec<u8> = Vec.new()
+        if !send_packet_to_client(mut c, start_id, empty.view_of()) {
+            c.closing = true
+            return false
+        }
+        c.awaiting_config_ack = true
+        c.pending_server = actual
+        c.pending_c2s.clear()
+        detach_backend(mut state, mut c)
+        state.metrics.server_switches += 1u64
+        let _ = watch_token(mut state.poll, c.fd, c.fd.to_u64() + 1, client_interest(c))
+        return true
+    }
+    if !close_s2c_bundle_if_open(state, mut c) {
+        c.closing = true
+        return false
+    }
+    let _ = clear_resource_packs_if_needed(state, mut c)
+    detach_backend(mut state, mut c)
+    c.server_name = actual
+    c.pending_c2s.clear()
+    c.config_client_done = false
+    c.config_backend_done = false
+    c.telemetry_sent = false
+    let tried: Vec<str> = []
+    if !start_backend_with_failover(mut state, mut c, cfg, now_ms, mut tried) {
+        begin_reconnect_or_disconnect(mut state, mut c, cfg, now_ms, "Could not connect to the target server.")
+        if c.outbox.len() > 0 {
+            let _ = flush_outbox(c.fd, mut c.outbox)
+        }
+        let _ = watch_token(mut state.poll, c.fd, c.fd.to_u64() + 1, client_interest(c))
+        return false
+    }
+    state.metrics.server_switches += 1u64
+    let _ = watch_token(mut state.poll, c.fd, c.fd.to_u64() + 1, client_interest(c))
+    true
+}
+
+pub fn switch_player(mut state: ServerState, name: str, target: str, cfg: Config, now_ms: u64) -> bool needs { std.sys.Poll, std.sys.Net, std.sys.Clock, xb_ossl.Ossl } {
+    let fd_opt = find_client_by_name(state, name)
+    let .Some(fd) = fd_opt else { return false }
+    let held = state.conns.remove(fd)
+    let .Some(conn_val) = held else { return false }
+    let other = conn_val
+    let ok = request_switch(mut state, mut other, cfg, target, now_ms)
+    state.conns.insert(fd, move other)
+    ok
+}
+
+pub fn send_system_chat_to_player(mut state: ServerState, fd: i32, message: str) -> bool needs { std.sys.Poll, std.sys.Net, xb_ossl.Ossl } {
+    let held = state.conns.remove(fd)
+    let .Some(conn_val) = held else { return false }
+    let other = conn_val
+    let ok = if other.phase == Phase.Play && !other.closing {
+        let sent = send_system_chat_mapped(state, mut other, message)
+        if other.outbox.len() > 0 {
+            let _ = flush_outbox(fd, mut other.outbox)
+        }
+        let _ = watch_token(mut state.poll, fd, fd.to_u64() + 1, client_interest(other))
+        sent
+    } else {
+        false
+    }
+    state.conns.insert(fd, move other)
+    ok
+}
+
+pub fn handle_client_play(mut state: ServerState, mut c: ClientConn, cfg: Config, rt: SharedRuntime, payload: Vec<u8>, now_ms: u64) needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Stdio, xb_ossl.Ossl, std.os.Libc } {
+    let .Some((id, at)) = packet_id_of(payload.view_of()) else {
+        c.closing = true
+        return
+    }
+    let body = payload[at..payload.len()]
+    if c.awaiting_config_ack {
+        if packet_is(state, 2u8, false, c.proto, id, CANON_PLAY_C2S_CONFIGURATION_ACK) {
+            c.awaiting_config_ack = false
+            c.phase = Phase.Config
+            c.config_client_done = false
+            c.config_backend_done = false
+            c.pending_c2s.clear()
+            clear_cached_commands(mut c)
+            if !clear_resource_packs_if_needed(state, mut c) {
+                c.closing = true
+                return
+            }
+            sync_restart_policy(state, mut c, cfg)
+            if c.restart_phase == RestartLimboPhase.AwaitEnterConfigAck {
+                if !restart_limbo_enter_config(mut state, mut c, cfg, now_ms) {
+                    let _ = send_disconnect_mapped(state, mut c, "Could not enter restart limbo.")
+                }
+                return
+            }
+            if c.restart_phase == RestartLimboPhase.AwaitExitConfigAck {
+                let exit_target = if c.pending_server.len() > 0 {
+                    c.pending_server.clone()
+                } else {
+                    c.restart_target.clone()
+                }
+                c.pending_server = ""
+                c.restart_phase = RestartLimboPhase.None
+                close_restart_probe(mut c)
+                if exit_target.len() > 0 {
+                    c.server_name = exit_target
+                }
+                c.telemetry_sent = false
+                if !start_backend(mut state, mut c, cfg, now_ms) {
+                    if c.reconnecting && now_ms < c.reconnect_deadline_ms {
+                        if !restart_limbo_enter_config(mut state, mut c, cfg, now_ms) {
+                            let _ = send_disconnect_mapped(state, mut c, "Could not enter restart limbo.")
+                        }
+                    } else {
+                        begin_reconnect_or_disconnect(mut state, mut c, cfg, now_ms, "Could not connect to the target server.")
+                    }
+                } else if c.backend_proto < 764 {
+                    c.config_backend_done = true
+                    let .Some(finish_id) = config_finish_send_id(state, c.proto) else {
+                        c.closing = true
+                        return
+                    }
+                    let empty: Vec<u8> = Vec.new()
+                    if !send_packet_to_client(mut c, finish_id, empty.view_of()) {
+                        c.closing = true
+                    }
+                }
+                return
+            }
+            let target = c.pending_server.clone()
+            if target.len() > 0 {
+                c.server_name = target
+                c.pending_server = ""
+            }
+            c.telemetry_sent = false
+            let tried: Vec<str> = []
+            if !start_backend_with_failover(mut state, mut c, cfg, now_ms, mut tried) {
+                if cfg.limbo_enabled && cfg.limbo_reconnect {
+                    begin_reconnect(mut state, mut c, cfg, now_ms)
+                } else {
+                    let _ = send_disconnect_mapped(state, mut c, "Could not connect to the target server.")
+                }
+            } else if c.backend_proto < 764 {
+                c.config_backend_done = true
+                let .Some(finish_id) = config_finish_send_id(state, c.proto) else {
+                    c.closing = true
+                    return
+                }
+                let empty: Vec<u8> = Vec.new()
+                if !send_packet_to_client(mut c, finish_id, empty.view_of()) {
+                    c.closing = true
+                }
+            }
+        }
+        return
+    }
+    if c.reconnecting && c.restart_phase == RestartLimboPhase.InPlay {
+        sync_restart_policy(state, mut c, cfg)
+        if !restart_limbo_play_frame(mut state, mut c, cfg, id, body, now_ms) {
+            c.closing = true
+        }
+        return
+    }
+    if c.backend_fd <= 0 || c.backend_phase != BackendPhase.Play {
+        if c.reconnecting || c.backend_fd <= 0 {
+            return
+        }
+        if c.pending_c2s.len() < 512u64 {
+            c.pending_c2s.push(payload.clone())
+        } else {
+            c.closing = true
+        }
+        return
+    }
+    if cfg.bans_enabled && packet_is(state, 2u8, false, c.proto, id, CANON_PLAY_C2S_CHAT) {
+        let now_wall = wall_now_ms()
+        if check_mute_shared(rt, c.username, now_wall) is .Some(rec) {
+            state.metrics.mutes_messages_blocked += 1u64
+            let _ = send_system_chat_mapped(state, mut c, xb_proxy_addons.format_mute_notice(rec, now_wall))
+            return
+        }
+    }
+    if packet_is(state, 2u8, false, c.proto, id, CANON_PLAY_C2S_CHAT_COMMAND)
+        || packet_is(state, 2u8, false, c.proto, id, CANON_PLAY_C2S_CHAT_COMMAND_SIGNED)
+    {
+        let .Some((command, _)) = read_string(body, 0, 32767) else {
+            let _ = send_system_chat_mapped(state, mut c, "Invalid command.")
+            return
+        }
+        let words = split_cmd_words(command)
+        let root_raw = if words.len() > 0 { words[0].clone() } else { "" }
+        let root_lower = std.text.ascii_lower_str(root_raw)
+        if login_enabled(cfg) && login_play_command(mut state, mut c, cfg, rt, root_lower, words.view_of()) {
+            return
+        }
+        let root = xb_proxy_addons.strip_command_namespace(root_raw)
+        if root == "hub" || root == "lobby" {
+            if hub_switch_target_for_host(cfg, c.host, c.server_name) is .Some(target) {
+                if command_blocked_by_plhide(state, cfg, c.username, command) {
+                    let _ = send_system_chat_mapped(state, mut c, "Unknown or incomplete command.")
+                    return
+                }
+                let allowed = state.perms.has_command_permission(c.username, root)
+                if !allowed {
+                    let _ = send_proxy_formatted_chat(state, mut c, proxy_hub_denied_text())
+                    return
+                }
+                let can_switch = c.proto < 764 || (canon_to_raw_id(state, 2u8, true, c.proto, CANON_PLAY_S2C_START_CONFIGURATION) is .Some(_))
+                if can_switch {
+                    let _ = send_proxy_formatted_chat(state, mut c, proxy_hub_switch_text(target))
+                }
+                let _ = request_switch(mut state, mut c, cfg, target, now_ms)
+                return
+            }
+            // Single backend, already at hub (case-insensitive), or no usable target:
+            // fall through to the current backend.
+        } else if is_active_proxy_command(cfg, c.host, c.server_name, root) {
+            if command_blocked_by_plhide(state, cfg, c.username, command) {
+                let _ = send_system_chat_mapped(state, mut c, "Unknown or incomplete command.")
+                return
+            }
+            let allowed = state.perms.has_command_permission(c.username, root)
+            if !allowed {
+                let _ = send_proxy_formatted_chat(state, mut c, proxy_command_denied_text(root))
+                return
+            }
+            let norm_command = strip_namespace_prefix_in_line(command, root)
+            let ctx = xb_proxy_addons.CommandContext {
+                sender: c.username.clone(),
+                is_console: false,
+                current_server: c.server_name.clone(),
+                servers: server_names(cfg),
+                players: all_online_player_names(rt),
+                via_min: cfg.via_min_protocol,
+                via_max: cfg.via_max_protocol,
+            }
+            let res = xb_proxy_addons.dispatch(norm_command, ctx)
+            if res.reload {
+                if c.closing || c.fd < 0 || c.username.trim().is_empty() || !client_reload_allowed(state.perms, c.username) {
+                    let _ = send_proxy_formatted_chat(state, mut c, proxy_command_denied_text(root))
+                    return
+                }
+                proxy_reload_requested(mut state, c.fd, c.username)
+                return
+            }
+            let mod_ok = true
+            let suppress_notify = false
+            let kick_ip_addr = ""
+            let kick_msg = res.kick_reason.clone()
+            let notify_msg = res.notify_target_msg.clone()
+            let replies = res.reply
+            if res.mod_action.len() > 0 {
+                let target_ip = find_online_player_ip(rt, res.mod_target)
+                let outcome = apply_moderation_shared(rt, res.mod_action, res.mod_target, res.mod_duration_ms, res.mod_reason, c.username, target_ip, wall_now_ms())
+                mod_ok = outcome.ok
+                suppress_notify = outcome.suppress_notify
+                kick_ip_addr = outcome.kick_ip
+                if outcome.disconnect_msg.len() > 0 {
+                    kick_msg = outcome.disconnect_msg
+                }
+                if outcome.target_notice.len() > 0 {
+                    notify_msg = outcome.target_notice
+                }
+                if outcome.reply_override.len() > 0 {
+                    replies = outcome.reply_override
+                }
+            }
+            let is_send = res.send_target.len() > 0 && res.send_server.len() > 0
+            if !is_send && !res.show_status {
+                for i in 0..replies.len() {
+                    let _ = send_system_chat_mapped(state, mut c, replies[i])
+                }
+            }
+            if res.show_status {
+                let _ = send_system_chat_mapped(state, mut c, proxy_runtime_status(state, cfg, rt, now_ms))
+            }
+            if !suppress_notify && res.staff_notify_msg.len() > 0 && res.staff_notify_perm.len() > 0 {
+                log_console_line(res.staff_notify_msg)
+                if state.perms.has_notify_permission(c.username, res.staff_notify_perm) {
+                    let _ = send_system_chat_mapped(state, mut c, res.staff_notify_msg)
+                }
+                notify_staff(mut state, res.staff_notify_perm, res.staff_notify_msg)
+                publish_peer_action(rt, .NotifyStaff { perm: res.staff_notify_perm.clone(), message: res.staff_notify_msg.clone() })
+            }
+            if mod_ok && kick_ip_addr.len() > 0 {
+                if !c.closing && c.peer_ip.trim() == kick_ip_addr.trim() {
+                    let _ = send_disconnect_mapped(state, mut c, kick_msg)
+                }
+                let _ = kick_ip(mut state, kick_ip_addr, kick_msg)
+                publish_peer_action(rt, .KickIp { ip: kick_ip_addr.clone(), reason: kick_msg.clone() })
+            }
+            if mod_ok && res.kick_target.len() > 0 {
+                if !c.closing && std.text.eq_ignore_ascii_case(c.username, res.kick_target) {
+                    let _ = send_disconnect_mapped(state, mut c, kick_msg)
+                }
+                let _ = kick_player(mut state, res.kick_target, kick_msg)
+                publish_peer_action(rt, .KickPlayer { target: res.kick_target.clone(), reason: kick_msg.clone() })
+            }
+            if mod_ok && res.notify_target.len() > 0 && notify_msg.len() > 0 {
+                if !c.closing && std.text.eq_ignore_ascii_case(c.username, res.notify_target) {
+                    let _ = send_system_chat_mapped(state, mut c, notify_msg)
+                }
+                let _ = notify_player_by_name(mut state, res.notify_target, notify_msg)
+                publish_peer_action(rt, .NotifyPlayer { target: res.notify_target.clone(), message: notify_msg.clone() })
+            }
+            if is_send {
+                let lower_sel = std.text.ascii_lower_str(res.send_target.clone())
+                let origin_srv = c.server_name.clone()
+                let switch_self = false
+                let switched = 0u64
+                if lower_sel == "all" {
+                    switch_self = !c.closing && c.phase == Phase.Play && !std.text.eq_ignore_ascii_case(origin_srv.clone(), res.send_server.clone())
+                    switched = send_matching_conns(mut state, cfg, res.send_server, "", true, now_ms)
+                    if switch_self {
+                        switched += 1
+                    }
+                } else if lower_sel == "current" {
+                    switch_self = !c.closing && c.phase == Phase.Play && !std.text.eq_ignore_ascii_case(origin_srv.clone(), res.send_server.clone())
+                    switched = send_matching_conns(mut state, cfg, res.send_server, origin_srv, false, now_ms)
+                    if switch_self {
+                        switched += 1
+                    }
+                } else if std.text.eq_ignore_ascii_case(c.username.clone(), res.send_target.clone()) {
+                    switch_self = !c.closing && c.phase == Phase.Play
+                    if switch_self {
+                        switched = 1
+                    }
+                } else if switch_player(mut state, res.send_target, res.send_server, cfg, now_ms) {
+                    switched = 1
+                }
+                let _ = send_system_chat_mapped(state, mut c, "Sending $switched player(s) to ${res.send_server}.")
+                if switch_self {
+                    let _ = request_switch(mut state, mut c, cfg, res.send_server, now_ms)
+                }
+            }
+            if res.switch_target.len() > 0 {
+                let _ = request_switch(mut state, mut c, cfg, res.switch_target, now_ms)
+            }
+            if res.refresh_skin {
+                let is_explicit_set = words.len() >= 2u64 && std.text.eq_ignore_ascii_case(words[1u64], "set")
+                if c.closing || c.fd < 0 || c.username.trim().is_empty() || !xb_proxy_addons.can_use_skin_action(state.perms, c.username, false, res.skin_op, res.skin_target, is_explicit_set) {
+                    let _ = send_proxy_formatted_chat(state, mut c, proxy_command_denied_text(root))
+                    return
+                }
+                let msg = apply_skin_command(mut state, cfg, c.username, res.skin_op, res.skin_target, res.skin_value, now_ms)
+                rearm_dirty_client_polls(mut state)
+                if !msg.is_empty() {
+                    let _ = send_system_chat_mapped(state, mut c, msg)
+                }
+            }
+            if res.broadcast.len() > 0 {
+                let alert_msg = format_alert_message(cfg, res.broadcast)
+                broadcast_chat_except(mut state, c.fd, alert_msg)
+                if !c.closing && c.phase == Phase.Play {
+                    let _ = send_system_chat_mapped(state, mut c, alert_msg)
+                }
+                publish_peer_action(rt, .Broadcast { message: alert_msg.clone() })
+            }
+            return
+        }
+        if command_blocked_by_plhide(state, cfg, c.username, command) {
+            let _ = send_system_chat_mapped(state, mut c, "Unknown or incomplete command.")
+            return
+        }
+    }
+    if packet_is(state, 2u8, false, c.proto, id, CANON_PLAY_C2S_COMMAND_SUGGESTION) {
+        let .Some((tx_id, p1)) = read_varint(body, 0) else { return }
+        let .Some((text, _)) = read_string(body, p1, 32767) else { return }
+        let online_for_sugg: Vec<str> = if suggestion_needs_players(state.perms, cfg, c.host, c.server_name, c.username, text) {
+            all_online_player_names(rt)
+        } else {
+            []
+        }
+        let sugg_opt = complete_proxy_command_for(state.perms, cfg, c.host, c.server_name, c.username, online_for_sugg.view_of(), text)
+        match move sugg_opt {
+            .Some(res) => {
+                let sugg_list = res.2
+                let _ = send_command_suggestions(state, mut c, tx_id, res.0, res.1, sugg_list.view_of())
+                return
+            },
+            .None => {},
+        }
+        if command_blocked_by_plhide(state, cfg, c.username, text) {
+            let _ = send_command_suggestions(state, mut c, tx_id, utf16_len(text), 0, [])
+            return
+        }
+    }
+    if packet_is(state, 2u8, false, c.proto, id, CANON_PLAY_C2S_CUSTOM_PAYLOAD) {
+        let eff_ch = effective_tcp_info_channel(cfg.telemetry_channel)
+        match inspect_c2s_custom_payload(body, eff_ch) {
+            .DropSpoofedTcpInfo => {
+                state.metrics.spoofed_tcp_info_dropped += 1u64
+                return
+            },
+            .Drop => return,
+            .Allow => {},
+        }
+    }
+    if cfg.strip_chat_signing {
+        if packet_is(state, 2u8, false, c.proto, id, CANON_PLAY_C2S_CHAT_SESSION_UPDATE)
+            || packet_is(state, 2u8, false, c.proto, id, CANON_PLAY_C2S_CHAT_ACK)
+        {
+            return
+        }
+        if packet_is(state, 2u8, false, c.proto, id, CANON_PLAY_C2S_CHAT_COMMAND_SIGNED) && c.backend_proto >= 766 {
+            let unsigned_opt = signed_command_to_unsigned_body(body)
+            if unsigned_opt is .Some(unsigned) {
+                let cmd_id_opt = canon_to_raw_id(state, 2u8, false, c.proto, CANON_PLAY_C2S_CHAT_COMMAND)
+                if cmd_id_opt is .Some(cid) {
+                    let np = std.bytes.Bytes.with_capacity(unsigned.len() + 8)
+                    write_varint(mut np, cid)
+                    np.push_bytes(unsigned.view_of())
+                    let pv = std.bytes.Bytes.into_vec(move np)
+                    if !apply_client_translate(mut state, mut c, cfg, false, 2u8, pv.view_of()) {
+                        let _ = send_disconnect_mapped(state, mut c, "Cross-version translation failed.")
+                        return
+                    }
+                    if !flush_backend_pending(mut state, mut c) {
+                        c.closing = true
+                    }
+                    return
+                }
+            }
+        }
+        if packet_is(state, 2u8, false, c.proto, id, CANON_PLAY_C2S_CHAT) {
+            let stripped_opt = strip_serverbound_chat(body, c.proto)
+            if stripped_opt is .Some(stripped) {
+                let np = std.bytes.Bytes.with_capacity(stripped.len() + 8)
+                write_varint(mut np, id)
+                np.push_bytes(stripped.view_of())
+                let pv = std.bytes.Bytes.into_vec(move np)
+                if !apply_client_translate(mut state, mut c, cfg, false, 2u8, pv.view_of()) {
+                    let _ = send_disconnect_mapped(state, mut c, "Cross-version translation failed.")
+                    return
+                }
+                if !flush_backend_pending(mut state, mut c) {
+                    c.closing = true
+                }
+                return
+            }
+        }
+    }
+    if !apply_client_translate(mut state, mut c, cfg, false, 2u8, payload.view_of()) {
+        let _ = send_disconnect_mapped(state, mut c, "Cross-version translation failed.")
+        return
+    }
+    if !flush_backend_pending(mut state, mut c) {
+        c.closing = true
+    }
+}
+
+pub fn process_backend_frames(mut state: ServerState, mut c: ClientConn, cfg: Config, rt: SharedRuntime, now_ms: u64) needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Stdio, xb_ossl.Ossl, std.os.Libc } {
+    loop {
+        let frame = take_frame(mut c.backend_inbox, c.backend_compression)
+        let .Some(payload) = frame else { break }
+        if payload.len() == 0 {
+            let _ = send_disconnect_mapped(state, mut c, "Backend sent an invalid frame.")
+            break
+        }
+        handle_backend_payload(mut state, mut c, cfg, rt, payload, now_ms)
+        if c.closing {
+            break
+        }
+    }
+}
+
+priv fn can_apply_vanish_report(c: ClientConn) -> bool {
+    if c.closing || !c.hub_registered || c.reconnecting || c.awaiting_config_ack {
+        return false
+    }
+    if c.phase != Phase.Play && !(c.phase == Phase.Config && c.config_backend_done) {
+        return false
+    }
+    if c.backend_fd <= 0 || c.backend_phase != BackendPhase.Play {
+        return false
+    }
+    if !c.auth.prompt.is_empty() {
+        return false
+    }
+    if c.auth.connection != 0u64 && !c.auth.admitted {
+        return false
+    }
+    if c.auth.token != 0u64 && !c.auth.admitted {
+        return false
+    }
+    c.uuid.len() == 16u64
+}
+
+priv fn apply_backend_vanish_report(rt: SharedRuntime, c: ClientConn, channel: str, data: [u8]) -> bool {
+    if channel != VANISH_CHANNEL || !can_apply_vanish_report(c) {
+        return false
+    }
+    let .Some(vanished) = parse_vanish_report(data, c.uuid.view_of()) else {
+        return false
+    }
+    set_play_presence_vanished(rt, c, vanished)
+}
+
+pub fn handle_backend_payload(mut state: ServerState, mut c: ClientConn, cfg: Config, rt: SharedRuntime, payload: Vec<u8>, now_ms: u64) needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Stdio, xb_ossl.Ossl, std.os.Libc } {
+    let .Some((id, at)) = packet_id_of(payload.view_of()) else {
+        let _ = send_disconnect_mapped(state, mut c, "Backend sent an invalid packet.")
+        return
+    }
+    let body = payload[at..payload.len()]
+    let in_config = (c.phase == Phase.Config && !c.config_backend_done) || (c.backend_phase == BackendPhase.Config && c.proto < 764)
+    if in_config {
+        let is_cfg_disc = packet_is(state, 1u8, true, c.backend_proto, id, CONFIG_S2C_DISCONNECT_CANON)
+        if is_cfg_disc {
+            sync_restart_policy(state, mut c, cfg)
+            let disc_reason = extract_disconnect_reason(body, c.backend_proto)
+            let empty_tried: Vec<str> = []
+            let can_catch = should_prefer_restart_limbo(c, cfg, c.server_name)
+                || (cfg.failover_on_unexpected_server_disconnect && !c.reconnecting && next_failover_backend(cfg, c.host, c.server_name, empty_tried.view_of()) is .Some(_))
+            if !is_silent_client_drop(disc_reason) && is_restart_disconnect_reason(disc_reason) && can_catch {
+                let tried: Vec<str> = []
+                handle_backend_failure_with_tried(mut state, mut c, cfg, now_ms, disc_reason, mut tried)
+                return
+            }
+        }
+        if c.backend_phase == BackendPhase.Config && is_config_finish(state, true, c.backend_proto, id) {
+            c.config_backend_done = true
+            c.backend_phase = BackendPhase.Play
+        }
+        let out_before = c.outbox.len()
+        if !apply_client_translate(mut state, mut c, cfg, true, 1u8, payload.view_of()) {
+            let reason = if is_cfg_disc {
+                extract_disconnect_reason(body, c.backend_proto)
+            } else {
+                "Cross-version translation failed."
+            }
+            let _ = send_disconnect_mapped(state, mut c, reason)
+            if is_cfg_disc {
+                detach_backend(mut state, mut c)
+            }
+            return
+        }
+        if is_cfg_disc {
+            if c.outbox.len() == out_before {
+                let _ = send_disconnect_mapped(state, mut c, extract_disconnect_reason(body, c.backend_proto))
+            }
+            c.closing = true
+            detach_backend(mut state, mut c)
+            return
+        }
+        if !flush_backend_pending(mut state, mut c) {
+            c.closing = true
+            return
+        }
+        if c.phase == Phase.Config && c.config_client_done && c.config_backend_done {
+            enter_play(mut state, mut c, cfg, rt, now_ms)
+            flush_pending_c2s(mut state, mut c, cfg, rt, now_ms)
+        } else if c.phase == Phase.Play && c.backend_phase == BackendPhase.Play {
+            flush_pending_c2s(mut state, mut c, cfg, rt, now_ms)
+        }
+        return
+    }
+    if c.phase == Phase.Play || (c.phase == Phase.Config && c.config_backend_done) {
+        if packet_is(state, 2u8, true, c.backend_proto, id, CANON_PLAY_S2C_DISCONNECT) {
+            sync_restart_policy(state, mut c, cfg)
+            let orig_reason = extract_disconnect_reason(body, c.backend_proto)
+            let empty_tried: Vec<str> = []
+            let has_limbo = cfg.limbo_enabled && cfg.limbo_reconnect && c.username.len() > 0
+            let has_failover = cfg.failover_on_unexpected_server_disconnect && !c.reconnecting && next_failover_backend(cfg, c.host, c.server_name, empty_tried.view_of()) is .Some(_)
+            if !is_silent_client_drop(orig_reason) && is_restart_disconnect_reason(orig_reason) && (has_limbo || has_failover || c.reconnecting) {
+                let tried: Vec<str> = []
+                handle_backend_failure_with_tried(mut state, mut c, cfg, now_ms, orig_reason, mut tried)
+                return
+            }
+            if c.phase == Phase.Config && c.proto >= 764 {
+                let _ = send_disconnect_mapped(state, mut c, orig_reason)
+            } else if c.proto == c.backend_proto {
+                if send_payload_to_client(mut c, payload.view_of()) {
+                    state.metrics.packets_passthrough += 1u64
+                    state.metrics.packets_backend_to_client += 1
+                    state.metrics.bytes_backend_to_client += payload.len()
+                } else {
+                    let _ = send_disconnect_mapped(state, mut c, orig_reason)
+                }
+            } else {
+                let forwarded = false
+                if apply_via_translate(state, mut c, true, 2u8, payload.view_of()) is .Some(out) {
+                    if out.len() > 0 {
+                        state.metrics.packets_translated += 1u64
+                        forwarded = true
+                        for i in 0..out.len() {
+                            if !send_payload_to_client(mut c, out[i].view_of()) {
+                                forwarded = false
+                                break
+                            }
+                            state.metrics.packets_backend_to_client += 1
+                            state.metrics.bytes_backend_to_client += out[i].len()
+                        }
+                    }
+                }
+                if !forwarded {
+                    let _ = send_disconnect_mapped(state, mut c, orig_reason)
+                }
+            }
+            c.closing = true
+            detach_backend(mut state, mut c)
+            return
+        }
+        if packet_is(state, 2u8, true, c.backend_proto, id, CANON_PLAY_S2C_LOGIN)
+            || packet_is(state, 2u8, true, c.backend_proto, id, CANON_PLAY_S2C_START_CONFIGURATION)
+        {
+            clear_cached_commands(mut c)
+        }
+        if cfg.strip_chat_signing {
+            if packet_is(state, 2u8, true, c.backend_proto, id, CANON_PLAY_S2C_DELETE_CHAT) {
+                return
+            }
+            if packet_is(state, 2u8, true, c.backend_proto, id, CANON_PLAY_S2C_PLAYER_CHAT) {
+                let disguised_opt = player_chat_to_disguised_chat(body, c.backend_proto)
+                if disguised_opt is .Some(disguised) {
+                    if c.proto == c.backend_proto {
+                        let did_opt = canon_to_raw_id(state, 2u8, true, c.proto, CANON_PLAY_S2C_DISGUISED_CHAT)
+                        if did_opt is .Some(did) {
+                            if send_packet_to_client(mut c, did, disguised.view_of()) {
+                                state.metrics.packets_passthrough += 1u64
+                                state.metrics.packets_backend_to_client += 1
+                                state.metrics.bytes_backend_to_client += disguised.len()
+                            }
+                        }
+                    } else {
+                        let bdid_opt = canon_to_raw_id(state, 2u8, true, c.backend_proto, CANON_PLAY_S2C_DISGUISED_CHAT)
+                        if bdid_opt is .Some(bdid) {
+                            let pv = std.bytes.Bytes.with_capacity(disguised.len() + 8)
+                            write_varint(mut pv, bdid)
+                            pv.push_bytes(disguised.view_of())
+                            let pvv = std.bytes.Bytes.into_vec(move pv)
+                            if !apply_client_translate(mut state, mut c, cfg, true, 2u8, pvv.view_of()) {
+                                let _ = send_disconnect_mapped(state, mut c, "Cross-version translation failed.")
+                                return
+                            }
+                        }
+                    }
+                    let ack_id_opt = canon_to_raw_id(state, 2u8, false, c.backend_proto, CANON_PLAY_C2S_CHAT_ACK)
+                    if ack_id_opt is .Some(ack_id) {
+                        let ack = std.bytes.Bytes.with_capacity(4)
+                        write_varint(mut ack, 1)
+                        let _ = send_packet_to_backend(mut c, ack_id, ack.view_of())
+                    }
+                    return
+                }
+            }
+            if packet_is(state, 2u8, true, c.backend_proto, id, CANON_PLAY_S2C_LOGIN) {
+                if c.proto == c.backend_proto && c.backend_proto >= 766 {
+                    let stripped_opt = strip_login_enforces_secure_chat(body)
+                    if stripped_opt is .Some(stripped) {
+                        let np = std.bytes.Bytes.with_capacity(stripped.len() + 8)
+                        write_varint(mut np, id)
+                        np.push_bytes(stripped.view_of())
+                        let pv = std.bytes.Bytes.into_vec(move np)
+                        if !apply_client_translate(mut state, mut c, cfg, true, 2u8, pv.view_of()) {
+                            let _ = send_disconnect_mapped(state, mut c, "Cross-version translation failed.")
+                            return
+                        }
+                        if !flush_backend_pending(mut state, mut c) {
+                            c.closing = true
+                        }
+                        return
+                    }
+                } else if c.proto != c.backend_proto && c.proto >= 766 {
+                    let out_opt = apply_via_translate(state, mut c, true, 2u8, payload.view_of())
+                    let .Some(out) = out_opt else {
+                        let _ = send_disconnect_mapped(state, mut c, "Cross-version translation failed.")
+                        return
+                    }
+                    for i in 0..out.len() {
+                        let piece = out[i].clone()
+                        let send_piece = piece.clone()
+                        if packet_id_of(piece.view_of()) is .Some((cid, cat)) {
+                            if packet_is(state, 2u8, true, c.proto, cid, CANON_PLAY_S2C_LOGIN) {
+                                let stripped_opt = strip_login_enforces_secure_chat(piece[cat..piece.len()])
+                                if stripped_opt is .Some(stripped) {
+                                    let np = std.bytes.Bytes.with_capacity(stripped.len() + 8)
+                                    write_varint(mut np, cid)
+                                    np.push_bytes(stripped.view_of())
+                                    send_piece = std.bytes.Bytes.into_vec(move np)
+                                }
+                            }
+                        }
+                        if !send_payload_to_client(mut c, send_piece.view_of()) {
+                            c.closing = true
+                            return
+                        }
+                        state.metrics.packets_translated += 1u64
+                        state.metrics.packets_backend_to_client += 1
+                        state.metrics.bytes_backend_to_client += send_piece.len()
+                    }
+                    if !flush_backend_pending(mut state, mut c) {
+                        c.closing = true
+                    }
+                    return
+                }
+            }
+        }
+        if packet_is(state, 2u8, true, c.backend_proto, id, CANON_PLAY_S2C_CUSTOM_PAYLOAD) {
+            let .Some((channel, p1)) = read_string(body, 0, 32767) else {
+                return
+            }
+            let data = body[p1..body.len()]
+            if channel == RESTART_LIMBO_CHANNEL {
+                sync_restart_policy(state, mut c, cfg)
+                handle_restart_limbo_plugin_message(mut state, mut c, cfg, data, now_ms)
+                return
+            }
+            if channel == VANISH_CHANNEL || std.text.eq_ignore_ascii_case(channel.trim(), VANISH_CHANNEL) {
+                let _ = apply_backend_vanish_report(rt, c, channel, data)
+                return
+            }
+            if (channel == "bungeecord:main" || channel == "BungeeCord") && cfg.bungee_plugin_message_channel {
+                let _ = handle_bungee_message(mut state, mut c, cfg, channel, data, now_ms)
+                return
+            }
+        }
+        if packet_is(state, 2u8, true, c.backend_proto, id, CANON_PLAY_S2C_COMMANDS) {
+            let out_opt = apply_via_translate(state, mut c, true, 2u8, payload.view_of())
+            let .Some(out) = out_opt else {
+                clear_cached_commands(mut c)
+                let _ = send_disconnect_mapped(state, mut c, "Cross-version translation failed.")
+                return
+            }
+            let bypass = state.plhide.enabled
+            if c.proto == c.backend_proto {
+                state.metrics.packets_passthrough += 1u64
+            } else {
+                state.metrics.packets_translated += 1u64
+            }
+            for i in 0..out.len() {
+                let piece = out[i].clone()
+                let .Some((cid, cat)) = packet_id_of(piece.view_of()) else { continue }
+                let is_cmds = packet_is(state, 2u8, true, c.proto, cid, CANON_PLAY_S2C_COMMANDS)
+                let send_piece = piece.clone()
+                if is_cmds {
+                    let piece_body = piece[cat..piece.len()]
+                    let filtered_opt = filter_commands_body_for(state, cfg, c, piece_body, c.proto, bypass)
+                    if filtered_opt is .Some(filtered) {
+                        let np = std.bytes.Bytes.with_capacity(filtered.len() + 8)
+                        write_varint(mut np, cid)
+                        np.push_bytes(filtered.view_of())
+                        send_piece = std.bytes.Bytes.into_vec(move np)
+                    }
+                }
+                if !send_payload_to_client(mut c, send_piece.view_of()) {
+                    if is_cmds {
+                        clear_cached_commands(mut c)
+                    }
+                    c.closing = true
+                    return
+                }
+                if is_cmds {
+                    record_sent_commands(mut c, piece.view_of(), send_piece.view_of(), state.policy_generation)
+                }
+                state.metrics.packets_backend_to_client += 1
+                state.metrics.bytes_backend_to_client += send_piece.len()
+            }
+            if !flush_backend_pending(mut state, mut c) {
+                c.closing = true
+            }
+            return
+        }
+        if !apply_client_translate(mut state, mut c, cfg, true, 2u8, payload.view_of()) {
+            let _ = send_disconnect_mapped(state, mut c, "Cross-version translation failed.")
+            return
+        }
+        if !flush_backend_pending(mut state, mut c) {
+            c.closing = true
+        }
+        return
+    }
+    let _ = at
+}

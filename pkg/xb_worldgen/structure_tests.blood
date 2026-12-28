@@ -340,3 +340,849 @@ test "structure_strongholds_20260930_biome_snapped_parity" {
         }
     }
 }
+
+test "structure_contracts_seeds_adaptation_gates_and_processors" {
+    // 1. Order-preserving weighted selection matches Rust WeightedSelector.
+    let entries: Vec<WeightedStructureEntry> = [
+        WeightedStructureEntry { structure: "minecraft:a", weight: 1 },
+        WeightedStructureEntry { structure: "minecraft:b", weight: 2 },
+        WeightedStructureEntry { structure: "minecraft:c", weight: 3 },
+        WeightedStructureEntry { structure: "minecraft:d", weight: 4 },
+    ]
+    let order1 = select_weighted_structure_order(entries.clone(), 20260930, 5, -7)
+    let order2 = select_weighted_structure_order(entries, 20260930, 5, -7)
+    assert order1.len() == 4
+    assert order1[0] == order2[0] && order1[1] == order2[1] && order1[2] == order2[2] && order1[3] == order2[3]
+
+    // 2. propagate_structure_references inflates bbox by 12 iff terrain_adaptation != None.
+    let bb = BoundingBox.new(0, 64, 0, 10, 72, 10)
+    let start_adapt = StructureStart264 {
+        structure_id: "minecraft:village_plains",
+        set_id: "minecraft:villages",
+        structure_type: StructureType.Jigsaw,
+        origin_cx: 0,
+        origin_cz: 0,
+        bbox: bb,
+        pieces: [StructurePiece.new_procedural(StructurePieceKind.StrongholdRoom, bb, Rotation.None, 0)],
+        terrain_adaptation: TerrainAdaptation.BeardThin,
+        liquid_settings: LiquidSettings.ApplyWaterlogging,
+    }
+    let start_none = StructureStart264 {
+        structure_id: "minecraft:monument",
+        set_id: "minecraft:ocean_monuments",
+        structure_type: StructureType.OceanMonument,
+        origin_cx: 0,
+        origin_cz: 0,
+        bbox: bb,
+        pieces: [StructurePiece.new_procedural(StructurePieceKind.OceanMonument, bb, Rotation.None, 0)],
+        terrain_adaptation: TerrainAdaptation.None,
+        liquid_settings: LiquidSettings.ApplyWaterlogging,
+    }
+    let refs_adj = propagate_structure_references(-1, 0, [start_adapt, start_none])
+    assert refs_adj.refs.contains("minecraft:village_plains")
+    assert !refs_adj.refs.contains("minecraft:monument")
+
+    // 3. Jigsaw null target name matches any target, non-empty mismatch rejects.
+    assert jigsaw_can_attach(Direction.Down, Direction.South, "minecraft:street", "rollable", Direction.Up, Direction.South, "")
+    assert !jigsaw_can_attach(Direction.North, Direction.Up, "minecraft:a", "aligned", Direction.South, Direction.Up, "minecraft:b")
+
+    // 4. parse_block_state_string parses properties and strips optional NBT suffix.
+    let (ps_name, ps_props) = parse_block_state_string("stone_brick_stairs[facing=east,half=top]{foo:1}")
+    assert ps_name == "minecraft:stone_brick_stairs"
+    assert ps_props.get_cloned("facing") == .Some("east")
+    assert ps_props.get_cloned("half") == .Some("top")
+
+    // 5. Block-state mirror rules (StairBlock.mirror, AnvilBlock, NO_ROTATE_OR_MIRROR_OVERRIDE).
+    let stair_p: Map<str, str> = Map.new()
+    stair_p.insert("facing", "north")
+    stair_p.insert("shape", "outer_left")
+    let stair_m = transform_block_state_props_for_block("minecraft:oak_stairs", stair_p.clone(), Rotation.None, Mirror.LeftRight)
+    assert stair_m.get_cloned("facing") == .Some("south")
+    assert stair_m.get_cloned("shape") == .Some("outer_right")
+    let stair_off = transform_block_state_props_for_block("minecraft:oak_stairs", stair_p, Rotation.None, Mirror.FrontBack)
+    assert stair_off.get_cloned("facing") == .Some("north")
+    assert stair_off.get_cloned("shape") == .Some("outer_left")
+
+    let anvil_p: Map<str, str> = Map.new()
+    anvil_p.insert("facing", "north")
+    let anvil_m = transform_block_state_props_for_block("minecraft:anvil", anvil_p, Rotation.None, Mirror.LeftRight)
+    assert anvil_m.get_cloned("facing") == .Some("north")
+
+    // 6. Processor contracts: JigsawReplacement w/ props + structure_void drop, BlackstoneReplace, AppendLoot, ProtectedBlocks.
+    let rng = xb_rng.WorldgenRandom.new(xb_rng.RandomSource.legacy(1))
+    let jr_res = apply_processors_to_block_full(
+        [StructureProcessorDef.JigsawReplacement],
+        "minecraft:jigsaw",
+        Map.new(),
+        .None,
+        "minecraft:stone_brick_stairs[facing=west,half=bottom]",
+        "minecraft:air",
+        0, 0, 0, 10, 64, 10, 0, 64, 0,
+        true,
+        mut rng,
+    )
+    assert jr_res is .Some(("minecraft:stone_brick_stairs", _, _))
+    let jr_void = apply_processors_to_block_full(
+        [StructureProcessorDef.JigsawReplacement],
+        "minecraft:jigsaw",
+        Map.new(),
+        .None,
+        "minecraft:structure_void",
+        "minecraft:air",
+        0, 0, 0, 10, 64, 10, 0, 64, 0,
+        true,
+        mut rng,
+    )
+    assert jr_void is .None
+    let bs_res = apply_processors_to_block_full(
+        [StructureProcessorDef.BlackstoneReplace],
+        "minecraft:iron_bars",
+        Map.new(),
+        .None,
+        "",
+        "minecraft:air",
+        0, 0, 0, 0, 64, 0, 0, 64, 0,
+        true,
+        mut rng,
+    )
+    assert bs_res is .Some(("minecraft:iron_chain", _, _))
+    let loot_rule = StructureProcessorDef.Rule {
+        rules: [ProcessorRuleDef {
+            input_predicate: BlockPredicateDef.BlockMatch { block: "minecraft:chest" },
+            location_predicate: BlockPredicateDef.AlwaysTrue,
+            position_predicate: PosPredicateDef.AlwaysTrue,
+            output_block: "minecraft:chest",
+            output_props: Map.new(),
+            block_entity_modifier: BlockEntityModifierDef.AppendLoot { loot_table: "minecraft:chests/abandoned_mineshaft" },
+        }],
+    }
+    let loot_res = apply_processors_to_block_full(
+        [loot_rule],
+        "minecraft:chest",
+        Map.new(),
+        .None,
+        "",
+        "minecraft:air",
+        0, 0, 0, 4, 20, 4, 0, 20, 0,
+        true,
+        mut rng,
+    )
+    if loot_res is .Some(("minecraft:chest", _, .Some(nbt))) {
+        assert nbt.get_str("LootTable") == .Some("minecraft:chests/abandoned_mineshaft")
+        assert nbt.get_long("LootTableSeed") is .Some(_)
+    } else {
+        assert false
+    }
+    let prot_res = apply_processors_to_block_full(
+        [StructureProcessorDef.ProtectedBlocks { value: "#minecraft:features_cannot_replace" }],
+        "minecraft:stone",
+        Map.new(),
+        .None,
+        "",
+        "minecraft:reinforced_deepslate",
+        0, 0, 0, 0, -40, 0, 0, -40, 0,
+        true,
+        mut rng,
+    )
+    assert prot_res is .None
+}
+
+test "structure_mineshaft_recursive_expansion_and_bounds" {
+    let any_multi = false
+    let seed: i64 = 1
+    while seed <= 8 {
+        let ms_a = build_mineshaft_start(seed, 0, 0, "minecraft:mineshafts", false)
+        let ms_b = build_mineshaft_start(seed, 0, 0, "minecraft:mineshafts", false)
+        assert ms_a.is_valid()
+        assert ms_a.pieces.len() == ms_b.pieces.len()
+        assert ms_a.bbox == ms_b.bbox
+        assert ms_a.pieces[0].kind == StructurePieceKind.MineshaftRoom
+        let rbb = ms_a.pieces[0].bbox
+        assert rbb.min_x == 2 && rbb.min_z == 2
+        assert rbb.x_span() >= 8 && rbb.x_span() <= 13
+        assert rbb.y_span() >= 5 && rbb.y_span() <= 10
+        assert rbb.z_span() >= 8 && rbb.z_span() <= 13
+        assert ms_a.bbox.min_y >= -64
+        assert ms_a.bbox.max_y <= OVERWORLD_SEA_LEVEL - 10
+        if ms_a.pieces.len() > 4u64 {
+            any_multi = true
+        }
+        for i in 1u64..ms_a.pieces.len() {
+            let pbb = ms_a.pieces[i].bbox
+            assert pbb.min_x >= 2 - 99 && pbb.max_x <= 2 + 99
+            assert pbb.min_z >= 2 - 99 && pbb.max_z <= 2 + 99
+        }
+        seed += 1
+    }
+    assert any_multi
+}
+
+test "structure_parity_jigsaw_rep_block_age_and_ref_order" {
+    let rng = xb_rng.WorldgenRandom.new(xb_rng.RandomSource.legacy(1))
+    // Missing NBT and empty explicit final_state leaves jigsaw unchanged.
+    let jr_keep = apply_processors_to_block_full(
+        [StructureProcessorDef.JigsawReplacement],
+        "minecraft:jigsaw",
+        Map.new(),
+        .None,
+        "",
+        "minecraft:air",
+        0, 0, 0, 10, 64, 10, 0, 64, 0,
+        true,
+        mut rng,
+    )
+    assert jr_keep is .Some(("minecraft:jigsaw", _, .None))
+
+    // Unknown stair shape is preserved by mirror_stair_shape fallback.
+    let odd_stair: Map<str, str> = Map.new()
+    odd_stair.insert("facing", "north")
+    odd_stair.insert("shape", "custom_shape")
+    let odd_out = transform_block_state_props_for_block("minecraft:oak_stairs", odd_stair, Rotation.None, Mirror.LeftRight)
+    assert odd_out.get_cloned("shape") == .Some("custom_shape")
+
+    // BlockAge full stone block matches Rust PLANE_HORIZONTAL [N, E, S, W] and RNG draw order.
+    let found_case = false
+    let sx: i32 = 0
+    while sx < 32 {
+        let probe = xb_rng.WorldgenRandom.new(xb_rng.RandomSource.legacy(xb_rng.block_seed(sx, 64, 0)))
+        if probe.next_float() < 0.5f32 {
+            let want_nm_f = match probe.next_int_bounded(4) { 0 => "north", 1 => "east", 2 => "south", _ => "west" }
+            let want_nm_h = if probe.next_int_bounded(2) == 0 { "top" } else { "bottom" }
+            let _ = probe.next_int_bounded(4)
+            let _ = probe.next_int_bounded(2)
+            let _ = probe.next_float()
+            let pick_idx = probe.next_int_bounded(2)
+            let age_out = apply_processors_to_block_full(
+                [StructureProcessorDef.BlockAge { mossiness: 0.0f32 }],
+                "minecraft:stone_bricks",
+                Map.new(),
+                .None,
+                "",
+                "minecraft:air",
+                0, 0, 0, sx, 64, 0, 0, 64, 0,
+                true,
+                mut rng,
+            )
+            if pick_idx == 0 {
+                assert age_out is .Some(("minecraft:cracked_stone_bricks", _, _))
+            } else {
+                if age_out is .Some(("minecraft:stone_brick_stairs", ap, _)) {
+                    assert ap.get_cloned("facing") == .Some(want_nm_f)
+                    assert ap.get_cloned("half") == .Some(want_nm_h)
+                } else {
+                    assert false
+                }
+            }
+            found_case = true
+            break
+        }
+        sx += 1
+    }
+    assert found_case
+
+    // propagate_structure_references reorders keys using fastutil LongOpenHashSet order (0 key first).
+    let bb = BoundingBox.new(-16, 0, -16, 16, 16, 16)
+    let s0 = StructureStart264 {
+        structure_id: "minecraft:mineshaft",
+        set_id: "minecraft:mineshafts",
+        structure_type: StructureType.Mineshaft,
+        origin_cx: 0,
+        origin_cz: 0,
+        bbox: bb,
+        pieces: [StructurePiece.new_procedural(StructurePieceKind.MineshaftRoom, bb, Rotation.None, 0)],
+        terrain_adaptation: TerrainAdaptation.None,
+        liquid_settings: LiquidSettings.ApplyWaterlogging,
+    }
+    let s1 = StructureStart264 {
+        structure_id: "minecraft:mineshaft",
+        set_id: "minecraft:mineshafts",
+        structure_type: StructureType.Mineshaft,
+        origin_cx: -1,
+        origin_cz: 0,
+        bbox: bb,
+        pieces: [StructurePiece.new_procedural(StructurePieceKind.MineshaftRoom, bb, Rotation.None, 0)],
+        terrain_adaptation: TerrainAdaptation.None,
+        liquid_settings: LiquidSettings.ApplyWaterlogging,
+    }
+    let refs = propagate_structure_references(0, 0, [s1, s0])
+    if refs.refs.get_cloned("minecraft:mineshaft") is .Some(keys) {
+        assert keys.len() == 2u64
+        assert keys[0] == 0i64
+        assert keys[1] == pack_chunk_pos(-1, 0)
+    } else {
+        assert false
+    }
+}
+
+test "structure_mineshaft_cave_air_stairs_invalid_and_no_unconditional_spawner" {
+    let blocks = WorldgenBlocks.default_fallback()
+    let resolver = st_test_resolver()
+    let chunk = xb_world_core.ChunkColumn.empty(xb_math.ChunkPos.new(0, 0), -64, 24, BIOME_PLAINS)
+    let canvas = ChunkCanvas.new(chunk, blocks, move resolver)
+    let stone = blocks.stone
+    // Fill y = 10..=30 with solid stone so ocean floor sits above the mineshaft.
+    for wy in 10i32..=30i32 {
+        let rel_y = (wy + 64).to_u64()
+        let si = rel_y >> 4
+        let ly = rel_y & 15
+        for lz in 0u64..16u64 {
+            for lx in 0u64..16u64 {
+                let _ = chunk.sections[si].set_block(lx, ly, lz, stone)
+            }
+        }
+    }
+
+    // Plain corridor (variant = 0) must carve cave_air, never place unconditional spawner or rails.
+    let cbb = BoundingBox.new(4, 15, 2, 6, 17, 11)
+    let corridor = StructurePiece.new_procedural(StructurePieceKind.MineshaftCorridor, cbb, Rotation.Cw180, 0)
+    corridor.seed_salt = 12345i64
+    let markers: Vec<StructureChestMarker> = []
+    place_procedural_piece_in_chunk(mut chunk, canvas, corridor, "minecraft:mineshaft", mut markers)
+    assert chunk.get_block(5, 15, 2) == canvas.resolver.cave_air
+    assert chunk.get_block(5, 16, 2) == canvas.resolver.cave_air
+    let spawner_count: i32 = 0
+    let rail_id = canvas.resolver.resolve("minecraft:rail")
+    let rail_distinct = canvas.resolver.registry.is_some()
+        || (rail_id != stone && rail_id != blocks.oak_planks && rail_id != blocks.air)
+    let rail_count: i32 = 0
+    for wz in 2i32..=11i32 {
+        assert chunk.get_block(5u64, 15, wz.to_u64()) == canvas.resolver.cave_air
+        for wx in 4i32..=6i32 {
+            let st = chunk.get_block(wx.to_u64(), 15, wz.to_u64())
+            if st == blocks.spawner { spawner_count += 1 }
+            if rail_distinct && st == rail_id { rail_count += 1 }
+        }
+    }
+    assert spawner_count == 0
+    assert rail_count == 0
+
+    // Stairs (variant = 2) must carve stepped cave_air instead of returning early.
+    let schunk = xb_world_core.ChunkColumn.empty(xb_math.ChunkPos.new(0, 0), -64, 24, BIOME_PLAINS)
+    let sres = st_test_resolver()
+    let scanvas = ChunkCanvas.new(schunk, blocks, move sres)
+    for wy in 5i32..=30i32 {
+        let rel_y = (wy + 64).to_u64()
+        let si = rel_y >> 4
+        let ly = rel_y & 15
+        for lz in 0u64..16u64 {
+            for lx in 0u64..16u64 {
+                let _ = schunk.sections[si].set_block(lx, ly, lz, stone)
+            }
+        }
+    }
+    let sbb = BoundingBox.new(4, 10, 2, 6, 17, 10)
+    let stairs = StructurePiece.new_procedural(StructurePieceKind.MineshaftCorridor, sbb, Rotation.Cw180, 2)
+    let smarkers: Vec<StructureChestMarker> = []
+    place_procedural_piece_in_chunk(mut schunk, scanvas, stairs, "minecraft:mineshaft", mut smarkers)
+    assert schunk.get_block(5, 15, 2) == scanvas.resolver.cave_air
+    assert schunk.get_block(5, 10, 9) == scanvas.resolver.cave_air
+
+    // Adjacent water on the 1-block-inflated boundary must reject carving.
+    let wchunk = xb_world_core.ChunkColumn.empty(xb_math.ChunkPos.new(0, 0), -64, 24, BIOME_PLAINS)
+    let wres = st_test_resolver()
+    let wcanvas = ChunkCanvas.new(wchunk, blocks, move wres)
+    for wy in 10i32..=30i32 {
+        let rel_y = (wy + 64).to_u64()
+        let si = rel_y >> 4
+        let ly = rel_y & 15
+        for lz in 0u64..16u64 {
+            for lx in 0u64..16u64 {
+                let _ = wchunk.sections[si].set_block(lx, ly, lz, stone)
+            }
+        }
+    }
+    let wy_rel = (15i32 + 64i32).to_u64()
+    let _ = wchunk.sections[wy_rel >> 4].set_block(3, wy_rel & 15, 5, blocks.water)
+    let wmarkers: Vec<StructureChestMarker> = []
+    place_procedural_piece_in_chunk(mut wchunk, wcanvas, corridor, "minecraft:mineshaft", mut wmarkers)
+    assert wchunk.get_block(5, 15, 2) == stone
+
+    // Existing planks inside corridor volume must not be overwritten (can_be_replaced).
+    let pchunk = xb_world_core.ChunkColumn.empty(xb_math.ChunkPos.new(0, 0), -64, 24, BIOME_PLAINS)
+    let pres = st_test_resolver()
+    let pcanvas = ChunkCanvas.new(pchunk, blocks, move pres)
+    for wy in 10i32..=30i32 {
+        let rel_y = (wy + 64).to_u64()
+        let si = rel_y >> 4
+        let ly = rel_y & 15
+        for lz in 0u64..16u64 {
+            for lx in 0u64..16u64 {
+                let _ = pchunk.sections[si].set_block(lx, ly, lz, stone)
+            }
+        }
+    }
+    let py_rel = (15i32 + 64i32).to_u64()
+    let _ = pchunk.sections[py_rel >> 4].set_block(5, py_rel & 15, 2, blocks.oak_planks)
+    let pmarkers: Vec<StructureChestMarker> = []
+    place_procedural_piece_in_chunk(mut pchunk, pcanvas, corridor, "minecraft:mineshaft", mut pmarkers)
+    assert pchunk.get_block(5, 15, 2) == blocks.oak_planks
+}
+
+test "structure_ruined_portal_setup_processors_and_pivot" {
+    // Pivot transform matches StructureTemplate.transform around (pivot_x, pivot_z).
+    let (p0x, p0y, p0z) = transform_local_pos_with_pivot(2, 1, 3, Mirror.None, Rotation.Cw90, 4, 5)
+    assert p0x == 6 && p0y == 1 && p0z == 3
+    let (p1x, p1y, p1z) = transform_local_pos_with_pivot(2, 1, 3, Mirror.FrontBack, Rotation.None, 4, 5)
+    assert p1x == -2 && p1y == 1 && p1z == 3
+    let (p2x, p2y, p2z) = transform_local_pos_with_pivot(2, 1, 3, Mirror.None, Rotation.Cw180, 4, 5)
+    assert p2x == 6 && p2y == 1 && p2z == 7
+
+    // Ruined portal setup wires ocean-floor lava->magma and can_be_cold override into inline_processors.
+    let sdef_ocean = StructureDef {
+        id: "minecraft:ruined_portal_ocean",
+        structure_type: StructureType.RuinedPortal,
+        step: "surface_structures",
+        terrain_adaptation: TerrainAdaptation.None,
+        biomes_ref: "",
+        biome_ids: [BIOME_OCEAN],
+        biome_mask_lo: 0u64,
+        biome_mask_hi: 0u64,
+        start_pool: "",
+        start_jigsaw_name: "",
+        size: 0,
+        max_distance_from_center: 80,
+        max_distance_vertical: 80,
+        use_expansion_hack: false,
+        project_start_to_heightmap: "",
+        start_height: HeightProvider.ConstantAbsolute(0),
+        dimension_padding_bottom: 0,
+        dimension_padding_top: 0,
+        liquid_settings: LiquidSettings.ApplyWaterlogging,
+        pool_aliases: [],
+        is_mesa_mineshaft: false,
+        is_beached: false,
+        is_warm_ocean_ruin: false,
+        large_probability: 0.3f32,
+        cluster_probability: 0.9f32,
+        ruined_portal_setups: [RuinedPortalSetup {
+            placement: "on_ocean_floor",
+            air_pocket_probability: 0.0f32,
+            mossiness: 0.0f32,
+            overgrown: false,
+            vines: false,
+            can_be_cold: false,
+            replace_with_blackstone: false,
+            weight: 1.0f32,
+        }],
+    }
+    let st_ocean = build_single_scattered_start(sdef_ocean, "minecraft:ruined_portals", 42, 0, 0, 48)
+    assert st_ocean.is_valid()
+    assert st_ocean.pieces[0].is_legacy
+    let rng = xb_rng.WorldgenRandom.new(xb_rng.RandomSource.legacy(7))
+    let lava_ocean = apply_processors_to_block_full(
+        st_ocean.pieces[0].inline_processors, "minecraft:lava", Map.new(), .None, "", "minecraft:water",
+        0, 0, 0, 4, 48, 4, 0, 48, 0, true, mut rng,
+    )
+    assert lava_ocean is .Some(("minecraft:magma_block", _, _))
+
+    let sdef_cold = StructureDef {
+        id: "minecraft:ruined_portal_standard",
+        structure_type: StructureType.RuinedPortal,
+        step: "surface_structures",
+        terrain_adaptation: TerrainAdaptation.None,
+        biomes_ref: "",
+        biome_ids: [BIOME_PLAINS],
+        biome_mask_lo: 0u64,
+        biome_mask_hi: 0u64,
+        start_pool: "",
+        start_jigsaw_name: "",
+        size: 0,
+        max_distance_from_center: 80,
+        max_distance_vertical: 80,
+        use_expansion_hack: false,
+        project_start_to_heightmap: "",
+        start_height: HeightProvider.ConstantAbsolute(0),
+        dimension_padding_bottom: 0,
+        dimension_padding_top: 0,
+        liquid_settings: LiquidSettings.ApplyWaterlogging,
+        pool_aliases: [],
+        is_mesa_mineshaft: false,
+        is_beached: false,
+        is_warm_ocean_ruin: false,
+        large_probability: 0.3f32,
+        cluster_probability: 0.9f32,
+        ruined_portal_setups: [RuinedPortalSetup {
+            placement: "on_land_surface",
+            air_pocket_probability: 1.0f32,
+            mossiness: 0.0f32,
+            overgrown: false,
+            vines: false,
+            can_be_cold: true,
+            replace_with_blackstone: true,
+            weight: 1.0f32,
+        }],
+    }
+    let st_cold = build_single_scattered_start(sdef_cold, "minecraft:ruined_portals", 42, 0, 0, 64)
+    assert st_cold.is_valid()
+    assert !st_cold.pieces[0].is_legacy
+    rp_apply_origin_cold(mut st_cold.pieces[0], true)
+    let lava_cold = apply_processors_to_block_full(
+        st_cold.pieces[0].inline_processors, "minecraft:lava", Map.new(), .None, "", "minecraft:air",
+        0, 0, 0, 4, 64, 4, 0, 64, 0, true, mut rng,
+    )
+    assert lava_cold is .Some(("minecraft:netherrack", _, _))
+}
+
+test "structure_clipping_writable_y_chest_dedupe_and_processor_guards" {
+    let blocks = WorldgenBlocks.default_fallback()
+    let res = st_test_resolver()
+    let chunk = xb_world_core.ChunkColumn.empty(xb_math.ChunkPos.new(0, 0), -64, 24, BIOME_PLAINS)
+    let canvas = ChunkCanvas.new(chunk, blocks, move res)
+
+    // Bedrock floor min_y (-64) is outside writable structure area.
+    let low_piece = StructurePiece.new_procedural(
+        StructurePieceKind.StrongholdRoom,
+        BoundingBox.new(2, -64, 2, 6, -60, 6),
+        Rotation.None,
+        0,
+    )
+    let low_markers: Vec<StructureChestMarker> = []
+    place_procedural_piece_in_chunk(mut chunk, canvas, low_piece, "minecraft:stronghold", mut low_markers)
+    assert chunk.get_block(3, -64, 3) == blocks.air
+    assert chunk.get_block(3, -60, 3) == blocks.stone_bricks
+
+    // Existing chest inside stronghold corridor prevents duplicate chest marker.
+    let cy_rel = (11i32 + 64i32).to_u64()
+    let _ = chunk.sections[cy_rel >> 4].set_block(4, cy_rel & 15, 4, blocks.chest)
+    let corr_piece = StructurePiece.new_procedural(
+        StructurePieceKind.StrongholdCorridor,
+        BoundingBox.new(2, 10, 2, 6, 14, 6),
+        Rotation.None,
+        1,
+    )
+    let cmarkers: Vec<StructureChestMarker> = []
+    place_procedural_piece_in_chunk(mut chunk, canvas, corr_piece, "minecraft:stronghold", mut cmarkers)
+    assert cmarkers.len() == 0u64
+
+    // JigsawReplacement drops malformed final_state strings.
+    let rng = xb_rng.WorldgenRandom.new(xb_rng.RandomSource.legacy(1))
+    let bad_jr = apply_processors_to_block_full(
+        [StructureProcessorDef.JigsawReplacement],
+        "minecraft:jigsaw",
+        Map.new(),
+        .None,
+        "minecraft:stone[facing=east,",
+        "minecraft:air",
+        0, 0, 0, 0, 64, 0, 0, 64, 0, true, mut rng,
+    )
+    assert bad_jr is .None
+
+    // ProtectedBlocks honors explicit block ID rather than always using hardcoded list.
+    let prot_match = apply_processors_to_block_full(
+        [StructureProcessorDef.ProtectedBlocks { value: "minecraft:gold_block" }],
+        "minecraft:stone", Map.new(), .None, "", "minecraft:gold_block",
+        0, 0, 0, 0, 64, 0, 0, 64, 0, true, mut rng,
+    )
+    assert prot_match is .None
+    let prot_pass = apply_processors_to_block_full(
+        [StructureProcessorDef.ProtectedBlocks { value: "minecraft:gold_block" }],
+        "minecraft:stone", Map.new(), .None, "", "minecraft:reinforced_deepslate",
+        0, 0, 0, 0, 64, 0, 0, 64, 0, true, mut rng,
+    )
+    assert prot_pass is .Some(("minecraft:stone", _, _))
+}
+
+test "structure_ruined_portal_stream_shares_decoration_rng" {
+    let sdef_other = StructureDef {
+        id: "minecraft:a_other",
+        structure_type: StructureType.SwampHut,
+        step: "surface_structures",
+        terrain_adaptation: TerrainAdaptation.None,
+        biomes_ref: "",
+        biome_ids: [BIOME_PLAINS],
+        biome_mask_lo: 0u64,
+        biome_mask_hi: 0u64,
+        start_pool: "",
+        start_jigsaw_name: "",
+        size: 0,
+        max_distance_from_center: 80,
+        max_distance_vertical: 80,
+        use_expansion_hack: false,
+        project_start_to_heightmap: "",
+        start_height: HeightProvider.ConstantAbsolute(0),
+        dimension_padding_bottom: 0,
+        dimension_padding_top: 0,
+        liquid_settings: LiquidSettings.ApplyWaterlogging,
+        pool_aliases: [],
+        is_mesa_mineshaft: false,
+        is_beached: false,
+        is_warm_ocean_ruin: false,
+        large_probability: 0.0f32,
+        cluster_probability: 0.0f32,
+        ruined_portal_setups: [],
+    }
+    let sdef_rp = StructureDef {
+        id: "minecraft:ruined_portal_ocean",
+        structure_type: StructureType.RuinedPortal,
+        step: "surface_structures",
+        terrain_adaptation: TerrainAdaptation.None,
+        biomes_ref: "",
+        biome_ids: [BIOME_OCEAN],
+        biome_mask_lo: 0u64,
+        biome_mask_hi: 0u64,
+        start_pool: "",
+        start_jigsaw_name: "",
+        size: 0,
+        max_distance_from_center: 80,
+        max_distance_vertical: 80,
+        use_expansion_hack: false,
+        project_start_to_heightmap: "",
+        start_height: HeightProvider.ConstantAbsolute(0),
+        dimension_padding_bottom: 0,
+        dimension_padding_top: 0,
+        liquid_settings: LiquidSettings.ApplyWaterlogging,
+        pool_aliases: [],
+        is_mesa_mineshaft: false,
+        is_beached: false,
+        is_warm_ocean_ruin: false,
+        large_probability: 0.0f32,
+        cluster_probability: 0.0f32,
+        ruined_portal_setups: [],
+    }
+    let idx_map: Map<str, u64> = Map.new()
+    idx_map.insert("minecraft:a_other", 0u64)
+    idx_map.insert("minecraft:ruined_portal_ocean", 1u64)
+    let pack = StructureDataPack {
+        vanilla_root: "",
+        structure_sets: [],
+        set_index_by_id: Map.new(),
+        structures: [sdef_other, sdef_rp],
+        structure_index_by_id: idx_map,
+        template_pools: Map.new(),
+        processor_lists: Map.new(),
+        biome_tags: Map.new(),
+        template_cache: Map.new(),
+        template_missing: Map.new(),
+    }
+    let pos = xb_math.ChunkPos.new(5, 1)
+    let expected = xb_rng.WorldgenRandom.new(xb_rng.RandomSource.xoroshiro(0))
+    let deco_seed = expected.set_decoration_seed(20260930, pos.x << 4, pos.z << 4)
+    expected.set_feature_seed(deco_seed, 1, 4)
+
+    let rolls = StructureRolls { seed: 20260930, streams: Map.new() }
+    assert rolls.next(pack, "minecraft:ruined_portal_ocean", pos) == .Some(expected.next_long())
+    if st_structure_stream(rolls, pack, "minecraft:ruined_portal_ocean", pos) is .Some((rp_idx, rp_rng_init)) {
+        let rp_rng = rp_rng_init
+        assert rp_idx == 1u64
+        assert rp_rng.next_int_bounded(8) == expected.next_int_bounded(8)
+        assert rp_rng.next_double() == expected.next_double()
+    } else {
+        assert false
+    }
+}
+
+test "jigsaw start projection uses base_height_at per heightmap type" {
+    let resolver = BlockStateResolver.from_fallback(move WorldgenBlocks.default_fallback())
+    let tpl_id = "test:jigsaw_proj_tpl"
+    let pool_id = "test:jigsaw_proj_pool"
+    let tpl = StructureTemplate {
+        id: tpl_id.clone(),
+        size_x: 3,
+        size_y: 2,
+        size_z: 3,
+        palette: [],
+        extra_palettes: [],
+        blocks: [],
+        entities: [],
+        jigsaw_blocks: [],
+    }
+    let pools: Map<str, TemplatePoolDef> = Map.new()
+    pools.insert(pool_id.clone(), TemplatePoolDef {
+        id: pool_id.clone(),
+        fallback: "minecraft:empty",
+        elements: [WeightedPoolElementDef {
+            element: PoolElementDef.Single(SinglePoolElementDef {
+                location: tpl_id.clone(),
+                processors_ref: "minecraft:empty",
+                inline_processors: [],
+                projection: Projection.Rigid,
+                is_legacy: false,
+                override_liquid_settings: .None,
+            }),
+            weight: 1,
+        }],
+        total_weight: 1,
+    })
+    let cache: Map<str, StructureTemplate> = Map.new()
+    cache.insert(tpl_id.clone(), tpl)
+    let sdef_ws = StructureDef {
+        id: "test:jigsaw_proj",
+        structure_type: StructureType.Jigsaw,
+        step: "surface_structures",
+        terrain_adaptation: TerrainAdaptation.None,
+        biomes_ref: "",
+        biome_ids: [BIOME_PLAINS],
+        biome_mask_lo: 0u64,
+        biome_mask_hi: 0u64,
+        start_pool: pool_id.clone(),
+        start_jigsaw_name: "",
+        size: 0,
+        max_distance_from_center: 80,
+        max_distance_vertical: 80,
+        use_expansion_hack: false,
+        project_start_to_heightmap: "WORLD_SURFACE_WG",
+        start_height: HeightProvider.ConstantAbsolute(0),
+        dimension_padding_bottom: 0,
+        dimension_padding_top: 0,
+        liquid_settings: LiquidSettings.ApplyWaterlogging,
+        pool_aliases: [],
+        is_mesa_mineshaft: false,
+        is_beached: false,
+        is_warm_ocean_ruin: false,
+        large_probability: 0.0f32,
+        cluster_probability: 0.0f32,
+        ruined_portal_setups: [],
+    }
+    let sdef_of = sdef_ws.clone()
+    sdef_of.project_start_to_heightmap = "OCEAN_FLOOR_WG"
+    let idx_map: Map<str, u64> = Map.new()
+    idx_map.insert("test:jigsaw_proj", 0u64)
+    let pack = StructureDataPack {
+        vanilla_root: "",
+        structure_sets: [],
+        set_index_by_id: Map.new(),
+        structures: [sdef_ws.clone()],
+        structure_index_by_id: idx_map,
+        template_pools: pools,
+        processor_lists: Map.new(),
+        biome_tags: Map.new(),
+        template_cache: cache,
+        template_missing: Map.new(),
+    }
+
+    provide { std.sys.MemFs } {
+        let ws = assemble_jigsaw_start_gated(
+            mut pack,
+            resolver,
+            sdef_ws,
+            "test:set",
+            42,
+            8,
+            7,
+            { _x, _z, ocean =>
+                if ocean { 48 } else { 79 }
+            },
+            false,
+            { _x, _y, _z => BIOME_PLAINS },
+            -64,
+            319,
+        )
+        let of = assemble_jigsaw_start_gated(
+            mut pack,
+            resolver,
+            sdef_of,
+            "test:set",
+            42,
+            8,
+            7,
+            { _x, _z, ocean =>
+                if ocean { 48 } else { 79 }
+            },
+            false,
+            { _x, _y, _z => BIOME_PLAINS },
+            -64,
+            319,
+        )
+        if ws is .Some(sws) {
+            assert sws.pieces[0].bbox.min_y == 78
+        } else {
+            assert false
+        }
+        if of is .Some(sof) {
+            assert sof.pieces[0].bbox.min_y == 47
+        } else {
+            assert false
+        }
+    }
+}
+
+test "template entities transform Pos, Rotation, strip UUID, and respect writable_area" {
+    let chunk = xb_world_core.ChunkColumn.empty(xb_math.ChunkPos.new(8, 7), -64, 24u64, BIOME_PLAINS)
+    let raw = xb_nbt.NbtCompound.new()
+    raw.put_str("id", "minecraft:cushion")
+    raw.put_str("color", "magenta")
+    raw.put_int_array("UUID", [1, 2, 3, 4])
+    let r_in = xb_nbt.NbtList.with_capacity(2u64)
+    r_in.push(xb_nbt.NbtTag.Float(0.0f32))
+    r_in.push(xb_nbt.NbtTag.Float(0.0f32))
+    raw.put_list("Rotation", move r_in)
+
+    let missing_id = xb_nbt.NbtCompound.new()
+    missing_id.put_str("color", "blue")
+
+    let ents: Vec<TemplateEntityInfo> = [
+        TemplateEntityInfo {
+            x: 1.5,
+            y: 1.0,
+            z: 2.5,
+            block_x: 1,
+            block_y: 1,
+            block_z: 2,
+            entity_id: "minecraft:cushion",
+            nbt: .Some(raw),
+        },
+        TemplateEntityInfo {
+            x: 1.5,
+            y: 1.0,
+            z: 2.5,
+            block_x: 1,
+            block_y: 1,
+            block_z: 2,
+            entity_id: "",
+            nbt: .Some(missing_id),
+        },
+    ]
+    let inside_bb = BoundingBox.new(128, -64, 112, 143, 319, 127)
+    st_place_template_entities_in_region(
+        mut chunk,
+        ents.view_of(),
+        136,
+        78,
+        118,
+        Mirror.None,
+        Rotation.Cw90,
+        0,
+        0,
+        inside_bb,
+    )
+    assert chunk.pregen_entities.len() == 1u64
+    let ent = chunk.pregen_entities[0]
+    assert ent.get_str("id") == .Some("minecraft:cushion")
+    assert ent.get_str("color") == .Some("magenta")
+    assert !ent.contains("UUID")
+    if ent.get_list("Pos") is .Some(pl) {
+        if pl.get_view(0u64) is .Some(xb_nbt.NbtTag.Double(px)) {
+            assert px == 134.5
+        } else { assert false }
+        if pl.get_view(1u64) is .Some(xb_nbt.NbtTag.Double(py)) {
+            assert py == 79.0
+        } else { assert false }
+        if pl.get_view(2u64) is .Some(xb_nbt.NbtTag.Double(pz)) {
+            assert pz == 119.5
+        } else { assert false }
+    } else { assert false }
+    if ent.get_list("Rotation") is .Some(rl) {
+        if rl.get_view(0u64) is .Some(xb_nbt.NbtTag.Float(yaw)) {
+            assert yaw == 90.0f32
+        } else { assert false }
+        if rl.get_view(1u64) is .Some(xb_nbt.NbtTag.Float(pitch)) {
+            assert pitch == 0.0f32
+        } else { assert false }
+    } else { assert false }
+
+    // Outside writable_area must not duplicate.
+    let outside_bb = BoundingBox.new(0, -64, 0, 15, 319, 15)
+    st_place_template_entities_in_region(
+        mut chunk,
+        ents.view_of(),
+        136,
+        78,
+        118,
+        Mirror.None,
+        Rotation.Cw90,
+        0,
+        0,
+        outside_bb,
+    )
+    assert chunk.pregen_entities.len() == 1u64
+}

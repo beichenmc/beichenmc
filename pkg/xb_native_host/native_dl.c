@@ -8,13 +8,26 @@
 // the direct-invocation response buffers live in small thread-local depth
 // stacks. Outer response bytes are never clobbered by inner calls.
 
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#else
 #include <dlfcn.h>
+#endif
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+#if defined(_WIN32) && defined(_MSC_VER) && !defined(__clang__)
+#define XB_NAT_TLS __declspec(thread)
+#else
+#define XB_NAT_TLS _Thread_local
+#endif
 
 #define XB_NAT_ABI_VERSION 1u
 #define XB_NAT_MAX_DEPTH 8u
@@ -24,6 +37,15 @@
 // Blood @c_fn entrypoints defined by dispatch.blood / events.blood
 // ---------------------------------------------------------------------------
 
+#if defined(_WIN32)
+extern int32_t xb_nat_host_trampoline_c(
+    uint64_t host_ctx,
+    uint32_t op,
+    const uint8_t *req_ptr,
+    size_t req_len);
+
+extern int32_t xb_nat_dispatch_envelope_c(uint64_t env_box);
+#else
 __attribute__((weak))
 extern int32_t xb_nat_host_trampoline_c(
     uint64_t host_ctx,
@@ -33,6 +55,7 @@ extern int32_t xb_nat_host_trampoline_c(
 
 __attribute__((weak))
 extern int32_t xb_nat_dispatch_envelope_c(uint64_t env_box);
+#endif
 
 // ---------------------------------------------------------------------------
 // C-ABI types (must match xb_native_abi.HostHandle / AddonVtable)
@@ -120,13 +143,13 @@ typedef struct XbNatRespBuf {
     size_t cap;
 } XbNatRespBuf;
 
-static _Thread_local XbNatRespBuf g_host_frames[XB_NAT_MAX_DEPTH];
-static _Thread_local uint32_t g_host_depth = 0u;
-static _Thread_local XbNatRespBuf g_direct_frames[XB_NAT_MAX_DEPTH];
-static _Thread_local uint32_t g_direct_depth = 0u;
-static _Thread_local XbNatRespBuf *g_last_direct = NULL;
-static _Thread_local XbNatRespBuf g_fallback_frame = { NULL, 0u, 0u };
-static _Thread_local char g_last_error[512] = { 0 };
+static XB_NAT_TLS XbNatRespBuf g_host_frames[XB_NAT_MAX_DEPTH];
+static XB_NAT_TLS uint32_t g_host_depth = 0u;
+static XB_NAT_TLS XbNatRespBuf g_direct_frames[XB_NAT_MAX_DEPTH];
+static XB_NAT_TLS uint32_t g_direct_depth = 0u;
+static XB_NAT_TLS XbNatRespBuf *g_last_direct = NULL;
+static XB_NAT_TLS XbNatRespBuf g_fallback_frame = { NULL, 0u, 0u };
+static XB_NAT_TLS char g_last_error[512] = { 0 };
 
 static const uint8_t g_empty_byte[1] = { 0u };
 
@@ -146,6 +169,74 @@ static void xb_set_error(const char *msg) {
     snprintf(g_last_error, sizeof(g_last_error), "%s",
              (msg && msg[0] != '\0') ? msg : "unknown native loader error");
 }
+
+#if defined(_WIN32)
+static void xb_set_win32_error(const char *prefix, DWORD err) {
+    char sys_msg[320];
+    sys_msg[0] = '\0';
+    DWORD n = FormatMessageA(
+        FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS,
+        NULL,
+        err,
+        MAKELANGID(LANG_NEUTRAL, SUBLANG_DEFAULT),
+        sys_msg,
+        (DWORD)sizeof(sys_msg),
+        NULL);
+    while (n > 0u && (sys_msg[n - 1u] == '\r' || sys_msg[n - 1u] == '\n' ||
+                      sys_msg[n - 1u] == ' ' || sys_msg[n - 1u] == '\t')) {
+        sys_msg[--n] = '\0';
+    }
+    if (n > 0u) {
+        snprintf(g_last_error, sizeof(g_last_error), "%s: %s (win32=%lu)",
+                 prefix, sys_msg, (unsigned long)err);
+    } else {
+        snprintf(g_last_error, sizeof(g_last_error), "%s (win32=%lu)",
+                 prefix, (unsigned long)err);
+    }
+}
+
+static wchar_t *xb_utf8_to_wide(const char *path, DWORD *out_err) {
+    int wlen = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path, -1, NULL, 0);
+    if (wlen <= 0) {
+        if (out_err) {
+            *out_err = GetLastError();
+        }
+        return NULL;
+    }
+    wchar_t *wbuf = (wchar_t *)malloc((size_t)wlen * sizeof(wchar_t));
+    if (!wbuf) {
+        if (out_err) {
+            *out_err = ERROR_NOT_ENOUGH_MEMORY;
+        }
+        return NULL;
+    }
+    int conv = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path, -1, wbuf, wlen);
+    if (conv <= 0) {
+        if (out_err) {
+            *out_err = GetLastError();
+        }
+        free(wbuf);
+        return NULL;
+    }
+    for (int i = 0; i < wlen; i++) {
+        if (wbuf[i] == L'/') {
+            wbuf[i] = L'\\';
+        }
+    }
+    return wbuf;
+}
+
+static bool xb_is_abs_wide_path(const wchar_t *wpath) {
+    if (!wpath || wpath[0] == L'\0') {
+        return false;
+    }
+    if (((wpath[0] >= L'A' && wpath[0] <= L'Z') || (wpath[0] >= L'a' && wpath[0] <= L'z')) &&
+        wpath[1] == L':' && wpath[2] == L'\\') {
+        return true;
+    }
+    return wpath[0] == L'\\' && wpath[1] == L'\\';
+}
+#endif
 
 static int xb_resp_assign(XbNatRespBuf *b, const uint8_t *data, size_t len) {
     if (!b) {
@@ -237,9 +328,13 @@ int32_t c_host_call_trampoline(
         rlen = 0u;
     }
 
+#if defined(_WIN32)
+    int32_t rc = xb_nat_host_trampoline_c((uint64_t)(uintptr_t)host_ctx, op, req, rlen);
+#else
     int32_t rc = xb_nat_host_trampoline_c
         ? xb_nat_host_trampoline_c((uint64_t)(uintptr_t)host_ctx, op, req, rlen)
         : -1;
+#endif
 
     g_host_depth = idx;
 
@@ -270,6 +365,28 @@ uint64_t xb_nat_open(const char *path) {
         xb_set_error("empty addon path");
         return 0u;
     }
+#if defined(_WIN32)
+    DWORD werr = 0u;
+    wchar_t *wpath = xb_utf8_to_wide(path, &werr);
+    if (!wpath) {
+        xb_set_win32_error("invalid UTF-8 addon path", werr);
+        return 0u;
+    }
+    HMODULE h = xb_is_abs_wide_path(wpath)
+        ? LoadLibraryExW(
+              wpath,
+              NULL,
+              LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS)
+        : LoadLibraryW(wpath);
+    if (!h) {
+        DWORD lerr = GetLastError();
+        free(wpath);
+        xb_set_win32_error("LoadLibraryW failed", lerr);
+        return 0u;
+    }
+    free(wpath);
+    return (uint64_t)(uintptr_t)h;
+#else
     dlerror();
     void *h = dlopen(path, RTLD_NOW | RTLD_LOCAL);
     if (!h) {
@@ -278,6 +395,7 @@ uint64_t xb_nat_open(const char *path) {
         return 0u;
     }
     return (uint64_t)(uintptr_t)h;
+#endif
 }
 
 int32_t xb_nat_close(uint64_t lib) {
@@ -285,6 +403,13 @@ int32_t xb_nat_close(uint64_t lib) {
     if (!lib) {
         return 0;
     }
+#if defined(_WIN32)
+    if (!FreeLibrary((HMODULE)(uintptr_t)lib)) {
+        xb_set_win32_error("FreeLibrary failed", GetLastError());
+        return -1;
+    }
+    return 0;
+#else
     dlerror();
     int rc = dlclose((void *)(uintptr_t)lib);
     if (rc != 0) {
@@ -292,6 +417,7 @@ int32_t xb_nat_close(uint64_t lib) {
         xb_set_error(err ? err : "dlclose failed");
     }
     return (int32_t)rc;
+#endif
 }
 
 uint64_t xb_nat_last_error(uint8_t *out, size_t len) {
@@ -322,6 +448,14 @@ uint64_t xb_nat_init_addon(
         xb_set_error("null library handle");
         return 0u;
     }
+#if defined(_WIN32)
+    FARPROC sym = GetProcAddress((HMODULE)(uintptr_t)lib_handle, "beichen_native_addon_init");
+    if (!sym) {
+        xb_set_win32_error("missing symbol beichen_native_addon_init", GetLastError());
+        return 0u;
+    }
+    AddonInitFn init_fn = (AddonInitFn)(uintptr_t)sym;
+#else
     dlerror();
     void *sym = dlsym((void *)(uintptr_t)lib_handle, "beichen_native_addon_init");
     const char *derr = dlerror();
@@ -330,6 +464,7 @@ uint64_t xb_nat_init_addon(
         return 0u;
     }
     AddonInitFn init_fn = (AddonInitFn)(uintptr_t)sym;
+#endif
 
     AddonVtable vt;
     memset(&vt, 0, sizeof(vt));
@@ -564,7 +699,11 @@ int32_t xb_nat_destroy(uint64_t slot_raw) {
         slot->vt.destroy(slot->vt.addon_ctx);
     }
     if (slot->lib_handle) {
+#if defined(_WIN32)
+        FreeLibrary((HMODULE)(uintptr_t)slot->lib_handle);
+#else
         dlclose((void *)(uintptr_t)slot->lib_handle);
+#endif
     }
     free(slot);
     return 0;

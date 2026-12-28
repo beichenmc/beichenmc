@@ -4,6 +4,9 @@ namespace xb_server
 
 const HOT_SNAPSHOT_MAGIC: [u8; 8] = [0x58u8, 0x42u8, 0x48u8, 0x52u8, 0x53u8, 0x4eu8, 0x41u8, 0x50u8]
 const HOT_SNAPSHOT_SCHEMA: u32 = 8u32
+priv const S8_VEH_HURT_MAGIC_LO: u32 = 0x48563853u32
+priv const S8_VEH_HURT_MAGIC_HI: u32 = 0x31545845u32
+priv const S8_VEH_HURT_VERSION: u32 = 1u32
 
 priv fn villager_prof_to_u8(p: xb_mobs.VillagerProfession) -> u8 {
     match p {
@@ -860,6 +863,9 @@ priv fn read_mobs(mut r: HotReader, mut srv: ServerState) fails { HotBridgeError
                 if !mut_mobs.dragon_phase.contains(eid) {
                     mut_mobs.dragon_phase.insert(eid, 0u8)
                 }
+                if !mut_mobs.dragon_state.contains(eid) {
+                    mut_mobs.dragon_state.insert(eid, xb_mobs.DragonState.new())
+                }
             } else if kind == .Warden {
                 if !mut_mobs.warden_anger.contains(eid) {
                     mut_mobs.warden_anger.insert(eid, 0u16)
@@ -959,6 +965,7 @@ priv fn put_stage8(mut b: std.bytes.Bytes, srv: ServerState) fails { HotBridgeEr
         put_u8(mut b, e.dim)
     }
     let vkeys = srv.stage8.vehicle_state.keys_view()
+    let vhurt: Vec<(u32, i32, i32, f32)> = []
     put_u32(mut b, vkeys.len().to_u32())
     for i in 0..vkeys.len() {
         let k = vkeys[i]
@@ -976,6 +983,9 @@ priv fn put_stage8(mut b: std.bytes.Bytes, srv: ServerState) fails { HotBridgeEr
             put_bool(mut b, s.paddle_left)
             put_bool(mut b, s.paddle_right)
             put_f64(mut b, s.fall_distance)
+            if s.hurt_time != 0i32 || s.hurt_dir != 1i32 || s.hurt_damage != 0.0f32 {
+                vhurt.push((k, s.hurt_time, s.hurt_dir, s.hurt_damage))
+            }
         }
     }
     let pkeys = srv.stage8.vehicle_passengers.keys_view()
@@ -1402,6 +1412,20 @@ priv fn put_stage8(mut b: std.bytes.Bytes, srv: ServerState) fails { HotBridgeEr
         put_u8(mut b, srv.stage8.tracking.item_dims.lookup(ikeys[i]) ?? 0u8)
     }
     put_map_i32_i32(mut b, srv.stage8.tracking.entity_types)
+    if !vhurt.is_empty() {
+        put_u32(mut b, S8_VEH_HURT_MAGIC_LO)
+        put_u32(mut b, S8_VEH_HURT_MAGIC_HI)
+        put_u32(mut b, S8_VEH_HURT_VERSION)
+        put_u32(mut b, vhurt.len().to_u32())
+        for i in 0..vhurt.len() {
+            let (k, ht, hd, dmg) = vhurt[i]
+            put_u32(mut b, k)
+            put_i32(mut b, ht)
+            put_i32(mut b, hd)
+            put_f32(mut b, dmg)
+        }
+    }
+    put_dragon_hot_ext(mut b, srv)?
 }
 
 priv fn read_stage8(mut r: HotReader, mut srv: ServerState) fails { HotBridgeError } {
@@ -1488,6 +1512,9 @@ priv fn read_stage8(mut r: HotReader, mut srv: ServerState) fails { HotBridgeErr
             paddle_left: hr_bool(mut r)?,
             paddle_right: hr_bool(mut r)?,
             fall_distance: hr_f64(mut r)?,
+            hurt_time: 0i32,
+            hurt_dir: 1i32,
+            hurt_damage: 0.0f32,
         }
         srv.stage8.vehicle_state.insert(k, move s)
     }
@@ -1988,6 +2015,45 @@ priv fn read_stage8(mut r: HotReader, mut srv: ServerState) fails { HotBridgeErr
         srv.stage8.tracking.item_dims.insert(eid, dim)
     }
     read_map_i32_i32(mut r, mut srv.stage8.tracking.entity_types)?
+    loop {
+        if hr_remaining(r) < 8u64 {
+            break
+        }
+        let saved_pos = r.pos
+        let lo = hr_u32(mut r)?
+        let hi = hr_u32(mut r)?
+        if lo == S8_VEH_HURT_MAGIC_LO && hi == S8_VEH_HURT_MAGIC_HI {
+            let ver = hr_u32(mut r)?
+            if ver != S8_VEH_HURT_VERSION {
+                fail .BadVersion
+            }
+            let vh_n = hr_u32(mut r)?.to_u64()
+            if vh_n > 100_000u64 {
+                fail .BadValue
+            }
+            for _ in 0..vh_n {
+                let k = hr_u32(mut r)?
+                let ht = hr_i32(mut r)?
+                let hd = hr_i32(mut r)?
+                let dmg = hr_f32(mut r)?
+                if srv.stage8.vehicle_state.remove(k) is .Some(prev) {
+                    let st = S8VehicleState {
+                        hurt_time: ht,
+                        hurt_dir: hd,
+                        hurt_damage: dmg,
+                        ..prev
+                    }
+                    srv.stage8.vehicle_state.insert(k, move st)
+                }
+            }
+        } else if lo == DRAGON_HOT_EXT_MAGIC_LO && hi == DRAGON_HOT_EXT_MAGIC_HI {
+            r.pos = saved_pos
+            read_dragon_hot_ext(mut r, mut srv)?
+        } else {
+            r.pos = saved_pos
+            break
+        }
+    }
 }
 
 priv fn find_handoff_index(handoff: xb_net.ReactorHandoff, conn_id: u64) -> Option<u64> {

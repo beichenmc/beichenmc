@@ -75,6 +75,9 @@ pub struct Stage7State {
     pub sprint_ms: f64,
     pub gamerules: xb_rules.GameRules,
     pub world_border: xb_rules.WorldBorder,
+    /// Per-dimension world borders for non-Overworld slot codes (`code != 0`).
+    /// Overworld (code 0) remains authoritative in `world_border`.
+    pub world_borders: Map<u8, xb_rules.WorldBorder>,
     pub world_time: xb_rules.WorldTime,
     pub weather: xb_rules.WeatherState,
     pub weather_rng: xb_rng.LegacyRandom,
@@ -146,6 +149,7 @@ pub fn Stage7State.new_builtin(seed: i64) -> Stage7State {
         sprint_ms: 0.0,
         gamerules: xb_rules.GameRules.default(),
         world_border: xb_rules.WorldBorder.default(),
+        world_borders: Map.new(),
         world_time: xb_rules.WorldTime.new(0i64, 6000i64),
         weather: xb_rules.WeatherState.default(),
         weather_rng: xb_rng.LegacyRandom.new(seed ^ 0x57656174686572i64),
@@ -296,11 +300,34 @@ priv fn s7_sync_player_equipment(mut srv: ServerState, cid: u64, eid: i32) needs
         return
     }
     if !s7_player_has_tracker(srv, eid, cid) {
+        let _ = eq_take_dirty_mask(mut srv, cid)
         tr_reconcile_all_now(mut srv)
         return
     }
     if srv.sessions.remove(cid) is .Some(s) {
         broadcast_player_equipment(mut srv, s, false)
+        srv.sessions.insert(cid, move s)
+    }
+}
+
+/// Syncs only equipment slots that changed relative to `capture_player_equipment_if_observed`.
+/// Caller MUST already have re-inserted `cid`'s session into `srv.sessions`.
+priv fn s7_sync_player_equipment_diff(
+    mut srv: ServerState,
+    cid: u64,
+    eid: i32,
+    before: [xb_menu.ItemStack],
+) needs { xb_net.NetTransport } {
+    if srv.play_conns.len() <= 1u64 || before.len() != 6u64 {
+        return
+    }
+    if !s7_player_has_tracker(srv, eid, cid) {
+        let _ = eq_take_dirty_mask(mut srv, cid)
+        tr_reconcile_all_now(mut srv)
+        return
+    }
+    if srv.sessions.remove(cid) is .Some(s) {
+        broadcast_player_equipment_diff_snap(mut srv, s, before)
         srv.sessions.insert(cid, move s)
     }
 }
@@ -317,6 +344,7 @@ priv fn s7_sync_player_equipment_slot(
         return
     }
     if !s7_player_has_tracker(srv, eid, cid) {
+        let _ = eq_take_dirty_mask(mut srv, cid)
         tr_reconcile_all_now(mut srv)
         return
     }
@@ -360,14 +388,6 @@ priv fn s7_send_tc_to_with_fallback(
     }
 }
 
-priv fn s7_send_tc_to(
-    mut srv: ServerState,
-    cid: u64,
-    move tc: xb_proto.TextComponent,
-) needs { xb_net.NetTransport } {
-    s7_send_tc_to_with_fallback(mut srv, cid, tc, "")
-}
-
 priv fn s7_broadcast_admin_tc_with_fallback(
     mut srv: ServerState,
     sender_cid: Option<u64>,
@@ -409,7 +429,7 @@ priv fn s7_broadcast_admin_tc_with_fallback(
             continue
         }
         let is_op = match srv.sessions.get_view(ocid) {
-            .Some(os) => ac_op_level(srv, os) >= 2u8,
+            .Some(os) => ac_op_level(srv, os) >= 3u8,
             .None => false,
         }
         if is_op {
@@ -440,45 +460,7 @@ priv fn s7_send_parse_error_tc(
     err_tc.color = .Some("red")
     s7_send_tc_to_with_fallback(mut srv, cid, err_tc, val.error_msg)
     if val.error_cursor_byte >= 0i64 {
-        let cmd = val.cmd
-        let body = xb_commands.ocm_trim_end(cmd)
-        let raw_cursor = if val.error_cursor_byte.to_u64() > body.len() {
-            body.len()
-        } else {
-            val.error_cursor_byte.to_u64()
-        }
-        let cursor = cmd.floor_char_boundary(raw_cursor)
-        let before = cmd[0u64..cursor].clone()
-        let tail = cmd[cursor..cmd.len()].clone()
-        let shown_before = if before.len() > 10u64 {
-            let b = before.len() - 10u64
-            "...${before[before.floor_char_boundary(b)..before.len()].clone()}"
-        } else {
-            before
-        }
-        let here_tc = xb_proto.TextComponent {
-            text: "",
-            color: .Some("red"),
-            bold: .None,
-            italic: .Some(true),
-            extra: [],
-            translate: .Some("command.context.here"),
-            translate_with: [],
-        }
-        let ctx_tc = xb_proto.TextComponent {
-            text: "",
-            color: .Some("gray"),
-            bold: .None,
-            italic: .None,
-            extra: [
-                xb_proto.TextComponent.plain(shown_before),
-                xb_proto.TextComponent.colored(tail, "red"),
-                here_tc,
-            ],
-            translate: .None,
-            translate_with: [],
-        }
-        s7_send_tc_to(mut srv, cid, move ctx_tc)
+        rt_send_command_context(mut srv, cid, val.cmd, val.error_cursor_byte.to_u64())
     }
 }
 
@@ -540,35 +522,70 @@ priv fn s7_apply_weather_command(
     wcmd: xb_commands.WeatherCmd,
     ctx: CmdExecCtx,
 ) -> str needs { xb_net.NetTransport } {
+    let (kind, dur): (str, i32) = match wcmd {
+        .Clear(d) => ("clear", s7_clamp_weather_duration(d)),
+        .Rain(d) => ("rain", s7_clamp_weather_duration(d)),
+        .Thunder(d) => ("thunder", s7_clamp_weather_duration(d)),
+    }
+    if ctx.dim != .Overworld {
+        let canon = xb_api.own_str(managed_name(srv, ctx.dim))
+        if !canon.is_empty() {
+            let prev_weather = world_climate_weather_for_dim(srv, ctx.dim)
+            if srv.hot_plugins.managed_worlds.remove(canon) is .Some(wm) {
+                wm.weather = xb_api.own_str(kind)
+                wm.duration_ticks = dur
+                srv.hot_plugins.managed_worlds.insert(canon.clone(), move wm)
+            } else {
+                let (env, gen, seed): (str, str, i64) = match ctx.dim {
+                    .Custom(code) => match srv.stage10.managed.get_view(code) {
+                        .Some(ml) => (xb_api.own_str(ml.env), xb_api.own_str(ml.generator), ml.seed),
+                        .None => (xb_api.own_str(managed_env(srv, ctx.dim)), xb_api.own_str("default"), srv.level_dat.seed),
+                    },
+                    _ => (xb_api.own_str(managed_env(srv, ctx.dim)), xb_api.own_str("default"), srv.level_dat.seed),
+                }
+                srv.hot_plugins.managed_worlds.insert(
+                    canon.clone(),
+                    xb_plugins.HostWorldMeta {
+                        name: canon.clone(),
+                        env,
+                        generator: gen,
+                        seed,
+                        gamerules: Map.new(),
+                        day_time: srv.stage7.world_time.day_time,
+                        weather: xb_api.own_str(kind),
+                        duration_ticks: dur,
+                    },
+                )
+            }
+            let cur_weather = world_climate_weather_for_dim(srv, ctx.dim)
+            if !world_climate_same_weather(prev_weather, cur_weather) {
+                world_climate_broadcast_dim_weather(mut srv, ctx.dim)
+            }
+        }
+        return s7_reply_tr_tc(mut srv, ctx, "commands.weather.set.$kind", [], xb_commands.ocm_weather_reply(kind), false)
+    }
+    let prev_weather = world_climate_weather_for_dim(srv, .Overworld)
     let prev_raining = srv.stage7.weather.raining
     let prev_thundering = srv.stage7.weather.thundering
-    let kind = match wcmd {
-        .Clear(dur) => {
-            srv.stage7.weather.set_clear(s7_clamp_weather_duration(dur))
-            "clear"
-        },
-        .Rain(dur) => {
-            srv.stage7.weather.set_rain(s7_clamp_weather_duration(dur))
-            "rain"
-        },
-        .Thunder(dur) => {
-            srv.stage7.weather.set_thunder(s7_clamp_weather_duration(dur))
-            "thunder"
-        },
+    match wcmd {
+        .Clear(_) => srv.stage7.weather.set_clear(dur),
+        .Rain(_) => srv.stage7.weather.set_rain(dur),
+        .Thunder(_) => srv.stage7.weather.set_thunder(dur),
+    }
+    if srv.hot_plugins.managed_worlds.remove("world") is .Some(wm) {
+        wm.weather = xb_api.own_str(kind)
+        wm.duration_ticks = dur
+        srv.hot_plugins.managed_worlds.insert("world", move wm)
     }
     let now_raining = srv.stage7.weather.raining
     let now_thundering = srv.stage7.weather.thundering
-    if prev_raining != now_raining {
-        if now_raining {
-            s7_send_weather_event(mut srv, 1u8, 0.0f32)
-        } else {
-            s7_send_weather_event(mut srv, 2u8, 0.0f32)
-        }
-        s7_send_weather_event(mut srv, 7u8, srv.stage7.weather.rain_level)
-        s7_send_weather_event(mut srv, 8u8, srv.stage7.weather.thunder_level)
+    let cur_weather = world_climate_weather_for_dim(srv, .Overworld)
+    let changed = prev_raining != now_raining
+        || prev_thundering != now_thundering
+        || !world_climate_same_weather(prev_weather, cur_weather)
+    if changed {
+        world_climate_broadcast_default_weather(mut srv)
         srv.stage7.weather.sent_raining = now_raining
-    } else if prev_thundering != now_thundering {
-        s7_send_weather_event(mut srv, 8u8, srv.stage7.weather.thunder_level)
     }
     s7_reply_tr_tc(mut srv, ctx, "commands.weather.set.$kind", [], xb_commands.ocm_weather_reply(kind), false)
 }
@@ -577,20 +594,31 @@ priv fn s7_apply_weather_command(
 // Per-world-tick Stage 7 simulation (zero heap allocations when idle)
 // ---------------------------------------------------------------------------
 
-/// Sends one clientbound game event (weather start/stop and levels) to every player.
-priv fn s7_send_weather_event(mut srv: ServerState, event: u8, param: f32) needs { xb_net.NetTransport } {
+/// Sends one clientbound game event (weather start/stop and levels) to players in `dim`.
+priv fn s7_send_weather_event_dim(
+    mut srv: ServerState,
+    dim: xb_survival.SurvivalDim,
+    event: u8,
+    param: f32,
+) needs { xb_net.NetTransport } {
     if srv.play_conns.is_empty() {
         return
     }
     srv.writer.clear()
     xb_proto.GameEvent { event, param }.encode(mut srv.writer)
-    broadcast_all_play(mut srv, xb_proto.PLAY_CB_GAME_EVENT)
+    broadcast_dim_packet(mut srv, dim, xb_proto.PLAY_CB_GAME_EVENT)
+}
+
+/// Sends one clientbound game event (weather start/stop and levels) to Overworld players.
+priv fn s7_send_weather_event(mut srv: ServerState, event: u8, param: f32) needs { xb_net.NetTransport } {
+    s7_send_weather_event_dim(mut srv, .Overworld, event, param)
 }
 
 /// Steps world time, weather, and world-border outside damage for one world tick.
 /// Zero heap allocations when no player is outside the world border.
 pub fn step_stage7_world_tick(mut srv: ServerState) needs { xb_net.NetTransport } {
-    srv.stage7.world_time.tick_time(srv.stage7.gamerules.do_daylight_cycle)
+    let tick_day = world_climate_daylight_cycle(srv, .Overworld)
+    srv.stage7.world_time.tick_time(tick_day)
     let old_rain_level = srv.stage7.weather.rain_level
     let old_thunder_level = srv.stage7.weather.thunder_level
     let prev_sent_raining = srv.stage7.weather.sent_raining
@@ -620,14 +648,12 @@ pub fn step_stage7_world_tick(mut srv: ServerState) needs { xb_net.NetTransport 
     s7_step_falling_blocks(mut srv)
     s7_prune_extra_summon_nbt(mut srv)
 
-    // Fast path: skip border scan when nobody is online or border is at default max stationary size.
+    // Fast path: skip border scan when nobody is online or all borders are at default max stationary size.
     if srv.play_conns.is_empty() {
         return
     }
-    if srv.stage7.world_border.lerp_duration_ticks == 0u64
-        && srv.stage7.world_border.target_size >= xb_rules.WORLD_BORDER_MAX_SIZE
-        && srv.stage7.world_border.center_x == 0.0
-        && srv.stage7.world_border.center_z == 0.0 {
+    if srv.stage7.world_borders.is_empty()
+        && wb_is_unbounded_stationary(srv.stage7.world_border) {
         return
     }
 
@@ -640,7 +666,8 @@ pub fn step_stage7_world_tick(mut srv: ServerState) needs { xb_net.NetTransport 
         if srv.sessions.get_view(cid) is .Some(s) {
             if !s.vitals.dead
                 && (s.vitals.gamemode == .Survival || s.vitals.gamemode == .Adventure) {
-                let dmg = srv.stage7.world_border.damage_for_pos(cur_tick, s.x, s.z)
+                let dim = stage10_player_dim(srv.stage10, cid)
+                let dmg = wb_damage_for_dim(srv, dim, cur_tick, s.x, s.z)
                 if dmg > 0.0f32 {
                     wb_hit.push(cid)
                 }
@@ -651,7 +678,8 @@ pub fn step_stage7_world_tick(mut srv: ServerState) needs { xb_net.NetTransport 
     for i in 0..wb_hit.len() {
         let cid = wb_hit[i]
         let .Some(s) = srv.sessions.remove(cid) else { continue }
-        let dmg = srv.stage7.world_border.damage_for_pos(cur_tick, s.x, s.z)
+        let dim = stage10_player_dim(srv.stage10, cid)
+        let dmg = wb_damage_for_dim(srv, dim, cur_tick, s.x, s.z)
         if dmg > 0.0f32 && !s.vitals.dead {
             let hurt = session_hurt_state(srv, s)
             let armor = xb_combat.ArmorProfile.empty()
@@ -743,13 +771,9 @@ priv fn clone_exec_ctx(ctx: CmdExecCtx) -> CmdExecCtx {
 
 priv fn s7_initial_execute_budget(srv: ServerState) -> u32 {
     let raw = srv.stage7.gamerules.max_command_chain_length
-    if raw <= 0 {
-        0u32
-    } else if raw.to_u64() > MAX_S7_EXECUTE_BUDGET.to_u64() {
-        MAX_S7_EXECUTE_BUDGET
-    } else {
-        raw.to_u32()
-    }
+    if raw <= 0 { return 1u32 }
+    if raw.to_u64() > MAX_S7_EXECUTE_BUDGET.to_u64() { return MAX_S7_EXECUTE_BUDGET }
+    raw.to_u32()
 }
 
 priv fn s7_required_op_level(cmd: xb_commands.ParsedCommand) -> (u8, str) {
@@ -829,18 +853,274 @@ priv fn s7_sb_plugin_key(objective: str, holder: str) -> str {
     "${objective.len()}:$objective:$holder"
 }
 
-/// True when a selector's players are global across dimensions (vanilla
-/// `EntitySelector.world_limited` is false for `@a`/`@p`/`@r` without
-/// position/distance/volume filters).
-priv fn s7_selector_global_players(sel: xb_commands.EntitySelector) -> bool {
-    let world_limited = sel.distance is .Some(_) || sel.x is .Some(_) || sel.y is .Some(_)
-        || sel.z is .Some(_) || sel.dx is .Some(_) || sel.dy is .Some(_) || sel.dz is .Some(_)
-    if world_limited {
-        return false
+/// Translates `key` with `args`, falling back to `fallback` when the key is missing.
+priv fn s7_tr_fallback(srv: ServerState, key: str, args: [str], fallback: str) -> str {
+    let rendered = s7_tr(srv, key, args)
+    if rendered == key {
+        s7_lang_format(fallback, args)
+    } else {
+        rendered
     }
-    match sel.kind {
-        .AllPlayers | .NearestPlayer | .RandomPlayer | .PlayerName | .EntityUuid => true,
-        _ => false,
+}
+
+/// Validates a worldborder target size against `[1.0, 59999968.0]`.
+priv fn s7_wb_validate_size(srv: ServerState, size: f64) -> Option<str> {
+    if !std.f64.is_finite(size) || size < xb_rules.WORLD_BORDER_MIN_SIZE {
+        return .Some(s7_tr_fallback(
+            srv,
+            "commands.worldborder.set.failed.small",
+            [],
+            "World border cannot be smaller than 1 block wide",
+        ))
+    }
+    if size > xb_rules.WORLD_BORDER_MAX_SIZE {
+        return .Some(s7_tr_fallback(
+            srv,
+            "commands.worldborder.set.failed.big",
+            ["5.9999968E7"],
+            "World border cannot be bigger than 5.9999968E7 blocks wide",
+        ))
+    }
+    .None
+}
+
+/// Validates a worldborder center coordinate against `[-29999984.0, 29999984.0]`.
+priv fn s7_wb_validate_center(srv: ServerState, cx: f64, cz: f64) -> Option<str> {
+    if !std.f64.is_finite(cx) || !std.f64.is_finite(cz)
+        || cx < -29999984.0 || cx > 29999984.0
+        || cz < -29999984.0 || cz > 29999984.0 {
+        return .Some(s7_tr_fallback(
+            srv,
+            "commands.worldborder.set.failed.far",
+            ["2.9999984E7"],
+            "World border cannot be further out than 2.9999984E7 blocks",
+        ))
+    }
+    .None
+}
+
+/// Reads a container slot from any supported block entity at `bpos` in the active dimension.
+priv fn s7_be_get_slot(
+    mut srv: ServerState,
+    bpos: xb_math.BlockPos,
+    slot: str,
+) -> Option<xb_menu.ItemStack> {
+    let .Some(be) = srv.stage6.block_entities.remove(bpos) else { return .None }
+    let out: Option<xb_menu.ItemStack> = .None
+    match move be {
+        .Chest(c) => {
+            if s7_container_slot_index(slot, c.slots.len()) is .Some(idx) {
+                out = .Some(xb_menu.clone_stack(c.slots[idx]))
+            }
+            srv.stage6.block_entities.insert(bpos, .Chest(move c))
+        },
+        .Barrel(c) => {
+            if s7_container_slot_index(slot, c.slots.len()) is .Some(idx) {
+                out = .Some(xb_menu.clone_stack(c.slots[idx]))
+            }
+            srv.stage6.block_entities.insert(bpos, .Barrel(move c))
+        },
+        .ShulkerBox(c) => {
+            if s7_container_slot_index(slot, c.slots.len()) is .Some(idx) {
+                out = .Some(xb_menu.clone_stack(c.slots[idx]))
+            }
+            srv.stage6.block_entities.insert(bpos, .ShulkerBox(move c))
+        },
+        .Hopper(h) => {
+            if s7_container_slot_index(slot, h.slots.len()) is .Some(idx) {
+                out = .Some(xb_menu.clone_stack(h.slots[idx]))
+            }
+            srv.stage6.block_entities.insert(bpos, .Hopper(move h))
+        },
+        .Furnace(f) => {
+            if s7_container_slot_index(slot, 3u64) is .Some(idx) {
+                out = if idx == 0u64 {
+                    .Some(xb_menu.clone_stack(f.input))
+                } else if idx == 1u64 {
+                    .Some(xb_menu.clone_stack(f.fuel))
+                } else {
+                    .Some(xb_menu.clone_stack(f.output))
+                }
+            }
+            srv.stage6.block_entities.insert(bpos, .Furnace(move f))
+        },
+        .BrewingStand(bs) => {
+            if s7_container_slot_index(slot, 5u64) is .Some(idx) {
+                if idx < 3u64 && idx < bs.bottles.len() {
+                    out = .Some(xb_menu.clone_stack(bs.bottles[idx]))
+                } else if idx == 3u64 {
+                    out = .Some(xb_menu.clone_stack(bs.ingredient))
+                } else if idx == 4u64 {
+                    out = .Some(xb_menu.clone_stack(bs.blaze_powder))
+                } else if idx < 3u64 {
+                    out = .Some(xb_menu.ItemStack.empty())
+                }
+            }
+            srv.stage6.block_entities.insert(bpos, .BrewingStand(move bs))
+        },
+        .Dispenser(d) => {
+            if s7_container_slot_index(slot, d.slots.len()) is .Some(idx) {
+                out = .Some(xb_menu.clone_stack(d.slots[idx]))
+            }
+            srv.stage6.block_entities.insert(bpos, .Dispenser(move d))
+        },
+        .Dropper(d) => {
+            if s7_container_slot_index(slot, d.slots.len()) is .Some(idx) {
+                out = .Some(xb_menu.clone_stack(d.slots[idx]))
+            }
+            srv.stage6.block_entities.insert(bpos, .Dropper(move d))
+        },
+        .Crafter(c) => {
+            if s7_container_slot_index(slot, c.slots.len()) is .Some(idx) {
+                out = .Some(xb_menu.clone_stack(c.slots[idx]))
+            }
+            srv.stage6.block_entities.insert(bpos, .Crafter(move c))
+        },
+        other => {
+            srv.stage6.block_entities.insert(bpos, move other)
+        },
+    }
+    out
+}
+
+/// Writes a container slot on any supported block entity at `bpos` in the active dimension.
+priv fn s7_be_set_slot(
+    mut srv: ServerState,
+    bpos: xb_math.BlockPos,
+    slot: str,
+    move stack: xb_menu.ItemStack,
+) -> bool {
+    let .Some(be) = srv.stage6.block_entities.remove(bpos) else { return false }
+    let ok = false
+    match move be {
+        .Chest(c) => {
+            if s7_container_slot_index(slot, c.slots.len()) is .Some(idx) {
+                c.slots[idx] = move stack
+                ok = true
+            }
+            srv.stage6.block_entities.insert(bpos, .Chest(move c))
+        },
+        .Barrel(c) => {
+            if s7_container_slot_index(slot, c.slots.len()) is .Some(idx) {
+                c.slots[idx] = move stack
+                ok = true
+            }
+            srv.stage6.block_entities.insert(bpos, .Barrel(move c))
+        },
+        .ShulkerBox(c) => {
+            if s7_container_slot_index(slot, c.slots.len()) is .Some(idx) {
+                c.slots[idx] = move stack
+                ok = true
+            }
+            srv.stage6.block_entities.insert(bpos, .ShulkerBox(move c))
+        },
+        .Hopper(h) => {
+            if s7_container_slot_index(slot, h.slots.len()) is .Some(idx) {
+                h.slots[idx] = move stack
+                ok = true
+            }
+            srv.stage6.block_entities.insert(bpos, .Hopper(move h))
+        },
+        .Furnace(f) => {
+            if s7_container_slot_index(slot, 3u64) is .Some(idx) {
+                if idx == 0u64 {
+                    xb_block_entities.furnace_set_input(mut f, mut stack)
+                } else if idx == 1u64 {
+                    f.fuel = move stack
+                } else {
+                    f.output = move stack
+                }
+                ok = true
+            }
+            srv.stage6.block_entities.insert(bpos, .Furnace(move f))
+        },
+        .BrewingStand(bs) => {
+            if s7_container_slot_index(slot, 5u64) is .Some(idx) {
+                if idx < 3u64 {
+                    while bs.bottles.len() <= idx {
+                        bs.bottles.push(xb_menu.ItemStack.empty())
+                    }
+                    bs.bottles[idx] = move stack
+                    ok = true
+                } else if idx == 3u64 {
+                    bs.ingredient = move stack
+                    ok = true
+                } else if idx == 4u64 {
+                    bs.blaze_powder = move stack
+                    ok = true
+                }
+            }
+            srv.stage6.block_entities.insert(bpos, .BrewingStand(move bs))
+        },
+        .Dispenser(d) => {
+            if s7_container_slot_index(slot, d.slots.len()) is .Some(idx) {
+                d.slots[idx] = move stack
+                ok = true
+            }
+            srv.stage6.block_entities.insert(bpos, .Dispenser(move d))
+        },
+        .Dropper(d) => {
+            if s7_container_slot_index(slot, d.slots.len()) is .Some(idx) {
+                d.slots[idx] = move stack
+                ok = true
+            }
+            srv.stage6.block_entities.insert(bpos, .Dropper(move d))
+        },
+        .Crafter(c) => {
+            if s7_container_slot_index(slot, c.slots.len()) is .Some(idx) {
+                c.slots[idx] = move stack
+                ok = true
+            }
+            srv.stage6.block_entities.insert(bpos, .Crafter(move c))
+        },
+        other => {
+            srv.stage6.block_entities.insert(bpos, move other)
+        },
+    }
+    ok
+}
+
+priv fn s7_selector_global_players(sel: xb_commands.EntitySelector) -> bool {
+    !cmd_selector_world_limited(sel)
+}
+
+priv fn s7_player_candidate(
+    srv: ServerState,
+    eid: i32,
+    name: str,
+    x: f64,
+    y: f64,
+    z: f64,
+    height: f64,
+    mode: xb_player.GameMode,
+    connected: bool,
+) -> xb_commands.SelectorCandidate {
+    let tags: Vec<str> = []
+    if srv.stage7.entity_tags.get_view(eid) is .Some(tset) {
+        let tv = tset.items_view()
+        for j in 0..tv.len() {
+            tags.push(tv[j].clone())
+        }
+    }
+    let scores: Map<str, i32> = Map.new()
+    let objectives = srv.stage7.scoreboard.objectives.keys_view()
+    for j in 0..objectives.len() {
+        if srv.stage7.scoreboard.get_score(objectives[j], name) is .Some(val) {
+            scores.insert(objectives[j].clone(), val)
+        }
+    }
+    xb_commands.SelectorCandidate {
+        entity_id: eid,
+        name: name.clone(),
+        entity_type: "minecraft:player",
+        is_player: connected,
+        x, y, z,
+        width: 0.6f32.to_f64(),
+        height,
+        gamemode: gamemode_name(mode),
+        team: srv.stage7.scoreboard.team_of(name) ?? "",
+        tags: move tags,
+        scores: move scores,
     }
 }
 
@@ -854,55 +1134,39 @@ priv fn build_selector_candidates_with_uuids(
     let uuids: Vec<str> = Vec.with_capacity(ids.len())
     for i in 0..ids.len() {
         if srv.sessions.get_view(ids[i]) is .Some(s) {
-            if !players_global && stage10_player_dim(srv.stage10, ids[i]) != dim {
+            if !cmd_selector_in_scope(srv, dim, players_global, stage10_player_dim(srv.stage10, ids[i])) {
                 continue
             }
-            let team_name = srv.stage7.scoreboard.team_of(s.name) ?? ""
-            let tags_vec: Vec<str> = []
-            if srv.stage7.entity_tags.get_view(s.entity_id) is .Some(tset) {
-                let tv = tset.items_view()
-                for j in 0..tv.len() {
-                    tags_vec.push(tv[j].clone())
-                }
-            }
-            let scores_map: Map<str, i32> = Map.new()
-            let obj_keys = srv.stage7.scoreboard.objectives.keys_view()
-            for j in 0..obj_keys.len() {
-                let obj_name = obj_keys[j]
-                if srv.stage7.scoreboard.get_score(obj_name, s.name) is .Some(val) {
-                    scores_map.insert(obj_name.clone(), val)
-                }
-            }
             uuids.push(s.uuid.to_dashed_str())
-            out.push(xb_commands.SelectorCandidate {
-                entity_id: s.entity_id,
-                name: s.name.clone(),
-                entity_type: "minecraft:player",
-                is_player: true,
-                x: s.x,
-                y: s.y,
-                z: s.z,
-                width: 0.6f32.to_f64(),
-                height: 1.8f32.to_f64(),
-                gamemode: gamemode_name(s.vitals.gamemode),
-                team: move team_name,
-                tags: move tags_vec,
-                scores: move scores_map,
-            })
+            out.push(s7_player_candidate(
+                srv, s.entity_id, s.name, s.x, s.y, s.z, 1.8f32.to_f64(), s.vitals.gamemode, true,
+            ))
         }
     }
     (out, uuids)
 }
 
-/// Like `build_selector_candidates_with_uuids`, additionally including Stage 8 mobs and ground items.
+/// Entity queries include virtual players, but connection-only commands never target them.
 priv fn build_all_selector_candidates_with_uuids(
     srv: ServerState,
     dim: xb_survival.SurvivalDim,
-    players_global: bool,
+    global: bool,
 ) -> (Vec<xb_commands.SelectorCandidate>, Vec<str>) {
-    let (base_out, base_uuids) = build_selector_candidates_with_uuids(srv, dim, players_global)
+    let (base_out, base_uuids) = build_selector_candidates_with_uuids(srv, dim, global)
     let out: Vec<xb_commands.SelectorCandidate> = base_out
     let uuids: Vec<str> = base_uuids
+
+    let virtual_ids = srv.virtual_players.entries.keys_view()
+    for i in 0..virtual_ids.len() {
+        let eid = virtual_ids[i]
+        let .Some(vp) = srv.virtual_players.entries.get_view(eid) else { continue }
+        if vp.dead || vp.health <= 0.0f32 || !cmd_selector_in_scope(srv, dim, global, dim_of_code(vp.dim)) {
+            continue
+        }
+        let height = if vp.crouching { 1.5 } else { DEFAULT_PLAYER_HEIGHT }
+        uuids.push("")
+        out.push(s7_player_candidate(srv, eid, vp.profile_name, vp.x, vp.y, vp.z, height, .Survival, false))
+    }
 
     // Stage 8 mobs (alive rows only).
     let mob_n = srv.stage8.mobs.hot.len()
@@ -913,7 +1177,7 @@ priv fn build_all_selector_candidates_with_uuids(
                 continue
             }
             let eid = hot.entity_id[i].cast_signed()
-            if s8_entity_dim(srv, eid) != dim {
+            if !cmd_selector_in_scope(srv, dim, global, s8_entity_dim(srv, eid)) {
                 continue
             }
             let base_type_name = match xb_mobs.MobKind.from_id(hot.kind_id[i]) {
@@ -957,7 +1221,7 @@ priv fn build_all_selector_candidates_with_uuids(
     let gkeys = srv.ground_stacks.keys_view()
     for i in 0..gkeys.len() {
         let ieid = gkeys[i]
-        if s8_entity_dim(srv, ieid) != dim {
+        if !cmd_selector_in_scope(srv, dim, global, s8_entity_dim(srv, ieid)) {
             continue
         }
         let .Some(slot) = srv.entities.slot_by_entity_id(ieid) else { continue }
@@ -997,7 +1261,7 @@ priv fn build_all_selector_candidates_with_uuids(
             continue
         }
         let eid = fb.entity_id
-        if s8_entity_dim(srv, eid) != dim {
+        if !cmd_selector_in_scope(srv, dim, global, s8_entity_dim(srv, eid)) {
             continue
         }
         let tags_vec: Vec<str> = []
@@ -1031,7 +1295,7 @@ priv fn build_all_selector_candidates_with_uuids(
         if !e.alive {
             continue
         }
-        if s8_u8_to_dim(e.dim) != dim {
+        if !cmd_selector_in_scope(srv, dim, global, s8_u8_to_dim(e.dim)) {
             continue
         }
         let tags_vec: Vec<str> = []
@@ -1067,7 +1331,7 @@ priv fn build_all_selector_candidates_with_uuids(
         if !o.alive {
             continue
         }
-        if s8_u8_to_dim(o.dim) != dim {
+        if !cmd_selector_in_scope(srv, dim, global, s8_u8_to_dim(o.dim)) {
             continue
         }
         let tags_vec: Vec<str> = []
@@ -1103,57 +1367,13 @@ priv fn resolve_selector_entities(
     sel: xb_commands.EntitySelector,
     ctx: CmdExecCtx,
 ) -> Vec<i32> {
-    let pg = s7_selector_global_players(sel)
-    let (cands, uuids) = build_all_selector_candidates_with_uuids(srv, ctx.dim, pg)
-    let seed = s7_next_selector_seed(mut srv, 0x53375F454E54u64)
-    let expected_opt = sel.nbt.clone()
-    if expected_opt is .None {
-        return xb_commands.resolve_selector_with_uuids(
-            sel,
-            ctx.origin_id,
-            ctx.ox,
-            ctx.oy,
-            ctx.oz,
-            cands.view_of(),
-            uuids.view_of(),
-            seed,
-        )
-    }
-    let base = xb_commands.EntitySelector.copy_without_nbt_and_limit(sel)
-    let ids = xb_commands.resolve_selector_with_uuids(
-        base,
-        ctx.origin_id,
-        ctx.ox,
-        ctx.oy,
-        ctx.oz,
-        cands.view_of(),
-        uuids.view_of(),
-        seed,
-    )
-    let .Some(expected) = expected_opt else { return [] }
-    let filtered: Vec<i32> = []
-    for i in 0..ids.len() {
-        let comp = s7_data_entity_compound(srv, ids[i])
-        let actual = xb_nbt.NbtTag.Compound(comp)
-        if xb_nbt.compare_nbt(.Compound(xb_nbt.clone_compound(expected)), .Some(actual)) {
-            filtered.push(ids[i])
-        }
-    }
-    let lim_opt = xb_commands.EntitySelector.effective_limit(sel)
-    if lim_opt is .Some(lim) {
-        let lu = lim.to_u64()
-        if filtered.len() > lu {
-            let out: Vec<i32> = Vec.with_capacity(lu)
-            for i in 0..lu {
-                out.push(filtered[i])
-            }
-            return out
-        }
-    }
-    filtered
+    cmd_select_entities(mut srv, sel, ctx, 0x53375F454E54u64, false)
 }
 
 priv fn s7_entity_pos(srv: ServerState, eid: i32) -> Option<(f64, f64, f64, f32, f32)> {
+    if srv.virtual_players.entries.get_view(eid) is .Some(vp) {
+        return .Some((vp.x, vp.y, vp.z, vp.yaw, vp.pitch))
+    }
     if find_conn_by_entity_id(srv, eid) is .Some(cid) {
         if srv.sessions.get_view(cid) is .Some(s) {
             return .Some((s.x, s.y, s.z, s.yaw, s.pitch))
@@ -1198,6 +1418,9 @@ priv fn s7_entity_pos(srv: ServerState, eid: i32) -> Option<(f64, f64, f64, f32,
 }
 
 priv fn s7_entity_name(srv: ServerState, eid: i32) -> str {
+    if srv.virtual_players.entries.get_view(eid) is .Some(vp) {
+        return vp.profile_name.clone()
+    }
     if find_conn_by_entity_id(srv, eid) is .Some(cid) {
         if srv.sessions.get_view(cid) is .Some(s) {
             return s.name.clone()
@@ -1240,19 +1463,8 @@ priv fn resolve_target_conns(
     sel: xb_commands.EntitySelector,
     ctx: CmdExecCtx,
 ) -> Vec<u64> {
-    let pg = s7_selector_global_players(sel)
-    let (cands, uuids) = build_selector_candidates_with_uuids(srv, ctx.dim, pg)
-    let seed = s7_next_selector_seed(mut srv, 0x53375F53454Cu64)
-    let eids = xb_commands.resolve_selector_with_uuids(
-        sel,
-        ctx.origin_id,
-        ctx.ox,
-        ctx.oy,
-        ctx.oz,
-        cands.view_of(),
-        uuids.view_of(),
-        seed,
-    )
+    let seed_tag = if sel.nbt is .Some(_) { 0x53375F454E54u64 } else { 0x53375F53454Cu64 }
+    let eids = cmd_select_entities(mut srv, sel, ctx, seed_tag, true)
     let out: Vec<u64> = []
     for i in 0..eids.len() {
         if find_conn_by_entity_id(srv, eids[i]) is .Some(cid) {
@@ -1268,6 +1480,9 @@ priv fn resolve_holder_names(
     ctx: CmdExecCtx,
 ) -> Vec<str> {
     if sel.kind == xb_commands.SelectorKind.PlayerName {
+        if sel.target_name == "*" {
+            return []
+        }
         return [sel.target_name.clone()]
     }
     let pg = s7_selector_global_players(sel)
@@ -1290,6 +1505,9 @@ priv fn resolve_holder_names(
                 out.push(s.name.clone())
             }
         }
+    }
+    if out.is_empty() && sel.kind == xb_commands.SelectorKind.EntityUuid {
+        return [sel.target_name.clone()]
     }
     out
 }

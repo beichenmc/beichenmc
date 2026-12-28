@@ -77,8 +77,14 @@ priv fn s7_data_entity_compound(srv: ServerState, eid: i32) -> xb_nbt.NbtCompoun
         let keys = shown.keys_view()
         for i in 0..keys.len() {
             let k = keys[i]
-            if comp.contains(k) || k == "FallDistance" || k == "NoAI" || k == "Age" {
+            if comp.contains(k) || k == "FallDistance" || k == "NoAI" {
                 continue
+            }
+            if k == "Age" {
+                let is_tadpole = srv.stage8.mobs.kind_of(eid.cast_unsigned()) is .Some(.Tadpole)
+                if !is_tadpole {
+                    continue
+                }
             }
             if vehicle && (k == "AbsorptionAmount" || k == "Health" || k == "HurtTime" || k == "PersistenceRequired") {
                 continue
@@ -86,6 +92,9 @@ priv fn s7_data_entity_compound(srv: ServerState, eid: i32) -> xb_nbt.NbtCompoun
             if shown.get_cloned(k) is .Some(tag) {
                 comp.insert(k.clone(), move tag)
             }
+        }
+        if find_conn_by_entity_id(srv, eid).is_none() {
+            comp.put_int("PortalCooldown", dt_entity_portal_cooldown_i32(srv, eid))
         }
         let _ = comp.remove("id")
         return comp
@@ -174,14 +183,11 @@ priv fn s7_parse_item_spec(
     let .Some(st) = st_opt else {
         return .None
     }
-    if id_end < s.len() && s.ends_with("]") {
+    if id_end < s.len() {
+        if !s.ends_with("]") { return .None }
         let inner = s[(id_end + 1u64)..(s.len() - 1u64)].trim()
         if !inner.is_empty() {
-            let comps_opt = s7_parse_component_patch(inner)
-            let comps = match comps_opt {
-                .Some(c) => c,
-                .None => xb_nbt.NbtCompound.new(),
-            }
+            let .Some(comps) = s7_parse_component_patch(inner) else { return .None }
             let ck = comps.keys_view()
             for i in 0..ck.len() {
                 let k = ck[i]
@@ -202,6 +208,12 @@ priv fn s7_parse_item_spec(
         }
     }
     xb_menu.extract_typed_item_components(mut st)
+    // `new_item_stack_by_name` clamps against the prototype cap before component
+    // patches are applied; re-apply `qty` clamped to the effective max stack.
+    if !xb_menu.is_empty(st) {
+        let eff_cap = xb_menu.max_stack_size(st).to_u32()
+        st.count = (if qty > eff_cap { eff_cap } else { qty }).to_u8()
+    }
     .Some(st)
 }
 
@@ -485,21 +497,11 @@ priv fn s7_entity_slot_stack(srv: ServerState, eid: i32, slot: str) -> Option<xb
     }
     let ueid = eid.cast_unsigned()
     if srv.stage8.mob_nbt_extra.get_view(ueid) is .Some(extra) {
-        if extra.get_compound("equipment") is .Some(eq) {
-            let eq_key = match low {
-                "weapon.mainhand" | "mainhand" => "mainhand",
-                "weapon.offhand" | "offhand" => "offhand",
-                "armor.head" | "head" => "head",
-                "armor.chest" | "chest" => "chest",
-                "armor.legs" | "legs" => "legs",
-                "armor.feet" | "feet" => "feet",
-                "saddle" => "saddle",
-                "body" => "body",
-                _ => "",
-            }
+        if extra.get_view("equipment") is .Some(xb_nbt.NbtTag.Compound(eq)) {
+            let eq_key = s7_equipment_key(low)
             if !eq_key.is_empty() {
-                if eq.get_compound(eq_key) is .Some(ic) {
-                    let st = s7_nbt_item_stack(srv, ic)
+                if eq.get_view(eq_key) is .Some(xb_nbt.NbtTag.Compound(ic)) {
+                    let st = sf_equipment_stack(srv, ic)
                     if !xb_menu.is_empty(st) {
                         return .Some(st)
                     }
@@ -519,7 +521,7 @@ priv fn s7_if_items_entity_count(
 ) -> u64 {
     let total: u64 = 0u64
     let slots = s7_expand_item_slots(slot, false)
-    let eids = resolve_selector_entities(mut srv, target, ctx)
+    let eids = cmd_resolve_live_selector_entities(mut srv, target, ctx)
     for i in 0..eids.len() {
         for si in 0..slots.len() {
             if s7_entity_slot_stack(srv, eids[i], slots[si]) is .Some(st) {
@@ -1168,6 +1170,9 @@ pub fn s7_item_display_name(srv: ServerState, st: xb_menu.ItemStack) -> str {
 
 /// Vanilla translated display name for live entity `eid`.
 pub fn s7_entity_display_name(srv: ServerState, eid: i32) -> str {
+    if srv.virtual_players.entries.get_view(eid) is .Some(vp) {
+        return vp.profile_name.clone()
+    }
     if find_conn_by_entity_id(srv, eid) is .Some(cid) {
         if srv.sessions.get_view(cid) is .Some(s) {
             return s.name.clone()
@@ -1209,7 +1214,13 @@ pub fn s7_entity_display_name(srv: ServerState, eid: i32) -> str {
     let fb_n = srv.stage7.falling_blocks.len()
     for i in 0..fb_n {
         if srv.stage7.falling_blocks[i].entity_id == eid && srv.stage7.falling_blocks[i].alive {
-            return "Falling Block"
+            let bname = s6_block_name_for_state(srv, srv.stage7.falling_blocks[i].state_id)
+            let block_label = s7_block_display_name(srv, bname)
+            let tpl = s7_lang(srv, "entity.minecraft.falling_block_type")
+            if !tpl.is_empty() {
+                return s7_lang_format(tpl, [block_label])
+            }
+            return "Falling $block_label"
         }
     }
     "Entity"
@@ -1352,7 +1363,7 @@ priv fn s7_fill_player_compound(srv: ServerState, s: Session, mut comp: xb_nbt.N
     comp.put_int("XpSeed", s.xp_seed)
     comp.put_int("XpTotal", s.xp_total)
     comp.put_short("HurtTime", s.hurt_invuln_ticks.to_i32().to_i16())
-    comp.put_int("PortalCooldown", 0)
+    comp.put_int("PortalCooldown", dt_player_portal_cooldown_i32(srv, s.entity_id.cast_unsigned()))
     comp.put_byte("Invulnerable", if srv.stage7.entity_invulnerable.contains(s.entity_id) { 1i8 } else { 0i8 })
     comp.put_byte("NoAI", if srv.stage7.entity_no_ai.contains(s.entity_id) { 1i8 } else { 0i8 })
     if s.inventory.sleeping {
@@ -1441,6 +1452,7 @@ priv fn s7_fill_mob_compound(srv: ServerState, eid: i32, ueid: u32, row: u64, mu
         .None => "minecraft:mob",
     }
     let hp: f32 = 0.0f32
+    let max_hp: f32 = 0.0f32
     let on_ground = false
     let hurt_time: u8 = 0u8
     let age_ticks: i32 = 0
@@ -1456,6 +1468,7 @@ priv fn s7_fill_mob_compound(srv: ServerState, eid: i32, ueid: u32, row: u64, mu
     {
         let v = srv.stage8.mobs.hot.view_of()
         hp = v.hp[row]
+        max_hp = v.max_hp[row]
         on_ground = v.on_ground[row]
         hurt_time = v.hurt_time[row]
         age_ticks = v.age_ticks[row]
@@ -1483,8 +1496,15 @@ priv fn s7_fill_mob_compound(srv: ServerState, eid: i32, ueid: u32, row: u64, mu
     rot.push(.Float(mpitch))
     comp.put_list("Rotation", move rot)
     comp.put_short("HurtTime", hurt_time.to_i32().to_i16())
+    if kind_opt is .Some(.Tadpole) {
+        age_ticks = s8_tadpole_live_age(srv, ueid, age_ticks)
+    }
     comp.put_int("Age", age_ticks)
     comp.put_byte("PersistenceRequired", if persistent { 1i8 } else { 0i8 })
+    if srv.stage8.mobs.death_loot.get_view(ueid) is .Some(pair) {
+        if !pair.0.is_empty() { comp.put_str("DeathLootTable", pair.0.clone()) }
+        if pair.1 != 0i64 { comp.put_long("DeathLootTableSeed", pair.1) }
+    }
     comp.put_byte("NoAI", if srv.stage7.entity_no_ai.contains(eid) { 1i8 } else { 0i8 })
     comp.put_byte("Invulnerable", if srv.stage7.entity_invulnerable.contains(eid) { 1i8 } else { 0i8 })
     if kind_opt is .Some(.Skeleton) {
@@ -1495,6 +1515,27 @@ priv fn s7_fill_mob_compound(srv: ServerState, eid: i32, ueid: u32, row: u64, mu
         if !has_stray {
             comp.put_int("StrayConversionTime", -1)
         }
+    }
+    if kind_opt is .Some(.SkeletonHorse) {
+        let trapped = srv.stage6.trap_horses.contains(ueid)
+        let trap_time: i32 = 0i32
+        if srv.stage8.mob_nbt_extra.get_view(ueid) is .Some(extra) {
+            if !trapped {
+                if extra.get_bool("SkeletonTrap") is .Some(v) {
+                    trapped = v
+                } else if extra.get_bool("Trap") is .Some(v) {
+                    trapped = v
+                }
+            }
+            if extra.get_int("SkeletonTrapTime") is .Some(v) {
+                trap_time = if v < 0i32 { 0i32 } else { v }
+            }
+        }
+        if !trapped {
+            trap_time = 0i32
+        }
+        comp.put_bool("SkeletonTrap", trapped)
+        comp.put_int("SkeletonTrapTime", trap_time)
     }
     if kind_opt is .Some(.Creeper) {
         let cs = srv.stage8.mobs.creeper_state_of(ueid)
@@ -1631,21 +1672,12 @@ priv fn s7_fill_mob_compound(srv: ServerState, eid: i32, ueid: u32, row: u64, mu
             comp.put_int_array("leash", move arr)
         }
     }
-    if srv.stage8.vehicle_kinds.lookup(ueid) is .Some(vk) {
-        if vk == "minecraft:hopper_minecart" || vk == "minecraft:chest_minecart" {
-            let items_list = xb_nbt.NbtList.new()
-            if srv.stage6.cart_items.get_view(eid) is .Some(slots) {
-                for i in 0..slots.len() {
-                    if xb_menu.is_empty(slots[i]) {
-                        continue
-                    }
-                    let ic = s7_item_stack_compound(srv, slots[i])
-                    ic.put_byte("Slot", i.to_i8())
-                    items_list.push(.Compound(ic))
-                }
-            }
-            comp.put_list("Items", move items_list)
+    if s8_veh_container_slots(srv, ueid) > 0u64 {
+        let items_list = match srv.stage6.cart_items.get_view(eid) {
+            .Some(slots) => s8_vehicle_items_nbt(srv, slots.view_of()),
+            .None => xb_nbt.NbtList.new(),
         }
+        comp.put_list("Items", move items_list)
     }
     if srv.stage8.vehicle_passengers.get_view(ueid) is .Some(plist) {
         let riders = xb_nbt.NbtList.new()
@@ -1662,6 +1694,39 @@ priv fn s7_fill_mob_compound(srv: ServerState, eid: i32, ueid: u32, row: u64, mu
         if !riders.is_empty() {
             comp.put_list("Passengers", move riders)
         }
+    }
+    if kind_opt is .Some(k) && k != .Boat && k != .Minecart && std.f32.is_finite(max_hp) && max_hp > 0.0f32 {
+        let raw_attrs: xb_nbt.NbtList = match srv.stage8.mob_nbt_extra.get_view(ueid) {
+            .Some(extra) => match extra.get_list("attributes") {
+                .Some(l) => l,
+                .None => xb_nbt.NbtList.new(),
+            },
+            .None => xb_nbt.NbtList.new(),
+        }
+        let attrs = xb_nbt.NbtList.with_capacity(raw_attrs.len() + 1u64)
+        let found = false
+        for i in 0..raw_attrs.len() {
+            match raw_attrs.get_cloned(i) {
+                .Some(xb_nbt.NbtTag.Compound(ac)) => {
+                    if ac.get_str("id") is .Some(id)
+                        && (id == "minecraft:max_health" || id == "max_health")
+                    {
+                        ac.put_double("base", max_hp.to_f64())
+                        found = true
+                    }
+                    attrs.push(.Compound(move ac))
+                },
+                .Some(tag) => attrs.push(move tag),
+                .None => {},
+            }
+        }
+        if !found {
+            let mh = xb_nbt.NbtCompound.new()
+            mh.put_str("id", "minecraft:max_health")
+            mh.put_double("base", max_hp.to_f64())
+            attrs.push(.Compound(move mh))
+        }
+        comp.put_list("attributes", move attrs)
     }
     s7_put_tags(mut comp, srv, eid)
 }
@@ -1909,6 +1974,25 @@ priv fn s7_append_extra_save_nbt(
 
 pub fn s7_build_entity_compound(srv: ServerState, eid: i32) -> xb_nbt.NbtCompound {
     let comp = xb_nbt.NbtCompound.new()
+    if srv.virtual_players.entries.get_view(eid) is .Some(vp) {
+        comp.put_str("id", "minecraft:player")
+        pb_put_uuid(mut comp, vp.uuid)
+        comp.put_str("Dimension", managed_key(srv, dim_of_code(vp.dim)))
+        comp.put_float("Health", vp.health)
+        comp.put_float("AbsorptionAmount", vp.absorption)
+        comp.put_byte("OnGround", if vp.on_ground { 1i8 } else { 0i8 })
+        comp.put_short("Fire", vp.fire_ticks.to_i16())
+        comp.put_int("foodLevel", vp.food.food)
+        comp.put_float("foodSaturationLevel", vp.food.saturation)
+        s7_put_vec3(mut comp, "Pos", vp.x, vp.y, vp.z)
+        s7_put_vec3(mut comp, "Motion", vp.vx, vp.vy, vp.vz)
+        let rot = xb_nbt.NbtList.new()
+        rot.push(.Float(vp.yaw))
+        rot.push(.Float(vp.pitch))
+        comp.put_list("Rotation", move rot)
+        s7_put_tags(mut comp, srv, eid)
+        return comp
+    }
     if find_conn_by_entity_id(srv, eid) is .Some(cid) {
         if srv.sessions.get_view(cid) is .Some(s) {
             s7_fill_player_compound(srv, s, mut comp)
@@ -1926,6 +2010,7 @@ pub fn s7_build_entity_compound(srv: ServerState, eid: i32) -> xb_nbt.NbtCompoun
                     if comp.contains(k) {
                         continue
                     }
+                    if k == "DeathLootTable" || k == "DeathLootTableSeed" { continue }
                     if k == "Tags" || k == "Motion" || k == "NoAI" || k == "Invulnerable" || k == "VillagerData" || k == "Offers" || k == "Gossips" || k == "Passengers" {
                         continue
                     }
@@ -2053,7 +2138,7 @@ priv fn exec_s7_data_get_entity(
     scale: Option<f64>,
     ctx: CmdExecCtx,
 ) -> str {
-    let eids = resolve_selector_entities(mut srv, target, ctx)
+    let eids = cmd_resolve_live_selector_entities(mut srv, target, ctx)
     if eids.is_empty() {
         return "No entity was found"
     }
@@ -2181,9 +2266,13 @@ priv fn exec_s7_data_get_storage(
     "Storage $id has the following contents: ${xb_nbt.to_snbt_display(tag)}"
 }
 
+priv fn s7_data_is_player(srv: ServerState, eid: i32) -> bool {
+    find_conn_by_entity_id(srv, eid).is_some() || srv.virtual_players.entries.contains(eid)
+}
+
 /// Writes a full entity compound back into live state (mobs only; players refuse).
 priv fn s7_set_data_entity(mut srv: ServerState, eid: i32, comp: xb_nbt.NbtCompound) -> bool needs { xb_net.NetTransport } {
-    if find_conn_by_entity_id(srv, eid) is .Some(_) {
+    if s7_data_is_player(srv, eid) {
         return false
     }
     let ueid = eid.cast_unsigned()
@@ -2204,66 +2293,187 @@ priv fn s7_set_data_entity(mut srv: ServerState, eid: i32, comp: xb_nbt.NbtCompo
         let _ = srv.stage7.entity_invulnerable.remove(eid)
     }
     s7_apply_summon_nbt(mut srv, ueid, comp)
-    if srv.stage8.mobs.kind_of(ueid) is .Some(.Creeper) {
-        s8_sync_mob_metadata(mut srv, ueid)
-    }
+    s8_sync_mob_metadata(mut srv, ueid)
     true
 }
 
-priv fn s7_modify_op_from_spec(spec: xb_commands.DataModifySpec) -> xb_commands.NbtModifyOp {
-    if spec.op == "append" {
-        return xb_commands.NbtModifyOp.Append
-    }
-    if spec.op == "prepend" {
-        return xb_commands.NbtModifyOp.Prepend
-    }
-    if spec.op == "merge" {
-        return xb_commands.NbtModifyOp.Merge
-    }
-    if spec.op == "insert" {
-        let idx = spec.index ?? 0i32
-        let u = if idx < 0 { 0u64 } else { idx.to_u64() }
-        return xb_commands.NbtModifyOp.Insert(u)
-    }
-    xb_commands.NbtModifyOp.Set
+@derive(Show)
+priv struct DataSourceError {
+    message: str
 }
 
-priv fn s7_resolve_modify_value(
+priv fn s7_source_error(move message: str) -> DataSourceError {
+    DataSourceError { message: move message }
+}
+
+priv fn s7_source_tags(move comp: xb_nbt.NbtCompound, path: Option<str>) -> Vec<xb_nbt.NbtTag> fails { DataSourceError } {
+    let .Some(raw) = path else { return [.Compound(move comp)] }
+    let .Some(p) = s7_nbt_path_parse(raw) else { fail s7_source_error("Invalid NBT path element") }
+    let tags = p.get(comp)
+    if tags.is_empty() { fail s7_source_error("Found no elements matching $raw") }
+    tags
+}
+
+priv fn s7_single_source_entity(mut srv: ServerState, target: xb_commands.EntitySelector, ctx: CmdExecCtx) -> i32 fails { DataSourceError } {
+    let ids = cmd_resolve_live_selector_entities(mut srv, target, ctx)
+    if ids.is_empty() {
+        if target.kind == .PlayerName { fail s7_source_error("No player was found") }
+        fail s7_source_error("No entity was found")
+    }
+    if ids.len() != 1 { fail s7_source_error("Only one entity is allowed, but the provided selector allows more than one") }
+    ids[0]
+}
+
+priv fn s7_resolve_modify_values(
     mut srv: ServerState,
-    spec: xb_commands.DataModifySpec,
+    source: xb_commands.DataModifySource,
     ctx: CmdExecCtx,
-) -> Option<xb_nbt.NbtTag> {
-    match spec.source {
-        .Value(tag) => .Some(xb_nbt.clone_tag(tag)),
+) -> Vec<xb_nbt.NbtTag> fails { DataSourceError } {
+    match source {
+        .Value(tag) => [xb_nbt.clone_tag(tag)],
+        .Compute { context, float, provider } => [s7_compute_tag(mut srv, context, float, provider, ctx)?],
         .FromEntity { target, path } => {
-            let eids = resolve_selector_entities(mut srv, target, ctx)
-            if eids.is_empty() {
-                return .None
-            }
-            let comp = s7_data_entity_compound(srv, eids[0])
-            let p2: Option<str> = match path {
-                .Some(s) => .Some(s.clone()),
-                .None => .None,
-            }
-            s7_data_lookup_tag(move comp, p2)
+            let eid = s7_single_source_entity(mut srv, target, ctx)?
+            s7_source_tags(s7_data_entity_compound(srv, eid), path)?
         },
         .FromBlock { pos, path } => {
             let bpos = s7_resolve_block_pos(pos, ctx)
+            if !cmd_world_has_chunk(srv, ctx.dim, bpos.chunk_pos()) {
+                fail s7_source_error("That position is not loaded")
+            }
+            let entered = dim_enter(mut srv, ctx.dim)
+            let exists = srv.stage6.block_entities.get_view(bpos).is_some()
             let comp = s7_data_block_compound(srv, ctx.dim, bpos)
-            let p2: Option<str> = match path {
-                .Some(s) => .Some(s.clone()),
-                .None => .None,
-            }
-            s7_data_lookup_tag(move comp, p2)
+            if entered { dim_leave(mut srv) }
+            if !exists { fail s7_source_error("The target block is not a block entity") }
+            s7_source_tags(move comp, path)?
         },
-        .FromStorage { id, path } => {
-            let comp = s7_data_storage_compound(srv, id)
-            let p2: Option<str> = match path {
-                .Some(s) => .Some(s.clone()),
-                .None => .None,
-            }
-            s7_data_lookup_tag(move comp, p2)
+        .FromStorage { id, path } => s7_source_tags(s7_data_storage_compound(srv, id), path)?,
+    }
+}
+
+// Bounds count UTF-16 code units, not bytes or Unicode scalar values.
+priv fn s7_data_string(move tag: xb_nbt.NbtTag, range: xb_commands.DataStringRange) -> xb_nbt.NbtTag fails { DataSourceError } {
+    let text = match move tag {
+        .String(s) => move s,
+        t => {
+            if !t.is_numeric() { fail s7_source_error("Expected value, got: ${t.to_snbt()}") }
+            t.to_snbt()
         },
+    }
+    let .Some(first) = range.start else { return .String(move text) }
+    let len = 0i64
+    for cp in text.chars() {
+        len += if cp > 65535 { 2i64 } else { 1i64 }
+    }
+    let a = first.to_i64()
+    let b = match range.end { .Some(v) => v.to_i64(), .None => len }
+    if a < 0 { a += len }
+    if b < 0 { b += len }
+    if a < 0 || b > len || a > b { fail s7_source_error("Invalid substring indices: $a, $b") }
+    if a == b { return .String("") }
+    let out = ""
+    let unit = 0i64
+    let byte = 0u64
+    for cp in text.chars() {
+        if unit >= b { break }
+        let width = if cp > 65535 { 2i64 } else { 1i64 }
+        let bytes = if cp < 128 { 1u64 } else if cp < 2048 { 2u64 } else if cp < 65536 { 3u64 } else { 4u64 }
+        if unit + width > a {
+            if unit < a || unit + width > b { out.push("�") }
+            else { out.push(text[byte..byte + bytes]) }
+        }
+        byte += bytes
+        unit += width
+    }
+    .String(move out)
+}
+
+priv fn s7_apply_modify(
+    mut comp: xb_nbt.NbtCompound,
+    p: xb_commands.NbtPath,
+    spec: xb_commands.DataModifySpec,
+    move values: Vec<xb_nbt.NbtTag>,
+) fails { DataSourceError } {
+    if spec.stringify is .Some(range) {
+        for i in 0..values.len() {
+            let tag = std.mem.replace(mut values[i], .End)
+            values[i] = s7_data_string(move tag, range)?
+        }
+    }
+    let unchanged = "Nothing changed. The specified properties already have these values"
+    if spec.op == "set" {
+        let last = values.pop() catch { NotFound { .. } => fail s7_source_error(unchanged) }
+        let targets = p.get(comp)
+        if !targets.is_empty() {
+            let same = true
+            for t in targets {
+                if t != last {
+                    same = false
+                    break
+                }
+            }
+            if same { fail s7_source_error(unchanged) }
+        }
+        if p.modify(mut comp, .Set, move last) == 0 { fail s7_source_error(unchanged) }
+        return
+    }
+    let targets = p.get(comp)
+    if spec.op == "merge" {
+        let combined = xb_nbt.NbtCompound.new()
+        for v in values {
+            let .Compound(c) = v else { fail s7_source_error("Expected object, got: ${v.to_snbt()}") }
+            let _ = xb_commands.merge_compound(mut combined, c)
+        }
+        for t in targets {
+            if t.as_compound_view().is_none() { fail s7_source_error("Expected object, got: ${t.to_snbt()}") }
+        }
+        if p.modify(mut comp, .Merge, .Compound(move combined)) == 0 { fail s7_source_error(unchanged) }
+        return
+    }
+    let index = if spec.op == "append" { -1i32 } else { spec.index ?? 0i32 }
+    // Materialize the common singleton result once, so a wildcard source
+    // doesn't force a whole-root clone for every item it selected.
+    if targets.len() <= 1 {
+        let list = xb_nbt.NbtList.new()
+        if !targets.is_empty() {
+            let item = std.mem.replace(mut targets[0], .End)
+            match move item {
+                .List(l) => list = move l,
+                other => fail s7_source_error("Expected list, got: ${other.to_snbt()}"),
+            }
+        }
+        let size = list.items.len().to_i64()
+        let offset = if index < 0 { size + 1 + index.to_i64() } else { index.to_i64() }
+        if offset < 0 || offset > size { fail s7_source_error("Invalid list index: $offset") }
+        let at = offset.to_u64()
+        let n = values.len()
+        for _ in 0..n { list.items.push(.End) }
+        let i = size.to_u64()
+        while i > at {
+            i -= 1
+            let old = std.mem.replace(mut list.items[i], .End)
+            list.items[i + n] = move old
+        }
+        for j in 0..n {
+            list.items[at + j] = std.mem.replace(mut values[j], .End)
+        }
+        if p.modify(mut comp, .Set, .List(move list)) == 0 { fail s7_source_error(unchanged) }
+        return
+    }
+    let op: xb_commands.NbtModifyOp = if index == -1 { .Append } else { .Prepend }
+    for t in targets {
+        let .Some(list) = t.as_list_view() else { fail s7_source_error("Expected list, got: ${t.to_snbt()}") }
+        let size = list.items.len().to_i64()
+        let at = if index < 0 { size + 1 + index.to_i64() } else { index.to_i64() }
+        if at < 0 || at > size { fail s7_source_error("Invalid list index: $at") }
+        if index != -1 { op = .Insert(at.to_u64()) }
+    }
+    // Insert at a fixed offset in reverse, but append in source order.
+    for i in 0..values.len() {
+        let at = if index == -1 { i } else { values.len() - 1 - i }
+        let value = std.mem.replace(mut values[at], .End)
+        if p.modify(mut comp, op, move value) == 0 { fail s7_source_error(unchanged) }
     }
 }
 
@@ -2273,12 +2483,12 @@ priv fn exec_s7_data_merge_entity(
     nbt: xb_nbt.NbtCompound,
     ctx: CmdExecCtx,
 ) -> str needs { xb_net.NetTransport } {
-    let eids = resolve_selector_entities(mut srv, target, ctx)
+    let eids = cmd_resolve_live_selector_entities(mut srv, target, ctx)
     if eids.is_empty() {
         return "No entity was found"
     }
     let eid = eids[0]
-    if find_conn_by_entity_id(srv, eid) is .Some(_) {
+    if s7_data_is_player(srv, eid) {
         return "Unable to modify player data"
     }
     let comp = s7_data_entity_compound(srv, eid)
@@ -2374,33 +2584,24 @@ priv fn exec_s7_data_modify_entity(
     spec: xb_commands.DataModifySpec,
     ctx: CmdExecCtx,
 ) -> str needs { xb_net.NetTransport } {
-    let eids = resolve_selector_entities(mut srv, target, ctx)
+    let eids = cmd_resolve_live_selector_entities(mut srv, target, ctx)
     if eids.is_empty() {
         return "No entity was found"
     }
     let eid = eids[0]
-    if find_conn_by_entity_id(srv, eid) is .Some(_) {
+    if s7_data_is_player(srv, eid) {
         return "Unable to modify player data"
     }
     let p_opt = s7_nbt_path_parse(path)
     let .Some(p) = p_opt else {
         return "Invalid NBT path element"
     }
-    let op = s7_modify_op_from_spec(spec)
-    let src_path = match spec.source {
-        .Value(_) => "",
-        .FromEntity { path: sp, .. } => match sp { .Some(s) => s.clone(), .None => "" },
-        .FromBlock { path: sp, .. } => match sp { .Some(s) => s.clone(), .None => "" },
-        .FromStorage { path: sp, .. } => match sp { .Some(s) => s.clone(), .None => "" },
-    }
-    let val_opt = s7_resolve_modify_value(mut srv, spec, ctx)
-    let .Some(val) = val_opt else {
-        return "Found no elements matching $src_path"
+    let values = s7_resolve_modify_values(mut srv, spec.source, ctx) catch {
+        DataSourceError { message } => return message,
     }
     let comp = s7_data_entity_compound(srv, eid)
-    let cnt = p.modify(mut comp, op, move val)
-    if cnt == 0u64 {
-        return "Found no elements matching $path"
+    s7_apply_modify(mut comp, p, spec, move values) catch {
+        DataSourceError { message } => return message,
     }
     let _ = s7_set_data_entity(mut srv, eid, comp)
     "Modified entity data of ${s7_entity_display_name(srv, eid)}"
@@ -2440,21 +2641,12 @@ priv fn exec_s7_data_modify_block_here(
     let .Some(p) = p_opt else {
         return "Invalid NBT path element"
     }
-    let op = s7_modify_op_from_spec(spec)
-    let src_path = match spec.source {
-        .Value(_) => "",
-        .FromEntity { path: sp, .. } => match sp { .Some(s) => s.clone(), .None => "" },
-        .FromBlock { path: sp, .. } => match sp { .Some(s) => s.clone(), .None => "" },
-        .FromStorage { path: sp, .. } => match sp { .Some(s) => s.clone(), .None => "" },
-    }
-    let val_opt = s7_resolve_modify_value(mut srv, spec, ctx)
-    let .Some(val) = val_opt else {
-        return "Found no elements matching $src_path"
+    let values = s7_resolve_modify_values(mut srv, spec.source, ctx) catch {
+        DataSourceError { message } => return message,
     }
     let comp = s7_data_block_compound(srv, ctx.dim, bpos)
-    let cnt = p.modify(mut comp, op, move val)
-    if cnt == 0u64 {
-        return "Found no elements matching $path"
+    s7_apply_modify(mut comp, p, spec, move values) catch {
+        DataSourceError { message } => return message,
     }
     let dec_opt = xb_block_entities.decode_block_entity_nbt(comp, items_reg_view(srv))
     let .Some((dpos, be)) = dec_opt else {
@@ -2477,21 +2669,12 @@ priv fn exec_s7_data_modify_storage(
     let .Some(p) = p_opt else {
         return "Invalid NBT path element"
     }
-    let op = s7_modify_op_from_spec(spec)
-    let src_path = match spec.source {
-        .Value(_) => "",
-        .FromEntity { path: sp, .. } => match sp { .Some(s) => s.clone(), .None => "" },
-        .FromBlock { path: sp, .. } => match sp { .Some(s) => s.clone(), .None => "" },
-        .FromStorage { path: sp, .. } => match sp { .Some(s) => s.clone(), .None => "" },
-    }
-    let val_opt = s7_resolve_modify_value(mut srv, spec, ctx)
-    let .Some(val) = val_opt else {
-        return "Found no elements matching $src_path"
+    let values = s7_resolve_modify_values(mut srv, spec.source, ctx) catch {
+        DataSourceError { message } => return message,
     }
     let comp = s7_data_storage_compound(srv, id)
-    let cnt = p.modify(mut comp, op, move val)
-    if cnt == 0u64 {
-        return "Found no elements matching $path"
+    s7_apply_modify(mut comp, p, spec, move values) catch {
+        DataSourceError { message } => return message,
     }
     srv.stage7.scoreboard.set_storage(id, move comp)
     "Modified storage $id"
@@ -2503,12 +2686,12 @@ priv fn exec_s7_data_remove_entity(
     path: str,
     ctx: CmdExecCtx,
 ) -> str needs { xb_net.NetTransport } {
-    let eids = resolve_selector_entities(mut srv, target, ctx)
+    let eids = cmd_resolve_live_selector_entities(mut srv, target, ctx)
     if eids.is_empty() {
         return "No entity was found"
     }
     let eid = eids[0]
-    if find_conn_by_entity_id(srv, eid) is .Some(_) {
+    if s7_data_is_player(srv, eid) {
         return "Unable to modify player data"
     }
     let p_opt = s7_nbt_path_parse(path)

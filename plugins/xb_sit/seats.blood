@@ -6,7 +6,28 @@
 /// dangling pointers into an unloaded `.so`'s `.rodata` segment.
 namespace xb_sit
 
-pub const PLUGIN_VERSION: str = "1.0.0-alpha.1"
+pub const PLUGIN_VERSION: str = "0.1.3"
+
+/// Registered command tree matching Rust `xb_sit` 0.1.3 root commands and subcommands.
+pub const COMMAND_SCHEMA_JSON: str = """
+{
+    "game": false,
+    "permissions": {"gsit.reload": "op"},
+    "command-permission-op": 2,
+    "command-permissions": {"gsit reload": "gsit.reload"},
+    "commands": {
+        "sit": {"op":0,"permission":"gsit.sit"},
+        "lay": {"op":0,"permission":"gsit.lay"},
+        "bellyflop": {"op":0,"permission":"gsit.bellyflop"},
+        "crawl": {"op":0,"permission":"gsit.crawl"},
+        "gsit": {"op":0}
+    }
+}
+"""
+
+// Persistent storage keys matching Rust `xb_sit` 0.1.3.
+pub const PERSIST_KEY_SIT_OFF: str = "sit-toggle-off"
+pub const PERSIST_KEY_PLAYER_SIT_OFF: str = "player-sit-toggle-off"
 
 // Pose discriminants matching `PluginAction.MountSeat { pose }`.
 pub const POSE_NONE: u8 = 0u8
@@ -71,13 +92,65 @@ pub fn normalize_block_name(raw: str) -> str {
     }
 }
 
-/// Returns `true` when `name` is a sittable stair, slab, or carpet block.
+/// Extracts the property list inside `[...]` of a block state string (empty if none).
+priv fn extract_block_props(raw: str) -> str {
+    let trimmed = raw.trim()
+    let open_opt: Option<u64> = try { Option.Some(trimmed.find("[")?) } catch {
+        NotFound { .. } => Option.None,
+    }
+    let .Some(open) = open_opt else {
+        return ""
+    }
+    let rest = trimmed[open + 1..trimmed.len()]
+    if rest.ends_with("]") {
+        rest[0..rest.len() - 1].clone()
+    } else {
+        rest.clone()
+    }
+}
+
+/// Looks up a single block-state property value from a comma-separated `k=v` list.
+priv fn block_prop(props: str, key: str) -> Option<str> {
+    if props.is_empty() {
+        return .None
+    }
+    let items = props.split(",")
+    for i in 0..items.len() {
+        let item = items[i].trim()
+        let eq_opt: Option<u64> = try { Option.Some(item.find("=")?) } catch {
+            NotFound { .. } => Option.None,
+        }
+        if eq_opt is .Some(eq) {
+            if item[0..eq].trim() == key {
+                return .Some(item[eq + 1..item.len()].trim())
+            }
+        }
+    }
+    .None
+}
+
+/// Returns `true` when `name` is a sittable bottom stair, bottom slab, or carpet block.
 pub fn is_sittable_block(name: str) -> bool {
     let n = normalize_block_name(name)
     if n.is_empty() {
         return false
     }
-    n.ends_with("_stairs") || n.ends_with("_slab") || n.ends_with("_carpet")
+    let props = to_ascii_lower(extract_block_props(name))
+    if n.ends_with("_stairs") {
+        match block_prop(props, "half") {
+            .Some(v) => v != "top",
+            .None => true,
+        }
+    } else if n.ends_with("_slab") {
+        match block_prop(props, "type") {
+            .Some(v) => v != "top" && v != "double",
+            .None => true,
+        }
+    } else if n.ends_with("_carpet") {
+        true
+    } else {
+        false
+    }
 }
 
 /// Returns the Y seat offset above block origin `by` for a block name.
@@ -131,8 +204,48 @@ pub fn pose_name(pose: u8) -> str {
 }
 
 /// Returns `true` if `cmd_name` is blacklisted while a player is actively posed.
+/// Strips leading `/` and optional namespace prefix (`skinsrestorer:skin` -> `skin`).
 pub fn is_blocked_while_posed(cmd_name: str) -> bool {
-    cmd_name == "skin" || cmd_name == "nick"
+    let trimmed = cmd_name.trim()
+    let no_slash = if trimmed.starts_with("/") {
+        trimmed[1..trimmed.len()].trim()
+    } else {
+        trimmed
+    }
+    let lowered = to_ascii_lower(no_slash)
+    let bare = last_colon_segment(lowered)
+    bare == "skin" || bare == "nick"
+}
+
+priv fn last_colon_segment(s: str) -> str {
+    let last_idx: Option<u64> = .None
+    for i in 0..s.len() {
+        if s.byte(i) == 58u8 {
+            last_idx = .Some(i)
+        }
+    }
+    match last_idx {
+        .Some(idx) => s[idx + 1..s.len()].clone(),
+        .None => s.clone(),
+    }
+}
+
+/// Returns `true` when the interacting hand is empty, checking `event_stack` when provided.
+pub fn is_event_hand_empty(event_stack: str, actor_inventory_snap: str, int_arg: i64) -> bool {
+    let st = event_stack.trim()
+    if !st.is_empty() {
+        let parts = st.split("|")
+        if parts.len() >= 2u64 {
+            let item = parts[0].trim()
+            if item.is_empty() || item == "air" || item == "minecraft:air" {
+                return true
+            }
+            if parse_u64_safe(parts[1].trim()) is .Some(cnt) {
+                return cnt == 0u64
+            }
+        }
+    }
+    is_empty_hand(actor_inventory_snap, int_arg)
 }
 
 /// Returns `true` when the actor's selected hand is empty.
@@ -205,6 +318,110 @@ priv fn key_active(actor_id: u64) -> str {
 
 priv fn key_player_toggle(actor_id: u64) -> str {
     "sit:pt:$actor_id"
+}
+
+priv fn key_player_sit_toggle(actor_id: u64) -> str {
+    "sit:pst:$actor_id"
+}
+
+/// Stable lowercase toggle key: prefers `actor_uuid`, falls back to numeric `actor_id`.
+pub fn player_persist_key(actor_uuid: str, actor_id: u64) -> str {
+    let u = to_ascii_lower(actor_uuid.trim())
+    if !u.is_empty() {
+        u
+    } else {
+        "$actor_id"
+    }
+}
+
+priv fn toggle_set_contains(raw: str, key: str) -> bool {
+    if raw.is_empty() || key.is_empty() {
+        return false
+    }
+    let lines = raw.split("\n")
+    for i in 0..lines.len() {
+        if to_ascii_lower(lines[i].trim()) == key {
+            return true
+        }
+    }
+    false
+}
+
+priv fn toggle_set_update(raw: str, key: str, is_off: bool) -> str {
+    let out: Vec<str> = Vec.new()
+    let found = false
+    if !raw.is_empty() {
+        let lines = raw.split("\n")
+        for i in 0..lines.len() {
+            let line = to_ascii_lower(lines[i].trim())
+            if line.is_empty() {
+                continue
+            }
+            if line == key {
+                found = true
+                if is_off {
+                    out.push(line)
+                }
+            } else {
+                out.push(line)
+            }
+        }
+    }
+    if is_off && !found {
+        out.push(key.clone())
+    }
+    std.text.join(out, "\n")
+}
+
+/// Returns whether a pose is frozen (ended by damage): lay and bellyflop are frozen, crawl is not.
+pub fn is_frozen_pose(pose: u8) -> bool {
+    pose == POSE_LAY || pose == POSE_BELLYFLOP
+}
+
+/// Returns whether click-sitting is enabled for `key` (checks `persisted_data` opt-out set).
+pub fn is_click_sit_enabled_for(ctx: xb_api.HotPluginContext, actor_id: u64, key: str) -> bool {
+    if ctx.flags.lookup(key_player_toggle(actor_id)) is .Some(v) {
+        return v
+    }
+    let raw = ctx.persisted_data.lookup(PERSIST_KEY_SIT_OFF) ?? ""
+    !toggle_set_contains(raw, key)
+}
+
+/// Updates and persists a player's click-sit preference (`sit-toggle-off`, matching Rust 0.1.3).
+pub fn set_click_sit_enabled_for(
+    mut ctx: xb_api.HotPluginContext,
+    actor_id: u64,
+    key: str,
+    enabled: bool,
+) {
+    ctx.flags.insert(xb_api.own_str(key_player_toggle(actor_id)), enabled)
+    let raw = ctx.persisted_data.lookup(PERSIST_KEY_SIT_OFF) ?? ""
+    let next_raw = toggle_set_update(raw, key, !enabled)
+    ctx.persisted_data.insert(xb_api.own_str(PERSIST_KEY_SIT_OFF), xb_api.own_str(next_raw))
+    ctx.emit_save_plugin_data(PERSIST_KEY_SIT_OFF, next_raw)
+}
+
+/// Returns whether player-sitting is enabled for `key` (checks `persisted_data` opt-out set).
+pub fn is_player_sit_enabled_for(ctx: xb_api.HotPluginContext, actor_id: u64, key: str) -> bool {
+    if ctx.flags.lookup(key_player_sit_toggle(actor_id)) is .Some(v) {
+        return v
+    }
+    let raw = ctx.persisted_data.lookup(PERSIST_KEY_PLAYER_SIT_OFF) ?? ""
+    !toggle_set_contains(raw, key)
+}
+
+/// Updates and persists a player's player-sit preference (`player-sit-toggle-off`, matching Rust 0.1.3).
+pub fn set_player_sit_enabled_for(
+    mut ctx: xb_api.HotPluginContext,
+    actor_id: u64,
+    key: str,
+    enabled: bool,
+) {
+    ctx.flags.insert(xb_api.own_str(key_player_sit_toggle(actor_id)), enabled)
+    let raw = ctx.persisted_data.lookup(PERSIST_KEY_PLAYER_SIT_OFF) ?? ""
+    let next_raw = toggle_set_update(raw, key, !enabled)
+    ctx.persisted_data.insert(xb_api.own_str(PERSIST_KEY_PLAYER_SIT_OFF), xb_api.own_str(next_raw))
+    ctx.emit_save_plugin_data(PERSIST_KEY_PLAYER_SIT_OFF, next_raw)
 }
 
 priv fn key_block(bx: i32, by: i32, bz: i32) -> str {

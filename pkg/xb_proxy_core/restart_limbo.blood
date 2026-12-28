@@ -1,0 +1,1713 @@
+/// Per-target Restart-Limbo state machine, `[limbo]` policy loader,
+/// `beichen:restart_limbo` plugin-message handling, Restart-Limbo world/UI
+/// packets (titles, subtitles, bossbar, keepalive, 16-section End / 24-section
+/// Overworld void chunks), and non-blocking Status-ping readiness probing.
+namespace xb_proxy_core
+
+pub const RL_CANON_PLAY_S2C_BOSS_EVENT: u16 = 12
+pub const RL_CANON_PLAY_S2C_CLEAR_TITLES: u16 = 19
+pub const RL_CANON_PLAY_S2C_SET_SUBTITLE_TEXT: u16 = 124
+pub const RL_CANON_PLAY_S2C_SET_TITLE_TEXT: u16 = 126
+pub const RL_CANON_PLAY_S2C_SET_TITLES_ANIMATION: u16 = 127
+
+priv const RL_BOSS_ACTION_ADD: i32 = 0
+priv const RL_BOSS_ACTION_REMOVE: i32 = 1
+priv const RL_BOSS_ACTION_UPDATE_PROGRESS: i32 = 2
+priv const RL_BOSS_ACTION_UPDATE_NAME: i32 = 3
+priv const RL_BOSS_COLOR_RED: i32 = 2
+priv const RL_BOSS_OVERLAY_PROGRESS: i32 = 0
+
+priv const RL_END_EMPTY_CHUNK_SECTIONS: u64 = 16
+priv const RL_CHUNK_RADIUS: i32 = 1
+priv const RL_CHUNK_COUNT: i32 = 9
+priv const RL_INITIAL_TELEPORT_ID: i32 = 1
+
+priv const RL_PROBE_TIMEOUT_MS: u64 = 1200u64
+priv const RL_PROBE_MAX_INBOX_BYTES: u64 = 524_288u64
+priv const RL_PROBE_MAX_STATUS_STR_BYTES: u64 = 262_144u64
+priv const RL_KEEPALIVE_INTERVAL_MS: u64 = 10_000u64
+priv const RL_PLATFORM_MIN_Y: f64 = 54.0f64
+
+priv const RL_DEFAULT_POLL_MS: u64 = 1000u64
+priv const RL_MIN_POLL_MS: u64 = 100u64
+priv const RL_DEFAULT_MIN_WAIT_MS: u64 = 2500u64
+priv const RL_DEFAULT_READY_DELAY_MS: u64 = 1000u64
+priv const RL_DEFAULT_BATCH_SIZE: u64 = 8u64
+priv const RL_DEFAULT_BATCH_INTERVAL_MS: u64 = 250u64
+priv const RL_DEFAULT_MAX_WAIT_SECS: u64 = 180u64
+priv const RL_MIN_MAX_WAIT_SECS: u64 = 10u64
+
+/// Non-secret `[limbo]` restart policy fields loaded from `cfg.config_path`
+/// and cached per `(config_path, state.reload_epoch)` on each connection.
+pub struct RestartPolicy {
+    pub loaded: bool
+    pub epoch: u64
+    pub config_path: str
+    pub restart_servers: Vec<str>
+    pub restart_titles: Map<str, str>
+    pub restart_world: str
+    pub reconnect_on_initial_offline: bool
+    pub reconnect_poll_ms: u64
+    pub reconnect_min_wait_ms: u64
+    pub reconnect_ready_delay_ms: u64
+    pub reconnect_batch_size: u64
+    pub reconnect_batch_interval_ms: u64
+}
+
+pub fn RestartPolicy.empty(epoch: u64, config_path: str) -> RestartPolicy {
+    RestartPolicy {
+        loaded: false,
+        epoch: epoch,
+        config_path: config_path.clone(),
+        restart_servers: [],
+        restart_titles: Map.new(),
+        restart_world: "platform",
+        reconnect_on_initial_offline: true,
+        reconnect_poll_ms: RL_DEFAULT_POLL_MS,
+        reconnect_min_wait_ms: RL_DEFAULT_MIN_WAIT_MS,
+        reconnect_ready_delay_ms: RL_DEFAULT_READY_DELAY_MS,
+        reconnect_batch_size: RL_DEFAULT_BATCH_SIZE,
+        reconnect_batch_interval_ms: RL_DEFAULT_BATCH_INTERVAL_MS,
+    }
+}
+
+priv fn rl_strip_comment(line: str) -> str {
+    let bytes = std.bytes.of_str(line)
+    let in_quote = false
+    let in_single = false
+    let escaped = false
+    let cut = bytes.len()
+    for i in 0u64..bytes.len() {
+        let b = bytes[i]
+        if in_quote {
+            if escaped {
+                escaped = false
+            } else if b == '\\' {
+                escaped = true
+            } else if b == '"' {
+                in_quote = false
+            }
+        } else if in_single {
+            if b == 0x27u8 {
+                in_single = false
+            }
+        } else if b == '"' {
+            in_quote = true
+        } else if b == 0x27u8 {
+            in_single = true
+        } else if b == '#' {
+            cut = i
+            break
+        }
+    }
+    line[0u64..cut].trim().clone()
+}
+
+priv fn rl_array_closed(s: str) -> bool {
+    let in_quote = false
+    let in_single = false
+    let escaped = false
+    let depth = 0i64
+    let saw_open = false
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if in_quote {
+            if escaped {
+                escaped = false
+            } else if b == '\\' {
+                escaped = true
+            } else if b == '"' {
+                in_quote = false
+            }
+        } else if in_single {
+            if b == 0x27u8 {
+                in_single = false
+            }
+        } else if b == '"' {
+            in_quote = true
+        } else if b == 0x27u8 {
+            in_single = true
+        } else if b == '[' {
+            saw_open = true
+            depth += 1i64
+        } else if b == ']' {
+            depth -= 1i64
+            if saw_open && depth == 0i64 {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn rl_parse_u64(s: str, fallback: u64) -> u64 {
+    try {
+        std.num.parse_u64(s.trim())?
+    } catch {
+        std.Malformed { .. } => fallback,
+        std.Overflow { .. } => fallback,
+    }
+}
+
+priv fn rl_parse_bool(s: str, fallback: bool) -> bool {
+    let t = std.text.ascii_lower_str(s.trim())
+    if t == "true" || t == "1" || t == "yes" {
+        true
+    } else if t == "false" || t == "0" || t == "no" {
+        false
+    } else {
+        fallback
+    }
+}
+
+priv fn rl_apply_policy_entry(mut p: RestartPolicy, section: str, raw_key: str, key: str, val: str) {
+    if section == "limbo" {
+        if key == "restart-servers" {
+            let raw_list = parse_string_array(val)
+            let cleaned: Vec<str> = Vec.with_capacity(raw_list.len())
+            for i in 0u64..raw_list.len() {
+                let item = std.text.ascii_lower_str(raw_list[i].trim().clone())
+                if !item.is_empty() && !list_contains_ci(cleaned.view_of(), item) {
+                    cleaned.push(item)
+                }
+            }
+            p.restart_servers = move cleaned
+        } else if key == "restart-world" {
+            let w = std.text.ascii_lower_str(unquote(val).trim().clone())
+            p.restart_world = if w == "void" { "void" } else { "platform" }
+        } else if key == "reconnect-on-initial-offline" {
+            p.reconnect_on_initial_offline = rl_parse_bool(val, p.reconnect_on_initial_offline)
+        } else if key == "reconnect-poll-ms" {
+            let ms = rl_parse_u64(val, p.reconnect_poll_ms)
+            p.reconnect_poll_ms = if ms < RL_MIN_POLL_MS { RL_MIN_POLL_MS } else { ms }
+        } else if key == "reconnect-min-wait-ms" {
+            p.reconnect_min_wait_ms = rl_parse_u64(val, p.reconnect_min_wait_ms)
+        } else if key == "reconnect-ready-delay-ms" {
+            p.reconnect_ready_delay_ms = rl_parse_u64(val, p.reconnect_ready_delay_ms)
+        } else if key == "reconnect-batch-size" {
+            let sz = rl_parse_u64(val, p.reconnect_batch_size)
+            p.reconnect_batch_size = if sz < 1u64 { 1u64 } else { sz }
+        } else if key == "reconnect-batch-interval-ms" {
+            p.reconnect_batch_interval_ms = rl_parse_u64(val, p.reconnect_batch_interval_ms)
+        }
+    } else if section == "limbo.restart-titles" {
+        let srv_key = std.text.ascii_lower_str(unquote(raw_key).trim().clone())
+        let title_val = unquote(val).trim().clone()
+        if !srv_key.is_empty() && !title_val.is_empty() {
+            p.restart_titles.insert(srv_key, title_val)
+        }
+    }
+}
+
+/// Parses only `[limbo]` and `[limbo.restart-titles]` from TOML text.
+/// Ignores all other sections, including auth and forwarding credentials.
+pub fn parse_restart_policy_text(text: str, epoch: u64, config_path: str) -> RestartPolicy {
+    let p = RestartPolicy.empty(epoch, config_path)
+    p.loaded = true
+    let section = ""
+    let in_array = false
+    let arr_section = ""
+    let arr_raw_key = ""
+    let arr_key = ""
+    let arr_buf = ""
+    for line in text.lines() {
+        let clean = rl_strip_comment(line)
+        if in_array {
+            if !clean.is_empty() {
+                arr_buf.push(" ")
+                arr_buf.push(clean)
+            }
+            if rl_array_closed(arr_buf) {
+                rl_apply_policy_entry(mut p, arr_section, arr_raw_key, arr_key, arr_buf)
+                in_array = false
+                arr_section = ""
+                arr_raw_key = ""
+                arr_key = ""
+                arr_buf = ""
+            }
+            continue
+        }
+        if clean.is_empty() {
+            continue
+        }
+        if clean.starts_with("[") && clean.ends_with("]") {
+            section = std.text.ascii_lower_str(clean[1u64..clean.len() - 1u64].trim())
+            continue
+        }
+        if section != "limbo" && section != "limbo.restart-titles" {
+            continue
+        }
+        let eq = try {
+            clean.find("=")?
+        } catch {
+            std.NotFound {} => continue
+        }
+        let raw_key = clean[0u64..eq].trim()
+        let key = std.text.ascii_lower_str(raw_key)
+        let val = clean[eq + 1u64..clean.len()].trim()
+        if val.starts_with("[") && !rl_array_closed(val) {
+            in_array = true
+            arr_section = section.clone()
+            arr_raw_key = raw_key.clone()
+            arr_key = key
+            arr_buf = val.clone()
+            continue
+        }
+        rl_apply_policy_entry(mut p, section, raw_key, key, val)
+    }
+    p
+}
+
+/// Refreshes `c.restart_policy` when `cfg.limbo_enabled` is active and either
+/// uninitialized, `cfg.config_path` changed, or `state.reload_epoch` advanced.
+pub fn sync_restart_policy(state: ServerState, mut c: ClientConn, cfg: Config) needs { std.sys.Fs } {
+    if !cfg.limbo_enabled {
+        if c.restart_policy.loaded
+            && (c.restart_policy.epoch != state.reload_epoch || c.restart_policy.config_path != cfg.config_path)
+        {
+            c.restart_policy = RestartPolicy.empty(state.reload_epoch, cfg.config_path)
+        }
+        return
+    }
+    if c.restart_policy.loaded
+        && c.restart_policy.epoch == state.reload_epoch
+        && c.restart_policy.config_path == cfg.config_path
+    {
+        return
+    }
+    if cfg.config_path.trim().is_empty() {
+        let empty = RestartPolicy.empty(state.reload_epoch, cfg.config_path)
+        empty.loaded = true
+        c.restart_policy = move empty
+        return
+    }
+    let text_opt: Option<str> = try {
+        .Some(std.sys.Fs.read_text(cfg.config_path.clone())?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+    let .Some(text) = text_opt else {
+        let fallback = RestartPolicy.empty(state.reload_epoch, cfg.config_path)
+        fallback.loaded = true
+        c.restart_policy = move fallback
+        return
+    }
+    if text.len() > MAX_CONFIG_FILE_BYTES {
+        let capped = RestartPolicy.empty(state.reload_epoch, cfg.config_path)
+        capped.loaded = true
+        c.restart_policy = move capped
+        return
+    }
+    c.restart_policy = parse_restart_policy_text(text, state.reload_epoch, cfg.config_path)
+}
+
+pub fn is_restart_server(policy: RestartPolicy, server: str) -> bool {
+    let target = server.trim()
+    if target.is_empty() {
+        return false
+    }
+    list_contains_ci(policy.restart_servers.view_of(), target)
+}
+
+pub fn is_armed_restart_server(c: ClientConn, server: str) -> bool {
+    let target = server.trim()
+    !c.armed_restart_server.is_empty()
+        && !target.is_empty()
+        && std.text.eq_ignore_ascii_case(c.armed_restart_server, target)
+}
+
+pub fn should_prefer_restart_limbo(c: ClientConn, cfg: Config, server: str) -> bool {
+    if !cfg.limbo_enabled || !cfg.limbo_reconnect || c.username.is_empty() {
+        return false
+    }
+    c.reconnecting
+        || is_restart_server(c.restart_policy, server)
+        || is_armed_restart_server(c, server)
+}
+
+/// Resolves the formatted Restart-Limbo title:
+/// 1. Dynamic backend override (`beichen:restart_limbo`),
+/// 2. Explicit `[limbo.restart-titles]` entry,
+/// 3. UHC-aware default for `uhc`/`main`,
+/// 4. Generic `"&c&lReiniciando servidor..."`.
+pub fn title_for_restart(policy: RestartPolicy, server: str, override_title: str) -> str {
+    let ov = override_title.trim()
+    if !ov.is_empty() {
+        return ov.clone()
+    }
+    let lower = std.text.ascii_lower_str(server.trim().clone())
+    if !lower.is_empty() {
+        if policy.restart_titles.get_view(lower) is .Some(t) {
+            let trimmed = t.trim()
+            if !trimmed.is_empty() {
+                return trimmed
+            }
+        }
+        let keys = policy.restart_titles.keys_view()
+        for i in 0u64..keys.len() {
+            let k = keys[i]
+            if std.text.eq_ignore_ascii_case(k.trim(), lower) {
+                if policy.restart_titles.get_view(k) is .Some(t) {
+                    let trimmed = t.trim()
+                    if !trimmed.is_empty() {
+                        return trimmed
+                    }
+                }
+            }
+        }
+    }
+    if lower.contains("uhc") || lower == "main" {
+        "&c&lReiniciando servidor UHC..."
+    } else {
+        "&c&lReiniciando servidor..."
+    }
+}
+
+pub fn format_restart_brand_prefix(cfg: Config) -> str {
+    let trimmed = cfg.brand_prefix.trim()
+    if trimmed.is_empty() {
+        "[XBeichen]"
+    } else {
+        trimmed.clone()
+    }
+}
+
+/// Mirrors Rust `session.rs:is_restart_disconnect_reason`.
+pub fn is_restart_disconnect_reason(reason: str) -> bool {
+    let lower = std.text.ascii_lower_str(reason.trim().clone())
+    if lower.is_empty() || lower == "disconnected" {
+        return true
+    }
+    lower.contains("multiplayer.disconnect.server_shutdown")
+        || lower.contains("server closed")
+        || lower.contains("server is restarting")
+        || lower.contains("server restarting")
+        || lower.contains("restarting")
+        || lower.contains("reiniciando")
+        || lower.contains("reinicio")
+        || lower.contains("servidor cerrado")
+        || lower.contains("el servidor se ha cerrado")
+        || lower.contains("proxy lost connection")
+        || lower.contains("server shutdown")
+        || lower.contains("stopping the server")
+        || lower.contains("deteniendo el servidor")
+}
+
+/// Mirrors Rust `session.rs:is_retriable_connect_error`.
+pub fn is_retriable_connect_error(err: str) -> bool {
+    let lower = std.text.ascii_lower_str(err)
+    if lower.contains("rejected login:") {
+        return lower.contains("still starting")
+            || lower.contains("starting up")
+            || lower.contains("restarting")
+            || lower.contains("reiniciando")
+            || lower.contains("iniciando")
+            || lower.contains("server closed")
+            || lower.contains("server_shutdown")
+    }
+    if lower.contains("online-mode=true") || lower.contains("unknown server") {
+        return false
+    }
+    true
+}
+
+priv fn rl_collect_json_text(v: std.json.Value, mut out: str) {
+    match v {
+        .Str { value } => {
+            if !out.is_empty() {
+                out.push(" ")
+            }
+            out.push(value.clone())
+        },
+        .List { items } => {
+            let n = std.buf.len(items)
+            for i in 0u64..n {
+                rl_collect_json_text(std.buf.get(items, i), mut out)
+            }
+        },
+        .Object { keys: _, values: _ } => {
+            if v.get_view("text") is .Some(tv) {
+                if tv.as_str() is .Some(t) {
+                    if !out.is_empty() {
+                        out.push(" ")
+                    }
+                    out.push(t)
+                }
+            }
+            if v.get_view("extra") is .Some(ev) {
+                if ev is .List { items } {
+                    let n = std.buf.len(items)
+                    for i in 0u64..n {
+                        rl_collect_json_text(std.buf.get(items, i), mut out)
+                    }
+                }
+            }
+        },
+        _ => {},
+    }
+}
+
+/// Returns true when a Minecraft Status JSON response indicates a backend is still booting.
+pub fn status_json_is_still_starting(json_text: str) -> bool {
+    let val_opt: Option<std.json.Value> = try {
+        .Some(std.json.Value.parse(json_text)?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    let .Some(val) = val_opt else { return false }
+    let text = ""
+    if val.get_view("description") is .Some(dv) {
+        rl_collect_json_text(dv, mut text)
+    }
+    let lower = std.text.ascii_lower_str(text)
+    lower.contains("still starting")
+        || lower.contains("starting up")
+        || lower.contains("aún iniciando")
+        || lower.contains("iniciando servidor")
+        || lower.contains("reiniciando")
+}
+
+pub fn restart_limbo_778_extra_raw_id(canon: u16) -> Option<i32> {
+    if canon == RL_CANON_PLAY_S2C_BOSS_EVENT {
+        .Some(10)
+    } else if canon == RL_CANON_PLAY_S2C_CLEAR_TITLES {
+        .Some(15)
+    } else if canon == RL_CANON_PLAY_S2C_SET_SUBTITLE_TEXT {
+        .Some(115)
+    } else if canon == RL_CANON_PLAY_S2C_SET_TITLE_TEXT {
+        .Some(117)
+    } else if canon == RL_CANON_PLAY_S2C_SET_TITLES_ANIMATION {
+        .Some(118)
+    } else {
+        .None
+    }
+}
+
+pub fn rl_resolve_send_id(maps: Option<xb_via.Mappings>, phase: u8, clientbound: bool, ver: i32, canon: u16) -> Option<i32> {
+    if ver < 763 || ver > 779 {
+        return .None
+    }
+    match maps {
+        .Some(m) => m.canon_to_raw(phase, clientbound, ver.to_u32(), canon),
+        .None => {
+            if ver == LIMBO_NATIVE_PROTO || ver == 779 {
+                if phase == 2u8 && clientbound {
+                    if restart_limbo_778_extra_raw_id(canon) is .Some(extra) {
+                        return .Some(extra)
+                    }
+                }
+                limbo_778_raw_id(phase, clientbound, canon)
+            } else {
+                .None
+            }
+        },
+    }
+}
+
+priv fn rl_send_direct(maps: Option<xb_via.Mappings>, mut c: ClientConn, phase: u8, canon: u16, body: [u8]) -> bool needs { xb_ossl.Ossl } {
+    let .Some(dst_id) = rl_resolve_send_id(maps, phase, true, c.proto, canon) else {
+        return true
+    }
+    send_packet_to_client(mut c, dst_id, body)
+}
+
+priv fn rl_send_via(maps: Option<xb_via.Mappings>, mut c: ClientConn, phase: u8, canon: u16, body: [u8]) -> bool needs { xb_ossl.Ossl } {
+    if c.proto == LIMBO_NATIVE_PROTO || c.proto == 779 {
+        return rl_send_direct(maps, mut c, phase, canon, body)
+    }
+    match maps {
+        .Some(m) => {
+            let .Some(src_id) = m.canon_to_raw(phase, true, LIMBO_NATIVE_PROTO.to_u32(), canon) else {
+                return true
+            }
+            let payload = xb_via.wrap_packet(src_id, body)
+            let out_opt = xb_via.translate(mut c.via, m, true, phase, payload.view_of())
+            let .Some(out) = out_opt else { return false }
+            for i in 0u64..out.len() {
+                if !send_payload_to_client(mut c, out[i].view_of()) {
+                    return false
+                }
+            }
+            true
+        },
+        .None => false,
+    }
+}
+
+priv fn rl_push_i32_be(mut out: std.bytes.Bytes, v: i32) {
+    out.push_u32_be(v.cast_unsigned())
+}
+
+priv fn rl_encode_formatted_component(proto: i32, formatted: str) -> Vec<u8> {
+    let json = minimessage_to_component_json(formatted)
+    encode_json_text_component(proto, json, true)
+}
+
+priv fn rl_send_formatted_chat(maps: Option<xb_via.Mappings>, mut c: ClientConn, formatted: str) -> bool needs { xb_ossl.Ossl } {
+    let .Some(id) = rl_resolve_send_id(maps, 2u8, true, c.proto, LIMBO_CANON_PLAY_S2C_SYSTEM_CHAT) else {
+        return true
+    }
+    let comp = rl_encode_formatted_component(c.proto, formatted)
+    let body = std.bytes.Bytes.with_capacity(comp.len() + 1u64)
+    body.push_bytes(comp.view_of())
+    body.push_byte(0u8)
+    send_packet_to_client(mut c, id, body.view_of())
+}
+
+priv fn rl_send_titles_animation(maps: Option<xb_via.Mappings>, mut c: ClientConn, fade_in: i32, stay: i32, fade_out: i32) -> bool needs { xb_ossl.Ossl } {
+    let .Some(id) = rl_resolve_send_id(maps, 2u8, true, c.proto, RL_CANON_PLAY_S2C_SET_TITLES_ANIMATION) else {
+        return true
+    }
+    let b = std.bytes.Bytes.with_capacity(12u64)
+    rl_push_i32_be(mut b, fade_in)
+    rl_push_i32_be(mut b, stay)
+    rl_push_i32_be(mut b, fade_out)
+    send_packet_to_client(mut c, id, b.view_of())
+}
+
+priv fn rl_send_title_text(maps: Option<xb_via.Mappings>, mut c: ClientConn, formatted: str) -> bool needs { xb_ossl.Ossl } {
+    let .Some(id) = rl_resolve_send_id(maps, 2u8, true, c.proto, RL_CANON_PLAY_S2C_SET_TITLE_TEXT) else {
+        return true
+    }
+    let comp = rl_encode_formatted_component(c.proto, formatted)
+    send_packet_to_client(mut c, id, comp.view_of())
+}
+
+priv fn rl_send_subtitle_text(maps: Option<xb_via.Mappings>, mut c: ClientConn, formatted: str) -> bool needs { xb_ossl.Ossl } {
+    let .Some(id) = rl_resolve_send_id(maps, 2u8, true, c.proto, RL_CANON_PLAY_S2C_SET_SUBTITLE_TEXT) else {
+        return true
+    }
+    let comp = rl_encode_formatted_component(c.proto, formatted)
+    send_packet_to_client(mut c, id, comp.view_of())
+}
+
+priv fn rl_send_clear_titles(maps: Option<xb_via.Mappings>, mut c: ClientConn, reset: bool) -> bool needs { xb_ossl.Ossl } {
+    let .Some(id) = rl_resolve_send_id(maps, 2u8, true, c.proto, RL_CANON_PLAY_S2C_CLEAR_TITLES) else {
+        return true
+    }
+    let b = std.bytes.Bytes.with_capacity(1u64)
+    b.push_byte(if reset { 1u8 } else { 0u8 })
+    send_packet_to_client(mut c, id, b.view_of())
+}
+
+priv fn rl_ensure_bossbar_uuid(mut c: ClientConn) needs { xb_ossl.Ossl } {
+    if c.restart_bossbar_uuid.len() == 16u64 {
+        return
+    }
+    if random_uuid_v4() is .Some(uid) {
+        c.restart_bossbar_uuid = move uid
+        return
+    }
+    let fb: Vec<u8> = [
+        0x42u8, 0x65u8, 0x69u8, 0x63u8, 0x68u8, 0x65u8, 0x40u8, 0x01u8,
+        0x80u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x01u8,
+    ]
+    c.restart_bossbar_uuid = move fb
+}
+
+priv fn rl_clamp_progress(rem_ms: u64, total_ms: u64) -> f32 {
+    if total_ms == 0u64 {
+        return 1.0f32
+    }
+    let raw = rem_ms.to_f32() / total_ms.to_f32()
+    if raw < 0.0f32 {
+        0.0f32
+    } else if raw > 1.0f32 {
+        1.0f32
+    } else {
+        raw
+    }
+}
+
+priv fn rl_send_bossbar_add(maps: Option<xb_via.Mappings>, mut c: ClientConn, title: str, progress: f32) -> bool needs { xb_ossl.Ossl } {
+    let .Some(id) = rl_resolve_send_id(maps, 2u8, true, c.proto, RL_CANON_PLAY_S2C_BOSS_EVENT) else {
+        return true
+    }
+    rl_ensure_bossbar_uuid(mut c)
+    let comp = rl_encode_formatted_component(c.proto, title)
+    let b = std.bytes.Bytes.with_capacity(comp.len() + 32u64)
+    b.push_bytes(c.restart_bossbar_uuid.view_of())
+    write_varint(mut b, RL_BOSS_ACTION_ADD)
+    b.push_bytes(comp.view_of())
+    b.push_u32_be(std.f32.to_bits(progress))
+    write_varint(mut b, RL_BOSS_COLOR_RED)
+    write_varint(mut b, RL_BOSS_OVERLAY_PROGRESS)
+    b.push_byte(0u8)
+    send_packet_to_client(mut c, id, b.view_of())
+}
+
+priv fn rl_send_bossbar_update(maps: Option<xb_via.Mappings>, mut c: ClientConn, title: str, progress: f32) -> bool needs { xb_ossl.Ossl } {
+    if c.restart_bossbar_uuid.len() != 16u64 {
+        return true
+    }
+    let .Some(id) = rl_resolve_send_id(maps, 2u8, true, c.proto, RL_CANON_PLAY_S2C_BOSS_EVENT) else {
+        return true
+    }
+    let pb = std.bytes.Bytes.with_capacity(24u64)
+    pb.push_bytes(c.restart_bossbar_uuid.view_of())
+    write_varint(mut pb, RL_BOSS_ACTION_UPDATE_PROGRESS)
+    pb.push_u32_be(std.f32.to_bits(progress))
+    if !send_packet_to_client(mut c, id, pb.view_of()) {
+        return false
+    }
+    let comp = rl_encode_formatted_component(c.proto, title)
+    let nb = std.bytes.Bytes.with_capacity(comp.len() + 24u64)
+    nb.push_bytes(c.restart_bossbar_uuid.view_of())
+    write_varint(mut nb, RL_BOSS_ACTION_UPDATE_NAME)
+    nb.push_bytes(comp.view_of())
+    send_packet_to_client(mut c, id, nb.view_of())
+}
+
+priv fn rl_send_bossbar_remove(maps: Option<xb_via.Mappings>, mut c: ClientConn) -> bool needs { xb_ossl.Ossl } {
+    if c.restart_bossbar_uuid.len() != 16u64 {
+        return true
+    }
+    let .Some(id) = rl_resolve_send_id(maps, 2u8, true, c.proto, RL_CANON_PLAY_S2C_BOSS_EVENT) else {
+        return true
+    }
+    let b = std.bytes.Bytes.with_capacity(20u64)
+    b.push_bytes(c.restart_bossbar_uuid.view_of())
+    write_varint(mut b, RL_BOSS_ACTION_REMOVE)
+    send_packet_to_client(mut c, id, b.view_of())
+}
+
+priv fn rl_sat_mul_1000(secs: u64) -> u64 {
+    if secs > std.u64.MAX / 1_000u64 {
+        std.u64.MAX
+    } else {
+        secs * 1_000u64
+    }
+}
+
+priv fn rl_sat_add(a: u64, b: u64) -> u64 {
+    if a > std.u64.MAX - b {
+        std.u64.MAX
+    } else {
+        a + b
+    }
+}
+
+priv fn rl_effective_poll_ms(policy: RestartPolicy) -> u64 {
+    if policy.reconnect_poll_ms < RL_MIN_POLL_MS {
+        RL_MIN_POLL_MS
+    } else {
+        policy.reconnect_poll_ms
+    }
+}
+
+pub fn rl_clear_ui(maps: Option<xb_via.Mappings>, mut c: ClientConn) -> bool needs { xb_ossl.Ossl } {
+    let ok1 = rl_send_bossbar_remove(maps, mut c)
+    c.restart_bossbar_uuid = []
+    let ok2 = rl_send_clear_titles(maps, mut c, true)
+    ok1 && ok2
+}
+
+priv fn rl_send_keepalive(maps: Option<xb_via.Mappings>, mut c: ClientConn) -> bool needs { xb_ossl.Ossl } {
+    let .Some(id) = rl_resolve_send_id(maps, 2u8, true, c.proto, LIMBO_CANON_PLAY_S2C_KEEPALIVE) else {
+        return true
+    }
+    c.restart_ka_seq += 1i64
+    let b = std.bytes.Bytes.with_capacity(8u64)
+    write_i64_be(mut b, c.restart_ka_seq)
+    send_packet_to_client(mut c, id, b.view_of())
+}
+
+/// Encodes one 26.4 empty 16-section `minecraft:the_end` `LevelChunkWithLight`
+/// body with all 18 light sections (`0..=17`, mask `0x03FFFF` LE) marked empty.
+pub fn restart_build_end_chunk_264(cx: i32, cz: i32, biome_id: i32) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    rl_push_i32_be(mut out, cx)
+    rl_push_i32_be(mut out, cz)
+    write_varint(mut out, 0)
+    let sections = std.bytes.Bytes.with_capacity(RL_END_EMPTY_CHUNK_SECTIONS * 8u64)
+    for _ in 0u64..RL_END_EMPTY_CHUNK_SECTIONS {
+        sections.push_u16_be(0u16)
+        sections.push_u16_be(0u16)
+        sections.push_byte(0u8)
+        write_varint(mut sections, 0)
+        sections.push_byte(0u8)
+        write_varint(mut sections, biome_id)
+    }
+    write_varint(mut out, sections.len().to_i32())
+    out.push_bytes(sections.view_of())
+    write_varint(mut out, 0)
+    // Light data (26.3+ byte BitSet): (1 << 18) - 1 = 0x03FFFF LE.
+    write_varint(mut out, 0)
+    write_varint(mut out, 0)
+    write_varint(mut out, 3)
+    out.push_byte(0xFFu8)
+    out.push_byte(0xFFu8)
+    out.push_byte(0x03u8)
+    write_varint(mut out, 3)
+    out.push_byte(0xFFu8)
+    out.push_byte(0xFFu8)
+    out.push_byte(0x03u8)
+    write_varint(mut out, 0)
+    write_varint(mut out, 0)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn rl_find_dim_id(maps: Option<xb_via.Mappings>, auth_registry: [Vec<u8>], dim_name: str, fallback: i32) -> i32 {
+    for i in 0u64..auth_registry.len() {
+        let body = auth_registry[i].view_of()
+        let .Some((reg_name, p1)) = read_string(body, 0u64, 256u64) else { continue }
+        if reg_name == "minecraft:dimension_type" {
+            let .Some((count, p2)) = read_varint(body, p1) else { break }
+            if count > 0 && read_string(body, p2, 256u64) is .Some((first_key, _)) {
+                if first_key == dim_name {
+                    return 0
+                }
+            }
+            break
+        }
+    }
+    match maps {
+        .Some(m) => {
+            match m.synced_entry_index(LIMBO_NATIVE_PROTO.to_u32(), "minecraft:dimension_type", dim_name) {
+                .Some(idx) => idx.to_i32(),
+                .None => fallback,
+            }
+        },
+        .None => fallback,
+    }
+}
+
+priv fn rl_find_end_biome_id(maps: Option<xb_via.Mappings>) -> i32 {
+    match maps {
+        .Some(m) => {
+            if m.synced_entry_index(LIMBO_NATIVE_PROTO.to_u32(), "minecraft:worldgen/biome", "minecraft:the_end") is .Some(idx) {
+                return idx.to_i32()
+            }
+            if m.synced_entry_index(LIMBO_NATIVE_PROTO.to_u32(), "minecraft:worldgen/biome", "minecraft:the_void") is .Some(idx) {
+                return idx.to_i32()
+            }
+            0
+        },
+        .None => 0,
+    }
+}
+
+pub fn close_restart_probe(mut c: ClientConn) needs { std.sys.Net } {
+    if c.restart_probe_fd > 0 {
+        close_raw_fd(c.restart_probe_fd)
+        c.restart_probe_fd = 0
+    }
+    c.restart_probe_phase = 0u8
+    c.restart_probe_started_ms = 0u64
+    c.restart_probe_in.clear()
+    c.restart_probe_out.clear()
+}
+
+pub fn reset_restart_limbo_state(mut state: ServerState, mut c: ClientConn) needs { std.sys.Net } {
+    close_restart_probe(mut c)
+    if c.username.len() > 0 {
+        state.limbo.unpark(c.username.clone())
+    }
+    c.reconnecting = false
+    c.reconnect_deadline_ms = 0u64
+    c.reconnect_next_ms = 0u64
+    c.restart_phase = RestartLimboPhase.None
+    c.restart_target = ""
+    c.restart_target_addr = ""
+    c.restart_entered_ms = 0u64
+    c.restart_last_ui_sec = 0u64
+    c.restart_last_ka_ms = 0u64
+    c.restart_ready_since_ms = 0u64
+    c.restart_bossbar_uuid = []
+    c.armed_restart_server = ""
+    c.armed_restart_title = ""
+}
+
+priv fn rl_effective_deadline_ms(c: ClientConn, cfg: Config, now_ms: u64) -> u64 {
+    if c.reconnect_deadline_ms > 0u64 {
+        return c.reconnect_deadline_ms
+    }
+    let wait_secs = if cfg.limbo_reconnect_max_wait_secs == 0u64 {
+        RL_DEFAULT_MAX_WAIT_SECS
+    } else {
+        cfg.limbo_reconnect_max_wait_secs
+    }
+    rl_sat_add(now_ms, rl_sat_mul_1000(wait_secs))
+}
+
+pub fn restart_limbo_enter_config_with(
+    maps: Option<xb_via.Mappings>,
+    auth_registry: [Vec<u8>],
+    mut c: ClientConn,
+    cfg: Config,
+    now_ms: u64,
+) -> bool needs { xb_ossl.Ossl } {
+    if c.closing || c.proto < 763 || c.proto > 779 {
+        return false
+    }
+    if c.proto != LIMBO_NATIVE_PROTO && c.proto != 779 && maps is .None {
+        return false
+    }
+    c.backend_proto = LIMBO_NATIVE_PROTO
+    c.via = xb_via.ViaSession.new(c.proto.to_u32(), LIMBO_NATIVE_PROTO.to_u32())
+    c.config_client_done = false
+    c.config_backend_done = false
+    c.awaiting_config_ack = false
+    c.pending_c2s.clear()
+    c.last_active_ms = now_ms
+
+    if c.proto < 764 {
+        for i in 0u64..auth_registry.len() {
+            if !rl_send_via(maps, mut c, 1u8, LIMBO_CANON_CONFIG_S2C_REGDATA, auth_registry[i].view_of()) {
+                return false
+            }
+        }
+        return restart_limbo_enter_play_with(maps, auth_registry, mut c, cfg, now_ms)
+    }
+
+    c.phase = Phase.Config
+    c.restart_phase = RestartLimboPhase.InConfig
+    let brand_body = limbo_build_brand_body(limbo_brand_name(cfg))
+    if !rl_send_via(maps, mut c, 1u8, LIMBO_CANON_CONFIG_S2C_CUSTOM_PAYLOAD, brand_body.view_of()) {
+        return false
+    }
+    let features_body = limbo_build_enabled_features_body()
+    if !rl_send_via(maps, mut c, 1u8, LIMBO_CANON_CONFIG_S2C_ENABLED_FEATURES, features_body.view_of()) {
+        return false
+    }
+    for i in 0u64..auth_registry.len() {
+        if !rl_send_via(maps, mut c, 1u8, LIMBO_CANON_CONFIG_S2C_REGDATA, auth_registry[i].view_of()) {
+            return false
+        }
+    }
+    let empty: Vec<u8> = Vec.new()
+    rl_send_via(maps, mut c, 1u8, LIMBO_CANON_CONFIG_S2C_FINISH, empty.view_of())
+}
+
+pub fn restart_limbo_enter_config(
+    mut state: ServerState,
+    mut c: ClientConn,
+    cfg: Config,
+    now_ms: u64,
+) -> bool needs { xb_ossl.Ossl } {
+    restart_limbo_enter_config_with(state.maps, state.auth_registry.view_of(), mut c, cfg, now_ms)
+}
+
+pub fn restart_limbo_enter_play_with(
+    maps: Option<xb_via.Mappings>,
+    auth_registry: [Vec<u8>],
+    mut c: ClientConn,
+    cfg: Config,
+    now_ms: u64,
+) -> bool needs { xb_ossl.Ossl } {
+    if c.closing || c.proto < 763 || c.proto > 779 {
+        return false
+    }
+    if c.proto != LIMBO_NATIVE_PROTO && c.proto != 779 && maps is .None {
+        return false
+    }
+    c.phase = Phase.Play
+    c.restart_phase = RestartLimboPhase.InPlay
+    c.config_client_done = true
+    c.config_backend_done = true
+    c.awaiting_config_ack = false
+    c.last_active_ms = now_ms
+    c.restart_entered_ms = now_ms
+    c.restart_last_ui_sec = 0u64
+    c.restart_last_ka_ms = now_ms
+    c.restart_ready_since_ms = 0u64
+    c.restart_bossbar_uuid = []
+    c.restart_tp_id = 2i32
+    c.restart_ka_seq = 1i64
+    c.reconnect_deadline_ms = rl_effective_deadline_ms(c, cfg, now_ms)
+    let poll_ms = rl_effective_poll_ms(c.restart_policy)
+    c.reconnect_next_ms = rl_sat_add(now_ms, poll_ms)
+
+    let use_platform = c.restart_policy.restart_world != "void"
+    let (dim_name, dim_id, sea_level, sx_i, sy_i, sz_i, sx, sy, sz) = if use_platform {
+        ("minecraft:the_end", rl_find_dim_id(maps, auth_registry, "minecraft:the_end", 2), 0i32, 8i32, 64i32, 8i32, 8.5f64, 64.0f64, 8.5f64)
+    } else {
+        ("minecraft:overworld", rl_find_dim_id(maps, auth_registry, "minecraft:overworld", 0), 63i32, 0i32, 64i32, 0i32, 0.5f64, 64.0f64, 0.5f64)
+    }
+
+    let login_body = limbo_build_login_body_264(dim_name, dim_id, sea_level)
+    if !rl_send_via(maps, mut c, 2u8, LIMBO_CANON_PLAY_S2C_LOGIN, login_body.view_of()) {
+        return false
+    }
+    let diff = std.bytes.Bytes.with_capacity(2u64)
+    diff.push_byte(0u8)
+    diff.push_byte(1u8)
+    if !rl_send_via(maps, mut c, 2u8, LIMBO_CANON_PLAY_S2C_CHANGE_DIFFICULTY, diff.view_of()) {
+        return false
+    }
+    // Keep players safely hovering (no solid block-state name lookup exists in xb_proxy_core).
+    let abilities = limbo_build_abilities_body()
+    if !rl_send_via(maps, mut c, 2u8, LIMBO_CANON_PLAY_S2C_PLAYER_ABILITIES, abilities.view_of()) {
+        return false
+    }
+    let held = std.bytes.Bytes.with_capacity(1u64)
+    held.push_byte(0u8)
+    if !rl_send_via(maps, mut c, 2u8, LIMBO_CANON_PLAY_S2C_SET_HELD_SLOT, held.view_of()) {
+        return false
+    }
+    let spawn_body = limbo_build_spawn_pos_body(c.proto, dim_name, sx_i, sy_i, sz_i)
+    if !rl_send_direct(maps, mut c, 2u8, LIMBO_CANON_PLAY_S2C_SET_DEFAULT_SPAWN, spawn_body.view_of()) {
+        return false
+    }
+    let pos_body = limbo_build_player_pos_body(RL_INITIAL_TELEPORT_ID, sx, sy, sz)
+    if !rl_send_via(maps, mut c, 2u8, LIMBO_CANON_PLAY_S2C_PLAYER_POSITION, pos_body.view_of()) {
+        return false
+    }
+    let ge = std.bytes.Bytes.with_capacity(5u64)
+    ge.push_byte(13u8)
+    ge.push_u32_be(std.f32.to_bits(0.0f32))
+    if !rl_send_via(maps, mut c, 2u8, LIMBO_CANON_PLAY_S2C_GAME_EVENT, ge.view_of()) {
+        return false
+    }
+    let center = std.bytes.Bytes.with_capacity(4u64)
+    write_varint(mut center, 0)
+    write_varint(mut center, 0)
+    if !rl_send_via(maps, mut c, 2u8, LIMBO_CANON_PLAY_S2C_SET_CHUNK_CENTER, center.view_of()) {
+        return false
+    }
+    if c.proto >= 764 {
+        let empty: Vec<u8> = Vec.new()
+        if !rl_send_via(maps, mut c, 2u8, LIMBO_CANON_PLAY_S2C_CHUNK_BATCH_START, empty.view_of()) {
+            return false
+        }
+    }
+    let end_biome = rl_find_end_biome_id(maps)
+    let cz = -RL_CHUNK_RADIUS
+    while cz <= RL_CHUNK_RADIUS {
+        let cx = -RL_CHUNK_RADIUS
+        while cx <= RL_CHUNK_RADIUS {
+            let chunk_body = if use_platform {
+                restart_build_end_chunk_264(cx, cz, end_biome)
+            } else {
+                limbo_build_void_chunk_264(cx, cz)
+            }
+            if !rl_send_via(maps, mut c, 2u8, LIMBO_CANON_PLAY_S2C_CHUNK, chunk_body.view_of()) {
+                return false
+            }
+            cx += 1
+        }
+        cz += 1
+    }
+    if c.proto >= 764 {
+        let fin_batch = std.bytes.Bytes.with_capacity(4u64)
+        write_varint(mut fin_batch, RL_CHUNK_COUNT)
+        if !rl_send_via(maps, mut c, 2u8, LIMBO_CANON_PLAY_S2C_CHUNK_BATCH_FIN, fin_batch.view_of()) {
+            return false
+        }
+    }
+    let health = std.bytes.Bytes.with_capacity(12u64)
+    health.push_u32_be(std.f32.to_bits(20.0f32))
+    write_varint(mut health, 20)
+    health.push_u32_be(std.f32.to_bits(5.0f32))
+    if !rl_send_via(maps, mut c, 2u8, LIMBO_CANON_PLAY_S2C_SET_HEALTH, health.view_of()) {
+        return false
+    }
+
+    // Persistent Restart-Limbo title, initial subtitle, bossbar, and notice chat.
+    let target = if c.restart_target.len() > 0 { c.restart_target.clone() } else { c.server_name.clone() }
+    let title_fmt = title_for_restart(c.restart_policy, target, c.armed_restart_title)
+    let prefix = format_restart_brand_prefix(cfg)
+    if !rl_send_titles_animation(maps, mut c, 10, 72_000, 10) {
+        return false
+    }
+    if !rl_send_title_text(maps, mut c, title_fmt) {
+        return false
+    }
+    if !rl_send_subtitle_text(maps, mut c, "&7Esperando reconexión automática...") {
+        return false
+    }
+    if !rl_send_bossbar_add(maps, mut c, "&c&l⏳ &fEsperando a &e$target &7(0s)", 1.0f32) {
+        return false
+    }
+    let notice = "&c$prefix &fEl servidor &e$target &fse está reiniciando. No cierres el juego — te reconectaremos automáticamente."
+    rl_send_formatted_chat(maps, mut c, notice)
+}
+
+pub fn restart_limbo_enter_play(
+    mut state: ServerState,
+    mut c: ClientConn,
+    cfg: Config,
+    now_ms: u64,
+) -> bool needs { xb_ossl.Ossl } {
+    restart_limbo_enter_play_with(state.maps, state.auth_registry.view_of(), mut c, cfg, now_ms)
+}
+
+pub fn restart_limbo_emit_progress_with(
+    maps: Option<xb_via.Mappings>,
+    mut c: ClientConn,
+    elapsed_sec: u64,
+    now_ms: u64,
+) -> bool needs { xb_ossl.Ossl } {
+    let mod3 = elapsed_sec % 3u64
+    let dots = if mod3 == 0u64 { "." } else if mod3 == 1u64 { ".." } else { "..." }
+    let subtitle = "&7Reconectando automáticamente$dots &e(${elapsed_sec}s)"
+    if !rl_send_subtitle_text(maps, mut c, subtitle) {
+        return false
+    }
+    let total_ms = if c.reconnect_deadline_ms > c.restart_entered_ms {
+        c.reconnect_deadline_ms - c.restart_entered_ms
+    } else {
+        1000u64
+    }
+    let rem_ms = if c.reconnect_deadline_ms > now_ms {
+        c.reconnect_deadline_ms - now_ms
+    } else {
+        0u64
+    }
+    let progress = rl_clamp_progress(rem_ms, total_ms)
+    let target = if c.restart_target.len() > 0 { c.restart_target.clone() } else { c.server_name.clone() }
+    let bar_title = "&c&l⏳ &fEsperando a &e$target &7(${elapsed_sec}s)"
+    rl_send_bossbar_update(maps, mut c, bar_title, progress)
+}
+
+pub fn restart_limbo_emit_ready_with(
+    maps: Option<xb_via.Mappings>,
+    mut c: ClientConn,
+    cfg: Config,
+) -> bool needs { xb_ossl.Ossl } {
+    let target = if c.restart_target.len() > 0 { c.restart_target.clone() } else { c.server_name.clone() }
+    let prefix = format_restart_brand_prefix(cfg)
+    let _ = rl_send_subtitle_text(maps, mut c, "&a&l¡Servidor listo! &fReconectando...")
+    let _ = rl_send_bossbar_update(maps, mut c, "&a&l✔ &f¡$target en línea! Reconectando...", 1.0f32)
+    let _ = rl_send_formatted_chat(maps, mut c, "&a$prefix &f¡&e$target &festá en línea! Reconectando...")
+    rl_clear_ui(maps, mut c)
+}
+
+pub fn restart_limbo_config_frame_with(
+    maps: Option<xb_via.Mappings>,
+    auth_registry: [Vec<u8>],
+    mut c: ClientConn,
+    cfg: Config,
+    id: i32,
+    now_ms: u64,
+) -> bool needs { xb_ossl.Ossl } {
+    if c.closing {
+        return false
+    }
+    c.last_active_ms = now_ms
+    if limbo_resolve_canon_id(maps, 1u8, false, c.proto, id) is .Some(canon) {
+        if canon == LIMBO_CANON_CONFIG_C2S_FINISH {
+            return restart_limbo_enter_play_with(maps, auth_registry, mut c, cfg, now_ms)
+        }
+    }
+    true
+}
+
+pub fn restart_limbo_config_frame(
+    mut state: ServerState,
+    mut c: ClientConn,
+    cfg: Config,
+    id: i32,
+    now_ms: u64,
+) -> bool needs { xb_ossl.Ossl } {
+    restart_limbo_config_frame_with(state.maps, state.auth_registry.view_of(), mut c, cfg, id, now_ms)
+}
+
+priv fn rl_find_backend_exact(cfg: Config, name: str) -> Option<str> {
+    let target = name.trim()
+    if target.is_empty() {
+        return .None
+    }
+    let keys = cfg.backends.keys_view()
+    for i in 0u64..keys.len() {
+        let k = keys[i]
+        if std.text.eq_ignore_ascii_case(k.trim(), target) {
+            return .Some(k.clone())
+        }
+    }
+    .None
+}
+
+priv fn rl_find_try_fallback(cfg: Config, exclude: str) -> Option<str> {
+    for i in 0u64..cfg.try_order.len() {
+        let cand = cfg.try_order[i].trim()
+        if cand.is_empty() || std.text.eq_ignore_ascii_case(cand, exclude.trim()) {
+            continue
+        }
+        if rl_find_backend_exact(cfg, cand) is .Some(exact) {
+            return .Some(exact)
+        }
+    }
+    .None
+}
+
+pub fn restart_limbo_begin_exit(
+    mut state: ServerState,
+    mut c: ClientConn,
+    cfg: Config,
+    now_ms: u64,
+) -> bool needs { std.sys.Poll, std.sys.Net, std.sys.Clock, xb_ossl.Ossl } {
+    close_restart_probe(mut c)
+    let target = if c.restart_target.len() > 0 { c.restart_target.clone() } else { c.server_name.clone() }
+    if !restart_limbo_emit_ready_with(state.maps, mut c, cfg) || c.closing {
+        c.closing = true
+        return false
+    }
+    if c.proto >= 764 {
+        let .Some(start_id) = rl_resolve_send_id(state.maps, 2u8, true, c.proto, LIMBO_CANON_PLAY_S2C_START_CONFIG) else {
+            let _ = send_disconnect_mapped(state, mut c, "Server switching is unavailable on this protocol.")
+            return false
+        }
+        let empty: Vec<u8> = Vec.new()
+        if !send_packet_to_client(mut c, start_id, empty.view_of()) {
+            c.closing = true
+            return false
+        }
+        c.pending_server = target
+        c.awaiting_config_ack = true
+        c.restart_phase = RestartLimboPhase.AwaitExitConfigAck
+        c.pending_c2s.clear()
+        return true
+    }
+    let prev_entered_ms = c.restart_entered_ms
+    let prev_last_ui_sec = c.restart_last_ui_sec
+    let prev_last_ka_ms = c.restart_last_ka_ms
+    c.restart_phase = RestartLimboPhase.None
+    c.server_name = target
+    c.phase = Phase.Play
+    c.config_client_done = false
+    c.config_backend_done = false
+    c.telemetry_sent = false
+    if !start_backend(mut state, mut c, cfg, now_ms) {
+        if now_ms < c.reconnect_deadline_ms {
+            if !restart_limbo_enter_play(mut state, mut c, cfg, now_ms) {
+                c.closing = true
+                return false
+            }
+            c.restart_entered_ms = prev_entered_ms
+            c.restart_last_ui_sec = prev_last_ui_sec
+            c.restart_last_ka_ms = prev_last_ka_ms
+            c.restart_ready_since_ms = 0u64
+            c.reconnect_next_ms = rl_sat_add(now_ms, rl_effective_poll_ms(c.restart_policy))
+        } else {
+            let prefix = format_restart_brand_prefix(cfg)
+            let _ = send_disconnect_mapped(state, mut c, "$prefix El servidor ${c.server_name} tardó demasiado en reiniciar. Intenta reconectar en unos segundos.")
+        }
+        return false
+    }
+    true
+}
+
+priv fn restart_limbo_exit_switch(
+    mut state: ServerState,
+    mut c: ClientConn,
+    cfg: Config,
+    target: str,
+    now_ms: u64,
+) -> bool needs { std.sys.Poll, std.sys.Net, std.sys.Clock, xb_ossl.Ossl } {
+    let cleared = rl_clear_ui(state.maps, mut c)
+    reset_restart_limbo_state(mut state, mut c)
+    if !cleared || c.closing {
+        c.closing = true
+        return false
+    }
+    if c.proto >= 764 {
+        let .Some(start_id) = rl_resolve_send_id(state.maps, 2u8, true, c.proto, LIMBO_CANON_PLAY_S2C_START_CONFIG) else {
+            let _ = send_disconnect_mapped(state, mut c, "Server switching is unavailable on this protocol.")
+            return false
+        }
+        let empty: Vec<u8> = Vec.new()
+        if !send_packet_to_client(mut c, start_id, empty.view_of()) {
+            c.closing = true
+            return false
+        }
+        c.pending_server = target.clone()
+        c.awaiting_config_ack = true
+        c.restart_phase = RestartLimboPhase.AwaitExitConfigAck
+        c.pending_c2s.clear()
+        state.metrics.server_switches += 1u64
+        return true
+    }
+    c.server_name = target.clone()
+    c.phase = Phase.Play
+    c.config_client_done = false
+    c.config_backend_done = false
+    c.telemetry_sent = false
+    if !start_backend(mut state, mut c, cfg, now_ms) {
+        begin_reconnect_or_disconnect(mut state, mut c, cfg, now_ms, "Could not connect to the target server.")
+        return false
+    }
+    state.metrics.server_switches += 1u64
+    true
+}
+
+priv fn rl_f64_be_lt_54(buf: [u8], at: u64) -> bool {
+    let .Some((bits_i, _)) = read_i64_be(buf, at) else { return false }
+    let bits = bits_i.cast_unsigned()
+    // Reject NaN (exponent all 1s with non-zero mantissa).
+    if (bits & 0x7FFF_FFFF_FFFF_FFFFu64) > 0x7FF0_0000_0000_0000u64 {
+        return false
+    }
+    // Any negative value (including -Inf and -0.0) is < 54.0.
+    if (bits >> 63u64) != 0u64 {
+        return true
+    }
+    // IEEE-754 f64 encoding of 54.0 is 0x404B_0000_0000_0000.
+    bits < 0x404B_0000_0000_0000u64
+}
+
+pub fn restart_limbo_play_frame(
+    mut state: ServerState,
+    mut c: ClientConn,
+    cfg: Config,
+    id: i32,
+    body: [u8],
+    now_ms: u64,
+) -> bool needs { std.sys.Poll, std.sys.Net, std.sys.Clock, xb_ossl.Ossl } {
+    if c.closing {
+        return false
+    }
+    c.last_active_ms = now_ms
+    let .Some(canon) = limbo_resolve_canon_id(state.maps, 2u8, false, c.proto, id) else {
+        return true
+    }
+    if canon == LIMBO_CANON_PLAY_C2S_MOVE_POS || canon == LIMBO_CANON_PLAY_C2S_MOVE_POS_ROT {
+        if c.restart_policy.restart_world != "void" && body.len() >= 16u64 {
+            if rl_f64_be_lt_54(body, 8u64) {
+                if c.restart_tp_id >= 0x7FFF_0000i32 {
+                    c.restart_tp_id = 2i32
+                } else {
+                    c.restart_tp_id += 1i32
+                }
+                let pos_body = limbo_build_player_pos_body(c.restart_tp_id, 8.5f64, 64.0f64, 8.5f64)
+                let _ = rl_send_via(state.maps, mut c, 2u8, LIMBO_CANON_PLAY_S2C_PLAYER_POSITION, pos_body.view_of())
+            }
+        }
+        return true
+    }
+    if canon == LIMBO_CANON_PLAY_C2S_CHAT_COMMAND || canon == LIMBO_CANON_PLAY_C2S_CHAT_COMMAND_SIGNED {
+        let .Some(cmd) = limbo_extract_command(body) else { return true }
+        if cfg.plhide_enabled {
+            let bypass = state.perms.has_permission(c.username.clone(), cfg.plhide_bypass_permission.clone())
+            if xb_proxy_addons.is_command_blocked(cmd.clone(), state.plhide, bypass) {
+                let _ = rl_send_formatted_chat(state.maps, mut c, "&cUnknown or incomplete command.")
+                return true
+            }
+        }
+        let words = split_cmd_words(cmd)
+        if words.len() == 0u64 {
+            return true
+        }
+        let root = std.text.ascii_lower_str(words[0])
+        let prefix = format_restart_brand_prefix(cfg)
+        if root == "server" {
+            if !state.perms.has_command_permission(c.username, "server") {
+                let _ = rl_send_formatted_chat(state.maps, mut c, "&c$prefix &7No tienes permiso para &e/server&7.")
+                return true
+            }
+            if words.len() >= 2u64 {
+                let wanted = words[1]
+                if rl_find_backend_exact(cfg, wanted) is .Some(exact) {
+                    let current_target = if c.restart_target.len() > 0 { c.restart_target.clone() } else { c.server_name.clone() }
+                    if std.text.eq_ignore_ascii_case(exact, current_target.trim()) {
+                        let _ = rl_send_formatted_chat(state.maps, mut c, "&e$prefix &7Ya estás esperando a que &e$exact &7vuelva en línea.")
+                        return true
+                    }
+                    let _ = restart_limbo_exit_switch(mut state, mut c, cfg, exact, now_ms)
+                    return !c.closing
+                } else {
+                    let _ = rl_send_formatted_chat(state.maps, mut c, "&c$prefix &7Servidor &e$wanted &7no encontrado.")
+                }
+            }
+            return true
+        }
+        if root == "hub" || root == "lobby" {
+            if !state.perms.has_command_permission(c.username, "hub") {
+                let _ = rl_send_formatted_chat(state.maps, mut c, "&c$prefix &7No tienes permiso para &e/hub&7.")
+                return true
+            }
+            let target = if c.restart_target.len() > 0 { c.restart_target.clone() } else { c.server_name.clone() }
+            if rl_find_try_fallback(cfg, target) is .Some(fb) {
+                let _ = restart_limbo_exit_switch(mut state, mut c, cfg, fb, now_ms)
+                return !c.closing
+            }
+            return true
+        }
+    }
+    true
+}
+
+/// Handles backend S2C `beichen:restart_limbo` plugin messages (`ARM|<title>`,
+/// `ENTER|<title>`, `DISARM`). Always consumed; never forwarded to the client.
+pub fn handle_restart_limbo_plugin_message(
+    mut state: ServerState,
+    mut c: ClientConn,
+    cfg: Config,
+    data: [u8],
+    now_ms: u64,
+) needs { std.sys.Poll, std.sys.Net, xb_ossl.Ossl } {
+    let text = std.text.from_utf8_slice(data) catch {
+        std.Malformed { .. } => return,
+    }
+    let parts = text.split("|")
+    let raw_verb = if parts.len() > 0u64 { parts[0].trim() } else { "" }
+    let verb = std.text.ascii_lower_str(raw_verb.clone())
+    let raw_arg = if parts.len() > 1u64 {
+        let joined = ""
+        for i in 1u64..parts.len() {
+            if i > 1u64 {
+                joined.push("|")
+            }
+            joined.push(parts[i])
+        }
+        joined.trim().clone()
+    } else {
+        ""
+    }
+    let resolved_title = if raw_arg.is_empty() {
+        title_for_restart(c.restart_policy, c.server_name, "")
+    } else {
+        raw_arg
+    }
+    if verb == "arm" {
+        c.armed_restart_server = c.server_name.clone()
+        c.armed_restart_title = resolved_title
+    } else if verb == "enter" {
+        c.armed_restart_server = c.server_name.clone()
+        c.armed_restart_title = resolved_title.clone()
+        if cfg.limbo_enabled {
+            begin_reconnect(mut state, mut c, cfg, now_ms)
+        } else {
+            let _ = send_disconnect_mapped(state, mut c, resolved_title)
+        }
+    } else if verb == "disarm" {
+        c.armed_restart_server = ""
+        c.armed_restart_title = ""
+    }
+}
+
+priv fn rl_queue_status_probe(mut c: ClientConn, addr_str: str) -> bool {
+    let (host, port) = split_host_port(addr_str)
+    let probe_proto = if c.proto >= 763 && c.proto <= 779 { c.proto } else { 779 }
+    let hs = std.bytes.Bytes.with_capacity(64u64 + host.len())
+    write_varint(mut hs, probe_proto)
+    write_string(mut hs, host)
+    write_u16_be(mut hs, port)
+    write_varint(mut hs, 1)
+    let hs_pkt = std.bytes.Bytes.with_capacity(hs.len() + 8u64)
+    write_varint(mut hs_pkt, 0)
+    hs_pkt.push_bytes(hs.view_of())
+    let hs_vec = std.bytes.Bytes.into_vec(move hs_pkt)
+    if !append_payload(mut c.restart_probe_out, hs_vec.view_of(), -1) {
+        return false
+    }
+    let req_vec: Vec<u8> = [0u8]
+    append_payload(mut c.restart_probe_out, req_vec.view_of(), -1)
+}
+
+priv fn restart_probe_start(mut c: ClientConn, addr_str: str, now_ms: u64) -> i32 needs { std.sys.Net } {
+    close_restart_probe(mut c)
+    let .Some(addr) = resolve_addr(addr_str) else {
+        return -1
+    }
+    let start_opt: Option<std.os.TcpConnectStart> = try {
+        .Some(std.sys.Net.connect_start(addr)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let .Some(start) = start_opt else {
+        return -1
+    }
+    let raw = 0i32
+    let connected_now = false
+    match move start {
+        .Connected { fd } => {
+            raw = std.os.into_raw(move fd)
+            connected_now = true
+        },
+        .InProgress { fd } => {
+            raw = std.os.into_raw(move fd)
+        },
+    }
+    if !set_nonblocking_raw(raw, true) {
+        close_raw_fd(raw)
+        return -1
+    }
+    c.restart_probe_fd = raw
+    c.restart_probe_started_ms = now_ms
+    if connected_now {
+        if !rl_queue_status_probe(mut c, addr_str) {
+            close_restart_probe(mut c)
+            return -1
+        }
+        c.restart_probe_phase = 2u8
+        if !flush_outbox(raw, mut c.restart_probe_out) {
+            close_restart_probe(mut c)
+            return -1
+        }
+    } else {
+        c.restart_probe_phase = 1u8
+    }
+    0
+}
+
+/// Advances the non-blocking backend Status probe by one step.
+/// Returns `1` (healthy StatusResponse), `0` (in progress), or `-1` (failed / still starting).
+priv fn restart_probe_step(mut c: ClientConn, addr_str: str, now_ms: u64) -> i32 needs { std.sys.Net } {
+    if c.restart_probe_fd <= 0 {
+        return -1
+    }
+    if now_ms >= c.restart_probe_started_ms && now_ms - c.restart_probe_started_ms >= RL_PROBE_TIMEOUT_MS {
+        close_restart_probe(mut c)
+        return -1
+    }
+    let fd = c.restart_probe_fd
+    if c.restart_probe_phase == 1u8 {
+        match finish_connect_raw(fd) {
+            .Moved { n: _ } => {
+                if !rl_queue_status_probe(mut c, addr_str) {
+                    close_restart_probe(mut c)
+                    return -1
+                }
+                c.restart_probe_phase = 2u8
+            },
+            .Blocked => return 0,
+            _ => {
+                close_restart_probe(mut c)
+                return -1
+            },
+        }
+    }
+    if c.restart_probe_out.len() > 0u64 {
+        if !flush_outbox(fd, mut c.restart_probe_out) {
+            close_restart_probe(mut c)
+            return -1
+        }
+    }
+    let peer_done = false
+    match read_into(fd, mut c.restart_probe_in, RECV_CHUNK_BYTES) {
+        .Moved { n: _ } => {
+            if c.restart_probe_in.len() > RL_PROBE_MAX_INBOX_BYTES {
+                close_restart_probe(mut c)
+                return -1
+            }
+        },
+        .Blocked => {
+            if c.restart_probe_in.len() == 0u64 {
+                return 0
+            }
+        },
+        _ => {
+            peer_done = true
+            if c.restart_probe_in.len() == 0u64 {
+                close_restart_probe(mut c)
+                return -1
+            }
+        },
+    }
+    let frame_opt = take_frame(mut c.restart_probe_in, -1)
+    let .Some(payload) = frame_opt else {
+        if peer_done {
+            close_restart_probe(mut c)
+            return -1
+        }
+        return 0
+    }
+    close_restart_probe(mut c)
+    if payload.len() == 0u64 {
+        return -1
+    }
+    let .Some((pkt_id, at)) = packet_id_of(payload.view_of()) else {
+        return -1
+    }
+    if pkt_id != 0 {
+        return -1
+    }
+    let body = payload[at..payload.len()]
+    let .Some((json_text, _)) = read_string(body, 0u64, RL_PROBE_MAX_STATUS_STR_BYTES) else {
+        return -1
+    }
+    let status_opt: Option<std.json.Value> = try {
+        .Some(std.json.Value.parse(json_text)?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    let .Some(status_val) = status_opt else {
+        return -1
+    }
+    match status_val {
+        .Object { keys: _, values: _ } => {},
+        _ => return -1,
+    }
+    if status_json_is_still_starting(json_text) {
+        return -1
+    }
+    1
+}
+
+/// Drives Restart-Limbo deadlines, 1s progress subtitles, 10s keepalives,
+/// `min_wait_ms` + `poll_ms` + `ready_delay_ms` non-blocking Status probes,
+/// and ready handoff back to Configuration phase.
+pub fn restart_limbo_tick(
+    mut state: ServerState,
+    mut c: ClientConn,
+    cfg: Config,
+    now_ms: u64,
+) -> bool needs { std.sys.Poll, std.sys.Net, std.sys.Clock, xb_ossl.Ossl } {
+    if !c.reconnecting {
+        return false
+    }
+    if c.reconnect_deadline_ms > 0u64 && now_ms >= c.reconnect_deadline_ms {
+        if c.restart_phase == RestartLimboPhase.InPlay {
+            let _ = rl_clear_ui(state.maps, mut c)
+        }
+        close_restart_probe(mut c)
+        let target = if c.restart_target.len() > 0 { c.restart_target.clone() } else { c.server_name.clone() }
+        let prefix = format_restart_brand_prefix(cfg)
+        let msg = if target.len() > 0 {
+            "$prefix El servidor $target tardó demasiado en reiniciar. Intenta reconectar en unos segundos."
+        } else {
+            "Backend did not recover in time."
+        }
+        let _ = send_disconnect_mapped(state, mut c, msg)
+        if c.fd >= 0 && c.outbox.len() > 0u64 {
+            let _ = flush_outbox(c.fd, mut c.outbox)
+        }
+        if c.fd >= 0 {
+            let _ = watch_token(mut state.poll, c.fd, c.fd.to_u64() + 1u64, client_interest(c))
+        }
+        return true
+    }
+    if c.restart_phase == RestartLimboPhase.AwaitEnterConfigAck
+        || c.restart_phase == RestartLimboPhase.AwaitExitConfigAck
+        || c.restart_phase == RestartLimboPhase.InConfig
+    {
+        return false
+    }
+    if c.restart_phase == RestartLimboPhase.None {
+        if c.backend_fd > 0 {
+            return false
+        }
+        if c.phase == Phase.Config {
+            let entered = restart_limbo_enter_config(mut state, mut c, cfg, now_ms)
+            if c.fd >= 0 && c.outbox.len() > 0u64 {
+                let _ = flush_outbox(c.fd, mut c.outbox)
+            }
+            if c.fd >= 0 {
+                let _ = watch_token(mut state.poll, c.fd, c.fd.to_u64() + 1u64, client_interest(c))
+            }
+            if !entered || c.closing {
+                close_restart_probe(mut c)
+                c.closing = true
+                return true
+            }
+        } else if c.phase == Phase.Play && !c.awaiting_config_ack {
+            begin_reconnect(mut state, mut c, cfg, now_ms)
+            if c.fd >= 0 && c.outbox.len() > 0u64 {
+                let _ = flush_outbox(c.fd, mut c.outbox)
+            }
+            if c.fd >= 0 {
+                let _ = watch_token(mut state.poll, c.fd, c.fd.to_u64() + 1u64, client_interest(c))
+            }
+            if c.closing {
+                close_restart_probe(mut c)
+                return true
+            }
+        }
+        return false
+    }
+
+    let dirty = false
+    let elapsed_sec = if now_ms >= c.restart_entered_ms {
+        (now_ms - c.restart_entered_ms) / 1000u64
+    } else {
+        0u64
+    }
+    if elapsed_sec > c.restart_last_ui_sec {
+        c.restart_last_ui_sec = elapsed_sec
+        if !restart_limbo_emit_progress_with(state.maps, mut c, elapsed_sec, now_ms) {
+            close_restart_probe(mut c)
+            c.closing = true
+            return true
+        }
+        dirty = true
+    }
+    if now_ms >= c.restart_last_ka_ms && now_ms - c.restart_last_ka_ms >= RL_KEEPALIVE_INTERVAL_MS {
+        c.restart_last_ka_ms = now_ms
+        if !rl_send_keepalive(state.maps, mut c) {
+            close_restart_probe(mut c)
+            c.closing = true
+            return true
+        }
+        dirty = true
+    }
+
+    let min_wait = c.restart_policy.reconnect_min_wait_ms
+    let min_ok = now_ms >= c.restart_entered_ms && now_ms - c.restart_entered_ms >= min_wait
+    if min_ok {
+        let poll_ms = rl_effective_poll_ms(c.restart_policy)
+        let ready_delay = c.restart_policy.reconnect_ready_delay_ms
+        let target_name = if c.restart_target.len() > 0 { c.restart_target.clone() } else { c.server_name.clone() }
+        let target_addr = match backend_addr(cfg, target_name) {
+            .Some(a) => {
+                if a != c.restart_target_addr {
+                    close_restart_probe(mut c)
+                    c.restart_target_addr = a.clone()
+                    c.restart_ready_since_ms = 0u64
+                    c.reconnect_next_ms = now_ms
+                }
+                a
+            },
+            .None => {
+                if cfg.backends.len() > 0u64 {
+                    if !c.restart_target_addr.is_empty() || c.restart_probe_fd > 0 {
+                        close_restart_probe(mut c)
+                        c.restart_target_addr = ""
+                        c.restart_ready_since_ms = 0u64
+                    }
+                    ""
+                } else {
+                    c.restart_target_addr.clone()
+                }
+            },
+        }
+        if c.restart_probe_fd > 0 {
+            let step = restart_probe_step(mut c, target_addr, now_ms)
+            if step == 1 {
+                if ready_delay == 0u64 {
+                    let _ = restart_limbo_begin_exit(mut state, mut c, cfg, now_ms)
+                    dirty = true
+                } else if c.restart_ready_since_ms == 0u64 {
+                    c.restart_ready_since_ms = if now_ms == 0u64 { 1u64 } else { now_ms }
+                    c.reconnect_next_ms = rl_sat_add(now_ms, ready_delay)
+                } else if now_ms >= c.restart_ready_since_ms && now_ms - c.restart_ready_since_ms >= ready_delay {
+                    let _ = restart_limbo_begin_exit(mut state, mut c, cfg, now_ms)
+                    dirty = true
+                } else {
+                    c.reconnect_next_ms = rl_sat_add(c.restart_ready_since_ms, ready_delay)
+                }
+            } else if step == -1 {
+                c.restart_ready_since_ms = 0u64
+                c.reconnect_next_ms = rl_sat_add(now_ms, poll_ms)
+            }
+        } else if !target_addr.is_empty() && now_ms >= c.reconnect_next_ms {
+            let started = restart_probe_start(mut c, target_addr, now_ms)
+            if started == -1 {
+                c.restart_ready_since_ms = 0u64
+                c.reconnect_next_ms = rl_sat_add(now_ms, poll_ms)
+            }
+        }
+    }
+
+    if dirty {
+        if c.fd >= 0 && c.outbox.len() > 0u64 {
+            if !flush_outbox(c.fd, mut c.outbox) {
+                close_restart_probe(mut c)
+                c.closing = true
+                return true
+            }
+        }
+        if c.fd >= 0 {
+            let _ = watch_token(mut state.poll, c.fd, c.fd.to_u64() + 1u64, client_interest(c))
+        }
+        if c.backend_fd > 0 {
+            let _ = watch_token(mut state.poll, c.backend_fd, BACKEND_BIT | (c.backend_fd.to_u64() + 1u64), backend_interest(c))
+        }
+    }
+    if c.closing {
+        close_restart_probe(mut c)
+        return true
+    }
+    false
+}

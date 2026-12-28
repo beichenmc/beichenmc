@@ -1,0 +1,368 @@
+/// Focused parity tests for `beichen:tcp_info`, `beichen:client_meta`,
+/// reserved-channel suppression, `beichen:vanish` parsing, Prometheus metric
+/// naming, and BungeeCord text-component handling.
+namespace xb_proxy_core
+
+priv fn tel_bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0u64..a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn make_c2s_cp_body(channel: str, tail: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(channel.len() + tail.len() + 8u64)
+    write_string(mut out, channel)
+    out.push_bytes(tail)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+test "client_meta golden vectors match reference encoder byte-for-byte" {
+    provide { xb_ossl.Ossl } {
+        let secret = std.bytes.of_str("edge-shared-secret")
+        let m1 = xb_proxy_addons.build_client_meta(769, false, false)
+        assert m1.translator_kind == xb_proxy_addons.TRANSLATOR_KIND_BEICHEN_VIA
+        let g1: [u8; 23] = [
+            0x01u8, 0x00u8, 0x00u8, 0x03u8, 0x01u8, 0x00u8, 0x02u8,
+            0xe0u8, 0xabu8, 0xadu8, 0x96u8, 0x5au8, 0xa7u8, 0x59u8, 0xedu8,
+            0xccu8, 0xd8u8, 0xf5u8, 0xebu8, 0x3cu8, 0x4bu8, 0xa2u8, 0xb3u8,
+        ]
+        let .Some(w1) = xb_proxy_addons.encode_client_meta(m1, secret.view_of()) else {
+            assert false
+            return
+        }
+        assert tel_bytes_eq(w1.view_of(), g1)
+        let .Some(d1) = xb_proxy_addons.decode_and_verify_client_meta(w1.view_of(), secret.view_of()) else {
+            assert false
+            return
+        }
+        assert d1.protocol_version == 769 && !d1.is_bedrock && d1.translator_kind == 2u8
+
+        let m2 = xb_proxy_addons.build_client_meta(778, true, true)
+        assert m2.translator_kind == xb_proxy_addons.TRANSLATOR_KIND_GEYSER
+        let g2: [u8; 23] = [
+            0x01u8, 0x00u8, 0x00u8, 0x03u8, 0x0au8, 0x01u8, 0x03u8,
+            0x28u8, 0xa3u8, 0xc8u8, 0xdcu8, 0x4cu8, 0x0du8, 0xd7u8, 0x29u8,
+            0x54u8, 0xdau8, 0x63u8, 0x0au8, 0x8cu8, 0x01u8, 0x8eu8, 0x63u8,
+        ]
+        let .Some(w2) = xb_proxy_addons.encode_client_meta(m2, secret.view_of()) else {
+            assert false
+            return
+        }
+        assert tel_bytes_eq(w2.view_of(), g2)
+
+        let m3 = xb_proxy_addons.build_client_meta(778, false, true)
+        assert m3.translator_kind == xb_proxy_addons.TRANSLATOR_KIND_NATIVE
+        let g3: [u8; 23] = [
+            0x01u8, 0x00u8, 0x00u8, 0x03u8, 0x0au8, 0x00u8, 0x00u8,
+            0x12u8, 0x36u8, 0xf8u8, 0x9eu8, 0x32u8, 0x65u8, 0xbdu8, 0x6cu8,
+            0xa1u8, 0x23u8, 0x46u8, 0x30u8, 0x68u8, 0xd1u8, 0xe7u8, 0x26u8,
+        ]
+        let .Some(w3) = xb_proxy_addons.encode_client_meta(m3, secret.view_of()) else {
+            assert false
+            return
+        }
+        assert tel_bytes_eq(w3.view_of(), g3)
+
+        let psecret = std.bytes.of_str("beichen-proxy-secret")
+        let gp: [u8; 23] = [
+            1u8, 0u8, 0u8, 3u8, 1u8, 0u8, 2u8,
+            15u8, 73u8, 94u8, 185u8, 8u8, 168u8, 108u8, 166u8,
+            96u8, 63u8, 66u8, 67u8, 62u8, 144u8, 101u8, 12u8,
+        ]
+        let .Some(wp) = xb_proxy_addons.encode_client_meta(m1, psecret.view_of()) else {
+            assert false
+            return
+        }
+        assert tel_bytes_eq(wp.view_of(), gp)
+
+        let wrong = std.bytes.of_str("wrong-secret")
+        assert xb_proxy_addons.decode_and_verify_client_meta(w1.view_of(), wrong.view_of()) is .None
+        assert xb_proxy_addons.decode_and_verify_client_meta(w1.view_of(), []) is .None
+        w1[4] = w1[4] ^ 1u8
+        assert xb_proxy_addons.decode_and_verify_client_meta(w1.view_of(), secret.view_of()) is .None
+        w2[22] = w2[22] ^ 1u8
+        assert xb_proxy_addons.decode_and_verify_client_meta(w2.view_of(), secret.view_of()) is .None
+    }
+}
+
+test "tcp_info wire format is 53 bytes with truncated HMAC and rejects tampering" {
+    provide { xb_ossl.Ossl } {
+        let secret = std.bytes.of_str("edge-shared-secret")
+        let sample = xb_proxy_addons.TelemetrySample {
+            timestamp_us: 1_733_000_000_000_000u64,
+            rtt_us: 28_500u32,
+            rttvar_us: 3_200u32,
+            min_rtt_us: 24_000u32,
+            total_retrans: 1u32,
+            lost: 2u32,
+            retrans: 3u32,
+            last_ack_age_us: 12_000u32,
+        }
+        let .Some(wire) = xb_proxy_addons.encode_tcp_info(sample, secret.view_of()) else {
+            assert false
+            return
+        }
+        assert wire.len() == 53u64
+        assert wire[0] == 1u8
+        let .Some(mac) = xb_ossl.hmac_sha256(secret.view_of(), wire.view_of()[0..37]) else {
+            assert false
+            return
+        }
+        assert tel_bytes_eq(wire.view_of()[37..53], mac.view_of()[0..16])
+
+        let .Some(back) = xb_proxy_addons.decode_and_verify_tcp_info(wire.view_of(), secret.view_of()) else {
+            assert false
+            return
+        }
+        assert back.timestamp_us == sample.timestamp_us
+        assert back.rtt_us == sample.rtt_us
+        assert back.rttvar_us == sample.rttvar_us
+        assert back.min_rtt_us == sample.min_rtt_us
+        assert back.total_retrans == sample.total_retrans
+        assert back.lost == sample.lost
+        assert back.retrans == sample.retrans
+        assert back.last_ack_age_us == sample.last_ack_age_us
+
+        let wrong = std.bytes.of_str("wrong-secret")
+        assert xb_proxy_addons.decode_and_verify_tcp_info(wire.view_of(), wrong.view_of()) is .None
+        assert xb_proxy_addons.decode_and_verify_tcp_info(wire.view_of(), []) is .None
+        assert xb_proxy_addons.encode_tcp_info(sample, []) is .None
+        // Reject legacy 73-byte oversized frame.
+        let padded: Vec<u8> = Vec.with_capacity(73u64)
+        padded.push_bytes(wire.view_of())
+        for _ in 0u64..20u64 {
+            padded.push(0u8)
+        }
+        assert xb_proxy_addons.decode_and_verify_tcp_info(padded.view_of(), secret.view_of()) is .None
+
+        wire[12] = wire[12] ^ 1u8
+        assert xb_proxy_addons.decode_and_verify_tcp_info(wire.view_of(), secret.view_of()) is .None
+        wire[12] = wire[12] ^ 1u8
+        wire[52] = wire[52] ^ 1u8
+        assert xb_proxy_addons.decode_and_verify_tcp_info(wire.view_of(), secret.view_of()) is .None
+    }
+}
+
+test "sample_tcp_info reads live kernel TCP_INFO on Linux and rejects invalid fds" {
+    provide { std.sys.Net.Live, std.sys.Clock.Live, std.os.Libc, xb_ossl.Ossl } {
+        assert xb_proxy_addons.sample_tcp_info(-1) is .None
+        if !std.os.linux() {
+            return
+        }
+        let addr = std.sys.SocketAddr.parse("127.0.0.1:0") ?? std.sys.SocketAddr.localhost(0u16)
+        let listener_opt: Option<std.os.Fd> = try {
+            .Some(std.sys.Net.listen(addr, std.sys.ListenOptions { reuse_addr: true, backlog: 4 })?)
+        } catch {
+            std.sys.IoError { .. } => .None,
+        }
+        let .Some(listener) = listener_opt else {
+            assert false
+            return
+        }
+        let port = std.sys.Net.local_port(listener) ?? 0u16
+        assert port > 0u16
+        let dest = std.sys.SocketAddr.localhost(port)
+        let conn_opt: Option<std.os.TcpConnectStart> = try {
+            .Some(std.sys.Net.connect_start(dest)?)
+        } catch {
+            std.sys.IoError { .. } => .None,
+        }
+        let .Some(conn_start) = conn_opt else {
+            std.sys.Net.close_quiet(move listener)
+            assert false
+            return
+        }
+        let client_fd = match move conn_start {
+            .Connected { fd } => fd,
+            .InProgress { fd } => fd,
+        }
+        let srv_opt: Option<std.os.Fd> = try {
+            .Some(std.sys.Net.accept(listener)?)
+        } catch {
+            std.sys.IoError { .. } => .None,
+        }
+        let .Some(srv_fd) = srv_opt else {
+            std.sys.Net.close_quiet(move client_fd)
+            std.sys.Net.close_quiet(move listener)
+            assert false
+            return
+        }
+        let raw_srv = std.os.into_raw(move srv_fd)
+        let sample_opt = xb_proxy_addons.sample_tcp_info(raw_srv)
+        close_raw_fd(raw_srv)
+        std.sys.Net.close_quiet(move client_fd)
+        std.sys.Net.close_quiet(move listener)
+
+        let .Some(sample) = sample_opt else {
+            assert false
+            return
+        }
+        assert sample.timestamp_us > 0u64
+        // `tcpi_min_rtt` (offset 148) exceeds `std.os.SockValue` (128 B) and stays 0.
+        assert sample.min_rtt_us == 0u32
+        let secret = std.bytes.of_str("beichen-proxy-secret")
+        let .Some(wire) = xb_proxy_addons.encode_tcp_info(sample, secret.view_of()) else {
+            assert false
+            return
+        }
+        assert wire.len() == 53u64
+        let .Some(decoded) = xb_proxy_addons.decode_and_verify_tcp_info(wire.view_of(), secret.view_of()) else {
+            assert false
+            return
+        }
+        assert decoded.timestamp_us == sample.timestamp_us && decoded.rtt_us == sample.rtt_us
+    }
+}
+
+test "custom payload inspection suppresses reserved and malformed channels" {
+    assert effective_tcp_info_channel("") == "beichen:tcp_info"
+    assert effective_tcp_info_channel("beichen:client_meta") == "beichen:tcp_info"
+    assert effective_tcp_info_channel("custom:net_info") == "custom:net_info"
+
+    assert is_proxy_reserved_channel("sr:messagechannel", "beichen:tcp_info")
+    assert is_proxy_reserved_channel("SR:MessageChannel", "beichen:tcp_info")
+    assert is_proxy_reserved_channel("beichen:tcp_info", "custom:tcp")
+    assert is_proxy_reserved_channel("custom:tcp", "custom:tcp")
+    assert is_proxy_reserved_channel("bungeecord:main", "beichen:tcp_info")
+    assert is_proxy_reserved_channel("BungeeCord", "beichen:tcp_info")
+    assert is_proxy_reserved_channel("velocity:player_info", "beichen:tcp_info")
+    assert is_proxy_reserved_channel("beichen:restart_limbo", "beichen:tcp_info")
+    assert is_proxy_reserved_channel("BEICHEN:CLIENT_META", "beichen:tcp_info")
+    assert is_proxy_reserved_channel("beichen:vanish", "beichen:tcp_info")
+    assert !is_proxy_reserved_channel("minecraft:brand", "beichen:tcp_info")
+
+    let brand = make_c2s_cp_body("minecraft:brand", std.bytes.of_str("vanilla").view_of())
+    assert inspect_c2s_custom_payload(brand.view_of(), "beichen:tcp_info") is .Allow
+
+    let spoof_tcp = make_c2s_cp_body("Beichen:Tcp_Info", [])
+    assert inspect_c2s_custom_payload(spoof_tcp.view_of(), "beichen:tcp_info") is .DropSpoofedTcpInfo
+    assert inspect_c2s_custom_payload(spoof_tcp.view_of(), "custom:tcp") is .Drop
+
+    let spoof_meta = make_c2s_cp_body("BEICHEN:CLIENT_META", [])
+    assert inspect_c2s_custom_payload(spoof_meta.view_of(), "beichen:tcp_info") is .Drop
+
+    let spoof_bungee = make_c2s_cp_body("BungeeCord", [])
+    assert inspect_c2s_custom_payload(spoof_bungee.view_of(), "beichen:tcp_info") is .Drop
+
+    let empty_ch = make_c2s_cp_body("", [])
+    assert inspect_c2s_custom_payload(empty_ch.view_of(), "beichen:tcp_info") is .Drop
+    assert inspect_c2s_custom_payload([], "beichen:tcp_info") is .Drop
+
+    let bad_utf8: [u8; 3] = [2u8, 0xffu8, 0xfeu8]
+    assert inspect_c2s_custom_payload(bad_utf8, "beichen:tcp_info") is .Drop
+
+    let huge: Vec<u8> = Vec.with_capacity(MAX_C2S_CUSTOM_PAYLOAD_BYTES + 1u64)
+    for _ in 0u64..(MAX_C2S_CUSTOM_PAYLOAD_BYTES + 1u64) {
+        huge.push(0u8)
+    }
+    assert inspect_c2s_custom_payload(huge.view_of(), "beichen:tcp_info") is .Drop
+}
+
+test "build_client_meta_packet_body frames fixed channel for translated and bedrock clients" {
+    provide { xb_ossl.Ossl } {
+        let secret = std.bytes.of_str("edge-shared-secret")
+        assert build_client_meta_packet_body(769, 779, false, []) is .None
+        let .Some(body) = build_client_meta_packet_body(769, 779, false, secret.view_of()) else {
+            assert false
+            return
+        }
+        let .Some((ch, at)) = read_string(body.view_of(), 0u64, 32767u64) else {
+            assert false
+            return
+        }
+        assert ch == "beichen:client_meta"
+        let .Some(meta) = xb_proxy_addons.decode_and_verify_client_meta(body.view_of()[at..body.len()], secret.view_of()) else {
+            assert false
+            return
+        }
+        assert meta.protocol_version == 769 && !meta.is_bedrock
+        assert meta.translator_kind == xb_proxy_addons.TRANSLATOR_KIND_BEICHEN_VIA
+    }
+}
+
+test "parse_vanish_report enforces uuid ownership and canonical shape" {
+    let .Some(uid) = uuid_from_hex("01020304-0506-0708-090a-0b0c0d0e0f10") else {
+        assert false
+        return
+    }
+    assert parse_vanish_report(std.bytes.of_str("01020304-0506-0708-090a-0b0c0d0e0f10|1").view_of(), uid.view_of()) is .Some(true)
+    assert parse_vanish_report(std.bytes.of_str("0102030405060708090a0b0c0d0e0f10|0").view_of(), uid.view_of()) is .Some(false)
+    assert parse_vanish_report(std.bytes.of_str("11121314-1516-1718-191a-1b1c1d1e1f20|1").view_of(), uid.view_of()) is .None
+    assert parse_vanish_report(std.bytes.of_str("0102-030405060708090a0b0c0d0e0f10|1").view_of(), uid.view_of()) is .None
+    assert parse_vanish_report(std.bytes.of_str("01020304-0506-0708-090a-0b0c0d0e0f10|2").view_of(), uid.view_of()) is .None
+    assert parse_vanish_report(std.bytes.of_str("01020304-0506-0708-090a-0b0c0d0e0f10|1|extra").view_of(), uid.view_of()) is .None
+    let bad: [u8; 2] = [0xffu8, 0xfeu8]
+    assert parse_vanish_report(bad, uid.view_of()) is .None
+}
+
+test "extract_plain_text_from_json matches reference component semantics" {
+    assert extract_plain_text_from_json("{\"text\":\"You were \",\"extra\":[{\"text\":\"kicked\",\"color\":\"red\"}]}") == "You were kicked"
+    assert extract_plain_text_from_json("{\"translate\":\"kick.%s\",\"with\":[{\"text\":\"spam\"}]}") == "kick.spam"
+    assert extract_plain_text_from_json("{\"translate\":\"%2$$s before %1$$s\",\"with\":[\"first\",\"second\"]}") == "second before first"
+    assert extract_plain_text_from_json("{\"translate\":\"custom.key\",\"fallback\":\"Fallback Kick\"}") == "Fallback Kick"
+    assert extract_plain_text_from_json("{\"translate\":\"plain.key\",\"with\":[\"arg1\",\"arg2\"]}") == "plain.key arg1 arg2"
+    assert extract_plain_text_from_json("{\"translate\":\"100%% %s\",\"with\":[\"done\"]}") == "100% done"
+    assert extract_plain_text_from_json("{\"text\":\"\"}") == ""
+    assert extract_plain_text_from_json("[\"a\",{\"text\":\"b\"}]") == "ab"
+    assert extract_plain_text_from_json("plain reason") == "plain reason"
+    assert extract_plain_text_from_json("42") == "42"
+}
+
+test "json_to_nbt_val wraps mixed lists and preserves component fields" {
+    let parsed_opt: Option<std.json.Value> = try {
+        .Some(std.json.Value.parse("{\"text\":\"hi\",\"bold\":true,\"extra\":[\"a\",{\"text\":\"b\"}]}")?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    let .Some(parsed) = parsed_opt else {
+        assert false
+        return
+    }
+    let tag = json_to_nbt_val(parsed, 0u64)
+    let buf = std.bytes.Bytes.with_capacity(64u64)
+    xb_via.nbt_write(mut buf, tag, true)
+    let r = xb_via.Reader.new(buf.view_of())
+    let .Some(decoded) = xb_via.nbt_read(mut r, true) else {
+        assert false
+        return
+    }
+    let text_ok = match xb_via.nbt_as_str(xb_via.nbt_comp_lookup(decoded, "text") ?? xb_via.NbtVal.End) {
+        .Some(s) => s == "hi",
+        .None => false,
+    }
+    assert text_ok
+    let bold_ok = match xb_via.nbt_as_i64(xb_via.nbt_comp_lookup(decoded, "bold") ?? xb_via.NbtVal.End) {
+        .Some(b) => b == 1i64,
+        .None => false,
+    }
+    assert bold_ok
+    let .Some(extra) = xb_via.nbt_list_items(xb_via.nbt_comp_lookup(decoded, "extra") ?? xb_via.NbtVal.End) else {
+        assert false
+        return
+    }
+    assert extra.len() == 2u64
+    assert xb_via.nbt_tag(extra[0]) == 10u8 && xb_via.nbt_tag(extra[1]) == 10u8
+}
+
+test "ProxyMetrics renders all reference Prometheus metric names" {
+    let m = xb_proxy_addons.ProxyMetrics.new()
+    m.tcp_info_frames_sent = 7u64
+    let body = m.render_prometheus(3u64, 5u64, 2u64)
+    assert body.contains("beichen_proxy_active_players 3\n")
+    assert body.contains("beichen_proxy_active_connections 5\n")
+    assert body.contains("beichen_proxy_rejected_total 2\n")
+    assert body.contains("beichen_proxy_tcp_info_frames_total 7\n")
+    assert body.contains("beichen_proxy_packets_passthrough_total 0\n")
+    assert body.contains("beichen_proxy_packets_translated_total 0\n")
+    assert body.contains("beichen_proxy_server_switches_total 0\n")
+    assert body.contains("beichen_proxy_limbo_reconnect_catches_total 0\n")
+    assert body.contains("beichen_auth_premium_logins_total 0\n")
+    assert body.contains("beichen_bans_mutes_blocked_total 0\n")
+    assert !body.contains("beichen_proxy_players_online")
+}

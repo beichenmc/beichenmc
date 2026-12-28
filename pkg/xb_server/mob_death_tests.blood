@@ -1,0 +1,110 @@
+namespace xb_server
+
+// Include pairing and removal in the same sequence as the two death events.
+priv fn mob_death_sequence(frames: [Vec<u8>], eid: i32) -> Vec<i8> fails { xb_proto.ProtoError } {
+    let events: Vec<i8> = []
+    for i in 0..frames.len() {
+        let (pid, r) = read_pkt_id(frames[i].view_of())?
+        if pid == xb_proto.PLAY_CB_ENTITY_EVENT {
+            let ev = xb_proto.EntityEvent.decode(mut r)?
+            if ev.entity_id == eid && (ev.event_id == 3i8 || ev.event_id == 60i8) {
+                events.push(ev.event_id)
+            }
+        } else if pid == xb_proto.PLAY_CB_REMOVE_ENTITIES {
+            let rem = xb_proto.RemoveEntities.decode(mut r)?
+            if rem.entity_ids.contains(eid) {
+                events.push(-1i8)
+            }
+        } else if pid == xb_proto.PLAY_CB_ADD_ENTITY {
+            let add = xb_proto.AddEntity.decode(mut r)?
+            if add.id == eid {
+                events.push(1i8)
+            }
+        }
+    }
+    events
+}
+
+test "mob death immediately ends gameplay but keeps the animation for existing viewers only" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    let cfg = ServerConfig.default()
+    cfg.compression_threshold = -1
+    let err_seen = false
+    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs, xb_plugins.HotLoader.Noop, xb_net.NetTransport.Loopback(hub_lay) } {
+      try {
+        let srv = ServerState.minimal(move cfg)
+        srv.stage7.gamerules.do_mob_spawning = false
+        let alice = join_offline_player(mut srv, hub, "Alice")
+        let bob = join_offline_player(mut srv, hub, "Bob")
+        let traveler = join_offline_player(mut srv, hub, "Traveler")
+        let viewers = [alice, bob]
+        for conn in [alice, bob, traveler] {
+            rr_set_pos(mut srv, conn.raw, 0.5, -60.0, 0.5)
+            rr_mark_chunk(mut srv, conn.raw, 0, 0)
+        }
+        s8_sync_next_id_in(mut srv)
+        let mob = srv.stage8.mobs.spawn_mob(.Zombie, 1.5, -60.0, 0.5)
+        s8_sync_next_id_out(mut srv)
+        let eid = mob.cast_signed()
+        tr_reconcile_all_now(mut srv)
+        for conn in [alice, bob, traveler] {
+            assert tr_is_tracked(srv, conn.raw, eid)
+            let _ = drain_s2c(hub, conn)
+        }
+        let attacker = match srv.sessions.get_view(alice.raw) { .Some(s) => s.entity_id, .None => 0i32 }
+        let hit = MobHit { amount: 8.0f32, kind: .PlayerAttack, attacker, from_x: 0.5, from_z: 0.5 }
+        for _ in 0..2 {
+            let result = hurt_mob(mut srv, mob, hit)
+            assert result.applied && !result.died
+            for _ in 0..20 {
+                srv.tick += 1u64
+                xb_mobs.step_mob_timers(mut srv.stage8.mobs)
+            }
+        }
+        // Transfer between tracking scans: the stale tracker must not see the death.
+        srv.stage10.player_dims.insert(traveler.raw, .Nether)
+        let lethal = hurt_mob(mut srv, mob, hit)
+        assert lethal.died && !srv.stage8.mobs.contains(mob)
+        let loot = srv.ground_stacks.len()
+        let repeat = hurt_mob(mut srv, mob, hit)
+        assert !repeat.applied && repeat.drops == 0u64
+        tr_reconcile_all_now(mut srv)
+        assert !tr_is_tracked(srv, traveler.raw, eid)
+        for conn in viewers {
+            let events = mob_death_sequence(drain_s2c(hub, conn).view_of(), eid)?
+            assert events.len() == 1u64 && events[0] == 3i8
+        }
+        srv.stage10.player_dims.insert(traveler.raw, .Overworld)
+        tr_reconcile_all_now(mut srv)
+        // Death tick one shares the lethal hit's timestamp.
+        for _ in 1..20 {
+            entity_tracking_tick(mut srv)
+            assert tr_mob_dying(srv, mob)
+            srv.tick += 1u64
+        }
+        for conn in viewers {
+            assert tr_is_tracked(srv, conn.raw, eid)
+            assert mob_death_sequence(drain_s2c(hub, conn).view_of(), eid)?.is_empty()
+        }
+        assert tr_mob_dying(srv, mob)
+        entity_tracking_tick(mut srv)
+        assert !tr_mob_dying(srv, mob)
+        for conn in viewers {
+            let events = mob_death_sequence(drain_s2c(hub, conn).view_of(), eid)?
+            assert events.len() == 2u64 && events[0] == 60i8 && events[1] == -1i8
+            assert !tr_is_tracked(srv, conn.raw, eid)
+        }
+        assert mob_death_sequence(drain_s2c(hub, traveler).view_of(), eid)?.is_empty()
+        assert srv.ground_stacks.len() == loot
+      } catch {
+        err => {
+            let _ = err
+            err_seen = true
+        },
+      }
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+    assert !err_seen
+}

@@ -1,0 +1,260 @@
+/// Targeted tests for scoped climate entry packets on initial Play and dimension transitions.
+namespace xb_server
+
+priv fn ce_find_pid_idx(frames: [Vec<u8>], want: i32) -> i64 {
+    for i in 0..frames.len() {
+        if wc_test_pkt_id(frames[i].view_of()) == want {
+            return i.to_i64()
+        }
+    }
+    -1i64
+}
+
+priv fn ce_find_frame_idx(frames: [Vec<u8>], want: [u8]) -> i64 {
+    for i in 0..frames.len() {
+        if wc_test_bytes_eq(frames[i].view_of(), want) {
+            return i.to_i64()
+        }
+    }
+    -1i64
+}
+
+priv fn ce_is_game_event(frame: [u8], event: u8) -> bool {
+    let sample = wc_test_encode_game_event(event, 0.0f32)
+    if frame.len() != sample.len() || sample.len() < 4u64 {
+        return false
+    }
+    let prefix_len = sample.len() - 4u64
+    for i in 0..prefix_len {
+        if frame[i] != sample[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn ce_assert_no_weather_events(frames: [Vec<u8>]) {
+    for i in 0..frames.len() {
+        let f = frames[i].view_of()
+        assert !ce_is_game_event(f, 1u8)
+        assert !ce_is_game_event(f, 2u8)
+        assert !ce_is_game_event(f, 7u8)
+        assert !ce_is_game_event(f, 8u8)
+    }
+}
+
+priv fn ce_join_in_dim(
+    mut srv: ServerState,
+    hub: std.sync.Shared<std.sync.Mutex<xb_net.LoopbackHub>>,
+    name: str,
+    dim: xb_survival.SurvivalDim,
+) -> xb_net.ConnId needs { std.sys.Fs, xb_net.NetTransport, xb_plugins.HotLoader } {
+    let cid = xb_net.client_connect(hub, "127.0.0.1:40000")
+    if dim != .Overworld {
+        srv.stage10.player_dims.insert(cid.raw, dim)
+    }
+    let s = Session.new(cid, "127.0.0.1:40000")
+    s.name = xb_api.own_str(name)
+    s.uuid = xb_proto.Uuid.offline_player(s.name)
+    s.config_sent_finish = true
+    let ok = enter_play(mut srv, move s)
+    assert ok
+    cid
+}
+
+test "first real Play sends scoped time and weather in order without redundant clear" {
+    let cfg = ServerConfig.default()
+    cfg.compression_threshold = -1
+    cfg.view_distance = 1u8
+    let srv = ServerState.minimal(move cfg)
+    srv.stage7.world_time.world_age = 123i64
+    srv.stage7.world_time.day_time = 6000i64
+    srv.stage7.weather.set_rain(6000)
+    srv.stage7.weather.rain_level = 1.0f32
+    srv.stage7.weather.thunder_level = 0.0f32
+
+    let dry_rules: Map<str, str> = Map.new()
+    dry_rules.insert(xb_api.own_str("do_daylight_cycle"), xb_api.own_str("false"))
+    let dry_dim = wc_test_insert_world_meta(mut srv, "dry", "normal", 12000i64, "clear", 6000, move dry_rules)
+
+    let storm_rules: Map<str, str> = Map.new()
+    storm_rules.insert(xb_api.own_str("advance_time"), xb_api.own_str("false"))
+    let storm_dim = wc_test_insert_world_meta(mut srv, "storm", "normal", 18000i64, "thunder", 6000, move storm_rules)
+
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let lay = hub.share()
+    provide { std.sys.MemFs, xb_plugins.HotLoader.Noop, xb_net.NetTransport.Loopback(lay) } {
+        let wait_pkt = wc_test_encode_game_event(GAME_EVENT_START_WAITING_FOR_CHUNKS, 0.0f32)
+
+        let alice = ce_join_in_dim(mut srv, hub, "Alice", .Overworld)
+        let a_frames = wc_test_drain_raw(hub, alice)
+        let a_time = wc_test_encode_set_time(123i64, 6000i64, true)
+        let a_login = ce_find_pid_idx(a_frames.view_of(), xb_proto.PLAY_CB_LOGIN)
+        let a_t = ce_find_frame_idx(a_frames.view_of(), a_time.view_of())
+        let a_r1 = ce_find_frame_idx(a_frames.view_of(), wc_test_encode_game_event(1u8, 0.0f32).view_of())
+        let a_r7 = ce_find_frame_idx(a_frames.view_of(), wc_test_encode_game_event(7u8, 1.0f32).view_of())
+        let a_r8 = ce_find_frame_idx(a_frames.view_of(), wc_test_encode_game_event(8u8, 0.0f32).view_of())
+        let a_wait = ce_find_frame_idx(a_frames.view_of(), wait_pkt.view_of())
+        let a_chunk = ce_find_pid_idx(a_frames.view_of(), xb_proto.PLAY_CB_LEVEL_CHUNK_WITH_LIGHT)
+        assert wc_test_count_pid(a_frames.view_of(), xb_proto.PLAY_CB_SET_TIME) == 1u64
+        assert a_login >= 0i64 && a_t > a_login && a_r1 > a_t && a_r7 > a_r1 && a_r8 > a_r7 && a_wait > a_r8 && a_chunk > a_wait
+
+        let bob = ce_join_in_dim(mut srv, hub, "Bob", dry_dim)
+        let b_frames = wc_test_drain_raw(hub, bob)
+        let b_time = wc_test_encode_set_time(123i64, 12000i64, false)
+        let b_login = ce_find_pid_idx(b_frames.view_of(), xb_proto.PLAY_CB_LOGIN)
+        let b_t = ce_find_frame_idx(b_frames.view_of(), b_time.view_of())
+        let b_wait = ce_find_frame_idx(b_frames.view_of(), wait_pkt.view_of())
+        let b_chunk = ce_find_pid_idx(b_frames.view_of(), xb_proto.PLAY_CB_LEVEL_CHUNK_WITH_LIGHT)
+        assert wc_test_count_pid(b_frames.view_of(), xb_proto.PLAY_CB_SET_TIME) == 1u64
+        assert b_login >= 0i64 && b_t > b_login && b_wait > b_t && b_chunk > b_wait
+        ce_assert_no_weather_events(b_frames.view_of())
+
+        let carol = ce_join_in_dim(mut srv, hub, "Carol", .Nether)
+        let c_frames = wc_test_drain_raw(hub, carol)
+        let c_time = wc_test_encode_set_time(123i64, 6000i64, true)
+        assert wc_test_count_pid(c_frames.view_of(), xb_proto.PLAY_CB_SET_TIME) == 1u64
+        assert ce_find_frame_idx(c_frames.view_of(), c_time.view_of()) >= 0i64
+        ce_assert_no_weather_events(c_frames.view_of())
+
+        let dave = ce_join_in_dim(mut srv, hub, "Dave", storm_dim)
+        let d_frames = wc_test_drain_raw(hub, dave)
+        let d_time = wc_test_encode_set_time(123i64, 18000i64, false)
+        let d_login = ce_find_pid_idx(d_frames.view_of(), xb_proto.PLAY_CB_LOGIN)
+        let d_t = ce_find_frame_idx(d_frames.view_of(), d_time.view_of())
+        let d_r1 = ce_find_frame_idx(d_frames.view_of(), wc_test_encode_game_event(1u8, 0.0f32).view_of())
+        let d_r7 = ce_find_frame_idx(d_frames.view_of(), wc_test_encode_game_event(7u8, 1.0f32).view_of())
+        let d_r8 = ce_find_frame_idx(d_frames.view_of(), wc_test_encode_game_event(8u8, 1.0f32).view_of())
+        let d_wait = ce_find_frame_idx(d_frames.view_of(), wait_pkt.view_of())
+        let d_chunk = ce_find_pid_idx(d_frames.view_of(), xb_proto.PLAY_CB_LEVEL_CHUNK_WITH_LIGHT)
+        assert wc_test_count_pid(d_frames.view_of(), xb_proto.PLAY_CB_SET_TIME) == 1u64
+        assert d_login >= 0i64 && d_t > d_login && d_r1 > d_t && d_r7 > d_r1 && d_r8 > d_r7 && d_wait > d_r8 && d_chunk > d_wait
+    }
+
+    std.sync.Shared.release_mutex(move lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "mixed audience dimension transitions scope entry packets and skip clear repeats" {
+    let cfg = ServerConfig.default()
+    cfg.compression_threshold = -1
+    cfg.view_distance = 1u8
+    let srv = ServerState.minimal(move cfg)
+    srv.stage7.world_time.world_age = 200i64
+    srv.stage7.world_time.day_time = 6000i64
+
+    let dry_rules: Map<str, str> = Map.new()
+    dry_rules.insert(xb_api.own_str("do_daylight_cycle"), xb_api.own_str("false"))
+    let dry_dim = wc_test_insert_world_meta(mut srv, "dry", "normal", 12000i64, "clear", 6000, move dry_rules)
+
+    let storm_rules: Map<str, str> = Map.new()
+    storm_rules.insert(xb_api.own_str("advance_time"), xb_api.own_str("false"))
+    let storm_dim = wc_test_insert_world_meta(mut srv, "storm", "normal", 18000i64, "thunder", 6000, move storm_rules)
+
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let lay = hub.share()
+    provide { std.sys.MemFs, xb_plugins.HotLoader.Noop, xb_net.NetTransport.Loopback(lay) } {
+        let wait_pkt = wc_test_encode_game_event(DT_GAME_EVENT_CHUNKS_LOAD_START, 0.0f32)
+
+        // Clear Overworld first Play skips redundant clear weather packets.
+        let alice = ce_join_in_dim(mut srv, hub, "Alice", .Overworld)
+        let a_join = wc_test_drain_raw(hub, alice)
+        assert wc_test_count_pid(a_join.view_of(), xb_proto.PLAY_CB_SET_TIME) == 1u64
+        ce_assert_no_weather_events(a_join.view_of())
+
+        let bob = ce_join_in_dim(mut srv, hub, "Bob", .Overworld)
+        let carol = ce_join_in_dim(mut srv, hub, "Carol", .Nether)
+        let _ = wc_test_drain_raw(hub, alice)
+        let _ = wc_test_drain_raw(hub, bob)
+        let _ = wc_test_drain_raw(hub, carol)
+
+        // Enable Overworld rain after join so mixed-audience transitions verify isolation.
+        srv.stage7.weather.set_rain(6000)
+        srv.stage7.weather.rain_level = 1.0f32
+        srv.stage7.weather.thunder_level = 0.0f32
+
+        let entered = s10_portal_transfer(mut srv, bob.raw, .Nether, false, false)
+        assert entered.starts_with("Portal ")
+        let b_nw = wc_test_drain_raw(hub, bob)
+        let b_nw_time = wc_test_encode_set_time(200i64, 6000i64, true)
+        let b_nw_resp = ce_find_pid_idx(b_nw.view_of(), xb_proto.PLAY_CB_RESPAWN)
+        let b_nw_t = ce_find_frame_idx(b_nw.view_of(), b_nw_time.view_of())
+        let b_nw_spawn = ce_find_pid_idx(b_nw.view_of(), xb_proto.PLAY_CB_SET_DEFAULT_SPAWN_POSITION)
+        let b_nw_wait = ce_find_frame_idx(b_nw.view_of(), wait_pkt.view_of())
+        let b_nw_chunk = ce_find_pid_idx(b_nw.view_of(), xb_proto.PLAY_CB_LEVEL_CHUNK_WITH_LIGHT)
+        assert wc_test_count_pid(b_nw.view_of(), xb_proto.PLAY_CB_SET_TIME) == 1u64
+        assert b_nw_resp >= 0i64 && b_nw_t > b_nw_resp && b_nw_spawn > b_nw_t && b_nw_wait > b_nw_spawn && b_nw_chunk > b_nw_wait
+        ce_assert_no_weather_events(b_nw.view_of())
+        assert wc_test_count_pid(wc_test_drain_raw(hub, alice).view_of(), xb_proto.PLAY_CB_SET_TIME) == 0u64
+        assert wc_test_count_pid(wc_test_drain_raw(hub, carol).view_of(), xb_proto.PLAY_CB_SET_TIME) == 0u64
+
+        // Returning to raining Overworld sends scoped time and rain trio before spawn and chunks.
+        let returned = s10_portal_transfer(mut srv, bob.raw, .Overworld, false, false)
+        assert returned.starts_with("Portal ")
+        let b_ow = wc_test_drain_raw(hub, bob)
+        let b_ow_time = wc_test_encode_set_time(200i64, 6000i64, true)
+        let b_ow_resp = ce_find_pid_idx(b_ow.view_of(), xb_proto.PLAY_CB_RESPAWN)
+        let b_ow_t = ce_find_frame_idx(b_ow.view_of(), b_ow_time.view_of())
+        let b_ow_r1 = ce_find_frame_idx(b_ow.view_of(), wc_test_encode_game_event(1u8, 0.0f32).view_of())
+        let b_ow_r7 = ce_find_frame_idx(b_ow.view_of(), wc_test_encode_game_event(7u8, 1.0f32).view_of())
+        let b_ow_r8 = ce_find_frame_idx(b_ow.view_of(), wc_test_encode_game_event(8u8, 0.0f32).view_of())
+        let b_ow_spawn = ce_find_pid_idx(b_ow.view_of(), xb_proto.PLAY_CB_SET_DEFAULT_SPAWN_POSITION)
+        let b_ow_wait = ce_find_frame_idx(b_ow.view_of(), wait_pkt.view_of())
+        let b_ow_chunk = ce_find_pid_idx(b_ow.view_of(), xb_proto.PLAY_CB_LEVEL_CHUNK_WITH_LIGHT)
+        assert wc_test_count_pid(b_ow.view_of(), xb_proto.PLAY_CB_SET_TIME) == 1u64
+        assert b_ow_resp >= 0i64 && b_ow_t > b_ow_resp && b_ow_r1 > b_ow_t && b_ow_r7 > b_ow_r1 && b_ow_r8 > b_ow_r7 && b_ow_spawn > b_ow_r8 && b_ow_wait > b_ow_spawn && b_ow_chunk > b_ow_wait
+        assert wc_test_count_pid(wc_test_drain_raw(hub, alice).view_of(), xb_proto.PLAY_CB_GAME_EVENT) == 0u64
+        assert wc_test_count_pid(wc_test_drain_raw(hub, carol).view_of(), xb_proto.PLAY_CB_GAME_EVENT) == 0u64
+
+        // Deliberately leave Bob's player_worlds stale as "world"; level info must honor to_dim.
+        srv.hot_plugins.player_worlds.insert(bob.raw, xb_api.own_str("world"))
+        dt_send_level_info(mut srv, bob, dry_dim, 0.0f32, 0.0f32)
+        let b_dry = wc_test_drain_raw(hub, bob)
+        assert wc_test_count_pid(b_dry.view_of(), xb_proto.PLAY_CB_SET_TIME) == 1u64
+        assert ce_find_frame_idx(b_dry.view_of(), wc_test_encode_set_time(200i64, 12000i64, false).view_of()) >= 0i64
+        ce_assert_no_weather_events(b_dry.view_of())
+        assert wc_test_count_pid(wc_test_drain_raw(hub, alice).view_of(), xb_proto.PLAY_CB_SET_TIME) == 0u64
+        assert wc_test_count_pid(wc_test_drain_raw(hub, carol).view_of(), xb_proto.PLAY_CB_SET_TIME) == 0u64
+
+        dt_send_level_info(mut srv, bob, storm_dim, 0.0f32, 0.0f32)
+        let b_storm = wc_test_drain_raw(hub, bob)
+        let b_st_t = ce_find_frame_idx(b_storm.view_of(), wc_test_encode_set_time(200i64, 18000i64, false).view_of())
+        let b_st_r1 = ce_find_frame_idx(b_storm.view_of(), wc_test_encode_game_event(1u8, 0.0f32).view_of())
+        let b_st_r7 = ce_find_frame_idx(b_storm.view_of(), wc_test_encode_game_event(7u8, 1.0f32).view_of())
+        let b_st_r8 = ce_find_frame_idx(b_storm.view_of(), wc_test_encode_game_event(8u8, 1.0f32).view_of())
+        let b_st_spawn = ce_find_pid_idx(b_storm.view_of(), xb_proto.PLAY_CB_SET_DEFAULT_SPAWN_POSITION)
+        let b_st_wait = ce_find_frame_idx(b_storm.view_of(), wait_pkt.view_of())
+        assert wc_test_count_pid(b_storm.view_of(), xb_proto.PLAY_CB_SET_TIME) == 1u64
+        assert b_st_t >= 0i64 && b_st_r1 > b_st_t && b_st_r7 > b_st_r1 && b_st_r8 > b_st_r7 && b_st_spawn > b_st_r8 && b_st_wait > b_st_spawn
+        assert wc_test_count_pid(wc_test_drain_raw(hub, alice).view_of(), xb_proto.PLAY_CB_GAME_EVENT) == 0u64
+        assert wc_test_count_pid(wc_test_drain_raw(hub, carol).view_of(), xb_proto.PLAY_CB_GAME_EVENT) == 0u64
+
+        // Non-Overworld explicit metadata honors held time/rule and still blocks sky weather.
+        let nether_rules: Map<str, str> = Map.new()
+        nether_rules.insert(xb_api.own_str("do_daylight_cycle"), xb_api.own_str("false"))
+        let nether_key = xb_api.own_str(managed_name(srv, .Nether))
+        srv.hot_plugins.managed_worlds.insert(
+            nether_key.clone(),
+            xb_plugins.HostWorldMeta {
+                name: nether_key,
+                env: xb_api.own_str("nether"),
+                generator: xb_api.own_str("flat"),
+                seed: 42i64,
+                gamerules: move nether_rules,
+                day_time: 15000i64,
+                weather: xb_api.own_str("rain"),
+                duration_ticks: 6000,
+            },
+        )
+        dt_send_level_info(mut srv, carol, .Nether, 0.0f32, 0.0f32)
+        let c_nw = wc_test_drain_raw(hub, carol)
+        assert wc_test_count_pid(c_nw.view_of(), xb_proto.PLAY_CB_SET_TIME) == 1u64
+        assert ce_find_frame_idx(c_nw.view_of(), wc_test_encode_set_time(200i64, 15000i64, false).view_of()) >= 0i64
+        ce_assert_no_weather_events(c_nw.view_of())
+        assert wc_test_count_pid(wc_test_drain_raw(hub, alice).view_of(), xb_proto.PLAY_CB_SET_TIME) == 0u64
+        assert wc_test_count_pid(wc_test_drain_raw(hub, bob).view_of(), xb_proto.PLAY_CB_SET_TIME) == 0u64
+    }
+
+    std.sync.Shared.release_mutex(move lay)
+    std.sync.Shared.release_mutex(move hub)
+}

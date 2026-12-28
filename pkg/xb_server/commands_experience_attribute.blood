@@ -1,0 +1,536 @@
+/// Player experience and entity attribute commands.
+namespace xb_server
+
+/// Points needed to go from `level` to the next one using `i64` arithmetic so high
+/// levels never overflow `i32`.
+priv fn xp_needed_i64(level: i32) -> i64 {
+    if level < 0 {
+        7i64
+    } else if level >= 30 {
+        112i64 + (level.to_i64() - 30i64) * 9i64
+    } else if level >= 15 {
+        37i64 + (level.to_i64() - 15i64) * 5i64
+    } else {
+        7i64 + level.to_i64() * 2i64
+    }
+}
+
+/// Points needed to go from `level` to the next one.
+priv fn xp_needed(level: i32) -> i32 {
+    let n = xp_needed_i64(level)
+    if n > std.i32.MAX.to_i64() { std.i32.MAX } else { n.to_i32() }
+}
+
+priv fn xp_clamp_progress_f64(p: f64) -> f32 {
+    if !std.f64.is_finite(p) || p <= 0.0 {
+        0.0f32
+    } else if p >= 1.0 {
+        0.99999994f32
+    } else {
+        let f = p.to_f32()
+        if f >= 1.0f32 { 0.99999994f32 } else if f < 0.0f32 { 0.0f32 } else { f }
+    }
+}
+
+priv fn xp_cost_up_f64(first: i64, k: i64) -> f64 {
+    let kf = k.to_f64()
+    kf * first.to_f64() + 4.5 * kf * (kf - 1.0)
+}
+
+priv fn xp_cost_up_i64(first: i64, k: i64) -> i64 {
+    k * first + 9i64 * (k * (k - 1i64) / 2i64)
+}
+
+priv fn xp_cost_down_f64(first: i64, k: i64) -> f64 {
+    let kf = k.to_f64()
+    kf * first.to_f64() - 4.5 * kf * (kf - 1.0)
+}
+
+priv fn xp_cost_down_i64(first: i64, k: i64) -> i64 {
+    k * first - 9i64 * (k * (k - 1i64) / 2i64)
+}
+
+/// Advances `start_level` upward in O(1)/O(log N) steps using `f64`/`i64` math.
+priv fn xp_jump_levels_up(start_level: i32, rem: f64) -> (i32, f32) {
+    let lvl = start_level
+    let r = rem
+    loop {
+        if lvl >= std.i32.MAX {
+            return (std.i32.MAX, 0.0f32)
+        }
+        if lvl < 30 {
+            let need = xp_needed_i64(lvl).to_f64()
+            if r < need {
+                return (lvl, xp_clamp_progress_f64(r / need))
+            }
+            r -= need
+            lvl += 1
+            continue
+        }
+        let a = xp_needed_i64(lvl)
+        let af = a.to_f64()
+        if r < af {
+            return (lvl, xp_clamp_progress_f64(r / af))
+        }
+        let max_k = (std.i32.MAX - lvl).to_i64()
+        let lo: i64 = 1i64
+        let hi: i64 = max_k
+        while lo < hi {
+            let mid = lo + (hi - lo + 1i64) / 2i64
+            if xp_cost_up_f64(a, mid) <= r {
+                lo = mid
+            } else {
+                hi = mid - 1i64
+            }
+        }
+        let cost = if lo <= 1000000i64 {
+            xp_cost_up_i64(a, lo).to_f64()
+        } else {
+            xp_cost_up_f64(a, lo)
+        }
+        r -= cost
+        if r < 0.0 {
+            r = 0.0
+        }
+        lvl += lo.to_i32()
+        if lvl >= std.i32.MAX {
+            return (std.i32.MAX, 0.0f32)
+        }
+        let next_need = xp_needed_i64(lvl).to_f64()
+        if r < next_need {
+            return (lvl, xp_clamp_progress_f64(r / next_need))
+        }
+    }
+}
+
+/// Steps `start_level` downward by `debt` points in O(log N) steps.
+/// Returns `(went_negative, new_level, new_progress)`.
+priv fn xp_jump_levels_down(start_level: i32, debt: f64) -> (bool, i32, f32) {
+    let lvl = start_level
+    let d = debt
+    loop {
+        if lvl <= 0 {
+            return (true, 0, 0.0f32)
+        }
+        if lvl <= 30 {
+            let prev_need = xp_needed_i64(lvl - 1).to_f64()
+            lvl -= 1
+            if d <= prev_need {
+                return (false, lvl, xp_clamp_progress_f64((prev_need - d) / prev_need))
+            }
+            d -= prev_need
+            continue
+        }
+        let max_k = (lvl - 30).to_i64()
+        let a = xp_needed_i64(lvl - 1)
+        let af = a.to_f64()
+        if d <= af {
+            lvl -= 1
+            return (false, lvl, xp_clamp_progress_f64((af - d) / af))
+        }
+        if xp_cost_down_f64(a, max_k) < d {
+            let cost = if max_k <= 1000000i64 {
+                xp_cost_down_i64(a, max_k).to_f64()
+            } else {
+                xp_cost_down_f64(a, max_k)
+            }
+            d -= cost
+            lvl = 30
+            continue
+        }
+        let lo: i64 = 0i64
+        let hi: i64 = max_k
+        while lo < hi {
+            let mid = lo + (hi - lo + 1i64) / 2i64
+            if xp_cost_down_f64(a, mid) < d {
+                lo = mid
+            } else {
+                hi = mid - 1i64
+            }
+        }
+        if lo > 0i64 {
+            let cost = if lo <= 1000000i64 {
+                xp_cost_down_i64(a, lo).to_f64()
+            } else {
+                xp_cost_down_f64(a, lo)
+            }
+            d -= cost
+            lvl -= lo.to_i32()
+        }
+        let prev_need = xp_needed_i64(lvl - 1).to_f64()
+        lvl -= 1
+        return (false, lvl, xp_clamp_progress_f64((prev_need - d) / prev_need))
+    }
+}
+
+/// Changes the level by `amount`; below zero the whole bar is reset. Every fifth level gained
+/// plays the level-up sound, at most once in five seconds.
+pub fn give_xp_levels(mut srv: ServerState, mut s: Session, amount: i32) needs { xb_net.NetTransport } {
+    s.xp_level = s.xp_level.saturating_add(amount)
+    if s.xp_level < 0 {
+        s.xp_level = 0
+        s.xp_progress = 0.0f32
+        s.xp_total = 0
+    }
+    if amount > 0 && s.xp_level % 5 == 0 && s.last_level_up_tick + 100u64 < srv.tick {
+        let volume = if s.xp_level > 30 { 1.0f32 } else { s.xp_level.to_f32() / 30.0f32 }
+        broadcast_sound(
+            mut srv, "minecraft:entity.player.levelup", xb_proto.SOUND_SRC_PLAYERS,
+            s.x, s.y, s.z, volume * 0.75f32, 1.0f32, .None,
+        )
+        s.last_level_up_tick = srv.tick
+    }
+}
+
+/// Adds (or removes) experience points. Level, bar and total are separate values, as in vanilla:
+/// spending levels never lowers the total. Total wraps as Java `i32` then clamps to `[0, MAX]`.
+pub fn give_xp_points(mut srv: ServerState, mut s: Session, amount: i32) needs { xb_net.NetTransport } {
+    s.score = s.score.wrapping_add(amount)
+    let wrapped_total = s.xp_total.wrapping_add(amount)
+    s.xp_total = if wrapped_total < 0 { 0 } else { wrapped_total }
+    let old_level = if s.xp_level < 0 { 0 } else { s.xp_level }
+    let cur_need = xp_needed_i64(old_level).to_f64()
+    let cur_prog = if std.f32.is_finite(s.xp_progress) { s.xp_progress.to_f64() } else { 0.0 }
+    let rem = cur_prog * cur_need + amount.to_f64()
+    if rem < 0.0 {
+        let (went_neg, new_level, new_prog) = xp_jump_levels_down(old_level, -rem)
+        if went_neg {
+            s.xp_level = 0
+            s.xp_progress = 0.0f32
+            s.xp_total = 0
+        } else {
+            s.xp_level = new_level
+            s.xp_progress = new_prog
+        }
+    } else if rem >= cur_need {
+        let (new_level, new_prog) = xp_jump_levels_up(old_level, rem)
+        s.xp_level = new_level
+        s.xp_progress = new_prog
+        if (new_level / 5) > (old_level / 5) && s.last_level_up_tick + 100u64 < srv.tick {
+            let volume = if new_level > 30 { 1.0f32 } else { new_level.to_f32() / 30.0f32 }
+            broadcast_sound(
+                mut srv, "minecraft:entity.player.levelup", xb_proto.SOUND_SRC_PLAYERS,
+                s.x, s.y, s.z, volume * 0.75f32, 1.0f32, .None,
+            )
+            s.last_level_up_tick = srv.tick
+        }
+    } else {
+        s.xp_progress = xp_clamp_progress_f64(rem / cur_need)
+    }
+    let meta = xb_proto.EntityDataBuilder.new()
+    meta.push_varint(xb_proto.META_PLAYER_SCORE, s.score)
+    srv.writer.clear()
+    meta.finish(s.entity_id).encode(mut srv.writer)
+    tr_broadcast_to_trackers(mut srv, s.entity_id, xb_proto.PLAY_CB_SET_ENTITY_DATA)
+}
+
+priv fn exec_s7_experience(
+    mut srv: ServerState,
+    op: str,
+    targets: xb_commands.EntitySelector,
+    amount: i32,
+    unit: str,
+    ctx: CmdExecCtx,
+) -> str needs { xb_net.NetTransport } {
+    let conns = resolve_target_conns(mut srv, targets, ctx)
+    let is_levels = unit == "levels"
+    let done = 0u64
+    let first_name = ""
+    for i in 0..conns.len() {
+        let .Some(s) = srv.sessions.remove(conns[i]) else { continue }
+        if op == "query" {
+            let value_str = if is_levels {
+                s7_num_i32(s.xp_level)
+            } else {
+                let pts = (s.xp_progress.to_f64() * xp_needed_i64(s.xp_level).to_f64()).floor().to_i64()
+                let safe_pts = if pts < 0i64 { 0i64 } else { pts }
+                s7_num(safe_pts.to_u64())
+            }
+            let name = s.name.clone()
+            srv.sessions.insert(conns[i], move s)
+            return "$name has $value_str experience $unit"
+        }
+        let changed = true
+        if op == "add" {
+            if is_levels {
+                give_xp_levels(mut srv, mut s, amount)
+            } else {
+                give_xp_points(mut srv, mut s, amount)
+            }
+        } else if is_levels {
+            s.xp_level = if amount < 0 { 0 } else { amount }
+        } else {
+            let needed = xp_needed_i64(s.xp_level)
+            if amount.to_i64() >= needed || amount < 0 {
+                changed = false
+            } else {
+                let nf = needed.to_f64()
+                let max_p = (nf - 1.0) / nf
+                let p = amount.to_f64() / nf
+                let clamped = if p < 0.0 { 0.0 } else if p > max_p { max_p } else { p }
+                s.xp_progress = clamped.to_f32()
+            }
+        }
+        if changed {
+            let _ = send_set_experience(mut srv, s.conn_id, s.xp_progress, s.xp_level, s.xp_total)
+            if done == 0u64 {
+                first_name = s.name.clone()
+            }
+            done += 1u64
+        }
+        srv.sessions.insert(conns[i], move s)
+    }
+    if conns.is_empty() {
+        return "No player was found"
+    }
+    if done == 0u64 {
+        return "Cannot set experience points above the maximum points for the player's current level"
+    }
+    let whom = if done == 1u64 { first_name } else { "$done players" }
+    if op == "add" {
+        "Gave $amount experience $unit to $whom"
+    } else {
+        "Set $amount experience $unit on $whom"
+    }
+}
+
+priv fn s7_normalize_attr(raw: str) -> str {
+    let s = raw.trim()
+    let no_ns = if s.starts_with("minecraft:") {
+        s[10..s.len()].clone()
+    } else {
+        s.clone()
+    }
+    let low = xb_commands.ascii_lower_str(no_ns)
+    if low == "max_health" || low == "generic.max_health" { return "max_health" }
+    if low == "movement_speed" || low == "generic.movement_speed" { return "movement_speed" }
+    if low == "attack_damage" || low == "generic.attack_damage" { return "attack_damage" }
+    if low == "armor" || low == "generic.armor" { return "armor" }
+    if low == "luck" || low == "generic.luck" { return "luck" }
+    if low == "scale" || low == "generic.scale" { return "scale" }
+    if low == "entity_interaction_range" || low == "player.entity_interaction_range" { return "entity_interaction_range" }
+    if low == "block_interaction_range" || low == "player.block_interaction_range" { return "block_interaction_range" }
+    if low == "step_height" || low == "generic.step_height" { return "step_height" }
+    if low == "jump_strength" || low == "generic.jump_strength" { return "jump_strength" }
+    low
+}
+
+priv fn s7_attr_key(eid: i32, attr: str) -> str {
+    "$eid:$attr"
+}
+
+priv fn s7_attr_default(srv: ServerState, eid: i32, attr: str) -> f64 {
+    if attr == "max_health" {
+        if find_conn_by_entity_id(srv, eid) is .Some(cid) {
+            if srv.sessions.get_view(cid) is .Some(s) {
+                return s.vitals.max_health.to_f64()
+            }
+        }
+        let ueid = eid.cast_unsigned()
+        if srv.stage8.mobs.row_of(ueid) is .Some(row) {
+            if row < srv.stage8.mobs.hot.len() {
+                let v = srv.stage8.mobs.hot.view_of()
+                return v.max_hp[row].to_f64()
+            }
+        }
+        return 20.0
+    }
+    if attr == "movement_speed" {
+        0.1f32.to_f64()
+    } else if attr == "attack_damage" {
+        1.0
+    } else if attr == "armor" {
+        0.0
+    } else if attr == "luck" {
+        0.0
+    } else if attr == "scale" {
+        1.0
+    } else if attr == "entity_interaction_range" {
+        3.0
+    } else if attr == "block_interaction_range" {
+        4.5
+    } else if attr == "step_height" {
+        0.6
+    } else if attr == "jump_strength" {
+        0.42
+    } else if attr == "attack_speed" {
+        4.0
+    } else if attr == "flying_speed" {
+        0.4f32.to_f64()
+    } else if attr == "gravity" {
+        0.08
+    } else if attr == "safe_fall_distance" {
+        3.0
+    } else if attr == "fall_damage_multiplier" {
+        1.0
+    } else if attr == "sneaking_speed" {
+        0.3f32.to_f64()
+    } else if attr == "submerged_mining_speed" {
+        0.2f32.to_f64()
+    } else if attr == "camera_distance" {
+        4.0
+    } else if attr == "air_drag_modifier" {
+        0.02
+    } else if attr == "friction_modifier" {
+        1.0
+    } else if attr == "burning_time" {
+        1.0
+    } else if attr == "follow_range" {
+        32.0
+    } else {
+        0.0
+    }
+}
+
+/// Vanilla `attribute.name.<path>` text for a normalized attribute name.
+priv fn s7_attr_display(srv: ServerState, a: str) -> str {
+    let key = "attribute.name.$a"
+    let v = s7_lang(srv, key)
+    if !v.is_empty() {
+        return v
+    }
+    s7_title_case(a)
+}
+
+/// True when `a` names a vanilla 26.4 attribute (all registry ids resolve, with or
+/// without a namespace).
+priv fn s7_attr_known(srv: ServerState, a: str) -> bool {
+    let reg_name = "minecraft:$a"
+    if srv.synced_registries.entry_index("minecraft:attribute", reg_name).is_some() {
+        return true
+    }
+    if srv.stage7.lang.contains("attribute.name.$a") {
+        return true
+    }
+    let names: [str] = [
+        "air_drag_modifier", "armor", "armor_toughness", "attack_damage", "attack_knockback",
+        "attack_speed", "below_name_distance", "block_break_speed", "block_interaction_range",
+        "bounciness", "burning_time", "camera_distance", "entity_interaction_range",
+        "explosion_knockback_resistance", "fall_damage_multiplier", "flying_speed",
+        "follow_range", "friction_modifier", "gravity", "jump_strength",
+        "knockback_resistance", "luck", "max_absorption", "max_health", "mining_efficiency",
+        "movement_efficiency", "movement_speed", "name_tag_distance", "oxygen_bonus",
+        "safe_fall_distance", "scale", "sneaking_speed", "spawn_reinforcements",
+        "step_height", "submerged_mining_speed", "sweeping_damage_ratio", "tempt_range",
+        "water_movement_efficiency", "waypoint_receive_range", "waypoint_transmit_range",
+    ]
+    for i in 0..names.len() {
+        if names[i] == a {
+            return true
+        }
+    }
+    false
+}
+
+priv fn s7_attr_modifier_key(eid: i32, a: str, id: str) -> str {
+    "${s7_attr_key(eid, a)}|$id"
+}
+
+priv fn exec_s7_attribute(
+    mut srv: ServerState,
+    cmd: xb_commands.AttributeCmd,
+    ctx: CmdExecCtx,
+) -> (str, bool) needs { xb_net.NetTransport } {
+    let target: xb_commands.EntitySelector = match cmd {
+        .Get { target, .. } => target,
+        .BaseGet { target, .. } => target,
+        .BaseSet { target, .. } => target,
+        .ModifierAdd { target, .. } => target,
+        .ModifierRemove { target, .. } => target,
+        .ModifierValueGet { target, .. } => target,
+    }
+    let eids = resolve_selector_entities(mut srv, target, ctx)
+    if eids.is_empty() {
+        return ("No entity was found", false)
+    }
+    let eid = eids[0]
+    let name = s7_entity_name(srv, eid)
+    let raw_attr: str = match cmd {
+        .Get { attr, .. } => attr.clone(),
+        .BaseGet { attr, .. } => attr.clone(),
+        .BaseSet { attr, .. } => attr.clone(),
+        .ModifierAdd { attr, .. } => attr.clone(),
+        .ModifierRemove { attr, .. } => attr.clone(),
+        .ModifierValueGet { attr, .. } => attr.clone(),
+    }
+    let a = s7_normalize_attr(raw_attr)
+    if !s7_attr_known(srv, a) {
+        let norm = s7_norm_id(raw_attr)
+        return ("Can't find element '$norm' of type 'minecraft:attribute'", false)
+    }
+    let disp = s7_attr_display(srv, a)
+    let sync_spec = attr_sync_spec(a)
+    let base_key = s7_attr_key(eid, a)
+    let default_base = match sync_spec {
+        .Some(sp) => sp.default_base,
+        .None => s7_attr_default(srv, eid, a),
+    }
+    match cmd {
+        .Get { .. } => {
+            let val = match sync_spec {
+                .Some(sp) => attr_effective_for_entity(srv, eid, a, sp),
+                .None => s7_attr_value(srv, eid, a),
+            }
+            (s7_tr(srv, "commands.attribute.value.get.success", [disp, name, "$val"]), true)
+        },
+        .BaseGet { .. } => {
+            let val = srv.stage7.player_attributes.lookup(base_key) ?? default_base
+            (s7_tr(srv, "commands.attribute.base_value.get.success", [disp, name, "$val"]), true)
+        },
+        .BaseSet { value, .. } => {
+            if !std.f64.is_finite(value) {
+                return ("Invalid attribute value", false)
+            }
+            let v = match sync_spec {
+                .Some(sp) => attr_norm_f64(ir_clamp_finite(value, sp.min_val, sp.max_val, sp.default_base)),
+                .None => attr_norm_f64(value),
+            }
+            let before = attr_begin_synced_mutation(srv, eid, a, sync_spec)
+            srv.stage7.player_attributes.insert(base_key, v)
+            if sync_spec.is_some() {
+                attr_finish_synced_mutation(mut srv, eid, a, sync_spec, before)
+            } else if a == "max_health" {
+                attr_apply_max_health(mut srv, eid, v)
+            }
+            (s7_tr(srv, "commands.attribute.base_value.set.success", [disp, name, "$v"]), true)
+        },
+        .ModifierAdd { id, amount, operation, .. } => {
+            if !std.f64.is_finite(amount) {
+                return ("Invalid attribute modifier amount", false)
+            }
+            if attr_wire_op(operation).is_none() {
+                return ("Invalid attribute modifier operation", false)
+            }
+            let mid = s7_norm_id(id)
+            let mkey = s7_attr_modifier_key(eid, a, mid)
+            if srv.stage7.attr_modifiers.contains(mkey) {
+                return (s7_tr(srv, "commands.attribute.failed.modifier_already_present", [mid, disp, name]), false)
+            }
+            let before = attr_begin_synced_mutation(srv, eid, a, sync_spec)
+            srv.stage7.attr_modifiers.insert(mkey, (operation.clone(), attr_norm_f64(amount)))
+            attr_finish_synced_mutation(mut srv, eid, a, sync_spec, before)
+            (s7_tr(srv, "commands.attribute.modifier.add.success", [mid, disp, name]), true)
+        },
+        .ModifierRemove { id, .. } => {
+            let mid = s7_norm_id(id)
+            let mkey = s7_attr_modifier_key(eid, a, mid)
+            if !srv.stage7.attr_modifiers.contains(mkey) {
+                return (s7_tr(srv, "commands.attribute.failed.no_modifier", [disp, name, mid]), false)
+            }
+            let before = attr_begin_synced_mutation(srv, eid, a, sync_spec)
+            let _ = srv.stage7.attr_modifiers.remove(mkey)
+            attr_finish_synced_mutation(mut srv, eid, a, sync_spec, before)
+            (s7_tr(srv, "commands.attribute.modifier.remove.success", [mid, disp, name]), true)
+        },
+        .ModifierValueGet { id, .. } => {
+            let mid = s7_norm_id(id)
+            let mkey = s7_attr_modifier_key(eid, a, mid)
+            let .Some(pair) = srv.stage7.attr_modifiers.get_view(mkey) else {
+                return (s7_tr(srv, "commands.attribute.failed.no_modifier", [disp, name, mid]), false)
+            }
+            let amt = pair.1
+            (s7_tr(srv, "commands.attribute.modifier.value.get.success", [mid, disp, name, "$amt"]), true)
+        },
+    }
+}
+

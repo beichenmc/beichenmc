@@ -1,0 +1,647 @@
+/// Consumer-boundary loopback tests for `SetVanished`, team membership retraction,
+/// idempotent repeats, stale per-viewer display overrides, threshold changes, and op changes.
+namespace xb_server
+
+priv struct PvInfoSummary {
+    remove_count: u64,
+    add_count: u64,
+    display_update_count: u64,
+    present: bool,
+    last_has_display: bool,
+    last_display_plain: str,
+    last_name: str,
+    unexpected_remove: bool,
+}
+
+priv struct PvTeamSummary {
+    event_count: u64,
+    active: bool,
+    last_method: i8,
+    members: Vec<str>,
+    last_delta: Vec<str>,
+}
+
+priv fn pv_push_tc_plain(tc: xb_proto.TextComponent, mut b: std.text.Builder) {
+    b.push_str(tc.text)
+    for i in 0u64..tc.extra.len() {
+        pv_push_tc_plain(tc.extra[i], mut b)
+    }
+}
+
+priv fn pv_tc_plain(tc: xb_proto.TextComponent) -> str {
+    let b = std.text.Builder.with_capacity(32u64)
+    pv_push_tc_plain(tc, mut b)
+    b.finish()
+}
+
+priv fn pv_own_list(xs: [str]) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(xs.len())
+    for i in 0u64..xs.len() {
+        out.push(xb_api.own_str(xs[i]))
+    }
+    out
+}
+
+priv fn pv_list_contains(xs: [str], needle: str) -> bool {
+    for i in 0u64..xs.len() {
+        if xs[i] == needle {
+            return true
+        }
+    }
+    false
+}
+
+priv fn pv_has_no_dups(xs: [str]) -> bool {
+    for i in 0u64..xs.len() {
+        for j in (i + 1u64)..xs.len() {
+            if xs[i] == xs[j] {
+                return false
+            }
+        }
+    }
+    true
+}
+
+priv fn pv_str_lists_eq(a: [str], b: [str]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0u64..a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn pv_str_sets_eq(a: [str], b: [str]) -> bool {
+    if a.len() != b.len() || !pv_has_no_dups(a) || !pv_has_no_dups(b) {
+        return false
+    }
+    for i in 0u64..a.len() {
+        if !pv_list_contains(b, a[i]) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn pv_scan_player_info(
+    frames: [Vec<u8>],
+    want_uuid: xb_proto.Uuid,
+    initially_present: bool,
+) -> PvInfoSummary fails { xb_proto.ProtoError } {
+    let remove_count: u64 = 0u64
+    let add_count: u64 = 0u64
+    let display_update_count: u64 = 0u64
+    let present = initially_present
+    let last_has_display = false
+    let last_display_plain = ""
+    let last_name = ""
+    let unexpected_remove = false
+    for i in 0u64..frames.len() {
+        let (pid, r) = read_pkt_id(frames[i].view_of())?
+        if pid == xb_proto.PLAY_CB_PLAYER_INFO_REMOVE {
+            let pkt = xb_proto.PlayerInfoRemove.decode(mut r)?
+            assert r.is_empty()
+            for j in 0u64..pkt.profile_ids.len() {
+                if pkt.profile_ids[j] == want_uuid {
+                    remove_count += 1u64
+                    present = false
+                    last_has_display = false
+                    last_display_plain = ""
+                } else {
+                    unexpected_remove = true
+                }
+            }
+        } else if pid == xb_proto.PLAY_CB_PLAYER_INFO_UPDATE {
+            let pkt = xb_proto.PlayerInfoUpdate.decode(mut r)?
+            assert r.is_empty()
+            for j in 0u64..pkt.entries.len() {
+                let e = pkt.entries[j]
+                if e.profile_id != want_uuid {
+                    continue
+                }
+                if (pkt.actions_mask & xb_proto.PI_ADD_PLAYER) != 0u8 {
+                    add_count += 1u64
+                    present = true
+                    last_name = xb_api.own_str(e.name)
+                    last_has_display = false
+                    last_display_plain = ""
+                }
+                if (pkt.actions_mask & xb_proto.PI_UPDATE_DISPLAY_NAME) != 0u8 {
+                    display_update_count += 1u64
+                    if e.display_name is .Some(tc) {
+                        last_has_display = true
+                        last_display_plain = pv_tc_plain(tc)
+                    } else {
+                        last_has_display = false
+                        last_display_plain = ""
+                    }
+                }
+            }
+        }
+    }
+    PvInfoSummary {
+        remove_count,
+        add_count,
+        display_update_count,
+        present,
+        last_has_display,
+        last_display_plain,
+        last_name,
+        unexpected_remove,
+    }
+}
+
+priv fn pv_scan_team_roster(
+    frames: [Vec<u8>],
+    want_team: str,
+    initial_members: [str],
+    initially_active: bool,
+) -> PvTeamSummary fails { xb_proto.ProtoError } {
+    let event_count: u64 = 0u64
+    let active = initially_active
+    let last_method: i8 = -1i8
+    let members = pv_own_list(initial_members)
+    let last_delta: Vec<str> = []
+    for i in 0u64..frames.len() {
+        let (pid, r) = read_pkt_id(frames[i].view_of())?
+        if pid != xb_proto.PLAY_CB_SET_PLAYER_TEAM {
+            continue
+        }
+        let team_name = r.read_str(64)?
+        assert team_name == want_team
+        let method = r.read_i8()?
+        let ev_members: Vec<str> = []
+        if method == 0i8 || method == 2i8 {
+            let _disp = r.read_nbt_network_tag()?
+            let _pref = r.read_nbt_network_tag()?
+            let _suff = r.read_nbt_network_tag()?
+            let _vis = r.read_varint()?
+            let _coll = r.read_varint()?
+            let has_color = r.read_bool()?
+            if has_color {
+                let _color = r.read_varint()?
+            }
+            let _flags = r.read_i8()?
+        }
+        if method == 0i8 || method == 3i8 || method == 4i8 {
+            let count = r.read_varint()?
+            if count < 0 {
+                fail .InvalidData("negative team member count")
+            }
+            for _ in 0u64..count.to_u64() {
+                ev_members.push(r.read_str(64)?)
+            }
+        }
+        assert r.is_empty()
+        event_count += 1u64
+        last_method = method
+        if method == 1i8 {
+            active = false
+            members.clear()
+            last_delta.clear()
+        } else if method == 0i8 {
+            assert !active
+            assert pv_has_no_dups(ev_members.view_of())
+            active = true
+            members = move ev_members
+            last_delta.clear()
+        } else if method == 2i8 {
+            assert active
+        } else if method == 3i8 {
+            assert active
+            assert pv_has_no_dups(ev_members.view_of())
+            for j in 0u64..ev_members.len() {
+                if !pv_list_contains(members.view_of(), ev_members[j]) {
+                    members.push(xb_api.own_str(ev_members[j]))
+                }
+            }
+            last_delta = move ev_members
+        } else if method == 4i8 {
+            assert active
+            assert pv_has_no_dups(ev_members.view_of())
+            let kept: Vec<str> = []
+            for j in 0u64..members.len() {
+                if !pv_list_contains(ev_members.view_of(), members[j]) {
+                    kept.push(xb_api.own_str(members[j]))
+                }
+            }
+            members = move kept
+            last_delta = move ev_members
+        } else {
+            fail .InvalidData("unknown team method")
+        }
+    }
+    PvTeamSummary { event_count, active, last_method, members: move members, last_delta: move last_delta }
+}
+
+priv fn pv_assert_no_vis_packets(frames: [Vec<u8>]) fails { xb_proto.ProtoError } {
+    assert vpt_count_pid(frames, xb_proto.PLAY_CB_PLAYER_INFO_REMOVE)? == 0u64
+    assert vpt_count_pid(frames, xb_proto.PLAY_CB_PLAYER_INFO_UPDATE)? == 0u64
+    assert vpt_count_pid(frames, xb_proto.PLAY_CB_SET_PLAYER_TEAM)? == 0u64
+}
+
+priv fn pv_assert_retracted(
+    frames: [Vec<u8>],
+    target_uuid: xb_proto.Uuid,
+    before_members: [str],
+    after_members: [str],
+) fails { xb_proto.ProtoError } {
+    assert vpt_index_of_profile_remove(frames, target_uuid)?.is_some()
+    let info = pv_scan_player_info(frames, target_uuid, true)?
+    assert info.remove_count == 1u64
+    assert info.add_count == 0u64
+    assert !info.present
+    assert !info.unexpected_remove
+    let team = pv_scan_team_roster(frames, "roster", before_members, true)?
+    assert team.event_count > 0u64
+    assert team.active
+    assert pv_str_sets_eq(team.members.view_of(), after_members)
+    if team.last_method == 0i8 {
+        assert pv_str_lists_eq(team.members.view_of(), after_members)
+    } else {
+        assert team.last_method == 4i8
+        assert pv_str_lists_eq(team.last_delta.view_of(), ["Target"])
+    }
+}
+
+priv fn pv_assert_recovered(
+    frames: [Vec<u8>],
+    target_uuid: xb_proto.Uuid,
+    before_members: [str],
+    after_members: [str],
+    want_display: Option<str>,
+) fails { xb_proto.ProtoError } {
+    assert vpt_index_of_profile_add(frames, target_uuid)?.is_some()
+    let info = pv_scan_player_info(frames, target_uuid, false)?
+    assert info.add_count == 1u64
+    assert info.remove_count == 0u64
+    assert info.present
+    assert info.last_name == "Target"
+    assert !info.unexpected_remove
+    match want_display {
+        .Some(expected) => {
+            assert info.last_has_display
+            assert info.last_display_plain == expected
+        },
+        .None => {
+            assert !info.last_has_display
+            assert info.last_display_plain.is_empty()
+        },
+    }
+    let team = pv_scan_team_roster(frames, "roster", before_members, true)?
+    assert team.event_count > 0u64
+    assert team.active
+    assert pv_str_sets_eq(team.members.view_of(), after_members)
+    if team.last_method == 0i8 {
+        assert pv_str_lists_eq(team.members.view_of(), after_members)
+    } else {
+        assert team.last_method == 3i8
+        assert pv_str_lists_eq(team.last_delta.view_of(), ["Target"])
+    }
+}
+
+priv fn pv_setup_world(
+    dir: str,
+) -> ServerState needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(dir)?
+    std.sys.write_text("$dir/server.properties", "op-permission-level=2\n")?
+    let mod_u = xb_proto.Uuid.offline_player("Mod")
+    let ops_json = "[\n  {\"uuid\":\"${mod_u.to_dashed_str()}\",\"name\":\"Mod\",\"level\":2,\"bypassesPlayerLimit\":false}\n]\n"
+    std.sys.write_text("$dir/ops.json", ops_json)?
+    let cfg = ServerConfig.default()
+    cfg.work_dir = xb_api.own_str(dir)
+    cfg.world_dir = .None
+    cfg.compression_threshold = -1
+    cfg.view_distance = 1u8
+    let srv = ServerState.minimal(move cfg)
+    srv.unix_millis = 1766620800i64 * 1000i64
+    srv
+}
+
+priv fn pv_join_roster(
+    mut srv: ServerState,
+    hub: std.sync.Shared<std.sync.Mutex<xb_net.LoopbackHub>>,
+) -> (xb_net.ConnId, xb_net.ConnId, xb_net.ConnId, xb_net.ConnId, xb_proto.Uuid) needs { std.sys.Fs, xb_net.NetTransport, xb_plugins.HotLoader } fails { xb_proto.ProtoError } {
+    let viewer_a = join_offline_player(mut srv, hub, "ViewerA")
+    let viewer_b = join_offline_player(mut srv, hub, "ViewerB")
+    let target = join_offline_player(mut srv, hub, "Target")
+    let mod_p = join_offline_player(mut srv, hub, "Mod")
+    let target_uuid = match srv.sessions.get_view(target.raw) {
+        .Some(ts) => ts.uuid,
+        .None => xb_proto.Uuid.nil(),
+    }
+    assert target_uuid == xb_proto.Uuid.offline_player("Target")
+    if srv.sessions.get_view(mod_p.raw) is .Some(ms) {
+        assert ac_op_level(srv, ms) == 2u8
+    } else {
+        assert false
+    }
+    if srv.sessions.get_view(viewer_a.raw) is .Some(va) {
+        assert ac_op_level(srv, va) == 0u8
+    } else {
+        assert false
+    }
+    if srv.sessions.get_view(viewer_b.raw) is .Some(vb) {
+        assert ac_op_level(srv, vb) == 0u8
+    } else {
+        assert false
+    }
+
+    let ja = drain_s2c(hub, viewer_a)
+    let jb = drain_s2c(hub, viewer_b)
+    let _ = drain_s2c(hub, target)
+    let jm = drain_s2c(hub, mod_p)
+    assert pv_scan_player_info(ja.view_of(), target_uuid, false)?.present
+    assert pv_scan_player_info(jb.view_of(), target_uuid, false)?.present
+    assert pv_scan_player_info(jm.view_of(), target_uuid, false)?.present
+
+    let all_members: [str; 4] = ["ViewerA", "Target", "ViewerB", "Mod"]
+    apply_plugin_actions(mut srv, [
+        .SetTeamMeta {
+            team_name: "roster",
+            display_name: "Roster",
+            prefix: "",
+            suffix: "",
+            color: 15u8,
+            nametag_vis: 0u8,
+            friendly_flags: 0u8,
+            members: ["ViewerA", "Target", "ViewerB", "Mod"],
+        },
+    ])
+    let ta = pv_scan_team_roster(drain_s2c(hub, viewer_a).view_of(), "roster", [], false)?
+    let tb = pv_scan_team_roster(drain_s2c(hub, viewer_b).view_of(), "roster", [], false)?
+    let _ = pv_scan_team_roster(drain_s2c(hub, target).view_of(), "roster", [], false)?
+    let tm = pv_scan_team_roster(drain_s2c(hub, mod_p).view_of(), "roster", [], false)?
+    assert ta.event_count == 1u64 && ta.last_method == 0i8 && pv_str_lists_eq(ta.members.view_of(), all_members)
+    assert tb.event_count == 1u64 && tb.last_method == 0i8 && pv_str_lists_eq(tb.members.view_of(), all_members)
+    assert tm.event_count == 1u64 && tm.last_method == 0i8 && pv_str_lists_eq(tm.members.view_of(), all_members)
+    (viewer_a, viewer_b, target, mod_p, target_uuid)
+}
+
+test "SetVanished actively retracts info and team, ignores repeats, and clears stale display overrides" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    let err_seen = false
+    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs, xb_plugins.HotLoader.Noop, xb_net.NetTransport.Loopback(hub_lay) } {
+        try {
+            let srv = pv_setup_world("/pv_retract_srv")?
+            let (viewer_a, viewer_b, target, mod_p, target_uuid) = pv_join_roster(mut srv, hub)?
+            let full: [str; 4] = ["ViewerA", "Target", "ViewerB", "Mod"]
+            let hidden: [str; 3] = ["ViewerA", "ViewerB", "Mod"]
+
+            // Give ViewerA a personal display override before vanish (no broadcast override).
+            apply_plugin_actions(mut srv, [
+                .SetTabDisplayName { viewer: viewer_a.raw, target: target.raw, text: xb_api.hud_rich("<red>Spy</red>") },
+            ])
+            let ov_a = pv_scan_player_info(drain_s2c(hub, viewer_a).view_of(), target_uuid, true)?
+            assert ov_a.display_update_count == 1u64 && ov_a.last_has_display && ov_a.last_display_plain == "Spy"
+            pv_assert_no_vis_packets(drain_s2c(hub, viewer_b).view_of())?
+            pv_assert_no_vis_packets(drain_s2c(hub, target).view_of())?
+            pv_assert_no_vis_packets(drain_s2c(hub, mod_p).view_of())?
+
+            // Vanish retracts Target from ViewerA and ViewerB immediately without another HUD/team action.
+            apply_plugin_actions(mut srv, [
+                .SetVanished { target: target.raw, vanished: true, see_level: 2u8 },
+            ])
+            pv_assert_retracted(drain_s2c(hub, viewer_a).view_of(), target_uuid, full, hidden)?
+            pv_assert_retracted(drain_s2c(hub, viewer_b).view_of(), target_uuid, full, hidden)?
+            pv_assert_no_vis_packets(drain_s2c(hub, mod_p).view_of())?
+            pv_assert_no_vis_packets(drain_s2c(hub, target).view_of())?
+
+            // Idempotent vanished repeat emits nothing.
+            apply_plugin_actions(mut srv, [
+                .SetVanished { target: target.raw, vanished: true, see_level: 2u8 },
+            ])
+            pv_assert_no_vis_packets(drain_s2c(hub, viewer_a).view_of())?
+            pv_assert_no_vis_packets(drain_s2c(hub, viewer_b).view_of())?
+            pv_assert_no_vis_packets(drain_s2c(hub, mod_p).view_of())?
+            pv_assert_no_vis_packets(drain_s2c(hub, target).view_of())?
+
+            // Recovery restores Target with no stale "Spy" personal override.
+            apply_plugin_actions(mut srv, [
+                .SetVanished { target: target.raw, vanished: false, see_level: 0u8 },
+            ])
+            pv_assert_recovered(drain_s2c(hub, viewer_a).view_of(), target_uuid, hidden, full, .None)?
+            pv_assert_recovered(drain_s2c(hub, viewer_b).view_of(), target_uuid, hidden, full, .None)?
+            pv_assert_no_vis_packets(drain_s2c(hub, mod_p).view_of())?
+            pv_assert_no_vis_packets(drain_s2c(hub, target).view_of())?
+
+            // Subsequent broadcast display update must reach ViewerA (no stale override blocking it).
+            apply_plugin_actions(mut srv, [
+                .SetTabDisplayName { viewer: 0u64, target: target.raw, text: xb_api.hud_rich("<gold>VIP</gold>") },
+            ])
+            let b_a = pv_scan_player_info(drain_s2c(hub, viewer_a).view_of(), target_uuid, true)?
+            let b_b = pv_scan_player_info(drain_s2c(hub, viewer_b).view_of(), target_uuid, true)?
+            assert b_a.display_update_count == 1u64 && b_a.last_has_display && b_a.last_display_plain == "VIP"
+            assert b_b.display_update_count == 1u64 && b_b.last_has_display && b_b.last_display_plain == "VIP"
+            let _ = drain_s2c(hub, mod_p)
+            let _ = drain_s2c(hub, target)
+
+            // Idempotent unvanished repeat emits nothing.
+            apply_plugin_actions(mut srv, [
+                .SetVanished { target: target.raw, vanished: false, see_level: 0u8 },
+            ])
+            pv_assert_no_vis_packets(drain_s2c(hub, viewer_a).view_of())?
+            pv_assert_no_vis_packets(drain_s2c(hub, viewer_b).view_of())?
+            pv_assert_no_vis_packets(drain_s2c(hub, mod_p).view_of())?
+            pv_assert_no_vis_packets(drain_s2c(hub, target).view_of())?
+        } catch {
+            err => { let _ = err; err_seen = true },
+        }
+    }
+    assert !err_seen
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "vanish threshold changes and op promotion or loss update only the affected audience" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    let err_seen = false
+    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs, xb_plugins.HotLoader.Noop, xb_net.NetTransport.Loopback(hub_lay) } {
+        try {
+            let srv = pv_setup_world("/pv_audience_srv")?
+            let (viewer_a, viewer_b, target, mod_p, target_uuid) = pv_join_roster(mut srv, hub)?
+            let full: [str; 4] = ["ViewerA", "Target", "ViewerB", "Mod"]
+            let hidden: [str; 3] = ["ViewerA", "ViewerB", "Mod"]
+
+            // Seed broadcast display name plus a personal override for ViewerA.
+            apply_plugin_actions(mut srv, [
+                .SetTabDisplayName { viewer: 0u64, target: target.raw, text: xb_api.hud_rich("<gold>Public</gold>") },
+                .SetTabDisplayName { viewer: viewer_a.raw, target: target.raw, text: xb_api.hud_rich("<red>LeakA</red>") },
+            ])
+            let _ = drain_s2c(hub, viewer_a)
+            let _ = drain_s2c(hub, viewer_b)
+            let _ = drain_s2c(hub, target)
+            let _ = drain_s2c(hub, mod_p)
+
+            // Vanish at level 2 retracts ViewerA and ViewerB; Mod (op 2) stays unaffected.
+            apply_plugin_actions(mut srv, [
+                .SetVanished { target: target.raw, vanished: true, see_level: 2u8 },
+            ])
+            pv_assert_retracted(drain_s2c(hub, viewer_a).view_of(), target_uuid, full, hidden)?
+            pv_assert_retracted(drain_s2c(hub, viewer_b).view_of(), target_uuid, full, hidden)?
+            pv_assert_no_vis_packets(drain_s2c(hub, mod_p).view_of())?
+            pv_assert_no_vis_packets(drain_s2c(hub, target).view_of())?
+
+            // Raising threshold from 2 to 3 retracts only Mod.
+            apply_plugin_actions(mut srv, [
+                .SetVanished { target: target.raw, vanished: true, see_level: 3u8 },
+            ])
+            pv_assert_no_vis_packets(drain_s2c(hub, viewer_a).view_of())?
+            pv_assert_no_vis_packets(drain_s2c(hub, viewer_b).view_of())?
+            pv_assert_retracted(drain_s2c(hub, mod_p).view_of(), target_uuid, full, hidden)?
+            pv_assert_no_vis_packets(drain_s2c(hub, target).view_of())?
+
+            // Repeating threshold 3 emits nothing.
+            apply_plugin_actions(mut srv, [
+                .SetVanished { target: target.raw, vanished: true, see_level: 3u8 },
+            ])
+            pv_assert_no_vis_packets(drain_s2c(hub, viewer_a).view_of())?
+            pv_assert_no_vis_packets(drain_s2c(hub, viewer_b).view_of())?
+            pv_assert_no_vis_packets(drain_s2c(hub, mod_p).view_of())?
+            pv_assert_no_vis_packets(drain_s2c(hub, target).view_of())?
+
+            // Lowering threshold from 3 back to 2 restores only Mod with broadcast display "Public".
+            apply_plugin_actions(mut srv, [
+                .SetVanished { target: target.raw, vanished: true, see_level: 2u8 },
+            ])
+            pv_assert_no_vis_packets(drain_s2c(hub, viewer_a).view_of())?
+            pv_assert_no_vis_packets(drain_s2c(hub, viewer_b).view_of())?
+            pv_assert_recovered(drain_s2c(hub, mod_p).view_of(), target_uuid, hidden, full, .Some("Public"))?
+            pv_assert_no_vis_packets(drain_s2c(hub, target).view_of())?
+
+            // Promoting ViewerA to op 2 restores only ViewerA, with broadcast "Public" and not stale "LeakA".
+            assert op_handle_targets(mut srv, true, [viewer_a.raw]) == "Made ViewerA a server operator"
+            pv_assert_recovered(drain_s2c(hub, viewer_a).view_of(), target_uuid, hidden, full, .Some("Public"))?
+            pv_assert_no_vis_packets(drain_s2c(hub, viewer_b).view_of())?
+            pv_assert_no_vis_packets(drain_s2c(hub, mod_p).view_of())?
+            pv_assert_no_vis_packets(drain_s2c(hub, target).view_of())?
+
+            // Demoting ViewerA back to op 0 retracts only ViewerA; Mod (op 2) stays unaffected.
+            assert op_handle_targets(mut srv, false, [viewer_a.raw]) == "Made ViewerA no longer a server operator"
+            pv_assert_retracted(drain_s2c(hub, viewer_a).view_of(), target_uuid, full, hidden)?
+            pv_assert_no_vis_packets(drain_s2c(hub, viewer_b).view_of())?
+            pv_assert_no_vis_packets(drain_s2c(hub, mod_p).view_of())?
+            pv_assert_no_vis_packets(drain_s2c(hub, target).view_of())?
+
+            // Repeating demotion is a no-op and emits nothing.
+            assert op_handle_targets(mut srv, false, [viewer_a.raw]) == "Nothing changed. The player is not an operator"
+            pv_assert_no_vis_packets(drain_s2c(hub, viewer_a).view_of())?
+            pv_assert_no_vis_packets(drain_s2c(hub, viewer_b).view_of())?
+            pv_assert_no_vis_packets(drain_s2c(hub, mod_p).view_of())?
+            pv_assert_no_vis_packets(drain_s2c(hub, target).view_of())?
+        } catch {
+            err => { let _ = err; err_seen = true },
+        }
+    }
+    assert !err_seen
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "SetViewerListVisibility overrides vanish independently and profile mask invalidates tab_sent" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    let err_seen = false
+    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs, xb_plugins.HotLoader.Noop, xb_net.NetTransport.Loopback(hub_lay) } {
+        try {
+            let srv = pv_setup_world("/pv_list_override_srv")?
+            let (viewer_a, viewer_b, target, mod_p, target_uuid) = pv_join_roster(mut srv, hub)?
+            let norm = normalize_uuid_key(target_uuid.to_dashed_str())
+
+            // Vanish target from non-op viewers (op level 2).
+            apply_plugin_actions(mut srv, [
+                .SetVanished { target: target.raw, vanished: true, see_level: 2u8 },
+            ])
+            let _ = drain_s2c(hub, viewer_a)
+            let _ = drain_s2c(hub, viewer_b)
+            assert !list_player_visible(srv, .Some(viewer_a.raw), 0u8, target.raw)
+            assert !list_player_visible(srv, .Some(viewer_b.raw), 0u8, target.raw)
+            assert list_player_visible(srv, .Some(mod_p.raw), 2u8, target.raw)
+
+            // Force ViewerA to keep seeing target in player list despite vanish / entity hide.
+            apply_plugin_actions(mut srv, [
+                .SetViewerListVisibility { viewer: viewer_a.raw, target: target.raw, listed: true },
+            ])
+            assert list_player_visible(srv, .Some(viewer_a.raw), 0u8, target.raw)
+            assert !list_player_visible(srv, .Some(viewer_b.raw), 0u8, target.raw)
+            let restored_a = pv_scan_player_info(drain_s2c(hub, viewer_a).view_of(), target_uuid, false)?
+            assert restored_a.add_count == 1u64 && restored_a.present
+
+            // Clearing the override falls back to vanish policy.
+            apply_plugin_actions(mut srv, [
+                .ClearViewerListVisibility { viewer: viewer_a.raw, target: target.raw },
+            ])
+            assert !list_player_visible(srv, .Some(viewer_a.raw), 0u8, target.raw)
+            let _ = drain_s2c(hub, viewer_a)
+
+            // Set desired tab display name, then apply & clear profile mask; tab_sent must be invalidated
+            // and display name replayed cleanly both times.
+            apply_plugin_actions(mut srv, [
+                .SetVanished { target: target.raw, vanished: false, see_level: 0u8 },
+                .SetTabDisplayName { viewer: viewer_b.raw, target: target.raw, text: xb_api.hud_rich("<green>Tagged</green>") },
+            ])
+            let _ = drain_s2c(hub, viewer_b)
+            assert tab_map_contains(srv, viewer_b.raw, tab_sent_key(norm))
+
+            apply_plugin_actions(mut srv, [
+                .SetViewerProfileMask {
+                    viewer: viewer_b.raw,
+                    target_uuid: target_uuid.to_dashed_str(),
+                    display_name: "Anon",
+                    skin_value: "",
+                    skin_signature: "",
+                },
+            ])
+            let masked_b = pv_scan_player_info(drain_s2c(hub, viewer_b).view_of(), target_uuid, false)?
+            assert masked_b.remove_count == 1u64 && masked_b.add_count == 1u64
+            assert masked_b.last_has_display && masked_b.last_display_plain == "Tagged"
+
+            apply_plugin_actions(mut srv, [
+                .ClearViewerProfileMask {
+                    viewer: viewer_b.raw,
+                    target_uuid: target_uuid.to_dashed_str(),
+                },
+            ])
+            let unmasked_b = pv_scan_player_info(drain_s2c(hub, viewer_b).view_of(), target_uuid, false)?
+            assert unmasked_b.remove_count == 1u64 && unmasked_b.add_count == 1u64
+            assert unmasked_b.last_has_display && unmasked_b.last_display_plain == "Tagged"
+
+            // Cleanup on quit removes target from viewer_list_overrides.
+            apply_plugin_actions(mut srv, [
+                .SetViewerListVisibility { viewer: viewer_a.raw, target: target.raw, listed: false },
+            ])
+            assert !srv.hot_plugins.viewer_list_overrides.is_empty()
+            let _ = drain_s2c(hub, viewer_a)
+
+            // Hidden target must not receive stale PI_ADD_PLAYER replay on mask set/clear.
+            apply_plugin_actions(mut srv, [
+                .SetViewerProfileMask {
+                    viewer: viewer_a.raw,
+                    target_uuid: target_uuid.to_dashed_str(),
+                    display_name: "HiddenMask",
+                    skin_value: "",
+                    skin_signature: "",
+                },
+                .ClearViewerProfileMask {
+                    viewer: viewer_a.raw,
+                    target_uuid: target_uuid.to_dashed_str(),
+                },
+            ])
+            let hidden_scan = pv_scan_player_info(drain_s2c(hub, viewer_a).view_of(), target_uuid, false)?
+            assert hidden_scan.add_count == 0u64
+
+            cleanup_plugin_tab_display_on_quit(mut srv, target.raw)
+            assert srv.hot_plugins.viewer_list_overrides.is_empty()
+        } catch {
+            err => { let _ = err; err_seen = true },
+        }
+    }
+    assert !err_seen
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}

@@ -10,6 +10,7 @@ pub const RCON_MAX_INBOX_BYTES: u64 = 16384
 pub const RCON_MAX_OUTBOX_BYTES: u64 = 131072
 priv const RCON_RECV_CHUNK: u64 = 4096
 priv const LISTENER_TOKEN: u64 = 9223372036854775808
+priv const MAX_ACCEPTS_PER_POLL: u64 = 64
 
 pub struct RconConfig {
     pub bind_ip: u32,
@@ -227,26 +228,45 @@ priv fn close_client(mut s: RconServer, fd: i32) needs { std.sys.Poll, std.sys.N
 }
 
 priv fn accept_all(mut s: RconServer) needs { std.sys.Poll, std.sys.Net } {
-    loop {
+    loop (accepted: u64 = 0) {
+        if accepted >= MAX_ACCEPTS_PER_POLL {
+            break
+        }
         let l = std.os.from_raw(s.listener_fd)
-        let next: Option<std.os.Fd> = try {
-            .Some(std.sys.Net.accept_nonblocking(l)?)
+        let (next, retry_eintr): (Option<std.os.Fd>, bool) = try {
+            (.Some(std.sys.Net.accept_nonblocking(l)?), false)
         } catch {
-            std.sys.IoError { .. } => .None,
+            err => match err.kind {
+                .Other(code) => (.None, code == std.os.EINTR),
+                _ => (.None, false),
+            },
         }
         let _ = std.os.into_raw(move l)
         match next {
-            .None => break,
+            .None => {
+                if retry_eintr {
+                    continue(accepted)
+                }
+                break
+            },
             .Some(client) => {
+                // Guarantee non-blocking client I/O so poll_commands/flush_client
+                // can never stall the 20 TPS server tick thread.
+                let nb_ok = try {
+                    std.sys.Net.set_nonblocking(client, true)?
+                    true
+                } catch {
+                    std.sys.IoError { .. } => false,
+                }
                 let fd = std.os.into_raw(move client)
-                if s.clients.len() >= s.max_clients {
+                if !nb_ok || s.clients.len() >= s.max_clients {
                     close_fd(fd)
                 } else if watch_client(mut s.poll, fd, std.sys.Interest.of(.Readable)) {
                     s.clients.insert(fd, RconClient.new())
                 } else {
                     close_fd(fd)
                 }
-                continue
+                continue(accepted + 1)
             },
         }
     }
@@ -365,6 +385,7 @@ pub fn poll_commands(mut s: RconServer, mut out: Vec<RconCommand>) needs { std.s
     if s.closed {
         return
     }
+    s.ready.clear()
     let waited = try {
         let _ = std.sys.Poll.wait(mut s.poll, mut s.ready, .Some(0u64))?
         true

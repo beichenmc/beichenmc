@@ -1,0 +1,632 @@
+/// Pure `/pregen` selection types, strict validation, region-ordered walk math,
+/// lane partitioning, and progress formatting for `xb_server`.
+namespace xb_server
+
+pub const PREGEN_MAX_RADIUS: i64 = 30_000i64
+pub const PREGEN_MAX_CENTER: f64 = 29_999_984.0
+pub const PREGEN_REGION_CHUNKS: i32 = 32
+pub const PREGEN_REGION_CELLS: u64 = 1024u64
+pub const PREGEN_WALK_PATTERN: str = "region"
+
+pub const PREGEN_MAX_ACTIVE_TASKS: u64 = 16u64
+pub const PREGEN_MAX_CHUNKS_PER_TICK: u64 = 4u64
+pub const PREGEN_FAST_CHUNKS_PER_TICK: u64 = 16u64
+pub const PREGEN_MAX_PROBES_PER_TICK: u64 = 64u64
+pub const PREGEN_FAST_PROBES_PER_TICK: u64 = 256u64
+pub const PREGEN_MAX_RETRY_QUEUE: u64 = 256u64
+pub const PREGEN_MAX_RETRIES_PER_CHUNK: u8 = 3u8
+pub const PREGEN_MAX_REGION_CACHE_ENTRIES: u64 = 64u64
+pub const PREGEN_CHECKPOINT_INTERVAL: u64 = 32u64
+pub const PREGEN_PROGRESS_INTERVAL_MS: u64 = 10_000u64
+
+@derive(Copy, Eq, Show)
+pub enum PregenShape {
+    Square
+    Circle
+}
+
+pub fn PregenShape.parse(word: str) -> Option<PregenShape> {
+    let low = xb_commands.ascii_lower_str(word)
+    if low == "square" {
+        .Some(.Square)
+    } else if low == "circle" {
+        .Some(.Circle)
+    } else {
+        .None
+    }
+}
+
+pub fn PregenShape.name(shape: PregenShape) -> str {
+    match shape {
+        .Square => "square",
+        .Circle => "circle",
+    }
+}
+
+/// Active selection edited by `/pregen world|center|radius|shape` and `start`.
+/// `radius == 0` means unset (refused by `start`, matching Rust `Selection::default`).
+pub struct PregenSelection {
+    pub world_key: str,
+    pub shape: PregenShape,
+    pub center_x: f64,
+    pub center_z: f64,
+    pub radius: i32,
+}
+
+pub fn PregenSelection.default() -> PregenSelection {
+    PregenSelection {
+        world_key: "minecraft:overworld",
+        shape: .Square,
+        center_x: 0.0,
+        center_z: 0.0,
+        radius: 0,
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct PregenLane {
+    pub start: u64,
+    pub next: u64,
+    pub end: u64,
+}
+
+/// Region-by-region (`32x32` chunks, `rx` outer, `rz` inner, `lx` outer, `lz` inner)
+/// walk matching Rust `beichen-state/src/pregen.rs::Walk`.
+@derive(Copy, Eq, Show)
+pub struct PregenWalk {
+    pub shape: PregenShape,
+    pub center_x: f64,
+    pub center_z: f64,
+    pub radius: f64,
+    pub min_cx: i32,
+    pub max_cx: i32,
+    pub min_cz: i32,
+    pub max_cz: i32,
+    pub region_x0: i32,
+    pub region_z0: i32,
+    pub regions_x: u64,
+    pub regions_z: u64,
+    pub slots: u64,
+}
+
+priv fn ap_clamp_f64(v: f64, lo: f64, hi: f64) -> f64 {
+    if v < lo {
+        lo
+    } else if v > hi {
+        hi
+    } else {
+        v
+    }
+}
+
+priv fn ap_clamp_i32(v: i32, lo: i32, hi: i32) -> i32 {
+    if v < lo {
+        lo
+    } else if v > hi {
+        hi
+    } else {
+        v
+    }
+}
+
+pub fn PregenWalk.new(shape: PregenShape, center_x: f64, center_z: f64, radius_blocks: i32) -> PregenWalk {
+    let radius = radius_blocks.to_f64()
+    let min_cx = floor_to_i32((center_x - radius) / 16.0)
+    let max_cx = floor_to_i32((center_x + radius) / 16.0)
+    let min_cz = floor_to_i32((center_z - radius) / 16.0)
+    let max_cz = floor_to_i32((center_z + radius) / 16.0)
+    let region_x0 = xb_worldgen.div_euclid_i32(min_cx, PREGEN_REGION_CHUNKS)
+    let region_z0 = xb_worldgen.div_euclid_i32(min_cz, PREGEN_REGION_CHUNKS)
+    let rx_hi = xb_worldgen.div_euclid_i32(max_cx, PREGEN_REGION_CHUNKS)
+    let rz_hi = xb_worldgen.div_euclid_i32(max_cz, PREGEN_REGION_CHUNKS)
+    let regions_x: u64 = if rx_hi >= region_x0 { (rx_hi - region_x0 + 1).to_u64() } else { 0u64 }
+    let regions_z: u64 = if rz_hi >= region_z0 { (rz_hi - region_z0 + 1).to_u64() } else { 0u64 }
+    PregenWalk {
+        shape,
+        center_x,
+        center_z,
+        radius,
+        min_cx,
+        max_cx,
+        min_cz,
+        max_cz,
+        region_x0,
+        region_z0,
+        regions_x,
+        regions_z,
+        slots: regions_x * regions_z * PREGEN_REGION_CELLS,
+    }
+}
+
+/// True when the `16x16` block footprint `[cx*16, cx*16+15] x [cz*16, cz*16+15]`
+/// intersects the selection shape.
+pub fn PregenWalk.contains(w: PregenWalk, cx: i32, cz: i32) -> bool {
+    if cx < w.min_cx || cx > w.max_cx || cz < w.min_cz || cz > w.max_cz {
+        return false
+    }
+    let x0 = (cx * 16).to_f64()
+    let z0 = (cz * 16).to_f64()
+    let x1 = x0 + 15.0
+    let z1 = z0 + 15.0
+    match w.shape {
+        .Square => {
+            x1 >= w.center_x - w.radius
+                && x0 <= w.center_x + w.radius
+                && z1 >= w.center_z - w.radius
+                && z0 <= w.center_z + w.radius
+        },
+        .Circle => {
+            let dx = ap_clamp_f64(w.center_x, x0, x1) - w.center_x
+            let dz = ap_clamp_f64(w.center_z, z0, z1) - w.center_z
+            dx * dx + dz * dz <= w.radius * w.radius
+        },
+    }
+}
+
+priv fn ap_walk_slot_coords(w: PregenWalk, slot: u64) -> (i32, i32) {
+    let region_index = slot / PREGEN_REGION_CELLS
+    let cell = slot % PREGEN_REGION_CELLS
+    let rx = w.region_x0 + (region_index / w.regions_z).to_i32()
+    let rz = w.region_z0 + (region_index % w.regions_z).to_i32()
+    let cx = rx * PREGEN_REGION_CHUNKS + (cell / 32u64).to_i32()
+    let cz = rz * PREGEN_REGION_CHUNKS + (cell % 32u64).to_i32()
+    (cx, cz)
+}
+
+pub fn PregenWalk.at(w: PregenWalk, slot: u64) -> Option<xb_math.ChunkPos> {
+    if slot >= w.slots || w.regions_z == 0u64 {
+        return .None
+    }
+    let (cx, cz) = ap_walk_slot_coords(w, slot)
+    if w.contains(cx, cz) {
+        .Some(xb_math.ChunkPos.new(cx, cz))
+    } else {
+        .None
+    }
+}
+
+pub fn PregenWalk.slot_of(w: PregenWalk, pos: xb_math.ChunkPos) -> Option<u64> {
+    if w.regions_x == 0u64 || w.regions_z == 0u64 {
+        return .None
+    }
+    let rx = xb_worldgen.div_euclid_i32(pos.x, PREGEN_REGION_CHUNKS) - w.region_x0
+    let rz = xb_worldgen.div_euclid_i32(pos.z, PREGEN_REGION_CHUNKS) - w.region_z0
+    if rx < 0 || rz < 0 {
+        return .None
+    }
+    let rxu = rx.to_u64()
+    let rzu = rz.to_u64()
+    if rxu >= w.regions_x || rzu >= w.regions_z {
+        return .None
+    }
+    let cell_x = xb_worldgen.rem_euclid_i32(pos.x, PREGEN_REGION_CHUNKS).to_u64()
+    let cell_z = xb_worldgen.rem_euclid_i32(pos.z, PREGEN_REGION_CHUNKS).to_u64()
+    .Some((rxu * w.regions_z + rzu) * PREGEN_REGION_CELLS + cell_x * 32u64 + cell_z)
+}
+
+/// Exact inclusive `(cx_lo, cx_hi, cz_lo, cz_hi)` for `Square`, returning `None` if empty.
+priv fn ap_square_bounds(w: PregenWalk) -> Option<(i32, i32, i32, i32)> {
+    if w.min_cx > w.max_cx || w.min_cz > w.max_cz {
+        return .None
+    }
+    let x_lo = w.min_cx
+    if ((x_lo * 16).to_f64() + 15.0) < w.center_x - w.radius {
+        x_lo += 1
+    }
+    let x_hi = w.max_cx
+    if (x_hi * 16).to_f64() > w.center_x + w.radius {
+        x_hi -= 1
+    }
+    let z_lo = w.min_cz
+    if ((z_lo * 16).to_f64() + 15.0) < w.center_z - w.radius {
+        z_lo += 1
+    }
+    let z_hi = w.max_cz
+    if (z_hi * 16).to_f64() > w.center_z + w.radius {
+        z_hi -= 1
+    }
+    if x_lo > x_hi || z_lo > z_hi {
+        .None
+    } else {
+        .Some((x_lo, x_hi, z_lo, z_hi))
+    }
+}
+
+/// Exact inclusive `[z_lo, z_hi]` chunk interval covered at column `cx`.
+priv fn ap_column_z_bounds(w: PregenWalk, cx: i32, r_cz_lo: i32, r_cz_hi: i32) -> Option<(i32, i32)> {
+    if cx < w.min_cx || cx > w.max_cx {
+        return .None
+    }
+    let x0 = (cx * 16).to_f64()
+    let x1 = x0 + 15.0
+    match w.shape {
+        .Square => {
+            if x1 < w.center_x - w.radius || x0 > w.center_x + w.radius {
+                return .None
+            }
+            let z_lo = w.min_cz
+            if ((z_lo * 16).to_f64() + 15.0) < w.center_z - w.radius {
+                z_lo += 1
+            }
+            let z_hi = w.max_cz
+            if (z_hi * 16).to_f64() > w.center_z + w.radius {
+                z_hi -= 1
+            }
+            let lo = if z_lo > r_cz_lo { z_lo } else { r_cz_lo }
+            let hi = if z_hi < r_cz_hi { z_hi } else { r_cz_hi }
+            if lo > hi { .None } else { .Some((lo, hi)) }
+        },
+        .Circle => {
+            let dx = ap_clamp_f64(w.center_x, x0, x1) - w.center_x
+            let rem = w.radius * w.radius - dx * dx
+            if rem < 0.0 {
+                return .None
+            }
+            let span = rem.sqrt()
+            let est_lo = ap_clamp_i32(floor_to_i32((w.center_z - span - 15.0) / 16.0), w.min_cz, w.max_cz)
+            let est_hi = ap_clamp_i32(floor_to_i32((w.center_z + span) / 16.0), w.min_cz, w.max_cz)
+            let z_lo = est_lo
+            while z_lo > w.min_cz && w.contains(cx, z_lo - 1) {
+                z_lo -= 1
+            }
+            while z_lo <= w.max_cz && !w.contains(cx, z_lo) {
+                z_lo += 1
+            }
+            let z_hi = est_hi
+            while z_hi < w.max_cz && w.contains(cx, z_hi + 1) {
+                z_hi += 1
+            }
+            while z_hi >= z_lo && !w.contains(cx, z_hi) {
+                z_hi -= 1
+            }
+            let lo = if z_lo > r_cz_lo { z_lo } else { r_cz_lo }
+            let hi = if z_hi < r_cz_hi { z_hi } else { r_cz_hi }
+            if lo > hi { .None } else { .Some((lo, hi)) }
+        },
+    }
+}
+
+/// Exact count of shape chunks in `[start_slot, end_slot)`.
+/// Fast O(1) per region column for `Square` and `Circle`.
+pub fn PregenWalk.count_in_range(w: PregenWalk, start_slot: u64, end_slot: u64) -> u64 {
+    let lo = if start_slot < w.slots { start_slot } else { w.slots }
+    let hi = if end_slot < w.slots { end_slot } else { w.slots }
+    if lo >= hi || w.regions_z == 0u64 {
+        return 0u64
+    }
+    let total: u64 = 0u64
+    loop (cur: u64 = lo) {
+        if cur >= hi {
+            break
+        }
+        let region_index = cur / PREGEN_REGION_CELLS
+        let reg_start = region_index * PREGEN_REGION_CELLS
+        let reg_end = reg_start + PREGEN_REGION_CELLS
+        let chunk_hi = if hi < reg_end { hi } else { reg_end }
+        let rx = w.region_x0 + (region_index / w.regions_z).to_i32()
+        let rz = w.region_z0 + (region_index % w.regions_z).to_i32()
+        let r_cx0 = rx * PREGEN_REGION_CHUNKS
+        let r_cz0 = rz * PREGEN_REGION_CHUNKS
+        let start_cell = cur - reg_start
+        let end_cell = chunk_hi - reg_start
+        let lx_start = (start_cell / 32u64).to_i32()
+        let lx_end = ((end_cell - 1u64) / 32u64).to_i32()
+        let lx = lx_start
+        while lx <= lx_end {
+            let col_z0 = if lx == lx_start { (start_cell % 32u64).to_i32() } else { 0 }
+            let col_z1 = if lx == lx_end { ((end_cell - 1u64) % 32u64).to_i32() } else { 31 }
+            if ap_column_z_bounds(w, r_cx0 + lx, r_cz0 + col_z0, r_cz0 + col_z1) is .Some((zlo, zhi)) {
+                total += (zhi - zlo + 1).to_u64()
+            }
+            lx += 1
+        }
+        continue(chunk_hi)
+    }
+    total
+}
+
+/// Exact total number of chunks inside the walk shape.
+pub fn PregenWalk.total(w: PregenWalk) -> u64 {
+    if w.regions_x == 0u64 || w.regions_z == 0u64 {
+        return 0u64
+    }
+    match w.shape {
+        .Square => {
+            match ap_square_bounds(w) {
+                .Some((x0, x1, z0, z1)) => (x1 - x0 + 1).to_u64() * (z1 - z0 + 1).to_u64(),
+                .None => 0u64,
+            }
+        },
+        .Circle => {
+            let total: u64 = 0u64
+            let cx = w.min_cx
+            while cx <= w.max_cx {
+                if ap_column_z_bounds(w, cx, w.min_cz, w.max_cz) is .Some((zlo, zhi)) {
+                    total += (zhi - zlo + 1).to_u64()
+                }
+                cx += 1
+            }
+            total
+        },
+    }
+}
+
+/// Number of shape chunks strictly before `slot`.
+pub fn PregenWalk.ordinal_at(w: PregenWalk, slot: u64) -> u64 {
+    w.count_in_range(0u64, slot)
+}
+
+/// First grid slot at or after `n` shape chunks (returns `w.slots` when past end).
+pub fn PregenWalk.slot_at_ordinal(w: PregenWalk, n: u64) -> u64 {
+    if w.regions_z == 0u64 || w.slots == 0u64 {
+        return w.slots
+    }
+    let seen: u64 = 0u64
+    let region_count = w.regions_x * w.regions_z
+    for region_index in 0u64..region_count {
+        let rx = w.region_x0 + (region_index / w.regions_z).to_i32()
+        let rz = w.region_z0 + (region_index % w.regions_z).to_i32()
+        let r_cx0 = rx * PREGEN_REGION_CHUNKS
+        let r_cz0 = rz * PREGEN_REGION_CHUNKS
+        if r_cx0 + 31 < w.min_cx || r_cx0 > w.max_cx || r_cz0 + 31 < w.min_cz || r_cz0 > w.max_cz {
+            continue
+        }
+        let reg_base = region_index * PREGEN_REGION_CELLS
+        let lx: i32 = 0
+        while lx < 32 {
+            let cx = r_cx0 + lx
+            if ap_column_z_bounds(w, cx, r_cz0, r_cz0 + 31) is .Some((zlo, zhi)) {
+                let col_n = (zhi - zlo + 1).to_u64()
+                if seen + col_n > n {
+                    let offset = (n - seen).to_i32()
+                    let cz = zlo + offset
+                    let lz = (cz - r_cz0).to_u64()
+                    return reg_base + lx.to_u64() * 32u64 + lz
+                }
+                seen += col_n
+            }
+            lx += 1
+        }
+    }
+    w.slots
+}
+
+/// Returns `(slot, pos)` for the next valid chunk in `[from_slot, end_slot)`,
+/// skipping empty regions and out-of-shape columns without linear padding scans.
+pub fn PregenWalk.next_in_range(
+    w: PregenWalk,
+    from_slot: u64,
+    end_slot: u64,
+) -> Option<(u64, xb_math.ChunkPos)> {
+    let hi = if end_slot < w.slots { end_slot } else { w.slots }
+    if w.regions_z == 0u64 || from_slot >= hi {
+        return .None
+    }
+    loop (cur: u64 = from_slot) {
+        if cur >= hi {
+            return .None
+        }
+        let region_index = cur / PREGEN_REGION_CELLS
+        let reg_base = region_index * PREGEN_REGION_CELLS
+        let reg_end = reg_base + PREGEN_REGION_CELLS
+        let rx = w.region_x0 + (region_index / w.regions_z).to_i32()
+        let rz = w.region_z0 + (region_index % w.regions_z).to_i32()
+        let r_cx0 = rx * PREGEN_REGION_CHUNKS
+        let r_cz0 = rz * PREGEN_REGION_CHUNKS
+        if r_cx0 + 31 < w.min_cx || r_cx0 > w.max_cx || r_cz0 + 31 < w.min_cz || r_cz0 > w.max_cz {
+            continue(reg_end)
+        }
+        let cell = cur - reg_base
+        let lx = (cell / 32u64).to_i32()
+        let lz = (cell % 32u64).to_i32()
+        let col_end = if hi < reg_end { hi } else { reg_end }
+        while lx < 32 {
+            let slot_col_base = reg_base + lx.to_u64() * 32u64
+            if slot_col_base >= col_end {
+                break
+            }
+            let z_start = if lz > 0 { r_cz0 + lz } else { r_cz0 }
+            let z_limit = r_cz0 + 31
+            let rem_in_range = col_end - slot_col_base
+            if rem_in_range < 32u64 {
+                z_limit = r_cz0 + (rem_in_range - 1u64).to_i32()
+            }
+            if ap_column_z_bounds(w, r_cx0 + lx, z_start, z_limit) is .Some((zlo, _)) {
+                let slot = slot_col_base + (zlo - r_cz0).to_u64()
+                return .Some((slot, xb_math.ChunkPos.new(r_cx0 + lx, zlo)))
+            }
+            lx += 1
+            lz = 0
+        }
+        continue(reg_end)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Strict numeric parsing & selection validation (single source of truth)
+// ---------------------------------------------------------------------------
+
+pub fn ap_parse_strict_i64(tok: str) -> Option<i64> {
+    let n = tok.len()
+    if n == 0u64 {
+        return .None
+    }
+    let start: u64 = 0u64
+    if tok.byte(0u64) == 45u8 {
+        if n == 1u64 {
+            return .None
+        }
+        start = 1u64
+    }
+    for i in start..n {
+        let b = tok.byte(i)
+        if b < 48u8 || b > 57u8 {
+            return .None
+        }
+    }
+    try {
+        .Some(std.num.parse_i64(tok)?)
+    } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow { .. } => .None,
+    }
+}
+
+pub fn ap_parse_strict_u64(tok: str) -> Option<u64> {
+    let n = tok.len()
+    if n == 0u64 {
+        return .None
+    }
+    for i in 0..n {
+        let b = tok.byte(i)
+        if b < 48u8 || b > 57u8 {
+            return .None
+        }
+    }
+    try {
+        .Some(std.num.parse_u64(tok)?)
+    } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow { .. } => .None,
+    }
+}
+
+pub fn ap_parse_finite_f64(tok: str) -> Option<f64> {
+    if tok.is_empty() {
+        return .None
+    }
+    let val: Option<f64> = try {
+        .Some(std.num.parse_f64(tok)?)
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+    match val {
+        .Some(v) => {
+            if std.f64.is_nan(v) || std.f64.is_infinite(v) {
+                .None
+            } else {
+                .Some(v)
+            }
+        },
+        .None => .None,
+    }
+}
+
+pub fn ap_validate_center_f64(cx: f64, cz: f64) -> Result<(), str> {
+    if std.f64.is_nan(cx) || std.f64.is_infinite(cx) || std.f64.is_nan(cz) || std.f64.is_infinite(cz) {
+        return .Err("El centro debe estar a menos de 29999984 bloques del origen.")
+    }
+    if cx.abs() > PREGEN_MAX_CENTER || cz.abs() > PREGEN_MAX_CENTER {
+        return .Err("El centro debe estar a menos de 29999984 bloques del origen.")
+    }
+    .Ok(())
+}
+
+pub fn ap_parse_center(tok_x: str, tok_z: str) -> Result<(f64, f64), str> {
+    let .Some(cx) = ap_parse_finite_f64(tok_x) else {
+        return .Err("Invalid center coordinate '$tok_x' (expected finite double)")
+    }
+    let .Some(cz) = ap_parse_finite_f64(tok_z) else {
+        return .Err("Invalid center coordinate '$tok_z' (expected finite double)")
+    }
+    if ap_validate_center_f64(cx, cz) is .Err(e) {
+        return .Err(e)
+    }
+    .Ok((cx + 0.0, cz + 0.0))
+}
+
+pub fn ap_validate_radius_i64(blocks: i64) -> Result<i32, str> {
+    if blocks < 1i64 {
+        return .Err("El radio debe ser de al menos 1 bloque.")
+    }
+    if blocks > PREGEN_MAX_RADIUS {
+        return .Err("El radio no puede superar $PREGEN_MAX_RADIUS bloques.")
+    }
+    .Ok(blocks.to_i32())
+}
+
+pub fn ap_parse_radius(tok: str) -> Result<i32, str> {
+    let .Some(blocks) = ap_parse_strict_i64(tok) else {
+        return .Err("Invalid radius '$tok' (expected integer 1..$PREGEN_MAX_RADIUS)")
+    }
+    ap_validate_radius_i64(blocks)
+}
+
+pub fn ap_parse_shape(tok: str) -> Result<PregenShape, str> {
+    match PregenShape.parse(tok) {
+        .Some(shape) => .Ok(shape),
+        .None => .Err("Forma $tok no encontrada. Formas disponibles: circle, square"),
+    }
+}
+
+/// Resolves world names matching `managed_resolve` plus Bukkit `<level_name>` suffixes.
+pub fn ap_resolve_world(srv: ServerState, name: str) -> Option<xb_survival.SurvivalDim> {
+    if managed_resolve(srv, name) is .Some(dim) {
+        return .Some(dim)
+    }
+    let trimmed = name.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    let low = xb_commands.ascii_lower_str(trimmed)
+    let path = if low.starts_with("minecraft:") {
+        low[10u64..low.len()].clone()
+    } else {
+        low
+    }
+    let folder = xb_commands.ascii_lower_str(srv.config.level_name.trim())
+    if !folder.is_empty() {
+        if path == folder {
+            return .Some(.Overworld)
+        }
+        if path == "${folder}_nether" {
+            return .Some(.Nether)
+        }
+        if path == "${folder}_the_end" {
+            return .Some(.TheEnd)
+        }
+    }
+    .None
+}
+
+pub fn ap_world_not_found(srv: ServerState, name: str) -> str {
+    let avail = std.text.join(managed_key_list(srv), ", ")
+    "Mundo $name no encontrado. Mundos disponibles: $avail"
+}
+
+pub fn ap_fmt_coord(v: f64) -> str {
+    let norm = if v == 0.0 || std.f64.is_nan(v) || std.f64.is_infinite(v) { 0.0 } else { v }
+    let rounded = norm.floor()
+    if (norm - rounded).abs() == 0.0 && norm >= -9007199254740992.0 && norm <= 9007199254740992.0 {
+        std.text.show(rounded.to_i64())
+    } else {
+        std.text.show(norm)
+    }
+}
+
+pub fn ap_percent(processed: u64, total: u64) -> f64 {
+    if total == 0u64 {
+        100.0
+    } else {
+        processed.to_f64() * 100.0 / total.to_f64()
+    }
+}
+
+pub fn ap_hms(total_secs: u64) -> str {
+    let h = total_secs / 3600u64
+    let m = (total_secs % 3600u64) / 60u64
+    let s = total_secs % 60u64
+    let b = std.text.Builder.with_capacity(12u64)
+    b.push_u64(h)
+    b.push_str(":")
+    if m < 10u64 {
+        b.push_str("0")
+    }
+    b.push_u64(m)
+    b.push_str(":")
+    if s < 10u64 {
+        b.push_str("0")
+    }
+    b.push_u64(s)
+    b.finish()
+}

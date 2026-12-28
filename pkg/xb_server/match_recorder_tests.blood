@@ -1,0 +1,1167 @@
+/// Consumer-visible tests for `MatchRecorder`, `match_record_action`,
+/// `match_record_tick`, `match_record_flush`, receipt gating, bounds protection,
+/// private-free naming, and preserved `ops_bridge` commands.
+namespace xb_server
+
+priv fn mr_test_mock_dispatch(fn_ptr: u64, ctx_handle: u64) -> i32 {
+    std.hot.with_box_mut<xb_api.HotPluginContext, i32>(ctx_handle) { mut ctx =>
+        if (fn_ptr == 301u64 || fn_ptr == 302u64) && ctx.event_kind == xb_api.HOT_EVENT_COMMAND {
+            if ctx.actor_name == ctx.plugin_name && ctx.text_arg.starts_with("receipt ") {
+                let id = ctx.text_arg[8..ctx.text_arg.len()]
+                ctx.handled_command = true
+                ctx.reply_text = xb_api.own_str(ctx.kv.lookup("host.replay.$id.result") ?? "<unset>")
+            }
+        }
+        xb_api.HOT_RET_ALLOW
+    }
+}
+
+layer HotLoader.MatchRecMock: xb_plugins.HotLoader {
+    fn open(path: str) -> u64 {
+        if path == "sim://rec_a.so" { 301u64 }
+        else if path == "sim://rec_b.so" { 302u64 }
+        else { 0u64 }
+    }
+    fn abi_version(lib: u64) -> u32 {
+        if lib == 301u64 || lib == 302u64 { xb_api.HOT_ABI_VERSION } else { 0u32 }
+    }
+    fn resolve_on_event(lib: u64) -> u64 { lib }
+    fn invoke_on_event(fn_ptr: u64, ctx_handle: u64) -> i32 { mr_test_mock_dispatch(fn_ptr, ctx_handle) }
+    fn invoke_unguarded(fn_ptr: u64, ctx_handle: u64) -> i32 { mr_test_mock_dispatch(fn_ptr, ctx_handle) }
+    fn close(_lib: u64) -> i32 { 0i32 }
+    fn last_error() -> str { "" }
+}
+
+priv fn mr_test_read_receipt(
+    mut srv: ServerState,
+    owner: str,
+    id: str,
+) -> str needs { std.sys.Fs, xb_net.NetTransport, xb_plugins.HotLoader } {
+    let out = handle_plugin_rcon_command(mut srv, "xplugin_cmd $owner receipt $id") ?? "<missing>"
+    let prefix = "handled=true actions=0 reply="
+    if out.starts_with(prefix) {
+        xb_api.own_str(out[prefix.len()..out.len()])
+    } else {
+        out
+    }
+}
+
+priv fn mr_test_has_bcrp_v7_header(raw: [u8]) -> bool {
+    raw.len() >= 10u64
+        && raw[0u64] == 66u8
+        && raw[1u64] == 67u8
+        && raw[2u64] == 82u8
+        && raw[3u64] == 80u8
+        && raw[4u64] == 7u8
+        && raw[5u64] == 0u8
+}
+
+test "match recorder writes gzipped bcrp v7 seed-only archive and gates ok receipt on flush" {
+    let cfg = ServerConfig.default()
+    cfg.compression_threshold = -1
+    cfg.view_distance = 2u8
+    cfg.generator_mode = .Vanilla
+    cfg.worldgen_profile = "vanilla"
+    cfg.world_seed = 424242i64
+    cfg.replay_dir = "/mr_srv/replays"
+    let srv = ServerState.minimal(move cfg)
+    srv.level_dat.seed = 424242i64
+    srv.ops_state.replay_dir = "/mr_srv/replays"
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), HotLoader.MatchRecMock } {
+        assert handle_plugin_rcon_command(mut srv, "xload rec_a sim://rec_a.so") == .Some("Loaded plugin rec_a from sim://rec_a.so")
+        let alice = join_offline_player(mut srv, hub, "Alice")
+        let _ = test_drain_packets(hub, alice)
+
+        match_record_action(
+            mut srv,
+            "rec_a",
+            .Begin {
+                id: "round-1",
+                worlds: ["world"],
+                mode: "arena",
+                origin_x: 0,
+                origin_z: 0,
+                half_size: 128u16,
+                meta_json: "{\"kind\":\"arena\"}",
+            },
+        )
+        assert srv.match_recorder.is_active()
+        assert mr_test_read_receipt(mut srv, "rec_a", "round-1") == "<unset>"
+
+        // Sample real player pose, inventory change, border move, projectile, and mob.
+        if srv.sessions.remove(alice.raw) is .Some(s) {
+            s.x = 4.5
+            s.y = 65.0
+            s.z = -3.25
+            s.inventory.selected = 2u8
+            s.inventory.state_id += 1
+            s.inventory.slots[xb_menu.SLOT_HOTBAR_START + 2u64] = xb_menu.ItemStack.new(10u32, 3u8, 64u8)
+            s.vitals.food.food = 17
+            s.xp_level = 5
+            srv.sessions.insert(alice.raw, move s)
+        }
+        srv.stage7.world_border.size = 200.0
+        srv.stage8.extras.push(S8ExtraEntity {
+            entity_id: 9001,
+            kind: S8_EXTRA_ARROW,
+            dim: 0u8,
+            x: 6.0,
+            y: 66.0,
+            z: -1.0,
+            vx: 1.0,
+            vy: 0.0,
+            vz: 0.0,
+            yaw: 45.0f32,
+            pitch: -5.0f32,
+            on_ground: false,
+            age: 2u32,
+            fuse: 0,
+            size: 1,
+            no_ai: false,
+            in_ground: false,
+            alive: true,
+        })
+        srv.tick += 2u64
+        match_record_tick(mut srv)
+        match_record_action(mut srv, "rec_a", .Marker { id: "round-1", kind: "phase", label: "combat" })
+        srv.tick += 2u64
+        match_record_tick(mut srv)
+
+        match_record_action(mut srv, "rec_a", .Finish { id: "round-1", meta_json: "{\"kind\":\"arena\",\"done\":true}" })
+        assert !srv.match_recorder.is_active()
+        assert srv.match_recorder.pending_count() == 1u64
+        assert mr_test_read_receipt(mut srv, "rec_a", "round-1") == "<unset>"
+
+        match_record_flush(mut srv)
+        assert srv.match_recorder.pending_count() == 0u64
+        assert srv.match_recorder.completed_count == 1u64
+        assert mr_test_read_receipt(mut srv, "rec_a", "round-1") == "ok:rec_a/arena/round-1.bcreplay"
+
+        let path = "/mr_srv/replays/rec_a/arena/round-1.bcreplay"
+        let gz: Vec<u8> = try { std.sys.Fs.read(path)? } catch { _ => { assert false; [] } }
+        assert gz.len() >= 18u64
+        assert gz[0u64] == 0x1fu8 && gz[1u64] == 0x8bu8 && gz[2u64] == 0x08u8
+        let raw: Vec<u8> = try { std.compress.gzip.decompress(gz.view_of(), 8388608u64)? } catch { _ => { assert false; [] } }
+        assert mr_test_has_bcrp_v7_header(raw.view_of())
+        xb_net.client_close(hub, alice)
+        srv.hot_plugins.close_all()
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "match recorder embeds real flat arena and coalesces block deltas" {
+    let cfg = ServerConfig.default()
+    cfg.generator_mode = .Flat
+    cfg.worldgen_profile = "flat"
+    cfg.replay_dir = "/mr_flat/replays"
+    let srv = ServerState.minimal(move cfg)
+    srv.ops_state.replay_dir = "/mr_flat/replays"
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), HotLoader.MatchRecMock } {
+        assert handle_plugin_rcon_command(mut srv, "xload rec_a sim://rec_a.so") == .Some("Loaded plugin rec_a from sim://rec_a.so")
+
+        let p = xb_math.BlockPos.new(2, -60, 2)
+        assert set_block_and_propagate(mut srv, p, DEFAULT_STONE_STATE_ID)
+        srv.block_mutation_epoch += 1u64
+
+        match_record_action(
+            mut srv,
+            "rec_a",
+            .Begin { id: "flat-1", worlds: ["world"], mode: "Arena Mode!", origin_x: 0, origin_z: 0, half_size: 32u16, meta_json: "" },
+        )
+        match_record_tick(mut srv)
+        srv.tick += 1u64
+        assert set_block_and_propagate(mut srv, p, DEFAULT_DIRT_STATE_ID)
+        srv.block_mutation_epoch += 1u64
+        match_record_tick(mut srv)
+        match_record_action(mut srv, "rec_a", .Finish { id: "flat-1", meta_json: "" })
+        match_record_flush(mut srv)
+
+        assert srv.match_recorder.completed_count == 1u64
+        assert mr_test_read_receipt(mut srv, "rec_a", "flat-1") == "ok:rec_a/match/flat-1.bcreplay"
+
+        let coalesced = mr_coalesce_block_deltas([
+            xb_replay.BcBlockDelta { tick: 3u32, dim: 0u8, x: 1, y: 64i16, z: 2, old_state: 1u16, new_state: 2u16 },
+            xb_replay.BcBlockDelta { tick: 3u32, dim: 0u8, x: 1, y: 64i16, z: 2, old_state: 2u16, new_state: 3u16 },
+            xb_replay.BcBlockDelta { tick: 3u32, dim: 0u8, x: 2, y: 64i16, z: 2, old_state: 5u16, new_state: 6u16 },
+            xb_replay.BcBlockDelta { tick: 3u32, dim: 0u8, x: 2, y: 64i16, z: 2, old_state: 6u16, new_state: 5u16 },
+        ])
+        assert coalesced.len() == 1u64
+        assert coalesced[0u64].old_state == 1u16 && coalesced[0u64].new_state == 3u16
+        srv.hot_plugins.close_all()
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "match recorder enforces owner isolation traversal rejection missing arena and ops commands" {
+    let cfg = ServerConfig.default()
+    cfg.generator_mode = .Flat
+    cfg.worldgen_profile = "flat"
+    cfg.replay_dir = "/mr_guard/replays"
+    let srv = ServerState.minimal(move cfg)
+    srv.ops_state.replay_dir = "/mr_guard/replays"
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), HotLoader.MatchRecMock } {
+        assert handle_plugin_rcon_command(mut srv, "xload rec_a sim://rec_a.so") == .Some("Loaded plugin rec_a from sim://rec_a.so")
+        assert handle_plugin_rcon_command(mut srv, "xload rec_b sim://rec_b.so") == .Some("Loaded plugin rec_b from sim://rec_b.so")
+
+        // Path traversal rejected.
+        match_record_action(
+            mut srv,
+            "rec_a",
+            .Begin { id: "../escape", worlds: ["world"], mode: "arena", origin_x: 0, origin_z: 0, half_size: 32u16, meta_json: "" },
+        )
+        assert !srv.match_recorder.is_active()
+        assert srv.match_recorder.failed_count == 1u64
+
+        // Non-seed-only recording with zero loaded chunks fails closed instead of faking ok.
+        // ServerState.minimal pre-generates flat spawn chunks when world_dir is .None.
+        srv.world.chunks = Map.new()
+        match_record_action(
+            mut srv,
+            "rec_a",
+            .Begin { id: "empty-arena", worlds: ["world"], mode: "arena", origin_x: 0, origin_z: 0, half_size: 32u16, meta_json: "" },
+        )
+        // Foreign owner cannot collide on same safe_mode/safe_id, discard, or finish active recording.
+        match_record_action(
+            mut srv,
+            "rec_b",
+            .Begin { id: "empty-arena", worlds: ["world"], mode: "arena", origin_x: 0, origin_z: 0, half_size: 32u16, meta_json: "" },
+        )
+        assert mr_test_read_receipt(mut srv, "rec_b", "empty-arena") == "error:recorder_busy"
+        match_record_action(mut srv, "rec_b", .Discard { id: "empty-arena" })
+        assert srv.match_recorder.is_active()
+        match_record_action(mut srv, "rec_b", .Finish { id: "empty-arena", meta_json: "" })
+        assert srv.match_recorder.is_active()
+
+        match_record_action(mut srv, "rec_a", .Finish { id: "empty-arena", meta_json: "" })
+        match_record_flush(mut srv)
+        assert mr_test_read_receipt(mut srv, "rec_a", "empty-arena") == "error:no_arena_data"
+        assert !(try { std.sys.Fs.exists("/mr_guard/replays/rec_a/arena/empty-arena.bcreplay")? } catch { _ => { assert false; false } })
+
+        // Discard produces no file and no ok receipt.
+        match_record_action(
+            mut srv,
+            "rec_a",
+            .Begin { id: "discarded", worlds: ["world"], mode: "arena", origin_x: 0, origin_z: 0, half_size: 32u16, meta_json: "" },
+        )
+        match_record_action(mut srv, "rec_a", .Discard { id: "discarded" })
+        match_record_flush(mut srv)
+        assert mr_test_read_receipt(mut srv, "rec_a", "discarded") == "<unset>"
+        assert srv.match_recorder.discarded_count == 1u64
+
+        // Existing ops commands stay preserved alongside read-only match status.
+        assert (match handle_ops_rcon_command(mut srv, "xprof status") {
+            .Some((reply, false)) => reply.starts_with("xprof "),
+            _ => false,
+        })
+        assert (match handle_ops_rcon_command(mut srv, "xreplay status") {
+            .Some((reply, false)) => reply.starts_with("xreplay "),
+            _ => false,
+        })
+        assert (match handle_ops_rcon_command(mut srv, "xreplay match") {
+            .Some((reply, false)) => reply.starts_with("xreplay match idle "),
+            _ => false,
+        })
+        assert (match handle_ops_rcon_command(mut srv, "xdatapack list") {
+            .Some((reply, false)) => reply.starts_with("Datapacks loaded:"),
+            _ => false,
+        })
+        srv.hot_plugins.close_all()
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+priv fn mr_test_bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0u64..a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn mr_test_archive_safety_inner() needs { std.sys.Fs, xb_net.NetTransport, xb_plugins.HotLoader } fails { std.sys.IoError } {
+    let root = "/mr_safe_test/replays"
+    let runs = "/mr_safe_test/replays/arena"
+    let keep = "/mr_safe_test/replays/arena/keep.bcreplay"
+    let outside_target = "/mr_safe_test/outside_target"
+    let outside_dir = "/mr_safe_test/outside_dir"
+    let outside_root = "/mr_safe_test/outside_root"
+    let flavor = std.path.host_flavor()
+
+    let payload1: Vec<u8> = [66u8, 67u8, 82u8, 80u8, 7u8, 0u8, 1u8, 2u8, 3u8, 4u8]
+    let gz1 = std.compress.gzip.compress(payload1.view_of())
+    let payload2: Vec<u8> = [66u8, 67u8, 82u8, 80u8, 7u8, 0u8, 5u8, 6u8, 7u8, 8u8]
+    let gz2 = std.compress.gzip.compress(payload2.view_of())
+    let sentinel: Vec<u8> = [9u8, 8u8, 7u8]
+
+    assert mr_write_gzip_atomic_verified(root, runs, keep, gz1.view_of()).is_ok()
+    let keep1 = std.sys.Fs.read(keep)?
+    assert mr_test_bytes_eq(keep1.view_of(), gz1.view_of())
+
+    // Invalid gzip and traversal targets preserve the last committed archive.
+    let bad_gz: Vec<u8> = [0u8, 1u8, 2u8]
+    assert mr_write_gzip_atomic_verified(root, runs, keep, bad_gz.view_of()).is_err()
+    let keep_after_bad = std.sys.Fs.read(keep)?
+    assert mr_test_bytes_eq(keep_after_bad.view_of(), gz1.view_of())
+    assert mr_write_gzip_atomic_verified(root, runs, "/mr_safe_test/replays/arena/../keep.bcreplay", gz2.view_of()).is_err()
+    let keep_after_trav = std.sys.Fs.read(keep)?
+    assert mr_test_bytes_eq(keep_after_trav.view_of(), gz1.view_of())
+
+    // Pre-existing sibling `.partial` is never deleted while committing a new revision.
+    let foreign_partial = "/mr_safe_test/replays/arena/keep.bcreplay.partial"
+    std.sys.Fs.write(foreign_partial, xb_api.own_bytes(sentinel.view_of()))?
+    assert mr_write_gzip_atomic_verified(root, runs, keep, gz2.view_of()).is_ok()
+    let keep2 = std.sys.Fs.read(keep)?
+    assert mr_test_bytes_eq(keep2.view_of(), gz2.view_of())
+    assert std.sys.Fs.exists(foreign_partial)?
+    let fp_bytes = std.sys.Fs.read(foreign_partial)?
+    assert mr_test_bytes_eq(fp_bytes.view_of(), sentinel.view_of())
+
+    // Symlink or directory targets are rejected without modifying symlink targets.
+    std.sys.Fs.write(outside_target, xb_api.own_bytes(sentinel.view_of()))?
+    std.sys.Fs.make_dir_all(outside_dir)?
+    std.sys.Fs.make_dir_all(outside_root)?
+
+    let sym_file = "/mr_safe_test/replays/arena/sym.bcreplay"
+    std.sys.Fs.symlink(outside_target, sym_file)?
+    assert mr_write_gzip_atomic_verified(root, runs, sym_file, gz1.view_of()) == .Err("unsafe_target")
+    let out_bytes = std.sys.Fs.read(outside_target)?
+    assert mr_test_bytes_eq(out_bytes.view_of(), sentinel.view_of())
+
+    let dir_file = "/mr_safe_test/replays/arena/dir.bcreplay"
+    std.sys.Fs.make_dir_all(dir_file)?
+    assert mr_write_gzip_atomic_verified(root, runs, dir_file, gz1.view_of()) == .Err("unsafe_target")
+
+    let sym_mode_dir = "/mr_safe_test/replays/rec_a/sym_mode"
+    std.sys.Fs.make_dir_all("/mr_safe_test/replays/rec_a")?
+    std.sys.Fs.symlink(outside_dir, sym_mode_dir)?
+    assert mr_write_gzip_atomic_verified(root, sym_mode_dir, "$sym_mode_dir/blocked.bcreplay", gz1.view_of()) == .Err("unsafe_dir_target")
+    assert !std.sys.Fs.exists("$outside_dir/blocked.bcreplay")?
+
+    let sym_root = "/mr_safe_test/sym_root"
+    std.sys.Fs.symlink(outside_root, sym_root)?
+    assert mr_write_gzip_atomic_verified(sym_root, "$sym_root/arena", "$sym_root/arena/blocked.bcreplay", gz1.view_of()) == .Err("unsafe_root_target")
+
+    // Owned partial cleanup accepts absent paths, refuses unsafe targets, and deletes only owned files.
+    let res_runs = std.sys.Fs.resolve(runs)?
+    let keep_stat = std.sys.Fs.lstat(keep)?
+    assert mr_remove_owned_partial("$runs/missing.bcreplay.0.partial", keep_stat, res_runs, flavor).is_ok()
+    assert mr_remove_owned_partial(keep, keep_stat, res_runs, flavor) == .Err("unsafe_partial_path")
+    assert std.sys.Fs.exists(keep)?
+
+    let sym_partial = "$runs/sym.bcreplay.0.partial"
+    std.sys.Fs.symlink(outside_target, sym_partial)?
+    assert mr_remove_owned_partial(sym_partial, keep_stat, res_runs, flavor) == .Err("unsafe_partial_target")
+    assert std.sys.Fs.exists(outside_target)?
+
+    let dir_partial = "$runs/dir.bcreplay.0.partial"
+    std.sys.Fs.make_dir_all(dir_partial)?
+    assert mr_remove_owned_partial(dir_partial, keep_stat, res_runs, flavor) == .Err("unsafe_partial_target")
+    assert std.sys.Fs.exists(dir_partial)?
+
+    let owned_partial = "$runs/owned.bcreplay.0.partial"
+    std.sys.Fs.write(owned_partial, xb_api.own_bytes(sentinel.view_of()))?
+    let owned_stat = std.sys.Fs.lstat(owned_partial)?
+    assert mr_remove_owned_partial(owned_partial, owned_stat, res_runs, flavor).is_ok()
+    assert !std.sys.Fs.exists(owned_partial)?
+
+    // Flush surfaces target symlink refusal via error receipt instead of faking ok.
+    let cfg = ServerConfig.default()
+    cfg.generator_mode = .Vanilla
+    cfg.worldgen_profile = "vanilla"
+    cfg.world_seed = 99i64
+    cfg.replay_dir = xb_api.own_str(root)
+    let srv = ServerState.minimal(move cfg)
+    srv.level_dat.seed = 99i64
+    srv.ops_state.replay_dir = xb_api.own_str(root)
+    assert handle_plugin_rcon_command(mut srv, "xload rec_a sim://rec_a.so") == .Some("Loaded plugin rec_a from sim://rec_a.so")
+    match_record_action(
+        mut srv,
+        "rec_a",
+        .Begin { id: "blocked", worlds: ["world"], mode: "sym_mode", origin_x: 0, origin_z: 0, half_size: 32u16, meta_json: "" },
+    )
+    match_record_action(mut srv, "rec_a", .Finish { id: "blocked", meta_json: "" })
+    match_record_flush(mut srv)
+    assert srv.match_recorder.completed_count == 0u64
+    assert srv.match_recorder.failed_count == 1u64
+    assert mr_test_read_receipt(mut srv, "rec_a", "blocked") == "error:unsafe_dir_target"
+    assert !std.sys.Fs.exists("$outside_dir/blocked.bcreplay")?
+    srv.hot_plugins.close_all()
+}
+
+test "match recorder preserves committed archive rejects symlinks and restricts partial cleanup" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), HotLoader.MatchRecMock } {
+        mr_test_archive_safety_inner() catch { std.sys.IoError { .. } => { assert false } }
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "match recorder clears stale receipt on reuse and blocks conflicting pending begin" {
+    let cfg = ServerConfig.default()
+    cfg.generator_mode = .Vanilla
+    cfg.worldgen_profile = "vanilla"
+    cfg.world_seed = 777i64
+    cfg.replay_dir = "/mr_reuse/replays"
+    let srv = ServerState.minimal(move cfg)
+    srv.level_dat.seed = 777i64
+    srv.ops_state.replay_dir = "/mr_reuse/replays"
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), HotLoader.MatchRecMock } {
+        assert handle_plugin_rcon_command(mut srv, "xload rec_a sim://rec_a.so") == .Some("Loaded plugin rec_a from sim://rec_a.so")
+        assert handle_plugin_rcon_command(mut srv, "xload rec_b sim://rec_b.so") == .Some("Loaded plugin rec_b from sim://rec_b.so")
+
+        match_record_action(
+            mut srv,
+            "rec_a",
+            .Begin { id: "reuse-1", worlds: ["world"], mode: "arena", origin_x: 0, origin_z: 0, half_size: 32u16, meta_json: "" },
+        )
+        match_record_action(mut srv, "rec_a", .Finish { id: "reuse-1", meta_json: "" })
+        match_record_flush(mut srv)
+        assert mr_test_read_receipt(mut srv, "rec_a", "reuse-1") == "ok:rec_a/arena/reuse-1.bcreplay"
+
+        // Re-beginning the same ID clears the prior ok receipt until the new finish flushes.
+        match_record_action(
+            mut srv,
+            "rec_a",
+            .Begin { id: "reuse-1", worlds: ["world"], mode: "arena", origin_x: 0, origin_z: 0, half_size: 32u16, meta_json: "" },
+        )
+        assert mr_test_read_receipt(mut srv, "rec_a", "reuse-1") == "<unset>"
+        match_record_action(mut srv, "rec_a", .Finish { id: "reuse-1", meta_json: "" })
+        assert srv.match_recorder.pending_count() == 1u64
+
+        // Same-owner and cross-owner begins conflicting with pending finish fail without clobbering it.
+        match_record_action(
+            mut srv,
+            "rec_a",
+            .Begin { id: "reuse-1", worlds: ["world"], mode: "arena", origin_x: 0, origin_z: 0, half_size: 32u16, meta_json: "" },
+        )
+        assert !srv.match_recorder.is_active()
+        assert srv.match_recorder.pending_count() == 1u64
+        assert srv.match_recorder.failed_count == 1u64
+        assert mr_test_read_receipt(mut srv, "rec_a", "reuse-1") == "<unset>"
+
+        match_record_action(
+            mut srv,
+            "rec_b",
+            .Begin { id: "reuse-1", worlds: ["world"], mode: "arena", origin_x: 0, origin_z: 0, half_size: 32u16, meta_json: "" },
+        )
+        assert !srv.match_recorder.is_active()
+        assert mr_test_read_receipt(mut srv, "rec_b", "reuse-1") == "error:recorder_busy"
+        assert mr_test_read_receipt(mut srv, "rec_a", "reuse-1") == "<unset>"
+
+        match_record_flush(mut srv)
+        assert srv.match_recorder.completed_count == 2u64
+        assert mr_test_read_receipt(mut srv, "rec_a", "reuse-1") == "ok:rec_a/arena/reuse-1.bcreplay"
+        srv.hot_plugins.close_all()
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+priv fn mr_test_decode_archive(path: str) -> Option<xb_replay.BcReplayFile> needs { std.sys.Fs } {
+    try {
+        let gz = std.sys.Fs.read(path)?
+        let raw = std.compress.gzip.decompress(gz.view_of(), 8388608u64)?
+        .Some(xb_replay.bc_decode_raw(raw.view_of())?)
+    } catch {
+        _ => { assert false; .None },
+    }
+}
+
+test "match recorder aligns meta elapsed with recording ticks across accelerated game clock" {
+    let cfg = ServerConfig.default()
+    cfg.compression_threshold = -1
+    cfg.view_distance = 2u8
+    cfg.generator_mode = .Vanilla
+    cfg.worldgen_profile = "vanilla"
+    cfg.world_seed = 5150i64
+    cfg.replay_dir = "/mr_clock/replays"
+    let srv = ServerState.minimal(move cfg)
+    srv.level_dat.seed = 5150i64
+    srv.unix_millis = 1765000000000i64
+    srv.ops_state.replay_dir = "/mr_clock/replays"
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), HotLoader.MatchRecMock } {
+        assert handle_plugin_rcon_command(mut srv, "xload rec_a sim://rec_a.so") == .Some("Loaded plugin rec_a from sim://rec_a.so")
+        let alice = join_offline_player(mut srv, hub, "Alice")
+        let _ = test_drain_packets(hub, alice)
+
+        match_record_action(
+            mut srv,
+            "rec_a",
+            .Begin {
+                id: "clock-1",
+                worlds: ["world"],
+                mode: "uhc",
+                origin_x: 0,
+                origin_z: 0,
+                half_size: 128u16,
+                meta_json: "{\"kind\":\"uhc\",\"players\":1,\"elapsed_ms\":0}",
+            },
+        )
+        let step: u64 = 0u64
+        while step < 40u64 {
+            srv.tick += 1u64
+            match_record_tick(mut srv)
+            step += 1u64
+        }
+        match_record_action(
+            mut srv,
+            "rec_a",
+            .Finish {
+                id: "clock-1",
+                meta_json: "{\"kind\":\"uhc\",\"players\":1,\"elapsed_ms\":182000,\"match_elapsed_ms\":42000,\"nested\":{\"elapsed_ms\":999},\"note\":\"elapsed_ms:7\"}",
+            },
+        )
+        match_record_flush(mut srv)
+        assert mr_test_read_receipt(mut srv, "rec_a", "clock-1") == "ok:rec_a/uhc/clock-1.bcreplay"
+        let decoded_opt = mr_test_decode_archive("/mr_clock/replays/rec_a/uhc/clock-1.bcreplay")
+        assert decoded_opt.is_some()
+        if decoded_opt is .Some(decoded) {
+            assert decoded.header.duration_ticks == 40u32
+            assert decoded.header.started_at_ms == 1765000000000u64
+            assert decoded.meta_json == "{\"kind\":\"uhc\",\"players\":1,\"elapsed_ms\":2000,\"match_elapsed_ms\":42000,\"nested\":{\"elapsed_ms\":999},\"note\":\"elapsed_ms:7\"}"
+            assert decoded.poses.len() >= 2u64
+        }
+        xb_net.client_close(hub, alice)
+        srv.hot_plugins.close_all()
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "match recorder excludes spectators and resumes poses across dimension transfers" {
+    let cfg = ServerConfig.default()
+    cfg.compression_threshold = -1
+    cfg.view_distance = 2u8
+    cfg.generator_mode = .Vanilla
+    cfg.worldgen_profile = "vanilla"
+    cfg.world_seed = 6161i64
+    cfg.replay_dir = "/mr_dim/replays"
+    let srv = ServerState.minimal(move cfg)
+    srv.level_dat.seed = 6161i64
+    srv.unix_millis = 1765000001000i64
+    srv.ops_state.replay_dir = "/mr_dim/replays"
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), HotLoader.MatchRecMock } {
+        assert handle_plugin_rcon_command(mut srv, "xload rec_a sim://rec_a.so") == .Some("Loaded plugin rec_a from sim://rec_a.so")
+        let alice = join_offline_player(mut srv, hub, "Alice")
+        let _ = test_drain_packets(hub, alice)
+        let bob = join_offline_player(mut srv, hub, "Bob")
+        let _ = test_drain_packets(hub, bob)
+        let carol = join_offline_player(mut srv, hub, "Carol")
+        let _ = test_drain_packets(hub, carol)
+        if srv.sessions.remove(bob.raw) is .Some(s) {
+            s.vitals.gamemode = .Spectator
+            srv.sessions.insert(bob.raw, move s)
+        }
+        match_record_action(
+            mut srv,
+            "rec_a",
+            .Begin {
+                id: "dim-1",
+                worlds: ["world"],
+                mode: "uhc",
+                origin_x: 0,
+                origin_z: 0,
+                half_size: 128u16,
+                meta_json: "{\"kind\":\"uhc\",\"players\":1,\"roster\":[{\"name\":\"Alice\",\"color\":16733525,\"team\":\"T1\"}]}",
+            },
+        )
+
+        // Real dimension transfer Overworld -> Nether (filtered out of Overworld recording).
+        srv.stage10.player_dims.insert(alice.raw, .Nether)
+        if srv.sessions.remove(alice.raw) is .Some(s) {
+            s.x = 12.5
+            s.y = 70.0
+            s.z = -4.0
+            srv.sessions.insert(alice.raw, move s)
+        }
+        srv.tick += 1u64
+        match_record_tick(mut srv)
+
+        // Live role marker excludes the participant while retaining its roster slot.
+        match_record_action(
+            mut srv,
+            "rec_a",
+            .Marker { id: "dim-1", kind: "participant.spectator", label: "alice" },
+        )
+        srv.tick += 1u64
+        match_record_tick(mut srv)
+
+        // Reactivation and a late participant resume sampling; Alice returns to Overworld.
+        srv.stage10.player_dims.insert(alice.raw, .Overworld)
+        if srv.sessions.remove(alice.raw) is .Some(s) {
+            s.x = 32.0
+            s.y = 70.0
+            s.z = 8.0
+            srv.sessions.insert(alice.raw, move s)
+        }
+        match_record_action(
+            mut srv,
+            "rec_a",
+            .Marker { id: "dim-1", kind: "participant.active", label: "alice" },
+        )
+        match_record_action(
+            mut srv,
+            "rec_a",
+            .Marker { id: "dim-1", kind: "participant.active", label: "carol" },
+        )
+        srv.tick += 1u64
+        match_record_tick(mut srv)
+
+        // A spectator box leaves spectator mode and joins via the same generic role signal.
+        if srv.sessions.remove(bob.raw) is .Some(s) {
+            s.vitals.gamemode = .Survival
+            s.x = -4.0
+            s.y = 70.0
+            s.z = 4.0
+            srv.sessions.insert(bob.raw, move s)
+        }
+        match_record_action(
+            mut srv,
+            "rec_a",
+            .Marker { id: "dim-1", kind: "participant.active", label: "bob" },
+        )
+        srv.tick += 1u64
+        match_record_tick(mut srv)
+
+        match_record_action(mut srv, "rec_a", .Finish { id: "dim-1", meta_json: "{\"kind\":\"uhc\",\"players\":3}" })
+        match_record_flush(mut srv)
+        assert mr_test_read_receipt(mut srv, "rec_a", "dim-1") == "ok:rec_a/uhc/dim-1.bcreplay"
+        let decoded_opt = mr_test_decode_archive("/mr_dim/replays/rec_a/uhc/dim-1.bcreplay")
+        assert decoded_opt.is_some()
+        if decoded_opt is .Some(decoded) {
+            assert decoded.header.duration_ticks == 4u32
+            assert decoded.header.roster.len() == 3u64
+            let alice_slot = -1i32
+            let bob_slot = -1i32
+            let carol_slot = -1i32
+            for i in 0u64..decoded.header.roster.len() {
+                let rname = decoded.header.roster[i].name
+                let rslot = decoded.header.roster[i].slot
+                if rname == "Alice" { alice_slot = rslot.to_i32() }
+                else if rname == "Bob" { bob_slot = rslot.to_i32() }
+                else if rname == "Carol" { carol_slot = rslot.to_i32() }
+            }
+            assert alice_slot >= 0i32 && bob_slot >= 0i32 && carol_slot >= 0i32
+            let alice_dims: Vec<u8> = []
+            let alice_ticks: Vec<u32> = []
+            let alice_react_x: f32 = -1.0f32
+            let bob_poses: u64 = 0u64
+            let bob_first_tick: u32 = 99u32
+            let carol_poses: u64 = 0u64
+            let carol_first_tick: i64 = -1i64
+            let spectator_flagged: u64 = 0u64
+            for i in 0u64..decoded.poses.len() {
+                let pflags = decoded.poses[i].flags
+                let pslot = decoded.poses[i].slot
+                let ptick = decoded.poses[i].tick
+                if (pflags & MR_POSE_SPECTATOR) != 0u16 {
+                    spectator_flagged += 1u64
+                }
+                if pslot == alice_slot.to_u16() {
+                    let dim = ((pflags & MR_POSE_DIM_MASK) >> MR_POSE_DIM_SHIFT).to_u8()
+                    alice_dims.push(dim)
+                    alice_ticks.push(ptick)
+                    if ptick >= 3u32 { alice_react_x = decoded.poses[i].x }
+                } else if pslot == bob_slot.to_u16() {
+                    bob_poses += 1u64
+                    if ptick < bob_first_tick { bob_first_tick = ptick }
+                } else if pslot == carol_slot.to_u16() {
+                    carol_poses += 1u64
+                    if carol_first_tick < 0i64 { carol_first_tick = ptick.to_i64() }
+                }
+            }
+            assert spectator_flagged == 0u64
+            assert alice_dims.len() == 3u64
+            assert alice_dims[0u64] == 0u8
+            assert alice_dims[1u64] == 0u8
+            assert alice_dims[2u64] == 0u8
+            assert !alice_ticks.contains(1u32)
+            assert !alice_ticks.contains(2u32)
+            assert alice_react_x == 32.0f32
+            assert carol_poses == 2u64 && carol_first_tick == 3i64
+            assert bob_poses == 1u64 && bob_first_tick == 4u32
+        }
+        xb_net.client_close(hub, alice)
+        xb_net.client_close(hub, bob)
+        xb_net.client_close(hub, carol)
+        srv.hot_plugins.close_all()
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "match recorder runs concurrent same and different worlds preserves duplicates and filters events" {
+    let cfg = ServerConfig.default()
+    cfg.compression_threshold = -1
+    cfg.view_distance = 2u8
+    cfg.generator_mode = .Vanilla
+    cfg.worldgen_profile = "vanilla"
+    cfg.world_seed = 8080i64
+    cfg.replay_dir = "/mr_conc/replays"
+    let srv = ServerState.minimal(move cfg)
+    srv.level_dat.seed = 8080i64
+    srv.ops_state.replay_dir = "/mr_conc/replays"
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), HotLoader.MatchRecMock } {
+        assert handle_plugin_rcon_command(mut srv, "xload rec_a sim://rec_a.so") == .Some("Loaded plugin rec_a from sim://rec_a.so")
+        assert handle_plugin_rcon_command(mut srv, "xload rec_b sim://rec_b.so") == .Some("Loaded plugin rec_b from sim://rec_b.so")
+
+        let alice = join_offline_player(mut srv, hub, "Alice")
+        let _ = test_drain_packets(hub, alice)
+        let bob = join_offline_player(mut srv, hub, "Bob")
+        let _ = test_drain_packets(hub, bob)
+        srv.stage10.player_dims.insert(bob.raw, .Nether)
+        let n_cp = xb_math.ChunkPos.new(0, 0)
+        srv.stage10.nether_world.insert_chunk(xb_world_core.ChunkColumn.empty(
+            n_cp,
+            S10_NETHER_MIN_Y,
+            S10_NETHER_SECTIONS,
+            srv.stage10.nether_wastes_biome_id,
+        ))
+        let _ = srv.stage10.nether_world.set_block(xb_math.BlockPos.new(2, 64, 2), DEFAULT_STONE_STATE_ID)
+
+        // Two concurrent recordings in the same world (different owners/ids) plus one in the Nether.
+        match_record_action(
+            mut srv,
+            "rec_a",
+            .Begin { id: "ow-1", worlds: ["world"], mode: "uhc", origin_x: 0, origin_z: 0, half_size: 64u16, meta_json: "" },
+        )
+        match_record_action(
+            mut srv,
+            "rec_a",
+            .Begin { id: "ow-2", worlds: ["world"], mode: "uhc", origin_x: 0, origin_z: 0, half_size: 64u16, meta_json: "" },
+        )
+        match_record_action(
+            mut srv,
+            "rec_b",
+            .Begin { id: "nether-1", worlds: ["the_nether"], mode: "pve", origin_x: 0, origin_z: 0, half_size: 64u16, meta_json: "" },
+        )
+        assert srv.match_recorder.active_count() == 3u64
+        assert srv.match_recorder.has_active("rec_a", "ow-1")
+        assert srv.match_recorder.has_active("rec_a", "ow-2")
+        assert srv.match_recorder.has_active("rec_b", "nether-1")
+
+        // Duplicate active owner/id across worlds is explicitly rejected and preserves original.
+        match_record_action(
+            mut srv,
+            "rec_a",
+            .Begin { id: "ow-1", worlds: ["the_nether"], mode: "pve", origin_x: 0, origin_z: 0, half_size: 64u16, meta_json: "" },
+        )
+        assert srv.match_recorder.active_count() == 3u64
+        assert srv.match_recorder.discarded_count == 0u64
+        assert srv.match_recorder.failed_count == 1u64
+        assert mr_test_read_receipt(mut srv, "rec_a", "ow-1") == "error:replay_active"
+
+        // Sample tick + direct block delta per world.
+        srv.tick += 1u64
+        match_record_tick(mut srv)
+        match_record_block_delta(mut srv, 0u8, 1, 64, 1, 1u32, 2u32)
+        match_record_block_delta(mut srv, 1u8, 2, 64, 2, 3u32, 4u32)
+        match_record_action(mut srv, "rec_a", .Marker { id: "ow-1", kind: "tag", label: "only-ow1" })
+
+        // Unknown world fails explicitly without touching existing recordings.
+        match_record_action(
+            mut srv,
+            "rec_b",
+            .Begin { id: "bad-w", worlds: ["no_such_world"], mode: "pve", origin_x: 0, origin_z: 0, half_size: 64u16, meta_json: "" },
+        )
+        assert mr_test_read_receipt(mut srv, "rec_b", "bad-w") == "error:unknown_world"
+        assert srv.match_recorder.active_count() == 3u64
+
+        // Finish all three recordings and flush.
+        match_record_action(mut srv, "rec_a", .Finish { id: "ow-1", meta_json: "" })
+        match_record_action(mut srv, "rec_a", .Finish { id: "ow-2", meta_json: "" })
+        match_record_action(mut srv, "rec_b", .Finish { id: "nether-1", meta_json: "" })
+        assert srv.match_recorder.active_count() == 0u64
+        match_record_flush(mut srv)
+
+        assert mr_test_read_receipt(mut srv, "rec_a", "ow-1") == "ok:rec_a/uhc/ow-1.bcreplay"
+        assert mr_test_read_receipt(mut srv, "rec_a", "ow-2") == "ok:rec_a/uhc/ow-2.bcreplay"
+        assert mr_test_read_receipt(mut srv, "rec_b", "nether-1") == "ok:rec_b/pve/nether-1.bcreplay"
+
+        let ow1 = mr_test_decode_archive("/mr_conc/replays/rec_a/uhc/ow-1.bcreplay")
+        if ow1 is .Some(d) {
+            assert d.header.roster.len() == 1u64
+            assert d.header.roster[0u64].name == "Alice"
+            assert d.deltas.len() == 1u64 && d.deltas[0u64].dim == 0u8
+            assert d.markers.len() == 1u64 && d.markers[0u64].label == "only-ow1"
+        } else {
+            assert false
+        }
+        let ow2 = mr_test_decode_archive("/mr_conc/replays/rec_a/uhc/ow-2.bcreplay")
+        if ow2 is .Some(d) {
+            assert d.header.roster.len() == 1u64
+            assert d.header.roster[0u64].name == "Alice"
+            assert d.deltas.len() == 1u64 && d.deltas[0u64].dim == 0u8
+            assert d.markers.is_empty()
+        } else {
+            assert false
+        }
+        let n1 = mr_test_decode_archive("/mr_conc/replays/rec_b/pve/nether-1.bcreplay")
+        if n1 is .Some(d) {
+            assert d.header.roster.len() == 1u64
+            assert d.header.roster[0u64].name == "Bob"
+            assert d.deltas.len() == 1u64 && d.deltas[0u64].dim == 1u8
+            assert d.markers.is_empty()
+            assert d.embedded_arena.is_some()
+            if d.embedded_arena is .Some(arena) {
+                assert arena.chunks.len() == 1u64
+                assert arena.chunks[0u64].dim == 1u8
+            }
+        } else {
+            assert false
+        }
+
+        xb_net.client_close(hub, alice)
+        xb_net.client_close(hub, bob)
+        srv.hot_plugins.close_all()
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "match recorder enforces owner safe delete and rejects traversal active and symlink targets" {
+    let cfg = ServerConfig.default()
+    cfg.generator_mode = .Vanilla
+    cfg.worldgen_profile = "vanilla"
+    cfg.world_seed = 9090i64
+    cfg.replay_dir = "/mr_del/replays"
+    let srv = ServerState.minimal(move cfg)
+    srv.level_dat.seed = 9090i64
+    srv.ops_state.replay_dir = "/mr_del/replays"
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), HotLoader.MatchRecMock } {
+        assert handle_plugin_rcon_command(mut srv, "xload rec_a sim://rec_a.so") == .Some("Loaded plugin rec_a from sim://rec_a.so")
+        assert handle_plugin_rcon_command(mut srv, "xload rec_b sim://rec_b.so") == .Some("Loaded plugin rec_b from sim://rec_b.so")
+
+        match_record_action(
+            mut srv,
+            "rec_a",
+            .Begin { id: "del-1", worlds: ["world"], mode: "arena", origin_x: 0, origin_z: 0, half_size: 32u16, meta_json: "" },
+        )
+        // Deleting while active fails explicitly.
+        match_record_action(mut srv, "rec_a", .Delete { id: "del-1" })
+        assert mr_test_read_receipt(mut srv, "rec_a", "del-1") == "error:replay_active"
+        assert srv.match_recorder.has_active("rec_a", "del-1")
+
+        match_record_action(mut srv, "rec_a", .Finish { id: "del-1", meta_json: "" })
+        // Deleting while pending finish fails explicitly.
+        match_record_action(mut srv, "rec_a", .Delete { id: "del-1" })
+        assert mr_test_read_receipt(mut srv, "rec_a", "del-1") == "error:replay_pending"
+        match_record_flush(mut srv)
+        assert mr_test_read_receipt(mut srv, "rec_a", "del-1") == "ok:rec_a/arena/del-1.bcreplay"
+
+        // Traversal delete rejected.
+        let prev_fail = srv.match_recorder.failed_count
+        match_record_action(mut srv, "rec_a", .Delete { id: "../del-1" })
+        assert srv.match_recorder.failed_count == prev_fail + 1u64
+
+        // Foreign owner cannot delete rec_a's replay (scoped to rec_b's dir).
+        match_record_action(mut srv, "rec_b", .Delete { id: "del-1" })
+        match_record_flush(mut srv)
+        assert mr_test_read_receipt(mut srv, "rec_b", "del-1") == "error:not_found"
+        assert (try { std.sys.Fs.exists("/mr_del/replays/rec_a/arena/del-1.bcreplay")? } catch { _ => { assert false; false } })
+
+        // Symlink target is refused without deleting the target outside root.
+        let outside = "/mr_del/outside_keep.bcreplay"
+        let sentinel: Vec<u8> = [1u8, 2u8, 3u8]
+        try {
+            std.sys.Fs.write(outside, xb_api.own_bytes(sentinel.view_of()))?
+            std.sys.Fs.symlink(outside, "/mr_del/replays/rec_a/arena/sym-del.bcreplay")?
+        } catch {
+            std.sys.IoError { .. } => { assert false },
+        }
+        match_record_action(mut srv, "rec_a", .Delete { id: "sym-del" })
+        match_record_flush(mut srv)
+        assert mr_test_read_receipt(mut srv, "rec_a", "sym-del") == "error:unsafe_target"
+        assert (try { std.sys.Fs.exists(outside)? } catch { _ => { assert false; false } })
+
+        // Ambiguous same id in two mode dirs under the same owner fails before mutation.
+        try {
+            std.sys.Fs.make_dir_all("/mr_del/replays/rec_a/other")?
+            std.sys.Fs.write("/mr_del/replays/rec_a/arena/dup-del.bcreplay", xb_api.own_bytes(sentinel.view_of()))?
+            std.sys.Fs.write("/mr_del/replays/rec_a/other/dup-del.bcreplay", xb_api.own_bytes(sentinel.view_of()))?
+        } catch {
+            std.sys.IoError { .. } => { assert false },
+        }
+        match_record_action(mut srv, "rec_a", .Delete { id: "dup-del" })
+        match_record_flush(mut srv)
+        assert mr_test_read_receipt(mut srv, "rec_a", "dup-del") == "error:ambiguous_replay"
+        assert (try { std.sys.Fs.exists("/mr_del/replays/rec_a/arena/dup-del.bcreplay")? } catch { _ => { assert false; false } })
+        assert (try { std.sys.Fs.exists("/mr_del/replays/rec_a/other/dup-del.bcreplay")? } catch { _ => { assert false; false } })
+
+        // Missing file reports error:not_found.
+        match_record_action(mut srv, "rec_a", .Delete { id: "missing-1" })
+        match_record_flush(mut srv)
+        assert mr_test_read_receipt(mut srv, "rec_a", "missing-1") == "error:not_found"
+
+        // Owner delete removes file and emits deleted:<rel_path>.
+        match_record_action(mut srv, "rec_a", .Delete { id: "del-1" })
+        match_record_flush(mut srv)
+        assert mr_test_read_receipt(mut srv, "rec_a", "del-1") == "deleted:rec_a/arena/del-1.bcreplay"
+        assert srv.match_recorder.deleted_count == 1u64
+        assert !(try { std.sys.Fs.exists("/mr_del/replays/rec_a/arena/del-1.bcreplay")? } catch { _ => { assert false; false } })
+
+        // Cold restart: fresh ServerState keeps persistent owner isolation.
+        match_record_action(
+            mut srv,
+            "rec_a",
+            .Begin { id: "restart-1", worlds: ["world"], mode: "arena", origin_x: 0, origin_z: 0, half_size: 32u16, meta_json: "" },
+        )
+        match_record_action(mut srv, "rec_a", .Finish { id: "restart-1", meta_json: "" })
+        match_record_flush(mut srv)
+        assert mr_test_read_receipt(mut srv, "rec_a", "restart-1") == "ok:rec_a/arena/restart-1.bcreplay"
+        srv.hot_plugins.close_all()
+
+        let cfg2 = ServerConfig.default()
+        cfg2.generator_mode = .Vanilla
+        cfg2.worldgen_profile = "vanilla"
+        cfg2.world_seed = 9090i64
+        cfg2.replay_dir = "/mr_del/replays"
+        let srv2 = ServerState.minimal(move cfg2)
+        srv2.level_dat.seed = 9090i64
+        srv2.ops_state.replay_dir = "/mr_del/replays"
+        assert handle_plugin_rcon_command(mut srv2, "xload rec_a sim://rec_a.so") == .Some("Loaded plugin rec_a from sim://rec_a.so")
+        assert handle_plugin_rcon_command(mut srv2, "xload rec_b sim://rec_b.so") == .Some("Loaded plugin rec_b from sim://rec_b.so")
+
+        match_record_action(mut srv2, "rec_b", .Delete { id: "restart-1" })
+        match_record_flush(mut srv2)
+        assert mr_test_read_receipt(mut srv2, "rec_b", "restart-1") == "error:not_found"
+        assert (try { std.sys.Fs.exists("/mr_del/replays/rec_a/arena/restart-1.bcreplay")? } catch { _ => { assert false; false } })
+
+        match_record_action(mut srv2, "rec_a", .Delete { id: "restart-1" })
+        match_record_flush(mut srv2)
+        assert mr_test_read_receipt(mut srv2, "rec_a", "restart-1") == "deleted:rec_a/arena/restart-1.bcreplay"
+        assert !(try { std.sys.Fs.exists("/mr_del/replays/rec_a/arena/restart-1.bcreplay")? } catch { _ => { assert false; false } })
+        srv2.hot_plugins.close_all()
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "match recorder records ordered multi world journey excludes lobby and preserves per sample dims" {
+    let cfg = ServerConfig.default()
+    cfg.compression_threshold = -1
+    cfg.view_distance = 2u8
+    cfg.generator_mode = .Vanilla
+    cfg.worldgen_profile = "vanilla"
+    cfg.world_seed = 4455i64
+    cfg.replay_dir = "/mr_multi/replays"
+    let srv = ServerState.minimal(move cfg)
+    srv.level_dat.seed = 4455i64
+    srv.ops_state.replay_dir = "/mr_multi/replays"
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), HotLoader.MatchRecMock } {
+        assert handle_plugin_rcon_command(mut srv, "xload rec_a sim://rec_a.so") == .Some("Loaded plugin rec_a from sim://rec_a.so")
+        assert managed_create(mut srv, "lobby", "overworld", "flat", 123i64)
+        assert managed_create(mut srv, "arena_ow", "overworld", "flat", 456i64)
+        let .Some(lobby_dim) = ap_resolve_world(srv, "lobby") else {
+            assert false
+            return
+        }
+
+        // Lobby-only recording fails cleanly.
+        match_record_action(
+            mut srv,
+            "rec_a",
+            .Begin { id: "lobby-only", worlds: ["lobby"], mode: "uhc", origin_x: 0, origin_z: 0, half_size: 64u16, meta_json: "" },
+        )
+        assert !srv.match_recorder.is_active()
+        assert mr_test_read_receipt(mut srv, "rec_a", "lobby-only") == "error:invalid_world"
+
+        // Ambiguous dimension slot mapping is rejected explicitly.
+        match_record_action(
+            mut srv,
+            "rec_a",
+            .Begin { id: "dup-dim", worlds: ["world", "arena_ow"], mode: "uhc", origin_x: 0, origin_z: 0, half_size: 64u16, meta_json: "" },
+        )
+        assert !srv.match_recorder.is_active()
+        assert mr_test_read_receipt(mut srv, "rec_a", "dup-dim") == "error:dimension_conflict"
+
+        // Prepare resident chunks in Nether and End.
+        let n_cp = xb_math.ChunkPos.new(0, 0)
+        srv.stage10.nether_world.insert_chunk(xb_world_core.ChunkColumn.empty(
+            n_cp,
+            S10_NETHER_MIN_Y,
+            S10_NETHER_SECTIONS,
+            srv.stage10.nether_wastes_biome_id,
+        ))
+        let _ = srv.stage10.nether_world.set_block(xb_math.BlockPos.new(2, 64, 2), DEFAULT_STONE_STATE_ID)
+        let e_cp = xb_math.ChunkPos.new(0, 0)
+        srv.stage10.end_world.insert_chunk(xb_world_core.ChunkColumn.empty(
+            e_cp,
+            S10_END_MIN_Y,
+            S10_END_SECTIONS,
+            srv.stage10.the_end_biome_id,
+        ))
+        let _ = srv.stage10.end_world.set_block(xb_math.BlockPos.new(3, 64, 3), DEFAULT_DIRT_STATE_ID)
+
+        let alice = join_offline_player(mut srv, hub, "Alice")
+        let _ = test_drain_packets(hub, alice)
+
+        match_record_action(
+            mut srv,
+            "rec_a",
+            .Begin {
+                id: "multi-1",
+                worlds: ["world", "lobby", "the_nether", "the_end"],
+                mode: "uhc",
+                origin_x: 0,
+                origin_z: 0,
+                half_size: 64u16,
+                meta_json: "",
+            },
+        )
+        assert srv.match_recorder.active_count() == 1u64
+        let aw = srv.match_recorder.active_worlds()
+        assert aw.len() == 3u64
+        assert aw[0u64] == "minecraft:overworld"
+        assert aw[1u64] == "minecraft:the_nether"
+        assert aw[2u64] == "minecraft:the_end"
+
+        // Overworld -> Lobby (excluded) -> Nether -> End -> Overworld.
+        srv.stage10.player_dims.insert(alice.raw, lobby_dim)
+        srv.tick += 1u64
+        match_record_tick(mut srv)
+
+        srv.stage10.player_dims.insert(alice.raw, .Nether)
+        srv.tick += 1u64
+        match_record_tick(mut srv)
+        match_record_block_delta(mut srv, 1u8, 2, 64, 2, 1u32, 2u32)
+        match_record_death(mut srv, alice.raw, 0u64, 1u8, 4.0, 64.0, 4.0)
+
+        srv.stage10.player_dims.insert(alice.raw, .TheEnd)
+        srv.tick += 1u64
+        match_record_tick(mut srv)
+        match_record_block_delta(mut srv, 2u8, 3, 64, 3, 3u32, 4u32)
+
+        srv.stage10.player_dims.insert(alice.raw, .Overworld)
+        srv.tick += 1u64
+        match_record_tick(mut srv)
+        match_record_block_delta(mut srv, 0u8, 1, 64, 1, 5u32, 6u32)
+
+        match_record_action(mut srv, "rec_a", .Finish { id: "multi-1", meta_json: "" })
+        match_record_flush(mut srv)
+        assert mr_test_read_receipt(mut srv, "rec_a", "multi-1") == "ok:rec_a/uhc/multi-1.bcreplay"
+
+        let decoded_opt = mr_test_decode_archive("/mr_multi/replays/rec_a/uhc/multi-1.bcreplay")
+        assert decoded_opt.is_some()
+        if decoded_opt is .Some(d) {
+            let dims: Vec<u8> = []
+            for i in 0u64..d.poses.len() {
+                dims.push(((d.poses[i].flags & MR_POSE_DIM_MASK) >> MR_POSE_DIM_SHIFT).to_u8())
+            }
+            assert dims.len() == 4u64
+            assert dims[0u64] == 0u8
+            assert dims[1u64] == 1u8
+            assert dims[2u64] == 2u8
+            assert dims[3u64] == 0u8
+
+            assert d.deltas.len() == 3u64
+            assert d.deltas[0u64].dim == 1u8
+            assert d.deltas[1u64].dim == 2u8
+            assert d.deltas[2u64].dim == 0u8
+
+            let saw_nether_death = false
+            for i in 0u64..d.events.len() {
+                if d.events[i] is .Death { dim, .. } && dim == 1u8 {
+                    saw_nether_death = true
+                }
+            }
+            assert saw_nether_death
+
+            assert d.embedded_arena.is_some()
+            if d.embedded_arena is .Some(arena) {
+                let has_ow = false
+                let has_ne = false
+                let has_en = false
+                let has_lb = false
+                for i in 0u64..arena.chunks.len() {
+                    let cd = arena.chunks[i].dim
+                    if cd == 0u8 { has_ow = true }
+                    else if cd == 1u8 { has_ne = true }
+                    else if cd == 2u8 { has_en = true }
+                    else if cd == 3u8 { has_lb = true }
+                }
+                assert has_ow && has_ne && has_en && !has_lb
+            }
+        }
+        xb_net.client_close(hub, alice)
+        srv.hot_plugins.close_all()
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "match recorder reports explicit archive gap on incomplete terrain at 8192 chunk cap" {
+    assert MR_MAX_ARENA_CHUNKS == 8192u64
+    let cfg = ServerConfig.default()
+    cfg.generator_mode = .Flat
+    cfg.worldgen_profile = "flat"
+    cfg.replay_dir = "/mr_gap/replays"
+    let srv = ServerState.minimal(move cfg)
+    srv.ops_state.replay_dir = "/mr_gap/replays"
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), HotLoader.MatchRecMock } {
+        assert handle_plugin_rcon_command(mut srv, "xload rec_a sim://rec_a.so") == .Some("Loaded plugin rec_a from sim://rec_a.so")
+        match_record_action(
+            mut srv,
+            "rec_a",
+            .Begin { id: "gap-1", worlds: ["world"], mode: "arena", origin_x: 0, origin_z: 0, half_size: 32u16, meta_json: "" },
+        )
+        if srv.match_recorder.active.get_view(0u64) is .Some(_) {
+            if mr_take_active_at(mut srv, 0u64) is .Some(rec) {
+                rec.arena_incomplete = true
+                rec.arena_dropped_chunks = 3u64
+                srv.match_recorder.active.push(move rec)
+            }
+        }
+        match_record_action(mut srv, "rec_a", .Finish { id: "gap-1", meta_json: "" })
+        match_record_flush(mut srv)
+        assert mr_test_read_receipt(mut srv, "rec_a", "gap-1") == "ok:rec_a/arena/gap-1.bcreplay"
+
+        let decoded_opt = mr_test_decode_archive("/mr_gap/replays/rec_a/arena/gap-1.bcreplay")
+        assert decoded_opt.is_some()
+        if decoded_opt is .Some(d) {
+            let saw_gap = false
+            for i in 0u64..d.markers.len() {
+                if d.markers[i].kind == "archive.gap"
+                    && d.markers[i].label.contains("incomplete terrain:")
+                    && d.markers[i].label.contains("dropped=3")
+                    && d.markers[i].label.contains("cap=8192")
+                {
+                    saw_gap = true
+                }
+            }
+            assert saw_gap
+        }
+        srv.hot_plugins.close_all()
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}

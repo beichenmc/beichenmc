@@ -1,0 +1,229 @@
+namespace xb_server
+
+priv fn rpl_test_setup_server() -> (bool, ServerState) {
+    let srv = ServerState.minimal(ServerConfig.default())
+    let items_json = """
+    {"items":[{"id":0,"name":"minecraft:air","class":"AirItem","max_stack_size":64,"components":"{}"},{"id":1,"name":"minecraft:stone","class":"BlockItem","max_stack_size":64,"components":"{}"},{"id":2,"name":"minecraft:apple","class":"Item","max_stack_size":64,"components":"{}"}]}
+    """
+    let ireg_opt: Option<xb_data.ItemRegistry> = try {
+        .Some(xb_data.ItemRegistry.parse(std.bytes.of_str(items_json).view_of(), "mem:rpl_items.json")?)
+    } catch {
+        err => { let _ = err; .None },
+    }
+    let .Some(ireg) = move ireg_opt else { return (false, move srv) }
+    srv.item_components = load_item_components(ireg)
+    srv.item_registry = .Some(move ireg)
+    (true, move srv)
+}
+
+priv fn rpl_test_insert_table(mut srv: ServerState, table_id: str, json: str) -> bool {
+    let bytes = std.bytes.of_str(json)
+    if xb_loot.parse_loot_table_json(table_id, bytes.view_of()) is .Some(table) {
+        srv.stage7.loot_reg.insert(move table)
+        true
+    } else {
+        false
+    }
+}
+
+priv fn rpl_test_count_item(s: Session, item_id: u32) -> u64 {
+    let total: u64 = 0u64
+    for i in 0u64..s.inventory.slots.len() {
+        let st = s.inventory.slots[i]
+        if !xb_menu.is_empty(st) && st.item_id == item_id {
+            total += st.count.to_u64()
+        }
+    }
+    total
+}
+
+priv fn rpl_test_fill_inventory(mut s: Session, item_id: u32, count: u8, max_stack: u8) {
+    for i in xb_menu.SLOT_MAIN_START..=xb_menu.SLOT_MAIN_END {
+        s.inventory.slots[i] = xb_menu.ItemStack.new(item_id, count, max_stack)
+    }
+    for i in xb_menu.SLOT_HOTBAR_START..=xb_menu.SLOT_HOTBAR_END {
+        s.inventory.slots[i] = xb_menu.ItemStack.new(item_id, count, max_stack)
+    }
+}
+
+priv fn rpl_test_ground_sum(srv: ServerState, start_eid: i32, end_eid: i32, item_id: u32) -> u64 {
+    let total: u64 = 0u64
+    for eid in start_eid..end_eid {
+        if srv.ground_stacks.get_view(eid) is .Some(st) {
+            if !xb_menu.is_empty(st) && st.item_id == item_id {
+                total += st.count.to_u64()
+            }
+        }
+    }
+    total
+}
+
+test "dispatch_roll_player_loot_action grants real items with one batched inventory sync" {
+    let (ok, srv) = rpl_test_setup_server()
+    assert ok
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let layer = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(layer), xb_plugins.HotLoader.Noop } {
+        let (conn, _) = op_test_attach_player(mut srv, hub, "127.0.0.1:44101", "Alice", 17, 0u8)
+        let bundle_json = "{\"pools\":[{\"rolls\":2,\"entries\":[{\"type\":\"minecraft:item\",\"name\":\"minecraft:stone\"}]},{\"rolls\":1,\"entries\":[{\"type\":\"minecraft:item\",\"name\":\"minecraft:apple\"}]}]}"
+        assert rpl_test_insert_table(mut srv, "test:bundle", bundle_json)
+        assert rpl_test_insert_table(mut srv, "test:empty", "{\"pools\":[]}")
+        let _ = test_drain_packets(hub, conn)
+
+        let res = dispatch_roll_player_loot_action(mut srv, "alpha", 1u64, conn.raw, "test:bundle", 3u32)
+        assert res == .Ok(9u64)
+        let pkts = test_drain_packets(hub, conn)
+        assert test_count_pkt(pkts.view_of(), xb_proto.PLAY_CB_CONTAINER_SET_CONTENT) == 1u64
+        if srv.sessions.get_view(conn.raw) is .Some(s) {
+            assert rpl_test_count_item(s, 1u32) == 6u64
+            assert rpl_test_count_item(s, 2u32) == 3u64
+        } else {
+            assert false
+        }
+
+        let empty_res = dispatch_roll_player_loot_action(mut srv, "alpha", 2u64, conn.raw, "test:empty", 2u32)
+        assert empty_res == .Ok(0u64)
+        assert test_count_pkt(test_drain_packets(hub, conn).view_of(), xb_proto.PLAY_CB_CONTAINER_SET_CONTENT) == 0u64
+    }
+    std.sync.Shared.release_mutex(move layer)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "dispatch_roll_player_loot_action drops overflow and splits partial inventory grants" {
+    let (ok, srv) = rpl_test_setup_server()
+    assert ok
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let layer = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(layer), xb_plugins.HotLoader.Noop } {
+        let (conn, _) = op_test_attach_player(mut srv, hub, "127.0.0.1:44102", "Bob", 18, 0u8)
+        assert rpl_test_insert_table(mut srv, "test:apple", "{\"pools\":[{\"rolls\":2,\"entries\":[{\"type\":\"minecraft:item\",\"name\":\"minecraft:apple\"}]}]}")
+        assert rpl_test_insert_table(mut srv, "test:stone", """
+        {"pools":[{"rolls":1,"entries":[{"type":"minecraft:item","name":"minecraft:stone","modifier":{"type":"minecraft:set_count","count":3}}]}]}
+        """)
+        if srv.sessions.remove(conn.raw) is .Some(s) {
+            rpl_test_fill_inventory(mut s, 1u32, 64u8, 64u8)
+            srv.sessions.insert(conn.raw, move s)
+        } else {
+            assert false
+        }
+        let _ = test_drain_packets(hub, conn)
+
+        // Full inventory: all 4 apples spawn as ground drops with zero inventory sync packets.
+        let eid0 = srv.next_entity_id
+        let full_res = dispatch_roll_player_loot_action(mut srv, "alpha", 3u64, conn.raw, "test:apple", 2u32)
+        let eid1 = srv.next_entity_id
+        assert full_res == .Ok(4u64)
+        assert rpl_test_ground_sum(srv, eid0, eid1, 2u32) == 4u64
+        assert test_count_pkt(test_drain_packets(hub, conn).view_of(), xb_proto.PLAY_CB_CONTAINER_SET_CONTENT) == 0u64
+
+        // Leave room for exactly 1 stone: 1 granted into inventory, 2 dropped on the ground, 1 sync packet.
+        if srv.sessions.remove(conn.raw) is .Some(s) {
+            s.inventory.slots[xb_menu.SLOT_HOTBAR_START] = xb_menu.ItemStack.new(1u32, 63u8, 64u8)
+            srv.sessions.insert(conn.raw, move s)
+        } else {
+            assert false
+        }
+        let eid2 = srv.next_entity_id
+        let split_res = dispatch_roll_player_loot_action(mut srv, "alpha", 4u64, conn.raw, "test:stone", 1u32)
+        let eid3 = srv.next_entity_id
+        assert split_res == .Ok(3u64)
+        assert rpl_test_ground_sum(srv, eid2, eid3, 1u32) == 2u64
+        assert test_count_pkt(test_drain_packets(hub, conn).view_of(), xb_proto.PLAY_CB_CONTAINER_SET_CONTENT) == 1u64
+        if srv.sessions.get_view(conn.raw) is .Some(s) {
+            assert s.inventory.slots[xb_menu.SLOT_HOTBAR_START].count == 64u8
+        } else {
+            assert false
+        }
+    }
+    std.sync.Shared.release_mutex(move layer)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "dispatch_roll_player_loot_action drops overflow in the player's dimension and restores active_dim" {
+    let (ok, srv) = rpl_test_setup_server()
+    assert ok
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let layer = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(layer), xb_plugins.HotLoader.Noop } {
+        let (conn, _) = op_test_attach_player(mut srv, hub, "127.0.0.1:44103", "Cara", 19, 0u8)
+        assert rpl_test_insert_table(mut srv, "test:apple", "{\"pools\":[{\"rolls\":1,\"entries\":[{\"type\":\"minecraft:item\",\"name\":\"minecraft:apple\"}]}]}")
+        apply_plugin_actions(mut srv, [
+            .CreateWorld { name: "arena_loot", env: "normal", generator: "flat", seed: 11i64 },
+        ])
+        apply_plugin_teleport_world(mut srv, conn.raw, "arena_loot", 0.5, -60.0, 0.5, 0.0f32, 0.0f32)
+        flush_pending_console_cmds(mut srv)
+        let player_dim = stage10_player_dim(srv.stage10, conn.raw)
+        let player_dim_code = ml_dim_code(player_dim)
+        assert player_dim_code >= MANAGED_SLOT_MIN
+        if srv.sessions.remove(conn.raw) is .Some(s) {
+            rpl_test_fill_inventory(mut s, 1u32, 64u8, 64u8)
+            srv.sessions.insert(conn.raw, move s)
+        } else {
+            assert false
+        }
+        let prev_active = srv.active_dim
+        let eid0 = srv.next_entity_id
+        let res = dispatch_roll_player_loot_action(mut srv, "alpha", 5u64, conn.raw, "test:apple", 1u32)
+        let eid1 = srv.next_entity_id
+        assert res == .Ok(1u64)
+        assert srv.active_dim == prev_active
+        assert eid1 > eid0
+        for eid in eid0..eid1 {
+            assert srv.stage8.tracking.item_dims.lookup(eid) == .Some(player_dim_code)
+        }
+    }
+    std.sync.Shared.release_mutex(move layer)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "dispatch_roll_player_loot_action rejects invalid bounds, unknown tables, spectators, dead, and disconnected targets" {
+    let (ok, srv) = rpl_test_setup_server()
+    assert ok
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let layer = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(layer), xb_plugins.HotLoader.Noop } {
+        let (conn, _) = op_test_attach_player(mut srv, hub, "127.0.0.1:44104", "Dan", 20, 0u8)
+        assert rpl_test_insert_table(mut srv, "test:stone", "{\"pools\":[{\"rolls\":1,\"entries\":[{\"type\":\"minecraft:item\",\"name\":\"minecraft:stone\"}]}]}")
+        let _ = test_drain_packets(hub, conn)
+        let rng_before = srv.stage8.loot_rng.level.seed
+        let eid_before = srv.next_entity_id
+
+        assert dispatch_roll_player_loot_action(mut srv, "alpha", 6u64, 0u64, "test:stone", 1u32).is_err()
+        assert dispatch_roll_player_loot_action(mut srv, "alpha", 7u64, conn.raw, "test:stone", 0u32).is_err()
+        assert dispatch_roll_player_loot_action(mut srv, "alpha", 8u64, conn.raw, "test:stone", WORLD_EDIT_MAX_PLAYER_LOOT_ROLLS + 1u32).is_err()
+        assert dispatch_roll_player_loot_action(mut srv, "alpha", 9u64, conn.raw, "   ", 1u32).is_err()
+        assert dispatch_roll_player_loot_action(mut srv, "alpha", 10u64, conn.raw, "test:missing", 1u32).is_err()
+
+        if srv.sessions.remove(conn.raw) is .Some(s) {
+            s.vitals.gamemode = .Spectator
+            srv.sessions.insert(conn.raw, move s)
+        } else {
+            assert false
+        }
+        assert dispatch_roll_player_loot_action(mut srv, "alpha", 11u64, conn.raw, "test:stone", 1u32).is_err()
+
+        if srv.sessions.remove(conn.raw) is .Some(s) {
+            s.vitals.gamemode = .Survival
+            s.vitals.dead = true
+            srv.sessions.insert(conn.raw, move s)
+        } else {
+            assert false
+        }
+        assert dispatch_roll_player_loot_action(mut srv, "alpha", 12u64, conn.raw, "test:stone", 1u32).is_err()
+
+        if srv.sessions.remove(conn.raw) is .Some(s) {
+            s.vitals.dead = false
+            srv.sessions.insert(conn.raw, move s)
+        } else {
+            assert false
+        }
+        let _ = srv.play_conns.remove(conn.raw)
+        assert dispatch_roll_player_loot_action(mut srv, "alpha", 13u64, conn.raw, "test:stone", 1u32).is_err()
+
+        assert srv.stage8.loot_rng.level.seed == rng_before
+        assert srv.next_entity_id == eid_before
+        assert test_drain_packets(hub, conn).is_empty()
+    }
+    std.sync.Shared.release_mutex(move layer)
+    std.sync.Shared.release_mutex(move hub)
+}

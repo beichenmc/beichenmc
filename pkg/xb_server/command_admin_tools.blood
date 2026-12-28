@@ -1,0 +1,421 @@
+namespace xb_server
+
+pub struct AdminDebugProfile {
+    pub started_ms: i64,
+    pub started_tick: u64,
+    pub samples: u64,
+    pub total_ms: f64,
+    pub max_ms: f64,
+}
+
+pub struct AdminFunctionTrace {
+    pub data: std.bytes.Bytes,
+    pub commands: i32,
+}
+
+priv fn admin_error(move message: str) -> (str, bool, i32) {
+    (move message, false, 0i32)
+}
+
+priv fn admin_syntax() -> (str, bool, i32) {
+    admin_error("Unknown or incomplete command. See below for error")
+}
+
+priv fn admin_player_required(srv: ServerState) -> (str, bool, i32) {
+    admin_error(extra_tr_or(srv, "permissions.requires.player", [], "A player is required to run this command here"))
+}
+
+pub fn admin_tools_root(root: str) -> bool {
+    root == "debug" || root == "debugpoi" || root == "raid" || root == "warden_spawn_tracker" || root == "anticheat"
+}
+
+pub fn admin_tools_command(
+    mut srv: ServerState, conn_raw: u64, op: u8, player_name: str,
+    px: f64, py: f64, pz: f64, yaw: f32, pitch: f32, cmd: str,
+) -> Option<(str, bool, i32)> needs { std.sys.Fs, xb_net.NetTransport, xb_plugins.HotLoader } {
+    let end = 0u64
+    while end < cmd.len() && cmd.byte(end) != 32u8 && cmd.byte(end) != 9u8 {
+        end += 1u64
+    }
+    let root = cmd[0u64..end]
+    if !admin_tools_root(root) {
+        return .None
+    }
+    if op < xb_commands.command_root_level(root) {
+        return .Some(admin_error("You do not have permission to use this command"))
+    }
+    let token = EXEC_DIM_ALREADY_ACTIVE
+    if (root == "raid" || root == "debugpoi") && srv.active_dim == 0u8 {
+        let dim = stage10_player_dim(srv.stage10, conn_raw)
+        let .Some(tok) = exec_enter_dim(mut srv, dim) else {
+            return .Some(admin_error("Unknown dimension"))
+        }
+        token = tok
+    }
+    let result = admin_tools_entered(mut srv, conn_raw, player_name, px, py, pz, yaw, pitch, root, cmd)
+    exec_leave_dim(mut srv, token)
+    .Some(move result)
+}
+
+// Both callers have checked the source's permission and selected the level.
+// Active overworld is an explicit execute target, not a missing dimension.
+priv fn admin_tools_entered(
+    mut srv: ServerState, conn_raw: u64, player_name: str,
+    px: f64, py: f64, pz: f64, yaw: f32, pitch: f32, root: str, cmd: str,
+) -> (str, bool, i32) needs { std.sys.Fs, xb_net.NetTransport, xb_plugins.HotLoader } {
+    let args = split_ws_tokens(cmd)
+    if root == "anticheat" {
+        return admin_anticheat(srv, args)
+    }
+    if root == "debug" {
+        if args.len() == 3u64 && args[1] == "function" {
+            return admin_debug_function(mut srv, args[2], conn_raw, player_name, px, py, pz, yaw, pitch)
+        }
+        if args.len() != 2u64 { return admin_syntax() }
+        return admin_debug_profile(mut srv, args[1])
+    }
+    if root == "warden_spawn_tracker" {
+        return admin_warden(mut srv, conn_raw, player_name, args)
+    }
+    if root == "raid" {
+        admin_raid(mut srv, conn_raw, px, py, pz, args)
+    } else if args.len() == 1u64 {
+        (admin_poi_dump(srv), true, 1i32)
+    } else {
+        admin_syntax()
+    }
+}
+
+// Native plugin dispatch precedes builtins. Do not invent clean violation levels,
+// empty alert logs, or toggles when no enforcement provider claimed the command.
+priv fn admin_anticheat(srv: ServerState, args: Vec<str>) -> (str, bool, i32) {
+    if args.len() == 3u64 {
+        let raw = args[2]
+        let value = xb_commands.ascii_lower_str(raw)
+        if args[1] == "mode" {
+            if value != "off" && value != "shadow" && value != "alert" && value != "mitigate" {
+                return admin_error("Unknown anticheat mode '$raw'. Expected: off | shadow | alert | mitigate")
+            }
+        } else if args[1] == "player" {
+            let cid = extra_find_conn_by_name(srv, raw)
+            if cid == 0u64 || !srv.play_conns.contains(cid) {
+                return admin_error("Player '$raw' is not online.")
+            }
+        } else if args[1] == "xray" || args[1] == "antiesp" {
+            if value != "on" && value != "true" && value != "1" && value != "enable" && value != "enabled"
+                && value != "off" && value != "false" && value != "0" && value != "disable" && value != "disabled" {
+                return admin_error("Unknown toggle '$raw'. Expected: on | off")
+            }
+        } else { return admin_syntax() }
+    } else if args.len() != 1u64 && !(args.len() == 2u64 && (args[1] == "log" || args[1] == "status")) {
+        return admin_syntax()
+    }
+    admin_error("Error: Anticheat service is unavailable")
+}
+
+priv fn admin_warden(mut srv: ServerState, cid: u64, name: str, args: Vec<str>) -> (str, bool, i32) {
+    let clear = args.len() == 2u64 && args[1] == "clear"
+    if !clear && !(args.len() == 3u64 && args[1] == "set") { return admin_syntax() }
+    if cid == 0u64 || !srv.sessions.contains(cid) { return admin_player_required(srv) }
+    if clear {
+        let _ = srv.stage10.warden_warn.remove(cid)
+        return (extra_tr_or(srv, "commands.warden_spawn_tracker.clear.success.single", [name.clone()], "Cleared Warden spawn tracker for $name"), true, 1i32)
+    }
+    let level = std.num.parse_i64(args[2]) catch {
+        std.Malformed { .. } => return admin_syntax(),
+        std.Overflow { .. } => return admin_syntax(),
+    }
+    if level < 0i64 || level > 4i64 { return admin_syntax() }
+    srv.stage10.warden_warn.insert(cid, level.to_u8())
+    (extra_tr_or(srv, "commands.warden_spawn_tracker.set.success.single", [name.clone()], "Set Warden warning level for $name"), true, 1i32)
+}
+
+priv fn admin_poi_dump(srv: ServerState) -> str {
+    let out = "poi entries: "
+    let first = true
+    for chunk in srv.stage6.poi_records.keys_view() {
+        let .Some(records) = srv.stage6.poi_records.get_view(chunk) else { continue }
+        for key in records.keys_view() {
+            let code = records.lookup(key) ?? 0u8
+            let free = srv.stage6.poi_tickets.lookup(key) ?? pl_poi_max_tickets(code)
+            let p = xb_math.BlockPos.unpack_long(key)
+            if !first { out.push(" | ") }
+            first = false
+            out.push("BlockPos { x: ${p.x}, y: ${p.y}, z: ${p.z} } ${pl_poi_type_name(code)} free=$free")
+        }
+    }
+    out
+}
+
+priv fn admin_raid_dist(a: xb_math.BlockPos, b: xb_math.BlockPos) -> i64 {
+    let x = a.x.to_i64() - b.x.to_i64()
+    let y = a.y.to_i64() - b.y.to_i64()
+    let z = a.z.to_i64() - b.z.to_i64()
+    x * x + y * y + z * z
+}
+
+priv fn admin_raid_at(srv: ServerState, pos: xb_math.BlockPos) -> Option<u64> {
+    let best: Option<u64> = .None
+    let distance = 96i64 * 96i64
+    for i in 0..srv.stage10.raids.len() {
+        if srv.stage10.raids[i].status != .Ongoing { continue }
+        let d = admin_raid_dist(srv.stage10.raids[i].center, pos)
+        if d < distance {
+            best = .Some(i)
+            distance = d
+        }
+    }
+    best
+}
+
+// Only occupied village POIs in the source's 64-block sphere count.
+priv fn admin_raid_center(srv: ServerState, pos: xb_math.BlockPos) -> xb_math.BlockPos {
+    let sum_x = 0i64
+    let sum_y = 0i64
+    let sum_z = 0i64
+    let count = 0i64
+    let chunk = pos.chunk_pos()
+    for dx in -4i32..=4i32 {
+        for dz in -4i32..=4i32 {
+            let key = xb_math.ChunkPos.new(chunk.x + dx, chunk.z + dz).pack_long()
+            let .Some(records) = srv.stage6.poi_records.get_view(key) else { continue }
+            for k in records.keys_view() {
+                let code = records.lookup(k) ?? 0u8
+                if code < 1u8 || code > 15u8 { continue }
+                let max_free = pl_poi_max_tickets(code)
+                if (srv.stage6.poi_tickets.lookup(k) ?? max_free) >= max_free { continue }
+                let p = xb_math.BlockPos.unpack_long(k)
+                if admin_raid_dist(pos, p) > 4096i64 { continue }
+                sum_x += p.x.to_i64()
+                sum_y += p.y.to_i64()
+                sum_z += p.z.to_i64()
+                count += 1i64
+            }
+        }
+    }
+    if count == 0i64 { return pos }
+    let scale = 1.0 / count.to_f64()
+    xb_math.BlockPos.new(floor_to_i32(sum_x.to_f64() * scale), floor_to_i32(sum_y.to_f64() * scale), floor_to_i32(sum_z.to_f64() * scale))
+}
+
+priv fn admin_raid_captain(mut srv: ServerState, x: f64, y: f64, z: f64) -> (str, bool, i32) needs { xb_net.NetTransport } {
+    let .Some(banner) = sp_ominous_banner(mut srv) else { return admin_error("Pillager failed to spawn") }
+    let eq = xb_nbt.NbtCompound.new()
+    eq.put_compound("head", s7_item_stack_compound(srv, banner))
+    let extra = xb_nbt.NbtCompound.new()
+    extra.put_bool("PatrolLeader", true)
+    extra.put_bool("CanJoinRaid", true)
+    extra.put_compound("equipment", move eq)
+    s8_sync_next_id_in(mut srv)
+    let eid = srv.stage8.mobs.spawn_mob(.Pillager, x, y, z)
+    s8_sync_next_id_out(mut srv)
+    srv.stage8.mob_nbt_extra.insert(eid, move extra)
+    let dim = srv.active_dim
+    s8_finalize_spawn(mut srv, eid, .Pillager, dim, x, y, z, .Patrol)
+    sp_announce(mut srv, eid, .Pillager, x, y, z)
+    ("Spawned a raid captain", true, 1i32)
+}
+
+priv fn admin_raid_health(value: f32) -> str {
+    if value == value.to_i32().to_f32() { return "${value.to_i32()}.0" }
+    "$value"
+}
+
+priv fn admin_raid(mut srv: ServerState, cid: u64, x: f64, y: f64, z: f64, args: Vec<str>) -> (str, bool, i32) needs { xb_net.NetTransport } {
+    if args.len() < 2u64 { return admin_syntax() }
+    let action = args[1]
+    if action == "sound" && args.len() >= 3u64 {
+        if args.len() == 3u64 && args[2] == "local" {
+            broadcast_sound(mut srv, "minecraft:event.raid.horn", xb_proto.SOUND_SRC_NEUTRAL, x + 5.0, y, z, 2.0f32, 1.0f32, .None)
+        }
+        return ("", true, 1i32)
+    }
+    if action == "spawnleader" && args.len() == 2u64 { return admin_raid_captain(mut srv, x, y, z) }
+    let omen = if (action == "start" || action == "setomen") && args.len() == 3u64 {
+        std.num.parse_i64(args[2]) catch {
+            std.Malformed { .. } => return admin_syntax(),
+            std.Overflow { .. } => return admin_syntax(),
+        }
+    } else if (action == "check" || action == "stop" || action == "glow") && args.len() == 2u64 {
+        0i64
+    } else { return admin_syntax() }
+    if omen < 0i64 || omen > 2147483647i64 { return admin_syntax() }
+    let .Some(player) = srv.sessions.get_view(cid) else { return admin_player_required(srv) }
+    let pos = xb_math.BlockPos.new(floor_to_i32(player.x), floor_to_i32(player.y), floor_to_i32(player.z))
+    let spectator = player.vitals.gamemode == .Spectator
+    let at: Option<u64> = if srv.active_dim == 0u8 { admin_raid_at(srv, pos) } else { .None }
+    if action == "start" {
+        if at.is_some() { return admin_error("Raid already started close by") }
+        if spectator || srv.active_dim != 0u8 || srv.stage8.difficulty == 0u8 || !(srv.stage7.gamerules.get_bool("raids") ?? true) {
+            return admin_error("Failed to create a raid in your local village")
+        }
+        if omen > 255i64 { return admin_error("Raid omen level exceeds server capacity") }
+        let center = admin_raid_center(srv, pos)
+        if admin_raid_at(srv, center) is .Some(existing) {
+            let diff = srv.stage10.raids[existing].difficulty
+            srv.stage10.raids[existing].bad_omen_level = omen.to_u8()
+            srv.stage10.raids[existing].total_waves = xb_survival.total_waves_for_difficulty(diff, omen.to_u8())
+        } else {
+            let id = srv.stage10.next_raid_id
+            srv.stage10.next_raid_id += 1u32
+            srv.stage10.raids.push(xb_survival.RaidState.start(id, center, srv.stage8.difficulty, omen.to_u8()))
+            srv.stage10.raid_pre.insert(id, 300u32)
+        }
+        return ("Created a raid in your local village", true, 1i32)
+    }
+    let .Some(i) = at else {
+        if action == "glow" { return ("", true, 1i32) }
+        if action == "check" { return admin_error("Found no started raids") }
+        if action == "setomen" { return admin_error("No raid found here") }
+        return admin_error("No raid here")
+    }
+    let id = srv.stage10.raids[i].raid_id
+    let before = srv.stage10.raids[i].bad_omen_level
+    if action == "stop" {
+        srv.stage10.raids[i].status = .Stopped
+        let _ = srv.stage10.raid_pre.remove(id)
+        let _ = srv.stage10.raid_wave_cd.remove(id)
+        let _ = srv.stage10.raid_post.remove(id)
+        return ("Stopped raid", true, 1i32)
+    }
+    if action == "setomen" {
+        if omen > 5i64 { return admin_error("Sorry, the max raid omen level you can set is 5") }
+        let diff = srv.stage10.raids[i].difficulty
+        srv.stage10.raids[i].bad_omen_level = omen.to_u8()
+        srv.stage10.raids[i].total_waves = xb_survival.total_waves_for_difficulty(diff, omen.to_u8())
+        return ("Changed village's raid omen level from $before to $omen", true, 1i32)
+    }
+    let hp = 0.0f32
+    let alive = 0u64
+    for j in 0..srv.stage10.raids[i].raiders_alive.len() {
+        let eid = srv.stage10.raids[i].raiders_alive[j]
+        let .Some(health) = srv.stage8.mobs.hp_of(eid) else { continue }
+        if action == "glow" {
+            let effects = srv.stage8.mob_effects.remove(eid) ?? xb_player.EffectSet.new()
+            xb_player.apply(mut effects, xb_player.EffectInstance.new(.Glowing, 1u8, 1000i32))
+            srv.stage8.mob_effects.insert(eid, move effects)
+        } else {
+            hp += health
+            alive += 1u64
+        }
+    }
+    if action == "glow" { return ("", true, 1i32) }
+    let wave = srv.stage10.raids[i].current_wave
+    let total = admin_raid_health(srv.stage10.raids[i].total_wave_hp)
+    ("Found a started raid!\nNum groups spawned: $wave Raid omen level: $before Num mobs: $alive Raid health: ${admin_raid_health(hp)} / $total", true, 1i32)
+}
+
+priv fn admin_debug_sample(mut srv: ServerState) {
+    let .Some(profile) = std.mem.replace(mut srv.admin_ops.debug_profile, .None) else { return }
+    profile.samples += 1u64
+    profile.total_ms += srv.mspt_last_ms
+    profile.max_ms = std.num.max(profile.max_ms, srv.mspt_last_ms)
+    srv.admin_ops.debug_profile = .Some(move profile)
+}
+
+priv fn admin_debug_file(mut srv: ServerState, prefix: str) -> Result<(std.os.Fd, str), str> needs { std.sys.Fs } {
+    let base = match srv.config.world_dir {
+        .Some(world) => std.path.parent(world) catch { NotFound { .. } => srv.config.work_dir.clone() },
+        .None => srv.config.work_dir.clone(),
+    }
+    let dir = std.path.join(base, "debug")
+    std.sys.Fs.make_dir_all(dir) catch { err => return .Err(wimp_format_io_error("create debug directory", err)) }
+    loop {
+        let sequence = srv.admin_ops.debug_file_sequence
+        srv.admin_ops.debug_file_sequence += 1u64
+        let name = "$prefix-${srv.unix_millis}-$sequence.txt"
+        let fd = std.sys.Fs.open(std.path.join(dir, name), .CreateNew) catch {
+            std.sys.IoError { kind, path } => {
+                if kind is .Exists { continue }
+                return .Err(wimp_format_io_error("create debug file", std.sys.IoError { kind, path }))
+            },
+        }
+        return .Ok((move fd, move name))
+    }
+}
+
+priv fn admin_debug_write(move fd: std.os.Fd, data: [u8]) -> Result<(), str> needs { std.sys.Fs } {
+    std.sys.Fs.write_all(fd, data) catch {
+        err => {
+            std.sys.Fs.close_quiet(move fd)
+            return .Err(wimp_format_io_error("write debug file", err))
+        },
+    }
+    std.sys.Fs.close(move fd) catch { err => return .Err(wimp_format_io_error("close debug file", err)) }
+    .Ok(())
+}
+
+priv fn admin_debug_profile(mut srv: ServerState, action: str) -> (str, bool, i32) needs { std.sys.Fs } {
+    if action == "start" {
+        if srv.admin_ops.debug_profile.is_some() {
+            return admin_error(extra_tr_or(srv, "commands.debug.alreadyRunning", [], "The debug profiler is already running"))
+        }
+        srv.admin_ops.debug_profile = .Some(AdminDebugProfile {
+            started_ms: srv.unix_millis, started_tick: srv.tick, samples: 0u64, total_ms: 0.0, max_ms: 0.0,
+        })
+        return (extra_tr_or(srv, "commands.debug.started", [], "Started the debug profiler"), true, 0i32)
+    }
+    if action != "stop" { return admin_syntax() }
+    let .Some(profile) = std.mem.replace(mut srv.admin_ops.debug_profile, .None) else {
+        return admin_error(extra_tr_or(srv, "commands.debug.notRunning", [], "The debug profiler isn't running"))
+    }
+    let seconds = std.num.max(0i64, srv.unix_millis - profile.started_ms).to_f64() / 1000.0
+    let ticks = srv.tick - profile.started_tick
+    let rate = if seconds > 0.0 { ticks.to_f64() / seconds } else { 0.0 }
+    let mean = if profile.samples > 0u64 { profile.total_ms / profile.samples.to_f64() } else { 0.0 }
+    let elapsed = rt_fmt_f64_2(seconds)
+    let tps = rt_fmt_f64_2(rate)
+    let data = std.bytes.Bytes.new()
+    data.push_str("Time span: $elapsed s\nTick span: $ticks ticks\nTPS: $tps\nSamples: ${profile.samples}\nMean MSPT: ${rt_fmt_f64_2(mean)}\nMaximum MSPT: ${rt_fmt_f64_2(profile.max_ms)}\n")
+    match move admin_debug_file(mut srv, "profile-results") {
+        .Err(msg) => return admin_error(move msg),
+        .Ok((fd, _)) => {
+            if admin_debug_write(move fd, data.view_of()) is .Err(msg) { return admin_error(move msg) }
+        },
+    }
+    let reply = extra_tr_or(srv, "commands.debug.stopped", [elapsed.clone(), "$ticks", tps.clone()], "Stopped the debug profiler after $elapsed seconds and $ticks ticks ($tps ticks per second)")
+    (move reply, true, rate.to_i32())
+}
+
+priv fn admin_trace_record(mut srv: ServerState, kind: str, value: str) {
+    let .Some(trace) = std.mem.replace(mut srv.admin_ops.debug_trace, .None) else { return }
+    if kind == "[C]" { trace.commands += 1i32 }
+    let depth = if kind == "[F]" { srv.extra.func_depth - 1u32 } else { srv.extra.func_depth }
+    for _ in 0..depth.to_u64() { trace.data.push_str("  ") }
+    trace.data.push_str(kind)
+    trace.data.push_str(" ")
+    trace.data.push_str(value)
+    trace.data.push_str("\n")
+    srv.admin_ops.debug_trace = .Some(move trace)
+}
+
+priv fn admin_debug_function(
+    mut srv: ServerState, raw: str, cid: u64, name: str, x: f64, y: f64, z: f64, yaw: f32, pitch: f32,
+) -> (str, bool, i32) needs { std.sys.Fs, xb_net.NetTransport, xb_plugins.HotLoader } {
+    if srv.extra.func_depth > 0u32 || srv.admin_ops.debug_trace.is_some() {
+        return admin_error(extra_tr_or(srv, "commands.debug.function.noRecursion", [], "Can't trace a function from inside a function"))
+    }
+    extra_ensure_packs(mut srv)
+    let key = if raw.contains(":") { raw.clone() } else if raw.starts_with("#") { "#minecraft:${raw[1u64..raw.len()]}" } else { "minecraft:$raw" }
+    let ids = extra_function_ids(srv, key)
+    if ids.is_empty() { return admin_error("Unknown function '$key'") }
+    match move admin_debug_file(mut srv, "debug-trace") {
+        .Err(msg) => admin_error(move msg),
+        .Ok((fd, filename)) => {
+            srv.admin_ops.debug_trace = .Some(AdminFunctionTrace { data: std.bytes.Bytes.new(), commands: 0i32 })
+            let _ = extra_exec_function(mut srv, ids, cid, name, x, y, z, yaw, pitch, cid == 0u64, Map.new())
+            srv.extra.func_returned = false
+            let .Some(trace) = std.mem.replace(mut srv.admin_ops.debug_trace, .None) else {
+                std.sys.Fs.close_quiet(move fd)
+                return admin_error(extra_tr_or(srv, "commands.debug.function.traceFailed", [], "Failed to trace function"))
+            }
+            if admin_debug_write(move fd, trace.data.view_of()) is .Err(msg) { return admin_error(move msg) }
+            let count = trace.commands
+            let single = ids.len() == 1u64
+            let target = if single { ids[0].clone() } else { "${ids.len()}" }
+            let lang = if single { "commands.debug.function.success.single" } else { "commands.debug.function.success.multiple" }
+            let fallback = if single { "Traced $count command(s) from function '$target' to $filename" } else { "Traced $count command(s) from $target functions to $filename" }
+            (extra_tr_or(srv, lang, ["$count", target, filename], fallback), true, count)
+        },
+    }
+}

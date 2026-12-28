@@ -1,0 +1,292 @@
+/// Pure unit tests for `mode_window_items.blood`.
+namespace xb_server
+
+priv fn mwit_setup_server() -> ServerState fails { xb_data.DataError } {
+    let srv = ServerState.minimal(ServerConfig.default())
+    let items_json = """
+    {"items":[{"id":0,"name":"minecraft:air","class":"AirItem","max_stack_size":64,"components":"{}"},{"id":1,"name":"minecraft:stone","class":"BlockItem","max_stack_size":64,"components":"{\\"minecraft:item_model\\":\\"minecraft:stone\\"}"},{"id":2,"name":"minecraft:diamond_sword","class":"SwordItem","max_stack_size":1,"components":"{\\"minecraft:item_model\\":\\"minecraft:diamond_sword\\"}"},{"id":3,"name":"custom:token","class":"Item","max_stack_size":16,"components":"{\\"minecraft:item_model\\":\\"custom:token\\"}"},{"id":4,"name":"custom:token_plus","class":"Item","max_stack_size":16,"components":"{\\"minecraft:item_model\\":\\"custom:token_plus\\"}"},{"id":5,"name":"other:token","class":"Item","max_stack_size":16,"components":"{\\"minecraft:item_model\\":\\"other:token\\"}"},{"id":6,"name":"minecraft:bundle","class":"BundleItem","max_stack_size":1,"components":"{\\"minecraft:item_model\\":\\"minecraft:bundle\\"}"},{"id":7,"name":"minecraft:leather_helmet","class":"ArmorItem","max_stack_size":1,"components":"{\\"minecraft:item_model\\":\\"minecraft:leather_helmet\\",\\"minecraft:equippable\\":{\\"slot\\":\\"head\\",\\"asset_id\\":\\"minecraft:leather\\"}}"},{"id":8,"name":"minecraft:potion","class":"PotionItem","max_stack_size":1,"components":"{\\"minecraft:item_model\\":\\"minecraft:potion\\",\\"minecraft:use_remainder\\":{\\"id\\":\\"minecraft:glass_bottle\\"}}"},{"id":9,"name":"minecraft:glass_bottle","class":"Item","max_stack_size":64,"components":"{\\"minecraft:item_model\\":\\"minecraft:glass_bottle\\"}"},{"id":10,"name":"minecraft:wooden_sword","class":"SwordItem","max_stack_size":1,"components":"{\\"minecraft:item_model\\":\\"custom:foreign_default\\"}"}]}
+    """
+    let ireg = xb_data.ItemRegistry.parse(std.bytes.of_str(items_json).view_of(), "mem:items.json")?
+    srv.item_components = load_item_components(ireg)
+    srv.item_registry = .Some(move ireg)
+    srv
+}
+
+priv fn mwit_stack_with_model(id: u32, key: str, model: str) -> xb_menu.ItemStack {
+    let st = xb_menu.ItemStack.new(id, 1u8, 64u8)
+    st.components.put_str(key.clone(), model.clone())
+    st
+}
+
+priv fn mwit_nested_item(id: str) -> xb_nbt.NbtCompound {
+    let c = xb_nbt.NbtCompound.new()
+    c.put_str("id", id.clone())
+    c.put_int("count", 1i32)
+    c
+}
+
+test "mode_window_item_allowed handles empty, unknown, vanilla, and registered custom ids" {
+    let srv = mwit_setup_server()?
+    let none_allowed: Vec<str> = []
+    let allow_tok: Vec<str> = ["custom:token"]
+
+    // Empty and zero-count stacks are always allowed.
+    assert mode_window_item_allowed(srv, xb_menu.ItemStack.empty(), none_allowed.view_of())
+    let zero_cnt = xb_menu.ItemStack {
+        item_id: 3u32,
+        count: 0u8,
+        max_stack: 16u8,
+        damage: 0u16,
+        max_damage: 0u16,
+        enchants: [],
+        potion_id: 0u8,
+        components: xb_nbt.NbtCompound.new(),
+    }
+    assert mode_window_item_allowed(srv, zero_cnt, none_allowed.view_of())
+
+    // Vanilla items with legitimate defaults and anvil rename stay allowed.
+    let stone = xb_menu.ItemStack.new(1u32, 8u8, 64u8)
+    assert mode_window_item_allowed(srv, stone, none_allowed.view_of())
+    let sword = xb_menu.ItemStack.new_tool(2u32, 1561u16)
+    sword.components.put_str("minecraft:custom_name", "My Sword")
+    assert mode_window_item_allowed(srv, sword, none_allowed.view_of())
+    let helm = xb_menu.ItemStack.new(7u32, 1u8, 1u8)
+    assert mode_window_item_allowed(srv, helm, none_allowed.view_of())
+    let pot = xb_menu.ItemStack.new(8u32, 1u8, 1u8)
+    assert mode_window_item_allowed(srv, pot, none_allowed.view_of())
+
+    // Unknown IDs fail closed when registry is loaded.
+    let unknown = xb_menu.ItemStack.new(999u32, 1u8, 64u8)
+    assert !mode_window_item_allowed(srv, unknown, none_allowed.view_of())
+    assert !mode_window_item_allowed(srv, unknown, allow_tok.view_of())
+
+    // Registered custom items require an explicit allowlist entry.
+    let tok = xb_menu.ItemStack.new(3u32, 1u8, 16u8)
+    assert !mode_window_item_allowed(srv, tok, none_allowed.view_of())
+    assert mode_window_item_allowed(srv, tok, allow_tok.view_of())
+}
+
+test "mode_window_item_allowed enforces exact allowlist names over substrings" {
+    let srv = mwit_setup_server()?
+    let tok = xb_menu.ItemStack.new(3u32, 1u8, 16u8)
+    let tok_plus = xb_menu.ItemStack.new(4u32, 1u8, 16u8)
+    let other_tok = xb_menu.ItemStack.new(5u32, 1u8, 16u8)
+
+    let exact_custom: Vec<str> = ["custom:token"]
+    assert mode_window_item_allowed(srv, tok, exact_custom.view_of())
+    assert !mode_window_item_allowed(srv, tok_plus, exact_custom.view_of())
+    assert !mode_window_item_allowed(srv, other_tok, exact_custom.view_of())
+
+    let short_prefix: Vec<str> = ["custom:tok"]
+    assert !mode_window_item_allowed(srv, tok, short_prefix.view_of())
+
+    let unnamespaced: Vec<str> = ["token"]
+    assert !mode_window_item_allowed(srv, tok, unnamespaced.view_of())
+    assert !mode_window_item_allowed(srv, other_tok, unnamespaced.view_of())
+
+    let padded: Vec<str> = ["custom:token "]
+    assert !mode_window_item_allowed(srv, tok, padded.view_of())
+
+    let wildcard: Vec<str> = ["*"]
+    assert !mode_window_item_allowed(srv, tok, wildcard.view_of())
+
+    let bare_vanilla: Vec<str> = ["stone"]
+    assert mode_window_item_allowed(srv, mwit_stack_with_model(1u32, "minecraft:item_model", "minecraft:stone"), bare_vanilla.view_of())
+}
+
+test "mode_window_item_allowed validates model, custom, equippable, default, and nested components" {
+    let srv = mwit_setup_server()?
+    let none_allowed: Vec<str> = []
+    let allow_tok: Vec<str> = ["custom:token"]
+
+    // Self/default model is kept; foreign or spoofed model overrides are rejected.
+    assert mode_window_item_allowed(srv, mwit_stack_with_model(2u32, "minecraft:item_model", "minecraft:diamond_sword"), none_allowed.view_of())
+    assert !mode_window_item_allowed(srv, mwit_stack_with_model(2u32, "minecraft:item_model", "custom:foreign"), none_allowed.view_of())
+    assert !mode_window_item_allowed(srv, mwit_stack_with_model(2u32, "item_model", "custom:foreign"), none_allowed.view_of())
+    assert !mode_window_item_allowed(srv, mwit_stack_with_model(2u32, "minecraft:item_model", "minecraft:stone"), none_allowed.view_of())
+
+    // Allowlisted custom item accepts its own model and custom_data, rejects foreign model.
+    let tok_ok = mwit_stack_with_model(3u32, "minecraft:item_model", "custom:token")
+    let cdata = xb_nbt.NbtCompound.new()
+    cdata.put_int("charge", 5i32)
+    tok_ok.components.put_compound("minecraft:custom_data", move cdata)
+    assert mode_window_item_allowed(srv, tok_ok, allow_tok.view_of())
+    assert !mode_window_item_allowed(srv, mwit_stack_with_model(3u32, "minecraft:item_model", "custom:token_plus"), allow_tok.view_of())
+
+    // Unallowed custom data, custom model data, foreign component keys, and default foreign model.
+    let bad_cmd = xb_menu.ItemStack.new(2u32, 1u8, 1u8)
+    bad_cmd.components.put_int("minecraft:custom_model_data", 42i32)
+    assert !mode_window_item_allowed(srv, bad_cmd, none_allowed.view_of())
+
+    let bad_cmd_bare = xb_menu.ItemStack.new(2u32, 1u8, 1u8)
+    bad_cmd_bare.components.put_int("custom_model_data", 42i32)
+    assert !mode_window_item_allowed(srv, bad_cmd_bare, none_allowed.view_of())
+
+    let bad_cd = xb_menu.ItemStack.new(2u32, 1u8, 1u8)
+    bad_cd.components.put_compound("minecraft:custom_data", xb_nbt.NbtCompound.new())
+    assert !mode_window_item_allowed(srv, bad_cd, none_allowed.view_of())
+
+    let bad_ns_key = xb_menu.ItemStack.new(2u32, 1u8, 1u8)
+    bad_ns_key.components.put_int("custom:flag", 1i32)
+    assert !mode_window_item_allowed(srv, bad_ns_key, none_allowed.view_of())
+
+    let bad_eq = xb_menu.ItemStack.new(7u32, 1u8, 1u8)
+    let eq_comp = xb_nbt.NbtCompound.new()
+    eq_comp.put_str("slot", "head")
+    eq_comp.put_str("asset_id", "custom:crown")
+    bad_eq.components.put_compound("minecraft:equippable", move eq_comp)
+    assert !mode_window_item_allowed(srv, bad_eq, none_allowed.view_of())
+
+    let bad_default = xb_menu.ItemStack.new(10u32, 1u8, 1u8)
+    assert !mode_window_item_allowed(srv, bad_default, none_allowed.view_of())
+
+    // Nested bundle, container, charged_projectiles, and use_remainder validation.
+    let bundle_ok = xb_menu.ItemStack.new(6u32, 1u8, 1u8)
+    let b_ok_list = xb_nbt.NbtList.new()
+    b_ok_list.push(.Compound(mwit_nested_item("minecraft:stone")))
+    bundle_ok.components.put_list("minecraft:bundle_contents", move b_ok_list)
+    assert mode_window_item_allowed(srv, bundle_ok, none_allowed.view_of())
+
+    let bundle_bad = xb_menu.ItemStack.new(6u32, 1u8, 1u8)
+    let b_bad_list = xb_nbt.NbtList.new()
+    b_bad_list.push(.Compound(mwit_nested_item("custom:token")))
+    bundle_bad.components.put_list("minecraft:bundle_contents", move b_bad_list)
+    assert !mode_window_item_allowed(srv, bundle_bad, none_allowed.view_of())
+    assert mode_window_item_allowed(srv, bundle_bad, allow_tok.view_of())
+
+    let cont_bad = xb_menu.ItemStack.new(1u32, 1u8, 64u8)
+    let entry = xb_nbt.NbtCompound.new()
+    entry.put_int("slot", 0i32)
+    entry.put_compound("item", mwit_nested_item("custom:token"))
+    let cont_list = xb_nbt.NbtList.new()
+    cont_list.push(.Compound(move entry))
+    cont_bad.components.put_list("minecraft:container", move cont_list)
+    assert !mode_window_item_allowed(srv, cont_bad, none_allowed.view_of())
+
+    let rem_bad = xb_menu.ItemStack.new(1u32, 1u8, 64u8)
+    rem_bad.components.put_compound("minecraft:use_remainder", mwit_nested_item("custom:token"))
+    assert !mode_window_item_allowed(srv, rem_bad, none_allowed.view_of())
+
+    let proj_bad = xb_menu.ItemStack.new(1u32, 1u8, 64u8)
+    let proj_list = xb_nbt.NbtList.new()
+    proj_list.push(.Compound(mwit_nested_item("custom:token")))
+    proj_bad.components.put_list("minecraft:charged_projectiles", move proj_list)
+    assert !mode_window_item_allowed(srv, proj_bad, none_allowed.view_of())
+
+    // Nested depth beyond cap is rejected.
+    let deep = mwit_nested_item("minecraft:bundle")
+    loop (d: u32 = 0u32, cur: xb_nbt.NbtCompound = move deep) {
+        if d >= 10u32 {
+            let root = xb_menu.ItemStack.new(6u32, 1u8, 1u8)
+            let dl = xb_nbt.NbtList.new()
+            dl.push(.Compound(move cur))
+            root.components.put_list("minecraft:bundle_contents", move dl)
+            assert !mode_window_item_allowed(srv, root, none_allowed.view_of())
+            break
+        }
+        let outer = mwit_nested_item("minecraft:bundle")
+        let outer_comps = xb_nbt.NbtCompound.new()
+        let inner_list = xb_nbt.NbtList.new()
+        inner_list.push(.Compound(move cur))
+        outer_comps.put_list("minecraft:bundle_contents", move inner_list)
+        outer.put_compound("components", move outer_comps)
+        continue(d + 1u32, move outer)
+    }
+}
+
+test "mode_window_sweep covers all inventory slots, cursor, workstations, and use state" {
+    let srv = mwit_setup_server()?
+    let s = Session.new(xb_net.ConnId { raw: 77u64 }, "127.0.0.1:47777")
+    let allow_tok: Vec<str> = ["custom:token"]
+
+    // Populate craft result, craft grid, armor, main, hotbar, offhand, and cursor.
+    s.inventory.slots[xb_menu.SLOT_CRAFT_RESULT] = xb_menu.ItemStack.new(4u32, 1u8, 16u8)
+    s.inventory.slots[xb_menu.SLOT_CRAFT_START] = xb_menu.ItemStack.new(999u32, 1u8, 64u8)
+    s.inventory.slots[xb_menu.SLOT_CRAFT_END] = mwit_stack_with_model(2u32, "minecraft:item_model", "custom:foreign")
+    s.inventory.slots[xb_menu.SLOT_ARMOR_START] = xb_menu.ItemStack.new(5u32, 1u8, 16u8)
+    s.inventory.slots[xb_menu.SLOT_ARMOR_END] = mwit_stack_with_model(7u32, "minecraft:item_model", "custom:boots")
+    s.inventory.slots[xb_menu.SLOT_MAIN_START] = xb_menu.ItemStack.new(4u32, 2u8, 16u8)
+    s.inventory.slots[xb_menu.SLOT_MAIN_START + 1u64] = xb_menu.ItemStack.new(1u32, 12u8, 64u8)
+    s.inventory.slots[xb_menu.SLOT_MAIN_START + 2u64] = xb_menu.ItemStack.new(3u32, 3u8, 16u8)
+    s.inventory.slots[xb_menu.SLOT_MAIN_END] = xb_menu.ItemStack.new(10u32, 1u8, 1u8)
+    s.inventory.slots[xb_menu.SLOT_HOTBAR_START] = xb_menu.ItemStack.new(4u32, 1u8, 16u8)
+    s.inventory.slots[xb_menu.SLOT_HOTBAR_END] = xb_menu.ItemStack.new(999u32, 1u8, 64u8)
+    s.inventory.slots[xb_menu.SLOT_OFFHAND] = xb_menu.ItemStack.new(4u32, 1u8, 16u8)
+    s.inventory.cursor = xb_menu.ItemStack.new(5u32, 1u8, 16u8)
+    s.inventory.quickcraft_type = 1
+    s.inventory.quickcraft_status = 1
+    s.inventory.quickcraft_slots.push(9)
+    s.is_using_item = true
+    s.shield_blocking = true
+    s.use_item_hand = 1
+    s.use_item_slot = xb_menu.SLOT_OFFHAND.to_u8()
+    s.use_item_ticks_remaining = 10
+    s.use_item_elapsed = 5
+
+    let ct = xb_menu.CraftingTableSession.new()
+    ct.grid[0] = xb_menu.ItemStack.new(4u32, 1u8, 16u8)
+    ct.result = xb_menu.ItemStack.new(1u32, 1u8, 64u8)
+    srv.craft_tables.insert(77u64, move ct)
+
+    let state_before = s.inventory.state_id
+    let changed = mode_window_sweep(mut srv, mut s, allow_tok.view_of())
+    assert changed
+    assert s.inventory.state_id != state_before
+    assert xb_menu.is_empty(s.inventory.slots[xb_menu.SLOT_CRAFT_RESULT])
+    assert xb_menu.is_empty(s.inventory.slots[xb_menu.SLOT_CRAFT_START])
+    assert xb_menu.is_empty(s.inventory.slots[xb_menu.SLOT_CRAFT_END])
+    assert xb_menu.is_empty(s.inventory.slots[xb_menu.SLOT_ARMOR_START])
+    assert xb_menu.is_empty(s.inventory.slots[xb_menu.SLOT_ARMOR_END])
+    assert xb_menu.is_empty(s.inventory.slots[xb_menu.SLOT_MAIN_START])
+    assert !xb_menu.is_empty(s.inventory.slots[xb_menu.SLOT_MAIN_START + 1u64])
+    assert !xb_menu.is_empty(s.inventory.slots[xb_menu.SLOT_MAIN_START + 2u64])
+    assert xb_menu.is_empty(s.inventory.slots[xb_menu.SLOT_MAIN_END])
+    assert xb_menu.is_empty(s.inventory.slots[xb_menu.SLOT_HOTBAR_START])
+    assert xb_menu.is_empty(s.inventory.slots[xb_menu.SLOT_HOTBAR_END])
+    assert xb_menu.is_empty(s.inventory.slots[xb_menu.SLOT_OFFHAND])
+    assert xb_menu.is_empty(s.inventory.cursor)
+    assert s.inventory.quickcraft_type == 0
+    assert s.inventory.quickcraft_status == 0
+    assert s.inventory.quickcraft_slots.is_empty()
+    assert !s.is_using_item && !s.shield_blocking
+    assert s.use_item_ticks_remaining == 0 && s.use_item_elapsed == 0
+    if srv.craft_tables.get_view(77u64) is .Some(ct_after) {
+        assert xb_menu.is_empty(ct_after.grid[0])
+        assert xb_menu.is_empty(ct_after.result)
+    } else {
+        assert false
+    }
+
+    // Second sweep is a no-op and does not advance state_id.
+    let state_after = s.inventory.state_id
+    assert !mode_window_sweep(mut srv, mut s, allow_tok.view_of())
+    assert s.inventory.state_id == state_after
+}
+
+test "mode_window_item_allowed preserves unresolvable clean ids when item_registry is None" {
+    let srv = ServerState.minimal(ServerConfig.default())
+    assert srv.item_registry.is_none()
+    let none_allowed: Vec<str> = []
+
+    // Known fallback vanilla ID passes when clean, fails with foreign model or custom_data.
+    let fb_sword = xb_menu.ItemStack.new_tool(xb_menu.FALLBACK_DIAMOND_SWORD, 1561u16)
+    assert mode_window_item_allowed(srv, fb_sword, none_allowed.view_of())
+    assert !mode_window_item_allowed(
+        srv,
+        mwit_stack_with_model(xb_menu.FALLBACK_DIAMOND_SWORD, "minecraft:item_model", "custom:bad"),
+        none_allowed.view_of(),
+    )
+    let fb_cd = xb_menu.ItemStack.new_tool(xb_menu.FALLBACK_DIAMOND_SWORD, 1561u16)
+    fb_cd.components.put_compound("minecraft:custom_data", xb_nbt.NbtCompound.new())
+    assert !mode_window_item_allowed(srv, fb_cd, none_allowed.view_of())
+
+    // Unresolvable ID outside fallback table is preserved while clean (no blind strip),
+    // but still rejected when carrying foreign model or custom components.
+    let unres_clean = xb_menu.ItemStack.new(9999u32, 1u8, 64u8)
+    assert mode_window_item_allowed(srv, unres_clean, none_allowed.view_of())
+    assert !mode_window_item_allowed(
+        srv,
+        mwit_stack_with_model(9999u32, "minecraft:item_model", "custom:bad"),
+        none_allowed.view_of(),
+    )
+}

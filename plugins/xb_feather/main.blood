@@ -8,22 +8,16 @@ namespace xb_feather
 pub const PLUGIN_VERSION_LABEL: str = "v1.0.0-alpha.1"
 pub const REQUIRED_OP_LEVEL: u8 = 2u8
 
-priv fn current_abi_version() -> u32 {
-    xb_api.HOT_ABI_VERSION
-}
-
 @export("xb_plugin_abi_version")
 pub fn abi_version() -> u32 {
-    current_abi_version()
+    xb_api.HOT_ABI_VERSION_SCHEMA
 }
 
 @export("xb_plugin_on_event")
 pub fn on_event(ctx_handle: u64) -> i32 {
-    if ctx_handle == 0u64 {
-        return current_abi_version().cast_signed()
-    }
-    if current_abi_version() != xb_api.HOT_ABI_VERSION {
-        return xb_api.HOT_RET_ALLOW
+    // Verify BOTH HOT_ABI_VERSION_SCHEMA and full 64-bit ABI_SCHEMA_HASH BEFORE touching the box.
+    if xb_api.handle_abi_probes(ctx_handle) is .Some(probe_ret) {
+        return probe_ret
     }
     std.hot.with_box_mut<xb_api.HotPluginContext, i32>(ctx_handle) { mut ctx =>
         handle_event(mut ctx)
@@ -67,6 +61,10 @@ priv fn handle_plugin_message(mut ctx: xb_api.HotPluginContext) -> i32 {
     if actor_id == 0u64 {
         return xb_api.HOT_RET_ALLOW
     }
+    let prev = player_state(ctx, actor_id)
+    if prev == "rejected" || prev == "active" {
+        return xb_api.HOT_RET_ALLOW
+    }
     let decoded_res: Result<InboundPacket, DecodeError> = try {
         .Ok(decode_inbound(ctx.payload.view_of())?)
     } catch {
@@ -74,12 +72,15 @@ priv fn handle_plugin_message(mut ctx: xb_api.HotPluginContext) -> i32 {
     }
     let decoded = match decoded_res {
         .Ok(pkt) => pkt,
-        .Err(_) => return xb_api.HOT_RET_ALLOW,
+        .Err(_) => {
+            record_rejected(mut ctx, actor_id, ctx.actor_name)
+            return xb_api.HOT_RET_ALLOW
+        },
     }
     match decoded {
         .Handshake { protocol_version } => {
-            let prev = player_state(ctx, actor_id)
-            if prev == "active" {
+            if prev != "" {
+                record_rejected(mut ctx, actor_id, ctx.actor_name)
                 return xb_api.HOT_RET_ALLOW
             }
             record_handshake(mut ctx, actor_id, ctx.actor_name, protocol_version)
@@ -87,10 +88,6 @@ priv fn handle_plugin_message(mut ctx: xb_api.HotPluginContext) -> i32 {
             let _ = emit_packet(mut ctx, actor_id, hello.view_of())
         },
         .ClientHello { platform, mods } => {
-            let prev = player_state(ctx, actor_id)
-            if prev == "active" {
-                return xb_api.HOT_RET_ALLOW
-            }
             let send_hello = prev != "handshake"
             record_client_hello(mut ctx, actor_id, ctx.actor_name, platform, mods.view_of())
             push_client_sync(mut ctx, actor_id, send_hello)
@@ -180,25 +177,14 @@ priv fn handle_feather_command(mut ctx: xb_api.HotPluginContext, args: str) -> i
     }
 
     if sub == "clear" {
-        let prev_blocked = clear_mod_list(mut ctx, KEY_BLOCKED_MODS)
-        let prev_disabled = clear_mod_list(mut ctx, KEY_DISABLED_MODS)
         let active = get_active_player_ids(ctx)
         let clear_rpc = encode_clear_discord_activity()
         for i in 0u64..active.len() {
-            let pid = active[i]
-            if !prev_blocked.is_empty() {
-                let pkt = encode_unblock_mods(prev_blocked.view_of())
-                let _ = emit_packet(mut ctx, pid, pkt.view_of())
-            }
-            if !prev_disabled.is_empty() {
-                let pkt = encode_enable_mods(prev_disabled.view_of())
-                let _ = emit_packet(mut ctx, pid, pkt.view_of())
-            }
-            let _ = emit_packet(mut ctx, pid, clear_rpc.view_of())
+            let _ = emit_packet(mut ctx, active[i], clear_rpc.view_of())
         }
         set_reply(
             mut ctx,
-            "[Feather] Cleared ${prev_blocked.len()} blocked and ${prev_disabled.len()} disabled mod(s) and activity for ${active.len()} client(s).",
+            "[Feather] Cleared Discord activity for ${active.len()} client(s).",
         )
         return xb_api.HOT_RET_CANCEL
     }
@@ -222,9 +208,54 @@ priv fn handle_feather_command(mut ctx: xb_api.HotPluginContext, args: str) -> i
     }
 
     if sub == "reload" {
+        let old_blocked = get_mod_list(ctx, KEY_BLOCKED_MODS)
+        let old_disabled = get_mod_list(ctx, KEY_DISABLED_MODS)
+        let old_mp = get_miss_penalty(ctx)
+        let loaded = load_feather_config_into_ctx(mut ctx)
         let active = get_active_player_ids(ctx)
-        for i in 0u64..active.len() {
-            push_client_sync(mut ctx, active[i], false)
+        if loaded {
+            let new_blocked = get_mod_list(ctx, KEY_BLOCKED_MODS)
+            let new_disabled = get_mod_list(ctx, KEY_DISABLED_MODS)
+            let new_mp = get_miss_penalty(ctx)
+            let (newly_blocked, newly_unblocked) = diff_mod_lists(old_blocked.view_of(), new_blocked.view_of())
+            let (newly_disabled, newly_enabled) = diff_mod_lists(old_disabled.view_of(), new_disabled.view_of())
+            let clear_rpc = ctx.kv.lookup(KEY_ACTIVITY_ENABLED) is .Some(v) && v == "false"
+            for i in 0u64..active.len() {
+                let pid = active[i]
+                if clear_rpc {
+                    let pkt = encode_clear_discord_activity()
+                    let _ = emit_packet(mut ctx, pid, pkt.view_of())
+                } else if get_configured_activity(ctx) is .Some(activity) {
+                    let pkt = encode_discord_activity(activity)
+                    let _ = emit_packet(mut ctx, pid, pkt.view_of())
+                }
+                if !newly_unblocked.is_empty() {
+                    let pkt = encode_unblock_mods(newly_unblocked.view_of())
+                    let _ = emit_packet(mut ctx, pid, pkt.view_of())
+                }
+                if !newly_blocked.is_empty() {
+                    let pkt = encode_block_mods(newly_blocked.view_of())
+                    let _ = emit_packet(mut ctx, pid, pkt.view_of())
+                }
+                if !newly_enabled.is_empty() {
+                    let pkt = encode_enable_mods(newly_enabled.view_of())
+                    let _ = emit_packet(mut ctx, pid, pkt.view_of())
+                }
+                if !newly_disabled.is_empty() {
+                    let pkt = encode_disable_mods(newly_disabled.view_of())
+                    let _ = emit_packet(mut ctx, pid, pkt.view_of())
+                }
+                if new_mp != old_mp {
+                    if new_mp is .Some(mp) {
+                        let pkt = encode_set_miss_penalty(mp)
+                        let _ = emit_packet(mut ctx, pid, pkt.view_of())
+                    }
+                }
+            }
+        } else {
+            for i in 0u64..active.len() {
+                push_client_sync(mut ctx, active[i], false)
+            }
         }
         set_reply(mut ctx, "[Feather] Reloaded and refreshed ${active.len()} Feather client(s).")
         return xb_api.HOT_RET_CANCEL
@@ -244,17 +275,55 @@ pub fn handle_event(mut ctx: xb_api.HotPluginContext) -> i32 {
     if ctx.event_kind == xb_api.HOT_EVENT_LOAD {
         ensure_base_lists(mut ctx)
         ctx.kv.insert(xb_api.own_str(KEY_VERSION), xb_api.own_str(PLUGIN_VERSION_LABEL))
+        ctx.register_command_schema(COMMAND_SCHEMA_JSON)
+        let _ = load_feather_config_into_ctx(mut ctx)
         return xb_api.HOT_RET_ALLOW
     }
 
     if ctx.event_kind == xb_api.HOT_EVENT_RELOAD {
         ensure_base_lists(mut ctx)
         ctx.kv.insert(xb_api.own_str(KEY_VERSION), xb_api.own_str(PLUGIN_VERSION_LABEL))
+        ctx.register_command_schema(COMMAND_SCHEMA_JSON)
+        let _ = load_feather_config_into_ctx(mut ctx)
+        return xb_api.HOT_RET_ALLOW
+    }
+
+    if ctx.event_kind == xb_api.HOT_EVENT_PLAYER_JOIN {
+        if ctx.actor_id != 0u64 {
+            let world = resolve_player_world(ctx, ctx.actor_id)
+            if !world.is_empty() {
+                let pid_key = player_id_key(ctx.actor_id)
+                ctx.kv.insert(xb_api.own_str("feather:p:${pid_key}:world"), world)
+            }
+            let chan_bytes = std.bytes.of_str(FEATHER_CHANNEL)
+            ctx.emit_send_plugin_message(ctx.actor_id, "minecraft:register", chan_bytes.view_of())
+        }
+        return xb_api.HOT_RET_ALLOW
+    }
+
+    if ctx.event_kind == xb_api.HOT_EVENT_TICK {
+        let active = get_active_player_ids(ctx)
+        for i in 0u64..active.len() {
+            let pid = active[i]
+            let pid_key = player_id_key(pid)
+            let wkey = xb_api.own_str("feather:p:${pid_key}:world")
+            let prev = ctx.kv.lookup(wkey) ?? ""
+            let cur = resolve_player_world(ctx, pid)
+            if !cur.is_empty() && cur != prev {
+                ctx.kv.insert(wkey, xb_api.own_str(cur))
+                let wpkt = encode_world_change(cur)
+                let _ = emit_packet(mut ctx, pid, wpkt.view_of())
+            }
+        }
         return xb_api.HOT_RET_ALLOW
     }
 
     if ctx.event_kind == xb_api.HOT_EVENT_PLUGIN_MESSAGE {
         return handle_plugin_message(mut ctx)
+    }
+
+    if ctx.event_kind == xb_api.HOT_EVENT_TAB_COMPLETE {
+        return handle_tab_complete(mut ctx)
     }
 
     if ctx.event_kind == xb_api.HOT_EVENT_PLAYER_QUIT {

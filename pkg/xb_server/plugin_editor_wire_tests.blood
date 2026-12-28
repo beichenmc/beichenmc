@@ -1,0 +1,147 @@
+namespace xb_server
+
+priv fn pew_control(wire: xb_proto.WireItemStack, name: str) -> bool {
+    if !pmw_name_matches(wire, xb_proto.COMP_CUSTOM_NAME, name) { return false }
+    let .Some(bytes) = pmw_component_bytes(wire, xb_proto.COMP_CUSTOM_DATA) else { return false }
+    try {
+        let reader = xb_proto.PacketReader.new(bytes.view_of())
+        let tag = reader.read_nbt_network_tag()?
+        tag is .Compound(data) && data.get_byte("action") == .Some(1i8)
+    } catch { err => { let _ = err; false } }
+}
+
+priv fn pew_open(mut srv: ServerState, target: u64) needs { xb_net.NetTransport } {
+    let batch = plugin_menu_batch_new()
+    plugin_menu_action_open(mut srv, mut batch, target, "edit/1", "Edit", 1u8)
+    let top: Vec<xb_menu.ItemStack> = []
+    for _ in 0..9u64 { top.push(xb_menu.ItemStack.empty()) }
+    srv.plugin_editors.insert(target, PluginEditor { owner: "owner", action_tag: "action", locked_slots: 2u64, top: move top })
+    plugin_menu_action_slot(mut srv, mut batch, target, "edit/1", 1u8, "minecraft:stone", 1u8, "Save", "")
+    plugin_editor_action_stack(mut srv, mut batch, "owner", target, "edit/1", 2u8, "minecraft:stone|3|")
+    plugin_menu_batch_flush(mut srv, batch)
+}
+
+test "editor wire batches real stacks and marked controls, rejects foreign and invalid writes" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let layer_hub = hub.share()
+    provide { xb_net.NetTransport.Loopback(layer_hub) } {
+        let (ok, srv) = psc_test_server()
+        assert ok
+        let p = xb_net.client_connect(hub, "127.0.0.1:41911")
+        pmw_insert_session(mut srv, p, "Alice")
+        pew_open(mut srv, p.raw)
+        let initial = test_drain_packets(hub, p)
+        assert initial.len() == 2u64
+        assert test_count_pkt(initial.view_of(), xb_proto.PLAY_CB_OPEN_SCREEN) == 1u64
+        if pmw_content(initial.view_of()) is .Some(content) {
+            assert content.state_id == 1 && content.items.len() == 45u64
+            assert pew_control(content.items[1], "Save")
+            assert content.items[2].count == 3 && content.items[2].added.is_empty()
+        } else { assert false }
+
+        let bad = plugin_menu_batch_new()
+        plugin_editor_action_stack(mut srv, mut bad, "other", p.raw, "edit/1", 2u8, "")
+        plugin_editor_action_stack(mut srv, mut bad, "owner", p.raw, "edit/0", 2u8, "")
+        plugin_editor_action_stack(mut srv, mut bad, "owner", p.raw, "edit/1", 2u8, "minecraft:stone|2|ff")
+        plugin_editor_action_stack(mut srv, mut bad, "owner", p.raw, "edit/1", 1u8, "minecraft:stone|3|")
+        plugin_editor_action_stack(mut srv, mut bad, "owner", p.raw, "edit/1", 9u8, "minecraft:stone|3|")
+        plugin_menu_action_slot(mut srv, mut bad, p.raw, "edit/1", 2u8, "minecraft:dirt", 1u8, "Save", "")
+        let fake = menu_make_stack(srv, 1u32, 1u8)
+        let data = xb_nbt.NbtCompound.new()
+        data.put_byte("action", 1i8)
+        fake.components.put_compound("minecraft:custom_data", move data)
+        if plugin_stack_encode(srv, fake) is .Some(encoded) {
+            plugin_editor_action_stack(mut srv, mut bad, "owner", p.raw, "edit/1", 2u8, encoded)
+        } else { assert false }
+        plugin_menu_batch_flush(mut srv, bad)
+        let bad_pkts = test_drain_packets(hub, p)
+        let bad_slots = pmw_slots(bad_pkts.view_of())
+        assert bad_pkts.len() == 1u64 && bad_slots.len() == 1u64
+        assert bad_slots[0].slot == 1i16 && bad_slots[0].stack.count == 3
+        assert pmw_component_bytes(bad_slots[0].stack, xb_proto.COMP_CUSTOM_DATA).is_some()
+        if srv.plugin_editors.get_view(p.raw) is .Some(editor) {
+            assert xb_menu.is_empty(editor.top[1]) && editor.top[2].count == 3u8
+        } else { assert false }
+
+        let batch = plugin_menu_batch_new()
+        plugin_editor_action_stack(mut srv, mut batch, "owner", p.raw, "edit/1", 2u8, "minecraft:stone|4|")
+        plugin_editor_action_stack(mut srv, mut batch, "owner", p.raw, "edit/1", 2u8, "")
+        plugin_menu_action_slot(mut srv, mut batch, p.raw, "edit/1", 1u8, "minecraft:stone", 1u8, "Done", "")
+        plugin_menu_batch_flush(mut srv, batch)
+        let packets = test_drain_packets(hub, p)
+        let slots = pmw_slots(packets.view_of())
+        assert packets.len() == 2u64 && slots.len() == 2u64
+        assert slots[0].slot == 2i16 && slots[0].state_id == 3 && slots[0].stack.count == 0
+        assert slots[1].slot == 1i16 && slots[1].state_id == 4 && pew_control(slots[1].stack, "Done")
+        let same = plugin_menu_batch_new()
+        plugin_editor_action_stack(mut srv, mut same, "owner", p.raw, "edit/1", 2u8, "")
+        plugin_menu_action_slot(mut srv, mut same, p.raw, "edit/1", 1u8, "minecraft:stone", 1u8, "Done", "")
+        plugin_menu_batch_flush(mut srv, same)
+        assert test_drain_packets(hub, p).is_empty()
+    }
+    std.sync.Shared.release_mutex(move layer_hub)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "editor click predictions update the physical remote, correct cursor and refresh both inventories" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let layer_hub = hub.share()
+    provide { xb_net.NetTransport.Loopback(layer_hub) } {
+        let (ok, srv) = psc_test_server()
+        assert ok
+        let p = xb_net.client_connect(hub, "127.0.0.1:41912")
+        pmw_insert_session(mut srv, p, "Alice")
+        pew_open(mut srv, p.raw)
+        let initial = test_drain_packets(hub, p)
+        let cid = match pmw_open_screen(initial.view_of()) { .Some(open) => open.container_id, .None => 0 }
+        assert cid > 0
+        if srv.plugin_editors.remove(p.raw) is .Some(editor) {
+            editor.top[2] = xb_menu.ItemStack.empty()
+            srv.plugin_editors.insert(p.raw, move editor)
+        }
+        if srv.sessions.remove(p.raw) is .Some(s) {
+            s.inventory.cursor = menu_make_stack(srv, 1u32, 3u8)
+            srv.sessions.insert(p.raw, move s)
+        }
+        let click = xb_proto.ContainerClick {
+            container_id: cid, state_id: 1, slot_num: 2i16, button_num: 0i8, container_input: 0,
+            changed_slots: [xb_proto.ChangedSlot { slot: 2i16, stack: .Empty }],
+            carried_item: .Item { item_id: 1, count: 3, patch: xb_proto.HashedPatchMap.empty() },
+        }
+        assert plugin_editor_sync_click(mut srv, p.raw, cid, click)
+        assert test_drain_packets(hub, p).is_empty()
+        if srv.menu_remote.get_view(p.raw) is .Some(remote) {
+            assert remote.state_id == 1 && remote.slots[2].count == 0 && remote.cursor.count == 3
+        } else { assert false }
+        if srv.sessions.remove(p.raw) is .Some(s) {
+            s.inventory.slots[36] = menu_make_stack(srv, 1u32, 2u8)
+            s.inventory.cursor = menu_make_stack(srv, 1u32, 1u8)
+            srv.sessions.insert(p.raw, move s)
+        }
+        click.changed_slots = [xb_proto.ChangedSlot { slot: 1i16, stack: .Empty }]
+        assert !plugin_editor_sync_click(mut srv, p.raw, cid, click)
+        let packets = test_drain_packets(hub, p)
+        let slots = pmw_slots(packets.view_of())
+        assert packets.len() == 3u64 && slots.len() == 2u64
+        assert slots[0].slot == 1i16 && slots[0].state_id == 2 && pew_control(slots[0].stack, "Save")
+        assert slots[1].slot == 36i16 && slots[1].state_id == 3 && slots[1].stack.count == 2
+        let (pid, bytes) = packets[2]
+        assert pid == xb_proto.PLAY_CB_SET_CURSOR_ITEM
+        let carried = try {
+            let reader = xb_proto.PacketReader.new(bytes.view_of())
+            let cursor = xb_proto.SetCursorItem.decode(mut reader)?
+            cursor.contents.count
+        } catch { err => { let _ = err; -1i32 } }
+        assert carried == 1
+        assert plugin_menu_resync_click(mut srv, p.raw, cid)
+        let refresh = test_drain_packets(hub, p)
+        assert refresh.len() == 1u64
+        if pmw_content(refresh.view_of()) is .Some(content) {
+            assert content.state_id == 4 && content.carried.count == 1
+            assert content.items[2].count == 0 && content.items[36].count == 2
+            assert pew_control(content.items[1], "Save")
+        } else { assert false }
+    }
+    std.sync.Shared.release_mutex(move layer_hub)
+    std.sync.Shared.release_mutex(move hub)
+}

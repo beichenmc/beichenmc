@@ -49,21 +49,93 @@ pub struct PendingDeathLoot {
     pub dim: u8,
 }
 
-/// Deferred combat/lifecycle plugin event emitted from `pvp_bridge` without adding
-/// `HotLoader` effect requirements to `stage8_bridge` or `stage10_bridge`.
+/// Resolve both direct and deferred death transfers in the captured world.
+/// Any remainder uses the player's throw origin, not a block-centered drop.
+priv fn deliver_death_loot(
+    mut srv: ServerState, move pd: PendingDeathLoot, chest: Option<(i32, i32, i32)>,
+) -> i32 needs { xb_net.NetTransport } {
+    let entered = dim_enter(mut srv, dim_of_code(pd.dim))
+    let previous = srv.stage8.pending_dim
+    srv.stage8.pending_dim = pd.dim
+    let stacks = match chest {
+        .Some((x, y, z)) => deposit_stacks_into_chest(mut srv, x, y, z, move pd.items),
+        .None => move pd.items,
+    }
+    let last = -1i32
+    for elem in mut stacks {
+        let st = std.mem.replace(mut elem, xb_menu.ItemStack.empty())
+        if !xb_menu.is_empty(st) {
+            last = scatter_item_at(mut srv, pd.x, pd.y, pd.z, move st)
+        }
+    }
+    srv.stage8.pending_dim = previous
+    if entered { dim_leave(mut srv) }
+    last
+}
+
+/// Deferred plugin side-effect executed in `flush_pending_console_cmds` where `std.sys.Fs` is available.
+pub enum PendingPluginOp {
+    Command(str)
+    TargetTaggedMob { world: str, tag: str, target: u64 }
+    TeleportDimension {
+        target: u64,
+        dim: xb_survival.SurvivalDim,
+        x: f64,
+        y: f64,
+        z: f64,
+        yaw: f32,
+        pitch: f32,
+    }
+    AddEffect {
+        target: u64,
+        effect: str,
+        duration_ticks: i32,
+        amplifier: u8,
+        ambient: bool,
+        particles: bool,
+        icon: bool,
+    }
+    SetWorldTimeWeather {
+        world: str,
+        day_time: i64,
+        weather: str,
+        duration_ticks: i32,
+    }
+}
+
+/// Run guest callbacks outside the block-update or combat mutation stack.
 pub enum PendingPluginEvent {
+    Committed { actor: u64, event: xb_plugins.CommittedEvent }
+    PortalIgnition {
+        dim: u8,
+        pos: xb_math.BlockPos,
+    }
     PlayerDeath {
         conn_raw: u64,
         name: str,
         uuid: str,
         detail: str,
         inv_snap: str,
+        killer_conn: u64,
+        screen: Option<(i32, xb_proto.TextComponent)>,
+        killer_name: str,
     }
     PlayerRespawn {
         conn_raw: u64,
         name: str,
         uuid: str,
     }
+}
+
+priv fn sanitize_deferred_death_killer(
+    victim_conn: u64,
+    killer_conn: u64,
+    killer_name: str,
+) -> (u64, str) {
+    if killer_conn == 0u64 || killer_conn == victim_conn || killer_name.is_empty() {
+        return (0u64, "")
+    }
+    (killer_conn, killer_name.clone())
 }
 
 /// Converts an online `Session` into a read-only `xb_api.PlayerSnapshot`.
@@ -110,11 +182,16 @@ priv fn collect_online_player_names(srv: ServerState) -> Vec<str> {
     out
 }
 
-/// Compact deterministic inventory snapshot (`sel=<idx>;slot:item:count:dmg:max_dmg|...`).
+/// Compact deterministic inventory snapshot (`sel=<idx>;slot:item:count:dmg:max_dmg;...[;c=slot|encoded...]`).
+/// Plain stacks emit only legacy `slot:item:count:dmg:max_dmg` segments so every existing
+/// consumer keeps working unchanged; optional `;c=slot|<plugin_stack_encode>` segments
+/// carry full components (enchantments, potions, custom names, lore, custom_data, etc.)
+/// and are ignored by consumers that parse only `slot:item:count:dmg:max_dmg`.
 pub fn serialize_inventory_snap(srv: ServerState, inv: xb_menu.PlayerInventory) -> str {
     let b = std.bytes.Bytes.with_capacity(128)
     b.push_str("sel=")
     b.push_u64(inv.selected.to_u64())
+    let comp_parts: Vec<(u64, str)> = []
     for slot in 0..inv.slots.len() {
         let st = inv.slots[slot]
         if !xb_menu.is_empty(st) {
@@ -133,7 +210,21 @@ pub fn serialize_inventory_snap(srv: ServerState, inv: xb_menu.PlayerInventory) 
             b.push_u64(st.damage.to_u64())
             b.push_str(":")
             b.push_u64(st.max_damage.to_u64())
+            if !st.components.is_empty() || !st.enchants.is_empty() || st.potion_id > 0u8 {
+                if plugin_stack_encode(srv, st) is .Some(encoded) {
+                    if !encoded.is_empty() {
+                        comp_parts.push((slot, move encoded))
+                    }
+                }
+            }
         }
+    }
+    for i in 0..comp_parts.len() {
+        let (slot, encoded) = comp_parts[i]
+        b.push_str(";c=")
+        b.push_u64(slot)
+        b.push_str("|")
+        b.push_str(encoded)
     }
     b.into_str_lossy()
 }
@@ -156,6 +247,7 @@ priv fn restore_inventory_from_snap(
     }
     xb_menu.clear_stack(mut inv.cursor)
     let parts = serialized.split(";")
+    let comp_parts: Vec<str> = []
     for i in 0..parts.len() {
         let part = parts[i].trim()
         if part.is_empty() { continue }
@@ -164,6 +256,10 @@ priv fn restore_inventory_from_snap(
                 let clamped = if sel > 8u64 { 8u8 } else { sel.to_u8() }
                 inv.selected = clamped
             }
+            continue
+        }
+        if part.starts_with("c=") {
+            comp_parts.push(part)
             continue
         }
         // Format: slot:item_name_or_id:count:dmg:max_dmg (item_name may contain `:` like `minecraft:diamond`).
@@ -208,6 +304,23 @@ priv fn restore_inventory_from_snap(
             inv.slots[slot_u64] = move st
         }
     }
+    for i in 0..comp_parts.len() {
+        let entry = comp_parts[i]
+        let body = entry[2u64..entry.len()]
+        let pipe_opt: Option<u64> = try {
+            .Some(body.find("|")?)
+        } catch {
+            NotFound { .. } => .None,
+        }
+        let .Some(pipe) = pipe_opt else { continue }
+        let .Some(slot_u64) = parse_u64_safe(body[0u64..pipe]) else { continue }
+        if slot_u64 >= inv.slots.len() { continue }
+        if xb_menu.is_empty(inv.slots[slot_u64]) { continue }
+        let encoded = body[(pipe + 1u64)..body.len()]
+        let .Some(dec) = plugin_stack_decode(srv, encoded) else { continue }
+        if dec.item_id != inv.slots[slot_u64].item_id { continue }
+        inv.slots[slot_u64] = move dec
+    }
     let _ = xb_menu.bump_state(mut inv)
 }
 
@@ -215,13 +328,9 @@ priv fn build_actor_meta_from_session(srv: ServerState, s: Session) -> xb_plugin
     let prefix = srv.plugin_prefixes.lookup(s.name) ?? ""
     let suffix = srv.plugin_suffixes.lookup(s.name) ?? ""
     let color = srv.plugin_chat_colors.lookup(s.name) ?? ""
-    let op_lv = if s.op_level > 0u8 {
-        s.op_level
-    } else if srv.ops.contains(s.name) {
-        4u8
-    } else {
-        0u8
-    }
+    let op_lv = ac_op_level(srv, s)
+    let actor_yaw = if std.f32.is_finite(s.yaw) { s.yaw } else { 0.0f32 }
+    let actor_pitch = if std.f32.is_finite(s.pitch) { s.pitch } else { 0.0f32 }
     xb_plugins.HotActorMeta {
         actor_id: s.conn_id.raw,
         actor_name: s.name.clone(),
@@ -232,11 +341,15 @@ priv fn build_actor_meta_from_session(srv: ServerState, s: Session) -> xb_plugin
         pos_x: s.x,
         pos_y: s.y,
         pos_z: s.z,
+        actor_yaw,
+        actor_pitch,
+        actor_sneaking: s.sneaking,
         meta_prefix: prefix,
         meta_suffix: suffix,
         meta_chat_color: color,
         actor_inventory_snap: serialize_inventory_snap(srv, s.inventory),
         online_players: collect_online_player_names(srv),
+        held_custom_id: "",
     }
 }
 
@@ -254,7 +367,9 @@ priv fn build_actor_meta_from_snap(srv: ServerState, snap: xb_api.PlayerSnapshot
             let prefix = srv.plugin_prefixes.lookup(snap.name) ?? ""
             let suffix = srv.plugin_suffixes.lookup(snap.name) ?? ""
             let color = srv.plugin_chat_colors.lookup(snap.name) ?? ""
-            let op_lv: u8 = if srv.ops.contains(snap.name) { 4u8 } else { 0u8 }
+            let op_lv = ac_op_level_for(srv, "", snap.name)
+            let actor_yaw = if std.f32.is_finite(snap.yaw) { snap.yaw } else { 0.0f32 }
+            let actor_pitch = if std.f32.is_finite(snap.pitch) { snap.pitch } else { 0.0f32 }
             xb_plugins.HotActorMeta {
                 actor_id: snap.id.raw,
                 actor_name: snap.name.clone(),
@@ -265,45 +380,18 @@ priv fn build_actor_meta_from_snap(srv: ServerState, snap: xb_api.PlayerSnapshot
                 pos_x: snap.x,
                 pos_y: snap.y,
                 pos_z: snap.z,
+                actor_yaw,
+                actor_pitch,
+                actor_sneaking: false,
                 meta_prefix: prefix,
                 meta_suffix: suffix,
                 meta_chat_color: color,
                 actor_inventory_snap: "",
                 online_players: collect_online_player_names(srv),
+                held_custom_id: "",
             }
         },
     }
-}
-
-priv fn push_ring_str(mut ring: Vec<str>, cap: u64, entry: str) {
-    if cap == 0u64 { return }
-    if ring.len() >= cap {
-        let keep: Vec<str> = Vec.with_capacity(cap)
-        for i in 1u64..ring.len() {
-            keep.push(ring[i].clone())
-        }
-        ring = move keep
-    }
-    ring.push(xb_api.own_str(entry))
-}
-
-priv fn push_ring_out_msg(
-    mut ring: Vec<(u64, str, Vec<u8>)>,
-    cap: u64,
-    target: u64,
-    channel: str,
-    payload: [u8],
-) {
-    if cap == 0u64 { return }
-    if ring.len() >= cap {
-        let keep: Vec<(u64, str, Vec<u8>)> = Vec.with_capacity(cap)
-        for i in 1u64..ring.len() {
-            let (t, ch, pl) = ring[i]
-            keep.push((t, ch.clone(), xb_api.own_bytes(pl.view_of())))
-        }
-        ring = move keep
-    }
-    ring.push((target, channel.clone(), xb_api.own_bytes(payload)))
 }
 
 priv layer HostWorldView(
@@ -566,7 +654,15 @@ priv fn take_actions_handle(
     }
 }
 
+/// Publishes one sampled `srv.unix_millis` wall clock into plugin runtime inputs.
+/// Repeated calls within one server tick are cached no-ops; nonpositive wall
+/// time removes both keys instead of deriving time from game ticks.
+pub fn sync_plugin_wall_clock(mut srv: ServerState) {
+    srv.hot_plugins.sync_wall_clock(srv.unix_millis)
+}
+
 priv fn take_actions_buf(mut srv: ServerState) -> Vec<xb_api.PluginAction> {
+    sync_plugin_wall_clock(mut srv)
     let buf = std.mem.replace(mut srv.plugin_actions_buf, [])
     buf.clear()
     buf
@@ -580,164 +676,8 @@ priv fn restore_actions_buf(mut srv: ServerState, move buf: Vec<xb_api.PluginAct
 }
 
 // ---------------------------------------------------------------------------
-// Wire encoders for v2 Play packets
+// Wire encoders for v2 Play packets (HUD/tab/sidebar live in plugin_{hud,tab,sidebar}.blood)
 // ---------------------------------------------------------------------------
-
-priv fn send_text_packet_to_target(
-    mut srv: ServerState,
-    target: u64,
-    packet_id: i32,
-    text: str,
-) needs { xb_net.NetTransport } {
-    srv.writer.clear()
-    let enc_ok = try {
-        srv.writer.write_text_component(xb_proto.TextComponent.plain(text))?
-        true
-    } catch {
-        err => {
-            srv.log_line("plugin text packet encode error: ${std.text.show(err)}")
-            false
-        },
-    }
-    if !enc_ok { return }
-    if target == 0u64 {
-        let buf = std.mem.replace(mut srv.tx_buf, std.bytes.Bytes.new())
-        buf.clear()
-        xb_compat.encode_varint(packet_id.cast_unsigned(), mut buf)
-        buf.push_bytes(srv.writer.view_of())
-        let conns = snapshot_play_conns(srv)
-        for i in 0..conns.len() {
-            let _ = send_raw_packet(mut srv, xb_net.ConnId { raw: conns[i] }, buf.view_of())
-        }
-        srv.tx_buf = move buf
-    } else if srv.play_conns.contains(target) {
-        let _ = send_packet_from_writer(mut srv, xb_net.ConnId { raw: target }, packet_id)
-    }
-}
-
-priv fn send_tab_list_to_target(
-    mut srv: ServerState,
-    target: u64,
-    header: str,
-    footer: str,
-) needs { xb_net.NetTransport } {
-    srv.writer.clear()
-    let enc_ok = try {
-        srv.writer.write_text_component(xb_proto.TextComponent.plain(header))?
-        srv.writer.write_text_component(xb_proto.TextComponent.plain(footer))?
-        true
-    } catch {
-        err => {
-            srv.log_line("plugin tab_list packet encode error: ${std.text.show(err)}")
-            false
-        },
-    }
-    if !enc_ok { return }
-    if target == 0u64 {
-        let buf = std.mem.replace(mut srv.tx_buf, std.bytes.Bytes.new())
-        buf.clear()
-        xb_compat.encode_varint(PLAY_CB_TAB_LIST_ID.cast_unsigned(), mut buf)
-        buf.push_bytes(srv.writer.view_of())
-        let conns = snapshot_play_conns(srv)
-        for i in 0..conns.len() {
-            let _ = send_raw_packet(mut srv, xb_net.ConnId { raw: conns[i] }, buf.view_of())
-        }
-        srv.tx_buf = move buf
-    } else if srv.play_conns.contains(target) {
-        let _ = send_packet_from_writer(mut srv, xb_net.ConnId { raw: target }, PLAY_CB_TAB_LIST_ID)
-    }
-}
-
-priv fn send_writer_to_opt(
-    mut srv: ServerState,
-    target_opt: Option<u64>,
-    packet_id: i32,
-) needs { xb_net.NetTransport } {
-    match target_opt {
-        .Some(cid) => {
-            if srv.play_conns.contains(cid) {
-                let _ = send_packet_from_writer(mut srv, xb_net.ConnId { raw: cid }, packet_id)
-            }
-        },
-        .None => {
-            if !srv.play_conns.is_empty() {
-                broadcast_all_play(mut srv, packet_id)
-            }
-        },
-    }
-}
-
-priv fn send_boss_event_to_target(
-    mut srv: ServerState,
-    target: u64,
-) needs { xb_net.NetTransport } {
-    if target == 0u64 {
-        if !srv.play_conns.is_empty() {
-            broadcast_all_play(mut srv, PLAY_CB_BOSS_EVENT_ID)
-        }
-    } else if srv.play_conns.contains(target) {
-        let _ = send_packet_from_writer(mut srv, xb_net.ConnId { raw: target }, PLAY_CB_BOSS_EVENT_ID)
-    }
-}
-
-priv fn send_menu_slot_pkt(
-    mut srv: ServerState,
-    to_conn: xb_net.ConnId,
-    cid: i32,
-    slot: i16,
-    item_id: i32,
-    count: u8,
-    display_name: str,
-    lore: str,
-) needs { xb_net.NetTransport } {
-    srv.writer.clear()
-    srv.writer.write_varint(cid)
-    srv.writer.write_varint(1)
-    srv.writer.write_i16_be(slot)
-    if count == 0u8 || item_id <= 0 {
-        srv.writer.write_varint(0)
-        let _ = send_packet_from_writer(mut srv, to_conn, xb_proto.PLAY_CB_CONTAINER_SET_SLOT)
-        return
-    }
-    srv.writer.write_varint(count.to_i32())
-    srv.writer.write_varint(item_id)
-    let lore_lines: Vec<str> = []
-    if !lore.is_empty() {
-        let raw_lines = lore.split("\n")
-        for li in 0..raw_lines.len() {
-            if !raw_lines[li].is_empty() {
-                lore_lines.push(xb_api.own_str(raw_lines[li]))
-            }
-        }
-    }
-    let has_name = !display_name.is_empty()
-    let has_lore = !lore_lines.is_empty()
-    let added: i32 = (if has_name { 1 } else { 0 }) + (if has_lore { 1 } else { 0 })
-    srv.writer.write_varint(added)
-    srv.writer.write_varint(0)
-    let enc_ok = try {
-        if has_name {
-            srv.writer.write_varint(COMP_CUSTOM_NAME_ID)
-            srv.writer.write_text_component(xb_proto.TextComponent.plain(display_name))?
-        }
-        if has_lore {
-            srv.writer.write_varint(COMP_LORE_ID)
-            srv.writer.write_varint(lore_lines.len().to_i32())
-            for li in 0..lore_lines.len() {
-                srv.writer.write_text_component(xb_proto.TextComponent.plain(lore_lines[li]))?
-            }
-        }
-        true
-    } catch {
-        err => {
-            srv.log_line("plugin menu slot encode error: ${std.text.show(err)}")
-            false
-        },
-    }
-    if enc_ok {
-        let _ = send_packet_from_writer(mut srv, to_conn, xb_proto.PLAY_CB_CONTAINER_SET_SLOT)
-    }
-}
 
 priv fn normalize_display_kind(kind: str) -> str {
     let low = ascii_lower_str(kind.trim())
@@ -800,331 +740,6 @@ priv fn angle_deg_to_u8(deg: f32) -> u8 {
     ((deg * 256.0f32 / 360.0f32).to_i32() & 255).to_u8()
 }
 
-priv fn send_display_entity_data(
-    mut srv: ServerState,
-    target_opt: Option<u64>,
-    ent: xb_plugins.HostDisplayEntity,
-) needs { xb_net.NetTransport } {
-    srv.writer.clear()
-    srv.writer.write_varint(ent.entity_id)
-    // Entry 0: META_ENTITY_FLAGS (ser 0 BYTE); 0x40 = glowing
-    srv.writer.write_u8(0u8)
-    srv.writer.write_varint(0)
-    srv.writer.write_u8(if ent.glowing { 0x40u8 } else { 0u8 })
-    // Entry 5: META_NO_GRAVITY (ser 8 BOOLEAN)
-    srv.writer.write_u8(5u8)
-    srv.writer.write_varint(8)
-    srv.writer.write_bool(true)
-    let kind_short = normalize_display_kind(ent.entity_kind)
-    let sc = if ent.scale > 0.0f32 { ent.scale } else { 1.0f32 }
-    let bb = if ent.billboard <= 3u8 { ent.billboard } else { 3u8 }
-    let enc_ok = try {
-        if kind_short == "text_display" {
-            // Entry 12: DATA_SCALE_ID (ser 39 VECTOR3)
-            srv.writer.write_u8(12u8)
-            srv.writer.write_varint(39)
-            srv.writer.write_f32_be(sc)
-            srv.writer.write_f32_be(sc)
-            srv.writer.write_f32_be(sc)
-            // Entry 15: DATA_BILLBOARD (ser 0 BYTE)
-            srv.writer.write_u8(15u8)
-            srv.writer.write_varint(0)
-            srv.writer.write_u8(bb)
-            // Entry 23: DATA_TEXT_ID (ser 5 COMPONENT)
-            srv.writer.write_u8(23u8)
-            srv.writer.write_varint(5)
-            srv.writer.write_text_component(xb_proto.TextComponent.plain(ent.text))?
-        } else if kind_short == "item_display" || kind_short == "block_display" {
-            srv.writer.write_u8(12u8)
-            srv.writer.write_varint(39)
-            srv.writer.write_f32_be(sc)
-            srv.writer.write_f32_be(sc)
-            srv.writer.write_f32_be(sc)
-            srv.writer.write_u8(15u8)
-            srv.writer.write_varint(0)
-            srv.writer.write_u8(bb)
-            if !ent.text.is_empty() {
-                srv.writer.write_u8(2u8)
-                srv.writer.write_varint(6)
-                srv.writer.write_bool(true)
-                srv.writer.write_text_component(xb_proto.TextComponent.plain(ent.text))?
-                srv.writer.write_u8(3u8)
-                srv.writer.write_varint(8)
-                srv.writer.write_bool(true)
-            }
-        } else if !ent.text.is_empty() {
-            srv.writer.write_u8(2u8)
-            srv.writer.write_varint(6)
-            srv.writer.write_bool(true)
-            srv.writer.write_text_component(xb_proto.TextComponent.plain(ent.text))?
-            srv.writer.write_u8(3u8)
-            srv.writer.write_varint(8)
-            srv.writer.write_bool(true)
-        }
-        true
-    } catch {
-        err => {
-            srv.log_line("plugin display entity data encode error: ${std.text.show(err)}")
-            false
-        },
-    }
-    if !enc_ok { return }
-    srv.writer.write_u8(0xFFu8)
-    send_writer_to_opt(mut srv, target_opt, xb_proto.PLAY_CB_SET_ENTITY_DATA)
-}
-
-priv fn send_display_spawn_and_meta(
-    mut srv: ServerState,
-    target_opt: Option<u64>,
-    ent: xb_plugins.HostDisplayEntity,
-) needs { xb_net.NetTransport } {
-    let etype = resolve_display_entity_type_id(srv, ent.entity_kind)
-    let y_rot_b = angle_deg_to_u8(ent.yaw)
-    srv.writer.clear()
-    xb_proto.AddEntity {
-        id: ent.entity_id,
-        uuid: xb_proto.Uuid.offline_player("xb_disp:${ent.entity_key}"),
-        entity_type: etype,
-        x: ent.x,
-        y: ent.y,
-        z: ent.z,
-        vx: 0.0,
-        vy: 0.0,
-        vz: 0.0,
-        x_rot: angle_deg_to_u8(ent.pitch),
-        y_rot: y_rot_b,
-        y_head_rot: y_rot_b,
-        data: 0,
-    }.encode(mut srv.writer)
-    send_writer_to_opt(mut srv, target_opt, xb_proto.PLAY_CB_ADD_ENTITY)
-    send_display_entity_data(mut srv, target_opt, ent)
-}
-
-priv fn bossbar_wire_uuid(scope_target: u64, bar_id: str) -> xb_proto.Uuid {
-    xb_proto.Uuid.offline_player("xb_boss:$scope_target:$bar_id")
-}
-
-priv fn send_bossbar_add_pkt(
-    mut srv: ServerState,
-    scope_target: u64,
-    dest_opt: Option<u64>,
-    bar_id: str,
-    title: str,
-    progress: f32,
-    color: u8,
-    style: u8,
-) needs { xb_net.NetTransport } {
-    let uid = bossbar_wire_uuid(scope_target, bar_id)
-    let clamped_p = clamp_progress_01(progress)
-    let c: i32 = if color <= 6u8 { color.to_i32() } else { 0 }
-    let st: i32 = if style <= 4u8 { style.to_i32() } else { 0 }
-    srv.writer.clear()
-    srv.writer.write_uuid(uid)
-    srv.writer.write_varint(0)
-    let enc_ok = try {
-        srv.writer.write_text_component(xb_proto.TextComponent.plain(title))?
-        true
-    } catch {
-        err => {
-            srv.log_line("plugin bossbar add encode error: ${std.text.show(err)}")
-            false
-        },
-    }
-    if !enc_ok { return }
-    srv.writer.write_f32_be(clamped_p)
-    srv.writer.write_varint(c)
-    srv.writer.write_varint(st)
-    srv.writer.write_u8(0u8)
-    send_writer_to_opt(mut srv, dest_opt, PLAY_CB_BOSS_EVENT_ID)
-}
-
-priv fn send_bossbar_update_pkts(
-    mut srv: ServerState,
-    target: u64,
-    bar_id: str,
-    title: str,
-    progress: f32,
-    color: u8,
-    style: u8,
-) needs { xb_net.NetTransport } {
-    let uid = bossbar_wire_uuid(target, bar_id)
-    let clamped_p = clamp_progress_01(progress)
-    let c: i32 = if color <= 6u8 { color.to_i32() } else { 0 }
-    let st: i32 = if style <= 4u8 { style.to_i32() } else { 0 }
-    // UpdateProgress (action 2)
-    srv.writer.clear()
-    srv.writer.write_uuid(uid)
-    srv.writer.write_varint(2)
-    srv.writer.write_f32_be(clamped_p)
-    send_boss_event_to_target(mut srv, target)
-    // UpdateName (action 3)
-    srv.writer.clear()
-    srv.writer.write_uuid(uid)
-    srv.writer.write_varint(3)
-    let enc_ok = try {
-        srv.writer.write_text_component(xb_proto.TextComponent.plain(title))?
-        true
-    } catch {
-        err => {
-            srv.log_line("plugin bossbar name encode error: ${std.text.show(err)}")
-            false
-        },
-    }
-    if enc_ok {
-        send_boss_event_to_target(mut srv, target)
-    }
-    // UpdateStyle (action 4)
-    srv.writer.clear()
-    srv.writer.write_uuid(uid)
-    srv.writer.write_varint(4)
-    srv.writer.write_varint(c)
-    srv.writer.write_varint(st)
-    send_boss_event_to_target(mut srv, target)
-}
-
-priv fn send_bossbar_remove_pkt(
-    mut srv: ServerState,
-    target: u64,
-    bar_id: str,
-) needs { xb_net.NetTransport } {
-    let uid = bossbar_wire_uuid(target, bar_id)
-    srv.writer.clear()
-    srv.writer.write_uuid(uid)
-    srv.writer.write_varint(1)
-    send_boss_event_to_target(mut srv, target)
-}
-
-priv fn send_sidebar_to_conn(
-    mut srv: ServerState,
-    cid: u64,
-    title: str,
-    lines: [str],
-) needs { xb_net.NetTransport } {
-    let prev_lines: Vec<str> = []
-    if srv.hot_plugins.sidebars.get_view(cid) is .Some(prev_entry) {
-        for pi in 0..prev_entry.1.len() {
-            prev_lines.push(xb_api.own_str(prev_entry.1[pi]))
-        }
-    }
-    let conn = xb_net.ConnId { raw: cid }
-    if lines.is_empty() {
-        if srv.hot_plugins.sidebar_has_obj.contains(cid) {
-            srv.writer.clear()
-            srv.writer.write_varint(1)
-            srv.writer.write_str("")
-            let _ = send_packet_from_writer(mut srv, conn, PLAY_CB_SET_DISPLAY_OBJECTIVE_ID)
-            srv.writer.clear()
-            srv.writer.write_str("xb_sb")
-            srv.writer.write_i8(1i8)
-            let _ = send_packet_from_writer(mut srv, conn, PLAY_CB_SET_OBJECTIVE_ID)
-            let _ = srv.hot_plugins.sidebar_has_obj.remove(cid)
-        }
-        let _ = srv.hot_plugins.sidebars.remove(cid)
-        return
-    }
-    let has_obj = srv.hot_plugins.sidebar_has_obj.contains(cid)
-    let method: i8 = if !has_obj { 0i8 } else { 2i8 }
-    srv.writer.clear()
-    srv.writer.write_str("xb_sb")
-    srv.writer.write_i8(method)
-    let enc_ok = try {
-        srv.writer.write_text_component(xb_proto.TextComponent.plain(title))?
-        true
-    } catch {
-        err => {
-            srv.log_line("plugin sidebar objective encode error: ${std.text.show(err)}")
-            false
-        },
-    }
-    if !enc_ok { return }
-    srv.writer.write_varint(0)
-    srv.writer.write_bool(false)
-    let _ = send_packet_from_writer(mut srv, conn, PLAY_CB_SET_OBJECTIVE_ID)
-    if !has_obj {
-        srv.writer.clear()
-        srv.writer.write_varint(1)
-        srv.writer.write_str("xb_sb")
-        let _ = send_packet_from_writer(mut srv, conn, PLAY_CB_SET_DISPLAY_OBJECTIVE_ID)
-        let _ = srv.hot_plugins.sidebar_has_obj.insert(cid)
-    } else {
-        for pi in 0..prev_lines.len() {
-            let old_line = prev_lines[pi]
-            let still_present = false
-            for ni in 0..lines.len() {
-                if lines[ni] == old_line {
-                    still_present = true
-                    break
-                }
-            }
-            if !still_present {
-                srv.writer.clear()
-                srv.writer.write_str(old_line)
-                srv.writer.write_bool(true)
-                srv.writer.write_str("xb_sb")
-                let _ = send_packet_from_writer(mut srv, conn, PLAY_CB_RESET_SCORE_ID)
-            }
-        }
-    }
-    let n = lines.len()
-    for idx in 0..n {
-        let score_val = (n - idx).to_i32()
-        srv.writer.clear()
-        srv.writer.write_str(lines[idx])
-        srv.writer.write_str("xb_sb")
-        srv.writer.write_varint(score_val)
-        srv.writer.write_bool(false)
-        srv.writer.write_bool(false)
-        let _ = send_packet_from_writer(mut srv, conn, PLAY_CB_SET_SCORE_ID)
-    }
-    srv.hot_plugins.sidebars.insert(
-        cid,
-        (xb_api.own_str(title), xb_api.own_str_vec(lines)),
-    )
-}
-
-priv fn send_team_meta_pkt(
-    mut srv: ServerState,
-    target_opt: Option<u64>,
-    team: xb_plugins.HostTeamMeta,
-    remove_first: bool,
-) needs { xb_net.NetTransport } {
-    if remove_first {
-        srv.writer.clear()
-        srv.writer.write_str(team.team_name)
-        srv.writer.write_i8(1i8)
-        send_writer_to_opt(mut srv, target_opt, PLAY_CB_SET_PLAYER_TEAM_ID)
-    }
-    srv.writer.clear()
-    srv.writer.write_str(team.team_name)
-    srv.writer.write_i8(0i8)
-    let enc_ok = try {
-        srv.writer.write_text_component(xb_proto.TextComponent.plain(team.display_name))?
-        srv.writer.write_text_component(xb_proto.TextComponent.plain(team.prefix))?
-        srv.writer.write_text_component(xb_proto.TextComponent.plain(team.suffix))?
-        true
-    } catch {
-        err => {
-            srv.log_line("plugin team meta encode error: ${std.text.show(err)}")
-            false
-        },
-    }
-    if !enc_ok { return }
-    srv.writer.write_varint(if team.nametag_vis <= 3u8 { team.nametag_vis.to_i32() } else { 0 })
-    srv.writer.write_varint(0)
-    if team.color <= 15u8 {
-        srv.writer.write_bool(true)
-        srv.writer.write_varint(team.color.to_i32())
-    } else {
-        srv.writer.write_bool(false)
-    }
-    srv.writer.write_i8(1i8)
-    srv.writer.write_varint(team.members.len().to_i32())
-    for mi in 0..team.members.len() {
-        srv.writer.write_str(team.members[mi])
-    }
-    send_writer_to_opt(mut srv, target_opt, PLAY_CB_SET_PLAYER_TEAM_ID)
-}
-
 priv fn clone_host_display_entity(ent: xb_plugins.HostDisplayEntity) -> xb_plugins.HostDisplayEntity {
     xb_plugins.HostDisplayEntity {
         entity_id: ent.entity_id,
@@ -1151,6 +766,7 @@ priv fn clone_host_team_meta(tm: xb_plugins.HostTeamMeta) -> xb_plugins.HostTeam
         suffix: xb_api.own_str(tm.suffix),
         color: tm.color,
         nametag_vis: tm.nametag_vis,
+        friendly_flags: tm.friendly_flags,
         members: xb_api.own_str_vec(tm.members.view_of()),
     }
 }
@@ -1185,10 +801,6 @@ priv fn alloc_plugin_entity_id(mut srv: ServerState) -> i32 {
     eid
 }
 
-priv fn is_default_world_name(world: str) -> bool {
-    world.is_empty() || world == "world" || world == "overworld" || world == "minecraft:overworld"
-}
-
 priv fn clamp_progress_01(p: f32) -> f32 {
     if p < 0.0f32 {
         0.0f32
@@ -1199,396 +811,9 @@ priv fn clamp_progress_01(p: f32) -> f32 {
     }
 }
 
-priv fn push_http_audit_bounded(
-    mut log: Vec<xb_plugins.HostHttpAudit>,
-    cap: u64,
-    move entry: xb_plugins.HostHttpAudit,
-) {
-    if cap == 0u64 { return }
-    if log.len() >= cap {
-        try {
-            let _ = log.remove(0u64)?
-        } catch {
-            NotFound { .. } => return,
-        }
-    }
-    log.push(move entry)
-}
-
-priv fn push_http_req_bounded(
-    mut queue: Vec<xb_plugins.HostHttpRequest>,
-    cap: u64,
-    move entry: xb_plugins.HostHttpRequest,
-) {
-    if cap == 0u64 { return }
-    if queue.len() >= cap {
-        try {
-            let _ = queue.remove(0u64)?
-        } catch {
-            NotFound { .. } => return,
-        }
-    }
-    queue.push(move entry)
-}
-
-// ---------------------------------------------------------------------------
-// Outbound plugin HTTP egress state, validation, and live async FIFO pump
-// ---------------------------------------------------------------------------
-
-priv struct InflightHttpPost {
-    seq: u64,
-    host: str,
-    body_len: u64,
-}
-
-/// Completions stay associated with requests even if the audit log rolls over.
-/// Never retain credentials, plugin-provided tags or unredacted URLs here.
-pub struct HttpEgressState {
-    inflight: std.VecDeque<InflightHttpPost>,
-    next_seq: u64,
-    submit_backoff_until: u64,
-}
-
-pub fn HttpEgressState.new() -> HttpEgressState {
-    HttpEgressState {
-        inflight: std.VecDeque.new(),
-        next_seq: 1u64,
-        submit_backoff_until: 0u64,
-    }
-}
-
-priv fn audit_blocked_http_post(mut srv: ServerState, reason: str, body_len: u64) {
-    srv.log_line("blocked plugin HttpPostJson tag=<redacted> url=<redacted> reason=$reason")
-    push_http_audit_bounded(
-        mut srv.hot_plugins.http_egress_log,
-        HTTP_EGRESS_RING_CAP,
-        xb_plugins.HostHttpAudit {
-            tag: xb_api.own_str("<redacted>"),
-            host: xb_api.own_str(""),
-            redacted_url: xb_api.own_str("<redacted>"),
-            allowed: false,
-            reason: xb_api.own_str(reason),
-            body_len,
-        },
-    )
-}
-
-priv fn is_safe_http_tag(tag: str) -> bool {
-    let n = tag.len()
-    if n == 0u64 || n > MAX_HTTP_TAG_BYTES {
-        return false
-    }
-    for i in 0..n {
-        let b = tag.byte(i)
-        let ok = (b >= 97u8 && b <= 122u8)
-            || (b >= 65u8 && b <= 90u8)
-            || (b >= 48u8 && b <= 57u8)
-            || b == 95u8
-            || b == 45u8
-            || b == 46u8
-            || b == 58u8
-        if !ok {
-            return false
-        }
-    }
-    true
-}
-
-/// Strict live egress check: exact lowercase `https://` scheme and exact
-/// `discord.com` or `discordapp.com` host (optional `:443` only).
-priv fn validate_live_discord_url(url: str) -> Result<str, str> {
-    if !xb_http_tls.validate_post_url(url) {
-        return .Err("host_or_url_not_allowed")
-    }
-    .Ok(if url.starts_with("https://discord.com") { "discord.com" } else { "discordapp.com" })
-}
-
-priv fn validate_live_auth_header(auth_header: str) -> Result<(), str> {
-    if xb_http_tls.validate_auth_header(auth_header) { .Ok(()) } else { .Err("invalid_auth_header") }
-}
-
-priv fn record_http_status(mut srv: ServerState, code: i32) {
-    let .Some(item) = srv.http_egress.inflight.pop_front() else { return }
-    let InflightHttpPost { seq, host, body_len } = item
-    let redacted_url = "https://$host/<redacted>"
-    let status_reason = "status=$code"
-    srv.log_line("http egress seq=$seq tag=<redacted> host=$host url=$redacted_url status=$code")
-    push_http_audit_bounded(
-        mut srv.hot_plugins.http_egress_log,
-        HTTP_EGRESS_RING_CAP,
-        xb_plugins.HostHttpAudit {
-            tag: xb_api.own_str("<redacted>"),
-            host: move host,
-            redacted_url: move redacted_url,
-            allowed: true,
-            reason: move status_reason,
-            body_len,
-        },
-    )
-}
-
-/// Drains completed `xb_http_tls.PostRelay` statuses and enqueues pending posts off-tick
-/// via explicit bounded FIFO state. Called unconditionally from `step_tick`
-/// (including frozen ticks and standby). Zero loops or relay calls when not live, idle, or detached.
-pub fn pump_http_egress(mut srv: ServerState) {
-    if !srv.config.http_live {
-        return
-    }
-    let has_pending = !srv.hot_plugins.pending_http_posts.is_empty()
-    let has_inflight = !srv.http_egress.inflight.is_empty()
-    if !has_pending && !has_inflight {
-        return
-    }
-    let relay_key = srv.config.http_relay
-    if relay_key == 0u64 {
-        return
-    }
-    let polled_any = false
-    if has_inflight {
-        for _ in 0..HTTP_POLL_PER_TICK {
-            match xb_http_tls.poll_relay_status(relay_key) {
-                .Some(code) => {
-                    polled_any = true
-                    record_http_status(mut srv, code)
-                },
-                .None => break,
-            }
-        }
-        if polled_any {
-            srv.http_egress.submit_backoff_until = 0u64
-        }
-    }
-    if !has_pending {
-        return
-    }
-    if srv.http_egress.submit_backoff_until > 0u64 && srv.tick < srv.http_egress.submit_backoff_until {
-        return
-    }
-    let queued = std.mem.replace(mut srv.hot_plugins.pending_http_posts, [])
-    let keep: Vec<xb_plugins.HostHttpRequest> = []
-    let submitted_now: u64 = 0u64
-    let stop_submitting = false
-    let fail_all_reason = ""
-    let loopback_port = srv.config.http_test_loopback
-    for req in move queued {
-        let inflight_now = srv.http_egress.inflight.len()
-        if !stop_submitting && submitted_now < HTTP_SUBMIT_PER_TICK && inflight_now < xb_http_tls.POST_MAX_INFLIGHT {
-            match move req {
-                xb_plugins.HostHttpRequest {
-                    tag,
-                    host,
-                    url,
-                    redacted_url,
-                    json_body,
-                    auth_header,
-                    has_auth,
-                } => {
-                    let body_len = json_body.len()
-                    let post = xb_http_tls.PostRequest {
-                        url: move url,
-                        json_body: move json_body,
-                        auth_header: move auth_header,
-                        loopback_port,
-                    }
-                    let (enq_status, back_opt) = xb_http_tls.enqueue_post(relay_key, move post)
-                    match enq_status {
-                        .Accepted => {
-                            submitted_now += 1u64
-                            srv.http_egress.submit_backoff_until = 0u64
-                            let seq = srv.http_egress.next_seq
-                            srv.http_egress.next_seq += 1u64
-                            let safe_host = if host == "discord.com" || host == "discordapp.com" { move host } else { xb_api.own_str("") }
-                            srv.http_egress.inflight.push_back(InflightHttpPost { seq, host: move safe_host, body_len })
-                        },
-                        .Full => {
-                            stop_submitting = true
-                            srv.http_egress.submit_backoff_until = srv.tick + HTTP_RETRY_INTERVAL_TICKS
-                            match move back_opt {
-                                .Some(back) => {
-                                    keep.push(xb_plugins.HostHttpRequest {
-                                        tag: move tag,
-                                        host: move host,
-                                        url: move back.url,
-                                        redacted_url: move redacted_url,
-                                        json_body: move back.json_body,
-                                        auth_header: move back.auth_header,
-                                        has_auth,
-                                    })
-                                },
-                                .None => (),
-                            }
-                        },
-                        .Closed => {
-                            stop_submitting = true
-                            fail_all_reason = "relay_closed"
-                            srv.http_egress.submit_backoff_until = 0u64
-                            audit_blocked_http_post(mut srv, "relay_closed", body_len)
-                        },
-                        .NoRelay => {
-                            stop_submitting = true
-                            fail_all_reason = "relay_unavailable"
-                            srv.http_egress.submit_backoff_until = 0u64
-                            audit_blocked_http_post(mut srv, "relay_unavailable", body_len)
-                        },
-                        .Invalid => {
-                            audit_blocked_http_post(mut srv, "submit_rejected", body_len)
-                        },
-                    }
-                },
-            }
-        } else if !fail_all_reason.is_empty() {
-            audit_blocked_http_post(mut srv, fail_all_reason, req.json_body.len())
-        } else {
-            keep.push(move req)
-        }
-    }
-    srv.hot_plugins.pending_http_posts = move keep
-}
-
-priv fn shutdown_http_posts(mut srv: ServerState) {
-    if !srv.config.http_live {
-        return
-    }
-    let relay_key = srv.config.http_relay
-    if !srv.http_egress.inflight.is_empty() {
-        if relay_key != 0u64 {
-            for _ in 0..HTTP_EGRESS_RING_CAP {
-                match xb_http_tls.poll_relay_status(relay_key) {
-                    .Some(code) => record_http_status(mut srv, code),
-                    .None => break,
-                }
-            }
-        }
-        srv.http_egress.inflight.clear()
-    }
-    let dropped = std.mem.replace(mut srv.hot_plugins.pending_http_posts, [])
-    for req in move dropped {
-        push_http_audit_bounded(
-            mut srv.hot_plugins.http_egress_log,
-            HTTP_EGRESS_RING_CAP,
-            xb_plugins.HostHttpAudit {
-                tag: xb_api.own_str("<redacted>"),
-                host: xb_api.own_str(""),
-                redacted_url: xb_api.own_str("<redacted>"),
-                allowed: false,
-                reason: xb_api.own_str("shutdown"),
-                body_len: req.json_body.len(),
-            },
-        )
-    }
-    srv.http_egress.submit_backoff_until = 0u64
-}
-
-priv fn kv_escape(s: str) -> str {
-    let out = std.bytes.Bytes.with_capacity(s.len())
-    for i in 0..s.len() {
-        let b = s.byte(i)
-        if b == 92u8 {
-            out.push_str("\\\\")
-        } else if b == 10u8 {
-            out.push_str("\\n")
-        } else if b == 13u8 {
-            out.push_str("\\r")
-        } else if b == 61u8 {
-            out.push_str("\\=")
-        } else {
-            out.push_byte(b)
-        }
-    }
-    out.into_str_lossy()
-}
-
-priv fn kv_unescape(s: str) -> str {
-    let out = std.bytes.Bytes.with_capacity(s.len())
-    let n = s.len()
-    let i: u64 = 0u64
-    while i < n {
-        let b = s.byte(i)
-        if b == 92u8 && i + 1u64 < n {
-            let nxt = s.byte(i + 1u64)
-            if nxt == 92u8 {
-                out.push_byte(92u8)
-            } else if nxt == 110u8 {
-                out.push_byte(10u8)
-            } else if nxt == 114u8 {
-                out.push_byte(13u8)
-            } else if nxt == 61u8 {
-                out.push_byte(61u8)
-            } else {
-                out.push_byte(nxt)
-            }
-            i += 2u64
-        } else {
-            out.push_byte(b)
-            i += 1u64
-        }
-    }
-    out.into_str_lossy()
-}
-
-priv fn serialize_kv_map(m: Map<str, str>) -> str {
-    let keys = m.keys_view()
-    let sorted: Vec<str> = Vec.with_capacity(keys.len())
-    for i in 0..keys.len() {
-        sorted.push(keys[i].clone())
-    }
-    sorted.sort()
-    let b = std.bytes.Bytes.with_capacity(256)
-    for i in 0..sorted.len() {
-        let k = sorted[i]
-        if m.lookup(k) is .Some(v) {
-            b.push_str(kv_escape(k))
-            b.push_byte(61u8)
-            b.push_str(kv_escape(v))
-            b.push_byte(10u8)
-        }
-    }
-    b.into_str_lossy()
-}
-
-priv fn parse_kv_map(raw: str) -> Map<str, str> {
-    let out: Map<str, str> = Map.new()
-    let lines = raw.lines()
-    for i in 0..lines.len() {
-        let line = lines[i]
-        if line.is_empty() { continue }
-        // Find first unescaped `=`.
-        let n = line.len()
-        let eq_pos: Option<u64> = .None
-        let j: u64 = 0u64
-        while j < n {
-            let b = line.byte(j)
-            if b == 92u8 && j + 1u64 < n {
-                j += 2u64
-                continue
-            }
-            if b == 61u8 {
-                eq_pos = .Some(j)
-                break
-            }
-            j += 1u64
-        }
-        if eq_pos is .Some(ep) {
-            let k = kv_unescape(line[0..ep])
-            let v = kv_unescape(line[(ep + 1u64)..n])
-            if !k.is_empty() {
-                out.insert(xb_api.own_str(k), xb_api.own_str(v))
-            }
-        }
-    }
-    out
-}
-
-priv fn plugin_data_file_path(work_dir: str, plugin_name: str) -> Option<str> {
-    if !xb_plugins.is_safe_plugin_name(plugin_name) {
-        return .None
-    }
-    let dir = std.path.join(work_dir, "plugins_data")
-    .Some(std.path.join(dir, "$plugin_name.kv"))
-}
-
 /// Loads persisted KV entries from `<work_dir>/plugins_data/<plugin_name>.kv` into
-/// `srv.hot_plugins.persisted_store` before `HOT_EVENT_LOAD`.
+/// `srv.hot_plugins.persisted_store` and indexes bounded plugin resources before
+/// `HOT_EVENT_LOAD` (including when no persisted KV store exists yet).
 pub fn preload_plugin_data_from_disk(
     mut srv: ServerState,
     plugin_name: str,
@@ -1599,58 +824,24 @@ pub fn preload_plugin_data_from_disk(
     } catch {
         std.sys.IoError { .. } => false,
     }
-    if !exists {
-        return
+    if exists {
+        let raw_opt: Option<str> = try {
+            .Some(std.sys.Fs.read_text(fpath)?)
+        } catch {
+            std.sys.IoError { .. } | std.Malformed { .. } => .None,
+        }
+        if raw_opt is .Some(raw) {
+            let parsed = parse_kv_map(raw)
+            srv.hot_plugins.preload_plugin_data(plugin_name, move parsed)
+        }
     }
-    let raw_opt: Option<str> = try {
-        .Some(std.sys.Fs.read_text(fpath)?)
-    } catch {
-        std.sys.IoError { .. } | std.Malformed { .. } => .None,
-    }
-    if raw_opt is .Some(raw) {
-        let parsed = parse_kv_map(raw)
-        srv.hot_plugins.preload_plugin_data(plugin_name, move parsed)
-    }
+    plugin_index_resources(mut srv, plugin_name)
 }
 
 /// Flushes any dirty plugin persisted KV maps to `<work_dir>/plugins_data/<plugin>.kv`.
 /// Zero allocations when `dirty_persisted_plugins` is empty.
 pub fn flush_dirty_plugin_data(mut srv: ServerState) needs { std.sys.Fs } {
-    if srv.hot_plugins.dirty_persisted_plugins.is_empty() {
-        return
-    }
-    let dirty_names: Vec<str> = []
-    let items = srv.hot_plugins.dirty_persisted_plugins.items_view()
-    for i in 0..items.len() {
-        dirty_names.push(items[i].clone())
-    }
-    srv.hot_plugins.dirty_persisted_plugins = Set.new()
-    let data_dir = std.path.join(srv.config.work_dir, "plugins_data")
-    let dir_ok = try {
-        if !std.sys.Fs.exists(data_dir)? {
-            std.sys.Fs.make_dir_all(data_dir)?
-        }
-        true
-    } catch {
-        std.sys.IoError { .. } => false,
-    }
-    if !dir_ok {
-        return
-    }
-    for i in 0..dirty_names.len() {
-        let pname = dirty_names[i]
-        let .Some(fpath) = plugin_data_file_path(srv.config.work_dir, pname) else { continue }
-        let content = match srv.hot_plugins.persisted_store.get_view(pname) {
-            .Some(m) => serialize_kv_map(m),
-            .None => "",
-        }
-        let _ = try {
-            std.sys.write_text(fpath, content)?
-            true
-        } catch {
-            std.sys.IoError { .. } => false,
-        }
-    }
+    flush_dirty_plugin_data_atomic(mut srv)
 }
 
 priv fn send_custom_payload_to_target(
@@ -1724,6 +915,15 @@ priv fn teleport_player_raw(
     s.last_tick_x = tx
     s.last_tick_y = ty
     s.last_tick_z = tz
+    s.last_plugin_move_x = tx
+    s.last_plugin_move_y = ty
+    s.last_plugin_move_z = tz
+    s.fall_distance = 0.0
+    s.vel_x = 0.0
+    s.vel_y = 0.0
+    s.vel_z = 0.0
+    s.vx_horiz = 0.0
+    s.vz_horiz = 0.0
     s.yaw = sy
     s.pitch = sp
     let eid = s.entity_id
@@ -1747,6 +947,60 @@ priv fn teleport_player_raw(
     let new_cpos = xb_math.BlockPos.new(floor_to_i32(tx), floor_to_i32(ty), floor_to_i32(tz)).chunk_pos()
     s10_reset_streamer_center(mut srv, cid, new_cpos)
     broadcast_player_move_diff(mut srv, cid, eid, tx, ty, tz, sy, sp, sg, true, true)
+    refresh_plugin_actor_if_loaded(mut srv, cid)
+}
+
+// A named grant can carry the same item component patch as /give. Keep
+// adjacent named and captured grants in one ordered inventory transaction;
+// the first unrelated action or different recipient ends the transaction.
+priv fn plugin_grant_items(
+    mut srv: ServerState, target: u64, actions: [xb_api.PluginAction], start: u64,
+) -> u64 needs { xb_net.NetTransport } {
+    let .Some(s) = srv.sessions.remove(target) else { return start + 1u64 }
+    let before = s.inventory.state_id
+    let i = start
+    while i < actions.len() {
+        let stack: Option<xb_menu.ItemStack> = match actions[i] {
+            .GiveItem { target: who, item_name, count } if who == target => {
+                if count == 0u8 || item_name.len() > PLUGIN_STACK_MAX_NBT_BYTES {
+                    .None
+                } else if item_name.contains("[") {
+                    s7_parse_item_spec(srv, item_name, count.to_u32())
+                } else {
+                    new_item_stack_by_name(srv, item_name, count)
+                }
+            },
+            .GiveStack { target: who, encoded } if who == target => plugin_stack_decode(srv, encoded),
+            _ => break,
+        }
+        i += 1u64
+        let .Some(st) = move stack else { continue }
+        let overflow = xb_menu.give_item(mut s.inventory, move st)
+        if !xb_menu.is_empty(overflow) {
+            let _ = spawn_ground_item(mut srv, s.x, s.y + 0.5, s.z, 0.0, 0.1, 0.0, move overflow, DROP_PICKUP_DELAY_PLAYER)
+        }
+    }
+    let changed = s.inventory.state_id != before
+    if changed { let _ = send_container_content(mut srv, s.conn_id, s.inventory) }
+    srv.sessions.insert(target, move s)
+    if changed { refresh_plugin_actor_if_loaded(mut srv, target) }
+    i
+}
+
+priv fn plugin_set_velocity(
+    mut srv: ServerState, target: u64, vx: f64, vy: f64, vz: f64,
+) needs { xb_net.NetTransport } {
+    if !is_valid_finite_f64(vx) || !is_valid_finite_f64(vy) || !is_valid_finite_f64(vz) { return }
+    let .Some(s) = srv.sessions.remove(target) else { return }
+    let eid = s.entity_id
+    let changed = !s.vitals.dead && (s.vel_x != vx || s.vel_y != vy || s.vel_z != vz)
+    if changed {
+        s.vel_x = vx
+        s.vel_y = vy
+        s.vel_z = vz
+    }
+    srv.sessions.insert(target, move s)
+    if changed { send_entity_motion_all(mut srv, eid, vx, vy, vz) }
 }
 
 /// Applies deferred `PluginAction`s to `srv` safely in the write phase.
@@ -1754,18 +1008,46 @@ pub fn apply_plugin_actions(
     mut srv: ServerState,
     actions: [xb_api.PluginAction],
 ) needs { xb_net.NetTransport, xb_plugins.HotLoader } {
-    for i in 0..actions.len() {
+    apply_plugin_actions_with_guard(mut srv, actions, .AllowTop)
+}
+
+priv fn apply_plugin_actions_owned(
+    mut srv: ServerState,
+    actions: [xb_api.PluginAction],
+    owner: str,
+) needs { xb_net.NetTransport, xb_plugins.HotLoader } {
+    apply_plugin_actions_with_guard_and_owner(mut srv, actions, .AllowTop, owner)
+}
+
+priv fn apply_plugin_actions_with_guard(
+    mut srv: ServerState,
+    actions: [xb_api.PluginAction],
+    guest_guard: GuestDispatchGuard,
+) needs { xb_net.NetTransport, xb_plugins.HotLoader } {
+    apply_plugin_actions_with_guard_and_owner(mut srv, actions, guest_guard, "")
+}
+
+priv fn apply_plugin_actions_with_guard_and_owner(
+    mut srv: ServerState,
+    actions: [xb_api.PluginAction],
+    guest_guard: GuestDispatchGuard,
+    action_owner: str,
+) needs { xb_net.NetTransport, xb_plugins.HotLoader } {
+    let guest_reply_used = false
+    let dirty_perm_subjects: Vec<str> = []
+    let dirty_perm_all = false
+    let plugin_menu_batch = plugin_menu_batch_new()
+    let action_cursor = 0u64
+    while action_cursor < actions.len() {
+        let i = action_cursor
+        action_cursor += 1u64
         match actions[i] {
             .Broadcast { text } => {
-                broadcast_system_chat(mut srv, text, .None, false)
+                send_plugin_system_chat(mut srv, 0u64, text, false)
                 srv.log_line(text)
             },
             .SendMessage { target, text } => {
-                if target == 0u64 {
-                    broadcast_system_chat(mut srv, text, .None, false)
-                } else if srv.play_conns.contains(target) {
-                    let _ = send_system_chat(mut srv, xb_net.ConnId { raw: target }, text, .None, false)
-                }
+                send_plugin_system_chat(mut srv, target, text, false)
             },
             .SetBlock { x, y, z, state_id } => {
                 let pos = xb_math.BlockPos.new(x, y, z)
@@ -1794,16 +1076,24 @@ pub fn apply_plugin_actions(
             .SetGamemode { target, gamemode } => {
                 if xb_player.GameMode.from_wire_u8(gamemode) is .Some(gm) {
                     if srv.sessions.remove(target) is .Some(s) {
-                        s.vitals.gamemode = gm
-                        let _ = send_player_abilities_for_mode(mut srv, s.conn_id, gm)
-                        srv.writer.clear()
-                        xb_proto.GameEvent { event: 3u8, param: gm.to_wire_u8().to_f32() }.encode(mut srv.writer)
-                        let _ = send_packet_from_writer(mut srv, s.conn_id, xb_proto.PLAY_CB_GAME_EVENT)
+                        set_session_game_mode_safe(mut srv, mut s, gm)
                         srv.sessions.insert(target, move s)
+                        refresh_plugin_actor_if_loaded(mut srv, target)
                     }
                 }
             },
             .SetHealth { target, health, food } => {
+                let defer_food_send = false
+                if i + 1u64 < actions.len() {
+                    if actions[i + 1u64] is .SetFood { target: next_target, saturation: next_sat, .. } {
+                        if next_target == target && std.f32.is_finite(next_sat) {
+                            defer_food_send = true
+                        }
+                    }
+                }
+                if !std.f32.is_finite(health) {
+                    continue
+                }
                 if srv.sessions.remove(target) is .Some(s) {
                     let clamped_hp = if health < 0.0f32 {
                         0.0f32
@@ -1812,7 +1102,15 @@ pub fn apply_plugin_actions(
                     } else {
                         health
                     }
-                    let clamped_food = if food < 0 { 0 } else if food > 20 { 20 } else { food }
+                    // Negative `food` preserves existing food (health-only setter);
+                    // `0..=20` updates food directly.
+                    let clamped_food = if food < 0 {
+                        s.vitals.food.food
+                    } else if food > 20 {
+                        20
+                    } else {
+                        food
+                    }
                     s.vitals.health = clamped_hp
                     s.vitals.food.food = clamped_food
                     if clamped_hp <= 0.0f32 && !s.vitals.dead {
@@ -1822,22 +1120,113 @@ pub fn apply_plugin_actions(
                         if clamped_hp > 0.0f32 && s.vitals.dead {
                             s.vitals.dead = false
                         }
-                        let _ = send_set_health(mut srv, s.conn_id, s.vitals)
+                        if !defer_food_send {
+                            let _ = send_set_health(mut srv, s.conn_id, s.vitals)
+                        }
                     }
                     srv.sessions.insert(target, move s)
+                    sync_health_score_for_player(mut srv, target)
+                    if !defer_food_send {
+                        refresh_plugin_actor_if_loaded(mut srv, target)
+                    }
                 }
             },
-            .GiveItem { target, item_name, count } => {
-                if count > 0u8 && srv.sessions.remove(target) is .Some(s) {
-                    if new_item_stack_by_name(srv, item_name, count) is .Some(st) {
-                        let ov = xb_menu.give_item(mut s.inventory, move st)
-                        if !xb_menu.is_empty(ov) {
-                            let _ = spawn_ground_item(mut srv, s.x, s.y + 0.5, s.z, 0.0, 0.1, 0.0, move ov, DROP_PICKUP_DELAY_PLAYER)
-                        }
-                        let _ = send_container_content(mut srv, s.conn_id, s.inventory)
-                    }
-                    srv.sessions.insert(target, move s)
+            .SetFood { target, food, saturation } => {
+                apply_plugin_set_food(mut srv, target, food, saturation)
+            },
+            .HealPlayer { target, amount } => {
+                plugin_heal_player(mut srv, target, amount)
+                sync_health_score_for_player(mut srv, target)
+            },
+            .SetFireTicks { target, ticks } => {
+                plugin_set_fire_ticks(mut srv, target, ticks)
+            },
+            .TargetTaggedMob { world, tag, target } => {
+                // A preceding summon (including execute ... run summon) needs Fs.
+                // Resolve the tag only after that command has published the entity.
+                if srv.pending_console_cmds.is_empty() {
+                    plugin_target_tagged_mob(mut srv, world, tag, target)
+                } else if srv.pending_console_cmds.len() < MAX_PENDING_CONSOLE_CMDS {
+                    srv.pending_console_cmds.push(.TargetTaggedMob {
+                        world: xb_api.own_str(world), tag: xb_api.own_str(tag), target,
+                    })
+                } else {
+                    srv.log_line("plugin pending queue limit reached; dropping deferred mob target")
                 }
+            },
+            .Explode { world, x, y, z, power, causes_fire, breaks_blocks } => {
+                plugin_explode(mut srv, world, x, y, z, power, causes_fire, breaks_blocks)
+            },
+            .AddEffect { target, effect, duration_ticks, amplifier, ambient, particles, icon } => {
+                if plugin_should_defer_add_effect(srv, target) {
+                    queue_pending_add_effect(mut srv, target, effect, duration_ticks, amplifier, ambient, particles, icon)
+                } else {
+                    plugin_add_effect(mut srv, target, effect, duration_ticks, amplifier, ambient, particles, icon)
+                }
+            },
+            .PlaySound { target, world, sound_id, source, x, y, z, volume, pitch } => {
+                plugin_play_sound(mut srv, target, world, sound_id, source, x, y, z, volume, pitch)
+            },
+            .SetViewerListVisibility { viewer, target, listed } => {
+                let inner: Map<u64, bool> = match srv.hot_plugins.viewer_list_overrides.remove(viewer) {
+                    .Some(m) => move m,
+                    .None => Map.new(),
+                }
+                inner.insert(target, listed)
+                srv.hot_plugins.viewer_list_overrides.insert(viewer, move inner)
+                if target != 0u64 && srv.play_conns.contains(target) {
+                    tab_sync_visibility(mut srv, viewer, target)
+                }
+            },
+            .ClearViewerListVisibility { viewer, target } => {
+                if srv.hot_plugins.viewer_list_overrides.remove(viewer) is .Some(inner) {
+                    let _ = inner.remove(target)
+                    if !inner.is_empty() {
+                        srv.hot_plugins.viewer_list_overrides.insert(viewer, move inner)
+                    }
+                }
+                if target != 0u64 && srv.play_conns.contains(target) {
+                    tab_sync_visibility(mut srv, viewer, target)
+                }
+            },
+            .AddAttributeModifier { target, attribute, modifier_id, amount, operation } => {
+                plugin_add_attribute_modifier(mut srv, target, attribute, modifier_id, amount, operation)
+            },
+            .RemoveAttributeModifier { target, attribute, modifier_id } => {
+                plugin_remove_attribute_modifier(mut srv, target, attribute, modifier_id)
+            },
+            .SpawnFirework {
+                world,
+                x,
+                y,
+                z,
+                flight_duration,
+                lifetime_ticks,
+                shape,
+                colors,
+                fade_colors,
+                has_trail,
+                has_twinkle,
+            } => {
+                plugin_spawn_firework(
+                    mut srv,
+                    world,
+                    x,
+                    y,
+                    z,
+                    flight_duration,
+                    lifetime_ticks,
+                    shape,
+                    colors.view_of(),
+                    fade_colors.view_of(),
+                    has_trail,
+                    has_twinkle,
+                )
+            },
+            .GiveItem { target, .. } => action_cursor = plugin_grant_items(mut srv, target, actions, i),
+            .GiveStack { target, .. } => action_cursor = plugin_grant_items(mut srv, target, actions, i),
+            .SetVelocity { target, vx, vy, vz } => {
+                plugin_set_velocity(mut srv, target, vx, vy, vz)
             },
             .ClearInventory { target } => {
                 if srv.sessions.remove(target) is .Some(s) {
@@ -1848,6 +1237,7 @@ pub fn apply_plugin_actions(
                     let _ = xb_menu.bump_state(mut s.inventory)
                     let _ = send_container_content(mut srv, s.conn_id, s.inventory)
                     srv.sessions.insert(target, move s)
+                    refresh_plugin_actor_if_loaded(mut srv, target)
                 }
             },
             .RestoreInventory { target, serialized } => {
@@ -1855,16 +1245,11 @@ pub fn apply_plugin_actions(
                     restore_inventory_from_snap(mut srv, mut s.inventory, serialized)
                     let _ = send_container_content(mut srv, s.conn_id, s.inventory)
                     srv.sessions.insert(target, move s)
+                    refresh_plugin_actor_if_loaded(mut srv, target)
                 }
             },
-            .SetWorldBorder { size, center_x, center_z, lerp_ticks } => {
-                srv.stage7.world_border.center_x = center_x
-                srv.stage7.world_border.center_z = center_z
-                if lerp_ticks == 0u64 {
-                    srv.stage7.world_border.set_size(size)
-                } else {
-                    srv.stage7.world_border.start_lerp(size, lerp_ticks, srv.tick)
-                }
+            .SetWorldBorder { world, size, center_x, center_z, lerp_ticks } => {
+                apply_plugin_set_world_border(mut srv, world, size, center_x, center_z, lerp_ticks)
             },
             .SendActionBar { target, text } => {
                 send_text_packet_to_target(mut srv, target, PLAY_CB_SET_ACTION_BAR_TEXT_ID, text)
@@ -1887,23 +1272,38 @@ pub fn apply_plugin_actions(
                 )
                 send_custom_payload_to_target(mut srv, target, channel, payload.view_of())
             },
+            .VoiceSession { owner, target, uuid, bind_ip, port, payload } => {
+                let _ = voice_session_action(
+                    mut srv,
+                    owner,
+                    target,
+                    uuid.view_of(),
+                    bind_ip,
+                    port,
+                    payload.view_of(),
+                )
+            },
             .SetVanished { target, vanished, see_level } => {
-                if vanished {
-                    srv.vanished_players.insert(target, see_level)
-                } else {
-                    let _ = srv.vanished_players.remove(target)
-                }
+                hud_set_vanished(mut srv, target, vanished, see_level)
             },
             .RunConsoleCommand { command } => {
                 let cmd_trim = command.trim()
                 if is_blocked_plugin_console_cmd(cmd_trim) {
                     srv.log_line("blocked privileged plugin console command: $cmd_trim")
                 } else if !cmd_trim.is_empty() && srv.pending_console_cmds.len() < MAX_PENDING_CONSOLE_CMDS {
-                    srv.pending_console_cmds.push(cmd_trim)
+                    srv.pending_console_cmds.push(.Command(cmd_trim))
                 }
             },
             .SetPermissionNode { subject, node, allowed } => {
-                srv.plugin_perm_nodes.insert(perm_node_key(subject, node), allowed)
+                if perm_apply_set_node(
+                    mut srv,
+                    subject,
+                    node,
+                    allowed,
+                    mut dirty_perm_subjects,
+                ) {
+                    dirty_perm_all = true
+                }
             },
             .SetPlayerMeta { target_name, prefix, suffix } => {
                 srv.plugin_prefixes.insert(xb_api.own_str(target_name), xb_api.own_str(prefix))
@@ -1913,13 +1313,18 @@ pub fn apply_plugin_actions(
                 srv.plugin_chat_colors.insert(xb_api.own_str(target_name), xb_api.own_str(color_code))
             },
             .MountSeat { target, x, y, z, pose } => {
-                srv.mounted_seats.insert(target, (x, y, z, pose))
-                teleport_player_raw(mut srv, target, x, y, z, 0.0f32, 0.0f32)
+                seat_wire_mount(mut srv, target, x, y, z, pose)
             },
             .DismountSeat { target } => {
-                let _ = srv.mounted_seats.remove(target)
+                seat_wire_dismount(mut srv, target)
+            },
+            .MountPlayerStack { passenger, carrier } => {
+                seat_wire_mount_player_stack(mut srv, passenger, carrier)
             },
             .LogTelemetry { stream, json_line } => {
+                if stream == "perms.verbose" {
+                    srv.log_line("[perms.verbose] $json_line")
+                }
                 let entry = if stream.is_empty() {
                     xb_api.own_str(json_line)
                 } else {
@@ -1934,409 +1339,129 @@ pub fn apply_plugin_actions(
                 srv.hot_plugins.delete_persisted_kv(plugin_name, key)
             },
             .OpenChestMenu { target, menu_id, title, rows } => {
-                let clamped_rows: u8 = if rows < 1u8 { 1u8 } else if rows > 6u8 { 6u8 } else { rows }
-                let cid = alloc_plugin_container_id(mut srv)
-                let menu_type = clamped_rows.to_i32() - 1
-                srv.hot_plugins.open_menus.insert(
-                    target,
-                    xb_plugins.HostOpenMenu {
-                        container_id: cid,
-                        menu_id: xb_api.own_str(menu_id),
-                        title: xb_api.own_str(title),
-                        rows: clamped_rows,
-                        slots: Map.new(),
-                    },
-                )
-                if srv.play_conns.contains(target) {
-                    let _ = send_open_screen(mut srv, xb_net.ConnId { raw: target }, cid, menu_type, title)
+                let _ = plugin_editor_finish(mut srv, target, true)
+                if !srv.plugin_editors.contains(target) {
+                    plugin_menu_action_open(mut srv, mut plugin_menu_batch, target, menu_id, title, rows)
                 }
+            },
+            .OpenEditableChestMenu { owner, target, menu_id, title, rows, locked_slots, action_tag } => {
+                plugin_editor_open(mut srv, mut plugin_menu_batch, owner, target, menu_id, title, rows, locked_slots, action_tag)
+            },
+            .SetMenuStack { owner, target, menu_id, slot, encoded } => {
+                plugin_editor_action_stack(mut srv, mut plugin_menu_batch, owner, target, menu_id, slot, encoded)
             },
             .SetMenuSlot { target, menu_id, slot, item_name, count, display_name, lore } => {
-                let cid: i32 = 0
-                if srv.hot_plugins.open_menus.remove(target) is .Some(menu) {
-                    if menu_id.is_empty() || menu.menu_id == menu_id {
-                        cid = menu.container_id
-                        menu.slots.insert(
-                            slot,
-                            xb_plugins.HostMenuSlot {
-                                item_name: xb_api.own_str(item_name),
-                                count,
-                                display_name: xb_api.own_str(display_name),
-                                lore: xb_api.own_str(lore),
-                            },
-                        )
-                    }
-                    srv.hot_plugins.open_menus.insert(target, move menu)
-                }
-                if cid > 0 && srv.play_conns.contains(target) {
-                    let is_air = count == 0u8 || item_name.is_empty() || item_name == "minecraft:air" || item_name == "air"
-                    let item_id: i32 = if is_air {
-                        0
-                    } else {
-                        match new_item_stack_by_name(srv, item_name, count) {
-                            .Some(st) => st.item_id.cast_signed(),
-                            .None => 1,
-                        }
-                    }
-                    send_menu_slot_pkt(
-                        mut srv,
-                        xb_net.ConnId { raw: target },
-                        cid,
-                        slot.to_i16(),
-                        item_id,
-                        if is_air { 0u8 } else { count },
-                        display_name,
-                        lore,
-                    )
-                }
+                plugin_menu_action_slot(
+                    mut srv,
+                    mut plugin_menu_batch,
+                    target,
+                    menu_id,
+                    slot,
+                    item_name,
+                    count,
+                    display_name,
+                    lore,
+                )
             },
             .CloseMenu { target } => {
-                if srv.hot_plugins.open_menus.remove(target) is .Some(menu) {
-                    if srv.play_conns.contains(target) {
-                        let _ = send_container_close(mut srv, xb_net.ConnId { raw: target }, menu.container_id)
-                    }
+                if !plugin_editor_finish(mut srv, target, true) {
+                    plugin_menu_action_close(mut srv, target)
                 }
             },
             .SetTabHeaderFooter { target, header, footer } => {
-                srv.hot_plugins.tab_headers.insert(target, (xb_api.own_str(header), xb_api.own_str(footer)))
-                send_tab_list_to_target(mut srv, target, header, footer)
+                apply_plugin_tab_header_footer(mut srv, target, header, footer)
+            },
+            .SetTabDisplayName { viewer, target, text } => {
+                apply_plugin_tab_display_name(mut srv, viewer, target, text)
             },
             .SetBossBar { target, bar_id, title, progress, color, style } => {
-                let clamped_p = clamp_progress_01(progress)
-                let clamped_c: u8 = if color <= 6u8 { color } else { 0u8 }
-                let clamped_s: u8 = if style <= 4u8 { style } else { 0u8 }
-                let key = "${target}:$bar_id"
-                let existed = srv.hot_plugins.bossbars.contains(key)
-                srv.hot_plugins.bossbars.insert(
-                    xb_api.own_str(key),
-                    xb_plugins.HostBossBar {
-                        bar_id: xb_api.own_str(bar_id),
-                        target,
-                        title: xb_api.own_str(title),
-                        progress: clamped_p,
-                        color: clamped_c,
-                        style: clamped_s,
-                    },
-                )
-                let _ = srv.stage7.scoreboard.add_bossbar(key, title)
-                let _ = srv.stage7.scoreboard.set_bossbar_max(key, 100)
-                let _ = srv.stage7.scoreboard.set_bossbar_value(key, (clamped_p * 100.0f32).to_i32())
-                let _ = srv.stage7.scoreboard.set_bossbar_visible(key, true)
-                if !existed {
-                    let dest_opt: Option<u64> = if target == 0u64 { .None } else { .Some(target) }
-                    send_bossbar_add_pkt(mut srv, target, dest_opt, bar_id, title, clamped_p, clamped_c, clamped_s)
-                } else {
-                    send_bossbar_update_pkts(mut srv, target, bar_id, title, clamped_p, clamped_c, clamped_s)
-                }
+                apply_plugin_set_bossbar(mut srv, target, bar_id, title, progress, color, style)
             },
             .RemoveBossBar { target, bar_id } => {
-                let key = "${target}:$bar_id"
-                let _ = srv.hot_plugins.bossbars.remove(key)
-                let _ = srv.stage7.scoreboard.remove_bossbar(key)
-                send_bossbar_remove_pkt(mut srv, target, bar_id)
+                apply_plugin_remove_bossbar(mut srv, target, bar_id)
             },
             .SetSidebarLines { target, title, lines } => {
-                if target == 0u64 {
-                    let conns = snapshot_play_conns(srv)
-                    for ci in 0..conns.len() {
-                        send_sidebar_to_conn(mut srv, conns[ci], title, lines.view_of())
-                    }
-                    if lines.is_empty() {
-                        let _ = srv.hot_plugins.sidebars.remove(0u64)
-                    } else if conns.is_empty() {
-                        srv.hot_plugins.sidebars.insert(
-                            0u64,
-                            (xb_api.own_str(title), xb_api.own_str_vec(lines.view_of())),
-                        )
-                    }
-                } else if srv.play_conns.contains(target) {
-                    send_sidebar_to_conn(mut srv, target, title, lines.view_of())
-                } else if lines.is_empty() {
-                    let _ = srv.hot_plugins.sidebars.remove(target)
-                } else {
-                    srv.hot_plugins.sidebars.insert(
-                        target,
-                        (xb_api.own_str(title), xb_api.own_str_vec(lines.view_of())),
-                    )
-                }
-                let obj_name = "xb_sb_$target"
-                let _ = srv.stage7.scoreboard.remove_objective(obj_name)
-                if !lines.is_empty() {
-                    let _ = srv.stage7.scoreboard.add_objective(obj_name, "dummy", title)
-                    let n = lines.len()
-                    for idx in 0..n {
-                        let score_val = (n - idx).to_i32()
-                        let _ = srv.stage7.scoreboard.set_score(obj_name, lines[idx], score_val)
-                    }
-                    if srv.play_conns.len() <= 1u64 {
-                        let _ = srv.stage7.scoreboard.set_display_slot(.Sidebar, obj_name)
-                    }
-                }
+                apply_plugin_set_sidebar(mut srv, target, title, lines.view_of())
             },
-            .SetTeamMeta { team_name, display_name, prefix, suffix, color, nametag_vis, members } => {
-                let owned_members = xb_api.own_str_vec(members.view_of())
-                let _ = srv.stage7.scoreboard.add_team(team_name)
-                for m_idx in 0..owned_members.len() {
-                    let _ = srv.stage7.scoreboard.add_team_member(team_name, owned_members[m_idx])
-                }
-                let already = srv.hot_plugins.team_sent.contains(team_name)
-                let tm = xb_plugins.HostTeamMeta {
-                    team_name: xb_api.own_str(team_name),
-                    display_name: xb_api.own_str(display_name),
-                    prefix: xb_api.own_str(prefix),
-                    suffix: xb_api.own_str(suffix),
+            .SetScoredSidebar { target, title, lines, scores } => {
+                apply_plugin_set_scored_sidebar(mut srv, target, title, lines.view_of(), scores.view_of())
+            },
+            .SetHealthObjectives {
+                viewer,
+                tab_objective,
+                tab_render,
+                tab_display_name,
+                tab_number_color,
+                below_objective,
+                below_render,
+                below_display_name,
+            } => {
+                apply_plugin_set_health_objectives(
+                    mut srv,
+                    viewer,
+                    tab_objective,
+                    tab_render,
+                    tab_display_name,
+                    tab_number_color,
+                    below_objective,
+                    below_render,
+                    below_display_name,
+                )
+            },
+            .SetTeamMeta { team_name, display_name, prefix, suffix, color, nametag_vis, friendly_flags, members } => {
+                apply_plugin_set_team_meta(
+                    mut srv,
+                    team_name,
+                    display_name,
+                    prefix,
+                    suffix,
                     color,
                     nametag_vis,
-                    members: move owned_members,
-                }
-                send_team_meta_pkt(mut srv, .None, tm, already)
-                srv.hot_plugins.team_metas.insert(xb_api.own_str(team_name), move tm)
-                let _ = srv.hot_plugins.team_sent.insert(xb_api.own_str(team_name))
+                    friendly_flags,
+                    members.view_of(),
+                )
+            },
+            .RemoveTeam { team_name } => {
+                apply_plugin_remove_team(mut srv, team_name)
             },
             .SpawnDisplayEntity { entity_key, entity_kind, world, x, y, z, yaw, pitch, text, scale, billboard, glowing } => {
-                let eid = match srv.hot_plugins.display_entities.get_view(entity_key) {
-                    .Some(existing) => existing.entity_id,
-                    .None => alloc_plugin_entity_id(mut srv),
-                }
-                let eff_world = if world.is_empty() { "world" } else { world }
-                let ent = xb_plugins.HostDisplayEntity {
-                    entity_id: eid,
-                    entity_key: xb_api.own_str(entity_key),
-                    entity_kind: xb_api.own_str(entity_kind),
-                    world: xb_api.own_str(eff_world),
-                    x,
-                    y,
-                    z,
-                    yaw,
-                    pitch,
-                    text: xb_api.own_str(text),
-                    scale,
-                    billboard,
-                    glowing,
-                }
-                srv.hot_plugins.display_id_to_key.insert(eid, xb_api.own_str(entity_key))
-                send_display_spawn_and_meta(mut srv, .None, ent)
-                srv.hot_plugins.display_entities.insert(xb_api.own_str(entity_key), move ent)
+                apply_spawn_display_entity(
+                    mut srv, entity_key, entity_kind, world,
+                    x, y, z, yaw, pitch, text, scale, billboard, glowing,
+                )
             },
             .UpdateDisplayEntity { entity_key, x, y, z, yaw, pitch, text, scale, billboard, glowing } => {
-                if srv.hot_plugins.display_entities.remove(entity_key) is .Some(ent) {
-                    let moved = ent.x != x || ent.y != y || ent.z != z || ent.yaw != yaw || ent.pitch != pitch
-                    ent.x = x
-                    ent.y = y
-                    ent.z = z
-                    ent.yaw = yaw
-                    ent.pitch = pitch
-                    ent.text = xb_api.own_str(text)
-                    ent.scale = scale
-                    ent.billboard = billboard
-                    ent.glowing = glowing
-                    if moved && !srv.play_conns.is_empty() {
-                        srv.writer.clear()
-                        xb_proto.TeleportEntity {
-                            id: ent.entity_id,
-                            change: xb_proto.PositionMoveRotation {
-                                x: ent.x,
-                                y: ent.y,
-                                z: ent.z,
-                                dx: 0.0,
-                                dy: 0.0,
-                                dz: 0.0,
-                                y_rot: ent.yaw,
-                                x_rot: ent.pitch,
-                            },
-                            relatives: 0,
-                            on_ground: false,
-                        }.encode(mut srv.writer)
-                        broadcast_all_play(mut srv, xb_proto.PLAY_CB_TELEPORT_ENTITY)
-                    }
-                    send_display_entity_data(mut srv, .None, ent)
-                    srv.hot_plugins.display_entities.insert(xb_api.own_str(entity_key), move ent)
-                }
+                apply_update_display_entity(
+                    mut srv, entity_key, x, y, z, yaw, pitch, text, scale, billboard, glowing,
+                )
             },
             .RemoveDisplayEntity { entity_key } => {
-                if srv.hot_plugins.display_entities.remove(entity_key) is .Some(ent) {
-                    let _ = srv.hot_plugins.display_id_to_key.remove(ent.entity_id)
-                    if !srv.play_conns.is_empty() {
-                        srv.writer.clear()
-                        xb_proto.RemoveEntities { entity_ids: [ent.entity_id] }.encode(mut srv.writer)
-                        broadcast_all_play(mut srv, xb_proto.PLAY_CB_REMOVE_ENTITIES)
-                    }
-                }
+                apply_remove_display_entity(mut srv, entity_key)
             },
             .CreateWorld { name, env, generator, seed } => {
-                if !name.is_empty() && !srv.hot_plugins.managed_worlds.contains(name) {
-                    let eff_env = if env.is_empty() { "normal" } else { env }
-                    let eff_gen = if generator.is_empty() { "flat" } else { generator }
-                    srv.hot_plugins.managed_worlds.insert(
-                        xb_api.own_str(name),
-                        xb_plugins.HostWorldMeta {
-                            name: xb_api.own_str(name),
-                            env: xb_api.own_str(eff_env),
-                            generator: xb_api.own_str(eff_gen),
-                            seed,
-                            gamerules: Map.new(),
-                            day_time: 6000i64,
-                            weather: xb_api.own_str("clear"),
-                            duration_ticks: 0,
-                        },
-                    )
-                }
+                apply_plugin_create_world(mut srv, name, env, generator, seed)
             },
             .UnloadWorld { name } => {
-                if !is_default_world_name(name) {
-                    let _ = srv.hot_plugins.managed_worlds.remove(name)
-                }
+                apply_plugin_unload_world(mut srv, name)
             },
             .SetWorldGamerule { world, rule, value } => {
-                let wkey = if world.is_empty() { "world" } else { world }
-                if srv.hot_plugins.managed_worlds.remove(wkey) is .Some(wm) {
-                    wm.gamerules.insert(xb_api.own_str(rule), xb_api.own_str(value))
-                    srv.hot_plugins.managed_worlds.insert(xb_api.own_str(wkey), move wm)
-                }
-                if is_default_world_name(wkey) {
-                    let canonical = xb_rules.normalize_gamerule_name(rule)
-                    let _ = srv.stage7.gamerules.set_by_name(canonical, value)
-                }
+                apply_plugin_set_world_gamerule(mut srv, world, rule, value)
             },
             .SetWorldTimeWeather { world, day_time, weather, duration_ticks } => {
-                let wkey = if world.is_empty() { "world" } else { world }
-                let dur = if duration_ticks <= 0 { 6000 } else { duration_ticks }
-                if srv.hot_plugins.managed_worlds.remove(wkey) is .Some(wm) {
-                    if day_time >= 0i64 {
-                        wm.day_time = xb_rules.normalize_day_time(day_time)
-                    }
-                    if !weather.is_empty() {
-                        wm.weather = xb_api.own_str(weather)
-                        wm.duration_ticks = dur
-                    }
-                    srv.hot_plugins.managed_worlds.insert(xb_api.own_str(wkey), move wm)
-                }
-                if is_default_world_name(wkey) {
-                    if day_time >= 0i64 {
-                        srv.stage7.world_time.day_time = xb_rules.normalize_day_time(day_time)
-                        let conns = snapshot_play_conns(srv)
-                        for ci in 0..conns.len() {
-                            let _ = send_set_time(
-                                mut srv,
-                                xb_net.ConnId { raw: conns[ci] },
-                                srv.stage7.world_time.world_age,
-                                srv.stage7.world_time.day_time,
-                                srv.stage7.gamerules.do_daylight_cycle,
-                            )
-                        }
-                    }
-                    if !weather.is_empty() {
-                        let wlow = ascii_lower_str(weather)
-                        if wlow == "clear" {
-                            srv.stage7.weather.set_clear(dur)
-                            srv.writer.clear()
-                            xb_proto.GameEvent { event: 1u8, param: 0.0f32 }.encode(mut srv.writer)
-                            broadcast_all_play(mut srv, xb_proto.PLAY_CB_GAME_EVENT)
-                        } else if wlow == "rain" {
-                            srv.stage7.weather.set_rain(dur)
-                            srv.writer.clear()
-                            xb_proto.GameEvent { event: 2u8, param: 0.0f32 }.encode(mut srv.writer)
-                            broadcast_all_play(mut srv, xb_proto.PLAY_CB_GAME_EVENT)
-                        } else if wlow == "thunder" {
-                            srv.stage7.weather.set_thunder(dur)
-                            srv.writer.clear()
-                            xb_proto.GameEvent { event: 2u8, param: 0.0f32 }.encode(mut srv.writer)
-                            broadcast_all_play(mut srv, xb_proto.PLAY_CB_GAME_EVENT)
-                        }
-                    }
+                if plugin_should_defer_time_weather(srv, world) {
+                    queue_pending_time_weather(mut srv, world, day_time, weather, duration_ticks)
+                } else {
+                    apply_plugin_set_world_time_weather(mut srv, world, day_time, weather, duration_ticks)
                 }
             },
             .TeleportWorld { target, world, x, y, z, yaw, pitch } => {
-                let wkey = if world.is_empty() { "world" } else { world }
-                srv.hot_plugins.player_worlds.insert(target, xb_api.own_str(wkey))
-                teleport_player_raw(mut srv, target, x, y, z, yaw, pitch)
+                apply_plugin_teleport_world(mut srv, target, world, x, y, z, yaw, pitch)
+            },
+            .TeleportSurface { target, world, x, z, yaw, pitch } => {
+                apply_plugin_teleport_surface(mut srv, target, world, x, z, yaw, pitch)
             },
             .HttpPostJson { tag, url, json_body, auth_header } => {
-                let has_auth = !auth_header.is_empty()
-                let val_res: Result<str, str> = if srv.config.http_live {
-                    if json_body.len() > xb_http_tls.MAX_POST_BODY_LEN {
-                        .Err("body_too_large")
-                    } else {
-                        match validate_live_discord_url(url) {
-                            .Ok(host) => match validate_live_auth_header(auth_header) {
-                                .Ok(()) => .Ok(move host),
-                                .Err(reason) => .Err(reason),
-                            },
-                            .Err(reason) => .Err(reason),
-                        }
-                    }
-                } else {
-                    xb_plugins.validate_http_egress_url(url, srv.hot_plugins.http_allowlist.view_of())
-                }
-                match val_res {
-                    .Ok(host) => {
-                        if srv.config.http_live && srv.hot_plugins.pending_http_posts.len() >= HTTP_EGRESS_RING_CAP {
-                            srv.log_line("dropped plugin HttpPostJson tag=<redacted> url=<redacted> reason=queue_overflow")
-                            push_http_audit_bounded(
-                                mut srv.hot_plugins.http_egress_log,
-                                HTTP_EGRESS_RING_CAP,
-                                xb_plugins.HostHttpAudit {
-                                    tag: xb_api.own_str("<redacted>"),
-                                    host: xb_api.own_str(""),
-                                    redacted_url: xb_api.own_str("<redacted>"),
-                                    allowed: false,
-                                    reason: xb_api.own_str("queue_overflow"),
-                                    body_len: json_body.len(),
-                                },
-                            )
-                        } else {
-                            let safe_tag = if srv.config.http_live {
-                                xb_api.own_str("<redacted>")
-                            } else if is_safe_http_tag(tag) {
-                                xb_api.own_str(tag)
-                            } else {
-                                xb_api.own_str("<redacted>")
-                            }
-                            let redacted = "https://$host/<redacted>"
-                            let init_reason = if srv.config.http_live { "queued" } else { "ok" }
-                            push_http_audit_bounded(
-                                mut srv.hot_plugins.http_egress_log,
-                                HTTP_EGRESS_RING_CAP,
-                                xb_plugins.HostHttpAudit {
-                                    tag: safe_tag.clone(),
-                                    host: host.clone(),
-                                    redacted_url: redacted.clone(),
-                                    allowed: true,
-                                    reason: xb_api.own_str(init_reason),
-                                    body_len: json_body.len(),
-                                },
-                            )
-                            push_http_req_bounded(
-                                mut srv.hot_plugins.pending_http_posts,
-                                HTTP_EGRESS_RING_CAP,
-                                xb_plugins.HostHttpRequest {
-                                    tag: move safe_tag,
-                                    host: move host,
-                                    url: xb_api.own_str(url),
-                                    redacted_url: move redacted,
-                                    json_body: xb_api.own_str(json_body),
-                                    auth_header: xb_api.own_str(auth_header),
-                                    has_auth,
-                                },
-                            )
-                        }
-                    },
-                    .Err(reason) => {
-                        srv.log_line("blocked plugin HttpPostJson tag=<redacted> url=<redacted> reason=$reason")
-                        push_http_audit_bounded(
-                            mut srv.hot_plugins.http_egress_log,
-                            HTTP_EGRESS_RING_CAP,
-                            xb_plugins.HostHttpAudit {
-                                tag: xb_api.own_str("<redacted>"),
-                                host: xb_api.own_str(""),
-                                redacted_url: xb_api.own_str("<redacted>"),
-                                allowed: false,
-                                reason: xb_api.own_str(reason),
-                                body_len: json_body.len(),
-                            },
-                        )
-                    },
-                }
+                apply_http_post_action(mut srv, tag, url, json_body, auth_header)
             },
             .SuppressDeathDrops { target } => {
                 let _ = srv.hot_plugins.suppressed_death_drops.insert(target)
@@ -2347,18 +1472,7 @@ pub fn apply_plugin_actions(
             .TransferPlayerDeathLoot { target, x, y, z } => {
                 if srv.pending_death_items.remove(target) is .Some(pd) {
                     let _ = srv.hot_plugins.suppressed_death_drops.remove(target)
-                    let dim_enum = s8_u8_to_dim(pd.dim)
-                    let entered = dim_enter(mut srv, dim_enum)
-                    let leftover = deposit_stacks_into_chest(mut srv, x, y, z, move pd.items)
-                    for elem in mut leftover {
-                        let ov = std.mem.replace(mut elem, xb_menu.ItemStack.empty())
-                        if !xb_menu.is_empty(ov) {
-                            wi_spawn_drop_at(mut srv, pd.x, pd.y, pd.z, move ov)
-                        }
-                    }
-                    if entered {
-                        dim_leave(mut srv)
-                    }
+                    let _ = deliver_death_loot(mut srv, move pd, .Some((x, y, z)))
                 } else {
                     srv.hot_plugins.death_loot_transfers.insert(target, (x, y, z))
                 }
@@ -2385,8 +1499,24 @@ pub fn apply_plugin_actions(
                         skin_signature: xb_api.own_str(mask.skin_signature),
                     })
                     srv.hot_plugins.viewer_profile_masks.insert(viewer, move inner)
+                    // Profile remove+re-add wipes the client's cached tab display name.
+                    tab_map_remove(mut srv, viewer, tab_sent_key(norm))
                     if srv.play_conns.contains(viewer) {
-                        send_viewer_masked_player_info(mut srv, viewer, mask)
+                        match find_session_conn_by_uuid_str(srv, norm) {
+                            .Some(tconn) => {
+                                if tab_viewer_can_see_target(srv, viewer, tconn) {
+                                    send_viewer_masked_player_info(mut srv, viewer, mask)
+                                    if parse_uuid_any(norm) is .Some(tuid) {
+                                        let dkey = tab_desired_key(norm)
+                                        let eff = tab_map_lookup(srv, viewer, dkey) ?? (tab_map_lookup(srv, 0u64, dkey) ?? "")
+                                        if !tab_desired_is_clear(eff) {
+                                            sync_tab_display_to_viewer(mut srv, viewer, tuid, norm, tconn, eff)
+                                        }
+                                    }
+                                }
+                            },
+                            .None => {},
+                        }
                     }
                 }
             },
@@ -2399,8 +1529,26 @@ pub fn apply_plugin_actions(
                             srv.hot_plugins.viewer_profile_masks.insert(viewer, move inner)
                         }
                     }
+                    // Profile remove+re-add wipes the client's cached tab display name.
+                    tab_map_remove(mut srv, viewer, tab_sent_key(norm))
                     if srv.play_conns.contains(viewer) {
-                        send_viewer_real_player_info(mut srv, viewer, norm)
+                        match find_session_conn_by_uuid_str(srv, norm) {
+                            .Some(tconn) => {
+                                if tab_viewer_can_see_target(srv, viewer, tconn) {
+                                    send_viewer_real_player_info(mut srv, viewer, norm)
+                                    if parse_uuid_any(norm) is .Some(tuid) {
+                                        let dkey = tab_desired_key(norm)
+                                        let eff = tab_map_lookup(srv, viewer, dkey) ?? (tab_map_lookup(srv, 0u64, dkey) ?? "")
+                                        if !tab_desired_is_clear(eff) {
+                                            sync_tab_display_to_viewer(mut srv, viewer, tuid, norm, tconn, eff)
+                                        }
+                                    }
+                                }
+                            },
+                            .None => {
+                                send_viewer_real_player_info(mut srv, viewer, norm)
+                            },
+                        }
                     }
                 }
             },
@@ -2415,8 +1563,47 @@ pub fn apply_plugin_actions(
                 })
             },
             .RegenRegion { world, x1, y1, z1, x2, y2, z2, seed_or_fill } => {
-                let rep = plugin_regen_region(mut srv, world, x1, y1, z1, x2, y2, z2, seed_or_fill)
-                srv.log_line("[plugin-regen] $rep")
+                apply_plugin_regen_region(mut srv, world, x1, y1, z1, x2, y2, z2, seed_or_fill)
+            },
+            .VirtualPlayer { owner, op } => {
+                dispatch_virtual_player_action(mut srv, owner, op)
+            },
+            .WorldEdit { owner, op } => {
+                dispatch_world_edit_action(mut srv, owner, op)
+            },
+            .ShowDialog { owner, target, json } => {
+                dispatch_show_dialog_action(mut srv, owner, target, json)
+            },
+            .GuestMessage { owner, recipient, actor, channel, text } => {
+                match guest_guard_allows(guest_guard, guest_reply_used, owner, recipient, actor) {
+                    .Some(allow_reply) => {
+                        if !allow_reply {
+                            guest_reply_used = true
+                        }
+                        dispatch_guest_message_with_guard(mut srv, owner, recipient, actor, channel, text, allow_reply)
+                    },
+                    .None => {
+                        srv.log_line("dropped disallowed nested plugin GuestMessage from '$owner' to '$recipient'")
+                    },
+                }
+            },
+            .RecordMatch { owner, op } => {
+                dispatch_record_match_action(mut srv, owner, op)
+            },
+            .TrackedHttpPost { owner, request, url, json_body, auth_header } => {
+                apply_tracked_http_post(mut srv, owner, request, url, json_body, auth_header)
+            },
+            .ServiceRequest { owner, request, service, method, path, json_body, timeout_ms } => {
+                apply_service_request(mut srv, owner, request, service, method, path, json_body, timeout_ms)
+            },
+            .AppendEvent { owner, kind, payload_json } => {
+                plugin_queue_event(mut srv, owner, kind, payload_json)
+            },
+            .TimedGamemode { owner, target, ticks, allowed_items } => {
+                mode_window_action(mut srv, owner, target, ticks, allowed_items.view_of())
+                if target != 0u64 && srv.sessions.contains(target) {
+                    refresh_plugin_actor_if_loaded(mut srv, target)
+                }
             },
             .ModRegisterItem { .. }
             | .ModRegisterRecipe { .. }
@@ -2430,9 +1617,13 @@ pub fn apply_plugin_actions(
             | .SpawnCustomEntity { .. }
             | .SendModPayload { .. }
             | .PushResourcePack { .. } => {
-                let _ = mod_apply_action(mut srv, actions[i])
+                let _ = mod_apply_action_for_owner(mut srv, action_owner, actions[i])
             },
         }
+    }
+    plugin_menu_batch_flush(mut srv, plugin_menu_batch)
+    if dirty_perm_all || !dirty_perm_subjects.is_empty() {
+        perm_flush_dirty_subjects(mut srv, dirty_perm_subjects.view_of(), dirty_perm_all)
     }
 }
 
@@ -2698,298 +1889,6 @@ priv fn send_viewer_real_player_info(
     send_viewer_info_replace(mut srv, viewer, move real_entry)
 }
 
-priv fn is_protected_chest_destination(srv: ServerState, state_id: u32) -> bool {
-    if state_id == 0u32 {
-        return false
-    }
-    let bname = s6_block_name_for_state(srv, state_id)
-    bname == "minecraft:bedrock"
-        || bname == "minecraft:barrier"
-        || bname == "minecraft:end_portal_frame"
-        || bname == "minecraft:end_portal"
-        || bname == "minecraft:end_gateway"
-        || bname == "minecraft:command_block"
-        || bname == "minecraft:repeating_command_block"
-        || bname == "minecraft:chain_command_block"
-        || bname == "minecraft:structure_block"
-        || bname == "minecraft:jigsaw"
-        || bname == "minecraft:light"
-}
-
-priv fn ensure_chest_block_at(
-    mut srv: ServerState,
-    pos: xb_math.BlockPos,
-) -> bool needs { xb_net.NetTransport } {
-    let already_container = match srv.stage6.block_entities.get_view(pos) {
-        .Some(.Chest(_)) | .Some(.Barrel(_)) | .Some(.ShulkerBox(_)) => true,
-        _ => false,
-    }
-    if already_container {
-        return true
-    }
-    let old = srv.world.get_block(pos)
-    if is_protected_chest_destination(srv, old) {
-        return false
-    }
-    let chest_state = match s7_resolve_block_spec(srv, "minecraft:chest") {
-        .Some((_, st)) => st,
-        .None => 0u32,
-    }
-    if chest_state != 0u32 {
-        let _ = srv.world.set_block_checked(pos, chest_state)
-        srv.light.on_block_changed(srv.world, pos, old, chest_state)
-        s6_send_block_update(mut srv, pos, chest_state)
-    }
-    srv.stage6.block_entities.insert(pos, xb_block_entities.BlockEntity.Chest(xb_block_entities.ContainerBe.new()))
-    stage6_mark_chunk_dirty(mut srv, pos.chunk_pos())
-    stage6_broadcast_be_at(mut srv, pos)
-    true
-}
-
-priv fn insert_stacks_into_single_chest(
-    mut srv: ServerState,
-    pos: xb_math.BlockPos,
-    move stacks: Vec<xb_menu.ItemStack>,
-) -> Vec<xb_menu.ItemStack> needs { xb_net.NetTransport } {
-    if !ensure_chest_block_at(mut srv, pos) {
-        return stacks
-    }
-    let leftover: Vec<xb_menu.ItemStack> = []
-    let .Some(owned) = srv.stage6.block_entities.remove(pos) else {
-        return stacks
-    }
-    match move owned {
-        .Chest(c) => {
-            for elem in move stacks {
-                if xb_menu.is_empty(elem) {
-                    continue
-                }
-                let free_idx: Option<u64> = for si in 0..c.slots.len() {
-                    if xb_menu.is_empty(c.slots[si]) {
-                        break .Some(si)
-                    }
-                } else {
-                    .None
-                }
-                if free_idx is .Some(fs) {
-                    c.slots[fs] = move elem
-                } else {
-                    leftover.push(move elem)
-                }
-            }
-            srv.stage6.block_entities.insert(pos, xb_block_entities.BlockEntity.Chest(move c))
-        },
-        .Barrel(c) => {
-            for elem in move stacks {
-                if xb_menu.is_empty(elem) {
-                    continue
-                }
-                let free_idx: Option<u64> = for si in 0..c.slots.len() {
-                    if xb_menu.is_empty(c.slots[si]) {
-                        break .Some(si)
-                    }
-                } else {
-                    .None
-                }
-                if free_idx is .Some(fs) {
-                    c.slots[fs] = move elem
-                } else {
-                    leftover.push(move elem)
-                }
-            }
-            srv.stage6.block_entities.insert(pos, xb_block_entities.BlockEntity.Barrel(move c))
-        },
-        .ShulkerBox(c) => {
-            for elem in move stacks {
-                if xb_menu.is_empty(elem) {
-                    continue
-                }
-                let free_idx: Option<u64> = for si in 0..c.slots.len() {
-                    if xb_menu.is_empty(c.slots[si]) {
-                        break .Some(si)
-                    }
-                } else {
-                    .None
-                }
-                if free_idx is .Some(fs) {
-                    c.slots[fs] = move elem
-                } else {
-                    leftover.push(move elem)
-                }
-            }
-            srv.stage6.block_entities.insert(pos, xb_block_entities.BlockEntity.ShulkerBox(move c))
-        },
-        other => {
-            srv.stage6.block_entities.insert(pos, move other)
-            return stacks
-        },
-    }
-    srv.stage6.block_entities.content_revision += 1u64
-    stage6_mark_chunk_dirty(mut srv, pos.chunk_pos())
-    stage6_broadcast_be_at(mut srv, pos)
-    leftover
-}
-
-priv fn deposit_stacks_into_chest(
-    mut srv: ServerState,
-    cx: i32,
-    cy: i32,
-    cz: i32,
-    move stacks: Vec<xb_menu.ItemStack>,
-) -> Vec<xb_menu.ItemStack> needs { xb_net.NetTransport } {
-    if stacks.is_empty() {
-        return []
-    }
-    let pos1 = xb_math.BlockPos.new(cx, cy, cz)
-    let rem = insert_stacks_into_single_chest(mut srv, pos1, move stacks)
-    if rem.is_empty() {
-        return []
-    }
-    let pos2 = xb_math.BlockPos.new(cx + 1, cy, cz)
-    insert_stacks_into_single_chest(mut srv, pos2, move rem)
-}
-
-priv fn parse_container_loot_spec(
-    srv: ServerState,
-    spec: str,
-) -> Vec<(Option<u64>, xb_menu.ItemStack)> {
-    let out: Vec<(Option<u64>, xb_menu.ItemStack)> = []
-    let parts = spec.split(";")
-    for i in 0..parts.len() {
-        let p = parts[i].trim()
-        if p.is_empty() {
-            continue
-        }
-        let fields = p.split(":")
-        let n = fields.len()
-        let explicit_slot: Option<u64> = .None
-        let item_name = ""
-        let count: u8 = 1u8
-        if n == 1u64 {
-            item_name = fields[0].trim()
-        } else if n == 2u64 {
-            match parse_u64_safe(fields[1].trim()) {
-                .Some(c) => {
-                    item_name = fields[0].trim()
-                    count = if c == 0u64 { 1u8 } else if c > 64u64 { 64u8 } else { c.to_u8() }
-                },
-                .None => {
-                    item_name = p
-                },
-            }
-        } else if n == 3u64 {
-            if parse_u64_safe(fields[0].trim()) is .Some(sl) {
-                explicit_slot = .Some(sl)
-                item_name = fields[1].trim()
-                if parse_u64_safe(fields[2].trim()) is .Some(c) {
-                    count = if c == 0u64 { 1u8 } else if c > 64u64 { 64u8 } else { c.to_u8() }
-                }
-            } else {
-                item_name = "${fields[0].trim()}:${fields[1].trim()}"
-                if parse_u64_safe(fields[2].trim()) is .Some(c) {
-                    count = if c == 0u64 { 1u8 } else if c > 64u64 { 64u8 } else { c.to_u8() }
-                }
-            }
-        } else {
-            if parse_u64_safe(fields[0].trim()) is .Some(sl) {
-                explicit_slot = .Some(sl)
-                item_name = "${fields[1].trim()}:${fields[2].trim()}"
-                if parse_u64_safe(fields[n - 1u64].trim()) is .Some(c) {
-                    count = if c == 0u64 { 1u8 } else if c > 64u64 { 64u8 } else { c.to_u8() }
-                }
-            } else {
-                item_name = "${fields[0].trim()}:${fields[1].trim()}"
-                if parse_u64_safe(fields[n - 1u64].trim()) is .Some(c) {
-                    count = if c == 0u64 { 1u8 } else if c > 64u64 { 64u8 } else { c.to_u8() }
-                }
-            }
-        }
-        if !item_name.is_empty() {
-            if new_item_stack_by_name(srv, item_name, count) is .Some(st) {
-                if !xb_menu.is_empty(st) {
-                    out.push((explicit_slot, move st))
-                }
-            }
-        }
-    }
-    out
-}
-
-priv fn place_container_loot_action(
-    mut srv: ServerState,
-    world: str,
-    x: i32,
-    y: i32,
-    z: i32,
-    items_spec: str,
-) needs { xb_net.NetTransport } {
-    let dim = sp_dim_for_world(world)
-    let entered = dim_enter(mut srv, dim)
-    let pos = xb_math.BlockPos.new(x, y, z)
-    ensure_chunk_loaded_no_fs(mut srv, pos.chunk_pos())
-    if !ensure_chest_block_at(mut srv, pos) {
-        if entered {
-            dim_leave(mut srv)
-        }
-        return
-    }
-    let parsed = parse_container_loot_spec(srv, items_spec)
-    if !parsed.is_empty() {
-        if srv.stage6.block_entities.remove(pos) is .Some(owned) {
-            match move owned {
-                .Chest(c) => {
-                    for pair in move parsed {
-                        let (slot_opt, st) = pair
-                        if slot_opt is .Some(si) && si < c.slots.len() {
-                            c.slots[si] = move st
-                        } else {
-                            for fi in 0..c.slots.len() {
-                                if xb_menu.is_empty(c.slots[fi]) {
-                                    c.slots[fi] = move st
-                                    break
-                                }
-                            }
-                        }
-                    }
-                    srv.stage6.block_entities.insert(pos, xb_block_entities.BlockEntity.Chest(move c))
-                },
-                .Barrel(c) => {
-                    for pair in move parsed {
-                        let (slot_opt, st) = pair
-                        if slot_opt is .Some(si) && si < c.slots.len() {
-                            c.slots[si] = move st
-                        } else {
-                            for fi in 0..c.slots.len() {
-                                if xb_menu.is_empty(c.slots[fi]) {
-                                    c.slots[fi] = move st
-                                    break
-                                }
-                            }
-                        }
-                    }
-                    srv.stage6.block_entities.insert(pos, xb_block_entities.BlockEntity.Barrel(move c))
-                },
-                other => {
-                    srv.stage6.block_entities.insert(pos, move other)
-                },
-            }
-            srv.stage6.block_entities.content_revision += 1u64
-            stage6_mark_chunk_dirty(mut srv, pos.chunk_pos())
-            stage6_broadcast_be_at(mut srv, pos)
-        }
-    }
-    if entered {
-        dim_leave(mut srv)
-    }
-}
-
-priv fn ensure_chunk_loaded_no_fs(mut srv: ServerState, cpos: xb_math.ChunkPos) {
-    if !srv.world.contains_chunk(cpos) {
-        let col = xb_world_core.generate_flat_chunk(cpos, srv.flat_spec)
-        srv.world.insert_chunk(move col)
-    }
-}
-
 priv fn apply_and_restore_actions(
     mut srv: ServerState,
     move actions: Vec<xb_api.PluginAction>,
@@ -3028,13 +1927,41 @@ pub fn is_blocked_plugin_console_cmd(raw_cmd: str) -> bool {
     if toks.is_empty() {
         return false
     }
-    let head = ascii_lower_str(toks[0])
-    head == "stop" || head == "op" || head == "xload" || head == "xreload" || head == "xunload"
+    let head_raw = ascii_lower_str(toks[0])
+    let start = if head_raw.starts_with("minecraft:") { 10u64 } else { 0u64 }
+    let head = head_raw[start..head_raw.len()]
+    head == "stop" || head == "op" || head == "deop" || head == "xload" || head == "xreload" || head == "xunload"
+}
+
+priv fn normalize_plugin_path_seps(path: str) -> str {
+    path.replace("\\", "/")
+}
+
+priv fn plugin_path_basename(norm_path: str) -> str {
+    let start: u64 = 0u64
+    for i in 0..norm_path.len() {
+        if norm_path.byte(i) == 47u8 {
+            start = i + 1u64
+        }
+    }
+    norm_path[start..norm_path.len()].clone()
+}
+
+priv fn plugin_library_stem(name: str) -> Option<str> {
+    let n = name.len()
+    if name.ends_with(".so") && n > 3u64 {
+        .Some(name[0..(n - 3u64)].clone())
+    } else if name.ends_with(".dll") && n > 4u64 {
+        .Some(name[0..(n - 4u64)].clone())
+    } else {
+        .None
+    }
 }
 
 /// Validates plugin dynamic-library paths for `xload`/`xreload`.
-/// Rejects path traversal (`..`), NUL bytes, non-`.so` paths, and enforces
-/// confinement to `srv.config.plugin_dir` when configured.
+/// Normalizes Windows `\` separators, rejects path traversal (`..`), NUL bytes,
+/// non-`.so`/`.dll` (or stemless) paths, and enforces confinement to
+/// `srv.config.plugin_dir` when configured.
 pub fn validate_plugin_path(srv: ServerState, path: str) -> Result<(), str> {
     let trimmed = path.trim()
     if trimmed.is_empty() {
@@ -3043,19 +1970,22 @@ pub fn validate_plugin_path(srv: ServerState, path: str) -> Result<(), str> {
     if trimmed.contains("\0") {
         return .Err("plugin path contains interior NUL byte")
     }
-    if trimmed.contains("..") {
+    let norm = normalize_plugin_path_seps(trimmed)
+    if norm.contains("..") {
         return .Err("plugin path must not contain '..' traversal")
     }
-    if !trimmed.ends_with(".so") {
-        return .Err("plugin path must end with '.so'")
+    let base_name = plugin_path_basename(norm)
+    if plugin_library_stem(base_name).is_none() {
+        return .Err("plugin path must end with '.so' or '.dll'")
     }
     if srv.config.plugin_dir is .Some(dir) {
-        let base = if dir.ends_with("/") {
-            dir.clone()
+        let norm_dir = normalize_plugin_path_seps(dir)
+        let base = if norm_dir.ends_with("/") {
+            norm_dir
         } else {
-            "$dir/"
+            "$norm_dir/"
         }
-        if !trimmed.starts_with(base) && !mod_is_allowed_mod_path(srv, trimmed) {
+        if !norm.starts_with(base) && !mod_is_allowed_mod_path(srv, norm) {
             return .Err("plugin path must reside inside configured plugin_dir '$dir'")
         }
     }
@@ -3063,20 +1993,17 @@ pub fn validate_plugin_path(srv: ServerState, path: str) -> Result<(), str> {
 }
 
 /// Executes queued `RunConsoleCommand` actions safely with recursion depth guard `<= 32`
-/// and flushes any dirty plugin persisted KV files to disk.
+/// and flushes dirty plugin KV files, world edits (including imports), replay records,
+/// and pending structures before draining commands and cross-dimension transfers.
 pub fn flush_pending_console_cmds(
     mut srv: ServerState,
 ) needs { std.sys.Fs, xb_net.NetTransport, xb_plugins.HotLoader } {
     mod_ensure_pack_http_started(mut srv)
     flush_dirty_plugin_data(mut srv)
-    if !srv.hot_plugins.pending_structures.is_empty() {
-        let structs = std.mem.replace(mut srv.hot_plugins.pending_structures, [])
-        for si in 0..structs.len() {
-            let ps = structs[si]
-            let srep = plugin_place_structure(mut srv, ps.world, ps.structure_id, ps.x, ps.y, ps.z, ps.rotation)
-            srv.log_line("[plugin-structure] $srep")
-        }
-    }
+    plugin_events_flush(mut srv)
+    world_edit_flush(mut srv)
+    match_record_flush(mut srv)
+    apply_pending_structures(mut srv)
     if srv.pending_console_cmds.is_empty() {
         return
     }
@@ -3088,19 +2015,80 @@ pub fn flush_pending_console_cmds(
     let queued = std.mem.replace(mut srv.pending_console_cmds, [])
     srv.console_cmd_depth += 1u32
     for i in 0..queued.len() {
-        if is_blocked_plugin_console_cmd(queued[i]) {
-            srv.log_line("blocked privileged plugin console command: ${queued[i]}")
-            continue
-        }
-        let (reply, _) = handle_rcon_command(mut srv, queued[i])
-        if !reply.is_empty() {
-            srv.log_line("[plugin-cmd] $reply")
+        match queued[i] {
+            .Command(cmd) => {
+                if cmd.starts_with("__xb_as_player__:") {
+                    let rest = cmd[17u64..cmd.len()]
+                    let sep = rest.find(":") catch { NotFound { .. } => std.u64.MAX }
+                    if sep == std.u64.MAX {
+                        srv.log_line("dropped malformed plugin as-player command")
+                        continue
+                    }
+                    let cid_opt: Option<u64> = try {
+                        .Some(std.num.parse_u64(rest[0u64..sep])?)
+                    } catch {
+                        std.Malformed { .. } | std.Overflow { .. } => .None,
+                    }
+                    let .Some(conn_raw) = cid_opt else {
+                        srv.log_line("dropped plugin as-player command with invalid conn id")
+                        continue
+                    }
+                    let player_cmd = rest[(sep + 1u64)..rest.len()].trim()
+                    if player_cmd.is_empty() || is_blocked_plugin_console_cmd(player_cmd) {
+                        srv.log_line("blocked plugin as-player command: $player_cmd")
+                        continue
+                    }
+                    if conn_raw == 0u64 || !srv.play_conns.contains(conn_raw) {
+                        continue
+                    }
+                    let snap_opt: Option<xb_api.PlayerSnapshot> = match srv.sessions.get_view(conn_raw) {
+                        .Some(s) => .Some(player_snapshot_from_session(s)),
+                        .None => .None,
+                    }
+                    if snap_opt is .Some(snap) {
+                        let _ = execute_command_line(
+                            mut srv,
+                            xb_net.ConnId { raw: conn_raw },
+                            snap.name,
+                            snap.x,
+                            snap.y,
+                            snap.z,
+                            snap.yaw,
+                            snap.pitch,
+                            player_cmd,
+                            false,
+                            false,
+                        )
+                    }
+                    continue
+                }
+                if is_blocked_plugin_console_cmd(cmd) {
+                    srv.log_line("blocked privileged plugin console command: $cmd")
+                    continue
+                }
+                let (reply, _) = run_server_command(mut srv, cmd, false)
+                if !reply.is_empty() {
+                    srv.log_line("[plugin-cmd] $reply")
+                }
+            },
+            .TargetTaggedMob { world, tag, target } => {
+                plugin_target_tagged_mob(mut srv, world, tag, target)
+            },
+            .TeleportDimension { target, dim, x, y, z, yaw, pitch } => {
+                drain_teleport_dimension_op(mut srv, target, dim, x, y, z, yaw, pitch)
+            },
+            .AddEffect { target, effect, duration_ticks, amplifier, ambient, particles, icon } => {
+                plugin_add_effect(mut srv, target, effect, duration_ticks, amplifier, ambient, particles, icon)
+            },
+            .SetWorldTimeWeather { world, day_time, weather, duration_ticks } => {
+                apply_plugin_set_world_time_weather(mut srv, world, day_time, weather, duration_ticks)
+            },
         }
     }
     srv.console_cmd_depth -= 1u32
 }
 
-/// Dispatches deferred `PlayerDeath`/`PlayerRespawn` events collected from `pvp_bridge`.
+/// Dispatches pending lifecycle and world events in their original order.
 /// Zero allocations when the queue is empty.
 pub fn flush_pending_plugin_events(
     mut srv: ServerState,
@@ -3109,12 +2097,27 @@ pub fn flush_pending_plugin_events(
         return
     }
     let queued = std.mem.replace(mut srv.pending_plugin_events, [])
-    if srv.hot_plugins.is_empty() {
-        return
-    }
     for i in 0..queued.len() {
         match queued[i] {
-            .PlayerDeath { conn_raw, name, uuid, detail, inv_snap } => {
+            .Committed { actor, event } => dispatch_plugin_commit(mut srv, actor, event),
+            .PortalIgnition { dim, pos } => {
+                // Managed codes are never recycled. A failed resume means
+                // the level unloaded while the block update was pending.
+                let resume = dim_suspend(mut srv)
+                dim_resume(mut srv, dim)
+                if srv.active_dim == dim && dt_ignition_fire(srv, srv.world.get_block(pos)) {
+                    let placed = dt_ignite_portal_at_fire_checked(mut srv, pos)
+                    s10_finish_ignition(mut srv, pos, placed)
+                }
+                dim_leave(mut srv)
+                dim_resume(mut srv, resume)
+            },
+            .PlayerDeath { conn_raw, name, uuid, detail, inv_snap, killer_conn, killer_name, screen } => {
+                if srv.hot_plugins.is_empty() {
+                    if screen is .Some(payload) { send_combat_kill(mut srv, xb_net.ConnId { raw: conn_raw }, payload.0, payload.1) }
+                    continue
+                }
+                let _ = plugin_editor_finish(mut srv, conn_raw, true)
                 let actor = match build_actor_meta_by_conn(srv, conn_raw) {
                     .Some(m) => m,
                     .None => {
@@ -3124,52 +2127,43 @@ pub fn flush_pending_plugin_events(
                     },
                 }
                 actor.actor_inventory_snap = xb_api.own_str(inv_snap)
+                let (safe_kconn, safe_kname) = sanitize_deferred_death_killer(conn_raw, killer_conn, killer_name)
+                refresh_plugin_actor_if_loaded(mut srv, conn_raw)
+                if safe_kconn != 0u64 && safe_kconn != conn_raw {
+                    refresh_plugin_actor_if_loaded(mut srv, safe_kconn)
+                }
                 let actions = take_actions_buf(mut srv)
                 let death_dec = srv.hot_plugins.dispatch_combat_event(
                     xb_api.HOT_EVENT_PLAYER_DEATH,
                     srv.tick,
                     srv.play_conns.len(),
                     actor,
-                    0u64,
-                    "",
+                    safe_kconn,
+                    safe_kname,
                     0.0,
                     detail,
                     mut actions,
                 )
                 apply_and_restore_actions(mut srv, move actions)
+                // Guest spectator transitions must precede the death screen. Never
+                // send a stale screen to a replaced or already-respawned session.
+                if screen is .Some(payload) && srv.sessions.get_view(conn_raw) is .Some(target)
+                    && target.entity_id == payload.0 && target.vitals.dead {
+                    send_combat_kill(mut srv, xb_net.ConnId { raw: conn_raw }, payload.0, payload.1)
+                }
                 if srv.pending_death_items.remove(conn_raw) is .Some(pd) {
                     if srv.hot_plugins.death_loot_transfers.remove(conn_raw) is .Some((cx, cy, cz)) {
                         let _ = srv.hot_plugins.suppressed_death_drops.remove(conn_raw)
-                        let dim_enum = s8_u8_to_dim(pd.dim)
-                        let entered = dim_enter(mut srv, dim_enum)
-                        let overflow = deposit_stacks_into_chest(mut srv, cx, cy, cz, move pd.items)
-                        for elem in mut overflow {
-                            let ov = std.mem.replace(mut elem, xb_menu.ItemStack.empty())
-                            if !xb_menu.is_empty(ov) {
-                                wi_spawn_drop_at(mut srv, pd.x, pd.y, pd.z, move ov)
-                            }
-                        }
-                        if entered {
-                            dim_leave(mut srv)
-                        }
+                        let _ = deliver_death_loot(mut srv, move pd, .Some((cx, cy, cz)))
                     } else if srv.hot_plugins.suppressed_death_drops.remove(conn_raw) || (death_dec is .Cancel { .. }) {
                         // Ground drops suppressed atomically.
                     } else {
-                        let dim_enum = s8_u8_to_dim(pd.dim)
-                        let entered = dim_enter(mut srv, dim_enum)
-                        for elem in mut pd.items {
-                            let st = std.mem.replace(mut elem, xb_menu.ItemStack.empty())
-                            if !xb_menu.is_empty(st) {
-                                wi_spawn_drop_at(mut srv, pd.x, pd.y, pd.z, move st)
-                            }
-                        }
-                        if entered {
-                            dim_leave(mut srv)
-                        }
+                        let _ = deliver_death_loot(mut srv, move pd, .None)
                     }
                 }
             },
             .PlayerRespawn { conn_raw, name, uuid } => {
+                if srv.hot_plugins.is_empty() { continue }
                 let actor = match build_actor_meta_by_conn(srv, conn_raw) {
                     .Some(m) => m,
                     .None => {
@@ -3178,6 +2172,7 @@ pub fn flush_pending_plugin_events(
                         m
                     },
                 }
+                refresh_plugin_actor_if_loaded(mut srv, conn_raw)
                 let actions = take_actions_buf(mut srv)
                 let _ = srv.hot_plugins.dispatch_combat_event(
                     xb_api.HOT_EVENT_PLAYER_RESPAWN,
@@ -3260,11 +2255,19 @@ priv fn take_players_cache_handle(
 pub fn load_startup_plugins(
     mut srv: ServerState,
 ) -> Result<(), str> needs { std.sys.Fs, xb_net.NetTransport, xb_plugins.HotLoader } {
+    // Load vanilla static data (including `srv.recipes`) once before any plugin
+    // `HOT_EVENT_LOAD` mutates custom recipes or vanilla recipe suppressions.
+    load_static_data(mut srv)
+    // All subsequent loads (directory, runtime commands and reloads) share
+    // this manager. A version-only guest cannot prove the context layout.
+    srv.hot_plugins.require_schema_hash = true
     if mod_boot_load_bundles(mut srv) is .Err(err) {
         return .Err(err)
     }
+    plugin_services_after_mod_boot(mut srv)
     let n = srv.config.startup_plugins.len()
     if n == 0u64 {
+        srv.hot_plugins.publish_wall_clock(srv.unix_millis)
         return .Ok(())
     }
     let specs: Vec<(str, str)> = Vec.with_capacity(n)
@@ -3277,10 +2280,7 @@ pub fn load_startup_plugins(
         preload_plugin_data_from_disk(mut srv, pname)
         match srv.hot_plugins.load_plugin(pname, ppath, srv.tick, srv.play_conns.len()) {
             .Ok(actions) => {
-                if !actions.is_empty() {
-                    apply_plugin_actions(mut srv, actions.view_of())
-                }
-                mod_maybe_register_loaded_plugin(mut srv, pname)
+                finish_plugin_load(mut srv, pname, actions.view_of(), true)
                 srv.log_line("Loaded startup plugin $pname from $ppath")
             },
             .Err(err) => {
@@ -3288,11 +2288,14 @@ pub fn load_startup_plugins(
             },
         }
     }
+    srv.hot_plugins.publish_wall_clock(srv.unix_millis)
+    srv.hot_plugins.refresh_dedicated_flags()
+    perm_sync_after_mutation(mut srv)
     .Ok(())
 }
 
-/// Scans `dir` for `*.so` files sorted alphabetically, derives plugin name from the filename
-/// stem, and loads each via `srv.hot_plugins.load_plugin`.
+/// Scans `dir` for `*.so` and `*.dll` files sorted alphabetically, derives plugin name from the
+/// filename stem, and loads each via `srv.hot_plugins.load_plugin`.
 pub fn load_plugin_dir(
     mut srv: ServerState,
     dir: str,
@@ -3306,18 +2309,18 @@ pub fn load_plugin_dir(
         .Ok(e) => e,
         .Err(msg) => return .Err(msg),
     }
-    let so_names: Vec<str> = []
+    let lib_names: Vec<str> = []
     for i in 0..entries.len() {
         let nm = entries[i].name.clone()
-        if nm.ends_with(".so") && nm.len() > 3u64 {
-            so_names.push(move nm)
+        if plugin_library_stem(nm).is_some() {
+            lib_names.push(move nm)
         }
     }
-    so_names.sort()
+    lib_names.sort()
     let loaded: u64 = 0u64
-    for i in 0..so_names.len() {
-        let fname = so_names[i]
-        let stem = fname[0..(fname.len() - 3u64)].clone()
+    for i in 0..lib_names.len() {
+        let fname = lib_names[i]
+        let .Some(stem) = plugin_library_stem(fname) else { continue }
         if srv.hot_plugins.has_plugin(stem) {
             continue
         }
@@ -3325,10 +2328,7 @@ pub fn load_plugin_dir(
         preload_plugin_data_from_disk(mut srv, stem)
         match srv.hot_plugins.load_plugin(stem, full_path, srv.tick, srv.play_conns.len()) {
             .Ok(actions) => {
-                if !actions.is_empty() {
-                    apply_plugin_actions(mut srv, actions.view_of())
-                }
-                mod_maybe_register_loaded_plugin(mut srv, stem)
+                finish_plugin_load(mut srv, stem, actions.view_of(), true)
                 srv.log_line("Loaded plugin $stem from $full_path")
                 loaded += 1u64
             },
@@ -3336,6 +2336,11 @@ pub fn load_plugin_dir(
                 return .Err("failed to load plugin '$stem' from '$full_path': $err")
             },
         }
+    }
+    if loaded > 0u64 {
+        srv.hot_plugins.publish_wall_clock(srv.unix_millis)
+        srv.hot_plugins.refresh_dedicated_flags()
+        perm_sync_after_mutation(mut srv)
     }
     .Ok(loaded)
 }
@@ -3348,24 +2353,44 @@ pub fn dispatch_plugin_server_start(
     if srv.hot_plugins.is_empty() {
         return
     }
+    plugin_services_sync_before_dispatch(mut srv)
+    srv.hot_plugins.perm_last_tick = srv.tick
     let actions = take_actions_buf(mut srv)
     srv.hot_plugins.dispatch_server_start(srv.tick, srv.play_conns.len(), mut actions)
     apply_and_restore_actions(mut srv, move actions)
+    srv.hot_plugins.refresh_dedicated_flags()
+    perm_sync_after_mutation(mut srv)
 }
 
 /// Cleanly closes all loaded Tier-B hot-reload plugins and their boxed contexts.
-pub fn shutdown_plugins(mut srv: ServerState) needs { xb_plugins.HotLoader } {
+pub fn shutdown_plugins(mut srv: ServerState) needs { xb_plugins.HotLoader, std.sys.Fs } {
+    if !srv.play_conns.is_empty() {
+        let cids = snapshot_play_conns(srv)
+        for i in 0..cids.len() {
+            let cid = cids[i]
+            if srv.sessions.remove(cid) is .Some(s) {
+                mode_window_finalize(mut srv, mut s)
+                srv.sessions.insert(cid, move s)
+            }
+        }
+    }
     mod_shutdown(mut srv)
     shutdown_http_posts(mut srv)
-    srv.hot_plugins.close_all()
+    voice_on_shutdown(mut srv)
+    srv.hot_plugins.clear_perm_caches()
+    shutdown_plugin_data(mut srv)
 }
 
-/// Per-tick plugin dispatch (scheduled tasks, Tier-A periodic hook, Tier-B tick hook).
+/// Per-tick plugin dispatch (replay/virtual ticks, scheduled tasks, Tier-A periodic hook, Tier-B tick hook).
 /// Performs zero allocations when no plugin or scheduled task is active.
 pub fn dispatch_plugin_tick(mut srv: ServerState) needs { xb_net.NetTransport, xb_plugins.HotLoader } {
+    match_record_tick(mut srv)
+    virtual_tick(mut srv)
+    voice_on_tick(mut srv)
     if !srv.config.enable_demo_static && srv.hot_plugins.is_empty() && srv.scheduler.tasks.is_empty() {
         return
     }
+    plugin_services_sync_before_dispatch(mut srv)
 
     // 1. Scheduled tasks due on or before `srv.tick`
     if !srv.scheduler.tasks.is_empty() {
@@ -3432,9 +2457,19 @@ pub fn dispatch_plugin_tick(mut srv: ServerState) needs { xb_net.NetTransport, x
 
     // 3. Tier-B hot-reload plugin tick hook
     if !srv.hot_plugins.is_empty() {
+        srv.hot_plugins.perm_last_tick = srv.tick
         let actions = take_actions_buf(mut srv)
-        srv.hot_plugins.dispatch_tick(srv.tick, srv.play_conns.len(), mut actions)
+        let online_players = collect_online_player_names(srv)
+        srv.hot_plugins.dispatch_tick_with_players(
+            srv.tick,
+            online_players.len(),
+            online_players.view_of(),
+            mut actions,
+        )
         apply_and_restore_actions(mut srv, move actions)
+        if srv.hot_plugins.perm_next_expiry_tick > 0u64 && srv.tick >= srv.hot_plugins.perm_next_expiry_tick {
+            perm_sync_after_mutation(mut srv)
+        }
         mod_flush_safety_notices(mut srv)
     }
 }
@@ -3452,7 +2487,9 @@ pub fn dispatch_plugin_player_join(
             let dkeys = srv.hot_plugins.display_entities.keys_view()
             for di in 0..dkeys.len() {
                 if srv.hot_plugins.display_entities.get_view(dkeys[di]) is .Some(d) {
-                    ents.push(clone_host_display_entity(d))
+                    if player_in_world_dim(srv, snap.id.raw, d.world) {
+                        ents.push(clone_host_display_entity(d))
+                    }
                 }
             }
             for di in 0..ents.len() {
@@ -3495,6 +2532,10 @@ pub fn dispatch_plugin_player_join(
                 )
             }
         }
+        replay_plugin_tab_on_join(mut srv, snap.id.raw)
+        replay_plugin_tab_display_on_join(mut srv, snap.id.raw)
+        replay_plugin_sidebar_on_join(mut srv, snap.id.raw)
+        replay_health_objectives_on_join(mut srv, snap.id.raw)
     }
 
     if srv.config.enable_demo_static {
@@ -3533,10 +2574,13 @@ pub fn dispatch_plugin_player_join(
     }
 
     if !srv.hot_plugins.is_empty() {
+        perm_on_player_join_before(mut srv)
+        refresh_plugin_actor_if_loaded(mut srv, snap.id.raw)
         let actor = build_actor_meta_from_snap(srv, snap)
         let actions = take_actions_buf(mut srv)
         srv.hot_plugins.dispatch_player_join_with_meta(srv.tick, srv.play_conns.len(), actor, mut actions)
         apply_and_restore_actions(mut srv, move actions)
+        perm_on_player_join_after(mut srv, snap.id.raw)
     }
     mod_on_player_join(mut srv, snap.id.raw)
 }
@@ -3555,6 +2599,7 @@ pub fn dispatch_plugin_mob_damage(
     if srv.hot_plugins.is_empty() {
         return .Allow
     }
+    refresh_plugin_actor_if_loaded(mut srv, attacker_conn_raw)
     let actor = match build_actor_meta_by_conn(srv, attacker_conn_raw) {
         .Some(m) => m,
         .None => xb_plugins.HotActorMeta.basic(attacker_conn_raw, ""),
@@ -3584,26 +2629,15 @@ pub fn dispatch_plugin_item_craft(
     count: i64,
     grid_kind: str,
 ) -> (xb_api.EventDecision, str) needs { xb_net.NetTransport, xb_plugins.HotLoader } {
-    if srv.hot_plugins.is_empty() {
-        return (.Allow, "")
-    }
-    let actor = match build_actor_meta_by_conn(srv, conn_raw) {
-        .Some(m) => m,
-        .None => xb_plugins.HotActorMeta.basic(conn_raw, ""),
-    }
-    let actions = take_actions_buf(mut srv)
-    let (dec, override_spec) = srv.hot_plugins.dispatch_item_craft(
-        srv.tick,
-        srv.play_conns.len(),
-        actor,
+    ivb_dispatch_item_craft_stack(
+        mut srv,
+        conn_raw,
+        xb_menu.ItemStack.empty(),
         item_id,
         item_name,
         count,
         grid_kind,
-        mut actions,
     )
-    apply_and_restore_actions(mut srv, move actions)
-    (dec, override_spec)
 }
 
 pub fn dispatch_plugin_item_consume(
@@ -3613,25 +2647,15 @@ pub fn dispatch_plugin_item_consume(
     item_name: str,
     count: i64,
 ) -> xb_api.EventDecision needs { xb_net.NetTransport, xb_plugins.HotLoader } {
-    if srv.hot_plugins.is_empty() {
-        return .Allow
-    }
-    let actor = match build_actor_meta_by_conn(srv, conn_raw) {
-        .Some(m) => m,
-        .None => xb_plugins.HotActorMeta.basic(conn_raw, ""),
-    }
-    let actions = take_actions_buf(mut srv)
-    let dec = srv.hot_plugins.dispatch_item_consume(
-        srv.tick,
-        srv.play_conns.len(),
-        actor,
+    ivb_dispatch_item_consume_stack(
+        mut srv,
+        conn_raw,
+        xb_menu.ItemStack.empty(),
+        -1i32,
         item_id,
         item_name,
         count,
-        mut actions,
     )
-    apply_and_restore_actions(mut srv, move actions)
-    dec
 }
 
 pub fn dispatch_plugin_villager_trade(
@@ -3646,6 +2670,7 @@ pub fn dispatch_plugin_villager_trade(
     if srv.hot_plugins.is_empty() {
         return .Allow
     }
+    refresh_plugin_actor_if_loaded(mut srv, conn_raw)
     let actor = match build_actor_meta_by_conn(srv, conn_raw) {
         .Some(m) => m,
         .None => xb_plugins.HotActorMeta.basic(conn_raw, ""),
@@ -3693,14 +2718,20 @@ pub fn dispatch_plugin_player_quit(
         srv.hot_plugins.dispatch_player_quit_with_meta(srv.tick, srv.play_conns.len(), actor, mut actions)
         apply_and_restore_actions(mut srv, move actions)
     }
+    plugin_actor_forget(mut srv, snap.id.raw)
+    voice_on_player_quit(mut srv, snap.id.raw)
     let _ = srv.hot_plugins.open_menus.remove(snap.id.raw)
+    viewer_stacks_clear(mut srv, snap.id.raw)
     let _ = srv.hot_plugins.tab_headers.remove(snap.id.raw)
     let _ = srv.hot_plugins.sidebars.remove(snap.id.raw)
     let _ = srv.hot_plugins.sidebar_has_obj.remove(snap.id.raw)
+    cleanup_health_objectives_on_quit(mut srv, snap.id.raw)
     let _ = srv.hot_plugins.player_worlds.remove(snap.id.raw)
     let _ = srv.hot_plugins.viewer_profile_masks.remove(snap.id.raw)
+    cleanup_plugin_tab_display_on_quit(mut srv, snap.id.raw)
     let _ = srv.hot_plugins.suppressed_death_drops.remove(snap.id.raw)
     let _ = srv.hot_plugins.death_loot_transfers.remove(snap.id.raw)
+    perm_on_player_quit(mut srv, snap.id.raw)
     srv.hot_plugins.mod_runtime.clear_player(snap.id.raw)
     if !srv.hot_plugins.bossbars.is_empty() {
         let bb_prefix = "${snap.id.raw}:"
@@ -3755,6 +2786,7 @@ pub fn dispatch_plugin_player_chat(
     }
 
     if !srv.hot_plugins.is_empty() {
+        refresh_plugin_actor_if_loaded(mut srv, snap.id.raw)
         let actor = build_actor_meta_from_snap(srv, snap)
         let actions = take_actions_buf(mut srv)
         let dec = srv.hot_plugins.dispatch_player_chat_with_meta(
@@ -3782,18 +2814,27 @@ pub fn dispatch_plugin_player_chat(
     }
 }
 
-/// Formats an allowed chat message using `HOT_EVENT_CHAT_FORMAT` and player meta
-/// (`meta_prefix`, `meta_suffix`, `meta_chat_color`). Returns `.None` if cancelled.
-pub fn format_chat_with_plugins(
+/// Decision returned by `HOT_EVENT_CHAT_FORMAT` dispatch so the host can
+/// distinguish guest opt-in team routing (`Cancel { reason: "team_route" }`)
+/// from a hard drop without imposing `@` routing when no chat plugin is loaded.
+pub enum ChatFormatDecision {
+    Formatted { line: str }
+    Cancel { reason: str }
+}
+
+/// Formats an allowed chat message using `HOT_EVENT_CHAT_FORMAT` and player meta,
+/// preserving the cancellation reason for guest opt-in team routing.
+pub fn format_chat_with_plugins_decision(
     mut srv: ServerState,
     conn_raw: u64,
     sender_name: str,
     message: str,
-) -> Option<str> needs { xb_net.NetTransport, xb_plugins.HotLoader } {
+) -> ChatFormatDecision needs { xb_net.NetTransport, xb_plugins.HotLoader } {
     let prefix = srv.plugin_prefixes.lookup(sender_name) ?? ""
     let suffix = srv.plugin_suffixes.lookup(sender_name) ?? ""
     let color = srv.plugin_chat_colors.lookup(sender_name) ?? ""
     if !srv.hot_plugins.is_empty() {
+        refresh_plugin_actor_if_loaded(mut srv, conn_raw)
         let actor = match build_actor_meta_by_conn(srv, conn_raw) {
             .Some(m) => m,
             .None => xb_plugins.HotActorMeta.basic(conn_raw, sender_name),
@@ -3808,15 +2849,29 @@ pub fn format_chat_with_plugins(
         )
         apply_and_restore_actions(mut srv, move actions)
         match dec {
-            .Cancel { reason: _ } => return .None,
-            .ModifyChat { message: formatted } => return .Some(formatted),
+            .Cancel { reason } => return .Cancel { reason: reason ?? "" },
+            .ModifyChat { message: formatted } => return .Formatted { line: formatted },
             .Allow => (),
         }
     }
     if !prefix.is_empty() || !suffix.is_empty() || !color.is_empty() {
-        .Some("$prefix$sender_name$suffix: $color$message")
+        .Formatted { line: "$prefix$sender_name$suffix: $color$message" }
     } else {
-        .Some("<$sender_name> $message")
+        .Formatted { line: "<$sender_name> $message" }
+    }
+}
+
+/// Formats an allowed chat message using `HOT_EVENT_CHAT_FORMAT` and player meta
+/// (`meta_prefix`, `meta_suffix`, `meta_chat_color`). Returns `.None` if cancelled.
+pub fn format_chat_with_plugins(
+    mut srv: ServerState,
+    conn_raw: u64,
+    sender_name: str,
+    message: str,
+) -> Option<str> needs { xb_net.NetTransport, xb_plugins.HotLoader } {
+    match format_chat_with_plugins_decision(mut srv, conn_raw, sender_name, message) {
+        .Formatted { line } => .Some(line),
+        .Cancel { reason: _ } => .None,
     }
 }
 
@@ -3828,6 +2883,8 @@ pub fn dispatch_plugin_block_place(
     y: i32,
     z: i32,
     state_id: u32,
+    held_item_name: str,
+    hand: i32,
 ) -> xb_api.EventDecision needs { xb_net.NetTransport, xb_plugins.HotLoader } {
     if srv.config.enable_demo_static {
         let cur_tick = srv.tick
@@ -3859,7 +2916,11 @@ pub fn dispatch_plugin_block_place(
     }
 
     if !srv.hot_plugins.is_empty() {
+        refresh_plugin_actor_if_loaded(mut srv, snap.id.raw)
         let actor = build_actor_meta_from_snap(srv, snap)
+        if mod_hand_item_id(srv, snap.id.raw, hand) is .Some(cid) {
+            actor.held_custom_id = move cid
+        }
         let bname = if state_id != 0u32 { s6_block_name_for_state(srv, state_id) } else { "" }
         let actions = take_actions_buf(mut srv)
         let dec = srv.hot_plugins.dispatch_block_event_with_detail(
@@ -3872,8 +2933,8 @@ pub fn dispatch_plugin_block_place(
             z,
             state_id,
             bname,
-            "",
-            0i64,
+            held_item_name,
+            hand.to_i64(),
             mut actions,
         )
         apply_and_restore_actions(mut srv, move actions)
@@ -3893,11 +2954,15 @@ pub fn dispatch_plugin_block_event(
     state_id: u32,
 ) -> xb_api.EventDecision needs { xb_net.NetTransport, xb_plugins.HotLoader } {
     if srv.hot_plugins.is_empty() { return .Allow }
+    refresh_plugin_actor_if_loaded(mut srv, conn_raw)
     let actor = match build_actor_meta_by_conn(srv, conn_raw) {
         .Some(m) => m,
         .None => xb_plugins.HotActorMeta.empty(),
     }
     let bname = if state_id != 0u32 { s6_block_name_for_state(srv, state_id) } else { "" }
+    let tool = if event_kind == xb_api.HOT_EVENT_BLOCK_BREAK && srv.sessions.get_view(conn_raw) is .Some(s) {
+        item_name_by_id(srv, sp_use_item_on_held_id(s, 0))
+    } else { "" }
     let actions = take_actions_buf(mut srv)
     let dec = srv.hot_plugins.dispatch_block_event_with_detail(
         event_kind,
@@ -3909,12 +2974,11 @@ pub fn dispatch_plugin_block_event(
         z,
         state_id,
         bname,
-        "",
+        tool,
         0i64,
         mut actions,
     )
     apply_and_restore_actions(mut srv, move actions)
-    mod_on_block_event(mut srv, event_kind, conn_raw, x, y, z, state_id)
     dec
 }
 
@@ -3928,12 +2992,15 @@ pub fn dispatch_plugin_block_interact(
     block_name: str,
     held_item_name: str,
     selected_slot: i64,
+    hand: i32,
 ) -> xb_api.EventDecision needs { xb_net.NetTransport, xb_plugins.HotLoader } {
     if srv.hot_plugins.is_empty() { return .Allow }
+    refresh_plugin_actor_if_loaded(mut srv, conn_raw)
     let actor = match build_actor_meta_by_conn(srv, conn_raw) {
         .Some(m) => m,
-        .None => xb_plugins.HotActorMeta.empty(),
+        .None => xb_plugins.HotActorMeta.basic(conn_raw, ""),
     }
+    ivb_apply_actor_hand_meta(srv, mut actor, conn_raw, hand)
     let actions = take_actions_buf(mut srv)
     let dec = srv.hot_plugins.dispatch_block_event_with_detail(
         xb_api.HOT_EVENT_PLAYER_INTERACT,
@@ -3950,8 +3017,8 @@ pub fn dispatch_plugin_block_interact(
         mut actions,
     )
     apply_and_restore_actions(mut srv, move actions)
-    mod_on_block_interact(mut srv, conn_raw, x, y, z, state_id)
-    dec
+    if dec is .Cancel { .. } { return dec }
+    mod_on_block_interact_hand(mut srv, conn_raw, hand, x, y, z, state_id)
 }
 
 pub fn dispatch_plugin_player_move(
@@ -3963,6 +3030,7 @@ pub fn dispatch_plugin_player_move(
     z: f64,
 ) -> xb_api.EventDecision needs { xb_net.NetTransport, xb_plugins.HotLoader } {
     if srv.hot_plugins.is_empty() { return .Allow }
+    refresh_plugin_actor_if_loaded(mut srv, conn_raw)
     let actions = take_actions_buf(mut srv)
     let dec = srv.hot_plugins.dispatch_player_move(
         srv.tick,
@@ -3987,13 +3055,55 @@ pub fn dispatch_plugin_combat_event(
     amount: f64,
     detail: str,
 ) -> xb_api.EventDecision needs { xb_net.NetTransport, xb_plugins.HotLoader } {
-    if srv.hot_plugins.is_empty() { return .Allow }
+    let (decision, _) = dispatch_plugin_combat_event_detailed(
+        mut srv, event_kind, actor_conn_raw, target_id, target_name, amount, detail,
+    )
+    decision
+}
+
+priv fn dispatch_plugin_combat_event_detailed(
+    mut srv: ServerState,
+    event_kind: u32,
+    actor_conn_raw: u64,
+    target_id: u64,
+    target_name: str,
+    amount: f64,
+    detail: str,
+) -> (xb_api.EventDecision, f64) needs { xb_net.NetTransport, xb_plugins.HotLoader } {
+    dispatch_plugin_combat_event_with_direct(
+        mut srv, event_kind, actor_conn_raw, target_id, target_name, amount, detail, "", 0,
+    )
+}
+
+priv fn dispatch_plugin_combat_event_with_direct(
+    mut srv: ServerState,
+    event_kind: u32,
+    actor_conn_raw: u64,
+    target_id: u64,
+    target_name: str,
+    amount: f64,
+    detail: str,
+    direct_kind: str,
+    direct_eid: i32,
+) -> (xb_api.EventDecision, f64) needs { xb_net.NetTransport, xb_plugins.HotLoader } {
+    if srv.hot_plugins.is_empty() { return (.Allow, amount) }
+    let player_attack = event_kind == xb_api.HOT_EVENT_PLAYER_DAMAGE
+        && target_id != 0u64
+        && detail == "player_attack"
+    let weapon = ""
+    if player_attack {
+        if target_id != actor_conn_raw { refresh_plugin_actor_if_loaded(mut srv, target_id) }
+        if srv.sessions.get_view(target_id) is .Some(attacker) {
+            weapon = item_name_by_id(srv, sp_use_item_on_held_id(attacker, 0))
+        }
+    }
+    refresh_plugin_actor_if_loaded(mut srv, actor_conn_raw)
     let actor = match build_actor_meta_by_conn(srv, actor_conn_raw) {
         .Some(m) => m,
         .None => xb_plugins.HotActorMeta.empty(),
     }
     let actions = take_actions_buf(mut srv)
-    let dec = srv.hot_plugins.dispatch_combat_event(
+    let (dec, edited) = srv.hot_plugins.dispatch_combat_event_with_direct(
         event_kind,
         srv.tick,
         srv.play_conns.len(),
@@ -4002,13 +3112,16 @@ pub fn dispatch_plugin_combat_event(
         target_name,
         amount,
         detail,
+        weapon,
+        direct_kind,
+        direct_eid,
         mut actions,
     )
     apply_and_restore_actions(mut srv, move actions)
-    if event_kind == xb_api.HOT_EVENT_PLAYER_DAMAGE && target_id != 0u64 {
+    if player_attack && !(dec is .Cancel { .. }) {
         mod_on_combat_attack(mut srv, target_id, actor_conn_raw, "")
     }
-    dec
+    (dec, edited)
 }
 
 pub fn dispatch_plugin_container_event(
@@ -4033,22 +3146,37 @@ pub fn dispatch_plugin_container_event_detailed(
     menu_id: str,
     title: str,
 ) -> xb_api.EventDecision needs { xb_net.NetTransport, xb_plugins.HotLoader } {
-    if srv.hot_plugins.is_empty() { return .Allow }
+    let closing = event_kind == xb_api.HOT_EVENT_CONTAINER_CLOSE
     let eff_menu_id = menu_id.clone()
     let eff_title = title.clone()
+    let owner = ""
+    let contents = ""
     if srv.hot_plugins.open_menus.get_view(conn_raw) is .Some(m) {
-        if container_id == 0i64 || container_id == m.container_id.to_i64() {
-            if eff_menu_id.is_empty() {
-                eff_menu_id = m.menu_id.clone()
-            }
-            if eff_title.is_empty() {
-                eff_title = m.title.clone()
+        if container_id != m.container_id.to_i64() {
+            return .Cancel { reason: .None }
+        }
+        if srv.plugin_editors.get_view(conn_raw) is .Some(editor) {
+            if !menu_id.is_empty() && menu_id != m.menu_id { return .Cancel { reason: .None } }
+            owner = xb_api.own_str(editor.owner)
+            contents = plugin_editor_snapshot(srv, editor)
+        }
+        if eff_menu_id.is_empty() { eff_menu_id = m.menu_id.clone() }
+        if eff_title.is_empty() { eff_title = m.title.clone() }
+        if closing {
+            // Detach before invoking the owner: a close action can open a new menu.
+            let _ = srv.hot_plugins.open_menus.remove(conn_raw)
+            plugin_menu_remote_drop(mut srv, conn_raw, container_id.to_i32())
+            viewer_stacks_clear_for_container(mut srv, conn_raw, container_id.to_i32())
+            if srv.plugin_editors.remove(conn_raw).is_some() {
+                plugin_editor_release_cursor(mut srv, conn_raw)
             }
         }
     }
-    if event_kind == xb_api.HOT_EVENT_CONTAINER_CLOSE {
-        let _ = srv.hot_plugins.open_menus.remove(conn_raw)
+    if srv.hot_plugins.is_empty() {
+        if !owner.is_empty() { return .Cancel { reason: .None } }
+        return .Allow
     }
+    refresh_plugin_actor_if_loaded(mut srv, conn_raw)
     let actor = match build_actor_meta_by_conn(srv, conn_raw) {
         .Some(m) => m,
         .None => xb_plugins.HotActorMeta.empty(),
@@ -4065,10 +3193,175 @@ pub fn dispatch_plugin_container_event_detailed(
         click_mode,
         eff_menu_id,
         eff_title,
+        owner,
+        contents,
         mut actions,
     )
     apply_and_restore_actions(mut srv, move actions)
     dec
+}
+
+priv fn block_container_requires_content_commit(kind: u8) -> bool {
+    kind == OPEN_CONT_CHEST
+        || kind == OPEN_CONT_SHULKER
+        || kind == OPEN_CONT_HOPPER
+        || kind == OPEN_CONT_DISPENSER
+        || kind == OPEN_CONT_ENDER
+        || kind == OPEN_CONT_FURNACE
+        || kind == OPEN_CONT_BREWING
+        || kind == OPEN_CONT_CRAFTING
+        || kind == OPEN_CONT_ANVIL
+        || kind == OPEN_CONT_ENCHANT
+        || kind == OPEN_CONT_STONECUTTER
+        || kind == OPEN_CONT_GRINDSTONE
+}
+
+priv fn block_container_default_title(block_id: str, is_double: bool) -> str {
+    if is_double && (block_id == "minecraft:chest" || block_id == "minecraft:trapped_chest") {
+        return "container.chestDouble"
+    }
+    match block_id {
+        "minecraft:chest" | "minecraft:trapped_chest" => "container.chest",
+        "minecraft:barrel" => "container.barrel",
+        "minecraft:ender_chest" => "container.enderchest",
+        "minecraft:hopper" => "container.hopper",
+        "minecraft:dispenser" => "container.dispenser",
+        "minecraft:dropper" => "container.dropper",
+        "minecraft:crafting_table" => "container.crafting",
+        "minecraft:furnace" => "container.furnace",
+        "minecraft:blast_furnace" => "container.blast_furnace",
+        "minecraft:smoker" => "container.smoker",
+        "minecraft:anvil" | "minecraft:chipped_anvil" | "minecraft:damaged_anvil" => "container.repair",
+        "minecraft:brewing_stand" => "container.brewing",
+        "minecraft:enchanting_table" => "container.enchant",
+        "minecraft:stonecutter" => "container.stonecutter",
+        "minecraft:grindstone" => "container.grindstone_title",
+        "minecraft:smithing_table" => "container.upgrade",
+        "minecraft:loom" => "container.loom",
+        "minecraft:cartography_table" => "container.cartography_table",
+        "minecraft:beacon" => "container.beacon",
+        "minecraft:lectern" => "container.lectern",
+        "minecraft:crafter" => "container.crafter",
+        _ => {
+            let bare = strip_mc_prefix(block_id)
+            if bare == "shulker_box" || bare.ends_with("_shulker_box") {
+                "container.shulkerBox"
+            } else {
+                ""
+            }
+        },
+    }
+}
+
+/// Emits post-commit `HOT_EVENT_CONTAINER_OPEN` only when an accepted native
+/// block interaction opened a new physical block container viewer bound to
+/// `clicked_pos` (or the matching half of a double chest).
+pub fn dispatch_plugin_block_container_open_if_new(
+    mut srv: ServerState,
+    conn_raw: u64,
+    clicked_pos: xb_math.BlockPos,
+    prev_dim: xb_survival.SurvivalDim,
+    prev_cid: i32,
+    prev_kind: u8,
+    prev_pos: i64,
+    prev_aux: i64,
+) needs { xb_net.NetTransport, xb_plugins.HotLoader } {
+    if srv.hot_plugins.is_empty() || srv.hot_plugins.open_menus.contains(conn_raw) {
+        return
+    }
+    let cur_cid = 0
+    let cur_kind: u8 = OPEN_CONT_NONE
+    let cur_pos = 0i64
+    let cur_aux = 0i64
+    let cur_content_state_id = 0
+    let cur_content_hash = 0u64
+    let is_dead = true
+    if srv.sessions.get_view(conn_raw) is .Some(s) {
+        cur_cid = s.open_container_id
+        cur_kind = s.open_container_kind
+        cur_pos = s.open_container_pos
+        cur_aux = s.inventory.open_aux_pos
+        cur_content_state_id = s.open_container_content_state_id
+        cur_content_hash = s.open_container_content_hash
+        is_dead = s.vitals.dead
+    } else {
+        return
+    }
+    if is_dead || cur_cid == 0 || cur_cid == prev_cid {
+        return
+    }
+    if cur_kind == OPEN_CONT_NONE
+        || cur_kind == OPEN_CONT_VEHICLE
+        || cur_kind == OPEN_CONT_MOUNT
+        || cur_kind == OPEN_CONT_TRADING
+    {
+        return
+    }
+    if block_container_requires_content_commit(cur_kind)
+        && cur_content_state_id == 0
+        && cur_content_hash == 0u64
+    {
+        return
+    }
+    let cur_dim = stage10_player_dim(srv.stage10, conn_raw)
+    if cur_dim != prev_dim {
+        return
+    }
+    if prev_cid != 0
+        && cur_kind == prev_kind
+        && cur_pos == prev_pos
+        && cur_aux == prev_aux
+    {
+        return
+    }
+    let clicked_key = clicked_pos.pack_long()
+    let matches_pos = cur_pos == clicked_key
+        || (cur_kind == OPEN_CONT_CHEST && cur_aux != 0i64 && cur_aux == clicked_key)
+    if !matches_pos {
+        return
+    }
+    let clicked_state = srv.world.get_block(clicked_pos)
+    let block_id = s6_block_name_for_state(srv, clicked_state)
+    if block_id.is_empty() || block_id == "minecraft:air" || menu_block_kind(block_id) != cur_kind {
+        return
+    }
+    if !menu_block_entity_matches(srv, cur_kind, clicked_pos, block_id) {
+        return
+    }
+    let primary_pos = xb_math.BlockPos.unpack_long(cur_pos)
+    let is_double = cur_kind == OPEN_CONT_CHEST && cur_aux != 0i64
+    if is_double && primary_pos != clicked_pos {
+        let primary_state = srv.world.get_block(primary_pos)
+        let primary_name = s6_block_name_for_state(srv, primary_state)
+        if primary_name != block_id || !menu_block_entity_matches(srv, cur_kind, primary_pos, primary_name) {
+            return
+        }
+    }
+    let committed_world = canonical_player_world_for_srv_dim(srv, cur_dim)
+    let custom_title = menu_custom_text(menu_be_custom_name(srv, primary_pos))
+    let title = if !custom_title.is_empty() {
+        custom_title
+    } else {
+        block_container_default_title(block_id, is_double)
+    }
+    refresh_plugin_actor_if_loaded(mut srv, conn_raw)
+    let .Some(actor) = build_actor_meta_by_conn(srv, conn_raw) else { return }
+    let actions = take_actions_buf(mut srv)
+    srv.hot_plugins.dispatch_block_container_open(
+        srv.tick,
+        srv.play_conns.len(),
+        actor,
+        committed_world,
+        cur_cid.to_i64(),
+        clicked_pos.x,
+        clicked_pos.y,
+        clicked_pos.z,
+        clicked_state,
+        block_id,
+        title,
+        mut actions,
+    )
+    apply_and_restore_actions(mut srv, move actions)
 }
 
 pub fn dispatch_plugin_entity_interact(
@@ -4080,38 +3373,147 @@ pub fn dispatch_plugin_entity_interact(
     hand: i64,
 ) -> xb_api.EventDecision needs { xb_net.NetTransport, xb_plugins.HotLoader } {
     if srv.hot_plugins.is_empty() { return .Allow }
+    if hand != 0i64 && hand != 1i64 { return .Allow }
+    if entity_id <= 0 { return .Allow }
+    let .Some(actor_s) = srv.sessions.get_view(conn_raw) else { return .Allow }
+    if actor_s.vitals.dead || actor_s.vitals.gamemode == .Spectator || srv.spectate_targets.contains(conn_raw) {
+        return .Allow
+    }
+    let actor_dim = stage10_player_dim(srv.stage10, conn_raw)
+    let reach = ir_reach_for_session(srv, actor_s)
+    let actor_op = ac_op_level(srv, actor_s)
     let eff_key = entity_key.clone()
     let eff_kind = entity_kind.clone()
+    let target_id = 0u64
+    let target_name = ""
     let ex = 0.0
     let ey = 0.0
     let ez = 0.0
-    if eff_key.is_empty() {
-        if srv.hot_plugins.display_id_to_key.lookup(entity_id) is .Some(k) {
-            eff_key = k
-        }
-    }
-    if !eff_key.is_empty() {
-        if srv.hot_plugins.display_entities.get_view(eff_key) is .Some(ent) {
-            if eff_kind.is_empty() {
-                eff_kind = ent.entity_kind.clone()
+    let valid = false
+
+    if srv.entity_to_conn.lookup(entity_id) is .Some(tc) {
+        if tc != conn_raw {
+            if srv.sessions.get_view(tc) is .Some(ts) {
+                let not_vanished = match srv.vanished_players.lookup(tc) {
+                    .Some(see_level) => actor_op >= see_level,
+                    .None => true,
+                }
+                let alive_ok = !ts.vitals.dead && ts.vitals.gamemode != .Spectator
+                let same_dim = stage10_player_dim(srv.stage10, tc) == actor_dim
+                if alive_ok && not_vanished && same_dim {
+                    let bb = ir_player_box(srv, ts)
+                    if ir_within_entity_range(reach.eye, reach.entity, bb, ENTITY_INTERACTION_DISTANCE_VERIFICATION_BUFFER) {
+                        target_id = tc
+                        target_name = ts.name.clone()
+                        if eff_kind.is_empty() {
+                            eff_kind = "player"
+                        }
+                        ex = ts.x
+                        ey = ts.y
+                        ez = ts.z
+                        valid = true
+                    }
+                }
             }
-            ex = ent.x
-            ey = ent.y
-            ez = ent.z
+        }
+    } else {
+        let disp_key = if !eff_key.is_empty() {
+            eff_key.clone()
+        } else {
+            srv.hot_plugins.display_id_to_key.lookup(entity_id) ?? ""
+        }
+        if !disp_key.is_empty() {
+            if srv.hot_plugins.display_entities.get_view(disp_key) is .Some(ent) {
+                if ent.entity_id == entity_id {
+                    if resolve_managed_world_or_default(srv, ent.world) is .Some(ent_dim) {
+                        let bb = xb_math.Aabb.new(ent.x, ent.y, ent.z, ent.x, ent.y, ent.z)
+                        if ent_dim == actor_dim
+                            && ir_within_entity_range(reach.eye, reach.entity, bb, ENTITY_INTERACTION_DISTANCE_VERIFICATION_BUFFER)
+                        {
+                            eff_key = disp_key
+                            if eff_kind.is_empty() {
+                                eff_kind = ent.entity_kind.clone()
+                            }
+                            ex = ent.x
+                            ey = ent.y
+                            ez = ent.z
+                            valid = true
+                        }
+                    }
+                }
+            }
+        }
+        if !valid {
+            let custom_key = if !eff_key.is_empty() {
+                eff_key.clone()
+            } else {
+                srv.hot_plugins.mod_runtime.entity_id_to_custom_key.lookup(entity_id) ?? ""
+            }
+            if !custom_key.is_empty() {
+                if srv.hot_plugins.mod_runtime.custom_entities.get_view(custom_key) is .Some(ce) {
+                    if ce.entity_id == entity_id {
+                        if resolve_managed_world_or_default(srv, ce.world) is .Some(ce_dim) {
+                            let bb = xb_math.Aabb.new(ce.x, ce.y, ce.z, ce.x, ce.y, ce.z)
+                            if ce_dim == actor_dim
+                                && ir_within_entity_range(reach.eye, reach.entity, bb, ENTITY_INTERACTION_DISTANCE_VERIFICATION_BUFFER)
+                            {
+                                eff_key = custom_key
+                                if eff_kind.is_empty() {
+                                    eff_kind = ce.custom_entity_id.clone()
+                                }
+                                ex = ce.x
+                                ey = ce.y
+                                ez = ce.z
+                                valid = true
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if !valid && ir_mob_alive(srv, entity_id.cast_unsigned()) {
+            if ir_can_interact_mob(srv, conn_raw, entity_id) {
+                let ueid = entity_id.cast_unsigned()
+                if srv.stage8.mobs.pos_of(ueid) is .Some((mx, my, mz)) {
+                    if eff_kind.is_empty() {
+                        if srv.stage8.mobs.kind_of(ueid) is .Some(kind) {
+                            eff_kind = xb_mobs.mob_spec(kind).registry_name.clone()
+                        }
+                    }
+                    ex = mx
+                    ey = my
+                    ez = mz
+                    valid = true
+                }
+            }
+        }
+        if !valid {
+            if ir_find_extra_index(srv, entity_id) is .Some(idx) {
+                let e = srv.stage8.extras[idx]
+                if ir_can_interact_extra(srv, conn_raw, e) {
+                    ex = e.x
+                    ey = e.y
+                    ez = e.z
+                    valid = true
+                }
+            }
         }
     }
-    let actor = match build_actor_meta_by_conn(srv, conn_raw) {
-        .Some(m) => m,
-        .None => xb_plugins.HotActorMeta.empty(),
+    if !valid {
+        return .Allow
     }
+    refresh_plugin_actor_if_loaded(mut srv, conn_raw)
+    let .Some(actor) = build_actor_meta_by_conn(srv, conn_raw) else { return .Allow }
     let actions = take_actions_buf(mut srv)
-    let dec = srv.hot_plugins.dispatch_entity_interact(
+    let dec = srv.hot_plugins.dispatch_entity_interact_targeted(
         srv.tick,
         srv.play_conns.len(),
         actor,
         entity_id,
         eff_key,
         eff_kind,
+        target_id,
+        target_name,
         hand,
         ex,
         ey,
@@ -4130,6 +3532,7 @@ pub fn dispatch_plugin_message_event(
     payload: [u8],
 ) -> xb_api.EventDecision needs { xb_net.NetTransport, xb_plugins.HotLoader } {
     if srv.hot_plugins.is_empty() { return .Allow }
+    refresh_plugin_actor_if_loaded(mut srv, conn_raw)
     let actor = match build_actor_meta_by_conn(srv, conn_raw) {
         .Some(m) => m,
         .None => xb_plugins.HotActorMeta.empty(),
@@ -4148,12 +3551,48 @@ pub fn dispatch_plugin_message_event(
     dec
 }
 
+/// Prepare each enchantment in order. The low input byte includes stored book
+/// levels, the high byte only applied levels. A zero reply removes the entry.
+priv fn dispatch_plugin_anvil_result(
+    mut srv: ServerState,
+    s: Session,
+    mut an: xb_menu.AnvilSession,
+    mut actions: Vec<xb_api.PluginAction>,
+) needs { xb_plugins.HotLoader } {
+    if srv.hot_plugins.is_empty() || an.result.enchants.is_empty() { return }
+    let actor = build_actor_meta_from_session(srv, s)
+    let pos = xb_math.BlockPos.unpack_long(s.open_container_pos)
+    let item = item_name_by_id(srv, an.result.item_id)
+    let book_left = item_name_by_id(srv, an.left.item_id) == "minecraft:enchanted_book"
+    let book_right = item_name_by_id(srv, an.right.item_id) == "minecraft:enchanted_book"
+    let i = an.result.enchants.len()
+    while i > 0u64 {
+        i -= 1u64
+        let key = an.result.enchants[i].name.clone()
+        let level = an.result.enchants[i].level
+        let inputs = anvil_input_levels(an, key, book_left, book_right)
+        let decision = srv.hot_plugins.dispatch_block_event_with_detail(
+            xb_api.HOT_EVENT_ANVIL_RESULT, srv.tick, srv.play_conns.len(), actor,
+            pos.x, pos.y, pos.z, inputs, item, key, level.to_i64(), mut actions,
+        )
+        if decision is .ModifyChat { message } {
+            let next = std.num.parse_u64(message) ?? 256u64
+            if next <= 255u64 { xb_menu.set_enchant_named(mut an.result, key, next.to_u8()) }
+        } else if decision is .Cancel { .. } {
+            xb_menu.clear_stack(mut an.result)
+            an.cost_levels = 0u32
+            return
+        }
+    }
+}
+
 pub fn dispatch_plugin_anvil_rename(
     mut srv: ServerState,
     conn_raw: u64,
     raw_name: str,
 ) -> xb_api.EventDecision needs { xb_net.NetTransport, xb_plugins.HotLoader } {
     if srv.hot_plugins.is_empty() { return .Allow }
+    refresh_plugin_actor_if_loaded(mut srv, conn_raw)
     let actor = match build_actor_meta_by_conn(srv, conn_raw) {
         .Some(m) => m,
         .None => xb_plugins.HotActorMeta.empty(),
@@ -4181,6 +3620,7 @@ pub fn dispatch_plugin_tab_complete(
         []
     }
     if srv.hot_plugins.is_empty() { return seed }
+    refresh_plugin_actor_if_loaded(mut srv, conn_raw)
     let actor = match build_actor_meta_by_conn(srv, conn_raw) {
         .Some(m) => m,
         .None => xb_plugins.HotActorMeta.empty(),
@@ -4198,8 +3638,8 @@ pub fn dispatch_plugin_tab_complete(
     out
 }
 
-/// Checks permission for `player_name` on `node` across Tier-B plugins, stored
-/// `SetPermissionNode` overrides, and server operator status.
+/// Checks permission for `player_name` on `node` across capability-gated snapshots,
+/// Tier-B plugins, host `permission_grants`, `srv.plugin_perm_nodes`, and operator status.
 /// Returns `(allowed, source)` where `source` is `"plugin"`, `"op"`, or `"default"`.
 pub fn check_plugin_permission(
     mut srv: ServerState,
@@ -4208,33 +3648,7 @@ pub fn check_plugin_permission(
     player_uuid: str,
     node: str,
 ) -> (bool, str) needs { xb_plugins.HotLoader } {
-    if !srv.hot_plugins.is_empty() {
-        if srv.hot_plugins.dispatch_perm_check(srv.tick, conn_raw, player_name, player_uuid, node) is .Some(allowed) {
-            return (allowed, "plugin")
-        }
-    }
-    if srv.plugin_perm_nodes.lookup(perm_node_key(player_name, node)) is .Some(allowed) {
-        return (allowed, "plugin")
-    }
-    if !player_uuid.is_empty() {
-        if srv.plugin_perm_nodes.lookup(perm_node_key(player_uuid, node)) is .Some(allowed) {
-            return (allowed, "plugin")
-        }
-    }
-    if srv.plugin_perm_nodes.lookup(perm_node_key("*", node)) is .Some(allowed) {
-        return (allowed, "plugin")
-    }
-    if srv.ops.contains(player_name) {
-        return (true, "op")
-    }
-    if conn_raw != 0u64 {
-        if srv.sessions.get_view(conn_raw) is .Some(s) {
-            if s.op_level >= 2u8 {
-                return (true, "op")
-            }
-        }
-    }
-    (false, "default")
+    check_plugin_permission_unified(mut srv, conn_raw, player_name, player_uuid, node)
 }
 
 /// Dispatches a player command (already trimmed and without leading `/`) to Tier-A then Tier-B.
@@ -4245,6 +3659,11 @@ pub fn dispatch_plugin_command(
     raw_cmd: str,
 ) -> bool needs { xb_net.NetTransport, xb_plugins.HotLoader } {
     let cmd = normalize_command(raw_cmd)
+    // The operator's explicit collector takes ownership of these roots.
+    // With no opt-in a game plugin can publish its own incident reports.
+    if srv.config.enable_bug_reports && beta_bug_command(mut srv, .Some(snap.id.raw), cmd).is_some() {
+        return true
+    }
 
     if srv.config.enable_demo_static {
         let cur_tick = srv.tick
@@ -4285,18 +3704,11 @@ pub fn dispatch_plugin_command(
     }
 
     if !srv.hot_plugins.is_empty() {
+        refresh_plugin_actor_if_loaded(mut srv, snap.id.raw)
         let actor = build_actor_meta_from_snap(srv, snap)
-        let actions = take_actions_buf(mut srv)
-        let res = srv.hot_plugins.dispatch_command_with_meta(
-            srv.tick,
-            srv.play_conns.len(),
-            actor,
-            cmd,
-            mut actions,
-        )
-        apply_and_restore_actions(mut srv, move actions)
+        let res = dispatch_hot_command(mut srv, actor, cmd)
         if !res.reply_text.is_empty() && srv.play_conns.contains(snap.id.raw) {
-            let _ = send_system_chat(mut srv, xb_net.ConnId { raw: snap.id.raw }, res.reply_text, .None, false)
+            send_plugin_system_chat(mut srv, snap.id.raw, res.reply_text, false)
         }
         if res.handled || res.decision is .Cancel { .. } {
             return true
@@ -4304,6 +3716,103 @@ pub fn dispatch_plugin_command(
     }
 
     false
+}
+
+priv fn dispatch_hot_command(
+    mut srv: ServerState,
+    actor: xb_plugins.HotActorMeta,
+    cmd: str,
+) -> xb_plugins.CommandDispatchResult needs { xb_net.NetTransport, xb_plugins.HotLoader } {
+    let inv_guard = invwatch_prepare_command(mut srv, actor, cmd)
+    let actions = take_actions_buf(mut srv)
+    let res = srv.hot_plugins.dispatch_command_with_meta(
+        srv.tick, srv.play_conns.len(), actor, cmd, mut actions,
+    )
+    apply_and_restore_actions(mut srv, move actions)
+    invwatch_finish_command(mut srv, inv_guard, res.handled)
+    perm_sync_after_mutation(mut srv)
+    res
+}
+
+priv fn sync_live_plugin_assets(mut srv: ServerState, owner: str) {
+    let ctx_handle: u64 = 0u64
+    for i in 0u64..srv.hot_plugins.entries.len() {
+        if srv.hot_plugins.entries[i].name == owner {
+            ctx_handle = srv.hot_plugins.entries[i].ctx_handle
+            break
+        }
+    }
+    if ctx_handle == 0u64 {
+        return
+    }
+    std.hot.with_box_mut<xb_api.HotPluginContext, ()>(ctx_handle) { mut ctx =>
+        let stale: Vec<str> = []
+        let cur_keys = ctx.persisted_data.keys_view()
+        for i in 0u64..cur_keys.len() {
+            let k = cur_keys[i]
+            if k.starts_with("host.asset.") {
+                stale.push(xb_api.own_str(k))
+            }
+        }
+        for i in 0u64..stale.len() {
+            let _ = ctx.persisted_data.remove(stale[i])
+        }
+        if srv.hot_plugins.persisted_store.get_view(owner) is .Some(bucket) {
+            let bkeys = bucket.keys_view()
+            for i in 0u64..bkeys.len() {
+                let k = bkeys[i]
+                if k.starts_with("host.asset.") {
+                    if bucket.lookup(k) is .Some(v) {
+                        ctx.persisted_data.insert(xb_api.own_str(k), xb_api.own_str(v))
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Reindexes bounded owner-local metadata assets from live disk before an
+/// authorized plugin reload command executes, and mirrors fresh `host.asset.*`
+/// entries into the loaded plugin's `ctx.persisted_data` without touching
+/// non-asset entries or marking `dirty_persisted_plugins`.
+priv fn reindex_plugin_resources_for_command(
+    mut srv: ServerState,
+    raw_cmd: str,
+) needs { std.sys.Fs } {
+    if srv.hot_plugins.is_empty() {
+        return
+    }
+    let _ = srv.hot_command_registry.sync(srv.hot_plugins)
+    let .Some(owner) = hot_reload_command_owner(srv.hot_command_registry, raw_cmd) else {
+        return
+    }
+    plugin_index_resources(mut srv, owner)
+    sync_live_plugin_assets(mut srv, owner)
+}
+
+/// Return only the command's own reply, not broadcasts or other players'
+/// messages. The diagnostic xplugin_cmd action preview is deliberately separate.
+pub fn dispatch_registered_console_command(
+    mut srv: ServerState,
+    raw: str,
+) -> Option<str> needs { std.sys.Fs, xb_net.NetTransport, xb_plugins.HotLoader } {
+    if srv.hot_plugins.is_empty() { return .None }
+    let cmd = normalize_command(raw)
+    let end = 0u64
+    while end < cmd.len() && cmd.byte(end) != ' ' && cmd.byte(end) != '\t' {
+        end += 1u64
+    }
+    if end == 0u64 { return .None }
+    let _ = srv.hot_command_registry.sync(srv.hot_plugins)
+    if !srv.hot_command_registry.root_index.contains(ascii_lower_str(cmd[0u64..end])) {
+        return .None
+    }
+    reindex_plugin_resources_for_command(mut srv, cmd)
+    let actor = resolve_actor_meta_by_name(srv, "CONSOLE")
+    let res = dispatch_hot_command(mut srv, actor, cmd)
+    if !res.reply_text.is_empty() { return .Some(res.reply_text) }
+    if res.decision is .Cancel { reason } { return .Some(reason ?? "") }
+    if res.handled { .Some("") } else { .None }
 }
 
 priv fn resolve_actor_meta_by_name(srv: ServerState, actor_name: str) -> xb_plugins.HotActorMeta {
@@ -4323,9 +3832,7 @@ priv fn resolve_actor_meta_by_name(srv: ServerState, actor_name: str) -> xb_plug
             m.meta_prefix = srv.plugin_prefixes.lookup(actor_name) ?? ""
             m.meta_suffix = srv.plugin_suffixes.lookup(actor_name) ?? ""
             m.meta_chat_color = srv.plugin_chat_colors.lookup(actor_name) ?? ""
-            if srv.ops.contains(actor_name) {
-                m.actor_op_level = 4u8
-            }
+            m.actor_op_level = ac_op_level_for(srv, "", actor_name)
             m.online_players = collect_online_player_names(srv)
             m
         },
@@ -4342,6 +3849,10 @@ priv fn handle_xplugin_event_rcon(
     }
     let kind = toks[1]
     let actor = resolve_actor_meta_by_name(srv, toks[2])
+    if (kind == "container_close" || kind == "container_click" || kind == "container_open") && srv.plugin_editors.contains(actor.actor_id) {
+        return "container diagnostics require an actor without a live editor"
+    }
+    refresh_plugin_actor_if_loaded(mut srv, actor.actor_id)
     let rest_parts: Vec<str> = []
     for i in 3u64..toks.len() {
         rest_parts.push(toks[i].clone())
@@ -4450,6 +3961,7 @@ priv fn handle_xplugin_event_rcon(
         }
         if ev_kind == xb_api.HOT_EVENT_CONTAINER_CLOSE {
             let _ = srv.hot_plugins.open_menus.remove(actor.actor_id)
+            viewer_stacks_clear(mut srv, actor.actor_id)
         }
         let dec = srv.hot_plugins.dispatch_container_event_detailed(
             ev_kind,
@@ -4462,6 +3974,8 @@ priv fn handle_xplugin_event_rcon(
             mode,
             eff_menu_id,
             eff_title,
+            "",
+            "",
             mut actions,
         )
         let ds = if dec is .Cancel { .. } { "cancel" } else { "allow" }
@@ -4488,13 +4002,31 @@ priv fn handle_xplugin_event_rcon(
                 ez = ent.z
             }
         }
-        let dec = srv.hot_plugins.dispatch_entity_interact(
+        let target_id = 0u64
+        let target_name = ""
+        if eid > 0 {
+            if srv.entity_to_conn.lookup(eid) is .Some(tc) {
+                if srv.sessions.get_view(tc) is .Some(ts) {
+                    target_id = tc
+                    target_name = ts.name.clone()
+                    if ekind.is_empty() {
+                        ekind = "player"
+                    }
+                    ex = ts.x
+                    ey = ts.y
+                    ez = ts.z
+                }
+            }
+        }
+        let dec = srv.hot_plugins.dispatch_entity_interact_targeted(
             srv.tick,
             srv.play_conns.len(),
             actor,
             eid,
             ekey,
             ekind,
+            target_id,
+            target_name,
             hand,
             ex,
             ey,
@@ -4640,18 +4172,20 @@ pub fn handle_plugin_rcon_command(
     if trimmed == "xload" || trimmed.starts_with("xload ") {
         let (name, path) = split_cmd_name_and_rest(trimmed)
         if name.is_empty() || path.is_empty() {
-            return .Some("Usage: xload <name> <path.so>")
+            return .Some("Usage: xload <name> <path.so|path.dll>")
         }
         if validate_plugin_path(srv, path) is .Err(msg) {
             return .Some("Error loading plugin $name: $msg")
         }
+        let norm_path = normalize_plugin_path_seps(path)
         preload_plugin_data_from_disk(mut srv, name)
-        return match srv.hot_plugins.load_plugin(name, path, srv.tick, srv.play_conns.len()) {
+        return match srv.hot_plugins.load_plugin(name, norm_path, srv.tick, srv.play_conns.len()) {
             .Ok(actions) => {
-                if !actions.is_empty() {
-                    apply_plugin_actions(mut srv, actions.view_of())
-                }
-                .Some("Loaded plugin $name from $path")
+                srv.hot_plugins.publish_wall_clock(srv.unix_millis)
+                finish_plugin_load(mut srv, name, actions.view_of(), false)
+                srv.hot_plugins.refresh_dedicated_flags()
+                perm_sync_after_mutation(mut srv)
+                .Some("Loaded plugin $name from $norm_path")
             },
             .Err(e) => .Some("Error loading plugin $name: $e"),
         }
@@ -4660,22 +4194,25 @@ pub fn handle_plugin_rcon_command(
     if trimmed == "xreload" || trimmed.starts_with("xreload ") {
         let (name, rest_path) = split_cmd_name_and_rest(trimmed)
         if name.is_empty() {
-            return .Some("Usage: xreload <name> [path.so]")
+            return .Some("Usage: xreload <name> [path.so|path.dll]")
         }
-        if !rest_path.is_empty() {
+        let path_opt: Option<str> = if !rest_path.is_empty() {
             if validate_plugin_path(srv, rest_path) is .Err(msg) {
                 return .Some("Error reloading plugin $name: $msg")
             }
-        }
-        let path_opt: Option<str> = if !rest_path.is_empty() {
-            .Some(rest_path)
+            .Some(normalize_plugin_path_seps(rest_path))
         } else {
             .None
         }
+        plugin_editors_finish_owner(mut srv, name)
         return match srv.hot_plugins.reload_plugin(name, path_opt, srv.tick, srv.play_conns.len()) {
             .Ok(actions) => {
+                srv.hot_plugins.publish_wall_clock(srv.unix_millis)
+                voice_forget_owner(mut srv, name)
+                forget_plugin_session_state(mut srv, name)
+                mode_windows_tick(mut srv)
                 if !actions.is_empty() {
-                    apply_plugin_actions(mut srv, actions.view_of())
+                    apply_plugin_actions_owned(mut srv, actions.view_of(), name)
                 }
                 mod_flush_safety_notices(mut srv)
                 if srv.hot_plugins.mod_runtime.registry.frozen && !srv.hot_plugins.mod_runtime.is_empty() {
@@ -4688,6 +4225,8 @@ pub fn handle_plugin_rcon_command(
                     apply_and_restore_actions(mut srv, move f_acts)
                     mod_flush_safety_notices(mut srv)
                 }
+                srv.hot_plugins.refresh_dedicated_flags()
+                perm_sync_after_mutation(mut srv)
                 let summaries = srv.hot_plugins.list_summaries()
                 let reloads: u64 = 0u64
                 for i in 0..summaries.len() {
@@ -4698,7 +4237,11 @@ pub fn handle_plugin_rcon_command(
                 }
                 .Some("Reloaded plugin $name (reloads=$reloads)")
             },
-            .Err(e) => .Some("Error reloading plugin $name: $e"),
+            .Err(e) => {
+                srv.hot_plugins.refresh_dedicated_flags()
+                perm_sync_after_mutation(mut srv)
+                .Some("Error reloading plugin $name: $e")
+            },
         }
     }
 
@@ -4708,11 +4251,19 @@ pub fn handle_plugin_rcon_command(
             return .Some("Usage: xunload <name>")
         }
         let name = tokens[1]
+        plugin_editors_finish_owner(mut srv, name)
         return match srv.hot_plugins.unload_plugin(name, srv.tick, srv.play_conns.len()) {
             .Ok(actions) => {
+                srv.hot_plugins.sync_wall_clock(srv.unix_millis)
                 if !actions.is_empty() {
                     apply_plugin_actions(mut srv, actions.view_of())
                 }
+                let _ = mod_remove_owner_recipes(mut srv, name)
+                voice_forget_owner(mut srv, name)
+                forget_plugin_session_state(mut srv, name)
+                mode_windows_tick(mut srv)
+                virtual_tick(mut srv)
+                perm_on_plugin_unloaded(mut srv, name)
                 .Some("Unloaded plugin $name")
             },
             .Err(e) => .Some("Error unloading plugin $name: $e"),
@@ -4772,6 +4323,7 @@ pub fn handle_plugin_rcon_command(
             return .Some("Usage: xplugin_cmd <actor> <command...>")
         }
         let actor = resolve_actor_meta_by_name(srv, actor_name)
+        refresh_plugin_actor_if_loaded(mut srv, actor.actor_id)
         let cmd = normalize_command(raw_cmd)
         let actions = take_actions_buf(mut srv)
         let res = srv.hot_plugins.dispatch_command_with_meta(
@@ -4795,6 +4347,7 @@ pub fn handle_plugin_rcon_command(
             }
         }
         apply_and_restore_actions(mut srv, move actions)
+        perm_sync_after_mutation(mut srv)
         let reply = if !res.reply_text.is_empty() {
             res.reply_text
         } else {
@@ -4841,14 +4394,7 @@ pub fn handle_plugin_rcon_command(
     }
 
     if trimmed == "xworlds" {
-        let keys = srv.hot_plugins.managed_worlds.keys_view()
-        let parts: Vec<str> = []
-        for i in 0..keys.len() {
-            if srv.hot_plugins.managed_worlds.get_view(keys[i]) is .Some(w) {
-                parts.push("${w.name}(env=${w.env},gen=${w.generator},time=${w.day_time},weather=${w.weather},rules=${w.gamerules.len()})")
-            }
-        }
-        return .Some("worlds=${parts.len()}: ${std.text.join(parts, "; ")}")
+        return .Some(format_xworlds_reply(srv))
     }
 
     if trimmed == "xdisplays" {

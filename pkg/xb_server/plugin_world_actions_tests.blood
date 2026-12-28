@@ -1,0 +1,473 @@
+/// Regression tests for per-world `doImmediateRespawn` gamerule sync via
+/// `SetWorldGamerule` and cross-dimension teleport transfers.
+namespace xb_server
+
+priv fn pwa_decode_immediate_respawn_events(pkts: [(i32, Vec<u8>)]) -> Vec<f32> {
+    let out: Vec<f32> = []
+    for i in 0..pkts.len() {
+        let (pid, payload) = pkts[i]
+        if pid == xb_proto.PLAY_CB_GAME_EVENT {
+            let param_opt: Option<f32> = try {
+                let r = xb_proto.PacketReader.new(payload.view_of())
+                let ev = xb_proto.GameEvent.decode(mut r)?
+                if ev.event == GAME_EVENT_IMMEDIATE_RESPAWN {
+                    .Some(ev.param)
+                } else {
+                    .None
+                }
+            } catch {
+                xb_proto.ProtoError.UnexpectedEof | xb_proto.ProtoError.VarIntTooLong
+                    | xb_proto.ProtoError.StringTooLong | xb_proto.ProtoError.InvalidUtf8
+                    | xb_proto.ProtoError.InvalidPacketId(_) | xb_proto.ProtoError.PacketTooLarge
+                    | xb_proto.ProtoError.DecompressError | xb_proto.ProtoError.InvalidForwarding
+                    | xb_proto.ProtoError.Nbt(_) | xb_proto.ProtoError.InvalidData(_) => .None,
+            }
+            if param_opt is .Some(p) {
+                out.push(p)
+            }
+        }
+    }
+    out
+}
+
+priv fn pwa_set_time_payload_eq(payload: [u8], game_time: i64, day_time: i64, tick_day: bool) -> bool {
+    let w = xb_proto.PacketWriter.new()
+    let clocks: Vec<xb_proto.ClockUpdate> = []
+    clocks.push(xb_proto.ClockUpdate {
+        clock: 0,
+        total_ticks: day_time,
+        partial_tick: 0.0f32,
+        rate: if tick_day { 1.0f32 } else { 0.0f32 },
+    })
+    xb_proto.SetTime {
+        game_time,
+        clocks: move clocks,
+    }.encode(mut w)
+    let exp = clone_byte_vec(w.view_of())
+    if payload.len() != exp.len() {
+        return false
+    }
+    for i in 0..payload.len() {
+        if payload[i] != exp[i] {
+            return false
+        }
+    }
+    true
+}
+
+test "SetWorldGamerule doImmediateRespawn sends GameEvent 11 only on effective change and scopes per dimension" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        let alice = join_offline_player(mut srv, hub, "Alice")
+        let bob = join_offline_player(mut srv, hub, "Bob")
+        let _ = test_drain_packets(hub, alice)
+        let _ = test_drain_packets(hub, bob)
+
+        apply_plugin_actions(mut srv, [
+            .CreateWorld { name: "arena_ir", env: "normal", generator: "flat", seed: 7i64 },
+        ])
+        apply_plugin_teleport_world(mut srv, bob.raw, "arena_ir", 0.5, -60.0, 0.5, 0.0f32, 0.0f32)
+        flush_pending_console_cmds(mut srv)
+        let _ = test_drain_packets(hub, alice)
+        let _ = test_drain_packets(hub, bob)
+
+        // Overworld toggle sends 1.0 only to Overworld players (Alice), without mutating global default.
+        apply_plugin_actions(mut srv, [
+            .SetWorldGamerule { world: "world", rule: "doImmediateRespawn", value: "true" },
+        ])
+        assert !srv.stage7.gamerules.do_immediate_respawn
+        assert srv.hot_plugins.world_gamerule_bool("world", "doImmediateRespawn", false)
+        assert effective_world_immediate_respawn(srv, .Overworld)
+        assert !srv.hot_plugins.world_gamerule_bool("arena_ir", "doImmediateRespawn", srv.stage7.gamerules.do_immediate_respawn)
+        let a_on = pwa_decode_immediate_respawn_events(test_drain_packets(hub, alice).view_of())
+        let b_on = pwa_decode_immediate_respawn_events(test_drain_packets(hub, bob).view_of())
+        assert a_on.len() == 1u64 && a_on[0] == 1.0f32
+        assert b_on.is_empty()
+
+        // Duplicate write via snake_case alias and invalid value emit no extra packet.
+        apply_plugin_actions(mut srv, [
+            .SetWorldGamerule { world: "world", rule: "minecraft:immediate_respawn", value: "true" },
+            .SetWorldGamerule { world: "world", rule: "do_immediate_respawn", value: "invalid" },
+        ])
+        assert !srv.stage7.gamerules.do_immediate_respawn
+        assert srv.hot_plugins.world_gamerule_bool("world", "doImmediateRespawn", false)
+        assert pwa_decode_immediate_respawn_events(test_drain_packets(hub, alice).view_of()).is_empty()
+
+        // Disabling Overworld restores 0.0 only for Overworld players.
+        apply_plugin_actions(mut srv, [
+            .SetWorldGamerule { world: "world", rule: "immediate_respawn", value: "false" },
+        ])
+        assert !srv.stage7.gamerules.do_immediate_respawn
+        assert !srv.hot_plugins.world_gamerule_bool("world", "doImmediateRespawn", true)
+        let a_off = pwa_decode_immediate_respawn_events(test_drain_packets(hub, alice).view_of())
+        assert a_off.len() == 1u64 && a_off[0] == 0.0f32
+
+        // Per-world override on custom world stores canonical + snake_case and scopes GameEvent 11.
+        apply_plugin_actions(mut srv, [
+            .SetWorldGamerule { world: "arena_ir", rule: "do_immediate_respawn", value: "true" },
+        ])
+        assert !srv.stage7.gamerules.do_immediate_respawn
+        assert srv.hot_plugins.world_gamerule_bool("arena_ir", "doImmediateRespawn", false)
+        assert srv.hot_plugins.world_gamerule_bool("arena_ir", "immediate_respawn", false)
+        let a_iso = pwa_decode_immediate_respawn_events(test_drain_packets(hub, alice).view_of())
+        let b_iso = pwa_decode_immediate_respawn_events(test_drain_packets(hub, bob).view_of())
+        assert a_iso.is_empty()
+        assert b_iso.len() == 1u64 && b_iso[0] == 1.0f32
+
+        // Cross-dim TP applies destination world's doImmediateRespawn immediately after transfer.
+        apply_plugin_teleport_world(mut srv, alice.raw, "arena_ir", 2.5, -60.0, 2.5, 0.0f32, 0.0f32)
+        flush_pending_console_cmds(mut srv)
+        let a_tp_in = pwa_decode_immediate_respawn_events(test_drain_packets(hub, alice).view_of())
+        assert a_tp_in.len() == 1u64 && a_tp_in[0] == 1.0f32
+
+        apply_plugin_teleport_world(mut srv, alice.raw, "world", 0.5, -60.0, 0.5, 0.0f32, 0.0f32)
+        flush_pending_console_cmds(mut srv)
+        let a_tp_out = pwa_decode_immediate_respawn_events(test_drain_packets(hub, alice).view_of())
+        assert a_tp_out.len() == 1u64 && a_tp_out[0] == 0.0f32
+
+        // Unknown world and invalid pose remain cleanly rejected.
+        apply_plugin_actions(mut srv, [
+            .SetWorldGamerule { world: "no_such_world", rule: "doImmediateRespawn", value: "true" },
+        ])
+        assert !srv.stage7.gamerules.do_immediate_respawn
+        assert !srv.hot_plugins.world_gamerule_bool("world", "doImmediateRespawn", true)
+        assert pwa_decode_immediate_respawn_events(test_drain_packets(hub, alice).view_of()).is_empty()
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "SetWorldGamerule immediate_respawn reset removes override and emits forced global default to scoped audience" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        let alice = join_offline_player(mut srv, hub, "Alice")
+        let bob = join_offline_player(mut srv, hub, "Bob")
+        let _ = test_drain_packets(hub, alice)
+        let _ = test_drain_packets(hub, bob)
+
+        apply_plugin_actions(mut srv, [
+            .CreateWorld { name: "arena_ir", env: "normal", generator: "flat", seed: 7i64 },
+        ])
+        apply_plugin_teleport_world(mut srv, bob.raw, "arena_ir", 0.5, -60.0, 0.5, 0.0f32, 0.0f32)
+        flush_pending_console_cmds(mut srv)
+        let _ = test_drain_packets(hub, alice)
+        let _ = test_drain_packets(hub, bob)
+        let .Some(arena_dim) = managed_resolve(srv, "arena_ir") else {
+            assert false
+            return
+        }
+
+        // Explicit Overworld override false while the global default is true.
+        srv.stage7.gamerules.do_immediate_respawn = true
+        apply_plugin_actions(mut srv, [
+            .SetWorldGamerule { world: "world", rule: "doImmediateRespawn", value: "false" },
+        ])
+        assert srv.stage7.gamerules.do_immediate_respawn
+        assert !effective_world_immediate_respawn(srv, .Overworld)
+        assert effective_world_immediate_respawn(srv, arena_dim)
+        let a_off = pwa_decode_immediate_respawn_events(test_drain_packets(hub, alice).view_of())
+        let b_off = pwa_decode_immediate_respawn_events(test_drain_packets(hub, bob).view_of())
+        assert a_off.len() == 1u64 && a_off[0] == 0.0f32
+        assert b_off.is_empty()
+
+        // Removing the override forces the effective global default true for Overworld only.
+        apply_plugin_actions(mut srv, [
+            .SetWorldGamerule { world: "world", rule: "immediate_respawn", value: "" },
+        ])
+        assert srv.hot_plugins.world_gamerule_override("world", "doImmediateRespawn").is_none()
+        assert effective_world_immediate_respawn(srv, .Overworld)
+        let a_reset = pwa_decode_immediate_respawn_events(test_drain_packets(hub, alice).view_of())
+        let b_reset = pwa_decode_immediate_respawn_events(test_drain_packets(hub, bob).view_of())
+        assert a_reset.len() == 1u64 && a_reset[0] == 1.0f32
+        assert b_reset.is_empty()
+
+        // Repeated reset with no override emits nothing.
+        apply_plugin_actions(mut srv, [
+            .SetWorldGamerule { world: "world", rule: "do_immediate_respawn", value: "  " },
+        ])
+        assert pwa_decode_immediate_respawn_events(test_drain_packets(hub, alice).view_of()).is_empty()
+        assert pwa_decode_immediate_respawn_events(test_drain_packets(hub, bob).view_of()).is_empty()
+
+        // A stashed session (out of `sessions`, still connected) still receives one scoped
+        // gamerule event and one transition event while stashed.
+        if srv.sessions.remove(alice.raw) is .Some(s_alice) {
+            apply_plugin_actions(mut srv, [
+                .SetWorldGamerule { world: "world", rule: "immediate_respawn", value: "false" },
+            ])
+            let a_stash = pwa_decode_immediate_respawn_events(test_drain_packets(hub, alice).view_of())
+            assert a_stash.len() == 1u64 && a_stash[0] == 0.0f32
+            dt_send_level_info(mut srv, xb_net.ConnId { raw: alice.raw }, .Overworld, 0.0f32, 0.0f32)
+            let a_trans = pwa_decode_immediate_respawn_events(test_drain_packets(hub, alice).view_of())
+            assert a_trans.len() == 1u64 && a_trans[0] == 0.0f32
+            srv.sessions.insert(alice.raw, move s_alice)
+        } else {
+            assert false
+        }
+        assert pwa_decode_immediate_respawn_events(test_drain_packets(hub, bob).view_of()).is_empty()
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "SetWorldGamerule normalizes canonical bool and int rules, exposes tntExplodes and spectatorsGenerateChunks, and scopes effective_world_tnt_explodes" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        let alice = join_offline_player(mut srv, hub, "Alice")
+        let _ = test_drain_packets(hub, alice)
+
+        assert srv.stage7.gamerules.tnt_explodes
+        assert srv.stage7.gamerules.spectators_generate_chunks
+        assert effective_world_tnt_explodes(srv)
+
+        apply_plugin_actions(mut srv, [
+            .CreateWorld { name: "arena_tnt", env: "normal", generator: "flat", seed: 11i64 },
+            .SetWorldGamerule { world: "arena_tnt", rule: "tntExplodes", value: "0" },
+            .SetWorldGamerule { world: "arena_tnt", rule: "tnt_explodes", value: "invalid" },
+            .SetWorldGamerule { world: "arena_tnt", rule: "random_tick_speed", value: "-1" },
+            .SetWorldGamerule { world: "arena_tnt", rule: "random_tick_speed", value: " 12 " },
+            .SetWorldGamerule { world: "arena_tnt", rule: "spectators_generate_chunks", value: "FALSE" },
+        ])
+
+        // Custom world overrides stay isolated from global engine rules and emit no packets.
+        assert srv.stage7.gamerules.tnt_explodes
+        assert srv.stage7.gamerules.spectators_generate_chunks
+        assert srv.stage7.gamerules.random_tick_speed == 3
+        assert !srv.hot_plugins.world_gamerule_bool("arena_tnt", "tntExplodes", true)
+        assert !srv.hot_plugins.world_gamerule_bool("arena_tnt", "tnt_explodes", true)
+        assert !srv.hot_plugins.world_gamerule_bool("arena_tnt", "spectatorsGenerateChunks", true)
+        assert !srv.hot_plugins.world_gamerule_bool("arena_tnt", "spectators_generate_chunks", true)
+        assert srv.hot_plugins.world_gamerule_override("arena_tnt", "tntExplodes") is .Some(v) && v == "false"
+        assert srv.hot_plugins.world_gamerule_override("arena_tnt", "tnt_explodes") is .Some(v2) && v2 == "false"
+        assert srv.hot_plugins.world_gamerule_override("arena_tnt", "spectatorsGenerateChunks") is .Some(v3) && v3 == "false"
+        assert srv.hot_plugins.world_gamerule_override("arena_tnt", "spectators_generate_chunks") is .Some(v4) && v4 == "false"
+        assert srv.hot_plugins.world_gamerule_override("arena_tnt", "randomTickSpeed") is .Some(v5) && v5 == "12"
+        assert test_drain_packets(hub, alice).is_empty()
+
+        // Active dimension switches determine effective_world_tnt_explodes.
+        assert effective_world_tnt_explodes(srv)
+        let arena_code = match managed_resolve(srv, "arena_tnt") {
+            .Some(.Custom(c)) => c,
+            _ => { assert false; 0u8 },
+        }
+        assert dim_enter(mut srv, .Custom(arena_code))
+        assert !effective_world_tnt_explodes(srv)
+        dim_leave(mut srv)
+        assert effective_world_tnt_explodes(srv)
+
+        // Overworld writes stay isolated in "world" metadata and never mutate global defaults.
+        apply_plugin_actions(mut srv, [
+            .SetWorldGamerule { world: "world", rule: "minecraft:tnt_explodes", value: "0" },
+            .SetWorldGamerule { world: "world", rule: "minecraft:spectators_generate_chunks", value: "FALSE" },
+            .SetWorldGamerule { world: "world", rule: "random_tick_speed", value: " 7 " },
+            .SetWorldGamerule { world: "world", rule: "advance_time", value: "false" },
+        ])
+        assert srv.stage7.gamerules.tnt_explodes
+        assert srv.stage7.gamerules.spectators_generate_chunks
+        assert srv.stage7.gamerules.random_tick_speed == 3
+        assert srv.stage7.gamerules.do_daylight_cycle
+        assert !effective_world_tnt_explodes(srv)
+        assert srv.hot_plugins.world_gamerule_override("world", "tntExplodes") is .Some(w1) && w1 == "false"
+        assert srv.hot_plugins.world_gamerule_override("world", "tnt_explodes") is .Some(w2) && w2 == "false"
+        assert srv.hot_plugins.world_gamerule_override("world", "spectatorsGenerateChunks") is .Some(w3) && w3 == "false"
+        assert srv.hot_plugins.world_gamerule_override("world", "spectators_generate_chunks") is .Some(w4) && w4 == "false"
+        assert srv.hot_plugins.world_gamerule_override("world", "randomTickSpeed") is .Some(w5) && w5 == "7"
+        assert !srv.hot_plugins.world_gamerule_bool("world", "doDaylightCycle", true)
+        assert !srv.hot_plugins.world_gamerule_bool("world", "do_daylight_cycle", true)
+        assert !srv.hot_plugins.world_gamerule_bool("world", "advance_time", true)
+        assert !world_climate_daylight_cycle(srv, .Overworld)
+        // Toggling Overworld daylight cycle emits one SetTime (rate=0.0) only to Overworld viewers.
+        let ow_pkts = test_drain_packets(hub, alice)
+        assert ow_pkts.len() == 1u64
+        let (ow_pid, ow_payload) = ow_pkts[0]
+        assert ow_pid == xb_proto.PLAY_CB_SET_TIME
+        assert pwa_set_time_payload_eq(
+            ow_payload.view_of(),
+            srv.stage7.world_time.world_age,
+            srv.stage7.world_time.day_time,
+            false,
+        )
+
+        // Duplicate write via alias with no effective daylight-cycle delta emits zero packets.
+        apply_plugin_actions(mut srv, [
+            .SetWorldGamerule { world: "world", rule: "do_daylight_cycle", value: "false" },
+        ])
+        assert test_drain_packets(hub, alice).is_empty()
+
+        // Re-enabling via alias normalizes back to "true".
+        apply_plugin_actions(mut srv, [
+            .SetWorldGamerule { world: "arena_tnt", rule: "minecraft:tntExplodes", value: "1" },
+        ])
+        assert dim_enter(mut srv, .Custom(arena_code))
+        assert effective_world_tnt_explodes(srv)
+        dim_leave(mut srv)
+        assert !effective_world_tnt_explodes(srv)
+        assert test_drain_packets(hub, alice).is_empty()
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+priv fn pwa_ready_mock_dispatch(_fn_ptr: u64, ctx_handle: u64) -> i32 {
+    std.hot.with_box_mut<xb_api.HotPluginContext, i32>(ctx_handle) { mut ctx =>
+        if ctx.event_kind == xb_api.HOT_EVENT_COMMAND && ctx.text_arg.starts_with("pwa_ready ") {
+            let key = ctx.text_arg[10u64..ctx.text_arg.len()].clone()
+            ctx.reply_text = xb_api.own_str(ctx.kv.lookup(key) ?? "<unset>")
+            ctx.handled_command = true
+        }
+        xb_api.HOT_RET_ALLOW
+    }
+}
+
+layer HotLoader.PwaReadyMock: xb_plugins.HotLoader {
+    fn open(path: str) -> u64 {
+        if path == "sim://pwa_ready.so" { 501u64 } else { 0u64 }
+    }
+    fn abi_version(lib: u64) -> u32 {
+        if lib == 501u64 { xb_api.HOT_ABI_VERSION } else { 0u32 }
+    }
+    fn resolve_on_event(lib: u64) -> u64 { lib }
+    fn invoke_on_event(fn_ptr: u64, ctx_handle: u64) -> i32 { pwa_ready_mock_dispatch(fn_ptr, ctx_handle) }
+    fn invoke_unguarded(fn_ptr: u64, ctx_handle: u64) -> i32 { pwa_ready_mock_dispatch(fn_ptr, ctx_handle) }
+    fn close(_lib: u64) -> i32 { 0i32 }
+    fn last_error() -> str { "" }
+}
+
+priv fn pwa_ready_val(mut srv: ServerState, name: str) -> str needs { std.sys.Fs, xb_net.NetTransport, xb_plugins.HotLoader } {
+    let full = handle_plugin_rcon_command(mut srv, "xplugin_cmd CONSOLE pwa_ready host.level.ready.$name") ?? ""
+    let idx_opt: Option<u64> = try {
+        .Some(full.find("reply=")?)
+    } catch {
+        NotFound { .. } => .None,
+    }
+    let .Some(idx) = idx_opt else { return "" }
+    full[(idx + 6u64)..full.len()].clone()
+}
+
+test "CreateWorld and UnloadWorld publish host.level.ready idempotently and refuse unsupported generators or occupied unloads" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), HotLoader.PwaReadyMock } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        assert (handle_plugin_rcon_command(mut srv, "xload pwa sim://pwa_ready.so") ?? "") == "Loaded plugin pwa from sim://pwa_ready.so"
+        let alice = join_offline_player(mut srv, hub, "Alice")
+        let _ = test_drain_packets(hub, alice)
+
+        // Unsupported generator, invalid env, and builtin world must not report ready.
+        apply_plugin_actions(mut srv, [
+            .CreateWorld { name: "arena_bad_gen", env: "normal", generator: "region", seed: 1i64 },
+            .CreateWorld { name: "arena_bad_env", env: "martian", generator: "flat", seed: 1i64 },
+            .CreateWorld { name: "world", env: "normal", generator: "flat", seed: 1i64 },
+        ])
+        assert managed_resolve(srv, "arena_bad_gen").is_none()
+        assert managed_resolve(srv, "arena_bad_env").is_none()
+        assert pwa_ready_val(mut srv, "arena_bad_gen") == "<unset>"
+        assert pwa_ready_val(mut srv, "arena_bad_env") == "<unset>"
+        assert pwa_ready_val(mut srv, "world") == "<unset>"
+
+        // Valid create publishes both short and canonical names; idempotent create keeps them ready.
+        apply_plugin_actions(mut srv, [
+            .CreateWorld { name: "  arena_r  ", env: "normal", generator: "flat", seed: 13i64 },
+        ])
+        assert managed_resolve(srv, "arena_r") is .Some(.Custom(_))
+        assert pwa_ready_val(mut srv, "arena_r") == "1"
+        assert pwa_ready_val(mut srv, "minecraft:arena_r") == "1"
+
+        apply_plugin_actions(mut srv, [
+            .CreateWorld { name: "minecraft:arena_r", env: "normal", generator: "flat", seed: 13i64 },
+        ])
+        assert pwa_ready_val(mut srv, "arena_r") == "1"
+        assert pwa_ready_val(mut srv, "minecraft:arena_r") == "1"
+
+        // Unsupported generator on an existing world does not register a new world.
+        apply_plugin_actions(mut srv, [
+            .CreateWorld { name: "arena_r", env: "normal", generator: "amplified", seed: 13i64 },
+        ])
+        assert managed_resolve(srv, "arena_r") is .Some(.Custom(_))
+
+        // Occupied unload refuses removal and keeps readiness published.
+        apply_plugin_teleport_world(mut srv, alice.raw, "arena_r", 0.5, -60.0, 0.5, 0.0f32, 0.0f32)
+        flush_pending_console_cmds(mut srv)
+        apply_plugin_actions(mut srv, [
+            .UnloadWorld { name: "arena_r" },
+            .UnloadWorld { name: "world" },
+            .UnloadWorld { name: "the_nether" },
+        ])
+        assert managed_resolve(srv, "arena_r") is .Some(.Custom(_))
+        assert pwa_ready_val(mut srv, "arena_r") == "1"
+        assert pwa_ready_val(mut srv, "minecraft:arena_r") == "1"
+
+        // Unloading once empty clears both short and canonical readiness keys; repeat stays absent.
+        apply_plugin_teleport_world(mut srv, alice.raw, "world", 0.5, -60.0, 0.5, 0.0f32, 0.0f32)
+        flush_pending_console_cmds(mut srv)
+        apply_plugin_actions(mut srv, [
+            .UnloadWorld { name: "minecraft:arena_r" },
+        ])
+        assert managed_resolve(srv, "arena_r").is_none()
+        assert pwa_ready_val(mut srv, "arena_r") == "<unset>"
+        assert pwa_ready_val(mut srv, "minecraft:arena_r") == "<unset>"
+
+        apply_plugin_actions(mut srv, [
+            .UnloadWorld { name: "arena_r" },
+        ])
+        assert pwa_ready_val(mut srv, "arena_r") == "<unset>"
+        assert pwa_ready_val(mut srv, "minecraft:arena_r") == "<unset>"
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "SetWorldGamerule isolates per-level pvp and naturalRegeneration across custom and builtin worlds" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        assert srv.stage7.gamerules.pvp
+        assert srv.stage7.gamerules.natural_regeneration
+
+        apply_plugin_actions(mut srv, [
+            .CreateWorld { name: "arena_a", env: "normal", generator: "flat", seed: 1i64 },
+            .CreateWorld { name: "arena_b", env: "normal", generator: "flat", seed: 2i64 },
+            .SetWorldGamerule { world: "arena_a", rule: "pvp", value: "false" },
+            .SetWorldGamerule { world: "arena_a", rule: "natural_health_regeneration", value: "false" },
+            .SetWorldGamerule { world: "arena_a", rule: "pvp", value: "maybe" },
+            .SetWorldGamerule { world: "the_nether", rule: "pvp", value: "0" },
+        ])
+
+        // Global/Overworld defaults and sibling worlds remain unchanged.
+        assert srv.stage7.gamerules.pvp
+        assert srv.stage7.gamerules.natural_regeneration
+        assert srv.hot_plugins.world_gamerule_override("world", "pvp").is_none()
+        assert srv.hot_plugins.world_gamerule_override("world", "naturalRegeneration").is_none()
+        assert srv.hot_plugins.world_gamerule_override("arena_b", "pvp").is_none()
+        assert srv.hot_plugins.world_gamerule_override("arena_b", "naturalRegeneration").is_none()
+        assert srv.hot_plugins.world_gamerule_override("the_end", "pvp").is_none()
+
+        // All aliases of naturalRegeneration resolve cleanly on arena_a.
+        assert !srv.hot_plugins.world_gamerule_bool("arena_a", "pvp", true)
+        assert !srv.hot_plugins.world_gamerule_bool("arena_a", "naturalRegeneration", true)
+        assert !srv.hot_plugins.world_gamerule_bool("arena_a", "natural_regeneration", true)
+        assert !srv.hot_plugins.world_gamerule_bool("arena_a", "natural_health_regeneration", true)
+        assert !srv.hot_plugins.world_gamerule_bool("the_nether", "pvp", true)
+        assert srv.hot_plugins.world_gamerule_bool("arena_b", "pvp", true)
+        assert srv.hot_plugins.world_gamerule_bool("the_end", "pvp", true)
+
+        // Writing intentional overrides on arena_b does not affect arena_a.
+        apply_plugin_actions(mut srv, [
+            .SetWorldGamerule { world: "arena_b", rule: "pvp", value: "true" },
+            .SetWorldGamerule { world: "arena_b", rule: "minecraft:natural_regeneration", value: "1" },
+        ])
+        assert srv.hot_plugins.world_gamerule_bool("arena_b", "pvp", false)
+        assert srv.hot_plugins.world_gamerule_bool("arena_b", "naturalRegeneration", false)
+        assert srv.hot_plugins.world_gamerule_bool("arena_b", "natural_health_regeneration", false)
+        assert !srv.hot_plugins.world_gamerule_bool("arena_a", "pvp", true)
+        assert !srv.hot_plugins.world_gamerule_bool("arena_a", "naturalRegeneration", true)
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}

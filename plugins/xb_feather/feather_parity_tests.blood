@@ -1,0 +1,370 @@
+/// D5-FEATHER-01 / D5-ROOTS-01 parity regression tests for `xb_feather`.
+namespace xb_feather
+
+test "feather command schema registers feather at op 2 without permissions leak" {
+    let ctx = xb_api.HotPluginContext.new("xb_feather")
+    ctx.prepare_event(xb_api.HOT_EVENT_LOAD, 0u64, 0u64)
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+
+    let .Some(schema) = ctx.command_schema() else {
+        assert false
+        return
+    }
+    assert schema.contains("\"feather\":{\"op\":2,\"denied\":\"[Feather] No permission (requires op >= 2).\"}")
+    assert !schema.contains("\"sub\":[")
+    assert !schema.contains("\"suggest\":")
+    assert !schema.contains("\"permissions\"")
+    assert !schema.contains("\"command-permissions\"")
+}
+
+test "uuid_v3_oid matches RFC 4122 OID v3 for minecraft:overworld" {
+    let got = uuid_v3_oid("minecraft:overworld")
+    assert got.len() == 16u64
+    let expected: Vec<u8> = [
+        0x20u8, 0x7fu8, 0x90u8, 0xc6u8,
+        0x98u8, 0x37u8, 0x3fu8, 0x83u8,
+        0x8eu8, 0xf5u8, 0xceu8, 0x60u8,
+        0xa1u8, 0x60u8, 0x75u8, 0x5cu8,
+    ]
+    for i in 0u64..16u64 {
+        assert got[i] == expected[i]
+    }
+    let pkt = encode_world_change("minecraft:overworld")
+    assert pkt.len() == 17u64
+    assert pkt[0] == S2C_WORLD_CHANGE.to_u8()
+    for i in 0u64..16u64 {
+        assert pkt[i + 1u64] == expected[i]
+    }
+}
+
+test "D5-FEATHER-01 handshake v6 hello pushes activity and OID-v3 world binding" {
+    let cfg = "activity:\n  image: ''\n  image-text: 'BeichenMC'\n  details: 'Playing'\n  state: 'test'\nblocked-mods: []\ndisabled-mods: []\n"
+    let ctx = xb_api.HotPluginContext.new("xb_feather")
+    ctx.persisted_data.insert(xb_api.own_str("host.asset.config.yml"), xb_api.own_str(cfg))
+    ctx.prepare_event(xb_api.HOT_EVENT_LOAD, 0u64, 0u64)
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+
+    // Player join advertises feather:client
+    ctx.prepare_event(xb_api.HOT_EVENT_PLAYER_JOIN, 1u64, 1u64)
+    ctx.actor_id = 7u64
+    ctx.actor_name = "Alice"
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+    assert ctx.actions.len() == 1u64
+    assert ctx.actions[0] is .SendPluginMessage { target, channel, .. }
+        && target == 7u64 && channel == "minecraft:register"
+
+    // C2SHandshake(6) -> S2CHandshake(6)
+    ctx.prepare_event(xb_api.HOT_EVENT_PLUGIN_MESSAGE, 2u64, 1u64)
+    ctx.actor_id = 7u64
+    ctx.actor_name = "Alice"
+    ctx.channel = FEATHER_CHANNEL
+    ctx.payload = encode_c2s_handshake(6i32)
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+    assert ctx.actions.len() == 1u64
+    assert ctx.actions[0] is .SendPluginMessage { target, channel, payload }
+        && target == 7u64 && channel == FEATHER_CHANNEL && payload.len() == 2u64 && payload[0] == 0u8 && payload[1] == 6u8
+
+    // C2SClientHello -> S2CSetDiscordActivity (12) + S2CWorldChange (10)
+    ctx.prepare_event(xb_api.HOT_EVENT_PLUGIN_MESSAGE, 3u64, 1u64)
+    ctx.actor_id = 7u64
+    ctx.actor_name = "Alice"
+    ctx.world_name = "minecraft:overworld"
+    ctx.channel = FEATHER_CHANNEL
+    ctx.payload = encode_c2s_client_hello(1i32, ["fabric-api"])
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+    assert ctx.actions.len() == 2u64
+    assert ctx.actions[0] is .SendPluginMessage { target: _, channel: _, payload }
+        && payload[0] == S2C_SET_DISCORD_ACTIVITY.to_u8()
+    assert ctx.actions[1] is .SendPluginMessage { target: _, channel: _, payload }
+        && payload[0] == S2C_WORLD_CHANGE.to_u8() && payload.len() == 17u64
+}
+
+test "D5-FEATHER-01 malformed packet 99 stays silent and rejects subsequent valid handshake" {
+    let ctx = xb_api.HotPluginContext.new("xb_feather")
+    ctx.prepare_event(xb_api.HOT_EVENT_LOAD, 0u64, 0u64)
+    let _ = handle_event(mut ctx)
+
+    // Malformed packet ID 99
+    ctx.prepare_event(xb_api.HOT_EVENT_PLUGIN_MESSAGE, 1u64, 1u64)
+    ctx.actor_id = 15u64
+    ctx.actor_name = "Mallory"
+    ctx.channel = FEATHER_CHANNEL
+    ctx.payload = [99u8]
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+    assert ctx.actions.is_empty()
+    assert player_state(ctx, 15u64) == "rejected"
+
+    // Subsequent valid handshake retry MUST remain silent
+    ctx.prepare_event(xb_api.HOT_EVENT_PLUGIN_MESSAGE, 2u64, 1u64)
+    ctx.actor_id = 15u64
+    ctx.actor_name = "Mallory"
+    ctx.channel = FEATHER_CHANNEL
+    ctx.payload = encode_c2s_handshake(6i32)
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+    assert ctx.actions.is_empty()
+    assert player_state(ctx, 15u64) == "rejected"
+}
+
+test "D5-FEATHER-01 reload diffs blocked and disabled mods and denies non-op tab leak" {
+    let cfg1 = "activity:\n  details: 'Lobby'\n  state: 'v1'\nblocked-mods:\n  - a\n  - b\ndisabled-mods: []\n"
+    let ctx = xb_api.HotPluginContext.new("xb_feather")
+    ctx.persisted_data.insert(xb_api.own_str("config.yml"), xb_api.own_str(cfg1))
+    ctx.prepare_event(xb_api.HOT_EVENT_LOAD, 0u64, 0u64)
+    let _ = handle_event(mut ctx)
+
+    // Activate Alice
+    ctx.prepare_event(xb_api.HOT_EVENT_PLUGIN_MESSAGE, 1u64, 1u64)
+    ctx.actor_id = 20u64
+    ctx.actor_name = "Alice"
+    ctx.world_name = "minecraft:overworld"
+    ctx.channel = FEATHER_CHANNEL
+    ctx.payload = encode_c2s_client_hello(1i32, ["a"])
+    let _ = handle_event(mut ctx)
+
+    // Non-op tab complete clears suggestions
+    ctx.prepare_event(xb_api.HOT_EVENT_TAB_COMPLETE, 2u64, 1u64)
+    ctx.actor_op_level = 0u8
+    ctx.text_arg = "/feather r"
+    ctx.suggestions.push(xb_api.own_str("reload"))
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+    assert ctx.suggestions.is_empty()
+
+    // Update config: remove 'a', add 'c' to blocked-mods, add 'd' to disabled-mods
+    let cfg2 = "activity:\n  details: 'Lobby'\n  state: 'v2'\nblocked-mods:\n  - b\n  - c\ndisabled-mods:\n  - d\n"
+    ctx.persisted_data.insert(xb_api.own_str("config.yml"), xb_api.own_str(cfg2))
+    ctx.prepare_event(xb_api.HOT_EVENT_COMMAND, 3u64, 1u64)
+    ctx.actor_op_level = 2u8
+    ctx.text_arg = "/feather reload"
+    assert handle_event(mut ctx) == xb_api.HOT_RET_CANCEL
+    // Expected: activity (12), unblock 'a' (7,1), block 'c' (7,0), disable 'd' (7,3)
+    assert ctx.actions.len() == 4u64
+    assert ctx.actions[0] is .SendPluginMessage { target: _, channel: _, payload }
+        && payload[0] == S2C_SET_DISCORD_ACTIVITY.to_u8()
+    assert ctx.actions[1] is .SendPluginMessage { target: _, channel: _, payload }
+        && payload[0] == S2C_MODS_ACTION.to_u8() && payload[1] == MOD_ACTION_UNBLOCK.to_u8()
+    assert ctx.actions[2] is .SendPluginMessage { target: _, channel: _, payload }
+        && payload[0] == S2C_MODS_ACTION.to_u8() && payload[1] == MOD_ACTION_BLOCK.to_u8()
+    assert ctx.actions[3] is .SendPluginMessage { target: _, channel: _, payload }
+        && payload[0] == S2C_MODS_ACTION.to_u8() && payload[1] == MOD_ACTION_DISABLE.to_u8()
+}
+
+priv fn assert_world_change_wire(pkt: [u8], expected_uuid: [u8]) {
+    assert pkt.len() == 17u64
+    assert pkt[0] == S2C_WORLD_CHANGE.to_u8()
+    for i in 0u64..16u64 {
+        assert pkt[i + 1u64] == expected_uuid[i]
+    }
+}
+
+test "D7-FEATHER-01 canonicalizes all dimension aliases to Rust OID-v3 wire bytes" {
+    let overworld_uuid: Vec<u8> = [
+        0x20u8, 0x7fu8, 0x90u8, 0xc6u8,
+        0x98u8, 0x37u8, 0x3fu8, 0x83u8,
+        0x8eu8, 0xf5u8, 0xceu8, 0x60u8,
+        0xa1u8, 0x60u8, 0x75u8, 0x5cu8,
+    ]
+    let nether_uuid: Vec<u8> = [
+        0x87u8, 0x70u8, 0x75u8, 0x7cu8,
+        0xf8u8, 0x41u8, 0x35u8, 0x4au8,
+        0xbbu8, 0x5cu8, 0x7fu8, 0x07u8,
+        0x59u8, 0x20u8, 0x11u8, 0x2au8,
+    ]
+    let end_uuid: Vec<u8> = [
+        0xecu8, 0xebu8, 0x51u8, 0x47u8,
+        0xabu8, 0xaau8, 0x37u8, 0x8cu8,
+        0x80u8, 0x99u8, 0x57u8, 0x22u8,
+        0x11u8, 0x07u8, 0xaeu8, 0xdcu8,
+    ]
+    let custom_uuid: Vec<u8> = [
+        0x04u8, 0x33u8, 0xfau8, 0x49u8,
+        0x4du8, 0x12u8, 0x38u8, 0x0fu8,
+        0x96u8, 0x42u8, 0x10u8, 0xffu8,
+        0x00u8, 0xa2u8, 0xc4u8, 0xcdu8,
+    ]
+
+    for alias in ["world", "overworld", "minecraft:overworld", "WORLD"] {
+        assert canonical_dimension_key(alias) == "minecraft:overworld"
+        let pkt = encode_world_change(alias)
+        assert_world_change_wire(pkt.view_of(), overworld_uuid.view_of())
+    }
+    for alias in ["world_nether", "nether", "the_nether", "minecraft:nether", "minecraft:the_nether"] {
+        assert canonical_dimension_key(alias) == "minecraft:the_nether"
+        let pkt = encode_world_change(alias)
+        assert_world_change_wire(pkt.view_of(), nether_uuid.view_of())
+    }
+    for alias in ["world_the_end", "end", "the_end", "minecraft:end", "minecraft:the_end"] {
+        assert canonical_dimension_key(alias) == "minecraft:the_end"
+        let pkt = encode_world_change(alias)
+        assert_world_change_wire(pkt.view_of(), end_uuid.view_of())
+    }
+    assert canonical_dimension_key("custom:arena") == "custom:arena"
+    let custom_pkt = encode_world_change("custom:arena")
+    assert_world_change_wire(custom_pkt.view_of(), custom_uuid.view_of())
+    assert canonical_dimension_key("   ") == ""
+}
+
+test "D7-FEATHER-01 host world alias emits exact Overworld Nether and End msg 10" {
+    let overworld_uuid: Vec<u8> = [
+        0x20u8, 0x7fu8, 0x90u8, 0xc6u8,
+        0x98u8, 0x37u8, 0x3fu8, 0x83u8,
+        0x8eu8, 0xf5u8, 0xceu8, 0x60u8,
+        0xa1u8, 0x60u8, 0x75u8, 0x5cu8,
+    ]
+    let nether_uuid: Vec<u8> = [
+        0x87u8, 0x70u8, 0x75u8, 0x7cu8,
+        0xf8u8, 0x41u8, 0x35u8, 0x4au8,
+        0xbbu8, 0x5cu8, 0x7fu8, 0x07u8,
+        0x59u8, 0x20u8, 0x11u8, 0x2au8,
+    ]
+    let end_uuid: Vec<u8> = [
+        0xecu8, 0xebu8, 0x51u8, 0x47u8,
+        0xabu8, 0xaau8, 0x37u8, 0x8cu8,
+        0x80u8, 0x99u8, 0x57u8, 0x22u8,
+        0x11u8, 0x07u8, 0xaeu8, 0xdcu8,
+    ]
+
+    let ctx = xb_api.HotPluginContext.new("xb_feather")
+    ctx.prepare_event(xb_api.HOT_EVENT_LOAD, 0u64, 0u64)
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+
+    // Host sends "world" on join; plugin caches canonical "minecraft:overworld"
+    ctx.prepare_event(xb_api.HOT_EVENT_PLAYER_JOIN, 1u64, 1u64)
+    ctx.actor_id = 31u64
+    ctx.actor_name = "Alice"
+    ctx.world_name = "world"
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+    assert ctx.kv.lookup("feather:p:31:world") is .Some(w0) && w0 == "minecraft:overworld"
+
+    // Handshake v6 -> S2CHandshake(6)
+    ctx.prepare_event(xb_api.HOT_EVENT_PLUGIN_MESSAGE, 2u64, 1u64)
+    ctx.actor_id = 31u64
+    ctx.actor_name = "Alice"
+    ctx.world_name = "world"
+    ctx.channel = FEATHER_CHANNEL
+    ctx.payload = encode_c2s_handshake(6i32)
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+
+    // ClientHello with host world "world" -> exact UUIDv3(OID, "minecraft:overworld")
+    ctx.prepare_event(xb_api.HOT_EVENT_PLUGIN_MESSAGE, 3u64, 1u64)
+    ctx.actor_id = 31u64
+    ctx.actor_name = "Alice"
+    ctx.world_name = "world"
+    ctx.channel = FEATHER_CHANNEL
+    ctx.payload = encode_c2s_client_hello(1i32, ["fabric-api"])
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+    assert ctx.actions.len() == 1u64
+    assert ctx.actions[0] is .SendPluginMessage { target, channel, payload }
+        && target == 31u64 && channel == FEATHER_CHANNEL
+    if ctx.actions[0] is .SendPluginMessage { target: _, channel: _, payload } {
+        assert_world_change_wire(payload.view_of(), overworld_uuid.view_of())
+    }
+
+    // Tick with "minecraft:overworld" must not emit a duplicate world change
+    ctx.prepare_event(xb_api.HOT_EVENT_TICK, 4u64, 1u64)
+    ctx.world_name = "minecraft:overworld"
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+    assert ctx.actions.is_empty()
+
+    // Tick transitioning to "world_nether" emits exact Nether UUIDv3
+    ctx.prepare_event(xb_api.HOT_EVENT_TICK, 5u64, 1u64)
+    ctx.world_name = "world_nether"
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+    assert ctx.actions.len() == 1u64
+    if ctx.actions[0] is .SendPluginMessage { target: _, channel: _, payload } {
+        assert_world_change_wire(payload.view_of(), nether_uuid.view_of())
+    } else {
+        assert false
+    }
+
+    // Tick transitioning to "world_the_end" emits exact End UUIDv3
+    ctx.prepare_event(xb_api.HOT_EVENT_TICK, 6u64, 1u64)
+    ctx.world_name = "world_the_end"
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+    assert ctx.actions.len() == 1u64
+    if ctx.actions[0] is .SendPluginMessage { target: _, channel: _, payload } {
+        assert_world_change_wire(payload.view_of(), end_uuid.view_of())
+    } else {
+        assert false
+    }
+}
+
+test "feather clear after reload sends only msg 13 and preserves mod policies and fresh push" {
+    let cfg1 = "activity:\n  details: 'Lobby'\n  state: 'v1'\nblocked-mods:\n  - a\ndisabled-mods:\n  - d\n"
+    let ctx = xb_api.HotPluginContext.new("xb_feather")
+    ctx.persisted_data.insert(xb_api.own_str("config.yml"), xb_api.own_str(cfg1))
+    ctx.prepare_event(xb_api.HOT_EVENT_LOAD, 0u64, 0u64)
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+
+    // Two-step handshake + hello pushes activity (12), world (10), block (7), disable (7)
+    ctx.prepare_event(xb_api.HOT_EVENT_PLUGIN_MESSAGE, 1u64, 1u64)
+    ctx.actor_id = 41u64
+    ctx.actor_name = "Alice"
+    ctx.world_name = "minecraft:overworld"
+    ctx.channel = FEATHER_CHANNEL
+    ctx.payload = encode_c2s_handshake(6i32)
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+    assert ctx.actions.len() == 1u64
+
+    ctx.prepare_event(xb_api.HOT_EVENT_PLUGIN_MESSAGE, 2u64, 1u64)
+    ctx.actor_id = 41u64
+    ctx.actor_name = "Alice"
+    ctx.world_name = "minecraft:overworld"
+    ctx.channel = FEATHER_CHANNEL
+    ctx.payload = encode_c2s_client_hello(1i32, ["fabric-api"])
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+    assert ctx.actions.len() == 4u64
+    assert ctx.actions[0] is .SendPluginMessage { target: _, channel: _, payload }
+        && payload[0] == S2C_SET_DISCORD_ACTIVITY.to_u8()
+    assert ctx.actions[1] is .SendPluginMessage { target: _, channel: _, payload }
+        && payload[0] == S2C_WORLD_CHANGE.to_u8()
+    assert ctx.actions[2] is .SendPluginMessage { target: _, channel: _, payload }
+        && payload[0] == S2C_MODS_ACTION.to_u8() && payload[1] == MOD_ACTION_BLOCK.to_u8()
+    assert ctx.actions[3] is .SendPluginMessage { target: _, channel: _, payload }
+        && payload[0] == S2C_MODS_ACTION.to_u8() && payload[1] == MOD_ACTION_DISABLE.to_u8()
+
+    // Reload changing blocked mods emits activity (12), unblock (7,1), block (7,0)
+    let cfg2 = "activity:\n  details: 'Lobby'\n  state: 'v2'\nblocked-mods:\n  - b\ndisabled-mods:\n  - d\n"
+    ctx.persisted_data.insert(xb_api.own_str("config.yml"), xb_api.own_str(cfg2))
+    ctx.prepare_event(xb_api.HOT_EVENT_COMMAND, 3u64, 1u64)
+    ctx.actor_op_level = 2u8
+    ctx.text_arg = "/feather reload"
+    assert handle_event(mut ctx) == xb_api.HOT_RET_CANCEL
+    assert ctx.actions.len() == 3u64
+    assert ctx.actions[0] is .SendPluginMessage { target: _, channel: _, payload }
+        && payload[0] == S2C_SET_DISCORD_ACTIVITY.to_u8()
+    assert ctx.actions[1] is .SendPluginMessage { target: _, channel: _, payload }
+        && payload[0] == S2C_MODS_ACTION.to_u8() && payload[1] == MOD_ACTION_UNBLOCK.to_u8()
+    assert ctx.actions[2] is .SendPluginMessage { target: _, channel: _, payload }
+        && payload[0] == S2C_MODS_ACTION.to_u8() && payload[1] == MOD_ACTION_BLOCK.to_u8()
+
+    // Clear after reload emits only ClearDiscordActivity (13) and preserves mod lists
+    ctx.prepare_event(xb_api.HOT_EVENT_COMMAND, 4u64, 1u64)
+    ctx.actor_op_level = 2u8
+    ctx.text_arg = "/feather clear"
+    assert handle_event(mut ctx) == xb_api.HOT_RET_CANCEL
+    assert ctx.actions.len() == 1u64
+    assert ctx.actions[0] is .SendPluginMessage { target: _, channel: _, payload }
+        && payload.len() == 1u64 && payload[0] == S2C_CLEAR_DISCORD_ACTIVITY.to_u8()
+    assert get_mod_list(ctx, KEY_BLOCKED_MODS).len() == 1u64
+    assert get_mod_list(ctx, KEY_DISABLED_MODS).len() == 1u64
+
+    // Direct ClientHello for a new player preserves full fresh push including S2CHandshake (0)
+    ctx.prepare_event(xb_api.HOT_EVENT_PLUGIN_MESSAGE, 5u64, 1u64)
+    ctx.actor_id = 42u64
+    ctx.actor_name = "Bob"
+    ctx.world_name = "minecraft:overworld"
+    ctx.channel = FEATHER_CHANNEL
+    ctx.payload = encode_c2s_client_hello(0i32, ["optifine"])
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+    assert ctx.actions.len() == 5u64
+    assert ctx.actions[0] is .SendPluginMessage { target: _, channel: _, payload }
+        && payload[0] == S2C_HANDSHAKE.to_u8()
+    assert ctx.actions[1] is .SendPluginMessage { target: _, channel: _, payload }
+        && payload[0] == S2C_SET_DISCORD_ACTIVITY.to_u8()
+    assert ctx.actions[2] is .SendPluginMessage { target: _, channel: _, payload }
+        && payload[0] == S2C_WORLD_CHANGE.to_u8()
+    assert ctx.actions[3] is .SendPluginMessage { target: _, channel: _, payload }
+        && payload[0] == S2C_MODS_ACTION.to_u8() && payload[1] == MOD_ACTION_BLOCK.to_u8()
+    assert ctx.actions[4] is .SendPluginMessage { target: _, channel: _, payload }
+        && payload[0] == S2C_MODS_ACTION.to_u8() && payload[1] == MOD_ACTION_DISABLE.to_u8()
+}

@@ -1,0 +1,644 @@
+/// Unit tests for `zip_member.blood`, `world_import.blood`, and `plugin_asset_index.blood`.
+namespace xb_server
+
+priv struct WimpTestZipSpec {
+    pub name: str,
+    pub data: Vec<u8>,
+    pub compress: bool,
+    pub flags: u16,
+    pub ver_made_by: u16,
+    pub ext_attrs: u32,
+    pub extra: Vec<u8>,
+    pub corrupt_crc: bool,
+    pub override_lfh_offset: Option<u32>,
+}
+
+priv struct WimpTestCdRec {
+    pub name_bytes: Vec<u8>,
+    pub method: u16,
+    pub flags: u16,
+    pub ver_made_by: u16,
+    pub ext_attrs: u32,
+    pub extra: Vec<u8>,
+    pub crc: u32,
+    pub comp_size: u32,
+    pub uncomp_size: u32,
+    pub lfh_offset: u32,
+}
+
+priv fn wimp_test_spec(name: str, data: Vec<u8>, compress: bool) -> WimpTestZipSpec {
+    WimpTestZipSpec {
+        name: xb_api.own_str(name),
+        data: data.clone(),
+        compress,
+        flags: 0u16,
+        ver_made_by: 0x0314u16,
+        ext_attrs: 0x81A40000u32,
+        extra: [],
+        corrupt_crc: false,
+        override_lfh_offset: .None,
+    }
+}
+
+priv fn wimp_test_build_zip(specs: Vec<WimpTestZipSpec>) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    let recs: Vec<WimpTestCdRec> = []
+    for i in 0u64..specs.len() {
+        let s = specs[i]
+        let lfh_offset = out.len().to_u32()
+        let raw_view = s.data.view_of()
+        let base_crc = std.hash.crc32(raw_view)
+        let crc = if s.corrupt_crc { base_crc ^ 0xFFu32 } else { base_crc }
+        let uncomp_size = raw_view.len().to_u32()
+        let comp_bytes: Vec<u8> = if s.compress {
+            std.compress.deflate.deflate(raw_view)
+        } else {
+            xb_api.own_bytes(raw_view)
+        }
+        let method: u16 = if s.compress { 8u16 } else { 0u16 }
+        let comp_size = comp_bytes.len().to_u32()
+        let name_bytes = std.bytes.of_str(s.name)
+        let name_len = name_bytes.len().to_u16()
+        let extra_len = s.extra.len().to_u16()
+
+        out.push_u32_le(0x04034B50u32)
+        out.push_u16_le(20u16)
+        out.push_u16_le(s.flags)
+        out.push_u16_le(method)
+        out.push_u16_le(0u16)
+        out.push_u16_le(0u16)
+        out.push_u32_le(crc)
+        out.push_u32_le(comp_size)
+        out.push_u32_le(uncomp_size)
+        out.push_u16_le(name_len)
+        out.push_u16_le(extra_len)
+        out.push_bytes(name_bytes.view_of())
+        if !s.extra.is_empty() {
+            out.push_bytes(s.extra.view_of())
+        }
+        if !comp_bytes.is_empty() {
+            out.push_bytes(comp_bytes.view_of())
+        }
+
+        let cd_lfh_off = match s.override_lfh_offset {
+            .Some(v) => v,
+            .None => lfh_offset,
+        }
+        recs.push(WimpTestCdRec {
+            name_bytes,
+            method,
+            flags: s.flags,
+            ver_made_by: s.ver_made_by,
+            ext_attrs: s.ext_attrs,
+            extra: s.extra.clone(),
+            crc,
+            comp_size,
+            uncomp_size,
+            lfh_offset: cd_lfh_off,
+        })
+    }
+
+    let cd_offset = out.len().to_u32()
+    for i in 0u64..recs.len() {
+        let r = recs[i]
+        out.push_u32_le(0x02014B50u32)
+        out.push_u16_le(r.ver_made_by)
+        out.push_u16_le(20u16)
+        out.push_u16_le(r.flags)
+        out.push_u16_le(r.method)
+        out.push_u16_le(0u16)
+        out.push_u16_le(0u16)
+        out.push_u32_le(r.crc)
+        out.push_u32_le(r.comp_size)
+        out.push_u32_le(r.uncomp_size)
+        out.push_u16_le(r.name_bytes.len().to_u16())
+        out.push_u16_le(r.extra.len().to_u16())
+        out.push_u16_le(0u16)
+        out.push_u16_le(0u16)
+        out.push_u16_le(0u16)
+        out.push_u32_le(r.ext_attrs)
+        out.push_u32_le(r.lfh_offset)
+        out.push_bytes(r.name_bytes.view_of())
+        if !r.extra.is_empty() {
+            out.push_bytes(r.extra.view_of())
+        }
+    }
+    let cd_size = out.len().to_u32() - cd_offset
+    let count = recs.len().to_u16()
+
+    out.push_u32_le(0x06054B50u32)
+    out.push_u16_le(0u16)
+    out.push_u16_le(0u16)
+    out.push_u16_le(count)
+    out.push_u16_le(count)
+    out.push_u32_le(cd_size)
+    out.push_u32_le(cd_offset)
+    out.push_u16_le(0u16)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn wimp_test_server(work_dir: str, world_dir: str) -> ServerState {
+    let cfg = ServerConfig.default()
+    cfg.work_dir = xb_api.own_str(work_dir)
+    cfg.world_dir = .Some(xb_api.own_str(world_dir))
+    ServerState.minimal(move cfg)
+}
+
+priv fn wimp_test_bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0u64..a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    true
+}
+
+test "zm_is_valid_region_filename accepts canonical coordinates only" {
+    assert zm_is_valid_region_filename("r.0.0.mca")
+    assert zm_is_valid_region_filename("r.-1.12.mca")
+    assert zm_is_valid_region_filename("r.-2.-3.mca")
+    assert !zm_is_valid_region_filename("r.00.0.mca")
+    assert !zm_is_valid_region_filename("r.-0.0.mca")
+    assert !zm_is_valid_region_filename("r.+1.0.mca")
+    assert !zm_is_valid_region_filename("r.0.0.0.mca")
+    assert !zm_is_valid_region_filename("r.0.0.mca.bak")
+    assert !zm_is_valid_region_filename("region.mca")
+    assert !zm_is_valid_region_filename("r..0.mca")
+}
+
+test "world_import strips DIM1, supports flat region layout, and skips non-region entries" {
+    provide { std.sys.MemFs } {
+        let srv = wimp_test_server("/wimp_srv", "/wimp_srv/world")
+        std.sys.Fs.make_dir_all("/wimp_srv/plugins/sample_plugin/maps")?
+        let r00 = std.bytes.of_str("region-zero-zero-payload")
+        let r_neg = std.bytes.of_str("region-neg-one-zero-payload")
+        let specs: Vec<WimpTestZipSpec> = [
+            wimp_test_spec("DIM1/region/r.0.0.mca", r00.clone(), true),
+            wimp_test_spec("DIM1/region/r.-1.0.mca", r_neg.clone(), false),
+            wimp_test_spec("DIM1/data/chunks.dat", std.bytes.of_str("skip-data"), true),
+            wimp_test_spec("DIM1/entities/r.0.0.mca", std.bytes.of_str("skip-ent"), true),
+            wimp_test_spec("DIM1/poi/r.0.0.mca", std.bytes.of_str("skip-poi"), true),
+            wimp_test_spec("level.dat", std.bytes.of_str("skip-root"), false),
+        ]
+        std.sys.Fs.write("/wimp_srv/plugins/sample_plugin/maps/dim1.zip", wimp_test_build_zip(specs))?
+
+        let res = world_import(mut srv, "sample_plugin", "minecraft:sample_world", "maps/dim1.zip")
+        assert res is .Ok(count) && count == 2u64
+        let out00 = std.sys.Fs.read("/wimp_srv/world/dimensions/minecraft/sample_world/region/r.0.0.mca")?
+        let out_neg = std.sys.Fs.read("/wimp_srv/world/dimensions/minecraft/sample_world/region/r.-1.0.mca")?
+        assert wimp_test_bytes_eq(out00.view_of(), r00.view_of())
+        assert wimp_test_bytes_eq(out_neg.view_of(), r_neg.view_of())
+        assert !(std.sys.Fs.exists("/wimp_srv/world/dimensions/minecraft/sample_world/DIM1")?)
+        assert !(std.sys.Fs.exists("/wimp_srv/world/dimensions/minecraft/sample_world/data")?)
+        assert !(std.sys.Fs.exists("/wimp_srv/world/dimensions/minecraft/sample_world/entities")?)
+        assert !(std.sys.Fs.exists("/wimp_srv/world/dimensions/minecraft/sample_world/level.dat")?)
+
+        let flat_data = std.bytes.of_str("flat-region-payload")
+        let flat_specs: Vec<WimpTestZipSpec> = [
+            wimp_test_spec("region/r.1.2.mca", flat_data.clone(), true),
+        ]
+        std.sys.Fs.write("/wimp_srv/plugins/sample_plugin/maps/flat.zip", wimp_test_build_zip(flat_specs))?
+        let flat_res = world_import(mut srv, "sample_plugin", "flat_arena", "maps/flat.zip")
+        assert flat_res is .Ok(fc) && fc == 1u64
+        let flat_out = std.sys.Fs.read("/wimp_srv/world/dimensions/minecraft/flat_arena/region/r.1.2.mca")?
+        assert wimp_test_bytes_eq(flat_out.view_of(), flat_data.view_of())
+    }
+}
+
+test "world_import rejects traversal, symlinks, encrypted flags, zip64, duplicates, and bad paths" {
+    provide { std.sys.MemFs } {
+        let srv = wimp_test_server("/wimp_sec", "/wimp_sec/world")
+        std.sys.Fs.make_dir_all("/wimp_sec/plugins/sample_plugin")?
+        std.sys.Fs.make_dir_all("/wimp_sec/outside")?
+        let good = std.bytes.of_str("good-mca-bytes")
+
+        // Traversal inside zip
+        std.sys.Fs.write(
+            "/wimp_sec/plugins/sample_plugin/trav.zip",
+            wimp_test_build_zip([
+                wimp_test_spec("DIM1/region/r.0.0.mca", good.clone(), false),
+                wimp_test_spec("../escape.mca", good.clone(), false),
+            ]),
+        )?
+        assert world_import(mut srv, "sample_plugin", "arena_bad", "trav.zip").is_err()
+        assert !(std.sys.Fs.exists("/wimp_sec/world/dimensions/minecraft/arena_bad/region")?)
+
+        // Symlink entry inside zip
+        let sym_spec = wimp_test_spec("DIM1/region/r.0.0.mca", good.clone(), false)
+        sym_spec.ext_attrs = 0xA1FF0000u32
+        std.sys.Fs.write("/wimp_sec/plugins/sample_plugin/sym_entry.zip", wimp_test_build_zip([move sym_spec]))?
+        assert world_import(mut srv, "sample_plugin", "arena_bad", "sym_entry.zip").is_err()
+
+        // Encrypted entry flag
+        let enc_spec = wimp_test_spec("DIM1/region/r.0.0.mca", good.clone(), false)
+        enc_spec.flags = 0x0001u16
+        std.sys.Fs.write("/wimp_sec/plugins/sample_plugin/enc.zip", wimp_test_build_zip([move enc_spec]))?
+        assert world_import(mut srv, "sample_plugin", "arena_bad", "enc.zip").is_err()
+
+        // ZIP64 extra field
+        let z64_spec = wimp_test_spec("DIM1/region/r.0.0.mca", good.clone(), false)
+        z64_spec.extra = [0x01u8, 0x00u8, 0x00u8, 0x00u8]
+        std.sys.Fs.write("/wimp_sec/plugins/sample_plugin/z64.zip", wimp_test_build_zip([move z64_spec]))?
+        assert world_import(mut srv, "sample_plugin", "arena_bad", "z64.zip").is_err()
+
+        // Duplicate leaf across DIM1/region and region
+        std.sys.Fs.write(
+            "/wimp_sec/plugins/sample_plugin/dup.zip",
+            wimp_test_build_zip([
+                wimp_test_spec("DIM1/region/r.0.0.mca", good.clone(), false),
+                wimp_test_spec("region/r.0.0.mca", good.clone(), false),
+            ]),
+        )?
+        assert world_import(mut srv, "sample_plugin", "arena_bad", "dup.zip").is_err()
+
+        // Overlapping local header offsets
+        let ov_second = wimp_test_spec("DIM1/region/r.0.1.mca", good.clone(), false)
+        ov_second.override_lfh_offset = .Some(0u32)
+        std.sys.Fs.write(
+            "/wimp_sec/plugins/sample_plugin/overlap.zip",
+            wimp_test_build_zip([
+                wimp_test_spec("DIM1/region/r.0.0.mca", good.clone(), false),
+                move ov_second,
+            ]),
+        )?
+        assert world_import(mut srv, "sample_plugin", "arena_bad", "overlap.zip").is_err()
+
+        // Zero region members
+        std.sys.Fs.write(
+            "/wimp_sec/plugins/sample_plugin/empty.zip",
+            wimp_test_build_zip([wimp_test_spec("level.dat", good.clone(), false)]),
+        )?
+        assert world_import(mut srv, "sample_plugin", "arena_bad", "empty.zip").is_err()
+
+        // Path traversal in arguments & non-zip extension
+        std.sys.Fs.write("/wimp_sec/outside/secret.zip", wimp_test_build_zip([wimp_test_spec("region/r.0.0.mca", good.clone(), false)]))?
+        std.sys.Fs.write("/wimp_sec/plugins/sample_plugin/notes.txt", std.bytes.of_str("nope"))?
+        assert world_import(mut srv, "sample_plugin", "arena_bad", "../../outside/secret.zip").is_err()
+        assert world_import(mut srv, "sample_plugin", "arena_bad", "/wimp_sec/outside/secret.zip").is_err()
+        assert world_import(mut srv, "sample_plugin", "arena_bad", "notes.txt").is_err()
+        assert world_import(mut srv, "../bad", "arena_bad", "empty.zip").is_err()
+        assert world_import(mut srv, "sample_plugin", "", "empty.zip").is_err()
+        assert world_import(mut srv, "sample_plugin", "../escape", "empty.zip").is_err()
+        assert world_import(mut srv, "sample_plugin", "other_ns:arena", "empty.zip").is_err()
+
+        // On-disk symlink archive rejected
+        std.sys.Fs.symlink("/wimp_sec/outside/secret.zip", "/wimp_sec/plugins/sample_plugin/link.zip")?
+        assert world_import(mut srv, "sample_plugin", "arena_bad", "link.zip").is_err()
+
+        // On-disk symlink destination rejected
+        std.sys.Fs.make_dir_all("/wimp_sec/world/dimensions/minecraft")?
+        std.sys.Fs.symlink("/wimp_sec/outside", "/wimp_sec/world/dimensions/minecraft/linked_world")?
+        std.sys.Fs.write("/wimp_sec/plugins/sample_plugin/ok.zip", wimp_test_build_zip([wimp_test_spec("region/r.0.0.mca", good, false)]))?
+        assert world_import(mut srv, "sample_plugin", "linked_world", "ok.zip").is_err()
+    }
+}
+
+test "world_import preserves existing regions on CRC failure and replaces atomically on success" {
+    provide { std.sys.MemFs } {
+        let srv = wimp_test_server("/wimp_atom", "/wimp_atom/world")
+        std.sys.Fs.make_dir_all("/wimp_atom/plugins/sample_plugin")?
+        let reg_dir = "/wimp_atom/world/dimensions/minecraft/arena_live/region"
+        std.sys.Fs.make_dir_all(reg_dir)?
+        let old00 = std.bytes.of_str("old-r00")
+        let untouched = std.bytes.of_str("keep-r55")
+        std.sys.Fs.write("$reg_dir/r.0.0.mca", old00.clone())?
+        std.sys.Fs.write("$reg_dir/r.5.5.mca", untouched.clone())?
+
+        let bad_second = wimp_test_spec("DIM1/region/r.1.0.mca", std.bytes.of_str("bad-crc"), true)
+        bad_second.corrupt_crc = true
+        std.sys.Fs.write(
+            "/wimp_atom/plugins/sample_plugin/partial.zip",
+            wimp_test_build_zip([
+                wimp_test_spec("DIM1/region/r.0.0.mca", std.bytes.of_str("new-r00"), true),
+                move bad_second,
+            ]),
+        )?
+        assert world_import(mut srv, "sample_plugin", "arena_live", "partial.zip").is_err()
+        assert wimp_test_bytes_eq(std.sys.Fs.read("$reg_dir/r.0.0.mca")?.view_of(), old00.view_of())
+        assert wimp_test_bytes_eq(std.sys.Fs.read("$reg_dir/r.5.5.mca")?.view_of(), untouched.view_of())
+        assert !(std.sys.Fs.exists("$reg_dir/r.1.0.mca")?)
+
+        let new00 = std.bytes.of_str("committed-r00")
+        std.sys.Fs.write(
+            "/wimp_atom/plugins/sample_plugin/full.zip",
+            wimp_test_build_zip([
+                wimp_test_spec("DIM1/region/r.0.0.mca", new00.clone(), true),
+            ]),
+        )?
+        let ok_res = world_import(mut srv, "sample_plugin", "arena_live", "full.zip")
+        assert ok_res is .Ok(c) && c == 1u64
+        assert wimp_test_bytes_eq(std.sys.Fs.read("$reg_dir/r.0.0.mca")?.view_of(), new00.view_of())
+        assert wimp_test_bytes_eq(std.sys.Fs.read("$reg_dir/r.5.5.mca")?.view_of(), untouched.view_of())
+    }
+}
+
+test "wimp_remove_quiet ignores NotFound and refuses non-regular cleanup targets" {
+    provide { std.sys.MemFs } {
+        let base = "/wimp_cleanup_test"
+        std.sys.Fs.make_dir_all("$base/nonempty_dir")?
+        let keep = std.bytes.of_str("keep-original")
+        std.sys.Fs.write("$base/nonempty_dir/keep.txt", keep.clone())?
+        std.sys.Fs.write("$base/regular.mca", keep.clone())?
+        std.sys.Fs.symlink("$base/regular.mca", "$base/linked.mca")?
+        std.sys.Fs.symlink("$base/nonempty_dir", "$base/linked_dir")?
+
+        assert wimp_remove_file_quiet("$base/missing.mca").is_ok()
+        assert wimp_remove_tree_quiet("$base/missing_dir").is_ok()
+
+        assert wimp_remove_file_quiet("$base/nonempty_dir").is_err()
+        assert wimp_remove_file_quiet("$base/linked.mca").is_err()
+        assert wimp_remove_tree_quiet("$base/regular.mca").is_err()
+        let err = wimp_cleanup_stage_err("decode failed", "$base/linked_dir")
+        assert err.contains("decode failed")
+        assert err.contains("refusing to remove symlink")
+
+        assert wimp_test_bytes_eq(std.sys.Fs.read("$base/nonempty_dir/keep.txt")?.view_of(), keep.view_of())
+        assert wimp_test_bytes_eq(std.sys.Fs.read("$base/regular.mca")?.view_of(), keep.view_of())
+        assert std.sys.Fs.exists("$base/linked.mca")?
+        assert std.sys.Fs.exists("$base/linked_dir")?
+
+        assert wimp_remove_file_quiet("$base/regular.mca").is_ok()
+        assert !(std.sys.Fs.exists("$base/regular.mca")?)
+        assert wimp_remove_tree_quiet("$base/nonempty_dir").is_ok()
+        assert !(std.sys.Fs.exists("$base/nonempty_dir")?)
+    }
+}
+
+test "wimp_commit_staged_region rolls back partial install without deleting originals" {
+    provide { std.sys.MemFs } {
+        let dim_dir = "/wimp_rb/world/dimensions/minecraft/arena"
+        let region_dir = "$dim_dir/region"
+        let stage_dir = "$dim_dir/.region.xb-stage-rb"
+        std.sys.Fs.make_dir_all(region_dir)?
+        std.sys.Fs.make_dir_all(stage_dir)?
+        let orig00 = std.bytes.of_str("orig-00")
+        let orig10 = std.bytes.of_str("orig-10")
+        let untouched = std.bytes.of_str("untouched-55")
+        std.sys.Fs.write("$region_dir/r.0.0.mca", orig00.clone())?
+        std.sys.Fs.write("$region_dir/r.1.0.mca", orig10.clone())?
+        std.sys.Fs.write("$region_dir/r.5.5.mca", untouched.clone())?
+        // Stage r.0.0.mca (overwrite) and r.2.0.mca (new), omit r.1.0.mca so install fails midway.
+        std.sys.Fs.write("$stage_dir/r.0.0.mca", std.bytes.of_str("new-00"))?
+        std.sys.Fs.write("$stage_dir/r.2.0.mca", std.bytes.of_str("new-20"))?
+
+        let leaves: Vec<str> = ["r.0.0.mca", "r.2.0.mca", "r.1.0.mca"]
+        let srv = wimp_test_server("/wimp_rb", "/wimp_rb/world")
+        let res = wimp_commit_staged_region(
+            mut srv,
+            dim_dir,
+            stage_dir,
+            region_dir,
+            leaves.view_of(),
+            std.path.host_flavor(),
+        )
+        assert res.is_err()
+        assert wimp_test_bytes_eq(std.sys.Fs.read("$region_dir/r.0.0.mca")?.view_of(), orig00.view_of())
+        assert wimp_test_bytes_eq(std.sys.Fs.read("$region_dir/r.1.0.mca")?.view_of(), orig10.view_of())
+        assert wimp_test_bytes_eq(std.sys.Fs.read("$region_dir/r.5.5.mca")?.view_of(), untouched.view_of())
+        assert !(std.sys.Fs.exists("$region_dir/r.2.0.mca")?)
+        assert !(std.sys.Fs.exists(stage_dir)?)
+    }
+}
+
+test "wimp_rollback_region_commit preserves backup on failed restore and cleans stage" {
+    provide { std.sys.MemFs } {
+        let dim_dir = "/wimp_rb_fail/world/dimensions/minecraft/arena"
+        let region_dir = "$dim_dir/region"
+        let stage_dir = "$dim_dir/.region.xb-stage-fail"
+        let backup_dir = "$dim_dir/.region.xb-bak-fail"
+        std.sys.Fs.make_dir_all("$region_dir/r.0.0.mca")?
+        std.sys.Fs.make_dir_all(stage_dir)?
+        std.sys.Fs.make_dir_all(backup_dir)?
+        let orig00 = std.bytes.of_str("orig-00")
+        let blocker = std.bytes.of_str("keep-blocker")
+        std.sys.Fs.write("$backup_dir/r.0.0.mca", orig00.clone())?
+        std.sys.Fs.write("$region_dir/r.0.0.mca/blocker.txt", blocker.clone())?
+        std.sys.Fs.write("$stage_dir/r.1.0.mca", std.bytes.of_str("staged-10"))?
+
+        let empty_installed: Vec<str> = []
+        let empty_stats: Vec<std.sys.Stat> = []
+        let backed_up: Vec<str> = ["r.0.0.mca"]
+        let msg = wimp_rollback_region_commit(
+            "root install failure",
+            stage_dir,
+            backup_dir,
+            region_dir,
+            empty_installed.view_of(),
+            empty_stats.view_of(),
+            backed_up.view_of(),
+            std.path.host_flavor(),
+        )
+        assert msg.contains("root install failure")
+        assert msg.contains("restore region file")
+        assert msg.contains("backup preserved")
+        assert wimp_test_bytes_eq(std.sys.Fs.read("$backup_dir/r.0.0.mca")?.view_of(), orig00.view_of())
+        assert wimp_test_bytes_eq(std.sys.Fs.read("$region_dir/r.0.0.mca/blocker.txt")?.view_of(), blocker.view_of())
+        assert !(std.sys.Fs.exists(stage_dir)?)
+    }
+}
+
+test "plugin_index_resources loads allowlisted metadata, pairs pve sidecars, purges stale cache, and stays clean" {
+    provide { std.sys.MemFs } {
+        let srv = wimp_test_server("/pai_srv", "/pai_srv/world")
+        let pdir = "/pai_srv/plugins/sample_plugin"
+        std.sys.Fs.make_dir_all("$pdir/pve")?
+        std.sys.Fs.write("$pdir/config.yml", std.bytes.of_str("mode: sample\n"))?
+        std.sys.Fs.write("$pdir/config.toml", std.bytes.of_str("enabled = true\n"))?
+        std.sys.Fs.write("$pdir/config.json", std.bytes.of_str("{\"ok\":true}"))?
+        std.sys.Fs.write("$pdir/arena_bank.json", std.bytes.of_str("{\"arenas\":[\"a1\"]}"))?
+        std.sys.Fs.write("$pdir/secret.env", std.bytes.of_str("TOKEN=hidden"))?
+        std.sys.Fs.write("$pdir/bundle.zip", std.bytes.of_str("PK-skip"))?
+
+        // Paired sidecars including @2 variant; unpaired json and symlinked json must be excluded.
+        std.sys.Fs.write("$pdir/pve/layout_one.json", std.bytes.of_str("{\"id\":\"layout_one\"}"))?
+        std.sys.Fs.write("$pdir/pve/layout_one.schem", std.bytes.of_str("schem-bytes"))?
+    let revision = "layout_one@2"
+        std.sys.Fs.write("$pdir/pve/${revision}.json", std.bytes.of_str("{\"id\":\"layout_one@2\"}"))?
+        std.sys.Fs.write("$pdir/pve/${revision}.schem", std.bytes.of_str("schem-bytes-2"))?
+        std.sys.Fs.write("$pdir/pve/orphan.json", std.bytes.of_str("{\"orphan\":true}"))?
+        std.sys.Fs.write("$pdir/pve/bad_json.json", std.bytes.of_str("{broken"))?
+        std.sys.Fs.write("$pdir/pve/bad_json.schem", std.bytes.of_str("schem-bytes-3"))?
+        std.sys.Fs.symlink("$pdir/secret.env", "$pdir/pve/linked.json")?
+        std.sys.Fs.write("$pdir/pve/linked.schem", std.bytes.of_str("schem-bytes-4"))?
+
+        // Seed existing non-asset persisted key and stale asset key.
+        let seeded: Map<str, str> = Map.new()
+        seeded.insert("user.keep", "v1")
+        seeded.insert("host.asset.old.json", "{\"stale\":true}")
+        srv.hot_plugins.preload_plugin_data("sample_plugin", move seeded)
+
+        plugin_index_resources(mut srv, "sample_plugin")
+        assert srv.hot_plugins.dirty_persisted_plugins.is_empty()
+        let .Some(store) = srv.hot_plugins.persisted_store.get_view("sample_plugin") else {
+            assert false
+            return
+        }
+        assert store.lookup("user.keep") == .Some("v1")
+        assert store.lookup("host.asset.old.json") == .None
+        assert store.lookup("host.asset.secret.env") == .None
+        assert store.lookup("host.asset.bundle.zip") == .None
+        assert store.lookup("host.asset.config.yml") == .Some("mode: sample\n")
+        assert store.lookup("host.asset.config.toml") == .Some("enabled = true\n")
+        assert store.lookup("host.asset.config.json") == .Some("{\"ok\":true}")
+        assert store.lookup("host.asset.arena_bank.json") == .Some("{\"arenas\":[\"a1\"]}")
+        assert store.lookup("host.asset.pve.index") == .Some("layout_one\nlayout_one@2")
+        assert store.lookup("host.asset.pve.layout_one.json") == .Some("{\"id\":\"layout_one\"}")
+        assert store.lookup("host.asset.pve.${revision}.json") == .Some("{\"id\":\"layout_one@2\"}")
+        assert store.lookup("host.asset.pve.orphan.json") == .None
+        assert store.lookup("host.asset.pve.bad_json.json") == .None
+        assert store.lookup("host.asset.pve.linked.json") == .None
+
+        // Remove arena_bank.json and pve/layout_one.schem -> stale entries must be purged.
+        std.sys.Fs.remove("$pdir/arena_bank.json")?
+        std.sys.Fs.remove("$pdir/pve/layout_one.schem")?
+        plugin_index_resources(mut srv, "sample_plugin")
+        assert srv.hot_plugins.dirty_persisted_plugins.is_empty()
+        let .Some(store2) = srv.hot_plugins.persisted_store.get_view("sample_plugin") else {
+            assert false
+            return
+        }
+        assert store2.lookup("user.keep") == .Some("v1")
+        assert store2.lookup("host.asset.arena_bank.json") == .None
+        assert store2.lookup("host.asset.pve.index") == .Some("layout_one@2")
+        assert store2.lookup("host.asset.pve.layout_one.json") == .None
+        assert store2.lookup("host.asset.pve.${revision}.json") == .Some("{\"id\":\"layout_one@2\"}")
+    }
+}
+
+priv fn wimp_test_write_region_bytes(
+    stage_dir: str,
+    pos: xb_math.ChunkPos,
+    state_id: u32,
+) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    xb_anvil.ensure_dir_all(stage_dir) catch {
+        err => {
+            let _ = err
+            return .None
+        },
+    }
+    let col = xb_world_core.ChunkColumn.empty(pos, -64, 24, 0u32)
+    let _ = col.set_block(4u64, 64, 4u64, state_id)
+    let root = xb_anvil.encode_chunk_nbt(
+        col,
+        .None,
+        0i64,
+        0i64,
+        xb_anvil.DEFAULT_CHUNK_STATUS,
+        [],
+        .None,
+        [],
+    )
+    let wrote = match pb_write_region_nbt_batch(stage_dir, [(pos, move root)], 1u32) {
+        .Ok(n) => n == 1u64,
+        .Err(_) => false,
+    }
+    if !wrote {
+        return .None
+    }
+    let (rx, rz) = xb_anvil.region_coords(pos)
+    let path = xb_anvil.region_file_path(stage_dir, rx, rz)
+    try {
+        .Some(xb_anvil.read_file_bytes(path)?)
+    } catch {
+        err => {
+            let _ = err
+            .None
+        },
+    }
+}
+
+test "world_import imports negative-coord Anvil regions and cold-bootstraps managed world" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    wimp_test_negative_regions(hub_lay) catch { std.sys.IoError { .. } => { assert false } }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+priv fn wimp_test_negative_regions(
+    hub_lay: std.sync.Shared<std.sync.Mutex<xb_net.LoopbackHub>>,
+) fails { std.sys.IoError } {
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let dir = "/wimp_cold/world"
+        let srv = wimp_test_server("/wimp_cold", dir)
+        let store = xb_anvil.AnvilWorldStore.open(dir) catch {
+            err => {
+                let _ = err
+                assert false
+                return
+            },
+        }
+        srv.anvil = .Some(move store)
+        let neg_cpos = xb_math.ChunkPos.new(-1, -1)
+        let pos_cpos = xb_math.ChunkPos.new(0, 0)
+        let .Some(neg_mca) = wimp_test_write_region_bytes("/wimp_cold/stage_src", neg_cpos, 5u32) else {
+            assert false
+            return
+        }
+        let .Some(pos_mca) = wimp_test_write_region_bytes("/wimp_cold/stage_src", pos_cpos, 7u32) else {
+            assert false
+            return
+        }
+        std.sys.Fs.make_dir_all("/wimp_cold/plugins/sample_plugin/maps")?
+        let specs: Vec<WimpTestZipSpec> = [
+            wimp_test_spec("DIM1/region/r.-1.-1.mca", neg_mca, true),
+            wimp_test_spec("DIM1/region/r.0.0.mca", pos_mca, true),
+        ]
+        std.sys.Fs.write("/wimp_cold/plugins/sample_plugin/maps/cold.zip", wimp_test_build_zip(specs))?
+
+        assert managed_create(mut srv, "Cold_Arena", "normal", "void", 77i64)
+        world_edit_queue(mut srv, "sample_plugin", .Import {
+            world: "missing_arena",
+            relative_path: "maps/cold.zip",
+        })
+        world_edit_queue(mut srv, "sample_plugin", .Import {
+            world: "minecraft:Cold_Arena",
+            relative_path: "maps/cold.zip",
+        })
+        world_edit_flush(mut srv)
+        assert srv.world_edits.failed_ops == 1u64
+        assert srv.world_edits.completed_ops == 1u64
+        assert !(std.sys.Fs.exists("/wimp_cold/world/dimensions/minecraft/missing_arena/region")?)
+        assert std.sys.Fs.exists("/wimp_cold/world/dimensions/minecraft/cold_arena/region/r.-1.-1.mca")?
+        assert std.sys.Fs.exists("/wimp_cold/world/dimensions/minecraft/cold_arena/region/r.0.0.mca")?
+        assert ms_save_managed_metadata(mut srv).is_ok()
+
+        let srv2 = wimp_test_server("/wimp_cold", dir)
+        let store2 = xb_anvil.AnvilWorldStore.open(dir) catch {
+            err => {
+                let _ = err
+                assert false
+                return
+            },
+        }
+        srv2.anvil = .Some(move store2)
+        ms_load_managed_metadata(mut srv2)
+        let .Some(.Custom(code)) = managed_resolve(srv2, "cold_arena") else {
+            assert false
+            return
+        }
+        assert ms_load_custom_chunk_from_region(mut srv2, code, neg_cpos)
+        assert ms_load_custom_chunk_from_region(mut srv2, code, pos_cpos)
+        assert dim_get_block(srv2, code, xb_math.BlockPos.new(-12, 64, -12)) == 5u32
+        assert dim_get_block(srv2, code, xb_math.BlockPos.new(4, 64, 4)) == 7u32
+        assert !srv2.world.contains_chunk(neg_cpos)
+        assert !srv2.world.contains_chunk(pos_cpos)
+        if srv2.stage10.managed.get_view(code) is .Some(lvl) {
+            if lvl.world.chunks.get_view(neg_cpos.pack_long()) is .Some(col_neg) {
+                assert !col_neg.dirty
+            } else {
+                assert false
+            }
+            if lvl.world.chunks.get_view(pos_cpos.pack_long()) is .Some(col_pos) {
+                assert !col_pos.dirty
+            } else {
+                assert false
+            }
+        } else {
+            assert false
+        }
+    }
+}

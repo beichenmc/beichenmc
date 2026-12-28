@@ -1,0 +1,459 @@
+/// Independent unit tests for owner-scoped timed creative leases in `mode_windows.blood`.
+namespace xb_server
+
+priv fn mw_test_server() -> ServerState {
+    let cfg = ServerConfig.default()
+    cfg.compression_threshold = -1
+    ServerState.minimal(move cfg)
+}
+
+priv fn mw_test_add_player(
+    mut srv: ServerState,
+    hub: std.sync.Shared<std.sync.Mutex<xb_net.LoopbackHub>>,
+    name: str,
+    mode: xb_player.GameMode,
+    flying: bool,
+) -> xb_net.ConnId {
+    let conn = xb_net.client_connect(hub, "127.0.0.1:46000")
+    let s = Session.new(conn, "127.0.0.1:46000")
+    s.phase = .Play
+    s.entity_id = srv.next_entity_id
+    srv.next_entity_id += 1
+    s.uuid = xb_proto.Uuid.offline_player(name)
+    s.name = name.clone()
+    s.loaded = true
+    s.vitals.gamemode = mode
+    s.flying = flying
+    let _ = srv.play_conns.insert(conn.raw)
+    srv.sessions.insert(conn.raw, move s)
+    conn
+}
+
+priv fn mw_test_drain(
+    hub: std.sync.Shared<std.sync.Mutex<xb_net.LoopbackHub>>,
+    id: xb_net.ConnId,
+) -> Vec<i32> {
+    let ids: Vec<i32> = []
+    loop {
+        let .Some(frame) = xb_net.client_recv_frame(hub, id) else { break }
+        let pid: i32 = try {
+            let r = xb_proto.PacketReader.new(frame.view_of())
+            r.read_varint()?
+        } catch {
+            err => {
+                let _ = err
+                -1i32
+            },
+        }
+        ids.push(pid)
+    }
+    ids
+}
+
+// A transition sends abilities twice to its subject, bracketing the tab update
+// and mode event. Other viewers get only the tab update among these effects.
+priv fn mw_test_transition(
+    hub: std.sync.Shared<std.sync.Mutex<xb_net.LoopbackHub>>,
+    viewer: xb_net.ConnId,
+    subject: xb_proto.Uuid,
+    mode: xb_player.GameMode,
+    self_flight: Option<bool>,
+) -> bool fails { xb_proto.ProtoError } {
+    let step = 0u64
+    loop {
+        let .Some(frame) = xb_net.client_recv_frame(hub, viewer) else { break }
+        let (pid, r) = read_pkt_id(frame.view_of())?
+        if pid == xb_proto.PLAY_CB_PLAYER_ABILITIES {
+            let .Some(flying) = self_flight else { return false }
+            let abilities = xb_proto.PlayerAbilities.decode(mut r)?
+            let privileged = mode == .Creative || mode == .Spectator
+            if (step != 0 && step != 3) || abilities.flying != flying
+                || abilities.can_fly != privileged
+                || abilities.invulnerable != privileged
+                || abilities.instabuild != (mode == .Creative) {
+                return false
+            }
+        } else if pid == xb_proto.PLAY_CB_PLAYER_INFO_UPDATE {
+            let info = xb_proto.PlayerInfoUpdate.decode(mut r)?
+            if (info.actions_mask & xb_proto.PI_UPDATE_GAME_MODE) == 0 { continue }
+            let expected_step = if self_flight.is_some() { 1u64 } else { 0u64 }
+            if step != expected_step || info.entries.len() != 1
+                || info.entries[0].profile_id != subject
+                || info.entries[0].game_mode != mode.to_wire_u8().to_i32() {
+                return false
+            }
+        } else if pid == xb_proto.PLAY_CB_GAME_EVENT {
+            let event = xb_proto.GameEvent.decode(mut r)?
+            if event.event != 3u8 { continue }
+            if self_flight.is_none() || step != 2 || event.param != mode.to_wire_u8().to_f32() {
+                return false
+            }
+        } else {
+            continue
+        }
+        step += 1
+    }
+    if self_flight.is_some() { step == 4 } else { step == 1 }
+}
+
+priv fn mw_test_mode(srv: ServerState, cid: u64) -> Option<xb_player.GameMode> {
+    match srv.sessions.get_view(cid) {
+        .Some(s) => .Some(s.vitals.gamemode),
+        .None => .None,
+    }
+}
+
+priv fn mw_test_flying(srv: ServerState, cid: u64) -> Option<bool> {
+    match srv.sessions.get_view(cid) {
+        .Some(s) => .Some(s.flying),
+        .None => .None,
+    }
+}
+
+priv fn mw_test_saved(srv: ServerState, cid: u64) -> Option<xb_player.GameMode> {
+    match srv.sessions.get_view(cid) {
+        .Some(s) => .Some(mode_window_saved_mode(srv, s)),
+        .None => .None,
+    }
+}
+
+test "mode_windows timed grant captures prior mode, persists saved mode, and expires cleanly" {
+    mw_test_timed_grant(210.0, true)
+}
+
+test "mode_windows grounded spectator lands during creative grant and resumes flight on expiry" {
+    mw_test_timed_grant(65.0, false)
+}
+
+priv fn mw_test_timed_grant(feet_y: f64, creative_flight: bool) {
+    let srv = mw_test_server()
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let lay = hub.share()
+    provide { xb_net.NetTransport.Loopback(lay) } {
+      try {
+        let alice = mw_test_add_player(mut srv, hub, "Alice", .Survival, false)
+        let bob = mw_test_add_player(mut srv, hub, "Bob", .Spectator, true)
+        // Spectator → Creative checks collision below the feet, not just s.flying.
+        let floor = xb_math.BlockPos.new(0, 64, 0)
+        ensure_chunk_loaded_no_fs(mut srv, floor.chunk_pos())
+        let _ = srv.world.set_block(floor, srv.stage6.blocks.ids.stone)
+        if srv.sessions.remove(bob.raw) is .Some(s) {
+            s.x = 0.5
+            s.y = feet_y
+            s.z = 0.5
+            s.on_ground = feet_y == 65.0
+            assert gm_is_in_range_of_ground(srv, s) == s.on_ground
+            srv.sessions.insert(bob.raw, move s)
+        } else {
+            assert false
+        }
+        let alice_uuid = xb_proto.Uuid.offline_player("Alice")
+        let bob_uuid = xb_proto.Uuid.offline_player("Bob")
+        srv.tick = 10u64
+
+        mode_window_action(mut srv, "owner_a", alice.raw, 20u64, [])
+        assert mw_test_transition(hub, alice, alice_uuid, .Creative, .Some(false))?
+        assert mw_test_transition(hub, bob, alice_uuid, .Creative, .None)?
+        mode_window_action(mut srv, "owner_a", bob.raw, 10u64, [])
+        assert mw_test_mode(srv, alice.raw) == .Some(.Creative)
+        assert mw_test_saved(srv, alice.raw) == .Some(.Survival)
+        assert mw_test_mode(srv, bob.raw) == .Some(.Creative)
+        assert mw_test_saved(srv, bob.raw) == .Some(.Spectator)
+
+        assert mw_test_flying(srv, bob.raw) == .Some(creative_flight)
+        assert mw_test_transition(hub, bob, bob_uuid, .Creative, .Some(creative_flight))?
+        assert mw_test_transition(hub, alice, bob_uuid, .Creative, .None)?
+
+        // Bob expires and restores Spectator + flying while Alice stays Creative.
+        srv.tick = 20u64
+        mode_windows_tick(mut srv)
+        assert mw_test_mode(srv, bob.raw) == .Some(.Spectator)
+        assert mw_test_flying(srv, bob.raw) == .Some(true)
+        assert mw_test_mode(srv, alice.raw) == .Some(.Creative)
+        assert mw_test_saved(srv, alice.raw) == .Some(.Survival)
+        assert mw_test_saved(srv, bob.raw) == .Some(.Spectator)
+        assert mw_test_transition(hub, alice, bob_uuid, .Spectator, .None)?
+        assert mw_test_transition(hub, bob, bob_uuid, .Spectator, .Some(true))?
+
+        srv.tick = 29u64
+        mode_windows_tick(mut srv)
+        assert mw_test_mode(srv, alice.raw) == .Some(.Creative)
+
+        srv.tick = 30u64
+        mode_windows_tick(mut srv)
+        assert mw_test_mode(srv, alice.raw) == .Some(.Survival)
+        assert mw_test_flying(srv, alice.raw) == .Some(false)
+        assert mw_test_saved(srv, alice.raw) == .Some(.Survival)
+        assert srv.mode_windows.targets.is_empty()
+        assert srv.mode_windows.by_owner.is_empty()
+        assert mw_test_transition(hub, alice, alice_uuid, .Survival, .Some(false))?
+        assert mw_test_transition(hub, bob, alice_uuid, .Survival, .None)?
+      } catch {
+          err => {
+              let _ = err
+              assert false
+          },
+      }
+    }
+    std.sync.Shared.release_mutex(move lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "mode_windows overlapping owners preserve prior mode, renew idempotently, and isolate revokes" {
+    let srv = mw_test_server()
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let lay = hub.share()
+    provide { xb_net.NetTransport.Loopback(lay) } {
+        let alice = mw_test_add_player(mut srv, hub, "Alice", .Adventure, false)
+        let bob = mw_test_add_player(mut srv, hub, "Bob", .Survival, false)
+        let carol = mw_test_add_player(mut srv, hub, "Carol", .Survival, false)
+        srv.tick = 5u64
+
+        mode_window_action(mut srv, "owner_a", alice.raw, 30u64, [])
+        mode_window_action(mut srv, "owner_b", alice.raw, 60u64, [])
+        mode_window_action(mut srv, "owner_a", bob.raw, 60u64, [])
+        mode_window_action(mut srv, "owner_b", carol.raw, 60u64, [])
+        assert mw_test_saved(srv, alice.raw) == .Some(.Adventure)
+        let _ = mw_test_drain(hub, alice)
+        let _ = mw_test_drain(hub, bob)
+        let _ = mw_test_drain(hub, carol)
+
+        // Idempotent renew preserves prior Adventure mode and sends zero mode-change packets.
+        mode_window_action(mut srv, "owner_a", alice.raw, 15u64, [])
+        assert mw_test_saved(srv, alice.raw) == .Some(.Adventure)
+        assert mw_test_drain(hub, alice).is_empty()
+
+        // Foreign single-target revoke cannot touch owner_b's sole window on Carol.
+        mode_window_action(mut srv, "owner_a", carol.raw, 0u64, [])
+        assert mw_test_mode(srv, carol.raw) == .Some(.Creative)
+        assert mw_test_drain(hub, carol).is_empty()
+
+        // Revoking all of owner_a restores Bob, leaves Alice under owner_b, leaves Carol untouched.
+        mode_window_action(mut srv, "owner_a", 0u64, 0u64, [])
+        assert mw_test_mode(srv, bob.raw) == .Some(.Survival)
+        assert mw_test_mode(srv, alice.raw) == .Some(.Creative)
+        assert mw_test_saved(srv, alice.raw) == .Some(.Adventure)
+        assert mw_test_mode(srv, carol.raw) == .Some(.Creative)
+        assert !srv.mode_windows.by_owner.contains("owner_a")
+
+        // When owner_b expires, Alice returns to Adventure and Carol returns to Survival.
+        srv.tick = 65u64
+        mode_windows_tick(mut srv)
+        assert mw_test_mode(srv, alice.raw) == .Some(.Adventure)
+        assert mw_test_mode(srv, carol.raw) == .Some(.Survival)
+        assert srv.mode_windows.targets.is_empty()
+        assert srv.mode_windows.by_owner.is_empty()
+    }
+    std.sync.Shared.release_mutex(move lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "mode_windows finalize handles disconnected record and slot reuse without touching new occupant" {
+    let srv = mw_test_server()
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let lay = hub.share()
+    provide { xb_net.NetTransport.Loopback(lay) } {
+        let alice = mw_test_add_player(mut srv, hub, "Alice", .Survival, false)
+        let bob = mw_test_add_player(mut srv, hub, "Bob", .Spectator, true)
+        mode_window_action(mut srv, "owner_a", alice.raw, 50u64, [])
+        mode_window_action(mut srv, "owner_a", bob.raw, 50u64, [])
+
+        // Extracted disconnect for Alice restores Survival and clears flight.
+        let _ = srv.play_conns.remove(alice.raw)
+        let .Some(alice_s) = srv.sessions.remove(alice.raw) else { assert false; return }
+        alice_s.flying = true
+        mode_window_finalize(mut srv, mut alice_s)
+        assert alice_s.vitals.gamemode == .Survival
+        assert !alice_s.flying
+        assert !srv.mode_windows.targets.contains(alice.raw)
+
+        // Extracted disconnect for Bob restores Spectator and flying.
+        let _ = srv.play_conns.remove(bob.raw)
+        let .Some(bob_s) = srv.sessions.remove(bob.raw) else { assert false; return }
+        mode_window_finalize(mut srv, mut bob_s)
+        assert bob_s.vitals.gamemode == .Spectator
+        assert bob_s.flying
+        assert srv.mode_windows.targets.is_empty()
+
+        // Staff non-creative change before finalize is preserved.
+        let carol = mw_test_add_player(mut srv, hub, "Carol", .Survival, false)
+        mode_window_action(mut srv, "owner_a", carol.raw, 50u64, [])
+        let _ = srv.play_conns.remove(carol.raw)
+        let .Some(carol_s) = srv.sessions.remove(carol.raw) else { assert false; return }
+        carol_s.vitals.gamemode = .Adventure
+        carol_s.flying = false
+        mode_window_finalize(mut srv, mut carol_s)
+        assert carol_s.vitals.gamemode == .Adventure
+        assert srv.mode_windows.targets.is_empty()
+
+        // Slot reuse: stale lease UUID mismatch never exposes prior mode or touches replacement player.
+        let reused = mw_test_add_player(mut srv, hub, "OldPlayer", .Survival, false)
+        mode_window_action(mut srv, "owner_a", reused.raw, 100u64, [])
+        let _ = mw_test_drain(hub, reused)
+        if srv.sessions.remove(reused.raw) is .Some(new_occ) {
+            new_occ.uuid = xb_proto.Uuid.offline_player("NewPlayer")
+            new_occ.name = "NewPlayer"
+            new_occ.vitals.gamemode = .Creative
+            new_occ.flying = true
+            srv.sessions.insert(reused.raw, move new_occ)
+        }
+        assert mw_test_saved(srv, reused.raw) == .Some(.Creative)
+        mode_windows_tick(mut srv)
+        assert mw_test_mode(srv, reused.raw) == .Some(.Creative)
+        assert mw_test_flying(srv, reused.raw) == .Some(true)
+        assert srv.mode_windows.targets.is_empty()
+        assert mw_test_drain(hub, reused).is_empty()
+
+        // Disconnected record dropped cleanly on tick even without finalize.
+        let gone = mw_test_add_player(mut srv, hub, "Gone", .Survival, false)
+        mode_window_action(mut srv, "owner_a", gone.raw, 100u64, [])
+        let _ = srv.play_conns.remove(gone.raw)
+        let _ = srv.sessions.remove(gone.raw)
+        mode_windows_tick(mut srv)
+        assert srv.mode_windows.targets.is_empty()
+        assert srv.mode_windows.by_owner.is_empty()
+    }
+    std.sync.Shared.release_mutex(move lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "mode_windows revocation and forget_owner expire immediately without tick advance" {
+    let srv = mw_test_server()
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let lay = hub.share()
+    provide { xb_net.NetTransport.Loopback(lay) } {
+        let alice = mw_test_add_player(mut srv, hub, "Alice", .Survival, false)
+        let bob = mw_test_add_player(mut srv, hub, "Bob", .Survival, false)
+        srv.tick = 0u64
+
+        mode_window_action(mut srv, "owner_a", alice.raw, 100u64, [])
+        mode_window_action(mut srv, "owner_a", bob.raw, 100u64, [])
+        mode_window_action(mut srv, "owner_b", bob.raw, 100u64, [])
+        let _ = mw_test_drain(hub, alice)
+        let _ = mw_test_drain(hub, bob)
+
+        mode_windows_forget_owner(mut srv, "owner_a")
+        // Saved mode remains Survival until tick applies the packeted restore.
+        assert mw_test_saved(srv, alice.raw) == .Some(.Survival)
+        mode_windows_forget_owner(mut srv, "owner_a")
+
+        // Still at tick 0: tick immediately restores Alice while Bob stays under owner_b.
+        mode_windows_tick(mut srv)
+        assert mw_test_mode(srv, alice.raw) == .Some(.Survival)
+        assert mw_test_mode(srv, bob.raw) == .Some(.Creative)
+        assert mw_test_saved(srv, bob.raw) == .Some(.Survival)
+        assert !srv.mode_windows.by_owner.contains("owner_a")
+        assert srv.mode_windows.by_owner.contains("owner_b")
+
+        // Immediate scoped revoke clears owner_b on Bob.
+        mode_window_action(mut srv, "owner_b", bob.raw, 0u64, [])
+        assert mw_test_mode(srv, bob.raw) == .Some(.Survival)
+        assert srv.mode_windows.targets.is_empty()
+        assert srv.mode_windows.by_owner.is_empty()
+    }
+    std.sync.Shared.release_mutex(move lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "mode_windows handles tick jumps, overflow, staff overrides, death, and unavailable targets" {
+    let srv = mw_test_server()
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let lay = hub.share()
+    provide { xb_net.NetTransport.Loopback(lay) } {
+        let alice = mw_test_add_player(mut srv, hub, "Alice", .Survival, false)
+        let legit = mw_test_add_player(mut srv, hub, "Legit", .Creative, true)
+        let cfg_conn = xb_net.client_connect(hub, "127.0.0.1:46001")
+        let cfg_s = Session.new(cfg_conn, "127.0.0.1:46001")
+        cfg_s.phase = .Configuration
+        cfg_s.uuid = xb_proto.Uuid.offline_player("Cfg")
+        srv.sessions.insert(cfg_conn.raw, move cfg_s)
+        let dead = mw_test_add_player(mut srv, hub, "Dead", .Survival, false)
+        if srv.sessions.remove(dead.raw) is .Some(ds) {
+            ds.vitals.dead = true
+            srv.sessions.insert(dead.raw, move ds)
+        }
+        let _ = mw_test_drain(hub, legit)
+        let _ = mw_test_drain(hub, dead)
+
+        // Invalid owner, target, tick bounds, unavailable targets, and unowned creative have no effect.
+        mode_window_action(mut srv, "", alice.raw, 20u64, [])
+        mode_window_action(mut srv, "../bad", alice.raw, 20u64, [])
+        mode_window_action(mut srv, "owner_a", 0u64, 20u64, [])
+        mode_window_action(mut srv, "owner_a", alice.raw, MODE_WINDOW_MAX_TICKS + 1u64, [])
+        mode_window_action(mut srv, "owner_a", 999999u64, 20u64, [])
+        mode_window_action(mut srv, "owner_a", cfg_conn.raw, 20u64, [])
+        mode_window_action(mut srv, "owner_a", dead.raw, 20u64, [])
+        mode_window_action(mut srv, "owner_a", legit.raw, 20u64, [])
+        mode_window_action(mut srv, "owner_a", legit.raw, 0u64, [])
+        assert mw_test_mode(srv, alice.raw) == .Some(.Survival)
+        assert mw_test_mode(srv, legit.raw) == .Some(.Creative)
+        assert mw_test_flying(srv, legit.raw) == .Some(true)
+        assert mw_test_mode(srv, dead.raw) == .Some(.Survival)
+        assert srv.mode_windows.targets.is_empty()
+        assert mw_test_drain(hub, legit).is_empty()
+        assert mw_test_drain(hub, dead).is_empty()
+
+        // Invalid over-cap renewal does not extend an active lease.
+        srv.tick = 5u64
+        mode_window_action(mut srv, "owner_a", alice.raw, 10u64, [])
+        mode_window_action(mut srv, "owner_a", alice.raw, MODE_WINDOW_MAX_TICKS + 1u64, [])
+        srv.tick = 15u64
+        mode_windows_tick(mut srv)
+        assert mw_test_mode(srv, alice.raw) == .Some(.Survival)
+
+        // Large tick jump expires multiple owners in one pass.
+        mode_window_action(mut srv, "owner_a", alice.raw, 100u64, [])
+        mode_window_action(mut srv, "owner_b", alice.raw, 200u64, [])
+        srv.tick = 50000u64
+        mode_windows_tick(mut srv)
+        assert mw_test_mode(srv, alice.raw) == .Some(.Survival)
+        assert srv.mode_windows.targets.is_empty()
+
+        // Staff non-creative override drops the window; later staff creative is untouched.
+        mode_window_action(mut srv, "owner_a", alice.raw, 100u64, [])
+        if srv.sessions.remove(alice.raw) is .Some(as1) {
+            as1.vitals.gamemode = .Adventure
+            srv.sessions.insert(alice.raw, move as1)
+        }
+        assert mw_test_saved(srv, alice.raw) == .Some(.Adventure)
+        mode_windows_tick(mut srv)
+        assert mw_test_mode(srv, alice.raw) == .Some(.Adventure)
+        assert srv.mode_windows.targets.is_empty()
+        if srv.sessions.remove(alice.raw) is .Some(as2) {
+            as2.vitals.gamemode = .Creative
+            srv.sessions.insert(alice.raw, move as2)
+        }
+        srv.tick = 50500u64
+        mode_windows_tick(mut srv)
+        assert mw_test_mode(srv, alice.raw) == .Some(.Creative)
+
+        // Death mid-window restores prior mode on tick.
+        if srv.sessions.remove(alice.raw) is .Some(as3) {
+            as3.vitals.gamemode = .Survival
+            srv.sessions.insert(alice.raw, move as3)
+        }
+        mode_window_action(mut srv, "owner_a", alice.raw, 100u64, [])
+        if srv.sessions.remove(alice.raw) is .Some(as4) {
+            as4.vitals.dead = true
+            srv.sessions.insert(alice.raw, move as4)
+        }
+        mode_windows_tick(mut srv)
+        assert mw_test_mode(srv, alice.raw) == .Some(.Survival)
+        assert srv.mode_windows.targets.is_empty()
+
+        // Saturating expiry prevents u64 wraparound into a permanent lease.
+        if srv.sessions.remove(alice.raw) is .Some(as5) {
+            as5.vitals.dead = false
+            srv.sessions.insert(alice.raw, move as5)
+        }
+        srv.tick = std.u64.MAX - 5u64
+        mode_window_action(mut srv, "owner_a", alice.raw, 20u64, [])
+        assert mw_test_mode(srv, alice.raw) == .Some(.Creative)
+        srv.tick = std.u64.MAX
+        mode_windows_tick(mut srv)
+        assert mw_test_mode(srv, alice.raw) == .Some(.Survival)
+        assert srv.mode_windows.targets.is_empty()
+    }
+    std.sync.Shared.release_mutex(move lay)
+    std.sync.Shared.release_mutex(move hub)
+}

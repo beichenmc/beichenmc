@@ -1,0 +1,197 @@
+/// Backend resource-pack push/pop and S2C bundle tracking with phase-aware
+/// clearing before server switches and reconnect limbo transitions.
+namespace xb_proxy_core
+
+pub const MAX_TRACKED_RESOURCE_PACKS: u64 = 64u64
+
+priv fn rp_uuid_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != 16u64 || b.len() != 16u64 {
+        return false
+    }
+    for i in 0u64..16u64 {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    true
+}
+
+/// Resets tracked resource-pack state on `c`.
+pub fn clear_resource_pack_state(mut c: ClientConn) {
+    c.active_resource_packs = false
+    c.active_resource_pack_ids.clear()
+    c.resource_packs_overflow = false
+}
+
+/// Records one clientbound `ResourcePackPush` body (`uuid` + metadata).
+/// Truncated pushes or pushes past `MAX_TRACKED_RESOURCE_PACKS` degrade
+/// conservatively (`resource_packs_overflow = true`) so single-UUID pops
+/// never falsely clear active packs.
+pub fn observe_resource_pack_push(mut c: ClientConn, body: [u8]) {
+    c.active_resource_packs = true
+    if body.len() < 16u64 {
+        c.resource_packs_overflow = true
+        return
+    }
+    let uuid_slice = body[0u64..16u64]
+    for i in 0u64..c.active_resource_pack_ids.len() {
+        if rp_uuid_eq(c.active_resource_pack_ids[i].view_of(), uuid_slice) {
+            return
+        }
+    }
+    if c.active_resource_pack_ids.len() >= MAX_TRACKED_RESOURCE_PACKS {
+        c.resource_packs_overflow = true
+        return
+    }
+    c.active_resource_pack_ids.push(copy_bytes(uuid_slice))
+}
+
+/// Records one clientbound `ResourcePackPop` body (`Option<UUID>`).
+/// `[0u8]` clears all packs; `[1u8, uuid[16]]` removes that pack and clears
+/// `active_resource_packs` only when no other pack or overflow remains.
+/// Malformed payloads leave state unchanged.
+pub fn observe_resource_pack_pop(mut c: ClientConn, body: [u8]) {
+    if body.len() == 1u64 && body[0] == 0u8 {
+        clear_resource_pack_state(mut c)
+        return
+    }
+    if body.len() == 17u64 && body[0] == 1u8 {
+        let target = body[1u64..17u64]
+        let kept: Vec<Vec<u8>> = Vec.with_capacity(c.active_resource_pack_ids.len())
+        for i in 0u64..c.active_resource_pack_ids.len() {
+            if !rp_uuid_eq(c.active_resource_pack_ids[i].view_of(), target) {
+                kept.push(c.active_resource_pack_ids[i].clone())
+            }
+        }
+        c.active_resource_pack_ids = move kept
+        if !c.resource_packs_overflow && c.active_resource_pack_ids.len() == 0u64 {
+            c.active_resource_packs = false
+        }
+    }
+}
+
+/// Tracks clientbound `ResourcePackPush`, `ResourcePackPop`, and Play
+/// `BundleDelimiter` state using `c.proto` wire IDs from `maps` (or 778/779
+/// fallbacks when `maps` is `None`).
+pub fn observe_clientbound_packet_with(
+    maps: Option<xb_via.Mappings>,
+    mut c: ClientConn,
+    phase: u8,
+    payload: [u8],
+) {
+    let .Some((id, at)) = packet_id_of(payload) else { return }
+    let .Some(canon) = raw_to_canon_id_with(maps, phase, true, c.proto, id) else { return }
+    let body = payload[at..payload.len()]
+    if phase == 1u8 {
+        if canon == CANON_CONFIG_S2C_RESOURCE_PACK_PUSH {
+            observe_resource_pack_push(mut c, body)
+        } else if canon == CANON_CONFIG_S2C_RESOURCE_PACK_POP {
+            observe_resource_pack_pop(mut c, body)
+        }
+    } else if phase == 2u8 {
+        if canon == CANON_PLAY_S2C_BUNDLE_DELIMITER {
+            c.in_s2c_bundle = !c.in_s2c_bundle
+        } else if canon == CANON_PLAY_S2C_RESOURCE_PACK_PUSH {
+            observe_resource_pack_push(mut c, body)
+        } else if canon == CANON_PLAY_S2C_RESOURCE_PACK_POP {
+            observe_resource_pack_pop(mut c, body)
+        }
+    }
+}
+
+pub fn observe_clientbound_packet(state: ServerState, mut c: ClientConn, phase: u8, payload: [u8]) {
+    observe_clientbound_packet_with(state.maps, mut c, phase, payload)
+}
+
+/// Selects the wire phase (`1u8` Config or `2u8` Play) valid for emitting a
+/// clientbound `ResourcePackPop`, or `None` while awaiting `ConfigurationAcknowledged`.
+pub fn resource_pack_pop_phase(c: ClientConn) -> Option<u8> {
+    if c.phase == Phase.Play {
+        if c.awaiting_config_ack {
+            return .None
+        }
+        return .Some(2u8)
+    }
+    if c.phase == Phase.Config {
+        if c.config_backend_done {
+            return .Some(2u8)
+        }
+        return .Some(1u8)
+    }
+    .None
+}
+
+/// Closes an open Play `BundleDelimiter` window on `c`'s client stream so
+/// proxy-emitted `ResourcePackPop`, chat, or `StartConfiguration` packets
+/// never interleave inside a backend bundle.
+pub fn close_s2c_bundle_with(
+    maps: Option<xb_via.Mappings>,
+    mut c: ClientConn,
+) -> bool needs { xb_ossl.Ossl } {
+    if !c.in_s2c_bundle {
+        return true
+    }
+    if c.phase == Phase.Play && c.awaiting_config_ack {
+        return true
+    }
+    if c.closing {
+        return false
+    }
+    let .Some(bundle_id) = canon_to_raw_id_with(maps, 2u8, true, c.proto, CANON_PLAY_S2C_BUNDLE_DELIMITER) else {
+        c.in_s2c_bundle = false
+        return true
+    }
+    let empty: Vec<u8> = Vec.new()
+    if !send_packet_to_client(mut c, bundle_id, empty.view_of()) {
+        return false
+    }
+    c.in_s2c_bundle = false
+    true
+}
+
+pub fn close_s2c_bundle_if_open(state: ServerState, mut c: ClientConn) -> bool needs { xb_ossl.Ossl } {
+    close_s2c_bundle_with(state.maps, mut c)
+}
+
+/// Emits `ResourcePackPop(None)` (`[0u8]`) in `c`'s current wire phase when
+/// backend resource packs are active, closing any open Play bundle first.
+/// On `c.proto < 765` (no `ResourcePackPop` packet) or when no mapping exists
+/// for `c.proto`, clears tracked state cleanly. While awaiting
+/// `ConfigurationAcknowledged`, defers emission without clearing state.
+pub fn clear_resource_packs_with(
+    maps: Option<xb_via.Mappings>,
+    mut c: ClientConn,
+) -> bool needs { xb_ossl.Ossl } {
+    if !c.active_resource_packs {
+        return true
+    }
+    let .Some(phase) = resource_pack_pop_phase(c) else {
+        return true
+    }
+    if phase == 2u8 && !close_s2c_bundle_with(maps, mut c) {
+        return false
+    }
+    let canon = if phase == 1u8 {
+        CANON_CONFIG_S2C_RESOURCE_PACK_POP
+    } else {
+        CANON_PLAY_S2C_RESOURCE_PACK_POP
+    }
+    if c.proto >= 765 {
+        if canon_to_raw_id_with(maps, phase, true, c.proto, canon) is .Some(pop_id) {
+            if c.closing {
+                return false
+            }
+            let clear_body: Vec<u8> = Vec.with_capacity(1u64)
+            clear_body.push(0u8)
+            if !send_packet_to_client(mut c, pop_id, clear_body.view_of()) {
+                return false
+            }
+        }
+    }
+    clear_resource_pack_state(mut c)
+    true
+}
+
+pub fn clear_resource_packs_if_needed(state: ServerState, mut c: ClientConn) -> bool needs { xb_ossl.Ossl } {
+    clear_resource_packs_with(state.maps, mut c)
+}

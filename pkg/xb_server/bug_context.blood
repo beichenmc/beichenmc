@@ -1,0 +1,140 @@
+/// Authoritative player context, dimension naming, coordinate math, and
+/// registry block-name lookup for opt-in beta incident reports.
+namespace xb_server
+
+/// Snapshot of an active `Play`-phase player actor for bug-report capture.
+pub struct BugPlayerContext {
+    pub conn_raw: u64,
+    pub name: str,
+    pub uuid: str,
+    pub dim_code: u8,
+    pub dim_name: str,
+    pub x: f64,
+    pub y: f64,
+    pub z: f64,
+    pub yaw: f32,
+    pub pitch: f32,
+    pub on_ground: bool,
+}
+
+/// Canonical dimension identifier matching the real server level.
+pub fn bug_dim_name(srv: ServerState, dim: xb_survival.SurvivalDim) -> str {
+    match dim {
+        .Overworld => "minecraft:overworld",
+        .Nether => "minecraft:the_nether",
+        .TheEnd => "minecraft:the_end",
+        .Custom(code) => {
+            if srv.stage10.managed.get_view(code) is .Some(ml) {
+                if !ml.key.is_empty() {
+                    return ml.key.clone()
+                }
+            }
+            "minecraft:custom_$code"
+        },
+    }
+}
+
+/// Resolves an online `Play`-phase player session by raw connection id.
+/// Never fabricates an actor for missing, zero, or pre-Play connections.
+pub fn bug_resolve_player(srv: ServerState, conn_raw: u64) -> Option<BugPlayerContext> {
+    if conn_raw == 0u64 {
+        return .None
+    }
+    let .Some(s) = srv.sessions.get_view(conn_raw) else {
+        return .None
+    }
+    if s.phase != .Play {
+        return .None
+    }
+    let dim = stage10_player_dim(srv.stage10, conn_raw)
+    .Some(BugPlayerContext {
+        conn_raw,
+        name: s.name.clone(),
+        uuid: s.uuid.to_dashed_str(),
+        dim_code: ml_dim_code(dim),
+        dim_name: bug_dim_name(srv, dim),
+        x: s.x,
+        y: s.y,
+        z: s.z,
+        yaw: s.yaw,
+        pitch: s.pitch,
+        on_ground: s.on_ground,
+    })
+}
+
+/// Authoritative OP level for an online `Play`-phase connection.
+pub fn bug_player_op_level(srv: ServerState, conn_raw: u64) -> Option<u8> {
+    if conn_raw == 0u64 {
+        return .None
+    }
+    let .Some(s) = srv.sessions.get_view(conn_raw) else {
+        return .None
+    }
+    if s.phase != .Play {
+        return .None
+    }
+    .Some(ac_op_level(srv, s))
+}
+
+/// Registry block name without state properties (matching `block.name()`).
+/// Falls back to the cached `BlockSemanticsTable`, then `"minecraft:air"` only
+/// for state `0` and `"unknown:<id>"` for unrecognized nonzero states.
+pub fn bug_block_name(srv: ServerState, state_id: u32) -> str {
+    if srv.block_registry is .Some(reg) {
+        if reg.state_by_id(state_id) is .Some(st) {
+            if reg.block_by_id(st.block_id) is .Some(blk) {
+                return blk.name.clone()
+            }
+        }
+    }
+    let from_sem = srv.stage6.blocks.state_block_name(state_id)
+    if !from_sem.is_empty() {
+        return from_sem
+    }
+    if state_id == 0u32 {
+        "minecraft:air"
+    } else {
+        "unknown:$state_id"
+    }
+}
+
+/// Signed chunk coordinate (`floor(block_coord / 16)` via arithmetic shift).
+pub fn bug_chunk_coord(block_coord: i32) -> i32 {
+    block_coord >> 4i32
+}
+
+/// Euclidean block coordinate inside a chunk (`0..15`, safe for negatives).
+pub fn bug_rem_euclid_16(block_coord: i32) -> u64 {
+    (block_coord & 15i32).to_u64()
+}
+
+/// Captures real cached world context for `pctx` and builds the schema-1 JSON
+/// payload ready for `BetaBugs.commit`.
+pub fn bug_build_report_for_player(
+    srv: ServerState,
+    pctx: BugPlayerContext,
+    note: str,
+    now_ms: u64,
+) -> str {
+    let fx = floor_to_i32(pctx.x)
+    let fy = floor_to_i32(pctx.y)
+    let fz = floor_to_i32(pctx.z)
+    let snap = bug_capture_world_snapshot(srv, pctx.dim_code, fx, fy, fz)
+    let window = srv.beta_bugs.tick_window(srv.tick, now_ms)
+    bug_write_report_json(
+        srv.tick,
+        window,
+        now_ms,
+        pctx.name,
+        pctx.uuid,
+        pctx.dim_name,
+        pctx.x,
+        pctx.y,
+        pctx.z,
+        pctx.yaw,
+        pctx.pitch,
+        pctx.on_ground,
+        note,
+        snap,
+    )
+}

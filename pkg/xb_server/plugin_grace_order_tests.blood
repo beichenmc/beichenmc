@@ -1,0 +1,263 @@
+/// Regression tests for generic clear-before-add effect ordering and time/weather
+/// FIFO ordering across `RunConsoleCommand` and typed plugin actions (`D5-UHC-START-GRACE`).
+namespace xb_server
+
+priv fn pgo_find_effect_seq(pkts: [(i32, Vec<u8>)]) -> Vec<(i32, i32, i32, u8)> {
+    let out: Vec<(i32, i32, i32, u8)> = []
+    for i in 0u64..pkts.len() {
+        let (pid, payload) = pkts[i]
+        if pid == xb_proto.PLAY_CB_REMOVE_MOB_EFFECT {
+            let dec: Option<xb_proto.RemoveMobEffect> = try {
+                let r = xb_proto.PacketReader.new(payload.view_of())
+                .Some(xb_proto.RemoveMobEffect.decode(mut r)?)
+            } catch {
+                xb_proto.ProtoError.UnexpectedEof | xb_proto.ProtoError.VarIntTooLong
+                    | xb_proto.ProtoError.StringTooLong | xb_proto.ProtoError.InvalidUtf8
+                    | xb_proto.ProtoError.InvalidPacketId(_) | xb_proto.ProtoError.PacketTooLarge
+                    | xb_proto.ProtoError.DecompressError | xb_proto.ProtoError.InvalidForwarding
+                    | xb_proto.ProtoError.Nbt(_) | xb_proto.ProtoError.InvalidData(_) => .None,
+            }
+            if dec is .Some(rm) {
+                out.push((rm.effect_id, -1, 0, 0u8))
+            }
+        } else if pid == xb_proto.PLAY_CB_UPDATE_MOB_EFFECT {
+            let dec: Option<xb_proto.UpdateMobEffect> = try {
+                let r = xb_proto.PacketReader.new(payload.view_of())
+                .Some(xb_proto.UpdateMobEffect.decode(mut r)?)
+            } catch {
+                xb_proto.ProtoError.UnexpectedEof | xb_proto.ProtoError.VarIntTooLong
+                    | xb_proto.ProtoError.StringTooLong | xb_proto.ProtoError.InvalidUtf8
+                    | xb_proto.ProtoError.InvalidPacketId(_) | xb_proto.ProtoError.PacketTooLarge
+                    | xb_proto.ProtoError.DecompressError | xb_proto.ProtoError.InvalidForwarding
+                    | xb_proto.ProtoError.Nbt(_) | xb_proto.ProtoError.InvalidData(_) => .None,
+            }
+            if dec is .Some(up) {
+                out.push((up.effect_id, up.amplifier, up.duration_ticks, up.flags))
+            }
+        }
+    }
+    out
+}
+
+test "apply_plugin_actions preserves clear-before-add grace effect order on wire" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(lay), xb_plugins.HotLoader.Noop } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        let alice = join_offline_player(mut srv, hub, "Alice")
+        let _ = test_drain_packets(hub, alice)
+
+        // Start with infinite Resistance 255 (freeze phase).
+        plugin_add_effect(mut srv, alice.raw, "resistance", -1, 255u8, false, false, true)
+        let _ = test_drain_packets(hub, alice)
+
+        // Plugin emits console clear followed by typed 1200-tick grace grants.
+        let batch: Vec<xb_api.PluginAction> = [
+            .RunConsoleCommand { command: "effect clear @a" },
+            .AddEffect {
+                target: alice.raw,
+                effect: "resistance",
+                duration_ticks: 1200,
+                amplifier: 255u8,
+                ambient: false,
+                particles: false,
+                icon: true,
+            },
+            .AddEffect {
+                target: alice.raw,
+                effect: "fire_resistance",
+                duration_ticks: 1200,
+                amplifier: 0u8,
+                ambient: false,
+                particles: false,
+                icon: true,
+            },
+            .AddEffect {
+                target: alice.raw,
+                effect: "water_breathing",
+                duration_ticks: 1200,
+                amplifier: 0u8,
+                ambient: false,
+                particles: false,
+                icon: true,
+            },
+        ]
+        apply_plugin_actions(mut srv, batch.view_of())
+
+        // Before flush, clear and grants stay queued in order and infinite Resistance remains active.
+        assert srv.pending_console_cmds.len() == 4u64
+        assert srv.sessions.get_view(alice.raw) is .Some(pre)
+            && xb_player.get_effect(pre.vitals.effects, .Resistance) is .Some(r0)
+            && r0.duration_ticks == -1
+
+        flush_pending_console_cmds(mut srv)
+        assert srv.pending_console_cmds.is_empty()
+
+        let res_id = xb_player.EffectKind.Resistance.to_mc_id().cast_signed()
+        let seq = pgo_find_effect_seq(test_drain_packets(hub, alice).view_of())
+        let remove_idx = std.u64.MAX
+        let grant_idx = std.u64.MAX
+        for i in 0u64..seq.len() {
+            let (eid, amp, dur, flags) = seq[i]
+            if eid == res_id && amp == -1 && dur == 0 && remove_idx == std.u64.MAX {
+                remove_idx = i
+            } else if eid == res_id && amp == 255 && dur == 1200 && grant_idx == std.u64.MAX {
+                assert (flags & xb_proto.MOB_EFFECT_SHOW_ICON) != 0u8
+                assert (flags & xb_proto.MOB_EFFECT_BLEND) != 0u8
+                grant_idx = i
+            }
+        }
+        assert remove_idx != std.u64.MAX && grant_idx != std.u64.MAX && remove_idx < grant_idx
+
+        assert srv.sessions.get_view(alice.raw) is .Some(post)
+            && xb_player.get_effect(post.vitals.effects, .Resistance) is .Some(rp)
+            && rp.amplifier == 255u8 && rp.duration_ticks == 1200
+            && xb_player.get_effect(post.vitals.effects, .FireResistance) is .Some(fp)
+            && fp.duration_ticks == 1200
+            && xb_player.get_effect(post.vitals.effects, .WaterBreathing) is .Some(wp)
+            && wp.duration_ticks == 1200
+    }
+    std.sync.Shared.release_mutex(move lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "apply_plugin_actions scopes effect clear deferral by target player" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(lay), xb_plugins.HotLoader.Noop } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        let alice = join_offline_player(mut srv, hub, "Alice")
+        let bob = join_offline_player(mut srv, hub, "Bob")
+        plugin_add_effect(mut srv, alice.raw, "resistance", -1, 255u8, false, false, true)
+        let _ = test_drain_packets(hub, alice)
+        let _ = test_drain_packets(hub, bob)
+
+        let batch: Vec<xb_api.PluginAction> = [
+            .RunConsoleCommand { command: "effect clear Alice" },
+            .AddEffect {
+                target: alice.raw,
+                effect: "resistance",
+                duration_ticks: 1200,
+                amplifier: 255u8,
+                ambient: false,
+                particles: false,
+                icon: true,
+            },
+            .AddEffect {
+                target: bob.raw,
+                effect: "speed",
+                duration_ticks: 200,
+                amplifier: 0u8,
+                ambient: false,
+                particles: true,
+                icon: true,
+            },
+        ]
+        apply_plugin_actions(mut srv, batch.view_of())
+
+        // Only Alice's grant waits behind `effect clear Alice`; Bob's applies immediately.
+        assert srv.pending_console_cmds.len() == 2u64
+        assert srv.sessions.get_view(bob.raw) is .Some(b0)
+            && xb_player.get_effect(b0.vitals.effects, .Speed) is .Some(sb0)
+            && sb0.duration_ticks == 200
+
+        flush_pending_console_cmds(mut srv)
+        assert srv.pending_console_cmds.is_empty()
+        assert srv.sessions.get_view(alice.raw) is .Some(a1)
+            && xb_player.get_effect(a1.vitals.effects, .Resistance) is .Some(ra1)
+            && ra1.duration_ticks == 1200
+        assert srv.sessions.get_view(bob.raw) is .Some(b1)
+            && xb_player.get_effect(b1.vitals.effects, .Speed) is .Some(sb1)
+            && sb1.duration_ticks == 200
+    }
+    std.sync.Shared.release_mutex(move lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "apply_plugin_actions orders execute-wrapped clear and time updates without privilege bypass" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(lay), xb_plugins.HotLoader.Noop } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        let alice = join_offline_player(mut srv, hub, "Alice")
+        plugin_add_effect(mut srv, alice.raw, "resistance", -1, 255u8, false, false, true)
+        let _ = test_drain_packets(hub, alice)
+
+        // execute-wrapped clear reorders before typed AddEffect.
+        let exec_batch: Vec<xb_api.PluginAction> = [
+            .RunConsoleCommand { command: "execute as @a run effect clear @s" },
+            .AddEffect {
+                target: alice.raw,
+                effect: "resistance",
+                duration_ticks: 1200,
+                amplifier: 255u8,
+                ambient: false,
+                particles: false,
+                icon: true,
+            },
+        ]
+        apply_plugin_actions(mut srv, exec_batch.view_of())
+        assert srv.pending_console_cmds.len() == 2u64
+        flush_pending_console_cmds(mut srv)
+        assert srv.sessions.get_view(alice.raw) is .Some(a1)
+            && xb_player.get_effect(a1.vitals.effects, .Resistance) is .Some(ra1)
+            && ra1.duration_ticks == 1200
+
+        // time command queued before SetWorldTimeWeather preserves final typed day_time.
+        let time_batch: Vec<xb_api.PluginAction> = [
+            .RunConsoleCommand { command: "time set 1000" },
+            .SetWorldTimeWeather {
+                world: "",
+                day_time: 6000i64,
+                weather: "",
+                duration_ticks: 0,
+            },
+        ]
+        apply_plugin_actions(mut srv, time_batch.view_of())
+        assert srv.pending_console_cmds.len() == 2u64
+        flush_pending_console_cmds(mut srv)
+        assert srv.stage7.world_time.day_time == 6000i64
+
+        // Blocked privileged command stays rejected; follow-up AddEffect still applies safely.
+        let priv_batch: Vec<xb_api.PluginAction> = [
+            .RunConsoleCommand { command: "op Alice" },
+            .AddEffect {
+                target: alice.raw,
+                effect: "speed",
+                duration_ticks: 200,
+                amplifier: 0u8,
+                ambient: false,
+                particles: true,
+                icon: true,
+            },
+        ]
+        apply_plugin_actions(mut srv, priv_batch.view_of())
+        assert srv.pending_console_cmds.is_empty()
+        assert srv.sessions.get_view(alice.raw) is .Some(a2)
+            && ac_op_level(srv, a2) == 0u8
+            && xb_player.has(a2.vitals.effects, .Speed)
+
+        // Non-op as-player effect clear cannot bypass permissions; queued grant still completes.
+        let as_player_batch: Vec<xb_api.PluginAction> = [
+            .RunConsoleCommand { command: "__xb_as_player__:${alice.raw}:effect clear @a" },
+            .AddEffect {
+                target: alice.raw,
+                effect: "haste",
+                duration_ticks: 100,
+                amplifier: 0u8,
+                ambient: false,
+                particles: true,
+                icon: true,
+            },
+        ]
+        apply_plugin_actions(mut srv, as_player_batch.view_of())
+        assert srv.pending_console_cmds.len() == 2u64
+        flush_pending_console_cmds(mut srv)
+        assert srv.sessions.get_view(alice.raw) is .Some(a3)
+            && ac_op_level(srv, a3) == 0u8
+            && xb_player.has(a3.vitals.effects, .Haste)
+            && xb_player.has(a3.vitals.effects, .Resistance)
+    }
+    std.sync.Shared.release_mutex(move lay)
+    std.sync.Shared.release_mutex(move hub)
+}

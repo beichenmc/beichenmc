@@ -1,0 +1,403 @@
+/// Unit and loopback tests for interaction reach, entity bounds, dimension/life/
+/// spectator-camera guards, creative bonuses, and attack_range attributes.
+namespace xb_server
+
+priv fn ir_test_near(a: f64, b: f64) -> bool {
+    (a - b).abs() < 1.0e-6
+}
+
+priv fn ir_test_attach_player(
+    mut srv: ServerState,
+    conn: xb_net.ConnId,
+    name: str,
+    eid: i32,
+    x: f64,
+    y: f64,
+    z: f64,
+    gm: xb_player.GameMode,
+) {
+    let s = Session.new(conn, "127.0.0.1:44000")
+    s.phase = .Play
+    s.entity_id = eid
+    s.name = xb_api.own_str(name)
+    s.uuid = xb_proto.Uuid.offline_player(name)
+    s.loaded = true
+    s.x = x
+    s.y = y
+    s.z = z
+    s.vitals.gamemode = gm
+    let _ = srv.play_conns.insert(conn.raw)
+    srv.entity_to_conn.insert(eid, conn.raw)
+    srv.sessions.insert(conn.raw, move s)
+}
+
+priv fn ir_test_extra(eid: i32, kind: u8, dim: u8, x: f64, y: f64, z: f64, size: i32) -> S8ExtraEntity {
+    S8ExtraEntity {
+        entity_id: eid,
+        kind,
+        dim,
+        x,
+        y,
+        z,
+        vx: 0.0,
+        vy: 0.0,
+        vz: 0.0,
+        yaw: 0.0f32,
+        pitch: 0.0f32,
+        on_ground: true,
+        age: 0u32,
+        fuse: 0,
+        size,
+        no_ai: false,
+        in_ground: false,
+        alive: true,
+    }
+}
+
+priv fn ir_test_push_extra(mut srv: ServerState, e: S8ExtraEntity) -> u64 {
+    let idx = srv.stage8.extras.len()
+    srv.stage8.extras.push(e)
+    if e.dim != 0u8 {
+        srv.stage8.entity_dims.insert(e.entity_id, e.dim)
+    }
+    idx
+}
+
+test "interaction_range computes pose/scale eye, creative bonus, and attack_range bounds" {
+    let cfg = ServerConfig.default()
+    let srv = ServerState.minimal(move cfg)
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_plugins.HotLoader.Noop, xb_net.NetTransport.Loopback(hub_lay) } {
+        let p = xb_net.client_connect(hub, "127.0.0.1:44001")
+        ir_test_attach_player(mut srv, p, "ReachA", 10, 0.5, 64.0, 0.5, .Survival)
+
+        assert ir_test_near(ir_pose_eye_height(xb_proto.POSE_STANDING), 1.62)
+        assert ir_test_near(ir_pose_eye_height(xb_proto.POSE_CROUCHING), 1.27)
+        assert ir_test_near(ir_pose_eye_height(xb_proto.POSE_SWIMMING), 0.4)
+        assert ir_test_near(ir_pose_eye_height(xb_proto.POSE_SPIN_ATTACK), 0.4)
+        assert ir_test_near(ir_pose_eye_height(xb_proto.POSE_FALL_FLYING), 0.4)
+        assert ir_test_near(ir_pose_eye_height(xb_proto.POSE_SLEEPING), 0.2)
+
+        let .Some(r0) = ir_reach(srv, p.raw) else {
+            assert false
+            return
+        }
+        assert ir_test_near(r0.eye.y, 65.62)
+        assert ir_test_near(r0.block, 4.5)
+        assert ir_test_near(r0.entity, 3.0)
+
+        let bb_at_6 = xb_math.Aabb.new(6.5, 64.0, 0.2, 7.1, 65.8, 0.8)
+        let bb_at_62 = xb_math.Aabb.new(6.7, 64.0, 0.2, 7.3, 65.8, 0.8)
+        assert !ir_within_entity_range(r0.eye, r0.entity, bb_at_6, ENTITY_INTERACTION_DISTANCE_VERIFICATION_BUFFER)
+
+        let empty = xb_menu.ItemStack.empty()
+        if srv.sessions.get_view(p.raw) is .Some(s) {
+            let def_ar = ir_attack_range_for(srv, s, empty)
+            assert ir_test_near(def_ar.max_reach.to_f64(), 3.0)
+            assert ir_test_near(def_ar.hitbox_margin.to_f64(), 0.3)
+            assert ir_attack_in_range(r0.eye, bb_at_6, def_ar, false, ATTACK_RANGE_BUFFER)
+            assert ir_attack_in_range(r0.eye, bb_at_62, def_ar, false, ATTACK_RANGE_BUFFER)
+            let bb_past = xb_math.Aabb.new(6.9, 64.0, 0.2, 7.5, 65.8, 0.8)
+            assert !ir_attack_in_range(r0.eye, bb_past, def_ar, false, ATTACK_RANGE_BUFFER)
+        }
+
+        // Creative adds +0.5 block and +2.0 entity once even when explicit modifier exists.
+        if srv.sessions.remove(p.raw) is .Some(s) {
+            s.vitals.gamemode = .Creative
+            s.sneaking = true
+            srv.sessions.insert(p.raw, move s)
+        }
+        let .Some(rc) = ir_reach(srv, p.raw) else {
+            assert false
+            return
+        }
+        assert ir_test_near(rc.eye.y, 65.27)
+        assert ir_test_near(rc.block, 5.0)
+        assert ir_test_near(rc.entity, 5.0)
+        srv.stage7.attr_modifiers.insert(
+            s7_attr_modifier_key(10, "entity_interaction_range", "minecraft:creative_mode_entity_range"),
+            ("add_value", 2.0),
+        )
+        let .Some(rc_dedup) = ir_reach(srv, p.raw) else {
+            assert false
+            return
+        }
+        assert ir_test_near(rc_dedup.entity, 5.0)
+
+        // Custom minecraft:attack_range component honours min/max/creative/hitbox_margin.
+        let custom = xb_menu.ItemStack.new(1u32, 1u8, 1u8)
+        let ar_nbt = xb_nbt.NbtCompound.new()
+        ar_nbt.put_float("min_reach", 5.0f32)
+        ar_nbt.put_float("max_reach", 6.0f32)
+        ar_nbt.put_float("min_creative_reach", 5.0f32)
+        ar_nbt.put_float("max_creative_reach", 8.0f32)
+        ar_nbt.put_float("hitbox_margin", 0.0f32)
+        custom.components.put_compound("minecraft:attack_range", move ar_nbt)
+        if srv.sessions.get_view(p.raw) is .Some(s) {
+            let ar = ir_attack_range_for(srv, s, custom)
+            let too_close = xb_math.Aabb.new(1.5, 64.0, 0.2, 2.0, 66.0, 0.8)
+            let inside = xb_math.Aabb.new(3.5, 64.0, 0.2, 4.0, 66.0, 0.8)
+            let creative_only = xb_math.Aabb.new(10.5, 64.0, 0.2, 11.0, 66.0, 0.8)
+            assert !ir_attack_in_range(rc.eye, too_close, ar, false, ATTACK_RANGE_BUFFER)
+            assert ir_attack_in_range(rc.eye, inside, ar, false, ATTACK_RANGE_BUFFER)
+            assert !ir_attack_in_range(rc.eye, creative_only, ar, false, ATTACK_RANGE_BUFFER)
+            assert ir_attack_in_range(rc.eye, creative_only, ar, true, ATTACK_RANGE_BUFFER)
+        }
+
+        // Non-finite inputs fail closed.
+        let nan = 0.0 / 0.0
+        assert !ir_within_block_range(xb_math.Vec3.new(nan, 0.0, 0.0), 4.5, xb_math.BlockPos.new(0, 0, 0), 1.0)
+        assert !ir_within_entity_range(r0.eye, nan, bb_at_6, 3.0)
+        srv.stage7.player_attributes.insert(s7_attr_key(10, "scale"), 2.0)
+        let .Some(rs) = ir_reach(srv, p.raw) else {
+            assert false
+            return
+        }
+        assert ir_test_near(rs.scale, 2.0)
+        assert ir_test_near(rs.eye.y, 64.0 + 1.27 * 2.0)
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "interaction_range models exact extra/decor bounds and spectator pickability" {
+    let cfg = ServerConfig.default()
+    let srv = ServerState.minimal(move cfg)
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_plugins.HotLoader.Noop, xb_net.NetTransport.Loopback(hub_lay) } {
+        let spec = xb_net.client_connect(hub, "127.0.0.1:44010")
+        let victim = xb_net.client_connect(hub, "127.0.0.1:44011")
+        ir_test_attach_player(mut srv, spec, "Watcher", 20, 0.5, 64.0, 0.5, .Spectator)
+        ir_test_attach_player(mut srv, victim, "Prey", 21, 2.5, 64.0, 0.5, .Survival)
+        srv.stage7.world_border = xb_rules.WorldBorder.with_center_and_size(0.0, 0.0, 20.0)
+
+        let small_stand = ir_test_extra(101, S8_EXTRA_ARMOR_STAND, 0u8, 2.5, 64.0, 0.5, 0)
+        let snbt = xb_nbt.NbtCompound.new()
+        snbt.put_bool("Small", true)
+        srv.stage7.extra_summon_nbt.insert(101u32, move snbt)
+        let _ = ir_test_push_extra(mut srv, small_stand)
+        let sbb = ir_extra_box(srv, small_stand)
+        assert ir_test_near(sbb.max_x - sbb.min_x, 0.25)
+        assert ir_test_near(sbb.max_y - sbb.min_y, 0.9875)
+        assert ir_is_pickable_entity(srv, 101)
+        assert ir_can_spectate_entity(srv, spec.raw, 101, true)
+
+        let marker_stand = ir_test_extra(102, S8_EXTRA_ARMOR_STAND, 0u8, 2.5, 64.0, 0.5, 0)
+        let mnbt = xb_nbt.NbtCompound.new()
+        mnbt.put_bool("Marker", true)
+        srv.stage7.extra_summon_nbt.insert(102u32, move mnbt)
+        let _ = ir_test_push_extra(mut srv, marker_stand)
+        assert !ir_is_pickable_entity(srv, 102)
+        assert !ir_can_spectate_entity(srv, spec.raw, 102, true)
+
+        let frame = ir_test_extra(103, S8_EXTRA_ITEM_FRAME, 0u8, 2.5, 65.0, 0.5, 0)
+        let fnbt = xb_nbt.NbtCompound.new()
+        fnbt.put_byte("Facing", 5i8)
+        srv.stage7.extra_summon_nbt.insert(103u32, move fnbt)
+        let _ = ir_test_push_extra(mut srv, frame)
+        let fbb = ir_extra_box(srv, frame)
+        assert ir_test_near(fbb.max_x - fbb.min_x, 0.0625)
+        assert ir_test_near(fbb.max_z - fbb.min_z, 0.75)
+        assert ir_can_spectate_entity(srv, spec.raw, 103, true)
+
+        let inter = ir_test_extra(104, S8_EXTRA_INTERACTION, 0u8, 2.5, 64.0, 0.5, 0)
+        let inbt = xb_nbt.NbtCompound.new()
+        inbt.put_float("width", 2.0f32)
+        inbt.put_float("height", 3.5f32)
+        srv.stage7.extra_summon_nbt.insert(104u32, move inbt)
+        let _ = ir_test_push_extra(mut srv, inter)
+        let ibb = ir_extra_box(srv, inter)
+        assert ir_test_near(ibb.max_x - ibb.min_x, 2.0)
+        assert ir_test_near(ibb.max_y - ibb.min_y, 3.5)
+        assert ir_can_spectate_entity(srv, spec.raw, 104, true)
+
+        let bullet = ir_test_extra(105, S8_EXTRA_SHULKER_BULLET, 0u8, 2.5, 65.0, 0.5, 0)
+        let _ = ir_test_push_extra(mut srv, bullet)
+        let bbb = ir_extra_box(srv, bullet)
+        assert ir_test_near(bbb.min_y, 65.0 - 0.15625)
+        assert ir_test_near(bbb.max_y, 65.0 + 0.15625)
+        assert ir_can_spectate_entity(srv, spec.raw, 105, true)
+
+        let cushion = ir_test_extra(106, S8_EXTRA_CUSHION, 0u8, 2.5, 64.0, 0.5, 0)
+        let _ = ir_test_push_extra(mut srv, cushion)
+        assert !ir_is_pickable_entity(srv, 106)
+
+        // Dead non-spectator player stays pickable; outside border or cross-dim is refused.
+        if srv.sessions.remove(victim.raw) is .Some(vs) {
+            vs.vitals.dead = true
+            srv.sessions.insert(victim.raw, move vs)
+        }
+        assert ir_is_pickable_entity(srv, 21)
+        let far_bullet = ir_test_extra(107, S8_EXTRA_SHULKER_BULLET, 0u8, 15.0, 65.0, 0.5, 0)
+        let _ = ir_test_push_extra(mut srv, far_bullet)
+        assert !ir_can_spectate_entity(srv, spec.raw, 107, true)
+        assert !ir_can_spectate_entity(srv, spec.raw, 107, false)
+        let nether_stand = ir_test_extra(108, S8_EXTRA_ARMOR_STAND, 1u8, 2.5, 64.0, 0.5, 0)
+        let _ = ir_test_push_extra(mut srv, nether_stand)
+        assert !ir_can_spectate_entity(srv, spec.raw, 108, true)
+
+        // Unloaded spectator or non-spectator cannot spectate.
+        if srv.sessions.remove(spec.raw) is .Some(ss) {
+            ss.loaded = false
+            srv.sessions.insert(spec.raw, move ss)
+        }
+        assert !ir_can_spectate_entity(srv, spec.raw, 101, true)
+        assert !ir_can_spectate_entity(srv, victim.raw, 101, true)
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "decor/extra/mob attack and interact enforce alive, spectator, camera, dim, reach, and legal hits" {
+    let cfg = ServerConfig.default()
+    let srv = ServerState.minimal(move cfg)
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_plugins.HotLoader.Noop, xb_net.NetTransport.Loopback(hub_lay) } {
+        let atk = xb_net.client_connect(hub, "127.0.0.1:44020")
+        ir_test_attach_player(mut srv, atk, "Attacker", 30, 0.5, 64.0, 0.5, .Survival)
+
+        let stand_idx = ir_test_push_extra(mut srv, ir_test_extra(201, S8_EXTRA_ARMOR_STAND, 0u8, 2.0, 64.0, 0.5, 0))
+        let snbt = xb_nbt.NbtCompound.new()
+        snbt.put_float("Health", 20.0f32)
+        srv.stage7.extra_summon_nbt.insert(201u32, move snbt)
+        let frame_idx = ir_test_push_extra(mut srv, ir_test_extra(202, S8_EXTRA_ITEM_FRAME, 0u8, 2.0, 65.0, 0.5, 0))
+        let paint_idx = ir_test_push_extra(mut srv, ir_test_extra(203, S8_EXTRA_PAINTING, 0u8, 2.0, 65.0, 0.5, 17))
+        let knot_idx = ir_test_push_extra(mut srv, ir_test_extra(204, S8_EXTRA_LEASH_KNOT, 0u8, 2.0, 64.375, 0.5, 0))
+        let inter_idx = ir_test_push_extra(mut srv, ir_test_extra(205, S8_EXTRA_INTERACTION, 0u8, 2.0, 64.0, 0.5, 0))
+        let bullet_idx = ir_test_push_extra(mut srv, ir_test_extra(206, S8_EXTRA_SHULKER_BULLET, 0u8, 2.0, 65.0, 0.5, 0))
+        let inv_bullet_idx = ir_test_push_extra(mut srv, ir_test_extra(207, S8_EXTRA_SHULKER_BULLET, 0u8, 2.0, 65.0, 0.5, 0))
+        let ib_nbt = xb_nbt.NbtCompound.new()
+        ib_nbt.put_bool("Invulnerable", true)
+        srv.stage7.extra_summon_nbt.insert(207u32, move ib_nbt)
+        let cushion_idx = ir_test_push_extra(mut srv, ir_test_extra(208, S8_EXTRA_CUSHION, 0u8, 2.0, 64.0, 0.5, 0))
+        let slime_idx = ir_test_push_extra(mut srv, ir_test_extra(209, S8_EXTRA_SLIME, 0u8, 2.0, 64.0, 0.5, 1))
+        let far_frame_idx = ir_test_push_extra(mut srv, ir_test_extra(210, S8_EXTRA_ITEM_FRAME, 0u8, 12.0, 65.0, 0.5, 0))
+        let nether_bullet_idx = ir_test_push_extra(mut srv, ir_test_extra(211, S8_EXTRA_SHULKER_BULLET, 1u8, 2.0, 65.0, 0.5, 0))
+        let marker_idx = ir_test_push_extra(mut srv, ir_test_extra(212, S8_EXTRA_ARMOR_STAND, 0u8, 2.0, 64.0, 0.5, 0))
+        let mk_nbt = xb_nbt.NbtCompound.new()
+        mk_nbt.put_bool("Marker", true)
+        srv.stage7.extra_summon_nbt.insert(212u32, move mk_nbt)
+
+        // Spectator and active camera cannot attack or interact with any actor.
+        if srv.sessions.remove(atk.raw) is .Some(s) {
+            s.vitals.gamemode = .Spectator
+            srv.sessions.insert(atk.raw, move s)
+        }
+        assert damage_mob_from_player_attack(mut srv, atk.raw, 201)
+        assert damage_mob_from_player_attack(mut srv, atk.raw, 202)
+        assert damage_mob_from_player_attack(mut srv, atk.raw, 203)
+        assert damage_mob_from_player_attack(mut srv, atk.raw, 204)
+        assert damage_mob_from_player_attack(mut srv, atk.raw, 205)
+        assert damage_mob_from_player_attack(mut srv, atk.raw, 206)
+        assert damage_mob_from_player_attack(mut srv, atk.raw, 208)
+        assert damage_mob_from_player_attack(mut srv, atk.raw, 209)
+        assert !et_interaction_record(mut srv, 205, atk.raw, false)
+        assert srv.stage8.extras[stand_idx].alive
+        assert srv.stage8.extras[frame_idx].alive
+        assert srv.stage8.extras[paint_idx].alive
+        assert srv.stage8.extras[knot_idx].alive
+        assert srv.stage8.extras[bullet_idx].alive
+        assert srv.stage8.extras[cushion_idx].alive
+        assert srv.stage8.extras[slime_idx].alive
+        assert !s8_extra_meta_of(srv, 205, S8_EXTRA_INTERACTION).has_attack
+        assert !s8_extra_meta_of(srv, 205, S8_EXTRA_INTERACTION).has_interaction
+
+        // Dead player blocked.
+        if srv.sessions.remove(atk.raw) is .Some(s) {
+            s.vitals.gamemode = .Survival
+            s.vitals.dead = true
+            srv.sessions.insert(atk.raw, move s)
+        }
+        assert damage_mob_from_player_attack(mut srv, atk.raw, 206)
+        assert srv.stage8.extras[bullet_idx].alive
+
+        // Active spectator camera entry blocks attacks/interactions even in Survival.
+        if srv.sessions.remove(atk.raw) is .Some(s) {
+            s.vitals.dead = false
+            srv.sessions.insert(atk.raw, move s)
+        }
+        srv.spectate_targets.insert(atk.raw, 201)
+        assert damage_mob_from_player_attack(mut srv, atk.raw, 206)
+        assert !et_interaction_record(mut srv, 205, atk.raw, false)
+        assert srv.stage8.extras[bullet_idx].alive
+        let _ = srv.spectate_targets.remove(atk.raw)
+
+        // Out-of-reach, cross-dimension, marker stand, and invulnerable bullet blocked.
+        assert damage_mob_from_player_attack(mut srv, atk.raw, 210)
+        assert damage_mob_from_player_attack(mut srv, atk.raw, 211)
+        assert damage_mob_from_player_attack(mut srv, atk.raw, 212)
+        assert damage_mob_from_player_attack(mut srv, atk.raw, 207)
+        assert srv.stage8.extras[far_frame_idx].alive
+        assert srv.stage8.extras[nether_bullet_idx].alive
+        assert srv.stage8.extras[marker_idx].alive
+        assert srv.stage8.extras[inv_bullet_idx].alive
+        assert !et_interaction_record(mut srv, 205, atk.raw, true) || s8_extra_meta_of(srv, 205, S8_EXTRA_INTERACTION).has_attack
+
+        // Legal survival attacks and interaction still work normally.
+        assert decor_interact_entity(mut srv, atk.raw, 202, 0)
+        assert damage_mob_from_player_attack(mut srv, atk.raw, 201)
+        assert damage_mob_from_player_attack(mut srv, atk.raw, 202)
+        assert damage_mob_from_player_attack(mut srv, atk.raw, 203)
+        assert damage_mob_from_player_attack(mut srv, atk.raw, 204)
+        assert damage_mob_from_player_attack(mut srv, atk.raw, 205)
+        assert et_interaction_record(mut srv, 205, atk.raw, false)
+        assert damage_mob_from_player_attack(mut srv, atk.raw, 206)
+        assert damage_mob_from_player_attack(mut srv, atk.raw, 208)
+        let stand_hp = match srv.stage7.extra_summon_nbt.get_cloned(201u32) {
+            .Some(c) => c.get_float("Health") ?? 0.0f32,
+            .None => 0.0f32,
+        }
+        assert stand_hp == 19.0f32
+        assert !srv.stage8.extras[frame_idx].alive
+        assert !srv.stage8.extras[paint_idx].alive
+        assert !srv.stage8.extras[knot_idx].alive
+        assert !srv.stage8.extras[bullet_idx].alive
+        assert !srv.stage8.extras[cushion_idx].alive
+        assert s8_extra_meta_of(srv, 205, S8_EXTRA_INTERACTION).has_attack
+        assert s8_extra_meta_of(srv, 205, S8_EXTRA_INTERACTION).has_interaction
+        assert srv.stage8.extras[inter_idx].alive
+
+        // Creative breaks armor stand and overrides invulnerable shulker bullet.
+        if srv.sessions.remove(atk.raw) is .Some(s) {
+            s.vitals.gamemode = .Creative
+            srv.sessions.insert(atk.raw, move s)
+        }
+        assert damage_mob_from_player_attack(mut srv, atk.raw, 201)
+        assert damage_mob_from_player_attack(mut srv, atk.raw, 207)
+        assert !srv.stage8.extras[stand_idx].alive
+        assert !srv.stage8.extras[inv_bullet_idx].alive
+
+        // Mob attack enforces survival 6.3 vs creative 8.3 reach and dimension match.
+        let z_eid = srv.stage8.mobs.spawn_mob(.Zombie, 7.6, 64.0, 0.5)
+        let z_signed = z_eid.cast_signed()
+        let z_hp0 = match srv.stage8.mobs.row_of(z_eid) {
+            .Some(row) => srv.stage8.mobs.hot.view_of().hp[row],
+            .None => 0.0f32,
+        }
+        if srv.sessions.remove(atk.raw) is .Some(s) {
+            s.vitals.gamemode = .Survival
+            srv.sessions.insert(atk.raw, move s)
+        }
+        assert damage_mob_from_player_attack(mut srv, atk.raw, z_signed)
+        let z_hp_surv = match srv.stage8.mobs.row_of(z_eid) {
+            .Some(row) => srv.stage8.mobs.hot.view_of().hp[row],
+            .None => 0.0f32,
+        }
+        assert z_hp_surv == z_hp0
+        if srv.sessions.remove(atk.raw) is .Some(s) {
+            s.vitals.gamemode = .Creative
+            srv.sessions.insert(atk.raw, move s)
+        }
+        assert damage_mob_from_player_attack(mut srv, atk.raw, z_signed)
+        let z_hp_cre = match srv.stage8.mobs.row_of(z_eid) {
+            .Some(row) => srv.stage8.mobs.hot.view_of().hp[row],
+            .None => 0.0f32,
+        }
+        assert z_hp_cre < z_hp0
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}

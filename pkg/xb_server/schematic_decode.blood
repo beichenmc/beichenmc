@@ -1,0 +1,806 @@
+/// Pure, bounded, effect-free Sponge Schematic (`.schem` v2 and v3) decoder.
+///
+/// Decodes gzipped schematic bytes into canonical `TemplateSource` data without
+/// panicking, dropping block-state properties, or substituting air/plains for
+/// invalid names or out-of-range palette indices. Safe to run on worker threads.
+namespace xb_server
+
+priv const SCHEM_MAX_VOLUME: u64 = 128000000u64
+priv const SCHEM_DENSE_LUT_MAX_ID: u64 = 65536u64
+priv const SCHEM_UNMAPPED_INDEX: u32 = 0xFFFFFFFFu32
+
+/// Decoded Sponge schematic ready for chunk baking and stamping.
+pub struct TemplateSource {
+    pub width: i32,
+    pub height: i32,
+    pub length: i32,
+    /// Canonical block-state strings (including sorted properties), ordered by
+    /// ascending schematic `Palette` entry numeric value.
+    pub palette: Vec<str>,
+    /// Indices into `palette` in flat YZX order (X fastest).
+    pub blocks: Vec<u32>,
+    /// Canonical biome resource names, ordered by ascending schematic biome
+    /// palette entry numeric value.
+    pub biome_palette: Vec<str>,
+    /// Indices into `biome_palette`: empty (`[]`), 2D XZ (`width * length`), or
+    /// 3D YZX (`width * height * length`). 4x4x4 quart v3/v2 biome arrays are
+    /// expanded losslessly to 3D YZX.
+    pub biomes: Vec<u32>,
+    /// Normalized block entity compounds with relative `x`, `y`, `z` ints,
+    /// canonical `id`, and remaining fields (no duplicate `Pos`/`Id`/`Data` wrapper).
+    pub block_entities: Vec<xb_nbt.NbtCompound>,
+}
+
+priv struct SchemPropPair {
+    key: str,
+    val: str,
+}
+
+priv struct SchemPaletteTable {
+    names: Vec<str>,
+    /// `0` = contiguous `0..len-1`, `1` = dense `lut`, `2` = binary search `raw_ids`.
+    mode: u8,
+    lut: Vec<u32>,
+    raw_ids: Vec<u32>,
+}
+
+priv fn schem_str_cmp(a: str, b: str) -> Ordering {
+    let alen = a.len()
+    let blen = b.len()
+    let min_len = if alen < blen { alen } else { blen }
+    for i in 0u64..min_len {
+        let ba = a.byte(i)
+        let bb = b.byte(i)
+        if ba < bb {
+            return .Less
+        }
+        if ba > bb {
+            return .Greater
+        }
+    }
+    if alen < blen {
+        .Less
+    } else if alen > blen {
+        .Greater
+    } else {
+        .Equal
+    }
+}
+
+priv fn schem_find_byte(s: str, target: u8, start: u64) -> Option<u64> {
+    let n = s.len()
+    for i in start..n {
+        if s.byte(i) == target {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn schem_is_ns_char(b: u8) -> bool {
+    (b >= 97u8 && b <= 122u8)
+        || (b >= 48u8 && b <= 57u8)
+        || b == 95u8
+        || b == 45u8
+        || b == 46u8
+}
+
+priv fn schem_is_path_char(b: u8) -> bool {
+    schem_is_ns_char(b) || b == 47u8
+}
+
+priv fn schem_is_prop_key_char(b: u8) -> bool {
+    (b >= 97u8 && b <= 122u8)
+        || (b >= 48u8 && b <= 57u8)
+        || b == 95u8
+}
+
+priv fn schem_is_prop_val_char(b: u8) -> bool {
+    schem_is_prop_key_char(b) || b == 45u8
+}
+
+priv fn schem_is_all_digits(s: str) -> bool {
+    if s.is_empty() {
+        return false
+    }
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b < 48u8 || b > 57u8 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn schem_validate_ns(ns: str) -> bool {
+    if ns.is_empty() {
+        return false
+    }
+    for i in 0u64..ns.len() {
+        if !schem_is_ns_char(ns.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn schem_validate_path(path: str) -> bool {
+    if path.is_empty() || path.starts_with("/") || path.ends_with("/") || path.contains("..") || path.contains("//") {
+        return false
+    }
+    if schem_is_all_digits(path) {
+        return false
+    }
+    for i in 0u64..path.len() {
+        if !schem_is_path_char(path.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn schem_validate_prop_token(s: str, is_key: bool) -> bool {
+    if s.is_empty() {
+        return false
+    }
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        let ok = if is_key { schem_is_prop_key_char(b) } else { schem_is_prop_val_char(b) }
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+priv fn schem_validate_resource_id(raw: str, kind: str) -> Result<str, str> {
+    if raw.is_empty() {
+        return .Err("empty $kind")
+    }
+    if schem_find_byte(raw, 58u8, 0u64) is .Some(colon_idx) {
+        if schem_find_byte(raw, 58u8, colon_idx + 1u64).is_some() {
+            return .Err("invalid $kind '$raw'")
+        }
+        let ns: view str = raw[0u64..colon_idx]
+        let path: view str = raw[(colon_idx + 1u64)..raw.len()]
+        if !schem_validate_ns(ns) || !schem_validate_path(path) {
+            return .Err("invalid $kind '$raw'")
+        }
+        return .Ok(xb_api.own_str(raw))
+    }
+    if !schem_validate_path(raw) {
+        return .Err("invalid $kind '$raw'")
+    }
+    .Ok("minecraft:$raw")
+}
+
+priv fn schem_canonicalize_block_state(raw: str) -> Result<str, str> {
+    if raw.is_empty() {
+        return .Err("empty block state name")
+    }
+    if raw.starts_with("#") {
+        return .Err("block tags are not allowed in schematic palette: '$raw'")
+    }
+    if schem_find_byte(raw, 123u8, 0u64).is_some() || schem_find_byte(raw, 125u8, 0u64).is_some() {
+        return .Err("NBT payload is not allowed in schematic palette entry '$raw'")
+    }
+    if schem_find_byte(raw, 91u8, 0u64) is .Some(open_idx) {
+        if open_idx == 0u64 || !raw.ends_with("]") {
+            return .Err("malformed brackets in block state '$raw'")
+        }
+        let close_idx = raw.len() - 1u64
+        if close_idx <= open_idx {
+            return .Err("malformed brackets in block state '$raw'")
+        }
+        let base_view: view str = raw[0u64..open_idx]
+        let canon_base = schem_validate_resource_id(base_view, "block id")?
+        let inner: view str = raw[(open_idx + 1u64)..close_idx]
+        if schem_find_byte(inner, 91u8, 0u64).is_some() || schem_find_byte(inner, 93u8, 0u64).is_some() {
+            return .Err("nested brackets in block state '$raw'")
+        }
+        if inner.is_empty() {
+            return .Ok(move canon_base)
+        }
+        let pairs: Vec<SchemPropPair> = []
+        let seg_start: u64 = 0u64
+        let inner_len = inner.len()
+        loop {
+            let seg_end = schem_find_byte(inner, 44u8, seg_start) ?? inner_len
+            let entry: view str = inner[seg_start..seg_end]
+            if entry.is_empty() {
+                return .Err("empty property entry in block state '$raw'")
+            }
+            let .Some(eq_idx) = schem_find_byte(entry, 61u8, 0u64) else {
+                return .Err("missing '=' in block state property '$entry'")
+            }
+            let k: view str = entry[0u64..eq_idx]
+            let v: view str = entry[(eq_idx + 1u64)..entry.len()]
+            if !schem_validate_prop_token(k, true) {
+                return .Err("invalid block state property key '$k' in '$raw'")
+            }
+            if !schem_validate_prop_token(v, false) {
+                return .Err("invalid block state property value '$v' in '$raw'")
+            }
+            pairs.push(SchemPropPair { key: xb_api.own_str(k), val: xb_api.own_str(v) })
+            if seg_end == inner_len {
+                break
+            }
+            seg_start = seg_end + 1u64
+        }
+        if pairs.len() > 1u64 {
+            pairs.sort_by { a, b => schem_str_cmp(a.key, b.key) }
+            for i in 1u64..pairs.len() {
+                if pairs[i].key == pairs[i - 1u64].key {
+                    return .Err("duplicate block state property '${pairs[i].key}' in '$raw'")
+                }
+            }
+        }
+        let out = std.bytes.Bytes.with_capacity(canon_base.len() + inner.len() + 2u64)
+        out.push_str(canon_base)
+        out.push_byte(91u8)
+        for i in 0u64..pairs.len() {
+            if i > 0u64 {
+                out.push_byte(44u8)
+            }
+            out.push_str(pairs[i].key)
+            out.push_byte(61u8)
+            out.push_str(pairs[i].val)
+        }
+        out.push_byte(93u8)
+        let text = try {
+            out.into_str()?
+        } catch {
+            std.Malformed { .. } => return .Err("invalid UTF-8 in canonical block state"),
+        }
+        return .Ok(move text)
+    }
+    if schem_find_byte(raw, 93u8, 0u64).is_some() {
+        return .Err("unexpected ']' in block state '$raw'")
+    }
+    schem_validate_resource_id(raw, "block id")
+}
+
+// ---- Palette table building & lookup (sparse-safe, OOM-safe) ----
+
+priv fn schem_build_palette(
+    move entries: Vec<SnbtPaletteEntry>,
+    is_block: bool,
+    label: str,
+) -> Result<SchemPaletteTable, str> {
+    if entries.is_empty() {
+        return .Err("$label is empty")
+    }
+    let count = entries.len()
+    let canon_entries: Vec<SnbtPaletteEntry> = Vec.with_capacity(count)
+    let canon_names: Vec<str> = Vec.with_capacity(count)
+    for elem in move entries {
+        let rid = elem.raw_id
+        let canon = if is_block {
+            schem_canonicalize_block_state(elem.raw_name)?
+        } else {
+            schem_validate_resource_id(elem.raw_name, "biome id")?
+        }
+        canon_names.push(canon.clone())
+        canon_entries.push(SnbtPaletteEntry { raw_id: rid, raw_name: move canon })
+    }
+    if count > 1u64 {
+        canon_names.sort_by { a, b => schem_str_cmp(a, b) }
+        for i in 1u64..count {
+            if canon_names[i] == canon_names[i - 1u64] {
+                return .Err("duplicate canonical entry '${canon_names[i]}' in $label")
+            }
+        }
+        canon_entries.sort_by { a, b =>
+            if a.raw_id < b.raw_id {
+                .Less
+            } else if a.raw_id > b.raw_id {
+                .Greater
+            } else {
+                .Equal
+            }
+        }
+        for i in 1u64..count {
+            if canon_entries[i].raw_id == canon_entries[i - 1u64].raw_id {
+                return .Err("duplicate numeric id ${canon_entries[i].raw_id} in $label")
+            }
+        }
+    }
+
+    let max_id = canon_entries[count - 1u64].raw_id.to_u64()
+    let names: Vec<str> = Vec.with_capacity(count)
+    if max_id + 1u64 == count {
+        for elem in move canon_entries {
+            names.push(move elem.raw_name)
+        }
+        return .Ok(SchemPaletteTable {
+            names: move names,
+            mode: 0u8,
+            lut: [],
+            raw_ids: [],
+        })
+    }
+
+    if max_id < SCHEM_DENSE_LUT_MAX_ID && max_id <= count * 8u64 + 256u64 {
+        let lut_len = max_id + 1u64
+        let lut: Vec<u32> = Vec.with_capacity(lut_len)
+        for _ in 0u64..lut_len {
+            lut.push(SCHEM_UNMAPPED_INDEX)
+        }
+        let idx: u64 = 0u64
+        for elem in move canon_entries {
+            let rid = elem.raw_id.to_u64()
+            lut[rid] = idx.to_u32()
+            names.push(move elem.raw_name)
+            idx += 1u64
+        }
+        return .Ok(SchemPaletteTable {
+            names: move names,
+            mode: 1u8,
+            lut: move lut,
+            raw_ids: [],
+        })
+    }
+
+    let raw_ids: Vec<u32> = Vec.with_capacity(count)
+    for elem in move canon_entries {
+        raw_ids.push(elem.raw_id)
+        names.push(move elem.raw_name)
+    }
+    .Ok(SchemPaletteTable {
+        names: move names,
+        mode: 2u8,
+        lut: [],
+        raw_ids: move raw_ids,
+    })
+}
+
+priv fn schem_palette_lookup(pal: SchemPaletteTable, raw_id: u32) -> Option<u32> {
+    if pal.mode == 0u8 {
+        if raw_id.to_u64() < pal.names.len() {
+            return .Some(raw_id)
+        }
+        return .None
+    }
+    if pal.mode == 1u8 {
+        let idx = raw_id.to_u64()
+        if idx >= pal.lut.len() {
+            return .None
+        }
+        let mapped = pal.lut[idx]
+        if mapped == SCHEM_UNMAPPED_INDEX {
+            return .None
+        }
+        return .Some(mapped)
+    }
+    let lo: u64 = 0u64
+    let hi: u64 = pal.raw_ids.len()
+    while lo < hi {
+        let mid = lo + ((hi - lo) >> 1u64)
+        let cur = pal.raw_ids[mid]
+        if cur == raw_id {
+            return .Some(mid.to_u32())
+        } else if cur < raw_id {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    .None
+}
+
+// ---- Strict varint stream decoding ----
+
+priv fn schem_decode_varint_at(bytes: [u8], pos: u64, end: u64) -> Result<(u32, u64), str> {
+    let val: u32 = 0u32
+    let shift: u32 = 0u32
+    let i = pos
+    loop {
+        if i >= end {
+            return .Err("truncated varint in schematic data")
+        }
+        let b = bytes[i]
+        i += 1u64
+        if shift == 28u32 && (b & 0xF0u8) != 0u8 {
+            return .Err("varint overflows 32-bit palette index")
+        }
+        if shift > 0u32 && b == 0u8 {
+            return .Err("non-canonical overlong varint in schematic data")
+        }
+        val = val | ((b & 0x7Fu8).to_u32() << shift)
+        if (b & 0x80u8) == 0u8 {
+            if val > 2147483647u32 {
+                return .Err("varint palette index exceeds i32 max")
+            }
+            return .Ok((val, i))
+        }
+        shift += 7u32
+        if shift >= 35u32 {
+            return .Err("varint too wide in schematic data")
+        }
+    }
+}
+
+priv fn schem_decode_varint_exact(
+    bytes: [u8],
+    span: SnbtByteSpan,
+    expected_len: u64,
+    pal: SchemPaletteTable,
+    label: str,
+) -> Result<Vec<u32>, str> {
+    if !span.present {
+        return .Err("missing $label byte array")
+    }
+    // Each varint uses 1..=5 bytes; fail before allocating on impossible lengths.
+    if span.len < expected_len {
+        return .Err("$label byte length ${span.len} is shorter than expected count $expected_len")
+    }
+    if expected_len > 0u64 && span.len > expected_len * 5u64 {
+        return .Err("$label byte length ${span.len} exceeds max encoded size for $expected_len entries")
+    }
+    let out = Vec.with_capacity<u32>(expected_len)
+    let pos = span.start
+    let end = span.start + span.len
+    while pos < end {
+        if out.len() >= expected_len {
+            return .Err("$label varint stream exceeds expected count $expected_len")
+        }
+        let (raw_id, next_pos) = schem_decode_varint_at(bytes, pos, end)?
+        let .Some(mapped) = schem_palette_lookup(pal, raw_id) else {
+            return .Err("$label references undefined palette id $raw_id")
+        }
+        out.push(mapped)
+        pos = next_pos
+    }
+    if out.len() != expected_len {
+        return .Err("$label varint stream decoded ${out.len()} entries, expected $expected_len")
+    }
+    .Ok(move out)
+}
+
+priv fn schem_expand_quart_biomes(
+    quart: [u32],
+    width: u64,
+    height: u64,
+    length: u64,
+    qw: u64,
+    ql: u64,
+    full_vol: u64,
+) -> Vec<u32> {
+    let out = Vec.with_capacity<u32>(full_vol)
+    for y in 0u64..height {
+        let qy_off = (y >> 2u64) * ql
+        for z in 0u64..length {
+            let qrow_off = (qy_off + (z >> 2u64)) * qw
+            for x in 0u64..width {
+                let qidx = qrow_off + (x >> 2u64)
+                out.push(quart[qidx])
+            }
+        }
+    }
+    out
+}
+
+priv fn schem_decode_biomes(
+    bytes: [u8],
+    pal_span: SnbtByteSpan,
+    data_span: SnbtByteSpan,
+    version: i32,
+    width: i32,
+    height: i32,
+    length: i32,
+    full_vol: u64,
+) -> Result<(Vec<str>, Vec<u32>), str> {
+    let raw_entries = snbt_read_palette_entries(bytes, pal_span, "biome palette")?
+    let pal = schem_build_palette(move raw_entries, false, "biome palette")?
+    if !data_span.present {
+        return .Err("missing biome data byte array")
+    }
+    let w = width.to_u64()
+    let h = height.to_u64()
+    let l = length.to_u64()
+    let xz_vol = w * l
+    let qw = (w + 3u64) / 4u64
+    let qh = (h + 3u64) / 4u64
+    let ql = (l + 3u64) / 4u64
+    let quart_vol = qw * qh * ql
+    let min_vol = if xz_vol < quart_vol { xz_vol } else { quart_vol }
+
+    if data_span.len < min_vol {
+        return .Err("biome data length ${data_span.len} is shorter than minimum volume $min_vol")
+    }
+    if data_span.len > full_vol * 5u64 {
+        return .Err("biome data length ${data_span.len} exceeds max encoded size for volume $full_vol")
+    }
+
+    let init_cap = if data_span.len < full_vol { data_span.len } else { full_vol }
+    let decoded = Vec.with_capacity<u32>(init_cap)
+    let pos = data_span.start
+    let end = data_span.start + data_span.len
+    while pos < end {
+        if decoded.len() >= full_vol {
+            return .Err("biome varint stream exceeds block volume $full_vol")
+        }
+        let (raw_id, next_pos) = schem_decode_varint_at(bytes, pos, end)?
+        let .Some(mapped) = schem_palette_lookup(pal, raw_id) else {
+            return .Err("biome data references undefined biome palette id $raw_id")
+        }
+        decoded.push(mapped)
+        pos = next_pos
+    }
+
+    let count = decoded.len()
+    let names = move pal.names
+    if count == full_vol {
+        return .Ok((move names, move decoded))
+    }
+    if version == 3i32 {
+        if count == quart_vol {
+            let expanded = schem_expand_quart_biomes(decoded.view_of(), w, h, l, qw, ql, full_vol)
+            return .Ok((move names, move expanded))
+        }
+        if count == xz_vol {
+            return .Ok((move names, move decoded))
+        }
+    } else {
+        if count == xz_vol {
+            return .Ok((move names, move decoded))
+        }
+        if count == quart_vol {
+            let expanded = schem_expand_quart_biomes(decoded.view_of(), w, h, l, qw, ql, full_vol)
+            return .Ok((move names, move expanded))
+        }
+    }
+    .Err("biome data decoded $count entries, expected $full_vol (YZX), $xz_vol (XZ), or $quart_vol (quart)")
+}
+
+// ---- Block entity normalization ----
+
+priv fn schem_normalize_block_entities(
+    bytes: [u8],
+    span: SnbtByteSpan,
+    is_v3: bool,
+    depth: u32,
+    width: i32,
+    height: i32,
+    length: i32,
+    volume: u64,
+) -> Result<Vec<xb_nbt.NbtCompound>, str> {
+    if !span.present {
+        return .Ok([])
+    }
+    let max_count = if volume < SNBT_MAX_BLOCK_ENTITIES { volume } else { SNBT_MAX_BLOCK_ENTITIES }
+    let raw_bes = snbt_read_block_entities(bytes, span, is_v3, depth, max_count)?
+    if raw_bes.is_empty() {
+        return .Ok([])
+    }
+    let w = width.to_u64()
+    let l = length.to_u64()
+    let seen_pos: Set<u64> = Set.new()
+    let out = Vec.with_capacity<xb_nbt.NbtCompound>(raw_bes.len())
+
+    for elem in move raw_bes {
+        let rx = elem.rel_x
+        let ry = elem.rel_y
+        let rz = elem.rel_z
+        if rx < 0i32 || rx >= width || ry < 0i32 || ry >= height || rz < 0i32 || rz >= length {
+            return .Err("block entity position ($rx, $ry, $rz) out of bounds ${width}x${height}x${length}")
+        }
+        let flat_pos = (ry.to_u64() * l + rz.to_u64()) * w + rx.to_u64()
+        if !seen_pos.insert(flat_pos) {
+            return .Err("duplicate block entity position ($rx, $ry, $rz)")
+        }
+        let canon_id = schem_validate_resource_id(elem.raw_id, "block entity id")?
+        if elem.has_inner_id {
+            let inner_canon = schem_validate_resource_id(elem.inner_id, "block entity id")?
+            if inner_canon != canon_id {
+                return .Err("conflicting block entity id '$canon_id' vs '$inner_canon'")
+            }
+        }
+        let nbt = move elem.nbt
+        match nbt.get_view("id") {
+            .None => {},
+            .Some(xb_nbt.NbtTag.String(data_id)) => {
+                let data_canon = schem_validate_resource_id(data_id, "block entity Data.id")?
+                if data_canon != canon_id {
+                    return .Err("block entity id '$canon_id' conflicts with Data.id '$data_canon'")
+                }
+            },
+            .Some(_) => return .Err("block entity Data.id must be a TAG_String"),
+        }
+        let _ = nbt.remove("Pos")
+        let _ = nbt.remove("Id")
+        nbt.put_str("id", move canon_id)
+        nbt.put_int("x", rx)
+        nbt.put_int("y", ry)
+        nbt.put_int("z", rz)
+        out.push(move nbt)
+    }
+    .Ok(move out)
+}
+
+// ---- Public entry point ----
+
+/// Decodes a gzipped Sponge Schematic (v2 or v3) into canonical `TemplateSource`.
+/// Pure and worker-safe: performs bounded decompression and full structural,
+/// palette, varint, biome, and block-entity validation with no side effects.
+pub fn decode_template(raw: [u8]) -> Result<TemplateSource, str> {
+    if raw.is_empty() {
+        return .Err("empty schematic input")
+    }
+    if raw.len() > SNBT_MAX_COMPRESSED_BYTES {
+        return .Err("compressed schematic exceeds size limit")
+    }
+    if raw.len() < 2u64 || raw[0u64] != 0x1Fu8 || raw[1u64] != 0x8Bu8 {
+        return .Err("schematic input is not gzip-compressed")
+    }
+    let nbt_bytes = try {
+        xb_nbt.decode_gzip(raw, SNBT_MAX_UNCOMPRESSED_BYTES)?
+    } catch {
+        err => return .Err("schematic gzip decompress failed: ${std.text.show(err)}"),
+    }
+    if nbt_bytes.len() > SNBT_MAX_UNCOMPRESSED_BYTES {
+        return .Err("uncompressed schematic exceeds 128 MiB limit")
+    }
+    let nv = nbt_bytes.view_of()
+    let scan = snbt_scan_root(nv)?
+    let has_schematic_child = scan.has_schematic_child
+    let root_name = move scan.root_name
+    let hdr = scan.header
+
+    if !hdr.has_version {
+        return .Err("schematic missing required Version field")
+    }
+    let version = hdr.version
+    if version != 2i32 && version != 3i32 {
+        return .Err("unsupported Sponge schematic version $version (expected 2 or 3)")
+    }
+    if has_schematic_child && version != 3i32 {
+        return .Err("Schematic wrapper compound requires Version 3 (got $version)")
+    }
+    if version == 3i32 && !has_schematic_child && root_name != "Schematic" {
+        return .Err("Sponge schematic v3 must be wrapped in or named 'Schematic'")
+    }
+
+    // Capture and validate dimensions before allocating any block, biome, or BE buffers.
+    if !hdr.has_width {
+        return .Err("schematic missing Width")
+    }
+    if !hdr.has_height {
+        return .Err("schematic missing Height")
+    }
+    if !hdr.has_length {
+        return .Err("schematic missing Length")
+    }
+    let width = hdr.width.to_i32()
+    let height = hdr.height.to_i32()
+    let length = hdr.length.to_i32()
+    if width <= 0i32 || height <= 0i32 || length <= 0i32 {
+        return .Err("non-positive schematic dimensions ${width}x${height}x${length}")
+    }
+    let w_u64 = width.to_u64()
+    let h_u64 = height.to_u64()
+    let l_u64 = length.to_u64()
+    if w_u64 > SCHEM_MAX_VOLUME / h_u64 {
+        return .Err("schematic volume exceeds cap $SCHEM_MAX_VOLUME")
+    }
+    let wh = w_u64 * h_u64
+    if l_u64 > SCHEM_MAX_VOLUME / wh {
+        return .Err("schematic volume exceeds cap $SCHEM_MAX_VOLUME")
+    }
+    let volume = wh * l_u64
+
+    if version == 3i32 {
+        if !hdr.has_blocks_compound {
+            return .Err("v3 schematic missing Blocks compound")
+        }
+        if !hdr.blocks.palette.present {
+            return .Err("v3 schematic missing Blocks.Palette")
+        }
+        if !hdr.blocks.data.present {
+            return .Err("v3 schematic missing Blocks.Data")
+        }
+        let raw_pal = snbt_read_palette_entries(nv, hdr.blocks.palette, "Blocks.Palette")?
+        let pal = schem_build_palette(move raw_pal, true, "Blocks.Palette")?
+        let blocks = schem_decode_varint_exact(nv, hdr.blocks.data, volume, pal, "Blocks.Data")?
+        let (biome_palette, biomes) = if hdr.has_biomes_compound {
+            if !hdr.biomes.palette.present {
+                return .Err("v3 schematic missing Biomes.Palette")
+            }
+            if !hdr.biomes.data.present {
+                return .Err("v3 schematic missing Biomes.Data")
+            }
+            schem_decode_biomes(
+                nv,
+                hdr.biomes.palette,
+                hdr.biomes.data,
+                3i32,
+                width,
+                height,
+                length,
+                volume,
+            )?
+        } else {
+        let empty_palette: Vec<str> = []
+        let empty_biomes: Vec<u32> = []
+        (move empty_palette, move empty_biomes)
+        }
+        let block_entities = schem_normalize_block_entities(
+            nv,
+            hdr.blocks.block_entities,
+            true,
+            hdr.blocks.body_depth,
+            width,
+            height,
+            length,
+            volume,
+        )?
+        return .Ok(TemplateSource {
+            width,
+            height,
+            length,
+            palette: move pal.names,
+            blocks: move blocks,
+            biome_palette: move biome_palette,
+            biomes: move biomes,
+            block_entities: move block_entities,
+        })
+    }
+
+    // Sponge Schematic v2.
+    if !hdr.v2_palette.present {
+        return .Err("v2 schematic missing Palette")
+    }
+    if !hdr.v2_block_data.present {
+        return .Err("v2 schematic missing BlockData")
+    }
+    if hdr.v2_block_entities.present && hdr.v2_tile_entities.present {
+        return .Err("v2 schematic contains both BlockEntities and TileEntities")
+    }
+    if hdr.v2_biome_palette.present != hdr.v2_biome_data.present {
+        return .Err("v2 schematic has incomplete BiomePalette/BiomeData pair")
+    }
+    let raw_pal = snbt_read_palette_entries(nv, hdr.v2_palette, "Palette")?
+    let pal = schem_build_palette(move raw_pal, true, "Palette")?
+    let blocks = schem_decode_varint_exact(nv, hdr.v2_block_data, volume, pal, "BlockData")?
+    let (biome_palette, biomes) = if hdr.v2_biome_palette.present {
+        schem_decode_biomes(
+            nv,
+            hdr.v2_biome_palette,
+            hdr.v2_biome_data,
+            2i32,
+            width,
+            height,
+            length,
+            volume,
+        )?
+    } else {
+        let empty_palette: Vec<str> = []
+        let empty_biomes: Vec<u32> = []
+        (move empty_palette, move empty_biomes)
+    }
+    let be_span = if hdr.v2_block_entities.present {
+        hdr.v2_block_entities
+    } else {
+        hdr.v2_tile_entities
+    }
+    let block_entities = schem_normalize_block_entities(
+        nv,
+        be_span,
+        false,
+        hdr.body_depth,
+        width,
+        height,
+        length,
+        volume,
+    )?
+    .Ok(TemplateSource {
+        width,
+        height,
+        length,
+        palette: move pal.names,
+        blocks: move blocks,
+        biome_palette: move biome_palette,
+        biomes: move biomes,
+        block_entities: move block_entities,
+    })
+}

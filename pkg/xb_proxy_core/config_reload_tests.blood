@@ -1,0 +1,387 @@
+/// Tests for strict TOML config parsing and `parse_reload_config(previous)`:
+/// reloadable knobs, preserved path/data_dir/credentials, relative secret and
+/// favicon resolution, restart-only field rejections, and secret-free errors.
+namespace xb_proxy_core
+
+priv fn write_mem_file(path: str, content: str) needs { std.sys.Fs } {
+    let dir = parent_dir(path)
+    if !dir.is_empty() && dir != "." && dir != "/" {
+        let _ = try { std.sys.Fs.make_dir_all(dir)?; true } catch { std.sys.IoError { .. } => false }
+    }
+    let _ = try { std.sys.Fs.write(path, std.bytes.of_str(content))?; true } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn base_reload_toml() -> str {
+    "bind = \"0.0.0.0:25577\"\nmotd = \"<gold>Initial\"\nbrand-prefix = \"[NetA]\"\nshow-max-players = 100\nsample-players-in-ping = false\nonline-mode = false\nplayer-info-forwarding-mode = \"modern\"\nforwarding-secret-file = \"forwarding.secret\"\n[servers]\nlobby = \"127.0.0.1:25565\"\ntry = [\"lobby\"]\n"
+}
+
+priv fn make_loaded_previous(config_path: str, data_dir: str, secret: str) -> Config {
+    let cfg = match parse_config_text_strict(base_reload_toml(), parent_dir(config_path)) {
+        .Ok(c) => c,
+        .Err(_) => Config.defaults(),
+    }
+    cfg.config_path = config_path.clone()
+    cfg.data_dir = data_dir.clone()
+    cfg.secret = secret.clone()
+    let _ = select_primary_backend(mut cfg)
+    cfg
+}
+
+test "parse_reload_config reloads display, routing, firewall, perms, plhide, and telemetry knobs" {
+    provide { std.sys.MemFs } {
+        let cfg_path = "conf/proxy.toml"
+        let secret = "0123456789abcdef0123456789abcdef"
+        write_mem_file("conf/forwarding.secret", "$secret\r\n")
+        write_mem_file("conf/server-icon.png", "png-bytes")
+        let updated = "bind = \"0.0.0.0:25577\"\nmotd = \"<aqua>Updated\" # inline comment\nbrand-prefix = \"[NetB]\"\nshow-max-players = 250\nsample-players-in-ping = true\nonline-mode = false\nplayer-info-forwarding-mode = \"modern\"\nforwarding-secret-file = \"forwarding.secret\"\n[servers]\nlobby = \"127.0.0.1:25565\"\narena = \"127.0.0.1:25566\"\ntry = [\n  \"arena\",\n  \"lobby\",\n]\n[forced-hosts]\n\"arena.example.test\" = [\"arena\"]\n[forced-host-motds]\n\"arena.example.test\" = \"<green>Arena\"\n[advanced]\ncompression-threshold = 512\ncompression-level = 4\nlogin-ratelimit = 1500\nconnection-timeout = 3000\nread-timeout = 45000\naccepts-transfers = true\nstrip-chat-signing = true\nbungee-plugin-message-channel = false\nfailover-on-unexpected-server-disconnect = false\n[via]\nenabled = true\nmin-protocol = 769\nmax-protocol = 779\ndefault-backend-protocol = 778\n[via.backend-protocols]\narena = 777\n[bans]\nenabled = true\n[antibot]\nenabled = true\nmax-connections-per-ip = 8\nmax-global-connections = 500\nconnections-per-ip-per-minute = 20\nping-before-join = true\nping-ttl-secs = 90\nblocked-ips = [\"198.51.100.0/24\"]\n[limbo]\nenabled = true\nreconnect-on-backend-drop = false\nverify-timeout-secs = 30\nverify-cache-ttl-secs = 600\nreconnect-max-wait-secs = 120\nbrand = \"CustomLimbo\"\n[skins]\nenabled = true\n[luckperms]\nenabled = true\ndefault-group = \"member\"\n[luckperms.groups]\nmember = [\"beichen.proxy.hub\"]\n[luckperms.users]\nalice = [\"group.member\"]\n[plhide]\nenabled = true\nmode = \"whitelist\"\ncommands = [\"hub\"]\nbypass-permission = \"net.bypass\"\n[telemetry]\ntcp-info-enabled = true\ntcp-info-channel = \"net:tcp\"\ntcp-info-interval-ms = 100\n"
+        write_mem_file(cfg_path, updated)
+        let prev = make_loaded_previous(cfg_path, "custom/data", secret)
+        let res = parse_reload_config(prev)
+        let .Ok(next) = res else { assert false; return }
+        assert next.config_path == cfg_path
+        assert next.data_dir == "custom/data"
+        assert next.secret == secret
+        assert next.favicon_path == "conf/server-icon.png"
+        assert next.motd == "<aqua>Updated"
+        assert next.brand_prefix == "[NetB]"
+        assert next.max_players == 250u64
+        assert next.sample_players_in_ping
+        assert next.server_name == "arena"
+        assert next.backend == "127.0.0.1:25566"
+        assert next.compression_threshold == 512
+        assert next.compression_level == 4u8
+        assert next.login_ratelimit_ms == 1500u64
+        assert next.connection_timeout_ms == 3000u64
+        assert next.read_timeout_ms == 45000u64
+        assert next.accepts_transfers
+        assert next.strip_chat_signing
+        assert !next.bungee_plugin_message_channel
+        assert !next.failover_on_unexpected_server_disconnect
+        assert next.via_min_protocol == 769u32
+        assert next.bans_enabled
+        assert next.antibot_enabled && next.antibot_max_per_ip == 8u64
+        assert next.limbo_enabled && !next.limbo_reconnect && next.limbo_brand == "CustomLimbo"
+        assert next.skins_enabled
+        assert next.luckperms_default_group == "member" && next.explicit_groups && next.explicit_users
+        assert next.plhide_enabled && next.plhide_mode == "whitelist"
+        assert next.telemetry_tcp_info_enabled && next.telemetry_channel == "net:tcp" && next.telemetry_tcp_info_interval_ms == 100u64
+        assert prev.motd == "<gold>Initial" && prev.brand_prefix == "[NetA]"
+    }
+}
+
+test "parse_reload_config rejects missing path, missing file, syntax errors, and invalid values" {
+    provide { std.sys.MemFs } {
+        let no_path = Config.defaults()
+        assert parse_reload_config(no_path) is .Err(_)
+
+        let secret = "0123456789abcdef0123456789abcdef"
+        let missing = make_loaded_previous("missing/proxy.toml", "data", secret)
+        assert parse_reload_config(missing) is .Err(_)
+
+        write_mem_file("conf/forwarding.secret", secret)
+        let prev = make_loaded_previous("conf/proxy.toml", "data", secret)
+        let bad_cases: Vec<str> = [
+            "not a valid line\n",
+            "motd = \"unclosed\n",
+            "motd = \"ok\" garbage\n",
+            "[servers\nlobby = \"127.0.0.1:25565\"\n",
+            "[[servers]]\nlobby = \"127.0.0.1:25565\"\n",
+            "[servers]\ntry = [\"lobby\"\n",
+            "[servers]\ntry = [lobby]\n",
+            "[servers]\nlobby = \"127.0.0.1:0\"\n",
+            "show-max-players = invalid\n[servers]\nlobby = \"127.0.0.1:25565\"\n",
+            "sample-players-in-ping = \"true\"\n[servers]\nlobby = \"127.0.0.1:25565\"\n",
+            "[advanced]\ncompression-level = 10\n[servers]\nlobby = \"127.0.0.1:25565\"\n",
+            "[advanced]\ncompression-threshold = -2\n[servers]\nlobby = \"127.0.0.1:25565\"\n",
+            "[via]\nmin-protocol = 999\n[servers]\nlobby = \"127.0.0.1:25565\"\n",
+            "[via.backend-protocols]\nlobby = 47\n[servers]\nlobby = \"127.0.0.1:25565\"\n",
+            "[plhide]\nmode = \"bogus\"\n[servers]\nlobby = \"127.0.0.1:25565\"\n",
+            "[antibot]\nblocked-ips = [\"not-an-ip\"]\n[servers]\nlobby = \"127.0.0.1:25565\"\n",
+            "[telemetry]\ntcp-info-interval-ms = 10\n[servers]\nlobby = \"127.0.0.1:25565\"\n",
+            "workers = 2\n[servers]\nlobby = \"127.0.0.1:25565\"\n",
+            "eula = true\n[servers]\nlobby = \"127.0.0.1:25565\"\n",
+        ]
+        for i in 0u64..bad_cases.len() {
+            write_mem_file("conf/proxy.toml", bad_cases[i])
+            assert parse_reload_config(prev) is .Err(_)
+        }
+        assert prev.motd == "<gold>Initial"
+    }
+}
+
+test "parse_reload_config rejects restart-only changes without leaking credentials" {
+    provide { std.sys.MemFs } {
+        let secret = "OLD_FORWARDING_SENTINEL_123456"
+        let new_secret = "NEW_FORWARDING_SENTINEL_654321"
+        let dsn_secret = "DB_PW_SENTINEL_999888"
+        write_mem_file("conf/forwarding.secret", secret)
+        let prev = make_loaded_previous("conf/proxy.toml", "data", secret)
+
+        let base = base_reload_toml()
+        let restart_cases: Vec<str> = [
+            "bind = \"0.0.0.0:25578\"\nonline-mode = false\nplayer-info-forwarding-mode = \"modern\"\nforwarding-secret-file = \"forwarding.secret\"\n[servers]\nlobby = \"127.0.0.1:25565\"\n",
+            "bind = \"0.0.0.0:25577\"\nonline-mode = true\nplayer-info-forwarding-mode = \"modern\"\nforwarding-secret-file = \"forwarding.secret\"\n[servers]\nlobby = \"127.0.0.1:25565\"\n",
+            "bind = \"0.0.0.0:25577\"\nonline-mode = false\nforce-key-authentication = true\nplayer-info-forwarding-mode = \"modern\"\nforwarding-secret-file = \"forwarding.secret\"\n[servers]\nlobby = \"127.0.0.1:25565\"\n",
+            "bind = \"0.0.0.0:25577\"\nonline-mode = false\nplayer-info-forwarding-mode = \"legacy\"\nforwarding-secret-file = \"forwarding.secret\"\n[servers]\nlobby = \"127.0.0.1:25565\"\n",
+            "bind = \"0.0.0.0:25577\"\nonline-mode = false\nplayer-info-forwarding-mode = \"modern\"\nforwarding-secret-file = \"other.secret\"\n[servers]\nlobby = \"127.0.0.1:25565\"\n",
+            "${base}[advanced]\nhaproxy-protocol = true\nhaproxy-trusted-proxies = [\"127.0.0.1\"]\n",
+            "${base}[bans]\nfile = \"other.json\"\n",
+            "${base}[telemetry]\nmetrics-bind = \"127.0.0.1:9090\"\n",
+            "${base}[auth]\nmode = \"hybrid\"\ndatabase = \"mysql://u:$dsn_secret@127.0.0.1:3306/authdb\"\n",
+            "${base}[auth]\nsession-ttl-secs = 120\n",
+        ]
+        for i in 0u64..restart_cases.len() {
+            write_mem_file("conf/proxy.toml", restart_cases[i])
+            let res = parse_reload_config(prev)
+            let .Err(err) = res else { assert false; return }
+            assert err.contains("restart") || err.contains("not found")
+            assert !err.contains(secret) && !err.contains(new_secret) && !err.contains(dsn_secret)
+        }
+
+        // Changing forwarding.secret contents on disk must be rejected without echoing secrets.
+        write_mem_file("conf/proxy.toml", base)
+        write_mem_file("conf/forwarding.secret", new_secret)
+        let sec_res = parse_reload_config(prev)
+        let .Err(sec_err) = sec_res else { assert false; return }
+        assert sec_err.contains("forwarding credentials changed")
+        assert !sec_err.contains(secret) && !sec_err.contains(new_secret)
+
+        // Placeholder secret must fail closed on modern forwarding.
+        write_mem_file("conf/forwarding.secret", "__SET_ON_DEPLOY__")
+        assert parse_reload_config(prev) is .Err(_)
+    }
+}
+
+test "parse_reload_config preserves disabled legacy geyser section and rejects enabling it" {
+    provide { std.sys.MemFs } {
+        let cfg_path = "conf/proxy.toml"
+        let secret = "0123456789abcdef0123456789abcdef"
+        write_mem_file("conf/forwarding.secret", secret)
+        let prev = make_loaded_previous(cfg_path, "data", secret)
+        let base = base_reload_toml()
+
+        let disabled_cases: Vec<str> = [
+            "${base}[geyser]\nenabled = false\nbind = \"0.0.0.0:19132\"\nonline-mode = true\ntransport = \"both\"\nusername-prefix = \"B_\"\nreplace-spaces = \"_\"\nauth-type = \"online\"\n",
+            "${base}[geyser]\nenabled = false\ntransport = \"raknet\"\n",
+            "${base}[geyser]\nbind = \"0.0.0.0:19132\"\ntransport = \"raknet\"\n",
+            "geyser.enabled = false\n${base}",
+            "geyser = { enabled = false, bind = \"0.0.0.0:19132\" }\n${base}",
+        ]
+        for i in 0u64..disabled_cases.len() {
+            write_mem_file(cfg_path, disabled_cases[i])
+            assert parse_reload_config(prev) is .Ok(_)
+        }
+
+        let unsupported_cases: Vec<str> = [
+            "${base}[geyser]\nenabled = true\n",
+            "${base}[geyser]\n\"enabled\" = true\n",
+            "${base}[geyser]\nenabled = true\nenabled = false\n",
+            "${base}[geyser]\nenabled = false\nenabled = true\n",
+            "geyser.enabled = true\n${base}",
+            "geyser = { enabled = true }\n${base}",
+            "${base}[geyser]\nauth-type = \"invalid\"\n",
+        ]
+        for i in 0u64..unsupported_cases.len() {
+            write_mem_file(cfg_path, unsupported_cases[i])
+            let .Err(err) = parse_reload_config(prev) else { assert false; return }
+            assert err.contains("unsupported")
+        }
+
+        let invalid_cases: Vec<str> = [
+            "${base}[geyser]\nenabled = \"true\"\n",
+            "${base}[geyser]\nbind = 123\n",
+            "geyser = \"disabled\"\n${base}",
+            "${base}[geyser]\nenabled.sub = false\n",
+            "geyser = { enabled = false, enabled = false }\n${base}",
+        ]
+        for i in 0u64..invalid_cases.len() {
+            write_mem_file(cfg_path, invalid_cases[i])
+            assert parse_reload_config(prev) is .Err(_)
+        }
+
+        assert validate_config_for_check("${base}[geyser]\nenabled = false\nbind = \"0.0.0.0:19132\"\n", prev) is .Ok(_)
+        assert validate_config_for_check("${base}[geyser]\nenabled = true\n", prev) is .Err(chk_err) && chk_err.contains("unsupported")
+    }
+}
+
+test "modern forwarding validates bytes before comparing reload credentials" {
+    provide { std.sys.MemFs } {
+        let path = "conf/proxy.toml"
+        let prev = make_loaded_previous(path, "data", "0123456789abcdef")
+        write_mem_file(path, base_reload_toml())
+        write_mem_file("conf/forwarding.secret", "0123456789abcde\r\n")
+        let .Err(short) = parse_reload_config(prev) else { assert false; return }
+        assert short.contains("15 bytes; minimum 16 bytes") && !short.contains("0123456789abcde")
+        write_mem_file("conf/forwarding.secret", "0123456789abcdef\r\n")
+        let .Ok(next) = parse_reload_config(prev) else { assert false; return }
+        assert next.secret == prev.secret
+
+        let servers = "[servers]\nlobby = \"127.0.0.1:25565\"\n"
+        write_mem_file(path, "forwarding-secret = \"0123456789abcde\\n\"\n$servers")
+        let .Err(literal) = parse_reload_config(prev) else { assert false; return }
+        assert literal == short
+        write_mem_file(path, "forwarding-secret = \"\"\n$servers")
+        assert parse_reload_config(prev) is .Err(_)
+        write_mem_file("conf/forwarding.secret", "0123456789abcdef \n")
+        write_mem_file(path, base_reload_toml())
+        let .Err(changed) = parse_reload_config(prev) else { assert false; return }
+        assert changed.contains("forwarding credentials changed")
+        assert prev.secret == "0123456789abcdef"
+    }
+}
+
+test "parse_reload_config parses plhide.groups tables and inline formats and survives deletion" {
+    provide { std.sys.MemFs } {
+        let cfg_path = "conf/proxy.toml"
+        let secret = "0123456789abcdef0123456789abcdef"
+        write_mem_file("conf/forwarding.secret", secret)
+        let prev = make_loaded_previous(cfg_path, "data", secret)
+        let base = base_reload_toml()
+
+        // Section tables (mixed case, quoted dotted key, empty default table, multiline array).
+        let tables_toml = "${base}[plhide]\nenabled = true\nmode = \"blacklist\"\ncommands = [\"plugins\"]\n[plhide.groups.Staff]\nmode = \"WHITELIST\"\ncommands = [\n  \"hub\",\n  \"help plugins\",\n]\n[plhide.groups.\"ops.eu\"]\ncommands = [\"bukkit:*\"]\n[plhide.groups.member]\n"
+        write_mem_file(cfg_path, tables_toml)
+        let .Ok(t_cfg) = parse_reload_config(prev) else { assert false; return }
+        assert t_cfg.plhide_groups.len() == 3u64
+        let .Some(staff) = t_cfg.plhide_groups.get_view("staff") else { assert false; return }
+        assert staff.mode == "whitelist" && staff.commands.len() == 2u64 && staff.commands[0] == "hub" && staff.commands[1] == "help plugins"
+        let .Some(ops) = t_cfg.plhide_groups.get_view("ops.eu") else { assert false; return }
+        assert ops.mode == "blacklist" && ops.commands.len() == 1u64 && ops.commands[0] == "bukkit:*"
+        let .Some(member) = t_cfg.plhide_groups.get_view("member") else { assert false; return }
+        assert member.mode == "blacklist" && member.commands.len() == 0u64
+
+        // [plhide.groups] inline tables and dotted keys.
+        let grp_sec_toml = "${base}[plhide.groups]\nVIP = { mode = \"whitelist\", commands = [\"hub\", \"glist\",] }\nhelper = { commands = [\"pl\"] }\nmod = { mode = \"whitelist\" }\nblank = {}\ntrial.mode = \"blacklist\"\ntrial.commands = [\"ver\"]\n"
+        write_mem_file(cfg_path, grp_sec_toml)
+        let .Ok(g_cfg) = parse_reload_config(t_cfg) else { assert false; return }
+        assert g_cfg.plhide_groups.len() == 5u64
+        assert g_cfg.plhide_groups.get_view("staff") is .None
+        let .Some(vip) = g_cfg.plhide_groups.get_view("vip") else { assert false; return }
+        assert vip.mode == "whitelist" && vip.commands.len() == 2u64 && vip.commands[1] == "glist"
+        let .Some(helper) = g_cfg.plhide_groups.get_view("helper") else { assert false; return }
+        assert helper.mode == "blacklist" && helper.commands.len() == 1u64 && helper.commands[0] == "pl"
+        let .Some(mod_rule) = g_cfg.plhide_groups.get_view("mod") else { assert false; return }
+        assert mod_rule.mode == "whitelist" && mod_rule.commands.len() == 0u64
+        let .Some(blank) = g_cfg.plhide_groups.get_view("blank") else { assert false; return }
+        assert blank.mode == "blacklist" && blank.commands.len() == 0u64
+        let .Some(trial) = g_cfg.plhide_groups.get_view("trial") else { assert false; return }
+        assert trial.mode == "blacklist" && trial.commands.len() == 1u64 && trial.commands[0] == "ver"
+
+        // [plhide] inline groups table and dotted group keys.
+        let plhide_inline_toml = "${base}[plhide]\nenabled = true\ngroups = { Staff = { mode = \"whitelist\", commands = [\"hub\"] }, ops.mode = \"blacklist\", ops.commands = [\"pl\"] }\n"
+        write_mem_file(cfg_path, plhide_inline_toml)
+        let .Ok(pi_cfg) = parse_reload_config(g_cfg) else { assert false; return }
+        assert pi_cfg.plhide_groups.len() == 2u64
+        assert pi_cfg.plhide_groups.get_view("vip") is .None
+        assert pi_cfg.plhide_groups.get_view("staff") is .Some(sr) && sr.mode == "whitelist"
+        assert pi_cfg.plhide_groups.get_view("ops") is .Some(orr) && orr.commands.len() == 1u64 && orr.commands[0] == "pl"
+
+        let plhide_dotted_toml = "${base}[plhide]\ngroups.Builder = { mode = \"whitelist\", commands = [\"world\"] }\ngroups.QA.mode = \"blacklist\"\ngroups.QA.commands = [\"about\"]\n"
+        write_mem_file(cfg_path, plhide_dotted_toml)
+        let .Ok(pd_cfg) = parse_reload_config(pi_cfg) else { assert false; return }
+        assert pd_cfg.plhide_groups.len() == 2u64
+        assert pd_cfg.plhide_groups.get_view("builder") is .Some(br) && br.mode == "whitelist"
+        assert pd_cfg.plhide_groups.get_view("qa") is .Some(qr) && qr.commands[0] == "about"
+
+        // Top-level inline plhide table and top-level dotted plhide.groups.
+        let root_inline = "plhide = { enabled = true, mode = \"blacklist\", commands = [\"pl\"], groups = { alpha = { mode = \"whitelist\", commands = [\"hub\"] } } }\n${base}"
+        write_mem_file(cfg_path, root_inline)
+        let .Ok(ri_cfg) = parse_reload_config(pd_cfg) else { assert false; return }
+        assert ri_cfg.plhide_enabled && ri_cfg.plhide_groups.len() == 1u64
+        assert ri_cfg.plhide_groups.get_view("alpha") is .Some(ar) && ar.mode == "whitelist"
+
+        let root_dotted = "plhide.groups.\"beta.team\".mode = \"whitelist\"\nplhide.groups.\"beta.team\".commands = [\"spawn\"]\n${base}"
+        write_mem_file(cfg_path, root_dotted)
+        let .Ok(rd_cfg) = parse_reload_config(ri_cfg) else { assert false; return }
+        assert rd_cfg.plhide_groups.len() == 1u64
+        assert rd_cfg.plhide_groups.get_view("beta.team") is .Some(btr) && btr.commands[0] == "spawn"
+
+        // Deleting all [plhide.groups] entries survives reload cleanly.
+        write_mem_file(cfg_path, base)
+        let .Ok(deleted) = parse_reload_config(rd_cfg) else { assert false; return }
+        assert deleted.plhide_groups.len() == 0u64
+        assert rd_cfg.plhide_groups.len() == 1u64
+    }
+}
+
+test "parse_reload_config refuses malformed plhide.groups without partial application" {
+    provide { std.sys.MemFs } {
+        let cfg_path = "conf/proxy.toml"
+        let secret = "0123456789abcdef0123456789abcdef"
+        write_mem_file("conf/forwarding.secret", secret)
+        let base = base_reload_toml()
+        write_mem_file(cfg_path, "${base}[plhide.groups.staff]\nmode = \"whitelist\"\ncommands = [\"hub\"]\n")
+        let .Ok(prev) = parse_reload_config(make_loaded_previous(cfg_path, "data", secret)) else { assert false; return }
+        assert prev.plhide_groups.len() == 1u64
+
+        let bad_cases: Vec<str> = [
+            "${base}[plhide.groups.vip]\nmode = \"bogus\"\n",
+            "${base}[plhide.groups.vip]\nmode = \"\"\n",
+            "${base}[plhide.groups.vip]\nmode = \" whitelist\"\n",
+            "${base}[plhide.groups.vip]\nmode = whitelist\n",
+            "${base}[plhide.groups.vip]\nmode = 123\n",
+            "${base}[plhide.groups.vip]\ncommands = \"hub\"\n",
+            "${base}[plhide.groups.vip]\ncommands = [123]\n",
+            "${base}[plhide.groups.vip]\ncommands = [hub]\n",
+            "${base}[plhide.groups.vip]\ncommands = [\"hub\"\n",
+            "${base}[plhide.groups.vip]\nmode.sub = \"whitelist\"\n",
+            "${base}[plhide.groups.vip]\ncommands.sub = [\"hub\"]\n",
+            "${base}[plhide.groups.\"\"]\nmode = \"whitelist\"\n",
+            "${base}[plhide.groups.\"   \"]\nmode = \"whitelist\"\n",
+            "${base}[plhide.groups.a.b]\nmode = \"whitelist\"\n",
+            "${base}[\"plhide.groups\"]\nvip = {}\n",
+            "${base}[plhide.groups]\nvip = { mode = \"whitelist\", }\n",
+            "${base}[plhide.groups]\nvip = { mode = \"whitelist\" commands = [\"hub\"] }\n",
+            "${base}[plhide.groups]\nvip = { mode = \"whitelist\", mode = \"blacklist\" }\n",
+            "${base}[plhide.groups]\nvip = { mode = \"whitelist\" } junk\n",
+            "${base}[plhide.groups]\nvip = { mode = }\n",
+            "${base}[plhide.groups]\nvip = \"not-a-table\"\n",
+            "${base}[plhide]\ngroups = { vip = { mode = \"whitelist\" }, VIP = { mode = \"blacklist\" } }\n",
+            "${base}[plhide]\ngroups = { vip = { mode = \"whitelist\" }, vip.commands = [\"hub\"] }\n",
+            "${base}[plhide.groups.good]\nmode = \"whitelist\"\ncommands = [\"hub\"]\n[plhide.groups.bad]\nmode = \"invalid\"\n",
+            "plhide = { groups = { vip = { mode = \"whitelist\", commands = [\"hub\", 42] } } }\n${base}",
+            "plhide = \"bad\"\n${base}",
+        ]
+        for i in 0u64..bad_cases.len() {
+            write_mem_file(cfg_path, bad_cases[i])
+            assert parse_reload_config(prev) is .Err(_)
+        }
+        assert prev.plhide_groups.len() == 1u64
+        assert prev.plhide_groups.get_view("staff") is .Some(st) && st.mode == "whitelist" && st.commands.len() == 1u64 && st.commands[0] == "hub"
+    }
+}
+
+test "validate_config_for_check shares strict parser without reload compatibility constraint" {
+    let secret = "0123456789abcdef0123456789abcdef"
+    let base_cfg = make_loaded_previous("conf/proxy.toml", "custom/data", secret)
+    base_cfg.favicon_path = "conf/server-icon.png"
+    base_cfg.plhide_groups.insert("legacy", xb_proxy_addons.PlHideGroupRule { mode: "whitelist", commands: ["hub"] })
+
+    // Different bind, online-mode, auth, bans, metrics-bind, and forwarding-mode are allowed.
+    let changed_toml = "bind = \"127.0.0.1:25599\"\nmotd = \"CheckMode\"\nonline-mode = true\nplayer-info-forwarding-mode = \"none\"\n[servers]\nlobby = \"127.0.0.1:25565\"\n[bans]\nenabled = true\nfile = \"other.json\"\n[telemetry]\nmetrics-bind = \"127.0.0.1:9099\"\n[plhide.groups.staff]\nmode = \"whitelist\"\ncommands = [\"hub\", \"glist\"]\n"
+    let .Ok(checked) = validate_config_for_check(changed_toml, base_cfg) else { assert false; return }
+    assert checked.bind == "127.0.0.1:25599"
+    assert checked.online_mode
+    assert checked.forwarding_mode == "none"
+    assert checked.config_path == "conf/proxy.toml"
+    assert checked.data_dir == "custom/data"
+    assert checked.favicon_path == "conf/server-icon.png"
+    assert checked.plhide_groups.len() == 1u64
+    assert checked.plhide_groups.get_view("legacy") is .None
+    assert checked.plhide_groups.get_view("staff") is .Some(sr) && sr.mode == "whitelist" && sr.commands.len() == 2u64
+
+    // Secret from cfg is reused only when text omits inline secret and keeps the same secret file.
+    let same_sec_toml = "bind = \"127.0.0.1:25588\"\nplayer-info-forwarding-mode = \"modern\"\nforwarding-secret-file = \"forwarding.secret\"\n[servers]\nlobby = \"127.0.0.1:25565\"\n"
+    let .Ok(with_sec) = validate_config_for_check(same_sec_toml, base_cfg) else { assert false; return }
+    assert with_sec.secret == secret
+    assert validate_config_for_check(same_sec_toml, Config.defaults()) is .Err(_)
+
+    let diff_sec_toml = "player-info-forwarding-mode = \"modern\"\nforwarding-secret-file = \"other.secret\"\n[servers]\nlobby = \"127.0.0.1:25565\"\n"
+    assert validate_config_for_check(diff_sec_toml, base_cfg) is .Err(_)
+
+    let empty_sec_toml = "player-info-forwarding-mode = \"modern\"\nforwarding-secret = \"\"\n[servers]\nlobby = \"127.0.0.1:25565\"\n"
+    assert validate_config_for_check(empty_sec_toml, base_cfg) is .Err(_)
+
+    let bad_group_toml = "player-info-forwarding-mode = \"none\"\n[servers]\nlobby = \"127.0.0.1:25565\"\n[plhide.groups.staff]\nmode = \"invalid\"\n"
+    assert validate_config_for_check(bad_group_toml, base_cfg) is .Err(_)
+}

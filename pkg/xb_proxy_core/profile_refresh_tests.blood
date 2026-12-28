@@ -1,0 +1,240 @@
+/// Offline unit tests for Java 26.4 / 26.4.1 (778/779) profile-list packet
+/// encoding, texture property replacement, active-session/viewer eligibility,
+/// bundle closing, and packet emission order.
+namespace xb_proxy_core
+
+priv fn pr_test_uuid(seed: u8) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(16u64)
+    for i in 0u64..16u64 {
+        out.push(seed + i.to_u8())
+    }
+    out
+}
+
+priv fn pr_test_conn(fd: i32, name: str, server: str, uuid_seed: u8, proto: i32) -> ClientConn {
+    let c = ClientConn.new(fd, 1_000u64)
+    c.phase = Phase.Play
+    c.play_entered = true
+    c.username = name.clone()
+    c.server_name = server.clone()
+    c.uuid = pr_test_uuid(uuid_seed)
+    c.proto = proto
+    c.backend_proto = proto
+    c
+}
+
+test "resolve_player_info_ids uses 778/779 raw fallback and rejects unmapped older versions" {
+    let ids778 = resolve_player_info_ids(.None, 778)
+    assert ids778 is .Some((r778, u778)) && r778 == 71i32 && u778 == 72i32
+    let ids779 = resolve_player_info_ids(.None, 779)
+    assert ids779 is .Some((r779, u779)) && r779 == 71i32 && u779 == 72i32
+    assert resolve_player_info_ids(.None, 777) is .None
+    assert resolve_player_info_ids(.None, 762) is .None
+    assert resolve_player_info_ids(.None, 780) is .None
+}
+
+test "encode_player_info_remove_body encodes count and 16-byte uuid" {
+    let short_uuid: Vec<u8> = [1u8, 2u8, 3u8]
+    assert encode_player_info_remove_body(short_uuid.view_of()) is .None
+
+    let u = pr_test_uuid(0x10u8)
+    let .Some(body) = encode_player_info_remove_body(u.view_of()) else {
+        assert false
+        return
+    }
+    assert body.len() == 17u64
+    assert body[0] == 1u8
+    for i in 0u64..16u64 {
+        assert body[1u64 + i] == (0x10u8 + i.to_u8())
+    }
+}
+
+test "encode_player_info_update_body matches 26.4.1 layout and enforces signed textures" {
+    let u = pr_test_uuid(0x20u8)
+    let unsigned_props: Vec<ProfileProperty> = [
+        ProfileProperty { name: "textures", value: "abc", signature: "" },
+    ]
+    assert encode_player_info_update_body(u.view_of(), "Alice", unsigned_props.view_of(), true) is .None
+    assert encode_player_info_update_body(u.view_of(), "../bad", [], true) is .None
+
+    let props: Vec<ProfileProperty> = [
+        ProfileProperty { name: "extra", value: "keep", signature: "" },
+        ProfileProperty { name: "textures", value: "new-val", signature: "new-sig" },
+    ]
+    let .Some(body) = encode_player_info_update_body(u.view_of(), "Alice", props.view_of(), true) else {
+        assert false
+        return
+    }
+    assert body[0] == 0x09u8
+    let .Some((count, p1)) = read_varint(body.view_of(), 1u64) else {
+        assert false
+        return
+    }
+    assert count == 1i32
+    for i in 0u64..16u64 {
+        assert body[p1 + i] == (0x20u8 + i.to_u8())
+    }
+    let .Some((name, p2)) = read_string(body.view_of(), p1 + 16u64, 16u64) else {
+        assert false
+        return
+    }
+    assert name == "Alice"
+    let .Some((pcnt, p3)) = read_varint(body.view_of(), p2) else {
+        assert false
+        return
+    }
+    assert pcnt == 2i32
+    let .Some((n0, p4)) = read_string(body.view_of(), p3, 64u64) else {
+        assert false
+        return
+    }
+    let .Some((v0, p5)) = read_string(body.view_of(), p4, 32_767u64) else {
+        assert false
+        return
+    }
+    assert n0 == "extra" && v0 == "keep" && body[p5] == 0u8
+    let .Some((n1, p6)) = read_string(body.view_of(), p5 + 1u64, 64u64) else {
+        assert false
+        return
+    }
+    let .Some((v1, p7)) = read_string(body.view_of(), p6, 32_767u64) else {
+        assert false
+        return
+    }
+    assert n1 == "textures" && v1 == "new-val" && body[p7] == 1u8
+    let .Some((s1, p8)) = read_string(body.view_of(), p7 + 1u64, 1_024u64) else {
+        assert false
+        return
+    }
+    assert s1 == "new-sig"
+    assert p8 + 1u64 == body.len()
+    assert body[p8] == 1u8
+}
+
+test "replace_texture_properties preserves unrelated entries and rejects unsigned data" {
+    let existing: Vec<ProfileProperty> = [
+        ProfileProperty { name: "custom", value: "v0", signature: "" },
+        ProfileProperty { name: "textures", value: "old-v", signature: "old-s" },
+    ]
+    assert replace_texture_properties(existing.view_of(), .Some(xb_proxy_addons.SkinTexture { value: "v", signature: "" })) is .None
+
+    let .Some(updated) = replace_texture_properties(existing.view_of(), .Some(xb_proxy_addons.SkinTexture { value: "new-v", signature: "new-s" })) else {
+        assert false
+        return
+    }
+    assert updated.len() == 2u64
+    assert updated[0].name == "custom" && updated[0].value == "v0"
+    assert updated[1].name == "textures" && updated[1].value == "new-v" && updated[1].signature == "new-s"
+
+    let .Some(cleared) = replace_texture_properties(updated.view_of(), .None) else {
+        assert false
+        return
+    }
+    assert cleared.len() == 1u64 && cleared[0].name == "custom"
+}
+
+test "session and viewer eligibility exclude closing, inactive, and cross-backend sessions" {
+    let target = pr_test_conn(1, "Alice", "lobby", 0x01u8, 779)
+    assert skin_session_is_active(target)
+    assert viewer_can_receive_profile_refresh(target, "LOBBY")
+    assert !viewer_can_receive_profile_refresh(target, "arena")
+    assert !viewer_can_receive_profile_refresh(target, "")
+
+    let closing = pr_test_conn(2, "Bob", "lobby", 0x02u8, 779)
+    closing.closing = true
+    assert !skin_session_is_active(closing)
+
+    let reconnecting = pr_test_conn(3, "Carol", "lobby", 0x03u8, 779)
+    reconnecting.reconnecting = true
+    assert !skin_session_is_active(reconnecting)
+
+    let awaiting = pr_test_conn(4, "Dave", "lobby", 0x04u8, 779)
+    awaiting.awaiting_config_ack = true
+    assert !skin_session_is_active(awaiting)
+
+    let cfg_conn = pr_test_conn(5, "Eve", "lobby", 0x05u8, 779)
+    cfg_conn.phase = Phase.Config
+    assert !skin_session_is_active(cfg_conn)
+}
+
+test "queue_plain_profile_refresh_to_conns closes bundle, orders remove then update, and skips ineligible viewers" {
+    let conns: Map<i32, ClientConn> = Map.new()
+    let target = pr_test_conn(10, "Alice", "lobby", 0x40u8, 779)
+    target.properties = [
+        ProfileProperty { name: "custom", value: "keep", signature: "" },
+        ProfileProperty { name: "textures", value: "old-val", signature: "old-sig" },
+    ]
+    let viewer = pr_test_conn(11, "ViewerOne", "lobby", 0x50u8, 779)
+    viewer.in_s2c_bundle = true
+    let other_srv = pr_test_conn(12, "OtherSrv", "arena", 0x60u8, 779)
+    let closing = pr_test_conn(13, "ClosingOne", "lobby", 0x70u8, 779)
+    closing.closing = true
+
+    conns.insert(10, move target)
+    conns.insert(11, move viewer)
+    conns.insert(12, move other_srv)
+    conns.insert(13, move closing)
+
+    let miss = queue_plain_profile_refresh_to_conns(mut conns, .None, "MissingOne", .Some(xb_proxy_addons.SkinTexture { value: "x", signature: "y" }), true)
+    assert !miss.target_found && !miss.target_active && miss.viewers_updated == 0u64
+
+    let next_tex = xb_proxy_addons.SkinTexture { value: "new-val", signature: "new-sig" }
+    let res = queue_plain_profile_refresh_to_conns(mut conns, .None, "alice", .Some(next_tex), true)
+    assert res.target_found && res.target_active && res.changed
+    assert res.viewers_updated == 2u64
+    assert res.viewers_skipped == 2u64
+
+    let .Some(t_after) = conns.remove(10) else {
+        assert false
+        return
+    }
+    assert t_after.properties.len() == 2u64
+    assert t_after.properties[0].name == "custom"
+    assert t_after.properties[1].name == "textures" && t_after.properties[1].value == "new-val" && t_after.properties[1].signature == "new-sig"
+
+    let .Some(v_after) = conns.remove(11) else {
+        assert false
+        return
+    }
+    assert !v_after.in_s2c_bundle
+    let .Some(p0) = take_frame(mut v_after.outbox, -1) else {
+        assert false
+        return
+    }
+    let .Some((id0, _)) = read_varint(p0.view_of(), 0u64) else {
+        assert false
+        return
+    }
+    assert id0 == 0i32
+    let .Some(p1) = take_frame(mut v_after.outbox, -1) else {
+        assert false
+        return
+    }
+    let .Some((id1, _)) = read_varint(p1.view_of(), 0u64) else {
+        assert false
+        return
+    }
+    assert id1 == 71i32
+    let .Some(p2) = take_frame(mut v_after.outbox, -1) else {
+        assert false
+        return
+    }
+    let .Some((id2, at2)) = read_varint(p2.view_of(), 0u64) else {
+        assert false
+        return
+    }
+    assert id2 == 72i32
+    assert p2[at2] == 0x09u8
+    assert v_after.outbox.len() == 0u64
+
+    let .Some(o_after) = conns.remove(12) else {
+        assert false
+        return
+    }
+    assert o_after.outbox.len() == 0u64
+    let .Some(c_after) = conns.remove(13) else {
+        assert false
+        return
+    }
+    assert c_after.outbox.len() == 0u64
+}

@@ -1,0 +1,81 @@
+/// Regression tests for `/bugreports status` across live op, deop, and re-op transitions.
+namespace xb_server
+
+priv fn bug_cmd_assert_perm_and_tree(
+    pkts: [(i32, Vec<u8>)],
+    expected_eid: i32,
+    expected_event: i8,
+    want_bugreports: bool,
+) {
+    let perms = op_test_perm_events(pkts)
+    assert perms.len() == 1u64
+    let (perm_idx, ev) = perms[0]
+    assert ev.entity_id == expected_eid
+    assert ev.event_id == expected_event
+    let .Some((cmd_idx, tree)) = op_test_last_commands(pkts) else {
+        assert false
+        return
+    }
+    assert perm_idx < cmd_idx
+    assert op_test_tree_has_literal(tree, "bugreports") == want_bugreports
+}
+
+test "bugreports status follows live op, deop, and re-op transitions for empty and queued stores" {
+    let cfg = ServerConfig.default()
+    cfg.work_dir = "/bug_cmd_op_cycle"
+    cfg.world_dir = .None
+    cfg.compression_threshold = -1
+    cfg.enable_bug_reports = true
+    let srv = ServerState.minimal(move cfg)
+    srv.unix_millis = 1_700_000_000_000i64
+
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_plugins.HotLoader.Noop, xb_net.NetTransport.Loopback(hub_lay) } {
+        let (host, host_u) = op_test_attach_player(mut srv, hub, "127.0.0.1:43401", "HostProbe", 31, 0u8)
+
+        // Initial op-4 grants command tree access and /bugreports status on an empty queue.
+        let op1 = op_handle_names(mut srv, 0u64, "Server", 0.0, 64.0, 0.0, 0.0f32, 0.0f32, true, ["HostProbe"])
+        assert op1 == "Made HostProbe a server operator"
+        bug_cmd_assert_perm_and_tree(test_drain_packets(hub, host).view_of(), 31, 28i8, true)
+
+        assert beta_bug_command(mut srv, .Some(host.raw), "bugreports status") == .Some("")
+        let st1 = bug_test_drain_chats(hub, host)
+        assert st1.len() == 1u64
+        assert !st1[0].is_plain()
+        assert st1[0].color == .Some("gray")
+        assert st1[0].italic == .Some(false)
+        assert bug_test_flat_text(st1[0]) == "BUGREPORTS queued=0 dropped=0"
+
+        // Deop revokes command tree visibility and masks /bugreports status immediately.
+        let deop = op_handle_names(mut srv, 0u64, "Server", 0.0, 64.0, 0.0, 0.0f32, 0.0f32, false, ["HostProbe"])
+        assert deop == "Made HostProbe no longer a server operator"
+        bug_cmd_assert_perm_and_tree(test_drain_packets(hub, host).view_of(), 31, 24i8, false)
+
+        assert beta_bug_command(mut srv, .Some(host.raw), "bugreports status") == .Some("")
+        let denied = bug_test_drain_chats(hub, host)
+        assert denied.len() == 1u64
+        assert !denied[0].is_plain()
+        assert denied[0].color == .Some("red")
+        assert denied[0].italic == .Some(false)
+        assert bug_test_flat_text(denied[0]).starts_with("Unknown or incomplete command")
+
+        // Re-op restores both command tree visibility and /bugreports status (empty and queued).
+        let op2 = op_handle_names(mut srv, 0u64, "Server", 0.0, 64.0, 0.0, 0.0f32, 0.0f32, true, ["HostProbe"])
+        assert op2 == "Made HostProbe a server operator"
+        bug_cmd_assert_perm_and_tree(test_drain_packets(hub, host).view_of(), 31, 28i8, true)
+
+        assert beta_bug_command(mut srv, .Some(host.raw), "bugreports status") == .Some("")
+        let st2 = bug_test_drain_chats(hub, host)
+        assert st2.len() == 1u64
+        assert bug_test_flat_text(st2[0]) == "BUGREPORTS queued=0 dropped=0"
+
+        assert srv.beta_bugs.commit(host_u.to_dashed_str(), 1_700_000_000_000u64, "{\"note\":\"x\"}") == .Ok(1u64)
+        assert beta_bug_command(mut srv, .Some(host.raw), "bugreports status") == .Some("")
+        let st3 = bug_test_drain_chats(hub, host)
+        assert st3.len() == 1u64
+        assert bug_test_flat_text(st3[0]) == "BUGREPORTS queued=1 dropped=0"
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}

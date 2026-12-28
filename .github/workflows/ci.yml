@@ -20,18 +20,50 @@ env:
   BLOOD_VERSION: "0.0.23"
   BLOOD_INSTALLER_REF: "f3fc22cb0beab5bef698feaf274a7d472deb61af"
   BLOOD_INSTALLER_SHA256: "efcfc001edd1fe2ca77705a0efbed7b780ce7efc7516ed6d64ec13699e1c6fc3"
+  BLOOD_INSTALLER_PS1_SHA256: "68054b2c7d02595580bd62ad697130fba586b082cade2b52a941c9aac8bab69a"
   BLOOD_CPU: "generic"
 
 jobs:
   check-and-test:
-    name: Check, Audit & Test (ubuntu-24.04)
-    runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    name: Check, Audit & Test (${{ matrix.runner }} / ${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            arch: linux-x86_64
+            elf_machine: 62
+          - runner: ubuntu-24.04-arm
+            arch: linux-arm64
+            elf_machine: 183
+    env:
+      BLOOD_CPU: "generic"
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
+
+      - name: Verify runner architecture matches canonical target
+        env:
+          EXPECTED_ARCH: ${{ matrix.arch }}
+        run: |
+          mach="$(uname -m)"
+          case "$mach" in
+            x86_64|amd64)   actual="linux-x86_64" ;;
+            aarch64|arm64)  actual="linux-arm64" ;;
+            *)
+              echo "FAIL: unsupported runner uname -m: $mach" >&2
+              exit 1
+              ;;
+          esac
+          if [ "$actual" != "$EXPECTED_ARCH" ]; then
+            echo "FAIL: runner arch mismatch: expected $EXPECTED_ARCH, got $actual (uname -m=$mach)" >&2
+            exit 1
+          fi
+          echo "ok: canonical runner arch=$actual (uname -m=$mach, BLOOD_CPU=$BLOOD_CPU)"
 
       - name: Configure Blood cache paths
         run: |
@@ -44,6 +76,8 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             clang \
             libssl-dev \
+            libcrypt-dev \
+            pkg-config \
             binutils \
             curl \
             ca-certificates \
@@ -95,7 +129,9 @@ jobs:
         run: python3 tools/plugin_sources.py verify
 
       - name: Architecture gate
-        run: ./tools/check-arch.sh
+        run: |
+          ./tools/check-arch.sh --self-test
+          ./tools/check-arch.sh
 
       - name: EULA and clean-room hygiene gate
         run: ./tools/check-eula.sh
@@ -108,5 +144,680 @@ jobs:
             python3 tools/pre_public_audit.py
           fi
 
+      - name: Verify release archive verifier self-tests
+        run: python3 tools/test_release_archive.py --self-test
+
       - name: Run Blood test suite (source-only, no EULA acceptance)
         run: blood test --all-reaching --skip-tag vanilla
+
+      - name: Build and smoke-test xbeichen
+        env:
+          EXPECTED_ELF_MACHINE: ${{ matrix.elf_machine }}
+        run: |
+          blood build --release --export-rt xbeichen.main -o "$RUNNER_TEMP/xbeichen"
+          python3 -c '
+          import struct, sys
+          path, want = sys.argv[1], int(sys.argv[2])
+          with open(path, "rb") as fh:
+              hdr = fh.read(20)
+          assert hdr[:4] == b"\x7fELF" and hdr[4] == 2 and hdr[5] == 1, f"bad ELF64 LE header in {path}"
+          got = struct.unpack_from("<H", hdr, 18)[0]
+          assert got == want, f"ELF e_machine mismatch for {path}: expected {want}, got {got}"
+          print(f"ok: {path} ELF64 LE e_machine={got}")
+          ' "$RUNNER_TEMP/xbeichen" "$EXPECTED_ELF_MACHINE"
+          ldd "$RUNNER_TEMP/xbeichen"
+          nm -D --defined-only "$RUNNER_TEMP/xbeichen" | grep -E ' (_*blood_rt_|xb_hot_)' >/dev/null
+          "$RUNNER_TEMP/xbeichen" --help
+          smoke_dir="$(mktemp -d "$RUNNER_TEMP/xb-server-smoke.XXXXXX")"
+          trap 'rm -rf "$smoke_dir"' EXIT
+          "$RUNNER_TEMP/xbeichen" --work-dir "$smoke_dir" --generate-config
+          test -s "$smoke_dir/server.toml"
+          set +e
+          "$RUNNER_TEMP/xbeichen" --work-dir "$smoke_dir" >/dev/null 2>&1
+          eula_rc=$?
+          set -e
+          test "$eula_rc" -eq 2
+          grep -q '^eula=false$' "$smoke_dir/eula.txt"
+
+      - name: Build and smoke-test xbeichen_proxy (OpenSSL 3 shim link check)
+        env:
+          EXPECTED_ELF_MACHINE: ${{ matrix.elf_machine }}
+        run: |
+          blood build --release xbeichen_proxy.main -o "$RUNNER_TEMP/xbeichen_proxy"
+          python3 -c '
+          import struct, sys
+          path, want = sys.argv[1], int(sys.argv[2])
+          with open(path, "rb") as fh:
+              hdr = fh.read(20)
+          assert hdr[:4] == b"\x7fELF" and hdr[4] == 2 and hdr[5] == 1, f"bad ELF64 LE header in {path}"
+          got = struct.unpack_from("<H", hdr, 18)[0]
+          assert got == want, f"ELF e_machine mismatch for {path}: expected {want}, got {got}"
+          print(f"ok: {path} ELF64 LE e_machine={got}")
+          ' "$RUNNER_TEMP/xbeichen_proxy" "$EXPECTED_ELF_MACHINE"
+          ldd "$RUNNER_TEMP/xbeichen_proxy" | tee "$RUNNER_TEMP/xbeichen_proxy.ldd"
+          grep -q 'libssl\.so' "$RUNNER_TEMP/xbeichen_proxy.ldd"
+          grep -q 'libcrypto\.so' "$RUNNER_TEMP/xbeichen_proxy.ldd"
+          "$RUNNER_TEMP/xbeichen_proxy" --help
+          smoke_dir="$(mktemp -d "$RUNNER_TEMP/xb-proxy-smoke.XXXXXX")"
+          trap 'rm -rf "$smoke_dir"' EXIT
+          cat > "$smoke_dir/proxy.toml" <<'TOML'
+          bind = "127.0.0.1:0"
+          online-mode = false
+          player-info-forwarding-mode = "none"
+
+          [servers]
+          main = "127.0.0.1:25566"
+          try = ["main"]
+          TOML
+          "$RUNNER_TEMP/xbeichen_proxy" --config "$smoke_dir/proxy.toml" --check-config
+          set +e
+          "$RUNNER_TEMP/xbeichen_proxy" --config "$smoke_dir/proxy.toml" >/dev/null 2>&1
+          eula_rc=$?
+          set -e
+          test "$eula_rc" -eq 1
+          grep -q '^eula=false$' "$smoke_dir/eula.txt"
+
+      - name: Stage Linux priority bundle (${{ matrix.arch }})
+        run: |
+          ./tools/stage_release.sh \
+            --version "ci-check" \
+            --arch "${{ matrix.arch }}" \
+            --plugin-set priority \
+            --out "dist/release"
+
+      - name: Verify SHA256SUMS and archived Linux priority bundle
+        env:
+          ARTIFACT_NAME: beichenmc-ci-check-${{ matrix.arch }}
+          EXPECTED_ELF_MACHINE: ${{ matrix.elf_machine }}
+        run: |
+          set -euo pipefail
+          (cd dist/release && sha256sum -c SHA256SUMS && cat SHA256SUMS)
+
+          tarball="$PWD/dist/release/${ARTIFACT_NAME}.tar.gz"
+          sums="$PWD/dist/release/SHA256SUMS"
+          test -f "$tarball" && test ! -L "$tarball"
+          test -f "$sums" && test ! -L "$sums"
+
+          python3 tools/test_release_archive.py \
+            --archive "$tarball" \
+            --sums "$sums" \
+            --plugin-set priority
+
+          smoke_root="$(mktemp -d "$RUNNER_TEMP/beichenmc-ci-archive-smoke.XXXXXX")"
+          cleanup() {
+            rc=$?
+            if [ -n "$smoke_root" ] && [ ! -L "$smoke_root" ] && [ -d "$smoke_root" ]; then
+              rm -rf -- "$smoke_root"
+            fi
+            return "$rc"
+          }
+          trap cleanup EXIT
+
+          test "${BASH_VERSINFO[0]}" -gt 5 || { test "${BASH_VERSINFO[0]}" -eq 5 && test "${BASH_VERSINFO[1]}" -ge 1; }
+          tar -xzf "$tarball" -C "$smoke_root"
+          pkg_dir="$smoke_root/$ARTIFACT_NAME"
+          test -d "$pkg_dir" && test ! -L "$pkg_dir"
+
+          for f in beichenmc beichenmc-geyser xbeichen xbeichen_proxy xb_pregen; do
+            test ! -L "$pkg_dir/$f"
+            test -f "$pkg_dir/$f"
+            test -x "$pkg_dir/$f"
+          done
+          for f in LICENSE README.md CHANGELOG.md docs/PROXY_SETUP.md docs/EULA_COMPLIANCE.md docs/GEYSER.md; do
+            test ! -L "$pkg_dir/$f"
+            test -s "$pkg_dir/$f"
+          done
+          test -z "$(find "$pkg_dir" -mindepth 1 \( -type l -o \( ! -type f -a ! -type d \) \) -print)"
+          so_count="$(find "$pkg_dir/plugins" -maxdepth 1 -type f -name '*.so' | wc -l)"
+          test "$so_count" -eq 14
+
+          python3 -c '
+          import glob, os, struct, sys
+          pkg_dir, want = sys.argv[1], int(sys.argv[2])
+          paths = [os.path.join(pkg_dir, n) for n in ("xbeichen", "xbeichen_proxy", "xb_pregen")]
+          paths.extend(sorted(glob.glob(os.path.join(pkg_dir, "plugins", "*.so"))))
+          for p in paths:
+              with open(p, "rb") as fh:
+                  hdr = fh.read(20)
+              assert len(hdr) == 20 and hdr[:4] == b"\x7fELF", f"not ELF: {p}"
+              assert hdr[4] == 2 and hdr[5] == 1, f"expected ELF64 LE: {p}"
+              got = struct.unpack_from("<H", hdr, 18)[0]
+              assert got == want, f"ELF e_machine mismatch for {p}: expected {want}, got {got}"
+          print(f"ok: {len(paths)} ELF64 LE artifacts match e_machine={want}")
+          ' "$pkg_dir" "$EXPECTED_ELF_MACHINE"
+
+          bash -n "$pkg_dir/beichenmc" "$pkg_dir/beichenmc-geyser"
+
+          smoke_loader="$smoke_root/xbeichen"
+          blood build --release --export-rt xb_plugin_smoke.main -o "$smoke_loader"
+          mapfile -d '' -t pkg_plugins < <(find "$pkg_dir/plugins" -maxdepth 1 -type f -name '*.so' -print0 | sort -z)
+          test "${#pkg_plugins[@]}" -gt 0
+          test "${#pkg_plugins[@]}" -eq "$so_count"
+          "$smoke_loader" "${pkg_plugins[@]}"
+          echo "ok: loaded ${#pkg_plugins[@]} packaged plugin .so files via xb_plugin_smoke.main"
+
+          caller_dir="$smoke_root/caller"
+          mkdir -p "$caller_dir" "$smoke_root/home"
+          run_clean() {
+            env -i PATH="/usr/bin:/bin" HOME="$smoke_root/home" "$@"
+          }
+          cd "$caller_dir"
+
+          run_clean "$pkg_dir/beichenmc" --help > "$smoke_root/launcher-help.txt"
+          grep -q -- '--standalone' "$smoke_root/launcher-help.txt"
+          grep -q -- '--backend' "$smoke_root/launcher-help.txt"
+          grep -q -- '--proxy' "$smoke_root/launcher-help.txt"
+          grep -q -- '--check-config' "$smoke_root/launcher-help.txt"
+
+          run_clean "$pkg_dir/beichenmc" --backend --help > "$smoke_root/backend-help.txt"
+          grep -q 'Usage: xbeichen' "$smoke_root/backend-help.txt"
+
+          run_clean "$pkg_dir/beichenmc" --proxy --help > "$smoke_root/proxy-help.txt"
+          grep -q -- '--check-config' "$smoke_root/proxy-help.txt"
+
+          run_clean "$pkg_dir/xb_pregen" --help > "$smoke_root/pregen-help.txt"
+          grep -q 'usage: xb_pregen' "$smoke_root/pregen-help.txt"
+
+          run_clean "$pkg_dir/beichenmc-geyser" --help > "$smoke_root/geyser-help.txt"
+          grep -q -- '--work-dir' "$smoke_root/geyser-help.txt"
+          grep -q 'Geyser-Standalone.jar' "$smoke_root/geyser-help.txt"
+
+          empty_geyser="$smoke_root/empty-geyser"
+          mkdir -p "$empty_geyser"
+          if run_clean "$pkg_dir/beichenmc-geyser" --work-dir "$empty_geyser" >/dev/null 2>&1; then
+            echo "FAIL: beichenmc-geyser unexpectedly succeeded without Geyser-Standalone.jar" >&2
+            exit 1
+          fi
+
+          gen_dir="$smoke_root/backend-gen"
+          mkdir -p "$gen_dir"
+          run_clean BEICHEN_EDGE_GATE=0 "$pkg_dir/beichenmc" --generate-config --work-dir "$gen_dir" > "$smoke_root/gen.txt"
+          test -s "$gen_dir/server.toml"
+
+          run_clean BEICHEN_EDGE_GATE=0 "$pkg_dir/beichenmc" --proxy --help > "$smoke_root/override-proxy-help.txt"
+          grep -q -- '--check-config' "$smoke_root/override-proxy-help.txt"
+          run_clean BEICHEN_EDGE_GATE=1 "$pkg_dir/beichenmc" --backend --help > "$smoke_root/override-backend-help.txt"
+          grep -q 'Usage: xbeichen' "$smoke_root/override-backend-help.txt"
+
+          proxy_dir="$smoke_root/proxy-check"
+          mkdir -p "$proxy_dir"
+          (umask 077 && head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n' > "$proxy_dir/forwarding.secret")
+          chmod 0600 "$proxy_dir/forwarding.secret"
+          (umask 077 && head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n' > "$smoke_root/wrong.secret")
+          chmod 0600 "$smoke_root/wrong.secret"
+          secret_canon="$(readlink -f "$proxy_dir/forwarding.secret")"
+          wrong_secret_canon="$(readlink -f "$smoke_root/wrong.secret")"
+          cat > "$proxy_dir/proxy.toml" <<'EOF'
+          bind = "127.0.0.1:25565"
+          motd = "CI Preflight"
+          show-max-players = 10
+          online-mode = true
+          force-key-authentication = false
+          player-info-forwarding-mode = "modern"
+          forwarding-secret-file = "forwarding.secret"
+
+          [servers]
+          standalone = "127.0.0.1:25566"
+          try = ["standalone"]
+
+          [via]
+          enabled = true
+          min-protocol = 763
+          max-protocol = 779
+          default-backend-protocol = 779
+          EOF
+
+          cp "$proxy_dir/proxy.toml" "$caller_dir/proxy.toml"
+          cp "$proxy_dir/forwarding.secret" "$caller_dir/forwarding.secret"
+          chmod 0600 "$caller_dir/forwarding.secret"
+          set +e
+          run_clean "$pkg_dir/beichenmc" --proxy --config proxy.toml --check-config >/dev/null 2>&1
+          caller_eula_rc=$?
+          set -e
+          test "$caller_eula_rc" -eq 2
+          test ! -e "$caller_dir/eula.txt"
+          test ! -e "$proxy_dir/eula.txt"
+
+          printf 'eula=true\n' > "$caller_dir/eula.txt"
+          cp "$caller_dir/eula.txt" "$smoke_root/caller-eula.before"
+          run_clean "$pkg_dir/beichenmc" --proxy --config proxy.toml --check-config > "$smoke_root/proxy-check-ok.txt"
+          grep -q 'Config OK:' "$smoke_root/proxy-check-ok.txt"
+          cmp -s "$smoke_root/caller-eula.before" "$caller_dir/eula.txt"
+          test ! -e "$proxy_dir/eula.txt"
+
+          set +e
+          run_clean \
+            BEICHEN_STANDALONE_BIND="127.0.0.1:25565" \
+            BEICHEN_STANDALONE_BACKEND="127.0.0.1:25566" \
+            BEICHEN_STANDALONE_SECRET_FILE="$secret_canon" \
+            BEICHEN_STANDALONE_ONLINE="true" \
+            "$pkg_dir/beichenmc" --proxy --config "$proxy_dir/proxy.toml" --check-config >/dev/null 2>&1
+          proxy_eula_rc=$?
+          set -e
+          test "$proxy_eula_rc" -eq 2
+          test ! -e "$proxy_dir/eula.txt"
+
+          printf 'eula=true\n' > "$proxy_dir/eula.txt"
+          cp "$proxy_dir/eula.txt" "$smoke_root/proxy-eula.before"
+          run_clean \
+            BEICHEN_STANDALONE_BIND="127.0.0.1:25565" \
+            BEICHEN_STANDALONE_BACKEND="127.0.0.1:25566" \
+            BEICHEN_STANDALONE_SECRET_FILE="$secret_canon" \
+            BEICHEN_STANDALONE_ONLINE="true" \
+            "$pkg_dir/beichenmc" --proxy --config "$proxy_dir/proxy.toml" --check-config > "$smoke_root/handshake-ok.txt"
+          grep -q 'Config OK:' "$smoke_root/handshake-ok.txt"
+          cmp -s "$smoke_root/proxy-eula.before" "$proxy_dir/eula.txt"
+
+          if run_clean \
+            BEICHEN_STANDALONE_BIND="127.0.0.1:25565" \
+            BEICHEN_STANDALONE_BACKEND="127.0.0.1:25566" \
+            BEICHEN_STANDALONE_SECRET_FILE="$secret_canon" \
+            BEICHEN_STANDALONE_ONLINE="false" \
+            "$pkg_dir/beichenmc" --proxy --config "$proxy_dir/proxy.toml" --check-config >/dev/null 2>&1; then
+            echo "FAIL: proxy preflight accepted mismatched BEICHEN_STANDALONE_ONLINE" >&2
+            exit 1
+          fi
+
+          if run_clean \
+            BEICHEN_STANDALONE_BIND="127.0.0.1:25565" \
+            BEICHEN_STANDALONE_BACKEND="127.0.0.1:25566" \
+            BEICHEN_STANDALONE_SECRET_FILE="$wrong_secret_canon" \
+            BEICHEN_STANDALONE_ONLINE="true" \
+            "$pkg_dir/beichenmc" --proxy --config "$proxy_dir/proxy.toml" --check-config >/dev/null 2>&1; then
+            echo "FAIL: proxy preflight accepted mismatched BEICHEN_STANDALONE_SECRET_FILE" >&2
+            exit 1
+          fi
+
+          if run_clean "$pkg_dir/beichenmc" --proxy --config "$smoke_root/missing.toml" --check-config >/dev/null 2>&1; then
+            echo "FAIL: proxy preflight unexpectedly accepted missing config" >&2
+            exit 1
+          fi
+
+          sa_dir="$smoke_root/standalone-check"
+          mkdir -p "$sa_dir"
+          if run_clean "$pkg_dir/beichenmc" --standalone --work-dir "$sa_dir" --bind 0.0.0.0 --online-mode false --check-config >/dev/null 2>&1; then
+            echo "FAIL: standalone preflight accepted --online-mode false on non-loopback bind" >&2
+            exit 1
+          fi
+          if run_clean BEICHEN_EDGE_GATE=1 "$pkg_dir/beichenmc" --work-dir "$sa_dir" --check-config -- --forwarding none >/dev/null 2>&1; then
+            echo "FAIL: standalone preflight accepted forbidden --forwarding override after --" >&2
+            exit 1
+          fi
+
+          mkdir -p "$caller_dir/sa-ok"
+          cp "$proxy_dir/proxy.toml" "$caller_dir/sa-ok/proxy.toml"
+          cp "$proxy_dir/forwarding.secret" "$caller_dir/sa-ok/forwarding.secret"
+          chmod 0600 "$caller_dir/sa-ok/forwarding.secret"
+          set +e
+          run_clean "$pkg_dir/beichenmc" \
+            --work-dir sa-ok \
+            --bind 127.0.0.1 \
+            --port 25565 \
+            --backend-port 25566 \
+            --online-mode true \
+            --proxy-config sa-ok/proxy.toml \
+            --check-config >/dev/null 2>&1
+          sa_eula_rc=$?
+          set -e
+          test "$sa_eula_rc" -eq 2
+          test ! -e "$caller_dir/sa-ok/eula.txt"
+
+          printf 'eula=true\n' > "$caller_dir/sa-ok/eula.txt"
+          cp "$caller_dir/sa-ok/eula.txt" "$smoke_root/sa-eula.before"
+          run_clean "$pkg_dir/beichenmc" \
+            --work-dir sa-ok \
+            --bind 127.0.0.1 \
+            --port 25565 \
+            --backend-port 25566 \
+            --online-mode true \
+            --proxy-config sa-ok/proxy.toml \
+            --check-config > "$smoke_root/standalone-check-ok.txt"
+          cmp -s "$smoke_root/sa-eula.before" "$caller_dir/sa-ok/eula.txt"
+
+          if grep -Fq -f "$proxy_dir/forwarding.secret" "$smoke_root"/*.txt; then
+            echo "FAIL: forwarding secret material leaked into smoke-check output" >&2
+            exit 1
+          fi
+
+          echo "ok: CI Linux priority archive smoke checks passed"
+
+  windows-priority-check:
+    name: Build & Stage Priority (windows-latest / windows-x86_64)
+    runs-on: windows-latest
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      BLOOD_CPU: "generic"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Configure Blood cache paths
+        run: |
+          "BLOOD_CACHE_DIR=$env:RUNNER_TEMP\blood-cache" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "BLOOD_DB=$env:RUNNER_TEMP\blood-db" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Cache Blood ${{ env.BLOOD_VERSION }} toolchain
+        id: cache-blood
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~\AppData\Local\Programs\Blood
+          key: blood-toolchain-${{ runner.os }}-${{ runner.arch }}-${{ env.BLOOD_VERSION }}-22bc7b48
+
+      - name: Configure MSVC and Windows SDK
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Configure LLVM Clang and OpenSSL 3 paths
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $clangCandidates = @(
+            "C:\Program Files\LLVM\bin"
+          )
+          if ($env:VCINSTALLDIR) {
+            $clangCandidates += (Join-Path $env:VCINSTALLDIR "Tools\Llvm\x64\bin")
+          }
+          $clangBin = $null
+          if (Get-Command clang.exe -ErrorAction SilentlyContinue) {
+            $clangBin = Split-Path -Parent (Get-Command clang.exe).Source
+          } else {
+            foreach ($cand in $clangCandidates) {
+              if (Test-Path -LiteralPath (Join-Path $cand "clang.exe") -PathType Leaf) {
+                $clangBin = $cand
+                break
+              }
+            }
+          }
+          if ([string]::IsNullOrEmpty($clangBin)) {
+            throw "FAIL: clang.exe not found on Windows runner"
+          }
+          $clangBin | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+          & (Join-Path $clangBin "clang.exe") --version
+          if ($LASTEXITCODE -ne 0) { throw "FAIL: clang.exe --version failed" }
+          $lldLink = Join-Path $clangBin "lld-link.exe"
+          if (-not (Test-Path -LiteralPath $lldLink -PathType Leaf)) {
+            throw "FAIL: lld-link.exe not found alongside clang.exe in $clangBin"
+          }
+
+          $osslCandidates = @()
+          foreach ($var in @($env:OPENSSL_DIR, $env:OPENSSL_ROOT_DIR)) {
+            if (-not [string]::IsNullOrWhiteSpace($var)) { $osslCandidates += $var }
+          }
+          $osslCandidates += @(
+            "C:\Program Files\OpenSSL-Win64",
+            "C:\Program Files\OpenSSL",
+            "C:\OpenSSL-Win64",
+            "C:\vcpkg\installed\x64-windows"
+          )
+          $osslRoot = $null
+          $osslInclude = $null
+          $osslLib = $null
+          $osslBin = $null
+          foreach ($root in $osslCandidates) {
+            if (-not (Test-Path -LiteralPath $root -PathType Container)) { continue }
+            $inc = Join-Path $root "include"
+            $verHdr = Join-Path $inc "openssl\opensslv.h"
+            if (-not (Test-Path -LiteralPath $verHdr -PathType Leaf)) { continue }
+            $verText = Get-Content -LiteralPath $verHdr -Raw
+            if ($verText -notmatch 'OPENSSL_VERSION_MAJOR\s+3\b' -and $verText -notmatch 'OPENSSL_VERSION_STR\s+"3\.') { continue }
+            if (-not (Test-Path -LiteralPath (Join-Path $inc "openssl\ssl.h") -PathType Leaf)) { continue }
+            if (-not (Test-Path -LiteralPath (Join-Path $inc "openssl\evp.h") -PathType Leaf)) { continue }
+
+            $libDir = $null
+            foreach ($ld in @("lib\VC\x64\MD", "lib\VC", "lib")) {
+              $candLib = Join-Path $root $ld
+              if ((Test-Path -LiteralPath (Join-Path $candLib "libssl.lib") -PathType Leaf) -and
+                  (Test-Path -LiteralPath (Join-Path $candLib "libcrypto.lib") -PathType Leaf)) {
+                $libDir = $candLib
+                break
+              }
+            }
+            if ([string]::IsNullOrEmpty($libDir)) { continue }
+
+            $binDir = Join-Path $root "bin"
+            if (-not ((Test-Path -LiteralPath (Join-Path $binDir "libssl-3-x64.dll") -PathType Leaf) -and
+                      (Test-Path -LiteralPath (Join-Path $binDir "libcrypto-3-x64.dll") -PathType Leaf))) {
+              continue
+            }
+
+            $osslRoot = $root
+            $osslInclude = $inc
+            $osslLib = $libDir
+            $osslBin = $binDir
+            break
+          }
+          if ([string]::IsNullOrEmpty($osslRoot)) {
+            throw "FAIL: matching OpenSSL 3 x64 installation (headers, libssl.lib/libcrypto.lib, libssl-3-x64.dll/libcrypto-3-x64.dll) not found"
+          }
+          "OPENSSL_DIR=$osslRoot" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "OPENSSL_ROOT_DIR=$osslRoot" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "OPENSSL_INCLUDE_DIR=$osslInclude" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "OPENSSL_LIB_DIR=$osslLib" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "OPENSSL_BIN_DIR=$osslBin" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          $newInclude = if ($env:INCLUDE) { "$osslInclude;$env:INCLUDE" } else { $osslInclude }
+          $newLib = if ($env:LIB) { "$osslLib;$env:LIB" } else { $osslLib }
+          "INCLUDE=$newInclude" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "LIB=$newLib" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          $osslBin | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+          Write-Host "ok: OpenSSL 3 root=$osslRoot include=$osslInclude lib=$osslLib bin=$osslBin"
+
+      - name: Install Blood ${{ env.BLOOD_VERSION }}
+        if: steps.cache-blood.outputs.cache-hit != 'true'
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $installer = Join-Path $env:RUNNER_TEMP "blood-install.ps1"
+          try {
+            Invoke-WebRequest -UseBasicParsing -Uri "https://github.com/anomalyco/blood/raw/$($env:BLOOD_INSTALLER_REF)/tools/install/install.ps1" -OutFile $installer
+            $actualHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $installer).Hash.ToLowerInvariant()
+            $expectedHash = $env:BLOOD_INSTALLER_PS1_SHA256.ToLowerInvariant()
+            if ($actualHash -ne $expectedHash) {
+              throw "FAIL: install.ps1 SHA-256 mismatch: expected $expectedHash, got $actualHash"
+            }
+            & pwsh -NoProfile -ExecutionPolicy Bypass -File $installer -Version $env:BLOOD_VERSION
+          } finally {
+            Remove-Item -Force -ErrorAction SilentlyContinue $installer
+          }
+
+      - name: Add Blood to PATH and verify
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $bloodBin = Join-Path $env:LOCALAPPDATA "Programs\Blood\bin"
+          $bloodBin | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+          $ver = & (Join-Path $bloodBin "blood.exe") --version
+          Write-Host $ver
+          if ($LASTEXITCODE -ne 0 -or $ver -notmatch [regex]::Escape($env:BLOOD_VERSION)) {
+            throw "Expected Blood $($env:BLOOD_VERSION), got: $ver"
+          }
+
+      - name: Verify release archive verifier self-tests
+        run: python tools/test_release_archive.py --self-test
+
+      - name: Fetch locked dependencies
+        run: blood pkg fetch
+
+      - name: Stage Windows priority bundle
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if (-not (Test-Path -LiteralPath "tools/stage_release.ps1" -PathType Leaf)) {
+            throw "FAIL: tools/stage_release.ps1 is missing; refusing partial/false pass"
+          }
+          & pwsh -NoProfile -ExecutionPolicy Bypass -File "tools/stage_release.ps1" `
+            -Version "ci-check" `
+            -Arch "windows-x86_64" `
+            -PluginSet "priority" `
+            -Out "dist/release"
+          if ($LASTEXITCODE -ne 0) {
+            throw "FAIL: stage_release.ps1 exited with code $LASTEXITCODE"
+          }
+
+      - name: Verify Windows ZIP PE AMD64 archive and run launcher fail-closed checks
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $zipPath = "dist/release/beichenmc-ci-check-windows-x86_64.zip"
+          $sumsPath = "dist/release/SHA256SUMS"
+          python tools/test_release_archive.py `
+            --archive $zipPath `
+            --sums $sumsPath `
+            --plugin-set priority
+          if ($LASTEXITCODE -ne 0) {
+            throw "FAIL: Windows release archive verification failed"
+          }
+
+          $smokeRoot = Join-Path $env:RUNNER_TEMP ("beichenmc-win-smoke-" + [System.Guid]::NewGuid().ToString("N"))
+          New-Item -ItemType Directory -Path $smokeRoot -Force | Out-Null
+          try {
+            Expand-Archive -LiteralPath $zipPath -DestinationPath $smokeRoot -Force
+            $pkgDir = Join-Path $smokeRoot "beichenmc-ci-check-windows-x86_64"
+            foreach ($f in @("beichenmc.cmd", "beichenmc.ps1", "beichenmc-geyser.cmd", "beichenmc-geyser.ps1", "xbeichen.exe", "xbeichen_proxy.exe", "xb_pregen.exe")) {
+              if (-not (Test-Path -LiteralPath (Join-Path $pkgDir $f) -PathType Leaf)) {
+                throw "FAIL: missing expected file in extracted Windows bundle: $f"
+              }
+            }
+            $dllCount = (Get-ChildItem -LiteralPath (Join-Path $pkgDir "plugins") -File -Filter "*.dll").Count
+            if ($dllCount -ne 14) {
+              throw "FAIL: expected 14 priority plugin DLLs, got $dllCount"
+            }
+
+            $callerDir = Join-Path $smokeRoot "caller"
+            New-Item -ItemType Directory -Path $callerDir -Force | Out-Null
+            Push-Location -LiteralPath $callerDir
+            try {
+              $helpOut = & (Join-Path $pkgDir "beichenmc.cmd") --help 2>&1 | Out-String
+              if ($LASTEXITCODE -ne 0 -or $helpOut -notmatch '--standalone' -or $helpOut -notmatch '--backend' -or $helpOut -notmatch '--proxy' -or $helpOut -notmatch '--check-config') {
+                throw "FAIL: beichenmc.cmd --help failed or missing expected flags"
+              }
+              $backendHelp = & (Join-Path $pkgDir "beichenmc.cmd") --backend --help 2>&1 | Out-String
+              if ($LASTEXITCODE -ne 0 -or $backendHelp -notmatch 'Usage: xbeichen') {
+                throw "FAIL: beichenmc.cmd --backend --help failed"
+              }
+              $proxyHelp = & (Join-Path $pkgDir "beichenmc.cmd") --proxy --help 2>&1 | Out-String
+              if ($LASTEXITCODE -ne 0 -or $proxyHelp -notmatch '--check-config') {
+                throw "FAIL: beichenmc.cmd --proxy --help failed"
+              }
+              $pregenHelp = & (Join-Path $pkgDir "xb_pregen.exe") --help 2>&1 | Out-String
+              if ($LASTEXITCODE -ne 0 -or $pregenHelp -notmatch 'usage: xb_pregen') {
+                throw "FAIL: xb_pregen.exe --help failed"
+              }
+              $geyserHelp = & (Join-Path $pkgDir "beichenmc-geyser.cmd") --help 2>&1 | Out-String
+              if ($LASTEXITCODE -ne 0 -or $geyserHelp -notmatch '--work-dir' -or $geyserHelp -notmatch 'Geyser-Standalone\.jar') {
+                throw "FAIL: beichenmc-geyser.cmd --help failed"
+              }
+
+              $emptyGeyser = Join-Path $smokeRoot "empty-geyser"
+              New-Item -ItemType Directory -Path $emptyGeyser -Force | Out-Null
+              & (Join-Path $pkgDir "beichenmc-geyser.cmd") --work-dir $emptyGeyser *> $null
+              if ($LASTEXITCODE -eq 0) {
+                throw "FAIL: beichenmc-geyser.cmd unexpectedly succeeded without Geyser-Standalone.jar"
+              }
+
+              $genDir = Join-Path $smokeRoot "backend-gen"
+              New-Item -ItemType Directory -Path $genDir -Force | Out-Null
+              & (Join-Path $pkgDir "xbeichen.exe") --work-dir $genDir --generate-config *> $null
+              if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath (Join-Path $genDir "server.toml") -PathType Leaf)) {
+                throw "FAIL: xbeichen.exe --generate-config failed"
+              }
+              & (Join-Path $pkgDir "xbeichen.exe") --work-dir $genDir *> $null
+              if ($LASTEXITCODE -ne 2) {
+                throw "FAIL: expected xbeichen.exe EULA gate exit code 2, got $LASTEXITCODE"
+              }
+              $eulaText = Get-Content -LiteralPath (Join-Path $genDir "eula.txt") -Raw
+              if ($eulaText -notmatch '(?m)^eula=false\r?$') {
+                throw "FAIL: expected eula=false in $genDir\eula.txt"
+              }
+
+              $proxyDir = Join-Path $smokeRoot "proxy-check"
+              New-Item -ItemType Directory -Path $proxyDir -Force | Out-Null
+              $rngBytes = New-Object byte[] 24
+              $rngBytes2 = New-Object byte[] 24
+              [System.Security.Cryptography.RandomNumberGenerator]::Fill($rngBytes)
+              [System.Security.Cryptography.RandomNumberGenerator]::Fill($rngBytes2)
+              $secretHex = ([System.BitConverter]::ToString($rngBytes)).Replace("-", "").ToLowerInvariant()
+              $wrongSecretHex = ([System.BitConverter]::ToString($rngBytes2)).Replace("-", "").ToLowerInvariant()
+              $secretFile = Join-Path $proxyDir "forwarding.secret"
+              $wrongSecretFile = Join-Path $smokeRoot "wrong.secret"
+              [System.IO.File]::WriteAllText($secretFile, $secretHex, [System.Text.UTF8Encoding]::new($false))
+              [System.IO.File]::WriteAllText($wrongSecretFile, $wrongSecretHex, [System.Text.UTF8Encoding]::new($false))
+              $proxyToml = Join-Path $proxyDir "proxy.toml"
+              @"
+          bind = "127.0.0.1:25565"
+          motd = "CI Preflight"
+          show-max-players = 10
+          online-mode = true
+          force-key-authentication = false
+          player-info-forwarding-mode = "modern"
+          forwarding-secret-file = "forwarding.secret"
+
+          [servers]
+          standalone = "127.0.0.1:25566"
+          try = ["standalone"]
+
+          [via]
+          enabled = true
+          min-protocol = 763
+          max-protocol = 779
+          default-backend-protocol = 779
+          "@ | Set-Content -LiteralPath $proxyToml -Encoding utf8NoBOM
+
+              $proxyCheckOk = & (Join-Path $pkgDir "beichenmc.cmd") --proxy --config $proxyToml --check-config 2>&1 | Out-String
+              if ($LASTEXITCODE -ne 0 -or $proxyCheckOk -notmatch 'Config OK:') {
+                throw "FAIL: beichenmc.cmd --proxy --check-config failed: $proxyCheckOk"
+              }
+              if ($proxyCheckOk.Contains($secretHex)) {
+                throw "FAIL: forwarding secret leaked into proxy check output"
+              }
+              if (Test-Path -LiteralPath (Join-Path $callerDir "eula.txt")) {
+                throw "FAIL: --check-config unexpectedly created eula.txt"
+              }
+
+              & (Join-Path $pkgDir "beichenmc.cmd") --proxy --config (Join-Path $smokeRoot "missing.toml") --check-config *> $null
+              if ($LASTEXITCODE -eq 0) {
+                throw "FAIL: proxy preflight unexpectedly accepted missing config"
+              }
+
+              $env:BEICHEN_STANDALONE_BIND = "127.0.0.1:25565"
+              $env:BEICHEN_STANDALONE_BACKEND = "127.0.0.1:25566"
+              $env:BEICHEN_STANDALONE_SECRET_FILE = $secretFile
+              $env:BEICHEN_STANDALONE_ONLINE = "true"
+              $hsOk = & (Join-Path $pkgDir "beichenmc.cmd") --proxy --config $proxyToml --check-config 2>&1 | Out-String
+              if ($LASTEXITCODE -ne 0 -or $hsOk -notmatch 'Config OK:' -or $hsOk.Contains($secretHex)) {
+                throw "FAIL: matching BEICHEN_STANDALONE_* handshake preflight failed"
+              }
+
+              $env:BEICHEN_STANDALONE_ONLINE = "false"
+              & (Join-Path $pkgDir "beichenmc.cmd") --proxy --config $proxyToml --check-config *> $null
+              if ($LASTEXITCODE -eq 0) {
+                throw "FAIL: proxy preflight accepted mismatched BEICHEN_STANDALONE_ONLINE"
+              }
+
+              $env:BEICHEN_STANDALONE_ONLINE = "true"
+              $env:BEICHEN_STANDALONE_SECRET_FILE = $wrongSecretFile
+              & (Join-Path $pkgDir "beichenmc.cmd") --proxy --config $proxyToml --check-config *> $null
+              if ($LASTEXITCODE -eq 0) {
+                throw "FAIL: proxy preflight accepted mismatched BEICHEN_STANDALONE_SECRET_FILE"
+              }
+
+              Remove-Item Env:BEICHEN_STANDALONE_BIND, Env:BEICHEN_STANDALONE_BACKEND, Env:BEICHEN_STANDALONE_SECRET_FILE, Env:BEICHEN_STANDALONE_ONLINE -ErrorAction SilentlyContinue
+
+              $saDir = Join-Path $smokeRoot "standalone-check"
+              New-Item -ItemType Directory -Path $saDir -Force | Out-Null
+              & (Join-Path $pkgDir "beichenmc.cmd") --standalone --work-dir $saDir --bind 0.0.0.0 --online-mode false --check-config *> $null
+              if ($LASTEXITCODE -eq 0) {
+                throw "FAIL: standalone preflight accepted --online-mode false on non-loopback bind"
+              }
+              & (Join-Path $pkgDir "beichenmc.cmd") --standalone --work-dir $saDir --check-config -- --forwarding none *> $null
+              if ($LASTEXITCODE -eq 0) {
+                throw "FAIL: standalone preflight accepted forbidden --forwarding override after --"
+              }
+              Write-Host "ok: Windows archive launcher fail-closed checks passed"
+            } finally {
+              Pop-Location
+            }
+          } finally {
+            Remove-Item -LiteralPath $smokeRoot -Recurse -Force -ErrorAction SilentlyContinue
+          }

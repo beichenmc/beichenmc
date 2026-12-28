@@ -1,0 +1,310 @@
+/// Owner-only custom-item routing, hand/rotation propagation, transient cleanup,
+/// fault accounting, and quarantine isolation tests for `hot_host_lifecycle.blood`.
+namespace xb_plugins
+
+priv struct ModRouteSlotRecord {
+    calls: u64 = 0u64,
+    mode: u32 = 0u32,
+    last_kind: u32 = 0u32,
+    last_channel: str = "",
+    last_hand: i64 = -1i64,
+    last_yaw: f32 = 0.0f32,
+    last_pitch: f32 = 0.0f32,
+    last_target_id: u64 = 0u64,
+    last_target_name: str = "",
+    last_actor_name: str = "",
+}
+
+priv fn ModRouteSlotRecord.new() -> ModRouteSlotRecord {
+    ModRouteSlotRecord {
+        calls: 0u64,
+        mode: 0u32,
+        last_kind: 0u32,
+        last_channel: "",
+        last_hand: -1i64,
+        last_yaw: 0.0f32,
+        last_pitch: 0.0f32,
+        last_target_id: 0u64,
+        last_target_name: "",
+        last_actor_name: "",
+    }
+}
+
+priv struct ModRouteMockState {
+    owner: ModRouteSlotRecord,
+    bystander: ModRouteSlotRecord,
+}
+
+priv fn ModRouteMockState.new() -> ModRouteMockState {
+    ModRouteMockState {
+        owner: ModRouteSlotRecord.new(),
+        bystander: ModRouteSlotRecord.new(),
+    }
+}
+
+priv fn mod_route_record(mut rec: ModRouteSlotRecord, ctx: xb_api.HotPluginContext) -> u32 {
+    rec.calls += 1u64
+    rec.last_kind = ctx.event_kind
+    rec.last_channel = xb_api.own_str(ctx.channel)
+    rec.last_hand = ctx.int_arg
+    rec.last_yaw = ctx.actor_yaw
+    rec.last_pitch = ctx.actor_pitch
+    rec.last_target_id = ctx.target_id
+    rec.last_target_name = xb_api.own_str(ctx.target_name)
+    rec.last_actor_name = xb_api.own_str(ctx.actor_name)
+    rec.mode
+}
+
+priv layer HotLoader.ModRouteMock(
+    st: std.sync.Shared<std.sync.Mutex<ModRouteMockState>>,
+): HotLoader {
+    fn open(path: str) -> u64 {
+        if path == "/tmp/mr_owner.so" { 4201u64 }
+        else if path == "/tmp/mr_bystander.so" { 4202u64 }
+        else { 0u64 }
+    }
+    fn abi_version(lib: u64) -> u32 {
+        if lib == 4201u64 || lib == 4202u64 { xb_api.HOT_ABI_VERSION } else { 0u32 }
+    }
+    fn resolve_on_event(lib: u64) -> u64 { lib }
+    fn invoke_on_event(fn_ptr: u64, ctx_handle: u64) -> i32 {
+        let ev = std.hot.with_box<xb_api.HotPluginContext, u32>(ctx_handle) { ctx => ctx.event_kind }
+        if ev == xb_api.HOT_EVENT_LOAD || ev == xb_api.HOT_EVENT_UNLOAD {
+            return xb_api.HOT_RET_ALLOW
+        }
+        let mode = std.hot.with_box<xb_api.HotPluginContext, u32>(ctx_handle) { ctx =>
+            std.sync.Shared.with_mutex(st) { mut s =>
+                if fn_ptr == 4201u64 {
+                    mod_route_record(mut s.owner, ctx)
+                } else {
+                    mod_route_record(mut s.bystander, ctx)
+                }
+            }
+        }
+        if mode == 1u32 {
+            std.hot.with_box_mut<xb_api.HotPluginContext, ()>(ctx_handle) { mut ctx =>
+                ctx.cancel_event = true
+                ctx.cancel_reason = xb_api.own_str("blocked")
+            }
+            return xb_api.HOT_RET_CANCEL
+        }
+        if mode == 2u32 {
+            std.hot.with_box_mut<xb_api.HotPluginContext, ()>(ctx_handle) { mut ctx =>
+                ctx.actions.push(.SendMessage {
+                    target: ctx.actor_id,
+                    text: xb_api.own_str("ok"),
+                })
+                ctx.actions.push(.ServiceRequest {
+                    owner: xb_api.own_str("bystander"),
+                    request: 77u64,
+                    service: xb_api.own_str("svc"),
+                    method: xb_api.own_str("POST"),
+                    path: xb_api.own_str("/forged"),
+                    json_body: xb_api.own_str("{}"),
+                    timeout_ms: 100u32,
+                })
+            }
+            return xb_api.HOT_RET_ALLOW
+        }
+        if mode == 3u32 {
+            std.hot.with_box_mut<xb_api.HotPluginContext, ()>(ctx_handle) { mut ctx =>
+                ctx.plugin_name = xb_api.own_str("bystander")
+                ctx.actions.push(.SendMessage {
+                    target: ctx.actor_id,
+                    text: xb_api.own_str("must_drop"),
+                })
+            }
+            return xb_api.HOT_RET_ERROR
+        }
+        xb_api.HOT_RET_ALLOW
+    }
+    fn invoke_unguarded(_fn_ptr: u64, _ctx_handle: u64) -> i32 { xb_api.HOT_RET_ALLOW }
+    fn close(_lib: u64) -> i32 { 0i32 }
+    fn last_error() -> str { "mock_fault" }
+}
+
+test "dispatch_mod_item_for_owner routes strictly to owner with hand and sanitized rotation" {
+    let st = std.sync.Shared.new_mutex(ModRouteMockState.new())
+    let lay = st.share()
+    let mgr = HotPluginManager.new()
+    provide { HotLoader.ModRouteMock(lay) } {
+        assert mgr.load_plugin("owner", "/tmp/mr_owner.so", 1u64, 2u64).is_ok()
+        assert mgr.load_plugin("bystander", "/tmp/mr_bystander.so", 1u64, 2u64).is_ok()
+        let def = xb_api.CustomItemDef.new("ns_a:wand", "minecraft:stick", "Wand")
+        let reg_ok = try {
+            let _ = mgr.mod_runtime.registry.register_item("owner", def)?
+            true
+        } catch {
+            err => {
+                let _ = err
+                false
+            },
+        }
+        assert reg_ok
+
+        let actor = HotActorMeta.basic(9u64, "Alice")
+        let actions: Vec<xb_api.PluginAction> = []
+        let dec = mgr.dispatch_mod_item_for_owner(
+            "owner",
+            xb_api.HOT_EVENT_MOD_ITEM_SWING,
+            10u64,
+            2u64,
+            actor,
+            "ns_a:wand",
+            1i32,
+            -135.5f32,
+            22.25f32,
+            0u64,
+            "",
+            mut actions,
+        )
+        assert dec is .Allow
+        std.sync.Shared.with_mutex(st) { mut s =>
+            assert s.owner.calls == 1u64
+            assert s.bystander.calls == 0u64
+            assert s.owner.last_kind == xb_api.HOT_EVENT_MOD_ITEM_SWING
+            assert s.owner.last_channel == "ns_a:wand"
+            assert s.owner.last_hand == 1i64
+            assert s.owner.last_yaw == -135.5f32
+            assert s.owner.last_pitch == 22.25f32
+            assert s.owner.last_actor_name == "Alice"
+        }
+        // Transient rotation and hand must be cleared after dispatch.
+        let owner_h = mgr.entries[0].ctx_handle
+        std.hot.with_box<xb_api.HotPluginContext, ()>(owner_h) { ctx =>
+            assert ctx.actor_yaw == 0.0f32
+            assert ctx.actor_pitch == 0.0f32
+            assert ctx.int_arg == 0i64
+            assert ctx.channel == ""
+        }
+
+        // Non-finite angles sanitize to 0.0f32.
+        let _ = mgr.dispatch_mod_item_for_owner(
+            "owner",
+            xb_api.HOT_EVENT_MOD_ITEM_USE,
+            11u64,
+            2u64,
+            actor,
+            "ns_a:wand",
+            0i32,
+            std.f32.from_bits(0x7fc00000u32),
+            std.f32.from_bits(0x7f800000u32),
+            0u64,
+            "",
+            mut actions,
+        )
+        std.sync.Shared.with_mutex(st) { mut s =>
+            assert s.owner.calls == 2u64
+            assert s.owner.last_kind == xb_api.HOT_EVENT_MOD_ITEM_USE
+            assert s.owner.last_hand == 0i64
+            assert s.owner.last_yaw == 0.0f32
+            assert s.owner.last_pitch == 0.0f32
+            assert s.bystander.calls == 0u64
+        }
+
+        // Registry owner lookup routes registered items strictly to owner; unregistered items resolve to None.
+        let reg_owner = match mgr.mod_runtime.registry.get_item("ns_a:wand") {
+            .Some(reg) => xb_api.own_str(reg.mod_id),
+            .None => "",
+        }
+        assert reg_owner == "owner"
+        assert mgr.mod_runtime.registry.get_item("ns_a:unregistered").is_none()
+        let _ = mgr.dispatch_mod_item_for_owner(
+            reg_owner,
+            xb_api.HOT_EVENT_MOD_ITEM_ATTACK,
+            12u64,
+            2u64,
+            actor,
+            "ns_a:wand",
+            0i32,
+            0.0f32,
+            0.0f32,
+            77u64,
+            "Target",
+            mut actions,
+        )
+        let _ = mgr.dispatch_mod_item_for_owner(
+            "",
+            xb_api.HOT_EVENT_MOD_ITEM_USE,
+            13u64,
+            2u64,
+            actor,
+            "ns_a:unregistered",
+            0i32,
+            0.0f32,
+            0.0f32,
+            0u64,
+            "",
+            mut actions,
+        )
+        std.sync.Shared.with_mutex(st) { mut s =>
+            assert s.owner.calls == 3u64
+            assert s.owner.last_kind == xb_api.HOT_EVENT_MOD_ITEM_ATTACK
+            assert s.owner.last_target_id == 77u64
+            assert s.owner.last_target_name == "Target"
+            assert s.bystander.calls == 0u64
+        }
+
+        mgr.close_all()
+    }
+    std.sync.Shared.release_mutex(move lay)
+    std.sync.Shared.release_mutex(move st)
+}
+
+test "dispatch_mod_item_for_owner rejects invalid inputs, isolates faults, forged owners, and quarantine" {
+    let st = std.sync.Shared.new_mutex(ModRouteMockState.new())
+    let lay = st.share()
+    let mgr = HotPluginManager.new()
+    provide { HotLoader.ModRouteMock(lay) } {
+        assert mgr.load_plugin("owner", "/tmp/mr_owner.so", 1u64, 2u64).is_ok()
+        assert mgr.load_plugin("bystander", "/tmp/mr_bystander.so", 1u64, 2u64).is_ok()
+        let actor = HotActorMeta.basic(15u64, "Bob")
+        let actions: Vec<xb_api.PluginAction> = []
+
+        // Unsupported kind, empty owner, unknown owner, empty item, and invalid hand never invoke any plugin.
+        assert mgr.dispatch_mod_item_for_owner("owner", xb_api.HOT_EVENT_TICK, 2u64, 2u64, actor, "ns:item", 0i32, 0.0f32, 0.0f32, 0u64, "", mut actions) is .Allow
+        assert mgr.dispatch_mod_item_for_owner("", xb_api.HOT_EVENT_MOD_ITEM_SWING, 2u64, 2u64, actor, "ns:item", 0i32, 0.0f32, 0.0f32, 0u64, "", mut actions) is .Allow
+        assert mgr.dispatch_mod_item_for_owner("missing", xb_api.HOT_EVENT_MOD_ITEM_SWING, 2u64, 2u64, actor, "ns:item", 0i32, 0.0f32, 0.0f32, 0u64, "", mut actions) is .Allow
+        assert mgr.dispatch_mod_item_for_owner("owner", xb_api.HOT_EVENT_MOD_ITEM_SWING, 2u64, 2u64, actor, "", 0i32, 0.0f32, 0.0f32, 0u64, "", mut actions) is .Allow
+        assert mgr.dispatch_mod_item_for_owner("owner", xb_api.HOT_EVENT_MOD_ITEM_SWING, 2u64, 2u64, actor, "ns:item", 2i32, 0.0f32, 0.0f32, 0u64, "", mut actions) is .Allow
+        assert mgr.dispatch_mod_item_for_owner("owner", xb_api.HOT_EVENT_MOD_ITEM_SWING, 2u64, 2u64, actor, "ns:item", -1i32, 0.0f32, 0.0f32, 0u64, "", mut actions) is .Allow
+        std.sync.Shared.with_mutex(st) { mut s =>
+            assert s.owner.calls == 0u64
+            assert s.bystander.calls == 0u64
+        }
+
+        // drain_actions_for_owner drops forged ServiceRequest while keeping valid owner actions.
+        std.sync.Shared.with_mutex(st) { mut s => s.owner.mode = 2u32 }
+        let _ = mgr.dispatch_mod_item_for_owner("owner", xb_api.HOT_EVENT_MOD_ITEM_USE, 3u64, 2u64, actor, "ns:item", 0i32, 90.0f32, -10.0f32, 0u64, "", mut actions)
+        assert actions.len() == 1u64
+        assert actions[0] is .SendMessage { target, text } && target == 15u64 && text == "ok"
+
+        // Fault drops actions, restores plugin_name, clears yaw/pitch, and increments fault count.
+        actions.clear()
+        std.sync.Shared.with_mutex(st) { mut s => s.owner.mode = 3u32 }
+        let fault_dec = mgr.dispatch_mod_item_for_owner("owner", xb_api.HOT_EVENT_MOD_ITEM_SWING, 4u64, 2u64, actor, "ns:item", 0i32, 120.0f32, 45.0f32, 0u64, "", mut actions)
+        assert fault_dec is .Allow
+        assert actions.is_empty()
+        assert mgr.entries[0].total_faults == 1u64
+        let owner_h = mgr.entries[0].ctx_handle
+        std.hot.with_box<xb_api.HotPluginContext, ()>(owner_h) { ctx =>
+            assert ctx.plugin_name == "owner"
+            assert ctx.actor_yaw == 0.0f32
+            assert ctx.actor_pitch == 0.0f32
+        }
+
+        // Quarantined owner is skipped without falling back to bystander.
+        mgr.entries[0].quarantined = true
+        std.sync.Shared.with_mutex(st) { mut s => s.owner.mode = 1u32 }
+        let q_dec = mgr.dispatch_mod_item_for_owner("owner", xb_api.HOT_EVENT_MOD_ITEM_USE, 5u64, 2u64, actor, "ns:item", 0i32, 0.0f32, 0.0f32, 0u64, "", mut actions)
+        assert q_dec is .Allow
+        std.sync.Shared.with_mutex(st) { mut s =>
+            assert s.owner.calls == 2u64
+            assert s.bystander.calls == 0u64
+        }
+
+        mgr.close_all()
+    }
+    std.sync.Shared.release_mutex(move lay)
+    std.sync.Shared.release_mutex(move st)
+}

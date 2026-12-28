@@ -1,0 +1,693 @@
+/// Stock configuration generation (`--generate-config`, `--generate-gate-config`)
+/// and CLI argument classification for `xbeichen_proxy`.
+/// Emits brand-appropriate TOML without hardcoded keys, secrets, or private hosts,
+/// refuses to overwrite existing paths, and matches Rust `beichenmc-proxy`
+/// edge-gate validation semantics.
+namespace xb_proxy_core
+
+pub const PROXY_USAGE: str = "XBeichen Proxy — Velocity-compatible Minecraft proxy with Java 1.20-26.4 translation\n\nUSAGE:\n  xbeichen_proxy [--config <proxy.toml|velocity.toml>] [--data-dir <dir>] [--accept-eula] [--check-config]\n  xbeichen_proxy --generate-config <out.toml>\n  xbeichen_proxy --generate-gate-config <proxy.toml>   (standalone edge gate; honors $$BEICHEN_GATE_* env)\n\nOptions:\n  --config, -c <path>            Configuration file (default: proxy.toml, then velocity.toml)\n  --data-dir <dir>               Runtime data directory (default: $$BEICHEN_DATA_DIR or vanilla-data)\n  --accept-eula                  Accept the Minecraft EULA for this run\n  --check-config                 Validate the configuration and exit\n  --generate-config <path>       Write a stock proxy config without overwriting existing files\n  --generate-gate-config <path>  Write a standalone edge-gate config (honors $$BEICHEN_GATE_* env)\n  --help, -h                     Show this help\n"
+
+priv const DEFAULT_GATE_BIND: str = "0.0.0.0:25565"
+priv const DEFAULT_GATE_BACKEND_NAME: str = "standalone"
+priv const DEFAULT_GATE_BACKEND_ADDR: str = "127.0.0.1:25566"
+priv const DEFAULT_GATE_SECRET_FILE: str = "forwarding.secret"
+
+pub struct GateOptions {
+    pub bind: str
+    pub backend_name: str
+    pub backend_addr: str
+    pub online_mode: bool
+    pub secret_file: str
+}
+
+pub enum CliAction {
+    RunProxy { args: Vec<str>, check_only: bool }
+    ShowHelp
+    GenerateConfig { path: str }
+    GenerateGateConfig { path: str }
+    Error { message: str }
+}
+
+priv struct HostPort {
+    port: u16
+    bracketed: bool
+    ip: Option<xb_proxy_addons.ParsedIp>
+    is_localhost: bool
+}
+
+priv fn ce_bool(v: bool) -> str {
+    if v { "true" } else { "false" }
+}
+
+priv fn ce_has_control_byte(s: str) -> bool {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < 0x20u8 || b == 0x7fu8 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn ce_toml_escape(s: str) -> str {
+    let out = ""
+    let i = 0u64
+    while i < s.len() {
+        let d = std.text.decode_char(s, i)
+        if d.c == '\\' {
+            out.push("\\\\")
+        } else if d.c == '"' {
+            out.push("\\\"")
+        } else if d.c == '\n' {
+            out.push("\\n")
+        } else if d.c == '\r' {
+            out.push("\\r")
+        } else if d.c == '\t' {
+            out.push("\\t")
+        } else {
+            out.push_char(d.c)
+        }
+        i += d.len
+    }
+    out
+}
+
+priv fn ce_all_ascii_digits(s: str) -> bool {
+    if s.is_empty() {
+        return false
+    }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < '0' || b > '9' {
+            return false
+        }
+    }
+    true
+}
+
+priv fn ce_parse_port_strict(port_str: str, allow_zero: bool, raw: str, what: str) -> Result<u16, str> {
+    if port_str.contains("]") || port_str.contains("[") {
+        return .Err("$what address `$raw` must be host:port with an explicit port")
+    }
+    if port_str.len() > 5u64 || !ce_all_ascii_digits(port_str) {
+        return .Err("$what address `$raw` has an invalid port")
+    }
+    let port_u = try {
+        std.num.parse_u64(port_str)?
+    } catch {
+        std.Malformed { .. } => return .Err("$what address `$raw` has an invalid port"),
+        std.Overflow { .. } => return .Err("$what address `$raw` has an invalid port"),
+    }
+    if port_u > 65535u64 {
+        return .Err("$what address `$raw` has an invalid port")
+    }
+    if !allow_zero && port_u == 0u64 {
+        return .Err("$what address `$raw` has port 0; give the backend a real port")
+    }
+    .Ok(port_u.to_u16())
+}
+
+priv fn ce_strip_trailing_dots(s: str) -> str {
+    let end = s.len()
+    while end > 0u64 && s.byte(end - 1u64) == '.' {
+        end -= 1u64
+    }
+    s[0..end].clone()
+}
+
+priv fn ce_parse_host_port(addr: str, allow_zero_port: bool, allow_localhost: bool, what: str) -> Result<HostPort, str> {
+    let raw = addr.trim()
+    if raw.is_empty() || ce_has_control_byte(raw) {
+        return .Err("$what address must be a valid host:port")
+    }
+    let colon = raw.len()
+    for i in 0..raw.len() {
+        if raw.byte(i) == ':' {
+            colon = i
+        }
+    }
+    if colon == raw.len() || colon == 0u64 || colon + 1u64 >= raw.len() {
+        return .Err("$what address `$raw` must be host:port with an explicit port")
+    }
+    let host_raw = raw[0..colon].clone()
+    let port_str = raw[colon + 1u64..raw.len()].clone()
+    let port = ce_parse_port_strict(port_str, allow_zero_port, raw, what)?
+
+    if host_raw.starts_with("[") {
+        if !host_raw.ends_with("]") || host_raw.len() < 4u64 {
+            return .Err("$what address `$raw` has an invalid bracketed IPv6 host")
+        }
+        let inner = host_raw[1u64..host_raw.len() - 1u64].clone()
+        if !inner.contains(":") || inner.contains("[") || inner.contains("]") {
+            return .Err("$what address `$raw` has an invalid bracketed IPv6 host")
+        }
+        let .Some(ip) = xb_proxy_addons.parse_ip_addr(inner) else {
+            return .Err("$what address `$raw` has an invalid IPv6 address")
+        }
+        return .Ok(HostPort {
+            port: port,
+            bracketed: true,
+            ip: .Some(ip),
+            is_localhost: false,
+        })
+    }
+
+    if host_raw.contains(":") || host_raw.contains("[") || host_raw.contains("]") {
+        return .Err("$what address `$raw` must bracket IPv6 literals as [addr]:port")
+    }
+    if allow_localhost {
+        let stripped = ce_strip_trailing_dots(host_raw)
+        if std.text.ascii_lower_str(stripped) == "localhost" {
+            return .Ok(HostPort {
+                port: port,
+                bracketed: false,
+                ip: .None,
+                is_localhost: true,
+            })
+        }
+    }
+    let .Some(ip) = xb_proxy_addons.parse_ip_addr(host_raw) else {
+        if allow_localhost {
+            return .Err("$what address `$raw` is not an IP literal or localhost; standalone-gate backends must use 127.0.0.1/localhost/::1")
+        }
+        return .Err("invalid $what address `$raw` (expected IP:port or [IPv6]:port)")
+    }
+    .Ok(HostPort {
+        port: port,
+        bracketed: false,
+        ip: .Some(ip),
+        is_localhost: false,
+    })
+}
+
+priv fn ce_is_loopback_ip(ip: xb_proxy_addons.ParsedIp) -> bool {
+    if !ip.is_v6 {
+        (ip.v4 >> 24u32) == 127u32
+    } else {
+        ip.w0 == 0u32 && ip.w1 == 0u32 && ip.w2 == 0u32 && ip.w3 == 1u32
+    }
+}
+
+priv fn ce_is_wildcard_v6(ip: xb_proxy_addons.ParsedIp) -> bool {
+    ip.is_v6 && ip.w0 == 0u32 && ip.w1 == 0u32 && ip.w2 == 0u32 && ip.w3 == 0u32
+}
+
+priv fn ce_addrs_overlap(bind: HostPort, backend: HostPort) -> bool {
+    if bind.port != backend.port {
+        return false
+    }
+    let .Some(bip) = bind.ip else {
+        return false
+    }
+    if backend.is_localhost {
+        if !bip.is_v6 {
+            return bip.v4 == 0u32 || bip.v4 == 0x7f000001u32
+        }
+        return ce_is_wildcard_v6(bip) || ce_is_loopback_ip(bip)
+    }
+    let .Some(gip) = backend.ip else {
+        return false
+    }
+    if bip == gip {
+        return true
+    }
+    if !bip.is_v6 && !gip.is_v6 && bip.v4 == 0u32 {
+        return true
+    }
+    if bip.is_v6 && gip.is_v6 && ce_is_wildcard_v6(bip) {
+        return true
+    }
+    false
+}
+
+priv fn ce_is_safe_backend_name(name: str) -> bool {
+    if name.is_empty() || name.len() > 64u64 {
+        return false
+    }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        let ok = (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '_' || b == '-'
+        if !ok {
+            return false
+        }
+    }
+    std.text.ascii_lower_str(name) != "try"
+}
+
+priv fn ce_is_safe_shell_path(s: str) -> bool {
+    if s.is_empty() {
+        return false
+    }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let ok = (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '_' || b == '-' || b == '.' || b == '/'
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+priv fn ce_validate_secret_file(path: str) -> Result<str, str> {
+    if path.is_empty() || ce_has_control_byte(path) {
+        return .Err("BEICHEN_GATE_SECRET_FILE must be a non-empty path without control characters")
+    }
+    if path == "." || path == ".." || path.ends_with("/") || path.ends_with("/.") || path.ends_with("/..") {
+        return .Err("BEICHEN_GATE_SECRET_FILE must name a file, not a directory")
+    }
+    .Ok(path.clone())
+}
+
+priv fn ce_env_or(key: str, fallback: str) -> str needs { std.sys.Env } {
+    let v = std.sys.Env.var(key) ?? ""
+    if v.trim().is_empty() {
+        fallback.clone()
+    } else {
+        v.trim().clone()
+    }
+}
+
+/// Validates standalone edge-gate options from raw string values (applying Rust defaults
+/// when any input is empty/whitespace-only).
+pub fn resolve_gate_options(
+    raw_bind: str,
+    raw_backend_name: str,
+    raw_backend_addr: str,
+    raw_online_mode: str,
+    raw_secret_file: str,
+) -> Result<GateOptions, str> {
+    let bind = if raw_bind.trim().is_empty() { DEFAULT_GATE_BIND.clone() } else { raw_bind.trim().clone() }
+    let backend_name = if raw_backend_name.trim().is_empty() { DEFAULT_GATE_BACKEND_NAME.clone() } else { raw_backend_name.trim().clone() }
+    let backend_addr = if raw_backend_addr.trim().is_empty() { DEFAULT_GATE_BACKEND_ADDR.clone() } else { raw_backend_addr.trim().clone() }
+    let online_raw = if raw_online_mode.trim().is_empty() { "true" } else { raw_online_mode.trim().clone() }
+    let secret_raw = if raw_secret_file.trim().is_empty() { DEFAULT_GATE_SECRET_FILE.clone() } else { raw_secret_file.trim().clone() }
+
+    if !ce_is_safe_backend_name(backend_name) {
+        return .Err("invalid BEICHEN_GATE_BACKEND_NAME `$backend_name` (expected 1-64 ASCII [A-Za-z0-9_-] characters, not `try`)")
+    }
+    let bind_hp = ce_parse_host_port(bind, true, false, "bind")?
+    let backend_hp = ce_parse_host_port(backend_addr, false, true, "gate backend")?
+    if !backend_hp.is_localhost {
+        let .Some(gip) = backend_hp.ip else {
+            return .Err("gate backend address `$backend_addr` is not loopback-only")
+        }
+        // Reject IPv4-mapped IPv6 literals so generated gate configs also satisfy Rust IpAddr::is_loopback().
+        if backend_hp.bracketed && !gip.is_v6 {
+            return .Err("gate backend address `$backend_addr` must use 127.0.0.1, localhost, or ::1 (not IPv4-mapped IPv6)")
+        }
+        if !ce_is_loopback_ip(gip) {
+            return .Err("gate backend address `$backend_addr` is not loopback-only; standalone-gate backends must bind 127.0.0.1/localhost/::1")
+        }
+    }
+    if ce_addrs_overlap(bind_hp, backend_hp) {
+        return .Err("gate backend address `$backend_addr` overlaps proxy bind address `$bind` (self-loop); give the backend its own loopback port")
+    }
+
+    let online_lower = std.text.ascii_lower_str(online_raw)
+    let online_mode = if online_lower == "true" || online_lower == "1" || online_lower == "yes" {
+        true
+    } else if online_lower == "false" || online_lower == "0" || online_lower == "no" {
+        false
+    } else {
+        return .Err("BEICHEN_GATE_ONLINE_MODE `$online_raw` (expected true|false)")
+    }
+    let secret_file = ce_validate_secret_file(secret_raw)?
+    .Ok(GateOptions {
+        bind: bind,
+        backend_name: backend_name,
+        backend_addr: backend_addr,
+        online_mode: online_mode,
+        secret_file: secret_file,
+    })
+}
+
+/// Reads and validates `BEICHEN_GATE_*` environment variables for `--generate-gate-config`.
+pub fn gate_options_from_env() -> Result<GateOptions, str> needs { std.sys.Env } {
+    resolve_gate_options(
+        ce_env_or("BEICHEN_GATE_BIND", DEFAULT_GATE_BIND),
+        ce_env_or("BEICHEN_GATE_BACKEND_NAME", DEFAULT_GATE_BACKEND_NAME),
+        ce_env_or("BEICHEN_GATE_BACKEND_ADDR", DEFAULT_GATE_BACKEND_ADDR),
+        ce_env_or("BEICHEN_GATE_ONLINE_MODE", "true"),
+        ce_env_or("BEICHEN_GATE_SECRET_FILE", DEFAULT_GATE_SECRET_FILE),
+    )
+}
+
+/// Classifies CLI arguments (excluding argv[0], matching `std.os.args()`).
+/// Honors `--help`/`-h` without side effects, requires a non-flag file path for
+/// `--config`/`-c`, `--data-dir`, `--generate-config`, and `--generate-gate-config`,
+/// supports `--config=<path>`, `--data-dir=<dir>`, and `nogui` aliases, and rejects
+/// missing, empty, or unknown arguments.
+pub fn classify_cli_args(args: Vec<str>) -> CliAction {
+    for i in 0..args.len() {
+        if args[i] == "--help" || args[i] == "-h" {
+            return .ShowHelp
+        }
+    }
+    let forward: Vec<str> = Vec.with_capacity(args.len())
+    let check_only = false
+    let i = 0u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "--config" || a == "-c" {
+            if i + 1u64 >= args.len() {
+                return .Error { message: "--config requires a file path" }
+            }
+            let val = args[i + 1u64]
+            if val.trim().is_empty() || val.starts_with("-") {
+                return .Error { message: "--config requires a file path" }
+            }
+            forward.push(a.clone())
+            forward.push(val.clone())
+            i += 2u64
+            continue
+        }
+        if a.starts_with("--config=") {
+            let val = a[9u64..a.len()].clone()
+            if val.trim().is_empty() || val.starts_with("-") {
+                return .Error { message: "--config requires a file path" }
+            }
+            forward.push("--config")
+            forward.push(val)
+            i += 1u64
+            continue
+        }
+        if a == "--data-dir" {
+            if i + 1u64 >= args.len() {
+                return .Error { message: "--data-dir requires a directory path" }
+            }
+            let val = args[i + 1u64]
+            if val.trim().is_empty() || val.starts_with("-") {
+                return .Error { message: "--data-dir requires a directory path" }
+            }
+            forward.push(a.clone())
+            forward.push(val.clone())
+            i += 2u64
+            continue
+        }
+        if a.starts_with("--data-dir=") {
+            let val = a[11u64..a.len()].clone()
+            if val.trim().is_empty() || val.starts_with("-") {
+                return .Error { message: "--data-dir requires a directory path" }
+            }
+            forward.push("--data-dir")
+            forward.push(val)
+            i += 1u64
+            continue
+        }
+        if a == "--accept-eula" {
+            forward.push(a.clone())
+            i += 1u64
+            continue
+        }
+        if a == "--check-config" {
+            check_only = true
+            i += 1u64
+            continue
+        }
+        if a == "nogui" || a == "--nogui" || a == "-nogui" {
+            i += 1u64
+            continue
+        }
+        if a == "--generate-config" {
+            if i + 1u64 >= args.len() {
+                return .Error { message: "--generate-config requires a file path" }
+            }
+            let out = args[i + 1u64]
+            if out.trim().is_empty() || out.starts_with("-") {
+                return .Error { message: "--generate-config requires a file path" }
+            }
+            return .GenerateConfig { path: out.clone() }
+        }
+        if a == "--generate-gate-config" {
+            if i + 1u64 >= args.len() {
+                return .Error { message: "--generate-gate-config requires a file path" }
+            }
+            let out = args[i + 1u64]
+            if out.trim().is_empty() || out.starts_with("-") {
+                return .Error { message: "--generate-gate-config requires a file path" }
+            }
+            return .GenerateGateConfig { path: out.clone() }
+        }
+        return .Error { message: "unknown argument: $a (try --help)" }
+    }
+    .RunProxy { args: move forward, check_only: check_only }
+}
+
+priv fn ce_push_top_level(mut out: str, cfg: Config) {
+    out.push("bind = \"${ce_toml_escape(cfg.bind)}\"\n")
+    out.push("motd = \"${ce_toml_escape(cfg.motd)}\"\n")
+    out.push("show-max-players = ${cfg.max_players}\n")
+    out.push("sample-players-in-ping = ${ce_bool(cfg.sample_players_in_ping)}\n")
+    out.push("online-mode = ${ce_bool(cfg.online_mode)}\n")
+    out.push("force-key-authentication = ${ce_bool(cfg.force_key_authentication)}\n")
+    out.push("player-info-forwarding-mode = \"${ce_toml_escape(cfg.forwarding_mode)}\"\n")
+    out.push("forwarding-secret-file = \"${ce_toml_escape(cfg.secret_file)}\"\n")
+}
+
+priv fn ce_push_common_sections(mut out: str, cfg: Config) {
+    out.push("\n[advanced]\n")
+    out.push("compression-threshold = ${cfg.compression_threshold}\n")
+    out.push("compression-level = ${cfg.compression_level}\n")
+    out.push("login-ratelimit = ${cfg.login_ratelimit_ms}\n")
+    out.push("connection-timeout = ${cfg.connection_timeout_ms}\n")
+    out.push("read-timeout = ${cfg.read_timeout_ms}\n")
+    out.push("haproxy-protocol = ${ce_bool(cfg.haproxy_protocol)}\n")
+    out.push("haproxy-trusted-proxies = []\n")
+    out.push("accepts-transfers = ${ce_bool(cfg.accepts_transfers)}\n")
+    out.push("strip-chat-signing = ${ce_bool(cfg.strip_chat_signing)}\n")
+    out.push("bungee-plugin-message-channel = ${ce_bool(cfg.bungee_plugin_message_channel)}\n")
+    out.push("failover-on-unexpected-server-disconnect = ${ce_bool(cfg.failover_on_unexpected_server_disconnect)}\n")
+
+    out.push("\n[via]\n")
+    out.push("enabled = ${ce_bool(cfg.via_enabled)}\n")
+    out.push("min-protocol = ${cfg.via_min_protocol}\n")
+    out.push("max-protocol = ${cfg.via_max_protocol}\n")
+    out.push("default-backend-protocol = ${cfg.via_default_backend_protocol}\n")
+
+    out.push("\n[bans]\n")
+    out.push("enabled = ${ce_bool(cfg.bans_enabled)}\n")
+    out.push("file = \"${ce_toml_escape(cfg.bans_file)}\"\n")
+
+    out.push("\n[antibot]\n")
+    out.push("enabled = ${ce_bool(cfg.antibot_enabled)}\n")
+    out.push("max-connections-per-ip = ${cfg.antibot_max_per_ip}\n")
+    out.push("max-global-connections = ${cfg.antibot_max_global}\n")
+    out.push("connections-per-ip-per-minute = ${cfg.antibot_connections_per_minute}\n")
+    out.push("ping-before-join = ${ce_bool(cfg.antibot_ping_before_join)}\n")
+    out.push("ping-ttl-secs = ${cfg.antibot_ping_ttl_secs}\n")
+    out.push("blocked-ips = []\n")
+
+    out.push("\n[skins]\n")
+    out.push("enabled = ${ce_bool(cfg.skins_enabled)}\n")
+
+    out.push("\n[luckperms]\n")
+    out.push("enabled = ${ce_bool(cfg.luckperms_enabled)}\n")
+    out.push("default-group = \"${ce_toml_escape(cfg.luckperms_default_group)}\"\n")
+
+    out.push("\n[plhide]\n")
+    out.push("enabled = ${ce_bool(cfg.plhide_enabled)}\n")
+    out.push("mode = \"${ce_toml_escape(cfg.plhide_mode)}\"\n")
+    out.push("commands = []\n")
+    out.push("bypass-permission = \"${ce_toml_escape(cfg.plhide_bypass_permission)}\"\n")
+
+    out.push("\n[telemetry]\n")
+    out.push("tcp-info-enabled = ${ce_bool(cfg.telemetry_tcp_info_enabled)}\n")
+    out.push("tcp-info-channel = \"${ce_toml_escape(cfg.telemetry_channel)}\"\n")
+    out.push("tcp-info-interval-ms = ${cfg.telemetry_tcp_info_interval_ms}\n")
+    out.push("# metrics-bind = \"127.0.0.1:9100\"\n")
+}
+
+/// Renders a usable stock XBeichen Proxy TOML configuration with no embedded secrets.
+/// Matches Rust `TelemetryConfig::default()` by enabling `tcp-info-enabled`.
+pub fn render_default_config_toml() -> str {
+    let cfg = Config.defaults()
+    cfg.telemetry_tcp_info_enabled = true
+    let out = "# XBeichen Proxy default configuration\n# Create forwarding.secret before starting when player-info-forwarding-mode = \"modern\".\n\n"
+    ce_push_top_level(mut out, cfg)
+    out.push("\n[servers]\n")
+    out.push("lobby = \"127.0.0.1:25600\"\n")
+    out.push("survival = \"127.0.0.1:25630\"\n")
+    out.push("try = [\"lobby\", \"survival\"]\n")
+    out.push("\n[auth]\n")
+    out.push("mode = \"disabled\"\n")
+    out.push("\n[limbo]\n")
+    out.push("enabled = ${ce_bool(cfg.limbo_enabled)}\n")
+    out.push("reconnect-on-backend-drop = ${ce_bool(cfg.limbo_reconnect)}\n")
+    out.push("verify-timeout-secs = ${cfg.limbo_verify_timeout_secs}\n")
+    out.push("verify-cache-ttl-secs = ${cfg.limbo_verify_cache_ttl_secs}\n")
+    out.push("reconnect-max-wait-secs = ${cfg.limbo_reconnect_max_wait_secs}\n")
+    out.push("brand = \"${ce_toml_escape(cfg.limbo_brand)}\"\n")
+    ce_push_common_sections(mut out, cfg)
+    out
+}
+
+/// Renders a standalone edge-gate XBeichen Proxy TOML configuration with no embedded secrets.
+/// Matches Rust `TelemetryConfig::default()` by enabling `tcp-info-enabled`.
+pub fn render_gate_config_toml(opts: GateOptions) -> str {
+    let cfg = Config.defaults()
+    cfg.telemetry_tcp_info_enabled = true
+    cfg.bind = opts.bind.clone()
+    cfg.online_mode = opts.online_mode
+    cfg.forwarding_mode = "modern"
+    cfg.secret = ""
+    cfg.secret_file = opts.secret_file.clone()
+    cfg.limbo_enabled = true
+    cfg.limbo_reconnect = true
+    cfg.auth_mode = if opts.online_mode { "disabled" } else { "hybrid" }
+
+    let out = "# XBeichen Proxy standalone edge-gate configuration\n# The forwarding secret itself is never written here; create the referenced file before starting.\n\n"
+    ce_push_top_level(mut out, cfg)
+    out.push("\n[servers]\n")
+    out.push("${opts.backend_name} = \"${ce_toml_escape(opts.backend_addr)}\"\n")
+    out.push("try = [\"${ce_toml_escape(opts.backend_name)}\"]\n")
+    out.push("\n[auth]\n")
+    out.push("mode = \"${cfg.auth_mode}\"\n")
+    if !opts.online_mode {
+        out.push("# Set database = \"mysql://<user>:<pass>@127.0.0.1:3306/<db>\" and provide auth-registries.bin before starting.\n")
+    }
+    out.push("\n[limbo]\n")
+    out.push("enabled = true\n")
+    out.push("reconnect-on-backend-drop = true\n")
+    out.push("reconnect-on-initial-offline = true\n")
+    out.push("standalone-gate = true\n")
+    out.push("standalone-gate-backend = \"${ce_toml_escape(opts.backend_name)}\"\n")
+    out.push("restart-servers = [\"${ce_toml_escape(opts.backend_name)}\"]\n")
+    out.push("verify-timeout-secs = ${cfg.limbo_verify_timeout_secs}\n")
+    out.push("verify-cache-ttl-secs = ${cfg.limbo_verify_cache_ttl_secs}\n")
+    out.push("reconnect-max-wait-secs = ${cfg.limbo_reconnect_max_wait_secs}\n")
+    out.push("brand = \"${ce_toml_escape(cfg.limbo_brand)}\"\n")
+    ce_push_common_sections(mut out, cfg)
+    out
+}
+
+priv fn ce_fs_exists(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+/// Validates proxy configuration for `--check-config` without requiring EULA,
+/// writing `eula.txt`, or starting the proxy server.
+pub fn validate_config_args(args: Vec<str>) -> Result<Config, str> needs { std.sys.Fs } {
+    let cli = match classify_cli_args(args) {
+        .RunProxy { args: fwd, .. } => parse_cli_args(fwd)?,
+        .Error { message } => return .Err(message.clone()),
+        .ShowHelp => return .Err("unexpected --help flag during config validation"),
+        .GenerateConfig { .. } => return .Err("unexpected --generate-config flag during config validation"),
+        .GenerateGateConfig { .. } => return .Err("unexpected --generate-gate-config flag during config validation"),
+    }
+    let path = if cli.config_path.len() > 0u64 {
+        cli.config_path.clone()
+    } else if ce_fs_exists("proxy.toml") {
+        "proxy.toml"
+    } else if ce_fs_exists("velocity.toml") {
+        "velocity.toml"
+    } else {
+        return .Err("config file proxy.toml/velocity.toml not found (use --config <path>)")
+    }
+    let text_opt: Option<str> = try {
+        .Some(std.sys.Fs.read_text(path.clone())?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+    let .Some(text) = text_opt else {
+        return .Err("failed to read config file $path")
+    }
+    if text.len() > MAX_CONFIG_FILE_BYTES {
+        return .Err("config file exceeds maximum size (${MAX_CONFIG_FILE_BYTES} bytes): $path")
+    }
+    let cfg = parse_config_text_strict(text, parent_dir(path.clone()))?
+    let bridge_err = validate_legacy_bridge_stanzas(text)
+    if !bridge_err.is_empty() {
+        return .Err(bridge_err)
+    }
+    cfg.config_path = path
+    if cli.data_dir.len() > 0u64 {
+        cfg.data_dir = cli.data_dir.clone()
+    }
+    let sec_err = resolve_forwarding_secret(mut cfg)
+    if !sec_err.is_empty() {
+        return .Err(sec_err)
+    }
+    validate_config_for_check(text, cfg)
+}
+
+priv fn ce_validate_dest_path(raw_path: str) -> Result<str, str> {
+    if raw_path.trim().is_empty() || ce_has_control_byte(raw_path) {
+        return .Err("destination path must be non-empty without control characters")
+    }
+    if raw_path == "." || raw_path == ".." || raw_path.ends_with("/") || raw_path.ends_with("/.") || raw_path.ends_with("/..") {
+        return .Err("destination path `$raw_path` must name a file, not a directory")
+    }
+    .Ok(raw_path.clone())
+}
+
+priv fn ce_write_new_config(raw_path: str, content: str, create_parent: bool) -> Result<str, str> needs { std.sys.Fs } {
+    let path = ce_validate_dest_path(raw_path)?
+    let exists_now: bool = try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        std.sys.IoError { .. } => return .Err("failed to inspect destination path `$path`"),
+    }
+    if exists_now {
+        return .Err("refusing to overwrite existing file `$path`")
+    }
+    let dir = parent_dir(path)
+    if !dir.is_empty() && dir != "." && dir != "/" {
+        if create_parent {
+            try {
+                std.sys.Fs.make_dir_all(dir)?
+            } catch {
+                std.sys.IoError { .. } => return .Err("failed to create parent directory `$dir`"),
+            }
+        } else {
+            let dir_exists: bool = try {
+                std.sys.Fs.exists(dir)?
+            } catch {
+                std.sys.IoError { .. } => return .Err("failed to inspect parent directory `$dir`"),
+            }
+            if !dir_exists {
+                return .Err("parent directory `$dir` does not exist")
+            }
+        }
+    }
+    let bytes = std.bytes.of_str(content)
+    try {
+        std.sys.Fs.write_atomic(path, bytes.view_of())?
+    } catch {
+        std.sys.IoError { .. } => return .Err("failed to write config file `$path`"),
+    }
+    .Ok(path)
+}
+
+/// Writes the stock config to `path`, refusing existing paths.
+/// Matches Rust `main.rs`: parent directory must already exist for `--generate-config`.
+pub fn emit_config_file(path: str) -> Result<str, str> needs { std.sys.Fs } {
+    ce_write_new_config(path, render_default_config_toml(), false)
+}
+
+/// Writes the standalone edge-gate config to `path`, creating missing parent directories
+/// and refusing existing paths (matching Rust `main.rs` plus non-overwrite guard).
+pub fn emit_gate_config_file(path: str, opts: GateOptions) -> Result<str, str> needs { std.sys.Fs } {
+    ce_write_new_config(path, render_gate_config_toml(opts), true)
+}
+
+pub fn format_default_config_notice(path: str) -> str {
+    "Wrote default proxy config to $path\nNext: create forwarding.secret before starting (never commit or log it).\n"
+}
+
+pub fn format_gate_config_notice(path: str, opts: GateOptions) -> str {
+    let hint_secret = if ce_is_safe_shell_path(opts.secret_file) {
+        opts.secret_file.clone()
+    } else {
+        "<secret-file>"
+    }
+    let msg = "Wrote standalone edge-gate proxy config to $path\nNext: create the forwarding secret file (never commit or log it):\n  openssl rand -hex 24 | tr -d '\\n' > $hint_secret && chmod 600 $hint_secret\nand point the loopback backend at ${opts.backend_addr} to the same secret file with online-mode = false and trusted_proxies = [\"127.0.0.1\"].\n"
+    if !opts.online_mode {
+        msg.push("Note: online-mode is false, so [auth].mode = \"hybrid\"; configure [auth].database (mysql://...) and auth-registries.bin before starting.\n")
+    }
+    msg
+}

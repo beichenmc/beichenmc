@@ -1,0 +1,271 @@
+/// Deterministic tests for vehicle mount ownership, removal/destroy ordering,
+/// dead-vehicle tick cleanup, and live passenger checks in vehicle menus.
+namespace xb_server
+
+priv fn vm_count_set_pax(frames: [Vec<u8>], vehicle_eid: i32) -> u64 fails { xb_proto.ProtoError } {
+    let count: u64 = 0u64
+    for i in 0..frames.len() {
+        let (pid, r) = read_pkt_id(frames[i].view_of())?
+        if pid == xb_proto.PLAY_CB_SET_PASSENGERS {
+            let sp = xb_proto.SetPassengers.decode(mut r)?
+            if sp.vehicle_id == vehicle_eid {
+                count += 1u64
+            }
+        }
+    }
+    count
+}
+
+priv fn vm_last_set_pax(frames: [Vec<u8>], vehicle_eid: i32) -> Option<Vec<i32>> fails { xb_proto.ProtoError } {
+    let out: Option<Vec<i32>> = .None
+    for i in 0..frames.len() {
+        let (pid, r) = read_pkt_id(frames[i].view_of())?
+        if pid == xb_proto.PLAY_CB_SET_PASSENGERS {
+            let sp = xb_proto.SetPassengers.decode(mut r)?
+            if sp.vehicle_id == vehicle_eid {
+                out = .Some(move sp.passenger_ids)
+            }
+        }
+    }
+    out
+}
+
+priv fn vm_first_empty_set_pax_idx(frames: [Vec<u8>], vehicle_eid: i32) -> Option<u64> fails { xb_proto.ProtoError } {
+    for i in 0..frames.len() {
+        let (pid, r) = read_pkt_id(frames[i].view_of())?
+        if pid == xb_proto.PLAY_CB_SET_PASSENGERS {
+            let sp = xb_proto.SetPassengers.decode(mut r)?
+            if sp.vehicle_id == vehicle_eid && sp.passenger_ids.is_empty() {
+                return .Some(i)
+            }
+        }
+    }
+    .None
+}
+
+priv fn vm_first_remove_idx(frames: [Vec<u8>], want_eid: i32) -> Option<u64> fails { xb_proto.ProtoError } {
+    for i in 0..frames.len() {
+        let (pid, r) = read_pkt_id(frames[i].view_of())?
+        if pid == xb_proto.PLAY_CB_REMOVE_ENTITIES {
+            let rem = xb_proto.RemoveEntities.decode(mut r)?
+            for j in 0..rem.entity_ids.len() {
+                if rem.entity_ids[j] == want_eid {
+                    return .Some(i)
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn vm_mark_chunk_sent(mut srv: ServerState, conn_raw: u64, cx: i32, cz: i32) {
+    let key = xb_math.ChunkPos.new(cx, cz).pack_long()
+    srv.streamer.restore_loaded_keys(conn_raw, [key])
+}
+
+priv fn vm_set_pos(mut srv: ServerState, conn_raw: u64, x: f64, y: f64, z: f64) {
+    if srv.sessions.remove(conn_raw) is .Some(ps) {
+        ps.x = x
+        ps.y = y
+        ps.z = z
+        srv.sessions.insert(conn_raw, move ps)
+    }
+}
+
+test "rejected switch mount keeps rider seated with no unsolicited packets" {
+    let cfg = ServerConfig.default()
+    cfg.compression_threshold = -1
+    cfg.view_distance = 6u8
+    cfg.work_dir = "/vm_mount_switch"
+    let srv = ServerState.minimal(move cfg)
+    srv.stage7.gamerules.do_mob_spawning = false
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    let err_seen = false
+    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs, xb_plugins.HotLoader.Noop, xb_net.NetTransport.Loopback(hub_lay) } {
+      try {
+        let rider = join_offline_player(mut srv, hub, "VmRider")
+        let other = join_offline_player(mut srv, hub, "VmOther")
+        let watcher = join_offline_player(mut srv, hub, "VmWatch")
+        let rider_eid = match srv.sessions.get_view(rider.raw) { .Some(s) => s.entity_id, .None => 0i32 }
+        let other_eid = match srv.sessions.get_view(other.raw) { .Some(s) => s.entity_id, .None => 0i32 }
+        vm_set_pos(mut srv, rider.raw, 0.5, 64.0, 2.5)
+        vm_set_pos(mut srv, other.raw, 2.5, 64.0, 2.5)
+        vm_set_pos(mut srv, watcher.raw, 0.5, 64.0, 6.5)
+        vm_mark_chunk_sent(mut srv, rider.raw, 0, 0)
+        vm_mark_chunk_sent(mut srv, other.raw, 0, 0)
+        vm_mark_chunk_sent(mut srv, watcher.raw, 0, 0)
+        let boat_a_u = srv.stage8.mobs.spawn_mob(.Boat, 0.5, 64.0, 0.5)
+        let boat_b_u = srv.stage8.mobs.spawn_mob(.Boat, 2.5, 64.0, 0.5)
+        srv.stage8.vehicle_kinds.insert(boat_a_u, "minecraft:oak_boat")
+        srv.stage8.vehicle_kinds.insert(boat_b_u, "minecraft:oak_chest_boat")
+        srv.stage8.vehicle_state.insert(boat_a_u, s8_veh_default_state(.Boat))
+        srv.stage8.vehicle_state.insert(boat_b_u, s8_veh_default_state(.Boat))
+        tr_reconcile_all_now(mut srv)
+        assert s8_mount_entity(mut srv, rider_eid, boat_a_u.cast_signed())
+        assert s8_mount_entity(mut srv, other_eid, boat_b_u.cast_signed())
+        let _ = drain_s2c(hub, rider)
+        let _ = drain_s2c(hub, watcher)
+
+        // Switching onto a full chest boat must fail without dismounting or emitting packets.
+        assert !s8_mount_entity(mut srv, rider_eid, boat_b_u.cast_signed())
+        assert srv.stage8.rider_vehicle.lookup(rider_eid) == .Some(boat_a_u)
+        let rf = drain_s2c(hub, rider)
+        let wf = drain_s2c(hub, watcher)
+        assert vm_count_set_pax(rf.view_of(), boat_a_u.cast_signed())? == 0u64
+        assert vm_count_set_pax(rf.view_of(), boat_b_u.cast_signed())? == 0u64
+        assert vm_count_set_pax(wf.view_of(), boat_a_u.cast_signed())? == 0u64
+        assert vm_count_set_pax(wf.view_of(), boat_b_u.cast_signed())? == 0u64
+      } catch {
+          err => { let _ = err; err_seen = true },
+      }
+    }
+    assert !err_seen
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "cart destroy and nested tree removal clear passengers before entity removal for two observers" {
+    let cfg = ServerConfig.default()
+    cfg.compression_threshold = -1
+    cfg.view_distance = 6u8
+    cfg.work_dir = "/vm_remove_order"
+    let srv = ServerState.minimal(move cfg)
+    srv.stage7.gamerules.do_mob_spawning = false
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    let err_seen = false
+    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs, xb_plugins.HotLoader.Noop, xb_net.NetTransport.Loopback(hub_lay) } {
+      try {
+        let rider = join_offline_player(mut srv, hub, "VmCartRider")
+        let watch_a = join_offline_player(mut srv, hub, "VmWatchA")
+        let watch_b = join_offline_player(mut srv, hub, "VmWatchB")
+        let rider_eid = match srv.sessions.get_view(rider.raw) { .Some(s) => s.entity_id, .None => 0i32 }
+        vm_set_pos(mut srv, rider.raw, 0.5, 64.0, 2.5)
+        vm_set_pos(mut srv, watch_a.raw, 0.5, 64.0, 4.5)
+        vm_set_pos(mut srv, watch_b.raw, 0.5, 64.0, 6.5)
+        vm_mark_chunk_sent(mut srv, rider.raw, 0, 0)
+        vm_mark_chunk_sent(mut srv, watch_a.raw, 0, 0)
+        vm_mark_chunk_sent(mut srv, watch_b.raw, 0, 0)
+
+        let cart_u = srv.stage8.mobs.spawn_mob(.Minecart, 0.5, 64.0, 0.5)
+        let cart_eid = cart_u.cast_signed()
+        srv.stage8.vehicle_kinds.insert(cart_u, "minecraft:minecart")
+        srv.stage8.vehicle_state.insert(cart_u, s8_veh_default_state(.Minecart))
+        tr_reconcile_all_now(mut srv)
+        assert s8_mount_entity(mut srv, rider_eid, cart_eid)
+        let _ = drain_s2c(hub, rider)
+        let _ = drain_s2c(hub, watch_a)
+        let _ = drain_s2c(hub, watch_b)
+
+        // Destroy notifies rider and both observers with SetPassengers([]) before removal.
+        s8_cart_destroy_drops(mut srv, cart_u, 0.5, 64.0, 0.5, false)
+        assert !srv.stage8.rider_vehicle.contains(rider_eid)
+        assert !srv.stage8.vehicle_passengers.contains(cart_u)
+        let r_dest = drain_s2c(hub, rider)
+        let a_dest = drain_s2c(hub, watch_a)
+        let b_dest = drain_s2c(hub, watch_b)
+        assert vm_last_set_pax(r_dest.view_of(), cart_eid)?.is_some()
+        assert (vm_last_set_pax(a_dest.view_of(), cart_eid)? ?? [1i32]).is_empty()
+        assert (vm_last_set_pax(b_dest.view_of(), cart_eid)? ?? [1i32]).is_empty()
+
+        // Nested [cart2 -> pig] removal detaches child before root on both observers.
+        let cart2_u = srv.stage8.mobs.spawn_mob(.Minecart, 2.5, 64.0, 0.5)
+        let cart2_eid = cart2_u.cast_signed()
+        let pig_u = srv.stage8.mobs.spawn_mob(.Pig, 2.5, 64.0, 0.5)
+        let pig_eid = pig_u.cast_signed()
+        srv.stage8.vehicle_kinds.insert(cart2_u, "minecraft:minecart")
+        srv.stage8.vehicle_state.insert(cart2_u, s8_veh_default_state(.Minecart))
+        tr_reconcile_all_now(mut srv)
+        assert s8_mount_entity(mut srv, pig_eid, cart2_eid)
+        let _ = drain_s2c(hub, watch_a)
+        let _ = drain_s2c(hub, watch_b)
+
+        s8_remove_entity_tree(mut srv, cart2_u)
+        assert !srv.stage8.mobs.contains(cart2_u)
+        assert !srv.stage8.mobs.contains(pig_u)
+        assert !srv.stage8.rider_vehicle.contains(pig_eid)
+        assert !srv.stage8.vehicle_passengers.contains(cart2_u)
+        let a_tree = drain_s2c(hub, watch_a)
+        let b_tree = drain_s2c(hub, watch_b)
+        let a_sp = vm_first_empty_set_pax_idx(a_tree.view_of(), cart2_eid)? ?? 999u64
+        let a_pig = vm_first_remove_idx(a_tree.view_of(), pig_eid)? ?? 999u64
+        let a_cart = vm_first_remove_idx(a_tree.view_of(), cart2_eid)? ?? 999u64
+        assert a_sp < a_pig && a_pig < a_cart
+        let b_sp = vm_first_empty_set_pax_idx(b_tree.view_of(), cart2_eid)? ?? 999u64
+        let b_pig = vm_first_remove_idx(b_tree.view_of(), pig_eid)? ?? 999u64
+        let b_cart = vm_first_remove_idx(b_tree.view_of(), cart2_eid)? ?? 999u64
+        assert b_sp < b_pig && b_pig < b_cart
+      } catch {
+          err => { let _ = err; err_seen = true },
+      }
+    }
+    assert !err_seen
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "vehicle menus ignore stale passenger links and dead vehicle tick cleans all riders silently" {
+    let cfg = ServerConfig.default()
+    cfg.compression_threshold = -1
+    cfg.view_distance = 6u8
+    cfg.work_dir = "/vm_menu_stale"
+    let srv = ServerState.minimal(move cfg)
+    srv.stage7.gamerules.do_mob_spawning = false
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    let err_seen = false
+    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs, xb_plugins.HotLoader.Noop, xb_net.NetTransport.Loopback(hub_lay) } {
+      try {
+        let p1 = join_offline_player(mut srv, hub, "VmMenuP1")
+        let p2 = join_offline_player(mut srv, hub, "VmMenuP2")
+        let spec = join_offline_player(mut srv, hub, "VmMenuSpec")
+        let p1_eid = match srv.sessions.get_view(p1.raw) { .Some(s) => s.entity_id, .None => 0i32 }
+        let p2_eid = match srv.sessions.get_view(p2.raw) { .Some(s) => s.entity_id, .None => 0i32 }
+        let spec_eid = match srv.sessions.get_view(spec.raw) { .Some(s) => s.entity_id, .None => 0i32 }
+        if srv.sessions.remove(spec.raw) is .Some(ps) {
+            ps.vitals.gamemode = .Spectator
+            srv.sessions.insert(spec.raw, move ps)
+        }
+        let cb_u = srv.stage8.mobs.spawn_mob(.Boat, 0.5, 64.0, 0.5)
+        let cb_eid = cb_u.cast_signed()
+        srv.stage8.vehicle_kinds.insert(cb_u, "minecraft:oak_chest_boat")
+        srv.stage8.vehicle_state.insert(cb_u, s8_veh_default_state(.Boat))
+        srv.stage8.vehicle_passengers.insert(cb_u, [spec_eid])
+        srv.stage8.rider_vehicle.insert(spec_eid, cb_u)
+        assert s8_veh_live_passenger_count(srv, cb_u) == 0u64
+        assert !menu_entity_interact(mut srv, p1.raw, cb_eid, 0i32, false)
+
+        // One-way stale rider_vehicle link must not open the chest boat inventory via OPEN_INVENTORY.
+        srv.stage8.rider_vehicle.insert(p1_eid, cb_u)
+        assert !menu_player_command(mut srv, p1.raw, 5i32)
+        let _ = srv.stage8.rider_vehicle.remove(p1_eid)
+        let _ = srv.stage8.rider_vehicle.remove(spec_eid)
+        let _ = srv.stage8.vehicle_passengers.remove(cb_u)
+
+        // Dead vehicle with two stale riders cleans both without sending SetPassengers for the dead id.
+        let dead_u = srv.stage8.mobs.spawn_mob(.Boat, 1.5, 64.0, 0.5)
+        let dead_eid = dead_u.cast_signed()
+        srv.stage8.vehicle_kinds.insert(dead_u, "minecraft:oak_boat")
+        srv.stage8.vehicle_state.insert(dead_u, s8_veh_default_state(.Boat))
+        assert s8_mount_entity(mut srv, p1_eid, dead_eid)
+        assert s8_mount_entity(mut srv, p2_eid, dead_eid)
+        let _ = srv.stage8.mobs.despawn_mob(dead_u)
+        srv.stage8.dirty_passenger_vehicles.push(dead_u)
+        let _ = drain_s2c(hub, p1)
+        let _ = drain_s2c(hub, p2)
+
+        s8_tick_riders(mut srv)
+        assert !srv.stage8.rider_vehicle.contains(p1_eid)
+        assert !srv.stage8.rider_vehicle.contains(p2_eid)
+        assert !srv.stage8.vehicle_passengers.contains(dead_u)
+        assert vm_count_set_pax(drain_s2c(hub, p1).view_of(), dead_eid)? == 0u64
+        assert vm_count_set_pax(drain_s2c(hub, p2).view_of(), dead_eid)? == 0u64
+      } catch {
+          err => { let _ = err; err_seen = true },
+      }
+    }
+    assert !err_seen
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}

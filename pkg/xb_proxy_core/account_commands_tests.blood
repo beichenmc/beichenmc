@@ -1,0 +1,340 @@
+/// Focused tests for post-login account command parsing, aliases/namespaces,
+/// strict argument validation, staff permission gates, viewer PlHide, disabled
+/// and non-admitted boundaries, and private job dispatch payloads.
+namespace xb_proxy_core
+
+priv fn acmd_perms() -> xb_proxy_addons.PermissionStore {
+    xb_proxy_addons.PermissionStore.from_json(
+        true,
+        "{\"default_group\":\"default\",\"groups\":{\"default\":[],\"vip\":[\"weight.10\"],\"restricted\":[\"weight.20\"]},\"users\":{\"Plain\":[],\"Admin\":[\"beichen.auth.admin\"],\"Vip\":[\"group:vip\",\"beichen.auth.admin\"],\"Restricted\":[\"group:restricted\",\"beichen.auth.admin\"],\"Bypass\":[\"group:restricted\",\"beichen.auth.admin\",\"beichen.plhide.bypass\"],\"Negated\":[\"authme.admin\",\"-beichen.proxy.admin\"]}}",
+    )
+}
+
+priv fn acmd_cfg(mode: str) -> Config {
+    let cfg = Config.defaults()
+    cfg.auth_mode = mode.clone()
+    cfg.auth = LoginPolicy.new()
+    cfg.plhide_enabled = true
+    cfg.plhide_mode = "blacklist"
+    cfg.plhide_commands = ["changepassword"]
+    cfg.plhide_bypass_permission = "beichen.plhide.bypass"
+    cfg.plhide_groups.insert("vip", xb_proxy_addons.PlHideGroupRule { mode: "blacklist", commands: [] })
+    cfg.plhide_groups.insert("restricted", xb_proxy_addons.PlHideGroupRule { mode: "whitelist", commands: ["logout"] })
+    cfg
+}
+
+priv fn acmd_plhide(cfg: Config) -> xb_proxy_addons.PlHideConfig {
+    xb_proxy_addons.PlHideConfig {
+        enabled: cfg.plhide_enabled,
+        mode: cfg.plhide_mode.clone(),
+        commands: cfg.plhide_commands.clone(),
+        bypass_permission: cfg.plhide_bypass_permission.clone(),
+    }
+}
+
+priv fn acmd_make_state(
+    move perms: xb_proxy_addons.PermissionStore,
+    move plhide: xb_proxy_addons.PlHideConfig,
+    move poll: std.sys.Poller,
+) -> ServerState {
+    ServerState {
+        auth_next: 0u64,
+        auth_pending: Map.new(),
+        auth_registry: [],
+        listener_fd: -1,
+        poll: move poll,
+        conns: Map.new(),
+        backend_to_client: Map.new(),
+        maps: .None,
+        firewall: xb_proxy_addons.AntiBotFirewall.new(xb_proxy_addons.AntiBotConfig {
+            enabled: false,
+            max_per_ip: 16,
+            max_global: 2000,
+            connections_per_ip_per_minute: 30,
+            ping_before_join: false,
+            ping_ttl_secs: 120,
+            blocked_ips: [],
+        }),
+        perms: move perms,
+        skins: xb_proxy_addons.SkinService.from_json(false, ""),
+        limbo: xb_proxy_addons.LimboGate.new(xb_proxy_addons.LimboConfig {
+            enabled: false,
+            reconnect_on_backend_drop: false,
+            verify_timeout_secs: 60,
+            verify_cache_ttl_secs: 3600,
+            reconnect_max_wait_secs: 180,
+            brand: "test",
+        }),
+        plhide: move plhide,
+        metrics: xb_proxy_addons.ProxyMetrics.new(),
+        favicon_b64: "",
+        ready: Vec.with_capacity(16u64),
+        console: ConsoleBuffer.new(),
+        console_watched: false,
+        stop: false,
+        metrics_fd: -1,
+        metrics_conns: Map.new(),
+        started_ms: 0u64,
+        seen_bus_version: 0u64,
+        pending_reloads: [],
+        reload_epoch: 0u64,
+        policy_generation: 1u64,
+        refreshed_generation: 1u64,
+        metrics_started: Map.new(),
+    }
+}
+
+priv fn acmd_client(fd: i32, user: str, proof: str, admitted: bool) -> ClientConn {
+    let c = ClientConn.new(fd, 1000u64)
+    c.proto = 779
+    c.phase = Phase.Play
+    c.username = user.clone()
+    c.peer_ip = "192.0.2.10"
+    c.auth.admitted = admitted
+    c.auth.connection = fd.to_u64()
+    c.auth.verified = proof.clone()
+    c
+}
+
+test "account command parser enforces aliases, arity, permissions, targets, and safe families" {
+    let perms = acmd_perms()
+
+    let w_ok: Vec<str> = ["changepassword", "OldPass123", "NewPass123"]
+    let a_ok = login_account_action(perms, "Alice", false, "changepassword", w_ok.view_of())
+    assert a_ok.kind == "change_password"
+    assert a_ok.password == "OldPass123" && a_ok.confirm == "NewPass123" && a_ok.message == ""
+
+    let w_alias: Vec<str> = ["cp", "OldPass123", "NewPass123"]
+    let a_alias = login_account_action(perms, "Alice", false, "cp", w_alias.view_of())
+    assert a_alias.kind == "change_password"
+    let w_cpw: Vec<str> = ["cpw", "OldPass123", "NewPass123"]
+    let a_cpw = login_account_action(perms, "Alice", false, "cpw", w_cpw.view_of())
+    assert a_cpw.kind == "change_password"
+
+    let w_short: Vec<str> = ["cpw", "OldPass123"]
+    let a_short = login_account_action(perms, "Alice", false, "cpw", w_short.view_of())
+    assert a_short.kind == "" && a_short.password == "" && a_short.message.contains("/changepassword")
+    let w_extra: Vec<str> = ["changepassword", "OldPass123", "NewPass123", "Extra"]
+    let a_extra = login_account_action(perms, "Alice", false, "changepassword", w_extra.view_of())
+    assert a_extra.kind == "" && a_extra.confirm == "" && a_extra.message.contains("/changepassword")
+    let w_empty: Vec<str> = ["cp", "OldPass123", ""]
+    let a_empty = login_account_action(perms, "Alice", false, "cp", w_empty.view_of())
+    assert a_empty.kind == ""
+    let w_isolated: Vec<str> = ["changepassword", "OldPass123", "NewPass123"]
+    let a_iso = login_account_action(perms, "Alice", true, "changepassword", w_isolated.view_of())
+    assert a_iso.kind == "" && a_iso.message.len() > 0u64
+
+    let w_info: Vec<str> = ["authme", "info", "Target_1"]
+    let a_info = login_account_action(perms, "Admin", false, "authme", w_info.view_of())
+    assert a_info.kind == "account_info"
+    assert a_info.password == "" && a_info.confirm == "Target_1" && a_info.message == ""
+    let w_status: Vec<str> = ["limboauth", "STATUS", "Target_1"]
+    let a_status = login_account_action(perms, "Admin", false, "limboauth", w_status.view_of())
+    assert a_status.kind == "account_info"
+    let w_b: Vec<str> = ["beichenauth", "info", "Target_1"]
+    let a_b = login_account_action(perms, "Admin", false, "beichenauth", w_b.view_of())
+    assert a_b.kind == "account_info"
+    let w_f: Vec<str> = ["fastlogin", "info", "Target_1"]
+    let a_f = login_account_action(perms, "Admin", false, "fastlogin", w_f.view_of())
+    assert a_f.kind == "account_info"
+
+    let a_denied = login_account_action(perms, "Plain", true, "authme", w_info.view_of())
+    assert a_denied.kind == "" && a_denied.confirm == "" && !a_denied.message.contains("Target_1")
+    let w_neg: Vec<str> = ["authme", "info", "Target_1"]
+    let a_neg = login_account_action(perms, "Negated", false, "authme", w_neg.view_of())
+    assert a_neg.kind == ""
+    let w_mut: Vec<str> = ["authme", "password", "Target", "NewSecret"]
+    let a_mut = login_account_action(perms, "Admin", false, "authme", w_mut.view_of())
+    assert a_mut.kind == "" && !a_mut.message.contains("NewSecret")
+    let w_unreg: Vec<str> = ["authme", "unregister", "Target"]
+    let a_unreg = login_account_action(perms, "Admin", false, "authme", w_unreg.view_of())
+    assert a_unreg.kind == ""
+    let w_missing: Vec<str> = ["authme", "info"]
+    let a_missing = login_account_action(perms, "Admin", false, "authme", w_missing.view_of())
+    assert a_missing.kind == ""
+    let w_more: Vec<str> = ["authme", "info", "Target", "Extra"]
+    let a_more = login_account_action(perms, "Admin", false, "authme", w_more.view_of())
+    assert a_more.kind == ""
+    let w_bad: Vec<str> = ["authme", "info", "../Target"]
+    let a_bad = login_account_action(perms, "Admin", false, "authme", w_bad.view_of())
+    assert a_bad.kind == ""
+    let w_bad2: Vec<str> = ["authme", "info", "ab"]
+    let a_bad2 = login_account_action(perms, "Admin", false, "authme", w_bad2.view_of())
+    assert a_bad2.kind == ""
+
+    let w_email: Vec<str> = ["email", "show"]
+    let a_email = login_account_action(perms, "Alice", false, "email", w_email.view_of())
+    assert a_email.kind == "" && a_email.password == "" && a_email.message.len() > 0u64
+    let w_2fa: Vec<str> = ["2fa", "123456"]
+    let a_2fa = login_account_action(perms, "Alice", false, "2fa", w_2fa.view_of())
+    assert a_2fa.kind == ""
+    let w_totp: Vec<str> = ["totp", "remove"]
+    let a_totp = login_account_action(perms, "Alice", false, "totp", w_totp.view_of())
+    assert a_totp.kind == ""
+    let w_login: Vec<str> = ["login", "Secret123"]
+    let a_login = login_account_action(perms, "Alice", false, "login", w_login.view_of())
+    assert a_login.kind == ""
+    let w_unregself: Vec<str> = ["unregister", "Secret123"]
+    let a_unregself = login_account_action(perms, "Alice", false, "unregister", w_unregself.view_of())
+    assert a_unregself.kind == ""
+
+    assert xb_proxy_addons.strip_command_namespace("Minecraft:CPW") == "cpw"
+    assert login_auth_known_root(xb_proxy_addons.strip_command_namespace("minecraft:authme"))
+    assert login_auth_known_root(xb_proxy_addons.strip_command_namespace("CP"))
+}
+
+test "live account commands enforce PlHide, admission, permissions, and exact job payloads" {
+    provide { std.sys.Host, xb_ossl.Ossl } {
+        let poll_opt: Option<std.sys.Poller> = try {
+            .Some(std.sys.Poll.open()?)
+        } catch {
+            std.sys.IoError { .. } => .None,
+        }
+        let .Some(poll) = poll_opt else { assert false; return }
+        let cfg = acmd_cfg("hybrid")
+        let plhide = acmd_plhide(cfg)
+        let state = acmd_make_state(acmd_perms(), move plhide, move poll)
+
+        let job_ch = std.sync.Channel.new<LoginWork>(LOGIN_JOB_CAP)
+        let job_sink = std.sync.Channel.sink(job_ch)
+        let login_state = std.sync.Shared.new_mutex(LoginQueueState.new(1u64))
+        let rt = SharedRuntime {
+            mod_store: std.sync.Shared.new_mutex(xb_proxy_addons.ModerationStore.from_json(false, "")),
+            hub: std.sync.Shared.new_mutex(ProxyHub.new(1u64)),
+            bus_version: std.sync.Shared.new_atomic(0u64),
+            login_jobs: .Some(job_sink.share()),
+            login_state: .Some(login_state.share()),
+            worker_id: 0u64,
+            worker_count: 1u64,
+            punishments_path: "",
+        }
+        let proof = "0123456789abcdef0123456789abcdef"
+
+        // Vip effective group clears the base changepassword PlHide blacklist.
+        let c1 = acmd_client(10, "Vip", proof, true)
+        let w1 = split_cmd_words("Minecraft:CPW OldPass123 NewPass123")
+        let r1 = std.text.ascii_lower_str(w1[0])
+        assert login_play_command(mut state, mut c1, cfg, rt, r1, w1.view_of())
+        assert c1.auth.token == 10u64 && c1.outbox.len() == 0u64 && state.auth_pending.len() == 1u64
+        let r1_recv = job_ch.try_recv()
+        match move r1_recv {
+            .Ok(j1) => {
+                assert j1.job.kind == "change_password"
+                assert j1.job.name == "Vip" && j1.job.id == proof
+                assert j1.job.password == "OldPass123" && j1.job.confirm == "NewPass123"
+                assert j1.job.token == 10u64 && j1.job.worker == 0u64 && j1.job.ip == "192.0.2.10"
+            },
+            .Err(_) => { assert false },
+        }
+
+        // Restricted group whitelist blocks /authme even for an administrator.
+        let c_restricted = acmd_client(20, "Restricted", proof, true)
+        let wr = split_cmd_words("authme info Target_1")
+        let rr = std.text.ascii_lower_str(wr[0])
+        assert login_play_command(mut state, mut c_restricted, cfg, rt, rr, wr.view_of())
+        assert c_restricted.auth.token == 0u64 && c_restricted.outbox.len() > 0u64 && state.auth_pending.len() == 1u64
+
+        // Without bypass, a valid info job carries only the actor, proof, and target.
+        let c2 = acmd_client(11, "Bypass", proof, true)
+        let w2 = split_cmd_words("LimboAuth INFO Target_1")
+        let r2 = std.text.ascii_lower_str(w2[0])
+        assert login_play_command(mut state, mut c2, cfg, rt, r2, w2.view_of())
+        assert c2.auth.token == 11u64 && c2.outbox.len() == 0u64 && state.auth_pending.len() == 2u64
+        let r2_recv = job_ch.try_recv()
+        match move r2_recv {
+            .Ok(j2) => {
+                assert j2.job.kind == "account_info" && j2.job.name == "Bypass" && j2.job.id == proof
+                assert j2.job.password == "" && j2.job.confirm == "Target_1" && j2.job.token == 11u64
+            },
+            .Err(_) => { assert false },
+        }
+
+        // Invalid arity, non-admin, mutations, bad targets, and extra args never dispatch.
+        let c3 = acmd_client(12, "Vip", proof, true)
+        let w3 = split_cmd_words("cpw OldPass123 NewPass123 Extra")
+        assert login_play_command(mut state, mut c3, cfg, rt, "cpw", w3.view_of())
+        assert c3.auth.token == 0u64 && c3.outbox.len() > 0u64 && state.auth_pending.len() == 2u64
+
+        let c4 = acmd_client(13, "Plain", proof, true)
+        let w4 = split_cmd_words("authme info Target_1")
+        let r4 = std.text.ascii_lower_str(w4[0])
+        assert login_play_command(mut state, mut c4, cfg, rt, r4, w4.view_of())
+        assert c4.auth.token == 0u64 && c4.outbox.len() > 0u64 && state.auth_pending.len() == 2u64
+
+        let c_plain_cpw = acmd_client(14, "Plain", proof, true)
+        let wp = split_cmd_words("changepassword OldPass123 NewPass123")
+        let rp = std.text.ascii_lower_str(wp[0])
+        assert login_play_command(mut state, mut c_plain_cpw, cfg, rt, rp, wp.view_of())
+        assert c_plain_cpw.auth.token == 0u64 && c_plain_cpw.outbox.len() > 0u64 && state.auth_pending.len() == 2u64
+
+        let c_mut = acmd_client(15, "Admin", proof, true)
+        let wm = split_cmd_words("authme password Target NewSecret")
+        let rm = std.text.ascii_lower_str(wm[0])
+        assert login_play_command(mut state, mut c_mut, cfg, rt, rm, wm.view_of())
+        assert c_mut.auth.token == 0u64 && c_mut.outbox.len() > 0u64 && state.auth_pending.len() == 2u64
+
+        let c_more = acmd_client(16, "Admin", proof, true)
+        let wmore = split_cmd_words("authme info Target_1 Extra")
+        let rmore = std.text.ascii_lower_str(wmore[0])
+        assert login_play_command(mut state, mut c_more, cfg, rt, rmore, wmore.view_of())
+        assert c_more.auth.token == 0u64 && c_more.outbox.len() > 0u64 && state.auth_pending.len() == 2u64
+
+        let c_bad = acmd_client(17, "Admin", proof, true)
+        let wbad = split_cmd_words("authme info ../Target")
+        let rbad = std.text.ascii_lower_str(wbad[0])
+        assert login_play_command(mut state, mut c_bad, cfg, rt, rbad, wbad.view_of())
+        assert c_bad.auth.token == 0u64 && c_bad.outbox.len() > 0u64 && state.auth_pending.len() == 2u64
+
+        // Recognized unsupported auth families never reach a backend and never send a job.
+        let unsupported: Vec<str> = [
+            "unregister Secret123",
+            "cracked NewPass123",
+            "email add player@example.org",
+            "2fa 123456",
+            "totp remove",
+            "login Secret123",
+            "register Secret123 Secret123",
+        ]
+        for ui in 0u64..unsupported.len() {
+            let cu = acmd_client(40 + ui.to_i32(), "Admin", proof, true)
+            let wu = split_cmd_words(unsupported[ui])
+            let ru = std.text.ascii_lower_str(wu[0])
+            assert login_play_command(mut state, mut cu, cfg, rt, ru, wu.view_of())
+            assert cu.auth.token == 0u64 && cu.outbox.len() > 0u64 && state.auth_pending.len() == 2u64
+        }
+
+        // Non-admitted and busy peers never dispatch a job.
+        let c_na = acmd_client(18, "Vip", proof, false)
+        let wna = split_cmd_words("changepassword OldPass123 NewPass123")
+        let rna = std.text.ascii_lower_str(wna[0])
+        assert login_play_command(mut state, mut c_na, cfg, rt, rna, wna.view_of())
+        assert c_na.auth.token == 0u64 && c_na.outbox.len() > 0u64 && state.auth_pending.len() == 2u64
+
+        let c_busy = acmd_client(19, "Vip", proof, true)
+        c_busy.auth.token = 99u64
+        assert login_play_command(mut state, mut c_busy, cfg, rt, rna, wna.view_of())
+        assert c_busy.auth.token == 99u64 && c_busy.outbox.len() > 0u64 && state.auth_pending.len() == 2u64
+
+        // Disabled and online/inactive modes never swallow unrelated commands or dispatch.
+        let cfg_off = Config.defaults()
+        cfg_off.auth_mode = "disabled"
+        cfg_off.plhide_enabled = false
+        let c_off = acmd_client(21, "Admin", proof, true)
+        let woff = split_cmd_words("server lobby")
+        assert !login_play_command(mut state, mut c_off, cfg_off, rt, "server", woff.view_of())
+        let woff_cpw = split_cmd_words("changepassword OldPass123 NewPass123")
+        let roff = std.text.ascii_lower_str(woff_cpw[0])
+        assert !login_play_command(mut state, mut c_off, cfg_off, rt, roff, woff_cpw.view_of())
+        let woff_admin = split_cmd_words("beichenauth info Target_1")
+        let roff_admin = std.text.ascii_lower_str(woff_admin[0])
+        assert login_play_command(mut state, mut c_off, cfg_off, rt, roff_admin, woff_admin.view_of())
+        assert c_off.auth.token == 0u64 && c_off.outbox.len() == 0u64 && state.auth_pending.len() == 2u64
+
+        std.sync.Channel.close(job_ch)
+        SharedRuntime.release(move rt)
+        std.sync.Sink.release(move job_sink)
+        std.sync.Channel.release(move job_ch)
+        std.sync.Shared.release_mutex(move login_state)
+        std.sys.Poll.close(mut state.poll) ?? ()
+    }
+}

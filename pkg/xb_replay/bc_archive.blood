@@ -1,0 +1,205 @@
+/// Raw BCRP v7 archive encoder and v1..=v7 decoder (uncompressed; gzip and
+/// filesystem I/O are handled outside `xb_replay`).
+namespace xb_replay
+
+priv fn bc_write_roster(mut out: std.bytes.Bytes, roster: [BcRosterEntry]) {
+    let count = if roster.len() > 65535 { 65535 } else { roster.len() }
+    out.push_u16_le(count.to_u16())
+    let i: u64 = 0
+    while i < count {
+        let r = roster[i]
+        out.push_u16_le(r.slot)
+        push_uuid16(mut out, r.uuid)
+        bc_push_str(mut out, r.name)
+        out.push_u32_le(r.team_color_rgb)
+        i += 1
+    }
+}
+
+priv fn bc_read_roster(data: [u8], mut pos: u64) -> Vec<BcRosterEntry> fails { ReplayError } {
+    let roster_len = read_u16_le(data, mut pos)?.to_u64()
+    let cap = clamp_cap_hint(roster_len, 24, data.len() - pos)
+    let out: Vec<BcRosterEntry> = Vec.with_capacity(cap)
+    let i: u64 = 0
+    while i < roster_len {
+        let slot = read_u16_le(data, mut pos)?
+        let uuid = read_uuid16(data, mut pos)?
+        let name = bc_read_str(data, mut pos)?
+        let team_color_rgb = read_u32_le(data, mut pos)?
+        out.push(BcRosterEntry { slot, uuid, name, team_color_rgb })
+        i += 1
+    }
+    out
+}
+
+/// Encodes a `BcReplayFile` into raw uncompressed BCRP v7 bytes.
+/// When `embedded_arena` is `.None`, emits external/seed-only mode (`has_arena = 0`)
+/// preserving `header.arena_sha256` and the trailing 3-dimension `header.seeds`.
+pub fn bc_encode_raw(f: BcReplayFile) -> Vec<u8> {
+    let est: u64 = 256
+        + f.header.round_id.len()
+        + f.header.mode.len()
+        + f.header.roster.len() * 32
+        + f.deltas.len() * 12
+        + f.poses.len() * 16
+        + f.events.len() * 16
+        + f.projectiles.len() * 12
+        + f.mobs.len() * 12
+        + f.markers.len() * 24
+        + f.meta_json.len()
+        + f.item_meta.len() * 24
+        + f.inv_deltas.len() * 10
+        + f.hud_deltas.len() * 10
+    let out = std.bytes.Bytes.with_capacity(est)
+
+    // Header
+    push_magic4(mut out, BC_REPLAY_MAGIC)
+    out.push_u16_le(BC_FORMAT_VERSION)
+    out.push_u32_le(f.header.mc_data_version)
+    bc_push_str(mut out, f.header.round_id)
+    bc_push_str(mut out, f.header.mode)
+    out.push_u64_le(f.header.started_at_ms)
+    out.push_u32_le(f.header.duration_ticks)
+    push_i32_le(mut out, f.header.origin_x)
+    push_i32_le(mut out, f.header.origin_z)
+    out.push_u16_le(f.header.half_size)
+    bc_push_bytes32(mut out, f.header.arena_sha256)
+
+    let ox = f.header.origin_x
+    let oz = f.header.origin_z
+
+    bc_write_roster(mut out, f.header.roster.view_of())
+    bc_write_block_deltas(mut out, f.deltas.view_of(), ox, oz)
+    bc_write_poses(mut out, f.poses.view_of(), ox, oz)
+    bc_write_events(mut out, f.events.view_of())
+    bc_write_projectiles(mut out, f.projectiles.view_of(), ox, oz)
+    bc_write_mobs(mut out, f.mobs.view_of(), ox, oz)
+    bc_write_markers(mut out, f.markers.view_of())
+
+    // Metadata JSON (u32 length prefix)
+    out.push_u32_le(f.meta_json.len().to_u32())
+    out.push_str(f.meta_json)
+
+    // Optional embedded BCAR v7 arena blob (0 = external/seed-only mode)
+    match f.embedded_arena {
+        .Some(arena) => {
+            let raw = bc_encode_arena_raw(arena)
+            out.push_byte(1u8)
+            out.push_u32_le(raw.len().to_u32())
+            out.push_bytes(raw.view_of())
+        }
+        .None => {
+            out.push_byte(0u8)
+        }
+    }
+
+    // v6: item metadata string table, inventory deltas, HUD deltas
+    bc_write_item_meta(mut out, f.item_meta.view_of())
+    bc_write_inv_deltas(mut out, f.inv_deltas.view_of())
+    bc_write_hud_deltas(mut out, f.hud_deltas.view_of())
+
+    // v7: worldgen seeds [Overworld, Nether, End]
+    bc_push_i64_le(mut out, f.header.seeds[0])
+    bc_push_i64_le(mut out, f.header.seeds[1])
+    bc_push_i64_le(mut out, f.header.seeds[2])
+
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Decodes raw uncompressed BCRP v1..=v7 bytes into a `BcReplayFile`.
+/// Indexed v8 archives are rejected with `.UnsupportedVersion(8)`.
+pub fn bc_decode_raw(data: [u8]) -> BcReplayFile fails { ReplayError } {
+    let pos: u64 = 0
+    match_magic4(data, mut pos, BC_REPLAY_MAGIC)?
+    let ver = read_u16_le(data, mut pos)?
+    if ver < 1u16 || ver > BC_FORMAT_VERSION {
+        fail .UnsupportedVersion(ver)
+    }
+
+    let mc_data_version = read_u32_le(data, mut pos)?
+    let round_id = bc_read_str(data, mut pos)?
+    let mode = bc_read_str(data, mut pos)?
+    let started_at_ms = read_u64_le(data, mut pos)?
+    let duration_ticks = read_u32_le(data, mut pos)?
+    let origin_x = read_i32_le(data, mut pos)?
+    let origin_z = read_i32_le(data, mut pos)?
+    let half_size = read_u16_le(data, mut pos)?
+    let arena_sha256 = bc_read_bytes32(data, mut pos)?
+
+    let roster = bc_read_roster(data, mut pos)?
+    let deltas = bc_read_block_deltas(data, mut pos, ver, origin_x, origin_z)?
+    let poses = bc_read_poses(data, mut pos, ver, origin_x, origin_z)?
+    let events = bc_read_events(data, mut pos, ver)?
+    let projectiles = bc_read_projectiles(data, mut pos, ver, origin_x, origin_z)?
+    let mobs = bc_read_mobs(data, mut pos, ver, origin_x, origin_z)?
+    let markers = bc_read_markers(data, mut pos, ver)?
+
+    let meta_json: str = if ver >= 4u16 {
+        let meta_len = read_u32_le(data, mut pos)?.to_u64()
+        let meta_slice = read_bytes_slice(data, mut pos, meta_len)?
+        std.text.from_utf8_slice(meta_slice) catch {
+            std.Malformed { .. } => { fail .InvalidUtf8 },
+        }
+    } else {
+        ""
+    }
+
+    let has_arena = read_u8(data, mut pos)?
+    let embedded_arena: Option<BcArenaSnapshot> = if has_arena != 0u8 {
+        let alen = read_u32_le(data, mut pos)?.to_u64()
+        let aslice = read_bytes_slice(data, mut pos, alen)?
+        .Some(bc_decode_arena_raw(aslice)?)
+    } else {
+        .None
+    }
+
+    let item_meta: Vec<BcItemMetaEntry> = []
+    let inv_deltas: Vec<BcInvDelta> = []
+    let hud_deltas: Vec<BcHudDelta> = []
+    if ver >= 6u16 {
+        item_meta = bc_read_item_meta(data, mut pos)?
+        inv_deltas = bc_read_inv_deltas(data, mut pos)?
+        hud_deltas = bc_read_hud_deltas(data, mut pos)?
+    }
+
+    let seeds: [i64; 3] = if ver >= 7u16 {
+        let s0 = bc_read_i64_le(data, mut pos)?
+        let s1 = bc_read_i64_le(data, mut pos)?
+        let s2 = bc_read_i64_le(data, mut pos)?
+        [s0, s1, s2]
+    } else {
+        [0i64, 0i64, 0i64]
+    }
+
+    if ver == BC_FORMAT_VERSION && pos != data.len() {
+        fail .TrailingData
+    }
+
+    let header = BcReplayHeader {
+        mc_data_version,
+        round_id,
+        mode,
+        started_at_ms,
+        duration_ticks,
+        origin_x,
+        origin_z,
+        half_size,
+        arena_sha256,
+        roster,
+        seeds,
+    }
+    BcReplayFile {
+        header,
+        deltas,
+        poses,
+        events,
+        projectiles,
+        mobs,
+        markers,
+        meta_json,
+        embedded_arena,
+        item_meta,
+        inv_deltas,
+        hud_deltas,
+    }
+}

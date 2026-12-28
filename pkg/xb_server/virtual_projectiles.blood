@@ -1,0 +1,686 @@
+/// Real world-routed projectile release, ender pearl launch, bucket/liquid
+/// interaction, usable block interaction, crystal/projectile attack, and
+/// same-dimension nearby entity helpers for virtual players (C-SDK-003).
+namespace xb_server
+
+priv const VP_BOW_MIN_CHARGE_TICKS: u32 = 3u32
+priv const VP_EXTRAS_FIRE_SPEED: f64 = 1.5
+priv const VP_EXTRAS_DEFLECT_SPEED: f64 = 1.2
+priv const VP_WIND_CHARGE_COOLDOWN_TICKS: u16 = 10u16
+
+priv fn vp_hand_wire_slot(vp: VirtualPlayerEntry, hand: u8) -> u8 {
+    if hand == 1u8 {
+        xb_api.VIRTUAL_WIRE_OFFHAND
+    } else {
+        xb_api.VIRTUAL_WIRE_HOTBAR_START + vp.selected_slot
+    }
+}
+
+priv fn vp_consume_inv_slot_one(
+    mut srv: ServerState,
+    mut vp: VirtualPlayerEntry,
+    widx: u64,
+) needs { xb_net.NetTransport } {
+    if widx >= vp.inventory.len() {
+        return
+    }
+    let cur = xb_menu.clone_stack(vp.inventory[widx])
+    if xb_menu.is_empty(cur) {
+        return
+    }
+    if cur.count <= 1u8 {
+        vp.inventory[widx] = xb_menu.ItemStack.empty()
+    } else {
+        cur.count -= 1u8
+        vp.inventory[widx] = move cur
+    }
+    vp_sync_equip_from_wire(mut srv, mut vp, widx.to_u8())
+}
+
+priv fn vp_replace_hand_item(
+    mut srv: ServerState,
+    mut vp: VirtualPlayerEntry,
+    hand: u8,
+    item_name: str,
+) needs { xb_net.NetTransport } {
+    let wslot = vp_hand_wire_slot(vp, hand)
+    let widx = wslot.to_u64()
+    if widx >= vp.inventory.len() {
+        return
+    }
+    let cur = xb_menu.clone_stack(vp.inventory[widx])
+    if xb_menu.is_empty(cur) {
+        return
+    }
+    if cur.count <= 1u8 {
+        if new_item_stack_by_name(srv, item_name, 1u8) is .Some(repl) {
+            vp.inventory[widx] = move repl
+        } else {
+            vp.inventory[widx] = xb_menu.ItemStack.empty()
+        }
+    } else {
+        cur.count -= 1u8
+        vp.inventory[widx] = move cur
+        if new_item_stack_by_name(srv, item_name, 1u8) is .Some(repl) {
+            // Place replacement into the first empty inventory slot if available.
+            for i in 0..vp.inventory.len() {
+                if xb_menu.is_empty(vp.inventory[i]) {
+                    vp.inventory[i] = move repl
+                    vp_sync_equip_from_wire(mut srv, mut vp, i.to_u8())
+                    break
+                }
+            }
+        }
+    }
+    vp_sync_equip_from_wire(mut srv, mut vp, wslot)
+}
+
+priv fn vp_find_arrow_slot(srv: ServerState, vp: VirtualPlayerEntry) -> Option<(u64, str, u8)> {
+    // Vanilla checks offhand first, then hotbar/inventory in order.
+    let off = xb_api.VIRTUAL_WIRE_OFFHAND.to_u64()
+    if off < vp.inventory.len() && !xb_menu.is_empty(vp.inventory[off]) {
+        let name = item_name_by_id(srv, vp.inventory[off].item_id)
+        if name == "minecraft:arrow" || name == "minecraft:tipped_arrow" || name == "minecraft:spectral_arrow" {
+            return .Some((off, name, vp.inventory[off].potion_id))
+        }
+    }
+    for i in 0..vp.inventory.len() {
+        if i == off || xb_menu.is_empty(vp.inventory[i]) {
+            continue
+        }
+        let name = item_name_by_id(srv, vp.inventory[i].item_id)
+        if name == "minecraft:arrow" || name == "minecraft:tipped_arrow" || name == "minecraft:spectral_arrow" {
+            return .Some((i, name, vp.inventory[i].potion_id))
+        }
+    }
+    .None
+}
+
+/// Launches a real arrow projectile when a virtual player releases a bow.
+/// Enforces minimum charge, ammo/Infinity, and launch-world binding.
+pub fn vp_launch_bow_arrow(
+    mut srv: ServerState,
+    mut vp: VirtualPlayerEntry,
+    use_hand: u8,
+    charge_ticks: u32,
+) -> bool needs { xb_net.NetTransport } {
+    if vp.dead || vp.health <= 0.0f32 || charge_ticks < VP_BOW_MIN_CHARGE_TICKS {
+        return false
+    }
+    let eq_idx = if use_hand == 1u8 { 1u64 } else { 0u64 }
+    if eq_idx >= vp.equipment.len() || xb_menu.is_empty(vp.equipment[eq_idx]) {
+        return false
+    }
+    let weapon = xb_menu.clone_stack(vp.equipment[eq_idx])
+    let .Some((ammo_slot, ammo_name, tipped_pid)) = vp_find_arrow_slot(srv, vp) else {
+        return false
+    }
+    let power = xb_combat.bow_charge_power(charge_ticks)
+    if power < 0.1 {
+        return false
+    }
+    let power_lvl = xb_menu.enchant_level_named(weapon, "minecraft:power")
+    let punch_lvl = xb_menu.enchant_level_named(weapon, "minecraft:punch")
+    let flame_lvl = xb_menu.enchant_level_named(weapon, "minecraft:flame")
+    let infinity_lvl = xb_menu.enchant_level_named(weapon, "minecraft:infinity")
+    let flags: u8 = (if flame_lvl > 0u8 { 0x80u8 } else { 0u8 })
+        | (if ammo_name == "minecraft:spectral_arrow" { 0x40u8 } else { 0u8 })
+        | (tipped_pid & 0x3Fu8)
+    let is_crit = power >= 1.0
+    let eye_y = vp.y + (if vp.crouching { 1.27 } else { PLAYER_EYE_HEIGHT })
+    let arrow_y = eye_y - 0.1
+    let proj = xb_combat.spawn_projectile(
+        .Arrow,
+        vp.entity_id,
+        vp.x,
+        arrow_y,
+        vp.z,
+        vp.yaw,
+        vp.pitch,
+        1.0,
+        power_lvl,
+        punch_lvl,
+        is_crit,
+        flags,
+    )
+    launch_arrow_velocity(mut srv.stage8.rng, mut proj, power.to_f32() * 3.0f32,
+        vp.vx, vp.vy, vp.vz, vp.on_ground)
+    let carrier_eid = srv.next_entity_id
+    let vp_dim = vp.dim
+    launch_projectile_wire(mut srv, move proj, DEFAULT_ARROW_ENTITY_TYPE_ID)
+    srv.stage8.entity_dims.insert(carrier_eid, vp_dim)
+    srv.stage8.tracking.item_dims.insert(carrier_eid, vp_dim)
+    srv.stage8.projectile_weapons.insert(carrier_eid, move weapon)
+
+    if !(infinity_lvl > 0u8 && ammo_name == "minecraft:arrow") {
+        vp_consume_inv_slot_one(mut srv, mut vp, ammo_slot)
+    }
+    let shot_pitch = 1.0f32 / (srv.stage8.rng.next_float() * 0.4f32 + 1.2f32) + power.to_f32() * 0.5f32
+    vp_broadcast_sound(mut srv, vp.entity_id, .None, "minecraft:entity.arrow.shoot", vp.x, vp.y + 1.0, vp.z, 1.0f32, shot_pitch)
+    true
+}
+
+/// Launches a real trident projectile or triggers Riptide velocity when a virtual
+/// player releases a charged trident.
+pub fn vp_launch_trident(
+    mut srv: ServerState,
+    mut vp: VirtualPlayerEntry,
+    use_hand: u8,
+    charge_ticks: u32,
+) -> bool needs { xb_net.NetTransport } {
+    if vp.dead || vp.health <= 0.0f32 || charge_ticks < TRIDENT_THROW_TICKS.to_u32() {
+        return false
+    }
+    let eq_idx = if use_hand == 1u8 { 1u64 } else { 0u64 }
+    if eq_idx >= vp.equipment.len() || xb_menu.is_empty(vp.equipment[eq_idx]) {
+        return false
+    }
+    let weapon = xb_menu.clone_stack(vp.equipment[eq_idx])
+    let riptide = xb_menu.enchant_level_named(weapon, "minecraft:riptide").to_i32()
+    if riptide > 0 {
+        let feet_name = vp_block_name_at(srv, vp.dim, vp.x, vp.y + 0.1, vp.z)
+        let eye_name = vp_block_name_at(srv, vp.dim, vp.x, vp.y + PLAYER_EYE_HEIGHT, vp.z)
+        let in_water = vp.in_water || feet_name.contains("water") || eye_name.contains("water")
+        if !in_water && !srv.stage7.weather.raining {
+            return false
+        }
+        let strength = 0.75f32 * (riptide.to_f32() + 1.0f32)
+        let launch = riptide_launch(vp.yaw, vp.pitch, strength)
+        vp.vx += launch.0
+        vp.vy += launch.1
+        vp.vz += launch.2
+        if vp.on_ground {
+            vp.y += 1.2
+            vp.on_ground = false
+        }
+        vp_broadcast_motion(mut srv, vp.entity_id, vp.vx, vp.vy, vp.vz)
+        let sound = if riptide == 1 {
+            "minecraft:item.trident.riptide_1"
+        } else if riptide == 2 {
+            "minecraft:item.trident.riptide_2"
+        } else {
+            "minecraft:item.trident.riptide_3"
+        }
+        vp_broadcast_sound(mut srv, vp.entity_id, .None, sound, vp.x, vp.y + 1.0, vp.z, 1.0f32, 1.0f32)
+        return true
+    }
+
+    let impaling_lvl = xb_menu.enchant_level_named(weapon, "minecraft:impaling")
+    let eye_y = vp.y + (if vp.crouching { 1.27 } else { PLAYER_EYE_HEIGHT })
+    let proj = xb_combat.spawn_projectile(
+        .Trident,
+        vp.entity_id,
+        vp.x,
+        eye_y - 0.1,
+        vp.z,
+        vp.yaw,
+        vp.pitch,
+        2.5,
+        impaling_lvl,
+        0u8,
+        false,
+        0u8,
+    )
+    let carrier_eid = srv.next_entity_id
+    let vp_dim = vp.dim
+    launch_projectile_wire(mut srv, move proj, DEFAULT_TRIDENT_ENTITY_TYPE_ID)
+    srv.stage8.entity_dims.insert(carrier_eid, vp_dim)
+    srv.stage8.tracking.item_dims.insert(carrier_eid, vp_dim)
+    srv.stage8.projectile_weapons.insert(carrier_eid, move weapon)
+    vp_consume_hand_one(mut srv, mut vp, use_hand)
+    vp_broadcast_sound(mut srv, vp.entity_id, .None, "minecraft:item.trident.throw", vp.x, vp.y + 1.0, vp.z, 1.0f32, 1.0f32)
+    true
+}
+
+/// Launches a real ender pearl projectile bound to the virtual player's current world.
+/// Replaces instant raycast teleportation with the server's projectile simulation.
+pub fn vp_launch_ender_pearl(
+    mut srv: ServerState,
+    mut vp: VirtualPlayerEntry,
+    use_hand: u8,
+) -> bool needs { xb_net.NetTransport } {
+    if vp.dead || vp.health <= 0.0f32 {
+        return false
+    }
+    let eye_y = vp.y + (if vp.crouching { 1.27 } else { PLAYER_EYE_HEIGHT })
+    let proj = xb_combat.spawn_projectile(
+        .EnderPearl,
+        vp.entity_id,
+        vp.x,
+        eye_y,
+        vp.z,
+        vp.yaw,
+        vp.pitch,
+        VP_EXTRAS_FIRE_SPEED,
+        0u8,
+        0u8,
+        false,
+        0u8,
+    )
+    let carrier_eid = srv.next_entity_id
+    let vp_dim = vp.dim
+    vp_consume_hand_one(mut srv, mut vp, use_hand)
+    launch_projectile_wire(mut srv, move proj, DEFAULT_ENDER_PEARL_ENTITY_TYPE_ID)
+    srv.stage8.entity_dims.insert(carrier_eid, vp_dim)
+    srv.stage8.tracking.item_dims.insert(carrier_eid, vp_dim)
+    vp_broadcast_sound(mut srv, vp.entity_id, .None, "minecraft:entity.ender_pearl.throw", vp.x, vp.y + 1.0, vp.z, 1.0f32, 1.0f32)
+    true
+}
+
+/// Launches a real wind charge projectile bound to the virtual player's current world.
+/// Enforces cooldown (10 ticks / 0.5s), item validation, owner tracking, and consumption.
+pub fn vp_launch_wind_charge(
+    mut srv: ServerState,
+    mut vp: VirtualPlayerEntry,
+    use_hand: u8,
+) -> bool needs { xb_net.NetTransport } {
+    if vp.dead || vp.health <= 0.0f32 || vp.wind_charge_cooldown_ticks > 0u16 {
+        return false
+    }
+    let eq_idx = if use_hand == 1u8 { 1u64 } else { 0u64 }
+    if eq_idx >= vp.equipment.len() || xb_menu.is_empty(vp.equipment[eq_idx]) {
+        return false
+    }
+    if item_name_by_id(srv, vp.equipment[eq_idx].item_id) != "minecraft:wind_charge" {
+        return false
+    }
+    let eye_y = vp.y + (if vp.crouching { 1.27 } else { PLAYER_EYE_HEIGHT })
+    let (dx, dy, dz) = wi_view_vector(vp.yaw, vp.pitch)
+    let nbt = xb_nbt.NbtCompound.new()
+    let motion = xb_nbt.NbtList.new()
+    motion.push(.Double(dx * VP_EXTRAS_FIRE_SPEED))
+    motion.push(.Double(dy * VP_EXTRAS_FIRE_SPEED))
+    motion.push(.Double(dz * VP_EXTRAS_FIRE_SPEED))
+    nbt.put_list("Motion", move motion)
+    let rot = xb_nbt.NbtList.new()
+    rot.push(.Float(vp.yaw))
+    rot.push(.Float(vp.pitch))
+    nbt.put_list("Rotation", move rot)
+    nbt.put_double("acceleration_power", 0.0)
+    nbt.put_int("User", vp.entity_id)
+    let prev_pending_dim = srv.stage8.pending_dim
+    srv.stage8.pending_dim = vp.dim
+    let res = s8_summon_extra(
+        mut srv,
+        "minecraft:wind_charge",
+        vp.x,
+        eye_y - 0.1,
+        vp.z,
+        .Some(move nbt),
+    )
+    srv.stage8.pending_dim = prev_pending_dim
+    if res is .Ok(_) {
+        vp.wind_charge_cooldown_ticks = VP_WIND_CHARGE_COOLDOWN_TICKS
+        vp_consume_hand_one(mut srv, mut vp, use_hand)
+        let pitch = 0.4f32 / (srv.stage8.rng.next_float() * 0.4f32 + 0.8f32)
+        vp_broadcast_sound(
+            mut srv,
+            vp.entity_id,
+            .None,
+            "minecraft:entity.wind_charge.throw",
+            vp.x,
+            vp.y + 1.0,
+            vp.z,
+            0.5f32,
+            pitch,
+        )
+        return true
+    }
+    false
+}
+
+/// Handles filled and empty buckets strictly inside `vp.dim`, reusing the
+/// server's fluid table, block propagation, and game event dispatch.
+pub fn vp_use_bucket_on_block(
+    mut srv: ServerState,
+    mut vp: VirtualPlayerEntry,
+    x: i32,
+    y: i32,
+    z: i32,
+    face: u8,
+    hand: u8,
+    item_name: str,
+) -> bool needs { xb_net.NetTransport } {
+    let is_water_bucket = item_name == "minecraft:water_bucket"
+    let is_lava_bucket = item_name == "minecraft:lava_bucket"
+    let is_empty_bucket = item_name == "minecraft:bucket"
+    if !is_water_bucket && !is_lava_bucket && !is_empty_bucket {
+        return false
+    }
+    let ox: i32 = match face { 4u8 => -1, 5u8 => 1, _ => 0 }
+    let oy: i32 = match face { 0u8 => -1, 1u8 => 1, _ => 0 }
+    let oz: i32 = match face { 2u8 => -1, 3u8 => 1, _ => 0 }
+    let clicked = xb_math.BlockPos.new(x, y, z)
+    let adjacent = xb_math.BlockPos.new(x + ox, y + oy, z + oz)
+    let vp_dim = vp.dim
+    let away = dim_enter(mut srv, dim_of_code(vp_dim))
+    let acted = false
+    let filled_result = ""
+    let event_kind: u8 = 0u8
+    let sound_id = ""
+    let fx: f64 = 0.0
+    let fy: f64 = 0.0
+    let fz: f64 = 0.0
+
+    if is_water_bucket || is_lava_bucket {
+        let clicked_state = srv.world.get_block(clicked)
+        let clicked_name = s6_block_name_for_state(srv, clicked_state)
+        let target = if wi_is_replaceable(srv, clicked_state) { clicked } else { adjacent }
+        let target_state = srv.world.get_block(target)
+        let target_name = s6_block_name_for_state(srv, target_state)
+        if !wi_is_end_portal_name(clicked_name)
+            && !wi_is_end_portal_name(target_name)
+            && wi_is_replaceable(srv, target_state)
+        {
+            let fluid_kind = if is_lava_bucket { xb_fluids.FluidKind.Lava } else { xb_fluids.FluidKind.Water }
+            let new_state = srv.stage6.fluids.table.state_for_fluid(xb_fluids.FluidState.source(fluid_kind))
+            if new_state != 0u32 && set_block_and_propagate(mut srv, target, new_state) {
+                stage6_on_block_mutated(mut srv, target, target_state, new_state)
+                acted = true
+                filled_result = "minecraft:bucket"
+                event_kind = GE_FLUID_PLACE
+                sound_id = "minecraft:item.bucket.empty"
+                fx = target.x.to_f64() + 0.5
+                fy = target.y.to_f64() + 0.5
+                fz = target.z.to_f64() + 0.5
+            }
+        }
+    } else {
+        let fluid_pos = clicked
+        let clicked_state = srv.world.get_block(clicked)
+        let fs = srv.stage6.fluids.table.fluid_of(clicked_state)
+        if fs.is_empty() || !fs.is_source() {
+            let adj_state = srv.world.get_block(adjacent)
+            let afs = srv.stage6.fluids.table.fluid_of(adj_state)
+            if !afs.is_empty() && afs.is_source() {
+                fluid_pos = adjacent
+                fs = afs
+            }
+        }
+        if !fs.is_empty()
+            && fs.is_source()
+            && (fs.kind == xb_fluids.FluidKind.Water || fs.kind == xb_fluids.FluidKind.Lava)
+        {
+            let old_state = srv.world.get_block(fluid_pos)
+            if set_block_and_propagate(mut srv, fluid_pos, 0u32) {
+                stage6_on_block_mutated(mut srv, fluid_pos, old_state, 0u32)
+                acted = true
+                filled_result = if fs.kind == xb_fluids.FluidKind.Lava {
+                    "minecraft:lava_bucket"
+                } else {
+                    "minecraft:water_bucket"
+                }
+                event_kind = GE_FLUID_PICKUP
+                sound_id = "minecraft:item.bucket.fill"
+                fx = fluid_pos.x.to_f64() + 0.5
+                fy = fluid_pos.y.to_f64() + 0.5
+                fz = fluid_pos.z.to_f64() + 0.5
+            }
+        }
+    }
+    if away {
+        dim_leave(mut srv)
+    }
+    if acted {
+        vp_replace_hand_item(mut srv, mut vp, hand, filled_result)
+        game_event_dispatch(mut srv, vp_dim, event_kind, fx, fy, fz, vp.entity_id)
+        vp_broadcast_sound(mut srv, vp.entity_id, .None, sound_id, fx, fy, fz, 1.0f32, 1.0f32)
+    }
+    acted
+}
+
+/// Interacts with vanilla usable blocks (doors, trapdoors, fence gates, buttons,
+/// levers, note blocks, daylight detectors, repeaters, comparators, bells)
+/// strictly inside `vp.dim` without crossing dimensions.
+pub fn vp_try_interact_usable_block(
+    mut srv: ServerState,
+    mut vp: VirtualPlayerEntry,
+    x: i32,
+    y: i32,
+    z: i32,
+) -> bool needs { xb_net.NetTransport } {
+    let pos = xb_math.BlockPos.new(x, y, z)
+    let vp_dim = vp.dim
+    let away = dim_enter(mut srv, dim_of_code(vp_dim))
+    let state = srv.world.get_block(pos)
+    let bare = strip_mc_prefix(s6_block_name_for_state(srv, state))
+    let consumed = false
+    let sound_id = ""
+    let pitch: f32 = 1.0f32
+
+    if bare == "iron_door" || bare == "iron_trapdoor" {
+        consumed = false
+    } else if bare.ends_with("_door") || bare.ends_with("_trapdoor") || bare.ends_with("_fence_gate") {
+        let open = s6_prop_bool(srv, state, "open")
+        let next_val = if open { "false" } else { "true" }
+        if s6_state_with_prop(srv, state, "open", next_val) is .Some(ns) {
+            if set_block_and_propagate(mut srv, pos, ns) {
+                stage6_on_block_mutated(mut srv, pos, state, ns)
+                sound_id = if bare.ends_with("_door") {
+                    uo_door_sound(bare, !open)
+                } else if bare.ends_with("_trapdoor") {
+                    uo_trapdoor_sound(bare, !open)
+                } else {
+                    uo_gate_sound(bare, !open)
+                }
+                consumed = true
+            }
+        }
+    } else if bare.ends_with("_button") {
+        if !s6_prop_bool(srv, state, "powered") {
+            if s6_state_with_prop(srv, state, "powered", "true") is .Some(ns) {
+                if set_block_and_propagate(mut srv, pos, ns) {
+                    stage6_on_block_mutated(mut srv, pos, state, ns)
+                    sound_id = uo_button_sound(bare, true)
+                    srv.stage6.arrow_buttons.insert(pos.pack_long(), srv.tick + 20u64)
+                    consumed = true
+                }
+            }
+        } else {
+            consumed = true
+        }
+    } else if bare == "lever" {
+        let powered = s6_prop_bool(srv, state, "powered")
+        let next_val = if powered { "false" } else { "true" }
+        if s6_state_with_prop(srv, state, "powered", next_val) is .Some(ns) {
+            if set_block_and_propagate(mut srv, pos, ns) {
+                stage6_on_block_mutated(mut srv, pos, state, ns)
+                sound_id = "minecraft:block.lever.click"
+                pitch = if powered { 0.5f32 } else { 0.6f32 }
+                consumed = true
+            }
+        }
+    } else if bare == "note_block" {
+        let note = s6_prop_i32(srv, state, "note")
+        let next_note = if note >= 24i32 { 0i32 } else { note + 1i32 }
+        if s6_state_with_prop(srv, state, "note", "$next_note") is .Some(ns) {
+            if set_block_and_propagate(mut srv, pos, ns) {
+                stage6_on_block_mutated(mut srv, pos, state, ns)
+                consumed = true
+            }
+        }
+    } else if bare == "daylight_detector" {
+        let inv = s6_prop_bool(srv, state, "inverted")
+        let next_val = if inv { "false" } else { "true" }
+        if s6_state_with_prop(srv, state, "inverted", next_val) is .Some(ns) {
+            if set_block_and_propagate(mut srv, pos, ns) {
+                stage6_on_block_mutated(mut srv, pos, state, ns)
+                consumed = true
+            }
+        }
+    } else if bare == "repeater" {
+        let delay = s6_prop_i32(srv, state, "delay")
+        let next = if delay >= 4i32 { 1i32 } else { delay + 1i32 }
+        if s6_state_with_prop(srv, state, "delay", "$next") is .Some(ns) {
+            if set_block_and_propagate(mut srv, pos, ns) {
+                stage6_on_block_mutated(mut srv, pos, state, ns)
+                sound_id = "minecraft:block.repeater.click"
+                consumed = true
+            }
+        }
+    } else if bare == "comparator" {
+        let mode = s6_prop_value(srv, state, "mode") ?? "compare"
+        let next = if mode == "compare" { "subtract" } else { "compare" }
+        if s6_state_with_prop(srv, state, "mode", next) is .Some(ns) {
+            if set_block_and_propagate(mut srv, pos, ns) {
+                stage6_on_block_mutated(mut srv, pos, state, ns)
+                sound_id = "minecraft:block.comparator.click"
+                consumed = true
+            }
+        }
+    } else if bare == "bell" {
+        s6_bell_ring(mut srv, pos, srv.tick)
+        consumed = true
+    }
+
+    if away {
+        dim_leave(mut srv)
+    }
+    if consumed && !sound_id.is_empty() {
+        vp_broadcast_sound(mut srv, vp.entity_id, .None, sound_id, x.to_f64() + 0.5, y.to_f64() + 0.5, z.to_f64() + 0.5, 1.0f32, pitch)
+    }
+    consumed
+}
+
+priv fn vp_extra_is_deflectable(kind: u8) -> bool {
+    kind == S8_EXTRA_FIREBALL
+        || kind == S8_EXTRA_WIND_CHARGE
+        || kind == S8_EXTRA_WITHER_SKULL
+        || kind == S8_EXTRA_SMALL_FIREBALL
+}
+
+/// Attacks a same-dimension end crystal or deflectable projectile owned by
+/// `srv.stage8.extras` (or deflectable carrier entity). Rejects cross-world
+/// and out-of-reach targets.
+pub fn vp_try_attack_crystal_or_projectile(
+    mut srv: ServerState,
+    mut vp: VirtualPlayerEntry,
+    target_eid: i32,
+) -> bool needs { xb_net.NetTransport, xb_plugins.HotLoader } {
+    if vp.dead || vp.health <= 0.0f32 || target_eid <= 0i32 {
+        return false
+    }
+    let vp_dim = vp.dim
+    let range = xb_server.SpearAttackRange {
+        min_reach: 0.0f32,
+        max_reach: ENTITY_INTERACTION_RANGE_DEFAULT.to_f32(),
+        min_creative_reach: 0.0f32,
+        max_creative_reach: ENTITY_INTERACTION_RANGE_DEFAULT.to_f32(),
+        hitbox_margin: ATTACK_HITBOX_MARGIN_DEFAULT.to_f32(),
+        mob_factor: 1.0f32,
+    }
+    let eye = vp_eye_pos(vp)
+
+    for idx in 0..srv.stage8.extras.len() {
+        let ex = srv.stage8.extras[idx]
+        if !ex.alive || ex.entity_id != target_eid {
+            continue
+        }
+        let ex_dim = ir_extra_dim_u8(srv, ex)
+        if ex_dim != vp_dim {
+            return false
+        }
+        let (w, h) = s8_extra_dims(ex.kind, ex.size)
+        let hw = w * 0.5
+        let box = xb_math.Aabb.new(ex.x - hw, ex.y, ex.z - hw, ex.x + hw, ex.y + h, ex.z + hw)
+        if !ir_attack_in_range(eye, box, range, false, ATTACK_RANGE_BUFFER) {
+            return false
+        }
+        if ex.kind == S8_EXTRA_END_CRYSTAL {
+            if crystal_invulnerable(srv, target_eid) { return false }
+            let blast = break_end_crystal(mut srv, idx, vp.entity_id)
+            vp_blast_detached_actor(mut srv, mut vp, blast)
+            let _ = vp_explode_in_dim(mut srv, blast)
+            vp.ticks_since_attack = 0u32
+            vp_broadcast_swing(mut srv, vp.entity_id, 0i32)
+            return true
+        }
+        if vp_extra_is_deflectable(ex.kind) {
+            let (dx, dy, dz) = wi_view_vector(vp.yaw, vp.pitch)
+            srv.stage8.extras[idx].vx = dx * VP_EXTRAS_DEFLECT_SPEED
+            srv.stage8.extras[idx].vy = dy * VP_EXTRAS_DEFLECT_SPEED
+            srv.stage8.extras[idx].vz = dz * VP_EXTRAS_DEFLECT_SPEED
+            let meta = s8_extra_meta_of(srv, target_eid, ex.kind)
+            meta.owner_eid = vp.entity_id
+            meta.owner_hi = vp.uuid.hi
+            meta.owner_lo = vp.uuid.lo
+            srv.stage8.extra_meta.insert(target_eid, move meta)
+            vp.ticks_since_attack = 0u32
+            vp_broadcast_swing(mut srv, vp.entity_id, 0i32)
+            return true
+        }
+        vp.ticks_since_attack = 0u32
+        vp_broadcast_swing(mut srv, vp.entity_id, 0i32)
+        return true
+    }
+    false
+}
+
+priv fn vp_projectile_kind_name(kind: xb_combat.ProjectileKind) -> str {
+    match kind {
+        .Arrow => "minecraft:arrow",
+        .CrossbowBolt => "minecraft:arrow",
+        .Trident => "minecraft:trident",
+        .EnderPearl => "minecraft:ender_pearl",
+        .SplashPotion => "minecraft:splash_potion",
+        .Snowball => "minecraft:snowball",
+    }
+}
+
+/// Appends same-dimension live `stage8.extras` (end crystals, arrows, tridents,
+/// pearls, fireballs, etc.) and active `srv.projectiles` to a nearby-entity
+/// query result buffer, bounded by `VP_MAX_NEARBY_RESULTS`.
+pub fn vp_append_nearby_world_entities(
+    srv: ServerState,
+    dim: u8,
+    cx: f64,
+    cy: f64,
+    cz: f64,
+    r2: f64,
+    mut b: std.bytes.Bytes,
+    mut count: u64,
+) {
+    for i in 0..srv.stage8.extras.len() {
+        if count >= VP_MAX_NEARBY_RESULTS {
+            return
+        }
+        let ex = srv.stage8.extras[i]
+        if !ex.alive || ir_extra_dim_u8(srv, ex) != dim {
+            continue
+        }
+        let dx = ex.x - cx
+        let dy = ex.y - cy
+        let dz = ex.z - cz
+        if dx * dx + dy * dy + dz * dz <= r2 {
+            if count > 0u64 { b.push_byte(10u8) }
+            let kind_name = s8_extra_registry_name(ex.kind)
+            b.push_str("${ex.entity_id}|$kind_name|${ex.x}|${ex.y}|${ex.z}|${ex.vx}|${ex.vy}|${ex.vz}|false|false|")
+            count += 1u64
+        }
+    }
+    for i in 0..srv.projectiles.len() {
+        if count >= VP_MAX_NEARBY_RESULTS {
+            return
+        }
+        let proj = srv.projectiles[i]
+        if !proj.alive {
+            continue
+        }
+        let carrier_eid: i32 = match find_projectile_carrier(srv, proj) {
+            .Some(cslot) => srv.entities.rows.view_of().entity_id[cslot.to_u64()],
+            .None => -1i32,
+        }
+        if pd_projectile_world_u8(srv, proj.owner_id, carrier_eid) != dim {
+            continue
+        }
+        let dx = proj.x - cx
+        let dy = proj.y - cy
+        let dz = proj.z - cz
+        if dx * dx + dy * dy + dz * dz <= r2 {
+            if count > 0u64 { b.push_byte(10u8) }
+            let kind_name = vp_projectile_kind_name(proj.kind)
+            b.push_str("$carrier_eid|$kind_name|${proj.x}|${proj.y}|${proj.z}|${proj.vx}|${proj.vy}|${proj.vz}|false|false|")
+            count += 1u64
+        }
+    }
+}

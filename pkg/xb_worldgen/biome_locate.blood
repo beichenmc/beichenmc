@@ -1,0 +1,266 @@
+/// Pure seeded 3D biome location (`BiomeSource.findClosestBiome3d`).
+/// Mirrors the Rust spiral scan over a 32-block column grid and
+/// `Mth.outFromOrigin` vertical order out to 6400 blocks, using either the
+/// loaded Vanilla biome source/noise state or the pure seeded Blood sampler.
+namespace xb_worldgen
+
+pub const BIOME_LOCATE_RADIUS: i32 = 6400i32
+pub const BIOME_LOCATE_SAMPLE_H: i32 = 32i32
+pub const BIOME_LOCATE_SAMPLE_V: i32 = 64i32
+
+pub struct BiomeLocateHit {
+    pub x: i32,
+    pub y: i32,
+    pub z: i32,
+    pub biome: str,
+}
+
+priv struct BlSpiral {
+    col_x: i32,
+    col_z: i32,
+    leg: i32,
+    leg_size: i32,
+    leg_index: i32,
+    legs: i32,
+}
+
+priv fn bl_clamp_i32(v: i32, lo: i32, hi: i32) -> i32 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+/// One `BlockPos.spiralAround` step: centre, then east/south/west/north
+/// rings with leg lengths 1,1,2,2,...,r,r.
+priv fn bl_spiral_next(mut s: BlSpiral) -> Option<(i32, i32)> {
+    let dir_idx = (s.leg + 4i32) % 4i32
+    let dx = if dir_idx == 0i32 { 1i32 } else if dir_idx == 2i32 { -1i32 } else { 0i32 }
+    let dz = if dir_idx == 1i32 { 1i32 } else if dir_idx == 3i32 { -1i32 } else { 0i32 }
+    s.col_x += dx
+    s.col_z += dz
+    if s.leg_index >= s.leg_size {
+        if s.leg >= s.legs {
+            return .None
+        }
+        s.leg += 1i32
+        s.leg_size = s.leg / 2i32 + 1i32
+        s.leg_index = 0i32
+    }
+    s.leg_index += 1i32
+    .Some((s.col_x, s.col_z))
+}
+
+/// Exact `Mth.outFromOrigin(origin, lower, upper, step)`: the clamped origin,
+/// then alternating above/below in `step` strides while a bound remains.
+priv fn bl_sample_ys(origin_y: i32, min_y: i32, max_y_excl: i32) -> Vec<i32> {
+    let lower = min_y + 1i32
+    let upper = max_y_excl
+    let step = BIOME_LOCATE_SAMPLE_V
+    let origin = bl_clamp_i32(origin_y, lower, upper)
+    let out: Vec<i32> = []
+    let cursor = origin
+    let keep = true
+    while keep {
+        let diff = origin - cursor
+        let dist = if diff < 0i32 { 0i32 - diff } else { diff }
+        if !(origin - dist >= lower || origin + dist <= upper) {
+            break
+        }
+        out.push(cursor)
+        let prev_negative = cursor <= origin
+        let can_move_positive = origin + dist + step <= upper
+        let next_pos = origin + dist + step
+        let next = next_pos
+        if !prev_negative || !can_move_positive {
+            let back = if prev_negative { step } else { 0i32 }
+            let attempted = origin - dist - back
+            if attempted >= lower {
+                next = attempted
+            }
+        }
+        cursor = next
+    }
+    out
+}
+
+pub fn locate_biome_in_vanilla_data(
+    data: VanillaPipelineData,
+    origin_x: i32,
+    origin_y: i32,
+    origin_z: i32,
+    min_y: i32,
+    max_y_excl: i32,
+    allowed: Set<str>,
+) -> Option<BiomeLocateHit> {
+    let source = data.biome_source.clone()
+    let cache = xb_worldgen_noise.DfEvalCache264.new(512)
+    bl_locate_vanilla_loop(
+        data.rs,
+        mut source,
+        mut cache,
+        origin_x,
+        origin_y,
+        origin_z,
+        min_y,
+        max_y_excl,
+        allowed,
+    )
+}
+
+priv fn bl_locate_vanilla_loop(
+    rs: xb_worldgen_noise.RandomState264,
+    mut bsrc: xb_worldgen_noise.BiomeSource264,
+    mut cache: xb_worldgen_noise.DfEvalCache264,
+    origin_x: i32,
+    origin_y: i32,
+    origin_z: i32,
+    min_y: i32,
+    max_y_excl: i32,
+    allowed: Set<str>,
+) -> Option<BiomeLocateHit> {
+    if allowed.len() == 0u64 {
+        return .None
+    }
+    let sample_radius = BIOME_LOCATE_RADIUS / BIOME_LOCATE_SAMPLE_H
+    let legs = 4i32 * sample_radius
+    let spiral = BlSpiral {
+        col_x: 0i32,
+        col_z: 1i32,
+        leg: -1i32,
+        leg_size: 0i32,
+        leg_index: 0i32,
+        legs,
+    }
+    let sample_ys = bl_sample_ys(origin_y, min_y, max_y_excl)
+    let scanning = true
+    while scanning {
+        let next_col = bl_spiral_next(mut spiral)
+        let .Some((col_x, col_z)) = next_col else { break }
+        let block_x = origin_x + col_x * BIOME_LOCATE_SAMPLE_H
+        let block_z = origin_z + col_z * BIOME_LOCATE_SAMPLE_H
+        let qx = block_x >> 2
+        let qz = block_z >> 2
+        for i in 0..sample_ys.len() {
+            let block_y = sample_ys[i]
+            let qy = block_y >> 2
+            let name = if bsrc.is_end {
+                bsrc.get_noise_biome_name(qx, qy, qz, rs)
+            } else {
+                let target = rs.sample_climate_quarts_cached(qx, qy, qz, mut cache)
+                bsrc.get_noise_biome_name_target(target)
+            }
+            if allowed.contains(name.clone()) {
+                return .Some(BiomeLocateHit {
+                    x: block_x,
+                    y: block_y,
+                    z: block_z,
+                    biome: move name,
+                })
+            }
+        }
+    }
+    .None
+}
+
+/// Pure seeded sampler (the same `MultiNoiseSampler` + `NoiseRouter` pair used
+/// by the pure-math chunk generator) at its 3D spiral search bounds.
+pub fn locate_biome_pure(
+    seed: i64,
+    dim: DimensionKind,
+    origin_x: i32,
+    origin_y: i32,
+    origin_z: i32,
+    min_y: i32,
+    max_y_excl: i32,
+    allowed: Set<str>,
+) -> Option<BiomeLocateHit> {
+    if !bl_pure_allowed_possible(dim, allowed) {
+        return .None
+    }
+    let router = match dim {
+        .Overworld => xb_worldgen_noise.NoiseRouter.overworld(seed),
+        .Nether => xb_worldgen_noise.NoiseRouter.nether(seed),
+        .TheEnd => xb_worldgen_noise.NoiseRouter.the_end(seed),
+    }
+    let sampler = match dim {
+        .Overworld => xb_worldgen_noise.MultiNoiseSampler.overworld(),
+        .Nether => xb_worldgen_noise.MultiNoiseSampler.nether(),
+        .TheEnd => xb_worldgen_noise.MultiNoiseSampler.the_end(),
+    }
+    let sample_radius = BIOME_LOCATE_RADIUS / BIOME_LOCATE_SAMPLE_H
+    let legs = 4i32 * sample_radius
+    let spiral = BlSpiral {
+        col_x: 0i32,
+        col_z: 1i32,
+        leg: -1i32,
+        leg_size: 0i32,
+        leg_index: 0i32,
+        legs,
+    }
+    let sample_ys = bl_sample_ys(origin_y, min_y, max_y_excl)
+    let scanning = true
+    while scanning {
+        let next_col = bl_spiral_next(mut spiral)
+        let .Some((col_x, col_z)) = next_col else { break }
+        let block_x = origin_x + col_x * BIOME_LOCATE_SAMPLE_H
+        let block_z = origin_z + col_z * BIOME_LOCATE_SAMPLE_H
+        let qx = block_x >> 2
+        let qz = block_z >> 2
+        for i in 0..sample_ys.len() {
+            let block_y = sample_ys[i]
+            let qy = block_y >> 2
+            let name = xb_worldgen_noise.sample_biome(sampler, router, qx, qy, qz)
+            if allowed.contains(name.clone()) {
+                return .Some(BiomeLocateHit {
+                    x: block_x,
+                    y: block_y,
+                    z: block_z,
+                    biome: move name,
+                })
+            }
+        }
+    }
+    .None
+}
+
+priv fn bl_pure_allowed_possible(dim: DimensionKind, allowed: Set<str>) -> bool {
+    if allowed.len() == 0u64 {
+        return false
+    }
+    let items = allowed.items_view()
+    for i in 0..items.len() {
+        if bl_pure_name_supported(dim, items[i]) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn bl_pure_name_supported(dim: DimensionKind, name: str) -> bool {
+    match dim {
+        .Overworld => name == "minecraft:deep_ocean"
+            || name == "minecraft:ocean"
+            || name == "minecraft:river"
+            || name == "minecraft:swamp"
+            || name == "minecraft:snowy_plains"
+            || name == "minecraft:taiga"
+            || name == "minecraft:plains"
+            || name == "minecraft:forest"
+            || name == "minecraft:desert"
+            || name == "minecraft:savanna"
+            || name == "minecraft:jungle"
+            || name == "minecraft:badlands"
+            || name == "minecraft:windswept_hills"
+            || name == "minecraft:stony_peaks"
+            || name == "minecraft:dripstone_caves"
+            || name == "minecraft:lush_caves",
+        .Nether => name == "minecraft:nether_wastes"
+            || name == "minecraft:soul_sand_valley"
+            || name == "minecraft:crimson_forest"
+            || name == "minecraft:warped_forest"
+            || name == "minecraft:basalt_deltas",
+        .TheEnd => name == "minecraft:the_end"
+            || name == "minecraft:end_highlands"
+            || name == "minecraft:end_midlands"
+            || name == "minecraft:end_barrens"
+            || name == "minecraft:small_end_islands",
+    }
+}

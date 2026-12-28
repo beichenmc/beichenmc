@@ -1,0 +1,216 @@
+/// Tests verifying configured zlib compression levels flow through actual client
+/// and backend outgoing queues, direct-append framing, decode round-trips, and live reload.
+namespace xb_proxy_core
+
+priv fn rc_bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0u64..a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn rc_make_repetitive_payload(total_bytes: u64) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(total_bytes + 4u64)
+    write_varint(mut out, 7)
+    for i in 0u64..total_bytes {
+        let ch = (65u64 + (i % 4u64)).to_u8()
+        out.push_byte(ch)
+    }
+    out
+}
+
+priv fn rc_make_state() -> ServerState {
+    let ab_cfg = xb_proxy_addons.AntiBotConfig.disabled()
+    let limbo_cfg = xb_proxy_addons.LimboConfig.disabled()
+    let plhide = xb_proxy_addons.PlHideConfig.disabled()
+    ServerState {
+        auth_next: 0u64,
+        auth_pending: Map.new(),
+        auth_registry: [],
+        listener_fd: -1,
+        poll: std.sys.test_poller(),
+        conns: Map.new(),
+        backend_to_client: Map.new(),
+        maps: .None,
+        firewall: xb_proxy_addons.AntiBotFirewall.new(ab_cfg),
+        perms: xb_proxy_addons.PermissionStore.defaults(),
+        skins: xb_proxy_addons.SkinService.new(false),
+        limbo: xb_proxy_addons.LimboGate.new(limbo_cfg),
+        plhide: plhide,
+        metrics: xb_proxy_addons.ProxyMetrics.new(),
+        favicon_b64: "",
+        ready: [],
+        console: ConsoleBuffer.new(),
+        console_watched: false,
+        stop: false,
+        metrics_fd: -1,
+        metrics_conns: Map.new(),
+        metrics_started: Map.new(),
+        started_ms: 1_000u64,
+        seen_bus_version: 0u64,
+        pending_reloads: [],
+        reload_epoch: 0u64,
+        policy_generation: 1u64,
+        refreshed_generation: 1u64,
+    }
+}
+
+priv fn rc_make_snapshot(epoch: u64, level: u8) -> ReloadSnapshot {
+    let cfg = Config.defaults()
+    cfg.compression_level = level
+    ReloadSnapshot {
+        epoch: epoch,
+        cfg: cfg,
+        perms: xb_proxy_addons.PermissionStore.defaults(),
+        skins_text: "",
+        favicon_b64: "",
+        ab_cfg: xb_proxy_addons.AntiBotConfig.disabled(),
+        limbo_cfg: xb_proxy_addons.LimboConfig.disabled(),
+        plhide: xb_proxy_addons.PlHideConfig.disabled(),
+    }
+}
+
+test "append_frame_with_level matches encode_frame_with_level and enforces max_outbox" {
+    let payload = rc_make_repetitive_payload(4096u64)
+
+    let .Some(def_wire) = encode_frame(payload.view_of(), 64) else { assert false; return }
+    let .Some(lvl2_wire) = encode_frame_with_level(payload.view_of(), 64, DEFAULT_WIRE_ZLIB_LEVEL) else { assert false; return }
+    assert rc_bytes_eq(def_wire.view_of(), lvl2_wire.view_of())
+
+    let out_raw = std.bytes.Bytes.new()
+    assert append_frame_with_level(mut out_raw, payload.view_of(), -1, 2u8, MAX_OUTBOX_BYTES)
+    let .Some(want_raw) = encode_frame_with_level(payload.view_of(), -1, 2u8) else { assert false; return }
+    assert rc_bytes_eq(out_raw.view_of(), want_raw.view_of())
+
+    let out0 = std.bytes.Bytes.new()
+    assert append_frame_with_level(mut out0, payload.view_of(), 64, 0u8, MAX_OUTBOX_BYTES)
+    let .Some(want0) = encode_frame_with_level(payload.view_of(), 64, 0u8) else { assert false; return }
+    assert rc_bytes_eq(out0.view_of(), want0.view_of())
+
+    let out9 = std.bytes.Bytes.new()
+    assert append_frame_with_level(mut out9, payload.view_of(), 64, 9u8, MAX_OUTBOX_BYTES)
+    let .Some(want9) = encode_frame_with_level(payload.view_of(), 64, 9u8) else { assert false; return }
+    assert rc_bytes_eq(out9.view_of(), want9.view_of())
+
+    // Outbox cap rejects before mutating destination buffer.
+    let capped = std.bytes.Bytes.new()
+    capped.push_byte(42u8)
+    assert !append_frame_with_level(mut capped, payload.view_of(), 64, 9u8, want9.len())
+    assert capped.len() == 1u64 && capped.view_of()[0] == 42u8
+
+    // Below-threshold payload appends uncompressed with dataLength = 0.
+    let small = rc_make_repetitive_payload(16u64)
+    let out_small = std.bytes.Bytes.new()
+    assert append_frame_with_level(mut out_small, small.view_of(), 64, 9u8, MAX_OUTBOX_BYTES)
+    let .Some(want_small) = encode_frame_with_level(small.view_of(), 64, 9u8) else { assert false; return }
+    assert rc_bytes_eq(out_small.view_of(), want_small.view_of())
+}
+
+test "client and backend outgoing queues distinguish compression level 0 vs 9 and round-trip" {
+    provide { xb_ossl.Ossl } {
+        let payload = rc_make_repetitive_payload(4096u64)
+
+        let c0 = ClientConn.new(10, 1_000u64)
+        c0.compression = 64
+        c0.backend_compression = 64
+        c0.compression_level = 0u8
+        c0.backend_compression_level = 0u8
+
+        let c9 = ClientConn.new(11, 1_000u64)
+        c9.compression = 64
+        c9.backend_compression = 64
+        c9.compression_level = 9u8
+        c9.backend_compression_level = 9u8
+
+        assert send_payload_to_client(mut c0, payload.view_of())
+        assert send_payload_to_client(mut c9, payload.view_of())
+        assert send_payload_to_backend(mut c0, payload.view_of())
+        assert send_payload_to_backend(mut c9, payload.view_of())
+
+        // Outgoing wire bytes at level 0 and level 9 must be distinguishable and 9 smaller.
+        assert !rc_bytes_eq(c0.outbox.view_of(), c9.outbox.view_of())
+        assert !rc_bytes_eq(c0.backend_outbox.view_of(), c9.backend_outbox.view_of())
+        assert c9.outbox.len() < c0.outbox.len()
+        assert c9.backend_outbox.len() < c0.backend_outbox.len()
+        assert rc_bytes_eq(c0.outbox.view_of(), c0.backend_outbox.view_of())
+        assert rc_bytes_eq(c9.outbox.view_of(), c9.backend_outbox.view_of())
+
+        // All four queued frames must decode back to the exact payload.
+        let .Some(got_c0) = take_frame(mut c0.outbox, 64) else { assert false; return }
+        let .Some(got_c9) = take_frame(mut c9.outbox, 64) else { assert false; return }
+        let .Some(got_b0) = take_frame(mut c0.backend_outbox, 64) else { assert false; return }
+        let .Some(got_b9) = take_frame(mut c9.backend_outbox, 64) else { assert false; return }
+        assert c0.outbox.len() == 0u64 && c9.outbox.len() == 0u64
+        assert c0.backend_outbox.len() == 0u64 && c9.backend_outbox.len() == 0u64
+        assert rc_bytes_eq(got_c0.view_of(), payload.view_of())
+        assert rc_bytes_eq(got_c9.view_of(), payload.view_of())
+        assert rc_bytes_eq(got_b0.view_of(), payload.view_of())
+        assert rc_bytes_eq(got_b9.view_of(), payload.view_of())
+    }
+}
+
+test "apply_reload_snapshot preserves existing stream levels and rejects out-of-range level" {
+    provide { std.sys.Host, xb_ossl.Ossl } {
+        let state = rc_make_state()
+        let active_cfg = Config.defaults()
+        active_cfg.compression_level = 0u8
+        let tcp_info_last: Map<i32, u64> = Map.new()
+
+        let c = ClientConn.new(42, 1_000u64)
+        c.compression = 64
+        c.backend_compression = 64
+        c.compression_level = 0u8
+        c.backend_compression_level = 0u8
+
+        let payload = rc_make_repetitive_payload(4096u64)
+        assert send_payload_to_client(mut c, payload.view_of())
+        assert send_payload_to_backend(mut c, payload.view_of())
+        let before_client = std.bytes.Bytes.new()
+        before_client.push_bytes(c.outbox.view_of())
+        let before_backend = std.bytes.Bytes.new()
+        before_backend.push_bytes(c.backend_outbox.view_of())
+        c.outbox.clear()
+        c.backend_outbox.clear()
+        state.conns.insert(42, move c)
+
+        let snap_9 = rc_make_snapshot(1u64, 9u8)
+        assert apply_reload_snapshot(mut state, mut active_cfg, snap_9, mut tcp_info_last)
+        assert state.reload_epoch == 1u64
+        assert active_cfg.compression_level == 9u8
+
+        let .Some(live) = state.conns.remove(42) else { assert false; return }
+        assert live.compression == 64 && live.backend_compression == 64
+        assert live.compression_level == 0u8 && live.backend_compression_level == 0u8
+
+        assert send_payload_to_client(mut live, payload.view_of())
+        assert send_payload_to_backend(mut live, payload.view_of())
+        assert rc_bytes_eq(before_client.view_of(), live.outbox.view_of())
+        assert rc_bytes_eq(before_backend.view_of(), live.backend_outbox.view_of())
+
+        let .Some(dec_before) = take_frame(mut before_client, 64) else { assert false; return }
+        let .Some(dec_after_c) = take_frame(mut live.outbox, 64) else { assert false; return }
+        let .Some(dec_after_b) = take_frame(mut live.backend_outbox, 64) else { assert false; return }
+        assert rc_bytes_eq(dec_before.view_of(), payload.view_of())
+        assert rc_bytes_eq(dec_after_c.view_of(), payload.view_of())
+        assert rc_bytes_eq(dec_after_b.view_of(), payload.view_of())
+        state.conns.insert(42, move live)
+
+        // Out-of-range level (> 9) is refused without mutating epoch or live conns.
+        let snap_bad = rc_make_snapshot(2u64, 10u8)
+        assert !apply_reload_snapshot(mut state, mut active_cfg, snap_bad, mut tcp_info_last)
+        assert state.reload_epoch == 1u64
+        assert active_cfg.compression_level == 9u8
+        if state.conns.get_view(42) is .Some(after_bad) {
+            assert after_bad.compression_level == 0u8 && after_bad.backend_compression_level == 0u8
+        } else {
+            assert false
+        }
+
+        std.sys.Poll.close(mut state.poll) ?? ()
+    }
+}

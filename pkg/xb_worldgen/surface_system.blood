@@ -212,7 +212,7 @@ pub fn PerlinSimplex2D.sample(p: PerlinSimplex2D, x: f64, z: f64) -> f64 {
     let valf = p.highest_freq_val
     for i in 0..p.octaves.len() {
         let oct = p.octaves[i]
-        total += oct.sample_2d(x * inf + oct.xo, z * inf + oct.yo) * valf
+        total += oct.sample_2d(x * inf, z * inf) * valf
         inf = inf * 0.5
         valf = valf * 2.0
     }
@@ -1090,15 +1090,524 @@ pub fn compute_world_surface_wg(
     heights
 }
 
-/// Reads the quart biome stored in `chunk` at chunk-local `(lx, wy, lz)`.
+// ---------------------------------------------------------------------------
+// Neighbor biome palette snapshots & 1-quart outer border cache
+// ---------------------------------------------------------------------------
+
+/// Compact quart biome palette for one chunk (`64` quart entries per section,
+/// indexed as `(si << 6) | (qy << 4) | (qz << 2) | qx`). Zero block storage.
+/// `section_uniform[si]` is `std.u32.MAX` when section `si` holds >1 biome;
+/// `quarts` is empty when every section in the chunk is uniform.
+pub struct ChunkBiomeSnapshot {
+    pub cx: i32,
+    pub cz: i32,
+    pub min_y: i32,
+    pub section_count: u64,
+    pub section_uniform: Vec<u32>,
+    pub quarts: Vec<u32>,
+}
+
+/// Builds an empty `ChunkBiomeSnapshot` with zero section allocations.
+pub fn ChunkBiomeSnapshot.empty(cx: i32, cz: i32, min_y: i32) -> ChunkBiomeSnapshot {
+    ChunkBiomeSnapshot {
+        cx,
+        cz,
+        min_y,
+        section_count: 0u64,
+        section_uniform: [],
+        quarts: [],
+    }
+}
+
+/// Builds a uniform `ChunkBiomeSnapshot` holding `biome_id` in every section (zero quart buffer).
+pub fn ChunkBiomeSnapshot.uniform(
+    cx: i32,
+    cz: i32,
+    min_y: i32,
+    section_count: u64,
+    biome_id: u32,
+) -> ChunkBiomeSnapshot {
+    ChunkBiomeSnapshot {
+        cx,
+        cz,
+        min_y,
+        section_count,
+        section_uniform: Vec.filled(section_count, biome_id),
+        quarts: [],
+    }
+}
+
+
+/// Extracts a compact biome-only snapshot from an existing `ChunkColumn` (never copies blocks).
+pub fn ChunkBiomeSnapshot.from_chunk(chunk: xb_world_core.ChunkColumn) -> ChunkBiomeSnapshot {
+    let section_count = chunk.sections.len()
+    let section_uniform: Vec<u32> = Vec.filled(section_count, std.u32.MAX)
+    let any_mixed = false
+    for si in 0u64..section_count {
+        if chunk.sections[si].biomes.single_value() is .Some(bid) {
+            section_uniform[si] = bid
+        } else {
+            any_mixed = true
+        }
+    }
+    let quarts: Vec<u32> = if any_mixed {
+        Vec.filled(section_count * 64u64, 0u32)
+    } else {
+        []
+    }
+    if any_mixed {
+        for si in 0u64..section_count {
+            if section_uniform[si] != std.u32.MAX {
+                continue
+            }
+            let sec_base = si << 6
+            let first: u32 = 0u32
+            let uniform = true
+            let has_any = false
+            for qy in 0u64..4u64 {
+                let yoff = sec_base | (qy << 4)
+                for qz in 0u64..4u64 {
+                    let yzoff = yoff | (qz << 2)
+                    for qx in 0u64..4u64 {
+                        let bid = chunk.sections[si].get_biome(qx, qy, qz)
+                        quarts[yzoff | qx] = bid
+                        if !has_any {
+                            first = bid
+                            has_any = true
+                        } else if bid != first {
+                            uniform = false
+                        }
+                    }
+                }
+            }
+            if uniform && has_any {
+                section_uniform[si] = first
+            }
+        }
+    }
+    ChunkBiomeSnapshot {
+        cx: chunk.pos.x,
+        cz: chunk.pos.z,
+        min_y: chunk.min_y,
+        section_count,
+        section_uniform,
+        quarts,
+    }
+}
+
+/// Reads quart `(qx, qy, qz)` of section `si` in O(1).
 @inline(always)
-priv fn read_chunk_biome_at(chunk: xb_world_core.ChunkColumn, lx: u64, wy: i32, lz: u64) -> u32 {
-    let rel = wy - chunk.min_y
-    let sec_max = (chunk.sections.len() * 16).to_i32() - 1
-    let clamped = if rel < 0 { 0 } else if rel > sec_max { sec_max } else { rel }
-    let si = (clamped >> 4).to_u64()
-    let lqy = ((clamped >> 2) & 3).to_u64()
-    chunk.sections[si].get_biome(lx >> 2, lqy, lz >> 2)
+pub fn ChunkBiomeSnapshot.get_quart(
+    snap: ChunkBiomeSnapshot,
+    si: u64,
+    qx: u64,
+    qy: u64,
+    qz: u64,
+) -> u32 {
+    let u = snap.section_uniform[si]
+    if u != std.u32.MAX {
+        u
+    } else {
+        snap.quarts[(si << 6) | (qy << 4) | (qz << 2) | qx]
+    }
+}
+
+/// Applies `snap`'s quart biome palette onto `chunk` and returns the primary surface biome ID.
+pub fn ChunkBiomeSnapshot.apply_to_chunk(
+    snap: ChunkBiomeSnapshot,
+    sea_level: i32,
+    mut chunk: xb_world_core.ChunkColumn,
+) -> u32 {
+    let sections = chunk.sections.len()
+    if sections == 0u64 {
+        return BIOME_PLAINS
+    }
+    let copy_secs = if snap.section_count < sections { snap.section_count } else { sections }
+    let surface_sec = if sea_level >= chunk.min_y {
+        let rel = ((sea_level - chunk.min_y) >> 4).to_u64()
+        if rel < sections { rel } else { sections - 1u64 }
+    } else {
+        0u64
+    }
+    let has_quarts = snap.quarts.len() >= snap.section_count * 64u64
+    for si in 0u64..copy_secs {
+        let u = snap.section_uniform[si]
+        if u != std.u32.MAX {
+            chunk.sections[si].biomes = xb_world_core.BiomePalette.single(u)
+        } else if has_quarts {
+            let sec_base = si << 6
+            // The decorator unions palette entries, not just referenced cells.
+            // Start from a real quart so a replaced default cannot add features.
+            chunk.sections[si].biomes = xb_world_core.BiomePalette.single(snap.quarts[sec_base])
+            for qx in 0u64..4u64 {
+                for qy in 0u64..4u64 {
+                    let yoff = sec_base | (qy << 4)
+                    for qz in 0u64..4u64 {
+                        let bid = snap.quarts[yoff | (qz << 2) | qx]
+                        let _ = chunk.sections[si].set_biome(qx, qy, qz, bid)
+                    }
+                }
+            }
+        }
+    }
+    if surface_sec < copy_secs {
+        snap.get_quart(surface_sec, 2u64, 0u64, 2u64)
+    } else {
+        BIOME_PLAINS
+    }
+}
+
+@inline(always)
+priv fn snb_slot_idx(dx: i32, dz: i32) -> u64 {
+    ((dz + 1) * 3 + (dx + 1)).to_u64()
+}
+
+@inline(always)
+priv fn snb_border_col(dx: i32, dz: i32, lqx: u64, lqz: u64) -> u64 {
+    if dz == -1 {
+        if dx == -1 { 0u64 } else if dx == 0 { 1u64 + lqx } else { 5u64 }
+    } else if dz == 0 {
+        if dx == -1 { 6u64 + lqz } else { 10u64 + lqz }
+    } else {
+        if dx == -1 { 14u64 } else if dx == 0 { 15u64 + lqx } else { 19u64 }
+    }
+}
+
+@inline(always)
+priv fn snb_all_8_present(present: [bool; 9]) -> bool {
+    present[0] && present[1] && present[2] && present[3]
+        && present[5] && present[6] && present[7] && present[8]
+}
+
+/// Reusable 1-quart outer border biome cache for the 8 neighbors of `(center_cx, center_cz)`.
+/// Holds only the `20` reachable neighbor quart columns (`20 * section_count * 4` entries).
+/// Empty instances perform zero heap allocations.
+pub struct SurfaceNeighborBiomes {
+    pub center_cx: i32,
+    pub center_cz: i32,
+    pub min_y: i32,
+    pub section_count: u64,
+    pub qy_count: u64,
+    pub active: bool,
+    pub present: [bool; 9],
+    pub all_present: bool,
+    pub border: Vec<u32>,
+}
+
+/// Creates an inactive empty `SurfaceNeighborBiomes` with zero heap allocations.
+pub fn SurfaceNeighborBiomes.empty() -> SurfaceNeighborBiomes {
+    SurfaceNeighborBiomes {
+        center_cx: 0,
+        center_cz: 0,
+        min_y: 0,
+        section_count: 0u64,
+        qy_count: 0u64,
+        active: false,
+        present: [false; 9],
+        all_present: false,
+        border: [],
+    }
+}
+
+/// Prepares `nb` for chunk `(cx, cz)`, lazily sizing the reusable 20-column border buffer.
+pub fn SurfaceNeighborBiomes.begin(
+    mut nb: SurfaceNeighborBiomes,
+    cx: i32,
+    cz: i32,
+    min_y: i32,
+    section_count: u64,
+) {
+    nb.center_cx = cx
+    nb.center_cz = cz
+    nb.min_y = min_y
+    nb.section_count = section_count
+    nb.qy_count = section_count * 4u64
+    nb.active = true
+    nb.present = [false; 9]
+    nb.all_present = false
+    let need = 20u64 * nb.qy_count
+    if nb.border.len() < need {
+        nb.border = Vec.filled(need, 0u32)
+    }
+}
+
+/// Clears neighbor presence without releasing the reusable border buffer.
+pub fn SurfaceNeighborBiomes.clear(mut nb: SurfaceNeighborBiomes) {
+    nb.active = false
+    nb.present = [false; 9]
+    nb.all_present = false
+}
+
+/// True iff `nb` was populated for `chunk`'s coordinates and vertical extent.
+@inline(always)
+pub fn SurfaceNeighborBiomes.matches(
+    nb: SurfaceNeighborBiomes,
+    chunk: xb_world_core.ChunkColumn,
+) -> bool {
+    nb.active
+        && nb.center_cx == chunk.pos.x
+        && nb.center_cz == chunk.pos.z
+        && nb.min_y == chunk.min_y
+        && nb.section_count == chunk.sections.len()
+}
+
+/// True iff `nb` matches `chunk` and all 8 surrounding neighbor palettes are present.
+@inline(always)
+pub fn SurfaceNeighborBiomes.has_all_for(
+    nb: SurfaceNeighborBiomes,
+    chunk: xb_world_core.ChunkColumn,
+) -> bool {
+    nb.matches(chunk) && nb.all_present
+}
+
+/// True iff neighbor slot `(dx, dz)` is currently populated.
+@inline(always)
+pub fn SurfaceNeighborBiomes.has_slot(
+    nb: SurfaceNeighborBiomes,
+    dx: i32,
+    dz: i32,
+) -> bool {
+    if !nb.active || dx < -1 || dx > 1 || dz < -1 || dz > 1 || (dx == 0 && dz == 0) {
+        false
+    } else {
+        nb.present[snb_slot_idx(dx, dz)]
+    }
+}
+
+/// Copies the reachable border quart column(s) from `snap` into neighbor slot `(dx, dz)`.
+pub fn SurfaceNeighborBiomes.set_neighbor_snapshot(
+    mut nb: SurfaceNeighborBiomes,
+    dx: i32,
+    dz: i32,
+    snap: ChunkBiomeSnapshot,
+) {
+    if !nb.active || dx < -1 || dx > 1 || dz < -1 || dz > 1 || (dx == 0 && dz == 0) {
+        return
+    }
+    if snap.section_count < nb.section_count || snap.min_y != nb.min_y {
+        return
+    }
+    let need = 20u64 * nb.qy_count
+    if nb.border.len() < need {
+        return
+    }
+    let qx0: u64 = if dx == -1 { 3u64 } else { 0u64 }
+    let qx1: u64 = if dx == 1 { 1u64 } else { 4u64 }
+    let qz0: u64 = if dz == -1 { 3u64 } else { 0u64 }
+    let qz1: u64 = if dz == 1 { 1u64 } else { 4u64 }
+    let qy_count = nb.qy_count
+    let has_quarts = snap.quarts.len() >= snap.section_count * 64u64
+    for si in 0u64..nb.section_count {
+        let u = snap.section_uniform[si]
+        let y_base = si << 2
+        if u != std.u32.MAX {
+            for qz in qz0..qz1 {
+                for qx in qx0..qx1 {
+                    let col_off = snb_border_col(dx, dz, qx, qz) * qy_count + y_base
+                    nb.border[col_off] = u
+                    nb.border[col_off + 1u64] = u
+                    nb.border[col_off + 2u64] = u
+                    nb.border[col_off + 3u64] = u
+                }
+            }
+        } else if has_quarts {
+            let sec_base = si << 6
+            for qz in qz0..qz1 {
+                for qx in qx0..qx1 {
+                    let col_off = snb_border_col(dx, dz, qx, qz) * qy_count + y_base
+                    let xz = (qz << 2) | qx
+                    nb.border[col_off] = snap.quarts[sec_base | xz]
+                    nb.border[col_off + 1u64] = snap.quarts[sec_base | 16u64 | xz]
+                    nb.border[col_off + 2u64] = snap.quarts[sec_base | 32u64 | xz]
+                    nb.border[col_off + 3u64] = snap.quarts[sec_base | 48u64 | xz]
+                }
+            }
+        } else {
+            return
+        }
+    }
+    nb.present[snb_slot_idx(dx, dz)] = true
+    nb.all_present = snb_all_8_present(nb.present)
+}
+
+/// Copies the reachable border quart column(s) directly from a borrowed `ChunkColumn`
+/// without copying block storage or allocating a snapshot.
+pub fn SurfaceNeighborBiomes.set_neighbor_from_chunk(
+    mut nb: SurfaceNeighborBiomes,
+    dx: i32,
+    dz: i32,
+    nch: xb_world_core.ChunkColumn,
+) {
+    if !nb.active || dx < -1 || dx > 1 || dz < -1 || dz > 1 || (dx == 0 && dz == 0) {
+        return
+    }
+    if nch.sections.len() < nb.section_count || nch.min_y != nb.min_y {
+        return
+    }
+    let need = 20u64 * nb.qy_count
+    if nb.border.len() < need {
+        return
+    }
+    let qx0: u64 = if dx == -1 { 3u64 } else { 0u64 }
+    let qx1: u64 = if dx == 1 { 1u64 } else { 4u64 }
+    let qz0: u64 = if dz == -1 { 3u64 } else { 0u64 }
+    let qz1: u64 = if dz == 1 { 1u64 } else { 4u64 }
+    let qy_count = nb.qy_count
+    for si in 0u64..nb.section_count {
+        let y_base = si << 2
+        if nch.sections[si].biomes.single_value() is .Some(u) {
+            for qz in qz0..qz1 {
+                for qx in qx0..qx1 {
+                    let col_off = snb_border_col(dx, dz, qx, qz) * qy_count + y_base
+                    nb.border[col_off] = u
+                    nb.border[col_off + 1u64] = u
+                    nb.border[col_off + 2u64] = u
+                    nb.border[col_off + 3u64] = u
+                }
+            }
+        } else {
+            for qz in qz0..qz1 {
+                for qx in qx0..qx1 {
+                    let col_off = snb_border_col(dx, dz, qx, qz) * qy_count + y_base
+                    nb.border[col_off] = nch.sections[si].get_biome(qx, 0u64, qz)
+                    nb.border[col_off + 1u64] = nch.sections[si].get_biome(qx, 1u64, qz)
+                    nb.border[col_off + 2u64] = nch.sections[si].get_biome(qx, 2u64, qz)
+                    nb.border[col_off + 3u64] = nch.sections[si].get_biome(qx, 3u64, qz)
+                }
+            }
+        }
+    }
+    nb.present[snb_slot_idx(dx, dz)] = true
+    nb.all_present = snb_all_8_present(nb.present)
+}
+
+/// Looks up a cached neighbor border quart biome, returning `.None` if that neighbor is absent.
+@inline(always)
+pub fn SurfaceNeighborBiomes.lookup(
+    nb: SurfaceNeighborBiomes,
+    dx: i32,
+    dz: i32,
+    lqx: u64,
+    rel_qy: u64,
+    lqz: u64,
+) -> Option<u32> {
+    if !nb.active || dx < -1 || dx > 1 || dz < -1 || dz > 1 || (dx == 0 && dz == 0) {
+        return .None
+    }
+    if !nb.present[snb_slot_idx(dx, dz)] {
+        return .None
+    }
+    if rel_qy >= nb.qy_count {
+        return .None
+    }
+    let col = snb_border_col(dx, dz, lqx, lqz)
+    .Some(nb.border[col * nb.qy_count + rel_qy])
+}
+
+/// Records every biome ID present across all 20 cached neighbor border quart columns.
+priv fn snb_record_border_biomes(
+    nb: SurfaceNeighborBiomes,
+    mut lo: u64,
+    mut hi: u64,
+    mut single: u32,
+    mut has_any: bool,
+) {
+    let total = 20u64 * nb.qy_count
+    if nb.border.len() < total {
+        single = std.u32.MAX
+        has_any = true
+        return
+    }
+    for i in 0u64..total {
+        sc_record_biome(nb.border[i], mut lo, mut hi, mut single, mut has_any)
+    }
+}
+
+/// O(1) interior uniform-section shortcut matching Rust `Context::uniform_biome`:
+/// when all 8 parent corners of `(bx, y, bz)` stay inside one uniform biome section
+/// of `chunk`, the Voronoi zoom must resolve to that section's biome.
+@inline(always)
+priv fn sc_interior_uniform_biome(
+    chunk: xb_world_core.ChunkColumn,
+    bx: i32,
+    y: i32,
+    bz: i32,
+) -> Option<u32> {
+    let px = (bx - 2) >> 2
+    let pz = (bz - 2) >> 2
+    let lx = px - (chunk.pos.x << 2)
+    let lz = pz - (chunk.pos.z << 2)
+    if lx < 0 || lx > 2 || lz < 0 || lz > 2 {
+        return .None
+    }
+    let py = (y - 2) >> 2
+    if (py & 3) == 3 {
+        return .None
+    }
+    let qy_rel = py - (chunk.min_y >> 2)
+    if qy_rel < 0 || qy_rel >= (chunk.sections.len() * 4u64).to_i32() {
+        return .None
+    }
+    chunk.sections[(qy_rel >> 2).to_u64()].biomes.single_value()
+}
+
+/// Reads the Voronoi-zoomed quart biome at world `(bx, wy, bz)`, matching Vanilla
+/// `BiomeManager.getBiome` through cached neighbor biome palettes when the zoom exits
+/// this chunk's X/Z. Clamps `qy` to the chunk's quart Y range and falls back to the local
+/// quart only when that specific neighbor palette is absent.
+@inline(always)
+priv fn read_chunk_biome_zoomed(
+    chunk: xb_world_core.ChunkColumn,
+    neighbors: SurfaceNeighborBiomes,
+    mut memo: xb_worldgen_noise.ZoomFiddleMemo264,
+    zoom_seed: i64,
+    bx: i32,
+    wy: i32,
+    bz: i32,
+) -> u32 {
+    if sc_interior_uniform_biome(chunk, bx, wy, bz) is .Some(ub) {
+        return ub
+    }
+    let (qx, qy, qz) = xb_worldgen_noise.zoom_quart_memo_264(mut memo, zoom_seed, bx, wy, bz)
+    let min_qy = chunk.min_y >> 2
+    let max_qy = min_qy + (chunk.sections.len() * 4u64).to_i32() - 1
+    let cqy = if qy < min_qy { min_qy } else if qy > max_qy { max_qy } else { qy }
+    let rel_qy = (cqy - min_qy).to_u64()
+    let dx = (qx >> 2) - chunk.pos.x
+    let dz = (qz >> 2) - chunk.pos.z
+    if dx == 0 && dz == 0 {
+        let si = rel_qy >> 2
+        let lqy = rel_qy & 3
+        return chunk.sections[si].get_biome((qx & 3).to_u64(), lqy, (qz & 3).to_u64())
+    }
+    if neighbors.matches(chunk) {
+        if neighbors.lookup(dx, dz, (qx & 3).to_u64(), rel_qy, (qz & 3).to_u64()) is .Some(bid) {
+            return bid
+        }
+    }
+    // Absent-neighbor fallback: use local quart when no palette is cached for `(qx >> 2, qz >> 2)`.
+    let si = rel_qy >> 2
+    let lqy = rel_qy & 3
+    chunk.sections[si].get_biome(((bx >> 2) & 3).to_u64(), lqy, ((bz >> 2) & 3).to_u64())
+}
+
+@inline(always)
+priv fn sc_record_biome(bid: u32, mut lo: u64, mut hi: u64, mut single: u32, mut has_any: bool) {
+    if bid < 64u32 {
+        lo = lo | (1u64 << bid.to_u64())
+    } else if bid < 128u32 {
+        hi = hi | (1u64 << (bid - 64u32).to_u64())
+    } else {
+        single = std.u32.MAX
+        has_any = true
+        return
+    }
+    if !has_any {
+        single = bid
+        has_any = true
+    } else if single != bid {
+        single = std.u32.MAX
+    }
 }
 
 /// Computes `(present_lo, present_hi, single_biome)` across all sections of `chunk`.
@@ -1112,39 +1621,16 @@ priv fn sc_chunk_biome_mask(chunk: xb_world_core.ChunkColumn) -> (u64, u64, u32)
     for si in 0..sec_len {
         let sv = chunk.sections[si].biomes.single_value()
         if sv is .Some(bid) {
-            if bid < 64u32 {
-                lo = lo | (1u64 << bid.to_u64())
-            } else if bid < 128u32 {
-                hi = hi | (1u64 << (bid - 64u32).to_u64())
-            } else {
-                single = std.u32.MAX
-                has_any = true
-                continue
-            }
-            if !has_any {
-                single = bid
-                has_any = true
-            } else if single != bid {
-                single = std.u32.MAX
+            sc_record_biome(bid, mut lo, mut hi, mut single, mut has_any)
+        } else if chunk.sections[si].biomes.is_quart() {
+            for qi in 0..64 {
+                let bid = chunk.sections[si].biomes.get_at(qi)
+                sc_record_biome(bid, mut lo, mut hi, mut single, mut has_any)
             }
         } else {
-            for ci in 0..64 {
+            for ci in 0..4096 {
                 let bid = chunk.sections[si].biomes.get_cell(ci)
-                if bid < 64u32 {
-                    lo = lo | (1u64 << bid.to_u64())
-                } else if bid < 128u32 {
-                    hi = hi | (1u64 << (bid - 64u32).to_u64())
-                } else {
-                    single = std.u32.MAX
-                    has_any = true
-                    continue
-                }
-                if !has_any {
-                    single = bid
-                    has_any = true
-                } else if single != bid {
-                    single = std.u32.MAX
-                }
+                sc_record_biome(bid, mut lo, mut hi, mut single, mut has_any)
             }
         }
     }
@@ -1160,6 +1646,68 @@ priv fn sc_mask_has_biome(lo: u64, hi: u64, biome_id: u32) -> bool {
     } else {
         true
     }
+}
+
+/// Recomputes `world_surface_wg[col]` after the top non-air block `removed_y` became air.
+/// Mirrors Rust `ProtoChunk.set_surface_block` -> `Heightmap.update` scanning down for the
+/// next non-air block when the topmost block is cleared (e.g. frozen-ocean hole rule).
+priv fn sc_lower_wg_after_air(
+    chunk: xb_world_core.ChunkColumn,
+    lx: u64,
+    lz: u64,
+    air_block: u32,
+    min_y: i32,
+    removed_y: i32,
+) -> i32 {
+    let y = removed_y - 1
+    while y >= min_y {
+        let rel = (y - min_y).to_u64()
+        let si = rel >> 4
+        let ly = rel & 15
+        if chunk.sections[si].get_block(lx, ly, lz) != air_block {
+            return y + 1
+        }
+        y -= 1
+    }
+    min_y
+}
+
+/// Returns the first available Y above the highest non-air block in `(lx, lz)`, but never
+/// below `base_y`. Mirrors Rust set-surface heightmap raises from `frozen_ocean_extension`.
+priv fn sc_raised_wg_from_chunk(
+    chunk: xb_world_core.ChunkColumn,
+    lx: u64,
+    lz: u64,
+    air_block: u32,
+    base_y: i32,
+) -> i32 {
+    let min_y = chunk.min_y
+    let sec_len = chunk.sections.len()
+    loop (sp: u64 = sec_len) {
+        if sp == 0 { break }
+        let si = sp - 1
+        let sec_bot = min_y + si.to_i32() * 16
+        let sec_top = sec_bot + 15
+        if sec_top < base_y { break }
+        let all_air = if air_block == 0u32 {
+            chunk.sections[si].has_only_air()
+        } else {
+            chunk.sections[si].blocks.single_value() is .Some(sv) && sv == air_block
+        }
+        if all_air { continue(si) }
+        loop (lyp: u64 = 16) {
+            if lyp == 0 { break }
+            let ly = lyp - 1
+            let y = sec_bot + ly.to_i32()
+            if y < base_y { break }
+            if chunk.sections[si].get_block(lx, ly, lz) != air_block {
+                return y + 1
+            }
+            continue(ly)
+        }
+        continue(si)
+    }
+    base_y
 }
 
 /// Runs the full Vanilla 26.4.1 `buildSurface` loop across all 256 columns of `chunk`.
@@ -1178,15 +1726,27 @@ pub fn SurfaceSystem264.build_surface(
     let min_bz = chunk.pos.z << 4
     let min_y = chunk.min_y
     let last_y = chunk.max_y() - 1
-    let sections_len = chunk.sections.len()
     let air_block = sys.air_block
     let water_block = sys.water_block
     let lava_block = sys.lava_block
     let default_block = sys.default_block
     let clear_unmatched = sys.clear_unmatched_to_air
 
-    // Specialize the compiled rule program once per chunk using the chunk's biome bitmask.
-    let (present_lo, present_hi, single_biome) = sc_chunk_biome_mask(chunk)
+    // Specialize the compiled rule program once per chunk using the chunk's biome bitmask
+    // plus the reachable 1-quart outer border of all 8 neighbors when cached (matching Rust
+    // `Context::enable_uniform_biomes`). When any neighbor is absent, keep all biome branches
+    // and extension checks conservatively enabled.
+    let present_lo: u64 = std.u64.MAX
+    let present_hi: u64 = std.u64.MAX
+    let single_biome: u32 = std.u32.MAX
+    if ctx.neighbors.has_all_for(chunk) {
+        let (chunk_lo, chunk_hi, chunk_single) = sc_chunk_biome_mask(chunk)
+        present_lo = chunk_lo
+        present_hi = chunk_hi
+        single_biome = chunk_single
+        let has_any = chunk.sections.len() > 0u64
+        snb_record_border_biomes(ctx.neighbors, mut present_lo, mut present_hi, mut single_biome, mut has_any)
+    }
     rule.specialize_for_biomes_with_scratch(present_lo, present_hi, single_biome, mut ctx.resolve_scratch)
 
     let has_eroded_badlands = sc_mask_has_biome(present_lo, present_hi, BIOME_ERODED_BADLANDS)
@@ -1210,29 +1770,20 @@ pub fn SurfaceSystem264.build_surface(
     let ow_d_fidx = rule.ow_deep_fidx.to_u64()
     let ow_d_state = rule.ow_deep_state
     let fast_air_zero = air_block == 0u32
+    let zoom_seed = rule.biome_zoom_seed
 
-    // Precompute section-level uniform biome IDs once per chunk (`u32.MAX` if mixed).
-    let sec_uniform_biome: [u32; 32] = [std.u32.MAX; 32]
-    let max_cached_sec = if sections_len <= 32 { sections_len } else { 32 }
-    for si in 0..max_cached_sec {
-        if chunk.sections[si].biomes.single_value() is .Some(ub) {
-            sec_uniform_biome[si] = ub
-        }
-    }
-
-    for lz in 0..16 {
-        let bz = min_bz + lz.to_i32()
-        let qz = lz >> 2
-        for lx in 0..16 {
-            let bx = min_bx + lx.to_i32()
-            let qx = lx >> 2
+    let wg = world_surface_wg
+    for lx in 0..16 {
+        let bx = min_bx + lx.to_i32()
+        for lz in 0..16 {
+            let bz = min_bz + lz.to_i32()
             let col = lz * 16 + lx
-            let starting_height = world_surface_wg[col]
+            let starting_height = wg[col]
             let surface_biome = if need_surface_biome {
                 if single_biome != std.u32.MAX {
                     single_biome
                 } else {
-                    read_chunk_biome_at(chunk, lx, starting_height, lz)
+                    read_chunk_biome_zoomed(chunk, ctx.neighbors, mut ctx.zoom_memo, zoom_seed, bx, starting_height, bz)
                 }
             } else {
                 std.u32.MAX
@@ -1241,12 +1792,15 @@ pub fn SurfaceSystem264.build_surface(
             let col_height = starting_height
             if is_eroded {
                 col_height = sys.eroded_badlands_extension(mut chunk, bx, bz, starting_height)
+                if col_height > wg[col] {
+                    wg[col] = col_height
+                }
             }
 
             let surface_depth = sys.get_surface_depth(bx, bz)
             let min_surface_level = prelim_surface[col] + surface_depth - 8
             ctx.begin_column(bx, bz, lx, lz, surface_depth, min_surface_level)
-            ctx.is_steep = sc_column_is_steep(world_surface_wg, lx, lz)
+            ctx.is_steep = sc_column_is_steep(wg, lx, lz)
 
             let stone_above: i32 = 0
             let water_height: i32 = std.i32.MIN
@@ -1268,9 +1822,6 @@ pub fn SurfaceSystem264.build_surface(
                         continue(si)
                     }
 
-                    let sec_b = if si < max_cached_sec { sec_uniform_biome[si] } else { std.u32.MAX }
-                    let cached_lqy: u64 = 99
-                    let cached_biome: u32 = if single_biome != std.u32.MAX { single_biome } else { sec_b }
                     let uniform_block = chunk.sections[si].blocks.single_value()
 
                     if uniform_block is .Some(sv) {
@@ -1367,15 +1918,8 @@ pub fn SurfaceSystem264.build_surface(
                                     if !skip_noop {
                                         let bid = if single_biome != std.u32.MAX {
                                             single_biome
-                                        } else if sec_b != std.u32.MAX {
-                                            sec_b
                                         } else {
-                                            let lqy = ((y - sec_bot) >> 2).to_u64()
-                                            if lqy != cached_lqy {
-                                                cached_lqy = lqy
-                                                cached_biome = chunk.sections[si].get_biome(qx, lqy, qz)
-                                            }
-                                            cached_biome
+                                            read_chunk_biome_zoomed(chunk, ctx.neighbors, mut ctx.zoom_memo, zoom_seed, bx, y, bz)
                                         }
                                         ctx.begin_block(y, stone_above, water_height, bid, next_ceil_bottom)
                                         let applied = rule.try_apply_ctx(mut ctx, sys, chunk)
@@ -1383,9 +1927,18 @@ pub fn SurfaceSystem264.build_surface(
                                         if applied is .Some(repl) {
                                             if repl != sv {
                                                 let _ = chunk.sections[si].set_block(lx, (y - sec_bot).to_u64(), lz, repl)
+                                                if is_surface_fluid(sys, repl) {
+                                                    chunk.mark_post_processing_local(lx, y, lz)
+                                                }
+                                                if repl == air_block && y + 1 >= wg[col] {
+                                                    wg[col] = sc_lower_wg_after_air(chunk, lx, lz, air_block, min_y, y)
+                                                }
                                             }
                                         } else if clear_unmatched && sv == default_block {
                                             let _ = chunk.sections[si].set_block(lx, (y - sec_bot).to_u64(), lz, air_block)
+                                            if y + 1 >= wg[col] {
+                                                wg[col] = sc_lower_wg_after_air(chunk, lx, lz, air_block, min_y, y)
+                                            }
                                         }
                                     }
                                 }
@@ -1447,15 +2000,8 @@ pub fn SurfaceSystem264.build_surface(
                                 if !skip_noop {
                                     let bid = if single_biome != std.u32.MAX {
                                         single_biome
-                                    } else if sec_b != std.u32.MAX {
-                                        sec_b
                                     } else {
-                                        let lqy = ly >> 2
-                                        if lqy != cached_lqy {
-                                            cached_lqy = lqy
-                                            cached_biome = chunk.sections[si].get_biome(qx, lqy, qz)
-                                        }
-                                        cached_biome
+                                        read_chunk_biome_zoomed(chunk, ctx.neighbors, mut ctx.zoom_memo, zoom_seed, bx, y, bz)
                                     }
                                     ctx.begin_block(y, stone_above, water_height, bid, next_ceil_bottom)
                                     let applied = rule.try_apply_ctx(mut ctx, sys, chunk)
@@ -1463,9 +2009,18 @@ pub fn SurfaceSystem264.build_surface(
                                     if applied is .Some(repl) {
                                         if repl != old {
                                             let _ = chunk.sections[si].set_block(lx, ly, lz, repl)
+                                            if is_surface_fluid(sys, repl) {
+                                                chunk.mark_post_processing_local(lx, y, lz)
+                                            }
+                                            if repl == air_block && y + 1 >= wg[col] {
+                                                wg[col] = sc_lower_wg_after_air(chunk, lx, lz, air_block, min_y, y)
+                                            }
                                         }
                                     } else if clear_unmatched && old == default_block {
                                         let _ = chunk.sections[si].set_block(lx, ly, lz, air_block)
+                                        if y + 1 >= wg[col] {
+                                            wg[col] = sc_lower_wg_after_air(chunk, lx, lz, air_block, min_y, y)
+                                        }
                                     }
                                 }
                             }
@@ -1486,6 +2041,10 @@ pub fn SurfaceSystem264.build_surface(
                     bz,
                     starting_height,
                 )
+                let raised = sc_raised_wg_from_chunk(chunk, lx, lz, air_block, wg[col])
+                if raised > wg[col] {
+                    wg[col] = raised
+                }
             }
         }
     }
@@ -1509,9 +2068,22 @@ pub fn SurfaceSystem264.top_material(
     let surface_depth = sys.get_surface_depth(bx, bz)
     let min_surface_level = prelim_y + surface_depth - 8
     ctx.begin_column(bx, bz, lx, lz, surface_depth, min_surface_level)
-    let biome_id = read_chunk_biome_at(chunk, lx, by, lz)
+    let biome_id = read_chunk_biome_zoomed(chunk, ctx.neighbors, mut ctx.zoom_memo, rule.biome_zoom_seed, bx, by, bz)
     let water_h = if under_fluid { by + 1 } else { std.i32.MIN }
     ctx.begin_block(by, 1, water_h, biome_id, by)
+    ctx.stone_depth_below = 1
+    rule.start_pc = 0u32
+    rule.ow_fast_underground = false
+    rule.has_deep_noop = false
+    rule.deep_noop_y_min = std.i32.MAX
+    rule.deep_noop_has_veins = false
+    for pc in 0..rule.ops.len() {
+        rule.next_true[pc] = (pc + 1).to_u32()
+        rule.next_false[pc] = match rule.ops[pc] {
+            .Test { skip_pc, .. } => skip_pc,
+            _ => (pc + 1).to_u32(),
+        }
+    }
     rule.try_apply(mut ctx, sys, chunk, world_surface_wg)
 }
 

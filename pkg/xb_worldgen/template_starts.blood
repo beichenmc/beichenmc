@@ -1,0 +1,727 @@
+/// Template-anchored structure start builders (`RuinedPortal`, `OceanRuin`) and
+/// exact `NoiseColumn` height/opacity helpers matching Rust `ruined_portal.rs` and `ocean_ruin.rs`.
+/// Pure package (`caps: []`) except runtime template reads (`std.sys.Fs`).
+namespace xb_worldgen
+
+/// Exact Vanilla MC 26.4.1 `NoiseBasedChunkGenerator.getBaseColumn` heightmap-opacity slice
+/// for `(bx, bz)` over inclusive Y range `[lo_y, hi_y]`.
+/// Returned `Vec<bool>` is indexed by `(y - lo_y).to_u64()`; `true` means `heightmap.isOpaque(state)`.
+pub fn get_base_column_opaque_slice_264(
+    rs: xb_worldgen_noise.RandomState264,
+    bx: i32,
+    bz: i32,
+    lo_y: i32,
+    hi_y: i32,
+    is_ocean_floor: bool,
+    default_block: u32,
+    default_fluid: u32,
+    water: u32,
+    lava: u32,
+    air: u32,
+    mut sc: NoiseChunkScratch,
+) -> Vec<bool> {
+    if hi_y < lo_y {
+        return []
+    }
+    let min_y = rs.min_y
+    let max_y = min_y + rs.height - 1
+    let c_lo = if lo_y < min_y { min_y } else { lo_y }
+    let c_hi = if hi_y > max_y { max_y } else { hi_y }
+    let total = (hi_y - lo_y + 1).to_u64()
+    let out = Vec.filled(total, false)
+    if c_hi < c_lo {
+        return out
+    }
+    let picker = FluidPicker.new(rs.sea_level, default_fluid, water, lava, air)
+    let use_aq = rs.aquifers_enabled
+    if use_aq {
+        let vol = SampleVolume.column(bx, bz, min_y, rs.height)
+        let grid = vol.aquifer_grid()
+        let opt_aq_surface: Option<view xb_worldgen_noise.CompiledDensity264> = match rs.aquifer_fields.get_view("surface_level") {
+            .Some(df) => .Some(df),
+            .None => rs.router_fields.get_view("chunk_surface_level"),
+        }
+        let scan_x0 = grid.min_x << 4
+        let scan_x1 = (grid.max_x << 4) + 9
+        let scan_z0 = grid.min_z << 4
+        let scan_z1 = (grid.max_z << 4) + 9
+        let have_max = false
+        let max_prelim = min_y
+        sc.aquifer.prelim_df_cache.reset_graph()
+        let wz = scan_z0
+        while wz <= scan_z1 {
+            let wx = scan_x0
+            while wx <= scan_x1 {
+                let p = match opt_aq_surface {
+                    .Some(df) => xb_worldgen_noise.floor_263_f32(
+                        df.compute_cached(wx, 0, wz, 0.0f32, mut sc.aquifer.prelim_df_cache),
+                    ),
+                    .None => rs.sea_level,
+                }
+                if !have_max || p > max_prelim {
+                    max_prelim = p
+                    have_max = true
+                }
+                wx += 4
+            }
+            wz += 4
+        }
+        sc.aquifer.reset(vol, rs.aquifer_random, picker, max_prelim)
+    }
+    sc.df_cache.reset_graph()
+    let wy = c_hi
+    while wy >= c_lo {
+        let dens = rs.eval_final_density_cached(bx, wy, bz, 0.0f32, mut sc.df_cache)
+        let state = if use_aq {
+            match sc.aquifer.compute_substance(bx, wy, bz, dens.to_f64(), rs) {
+                .Some(fluid) => fluid,
+                .None => default_block,
+            }
+        } else {
+            match aquifer_disabled_substance(dens.to_f64(), bx, wy, bz, picker) {
+                .Some(fluid) => fluid,
+                .None => default_block,
+            }
+        }
+        let opaque = if is_ocean_floor {
+            state != air && state != water && state != lava && state != default_fluid
+        } else {
+            state != air
+        }
+        out[(wy - lo_y).to_u64()] = opaque
+        wy -= 1
+    }
+    out
+}
+
+priv fn rp_pick_setup(
+    sdef: StructureDef,
+    mut rng: xb_rng.WorldgenRandom,
+) -> (i32, bool, bool, bool, bool, bool, f32) {
+    let n = sdef.ruined_portal_setups.len()
+    if n == 0u64 {
+        let def_vp: i32 = if sdef.id.contains("nether") { 5 } else { 0 }
+        return (def_vp, false, false, false, false, def_vp == 5, 0.0f32)
+    }
+    let chosen_idx: u64 = 0u64
+    if n > 1u64 {
+        let total: f32 = 0.0f32
+        for i in 0u64..n {
+            total += sdef.ruined_portal_setups[i].weight
+        }
+        if total > 0.0f32 {
+            let pick = rng.next_float()
+            let found = false
+            for i in 0u64..n {
+                pick -= sdef.ruined_portal_setups[i].weight / total
+                if pick < 0.0f32 {
+                    chosen_idx = i
+                    found = true
+                    break
+                }
+            }
+            if !found {
+                chosen_idx = n - 1u64
+            }
+        }
+    }
+    let s = sdef.ruined_portal_setups[chosen_idx]
+    let vp = rp_vp_from_name(s.placement)
+    let air_pocket = rp_sample(mut rng, s.air_pocket_probability)
+    (vp, air_pocket, s.overgrown, s.vines, s.can_be_cold, s.replace_with_blackstone, s.mossiness)
+}
+
+priv fn rp_initial_y(
+    mut rng: xb_rng.WorldgenRandom,
+    vp: i32,
+    air_pocket: bool,
+    surface_y_at_center: i32,
+    y_span: i32,
+    min_allowed_y: i32,
+) -> i32 {
+    if vp == 5 {
+        if air_pocket {
+            rp_wrng_between(mut rng, 32, 100)
+        } else if rng.next_float() < 0.5f32 {
+            rp_wrng_between(mut rng, 27, 29)
+        } else {
+            rp_wrng_between(mut rng, 29, 100)
+        }
+    } else if vp == 3 {
+        let max_y = surface_y_at_center - y_span
+        if 70 < max_y { rp_wrng_between(mut rng, 70, max_y) } else { max_y }
+    } else if vp == 4 {
+        let max_y = surface_y_at_center - y_span
+        if min_allowed_y < max_y { rp_wrng_between(mut rng, min_allowed_y, max_y) } else { max_y }
+    } else if vp == 1 {
+        surface_y_at_center - y_span + rp_wrng_between(mut rng, 2, 8)
+    } else {
+        surface_y_at_center
+    }
+}
+
+/// Exact Rust `RuinedPortalStructure::find_suitable_y` corner column scan.
+/// Walks down from `new_y` while `projected_y > min_allowed_y` until 3 of 4 bbox corners are opaque.
+pub fn rp_find_suitable_y(
+    new_y: i32,
+    min_allowed_y: i32,
+    bb: BoundingBox,
+    is_ocean_floor: bool,
+    col_opaque_slice: |i32, i32, i32, i32, bool| -> Vec<bool>,
+) -> i32 {
+    if new_y <= min_allowed_y {
+        return new_y
+    }
+    let lo_y = min_allowed_y + 1
+    let c0 = col_opaque_slice(bb.min_x, bb.min_z, lo_y, new_y, is_ocean_floor)
+    let c1 = col_opaque_slice(bb.max_x, bb.min_z, lo_y, new_y, is_ocean_floor)
+    let c2 = col_opaque_slice(bb.min_x, bb.max_z, lo_y, new_y, is_ocean_floor)
+    let c3 = col_opaque_slice(bb.max_x, bb.max_z, lo_y, new_y, is_ocean_floor)
+    let projected_y = new_y
+    while projected_y > min_allowed_y {
+        let idx = (projected_y - lo_y).to_u64()
+        let solid: i32 = 0
+        if idx < c0.len() && c0[idx] { solid += 1 }
+        if idx < c1.len() && c1[idx] { solid += 1 }
+        if idx < c2.len() && c2[idx] { solid += 1 }
+        if idx < c3.len() && c3[idx] { solid += 1 }
+        if solid >= 3 {
+            return projected_y
+        }
+        projected_y -= 1
+    }
+    projected_y
+}
+
+pub fn build_ruined_portal_start_with_heights(
+    mut pack: StructureDataPack,
+    resolver: BlockStateResolver,
+    sdef: StructureDef,
+    move set_id: str,
+    seed: i64,
+    cx: i32,
+    cz: i32,
+    dim_min_y: i32,
+    base_height_at: |i32, i32, bool| -> i32,
+    col_opaque_slice: |i32, i32, i32, i32, bool| -> Vec<bool>,
+) -> StructureStart264 needs { std.sys.Fs } {
+    let rng = st_piece_rng(seed, 0, cx, cz)
+    let bx = cx << 4
+    let bz = cz << 4
+    let (vp, air_pocket, overgrown, vines, can_be_cold, replace_blackstone, mossiness) = rp_pick_setup(sdef, mut rng)
+    let is_giant = rng.next_float() < 0.05f32
+    let tid = if is_giant {
+        let giants: Vec<str> = [
+            "minecraft:ruined_portal/giant_portal_1",
+            "minecraft:ruined_portal/giant_portal_2",
+            "minecraft:ruined_portal/giant_portal_3",
+        ]
+        st_pick_from_list(giants.view_of(), mut rng)
+    } else {
+        let regulars: Vec<str> = [
+            "minecraft:ruined_portal/portal_1",
+            "minecraft:ruined_portal/portal_2",
+            "minecraft:ruined_portal/portal_3",
+            "minecraft:ruined_portal/portal_4",
+            "minecraft:ruined_portal/portal_5",
+            "minecraft:ruined_portal/portal_6",
+            "minecraft:ruined_portal/portal_7",
+            "minecraft:ruined_portal/portal_8",
+            "minecraft:ruined_portal/portal_9",
+            "minecraft:ruined_portal/portal_10",
+        ]
+        st_pick_from_list(regulars.view_of(), mut rng)
+    }
+    let rp_rot = Rotation.random(mut rng)
+    let rp_mirror = if rng.next_float() < 0.5f32 { Mirror.None } else { Mirror.FrontBack }
+    let has_tpl = pack.ensure_template_cached(tid, resolver)
+    let raw_bb = BoundingBox.new(bx, 0, bz, bx + 14, 11, bz + 14)
+    if has_tpl {
+        let norm = normalize_mc_id(tid)
+        if pack.template_cache.get_view(norm) is .Some(tpl) {
+            raw_bb = st_template_world_bbox_pivot(
+                tpl.size_x, tpl.size_y, tpl.size_z,
+                bx, 0, bz, rp_mirror, rp_rot, tpl.size_x / 2, tpl.size_z / 2,
+            )
+        }
+    }
+    let is_ocean_floor = vp == 2
+    let (center_x, _, center_z) = raw_bb.center()
+    let surface_y = base_height_at(center_x, center_z, is_ocean_floor) - 1
+    let min_allowed_y = dim_min_y + 15
+    let new_y = rp_initial_y(mut rng, vp, air_pocket, surface_y, raw_bb.y_span(), min_allowed_y)
+    let py = rp_find_suitable_y(new_y, min_allowed_y, raw_bb, is_ocean_floor, col_opaque_slice)
+    let bb = raw_bb.moved(0, py, 0)
+    let rp = StructurePiece.new_template(tid, "", bb, bx, py, bz, rp_rot, rp_mirror, Projection.Rigid, 0)
+    rp.is_legacy = !air_pocket
+    rp.seed_salt = rp_encode_flags(vp, air_pocket, overgrown, vines, false, replace_blackstone, can_be_cold, mossiness)
+    rp.inline_processors = rp_build_processors(vp, false, mossiness, replace_blackstone)
+    let pieces: Vec<StructurePiece> = [rp]
+    StructureStart264 {
+        structure_id: sdef.id.clone(),
+        set_id,
+        structure_type: sdef.structure_type,
+        origin_cx: cx,
+        origin_cz: cz,
+        bbox: bb,
+        pieces,
+        terrain_adaptation: sdef.terrain_adaptation,
+        liquid_settings: sdef.liquid_settings,
+    }
+}
+
+/// Snap the initial footprint before placement-time adjustments for carvers.
+priv fn or_snap_piece_y(
+    px: i32,
+    pz: i32,
+    corner_x: i32,
+    corner_z: i32,
+    min_world_y: i32,
+    ocean_floor_at: |i32, i32| -> i32,
+) -> i32 {
+    let new_y = ocean_floor_at(px, pz)
+    let min_y: i32 = 512
+    let top_y = new_y - 1
+    let area: i32 = 0
+    let min_x = if px < corner_x { px } else { corner_x }
+    let max_x = if px > corner_x { px } else { corner_x }
+    let min_z = if pz < corner_z { pz } else { corner_z }
+    let max_z = if pz > corner_z { pz } else { corner_z }
+    loop (x: i32 = min_x) {
+        if x > max_x { break }
+        loop (z: i32 = min_z) {
+            if z > max_z { break }
+            let col_floor = ocean_floor_at(x, z) - 1
+            let floor_y = if col_floor < top_y { col_floor } else { top_y }
+            if floor_y < min_world_y + 1 {
+                floor_y = min_world_y + 1
+            }
+            if floor_y < min_y {
+                min_y = floor_y
+            }
+            if floor_y < top_y - 2 {
+                area += 1
+            }
+            continue(z + 1)
+        }
+        continue(x + 1)
+    }
+    let width = if px >= corner_x { px - corner_x } else { corner_x - px }
+    if top_y - min_y > 2 && area > width - 2 {
+        min_y + 1
+    } else {
+        new_y
+    }
+}
+
+priv fn or_add_template_piece(
+    mut pack: StructureDataPack,
+    resolver: BlockStateResolver,
+    mut pieces: Vec<StructurePiece>,
+    tid: str,
+    px: i32,
+    pz: i32,
+    rot: Rotation,
+    is_large: bool,
+    integrity: f32,
+    dim_min_y: i32,
+    ocean_floor_at: |i32, i32| -> i32,
+) needs { std.sys.Fs } {
+    let py = ocean_floor_at(px, pz)
+    let bb = BoundingBox.new(px, py, pz, px + 12, py + 8, pz + 12)
+    if pack.ensure_template_cached(tid, resolver) {
+        let norm = normalize_mc_id(tid)
+        if pack.template_cache.get_view(norm) is .Some(tpl) {
+            let lx = if tpl.size_x > 0 { tpl.size_x - 1 } else { 0 }
+            let lz = if tpl.size_z > 0 { tpl.size_z - 1 } else { 0 }
+            let (dx, _, dz) = transform_local_pos_with_pivot(lx, 0, lz, Mirror.None, rot, 0, 0)
+            py = or_snap_piece_y(px, pz, px + dx, pz + dz, dim_min_y, ocean_floor_at)
+            bb = st_template_world_bbox_pivot(
+                tpl.size_x, tpl.size_y, tpl.size_z,
+                px, py, pz, Mirror.None, rot, 0, 0,
+            )
+        }
+    }
+    let ruin = StructurePiece.new_template(tid.clone(), "", bb, px, py, pz, rot, Mirror.None, Projection.Rigid, 0)
+    ruin.variant = if is_large { 1 } else { 0 }
+    if integrity < 1.0f32 {
+        ruin.inline_processors.push(StructureProcessorDef.BlockRot {
+            integrity,
+            rottable_blocks: [],
+        })
+    }
+    pieces.push(ruin)
+}
+
+priv fn or_add_single_piece(
+    mut pack: StructureDataPack,
+    resolver: BlockStateResolver,
+    mut pieces: Vec<StructurePiece>,
+    mut rng: xb_rng.WorldgenRandom,
+    is_warm: bool,
+    is_large: bool,
+    base_integrity: f32,
+    px: i32,
+    pz: i32,
+    rot: Rotation,
+    dim_min_y: i32,
+    ocean_floor_at: |i32, i32| -> i32,
+) needs { std.sys.Fs } {
+    if is_warm {
+        let tid = if is_large {
+            let list: Vec<str> = [
+                "minecraft:underwater_ruin/big_warm_4",
+                "minecraft:underwater_ruin/big_warm_5",
+                "minecraft:underwater_ruin/big_warm_6",
+                "minecraft:underwater_ruin/big_warm_7",
+            ]
+            st_pick_from_list(list.view_of(), mut rng)
+        } else {
+            let list: Vec<str> = [
+                "minecraft:underwater_ruin/warm_1",
+                "minecraft:underwater_ruin/warm_2",
+                "minecraft:underwater_ruin/warm_3",
+                "minecraft:underwater_ruin/warm_4",
+                "minecraft:underwater_ruin/warm_5",
+                "minecraft:underwater_ruin/warm_6",
+                "minecraft:underwater_ruin/warm_7",
+                "minecraft:underwater_ruin/warm_8",
+            ]
+            st_pick_from_list(list.view_of(), mut rng)
+        }
+        or_add_template_piece(mut pack, resolver, mut pieces, tid, px, pz, rot, is_large, base_integrity, dim_min_y, ocean_floor_at)
+    } else if is_large {
+        let bricks: Vec<str> = [
+            "minecraft:underwater_ruin/big_brick_1",
+            "minecraft:underwater_ruin/big_brick_2",
+            "minecraft:underwater_ruin/big_brick_3",
+            "minecraft:underwater_ruin/big_brick_8",
+        ]
+        let cracked: Vec<str> = [
+            "minecraft:underwater_ruin/big_cracked_1",
+            "minecraft:underwater_ruin/big_cracked_2",
+            "minecraft:underwater_ruin/big_cracked_3",
+            "minecraft:underwater_ruin/big_cracked_8",
+        ]
+        let mossy: Vec<str> = [
+            "minecraft:underwater_ruin/big_mossy_1",
+            "minecraft:underwater_ruin/big_mossy_2",
+            "minecraft:underwater_ruin/big_mossy_3",
+            "minecraft:underwater_ruin/big_mossy_8",
+        ]
+        let idx = rng.next_int_bounded(bricks.len().to_i32()).to_u64()
+        or_add_template_piece(mut pack, resolver, mut pieces, bricks[idx], px, pz, rot, true, base_integrity, dim_min_y, ocean_floor_at)
+        or_add_template_piece(mut pack, resolver, mut pieces, cracked[idx], px, pz, rot, true, 0.7f32, dim_min_y, ocean_floor_at)
+        or_add_template_piece(mut pack, resolver, mut pieces, mossy[idx], px, pz, rot, true, 0.5f32, dim_min_y, ocean_floor_at)
+    } else {
+        let bricks: Vec<str> = [
+            "minecraft:underwater_ruin/brick_1",
+            "minecraft:underwater_ruin/brick_2",
+            "minecraft:underwater_ruin/brick_3",
+            "minecraft:underwater_ruin/brick_4",
+            "minecraft:underwater_ruin/brick_5",
+            "minecraft:underwater_ruin/brick_6",
+            "minecraft:underwater_ruin/brick_7",
+            "minecraft:underwater_ruin/brick_8",
+        ]
+        let cracked: Vec<str> = [
+            "minecraft:underwater_ruin/cracked_1",
+            "minecraft:underwater_ruin/cracked_2",
+            "minecraft:underwater_ruin/cracked_3",
+            "minecraft:underwater_ruin/cracked_4",
+            "minecraft:underwater_ruin/cracked_5",
+            "minecraft:underwater_ruin/cracked_6",
+            "minecraft:underwater_ruin/cracked_7",
+            "minecraft:underwater_ruin/cracked_8",
+        ]
+        let mossy: Vec<str> = [
+            "minecraft:underwater_ruin/mossy_1",
+            "minecraft:underwater_ruin/mossy_2",
+            "minecraft:underwater_ruin/mossy_3",
+            "minecraft:underwater_ruin/mossy_4",
+            "minecraft:underwater_ruin/mossy_5",
+            "minecraft:underwater_ruin/mossy_6",
+            "minecraft:underwater_ruin/mossy_7",
+            "minecraft:underwater_ruin/mossy_8",
+        ]
+        let idx = rng.next_int_bounded(bricks.len().to_i32()).to_u64()
+        or_add_template_piece(mut pack, resolver, mut pieces, bricks[idx], px, pz, rot, false, base_integrity, dim_min_y, ocean_floor_at)
+        or_add_template_piece(mut pack, resolver, mut pieces, cracked[idx], px, pz, rot, false, 0.7f32, dim_min_y, ocean_floor_at)
+        or_add_template_piece(mut pack, resolver, mut pieces, mossy[idx], px, pz, rot, false, 0.5f32, dim_min_y, ocean_floor_at)
+    }
+}
+
+pub fn build_ocean_ruin_start_with_heights(
+    mut pack: StructureDataPack,
+    resolver: BlockStateResolver,
+    sdef: StructureDef,
+    move set_id: str,
+    seed: i64,
+    cx: i32,
+    cz: i32,
+    dim_min_y: i32,
+    ocean_floor_at: |i32, i32| -> i32,
+) -> StructureStart264 needs { std.sys.Fs } {
+    let rng = st_piece_rng(seed, 0, cx, cz)
+    let bx = cx << 4
+    let bz = cz << 4
+    let rot = Rotation.random(mut rng)
+    let is_large = rng.next_float() <= sdef.large_probability
+    let base_integrity = if is_large { 0.9f32 } else { 0.8f32 }
+    let pieces: Vec<StructurePiece> = []
+    or_add_single_piece(mut pack, resolver, mut pieces, mut rng, sdef.is_warm_ocean_ruin, is_large, base_integrity, bx, bz, rot, dim_min_y, ocean_floor_at)
+    if is_large && rng.next_float() <= sdef.cluster_probability {
+        let (pcx, _, pcz) = transform_local_pos_with_pivot(15, 0, 15, Mirror.None, rot, 0, 0)
+        let parent_corner_x = bx + pcx
+        let parent_corner_z = bz + pcz
+        let parent_bb = BoundingBox.from_corners(bx, 90, bz, parent_corner_x, 90, parent_corner_z)
+        let ox = if bx < parent_corner_x { bx } else { parent_corner_x }
+        let oz = if bz < parent_corner_z { bz } else { parent_corner_z }
+        let all_positions: Vec<(i32, i32)> = [
+            (ox - 16 + rp_wrng_between(mut rng, 1, 8), oz + 16 + rp_wrng_between(mut rng, 1, 7)),
+            (ox - 16 + rp_wrng_between(mut rng, 1, 8), oz + rp_wrng_between(mut rng, 1, 7)),
+            (ox - 16 + rp_wrng_between(mut rng, 1, 8), oz - 16 + rp_wrng_between(mut rng, 4, 8)),
+            (ox + rp_wrng_between(mut rng, 1, 7), oz + 16 + rp_wrng_between(mut rng, 1, 7)),
+            (ox + rp_wrng_between(mut rng, 1, 7), oz - 16 + rp_wrng_between(mut rng, 4, 6)),
+            (ox + 16 + rp_wrng_between(mut rng, 1, 7), oz + 16 + rp_wrng_between(mut rng, 3, 8)),
+            (ox + 16 + rp_wrng_between(mut rng, 1, 7), oz + rp_wrng_between(mut rng, 1, 7)),
+            (ox + 16 + rp_wrng_between(mut rng, 1, 7), oz - 16 + rp_wrng_between(mut rng, 4, 8)),
+        ]
+        let ruins = rp_wrng_between(mut rng, 4, 8)
+        for _ in 0..ruins {
+            if all_positions.is_empty() {
+                break
+            }
+            let ridx = rng.next_int_bounded(all_positions.len().to_i32()).to_u64()
+            let (px, pz) = try { all_positions.remove(ridx)? } catch { std.NotFound { .. } => (bx, bz) }
+            let next_rot = Rotation.random(mut rng)
+            let (ncx, _, ncz) = transform_local_pos_with_pivot(5, 0, 6, Mirror.None, next_rot, 0, 0)
+            let next_bb = BoundingBox.from_corners(px, 90, pz, px + ncx, 90, pz + ncz)
+            if !next_bb.intersects(parent_bb) {
+                or_add_single_piece(mut pack, resolver, mut pieces, mut rng, sdef.is_warm_ocean_ruin, false, 0.8f32, px, pz, next_rot, dim_min_y, ocean_floor_at)
+            }
+        }
+    }
+    let total = StructureStart264.compute_bbox(pieces)
+    StructureStart264 {
+        structure_id: sdef.id.clone(),
+        set_id,
+        structure_type: sdef.structure_type,
+        origin_cx: cx,
+        origin_cz: cz,
+        bbox: total,
+        pieces,
+        terrain_adaptation: sdef.terrain_adaptation,
+        liquid_settings: sdef.liquid_settings,
+    }
+}
+
+/// Generates all valid Vanilla 26.4.1 `StructureStart264`s anchored in chunk `(cx, cz)`,
+/// using exact `get_base_height_264` and `get_base_column_opaque_slice_264` callbacks for
+/// `RuinedPortal` and `OceanRuin` height/anchoring parity.
+pub fn generate_chunk_structure_starts_with_heights(
+    mut pack: StructureDataPack,
+    state: StructureState264,
+    resolver: BlockStateResolver,
+    seed: i64,
+    dim: DimensionKind,
+    cx: i32,
+    cz: i32,
+    surface_y_at: |i32, i32| -> i32,
+    biome_at: |i32, i32, i32| -> u32,
+    base_height_at: |i32, i32, bool| -> i32,
+    col_opaque_slice: |i32, i32, i32, i32, bool| -> Vec<bool>,
+) -> ChunkStructureStarts needs { std.sys.Fs } {
+    let starts: Vec<StructureStart264> = []
+    let dim_bit = match dim {
+        .Overworld => 1u8,
+        .Nether => 2u8,
+        .TheEnd => 4u8,
+    }
+    let min_y = dim.min_y()
+    let max_y = min_y + dim.height() - 1
+    let probe_x = (cx << 4) + 8
+    let probe_z = (cz << 4) + 8
+
+    for si in 0..state.fast_sets.len() {
+        if (state.fast_sets[si].dim_mask & dim_bit) == 0u8 {
+            continue
+        }
+        if !state.is_structure_chunk_at(si, cx, cz) {
+            continue
+        }
+        let sset = state.sets[si]
+        let order = select_weighted_structure_order(sset.structures, seed, cx, cz)
+        for oi in 0..order.len() {
+            let sid = order[oi]
+            let .Some(sidx) = pack.structure_idx(sid) else {
+                continue
+            }
+            let sdef = pack.structures[sidx]
+            if sdef.biome_ids.len() == 0 {
+                continue
+            }
+            let st_opt: Option<StructureStart264> = match sdef.structure_type {
+                .Jigsaw => assemble_jigsaw_start_gated(
+                    mut pack,
+                    resolver,
+                    sdef,
+                    sset.id,
+                    seed,
+                    cx,
+                    cz,
+                    base_height_at,
+                    true,
+                    biome_at,
+                    min_y,
+                    max_y,
+                ),
+                .Stronghold => {
+                    let bid = biome_at(cx << 4, 0, cz << 4)
+                    if pack.is_biome_allowed_by_idx(sidx, bid) {
+                        generate_structure_start_for_def(mut pack, resolver, sdef, sset.id, seed, cx, cz, surface_y_at, min_y, max_y)
+                    } else {
+                        .None
+                    }
+                },
+                .Fortress => {
+                    let bid = biome_at(cx << 4, 64, cz << 4)
+                    if pack.is_biome_allowed_by_idx(sidx, bid) {
+                        generate_structure_start_for_def(mut pack, resolver, sdef, sset.id, seed, cx, cz, surface_y_at, min_y, max_y)
+                    } else {
+                        .None
+                    }
+                },
+                .Mineshaft | .MineshaftMesa => {
+                    let cand = generate_structure_start_for_def(mut pack, resolver, sdef, sset.id, seed, cx, cz, surface_y_at, min_y, max_y)
+                    match cand {
+                        .Some(st) if st.is_valid() => {
+                            let bid = biome_at(probe_x, st.pieces[0].bbox.min_y, cz << 4)
+                            if pack.is_biome_allowed_by_idx(sidx, bid) {
+                                .Some(st)
+                            } else {
+                                .None
+                            }
+                        },
+                        _ => .None,
+                    }
+                },
+                .OceanMonument => {
+                    let sy = surface_y_at(probe_x, probe_z)
+                    let bid = biome_at(probe_x, sy, probe_z)
+                    if pack.is_biome_allowed_by_idx(sidx, bid)
+                        && st_ocean_monument_surrounding_ok(pack, cx, cz, OVERWORLD_SEA_LEVEL, biome_at)
+                    {
+                        generate_structure_start_for_def(mut pack, resolver, sdef, sset.id, seed, cx, cz, surface_y_at, min_y, max_y)
+                    } else {
+                        .None
+                    }
+                },
+                .WoodlandMansion | .EndCity => {
+                    let gate_rng = xb_rng.WorldgenRandom.new(xb_rng.RandomSource.legacy(0))
+                    gate_rng.set_large_feature_seed(seed, cx, cz)
+                    let rot = Rotation.random(mut gate_rng)
+                    let (gx, gy, gz) = st_lowest_y_5x5_offset7(cx, cz, rot, surface_y_at)
+                    if gy >= 60 && pack.is_biome_allowed_by_idx(sidx, biome_at(gx, gy, gz)) {
+                        generate_structure_start_for_def(mut pack, resolver, sdef, sset.id, seed, cx, cz, surface_y_at, min_y, max_y)
+                    } else {
+                        .None
+                    }
+                },
+                .DesertPyramid => {
+                    let low_y = st_lowest_y_4corners(cx << 4, cz << 4, 21, 21, surface_y_at)
+                    let sy = surface_y_at(probe_x, probe_z)
+                    if low_y >= OVERWORLD_SEA_LEVEL && pack.is_biome_allowed_by_idx(sidx, biome_at(probe_x, sy, probe_z)) {
+                        generate_structure_start_for_def(mut pack, resolver, sdef, sset.id, seed, cx, cz, surface_y_at, min_y, max_y)
+                    } else {
+                        .None
+                    }
+                },
+                .JungleTemple => {
+                    let low_y = st_lowest_y_4corners(cx << 4, cz << 4, 12, 15, surface_y_at)
+                    let sy = surface_y_at(probe_x, probe_z)
+                    if low_y >= OVERWORLD_SEA_LEVEL && pack.is_biome_allowed_by_idx(sidx, biome_at(probe_x, sy, probe_z)) {
+                        generate_structure_start_for_def(mut pack, resolver, sdef, sset.id, seed, cx, cz, surface_y_at, min_y, max_y)
+                    } else {
+                        .None
+                    }
+                },
+                .NetherFossil => {
+                    let gate_rng = xb_rng.WorldgenRandom.new(xb_rng.RandomSource.legacy(0))
+                    gate_rng.set_large_feature_seed(seed, cx, cz)
+                    let ny = sdef.start_height.sample(mut gate_rng, min_y, max_y)
+                    if pack.is_biome_allowed_by_idx(sidx, biome_at(probe_x, ny, probe_z)) {
+                        generate_structure_start_for_def(mut pack, resolver, sdef, sset.id, seed, cx, cz, surface_y_at, min_y, max_y)
+                    } else {
+                        .None
+                    }
+                },
+                .RuinedPortal => {
+                    let cand = build_ruined_portal_start_with_heights(
+                        mut pack,
+                        resolver,
+                        sdef,
+                        sset.id.clone(),
+                        seed,
+                        cx,
+                        cz,
+                        min_y,
+                        base_height_at,
+                        col_opaque_slice,
+                    )
+                    if cand.is_valid() {
+                        let ox = cand.pieces[0].template_pos_x
+                        let oy = cand.pieces[0].template_pos_y
+                        let oz = cand.pieces[0].template_pos_z
+                        let bid = biome_at(ox, oy, oz)
+                        if pack.is_biome_allowed_by_idx(sidx, bid) {
+                            rp_apply_origin_cold(mut cand.pieces[0], st_rp_is_cold_biome(bid))
+                            .Some(cand)
+                        } else {
+                            .None
+                        }
+                    } else {
+                        .None
+                    }
+                },
+                .OceanRuinCold | .OceanRuinWarm => {
+                    let sy = base_height_at(probe_x, probe_z, true)
+                    let bid = biome_at(probe_x, sy, probe_z)
+                    if pack.is_biome_allowed_by_idx(sidx, bid) {
+                        .Some(build_ocean_ruin_start_with_heights(
+                            mut pack,
+                            resolver,
+                            sdef,
+                            sset.id.clone(),
+                            seed,
+                            cx,
+                            cz,
+                            min_y,
+                            { x, z => base_height_at(x, z, true) },
+                        ))
+                    } else {
+                        .None
+                    }
+                },
+                _ => {
+                    let sy = surface_y_at(probe_x, probe_z)
+                    let bid = biome_at(probe_x, sy, probe_z)
+                    if pack.is_biome_allowed_by_idx(sidx, bid) {
+                        generate_structure_start_for_def(mut pack, resolver, sdef, sset.id, seed, cx, cz, surface_y_at, min_y, max_y)
+                    } else {
+                        .None
+                    }
+                },
+            }
+            if st_opt is .Some(st) {
+                if st.is_valid() {
+                    st_ensure_start_templates_cached(mut pack, resolver, st)
+                    starts.push(st)
+                    break
+                }
+            }
+        }
+    }
+    ChunkStructureStarts { cx, cz, starts }
+}
+

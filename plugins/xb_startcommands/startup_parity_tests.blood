@@ -1,0 +1,148 @@
+/// D5-START-01 / D5-ROOTS-01 parity regression tests for `xb_startcommands`.
+namespace xb_startcommands
+
+test "command schema registers ajstartcommands at op 2 and hides startcommands root" {
+    let ctx = xb_api.HotPluginContext.new("xb_startcommands")
+    ctx.prepare_event(xb_api.HOT_EVENT_LOAD, 0u64, 0u64)
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+
+    let .Some(schema) = ctx.command_schema() else {
+        assert false
+        return
+    }
+    assert schema.contains("\"game\":false")
+    assert schema.contains("\"hidden-roots\":[\"startcommands\"]")
+    assert schema.contains("\"command-permission-op\":2")
+    assert schema.contains("\"ajstartcommands\":{\"op\":2}")
+    assert schema.contains("\"startcommands\":{\"op\":2}")
+    assert schema.contains("\"command-permissions\":{\"ajstartcommands\":\"ajstartcommands.reload\"}")
+    assert schema.contains("\"permissions\":{\"ajstartcommands.reload\":\"op\"}")
+    assert !schema.contains("\"subcommand\"")
+    assert !schema.contains("\"suggest\"")
+}
+
+test "yaml config parsing handles block lists inline arrays quotes comments and CRLF" {
+    let cfg = "# comment\r\nconfig-version: 3\r\nstart-commands:\r\n  - \"d=1;say boot_marker\" # inline\r\n  - 'say second_boot'\r\njoin-commands:\r\n  - f;say first_{PLAYER}\r\n  - w=overworld;say every_{PLAYER}\r\n"
+    let starts = parse_yaml_string_list(cfg, "start-commands", "start_commands")
+    assert starts is .Some(s)
+        && s.len() == 2u64
+        && s[0] == "d=1;say boot_marker"
+        && s[1] == "say second_boot"
+
+    let joins = parse_yaml_string_list(cfg, "join-commands", "join_commands")
+    assert joins is .Some(j)
+        && j.len() == 2u64
+        && j[0] == "f;say first_{PLAYER}"
+        && j[1] == "w=overworld;say every_{PLAYER}"
+
+    let empty_cfg = "start-commands: []\njoin-commands: []\n"
+    assert parse_yaml_string_list(empty_cfg, "start-commands", "start_commands") is .Some(es) && es.is_empty()
+    assert parse_yaml_string_list(empty_cfg, "join-commands", "join_commands") is .Some(ej) && ej.is_empty()
+
+    let world_rule = parse_rule("w=the_nether;say hot {PLAYER}")
+    assert world_rule is .Some(r) && r.world is .Some(w) && w == "the_nether"
+}
+
+test "D5-START-01 cold reboot dispatches start first every on boot 1 and skips first on boot 2" {
+    let yaml_cfg = "config-version: 3\nstart-commands:\n  - \"say start_marker\"\njoin-commands:\n  - \"f;say first_{PLAYER}\"\n  - \"say every_{PLAYER}\"\n"
+
+    // Boot 1
+    let boot1 = xb_api.HotPluginContext.new("xb_startcommands")
+    boot1.persisted_data.insert(xb_api.own_str("host.asset.config.yml"), xb_api.own_str(yaml_cfg))
+    boot1.prepare_event(xb_api.HOT_EVENT_LOAD, 0u64, 0u64)
+    assert handle_event(mut boot1) == xb_api.HOT_RET_ALLOW
+    assert is_join_listening(boot1)
+
+    boot1.prepare_event(xb_api.HOT_EVENT_SERVER_START, 1u64, 0u64)
+    assert handle_event(mut boot1) == xb_api.HOT_RET_ALLOW
+    assert boot1.actions.len() == 1u64
+    assert boot1.actions[0] is .RunConsoleCommand { command } && command == "say start_marker"
+
+    boot1.prepare_event(xb_api.HOT_EVENT_PLAYER_JOIN, 2u64, 1u64)
+    boot1.actor_name = "Alice"
+    boot1.actor_uuid = "00000000-0000-0000-0000-000000000001"
+    boot1.world_name = "minecraft:overworld"
+    assert handle_event(mut boot1) == xb_api.HOT_RET_ALLOW
+    // Expect SavePluginData("seen.<uuid>", "1") + first + every
+    let saw_save = false
+    let saw_first = false
+    let saw_every = false
+    for i in 0u64..boot1.actions.len() {
+        match boot1.actions[i] {
+            .SavePluginData { key, value, .. } => {
+                if key == "seen.00000000-0000-0000-0000-000000000001" && value == "1" {
+                    saw_save = true
+                }
+            },
+            .RunConsoleCommand { command } => {
+                if command == "say first_Alice" { saw_first = true }
+                if command == "say every_Alice" { saw_every = true }
+            },
+            _ => {},
+        }
+    }
+    assert saw_save && saw_first && saw_every
+
+    // Boot 2: fresh context carrying ONLY persisted_data (simulating cold reboot)
+    let boot2 = xb_api.HotPluginContext.new("xb_startcommands")
+    boot2.persisted_data.insert(xb_api.own_str("config.yml"), xb_api.own_str(yaml_cfg))
+    boot2.persisted_data.insert(
+        xb_api.own_str("seen.00000000-0000-0000-0000-000000000001"),
+        xb_api.own_str("1"),
+    )
+    boot2.prepare_event(xb_api.HOT_EVENT_LOAD, 0u64, 0u64)
+    assert handle_event(mut boot2) == xb_api.HOT_RET_ALLOW
+
+    boot2.prepare_event(xb_api.HOT_EVENT_SERVER_START, 1u64, 0u64)
+    assert handle_event(mut boot2) == xb_api.HOT_RET_ALLOW
+    assert boot2.actions.len() == 1u64
+    assert boot2.actions[0] is .RunConsoleCommand { command } && command == "say start_marker"
+
+    boot2.prepare_event(xb_api.HOT_EVENT_PLAYER_JOIN, 2u64, 1u64)
+    boot2.actor_name = "Alice"
+    boot2.actor_uuid = "00000000-0000-0000-0000-000000000001"
+    boot2.world_name = "minecraft:overworld"
+    assert handle_event(mut boot2) == xb_api.HOT_RET_ALLOW
+    assert boot2.actions.len() == 1u64
+    assert boot2.actions[0] is .RunConsoleCommand { command } && command == "say every_Alice"
+}
+
+test "D5-START-01 reload updates listener mute and refuses non-admin with no tab leak" {
+    let ctx = xb_api.HotPluginContext.new("xb_startcommands")
+    ctx.persisted_data.insert(xb_api.own_str("config.yml"), xb_api.own_str("start-commands: []\njoin-commands: []\n"))
+    ctx.prepare_event(xb_api.HOT_EVENT_LOAD, 0u64, 0u64)
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+    assert !is_join_listening(ctx)
+    assert ctx.kv.get_view(KEY_HOST_LISTEN_JOIN) is .Some(v) && v == "false"
+
+    // Non-admin reload sets handled_command/cancel_event with explicit refusal
+    ctx.prepare_event(xb_api.HOT_EVENT_COMMAND, 1u64, 1u64)
+    ctx.actor_op_level = 0u8
+    ctx.text_arg = "/ajstartcommands reload"
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+    assert ctx.handled_command
+    assert ctx.cancel_event
+    assert ctx.reply_text.contains("denied")
+
+    // Non-admin tab complete clears seeded suggestions
+    ctx.prepare_event(xb_api.HOT_EVENT_TAB_COMPLETE, 2u64, 1u64)
+    ctx.actor_op_level = 0u8
+    ctx.text_arg = "/ajstartcommands r"
+    ctx.suggestions.push(xb_api.own_str("reload"))
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+    assert ctx.suggestions.is_empty()
+
+    // Admin reload after adding a join rule unmutes listener
+    ctx.persisted_data.insert(
+        xb_api.own_str("config.yml"),
+        xb_api.own_str("start-commands: []\njoin-commands:\n  - 'say hi {PLAYER}'\n"),
+    )
+    ctx.prepare_event(xb_api.HOT_EVENT_COMMAND, 3u64, 1u64)
+    ctx.actor_op_level = 2u8
+    ctx.text_arg = "/ajstartcommands reload"
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+    assert ctx.handled_command
+    assert is_join_listening(ctx)
+    assert ctx.kv.get_view(KEY_HOST_LISTEN_JOIN) is .Some(v2) && v2 == "true"
+    assert ctx.reply_text.contains("listening=true")
+}

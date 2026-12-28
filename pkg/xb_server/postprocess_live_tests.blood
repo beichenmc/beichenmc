@@ -1,0 +1,314 @@
+/// Focused edge tests for live deferred `PostProcessing` lifecycle via `s6_live_step_tick`:
+/// - Non-ready symbolic registries and partial registries never clear marks or drain ready work.
+/// - Persisted markers stay until the 9th neighbor completes the 3x3, then clear once and mark
+///   the chunk dirty (including ticket dirty + cache invalidation) even with no state delta.
+/// - Cross-chunk neighbor-shape mutation runs on a valid fixture (with already-resident neighbor)
+///   and flows through dirty tracking / diff-before-send packet broadcast.
+/// - Ready post-processing work in another dimension is retained while ticking the wrong dimension.
+namespace xb_server
+
+priv const PP_STATE_STONE: u32 = 1u32
+priv const PP_STATE_GATE_FALSE: u32 = 2u32
+priv const PP_STATE_GATE_TRUE: u32 = 3u32
+priv const PP_STATE_WALL: u32 = 4u32
+
+priv fn pp_setup_real_server(with_tags: bool) -> (bool, ServerState) {
+    let srv = ServerState.minimal(ServerConfig.default())
+    let blocks_json = """
+    {"state_fields":["props","destroy_speed","explosion_resistance","light","light_damp","occludes","solid","blocks_motion","random_tick","air","replaceable","liquid","extra"],"shapes":[],"blocks":[{"name":"minecraft:air","id":0,"friction":0.6,"speed_factor":1.0,"jump_factor":1.0,"explosion_resistance":0.0,"bounce_restitution":0.0,"property_keys":[],"property_values":[],"state_min":0,"state_max":0,"default_state":0,"has_block_entity":false},{"name":"minecraft:stone","id":1,"item":"minecraft:stone","friction":0.6,"speed_factor":1.0,"jump_factor":1.0,"explosion_resistance":6.0,"bounce_restitution":0.0,"property_keys":[],"property_values":[],"state_min":1,"state_max":1,"default_state":1,"has_block_entity":false},{"name":"minecraft:oak_fence_gate","id":2,"item":"minecraft:oak_fence_gate","friction":0.6,"speed_factor":1.0,"jump_factor":1.0,"explosion_resistance":3.0,"bounce_restitution":0.0,"property_keys":["facing","in_wall"],"property_values":[["north"],["false","true"]],"state_min":2,"state_max":3,"default_state":2,"has_block_entity":false},{"name":"minecraft:cobblestone_wall","id":3,"item":"minecraft:cobblestone_wall","friction":0.6,"speed_factor":1.0,"jump_factor":1.0,"explosion_resistance":6.0,"bounce_restitution":0.0,"property_keys":[],"property_values":[],"state_min":4,"state_max":4,"default_state":4,"has_block_entity":false}],"states":[[[],0.0,0.0,0,0,false,false,false,false,true,true,false,0],[[],1.5,6.0,0,15,true,true,true,false,false,false,false,1],[["north","false"],2.0,3.0,0,0,false,true,true,false,false,false,false,2],[["north","true"],2.0,3.0,0,0,false,true,true,false,false,false,false,2],[[],2.0,6.0,0,0,false,true,true,false,false,false,false,3]]}
+    """
+    let breg_opt: Option<xb_data.BlockRegistry> = try {
+        .Some(xb_data.BlockRegistry.parse(std.bytes.of_str(blocks_json).view_of(), "mem:pp_blocks.json")?)
+    } catch {
+        err => { let _ = err; .None },
+    }
+    let .Some(breg) = move breg_opt else { return (false, move srv) }
+    let breg_view: Option<view xb_data.BlockRegistry> = .Some(breg)
+    srv.stage6 = Stage6State.new_seeded(breg_view, 0i64)
+    srv.block_registry = .Some(move breg)
+    if with_tags {
+        let tags_json = """
+        {"minecraft:block":{"minecraft:walls":[3]}}
+        """
+        let treg_opt: Option<xb_data.TagRegistry> = try {
+            .Some(xb_data.TagRegistry.parse(std.bytes.of_str(tags_json).view_of(), "mem:pp_tags.json")?)
+        } catch {
+            err => { let _ = err; .None },
+        }
+        let .Some(treg) = move treg_opt else { return (false, move srv) }
+        srv.tags = .Some(move treg)
+    }
+    (true, move srv)
+}
+
+priv fn pp_count_pkt(frames: [Vec<u8>], want_id: i32) -> u64 {
+    let count: u64 = 0u64
+    for i in 0..frames.len() {
+        let pid_opt: Option<i32> = try {
+            let (pid, _) = read_pkt_id(frames[i].view_of())?
+            .Some(pid)
+        } catch {
+            err => { let _ = err; .None },
+        }
+        if pid_opt == .Some(want_id) {
+            count += 1u64
+        }
+    }
+    count
+}
+
+priv fn pp_empty_col(cp: xb_math.ChunkPos, nether: bool) -> xb_world_core.ChunkColumn {
+    if nether {
+        xb_world_core.ChunkColumn.empty(cp, 0i32, 16u64, 0u32)
+    } else {
+        xb_world_core.ChunkColumn.empty(cp, xb_world_core.OVERWORLD_MIN_Y, xb_world_core.OVERWORLD_SECTIONS, 0u32)
+    }
+}
+
+priv fn pp_chunk_has_marks(world: xb_world_core.WorldMap, cp: xb_math.ChunkPos) -> bool {
+    match world.get_chunk_view(cp) {
+        .Some(col) => col.has_post_processing(),
+        .None => false,
+    }
+}
+
+priv fn pp_chunk_is_dirty(world: xb_world_core.WorldMap, cp: xb_math.ChunkPos) -> bool {
+    match world.get_chunk_view(cp) {
+        .Some(col) => col.dirty,
+        .None => false,
+    }
+}
+
+priv fn pp_insert_neighbors_except(
+    mut srv: ServerState,
+    center: xb_math.ChunkPos,
+    skip_dx: i32,
+    skip_dz: i32,
+    nether: bool,
+) {
+    for dz in -1i32..=1i32 {
+        for dx in -1i32..=1i32 {
+            if (dx == 0i32 && dz == 0i32) || (dx == skip_dx && dz == skip_dz) {
+                continue
+            }
+            let cp = xb_math.ChunkPos.new(center.x + dx, center.z + dz)
+            srv.world.insert_chunk(pp_empty_col(cp, nether))
+        }
+    }
+}
+
+test "postprocess_non_ready_symbolic_and_missing_tags_retain_marks" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let center = xb_math.ChunkPos.new(40, 40)
+        let stone_pos = xb_math.BlockPos.new(40 * 16 + 4, 64, 40 * 16 + 4)
+
+        // Symbolic fallback (`use_real_registry_ids == false`).
+        let sym = ServerState.minimal(ServerConfig.default())
+        let c0 = pp_empty_col(center, false)
+        let _ = c0.set_block(4u64, 64i32, 4u64, PP_STATE_STONE)
+        c0.mark_post_processing(stone_pos)
+        c0.dirty = false
+        sym.world.insert_chunk(move c0)
+        pp_insert_neighbors_except(mut sym, center, 99i32, 99i32, false)
+        sym.tickets.mark_loaded(center, false)
+        s6_live_step_tick(mut sym, 1u64)
+        assert(!sym.stage6.obu_ready)
+        assert(pp_chunk_has_marks(sym.world, center))
+        assert(!pp_chunk_is_dirty(sym.world, center))
+        assert(sym.tickets.phase_of(center) == .LoadedClean)
+
+        // Block registry present, tags missing (`s6_live_ensure` returns false).
+        let (ok, partial) = pp_setup_real_server(false)
+        assert(ok)
+        let c1 = pp_empty_col(center, false)
+        let _ = c1.set_block(4u64, 64i32, 4u64, PP_STATE_STONE)
+        c1.mark_post_processing(stone_pos)
+        c1.dirty = false
+        partial.world.insert_chunk(move c1)
+        pp_insert_neighbors_except(mut partial, center, 99i32, 99i32, false)
+        partial.tickets.mark_loaded(center, false)
+        s6_live_step_tick(mut partial, 1u64)
+        assert(!partial.stage6.obu_ready)
+        assert(pp_chunk_has_marks(partial.world, center))
+        assert(!pp_chunk_is_dirty(partial.world, center))
+        assert(partial.tickets.phase_of(center) == .LoadedClean)
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "postprocess_persisted_marker_clears_once_on_9th_neighbor_and_dirties_without_delta" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let (ok, srv) = pp_setup_real_server(true)
+        assert(ok)
+        let center = xb_math.ChunkPos.new(40, 40)
+        let stone_pos = xb_math.BlockPos.new(40 * 16 + 4, 64, 40 * 16 + 4)
+
+        let col = pp_empty_col(center, false)
+        let _ = col.set_block(4u64, 64i32, 4u64, PP_STATE_STONE)
+        col.mark_post_processing(stone_pos)
+        col.dirty = false
+        srv.world.insert_chunk(move col)
+        // Insert 7 of 8 neighbors (total 8 chunks in the 3x3).
+        pp_insert_neighbors_except(mut srv, center, 1i32, 1i32, false)
+        srv.tickets.mark_loaded(center, false)
+        srv.chunk_cache.insert(center.pack_long(), [1u8, 2u8, 3u8])
+
+        // Incomplete 3x3: marker, clean ticket, and cache entry stay untouched.
+        s6_live_step_tick(mut srv, 1u64)
+        assert(srv.stage6.obu_ready)
+        assert(pp_chunk_has_marks(srv.world, center))
+        assert(!pp_chunk_is_dirty(srv.world, center))
+        assert(srv.tickets.phase_of(center) == .LoadedClean)
+        assert(srv.chunk_cache.contains(center.pack_long()))
+
+        // 9th neighbor completes the 3x3; stone produces no state delta, yet must clear
+        // the persisted marker and mark both chunk and ticket dirty + evict chunk cache.
+        let ninth = xb_math.ChunkPos.new(center.x + 1i32, center.z + 1i32)
+        srv.world.insert_chunk(pp_empty_col(ninth, false))
+        s6_live_step_tick(mut srv, 2u64)
+        assert(!pp_chunk_has_marks(srv.world, center))
+        assert(srv.world.get_block(stone_pos) == PP_STATE_STONE)
+        assert(pp_chunk_is_dirty(srv.world, center))
+        assert(srv.tickets.phase_of(center) == .LoadedDirty)
+        assert(!srv.chunk_cache.contains(center.pack_long()))
+
+        // Mark clean and step again: marker stays absent and chunk is not re-dirtied.
+        assert(srv.tickets.begin_flush(center))
+        srv.tickets.finish_flush(center, true)
+        set_world_chunk_dirty(mut srv.world, center, false)
+        s6_live_step_tick(mut srv, 3u64)
+        assert(srv.stage6.obu_ready)
+        assert(!pp_chunk_has_marks(srv.world, center))
+        assert(!pp_chunk_is_dirty(srv.world, center))
+        assert(srv.tickets.phase_of(center) == .LoadedClean)
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "postprocess_cross_chunk_mutation_with_resident_neighbor_flushes_diff" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let (ok, srv) = pp_setup_real_server(true)
+        assert(ok)
+        let alice = join_offline_player(mut srv, hub, "Alice")
+        let _ = drain_s2c(hub, alice)
+
+        let center = xb_math.ChunkPos.new(0, 0)
+        let east_cp = xb_math.ChunkPos.new(1, 0)
+        let gate_pos = xb_math.BlockPos.new(15, 64, 0)
+
+        // Insert all 8 neighbors first (with the east cobblestone_wall already resident).
+        for dz in -1i32..=1i32 {
+            for dx in -1i32..=1i32 {
+                if dx == 0i32 && dz == 0i32 {
+                    continue
+                }
+                let cp = xb_math.ChunkPos.new(center.x + dx, center.z + dz)
+                let nb = pp_empty_col(cp, false)
+                if cp == east_cp {
+                    let _ = nb.set_block(0u64, 64i32, 0u64, PP_STATE_WALL)
+                }
+                nb.dirty = false
+                srv.world.insert_chunk(move nb)
+            }
+        }
+
+        // Insert the marked center chunk last (all neighbors already resident).
+        let col = pp_empty_col(center, false)
+        let _ = col.set_block(15u64, 64i32, 0u64, PP_STATE_GATE_FALSE)
+        col.mark_post_processing(gate_pos)
+        col.dirty = false
+        srv.world.insert_chunk(move col)
+        srv.tickets.mark_loaded(center, false)
+        srv.chunk_cache.insert(center.pack_long(), [9u8])
+        let _ = srv.world.drain_dirty_batches()
+
+        s6_live_step_tick(mut srv, 1u64)
+        assert(srv.stage6.obu_ready)
+        assert(!pp_chunk_has_marks(srv.world, center))
+        assert(srv.world.get_block(gate_pos) == PP_STATE_GATE_TRUE)
+        assert(pp_chunk_is_dirty(srv.world, center))
+        assert(srv.tickets.phase_of(center) == .LoadedDirty)
+        assert(!srv.chunk_cache.contains(center.pack_long()))
+        assert(srv.stage6.block_updates_pending)
+        assert(srv.world.dirty_tracker.pending_change_count() == 1u64)
+
+        stage6_flush_block_updates(mut srv)
+        let frames = drain_s2c(hub, alice)
+        assert(pp_count_pkt(frames.view_of(), xb_proto.PLAY_CB_BLOCK_UPDATE) == 1u64)
+
+        // Second step performs no duplicate mutation.
+        s6_live_step_tick(mut srv, 2u64)
+        assert(srv.world.get_block(gate_pos) == PP_STATE_GATE_TRUE)
+        assert(srv.world.dirty_tracker.pending_change_count() == 0u64)
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "postprocess_retains_work_in_other_dimension_until_that_dimension_ticks" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let (ok, srv) = pp_setup_real_server(true)
+        assert(ok)
+        let center = xb_math.ChunkPos.new(40, 40)
+        let east_cp = xb_math.ChunkPos.new(41, 40)
+        let gate_pos = xb_math.BlockPos.new(40 * 16 + 15, 64, 40 * 16)
+
+        // Seed clean Overworld ticket/cache entry for the same ChunkPos coordinates.
+        srv.tickets.mark_loaded(center, false)
+        srv.chunk_cache.insert(center.pack_long(), [4u8, 5u8])
+
+        // Populate a complete 3x3 with a marked gate in Nether.
+        assert(dim_enter(mut srv, .Nether))
+        for dz in -1i32..=1i32 {
+            for dx in -1i32..=1i32 {
+                if dx == 0i32 && dz == 0i32 {
+                    continue
+                }
+                let cp = xb_math.ChunkPos.new(center.x + dx, center.z + dz)
+                let nb = pp_empty_col(cp, true)
+                if cp == east_cp {
+                    let _ = nb.set_block(0u64, 64i32, 0u64, PP_STATE_WALL)
+                }
+                nb.dirty = false
+                srv.world.insert_chunk(move nb)
+            }
+        }
+        let n_col = pp_empty_col(center, true)
+        let _ = n_col.set_block(15u64, 64i32, 0u64, PP_STATE_GATE_FALSE)
+        n_col.mark_post_processing(gate_pos)
+        n_col.dirty = false
+        srv.world.insert_chunk(move n_col)
+        dim_leave(mut srv)
+
+        // Ticking Overworld must not drain or mutate Nether's ready post-processing work.
+        s6_live_step_tick(mut srv, 1u64)
+        assert(pp_chunk_has_marks(srv.stage10.nether_world, center))
+        assert(srv.stage10.nether_world.get_block(gate_pos) == PP_STATE_GATE_FALSE)
+        assert(!pp_chunk_is_dirty(srv.stage10.nether_world, center))
+        assert(srv.tickets.phase_of(center) == .LoadedClean)
+        assert(srv.chunk_cache.contains(center.pack_long()))
+
+        // Entering Nether and ticking consumes Nether's work without dirtying Overworld.
+        assert(dim_enter(mut srv, .Nether))
+        s6_live_step_tick(mut srv, 2u64)
+        assert(srv.stage6.obu_ready)
+        assert(!pp_chunk_has_marks(srv.world, center))
+        assert(srv.world.get_block(gate_pos) == PP_STATE_GATE_TRUE)
+        assert(pp_chunk_is_dirty(srv.world, center))
+        dim_leave(mut srv)
+        assert(srv.tickets.phase_of(center) == .LoadedClean)
+        assert(srv.chunk_cache.contains(center.pack_long()))
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}

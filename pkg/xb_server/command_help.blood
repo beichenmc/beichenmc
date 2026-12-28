@@ -1,0 +1,406 @@
+/// Vanilla `/help [<command>]` smart-usage renderer and dispatcher backed by
+/// the viewer's effective `ClientboundCommandsPacket` graph (including hot-plugin
+/// declarations, resolved permissions, hidden-path pruning, and alias redirects),
+/// matching Rust `help_cmd.rs` and `parser.rs` (`smart_usage_for`/`parsed_tail`).
+namespace xb_server
+
+pub const HELP_FAILED_MSG: str = "Unknown command or insufficient permissions"
+
+priv fn ch_is_help(cmd: str) -> bool {
+    cpr_root_word(cmd) == "help"
+}
+
+priv fn ch_is_help_err(cmd: str, reply: str) -> bool {
+    ch_is_help(cmd) && reply == HELP_FAILED_MSG
+}
+
+priv fn ch_usage_text(node: view xb_proto.CmdWireNode) -> str {
+    if node.kind == xb_proto.CmdNodeKind.Argument {
+        "<${node.name}>"
+    } else {
+        xb_api.own_str(node.name)
+    }
+}
+
+/// Brigadier `CommandDispatcher.getSmartUsage(node, source, optional, deep)`
+/// over an already viewer-filtered `CommandsCb` wire graph.
+priv fn ch_smart_usage_of(
+    tree: xb_proto.CommandsCb,
+    idx: u64,
+    optional: bool,
+    deep: bool,
+    depth: u64,
+) -> Option<str> {
+    let n = tree.entries.len()
+    if idx >= n || depth > 64u64 {
+        return .None
+    }
+    let .Some(node) = tree.entries.get_view(idx) else {
+        return .None
+    }
+    let label = ch_usage_text(node)
+    let self_text = if optional { "[$label]" } else { label }
+    let child_optional = node.executable
+    if !deep {
+        if node.redirect >= 0i32 {
+            let r = node.redirect.to_u64()
+            if r < n {
+                let target = if node.redirect == tree.root_index {
+                    "..."
+                } else {
+                    match tree.entries.get_view(r) {
+                        .Some(rn) => "-> ${ch_usage_text(rn)}",
+                        .None => "",
+                    }
+                }
+                if !target.is_empty() {
+                    return .Some("$self_text $target")
+                }
+            }
+        }
+        let children: Vec<u64> = Vec.with_capacity(node.children.len())
+        let kids = node.children.view_of()
+        for k in 0..kids.len() {
+            let ci = kids[k]
+            if ci >= 0i32 && ci.to_u64() < n {
+                children.push(ci.to_u64())
+            }
+        }
+        if children.len() == 1u64 {
+            if ch_smart_usage_of(tree, children[0u64], child_optional, child_optional, depth + 1u64) is .Some(u) {
+                return .Some("$self_text $u")
+            }
+        } else if children.len() > 1u64 {
+            let child_usage: Vec<str> = Vec.with_capacity(children.len())
+            for k in 0..children.len() {
+                if ch_smart_usage_of(tree, children[k], child_optional, true, depth + 1u64) is .Some(u) {
+                    if !child_usage.contains(u) {
+                        child_usage.push(move u)
+                    }
+                }
+            }
+            if child_usage.len() == 1u64 {
+                let u = xb_api.own_str(child_usage[0u64])
+                let wrapped = if child_optional { "[$u]" } else { u }
+                return .Some("$self_text $wrapped")
+            } else if !child_usage.is_empty() {
+                let b = std.text.Builder.with_capacity(64u64)
+                b.push_str(if child_optional { "[" } else { "(" })
+                let count: u64 = 0u64
+                for k in 0..children.len() {
+                    if tree.entries.get_view(children[k]) is .Some(cn) {
+                        if count > 0u64 {
+                            b.push_str("|")
+                        }
+                        b.push_str(ch_usage_text(cn))
+                        count += 1u64
+                    }
+                }
+                if count > 0u64 {
+                    b.push_str(if child_optional { "]" } else { ")" })
+                    return .Some("$self_text ${b.finish()}")
+                }
+            }
+        }
+    }
+    .Some(self_text)
+}
+
+/// One smart-usage line per visible child of `node_idx` in registration order.
+priv fn ch_smart_usage_for(tree: xb_proto.CommandsCb, node_idx: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = tree.entries.len()
+    if node_idx >= n {
+        return out
+    }
+    let .Some(node) = tree.entries.get_view(node_idx) else {
+        return out
+    }
+    let optional = node.executable
+    let kids = node.children.view_of()
+    for k in 0..kids.len() {
+        let ci = kids[k]
+        if ci >= 0i32 && ci.to_u64() < n {
+            if ch_smart_usage_of(tree, ci.to_u64(), optional, false, 0u64) is .Some(u) {
+                out.push(move u)
+            }
+        }
+    }
+    out
+}
+
+priv fn ch_parse_i32_ok(tok: str) -> bool {
+    if tok.is_empty() {
+        return false
+    }
+    let parsed: Option<i64> = try {
+        .Some(std.num.parse_i64(tok)?)
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } => .None,
+    }
+    match parsed {
+        .Some(v) => v >= -2147483648i64 && v <= 2147483647i64,
+        .None => false,
+    }
+}
+
+// Only ASCII delimiters matter. Count complete tokens, ignoring brackets
+// within quoted selector values, block data, and nested compounds.
+priv fn ch_bracket_token_extent(tokens: [str], start: u64) -> u64 {
+    let depth = 0i32
+    let quote = 0u8
+    let escaped = false
+    for i in start..tokens.len() {
+        let tok = tokens[i]
+        for j in 0u64..tok.len() {
+            let c = tok.byte(j)
+            if quote != 0u8 {
+                if escaped {
+                    escaped = false
+                } else if c == 92u8 {
+                    escaped = true
+                } else if c == quote {
+                    quote = 0u8
+                }
+            } else if c == 34u8 || c == 39u8 {
+                quote = c
+            } else if c == 91u8 || c == 123u8 {
+                depth += 1i32
+            } else if c == 93u8 || c == 125u8 {
+                depth -= 1i32
+            }
+        }
+        if depth <= 0i32 && quote == 0u8 && !(tok == "#" && i + 1u64 < tokens.len()) {
+            return (i - start) + 1u64
+        }
+    }
+    tokens.len() - start
+}
+
+priv fn ch_arg_token_ok(parser_id: i32, tokens: [str], start: u64) -> bool {
+    if start >= tokens.len() {
+        return false
+    }
+    let rem = tokens.len() - start
+    let tok = tokens[start]
+    if parser_id == xb_proto.command_argument_type_id("minecraft:integer")
+        || parser_id == xb_proto.command_argument_type_id("minecraft:int_range")
+    {
+        return ch_parse_i32_ok(tok)
+    }
+    if parser_id == xb_proto.command_argument_type_id("minecraft:vec3")
+        || parser_id == xb_proto.command_argument_type_id("minecraft:block_pos")
+    {
+        return rem >= 3u64
+    }
+    if parser_id == xb_proto.command_argument_type_id("minecraft:rotation")
+        || parser_id == xb_proto.command_argument_type_id("minecraft:vec2")
+        || parser_id == xb_proto.command_argument_type_id("minecraft:column_pos")
+    {
+        return rem >= 2u64
+    }
+    if parser_id == xb_proto.command_argument_type_id("minecraft:bool") {
+        return tok == "true" || tok == "false"
+    }
+    if parser_id == xb_proto.command_argument_type_id("minecraft:template_mirror") {
+        return tok == "none" || tok == "left_right" || tok == "front_back"
+    }
+    if parser_id == xb_proto.command_argument_type_id("minecraft:template_rotation") {
+        return tok == "none" || tok == "clockwise_90" || tok == "180" || tok == "counterclockwise_90"
+    }
+    if parser_id == xb_proto.command_argument_type_id("minecraft:greedy_string")
+        || parser_id == xb_proto.command_argument_type_id("minecraft:message")
+        || parser_id == xb_proto.command_argument_type_id("minecraft:nbt_compound_tag")
+        || parser_id == xb_proto.command_argument_type_id("minecraft:component")
+        || parser_id == xb_proto.command_argument_type_id("minecraft:style")
+        || parser_id == xb_proto.command_argument_type_id("minecraft:entity")
+    {
+        return rem > 0u64
+    }
+    !tok.is_empty()
+}
+
+priv fn ch_arg_token_len(parser_id: i32, tokens: [str], start: u64) -> u64 {
+    if start >= tokens.len() {
+        return 1u64
+    }
+    let rem = tokens.len() - start
+    if parser_id == xb_proto.command_argument_type_id("minecraft:vec3")
+        || parser_id == xb_proto.command_argument_type_id("minecraft:block_pos")
+    {
+        return 3u64
+    }
+    if parser_id == xb_proto.command_argument_type_id("minecraft:rotation")
+        || parser_id == xb_proto.command_argument_type_id("minecraft:vec2")
+        || parser_id == xb_proto.command_argument_type_id("minecraft:column_pos")
+    {
+        return 2u64
+    }
+    if parser_id == xb_proto.command_argument_type_id("minecraft:greedy_string")
+        || parser_id == xb_proto.command_argument_type_id("minecraft:message")
+        || parser_id == xb_proto.command_argument_type_id("minecraft:nbt_compound_tag")
+        || parser_id == xb_proto.command_argument_type_id("minecraft:component")
+        || parser_id == xb_proto.command_argument_type_id("minecraft:style")
+    {
+        return rem
+    }
+    if parser_id == xb_proto.command_argument_type_id("minecraft:entity") {
+        return if tokens[start].starts_with("@") { ch_bracket_token_extent(tokens, start) } else { 1u64 }
+    }
+    if parser_id == xb_proto.command_argument_type_id("minecraft:block_state")
+        || parser_id == xb_proto.command_argument_type_id("minecraft:block_predicate")
+        || parser_id == xb_proto.command_argument_type_id("minecraft:loot_modifier")
+        || parser_id == xb_proto.command_argument_type_id("minecraft:loot_table")
+        || parser_id == xb_proto.command_argument_type_id("minecraft:dialog")
+        || parser_id == xb_proto.command_argument_type_id("minecraft:loot_predicate")
+        || parser_id == xb_proto.command_argument_type_id("minecraft:feature")
+        || parser_id == xb_proto.command_argument_type_id("minecraft:context_float_provider")
+        || parser_id == xb_proto.command_argument_type_id("minecraft:context_int_provider")
+        || parser_id == xb_proto.command_argument_type_id("minecraft:slot_source")
+    {
+        return ch_bracket_token_extent(tokens, start)
+    }
+    1u64
+}
+
+/// Resolves the last matched node for `/help <line>`, following redirect edges
+/// (e.g. `tp` -> `teleport`). Literal matching is exact to match Brigadier and
+/// Rust `parser.rs` (`parsed_tail`).
+priv fn ch_parsed_tail(tree: xb_proto.CommandsCb, line: str) -> Option<u64> {
+    let n = tree.entries.len()
+    if n == 0u64 || tree.root_index < 0i32 || tree.root_index.to_u64() >= n {
+        return .None
+    }
+    let tokens = hot_split_unicode_ws(line)
+    if tokens.is_empty() {
+        return .None
+    }
+    let cur = tree.root_index.to_u64()
+    let depth: u64 = 0u64
+    let i: u64 = 0u64
+    while i < tokens.len() {
+        let .Some(node) = tree.entries.get_view(cur) else { break }
+        let tok = tokens[i]
+        let matched_idx: i64 = -1i64
+        let consumed: u64 = 1u64
+        let kids = node.children.view_of()
+        for k in 0..kids.len() {
+            let ci = kids[k]
+            if ci < 0i32 || ci.to_u64() >= n {
+                continue
+            }
+            let cu = ci.to_u64()
+            let .Some(cn) = tree.entries.get_view(cu) else { continue }
+            if cn.kind == xb_proto.CmdNodeKind.Literal {
+                if cn.name == tok {
+                    matched_idx = cu.to_i64()
+                    consumed = 1u64
+                    break
+                }
+            } else if cn.kind == xb_proto.CmdNodeKind.Argument {
+                if ch_arg_token_ok(cn.parser_id, tokens.view_of(), i) {
+                    matched_idx = cu.to_i64()
+                    consumed = ch_arg_token_len(cn.parser_id, tokens.view_of(), i)
+                    break
+                }
+            }
+        }
+        if matched_idx < 0i64 {
+            break
+        }
+        cur = matched_idx.to_u64()
+        depth += 1u64
+        i += if consumed > 0u64 { consumed } else { 1u64 }
+    }
+    let visited: Set<u64> = Set.new()
+    let _ = visited.insert(cur)
+    let hops: u64 = 0u64
+    while hops < 32u64 {
+        let .Some(node) = tree.entries.get_view(cur) else { break }
+        if node.redirect < 0i32 || node.redirect.to_u64() >= n {
+            break
+        }
+        let ru = node.redirect.to_u64()
+        if !visited.insert(ru) {
+            break
+        }
+        cur = ru
+        depth += 1u64
+        hops += 1u64
+    }
+    if depth > 0u64 { .Some(cur) } else { .None }
+}
+
+/// Renders vanilla `/help [<command>]` smart usage lines (separated by `\n`)
+/// from an already-projected, viewer-pruned `CommandsCb` wire graph.
+pub fn command_help_reply_for_tree(tree: xb_proto.CommandsCb, arg: str) -> str {
+    let n = tree.entries.len()
+    if n == 0u64 || tree.root_index < 0i32 || tree.root_index.to_u64() >= n {
+        return HELP_FAILED_MSG
+    }
+    let root = tree.root_index.to_u64()
+    let line = arg.trim()
+    if line.is_empty() {
+        let lines = ch_smart_usage_for(tree, root)
+        if lines.is_empty() {
+            return ""
+        }
+        let b = std.text.Builder.with_capacity(lines.len() * 32u64)
+        for i in 0..lines.len() {
+            if i > 0u64 {
+                b.push_str("\n")
+            }
+            b.push_str("/")
+            b.push_str(lines[i])
+        }
+        return b.finish()
+    }
+    let .Some(node_idx) = ch_parsed_tail(tree, line) else {
+        return HELP_FAILED_MSG
+    }
+    let lines = ch_smart_usage_for(tree, node_idx)
+    if lines.is_empty() {
+        return HELP_FAILED_MSG
+    }
+    let b = std.text.Builder.with_capacity(lines.len() * (line.len() + 24u64))
+    for i in 0..lines.len() {
+        if i > 0u64 {
+            b.push_str("\n")
+        }
+        b.push_str("/")
+        b.push_str(line)
+        b.push_str(" ")
+        b.push_str(lines[i])
+    }
+    b.finish()
+}
+
+/// Renders `/help [<command>]` against the viewer's real command declaration
+/// graph (including hot-plugin commands, permissions, and hidden-path pruning).
+pub fn command_help_reply(
+    mut srv: ServerState,
+    conn_id: xb_net.ConnId,
+    op_level: u8,
+    is_console: bool,
+    arg: str,
+) -> str {
+    let eff_conn = if is_console { xb_net.ConnId { raw: 0u64 } } else { conn_id }
+    let eff_op = op_clamp_level(op_level)
+    let tree = command_viewer_wire_tree(mut srv, eff_conn, eff_op)
+    command_help_reply_for_tree(tree, arg)
+}
+
+/// Extracts the optional argument tail from a normalized `/help` command line
+/// and renders the reply against the caller's real command declaration graph.
+pub fn command_help_exec(
+    mut srv: ServerState,
+    conn_id: xb_net.ConnId,
+    op_level: u8,
+    is_console: bool,
+    cmd: str,
+) -> str {
+    let arg = if cmd.len() > 4u64 { cmd[4u64..cmd.len()].trim() } else { "" }
+    command_help_reply(mut srv, conn_id, op_level, is_console, arg)
+}
+
+

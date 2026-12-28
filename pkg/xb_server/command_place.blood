@@ -1,0 +1,155 @@
+namespace xb_server
+
+priv fn sp_command_pos(pos: Option<xb_commands.Coord3>, ctx: CmdExecCtx) -> xb_math.BlockPos {
+    match pos {
+        .Some(c) => s7_resolve_block_pos(c, ctx),
+        .None => xb_math.BlockPos.new(floor_to_i32(ctx.ox), floor_to_i32(ctx.oy), floor_to_i32(ctx.oz)),
+    }
+}
+
+priv fn sp_in_world(srv: ServerState, p: xb_math.BlockPos) -> bool {
+    s7_valid_block_xz(p.x, p.z) && p.y >= srv.light.min_y() && p.y < srv.light.max_y()
+}
+
+priv fn sp_loaded_box(srv: ServerState, p: xb_math.BlockPos, sx: i32, sz: i32) -> bool {
+    let first = p.chunk_pos()
+    let last = p.offset(sx, 0, sz).chunk_pos()
+    for z in first.z..=last.z {
+        for x in first.x..=last.x {
+            if !srv.world.contains_chunk(xb_math.ChunkPos.new(x, z)) { return false }
+        }
+    }
+    true
+}
+
+priv fn sp_structure_result(stats: SpPlaceStats, id: str, p: xb_math.BlockPos) -> Result<str, str> {
+    if stats.placed == 0 && stats.block_entities == 0 { return .Err("Failed to place structure") }
+    .Ok("Generated structure \"$id\" at ${p.x}, ${p.y}, ${p.z}")
+}
+
+// Decode inline documents into a command-local pack. Never add command-supplied
+// definitions to the live generator's persistent feature index.
+priv fn sp_build_feature(
+    srv: ServerState,
+    id: str,
+    json: str,
+    p: xb_math.BlockPos,
+    dim: xb_survival.SurvivalDim,
+) -> Result<xb_worldgen.Region3x3, str> needs { std.sys.Fs } {
+    let missing = "Can't find element '$id' in registry 'minecraft:worldgen/feature'"
+    if srv.stage9.vanilla_gen is .Some(gen) {
+        if !id.is_empty() {
+            let .Some(idx) = gen.data.feature_pack.configured_id_to_idx.lookup(id) else { return .Err(missing) }
+            return sp_generate_feature(srv, gen.data.feature_pack, idx, p, dim, gen.data.resolver.clone())
+        }
+    }
+    let .Some(reg) = srv.block_registry else {
+        if !id.is_empty() { return .Err(missing) }
+        return .Err("Failed to parse structure: missing block registry")
+    }
+    let resolver = xb_worldgen.BlockStateResolver.from_registry(clone_block_registry(reg))
+    let pack = if srv.stage9.vanilla_gen is .Some(gen) {
+        gen.data.feature_pack.clone()
+    } else if srv.config.vanilla_data_dir is .Some(dir) {
+        xb_worldgen.FeatureDataPack.load_from_vanilla_data(dir, resolver) catch {
+            xb_worldgen_noise.WorldgenDataError.Io(_) | xb_worldgen_noise.WorldgenDataError.Parse(_) => return .Err("Failed to load feature registry"),
+        }
+    } else {
+        xb_worldgen.FeatureDataPack.empty(resolver)
+    }
+    let idx = if id.is_empty() {
+        let errors = pack.parse_errors
+        let bytes = std.bytes.of_str(json)
+        let cursor = std.json.Cursor.new(bytes.view_of())
+        let slot = xb_worldgen.ft_parse_configured_into_pack("minecraft:command_inline", cursor, mut pack, resolver, 0)
+        if pack.parse_errors != errors { return .Err("Failed to parse structure: invalid configured feature") }
+        slot
+    } else {
+        let .Some(slot) = pack.configured_id_to_idx.lookup(id) else { return .Err(missing) }
+        slot
+    }
+    sp_generate_feature(srv, pack, idx, p, dim, move resolver)
+}
+
+priv fn sp_generate_feature(
+    srv: ServerState,
+    pack: xb_worldgen.FeatureDataPack,
+    idx: u32,
+    p: xb_math.BlockPos,
+    dim: xb_survival.SurvivalDim,
+    move resolver: xb_worldgen.BlockStateResolver,
+) -> Result<xb_worldgen.Region3x3, str> {
+    if !sp_in_world(srv, p) { return .Err("That position is out of this world") }
+    if !sp_loaded_box(srv, p.offset(-16, 0, -16), 32, 32) { return .Err("That position is not loaded") }
+    let center = p.chunk_pos()
+    let chunks: Vec<xb_world_core.ChunkColumn> = Vec.with_capacity(9)
+    for z in (center.z - 1)..=(center.z + 1) {
+        for x in (center.x - 1)..=(center.x + 1) {
+            let .Some(col) = srv.world.get_chunk_view(xb_math.ChunkPos.new(x, z)) else { return .Err("That position is not loaded") }
+            chunks.push(clone_chunk_column(col))
+        }
+    }
+    let kind = ml_gen_dim_kind(managed_env(srv, dim))
+    let volume = xb_worldgen.Region3x3.from_chunks(center.x, center.z, move chunks, kind, move resolver)
+    let seed = srv.level_dat.seed
+    let rng = xb_rng.WorldgenRandom.new(xb_rng.RandomSource.xoroshiro(seed ^ srv.tick.cast_signed()))
+    if !xb_worldgen.execute_configured_feature(pack, idx, mut volume, p, mut rng, seed, 0)
+        || volume.modified_blocks == 0 || volume.out_of_region_writes != 0 {
+        return .Err("Failed to place feature")
+    }
+    .Ok(move volume)
+}
+
+// Generate against snapshots first. A failed feature never leaks partial writes;
+// commit only differences through the same live lighting/BE path as templates.
+priv fn sp_feature(
+    mut srv: ServerState,
+    id: str,
+    json: str,
+    p: xb_math.BlockPos,
+    dim: xb_survival.SurvivalDim,
+) -> Result<str, str> needs { std.sys.Fs, xb_net.NetTransport } {
+    let volume = match sp_build_feature(srv, id, json, p, dim) {
+        .Err(reason) => return .Err(reason),
+        .Ok(r) => move r,
+    }
+    let loaded: Set<i64> = Set.new()
+    let dirty: Set<i64> = Set.new()
+    let seed = srv.level_dat.seed
+    for slot in 0..volume.chunks.len() {
+        if (volume.modified_mask & (1u16 << slot.to_u16())) == 0u16 { continue }
+        let col = volume.chunks[slot]
+        let _ = loaded.insert(col.pos.pack_long())
+        let changes: Vec<(xb_math.BlockPos, u32)> = []
+        if srv.world.get_chunk_view(col.pos) is .Some(old) {
+            for si in 0..col.sections.len() {
+                let next = col.sections[si]
+                let prev = old.sections[si]
+                if next.non_empty_block_count == 0 && prev.non_empty_block_count == 0 { continue }
+                for i in 0u64..4096u64 {
+                    let x = i & 15u64
+                    let z = (i >> 4) & 15u64
+                    let y = i >> 8
+                    let state = next.get_block(x, y, z)
+                    if state == prev.get_block(x, y, z) { continue }
+                    let at = xb_math.BlockPos.new(col.pos.x * 16 + x.to_i32(), col.min_y + si.to_i32() * 16 + y.to_i32(), col.pos.z * 16 + z.to_i32())
+                    changes.push((at, state))
+                }
+            }
+        }
+        for i in 0..changes.len() {
+            let (at, state) = changes[i]
+            let name = s6_block_name_for_state(srv, state)
+            let _ = sp_set_single_block(mut srv, dim, at, state, name, .None, seed, mut loaded, mut dirty)
+        }
+        for i in 0..col.generated_entities.len() {
+            let entity = col.generated_entities[i]
+            let name = s6_block_name_for_state(srv, srv.world.get_block(entity.pos))
+            let _ = sp_apply_block_entity_nbt(mut srv, entity.pos, name, entity.tag, seed)
+        }
+    }
+    if dirty.is_empty() { return .Err("Failed to place feature") }
+    sp_flush_dirty_chunks(mut srv, dirty)
+    if id.is_empty() { return .Ok("Placed feature at ${p.x}, ${p.y}, ${p.z}") }
+    .Ok("Placed \"$id\" at ${p.x}, ${p.y}, ${p.z}")
+}

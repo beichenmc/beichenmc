@@ -1,0 +1,123 @@
+namespace xb_light
+
+priv const SPARSE_AIR: u32 = 0u32
+priv const SPARSE_STONE: u32 = 1u32
+priv const SPARSE_TORCH: u32 = 5u32
+
+priv fn sparse_opacity() -> LightOpacityTable {
+    let tbl = LightOpacityTable.default_flat()
+    tbl.set_state_props(SPARSE_STONE, 0u8, 15u8, false)
+    tbl.set_state_props(SPARSE_TORCH, 14u8, 0u8, true)
+    tbl
+}
+
+priv fn sparse_set_and_update(
+    mut world: xb_world_core.WorldMap,
+    mut eng: LightEngine,
+    pos: xb_math.BlockPos,
+    new_state: u32,
+) {
+    let old = world.set_block(pos, new_state)
+    eng.on_block_changed(world, pos, old, new_state)
+    let _ = eng.run_updates(world)
+}
+
+priv fn sparse_read_level(eng: LightEngine, layer: u8, key: i64, idx: u64) -> i32 {
+    match slot_read(eng, layer, key, idx) {
+        .Some(v) => v.to_i32(),
+        .None => -1i32,
+    }
+}
+
+test "sparse slot writes update live and deferred keys in place" {
+    let eng = LightEngine.new(0, 2, true, sparse_opacity())
+    let live_a = sec_node(0, 0, 0)
+    let live_b = sec_node(0, 1, 0)
+    let def_key = sec_node(1, 0, 0)
+
+    eng.slot_block.insert(live_a, layer_empty())
+    eng.slot_block.insert(live_b, layer_filled(3u8))
+    eng.b_deferred.insert(def_key, layer_empty())
+    eng.slot_sky.insert(live_a, layer_empty())
+    eng.s_deferred.insert(def_key, layer_empty())
+
+    let idx_a = 17u64
+    let idx_b = 300u64
+    let idx_d = 42u64
+    assert slot_write(mut eng, LAYER_BLOCK, live_a, idx_a, 9u8)
+    assert slot_write(mut eng, LAYER_BLOCK, live_b, idx_b, 11u8)
+    assert slot_write(mut eng, LAYER_BLOCK, def_key, idx_d, 7u8)
+    assert slot_write(mut eng, LAYER_SKY, live_a, idx_a, 5u8)
+    assert slot_write(mut eng, LAYER_SKY, def_key, idx_d, 13u8)
+
+    assert eng.slot_block.len() == 2u64
+    assert eng.b_deferred.len() == 1u64
+    assert eng.slot_sky.len() == 1u64
+    assert eng.s_deferred.len() == 1u64
+    assert sparse_read_level(eng, LAYER_BLOCK, live_a, idx_a) == 9i32
+    assert sparse_read_level(eng, LAYER_BLOCK, live_a, idx_b) == 0i32
+    assert sparse_read_level(eng, LAYER_BLOCK, live_b, idx_b) == 11i32
+    assert sparse_read_level(eng, LAYER_BLOCK, live_b, idx_a) == 3i32
+    assert sparse_read_level(eng, LAYER_BLOCK, def_key, idx_d) == 7i32
+    assert sparse_read_level(eng, LAYER_SKY, live_a, idx_a) == 5i32
+    assert sparse_read_level(eng, LAYER_SKY, def_key, idx_d) == 13i32
+
+    // Same-value writes stay in place and missing keys never allocate map entries.
+    assert slot_write(mut eng, LAYER_BLOCK, live_a, idx_a, 9u8)
+    assert sparse_read_level(eng, LAYER_BLOCK, live_a, idx_a) == 9i32
+    assert eng.slot_block.len() == 2u64
+    let missing = sec_node(2, 0, 0)
+    assert !slot_write(mut eng, LAYER_BLOCK, missing, 1u64, 4u8)
+    assert !slot_write(mut eng, LAYER_SKY, missing, 1u64, 4u8)
+    assert eng.slot_block.len() == 2u64
+    assert eng.slot_sky.len() == 1u64
+    assert eng.s_deferred.len() == 1u64
+    assert slot_read(eng, LAYER_BLOCK, missing, 1u64).is_none()
+
+    // Live slot entries outrank deferred entries for the same section key.
+    let both = sec_node(3, 0, 0)
+    eng.slot_sky.insert(both, layer_empty())
+    eng.s_deferred.insert(both, layer_filled(2u8))
+    let idx_both = 8u64
+    assert slot_write(mut eng, LAYER_SKY, both, idx_both, 9u8)
+    assert sparse_read_level(eng, LAYER_SKY, both, idx_both) == 9i32
+    let .Some(def_l) = eng.s_deferred.get_view(both) else {
+        assert false
+        return
+    }
+    assert layer_get(def_l, idx_both) == 2u8
+    assert layer_get(def_l, idx_both + 1u64) == 2u8
+}
+
+test "neighbor section propagation preserves sparse nibble results" {
+    let world = xb_world_core.WorldMap.new()
+    let cp = xb_math.ChunkPos.new(0, 0)
+    let _ = world.get_or_generate_void(cp, 0, 2, 1u32)
+    let eng = LightEngine.new(0, 2, true, sparse_opacity())
+    eng.init_chunk(world, cp)
+    assert eng.sky_light_at(xb_math.BlockPos.new(8, 15, 8)) == 15u8
+    assert eng.sky_light_at(xb_math.BlockPos.new(8, 16, 8)) == 15u8
+    let _ = eng.take_dirty_chunks()
+
+    sparse_set_and_update(mut world, mut eng, xb_math.BlockPos.new(8, 15, 8), SPARSE_TORCH)
+    assert eng.block_light_at(xb_math.BlockPos.new(8, 15, 8)) == 14u8
+    assert eng.block_light_at(xb_math.BlockPos.new(8, 16, 8)) == 13u8
+    assert eng.block_light_at(xb_math.BlockPos.new(8, 17, 8)) == 12u8
+    let dirty = eng.take_dirty_chunks()
+    assert dirty.len() == 1u64
+    assert dirty[0].pos == cp
+    assert (dirty[0].block_mask & (1u64 << 1u64)) != 0u64
+    assert (dirty[0].block_mask & (1u64 << 2u64)) != 0u64
+    assert eng.take_dirty_chunks().len() == 0u64
+
+    sparse_set_and_update(mut world, mut eng, xb_math.BlockPos.new(8, 15, 8), SPARSE_AIR)
+    assert eng.block_light_at(xb_math.BlockPos.new(8, 15, 8)) == 0u8
+    assert eng.block_light_at(xb_math.BlockPos.new(8, 16, 8)) == 0u8
+    assert eng.sky_light_at(xb_math.BlockPos.new(8, 16, 8)) == 15u8
+
+    sparse_set_and_update(mut world, mut eng, xb_math.BlockPos.new(8, 15, 8), SPARSE_STONE)
+    assert eng.sky_light_at(xb_math.BlockPos.new(8, 15, 8)) == 0u8
+    assert eng.sky_light_at(xb_math.BlockPos.new(8, 16, 8)) == 15u8
+    sparse_set_and_update(mut world, mut eng, xb_math.BlockPos.new(8, 15, 8), SPARSE_AIR)
+    assert eng.sky_light_at(xb_math.BlockPos.new(8, 15, 8)) == 15u8
+}

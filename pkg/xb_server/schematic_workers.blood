@@ -1,0 +1,457 @@
+/// Bounded async two-pass schematic worker pool bridging main-thread
+/// `xb_server.TemplateJobs` (via a `std.hot` box handle) to a scoped
+/// `std.tasks.Tasks` worker task executing pure `decode_template` and
+/// `bake_schematic_input` without touching `ServerState` or filesystem APIs.
+namespace xb_server
+
+pub const SCHEMATIC_JOB_QUEUE_CAP: u64 = 16u64
+pub const SCHEMATIC_RESULT_QUEUE_CAP: u64 = 32u64
+pub const SCHEMATIC_MAX_INFLIGHT: u64 = 16u64
+pub const SCHEMATIC_WORKER_BATCH_MAX: u64 = 8u64
+priv const SCHEMATIC_POLL_TIMEOUT_NS: u64 = 5_000_000u64
+
+/// Non-blocking enqueue status returned alongside any rejected job.
+@derive(Copy, Eq, Show)
+pub enum SchematicSendStatus {
+    Accepted
+    Full
+    Closed
+    NoPool
+}
+
+/// Owned schematic decode request moved onto the worker pool.
+pub struct SchematicDecodeJob {
+    pub job_id: u64,
+    pub owner: str,
+    pub owner_epoch: u64,
+    pub world: str,
+    pub dim_code: u8,
+    pub world_key: str,
+    pub id: str,
+    pub relative_path: str,
+    pub base_y: i32,
+    pub bake_gen: u64,
+    pub raw_bytes: Vec<u8>,
+}
+
+/// Owned schematic decode result returned from the worker pool.
+pub struct SchematicDecodeResult {
+    pub job_id: u64,
+    pub owner: str,
+    pub owner_epoch: u64,
+    pub world: str,
+    pub dim_code: u8,
+    pub world_key: str,
+    pub id: str,
+    pub relative_path: str,
+    pub base_y: i32,
+    pub bake_gen: u64,
+    pub decoded: Result<TemplateSource, str>,
+}
+
+/// Owned second-pass bake request with immutable registry snapshot input.
+pub struct SchematicBakeJob {
+    pub job_id: u64,
+    pub input: SchematicBakeInput,
+}
+
+/// Owned second-pass prepared template result returned from the worker pool.
+pub struct SchematicBakeResult {
+    pub job_id: u64,
+    pub baked: Result<PreparedTemplate, str>,
+}
+
+/// Owned worker queue request variants.
+pub enum SchematicJobRequest {
+    Decode(SchematicDecodeJob)
+    Bake(SchematicBakeJob)
+}
+
+/// Owned worker queue response variants.
+pub enum SchematicJobResponse {
+    Decoded(SchematicDecodeResult)
+    Baked(SchematicBakeResult)
+}
+
+priv struct SchematicWorkSlot {
+    job: SchematicJobRequest,
+    result: Option<SchematicJobResponse>,
+}
+
+priv struct SchematicQueuePair {
+    input: std.sync.Channel<SchematicJobRequest>,
+    output: std.sync.Channel<SchematicJobResponse>,
+    stop_flag: std.sync.WaitFlag,
+}
+
+priv struct SchematicPoolBox {
+    queues: std.sync.Shared<SchematicQueuePair>,
+}
+
+/// Linear owner of the bounded schematic decode/bake request and response queues.
+/// Pass to a scoped `fork { pool.run() }`, call `pool.close()` to stop,
+/// join the task, then call `SchematicPool.release(move pool, key)`.
+pub struct SchematicPool {
+    priv queues: std.sync.Shared<SchematicQueuePair>,
+}
+
+priv fn make_empty_schematic_job() -> SchematicDecodeJob {
+    SchematicDecodeJob {
+        job_id: 0u64,
+        owner: "",
+        owner_epoch: 0u64,
+        world: "",
+        dim_code: 0u8,
+        world_key: "",
+        id: "",
+        relative_path: "",
+        base_y: 0,
+        bake_gen: 0u64,
+        raw_bytes: [],
+    }
+}
+
+priv fn make_empty_schematic_request() -> SchematicJobRequest {
+    .Decode(make_empty_schematic_job())
+}
+
+priv fn release_schematic_queue_pair(move q: SchematicQueuePair) {
+    match move q {
+        SchematicQueuePair { input, output, stop_flag } => {
+            std.sync.Channel.release(move input)
+            std.sync.Channel.release(move output)
+            std.sync.WaitFlag.close(move stop_flag)
+        },
+    }
+}
+
+priv fn release_schematic_queues(move queues: std.sync.Shared<SchematicQueuePair>) {
+    std.sync.Shared.release_with(move queues, { move q => release_schematic_queue_pair(move q) })
+}
+
+priv fn release_schematic_pool_box(move b: SchematicPoolBox) {
+    match move b {
+        SchematicPoolBox { queues } => release_schematic_queues(move queues),
+    }
+}
+
+priv fn take_schematic_queues(key: u64) -> Option<std.sync.Shared<SchematicQueuePair>> {
+    if key == 0u64 {
+        return .None
+    }
+    std.hot.try_with_box<SchematicPoolBox, std.sync.Shared<SchematicQueuePair>>(key) { b =>
+        b.queues.share()
+    }
+}
+
+priv fn close_schematic_input(queues: std.sync.Shared<SchematicQueuePair>) {
+    std.sync.Shared.with(queues) { q =>
+        std.sync.Channel.close(q.input)
+        std.sync.WaitFlag.notify_all(q.stop_flag)
+    }
+}
+
+priv fn close_schematic_output(queues: std.sync.Shared<SchematicQueuePair>) {
+    std.sync.Shared.with(queues) { q =>
+        std.sync.Channel.close(q.output)
+    }
+}
+
+priv fn recv_first_schematic_job(queues: std.sync.Shared<SchematicQueuePair>) -> Option<SchematicJobRequest> {
+    std.sync.Shared.with(queues) { q =>
+        try {
+            let job = q.input.recv()?
+            if std.sync.WaitFlag.is_set(q.stop_flag) {
+                .None
+            } else {
+                .Some(move job)
+            }
+        } catch {
+            std.sync.ChannelClosed { .. } => .None,
+        }
+    }
+}
+
+priv fn try_recv_schematic_job(queues: std.sync.Shared<SchematicQueuePair>) -> Option<SchematicJobRequest> {
+    std.sync.Shared.with(queues) { q =>
+        if std.sync.WaitFlag.is_set(q.stop_flag) {
+            return .None
+        }
+        let r = q.input.try_recv()
+        match move r {
+            .Ok(job) => .Some(move job),
+            .Err(_) => .None,
+        }
+    }
+}
+
+priv fn send_schematic_result(
+    queues: std.sync.Shared<SchematicQueuePair>,
+    move res: SchematicJobResponse,
+) -> bool {
+    let slot: Option<SchematicJobResponse> = .Some(move res)
+    loop {
+        let state: u8 = std.sync.Shared.with(queues) { q =>
+            if std.sync.WaitFlag.is_set(q.stop_flag) || std.sync.Channel.is_closed(q.output) {
+                2u8
+            } else {
+                let taken = std.mem.replace(mut slot, .None)
+                match move taken {
+                    .Some(item) => {
+                        let sr = std.sync.Channel.try_send(q.output, move item)
+                        match move sr {
+                            .Ok(()) => 1u8,
+                            .Err(err) => match move err {
+                                .Full { item: back } => {
+                                    slot = .Some(move back)
+                                    0u8
+                                },
+                                .Closed { item: _ } => 2u8,
+                            },
+                        }
+                    },
+                    .None => 2u8,
+                }
+            }
+        }
+        if state == 1u8 {
+            return true
+        }
+        if state == 2u8 {
+            return false
+        }
+        let stopped = std.sync.Shared.with(queues) { q =>
+            std.sync.WaitFlag.wait_timeout(q.stop_flag, SCHEMATIC_POLL_TIMEOUT_NS)
+                || std.sync.Channel.is_closed(q.output)
+        }
+        if stopped {
+            return false
+        }
+    }
+}
+
+priv fn process_schematic_chunk(mut chunk: [SchematicWorkSlot]) {
+    let clen = chunk.len()
+    for i in 0u64..clen {
+        let req = std.mem.replace(mut chunk[i].job, make_empty_schematic_request())
+        match move req {
+            .Decode(job) => {
+                let decoded = decode_template(job.raw_bytes.view_of())
+                // `job` (including `raw_bytes`) drops here on the worker thread.
+                chunk[i].result = .Some(.Decoded(SchematicDecodeResult {
+                    job_id: job.job_id,
+                    owner: move job.owner,
+                    owner_epoch: job.owner_epoch,
+                    world: move job.world,
+                    dim_code: job.dim_code,
+                    world_key: move job.world_key,
+                    id: move job.id,
+                    relative_path: move job.relative_path,
+                    base_y: job.base_y,
+                    bake_gen: job.bake_gen,
+                    decoded: move decoded,
+                }))
+            },
+            .Bake(job) => {
+                let job_id = job.job_id
+                let baked = bake_schematic_input(move job.input)
+                // The opaque guard and input payload drop here on the worker thread.
+                chunk[i].result = .Some(.Baked(SchematicBakeResult {
+                    job_id,
+                    baked: move baked,
+                }))
+            },
+        }
+    }
+}
+
+priv fn schematic_par_chunk_len(count: u64, workers: u64) -> u64 {
+    let target_chunks = workers * 2u64
+    if count <= target_chunks {
+        1u64
+    } else {
+        (count + target_chunks - 1u64) / target_chunks
+    }
+}
+
+/// Creates a bounded schematic decode and bake worker pool.
+pub fn SchematicPool.new() -> SchematicPool {
+    let input: std.sync.Channel<SchematicJobRequest> = std.sync.Channel.new(SCHEMATIC_JOB_QUEUE_CAP)
+    let output: std.sync.Channel<SchematicJobResponse> = std.sync.Channel.new(SCHEMATIC_RESULT_QUEUE_CAP)
+    let stop_flag = std.sync.WaitFlag.new()
+    let pair = SchematicQueuePair {
+        input: move input,
+        output: move output,
+        stop_flag: move stop_flag,
+    }
+    SchematicPool {
+        queues: std.sync.Shared.new<SchematicQueuePair>(move pair),
+    }
+}
+
+/// Boxes a shared handle to the pool queues in `std.hot` for main-thread use.
+/// Returns `0u64` if boxing fails. Pair every nonzero key with `SchematicPool.release`.
+pub fn SchematicPool.attach(pool: SchematicPool) -> u64 {
+    let box_val = SchematicPoolBox { queues: pool.queues.share() }
+    let res = std.hot.try_box_new<SchematicPoolBox>(move box_val)
+    match move res {
+        .Ok(key) => key,
+        .Err(back) => {
+            release_schematic_pool_box(move back)
+            0u64
+        },
+    }
+}
+
+/// Closes the input channel and sets the stop flag so the worker wakes and exits cleanly.
+pub fn SchematicPool.close(pool: SchematicPool) {
+    close_schematic_input(pool.queues)
+}
+
+/// Releases both the `std.hot` box handle (when nonzero) and the pool's own handle.
+/// Call only after the scoped worker running `pool.run()` has joined.
+pub fn SchematicPool.release(move pool: SchematicPool, key: u64) {
+    if key != 0u64 {
+        match move std.hot.try_box_into_inner<SchematicPoolBox>(key) {
+            .Some(b) => release_schematic_pool_box(move b),
+            .None => (),
+        }
+    }
+    match move pool {
+        SchematicPool { queues } => release_schematic_queues(move queues),
+    }
+}
+
+/// Worker loop for a scoped `fork { pool.run() }`.
+/// Blocks on `input.recv()` when idle and parallelizes batches with `std.tasks.par_for_chunks_mut`.
+pub fn SchematicPool.run(pool: SchematicPool) -> () needs { std.tasks.Tasks } {
+    run_schematic_pool(pool.queues)
+}
+
+priv fn run_schematic_pool(queues: std.sync.Shared<SchematicQueuePair>) -> () needs { std.tasks.Tasks } {
+    let slots: Vec<SchematicWorkSlot> = Vec.with_capacity(SCHEMATIC_WORKER_BATCH_MAX)
+    loop {
+        let .Some(first) = recv_first_schematic_job(queues) else { break }
+        let workers = std.tasks.Tasks.width()
+        let batch_cap = if workers <= 1u64 {
+            1u64
+        } else if workers > SCHEMATIC_WORKER_BATCH_MAX {
+            SCHEMATIC_WORKER_BATCH_MAX
+        } else {
+            workers
+        }
+        slots.clear()
+        slots.push(SchematicWorkSlot { job: move first, result: .None })
+        loop {
+            if slots.len() >= batch_cap {
+                break
+            }
+            let .Some(next) = try_recv_schematic_job(queues) else { break }
+            slots.push(SchematicWorkSlot { job: move next, result: .None })
+        }
+        let blen = slots.len()
+        if workers <= 1u64 || blen < 2u64 {
+            let sm = slots.items.slice_mut(0u64, blen)
+            process_schematic_chunk(mut sm)
+        } else {
+            let clen = schematic_par_chunk_len(blen, workers)
+            let sm = slots.items.slice_mut(0u64, blen)
+            std.tasks.par_for_chunks_mut(mut sm, clen) { _idx: u64, mut chunk: [SchematicWorkSlot] =>
+                process_schematic_chunk(mut chunk)
+            }
+        }
+        let sm_out = slots.items.slice_mut(0u64, blen)
+        let send_ok = true
+        for i in 0u64..blen {
+            let taken = std.mem.replace(mut sm_out[i].result, .None)
+            if taken is .Some(res) {
+                if !send_schematic_result(queues, move res) {
+                    send_ok = false
+                    break
+                }
+            }
+        }
+        slots.clear()
+        if !send_ok {
+            break
+        }
+    }
+    close_schematic_output(queues)
+}
+
+/// Non-blocking main-thread enqueue returning ownership of `job` on any rejection.
+pub fn schematic_pool_try_send(
+    key: u64,
+    move job: SchematicJobRequest,
+) -> (SchematicSendStatus, Option<SchematicJobRequest>) {
+    if key == 0u64 {
+        return (.NoPool, .Some(move job))
+    }
+    let queues = match move take_schematic_queues(key) {
+        .Some(q) => move q,
+        .None => return (.NoPool, .Some(move job)),
+    }
+    let slot: Option<SchematicJobRequest> = .Some(move job)
+    let out: (SchematicSendStatus, Option<SchematicJobRequest>) = std.sync.Shared.with(queues) { q =>
+        if std.sync.WaitFlag.is_set(q.stop_flag)
+            || std.sync.Channel.is_closed(q.input)
+            || std.sync.Channel.is_closed(q.output)
+        {
+            let back = std.mem.replace(mut slot, .None)
+            (.Closed, move back)
+        } else {
+            let taken = std.mem.replace(mut slot, .None)
+            match move taken {
+                .Some(item) => {
+                    let sr = std.sync.Channel.try_send(q.input, move item)
+                    match move sr {
+                        .Ok(()) => (.Accepted, .None),
+                        .Err(err) => match move err {
+                            .Full { item: back } => (.Full, .Some(move back)),
+                            .Closed { item: back } => (.Closed, .Some(move back)),
+                        },
+                    }
+                },
+                .None => (.NoPool, .None),
+            }
+        }
+    }
+    release_schematic_queues(move queues)
+    out
+}
+
+/// Non-blocking main-thread drain of the next schematic decode or bake result.
+pub fn schematic_pool_try_recv(key: u64) -> Option<SchematicJobResponse> {
+    if key == 0u64 {
+        return .None
+    }
+    let queues = match move take_schematic_queues(key) {
+        .Some(q) => move q,
+        .None => return .None,
+    }
+    let out: Option<SchematicJobResponse> = std.sync.Shared.with(queues) { q =>
+        let r = q.output.try_recv()
+        match move r {
+            .Ok(res) => .Some(move res),
+            .Err(_) => .None,
+        }
+    }
+    release_schematic_queues(move queues)
+    out
+}
+
+/// Returns `true` when the attached pool is stopped, closed, or no longer exists.
+pub fn schematic_pool_is_closed(key: u64) -> bool {
+    if key == 0u64 {
+        return true
+    }
+    let queues = match move take_schematic_queues(key) {
+        .Some(q) => move q,
+        .None => return true,
+    }
+    let closed = std.sync.Shared.with(queues) { q =>
+        std.sync.WaitFlag.is_set(q.stop_flag) || std.sync.Channel.is_closed(q.output)
+    }
+    release_schematic_queues(move queues)
+    closed
+}

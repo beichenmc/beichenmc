@@ -1,0 +1,128 @@
+/// Atomic local JSON persistence and restart loading for `ModerationStore`.
+/// Never clears `store.dirty` until `write_atomic` succeeds, skips serialization
+/// and disk I/O when clean, and keeps diagnostics path-only (no store contents).
+namespace xb_proxy_core
+
+priv fn mod_disk_exists(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn is_json_object_text(text: str) -> bool {
+    let p = std.json.Pull.new(std.bytes.of_str(text).view_of())
+    try {
+        p.enter_object()?
+        loop {
+            let key_opt = p.next_field_key()?
+            let .Some(_) = key_opt else { break }
+            p.skip_value()?
+        }
+        true
+    } catch {
+        std.json.Bad { .. } => false,
+    }
+}
+
+/// Atomically writes a bounded non-empty JSON payload to `path`.
+/// Returns `.Ok(false)` quietly when `path` is empty, `.Ok(true)` once the
+/// atomic rename succeeds, or `.Err(msg)` with a path-only diagnostic.
+pub fn write_moderation_json_atomic(path: str, json: str) -> Result<bool, str> needs { std.sys.Fs } {
+    if path.trim().is_empty() {
+        return .Ok(false)
+    }
+    if path.ends_with("/") {
+        return .Err("error: invalid moderation store path")
+    }
+    if json.is_empty() || json.len() > xb_proxy_addons.MAX_PUNISHMENTS_BYTES {
+        return .Err("error: moderation store payload out of bounds for $path")
+    }
+    let dir = parent_dir(path)
+    if dir.len() > 0u64 && dir != "." && dir != "/" {
+        let _ = try {
+            std.sys.Fs.make_dir_all(dir)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+    }
+    let bytes = std.bytes.of_str(json)
+    try {
+        std.sys.Fs.write_atomic(path, bytes.view_of())?
+        .Ok(true)
+    } catch {
+        std.sys.IoError { .. } => .Err("error: failed to write moderation store $path"),
+    }
+}
+
+/// Flushes `store` atomically only when `store.dirty` is true, clearing `dirty`
+/// solely after `write_atomic` succeeds so failed writes are never lost.
+pub fn flush_moderation_store(mut store: xb_proxy_addons.ModerationStore, path: str) -> Result<bool, str> needs { std.sys.Fs } {
+    if !store.dirty {
+        return .Ok(false)
+    }
+    if path.trim().is_empty() {
+        return .Ok(false)
+    }
+    let json = store.to_json()
+    let wrote = write_moderation_json_atomic(path, json)?
+    if wrote {
+        store.dirty = false
+    }
+    .Ok(wrote)
+}
+
+/// Flushes `store` with stderr reporting on write error. Returns `true` when
+/// the store is clean after the call (either already clean or newly persisted).
+pub fn persist_moderation_store(mut store: xb_proxy_addons.ModerationStore, path: str) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    match flush_moderation_store(mut store, path) {
+        .Ok(_) => !store.dirty,
+        .Err(msg) => {
+            std.sys.Stdio.eprintln(msg)
+            false
+        },
+    }
+}
+
+/// Loads `ModerationStore` from `path`, rebuilding active in-memory indexes.
+/// Missing or empty files return a clean empty store without error; unreadable,
+/// oversized, or malformed files return a clean empty store plus a path-only
+/// diagnostic (without overwriting the file on disk).
+pub fn load_moderation_store_checked(enabled: bool, path: str) -> (xb_proxy_addons.ModerationStore, str) needs { std.sys.Fs } {
+    if path.trim().is_empty() || !mod_disk_exists(path) {
+        return (xb_proxy_addons.ModerationStore.new(enabled), "")
+    }
+    let text_opt: Option<str> = try {
+        .Some(std.sys.Fs.read_text(path)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+    let .Some(text) = text_opt else {
+        return (xb_proxy_addons.ModerationStore.new(enabled), "error: failed to read moderation store $path")
+    }
+    if text.len() > xb_proxy_addons.MAX_PUNISHMENTS_BYTES {
+        return (
+            xb_proxy_addons.ModerationStore.new(enabled),
+            "error: moderation store exceeds maximum size (${xb_proxy_addons.MAX_PUNISHMENTS_BYTES} bytes): $path",
+        )
+    }
+    if text.trim().is_empty() {
+        return (xb_proxy_addons.ModerationStore.new(enabled), "")
+    }
+    if !is_json_object_text(text) {
+        return (xb_proxy_addons.ModerationStore.new(enabled), "error: malformed moderation store $path")
+    }
+    (xb_proxy_addons.ModerationStore.from_json(enabled, text), "")
+}
+
+/// Loads `ModerationStore` from `path`, logging any path-only load error to stderr.
+pub fn load_moderation_store(enabled: bool, path: str) -> xb_proxy_addons.ModerationStore needs { std.sys.Fs, std.sys.Stdio } {
+    let (store, err) = load_moderation_store_checked(enabled, path)
+    if !err.is_empty() {
+        std.sys.Stdio.eprintln(err)
+    }
+    store
+}

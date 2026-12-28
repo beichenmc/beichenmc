@@ -1,0 +1,1060 @@
+/// Wire-tree projection from `xb_commands.OcmTree` to MC 26.4 `ClientboundCommandsPacket`,
+/// preserving numeric/time bounds, typed suggestion providers, `minecraft:context_key_set`
+/// ids, selector/string modes, redirects, restricted flags, and real runtime ops roots/aliases.
+namespace xb_server
+
+priv fn cwt_str_bytes(s: str) -> Vec<u8> {
+    let w = xb_proto.PacketWriter.with_capacity(s.len() + 5u64)
+    w.write_str(s)
+    xb_proto.PacketWriter.into_vec(move w)
+}
+
+priv fn cwt_varint_bytes(v: i32) -> Vec<u8> {
+    let w = xb_proto.PacketWriter.with_capacity(5u64)
+    w.write_varint(v)
+    xb_proto.PacketWriter.into_vec(move w)
+}
+
+priv fn cwt_int_props(has_min: bool, min_v: i32, has_max: bool, max_v: i32) -> Vec<u8> {
+    let w = xb_proto.PacketWriter.with_capacity(9u64)
+    let flags: u8 = (if has_min { 1u8 } else { 0u8 }) | (if has_max { 2u8 } else { 0u8 })
+    w.write_u8(flags)
+    if has_min {
+        w.write_i32_be(min_v)
+    }
+    if has_max {
+        w.write_i32_be(max_v)
+    }
+    xb_proto.PacketWriter.into_vec(move w)
+}
+
+priv fn cwt_long_props(has_min: bool, min_v: i64, has_max: bool, max_v: i64) -> Vec<u8> {
+    let w = xb_proto.PacketWriter.with_capacity(17u64)
+    let flags: u8 = (if has_min { 1u8 } else { 0u8 }) | (if has_max { 2u8 } else { 0u8 })
+    w.write_u8(flags)
+    if has_min {
+        w.write_i64_be(min_v)
+    }
+    if has_max {
+        w.write_i64_be(max_v)
+    }
+    xb_proto.PacketWriter.into_vec(move w)
+}
+
+priv fn cwt_float_props(has_min: bool, min_v: f32, has_max: bool, max_v: f32) -> Vec<u8> {
+    let w = xb_proto.PacketWriter.with_capacity(9u64)
+    let flags: u8 = (if has_min { 1u8 } else { 0u8 }) | (if has_max { 2u8 } else { 0u8 })
+    w.write_u8(flags)
+    if has_min {
+        w.write_f32_be(min_v)
+    }
+    if has_max {
+        w.write_f32_be(max_v)
+    }
+    xb_proto.PacketWriter.into_vec(move w)
+}
+
+priv fn cwt_double_props(has_min: bool, min_v: f64, has_max: bool, max_v: f64) -> Vec<u8> {
+    let w = xb_proto.PacketWriter.with_capacity(17u64)
+    let flags: u8 = (if has_min { 1u8 } else { 0u8 }) | (if has_max { 2u8 } else { 0u8 })
+    w.write_u8(flags)
+    if has_min {
+        w.write_f64_be(min_v)
+    }
+    if has_max {
+        w.write_f64_be(max_v)
+    }
+    xb_proto.PacketWriter.into_vec(move w)
+}
+
+priv fn cwt_clamp_i32(v: i64) -> i32 {
+    if v < -2147483648i64 {
+        -2147483648i32
+    } else if v > 2147483647i64 {
+        2147483647i32
+    } else {
+        v.to_i32()
+    }
+}
+
+priv fn cwt_normalize_registry(reg: str) -> str {
+    if reg == "minecraft:clock" {
+        "minecraft:world_clock"
+    } else {
+        xb_api.own_str(reg)
+    }
+}
+
+priv fn cwt_parent_name(graph: [xb_commands.OcmWireNode], idx: u64) -> str {
+    let p = graph[idx].parent
+    if p < 0 || p.to_u64() >= graph.len() {
+        return ""
+    }
+    xb_api.own_str(graph[p.to_u64()].name)
+}
+
+priv fn cwt_node_path(graph: [xb_commands.OcmWireNode], idx: u64) -> str {
+    let rev: Vec<str> = []
+    let cur: i32 = idx.to_i32()
+    let guard: u64 = 0u64
+    while cur > 0 && cur.to_u64() < graph.len() && guard < 32u64 {
+        let cu = cur.to_u64()
+        rev.push(xb_api.own_str(graph[cu].name))
+        cur = graph[cu].parent
+        guard += 1u64
+    }
+    let out = std.text.Builder.with_capacity(64u64)
+    let i = rev.len()
+    while i > 0u64 {
+        i -= 1u64
+        if out.len() > 0u64 {
+            out.push_str("/")
+        }
+        out.push_str(rev[i])
+    }
+    out.finish()
+}
+
+/// Resolves the `minecraft:context_key_set` protocol id for compute provider arguments
+/// from the enclosing grammar branch (`default` = 6, `block/computePos` = 7, `entity/computeTarget` = 8).
+priv fn cwt_compute_ctx_id(graph: [xb_commands.OcmWireNode], idx: u64) -> i32 {
+    let p = graph[idx].parent
+    if p < 0 || p.to_u64() >= graph.len() {
+        return 6
+    }
+    let gp = graph[p.to_u64()].parent
+    if gp < 0 || gp.to_u64() >= graph.len() {
+        return 6
+    }
+    let gname = graph[gp.to_u64()].name
+    if gname == "computePos" {
+        return 7
+    }
+    if gname == "computeTarget" {
+        return 8
+    }
+    if gname == "default" {
+        return 6
+    }
+    let ggp = graph[gp.to_u64()].parent
+    if ggp >= 0 && ggp.to_u64() < graph.len() {
+        let ggname = graph[ggp.to_u64()].name
+        if ggname == "block" {
+            return 7
+        }
+        if ggname == "entity" {
+            return 8
+        }
+    }
+    6
+}
+
+/// Resolves MC 26.4.1 parser registry id and exact serialized property bytes for an `OcmWireNode`.
+priv fn cwt_ocm_arg_info(
+    graph: [xb_commands.OcmWireNode],
+    idx: u64,
+    wn: view xb_commands.OcmWireNode,
+) -> (i32, Vec<u8>) {
+    let t = wn.arg_type
+    if t == "brigadier:bool" || t == "minecraft:bool" {
+        return (xb_proto.command_argument_type_id("minecraft:bool"), [])
+    }
+    if t == "brigadier:integer" || t == "minecraft:integer" {
+        return (
+            xb_proto.command_argument_type_id("minecraft:integer"),
+            cwt_int_props(wn.has_min_i32, cwt_clamp_i32(wn.min_i32), wn.has_max_i32, cwt_clamp_i32(wn.max_i32)),
+        )
+    }
+    if t == "brigadier:long" || t == "minecraft:long" {
+        return (
+            xb_proto.command_argument_type_id("minecraft:long"),
+            cwt_long_props(wn.has_min_i32, wn.min_i32, wn.has_max_i32, wn.max_i32),
+        )
+    }
+    if t == "brigadier:float" || t == "minecraft:float" {
+        return (
+            xb_proto.command_argument_type_id("minecraft:float"),
+            cwt_float_props(wn.has_min_f64, wn.min_f64.to_f32(), wn.has_max_f64, wn.max_f64.to_f32()),
+        )
+    }
+    if t == "brigadier:double" || t == "minecraft:double" {
+        return (
+            xb_proto.command_argument_type_id("minecraft:double"),
+            cwt_double_props(wn.has_min_f64, wn.min_f64, wn.has_max_f64, wn.max_f64),
+        )
+    }
+    if t == "minecraft:time" {
+        let min_v: i32 = if wn.has_min_i32 { cwt_clamp_i32(wn.min_i32) } else { 0i32 }
+        return (
+            xb_proto.command_argument_type_id("minecraft:time"),
+            cwt_int_props(true, min_v, false, 0i32),
+        )
+    }
+    if t == "minecraft:entities_single" {
+        return (xb_proto.command_argument_type_id("minecraft:entity"), [1u8])
+    }
+    if t == "minecraft:players" {
+        return (xb_proto.command_argument_type_id("minecraft:entity"), [2u8])
+    }
+    if t == "minecraft:player" || t == "minecraft:player_single" {
+        return (xb_proto.command_argument_type_id("minecraft:entity"), [3u8])
+    }
+    if t == "minecraft:entity" {
+        let flags: u8 = (if wn.single_result { 1u8 } else { 0u8 })
+            | (if wn.players_only { 2u8 } else { 0u8 })
+        return (xb_proto.command_argument_type_id("minecraft:entity"), [flags])
+    }
+    if t == "minecraft:score_holder_multi" {
+        return (xb_proto.command_argument_type_id("minecraft:score_holder"), [1u8])
+    }
+    if t == "minecraft:score_holder" {
+        let flags: u8 = if !wn.single_result { 1u8 } else { 0u8 }
+        return (xb_proto.command_argument_type_id("minecraft:score_holder"), [flags])
+    }
+    if t == "brigadier:string" || t == "minecraft:string"
+        || t == "word" || t == "phrase" || t == "greedy" {
+        if wn.str_type == "greedy" || t == "greedy" || cwt_node_path(graph, idx) == "help/command" {
+            return (xb_proto.command_argument_type_id("minecraft:greedy_string"), [])
+        }
+        if wn.str_type == "phrase" || t == "phrase" {
+            return (xb_proto.command_argument_type_id("minecraft:quoted_string"), [])
+        }
+        return (xb_proto.command_argument_type_id("minecraft:word"), [])
+    }
+    if t == "brigadier:greedy" || t == "minecraft:greedy_string" {
+        return (xb_proto.command_argument_type_id("minecraft:greedy_string"), [])
+    }
+    if t == "brigadier:phrase" || t == "minecraft:quoted_string" {
+        return (xb_proto.command_argument_type_id("minecraft:quoted_string"), [])
+    }
+    if t == "minecraft:word" {
+        return (xb_proto.command_argument_type_id("minecraft:word"), [])
+    }
+    if t == "minecraft:vec2_plain" {
+        return (xb_proto.command_argument_type_id("minecraft:vec2"), [0u8])
+    }
+    if t == "minecraft:vec2" {
+        return (xb_proto.command_argument_type_id("minecraft:vec2"), [1u8])
+    }
+    if t == "minecraft:vec3_plain" {
+        return (xb_proto.command_argument_type_id("minecraft:vec3"), [0u8])
+    }
+    if t == "minecraft:vec3" {
+        let auto_center: u8 = if cwt_node_path(graph, idx) == "particle/name/pos/delta" {
+            0u8
+        } else {
+            1u8
+        }
+        return (xb_proto.command_argument_type_id("minecraft:vec3"), [auto_center])
+    }
+    if t == "minecraft:game_mode" || t == "minecraft:gamemode" {
+        return (xb_proto.command_argument_type_id("minecraft:gamemode"), [])
+    }
+    if t == "minecraft:sound" || t == "minecraft:post_effect"
+        || t == "minecraft:summon_entity" || t == "minecraft:available_sounds" {
+        return (xb_proto.command_argument_type_id("minecraft:resource_location"), [])
+    }
+    if t.starts_with("minecraft:resource:") {
+        let reg = if !wn.registry.is_empty() {
+            cwt_normalize_registry(wn.registry)
+        } else {
+            cwt_normalize_registry(t[19u64..t.len()])
+        }
+        return (xb_proto.command_argument_type_id("minecraft:resource"), cwt_str_bytes(reg))
+    }
+    if t.starts_with("minecraft:resource_key:") {
+        let reg = if !wn.registry.is_empty() {
+            cwt_normalize_registry(wn.registry)
+        } else {
+            cwt_normalize_registry(t[23u64..t.len()])
+        }
+        return (xb_proto.command_argument_type_id("minecraft:resource"), cwt_str_bytes(reg))
+    }
+    if t.starts_with("minecraft:resource_or_tag:") {
+        let reg = if !wn.registry.is_empty() {
+            cwt_normalize_registry(wn.registry)
+        } else {
+            cwt_normalize_registry(t[26u64..t.len()])
+        }
+        return (xb_proto.command_argument_type_id("minecraft:resource_or_tag"), cwt_str_bytes(reg))
+    }
+    if t.starts_with("minecraft:resource_or_tag_key:") {
+        let reg = if !wn.registry.is_empty() {
+            cwt_normalize_registry(wn.registry)
+        } else {
+            cwt_normalize_registry(t[30u64..t.len()])
+        }
+        return (xb_proto.command_argument_type_id("minecraft:resource_or_tag"), cwt_str_bytes(reg))
+    }
+    if t.starts_with("minecraft:resource_selector:") {
+        let reg = if !wn.registry.is_empty() {
+            cwt_normalize_registry(wn.registry)
+        } else {
+            cwt_normalize_registry(t[28u64..t.len()])
+        }
+        return (xb_proto.command_argument_type_id("minecraft:resource_selector"), cwt_str_bytes(reg))
+    }
+    if t == "minecraft:resource" || t == "minecraft:resource_key" {
+        return (
+            xb_proto.command_argument_type_id("minecraft:resource"),
+            cwt_str_bytes(cwt_normalize_registry(wn.registry)),
+        )
+    }
+    if t == "minecraft:resource_or_tag" || t == "minecraft:resource_or_tag_key" {
+        return (
+            xb_proto.command_argument_type_id("minecraft:resource_or_tag"),
+            cwt_str_bytes(cwt_normalize_registry(wn.registry)),
+        )
+    }
+    if t == "minecraft:resource_selector" {
+        return (
+            xb_proto.command_argument_type_id("minecraft:resource_selector"),
+            cwt_str_bytes(cwt_normalize_registry(wn.registry)),
+        )
+    }
+    if t == "minecraft:context_float_provider" {
+        return (
+            xb_proto.command_argument_type_id("minecraft:context_float_provider"),
+            cwt_varint_bytes(cwt_compute_ctx_id(graph, idx)),
+        )
+    }
+    if t == "minecraft:context_int_provider" {
+        return (
+            xb_proto.command_argument_type_id("minecraft:context_int_provider"),
+            cwt_varint_bytes(cwt_compute_ctx_id(graph, idx)),
+        )
+    }
+    if t == "minecraft:loot_modifier" {
+        return (
+            xb_proto.command_argument_type_id("minecraft:loot_modifier"),
+            cwt_varint_bytes(4),
+        )
+    }
+    if t == "minecraft:loot_predicate" {
+        return (
+            xb_proto.command_argument_type_id("minecraft:loot_predicate"),
+            cwt_varint_bytes(3),
+        )
+    }
+    if t == "minecraft:loot_table" {
+        let ctx_id = if cwt_parent_name(graph, idx) == "fish" { 11 } else { 2 }
+        return (
+            xb_proto.command_argument_type_id("minecraft:loot_table"),
+            cwt_varint_bytes(ctx_id),
+        )
+    }
+    if t == "minecraft:slot_source" {
+        return (
+            xb_proto.command_argument_type_id("minecraft:slot_source"),
+            cwt_varint_bytes(5),
+        )
+    }
+    if t == "minecraft:pattern" {
+        return (xb_proto.command_argument_type_id("minecraft:pattern"), [0u8, 0u8])
+    }
+    if t.starts_with("minecraft:") {
+        return (xb_proto.command_argument_type_id(t), [])
+    }
+    (xb_proto.command_argument_type_id("minecraft:word"), [])
+}
+
+priv fn cwt_push_lit(
+    mut entries: Vec<xb_proto.CmdWireNode>,
+    name: str,
+    executable: bool,
+    restricted: bool,
+    redirect: i32,
+    move children: Vec<i32>,
+) -> i32 {
+    let idx = entries.len().to_i32()
+    entries.push(xb_proto.CmdWireNode {
+        kind: xb_proto.CmdNodeKind.Literal,
+        name: xb_api.own_str(name),
+        executable,
+        restricted,
+        redirect,
+        parser_id: 0,
+        props: [],
+        suggestion: -1,
+        suggestion_literals: [],
+        children: move children,
+    })
+    idx
+}
+
+priv fn cwt_push_arg(
+    mut entries: Vec<xb_proto.CmdWireNode>,
+    name: str,
+    executable: bool,
+    restricted: bool,
+    parser_id: i32,
+    move props: Vec<u8>,
+    suggestion: i32,
+    move children: Vec<i32>,
+) -> i32 {
+    let idx = entries.len().to_i32()
+    entries.push(xb_proto.CmdWireNode {
+        kind: xb_proto.CmdNodeKind.Argument,
+        name: xb_api.own_str(name),
+        executable,
+        restricted,
+        redirect: -1,
+        parser_id,
+        props: move props,
+        suggestion,
+        suggestion_literals: [],
+        children: move children,
+    })
+    idx
+}
+
+/// Dispatcher registration slots, not report/JSON order. Aliases occupy their
+/// own slots. Optional commands and later hook registrations keep their input
+/// order after the unconditional builtins.
+priv fn cwt_registration_slot(name: str) -> u64 {
+    match name {
+        "tps" => 0,
+        "list" => 1,
+        "debugpoi" => 2,
+        "execute" => 3,
+        "gamemode" => 4,
+        "teleport" => 5,
+        "tp" => 6,
+        "say" => 7,
+        "teammsg" => 8,
+        "tm" => 9,
+        "give" => 10,
+        "stop" => 11,
+        "hotrestart" => 12,
+        "setblock" => 13,
+        "fill" => 14,
+        "forceload" => 15,
+        "item" => 16,
+        "compute" => 17,
+        "dialog" => 18,
+        "transfer" => 19,
+        "fetchprofile" => 20,
+        "enchant" => 21,
+        "attribute" => 22,
+        "locate" => 23,
+        "save-all" => 24,
+        "save-on" => 25,
+        "save-off" => 26,
+        "defaultgamemode" => 27,
+        "viewdistance" => 28,
+        "mobcap" => 29,
+        "ride" => 30,
+        "rotate" => 31,
+        "random" => 32,
+        "summon" => 33,
+        "kill" => 34,
+        "effect" => 35,
+        "gamerule" => 36,
+        "damage" => 37,
+        "kick" => 38,
+        "op" => 39,
+        "deop" => 40,
+        "difficulty" => 41,
+        "weather" => 42,
+        "time" => 43,
+        "clear" => 44,
+        "advancement" => 45,
+        "recipe" => 46,
+        "posteffect" => 47,
+        "scoreboard" => 48,
+        "trigger" => 49,
+        "team" => 50,
+        "tag" => 51,
+        "loot" => 52,
+        "version" => 53,
+        "warden_spawn_tracker" => 54,
+        "spectate" => 55,
+        "setidletimeout" => 56,
+        "swing" => 57,
+        "ver" => 58,
+        "bukkit:ver" => 59,
+        "bukkit:version" => 60,
+        "experience" => 61,
+        "xp" => 62,
+        "place" => 63,
+        "ban" => 64,
+        "ban-ip" => 65,
+        "banlist" => 66,
+        "pardon" => 67,
+        "pardon-ip" => 68,
+        "whitelist" => 69,
+        "raid" => 70,
+        "tick" => 71,
+        "help" => 72,
+        "clone" => 73,
+        "fillbiome" => 74,
+        "worldborder" => 75,
+        "pregen" => 76,
+        "pregenerate" => 77,
+        "tellraw" => 78,
+        "title" => 79,
+        "msg" => 80,
+        "tell" => 81,
+        "w" => 82,
+        "reply" => 83,
+        "r" => 84,
+        "me" => 85,
+        "particle" => 86,
+        "playsound" => 87,
+        "stopsound" => 88,
+        "setworldspawn" => 89,
+        "spawnpoint" => 90,
+        "spreadplayers" => 91,
+        "seed" => 92,
+        "data" => 93,
+        "bossbar" => 94,
+        "function" => 95,
+        "debug" => 96,
+        "return" => 97,
+        "schedule" => 98,
+        "reload" => 99,
+        "stopwatch" => 100,
+        "waypoint" => 101,
+        "datapack" => 102,
+        "profiler" => 103,
+        "anticheat" => 104,
+        "plugin" => 105,
+        _ => 106,
+    }
+}
+
+/// Run after visibility and deduplication: a plugin can expose a previously
+/// gated builtin, which retains its original registration position. Compact
+/// remaining edges backwards in place, preserving hook order and all node ids.
+pub fn cwt_order_registered_roots(mut tree: xb_proto.CommandsCb) {
+    let root = tree.root_index.to_u64()
+    let slots: [i32; 106] = [-1i32; 106]
+    let i = tree.entries[root].children.len()
+    let tail = i
+    while i > 0u64 {
+        i -= 1u64
+        let child = tree.entries[root].children[i]
+        let idx = child.to_u64()
+        if tree.entries[idx].kind == xb_proto.CmdNodeKind.Literal {
+            let slot = cwt_registration_slot(tree.entries[idx].name)
+            if slot < slots.len() {
+                slots[slot] = child
+                continue
+            }
+        }
+        tail -= 1u64
+        if tail != i {
+            tree.entries[root].children[tail] = child
+        }
+    }
+    let dst = 0u64
+    for slot in 0..slots.len() {
+        if slots[slot] >= 0i32 {
+            tree.entries[root].children[dst] = slots[slot]
+            dst += 1u64
+        }
+    }
+}
+
+/// Finds the wire node index of a root literal (Unicode case-insensitive), or `-1`.
+pub fn cwt_find_root_index(tree: xb_proto.CommandsCb, name_lower: str) -> i32 {
+    if tree.entries.is_empty() || tree.root_index < 0 {
+        return -1i32
+    }
+    let root_u = tree.root_index.to_u64()
+    let n = tree.entries.len()
+    if root_u >= n {
+        return -1i32
+    }
+    let target = hot_unicode_lower_str(name_lower)
+    let kids = tree.entries[root_u].children.view_of()
+    for i in 0..kids.len() {
+        let ci = kids[i]
+        if ci < 0 || ci.to_u64() >= n {
+            continue
+        }
+        let cu = ci.to_u64()
+        if tree.entries[cu].kind == xb_proto.CmdNodeKind.Literal {
+            if hot_unicode_lower_str(tree.entries[cu].name) == target {
+                return ci
+            }
+        }
+    }
+    -1i32
+}
+
+/// Returns `true` when `name_lower` is a visible root literal in `tree`.
+pub fn cwt_has_root(tree: xb_proto.CommandsCb, name_lower: str) -> bool {
+    cwt_find_root_index(tree, name_lower) >= 0i32
+}
+
+/// Follows redirect edges from a root literal up to 16 hops with cycle detection
+/// and returns the canonical root name (lowercased), or `name_lower` if unredirected.
+pub fn cwt_resolve_alias_target(tree: xb_proto.CommandsCb, name_lower: str) -> str {
+    let start_i = cwt_find_root_index(tree, name_lower)
+    let n = tree.entries.len()
+    if start_i < 0i32 || start_i.to_u64() >= n {
+        return hot_unicode_lower_str(name_lower)
+    }
+    let cur = start_i.to_u64()
+    let root_u = tree.root_index.to_u64()
+    let visited: Set<u64> = Set.new()
+    let _ = visited.insert(cur)
+    let hops: u64 = 0u64
+    while hops < 16u64 {
+        let red = tree.entries[cur].redirect
+        if red < 0i32 || red.to_u64() >= n {
+            break
+        }
+        let ru = red.to_u64()
+        if ru == root_u || tree.entries[ru].kind != xb_proto.CmdNodeKind.Literal {
+            break
+        }
+        if !visited.insert(ru) {
+            break
+        }
+        cur = ru
+        hops += 1u64
+    }
+    hot_unicode_lower_str(tree.entries[cur].name)
+}
+
+/// Drops non-executable, unredirected husks left behind after permission/redirect
+/// filtering and compacts indices while preserving `children`, `redirect`, and `root_index`.
+pub fn cwt_prune_dangling_husks(mut tree: xb_proto.CommandsCb) {
+    let n = tree.entries.len()
+    if n == 0u64 || tree.root_index < 0i32 {
+        return
+    }
+    let root = tree.root_index.to_u64()
+    if root >= n {
+        return
+    }
+    let include: Vec<bool> = Vec.with_capacity(n)
+    for _ in 0..n {
+        include.push(true)
+    }
+    loop {
+        let changed = false
+        for i in 0..n {
+            let red = tree.entries[i].redirect
+            if red >= 0i32 && (red.to_u64() >= n || !include[red.to_u64()]) {
+                tree.entries[i].redirect = -1i32
+                changed = true
+            }
+        }
+        let i = n
+        while i > 0u64 {
+            i -= 1u64
+            if i == root || !include[i] {
+                continue
+            }
+            if tree.entries[i].executable || tree.entries[i].redirect >= 0i32 {
+                continue
+            }
+            let any_child = false
+            let ch = tree.entries[i].children.view_of()
+            for k in 0..ch.len() {
+                let ci = ch[k]
+                if ci >= 0i32 && ci.to_u64() < n && include[ci.to_u64()] {
+                    any_child = true
+                    break
+                }
+            }
+            if !any_child {
+                include[i] = false
+                changed = true
+            }
+        }
+        if !changed {
+            break
+        }
+    }
+    // Re-check reachability from root after husk pruning so orphaned subtrees drop cleanly.
+    let reach: Vec<bool> = Vec.with_capacity(n)
+    for _ in 0..n {
+        reach.push(false)
+    }
+    reach[root] = true
+    let stack: Vec<u64> = [root]
+    while !stack.is_empty() {
+        let cur = stack.pop() catch { NotFound => break }
+        let ch = tree.entries[cur].children.view_of()
+        for k in 0..ch.len() {
+            let ci = ch[k]
+            if ci >= 0i32 && ci.to_u64() < n {
+                let cu = ci.to_u64()
+                if include[cu] && !reach[cu] {
+                    reach[cu] = true
+                    stack.push(cu)
+                }
+            }
+        }
+        let red = tree.entries[cur].redirect
+        if red >= 0i32 && red.to_u64() < n {
+            let ru = red.to_u64()
+            if include[ru] && !reach[ru] {
+                reach[ru] = true
+                stack.push(ru)
+            }
+        }
+    }
+    let remap: Vec<i32> = Vec.with_capacity(n)
+    let next_idx: i32 = 0i32
+    for i in 0..n {
+        if reach[i] {
+            remap.push(next_idx)
+            next_idx += 1i32
+        } else {
+            remap.push(-1i32)
+        }
+    }
+    if next_idx.to_u64() == n {
+        return
+    }
+    let old_entries = std.mem.replace(mut tree.entries, [])
+    let new_entries: Vec<xb_proto.CmdWireNode> = Vec.with_capacity(next_idx.to_u64())
+    for i in 0..n {
+        if !reach[i] {
+            continue
+        }
+        let node = std.mem.replace(mut old_entries[i], xb_proto.CmdWireNode.new_root())
+        let new_kids: Vec<i32> = Vec.with_capacity(node.children.len())
+        for k in 0..node.children.len() {
+            let ci = node.children[k]
+            if ci >= 0i32 && ci.to_u64() < n {
+                let mapped = remap[ci.to_u64()]
+                if mapped >= 0i32 {
+                    new_kids.push(mapped)
+                }
+            }
+        }
+        node.children = move new_kids
+        if node.redirect >= 0i32 && node.redirect.to_u64() < n {
+            node.redirect = remap[node.redirect.to_u64()]
+        } else {
+            node.redirect = -1i32
+        }
+        new_entries.push(move node)
+    }
+    tree.entries = move new_entries
+    tree.root_index = remap[root]
+}
+
+priv fn cwt_push_root_if_missing(
+    mut tree: xb_proto.CommandsCb,
+    mut added: Vec<i32>,
+    name: str,
+    idx: i32,
+) {
+    let _ = name
+    added.push(idx)
+    let _ = tree
+}
+
+/// Attaches the real runtime ops commands implemented by `command_runtime_actors.blood`
+/// (`reply`/`r`, `tps`, `mobcap`, `viewdistance`, `ver`/`bukkit:ver`/`bukkit:version`,
+/// `pregen`/`pregenerate`, `hotrestart`, `plugin`, `profiler`), skipping any root already
+/// present so loaded JSON trees never acquire duplicates.
+pub fn cwt_append_runtime_ops_roots(mut tree: xb_proto.CommandsCb, op_level: u8) {
+    if tree.entries.is_empty() || tree.root_index < 0i32 {
+        return
+    }
+    let root_u = tree.root_index.to_u64()
+    if root_u >= tree.entries.len() {
+        return
+    }
+    let word_pid = xb_proto.command_argument_type_id("minecraft:word")
+    let greedy_pid = xb_proto.command_argument_type_id("minecraft:greedy_string")
+    let msg_pid = xb_proto.command_argument_type_id("minecraft:message")
+    let int_pid = xb_proto.command_argument_type_id("minecraft:integer")
+    let dbl_pid = xb_proto.command_argument_type_id("minecraft:double")
+    let ask_sugg = xb_proto.command_suggestion_type_id("ask_server")
+
+    let added: Vec<i32> = []
+
+    // Op level 0: /reply <message> and redirect alias /r.
+    let reply_idx = cwt_find_root_index(tree, "reply")
+    if reply_idx < 0i32 {
+        let msg_arg = cwt_push_arg(mut tree.entries, "message", true, false, msg_pid, [], -1, [])
+        reply_idx = cwt_push_lit(mut tree.entries, "reply", false, false, -1i32, [msg_arg])
+        cwt_push_root_if_missing(mut tree, mut added, "reply", reply_idx)
+    }
+    if reply_idx >= 0i32 && !cwt_has_root(tree, "r") {
+        let r_idx = cwt_push_lit(mut tree.entries, "r", false, false, reply_idx, [])
+        added.push(r_idx)
+    }
+
+    // Op level 0: ensure /list exposes optional literal child `uuids`.
+    let list_idx = cwt_find_root_index(tree, "list")
+    if list_idx < 0i32 {
+        let uuids_idx = cwt_push_lit(mut tree.entries, "uuids", true, false, -1i32, [])
+        let new_list = cwt_push_lit(mut tree.entries, "list", true, false, -1i32, [uuids_idx])
+        added.push(new_list)
+    } else {
+        let lu = list_idx.to_u64()
+        let has_uuids = false
+        let ent_len = tree.entries.len()
+        let l_kid_len = tree.entries[lu].children.len()
+        for ki in 0..l_kid_len {
+            let ci = tree.entries[lu].children[ki]
+            if ci >= 0i32 && ci.to_u64() < ent_len {
+                let cu = ci.to_u64()
+                if tree.entries[cu].kind == xb_proto.CmdNodeKind.Literal && tree.entries[cu].name == "uuids" {
+                    tree.entries[cu].executable = true
+                    has_uuids = true
+                    break
+                }
+            }
+        }
+        if !has_uuids {
+            let uuids_idx = cwt_push_lit(mut tree.entries, "uuids", true, false, -1i32, [])
+            tree.entries[lu].children.push(uuids_idx)
+        }
+    }
+
+    // Op level 2: /tps, /mobcap, /viewdistance, version aliases, /pregen, /pregenerate.
+    if op_level >= 2u8 {
+        let tps_idx = cwt_find_root_index(tree, "tps")
+        if tps_idx < 0i32 {
+            let ph_idx = cwt_push_lit(mut tree.entries, "phases", true, false, -1i32, [])
+            let new_tps = cwt_push_lit(mut tree.entries, "tps", true, false, -1i32, [ph_idx])
+            added.push(new_tps)
+        } else {
+            let tu = tps_idx.to_u64()
+            tree.entries[tu].restricted = false
+            let has_phases = false
+            let ent_len = tree.entries.len()
+            let t_kid_len = tree.entries[tu].children.len()
+            for ki in 0..t_kid_len {
+                let ci = tree.entries[tu].children[ki]
+                if ci >= 0i32 && ci.to_u64() < ent_len {
+                    let cu = ci.to_u64()
+                    if tree.entries[cu].kind == xb_proto.CmdNodeKind.Literal && tree.entries[cu].name == "phases" {
+                        has_phases = true
+                        break
+                    }
+                }
+            }
+            if !has_phases {
+                let ph_idx = cwt_push_lit(mut tree.entries, "phases", true, false, -1i32, [])
+                tree.entries[tu].children.push(ph_idx)
+            }
+        }
+        if !cwt_has_root(tree, "mobcap") {
+            let cats = [
+                "monsters", "animals", "water_animals", "water_ambient",
+                "underground_water", "axolotls", "ambient",
+            ]
+            let cat_kids: Vec<i32> = Vec.with_capacity(cats.len())
+            for ci in 0..cats.len() {
+                let lim_props = cwt_int_props(true, 0i32, false, 0i32)
+                let lim_idx = cwt_push_arg(mut tree.entries, "limit", true, false, int_pid, move lim_props, -1, [])
+                let cat_idx = cwt_push_lit(mut tree.entries, cats[ci], true, false, -1i32, [lim_idx])
+                cat_kids.push(cat_idx)
+            }
+            let mc_idx = cwt_push_lit(mut tree.entries, "mobcap", true, true, -1i32, move cat_kids)
+            added.push(mc_idx)
+        }
+        if !cwt_has_root(tree, "viewdistance") {
+            let ch_props = cwt_int_props(true, 2i32, false, 0i32)
+            let ch_idx = cwt_push_arg(mut tree.entries, "chunks", true, false, int_pid, move ch_props, -1, [])
+            let vd_idx = cwt_push_lit(mut tree.entries, "viewdistance", true, true, -1i32, [ch_idx])
+            added.push(vd_idx)
+        }
+        let ver_target = cwt_find_root_index(tree, "version")
+        if ver_target >= 0i32 {
+            let v_aliases = ["ver", "bukkit:ver", "bukkit:version"]
+            for vi in 0..v_aliases.len() {
+                let existing = cwt_find_root_index(tree, v_aliases[vi])
+                if existing < 0i32 {
+                    let va_idx = cwt_push_lit(mut tree.entries, v_aliases[vi], true, false, ver_target, [])
+                    added.push(va_idx)
+                } else if existing != ver_target && tree.entries[existing.to_u64()].redirect < 0i32 {
+                    let eu = existing.to_u64()
+                    tree.entries[eu].executable = true
+                    tree.entries[eu].redirect = ver_target
+                }
+            }
+        }
+        let pregen_idx = cwt_find_root_index(tree, "pregen")
+        if pregen_idx < 0i32 {
+            let cw_idx = cwt_push_arg(mut tree.entries, "world", true, false, word_pid, [], ask_sugg, [])
+            let cancel_idx = cwt_push_lit(mut tree.entries, "cancel", true, false, -1i32, [cw_idx])
+
+            let cz_idx = cwt_push_arg(mut tree.entries, "z", true, false, dbl_pid, [0u8], -1, [])
+            let cx_idx = cwt_push_arg(mut tree.entries, "x", false, false, dbl_pid, [0u8], -1, [cz_idx])
+            let center_idx = cwt_push_lit(mut tree.entries, "center", false, false, -1i32, [cx_idx])
+
+            let cow_idx = cwt_push_arg(mut tree.entries, "world", true, false, word_pid, [], ask_sugg, [])
+            let cont_idx = cwt_push_lit(mut tree.entries, "continue", true, false, -1i32, [cow_idx])
+
+            let pw_idx = cwt_push_arg(mut tree.entries, "world", true, false, word_pid, [], ask_sugg, [])
+            let pause_idx = cwt_push_lit(mut tree.entries, "pause", true, false, -1i32, [pw_idx])
+
+            let prog_idx = cwt_push_lit(mut tree.entries, "progress", true, false, -1i32, [])
+
+            let rb_idx = cwt_push_arg(mut tree.entries, "blocks", true, false, int_pid, [0u8], -1, [])
+            let radius_idx = cwt_push_lit(mut tree.entries, "radius", false, false, -1i32, [rb_idx])
+
+            let sh_idx = cwt_push_arg(mut tree.entries, "shape", true, false, word_pid, [], ask_sugg, [])
+            let shape_idx = cwt_push_lit(mut tree.entries, "shape", false, false, -1i32, [sh_idx])
+
+            let srad_idx = cwt_push_arg(mut tree.entries, "radius", true, false, int_pid, [0u8], -1, [])
+            let scz_idx = cwt_push_arg(mut tree.entries, "centerZ", true, false, dbl_pid, [0u8], -1, [srad_idx])
+            let scx_idx = cwt_push_arg(mut tree.entries, "centerX", false, false, dbl_pid, [0u8], -1, [scz_idx])
+            let ssh_idx = cwt_push_arg(mut tree.entries, "shape", true, false, word_pid, [], ask_sugg, [scx_idx])
+            let sw_idx = cwt_push_arg(mut tree.entries, "world", true, false, word_pid, [], ask_sugg, [ssh_idx])
+            let start_idx = cwt_push_lit(mut tree.entries, "start", true, false, -1i32, [sw_idx])
+
+            let ww_idx = cwt_push_arg(mut tree.entries, "world", true, false, word_pid, [], ask_sugg, [])
+            let world_idx = cwt_push_lit(mut tree.entries, "world", true, false, -1i32, [ww_idx])
+
+            pregen_idx = cwt_push_lit(
+                mut tree.entries,
+                "pregen",
+                true,
+                true,
+                -1i32,
+                [world_idx, center_idx, radius_idx, shape_idx, start_idx, pause_idx, cont_idx, cancel_idx, prog_idx],
+            )
+            added.push(pregen_idx)
+        }
+        if pregen_idx >= 0i32 && !cwt_has_root(tree, "pregenerate") {
+            let pg_alias = cwt_push_lit(mut tree.entries, "pregenerate", false, true, pregen_idx, [])
+            added.push(pg_alias)
+        }
+    }
+
+    // Op level 4: /hotrestart, /plugin, /profiler.
+    if op_level >= 4u8 {
+        if !cwt_has_root(tree, "hotrestart") {
+            let hr_idx = cwt_push_lit(mut tree.entries, "hotrestart", true, false, -1i32, [])
+            added.push(hr_idx)
+        }
+        if !cwt_has_root(tree, "plugin") {
+            let pl_list = cwt_push_lit(mut tree.entries, "list", true, false, -1i32, [])
+            let pl_load_n = cwt_push_arg(mut tree.entries, "name", true, false, word_pid, [], ask_sugg, [])
+            let pl_load = cwt_push_lit(mut tree.entries, "load", false, false, -1i32, [pl_load_n])
+            let pl_reload_n = cwt_push_arg(mut tree.entries, "name", true, false, word_pid, [], ask_sugg, [])
+            let pl_reload = cwt_push_lit(mut tree.entries, "reload", false, false, -1i32, [pl_reload_n])
+            let pl_unload_n = cwt_push_arg(mut tree.entries, "name", true, false, word_pid, [], ask_sugg, [])
+            let pl_unload = cwt_push_lit(mut tree.entries, "unload", false, false, -1i32, [pl_unload_n])
+            let pl_idx = cwt_push_lit(
+                mut tree.entries,
+                "plugin",
+                true,
+                true,
+                -1i32,
+                [pl_list, pl_load, pl_reload, pl_unload],
+            )
+            added.push(pl_idx)
+        }
+        if !cwt_has_root(tree, "profiler") {
+            let pf_cancel = cwt_push_lit(mut tree.entries, "cancel", true, false, -1i32, [])
+            let pf_info = cwt_push_lit(mut tree.entries, "info", true, false, -1i32, [])
+            let pf_open = cwt_push_lit(mut tree.entries, "open", true, false, -1i32, [])
+            let pf_report = cwt_push_lit(mut tree.entries, "report", true, false, -1i32, [])
+            let pf_spikes = cwt_push_lit(mut tree.entries, "spikes", true, false, -1i32, [])
+            let pf_flags = cwt_push_arg(mut tree.entries, "flags", true, false, greedy_pid, [], -1, [])
+            let pf_start = cwt_push_lit(mut tree.entries, "start", true, false, -1i32, [pf_flags])
+            let pf_stop = cwt_push_lit(mut tree.entries, "stop", true, false, -1i32, [])
+            let pf_idx = cwt_push_lit(
+                mut tree.entries,
+                "profiler",
+                false,
+                true,
+                -1i32,
+                [pf_start, pf_stop, pf_open, pf_cancel, pf_info, pf_spikes, pf_report],
+            )
+            added.push(pf_idx)
+        }
+    }
+
+    for i in 0..added.len() {
+        tree.entries[root_u].children.push(added[i])
+    }
+}
+
+/// OCM levels gate traversal. Only an explicit requirement, not an operator
+/// level on a handler or redirect, sets the client's restricted bit.
+priv fn cwt_declares_requirement(node: view xb_commands.OcmWireNode) -> bool {
+    if !node.restricted || node.parent != 0 || node.kind != .Literal {
+        return node.restricted
+    }
+    let name = node.name
+    !(name == "clear" || name == "difficulty" || name == "kill" || name == "debugpoi"
+        || name == "save-all" || name == "save-off" || name == "save-on" || name == "stop"
+        || name == "tp" || name == "xp")
+}
+
+/// Projects `tree` into a wire `ClientboundCommandsPacket` carrying `OcmTree` bounds,
+/// typed providers, `context_key_set` ids, selector flags, redirect context, and real
+/// runtime ops roots/aliases. Falls back to `xb_commands.ocm_fallback_tree()` only when
+/// `tree` itself is invalid or empty.
+pub fn cwt_wire_tree_for_ocm(tree: xb_commands.OcmTree, op_level: u8) -> xb_proto.CommandsCb {
+    let graph = xb_commands.ocm_wire_graph_for(tree, op_level)
+    if graph.is_empty() {
+        let fb = xb_commands.ocm_fallback_tree()
+        graph = xb_commands.ocm_wire_graph_for(fb, op_level)
+    }
+    let entries: Vec<xb_proto.CmdWireNode> = Vec.with_capacity(graph.len())
+    for i in 0..graph.len() {
+        if graph.get_view(i) is .Some(wn) {
+            let pid: i32 = 0
+            let props: Vec<u8> = []
+            let sugg: i32 = -1
+            let slits: Vec<str> = []
+            if wn.kind == .Argument {
+                let info = cwt_ocm_arg_info(graph.view_of(), i, wn)
+                pid = info.0
+                props = move info.1
+                if !wn.provider.is_empty() {
+                    let sid = xb_proto.command_suggestion_type_id(wn.provider)
+                    if sid == 4 {
+                        if !wn.custom.is_empty() {
+                            sugg = 4
+                            for ck in 0..wn.custom.len() {
+                                slits.push(xb_api.own_str(wn.custom[ck]))
+                            }
+                        }
+                    } else if sid >= 0 {
+                        sugg = sid
+                    }
+                }
+            }
+            let children: Vec<i32> = Vec.with_capacity(wn.children.len())
+            for k in 0..wn.children.len() {
+                children.push(wn.children[k])
+            }
+            entries.push(xb_proto.CmdWireNode {
+                kind: match wn.kind {
+                    .Root => xb_proto.CmdNodeKind.Root,
+                    .Literal => xb_proto.CmdNodeKind.Literal,
+                    .Argument => xb_proto.CmdNodeKind.Argument,
+                },
+                name: xb_api.own_str(wn.name),
+                executable: wn.executable && !(wn.parent == 0 && wn.kind == .Literal && wn.name == "whitelist"),
+                restricted: cwt_declares_requirement(wn),
+                redirect: wn.redirect,
+                parser_id: pid,
+                props: move props,
+                suggestion: sugg,
+                suggestion_literals: move slits,
+                children: move children,
+            })
+        }
+    }
+    let out = xb_proto.CommandsCb { entries: move entries, root_index: 0 }
+    cwt_prune_dangling_husks(mut out)
+    cwt_append_runtime_ops_roots(mut out, op_level)
+    out
+}
+
+/// Builds the effective wire command tree from `srv.stage7.cmd_tree` whenever it is
+/// valid and non-empty (both loaded JSON reports and the default `ocm_fallback_tree()`).
+pub fn cwt_effective_wire_tree(srv: ServerState, op_level: u8) -> xb_proto.CommandsCb {
+    let tree = cwt_wire_tree_for_ocm(srv.stage7.cmd_tree, op_level)
+    if srv.config.enable_bug_reports { beta_bug_append_commands(mut tree, op_level) }
+    move tree
+}

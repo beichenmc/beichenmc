@@ -52,6 +52,8 @@ pub struct AccessState {
     pub ip_bans_protected: bool,
     pub whitelist_enabled: bool,
     pub enforce_whitelist: bool,
+    /// server.properties `op-permission-level` (default 4, clamped to `0..=4`).
+    pub op_permission_level: u8,
     /// server.properties `broadcast-rcon-to-ops` (vanilla default true).
     pub broadcast_rcon_to_ops: bool,
     /// server.properties `broadcast-console-to-ops` (vanilla default true).
@@ -73,6 +75,7 @@ pub fn AccessState.new() -> AccessState {
         ip_bans_protected: false,
         whitelist_enabled: false,
         enforce_whitelist: false,
+        op_permission_level: 4u8,
         broadcast_rcon_to_ops: true,
         broadcast_console_to_ops: true,
         in_rcon: false,
@@ -816,6 +819,11 @@ priv fn ac_load_properties(mut srv: ServerState) needs { std.sys.Fs } {
                     if xb_config.props_lookup(doc, "enforce-whitelist") is .Some(ew) {
                         srv.access.enforce_whitelist = ac_parse_bool(ew)
                     }
+                    if xb_config.props_lookup(doc, "op-permission-level") is .Some(ol) {
+                        if ac_parse_op_level(ol) is .Some(lvl) {
+                            srv.access.op_permission_level = lvl
+                        }
+                    }
                     if xb_config.props_lookup(doc, "broadcast-rcon-to-ops") is .Some(br) {
                         srv.access.broadcast_rcon_to_ops = ac_parse_bool(br)
                     }
@@ -840,6 +848,37 @@ priv fn ac_load_properties(mut srv: ServerState) needs { std.sys.Fs } {
 
 priv fn ac_parse_bool(v: str) -> bool {
     ac_eq_ignore_case(v.trim(), "true")
+}
+
+priv fn ac_parse_op_level(v: str) -> Option<u8> {
+    let t = v.trim()
+    if t.is_empty() {
+        return .None
+    }
+    let parsed: Option<i64> = try {
+        .Some(std.num.parse_i64(t)?)
+    } catch {
+        err => {
+            let _ = err
+            .None
+        }
+    }
+    match parsed {
+        .Some(n) => {
+            if n <= 0i64 {
+                .Some(0u8)
+            } else if n == 1i64 {
+                .Some(1u8)
+            } else if n == 2i64 {
+                .Some(2u8)
+            } else if n == 3i64 {
+                .Some(3u8)
+            } else {
+                .Some(4u8)
+            }
+        },
+        .None => .None,
+    }
 }
 
 /// Loads the four files (and the whitelist flags from `server.properties`, when
@@ -1040,12 +1079,23 @@ pub fn ac_op_level(srv: ServerState, s: Session) -> u8 {
         return 0u8
     }
     if s.op_level > 0u8 {
-        return s.op_level
+        return op_clamp_level(s.op_level)
     }
     if srv.ops.contains(s.name) || srv.ops.contains(s.uuid.to_dashed_str()) {
         4u8
     } else {
         0u8
+    }
+}
+
+priv fn ac_op_entry_matches(e: AcOpEntry, key: str, nm: str) -> bool {
+    let ek = ac_uuid_norm(e.uuid)
+    if !ek.is_empty() && !key.is_empty() {
+        ek == key
+    } else if !e.name.is_empty() && !nm.is_empty() {
+        ac_eq_ignore_case(e.name, nm)
+    } else {
+        false
     }
 }
 
@@ -1064,7 +1114,7 @@ pub fn ac_op_level_for(srv: ServerState, uuid_key: str, name: str) -> u8 {
             best = e.level
         }
     }
-    best
+    op_clamp_level(best)
 }
 
 pub fn ac_whitelisted(srv: ServerState, uuid_key: str, name: str) -> bool {
@@ -1194,16 +1244,13 @@ pub fn access_op_add(mut srv: ServerState, uuid_dashed: str, name: str, level: u
     let next: Vec<AcOpEntry> = []
     for i in 0..srv.access.ops.len() {
         let e = srv.access.ops[i]
-        let ek = ac_uuid_norm(e.uuid)
-        if (!ek.is_empty() && !key.is_empty() && ek == key)
-            || (!e.name.is_empty() && !nm.is_empty() && ac_eq_ignore_case(e.name, nm))
-        {
+        if ac_op_entry_matches(e, key, nm) {
             return false
         }
         next.push(e.clone())
     }
     let u = ac_lower(uuid_dashed.trim())
-    let clamped_level = if level > 4u8 { 4u8 } else { level }
+    let clamped_level = op_clamp_level(level)
     next.push(AcOpEntry {
         raw: "",
         uuid: u,
@@ -1237,10 +1284,7 @@ pub fn access_op_remove(mut srv: ServerState, uuid_dashed: str, name: str) -> bo
     let kept: Vec<AcOpEntry> = []
     for i in 0..srv.access.ops.len() {
         let e = srv.access.ops[i]
-        let ek = ac_uuid_norm(e.uuid)
-        let hit = (!ek.is_empty() && !key.is_empty() && ek == key)
-            || (!e.name.is_empty() && !nm.is_empty() && ac_eq_ignore_case(e.name, nm))
-        if !hit {
+        if !ac_op_entry_matches(e, key, nm) {
             kept.push(e.clone())
         }
     }

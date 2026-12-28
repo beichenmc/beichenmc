@@ -1,0 +1,581 @@
+/// Tests for `level_files.blood` (`dispatch_level_files_action` and helpers):
+/// loaded-level flush (region/POI/storage), full folder copy & restart roundtrip,
+/// newest-first `name|modified_ms` listing, exact own-snapshot deletion,
+/// archive and unpacked bundle reset without destructive predelete, cache invalidation,
+/// base-dimension/symlink/active-player/stale-task refusals, and failure handling.
+namespace xb_server
+
+priv struct LfTestZipSpec {
+    pub name: str,
+    pub data: Vec<u8>,
+    pub compress: bool,
+    pub flags: u16,
+    pub ver_made_by: u16,
+    pub ext_attrs: u32,
+    pub extra: Vec<u8>,
+    pub corrupt_crc: bool,
+}
+
+priv struct LfTestCdRec {
+    pub name_bytes: Vec<u8>,
+    pub method: u16,
+    pub flags: u16,
+    pub ver_made_by: u16,
+    pub ext_attrs: u32,
+    pub extra: Vec<u8>,
+    pub crc: u32,
+    pub comp_size: u32,
+    pub uncomp_size: u32,
+    pub lfh_offset: u32,
+}
+
+priv fn lf_test_spec(name: str, data: Vec<u8>, compress: bool) -> LfTestZipSpec {
+    LfTestZipSpec {
+        name: xb_api.own_str(name),
+        data: data.clone(),
+        compress,
+        flags: 0u16,
+        ver_made_by: 0x0314u16,
+        ext_attrs: 0x81A40000u32,
+        extra: [],
+        corrupt_crc: false,
+    }
+}
+
+priv fn lf_test_build_zip(specs: Vec<LfTestZipSpec>) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    let recs: Vec<LfTestCdRec> = []
+    for i in 0u64..specs.len() {
+        let s = specs[i]
+        let lfh_offset = out.len().to_u32()
+        let raw_view = s.data.view_of()
+        let base_crc = std.hash.crc32(raw_view)
+        let crc = if s.corrupt_crc { base_crc ^ 0xFFu32 } else { base_crc }
+        let uncomp_size = raw_view.len().to_u32()
+        let comp_bytes: Vec<u8> = if s.compress {
+            std.compress.deflate.deflate(raw_view)
+        } else {
+            xb_api.own_bytes(raw_view)
+        }
+        let method: u16 = if s.compress { 8u16 } else { 0u16 }
+        let comp_size = comp_bytes.len().to_u32()
+        let name_bytes = std.bytes.of_str(s.name)
+        let name_len = name_bytes.len().to_u16()
+        let extra_len = s.extra.len().to_u16()
+
+        out.push_u32_le(0x04034B50u32)
+        out.push_u16_le(20u16)
+        out.push_u16_le(s.flags)
+        out.push_u16_le(method)
+        out.push_u16_le(0u16)
+        out.push_u16_le(0u16)
+        out.push_u32_le(crc)
+        out.push_u32_le(comp_size)
+        out.push_u32_le(uncomp_size)
+        out.push_u16_le(name_len)
+        out.push_u16_le(extra_len)
+        out.push_bytes(name_bytes.view_of())
+        if !s.extra.is_empty() {
+            out.push_bytes(s.extra.view_of())
+        }
+        if !comp_bytes.is_empty() {
+            out.push_bytes(comp_bytes.view_of())
+        }
+
+        recs.push(LfTestCdRec {
+            name_bytes,
+            method,
+            flags: s.flags,
+            ver_made_by: s.ver_made_by,
+            ext_attrs: s.ext_attrs,
+            extra: s.extra.clone(),
+            crc,
+            comp_size,
+            uncomp_size,
+            lfh_offset,
+        })
+    }
+
+    let cd_offset = out.len().to_u32()
+    for i in 0u64..recs.len() {
+        let r = recs[i]
+        out.push_u32_le(0x02014B50u32)
+        out.push_u16_le(r.ver_made_by)
+        out.push_u16_le(20u16)
+        out.push_u16_le(r.flags)
+        out.push_u16_le(r.method)
+        out.push_u16_le(0u16)
+        out.push_u16_le(0u16)
+        out.push_u32_le(r.crc)
+        out.push_u32_le(r.comp_size)
+        out.push_u32_le(r.uncomp_size)
+        out.push_u16_le(r.name_bytes.len().to_u16())
+        out.push_u16_le(r.extra.len().to_u16())
+        out.push_u16_le(0u16)
+        out.push_u16_le(0u16)
+        out.push_u16_le(0u16)
+        out.push_u32_le(r.ext_attrs)
+        out.push_u32_le(r.lfh_offset)
+        out.push_bytes(r.name_bytes.view_of())
+        if !r.extra.is_empty() {
+            out.push_bytes(r.extra.view_of())
+        }
+    }
+    let cd_size = out.len().to_u32() - cd_offset
+    let count = recs.len().to_u16()
+
+    out.push_u32_le(0x06054B50u32)
+    out.push_u16_le(0u16)
+    out.push_u16_le(0u16)
+    out.push_u16_le(count)
+    out.push_u16_le(count)
+    out.push_u32_le(cd_size)
+    out.push_u32_le(cd_offset)
+    out.push_u16_le(0u16)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn lf_test_server(work_dir: str, world_dir: str) -> ServerState {
+    let cfg = ServerConfig.default()
+    cfg.work_dir = xb_api.own_str(work_dir)
+    cfg.world_dir = .Some(xb_api.own_str(world_dir))
+    ServerState.minimal(move cfg)
+}
+
+priv fn lf_test_bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0u64..a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn lf_test_write_chunk_bytes(
+    region_dir: str,
+    pos: xb_math.ChunkPos,
+    state_id: u32,
+) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    xb_anvil.ensure_dir_all(region_dir) catch {
+        err => {
+            let _ = err
+            return .None
+        },
+    }
+    let col = xb_world_core.ChunkColumn.empty(pos, -64, 24, 0u32)
+    let _ = col.set_block(4u64, 64, 4u64, state_id)
+    let root = xb_anvil.encode_chunk_nbt(
+        col,
+        .None,
+        0i64,
+        0i64,
+        xb_anvil.DEFAULT_CHUNK_STATUS,
+        [],
+        .None,
+        [],
+    )
+    let wrote = match pb_write_region_nbt_batch(region_dir, [(pos, move root)], 1u32) {
+        .Ok(n) => n == 1u64,
+        .Err(_) => false,
+    }
+    if !wrote {
+        return .None
+    }
+    let (rx, rz) = xb_anvil.region_coords(pos)
+    let path = xb_anvil.region_file_path(region_dir, rx, rz)
+    try {
+        .Some(xb_anvil.read_file_bytes(path)?)
+    } catch {
+        err => {
+            let _ = err
+            .None
+        },
+    }
+}
+
+priv fn lf_test_seed_dirty_loaded_custom(
+    mut srv: ServerState,
+    code: u8,
+    pos: xb_math.ChunkPos,
+    state_id: u32,
+) {
+    assert dim_enter(mut srv, .Custom(code))
+    let col = xb_world_core.ChunkColumn.empty(pos, -64, 24, 0u32)
+    let _ = col.set_block(4u64, 64, 4u64, state_id)
+    col.dirty = true
+    srv.world.insert_chunk(move col)
+
+    let ckey = pos.pack_long()
+    let pmap: Map<i64, u8> = Map.new()
+    let bp = xb_math.BlockPos.new(4, 64, 4)
+    pmap.insert(bp.pack_long(), 1u8)
+    srv.stage6.poi_records.insert(ckey, move pmap)
+    let _ = srv.stage6.poi_dirty_chunks.insert(ckey)
+
+    let forced: Set<i64> = Set.new()
+    let _ = forced.insert(ckey)
+    srv.stage7.forced_chunks.insert(code.to_i64(), move forced)
+    dim_leave(mut srv)
+}
+
+priv fn lf_test_roundtrip_body(
+    hub_lay: std.sync.Shared<std.sync.Mutex<xb_net.LoopbackHub>>,
+) fails { std.sys.IoError } {
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let world_dir = "/lf_round/world"
+        let srv = lf_test_server("/lf_round", world_dir)
+        srv.anvil = .Some(xb_anvil.AnvilWorldStore.open(world_dir) catch {
+            err => {
+                let _ = err
+                assert false
+                return
+            },
+        })
+        assert managed_create(mut srv, "lobby_arena", "normal", "region", 101i64)
+        let .Some(.Custom(code)) = managed_resolve(srv, "lobby_arena") else {
+            assert false
+            return
+        }
+        let cpos = xb_math.ChunkPos.new(0, 0)
+        lf_test_seed_dirty_loaded_custom(mut srv, code, cpos, 9u32)
+        let .Some(dd) = ms_custom_dim_dirs(srv, world_dir, code) else {
+            assert false
+            return
+        }
+        std.sys.Fs.make_dir_all(dd.data_dir)?
+        let custom_data = std.bytes.of_str("arena-meta-v1")
+        std.sys.Fs.write("${dd.data_dir}/custom.dat", custom_data.clone())?
+        std.sys.Fs.write("${dd.dir}/session.lock", std.bytes.of_str("lock"))?
+
+        // Keep the custom level actively swapped in to verify suspend/flush/resume.
+        assert dim_enter(mut srv, .Custom(code))
+        let save_res = dispatch_level_files_action(
+            mut srv,
+            "sample_plugin",
+            1u64,
+            "save",
+            "minecraft:lobby_arena",
+            "snap_v1@1",
+        )
+        assert save_res == .Ok("snap_v1@1")
+        assert srv.active_dim == code
+        dim_leave(mut srv)
+
+        let snap_root = "/lf_round/plugins/sample_plugin/level-snapshots/snap_v1@1"
+        assert std.sys.Fs.exists("$snap_root/region/r.0.0.mca")?
+        assert std.sys.Fs.exists("$snap_root/poi/r.0.0.mca")?
+        assert std.sys.Fs.exists("$snap_root/data/minecraft/chunk_tickets.dat")?
+        assert lf_test_bytes_eq(
+            std.sys.Fs.read("$snap_root/data/minecraft/custom.dat")?.view_of(),
+            custom_data.view_of(),
+        )
+        assert !(std.sys.Fs.exists("$snap_root/session.lock")?)
+
+        // Mutate the live disk folder with extra stale file and different block, then unload.
+        std.sys.Fs.write("${dd.data_dir}/stale.dat", std.bytes.of_str("should-disappear"))?
+        let _ = lf_test_write_chunk_bytes(dd.region_dir, cpos, 15u32)
+        assert managed_unload(mut srv, "lobby_arena")
+        srv.chunk_cache.insert(cpos.pack_long(), [1u8, 2u8, 3u8])
+        srv.anvil_region_cache.insert(0i64, [1u64])
+
+        // Restore requires exact supplied name label, removes stale files, and clears caches.
+        let restore_res = dispatch_level_files_action(
+            mut srv,
+            "sample_plugin",
+            2u64,
+            "restore",
+            "minecraft:lobby_arena",
+            "snap_v1@1",
+        )
+        assert restore_res == .Ok("snap_v1@1")
+        assert !(std.sys.Fs.exists("${dd.data_dir}/stale.dat")?)
+        assert lf_test_bytes_eq(
+            std.sys.Fs.read("${dd.data_dir}/custom.dat")?.view_of(),
+            custom_data.view_of(),
+        )
+        assert srv.chunk_cache.is_empty()
+        assert srv.anvil_region_cache.is_empty()
+
+        // Simulate restart: fresh server reads restored region, POI, and storage from disk.
+        let srv2 = lf_test_server("/lf_round", world_dir)
+        srv2.anvil = .Some(xb_anvil.AnvilWorldStore.open(world_dir) catch {
+            err => {
+                let _ = err
+                assert false
+                return
+            },
+        })
+        assert managed_create(mut srv2, "lobby_arena", "normal", "region", 101i64)
+        let .Some(.Custom(code2)) = managed_resolve(srv2, "lobby_arena") else {
+            assert false
+            return
+        }
+        assert ms_load_custom_chunk_from_region(mut srv2, code2, cpos)
+        assert dim_get_block(srv2, code2, xb_math.BlockPos.new(4, 64, 4)) == 9u32
+        assert std.sys.Fs.exists("${dd.poi_dir}/r.0.0.mca")?
+        ms_load_custom_chunk_tickets(mut srv2, world_dir)
+        assert srv2.stage7.forced_chunks.get_view(code2.to_i64()) is .Some(fset)
+            && fset.contains(cpos.pack_long())
+    }
+}
+
+test "dispatch_level_files_action flushes loaded custom level, copies full folder, restores after restart, and invalidates caches" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    lf_test_roundtrip_body(hub_lay) catch { std.sys.IoError { .. } => { assert false } }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "dispatch_level_files_action lists snapshots newest-first as name|modified_ms and isolates owner removal" {
+    provide { std.sys.MemFs } {
+        let srv = lf_test_server("/lf_list", "/lf_list/world")
+        // Missing directory lists empty without creating folders.
+        assert dispatch_level_files_action(mut srv, "owner_a", 1u64, "list", "", "") == .Ok("")
+        assert !(std.sys.Fs.exists("/lf_list/plugins/owner_a")?)
+
+        let reg_dir = "/lf_list/world/dimensions/minecraft/arena_l/region"
+        std.sys.Fs.make_dir_all(reg_dir)?
+        std.sys.Fs.write("$reg_dir/r.0.0.mca", std.bytes.of_str("mca-data"))?
+
+        assert dispatch_level_files_action(mut srv, "owner_a", 2u64, "save", "arena_l", "alpha") == .Ok("alpha")
+        assert dispatch_level_files_action(mut srv, "owner_a", 3u64, "save", "arena_l", "zeta") == .Ok("zeta")
+        assert dispatch_level_files_action(mut srv, "owner_a", 4u64, "save", "arena_l", "mid") == .Ok("mid")
+        assert dispatch_level_files_action(mut srv, "owner_b", 5u64, "save", "arena_l", "beta_only") == .Ok("beta_only")
+
+        // Plant a symlink and staging sibling that must not appear in list or be removed by name.
+        std.sys.Fs.symlink("/lf_list/plugins/owner_b/level-snapshots/beta_only", "/lf_list/plugins/owner_a/level-snapshots/link_snap")?
+        std.sys.Fs.make_dir_all("/lf_list/plugins/owner_a/level-snapshots/.snap.xb-stage-99")?
+
+        let snaps_dir = "/lf_list/plugins/owner_a/level-snapshots"
+        try {
+            std.sys.Fs.set_times_nofollow("$snaps_dir/alpha", .Omit, .At { value: std.time.Timestamp { ns: 1000000000i64 } })?
+            std.sys.Fs.set_times_nofollow("$snaps_dir/mid", .Omit, .At { value: std.time.Timestamp { ns: 5000000000i64 } })?
+            std.sys.Fs.set_times_nofollow("$snaps_dir/zeta", .Omit, .At { value: std.time.Timestamp { ns: 5000000000i64 } })?
+        } catch {
+            std.sys.IoError { .. } => { assert false },
+        }
+
+        let .Ok(rows_ok) = level_files_list(srv, "owner_a") else {
+            assert false
+            return
+        }
+        assert rows_ok.len() == 3u64
+        let formatted = lf_format_snapshot_list(rows_ok.view_of())
+        let dispatch_list = dispatch_level_files_action(mut srv, "owner_a", 6u64, "list", "", "")
+        assert dispatch_list is .Ok(listing) && listing == formatted
+        assert rows_ok[0u64].modified_ms >= rows_ok[1u64].modified_ms
+        assert rows_ok[1u64].modified_ms >= rows_ok[2u64].modified_ms
+        if rows_ok[0u64].modified_ms == rows_ok[1u64].modified_ms {
+            assert lf_cmp_str_desc(rows_ok[0u64].name, rows_ok[1u64].name) != .Greater
+        }
+        if rows_ok[1u64].modified_ms == rows_ok[2u64].modified_ms {
+            assert lf_cmp_str_desc(rows_ok[1u64].name, rows_ok[2u64].name) != .Greater
+        }
+        if rows_ok[0u64].modified_ms == 5000i64 && rows_ok[2u64].modified_ms == 1000i64 {
+            assert formatted == "zeta|5000\nmid|5000\nalpha|1000"
+        } else {
+            assert formatted.contains("${rows_ok[0u64].name}|${rows_ok[0u64].modified_ms}")
+        }
+        assert !formatted.contains("link_snap")
+        assert !formatted.contains(".snap.xb-stage")
+        assert !formatted.contains("beta_only")
+
+        // owner_b cannot delete owner_a's snapshot; owner_a cannot delete symlink.
+        assert dispatch_level_files_action(mut srv, "owner_b", 7u64, "remove", "", "alpha").is_err()
+        assert std.sys.Fs.exists("$snaps_dir/alpha")?
+        assert dispatch_level_files_action(mut srv, "owner_a", 8u64, "remove", "", "link_snap").is_err()
+        assert std.sys.Fs.exists("/lf_list/plugins/owner_b/level-snapshots/beta_only")?
+
+        assert dispatch_level_files_action(mut srv, "owner_a", 9u64, "remove", "", "alpha") == .Ok("alpha")
+        assert !(std.sys.Fs.exists("$snaps_dir/alpha")?)
+        assert dispatch_level_files_action(mut srv, "owner_a", 10u64, "remove", "", "alpha").is_err()
+    }
+}
+
+test "dispatch_level_files_action resets from archive and unpacked bundle with full folders and preserves dest on failure" {
+    provide { std.sys.MemFs } {
+        let srv = lf_test_server("/lf_reset", "/lf_reset/world")
+        let dest = "/lf_reset/world/dimensions/minecraft/custom_lobby"
+        std.sys.Fs.make_dir_all("$dest/region")?
+        std.sys.Fs.make_dir_all("$dest/data/minecraft")?
+        let old_mca = std.bytes.of_str("old-region-bytes")
+        std.sys.Fs.write("$dest/region/r.0.0.mca", old_mca.clone())?
+        std.sys.Fs.write("$dest/data/minecraft/stale.dat", std.bytes.of_str("stale"))?
+
+        std.sys.Fs.make_dir_all("/lf_reset/plugins/sample_plugin/lobby/unpacked/region")?
+        std.sys.Fs.make_dir_all("/lf_reset/plugins/sample_plugin/lobby/unpacked/poi")?
+        std.sys.Fs.make_dir_all("/lf_reset/plugins/sample_plugin/lobby/unpacked/data/minecraft")?
+        let zip_mca = std.bytes.of_str("zip-region-bytes")
+        let zip_poi = std.bytes.of_str("zip-poi-bytes")
+        let zip_stor = std.bytes.of_str("zip-storage-bytes")
+        let zip_bytes = lf_test_build_zip([
+            lf_test_spec("DIM1/region/r.0.0.mca", zip_mca.clone(), true),
+            lf_test_spec("DIM1/poi/r.0.0.mca", zip_poi.clone(), true),
+            lf_test_spec("DIM1/data/minecraft/state.dat", zip_stor.clone(), false),
+            lf_test_spec("DIM1/level.dat", std.bytes.of_str("skip-level-dat"), false),
+            lf_test_spec("session.lock", std.bytes.of_str("skip-lock"), false),
+        ])
+        std.sys.Fs.write("/lf_reset/plugins/sample_plugin/lobby/lobby.zip", zip_bytes)?
+
+        // Corrupt zip must fail without deleting existing dest.
+        let bad_spec = lf_test_spec("DIM1/region/r.0.0.mca", std.bytes.of_str("bad"), true)
+        bad_spec.corrupt_crc = true
+        std.sys.Fs.write("/lf_reset/plugins/sample_plugin/lobby/bad.zip", lf_test_build_zip([move bad_spec]))?
+        assert dispatch_level_files_action(
+            mut srv,
+            "sample_plugin",
+            1u64,
+            "reset",
+            "minecraft:custom_lobby",
+            "lobby/bad.zip",
+        ).is_err()
+        assert lf_test_bytes_eq(std.sys.Fs.read("$dest/region/r.0.0.mca")?.view_of(), old_mca.view_of())
+        assert std.sys.Fs.exists("$dest/data/minecraft/stale.dat")?
+
+        // Archive reset returns exact owner-relative resource label and replaces whole tree.
+        srv.chunk_cache.insert(0i64, [7u8])
+        srv.anvil_region_cache.insert(0i64, [9u64])
+        assert dispatch_level_files_action(
+            mut srv,
+            "sample_plugin",
+            2u64,
+            "reset",
+            "minecraft:custom_lobby",
+            "lobby/lobby.zip",
+        ) == .Ok("lobby/lobby.zip")
+        assert lf_test_bytes_eq(std.sys.Fs.read("$dest/region/r.0.0.mca")?.view_of(), zip_mca.view_of())
+        assert lf_test_bytes_eq(std.sys.Fs.read("$dest/poi/r.0.0.mca")?.view_of(), zip_poi.view_of())
+        assert lf_test_bytes_eq(std.sys.Fs.read("$dest/data/minecraft/state.dat")?.view_of(), zip_stor.view_of())
+        assert !(std.sys.Fs.exists("$dest/level.dat")?)
+        assert !(std.sys.Fs.exists("$dest/session.lock")?)
+        assert !(std.sys.Fs.exists("$dest/data/minecraft/stale.dat")?)
+        assert srv.chunk_cache.is_empty()
+        assert srv.anvil_region_cache.is_empty()
+
+        // Unpacked directory bundle reset also returns exact owner-relative resource label.
+        let dir_mca = std.bytes.of_str("unpacked-region")
+        let dir_poi = std.bytes.of_str("unpacked-poi")
+        let dir_stor = std.bytes.of_str("unpacked-storage")
+        std.sys.Fs.write("/lf_reset/plugins/sample_plugin/lobby/unpacked/region/r.1.0.mca", dir_mca.clone())?
+        std.sys.Fs.write("/lf_reset/plugins/sample_plugin/lobby/unpacked/poi/r.1.0.mca", dir_poi.clone())?
+        std.sys.Fs.write("/lf_reset/plugins/sample_plugin/lobby/unpacked/data/minecraft/info.dat", dir_stor.clone())?
+        std.sys.Fs.write("/lf_reset/plugins/sample_plugin/lobby/unpacked/session.lock", std.bytes.of_str("lock"))?
+
+        assert dispatch_level_files_action(
+            mut srv,
+            "sample_plugin",
+            3u64,
+            "reset",
+            "minecraft:custom_lobby",
+            "lobby/unpacked",
+        ) == .Ok("lobby/unpacked")
+        assert lf_test_bytes_eq(std.sys.Fs.read("$dest/region/r.1.0.mca")?.view_of(), dir_mca.view_of())
+        assert lf_test_bytes_eq(std.sys.Fs.read("$dest/poi/r.1.0.mca")?.view_of(), dir_poi.view_of())
+        assert lf_test_bytes_eq(std.sys.Fs.read("$dest/data/minecraft/info.dat")?.view_of(), dir_stor.view_of())
+        assert !(std.sys.Fs.exists("$dest/region/r.0.0.mca")?)
+        assert !(std.sys.Fs.exists("$dest/session.lock")?)
+
+        // Empty bundle archive (no region data) refused, leaving previous dest untouched.
+        std.sys.Fs.write(
+            "/lf_reset/plugins/sample_plugin/lobby/no_mca.zip",
+            lf_test_build_zip([lf_test_spec("DIM1/data/only.dat", std.bytes.of_str("nope"), false)]),
+        )?
+        assert dispatch_level_files_action(
+            mut srv,
+            "sample_plugin",
+            4u64,
+            "reset",
+            "minecraft:custom_lobby",
+            "lobby/no_mca.zip",
+        ).is_err()
+        assert lf_test_bytes_eq(std.sys.Fs.read("$dest/region/r.1.0.mca")?.view_of(), dir_mca.view_of())
+    }
+}
+
+test "dispatch_level_files_action refuses base dimensions, symlinks, active players, loaded levels, and stale tasks" {
+    provide { std.sys.MemFs } {
+        let srv = lf_test_server("/lf_guard", "/lf_guard/world")
+        std.sys.Fs.make_dir_all("/lf_guard/plugins/sample_plugin/lobby/region")?
+        std.sys.Fs.write("/lf_guard/plugins/sample_plugin/lobby/region/r.0.0.mca", std.bytes.of_str("ok"))?
+        std.sys.Fs.make_dir_all("/lf_guard/outside")?
+        std.sys.Fs.write("/lf_guard/outside/secret.mca", std.bytes.of_str("secret"))?
+
+        // Base dimensions, empty/invalid worlds, unknown op, and traversal rejected.
+        assert dispatch_level_files_action(mut srv, "sample_plugin", 1u64, "save", "minecraft:overworld", "s1").is_err()
+        assert dispatch_level_files_action(mut srv, "sample_plugin", 2u64, "save", "world", "s1").is_err()
+        assert dispatch_level_files_action(mut srv, "sample_plugin", 3u64, "save", "", "s1").is_err()
+        assert dispatch_level_files_action(mut srv, "sample_plugin", 4u64, "restore", "minecraft:the_nether", "s1").is_err()
+        assert dispatch_level_files_action(mut srv, "sample_plugin", 5u64, "reset", "minecraft:the_end", "lobby").is_err()
+        assert dispatch_level_files_action(mut srv, "sample_plugin", 6u64, "reset", "", "lobby").is_err()
+        assert dispatch_level_files_action(mut srv, "sample_plugin", 7u64, "bogus", "arena_g", "s1").is_err()
+        assert dispatch_level_files_action(mut srv, "sample_plugin", 8u64, "save", "../escape", "s1").is_err()
+        assert dispatch_level_files_action(mut srv, "sample_plugin", 9u64, "remove", "", "../escape").is_err()
+        assert dispatch_level_files_action(mut srv, "sample_plugin", 10u64, "remove", "", "a/b").is_err()
+        assert dispatch_level_files_action(mut srv, "../bad", 11u64, "list", "", "").is_err()
+        assert dispatch_level_files_action(mut srv, "sample_plugin", 12u64, "reset", "arena_g", "../../outside").is_err()
+
+        // Loaded level and active player refusals.
+        assert managed_create(mut srv, "arena_g", "normal", "region", 5i64)
+        let .Some(.Custom(code)) = managed_resolve(srv, "arena_g") else {
+            assert false
+            return
+        }
+        let reg_dir = "/lf_guard/world/dimensions/minecraft/arena_g/region"
+        std.sys.Fs.make_dir_all(reg_dir)?
+        std.sys.Fs.write("$reg_dir/r.0.0.mca", std.bytes.of_str("live"))?
+        assert dispatch_level_files_action(mut srv, "sample_plugin", 13u64, "save", "arena_g", "base") == .Ok("base")
+        assert dispatch_level_files_action(mut srv, "sample_plugin", 14u64, "restore", "arena_g", "base").is_err()
+        assert dispatch_level_files_action(mut srv, "sample_plugin", 15u64, "reset", "arena_g", "lobby").is_err()
+
+        srv.stage10.player_dims.insert(42u64, .Custom(code))
+        assert dispatch_level_files_action(mut srv, "sample_plugin", 16u64, "restore", "arena_g", "base").is_err()
+        let _ = srv.stage10.player_dims.remove(42u64)
+        assert managed_unload(mut srv, "arena_g")
+
+        // Stale online player_worlds entry refuses restore/reset even after unload.
+        let _ = srv.play_conns.insert(77u64)
+        srv.hot_plugins.player_worlds.insert(77u64, xb_api.own_str("arena_g"))
+        assert dispatch_level_files_action(mut srv, "sample_plugin", 17u64, "restore", "arena_g", "base").is_err()
+        let _ = srv.hot_plugins.player_worlds.remove(77u64)
+        let _ = srv.play_conns.remove(77u64)
+
+        // Pending world edit and pending structure stale tasks refuse restore/reset.
+        world_edit_queue(mut srv, "sample_plugin", .Import { world: "arena_g", relative_path: "lobby.zip" })
+        assert dispatch_level_files_action(mut srv, "sample_plugin", 18u64, "restore", "arena_g", "base").is_err()
+        assert dispatch_level_files_action(mut srv, "sample_plugin", 19u64, "reset", "arena_g", "lobby").is_err()
+        srv.world_edits.pending.clear()
+
+        srv.hot_plugins.pending_structures.push(xb_plugins.PendingStructurePlace {
+            world: xb_api.own_str("minecraft:arena_g"),
+            structure_id: xb_api.own_str("minecraft:test"),
+            x: 0,
+            y: 64,
+            z: 0,
+            rotation: xb_api.own_str("none"),
+        })
+        assert dispatch_level_files_action(mut srv, "sample_plugin", 20u64, "restore", "arena_g", "base").is_err()
+        srv.hot_plugins.pending_structures.clear()
+
+        // Symlinks in dest, snapshot, and bundle zip are rejected.
+        std.sys.Fs.symlink("/lf_guard/outside/secret.mca", "$reg_dir/link.mca")?
+        assert dispatch_level_files_action(mut srv, "sample_plugin", 21u64, "save", "arena_g", "sym_src").is_err()
+        assert dispatch_level_files_action(mut srv, "sample_plugin", 22u64, "restore", "arena_g", "base").is_err()
+        std.sys.Fs.remove("$reg_dir/link.mca")?
+
+        let sym_zip_spec = lf_test_spec("DIM1/region/r.0.0.mca", std.bytes.of_str("x"), false)
+        sym_zip_spec.ext_attrs = 0xA1FF0000u32
+        std.sys.Fs.write("/lf_guard/plugins/sample_plugin/sym.zip", lf_test_build_zip([move sym_zip_spec]))?
+        assert dispatch_level_files_action(mut srv, "sample_plugin", 23u64, "reset", "arena_g", "sym.zip").is_err()
+
+        std.sys.Fs.symlink("/lf_guard/outside", "/lf_guard/plugins/sample_plugin/lobby_link")?
+        assert dispatch_level_files_action(mut srv, "sample_plugin", 24u64, "reset", "arena_g", "lobby_link").is_err()
+
+        // Stale symlinked destination parent rejected.
+        std.sys.Fs.symlink("/lf_guard/outside", "/lf_guard/world/dimensions/minecraft/linked_dim")?
+        assert dispatch_level_files_action(mut srv, "sample_plugin", 25u64, "restore", "linked_dim", "base").is_err()
+    }
+}

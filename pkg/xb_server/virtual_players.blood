@@ -1,0 +1,1039 @@
+/// Server-side virtual player registry, lifecycle, typed op dispatch, and owner KV sync.
+///
+/// Virtual players have real allocated server entity IDs, deterministic offline-style
+/// UUIDv3 profiles, equipment, health, pose, and chunk-indexed watcher visibility —
+/// without creating fake TCP sessions or polluting `srv.sessions` / `srv.play_conns`.
+namespace xb_server
+
+pub const VP_DEFAULT_HEALTH: f32 = 20.0f32
+pub const VP_DEFAULT_MOVE_SPEED: f64 = 0.1
+pub const VP_EQUIP_SLOT_COUNT: u64 = 6u64
+pub const VP_DEFAULT_SKIN_PARTS: u8 = 127u8
+pub const VP_DEFAULT_MAIN_HAND: u8 = 1u8
+pub const VP_DEFAULT_AIR_SUPPLY: i32 = 300i32
+pub const VP_MAX_NAME_BYTES: u64 = 16u64
+
+/// Runtime state for a single plugin-owned virtual player.
+pub struct VirtualPlayerEntry {
+    pub entity_id: i32,
+    pub owner: str,
+    pub key: str,
+    pub owner_key: str,
+    pub uuid: xb_proto.Uuid,
+    pub profile_name: str,
+    pub display_name: str,
+    pub has_custom_display: bool,
+    pub skin_value: str,
+    pub skin_signature: str,
+    pub world: str,
+    pub dim: u8,
+    pub x: f64,
+    pub y: f64,
+    pub z: f64,
+    pub vx: f64,
+    pub vy: f64,
+    pub vz: f64,
+    pub fall_distance: f64,
+    /// Lowest launch point in a chain of airborne wind charges and mace hits.
+    priv impulse_y: Option<f64>,
+    pub yaw: f32,
+    pub pitch: f32,
+    pub on_ground: bool,
+    pub in_water: bool,
+    pub in_cobweb: bool,
+    pub health: f32,
+    pub max_health: f32,
+    pub absorption: f32,
+    pub food: xb_player.FoodStats,
+    pub effects: xb_player.EffectSet,
+    pub dead: bool,
+    pub listed: bool,
+    pub crouching: bool,
+    pub sprinting: bool,
+    pub using_item: bool,
+    pub using_hand: u8,
+    pub using_ticks: i32,
+    pub use_duration: i32,
+    pub selected_slot: u8,
+    pub ticks_since_attack: u32,
+    pub input_active: bool,
+    pub input_fwd: f32,
+    pub input_strafe: f32,
+    pub input_jump: bool,
+    pub input_sprint: bool,
+    pub input_sneak: bool,
+    pub input_yaw: f32,
+    pub input_pitch: f32,
+    pub fire_ticks: i32,
+    pub hurt_invuln_ticks: u8,
+    pub last_hurt_raw: f32,
+    pub shield_cooldown_ticks: u16,
+    pub wind_charge_cooldown_ticks: u16,
+    /// Equipment slots indexed by `xb_api.VIRTUAL_SLOT_*` (0 main, 1 offhand, 2 feet, 3 legs, 4 chest, 5 head).
+    pub equipment: Vec<xb_menu.ItemStack>,
+    /// Full container-0 wire inventory (`0..=45`).
+    pub inventory: Vec<xb_menu.ItemStack>,
+    pub profile_sent_to: Set<u64>,
+    pub last_sent_entity_flags: u8,
+    pub last_sent_pose: i32,
+    pub last_sent_living_flags: u8,
+    pub last_sent_health: f32,
+    pub last_sent_absorption: f32,
+    pub last_sent_attr_hash: u64,
+    pub k_entity_id: str,
+    pub k_hp: str,
+    pub k_by_id: str,
+    pub k_is_bot: str,
+    pub k_world: str,
+    pub k_selected: str,
+    pub s_entity_id: str,
+    pub s_hp: str,
+}
+
+/// Host store backing `ServerState.virtual_players`.
+pub struct VirtualPlayers {
+    pub entries: Map<i32, VirtualPlayerEntry>,
+    pub owner_key_to_eid: Map<str, i32>,
+    pub owner_to_eids: Map<str, Vec<i32>>,
+    pub dim_counts: Map<u8, u64>,
+    pub dim_buckets: Map<u8, Map<i64, Vec<i32>>>,
+    pub vp_chunk_key: Map<i32, i64>,
+    pub vp_dims: Map<i32, u8>,
+    pub vp_watchers: Map<i32, Set<u64>>,
+    pub conn_watched: Map<u64, Set<i32>>,
+    pub known_conns: Set<u64>,
+    pub profile_conns: Set<u64>,
+    pub conn_last_cell: Map<u64, (u8, i32, i32, u8)>,
+    pub pending_chunk_conns: Set<u64>,
+    pub dirty_dims: Set<u8>,
+    pub conn_buf: Vec<u64>,
+    pub eid_buf: Vec<i32>,
+    pub desired_buf: Set<i32>,
+    pub scan_conns_buf: Vec<u64>,
+    pub last_timer_tick: Option<u64>,
+}
+
+pub fn VirtualPlayers.new() -> VirtualPlayers {
+    VirtualPlayers {
+        entries: Map.new(),
+        owner_key_to_eid: Map.new(),
+        owner_to_eids: Map.new(),
+        dim_counts: Map.new(),
+        dim_buckets: Map.new(),
+        vp_chunk_key: Map.new(),
+        vp_dims: Map.new(),
+        vp_watchers: Map.new(),
+        conn_watched: Map.new(),
+        known_conns: Set.new(),
+        profile_conns: Set.new(),
+        conn_last_cell: Map.new(),
+        pending_chunk_conns: Set.new(),
+        dirty_dims: Set.new(),
+        conn_buf: Vec.with_capacity(16),
+        eid_buf: Vec.with_capacity(16),
+        desired_buf: Set.new(),
+        scan_conns_buf: Vec.with_capacity(16),
+        last_timer_tick: .None,
+    }
+}
+
+priv fn vp_composite_key(owner: str, key: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(owner.len() + key.len() + 24u64)
+    b.push_u64(owner.len())
+    b.push_byte(58u8)
+    b.push_str(owner)
+    b.push_byte(58u8)
+    b.push_str(key)
+    b.into_str_lossy()
+}
+
+priv fn vp_kv_key_entity_id(key: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(key.len() + 24u64)
+    b.push_str("host.virtual.")
+    b.push_str(key)
+    b.push_str(".entity_id")
+    b.into_str_lossy()
+}
+
+priv fn vp_kv_key_hp(key: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(key.len() + 18u64)
+    b.push_str("host.virtual.")
+    b.push_str(key)
+    b.push_str(".hp")
+    b.into_str_lossy()
+}
+
+priv fn vp_kv_key_by_id(entity_id: i32) -> str {
+    let b = std.bytes.Bytes.with_capacity(28u64)
+    b.push_str("host.virtual.id.")
+    b.push_i64(entity_id.to_i64())
+    b.into_str_lossy()
+}
+
+priv fn vp_kv_key_is_bot(key: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(key.len() + 24u64)
+    b.push_str("host.virtual.")
+    b.push_str(key)
+    b.push_str(".is_bot")
+    b.into_str_lossy()
+}
+
+priv fn vp_kv_key_world(key: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(key.len() + 24u64)
+    b.push_str("host.virtual.")
+    b.push_str(key)
+    b.push_str(".world")
+    b.into_str_lossy()
+}
+
+priv fn vp_kv_key_selected(key: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(key.len() + 28u64)
+    b.push_str("host.virtual.")
+    b.push_str(key)
+    b.push_str(".selected_slot")
+    b.into_str_lossy()
+}
+
+priv fn vp_format_i32(val: i32) -> str {
+    let b = std.bytes.Bytes.with_capacity(12u64)
+    b.push_i64(val.to_i64())
+    b.into_str_lossy()
+}
+
+/// Formats HP as a clean decimal string (up to 2 decimal places, trailing zeros trimmed).
+pub fn vp_format_hp(raw: f32) -> str {
+    if !std.f32.is_finite(raw) || raw <= 0.0f32 {
+        return "0"
+    }
+    let scaled = xb_math.floor_f64_i64((raw.to_f64() * 100.0) + 0.5)
+    if scaled <= 0i64 {
+        return "0"
+    }
+    let whole = scaled / 100i64
+    let frac = scaled % 100i64
+    let b = std.bytes.Bytes.with_capacity(16u64)
+    b.push_i64(whole)
+    if frac != 0i64 {
+        b.push_byte(46u8)
+        let tens = frac / 10i64
+        let ones = frac % 10i64
+        b.push_byte(48u8 + tens.to_u8())
+        if ones != 0i64 {
+            b.push_byte(48u8 + ones.to_u8())
+        }
+    }
+    b.into_str_lossy()
+}
+
+/// Sanitizes a Minecraft player profile name to printable ASCII (`<= 16` bytes).
+/// Returns `(profile_name, has_custom_display)`.
+pub fn vp_sanitize_profile_name(raw: str) -> (str, bool) {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return ("Bot", false)
+    }
+    let out = std.bytes.Bytes.with_capacity(VP_MAX_NAME_BYTES)
+    let modified = false
+    for i in 0..trimmed.len() {
+        if out.len() >= VP_MAX_NAME_BYTES {
+            modified = true
+            break
+        }
+        let ch = trimmed.byte(i)
+        let valid_ident = (ch >= 48u8 && ch <= 57u8)
+            || (ch >= 65u8 && ch <= 90u8)
+            || (ch >= 97u8 && ch <= 122u8)
+            || ch == 95u8
+        if valid_ident {
+            out.push_byte(ch)
+        } else {
+            out.push_byte(95u8)
+            modified = true
+        }
+    }
+    if out.is_empty() {
+        return ("Bot", true)
+    }
+    let clean = out.into_str_lossy()
+    let differs = modified || trimmed.len() != raw.len()
+    (clean, differs)
+}
+
+pub fn vp_uuid_for(owner: str, key: str) -> xb_proto.Uuid {
+    let tag = "xbvp:${owner.len()}:$owner:$key"
+    xb_proto.Uuid.offline_player(tag)
+}
+
+priv fn vp_hex_nibble(b: u8) -> Option<u8> {
+    if b >= 48u8 && b <= 57u8 {
+        .Some(b - 48u8)
+    } else if b >= 97u8 && b <= 102u8 {
+        .Some(10u8 + (b - 97u8))
+    } else if b >= 65u8 && b <= 70u8 {
+        .Some(10u8 + (b - 65u8))
+    } else {
+        .None
+    }
+}
+
+/// Parses a standard hyphenated UUID string (`8-4-4-4-12`), returning `.None` if malformed.
+pub fn vp_parse_uuid(raw: str) -> Option<xb_proto.Uuid> {
+    let s = raw.trim()
+    if s.len() != 36u64 {
+        return .None
+    }
+    let out: Vec<u8> = Vec.with_capacity(16)
+    let hi_pending = false
+    let hi_nib: u8 = 0u8
+    for i in 0..36u64 {
+        let ch = s.byte(i)
+        if i == 8u64 || i == 13u64 || i == 18u64 || i == 23u64 {
+            if ch != 45u8 {
+                return .None
+            }
+            continue
+        }
+        let .Some(nib) = vp_hex_nibble(ch) else { return .None }
+        if !hi_pending {
+            hi_nib = nib
+            hi_pending = true
+        } else {
+            out.push((hi_nib << 4) | nib)
+            hi_pending = false
+        }
+    }
+    if out.len() != 16u64 {
+        return .None
+    }
+    let res = try {
+        xb_proto.Uuid.from_bytes(out.view_of())?
+    } catch {
+        err => {
+            let _ = err
+            return .None
+        },
+    }
+    .Some(res)
+}
+
+priv fn vp_empty_inventory() -> Vec<xb_menu.ItemStack> {
+    let inv: Vec<xb_menu.ItemStack> = Vec.with_capacity(xb_api.VIRTUAL_WIRE_INV_SIZE)
+    for _ in 0..xb_api.VIRTUAL_WIRE_INV_SIZE {
+        inv.push(xb_menu.ItemStack.empty())
+    }
+    inv
+}
+
+pub fn vp_wire_slot_for_equip(vp: VirtualPlayerEntry, equip_slot: i32) -> Option<u8> {
+    match equip_slot {
+        xb_api.VIRTUAL_SLOT_MAIN => .Some(xb_api.VIRTUAL_WIRE_HOTBAR_START + vp.selected_slot),
+        xb_api.VIRTUAL_SLOT_OFFHAND => .Some(xb_api.VIRTUAL_WIRE_OFFHAND),
+        xb_api.VIRTUAL_SLOT_FEET => .Some(xb_api.VIRTUAL_WIRE_ARMOR_FEET),
+        xb_api.VIRTUAL_SLOT_LEGS => .Some(xb_api.VIRTUAL_WIRE_ARMOR_LEGS),
+        xb_api.VIRTUAL_SLOT_CHEST => .Some(xb_api.VIRTUAL_WIRE_ARMOR_CHEST),
+        xb_api.VIRTUAL_SLOT_HEAD => .Some(xb_api.VIRTUAL_WIRE_ARMOR_HEAD),
+        _ => .None,
+    }
+}
+
+priv fn vp_alloc_entity_id(mut srv: ServerState) -> i32 {
+    loop {
+        if srv.next_entity_id <= 0i32 {
+            srv.next_entity_id = 1i32
+        }
+        let eid = srv.next_entity_id
+        srv.next_entity_id = if eid >= 2147483647i32 { 1i32 } else { eid + 1i32 }
+        if !srv.virtual_players.entries.contains(eid) && !srv.entity_to_conn.contains(eid) {
+            return eid
+        }
+    }
+}
+
+priv fn vp_empty_equipment() -> Vec<xb_menu.ItemStack> {
+    let eq: Vec<xb_menu.ItemStack> = Vec.with_capacity(VP_EQUIP_SLOT_COUNT)
+    for _ in 0..VP_EQUIP_SLOT_COUNT {
+        eq.push(xb_menu.ItemStack.empty())
+    }
+    eq
+}
+
+priv fn vp_owner_index_add(mut srv: ServerState, owner: str, eid: i32) {
+    let list = match srv.virtual_players.owner_to_eids.remove(owner) {
+        .Some(v) => v,
+        .None => Vec.with_capacity(4),
+    }
+    list.push(eid)
+    srv.virtual_players.owner_to_eids.insert(xb_api.own_str(owner), move list)
+}
+
+priv fn vp_owner_index_remove(mut srv: ServerState, owner: str, eid: i32) {
+    let .Some(list) = srv.virtual_players.owner_to_eids.remove(owner) else { return }
+    let n = list.len()
+    for i in 0..n {
+        if list[i] == eid {
+            let last = n - 1u64
+            if i != last {
+                list[i] = list[last]
+            }
+            let _ = list.pop() catch { NotFound => 0i32 }
+            break
+        }
+    }
+    if !list.is_empty() {
+        srv.virtual_players.owner_to_eids.insert(xb_api.own_str(owner), move list)
+    }
+}
+
+priv fn vp_publish_spawn_kv(mut srv: ServerState, vp: VirtualPlayerEntry) {
+    srv.hot_plugins.set_runtime_input(vp.owner, vp.k_entity_id, vp.s_entity_id)
+    srv.hot_plugins.set_runtime_input(vp.owner, vp.k_hp, vp.s_hp)
+    srv.hot_plugins.set_runtime_input(vp.owner, vp.k_by_id, vp.key)
+    srv.hot_plugins.set_runtime_input(vp.owner, vp.k_is_bot, "true")
+    srv.hot_plugins.set_runtime_input(vp.owner, vp.k_world, vp.world)
+    srv.hot_plugins.set_runtime_input(vp.owner, vp.k_selected, vp_format_i32(vp.selected_slot.to_i32()))
+}
+
+pub fn vp_sync_hp_kv(mut srv: ServerState, mut vp: VirtualPlayerEntry) {
+    let formatted = vp_format_hp(vp.health)
+    if formatted != vp.s_hp {
+        vp.s_hp = formatted
+        srv.hot_plugins.set_runtime_input(vp.owner, vp.k_hp, vp.s_hp)
+    }
+}
+
+priv fn vp_clear_owner_kv(mut srv: ServerState, vp: VirtualPlayerEntry) {
+    srv.hot_plugins.remove_runtime_input(vp.owner, vp.k_entity_id)
+    srv.hot_plugins.remove_runtime_input(vp.owner, vp.k_hp)
+    srv.hot_plugins.remove_runtime_input(vp.owner, vp.k_by_id)
+    srv.hot_plugins.remove_runtime_input(vp.owner, vp.k_is_bot)
+    srv.hot_plugins.remove_runtime_input(vp.owner, vp.k_world)
+    srv.hot_plugins.remove_runtime_input(vp.owner, vp.k_selected)
+}
+
+/// Looks up the server-allocated entity ID for `(owner, key)`, if alive or dead-retained.
+pub fn vp_entity_id_for(srv: ServerState, owner: str, key: str) -> Option<i32> {
+    if owner.is_empty() || key.is_empty() {
+        return .None
+    }
+    srv.virtual_players.owner_key_to_eid.lookup(vp_composite_key(owner, key))
+}
+
+/// Despawns a virtual player by entity ID, clearing watchers, buckets, move base, profiles, and owner KV.
+pub fn vp_remove_by_eid(mut srv: ServerState, eid: i32) needs { xb_net.NetTransport } {
+    let .Some(vp) = srv.virtual_players.entries.remove(eid) else { return }
+    let _ = srv.virtual_players.owner_key_to_eid.remove(vp.owner_key)
+    vp_owner_index_remove(mut srv, vp.owner, eid)
+    let _ = srv.player_move_base.remove(eid)
+    vp_broadcast_remove_entity(mut srv, eid)
+    vp_vis_unregister(mut srv, eid, vp.dim)
+    vp_broadcast_player_info_remove(mut srv, vp.uuid, vp.profile_sent_to)
+    vp_clear_owner_kv(mut srv, vp)
+    if srv.virtual_players.entries.is_empty() {
+        srv.virtual_players.known_conns.clear()
+        srv.virtual_players.profile_conns.clear()
+        srv.virtual_players.conn_last_cell.clear()
+        srv.virtual_players.pending_chunk_conns.clear()
+        srv.virtual_players.dirty_dims.clear()
+        srv.virtual_players.dim_buckets.clear()
+        srv.virtual_players.dim_counts.clear()
+        srv.virtual_players.vp_chunk_key.clear()
+        srv.virtual_players.vp_dims.clear()
+        srv.virtual_players.vp_watchers.clear()
+        srv.virtual_players.conn_watched.clear()
+    }
+}
+
+/// Removes all virtual players belonging to `owner` (used on plugin unload).
+pub fn vp_remove_all_for_owner(mut srv: ServerState, owner: str) needs { xb_net.NetTransport } {
+    let .Some(eids) = srv.virtual_players.owner_to_eids.remove(owner) else { return }
+    for i in 0..eids.len() {
+        vp_remove_by_eid(mut srv, eids[i])
+    }
+}
+
+priv fn vp_remove_all_in_dim(mut srv: ServerState, dim: u8) needs { xb_net.NetTransport } {
+    let eids = std.mem.replace(mut srv.virtual_players.eid_buf, [])
+    eids.clear()
+    let keys = srv.virtual_players.entries.keys_view()
+    for i in 0..keys.len() {
+        if srv.virtual_players.entries.get_view(keys[i]) is .Some(vp) {
+            if vp.dim == dim {
+                eids.push(keys[i])
+            }
+        }
+    }
+    for i in 0..eids.len() {
+        vp_remove_by_eid(mut srv, eids[i])
+    }
+    eids.clear()
+    srv.virtual_players.eid_buf = move eids
+}
+
+priv fn vp_ascii_lower(ch: u8) -> u8 {
+    if ch >= 65u8 && ch <= 90u8 { ch + 32u8 } else { ch }
+}
+
+priv fn vp_ascii_eq_ignore_case(a: str, b: str) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        if vp_ascii_lower(a.byte(i)) != vp_ascii_lower(b.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+/// Returns true when `(profile_name, uuid)` collides with any online real player session.
+pub fn vp_conflicts_with_real_player(srv: ServerState, profile_name: str, uuid: xb_proto.Uuid) -> bool {
+    let keys = srv.sessions.keys_view()
+    for i in 0..keys.len() {
+        if srv.sessions.get_view(keys[i]) is .Some(s) {
+            if s.uuid == uuid || vp_ascii_eq_ignore_case(s.name, profile_name) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Returns true when `uuid` is already bound to a different virtual player (`other.owner_key != okey`).
+pub fn vp_uuid_conflicts_other_bot(srv: ServerState, okey: str, uuid: xb_proto.Uuid) -> bool {
+    let keys = srv.virtual_players.entries.keys_view()
+    for i in 0..keys.len() {
+        if srv.virtual_players.entries.get_view(keys[i]) is .Some(other) {
+            if other.uuid == uuid && other.owner_key != okey {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn vp_handle_spawn_profile(
+    mut srv: ServerState,
+    owner: str,
+    key: str,
+    name: str,
+    uuid_raw: str,
+    skin_value: str,
+    skin_signature: str,
+    world: str,
+    x: f64,
+    y: f64,
+    z: f64,
+    yaw: f32,
+    pitch: f32,
+    health: f32,
+    listed: bool,
+) needs { xb_net.NetTransport } {
+    if owner.is_empty() || key.is_empty() || !srv.hot_plugins.runtime_owner_loaded(owner) {
+        return
+    }
+    if !is_valid_coord(x) || !is_valid_coord(y) || !is_valid_coord(z) {
+        return
+    }
+    if !std.f32.is_finite(yaw) || !std.f32.is_finite(pitch) {
+        return
+    }
+    // Never silently alias an unknown world to the primary overworld.
+    let .Some(resolved_dim) = managed_resolve(srv, world) else {
+        return
+    }
+    let dim_code = s8_dim_to_u8(resolved_dim)
+    let world_short = xb_api.own_str(managed_name(srv, resolved_dim))
+
+    let okey = vp_composite_key(owner, key)
+    let (profile_name, has_custom_display) = vp_sanitize_profile_name(name)
+    let resolved_uuid = match vp_parse_uuid(uuid_raw) {
+        .Some(parsed) => parsed,
+        .None => vp_uuid_for(owner, key),
+    }
+    // Reject real account identity spoofing (UUID or case-insensitive name) and
+    // cross-bot UUID collisions before despawning any existing bot with the same key.
+    if vp_conflicts_with_real_player(srv, profile_name, resolved_uuid) {
+        return
+    }
+    if vp_uuid_conflicts_other_bot(srv, okey, resolved_uuid) {
+        return
+    }
+
+    if srv.virtual_players.owner_key_to_eid.lookup(okey) is .Some(old_eid) {
+        vp_remove_by_eid(mut srv, old_eid)
+    }
+
+    let safe_hp_in = if std.f32.is_finite(health) { health } else { VP_DEFAULT_HEALTH }
+    let init_max_hp = if safe_hp_in > VP_DEFAULT_HEALTH { safe_hp_in } else { VP_DEFAULT_HEALTH }
+    let init_hp = xb_math.clamp_finite_f32(safe_hp_in, 0.0f32, init_max_hp)
+    let clamped_pitch = clamp_player_pitch(pitch)
+    let eid = vp_alloc_entity_id(mut srv)
+    let own_owner = xb_api.own_str(owner)
+    let own_key = xb_api.own_str(key)
+    let display_name = if has_custom_display { xb_api.own_str(name) } else { "" }
+    // Never retain unsigned or fabricated skin texture properties.
+    let raw_skin_val = skin_value.trim()
+    let raw_skin_sig = skin_signature.trim()
+    let has_signed_skin = !raw_skin_val.is_empty() && !raw_skin_sig.is_empty()
+    let clean_skin_val = if has_signed_skin { xb_api.own_str(raw_skin_val) } else { "" }
+    let clean_skin_sig = if has_signed_skin { xb_api.own_str(raw_skin_sig) } else { "" }
+    let s_eid = vp_format_i32(eid)
+    let s_hp = vp_format_hp(init_hp)
+    let dead = init_hp <= 0.0f32
+
+    let vp = VirtualPlayerEntry {
+        entity_id: eid,
+        owner: own_owner,
+        key: own_key,
+        owner_key: okey.clone(),
+        uuid: resolved_uuid,
+        profile_name,
+        display_name,
+        has_custom_display,
+        skin_value: clean_skin_val,
+        skin_signature: clean_skin_sig,
+        world: world_short,
+        dim: dim_code,
+        x,
+        y,
+        z,
+        vx: 0.0,
+        vy: 0.0,
+        vz: 0.0,
+        fall_distance: 0.0,
+        impulse_y: .None,
+        yaw,
+        pitch: clamped_pitch,
+        on_ground: true,
+        in_water: false,
+        in_cobweb: false,
+        health: init_hp,
+        max_health: init_max_hp,
+        absorption: 0.0f32,
+        food: xb_player.FoodStats.new(),
+        effects: xb_player.EffectSet.new(),
+        dead,
+        listed,
+        crouching: false,
+        sprinting: false,
+        using_item: false,
+        using_hand: 0u8,
+        using_ticks: 0i32,
+        use_duration: 0i32,
+        selected_slot: 0u8,
+        ticks_since_attack: 20u32,
+        input_active: false,
+        input_fwd: 0.0f32,
+        input_strafe: 0.0f32,
+        input_jump: false,
+        input_sprint: false,
+        input_sneak: false,
+        input_yaw: yaw,
+        input_pitch: clamped_pitch,
+        fire_ticks: 0i32,
+        hurt_invuln_ticks: 0u8,
+        last_hurt_raw: 0.0f32,
+        shield_cooldown_ticks: 0u16,
+        wind_charge_cooldown_ticks: 0u16,
+        equipment: vp_empty_equipment(),
+        inventory: vp_empty_inventory(),
+        profile_sent_to: Set.new(),
+        last_sent_entity_flags: 0u8,
+        last_sent_pose: xb_proto.POSE_STANDING,
+        last_sent_living_flags: 0u8,
+        last_sent_health: init_hp,
+        last_sent_absorption: 0.0f32,
+        last_sent_attr_hash: 0u64,
+        k_entity_id: vp_kv_key_entity_id(key),
+        k_hp: vp_kv_key_hp(key),
+        k_by_id: vp_kv_key_by_id(eid),
+        k_is_bot: vp_kv_key_is_bot(key),
+        k_world: vp_kv_key_world(key),
+        k_selected: vp_kv_key_selected(key),
+        s_entity_id: s_eid,
+        s_hp,
+    }
+    vp.last_sent_entity_flags = vp_entity_flags(vp)
+    vp.last_sent_pose = vp_pose(vp)
+    vp.last_sent_living_flags = vp_living_flags(srv, vp)
+    vp.last_sent_attr_hash = vp_compute_attr_hash(srv, vp)
+
+    vp_publish_spawn_kv(mut srv, vp)
+    vp_broadcast_player_info_add(mut srv, mut vp)
+    srv.virtual_players.owner_key_to_eid.insert(okey, eid)
+    vp_owner_index_add(mut srv, owner, eid)
+    srv.virtual_players.entries.insert(eid, move vp)
+    vp_vis_register(mut srv, eid, dim_code, x, z)
+}
+
+priv fn vp_handle_spawn(
+    mut srv: ServerState,
+    owner: str,
+    key: str,
+    name: str,
+    world: str,
+    x: f64,
+    y: f64,
+    z: f64,
+    yaw: f32,
+    pitch: f32,
+    health: f32,
+    listed: bool,
+) needs { xb_net.NetTransport } {
+    vp_handle_spawn_profile(mut srv, owner, key, name, "", "", "", world, x, y, z, yaw, pitch, health, listed)
+}
+
+priv fn vp_handle_move(
+    mut srv: ServerState,
+    owner: str,
+    key: str,
+    x: f64,
+    y: f64,
+    z: f64,
+    yaw: f32,
+    pitch: f32,
+    on_ground: bool,
+) needs { xb_net.NetTransport } {
+    if !is_valid_coord(x) || !is_valid_coord(y) || !is_valid_coord(z) {
+        return
+    }
+    if !std.f32.is_finite(yaw) || !std.f32.is_finite(pitch) {
+        return
+    }
+    let .Some(eid) = vp_entity_id_for(srv, owner, key) else { return }
+    let .Some(vp) = srv.virtual_players.entries.remove(eid) else { return }
+    let clamped_pitch = clamp_player_pitch(pitch)
+    let pos_changed = x != vp.x || y != vp.y || z != vp.z
+    let rot_changed = yaw != vp.yaw || clamped_pitch != vp.pitch
+    let ground_changed = on_ground != vp.on_ground
+    if !pos_changed && !rot_changed && !ground_changed {
+        srv.virtual_players.entries.insert(eid, move vp)
+        return
+    }
+    vp.x = x
+    vp.y = y
+    vp.z = z
+    vp.yaw = yaw
+    vp.pitch = clamped_pitch
+    vp.on_ground = on_ground
+    if on_ground {
+        vp.impulse_y = .None
+        vp.fall_distance = 0.0
+    }
+    let dim = vp.dim
+    if pos_changed {
+        vp_vis_update_pos(mut srv, eid, dim, x, z)
+        vp_vis_prune_watchers_for_move(mut srv, mut vp)
+    }
+    srv.virtual_players.entries.insert(eid, move vp)
+    vp_broadcast_move(mut srv, eid, x, y, z, yaw, clamped_pitch, on_ground, pos_changed, rot_changed, ground_changed)
+}
+
+pub fn vp_resolve_equip_stack(srv: ServerState, item: str, count: i32) -> Option<xb_menu.ItemStack> {
+    let trimmed = item.trim()
+    if trimmed.is_empty() || count <= 0i32 {
+        return .Some(xb_menu.ItemStack.empty())
+    }
+    if trimmed == "air" || trimmed == "minecraft:air" {
+        return .Some(xb_menu.ItemStack.empty())
+    }
+    let clamped_count: u8 = if count > 64i32 { 64u8 } else { count.to_u8() }
+    new_item_stack_by_name(srv, trimmed, clamped_count)
+}
+
+priv fn vp_handle_equip(
+    mut srv: ServerState,
+    owner: str,
+    key: str,
+    slot: i32,
+    item: str,
+    count: i32,
+) needs { xb_net.NetTransport } {
+    if slot < xb_api.VIRTUAL_SLOT_MAIN || slot > xb_api.VIRTUAL_SLOT_HEAD {
+        return
+    }
+    let .Some(eid) = vp_entity_id_for(srv, owner, key) else { return }
+    let .Some(next_stack) = vp_resolve_equip_stack(srv, item, count) else { return }
+    let .Some(vp) = srv.virtual_players.entries.remove(eid) else { return }
+    vk_apply_slot_stack(mut srv, mut vp, slot, move next_stack)
+    srv.virtual_players.entries.insert(eid, move vp)
+}
+
+priv fn vp_handle_health(
+    mut srv: ServerState,
+    owner: str,
+    key: str,
+    health: f32,
+) needs { xb_net.NetTransport } {
+    if !std.f32.is_finite(health) {
+        return
+    }
+    let .Some(eid) = vp_entity_id_for(srv, owner, key) else { return }
+    let .Some(vp) = srv.virtual_players.entries.remove(eid) else { return }
+    let next_hp = xb_math.clamp_finite_f32(health, 0.0f32, vp.max_health)
+    let was_dead = vp.dead
+    let now_dead = next_hp <= 0.0f32
+    if next_hp == vp.health && was_dead == now_dead {
+        srv.virtual_players.entries.insert(eid, move vp)
+        return
+    }
+    vp.health = next_hp
+    vp.dead = now_dead
+    if now_dead {
+        vp.absorption = 0.0f32
+        vp.sprinting = false
+        vp.using_item = false
+        vp.fire_ticks = 0i32
+    } else if was_dead {
+        vp.impulse_y = .None
+        vp.fall_distance = 0.0
+        vp.hurt_invuln_ticks = 0u8
+        vp.last_hurt_raw = 0.0f32
+    }
+    vp_sync_hp_kv(mut srv, mut vp)
+    if !was_dead && now_dead {
+        vp_broadcast_death_feedback(mut srv, eid, vp.x, vp.y, vp.z)
+    }
+    vp_broadcast_metadata_diff(mut srv, mut vp)
+    srv.virtual_players.entries.insert(eid, move vp)
+}
+
+priv fn vp_handle_swing(
+    mut srv: ServerState,
+    owner: str,
+    key: str,
+    hand: i32,
+) needs { xb_net.NetTransport } {
+    let .Some(eid) = vp_entity_id_for(srv, owner, key) else { return }
+    if srv.virtual_players.entries.get_view(eid) is .Some(vp) {
+        if vp.dead {
+            return
+        }
+    } else {
+        return
+    }
+    let norm_hand: i32 = if hand == 1i32 { 1i32 } else { 0i32 }
+    vp_broadcast_swing(mut srv, eid, norm_hand)
+}
+
+priv fn vp_handle_set_pose(
+    mut srv: ServerState,
+    owner: str,
+    key: str,
+    crouching: bool,
+    sprinting: bool,
+    using_item: bool,
+) needs { xb_net.NetTransport } {
+    let .Some(eid) = vp_entity_id_for(srv, owner, key) else { return }
+    let .Some(vp) = srv.virtual_players.entries.remove(eid) else { return }
+    if vp.dead {
+        srv.virtual_players.entries.insert(eid, move vp)
+        return
+    }
+    if vp.crouching == crouching && vp.sprinting == sprinting && vp.using_item == using_item {
+        srv.virtual_players.entries.insert(eid, move vp)
+        return
+    }
+    vp.crouching = crouching
+    vp.sprinting = sprinting
+    vp.using_item = using_item
+    vp_broadcast_metadata_diff(mut srv, mut vp)
+    srv.virtual_players.entries.insert(eid, move vp)
+}
+
+/// Applies one host-authenticated `VirtualPlayerOp` scoped to `owner`.
+pub fn virtual_apply(
+    mut srv: ServerState,
+    owner: str,
+    op: xb_api.VirtualPlayerOp,
+) needs { xb_net.NetTransport, xb_plugins.HotLoader } {
+    match op {
+        .Spawn { key, name, world, x, y, z, yaw, pitch, health, listed } => {
+            vp_handle_spawn(mut srv, owner, key, name, world, x, y, z, yaw, pitch, health, listed)
+        },
+        .SpawnProfile { key, name, uuid, skin_value, skin_signature, world, x, y, z, yaw, pitch, health, listed } => {
+            vp_handle_spawn_profile(mut srv, owner, key, name, uuid, skin_value, skin_signature, world, x, y, z, yaw, pitch, health, listed)
+        },
+        .Remove { key } => {
+            if vp_entity_id_for(srv, owner, key) is .Some(eid) {
+                vp_remove_by_eid(mut srv, eid)
+            }
+        },
+        .Move { key, x, y, z, yaw, pitch, on_ground } => {
+            vp_handle_move(mut srv, owner, key, x, y, z, yaw, pitch, on_ground)
+        },
+        .SetInput { key, forward, strafe, jump, sprint, sneak, yaw, pitch } => {
+            vp_handle_set_input(mut srv, owner, key, forward, strafe, jump, sprint, sneak, yaw, pitch)
+        },
+        .Equip { key, slot, item, count } => {
+            vp_handle_equip(mut srv, owner, key, slot, item, count)
+        },
+        .EquipStack { key, slot, item, count, display_name, lore, enchants, potion } => {
+            vp_handle_equip_stack(mut srv, owner, key, slot, item, count, display_name, lore.view_of(), enchants.view_of(), potion)
+        },
+        .SaveKit { kit_id, slots } => {
+            let _ = vp_handle_save_kit(mut srv, owner, kit_id, slots.view_of())
+        },
+        .ApplyKit { key, kit_id } => {
+            let _ = vp_handle_apply_kit(mut srv, owner, key, kit_id)
+        },
+        .DeleteKit { kit_id } => {
+            let _ = vp_handle_delete_kit(mut srv, owner, kit_id)
+        },
+        .Health { key, health } => {
+            vp_handle_health(mut srv, owner, key, health)
+        },
+        .Swing { key, hand } => {
+            vp_handle_swing(mut srv, owner, key, hand)
+        },
+        .Attack { key, target, damage } => {
+            vp_handle_attack_from_virtual(mut srv, owner, key, target, damage)
+        },
+        .AttackEntity { key, target_eid } => {
+            vp_handle_attack_entity(mut srv, owner, key, target_eid)
+        },
+        .UseItem { key, hand } => {
+            vp_handle_use_item(mut srv, owner, key, hand)
+        },
+        .ReleaseUseItem { key } => {
+            vp_handle_release_use_item(mut srv, owner, key)
+        },
+        .UseItemOn { key, x, y, z, face, hit_x, hit_y, hit_z, hand } => {
+            vp_handle_use_item_on(mut srv, owner, key, x, y, z, face, hit_x, hit_y, hit_z, hand)
+        },
+        .SelectSlot { key, slot } => {
+            vp_handle_select_slot(mut srv, owner, key, slot)
+        },
+        .SwapOffhand { key } => {
+            vp_handle_swap_offhand(mut srv, owner, key)
+        },
+        .SwapSlots { key, slot_a, slot_b } => {
+            vp_handle_swap_slots(mut srv, owner, key, slot_a, slot_b)
+        },
+        .SetSlotPotion { target, slot, potion } => {
+            vp_handle_set_slot_potion(mut srv, owner, target, slot, potion)
+        },
+        .SetPose { key, crouching, sprinting, using_item } => {
+            vp_handle_set_pose(mut srv, owner, key, crouching, sprinting, using_item)
+        },
+        .QueryCombatState { request, target } => {
+            vp_handle_query_combat_state(mut srv, owner, request, target)
+        },
+        .QueryNearbyEntities { request, world, x, y, z, radius } => {
+            vp_handle_query_nearby_entities(mut srv, owner, request, world, x, y, z, radius)
+        },
+        .QueryRaycast { request, world, ox, oy, oz, dx, dy, dz, max_dist } => {
+            vp_handle_query_raycast(mut srv, owner, request, world, ox, oy, oz, dx, dy, dz, max_dist)
+        },
+        .QueryPathfind { request, world, sx, sy, sz, gx, gy, gz, max_nodes } => {
+            vp_handle_query_pathfind(mut srv, owner, request, world, sx, sy, sz, gx, gy, gz, max_nodes)
+        },
+        .QueryExplosionDamage { request, world, x, y, z, power, target } => {
+            vp_handle_query_explosion_damage(mut srv, owner, request, world, x, y, z, power, target)
+        },
+        .QueryIsBot { request, target } => {
+            vp_handle_query_is_bot(mut srv, owner, request, target)
+        },
+        .QueryHasEffect { request, target, effect } => {
+            vp_handle_query_has_effect(mut srv, owner, request, target, effect)
+        },
+        .QueryInventory { request, key } => {
+            vp_handle_query_inventory(mut srv, owner, request, key)
+        },
+    }
+}
+
+/// Advances virtual-player timers, despawns entries whose owner or custom dimension
+/// unloaded, syncs player-list entries for new viewers, and reconciles chunk-indexed visibility.
+pub fn virtual_tick(mut srv: ServerState) needs { xb_net.NetTransport, xb_plugins.HotLoader } {
+    if srv.virtual_players.entries.is_empty() {
+        return
+    }
+
+    // 1. Despawn virtual players whose owning plugin is no longer loaded.
+    let dead_owners: Vec<str> = []
+    {
+        let okeys = srv.virtual_players.owner_to_eids.keys_view()
+        for i in 0..okeys.len() {
+            let own = okeys[i]
+            if !srv.hot_plugins.runtime_owner_loaded(own) {
+                dead_owners.push(own.clone())
+            }
+        }
+    }
+    for i in 0..dead_owners.len() {
+        vp_remove_all_for_owner(mut srv, dead_owners[i])
+    }
+    if srv.virtual_players.entries.is_empty() {
+        return
+    }
+
+    // 2. Despawn virtual players residing in unloaded managed custom dimensions.
+    let dead_dims: Vec<u8> = []
+    {
+        let dkeys = srv.virtual_players.dim_counts.keys_view()
+        for i in 0..dkeys.len() {
+            let dc = dkeys[i]
+            if dc >= 3u8 && !srv.stage10.managed.contains(dc) {
+                dead_dims.push(dc)
+            }
+        }
+    }
+    for i in 0..dead_dims.len() {
+        vp_remove_all_in_dim(mut srv, dead_dims[i])
+    }
+    if srv.virtual_players.entries.is_empty() {
+        return
+    }
+
+    // Unloading an owner also reconciles visibility mid-tick. Do not age
+    // surviving players' combat timers twice for the same server tick.
+    if srv.virtual_players.last_timer_tick == .Some(srv.tick) {
+        vp_vis_tick(mut srv)
+        return
+    }
+    srv.virtual_players.last_timer_tick = .Some(srv.tick)
+
+    // 3. Advance invulnerability / shield cooldown timers on active virtual players.
+    let eids = std.mem.replace(mut srv.virtual_players.eid_buf, [])
+    eids.clear()
+    {
+        let ek = srv.virtual_players.entries.keys_view()
+        for i in 0..ek.len() {
+            eids.push(ek[i])
+        }
+    }
+    for i in 0..eids.len() {
+        let eid = eids[i]
+        if srv.virtual_players.entries.remove(eid) is .Some(vp) {
+            if vp.hurt_invuln_ticks > 0u8 {
+                vp.hurt_invuln_ticks -= 1u8
+                if vp.hurt_invuln_ticks == 0u8 {
+                    vp.last_hurt_raw = 0.0f32
+                }
+            }
+            if vp.shield_cooldown_ticks > 0u16 {
+                vp.shield_cooldown_ticks -= 1u16
+            }
+            if vp.wind_charge_cooldown_ticks > 0u16 {
+                vp.wind_charge_cooldown_ticks -= 1u16
+            }
+            if vp.ticks_since_attack < 2147483647u32 {
+                vp.ticks_since_attack += 1u32
+            }
+            if !vp.dead {
+                vp_tick_effects(mut srv, mut vp)
+                vp_tick_use_item(mut srv, mut vp)
+                if vp.input_active {
+                    vp_tick_physics(mut srv, mut vp)
+                }
+            }
+            srv.virtual_players.entries.insert(eid, move vp)
+        }
+    }
+    eids.clear()
+    srv.virtual_players.eid_buf = move eids
+
+    // 4. Reconcile player profiles and world/range/chunk-indexed watchers.
+    vp_vis_tick(mut srv)
+}

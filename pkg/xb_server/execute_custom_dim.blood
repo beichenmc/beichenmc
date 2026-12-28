@@ -1,0 +1,1477 @@
+/// Custom-dimension routing, execution context, permission-aware selector
+/// resolution, entity relations/eye-heights, and extended `/execute` chain AST
+/// and parser for Stage 7 commands.
+///
+/// All dimension lookups go strictly through `managed_resolve` and the server's
+/// active-dimension swap state (`srv.active_dim`) — unknown or unloaded
+/// `SurvivalDim.Custom(u8)` slots are refused without falling back to Overworld.
+namespace xb_server
+
+/// Sentinel returned by `exec_enter_dim` when the requested dimension is already
+/// active (`MANAGED_SLOT_MAX` is `254u8`, so `255u8` never collides with a slot).
+priv const EXEC_DIM_ALREADY_ACTIVE: u8 = 255u8
+
+/// Maximum valid slot count accepted for a single `execute if slots` query.
+priv const EXEC_MAX_ENTITY_INV_SLOTS: u64 = 41u64
+
+/// Maximum cumulative fork branches expanded by a single `/execute` chain
+/// (matches Rust/Vanilla default `max_command_forks`).
+priv const EXEC_MAX_FORKS: u64 = 65536u64
+
+/// Store destination kind for `execute store result|success ...`.
+@derive(Copy)
+priv enum ExecStoreKind {
+    Score
+    Bossbar
+    Entity
+    Block
+    Storage
+}
+
+/// Planned `execute store` sink bound against a branch's source before the tail runs.
+priv struct ExecStoreSink {
+    kind: ExecStoreKind,
+    is_result: bool,
+    is_value: bool,
+    holders: Vec<str>,
+    objective: str,
+    id: str,
+    target_eid: i32,
+    block_dim: xb_survival.SurvivalDim,
+    block_pos: xb_math.BlockPos,
+    path: str,
+    num_kind: str,
+    scale: f64,
+}
+
+/// Extended per-branch execution context carrying anchor mode, fork bit,
+/// original caller connection (for permission checks across `as`/`on`/`summon`),
+/// and chained `store` callbacks (`CommandSourceStack`).
+priv struct ExecCtxExt {
+    base: CmdExecCtx,
+    anchor_eyes: bool,
+    forked: bool,
+    caller_conn: u64,
+    stores: Vec<ExecStoreSink>,
+}
+
+/// Extended `/execute` clause covering the full Vanilla 26.4.1 / Rust grammar.
+priv enum ExecSubExt {
+    As(xb_commands.EntitySelector)
+    At(xb_commands.EntitySelector)
+    Positioned(xb_commands.Coord3)
+    PositionedAs(xb_commands.EntitySelector)
+    PositionedOver(str)
+    Align(str)
+    FacingPos(xb_commands.Coord3)
+    FacingEntity { target: xb_commands.EntitySelector, anchor_eyes: bool }
+    RotatedRot(f32, f32)
+    RotatedAs(xb_commands.EntitySelector)
+    In(str)
+    Anchored(bool)
+    Summon(str)
+    On(str)
+    StoreScore { is_result: bool, target: xb_commands.EntitySelector, obj: str }
+    StoreBossbar { is_result: bool, id: str, is_value: bool }
+    StoreBlock { is_result: bool, pos: xb_commands.Coord3, path: str, kind: str, scale: f64 }
+    StoreEntity { is_result: bool, target: xb_commands.EntitySelector, path: str, kind: str, scale: f64 }
+    StoreStorage { is_result: bool, id: str, path: str, kind: str, scale: f64 }
+    IfEntity(xb_commands.EntitySelector)
+    UnlessEntity(xb_commands.EntitySelector)
+    IfLoaded { pos: xb_commands.Coord3 }
+    UnlessLoaded { pos: xb_commands.Coord3 }
+    IfBlock { pos: xb_commands.Coord3, block: str }
+    UnlessBlock { pos: xb_commands.Coord3, block: str }
+    IfBlocks { from: xb_commands.Coord3, to: xb_commands.Coord3, dest: xb_commands.Coord3, masked: bool }
+    UnlessBlocks { from: xb_commands.Coord3, to: xb_commands.Coord3, dest: xb_commands.Coord3, masked: bool }
+    IfDataBlock { pos: xb_commands.Coord3, path: str }
+    UnlessDataBlock { pos: xb_commands.Coord3, path: str }
+    IfDataEntity { target: xb_commands.EntitySelector, path: str }
+    UnlessDataEntity { target: xb_commands.EntitySelector, path: str }
+    IfDataStorage { id: str, path: str }
+    UnlessDataStorage { id: str, path: str }
+    IfItemsEntity { target: xb_commands.EntitySelector, slot: str, predicate: str }
+    UnlessItemsEntity { target: xb_commands.EntitySelector, slot: str, predicate: str }
+    IfItemsBlock { pos: xb_commands.Coord3, slot: str, predicate: str }
+    UnlessItemsBlock { pos: xb_commands.Coord3, slot: str, predicate: str }
+    IfSlotsEntity { target: xb_commands.EntitySelector, slot: str }
+    UnlessSlotsEntity { target: xb_commands.EntitySelector, slot: str }
+    IfSlotsBlock { pos: xb_commands.Coord3, slot: str }
+    UnlessSlotsBlock { pos: xb_commands.Coord3, slot: str }
+    IfDimension(str)
+    UnlessDimension(str)
+    IfBiome { pos: xb_commands.Coord3, biome: str }
+    UnlessBiome { pos: xb_commands.Coord3, biome: str }
+    IfScore {
+        target: xb_commands.EntitySelector,
+        obj: str,
+        cmp: xb_commands.ScoreCmp,
+        rhs_target: xb_commands.EntitySelector,
+        rhs_obj: str,
+    }
+    UnlessScore {
+        target: xb_commands.EntitySelector,
+        obj: str,
+        cmp: xb_commands.ScoreCmp,
+        rhs_target: xb_commands.EntitySelector,
+        rhs_obj: str,
+    }
+    IfScoreMatches { target: xb_commands.EntitySelector, obj: str, range: xb_commands.IntRange }
+    UnlessScoreMatches { target: xb_commands.EntitySelector, obj: str, range: xb_commands.IntRange }
+    IfStopwatch { id: str, range: xb_commands.FloatRange }
+    UnlessStopwatch { id: str, range: xb_commands.FloatRange }
+    IfPredicate(str)
+    UnlessPredicate(str)
+    IfFunction(str)
+    UnlessFunction(str)
+}
+
+/// Non-recursive extended `/execute` chain with bounded nesting depth.
+priv struct ExecChainExt {
+    subcommands: Vec<ExecSubExt>,
+    run_raw: Option<str>,
+}
+
+// ---------------------------------------------------------------------------
+// Dimension resolution, bounds, scaling, and active-dimension switching
+// ---------------------------------------------------------------------------
+
+/// True when `dim` refers to a builtin dimension or a live managed custom slot.
+priv fn exec_dim_is_loaded(srv: ServerState, dim: xb_survival.SurvivalDim) -> bool {
+    match dim {
+        .Overworld | .Nether | .TheEnd => true,
+        .Custom(code) => ml_is_valid_slot_code(code) && srv.stage10.managed.contains(code),
+    }
+}
+
+/// Resolves a dimension alias or registry key strictly via `managed_resolve`.
+/// Never falls back to Overworld for empty, unknown, or unloaded names.
+priv fn exec_resolve_dim(srv: ServerState, raw: str) -> Option<xb_survival.SurvivalDim> {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    managed_resolve(srv, trimmed)
+}
+
+/// Returns the canonical registry key for a loaded dimension, or `.None`.
+priv fn exec_dim_key(srv: ServerState, dim: xb_survival.SurvivalDim) -> Option<str> {
+    if !exec_dim_is_loaded(srv, dim) {
+        return .None
+    }
+    let key = managed_key(srv, dim)
+    if key.is_empty() { .None } else { .Some(key) }
+}
+
+/// Returns `(min_y, max_y_exclusive)` for `dim` without consulting `srv.light`.
+priv fn exec_dim_bounds(srv: ServerState, dim: xb_survival.SurvivalDim) -> Option<(i32, i32)> {
+    match dim {
+        .Overworld => {
+            let min_y = xb_world_core.OVERWORLD_MIN_Y
+            .Some((min_y, min_y + xb_world_core.OVERWORLD_SECTIONS.to_i32() * 16))
+        },
+        .Nether => {
+            let min_y = S10_NETHER_MIN_Y
+            .Some((min_y, min_y + S10_NETHER_SECTIONS.to_i32() * 16))
+        },
+        .TheEnd => {
+            let min_y = S10_END_MIN_Y
+            .Some((min_y, min_y + S10_END_SECTIONS.to_i32() * 16))
+        },
+        .Custom(code) => {
+            if !ml_is_valid_slot_code(code) {
+                return .None
+            }
+            match srv.stage10.managed.get_view(code) {
+                .Some(ml) => {
+                    let (min_y, sections, _, _) = ml_env_bounds(srv, ml.env)
+                    .Some((min_y, min_y + sections.to_i32() * 16))
+                },
+                .None => .None,
+            }
+        },
+    }
+}
+
+/// Vanilla coordinate scale for `dim` (`8.0` for nether env, `1.0` otherwise).
+priv fn exec_dim_coord_scale(srv: ServerState, dim: xb_survival.SurvivalDim) -> Option<f64> {
+    match dim {
+        .Overworld | .TheEnd => .Some(1.0),
+        .Nether => .Some(8.0),
+        .Custom(code) => {
+            if !ml_is_valid_slot_code(code) {
+                return .None
+            }
+            match srv.stage10.managed.get_view(code) {
+                .Some(ml) => .Some(if ml.env == "nether" { 8.0 } else { 1.0 }),
+                .None => .None,
+            }
+        },
+    }
+}
+
+/// Teleportation scale applied once by `execute in <dim>` when changing levels.
+priv fn exec_dim_teleport_scale(
+    srv: ServerState,
+    from: xb_survival.SurvivalDim,
+    to: xb_survival.SurvivalDim,
+) -> Option<f64> {
+    let .Some(fs) = exec_dim_coord_scale(srv, from) else { return .None }
+    let .Some(ts) = exec_dim_coord_scale(srv, to) else { return .None }
+    .Some(fs / ts)
+}
+
+/// Switches `srv.active_dim` to `dim` from any starting active dimension,
+/// returning a restore token for `exec_leave_dim`. Returns `.None` without
+/// mutating active state when `dim` is an invalid or unloaded custom slot.
+priv fn exec_enter_dim(mut srv: ServerState, dim: xb_survival.SurvivalDim) -> Option<u8> {
+    if !exec_dim_is_loaded(srv, dim) {
+        return .None
+    }
+    let target_code = ml_dim_code(dim)
+    if srv.active_dim == target_code {
+        return .Some(EXEC_DIM_ALREADY_ACTIVE)
+    }
+    let prev = dim_suspend(mut srv)
+    if target_code == 0u8 {
+        return .Some(prev)
+    }
+    if dim_enter(mut srv, dim) {
+        .Some(prev)
+    } else {
+        dim_resume(mut srv, prev)
+        .None
+    }
+}
+
+/// Restores the active dimension saved by `exec_enter_dim`.
+priv fn exec_leave_dim(mut srv: ServerState, token: u8) {
+    if token == EXEC_DIM_ALREADY_ACTIVE {
+        return
+    }
+    dim_leave(mut srv)
+    if token != 0u8 {
+        dim_resume(mut srv, token)
+    }
+}
+
+/// True when `bpos` is inside `dim`'s coordinate bounds and its chunk is loaded.
+priv fn exec_block_pos_loaded(
+    srv: ServerState,
+    dim: xb_survival.SurvivalDim,
+    bpos: xb_math.BlockPos,
+) -> bool {
+    if !s7_valid_block_xz(bpos.x, bpos.z) {
+        return false
+    }
+    let .Some((min_y, max_y)) = exec_dim_bounds(srv, dim) else {
+        return false
+    }
+    bpos.y >= min_y && bpos.y < max_y && cmd_world_has_chunk(srv, dim, bpos.chunk_pos())
+}
+
+/// Validates world bounds and loaded state for `bpos` in `dim`.
+priv fn exec_check_loaded_block(
+    srv: ServerState,
+    dim: xb_survival.SurvivalDim,
+    bpos: xb_math.BlockPos,
+) -> Result<(), str> {
+    if !exec_dim_is_loaded(srv, dim) {
+        return .Err("Unknown dimension")
+    }
+    if !s7_valid_block_xz(bpos.x, bpos.z) {
+        return .Err("That position is out of this world!")
+    }
+    let .Some((min_y, max_y)) = exec_dim_bounds(srv, dim) else {
+        return .Err("Unknown dimension")
+    }
+    if bpos.y < min_y || bpos.y >= max_y {
+        return .Err("That position is out of this world!")
+    }
+    if !cmd_world_has_chunk(srv, dim, bpos.chunk_pos()) {
+        return .Err("That position is not loaded")
+    }
+    .Ok(())
+}
+
+/// Resolves the biome registry id at `bpos` in `dim` using active-dim swapping
+/// so `SurvivalDim.Custom(u8)` never reads `end_world`.
+priv fn exec_biome_at(
+    mut srv: ServerState,
+    dim: xb_survival.SurvivalDim,
+    bpos: xb_math.BlockPos,
+) -> Result<str, str> {
+    if exec_check_loaded_block(srv, dim, bpos) is .Err(e) {
+        return .Err(e)
+    }
+    let .Some(tok) = exec_enter_dim(mut srv, dim) else {
+        return .Err("Unknown dimension")
+    }
+    let cp = bpos.chunk_pos()
+    let found = false
+    let bid: u32 = 0u32
+    if srv.world.get_chunk_view(cp) is .Some(col) {
+        if col.section_index(bpos.y) is .Some(si) {
+            let qx = ((bpos.x & 15) >> 2).to_u64()
+            let qy = (((bpos.y - col.min_y) & 15) >> 2).to_u64()
+            let qz = ((bpos.z & 15) >> 2).to_u64()
+            bid = col.sections[si].get_biome(qx, qy, qz)
+            found = true
+        }
+    }
+    exec_leave_dim(mut srv, tok)
+    if !found {
+        return .Err("That position is not loaded")
+    }
+    let idx = bid.to_u64()
+    if idx < srv.biome_names.len() {
+        return .Ok(srv.biome_names[idx].clone())
+    }
+    .Ok(xb_worldgen.biome_name_from_id(bid))
+}
+
+/// Evaluates `execute positioned over <heightmap>` in `dim`.
+priv fn exec_heightmap_y(
+    mut srv: ServerState,
+    dim: xb_survival.SurvivalDim,
+    kind: str,
+    x: f64,
+    z: f64,
+) -> Result<f64, str> {
+    if kind != "world_surface"
+        && kind != "ocean_floor"
+        && kind != "motion_blocking"
+        && kind != "motion_blocking_no_leaves" {
+        return .Err("Invalid heightmap '$kind'")
+    }
+    if !exec_dim_is_loaded(srv, dim) {
+        return .Err("Unknown dimension")
+    }
+    let bx = xb_math.floor_f64(x)
+    let bz = xb_math.floor_f64(z)
+    if !s7_valid_block_xz(bx, bz) {
+        return .Err("That position is out of this world!")
+    }
+    let cp = xb_math.ChunkPos.new(bx >> 4, bz >> 4)
+    if !cmd_world_has_chunk(srv, dim, cp) {
+        return .Err("That position is not loaded")
+    }
+    let .Some(tok) = exec_enter_dim(mut srv, dim) else {
+        return .Err("Unknown dimension")
+    }
+    let lx = (bx & 15).to_u64()
+    let lz = (bz & 15).to_u64()
+    let found = false
+    let height: i32 = 0
+    if srv.world.get_chunk_view(cp) is .Some(col) {
+        if kind == "world_surface" {
+            height = col.world_surface.first_available(lx, lz)
+            found = true
+        } else if kind == "motion_blocking" {
+            height = col.motion_blocking.first_available(lx, lz)
+            found = true
+        } else if kind == "motion_blocking_no_leaves" {
+            height = col.motion_blocking_no_leaves.first_available(lx, lz)
+            found = true
+        } else {
+            // Scan downward from world_surface for the first non-fluid/non-air block.
+            let top = col.world_surface.first_available(lx, lz)
+            let min_y = col.min_y
+            height = min_y
+            let y = top - 1
+            while y >= min_y {
+                let st = srv.world.get_block(xb_math.BlockPos.new(bx, y, bz))
+                if st != 0u32 {
+                    let bname = s6_block_name_for_state(srv, st)
+                    if bname != "minecraft:air"
+                        && bname != "minecraft:cave_air"
+                        && bname != "minecraft:void_air"
+                        && bname != "minecraft:water"
+                        && bname != "minecraft:bubble_column"
+                        && bname != "minecraft:kelp"
+                        && bname != "minecraft:kelp_plant"
+                        && bname != "minecraft:seagrass"
+                        && bname != "minecraft:tall_seagrass" {
+                        height = y + 1
+                        break
+                    }
+                }
+                y -= 1
+            }
+            found = true
+        }
+    }
+    exec_leave_dim(mut srv, tok)
+    if !found {
+        return .Err("That position is not loaded")
+    }
+    .Ok(height.to_f64())
+}
+
+// ---------------------------------------------------------------------------
+// Context, selectors, eye heights, look-at math, and entity relations
+// ---------------------------------------------------------------------------
+
+priv fn exec_clone_store_sink(s: ExecStoreSink) -> ExecStoreSink {
+    let h: Vec<str> = Vec.with_capacity(s.holders.len())
+    for i in 0..s.holders.len() {
+        h.push(s.holders[i].clone())
+    }
+    ExecStoreSink {
+        kind: s.kind,
+        is_result: s.is_result,
+        is_value: s.is_value,
+        holders: move h,
+        objective: s.objective.clone(),
+        id: s.id.clone(),
+        target_eid: s.target_eid,
+        block_dim: s.block_dim,
+        block_pos: s.block_pos,
+        path: s.path.clone(),
+        num_kind: s.num_kind.clone(),
+        scale: s.scale,
+    }
+}
+
+priv fn exec_clone_store_sinks(src: [ExecStoreSink]) -> Vec<ExecStoreSink> {
+    let out: Vec<ExecStoreSink> = Vec.with_capacity(src.len())
+    for i in 0..src.len() {
+        out.push(exec_clone_store_sink(src[i]))
+    }
+    out
+}
+
+priv fn exec_ctx_ext_from_base(ctx: CmdExecCtx) -> ExecCtxExt {
+    ExecCtxExt {
+        base: clone_exec_ctx(ctx),
+        anchor_eyes: false,
+        forked: false,
+        caller_conn: 0u64,
+        stores: [],
+    }
+}
+
+priv fn exec_ctx_ext_for_caller(srv: ServerState, ctx: CmdExecCtx) -> ExecCtxExt {
+    let caller_conn: u64 = if ctx.is_rcon {
+        0u64
+    } else {
+        find_conn_by_entity_id(srv, ctx.origin_id) ?? 0u64
+    }
+    ExecCtxExt {
+        base: clone_exec_ctx(ctx),
+        anchor_eyes: false,
+        forked: false,
+        caller_conn,
+        stores: [],
+    }
+}
+
+priv fn exec_ctx_ext_clone(ctx: ExecCtxExt) -> ExecCtxExt {
+    ExecCtxExt {
+        base: clone_exec_ctx(ctx.base),
+        anchor_eyes: ctx.anchor_eyes,
+        forked: ctx.forked,
+        caller_conn: ctx.caller_conn,
+        stores: exec_clone_store_sinks(ctx.stores.view_of()),
+    }
+}
+
+priv fn exec_can_use_selectors(ctx: CmdExecCtx) -> bool {
+    ctx.is_rcon || ctx.op_level >= 2u8
+}
+
+priv fn exec_selector_allowed(sel: xb_commands.EntitySelector, ctx: CmdExecCtx) -> bool {
+    sel.kind == .PlayerName || sel.kind == .EntityUuid || exec_can_use_selectors(ctx)
+}
+
+/// Resolves `sel` with permission checks (`COMMANDS_ENTITY_SELECTORS` requires
+/// op level >= 2 or RCON) and refuses unloaded non-global dimensions.
+priv fn exec_resolve_selector(
+    mut srv: ServerState,
+    sel: xb_commands.EntitySelector,
+    ctx: CmdExecCtx,
+) -> Result<Vec<i32>, str> {
+    if !exec_selector_allowed(sel, ctx) {
+        return .Err("Selector not allowed")
+    }
+    if !s7_selector_global_players(sel) && !exec_dim_is_loaded(srv, ctx.dim) {
+        return .Err("Unknown dimension")
+    }
+    .Ok(resolve_selector_entities(mut srv, sel, ctx))
+}
+
+/// Collects all tracked scoreboard holder names across objectives (for `*`).
+priv fn exec_all_tracked_holders(srv: ServerState) -> Vec<str> {
+    let seen: Set<str> = Set.new()
+    let out: Vec<str> = []
+    let okeys = srv.stage7.scoreboard.objectives.keys_view()
+    for i in 0..okeys.len() {
+        if srv.stage7.scoreboard.objectives.get_view(okeys[i]) is .Some(obj) {
+            let hkeys = obj.scores.keys_view()
+            for j in 0..hkeys.len() {
+                if seen.insert(hkeys[j].clone()) {
+                    out.push(hkeys[j].clone())
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Resolves scoreboard holders with permission checks and `*` wildcard support.
+priv fn exec_resolve_holders(
+    mut srv: ServerState,
+    sel: xb_commands.EntitySelector,
+    ctx: CmdExecCtx,
+    allow_wildcard: bool,
+) -> Result<Vec<str>, str> {
+    if sel.kind == .PlayerName && sel.target_name == "*" {
+        if !allow_wildcard {
+            return .Err("No score holders found")
+        }
+        let all = exec_all_tracked_holders(srv)
+        if all.is_empty() {
+            return .Err("No score holders found")
+        }
+        return .Ok(all)
+    }
+    if !exec_selector_allowed(sel, ctx) {
+        return .Err("Selector not allowed")
+    }
+    if !s7_selector_global_players(sel) && !exec_dim_is_loaded(srv, ctx.dim) {
+        return .Err("Unknown dimension")
+    }
+    .Ok(resolve_holder_names(mut srv, sel, ctx))
+}
+
+/// Exact eye height for `eid` (player crouch-aware, mob table, fallback `0.85 * h`).
+priv fn exec_entity_eye_height(srv: ServerState, eid: i32) -> Option<f64> {
+    if find_conn_by_entity_id(srv, eid) is .Some(cid) {
+        if srv.sessions.get_view(cid) is .Some(s) {
+            return .Some(s8_orb_player_eye_height(s))
+        }
+        return .None
+    }
+    let ueid = eid.cast_unsigned()
+    if srv.stage8.mobs.kind_of(ueid) is .Some(mk) {
+        let eh = xb_mobs.mob_eye_height(mk)
+        if eh >= 0.0 {
+            return .Some(eh)
+        }
+        return .Some(xb_mobs.mob_spec(mk).height * 0.85)
+    }
+    if srv.ground_stacks.contains(eid) {
+        return .Some(0.2125)
+    }
+    for i in 0..srv.stage7.falling_blocks.len() {
+        let fb = srv.stage7.falling_blocks[i]
+        if fb.entity_id == eid && fb.alive {
+            return .Some(0.833)
+        }
+    }
+    for i in 0..srv.stage8.extras.len() {
+        let e = srv.stage8.extras[i]
+        if e.entity_id == eid && e.alive {
+            let (_, eh) = s8_extra_dims(e.kind, e.size)
+            return .Some(eh * 0.85)
+        }
+    }
+    for i in 0..srv.stage8.xp_orbs.len() {
+        let o = srv.stage8.xp_orbs[i]
+        if o.entity_id == eid && o.alive {
+            return .Some(0.25)
+        }
+    }
+    .None
+}
+
+/// Returns the anchor-adjusted point `(x, y, z)` for `ctx` (feet or eyes).
+priv fn exec_ctx_anchor_pos(srv: ServerState, ctx: ExecCtxExt) -> (f64, f64, f64) {
+    if ctx.anchor_eyes && ctx.base.origin_id >= 0 {
+        if exec_entity_eye_height(srv, ctx.base.origin_id) is .Some(h) {
+            return (ctx.base.ox, ctx.base.oy + h, ctx.base.oz)
+        }
+    }
+    (ctx.base.ox, ctx.base.oy, ctx.base.oz)
+}
+
+/// Resolves a block position respecting `ctx.anchor_eyes` for local (`^`) coordinates.
+priv fn exec_resolve_block_pos_ext(
+    srv: ServerState,
+    coord: xb_commands.Coord3,
+    ctx: ExecCtxExt,
+) -> xb_math.BlockPos {
+    if coord.is_local() {
+        let (ax, ay, az) = exec_ctx_anchor_pos(srv, ctx)
+        let v = coord.resolve_with_rot(ax, ay, az, ctx.base.yaw, ctx.base.pitch)
+        xb_math.BlockPos.new(floor_to_i32(v.x), floor_to_i32(v.y), floor_to_i32(v.z))
+    } else {
+        s7_resolve_block_pos(coord, ctx.base)
+    }
+}
+
+/// Returns `(yaw, pitch)` looking from `(sx, sy, sz)` to `(tx, ty, tz)`, matching
+/// Rust `Dispatcher::look_at` and Vanilla `Entity.lookAt`.
+priv fn exec_look_at_angles(
+    sx: f64,
+    sy: f64,
+    sz: f64,
+    tx: f64,
+    ty: f64,
+    tz: f64,
+) -> (f32, f32) {
+    let xd = tx - sx
+    let yd = ty - sy
+    let zd = tz - sz
+    let sd = (xd * xd + zd * zd).sqrt()
+    let x_rot = xb_math.wrap_degrees_f32((-(s7_atan2(yd, sd) * 57.2957763671875)).to_f32())
+    let y_rot = xb_math.wrap_degrees_f32((s7_atan2(zd, xd) * 57.2957763671875 - 90.0).to_f32())
+    (y_rot, x_rot)
+}
+
+/// Resolves entity relations tracked by `Stage8State` for `execute on <relation>`.
+priv fn exec_related_entities(srv: ServerState, eid: i32, relation: str) -> Vec<i32> {
+    let out: Vec<i32> = []
+    if eid < 0 {
+        return out
+    }
+    if relation == "vehicle" {
+        if srv.stage8.rider_vehicle.lookup(eid) is .Some(vid) {
+            out.push(vid.cast_signed())
+        }
+    } else if relation == "passengers" {
+        if srv.stage8.vehicle_passengers.lookup(eid.cast_unsigned()) is .Some(list) {
+            for i in 0..list.len() {
+                out.push(list[i])
+            }
+        }
+    } else if relation == "controller" {
+        if srv.stage8.vehicle_passengers.lookup(eid.cast_unsigned()) is .Some(list) {
+            if !list.is_empty() {
+                out.push(list[0])
+            }
+        }
+    } else if relation == "owner" {
+        if srv.stage8.trident_owner.lookup(eid) is .Some(oid) && oid >= 0 {
+            out.push(oid)
+        }
+    }
+    out
+}
+
+priv fn exec_word_at_skip_ws(s: str, pos: u64) -> str {
+    let n = s.len()
+    let i = pos
+    while i < n && xb_commands.is_ascii_ws(s.byte(i)) {
+        i += 1u64
+    }
+    if i >= n || !s.is_char_boundary(i) {
+        return ""
+    }
+    let end = i
+    while end < n && !xb_commands.is_ascii_ws(s.byte(end)) {
+        end += 1u64
+    }
+    if end <= i || !s.is_char_boundary(end) {
+        return ""
+    }
+    xb_commands.ascii_lower_str(s[i..end].clone())
+}
+
+priv fn exec_prev_word_before(s: str, pos: u64) -> str {
+    let n = s.len()
+    let end = if pos > n { n } else { pos }
+    while end > 0u64 && xb_commands.is_ascii_ws(s.byte(end - 1u64)) {
+        end -= 1u64
+    }
+    let start = end
+    while start > 0u64 && !xb_commands.is_ascii_ws(s.byte(start - 1u64)) {
+        start -= 1u64
+    }
+    if end <= start || !s.is_char_boundary(start) || !s.is_char_boundary(end) {
+        return ""
+    }
+    xb_commands.ascii_lower_str(s[start..end].clone())
+}
+
+priv fn exec_cursor_at_missing_cond(val: xb_commands.OcmValidatedCmd) -> bool {
+    if val.error_cursor_byte < 0i64 {
+        return false
+    }
+    let pos = val.error_cursor_byte.to_u64()
+    let kw = exec_word_at_skip_ws(val.cmd, pos)
+    if kw != "stopwatch" && kw != "predicate" && kw != "slots" {
+        return false
+    }
+    let prev = exec_prev_word_before(val.cmd, pos)
+    prev == "if" || prev == "unless"
+}
+
+priv fn exec_strip_return_run(raw: str) -> Option<str> {
+    let trimmed = raw.trim()
+    let body = if trimmed.starts_with("/") { trimmed[1u64..trimmed.len()].trim() } else { trimmed }
+    if body.is_empty() {
+        return .None
+    }
+    let w1 = exec_first_word(body)
+    if xb_commands.ascii_lower_str(w1) != "return" {
+        return .None
+    }
+    let after1 = body[w1.len()..body.len()].trim()
+    if after1.is_empty() {
+        return .None
+    }
+    let w2 = exec_first_word(after1)
+    if xb_commands.ascii_lower_str(w2) != "run" {
+        return .None
+    }
+    let inner = after1[w2.len()..after1.len()].trim()
+    if inner.is_empty() {
+        .None
+    } else {
+        .Some(inner.clone())
+    }
+}
+
+priv fn exec_tail_is_execute_flow(tail: str) -> bool {
+    let cur = tail.clone()
+    let steps = 0u32
+    while steps < xb_commands.MAX_EXECUTE_DEPTH {
+        if exec_is_execute_command(cur) {
+            return true
+        }
+        let .Some(inner) = exec_strip_return_run(cur) else {
+            return false
+        }
+        cur = move inner
+        steps += 1u32
+    }
+    false
+}
+
+/// Validates `/execute` lines that stop on `stopwatch`, `predicate`, or `slots`
+/// when `cmd_report_loaded` is false (the built-in fallback `OcmTree` omits those
+/// three branches in `tn_execute_cond_branch`). Never bypasses a loaded report.
+priv fn exec_validate_fallback_execute(
+    srv: ServerState,
+    raw: str,
+    val: xb_commands.OcmValidatedCmd,
+    op: u8,
+    depth: u32,
+) -> bool {
+    if srv.stage7.cmd_report_loaded || depth >= xb_commands.MAX_EXECUTE_DEPTH {
+        return false
+    }
+    if !exec_is_execute_command(raw) || !exec_cursor_at_missing_cond(val) {
+        return false
+    }
+    let chain_opt: Option<ExecChainExt> = try {
+        .Some(exec_parse_chain(raw, depth)?)
+    } catch {
+        xb_commands.ParseError { .. } => .None,
+    }
+    let .Some(chain) = chain_opt else {
+        return false
+    }
+    let .Some(tail) = chain.run_raw else {
+        return true
+    }
+    let tval = xb_commands.ocm_validate_command(
+        tail,
+        srv.stage7.cmd_tree,
+        srv.stage7.cmd_regs,
+        op,
+        srv.stage7.cmd_lang,
+    )
+    if tval.ok {
+        return true
+    }
+    if exec_validate_fallback_execute(srv, tail, tval, op, depth + 1u32) {
+        return true
+    }
+    if exec_strip_return_run(tail) is .Some(inner) {
+        let ival = xb_commands.ocm_validate_command(
+            inner,
+            srv.stage7.cmd_tree,
+            srv.stage7.cmd_regs,
+            op,
+            srv.stage7.cmd_lang,
+        )
+        if ival.ok {
+            return true
+        }
+        return exec_validate_fallback_execute(srv, inner, ival, op, depth + 1u32)
+    }
+    false
+}
+
+priv fn exec_validate_fallback_missing(
+    srv: ServerState,
+    raw: str,
+    val: xb_commands.OcmValidatedCmd,
+    op: u8,
+    depth: u32,
+) -> bool {
+    if srv.stage7.cmd_report_loaded || depth >= xb_commands.MAX_EXECUTE_DEPTH {
+        return false
+    }
+    if exec_validate_fallback_execute(srv, raw, val, op, depth) {
+        return true
+    }
+    if exec_strip_return_run(raw) is .Some(inner) {
+        let ival = xb_commands.ocm_validate_command(
+            inner,
+            srv.stage7.cmd_tree,
+            srv.stage7.cmd_regs,
+            op,
+            srv.stage7.cmd_lang,
+        )
+        if !ival.ok {
+            return exec_validate_fallback_execute(srv, inner, ival, op, depth + 1u32)
+        }
+    }
+    false
+}
+
+/// Validates command line syntax with the caller's real op level (never hardcoding 4).
+priv fn exec_validate_command_line(srv: ServerState, raw: str, ctx: ExecCtxExt) -> Option<str> {
+    let op = if ctx.base.is_rcon { 4u8 } else { ctx.base.op_level }
+    let val = xb_commands.ocm_validate_command(
+        raw,
+        srv.stage7.cmd_tree,
+        srv.stage7.cmd_regs,
+        op,
+        srv.stage7.cmd_lang,
+    )
+    if val.ok || exec_validate_fallback_missing(srv, raw, val, op, ctx.base.depth) {
+        .None
+    } else {
+        .Some(val.error_text)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Extended `/execute` parser (supports the full Vanilla 26.4.1 grammar)
+// ---------------------------------------------------------------------------
+
+priv fn exec_starts_like_coord(r: xb_commands.CmdReader) -> bool {
+    if !r.can_read() {
+        return false
+    }
+    let b = r.peek()
+    b == 126u8 || b == 94u8 || b == 45u8 || b == 43u8 || b == 46u8 || (b >= 48u8 && b <= 57u8)
+}
+
+priv fn exec_is_dim_ns_char(b: u8) -> bool {
+    (b >= 97u8 && b <= 122u8)
+        || (b >= 48u8 && b <= 57u8)
+        || b == 95u8
+        || b == 45u8
+        || b == 46u8
+}
+
+/// Reads a dimension key or bare alias without forcing a `minecraft:` prefix,
+/// preserving bare aliases (`world`, `world_nether`, `world_the_end`) while
+/// keeping `minecraft:world` distinct so `managed_resolve` rejects it.
+priv fn exec_read_dim_token(mut r: xb_commands.CmdReader) -> str fails { xb_commands.ParseError } {
+    let start = r.cursor
+    let n = r.input.len()
+    let colon_pos: Option<u64> = .None
+    while r.cursor < n {
+        let b = r.input.byte(r.cursor)
+        if b == 58u8 {
+            if colon_pos is .Some(_) {
+                fail xb_commands.ParseError.new("Multiple colons in dimension id", r.cursor)
+            }
+            if r.cursor == start {
+                fail xb_commands.ParseError.new("Empty namespace in dimension id", start)
+            }
+            colon_pos = .Some(r.cursor)
+            r.cursor += 1u64
+        } else if exec_is_dim_ns_char(b) || b == 47u8 {
+            r.cursor += 1u64
+        } else {
+            break
+        }
+    }
+    if r.cursor == start {
+        fail xb_commands.ParseError.new("Expected dimension", start)
+    }
+    if colon_pos is .Some(cp) && cp + 1u64 >= r.cursor {
+        fail xb_commands.ParseError.new("Empty path in dimension id", cp)
+    }
+    r.input[start..r.cursor].clone()
+}
+
+priv fn exec_read_word_req(mut r: xb_commands.CmdReader, label: str) -> str fails { xb_commands.ParseError } {
+    let pos = r.cursor
+    let w = r.read_word()
+    if w.is_empty() {
+        fail xb_commands.ParseError.new("Expected $label", pos)
+    }
+    w
+}
+
+priv fn exec_parse_score_cmp(mut r: xb_commands.CmdReader) -> xb_commands.ScoreCmp fails { xb_commands.ParseError } {
+    let pos = r.cursor
+    let tok = r.read_word()
+    if tok == "=" {
+        .Eq
+    } else if tok == "<" {
+        .Lt
+    } else if tok == "<=" {
+        .Le
+    } else if tok == ">" {
+        .Gt
+    } else if tok == ">=" {
+        .Ge
+    } else {
+        fail xb_commands.ParseError.new("Invalid score comparison '$tok'", pos)
+    }
+}
+
+priv fn exec_parse_score_holder_ext(
+    mut r: xb_commands.CmdReader,
+) -> xb_commands.EntitySelector fails { xb_commands.ParseError } {
+    if r.can_read() && r.peek() == 42u8 {
+        let start = r.cursor
+        r.cursor += 1u64
+        if !r.can_read() || xb_commands.is_ascii_ws(r.peek()) {
+            return xb_commands.EntitySelector.empty(.PlayerName, "*")
+        }
+        r.cursor = start
+    }
+    xb_commands.parse_score_holder(mut r)?
+}
+
+priv fn exec_read_item_predicate(mut r: xb_commands.CmdReader) -> str fails { xb_commands.ParseError } {
+    if r.can_read() && r.peek() == 42u8 {
+        r.cursor += 1u64
+        if r.can_read() && r.peek() == 91u8 {
+            let patch = r.read_bracket_block()?
+            return "*$patch"
+        }
+        return "*"
+    }
+    let id = r.read_resource_location()?
+    if r.can_read() && r.peek() == 91u8 {
+        let patch = r.read_bracket_block()?
+        return "$id$patch"
+    }
+    id
+}
+
+priv fn exec_is_valid_align_axes(axes: str) -> bool {
+    if axes.is_empty() {
+        return false
+    }
+    for i in 0..axes.len() {
+        let b = axes.byte(i)
+        if b != 120u8 && b != 121u8 && b != 122u8 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn exec_is_valid_store_type(kind: str) -> bool {
+    kind == "byte" || kind == "short" || kind == "int" || kind == "long" || kind == "float" || kind == "double"
+}
+
+priv fn exec_is_valid_relation(rel: str) -> bool {
+    rel == "owner"
+        || rel == "leasher"
+        || rel == "target"
+        || rel == "attacker"
+        || rel == "vehicle"
+        || rel == "controller"
+        || rel == "origin"
+        || rel == "passengers"
+}
+
+priv fn exec_parse_cond_ext(
+    mut r: xb_commands.CmdReader,
+    negated: bool,
+) -> ExecSubExt fails { xb_commands.ParseError } {
+    r.expect_whitespace()?
+    let kind_pos = r.cursor
+    let kind = exec_read_word_req(mut r, "condition kind")?
+    if kind == "entity" {
+        r.expect_whitespace()?
+        let sel = xb_commands.parse_selector(mut r)?
+        return if negated { .UnlessEntity(move sel) } else { .IfEntity(move sel) }
+    }
+    if kind == "loaded" {
+        r.expect_whitespace()?
+        let pos = r.read_coord3()?
+        return if negated { .UnlessLoaded { pos } } else { .IfLoaded { pos } }
+    }
+    if kind == "block" {
+        r.expect_whitespace()?
+        let pos = r.read_coord3()?
+        r.expect_whitespace()?
+        let block = xb_commands.read_block_spec(mut r)?
+        return if negated { .UnlessBlock { pos, block: move block } } else { .IfBlock { pos, block: move block } }
+    }
+    if kind == "blocks" {
+        r.expect_whitespace()?
+        let from = r.read_coord3()?
+        r.expect_whitespace()?
+        let to = r.read_coord3()?
+        r.expect_whitespace()?
+        let dest = r.read_coord3()?
+        r.expect_whitespace()?
+        let mode_pos = r.cursor
+        let mode = exec_read_word_req(mut r, "clone mode")?
+        if mode != "masked" && mode != "all" {
+            fail xb_commands.ParseError.new("Expected 'all' or 'masked'", mode_pos)
+        }
+        let masked = mode == "masked"
+        return if negated {
+            .UnlessBlocks { from, to, dest, masked }
+        } else {
+            .IfBlocks { from, to, dest, masked }
+        }
+    }
+    if kind == "data" {
+        r.expect_whitespace()?
+        let tk_pos = r.cursor
+        let target_kind = exec_read_word_req(mut r, "data target kind")?
+        r.expect_whitespace()?
+        if target_kind == "block" {
+            let pos = r.read_coord3()?
+            r.expect_whitespace()?
+            let path = r.read_nbt_path_token()
+            if path.is_empty() {
+                fail xb_commands.ParseError.new("Expected NBT path", r.cursor)
+            }
+            return if negated {
+                .UnlessDataBlock { pos, path: move path }
+            } else {
+                .IfDataBlock { pos, path: move path }
+            }
+        }
+        if target_kind == "entity" {
+            let target = xb_commands.parse_selector(mut r)?
+            r.expect_whitespace()?
+            let path = r.read_nbt_path_token()
+            if path.is_empty() {
+                fail xb_commands.ParseError.new("Expected NBT path", r.cursor)
+            }
+            return if negated {
+                .UnlessDataEntity { target: move target, path: move path }
+            } else {
+                .IfDataEntity { target: move target, path: move path }
+            }
+        }
+        if target_kind == "storage" {
+            let id = r.read_resource_location()?
+            r.expect_whitespace()?
+            let path = r.read_nbt_path_token()
+            if path.is_empty() {
+                fail xb_commands.ParseError.new("Expected NBT path", r.cursor)
+            }
+            return if negated {
+                .UnlessDataStorage { id: move id, path: move path }
+            } else {
+                .IfDataStorage { id: move id, path: move path }
+            }
+        }
+        fail xb_commands.ParseError.new("Unknown /execute if data target '$target_kind'", tk_pos)
+    }
+    if kind == "items" {
+        r.expect_whitespace()?
+        let sk_pos = r.cursor
+        let src_kind = exec_read_word_req(mut r, "items source kind")?
+        r.expect_whitespace()?
+        if src_kind == "entity" {
+            let target = xb_commands.parse_selector(mut r)?
+            r.expect_whitespace()?
+            let slot = exec_read_word_req(mut r, "item slot")?
+            r.expect_whitespace()?
+            let predicate = exec_read_item_predicate(mut r)?
+            return if negated {
+                .UnlessItemsEntity { target: move target, slot: move slot, predicate: move predicate }
+            } else {
+                .IfItemsEntity { target: move target, slot: move slot, predicate: move predicate }
+            }
+        }
+        if src_kind == "block" {
+            let pos = r.read_coord3()?
+            r.expect_whitespace()?
+            let slot = exec_read_word_req(mut r, "item slot")?
+            r.expect_whitespace()?
+            let predicate = exec_read_item_predicate(mut r)?
+            return if negated {
+                .UnlessItemsBlock { pos, slot: move slot, predicate: move predicate }
+            } else {
+                .IfItemsBlock { pos, slot: move slot, predicate: move predicate }
+            }
+        }
+        fail xb_commands.ParseError.new("Expected 'entity' or 'block' after items", sk_pos)
+    }
+    if kind == "slots" {
+        r.expect_whitespace()?
+        let sk_pos = r.cursor
+        let src_kind = exec_read_word_req(mut r, "slots source kind")?
+        r.expect_whitespace()?
+        if src_kind == "entity" {
+            let target = xb_commands.parse_selector(mut r)?
+            r.expect_whitespace()?
+            let slot = exec_read_word_req(mut r, "slot source")?
+            return if negated {
+                .UnlessSlotsEntity { target: move target, slot: move slot }
+            } else {
+                .IfSlotsEntity { target: move target, slot: move slot }
+            }
+        }
+        if src_kind == "block" {
+            let pos = r.read_coord3()?
+            r.expect_whitespace()?
+            let slot = exec_read_word_req(mut r, "slot source")?
+            return if negated {
+                .UnlessSlotsBlock { pos, slot: move slot }
+            } else {
+                .IfSlotsBlock { pos, slot: move slot }
+            }
+        }
+        fail xb_commands.ParseError.new("Expected 'entity' or 'block' after slots", sk_pos)
+    }
+    if kind == "dimension" {
+        r.expect_whitespace()?
+        let id = exec_read_dim_token(mut r)?
+        return if negated { .UnlessDimension(move id) } else { .IfDimension(move id) }
+    }
+    if kind == "biome" {
+        r.expect_whitespace()?
+        let pos = r.read_coord3()?
+        r.expect_whitespace()?
+        let is_tag = r.can_read() && r.peek() == 35u8
+        if is_tag {
+            r.cursor += 1u64
+        }
+        let biome = r.read_resource_location()?
+        if is_tag {
+            biome = "#$biome"
+        }
+        return if negated { .UnlessBiome { pos, biome: move biome } } else { .IfBiome { pos, biome: move biome } }
+    }
+    if kind == "score" {
+        r.expect_whitespace()?
+        let target = exec_parse_score_holder_ext(mut r)?
+        r.expect_whitespace()?
+        let obj = exec_read_word_req(mut r, "objective")?
+        r.expect_whitespace()?
+        let saved = r.cursor
+        let op_tok = r.read_word()
+        if op_tok == "matches" {
+            r.expect_whitespace()?
+            let range = r.read_int_range()?
+            return if negated {
+                .UnlessScoreMatches { target: move target, obj: move obj, range }
+            } else {
+                .IfScoreMatches { target: move target, obj: move obj, range }
+            }
+        }
+        r.cursor = saved
+        let cmp = exec_parse_score_cmp(mut r)?
+        r.expect_whitespace()?
+        let rhs_target = exec_parse_score_holder_ext(mut r)?
+        r.expect_whitespace()?
+        let rhs_obj = exec_read_word_req(mut r, "source objective")?
+        return if negated {
+            .UnlessScore { target: move target, obj: move obj, cmp, rhs_target: move rhs_target, rhs_obj: move rhs_obj }
+        } else {
+            .IfScore { target: move target, obj: move obj, cmp, rhs_target: move rhs_target, rhs_obj: move rhs_obj }
+        }
+    }
+    if kind == "stopwatch" {
+        r.expect_whitespace()?
+        let id = r.read_resource_location()?
+        r.expect_whitespace()?
+        let range = r.read_float_range()?
+        return if negated { .UnlessStopwatch { id: move id, range } } else { .IfStopwatch { id: move id, range } }
+    }
+    if kind == "predicate" {
+        r.expect_whitespace()?
+        let raw_pred: str = if r.can_read() && r.peek() == 123u8 {
+            let comp = r.read_snbt_compound()?
+            xb_nbt.to_snbt_display(.Compound(comp))
+        } else {
+            r.read_resource_location()?
+        }
+        return if negated { .UnlessPredicate(move raw_pred) } else { .IfPredicate(move raw_pred) }
+    }
+    if kind == "function" {
+        r.expect_whitespace()?
+        let is_tag = r.can_read() && r.peek() == 35u8
+        if is_tag {
+            r.cursor += 1u64
+        }
+        let fname = r.read_resource_location()?
+        if is_tag {
+            fname = "#$fname"
+        }
+        return if negated { .UnlessFunction(move fname) } else { .IfFunction(move fname) }
+    }
+    fail xb_commands.ParseError.new("Unknown execute condition '$kind'", kind_pos)
+}
+
+priv fn exec_first_word(s: str) -> str {
+    let n = s.len()
+    let end = n
+    for i in 0..n {
+        if xb_commands.is_ascii_ws(s.byte(i)) {
+            end = i
+            break
+        }
+    }
+    s[0u64..end].clone()
+}
+
+/// Checks if `raw` invokes `/execute` (case-insensitive, optional leading `/`).
+priv fn exec_is_execute_command(raw: str) -> bool {
+    exec_tail_root(raw) == "execute"
+}
+
+/// Parses a full `/execute ... [run <tail>]` line into `ExecChainExt`.
+priv fn exec_parse_chain(raw: str, depth: u32) -> ExecChainExt fails { xb_commands.ParseError } {
+    if depth >= xb_commands.MAX_EXECUTE_DEPTH {
+        fail xb_commands.ParseError.new("Maximum /execute nesting depth exceeded", 0u64)
+    }
+    let r = xb_commands.CmdReader.new(raw.clone())
+    r.skip_whitespace()
+    if r.can_read() && r.peek() == 47u8 {
+        r.cursor += 1u64
+    }
+    let root_pos = r.cursor
+    let root = r.read_word()
+    if xb_commands.ascii_lower_str(root) != "execute" {
+        fail xb_commands.ParseError.new("Expected 'execute'", root_pos)
+    }
+    let subs: Vec<ExecSubExt> = []
+    let run_raw: Option<str> = .None
+    loop {
+        r.skip_whitespace()
+        if !r.can_read() {
+            break
+        }
+        let kw_pos = r.cursor
+        let kw = r.read_word()
+        if kw == "run" {
+            r.expect_whitespace()?
+            let tail = r.read_greedy().trim()
+            if tail.is_empty() {
+                fail xb_commands.ParseError.new("Expected command after 'run'", r.cursor)
+            }
+            run_raw = .Some(move tail)
+            break
+        }
+        if subs.len() >= xb_commands.MAX_EXECUTE_SUBS {
+            fail xb_commands.ParseError.new("Maximum /execute subcommand count exceeded", kw_pos)
+        }
+        if kw == "as" {
+            r.expect_whitespace()?
+            subs.push(.As(xb_commands.parse_selector(mut r)?))
+        } else if kw == "at" {
+            r.expect_whitespace()?
+            subs.push(.At(xb_commands.parse_selector(mut r)?))
+        } else if kw == "positioned" {
+            r.expect_whitespace()?
+            if exec_starts_like_coord(r) {
+                subs.push(.Positioned(r.read_coord3()?))
+            } else {
+                let saved = r.cursor
+                let w = r.read_word()
+                if w == "as" {
+                    r.expect_whitespace()?
+                    subs.push(.PositionedAs(xb_commands.parse_selector(mut r)?))
+                } else if w == "over" {
+                    r.expect_whitespace()?
+                    let hm_pos = r.cursor
+                    let hm = xb_commands.ascii_lower_str(exec_read_word_req(mut r, "heightmap")?)
+                    if hm != "world_surface"
+                        && hm != "ocean_floor"
+                        && hm != "motion_blocking"
+                        && hm != "motion_blocking_no_leaves" {
+                        fail xb_commands.ParseError.new("Invalid heightmap '$hm'", hm_pos)
+                    }
+                    subs.push(.PositionedOver(move hm))
+                } else {
+                    fail xb_commands.ParseError.new("Expected coordinates, 'as', or 'over' after positioned", saved)
+                }
+            }
+        } else if kw == "align" {
+            r.expect_whitespace()?
+            let ax_pos = r.cursor
+            let axes = exec_read_word_req(mut r, "align axes")?
+            if !exec_is_valid_align_axes(axes) {
+                fail xb_commands.ParseError.new("Invalid align axes '$axes'", ax_pos)
+            }
+            subs.push(.Align(move axes))
+        } else if kw == "anchored" {
+            r.expect_whitespace()?
+            let a_pos = r.cursor
+            let anchor = xb_commands.ascii_lower_str(exec_read_word_req(mut r, "entity anchor")?)
+            if anchor != "eyes" && anchor != "feet" {
+                fail xb_commands.ParseError.new("Expected 'eyes' or 'feet'", a_pos)
+            }
+            subs.push(.Anchored(anchor == "eyes"))
+        } else if kw == "summon" {
+            r.expect_whitespace()?
+            let ent = r.read_resource_location()?
+            subs.push(.Summon(move ent))
+        } else if kw == "on" {
+            r.expect_whitespace()?
+            let rel_pos = r.cursor
+            let rel = xb_commands.ascii_lower_str(exec_read_word_req(mut r, "relation")?)
+            if !exec_is_valid_relation(rel) {
+                fail xb_commands.ParseError.new("Invalid execute relation '$rel'", rel_pos)
+            }
+            subs.push(.On(move rel))
+        } else if kw == "facing" {
+            r.expect_whitespace()?
+            if exec_starts_like_coord(r) {
+                subs.push(.FacingPos(r.read_coord3()?))
+            } else {
+                let saved = r.cursor
+                let w = r.read_word()
+                if w == "entity" {
+                    r.expect_whitespace()?
+                    let target = xb_commands.parse_selector(mut r)?
+                    let anchor_eyes = false
+                    r.skip_whitespace()
+                    if r.can_read() {
+                        let a_saved = r.cursor
+                        let maybe = xb_commands.ascii_lower_str(r.read_word())
+                        if maybe == "eyes" {
+                            anchor_eyes = true
+                        } else if maybe == "feet" {
+                            anchor_eyes = false
+                        } else {
+                            r.cursor = a_saved
+                        }
+                    }
+                    subs.push(.FacingEntity { target: move target, anchor_eyes })
+                } else {
+                    fail xb_commands.ParseError.new("Expected coordinates or 'entity' after facing", saved)
+                }
+            }
+        } else if kw == "rotated" {
+            r.expect_whitespace()?
+            if !exec_starts_like_coord(r) {
+                let saved = r.cursor
+                let w = r.read_word()
+                if w == "as" {
+                    r.expect_whitespace()?
+                    subs.push(.RotatedAs(xb_commands.parse_selector(mut r)?))
+                } else {
+                    r.cursor = saved
+                    let yaw = r.read_float()?
+                    r.expect_whitespace()?
+                    let pitch = r.read_float()?
+                    subs.push(.RotatedRot(yaw, pitch))
+                }
+            } else {
+                let yaw = r.read_float()?
+                r.expect_whitespace()?
+                let pitch = r.read_float()?
+                subs.push(.RotatedRot(yaw, pitch))
+            }
+        } else if kw == "store" {
+            r.expect_whitespace()?
+            let result_pos = r.cursor
+            let which = exec_read_word_req(mut r, "store result|success")?
+            if which != "result" && which != "success" {
+                fail xb_commands.ParseError.new("Expected 'result' or 'success'", result_pos)
+            }
+            let is_result = which == "result"
+            r.expect_whitespace()?
+            let tk_pos = r.cursor
+            let target_kind = exec_read_word_req(mut r, "store target")?
+            if target_kind == "score" {
+                r.expect_whitespace()?
+                let target = exec_parse_score_holder_ext(mut r)?
+                r.expect_whitespace()?
+                let obj = exec_read_word_req(mut r, "objective")?
+                subs.push(.StoreScore { is_result, target: move target, obj: move obj })
+            } else if target_kind == "bossbar" {
+                r.expect_whitespace()?
+                let id = r.read_resource_location()?
+                r.expect_whitespace()?
+                let vm_pos = r.cursor
+                let vm = exec_read_word_req(mut r, "bossbar value|max")?
+                if vm != "value" && vm != "max" {
+                    fail xb_commands.ParseError.new("Expected 'value' or 'max'", vm_pos)
+                }
+                subs.push(.StoreBossbar { is_result, id: move id, is_value: vm == "value" })
+            } else if target_kind == "block" {
+                r.expect_whitespace()?
+                let pos = r.read_coord3()?
+                r.expect_whitespace()?
+                let path = r.read_nbt_path_token()
+                if path.is_empty() {
+                    fail xb_commands.ParseError.new("Expected NBT path", r.cursor)
+                }
+                r.expect_whitespace()?
+                let ty_pos = r.cursor
+                let kind_t = exec_read_word_req(mut r, "store type")?
+                if !exec_is_valid_store_type(kind_t) {
+                    fail xb_commands.ParseError.new("Invalid store type '$kind_t'", ty_pos)
+                }
+                r.expect_whitespace()?
+                let scale = r.read_double()?
+                subs.push(.StoreBlock { is_result, pos, path: move path, kind: move kind_t, scale })
+            } else if target_kind == "entity" {
+                r.expect_whitespace()?
+                let target = xb_commands.parse_selector(mut r)?
+                r.expect_whitespace()?
+                let path = r.read_nbt_path_token()
+                if path.is_empty() {
+                    fail xb_commands.ParseError.new("Expected NBT path", r.cursor)
+                }
+                r.expect_whitespace()?
+                let ty_pos = r.cursor
+                let kind_t = exec_read_word_req(mut r, "store type")?
+                if !exec_is_valid_store_type(kind_t) {
+                    fail xb_commands.ParseError.new("Invalid store type '$kind_t'", ty_pos)
+                }
+                r.expect_whitespace()?
+                let scale = r.read_double()?
+                subs.push(.StoreEntity { is_result, target: move target, path: move path, kind: move kind_t, scale })
+            } else if target_kind == "storage" {
+                r.expect_whitespace()?
+                let id = r.read_resource_location()?
+                r.expect_whitespace()?
+                let path = r.read_nbt_path_token()
+                if path.is_empty() {
+                    fail xb_commands.ParseError.new("Expected NBT path", r.cursor)
+                }
+                r.expect_whitespace()?
+                let ty_pos = r.cursor
+                let kind_t = exec_read_word_req(mut r, "store type")?
+                if !exec_is_valid_store_type(kind_t) {
+                    fail xb_commands.ParseError.new("Invalid store type '$kind_t'", ty_pos)
+                }
+                r.expect_whitespace()?
+                let scale = r.read_double()?
+                subs.push(.StoreStorage { is_result, id: move id, path: move path, kind: move kind_t, scale })
+            } else {
+                fail xb_commands.ParseError.new("Unknown /execute store target '$target_kind'", tk_pos)
+            }
+        } else if kw == "in" {
+            r.expect_whitespace()?
+            subs.push(.In(exec_read_dim_token(mut r)?))
+        } else if kw == "if" {
+            subs.push(exec_parse_cond_ext(mut r, false)?)
+        } else if kw == "unless" {
+            subs.push(exec_parse_cond_ext(mut r, true)?)
+        } else {
+            fail xb_commands.ParseError.new("Unknown /execute subcommand '$kw'", kw_pos)
+        }
+    }
+    if subs.is_empty() && run_raw is .None {
+        fail xb_commands.ParseError.new("Empty /execute command", r.cursor)
+    }
+    ExecChainExt { subcommands: move subs, run_raw: move run_raw }
+}

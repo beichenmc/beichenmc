@@ -1,0 +1,268 @@
+/// Regression tests for `apply_plugin_teleport_surface`: real chunk loading,
+/// `wt-26/rust` surface height semantics, two clear blocks, hazard/water fallback,
+/// explicit coordinate preservation, Nether roof avoidance, void refusal, and
+/// disk-first `.mca` precedence.
+namespace xb_server
+
+priv fn ps_decode_player_positions(pkts: [(i32, Vec<u8>)]) -> Vec<xb_proto.PlayerPosition> {
+    let out: Vec<xb_proto.PlayerPosition> = []
+    for i in 0..pkts.len() {
+        let (pid, payload) = pkts[i]
+        if pid == xb_proto.PLAY_CB_PLAYER_POSITION {
+            let pos_opt: Option<xb_proto.PlayerPosition> = try {
+                let r = xb_proto.PacketReader.new(payload.view_of())
+                .Some(xb_proto.PlayerPosition.decode(mut r)?)
+            } catch {
+                xb_proto.ProtoError.UnexpectedEof | xb_proto.ProtoError.VarIntTooLong
+                    | xb_proto.ProtoError.StringTooLong | xb_proto.ProtoError.InvalidUtf8
+                    | xb_proto.ProtoError.InvalidPacketId(_) | xb_proto.ProtoError.PacketTooLarge
+                    | xb_proto.ProtoError.DecompressError | xb_proto.ProtoError.InvalidForwarding
+                    | xb_proto.ProtoError.Nbt(_) | xb_proto.ProtoError.InvalidData(_) => .None,
+            }
+            if pos_opt is .Some(pp) {
+                out.push(pp)
+            }
+        }
+    }
+    out
+}
+
+priv fn ps_decode_ir_events(pkts: [(i32, Vec<u8>)]) -> Vec<f32> {
+    let out: Vec<f32> = []
+    for i in 0..pkts.len() {
+        let (pid, payload) = pkts[i]
+        if pid == xb_proto.PLAY_CB_GAME_EVENT {
+            let ev_opt: Option<f32> = try {
+                let r = xb_proto.PacketReader.new(payload.view_of())
+                let ev = xb_proto.GameEvent.decode(mut r)?
+                if ev.event == GAME_EVENT_IMMEDIATE_RESPAWN { .Some(ev.param) } else { .None }
+            } catch {
+                xb_proto.ProtoError.UnexpectedEof | xb_proto.ProtoError.VarIntTooLong
+                    | xb_proto.ProtoError.StringTooLong | xb_proto.ProtoError.InvalidUtf8
+                    | xb_proto.ProtoError.InvalidPacketId(_) | xb_proto.ProtoError.PacketTooLarge
+                    | xb_proto.ProtoError.DecompressError | xb_proto.ProtoError.InvalidForwarding
+                    | xb_proto.ProtoError.Nbt(_) | xb_proto.ProtoError.InvalidData(_) => .None,
+            }
+            if ev_opt is .Some(p) {
+                out.push(p)
+            }
+        }
+    }
+    out
+}
+
+test "apply_plugin_teleport_surface loads uncached chunks preserves coords and resets telemetry" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        let alice = join_offline_player(mut srv, hub, "Alice")
+        let _ = test_drain_packets(hub, alice)
+
+        if srv.sessions.remove(alice.raw) is .Some(s) {
+            s.fall_distance = 22.0
+            s.vel_y = -0.9
+            s.vx_horiz = 0.5
+            s.vz_horiz = -0.4
+            srv.sessions.insert(alice.raw, move s)
+        } else {
+            assert false
+        }
+
+        let target_cpos = xb_math.BlockPos.new(floor_to_i32(128.25), 0, floor_to_i32(-96.75)).chunk_pos()
+        let trunc_cpos = xb_math.BlockPos.new(128, 0, -96).chunk_pos()
+        assert target_cpos.x == 8 && target_cpos.z == -7
+        assert !srv.world.contains_chunk(target_cpos)
+        assert !srv.world.contains_chunk(trunc_cpos)
+        apply_plugin_teleport_surface(mut srv, alice.raw, "world", 128.25, -96.75, 45.0f32, 120.0f32)
+        assert srv.world.contains_chunk(target_cpos)
+        assert !srv.world.contains_chunk(trunc_cpos)
+
+        let want_y = srv.flat_spec.surface_y().to_f64()
+        assert want_y == -60.0
+        if srv.sessions.get_view(alice.raw) is .Some(s) {
+            assert s.x == 128.25 && s.y == want_y && s.z == -96.75
+            assert s.last_tick_x == 128.25 && s.last_tick_y == want_y && s.last_tick_z == -96.75
+            assert s.last_plugin_move_x == 128.25 && s.last_plugin_move_y == want_y && s.last_plugin_move_z == -96.75
+            assert s.yaw == 45.0f32 && s.pitch == 90.0f32
+            assert s.fall_distance == 0.0
+            assert s.vel_x == 0.0 && s.vel_y == 0.0 && s.vel_z == 0.0
+            assert s.vx_horiz == 0.0 && s.vz_horiz == 0.0
+        } else {
+            assert false
+        }
+        let pps = ps_decode_player_positions(test_drain_packets(hub, alice).view_of())
+        assert pps.len() == 1u64
+        assert pps[0].change.x == 128.25 && pps[0].change.y == want_y && pps[0].change.z == -96.75
+        assert pps[0].change.x_rot == 90.0f32
+
+        // Invalid coords, unknown world, and out-of-border clamping.
+        let nan_val = std.f64.from_bits(0x7ff8000000000000)
+        apply_plugin_teleport_surface(mut srv, alice.raw, "world", nan_val, 0.0, 0.0f32, 0.0f32)
+        apply_plugin_teleport_surface(mut srv, alice.raw, "missing_world", 10.5, 10.5, 0.0f32, 0.0f32)
+        if srv.sessions.get_view(alice.raw) is .Some(s) {
+            assert s.x == 128.25 && s.z == -96.75
+        } else {
+            assert false
+        }
+
+        apply_plugin_teleport_surface(mut srv, alice.raw, "world", 29999995.0, -29999995.0, 0.0f32, 0.0f32)
+        if srv.sessions.get_view(alice.raw) is .Some(s) {
+            assert s.x == 29999984.0 && s.z == -29999984.0 && s.y == want_y
+        } else {
+            assert false
+        }
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "apply_plugin_teleport_surface respects heightmap leaves hazards water and ceiling bounds" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        let alice = join_offline_player(mut srv, hub, "Alice")
+        let stone = DEFAULT_STONE_STATE_ID
+        let water = xb_fluids.SYM_WATER_BASE
+        let lava = xb_fluids.SYM_LAVA_BASE
+        let leaves = srv.stage6.blocks.ids.oak_leaves
+        let _ = test_drain_packets(hub, alice)
+
+        // Elevated stone pillar at (10, 92, 10) -> stand at y = 93 (top + 1).
+        let _ = srv.world.set_block(xb_math.BlockPos.new(10, 92, 10), stone)
+        apply_plugin_teleport_surface(mut srv, alice.raw, "world", 10.3, 10.7, 0.0f32, 0.0f32)
+        if srv.sessions.get_view(alice.raw) is .Some(s) {
+            assert s.x == 10.3 && s.y == 93.0 && s.z == 10.7
+        } else {
+            assert false
+        }
+
+        // Leaves canopy above flat ground at (12, -61, 12) -> stand on ground beneath canopy (-60).
+        let _ = srv.world.set_block(xb_math.BlockPos.new(12, -55, 12), leaves)
+        apply_plugin_teleport_surface(mut srv, alice.raw, "world", 12.2, 12.8, 0.0f32, 0.0f32)
+        if srv.sessions.get_view(alice.raw) is .Some(s) {
+            assert s.x == 12.2 && s.y == -60.0 && s.z == 12.8
+        } else {
+            assert false
+        }
+
+        // Water/lava on requested column falls back to adjacent dry ground.
+        let _ = srv.world.set_block(xb_math.BlockPos.new(20, -60, 20), water)
+        apply_plugin_teleport_surface(mut srv, alice.raw, "world", 20.5, 20.5, 0.0f32, 0.0f32)
+        if srv.sessions.get_view(alice.raw) is .Some(s) {
+            assert !(floor_to_i32(s.x) == 20 && floor_to_i32(s.z) == 20)
+            assert s.y == -60.0
+        } else {
+            assert false
+        }
+
+        let _ = srv.world.set_block(xb_math.BlockPos.new(25, -60, 25), lava)
+        apply_plugin_teleport_surface(mut srv, alice.raw, "world", 25.5, 25.5, 0.0f32, 0.0f32)
+        if srv.sessions.get_view(alice.raw) is .Some(s) {
+            assert !(floor_to_i32(s.x) == 25 && floor_to_i32(s.z) == 25)
+            assert s.y == -60.0
+        } else {
+            assert false
+        }
+
+        // Build-height cap: solid block at y = 319 must not spawn above ceiling at 320.
+        let _ = srv.world.set_block(xb_math.BlockPos.new(30, 319, 30), stone)
+        apply_plugin_teleport_surface(mut srv, alice.raw, "world", 30.5, 30.5, 0.0f32, 0.0f32)
+        if srv.sessions.get_view(alice.raw) is .Some(s) {
+            assert s.y <= 318.0 && s.y == -60.0
+        } else {
+            assert false
+        }
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "apply_plugin_teleport_surface handles cross-dim Nether roof custom flat void and disk-first region loads" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        let alice = join_offline_player(mut srv, hub, "Alice")
+        let _ = test_drain_packets(hub, alice)
+
+        // Nether fallback chunk has floor at y=0..31 and roof at y=127 -> must land at y=32, never 128 or 80.
+        apply_plugin_teleport_surface(mut srv, alice.raw, "minecraft:the_nether", 6.25, -3.75, 180.0f32, 5.0f32)
+        flush_pending_console_cmds(mut srv)
+        assert stage10_player_dim(srv.stage10, alice.raw) == .Nether
+        assert srv.hot_plugins.player_world_of(alice.raw) == "minecraft:the_nether"
+        if srv.sessions.get_view(alice.raw) is .Some(s) {
+            assert s.x == 6.25 && s.y == 32.0 && s.z == -3.75
+            assert s.yaw == 180.0f32 && s.pitch == 5.0f32
+        } else {
+            assert false
+        }
+
+        // Custom flat world loads chunk, applies per-world doImmediateRespawn on transfer.
+        apply_plugin_actions(mut srv, [
+            .CreateWorld { name: "surf_flat", env: "normal", generator: "flat", seed: 19i64 },
+            .CreateWorld { name: "surf_void", env: "normal", generator: "void", seed: 23i64 },
+            .SetWorldGamerule { world: "surf_flat", rule: "doImmediateRespawn", value: "true" },
+        ])
+        let _ = test_drain_packets(hub, alice)
+        apply_plugin_teleport_surface(mut srv, alice.raw, "surf_flat", 18.4, 22.6, 0.0f32, 0.0f32)
+        flush_pending_console_cmds(mut srv)
+        assert stage10_player_dim(srv.stage10, alice.raw) is .Custom(_)
+        assert srv.hot_plugins.player_world_of(alice.raw) == "surf_flat"
+        if srv.sessions.get_view(alice.raw) is .Some(s) {
+            assert s.x == 18.4 && s.y == -60.0 && s.z == 22.6
+        } else {
+            assert false
+        }
+        let ir = ps_decode_ir_events(test_drain_packets(hub, alice).view_of())
+        assert ir.len() == 1u64 && ir[0] == 1.0f32
+
+        // Pure void custom world refuses cleanly instead of teleporting to void or fixed 80.
+        apply_plugin_teleport_surface(mut srv, alice.raw, "surf_void", 0.5, 0.5, 0.0f32, 0.0f32)
+        flush_pending_console_cmds(mut srv)
+        assert srv.hot_plugins.player_world_of(alice.raw) == "surf_flat"
+
+        // Disk-backed custom world: unloaded `.mca` pillar at y=105 must load disk-first and land at 106.
+        let cfg = ServerConfig.default()
+        cfg.world_dir = .Some("/ps_disk_world")
+        let dsrv = ServerState.minimal(move cfg)
+        let store_opt: Option<xb_anvil.AnvilWorldStore> = try {
+            .Some(xb_anvil.AnvilWorldStore.open("/ps_disk_world")?)
+        } catch {
+            _ => { assert false; .None },
+        }
+        assert store_opt.is_some()
+        if store_opt is .Some(store) {
+            dsrv.anvil = .Some(move store)
+            let bob = join_offline_player(mut dsrv, hub, "Bob")
+            assert managed_create(mut dsrv, "disk_surf", "normal", "flat", 44i64)
+            let dcode = match managed_resolve(dsrv, "disk_surf") {
+                .Some(.Custom(c)) => c,
+                _ => { assert false; 0u8 },
+            }
+            let pillar = xb_math.BlockPos.new(4, 105, 4)
+            dim_ensure_chunk(mut dsrv, dcode, pillar.chunk_pos())
+            assert dim_enter(mut dsrv, .Custom(dcode))
+            let _ = dsrv.world.set_block(pillar, DEFAULT_STONE_STATE_ID)
+            dim_leave(mut dsrv)
+            assert managed_save_level(mut dsrv, dcode).is_ok()
+            dim_unload_chunks(mut dsrv, .Custom(dcode), [pillar.chunk_pos().pack_long()])
+            assert !dim_has_chunk(dsrv, dcode, pillar.chunk_pos())
+
+            apply_plugin_teleport_surface(mut dsrv, bob.raw, "disk_surf", 4.5, 4.5, 0.0f32, 0.0f32)
+            assert !dim_has_chunk(dsrv, dcode, pillar.chunk_pos())
+            assert dsrv.pending_console_cmds.len() == 1u64
+            flush_pending_console_cmds(mut dsrv)
+            assert dim_has_chunk(dsrv, dcode, pillar.chunk_pos())
+            assert dsrv.hot_plugins.player_world_of(bob.raw) == "disk_surf"
+            if dsrv.sessions.get_view(bob.raw) is .Some(s) {
+                assert s.x == 4.5 && s.y == 106.0 && s.z == 4.5
+            } else {
+                assert false
+            }
+        }
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}

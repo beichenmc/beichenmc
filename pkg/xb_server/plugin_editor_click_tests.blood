@@ -1,0 +1,748 @@
+/// Focused deterministic tests for `plugin_editor_click`: compact slot
+/// remapping, shift-click skipping locked cells, number-key swaps, cursor
+/// handling, stale container/state rejection, continued drag across locked
+/// cells, creative non-duplication, actor checks, cancel/same-window guards,
+/// tagged action-item protection, and `.SetMenuSlot` metadata preservation.
+namespace xb_server
+
+priv struct PecClickRecord {
+    pub target_id: u64,
+    pub slot: i64,
+    pub button: i32,
+    pub mode: i32,
+    pub menu_contents: str,
+}
+
+priv struct PecMockState {
+    pub cancel_next: bool,
+    pub close_on_click: bool,
+    pub reopen_on_click: bool,
+    pub reopen_menu_id: str,
+    pub events: Vec<PecClickRecord>,
+    pub saves: Vec<str>,
+}
+
+priv fn pec_mock_new() -> PecMockState {
+    PecMockState {
+        cancel_next: false,
+        close_on_click: false,
+        reopen_on_click: false,
+        reopen_menu_id: "",
+        events: [],
+        saves: [],
+    }
+}
+
+priv layer HotLoader.EditorClickMock(
+    st: std.sync.Shared<std.sync.Mutex<PecMockState>>,
+): xb_plugins.HotLoader {
+    fn open(_path: str) -> u64 { 1u64 }
+    fn abi_version(_lib: u64) -> u32 { xb_api.HOT_ABI_VERSION_SCHEMA }
+    fn resolve_on_event(_lib: u64) -> u64 { 1u64 }
+    fn invoke_on_event(_fn_ptr: u64, ctx_handle: u64) -> i32 {
+        if xb_api.handle_abi_probes(ctx_handle) is .Some(ret) { return ret }
+        let cap = std.hot.with_box_mut<xb_api.HotPluginContext, Option<(u64, i64, i32, i32, str)>>(ctx_handle) { mut ctx =>
+            if ctx.event_kind == xb_api.HOT_EVENT_CONTAINER_CLOSE {
+                let value = "${ctx.actor_name}:${ctx.menu_id}:${ctx.menu_contents}"
+                std.sync.Shared.with_mutex(st) { mut guard => guard.saves.push(move value) }
+            }
+            if ctx.event_kind == xb_api.HOT_EVENT_CONTAINER_CLICK
+                || ctx.event_kind == xb_api.HOT_EVENT_CONTAINER_CHANGED
+            {
+                .Some((ctx.target_id, ctx.int_arg, ctx.click_button, ctx.click_mode, xb_api.own_str(ctx.menu_contents)))
+            } else {
+                .None
+            }
+        }
+        if cap is .Some((target_id, slot, button, mode, contents)) {
+            let (do_cancel, do_close, do_reopen, next_mid) = std.sync.Shared.with_mutex(st) { mut guard =>
+                guard.events.push(PecClickRecord {
+                    target_id,
+                    slot,
+                    button,
+                    mode,
+                    menu_contents: move contents,
+                })
+                let c = guard.cancel_next
+                if c {
+                    guard.cancel_next = false
+                }
+                let cl = guard.close_on_click
+                if cl {
+                    guard.close_on_click = false
+                }
+                let ro = guard.reopen_on_click
+                let nm = ""
+                if ro {
+                    guard.reopen_on_click = false
+                    nm = xb_api.own_str(guard.reopen_menu_id)
+                }
+                (c, cl, ro, move nm)
+            }
+            if do_cancel || do_close || do_reopen {
+                std.hot.with_box_mut<xb_api.HotPluginContext, ()>(ctx_handle) { mut ctx =>
+                    if do_cancel {
+                        ctx.cancel_event = true
+                    }
+                    if do_close {
+                        ctx.emit_close_menu(ctx.actor_id)
+                    }
+                    if do_reopen {
+                        ctx.emit_open_editable_chest_menu(ctx.actor_id, next_mid, "Replaced", 1u8, 0u64, "ui_action")
+                    }
+                }
+            }
+        }
+        xb_api.HOT_RET_ALLOW
+    }
+    fn invoke_unguarded(_fn_ptr: u64, _ctx_handle: u64) -> i32 { xb_api.HOT_RET_ALLOW }
+    fn close(_lib: u64) -> i32 { 0i32 }
+    fn last_error() -> str { "" }
+}
+
+priv fn pec_insert_session(
+    mut srv: ServerState,
+    conn: xb_net.ConnId,
+    name: str,
+    gamemode: xb_player.GameMode,
+) {
+    let s = Session.new(conn, "127.0.0.1:42900")
+    s.name = xb_api.own_str(name)
+    s.uuid = xb_proto.Uuid.offline_player(name)
+    s.entity_id = conn.raw.to_i32() + 500
+    s.loaded = true
+    s.vitals.gamemode = gamemode
+    let _ = srv.play_conns.insert(conn.raw)
+    srv.sessions.insert(conn.raw, move s)
+}
+
+priv fn pec_item(srv: ServerState, name: str, count: u8) -> xb_menu.ItemStack {
+    match new_item_stack_by_name(srv, name, count) {
+        .Some(st) => st,
+        .None => {
+            assert false
+            xb_menu.ItemStack.empty()
+        },
+    }
+}
+
+priv fn pec_tagged_item(srv: ServerState, name: str, count: u8, tag: str) -> xb_menu.ItemStack {
+    let st = pec_item(srv, name, count)
+    let cd = xb_nbt.NbtCompound.new()
+    cd.insert(xb_api.own_str(tag), xb_nbt.NbtTag.Byte(1i8))
+    st.components.insert(xb_api.own_str("minecraft:custom_data"), xb_nbt.NbtTag.Compound(move cd))
+    st
+}
+
+priv fn pec_state_id(srv: ServerState, conn_raw: u64) -> i32 {
+    match srv.menu_remote.get_view(conn_raw) {
+        .Some(r) => r.state_id,
+        .None => -1i32,
+    }
+}
+
+priv fn pec_open_cid(srv: ServerState, conn_raw: u64) -> i32 {
+    match srv.hot_plugins.open_menus.get_view(conn_raw) {
+        .Some(m) => m.container_id,
+        .None => -1i32,
+    }
+}
+
+priv fn pec_top_stack(srv: ServerState, conn_raw: u64, slot: u64) -> xb_menu.ItemStack {
+    match srv.plugin_editors.get_view(conn_raw) {
+        .Some(ed) => if slot < ed.top.len() { xb_menu.clone_stack(ed.top[slot]) } else { xb_menu.ItemStack.empty() },
+        .None => xb_menu.ItemStack.empty(),
+    }
+}
+
+priv fn pec_inv_stack(srv: ServerState, conn_raw: u64, slot: u64) -> xb_menu.ItemStack {
+    match srv.sessions.get_view(conn_raw) {
+        .Some(s) => if slot < s.inventory.slots.len() { xb_menu.clone_stack(s.inventory.slots[slot]) } else { xb_menu.ItemStack.empty() },
+        .None => xb_menu.ItemStack.empty(),
+    }
+}
+
+priv fn pec_cursor(srv: ServerState, conn_raw: u64) -> xb_menu.ItemStack {
+    match srv.sessions.get_view(conn_raw) {
+        .Some(s) => xb_menu.clone_stack(s.inventory.cursor),
+        .None => xb_menu.ItemStack.empty(),
+    }
+}
+
+priv fn pec_click(
+    cid: i32,
+    state_id: i32,
+    slot_num: i16,
+    button_num: i8,
+    container_input: i32,
+) -> xb_proto.ContainerClick {
+    xb_proto.ContainerClick {
+        container_id: cid,
+        state_id,
+        slot_num,
+        button_num,
+        container_input,
+        changed_slots: [],
+        carried_item: .Empty,
+    }
+}
+
+priv fn pec_click_pred(
+    cid: i32,
+    state_id: i32,
+    slot_num: i16,
+    button_num: i8,
+    container_input: i32,
+    move changed_slots: Vec<xb_proto.ChangedSlot>,
+    move carried_item: xb_proto.HashedStack,
+) -> xb_proto.ContainerClick {
+    xb_proto.ContainerClick {
+        container_id: cid,
+        state_id,
+        slot_num,
+        button_num,
+        container_input,
+        changed_slots: move changed_slots,
+        carried_item: move carried_item,
+    }
+}
+
+priv fn pec_hashed(st: xb_menu.ItemStack, count: i32) -> xb_proto.HashedStack {
+    .Item { item_id: st.item_id.cast_signed(), count, patch: xb_proto.HashedPatchMap.empty() }
+}
+
+priv fn pec_content_pkt(pkts: [(i32, Vec<u8>)]) -> Option<xb_proto.ContainerSetContent> {
+    let found: Option<xb_proto.ContainerSetContent> = .None
+    for i in 0u64..pkts.len() {
+        let (pid, payload) = pkts[i]
+        if pid == xb_proto.PLAY_CB_CONTAINER_SET_CONTENT {
+            let res: Option<xb_proto.ContainerSetContent> = try {
+                let r = xb_proto.PacketReader.new(payload.view_of())
+                .Some(xb_proto.ContainerSetContent.decode(mut r)?)
+            } catch {
+                err => { let _ = err; .None },
+            }
+            if res is .Some(pkt) {
+                found = .Some(move pkt)
+            }
+        }
+    }
+    found
+}
+
+priv fn pec_comp_bytes(wire: xb_proto.WireItemStack, want_id: i32) -> Option<Vec<u8>> {
+    for i in 0u64..wire.added.len() {
+        let comp = wire.added[i]
+        if comp.id == want_id && comp.len > 0u64 && comp.offset + comp.len <= wire.payload.len() {
+            let out: Vec<u8> = Vec.with_capacity(comp.len)
+            let j = comp.offset
+            let end = comp.offset + comp.len
+            while j < end {
+                out.push(wire.payload[j])
+                j += 1u64
+            }
+            return .Some(move out)
+        }
+    }
+    .None
+}
+
+priv fn pec_name_is(wire: xb_proto.WireItemStack, want: str) -> bool {
+    match pec_comp_bytes(wire, xb_proto.COMP_CUSTOM_NAME) {
+        .Some(bytes) => try {
+            let r = xb_proto.PacketReader.new(bytes.view_of())
+            let tag = r.read_nbt_network_tag()?
+            tag is .String(s) && s == want
+        } catch {
+            err => { let _ = err; false },
+        },
+        .None => false,
+    }
+}
+
+priv fn pec_lore_first_is(wire: xb_proto.WireItemStack, want: str) -> bool {
+    match pec_comp_bytes(wire, xb_proto.COMP_LORE) {
+        .Some(bytes) => try {
+            let r = xb_proto.PacketReader.new(bytes.view_of())
+            let n = r.read_varint()?
+            let t0 = r.read_nbt_network_tag()?
+            n >= 1i32 && t0 is .String(s) && s == want
+        } catch {
+            err => { let _ = err; false },
+        },
+        .None => false,
+    }
+}
+
+priv fn pec_open_editor(
+    mut srv: ServerState,
+    target: u64,
+    menu_id: str,
+    rows: u8,
+    locked_slots: u64,
+    action_tag: str,
+    control_slot: u8,
+    control_name: str,
+    control_lore: str,
+) needs { xb_net.NetTransport, xb_plugins.HotLoader } {
+    let ctx = xb_api.HotPluginContext.new("editor_ui")
+    ctx.emit_open_editable_chest_menu(target, menu_id, "Editor", rows, locked_slots, action_tag)
+    ctx.emit_set_menu_slot(target, menu_id, control_slot, "minecraft:emerald", 1u8, control_name, control_lore)
+    apply_plugin_actions(mut srv, ctx.actions.view_of())
+}
+
+priv fn pec_clear_events(mock: std.sync.Shared<std.sync.Mutex<PecMockState>>) {
+    std.sync.Shared.with_mutex(mock) { mut guard =>
+        guard.events.clear()
+    }
+}
+
+priv fn pec_event_count(mock: std.sync.Shared<std.sync.Mutex<PecMockState>>) -> u64 {
+    std.sync.Shared.with_mutex(mock) { mut guard =>
+        guard.events.len()
+    }
+}
+
+priv fn pec_last_event(mock: std.sync.Shared<std.sync.Mutex<PecMockState>>) -> Option<PecClickRecord> {
+    std.sync.Shared.with_mutex(mock) { mut guard =>
+        if guard.events.is_empty() {
+            .None
+        } else {
+            let e = guard.events[guard.events.len() - 1u64]
+            .Some(PecClickRecord {
+                target_id: e.target_id,
+                slot: e.slot,
+                button: e.button,
+                mode: e.mode,
+                menu_contents: xb_api.own_str(e.menu_contents),
+            })
+        }
+    }
+}
+
+test "plugin editor closes save exactly once on replace, owner unload and disconnect; stale close leaves cursor and new window alone" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    let mock = std.sync.Shared.new_mutex(pec_mock_new())
+    let mock_lay = mock.share()
+    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), HotLoader.EditorClickMock(mock_lay) } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        let (loaded, _) = handle_rcon_command(mut srv, "xload editor_ui sim://editor_ui.so")
+        assert loaded.contains("Loaded")
+        let p = xb_net.client_connect(hub, "127.0.0.1:42904")
+        pec_insert_session(mut srv, p, "Alice", .Survival)
+        let ctx = xb_api.HotPluginContext.new("editor_ui")
+        ctx.emit_open_editable_chest_menu(p.raw, "first", "Edit", 1u8, 1u64, "menu_button")
+        ctx.emit_set_menu_stack(p.raw, "first", 2u8, "minecraft:diamond|5|")
+        apply_plugin_actions(mut srv, ctx.actions.view_of())
+        let first = pec_open_cid(srv, p.raw)
+        assert first > 0i32
+        pec_open_editor(mut srv, p.raw, "second", 1u8, 1u64, "menu_button", 0u8, "Save", "")
+        let second = pec_open_cid(srv, p.raw)
+        assert second > 0i32 && second != first
+        if srv.sessions.remove(p.raw) is .Some(s) {
+            s.inventory.cursor = pec_item(srv, "minecraft:bread", 3u8)
+            srv.sessions.insert(p.raw, move s)
+        }
+        let dec = dispatch_plugin_container_event(mut srv, xb_api.HOT_EVENT_CONTAINER_CLOSE, p.raw, first.to_i64(), -1i64, "")
+        assert dec is .Cancel { .. }
+        assert pec_open_cid(srv, p.raw) == second && pec_cursor(srv, p.raw).count == 3u8
+        plugin_editors_finish_owner(mut srv, "different")
+        assert pec_open_cid(srv, p.raw) == second
+        plugin_editors_finish_owner(mut srv, "editor_ui")
+        assert !srv.plugin_editors.contains(p.raw) && !srv.hot_plugins.open_menus.contains(p.raw)
+        assert xb_menu.is_empty(pec_cursor(srv, p.raw))
+        let bread_id = pec_item(srv, "minecraft:bread", 1u8).item_id
+        let bread = 0u64
+        if srv.sessions.get_view(p.raw) is .Some(sv) {
+            for i in 9u64..45u64 {
+                if sv.inventory.slots[i].item_id == bread_id { bread += sv.inventory.slots[i].count.to_u64() }
+            }
+        }
+        assert bread == 3u64
+        pec_open_editor(mut srv, p.raw, "last", 1u8, 1u64, "menu_button", 0u8, "Save", "")
+        remove_session(mut srv, p.raw)
+        assert !srv.plugin_editors.contains(p.raw)
+        std.sync.Shared.with_mutex(mock) { mut g =>
+            assert g.saves.len() == 3u64
+            assert g.saves[0] == "Alice:first:v1;2|minecraft:diamond|5|"
+            assert g.saves[1] == "Alice:second:v1;"
+            assert g.saves[2] == "Alice:last:v1;"
+        }
+        shutdown_plugins(mut srv)
+    }
+    std.sync.Shared.release_mutex(move mock_lay)
+    std.sync.Shared.release_mutex(move mock)
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "plugin_editor_click shift-click skips locked cells, number key swaps, and preserves control metadata" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    let mock = std.sync.Shared.new_mutex(pec_mock_new())
+    let mock_lay = mock.share()
+    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), HotLoader.EditorClickMock(mock_lay) } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        let (loaded, _) = handle_rcon_command(mut srv, "xload editor_ui sim://editor_ui.so")
+        assert loaded.contains("Loaded")
+        let p1 = xb_net.client_connect(hub, "127.0.0.1:42901")
+        pec_insert_session(mut srv, p1, "Alice", .Survival)
+
+        let diamond = pec_item(srv, "minecraft:diamond", 5u8)
+        let bread = pec_item(srv, "minecraft:bread", 3u8)
+        let sword = pec_item(srv, "minecraft:iron_sword", 1u8)
+        let d_id = diamond.item_id
+        let b_id = bread.item_id
+        let s_id = sword.item_id
+        if srv.sessions.remove(p1.raw) is .Some(s) {
+            // Player main slot 0 (wire slot top_size + 0 = 18) -> diamond x5
+            s.inventory.slots[9u64] = move diamond
+            // Hotbar slot 0 (inv 36) -> bread x3, hotbar slot 1 (inv 37) -> iron_sword x1
+            s.inventory.slots[36u64] = move bread
+            s.inventory.slots[37u64] = move sword
+            srv.sessions.insert(p1.raw, move s)
+        }
+
+        // 2 rows (18 top slots). Lock sparse slots 0, 1, and 17 (NOT entire rows).
+        let locked_mask = (1u64 << 0u64) | (1u64 << 1u64) | (1u64 << 17u64)
+        pec_open_editor(mut srv, p1.raw, "kit_a", 2u8, locked_mask, "ui_action", 0u8, "Save Kit", "Click to save")
+        let cid = pec_open_cid(srv, p1.raw)
+        assert cid > 0i32
+        let _ = test_drain_packets(hub, p1)
+
+        // Shift-click bottom slot 18 (inv[9], diamond x5): must skip locked 0 and 1, land in slot 2.
+        let sid = pec_state_id(srv, p1.raw)
+        plugin_menu_handle_click(mut srv, p1.raw, pec_click(cid, sid, 18i16, 0i8, 1))
+        assert xb_menu.is_empty(pec_top_stack(srv, p1.raw, 0u64))
+        assert xb_menu.is_empty(pec_top_stack(srv, p1.raw, 1u64))
+        assert pec_top_stack(srv, p1.raw, 2u64).item_id == d_id
+        assert pec_top_stack(srv, p1.raw, 2u64).count == 5u8
+        assert xb_menu.is_empty(pec_top_stack(srv, p1.raw, 17u64))
+        assert xb_menu.is_empty(pec_inv_stack(srv, p1.raw, 9u64))
+
+        // Number-key swap (mode 2, button 0 = hotbar 0 / bread x3) into unlocked slot 2 (diamond x5).
+        let sid2 = pec_state_id(srv, p1.raw)
+        plugin_menu_handle_click(mut srv, p1.raw, pec_click(cid, sid2, 2i16, 0i8, 2))
+        assert pec_top_stack(srv, p1.raw, 2u64).item_id == b_id
+        assert pec_top_stack(srv, p1.raw, 2u64).count == 3u8
+        assert pec_inv_stack(srv, p1.raw, 36u64).item_id == d_id
+        assert pec_inv_stack(srv, p1.raw, 36u64).count == 5u8
+
+        // Number-key swap targeting LOCKED control slot 0 must NOT touch hotbar 1 or cargo,
+        // and must restore `.SetMenuSlot` custom name + lore wire metadata.
+        let _ = test_drain_packets(hub, p1)
+        let sid3 = pec_state_id(srv, p1.raw)
+        plugin_menu_handle_click(mut srv, p1.raw, pec_click(cid, sid3, 0i16, 1i8, 2))
+        assert xb_menu.is_empty(pec_top_stack(srv, p1.raw, 0u64))
+        assert pec_inv_stack(srv, p1.raw, 37u64).item_id == s_id
+        assert pec_inv_stack(srv, p1.raw, 37u64).count == 1u8
+        let locked_pkts = test_drain_packets(hub, p1)
+        let .Some(resync) = pec_content_pkt(locked_pkts.view_of()) else { assert false; return }
+        assert resync.container_id == cid
+        assert pec_name_is(resync.items[0], "Save Kit")
+        assert pec_lore_first_is(resync.items[0], "Click to save")
+
+        // Stale state_id must reject without mutating slot 2 and resync preserving control metadata.
+        let cur_sid = pec_state_id(srv, p1.raw)
+        pec_clear_events(mock)
+        plugin_menu_handle_click(mut srv, p1.raw, pec_click(cid, cur_sid + 42i32, 2i16, 0i8, 0))
+        assert pec_event_count(mock) == 0u64
+        assert pec_top_stack(srv, p1.raw, 2u64).item_id == b_id
+        assert xb_menu.is_empty(pec_cursor(srv, p1.raw))
+        let stale_pkts = test_drain_packets(hub, p1)
+        let .Some(stale_resync) = pec_content_pkt(stale_pkts.view_of()) else { assert false; return }
+        assert pec_name_is(stale_resync.items[0], "Save Kit")
+        assert pec_lore_first_is(stale_resync.items[0], "Click to save")
+
+        // Shift-click from unlocked top slot 2 back to player inventory.
+        let sid4 = pec_state_id(srv, p1.raw)
+        plugin_menu_handle_click(mut srv, p1.raw, pec_click(cid, sid4, 2i16, 0i8, 1))
+        assert xb_menu.is_empty(pec_top_stack(srv, p1.raw, 2u64))
+        assert pec_inv_stack(srv, p1.raw, 37u64).item_id == s_id
+        // Lands in hotbar backwards (slot 44 = hotbar 8)
+        assert pec_inv_stack(srv, p1.raw, 44u64).item_id == b_id
+        assert pec_inv_stack(srv, p1.raw, 44u64).count == 3u8
+    }
+    std.sync.Shared.release_mutex(move mock_lay)
+    std.sync.Shared.release_mutex(move mock)
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "plugin_editor_click continued drag skips locked slots, keeps cursor, and rejects stale cid" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    let mock = std.sync.Shared.new_mutex(pec_mock_new())
+    let mock_lay = mock.share()
+    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), HotLoader.EditorClickMock(mock_lay) } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        let (loaded, _) = handle_rcon_command(mut srv, "xload editor_ui sim://editor_ui.so")
+        assert loaded.contains("Loaded")
+        let p1 = xb_net.client_connect(hub, "127.0.0.1:42902")
+        pec_insert_session(mut srv, p1, "Bob", .Survival)
+
+        let arrows = pec_item(srv, "minecraft:arrow", 6u8)
+        let a_id = arrows.item_id
+        if srv.sessions.remove(p1.raw) is .Some(s) {
+            s.inventory.cursor = move arrows
+            srv.sessions.insert(p1.raw, move s)
+        }
+
+        // 1 row (9 slots). Lock slot 1 and slot 8.
+        let locked_mask = (1u64 << 1u64) | (1u64 << 8u64)
+        pec_open_editor(mut srv, p1.raw, "drag_a", 1u8, locked_mask, "ui_action", 8u8, "Done", "Finish")
+        let cid1 = pec_open_cid(srv, p1.raw)
+        let _ = test_drain_packets(hub, p1)
+        pec_clear_events(mock)
+
+        // Start left-drag (mode 5, status 0, qc_type 0 -> button 0)
+        let sid = pec_state_id(srv, p1.raw)
+        plugin_menu_handle_click(mut srv, p1.raw, pec_click(cid1, sid, -999i16, 0i8, 5))
+        // Sweep unlocked slot 0 (compact 0)
+        plugin_menu_handle_click(mut srv, p1.raw, pec_click(cid1, pec_state_id(srv, p1.raw), 0i16, 1i8, 5))
+        // Sweep LOCKED slot 1 -> skipped, ongoing drag state preserved, no click event dispatched.
+        plugin_menu_handle_click(mut srv, p1.raw, pec_click(cid1, pec_state_id(srv, p1.raw), 1i16, 1i8, 5))
+        assert pec_event_count(mock) == 0u64
+        if srv.sessions.get_view(p1.raw) is .Some(sv) {
+            assert sv.inventory.quickcraft_status == 1
+            assert sv.inventory.quickcraft_slots.len() == 1u64
+        } else {
+            assert false
+        }
+        // Sweep unlocked slot 2 (compact 1)
+        plugin_menu_handle_click(mut srv, p1.raw, pec_click(cid1, pec_state_id(srv, p1.raw), 2i16, 1i8, 5))
+        // End drag (mode 5, status 2 -> button 2): 6 arrows split evenly across slots 0 and 2 (3 each).
+        plugin_menu_handle_click(mut srv, p1.raw, pec_click(cid1, pec_state_id(srv, p1.raw), -999i16, 2i8, 5))
+        assert pec_top_stack(srv, p1.raw, 0u64).item_id == a_id && pec_top_stack(srv, p1.raw, 0u64).count == 3u8
+        assert xb_menu.is_empty(pec_top_stack(srv, p1.raw, 1u64))
+        assert pec_top_stack(srv, p1.raw, 2u64).item_id == a_id && pec_top_stack(srv, p1.raw, 2u64).count == 3u8
+        assert xb_menu.is_empty(pec_top_stack(srv, p1.raw, 8u64))
+        assert xb_menu.is_empty(pec_cursor(srv, p1.raw))
+
+        // Pickup 1 right-click split from slot 0 (3 -> 1 in slot 0, 2 on cursor)
+        // with a matching predicted cursor/slot hash.
+        let pred_slot0 = pec_hashed(pec_top_stack(srv, p1.raw, 0u64), 1)
+        let pred_cur = pec_hashed(pec_top_stack(srv, p1.raw, 0u64), 2)
+        let changes: Vec<xb_proto.ChangedSlot> = [xb_proto.ChangedSlot { slot: 0i16, stack: pred_slot0 }]
+        plugin_menu_handle_click(mut srv, p1.raw, pec_click_pred(cid1, pec_state_id(srv, p1.raw), 0i16, 1i8, 0, move changes, move pred_cur))
+        assert pec_top_stack(srv, p1.raw, 0u64).count == 1u8
+        assert pec_cursor(srv, p1.raw).item_id == a_id && pec_cursor(srv, p1.raw).count == 2u8
+
+        // Clicking locked button 8 dispatches wire cid + snapshot and preserves cursor items.
+        pec_clear_events(mock)
+        plugin_menu_handle_click(mut srv, p1.raw, pec_click(cid1, pec_state_id(srv, p1.raw), 8i16, 0i8, 0))
+        assert pec_cursor(srv, p1.raw).item_id == a_id && pec_cursor(srv, p1.raw).count == 2u8
+        if pec_last_event(mock) is .Some(ev) {
+            assert ev.target_id == cid1.cast_unsigned()
+            assert ev.slot == 8i64
+            assert ev.menu_contents.starts_with("v1;")
+        } else {
+            assert false
+        }
+
+        // Reopen a replacement window and send a stale cid1 click: must NOT dispatch, mutate, or resync cid2.
+        pec_open_editor(mut srv, p1.raw, "drag_b", 1u8, locked_mask, "ui_action", 8u8, "Done2", "")
+        let cid2 = pec_open_cid(srv, p1.raw)
+        assert cid2 != cid1
+        let _ = test_drain_packets(hub, p1)
+        pec_clear_events(mock)
+        let sid2_before = pec_state_id(srv, p1.raw)
+        plugin_menu_handle_click(mut srv, p1.raw, pec_click(cid1, sid2_before, 0i16, 0i8, 0))
+        assert pec_event_count(mock) == 0u64
+        assert test_drain_packets(hub, p1).is_empty()
+        assert pec_state_id(srv, p1.raw) == sid2_before
+        // The replacement closes drag_a, returning its cursor exactly once.
+        assert xb_menu.is_empty(pec_cursor(srv, p1.raw))
+        let .Some(after) = srv.sessions.get_view(p1.raw) else { assert false; return }
+        assert xb_menu.total_item_count(after.inventory) == 2u64
+        assert after.inventory.slots[xb_menu.SLOT_HOTBAR_START].item_id == a_id
+        assert xb_menu.is_empty(pec_top_stack(srv, p1.raw, 0u64))
+    }
+    std.sync.Shared.release_mutex(move mock_lay)
+    std.sync.Shared.release_mutex(move mock)
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "plugin_editor_click allows creative hosts without duplication and enforces cancel/actor/tag/window guards" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    let mock = std.sync.Shared.new_mutex(pec_mock_new())
+    let mock_lay = mock.share()
+    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), HotLoader.EditorClickMock(mock_lay) } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        let (loaded, _) = handle_rcon_command(mut srv, "xload editor_ui sim://editor_ui.so")
+        assert loaded.contains("Loaded")
+        let p1 = xb_net.client_connect(hub, "127.0.0.1:42903")
+        pec_insert_session(mut srv, p1, "Host", .Creative)
+
+        let cargo = pec_item(srv, "minecraft:gold_ingot", 2u8)
+        let tagged = pec_tagged_item(srv, "minecraft:stick", 1u8, "ui_action")
+        let e_id = cargo.item_id
+        let t_id = tagged.item_id
+        if srv.sessions.remove(p1.raw) is .Some(s) {
+            s.inventory.slots[9u64] = move cargo
+            s.inventory.slots[10u64] = move tagged
+            srv.sessions.insert(p1.raw, move s)
+        }
+
+        let locked_mask = 1u64 << 8u64
+        pec_open_editor(mut srv, p1.raw, "creative_a", 1u8, locked_mask, "ui_action", 8u8, "Close", "Exit")
+        let cid = pec_open_cid(srv, p1.raw)
+        let _ = test_drain_packets(hub, p1)
+
+        // Creative host CAN perform normal shift-click (bottom slot 9 = inv[9] -> top slot 0).
+        plugin_menu_handle_click(mut srv, p1.raw, pec_click(cid, pec_state_id(srv, p1.raw), 9i16, 0i8, 1))
+        assert pec_top_stack(srv, p1.raw, 0u64).item_id == e_id
+        assert pec_top_stack(srv, p1.raw, 0u64).count == 2u8
+        assert xb_menu.is_empty(pec_inv_stack(srv, p1.raw, 9u64))
+
+        // Creative middle-click Clone (mode 3) MUST NOT duplicate into cursor.
+        let _ = test_drain_packets(hub, p1)
+        plugin_menu_handle_click(mut srv, p1.raw, pec_click(cid, pec_state_id(srv, p1.raw), 0i16, 2i8, 3))
+        assert pec_top_stack(srv, p1.raw, 0u64).count == 2u8
+        assert xb_menu.is_empty(pec_cursor(srv, p1.raw))
+        let clone_pkts = test_drain_packets(hub, p1)
+        let .Some(clone_resync) = pec_content_pkt(clone_pkts.view_of()) else { assert false; return }
+        assert pec_name_is(clone_resync.items[8], "Close")
+
+        // Creative QuickCraft clone drag (mode 5, status 0, qc_type 2 -> button 8) MUST NOT start or duplicate.
+        if srv.sessions.remove(p1.raw) is .Some(s) {
+            s.inventory.cursor = pec_item(srv, "minecraft:diamond", 1u8)
+            srv.sessions.insert(p1.raw, move s)
+        }
+        plugin_menu_handle_click(mut srv, p1.raw, pec_click(cid, pec_state_id(srv, p1.raw), -999i16, 8i8, 5))
+        plugin_menu_handle_click(mut srv, p1.raw, pec_click(cid, pec_state_id(srv, p1.raw), 1i16, 9i8, 5))
+        plugin_menu_handle_click(mut srv, p1.raw, pec_click(cid, pec_state_id(srv, p1.raw), -999i16, 10i8, 5))
+        assert xb_menu.is_empty(pec_top_stack(srv, p1.raw, 1u64))
+        assert pec_cursor(srv, p1.raw).count == 1u8
+
+        // Clear cursor for next checks.
+        if srv.sessions.remove(p1.raw) is .Some(s) {
+            s.inventory.cursor = xb_menu.ItemStack.empty()
+            srv.sessions.insert(p1.raw, move s)
+        }
+
+        // Tagged action item in bottom slot 10 (inv[10]) must NOT be moved into storage.
+        let _ = plugin_menu_resync_click(mut srv, p1.raw, cid)
+        plugin_menu_handle_click(mut srv, p1.raw, pec_click(cid, pec_state_id(srv, p1.raw), 10i16, 0i8, 1))
+        assert pec_inv_stack(srv, p1.raw, 10u64).item_id == t_id
+        assert xb_menu.is_empty(pec_top_stack(srv, p1.raw, 1u64))
+
+        // Cancelled click leaves storage and cursor completely unchanged and keeps control metadata.
+        let _ = test_drain_packets(hub, p1)
+        std.sync.Shared.with_mutex(mock) { mut g =>
+            g.cancel_next = true
+        }
+        plugin_menu_handle_click(mut srv, p1.raw, pec_click(cid, pec_state_id(srv, p1.raw), 0i16, 0i8, 0))
+        assert pec_top_stack(srv, p1.raw, 0u64).item_id == e_id
+        assert pec_top_stack(srv, p1.raw, 0u64).count == 2u8
+        assert xb_menu.is_empty(pec_cursor(srv, p1.raw))
+        let cancel_pkts = test_drain_packets(hub, p1)
+        let .Some(cancel_resync) = pec_content_pkt(cancel_pkts.view_of()) else { assert false; return }
+        assert pec_name_is(cancel_resync.items[8], "Close")
+
+        // Spectator actor is rejected without dispatch or storage mutation.
+        if srv.sessions.remove(p1.raw) is .Some(s) {
+            s.vitals.gamemode = .Spectator
+            srv.sessions.insert(p1.raw, move s)
+        }
+        pec_clear_events(mock)
+        plugin_menu_handle_click(mut srv, p1.raw, pec_click(cid, pec_state_id(srv, p1.raw), 0i16, 0i8, 0))
+        assert pec_event_count(mock) == 0u64
+        assert pec_top_stack(srv, p1.raw, 0u64).item_id == e_id
+
+        // Restore Creative mode and test same-window recheck when plugin replaces window during dispatch.
+        if srv.sessions.remove(p1.raw) is .Some(s) {
+            s.vitals.gamemode = .Creative
+            srv.sessions.insert(p1.raw, move s)
+        }
+        std.sync.Shared.with_mutex(mock) { mut g2 =>
+            g2.reopen_on_click = true
+            g2.reopen_menu_id = xb_api.own_str("creative_b")
+        }
+        plugin_menu_handle_click(mut srv, p1.raw, pec_click(cid, pec_state_id(srv, p1.raw), 0i16, 0i8, 0))
+        let cid_new = pec_open_cid(srv, p1.raw)
+        assert cid_new != cid
+        // Replacement window must NOT have received the item picked up from the old window.
+        assert xb_menu.is_empty(pec_cursor(srv, p1.raw))
+        assert xb_menu.is_empty(pec_top_stack(srv, p1.raw, 0u64))
+
+        // Plugin close during dispatch must not panic or recreate cursor/storage mutations.
+        std.sync.Shared.with_mutex(mock) { mut g3 =>
+            g3.close_on_click = true
+        }
+        plugin_menu_handle_click(mut srv, p1.raw, pec_click(cid_new, pec_state_id(srv, p1.raw), 0i16, 0i8, 0))
+        assert !srv.hot_plugins.open_menus.contains(p1.raw)
+        assert !srv.plugin_editors.contains(p1.raw)
+    }
+    std.sync.Shared.release_mutex(move mock_lay)
+    std.sync.Shared.release_mutex(move mock)
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "plugin_editor_click 9x6 mirror pickup slot 0 and place slot 55 updates cursor, player inventory, and resyncs bad cursor prediction" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    let mock = std.sync.Shared.new_mutex(pec_mock_new())
+    let mock_lay = mock.share()
+    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), HotLoader.EditorClickMock(mock_lay) } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        let (loaded, _) = handle_rcon_command(mut srv, "xload editor_ui sim://editor_ui.so")
+        assert loaded.contains("Loaded")
+        let p1 = xb_net.client_connect(hub, "127.0.0.1:42905")
+        pec_insert_session(mut srv, p1, "OpUser", .Survival)
+
+        let diamonds = pec_item(srv, "minecraft:diamond", 3u8)
+        let d_id = diamonds.item_id
+        let mirror_locked = 0x003FFE0000000000u64
+        let ctx = xb_api.HotPluginContext.new("editor_ui")
+        ctx.emit_open_editable_chest_menu(p1.raw, "mirror_inv", "Peer's inventory", 6u8, mirror_locked, "pad_tag")
+        ctx.emit_set_menu_stack(p1.raw, "mirror_inv", 0u8, "minecraft:diamond|3|")
+        apply_plugin_actions(mut srv, ctx.actions.view_of())
+        let cid = pec_open_cid(srv, p1.raw)
+        assert cid > 0i32
+        let _ = test_drain_packets(hub, p1)
+
+        // Pickup slot 0 with stale empty carried_item prediction: server must pick up,
+        // send SetCursorItem, and emit HOT_EVENT_CONTAINER_CHANGED with real slot/button/mode.
+        pec_clear_events(mock)
+        let sid0 = pec_state_id(srv, p1.raw)
+        plugin_menu_handle_click(mut srv, p1.raw, pec_click_pred(cid, sid0, 0i16, 0i8, 0, [], .Empty))
+        assert xb_menu.is_empty(pec_top_stack(srv, p1.raw, 0u64))
+        assert pec_cursor(srv, p1.raw).item_id == d_id
+        assert pec_cursor(srv, p1.raw).count == 3u8
+        assert pec_event_count(mock) == 2u64
+        assert pec_last_event(mock) is .Some(sync_ev)
+            && sync_ev.slot == 0i64
+            && sync_ev.button == 0i32
+            && sync_ev.mode == 0i32
+            && sync_ev.menu_contents == "v1;"
+        let pickup_pkts = test_drain_packets(hub, p1)
+        let saw_cursor = false
+        for i in 0u64..pickup_pkts.len() {
+            let (pid, _) = pickup_pkts[i]
+            if pid == xb_proto.PLAY_CB_SET_CURSOR_ITEM {
+                saw_cursor = true
+            }
+        }
+        assert saw_cursor
+
+        // Place into window slot 55 (player main inventory index 10 in a 9x6 window).
+        // Editor top did not change, so no extra post-click sync event is emitted.
+        pec_clear_events(mock)
+        let sid1 = pec_state_id(srv, p1.raw)
+        plugin_menu_handle_click(mut srv, p1.raw, pec_click_pred(cid, sid1, 55i16, 0i8, 0, [], .Empty))
+        assert xb_menu.is_empty(pec_cursor(srv, p1.raw))
+        assert pec_inv_stack(srv, p1.raw, 10u64).item_id == d_id
+        assert pec_inv_stack(srv, p1.raw, 10u64).count == 3u8
+        assert pec_event_count(mock) == 1u64
+        assert pec_last_event(mock) is .Some(ev) && ev.menu_contents == "v1;"
+    }
+    std.sync.Shared.release_mutex(move mock_lay)
+    std.sync.Shared.release_mutex(move mock)
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}

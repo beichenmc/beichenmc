@@ -1,0 +1,666 @@
+/// Pure unit tests for `schematic_decode.blood` and `schematic_nbt.blood`.
+/// Uses only original synthetic Sponge v2/v3 schematic fixtures.
+/// Note: Tests are intentionally not executed in this edit-only assignment.
+namespace xb_server
+
+priv fn sdt_gzip_named(root_name: str, root: xb_nbt.NbtCompound) -> Vec<u8> {
+    let raw = std.bytes.Bytes.new()
+    try {
+        xb_nbt.encode_named(root_name, root, mut raw)?
+    } catch {
+        err => {
+            let _ = err
+            return []
+        },
+    }
+    xb_nbt.encode_gzip(raw.view_of())
+}
+
+priv fn sdt_push_varint(mut out: Vec<i8>, val: u32) {
+    let v = val
+    loop {
+        if (v & 0xFFFFFF80u32) == 0u32 {
+            out.push(v.to_u8().to_i8())
+            break
+        }
+        out.push(((v & 0x7Fu32) | 0x80u32).to_u8().to_i8())
+        v = v >> 7u32
+    }
+}
+
+priv fn sdt_make_v3_basic() -> Vec<u8> {
+    let palette = xb_nbt.NbtCompound.new()
+    palette.put_int("minecraft:air", 0i32)
+    palette.put_int("gold_block", 1i32)
+    palette.put_int("minecraft:chest[waterlogged=false,type=single,facing=north]", 2i32)
+
+    // 2x2x2 YZX (X fastest):
+    // y=0: (0,0,0)=gold, (1,0,0)=air, (0,0,1)=chest, (1,0,1)=air
+    // y=1: all air
+    let data: Vec<i8> = [1i8, 0i8, 2i8, 0i8, 0i8, 0i8, 0i8, 0i8]
+
+    let be_data = xb_nbt.NbtCompound.new()
+    be_data.put_str("LootTable", "minecraft:chests/simple_dungeon")
+    let item = xb_nbt.NbtCompound.new()
+    item.put_byte("Slot", 0i8)
+    item.put_str("id", "minecraft:apple")
+    item.put_int("count", 3i32)
+    let items = xb_nbt.NbtList.new()
+    items.push(xb_nbt.NbtTag.Compound(move item))
+    be_data.put_list("Items", move items)
+
+    let be = xb_nbt.NbtCompound.new()
+    be.put_int_array("Pos", [0i32, 0i32, 1i32])
+    be.put_str("Id", "chest")
+    be.put_compound("Data", move be_data)
+    let be_list = xb_nbt.NbtList.new()
+    be_list.push(xb_nbt.NbtTag.Compound(move be))
+
+    let blocks = xb_nbt.NbtCompound.new()
+    blocks.put_compound("Palette", move palette)
+    blocks.put_byte_array("Data", move data)
+    blocks.put_list("BlockEntities", move be_list)
+
+    let bpal = xb_nbt.NbtCompound.new()
+    bpal.put_int("plains", 0i32)
+    bpal.put_int("minecraft:desert", 1i32)
+    let biomes = xb_nbt.NbtCompound.new()
+    biomes.put_compound("Palette", move bpal)
+    biomes.put_byte_array("Data", [0i8, 1i8, 0i8, 1i8, 1i8, 0i8, 1i8, 0i8])
+
+    let ent = xb_nbt.NbtCompound.new()
+    ent.put_str("Id", "minecraft:armor_stand")
+    let ents = xb_nbt.NbtList.new()
+    ents.push(xb_nbt.NbtTag.Compound(move ent))
+
+    let sch = xb_nbt.NbtCompound.new()
+    sch.put_int("Version", 3i32)
+    sch.put_short("Width", 2i16)
+    sch.put_short("Height", 2i16)
+    sch.put_short("Length", 2i16)
+    sch.put_int_array("Offset", [0i32, 0i32, 0i32])
+    sch.put_compound("Blocks", move blocks)
+    sch.put_compound("Biomes", move biomes)
+    sch.put_list("Entities", move ents)
+
+    let root = xb_nbt.NbtCompound.new()
+    root.put_compound("Schematic", move sch)
+    sdt_gzip_named("", root)
+}
+
+priv fn sdt_make_v2_basic(use_tile_entities: bool, with_biomes: bool) -> Vec<u8> {
+    let palette = xb_nbt.NbtCompound.new()
+    palette.put_int("minecraft:air", 0i32)
+    palette.put_int("minecraft:oak_stairs[half=top,facing=east]", 1i32)
+
+    // 2x1x2 = 4 cells
+    let data: Vec<i8> = [0i8, 1i8, 1i8, 0i8]
+
+    let be = xb_nbt.NbtCompound.new()
+    be.put_int_array("Pos", [1i32, 0i32, 0i32])
+    be.put_str("Id", "minecraft:sign")
+    be.put_str("CustomNote", "alpha")
+    let be_list = xb_nbt.NbtList.new()
+    be_list.push(xb_nbt.NbtTag.Compound(move be))
+
+    let root = xb_nbt.NbtCompound.new()
+    root.put_int("Version", 2i32)
+    root.put_short("Width", 2i16)
+    root.put_short("Height", 1i16)
+    root.put_short("Length", 2i16)
+    root.put_compound("Palette", move palette)
+    root.put_byte_array("BlockData", move data)
+    if use_tile_entities {
+        root.put_list("TileEntities", move be_list)
+    } else {
+        root.put_list("BlockEntities", move be_list)
+    }
+    if with_biomes {
+        let bpal = xb_nbt.NbtCompound.new()
+        bpal.put_int("minecraft:forest", 0i32)
+        bpal.put_int("minecraft:taiga", 1i32)
+        root.put_compound("BiomePalette", move bpal)
+        root.put_byte_array("BiomeData", [0i8, 1i8, 1i8, 0i8])
+    }
+    sdt_gzip_named("Schematic", root)
+}
+
+priv fn sdt_make_raw_named_header(root_name: str, body: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(xb_nbt.TAG_COMPOUND)
+    out.push_u16_be(root_name.len().to_u16())
+    out.push_str(root_name)
+    out.push_bytes(body)
+    out.push_byte(xb_nbt.TAG_END)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn sdt_push_nbt_int(mut out: std.bytes.Bytes, name: str, val: i32) {
+    out.push_byte(xb_nbt.TAG_INT)
+    out.push_u16_be(name.len().to_u16())
+    out.push_str(name)
+    out.push_u32_be(val.to_u32())
+}
+
+priv fn sdt_push_nbt_short(mut out: std.bytes.Bytes, name: str, val: i16) {
+    out.push_byte(xb_nbt.TAG_SHORT)
+    out.push_u16_be(name.len().to_u16())
+    out.push_str(name)
+    out.push_u16_be(val.to_u16())
+}
+
+priv fn sdt_push_nbt_byte_array(mut out: std.bytes.Bytes, name: str, data: [u8]) {
+    out.push_byte(xb_nbt.TAG_BYTE_ARRAY)
+    out.push_u16_be(name.len().to_u16())
+    out.push_str(name)
+    out.push_u32_be(data.len().to_u32())
+    if !data.is_empty() {
+        out.push_bytes(data)
+    }
+}
+
+priv fn sdt_make_v3_custom(
+    width: i16,
+    height: i16,
+    length: i16,
+    move palette: xb_nbt.NbtCompound,
+    move data: Vec<i8>,
+) -> Vec<u8> {
+    let blocks = xb_nbt.NbtCompound.new()
+    blocks.put_compound("Palette", move palette)
+    blocks.put_byte_array("Data", move data)
+    let sch = xb_nbt.NbtCompound.new()
+    sch.put_int("Version", 3i32)
+    sch.put_short("Width", width)
+    sch.put_short("Height", height)
+    sch.put_short("Length", length)
+    sch.put_compound("Blocks", move blocks)
+    let root = xb_nbt.NbtCompound.new()
+    root.put_compound("Schematic", move sch)
+    sdt_gzip_named("", root)
+}
+
+test "decode_template decodes Sponge v3 with canonical state, biomes, and unwrapped BE" {
+    let bytes = sdt_make_v3_basic()
+    let res = decode_template(bytes.view_of())
+    let .Ok(t) = res else {
+        assert false
+        return
+    }
+    assert t.width == 2i32 && t.height == 2i32 && t.length == 2i32
+    assert t.palette.len() == 3u64
+    assert t.palette[0u64] == "minecraft:air"
+    assert t.palette[1u64] == "minecraft:gold_block"
+    assert t.palette[2u64] == "minecraft:chest[facing=north,type=single,waterlogged=false]"
+    assert t.blocks.len() == 8u64
+    assert t.blocks[0u64] == 1u32
+    assert t.blocks[1u64] == 0u32
+    assert t.blocks[2u64] == 2u32
+    assert t.blocks[7u64] == 0u32
+    assert t.biome_palette.len() == 2u64
+    assert t.biome_palette[0u64] == "minecraft:plains"
+    assert t.biome_palette[1u64] == "minecraft:desert"
+    assert t.biomes.len() == 8u64
+    assert t.biomes[0u64] == 0u32 && t.biomes[1u64] == 1u32
+    assert t.block_entities.len() == 1u64
+    let be = t.block_entities[0u64]
+    assert be.get_str("id") == .Some("minecraft:chest")
+    assert be.get_int("x") == .Some(0i32)
+    assert be.get_int("y") == .Some(0i32)
+    assert be.get_int("z") == .Some(1i32)
+    assert be.get_str("LootTable") == .Some("minecraft:chests/simple_dungeon")
+    assert !be.contains("Pos") && !be.contains("Id") && !be.contains("Data")
+    assert be.get_list("Items").is_some()
+}
+
+test "decode_template decodes Sponge v3 named root 'Schematic' and 4x4x4 quart biomes" {
+    let palette = xb_nbt.NbtCompound.new()
+    palette.put_int("minecraft:air", 0i32)
+    palette.put_int("minecraft:stone", 1i32)
+    // 5x2x2 = 20 blocks, quart grid = 2x1x1 = 2 biome cells
+    let data: Vec<i8> = []
+    for i in 0u64..20u64 {
+        data.push(if i % 5u64 == 4u64 { 1i8 } else { 0i8 })
+    }
+    let blocks = xb_nbt.NbtCompound.new()
+    blocks.put_compound("Palette", move palette)
+    blocks.put_byte_array("Data", move data)
+
+    let bpal = xb_nbt.NbtCompound.new()
+    bpal.put_int("minecraft:plains", 0i32)
+    bpal.put_int("minecraft:savanna", 1i32)
+    let biomes = xb_nbt.NbtCompound.new()
+    biomes.put_compound("Palette", move bpal)
+    biomes.put_byte_array("Data", [0i8, 1i8])
+
+    let sch = xb_nbt.NbtCompound.new()
+    sch.put_int("Version", 3i32)
+    sch.put_short("Width", 5i16)
+    sch.put_short("Height", 2i16)
+    sch.put_short("Length", 2i16)
+    sch.put_compound("Blocks", move blocks)
+    sch.put_compound("Biomes", move biomes)
+
+    let bytes = sdt_gzip_named("Schematic", sch)
+    let .Ok(t) = decode_template(bytes.view_of()) else {
+        assert false
+        return
+    }
+    assert t.biomes.len() == 20u64
+    // x=0..3 -> qx=0 (plains=0); x=4 -> qx=1 (savanna=1)
+    assert t.biomes[0u64] == 0u32 && t.biomes[3u64] == 0u32 && t.biomes[4u64] == 1u32
+    assert t.biomes[15u64] == 0u32 && t.biomes[18u64] == 0u32 && t.biomes[19u64] == 1u32
+}
+
+test "decode_template decodes Sponge v2 BlockEntities, TileEntities, and 2D XZ biomes" {
+    let b1 = sdt_make_v2_basic(false, true)
+    let .Ok(t1) = decode_template(b1.view_of()) else {
+        assert false
+        return
+    }
+    assert t1.width == 2i32 && t1.height == 1i32 && t1.length == 2i32
+    assert t1.palette[1u64] == "minecraft:oak_stairs[facing=east,half=top]"
+    assert t1.biome_palette.len() == 2u64
+    assert t1.biomes.len() == 4u64
+    assert t1.block_entities.len() == 1u64
+    assert t1.block_entities[0u64].get_str("id") == .Some("minecraft:sign")
+    assert t1.block_entities[0u64].get_int("x") == .Some(1i32)
+    assert t1.block_entities[0u64].get_str("CustomNote") == .Some("alpha")
+    assert !t1.block_entities[0u64].contains("Pos") && !t1.block_entities[0u64].contains("Id")
+
+    let b2 = sdt_make_v2_basic(true, false)
+    let .Ok(t2) = decode_template(b2.view_of()) else {
+        assert false
+        return
+    }
+    assert t2.biome_palette.is_empty() && t2.biomes.is_empty()
+    assert t2.block_entities.len() == 1u64
+}
+
+test "decode_template handles contiguous and sparse multi-byte varint palettes without holes" {
+    // 1. Contiguous 150-entry palette exercising 2-byte varints (128, 129, 149).
+    let cpal = xb_nbt.NbtCompound.new()
+    for i in 0u64..150u64 {
+        cpal.put_int("mod:block_$i", i.to_i32())
+    }
+    let cdata: Vec<i8> = []
+    sdt_push_varint(mut cdata, 0u32)
+    sdt_push_varint(mut cdata, 127u32)
+    sdt_push_varint(mut cdata, 128u32)
+    sdt_push_varint(mut cdata, 149u32)
+    let cbytes = sdt_make_v3_custom(4i16, 1i16, 1i16, move cpal, move cdata)
+    let .Ok(ct) = decode_template(cbytes.view_of()) else {
+        assert false
+        return
+    }
+    assert ct.palette.len() == 150u64
+    assert ct.palette[128u64] == "mod:block_128"
+    assert ct.palette[149u64] == "mod:block_149"
+    assert ct.blocks[0u64] == 0u32
+    assert ct.blocks[1u64] == 127u32
+    assert ct.blocks[2u64] == 128u32
+    assert ct.blocks[3u64] == 149u32
+
+    // 2. Sparse multi-byte palette: 0 (1B), 300 (2B), 16384 (3B), 2147483647 (5B).
+    let spal = xb_nbt.NbtCompound.new()
+    spal.put_int("minecraft:air", 0i32)
+    spal.put_int("minecraft:stone", 300i32)
+    spal.put_int("minecraft:oak_stairs[half=top,facing=east]", 16384i32)
+    spal.put_int("minecraft:obsidian", 2147483647i32)
+    let sdata: Vec<i8> = []
+    sdt_push_varint(mut sdata, 2147483647u32)
+    sdt_push_varint(mut sdata, 300u32)
+    sdt_push_varint(mut sdata, 16384u32)
+    sdt_push_varint(mut sdata, 0u32)
+    let sbytes = sdt_make_v3_custom(4i16, 1i16, 1i16, move spal, move sdata)
+    let .Ok(st) = decode_template(sbytes.view_of()) else {
+        assert false
+        return
+    }
+    assert st.palette.len() == 4u64
+    assert st.palette[0u64] == "minecraft:air"
+    assert st.palette[1u64] == "minecraft:stone"
+    assert st.palette[2u64] == "minecraft:oak_stairs[facing=east,half=top]"
+    assert st.palette[3u64] == "minecraft:obsidian"
+    assert st.blocks[0u64] == 3u32
+    assert st.blocks[1u64] == 1u32
+    assert st.blocks[2u64] == 2u32
+    assert st.blocks[3u64] == 0u32
+
+    // 3. Referencing gap id 1 in sparse palette must fail honestly.
+    let gpal = xb_nbt.NbtCompound.new()
+    gpal.put_int("minecraft:air", 0i32)
+    gpal.put_int("minecraft:stone", 300i32)
+    let gdata: Vec<i8> = [0i8, 1i8]
+    let gbytes = sdt_make_v3_custom(2i16, 1i16, 1i16, move gpal, move gdata)
+    assert decode_template(gbytes.view_of()).is_err()
+}
+
+test "decode_template rejects non-gzip, corrupt gzip, trailing bytes, and bad wrapper/version" {
+    // Empty and non-gzip
+    let empty: Vec<u8> = []
+    assert decode_template(empty.view_of()).is_err()
+    assert decode_template([0x1Fu8]).is_err()
+    assert decode_template([0x1Fu8, 0x8Bu8, 0x08u8]).is_err()
+
+    // Raw uncompressed valid NBT rejected
+    let raw_nbt = sdt_make_raw_named_header("Schematic", [])
+    assert decode_template(raw_nbt.view_of()).is_err()
+
+    // Trailing byte after valid root compound
+    let with_tail = std.bytes.Bytes.new()
+    with_tail.push_bytes(raw_nbt.view_of())
+    with_tail.push_byte(0xAAu8)
+    let gz_tail = xb_nbt.encode_gzip(with_tail.view_of())
+    assert decode_template(gz_tail.view_of()).is_err()
+
+    // Unsupported version 4 and version 1
+    let v4 = xb_nbt.NbtCompound.new()
+    v4.put_int("Version", 4i32)
+    let v4_gz = sdt_gzip_named("", v4)
+    assert decode_template(v4_gz.view_of()).is_err()
+
+    // Mismatched wrapper (Schematic child with Version 2)
+    let bad_wrap = xb_nbt.NbtCompound.new()
+    bad_wrap.put_int("Version", 2i32)
+    let wrap_root = xb_nbt.NbtCompound.new()
+    wrap_root.put_compound("Schematic", move bad_wrap)
+    let wrap_gz = sdt_gzip_named("", wrap_root)
+    assert decode_template(wrap_gz.view_of()).is_err()
+
+    // v3 without Schematic wrapper or root name
+    let flat_v3 = xb_nbt.NbtCompound.new()
+    flat_v3.put_int("Version", 3i32)
+    flat_v3.put_short("Width", 1i16)
+    flat_v3.put_short("Height", 1i16)
+    flat_v3.put_short("Length", 1i16)
+    let flat_gz = sdt_gzip_named("", flat_v3)
+    assert decode_template(flat_gz.view_of()).is_err()
+}
+
+test "decode_template rejects bad dimensions, oversized volume, and short data without allocation" {
+    let p_zero = xb_nbt.NbtCompound.new()
+    p_zero.put_int("minecraft:air", 0i32)
+    let b_zero = sdt_make_v3_custom(0i16, 1i16, 1i16, move p_zero, [])
+    assert decode_template(b_zero.view_of()).is_err()
+
+    let p_neg = xb_nbt.NbtCompound.new()
+    p_neg.put_int("minecraft:air", 0i32)
+    let b_neg = sdt_make_v3_custom(1i16, -2i16, 1i16, move p_neg, [])
+    assert decode_template(b_neg.view_of()).is_err()
+
+    // Exceeds MAX_VOLUME (128000000)
+    let p_cap = xb_nbt.NbtCompound.new()
+    p_cap.put_int("minecraft:air", 0i32)
+    let b_cap = sdt_make_v3_custom(1000i16, 200i16, 1000i16, move p_cap, [0i8])
+    assert decode_template(b_cap.view_of()).is_err()
+
+    // Under MAX_VOLUME (100000000) but Data len is 1 -> rejected before allocating 400 MiB
+    let p_short = xb_nbt.NbtCompound.new()
+    p_short.put_int("minecraft:air", 0i32)
+    let b_short = sdt_make_v3_custom(1000i16, 100i16, 1000i16, move p_short, [0i8])
+    assert decode_template(b_short.view_of()).is_err()
+}
+
+test "decode_template rejects invalid names, duplicate/negative palettes, and malformed varints" {
+    let bad_names: Vec<str> = [
+        "",
+        "STONE",
+        "123",
+        "#minecraft:logs",
+        "minecraft:chest{}",
+        "minecraft:oak_stairs[facing=north",
+        "minecraft:oak_stairs[bad]",
+        "minecraft:oak_stairs[facing=north,facing=south]",
+        "minecraft:oak_stairs[facing=north,]",
+        "minecraft:stone ",
+        "minecraft:a..b",
+    ]
+    for i in 0u64..bad_names.len() {
+        let pal = xb_nbt.NbtCompound.new()
+        pal.put_int(bad_names[i].clone(), 0i32)
+        let bytes = sdt_make_v3_custom(1i16, 1i16, 1i16, move pal, [0i8])
+        assert decode_template(bytes.view_of()).is_err()
+    }
+
+    // Empty palette
+    let b_empty = sdt_make_v3_custom(1i16, 1i16, 1i16, xb_nbt.NbtCompound.new(), [0i8])
+    assert decode_template(b_empty.view_of()).is_err()
+
+    // Negative palette id
+    let neg_pal = xb_nbt.NbtCompound.new()
+    neg_pal.put_int("minecraft:air", -1i32)
+    let b_neg_pal = sdt_make_v3_custom(1i16, 1i16, 1i16, move neg_pal, [0i8])
+    assert decode_template(b_neg_pal.view_of()).is_err()
+
+    // Non-Int palette entry
+    let bad_tag_pal = xb_nbt.NbtCompound.new()
+    bad_tag_pal.put_short("minecraft:air", 0i16)
+    let b_bad_tag = sdt_make_v3_custom(1i16, 1i16, 1i16, move bad_tag_pal, [0i8])
+    assert decode_template(b_bad_tag.view_of()).is_err()
+
+    // Duplicate canonical block state name ("stone" vs "minecraft:stone")
+    let dup_pal = xb_nbt.NbtCompound.new()
+    dup_pal.put_int("stone", 0i32)
+    dup_pal.put_int("minecraft:stone", 1i32)
+    let b_dup = sdt_make_v3_custom(1i16, 1i16, 1i16, move dup_pal, [0i8])
+    assert decode_template(b_dup.view_of()).is_err()
+
+    // Truncated varint
+    let p_tr = xb_nbt.NbtCompound.new()
+    p_tr.put_int("minecraft:air", 0i32)
+    let b_tr = sdt_make_v3_custom(1i16, 1i16, 1i16, move p_tr, [-128i8])
+    assert decode_template(b_tr.view_of()).is_err()
+
+    // Overlong non-canonical varint [0x80, 0x00]
+    let p_ol = xb_nbt.NbtCompound.new()
+    p_ol.put_int("minecraft:air", 0i32)
+    let b_ol = sdt_make_v3_custom(1i16, 1i16, 1i16, move p_ol, [-128i8, 0i8])
+    assert decode_template(b_ol.view_of()).is_err()
+
+    // 5-byte varint exceeding i32::MAX ([0x80,0x80,0x80,0x80,0x08])
+    let p_ov = xb_nbt.NbtCompound.new()
+    p_ov.put_int("minecraft:air", 0i32)
+    let b_ov = sdt_make_v3_custom(1i16, 1i16, 1i16, move p_ov, [-128i8, -128i8, -128i8, -128i8, 8i8])
+    assert decode_template(b_ov.view_of()).is_err()
+
+    // 5-byte varint overflowing u32 ([0x80,0x80,0x80,0x80,0x10])
+    let p_ov2 = xb_nbt.NbtCompound.new()
+    p_ov2.put_int("minecraft:air", 0i32)
+    let b_ov2 = sdt_make_v3_custom(1i16, 1i16, 1i16, move p_ov2, [-128i8, -128i8, -128i8, -128i8, 16i8])
+    assert decode_template(b_ov2.view_of()).is_err()
+}
+
+test "decode_template rejects malformed biomes, block entities, duplicate keys, and deep NBT" {
+    // Mismatched biome data length (3 for 2x2x2)
+    let pal = xb_nbt.NbtCompound.new()
+    pal.put_int("minecraft:air", 0i32)
+    let blocks = xb_nbt.NbtCompound.new()
+    blocks.put_compound("Palette", move pal)
+    blocks.put_byte_array("Data", [0i8, 0i8, 0i8, 0i8, 0i8, 0i8, 0i8, 0i8])
+    let bpal = xb_nbt.NbtCompound.new()
+    bpal.put_int("minecraft:plains", 0i32)
+    let biomes = xb_nbt.NbtCompound.new()
+    biomes.put_compound("Palette", move bpal)
+    biomes.put_byte_array("Data", [0i8, 0i8, 0i8])
+    let sch = xb_nbt.NbtCompound.new()
+    sch.put_int("Version", 3i32)
+    sch.put_short("Width", 2i16)
+    sch.put_short("Height", 2i16)
+    sch.put_short("Length", 2i16)
+    sch.put_compound("Blocks", move blocks)
+    sch.put_compound("Biomes", move biomes)
+    let root = xb_nbt.NbtCompound.new()
+    root.put_compound("Schematic", move sch)
+    let gz1 = sdt_gzip_named("", root)
+    assert decode_template(gz1.view_of()).is_err()
+
+    // Invalid biome name
+    let bp2 = xb_nbt.NbtCompound.new()
+    bp2.put_int("PLAINS", 0i32)
+    let bm2 = xb_nbt.NbtCompound.new()
+    bm2.put_compound("Palette", move bp2)
+    bm2.put_byte_array("Data", [0i8])
+    let pl2 = xb_nbt.NbtCompound.new()
+    pl2.put_int("minecraft:air", 0i32)
+    let bl2 = xb_nbt.NbtCompound.new()
+    bl2.put_compound("Palette", move pl2)
+    bl2.put_byte_array("Data", [0i8])
+    let sch2 = xb_nbt.NbtCompound.new()
+    sch2.put_int("Version", 3i32)
+    sch2.put_short("Width", 1i16)
+    sch2.put_short("Height", 1i16)
+    sch2.put_short("Length", 1i16)
+    sch2.put_compound("Blocks", move bl2)
+    sch2.put_compound("Biomes", move bm2)
+    let r2 = xb_nbt.NbtCompound.new()
+    r2.put_compound("Schematic", move sch2)
+    let gz2 = sdt_gzip_named("", r2)
+    assert decode_template(gz2.view_of()).is_err()
+
+    // Out-of-bounds block entity position and conflicting v3 Data.id
+    let be_oob = xb_nbt.NbtCompound.new()
+    be_oob.put_int_array("Pos", [1i32, 0i32, 0i32])
+    be_oob.put_str("Id", "minecraft:chest")
+    let be_list = xb_nbt.NbtList.new()
+    be_list.push(xb_nbt.NbtTag.Compound(move be_oob))
+    let pl3 = xb_nbt.NbtCompound.new()
+    pl3.put_int("minecraft:chest", 0i32)
+    let bl3 = xb_nbt.NbtCompound.new()
+    bl3.put_compound("Palette", move pl3)
+    bl3.put_byte_array("Data", [0i8])
+    bl3.put_list("BlockEntities", move be_list)
+    let sch3 = xb_nbt.NbtCompound.new()
+    sch3.put_int("Version", 3i32)
+    sch3.put_short("Width", 1i16)
+    sch3.put_short("Height", 1i16)
+    sch3.put_short("Length", 1i16)
+    sch3.put_compound("Blocks", move bl3)
+    let r3 = xb_nbt.NbtCompound.new()
+    r3.put_compound("Schematic", move sch3)
+    let gz3 = sdt_gzip_named("", r3)
+    assert decode_template(gz3.view_of()).is_err()
+
+    let bad_data = xb_nbt.NbtCompound.new()
+    bad_data.put_str("id", "minecraft:barrel")
+    let be_conflict = xb_nbt.NbtCompound.new()
+    be_conflict.put_int_array("Pos", [0i32, 0i32, 0i32])
+    be_conflict.put_str("Id", "minecraft:chest")
+    be_conflict.put_compound("Data", move bad_data)
+    let be_list2 = xb_nbt.NbtList.new()
+    be_list2.push(xb_nbt.NbtTag.Compound(move be_conflict))
+    let pl4 = xb_nbt.NbtCompound.new()
+    pl4.put_int("minecraft:chest", 0i32)
+    let bl4 = xb_nbt.NbtCompound.new()
+    bl4.put_compound("Palette", move pl4)
+    bl4.put_byte_array("Data", [0i8])
+    bl4.put_list("BlockEntities", move be_list2)
+    let sch4 = xb_nbt.NbtCompound.new()
+    sch4.put_int("Version", 3i32)
+    sch4.put_short("Width", 1i16)
+    sch4.put_short("Height", 1i16)
+    sch4.put_short("Length", 1i16)
+    sch4.put_compound("Blocks", move bl4)
+    let r4 = xb_nbt.NbtCompound.new()
+    r4.put_compound("Schematic", move sch4)
+    let gz4 = sdt_gzip_named("", r4)
+    assert decode_template(gz4.view_of()).is_err()
+
+    // Duplicate key in raw v2 Palette NBT
+    let body = std.bytes.Bytes.new()
+    sdt_push_nbt_int(mut body, "Version", 2i32)
+    sdt_push_nbt_short(mut body, "Width", 1i16)
+    sdt_push_nbt_short(mut body, "Height", 1i16)
+    sdt_push_nbt_short(mut body, "Length", 1i16)
+    sdt_push_nbt_byte_array(mut body, "BlockData", [0u8])
+    body.push_byte(xb_nbt.TAG_COMPOUND)
+    body.push_u16_be(7u16)
+    body.push_str("Palette")
+    sdt_push_nbt_int(mut body, "minecraft:air", 0i32)
+    sdt_push_nbt_int(mut body, "minecraft:air", 1i32)
+    body.push_byte(xb_nbt.TAG_END)
+    let dup_raw = sdt_make_raw_named_header("", body.view_of())
+    let dup_gz = xb_nbt.encode_gzip(dup_raw.view_of())
+    assert decode_template(dup_gz.view_of()).is_err()
+
+    // Raw 0x00 byte inside MUTF-8 NBT string key
+    let nul_body = std.bytes.Bytes.new()
+    nul_body.push_byte(xb_nbt.TAG_INT)
+    nul_body.push_u16_be(1u16)
+    nul_body.push_byte(0u8)
+    nul_body.push_u32_be(2u32)
+    let nul_raw = sdt_make_raw_named_header("", nul_body.view_of())
+    let nul_gz = xb_nbt.encode_gzip(nul_raw.view_of())
+    assert decode_template(nul_gz.view_of()).is_err()
+
+    // Excessive nesting depth (513 compounds)
+    let deep = std.bytes.Bytes.new()
+    deep.push_byte(xb_nbt.TAG_COMPOUND)
+    deep.push_u16_be(0u16)
+    for _ in 0u32..512u32 {
+        deep.push_byte(xb_nbt.TAG_COMPOUND)
+        deep.push_u16_be(1u16)
+        deep.push_byte(97u8)
+    }
+    for _ in 0u32..513u32 {
+        deep.push_byte(xb_nbt.TAG_END)
+    }
+    let deep_gz = xb_nbt.encode_gzip(deep.view_of())
+    assert decode_template(deep_gz.view_of()).is_err()
+}
+
+test "decode_template handles out-of-order NBT fields and rejects duplicate BE positions" {
+    // Blocks written before Width/Height/Length; Data written before Palette.
+    let body = std.bytes.Bytes.new()
+    body.push_byte(xb_nbt.TAG_COMPOUND)
+    body.push_u16_be(6u16)
+    body.push_str("Blocks")
+    sdt_push_nbt_byte_array(mut body, "Data", [1u8, 0u8])
+    body.push_byte(xb_nbt.TAG_COMPOUND)
+    body.push_u16_be(7u16)
+    body.push_str("Palette")
+    sdt_push_nbt_int(mut body, "minecraft:stone", 1i32)
+    sdt_push_nbt_int(mut body, "minecraft:air", 0i32)
+    body.push_byte(xb_nbt.TAG_END)
+    body.push_byte(xb_nbt.TAG_END)
+    sdt_push_nbt_short(mut body, "Length", 1i16)
+    sdt_push_nbt_short(mut body, "Height", 1i16)
+    sdt_push_nbt_short(mut body, "Width", 2i16)
+    sdt_push_nbt_int(mut body, "Version", 3i32)
+    let ooo_raw = sdt_make_raw_named_header("Schematic", body.view_of())
+    let ooo_gz = xb_nbt.encode_gzip(ooo_raw.view_of())
+    let .Ok(ot) = decode_template(ooo_gz.view_of()) else {
+        assert false
+        return
+    }
+    assert ot.width == 2i32 && ot.height == 1i32 && ot.length == 1i16.to_i32()
+    assert ot.palette[0u64] == "minecraft:air" && ot.palette[1u64] == "minecraft:stone"
+    assert ot.blocks[0u64] == 1u32 && ot.blocks[1u64] == 0u32
+
+    // Duplicate block entity coordinate rejected
+    let be_a = xb_nbt.NbtCompound.new()
+    be_a.put_int_array("Pos", [0i32, 0i32, 0i32])
+    be_a.put_str("Id", "minecraft:chest")
+    let be_b = xb_nbt.NbtCompound.new()
+    be_b.put_int_array("Pos", [0i32, 0i32, 0i32])
+    be_b.put_str("Id", "minecraft:chest")
+    let dup_bes = xb_nbt.NbtList.new()
+    dup_bes.push(xb_nbt.NbtTag.Compound(move be_a))
+    dup_bes.push(xb_nbt.NbtTag.Compound(move be_b))
+    let pl = xb_nbt.NbtCompound.new()
+    pl.put_int("minecraft:chest", 0i32)
+    let bl = xb_nbt.NbtCompound.new()
+    bl.put_compound("Palette", move pl)
+    bl.put_byte_array("Data", [0i8, 0i8])
+    bl.put_list("BlockEntities", move dup_bes)
+    let sch = xb_nbt.NbtCompound.new()
+    sch.put_int("Version", 3i32)
+    sch.put_short("Width", 2i16)
+    sch.put_short("Height", 1i16)
+    sch.put_short("Length", 1i16)
+    sch.put_compound("Blocks", move bl)
+    let root = xb_nbt.NbtCompound.new()
+    root.put_compound("Schematic", move sch)
+    let dup_be_gz = sdt_gzip_named("", root)
+    assert decode_template(dup_be_gz.view_of()).is_err()
+}

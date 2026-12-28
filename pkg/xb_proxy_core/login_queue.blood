@@ -1,0 +1,309 @@
+/// Bounded, asynchronous login-auth job queue, single-worker dispatch loop,
+/// per-reactor O(1) result ring mailboxes, and cross-reactor lowercase
+/// username reservations for hybrid/offline authentication modes.
+namespace xb_proxy_core
+
+pub const LOGIN_JOB_CAP: u64 = 256u64
+pub const LOGIN_MAILBOX_CAP: u64 = 256u64
+pub const LOGIN_RESERVE_CAP: u64 = 4096u64
+
+pub struct LoginWork {
+    pub worker_id: u64
+    pub track_reply: bool
+    pub job: LoginJob
+}
+
+/// Fixed-capacity O(1) circular buffer holding completed `LoginAnswer` items
+/// for one reactor worker. Pre-fills slots with `.None` so `LoginAnswer` does
+/// not need `Default` or `Clone`.
+pub struct LoginMailbox {
+    pub slots: Vec<Option<LoginAnswer>>
+    pub cap: u64
+    pub head: u64
+    pub tail: u64
+    pub len: u64
+}
+
+pub fn LoginMailbox.new(cap: u64) -> LoginMailbox {
+    let slots: Vec<Option<LoginAnswer>> = Vec.with_capacity(cap)
+    for _ in 0..cap {
+        slots.push(.None)
+    }
+    LoginMailbox {
+        slots: move slots,
+        cap: cap,
+        head: 0u64,
+        tail: 0u64,
+        len: 0u64,
+    }
+}
+
+pub fn LoginMailbox.push(mut m: LoginMailbox, move item: LoginAnswer) -> bool {
+    if m.cap == 0u64 || m.len >= m.cap || m.tail >= m.cap || m.tail >= m.slots.len() {
+        return false
+    }
+    let _ = std.mem.replace(mut m.slots[m.tail], .Some(move item))
+    m.tail += 1u64
+    if m.tail >= m.cap {
+        m.tail = 0u64
+    }
+    m.len += 1u64
+    true
+}
+
+pub fn LoginMailbox.drain(mut m: LoginMailbox) -> Vec<LoginAnswer> {
+    if m.len == 0u64 {
+        return []
+    }
+    if m.cap == 0u64 || m.slots.len() == 0u64 {
+        m.head = 0u64
+        m.tail = 0u64
+        m.len = 0u64
+        return []
+    }
+    let eff_cap = if m.slots.len() < m.cap { m.slots.len() } else { m.cap }
+    let count = if m.len < eff_cap { m.len } else { eff_cap }
+    let out: Vec<LoginAnswer> = Vec.with_capacity(count)
+    let idx = if m.head < eff_cap { m.head } else { 0u64 }
+    for _ in 0..count {
+        let slot = std.mem.replace(mut m.slots[idx], .None)
+        match move slot {
+            .Some(ans) => out.push(move ans),
+            .None => {},
+        }
+        idx += 1u64
+        if idx >= eff_cap {
+            idx = 0u64
+        }
+    }
+    m.head = 0u64
+    m.tail = 0u64
+    m.len = 0u64
+    out
+}
+
+/// Shared state protected by a short O(1) mutex. No SQL or network I/O ever
+/// runs while this lock is held.
+pub struct LoginQueueState {
+    pub mailboxes: Vec<LoginMailbox>
+    pub in_flight: Vec<u64>
+    pub mailbox_cap: u64
+    pub reserved: Set<str>
+    pub reserve_cap: u64
+    pub closing: bool
+    pub dropped: u64
+}
+
+pub fn LoginQueueState.new(worker_count: u64) -> LoginQueueState {
+    let mailboxes: Vec<LoginMailbox> = Vec.with_capacity(worker_count)
+    let in_flight: Vec<u64> = Vec.with_capacity(worker_count)
+    for _ in 0..worker_count {
+        mailboxes.push(LoginMailbox.new(LOGIN_MAILBOX_CAP))
+        in_flight.push(0u64)
+    }
+    LoginQueueState {
+        mailboxes: move mailboxes,
+        in_flight: move in_flight,
+        mailbox_cap: LOGIN_MAILBOX_CAP,
+        reserved: Set.new(),
+        reserve_cap: LOGIN_RESERVE_CAP,
+        closing: false,
+        dropped: 0u64,
+    }
+}
+
+pub fn LoginQueueState.try_begin_submit(mut s: LoginQueueState, worker_id: u64) -> bool {
+    if s.closing || worker_id >= s.mailboxes.len() || worker_id >= s.in_flight.len() {
+        return false
+    }
+    let mb_cap = s.mailboxes[worker_id].cap
+    let eff_cap = if mb_cap < s.mailbox_cap { mb_cap } else { s.mailbox_cap }
+    if s.in_flight[worker_id] >= eff_cap || s.mailboxes[worker_id].len >= eff_cap - s.in_flight[worker_id] {
+        return false
+    }
+    s.in_flight[worker_id] += 1u64
+    true
+}
+
+pub fn LoginQueueState.cancel_inflight(mut s: LoginQueueState, worker_id: u64) {
+    if worker_id < s.in_flight.len() && s.in_flight[worker_id] > 0u64 {
+        s.in_flight[worker_id] -= 1u64
+    }
+}
+
+pub fn LoginQueueState.deliver(mut s: LoginQueueState, worker_id: u64, move answer: LoginAnswer) {
+    s.cancel_inflight(worker_id)
+    if worker_id >= s.mailboxes.len() {
+        s.dropped += 1u64
+        return
+    }
+    if !s.mailboxes[worker_id].push(move answer) {
+        s.dropped += 1u64
+    }
+}
+
+pub fn LoginQueueState.drain_worker(mut s: LoginQueueState, worker_id: u64) -> Vec<LoginAnswer> {
+    if worker_id >= s.mailboxes.len() {
+        return []
+    }
+    s.mailboxes[worker_id].drain()
+}
+
+pub fn LoginQueueState.reserve_name(mut s: LoginQueueState, name: str) -> bool {
+    let key = std.text.ascii_lower_str(name.trim())
+    if key.is_empty() || s.closing || s.reserved.len() >= s.reserve_cap {
+        return false
+    }
+    s.reserved.insert(key)
+}
+
+pub fn LoginQueueState.unreserve_name(mut s: LoginQueueState, name: str) {
+    let key = std.text.ascii_lower_str(name.trim())
+    if key.is_empty() {
+        return
+    }
+    let _ = s.reserved.remove(key)
+}
+
+pub fn mark_login_closing(ls: std.sync.Shared<std.sync.Mutex<LoginQueueState>>) {
+    std.sync.Shared.with_mutex(ls) { s =>
+        s.closing = true
+    }
+}
+
+/// Non-blocking O(1) bounded enqueue of a login job for the calling reactor.
+/// For `job.token != 0u64`, reserves one result slot in the caller's mailbox
+/// before sending so accepted jobs cannot overflow the mailbox on completion.
+/// Token `0u64` jobs (e.g. `disconnect`) are fire-and-forget and never reserve
+/// or retain a mailbox entry.
+pub fn login_submit(rt: SharedRuntime, move job: LoginJob) -> bool {
+    let wid = rt.worker_id
+    let track = job.token != 0u64
+    match rt.login_jobs {
+        .Some(sink) => match rt.login_state {
+            .Some(ls) => {
+                let admitted = std.sync.Shared.with_mutex(ls) { s =>
+                    if track {
+                        s.try_begin_submit(wid)
+                    } else {
+                        !s.closing && wid < s.mailboxes.len()
+                    }
+                }
+                if !admitted {
+                    return false
+                }
+                let work = LoginWork {
+                    worker_id: wid,
+                    track_reply: track,
+                    job: move job,
+                }
+                match std.sync.Sink.try_send(sink, move work) {
+                    .Ok(()) => true,
+                    .Err(.Full { item: _ }) => {
+                        if track {
+                            std.sync.Shared.with_mutex(ls) { s =>
+                                s.cancel_inflight(wid)
+                            }
+                        }
+                        false
+                    },
+                    .Err(.Closed { item: _ }) => {
+                        if track {
+                            std.sync.Shared.with_mutex(ls) { s =>
+                                s.cancel_inflight(wid)
+                            }
+                        }
+                        false
+                    },
+                }
+            },
+            .None => false,
+        },
+        .None => false,
+    }
+}
+
+/// Reserves a case-insensitive (ASCII-lowercase) username for single-session
+/// admission. Returns `false` if empty, closing, disabled, or already reserved.
+pub fn login_reserve(rt: SharedRuntime, name: str) -> bool {
+    match rt.login_state {
+        .Some(ls) => std.sync.Shared.with_mutex(ls) { s =>
+            s.reserve_name(name)
+        },
+        .None => false,
+    }
+}
+
+/// Releases a previously reserved username (ASCII-lowercased). Safe to call
+/// when auth is disabled or the name is absent.
+pub fn login_unreserve(rt: SharedRuntime, name: str) {
+    match rt.login_state {
+        .Some(ls) => std.sync.Shared.with_mutex(ls) { s =>
+            s.unreserve_name(name)
+        },
+        .None => {},
+    }
+}
+
+/// Drains all completed `LoginAnswer` entries for the calling reactor in FIFO
+/// order.
+pub fn login_take(rt: SharedRuntime) -> Vec<LoginAnswer> {
+    let wid = rt.worker_id
+    match rt.login_state {
+        .Some(ls) => std.sync.Shared.with_mutex(ls) { s =>
+            s.drain_worker(wid)
+        },
+        .None => [],
+    }
+}
+
+priv fn login_stop_requested(stop: std.sync.Shared<std.sync.Atomic<bool>>) -> bool {
+    std.sync.Shared.with(stop) { a => a.load(std.sync.Ordering.Acquire) }
+}
+
+priv fn login_worker_cancel_inflight(ls: std.sync.Shared<std.sync.Mutex<LoginQueueState>>, worker_id: u64) {
+    std.sync.Shared.with_mutex(ls) { s =>
+        s.cancel_inflight(worker_id)
+    }
+}
+
+priv fn login_worker_deliver(ls: std.sync.Shared<std.sync.Mutex<LoginQueueState>>, worker_id: u64, move answer: LoginAnswer) {
+    std.sync.Shared.with_mutex(ls) { s =>
+        s.deliver(worker_id, move answer)
+    }
+}
+
+/// Single asynchronous worker loop executing `auth_decide` outside all shared
+/// locks. Blocks in `Channel.recv` with zero busy waiting. After `stop` is
+/// raised, tracked login jobs are cancelled while token-`0u64` jobs (such as
+/// `disconnect`) still execute until the closed job channel drains.
+pub fn login_worker_main(
+    cfg: Config,
+    stop: std.sync.Shared<std.sync.Atomic<bool>>,
+    job_ch: std.sync.Channel<LoginWork>,
+    ls: std.sync.Shared<std.sync.Mutex<LoginQueueState>>,
+) needs { xb_ossl.Ossl } {
+    let service = LoginService.new()
+    loop {
+        let next: Option<LoginWork> = try {
+            .Some(std.sync.Channel.recv(job_ch)?)
+        } catch {
+            std.sync.ChannelClosed { .. } => .None,
+        }
+        let .Some(work) = next else { break }
+        let wid = work.worker_id
+        let track = work.track_reply
+        if track && login_stop_requested(stop) {
+            login_worker_cancel_inflight(ls, wid)
+            continue
+        }
+        let answer = auth_decide(mut service, cfg, work.job)
+        if track {
+            if answer.token != 0u64 {
+                login_worker_deliver(ls, wid, move answer)
+            } else {
+                login_worker_cancel_inflight(ls, wid)
+            }
+        }
+    }
+}

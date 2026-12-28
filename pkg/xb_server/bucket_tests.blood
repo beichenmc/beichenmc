@@ -1,0 +1,161 @@
+/// Focused regressions for bucket waterlogging, adjacent fallback, raycast
+/// fluid modes, and empty bucket pickup controls.
+namespace xb_server
+
+priv fn bkt_setup_server() -> (bool, ServerState) {
+    let srv = ServerState.minimal(ServerConfig.default())
+    let blocks_json = """
+    {"state_fields":["props","destroy_speed","explosion_resistance","light","light_damp","occludes","solid","blocks_motion","random_tick","air","replaceable","liquid","extra"],"shapes":[],"blocks":[{"name":"minecraft:air","id":0,"friction":0.6,"speed_factor":1.0,"jump_factor":1.0,"explosion_resistance":0.0,"bounce_restitution":0.0,"property_keys":[],"property_values":[],"state_min":0,"state_max":0,"default_state":0,"has_block_entity":false},{"name":"minecraft:stone","id":1,"item":"minecraft:stone","friction":0.6,"speed_factor":1.0,"jump_factor":1.0,"explosion_resistance":6.0,"bounce_restitution":0.0,"property_keys":[],"property_values":[],"state_min":1,"state_max":1,"default_state":1,"has_block_entity":false},{"name":"minecraft:stone_slab","id":2,"item":"minecraft:stone_slab","friction":0.6,"speed_factor":1.0,"jump_factor":1.0,"explosion_resistance":6.0,"bounce_restitution":0.0,"property_keys":["type","waterlogged"],"property_values":[["top","bottom","double"],["true","false"]],"state_min":2,"state_max":7,"default_state":5,"has_block_entity":false},{"name":"minecraft:water","id":3,"friction":0.6,"speed_factor":1.0,"jump_factor":1.0,"explosion_resistance":100.0,"bounce_restitution":0.0,"property_keys":["level"],"property_values":[["0","1"]],"state_min":8,"state_max":9,"default_state":8,"has_block_entity":false},{"name":"minecraft:lava","id":4,"friction":0.6,"speed_factor":1.0,"jump_factor":1.0,"explosion_resistance":100.0,"bounce_restitution":0.0,"property_keys":["level"],"property_values":[["0","1"]],"state_min":10,"state_max":11,"default_state":10,"has_block_entity":false}],"states":[[[],0.0,0.0,0,0,false,false,false,false,true,true,false,0],[[],1.5,6.0,0,15,true,true,true,false,false,false,false,1],[["top","true"],2.0,6.0,0,0,false,true,true,false,false,false,false,2],[["top","false"],2.0,6.0,0,0,false,true,true,false,false,false,false,2],[["bottom","true"],2.0,6.0,0,0,false,true,true,false,false,false,false,2],[["bottom","false"],2.0,6.0,0,0,false,true,true,false,false,false,false,2],[["double","true"],2.0,6.0,0,15,true,true,true,false,false,false,false,2],[["double","false"],2.0,6.0,0,15,true,true,true,false,false,false,false,2],[["0"],100.0,100.0,0,1,false,false,false,true,false,true,true,3],[["1"],100.0,100.0,0,1,false,false,false,true,false,true,true,3],[["0"],100.0,100.0,15,1,false,false,false,true,false,true,true,4],[["1"],100.0,100.0,15,1,false,false,false,true,false,true,true,4]]}
+    """
+    let items_json = """
+    {"items":[{"id":0,"name":"minecraft:air","class":"AirItem","max_stack_size":64,"components":"{}"},{"id":1,"name":"minecraft:bucket","class":"BucketItem","max_stack_size":16,"components":"{}"},{"id":2,"name":"minecraft:water_bucket","class":"BucketItem","max_stack_size":1,"components":"{}"},{"id":3,"name":"minecraft:lava_bucket","class":"BucketItem","max_stack_size":1,"components":"{}"}]}
+    """
+    let breg_opt: Option<xb_data.BlockRegistry> = try {
+        .Some(xb_data.BlockRegistry.parse(std.bytes.of_str(blocks_json).view_of(), "mem:blocks.json")?)
+    } catch {
+        err => { let _ = err; .None },
+    }
+    let ireg_opt: Option<xb_data.ItemRegistry> = try {
+        .Some(xb_data.ItemRegistry.parse(std.bytes.of_str(items_json).view_of(), "mem:items.json")?)
+    } catch {
+        err => { let _ = err; .None },
+    }
+    let .Some(breg) = move breg_opt else { return (false, move srv) }
+    let .Some(ireg) = move ireg_opt else { return (false, move srv) }
+    srv.item_components = load_item_components(ireg)
+    let breg_view: Option<view xb_data.BlockRegistry> = .Some(breg)
+    srv.stage6 = Stage6State.new_seeded(breg_view, 0i64)
+    srv.block_registry = .Some(move breg)
+    srv.item_registry = .Some(move ireg)
+    (true, move srv)
+}
+
+priv fn bkt_make_uio(pos: xb_math.BlockPos, direction: i32) -> xb_proto.UseItemOn {
+    xb_proto.UseItemOn {
+        hand: 0,
+        block_hit: xb_proto.BlockHitResult {
+            pos,
+            direction,
+            cursor_x: 0.5f32,
+            cursor_y: 0.5f32,
+            cursor_z: 0.5f32,
+            inside: false,
+            world_border_hit: false,
+        },
+        sequence: 11,
+    }
+}
+
+test "bucket waterlogs dry bottom slab, respects sneak/double fallback, and preserves slab on pickup" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let (ok, srv) = bkt_setup_server()
+        assert ok
+        let alice = join_offline_player(mut srv, hub, "Alice")
+
+        let slab_pos = xb_math.BlockPos.new(0, 64, 0)
+        let double_pos = xb_math.BlockPos.new(4, 64, 0)
+        let stone_pos = xb_math.BlockPos.new(8, 64, 0)
+        ensure_chunk_loaded(mut srv, slab_pos.chunk_pos())
+        let _ = srv.world.set_block(slab_pos, 5u32) // bottom, waterlogged=false
+        let _ = srv.world.set_block(slab_pos.offset(0, 1, 0), 0u32)
+        let _ = srv.world.set_block(double_pos, 7u32) // double, waterlogged=false
+        let _ = srv.world.set_block(double_pos.offset(0, 1, 0), 0u32)
+        let _ = srv.world.set_block(stone_pos, 1u32)
+        let _ = srv.world.set_block(stone_pos.offset(0, 1, 0), 0u32)
+
+        let water_bucket_id = resolve_item_id(srv, "minecraft:water_bucket") ?? 0u32
+        let empty_bucket_id = resolve_item_id(srv, "minecraft:bucket") ?? 0u32
+        let slot = xb_menu.SLOT_HOTBAR_START
+
+        // 1. Filled water bucket on dry bottom stone slab waterlogs in place.
+        if srv.sessions.remove(alice.raw) is .Some(s) {
+            s.vitals.gamemode = .Survival
+            s.sneaking = false
+            s.inventory.slots[slot] = xb_menu.ItemStack.new(water_bucket_id, 1u8, 1u8)
+            wi_use_filled_bucket(mut srv, mut s, bkt_make_uio(slab_pos, 1), slot, false)
+            assert item_name_by_id(srv, s.inventory.slots[slot].item_id) == "minecraft:bucket"
+            srv.sessions.insert(alice.raw, move s)
+        } else {
+            assert false
+        }
+        let after_wl = srv.world.get_block(slab_pos)
+        assert s6_prop_bool(srv, after_wl, "waterlogged")
+        assert srv.world.get_block(slab_pos.offset(0, 1, 0)) == 0u32
+
+        // 2. Empty bucket on waterlogged slab clears waterlogged=false and preserves slab.
+        if srv.sessions.remove(alice.raw) is .Some(s) {
+            s.inventory.slots[slot] = xb_menu.ItemStack.new(empty_bucket_id, 1u8, 16u8)
+            wi_use_empty_bucket(mut srv, mut s, bkt_make_uio(slab_pos, 1), slot)
+            assert item_name_by_id(srv, s.inventory.slots[slot].item_id) == "minecraft:water_bucket"
+            srv.sessions.insert(alice.raw, move s)
+        } else {
+            assert false
+        }
+        let after_pickup = srv.world.get_block(slab_pos)
+        assert after_pickup == 5u32
+        assert !s6_prop_bool(srv, after_pickup, "waterlogged")
+
+        // 3. Empty bucket on dry slab leaves slab and bucket unchanged.
+        if srv.sessions.remove(alice.raw) is .Some(s) {
+            s.inventory.slots[slot] = xb_menu.ItemStack.new(empty_bucket_id, 1u8, 16u8)
+            wi_use_empty_bucket(mut srv, mut s, bkt_make_uio(slab_pos, 1), slot)
+            assert item_name_by_id(srv, s.inventory.slots[slot].item_id) == "minecraft:bucket"
+            srv.sessions.insert(alice.raw, move s)
+        } else {
+            assert false
+        }
+        assert srv.world.get_block(slab_pos) == 5u32
+
+        // 4. Sneaking water bucket on dry slab falls back to adjacent face above slab.
+        if srv.sessions.remove(alice.raw) is .Some(s) {
+            s.sneaking = true
+            s.inventory.slots[slot] = xb_menu.ItemStack.new(water_bucket_id, 1u8, 1u8)
+            wi_use_filled_bucket(mut srv, mut s, bkt_make_uio(slab_pos, 1), slot, false)
+            assert item_name_by_id(srv, s.inventory.slots[slot].item_id) == "minecraft:bucket"
+            srv.sessions.insert(alice.raw, move s)
+        } else {
+            assert false
+        }
+        assert !s6_prop_bool(srv, srv.world.get_block(slab_pos), "waterlogged")
+        assert srv.world.get_block(slab_pos.offset(0, 1, 0)) == 8u32
+
+        // 5. Double slab cannot be waterlogged; water bucket falls back above it.
+        if srv.sessions.remove(alice.raw) is .Some(s) {
+            s.sneaking = false
+            s.inventory.slots[slot] = xb_menu.ItemStack.new(water_bucket_id, 1u8, 1u8)
+            wi_use_filled_bucket(mut srv, mut s, bkt_make_uio(double_pos, 1), slot, false)
+            assert item_name_by_id(srv, s.inventory.slots[slot].item_id) == "minecraft:bucket"
+            srv.sessions.insert(alice.raw, move s)
+        } else {
+            assert false
+        }
+        assert srv.world.get_block(double_pos) == 7u32
+        assert srv.world.get_block(double_pos.offset(0, 1, 0)) == 8u32
+
+        // 6. Raycast distinguishes filled (hit_fluids=false) vs empty (hit_fluids=true).
+        let ray_water = xb_math.BlockPos.new(12, 64, 0)
+        let ray_stone = xb_math.BlockPos.new(12, 63, 0)
+        let _ = srv.world.set_block(ray_water, 8u32)
+        let _ = srv.world.set_block(ray_stone, 1u32)
+        let empty_hit = wi_raycast_block(srv, 12.5, 66.0, 0.5, 0.0, -1.0, 0.0, 4.5, true)
+        assert empty_hit is .Some(eh) && eh.pos == ray_water
+        let full_hit = wi_raycast_block(srv, 12.5, 66.0, 0.5, 0.0, -1.0, 0.0, 4.5, false)
+        assert full_hit is .Some(fh) && fh.pos == ray_stone
+
+        // 7. Plain stone placement places water on the adjacent face.
+        if srv.sessions.remove(alice.raw) is .Some(s) {
+            s.sneaking = false
+            s.inventory.slots[slot] = xb_menu.ItemStack.new(water_bucket_id, 1u8, 1u8)
+            wi_use_filled_bucket(mut srv, mut s, bkt_make_uio(stone_pos, 1), slot, false)
+            assert item_name_by_id(srv, s.inventory.slots[slot].item_id) == "minecraft:bucket"
+            srv.sessions.insert(alice.raw, move s)
+        } else {
+            assert false
+        }
+        assert srv.world.get_block(stone_pos.offset(0, 1, 0)) == 8u32
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}

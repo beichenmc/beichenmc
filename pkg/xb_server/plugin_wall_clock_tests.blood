@@ -1,0 +1,215 @@
+/// Consumer-visible tests for host wall-clock runtime inputs (`host.clock.epoch`,
+/// `host.time.unix_ms`) across tick, command, login, load, reload, and no-clock paths.
+namespace xb_server
+
+priv struct WallClockTestState {
+    tick_seen: Map<str, str>,
+    command_seen: Map<str, str>,
+    reloads: u64,
+    capacity_seen: Vec<str>,
+    last_steady_ms: i64 = 0i64,
+}
+
+fn WallClockTestState.new() -> WallClockTestState {
+    WallClockTestState {
+        tick_seen: Map.new(),
+        command_seen: Map.new(),
+        reloads: 0u64,
+        capacity_seen: [],
+    }
+}
+
+priv fn wc_test_summary(ctx: xb_api.HotPluginContext) -> str {
+    let ep = ctx.kv.lookup("host.clock.epoch") ?? "<unset>"
+    let ms = ctx.kv.lookup("host.time.unix_ms") ?? "<unset>"
+    "epoch=$ep|ms=$ms"
+}
+
+priv layer HotLoader.WallClockPluginMock(
+    st: std.sync.Shared<std.sync.Mutex<WallClockTestState>>,
+): xb_plugins.HotLoader {
+    fn open(path: str) -> u64 {
+        if path == "sim://wc1.so" {
+            711u64
+        } else if path == "sim://wc2.so" {
+            712u64
+        } else if path == "sim://wc1_v2.so" {
+            713u64
+        } else {
+            0u64
+        }
+    }
+    fn abi_version(lib: u64) -> u32 {
+        if lib == 711u64 || lib == 712u64 || lib == 713u64 {
+            xb_api.HOT_ABI_VERSION
+        } else {
+            0u32
+        }
+    }
+    fn resolve_on_event(lib: u64) -> u64 { lib }
+    fn invoke_on_event(_fn_ptr: u64, ctx_handle: u64) -> i32 {
+        std.hot.with_box_mut<xb_api.HotPluginContext, i32>(ctx_handle) { mut ctx =>
+            if ctx.event_kind == xb_api.HOT_EVENT_LOAD || ctx.event_kind == xb_api.HOT_EVENT_RELOAD {
+                let capacity = ctx.kv.lookup("host.server.max_players") ?? ""
+                std.sync.Shared.with_mutex(st) { mut s =>
+                    s.capacity_seen.push(move capacity)
+                }
+            }
+            if ctx.event_kind == xb_api.HOT_EVENT_RELOAD {
+                let _ = ctx.kv.remove("host.clock.epoch")
+                let _ = ctx.kv.remove("host.time.unix_ms")
+                std.sync.Shared.with_mutex(st) { mut s =>
+                    s.reloads += 1u64
+                }
+                return xb_api.HOT_RET_ALLOW
+            }
+            if ctx.event_kind == xb_api.HOT_EVENT_TICK {
+                let name = xb_api.own_str(ctx.plugin_name)
+                let summary = wc_test_summary(ctx)
+                std.sync.Shared.with_mutex(st) { mut s =>
+                    s.last_steady_ms = ctx.monotonic_ms
+                    s.tick_seen.insert(move name, xb_api.own_str(summary))
+                }
+                return xb_api.HOT_RET_ALLOW
+            }
+            if ctx.event_kind == xb_api.HOT_EVENT_COMMAND {
+                // A handled command stops dispatch. Give the second owner its own command.
+                if (ctx.text_arg == "dump_clock2") != (ctx.plugin_name == "wc2") {
+                    return xb_api.HOT_RET_ALLOW
+                }
+                let name = xb_api.own_str(ctx.plugin_name)
+                let summary = wc_test_summary(ctx)
+                std.sync.Shared.with_mutex(st) { mut s =>
+                    s.command_seen.insert(move name, xb_api.own_str(summary))
+                }
+                ctx.handled_command = true
+                ctx.reply_text = xb_api.own_str(summary)
+                return xb_api.HOT_RET_ALLOW
+            }
+            xb_api.HOT_RET_ALLOW
+        }
+    }
+    fn invoke_unguarded(_fn_ptr: u64, _ctx_handle: u64) -> i32 { xb_api.HOT_RET_ALLOW }
+    fn close(_lib: u64) -> i32 { 0i32 }
+    fn last_error() -> str { "" }
+}
+
+test "plugin wall clock publishes exact changed srv.unix_millis across login, tick, command, load, and reload for all owners" {
+    let st = std.sync.Shared.new_mutex(WallClockTestState.new())
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    let cfg = ServerConfig.default()
+    cfg.max_players = 67u32
+    let srv = ServerState.minimal(move cfg)
+    srv.unix_millis = 1766620800_950i64
+    srv.tick = 42u64
+    srv.stage7.world_time.day_time = 12345i64
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), HotLoader.WallClockPluginMock(st) } {
+        assert handle_plugin_rcon_command(mut srv, "xload wc1 sim://wc1.so") == .Some("Loaded plugin wc1 from sim://wc1.so")
+        let alice = join_offline_player(mut srv, hub, "Alice")
+        let _ = test_drain_packets(hub, alice)
+        dispatch_plugin_tick(mut srv)
+        std.sync.Shared.with_mutex(st) { mut s =>
+            assert s.tick_seen.lookup("wc1") is .Some(v) && v == "epoch=1766620800|ms=1766620800950"
+        }
+
+        srv.unix_millis = 1766620801_007i64
+        let cmd1 = handle_plugin_rcon_command(mut srv, "xplugin_cmd CONSOLE dump_clock") ?? ""
+        assert cmd1.starts_with("handled=true ")
+        assert cmd1.contains("epoch=1766620801|ms=1766620801007")
+        std.sync.Shared.with_mutex(st) { mut s =>
+            assert s.command_seen.lookup("wc1") is .Some(v) && v == "epoch=1766620801|ms=1766620801007"
+        }
+
+        // Stable wall time across repeated ticks and commands stays exact.
+        dispatch_plugin_tick(mut srv)
+        let cmd2 = handle_plugin_rcon_command(mut srv, "xplugin_cmd CONSOLE dump_clock") ?? ""
+        assert cmd2.contains("epoch=1766620801|ms=1766620801007")
+        std.sync.Shared.with_mutex(st) { mut s =>
+            assert s.tick_seen.lookup("wc1") is .Some(v) && v == "epoch=1766620801|ms=1766620801007"
+            assert s.command_seen.lookup("wc1") is .Some(v) && v == "epoch=1766620801|ms=1766620801007"
+        }
+
+        // A newly loaded second owner at unchanged wall time receives both keys.
+        assert handle_plugin_rcon_command(mut srv, "xload wc2 sim://wc2.so") == .Some("Loaded plugin wc2 from sim://wc2.so")
+        let cmd3 = handle_plugin_rcon_command(mut srv, "xplugin_cmd CONSOLE dump_clock2") ?? ""
+        assert cmd3.contains("epoch=1766620801|ms=1766620801007")
+        std.sync.Shared.with_mutex(st) { mut s =>
+            assert s.command_seen.lookup("wc1") is .Some(v) && v == "epoch=1766620801|ms=1766620801007"
+            assert s.command_seen.lookup("wc2") is .Some(v) && v == "epoch=1766620801|ms=1766620801007"
+        }
+
+        // Reload clears the mock plugin keys; the host must republish changed time.
+        srv.unix_millis = 1766620802_345i64
+        assert handle_plugin_rcon_command(mut srv, "xreload wc1 sim://wc1_v2.so") == .Some("Reloaded plugin wc1 (reloads=1)")
+        std.sync.Shared.with_mutex(st) { mut s =>
+            assert s.reloads == 1u64
+            assert s.capacity_seen.len() == 3u64
+            assert s.capacity_seen[0] == "67" && s.capacity_seen[1] == "67" && s.capacity_seen[2] == "67"
+        }
+        let cmd4 = handle_plugin_rcon_command(mut srv, "xplugin_cmd CONSOLE dump_clock") ?? ""
+        assert cmd4.contains("epoch=1766620802|ms=1766620802345")
+        let cmd5 = handle_plugin_rcon_command(mut srv, "xplugin_cmd CONSOLE dump_clock2") ?? ""
+        assert cmd5.contains("epoch=1766620802|ms=1766620802345")
+        std.sync.Shared.with_mutex(st) { mut s =>
+            assert s.command_seen.lookup("wc1") is .Some(v) && v == "epoch=1766620802|ms=1766620802345"
+            assert s.command_seen.lookup("wc2") is .Some(v) && v == "epoch=1766620802|ms=1766620802345"
+        }
+        srv.hot_plugins.close_all()
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+    std.sync.Shared.release_mutex(move st)
+}
+
+test "plugin wall clock disappears for nonpositive time without deriving from tick or world time" {
+    let st = std.sync.Shared.new_mutex(WallClockTestState.new())
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    let srv = ServerState.minimal(ServerConfig.default())
+    srv.unix_millis = 1766620800_950i64
+    srv.tick = 777u64
+    srv.stage7.world_time.day_time = 18900i64
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), HotLoader.WallClockPluginMock(st) } {
+        assert handle_plugin_rcon_command(mut srv, "xload wc1 sim://wc1.so") == .Some("Loaded plugin wc1 from sim://wc1.so")
+        dispatch_plugin_tick(mut srv)
+        std.sync.Shared.with_mutex(st) { mut s =>
+            assert s.tick_seen.lookup("wc1") is .Some(v) && v == "epoch=1766620800|ms=1766620800950"
+        }
+
+        srv.unix_millis = 0i64
+        prepare_plugin_inputs(mut srv, 29_999i64)
+        srv.tick = 100000u64
+        srv.stage7.world_time.day_time = 20000i64
+        dispatch_plugin_tick(mut srv)
+        let cmd_zero = handle_plugin_rcon_command(mut srv, "xplugin_cmd CONSOLE dump_clock") ?? ""
+        assert cmd_zero.contains("epoch=<unset>|ms=<unset>")
+        std.sync.Shared.with_mutex(st) { mut s =>
+            assert s.last_steady_ms == 29_999i64
+            assert s.tick_seen.lookup("wc1") is .Some(v) && v == "epoch=<unset>|ms=<unset>"
+            assert s.command_seen.lookup("wc1") is .Some(v) && v == "epoch=<unset>|ms=<unset>"
+        }
+
+        srv.unix_millis = -5000i64
+        let cmd_neg = handle_plugin_rcon_command(mut srv, "xplugin_cmd CONSOLE dump_clock") ?? ""
+        assert cmd_neg.contains("epoch=<unset>|ms=<unset>")
+        assert handle_plugin_rcon_command(mut srv, "xreload wc1 sim://wc1_v2.so") == .Some("Reloaded plugin wc1 (reloads=1)")
+        let cmd_neg_reload = handle_plugin_rcon_command(mut srv, "xplugin_cmd CONSOLE dump_clock") ?? ""
+        assert cmd_neg_reload.contains("epoch=<unset>|ms=<unset>")
+        std.sync.Shared.with_mutex(st) { mut s =>
+            assert s.command_seen.lookup("wc1") is .Some(v) && v == "epoch=<unset>|ms=<unset>"
+        }
+
+        prepare_plugin_inputs(mut srv, 30_000i64)
+        srv.unix_millis = 1700000000_001i64
+        dispatch_plugin_tick(mut srv)
+        std.sync.Shared.with_mutex(st) { mut s =>
+            assert s.last_steady_ms == 30_000i64
+            assert s.tick_seen.lookup("wc1") is .Some(v) && v == "epoch=1700000000|ms=1700000000001"
+        }
+        srv.hot_plugins.close_all()
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+    std.sync.Shared.release_mutex(move st)
+}

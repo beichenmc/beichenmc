@@ -1,0 +1,86 @@
+namespace xb_server
+
+// Keep launch spread, charge and the weapon snapshot intact. Choose only the
+// impact RNG state so the high roll distinguishes a full draw from a partial.
+priv fn arrow_check_impact(mut srv: ServerState, shooter: i32, target: i32, full: bool) {
+    assert srv.projectiles.len() == 1u64
+    let proj = srv.projectiles.pop() catch { NotFound => { assert false; return } }
+    assert proj.owner_id == shooter && proj.is_crit == full
+    let speed = (proj.vx * proj.vx + proj.vy * proj.vy + proj.vz * proj.vz).sqrt()
+    if full {
+        assert speed > 2.94 && speed < 3.06
+    } else {
+        assert speed > 1.22 && speed < 1.28
+    }
+    let damage = xb_math.ceil_f64(speed.to_f32().to_f64() * 4.5)
+    let expected = if full { damage + damage / 2 + 1 } else { damage }
+    srv.stage8.rng = xb_rng.XoroshiroRandom.from_lo_hi(0, -1)
+    let snapshot = pd_snapshot_world_hitboxes(srv)
+    let hit = pd_step_projectile_in_world(mut srv, mut proj, snapshot, 0u8)
+    assert hit.kind == .Entity && hit.entity_id == target
+    assert hit.damage == expected.to_f32()
+}
+
+test "real and virtual Power IV releases carry draw speed and critical status into impact" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), HotLoader.VirtualPlayerMock } {
+        arrow_check_releases(hub)
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+priv fn arrow_check_releases(
+    hub: std.sync.Shared<std.sync.Mutex<xb_net.LoopbackHub>>,
+) needs { std.sys.Fs, xb_net.NetTransport, xb_plugins.HotLoader } {
+    let (ok, srv) = wet_setup_server()
+    assert ok
+    let shooter = xb_net.client_connect(hub, "127.0.0.1:45205")
+    let target = xb_net.client_connect(hub, "127.0.0.1:45206")
+    ir_test_attach_player(mut srv, shooter, "Archer", 11, 0.5, 64.0, 0.5, .Survival)
+    ir_test_attach_player(mut srv, target, "Target", 12, 0.5, 64.0, 1.7, .Survival)
+    srv.next_entity_id = 13
+    let .Some(bow) = new_item_stack_by_name(srv, "minecraft:bow", 1u8) else { assert false; return }
+    xb_menu.set_enchant_named(mut bow, "minecraft:power", 4u8)
+    if srv.sessions.remove(shooter.raw) is .Some(s) {
+        s.inventory.slots[36] = move bow
+        s.inventory.slots[37] = xb_menu.ItemStack.new(xb_menu.FALLBACK_ARROW, 2u8, 64u8)
+        srv.sessions.insert(shooter.raw, move s)
+    }
+    for ticks in [10i32, 20i32] {
+        handle_use_item_pkt(mut srv, shooter.raw, 0, 0.0f32, 0.0f32)
+        if srv.sessions.remove(shooter.raw) is .Some(s) {
+            s.use_item_elapsed = ticks
+            srv.sessions.insert(shooter.raw, move s)
+        }
+        handle_player_action_pkt(mut srv, shooter.raw, xb_proto.PLAYER_ACTION_RELEASE_USE_ITEM)
+        arrow_check_impact(mut srv, 11, 12, ticks == 20)
+    }
+    assert srv.hot_plugins.load_plugin("vp1", "sim://vp1.so", srv.tick, srv.play_conns.len()) is .Ok(_)
+    pwr_prepare_player(mut srv, shooter.raw, 10.5, 64.0, 0.5, 20.0f32)
+    virtual_apply(mut srv, "vp1", .Spawn {
+        key: "bow", name: "Bow", world: "world", x: 0.5, y: 64.0, z: 0.5,
+        yaw: 0.0f32, pitch: 0.0f32, health: 20.0f32, listed: false,
+    })
+    let .Some(eid) = vp_entity_id_for(srv, "vp1", "bow") else { assert false; return }
+    virtual_apply(mut srv, "vp1", .Equip {
+        key: "bow", slot: xb_api.VIRTUAL_SLOT_OFFHAND, item: "minecraft:arrow", count: 2,
+    })
+    virtual_apply(mut srv, "vp1", .Equip {
+        key: "bow", slot: xb_api.VIRTUAL_SLOT_MAIN, item: "minecraft:bow", count: 1,
+    })
+    if srv.virtual_players.entries.remove(eid) is .Some(vp) {
+        xb_menu.set_enchant_named(mut vp.equipment[0], "minecraft:power", 4u8)
+        srv.virtual_players.entries.insert(eid, move vp)
+    }
+    for ticks in [10u64, 20u64] {
+        virtual_apply(mut srv, "vp1", .UseItem { key: "bow", hand: 0u8 })
+        for _ in 0..ticks {
+            srv.tick += 1u64
+            virtual_tick(mut srv)
+        }
+        virtual_apply(mut srv, "vp1", .ReleaseUseItem { key: "bow" })
+        arrow_check_impact(mut srv, eid, 12, ticks == 20u64)
+    }
+}

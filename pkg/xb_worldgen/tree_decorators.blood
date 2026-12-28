@@ -1,0 +1,2451 @@
+/// Exact MC 26.4.1 tree decorators, Java `HashSet<BlockPos>` iteration order,
+/// stable Y sorting, shortest-path leaf distance propagation (`updateLeaves`),
+/// vine edge shape updates, and registry-aware tree block predicates.
+/// Pure package (`caps: []`), shared by live worker-load and pregen paths.
+namespace xb_worldgen
+
+// ---------------------------------------------------------------------------
+// Direction helpers matching Vanilla `Direction` & `Direction.Plane.HORIZONTAL`
+// ---------------------------------------------------------------------------
+
+/// Horizontal direction step matching Vanilla `Direction.PLANE_HORIZONTAL`
+/// (`0 = NORTH`, `1 = EAST`, `2 = SOUTH`, `3 = WEST`).
+pub fn td_dir_step_xz(dir_idx: i32) -> (i32, i32) {
+    match dir_idx & 3 {
+        0 => (0, -1),
+        1 => (1, 0),
+        2 => (0, 1),
+        _ => (-1, 0),
+    }
+}
+
+/// Converts `PLANE_HORIZONTAL` index (`0..=3`: N, E, S, W) to `Direction.VALUES`
+/// ordinal (`0=D, 1=U, 2=N, 3=S, 4=W, 5=E`).
+pub fn td_horiz_to_val(horiz_idx: i32) -> i32 {
+    match horiz_idx & 3 {
+        0 => 2,
+        1 => 5,
+        2 => 3,
+        _ => 4,
+    }
+}
+
+/// Step vector matching Vanilla `Direction.VALUES` (`D, U, N, S, W, E`).
+pub fn td_dir_step(dir_val: i32) -> (i32, i32, i32) {
+    match dir_val {
+        0 => (0, -1, 0),
+        1 => (0, 1, 0),
+        2 => (0, 0, -1),
+        3 => (0, 0, 1),
+        4 => (-1, 0, 0),
+        _ => (1, 0, 0),
+    }
+}
+
+pub fn td_dir_opposite(dir_val: i32) -> i32 {
+    match dir_val {
+        0 => 1,
+        1 => 0,
+        2 => 3,
+        3 => 2,
+        4 => 5,
+        _ => 4,
+    }
+}
+
+/// Matches `Direction.getClockWise` (`N->E, E->S, S->W, W->N`).
+pub fn td_dir_clockwise(dir_val: i32) -> i32 {
+    match dir_val {
+        2 => 5,
+        5 => 3,
+        3 => 4,
+        4 => 2,
+        _ => 5,
+    }
+}
+
+pub fn td_dir_name(dir_val: i32) -> str {
+    match dir_val {
+        0 => "down",
+        1 => "up",
+        2 => "north",
+        3 => "south",
+        4 => "west",
+        _ => "east",
+    }
+}
+
+/// Axis code matching `Direction.getAxis` (`0 = Y, 1 = X, 2 = Z`).
+pub fn td_dir_axis(dir_val: i32) -> i32 {
+    match dir_val {
+        0 | 1 => 0,
+        2 | 3 => 2,
+        _ => 1,
+    }
+}
+
+pub fn td_axis_name(axis: i32) -> str {
+    match axis {
+        1 => "x",
+        2 => "z",
+        _ => "y",
+    }
+}
+
+/// `RandomSource.nextIntBetweenInclusive(min, max)`.
+/// Consumes `next_int_bounded(1)` when `max_inc == min_v`; returns `min_v`
+/// without drawing only for invalid `max_inc < min_v`.
+priv fn td_next_int_between(mut rng: xb_rng.WorldgenRandom, min_v: i32, max_inc: i32) -> i32 {
+    if max_inc < min_v {
+        min_v
+    } else {
+        rng.next_int_bounded(max_inc - min_v + 1) + min_v
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Java HashSet<BlockPos> order, stable Y sort, shuffle, and betweenClosed
+// ---------------------------------------------------------------------------
+
+const TD_NIL: u32 = 0xFFFFFFFFu32
+const TD_TREEIFY_THRESHOLD: u64 = 8u64
+const TD_UNTREEIFY_THRESHOLD: u64 = 6u64
+const TD_MIN_TREEIFY_CAPACITY: u64 = 64u64
+
+@derive(Copy, Eq, Show)
+priv struct TdHashNode {
+    pos: xb_math.BlockPos,
+    hash: i32,
+    left: u32,
+    right: u32,
+    parent: u32,
+    red: bool,
+}
+
+priv struct TdHashTable {
+    nodes: Vec<TdHashNode>,
+    bins: Vec<Vec<u32>>,
+    tree: Vec<bool>,
+    size: u64,
+    threshold: u64,
+}
+
+@overflow(wrap)
+priv fn td_vec3i_hash(pos: xb_math.BlockPos) -> i32 {
+    (pos.y + pos.z * 31) * 31 + pos.x
+}
+
+@overflow(wrap)
+priv fn td_spread_hash(h: i32) -> i32 {
+    h ^ (h.cast_unsigned() >> 16u32).cast_signed()
+}
+
+priv fn td_hash_table_new() -> TdHashTable {
+    let bins: Vec<Vec<u32>> = Vec.with_capacity(16)
+    let tree: Vec<bool> = Vec.with_capacity(16)
+    for _ in 0u64..16u64 {
+        bins.push([])
+        tree.push(false)
+    }
+    TdHashTable {
+        nodes: [],
+        bins,
+        tree,
+        size: 0u64,
+        threshold: 12u64,
+    }
+}
+
+priv fn td_hash_index(t: TdHashTable, hash: i32) -> u64 {
+    hash.cast_unsigned().to_u64() & (t.bins.len() - 1u64)
+}
+
+priv fn td_hash_goes_left(t: TdHashTable, x: u32, p: u32) -> bool {
+    t.nodes[p.to_u64()].hash >= t.nodes[x.to_u64()].hash
+}
+
+priv fn td_hash_rotate_left(mut t: TdHashTable, tree_root: u32, p: u32) -> u32 {
+    let root = tree_root
+    let r = t.nodes[p.to_u64()].right
+    if r == TD_NIL {
+        return root
+    }
+    let rl = t.nodes[r.to_u64()].left
+    t.nodes[p.to_u64()].right = rl
+    if rl != TD_NIL {
+        t.nodes[rl.to_u64()].parent = p
+    }
+    let pp = t.nodes[p.to_u64()].parent
+    t.nodes[r.to_u64()].parent = pp
+    if pp == TD_NIL {
+        root = r
+        t.nodes[r.to_u64()].red = false
+    } else if t.nodes[pp.to_u64()].left == p {
+        t.nodes[pp.to_u64()].left = r
+    } else {
+        t.nodes[pp.to_u64()].right = r
+    }
+    t.nodes[r.to_u64()].left = p
+    t.nodes[p.to_u64()].parent = r
+    root
+}
+
+priv fn td_hash_rotate_right(mut t: TdHashTable, tree_root: u32, p: u32) -> u32 {
+    let root = tree_root
+    let l = t.nodes[p.to_u64()].left
+    if l == TD_NIL {
+        return root
+    }
+    let lr = t.nodes[l.to_u64()].right
+    t.nodes[p.to_u64()].left = lr
+    if lr != TD_NIL {
+        t.nodes[lr.to_u64()].parent = p
+    }
+    let pp = t.nodes[p.to_u64()].parent
+    t.nodes[l.to_u64()].parent = pp
+    if pp == TD_NIL {
+        root = l
+        t.nodes[l.to_u64()].red = false
+    } else if t.nodes[pp.to_u64()].right == p {
+        t.nodes[pp.to_u64()].right = l
+    } else {
+        t.nodes[pp.to_u64()].left = l
+    }
+    t.nodes[l.to_u64()].right = p
+    t.nodes[p.to_u64()].parent = l
+    root
+}
+
+priv fn td_hash_balance_insertion(mut t: TdHashTable, tree_root: u32, inserted: u32) -> u32 {
+    let root = tree_root
+    let x = inserted
+    t.nodes[x.to_u64()].red = true
+    loop () {
+        let xp = t.nodes[x.to_u64()].parent
+        if xp == TD_NIL {
+            t.nodes[x.to_u64()].red = false
+            break x
+        }
+        let xpp = t.nodes[xp.to_u64()].parent
+        if !t.nodes[xp.to_u64()].red || xpp == TD_NIL {
+            break root
+        }
+        if xp == t.nodes[xpp.to_u64()].left {
+            let xppr = t.nodes[xpp.to_u64()].right
+            if xppr != TD_NIL && t.nodes[xppr.to_u64()].red {
+                t.nodes[xppr.to_u64()].red = false
+                t.nodes[xp.to_u64()].red = false
+                t.nodes[xpp.to_u64()].red = true
+                x = xpp
+            } else {
+                if x == t.nodes[xp.to_u64()].right {
+                    root = td_hash_rotate_left(mut t, root, xp)
+                    x = xp
+                    xp = t.nodes[x.to_u64()].parent
+                    xpp = if xp == TD_NIL { TD_NIL } else { t.nodes[xp.to_u64()].parent }
+                }
+                if xp != TD_NIL {
+                    t.nodes[xp.to_u64()].red = false
+                    if xpp != TD_NIL {
+                        t.nodes[xpp.to_u64()].red = true
+                        root = td_hash_rotate_right(mut t, root, xpp)
+                    }
+                }
+            }
+        } else {
+            let xppl = t.nodes[xpp.to_u64()].left
+            if xppl != TD_NIL && t.nodes[xppl.to_u64()].red {
+                t.nodes[xppl.to_u64()].red = false
+                t.nodes[xp.to_u64()].red = false
+                t.nodes[xpp.to_u64()].red = true
+                x = xpp
+            } else {
+                if x == t.nodes[xp.to_u64()].left {
+                    root = td_hash_rotate_right(mut t, root, xp)
+                    x = xp
+                    xp = t.nodes[x.to_u64()].parent
+                    xpp = if xp == TD_NIL { TD_NIL } else { t.nodes[xp.to_u64()].parent }
+                }
+                if xp != TD_NIL {
+                    t.nodes[xp.to_u64()].red = false
+                    if xpp != TD_NIL {
+                        t.nodes[xpp.to_u64()].red = true
+                        root = td_hash_rotate_left(mut t, root, xpp)
+                    }
+                }
+            }
+        }
+        continue()
+    }
+}
+
+priv fn td_hash_move_root_to_front(mut t: TdHashTable, idx: u64, root: u32) {
+    if root == TD_NIL {
+        return
+    }
+    let bin_len = t.bins[idx].len()
+    let at: u64 = bin_len
+    for bi in 0u64..bin_len {
+        if t.bins[idx][bi] == root {
+            at = bi
+            break
+        }
+    }
+    if at < bin_len && at != 0u64 {
+        loop (k: u64 = at) {
+            if k == 0u64 { break }
+            t.bins[idx][k] = t.bins[idx][k - 1u64]
+            continue(k - 1u64)
+        }
+        t.bins[idx][0] = root
+    }
+}
+
+priv fn td_hash_treeify(mut t: TdHashTable, idx: u64) {
+    let chain = t.bins[idx].slice(0u64, t.bins[idx].len())
+    let root = TD_NIL
+    for ci in 0u64..chain.len() {
+        let x = chain[ci]
+        t.nodes[x.to_u64()].left = TD_NIL
+        t.nodes[x.to_u64()].right = TD_NIL
+        if root == TD_NIL {
+            t.nodes[x.to_u64()].parent = TD_NIL
+            t.nodes[x.to_u64()].red = false
+            root = x
+            continue
+        }
+        let p = root
+        loop () {
+            let go_left = td_hash_goes_left(t, x, p)
+            let xp = p
+            let next = if go_left { t.nodes[p.to_u64()].left } else { t.nodes[p.to_u64()].right }
+            if next == TD_NIL {
+                t.nodes[x.to_u64()].parent = xp
+                if go_left {
+                    t.nodes[xp.to_u64()].left = x
+                } else {
+                    t.nodes[xp.to_u64()].right = x
+                }
+                root = td_hash_balance_insertion(mut t, root, x)
+                break
+            }
+            p = next
+            continue()
+        }
+    }
+    td_hash_move_root_to_front(mut t, idx, root)
+}
+
+priv fn td_hash_place_split_side(mut t: TdHashTable, idx: u64, other_nonempty: bool) {
+    let len = t.bins[idx].len()
+    if len == 0u64 {
+        t.tree[idx] = false
+        return
+    }
+    let long = len > TD_UNTREEIFY_THRESHOLD
+    t.tree[idx] = long
+    if long && other_nonempty {
+        td_hash_treeify(mut t, idx)
+    }
+}
+
+priv fn td_hash_resize(mut t: TdHashTable) {
+    let old_cap = t.bins.len()
+    let new_cap = old_cap * 2u64
+    let old_tree = t.tree.slice(0u64, old_cap)
+    for _ in 0u64..old_cap {
+        t.bins.push([])
+        t.tree.push(false)
+    }
+    t.threshold = (new_cap / 4u64) * 3u64
+    for j in 0u64..old_cap {
+        let src = t.bins[j].slice(0u64, t.bins[j].len())
+        let lo: Vec<u32> = []
+        let hi: Vec<u32> = []
+        for si in 0u64..src.len() {
+            let n = src[si]
+            if (t.nodes[n.to_u64()].hash.cast_unsigned().to_u64() & old_cap) == 0u64 {
+                lo.push(n)
+            } else {
+                hi.push(n)
+            }
+        }
+        let lo_nonempty = !lo.is_empty()
+        let hi_nonempty = !hi.is_empty()
+        t.bins[j] = move lo
+        t.bins[j + old_cap] = move hi
+        if old_tree[j] {
+            td_hash_place_split_side(mut t, j, hi_nonempty)
+            td_hash_place_split_side(mut t, j + old_cap, lo_nonempty)
+        } else {
+            t.tree[j] = false
+            t.tree[j + old_cap] = false
+        }
+    }
+}
+
+priv fn td_hash_put_tree_val(mut t: TdHashTable, idx: u64, pos: xb_math.BlockPos, hash: i32) {
+    let root = t.bins[idx][0]
+    while t.nodes[root.to_u64()].parent != TD_NIL {
+        root = t.nodes[root.to_u64()].parent
+    }
+    let new_node = t.nodes.len().to_u32()
+    t.nodes.push(TdHashNode { pos, hash, left: TD_NIL, right: TD_NIL, parent: TD_NIL, red: false })
+    let p = root
+    loop () {
+        let go_left = td_hash_goes_left(t, new_node, p)
+        let xp = p
+        let next = if go_left { t.nodes[p.to_u64()].left } else { t.nodes[p.to_u64()].right }
+        if next == TD_NIL {
+            if go_left {
+                t.nodes[xp.to_u64()].left = new_node
+            } else {
+                t.nodes[xp.to_u64()].right = new_node
+            }
+            t.nodes[new_node.to_u64()].parent = xp
+            let bin_len = t.bins[idx].len()
+            let at: u64 = bin_len
+            for bi in 0u64..bin_len {
+                if t.bins[idx][bi] == xp {
+                    at = bi
+                    break
+                }
+            }
+            t.bins[idx].push(new_node)
+            if at < bin_len {
+                let insert_pos = at + 1u64
+                loop (k: u64 = bin_len) {
+                    if k <= insert_pos { break }
+                    t.bins[idx][k] = t.bins[idx][k - 1u64]
+                    continue(k - 1u64)
+                }
+                t.bins[idx][insert_pos] = new_node
+            }
+            let new_root = td_hash_balance_insertion(mut t, root, new_node)
+            td_hash_move_root_to_front(mut t, idx, new_root)
+            break
+        }
+        p = next
+        continue()
+    }
+}
+
+priv fn td_hash_insert(mut t: TdHashTable, pos: xb_math.BlockPos) {
+    let hash = td_spread_hash(td_vec3i_hash(pos))
+    let idx = td_hash_index(t, hash)
+    let bin_len = t.bins[idx].len()
+    for bi in 0u64..bin_len {
+        let n = t.bins[idx][bi]
+        if t.nodes[n.to_u64()].pos == pos {
+            return
+        }
+    }
+    if bin_len == 0u64 {
+        let n = t.nodes.len().to_u32()
+        t.nodes.push(TdHashNode { pos, hash, left: TD_NIL, right: TD_NIL, parent: TD_NIL, red: false })
+        t.bins[idx].push(n)
+    } else if t.tree[idx] {
+        td_hash_put_tree_val(mut t, idx, pos, hash)
+    } else {
+        let n = t.nodes.len().to_u32()
+        t.nodes.push(TdHashNode { pos, hash, left: TD_NIL, right: TD_NIL, parent: TD_NIL, red: false })
+        t.bins[idx].push(n)
+        if t.bins[idx].len() > TD_TREEIFY_THRESHOLD {
+            if t.bins.len() < TD_MIN_TREEIFY_CAPACITY {
+                td_hash_resize(mut t)
+            } else {
+                t.tree[idx] = true
+                td_hash_treeify(mut t, idx)
+            }
+        }
+    }
+    t.size += 1u64
+    if t.size > t.threshold {
+        td_hash_resize(mut t)
+    }
+}
+
+/// Exact Java `HashSet<BlockPos>` iteration order matching `javahash.rs`.
+pub fn td_hash_set_order(positions: [xb_math.BlockPos]) -> Vec<xb_math.BlockPos> {
+    if positions.is_empty() {
+        return []
+    }
+    let t = td_hash_table_new()
+    for i in 0u64..positions.len() {
+        td_hash_insert(mut t, positions[i])
+    }
+    let out: Vec<xb_math.BlockPos> = Vec.with_capacity(t.size)
+    for bi in 0u64..t.bins.len() {
+        let blen = t.bins[bi].len()
+        for ci in 0u64..blen {
+            out.push(t.nodes[t.bins[bi][ci].to_u64()].pos)
+        }
+    }
+    out
+}
+
+/// Bottom-up stable merge sort ascending by `pos.y`.
+pub fn td_stable_sort_by_y(mut list: Vec<xb_math.BlockPos>) {
+    let n = list.len()
+    if n <= 1u64 {
+        return
+    }
+    let tmp: Vec<xb_math.BlockPos> = Vec.with_capacity(n)
+    for i in 0u64..n {
+        tmp.push(list[i])
+    }
+    let width: u64 = 1u64
+    while width < n {
+        let lo: u64 = 0u64
+        while lo < n {
+            let mid = std.num.min(lo + width, n)
+            let hi = std.num.min(lo + width * 2u64, n)
+            let i = lo
+            let j = mid
+            let k = lo
+            while i < mid && j < hi {
+                if list[i].y <= list[j].y {
+                    tmp[k] = list[i]
+                    i += 1u64
+                } else {
+                    tmp[k] = list[j]
+                    j += 1u64
+                }
+                k += 1u64
+            }
+            while i < mid {
+                tmp[k] = list[i]
+                i += 1u64
+                k += 1u64
+            }
+            while j < hi {
+                tmp[k] = list[j]
+                j += 1u64
+                k += 1u64
+            }
+            for c in lo..hi {
+                list[c] = tmp[c]
+            }
+            lo += width * 2u64
+        }
+        width *= 2u64
+    }
+}
+
+/// `TreeDecorator.Context` order: Java `HashSet` iteration order, stable-sorted by Y.
+pub fn td_sorted_by_y(insertion_order: [xb_math.BlockPos]) -> Vec<xb_math.BlockPos> {
+    let ordered = td_hash_set_order(insertion_order)
+    td_stable_sort_by_y(mut ordered)
+    ordered
+}
+
+/// Exact `Util.shuffle` Fisher-Yates order.
+pub fn td_shuffle(mut list: Vec<xb_math.BlockPos>, mut rng: xb_rng.WorldgenRandom) {
+    let size = list.len()
+    if size <= 1u64 {
+        return
+    }
+    let i = size
+    while i > 1u64 {
+        let j = rng.next_int_bounded(i.to_i32()).to_u64()
+        let last = i - 1u64
+        let tmp = list[last]
+        list[last] = list[j]
+        list[j] = tmp
+        i -= 1u64
+    }
+}
+
+/// Exact `BlockPos.betweenClosed(a, b)`: x fastest, then y, then z.
+pub fn td_between_closed(a: xb_math.BlockPos, b: xb_math.BlockPos) -> Vec<xb_math.BlockPos> {
+    let min_x = std.num.min(a.x, b.x)
+    let min_y = std.num.min(a.y, b.y)
+    let min_z = std.num.min(a.z, b.z)
+    let max_x = std.num.max(a.x, b.x)
+    let max_y = std.num.max(a.y, b.y)
+    let max_z = std.num.max(a.z, b.z)
+    let width = max_x - min_x + 1
+    let height = max_y - min_y + 1
+    let depth = max_z - min_z + 1
+    let total = (width * height * depth).to_u64()
+    let out: Vec<xb_math.BlockPos> = Vec.with_capacity(total)
+    let wi = width.to_u64()
+    let hi = height.to_u64()
+    for idx in 0u64..total {
+        let x = (idx % wi).to_i32()
+        let slice = idx / wi
+        let y = (slice % hi).to_i32()
+        let z = (slice / hi).to_i32()
+        out.push(xb_math.BlockPos.new(min_x + x, min_y + y, min_z + z))
+    }
+    out
+}
+
+/// Exact `TreeFeature.getLowestTrunkOrRootOfTree`.
+pub fn td_lowest_trunk_or_root(logs: [xb_math.BlockPos], roots: [xb_math.BlockPos]) -> Vec<xb_math.BlockPos> {
+    let out: Vec<xb_math.BlockPos> = Vec.with_capacity(logs.len() + roots.len())
+    if roots.is_empty() {
+        for i in 0u64..logs.len() { out.push(logs[i]) }
+    } else if !logs.is_empty() && roots[0].y == logs[0].y {
+        for i in 0u64..logs.len() { out.push(logs[i]) }
+        for i in 0u64..roots.len() { out.push(roots[i]) }
+    } else {
+        for i in 0u64..roots.len() { out.push(roots[i]) }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Registry-aware block predicates and property setters
+// ---------------------------------------------------------------------------
+
+priv fn td_is_log_name(name: str) -> bool {
+    name.ends_with("_log")
+        || name.ends_with("_wood")
+        || name.ends_with("_hyphae")
+        || name == "minecraft:crimson_stem"
+        || name == "minecraft:stripped_crimson_stem"
+        || name == "minecraft:warped_stem"
+        || name == "minecraft:stripped_warped_stem"
+}
+
+pub fn td_is_log_state(r: Region3x3, state: u32) -> bool {
+    if r.resolver.registry is .Some(reg) {
+        if reg.state_by_id(state) is .Some(sr) {
+            if reg.block_by_id(sr.block_id) is .Some(b) {
+                return td_is_log_name(b.name)
+            }
+        }
+    }
+    let res = r.resolver
+    state == res.blocks.oak_log
+        || state == res.blocks.birch_log
+        || state == res.blocks.spruce_log
+        || state == res.jungle_log
+        || state == res.acacia_log
+        || state == res.dark_oak_log
+        || state == res.mangrove_log
+        || state == res.cherry_log
+        || state == res.pale_oak_log
+        || state == res.crimson_stem
+        || state == res.warped_stem
+}
+
+pub fn td_is_vine_state(r: Region3x3, state: u32) -> bool {
+    if state == r.resolver.vine {
+        return true
+    }
+    if r.resolver.registry is .Some(reg) {
+        if reg.state_by_id(state) is .Some(sr) {
+            if reg.block_by_id(sr.block_id) is .Some(b) {
+                return b.name == "minecraft:vine"
+            }
+        }
+    }
+    false
+}
+
+pub fn td_is_shelf_mushroom_state(r: Region3x3, state: u32) -> bool {
+    if r.resolver.registry is .Some(reg) {
+        if reg.state_by_id(state) is .Some(sr) {
+            if reg.block_by_id(sr.block_id) is .Some(b) {
+                return b.name == "minecraft:shelf_mushroom"
+            }
+        }
+    }
+    false
+}
+
+pub fn td_is_persistent_leaf(r: Region3x3, state: u32) -> bool {
+    if !r.is_leaf_state(state) {
+        return false
+    }
+    if r.resolver.registry is .Some(reg) {
+        if reg.state_props(state) is .Some(props) {
+            for i in 0u64..props.len() {
+                let (k, v) = props[i]
+                if k == "persistent" {
+                    return v == "true"
+                }
+            }
+        }
+    }
+    false
+}
+
+pub fn td_is_soil_beneath_target(r: Region3x3, state: u32) -> bool {
+    if state == r.resolver.blocks.grass_block || state == r.resolver.mycelium || state == r.resolver.podzol {
+        return true
+    }
+    if r.resolver.registry is .Some(reg) {
+        if reg.state_by_id(state) is .Some(sr) {
+            if reg.block_by_id(sr.block_id) is .Some(b) {
+                return b.name == "minecraft:grass_block"
+                    || b.name == "minecraft:mycelium"
+                    || b.name == "minecraft:podzol"
+            }
+        }
+    }
+    false
+}
+
+pub fn td_is_alter_ground_target(r: Region3x3, state: u32) -> bool {
+    if state == r.resolver.blocks.grass_block
+        || state == r.resolver.blocks.dirt
+        || state == r.resolver.podzol
+        || state == r.resolver.coarse_dirt
+        || state == r.resolver.mycelium
+        || state == r.resolver.rooted_dirt
+        || state == r.resolver.moss_block
+        || state == r.resolver.mud {
+        return true
+    }
+    if r.resolver.registry is .Some(reg) {
+        if reg.state_by_id(state) is .Some(sr) {
+            if reg.block_by_id(sr.block_id) is .Some(b) {
+                let n = b.name
+                return n == "minecraft:grass_block"
+                    || n == "minecraft:dirt"
+                    || n == "minecraft:podzol"
+                    || n == "minecraft:coarse_dirt"
+                    || n == "minecraft:mycelium"
+                    || n == "minecraft:rooted_dirt"
+                    || n == "minecraft:moss_block"
+                    || n == "minecraft:mud"
+                    || n == "minecraft:pale_moss_block"
+                    || n == "minecraft:muddy_mangrove_roots"
+            }
+        }
+    }
+    false
+}
+
+pub fn td_is_water_state(r: Region3x3, state: u32) -> bool {
+    if state == r.resolver.blocks.water {
+        return true
+    }
+    if r.resolver.registry is .Some(reg) {
+        if reg.state_by_id(state) is .Some(sr) {
+            if reg.block_by_id(sr.block_id) is .Some(b) {
+                return b.name == "minecraft:water"
+            }
+        }
+    }
+    false
+}
+
+pub fn td_is_water_source_state(r: Region3x3, state: u32) -> bool {
+    if !td_is_water_state(r, state) {
+        return false
+    }
+    if r.resolver.registry is .Some(reg) {
+        if reg.state_props(state) is .Some(props) {
+            for i in 0u64..props.len() {
+                let (k, v) = props[i]
+                if k == "level" {
+                    return v == "0"
+                }
+            }
+        }
+    }
+    true
+}
+
+pub fn td_is_solid_render(r: Region3x3, state: u32) -> bool {
+    tg_is_solid_render(r, state)
+}
+
+priv fn td_is_replaceable_by_trees_name(name: str) -> bool {
+    name == "minecraft:short_grass"
+        || name == "minecraft:tall_grass"
+        || name == "minecraft:fern"
+        || name == "minecraft:large_fern"
+        || name == "minecraft:dead_bush"
+        || name == "minecraft:vine"
+        || name == "minecraft:glow_lichen"
+        || name == "minecraft:leaf_litter"
+        || name == "minecraft:shelf_mushroom"
+        || name == "minecraft:bush"
+        || name == "minecraft:firefly_bush"
+        || name == "minecraft:short_dry_grass"
+        || name == "minecraft:tall_dry_grass"
+        || name == "minecraft:pale_moss_carpet"
+        || name == "minecraft:hanging_roots"
+        || name == "minecraft:seagrass"
+        || name == "minecraft:tall_seagrass"
+        || name == "minecraft:water"
+        || name == "minecraft:dandelion"
+        || name == "minecraft:golden_dandelion"
+        || name == "minecraft:torchflower"
+        || name == "minecraft:poppy"
+        || name == "minecraft:blue_orchid"
+        || name == "minecraft:allium"
+        || name == "minecraft:azure_bluet"
+        || name == "minecraft:red_tulip"
+        || name == "minecraft:orange_tulip"
+        || name == "minecraft:white_tulip"
+        || name == "minecraft:pink_tulip"
+        || name == "minecraft:oxeye_daisy"
+        || name == "minecraft:cornflower"
+        || name == "minecraft:wither_rose"
+        || name == "minecraft:lily_of_the_valley"
+        || name == "minecraft:open_eyeblossom"
+        || name == "minecraft:closed_eyeblossom"
+        || name == "minecraft:sunflower"
+        || name == "minecraft:lilac"
+        || name == "minecraft:rose_bush"
+        || name == "minecraft:peony"
+        || name == "minecraft:pitcher_plant"
+        || name == "minecraft:warped_roots"
+        || name == "minecraft:crimson_roots"
+        || name == "minecraft:nether_sprouts"
+}
+
+priv fn td_is_mangrove_grow_through_name(name: str) -> bool {
+    name == "minecraft:mud"
+        || name == "minecraft:mangrove_roots"
+        || name == "minecraft:muddy_mangrove_roots"
+        || name == "minecraft:moss_carpet"
+        || name == "minecraft:pale_moss_carpet"
+        || name == "minecraft:vine"
+}
+
+/// Vanilla `TreeFeature.validTreePos` plus optional `UpwardsBranching`
+/// `can_grow_through` states. Never accepts lava.
+pub fn td_valid_tree_pos(r: Region3x3, state: u32, allow_mangrove_roots: bool) -> bool {
+    if state == r.resolver.blocks.lava {
+        return false
+    }
+    if r.is_valid_tree_pos(state) {
+        return true
+    }
+    if td_is_water_state(r, state) {
+        return true
+    }
+    if allow_mangrove_roots {
+        if state == r.resolver.mud || state == r.resolver.mangrove_roots {
+            return true
+        }
+    }
+    if r.resolver.registry is .Some(reg) {
+        if reg.state_by_id(state) is .Some(sr) {
+            if sr.is_air {
+                return true
+            }
+            if reg.block_by_id(sr.block_id) is .Some(b) {
+                let n = b.name
+                if td_is_replaceable_by_trees_name(n) {
+                    return true
+                }
+                if allow_mangrove_roots && td_is_mangrove_grow_through_name(n) {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Vanilla `TrunkPlacer.isFree`: `validTreePos` or `#minecraft:logs`.
+pub fn td_tree_is_free(r: Region3x3, x: i32, y: i32, z: i32, allow_mangrove_roots: bool) -> bool {
+    let st = r.get_block(x, y, z)
+    td_valid_tree_pos(r, st, allow_mangrove_roots) || td_is_log_state(r, st)
+}
+
+pub fn td_is_air_or_leaves(r: Region3x3, x: i32, y: i32, z: i32) -> bool {
+    let st = r.get_block(x, y, z)
+    r.resolver.is_air(st) || r.is_leaf_state(st)
+}
+
+priv fn td_leaf_range_with_dist(def_state: u32, state: u32, d: i32) -> Option<u32> {
+    if def_state >= 267u32 && state <= def_state && state >= def_state - 27u32 {
+        let rem = (def_state - state) & 3u32
+        .Some(def_state - (7 - d).to_u32() * 4u32 - rem)
+    } else {
+        .None
+    }
+}
+
+priv fn td_leaf_range_own_dist(def_state: u32, state: u32) -> Option<i32> {
+    if def_state >= 267u32 && state <= def_state && state >= def_state - 27u32 {
+        let d_off = ((def_state - state) >> 2u32).to_i32()
+        .Some(7 - d_off)
+    } else {
+        .None
+    }
+}
+
+/// Maps any placed leaf state to `distance=d` (`1..=7`), working with both
+/// full `BlockRegistry` and stripped `without_registry()` resolvers.
+pub fn td_leaf_with_distance(r: Region3x3, state: u32, dist: i32) -> u32 {
+    let d = if dist < 1 { 1 } else if dist > 7 { 7 } else { dist }
+    if r.resolver.registry.is_some() {
+        return r.resolver.leaf_with_distance(state, d)
+    }
+    let res = r.resolver
+    if td_leaf_range_with_dist(res.blocks.oak_leaves, state, d) is .Some(s) { return s }
+    if td_leaf_range_with_dist(res.blocks.spruce_leaves, state, d) is .Some(s) { return s }
+    if td_leaf_range_with_dist(res.blocks.birch_leaves, state, d) is .Some(s) { return s }
+    if td_leaf_range_with_dist(res.jungle_leaves, state, d) is .Some(s) { return s }
+    if td_leaf_range_with_dist(res.acacia_leaves, state, d) is .Some(s) { return s }
+    if td_leaf_range_with_dist(res.cherry_leaves, state, d) is .Some(s) { return s }
+    if td_leaf_range_with_dist(res.dark_oak_leaves, state, d) is .Some(s) { return s }
+    if td_leaf_range_with_dist(res.pale_oak_leaves, state, d) is .Some(s) { return s }
+    if td_leaf_range_with_dist(res.mangrove_leaves, state, d) is .Some(s) { return s }
+    state
+}
+
+/// Returns `0` for `#prevents_nearby_leaf_decay` logs, `1..=7` for leaves, `-1` otherwise.
+pub fn td_optional_distance_at(r: Region3x3, state: u32) -> i32 {
+    if td_is_log_state(r, state) {
+        return 0
+    }
+    if !r.is_leaf_state(state) {
+        return -1
+    }
+    if r.resolver.registry is .Some(reg) {
+        if reg.state_props(state) is .Some(props) {
+            for i in 0u64..props.len() {
+                let (k, v) = props[i]
+                if k == "distance" {
+                    let parsed: Option<i64> = try { Option.Some(std.num.parse_i64(v)?) } catch {
+                        std.Malformed { .. } | std.Overflow { .. } => Option.None,
+                    }
+                    if parsed is .Some(dv) {
+                        return dv.to_i32()
+                    }
+                    return 7
+                }
+            }
+        }
+        return -1
+    }
+    let res = r.resolver
+    if td_leaf_range_own_dist(res.blocks.oak_leaves, state) is .Some(d) { return d }
+    if td_leaf_range_own_dist(res.blocks.spruce_leaves, state) is .Some(d) { return d }
+    if td_leaf_range_own_dist(res.blocks.birch_leaves, state) is .Some(d) { return d }
+    if td_leaf_range_own_dist(res.jungle_leaves, state) is .Some(d) { return d }
+    if td_leaf_range_own_dist(res.acacia_leaves, state) is .Some(d) { return d }
+    if td_leaf_range_own_dist(res.cherry_leaves, state) is .Some(d) { return d }
+    if td_leaf_range_own_dist(res.dark_oak_leaves, state) is .Some(d) { return d }
+    if td_leaf_range_own_dist(res.pale_oak_leaves, state) is .Some(d) { return d }
+    if td_leaf_range_own_dist(res.mangrove_leaves, state) is .Some(d) { return d }
+    7
+}
+
+/// Applies `axis` (`0 = y, 1 = x, 2 = z`) to a log/stem state when registry is loaded.
+pub fn td_log_with_axis(r: Region3x3, state: u32, axis: i32) -> u32 {
+    if axis == 0 {
+        return state
+    }
+    if r.resolver.registry is .Some(reg) {
+        if reg.state_by_id(state) is .Some(sr) {
+            if reg.block_by_id(sr.block_id) is .Some(b) {
+                let bname = b.name.clone()
+                if reg.state_props(state) is .Some(existing) {
+                    let props: Map<str, str> = Map.new()
+                    let has_axis = false
+                    for i in 0u64..existing.len() {
+                        let (k, v) = existing[i]
+                        if k == "axis" {
+                            has_axis = true
+                            props.insert("axis", td_axis_name(axis))
+                        } else {
+                            props.insert(k.clone(), v.clone())
+                        }
+                    }
+                    if has_axis {
+                        return r.resolver.resolve_with_props(bname, props)
+                    }
+                }
+            }
+        }
+    }
+    state
+}
+
+/// Sets `waterlogged` on a leaf state when registry is loaded.
+pub fn td_leaf_with_waterlogged(r: Region3x3, state: u32, waterlogged: bool) -> u32 {
+    if r.resolver.registry is .Some(reg) {
+        if reg.state_by_id(state) is .Some(sr) {
+            if reg.block_by_id(sr.block_id) is .Some(b) {
+                let bname = b.name.clone()
+                if reg.state_props(state) is .Some(existing) {
+                    let want = if waterlogged { "true" } else { "false" }
+                    let needs_change = false
+                    for i in 0u64..existing.len() {
+                        let (k, v) = existing[i]
+                        if k == "waterlogged" && v != want {
+                            needs_change = true
+                            break
+                        }
+                    }
+                    if needs_change {
+                        let props: Map<str, str> = Map.new()
+                        for i in 0u64..existing.len() {
+                            let (k, v) = existing[i]
+                            if k == "waterlogged" {
+                                props.insert("waterlogged", if waterlogged { "true" } else { "false" })
+                            } else {
+                                props.insert(k.clone(), v.clone())
+                            }
+                        }
+                        return r.resolver.resolve_with_props(bname, props)
+                    }
+                }
+            }
+        }
+    }
+    state
+}
+
+priv fn td_vine_state_for_dir(r: Region3x3, dir_val: i32) -> u32 {
+    if r.resolver.registry.is_some() {
+        let props: Map<str, str> = Map.new()
+        props.insert(td_dir_name(dir_val), "true")
+        r.resolver.resolve_with_props("minecraft:vine", props)
+    } else {
+        r.resolver.vine
+    }
+}
+
+priv fn td_cocoa_state(r: Region3x3, age: i32, facing_val: i32) -> u32 {
+    if r.resolver.registry.is_some() {
+        let props: Map<str, str> = Map.new()
+        props.insert("age", "$age")
+        props.insert("facing", td_dir_name(facing_val))
+        r.resolver.resolve_with_props("minecraft:cocoa", props)
+    } else {
+        r.resolver.cocoa
+    }
+}
+
+priv fn td_bee_nest_south_state(r: Region3x3) -> u32 {
+    if r.resolver.registry.is_some() {
+        let props: Map<str, str> = Map.new()
+        props.insert("facing", "south")
+        r.resolver.resolve_with_props("minecraft:bee_nest", props)
+    } else {
+        r.resolver.bee_nest
+    }
+}
+
+priv fn td_creaking_heart_state(r: Region3x3) -> u32 {
+    if r.resolver.registry.is_some() {
+        let props: Map<str, str> = Map.new()
+        props.insert("creaking_heart_state", "dormant")
+        props.insert("natural", "true")
+        r.resolver.resolve_with_props("minecraft:creaking_heart", props)
+    } else {
+        r.resolver.creaking_heart
+    }
+}
+
+priv fn td_shelf_mushroom_state(r: Region3x3, age: i32, facing_val: i32) -> u32 {
+    if r.resolver.registry.is_some() {
+        let props: Map<str, str> = Map.new()
+        props.insert("age", if age == 0 { "0" } else { "1" })
+        props.insert("facing", td_dir_name(facing_val))
+        r.resolver.resolve_with_props("minecraft:shelf_mushroom", props)
+    } else {
+        r.resolver.brown_mushroom
+    }
+}
+
+priv fn td_pale_hanging_moss_state(r: Region3x3, tip: bool) -> u32 {
+    if r.resolver.registry.is_some() {
+        let props: Map<str, str> = Map.new()
+        props.insert("tip", if tip { "true" } else { "false" })
+        r.resolver.resolve_with_props("minecraft:pale_hanging_moss", props)
+    } else {
+        r.resolver.vine
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Vine helpers & `VineBlock.updateShape`
+// ---------------------------------------------------------------------------
+
+priv fn td_place_vine(
+    mut r: Region3x3,
+    x: i32,
+    y: i32,
+    z: i32,
+    dir_val: i32,
+    mut decorations: Vec<xb_math.BlockPos>,
+) {
+    let st = td_vine_state_for_dir(r, dir_val)
+    let _ = r.set_block_with_flags(x, y, z, st, 19)
+    decorations.push(xb_math.BlockPos.new(x, y, z))
+}
+
+priv fn td_add_hanging_vine(
+    mut r: Region3x3,
+    x: i32,
+    y: i32,
+    z: i32,
+    dir_val: i32,
+    mut decorations: Vec<xb_math.BlockPos>,
+) {
+    td_place_vine(mut r, x, y, z, dir_val, mut decorations)
+    let by = y - 1
+    let rem: i32 = 4
+    while r.is_air(x, by, z) && rem > 0 {
+        td_place_vine(mut r, x, by, z, dir_val, mut decorations)
+        by -= 1
+        rem -= 1
+    }
+}
+
+priv fn td_vine_faces(r: Region3x3, state: u32) -> (bool, bool, bool, bool, bool) {
+    let f_up = false
+    let f_n = false
+    let f_e = false
+    let f_s = false
+    let f_w = false
+    if r.resolver.registry is .Some(reg) {
+        if reg.state_props(state) is .Some(props) {
+            for i in 0u64..props.len() {
+                let (k, v) = props[i]
+                if v == "true" {
+                    if k == "up" { f_up = true }
+                    else if k == "north" { f_n = true }
+                    else if k == "east" { f_e = true }
+                    else if k == "south" { f_s = true }
+                    else if k == "west" { f_w = true }
+                }
+            }
+        }
+    }
+    (f_up, f_n, f_e, f_s, f_w)
+}
+
+priv fn td_shape_face_full(boxes: [xb_data.BlockBox], dir: u8) -> bool {
+    if boxes.is_empty() {
+        return false
+    }
+    if boxes.len() == 1u64 {
+        let b0 = boxes[0]
+        if b0.min_x <= 0.0 && b0.max_x >= 1.0
+            && b0.min_y <= 0.0 && b0.max_y >= 1.0
+            && b0.min_z <= 0.0 && b0.max_z >= 1.0 {
+            return true
+        }
+    }
+    let outer: f64 = 15.5 / 16.0
+    let inner: f64 = 0.5 / 16.0
+    for u in 0u64..16u64 {
+        let uc = (u.to_f64() + 0.5) / 16.0
+        for v in 0u64..16u64 {
+            let vc = (v.to_f64() + 0.5) / 16.0
+            let (px, py, pz): (f64, f64, f64) = match dir {
+                0u8 => (uc, inner, vc),
+                1u8 => (uc, outer, vc),
+                2u8 => (uc, vc, inner),
+                3u8 => (uc, vc, outer),
+                4u8 => (inner, uc, vc),
+                _ => (outer, uc, vc),
+            }
+            let covered = false
+            for bi in 0u64..boxes.len() {
+                let bx = boxes[bi]
+                if bx.min_x <= px && px <= bx.max_x
+                    && bx.min_y <= py && py <= bx.max_y
+                    && bx.min_z <= pz && pz <= bx.max_z {
+                    covered = true
+                    break
+                }
+            }
+            if !covered {
+                return false
+            }
+        }
+    }
+    true
+}
+
+/// Checks `BlockBehaviour.BlockStateBase.isFaceSturdy` matching `feature_placement.blood`.
+pub fn td_is_face_sturdy(r: Region3x3, x: i32, y: i32, z: i32, dir_val: i32) -> bool {
+    let st = r.get_block(x, y, z)
+    let dir_u8 = dir_val.to_u8()
+    if r.resolver.registry is .Some(reg) {
+        if reg.state_by_id(st) is .Some(sr) {
+            if reg.block_by_id(sr.block_id) is .Some(b) {
+                if b.name.ends_with("_leaves")
+                    || b.name == "minecraft:chorus_flower"
+                    || b.name.ends_with("_fence_gate") {
+                    return false
+                }
+                if b.name == "minecraft:soul_sand" || b.name == "minecraft:mud" {
+                    return true
+                }
+                if b.name == "minecraft:snow" {
+                    if dir_u8 == 0u8 {
+                        return true
+                    }
+                    if reg.state_props(st) is .Some(props) {
+                        for i in 0u64..props.len() {
+                            if props[i].0 == "layers" {
+                                return props[i].1 == "8"
+                            }
+                        }
+                    }
+                    return false
+                }
+                return td_shape_face_full(reg.collision_boxes(st), dir_u8)
+            }
+        }
+    }
+    r.is_solid_state(st)
+}
+
+priv fn td_is_acceptable_vine_support(r: Region3x3, x: i32, y: i32, z: i32, dir_val: i32) -> bool {
+    let st = r.get_block(x, y, z)
+    let opp = td_dir_opposite(dir_val)
+    if r.resolver.registry is .Some(reg) {
+        return td_is_face_sturdy(r, x, y, z, opp)
+            || td_shape_face_full(reg.collision_boxes(st), opp.to_u8())
+    }
+    r.is_solid_state(st)
+}
+
+/// Vanilla `VineBlock.updateShape` matching `tree/mod.rs:845-895`.
+pub fn td_vine_update_shape(r: Region3x3, x: i32, y: i32, z: i32, state: u32, dir_val: i32) -> u32 {
+    if r.resolver.registry.is_none() {
+        return state
+    }
+    let (f_up, f_n, f_e, f_s, f_w) = td_vine_faces(r, state)
+    if dir_val == 0 {
+        return if f_up || f_n || f_e || f_s || f_w { state } else { r.resolver.blocks.air }
+    }
+    let above_st = r.get_block(x, y + 1, z)
+    let above_is_vine = td_is_vine_state(r, above_st)
+    let (_, a_n, a_e, a_s, a_w) = if above_is_vine {
+        td_vine_faces(r, above_st)
+    } else {
+        (false, false, false, false, false)
+    }
+    let n_up = if f_up { td_is_acceptable_vine_support(r, x, y + 1, z, 0) } else { false }
+    let n_n = if f_n { td_is_acceptable_vine_support(r, x, y, z - 1, 2) || (above_is_vine && a_n) } else { false }
+    let n_e = if f_e { td_is_acceptable_vine_support(r, x + 1, y, z, 5) || (above_is_vine && a_e) } else { false }
+    let n_s = if f_s { td_is_acceptable_vine_support(r, x, y, z + 1, 3) || (above_is_vine && a_s) } else { false }
+    let n_w = if f_w { td_is_acceptable_vine_support(r, x - 1, y, z, 4) || (above_is_vine && a_w) } else { false }
+    if !(n_up || n_n || n_e || n_s || n_w) {
+        return r.resolver.blocks.air
+    }
+    let props: Map<str, str> = Map.new()
+    props.insert("up", if n_up { "true" } else { "false" })
+    props.insert("north", if n_n { "true" } else { "false" })
+    props.insert("east", if n_e { "true" } else { "false" })
+    props.insert("south", if n_s { "true" } else { "false" })
+    props.insert("west", if n_w { "true" } else { "false" })
+    r.resolver.resolve_with_props("minecraft:vine", props)
+}
+
+priv fn td_is_double_plant_name(name: str) -> bool {
+    name == "minecraft:tall_grass"
+        || name == "minecraft:large_fern"
+        || name == "minecraft:sunflower"
+        || name == "minecraft:lilac"
+        || name == "minecraft:rose_bush"
+        || name == "minecraft:peony"
+        || name == "minecraft:small_dripleaf"
+        || name == "minecraft:pitcher_plant"
+        || name == "minecraft:pitcher_crop"
+        || name == "minecraft:tall_seagrass"
+}
+
+/// Vanilla `DoublePlantBlock.updateShape`: removes a half whose paired vertical
+/// neighbor is no longer the matching opposite half of the same block.
+priv fn td_double_plant_update_shape(
+    r: Region3x3,
+    x: i32,
+    y: i32,
+    z: i32,
+    state: u32,
+    dir_val: i32,
+    neighbor_state: u32,
+) -> u32 {
+    if r.resolver.registry is .Some(reg) {
+        if reg.state_by_id(state) is .Some(sr) {
+            if reg.block_by_id(sr.block_id) is .Some(b) {
+                if !td_is_double_plant_name(b.name) {
+                    return state
+                }
+                let is_upper = ft_block_prop_val_eq(reg, state, "half", "upper")
+                let is_lower = ft_block_prop_val_eq(reg, state, "half", "lower")
+                if (is_lower && dir_val == 1) || (is_upper && dir_val == 0) {
+                    let expected = if is_lower { "upper" } else { "lower" }
+                    let same_block = match reg.state_by_id(neighbor_state) {
+                        .Some(nsr) => nsr.block_id == sr.block_id,
+                        .None => false,
+                    }
+                    if !same_block || !ft_block_prop_val_eq(reg, neighbor_state, "half", expected) {
+                        return r.resolver.blocks.air
+                    }
+                }
+            }
+        }
+    }
+    let _ = x
+    let _ = y
+    let _ = z
+    state
+}
+
+priv fn td_is_wall_block_name(name: str) -> bool {
+    name.ends_with("_wall")
+}
+
+priv fn td_wall_above_covers_post(r: Region3x3, above_state: u32) -> bool {
+    let .Some(reg) = r.resolver.registry else { return false }
+    let boxes = reg.collision_boxes(above_state)
+    if boxes.is_empty() {
+        return false
+    }
+    let bx0: f64 = 7.0 / 16.0
+    let bz0: f64 = 7.0 / 16.0
+    let bx1: f64 = 9.0 / 16.0
+    let bz1: f64 = 9.0 / 16.0
+    let steps: u64 = 16u64
+    for u in 0u64..steps {
+        let fx = bx0 + ((u.to_f64() + 0.5) / steps.to_f64()) * (bx1 - bx0)
+        for v in 0u64..steps {
+            let fz = bz0 + ((v.to_f64() + 0.5) / steps.to_f64()) * (bz1 - bz0)
+            let covered = false
+            for bi in 0u64..boxes.len() {
+                let b = boxes[bi]
+                if b.min_y == 0.0
+                    && b.min_x <= fx && fx <= b.max_x
+                    && b.min_z <= fz && fz <= b.max_z
+                {
+                    covered = true
+                    break
+                }
+            }
+            if !covered {
+                return false
+            }
+        }
+    }
+    true
+}
+
+priv fn td_wall_state_name(r: Region3x3, state: u32) -> Option<str> {
+    let .Some(reg) = r.resolver.registry else { return .None }
+    let .Some(sr) = reg.state_by_id(state) else { return .None }
+    let .Some(b) = reg.block_by_id(sr.block_id) else { return .None }
+    if td_is_wall_block_name(b.name) {
+        .Some(b.name.clone())
+    } else {
+        .None
+    }
+}
+
+/// Vanilla `WallBlock.updateShape` for tree-edge neighbor updates (matching
+/// Rust `feature/tree/mod.rs` falling through to `updater.update_shape`).
+/// Reuses `structure_shape.blood`'s `st_wall_above_covers_dir` and `st_wall_connects_to`.
+priv fn td_wall_update_shape(
+    r: Region3x3,
+    x: i32,
+    y: i32,
+    z: i32,
+    state: u32,
+    dir_val: i32,
+    neighbor_state: u32,
+) -> u32 {
+    if dir_val == 0 {
+        return state
+    }
+    let .Some(name) = td_wall_state_name(r, state) else { return state }
+    let .Some(reg) = r.resolver.registry else { return state }
+    let canvas = ChunkCanvas.new(r.chunks[4], r.resolver.blocks, r.resolver.clone())
+    let props = st_props_map(canvas, state)
+    let above_state = if dir_val == 1 {
+        neighbor_state
+    } else if r.is_in_bounds(x, y + 1, z) {
+        r.get_block(x, y + 1, z)
+    } else {
+        r.resolver.blocks.air
+    }
+    let hdirs: [Direction; 4] = [Direction.North, Direction.South, Direction.West, Direction.East]
+    let hvals: [i32; 4] = [2, 3, 4, 5]
+    let changed = false
+    for di in 0u64..4u64 {
+        let d = hdirs[di]
+        let dname = d.to_name()
+        let cur = props.get_view(dname) ?? "none"
+        let conn = if dir_val == hvals[di] {
+            st_wall_connects_to(r, canvas, x + d.step_x(), y, z + d.step_z(), d)
+        } else {
+            cur != "none"
+        }
+        let want = if !conn {
+            "none"
+        } else if st_wall_above_covers_dir(r, canvas, above_state, d) {
+            "tall"
+        } else {
+            "low"
+        }
+        if cur != want {
+            props.insert(dname, want)
+            changed = true
+        }
+    }
+    let n = props.get_view("north") ?? "none"
+    let e = props.get_view("east") ?? "none"
+    let s = props.get_view("south") ?? "none"
+    let w = props.get_view("west") ?? "none"
+    let top_wall_up = if td_wall_state_name(r, above_state).is_some() {
+        ft_block_prop_val_eq(reg, above_state, "up", "true")
+    } else {
+        false
+    }
+    let up = if top_wall_up {
+        true
+    } else {
+        let nn = n == "none"
+        let en = e == "none"
+        let sn = s == "none"
+        let wn = w == "none"
+        if (nn && sn && wn && en) || (nn != sn) || (wn != en) {
+            true
+        } else if (n == "tall" && s == "tall") || (e == "tall" && w == "tall") {
+            false
+        } else {
+            td_wall_above_covers_post(r, above_state)
+        }
+    }
+    let want_up = if up { "true" } else { "false" }
+    let cur_up = props.get_view("up") ?? "true"
+    if cur_up != want_up {
+        props.insert("up", want_up)
+        changed = true
+    }
+    if changed {
+        r.resolver.resolve_with_props(name, props)
+    } else {
+        state
+    }
+}
+
+priv fn td_update_vine_face(
+    mut r: Region3x3,
+    x: i32,
+    y: i32,
+    z: i32,
+    dir_val: i32,
+    mut scheduled: Vec<xb_math.BlockPos>,
+) {
+    let (dx, dy, dz) = td_dir_step(dir_val)
+    let nx = x + dx
+    let ny = y + dy
+    let nz = z + dz
+    let st = r.get_block(x, y, z)
+    let nst = r.get_block(nx, ny, nz)
+    let new_st = if r.resolver.is_air(st) {
+        st
+    } else if td_is_vine_state(r, st) {
+        let updated = td_vine_update_shape(r, x, y, z, st, dir_val)
+        if updated != st {
+            let _ = r.set_block_with_flags(x, y, z, updated, 2)
+        }
+        updated
+    } else {
+        if r.is_leaf_state(st) {
+            let nd = td_optional_distance_at(r, nst)
+            let i = if nd >= 0 { nd + 1 } else { 8 }
+            let own = td_optional_distance_at(r, st)
+            if i != 1 || own != i {
+                scheduled.push(xb_math.BlockPos.new(x, y, z))
+            }
+            st
+        } else {
+            let updated = if td_wall_state_name(r, st).is_some() {
+                td_wall_update_shape(r, x, y, z, st, dir_val, nst)
+            } else {
+                td_double_plant_update_shape(r, x, y, z, st, dir_val, nst)
+            }
+            if updated != st {
+                let _ = r.set_block_with_flags(x, y, z, updated, 2)
+            }
+            updated
+        }
+    }
+    if !r.resolver.is_air(nst) {
+        if td_is_vine_state(r, nst) {
+            let updated = td_vine_update_shape(r, nx, ny, nz, nst, td_dir_opposite(dir_val))
+            if updated != nst {
+                let _ = r.set_block_with_flags(nx, ny, nz, updated, 2)
+            }
+        } else if r.is_leaf_state(nst) {
+            let sd = td_optional_distance_at(r, new_st)
+            let i = if sd >= 0 { sd + 1 } else { 8 }
+            let own = td_optional_distance_at(r, nst)
+            if i != 1 || own != i {
+                scheduled.push(xb_math.BlockPos.new(nx, ny, nz))
+            }
+        } else {
+            let updated = if td_wall_state_name(r, nst).is_some() {
+                td_wall_update_shape(r, nx, ny, nz, nst, td_dir_opposite(dir_val), new_st)
+            } else {
+                td_double_plant_update_shape(r, nx, ny, nz, nst, td_dir_opposite(dir_val), new_st)
+            }
+            if updated != nst {
+                let _ = r.set_block_with_flags(nx, ny, nz, updated, 2)
+            }
+        }
+    }
+}
+
+/// Runs `VineBlock.updateShape` and collects `LeavesBlock.updateShape` ticks on
+/// exposed faces of filled tree cells in Vanilla axis-cycle order (`N/S`, `D/U`,
+/// `W/E`), scheduling leaf ticks after all faces are processed.
+pub fn td_update_vine_shapes_for_grid(
+    mut r: Region3x3,
+    dist_grid: [u8],
+    min_x: i32,
+    min_y: i32,
+    min_z: i32,
+    sx: u64,
+    sy: u64,
+    sz: u64,
+) {
+    let scheduled: Vec<xb_math.BlockPos> = []
+    // Cycle 0: X, Y, Z -> North (2) / South (3)
+    for x in 0u64..sx {
+        for y in 0u64..sy {
+            let last_full = false
+            for z in 0u64..sz {
+                let idx = (y * sz + z) * sx + x
+                let full = dist_grid[idx] == 254u8
+                if full && !last_full {
+                    td_update_vine_face(mut r, min_x + x.to_i32(), min_y + y.to_i32(), min_z + z.to_i32(), 2, mut scheduled)
+                } else if !full && last_full {
+                    td_update_vine_face(mut r, min_x + x.to_i32(), min_y + y.to_i32(), min_z + (z - 1u64).to_i32(), 3, mut scheduled)
+                }
+                last_full = full
+            }
+            if last_full {
+                td_update_vine_face(mut r, min_x + x.to_i32(), min_y + y.to_i32(), min_z + (sz - 1u64).to_i32(), 3, mut scheduled)
+            }
+        }
+    }
+    // Cycle 1: Z, X, Y -> Down (0) / Up (1)
+    for z in 0u64..sz {
+        for x in 0u64..sx {
+            let last_full = false
+            for y in 0u64..sy {
+                let idx = (y * sz + z) * sx + x
+                let full = dist_grid[idx] == 254u8
+                if full && !last_full {
+                    td_update_vine_face(mut r, min_x + x.to_i32(), min_y + y.to_i32(), min_z + z.to_i32(), 0, mut scheduled)
+                } else if !full && last_full {
+                    td_update_vine_face(mut r, min_x + x.to_i32(), min_y + (y - 1u64).to_i32(), min_z + z.to_i32(), 1, mut scheduled)
+                }
+                last_full = full
+            }
+            if last_full {
+                td_update_vine_face(mut r, min_x + x.to_i32(), min_y + (sy - 1u64).to_i32(), min_z + z.to_i32(), 1, mut scheduled)
+            }
+        }
+    }
+    // Cycle 2: Y, Z, X -> West (4) / East (5)
+    for y in 0u64..sy {
+        for z in 0u64..sz {
+            let last_full = false
+            for x in 0u64..sx {
+                let idx = (y * sz + z) * sx + x
+                let full = dist_grid[idx] == 254u8
+                if full && !last_full {
+                    td_update_vine_face(mut r, min_x + x.to_i32(), min_y + y.to_i32(), min_z + z.to_i32(), 4, mut scheduled)
+                } else if !full && last_full {
+                    td_update_vine_face(mut r, min_x + (x - 1u64).to_i32(), min_y + y.to_i32(), min_z + z.to_i32(), 5, mut scheduled)
+                }
+                last_full = full
+            }
+            if last_full {
+                td_update_vine_face(mut r, min_x + (sx - 1u64).to_i32(), min_y + y.to_i32(), min_z + z.to_i32(), 5, mut scheduled)
+            }
+        }
+    }
+    for i in 0u64..scheduled.len() {
+        let p = scheduled[i]
+        let _ = r.schedule_leaf_tick(p.x, p.y, p.z)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// All 11 Tree Decorators matching Rust `feature/tree/decorators.rs`
+// ---------------------------------------------------------------------------
+
+priv fn td_alter_ground_circle(
+    mut r: Region3x3,
+    state_arena: StateProviderArena,
+    provider_idx: u32,
+    center: xb_math.BlockPos,
+    mut rng: xb_rng.WorldgenRandom,
+    mut decorations: Vec<xb_math.BlockPos>,
+) {
+    loop (xx: i32 = -2) {
+        if xx > 2 { break }
+        loop (zz: i32 = -2) {
+            if zz > 2 { break }
+            let ax = if xx < 0 { -xx } else { xx }
+            let az = if zz < 0 { -zz } else { zz }
+            if ax != 2 || az != 2 {
+                let tx = center.x + xx
+                let tz = center.z + zz
+                let dy: i32 = 2
+                while dy >= -3 {
+                    let ty = center.y + dy
+                    let cur = r.get_block(tx, ty, tz)
+                    if td_is_alter_ground_target(r, cur) {
+                        let ns = state_arena.get_state_with_resolver(provider_idx, r.resolver, mut rng, tx, ty, tz)
+                        if ns != r.resolver.blocks.air {
+                            let _ = r.set_block_with_flags(tx, ty, tz, ns, 19)
+                            decorations.push(xb_math.BlockPos.new(tx, ty, tz))
+                        }
+                        break
+                    }
+                    if !r.resolver.is_air(cur) && dy < 0 {
+                        break
+                    }
+                    dy -= 1
+                }
+            }
+            continue(zz + 1)
+        }
+        continue(xx + 1)
+    }
+}
+
+priv fn td_add_moss_hanger(
+    mut r: Region3x3,
+    x: i32,
+    start_y: i32,
+    z: i32,
+    mut rng: xb_rng.WorldgenRandom,
+    mut decorations: Vec<xb_math.BlockPos>,
+) {
+    let py = start_y
+    while r.is_air(x, py - 1, z) && !(rng.next_float() < 0.5f32) {
+        let body = td_pale_hanging_moss_state(r, false)
+        let _ = r.set_block_with_flags(x, py, z, body, 19)
+        decorations.push(xb_math.BlockPos.new(x, py, z))
+        py -= 1
+    }
+    let tip = td_pale_hanging_moss_state(r, true)
+    let _ = r.set_block_with_flags(x, py, z, tip, 19)
+    decorations.push(xb_math.BlockPos.new(x, py, z))
+}
+
+priv fn td_is_water_or_nearby(r: Region3x3, x: i32, y: i32, z: i32) -> bool {
+    td_is_water_state(r, r.get_block(x, y, z))
+        || td_is_water_state(r, r.get_block(x + 1, y, z))
+        || td_is_water_state(r, r.get_block(x - 1, y, z))
+        || td_is_water_state(r, r.get_block(x, y, z - 1))
+        || td_is_water_state(r, r.get_block(x, y, z + 1))
+}
+
+priv fn td_has_horizontal_shelf_mushroom(r: Region3x3, x: i32, y: i32, z: i32) -> bool {
+    for h in 0i32..4i32 {
+        let (dx, dz) = td_dir_step_xz(h)
+        if td_is_shelf_mushroom_state(r, r.get_block(x + dx, y, z + dz)) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn td_place_shelf_mushroom(
+    mut r: Region3x3,
+    x: i32,
+    y: i32,
+    z: i32,
+    facing_val: i32,
+    mut rng: xb_rng.WorldgenRandom,
+    mut decorations: Vec<xb_math.BlockPos>,
+) {
+    let age = rng.next_int_bounded(2)
+    let st = td_shelf_mushroom_state(r, age, facing_val)
+    let _ = r.set_block_with_flags(x, y, z, st, 19)
+    decorations.push(xb_math.BlockPos.new(x, y, z))
+}
+
+priv fn td_shelf_mushroom_on_standing(
+    mut r: Region3x3,
+    log_pos: xb_math.BlockPos,
+    facing_val: i32,
+    mut rng: xb_rng.WorldgenRandom,
+    mut decorations: Vec<xb_math.BlockPos>,
+) -> bool {
+    let (dx, _, dz) = td_dir_step(facing_val)
+    let mx = log_pos.x + dx
+    let my = log_pos.y
+    let mz = log_pos.z + dz
+    if !r.is_replaceable_state(r.get_block(mx, my, mz)) || td_is_water_or_nearby(r, mx, my, mz) {
+        return false
+    }
+    if td_is_shelf_mushroom_state(r, r.get_block(mx, my - 1, mz)) {
+        return false
+    }
+    td_place_shelf_mushroom(mut r, mx, my, mz, facing_val, mut rng, mut decorations)
+    true
+}
+
+priv fn td_shelf_mushroom_on_fallen(
+    mut r: Region3x3,
+    log_pos: xb_math.BlockPos,
+    facing_val: i32,
+    mut rng: xb_rng.WorldgenRandom,
+    mut decorations: Vec<xb_math.BlockPos>,
+) {
+    let (dx, _, dz) = td_dir_step(facing_val)
+    let mx = log_pos.x + dx
+    let my = log_pos.y
+    let mz = log_pos.z + dz
+    if !r.is_replaceable_state(r.get_block(mx, my, mz)) || td_is_water_or_nearby(r, mx, my, mz) {
+        return
+    }
+    if !td_has_horizontal_shelf_mushroom(r, mx, my, mz) && !td_has_horizontal_shelf_mushroom(r, log_pos.x, log_pos.y, log_pos.z) {
+        td_place_shelf_mushroom(mut r, mx, my, mz, facing_val, mut rng, mut decorations)
+    }
+}
+
+priv fn td_place_beehive_lazy(
+    mut r: Region3x3,
+    probability: f32,
+    logs: [xb_math.BlockPos],
+    raw_leaves: [xb_math.BlockPos],
+    mut sorted_leaves: Vec<xb_math.BlockPos>,
+    mut have_sorted_leaves: bool,
+    mut rng: xb_rng.WorldgenRandom,
+    mut decorations: Vec<xb_math.BlockPos>,
+) {
+    if logs.is_empty() || rng.next_float() >= probability {
+        return
+    }
+    if !have_sorted_leaves && !raw_leaves.is_empty() {
+        sorted_leaves = td_sorted_by_y(raw_leaves)
+        have_sorted_leaves = true
+    }
+    let hive_y = if !sorted_leaves.is_empty() {
+        std.num.max(sorted_leaves[0].y - 1, logs[0].y + 1)
+    } else {
+        std.num.min(logs[0].y + 1 + rng.next_int_bounded(3), logs[logs.len() - 1u64].y)
+    }
+    // SPAWN_DIRECTIONS = [EAST (5), SOUTH (3), WEST (4)]
+    let placements: Vec<xb_math.BlockPos> = []
+    for li in 0u64..logs.len() {
+        let p = logs[li]
+        if p.y == hive_y {
+            placements.push(xb_math.BlockPos.new(p.x + 1, p.y, p.z))
+            placements.push(xb_math.BlockPos.new(p.x, p.y, p.z + 1))
+            placements.push(xb_math.BlockPos.new(p.x - 1, p.y, p.z))
+        }
+    }
+    if placements.is_empty() {
+        return
+    }
+    td_shuffle(mut placements, mut rng)
+    let chosen: Option<xb_math.BlockPos> = .None
+    for pi in 0u64..placements.len() {
+        let cand = placements[pi]
+        if r.is_air(cand.x, cand.y, cand.z) && r.is_air(cand.x, cand.y, cand.z + 1) {
+            chosen = .Some(cand)
+            break
+        }
+    }
+    if chosen is .Some(hp) {
+        let hive = td_bee_nest_south_state(r)
+        let _ = r.set_block_with_flags(hp.x, hp.y, hp.z, hive, 19)
+        decorations.push(hp)
+        let .Some((slot, idx)) = r.generated_entity(hp) else { return }
+        let num_bees = 2 + rng.next_int_bounded(2)
+        let bees = xb_nbt.NbtList.with_capacity(num_bees.to_u64())
+        for _ in 0u64..num_bees.to_u64() {
+            let entity = xb_nbt.NbtCompound.new()
+            entity.put_str("id", "minecraft:bee")
+            let occupant = xb_nbt.NbtCompound.with_capacity(3)
+            occupant.put_compound("entity_data", move entity)
+            occupant.put_int("ticks_in_hive", rng.next_int_bounded(599))
+            occupant.put_int("min_ticks_in_hive", 600)
+            bees.push(.Compound(move occupant))
+        }
+        r.chunks[slot].generated_entities[idx].tag.put_list("bees", move bees)
+    }
+}
+
+/// Applies all MC 26.4.1 tree decorators in exact Vanilla order, returning
+/// `(decorations, has_vine_decorator)` so `updateLeaves` / vine shape updates
+/// match Rust `feature/tree/{mod,decorators}.rs`.
+pub fn td_apply_tree_decorators(
+    mut r: Region3x3,
+    decorators: [TreeDecoratorDef],
+    state_arena: StateProviderArena,
+    raw_logs: [xb_math.BlockPos],
+    raw_leaves: [xb_math.BlockPos],
+    raw_roots: [xb_math.BlockPos],
+    mut rng: xb_rng.WorldgenRandom,
+) -> (Vec<xb_math.BlockPos>, bool) {
+    let empty_pack = FeatureDataPack.empty(r.resolver)
+    td_apply_tree_decorators_core(
+        mut r, decorators, state_arena, raw_logs, raw_leaves, raw_roots,
+        empty_pack, false, 0i64, 0i32, mut rng,
+    )
+}
+
+/// Pack-aware variant that can run nested configured features
+/// (`PaleMossDecorator` placing `minecraft:pale_moss_patch`) with the caller's
+/// worldgen seed and feature recursion depth.
+pub fn td_apply_tree_decorators_with_pack(
+    mut r: Region3x3,
+    decorators: [TreeDecoratorDef],
+    state_arena: StateProviderArena,
+    raw_logs: [xb_math.BlockPos],
+    raw_leaves: [xb_math.BlockPos],
+    raw_roots: [xb_math.BlockPos],
+    pack: FeatureDataPack,
+    mut rng: xb_rng.WorldgenRandom,
+    worldgen_seed: i64,
+    worldgen_depth: i32,
+) -> (Vec<xb_math.BlockPos>, bool) {
+    td_apply_tree_decorators_core(
+        mut r, decorators, state_arena, raw_logs, raw_leaves, raw_roots,
+        pack, true, worldgen_seed, worldgen_depth, mut rng,
+    )
+}
+
+priv fn td_apply_tree_decorators_core(
+    mut r: Region3x3,
+    decorators: [TreeDecoratorDef],
+    state_arena: StateProviderArena,
+    raw_logs: [xb_math.BlockPos],
+    raw_leaves: [xb_math.BlockPos],
+    raw_roots: [xb_math.BlockPos],
+    pack: FeatureDataPack,
+    use_pack_data: bool,
+    worldgen_seed: i64,
+    worldgen_depth: i32,
+    mut rng: xb_rng.WorldgenRandom,
+) -> (Vec<xb_math.BlockPos>, bool) {
+    let decorations: Vec<xb_math.BlockPos> = []
+    if decorators.is_empty() {
+        return (decorations, false)
+    }
+    let eager_leaves = false
+    let has_vines = false
+    for di in 0u64..decorators.len() {
+        let k = decorators[di].kind
+        if k == .LeaveVine || k == .AttachedToLeaves || k == .PaleMoss {
+            eager_leaves = true
+        }
+        if k == .LeaveVine || k == .TrunkVine {
+            has_vines = true
+        }
+    }
+    let logs = td_sorted_by_y(raw_logs)
+    let roots = if raw_roots.is_empty() { [] } else { td_sorted_by_y(raw_roots) }
+    let sorted_leaves: Vec<xb_math.BlockPos> = if eager_leaves { td_sorted_by_y(raw_leaves) } else { [] }
+    let have_sorted_leaves = eager_leaves
+
+    for di in 0u64..decorators.len() {
+        let dec = decorators[di]
+        match dec.kind {
+            .TrunkVine => {
+                for li in 0u64..logs.len() {
+                    let p = logs[li]
+                    if rng.next_int_bounded(3) > 0 && r.is_air(p.x - 1, p.y, p.z) {
+                        td_place_vine(mut r, p.x - 1, p.y, p.z, 5, mut decorations)
+                    }
+                    if rng.next_int_bounded(3) > 0 && r.is_air(p.x + 1, p.y, p.z) {
+                        td_place_vine(mut r, p.x + 1, p.y, p.z, 4, mut decorations)
+                    }
+                    if rng.next_int_bounded(3) > 0 && r.is_air(p.x, p.y, p.z - 1) {
+                        td_place_vine(mut r, p.x, p.y, p.z - 1, 3, mut decorations)
+                    }
+                    if rng.next_int_bounded(3) > 0 && r.is_air(p.x, p.y, p.z + 1) {
+                        td_place_vine(mut r, p.x, p.y, p.z + 1, 2, mut decorations)
+                    }
+                }
+            },
+            .LeaveVine => {
+                for li in 0u64..sorted_leaves.len() {
+                    let p = sorted_leaves[li]
+                    if rng.next_float() < dec.probability && r.is_air(p.x - 1, p.y, p.z) {
+                        td_add_hanging_vine(mut r, p.x - 1, p.y, p.z, 5, mut decorations)
+                    }
+                    if rng.next_float() < dec.probability && r.is_air(p.x + 1, p.y, p.z) {
+                        td_add_hanging_vine(mut r, p.x + 1, p.y, p.z, 4, mut decorations)
+                    }
+                    if rng.next_float() < dec.probability && r.is_air(p.x, p.y, p.z - 1) {
+                        td_add_hanging_vine(mut r, p.x, p.y, p.z - 1, 3, mut decorations)
+                    }
+                    if rng.next_float() < dec.probability && r.is_air(p.x, p.y, p.z + 1) {
+                        td_add_hanging_vine(mut r, p.x, p.y, p.z + 1, 2, mut decorations)
+                    }
+                }
+            },
+            .Cocoa => {
+                if rng.next_float() < dec.probability && !logs.is_empty() {
+                    let tree_y = logs[0].y
+                    for li in 0u64..logs.len() {
+                        let p = logs[li]
+                        if p.y - tree_y > 2 {
+                            continue
+                        }
+                        for h in 0i32..4i32 {
+                            if rng.next_float() <= 0.25f32 {
+                                let dir_val = td_horiz_to_val(h)
+                                let opp = td_dir_opposite(dir_val)
+                                let (odx, _, odz) = td_dir_step(opp)
+                                let cx = p.x + odx
+                                let cz = p.z + odz
+                                if r.is_air(cx, p.y, cz) {
+                                    let age = rng.next_int_bounded(3)
+                                    let st = td_cocoa_state(r, age, dir_val)
+                                    let _ = r.set_block_with_flags(cx, p.y, cz, st, 19)
+                                    decorations.push(xb_math.BlockPos.new(cx, p.y, cz))
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            .Beehive => {
+                td_place_beehive_lazy(
+                    mut r,
+                    dec.probability,
+                    logs,
+                    raw_leaves,
+                    mut sorted_leaves,
+                    mut have_sorted_leaves,
+                    mut rng,
+                    mut decorations,
+                )
+            },
+            .CreakingHeart => {
+                if !logs.is_empty() && rng.next_float() < dec.probability {
+                    let placements = logs.slice(0u64, logs.len())
+                    td_shuffle(mut placements, mut rng)
+                    for pi in 0u64..placements.len() {
+                        let cand = placements[pi]
+                        let all_logs = true
+                        for d in 0i32..6i32 {
+                            let (dx, dy, dz) = td_dir_step(d)
+                            if !td_is_log_state(r, r.get_block(cand.x + dx, cand.y + dy, cand.z + dz)) {
+                                all_logs = false
+                                break
+                            }
+                        }
+                        if all_logs {
+                            let heart = td_creaking_heart_state(r)
+                            let _ = r.set_block_with_flags(cand.x, cand.y, cand.z, heart, 19)
+                            decorations.push(cand)
+                            break
+                        }
+                    }
+                }
+            },
+            .AlterGround => {
+                let positions = td_lowest_trunk_or_root(logs, roots)
+                if !positions.is_empty() {
+                    let min_y = positions[0].y
+                    for pi in 0u64..positions.len() {
+                        let pos = positions[pi]
+                        if pos.y != min_y {
+                            continue
+                        }
+                        td_alter_ground_circle(mut r, state_arena, dec.provider_idx, xb_math.BlockPos.new(pos.x - 1, pos.y, pos.z - 1), mut rng, mut decorations)
+                        td_alter_ground_circle(mut r, state_arena, dec.provider_idx, xb_math.BlockPos.new(pos.x + 2, pos.y, pos.z - 1), mut rng, mut decorations)
+                        td_alter_ground_circle(mut r, state_arena, dec.provider_idx, xb_math.BlockPos.new(pos.x - 1, pos.y, pos.z + 2), mut rng, mut decorations)
+                        td_alter_ground_circle(mut r, state_arena, dec.provider_idx, xb_math.BlockPos.new(pos.x + 2, pos.y, pos.z + 2), mut rng, mut decorations)
+                        for _ in 0u64..5u64 {
+                            let placement = rng.next_int_bounded(64)
+                            let xx = placement % 8
+                            let zz = placement / 8
+                            if xx == 0 || xx == 7 || zz == 0 || zz == 7 {
+                                td_alter_ground_circle(mut r, state_arena, dec.provider_idx, xb_math.BlockPos.new(pos.x - 3 + xx, pos.y, pos.z - 3 + zz), mut rng, mut decorations)
+                            }
+                        }
+                    }
+                }
+            },
+            .PlaceOnGround => {
+                let positions = td_lowest_trunk_or_root(logs, roots)
+                if !positions.is_empty() {
+                    let (tries, radius, height) = tg_place_on_ground_params(dec)
+                    let (bb_min_x, bb_max_x, bb_min_y, bb_max_y, bb_min_z, bb_max_z) =
+                        tg_ground_bbox(positions, radius, height)
+                    for _ in 0u64..tries {
+                        let px = td_next_int_between(mut rng, bb_min_x, bb_max_x)
+                        let py = td_next_int_between(mut rng, bb_min_y, bb_max_y)
+                        let pz = td_next_int_between(mut rng, bb_min_z, bb_max_z)
+                        if tg_place_on_ground_can_place(r, px, py, pz) {
+                            let ns = state_arena.get_state_with_resolver(dec.provider_idx, r.resolver, mut rng, px, py + 1, pz)
+                            if ns != r.resolver.blocks.air {
+                                let _ = r.set_block_with_flags(px, py + 1, pz, ns, 19)
+                                decorations.push(xb_math.BlockPos.new(px, py + 1, pz))
+                            }
+                        }
+                    }
+                }
+            },
+            .AttachedToLeaves => {
+                let (ex_xz, ex_y, req_empty, use_dec_dirs) = tg_attached_to_leaves_params(dec)
+                let shuffled = sorted_leaves.slice(0u64, sorted_leaves.len())
+                td_shuffle(mut shuffled, mut rng)
+                let blacklist: Vec<xb_math.BlockPos> = []
+                for li in 0u64..shuffled.len() {
+                    let leaf_pos = shuffled[li]
+                    let dir_opt = tg_pick_decorator_dir(dec, use_dec_dirs, false, mut rng)
+                    let .Some(dir_val) = dir_opt else { break }
+                    let (ddx, ddy, ddz) = td_dir_step(dir_val)
+                    let px = leaf_pos.x + ddx
+                    let py = leaf_pos.y + ddy
+                    let pz = leaf_pos.z + ddz
+                    let ppos = xb_math.BlockPos.new(px, py, pz)
+                    if blacklist.contains(ppos) || !(rng.next_float() < dec.probability) {
+                        continue
+                    }
+                    let has_empty = true
+                    let step: i32 = 1
+                    while step <= req_empty {
+                        if !r.is_air(leaf_pos.x + ddx * step, leaf_pos.y + ddy * step, leaf_pos.z + ddz * step) {
+                            has_empty = false
+                            break
+                        }
+                        step += 1
+                    }
+                    if !has_empty {
+                        continue
+                    }
+                    let cells = td_between_closed(
+                        xb_math.BlockPos.new(px - ex_xz, py - ex_y, pz - ex_xz),
+                        xb_math.BlockPos.new(px + ex_xz, py + ex_y, pz + ex_xz),
+                    )
+                    for ci in 0u64..cells.len() {
+                        blacklist.push(cells[ci])
+                    }
+                    let ns = state_arena.get_state_with_resolver(dec.provider_idx, r.resolver, mut rng, px, py, pz)
+                    if ns != r.resolver.blocks.air {
+                        let _ = r.set_block_with_flags(px, py, pz, ns, 19)
+                        decorations.push(ppos)
+                    }
+                }
+            },
+            .AttachedToLogs => {
+                let use_dec_dirs = dec.has_extra_fields || dec.dir_count > 0u8
+                let shuffled = logs.slice(0u64, logs.len())
+                td_shuffle(mut shuffled, mut rng)
+                for li in 0u64..shuffled.len() {
+                    let log_pos = shuffled[li]
+                    let dir_opt = tg_pick_decorator_dir(dec, use_dec_dirs, true, mut rng)
+                    let .Some(dir_val) = dir_opt else { break }
+                    let (dx, dy, dz) = td_dir_step(dir_val)
+                    let px = log_pos.x + dx
+                    let py = log_pos.y + dy
+                    let pz = log_pos.z + dz
+                    if rng.next_float() <= dec.probability && r.is_air(px, py, pz) {
+                        let ns = state_arena.get_state_with_resolver(dec.provider_idx, r.resolver, mut rng, px, py, pz)
+                        if ns != r.resolver.blocks.air {
+                            let _ = r.set_block_with_flags(px, py, pz, ns, 19)
+                            decorations.push(xb_math.BlockPos.new(px, py, pz))
+                        }
+                    }
+                }
+            },
+            .ShelfMushroom => {
+                if rng.next_float() < dec.probability && !logs.is_empty() {
+                    let fallen = logs[0].y == logs[logs.len() - 1u64].y
+                    if fallen {
+                        let axis_x = logs[0].x != logs[logs.len() - 1u64].x
+                        let d0 = if axis_x { 2 } else { 5 }
+                        let d1 = if axis_x { 3 } else { 4 }
+                        for li in 0u64..logs.len() {
+                            let p = logs[li]
+                            if !(rng.next_float() > 0.25f32) {
+                                td_shelf_mushroom_on_fallen(mut r, p, d0, mut rng, mut decorations)
+                            }
+                            if !(rng.next_float() > 0.25f32) {
+                                td_shelf_mushroom_on_fallen(mut r, p, d1, mut rng, mut decorations)
+                            }
+                        }
+                    } else {
+                        let first = td_horiz_to_val(rng.next_int_bounded(4))
+                        let second = td_dir_clockwise(first)
+                        let base_y = logs[0].y
+                        for li in 0u64..logs.len() {
+                            let p = logs[li]
+                            let dy = p.y - base_y
+                            if dy < 1 || dy > 4 {
+                                continue
+                            }
+                            if !(rng.next_float() > 0.25f32)
+                                && td_shelf_mushroom_on_standing(mut r, p, first, mut rng, mut decorations) {
+                                continue
+                            }
+                            if !(rng.next_float() > 0.25f32) {
+                                let _ = td_shelf_mushroom_on_standing(mut r, p, second, mut rng, mut decorations)
+                            }
+                        }
+                    }
+                }
+            },
+            .PaleMoss => {
+                let shuffled = logs.slice(0u64, logs.len())
+                td_shuffle(mut shuffled, mut rng)
+                if !shuffled.is_empty() {
+                    let origin = shuffled[0]
+                    for li in 1u64..shuffled.len() {
+                        let q = shuffled[li]
+                        if q.y < origin.y {
+                            origin = q
+                        }
+                    }
+                    let (ground_prob, trunk_prob, leaves_prob) = tg_pale_moss_probs(dec)
+                    // `PaleMossDecorator.place`: the ground roll is consumed even
+                    // when the configured patch is unavailable, then
+                    // `minecraft:pale_moss_patch` is placed as a configured
+                    // feature at `origin.above(1)` (no placed chain).
+                    let ground_roll = rng.next_float() < ground_prob
+                    if ground_roll && use_pack_data {
+                        if pack.configured_id_to_idx.lookup("minecraft:pale_moss_patch") is .Some(patch_idx) {
+                            let patch_origin = xb_math.BlockPos.new(origin.x, origin.y + 1, origin.z)
+                            let _ = execute_configured_feature(
+                                pack, patch_idx, mut r, patch_origin, mut rng,
+                                worldgen_seed, worldgen_depth + 1,
+                            )
+                        }
+                    }
+                    for li in 0u64..logs.len() {
+                        if rng.next_float() < trunk_prob {
+                            let p = logs[li]
+                            if r.is_air(p.x, p.y - 1, p.z) {
+                                td_add_moss_hanger(mut r, p.x, p.y - 1, p.z, mut rng, mut decorations)
+                            }
+                        }
+                    }
+                    for li in 0u64..sorted_leaves.len() {
+                        if rng.next_float() < leaves_prob {
+                            let p = sorted_leaves[li]
+                            if r.is_air(p.x, p.y - 1, p.z) {
+                                td_add_moss_hanger(mut r, p.x, p.y - 1, p.z, mut rng, mut decorations)
+                            }
+                        }
+                    }
+                }
+            },
+        }
+    }
+    (decorations, has_vines)
+}
+
+// ---------------------------------------------------------------------------
+// `TreeFeature.updateLeaves` (exact 7-bucket shortest-path distance BFS)
+// ---------------------------------------------------------------------------
+
+priv fn td_expand_bounds(
+    pts: [xb_math.BlockPos],
+    mut has_any: bool,
+    mut min_x: i32,
+    mut max_x: i32,
+    mut min_y: i32,
+    mut max_y: i32,
+    mut min_z: i32,
+    mut max_z: i32,
+) {
+    for i in 0u64..pts.len() {
+        let p = pts[i]
+        if !has_any {
+            has_any = true
+            min_x = p.x
+            max_x = p.x
+            min_y = p.y
+            max_y = p.y
+            min_z = p.z
+            max_z = p.z
+        } else {
+            if p.x < min_x { min_x = p.x }
+            if p.x > max_x { max_x = p.x }
+            if p.y < min_y { min_y = p.y }
+            if p.y > max_y { max_y = p.y }
+            if p.z < min_z { min_z = p.z }
+            if p.z > max_z { max_z = p.z }
+        }
+    }
+
+}
+
+priv struct TdJavaPosSet {
+    capacity: u64,
+    threshold: u64,
+    heads: Vec<u32>,
+    tails: Vec<u32>,
+    alt_heads: Vec<u32>,
+    alt_tails: Vec<u32>,
+    entries_pos: Vec<xb_math.BlockPos>,
+    entries_next: Vec<u32>,
+    len: u64,
+    min_nonempty: u64,
+}
+
+priv fn td_jps_new() -> TdJavaPosSet {
+    TdJavaPosSet {
+        capacity: 16u64,
+        threshold: 12u64,
+        heads: Vec.filled(16u64, TD_NIL),
+        tails: Vec.filled(16u64, TD_NIL),
+        alt_heads: [],
+        alt_tails: [],
+        entries_pos: [],
+        entries_next: [],
+        len: 0u64,
+        min_nonempty: 16u64,
+    }
+}
+
+@overflow(wrap)
+priv fn td_jps_bucket_of(pos: xb_math.BlockPos, capacity: u64) -> u64 {
+    let spread = td_spread_hash(td_vec3i_hash(pos))
+    spread.cast_unsigned().to_u64() & (capacity - 1u64)
+}
+
+priv fn td_jps_resize(mut s: TdJavaPosSet) {
+    let old_cap = s.capacity
+    let new_cap = old_cap * 2u64
+    s.alt_heads.clear()
+    s.alt_tails.clear()
+    for _ in 0u64..new_cap {
+        s.alt_heads.push(TD_NIL)
+        s.alt_tails.push(TD_NIL)
+    }
+    let min_ne = new_cap
+    for b in s.min_nonempty..old_cap {
+        let cur = s.heads[b]
+        while cur != TD_NIL {
+            let cu = cur.to_u64()
+            let pos = s.entries_pos[cu]
+            let next = s.entries_next[cu]
+            s.entries_next[cu] = TD_NIL
+            let nb = td_jps_bucket_of(pos, new_cap)
+            if nb < min_ne {
+                min_ne = nb
+            }
+            if s.alt_heads[nb] == TD_NIL {
+                s.alt_heads[nb] = cur
+                s.alt_tails[nb] = cur
+            } else {
+                let tail = s.alt_tails[nb].to_u64()
+                s.entries_next[tail] = cur
+                s.alt_tails[nb] = cur
+            }
+            cur = next
+        }
+    }
+    let new_h = std.mem.take(mut s.alt_heads)
+    let old_h = std.mem.replace(mut s.heads, move new_h)
+    s.alt_heads = move old_h
+    let new_t = std.mem.take(mut s.alt_tails)
+    let old_t = std.mem.replace(mut s.tails, move new_t)
+    s.alt_tails = move old_t
+    s.capacity = new_cap
+    s.threshold = new_cap - new_cap / 4u64
+    s.min_nonempty = min_ne
+}
+
+priv fn td_jps_add(mut s: TdJavaPosSet, pos: xb_math.BlockPos) {
+    let bucket = td_jps_bucket_of(pos, s.capacity)
+    let cur = s.heads[bucket]
+    while cur != TD_NIL {
+        let cu = cur.to_u64()
+        if s.entries_pos[cu] == pos {
+            return
+        }
+        cur = s.entries_next[cu]
+    }
+    let idx = s.entries_pos.len().to_u32()
+    s.entries_pos.push(pos)
+    s.entries_next.push(TD_NIL)
+    if s.heads[bucket] == TD_NIL {
+        s.heads[bucket] = idx
+        s.tails[bucket] = idx
+    } else {
+        let tail = s.tails[bucket].to_u64()
+        s.entries_next[tail] = idx
+        s.tails[bucket] = idx
+    }
+    if bucket < s.min_nonempty {
+        s.min_nonempty = bucket
+    }
+    s.len += 1u64
+    if s.len > s.threshold {
+        td_jps_resize(mut s)
+    }
+}
+
+priv fn td_jps_remove_first(mut s: TdJavaPosSet) -> Option<xb_math.BlockPos> {
+    if s.len == 0u64 {
+        return .None
+    }
+    for bucket in s.min_nonempty..s.capacity {
+        let h = s.heads[bucket]
+        if h != TD_NIL {
+            let hu = h.to_u64()
+            let item = s.entries_pos[hu]
+            let next = s.entries_next[hu]
+            s.heads[bucket] = next
+            if next == TD_NIL {
+                s.tails[bucket] = TD_NIL
+            }
+            s.len -= 1u64
+            s.min_nonempty = if s.len == 0u64 {
+                s.capacity
+            } else if next == TD_NIL {
+                bucket + 1u64
+            } else {
+                bucket
+            }
+            return .Some(item)
+        }
+    }
+    .None
+}
+
+/// Vanilla `TreeFeature.updateLeaves`: exact shortest-path `distance=1..=6`
+/// propagation inside the encapsulating bounding box of `roots`, `logs`,
+/// `leaves`, and `decorations` (handling overlapping trees cleanly), followed
+/// by `VineBlock.updateShape` on exposed faces when vine decorators ran.
+/// Matches `JavaPosSet` bucket pop order and Vanilla's in-loop mutation of
+/// `smallest` (`TreeFeature.updateLeaves` / Rust `feature/tree/mod.rs`).
+pub fn td_update_tree_leaves(
+    mut r: Region3x3,
+    logs: [xb_math.BlockPos],
+    leaves: [xb_math.BlockPos],
+    decorations: [xb_math.BlockPos],
+    roots: [xb_math.BlockPos],
+    update_vines: bool,
+) {
+    let has_b = false
+    let min_x = 0
+    let max_x = 0
+    let min_y = 0
+    let max_y = 0
+    let min_z = 0
+    let max_z = 0
+    td_expand_bounds(roots, mut has_b, mut min_x, mut max_x, mut min_y, mut max_y, mut min_z, mut max_z)
+    td_expand_bounds(logs, mut has_b, mut min_x, mut max_x, mut min_y, mut max_y, mut min_z, mut max_z)
+    td_expand_bounds(leaves, mut has_b, mut min_x, mut max_x, mut min_y, mut max_y, mut min_z, mut max_z)
+    td_expand_bounds(decorations, mut has_b, mut min_x, mut max_x, mut min_y, mut max_y, mut min_z, mut max_z)
+    let (bx0, bx1, by0, by1, bz0, bz1) = (min_x, max_x, min_y, max_y, min_z, max_z)
+    if !has_b {
+        return
+    }
+    let sx = (bx1 - bx0 + 1).to_u64()
+    let sy = (by1 - by0 + 1).to_u64()
+    let sz = (bz1 - bz0 + 1).to_u64()
+    let vol = sx * sy * sz
+    if vol == 0u64 || vol > 65536u64 {
+        return
+    }
+    // 255 = unvisited/empty in shape, 254 = finalized/filled in shape.
+    let dist_grid: Vec<u8> = Vec.filled(vol, 255u8)
+    for i in 0u64..decorations.len() {
+        let p = decorations[i]
+        let idx = ((p.y - by0).to_u64() * sz + (p.z - bz0).to_u64()) * sx + (p.x - bx0).to_u64()
+        dist_grid[idx] = 254u8
+    }
+    for i in 0u64..roots.len() {
+        let p = roots[i]
+        let idx = ((p.y - by0).to_u64() * sz + (p.z - bz0).to_u64()) * sx + (p.x - bx0).to_u64()
+        dist_grid[idx] = 254u8
+    }
+
+    let b0 = td_jps_new()
+    let b1 = td_jps_new()
+    let b2 = td_jps_new()
+    let b3 = td_jps_new()
+    let b4 = td_jps_new()
+    let b5 = td_jps_new()
+    let b6 = td_jps_new()
+
+    let log_order = td_hash_set_order(logs)
+    for i in 0u64..log_order.len() {
+        td_jps_add(mut b0, log_order[i])
+    }
+
+    let dxs: [i32; 6] = [0, 0, 0, 0, -1, 1]
+    let dys: [i32; 6] = [-1, 1, 0, 0, 0, 0]
+    let dzs: [i32; 6] = [0, 0, -1, 1, 0, 0]
+
+    let smallest: i32 = 0
+    while smallest < 7 {
+        let popped = match smallest {
+            0 => td_jps_remove_first(mut b0),
+            1 => td_jps_remove_first(mut b1),
+            2 => td_jps_remove_first(mut b2),
+            3 => td_jps_remove_first(mut b3),
+            4 => td_jps_remove_first(mut b4),
+            5 => td_jps_remove_first(mut b5),
+            _ => td_jps_remove_first(mut b6),
+        }
+        let .Some(p) = popped else {
+            smallest += 1
+            continue
+        }
+        if p.x < bx0 || p.x > bx1 || p.y < by0 || p.y > by1 || p.z < bz0 || p.z > bz1 {
+            continue
+        }
+        let idx = ((p.y - by0).to_u64() * sz + (p.z - bz0).to_u64()) * sx + (p.x - bx0).to_u64()
+        if smallest != 0 {
+            if dist_grid[idx] == 254u8 {
+                continue
+            }
+            let st = r.get_block(p.x, p.y, p.z)
+            if r.is_leaf_state(st) {
+                let updated = td_leaf_with_distance(r, st, smallest)
+                if updated != st {
+                    let _ = r.set_block_with_flags(p.x, p.y, p.z, updated, 19)
+                }
+            }
+        }
+        dist_grid[idx] = 254u8
+        for dir in 0u64..6u64 {
+            let nx = p.x + dxs[dir]
+            let ny = p.y + dys[dir]
+            let nz = p.z + dzs[dir]
+            if nx < bx0 || nx > bx1 || ny < by0 || ny > by1 || nz < bz0 || nz > bz1 {
+                continue
+            }
+            let nidx = ((ny - by0).to_u64() * sz + (nz - bz0).to_u64()) * sx + (nx - bx0).to_u64()
+            if dist_grid[nidx] != 254u8 {
+                let nst = r.get_block(nx, ny, nz)
+                let opt_d = td_optional_distance_at(r, nst)
+                if opt_d >= 0 {
+                    // Intentionally use live `smallest` (not a saved pop distance)
+                    // to match Vanilla `TreeFeature.updateLeaves` and Rust `mod.rs`.
+                    let new_d = std.num.min(opt_d, smallest + 1)
+                    if new_d < 7 {
+                        let np = xb_math.BlockPos.new(nx, ny, nz)
+                        match new_d {
+                            0 => td_jps_add(mut b0, np),
+                            1 => td_jps_add(mut b1, np),
+                            2 => td_jps_add(mut b2, np),
+                            3 => td_jps_add(mut b3, np),
+                            4 => td_jps_add(mut b4, np),
+                            5 => td_jps_add(mut b5, np),
+                            _ => td_jps_add(mut b6, np),
+                        }
+                        if new_d < smallest {
+                            smallest = new_d
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if update_vines || r.resolver.registry.is_some() {
+        td_update_vine_shapes_for_grid(mut r, dist_grid, bx0, by0, bz0, sx, sy, sz)
+    }
+}

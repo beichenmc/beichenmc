@@ -1,0 +1,57 @@
+/// Regression tests ensuring unified permission fallback honors live op level >= 2,
+/// rejects stale mirrors and cached session op levels, and preserves UUID isolation.
+namespace xb_server
+
+test "check_plugin_permission_unified honors live op >= 2 and ignores stale mirrors or mismatched UUIDs" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_plugins.HotLoader.Noop, xb_net.NetTransport.Loopback(hub_lay) } {
+        let srv = ac_test_server("/admin_perm_live", 1766620800i64, .None)
+
+        // Legacy mirror applies only before access_ensure_loaded has run.
+        let _ = srv.ops.insert("Legacy")
+        let (leg_ok, leg_src) = check_plugin_permission_unified(mut srv, 0u64, "Legacy", "", "admin.panel")
+        assert leg_ok && leg_src == "op"
+
+        let (low_conn, low_u) = op_test_attach_player(mut srv, hub, "127.0.0.1:43501", "LowOp", 41, 0u8)
+        let (mod_conn, mod_u) = op_test_attach_player(mut srv, hub, "127.0.0.1:43502", "ModOp", 42, 0u8)
+        let (adm_conn, adm_u) = op_test_attach_player(mut srv, hub, "127.0.0.1:43503", "AdmOp", 43, 4u8)
+        let low_id = low_u.to_dashed_str()
+        let mod_id = mod_u.to_dashed_str()
+        let adm_id = adm_u.to_dashed_str()
+
+        // Level-1 op is mirrored into srv.ops but must not pass the op >= 2 fallback.
+        assert access_op_add(mut srv, low_id.clone(), "LowOp", 1u8)
+        assert srv.ops.contains("LowOp")
+        let (low_ok, low_src) = check_plugin_permission_unified(mut srv, low_conn.raw, "LowOp", low_id, "admin.panel")
+        assert !low_ok && low_src == "default"
+
+        // Live op-2 entry grants even when the cached session op_level is still 0.
+        assert access_op_add(mut srv, mod_id.clone(), "ModOp", 2u8)
+        let (mod_ok, mod_src) = check_plugin_permission_unified(mut srv, mod_conn.raw, "ModOp", mod_id, "admin.panel")
+        assert mod_ok && mod_src == "op"
+
+        // Stale legacy mirror entry after access load must not grant a non-op offline lookup.
+        let (leg_after, leg_after_src) = check_plugin_permission_unified(mut srv, 0u64, "Legacy", "", "admin.panel")
+        assert !leg_after && leg_after_src == "default"
+
+        // Deopped player must fail even if cached session op_level and srv.ops are stale.
+        let _ = srv.ops.insert("AdmOp")
+        let (adm_stale_ok, adm_stale_src) = check_plugin_permission_unified(mut srv, adm_conn.raw, "AdmOp", adm_id, "admin.panel")
+        assert !adm_stale_ok && adm_stale_src == "default"
+
+        // Explicit mismatched UUID must never inherit an online operator's op level.
+        let other_u = "11111111-2222-3333-4444-555555555555"
+        let (mm_ok, mm_src) = check_plugin_permission_unified(mut srv, mod_conn.raw, "ModOp", other_u, "admin.panel")
+        assert !mm_ok && mm_src == "default"
+
+        // Explicit plugin denial still overrides live op-2.
+        apply_plugin_actions(mut srv, [
+            .SetPermissionNode { subject: "ModOp", node: "admin.panel", allowed: false },
+        ])
+        let (den_ok, den_src) = check_plugin_permission_unified(mut srv, mod_conn.raw, "ModOp", mod_id, "admin.panel")
+        assert !den_ok && den_src == "plugin"
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}

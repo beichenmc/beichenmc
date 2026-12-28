@@ -29,6 +29,13 @@ pub struct PlayerProfile {
     pub forwarded_addr: str,
 }
 
+priv fn is_player_name_byte(b: u8) -> bool {
+    let is_alpha = (b >= 97u8 && b <= 122u8) || (b >= 65u8 && b <= 90u8)
+    let is_digit = b >= 48u8 && b <= 57u8
+    let is_under = b == 95u8
+    is_alpha || is_digit || is_under
+}
+
 /// Validates a Minecraft username (`1..=16` ASCII alphanumeric or `_` characters),
 /// matching `beichen-net`'s `valid_player_name`.
 pub fn valid_player_name(name: str) -> bool {
@@ -37,15 +44,43 @@ pub fn valid_player_name(name: str) -> bool {
         return false
     }
     for i in 0..n {
-        let b = name.byte(i)
-        let is_alpha = (b >= 97u8 && b <= 122u8) || (b >= 65u8 && b <= 90u8)
-        let is_digit = b >= 48u8 && b <= 57u8
-        let is_under = b == 95u8
-        if !is_alpha && !is_digit && !is_under {
+        if !is_player_name_byte(name.byte(i)) {
             return false
         }
     }
     true
+}
+
+/// Matches the Floodgate XUID-shaped UUID layout (upper 64 bits zero, lower 64 bits nonzero).
+priv fn is_floodgate_xuid_uuid(uuid: Uuid) -> bool {
+    uuid.hi == 0u64 && uuid.lo != 0u64
+}
+
+/// Validates a default dot-prefixed forwarded name: leading `.` followed by `1..=15`
+/// ASCII alphanumeric or `_` bytes (total `2..=16` bytes, no extra separators or controls).
+priv fn valid_dot_prefixed_player_name(name: str) -> bool {
+    let n = name.len()
+    if n < 2 || n > 16 {
+        return false
+    }
+    if name.byte(0u64) != 46u8 {
+        return false
+    }
+    for i in 1u64..n {
+        if !is_player_name_byte(name.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+/// Accepts ordinary Java player names unchanged, and permits a dot-prefixed name only when
+/// paired with a nonzero XUID-shaped UUID after the caller has verified the HMAC signature.
+priv fn valid_forwarded_player_name(name: str, uuid: Uuid) -> bool {
+    if valid_player_name(name) {
+        return true
+    }
+    is_floodgate_xuid_uuid(uuid) && valid_dot_prefixed_player_name(name)
 }
 
 /// Constant-time 32-byte equality comparison.
@@ -67,6 +102,8 @@ pub fn hmac_sha256(secret: [u8], data: [u8]) -> [u8; 32] {
 /// Verifies the HMAC-SHA256 signature and parses a Velocity Modern Forwarding (v1..v4) payload.
 /// Keeps at most `MAX_PROFILE_PROPERTIES` (16) properties on the wire profile while allowing
 /// up to 64 inside the signed payload (matching Velocity/Paper behavior).
+/// After signature verification, also accepts a default dot-prefixed name (`1..=15` ASCII
+/// alphanumeric/`_` bytes after `.`) only when paired with a nonzero XUID-shaped UUID.
 pub fn verify_modern_forwarding(secret: [u8], payload: [u8]) -> PlayerProfile fails { ProtoError } {
     if secret.len() == 0 || payload.len() < 32 || payload.len() > MAX_FORWARDING_DATA_LEN + 64 {
         fail .InvalidForwarding
@@ -90,7 +127,7 @@ pub fn verify_modern_forwarding(secret: [u8], payload: [u8]) -> PlayerProfile fa
     let forwarded_addr = r.read_str(DEFAULT_MAX_STRING_UNITS)?
     let uuid = r.read_uuid()?
     let username = r.read_str(DEFAULT_MAX_STRING_UNITS)?
-    if !valid_player_name(username) {
+    if !valid_forwarded_player_name(username, uuid) {
         fail .InvalidForwarding
     }
     let count = r.read_varint()?

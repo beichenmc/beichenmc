@@ -1,0 +1,413 @@
+/// Post-commit gameplay observation exchange and noncancellable committed event dispatch.
+namespace xb_plugins
+
+/// Host-normalized post-commit gameplay event payload.
+pub struct CommittedEvent {
+    pub kind: u32,
+    pub world_name: str,
+    pub entity_id: u64,
+    pub entity_kind: str = "",
+    pub text: str = "",
+    pub count: i64 = 0i64,
+    pub tags: str = "",
+    pub x: f64 = 0.0,
+    pub y: f64 = 0.0,
+    pub z: f64 = 0.0,
+    pub target_id: u64 = 0u64,
+    pub target_name: str = "",
+    pub amount: f64 = 0.0,
+    pub damage_absorbed: f32 = 0.0f32,
+    pub post_hit_hp: f32 = 0.0f32,
+    pub custom_item_id: str = "",
+    pub projectile_shooter: i32 = 0i32,
+    pub projectile_target: i32 = 0i32,
+    pub removal_cause: str = "",
+    pub event_entity: i32 = 0i32,
+}
+
+/// Returns the number of loaded plugin slots eligible for observation polling.
+pub fn HotPluginManager.observer_slots(mgr: HotPluginManager) -> u64 {
+    mgr.entries.len()
+}
+
+/// Swaps `batch` with slot `index`'s `ctx.observations` under `std.hot.with_box_mut`.
+/// Returns `false` without swapping when `index` is out of range, the slot is
+/// quarantined, or both `batch` and `ctx.observations` have empty watch lists.
+pub fn HotPluginManager.exchange_observations(
+    mut mgr: HotPluginManager,
+    index: u64,
+    monotonic_ms: i64,
+    mut batch: xb_api.GameplayObservations,
+) -> bool {
+    if index >= mgr.entries.len() || mgr.entries[index].quarantined {
+        return false
+    }
+    let ctx_handle = mgr.entries[index].ctx_handle
+    let batch_empty = batch.players.is_empty() && batch.blocks.is_empty() && batch.entities.is_empty() && !batch.observe_damage
+    std.hot.with_box_mut<xb_api.HotPluginContext, bool>(ctx_handle) { mut ctx =>
+        if batch_empty { ctx.monotonic_ms = monotonic_ms }
+        if batch_empty
+            && ctx.observations.players.is_empty()
+            && ctx.observations.blocks.is_empty()
+            && ctx.observations.entities.is_empty()
+            && !ctx.observations.observe_damage
+        {
+            false
+        } else {
+            let prev = std.mem.replace(mut ctx.observations, xb_api.GameplayObservations.new())
+            let next = std.mem.replace(mut batch, move prev)
+            ctx.observations = move next
+            true
+        }
+    }
+}
+
+priv fn player_list_contains(players: [xb_api.ObservedPlayer], actor_id: u64) -> bool {
+    for i in 0..players.len() {
+        if players[i].id == actor_id {
+            return true
+        }
+    }
+    false
+}
+
+priv fn observer_watches_world(
+    players: [xb_api.ObservedPlayer],
+    entities: [xb_api.ObservedEntity],
+    world_name: str,
+) -> bool {
+    if world_name.is_empty() {
+        return true
+    }
+    for i in 0..players.len() {
+        if players[i].world.is_empty() || players[i].world == world_name {
+            return true
+        }
+    }
+    for i in 0..entities.len() {
+        if entities[i].world.is_empty() || entities[i].world == world_name {
+            return true
+        }
+    }
+    false
+}
+
+/// Dispatches a noncancellable post-commit gameplay event (`HOT_EVENT_ITEM_PICKUP`,
+/// `HOT_EVENT_TRADE_COMPLETE`, `HOT_EVENT_MOB_DEATH`, `HOT_EVENT_PLAYER_DAMAGE_COMMITTED`,
+/// `HOT_EVENT_PROJECTILE_HIT`, `HOT_EVENT_PLAYER_DAMAGE_ALLOWED`, or
+/// `HOT_EVENT_ITEM_CONSUME_COMMITTED`) to subscribed, non-quarantined plugin slots.
+/// Pickup, trade, and consume-committed require the exact `actor.actor_id` in
+/// `ctx.observations.players`; mob death and projectile hit deliver to any slot with
+/// nonempty `ctx.observations.players` (including uncredited `actor.actor_id == 0`);
+/// player damage committed and allowed deliver per `ctx.observations.observe_damage`
+/// independent of player watches (`ALLOWED` includes zero-loss full-shield blocks).
+pub fn HotPluginManager.dispatch_committed_event(
+    mut mgr: HotPluginManager,
+    tick: u64,
+    players_online: u64,
+    actor: HotActorMeta,
+    ev: CommittedEvent,
+    mut out_actions: Vec<xb_api.PluginAction>,
+) needs { HotLoader } {
+    let is_mob_death = ev.kind == xb_api.HOT_EVENT_MOB_DEATH
+    let is_player_damage = ev.kind == xb_api.HOT_EVENT_PLAYER_DAMAGE_COMMITTED
+    let is_damage_allowed = ev.kind == xb_api.HOT_EVENT_PLAYER_DAMAGE_ALLOWED
+    let is_proj_hit = ev.kind == xb_api.HOT_EVENT_PROJECTILE_HIT
+    let is_proj_launch = ev.kind == xb_api.HOT_EVENT_PROJECTILE_LAUNCH
+    let is_entity_removed = ev.kind == xb_api.HOT_EVENT_ENTITY_REMOVED
+    let is_consume_committed = ev.kind == xb_api.HOT_EVENT_ITEM_CONSUME_COMMITTED
+    let is_effect_result = ev.kind == xb_api.HOT_EVENT_PLAYER_EFFECT_RESULT
+    let is_trap_armed = ev.kind == xb_api.HOT_EVENT_TRAP_ARMED
+    let is_trap_sprung = ev.kind == xb_api.HOT_EVENT_TRAP_SPRUNG
+    let is_stage_receipt = ev.kind == xb_api.HOT_EVENT_CHUNK_STAGE_RECEIPT
+    let is_surface_resolved = ev.kind == xb_api.HOT_EVENT_SURFACE_RESOLVED
+    let is_trap_cleaned = ev.kind == xb_api.HOT_EVENT_TRAP_LINEAGE_CLEANED
+    let is_trap_or_stage = is_trap_armed
+        || is_trap_sprung
+        || is_stage_receipt
+        || is_surface_resolved
+        || is_trap_cleaned
+    let is_world_receipt = is_mob_death || is_trap_or_stage
+    if !is_world_receipt
+        && !is_player_damage
+        && !is_damage_allowed
+        && !is_proj_hit
+        && !is_proj_launch
+        && !is_entity_removed
+        && !is_consume_committed
+        && !is_effect_result
+        && ev.kind != xb_api.HOT_EVENT_ITEM_PICKUP
+        && ev.kind != xb_api.HOT_EVENT_TRADE_COMPLETE
+    {
+        return
+    }
+    if mgr.entries.is_empty() {
+        return
+    }
+    if !is_world_receipt && !is_proj_hit && !is_proj_launch && !is_entity_removed && !is_effect_result && actor.actor_id == 0u64 {
+        return
+    }
+    let hp_loss = if ev.amount > 0.0 { ev.amount } else { 0.0 }
+    let abs_loss = if ev.damage_absorbed > 0.0f32 { ev.damage_absorbed } else { 0.0f32 }
+    if is_player_damage && hp_loss <= 0.0 && abs_loss <= 0.0f32 {
+        return
+    }
+    let entity_id_i32 = (ev.entity_id & 0xFFFF_FFFFu64).to_u32().cast_signed()
+    let subject_eid_i32 = if ev.event_entity != 0i32 { ev.event_entity } else { entity_id_i32 }
+    for i in 0..mgr.entries.len() {
+        if mgr.entries[i].quarantined {
+            continue
+        }
+        let on_event_fn = mgr.entries[i].on_event_fn
+        let ctx_handle = mgr.entries[i].ctx_handle
+        let subscribed = std.hot.with_box_mut<xb_api.HotPluginContext, bool>(ctx_handle) { mut ctx =>
+            let players = ctx.observations.players.view_of()
+            let entities = ctx.observations.entities.view_of()
+            let want = if is_trap_or_stage {
+                true
+            } else if is_player_damage || is_damage_allowed {
+                ctx.observations.observe_damage
+            } else if is_proj_launch || is_entity_removed {
+                ctx.observations.observe_damage
+                    || ((!players.is_empty() || !entities.is_empty())
+                        && observer_watches_world(players, entities, ev.world_name))
+            } else if is_proj_hit {
+                !players.is_empty() || !entities.is_empty() || ctx.observations.observe_damage
+            } else if is_effect_result {
+                true
+            } else if players.is_empty() {
+                false
+            } else if is_mob_death {
+                true
+            } else {
+                player_list_contains(players, actor.actor_id)
+            }
+            if !want {
+                false
+            } else {
+                ctx.prepare_event(ev.kind, tick, players_online)
+                if actor.actor_id != 0u64 {
+                    apply_actor_meta(mut ctx, actor)
+                }
+                if !ev.world_name.is_empty() {
+                    ctx.world_name = xb_api.own_str(ev.world_name)
+                }
+                if is_player_damage || is_damage_allowed {
+                    ctx.entity_id = if is_damage_allowed { entity_id_i32 } else { 0 }
+                    ctx.entity_kind = if is_damage_allowed { xb_api.own_str(ev.entity_kind) } else { "" }
+                    ctx.target_id = ev.target_id
+                    if ev.target_id != 0u64 {
+                        ctx.target_name = xb_api.own_str(ev.target_name)
+                    } else {
+                        ctx.target_name = ""
+                    }
+                    ctx.text_arg = xb_api.own_str(ev.text)
+                    ctx.float_arg = hp_loss
+                    ctx.damage_absorbed = abs_loss
+                    ctx.post_hit_hp = if is_damage_allowed { ev.post_hit_hp } else { 0.0f32 }
+                    ctx.int_arg = ev.count
+                } else if is_proj_hit {
+                    ctx.entity_id = entity_id_i32
+                    ctx.event_entity = subject_eid_i32
+                    ctx.entity_kind = xb_api.own_str(ev.entity_kind)
+                    ctx.projectile_shooter = ev.projectile_shooter
+                    ctx.projectile_target = ev.projectile_target
+                    ctx.target_id = ev.target_id
+                    ctx.target_name = xb_api.own_str(ev.target_name)
+                    ctx.channel = xb_api.own_str(ev.tags)
+                    ctx.int_arg = ev.count
+                    ctx.pos_x = ev.x
+                    ctx.pos_y = ev.y
+                    ctx.pos_z = ev.z
+                } else if is_proj_launch {
+                    ctx.entity_id = entity_id_i32
+                    ctx.event_entity = subject_eid_i32
+                    ctx.entity_kind = xb_api.own_str(ev.entity_kind)
+                    ctx.projectile_shooter = ev.projectile_shooter
+                    ctx.projectile_target = ev.projectile_target
+                    ctx.target_id = ev.target_id
+                    ctx.target_name = xb_api.own_str(ev.target_name)
+                    ctx.channel = xb_api.own_str(ev.tags)
+                    ctx.int_arg = ev.count
+                    ctx.pos_x = ev.x
+                    ctx.pos_y = ev.y
+                    ctx.pos_z = ev.z
+                } else if is_entity_removed {
+                    ctx.entity_id = subject_eid_i32
+                    ctx.event_entity = subject_eid_i32
+                    ctx.entity_kind = xb_api.own_str(ev.entity_kind)
+                    ctx.removal_cause = xb_api.own_str(ev.removal_cause)
+                    ctx.channel = xb_api.own_str(ev.tags)
+                    ctx.pos_x = ev.x
+                    ctx.pos_y = ev.y
+                    ctx.pos_z = ev.z
+                } else if is_consume_committed {
+                    ctx.entity_id = entity_id_i32
+                    ctx.target_id = ev.target_id
+                    ctx.text_arg = xb_api.own_str(ev.text)
+                    ctx.held_custom_id = xb_api.own_str(ev.custom_item_id)
+                    ctx.int_arg = ev.count
+                } else if is_effect_result {
+                    ctx.text_arg = xb_api.own_str(ev.text)
+                    ctx.channel = xb_api.own_str(ev.tags)
+                    ctx.int_arg = ev.count
+                    ctx.float_arg = ev.amount
+                } else if is_stage_receipt {
+                    ctx.entity_id = 0
+                    ctx.channel = xb_api.own_str(ev.tags)
+                    ctx.block_x = ev.x.to_i32()
+                    ctx.block_y = ev.y.to_i32()
+                    ctx.block_z = ev.z.to_i32()
+                    ctx.int_arg = ev.count
+                    ctx.text_arg = xb_api.own_str(ev.text)
+                } else if is_surface_resolved {
+                    ctx.entity_id = 0
+                    ctx.channel = xb_api.own_str(ev.tags)
+                    ctx.block_x = ev.x.to_i32()
+                    ctx.block_y = ev.y.to_i32()
+                    ctx.block_z = ev.z.to_i32()
+                    ctx.pos_x = ev.x
+                    ctx.pos_y = ev.y
+                    ctx.pos_z = ev.z
+                    ctx.int_arg = ev.count
+                    ctx.float_arg = ev.amount
+                    ctx.text_arg = xb_api.own_str(ev.text)
+                } else if is_trap_cleaned {
+                    ctx.entity_id = entity_id_i32
+                    ctx.channel = xb_api.own_str(ev.tags)
+                    ctx.int_arg = ev.count
+                    ctx.text_arg = xb_api.own_str(ev.text)
+                } else if is_trap_armed || is_trap_sprung {
+                    ctx.entity_id = entity_id_i32
+                    ctx.entity_kind = xb_api.own_str(ev.entity_kind)
+                    ctx.channel = xb_api.own_str(ev.tags)
+                    ctx.text_arg = xb_api.own_str(ev.text)
+                    ctx.int_arg = ev.count
+                    ctx.pos_x = ev.x
+                    ctx.pos_y = ev.y
+                    ctx.pos_z = ev.z
+                } else {
+                    ctx.entity_id = entity_id_i32
+                    if is_mob_death {
+                        ctx.entity_kind = xb_api.own_str(ev.entity_kind)
+                        ctx.channel = xb_api.own_str(ev.tags)
+                        ctx.pos_x = ev.x
+                        ctx.pos_y = ev.y
+                        ctx.pos_z = ev.z
+                    } else if ev.kind == xb_api.HOT_EVENT_TRADE_COMPLETE {
+                        ctx.entity_kind = xb_api.own_str(ev.entity_kind)
+                        ctx.text_arg = xb_api.own_str(ev.text)
+                        ctx.int_arg = ev.count
+                    } else {
+                        ctx.text_arg = xb_api.own_str(ev.text)
+                        ctx.int_arg = ev.count
+                    }
+                }
+                true
+            }
+        }
+        if !subscribed {
+            continue
+        }
+        let owner = xb_api.own_str(mgr.entries[i].name)
+        std.hot.with_box_mut<xb_api.HotPluginContext, ()>(ctx_handle) { mut ctx =>
+            restore_ctx_owner(owner, mut ctx)
+        }
+        if actor.actor_id != 0u64 {
+            apply_actor_permission_flags(mut mgr, i, actor)
+        } else {
+            clear_entry_permission_flags(mut mgr, i)
+        }
+        let ret = HotLoader.invoke_on_event(on_event_fn, ctx_handle)
+        std.hot.with_box_mut<xb_api.HotPluginContext, ()>(ctx_handle) { mut ctx =>
+            if ret >= 0i32 {
+                drain_actions_for_owner(owner, mut ctx, mut out_actions)
+            } else {
+                restore_ctx_owner(owner, mut ctx)
+            }
+            clear_transient_fields(mut ctx)
+        }
+        clear_entry_permission_flags(mut mgr, i)
+        let _ = record_invoke_outcome(mut mgr, i, tick, ret)
+    }
+}
+
+/// Dispatches vetoable `HOT_EVENT_PROJECTILE_LAUNCH` (event 82) before a projectile
+/// entity is committed, broadcast, or deals any damage.
+/// Returns `.Cancel` on the first plugin veto (via `HOT_RET_CANCEL` or `ctx.cancel_event`);
+/// otherwise `.Allow`.
+pub fn HotPluginManager.dispatch_projectile_launch(
+    mut mgr: HotPluginManager,
+    tick: u64,
+    players_online: u64,
+    actor: HotActorMeta,
+    world_name: str,
+    proj_eid: i32,
+    proj_kind: str,
+    shooter_eid: i32,
+    target_eid: i32,
+    target_id: u64,
+    target_name: str,
+    x: f64,
+    y: f64,
+    z: f64,
+    mut out_actions: Vec<xb_api.PluginAction>,
+) -> xb_api.EventDecision needs { HotLoader } {
+    if mgr.entries.is_empty() {
+        return .Allow
+    }
+    for i in 0..mgr.entries.len() {
+        if mgr.entries[i].quarantined {
+            continue
+        }
+        let on_event_fn = mgr.entries[i].on_event_fn
+        let ctx_handle = mgr.entries[i].ctx_handle
+        let owner = xb_api.own_str(mgr.entries[i].name)
+        std.hot.with_box_mut<xb_api.HotPluginContext, ()>(ctx_handle) { mut ctx =>
+            restore_ctx_owner(owner, mut ctx)
+            ctx.prepare_event(xb_api.HOT_EVENT_PROJECTILE_LAUNCH, tick, players_online)
+            if actor.actor_id != 0u64 {
+                apply_actor_meta(mut ctx, actor)
+            }
+            ctx.world_name = xb_api.own_str(world_name)
+            ctx.entity_id = proj_eid
+            ctx.event_entity = proj_eid
+            ctx.entity_kind = xb_api.own_str(proj_kind)
+            ctx.projectile_shooter = shooter_eid
+            ctx.projectile_target = target_eid
+            ctx.target_id = target_id
+            ctx.target_name = xb_api.own_str(target_name)
+            ctx.event_hand = -1i32
+            ctx.pos_x = x
+            ctx.pos_y = y
+            ctx.pos_z = z
+        }
+        if actor.actor_id != 0u64 {
+            apply_actor_permission_flags(mut mgr, i, actor)
+        } else {
+            clear_entry_permission_flags(mut mgr, i)
+        }
+        let ret = HotLoader.invoke_on_event(on_event_fn, ctx_handle)
+        let decision = std.hot.with_box_mut<xb_api.HotPluginContext, xb_api.EventDecision>(ctx_handle) { mut ctx =>
+            if ret >= 0i32 {
+                drain_actions_for_owner(owner, mut ctx, mut out_actions)
+            } else {
+                restore_ctx_owner(owner, mut ctx)
+            }
+            let d: xb_api.EventDecision = if ret == xb_api.HOT_RET_CANCEL || (ret >= 0i32 && ctx.cancel_event) {
+                let r: Option<str> = if ctx.cancel_reason.is_empty() { .None } else { .Some(xb_api.own_str(ctx.cancel_reason)) }
+                .Cancel { reason: r }
+            } else {
+                .Allow
+            }
+            clear_transient_fields(mut ctx)
+            d
+        }
+        clear_entry_permission_flags(mut mgr, i)
+        let _ = record_invoke_outcome(mut mgr, i, tick, ret)
+        if decision is .Cancel { .. } {
+            return decision
+        }
+    }
+    .Allow
+}

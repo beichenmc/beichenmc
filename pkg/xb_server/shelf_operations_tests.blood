@@ -1,0 +1,721 @@
+/// Focused contract tests for `WorldEditOp.ShelfRead` and `WorldEditOp.ShelfWrite`.
+/// Covers named-world read/write, slot bounds (`0..=5`), book NBT retention via
+/// `plugin_stack_encode`, empty-string clearing, same-coordinate cross-world isolation,
+/// non-book / malformed-stack rejection, non-shelf block rejection, and owner-gated
+/// `world_edit_queue` routing.
+/// Note: Tests are intentionally not executed in this edit-only assignment.
+/// Reply contract: owner-only key `host.shelf.<request>` carries six slot strings joined
+/// with `\n` on success, or `error:<reason>` on failure.
+namespace xb_server
+
+priv const SH_RECEIPT_PREFIX: str = "host.shelf."
+
+priv struct ShelfMockState {
+    next_lib: u64,
+    next_fn: u64,
+    kv_by_plugin: Map<str, Map<str, str>>,
+}
+
+priv fn ShelfMockState.new() -> ShelfMockState {
+    ShelfMockState {
+        next_lib: 900u64,
+        next_fn: 1700u64,
+        kv_by_plugin: Map.new(),
+    }
+}
+
+priv layer HotLoader.ShelfMock(
+    st: std.sync.Shared<std.sync.Mutex<ShelfMockState>>,
+): xb_plugins.HotLoader {
+    fn open(_path: str) -> u64 {
+        std.sync.Shared.with_mutex(st) { mut s =>
+            let h = s.next_lib
+            s.next_lib += 1u64
+            h
+        }
+    }
+    fn abi_version(_lib: u64) -> u32 { xb_api.HOT_ABI_VERSION }
+    fn resolve_on_event(_lib: u64) -> u64 {
+        std.sync.Shared.with_mutex(st) { mut s =>
+            let f = s.next_fn
+            s.next_fn += 1u64
+            f
+        }
+    }
+    fn invoke_on_event(_fn_ptr: u64, ctx_handle: u64) -> i32 {
+        let (pname, ekind, snap) = std.hot.with_box<xb_api.HotPluginContext, (str, u32, Map<str, str>)>(ctx_handle) { ctx =>
+            let copy: Map<str, str> = Map.new()
+            let keys = ctx.kv.keys_view()
+            for i in 0u64..keys.len() {
+                if ctx.kv.lookup(keys[i]) is .Some(v) {
+                    copy.insert(xb_api.own_str(keys[i]), xb_api.own_str(v))
+                }
+            }
+            (xb_api.own_str(ctx.plugin_name), ctx.event_kind, move copy)
+        }
+        if ekind == xb_api.HOT_EVENT_TICK {
+            std.sync.Shared.with_mutex(st) { mut s =>
+                s.kv_by_plugin.insert(move pname, move snap)
+            }
+        }
+        xb_api.HOT_RET_ALLOW
+    }
+    fn invoke_unguarded(_fn_ptr: u64, _ctx_handle: u64) -> i32 { xb_api.HOT_RET_ALLOW }
+    fn close(_lib: u64) -> i32 { 0i32 }
+    fn last_error() -> str { "shelf mock error" }
+}
+
+priv fn sh_receipt_key(request: u64) -> str {
+    "${SH_RECEIPT_PREFIX}${request}"
+}
+
+priv fn sh_assert_six_slot_payload(payload: str) -> Vec<str> {
+    assert !payload.starts_with("error:")
+    assert !payload.starts_with("ok:")
+    let lines = payload.split("\n")
+    assert lines.len() == 6u64
+    lines
+}
+
+priv fn sh_kv_get(
+    mut srv: ServerState,
+    st: std.sync.Shared<std.sync.Mutex<ShelfMockState>>,
+    owner: str,
+    key: str,
+) -> Option<str> needs { xb_plugins.HotLoader } {
+    let acts: Vec<xb_api.PluginAction> = []
+    srv.hot_plugins.dispatch_tick(srv.tick, 0u64, mut acts)
+    std.sync.Shared.with_mutex(st) { mut s =>
+        match s.kv_by_plugin.get_view(owner) {
+            .Some(m) => m.lookup(key),
+            .None => .None,
+        }
+    }
+}
+
+priv fn sh_setup_server() -> (bool, ServerState) {
+    let srv = ServerState.minimal(ServerConfig.default())
+    let blocks_json = """
+    {"state_fields":["props","destroy_speed","explosion_resistance","light","light_damp","occludes","solid","blocks_motion","random_tick","air","replaceable","liquid","extra"],"shapes":[],"blocks":[{"name":"minecraft:air","id":0,"friction":0.6,"speed_factor":1.0,"jump_factor":1.0,"explosion_resistance":0.0,"bounce_restitution":0.0,"property_keys":[],"property_values":[],"state_min":0,"state_max":0,"default_state":0,"has_block_entity":false},{"name":"minecraft:stone","id":1,"item":"minecraft:stone","friction":0.6,"speed_factor":1.0,"jump_factor":1.0,"explosion_resistance":6.0,"bounce_restitution":0.0,"property_keys":[],"property_values":[],"state_min":1,"state_max":1,"default_state":1,"has_block_entity":false},{"name":"minecraft:chest","id":2,"item":"minecraft:chest","friction":0.6,"speed_factor":1.0,"jump_factor":1.0,"explosion_resistance":2.5,"bounce_restitution":0.0,"property_keys":[],"property_values":[],"state_min":2,"state_max":2,"default_state":2,"has_block_entity":true},{"name":"minecraft:bookshelf","id":3,"item":"minecraft:bookshelf","friction":0.6,"speed_factor":1.0,"jump_factor":1.0,"explosion_resistance":1.5,"bounce_restitution":0.0,"property_keys":[],"property_values":[],"state_min":3,"state_max":3,"default_state":3,"has_block_entity":false},{"name":"minecraft:chiseled_bookshelf","id":4,"item":"minecraft:chiseled_bookshelf","friction":0.6,"speed_factor":1.0,"jump_factor":1.0,"explosion_resistance":1.5,"bounce_restitution":0.0,"property_keys":[],"property_values":[],"state_min":4,"state_max":4,"default_state":4,"has_block_entity":true}],"states":[[[],0.0,0.0,0,0,false,false,false,false,true,true,false,0],[[],1.5,6.0,0,15,true,true,true,false,false,false,false,1],[[],2.5,2.5,0,0,false,true,true,false,false,false,false,2],[[],1.5,1.5,0,15,true,true,true,false,false,false,false,3],[[],1.5,1.5,0,15,true,true,true,false,false,false,false,4]]}
+    """
+    let items_json = """
+    {"items":[{"id":0,"name":"minecraft:air","class":"AirItem","max_stack_size":64,"components":"{}"},{"id":1,"name":"minecraft:stone","class":"BlockItem","max_stack_size":64,"components":"{}"},{"id":2,"name":"minecraft:diamond_sword","class":"SwordItem","max_stack_size":1,"components":"{}"},{"id":3,"name":"minecraft:book","class":"Item","max_stack_size":64,"components":"{}"},{"id":4,"name":"minecraft:writable_book","class":"WritableBookItem","max_stack_size":1,"components":"{}"},{"id":5,"name":"minecraft:written_book","class":"WrittenBookItem","max_stack_size":16,"components":"{}"},{"id":6,"name":"minecraft:enchanted_book","class":"EnchantedBookItem","max_stack_size":1,"components":"{}"},{"id":7,"name":"minecraft:knowledge_book","class":"KnowledgeBookItem","max_stack_size":1,"components":"{}"}]}
+    """
+    let tags_json = """
+    {"minecraft:item":{"minecraft:bookshelf_books":[3,4,5,6,7]}}
+    """
+    let breg_opt: Option<xb_data.BlockRegistry> = try {
+        .Some(xb_data.BlockRegistry.parse(std.bytes.of_str(blocks_json).view_of(), "mem:sh_blocks.json")?)
+    } catch {
+        err => { let _ = err; .None },
+    }
+    let ireg_opt: Option<xb_data.ItemRegistry> = try {
+        .Some(xb_data.ItemRegistry.parse(std.bytes.of_str(items_json).view_of(), "mem:sh_items.json")?)
+    } catch {
+        err => { let _ = err; .None },
+    }
+    let tags_opt: Option<xb_data.TagRegistry> = try {
+        .Some(xb_data.TagRegistry.parse(std.bytes.of_str(tags_json).view_of(), "mem:sh_tags.json")?)
+    } catch {
+        err => { let _ = err; .None },
+    }
+    let .Some(breg) = move breg_opt else { return (false, move srv) }
+    let .Some(ireg) = move ireg_opt else { return (false, move srv) }
+    let .Some(tags) = move tags_opt else { return (false, move srv) }
+    for i in 0..breg.blocks.len() {
+        let .Some(item_name) = breg.blocks[i].item else { continue }
+        if ireg.by_name.lookup(item_name) is .Some(item_id) {
+            let idx = item_id.to_u64()
+            if idx < ireg.items.len() && ireg.items[idx].block_id.is_none() {
+                ireg.items[idx].block_id = .Some(breg.blocks[i].id)
+            }
+        }
+    }
+    let breg_view: Option<view xb_data.BlockRegistry> = .Some(breg)
+    let opacity = build_light_opacity(breg_view, 1u32, 1u32, 1u32)
+    srv.light = xb_light.LightEngine.new(srv.flat_spec.min_y, srv.flat_spec.section_count, true, move opacity)
+    srv.stage6 = Stage6State.new_seeded(breg_view, 0i64)
+    srv.block_registry = .Some(move breg)
+    srv.item_components = load_item_components(ireg)
+    srv.item_registry = .Some(move ireg)
+    srv.tags = .Some(move tags)
+    (true, move srv)
+}
+
+priv fn sh_setup_plugin_server() -> (bool, ServerState) needs { std.sys.Fs } {
+    let (ok, srv) = sh_setup_server()
+    if !ok {
+        return (false, move srv)
+    }
+    srv.config.work_dir = "/sh_work"
+    srv.config.plugin_dir = .Some("/sh_plugins")
+    let dirs_ok = try {
+        std.sys.Fs.make_dir_all("/sh_plugins/alpha")?
+        std.sys.Fs.make_dir_all("/sh_plugins/beta")?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    (dirs_ok, move srv)
+}
+
+priv fn sh_place_block_in_dim(
+    mut srv: ServerState,
+    world: str,
+    x: i32,
+    y: i32,
+    z: i32,
+    state_id: u32,
+    with_shelf_be: bool,
+) -> bool {
+    let .Some(dim) = managed_resolve(srv, world) else { return false }
+    let target_code = s8_dim_to_u8(dim)
+    let need_swap = srv.active_dim != target_code
+    let resume = if need_swap { dim_suspend(mut srv) } else { 0u8 }
+    let entered = if need_swap { dim_enter(mut srv, dim) } else { false }
+    if need_swap && target_code != 0u8 && !entered {
+        dim_resume(mut srv, resume)
+        return false
+    }
+    let pos = xb_math.BlockPos.new(x, y, z)
+    let chunk_min_y = (y >> 4) * 16
+    let _ = srv.world.get_or_generate_void(pos.chunk_pos(), chunk_min_y, 2u64, 0u32)
+    let _ = srv.world.set_block(pos, state_id)
+    if with_shelf_be {
+        srv.stage6.block_entities.insert(
+            pos,
+            xb_block_entities.BlockEntity.ChiseledBookshelf(xb_block_entities.BookshelfBe.new()),
+        )
+    } else {
+        let _ = srv.stage6.block_entities.remove(pos)
+    }
+    if need_swap {
+        if entered { dim_leave(mut srv) }
+        dim_resume(mut srv, resume)
+    }
+    true
+}
+
+priv fn sh_read_shelf_slot_in_dim(
+    mut srv: ServerState,
+    world: str,
+    x: i32,
+    y: i32,
+    z: i32,
+    slot: u64,
+) -> Option<xb_menu.ItemStack> {
+    let .Some(dim) = managed_resolve(srv, world) else { return .None }
+    let target_code = s8_dim_to_u8(dim)
+    let need_swap = srv.active_dim != target_code
+    let resume = if need_swap { dim_suspend(mut srv) } else { 0u8 }
+    let entered = if need_swap { dim_enter(mut srv, dim) } else { false }
+    if need_swap && target_code != 0u8 && !entered {
+        dim_resume(mut srv, resume)
+        return .None
+    }
+    let pos = xb_math.BlockPos.new(x, y, z)
+    let out: Option<xb_menu.ItemStack> = match srv.stage6.block_entities.get_view(pos) {
+        .Some(.ChiseledBookshelf(b)) => b.slots.get_cloned(slot),
+        _ => .None,
+    }
+    if need_swap {
+        if entered { dim_leave(mut srv) }
+        dim_resume(mut srv, resume)
+    }
+    out
+}
+
+priv fn sh_has_shelf_be_in_dim(
+    mut srv: ServerState,
+    world: str,
+    x: i32,
+    y: i32,
+    z: i32,
+) -> bool {
+    let .Some(dim) = managed_resolve(srv, world) else { return false }
+    let target_code = s8_dim_to_u8(dim)
+    let need_swap = srv.active_dim != target_code
+    let resume = if need_swap { dim_suspend(mut srv) } else { 0u8 }
+    let entered = if need_swap { dim_enter(mut srv, dim) } else { false }
+    if need_swap && target_code != 0u8 && !entered {
+        dim_resume(mut srv, resume)
+        return false
+    }
+    let pos = xb_math.BlockPos.new(x, y, z)
+    let found = srv.stage6.block_entities.get_view(pos) is .Some(.ChiseledBookshelf(_))
+    if need_swap {
+        if entered { dim_leave(mut srv) }
+        dim_resume(mut srv, resume)
+    }
+    found
+}
+
+priv fn sh_make_written_book(srv: ServerState, title: str, author: str, page_text: str) -> xb_menu.ItemStack {
+    let book = menu_make_stack(srv, 5u32, 1u8)
+    let wbc = xb_nbt.NbtCompound.new()
+    let title_c = xb_nbt.NbtCompound.new()
+    title_c.put_str("raw", title.clone())
+    wbc.put_compound("title", move title_c)
+    wbc.put_str("author", author.clone())
+    wbc.put_int("generation", 0)
+    wbc.put_byte("resolved", 1i8)
+    let pages = xb_nbt.NbtList.new()
+    let p0 = xb_nbt.NbtCompound.new()
+    p0.put_str("raw", page_text.clone())
+    pages.push(.Compound(move p0))
+    wbc.insert("pages", .List(move pages))
+    book.components.put_compound("minecraft:written_book_content", move wbc)
+    book
+}
+
+priv fn sh_make_writable_book(srv: ServerState, page_text: str) -> xb_menu.ItemStack {
+    let book = menu_make_stack(srv, 4u32, 1u8)
+    let wbc = xb_nbt.NbtCompound.new()
+    let pages = xb_nbt.NbtList.new()
+    let p0 = xb_nbt.NbtCompound.new()
+    p0.put_str("raw", page_text.clone())
+    pages.push(.Compound(move p0))
+    wbc.insert("pages", .List(move pages))
+    book.components.put_compound("minecraft:writable_book_content", move wbc)
+    book
+}
+
+priv fn sh_make_enchanted_book(srv: ServerState, ench: str, level: u8) -> xb_menu.ItemStack {
+    let book = menu_make_stack(srv, 6u32, 1u8)
+    xb_menu.set_enchant_named(mut book, ench, level)
+    book
+}
+
+priv fn sh_written_title(stack: xb_menu.ItemStack) -> Option<str> {
+    let .Some(wbc) = stack.components.get_compound("minecraft:written_book_content") else {
+        return .None
+    }
+    let .Some(t) = wbc.get_compound("title") else {
+        return .None
+    }
+    t.get_str("raw")
+}
+
+priv fn sh_written_author(stack: xb_menu.ItemStack) -> Option<str> {
+    let .Some(wbc) = stack.components.get_compound("minecraft:written_book_content") else {
+        return .None
+    }
+    wbc.get_str("author")
+}
+
+test "WorldEditOp.owned and we_op_world preserve ShelfRead and ShelfWrite fields" {
+    let read_op = xb_api.WorldEditOp.ShelfRead {
+        world: "shelf_alpha",
+        x: 3,
+        y: 103,
+        z: -47,
+        request: 101u64,
+    }
+    let read_copy = xb_api.WorldEditOp.owned(read_op)
+    assert we_op_world(read_copy) == "shelf_alpha"
+    assert we_op_is_owner_gated(read_copy)
+    match read_copy {
+        .ShelfRead { world, x, y, z, request } => {
+            assert world == "shelf_alpha"
+            assert x == 3
+            assert y == 103
+            assert z == -47
+            assert request == 101u64
+        },
+        _ => assert false,
+    }
+
+    let write_op = xb_api.WorldEditOp.ShelfWrite {
+        world: "shelf_beta",
+        x: -11,
+        y: 64,
+        z: 8,
+        request: 202u64,
+        slot: 4,
+        stack: "",
+    }
+    let write_copy = xb_api.WorldEditOp.owned(write_op)
+    assert we_op_world(write_copy) == "shelf_beta"
+    assert we_op_is_owner_gated(write_copy)
+    match write_copy {
+        .ShelfWrite { world, x, y, z, request, slot, stack } => {
+            assert world == "shelf_beta"
+            assert x == -11
+            assert y == 64
+            assert z == 8
+            assert request == 202u64
+            assert slot == 4
+            assert stack == ""
+        },
+        _ => assert false,
+    }
+}
+
+test "world_edit_queue gates ShelfRead and ShelfWrite owners and rejects unknown worlds" {
+    let st = std.sync.Shared.new_mutex(ShelfMockState.new())
+    let st_lay = st.share()
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), HotLoader.ShelfMock(st_lay) } {
+        let (ok, srv) = sh_setup_plugin_server()
+        assert ok
+        assert srv.hot_plugins.load_plugin("alpha", "/mock/alpha.so", 1u64, 0u64).is_ok()
+
+        let before_failed = srv.world_edits.failed_ops
+        world_edit_queue(mut srv, "", .ShelfRead { world: "world", x: 0, y: 64, z: 0, request: 1u64 })
+        world_edit_queue(mut srv, "../bad", .ShelfWrite { world: "world", x: 0, y: 64, z: 0, request: 2u64, slot: 0, stack: "" })
+        world_edit_queue(mut srv, "ghost", .ShelfRead { world: "world", x: 0, y: 64, z: 0, request: 3u64 })
+        assert srv.world_edits.pending_len() == 0u64
+        assert srv.world_edits.failed_ops == before_failed + 3u64
+
+        // Unknown and empty world names fail without mutating anything.
+        world_edit_queue(mut srv, "alpha", .ShelfRead { world: "no_such_world", x: 0, y: 64, z: 0, request: 10u64 })
+        world_edit_queue(mut srv, "alpha", .ShelfWrite { world: "", x: 0, y: 64, z: 0, request: 11u64, slot: 0, stack: "" })
+        world_edit_flush(mut srv)
+        assert srv.world_edits.failed_ops == before_failed + 5u64
+        assert sh_kv_get(mut srv, st, "alpha", sh_receipt_key(10u64)).unwrap_or("").starts_with("error:")
+        assert sh_kv_get(mut srv, st, "alpha", sh_receipt_key(11u64)).unwrap_or("").starts_with("error:")
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+    std.sync.Shared.release_mutex(move st_lay)
+    std.sync.Shared.release_mutex(move st)
+}
+
+test "ShelfWrite and ShelfRead retain book NBT in named worlds and clear with empty string" {
+    let st = std.sync.Shared.new_mutex(ShelfMockState.new())
+    let st_lay = st.share()
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), HotLoader.ShelfMock(st_lay) } {
+        let (ok, srv) = sh_setup_plugin_server()
+        assert ok
+        assert srv.hot_plugins.load_plugin("alpha", "/mock/alpha.so", 1u64, 0u64).is_ok()
+        assert managed_create(mut srv, "shelf_alpha", "overworld", "void", 1i64)
+        assert sh_place_block_in_dim(mut srv, "shelf_alpha", 3, 103, -47, 4u32, true)
+
+        let written = sh_make_written_book(srv, "Chronicle", "AuthorOne", "Page zero text")
+        let writable = sh_make_writable_book(srv, "Draft page")
+        let enchanted = sh_make_enchanted_book(srv, "minecraft:mending", 1u8)
+        let .Some(enc_written) = plugin_stack_encode(srv, written) else { assert false; return }
+        let .Some(enc_writable) = plugin_stack_encode(srv, writable) else { assert false; return }
+        let .Some(enc_enchanted) = plugin_stack_encode(srv, enchanted) else { assert false; return }
+        assert !enc_written.is_empty()
+        assert !enc_writable.is_empty()
+        assert !enc_enchanted.is_empty()
+
+        world_edit_queue(mut srv, "alpha", .ShelfWrite {
+            world: "shelf_alpha", x: 3, y: 103, z: -47, request: 20u64, slot: 0, stack: enc_written.clone(),
+        })
+        world_edit_queue(mut srv, "alpha", .ShelfWrite {
+            world: "shelf_alpha", x: 3, y: 103, z: -47, request: 21u64, slot: 2, stack: enc_writable.clone(),
+        })
+        world_edit_queue(mut srv, "alpha", .ShelfWrite {
+            world: "shelf_alpha", x: 3, y: 103, z: -47, request: 22u64, slot: 5, stack: enc_enchanted.clone(),
+        })
+        world_edit_queue(mut srv, "alpha", .ShelfRead {
+            world: "shelf_alpha", x: 3, y: 103, z: -47, request: 23u64,
+        })
+        world_edit_flush(mut srv)
+
+        let r20 = sh_kv_get(mut srv, st, "alpha", sh_receipt_key(20u64)).unwrap_or("error:missing")
+        let r21 = sh_kv_get(mut srv, st, "alpha", sh_receipt_key(21u64)).unwrap_or("error:missing")
+        let r22 = sh_kv_get(mut srv, st, "alpha", sh_receipt_key(22u64)).unwrap_or("error:missing")
+        let read_receipt = sh_kv_get(mut srv, st, "alpha", sh_receipt_key(23u64)).unwrap_or("error:missing")
+        let _ = sh_assert_six_slot_payload(r20)
+        let _ = sh_assert_six_slot_payload(r21)
+        let _ = sh_assert_six_slot_payload(r22)
+        let read_lines = sh_assert_six_slot_payload(read_receipt)
+        assert read_lines[0] == enc_written
+        assert read_lines[1].is_empty()
+        assert read_lines[2] == enc_writable
+        assert read_lines[3].is_empty()
+        assert read_lines[4].is_empty()
+        assert read_lines[5] == enc_enchanted
+
+        let .Some(s0) = sh_read_shelf_slot_in_dim(mut srv, "shelf_alpha", 3, 103, -47, 0u64) else { assert false; return }
+        assert ip_stacks_equal(written, s0)
+        assert sh_written_title(s0) == .Some("Chronicle")
+        assert sh_written_author(s0) == .Some("AuthorOne")
+        assert s0.components.get_compound("minecraft:written_book_content") is .Some(wbc0)
+            && wbc0.get_byte("resolved") == .Some(1i8)
+
+        let .Some(s2) = sh_read_shelf_slot_in_dim(mut srv, "shelf_alpha", 3, 103, -47, 2u64) else { assert false; return }
+        assert ip_stacks_equal(writable, s2)
+        assert s2.components.get_compound("minecraft:writable_book_content").is_some()
+
+        let .Some(s5) = sh_read_shelf_slot_in_dim(mut srv, "shelf_alpha", 3, 103, -47, 5u64) else { assert false; return }
+        assert ip_stacks_equal(enchanted, s5)
+        assert ip_enchant_level_named(s5, "minecraft:enchanted_book", "minecraft:mending") == 1u8
+
+        if sh_read_shelf_slot_in_dim(mut srv, "shelf_alpha", 3, 103, -47, 1u64) is .Some(s1) {
+            assert xb_menu.is_empty(s1)
+        } else {
+            assert false
+        }
+
+        // Empty stack clears occupied slot without disturbing other slots; clearing empty slot stays ok.
+        world_edit_queue(mut srv, "alpha", .ShelfWrite {
+            world: "shelf_alpha", x: 3, y: 103, z: -47, request: 24u64, slot: 0, stack: "",
+        })
+        world_edit_queue(mut srv, "alpha", .ShelfWrite {
+            world: "shelf_alpha", x: 3, y: 103, z: -47, request: 25u64, slot: 1, stack: "",
+        })
+        world_edit_flush(mut srv)
+        let r24 = sh_kv_get(mut srv, st, "alpha", sh_receipt_key(24u64)).unwrap_or("error:missing")
+        let r25 = sh_kv_get(mut srv, st, "alpha", sh_receipt_key(25u64)).unwrap_or("error:missing")
+        let l24 = sh_assert_six_slot_payload(r24)
+        let l25 = sh_assert_six_slot_payload(r25)
+        assert l24[0].is_empty()
+        assert l24[2] == enc_writable
+        assert l24[5] == enc_enchanted
+        assert l25[1].is_empty()
+        // Direct handler check confirms matching 6-line response.
+        match shelf_read_op(mut srv, "shelf_alpha", 3, 103, -47) {
+            .Ok(direct) => {
+                let dl = sh_assert_six_slot_payload(direct)
+                assert dl[0].is_empty()
+                assert dl[2] == enc_writable
+                assert dl[5] == enc_enchanted
+            },
+            .Err(_) => assert false,
+        }
+        if sh_read_shelf_slot_in_dim(mut srv, "shelf_alpha", 3, 103, -47, 0u64) is .Some(cleared0) {
+            assert xb_menu.is_empty(cleared0)
+        } else {
+            assert false
+        }
+        let .Some(still2) = sh_read_shelf_slot_in_dim(mut srv, "shelf_alpha", 3, 103, -47, 2u64) else { assert false; return }
+        assert ip_stacks_equal(writable, still2)
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+    std.sync.Shared.release_mutex(move st_lay)
+    std.sync.Shared.release_mutex(move st)
+}
+
+test "ShelfWrite rejects out-of-bounds slots without mutating shelf contents" {
+    let st = std.sync.Shared.new_mutex(ShelfMockState.new())
+    let st_lay = st.share()
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), HotLoader.ShelfMock(st_lay) } {
+        let (ok, srv) = sh_setup_plugin_server()
+        assert ok
+        assert srv.hot_plugins.load_plugin("alpha", "/mock/alpha.so", 1u64, 0u64).is_ok()
+        assert managed_create(mut srv, "shelf_bounds", "overworld", "void", 2i64)
+        assert sh_place_block_in_dim(mut srv, "shelf_bounds", 1, 64, 1, 4u32, true)
+
+        let book = sh_make_written_book(srv, "KeepMe", "AuthorTwo", "Intact")
+        let .Some(enc_book) = plugin_stack_encode(srv, book) else { assert false; return }
+        world_edit_queue(mut srv, "alpha", .ShelfWrite {
+            world: "shelf_bounds", x: 1, y: 64, z: 1, request: 30u64, slot: 0, stack: enc_book.clone(),
+        })
+        world_edit_flush(mut srv)
+        let r30 = sh_kv_get(mut srv, st, "alpha", sh_receipt_key(30u64)).unwrap_or("error:missing")
+        let _ = sh_assert_six_slot_payload(r30)
+
+        let failed_before = srv.world_edits.failed_ops
+        world_edit_queue(mut srv, "alpha", .ShelfWrite {
+            world: "shelf_bounds", x: 1, y: 64, z: 1, request: 31u64, slot: -1, stack: enc_book.clone(),
+        })
+        world_edit_queue(mut srv, "alpha", .ShelfWrite {
+            world: "shelf_bounds", x: 1, y: 64, z: 1, request: 32u64, slot: 6, stack: enc_book.clone(),
+        })
+        world_edit_queue(mut srv, "alpha", .ShelfWrite {
+            world: "shelf_bounds", x: 1, y: 64, z: 1, request: 33u64, slot: -2147483648, stack: "",
+        })
+        world_edit_queue(mut srv, "alpha", .ShelfWrite {
+            world: "shelf_bounds", x: 1, y: 64, z: 1, request: 34u64, slot: 2147483647, stack: "",
+        })
+        world_edit_flush(mut srv)
+        assert srv.world_edits.failed_ops == failed_before + 4u64
+        assert sh_kv_get(mut srv, st, "alpha", sh_receipt_key(31u64)).unwrap_or("").starts_with("error:")
+        assert sh_kv_get(mut srv, st, "alpha", sh_receipt_key(32u64)).unwrap_or("").starts_with("error:")
+        assert sh_kv_get(mut srv, st, "alpha", sh_receipt_key(33u64)).unwrap_or("").starts_with("error:")
+        assert sh_kv_get(mut srv, st, "alpha", sh_receipt_key(34u64)).unwrap_or("").starts_with("error:")
+
+        let .Some(s0) = sh_read_shelf_slot_in_dim(mut srv, "shelf_bounds", 1, 64, 1, 0u64) else { assert false; return }
+        assert ip_stacks_equal(book, s0)
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+    std.sync.Shared.release_mutex(move st_lay)
+    std.sync.Shared.release_mutex(move st)
+}
+
+test "ShelfRead and ShelfWrite isolate identical coordinates across distinct named worlds" {
+    let st = std.sync.Shared.new_mutex(ShelfMockState.new())
+    let st_lay = st.share()
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), HotLoader.ShelfMock(st_lay) } {
+        let (ok, srv) = sh_setup_plugin_server()
+        assert ok
+        assert srv.hot_plugins.load_plugin("alpha", "/mock/alpha.so", 1u64, 0u64).is_ok()
+        assert managed_create(mut srv, "shelf_world_a", "overworld", "void", 3i64)
+        assert managed_create(mut srv, "shelf_world_b", "overworld", "void", 4i64)
+        assert sh_place_block_in_dim(mut srv, "shelf_world_a", 4, 64, 4, 4u32, true)
+        assert sh_place_block_in_dim(mut srv, "shelf_world_b", 4, 64, 4, 4u32, true)
+
+        let book_a = sh_make_written_book(srv, "AlphaVolume", "ScribeA", "World A only")
+        let book_b = sh_make_written_book(srv, "BetaVolume", "ScribeB", "World B only")
+        let .Some(enc_a) = plugin_stack_encode(srv, book_a) else { assert false; return }
+        let .Some(enc_b) = plugin_stack_encode(srv, book_b) else { assert false; return }
+
+        world_edit_queue(mut srv, "alpha", .ShelfWrite {
+            world: "shelf_world_a", x: 4, y: 64, z: 4, request: 40u64, slot: 1, stack: enc_a.clone(),
+        })
+        world_edit_queue(mut srv, "alpha", .ShelfWrite {
+            world: "shelf_world_b", x: 4, y: 64, z: 4, request: 41u64, slot: 1, stack: enc_b.clone(),
+        })
+        world_edit_flush(mut srv)
+
+        let .Some(got_a) = sh_read_shelf_slot_in_dim(mut srv, "shelf_world_a", 4, 64, 4, 1u64) else { assert false; return }
+        let .Some(got_b) = sh_read_shelf_slot_in_dim(mut srv, "shelf_world_b", 4, 64, 4, 1u64) else { assert false; return }
+        assert sh_written_title(got_a) == .Some("AlphaVolume")
+        assert sh_written_title(got_b) == .Some("BetaVolume")
+
+        // Clearing world A must not disturb world B at the same coordinates.
+        world_edit_queue(mut srv, "alpha", .ShelfWrite {
+            world: "shelf_world_a", x: 4, y: 64, z: 4, request: 42u64, slot: 1, stack: "",
+        })
+        world_edit_queue(mut srv, "alpha", .ShelfRead {
+            world: "shelf_world_a", x: 4, y: 64, z: 4, request: 43u64,
+        })
+        world_edit_queue(mut srv, "alpha", .ShelfRead {
+            world: "shelf_world_b", x: 4, y: 64, z: 4, request: 44u64,
+        })
+        world_edit_flush(mut srv)
+
+        if sh_read_shelf_slot_in_dim(mut srv, "shelf_world_a", 4, 64, 4, 1u64) is .Some(after_a) {
+            assert xb_menu.is_empty(after_a)
+        } else {
+            assert false
+        }
+        let .Some(after_b) = sh_read_shelf_slot_in_dim(mut srv, "shelf_world_b", 4, 64, 4, 1u64) else { assert false; return }
+        assert sh_written_title(after_b) == .Some("BetaVolume")
+        let r43 = sh_kv_get(mut srv, st, "alpha", sh_receipt_key(43u64)).unwrap_or("error:missing")
+        let r44 = sh_kv_get(mut srv, st, "alpha", sh_receipt_key(44u64)).unwrap_or("error:missing")
+        let l43 = sh_assert_six_slot_payload(r43)
+        let l44 = sh_assert_six_slot_payload(r44)
+        assert l43[1].is_empty()
+        assert l44[1] == enc_b
+        // Direct write/read stays isolated between worlds.
+        assert shelf_write_op(mut srv, "shelf_world_a", 4, 64, 4, 1, enc_a.clone()).is_ok()
+        match shelf_read_op(mut srv, "shelf_world_b", 4, 64, 4) {
+            .Ok(direct_b) => assert sh_assert_six_slot_payload(direct_b)[1] == enc_b,
+            .Err(_) => assert false,
+        }
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+    std.sync.Shared.release_mutex(move st_lay)
+    std.sync.Shared.release_mutex(move st)
+}
+
+test "ShelfWrite rejects non-book stacks and malformed encodings without overwriting shelf" {
+    let st = std.sync.Shared.new_mutex(ShelfMockState.new())
+    let st_lay = st.share()
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), HotLoader.ShelfMock(st_lay) } {
+        let (ok, srv) = sh_setup_plugin_server()
+        assert ok
+        assert srv.hot_plugins.load_plugin("alpha", "/mock/alpha.so", 1u64, 0u64).is_ok()
+        assert managed_create(mut srv, "shelf_reject", "overworld", "void", 5i64)
+        assert sh_place_block_in_dim(mut srv, "shelf_reject", 2, 64, 2, 4u32, true)
+
+        let existing = sh_make_written_book(srv, "Preserved", "AuthorThree", "Do not overwrite")
+        let .Some(enc_existing) = plugin_stack_encode(srv, existing) else { assert false; return }
+        let .Some(enc_stone) = plugin_stack_encode(srv, menu_make_stack(srv, 1u32, 1u8)) else { assert false; return }
+        let .Some(enc_sword) = plugin_stack_encode(srv, menu_make_stack(srv, 2u32, 1u8)) else { assert false; return }
+
+        world_edit_queue(mut srv, "alpha", .ShelfWrite {
+            world: "shelf_reject", x: 2, y: 64, z: 2, request: 50u64, slot: 3, stack: enc_existing.clone(),
+        })
+        world_edit_flush(mut srv)
+
+        let failed_before = srv.world_edits.failed_ops
+        world_edit_queue(mut srv, "alpha", .ShelfWrite {
+            world: "shelf_reject", x: 2, y: 64, z: 2, request: 51u64, slot: 3, stack: enc_stone,
+        })
+        world_edit_queue(mut srv, "alpha", .ShelfWrite {
+            world: "shelf_reject", x: 2, y: 64, z: 2, request: 52u64, slot: 4, stack: enc_sword,
+        })
+        world_edit_queue(mut srv, "alpha", .ShelfWrite {
+            world: "shelf_reject", x: 2, y: 64, z: 2, request: 53u64, slot: 3, stack: "minecraft:missing|1|",
+        })
+        world_edit_queue(mut srv, "alpha", .ShelfWrite {
+            world: "shelf_reject", x: 2, y: 64, z: 2, request: 54u64, slot: 4, stack: "not-a-stack",
+        })
+        world_edit_queue(mut srv, "alpha", .ShelfWrite {
+            world: "shelf_reject", x: 2, y: 64, z: 2, request: 55u64, slot: 4, stack: "minecraft:book|1|zz",
+        })
+        world_edit_flush(mut srv)
+
+        assert srv.world_edits.failed_ops == failed_before + 5u64
+        for req in 51u64..=55u64 {
+            assert sh_kv_get(mut srv, st, "alpha", sh_receipt_key(req)).unwrap_or("").starts_with("error:")
+        }
+        let .Some(s3) = sh_read_shelf_slot_in_dim(mut srv, "shelf_reject", 2, 64, 2, 3u64) else { assert false; return }
+        assert ip_stacks_equal(existing, s3)
+        if sh_read_shelf_slot_in_dim(mut srv, "shelf_reject", 2, 64, 2, 4u64) is .Some(s4) {
+            assert xb_menu.is_empty(s4)
+        } else {
+            assert false
+        }
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+    std.sync.Shared.release_mutex(move st_lay)
+    std.sync.Shared.release_mutex(move st)
+}
+
+test "ShelfRead and ShelfWrite reject non-shelf blocks" {
+    let st = std.sync.Shared.new_mutex(ShelfMockState.new())
+    let st_lay = st.share()
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), HotLoader.ShelfMock(st_lay) } {
+        let (ok, srv) = sh_setup_plugin_server()
+        assert ok
+        assert srv.hot_plugins.load_plugin("alpha", "/mock/alpha.so", 1u64, 0u64).is_ok()
+        assert managed_create(mut srv, "shelf_blocks", "overworld", "void", 6i64)
+
+        assert sh_place_block_in_dim(mut srv, "shelf_blocks", 10, 64, 10, 0u32, false) // air
+        assert sh_place_block_in_dim(mut srv, "shelf_blocks", 11, 64, 10, 1u32, false) // stone
+        assert sh_place_block_in_dim(mut srv, "shelf_blocks", 12, 64, 10, 2u32, false) // chest
+        assert sh_place_block_in_dim(mut srv, "shelf_blocks", 13, 64, 10, 3u32, false) // regular bookshelf
+
+        let book = sh_make_written_book(srv, "Rejected", "AuthorFour", "Wrong block")
+        let .Some(enc_book) = plugin_stack_encode(srv, book) else { assert false; return }
+
+        let failed_before = srv.world_edits.failed_ops
+        let xs: Vec<i32> = [10, 11, 12, 13]
+        for i in 0u64..xs.len() {
+            let bx = xs[i]
+            let r_req = 60u64 + i * 2u64
+            let w_req = r_req + 1u64
+            world_edit_queue(mut srv, "alpha", .ShelfRead {
+                world: "shelf_blocks", x: bx, y: 64, z: 10, request: r_req,
+            })
+            world_edit_queue(mut srv, "alpha", .ShelfWrite {
+                world: "shelf_blocks", x: bx, y: 64, z: 10, request: w_req, slot: 0, stack: enc_book.clone(),
+            })
+        }
+        world_edit_flush(mut srv)
+
+        assert srv.world_edits.failed_ops == failed_before + 8u64
+        for req in 60u64..=67u64 {
+            assert sh_kv_get(mut srv, st, "alpha", sh_receipt_key(req)).unwrap_or("").starts_with("error:")
+        }
+        for i in 0u64..xs.len() {
+            assert !sh_has_shelf_be_in_dim(mut srv, "shelf_blocks", xs[i], 64, 10)
+        }
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+    std.sync.Shared.release_mutex(move st_lay)
+    std.sync.Shared.release_mutex(move st)
+}

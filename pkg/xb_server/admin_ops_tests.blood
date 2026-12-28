@@ -1,0 +1,389 @@
+/// Behavioral tests for `AdminOps` state, `/reply` & `/r`, `/hotrestart`
+/// pending handoff, `/viewdistance` live resize, `/mobcap`, `/profiler`,
+/// `/tps phases`, and `/pregen` permission/alias routing.
+namespace xb_server
+
+priv fn admin_ops_set_op(mut srv: ServerState, conn_raw: u64, level: u8) {
+    let (uuid, name) = match srv.sessions.get_view(conn_raw) {
+        .Some(s) => (s.uuid.to_dashed_str(), s.name.clone()),
+        .None => return,
+    }
+    srv.access.ops.push(AcOpEntry {
+        raw: "",
+        uuid,
+        name,
+        level,
+        bypasses_player_limit: false,
+    })
+}
+
+priv fn admin_ops_set_client_vd(mut srv: ServerState, conn_raw: u64, vd: u8) {
+    if srv.sessions.remove(conn_raw) is .Some(s) {
+        s.client_view_distance = vd
+        srv.sessions.insert(conn_raw, move s)
+    }
+}
+
+test "admin_ops reply and r track partners, honor vanish and disconnect cleanup, and reject console" {
+    let cfg = ServerConfig.default()
+    cfg.compression_threshold = -1
+    cfg.view_distance = 2u8
+    let srv = ServerState.minimal(move cfg)
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let lay = hub.share()
+
+    provide { std.sys.MemFs, xb_plugins.HotLoader.Noop, xb_net.NetTransport.Loopback(lay) } {
+        let alice = chunk_pacing_join(mut srv, hub, "Alice")
+        let bob = chunk_pacing_join(mut srv, hub, "Bob")
+        let _ = chunk_pacing_drain(hub, alice)
+        let _ = chunk_pacing_drain(hub, bob)
+
+        let .Some((syntax_r, _)) = handle_runtime_command_as(mut srv, .Some(alice.raw), "/r", false) else {
+            assert false
+            return
+        }
+        assert syntax_r.starts_with("Unknown or incomplete command")
+        assert chunk_pacing_count_pkt(chunk_pacing_drain(hub, alice).view_of(), xb_proto.PLAY_CB_SYSTEM_CHAT) == 2u64
+
+        let .Some((console_r, _)) = handle_runtime_console_command(mut srv, "/reply hi") else {
+            assert false
+            return
+        }
+        assert console_r == "Only players can use this command"
+
+        let .Some((no_partner, _)) = handle_runtime_command_as(mut srv, .Some(alice.raw), "/reply hi", false) else {
+            assert false
+            return
+        }
+        assert no_partner == "No tienes a nadie a quien responder."
+        assert chunk_pacing_count_pkt(chunk_pacing_drain(hub, alice).view_of(), xb_proto.PLAY_CB_SYSTEM_CHAT) == 1u64
+
+        let .Some((missing_caller, _)) = handle_runtime_command_as(mut srv, .Some(999999u64), "/r hi", false) else {
+            assert false
+            return
+        }
+        assert missing_caller == "Error: caller session not found"
+
+        admin_note_whisper(mut srv, 0u64, bob.raw)
+        admin_note_whisper(mut srv, alice.raw, alice.raw)
+        assert srv.admin_ops.last_whisper_partner.len() == 0u64
+
+        let alice_u = xb_proto.Uuid.offline_player("Alice")
+        let bob_u = xb_proto.Uuid.offline_player("Bob")
+        let charlie_u = xb_proto.Uuid.offline_player("Charlie")
+
+        admin_note_whisper(mut srv, alice.raw, bob.raw)
+        let .Some((ok_reply, stop_flag)) = handle_runtime_command_as(mut srv, .Some(alice.raw), "/r hello", false) else {
+            assert false
+            return
+        }
+        assert ok_reply.is_empty()
+        assert !stop_flag
+        let alice_ok = chunk_pacing_drain(hub, alice)
+        assert alice_ok.len() == 1u64 && alice_ok[0] == xb_proto.PLAY_CB_DISGUISED_CHAT
+        let bob_ok = chunk_pacing_drain(hub, bob)
+        assert bob_ok.len() == 1u64 && bob_ok[0] == xb_proto.PLAY_CB_DISGUISED_CHAT
+
+        let long_buf = std.text.Builder.with_capacity(260u64)
+        for _ in 0..257u64 {
+            long_buf.push_str("a")
+        }
+        let over_msg = long_buf.finish()
+        let .Some((too_long, _)) = handle_runtime_command_as(mut srv, .Some(alice.raw), "/reply $over_msg", false) else {
+            assert false
+            return
+        }
+        assert too_long == "Chat message was too long (257 > maximum 256 characters)"
+        assert chunk_pacing_count_pkt(chunk_pacing_drain(hub, alice).view_of(), xb_proto.PLAY_CB_SYSTEM_CHAT) == 1u64
+
+        srv.vanished_players.insert(bob.raw, 1u8)
+        let .Some((hidden_r, _)) = handle_runtime_command_as(mut srv, .Some(alice.raw), "/r secret", false) else {
+            assert false
+            return
+        }
+        assert hidden_r == "No player was found"
+        assert chunk_pacing_count_pkt(chunk_pacing_drain(hub, alice).view_of(), xb_proto.PLAY_CB_SYSTEM_CHAT) == 1u64
+        assert chunk_pacing_drain(hub, bob).is_empty()
+        let _ = srv.vanished_players.remove(bob.raw)
+
+        let .Some((bob_reply, _)) = handle_runtime_command_as(mut srv, .Some(bob.raw), "/reply back", false) else {
+            assert false
+            return
+        }
+        assert bob_reply.is_empty()
+        let alice_back = chunk_pacing_drain(hub, alice)
+        assert alice_back.len() == 1u64 && alice_back[0] == xb_proto.PLAY_CB_DISGUISED_CHAT
+        let bob_back = chunk_pacing_drain(hub, bob)
+        assert bob_back.len() == 1u64 && bob_back[0] == xb_proto.PLAY_CB_DISGUISED_CHAT
+
+        // Offline conn note must not overwrite an existing valid UUID partner.
+        admin_note_whisper(mut srv, alice.raw, 999999u64)
+        assert srv.admin_ops.last_whisper_partner.lookup(alice_u) == .Some(bob_u)
+        assert srv.admin_ops.last_whisper_partner.lookup(bob_u) == .Some(alice_u)
+
+        // Disconnect preserves UUID-keyed conversation; offline reply fails without clearing it.
+        remove_session(mut srv, bob.raw)
+        admin_ops_forget_player(mut srv, bob.raw)
+        assert srv.admin_ops.last_whisper_partner.lookup(alice_u) == .Some(bob_u)
+        assert srv.admin_ops.last_whisper_partner.lookup(bob_u) == .Some(alice_u)
+        let .Some((after_leave, _)) = handle_runtime_command_as(mut srv, .Some(alice.raw), "/r gone", false) else {
+            assert false
+            return
+        }
+        assert after_leave == "No player was found"
+        assert srv.admin_ops.last_whisper_partner.lookup(alice_u) == .Some(bob_u)
+        let _ = chunk_pacing_drain(hub, alice)
+
+        // Another player joining cannot hijack Alice's conversation via slot reuse.
+        let charlie = chunk_pacing_join(mut srv, hub, "Charlie")
+        let _ = chunk_pacing_drain(hub, charlie)
+        let .Some((still_offline, _)) = handle_runtime_command_as(mut srv, .Some(alice.raw), "/reply ping", false) else {
+            assert false
+            return
+        }
+        assert still_offline == "No player was found"
+        assert chunk_pacing_count_pkt(chunk_pacing_drain(hub, charlie).view_of(), xb_proto.PLAY_CB_DISGUISED_CHAT) == 0u64
+        let _ = chunk_pacing_drain(hub, alice)
+
+        // Reconnect restores /reply both ways using stable UUID.
+        let bob2 = chunk_pacing_join(mut srv, hub, "Bob")
+        let _ = chunk_pacing_drain(hub, bob2)
+        let .Some((reconn_a, _)) = handle_runtime_command_as(mut srv, .Some(alice.raw), "/r back2", false) else {
+            assert false
+            return
+        }
+        assert reconn_a.is_empty()
+        assert chunk_pacing_count_pkt(chunk_pacing_drain(hub, alice).view_of(), xb_proto.PLAY_CB_DISGUISED_CHAT) == 1u64
+        assert chunk_pacing_count_pkt(chunk_pacing_drain(hub, bob2).view_of(), xb_proto.PLAY_CB_DISGUISED_CHAT) == 1u64
+        assert chunk_pacing_count_pkt(chunk_pacing_drain(hub, charlie).view_of(), xb_proto.PLAY_CB_DISGUISED_CHAT) == 0u64
+        let .Some((reconn_b, _)) = handle_runtime_command_as(mut srv, .Some(bob2.raw), "/reply again", false) else {
+            assert false
+            return
+        }
+        assert reconn_b.is_empty()
+        assert chunk_pacing_count_pkt(chunk_pacing_drain(hub, alice).view_of(), xb_proto.PLAY_CB_DISGUISED_CHAT) == 1u64
+        assert chunk_pacing_count_pkt(chunk_pacing_drain(hub, bob2).view_of(), xb_proto.PLAY_CB_DISGUISED_CHAT) == 1u64
+
+        // Last sender wins in both directions.
+        admin_note_whisper(mut srv, charlie.raw, bob2.raw)
+        assert srv.admin_ops.last_whisper_partner.lookup(bob_u) == .Some(charlie_u)
+        let .Some((alice_takeover, _)) = handle_runtime_command_as(mut srv, .Some(alice.raw), "/r mine", false) else {
+            assert false
+            return
+        }
+        assert alice_takeover.is_empty()
+        assert srv.admin_ops.last_whisper_partner.lookup(bob_u) == .Some(alice_u)
+        let _ = chunk_pacing_drain(hub, alice)
+        let _ = chunk_pacing_drain(hub, bob2)
+        let .Some((bob_to_alice, _)) = handle_runtime_command_as(mut srv, .Some(bob2.raw), "/r confirmed", false) else {
+            assert false
+            return
+        }
+        assert bob_to_alice.is_empty()
+        assert chunk_pacing_count_pkt(chunk_pacing_drain(hub, alice).view_of(), xb_proto.PLAY_CB_DISGUISED_CHAT) == 1u64
+        assert chunk_pacing_count_pkt(chunk_pacing_drain(hub, charlie).view_of(), xb_proto.PLAY_CB_DISGUISED_CHAT) == 0u64
+    }
+
+    std.sync.Shared.release_mutex(move lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "admin_ops hotrestart checks op 4, queues pending flag, rejects duplicates, and masks pregen alias" {
+    let cfg = ServerConfig.default()
+    cfg.compression_threshold = -1
+    cfg.view_distance = 2u8
+    let srv = ServerState.minimal(move cfg)
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let lay = hub.share()
+
+    provide { std.sys.MemFs, xb_plugins.HotLoader.Noop, xb_net.NetTransport.Loopback(lay) } {
+        let user = chunk_pacing_join(mut srv, hub, "User")
+        let admin = chunk_pacing_join(mut srv, hub, "Admin")
+        admin_ops_set_op(mut srv, admin.raw, 4u8)
+        let _ = chunk_pacing_drain(hub, user)
+        let _ = chunk_pacing_drain(hub, admin)
+
+        let .Some((denied, _)) = handle_runtime_command_as(mut srv, .Some(user.raw), "/hotrestart", false) else {
+            assert false
+            return
+        }
+        assert denied.starts_with("Unknown or incomplete command")
+        assert !srv.admin_ops.restart_requested
+
+        let .Some((pregen_denied, _)) = handle_runtime_command_as(mut srv, .Some(user.raw), "/pregenerate", false) else {
+            assert false
+            return
+        }
+        assert pregen_denied.starts_with("Unknown or incomplete command")
+
+        let .Some((pregen_bare, _)) = handle_runtime_console_command(mut srv, "/pregenerate") else {
+            assert false
+            return
+        }
+        assert pregen_bare.starts_with("Syntax error") || pregen_bare.contains("Unknown or incomplete command")
+
+        let .Some((bad_args, _)) = handle_runtime_command_as(mut srv, .Some(admin.raw), "/hotrestart now", false) else {
+            assert false
+            return
+        }
+        assert bad_args.contains("Unknown or incomplete command")
+        assert !srv.admin_ops.restart_requested
+
+        let .Some((queued, _)) = handle_runtime_command_as(mut srv, .Some(admin.raw), "/hotrestart", false) else {
+            assert false
+            return
+        }
+        assert queued.contains("Hot restart requested")
+        assert srv.admin_ops.restart_requested
+
+        let .Some((dup, _)) = handle_runtime_command_as(mut srv, .Some(admin.raw), "/hotrestart", false) else {
+            assert false
+            return
+        }
+        assert dup == "Failed: hot restart already requested"
+
+        srv.admin_ops.restart_requested = false
+        srv.hot_standby = .Some((1, 2, 100u64))
+        let .Some((busy, _)) = handle_runtime_command_as(mut srv, .Some(admin.raw), "/hotrestart", false) else {
+            assert false
+            return
+        }
+        assert busy == "Failed: hot restart already in progress"
+        assert !srv.admin_ops.restart_requested
+    }
+
+    std.sync.Shared.release_mutex(move lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "admin_ops viewdistance resizes only affected players and applies live" {
+    let cfg = ServerConfig.default()
+    cfg.compression_threshold = -1
+    cfg.view_distance = 4u8
+    let srv = ServerState.minimal(move cfg)
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let lay = hub.share()
+
+    provide { std.sys.MemFs, xb_plugins.HotLoader.Noop, xb_net.NetTransport.Loopback(lay) } {
+        let capped = chunk_pacing_join(mut srv, hub, "Capped")
+        let wide = chunk_pacing_join(mut srv, hub, "Wide")
+        admin_ops_set_client_vd(mut srv, capped.raw, 3u8)
+        admin_ops_set_client_vd(mut srv, wide.raw, 0u8)
+        let _ = chunk_pacing_drain(hub, capped)
+        let _ = chunk_pacing_drain(hub, wide)
+
+        let .Some((too_low, _)) = handle_runtime_console_command(mut srv, "/viewdistance 1") else {
+            assert false
+            return
+        }
+        assert too_low.contains("at least 2")
+
+        let .Some((too_high, _)) = handle_runtime_console_command(mut srv, "/viewdistance 17") else {
+            assert false
+            return
+        }
+        assert too_high.contains("MAX_VIEW_DISTANCE")
+
+        let .Some((grow, _)) = handle_runtime_console_command(mut srv, "/viewdistance 8") else {
+            assert false
+            return
+        }
+        assert srv.config.view_distance == 8u8
+        assert grow.contains("1 player resized")
+        assert srv.pending_view_changes.is_empty()
+
+        let .Some((same, _)) = handle_runtime_console_command(mut srv, "/viewdistance 8") else {
+            assert false
+            return
+        }
+        assert same.contains("already 8 chunks")
+
+        let .Some((shrink, _)) = handle_runtime_console_command(mut srv, "/viewdistance 2") else {
+            assert false
+            return
+        }
+        assert srv.config.view_distance == 2u8
+        assert shrink.contains("2 players resized")
+        assert srv.pending_view_changes.is_empty()
+    }
+
+    std.sync.Shared.release_mutex(move lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "admin_ops mobcap and profiler report authoritative live status" {
+    let cfg = ServerConfig.default()
+    cfg.compression_threshold = -1
+    cfg.view_distance = 2u8
+    let srv = ServerState.minimal(move cfg)
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let lay = hub.share()
+
+    provide { std.sys.MemFs, xb_plugins.HotLoader.Noop, xb_net.NetTransport.Loopback(lay) } {
+        let _ = srv.stage8.mobs.spawn_mob(.Zombie, 10.0, -60.0, 10.0)
+        let .Some((mc_q, _)) = handle_runtime_console_command(mut srv, "/mobcap monsters") else {
+            assert false
+            return
+        }
+        assert mc_q.contains("monsters=1/70")
+
+        let .Some((mc_set, _)) = handle_runtime_console_command(mut srv, "/mobcap monsters 10") else {
+            assert false
+            return
+        }
+        assert mc_set.contains("unavailable")
+
+        let .Some((mc_bad, _)) = handle_runtime_console_command(mut srv, "/mobcap bogus") else {
+            assert false
+            return
+        }
+        assert mc_bad.contains("Unknown mob cap category")
+
+        let .Some((bad_flag, _)) = handle_runtime_console_command(mut srv, "/profiler start --interval 5") else {
+            assert false
+            return
+        }
+        assert bad_flag.contains("not supported")
+
+        let .Some((p_start, _)) = handle_runtime_console_command(mut srv, "/profiler start") else {
+            assert false
+            return
+        }
+        assert p_start.contains("started")
+        ops_record_tick_ns(mut srv, 60_000_000u64)
+
+        let .Some((p_info, _)) = handle_runtime_console_command(mut srv, "/profiler info") else {
+            assert false
+            return
+        }
+        assert p_info.contains("active")
+        assert p_info.contains("ticks=1")
+
+        let .Some((p_spikes, _)) = handle_runtime_console_command(mut srv, "/profiler spikes") else {
+            assert false
+            return
+        }
+        assert p_spikes.contains("slow ticks")
+
+        let .Some((tps_phases, _)) = handle_runtime_console_command(mut srv, "/tps phases") else {
+            assert false
+            return
+        }
+        assert tps_phases.contains("tick-total samples only")
+
+        let .Some((p_cancel, _)) = handle_runtime_console_command(mut srv, "/profiler cancel") else {
+            assert false
+            return
+        }
+        assert p_cancel.contains("cancelled")
+
+        let .Some((p_idle, _)) = handle_runtime_console_command(mut srv, "/profiler info") else {
+            assert false
+            return
+        }
+        assert p_idle.contains("no profiling session active")
+    }
+
+    std.sync.Shared.release_mutex(move lay)
+    std.sync.Shared.release_mutex(move hub)
+}

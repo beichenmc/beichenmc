@@ -1,0 +1,246 @@
+/// Regression tests for `HotActorMeta.event_stack`/`event_hand`, transient cleanup,
+/// `dispatch_pickup_attempt` early cancel, and item craft/consume/use context copies.
+namespace xb_plugins
+
+priv struct AttemptSlotRecord {
+    calls: u64 = 0u64,
+    cancel: bool = false,
+    cancel_reason: str = "",
+    last_kind: u32 = 0u32,
+    last_target_id: u64 = 0u64,
+    last_text: str = "",
+    last_int: i64 = 0i64,
+    last_stack: str = "",
+    last_hand: i32 = -1i32,
+    last_world: str = "",
+}
+
+priv fn AttemptSlotRecord.new() -> AttemptSlotRecord {
+    AttemptSlotRecord {
+        calls: 0u64,
+        cancel: false,
+        cancel_reason: "",
+        last_kind: 0u32,
+        last_target_id: 0u64,
+        last_text: "",
+        last_int: 0i64,
+        last_stack: "",
+        last_hand: -1i32,
+        last_world: "",
+    }
+}
+
+priv struct AttemptMockState {
+    first: AttemptSlotRecord,
+    second: AttemptSlotRecord,
+}
+
+priv fn AttemptMockState.new() -> AttemptMockState {
+    AttemptMockState {
+        first: AttemptSlotRecord.new(),
+        second: AttemptSlotRecord.new(),
+    }
+}
+
+priv fn attempt_record(mut rec: AttemptSlotRecord, ctx: xb_api.HotPluginContext) -> (bool, str) {
+    rec.calls += 1u64
+    rec.last_kind = ctx.event_kind
+    rec.last_target_id = ctx.target_id
+    rec.last_text = xb_api.own_str(ctx.text_arg)
+    rec.last_int = ctx.int_arg
+    rec.last_stack = xb_api.own_str(ctx.event_stack)
+    rec.last_hand = ctx.event_hand
+    rec.last_world = xb_api.own_str(ctx.world_name)
+    (rec.cancel, xb_api.own_str(rec.cancel_reason))
+}
+
+priv layer HotLoader.AttemptMock(
+    st: std.sync.Shared<std.sync.Mutex<AttemptMockState>>,
+): HotLoader {
+    fn open(path: str) -> u64 {
+        if path == "/tmp/attempt_first.so" { 5201u64 }
+        else if path == "/tmp/attempt_second.so" { 5202u64 }
+        else { 0u64 }
+    }
+    fn abi_version(lib: u64) -> u32 {
+        if lib == 5201u64 || lib == 5202u64 { xb_api.HOT_ABI_VERSION } else { 0u32 }
+    }
+    fn resolve_on_event(lib: u64) -> u64 { lib }
+    fn invoke_on_event(fn_ptr: u64, ctx_handle: u64) -> i32 {
+        let ev = std.hot.with_box<xb_api.HotPluginContext, u32>(ctx_handle) { ctx => ctx.event_kind }
+        if ev == xb_api.HOT_EVENT_LOAD || ev == xb_api.HOT_EVENT_UNLOAD {
+            return xb_api.HOT_RET_ALLOW
+        }
+        let (should_cancel, reason) = std.hot.with_box<xb_api.HotPluginContext, (bool, str)>(ctx_handle) { ctx =>
+            std.sync.Shared.with_mutex(st) { mut s =>
+                if fn_ptr == 5201u64 {
+                    attempt_record(mut s.first, ctx)
+                } else {
+                    attempt_record(mut s.second, ctx)
+                }
+            }
+        }
+        if should_cancel {
+            std.hot.with_box_mut<xb_api.HotPluginContext, ()>(ctx_handle) { mut ctx =>
+                ctx.cancel_event = true
+                ctx.cancel_reason = xb_api.own_str(reason)
+            }
+            return xb_api.HOT_RET_CANCEL
+        }
+        xb_api.HOT_RET_ALLOW
+    }
+    fn invoke_unguarded(_fn_ptr: u64, _ctx_handle: u64) -> i32 { xb_api.HOT_RET_ALLOW }
+    fn close(_lib: u64) -> i32 { 0i32 }
+    fn last_error() -> str { "attempt_mock_fault" }
+}
+
+test "HotActorMeta defaults and apply_actor_meta/clear_transient_fields handle event_stack and event_hand" {
+    let empty = HotActorMeta.empty()
+    assert empty.event_stack == ""
+    assert empty.event_hand == -1i32
+
+    let basic = HotActorMeta.basic(7u64, "Alice")
+    assert basic.event_stack == ""
+    assert basic.event_hand == -1i32
+
+    let actor = HotActorMeta.basic(7u64, "Alice")
+    actor.event_stack = xb_api.own_str("minecraft:apple|3|0a00")
+    actor.event_hand = 1i32
+
+    let ctx = xb_api.HotPluginContext.new("test")
+    ctx.prepare_event(xb_api.HOT_EVENT_ITEM_PICKUP_ATTEMPT, 10u64, 1u64)
+    assert ctx.event_stack == ""
+    assert ctx.event_hand == -1i32
+
+    apply_actor_meta(mut ctx, actor)
+    assert ctx.event_stack == "minecraft:apple|3|0a00"
+    assert ctx.event_hand == 1i32
+
+    clear_transient_fields(mut ctx)
+    assert ctx.event_stack == ""
+    assert ctx.event_hand == -1i32
+}
+
+test "dispatch_pickup_attempt copies context, clears transients, and cancels early" {
+    let st = std.sync.Shared.new_mutex(AttemptMockState.new())
+    let lay = st.share()
+    let mgr = HotPluginManager.new()
+    provide { HotLoader.AttemptMock(lay) } {
+        assert mgr.load_plugin("first", "/tmp/attempt_first.so", 1u64, 2u64).is_ok()
+        assert mgr.load_plugin("second", "/tmp/attempt_second.so", 1u64, 2u64).is_ok()
+
+        let actor = HotActorMeta.basic(11u64, "Alice")
+        actor.event_stack = xb_api.own_str("minecraft:diamond|2|beef")
+        actor.event_hand = 0i32
+        let actions: Vec<xb_api.PluginAction> = []
+
+        let allow = mgr.dispatch_pickup_attempt(
+            5u64, 2u64, actor, 42u32, "minecraft:diamond", 2i64, mut actions,
+        )
+        assert allow is .Allow
+        std.sync.Shared.with_mutex(st) { mut s =>
+            assert s.first.calls == 1u64
+            assert s.second.calls == 1u64
+            assert s.first.last_kind == xb_api.HOT_EVENT_ITEM_PICKUP_ATTEMPT
+            assert s.first.last_target_id == 42u64
+            assert s.first.last_text == "minecraft:diamond"
+            assert s.first.last_int == 2i64
+            assert s.first.last_stack == "minecraft:diamond|2|beef"
+            assert s.first.last_hand == 0i32
+            assert s.second.last_kind == xb_api.HOT_EVENT_ITEM_PICKUP_ATTEMPT
+            assert s.second.last_stack == "minecraft:diamond|2|beef"
+            assert s.second.last_hand == 0i32
+            s.first.cancel = true
+            s.first.cancel_reason = xb_api.own_str("pickup_blocked")
+        }
+
+        let first_h = mgr.entries[0].ctx_handle
+        std.hot.with_box<xb_api.HotPluginContext, ()>(first_h) { ctx =>
+            assert ctx.event_stack == ""
+            assert ctx.event_hand == -1i32
+        }
+
+        let denied = mgr.dispatch_pickup_attempt(
+            6u64, 2u64, actor, 42u32, "minecraft:diamond", 2i64, mut actions,
+        )
+        let denied_ok = match denied {
+            .Cancel { reason: .Some(r) } => r == "pickup_blocked",
+            _ => false,
+        }
+        assert denied_ok
+        std.sync.Shared.with_mutex(st) { mut s =>
+            assert s.first.calls == 2u64
+            assert s.second.calls == 1u64
+        }
+
+        mgr.close_all()
+    }
+    std.sync.Shared.release_mutex(move lay)
+    std.sync.Shared.release_mutex(move st)
+}
+
+test "item craft, consume, and use copy event_stack and event_hand and clear after dispatch" {
+    let st = std.sync.Shared.new_mutex(AttemptMockState.new())
+    let lay = st.share()
+    let mgr = HotPluginManager.new()
+    provide { HotLoader.AttemptMock(lay) } {
+        assert mgr.load_plugin("first", "/tmp/attempt_first.so", 1u64, 2u64).is_ok()
+        let actor = HotActorMeta.basic(12u64, "Bob")
+        actor.event_stack = xb_api.own_str("minecraft:suspicious_stew|1|0a01")
+        actor.event_hand = 1i32
+        let actions: Vec<xb_api.PluginAction> = []
+
+        let (craft_dec, _) = mgr.dispatch_item_craft(
+            10u64, 2u64, actor, 100u32, "minecraft:stick", 4i64, "crafting_3x3", mut actions,
+        )
+        assert craft_dec is .Allow
+        std.sync.Shared.with_mutex(st) { mut s =>
+            assert s.first.last_kind == xb_api.HOT_EVENT_ITEM_CRAFT
+            assert s.first.last_stack == "minecraft:suspicious_stew|1|0a01"
+            assert s.first.last_hand == 1i32
+        }
+
+        let consume_dec = mgr.dispatch_item_consume(
+            11u64, 2u64, actor, 101u32, "minecraft:suspicious_stew", 1i64, mut actions,
+        )
+        assert consume_dec is .Allow
+        std.sync.Shared.with_mutex(st) { mut s =>
+            assert s.first.last_kind == xb_api.HOT_EVENT_ITEM_CONSUME
+            assert s.first.last_stack == "minecraft:suspicious_stew|1|0a01"
+            assert s.first.last_hand == 1i32
+        }
+
+        let use_actor = HotActorMeta.basic(12u64, "Bob")
+        use_actor.event_stack = xb_api.own_str("ns_a:wand|1|cafe")
+        let use_dec = mgr.dispatch_mod_item_for_owner(
+            "first",
+            xb_api.HOT_EVENT_MOD_ITEM_USE,
+            12u64,
+            2u64,
+            use_actor,
+            "ns_a:wand",
+            1i32,
+            0.0f32,
+            0.0f32,
+            0u64,
+            "",
+            mut actions,
+        )
+        assert use_dec is .Allow
+        std.sync.Shared.with_mutex(st) { mut s =>
+            assert s.first.last_kind == xb_api.HOT_EVENT_MOD_ITEM_USE
+            assert s.first.last_stack == "ns_a:wand|1|cafe"
+            assert s.first.last_hand == 1i32
+        }
+
+        let first_h = mgr.entries[0].ctx_handle
+        std.hot.with_box<xb_api.HotPluginContext, ()>(first_h) { ctx =>
+            assert ctx.event_stack == ""
+            assert ctx.event_hand == -1i32
+        }
+
+        mgr.close_all()
+    }
+    std.sync.Shared.release_mutex(move lay)
+    std.sync.Shared.release_mutex(move st)
+}

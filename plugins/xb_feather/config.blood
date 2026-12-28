@@ -1,0 +1,467 @@
+/// Command manifest registration, OID-v3 world binding (RFC 4122 MD5),
+/// mod-list diffing, and YAML `config.yml` parsing for `xb_feather` (`caps: []`).
+namespace xb_feather
+
+/// Host command manifest registering `feather` at op level 2 (no subcommand literals,
+/// matching the Rust command tree).
+/// Omits `permissions`/`command-permissions` tables so the host does not
+/// classify this utility plugin as a game profile.
+pub const COMMAND_SCHEMA_JSON: str = "{\"commands\":{\"feather\":{\"op\":2,\"denied\":\"[Feather] No permission (requires op >= 2).\"}}}"
+
+/// S2C message ID for world change binding (`Uuid::new_v3(&NAMESPACE_OID, world_key)`).
+pub const S2C_WORLD_CHANGE: i32 = 10i32
+
+/// Persistent activity toggle and metadata keys in `ctx.kv`.
+pub const KEY_ACTIVITY_ENABLED: str = "feather:activity:enabled"
+pub const KEY_CONFIG_LOADED: str = "feather:config_loaded"
+
+// RFC 4122 NAMESPACE_OID: 6ba7b812-9dad-11d1-80b4-00c04fd430c8
+priv fn oid_namespace_bytes() -> Vec<u8> {
+    [
+        0x6bu8, 0xa7u8, 0xb8u8, 0x12u8,
+        0x9du8, 0xadu8, 0x11u8, 0xd1u8,
+        0x80u8, 0xb4u8, 0x00u8, 0xc0u8,
+        0x4fu8, 0xd4u8, 0x30u8, 0xc8u8,
+    ]
+}
+
+@overflow(wrap)
+priv fn rotl32(x: u32, s: u32) -> u32 {
+    (x << s) | (x >> (32u32 - s))
+}
+
+@overflow(wrap)
+priv fn md5_f(b: u32, c: u32, d: u32) -> u32 {
+    (b & c) | ((b ^ 0xFFFF_FFFFu32) & d)
+}
+
+@overflow(wrap)
+priv fn md5_g(b: u32, c: u32, d: u32) -> u32 {
+    (d & b) | ((d ^ 0xFFFF_FFFFu32) & c)
+}
+
+@overflow(wrap)
+priv fn md5_h(b: u32, c: u32, d: u32) -> u32 {
+    b ^ c ^ d
+}
+
+@overflow(wrap)
+priv fn md5_i(b: u32, c: u32, d: u32) -> u32 {
+    c ^ (b | (d ^ 0xFFFF_FFFFu32))
+}
+
+priv fn md5_k_table() -> Vec<u32> {
+    [
+        0xd76aa478u32, 0xe8c7b756u32, 0x242070dbu32, 0xc1bdceeeu32,
+        0xf57c0fafu32, 0x4787c62au32, 0xa8304613u32, 0xfd469501u32,
+        0x698098d8u32, 0x8b44f7afu32, 0xffff5bb1u32, 0x895cd7beu32,
+        0x6b901122u32, 0xfd987193u32, 0xa679438eu32, 0x49b40821u32,
+        0xf61e2562u32, 0xc040b340u32, 0x265e5a51u32, 0xe9b6c7aau32,
+        0xd62f105du32, 0x02441453u32, 0xd8a1e681u32, 0xe7d3fbc8u32,
+        0x21e1cde6u32, 0xc33707d6u32, 0xf4d50d87u32, 0x455a14edu32,
+        0xa9e3e905u32, 0xfcefa3f8u32, 0x676f02d9u32, 0x8d2a4c8au32,
+        0xfffa3942u32, 0x8771f681u32, 0x6d9d6122u32, 0xfde5380cu32,
+        0xa4beea44u32, 0x4bdecfa9u32, 0xf6bb4b60u32, 0xbebfbc70u32,
+        0x289b7ec6u32, 0xeaa127fau32, 0xd4ef3085u32, 0x04881d05u32,
+        0xd9d4d039u32, 0xe6db99e5u32, 0x1fa27cf8u32, 0xc4ac5665u32,
+        0xf4292244u32, 0x432aff97u32, 0xab9423a7u32, 0xfc93a039u32,
+        0x655b59c3u32, 0x8f0ccc92u32, 0xffeff47du32, 0x85845dd1u32,
+        0x6fa87e4fu32, 0xfe2ce6e0u32, 0xa3014314u32, 0x4e0811a1u32,
+        0xf7537e82u32, 0xbd3af235u32, 0x2ad7d2bbu32, 0xeb86d391u32,
+    ]
+}
+
+priv fn md5_s_table() -> Vec<u32> {
+    [
+        7u32, 12u32, 17u32, 22u32, 7u32, 12u32, 17u32, 22u32,
+        7u32, 12u32, 17u32, 22u32, 7u32, 12u32, 17u32, 22u32,
+        5u32,  9u32, 14u32, 20u32, 5u32,  9u32, 14u32, 20u32,
+        5u32,  9u32, 14u32, 20u32, 5u32,  9u32, 14u32, 20u32,
+        4u32, 11u32, 16u32, 23u32, 4u32, 11u32, 16u32, 23u32,
+        4u32, 11u32, 16u32, 23u32, 4u32, 11u32, 16u32, 23u32,
+        6u32, 10u32, 15u32, 21u32, 6u32, 10u32, 15u32, 21u32,
+        6u32, 10u32, 15u32, 21u32, 6u32, 10u32, 15u32, 21u32,
+    ]
+}
+
+priv fn read_u32_le(data: [u8], off: u64) -> u32 {
+    data[off].to_u32()
+        | (data[off + 1u64].to_u32() << 8u32)
+        | (data[off + 2u64].to_u32() << 16u32)
+        | (data[off + 3u64].to_u32() << 24u32)
+}
+
+priv fn push_u32_le(mut out: Vec<u8>, v: u32) {
+    out.push((v & 0xFFu32).to_u8())
+    out.push(((v >> 8u32) & 0xFFu32).to_u8())
+    out.push(((v >> 16u32) & 0xFFu32).to_u8())
+    out.push(((v >> 24u32) & 0xFFu32).to_u8())
+}
+
+/// Computes the RFC 1321 MD5 digest of `input` (16 bytes).
+@overflow(wrap)
+pub fn md5_bytes(input: [u8]) -> Vec<u8> {
+    let bit_len = input.len() * 8u64
+    let msg: Vec<u8> = Vec.with_capacity(input.len() + 72u64)
+    msg.push_bytes(input)
+    msg.push(0x80u8)
+    while (msg.len() % 64u64) != 56u64 {
+        msg.push(0u8)
+    }
+    for i in 0u64..8u64 {
+        msg.push(((bit_len >> (i * 8u64)) & 0xFFu64).to_u8())
+    }
+
+    let k = md5_k_table()
+    let s = md5_s_table()
+    let a0: u32 = 0x67452301u32
+    let b0: u32 = 0xefcdab89u32
+    let c0: u32 = 0x98badcfeu32
+    let d0: u32 = 0x10325476u32
+
+    let offset: u64 = 0u64
+    let m: Vec<u32> = Vec.with_capacity(16u64)
+    while offset < msg.len() {
+        m.clear()
+        for j in 0u64..16u64 {
+            m.push(read_u32_le(msg.view_of(), offset + j * 4u64))
+        }
+        let a = a0
+        let b = b0
+        let c = c0
+        let d = d0
+        for i in 0u64..64u64 {
+            let f_val: u32 = 0u32
+            let g_idx: u64 = 0u64
+            if i < 16u64 {
+                f_val = md5_f(b, c, d)
+                g_idx = i
+            } else if i < 32u64 {
+                f_val = md5_g(b, c, d)
+                g_idx = (5u64 * i + 1u64) % 16u64
+            } else if i < 48u64 {
+                f_val = md5_h(b, c, d)
+                g_idx = (3u64 * i + 5u64) % 16u64
+            } else {
+                f_val = md5_i(b, c, d)
+                g_idx = (7u64 * i) % 16u64
+            }
+            let tmp = d
+            d = c
+            c = b
+            b = b + rotl32(a + f_val + k[i] + m[g_idx], s[i])
+            a = tmp
+        }
+        a0 = a0 + a
+        b0 = b0 + b
+        c0 = c0 + c
+        d0 = d0 + d
+        offset += 64u64
+    }
+
+    let digest: Vec<u8> = Vec.with_capacity(16u64)
+    push_u32_le(mut digest, a0)
+    push_u32_le(mut digest, b0)
+    push_u32_le(mut digest, c0)
+    push_u32_le(mut digest, d0)
+    digest
+}
+
+/// Computes RFC 4122 UUID v3 with `NAMESPACE_OID`, matching Rust
+/// `Uuid::new_v3(&Uuid::NAMESPACE_OID, world_key.as_bytes())`.
+pub fn uuid_v3_oid(world_key: str) -> Vec<u8> {
+    let buf = std.bytes.Bytes.with_capacity(16u64 + world_key.len())
+    let ns = oid_namespace_bytes()
+    buf.push_bytes(ns.view_of())
+    buf.push_str(world_key)
+    let hash = md5_bytes(buf.view_of())
+    hash[6u64] = (hash[6u64] & 0x0Fu8) | 0x30u8
+    hash[8u64] = (hash[8u64] & 0x3Fu8) | 0x80u8
+    hash
+}
+
+/// Normalizes host world/dimension aliases to the canonical `namespace:path`
+/// dimension identifier emitted by the Rust plugin bridge (`level.dimension_name`).
+/// Returns `""` for empty/whitespace-only inputs; preserves unknown custom keys.
+pub fn canonical_dimension_key(world_key: str) -> str {
+    let trimmed = world_key.trim()
+    if trimmed.is_empty() {
+        return ""
+    }
+    let low = ascii_lower(trimmed)
+    if low == "world" || low == "overworld" || low == "minecraft:overworld" {
+        "minecraft:overworld"
+    } else if low == "nether" || low == "the_nether" || low == "world_nether"
+        || low == "minecraft:nether" || low == "minecraft:the_nether"
+    {
+        "minecraft:the_nether"
+    } else if low == "end" || low == "the_end" || low == "world_the_end"
+        || low == "minecraft:end" || low == "minecraft:the_end"
+    {
+        "minecraft:the_end"
+    } else {
+        xb_api.own_str(trimmed)
+    }
+}
+
+/// Encodes `S2CWorldChange` (`VarInt(10)` + 16-byte OID-v3 UUID over the
+/// canonical dimension key matching Rust `Uuid::new_v3(&NAMESPACE_OID, key)`).
+pub fn encode_world_change(world_key: str) -> Vec<u8> {
+    let canonical = canonical_dimension_key(world_key)
+    let uuid = uuid_v3_oid(canonical)
+    let out = std.bytes.Bytes.with_capacity(18u64)
+    write_varint(mut out, S2C_WORLD_CHANGE)
+    out.push_bytes(uuid.view_of())
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Computes `(added, removed)` between `old` and `new` mod lists preserving order.
+pub fn diff_mod_lists(old: [str], new: [str]) -> (Vec<str>, Vec<str>) {
+    let added: Vec<str> = []
+    let removed: Vec<str> = []
+    for i in 0u64..new.len() {
+        let item = new[i]
+        let found = false
+        for j in 0u64..old.len() {
+            if old[j] == item {
+                found = true
+                break
+            }
+        }
+        if !found {
+            added.push(xb_api.own_str(item))
+        }
+    }
+    for i in 0u64..old.len() {
+        let item = old[i]
+        let found = false
+        for j in 0u64..new.len() {
+            if new[j] == item {
+                found = true
+                break
+            }
+        }
+        if !found {
+            removed.push(xb_api.own_str(item))
+        }
+    }
+    (added, removed)
+}
+
+// ---------------------------------------------------------------------------
+// Minimal YAML `config.yml` reader for FeatherBridge
+// ---------------------------------------------------------------------------
+
+priv fn strip_yaml_comment(raw: str) -> str {
+    let n = raw.len()
+    let in_single = false
+    let in_double = false
+    for i in 0u64..n {
+        let b = raw.byte(i)
+        if in_double {
+            if b == 34u8 { in_double = false }
+        } else if in_single {
+            if b == 39u8 { in_single = false }
+        } else if b == 34u8 {
+            in_double = true
+        } else if b == 39u8 {
+            in_single = true
+        } else if b == 35u8 {
+            if i == 0u64 || raw.byte(i - 1u64) == 32u8 || raw.byte(i - 1u64) == 9u8 {
+                return raw[0u64..i].trim()
+            }
+        }
+    }
+    raw.trim()
+}
+
+priv fn unquote_scalar(raw: str) -> str {
+    let s = strip_yaml_comment(raw)
+    let n = s.len()
+    if n >= 2u64
+        && ((s.byte(0u64) == 34u8 && s.byte(n - 1u64) == 34u8)
+            || (s.byte(0u64) == 39u8 && s.byte(n - 1u64) == 39u8))
+    {
+        return xb_api.own_str(s[1u64..(n - 1u64)])
+    }
+    xb_api.own_str(s)
+}
+
+priv fn parse_inline_list(raw: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let s = strip_yaml_comment(raw)
+    let n = s.len()
+    if n < 2u64 || s.byte(0u64) != 91u8 || s.byte(n - 1u64) != 93u8 {
+        return out
+    }
+    let inner = s[1u64..(n - 1u64)].trim()
+    if inner.is_empty() {
+        return out
+    }
+    let parts = inner.split(",")
+    for i in 0u64..parts.len() {
+        let item = unquote_scalar(parts[i])
+        if !item.is_empty() {
+            out.push(item)
+        }
+    }
+    out
+}
+
+priv fn leading_spaces(line: str) -> u64 {
+    let i: u64 = 0u64
+    while i < line.len() && (line.byte(i) == 32u8 || line.byte(i) == 9u8) {
+        i += 1u64
+    }
+    i
+}
+
+priv fn parse_bool_scalar(raw: str) -> Option<bool> {
+    let s = ascii_lower(unquote_scalar(raw))
+    if s == "true" { .Some(true) }
+    else if s == "false" { .Some(false) }
+    else { .None }
+}
+
+priv fn lookup_raw_config(ctx: xb_api.HotPluginContext) -> Option<str> {
+    for key in ["host.asset.config.yml", "config.yml", "config", "config_yml"] {
+        if ctx.persisted_data.lookup(key) is .Some(val) && !val.trim().is_empty() {
+            return .Some(xb_api.own_str(val))
+        }
+    }
+    for key in ["host.asset.config.yml", "config.yml", "config"] {
+        if ctx.kv.lookup(key) is .Some(val) && !val.trim().is_empty() {
+            return .Some(xb_api.own_str(val))
+        }
+    }
+    .None
+}
+
+/// Applies host-staged YAML `config.yml` from `ctx.persisted_data` or `ctx.kv`.
+/// Returns `true` when config YAML was present and applied.
+pub fn load_feather_config_into_ctx(mut ctx: xb_api.HotPluginContext) -> bool {
+    let .Some(raw) = lookup_raw_config(ctx) else {
+        return false
+    }
+    let lines = raw.lines()
+    let section = ""
+    let has_blocked = false
+    let has_disabled = false
+    let blocked: Vec<str> = []
+    let disabled: Vec<str> = []
+
+    for i in 0u64..lines.len() {
+        let line = lines[i]
+        let no_cr = if line.len() > 0u64 && line.byte(line.len() - 1u64) == 13u8 {
+            line[0u64..(line.len() - 1u64)]
+        } else {
+            line
+        }
+        let trimmed = no_cr.trim()
+        if trimmed.is_empty() || trimmed.starts_with("#") {
+            continue
+        }
+        let indent = leading_spaces(no_cr)
+        if indent == 0u64 {
+            let colon = trimmed.find(":") catch { NotFound { .. } => continue }
+            let key = ascii_lower(trimmed[0u64..colon].trim())
+            let after = strip_yaml_comment(trimmed[(colon + 1u64)..trimmed.len()])
+            if key == "activity" {
+                section = "activity"
+            } else if key == "blocked-mods" || key == "blocked_mods" {
+                has_blocked = true
+                if after.starts_with("[") {
+                    blocked = parse_inline_list(after)
+                    section = ""
+                } else {
+                    blocked = []
+                    section = "blocked"
+                }
+            } else if key == "disabled-mods" || key == "disabled_mods" {
+                has_disabled = true
+                if after.starts_with("[") {
+                    disabled = parse_inline_list(after)
+                    section = ""
+                } else {
+                    disabled = []
+                    section = "disabled"
+                }
+            } else if key == "miss-penalty" || key == "miss_penalty" {
+                section = ""
+                if parse_bool_scalar(after) is .Some(b) {
+                    set_miss_penalty(mut ctx, b)
+                }
+            } else {
+                section = ""
+            }
+            continue
+        }
+
+        if section == "blocked" && trimmed.starts_with("-") {
+            let item = unquote_scalar(trimmed[1u64..trimmed.len()])
+            if !item.is_empty() {
+                blocked.push(item)
+            }
+        } else if section == "disabled" && trimmed.starts_with("-") {
+            let item = unquote_scalar(trimmed[1u64..trimmed.len()])
+            if !item.is_empty() {
+                disabled.push(item)
+            }
+        } else if section == "activity" {
+            let colon = trimmed.find(":") catch { NotFound { .. } => continue }
+            let key = ascii_lower(trimmed[0u64..colon].trim())
+            let val = unquote_scalar(trimmed[(colon + 1u64)..trimmed.len()])
+            if key == "enabled" {
+                if parse_bool_scalar(val) is .Some(b) {
+                    ctx.kv.insert(xb_api.own_str(KEY_ACTIVITY_ENABLED), xb_api.own_str(if b { "true" } else { "false" }))
+                }
+            } else if key == "image" {
+                ctx.kv.insert(xb_api.own_str(KEY_ACTIVITY_IMAGE), val)
+            } else if key == "image-text" || key == "image_text" {
+                ctx.kv.insert(xb_api.own_str(KEY_ACTIVITY_IMAGE_TEXT), val)
+            } else if key == "state" {
+                ctx.kv.insert(xb_api.own_str(KEY_ACTIVITY_STATE), val)
+            } else if key == "details" {
+                ctx.kv.insert(xb_api.own_str(KEY_ACTIVITY_DETAILS), val)
+            }
+        }
+    }
+
+    if has_blocked {
+        ctx.lists.insert(xb_api.own_str(KEY_BLOCKED_MODS), blocked)
+    }
+    if has_disabled {
+        ctx.lists.insert(xb_api.own_str(KEY_DISABLED_MODS), disabled)
+    }
+    ctx.kv.insert(xb_api.own_str(KEY_CONFIG_LOADED), xb_api.own_str("true"))
+    true
+}
+
+/// Handles `HOT_EVENT_TAB_COMPLETE` for `/feather`.
+/// Clears suggestions for non-ops so admin subcommands never leak.
+pub fn handle_tab_complete(mut ctx: xb_api.HotPluginContext) -> i32 {
+    let trimmed = ctx.text_arg.trim()
+    let cmd_line = if trimmed.starts_with("/") {
+        trimmed[1u64..trimmed.len()].trim()
+    } else {
+        trimmed
+    }
+    let (label, rest) = split_first_word(cmd_line)
+    if ascii_lower(label) != "feather" {
+        return xb_api.HOT_RET_ALLOW
+    }
+    ctx.suggestions.clear()
+    if ctx.actor_op_level < REQUIRED_OP_LEVEL {
+        return xb_api.HOT_RET_ALLOW
+    }
+    let arg_trimmed = rest.trim()
+    if !arg_trimmed.contains(" ") {
+        let prefix = ascii_lower(arg_trimmed)
+        for sub in ["status", "list", "reload", "clear", "block", "disable", "misspenalty"] {
+            if prefix.is_empty() || sub.starts_with(prefix) {
+                ctx.suggestions.push(xb_api.own_str(sub))
+            }
+        }
+    }
+    xb_api.HOT_RET_ALLOW
+}

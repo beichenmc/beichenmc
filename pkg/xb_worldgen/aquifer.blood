@@ -483,6 +483,18 @@ pub fn NoiseAquifer.reset(
     aq.excl_df_cache.reset_graph()
 }
 
+/// True iff the most recent `compute_substance*` call requested a deferred fluid tick.
+@inline(always)
+pub fn NoiseAquifer.should_schedule_fluid_update(aq: NoiseAquifer) -> bool {
+    aq.should_schedule
+}
+
+/// Clears the deferred fluid-tick flag (used by certified uniform/solid/air cell fast paths).
+@inline(always)
+pub fn NoiseAquifer.clear_should_schedule(mut aq: NoiseAquifer) {
+    aq.should_schedule = false
+}
+
 @inline(always)
 priv fn da_aq_index(aq: NoiseAquifer, gx: i32, gy: i32, gz: i32) -> u64 {
     let x = gx - aq.min_gx
@@ -551,17 +563,19 @@ priv fn da_aq_prelim_cached(
     bz: i32,
     surface_df: Option<view xb_worldgen_noise.CompiledDensity264>,
 ) -> i32 {
-    let slot = da_aq_prelim_slot(bx, bz)
-    if aq.prelim_memo_valid[slot] && aq.prelim_memo_x[slot] == bx && aq.prelim_memo_z[slot] == bz {
+    let .Some(df) = surface_df else {
+        return aq.global.sea_level
+    }
+    let qx = (bx >> 2) << 2
+    let qz = (bz >> 2) << 2
+    let slot = da_aq_prelim_slot(qx, qz)
+    if aq.prelim_memo_valid[slot] && aq.prelim_memo_x[slot] == qx && aq.prelim_memo_z[slot] == qz {
         return aq.prelim_memo_val[slot]
     }
-    let val = match surface_df {
-        .Some(df) => xb_worldgen_noise.floor_263_f32(df.compute_cached(bx, 0, bz, 0.0f32, mut aq.prelim_df_cache)),
-        .None => aq.global.sea_level,
-    }
+    let val = xb_worldgen_noise.floor_263_f32(df.compute_cached(qx, 0, qz, 0.0f32, mut aq.prelim_df_cache))
     aq.prelim_memo_valid[slot] = true
-    aq.prelim_memo_x[slot] = bx
-    aq.prelim_memo_z[slot] = bz
+    aq.prelim_memo_x[slot] = qx
+    aq.prelim_memo_z[slot] = qz
     aq.prelim_memo_val[slot] = val
     val
 }
@@ -724,8 +738,13 @@ priv fn da_aq_get_status(
     let gx = aq.loc_gx[idx]
     let gy = aq.loc_gy[idx]
     let gz = aq.loc_gz[idx]
+    let can_xcache = flooded_df.is_some()
+        && spread_df.is_some()
+        && lava_df.is_some()
+        && excl_df.is_some()
+        && surface_df.is_some()
     let xs = da_aq_xcache_slot(gx, gy, gz)
-    if aq.xcache_valid[xs] && aq.xcache_gx[xs] == gx && aq.xcache_gy[xs] == gy && aq.xcache_gz[xs] == gz {
+    if can_xcache && aq.xcache_valid[xs] && aq.xcache_gx[xs] == gx && aq.xcache_gy[xs] == gy && aq.xcache_gz[xs] == gz {
         let lvl = aq.xcache_level[xs]
         let typ = aq.xcache_type[xs]
         aq.has_status[idx] = true
@@ -737,15 +756,17 @@ priv fn da_aq_get_status(
     let ly = aq.loc_y[idx]
     let lz = aq.loc_z[idx]
     let st = da_aq_compute_fluid(mut aq, lx, ly, lz, flooded_df, spread_df, lava_df, excl_df, surface_df)
-    aq.has_status[idx] = true
-    aq.status_level[idx] = st.fluid_level
-    aq.status_type[idx] = st.fluid_type
-    aq.xcache_valid[xs] = true
-    aq.xcache_gx[xs] = gx
-    aq.xcache_gy[xs] = gy
-    aq.xcache_gz[xs] = gz
-    aq.xcache_level[xs] = st.fluid_level
-    aq.xcache_type[xs] = st.fluid_type
+    if can_xcache {
+        aq.has_status[idx] = true
+        aq.status_level[idx] = st.fluid_level
+        aq.status_type[idx] = st.fluid_type
+        aq.xcache_valid[xs] = true
+        aq.xcache_gx[xs] = gx
+        aq.xcache_gy[xs] = gy
+        aq.xcache_gz[xs] = gz
+        aq.xcache_level[xs] = st.fluid_level
+        aq.xcache_type[xs] = st.fluid_type
+    }
     st
 }
 
@@ -977,7 +998,7 @@ priv fn da_aq_pressure_blocks(
     let y_diff = s1.fluid_level - s2.fluid_level
     if y_diff < 0 { y_diff = -y_diff }
     if y_diff == 0 {
-        return (density > 0.0, have_barrier, barrier_val)
+        return (density + scale * 0.0 > 0.0, have_barrier, barrier_val)
     }
     let avg_y = 0.5 * (s1.fluid_level + s2.fluid_level).to_f64()
     let how_far = by.to_f64() + 0.5 - avg_y

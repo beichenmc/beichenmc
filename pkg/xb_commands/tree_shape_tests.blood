@@ -1,0 +1,249 @@
+/// Pure unit tests for native Brigadier command tree shape, argument properties,
+/// redirects, permission visibility, and registry-driven suggestions.
+namespace xb_commands
+
+priv fn tst_find_spec_child(node: view CommandNodeSpec, name: str, kind: CommandNodeKind) -> Option<view CommandNodeSpec> {
+    for i in 0..node.children.len() {
+        if node.children[i].name == name && node.children[i].kind == kind {
+            return node.children.get_view(i)
+        }
+    }
+    .None
+}
+
+priv fn tst_find_wire_child(graph: [OcmWireNode], parent_idx: u64, name: str, kind: CommandNodeKind) -> Option<u64> {
+    if parent_idx >= graph.len() {
+        return .None
+    }
+    let kids = graph[parent_idx].children
+    for i in 0..kids.len() {
+        let ci = kids[i]
+        if ci >= 0 && ci.to_u64() < graph.len() {
+            let cu = ci.to_u64()
+            if graph[cu].name == name && graph[cu].kind == kind {
+                return .Some(cu)
+            }
+        }
+    }
+    .None
+}
+
+test "build_command_tree has no duplicate root literals and keeps aliases empty" {
+    let root = build_command_tree()
+    assert root.kind == CommandNodeKind.Root
+    let seen: Set<str> = Set.new()
+    for i in 0..root.children.len() {
+        assert root.children[i].kind == CommandNodeKind.Literal
+        let nm = root.children[i].name.clone()
+        assert seen.insert(move nm)
+    }
+    // Canonical targets carry children; aliases stay empty for redirect linking.
+    let .Some(tp_t) = tst_find_spec_child(root, "teleport", .Literal) else { assert false; return }
+    assert !tp_t.children.is_empty()
+    let .Some(tp_a) = tst_find_spec_child(root, "tp", .Literal) else { assert false; return }
+    assert tp_a.children.is_empty()
+    let .Some(ex_t) = tst_find_spec_child(root, "experience", .Literal) else { assert false; return }
+    assert !ex_t.children.is_empty()
+    let .Some(ex_a) = tst_find_spec_child(root, "xp", .Literal) else { assert false; return }
+    assert ex_a.children.is_empty()
+    let .Some(m_t) = tst_find_spec_child(root, "msg", .Literal) else { assert false; return }
+    assert !m_t.children.is_empty()
+    let .Some(t_a) = tst_find_spec_child(root, "tell", .Literal) else { assert false; return }
+    assert t_a.children.is_empty()
+    let .Some(w_a) = tst_find_spec_child(root, "w", .Literal) else { assert false; return }
+    assert w_a.children.is_empty()
+    let .Some(tm_t) = tst_find_spec_child(root, "teammsg", .Literal) else { assert false; return }
+    assert !tm_t.children.is_empty()
+    let .Some(tm_a) = tst_find_spec_child(root, "tm", .Literal) else { assert false; return }
+    assert tm_a.children.is_empty()
+}
+
+test "build_command_tree distinguishes command prefixes from executable routes" {
+    let root = build_command_tree()
+    let .Some(item) = tst_find_spec_child(root, "item", .Literal) else { assert false; return }
+    assert tst_find_spec_child(item, "replace", .Literal) is .Some(_)
+    assert tst_find_spec_child(item, "modify", .Literal) is .Some(_)
+    assert nr_path_executable(item.children, ["fill"]) == .Some(false)
+    assert nr_path_executable(item.children, ["override"]) == .Some(false)
+    // Team uses modify with implemented options (not empty option stub).
+    let .Some(team) = tst_find_spec_child(root, "team", .Literal) else { assert false; return }
+    let .Some(tmod) = tst_find_spec_child(team, "modify", .Literal) else { assert false; return }
+    let .Some(tmod_t) = tst_find_spec_child(tmod, "team", .Argument) else { assert false; return }
+    assert tst_find_spec_child(tmod_t, "color", .Literal) is .Some(_)
+    assert tst_find_spec_child(tmod_t, "friendlyFire", .Literal) is .Some(_)
+    assert tst_find_spec_child(team, "option", .Literal) is .None
+    // Strict qualifies a destination, not a dimension or another strict clause.
+    let .Some(cl) = tst_find_spec_child(root, "clone", .Literal) else { assert false; return }
+    let .Some(cb) = tst_find_spec_child(cl, "begin", .Argument) else { assert false; return }
+    let .Some(ce) = tst_find_spec_child(cb, "end", .Argument) else { assert false; return }
+    let .Some(cd) = tst_find_spec_child(ce, "destination", .Argument) else { assert false; return }
+    assert tst_find_spec_child(cd, "filtered", .Literal) is .Some(_)
+    assert tst_find_spec_child(cd, "masked", .Literal) is .Some(_)
+    assert tst_find_spec_child(cd, "replace", .Literal) is .Some(_)
+    assert nr_path_executable(cd.children, ["strict"]) == .Some(true)
+    assert nr_path_executable(cd.children, ["strict", "strict"]) is .None
+    assert nr_path_executable(cl.children, ["from", "sourceDimension", "begin", "end", "to", "targetDimension", "destination", "strict", "masked", "move"]) == .Some(true)
+    assert tst_find_spec_child(cl, "to", .Literal) is .None
+    // Bossbar exposes all 7 set fields and get fields.
+    let .Some(bb) = tst_find_spec_child(root, "bossbar", .Literal) else { assert false; return }
+    let .Some(bbs) = tst_find_spec_child(bb, "set", .Literal) else { assert false; return }
+    let .Some(bbid) = tst_find_spec_child(bbs, "id", .Argument) else { assert false; return }
+    assert bbid.children.len() == 7u64
+    // Damage exposes amount (executable), typed damageType, at, by, from.
+    let .Some(dmg) = tst_find_spec_child(root, "damage", .Literal) else { assert false; return }
+    let .Some(dtgt) = tst_find_spec_child(dmg, "target", .Argument) else { assert false; return }
+    assert dtgt.arg_type == "minecraft:entities_single"
+    let .Some(damt) = tst_find_spec_child(dtgt, "amount", .Argument) else { assert false; return }
+    assert damt.executable
+    let .Some(dty) = tst_find_spec_child(damt, "damageType", .Argument) else { assert false; return }
+    assert dty.arg_type == "minecraft:resource:minecraft:damage_type"
+    assert tst_find_spec_child(dty, "at", .Literal) is .Some(_)
+    assert tst_find_spec_child(dty, "by", .Literal) is .Some(_)
+    // Data uses target/source parameter names and includes modify.
+    let .Some(data) = tst_find_spec_child(root, "data", .Literal) else { assert false; return }
+    let .Some(dget) = tst_find_spec_child(data, "get", .Literal) else { assert false; return }
+    let .Some(dgblk) = tst_find_spec_child(dget, "block", .Literal) else { assert false; return }
+    assert tst_find_spec_child(dgblk, "target", .Argument) is .Some(_)
+    assert tst_find_spec_child(dgblk, "targetPos", .Argument) is .None
+    assert tst_find_spec_child(data, "modify", .Literal) is .Some(_)
+    // Spreadplayers maxHeight is integer, not heightmap.
+    let .Some(sp) = tst_find_spec_child(root, "spreadplayers", .Literal) else { assert false; return }
+    let .Some(sp1) = tst_find_spec_child(sp, "center", .Argument) else { assert false; return }
+    let .Some(sp2) = tst_find_spec_child(sp1, "spreadDistance", .Argument) else { assert false; return }
+    let .Some(sp3) = tst_find_spec_child(sp2, "maxRange", .Argument) else { assert false; return }
+    let .Some(spu) = tst_find_spec_child(sp3, "under", .Literal) else { assert false; return }
+    let .Some(sph) = tst_find_spec_child(spu, "maxHeight", .Argument) else { assert false; return }
+    assert sph.arg_type == "brigadier:integer"
+}
+
+test "data modify allows string slicing only after a path and computes without a scale" {
+    let root = build_command_tree()
+    let .Some(data) = tst_find_spec_child(root, "data", .Literal) else { assert false; return }
+    let .Some(modify) = tst_find_spec_child(data, "modify", .Literal) else { assert false; return }
+    let .Some(block) = tst_find_spec_child(modify, "block", .Literal) else { assert false; return }
+    let .Some(target) = tst_find_spec_child(block, "target", .Argument) else { assert false; return }
+    let .Some(path) = tst_find_spec_child(target, "targetPath", .Argument) else { assert false; return }
+    let .Some(insert) = tst_find_spec_child(path, "insert", .Literal) else { assert false; return }
+    assert tst_find_spec_child(insert, "compute", .Literal) is .None
+    let .Some(index) = tst_find_spec_child(insert, "index", .Argument) else { assert false; return }
+    assert nr_path_executable(index.children, ["string", "block", "source"]) == .Some(true)
+    assert nr_path_executable(index.children, ["string", "storage", "source", "sourcePath", "start", "end"]) == .Some(true)
+    assert nr_path_executable(index.children, ["string", "entity", "source", "start"]) is .None
+    assert nr_path_executable(index.children, ["from", "entity", "source", "sourcePath", "start"]) is .None
+    assert nr_path_executable(index.children, ["compute", "block", "computePos", "integer", "provider"]) == .Some(true)
+    assert nr_path_executable(index.children, ["compute", "entity", "computeTarget", "float", "provider"]) == .Some(true)
+    assert nr_path_executable(index.children, ["compute", "default", "float", "provider", "scale"]) is .None
+    assert nr_path_executable(root.children, ["compute", "default", "float", "provider", "scale"]) == .Some(true)
+}
+
+test "ocm_wire_graph_for enforces bounds, suggestion providers, redirects, and permission levels" {
+    let tree = ocm_fallback_tree()
+    assert tree.ok
+    let g0 = ocm_wire_graph_for(tree, 0u8)
+    let g4 = ocm_wire_graph_for(tree, 4u8)
+    assert g0.len() < g4.len()
+
+    // Dedicated-only exclusions remain absent at op 4.
+    assert tst_find_wire_child(g4.view_of(), 0u64, "publish", .Literal) is .None
+    assert tst_find_wire_child(g4.view_of(), 0u64, "unpublish", .Literal) is .None
+
+    // Only completed conditions redirect. Items requires a predicate, slots does not.
+    assert tst_find_wire_child(g0.view_of(), 0u64, "execute", .Literal) is .None
+    let .Some(exec) = tst_find_wire_child(g4.view_of(), 0u64, "execute", .Literal) else { assert false; return }
+    let conditions: [str; 2] = ["if", "unless"]
+    for i in 0..conditions.len() {
+        let .Some(cond) = tst_find_wire_child(g4.view_of(), exec, conditions[i], .Literal) else { assert false; return }
+        let .Some(pred) = tst_find_wire_child(g4.view_of(), cond, "predicate", .Literal) else { assert false; return }
+        let .Some(value) = tst_find_wire_child(g4.view_of(), pred, "predicate", .Argument) else { assert false; return }
+        assert g4[value].arg_type == "minecraft:loot_predicate"
+        assert g4[value].executable && g4[value].redirect == exec.to_i32()
+        let .Some(timer) = tst_find_wire_child(g4.view_of(), cond, "stopwatch", .Literal) else { assert false; return }
+        let .Some(id) = tst_find_wire_child(g4.view_of(), timer, "id", .Argument) else { assert false; return }
+        assert !g4[id].executable && g4[id].redirect < 0
+        let .Some(range) = tst_find_wire_child(g4.view_of(), id, "range", .Argument) else { assert false; return }
+        assert g4[range].arg_type == "minecraft:float_range"
+        assert g4[range].executable && g4[range].redirect == exec.to_i32()
+        let modes: [str; 2] = ["slots", "items"]
+        for j in 0..modes.len() {
+            let .Some(branch) = tst_find_wire_child(g4.view_of(), cond, modes[j], .Literal) else { assert false; return }
+            let .Some(entity) = tst_find_wire_child(g4.view_of(), branch, "entity", .Literal) else { assert false; return }
+            let .Some(source) = tst_find_wire_child(g4.view_of(), entity, "source", .Argument) else { assert false; return }
+            let .Some(slots) = tst_find_wire_child(g4.view_of(), source, "slots", .Argument) else { assert false; return }
+            assert g4[slots].arg_type == "minecraft:slot_source"
+            if modes[j] == "slots" {
+                assert g4[slots].executable && g4[slots].redirect == exec.to_i32()
+                assert g4[slots].children.is_empty()
+            } else {
+                assert !g4[slots].executable && g4[slots].redirect < 0
+                let .Some(item) = tst_find_wire_child(g4.view_of(), slots, "item_predicate", .Argument) else { assert false; return }
+                assert g4[item].executable && g4[item].redirect == exec.to_i32()
+            }
+        }
+    }
+
+    // Random root is visible at op 0, but reset and sequence args are hidden at op 0 and restricted at op 4.
+    let .Some(r0) = tst_find_wire_child(g0.view_of(), 0u64, "random", .Literal) else { assert false; return }
+    assert tst_find_wire_child(g0.view_of(), r0, "reset", .Literal) is .None
+    let .Some(r0roll) = tst_find_wire_child(g0.view_of(), r0, "roll", .Literal) else { assert false; return }
+    let .Some(r0rng) = tst_find_wire_child(g0.view_of(), r0roll, "range", .Argument) else { assert false; return }
+    assert tst_find_wire_child(g0.view_of(), r0rng, "sequence", .Argument) is .None
+
+    let .Some(r4) = tst_find_wire_child(g4.view_of(), 0u64, "random", .Literal) else { assert false; return }
+    let .Some(r4reset) = tst_find_wire_child(g4.view_of(), r4, "reset", .Literal) else { assert false; return }
+    assert g4[r4reset].restricted
+    let .Some(r4roll) = tst_find_wire_child(g4.view_of(), r4, "roll", .Literal) else { assert false; return }
+    let .Some(r4rng) = tst_find_wire_child(g4.view_of(), r4roll, "range", .Argument) else { assert false; return }
+    let .Some(r4seq) = tst_find_wire_child(g4.view_of(), r4rng, "sequence", .Argument) else { assert false; return }
+    assert g4[r4seq].restricted
+    assert g4[r4seq].provider == "minecraft:ask_server"
+
+    // Client-suggested selector nodes carry no ask_server provider and exact flags.
+    let .Some(adv) = tst_find_wire_child(g4.view_of(), 0u64, "advancement", .Literal) else { assert false; return }
+    let .Some(adv_g) = tst_find_wire_child(g4.view_of(), adv, "grant", .Literal) else { assert false; return }
+    let .Some(adv_t) = tst_find_wire_child(g4.view_of(), adv_g, "targets", .Argument) else { assert false; return }
+    assert g4[adv_t].players_only && !g4[adv_t].single_result && g4[adv_t].provider.is_empty()
+
+    let .Some(attr) = tst_find_wire_child(g4.view_of(), 0u64, "attribute", .Literal) else { assert false; return }
+    let .Some(attr_t) = tst_find_wire_child(g4.view_of(), attr, "target", .Argument) else { assert false; return }
+    assert !g4[attr_t].players_only && g4[attr_t].single_result && g4[attr_t].provider.is_empty()
+
+    // Alias redirects point to canonical roots.
+    let .Some(tp_i) = tst_find_wire_child(g4.view_of(), 0u64, "tp", .Literal) else { assert false; return }
+    let .Some(tele_i) = tst_find_wire_child(g4.view_of(), 0u64, "teleport", .Literal) else { assert false; return }
+    assert g4[tp_i].redirect == tele_i.to_i32()
+    let .Some(xp_i) = tst_find_wire_child(g4.view_of(), 0u64, "xp", .Literal) else { assert false; return }
+    let .Some(exp_i) = tst_find_wire_child(g4.view_of(), 0u64, "experience", .Literal) else { assert false; return }
+    assert g4[xp_i].redirect == exp_i.to_i32()
+
+    // Numeric bounds are populated from the grammar path.
+    let .Some(clr) = tst_find_wire_child(g4.view_of(), 0u64, "clear", .Literal) else { assert false; return }
+    let .Some(clr_t) = tst_find_wire_child(g4.view_of(), clr, "targets", .Argument) else { assert false; return }
+    assert g4[clr_t].players_only && g4[clr_t].provider.is_empty()
+    let .Some(clr_i) = tst_find_wire_child(g4.view_of(), clr_t, "item", .Argument) else { assert false; return }
+    let .Some(clr_m) = tst_find_wire_child(g4.view_of(), clr_i, "maxCount", .Argument) else { assert false; return }
+    assert g4[clr_m].has_min_i32 && g4[clr_m].min_i32 == 0i64
+}
+
+test "suggest_completions uses no hardcoded placeholder names and reads registries" {
+    let tp_sugs = suggest_completions("/tp ")
+    assert !tp_sugs.contains("Alex") && !tp_sugs.contains("Player") && !tp_sugs.contains("Steve")
+    assert tp_sugs.contains("@a") && tp_sugs.contains("~")
+
+    let gm_sugs = suggest_completions("/gamemode ")
+    assert gm_sugs.contains("survival") && gm_sugs.contains("creative")
+    assert gm_sugs.contains("adventure") && gm_sugs.contains("spectator")
+    assert !gm_sugs.contains("@a")
+
+    let tree = ocm_fallback_tree()
+    let regs = ocm_empty_regs()
+    regs.ok = true
+    regs.regs.push(OcmReg {
+        name: "minecraft:worldgen/structure",
+        ids: ["minecraft:demo_alpha", "minecraft:demo_beta"],
+        tags: ["minecraft:demo_group"],
+    })
+    let loc_sugs = suggest_completions_with(tree, regs, ocm_empty_lang(), "/locate structure ", 4u8)
+    assert loc_sugs.contains("#minecraft:demo_group")
+    assert loc_sugs.contains("minecraft:demo_alpha")
+    assert loc_sugs.contains("minecraft:demo_beta")
+}

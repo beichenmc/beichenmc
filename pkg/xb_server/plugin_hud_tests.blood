@@ -1,0 +1,1068 @@
+/// Wire-level behavior tests for styled HUD packets, per-viewer tab display names,
+/// tab header/footer diffing, fixed-slot sidebars, bossbar/team diffing, and gamemode routing.
+namespace xb_server
+
+priv fn hud_test_insert_session(
+    mut srv: ServerState,
+    conn_id: xb_net.ConnId,
+    name: str,
+    uuid: xb_proto.Uuid,
+) {
+    let s = Session.new(conn_id, "127.0.0.1:41000")
+    s.name = xb_api.own_str(name)
+    s.uuid = uuid
+    s.entity_id = conn_id.raw.to_i32() + 100
+    s.loaded = true
+    let _ = srv.play_conns.insert(conn_id.raw)
+    srv.sessions.insert(conn_id.raw, move s)
+}
+
+priv fn hud_test_nbt_is_rich_compound(tag: xb_nbt.NbtTag) -> bool {
+    match tag {
+        .Compound(c) => c.contains("color") || c.contains("bold") || c.contains("extra") || c.contains("shadow_color"),
+        _ => false,
+    }
+}
+
+priv fn hud_test_decode_first_tag(pkts: [(i32, Vec<u8>)], want_pid: i32) -> Option<xb_nbt.NbtTag> {
+    for i in 0..pkts.len() {
+        let (pid, payload) = pkts[i]
+        if pid == want_pid {
+            return try {
+                let r = xb_proto.PacketReader.new(payload.view_of())
+                .Some(r.read_nbt_network_tag()?)
+            } catch {
+                err => { let _ = err; .None },
+            }
+        }
+    }
+    .None
+}
+
+priv fn hud_test_count_action(pkts: [(i32, Vec<u8>)], want_pid: i32, want_action: i32) -> u64 {
+    let count: u64 = 0u64
+    for i in 0..pkts.len() {
+        let (pid, payload) = pkts[i]
+        if pid == want_pid {
+            let ok: bool = try {
+                let r = xb_proto.PacketReader.new(payload.view_of())
+                let _uid = r.read_uuid()?
+                r.read_varint()? == want_action
+            } catch {
+                err => { let _ = err; false },
+            }
+            if ok { count += 1u64 }
+        }
+    }
+    count
+}
+
+test "plugin_hud preserves styled markup via NBT and keeps unmarked text literal" {
+    let cfg = ServerConfig.default()
+    let srv = ServerState.minimal(move cfg)
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let p1 = xb_net.client_connect(hub, "127.0.0.1:41001")
+        hud_test_insert_session(mut srv, p1, "Alice", xb_proto.Uuid.offline_player("Alice"))
+        let rich = xb_api.hud_rich("<gold><b>Title</b></gold>")
+        let plain_literal = "<red>unmarked"
+        let escaped = xb_api.hud_rich(xb_api.hud_escape("<gold>raw"))
+
+        apply_plugin_actions(mut srv, [
+            .Broadcast { text: rich.clone() },
+            .SendMessage { target: p1.raw, text: plain_literal.clone() },
+            .SendActionBar { target: p1.raw, text: rich.clone() },
+            .SendTitle { target: p1.raw, title: rich.clone(), subtitle: escaped.clone() },
+            .SetBossBar { target: p1.raw, bar_id: "b1", title: rich.clone(), progress: 0.5f32, color: 2u8, style: 0u8 },
+            .SetTeamMeta { team_name: "t1", display_name: rich.clone(), prefix: rich.clone(), suffix: "", color: 6u8, nametag_vis: 0u8, friendly_flags: 1u8, members: ["Alice"] },
+        ])
+        let pkts = test_drain_packets(hub, p1)
+
+        // First system chat (broadcast) is rich NBT; second (send_message unmarked) is literal String.
+        let saw_rich_chat = false
+        let saw_lit_chat = false
+        for i in 0..pkts.len() {
+            let (pid, payload) = pkts[i]
+            if pid == xb_proto.PLAY_CB_SYSTEM_CHAT {
+                let tag_opt: Option<xb_nbt.NbtTag> = try {
+                    let r = xb_proto.PacketReader.new(payload.view_of())
+                    .Some(r.read_nbt_network_tag()?)
+                } catch {
+                    err => { let _ = err; .None },
+                }
+                if tag_opt is .Some(tag) {
+                    if hud_test_nbt_is_rich_compound(tag) {
+                        saw_rich_chat = true
+                    } else if tag is .String(s) && s == plain_literal {
+                        saw_lit_chat = true
+                    }
+                }
+            }
+        }
+        assert saw_rich_chat
+        assert saw_lit_chat
+
+        // ActionBar and Title preserve rich compound NBT.
+        assert hud_test_decode_first_tag(pkts.view_of(), PLAY_CB_SET_ACTION_BAR_TEXT_ID) is .Some(ab_tag) && hud_test_nbt_is_rich_compound(ab_tag)
+        assert hud_test_decode_first_tag(pkts.view_of(), PLAY_CB_SET_TITLE_TEXT_ID) is .Some(ti_tag) && hud_test_nbt_is_rich_compound(ti_tag)
+
+        // Subtitle with escaped markup renders literal "<gold>raw".
+        let sub_tag_opt = hud_test_decode_first_tag(pkts.view_of(), PLAY_CB_SET_SUBTITLE_TEXT_ID)
+        let sub_ok = match sub_tag_opt {
+            .Some(.String(s)) => s == "<gold>raw",
+            .Some(.Compound(c)) => (c.get_str("text") ?? "") == "<gold>raw",
+            _ => false,
+        }
+        assert sub_ok
+
+        // Bossbar add title is rich compound NBT.
+        let boss_rich = false
+        for i in 0..pkts.len() {
+            let (pid, payload) = pkts[i]
+            if pid == PLAY_CB_BOSS_EVENT_ID {
+                let ok: bool = try {
+                    let r = xb_proto.PacketReader.new(payload.view_of())
+                    let _uid = r.read_uuid()?
+                    let act = r.read_varint()?
+                    if act != 0 { false } else { hud_test_nbt_is_rich_compound(r.read_nbt_network_tag()?) }
+                } catch {
+                    err => { let _ = err; false },
+                }
+                if ok { boss_rich = true }
+            }
+        }
+        assert boss_rich
+
+        // Team display_name & prefix preserve rich compound NBT.
+        let team_rich = false
+        for i in 0..pkts.len() {
+            let (pid, payload) = pkts[i]
+            if pid == PLAY_CB_SET_PLAYER_TEAM_ID {
+                let ok: bool = try {
+                    let r = xb_proto.PacketReader.new(payload.view_of())
+                    let _tn = r.read_str(64)?
+                    let m = r.read_i8()?
+                    if m != 0i8 { false } else {
+                        let dtag = r.read_nbt_network_tag()?
+                        let ptag = r.read_nbt_network_tag()?
+                        hud_test_nbt_is_rich_compound(dtag) && hud_test_nbt_is_rich_compound(ptag)
+                    }
+                } catch {
+                    err => { let _ = err; false },
+                }
+                if ok { team_rich = true }
+            }
+        }
+        assert team_rich
+
+        // Unchanged bossbar and team re-emissions send 0 duplicate packets.
+        apply_plugin_actions(mut srv, [
+            .SetBossBar { target: p1.raw, bar_id: "b1", title: rich.clone(), progress: 0.5f32, color: 2u8, style: 0u8 },
+            .SetTeamMeta { team_name: "t1", display_name: rich.clone(), prefix: rich.clone(), suffix: "", color: 6u8, nametag_vis: 0u8, friendly_flags: 1u8, members: ["Alice"] },
+        ])
+        assert test_drain_packets(hub, p1).is_empty()
+
+        // Changing team flags replaces an existing team. Only the creation
+        // payload carries flags; a removal must end immediately after method 1.
+        for flags in [2u8, 3u8, 0u8] {
+            apply_plugin_actions(mut srv, [
+                .SetTeamMeta { team_name: "t1", display_name: rich.clone(), prefix: rich.clone(), suffix: "", color: 6u8, nametag_vis: 0u8, friendly_flags: flags, members: ["Alice"] },
+            ])
+            let replacement = test_drain_packets(hub, p1)
+            assert replacement.len() == 2u64
+            let (remove_id, remove_bytes) = replacement[0]
+            let (create_id, create_bytes) = replacement[1]
+            assert remove_id == PLAY_CB_SET_PLAYER_TEAM_ID
+            assert create_id == PLAY_CB_SET_PLAYER_TEAM_ID
+            let framed = try {
+                let remove = xb_proto.PacketReader.new(remove_bytes.view_of())
+                let removed_name = remove.read_str(64)?
+                let method = remove.read_i8()?
+                let create = xb_proto.PacketReader.new(create_bytes.view_of())
+                let created_name = create.read_str(64)?
+                let action = create.read_i8()?
+                let _display = create.read_nbt_network_tag()?
+                let _prefix = create.read_nbt_network_tag()?
+                let _suffix = create.read_nbt_network_tag()?
+                let _vis = create.read_varint()?
+                let _collision = create.read_varint()?
+                let has_color = create.read_bool()?
+                let color = create.read_varint()?
+                let actual_flags = create.read_i8()?
+                let count = create.read_varint()?
+                let player = create.read_str(64)?
+                removed_name == "t1" && method == 1i8 && remove.remaining() == 0u64
+                    && created_name == "t1" && action == 0i8 && has_color && color == 6
+                    && actual_flags == flags.to_i8() && count == 1 && player == "Alice"
+                    && create.remaining() == 0u64
+            } catch {
+                err => { let _ = err; false },
+            }
+            assert framed
+        }
+
+        // Progress-only bossbar update emits only action 2 (UpdateProgress).
+        apply_plugin_actions(mut srv, [
+            .SetBossBar { target: p1.raw, bar_id: "b1", title: rich.clone(), progress: 0.75f32, color: 2u8, style: 0u8 },
+        ])
+        let bprog = test_drain_packets(hub, p1)
+        assert test_count_pkt(bprog.view_of(), PLAY_CB_BOSS_EVENT_ID) == 1u64
+        assert hud_test_count_action(bprog.view_of(), PLAY_CB_BOSS_EVENT_ID, 2) == 1u64
+
+        // Removing an already-removed bossbar sends 0 extra packets.
+        apply_plugin_actions(mut srv, [
+            .RemoveBossBar { target: p1.raw, bar_id: "b1" },
+            .RemoveBossBar { target: p1.raw, bar_id: "b1" },
+        ])
+        let brm = test_drain_packets(hub, p1)
+        assert test_count_pkt(brm.view_of(), PLAY_CB_BOSS_EVENT_ID) == 1u64
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "plugin_tab resolves target UUID, isolates viewers, deduplicates, and replays on join" {
+    let cfg = ServerConfig.default()
+    let srv = ServerState.minimal(move cfg)
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let p1 = xb_net.client_connect(hub, "127.0.0.1:41011")
+        let p2 = xb_net.client_connect(hub, "127.0.0.1:41012")
+        let alice_uuid = xb_proto.Uuid.offline_player("Alice")
+        let bob_uuid = xb_proto.Uuid.offline_player("Bob")
+        hud_test_insert_session(mut srv, p1, "Alice", alice_uuid)
+        hud_test_insert_session(mut srv, p2, "Bob", bob_uuid)
+
+        let hdr = xb_api.hud_rich("<gradient:gold:yellow>Arena</gradient>")
+        let ftr = xb_api.hud_rich("<gray>Info</gray>")
+        let vip = xb_api.hud_rich("<gold>[VIP] Alice</gold>")
+        let spy = xb_api.hud_rich("<red>Target Alice</red>")
+
+        // Broadcast header/footer deduplicates on repeat.
+        apply_plugin_actions(mut srv, [
+            .SetTabHeaderFooter { target: 0u64, header: hdr.clone(), footer: ftr.clone() },
+            .SetTabHeaderFooter { target: 0u64, header: hdr.clone(), footer: ftr.clone() },
+        ])
+        let h1 = test_drain_packets(hub, p1)
+        let h2 = test_drain_packets(hub, p2)
+        assert test_count_pkt(h1.view_of(), PLAY_CB_TAB_LIST_ID) == 1u64
+        assert test_count_pkt(h2.view_of(), PLAY_CB_TAB_LIST_ID) == 1u64
+
+        // Per-viewer header/footer does not affect p1 and deduplicates on repeat.
+        let p2_hdr = xb_api.hud_rich("<aqua>Solo</aqua>")
+        apply_plugin_actions(mut srv, [
+            .SetTabHeaderFooter { target: p2.raw, header: p2_hdr.clone(), footer: ftr.clone() },
+            .SetTabHeaderFooter { target: p2.raw, header: p2_hdr.clone(), footer: ftr.clone() },
+        ])
+        assert test_drain_packets(hub, p1).is_empty()
+        assert test_count_pkt(test_drain_packets(hub, p2).view_of(), PLAY_CB_TAB_LIST_ID) == 1u64
+
+        // Personal SetTabDisplayName sends only to viewer p2 with Alice's exact UUID.
+        apply_plugin_actions(mut srv, [
+            .SetTabDisplayName { viewer: p2.raw, target: p1.raw, text: spy.clone() },
+            .SetTabDisplayName { viewer: p2.raw, target: p1.raw, text: spy.clone() },
+        ])
+        assert test_drain_packets(hub, p1).is_empty()
+        let d2 = test_drain_packets(hub, p2)
+        assert test_count_pkt(d2.view_of(), xb_proto.PLAY_CB_PLAYER_INFO_UPDATE) == 1u64
+        let saw_uuid_and_rich = false
+        for i in 0..d2.len() {
+            let (pid, payload) = d2[i]
+            if pid == xb_proto.PLAY_CB_PLAYER_INFO_UPDATE {
+                let ok: bool = try {
+                    let r = xb_proto.PacketReader.new(payload.view_of())
+                    let mask = r.read_u8()?
+                    let cnt = r.read_varint()?
+                    let uid = r.read_uuid()?
+                    let has_disp = r.read_bool()?
+                    let tag = r.read_nbt_network_tag()?
+                    mask == xb_proto.PI_UPDATE_DISPLAY_NAME && cnt == 1 && uid == alice_uuid && has_disp && hud_test_nbt_is_rich_compound(tag)
+                } catch {
+                    err => { let _ = err; false },
+                }
+                if ok { saw_uuid_and_rich = true }
+            }
+        }
+        assert saw_uuid_and_rich
+
+        // Broadcast SetTabDisplayName updates p1 without overwriting p2's personal override.
+        apply_plugin_actions(mut srv, [
+            .SetTabDisplayName { viewer: 0u64, target: p1.raw, text: vip.clone() },
+        ])
+        assert test_count_pkt(test_drain_packets(hub, p1).view_of(), xb_proto.PLAY_CB_PLAYER_INFO_UPDATE) == 1u64
+        assert test_drain_packets(hub, p2).is_empty()
+
+        // Clearing p2's personal override restores broadcast vip to p2.
+        apply_plugin_actions(mut srv, [
+            .SetTabDisplayName { viewer: p2.raw, target: p1.raw, text: "" },
+        ])
+        assert test_count_pkt(test_drain_packets(hub, p2).view_of(), xb_proto.PLAY_CB_PLAYER_INFO_UPDATE) == 1u64
+
+        // Clearing broadcast clears both viewers (has_display_name = false).
+        apply_plugin_actions(mut srv, [
+            .SetTabDisplayName { viewer: 0u64, target: p1.raw, text: "" },
+            .SetTabDisplayName { viewer: 0u64, target: p1.raw, text: "" },
+        ])
+        let c1 = test_drain_packets(hub, p1)
+        assert test_count_pkt(c1.view_of(), xb_proto.PLAY_CB_PLAYER_INFO_UPDATE) == 1u64
+        let cleared_ok = false
+        for i in 0..c1.len() {
+            let (pid, payload) = c1[i]
+            if pid == xb_proto.PLAY_CB_PLAYER_INFO_UPDATE {
+                cleared_ok = try {
+                    let r = xb_proto.PacketReader.new(payload.view_of())
+                    let mask = r.read_u8()?
+                    let _cnt = r.read_varint()?
+                    let uid = r.read_uuid()?
+                    let has_disp = r.read_bool()?
+                    mask == xb_proto.PI_UPDATE_DISPLAY_NAME && uid == alice_uuid && !has_disp
+                } catch {
+                    err => { let _ = err; false },
+                }
+            }
+        }
+        assert cleared_ok
+
+        // Join replay delivers shared header/footer and active broadcast display name to p3.
+        apply_plugin_actions(mut srv, [
+            .SetTabDisplayName { viewer: 0u64, target: p1.raw, text: vip.clone() },
+        ])
+        let _ = test_drain_packets(hub, p1)
+        let _ = test_drain_packets(hub, p2)
+        let p3 = xb_net.client_connect(hub, "127.0.0.1:41013")
+        let carol_uuid = xb_proto.Uuid.offline_player("Carol")
+        hud_test_insert_session(mut srv, p3, "Carol", carol_uuid)
+        let j3_snap: xb_api.PlayerSnapshot = match srv.sessions.get_view(p3.raw) {
+            .Some(js) => player_snapshot_from_session(js),
+            .None => player_snapshot_from_session(Session.new(p3, "127.0.0.1:41013")),
+        }
+        dispatch_plugin_player_join(mut srv, j3_snap)
+        let j3 = test_drain_packets(hub, p3)
+        assert test_count_pkt(j3.view_of(), PLAY_CB_TAB_LIST_ID) == 1u64
+        assert test_count_pkt(j3.view_of(), xb_proto.PLAY_CB_PLAYER_INFO_UPDATE) == 1u64
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "plugin_sidebar uses stable slot owners, Blank/Fixed formats, diffs without flash, and isolates players" {
+    let cfg = ServerConfig.default()
+    let srv = ServerState.minimal(move cfg)
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let p1 = xb_net.client_connect(hub, "127.0.0.1:41021")
+        let p2 = xb_net.client_connect(hub, "127.0.0.1:41022")
+        hud_test_insert_session(mut srv, p1, "Alice", xb_proto.Uuid.offline_player("Alice"))
+        hud_test_insert_session(mut srv, p2, "Bob", xb_proto.Uuid.offline_player("Bob"))
+
+        let title = xb_api.hud_rich("<gold><b>Match</b></gold>")
+        let r0 = xb_api.hud_row("<gray>Mode</gray>", "<yellow>Solo</yellow>")
+        let r1 = xb_api.hud_row("<gray>Spacer</gray>", "")
+        let r2 = xb_api.hud_row("<gray>Spacer</gray>", "")
+
+        apply_plugin_actions(mut srv, [
+            .SetSidebarLines { target: p1.raw, title: title.clone(), lines: [r0.clone(), r1.clone(), r2.clone()] },
+        ])
+        let s1 = test_drain_packets(hub, p1)
+        assert test_drain_packets(hub, p2).is_empty()
+        assert test_count_pkt(s1.view_of(), PLAY_CB_SET_OBJECTIVE_ID) == 1u64
+        assert test_count_pkt(s1.view_of(), PLAY_CB_SET_DISPLAY_OBJECTIVE_ID) == 1u64
+        assert test_count_pkt(s1.view_of(), PLAY_CB_SET_SCORE_ID) == 3u64
+
+        // Objective number_format must be None (false).
+        let obj_ok = false
+        for i in 0..s1.len() {
+            let (pid, payload) = s1[i]
+            if pid == PLAY_CB_SET_OBJECTIVE_ID {
+                obj_ok = try {
+                    let r = xb_proto.PacketReader.new(payload.view_of())
+                    let _name = r.read_str(64)?
+                    let method = r.read_i8()?
+                    let ttag = r.read_nbt_network_tag()?
+                    let rtype = r.read_varint()?
+                    let has_nf = r.read_bool()?
+                    method == 0i8 && hud_test_nbt_is_rich_compound(ttag) && rtype == 0 && !has_nf
+                } catch {
+                    err => { let _ = err; false },
+                }
+            }
+        }
+        assert obj_ok
+
+        // Verify slot owners ml00 (Fixed), ml01 (Blank), ml02 (Blank) are unique.
+        let saw_ml00_fixed = false
+        let saw_ml01_blank = false
+        let saw_ml02_blank = false
+        for i in 0..s1.len() {
+            let (pid, payload) = s1[i]
+            if pid == PLAY_CB_SET_SCORE_ID {
+                let parsed: Option<(str, bool, i32, bool)> = try {
+                    let r = xb_proto.PacketReader.new(payload.view_of())
+                    let owner = r.read_str(64)?
+                    let _obj = r.read_str(64)?
+                    let _sc = r.read_varint()?
+                    let has_disp = r.read_bool()?
+                    let dtag = if has_disp { r.read_nbt_network_tag()? } else { xb_nbt.NbtTag.End }
+                    let has_nf = r.read_bool()?
+                    let nf_id = if has_nf { r.read_varint()? } else { -1 }
+                    if nf_id == 2 {
+                        let _ftag = r.read_nbt_network_tag()?
+                    }
+                    .Some((owner, has_disp && hud_test_nbt_is_rich_compound(dtag), nf_id, has_nf))
+                } catch {
+                    err => { let _ = err; .None },
+                }
+                if parsed is .Some((owner, rich_disp, nf_id, has_nf)) {
+                    if owner == "ml00" && rich_disp && has_nf && nf_id == 2 { saw_ml00_fixed = true }
+                    if owner == "ml01" && rich_disp && has_nf && nf_id == 0 { saw_ml01_blank = true }
+                    if owner == "ml02" && rich_disp && has_nf && nf_id == 0 { saw_ml02_blank = true }
+                }
+            }
+        }
+        assert saw_ml00_fixed
+        assert saw_ml01_blank
+        assert saw_ml02_blank
+
+        // Identical resend sends 0 packets.
+        apply_plugin_actions(mut srv, [
+            .SetSidebarLines { target: p1.raw, title: title.clone(), lines: [r0.clone(), r1.clone(), r2.clone()] },
+        ])
+        assert test_drain_packets(hub, p1).is_empty()
+
+        // Single-row update emits only 1 SetScore (no objective recreate/flash).
+        let r1_new = xb_api.hud_row("<gray>Alive</gray>", "<green>12</green>")
+        apply_plugin_actions(mut srv, [
+            .SetSidebarLines { target: p1.raw, title: title.clone(), lines: [r0.clone(), r1_new.clone(), r2.clone()] },
+        ])
+        let s_upd = test_drain_packets(hub, p1)
+        assert test_count_pkt(s_upd.view_of(), PLAY_CB_SET_OBJECTIVE_ID) == 0u64
+        assert test_count_pkt(s_upd.view_of(), PLAY_CB_SET_DISPLAY_OBJECTIVE_ID) == 0u64
+        assert test_count_pkt(s_upd.view_of(), PLAY_CB_RESET_SCORE_ID) == 0u64
+        assert test_count_pkt(s_upd.view_of(), PLAY_CB_SET_SCORE_ID) == 1u64
+
+        // Shortening rows resets ml02 cleanly without removing the objective.
+        apply_plugin_actions(mut srv, [
+            .SetSidebarLines { target: p1.raw, title: title.clone(), lines: [r0.clone(), r1_new.clone()] },
+        ])
+        let s_short = test_drain_packets(hub, p1)
+        assert test_count_pkt(s_short.view_of(), PLAY_CB_SET_OBJECTIVE_ID) == 0u64
+        assert test_count_pkt(s_short.view_of(), PLAY_CB_RESET_SCORE_ID) == 1u64
+
+        // Shared sidebar sets p2 without flashing p1's already-matching objective.
+        apply_plugin_actions(mut srv, [
+            .SetSidebarLines { target: 0u64, title: title.clone(), lines: [r0.clone(), r1_new.clone()] },
+        ])
+        assert test_drain_packets(hub, p1).is_empty()
+        let s2 = test_drain_packets(hub, p2)
+        assert test_count_pkt(s2.view_of(), PLAY_CB_SET_OBJECTIVE_ID) == 1u64
+        assert test_count_pkt(s2.view_of(), PLAY_CB_SET_SCORE_ID) == 2u64
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "plugin_sidebar honors objective prefix, isolates stage7.scoreboard, switches cleanly, and rejects invalid IDs" {
+    let cfg = ServerConfig.default()
+    let srv = ServerState.minimal(move cfg)
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let p1 = xb_net.client_connect(hub, "127.0.0.1:41041")
+        hud_test_insert_session(mut srv, p1, "Alice", xb_proto.Uuid.offline_player("Alice"))
+
+        let rich_body = xb_api.hud_rich("<shadow:#6B3FA0:0.6><gradient:gold:yellow><b>Board</b></gradient></shadow>")
+        let title_double = "\x1exb:objective=custom_obj;$rich_body"
+        let title_single = xb_api.hud_rich("objective=alt_board;<gold><b>Alt</b></gold>")
+        let title_bad = "\x1exb:objective=this_name_exceeds_16;<gold>Bad</gold>"
+        let r0 = xb_api.hud_row("<gray>Time</gray>", "<white>00:00</white>")
+        let r1 = xb_api.hud_row(" ", "")
+
+        apply_plugin_actions(mut srv, [
+            .SetSidebarLines { target: p1.raw, title: title_double.clone(), lines: [r0.clone(), r1.clone()] },
+            .SetTeamMeta { team_name: "p_team", display_name: "Team", prefix: "[T] ", suffix: "", color: 6u8, nametag_vis: 0u8, friendly_flags: 1u8, members: ["Alice"] },
+            .SetBossBar { target: p1.raw, bar_id: "p_bar", title: rich_body.clone(), progress: 0.5f32, color: 2u8, style: 0u8 },
+        ])
+        // Flushing stage7.scoreboard must emit zero clobber packets for plugin sidebar/team/bossbar.
+        let init_rev = srv.stage7.scoreboard.revision
+        sb_flush(mut srv)
+        assert init_rev == 0u64
+        assert !srv.stage7.scoreboard.bossbars.contains("${p1.raw}:p_bar")
+        assert !srv.stage7.scoreboard.teams.contains("p_team")
+        assert srv.stage7.scoreboard.objectives.len() == 0u64
+
+        let pkts = test_drain_packets(hub, p1)
+        assert test_count_pkt(pkts.view_of(), PLAY_CB_SET_OBJECTIVE_ID) == 1u64
+        assert test_count_pkt(pkts.view_of(), PLAY_CB_SET_DISPLAY_OBJECTIVE_ID) == 1u64
+        assert test_count_pkt(pkts.view_of(), PLAY_CB_SET_SCORE_ID) == 2u64
+        let saw_custom_obj = false
+        for i in 0..pkts.len() {
+            let (pid, payload) = pkts[i]
+            if pid == PLAY_CB_SET_OBJECTIVE_ID {
+                saw_custom_obj = try {
+                    let r = xb_proto.PacketReader.new(payload.view_of())
+                    let name = r.read_str(64)?
+                    let method = r.read_i8()?
+                    let ttag = r.read_nbt_network_tag()?
+                    name == "custom_obj" && method == 0i8 && hud_test_nbt_is_rich_compound(ttag)
+                } catch {
+                    err => { let _ = err; false },
+                }
+            }
+        }
+        assert saw_custom_obj
+
+        let saw_display_custom = false
+        for i in 0..pkts.len() {
+            let (pid, payload) = pkts[i]
+            if pid == PLAY_CB_SET_DISPLAY_OBJECTIVE_ID {
+                saw_display_custom = try {
+                    let r = xb_proto.PacketReader.new(payload.view_of())
+                    let slot = r.read_varint()?
+                    let name = r.read_str(64)?
+                    slot == 1 && name == "custom_obj"
+                } catch {
+                    err => { let _ = err; false },
+                }
+            }
+        }
+        assert saw_display_custom
+
+        let saw_score_custom_0 = false
+        for i in 0..pkts.len() {
+            let (pid, payload) = pkts[i]
+            if pid == PLAY_CB_SET_SCORE_ID {
+                let ok: bool = try {
+                    let r = xb_proto.PacketReader.new(payload.view_of())
+                    let owner = r.read_str(64)?
+                    let obj = r.read_str(64)?
+                    let sc = r.read_varint()?
+                    owner == "ml01" && obj == "custom_obj" && sc == 0
+                } catch {
+                    err => { let _ = err; false },
+                }
+                if ok { saw_score_custom_0 = true }
+            }
+        }
+        assert saw_score_custom_0
+
+        // Switching objective creates alt_board, binds slot 1, populates scores, then removes custom_obj.
+        apply_plugin_actions(mut srv, [
+            .SetSidebarLines { target: p1.raw, title: title_single.clone(), lines: [r0.clone()] },
+        ])
+        let sw = test_drain_packets(hub, p1)
+        assert test_count_pkt(sw.view_of(), PLAY_CB_SET_OBJECTIVE_ID) == 2u64
+        assert test_count_pkt(sw.view_of(), PLAY_CB_SET_DISPLAY_OBJECTIVE_ID) == 1u64
+        assert test_count_pkt(sw.view_of(), PLAY_CB_SET_SCORE_ID) == 1u64
+        assert test_count_pkt(sw.view_of(), PLAY_CB_RESET_SCORE_ID) == 0u64
+
+        let obj_seq_ok = false
+        let saw_add_alt = false
+        let saw_rm_custom = false
+        for i in 0..sw.len() {
+            let (pid, payload) = sw[i]
+            if pid == PLAY_CB_SET_OBJECTIVE_ID {
+                let parsed: Option<(str, i8, bool)> = try {
+                    let r = xb_proto.PacketReader.new(payload.view_of())
+                    let name = r.read_str(64)?
+                    let method = r.read_i8()?
+                    let rich_ok = if method == 0i8 || method == 2i8 {
+                        hud_test_nbt_is_rich_compound(r.read_nbt_network_tag()?)
+                    } else {
+                        true
+                    }
+                    .Some((name, method, rich_ok))
+                } catch {
+                    err => { let _ = err; .None },
+                }
+                if parsed is .Some((name, method, rich_ok)) {
+                    if name == "alt_board" && method == 0i8 && rich_ok {
+                        saw_add_alt = true
+                    } else if name == "custom_obj" && method == 1i8 && saw_add_alt {
+                        saw_rm_custom = true
+                    }
+                }
+            }
+        }
+        obj_seq_ok = saw_add_alt && saw_rm_custom
+        assert obj_seq_ok
+
+        // Equivalent resend sends 0 packets; invalid (>16-char) objective prefix stays unstripped under xb_sb.
+        apply_plugin_actions(mut srv, [
+            .SetSidebarLines { target: p1.raw, title: title_single.clone(), lines: [r0.clone()] },
+        ])
+        assert test_drain_packets(hub, p1).is_empty()
+
+        apply_plugin_actions(mut srv, [
+            .SetSidebarLines { target: p1.raw, title: title_bad, lines: [r0.clone()] },
+        ])
+        let bad = test_drain_packets(hub, p1)
+        let saw_bad_fallback = false
+        for i in 0..bad.len() {
+            let (pid, payload) = bad[i]
+            if pid == PLAY_CB_SET_OBJECTIVE_ID {
+                let ok: bool = try {
+                    let r = xb_proto.PacketReader.new(payload.view_of())
+                    let name = r.read_str(64)?
+                    let method = r.read_i8()?
+                    name == "xb_sb" && method == 0i8
+                } catch {
+                    err => { let _ = err; false },
+                }
+                if ok { saw_bad_fallback = true }
+            }
+        }
+        assert saw_bad_fallback
+
+        // Pure helper check: unmarked plain text with objective= stays untouched.
+        let (plain_id, plain_title) = plugin_split_sidebar_objective("objective=custom_obj;<red>raw")
+        assert plain_id == "xb_sb"
+        assert plain_title == "objective=custom_obj;<red>raw"
+        assert plugin_text_component_nbt(plain_title) is .String(s) && s == "objective=custom_obj;<red>raw"
+
+        // Joining player replays the active exact objective ID cleanly.
+        let p2 = xb_net.client_connect(hub, "127.0.0.1:41042")
+        hud_test_insert_session(mut srv, p2, "Bob", xb_proto.Uuid.offline_player("Bob"))
+        apply_plugin_actions(mut srv, [
+            .SetSidebarLines { target: 0u64, title: title_double.clone(), lines: [r0.clone()] },
+        ])
+        let _ = test_drain_packets(hub, p1)
+        let _ = test_drain_packets(hub, p2)
+        let p3 = xb_net.client_connect(hub, "127.0.0.1:41043")
+        hud_test_insert_session(mut srv, p3, "Carol", xb_proto.Uuid.offline_player("Carol"))
+        replay_plugin_sidebar_on_join(mut srv, p3.raw)
+        let j3 = test_drain_packets(hub, p3)
+        let j3_custom = false
+        for i in 0..j3.len() {
+            let (pid, payload) = j3[i]
+            if pid == PLAY_CB_SET_DISPLAY_OBJECTIVE_ID {
+                j3_custom = try {
+                    let r = xb_proto.PacketReader.new(payload.view_of())
+                    r.read_varint()? == 1 && r.read_str(64)? == "custom_obj"
+                } catch {
+                    err => { let _ = err; false },
+                }
+            }
+        }
+        assert j3_custom
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "plugin SetGamemode routes through set_session_game_mode" {
+    let cfg = ServerConfig.default()
+    let srv = ServerState.minimal(move cfg)
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let p1 = xb_net.client_connect(hub, "127.0.0.1:41031")
+        hud_test_insert_session(mut srv, p1, "Alice", xb_proto.Uuid.offline_player("Alice"))
+        apply_plugin_actions(mut srv, [
+            .SetGamemode { target: p1.raw, gamemode: 1u8 },
+        ])
+        if srv.sessions.get_view(p1.raw) is .Some(s) {
+            assert s.vitals.gamemode == .Creative
+        } else {
+            assert false
+        }
+        let pkts = test_drain_packets(hub, p1)
+        assert test_count_pkt(pkts.view_of(), xb_proto.PLAY_CB_GAME_EVENT) >= 1u64
+        assert test_count_pkt(pkts.view_of(), xb_proto.PLAY_CB_PLAYER_ABILITIES) >= 1u64
+        assert test_count_pkt(pkts.view_of(), xb_proto.PLAY_CB_PLAYER_INFO_UPDATE) >= 1u64
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "plugin_hud normalizes bossbar NaN/NBT diffs, team order/color/eviction, and menu blank lore" {
+    let cfg = ServerConfig.default()
+    let srv = ServerState.minimal(move cfg)
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let p1 = xb_net.client_connect(hub, "127.0.0.1:41051")
+        hud_test_insert_session(mut srv, p1, "Alice", xb_proto.Uuid.offline_player("Alice"))
+        let nan_f32 = std.f64.from_bits(0x7ff8000000000000).to_f32()
+        let split_red = xb_api.hud_rich("<red>a</red><red>b</red>")
+        let merged_red = xb_api.hud_rich("<red>ab</red>")
+
+        // Non-finite bossbar progress clamps to 0.0 and deduplicates across repeats and NBT-equivalent titles.
+        apply_plugin_actions(mut srv, [
+            .SetBossBar { target: p1.raw, bar_id: "nb", title: split_red.clone(), progress: nan_f32, color: 2u8, style: 0u8 },
+        ])
+        let bb1 = test_drain_packets(hub, p1)
+        assert test_count_pkt(bb1.view_of(), PLAY_CB_BOSS_EVENT_ID) == 1u64
+        let bb_progress_zero = false
+        for i in 0..bb1.len() {
+            let (pid, payload) = bb1[i]
+            if pid == PLAY_CB_BOSS_EVENT_ID {
+                bb_progress_zero = try {
+                    let r = xb_proto.PacketReader.new(payload.view_of())
+                    let _uid = r.read_uuid()?
+                    let act = r.read_varint()?
+                    let _title = r.read_nbt_network_tag()?
+                    let prog = r.read_f32_be()?
+                    act == 0 && std.f32.is_finite(prog) && prog == 0.0f32
+                } catch {
+                    err => { let _ = err; false },
+                }
+            }
+        }
+        assert bb_progress_zero
+        apply_plugin_actions(mut srv, [
+            .SetBossBar { target: p1.raw, bar_id: "nb", title: merged_red.clone(), progress: nan_f32, color: 2u8, style: 0u8 },
+            .SetBossBar { target: p1.raw, bar_id: "nb", title: merged_red.clone(), progress: 0.0f32, color: 2u8, style: 0u8 },
+        ])
+        assert test_drain_packets(hub, p1).is_empty()
+
+        // Equivalent team NBT, out-of-range color/visibility, flag high bits, and reordered/duplicate members emit 0 packets.
+        apply_plugin_actions(mut srv, [
+            .SetTeamMeta { team_name: "team_a", display_name: split_red.clone(), prefix: "hi", suffix: "", color: 20u8, nametag_vis: 4u8, friendly_flags: 1u8, members: ["Alice", "Bob", "Alice"] },
+        ])
+        let ta = test_drain_packets(hub, p1)
+        assert test_count_pkt(ta.view_of(), PLAY_CB_SET_PLAYER_TEAM_ID) == 1u64
+        apply_plugin_actions(mut srv, [
+            .SetTeamMeta { team_name: "team_a", display_name: merged_red.clone(), prefix: xb_api.hud_rich("hi"), suffix: xb_api.hud_rich(""), color: 255u8, nametag_vis: 99u8, friendly_flags: 5u8, members: ["Bob", "Alice"] },
+        ])
+        assert test_drain_packets(hub, p1).is_empty()
+
+        // Moving Alice to team_b evicts her from team_a with Leave (method 4).
+        apply_plugin_actions(mut srv, [
+            .SetTeamMeta { team_name: "team_b", display_name: "B", prefix: "", suffix: "", color: 9u8, nametag_vis: 0u8, friendly_flags: 0u8, members: ["Alice"] },
+        ])
+        let mv = test_drain_packets(hub, p1)
+        assert test_count_pkt(mv.view_of(), PLAY_CB_SET_PLAYER_TEAM_ID) == 2u64
+        let saw_leave_a = false
+        for i in 0..mv.len() {
+            let (pid, payload) = mv[i]
+            if pid == PLAY_CB_SET_PLAYER_TEAM_ID {
+                let ok: bool = try {
+                    let r = xb_proto.PacketReader.new(payload.view_of())
+                    let tn = r.read_str(64)?
+                    let m = r.read_i8()?
+                    let cnt = r.read_varint()?
+                    let pl = r.read_str(64)?
+                    tn == "team_a" && m == 4i8 && cnt == 1 && pl == "Alice"
+                } catch {
+                    err => { let _ = err; false },
+                }
+                if ok { saw_leave_a = true }
+            }
+        }
+        assert saw_leave_a
+        if srv.hot_plugins.team_metas.get_view("team_a") is .Some(tm_a) {
+            assert tm_a.members.len() == 1u64 && tm_a.members[0] == "Bob"
+        } else {
+            assert false
+        }
+
+        // Menu slot preserves blank lore line and omits marker-only empty custom_name.
+        apply_plugin_actions(mut srv, [
+            .OpenChestMenu { target: p1.raw, menu_id: "m1", title: "Menu", rows: 1u8 },
+            .SetMenuSlot { target: p1.raw, menu_id: "m1", slot: 0u8, item_name: "minecraft:stone", count: 1u8, display_name: xb_api.hud_rich(""), lore: "Top\n\nBottom" },
+        ])
+        let mp = test_drain_packets(hub, p1)
+        let .Some(menu) = pmw_content(mp.view_of()) else { assert false; return }
+        assert menu.items.len() == 45u64
+        let button = menu.items[0]
+        assert button.added.len() == 1u64 && button.removed.is_empty()
+        assert pmw_lore_matches(button, "Top", "", "Bottom")
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "plugin_hud and plugin_tab enforce vanish privacy, role gate, quit cleanup, and NBT dedup" {
+    let cfg = ServerConfig.default()
+    let srv = ServerState.minimal(move cfg)
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let alice = xb_net.client_connect(hub, "127.0.0.1:41061")
+        let bob = xb_net.client_connect(hub, "127.0.0.1:41062")
+        let staff = xb_net.client_connect(hub, "127.0.0.1:41063")
+        let alice_uuid = xb_proto.Uuid.offline_player("Alice")
+        let bob_uuid = xb_proto.Uuid.offline_player("Bob")
+        let staff_uuid = xb_proto.Uuid.offline_player("Staff")
+        hud_test_insert_session(mut srv, alice, "Alice", alice_uuid)
+        hud_test_insert_session(mut srv, bob, "Bob", bob_uuid)
+        hud_test_insert_session(mut srv, staff, "Staff", staff_uuid)
+        if srv.sessions.remove(staff.raw) is .Some(ss) {
+            ss.op_level = 2u8
+            srv.sessions.insert(staff.raw, move ss)
+        }
+        srv.vanished_players.insert(bob.raw, 2u8)
+
+        let split_vip = xb_api.hud_rich("<gold>V</gold><gold>IP</gold>")
+        let merged_vip = xb_api.hud_rich("<gold>VIP</gold>")
+
+        // Team packet hides vanished Bob from op-0 Alice, keeps Bob visible to self and op-2 Staff.
+        apply_plugin_actions(mut srv, [
+            .SetTeamMeta { team_name: "roster", display_name: "Roster", prefix: "", suffix: "", color: 15u8, nametag_vis: 0u8, friendly_flags: 0u8, members: ["Alice", "Bob"] },
+        ])
+        let ta = test_drain_packets(hub, alice)
+        let tb = test_drain_packets(hub, bob)
+        let ts = test_drain_packets(hub, staff)
+        let alice_has_bob = false
+        let staff_has_bob = false
+        let bob_has_bob = false
+        for i in 0..ta.len() {
+            let (pid, payload) = ta[i]
+            if pid == PLAY_CB_SET_PLAYER_TEAM_ID {
+                let ok: bool = try {
+                    let r = xb_proto.PacketReader.new(payload.view_of())
+                    let _tn = r.read_str(64)?
+                    let _m = r.read_i8()?
+                    let _d = r.read_nbt_network_tag()?
+                    let _p = r.read_nbt_network_tag()?
+                    let _s = r.read_nbt_network_tag()?
+                    let _v = r.read_varint()?
+                    let _c = r.read_varint()?
+                    let hc = r.read_bool()?
+                    if hc { let _cv = r.read_varint()? }
+                    let _f = r.read_i8()?
+                    let cnt = r.read_varint()?
+                    for _ in 0..cnt {
+                        if r.read_str(64)? == "Bob" { alice_has_bob = true }
+                    }
+                    cnt == 1
+                } catch {
+                    err => { let _ = err; false },
+                }
+                assert ok
+            }
+        }
+        for i in 0..ts.len() {
+            let (pid, payload) = ts[i]
+            if pid == PLAY_CB_SET_PLAYER_TEAM_ID {
+                let _ = try {
+                    let r = xb_proto.PacketReader.new(payload.view_of())
+                    let _tn = r.read_str(64)?
+                    let _m = r.read_i8()?
+                    let _d = r.read_nbt_network_tag()?
+                    let _p = r.read_nbt_network_tag()?
+                    let _s = r.read_nbt_network_tag()?
+                    let _v = r.read_varint()?
+                    let _c = r.read_varint()?
+                    let hc = r.read_bool()?
+                    if hc { let _cv = r.read_varint()? }
+                    let _f = r.read_i8()?
+                    let cnt = r.read_varint()?
+                    for _ in 0..cnt {
+                        if r.read_str(64)? == "Bob" { staff_has_bob = true }
+                    }
+                    true
+                } catch {
+                    err => { let _ = err; false },
+                }
+            }
+        }
+        for i in 0..tb.len() {
+            let (pid, payload) = tb[i]
+            if pid == PLAY_CB_SET_PLAYER_TEAM_ID {
+                let _ = try {
+                    let r = xb_proto.PacketReader.new(payload.view_of())
+                    let _tn = r.read_str(64)?
+                    let _m = r.read_i8()?
+                    let _d = r.read_nbt_network_tag()?
+                    let _p = r.read_nbt_network_tag()?
+                    let _s = r.read_nbt_network_tag()?
+                    let _v = r.read_varint()?
+                    let _c = r.read_varint()?
+                    let hc = r.read_bool()?
+                    if hc { let _cv = r.read_varint()? }
+                    let _f = r.read_i8()?
+                    let cnt = r.read_varint()?
+                    for _ in 0..cnt {
+                        if r.read_str(64)? == "Bob" { bob_has_bob = true }
+                    }
+                    true
+                } catch {
+                    err => { let _ = err; false },
+                }
+            }
+        }
+        assert !alice_has_bob
+        assert staff_has_bob
+        assert bob_has_bob
+
+        // Broadcast and personal tab overrides hide vanished Bob from op-0 Alice while allowing Bob and op-2 Staff.
+        apply_plugin_actions(mut srv, [
+            .SetTabDisplayName { viewer: 0u64, target: bob.raw, text: split_vip.clone() },
+            .SetTabDisplayName { viewer: 0u64, target: bob.raw, text: merged_vip.clone() },
+            .SetTabDisplayName { viewer: alice.raw, target: bob.raw, text: xb_api.hud_rich("<red>Spy</red>") },
+            .SetTabDisplayName { viewer: 0u64, target: alice.raw, text: split_vip.clone() },
+            .SetTabHeaderFooter { target: 0u64, header: split_vip.clone(), footer: "F" },
+            .SetTabHeaderFooter { target: 0u64, header: merged_vip.clone(), footer: xb_api.hud_rich("F") },
+        ])
+        let da = test_drain_packets(hub, alice)
+        let db = test_drain_packets(hub, bob)
+        let ds = test_drain_packets(hub, staff)
+        assert test_count_pkt(da.view_of(), xb_proto.PLAY_CB_PLAYER_INFO_UPDATE) == 1u64
+        assert test_count_pkt(db.view_of(), xb_proto.PLAY_CB_PLAYER_INFO_UPDATE) == 2u64
+        assert test_count_pkt(ds.view_of(), xb_proto.PLAY_CB_PLAYER_INFO_UPDATE) == 2u64
+        assert test_count_pkt(da.view_of(), PLAY_CB_TAB_LIST_ID) == 1u64
+        assert test_count_pkt(db.view_of(), PLAY_CB_TAB_LIST_ID) == 1u64
+        assert test_count_pkt(ds.view_of(), PLAY_CB_TAB_LIST_ID) == 1u64
+        let alice_norm_bob = normalize_uuid_key(bob_uuid.to_dashed_str())
+        assert !tab_map_contains(srv, alice.raw, tab_desired_key(alice_norm_bob))
+
+        // Joining op-0 Carol receives Alice's display name but not vanished Bob's.
+        let carol = xb_net.client_connect(hub, "127.0.0.1:41064")
+        hud_test_insert_session(mut srv, carol, "Carol", xb_proto.Uuid.offline_player("Carol"))
+        replay_plugin_tab_display_on_join(mut srv, carol.raw)
+        let dc = test_drain_packets(hub, carol)
+        assert test_count_pkt(dc.view_of(), xb_proto.PLAY_CB_PLAYER_INFO_UPDATE) == 1u64
+
+        // Quitting Alice removes her from play_conns/sessions before cleaning stale tab: and tab_sent: entries across bucket 0 and viewers while keeping Bob's.
+        let alice_norm = normalize_uuid_key(alice_uuid.to_dashed_str())
+        let _ = srv.play_conns.remove(alice.raw)
+        let _ = srv.sessions.remove(alice.raw)
+        cleanup_plugin_tab_display_on_quit(mut srv, alice.raw)
+        assert !tab_map_contains(srv, 0u64, tab_desired_key(alice_norm))
+        assert !tab_map_contains(srv, staff.raw, tab_sent_key(alice_norm))
+        assert tab_map_contains(srv, 0u64, tab_desired_key(alice_norm_bob))
+        assert tab_map_contains(srv, staff.raw, tab_sent_key(alice_norm_bob))
+
+        // Marker-only clear matches empty and emits 0 duplicate updates or hidden-viewer leaks.
+        apply_plugin_actions(mut srv, [
+            .SetTabDisplayName { viewer: 0u64, target: bob.raw, text: xb_api.hud_rich("") },
+            .SetTabDisplayName { viewer: 0u64, target: bob.raw, text: "" },
+        ])
+        assert test_count_pkt(test_drain_packets(hub, staff).view_of(), xb_proto.PLAY_CB_PLAYER_INFO_UPDATE) == 1u64
+        assert test_drain_packets(hub, alice).is_empty()
+        assert test_drain_packets(hub, carol).is_empty()
+        assert !srv.hot_plugins.viewer_profile_masks.contains(alice.raw)
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "plugin_text_components treats rich-empty sidebar values as Blank and keeps parser-backed shapes" {
+    let (_l1, v1) = plugin_split_sidebar_line("Mode\t\x1exb:<red></red>")
+    assert v1.is_none()
+    let (_l2, v2) = plugin_split_sidebar_line("Mode\t\x1exb:")
+    assert v2.is_none()
+    let (l3, v3) = plugin_split_sidebar_line(" \t")
+    assert l3 == " " && v3.is_none()
+    assert plugin_text_component_eq("", xb_api.hud_rich(""))
+    assert plugin_text_component_eq("plain", xb_api.hud_rich("plain"))
+    assert !plugin_text_component_eq("<red>plain", xb_api.hud_rich("<red>plain"))
+
+    assert plugin_text_component_nbt(xb_api.hud_rich("<head:Alice>")) is .Compound(hc) && hc.contains("player")
+    assert plugin_text_component_nbt(xb_api.hud_rich("<sprite:items:item/clock_00>")) is .Compound(sc) && sc.contains("sprite")
+    assert plugin_text_component_nbt(xb_api.hud_rich("<shadow:#6B3FA0:0.6>S")) is .Compound(shc) && shc.contains("shadow_color")
+    assert plugin_text_component_nbt(xb_api.hud_rich("<gradient:gold:yellow>AB")) is .Compound(gc) && gc.contains("extra")
+}
+
+test "plugin_hud RemoveTeam sends method 1, cleans cache, keeps empty team valid, is idempotent, and prevents replay" {
+    let cfg = ServerConfig.default()
+    let srv = ServerState.minimal(move cfg)
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let p1 = xb_net.client_connect(hub, "127.0.0.1:41071")
+        hud_test_insert_session(mut srv, p1, "Alice", xb_proto.Uuid.offline_player("Alice"))
+
+        apply_plugin_actions(mut srv, [
+            .SetTeamMeta { team_name: "team_a", display_name: "Team A", prefix: "[A] ", suffix: "", color: 6u8, nametag_vis: 0u8, friendly_flags: 1u8, members: ["Alice"] },
+            .SetTeamMeta { team_name: "empty_t", display_name: "Empty", prefix: "", suffix: "", color: 7u8, nametag_vis: 0u8, friendly_flags: 0u8, members: [] },
+        ])
+        let _ = test_drain_packets(hub, p1)
+        assert srv.hot_plugins.team_metas.contains("team_a")
+        assert srv.hot_plugins.team_sent.contains("team_a")
+        assert srv.hot_plugins.team_metas.contains("empty_t")
+        assert srv.hot_plugins.team_sent.contains("empty_t")
+
+        // Removing team_a emits exactly one method-1 packet with no trailing bytes and leaves empty_t intact.
+        apply_plugin_actions(mut srv, [
+            .RemoveTeam { team_name: "team_a" },
+        ])
+        let rm_a = test_drain_packets(hub, p1)
+        assert rm_a.len() == 1u64
+        let (rm_id, rm_bytes) = rm_a[0]
+        assert rm_id == PLAY_CB_SET_PLAYER_TEAM_ID
+        let rm_ok = try {
+            let r = xb_proto.PacketReader.new(rm_bytes.view_of())
+            let tn = r.read_str(64)?
+            let method = r.read_i8()?
+            tn == "team_a" && method == 1i8 && r.remaining() == 0u64
+        } catch {
+            err => { let _ = err; false },
+        }
+        assert rm_ok
+        assert !srv.hot_plugins.team_metas.contains("team_a")
+        assert !srv.hot_plugins.team_sent.contains("team_a")
+        assert srv.hot_plugins.team_metas.contains("empty_t")
+        assert srv.hot_plugins.team_sent.contains("empty_t")
+
+        // Repeat and unknown removals are idempotent and emit 0 packets.
+        apply_plugin_actions(mut srv, [
+            .RemoveTeam { team_name: "team_a" },
+            .RemoveTeam { team_name: "missing" },
+        ])
+        assert test_drain_packets(hub, p1).is_empty()
+
+        // Joining p2 replays only empty_t (not withdrawn team_a).
+        let p2 = xb_net.client_connect(hub, "127.0.0.1:41072")
+        hud_test_insert_session(mut srv, p2, "Bob", xb_proto.Uuid.offline_player("Bob"))
+        let j2_snap: xb_api.PlayerSnapshot = match srv.sessions.get_view(p2.raw) {
+            .Some(js) => player_snapshot_from_session(js),
+            .None => player_snapshot_from_session(Session.new(p2, "127.0.0.1:41072")),
+        }
+        dispatch_plugin_player_join(mut srv, j2_snap)
+        let j2 = test_drain_packets(hub, p2)
+        assert test_count_pkt(j2.view_of(), PLAY_CB_SET_PLAYER_TEAM_ID) == 1u64
+        let saw_empty_replay = false
+        for i in 0..j2.len() {
+            let (pid, payload) = j2[i]
+            if pid == PLAY_CB_SET_PLAYER_TEAM_ID {
+                saw_empty_replay = try {
+                    let r = xb_proto.PacketReader.new(payload.view_of())
+                    let tn = r.read_str(64)?
+                    let method = r.read_i8()?
+                    tn == "empty_t" && method == 0i8
+                } catch {
+                    err => { let _ = err; false },
+                }
+            }
+        }
+        assert saw_empty_replay
+
+        // Removing empty_t emits method-1 to both players and clears remaining caches.
+        apply_plugin_actions(mut srv, [
+            .RemoveTeam { team_name: "empty_t" },
+        ])
+        assert test_count_pkt(test_drain_packets(hub, p1).view_of(), PLAY_CB_SET_PLAYER_TEAM_ID) == 1u64
+        let rm_e = test_drain_packets(hub, p2)
+        assert rm_e.len() == 1u64
+        let (re_id, re_bytes) = rm_e[0]
+        assert re_id == PLAY_CB_SET_PLAYER_TEAM_ID
+        let re_ok = try {
+            let r = xb_proto.PacketReader.new(re_bytes.view_of())
+            let tn = r.read_str(64)?
+            let method = r.read_i8()?
+            tn == "empty_t" && method == 1i8 && r.remaining() == 0u64
+        } catch {
+            err => { let _ = err; false },
+        }
+        assert re_ok
+        assert srv.hot_plugins.team_metas.is_empty()
+        assert srv.hot_plugins.team_sent.is_empty()
+
+        // Joining p3 after withdrawal replays 0 team packets.
+        let p3 = xb_net.client_connect(hub, "127.0.0.1:41073")
+        hud_test_insert_session(mut srv, p3, "Carol", xb_proto.Uuid.offline_player("Carol"))
+        let j3_snap: xb_api.PlayerSnapshot = match srv.sessions.get_view(p3.raw) {
+            .Some(js) => player_snapshot_from_session(js),
+            .None => player_snapshot_from_session(Session.new(p3, "127.0.0.1:41073")),
+        }
+        dispatch_plugin_player_join(mut srv, j3_snap)
+        assert test_count_pkt(test_drain_packets(hub, p3).view_of(), PLAY_CB_SET_PLAYER_TEAM_ID) == 0u64
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}

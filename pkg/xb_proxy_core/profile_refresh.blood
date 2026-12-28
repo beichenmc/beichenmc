@@ -1,0 +1,726 @@
+/// On-demand skin command application and Play profile-list refresh packets
+/// (`PlayerInfoRemove` / `PlayerInfoUpdate`) for Java 26.4 / 26.4.1 (778/779)
+/// and Via-mapped protocols. Runs only on explicit commands (never per tick).
+///
+/// Notes on current runtime state boundaries:
+/// - `ClientConn` carries no live gamemode, latency, display name, chat session,
+///   list order, hat, or vanish/listed flag; live refreshes emit `AddPlayer`
+///   (`0x01`) plus optional `UpdateListed` (`0x08`) only — valid across all
+///   protocols 763..779 with no `UPDATE_LIST_ORDER` (`0x40`) or `UPDATE_HAT`
+///   (`0x80`) bits — with the updated signed `textures` property, preserving
+///   non-`textures` properties and closing any open S2C bundle first.
+/// - `apply_skin_command` does not take `std.sys.Poll`; callers that leave
+///   partial bytes in another viewer's outbox should re-arm poll interest.
+/// - `xb_ossl` exposes HTTPS GET only, so URL signing providers requiring POST
+///   and bearer authentication fail truthfully without fetching raw user URLs.
+namespace xb_proxy_core
+
+pub const PLAYER_INFO_REMOVE_CANON: u16 = 75u16
+pub const PLAYER_INFO_UPDATE_CANON: u16 = 76u16
+pub const RAW_778_PLAYER_INFO_REMOVE: i32 = 71i32
+pub const RAW_778_PLAYER_INFO_UPDATE: i32 = 72i32
+pub const PLAYER_INFO_ACTION_ADD_PLAYER: u8 = 0x01u8
+pub const PLAYER_INFO_ACTION_UPDATE_LISTED: u8 = 0x08u8
+pub const MAX_PROFILE_PROPERTIES: u64 = 16u64
+pub const MAX_PROFILE_PROP_NAME: u64 = 64u64
+pub const MAX_PROFILE_PROP_VALUE: u64 = 32_767u64
+pub const MAX_PROFILE_PROP_SIG: u64 = 1_024u64
+
+@derive(Copy, Eq)
+pub struct ProfileRefreshOutcome {
+    pub target_found: bool
+    pub target_active: bool
+    pub changed: bool
+    pub viewers_updated: u64
+    pub viewers_skipped: u64
+}
+
+pub struct PreparedProfileRefresh {
+    pub outcome: ProfileRefreshOutcome
+    pub target_server: str
+    pub remove_body: Vec<u8>
+    pub update_body: Vec<u8>
+}
+
+@derive(Copy, Eq, Show)
+priv enum SkinResolveKind {
+    Found
+    NotFound
+    OfflineUnavailable
+    LookupFailed
+    InvalidName
+}
+
+priv struct SkinResolveResult {
+    kind: SkinResolveKind
+    texture: xb_proxy_addons.SkinTexture
+}
+
+priv fn pr_empty_outcome() -> ProfileRefreshOutcome {
+    ProfileRefreshOutcome {
+        target_found: false,
+        target_active: false,
+        changed: false,
+        viewers_updated: 0u64,
+        viewers_skipped: 0u64,
+    }
+}
+
+priv fn pr_empty_prepared() -> PreparedProfileRefresh {
+    PreparedProfileRefresh {
+        outcome: pr_empty_outcome(),
+        target_server: "",
+        remove_body: [],
+        update_body: [],
+    }
+}
+
+priv fn pr_is_valid_prop(p: ProfileProperty) -> bool {
+    if p.name.is_empty() || p.name.len() > MAX_PROFILE_PROP_NAME {
+        return false
+    }
+    if p.value.len() > MAX_PROFILE_PROP_VALUE || p.signature.len() > MAX_PROFILE_PROP_SIG {
+        return false
+    }
+    if p.name == "textures" {
+        return p.value.len() > 0u64 && p.signature.len() > 0u64
+    }
+    true
+}
+
+/// Resolves Play S2C `(PlayerInfoRemove, PlayerInfoUpdate)` raw packet IDs for
+/// `viewer_proto`, using Via mappings when loaded and 26.4/26.4.1 (778/779)
+/// fallbacks otherwise.
+pub fn resolve_player_info_ids(maps: Option<xb_via.Mappings>, viewer_proto: i32) -> Option<(i32, i32)> {
+    if viewer_proto < 763 || viewer_proto > 779 {
+        return .None
+    }
+    match maps {
+        .Some(m) => {
+            let .Some(rem_id) = m.canon_to_raw(2u8, true, viewer_proto.to_u32(), PLAYER_INFO_REMOVE_CANON) else {
+                return .None
+            }
+            let .Some(upd_id) = m.canon_to_raw(2u8, true, viewer_proto.to_u32(), PLAYER_INFO_UPDATE_CANON) else {
+                return .None
+            }
+            .Some((rem_id, upd_id))
+        },
+        .None => {
+            if viewer_proto == 778 || viewer_proto == 779 {
+                .Some((RAW_778_PLAYER_INFO_REMOVE, RAW_778_PLAYER_INFO_UPDATE))
+            } else {
+                .None
+            }
+        },
+    }
+}
+
+/// Extracts the first `"textures"` property from `props`, if present.
+pub fn extract_texture_property(props: [ProfileProperty]) -> Option<xb_proxy_addons.SkinTexture> {
+    for i in 0u64..props.len() {
+        let p = props[i].clone()
+        if p.name == "textures" {
+            return .Some(xb_proxy_addons.SkinTexture { value: p.value, signature: p.signature })
+        }
+    }
+    .None
+}
+
+/// Compares two optional skin textures for exact value and signature equality.
+pub fn texture_option_eq(a: Option<xb_proxy_addons.SkinTexture>, b: Option<xb_proxy_addons.SkinTexture>) -> bool {
+    match a {
+        .None => b is .None,
+        .Some(ta) => match b {
+            .None => false,
+            .Some(tb) => ta.value == tb.value && ta.signature == tb.signature,
+        },
+    }
+}
+
+/// Returns a new property list with existing `"textures"` entries removed and
+/// `next_tex` appended when `.Some`. Preserves non-`"textures"` entries in order.
+/// Rejects unsigned or oversized textures and lists exceeding 16 properties.
+pub fn replace_texture_properties(
+    existing: [ProfileProperty],
+    next_tex: Option<xb_proxy_addons.SkinTexture>,
+) -> Option<Vec<ProfileProperty>> {
+    if next_tex is .Some(tex) {
+        if !xb_proxy_addons.is_valid_signed_skin_texture(tex) {
+            return .None
+        }
+    }
+    let out: Vec<ProfileProperty> = Vec.with_capacity(existing.len() + 1u64)
+    for i in 0u64..existing.len() {
+        let p = existing[i].clone()
+        if p.name != "textures" {
+            if out.len() >= MAX_PROFILE_PROPERTIES {
+                return .None
+            }
+            out.push(move p)
+        }
+    }
+    if next_tex is .Some(tex) {
+        if out.len() >= MAX_PROFILE_PROPERTIES {
+            return .None
+        }
+        out.push(ProfileProperty {
+            name: "textures",
+            value: tex.value.clone(),
+            signature: tex.signature.clone(),
+        })
+    }
+    .Some(out)
+}
+
+/// Encodes Play S2C `PlayerInfoRemove` body for a single 16-byte UUID.
+pub fn encode_player_info_remove_body(target_uuid: [u8]) -> Option<Vec<u8>> {
+    if target_uuid.len() != 16u64 {
+        return .None
+    }
+    let out = std.bytes.Bytes.with_capacity(17u64)
+    write_varint(mut out, 1i32)
+    out.push_bytes(target_uuid)
+    .Some(std.bytes.Bytes.into_vec(move out))
+}
+
+/// Encodes Play S2C `PlayerInfoUpdate` body with fixed 1-byte actions bitset
+/// (`ADD_PLAYER` and optional `UPDATE_LISTED`), one entry, validated properties,
+/// and strict signed-`"textures"` enforcement.
+pub fn encode_player_info_update_body(
+    target_uuid: [u8],
+    target_name: str,
+    properties: [ProfileProperty],
+    listed: bool,
+) -> Option<Vec<u8>> {
+    if target_uuid.len() != 16u64 {
+        return .None
+    }
+    if !xb_proxy_addons.is_valid_skin_name(target_name) {
+        return .None
+    }
+    if properties.len() > MAX_PROFILE_PROPERTIES {
+        return .None
+    }
+    for i in 0u64..properties.len() {
+        if !pr_is_valid_prop(properties[i].clone()) {
+            return .None
+        }
+    }
+    let actions = PLAYER_INFO_ACTION_ADD_PLAYER | (if listed { PLAYER_INFO_ACTION_UPDATE_LISTED } else { 0u8 })
+    let out = std.bytes.Bytes.with_capacity(64u64 + target_name.len() + properties.len() * 64u64)
+    out.push_byte(actions)
+    write_varint(mut out, 1i32)
+    out.push_bytes(target_uuid)
+    write_string(mut out, target_name)
+    write_varint(mut out, properties.len().to_i32())
+    for i in 0u64..properties.len() {
+        let p = properties[i].clone()
+        write_string(mut out, p.name.clone())
+        write_string(mut out, p.value.clone())
+        if p.signature.len() > 0u64 {
+            out.push_byte(1u8)
+            write_string(mut out, p.signature.clone())
+        } else {
+            out.push_byte(0u8)
+        }
+    }
+    if listed {
+        out.push_byte(1u8)
+    }
+    .Some(std.bytes.Bytes.into_vec(move out))
+}
+
+/// Returns `true` only when `c` owns an active, non-closing Play session with
+/// a valid 16-byte UUID and username.
+pub fn skin_session_is_active(c: ClientConn) -> bool {
+    !c.closing
+        && c.phase == Phase.Play
+        && c.play_entered
+        && !c.reconnecting
+        && !c.awaiting_config_ack
+        && c.uuid.len() == 16u64
+        && xb_proxy_addons.is_valid_skin_name(c.username.trim())
+}
+
+/// Returns `true` when `viewer` is an active Play session on `target_server`
+/// (case-insensitive) eligible to receive a profile remove/re-add update.
+pub fn viewer_can_receive_profile_refresh(viewer: ClientConn, target_server: str) -> bool {
+    if !skin_session_is_active(viewer) {
+        return false
+    }
+    let srv = target_server.trim()
+    let vsrv = viewer.server_name.trim()
+    if srv.is_empty() || vsrv.is_empty() {
+        return false
+    }
+    std.text.eq_ignore_ascii_case(vsrv, srv)
+}
+
+priv fn pr_find_target_fd(conns: Map<i32, ClientConn>, clean_target: str) -> Option<i32> {
+    let keys = conns.keys_view()
+    let fallback: Option<i32> = .None
+    for i in 0u64..keys.len() {
+        let fd = keys[i]
+        if conns.get_view(fd) is .Some(c) {
+            if std.text.eq_ignore_ascii_case(c.username.trim(), clean_target) {
+                if skin_session_is_active(c) {
+                    return .Some(fd)
+                }
+                if fallback is .None {
+                    fallback = .Some(fd)
+                }
+            }
+        }
+    }
+    fallback
+}
+
+/// Updates the target connection's `properties` (when non-closing with a valid
+/// UUID) and encodes `PlayerInfoRemove` + `PlayerInfoUpdate` once when an active
+/// Play session's `"textures"` property actually changed.
+pub fn prepare_profile_refresh(
+    mut conns: Map<i32, ClientConn>,
+    target_name: str,
+    next_tex: Option<xb_proxy_addons.SkinTexture>,
+    listed: bool,
+) -> PreparedProfileRefresh {
+    let clean_target = target_name.trim()
+    if !xb_proxy_addons.is_valid_skin_name(clean_target) {
+        return pr_empty_prepared()
+    }
+    let .Some(target_fd) = pr_find_target_fd(conns, clean_target) else {
+        return pr_empty_prepared()
+    }
+    let .Some(tconn) = conns.remove(target_fd) else {
+        return pr_empty_prepared()
+    }
+    let res = pr_empty_prepared()
+    res.outcome.target_found = true
+    if tconn.closing || tconn.uuid.len() != 16u64 {
+        conns.insert(target_fd, move tconn)
+        return res
+    }
+    let old_tex = extract_texture_property(tconn.properties.view_of())
+    let new_props_opt = replace_texture_properties(tconn.properties.view_of(), next_tex)
+    let .Some(new_props) = new_props_opt else {
+        conns.insert(target_fd, move tconn)
+        return res
+    }
+    let changed = !texture_option_eq(old_tex, next_tex)
+    let active = skin_session_is_active(tconn)
+    res.outcome.target_active = active
+    res.outcome.changed = changed
+    if !active {
+        if changed {
+            tconn.properties = move new_props
+        }
+        conns.insert(target_fd, move tconn)
+        return res
+    }
+    if changed {
+        let target_uuid = copy_bytes(tconn.uuid.view_of())
+        let username = tconn.username.trim()
+        let rem_opt = encode_player_info_remove_body(target_uuid.view_of())
+        let upd_opt = encode_player_info_update_body(target_uuid.view_of(), username, new_props.view_of(), listed)
+        let .Some(rem_body) = rem_opt else {
+            res.outcome.changed = false
+            conns.insert(target_fd, move tconn)
+            return res
+        }
+        let .Some(upd_body) = upd_opt else {
+            res.outcome.changed = false
+            conns.insert(target_fd, move tconn)
+            return res
+        }
+        tconn.properties = move new_props
+        res.target_server = tconn.server_name.clone()
+        res.remove_body = move rem_body
+        res.update_body = move upd_body
+    }
+    conns.insert(target_fd, move tconn)
+    res
+}
+
+priv fn pr_update_body_allowed_for_proto(update_body: [u8], viewer_proto: i32) -> bool {
+    if update_body.len() < 2u64 || viewer_proto < 763 || viewer_proto > 779 {
+        return false
+    }
+    let actions = update_body[0]
+    let mask = xb_via.player_info_action_mask(viewer_proto.to_u32())
+    actions != 0u8 && (actions & mask) == actions
+}
+
+priv fn pr_emit_profile_refresh_to_conns(
+    mut conns: Map<i32, ClientConn>,
+    maps: Option<xb_via.Mappings>,
+    prep: PreparedProfileRefresh,
+    flush_live: bool,
+) -> ProfileRefreshOutcome needs { std.sys.Net, xb_ossl.Ossl } {
+    let out = prep.outcome
+    if !out.target_active || !out.changed || prep.remove_body.len() == 0u64 || prep.update_body.len() == 0u64 {
+        return out
+    }
+    let keys_src = conns.keys_view()
+    let keys: Vec<i32> = Vec.with_capacity(keys_src.len())
+    for i in 0u64..keys_src.len() {
+        keys.push(keys_src[i])
+    }
+    for i in 0u64..keys.len() {
+        let vfd = keys[i]
+        let .Some(viewer) = conns.remove(vfd) else { continue }
+        if viewer_can_receive_profile_refresh(viewer, prep.target_server) && pr_update_body_allowed_for_proto(prep.update_body.view_of(), viewer.proto) {
+            if resolve_player_info_ids(maps, viewer.proto) is .Some((rem_id, upd_id)) {
+                let bundled_ok = close_s2c_bundle_with(maps, mut viewer)
+                let rem_ok = bundled_ok && send_packet_to_client(mut viewer, rem_id, prep.remove_body.view_of())
+                let upd_ok = rem_ok && send_packet_to_client(mut viewer, upd_id, prep.update_body.view_of())
+                if upd_ok {
+                    out.viewers_updated += 1u64
+                    if flush_live && viewer.fd >= 0 {
+                        if !flush_outbox(viewer.fd, mut viewer.outbox) {
+                            viewer.closing = true
+                        }
+                    }
+                } else {
+                    out.viewers_skipped += 1u64
+                }
+            } else {
+                out.viewers_skipped += 1u64
+            }
+        } else {
+            out.viewers_skipped += 1u64
+        }
+        conns.insert(vfd, move viewer)
+    }
+    out
+}
+
+/// Applies `next_tex` to `target_name` in `conns` and emits ordered
+/// `PlayerInfoRemove` + `PlayerInfoUpdate` packets to eligible active viewers.
+pub fn apply_profile_refresh_to_conns(
+    mut conns: Map<i32, ClientConn>,
+    maps: Option<xb_via.Mappings>,
+    target_name: str,
+    next_tex: Option<xb_proxy_addons.SkinTexture>,
+    listed: bool,
+    flush_live: bool,
+) -> ProfileRefreshOutcome needs { std.sys.Net, xb_ossl.Ossl } {
+    let prep = prepare_profile_refresh(mut conns, target_name, next_tex, listed)
+    pr_emit_profile_refresh_to_conns(mut conns, maps, prep, flush_live)
+}
+
+priv fn pr_append_unencrypted_packet(mut c: ClientConn, id: i32, body: [u8]) -> bool {
+    if c.closing || c.enc_ctx != 0 {
+        return false
+    }
+    let payload = std.bytes.Bytes.with_capacity(body.len() + 8u64)
+    write_varint(mut payload, id)
+    payload.push_bytes(body)
+    append_payload_with_level(mut c.outbox, payload.view_of(), c.compression, c.compression_level)
+}
+
+priv fn pr_close_plain_bundle(maps: Option<xb_via.Mappings>, mut c: ClientConn) -> bool {
+    if !c.in_s2c_bundle {
+        return true
+    }
+    if c.phase == Phase.Play && c.awaiting_config_ack {
+        return true
+    }
+    if c.closing || c.enc_ctx != 0 {
+        return false
+    }
+    let .Some(bundle_id) = canon_to_raw_id_with(maps, 2u8, true, c.proto, CANON_PLAY_S2C_BUNDLE_DELIMITER) else {
+        c.in_s2c_bundle = false
+        return true
+    }
+    let empty: Vec<u8> = Vec.new()
+    if !pr_append_unencrypted_packet(mut c, bundle_id, empty.view_of()) {
+        return false
+    }
+    c.in_s2c_bundle = false
+    true
+}
+
+/// Applies `next_tex` to `target_name` and frames `PlayerInfoRemove` +
+/// `PlayerInfoUpdate` into eligible unencrypted viewers' outboxes without
+/// performing socket I/O or cryptographic calls.
+pub fn queue_plain_profile_refresh_to_conns(
+    mut conns: Map<i32, ClientConn>,
+    maps: Option<xb_via.Mappings>,
+    target_name: str,
+    next_tex: Option<xb_proxy_addons.SkinTexture>,
+    listed: bool,
+) -> ProfileRefreshOutcome {
+    let prep = prepare_profile_refresh(mut conns, target_name, next_tex, listed)
+    let out = prep.outcome
+    if !out.target_active || !out.changed || prep.remove_body.len() == 0u64 || prep.update_body.len() == 0u64 {
+        return out
+    }
+    let keys_src = conns.keys_view()
+    let keys: Vec<i32> = Vec.with_capacity(keys_src.len())
+    for i in 0u64..keys_src.len() {
+        keys.push(keys_src[i])
+    }
+    for i in 0u64..keys.len() {
+        let vfd = keys[i]
+        let .Some(viewer) = conns.remove(vfd) else { continue }
+        if viewer_can_receive_profile_refresh(viewer, prep.target_server) && viewer.enc_ctx == 0 && pr_update_body_allowed_for_proto(prep.update_body.view_of(), viewer.proto) {
+            if resolve_player_info_ids(maps, viewer.proto) is .Some((rem_id, upd_id)) {
+                let bundled_ok = pr_close_plain_bundle(maps, mut viewer)
+                let rem_ok = bundled_ok && pr_append_unencrypted_packet(mut viewer, rem_id, prep.remove_body.view_of())
+                let upd_ok = rem_ok && pr_append_unencrypted_packet(mut viewer, upd_id, prep.update_body.view_of())
+                if upd_ok {
+                    out.viewers_updated += 1u64
+                } else {
+                    out.viewers_skipped += 1u64
+                }
+            } else {
+                out.viewers_skipped += 1u64
+            }
+        } else {
+            out.viewers_skipped += 1u64
+        }
+        conns.insert(vfd, move viewer)
+    }
+    out
+}
+
+priv fn pr_skin_bypass_cooldown(perms: xb_proxy_addons.PermissionStore, actor: str) -> bool {
+    let nodes: Vec<str> = Vec.with_capacity(3u64)
+    nodes.push("skinsrestorer.bypasscooldown")
+    nodes.push("beichen.proxy.skin.bypass")
+    nodes.push("beichen.proxy.admin")
+    perms.has_any_permission(actor, nodes)
+}
+
+priv fn pr_empty_tex() -> xb_proxy_addons.SkinTexture {
+    xb_proxy_addons.SkinTexture { value: "", signature: "" }
+}
+
+priv fn pr_resolve_named_signed(
+    mut skins: xb_proxy_addons.SkinService,
+    skin_name: str,
+    now_ms: u64,
+    force_refresh: bool,
+) -> SkinResolveResult needs { xb_ossl.Ossl } {
+    let clean = skin_name.trim()
+    if !xb_proxy_addons.is_valid_skin_name(clean) {
+        return SkinResolveResult { kind: SkinResolveKind.InvalidName, texture: pr_empty_tex() }
+    }
+    if force_refresh {
+        if !skins.can_fetch_remote() {
+            return SkinResolveResult { kind: SkinResolveKind.OfflineUnavailable, texture: pr_empty_tex() }
+        }
+        skins.invalidate(clean)
+    } else if skins.resolve_signed_cached_at(clean, now_ms) is .Some(cached_tex) {
+        return SkinResolveResult { kind: SkinResolveKind.Found, texture: cached_tex }
+    }
+    if skins.is_negatively_cached_at(clean, now_ms) {
+        return SkinResolveResult { kind: SkinResolveKind.NotFound, texture: pr_empty_tex() }
+    }
+    if !skins.can_fetch_remote() {
+        return SkinResolveResult { kind: SkinResolveKind.OfflineUnavailable, texture: pr_empty_tex() }
+    }
+    let hex_opt = login_profile(clean)
+    let .Some(hex) = hex_opt else {
+        return SkinResolveResult { kind: SkinResolveKind.LookupFailed, texture: pr_empty_tex() }
+    }
+    if hex.is_empty() {
+        skins.put_negative_at(clean, now_ms)
+        return SkinResolveResult { kind: SkinResolveKind.NotFound, texture: pr_empty_tex() }
+    }
+    let .Some(owner_uuid) = uuid_from_hex(hex) else {
+        return SkinResolveResult { kind: SkinResolveKind.LookupFailed, texture: pr_empty_tex() }
+    }
+    match skins.resolve_at(clean, owner_uuid.view_of(), now_ms) {
+        .Some(tex) => {
+            if xb_proxy_addons.is_valid_signed_skin_texture(tex) {
+                SkinResolveResult { kind: SkinResolveKind.Found, texture: tex }
+            } else {
+                SkinResolveResult { kind: SkinResolveKind.LookupFailed, texture: pr_empty_tex() }
+            }
+        },
+        .None => {
+            if skins.is_negatively_cached_at(clean, now_ms) {
+                SkinResolveResult { kind: SkinResolveKind.NotFound, texture: pr_empty_tex() }
+            } else {
+                SkinResolveResult { kind: SkinResolveKind.LookupFailed, texture: pr_empty_tex() }
+            }
+        },
+    }
+}
+
+priv fn pr_format_refresh_reply(
+    action_label: str,
+    target: str,
+    detail: str,
+    outcome: ProfileRefreshOutcome,
+    fallback_note: str,
+) -> str {
+    if !outcome.target_found {
+        return "$action_label for $target (offline; will apply on join)$fallback_note."
+    }
+    if !outcome.target_active {
+        if outcome.changed {
+            return "$action_label for $target (will apply when entering play)$fallback_note."
+        }
+        return "$action_label for $target (session not active for live refresh)$fallback_note."
+    }
+    if !outcome.changed {
+        return "Skin for $target is unchanged$fallback_note."
+    }
+    if outcome.viewers_updated > 0u64 {
+        return "$action_label for $target$detail (refreshed ${outcome.viewers_updated} viewer(s))$fallback_note."
+    }
+    "$action_label for $target$detail (no compatible active viewers refreshed)$fallback_note."
+}
+
+/// Applies a validated proxy skin command (`set`, `clear`, `refresh`, `url`)
+/// for in-game or console callers and returns a redacted public status message.
+pub fn apply_skin_command(
+    mut state: ServerState,
+    cfg: Config,
+    actor: str,
+    op: str,
+    target: str,
+    value: str,
+    now_ms: u64,
+) -> str needs { std.sys.Fs, std.sys.Net, xb_ossl.Ossl, std.os.Libc, std.sys.Clock } {
+    if !cfg.skins_enabled || !state.skins.enabled {
+        return "Skins are disabled on this proxy."
+    }
+    let clean_actor = actor.trim()
+    let is_console = std.text.eq_ignore_ascii_case(clean_actor, "CONSOLE")
+    let raw_op = std.text.ascii_lower_str(op.trim())
+    let canon_op = if raw_op == "set" || raw_op == "override" || raw_op == "name" {
+        "set"
+    } else if raw_op == "clear" || raw_op == "reset" {
+        "clear"
+    } else if raw_op == "refresh" || raw_op == "update" {
+        "refresh"
+    } else if raw_op == "url" {
+        "url"
+    } else {
+        return "Unsupported skin action. Use set, clear, refresh, or url."
+    }
+    let clean_target = target.trim()
+    let eff_target = if clean_target.is_empty() {
+        if is_console || clean_actor.is_empty() {
+            return "Usage: /skin set <player> <skin|clear|reset|url <https://...> [slim|classic]>"
+        }
+        clean_actor.clone()
+    } else {
+        if !xb_proxy_addons.is_valid_skin_name(clean_target) {
+            return "Invalid player name (1-16 letters, digits, or _)."
+        }
+        clean_target.clone()
+    }
+    let is_other = !std.text.eq_ignore_ascii_case(eff_target, clean_actor)
+    if !is_console {
+        if clean_actor.is_empty() || !xb_proxy_addons.can_use_skin_action(state.perms, clean_actor, false, canon_op, eff_target, canon_op == "set" && is_other) {
+            return "You do not have permission to use that skin action."
+        }
+    }
+    let bypass = is_console || pr_skin_bypass_cooldown(state.perms, clean_actor)
+    if state.skins.check_cooldown_at(clean_actor, bypass, now_ms) is .Some(rem_secs) {
+        return "Please wait ${rem_secs}s before changing skins again."
+    }
+    let clean_value = value.trim()
+    if canon_op == "url" {
+        let parsed_opt = xb_proxy_addons.parse_skin_url_arg(clean_value)
+        let .Some((raw_url, _slim)) = parsed_opt else {
+            return "Usage: /skin url <https://...> [slim|classic]"
+        }
+        if xb_proxy_addons.validate_public_skin_url(raw_url) is .Some(err) {
+            return err
+        }
+        let safe_url = xb_proxy_addons.redact_skin_url(raw_url)
+        let reason = state.skins.url_provider_reject_reason(raw_url)
+        return "$reason ($safe_url)"
+    }
+    if canon_op == "set" {
+        if !xb_proxy_addons.is_valid_skin_name(clean_value) {
+            return "Invalid skin name (1-16 letters, digits, or _)."
+        }
+        let resolved = pr_resolve_named_signed(mut state.skins, clean_value, now_ms, false)
+        if resolved.kind == SkinResolveKind.NotFound {
+            return "Skin '$clean_value' was not found."
+        }
+        if resolved.kind == SkinResolveKind.OfflineUnavailable {
+            return "Skin '$clean_value' is not available offline (not cached)."
+        }
+        if resolved.kind != SkinResolveKind.Found {
+            return "Could not fetch skin '$clean_value' right now. Please try again later."
+        }
+        let _ = state.skins.set_player_override(eff_target, clean_value)
+        if !bypass {
+            state.skins.record_cooldown_at(clean_actor, now_ms)
+        }
+        let outcome = apply_profile_refresh_to_conns(mut state.conns, state.maps, eff_target, .Some(resolved.texture), true, true)
+        return pr_format_refresh_reply("Skin updated", eff_target, " to '$clean_value'", outcome, "")
+    }
+    if canon_op == "clear" {
+        let had_override = state.skins.clear_player_override(eff_target)
+        let resolved = pr_resolve_named_signed(mut state.skins, eff_target, now_ms, false)
+        let next_tex: Option<xb_proxy_addons.SkinTexture> = if resolved.kind == SkinResolveKind.Found {
+            .Some(resolved.texture)
+        } else {
+            .None
+        }
+        let fallback_note = match resolved.kind {
+            .Found => "",
+            .NotFound => " (no Mojang skin found; cleared override)",
+            .OfflineUnavailable => " (offline cache miss; cleared override)",
+            _ => " (lookup unavailable; cleared override)",
+        }
+        let outcome = apply_profile_refresh_to_conns(mut state.conns, state.maps, eff_target, next_tex, true, true)
+        if !had_override && !outcome.changed {
+            return "No skin override was set for $eff_target."
+        }
+        if had_override && !bypass {
+            state.skins.record_cooldown_at(clean_actor, now_ms)
+        }
+        return pr_format_refresh_reply("Skin override cleared", eff_target, "", outcome, fallback_note)
+    }
+    // canon_op == "refresh"
+    let ov_opt = state.skins.player_override(eff_target)
+    if ov_opt is .Some(ov) {
+        if ov.kind == xb_proxy_addons.SkinOverrideKind.SignedTexture {
+            if !xb_proxy_addons.is_valid_signed_skin_texture(ov.texture) {
+                return "Stored skin override for $eff_target is invalid (unsigned or oversized)."
+            }
+            let outcome = apply_profile_refresh_to_conns(mut state.conns, state.maps, eff_target, .Some(ov.texture), true, true)
+            return pr_format_refresh_reply("Custom skin re-applied", eff_target, "", outcome, " (remote URL re-fetch unavailable)")
+        }
+        let source_name = ov.name.clone()
+        let resolved = pr_resolve_named_signed(mut state.skins, source_name, now_ms, true)
+        if resolved.kind == SkinResolveKind.NotFound {
+            return "Skin '$source_name' was not found."
+        }
+        if resolved.kind == SkinResolveKind.OfflineUnavailable {
+            return "Remote skin refresh for '$source_name' is unavailable while offline."
+        }
+        if resolved.kind != SkinResolveKind.Found {
+            return "Could not refresh skin '$source_name' right now. Please try again later."
+        }
+        if !bypass {
+            state.skins.record_cooldown_at(clean_actor, now_ms)
+        }
+        let outcome = apply_profile_refresh_to_conns(mut state.conns, state.maps, eff_target, .Some(resolved.texture), true, true)
+        return pr_format_refresh_reply("Skin refreshed", eff_target, " from '$source_name'", outcome, "")
+    }
+    let resolved = pr_resolve_named_signed(mut state.skins, eff_target, now_ms, true)
+    if resolved.kind == SkinResolveKind.NotFound {
+        return "Skin for '$eff_target' was not found."
+    }
+    if resolved.kind == SkinResolveKind.OfflineUnavailable {
+        return "Remote skin refresh for '$eff_target' is unavailable while offline."
+    }
+    if resolved.kind != SkinResolveKind.Found {
+        return "Could not refresh skin for '$eff_target' right now. Please try again later."
+    }
+    if !bypass {
+        state.skins.record_cooldown_at(clean_actor, now_ms)
+    }
+    let outcome = apply_profile_refresh_to_conns(mut state.conns, state.maps, eff_target, .Some(resolved.texture), true, true)
+    pr_format_refresh_reply("Skin refreshed", eff_target, "", outcome, "")
+}

@@ -1,0 +1,99 @@
+/// XBeichen Proxy binary entrypoint: loads configuration, validates optional
+/// standalone handshake environment settings, and runs the Java proxy with a
+/// primary-thread reload signal watcher.
+namespace xbeichen_proxy
+
+fn write_stdout_checked(msg: str) -> bool needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_out(msg)?
+        true
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("error: failed to write to stdout")
+            false
+        },
+    }
+}
+
+fn run_proxy(cfg: xb_proxy_core.Config) -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.sys.Signals, std.tasks.Tasks, std.os.Libc, xb_ossl.Ossl } {
+    // Open the SIGHUP/SIGINT/SIGTERM watcher on the primary thread before any
+    // worker fork so Linux worker threads inherit the blocked signal mask for
+    // the serve call.
+    let watcher = xb_proxy_core.open_reload_signal_watcher()
+    let rc = xb_proxy_core.serve_with_reload_signal(cfg, watcher)
+    xb_proxy_core.close_reload_signal_watcher(move watcher)
+    rc
+}
+
+pub fn run(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.tasks.Tasks, std.os.Libc, xb_ossl.Ossl } {
+    match xb_proxy_core.classify_cli_args(args) {
+        .ShowHelp => {
+            if write_stdout_checked(xb_proxy_core.PROXY_USAGE) { 0u8 } else { 1u8 }
+        },
+        .Error { message } => {
+            std.sys.Stdio.eprintln("error: $message")
+            1u8
+        },
+        .GenerateConfig { path } => {
+            match xb_proxy_core.emit_config_file(path) {
+                .Ok(written) => {
+                    let _ = write_stdout_checked(xb_proxy_core.format_default_config_notice(written))
+                    0u8
+                },
+                .Err(msg) => {
+                    std.sys.Stdio.eprintln("error: $msg")
+                    1u8
+                },
+            }
+        },
+        .GenerateGateConfig { path } => {
+            let opts = match xb_proxy_core.gate_options_from_env() {
+                .Ok(o) => o,
+                .Err(msg) => {
+                    std.sys.Stdio.eprintln("error: $msg")
+                    return 1u8
+                },
+            }
+            match xb_proxy_core.emit_gate_config_file(path, opts) {
+                .Ok(written) => {
+                    let _ = write_stdout_checked(xb_proxy_core.format_gate_config_notice(written, opts))
+                    0u8
+                },
+                .Err(msg) => {
+                    std.sys.Stdio.eprintln("error: $msg")
+                    1u8
+                },
+            }
+        },
+        .RunProxy { args: parse_args, check_only } => {
+            let load_args = parse_args.clone()
+            if check_only {
+                load_args.push("--check-config")
+            }
+            let cfg_opt = xb_proxy_core.load_config(load_args)
+            let .Some(cfg) = cfg_opt else {
+                return 1u8
+            }
+            match validate_standalone_from_env(cfg) {
+                .Ok(()) => {},
+                .Err(msg) => {
+                    std.sys.Stdio.eprintln("error: $msg")
+                    return 1u8
+                },
+            }
+            if check_only {
+                let msg = "Config OK: bind=${cfg.bind} backend=${cfg.backend} forwarding=${cfg.forwarding_mode} auth=${cfg.auth_mode} via=${cfg.via_min_protocol}-${cfg.via_max_protocol}\n"
+                if write_stdout_checked(msg) { 0u8 } else { 1u8 }
+            } else {
+                run_proxy(cfg)
+            }
+        },
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, xb_ossl.Ossl } {
+        let args = std.os.args()
+        run(args)
+    }
+}

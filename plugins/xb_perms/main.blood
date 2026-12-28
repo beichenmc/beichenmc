@@ -7,24 +7,28 @@
 namespace xb_perms
 
 pub const ADMIN_PERM: str = "luckperms.admin"
+pub const PERMS_ADMIN_PERM: str = "perms.admin"
+pub const COMMAND_SCHEMA_JSON: str = "{\"game\":false,\"command-permission-op\":2,\"command-permissions\":{\"lp\":\"perms.admin\",\"luckperms\":\"perms.admin\",\"perm\":\"perms.admin\",\"perms\":\"perms.admin\",\"permission\":\"perms.admin\",\"permissions\":\"perms.admin\"},\"commands\":{\"lp\":{\"op\":2,\"denied\":\"You do not have permission to use /lp (perms.admin).\"},\"luckperms\":{\"op\":2,\"denied\":\"You do not have permission to use /luckperms (perms.admin).\"},\"perm\":{\"op\":2,\"denied\":\"You do not have permission to use /perm (perms.admin).\"},\"perms\":{\"op\":2,\"denied\":\"You do not have permission to use /perms (perms.admin).\"},\"permission\":{\"op\":2,\"denied\":\"You do not have permission to use /permission (perms.admin).\"},\"permissions\":{\"op\":2,\"denied\":\"You do not have permission to use /permissions (perms.admin).\"}}}"
 
-priv fn current_abi_version() -> u32 {
-    xb_api.HOT_ABI_VERSION
+pub fn is_lp_root(root: str) -> bool {
+    root == "lp"
+        || root == "luckperms"
+        || root == "perm"
+        || root == "perms"
+        || root == "permission"
+        || root == "permissions"
 }
 
 @export("xb_plugin_abi_version")
 pub fn abi_version() -> u32 {
-    current_abi_version()
+    xb_api.HOT_ABI_VERSION_SCHEMA
 }
 
 @export("xb_plugin_on_event")
 pub fn on_event(ctx_handle: u64) -> i32 {
-    // Sentinel handle 0 probes the ABI version (Blood --emit dylib roots one @export entry).
-    if ctx_handle == 0u64 {
-        return current_abi_version().cast_signed()
-    }
-    if current_abi_version() != xb_api.HOT_ABI_VERSION {
-        return xb_api.HOT_RET_ALLOW
+    // Verify BOTH HOT_ABI_VERSION_SCHEMA and full 64-bit ABI_SCHEMA_HASH BEFORE touching the box.
+    if xb_api.handle_abi_probes(ctx_handle) is .Some(probe_ret) {
+        return probe_ret
     }
     std.hot.with_box_mut<xb_api.HotPluginContext, i32>(ctx_handle) { mut ctx =>
         handle_event(mut ctx)
@@ -184,10 +188,20 @@ priv fn parse_perm_spec(raw_node: str, explicit_val: Option<str>) -> (str, bool)
 }
 
 priv fn can_run_admin_cmd(ctx: xb_api.HotPluginContext, now_tick: u64) -> bool {
-    if ctx.actor_name == "CONSOLE" || ctx.actor_op_level >= 2u8 {
+    if ctx.actor_name == "CONSOLE" {
         return true
     }
-    resolve_permission(
+    let r_perms = resolve_permission(
+        ctx,
+        PermQuery {
+            user_name: ctx.actor_name.clone(),
+            user_uuid: ctx.actor_uuid.clone(),
+            node: PERMS_ADMIN_PERM,
+            context: "",
+            now_tick,
+        },
+    )
+    let r_legacy = resolve_permission(
         ctx,
         PermQuery {
             user_name: ctx.actor_name.clone(),
@@ -196,22 +210,88 @@ priv fn can_run_admin_cmd(ctx: xb_api.HotPluginContext, now_tick: u64) -> bool {
             context: "",
             now_tick,
         },
-    ) == xb_api.PERM_ALLOW
+    )
+    // Explicit deny wins over OP defaults.
+    if r_perms == xb_api.PERM_DENY || r_legacy == xb_api.PERM_DENY {
+        return false
+    }
+    if r_perms == xb_api.PERM_ALLOW || r_legacy == xb_api.PERM_ALLOW {
+        return true
+    }
+    ctx.actor_op_level >= 2u8
+}
+
+/// Parses optional `[expiry_ticks] [context|key=value]` tail arguments for permission `set`.
+/// Returns `(expiry_ticks, context, error_msg)`.
+priv fn parse_expiry_and_context(toks: [str], start_idx: u64) -> (u64, str, str) {
+    let expiry: u64 = 0u64
+    let qctx = xb_api.own_str("")
+    let saw_expiry = false
+    for i in start_idx..toks.len() {
+        let tok = toks[i]
+        if tok.contains("=") {
+            if qctx.is_empty() {
+                qctx = norm_field(tok)
+            }
+        } else if !saw_expiry {
+            let parsed = std.num.parse_u64(tok) catch {
+                Malformed { .. } => {
+                    return (0u64, "", xb_api.own_str("Invalid expiry_ticks '$tok' (expected non-negative integer)."))
+                },
+                std.Overflow { .. } => {
+                    return (0u64, "", xb_api.own_str("expiry_ticks out of range '$tok'."))
+                },
+            }
+            expiry = parsed
+            saw_expiry = true
+        } else if qctx.is_empty() {
+            qctx = norm_field(tok)
+        }
+    }
+    (expiry, qctx, "")
+}
+
+// Only fixed operation and outcome labels go to the server log. Never copy
+// raw commands, metadata, contexts, or replies into audit records.
+priv fn verbose_result(mut ctx: xb_api.HotPluginContext, operation: str, result: str) {
+    if ctx.flags.lookup("verbose") ?? false {
+        ctx.emit_log_telemetry("perms.verbose", "{\"operation\":\"$operation\",\"result\":\"$result\"}")
+    }
+}
+
+priv fn write_reply(mut ctx: xb_api.HotPluginContext, operation: str, ok: bool, msg: str) -> i32 {
+    verbose_result(mut ctx, operation, if ok { "success" } else { "failure" })
+    set_reply(mut ctx, msg)
 }
 
 priv fn handle_group_cmd(mut ctx: xb_api.HotPluginContext, toks: [str], cmd: str, now_tick: u64) -> i32 {
     if toks.len() < 4u64 {
-        return set_reply(mut ctx, "Usage: /lp group <group> <create|info|permission|parent|meta> ...")
+        return set_reply(mut ctx, "Usage: /lp group <group> <create|info|permission|parent|meta> ... | /lp group <create|delete> <group>")
     }
-    let group = norm_key(toks[2])
-    let sub = norm_key(toks[3])
+    let arg2 = norm_key(toks[2])
+    let arg3 = norm_key(toks[3])
+
+    // Rust administrator grammar: `/lp group delete <group>` and `/lp group create <group>`.
+    let (group, sub) = if arg2 == "delete" || arg2 == "create" {
+        (move arg3, move arg2)
+    } else {
+        (move arg2, move arg3)
+    }
 
     if sub == "create" {
-        let created = create_group(mut ctx, group, 0i32)
-        if created {
-            return set_reply(mut ctx, "Created group '$group'.")
+        if create_group(mut ctx, group, 0i32) {
+            return write_reply(mut ctx, "group.create", true, "Created group '$group'.")
         }
-        return set_reply(mut ctx, "Group '$group' already exists.")
+        return write_reply(mut ctx, "group.create", false, "Group '$group' already exists.")
+    }
+    if sub == "delete" {
+        if group == DEFAULT_GROUP {
+            return write_reply(mut ctx, "group.delete", false, "Group 'default' is protected and cannot be deleted.")
+        }
+        if delete_group(mut ctx, group) {
+            return write_reply(mut ctx, "group.delete", true, "Deleted group '$group'.")
+        }
+        return write_reply(mut ctx, "group.delete", false, "Group '$group' does not exist.")
     }
 
     if sub == "info" {
@@ -220,7 +300,7 @@ priv fn handle_group_cmd(mut ctx: xb_api.HotPluginContext, toks: [str], cmd: str
 
     if sub == "permission" || sub == "perm" {
         if toks.len() < 6u64 {
-            return set_reply(mut ctx, "Usage: /lp group <group> permission <set|unset> <node> [true|false] [expiry_ticks] [context]")
+            return set_reply(mut ctx, "Usage: /lp group <group> permission <set|unset> <node> [true|false] [expiry_ticks] [context|server=<name>]")
         }
         let op = norm_key(toks[4])
         if op == "set" {
@@ -231,35 +311,25 @@ priv fn handle_group_cmd(mut ctx: xb_api.HotPluginContext, toks: [str], cmd: str
                 parse_perm_spec(toks[5], .None)
             }
             let next_idx: u64 = if has_bool { 7u64 } else { 6u64 }
-            let expiry: u64 = if toks.len() > next_idx {
-                let raw_exp = toks[next_idx]
-                std.num.parse_u64(raw_exp) catch {
-                    Malformed { .. } => {
-                        return set_reply(mut ctx, "Invalid expiry_ticks '$raw_exp' (expected non-negative integer).")
-                    },
-                    std.Overflow { .. } => {
-                        return set_reply(mut ctx, "expiry_ticks out of range '$raw_exp'.")
-                    },
-                }
-            } else {
-                0u64
+            let tail = parse_expiry_and_context(toks, next_idx)
+            if !tail.2.is_empty() {
+                return write_reply(mut ctx, "group.permission.set", false, tail.2)
             }
-            let qctx = if toks.len() > (next_idx + 1u64) {
-                toks[next_idx + 1u64]
-            } else {
-                ""
-            }
+            let expiry = tail.0
+            let qctx = tail.1
             set_group_perm(mut ctx, group, spec.0, spec.1, qctx, expiry)
+            verbose_result(mut ctx, "group.permission.set", "success")
             let exp_note = if expiry > 0u64 { " (expires at tick $expiry)" } else { "" }
-            return set_reply(mut ctx, "Set group '$group' permission '${spec.0}' = ${spec.1}$exp_note.")
+            let ctx_note = if !qctx.is_empty() { " in context '$qctx'" } else { "" }
+            return set_reply(mut ctx, "Set group '$group' permission '${spec.0}' = ${spec.1}$exp_note$ctx_note.")
         }
         if op == "unset" {
             let qctx = if toks.len() >= 7u64 { toks[6] } else { "" }
             let removed = unset_group_perm(mut ctx, group, toks[5], qctx)
             if removed {
-                return set_reply(mut ctx, "Unset group '$group' permission '${norm_field(toks[5])}'.")
+                return write_reply(mut ctx, "group.permission.unset", true, "Unset group '$group' permission '${norm_field(toks[5])}'.")
             }
-            return set_reply(mut ctx, "Group '$group' did not have permission '${norm_field(toks[5])}'.")
+            return write_reply(mut ctx, "group.permission.unset", false, "Group '$group' did not have permission '${norm_field(toks[5])}'.")
         }
         return set_reply(mut ctx, "Usage: /lp group <group> permission <set|unset> ...")
     }
@@ -273,14 +343,14 @@ priv fn handle_group_cmd(mut ctx: xb_api.HotPluginContext, toks: [str], cmd: str
         if op == "add" {
             if add_group_parent(mut ctx, group, parent) {
                 emit_group_meta_updates(mut ctx, group)
-                return set_reply(mut ctx, "Group '$group' now inherits '$parent'.")
+                return write_reply(mut ctx, "group.parent.add", true, "Group '$group' now inherits '$parent'.")
             }
-            return set_reply(mut ctx, "Invalid parent '$parent' for group '$group'.")
+            return write_reply(mut ctx, "group.parent.add", false, "Invalid parent '$parent' for group '$group'.")
         }
         if op == "remove" {
-            let _ = remove_group_parent(mut ctx, group, parent)
+            let removed = remove_group_parent(mut ctx, group, parent)
             emit_group_meta_updates(mut ctx, group)
-            return set_reply(mut ctx, "Removed parent '$parent' from group '$group'.")
+            return write_reply(mut ctx, "group.parent.remove", removed, "Removed parent '$parent' from group '$group'.")
         }
         return set_reply(mut ctx, "Usage: /lp group <group> parent <add|remove> <parent>")
     }
@@ -294,23 +364,23 @@ priv fn handle_group_cmd(mut ctx: xb_api.HotPluginContext, toks: [str], cmd: str
             let prefix = extract_tail_after_token(cmd, 5u64)
             set_group_prefix(mut ctx, group, prefix)
             emit_group_meta_updates(mut ctx, group)
-            return set_reply(mut ctx, "Set group '$group' prefix to '$prefix'.")
+            return write_reply(mut ctx, "group.meta.setprefix", true, "Set group '$group' prefix to '$prefix'.")
         }
         if op == "setsuffix" {
             let suffix = extract_tail_after_token(cmd, 5u64)
             set_group_suffix(mut ctx, group, suffix)
             emit_group_meta_updates(mut ctx, group)
-            return set_reply(mut ctx, "Set group '$group' suffix to '$suffix'.")
+            return write_reply(mut ctx, "group.meta.setsuffix", true, "Set group '$group' suffix to '$suffix'.")
         }
         if op == "setweight" {
             let w_raw = toks[5]
             let w = std.num.parse_i64(w_raw) catch {
-                Malformed { .. } => { return set_reply(mut ctx, "Invalid weight '$w_raw'.") },
-                std.Overflow { .. } => { return set_reply(mut ctx, "Weight out of range '$w_raw'.") },
+                Malformed { .. } => { return write_reply(mut ctx, "group.meta.setweight", false, "Invalid weight '$w_raw'.") },
+                std.Overflow { .. } => { return write_reply(mut ctx, "group.meta.setweight", false, "Weight out of range '$w_raw'.") },
             }
             set_group_weight(mut ctx, group, w.to_i32())
             emit_group_meta_updates(mut ctx, group)
-            return set_reply(mut ctx, "Set group '$group' weight to ${w.to_i32()}.")
+            return write_reply(mut ctx, "group.meta.setweight", true, "Set group '$group' weight to ${w.to_i32()}.")
         }
         return set_reply(mut ctx, "Usage: /lp group <group> meta <setprefix|setsuffix|setweight> <value>")
     }
@@ -339,17 +409,17 @@ priv fn handle_user_cmd(mut ctx: xb_api.HotPluginContext, toks: [str], cmd: str,
         if op == "set" {
             set_user_parent(mut ctx, user, group)
             emit_user_meta(mut ctx, user_raw, "")
-            return set_reply(mut ctx, "Set user '${display_name_for(ctx, user)}' primary group to '$group'.")
+            return write_reply(mut ctx, "user.parent.set", true, "Set user '${display_name_for(ctx, user)}' primary group to '$group'.")
         }
         if op == "add" {
             add_user_parent(mut ctx, user, group)
             emit_user_meta(mut ctx, user_raw, "")
-            return set_reply(mut ctx, "Added group '$group' to user '${display_name_for(ctx, user)}'.")
+            return write_reply(mut ctx, "user.parent.add", true, "Added group '$group' to user '${display_name_for(ctx, user)}'.")
         }
         if op == "remove" {
-            let _ = remove_user_parent(mut ctx, user, group)
+            let removed = remove_user_parent(mut ctx, user, group)
             emit_user_meta(mut ctx, user_raw, "")
-            return set_reply(mut ctx, "Removed group '$group' from user '${display_name_for(ctx, user)}'.")
+            return write_reply(mut ctx, "user.parent.remove", removed, "Removed group '$group' from user '${display_name_for(ctx, user)}'.")
         }
         return set_reply(mut ctx, "Usage: /lp user <user> parent <set|add|remove> <group>")
     }
@@ -367,35 +437,25 @@ priv fn handle_user_cmd(mut ctx: xb_api.HotPluginContext, toks: [str], cmd: str,
                 parse_perm_spec(toks[5], .None)
             }
             let next_idx: u64 = if has_bool { 7u64 } else { 6u64 }
-            let expiry: u64 = if toks.len() > next_idx {
-                let raw_exp = toks[next_idx]
-                std.num.parse_u64(raw_exp) catch {
-                    Malformed { .. } => {
-                        return set_reply(mut ctx, "Invalid expiry_ticks '$raw_exp' (expected non-negative integer).")
-                    },
-                    std.Overflow { .. } => {
-                        return set_reply(mut ctx, "expiry_ticks out of range '$raw_exp'.")
-                    },
-                }
-            } else {
-                0u64
+            let tail = parse_expiry_and_context(toks, next_idx)
+            if !tail.2.is_empty() {
+                return write_reply(mut ctx, "user.permission.set", false, tail.2)
             }
-            let qctx = if toks.len() > (next_idx + 1u64) {
-                toks[next_idx + 1u64]
-            } else {
-                ""
-            }
+            let expiry = tail.0
+            let qctx = tail.1
             set_user_perm(mut ctx, user, spec.0, spec.1, qctx, expiry)
+            verbose_result(mut ctx, "user.permission.set", "success")
             let exp_note = if expiry > 0u64 { " (expires at tick $expiry)" } else { "" }
-            return set_reply(mut ctx, "Set user '${display_name_for(ctx, user)}' permission '${spec.0}' = ${spec.1}$exp_note.")
+            let ctx_note = if !qctx.is_empty() { " in context '$qctx'" } else { "" }
+            return set_reply(mut ctx, "Set user '${display_name_for(ctx, user)}' permission '${spec.0}' = ${spec.1}$exp_note$ctx_note.")
         }
         if op == "unset" {
             let qctx = if toks.len() >= 7u64 { toks[6] } else { "" }
             let removed = unset_user_perm(mut ctx, user, toks[5], qctx)
             if removed {
-                return set_reply(mut ctx, "Unset user '${display_name_for(ctx, user)}' permission '${norm_field(toks[5])}'.")
+                return write_reply(mut ctx, "user.permission.unset", true, "Unset user '${display_name_for(ctx, user)}' permission '${norm_field(toks[5])}'.")
             }
-            return set_reply(mut ctx, "User '${display_name_for(ctx, user)}' did not have permission '${norm_field(toks[5])}'.")
+            return write_reply(mut ctx, "user.permission.unset", false, "User '${display_name_for(ctx, user)}' did not have permission '${norm_field(toks[5])}'.")
         }
         return set_reply(mut ctx, "Usage: /lp user <user> permission <set|unset> ...")
     }
@@ -409,18 +469,36 @@ priv fn handle_user_cmd(mut ctx: xb_api.HotPluginContext, toks: [str], cmd: str,
             let prefix = extract_tail_after_token(cmd, 5u64)
             set_user_prefix(mut ctx, user, prefix)
             emit_user_meta(mut ctx, user_raw, "")
-            return set_reply(mut ctx, "Set user '${display_name_for(ctx, user)}' prefix to '$prefix'.")
+            return write_reply(mut ctx, "user.meta.setprefix", true, "Set user '${display_name_for(ctx, user)}' prefix to '$prefix'.")
         }
         if op == "setsuffix" {
             let suffix = extract_tail_after_token(cmd, 5u64)
             set_user_suffix(mut ctx, user, suffix)
             emit_user_meta(mut ctx, user_raw, "")
-            return set_reply(mut ctx, "Set user '${display_name_for(ctx, user)}' suffix to '$suffix'.")
+            return write_reply(mut ctx, "user.meta.setsuffix", true, "Set user '${display_name_for(ctx, user)}' suffix to '$suffix'.")
         }
         return set_reply(mut ctx, "Usage: /lp user <user> meta <setprefix|setsuffix> <value>")
     }
 
     set_reply(mut ctx, "Unknown user subcommand '$sub'.")
+}
+
+priv fn handle_verbose(mut ctx: xb_api.HotPluginContext, toks: [str]) -> i32 {
+    let mode = if toks.len() == 2u64 { "toggle" } else { norm_key(toks[2]) }
+    if toks.len() > 3u64 || (mode != "on" && mode != "off" && mode != "toggle") {
+        return set_reply(mut ctx, "Usage: /lp verbose [on|off|toggle]")
+    }
+    let enabled = mode == "on" || (mode == "toggle" && !(ctx.flags.lookup("verbose") ?? false))
+    ctx.flags.insert(xb_api.own_str("verbose"), enabled)
+    let status = if enabled { "Verbose activado" } else { "Verbose desactivado" }
+    if ctx.actor_id == 0u64 {
+        return set_reply(mut ctx, status)
+    }
+    ctx.emit_message(ctx.actor_id, status)
+    if enabled {
+        return set_reply(mut ctx, "Las comprobaciones /lp check y el resultado de las escrituras se registrarán en el log del servidor.")
+    }
+    set_reply(mut ctx, "Las comprobaciones ya no se registrarán en el log del servidor.")
 }
 
 priv fn handle_command(mut ctx: xb_api.HotPluginContext) -> i32 {
@@ -435,20 +513,35 @@ priv fn handle_command(mut ctx: xb_api.HotPluginContext) -> i32 {
         return xb_api.HOT_RET_ALLOW
     }
     let root = norm_key(toks[0])
-    if root != "lp" && root != "perms" {
+    if !is_lp_root(root) {
         return xb_api.HOT_RET_ALLOW
     }
 
     let now_tick = effective_tick(ctx)
     if !can_run_admin_cmd(ctx, now_tick) {
-        return set_reply(mut ctx, "You do not have permission to use /$root ($ADMIN_PERM).")
+        return set_reply(mut ctx, "You do not have permission to use /$root ($PERMS_ADMIN_PERM).")
     }
 
     if toks.len() == 1u64 || norm_key(toks[1]) == "help" {
-        return set_reply(mut ctx, "Usage: /lp <group|user|check> ... (groups: default, vip, mod, admin)")
+        return set_reply(mut ctx, "Usage: /lp <info|sync|verbose|group|user|check> ... (groups: default, vip, mod, admin)")
     }
 
     let section = norm_key(toks[1])
+    if section == "verbose" {
+        return handle_verbose(mut ctx, toks.view_of())
+    }
+    if section == "info" {
+        let groups = list_groups(ctx)
+        let users = list_users(ctx)
+        return set_reply(
+            mut ctx,
+            "xb_perms RBAC resolver | groups=${groups.len()} | users=${users.len()} | aliases=lp,luckperms,perm,perms,permission,permissions",
+        )
+    }
+    if section == "sync" || section == "reload" {
+        ensure_seeded(mut ctx)
+        return set_reply(mut ctx, "Reload requested; permissions state refreshed.")
+    }
     if section == "group" {
         return handle_group_cmd(mut ctx, toks.view_of(), cmd, now_tick)
     }
@@ -479,6 +572,7 @@ priv fn handle_command(mut ctx: xb_api.HotPluginContext) -> i32 {
         } else {
             "UNSET"
         }
+        verbose_result(mut ctx, "check", label)
         return set_reply(mut ctx, "check ${norm_key(target_user)} ${norm_field(node)} => $label")
     }
 

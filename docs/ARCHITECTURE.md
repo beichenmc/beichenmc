@@ -1,40 +1,45 @@
 # BeichenMC Architecture
 
-BeichenMC (`xbeichen` / 血染北辰, `v1.0.0-alpha.1`) is a pure-Blood (**`0.0.23`**) Minecraft: Java Edition 26.4 / 26.4.1 (`protocol 778` / `779`) backend server engine. It is decoupled from edge networking so each side stays small, predictable, and easy to verify.
+BeichenMC (`xbeichen` / 血染北辰, `v1.0.0-alpha.1`) and its companion edge proxy (`xbeichen_proxy`) live in the **same pure-Blood (`0.0.23`) repository** (`beichenmc/beichenmc`), targeting a **single release download** (`beichenmc-<version>-<arch>.tar.gz`) with no external old source dependency. `xbeichen` targets Minecraft: Java Edition **26.4 / 26.4.1** (`protocol 778` / `779`) and is decoupled from edge networking so each process stays small, predictable, and easy to verify. *(Bundling `xbeichen_proxy` into `tools/stage_release.sh` is still pending.)*
 
 ---
 
-## 1. Edge Proxy Split
+## 1. Edge Proxy Split (Same Repository)
 
 ```mermaid
 flowchart LR
-    JC["Java Clients (1.20–26.4.1 / 763–779)"] --> P["beichenmc-proxy (Pure Blood 0.0.23 + OpenSSL 3)"]
-    BC["Bedrock Clients (1.26.70 / 2225, 2259)"] --> P
-    P -- "Velocity Modern Forwarding v4\n(HMAC-SHA256 on 127.0.0.1 / private net)" --> XB["xbeichen (MC 26.4/26.4.1 Backend)"]
-    OP["Admin / RCON"] --> XB
+    JC["Java Clients (1.20-26.4.1 / 763-779 via BVIA0002)"] --> P["xbeichen_proxy (Pure Blood 0.0.23 + OpenSSL 3)"]
+    BC["Bedrock Clients"] --> G["Real Java GeyserMC Add-On (docs/GEYSER.md, not native)"]
+    G --> P
+    P -- "Velocity Modern Forwarding v1-v4\n(HMAC-SHA256 over IPv4 loopback / private net)" --> XB["xbeichen (MC 26.4/26.4.1 Backend, IPv4 only)"]
+    OP["Admin / RCON (loopback / disabled by default)"] --> XB
     XB --> ANV["Anvil World Storage\n(.mca, GZip/Zlib/Raw/LZ4)"]
-    XB --> VD["Local vanilla-data/\n(extracted via --extract --accept-eula)"]
+    XB --> VD["Local vanilla-data/\n(built-in pkg/xb_extract + explicit EULA)"]
     XB --> HOT["Tier-B Plugins & .xbmod\n(.so via xb_hot_call_guarded)"]
-    XB --> NAT["Optional Trusted Native Bridge\n(beichen-paper-bridge, GPLv3)"]
+    XB --> NAT["Optional Trusted Native Bridge\n(beichen-paper-bridge, separate GPLv3 repo)"]
 ```
 
 | Responsibility | Owner |
 |---|---|
-| Public TCP/TLS listener, rate limits, anti-bot, limbo | `beichenmc-proxy` (`OpenSSL 3` via `xb_ossl`) |
-| Mojang online-mode authentication & Java stream encryption | `beichenmc-proxy` |
-| Java `763–779` translation & Bedrock `1.26.70` crossplay | `beichenmc-proxy` (`xb_via`, `xb_geyser`) |
-| Signed identity handoff (`velocity:player_info` v4) | `beichenmc-proxy` -> `xb_proto` |
+| Public TCP listener, rate limits, anti-bot, limbo, `SIGHUP` reload | `xbeichen_proxy` (`apps/xbeichen_proxy`, `pkg/xb_proxy_core`, `pkg/xb_proxy_addons`) |
+| Mojang online-mode auth, TLS/HTTPS & Java stream encryption | `xbeichen_proxy` (`OpenSSL 3` via `pkg/xb_ossl`) |
+| Java `763–779` translation (operator-supplied `BVIA0002`) | `xbeichen_proxy` (`pkg/xb_via`, `caps: []`) |
+| Bedrock crossplay (not native) | Real Java GeyserMC add-on ([`docs/GEYSER.md`](GEYSER.md)) |
+| Signed identity handoff (`velocity:player_info` v1–v4) | `xbeichen_proxy` -> `xb_proto` (IPv4 backend listener) |
 | Deterministic 20 TPS MC 26.4/26.4.1 world simulation | `xbeichen` |
 | Anvil `.mca` persistence, light, combat, menus, AI, worldgen | `xbeichen` |
+| Built-in Vanilla 26.4.1 data extraction (`--extract`, no external old tool) | `xbeichen` (`pkg/xb_extract`) |
 | Capability-isolated plugins (`caps: []`) & `.xbmod` SDK | `xbeichen` (`xb_api`, `xb_mod`, `xb_plugins`) |
 | Optional unguarded native JVM bridge host | `xbeichen` (`xb_native_host` + `native_bridge.blood`) |
 | Source RCON administration, profiler `/metrics`, optional TUI | `xbeichen` (`xb_rcon`, `xb_profiler`, `xb_tui`) |
+
+*Note on current proxy packages in `wt-26/core`:* `apps/xbeichen_proxy`, `pkg/xb_proxy_core`, `pkg/xb_proxy_addons`, `pkg/xb_via`, and `pkg/xb_ossl` are present in this workspace. `apps/xbeichen_proxy/package.blood` and `main.blood` still reference a missing `xb_geyser` package (cleanup pending), and `pkg/xb_ossl/package.blood` links `ssl` and `crypto` only (DB/password libs for `[auth]` `hybrid`/`offline` are still pending).
 
 ---
 
 ## 2. Package Tier DAG & 4 Architectural Gates (`tools/check-arch.sh`)
 
-The workspace (`workspace.blood`) contains **78 packages** across **6 strict acyclic tiers** (`44` in `pkg/`, `30` in `plugins/`, `4` in `apps/`):
+On the **pre-merge backend**, `tools/check-arch.sh` tracked **78 packages** across **6 strict acyclic tiers** (`44` in `pkg/`, `30` in `plugins/`, `4` in `apps/`). Adding the 5 proxy workspace members (`xb_ossl`, `xb_via`, `xb_proxy_addons`, `xb_proxy_core`, `xbeichen_proxy`) to `TIER_MAP` and re-running all gates on the combined workspace is **still pending**:
 
 | Tier | Role | Packages |
 |---|---|---|
@@ -54,11 +59,11 @@ flowchart TD
     T1 --> T0["Tier 0: Compat, Math, RNG, ABI, TUI, Profiler, Replay, TLS"]
 ```
 
-`./tools/check-arch.sh` enforces **4 mandatory gates**:
+`./tools/check-arch.sh` enforces **4 mandatory gates** (numbers below are from the pre-merge backend `TIER_MAP`; proxy packages are pending registration):
 
-1. **`[a] Tier DAG`:** Parses every `package.blood` across `pkg/*`, `plugins/*`, and `apps/*`. Rejects cycles, upward tier dependencies, and unassigned packages (`78` packages, `270` edges, `31` acyclic same-tier edges, `0` violations).
+1. **`[a] Tier DAG`:** Parses every `package.blood` across `pkg/*`, `plugins/*`, and `apps/*`. Rejects cycles, upward tier dependencies, and unassigned packages (`78` packages, `270` edges, `31` acyclic same-tier edges, `0` violations on the pre-merge backend).
 2. **`[b] Plugin caps: []`:** Verifies all `30` `plugins/*/package.blood` manifests declare `caps: []`.
-3. **`[c] Monolith LOC`:** Enforces a `3,000` LOC ceiling across source files (`542` checked files). A small ratcheted allowlist (`16` untouched legacy files) permits shrinking only — never growth or new monoliths.
+3. **`[c] Monolith LOC`:** Enforces a `3,000` LOC ceiling across source files (`542` checked files pre-merge). A small ratcheted allowlist (`16` untouched legacy files) permits shrinking only — never growth or new monoliths.
 4. **`[d] Blood lint`:** Runs `blood lint --format json pkg/xb_server pkg/xb_net` requiring zero errors and zero warnings.
 
 ---
@@ -84,10 +89,10 @@ flowchart TD
 
 BeichenMC supports two terrain generators via `--generator <vanilla|flat>` (or `--worldgen <vanilla|flat>`):
 
-- **Vanilla 26.4.1 (`vanilla`):** Full multi-dimension Overworld, Nether, and End noise, spline, density-graph, biome, and feature generation (`pkg/xb_worldgen_noise`, `pkg/xb_worldgen`). `--worldgen` defaults to `vanilla`.
-- **Flat (`flat`):** Lightweight superflat generator for fast testing and flat creative worlds. *(In `pkg/xb_server/config.blood`, `generator_mode` initializes to `.Flat` when neither CLI flag nor `server.toml` specifies a generator.)*
+- **Vanilla 26.4.1 (`vanilla`):** Multi-dimension Overworld, Nether, and End noise, spline, density-graph, biome, and feature generation (`pkg/xb_worldgen_noise`, `pkg/xb_worldgen`). `--worldgen vanilla` sets both `worldgen_profile = "vanilla"` and `generator_mode = .Vanilla`; `--generate-config` writes `level-type=minecraft:normal` into `server.properties` (if absent), which selects `.Vanilla`.
+- **Flat (`flat`):** Lightweight superflat generator for fast testing and flat creative worlds. *(In `pkg/xb_server/config.blood`, `ServerConfig.default()` initializes `generator_mode = .Flat` and `worldgen_profile = "legacy"` when neither config files nor CLI flags specify a generator.)*
 
-`apps/xb_probe` houses **42/42 differential Vanilla oracles** unified directly against the live `pkg/xb_*` packages so parity regressions are caught independently of end-to-end networking.
+`apps/xb_probe` houses differential Vanilla checks (`42/42` recorded on the pre-merge backend) unified directly against the live `pkg/xb_*` packages. Full Vanilla 26.4.1 parity is **not** claimed.
 
 ---
 
@@ -127,3 +132,12 @@ For plugin and modding details, see [PLUGIN_GUIDE.md](PLUGIN_GUIDE.md) and [MODD
 4. Step entities, mobs, blocks, redstone, fluids, keepalives, PvP, and plugin/mod hooks (deferred `PluginAction` write phase — no mutex held across callbacks).
 5. Poll RCON commands, profiler `/metrics` (if enabled), and optional 1 Hz TUI refresh (`--tui`).
 6. Poll slack-time I/O until the 50 ms tick deadline expires.
+
+In parallel, `apps/xbeichen_proxy` (`pkg/xb_proxy_core/serve.blood`) runs up to 4 non-blocking `SO_REUSEPORT` reactor workers with a primary-thread `SIGHUP` watcher for strict config reloads and an independent async login queue.
+
+---
+
+## 8. Verified vs Still Pending
+
+- **Previously recorded (pre-merge backend):** `78` packages, `988/988` tests, `42/42` `xb_probe` checks, `tools/check-arch.sh` 4/4 gates.
+- **Still pending in the unified repo:** staging `xbeichen_proxy` in `tools/stage_release.sh` / `.github/workflows/release.yml`, removing the stale `xb_geyser` reference in `apps/xbeichen_proxy/`, registering proxy packages in `tools/check-arch.sh`, linking DB/password libraries in `pkg/xb_ossl/package.blood` if enabling `[auth]` `hybrid`/`offline`, and running combined-workspace checks and parity tests. See [PROXY_SETUP.md](PROXY_SETUP.md) and [`docs/GEYSER.md`](GEYSER.md).

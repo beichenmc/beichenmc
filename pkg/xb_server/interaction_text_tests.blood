@@ -1,0 +1,399 @@
+/// Focused behavior tests for book editing/multibyte/filtering, XP bounds/wrapping,
+/// scoreboard/team/bossbar command semantics, worldborder bounds, block-entity item
+/// replace, falling_block validation, and selector resolution.
+namespace xb_server
+
+priv fn it_build_char_repeat(unit: str, count: u64) -> str {
+    let b = std.text.Builder.with_capacity(unit.len() * count)
+    for _ in 0..count {
+        b.push_str(unit)
+    }
+    b.finish()
+}
+
+priv fn it_build_ctrl_page() -> str {
+    "a§b\nc\u{7}d\u{7f}"
+}
+
+priv fn it_give_writable_book(mut srv: ServerState, conn_raw: u64, count: u8) -> u64 {
+    let book_id = resolve_item_id(srv, "minecraft:writable_book") ?? 1u32
+    let flat = xb_menu.SLOT_HOTBAR_START
+    let .Some(s) = srv.sessions.remove(conn_raw) else { return flat }
+    let st = xb_menu.ItemStack.new(book_id, 1u8, 1u8)
+    st.count = count
+    s.inventory.slots[flat] = move st
+    srv.sessions.insert(conn_raw, move s)
+    flat
+}
+
+test "edit_book handles multibyte char limits, filtering, resolved flag, and stack bounds" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        let alice = join_offline_player(mut srv, hub, "Alice")
+        let flat = it_give_writable_book(mut srv, alice.raw, 1u8)
+
+        // 32 two-byte UTF-8 chars (64 bytes) fit within the 32-char title limit.
+        let title32 = it_build_char_repeat("á", 32u64)
+        assert title32.len() == 64u64
+        // 1024 two-byte UTF-8 chars (2048 bytes) fit within the 1024-char page limit;
+        // a 1025th char is truncated cleanly on a char boundary.
+        let page1024 = it_build_char_repeat("ñ", 1024u64)
+        let page1025 = "${page1024}é"
+
+        // Writable update keeps newlines, strips section signs and controls, omits `filtered`.
+        handle_edit_book_pkt(mut srv, alice.raw, xb_proto.EditBook {
+            slot: 0,
+            pages: [it_build_ctrl_page(), page1025.clone()],
+            title: .None,
+        })
+        if srv.sessions.get_view(alice.raw) is .Some(s) {
+            let st = xb_menu.clone_stack(s.inventory.slots[flat])
+            let wc = st.components.get_compound("minecraft:writable_book_content")
+            assert wc is .Some(_)
+            if wc is .Some(comp) {
+                if comp.get_list("pages") is .Some(pl) {
+                    assert pl.len() == 2u64
+                    if pl.get_compound(0u64) is .Some(p0) {
+                        assert (p0.get_str("raw") ?? "") == "ab\ncd"
+                        assert !p0.contains("filtered")
+                    }
+                    if pl.get_compound(1u64) is .Some(p1) {
+                        assert (p1.get_str("raw") ?? "") == page1024
+                    }
+                }
+            }
+        }
+
+        // 33-char title is rejected and keeps the writable book.
+        let title33 = "${title32}é"
+        handle_edit_book_pkt(mut srv, alice.raw, xb_proto.EditBook {
+            slot: 0,
+            pages: ["ok"],
+            title: .Some(title33),
+        })
+        if srv.sessions.get_view(alice.raw) is .Some(s) {
+            assert item_name_by_id(srv, s.inventory.slots[flat].item_id) == "minecraft:writable_book"
+        }
+
+        // Title presence requests signing. Filtering removes controls but not spaces.
+        handle_edit_book_pkt(mut srv, alice.raw, xb_proto.EditBook {
+            slot: 0,
+            pages: ["ok"],
+            title: .Some("§§\n   "),
+        })
+        let .Some(signed) = srv.sessions.get_view(alice.raw) else { assert false; return }
+        let book = xb_menu.clone_stack(signed.inventory.slots[flat])
+        assert item_name_by_id(srv, book.item_id) == "minecraft:written_book"
+        let .Some(written) = book.components.get_compound("minecraft:written_book_content") else { assert false; return }
+        let .Some(blank_title) = written.get_compound("title") else { assert false; return }
+        assert blank_title.get_str("raw") == .Some("   ")
+
+        // Valid 32-char multibyte title signs, sets `resolved=true`, strips title newline,
+        // clamps creative-injected count > 16 to 16, and omits `filtered`.
+        let _ = it_give_writable_book(mut srv, alice.raw, 64u8)
+        handle_edit_book_pkt(mut srv, alice.raw, xb_proto.EditBook {
+            slot: 0,
+            pages: ["line1\n§cl2"],
+            title: .Some(title32.clone()),
+        })
+        if srv.sessions.get_view(alice.raw) is .Some(s) {
+            let st = xb_menu.clone_stack(s.inventory.slots[flat])
+            assert item_name_by_id(srv, st.item_id) == "minecraft:written_book"
+            assert st.count == 16u8
+            assert st.components.get_compound("minecraft:writable_book_content").is_none()
+            if st.components.get_compound("minecraft:written_book_content") is .Some(comp) {
+                assert (comp.get_bool("resolved") ?? false)
+                assert (comp.get_int("generation") ?? -1) == 0
+                assert (comp.get_str("author") ?? "") == "Alice"
+                if comp.get_compound("title") is .Some(tc) {
+                    assert (tc.get_str("raw") ?? "") == title32
+                    assert !tc.contains("filtered")
+                }
+                if comp.get_list("pages") is .Some(pl) {
+                    if pl.get_compound(0u64) is .Some(p0) {
+                        assert (p0.get_str("raw") ?? "") == "line1\ncl2"
+                        assert !p0.contains("filtered")
+                    }
+                }
+            } else {
+                assert false
+            }
+        }
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "xp_points handles i32_max without hanging and matches java wrapping total" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        let alice = join_offline_player(mut srv, hub, "Alice")
+
+        // Level 0 + 7 fills exactly to level 1 with 0 progress.
+        let _ = handle_rcon_command(mut srv, "xp add Alice 7 points")
+        if srv.sessions.get_view(alice.raw) is .Some(s) {
+            assert s.xp_level == 1
+            assert s.xp_progress == 0.0f32
+            assert s.xp_total == 7
+            assert s.score == 7
+        }
+        // Negative drop back to level 0 clears total at the last drop.
+        let _ = handle_rcon_command(mut srv, "xp add Alice -10 points")
+        if srv.sessions.get_view(alice.raw) is .Some(s) {
+            assert s.xp_level == 0
+            assert s.xp_progress == 0.0f32
+            assert s.xp_total == 0
+            assert s.score == -3
+        }
+        // MAX points completes immediately in O(1)/O(log N) without hang or overflow.
+        let _ = handle_rcon_command(mut srv, "xp add Alice 2147483647 points")
+        if srv.sessions.get_view(alice.raw) is .Some(s) {
+            assert s.xp_level == 21863
+            assert s.xp_progress >= 0.0f32 && s.xp_progress < 1.0f32
+        }
+        // Set points refuses >= xp_needed(level) at level 0 and accepts < xp_needed.
+        if srv.sessions.remove(alice.raw) is .Some(s) {
+            s.xp_level = 0
+            s.xp_progress = 0.0f32
+            s.xp_total = std.i32.MAX - 1
+            give_xp_points(mut srv, mut s, 5)
+            // (i32.MAX - 1) + 5 wraps negative -> clamped to 0.
+            assert s.xp_total == 0
+            srv.sessions.insert(alice.raw, move s)
+        }
+        if srv.sessions.remove(alice.raw) is .Some(s) {
+            s.xp_level = 5
+            s.xp_progress = 0.9f32
+            s.xp_total = std.i32.MIN + 2
+            give_xp_points(mut srv, mut s, -5)
+            // (i32.MIN + 2) - 5 wraps to i32.MAX - 2 while progress stays non-negative.
+            assert s.xp_level == 5
+            assert s.xp_total == std.i32.MAX - 2
+            srv.sessions.insert(alice.raw, move s)
+        }
+        let _ = handle_rcon_command(mut srv, "xp set Alice 0 levels")
+        let (bad_set, _) = handle_rcon_command(mut srv, "xp set Alice 7 points")
+        assert bad_set.contains("Cannot set experience points above the maximum")
+        let _ = handle_rcon_command(mut srv, "xp set Alice 3 points")
+        let (q3, _) = handle_rcon_command(mut srv, "xp query Alice points")
+        assert q3 == "Alice has 3 experience points"
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "scoreboard readonly, floor_div_mod, div0, wildcard, rich text, and bossbar bounds" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        let _ = join_offline_player(mut srv, hub, "Alice")
+        let _ = join_offline_player(mut srv, hub, "Bob")
+
+        // Numeric/boolean bare strings stay String tags (not Int/Byte) in bossbar components.
+        assert s7_component_nbt("123") is .String(_)
+        assert s7_component_nbt("true") is .String(_)
+
+        let _ = handle_rcon_command(mut srv, "scoreboard objectives add hp health")
+        let (ro_err, _) = handle_rcon_command(mut srv, "scoreboard players set Alice hp 5")
+        assert ro_err.contains("read-only")
+
+        let _ = handle_rcon_command(mut srv, "scoreboard objectives add a dummy")
+        let _ = handle_rcon_command(mut srv, "scoreboard objectives add b dummy")
+        let (wc_empty, _) = handle_rcon_command(mut srv, "scoreboard players add * a 1")
+        assert wc_empty.contains("No relevant score holders")
+
+        // Setting value 0 uses the multiple form with count 0.
+        let (set0, _) = handle_rcon_command(mut srv, "scoreboard players set Alice a 0")
+        assert set0 == "Set [a] for 0 entities to 0"
+
+        // floorDiv / floorMod on negative dividend, plus div0 rejection.
+        let _ = handle_rcon_command(mut srv, "scoreboard players set Alice a -7")
+        let _ = handle_rcon_command(mut srv, "scoreboard players set Bob b 2")
+        let _ = handle_rcon_command(mut srv, "scoreboard players operation Alice a /= Bob b")
+        let (g_div, _) = handle_rcon_command(mut srv, "scoreboard players get Alice a")
+        assert g_div == "Alice has -4 [a]"
+
+        let _ = handle_rcon_command(mut srv, "scoreboard players set Alice a -7")
+        let _ = handle_rcon_command(mut srv, "scoreboard players operation Alice a %= Bob b")
+        let (g_mod, _) = handle_rcon_command(mut srv, "scoreboard players get Alice a")
+        assert g_mod == "Alice has 1 [a]"
+
+        let _ = handle_rcon_command(mut srv, "scoreboard players set Bob b 0")
+        let (div0, _) = handle_rcon_command(mut srv, "scoreboard players operation Alice a /= Bob b")
+        assert div0.contains("divide by zero")
+
+        let (unk_src, _) = handle_rcon_command(mut srv, "scoreboard players operation Alice a = Bob missing_obj")
+        assert unk_src.contains("Unknown scoreboard objective")
+
+        // Rich SNBT display name stays stored for wire sync while feedback stays plain.
+        let (mod_dn, _) = handle_rcon_command(mut srv, "scoreboard objectives modify a displayname {text:\"Points\",color:\"gold\"}")
+        assert mod_dn == "Changed the display name of a to [Points]"
+        if srv.stage7.scoreboard.get_objective_view("a") is .Some(objv) {
+            assert objv.display_name.contains("gold")
+        }
+
+        // Bossbar stores exact value beyond max, and deduplicates players.
+        let _ = handle_rcon_command(mut srv, "bossbar add test:bar \"Bar\"")
+        let _ = handle_rcon_command(mut srv, "bossbar set test:bar value 200")
+        if srv.stage7.scoreboard.get_bossbar_view("test:bar") is .Some(bb) {
+            assert bb.value == 200
+            assert bb.max == 100
+        }
+        let (bb_p, _) = handle_rcon_command(mut srv, "bossbar set test:bar players @a")
+        assert bb_p.contains("2 player(s)")
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "worldborder bounds, falling_block validation, and selector global @s" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        let _ = join_offline_player(mut srv, hub, "Alice")
+
+        let (wb_big, _) = handle_rcon_command(mut srv, "worldborder add 1")
+        assert wb_big.contains("cannot be bigger than")
+        let (wb_far, _) = handle_rcon_command(mut srv, "worldborder center 29999985 0")
+        assert wb_far.contains("further out than")
+        let (wb_same, _) = handle_rcon_command(mut srv, "worldborder add 0 20")
+        assert wb_same.contains("Nothing changed")
+
+        let bad_fb_nbt: Option<xb_nbt.NbtCompound> = try {
+            .Some(xb_nbt.parse_snbt_compound("{BlockState:{Name:\"minecraft:no_such_block\"},Tags:[\"leak\"]}")?)
+        } catch {
+            err => { let _ = err; .None },
+        }
+        let before_next_id = srv.next_entity_id
+        let (_, fb_failed) = exec_s7_summon_at(
+            mut srv,
+            .Overworld,
+            "minecraft:falling_block",
+            0.0,
+            64.0,
+            0.0,
+            bad_fb_nbt,
+        )
+        assert fb_failed
+        assert srv.next_entity_id == before_next_id
+
+        assert s7_selector_global_players(xb_commands.EntitySelector.empty(.SelfEntity, ""))
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "scoreboard criteria validation, wildcard, rich formatting, target lists, and op errors" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        let _ = join_offline_player(mut srv, hub, "Alice")
+        let _ = join_offline_player(mut srv, hub, "Bob")
+        let ctx = make_rcon_ctx(srv)
+
+        // Criterion validation mirrors Rust `Criteria::by_name`.
+        assert sb_criteria_valid(srv, "dummy")
+        assert sb_criteria_valid(srv, "health")
+        assert sb_criteria_valid(srv, "teamkill.red")
+        assert sb_criteria_valid(srv, "minecraft.custom:minecraft.play_time")
+        assert !sb_criteria_valid(srv, "nope")
+        assert !sb_criteria_valid(srv, "teamkill.magenta")
+        assert !sb_criteria_valid(srv, "teamkill.reset")
+        assert !sb_criteria_valid(srv, "minecraft.bogus:minecraft.stone")
+        assert !sb_criteria_valid(srv, "minecraft.mined:")
+
+        let bad_crit = exec_s7_scoreboard(
+            mut srv,
+            .ObjectivesAdd { name: "bad", criterion: "nope", display: .None },
+            ctx,
+        )
+        assert bad_crit == "Unknown criterion 'nope'"
+        assert srv.stage7.scoreboard.get_objective_view("bad").is_none()
+
+        // Health objectives default to hearts render type (1).
+        let _ = handle_rcon_command(mut srv, "scoreboard objectives add hp health")
+        if srv.stage7.scoreboard.get_objective_view("hp") is .Some(hpo) {
+            assert hpo.render_type == 1
+        } else {
+            assert false
+        }
+
+        // Bare numeric/boolean display names stay non-empty text.
+        assert sb_component_plain(srv, "123") == "123"
+        assert sb_component_plain(srv, "true") == "true"
+        assert s7_component_store_text(srv, "123") == "123"
+
+        // Rich SNBT objective display renders plain in lists/rendertype while keeping color.
+        let _ = exec_s7_scoreboard(
+            mut srv,
+            .ObjectivesAdd {
+                name: "pts",
+                criterion: "dummy",
+                display: .Some("{text:\"Points\",color:\"gold\"}"),
+            },
+            ctx,
+        )
+        let rich_tc = sb_component_tc(srv, "{text:\"Points\",color:\"gold\"}")
+        assert rich_tc.text == "Points"
+        assert rich_tc.color == .Some("gold")
+        let (olist, _) = handle_rcon_command(mut srv, "scoreboard objectives list")
+        assert olist.contains("[Points]")
+        assert !olist.contains("color")
+        let (rt_msg, _) = handle_rcon_command(mut srv, "scoreboard objectives modify pts rendertype hearts")
+        assert rt_msg == "Changed the render type of objective [Points]"
+
+        // Direct wildcard resolution returns empty error when untracked, sorted when tracked.
+        let wc_sel = xb_commands.EntitySelector.empty(.PlayerName, "*")
+        let (h0, e0) = s7_resolve_score_holders(mut srv, wc_sel, ctx, false)
+        assert e0 && h0.is_empty()
+        let (h1, e1) = s7_resolve_score_holders(mut srv, wc_sel, ctx, true)
+        assert e1 && h1.is_empty()
+        let _ = handle_rcon_command(mut srv, "scoreboard players set Bob pts 2")
+        let _ = handle_rcon_command(mut srv, "scoreboard players set Alice pts 5")
+        let (plist, _) = handle_rcon_command(mut srv, "scoreboard players list")
+        assert plist == "There are 2 tracked entity/entities: Alice, Bob"
+        let (plist_none, _) = handle_rcon_command(mut srv, "scoreboard players list @a[name=Nobody,limit=1]")
+        assert plist_none == "No entity was found"
+        let (plist_a, _) = handle_rcon_command(mut srv, "scoreboard players list Alice")
+        assert plist_a.contains("Alice has 1 score(s):")
+        assert plist_a.contains("[Points]: 5")
+
+        let nf_msg = exec_s7_scoreboard(
+            mut srv,
+            .ObjectivesModifyNumberFormat { name: "missing", kind: "blank", value: "" },
+            ctx,
+        )
+        assert nf_msg == "Unknown scoreboard objective 'missing'"
+
+        // Rich team display formatting and option displayName update.
+        let _ = exec_s7_team(
+            mut srv,
+            .Add { name: "red", display: .Some("{text:\"Red Team\",color:\"red\"}") },
+            ctx,
+        )
+        let (tlist, _) = handle_rcon_command(mut srv, "team list red")
+        assert tlist == "There are no members on team [Red Team]"
+        let opt_same = exec_s7_team(
+            mut srv,
+            .Option { team: "red", key: "displayName", value: "{text:\"Red Team\",color:\"red\"}" },
+            ctx,
+        )
+        assert opt_same.contains("already has that display name")
+        assert srv.stage7.scoreboard.get_team_view("red").is_some()
+        let opt_new = exec_s7_team(
+            mut srv,
+            .Option { team: "red", key: "displayName", value: "{text:\"Crimson\",color:\"dark_red\"}" },
+            ctx,
+        )
+        assert opt_new == "Updated the name for team [Crimson]"
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}

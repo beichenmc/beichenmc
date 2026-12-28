@@ -1,0 +1,284 @@
+/// Incremental vanish and viewer permission-level visibility routing for `xb_server`.
+/// Reconciles `PlayerInfo`, plugin team membership (`hud_team_sync_visibility`),
+/// per-viewer tab display overrides (`tab:` / `tab_sent:`), and entity-tracking
+/// rescan flags strictly for viewer-target pairs whose visibility actually flips.
+namespace xb_server
+
+/// Checks whether a loaded vanish plugin holds a persisted vanish flag for `flag_key`.
+priv fn persisted_vanish_flag_set(
+    srv: ServerState,
+    plugin_name: str,
+    flag_key: str,
+) -> bool {
+    if !srv.hot_plugins.has_plugin(plugin_name) {
+        return false
+    }
+    let .Some(bucket) = srv.hot_plugins.persisted_store.get_view(plugin_name) else {
+        return false
+    }
+    match bucket.get_view(flag_key) {
+        .Some(val) => val == "1" || val == "true",
+        .None => false,
+    }
+}
+
+/// Restores persisted vanish state for a joining connection before initial
+/// `PlayerInfoUpdate` packets are built so non-authorized viewers never
+/// receive a transient `PI_ADD_PLAYER` followed by `PlayerInfoRemove`.
+priv fn restore_persisted_vanish_before_initial_info(
+    mut srv: ServerState,
+    conn_raw: u64,
+    player_name: str,
+) {
+    if conn_raw == 0u64 || srv.vanished_players.contains(conn_raw) || player_name.is_empty() {
+        return
+    }
+    if srv.hot_plugins.is_empty() || srv.hot_plugins.persisted_store.is_empty() {
+        return
+    }
+    let lower = hot_ascii_lower_str(player_name)
+    let flag_key = "vanished:$lower"
+    if persisted_vanish_flag_set(srv, "xb_vanish", flag_key)
+        || persisted_vanish_flag_set(srv, "vanish", flag_key)
+    {
+        srv.vanished_players.insert(conn_raw, 2u8)
+    }
+}
+
+/// Updates `srv.vanished_players` for `target` and reconciles visibility only for
+/// other connected play viewers whose `list_player_visible` result changed.
+/// Ignores unchanged state, disconnected/sentinel targets, and self.
+priv fn hud_set_vanished(
+    mut srv: ServerState,
+    target: u64,
+    vanished: bool,
+    see_level: u8,
+) needs { xb_net.NetTransport } {
+    let prev_level: Option<u8> = srv.vanished_players.lookup(target)
+    let next_level: Option<u8> = if vanished { .Some(see_level) } else { .None }
+    if prev_level == next_level {
+        return
+    }
+    if target == 0u64 || !srv.play_conns.contains(target) {
+        if !vanished {
+            let _ = srv.vanished_players.remove(target)
+        }
+        return
+    }
+    let target_info_opt: Option<(xb_proto.Uuid, i32)> = match srv.sessions.get_view(target) {
+        .Some(ts) => .Some((ts.uuid, ts.entity_id)),
+        .None => .None,
+    }
+    let .Some((target_uuid, target_eid)) = target_info_opt else {
+        if vanished {
+            srv.vanished_players.insert(target, see_level)
+        } else {
+            let _ = srv.vanished_players.remove(target)
+        }
+        return
+    }
+    let conns = snapshot_play_conns(srv)
+    let view_conns: Vec<u64> = Vec.with_capacity(conns.len())
+    let viewer_ops: Vec<u8> = Vec.with_capacity(conns.len())
+    let was_vis_list: Vec<bool> = Vec.with_capacity(conns.len())
+    for i in 0u64..conns.len() {
+        let vcid = conns[i]
+        if vcid == 0u64 || vcid == target {
+            continue
+        }
+        let vop = hud_viewer_op_level(srv, vcid)
+        let was_vis = list_player_visible(srv, .Some(vcid), vop, target)
+        view_conns.push(vcid)
+        viewer_ops.push(vop)
+        was_vis_list.push(was_vis)
+    }
+    if vanished {
+        srv.vanished_players.insert(target, see_level)
+    } else {
+        let _ = srv.vanished_players.remove(target)
+    }
+    let norm_uuid = normalize_uuid_key(target_uuid.to_dashed_str())
+    let has_uuid = !norm_uuid.is_empty()
+    let has_tab = has_uuid && !srv.hot_plugins.viewer_profile_masks.is_empty()
+    let dkey = if has_tab { tab_desired_key(norm_uuid) } else { "" }
+    let skey = if has_tab { tab_sent_key(norm_uuid) } else { "" }
+    let hkey = if has_uuid { tab_hidden_key(norm_uuid) } else { "" }
+    let target_tag = if has_uuid { "$target" } else { "" }
+    let add_mask = xb_proto.PI_ADD_PLAYER
+        | xb_proto.PI_UPDATE_GAME_MODE
+        | xb_proto.PI_UPDATE_LISTED
+        | xb_proto.PI_UPDATE_LATENCY
+        | xb_proto.PI_UPDATE_DISPLAY_NAME
+        | xb_proto.PI_UPDATE_LIST_ORDER
+        | xb_proto.PI_UPDATE_HAT
+    for i in 0u64..view_conns.len() {
+        let vcid = view_conns[i]
+        let now_vis = list_player_visible(srv, .Some(vcid), viewer_ops[i], target)
+        if was_vis_list[i] == now_vis {
+            continue
+        }
+        if !now_vis {
+            // D5-VANISH-01 / D5-ACCESS-PAIR-01: remove entity strictly BEFORE removing tab entry.
+            if target_eid > 0i32 {
+                tr_send_remove_to(mut srv, vcid, target_eid)
+            }
+            if has_tab {
+                tab_map_remove(mut srv, vcid, dkey)
+                tab_map_remove(mut srv, vcid, skey)
+            }
+            srv.writer.clear()
+            xb_proto.PlayerInfoRemove { profile_ids: [target_uuid] }.encode(mut srv.writer)
+            if send_packet_from_writer(mut srv, xb_net.ConnId { raw: vcid }, xb_proto.PLAY_CB_PLAYER_INFO_REMOVE) {
+                if has_uuid {
+                    tab_map_set(mut srv, vcid, hkey, norm_uuid, "", target_tag)
+                }
+            }
+            hud_team_sync_visibility(mut srv, vcid, target, false)
+        } else {
+            let entry_opt: Option<xb_proto.PlayerInfoEntry> = match srv.sessions.get_view(target) {
+                .Some(ts) => .Some(make_player_info_entry_for_viewer(srv, vcid, ts)),
+                .None => .None,
+            }
+            if entry_opt is .Some(entry) {
+                srv.writer.clear()
+                let enc_ok = try {
+                    xb_proto.PlayerInfoUpdate {
+                        actions_mask: add_mask,
+                        entries: [move entry],
+                    }.encode(mut srv.writer)?
+                    true
+                } catch {
+                    err => {
+                        srv.log_line("vanish restore player info encode error: ${std.text.show(err)}")
+                        false
+                    },
+                }
+                if enc_ok {
+                    if send_packet_from_writer(mut srv, xb_net.ConnId { raw: vcid }, xb_proto.PLAY_CB_PLAYER_INFO_UPDATE) {
+                        if has_uuid {
+                            tab_map_remove(mut srv, vcid, hkey)
+                        }
+                        if has_tab {
+                            let eff = tab_map_lookup(srv, vcid, dkey) ?? (tab_map_lookup(srv, 0u64, dkey) ?? "")
+                            tab_map_remove(mut srv, vcid, skey)
+                            if !tab_desired_is_clear(eff) {
+                                sync_tab_display_to_viewer(mut srv, vcid, target_uuid, norm_uuid, target, eff)
+                            }
+                        }
+                    }
+                }
+            }
+            hud_team_sync_visibility(mut srv, vcid, target, true)
+        }
+        tr_mark_scan_now(mut srv, vcid)
+    }
+}
+
+/// Reconciles visibility for `viewer` after its effective operator level changes
+/// from `old_level` to `new_level`, updating only vanished targets whose
+/// `list_player_visible` result actually flipped.
+priv fn hud_viewer_level_changed(
+    mut srv: ServerState,
+    viewer: u64,
+    old_level: u8,
+    new_level: u8,
+) needs { xb_net.NetTransport } {
+    if old_level == new_level {
+        return
+    }
+    if viewer == 0u64 || !srv.play_conns.contains(viewer) {
+        return
+    }
+    if srv.vanished_players.is_empty() {
+        return
+    }
+    let conns = snapshot_play_conns(srv)
+    let has_tab = !srv.hot_plugins.viewer_profile_masks.is_empty()
+    let add_mask = xb_proto.PI_ADD_PLAYER
+        | xb_proto.PI_UPDATE_GAME_MODE
+        | xb_proto.PI_UPDATE_LISTED
+        | xb_proto.PI_UPDATE_LATENCY
+        | xb_proto.PI_UPDATE_DISPLAY_NAME
+        | xb_proto.PI_UPDATE_LIST_ORDER
+        | xb_proto.PI_UPDATE_HAT
+    let any_flipped = false
+    for i in 0u64..conns.len() {
+        let tcid = conns[i]
+        if tcid == 0u64 || tcid == viewer {
+            continue
+        }
+        let was_vis = list_player_visible(srv, .Some(viewer), old_level, tcid)
+        let now_vis = list_player_visible(srv, .Some(viewer), new_level, tcid)
+        if was_vis == now_vis {
+            continue
+        }
+        let target_info_opt: Option<(xb_proto.Uuid, i32)> = match srv.sessions.get_view(tcid) {
+            .Some(ts) => .Some((ts.uuid, ts.entity_id)),
+            .None => .None,
+        }
+        let .Some((target_uuid, target_eid)) = target_info_opt else {
+            continue
+        }
+        let norm_uuid = normalize_uuid_key(target_uuid.to_dashed_str())
+        let has_uuid = !norm_uuid.is_empty()
+        if !now_vis {
+            // Remove entity strictly BEFORE removing tab entry.
+            if target_eid > 0i32 {
+                tr_send_remove_to(mut srv, viewer, target_eid)
+            }
+            if has_tab && has_uuid {
+                tab_map_remove(mut srv, viewer, tab_desired_key(norm_uuid))
+                tab_map_remove(mut srv, viewer, tab_sent_key(norm_uuid))
+            }
+            srv.writer.clear()
+            xb_proto.PlayerInfoRemove { profile_ids: [target_uuid] }.encode(mut srv.writer)
+            if send_packet_from_writer(mut srv, xb_net.ConnId { raw: viewer }, xb_proto.PLAY_CB_PLAYER_INFO_REMOVE) {
+                if has_uuid {
+                    tab_map_set(mut srv, viewer, tab_hidden_key(norm_uuid), norm_uuid, "", "$tcid")
+                }
+            }
+            hud_team_sync_visibility(mut srv, viewer, tcid, false)
+        } else {
+            let entry_opt: Option<xb_proto.PlayerInfoEntry> = match srv.sessions.get_view(tcid) {
+                .Some(ts) => .Some(make_player_info_entry_for_viewer(srv, viewer, ts)),
+                .None => .None,
+            }
+            if entry_opt is .Some(entry) {
+                srv.writer.clear()
+                let enc_ok = try {
+                    xb_proto.PlayerInfoUpdate {
+                        actions_mask: add_mask,
+                        entries: [move entry],
+                    }.encode(mut srv.writer)?
+                    true
+                } catch {
+                    err => {
+                        srv.log_line("viewer level restore player info encode error: ${std.text.show(err)}")
+                        false
+                    },
+                }
+                if enc_ok {
+                    if send_packet_from_writer(mut srv, xb_net.ConnId { raw: viewer }, xb_proto.PLAY_CB_PLAYER_INFO_UPDATE) {
+                        if has_uuid {
+                            tab_map_remove(mut srv, viewer, tab_hidden_key(norm_uuid))
+                        }
+                        if has_tab && has_uuid {
+                            let dkey = tab_desired_key(norm_uuid)
+                            let skey = tab_sent_key(norm_uuid)
+                            let eff = tab_map_lookup(srv, viewer, dkey) ?? (tab_map_lookup(srv, 0u64, dkey) ?? "")
+                            tab_map_remove(mut srv, viewer, skey)
+                            if !tab_desired_is_clear(eff) {
+                                sync_tab_display_to_viewer(mut srv, viewer, target_uuid, norm_uuid, tcid, eff)
+                            }
+                        }
+                    }
+                }
+            }
+            hud_team_sync_visibility(mut srv, viewer, tcid, true)
+        }
+        any_flipped = true
+    }
+    if any_flipped {
+        tr_mark_scan_now(mut srv, viewer)
+    }
+}

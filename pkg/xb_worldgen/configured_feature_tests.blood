@@ -1,0 +1,398 @@
+/// Self-contained deterministic unit tests for configured-feature decoding,
+/// biome tag predicates, nested decorator state providers, inline nesting,
+/// extra-map cleanup, and honest `.NoOp` handling for unimplemented features.
+namespace xb_worldgen
+
+priv fn cf_test_assert(cond: bool, msg: str) {
+    if !cond {
+        let _ = dbg(msg.clone())
+        assert(false)
+    }
+}
+
+priv fn cf_make_pack_and_resolver() -> (FeatureDataPack, BlockStateResolver) {
+    let resolver = BlockStateResolver.from_fallback(move WorldgenBlocks.default_fallback())
+    let pack = FeatureDataPack.empty(resolver)
+    (pack, resolver)
+}
+
+priv fn cf_parse_cfg(
+    id: str,
+    json: str,
+    mut pack: FeatureDataPack,
+    resolver: BlockStateResolver,
+) -> u32 {
+    let raw = std.bytes.of_str(json)
+    let c = std.json.Cursor.new(raw.view_of())
+    ft_parse_configured_into_pack(id, c, mut pack, resolver, 0)
+}
+
+test "end spike defaults and end gateway exit metadata" {
+    let (pack, resolver) = cf_make_pack_and_resolver()
+    let sp_idx = cf_parse_cfg(
+        "minecraft:test_spike",
+        "{\"type\":\"minecraft:end_spike\",\"spikes\":[{\"centerX\":12,\"centerZ\":-8}]}",
+        mut pack,
+        resolver,
+    )
+    match pack.configured[sp_idx.to_u64()].kind {
+        .EndSpike(spikes) => {
+            cf_test_assert(spikes.len() == 1, "expected 1 spike")
+            cf_test_assert(spikes[0].center_x == 12 && spikes[0].center_z == -8, "spike center mismatch")
+            cf_test_assert(spikes[0].radius == 0, "default radius must be 0")
+            cf_test_assert(spikes[0].height == 0, "default height must be 0")
+            cf_test_assert(!spikes[0].guarded, "default guarded must be false")
+        },
+        _ => cf_test_assert(false, "expected EndSpike"),
+    }
+
+    let gw_idx = cf_parse_cfg(
+        "minecraft:test_gateway",
+        "{\"type\":\"minecraft:end_gateway\",\"exact\":true,\"exit\":[10,50,-5]}",
+        mut pack,
+        resolver,
+    )
+    match pack.configured[gw_idx.to_u64()].kind {
+        .EndGateway(exact, ex, ey, ez) => {
+            cf_test_assert(exact && ex == 10 && ey == 50 && ez == -5, "gateway args mismatch")
+        },
+        _ => cf_test_assert(false, "expected EndGateway"),
+    }
+    let gw_e = pack.end_gateway_extra_map.lookup(gw_idx)
+    cf_test_assert(gw_e is .Some(ei) && pack.end_gateway_extras[ei.to_u64()].has_exit, "gateway has_exit missing")
+    cf_test_assert(pack.parse_error_count() == 0, "expected zero parse errors")
+}
+
+test "namespaced directions decode across column scan pillar and decorators" {
+    let (pack, resolver) = cf_make_pack_and_resolver()
+    cf_test_assert(ft_dir_code_norm("down") == 0u8, "bare down")
+    cf_test_assert(ft_dir_code_norm("minecraft:down") == 0u8, "ns down")
+    cf_test_assert(ft_dir_code_norm("minecraft:up") == 1u8, "ns up")
+    cf_test_assert(ft_dir_code_norm("minecraft:east") == 5u8, "ns east")
+
+    let col_idx = cf_parse_cfg(
+        "minecraft:test_col",
+        "{\"type\":\"minecraft:block_column\",\"direction\":\"minecraft:down\",\"prioritize_tip\":true,\"allowed_placement\":{\"type\":\"minecraft:true\"},\"layers\":[{\"height\":3,\"provider\":\"minecraft:dirt\"}]}",
+        mut pack,
+        resolver,
+    )
+    match pack.configured[col_idx.to_u64()].kind {
+        .BlockColumn(cfg) => {
+            cf_test_assert(cfg.dir_y == -1i8, "minecraft:down must yield dir_y=-1")
+            cf_test_assert(cfg.prioritize_tip, "prioritize_tip expected true")
+            cf_test_assert(cfg.layers.len() == 1, "expected 1 layer")
+        },
+        _ => cf_test_assert(false, "expected BlockColumn"),
+    }
+
+    let scan_raw = std.bytes.of_str("{\"type\":\"minecraft:environment_scan\",\"direction_of_search\":\"minecraft:up\",\"max_steps\":5,\"target_condition\":{\"type\":\"minecraft:solid\"},\"allowed_search_condition\":{\"type\":\"minecraft:true\"}}")
+    let scan_mod = ft_parse_placement_modifier(std.json.Cursor.new(scan_raw.view_of()), mut pack, resolver)
+    match scan_mod {
+        .EnvironmentScan(dir_y, _, _, max_s) => {
+            cf_test_assert(dir_y == 1i8 && max_s == 5, "environment_scan minecraft:up mismatch")
+        },
+        _ => cf_test_assert(false, "expected EnvironmentScan"),
+    }
+
+    let pil_idx = cf_parse_cfg(
+        "minecraft:test_pillar",
+        "{\"type\":\"minecraft:single_block_pillar\",\"block\":\"minecraft:stone\",\"direction\":\"minecraft:down\",\"chance_to_continue\":0.5}",
+        mut pack,
+        resolver,
+    )
+    cf_test_assert(pack.configured[pil_idx.to_u64()].kind_name == "minecraft:single_block_pillar", "pillar kind_name")
+    match pack.configured[pil_idx.to_u64()].kind {
+        .SingleBlockPillar(pillar) => cf_test_assert(pillar.direction == 0u8, "downward pillar placement"),
+        _ => cf_test_assert(false, "expected an executable single_block_pillar"),
+    }
+    let pe = pack.single_block_pillar_extra_map.lookup(pil_idx)
+    cf_test_assert(pe is .Some(ei) && pack.single_block_pillar_extras[ei.to_u64()].direction == 0u8, "pillar minecraft:down mismatch")
+}
+
+test "tree decodes cherry providers root placer and nested decorator holder" {
+    let (pack, resolver) = cf_make_pack_and_resolver()
+    pack.block_state_provider_json.insert(
+        "minecraft:custom_soil",
+        "{\"type\":\"minecraft:rule_based\",\"fallback\":{\"id\":\"minecraft:dirt\"},\"rules\":[{\"if_true\":{\"type\":\"minecraft:true\"},\"then\":{\"id\":\"minecraft:sand\"}}]}",
+    )
+    let tree_json = "{\"type\":\"minecraft:tree\",\"trunk_provider\":{\"id\":\"minecraft:cherry_log\",\"properties\":{\"axis\":\"y\"}},\"foliage_provider\":{\"id\":\"minecraft:cherry_leaves\"},\"below_trunk_provider\":\"minecraft:custom_soil\",\"minimum_size\":{\"type\":\"minecraft:two_layers_feature_size\",\"limit\":2,\"upper_size\":2},\"trunk_placer\":{\"type\":\"minecraft:cherry_trunk_placer\",\"base_height\":7,\"height_rand_a\":1,\"height_rand_b\":0,\"branch_count\":{\"type\":\"minecraft:weighted_list\",\"distribution\":[{\"data\":1,\"weight\":1},{\"data\":3,\"weight\":1}]},\"branch_horizontal_length\":{\"type\":\"minecraft:uniform\",\"min_inclusive\":2,\"max_inclusive\":4},\"branch_start_offset_from_top\":{\"min_inclusive\":-4,\"max_inclusive\":-3},\"branch_end_offset_from_top\":-1},\"foliage_placer\":{\"type\":\"minecraft:cherry_foliage_placer\",\"radius\":4,\"offset\":0,\"height\":5,\"wide_bottom_layer_hole_chance\":0.25,\"corner_hole_chance\":0.25,\"hanging_leaves_chance\":0.125,\"hanging_leaves_extension_chance\":0.5},\"root_placer\":{\"type\":\"minecraft:mangrove_root_placer\",\"root_provider\":\"minecraft:mangrove_roots\",\"trunk_offset_y\":2,\"above_root_placement\":{\"above_root_provider\":\"minecraft:moss_carpet\",\"above_root_placement_chance\":0.5},\"mangrove_root_placement\":{\"can_grow_through\":\"#minecraft:dirt\",\"muddy_roots_in\":[\"minecraft:dirt\"],\"muddy_roots_provider\":\"minecraft:dirt\",\"max_root_width\":8,\"max_root_length\":15,\"random_skew_chance\":0.2}},\"decorators\":[{\"type\":\"minecraft:attached_to_leaves\",\"probability\":0.25,\"exclusion_radius_xz\":1,\"exclusion_radius_y\":0,\"required_empty_blocks\":2,\"block_provider\":\"minecraft:custom_soil\",\"directions\":[\"minecraft:down\",\"east\"]}]}"
+    let idx = cf_parse_cfg("minecraft:test_tree", tree_json, mut pack, resolver)
+    match pack.configured[idx.to_u64()].kind {
+        .Tree(cfg) => {
+            cf_test_assert(cfg.has_minimum_size && cfg.has_root_placer && cfg.has_mangrove_root, "tree root/size flags")
+            cf_test_assert(cfg.has_trunk_offset_y && cfg.has_above_root, "tree offset/above_root flags")
+            cf_test_assert(cfg.trunk.has_providers && cfg.trunk.start_offset_min == -4 && cfg.trunk.start_offset_max == -3, "cherry trunk range")
+            cf_test_assert(pack.rule_based_provider_map.lookup(cfg.below_trunk_provider_idx).is_some(), "below_trunk holder must populate rule_based_provider_map")
+            cf_test_assert(cfg.decorators.len() == 1, "expected 1 decorator")
+            let d = cfg.decorators[0]
+            cf_test_assert(pack.rule_based_provider_map.lookup(d.provider_idx).is_some(), "decorator holder must populate rule_based_provider_map")
+            cf_test_assert(d.direction_at(0) == .Some(0u8) && d.direction_at(1) == .Some(5u8), "decorator directions mismatch")
+        },
+        _ => cf_test_assert(false, "expected Tree"),
+    }
+    cf_test_assert(pack.parse_error_count() == 0, "expected zero parse errors")
+}
+
+test "geode speleothem and spring 264 schemas decode accurately" {
+    let (pack, resolver) = cf_make_pack_and_resolver()
+    let g_idx = cf_parse_cfg(
+        "minecraft:test_geode",
+        "{\"type\":\"minecraft:geode\",\"blocks\":{\"filling_provider\":\"minecraft:air\",\"inner_layer_provider\":\"minecraft:stone\",\"alternate_inner_layer_provider\":\"minecraft:dirt\",\"middle_layer_provider\":\"minecraft:calcite\",\"outer_layer_provider\":\"minecraft:smooth_basalt\",\"inner_placements\":[\"minecraft:stone\"],\"cannot_replace\":\"#minecraft:features_cannot_replace\",\"invalid_blocks\":\"#minecraft:geode_invalid_blocks\"},\"layers\":{},\"crack\":{\"generate_crack_chance\":0.9},\"invalid_blocks_threshold\":1}",
+        mut pack,
+        resolver,
+    )
+    match pack.geode_extra_map.lookup(g_idx) {
+        .Some(ei) => {
+            let ge = pack.geode_extras[ei.to_u64()]
+            cf_test_assert(ge.layer_filling == 1.7 && ge.layer_inner == 2.2 && ge.layer_middle == 3.2 && ge.layer_outer == 4.2, "geode layer defaults")
+            cf_test_assert(ge.base_crack_size == 2.0 && ge.crack_point_offset == 2 && ge.placements_require_layer0_alternate, "geode crack/req defaults")
+            cf_test_assert(ge.min_gen_offset == -16 && ge.max_gen_offset == 16 && ge.inner_placements_count == 1u32, "geode range/placements")
+        },
+        .None => cf_test_assert(false, "expected geode extra"),
+    }
+
+    let sc_idx = cf_parse_cfg(
+        "minecraft:test_cluster",
+        "{\"type\":\"minecraft:speleothem_cluster\",\"base_block\":\"minecraft:dripstone_block\",\"pointed_block\":\"minecraft:pointed_dripstone\",\"replaceable_blocks\":\"#minecraft:dripstone_replaceable_blocks\",\"placement_options\":{\"allow_water_placement\":false,\"placement_mode\":\"floor_only\",\"base_block_transformer\":\"set_attached\"}}",
+        mut pack,
+        resolver,
+    )
+    match pack.configured[sc_idx.to_u64()].kind {
+        .SpeleothemCluster(cfg) => {
+            cf_test_assert(cfg.has_extra, "cluster has_extra")
+            let ex = pack.speleothem_cluster_extras[cfg.extra_idx.to_u64()]
+            cf_test_assert(!ex.allow_water_placement && ex.placement_mode == .FloorOnly && ex.base_block_transformer == .SetAttached, "cluster placement_options")
+        },
+        _ => cf_test_assert(false, "expected SpeleothemCluster"),
+    }
+
+    let sp_idx = cf_parse_cfg(
+        "minecraft:test_spring",
+        "{\"type\":\"minecraft:spring_feature\",\"state\":{\"id\":\"minecraft:water\",\"properties\":{\"level\":\"8\",\"source\":\"true\"}},\"valid_blocks\":\"minecraft:stone\"}",
+        mut pack,
+        resolver,
+    )
+    match pack.configured[sp_idx.to_u64()].kind {
+        .Spring(cfg) => {
+            cf_test_assert(cfg.rock_count == 4 && cfg.hole_count == 1 && cfg.requires_block_below, "spring defaults")
+            cf_test_assert(cfg.valid_blocks.len() > 0 && pack.spring_valid_set_map.lookup(sp_idx).is_some(), "spring valid_blocks")
+        },
+        _ => cf_test_assert(false, "expected Spring"),
+    }
+
+    let single_idx = cf_parse_cfg(
+        "minecraft:test_speleothem",
+        "{\"type\":\"minecraft:speleothem\",\"base_block\":\"minecraft:dripstone_block\",\"pointed_block\":\"minecraft:pointed_dripstone\",\"replaceable_blocks\":\"#minecraft:dripstone_replaceable_blocks\"}",
+        mut pack,
+        resolver,
+    )
+    match pack.configured[single_idx.to_u64()].kind {
+        .Speleothem(cfg) => {
+            cf_test_assert(cfg.base_block == resolver.dripstone_block && cfg.pointed_block == resolver.pointed_dripstone, "speleothem blocks")
+            cf_test_assert(cfg.chance_of_taller_generation == 0.2f32 && cfg.chance_of_directional_spread == 0.7f32, "speleothem chance defaults 1")
+            cf_test_assert(cfg.chance_of_spread_radius2 == 0.5f32 && cfg.chance_of_spread_radius3 == 0.5f32, "speleothem chance defaults 2")
+            cf_test_assert(pack.block_sets[cfg.replaceable_set_idx.to_u64()].kind == .Tag, "speleothem replaceable tag")
+        },
+        _ => cf_test_assert(false, "expected active Speleothem variant"),
+    }
+    cf_test_assert(pack.speleothem_extra_map.lookup(single_idx).is_some(), "speleothem_extra_map must remain populated")
+}
+
+test "single entry holder sets deep inline nesting and repeated inline configs" {
+    let (pack, resolver) = cf_make_pack_and_resolver()
+    let srs_idx = cf_parse_cfg(
+        "minecraft:test_srs_single",
+        "{\"type\":\"minecraft:simple_random_selector\",\"features\":\"minecraft:oak_placed\"}",
+        mut pack,
+        resolver,
+    )
+    match pack.configured[srs_idx.to_u64()].kind {
+        .SimpleRandomSelector(items) => cf_test_assert(items.len() == 1, "single string holder set"),
+        _ => cf_test_assert(false, "expected SimpleRandomSelector"),
+    }
+
+    let seq_idx = cf_parse_cfg(
+        "minecraft:test_seq_single",
+        "{\"type\":\"minecraft:sequence\",\"features\":{\"feature\":{\"type\":\"minecraft:simple_block\",\"to_place\":\"minecraft:dirt\"},\"placement\":[]}}",
+        mut pack,
+        resolver,
+    )
+    match pack.configured[seq_idx.to_u64()].kind {
+        .Sequence(items) => cf_test_assert(items.len() == 1, "single inline object holder set"),
+        _ => cf_test_assert(false, "expected Sequence"),
+    }
+
+    // 4 nested inline sequence->placed pairs reach depth 8 (> old cutoff 6).
+    let deep = "{\"type\":\"minecraft:sequence\",\"features\":[{\"feature\":{\"type\":\"minecraft:sequence\",\"features\":[{\"feature\":{\"type\":\"minecraft:sequence\",\"features\":[{\"feature\":{\"type\":\"minecraft:sequence\",\"features\":[{\"feature\":{\"type\":\"minecraft:simple_block\",\"to_place\":\"minecraft:sand\"},\"placement\":[]}]},\"placement\":[]}]},\"placement\":[]}]},\"placement\":[]}]}"
+    let d_idx = cf_parse_cfg("minecraft:test_deep", deep, mut pack, resolver)
+    let cur_cfg = d_idx
+    for _step in 0u64..4u64 {
+        match pack.configured[cur_cfg.to_u64()].kind {
+            .Sequence(items) => {
+                cf_test_assert(items.len() == 1, "deep sequence item missing")
+                cur_cfg = pack.placed[items[0].to_u64()].feature_idx
+            },
+            _ => cf_test_assert(false, "deep nesting truncated before leaf"),
+        }
+    }
+    let leaf_ok = match pack.configured[cur_cfg.to_u64()].kind { .SimpleBlock(_) => true, _ => false }
+    cf_test_assert(leaf_ok, "expected leaf SimpleBlock after depth 8")
+
+    let w_idx = cf_parse_cfg(
+        "minecraft:test_wrs",
+        "{\"type\":\"minecraft:weighted_random_selector\",\"features\":[{\"weight\":5,\"data\":{\"feature\":{\"type\":\"minecraft:simple_block\",\"to_place\":\"minecraft:stone\"},\"placement\":[]}},{\"weight\":5,\"data\":{\"feature\":{\"type\":\"minecraft:simple_block\",\"to_place\":\"minecraft:stone\"},\"placement\":[]}}]}",
+        mut pack,
+        resolver,
+    )
+    match pack.configured[w_idx.to_u64()].kind {
+        .WeightedRandomSelector(entries) => {
+            cf_test_assert(entries.len() == 2, "expected 2 inline entries")
+            cf_test_assert(entries[0].placed_idx != entries[1].placed_idx, "repeated inline configs must get distinct placed slots")
+            cf_test_assert(entries[0].weight_or_chance == 5.0f32 && entries[1].weight_or_chance == 5.0f32, "integer weights mismatch")
+        },
+        _ => cf_test_assert(false, "expected WeightedRandomSelector"),
+    }
+    cf_test_assert(pack.parse_error_count() == 0, "expected zero parse errors")
+}
+
+test "reparse clears stale extra maps and missing refs never bind slot zero" {
+    let (pack, resolver) = cf_make_pack_and_resolver()
+    let real_first = cf_parse_cfg(
+        "minecraft:first_real",
+        "{\"type\":\"minecraft:simple_block\",\"to_place\":\"minecraft:stone\"}",
+        mut pack,
+        resolver,
+    )
+    let _ = real_first
+    let id = "minecraft:morph"
+    let m1 = cf_parse_cfg(
+        id,
+        "{\"type\":\"minecraft:simple_block\",\"to_place\":\"minecraft:dirt\",\"schedule_tick\":true}",
+        mut pack,
+        resolver,
+    )
+    cf_test_assert(pack.simple_block_extra_map.lookup(m1).is_some(), "initial extra map expected")
+    let m2 = cf_parse_cfg(
+        id,
+        "{\"type\":\"minecraft:bonus_chest\"}",
+        mut pack,
+        resolver,
+    )
+    cf_test_assert(m1 == m2, "reparse must reuse configured slot")
+    cf_test_assert(pack.simple_block_extra_map.lookup(m2).is_none(), "stale extra map must be cleared on reparse")
+
+    let tpl_idx = cf_parse_cfg(
+        "minecraft:test_tpl",
+        "{\"type\":\"minecraft:template\",\"templates\":[{\"data\":{\"id\":\"minecraft:test/a\"},\"weight\":1}]}",
+        mut pack,
+        resolver,
+    )
+    cf_test_assert(pack.configured[tpl_idx.to_u64()].kind_name == "minecraft:template", "template kind_name preserved")
+    let tpl_noop = match pack.configured[tpl_idx.to_u64()].kind { .NoOp => true, _ => false }
+    cf_test_assert(tpl_noop, "template must stay NoOp while unimplemented")
+    cf_test_assert(pack.parse_error_count() == 0, "known unimplemented template should not bump parse_errors")
+
+    let errs_before = pack.parse_error_count()
+    let bad_idx = cf_parse_cfg(
+        "minecraft:test_unknown",
+        "{\"type\":\"minecraft:does_not_exist\"}",
+        mut pack,
+        resolver,
+    )
+    let bad_noop = match pack.configured[bad_idx.to_u64()].kind { .NoOp => true, _ => false }
+    cf_test_assert(bad_noop && pack.parse_error_count() == errs_before + 1, "unknown type must bump parse_errors")
+
+    let rb_idx = cf_parse_cfg(
+        "minecraft:test_missing_bool",
+        "{\"type\":\"minecraft:random_boolean_selector\"}",
+        mut pack,
+        resolver,
+    )
+    match pack.configured[rb_idx.to_u64()].kind {
+        .RandomBooleanSelector(ft, ff) => {
+            cf_test_assert(pack.placed[ft.to_u64()].id == "minecraft:__noop_placed", "missing feature_true must bind noop placed")
+            cf_test_assert(pack.placed[ff.to_u64()].id == "minecraft:__noop_placed", "missing feature_false must bind noop placed")
+        },
+        _ => cf_test_assert(false, "expected RandomBooleanSelector"),
+    }
+    cf_test_assert(pack.parse_error_count() == errs_before + 3, "missing sub-features must bump parse_errors")
+}
+
+test "biome attributes and biome tag predicates decode cleanly" {
+    let (pack, resolver) = cf_make_pack_and_resolver()
+    let _ = pack.biome_tags.add_tag("minecraft:is_test_zone", mut [BIOME_PLAINS, BIOME_FOREST])
+    let pred_raw = std.bytes.of_str("{\"type\":\"minecraft:matching_biomes\",\"biomes\":\"#minecraft:is_test_zone\"}")
+    let pred_idx = ft_parse_block_predicate_in_pack(
+        std.json.Cursor.new(pred_raw.view_of()),
+        mut pack.pred_arena,
+        mut pack.tags,
+        pack.biome_tags,
+        resolver,
+    )
+    match pack.pred_arena.nodes[pred_idx.to_u64()] {
+        .MatchingBiomes(start, count) => {
+            cf_test_assert(count == 2u32, "expected 2 biomes from tag")
+            let b0 = pack.pred_arena.states[start.to_u64()]
+            let b1 = pack.pred_arena.states[start.to_u64() + 1u64]
+            cf_test_assert((b0 == BIOME_PLAINS && b1 == BIOME_FOREST) || (b0 == BIOME_FOREST && b1 == BIOME_PLAINS), "biome tag members mismatch")
+        },
+        _ => cf_test_assert(false, "expected MatchingBiomes"),
+    }
+
+    let biome_json = "{\"temperature\":0.8,\"downfall\":0.4,\"has_precipitation\":true,\"attributes\":{\"minecraft:gameplay/creature_world_gen_spawn_probability\":{\"argument\":0.25,\"modifier\":\"override\"},\"minecraft:gameplay/natural_mob_spawns\":{\"argument\":{\"spawns_by_category\":{\"creature\":[{\"type\":\"minecraft:sheep\",\"count\":{\"type\":\"minecraft:constant\",\"value\":4},\"weight\":12}]},\"spawn_costs\":{\"minecraft:sheep\":{\"energy_budget\":0.7,\"charge\":0.15}}},\"modifier\":\"overlay\"}},\"features\":[[\"minecraft:sample_f\"]]}"
+    let b_raw = std.bytes.of_str(biome_json)
+    ft_parse_biome_json("minecraft:plains", b_raw.view_of(), mut pack)
+    cf_test_assert(pack.biomes.len() == 1, "expected 1 biome")
+    cf_test_assert(pack.biomes[0].creature_spawn_probability == 0.25f32, "wrapped spawn probability mismatch")
+    cf_test_assert(pack.biomes[0].spawners.len() == 1, "expected 1 spawner")
+    cf_test_assert(pack.biomes[0].spawners[0].min_count == 4 && pack.biomes[0].spawners[0].max_count == 4, "constant count provider mismatch")
+    cf_test_assert(pack.biomes[0].spawn_cost("minecraft:sheep").is_some(), "spawn cost missing")
+}
+
+test "provider maps populated for disk rule based rotated random block and noise" {
+    let (pack, resolver) = cf_make_pack_and_resolver()
+    let disk_idx = cf_parse_cfg(
+        "minecraft:test_disk",
+        "{\"type\":\"minecraft:disk\",\"half_height\":1,\"radius\":2,\"target\":{\"type\":\"minecraft:true\"},\"state_provider\":{\"type\":\"minecraft:rule_based\",\"fallback\":\"minecraft:sand\",\"rules\":[{\"if_true\":{\"type\":\"minecraft:true\"},\"then\":\"minecraft:sandstone\"}]}}",
+        mut pack,
+        resolver,
+    )
+    match pack.configured[disk_idx.to_u64()].kind {
+        .Disk(cfg) => cf_test_assert(pack.rule_based_provider_map.lookup(cfg.state_provider_idx).is_some(), "disk rule_based map"),
+        _ => cf_test_assert(false, "expected Disk"),
+    }
+
+    let rot_idx = cf_parse_cfg(
+        "minecraft:test_rot",
+        "{\"type\":\"minecraft:simple_block\",\"to_place\":{\"type\":\"minecraft:rotated_block\",\"state\":\"minecraft:oak_log\",\"direction\":\"east\"}}",
+        mut pack,
+        resolver,
+    )
+    match pack.configured[rot_idx.to_u64()].kind {
+        .SimpleBlock(sp) => cf_test_assert(pack.rotated_provider_map.lookup(sp).is_some(), "rotated map"),
+        _ => cf_test_assert(false, "expected SimpleBlock"),
+    }
+
+    let rnd_idx = cf_parse_cfg(
+        "minecraft:test_rnd",
+        "{\"type\":\"minecraft:simple_block\",\"to_place\":{\"type\":\"minecraft:random_block\",\"blocks\":[\"minecraft:stone\",\"minecraft:dirt\"]}}",
+        mut pack,
+        resolver,
+    )
+    match pack.configured[rnd_idx.to_u64()].kind {
+        .SimpleBlock(sp) => cf_test_assert(pack.random_block_provider_map.lookup(sp).is_some(), "random_block map"),
+        _ => cf_test_assert(false, "expected SimpleBlock"),
+    }
+
+    let noise_idx = cf_parse_cfg(
+        "minecraft:test_noise",
+        "{\"type\":\"minecraft:simple_block\",\"to_place\":{\"type\":\"minecraft:noise_provider\",\"seed\":7,\"scale\":0.1,\"noise\":{\"base_octave\":-3,\"base_amplitude\":1.0,\"octave_count\":2,\"normalize\":true,\"amplitude_modifiers\":[1.0,1.0]},\"states\":[\"minecraft:dandelion\",\"minecraft:poppy\"]}}",
+        mut pack,
+        resolver,
+    )
+    match pack.configured[noise_idx.to_u64()].kind {
+        .SimpleBlock(sp) => cf_test_assert(pack.noise_provider_map.lookup(sp).is_some(), "noise map"),
+        _ => cf_test_assert(false, "expected SimpleBlock"),
+    }
+    cf_test_assert(pack.parse_error_count() == 0, "expected zero parse errors")
+}

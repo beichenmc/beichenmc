@@ -1,0 +1,222 @@
+/// Targeted regression tests for C-SDK-017 (virtual player local collision window)
+/// and C-SDK-016 (human QueryCombatState snapshot parity fields).
+namespace xb_server
+
+priv fn vft_fill_floor(
+    mut wm: xb_world_core.WorldMap,
+    min_x: i32,
+    max_x: i32,
+    y: i32,
+    min_z: i32,
+    max_z: i32,
+    state_id: u32,
+) {
+    let chunk_min_y = (y >> 4) * 16
+    for bz in min_z..=max_z {
+        for bx in min_x..=max_x {
+            let pos = xb_math.BlockPos.new(bx, y, bz)
+            let _ = wm.get_or_generate_void(pos.chunk_pos(), chunk_min_y, 2u64, 0u32)
+            let _ = wm.set_block(pos, state_id)
+        }
+    }
+}
+
+test "virtual bot stays on solid floor across ticks and chunk border (C-SDK-017)" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { xb_net.NetTransport.Loopback(hub_lay), HotLoader.VirtualPlayerMock } {
+        let (ok, srv) = wet_setup_server()
+        assert ok
+        assert srv.hot_plugins.load_plugin("vp1", "sim://vp1.so", srv.tick, srv.play_conns.len()) is .Ok(_)
+        // Place solid stone floor at y = 64 spanning chunk border x = -1..=3, z = -2..=4.
+        vft_fill_floor(mut srv.world, -4, 4, 64, -4, 8, 1u32)
+
+        virtual_apply(mut srv, "vp1", .Spawn {
+            key: "walker",
+            name: "Walker",
+            world: "world",
+            x: -0.5,
+            y: 65.0,
+            z: 0.5,
+            yaw: -90.0f32,
+            pitch: 0.0f32,
+            health: 20.0f32,
+            listed: false,
+        })
+        let .Some(eid) = vp_entity_id_for(srv, "vp1", "walker") else {
+            assert false
+            return
+        }
+        virtual_apply(mut srv, "vp1", .SetInput {
+            key: "walker",
+            forward: 1.0f32,
+            strafe: 0.0f32,
+            jump: false,
+            sprint: true,
+            sneak: false,
+            yaw: -90.0f32,
+            pitch: 0.0f32,
+        })
+        for _ in 0..20u64 {
+            srv.tick += 1u64
+            virtual_tick(mut srv)
+        }
+        if srv.virtual_players.entries.get_view(eid) is .Some(vp) {
+            assert vp.y >= 64.99 && vp.y <= 65.01
+            assert vp.on_ground
+            assert vp.x > 0.0
+        } else {
+            assert false
+        }
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "virtual bot stays on solid floor at negative y (C-SDK-017)" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { xb_net.NetTransport.Loopback(hub_lay), HotLoader.VirtualPlayerMock } {
+        let (ok, srv) = wet_setup_server()
+        assert ok
+        assert srv.hot_plugins.load_plugin("vp1", "sim://vp1.so", srv.tick, srv.play_conns.len()) is .Ok(_)
+        vft_fill_floor(mut srv.world, -4, 4, -64, -4, 4, 1u32)
+
+        virtual_apply(mut srv, "vp1", .Spawn {
+            key: "deep",
+            name: "DeepBot",
+            world: "world",
+            x: 0.5,
+            y: -63.0,
+            z: 0.5,
+            yaw: 0.0f32,
+            pitch: 0.0f32,
+            health: 20.0f32,
+            listed: false,
+        })
+        let .Some(eid) = vp_entity_id_for(srv, "vp1", "deep") else {
+            assert false
+            return
+        }
+        virtual_apply(mut srv, "vp1", .SetInput {
+            key: "deep",
+            forward: 1.0f32,
+            strafe: 0.0f32,
+            jump: false,
+            sprint: false,
+            sneak: false,
+            yaw: 0.0f32,
+            pitch: 0.0f32,
+        })
+        for _ in 0..15u64 {
+            srv.tick += 1u64
+            virtual_tick(mut srv)
+        }
+        if srv.virtual_players.entries.get_view(eid) is .Some(vp) {
+            assert vp.y >= -63.01 && vp.y <= -62.99
+            assert vp.on_ground
+            assert vp.z > 0.5
+        } else {
+            assert false
+        }
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "virtual bot stays on solid floor in managed dimension (C-SDK-017)" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { xb_net.NetTransport.Loopback(hub_lay), HotLoader.VirtualPlayerMock } {
+        let (ok, srv) = wet_setup_server()
+        assert ok
+        assert srv.hot_plugins.load_plugin("vp1", "sim://vp1.so", srv.tick, srv.play_conns.len()) is .Ok(_)
+        assert managed_create(mut srv, "arena_floor", "normal", "flat", 42i64)
+        let .Some(dim_val) = managed_resolve(srv, "arena_floor") else {
+            assert false
+            return
+        }
+        let dim_code = s8_dim_to_u8(dim_val)
+        if srv.stage10.managed.remove(dim_code) is .Some(ml) {
+            vft_fill_floor(mut ml.world, -4, 4, 64, -4, 4, 1u32)
+            srv.stage10.managed.insert(dim_code, move ml)
+        } else {
+            assert false
+            return
+        }
+
+        virtual_apply(mut srv, "vp1", .Spawn {
+            key: "managed_bot",
+            name: "ManagedBot",
+            world: "arena_floor",
+            x: 0.5,
+            y: 65.0,
+            z: 0.5,
+            yaw: 0.0f32,
+            pitch: 0.0f32,
+            health: 20.0f32,
+            listed: false,
+        })
+        let .Some(eid) = vp_entity_id_for(srv, "vp1", "managed_bot") else {
+            assert false
+            return
+        }
+        virtual_apply(mut srv, "vp1", .SetInput {
+            key: "managed_bot",
+            forward: 1.0f32,
+            strafe: 0.0f32,
+            jump: false,
+            sprint: false,
+            sneak: false,
+            yaw: 0.0f32,
+            pitch: 0.0f32,
+        })
+        for _ in 0..15u64 {
+            srv.tick += 1u64
+            virtual_tick(mut srv)
+        }
+        if srv.virtual_players.entries.get_view(eid) is .Some(vp) {
+            assert vp.y >= 64.99 && vp.y <= 65.01
+            assert vp.on_ground
+            assert vp.z > 0.5
+        } else {
+            assert false
+        }
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "human combat state snapshot includes shield, hurt, water, cobweb, and use fields (C-SDK-016)" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), HotLoader.VirtualPlayerMock } {
+        let (ok, srv) = wet_setup_server()
+        assert ok
+        let conn = join_offline_player(mut srv, hub, "DuelHuman")
+        if srv.sessions.remove(conn.raw) is .Some(s) {
+            s.hurt_invuln_ticks = 14u8
+            s.is_using_item = true
+            s.use_item_elapsed = 12i32
+            s.shield_cooldown_ticks = 75u16
+            let (wname, payload) = vp_format_human_combat_state(srv, conn.raw, s)
+            srv.sessions.insert(conn.raw, move s)
+            assert !wname.is_empty()
+            assert payload.contains("is_bot=false;")
+            assert payload.contains("water=false;")
+            assert payload.contains("cobweb=false;")
+            assert payload.contains("hurt=14;")
+            assert payload.contains("atk_str=")
+            assert payload.contains("using=true;")
+            assert payload.contains("use_ticks=12;")
+            assert payload.contains("shield_cd=75;")
+            assert payload.contains("slot=")
+            assert payload.contains("main=")
+            assert payload.contains("off=")
+        } else {
+            assert false
+        }
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}

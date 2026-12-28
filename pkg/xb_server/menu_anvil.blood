@@ -1,0 +1,58 @@
+namespace xb_server
+
+priv fn anvil_used(mut srv: ServerState, pos: xb_math.BlockPos, creative: bool) needs { xb_net.NetTransport } {
+    let state = srv.world.get_block(pos)
+    let name = s6_block_name_for_state(srv, state)
+    let broken = false
+    if !creative && name.ends_with("anvil") && srv.stage8.rng.next_float() < 0.12f32 {
+        let next = if name == "minecraft:anvil" { "minecraft:chipped_anvil" } else { "minecraft:damaged_anvil" }
+        if name == "minecraft:damaged_anvil" {
+            wi_set_block_state(mut srv, pos, srv.stage6.blocks.ids.air)
+            broken = true
+        } else if srv.block_registry is .Some(reg) && reg.default_state_id(next) is .Some(id) {
+            let facing = s6_prop_value(srv, state, "facing") ?? "north"
+            let result = s6_state_with_prop(srv, id, "facing", facing) ?? id
+            wi_set_block_state(mut srv, pos, result)
+        }
+    }
+    broadcast_level_event(mut srv, if broken { 1029 } else { 1030 }, pos, 0, false, .None)
+}
+
+priv fn anvil_input_levels(an: xb_menu.AnvilSession, key: str, book_left: bool, book_right: bool) -> u32 {
+    let left = std.num.clamp(xb_menu.level_of(an.left, key), 0, 255).to_u32()
+    let right = std.num.clamp(xb_menu.level_of(an.right, key), 0, 255).to_u32()
+    let applied = std.num.max(if book_left { 0u32 } else { left }, if book_right { 0u32 } else { right })
+    std.num.max(left, right) | (applied << 8u32)
+}
+
+priv fn anvil_rename_result_checked(
+    mut srv: ServerState,
+    conn_raw: u64,
+    name: str,
+    trusted_plugin: bool,
+) needs { xb_net.NetTransport, xb_plugins.HotLoader } {
+    let safe_name = anvil_safe_rename_str(name, trusted_plugin)
+    let .Some(s) = srv.sessions.remove(conn_raw) else { return }
+    let actions: Vec<xb_api.PluginAction> = []
+    if s.last_anvil_rename != safe_name {
+        s.last_anvil_rename = safe_name.clone()
+        if s.open_container_kind == OPEN_CONT_ANVIL && srv.anvils.remove(conn_raw) is .Some(an) {
+            wi_recompute_anvil(mut an, srv, safe_name, s.vitals.gamemode == .Creative)
+            dispatch_plugin_anvil_result(mut srv, s, mut an, mut actions)
+            anvil_apply_result_custom_name(mut an.result, safe_name)
+            srv.anvils.insert(conn_raw, move an)
+            let _ = wi_send_open_content(mut srv, mut s)
+            wi_send_anvil_data_conn(mut srv, conn_raw, s.conn_id, s.open_container_id)
+        }
+    }
+    srv.sessions.insert(conn_raw, move s)
+    if !actions.is_empty() { apply_plugin_actions(mut srv, actions.view_of()) }
+}
+
+priv fn anvil_rename_result(
+    mut srv: ServerState,
+    conn_raw: u64,
+    name: str,
+) needs { xb_net.NetTransport, xb_plugins.HotLoader } {
+    anvil_rename_result_checked(mut srv, conn_raw, name, false)
+}

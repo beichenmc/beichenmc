@@ -1,0 +1,102 @@
+namespace xb_pregen
+
+test "pregen_entity encodes exact id, Pos doubles, and optional loot fields" {
+    let cart = xb_world_core.pregen_entity(
+        "minecraft:chest_minecart",
+        85.5,
+        -12.5,
+        4.5,
+        "minecraft:chests/abandoned_mineshaft",
+        987654321i64,
+    )
+    assert cart.get_str("id") == .Some("minecraft:chest_minecart")
+    assert cart.get_str("LootTable") == .Some("minecraft:chests/abandoned_mineshaft")
+    assert cart.get_long("LootTableSeed") == .Some(987654321i64)
+    let .Some(pos_list) = cart.get_list("Pos") else { assert false; return }
+    assert pos_list.len() == 3u64
+    let .Some(xb_nbt.NbtTag.Double(px)) = pos_list.get_view(0u64) else { assert false; return }
+    let .Some(xb_nbt.NbtTag.Double(py)) = pos_list.get_view(1u64) else { assert false; return }
+    let .Some(xb_nbt.NbtTag.Double(pz)) = pos_list.get_view(2u64) else { assert false; return }
+    assert px == 85.5
+    assert py == -12.5
+    assert pz == 4.5
+
+    let plain = xb_world_core.pregen_entity("minecraft:drowned", 1.5, 50.0, -2.5, "", 0i64)
+    assert plain.get_str("id") == .Some("minecraft:drowned")
+    assert plain.get_str("LootTable") is .None
+    assert plain.get_long("LootTableSeed") is .None
+}
+
+test "entity_regions round-trips entities/*.mca and skips empty or duplicate chunks" {
+    provide { std.sys.MemFs } {
+        let store = xb_anvil.AnvilWorldStore.open("/ent_world") catch {
+            _ => { assert false; return }
+        }
+        let options = xb_anvil.RegionOptions {
+            default_codec: xb_anvil.CODEC_ZLIB,
+            external_threshold_bytes: xb_anvil.MAX_INLINE_PAYLOAD_BYTES,
+            zlib_level: 1u8,
+        }
+
+        // Empty chunk list must not write any region file.
+        let empty_slots: Vec<Option<xb_world_core.ChunkColumn>> = []
+        let empty_col = xb_world_core.ChunkColumn.empty(xb_math.ChunkPos.new(0, 0), -64, 24u64, 0u32)
+        empty_slots.push(.Some(move empty_col))
+        let none_entries = collect_entity_region_entries_from_slots(empty_slots.view_of())
+        assert none_entries.is_empty()
+        let wrote_empty = save_entity_region_entries(store.entities_dir, none_entries.view_of(), options, 0u32) catch {
+            _ => { assert false; return }
+        }
+        assert wrote_empty == 0u64
+        let has_r0 = std.sys.Fs.exists(std.path.join(store.entities_dir, "r.0.0.mca")) catch {
+            _ => { assert false; return }
+        }
+        assert !has_r0
+
+        // Duplicate chunk slot is deduplicated; non-empty chunk persists DataVersion, Position, Entities.
+        let p = xb_math.ChunkPos.new(5, 0)
+        let c1 = xb_world_core.ChunkColumn.empty(p, -64, 24u64, 0u32)
+        c1.pregen_entities.push(xb_world_core.pregen_entity(
+            "minecraft:chest_minecart",
+            85.5,
+            -20.5,
+            4.5,
+            "minecraft:chests/abandoned_mineshaft",
+            42i64,
+        ))
+        let c_dup = xb_world_core.ChunkColumn.empty(p, -64, 24u64, 0u32)
+        c_dup.pregen_entities.push(xb_world_core.pregen_entity(
+            "minecraft:chest_minecart",
+            86.5,
+            -20.5,
+            4.5,
+            "minecraft:chests/abandoned_mineshaft",
+            99i64,
+        ))
+        let slots: Vec<Option<xb_world_core.ChunkColumn>> = []
+        slots.push(.Some(move c1))
+        slots.push(.Some(move c_dup))
+        let entries = collect_entity_region_entries_from_slots(slots.view_of())
+        assert entries.len() == 1u64
+        let wrote = save_entity_region_entries(store.entities_dir, entries.view_of(), options, 0u32) catch {
+            _ => { assert false; return }
+        }
+        assert wrote == 1u64
+
+        let loaded_opt = store.load_entity_chunk(p) catch {
+            _ => { assert false; return }
+        }
+        let .Some(root) = loaded_opt else { assert false; return }
+        assert root.get_int("DataVersion") == .Some(xb_anvil.MC_26_4_DATA_VERSION)
+        let .Some(pos_arr) = root.get_int_array("Position") else { assert false; return }
+        assert pos_arr.len() == 2u64
+        assert pos_arr[0] == 5
+        assert pos_arr[1] == 0
+        let .Some(ents) = root.get_list("Entities") else { assert false; return }
+        assert ents.len() == 1u64
+        let .Some(ent) = ents.get_compound(0u64) else { assert false; return }
+        assert ent.get_str("id") == .Some("minecraft:chest_minecart")
+        assert ent.get_str("LootTable") == .Some("minecraft:chests/abandoned_mineshaft")
+        assert ent.get_long("LootTableSeed") == .Some(42i64)
+    }
+}

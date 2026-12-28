@@ -1,0 +1,416 @@
+/// Observations are requested and owned by the guest. The tick thread borrows
+/// their buffers only between callbacks, never during a world mutation.
+namespace xb_server
+
+pub fn sample_server_clocks(mut srv: ServerState) needs { std.sys.Clock } {
+    srv.unix_millis = std.time.wall_ns() / 1_000_000i64
+    if !srv.hot_plugins.is_empty() {
+        prepare_plugin_inputs(mut srv, (std.sys.Clock.now() / 1_000_000u64).to_i64())
+    }
+}
+
+priv fn prepare_plugin_inputs(mut srv: ServerState, monotonic_ms: i64) {
+    let batch = xb_api.GameplayObservations.new()
+    let listening = false
+    let watching_damage = false
+    for i in 0u64..srv.hot_plugins.observer_slots() {
+        if !srv.hot_plugins.exchange_observations(i, monotonic_ms, mut batch) { continue }
+        let has_samples = !batch.players.is_empty() || !batch.blocks.is_empty() || !batch.entities.is_empty()
+        if !batch.players.is_empty() || !batch.entities.is_empty() { listening = true }
+        if batch.observe_damage { watching_damage = true }
+        if has_samples {
+            sample_plugin_observations(srv, mut batch)
+        }
+        let _ = srv.hot_plugins.exchange_observations(i, monotonic_ms, mut batch)
+    }
+    srv.hot_plugins.observing_commits = listening
+    srv.hot_plugins.observing_damage = watching_damage
+}
+
+priv fn plugin_damage_committed(
+    mut srv: ServerState,
+    victim_id: u64,
+    attacker_id: u64,
+    cause: str,
+    melee: bool,
+    final_amount: f32,
+    absorbed: f32,
+) {
+    if !srv.hot_plugins.observing_damage || victim_id == 0u64 {
+        return
+    }
+    let hp_loss = if final_amount > 0.0f32 { final_amount } else { 0.0f32 }
+    let abs_loss = if absorbed > 0.0f32 { absorbed } else { 0.0f32 }
+    if hp_loss <= 0.0f32 && abs_loss <= 0.0f32 {
+        return
+    }
+    let target_id = if attacker_id != 0u64 && attacker_id != victim_id {
+        attacker_id
+    } else {
+        0u64
+    }
+    let event = xb_plugins.CommittedEvent {
+        kind: xb_api.HOT_EVENT_PLAYER_DAMAGE_COMMITTED,
+        world_name: canonical_player_world_for_srv_dim(srv, stage10_player_dim(srv.stage10, victim_id)),
+        entity_id: 0u64,
+        text: xb_api.own_str(cause),
+        count: if melee { 1i64 } else { 0i64 },
+        target_id,
+        amount: hp_loss.to_f64(),
+        damage_absorbed: abs_loss,
+    }
+    srv.pending_plugin_events.push(.Committed { actor: victim_id, event: move event })
+}
+
+priv fn queue_plugin_damage_allowed(
+    mut srv: ServerState,
+    victim_id: u64,
+    attacker_id: u64,
+    cause: str,
+    direct_kind: str,
+    direct_eid: i32,
+    melee: bool,
+    blocked_by_shield: bool,
+    fatal: bool,
+    final_health_loss: f32,
+    absorbed: f32,
+    post_hit_hp: f32,
+) {
+    if !srv.hot_plugins.observing_damage || victim_id == 0u64 {
+        return
+    }
+    let hp_loss = if final_health_loss > 0.0f32 { final_health_loss } else { 0.0f32 }
+    let abs_loss = if absorbed > 0.0f32 { absorbed } else { 0.0f32 }
+    let target_id = if attacker_id != 0u64 && attacker_id != victim_id {
+        attacker_id
+    } else {
+        0u64
+    }
+    let flags: i64 = (if melee { 1i64 } else { 0i64 })
+        | (if blocked_by_shield { 2i64 } else { 0i64 })
+        | (if fatal { 4i64 } else { 0i64 })
+    let entity_id_u64 = if direct_eid >= 0 { direct_eid.cast_unsigned().to_u64() } else { 0u64 }
+    let event = xb_plugins.CommittedEvent {
+        kind: xb_api.HOT_EVENT_PLAYER_DAMAGE_ALLOWED,
+        world_name: canonical_player_world_for_srv_dim(srv, stage10_player_dim(srv.stage10, victim_id)),
+        entity_id: entity_id_u64,
+        entity_kind: xb_api.own_str(direct_kind),
+        text: xb_api.own_str(cause),
+        count: flags,
+        target_id,
+        amount: hp_loss.to_f64(),
+        damage_absorbed: abs_loss,
+        post_hit_hp: if std.f32.is_finite(post_hit_hp) { post_hit_hp } else { 0.0f32 },
+    }
+    srv.pending_plugin_events.push(.Committed { actor: victim_id, event: move event })
+}
+
+priv fn queue_plugin_projectile_hit(
+    mut srv: ServerState,
+    shooter_conn: u64,
+    dim: u8,
+    proj_eid: i32,
+    proj_kind: str,
+    hit_player_conn: u64,
+    hit_player_name: str,
+    hit_entity_eid: i32,
+    hit_entity_kind: str,
+    x: f64,
+    y: f64,
+    z: f64,
+) {
+    if !srv.hot_plugins.observing_commits && !srv.hot_plugins.observing_damage {
+        return
+    }
+    let proj_eid_u64 = if proj_eid >= 0 { proj_eid.cast_unsigned().to_u64() } else { 0u64 }
+    let raw_shooter_eid: i32 = if shooter_conn != 0u64 {
+        match srv.sessions.get_view(shooter_conn) {
+            .Some(ss) => ss.entity_id,
+            .None => s8_extra_meta_owner_eid(srv, proj_eid),
+        }
+    } else {
+        s8_extra_meta_owner_eid(srv, proj_eid)
+    }
+    let shooter_eid: i32 = if raw_shooter_eid > 0i32 { raw_shooter_eid } else { 0i32 }
+    let event = xb_plugins.CommittedEvent {
+        kind: xb_api.HOT_EVENT_PROJECTILE_HIT,
+        world_name: canonical_player_world_for_srv_dim(srv, dim_of_code(dim)),
+        entity_id: proj_eid_u64,
+        entity_kind: xb_api.own_str(proj_kind),
+        tags: xb_api.own_str(hit_entity_kind),
+        count: hit_entity_eid.to_i64(),
+        target_id: hit_player_conn,
+        target_name: xb_api.own_str(hit_player_name),
+        x,
+        y,
+        z,
+        projectile_shooter: shooter_eid,
+        projectile_target: hit_entity_eid,
+        event_entity: proj_eid,
+    }
+    srv.pending_plugin_events.push(.Committed { actor: shooter_conn, event: move event })
+}
+
+priv fn queue_plugin_item_consume_committed(
+    mut srv: ServerState,
+    conn_raw: u64,
+    dim: u8,
+    slot: u64,
+    item_id: u32,
+    item_name: str,
+    custom_item_id: str,
+) {
+    if !srv.hot_plugins.observing_commits {
+        return
+    }
+    let event = xb_plugins.CommittedEvent {
+        kind: xb_api.HOT_EVENT_ITEM_CONSUME_COMMITTED,
+        world_name: canonical_player_world_for_srv_dim(srv, dim_of_code(dim)),
+        entity_id: slot,
+        target_id: item_id.to_u64(),
+        text: xb_api.own_str(item_name),
+        custom_item_id: xb_api.own_str(custom_item_id),
+        count: 1i64,
+    }
+    srv.pending_plugin_events.push(.Committed { actor: conn_raw, event: move event })
+}
+
+priv fn queue_plugin_item_pickup(
+    mut srv: ServerState, conn_raw: u64, dim: u8, entity_id: u32, item_id: i32, count: i32,
+) {
+    let event = xb_plugins.CommittedEvent {
+        kind: xb_api.HOT_EVENT_ITEM_PICKUP,
+        world_name: canonical_player_world_for_srv_dim(srv, dim_of_code(dim)),
+        entity_id: entity_id.to_u64(), text: item_name_by_id(srv, item_id.cast_unsigned()), count: count.to_i64(),
+    }
+    srv.pending_plugin_events.push(.Committed { actor: conn_raw, event: move event })
+}
+
+priv fn queue_plugin_trade_complete(
+    mut srv: ServerState, conn_raw: u64, dim: u8, entity_id: u32, entity_kind: str,
+    item_id: i32, count: i32,
+) {
+    let event = xb_plugins.CommittedEvent {
+        kind: xb_api.HOT_EVENT_TRADE_COMPLETE,
+        world_name: canonical_player_world_for_srv_dim(srv, dim_of_code(dim)),
+        entity_id: entity_id.to_u64(), entity_kind: xb_api.own_str(entity_kind),
+        text: item_name_by_id(srv, item_id.cast_unsigned()), count: count.to_i64(),
+    }
+    srv.pending_plugin_events.push(.Committed { actor: conn_raw, event: move event })
+}
+
+priv fn queue_plugin_mob_death(
+    mut srv: ServerState, conn_raw: u64, dim: u8, entity_id: u32, entity_kind: str,
+    x: f64, y: f64, z: f64,
+) {
+    // Snapshot the victim before entity cleanup; the credited player may
+    // already be disconnected or in a different world when the queue drains.
+    let tags = std.bytes.Bytes.new()
+    if srv.stage7.entity_tags.get_view(entity_id.cast_signed()) is .Some(set) {
+        for tag in set.items_view() {
+            if tag.contains(",") { continue }
+            if tags.len() > 0u64 { tags.push_byte(44u8) }
+            tags.push_str(tag)
+        }
+    }
+    let event = xb_plugins.CommittedEvent {
+        kind: xb_api.HOT_EVENT_MOB_DEATH,
+        world_name: canonical_player_world_for_srv_dim(srv, dim_of_code(dim)),
+        entity_id: entity_id.to_u64(), entity_kind: xb_api.own_str(entity_kind),
+        tags: tags.into_str_lossy(), x, y, z,
+    }
+    srv.pending_plugin_events.push(.Committed { actor: conn_raw, event: move event })
+}
+
+priv fn snapshot_entity_tags_csv(srv: ServerState, entity_id: u32) -> str {
+    let tags = std.bytes.Bytes.new()
+    if srv.stage7.entity_tags.get_view(entity_id.cast_signed()) is .Some(set) {
+        for tag in set.items_view() {
+            if tag.contains(",") { continue }
+            if tags.len() > 0u64 { tags.push_byte(44u8) }
+            tags.push_str(tag)
+        }
+    }
+    tags.into_str_lossy()
+}
+
+priv fn queue_plugin_trap_armed(
+    mut srv: ServerState,
+    dim: u8,
+    root_eid: u32,
+    x: f64,
+    y: f64,
+    z: f64,
+    trap_time: i32,
+) {
+    let event = xb_plugins.CommittedEvent {
+        kind: xb_api.HOT_EVENT_TRAP_ARMED,
+        world_name: canonical_player_world_for_srv_dim(srv, dim_of_code(dim)),
+        entity_id: root_eid.to_u64(),
+        entity_kind: xb_api.own_str("minecraft:skeleton_horse"),
+        count: trap_time.to_i64(),
+        tags: snapshot_entity_tags_csv(srv, root_eid),
+        x,
+        y,
+        z,
+    }
+    srv.pending_plugin_events.push(.Committed { actor: 0u64, event: move event })
+}
+
+priv fn queue_plugin_trap_sprung(
+    mut srv: ServerState,
+    dim: u8,
+    root_eid: u32,
+    root_tags: str,
+    pairs_csv: str,
+    descendant_count: i64,
+    x: f64,
+    y: f64,
+    z: f64,
+) {
+    let event = xb_plugins.CommittedEvent {
+        kind: xb_api.HOT_EVENT_TRAP_SPRUNG,
+        world_name: canonical_player_world_for_srv_dim(srv, dim_of_code(dim)),
+        entity_id: root_eid.to_u64(),
+        entity_kind: xb_api.own_str("minecraft:skeleton_horse"),
+        text: xb_api.own_str(pairs_csv),
+        count: descendant_count,
+        tags: xb_api.own_str(root_tags),
+        x,
+        y,
+        z,
+    }
+    srv.pending_plugin_events.push(.Committed { actor: 0u64, event: move event })
+}
+
+priv fn queue_plugin_chunk_stage_receipt(
+    mut srv: ServerState,
+    world_key: str,
+    ticket_id: str,
+    pos: xb_math.ChunkPos,
+    status: xb_world_sim.ChunkStageStatus,
+    detail: str,
+) {
+    let event = xb_plugins.CommittedEvent {
+        kind: xb_api.HOT_EVENT_CHUNK_STAGE_RECEIPT,
+        world_name: xb_api.own_str(world_key),
+        entity_id: 0u64,
+        text: xb_api.own_str(detail),
+        count: status.code(),
+        tags: xb_api.own_str(ticket_id),
+        x: pos.x.to_f64(),
+        y: 0.0,
+        z: pos.z.to_f64(),
+    }
+    srv.pending_plugin_events.push(.Committed { actor: 0u64, event: move event })
+}
+
+priv fn queue_plugin_surface_resolved(
+    mut srv: ServerState,
+    world_key: str,
+    ticket_id: str,
+    x: f64,
+    y: f64,
+    z: f64,
+    border_half: f64,
+    status_code: i64,
+    detail: str,
+) {
+    let event = xb_plugins.CommittedEvent {
+        kind: xb_api.HOT_EVENT_SURFACE_RESOLVED,
+        world_name: xb_api.own_str(world_key),
+        entity_id: 0u64,
+        text: xb_api.own_str(detail),
+        count: status_code,
+        tags: xb_api.own_str(ticket_id),
+        x,
+        y,
+        z,
+        amount: border_half,
+    }
+    srv.pending_plugin_events.push(.Committed { actor: 0u64, event: move event })
+}
+
+priv fn queue_plugin_trap_lineage_cleaned(
+    mut srv: ServerState,
+    world_key: str,
+    ticket_id: str,
+    root_eid: u32,
+    removed: u64,
+    detail: str,
+) {
+    let event = xb_plugins.CommittedEvent {
+        kind: xb_api.HOT_EVENT_TRAP_LINEAGE_CLEANED,
+        world_name: xb_api.own_str(world_key),
+        entity_id: root_eid.to_u64(),
+        text: xb_api.own_str(detail),
+        count: removed.to_i64(),
+        tags: xb_api.own_str(ticket_id),
+    }
+    srv.pending_plugin_events.push(.Committed { actor: 0u64, event: move event })
+}
+
+priv fn dispatch_plugin_commit(
+    mut srv: ServerState, actor: u64, event: xb_plugins.CommittedEvent,
+) needs { xb_net.NetTransport, xb_plugins.HotLoader } {
+    let is_damage = event.kind == xb_api.HOT_EVENT_PLAYER_DAMAGE_COMMITTED
+    let is_allowed = event.kind == xb_api.HOT_EVENT_PLAYER_DAMAGE_ALLOWED
+    let is_proj_hit = event.kind == xb_api.HOT_EVENT_PROJECTILE_HIT
+    let is_proj_launch = event.kind == xb_api.HOT_EVENT_PROJECTILE_LAUNCH
+    let is_entity_removed = event.kind == xb_api.HOT_EVENT_ENTITY_REMOVED
+    let is_unconditional_receipt = event.kind == xb_api.HOT_EVENT_TRAP_ARMED
+        || event.kind == xb_api.HOT_EVENT_TRAP_SPRUNG
+        || event.kind == xb_api.HOT_EVENT_CHUNK_STAGE_RECEIPT
+        || event.kind == xb_api.HOT_EVENT_SURFACE_RESOLVED
+        || event.kind == xb_api.HOT_EVENT_TRAP_LINEAGE_CLEANED
+    if is_unconditional_receipt {
+        if srv.hot_plugins.is_empty() { return }
+    } else if is_damage || is_allowed {
+        if !srv.hot_plugins.observing_damage { return }
+    } else if is_proj_hit || is_proj_launch || is_entity_removed {
+        if !srv.hot_plugins.observing_commits && !srv.hot_plugins.observing_damage { return }
+    } else if !srv.hot_plugins.observing_commits {
+        return
+    }
+    let meta = xb_plugins.HotActorMeta.empty()
+    meta.actor_id = actor
+    if actor != 0u64 && srv.sessions.get_view(actor) is .Some(s) {
+        meta.actor_name = s.name.clone()
+        meta.actor_uuid = s.uuid.to_dashed_str()
+        meta.actor_health = s.vitals.health
+        meta.actor_op_level = ac_op_level(srv, s)
+        meta.actor_gamemode = s.vitals.gamemode.to_wire_u8()
+        meta.pos_x = s.x
+        meta.pos_y = s.y
+        meta.pos_z = s.z
+    }
+    let actions = take_actions_buf(mut srv)
+    if is_damage || is_allowed {
+        let (target_id, target_name) = if event.target_id != 0u64 && event.target_id != actor {
+            let name = match srv.sessions.get_view(event.target_id) {
+                .Some(ts) => ts.name.clone(),
+                .None => "",
+            }
+            (event.target_id, move name)
+        } else {
+            (0u64, "")
+        }
+        let dmg_ev = xb_plugins.CommittedEvent {
+            kind: event.kind,
+            world_name: event.world_name.clone(),
+            entity_id: event.entity_id,
+            entity_kind: event.entity_kind.clone(),
+            text: event.text.clone(),
+            count: event.count,
+            target_id,
+            target_name: move target_name,
+            amount: event.amount,
+            damage_absorbed: event.damage_absorbed,
+            post_hit_hp: event.post_hit_hp,
+        }
+        srv.hot_plugins.dispatch_committed_event(srv.tick, srv.play_conns.len(), meta, dmg_ev, mut actions)
+    } else {
+        srv.hot_plugins.dispatch_committed_event(srv.tick, srv.play_conns.len(), meta, event, mut actions)
+    }
+    apply_and_restore_actions(mut srv, move actions)
+}

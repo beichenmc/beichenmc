@@ -1,0 +1,122 @@
+/// The world-edit queue owns capability checks and receipts. Resolve the
+/// connection again at execution time, before consuming the live loot stream.
+namespace xb_server
+
+priv fn rpl_resolve_live_target(srv: ServerState, target: u64) -> Result<xb_survival.SurvivalDim, str> {
+    if target == 0u64 {
+        return .Err("invalid target player")
+    }
+    if !srv.play_conns.contains(target) {
+        return .Err("target player is not online")
+    }
+    let .Some(s) = srv.sessions.get_view(target) else {
+        return .Err("target player is not online")
+    }
+    if s.conn_id.raw != target || !(s.phase is .Play) {
+        return .Err("target connection mismatch")
+    }
+    if s.vitals.dead {
+        return .Err("target player is dead")
+    }
+    if s.vitals.gamemode == .Spectator {
+        return .Err("target player is in spectator mode")
+    }
+    .Ok(stage10_player_dim(srv.stage10, target))
+}
+
+priv fn rpl_roll_stacks(
+    mut srv: ServerState,
+    table_id: str,
+    rolls: u32,
+) -> Vec<xb_menu.ItemStack> {
+    let items_opt: Option<view xb_data.ItemRegistry> = match srv.item_registry {
+        .Some(reg) => .Some(reg),
+        .None => .None,
+    }
+    let ctx = xb_loot.LootContext.default()
+    let rolled: Vec<xb_menu.ItemStack> = []
+    for _ in 0u32..rolls {
+        xb_loot.roll_loot(
+            srv.stage7.loot_reg,
+            table_id,
+            ctx,
+            items_opt,
+            mut srv.stage8.loot_rng,
+            mut rolled,
+        )
+    }
+    rolled
+}
+
+priv fn rpl_exec_in_dim(
+    mut srv: ServerState,
+    target: u64,
+    table_id: str,
+    rolls: u32,
+) -> Result<u64, str> needs { xb_net.NetTransport } {
+    if srv.stage7.loot_reg.get_view(table_id).is_none() {
+        return .Err("unknown loot table '$table_id'")
+    }
+    let rolled = rpl_roll_stacks(mut srv, table_id, rolls)
+    if rolled.is_empty() {
+        return .Ok(0u64)
+    }
+    let .Some(s) = srv.sessions.remove(target) else {
+        return .Err("target player is not online")
+    }
+    let eq_before = capture_player_equipment_if_observed(srv, s)
+    let inv_changed = false
+    let delivered: u64 = 0u64
+    for stack in move rolled {
+        if xb_menu.is_empty(stack) {
+            continue
+        }
+        let stack_count = stack.count.to_u64()
+        let overflow = xb_menu.give_item(mut s.inventory, move stack)
+        let overflow_count = if xb_menu.is_empty(overflow) { 0u64 } else { overflow.count.to_u64() }
+        if overflow_count < stack_count {
+            inv_changed = true
+            delivered += stack_count - overflow_count
+        }
+        if overflow_count > 0u64 && throw_item(mut srv, s, move overflow) >= 0 {
+            delivered += overflow_count
+        }
+    }
+    if inv_changed {
+        let _ = xb_menu.bump_state(mut s.inventory)
+        let _ = send_container_content(mut srv, s.conn_id, s.inventory)
+        broadcast_player_equipment_diff_snap(mut srv, s, eq_before.view_of())
+        sync_session_to_entity_table(mut srv, s)
+    }
+    srv.sessions.insert(target, move s)
+    if inv_changed {
+        refresh_plugin_actor_if_loaded(mut srv, target)
+    }
+    .Ok(delivered)
+}
+
+priv fn dispatch_roll_player_loot_action(
+    mut srv: ServerState,
+    owner: str,
+    request: u64,
+    target: u64,
+    table: str,
+    rolls: u32,
+) -> Result<u64, str> needs { std.sys.Fs, xb_net.NetTransport } {
+    let _ = owner
+    let _ = request
+    if rolls < 1u32 || rolls > WORLD_EDIT_MAX_PLAYER_LOOT_ROLLS {
+        return .Err("rolls must be in 1..$WORLD_EDIT_MAX_PLAYER_LOOT_ROLLS")
+    }
+    let table_id = table.trim()
+    if table_id.is_empty() {
+        return .Err("empty loot table")
+    }
+    let dim = rpl_resolve_live_target(srv, target)?
+    let .Some(dim_tok) = exec_enter_dim(mut srv, dim) else {
+        return .Err("target dimension is unavailable")
+    }
+    let res = rpl_exec_in_dim(mut srv, target, table_id, rolls)
+    exec_leave_dim(mut srv, dim_tok)
+    res
+}

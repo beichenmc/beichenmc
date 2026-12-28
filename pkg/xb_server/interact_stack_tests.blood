@@ -1,0 +1,364 @@
+/// Dispatch regression tests for `dispatch_plugin_block_interact` (`PLAYER_INTERACT`
+/// authoritative hand stack encoding, full signed-book NBT components, selected_slot /
+/// names / coords preservation, health preservation, veto/cancel, and detached sessions).
+namespace xb_server
+
+priv struct InteractMockState {
+    calls: u64 = 0u64,
+    cancel: bool = false,
+    cancel_reason: str = "",
+    last_kind: u32 = 0u32,
+    last_actor_id: u64 = 0u64,
+    last_health: f32 = 0.0f32,
+    last_stack: str = "",
+    last_hand: i32 = -1i32,
+    last_held_custom_id: str = "",
+    last_text: str = "",
+    last_channel: str = "",
+    last_int: i64 = 0i64,
+    last_bx: i32 = 0i32,
+    last_by: i32 = 0i32,
+    last_bz: i32 = 0i32,
+    last_state_id: u32 = 0u32,
+    observed_after_clear_stack: str = "",
+    observed_after_clear_hand: i32 = -1i32,
+}
+
+priv fn InteractMockState.new() -> InteractMockState {
+    InteractMockState {
+        calls: 0u64,
+        cancel: false,
+        cancel_reason: "",
+        last_kind: 0u32,
+        last_actor_id: 0u64,
+        last_health: 0.0f32,
+        last_stack: "",
+        last_hand: -1i32,
+        last_held_custom_id: "",
+        last_text: "",
+        last_channel: "",
+        last_int: 0i64,
+        last_bx: 0i32,
+        last_by: 0i32,
+        last_bz: 0i32,
+        last_state_id: 0u32,
+        observed_after_clear_stack: "",
+        observed_after_clear_hand: -1i32,
+    }
+}
+
+priv layer HotLoader.InteractMock(
+    st: std.sync.Shared<std.sync.Mutex<InteractMockState>>,
+): xb_plugins.HotLoader {
+    fn open(path: str) -> u64 {
+        if path == "/mock/interact_probe.so" { 6101u64 } else { 0u64 }
+    }
+    fn abi_version(lib: u64) -> u32 {
+        if lib == 6101u64 { xb_api.HOT_ABI_VERSION } else { 0u32 }
+    }
+    fn resolve_on_event(lib: u64) -> u64 { lib }
+    fn invoke_on_event(fn_ptr: u64, ctx_handle: u64) -> i32 {
+        if fn_ptr != 6101u64 { return xb_api.HOT_RET_ALLOW }
+        let ev = std.hot.with_box<xb_api.HotPluginContext, u32>(ctx_handle) { ctx => ctx.event_kind }
+        if ev == xb_api.HOT_EVENT_LOAD || ev == xb_api.HOT_EVENT_UNLOAD {
+            return xb_api.HOT_RET_ALLOW
+        }
+        let (should_cancel, reason) = std.hot.with_box<xb_api.HotPluginContext, (bool, str)>(ctx_handle) { ctx =>
+            std.sync.Shared.with_mutex(st) { mut s =>
+                s.calls += 1u64
+                s.last_kind = ctx.event_kind
+                s.last_actor_id = ctx.actor_id
+                s.last_health = ctx.actor_health
+                s.last_stack = xb_api.own_str(ctx.event_stack)
+                s.last_hand = ctx.event_hand
+                s.last_held_custom_id = xb_api.own_str(ctx.held_custom_id)
+                s.last_text = xb_api.own_str(ctx.text_arg)
+                s.last_channel = xb_api.own_str(ctx.channel)
+                s.last_int = ctx.int_arg
+                s.last_bx = ctx.block_x
+                s.last_by = ctx.block_y
+                s.last_bz = ctx.block_z
+                s.last_state_id = ctx.block_state_id
+                (s.cancel, xb_api.own_str(s.cancel_reason))
+            }
+        }
+        if should_cancel {
+            std.hot.with_box_mut<xb_api.HotPluginContext, ()>(ctx_handle) { mut ctx =>
+                ctx.cancel_event = true
+                ctx.cancel_reason = xb_api.own_str(reason)
+            }
+            return xb_api.HOT_RET_CANCEL
+        }
+        xb_api.HOT_RET_ALLOW
+    }
+    fn invoke_unguarded(_fn_ptr: u64, _ctx_handle: u64) -> i32 { xb_api.HOT_RET_ALLOW }
+    fn close(_lib: u64) -> i32 { 0i32 }
+    fn last_error() -> str { "interact_mock_fault" }
+}
+
+priv fn interact_test_item_rec(id: u32, name: str, max_stack: u8) -> xb_data.ItemRecord {
+    xb_data.ItemRecord {
+        id,
+        name: xb_api.own_str(name),
+        max_stack_size: max_stack,
+        block_id: .None,
+        components: "",
+    }
+}
+
+priv fn interact_test_attach_items(mut srv: ServerState) {
+    let items: Vec<xb_data.ItemRecord> = [
+        interact_test_item_rec(0u32, "minecraft:air", 64u8),
+        interact_test_item_rec(1u32, "minecraft:stone", 64u8),
+        interact_test_item_rec(2u32, "minecraft:writable_book", 1u8),
+        interact_test_item_rec(3u32, "minecraft:written_book", 1u8),
+    ]
+    let by_name: Map<str, u32> = Map.new()
+    for i in 0u64..items.len() {
+        by_name.insert(xb_api.own_str(items[i].name), items[i].id)
+    }
+    srv.item_registry = .Some(xb_data.ItemRegistry { items, by_name })
+}
+
+priv fn interact_make_signed_book(item_id: u32, title: str, author: str, page_text: str) -> xb_menu.ItemStack {
+    let book = xb_menu.ItemStack.new(item_id, 1u8, 1u8)
+    let wbc = xb_nbt.NbtCompound.new()
+    let title_c = xb_nbt.NbtCompound.new()
+    title_c.put_str("raw", xb_api.own_str(title))
+    wbc.put_compound("title", move title_c)
+    wbc.put_str("author", xb_api.own_str(author))
+    wbc.put_int("generation", 0i32)
+    wbc.put_bool("resolved", true)
+    let pages = xb_nbt.NbtList.with_capacity(1u64)
+    let page_c = xb_nbt.NbtCompound.new()
+    page_c.put_str("raw", xb_api.own_str(page_text))
+    pages.push(.Compound(move page_c))
+    wbc.put_list("pages", move pages)
+    book.components.put_compound("minecraft:written_book_content", move wbc)
+    book
+}
+
+priv fn interact_make_writable_book(item_id: u32, page_text: str) -> xb_menu.ItemStack {
+    let book = xb_menu.ItemStack.new(item_id, 1u8, 1u8)
+    let wc = xb_nbt.NbtCompound.new()
+    let pages = xb_nbt.NbtList.with_capacity(1u64)
+    let page_c = xb_nbt.NbtCompound.new()
+    page_c.put_str("raw", xb_api.own_str(page_text))
+    pages.push(.Compound(move page_c))
+    wc.put_list("pages", move pages)
+    book.components.put_compound("minecraft:writable_book_content", move wc)
+    book
+}
+
+test "dispatch_plugin_block_interact encodes both hands, signed book, empty hand, veto, and detached session" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let net_lay = hub.share()
+    let mock = std.sync.Shared.new_mutex(InteractMockState.new())
+    let mock_lay = mock.share()
+    provide { HotLoader.InteractMock(mock_lay), xb_net.NetTransport.Loopback(net_lay) } {
+        let (ok, srv) = ip_test_server()
+        assert ok
+        interact_test_attach_items(mut srv)
+        let player = ip_test_attach_player(mut srv, hub, "127.0.0.1:44201", "InteractTester", 21)
+        assert srv.hot_plugins.load_plugin("interact_probe", "/mock/interact_probe.so", 1u64, 2u64).is_ok()
+
+        let .Some(writable_id) = resolve_item_id(srv, "minecraft:writable_book") else {
+            assert false
+            return
+        }
+        let .Some(written_id) = resolve_item_id(srv, "minecraft:written_book") else {
+            assert false
+            return
+        }
+
+        let writable = interact_make_writable_book(writable_id, "draft page")
+        let signed = interact_make_signed_book(written_id, "Field Notes", "Tester", "page one")
+        let .Some(expected_writable) = plugin_stack_encode(srv, writable) else {
+            assert false
+            return
+        }
+        let .Some(expected_signed) = plugin_stack_encode(srv, signed) else {
+            assert false
+            return
+        }
+
+        if srv.sessions.remove(player.raw) is .Some(s) {
+            s.inventory.selected = 3u8
+            s.inventory.slots[xb_menu.SLOT_HOTBAR_START + 3u64] = move writable
+            s.inventory.slots[xb_menu.SLOT_OFFHAND] = move signed
+            s.vitals.health = 13.5f32
+            srv.sessions.insert(player.raw, move s)
+        }
+
+        // Main hand (hand = 0): writable book with components, selected_slot/names/coords/health preserved.
+        let main_dec = dispatch_plugin_block_interact(
+            mut srv,
+            player.raw,
+            10i32,
+            64i32,
+            -20i32,
+            77u32,
+            "minecraft:chiseled_bookshelf",
+            "right:minecraft:writable_book",
+            3i64,
+            0i32,
+        )
+        assert main_dec is .Allow
+        std.sync.Shared.with_mutex(mock) { mut m =>
+            assert m.calls == 1u64
+            assert m.last_kind == xb_api.HOT_EVENT_PLAYER_INTERACT
+            assert m.last_actor_id == player.raw
+            assert m.last_health == 13.5f32
+            assert m.last_hand == 0i32
+            assert m.last_stack == expected_writable
+            assert m.last_held_custom_id.is_empty()
+            assert m.last_text == "minecraft:chiseled_bookshelf"
+            assert m.last_channel == "right:minecraft:writable_book"
+            assert m.last_int == 3i64
+            assert m.last_bx == 10i32
+            assert m.last_by == 64i32
+            assert m.last_bz == -20i32
+            assert m.last_state_id == 77u32
+        }
+
+        // Off hand (hand = 1): signed book with full written_book_content round-tripping through plugin_stack_decode.
+        let off_dec = dispatch_plugin_block_interact(
+            mut srv,
+            player.raw,
+            10i32,
+            64i32,
+            -20i32,
+            77u32,
+            "minecraft:chiseled_bookshelf",
+            "right:minecraft:written_book",
+            3i64,
+            1i32,
+        )
+        assert off_dec is .Allow
+        let captured_signed = std.sync.Shared.with_mutex(mock) { mut m =>
+            assert m.calls == 2u64
+            assert m.last_hand == 1i32
+            assert m.last_int == 3i64
+            assert m.last_stack == expected_signed
+            assert m.last_health == 13.5f32
+            assert m.last_text == "minecraft:chiseled_bookshelf"
+            assert m.last_channel == "right:minecraft:written_book"
+            xb_api.own_str(m.last_stack)
+        }
+        let .Some(decoded_book) = plugin_stack_decode(srv, captured_signed) else {
+            assert false
+            return
+        }
+        assert decoded_book.item_id == written_id
+        assert decoded_book.count == 1u8
+        let .Some(wbc) = decoded_book.components.get_compound("minecraft:written_book_content") else {
+            assert false
+            return
+        }
+        assert wbc.get_str("author") == .Some("Tester")
+        assert wbc.get_int("generation") == .Some(0i32)
+        assert wbc.get_bool("resolved") == .Some(true)
+        match wbc.get_compound("title") {
+            .Some(tc) => assert tc.get_str("raw") == .Some("Field Notes"),
+            .None => assert false,
+        }
+        assert wbc.get_list("pages").is_some()
+
+        // Empty hand (switch selected slot to empty hotbar slot 6).
+        if srv.sessions.remove(player.raw) is .Some(s) {
+            s.inventory.selected = 6u8
+            srv.sessions.insert(player.raw, move s)
+        }
+        let empty_dec = dispatch_plugin_block_interact(
+            mut srv,
+            player.raw,
+            11i32,
+            65i32,
+            -21i32,
+            78u32,
+            "minecraft:chiseled_bookshelf",
+            "right",
+            6i64,
+            0i32,
+        )
+        assert empty_dec is .Allow
+        std.sync.Shared.with_mutex(mock) { mut m =>
+            assert m.calls == 3u64
+            assert m.last_hand == 0i32
+            assert m.last_stack.is_empty()
+            assert m.last_held_custom_id.is_empty()
+            assert m.last_int == 6i64
+            assert m.last_bx == 11i32
+            assert m.last_by == 65i32
+            assert m.last_bz == -21i32
+            assert m.last_state_id == 78u32
+        }
+
+        // Veto / cancel on signed book preserves reason and returns Cancel.
+        std.sync.Shared.with_mutex(mock) { mut m =>
+            m.cancel = true
+            m.cancel_reason = xb_api.own_str("book_rejected")
+        }
+        let veto_dec = dispatch_plugin_block_interact(
+            mut srv,
+            player.raw,
+            10i32,
+            64i32,
+            -20i32,
+            77u32,
+            "minecraft:chiseled_bookshelf",
+            "right:minecraft:written_book",
+            6i64,
+            1i32,
+        )
+        let veto_ok = match veto_dec {
+            .Cancel { reason: .Some(r) } => r == "book_rejected",
+            _ => false,
+        }
+        assert veto_ok
+        std.sync.Shared.with_mutex(mock) { mut m =>
+            assert m.calls == 4u64
+            assert m.last_hand == 1i32
+            assert m.last_stack == expected_signed
+            m.cancel = false
+            m.cancel_reason = ""
+        }
+
+        // Detached session: preserves actor_id, event_hand, selected_slot/names/coords, empty stack.
+        let detached_session = srv.sessions.remove(player.raw)
+        assert detached_session.is_some()
+        let detached_dec = dispatch_plugin_block_interact(
+            mut srv,
+            player.raw,
+            12i32,
+            66i32,
+            -22i32,
+            79u32,
+            "minecraft:chiseled_bookshelf",
+            "right",
+            6i64,
+            1i32,
+        )
+        assert detached_dec is .Allow
+        std.sync.Shared.with_mutex(mock) { mut m =>
+            assert m.calls == 5u64
+            assert m.last_actor_id == player.raw
+            assert m.last_hand == 1i32
+            assert m.last_stack.is_empty()
+            assert m.last_int == 6i64
+            assert m.last_bx == 12i32
+            assert m.last_by == 66i32
+            assert m.last_bz == -22i32
+            assert m.last_state_id == 79u32
+        }
+        if detached_session is .Some(s) {
+            srv.sessions.insert(player.raw, move s)
+        }
+
+        srv.hot_plugins.close_all()
+    }
+    std.sync.Shared.release_mutex(move mock_lay)
+    std.sync.Shared.release_mutex(move mock)
+    std.sync.Shared.release_mutex(move net_lay)
+    std.sync.Shared.release_mutex(move hub)
+}

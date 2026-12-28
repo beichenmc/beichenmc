@@ -1,0 +1,411 @@
+/// Focused regression tests for projectile preflight (`arrow`/`trident`),
+/// post-preflight revalidation, `interaction_range` direct melee reach,
+/// sweep/thorns/environmental plugin hooks, shield/i-frame/zero gates,
+/// cross-dimension isolation, and totem+absorption state in `pvp_bridge.blood`.
+///
+/// Note: `plugin_damage_committed` receipt assertions belong in the parent's
+/// test suite once the parent lands the queue helper and flush path.
+namespace xb_server
+
+priv fn ppd_stage_player(
+    mut srv: ServerState,
+    conn_raw: u64,
+    x: f64,
+    y: f64,
+    z: f64,
+    hp: f32,
+    abs: f32,
+) {
+    if srv.sessions.remove(conn_raw) is .Some(s) {
+        s.x = x
+        s.y = y
+        s.z = z
+        s.last_tick_x = x
+        s.last_tick_y = y
+        s.last_tick_z = z
+        s.vel_x = 0.0
+        s.vel_y = 0.0
+        s.vel_z = 0.0
+        s.yaw = 0.0f32
+        s.pitch = 0.0f32
+        s.on_ground = true
+        s.vitals.gamemode = .Survival
+        s.vitals.dead = false
+        s.vitals.health = hp
+        s.vitals.absorption = abs
+        s.vitals.fire_ticks = 0
+        s.hurt_invuln_ticks = 0u8
+        s.last_hurt_raw = 0.0f32
+        s.ticks_since_attack = 100u32
+        s.shield_blocking = false
+        s.shield_cooldown_ticks = 0u16
+        s.use_item_elapsed = 0
+        sync_session_to_entity_table(mut srv, s)
+        srv.sessions.insert(conn_raw, move s)
+    } else {
+        assert false
+    }
+}
+
+priv fn ppd_eid_of(srv: ServerState, conn_raw: u64) -> i32 {
+    match srv.sessions.get_view(conn_raw) {
+        .Some(s) => s.entity_id,
+        .None => -1,
+    }
+}
+
+priv fn ppd_hp_of(srv: ServerState, conn_raw: u64) -> f32 {
+    match srv.sessions.get_view(conn_raw) {
+        .Some(s) => s.vitals.health,
+        .None => -1.0f32,
+    }
+}
+
+priv fn ppd_invuln_of(srv: ServerState, conn_raw: u64) -> u8 {
+    match srv.sessions.get_view(conn_raw) {
+        .Some(s) => s.hurt_invuln_ticks,
+        .None => 255u8,
+    }
+}
+
+priv fn ppd_spawn_shot(
+    mut srv: ServerState,
+    kind: xb_combat.ProjectileKind,
+    owner_eid: i32,
+    x: f64,
+    y: f64,
+    z: f64,
+    vz: f64,
+    base_damage: f32,
+    flags: u8,
+) {
+    let p = xb_combat.spawn_projectile(kind, owner_eid, x, y, z, 0.0f32, 0.0f32, vz, 0u8, 0u8, false, flags)
+    p.vx = 0.0
+    p.vy = 0.0
+    p.vz = vz
+    p.base_damage = base_damage
+    srv.projectiles.push(move p)
+}
+
+priv fn ppd_bump(mut ctx: xb_api.HotPluginContext, key: str) {
+    let cur = ctx.counters.lookup(key) ?? 0i64
+    ctx.counters.insert(xb_api.own_str(key), cur + 1i64)
+}
+
+priv layer HotLoader.PvpDamageRules: xb_plugins.HotLoader {
+    fn open(_path: str) -> u64 { 1u64 }
+    fn abi_version(_lib: u64) -> u32 { xb_api.HOT_ABI_VERSION }
+    fn resolve_on_event(_lib: u64) -> u64 { 1u64 }
+    fn invoke_on_event(_fn_ptr: u64, ctx_handle: u64) -> i32 {
+        std.hot.with_box_mut<xb_api.HotPluginContext, i32>(ctx_handle) { mut ctx =>
+            if ctx.event_kind != xb_api.HOT_EVENT_PLAYER_DAMAGE {
+                return xb_api.HOT_RET_ALLOW
+            }
+            if ctx.text_arg == "arrow" {
+                ppd_bump(mut ctx, "arrow_seen")
+                if ctx.actor_name == "Bob" && ctx.target_name == "Alice" && ctx.target_id != 0u64 && ctx.target_id != ctx.actor_id {
+                    ctx.emit_set_health(ctx.actor_id, 19.0f32, 20)
+                    ctx.cancel_event = true
+                } else if ctx.actor_name == "Carol" && ctx.target_id == 0u64 && ctx.target_name.is_empty() {
+                    ctx.float_arg = 0.0
+                } else if ctx.actor_name == "Dave" {
+                    ctx.emit_set_gamemode(ctx.actor_id, 3u8)
+                } else if ctx.actor_name == "Eve" {
+                    ctx.float_arg = 30.0
+                }
+            } else if ctx.text_arg == "trident" {
+                ppd_bump(mut ctx, "trident_seen")
+                if ctx.actor_name == "Bob" && ctx.target_name == "Alice" && ctx.target_id != 0u64 {
+                    ctx.cancel_event = true
+                } else if ctx.actor_name == "Carol" && ctx.target_name == "Alice" {
+                    ctx.float_arg = 4.0
+                }
+            } else if ctx.text_arg == "player_attack" {
+                if ctx.actor_name == "Carol" && ctx.target_name == "Alice" {
+                    ctx.cancel_event = true
+                } else if ctx.actor_name == "Bob" && ctx.target_name == "Alice" && ctx.float_arg > 10.0 {
+                    ctx.emit_teleport(ctx.actor_id, 40.5, 64.0, 0.5, 0.0f32, 0.0f32)
+                } else if ctx.actor_name == "Bob" && ctx.target_name == "Alice" {
+                    ctx.float_arg = 0.0
+                }
+            } else if ctx.text_arg == "thorns" {
+                ppd_bump(mut ctx, "thorns_seen")
+                if ctx.actor_name == "Alice" && ctx.target_name == "Bob" && ctx.target_id != 0u64 {
+                    ctx.cancel_event = true
+                }
+            } else if ctx.text_arg == "wither" || ctx.text_arg == "starve"
+                || ctx.text_arg == "drown" || ctx.text_arg == "out_of_world" {
+                ppd_bump(mut ctx, ctx.text_arg)
+                ctx.cancel_event = true
+            }
+            xb_api.HOT_RET_ALLOW
+        }
+    }
+    fn invoke_unguarded(_fn_ptr: u64, _ctx_handle: u64) -> i32 { xb_api.HOT_RET_ALLOW }
+    fn close(_lib: u64) -> i32 { 0i32 }
+    fn last_error() -> str { "" }
+}
+
+test "projectile preflight preserves cause/who, cancels cleanly, handles zero edit, and revalidates" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs, HotLoader.PvpDamageRules, xb_net.NetTransport.Loopback(hub_lay) } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        srv.stage7.gamerules.pvp = true
+        let (loaded, _) = handle_rcon_command(mut srv, "xload rules sim://rules.so")
+        assert loaded.contains("Loaded")
+        let alice = join_offline_player(mut srv, hub, "Alice")
+        let bob = join_offline_player(mut srv, hub, "Bob")
+        let carol = join_offline_player(mut srv, hub, "Carol")
+        let dave = join_offline_player(mut srv, hub, "Dave")
+        let eve = join_offline_player(mut srv, hub, "Eve")
+        let alice_eid = ppd_eid_of(srv, alice.raw)
+
+        // Cancelled burning spectral arrow preserves listener health edit, no DamageEvent, no fire/glow.
+        ppd_stage_player(mut srv, alice.raw, 0.5, 64.0, 0.5, 20.0f32, 0.0f32)
+        ppd_stage_player(mut srv, bob.raw, 0.5, 64.0, 2.5, 20.0f32, 0.0f32)
+        let _ = drain_s2c(hub, bob)
+        ppd_spawn_shot(mut srv, .Arrow, alice_eid, 0.5, 65.0, 1.8, 1.5, 4.0f32, 0xC0u8)
+        step_projectiles_tick(mut srv)
+        let bob_pkts = drain_s2c(hub, bob)
+        assert ppd_hp_of(srv, bob.raw) == 19.0f32
+        assert ppd_invuln_of(srv, bob.raw) == 0u8
+        assert !has_packet_id(bob_pkts.view_of(), xb_proto.PLAY_CB_DAMAGE_EVENT)
+        assert match srv.sessions.get_view(bob.raw) {
+            .Some(b) => b.vitals.fire_ticks == 0 && !xb_player.has(b.vitals.effects, .Glowing),
+            .None => false,
+        }
+
+        // Trident cancellation leaves Bob untouched.
+        ppd_stage_player(mut srv, bob.raw, 0.5, 64.0, 2.5, 20.0f32, 0.0f32)
+        ppd_spawn_shot(mut srv, .Trident, alice_eid, 0.5, 65.0, 1.8, 1.5, 3.0f32, 0u8)
+        step_projectiles_tick(mut srv)
+        assert ppd_hp_of(srv, bob.raw) == 20.0f32
+        assert ppd_invuln_of(srv, bob.raw) == 0u8
+
+        // Trident edited from 8.0 to 4.0 applies against Carol (different victim).
+        ppd_stage_player(mut srv, bob.raw, 40.5, 64.0, 0.5, 20.0f32, 0.0f32)
+        ppd_stage_player(mut srv, carol.raw, 0.5, 64.0, 2.5, 20.0f32, 0.0f32)
+        ppd_spawn_shot(mut srv, .Trident, alice_eid, 0.5, 65.0, 1.8, 1.5, 8.0f32, 0u8)
+        step_projectiles_tick(mut srv)
+        assert ppd_hp_of(srv, carol.raw) == 16.0f32
+        assert ppd_invuln_of(srv, carol.raw) > 0u8
+
+        // Mob/carrierless arrow (target_id == 0) edited to 0.0 causes no damage or i-frames.
+        ppd_stage_player(mut srv, carol.raw, 0.5, 64.0, 2.5, 20.0f32, 0.0f32)
+        ppd_spawn_shot(mut srv, .Arrow, 99999, 0.5, 65.0, 1.8, 1.5, 4.0f32, 0x80u8)
+        step_projectiles_tick(mut srv)
+        assert ppd_hp_of(srv, carol.raw) == 20.0f32
+        assert ppd_invuln_of(srv, carol.raw) == 0u8
+
+        // Post-preflight revalidation rejects Dave after listener switches Dave to Spectator.
+        ppd_stage_player(mut srv, carol.raw, 40.5, 64.0, 0.5, 20.0f32, 0.0f32)
+        ppd_stage_player(mut srv, dave.raw, 0.5, 64.0, 2.5, 20.0f32, 0.0f32)
+        ppd_spawn_shot(mut srv, .Arrow, alice_eid, 0.5, 65.0, 1.8, 1.5, 4.0f32, 0u8)
+        step_projectiles_tick(mut srv)
+        assert ppd_hp_of(srv, dave.raw) == 20.0f32
+        assert match srv.sessions.get_view(dave.raw) {
+            .Some(d) => d.vitals.gamemode == .Spectator,
+            .None => false,
+        }
+
+        // Dave remains at the same position in spectator mode. The lethal
+        // arrow must pass through him and trigger Eve's offhand totem.
+        ppd_stage_player(mut srv, eve.raw, 0.5, 64.0, 2.5, 10.0f32, 4.0f32)
+        if srv.sessions.remove(eve.raw) is .Some(es) {
+            if new_item_stack_by_name(srv, "minecraft:totem_of_undying", 1u8) is .Some(tot) {
+                es.inventory.slots[xb_menu.SLOT_OFFHAND] = move tot
+            }
+            srv.sessions.insert(eve.raw, move es)
+        }
+        ppd_spawn_shot(mut srv, .Arrow, alice_eid, 0.5, 65.0, 1.8, 1.5, 4.0f32, 0u8)
+        step_projectiles_tick(mut srv)
+        assert match srv.sessions.get_view(eve.raw) {
+            .Some(e) => e.vitals.health == xb_combat.TOTEM_HEALTH && e.vitals.absorption == xb_combat.TOTEM_ABSORPTION && !e.vitals.dead,
+            .None => false,
+        }
+
+        // Cross-dimension arrow in Overworld must never hit Bob in Nether at identical XYZ.
+        ppd_stage_player(mut srv, eve.raw, 40.5, 64.0, 0.5, 20.0f32, 0.0f32)
+        ppd_stage_player(mut srv, bob.raw, 0.5, 64.0, 2.5, 20.0f32, 0.0f32)
+        srv.stage10.player_dims.insert(bob.raw, .Nether)
+        ppd_spawn_shot(mut srv, .Arrow, alice_eid, 0.5, 65.0, 1.8, 1.5, 4.0f32, 0u8)
+        step_projectiles_tick(mut srv)
+        assert ppd_hp_of(srv, bob.raw) == 20.0f32
+
+        shutdown_plugins(mut srv)
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "melee reach uses interaction_range bounds (default, reduced, extended, small scale)" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs, xb_plugins.HotLoader.Noop, xb_net.NetTransport.Loopback(hub_lay) } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        srv.stage7.gamerules.pvp = true
+        let alice = join_offline_player(mut srv, hub, "Alice")
+        let bob = join_offline_player(mut srv, hub, "Bob")
+        let alice_eid = ppd_eid_of(srv, alice.raw)
+        let bob_eid = ppd_eid_of(srv, bob.raw)
+
+        // Default survival max = 3.0 + 0.3 + 3.0 = 6.3 from eye to AABB: d=6.2 hits (> old 6.0 feet cap).
+        ppd_stage_player(mut srv, alice.raw, 0.5, 64.0, 0.5, 20.0f32, 0.0f32)
+        ppd_stage_player(mut srv, bob.raw, 0.5, 64.0, 6.7, 20.0f32, 0.0f32)
+        handle_attack_pkt(mut srv, alice.raw, bob_eid)
+        assert ppd_hp_of(srv, bob.raw) < 20.0f32
+
+        // Reduced entity_interaction_range = 1.0 -> max = 4.3: d=5.0 misses (< old 6.0 feet cap).
+        srv.stage7.player_attributes.insert(s7_attr_key(alice_eid, "entity_interaction_range"), 1.0)
+        ppd_stage_player(mut srv, alice.raw, 0.5, 64.0, 0.5, 20.0f32, 0.0f32)
+        ppd_stage_player(mut srv, bob.raw, 0.5, 64.0, 5.5, 20.0f32, 0.0f32)
+        handle_attack_pkt(mut srv, alice.raw, bob_eid)
+        assert ppd_hp_of(srv, bob.raw) == 20.0f32
+
+        // Extended entity_interaction_range = 8.0 -> max = 11.3: d=8.0 hits (> old 6.0 feet cap).
+        srv.stage7.player_attributes.insert(s7_attr_key(alice_eid, "entity_interaction_range"), 8.0)
+        ppd_stage_player(mut srv, alice.raw, 0.5, 64.0, 0.5, 20.0f32, 0.0f32)
+        ppd_stage_player(mut srv, bob.raw, 0.5, 64.0, 8.5, 20.0f32, 0.0f32)
+        handle_attack_pkt(mut srv, alice.raw, bob_eid)
+        assert ppd_hp_of(srv, bob.raw) < 20.0f32
+
+        // Antman small profile (scale=0.7, entity_interaction_range=3.5 -> max=6.8): 6.5 hits, 7.5 misses.
+        srv.stage7.player_attributes.insert(s7_attr_key(alice_eid, "scale"), 0.7)
+        srv.stage7.player_attributes.insert(s7_attr_key(alice_eid, "entity_interaction_range"), 3.5)
+        ppd_stage_player(mut srv, alice.raw, 0.5, 64.0, 0.5, 20.0f32, 0.0f32)
+        ppd_stage_player(mut srv, bob.raw, 0.5, 64.0, 7.0, 20.0f32, 0.0f32)
+        handle_attack_pkt(mut srv, alice.raw, bob_eid)
+        assert ppd_hp_of(srv, bob.raw) < 20.0f32
+        ppd_stage_player(mut srv, alice.raw, 0.5, 64.0, 0.5, 20.0f32, 0.0f32)
+        ppd_stage_player(mut srv, bob.raw, 0.5, 64.0, 8.0, 20.0f32, 0.0f32)
+        handle_attack_pkt(mut srv, alice.raw, bob_eid)
+        assert ppd_hp_of(srv, bob.raw) == 20.0f32
+
+        // Unhooked vanilla fast path: arrow applies damage normally when no plugin is loaded.
+        ppd_stage_player(mut srv, bob.raw, 0.5, 64.0, 2.5, 20.0f32, 0.0f32)
+        ppd_spawn_shot(mut srv, .Arrow, alice_eid, 0.5, 65.0, 1.8, 1.5, 4.0f32, 0u8)
+        step_projectiles_tick(mut srv)
+        assert ppd_hp_of(srv, bob.raw) < 20.0f32
+
+        shutdown_plugins(mut srv)
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "shielded arrow, iframe rejection, sweep/thorns/env cancel, and melee post-preflight revalidation" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs, HotLoader.PvpDamageRules, xb_net.NetTransport.Loopback(hub_lay) } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        srv.stage7.gamerules.pvp = true
+        let (loaded, _) = handle_rcon_command(mut srv, "xload rules sim://rules.so")
+        assert loaded.contains("Loaded")
+        let alice = join_offline_player(mut srv, hub, "Alice")
+        let bob = join_offline_player(mut srv, hub, "Bob")
+        let carol = join_offline_player(mut srv, hub, "Carol")
+        let alice_eid = ppd_eid_of(srv, alice.raw)
+        let bob_eid = ppd_eid_of(srv, bob.raw)
+
+        // Shielded frontal arrow produces no damage and no DamageEvent.
+        ppd_stage_player(mut srv, alice.raw, 0.5, 64.0, 0.5, 20.0f32, 0.0f32)
+        ppd_stage_player(mut srv, carol.raw, 0.5, 64.0, 2.5, 20.0f32, 0.0f32)
+        if srv.sessions.remove(carol.raw) is .Some(cs) {
+            cs.yaw = 180.0f32
+            cs.shield_blocking = true
+            cs.use_item_elapsed = 10
+            if new_item_stack_by_name(srv, "minecraft:shield", 1u8) is .Some(sh) {
+                cs.inventory.slots[xb_menu.SLOT_OFFHAND] = move sh
+            }
+            srv.sessions.insert(carol.raw, move cs)
+        }
+        let _ = drain_s2c(hub, carol)
+        ppd_spawn_shot(mut srv, .Arrow, alice_eid, 0.5, 65.0, 1.8, 1.5, 4.0f32, 0u8)
+        step_projectiles_tick(mut srv)
+        assert ppd_hp_of(srv, carol.raw) == 20.0f32
+        assert !has_packet_id(drain_s2c(hub, carol).view_of(), xb_proto.PLAY_CB_DAMAGE_EVENT)
+
+        // Weaker arrow inside i-frames leaves HP and invuln unchanged.
+        ppd_stage_player(mut srv, carol.raw, 0.5, 64.0, 2.5, 15.0f32, 0.0f32)
+        if srv.sessions.remove(carol.raw) is .Some(cs2) {
+            cs2.hurt_invuln_ticks = 20u8
+            cs2.last_hurt_raw = 10.0f32
+            srv.sessions.insert(carol.raw, move cs2)
+        }
+        ppd_spawn_shot(mut srv, .Arrow, alice_eid, 0.5, 65.0, 1.8, 1.5, 3.0f32, 0u8)
+        step_projectiles_tick(mut srv)
+        assert ppd_hp_of(srv, carol.raw) == 15.0f32
+        assert ppd_invuln_of(srv, carol.raw) == 20u8
+
+        // Sweep cancellation on Carol leaves Carol untouched.
+        ppd_stage_player(mut srv, carol.raw, 0.5, 64.0, 1.5, 20.0f32, 0.0f32)
+        apply_sweep_to_others(mut srv, alice.raw, bob.raw, alice_eid, 0.5, 0.5, 0.5, 64.0, 1.5, 4.0f32, "Alice")
+        assert ppd_hp_of(srv, carol.raw) == 20.0f32
+        assert ppd_invuln_of(srv, carol.raw) == 0u8
+
+        // Thorns cancellation on Alice leaves Alice untouched.
+        ppd_stage_player(mut srv, alice.raw, 0.5, 64.0, 0.5, 20.0f32, 0.0f32)
+        ppd_stage_player(mut srv, bob.raw, 0.5, 64.0, 1.5, 20.0f32, 0.0f32)
+        apply_thorns_to_attacker(mut srv, alice.raw, alice_eid, bob.raw, bob_eid, "Bob", 0.5, 64.0, 1.5, 3.0f32)
+        assert ppd_hp_of(srv, alice.raw) == 20.0f32
+        assert ppd_invuln_of(srv, alice.raw) == 0u8
+
+        // Melee edited to 0.0 cancels cleanly without damaging Bob or resetting attack cooldown.
+        ppd_stage_player(mut srv, bob.raw, 0.5, 64.0, 1.5, 20.0f32, 0.0f32)
+        handle_attack_pkt(mut srv, alice.raw, bob_eid)
+        assert ppd_hp_of(srv, bob.raw) == 20.0f32
+        assert ppd_invuln_of(srv, bob.raw) == 0u8
+
+        // Void damage cancelled by environmental preflight in tick_players.
+        ppd_stage_player(mut srv, bob.raw, 0.5, -140.0, 1.5, 20.0f32, 0.0f32)
+        srv.tick = 10u64
+        tick_players(mut srv)
+        assert ppd_hp_of(srv, bob.raw) == 20.0f32
+        assert ppd_invuln_of(srv, bob.raw) == 0u8
+
+        // Post-preflight teleport moves Bob out of Alice's reach before melee applies.
+        ppd_stage_player(mut srv, alice.raw, 0.5, 64.0, 0.5, 20.0f32, 0.0f32)
+        ppd_stage_player(mut srv, bob.raw, 0.5, 64.0, 1.5, 20.0f32, 0.0f32)
+        if srv.sessions.remove(alice.raw) is .Some(as_) {
+            if new_item_stack_by_name(srv, "minecraft:netherite_sword", 1u8) is .Some(sw) {
+                as_.inventory.slots[xb_menu.selected_slot_index(as_.inventory)] = move sw
+            }
+            as_.fall_distance = 1.5
+            as_.on_ground = false
+            srv.sessions.insert(alice.raw, move as_)
+        }
+        handle_attack_pkt(mut srv, alice.raw, bob_eid)
+        assert ppd_hp_of(srv, bob.raw) == 20.0f32
+        assert ppd_invuln_of(srv, bob.raw) == 0u8
+
+        // Absorption-only hit consumes absorption without reducing health.
+        ppd_stage_player(mut srv, carol.raw, 0.5, 64.0, 2.5, 20.0f32, 8.0f32)
+        ppd_spawn_shot(mut srv, .Arrow, alice_eid, 0.5, 65.0, 1.8, 1.5, 4.0f32, 0u8)
+        step_projectiles_tick(mut srv)
+        assert ppd_hp_of(srv, carol.raw) == 20.0f32
+        assert match srv.sessions.get_view(carol.raw) {
+            .Some(c) => c.vitals.absorption < 8.0f32 && c.vitals.absorption >= 0.0f32,
+            .None => false,
+        }
+
+        // Rejected melee hit inside i-frames leaves HP, invuln, and fire untouched.
+        ppd_stage_player(mut srv, bob.raw, 0.5, 64.0, 1.5, 16.0f32, 0.0f32)
+        if srv.sessions.remove(bob.raw) is .Some(bs) {
+            bs.hurt_invuln_ticks = 20u8
+            bs.last_hurt_raw = 20.0f32
+            srv.sessions.insert(bob.raw, move bs)
+        }
+        handle_attack_pkt(mut srv, alice.raw, bob_eid)
+        assert ppd_hp_of(srv, bob.raw) == 16.0f32
+        assert ppd_invuln_of(srv, bob.raw) == 20u8
+        assert match srv.sessions.get_view(bob.raw) {
+            .Some(b) => b.vitals.fire_ticks == 0,
+            .None => false,
+        }
+
+        shutdown_plugins(mut srv)
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}

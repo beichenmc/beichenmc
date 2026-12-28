@@ -1,0 +1,145 @@
+/// Live `/data get entity` selector, UUID, typed NBT and live-state query tests.
+namespace xb_server
+
+test "console execute as finds items across managed worlds but positional selectors stay local" {
+    let srv = ServerState.minimal(ServerConfig.default())
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let layer = hub.share()
+    provide { std.sys.MemFs, xb_plugins.HotLoader.Noop, xb_net.NetTransport.Loopback(layer) } {
+        assert managed_create(mut srv, "east", "normal", "void", 17i64)
+        assert managed_create(mut srv, "west", "normal", "void", 18i64)
+        assert dim_enter(mut srv, .Custom(3u8))
+        let east = drop_at(mut srv, 3.5, 65.0, 0.5, xb_menu.ItemStack.new(1u32, 1u8, 64u8))
+        dim_leave(mut srv)
+        assert dim_enter(mut srv, .Custom(4u8))
+        let west = drop_at(mut srv, 7.5, 65.0, 0.5, xb_menu.ItemStack.new(1u32, 1u8, 64u8))
+        dim_leave(mut srv)
+        assert east >= 0 && west > east
+
+        let tail = "run data get entity @s Pos"
+        let scoped = "as @e[type=minecraft:item,distance=..1000] $tail"
+        let (local, _) = handle_rcon_command(mut srv, "execute $scoped")
+        assert !local.contains("has the following entity data")
+        let (a, _) = handle_rcon_command(mut srv, "execute in minecraft:east $scoped")
+        let (b, _) = handle_rcon_command(mut srv, "execute in minecraft:west as @e[type=minecraft:item,x=0] $tail")
+        assert a.contains("has the following entity data: [3.5")
+        assert b.contains("has the following entity data: [7.5")
+        let (all, _) = handle_rcon_command(mut srv, "execute as @e[type=minecraft:item] $tail")
+        assert all == "$a\n$b" || all == "$b\n$a"
+        let (one, _) = handle_rcon_command(mut srv, "execute as @e[type=minecraft:item,sort=nearest,limit=1] $tail")
+        assert one == a
+        assert srv.active_dim == 0u8
+    }
+    std.sync.Shared.release_mutex(move layer)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "data get entity resolves live mob UUID with typed NBT and fresh live state" {
+    let cfg = ServerConfig.default()
+    cfg.compression_threshold = -1
+    let srv = ServerState.minimal(move cfg)
+    srv.stage7.gamerules.do_mob_spawning = false
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let layer = hub.share()
+    provide { std.sys.MemFs, xb_plugins.HotLoader.Noop, xb_net.NetTransport.Loopback(layer) } {
+        let (summon, _) = handle_rcon_command(mut srv, "summon minecraft:zombie 3 -60 0 {Tags:[\"DataProbe\"],NoAI:1b}")
+        assert summon == "Summoned new Zombie"
+        let z_eid = srv.stage8.last_summon_eid
+        assert z_eid > 0i32
+        let zuuid = entity_uuid(srv, z_eid.cast_unsigned()).to_dashed_str()
+
+        let (merged, _) = handle_rcon_command(mut srv, "data merge entity $zuuid {CustomName:{text:\"\",extra:[{color:\"red\",text:\"Zombie Jefe\"}]},drop_chances:{head:0.0f}}")
+        assert merged == "Modified entity data of Zombie Jefe"
+        let (cname, _) = handle_rcon_command(mut srv, "data get entity $zuuid CustomName")
+        assert cname == "Zombie Jefe has the following entity data: {extra: [{color: \"red\", text: \"Zombie Jefe\"}], text: \"\"}"
+        let (nested, _) = handle_rcon_command(mut srv, "data get entity $zuuid CustomName.extra[0].text")
+        assert nested == "Zombie Jefe has the following entity data: \"Zombie Jefe\""
+        let (drops, _) = handle_rcon_command(mut srv, "data get entity $zuuid drop_chances.head")
+        assert drops.ends_with("has the following entity data: 0.0f")
+        let (missing, _) = handle_rcon_command(mut srv, "data get entity $zuuid NoSuchPath")
+        assert missing == "Found no elements matching NoSuchPath"
+
+        // A stale stored Health must not mask the live mob column.
+        let extra = match srv.stage8.mob_nbt_extra.get_cloned(z_eid.cast_unsigned()) {
+            .Some(c) => c,
+            .None => xb_nbt.NbtCompound.new(),
+        }
+        extra.put_float("Health", 99.0f32)
+        srv.stage8.mob_nbt_extra.insert(z_eid.cast_unsigned(), move extra)
+        let row_opt = srv.stage8.mobs.row_of(z_eid.cast_unsigned())
+        assert row_opt is .Some(_)
+        let row = match row_opt {
+            .Some(r) => r,
+            .None => 0u64,
+        }
+        let hot = srv.stage8.mobs.hot.view_of_mut()
+        hot.hp[row] = 7.5f32
+        hot.max_hp[row] = 60.0f32
+        let (hp, _) = handle_rcon_command(mut srv, "data get entity $zuuid Health")
+        assert hp == "Zombie Jefe has the following entity data: 7.5f"
+        let (attrs, _) = handle_rcon_command(mut srv, "data get entity $zuuid attributes")
+        assert attrs.contains("minecraft:max_health") && attrs.contains("base: 60.0d")
+
+        // Equipment follows live slot updates, including clearing the slot.
+        s8_set_mob_equipment_slot(mut srv, z_eid.cast_unsigned(), "head", "minecraft:leather_helmet", 0.0f32)
+        let (head, _) = handle_rcon_command(mut srv, "data get entity $zuuid equipment.head.id")
+        assert head == "Zombie Jefe has the following entity data: \"minecraft:leather_helmet\""
+        let empty = xb_menu.ItemStack.empty()
+        let _ = s8_set_mob_equipment_stack(mut srv, z_eid.cast_unsigned(), "head", empty, -1.0f32)
+        let (cleared, _) = handle_rcon_command(mut srv, "data get entity $zuuid equipment.head")
+        assert cleared == "Found no elements matching equipment.head"
+
+        let ghost = "00000000-0000-0000-0000-000000000001"
+        let (no_match, _) = handle_rcon_command(mut srv, "data get entity $ghost Health")
+        assert no_match == "No entity was found"
+    }
+    std.sync.Shared.release_mutex(move layer)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "data get entity selectors match live mobs by type location UUID and dimension scope" {
+    let cfg = ServerConfig.default()
+    cfg.compression_threshold = -1
+    let srv = ServerState.minimal(move cfg)
+    srv.stage7.gamerules.do_mob_spawning = false
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let layer = hub.share()
+    provide { std.sys.MemFs, xb_plugins.HotLoader.Noop, xb_net.NetTransport.Loopback(layer) } {
+        let (summon, _) = handle_rcon_command(mut srv, "summon minecraft:skeleton_horse 3 -60 0 {Tags:[\"TrapProbe\"],NoAI:1b}")
+        assert summon.starts_with("Summoned new ")
+        let h_eid = srv.stage8.last_summon_eid
+        assert h_eid > 0i32
+        let huuid = entity_uuid(srv, h_eid.cast_unsigned()).to_dashed_str()
+
+        let (trap_default, _) = handle_rcon_command(mut srv, "data get entity $huuid SkeletonTrap")
+        assert trap_default.ends_with("has the following entity data: 0b")
+        let (time_default, _) = handle_rcon_command(mut srv, "data get entity $huuid SkeletonTrapTime")
+        assert time_default.ends_with("has the following entity data: 0")
+
+        let (merged, _) = handle_rcon_command(mut srv, "data merge entity $huuid {SkeletonTrap:1b,CustomName:{text:\"\",extra:[{color:\"gray\",text:\"Caballo Esqueleto\"}]}}")
+        assert merged == "Modified entity data of Caballo Esqueleto"
+        let (armed, _) = handle_rcon_command(mut srv, "data get entity $huuid SkeletonTrap")
+        assert armed == "Caballo Esqueleto has the following entity data: 1b"
+
+        let sel = "@e[type=minecraft:skeleton_horse,x=3.5,y=-60.0,z=0.5,distance=..6,limit=1]"
+        let (by_selector, _) = handle_rcon_command(mut srv, "data get entity $sel SkeletonTrap")
+        assert by_selector == "Caballo Esqueleto has the following entity data: 1b"
+
+        // Bare UUID lookup spans levels; positional @e stays in the source level.
+        s8_set_entity_dim_u8(mut srv, h_eid, 1u8)
+        let (by_uuid_other_dim, _) = handle_rcon_command(mut srv, "data get entity $huuid SkeletonTrap")
+        assert by_uuid_other_dim == "Caballo Esqueleto has the following entity data: 1b"
+        let (wrong_dim, _) = handle_rcon_command(mut srv, "data get entity $sel SkeletonTrap")
+        assert wrong_dim == "No entity was found"
+        let (nether_dim, _) = handle_rcon_command(mut srv, "execute in minecraft:the_nether run data get entity $sel SkeletonTrap")
+        assert nether_dim == "Caballo Esqueleto has the following entity data: 1b"
+
+        let ghost = "00000000-0000-0000-0000-000000000002"
+        let (no_uuid, _) = handle_rcon_command(mut srv, "data get entity $ghost Pos")
+        assert no_uuid == "No entity was found"
+        let (no_selector, _) = handle_rcon_command(mut srv, "data get entity @e[type=minecraft:skeleton_horse,x=50.0,y=-60.0,z=50.0,distance=..1,limit=1] Pos")
+        assert no_selector == "No entity was found"
+    }
+    std.sync.Shared.release_mutex(move layer)
+    std.sync.Shared.release_mutex(move hub)
+}

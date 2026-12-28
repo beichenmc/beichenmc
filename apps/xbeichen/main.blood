@@ -498,12 +498,12 @@ priv fn apply_cli_overrides(
         } else if flag == "--plugin" {
             let (spec, next_i) = take_non_empty_val(args, i, flag, inline_val)?
             let eq_idx = spec.find("=") catch {
-                NotFound { .. } => return .Err("invalid --plugin format (expected name=path.so): $spec"),
+                NotFound { .. } => return .Err("invalid --plugin format (expected name=path.so|path.dll): $spec"),
             }
             let pname = spec[0..eq_idx].trim()
             let ppath = spec[(eq_idx + 1u64)..spec.len()].trim()
             if pname.is_empty() || ppath.is_empty() {
-                return .Err("invalid --plugin format (expected name=path.so): $spec")
+                return .Err("invalid --plugin format (expected name=path.so|path.dll): $spec")
             }
             out_cfg.startup_plugins.push((pname, ppath))
             continue(next_i)
@@ -847,6 +847,7 @@ fn run_loop(
         }
         if xb_server.hot_restart_poll(mut srv) {
             if !srv.should_stop {
+                xb_server.plugin_editors_finish_shutdown(mut srv)
                 xb_net.FramePool.drain(frames, layer_reactor)
                 xb_server.hot_restart_execute(mut srv, layer_reactor)
             }
@@ -854,7 +855,7 @@ fn run_loop(
         if srv.should_stop {
             break
         }
-        srv.unix_millis = std.time.wall_ns() / 1_000_000i64
+        xb_server.sample_server_clocks(mut srv)
         let t0 = std.time.Timer.start()
         xb_server.pump_gen(mut srv, gen_pool)
         xb_server.pump_saves(mut srv, save_pool)
@@ -934,30 +935,20 @@ priv fn run_live_session(
     fwd_str: str,
     vd_str: str,
 ) -> u8 needs { xb_hot_restart.HotRestartProc, xb_hot_restart.HotRestartSys, std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Net, std.sys.Stdio, std.tasks.Tasks, xb_plugins.HotLoader, xb_native_host.NativeDl } {
+    let templates = xb_server.SchematicPool.new()
+    let template_key = templates.attach()
+    xb_server.template_jobs_attach_pool(mut srv, template_key)
     let exit_code: u8 = scope {
         let t_frames = fork { frames.run() }
         let t_gen = fork { gen_pool.run() }
         let t_save = fork { save_pool.run() }
+        let t_templates = fork { templates.run() }
         let code: u8 = provide { xb_net.NetTransport.Live(layer_reactor, frames) } {
-            let load_res = xb_server.load_startup_plugins(mut srv)
-            let dir_res: Result<u64, str> = match load_res {
-                .Err(e) => .Err(e),
-                .Ok(_) => match srv.config.plugin_dir {
-                    .Some(d) => xb_server.load_plugin_dir(mut srv, d.clone()),
-                    .None => .Ok(0u64),
-                },
-            }
-            let native_res: Result<u64, str> = match dir_res {
-                .Err(e) => {
-                    xb_native_host.release_reactor_box(native_reactor_box)
-                    .Err(e)
-                },
-                .Ok(_) => if srv.config.native_plugins_enabled {
-                    xb_native_host.install_native_addons(mut srv, native_reactor_box)
-                } else {
-                    xb_native_host.release_reactor_box(native_reactor_box)
-                    .Ok(0u64)
-                },
+            let native_res: Result<u64, str> = if srv.config.native_plugins_enabled {
+                xb_native_host.install_native_addons(mut srv, native_reactor_box)
+            } else {
+                xb_native_host.release_reactor_box(native_reactor_box)
+                .Ok(0u64)
             }
             match native_res {
                 .Err(msg) => {
@@ -978,6 +969,7 @@ priv fn run_live_session(
                     xb_server.flush_pending_console_cmds(mut srv)
                     write_out_str("READY port=$actual_port rcon_port=$actual_rcon_port forwarding=$fwd_str vanilla_data=$vd_str\n")
                     run_loop(mut srv, mut rcon_opt, tui_enabled, max_ticks, gen_pool, save_pool, frames, layer_reactor)
+                    xb_server.plugin_editors_finish_shutdown(mut srv)
                     xb_native_host.shutdown_native_addons(mut srv)
                     xb_server.shutdown_plugins(mut srv)
                     xb_server.shutdown_world(mut srv)
@@ -987,14 +979,18 @@ priv fn run_live_session(
                 },
             }
         }
+        xb_server.template_jobs_detach_pool(mut srv)
         frames.close()
         gen_pool.close()
         save_pool.close()
+        templates.close()
         std.tasks.Task.join_ok(move t_frames)
         std.tasks.Task.join_ok(move t_gen)
         std.tasks.Task.join_ok(move t_save)
+        std.tasks.Task.join_ok(move t_templates)
         code
     }
+    xb_server.SchematicPool.release(move templates, template_key)
     exit_code
 }
 
@@ -1014,30 +1010,58 @@ priv fn start_live_or_standby(
         return xb_server.run_hot_standby(hot_standby_fd, move cfg, move synced, move vdata)
     }
 
-    // 4. Bind live TCP listener (and optional RCON listener).
+    // 4. Strictly load and validate startup/directory plugins BEFORE binding game or RCON sockets.
+    let srv = xb_server.ServerState.new_live(move cfg, move synced, move vdata)
+    xb_server.sample_server_clocks(mut srv)
+    let plugin_dir_opt: Option<str> = match srv.config.plugin_dir {
+        .Some(d) => .Some(d.clone()),
+        .None => .None,
+    }
+    let pre_hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let pre_lay = pre_hub.share()
+    let preload_res: Result<u64, str> = provide { xb_net.NetTransport.Loopback(pre_lay) } {
+        let load_res = xb_server.load_startup_plugins(mut srv)
+        match load_res {
+            .Err(e) => .Err(e),
+            .Ok(_) => match plugin_dir_opt {
+                .Some(d) => xb_server.load_plugin_dir(mut srv, d),
+                .None => .Ok(0u64),
+            },
+        }
+    }
+    std.sync.Shared.release_mutex(move pre_lay)
+    std.sync.Shared.release_mutex(move pre_hub)
+    if preload_res is .Err(msg) {
+        write_err("error: $msg")
+        xb_server.shutdown_plugins(mut srv)
+        return 1u8
+    }
+
+    // 5. Bind live TCP listener (and optional RCON listener).
     let reactor_opt: Option<xb_net.LiveReactor> = try {
-        .Some(xb_net.LiveReactor.bind(cfg.net_config())?)
+        .Some(xb_net.LiveReactor.bind(srv.config.net_config())?)
     } catch {
-        xb_net.NetError.Io(_) => { write_err("error: failed to bind game TCP listener on port ${cfg.port}: io error"); .None },
-        xb_net.NetError.BindFailed(msg) => { write_err("error: failed to bind game TCP listener on port ${cfg.port}: $msg"); .None },
+        xb_net.NetError.Io(_) => { write_err("error: failed to bind game TCP listener on port ${srv.config.port}: io error"); .None },
+        xb_net.NetError.BindFailed(msg) => { write_err("error: failed to bind game TCP listener on port ${srv.config.port}: $msg"); .None },
         xb_net.NetError.InvalidConn | xb_net.NetError.FrameTooLarge
             | xb_net.NetError.DecompressFailed | xb_net.NetError.OutboxFull => {
-            write_err("error: failed to bind game TCP listener on port ${cfg.port}")
+            write_err("error: failed to bind game TCP listener on port ${srv.config.port}")
             .None
         },
     }
     let .Some(reactor) = reactor_opt else {
+        xb_server.shutdown_plugins(mut srv)
         return 1u8
     }
     let actual_port = reactor.local_port()
 
     let rcon_opt: Option<xb_rcon.RconServer> = .None
     let actual_rcon_port: u16 = 0u16
-    if cfg.rcon_port is .Some(rp) {
+    if srv.config.rcon_port is .Some(rp) {
         let rcfg = xb_rcon.RconConfig {
-            bind_ip: cfg.rcon_bind_ip,
+            bind_ip: srv.config.rcon_bind_ip,
             port: rp,
-            password: cfg.rcon_password.clone(),
+            password: srv.config.rcon_password.clone(),
             max_clients: xb_rcon.DEFAULT_MAX_CLIENTS,
         }
         let rs_opt: Option<xb_rcon.RconServer> = try {
@@ -1050,27 +1074,27 @@ priv fn start_live_or_standby(
         }
         let .Some(rs) = rs_opt else {
             xb_net.LiveReactor.close(mut reactor)
+            xb_server.shutdown_plugins(mut srv)
             return 1u8
         }
         actual_rcon_port = xb_rcon.local_port(rs)
         rcon_opt = .Some(move rs)
     }
 
-    let tui_enabled = cfg.tui_enabled
-    let max_ticks = cfg.max_ticks
-    let fwd_str = forwarding_label(cfg.forwarding)
+    let tui_enabled = srv.config.tui_enabled
+    let max_ticks = srv.config.max_ticks
+    let fwd_str = forwarding_label(srv.config.forwarding)
     let vd_str = if has_vanilla { "yes" } else { "no" }
-    let gen_str = match cfg.generator_mode {
+    let gen_str = match srv.config.generator_mode {
         .Flat => "flat",
         .Vanilla => "vanilla",
     }
-    let dim_str = match cfg.dimension {
+    let dim_str = match srv.config.dimension {
         .Overworld => "overworld",
         .Nether => "nether",
         .TheEnd => "the_end",
     }
-    let seed_val = cfg.world_seed
-    let srv = xb_server.ServerState.new_live(move cfg, move synced, move vdata)
+    let seed_val = srv.config.world_seed
     if xb_server.open_world_persistence_live(mut srv) is .Err(msg) {
         write_err("error: $msg")
         match std.mem.replace(mut rcon_opt, .None) {
@@ -1078,6 +1102,7 @@ priv fn start_live_or_standby(
             .None => (),
         }
         xb_net.LiveReactor.close(mut reactor)
+        xb_server.shutdown_plugins(mut srv)
         return 1u8
     }
     if xb_server.ops_startup_live(mut srv) is .Err(msg) {
@@ -1087,6 +1112,7 @@ priv fn start_live_or_standby(
             .None => (),
         }
         xb_net.LiveReactor.close(mut reactor)
+        xb_server.shutdown_plugins(mut srv)
         return 1u8
     }
     srv.log_line("Listening on port $actual_port (rcon=$actual_rcon_port, forwarding=$fwd_str, vanilla_data=$vd_str, generator=$gen_str, dim=$dim_str, seed=$seed_val, threads=$effective_threads)")
@@ -1147,8 +1173,10 @@ priv fn start_live_or_standby(
     exit_code
 }
 
-priv fn run_with_drivers(
+priv fn run_with_service_driver(
     relay: xb_http_tls.PostRelay,
+    svc_relay: xb_http_tls.ServiceRelay,
+    move svc_routes: Vec<xb_http_tls.ServiceRoute>,
     peer_key: u64,
     hot_standby_fd: i32,
     effective_threads: u64,
@@ -1159,6 +1187,7 @@ priv fn run_with_drivers(
 ) -> u8 needs { xb_hot_restart.HotRestartProc, xb_hot_restart.HotRestartSys, std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Net, std.sys.Stdio, std.os.Libc, std.tasks.Tasks, xb_plugins.HotLoader, xb_native_host.NativeDl, xb_http_tls.Native } {
     scope {
         let relay_task = fork { relay.run() }
+        let svc_task = fork { svc_relay.run(svc_routes) }
         let rc: u8 = provide { xb_net.PeerTracking(peer_key) } {
             start_live_or_standby(
                 hot_standby_fd,
@@ -1169,9 +1198,61 @@ priv fn run_with_drivers(
                 move vdata,
             )
         }
+        svc_relay.close()
         relay.close()
+        std.tasks.Task.join_ok(move svc_task)
         std.tasks.Task.join_ok(move relay_task)
         rc
+    }
+}
+
+priv fn run_with_drivers(
+    relay: xb_http_tls.PostRelay,
+    move service_driver: Option<ServiceDriver>,
+    peer_key: u64,
+    hot_standby_fd: i32,
+    effective_threads: u64,
+    has_vanilla: bool,
+    move cfg: xb_server.ServerConfig,
+    move synced: xb_synced_reg.SyncedRegistries,
+    move vdata: Option<xb_data.VanillaData>,
+) -> u8 needs { xb_hot_restart.HotRestartProc, xb_hot_restart.HotRestartSys, std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Net, std.sys.Stdio, std.os.Libc, std.tasks.Tasks, xb_plugins.HotLoader, xb_native_host.NativeDl, xb_http_tls.Native } {
+    match move service_driver {
+        .None => {
+            scope {
+                let relay_task = fork { relay.run() }
+                let rc: u8 = provide { xb_net.PeerTracking(peer_key) } {
+                    start_live_or_standby(
+                        hot_standby_fd,
+                        effective_threads,
+                        has_vanilla,
+                        move cfg,
+                        move synced,
+                        move vdata,
+                    )
+                }
+                relay.close()
+                std.tasks.Task.join_ok(move relay_task)
+                rc
+            }
+        },
+        .Some(sd) => {
+            let ServiceDriver { relay: svc_relay, key: skey, routes: svc_routes } = move sd
+            let rc: u8 = run_with_service_driver(
+                relay,
+                svc_relay,
+                move svc_routes,
+                peer_key,
+                hot_standby_fd,
+                effective_threads,
+                has_vanilla,
+                move cfg,
+                move synced,
+                move vdata,
+            )
+            xb_http_tls.ServiceRelay.release(move svc_relay, skey)
+            rc
+        },
     }
 }
 
@@ -1214,7 +1295,7 @@ Core Options:
   --threads <1..=256>                Worker thread count
   --max-ticks <n>                    Stop after n ticks
   --tui                              Enable interactive terminal dashboard
-  --plugin <name=path.so>            Load hot-reload Blood plugin at startup
+  --plugin <name=path.so|path.dll>   Load hot-reload Blood plugin at startup
   --plugin-dir <dir>                 Directory of hot-reload Blood plugins
   --native-plugins                   Enable native addon loader
   --native-plugin-dir <dir>          Directory of native addons
@@ -1225,6 +1306,9 @@ Optional Operations & Profiling:
   --profiler-port <port>             Bind loopback HTTP /metrics server (0 disables)
   --replay-dir <dir>                 Enable replay recorder using <dir>
   --worldgen <vanilla|flat>          Select worldgen profile (default: vanilla)
+
+Environment:
+  BEICHEN_SERVICE_FILE
 """
 }
 
@@ -1289,6 +1373,10 @@ pub fn run_server(args: [str]) -> u8 needs { xb_hot_restart.HotRestartProc, xb_h
             write_err("error: $msg")
             return 2u8
         },
+    }
+    base_cfg.enable_bug_reports = match std.sys.Env.var("BEICHEN_BUG_REPORTS") {
+        .Some(v) => v == "1" || v == "true" || v == "TRUE" || v == "yes" || v == "YES",
+        .None => false,
     }
     let parsed = match apply_cli_overrides(args, move base_cfg) {
         .Ok(o) => o,
@@ -1434,6 +1522,20 @@ pub fn run_server(args: [str]) -> u8 needs { xb_hot_restart.HotRestartProc, xb_h
         has_vanilla = true
     }
 
+    let svc_grants: Vec<xb_http_tls.ServiceGrant> = []
+    let svc_routes_opt: Option<Vec<xb_http_tls.ServiceRoute>> = .None
+    match move load_service_config_from_env() {
+        .Disabled => (),
+        .Error { exit_code, message } => {
+            write_err("error: $message")
+            return exit_code
+        },
+        .Loaded { grants, routes } => {
+            svc_grants = move grants
+            svc_routes_opt = .Some(move routes)
+        },
+    }
+
     cfg.http_live = true
     let key = xb_net.new_peer_table()
     cfg.peer_key = key
@@ -1447,8 +1549,31 @@ pub fn run_server(args: [str]) -> u8 needs { xb_hot_restart.HotRestartProc, xb_h
         return 1u8
     }
 
+    let service_driver: Option<ServiceDriver> = match move svc_routes_opt {
+        .None => .None,
+        .Some(svc_routes) => {
+            let svc_relay = xb_http_tls.ServiceRelay.new()
+            let skey = svc_relay.attach()
+            if skey == 0u64 {
+                write_err("error: failed to attach service relay")
+                xb_http_tls.ServiceRelay.release(move svc_relay, skey)
+                xb_http_tls.PostRelay.release(move relay, rkey)
+                xb_net.drop_peer_table(key)
+                return 1u8
+            }
+            cfg.service_relay = skey
+            cfg.service_grants = move svc_grants
+            .Some(ServiceDriver {
+                relay: move svc_relay,
+                key: skey,
+                routes: move svc_routes,
+            })
+        },
+    }
+
     let exit_code: u8 = run_with_drivers(
         relay,
+        move service_driver,
         key,
         parsed.hot_standby_fd,
         effective_threads,

@@ -1,0 +1,166 @@
+/// Regression tests for `/summon` and `/data merge` mob metadata field normalization,
+/// tadpole `AgeLocked` persistence/growth gating, panda `UnhappyCounter` decay, and
+/// falling-block `0.98f32` drag + block-derived display names.
+namespace xb_server
+
+priv fn sa_meta_int(meta: xb_proto.SetEntityData, kind: xb_mobs.MobKind, want_idx: u8) -> Option<i32> {
+    let r = xb_proto.PacketReader.new(meta.raw_entries.view_of())
+    let res: Option<i32> = try {
+        let found: Option<i32> = .None
+        while !r.is_empty() {
+            let idx = r.read_u8()?
+            let ser = r.read_varint()?
+            if idx == want_idx && ser == 1i32 {
+                found = .Some(r.read_varint()?)
+            } else {
+                let (cont, _, _) = s8_meta_skip_and_is_default(kind, idx, ser, mut r)?
+                if !cont {
+                    break
+                }
+            }
+        }
+        found
+    } catch {
+        err => {
+            let _ = err
+            .None
+        },
+    }
+    res
+}
+
+test "summon and data merge normalize tadpole age lock and gate ambient growth" {
+    let cfg = ServerConfig.default()
+    cfg.compression_threshold = -1
+    let srv = ServerState.minimal(move cfg)
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs, xb_plugins.HotLoader.Noop, xb_net.NetTransport.Loopback(hub_lay) } {
+        let tad = srv.stage8.mobs.spawn_mob(.Tadpole, 2.5, 64.0, 0.5)
+        let nbt = xb_nbt.NbtCompound.new()
+        nbt.put_int("Age", 23990i32)
+        nbt.put_int("AgeLocked", 1i32)
+        s7_apply_summon_nbt(mut srv, tad, nbt)
+
+        assert s8_mob_is_age_locked(srv, tad)
+        assert !srv.stage8.ambient_store.tadpoles.contains(tad)
+        s8_tick_mob_extra_synced_timers(mut srv)
+        assert s8_tadpole_live_age(srv, tad, 0i32) == 23990i32
+
+        let data = s7_data_entity_compound(srv, tad.cast_signed())
+        assert data.get_bool("AgeLocked") == .Some(true)
+        assert data.get_int("Age") == .Some(23990i32)
+
+        let unlock = xb_nbt.NbtCompound.new()
+        unlock.put_int("AgeLocked", 0i32)
+        let _ = xb_commands.merge_compound(mut data, unlock)
+        assert s7_set_data_entity(mut srv, tad.cast_signed(), data)
+        assert !s8_mob_is_age_locked(srv, tad)
+        assert srv.stage8.ambient_store.tadpoles.contains(tad)
+        assert s8_tadpole_live_age(srv, tad, 0i32) == 23990i32
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "summon panda unhappy counter normalizes numeric tags and decays per tick" {
+    let cfg = ServerConfig.default()
+    cfg.compression_threshold = -1
+    let srv = ServerState.minimal(move cfg)
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs, xb_plugins.HotLoader.Noop, xb_net.NetTransport.Loopback(hub_lay) } {
+        let panda = srv.stage8.mobs.spawn_mob(.Panda, 3.5, 64.0, 0.5)
+        let nbt = xb_nbt.NbtCompound.new()
+        nbt.put_short("UnhappyCounter", 40i16)
+        s7_apply_summon_nbt(mut srv, panda, nbt)
+
+        assert s8_mob_unhappy_counter(srv, panda) == 40i32
+        let m0 = s8_make_mob_metadata(srv, panda, 0u8, xb_proto.POSE_STANDING, 20.0f32)
+        assert sa_meta_int(m0, .Panda, 18u8) == .Some(40i32)
+
+        s8_tick_mob_extra_synced_timers(mut srv)
+        assert s8_mob_unhappy_counter(srv, panda) == 39i32
+        let m1 = s8_make_mob_metadata(srv, panda, 0u8, xb_proto.POSE_STANDING, 20.0f32)
+        assert sa_meta_int(m1, .Panda, 18u8) == .Some(39i32)
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "summon normalizes ageable age, zombie villager finalized flag, and slime size clamp" {
+    let srv = ServerState.minimal(ServerConfig.default())
+
+    let cow = srv.stage8.mobs.spawn_mob(.Cow, 0.5, 64.0, 0.5)
+    let cnbt = xb_nbt.NbtCompound.new()
+    cnbt.put_int("Age", -24000i32)
+    s7_apply_summon_nbt(mut srv, cow, cnbt)
+    assert s8_mob_is_baby(srv, cow)
+
+    let zv_plain = srv.stage8.mobs.spawn_mob(.ZombieVillager, 1.5, 64.0, 0.5)
+    s7_apply_summon_nbt(mut srv, zv_plain, xb_nbt.NbtCompound.new())
+    match srv.stage8.mob_nbt_extra.get_view(zv_plain) {
+        .Some(ex) => assert ex.get_bool("VillagerDataFinalized") == .Some(false),
+        .None => assert false,
+    }
+
+    let zv_data = srv.stage8.mobs.spawn_mob(.ZombieVillager, 2.5, 64.0, 0.5)
+    let znbt = xb_nbt.NbtCompound.new()
+    let vd = xb_nbt.NbtCompound.new()
+    vd.put_str("type", "minecraft:plains")
+    vd.put_str("profession", "minecraft:farmer")
+    vd.put_int("level", 2i32)
+    znbt.put_compound("VillagerData", move vd)
+    s7_apply_summon_nbt(mut srv, zv_data, znbt)
+    match srv.stage8.mob_nbt_extra.get_view(zv_data) {
+        .Some(ex) => assert ex.get_bool("VillagerDataFinalized") == .Some(true),
+        .None => assert false,
+    }
+
+    let slime = srv.stage8.mobs.spawn_mob(.Slime, 3.5, 64.0, 0.5)
+    let snbt = xb_nbt.NbtCompound.new()
+    snbt.put_int("Size", 200i32)
+    s7_apply_summon_nbt(mut srv, slime, snbt)
+    match srv.stage8.mob_nbt_extra.get_view(slime) {
+        .Some(ex) => assert ex.get_int("Size") == .Some(126i32),
+        .None => assert false,
+    }
+}
+
+test "falling block uses f32-widened drag and block-derived display names" {
+    let cfg = ServerConfig.default()
+    cfg.compression_threshold = -1
+    let srv = ServerState.minimal(move cfg)
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs, xb_plugins.HotLoader.Noop, xb_net.NetTransport.Loopback(hub_lay) } {
+        let fb = S7FallingBlock {
+            entity_id: 900i32,
+            pos_x: 0.5,
+            pos_y: 80.0,
+            pos_z: 0.5,
+            vel_x: 0.05,
+            vel_y: 0.0,
+            vel_z: 0.02,
+            state_id: 0u32,
+            start_y: 80.0,
+            fall_ticks: 0u32,
+            hurt_entities: false,
+            alive: true,
+        }
+        let next = s7_step_one_falling_block(mut srv, mut fb)
+        assert next.vel_x == 0.05 * 0.98f32.to_f64()
+        assert next.vel_y == -0.04 * 0.98f32.to_f64()
+        assert next.vel_z == 0.02 * 0.98f32.to_f64()
+
+        srv.stage7.lang.insert("entity.minecraft.falling_block_type", "Falling %s")
+        srv.stage7.lang.insert("block.minecraft.sand", "Sand")
+        srv.stage7.lang.insert("block.minecraft.anvil", "Anvil")
+        let sand_label = s7_block_display_name(srv, "minecraft:sand")
+        let anvil_label = s7_block_display_name(srv, "minecraft:anvil")
+        assert s7_lang_format(s7_lang(srv, "entity.minecraft.falling_block_type"), [sand_label]) == "Falling Sand"
+        assert s7_lang_format(s7_lang(srv, "entity.minecraft.falling_block_type"), [anvil_label]) == "Falling Anvil"
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}

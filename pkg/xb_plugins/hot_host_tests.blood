@@ -1,0 +1,442 @@
+/// Ownership, deep-copy, and dispatch sanitization tests for `hot_host.blood`.
+namespace xb_plugins
+
+test "mixed message dispatch preserves voice origin and rejects a forged owner" {
+    let ctx = xb_api.HotPluginContext.new("xb_voice")
+    let out: Vec<xb_api.PluginAction> = []
+    ctx.emit_voice_session(9u64, [], "127.0.0.1", 27590, [])
+    drain_actions_for_owner("unrelated", mut ctx, mut out)
+    assert out.is_empty()
+    ctx.plugin_name = "xb_voice"
+    ctx.emit_voice_session(9u64, [], "127.0.0.1", 27590, [])
+    drain_actions_for_owner("xb_voice", mut ctx, mut out)
+    assert out.len() == 1u64
+    assert out[0] is .VoiceSession { owner, target, .. } && owner == "xb_voice" && target == 9u64
+}
+test "service requests reject forged owners and bind unclaimed requests to the dispatch slot" {
+    let ctx = xb_api.HotPluginContext.new("plugin_alpha")
+    ctx.actions.push(.ServiceRequest {
+        owner: "plugin_beta",
+        request: 10u64,
+        service: "relay",
+        method: "POST",
+        path: "/v1/items",
+        json_body: "{\"v\":1}",
+        timeout_ms: 2500u32,
+    })
+    let out: Vec<xb_api.PluginAction> = []
+    drain_actions_for_owner("plugin_alpha", mut ctx, mut out)
+    assert ctx.actions.is_empty()
+    assert ctx.plugin_name == "plugin_alpha"
+    assert out.is_empty()
+
+    ctx.plugin_name = xb_api.own_str("plugin_beta")
+    ctx.emit_service_request(11u64, "relay", "POST", "/v1/items", "{}", 1000u32)
+    drain_actions_for_owner("plugin_alpha", mut ctx, mut out)
+    assert ctx.actions.is_empty()
+    assert ctx.plugin_name == "plugin_alpha"
+    assert out.is_empty()
+
+    ctx.actions.push(.ServiceRequest {
+        owner: "plugin_alpha",
+        request: 12u64,
+        service: "relay",
+        method: "GET",
+        path: "/v1/ping",
+        json_body: "",
+        timeout_ms: 500u32,
+    })
+    drain_actions_for_owner("", mut ctx, mut out)
+    assert ctx.actions.is_empty()
+    assert out.is_empty()
+
+    ctx.actions.push(.ServiceRequest {
+        owner: "", request: 13u64, service: "relay", method: "GET",
+        path: "/v1/ping", json_body: "", timeout_ms: 500u32,
+    })
+    drain_actions_for_owner("plugin_alpha", mut ctx, mut out)
+    assert out.len() == 1u64
+    assert out[0] is .ServiceRequest { owner, request, .. }
+        && owner == "plugin_alpha" && request == 13u64
+}
+
+test "drain_targeted_actions_for_owner enforces ServiceRequest owner on real consumed context" {
+    let ctx = xb_api.HotPluginContext.new("plugin_alpha")
+    ctx.actions.push(.ServiceRequest {
+        owner: "plugin_beta",
+        request: 20u64,
+        service: "relay",
+        method: "POST",
+        path: "/v1/forged",
+        json_body: "{\"forged\":true}",
+        timeout_ms: 2000u32,
+    })
+    ctx.emit_service_request(
+        21u64,
+        "relay_service_name_over_inline_bytes",
+        "POST",
+        "/v1/items/create_over_inline_storage",
+        "{\"payload\":\"value_exceeding_inline_storage_bytes\"}",
+        3000u32,
+    )
+    let out: Vec<xb_api.PluginAction> = []
+    drain_targeted_actions_for_owner("plugin_alpha", "plugin_beta", 7u64, mut ctx, mut out)
+    assert ctx.actions.is_empty()
+    assert ctx.plugin_name == "plugin_alpha"
+    assert out.len() == 1u64
+    ctx.plugin_name = xb_api.own_str("mutated_after_drain")
+    assert out[0] is .ServiceRequest { owner, request, service, method, path, json_body, timeout_ms }
+        && owner == "plugin_alpha"
+        && request == 21u64
+        && service == "relay_service_name_over_inline_bytes"
+        && method == "POST"
+        && path == "/v1/items/create_over_inline_storage"
+        && json_body == "{\"payload\":\"value_exceeding_inline_storage_bytes\"}"
+        && timeout_ms == 3000u32
+}
+
+layer HotLoader.WallClockMock: HotLoader {
+    fn open(path: str) -> u64 {
+        if path == "/tmp/wc_alpha.so" { 3101u64 }
+        else if path == "/tmp/wc_beta.so" { 3102u64 }
+        else if path == "/tmp/wc_alpha_v2.so" { 3103u64 }
+        else { 0u64 }
+    }
+    fn abi_version(lib: u64) -> u32 {
+        if lib == 3101u64 || lib == 3102u64 || lib == 3103u64 {
+            xb_api.HOT_ABI_VERSION
+        } else {
+            0u32
+        }
+    }
+    fn resolve_on_event(lib: u64) -> u64 { lib }
+    fn invoke_on_event(_fn_ptr: u64, ctx_handle: u64) -> i32 {
+        std.hot.with_box_mut<xb_api.HotPluginContext, ()>(ctx_handle) { mut ctx =>
+            if ctx.event_kind == xb_api.HOT_EVENT_RELOAD {
+                let _ = ctx.kv.remove(HOST_WALL_CLOCK_EPOCH_KEY)
+                let _ = ctx.kv.remove(HOST_WALL_CLOCK_UNIX_MS_KEY)
+            }
+        }
+        xb_api.HOT_RET_ALLOW
+    }
+    fn invoke_unguarded(_fn_ptr: u64, _ctx_handle: u64) -> i32 { xb_api.HOT_RET_ALLOW }
+    fn close(_lib: u64) -> i32 { 0i32 }
+    fn last_error() -> str { "" }
+}
+
+test "wall clock runtime inputs publish exact epoch seconds and milliseconds to every owner on change" {
+    let mgr = HotPluginManager.new()
+    provide { HotLoader.WallClockMock } {
+        assert mgr.load_plugin("alpha", "/tmp/wc_alpha.so", 1u64, 0u64).is_ok()
+        assert mgr.load_plugin("beta", "/tmp/wc_beta.so", 1u64, 0u64).is_ok()
+        let alpha_h = mgr.entries[0].ctx_handle
+        let beta_h = mgr.entries[1].ctx_handle
+
+        mgr.sync_wall_clock(1766620800_950i64)
+        std.hot.with_box<xb_api.HotPluginContext, ()>(alpha_h) { ctx =>
+            assert ctx.kv.get_view(HOST_WALL_CLOCK_EPOCH_KEY) is .Some(v) && v == "1766620800"
+            assert ctx.kv.get_view(HOST_WALL_CLOCK_UNIX_MS_KEY) is .Some(v) && v == "1766620800950"
+            assert ctx.kv.len() == 2u64
+            assert !ctx.kv.contains("host.time.1")
+            assert ctx.persisted_data.is_empty()
+        }
+        std.hot.with_box<xb_api.HotPluginContext, ()>(beta_h) { ctx =>
+            assert ctx.kv.get_view(HOST_WALL_CLOCK_EPOCH_KEY) is .Some(v) && v == "1766620800"
+            assert ctx.kv.get_view(HOST_WALL_CLOCK_UNIX_MS_KEY) is .Some(v) && v == "1766620800950"
+            assert ctx.kv.len() == 2u64
+            assert ctx.persisted_data.is_empty()
+        }
+
+        mgr.sync_wall_clock(1766620800_950i64)
+        std.hot.with_box<xb_api.HotPluginContext, ()>(alpha_h) { ctx =>
+            assert ctx.kv.get_view(HOST_WALL_CLOCK_EPOCH_KEY) is .Some(v) && v == "1766620800"
+            assert ctx.kv.get_view(HOST_WALL_CLOCK_UNIX_MS_KEY) is .Some(v) && v == "1766620800950"
+        }
+
+        mgr.sync_wall_clock(1766620800_999i64)
+        std.hot.with_box<xb_api.HotPluginContext, ()>(alpha_h) { ctx =>
+            assert ctx.kv.get_view(HOST_WALL_CLOCK_EPOCH_KEY) is .Some(v) && v == "1766620800"
+            assert ctx.kv.get_view(HOST_WALL_CLOCK_UNIX_MS_KEY) is .Some(v) && v == "1766620800999"
+        }
+        std.hot.with_box<xb_api.HotPluginContext, ()>(beta_h) { ctx =>
+            assert ctx.kv.get_view(HOST_WALL_CLOCK_EPOCH_KEY) is .Some(v) && v == "1766620800"
+            assert ctx.kv.get_view(HOST_WALL_CLOCK_UNIX_MS_KEY) is .Some(v) && v == "1766620800999"
+        }
+
+        mgr.sync_wall_clock(1766620801_000i64)
+        std.hot.with_box<xb_api.HotPluginContext, ()>(alpha_h) { ctx =>
+            assert ctx.kv.get_view(HOST_WALL_CLOCK_EPOCH_KEY) is .Some(v) && v == "1766620801"
+            assert ctx.kv.get_view(HOST_WALL_CLOCK_UNIX_MS_KEY) is .Some(v) && v == "1766620801000"
+        }
+        std.hot.with_box<xb_api.HotPluginContext, ()>(beta_h) { ctx =>
+            assert ctx.kv.get_view(HOST_WALL_CLOCK_EPOCH_KEY) is .Some(v) && v == "1766620801"
+            assert ctx.kv.get_view(HOST_WALL_CLOCK_UNIX_MS_KEY) is .Some(v) && v == "1766620801000"
+        }
+        mgr.close_all()
+    }
+}
+
+test "wall clock stays available to owners loaded or reloaded at an unchanged time" {
+    let mgr = HotPluginManager.new()
+    provide { HotLoader.WallClockMock } {
+        assert mgr.load_plugin("alpha", "/tmp/wc_alpha.so", 1u64, 0u64).is_ok()
+        let alpha_h = mgr.entries[0].ctx_handle
+        let stable_ms = 1766620800_500i64
+        mgr.sync_wall_clock(stable_ms)
+        std.hot.with_box<xb_api.HotPluginContext, ()>(alpha_h) { ctx =>
+            assert ctx.kv.get_view(HOST_WALL_CLOCK_UNIX_MS_KEY) is .Some(v) && v == "1766620800500"
+        }
+
+        assert mgr.load_plugin("beta", "/tmp/wc_beta.so", 2u64, 0u64).is_ok()
+        let beta_h = mgr.entries[1].ctx_handle
+        mgr.sync_wall_clock(stable_ms)
+        std.hot.with_box<xb_api.HotPluginContext, ()>(beta_h) { ctx =>
+            assert ctx.kv.get_view(HOST_WALL_CLOCK_EPOCH_KEY) is .Some(v) && v == "1766620800"
+            assert ctx.kv.get_view(HOST_WALL_CLOCK_UNIX_MS_KEY) is .Some(v) && v == "1766620800500"
+        }
+        std.hot.with_box<xb_api.HotPluginContext, ()>(alpha_h) { ctx =>
+            assert ctx.kv.get_view(HOST_WALL_CLOCK_UNIX_MS_KEY) is .Some(v) && v == "1766620800500"
+        }
+
+        assert mgr.reload_plugin("alpha", .Some("/tmp/wc_alpha_v2.so"), 3u64, 0u64).is_ok()
+        mgr.publish_wall_clock(stable_ms)
+        std.hot.with_box<xb_api.HotPluginContext, ()>(alpha_h) { ctx =>
+            assert ctx.kv.get_view(HOST_WALL_CLOCK_EPOCH_KEY) is .Some(v) && v == "1766620800"
+            assert ctx.kv.get_view(HOST_WALL_CLOCK_UNIX_MS_KEY) is .Some(v) && v == "1766620800500"
+        }
+        std.hot.with_box<xb_api.HotPluginContext, ()>(beta_h) { ctx =>
+            assert ctx.kv.get_view(HOST_WALL_CLOCK_EPOCH_KEY) is .Some(v) && v == "1766620800"
+            assert ctx.kv.get_view(HOST_WALL_CLOCK_UNIX_MS_KEY) is .Some(v) && v == "1766620800500"
+        }
+        mgr.close_all()
+    }
+}
+
+test "wall clock runtime inputs disappear for zero and negative times without tick fallback" {
+    let mgr = HotPluginManager.new()
+    provide { HotLoader.WallClockMock } {
+        assert mgr.load_plugin("alpha", "/tmp/wc_alpha.so", 50u64, 0u64).is_ok()
+        let alpha_h = mgr.entries[0].ctx_handle
+        std.hot.with_box_mut<xb_api.HotPluginContext, ()>(alpha_h) { mut ctx =>
+            ctx.kv.insert(xb_api.own_str(HOST_WALL_CLOCK_EPOCH_KEY), xb_api.own_str("stale"))
+            ctx.kv.insert(xb_api.own_str(HOST_WALL_CLOCK_UNIX_MS_KEY), xb_api.own_str("-1"))
+        }
+        mgr.sync_wall_clock(0i64)
+        std.hot.with_box<xb_api.HotPluginContext, ()>(alpha_h) { ctx =>
+            assert ctx.kv.get_view(HOST_WALL_CLOCK_EPOCH_KEY).is_none()
+            assert ctx.kv.get_view(HOST_WALL_CLOCK_UNIX_MS_KEY).is_none()
+            assert ctx.persisted_data.is_empty()
+        }
+        mgr.sync_wall_clock(-5000i64)
+        std.hot.with_box<xb_api.HotPluginContext, ()>(alpha_h) { ctx =>
+            assert ctx.kv.get_view(HOST_WALL_CLOCK_EPOCH_KEY).is_none()
+            assert ctx.kv.get_view(HOST_WALL_CLOCK_UNIX_MS_KEY).is_none()
+        }
+        mgr.sync_wall_clock(1700000000_001i64)
+        std.hot.with_box<xb_api.HotPluginContext, ()>(alpha_h) { ctx =>
+            assert ctx.kv.get_view(HOST_WALL_CLOCK_EPOCH_KEY) is .Some(v) && v == "1700000000"
+            assert ctx.kv.get_view(HOST_WALL_CLOCK_UNIX_MS_KEY) is .Some(v) && v == "1700000000001"
+        }
+        mgr.sync_wall_clock(0i64)
+        std.hot.with_box<xb_api.HotPluginContext, ()>(alpha_h) { ctx =>
+            assert ctx.kv.get_view(HOST_WALL_CLOCK_EPOCH_KEY).is_none()
+            assert ctx.kv.get_view(HOST_WALL_CLOCK_UNIX_MS_KEY).is_none()
+        }
+        mgr.close_all()
+    }
+}
+
+test "drain_actions_for_owner deep-owns sound, viewer-list, and attribute modifier actions" {
+    let ctx = xb_api.HotPluginContext.new("plugin_alpha")
+    let world = xb_api.own_str("minecraft:overworld_custom_dimension_name")
+    let sound_id = xb_api.own_str("minecraft:entity.ender_dragon.growl_custom")
+    let attribute = xb_api.own_str("minecraft:generic.movement_speed_override")
+    let modifier_id = xb_api.own_str("xb_plugins:modifier_exceeding_inline_storage")
+
+    ctx.emit_play_sound(7u64, world, sound_id, 2i32, 1.5, 64.0, -3.25, 0.75f32, 1.25f32)
+    ctx.emit_set_viewer_list_visibility(7u64, 9u64, false)
+    ctx.emit_clear_viewer_list_visibility(0u64, 9u64)
+    ctx.emit_add_attribute_modifier(7u64, attribute, modifier_id, 0.15, 1i32)
+    ctx.emit_remove_attribute_modifier(7u64, attribute, modifier_id)
+
+    world.push("_mut")
+    sound_id.push("_mut")
+    attribute.push("_mut")
+    modifier_id.push("_mut")
+
+    let out: Vec<xb_api.PluginAction> = []
+    drain_actions_for_owner("plugin_alpha", mut ctx, mut out)
+    clear_transient_fields(mut ctx)
+
+    assert out.len() == 5u64
+    assert out[0] is .PlaySound { target, world: w, sound_id: s, source, x, y, z, volume, pitch }
+        && target == 7u64
+        && w == "minecraft:overworld_custom_dimension_name"
+        && s == "minecraft:entity.ender_dragon.growl_custom"
+        && source == 2i32
+        && x == 1.5 && y == 64.0 && z == -3.25
+        && volume == 0.75f32 && pitch == 1.25f32
+    assert out[1] is .SetViewerListVisibility { viewer, target, listed }
+        && viewer == 7u64 && target == 9u64 && !listed
+    assert out[2] is .ClearViewerListVisibility { viewer, target }
+        && viewer == 0u64 && target == 9u64
+    assert out[3] is .AddAttributeModifier { target, attribute: a, modifier_id: m, amount, operation }
+        && target == 7u64
+        && a == "minecraft:generic.movement_speed_override"
+        && m == "xb_plugins:modifier_exceeding_inline_storage"
+        && amount == 0.15 && operation == 1i32
+    assert out[4] is .RemoveAttributeModifier { target, attribute: a, modifier_id: m }
+        && target == 7u64
+        && a == "minecraft:generic.movement_speed_override"
+        && m == "xb_plugins:modifier_exceeding_inline_storage"
+}
+
+priv fn sim_owner_edge_mod(mut ctx: xb_api.HotPluginContext) -> i32 {
+    if ctx.event_kind == xb_api.HOT_EVENT_TICK {
+        ctx.plugin_name = xb_api.own_str("forged_owner")
+        ctx.actions.push(.SavePluginData {
+            plugin_name: "forged_owner",
+            key: "k_bad",
+            value: "v_bad",
+        })
+        ctx.actions.push(.SavePluginData {
+            plugin_name: "",
+            key: "k_ok",
+            value: "value_exceeding_inline_storage_bytes",
+        })
+        ctx.emit_play_sound(
+            0u64,
+            "minecraft:overworld_custom_dimension_name",
+            "minecraft:block.note_block.pling_custom",
+            1i32,
+            0.0,
+            64.0,
+            0.0,
+            1.0f32,
+            1.0f32,
+        )
+        ctx.emit_add_attribute_modifier(
+            5u64,
+            "minecraft:generic.attack_damage_override",
+            "xb_plugins:sim_mod_attr_over_inline_bytes",
+            2.5,
+            0i32,
+        )
+        ctx.emit_remove_attribute_modifier(
+            5u64,
+            "minecraft:generic.attack_damage_override",
+            "xb_plugins:sim_mod_attr_over_inline_bytes",
+        )
+        ctx.emit_set_viewer_list_visibility(5u64, 8u64, true)
+        ctx.emit_clear_viewer_list_visibility(5u64, 8u64)
+    }
+    xb_api.HOT_RET_ALLOW
+}
+
+test "SimHost enforces owner verification and preserves owned copies for new actions" {
+    let host = SimHost.new()
+    assert host.register_mod("mod_alpha", sim_owner_edge_mod).is_ok()
+    let out = host.step_ticks(1u64)
+    assert host.entries[0].ctx.plugin_name == "mod_alpha"
+    assert host.get_persisted_kv("forged_owner", "k_bad").is_none()
+    assert host.get_persisted_kv("mod_alpha", "k_ok") is .Some(v)
+        && v == "value_exceeding_inline_storage_bytes"
+    assert out.len() == 6u64
+    assert host.action_log.len() == 6u64
+    assert out[0] is .SavePluginData { plugin_name, key, .. }
+        && plugin_name == "mod_alpha" && key == "k_ok"
+    assert out[1] is .PlaySound { world, sound_id, .. }
+        && world == "minecraft:overworld_custom_dimension_name"
+        && sound_id == "minecraft:block.note_block.pling_custom"
+    assert out[2] is .AddAttributeModifier { attribute, modifier_id, .. }
+        && attribute == "minecraft:generic.attack_damage_override"
+        && modifier_id == "xb_plugins:sim_mod_attr_over_inline_bytes"
+    assert out[3] is .RemoveAttributeModifier { attribute, modifier_id, .. }
+        && attribute == "minecraft:generic.attack_damage_override"
+        && modifier_id == "xb_plugins:sim_mod_attr_over_inline_bytes"
+    assert out[4] is .SetViewerListVisibility { viewer, target, listed }
+        && viewer == 5u64 && target == 8u64 && listed
+    assert out[5] is .ClearViewerListVisibility { viewer, target }
+        && viewer == 5u64 && target == 8u64
+}
+
+layer HotLoader.TickRosterMock: HotLoader {
+    fn open(path: str) -> u64 {
+        if path == "/tmp/roster_alpha.so" { 3201u64 }
+        else if path == "/tmp/roster_beta.so" { 3202u64 }
+        else { 0u64 }
+    }
+    fn abi_version(lib: u64) -> u32 {
+        if lib == 3201u64 || lib == 3202u64 { xb_api.HOT_ABI_VERSION } else { 0u32 }
+    }
+    fn resolve_on_event(lib: u64) -> u64 { lib }
+    fn invoke_on_event(_fn_ptr: u64, ctx_handle: u64) -> i32 {
+        std.hot.with_box_mut<xb_api.HotPluginContext, ()>(ctx_handle) { mut ctx =>
+            if ctx.event_kind == xb_api.HOT_EVENT_TICK {
+                let names = xb_api.own_str_vec(ctx.online_players.view_of())
+                ctx.kv.insert("last_count", "${ctx.players_online}")
+                ctx.kv.insert("last_roster", std.text.join(names, ","))
+                ctx.online_players.push("StaleGhost")
+            }
+        }
+        xb_api.HOT_RET_ALLOW
+    }
+    fn invoke_unguarded(_fn_ptr: u64, _ctx_handle: u64) -> i32 { xb_api.HOT_RET_ALLOW }
+    fn close(_lib: u64) -> i32 { 0i32 }
+    fn last_error() -> str { "" }
+}
+
+test "dispatch_tick_with_players supplies authoritative roster and clears stale entries after quit" {
+    let mgr = HotPluginManager.new()
+    provide { HotLoader.TickRosterMock } {
+        assert mgr.load_plugin("alpha", "/tmp/roster_alpha.so", 1u64, 0u64).is_ok()
+        assert mgr.load_plugin("beta", "/tmp/roster_beta.so", 1u64, 0u64).is_ok()
+        let alpha_h = mgr.entries[0].ctx_handle
+        let beta_h = mgr.entries[1].ctx_handle
+        let actions: Vec<xb_api.PluginAction> = []
+
+        let two: Vec<str> = [xb_api.own_str("Alice"), xb_api.own_str("Bob")]
+        mgr.dispatch_tick_with_players(10u64, two.len(), two.view_of(), mut actions)
+        for h in [alpha_h, beta_h] {
+            std.hot.with_box<xb_api.HotPluginContext, ()>(h) { ctx =>
+                assert ctx.kv.get_view("last_count") is .Some(c) && c == "2"
+                assert ctx.kv.get_view("last_roster") is .Some(r) && r == "Alice,Bob"
+                assert ctx.online_players.is_empty()
+            }
+        }
+
+        // Seed stale roster entry before dispatching post-quit roster.
+        std.hot.with_box_mut<xb_api.HotPluginContext, ()>(alpha_h) { mut ctx =>
+            ctx.online_players.push("Alice")
+        }
+        let one: Vec<str> = [xb_api.own_str("Bob")]
+        mgr.dispatch_tick_with_players(11u64, one.len(), one.view_of(), mut actions)
+        for h in [alpha_h, beta_h] {
+            std.hot.with_box<xb_api.HotPluginContext, ()>(h) { ctx =>
+                assert ctx.kv.get_view("last_count") is .Some(c) && c == "1"
+                assert ctx.kv.get_view("last_roster") is .Some(r) && r == "Bob"
+                assert ctx.online_players.is_empty()
+            }
+        }
+
+        let empty: Vec<str> = []
+        mgr.dispatch_tick_with_players(12u64, empty.len(), empty.view_of(), mut actions)
+        for h in [alpha_h, beta_h] {
+            std.hot.with_box<xb_api.HotPluginContext, ()>(h) { ctx =>
+                assert ctx.kv.get_view("last_count") is .Some(c) && c == "0"
+                assert ctx.kv.get_view("last_roster") is .Some(r) && r == ""
+                assert ctx.online_players.is_empty()
+            }
+        }
+        mgr.dispatch_tick(13u64, 0u64, mut actions)
+        for h in [alpha_h, beta_h] {
+            std.hot.with_box<xb_api.HotPluginContext, ()>(h) { ctx =>
+                assert ctx.kv.get_view("last_count") is .Some(c) && c == "0"
+                assert ctx.kv.get_view("last_roster") is .Some(r) && r == ""
+                assert ctx.online_players.is_empty()
+            }
+        }
+        mgr.close_all()
+    }
+}
+

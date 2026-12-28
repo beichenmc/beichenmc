@@ -1,0 +1,695 @@
+/// Viewer identity, hidden-path filtering, root deduplication, and UTF-16
+/// `CommandSuggestions` reply helpers shared by `send_commands_packet` and
+/// `play_handle_command_suggestion`.
+namespace xb_server
+
+/// Resolved viewer identity and hidden command paths for one connection.
+pub struct CommandViewer {
+    pub op: u8,
+    pub name: str,
+    pub uuid: str,
+    pub hidden_paths: Vec<str>,
+    pub alias_targets: Map<str, str>,
+}
+
+priv fn cv_build_alias_targets(tree: xb_commands.OcmTree, reg: HotCommandRegistry) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    if !tree.ok || tree.nodes.is_empty() {
+        return out
+    }
+    let n = tree.nodes.len()
+    let root_kids = tree.nodes[0u64].children.view_of()
+    for i in 0..root_kids.len() {
+        let ci = root_kids[i]
+        if ci >= n || !tree.nodes[ci].is_literal {
+            continue
+        }
+        let cur = ci
+        let target_idx = ci
+        let seen_target = false
+        let cycled = false
+        let visited: Set<u64> = Set.new()
+        let _ = visited.insert(ci)
+        loop {
+            match xb_commands.ocm_redirect_target(tree, cur) {
+                .Some(nxt) => {
+                    if nxt == 0u64 || nxt >= n || !tree.nodes[nxt].is_literal {
+                        break
+                    }
+                    if !visited.insert(nxt) {
+                        cycled = true
+                        break
+                    }
+                    cur = nxt
+                    target_idx = nxt
+                    seen_target = true
+                },
+                .None => break,
+            }
+        }
+        if seen_target && !cycled {
+            let alias_key = hot_unicode_lower_str(tree.nodes[ci].name)
+            let target_name = hot_unicode_lower_str(tree.nodes[target_idx].name)
+            if !alias_key.is_empty() && !target_name.is_empty() && alias_key != target_name {
+                out.insert(move alias_key, move target_name)
+            }
+        }
+    }
+    let rt_aliases = [
+        ("ver", "version"),
+        ("bukkit:ver", "version"),
+        ("bukkit:version", "version"),
+        ("pregenerate", "pregen"),
+        ("r", "reply"),
+    ]
+    for i in 0..rt_aliases.len() {
+        let (ak, tk) = rt_aliases[i]
+        if !out.contains(ak) {
+            out.insert(xb_api.own_str(ak), xb_api.own_str(tk))
+        }
+    }
+    for i in 0..reg.roots.len() {
+        let r = reg.roots[i]
+        if !r.alias_target.is_empty() {
+            let ak = hot_unicode_lower_str(r.name)
+            let tk = hot_unicode_lower_str(r.alias_target)
+            if !ak.is_empty() && !tk.is_empty() && ak != tk && !out.contains(ak) {
+                out.insert(move ak, move tk)
+            }
+        }
+    }
+    out
+}
+
+/// Resolves viewer `(op, name, uuid, hidden_paths, alias_targets)` from a borrowed `Session`.
+/// Works before a joining session is inserted into `srv.sessions`.
+pub fn command_viewer_for_session(srv: ServerState, s: Session, op_level: u8) -> CommandViewer {
+    let op = op_clamp_level(op_level)
+    let hidden_paths = xb_api.own_str_vec(s.hidden_command_paths.view_of())
+    let alias_targets: Map<str, str> = if hidden_paths.is_empty() {
+        Map.new()
+    } else {
+        cv_build_alias_targets(srv.stage7.cmd_tree, srv.hot_command_registry)
+    }
+    CommandViewer {
+        op,
+        name: xb_api.own_str(s.name),
+        uuid: s.uuid.to_dashed_str(),
+        hidden_paths,
+        alias_targets,
+    }
+}
+
+/// Resolves viewer `(op, name, uuid, hidden_paths, alias_targets)` for `conn_id`.
+/// Returns an empty viewer when `conn_id` is absent from `srv.sessions`.
+pub fn command_viewer_for(srv: ServerState, conn_id: xb_net.ConnId, op_level: u8) -> CommandViewer {
+    if srv.sessions.get_view(conn_id.raw) is .Some(s) {
+        command_viewer_for_session(srv, s, op_level)
+    } else {
+        CommandViewer {
+            op: op_clamp_level(op_level),
+            name: "",
+            uuid: "",
+            hidden_paths: [],
+            alias_targets: Map.new(),
+        }
+    }
+}
+
+priv fn cv_normalize_hidden_path(raw: str) -> str {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return ""
+    }
+    let body = if trimmed.starts_with("/") {
+        xb_api.own_str(trimmed[1u64..trimmed.len()])
+    } else {
+        xb_api.own_str(trimmed)
+    }
+    let cleaned = body.replace("/", " ")
+    let words = hot_split_unicode_ws(cleaned)
+    if words.is_empty() {
+        return ""
+    }
+    let b = std.text.Builder.with_capacity(cleaned.len())
+    for i in 0..words.len() {
+        if i > 0u64 {
+            b.push_str(" ")
+            b.push_str(words[i])
+        } else {
+            b.push_str(hot_unicode_lower_str(words[i]))
+        }
+    }
+    b.finish()
+}
+
+/// Updates per-viewer hidden command paths on an active session.
+/// Returns `true` when the viewer's hidden set changed.
+pub fn command_viewer_set_hidden(
+    mut srv: ServerState,
+    conn_raw: u64,
+    paths: [str],
+    hidden: bool,
+) -> bool {
+    let .Some(s) = srv.sessions.remove(conn_raw) else {
+        return false
+    }
+    let changed = false
+    for i in 0..paths.len() {
+        let norm = cv_normalize_hidden_path(paths[i])
+        if norm.is_empty() {
+            continue
+        }
+        let pos: i64 = -1i64
+        for j in 0..s.hidden_command_paths.len() {
+            if s.hidden_command_paths[j] == norm {
+                pos = j.to_i64()
+                break
+            }
+        }
+        if hidden && pos < 0i64 {
+            s.hidden_command_paths.push(move norm)
+            changed = true
+        } else if !hidden && pos >= 0i64 {
+            let rm = pos.to_u64()
+            let next: Vec<str> = Vec.with_capacity(s.hidden_command_paths.len() - 1u64)
+            for j in 0..s.hidden_command_paths.len() {
+                if j != rm {
+                    next.push(xb_api.own_str(s.hidden_command_paths[j]))
+                }
+            }
+            s.hidden_command_paths = move next
+            changed = true
+        }
+    }
+    srv.sessions.insert(conn_raw, move s)
+    changed
+}
+
+priv fn cv_find_last_ascii_space(s: str) -> i64 {
+    let last: i64 = -1i64
+    let n = s.len()
+    for i in 0..n {
+        if s.byte(i) == 32u8 {
+            last = i.to_i64()
+        }
+    }
+    last
+}
+
+/// Returns `true` when `command` (ignoring an optional leading `/`) contains
+/// an ASCII space separator, matching the root-vs-argument completion split.
+pub fn command_viewer_has_space(command: str) -> bool {
+    let line = if command.starts_with("/") {
+        command[1u64..command.len()]
+    } else {
+        command
+    }
+    cv_find_last_ascii_space(line) >= 0i64
+}
+
+priv fn cv_parse_hidden_paths(hidden_paths: [str]) -> Vec<Vec<str>> {
+    if hidden_paths.is_empty() {
+        return []
+    }
+    let out: Vec<Vec<str>> = Vec.with_capacity(hidden_paths.len())
+    for i in 0..hidden_paths.len() {
+        let norm = cv_normalize_hidden_path(hidden_paths[i])
+        if norm.is_empty() {
+            continue
+        }
+        let words = hot_split_unicode_ws(norm)
+        if !words.is_empty() {
+            out.push(move words)
+        }
+    }
+    out
+}
+
+priv fn cv_hidden_matches_words(hidden: [Vec<str>], words: [str]) -> bool {
+    if hidden.is_empty() || words.is_empty() {
+        return false
+    }
+    for i in 0..hidden.len() {
+        let p = hidden[i].view_of()
+        if p.is_empty() || words.len() < p.len() {
+            continue
+        }
+        let matched = true
+        for j in 0..p.len() {
+            let eq = if j == 0u64 {
+                hot_eq_ignore_case_unicode(p[j], words[j])
+            } else {
+                p[j] == words[j]
+            }
+            if !eq {
+                matched = false
+                break
+            }
+        }
+        if matched {
+            return true
+        }
+    }
+    false
+}
+
+/// Pre-dispatch tab-complete gate: returns `true` for malformed whitespace,
+/// unauthorized plugin paths (Unicode case-insensitive at depth 0), or hidden
+/// completed prefixes so plugin `on_tab_complete` never leaks protected data.
+pub fn command_viewer_input_blocked(
+    reg: HotCommandRegistry,
+    command: str,
+    viewer: CommandViewer,
+    perm_nodes: Map<str, bool>,
+) -> bool {
+    let line = if command.starts_with("/") {
+        command[1u64..command.len()]
+    } else {
+        command
+    }
+    if hot_starts_with_unicode_ws(line) {
+        return true
+    }
+    let trimmed_end_len = line.trim_end_view().len()
+    if line.len() - trimmed_end_len >= 2u64 {
+        return true
+    }
+    let last_sp = cv_find_last_ascii_space(line)
+    let split_b: u64 = if last_sp >= 0i64 { last_sp.to_u64() + 1u64 } else { 0u64 }
+    let prefix_words = hot_split_unicode_ws(line[0u64..split_b])
+    if !prefix_words.is_empty() && hot_is_hidden_root(reg, prefix_words[0u64]) {
+        return true
+    }
+    if !hot_command_path_visible(
+        reg,
+        prefix_words.view_of(),
+        [],
+        viewer.op,
+        viewer.name,
+        viewer.uuid,
+        perm_nodes,
+    ) {
+        return true
+    }
+    if !line.is_empty() && !hot_ends_with_unicode_ws(line) {
+        let full_words = hot_split_unicode_ws(line)
+        if !full_words.is_empty() && hot_is_hidden_root(reg, full_words[0u64]) {
+            return true
+        }
+        if !hot_command_path_visible(
+            reg,
+            full_words.view_of(),
+            [],
+            viewer.op,
+            viewer.name,
+            viewer.uuid,
+            perm_nodes,
+        ) {
+            return true
+        }
+    }
+    if !viewer.hidden_paths.is_empty() {
+        let hidden = cv_parse_hidden_paths(viewer.hidden_paths.view_of())
+        let before = hot_completed_words(line)
+        if cv_hidden_matches_words(hidden.view_of(), before.view_of()) {
+            return true
+        }
+        if !viewer.alias_targets.is_empty() && !before.is_empty() {
+            let root_key = hot_unicode_lower_str(before[0u64])
+            if viewer.alias_targets.lookup(root_key) is .Some(canon_root) {
+                let canon_words: Vec<str> = Vec.with_capacity(before.len())
+                canon_words.push(move canon_root)
+                for i in 1..before.len() {
+                    canon_words.push(xb_api.own_str(before[i]))
+                }
+                if cv_hidden_matches_words(hidden.view_of(), canon_words.view_of()) {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Appends unique suggestions from `extra` onto `dst` without disturbing existing order.
+pub fn cv_merge_unique_suggestions(mut dst: Vec<str>, extra: [str]) {
+    if extra.is_empty() {
+        return
+    }
+    let seen: Set<str> = Set.new()
+    for i in 0..dst.len() {
+        let _ = seen.insert(xb_api.own_str(dst[i]))
+    }
+    for i in 0..extra.len() {
+        let item = extra[i]
+        if seen.insert(xb_api.own_str(item)) {
+            dst.push(xb_api.own_str(item))
+        }
+    }
+}
+
+priv fn cv_selector_tooltip_key(text: str) -> str {
+    if text == "@p" {
+        "argument.entity.selector.nearestPlayer"
+    } else if text == "@a" {
+        "argument.entity.selector.allPlayers"
+    } else if text == "@r" {
+        "argument.entity.selector.randomPlayer"
+    } else if text == "@s" {
+        "argument.entity.selector.self"
+    } else if text == "@e" {
+        "argument.entity.selector.allEntities"
+    } else if text == "@n" {
+        "argument.entity.selector.nearestEntity"
+    } else {
+        ""
+    }
+}
+
+/// Sends a `ClientboundCommandSuggestionsPacket` using an already-computed UTF-16 range,
+/// attaching translatable tooltips for selectors and summonable entity types.
+pub fn send_command_suggestion_reply(
+    mut srv: ServerState,
+    conn_id: xb_net.ConnId,
+    tid: i32,
+    start: i32,
+    length: i32,
+    suggestions: [str],
+    summon_types: bool,
+) needs { xb_net.NetTransport } {
+    srv.writer.clear()
+    srv.writer.write_varint(tid)
+    srv.writer.write_varint(start)
+    srv.writer.write_varint(length)
+    srv.writer.write_varint(suggestions.len().to_i32())
+    let tip_w = xb_proto.PacketWriter.new()
+    for i in 0..suggestions.len() {
+        let item = suggestions[i]
+        srv.writer.write_str(item)
+        let tip_key = if summon_types && item.starts_with("minecraft:") {
+            "entity.${item.replace(":", ".")}"
+        } else {
+            cv_selector_tooltip_key(item)
+        }
+        if !tip_key.is_empty() {
+            let empty_args: Vec<xb_proto.TextComponent> = []
+            let comp = xb_proto.TextComponent.translatable(tip_key, empty_args)
+            tip_w.clear()
+            let tip_ok = try {
+                tip_w.write_text_component(comp)?
+                true
+            } catch {
+                err => {
+                    let _ = err
+                    false
+                },
+            }
+            if tip_ok {
+                srv.writer.write_bool(true)
+                srv.writer.write_bytes(tip_w.view_of())
+            } else {
+                srv.writer.write_bool(false)
+            }
+        } else {
+            srv.writer.write_bool(false)
+        }
+    }
+    let _ = send_packet_from_writer(mut srv, conn_id, PLAY_CB_COMMAND_SUGGESTIONS_ID)
+}
+
+/// Removes duplicate literal root edges (Unicode case-insensitive), keeping the
+/// first edge so redirects targeting existing root indices remain valid.
+pub fn dedup_wire_root_children(mut tree: xb_proto.CommandsCb) {
+    if tree.entries.is_empty() || tree.root_index < 0 {
+        return
+    }
+    let root_u = tree.root_index.to_u64()
+    if root_u >= tree.entries.len() {
+        return
+    }
+    let total = tree.entries.len()
+    let seen: Set<str> = Set.new()
+    let dropped = false
+    let kept: Vec<i32> = Vec.with_capacity(tree.entries[root_u].children.len())
+    for i in 0..tree.entries[root_u].children.len() {
+        let ci = tree.entries[root_u].children[i]
+        if ci < 0 || ci.to_u64() >= total {
+            dropped = true
+            continue
+        }
+        let cu = ci.to_u64()
+        if tree.entries[cu].kind == xb_proto.CmdNodeKind.Literal {
+            let key = hot_unicode_lower_str(tree.entries[cu].name)
+            if seen.insert(move key) {
+                kept.push(ci)
+            } else {
+                dropped = true
+            }
+        } else {
+            kept.push(ci)
+        }
+    }
+    if dropped {
+        tree.entries[root_u].children = move kept
+    }
+    cwt_order_registered_roots(mut tree)
+}
+
+priv fn cv_mark_hidden_wire_path(
+    entries: [xb_proto.CmdWireNode],
+    at: u64,
+    path: [str],
+    depth: u64,
+    mut skip: Vec<bool>,
+) {
+    if depth >= path.len() || at >= entries.len() {
+        return
+    }
+    let target = path[depth]
+    let kids = entries[at].children.view_of()
+    for j in 0..kids.len() {
+        let ci = kids[j]
+        if ci < 0 || ci.to_u64() >= entries.len() {
+            continue
+        }
+        let cu = ci.to_u64()
+        if entries[cu].kind != xb_proto.CmdNodeKind.Literal {
+            continue
+        }
+        let matched = if depth == 0u64 {
+            hot_eq_ignore_case_unicode(entries[cu].name, target)
+        } else {
+            entries[cu].name == target
+        }
+        if !matched {
+            continue
+        }
+        if depth + 1u64 == path.len() {
+            skip[cu] = true
+        } else {
+            cv_mark_hidden_wire_path(entries, cu, path, depth + 1u64, mut skip)
+        }
+    }
+}
+
+priv fn cv_mark_hidden_alias_roots(
+    entries: [xb_proto.CmdWireNode],
+    root: u64,
+    hidden: [Vec<str>],
+    alias_targets: Map<str, str>,
+    mut skip: Vec<bool>,
+) {
+    if alias_targets.is_empty() || root >= entries.len() {
+        return
+    }
+    let kids = entries[root].children.view_of()
+    for j in 0..kids.len() {
+        let ci = kids[j]
+        if ci < 0 || ci.to_u64() >= entries.len() {
+            continue
+        }
+        let cu = ci.to_u64()
+        if skip[cu] || entries[cu].kind != xb_proto.CmdNodeKind.Literal {
+            continue
+        }
+        let ak = hot_unicode_lower_str(entries[cu].name)
+        if alias_targets.lookup(ak) is .Some(canon_root) {
+            let canon_words: Vec<str> = [move canon_root]
+            if cv_hidden_matches_words(hidden, canon_words.view_of()) {
+                skip[cu] = true
+            }
+        }
+    }
+}
+
+priv fn cv_default_alias_targets() -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    let rt_aliases = [
+        ("ver", "version"),
+        ("bukkit:ver", "version"),
+        ("bukkit:version", "version"),
+        ("pregenerate", "pregen"),
+        ("r", "reply"),
+    ]
+    for i in 0..rt_aliases.len() {
+        let (ak, tk) = rt_aliases[i]
+        out.insert(xb_api.own_str(ak), xb_api.own_str(tk))
+    }
+    out
+}
+
+/// Prunes hidden literal paths (including builtin nodes) and any alias whose
+/// redirect (or known alias target) resolves to a hidden node (fixed-point over
+/// multi-hop redirects), then compacts node indices while following redirect
+/// edges so `entries`, `children`, `redirect`, and `root_index` stay consistent.
+/// No-op when `hidden_paths` is empty.
+pub fn prune_hidden_wire_nodes(mut tree: xb_proto.CommandsCb, hidden_paths: [str]) {
+    if hidden_paths.is_empty() {
+        return
+    }
+    let aliases = cv_default_alias_targets()
+    cv_prune_hidden_wire_nodes_with_aliases(mut tree, hidden_paths, aliases)
+}
+
+priv fn cv_prune_hidden_wire_nodes_with_aliases(
+    mut tree: xb_proto.CommandsCb,
+    hidden_paths: [str],
+    alias_targets: Map<str, str>,
+) {
+    if hidden_paths.is_empty() || tree.entries.is_empty() || tree.root_index < 0 {
+        return
+    }
+    let root = tree.root_index.to_u64()
+    let n = tree.entries.len()
+    if root >= n {
+        return
+    }
+    let hidden = cv_parse_hidden_paths(hidden_paths)
+    if hidden.is_empty() {
+        return
+    }
+
+    let skip: Vec<bool> = Vec.with_capacity(n)
+    for _ in 0..n {
+        skip.push(false)
+    }
+    for i in 0..hidden.len() {
+        let p = hidden[i].view_of()
+        if !p.is_empty() {
+            cv_mark_hidden_wire_path(tree.entries.view_of(), root, p, 0u64, mut skip)
+        }
+    }
+    cv_mark_hidden_alias_roots(tree.entries.view_of(), root, hidden.view_of(), alias_targets, mut skip)
+    loop {
+        let changed = false
+        for i in 0..n {
+            let r = tree.entries[i].redirect
+            if i != root && !skip[i] && r >= 0 && r.to_u64() < n && skip[r.to_u64()] {
+                skip[i] = true
+                changed = true
+            }
+        }
+        if !changed {
+            break
+        }
+    }
+    let include: Vec<bool> = Vec.with_capacity(n)
+    for _ in 0..n {
+        include.push(false)
+    }
+    include[root] = true
+    let stack: Vec<u64> = [root]
+    while !stack.is_empty() {
+        let cur = stack.pop() catch { NotFound => break }
+        let ch = tree.entries[cur].children.view_of()
+        for j in 0..ch.len() {
+            let ci = ch[j]
+            if ci >= 0 && ci.to_u64() < n {
+                let cu = ci.to_u64()
+                if !skip[cu] && !include[cu] {
+                    include[cu] = true
+                    stack.push(cu)
+                }
+            }
+        }
+        let r = tree.entries[cur].redirect
+        if r >= 0 && r.to_u64() < n {
+            let ru = r.to_u64()
+            if !skip[ru] && !include[ru] {
+                include[ru] = true
+                stack.push(ru)
+            }
+        }
+    }
+    let remap: Vec<i32> = Vec.with_capacity(n)
+    let next_idx: i32 = 0i32
+    for i in 0..n {
+        if include[i] {
+            remap.push(next_idx)
+            next_idx += 1i32
+        } else {
+            remap.push(-1i32)
+        }
+    }
+    if next_idx.to_u64() == n {
+        return
+    }
+    let old_entries = std.mem.replace(mut tree.entries, [])
+    let new_entries: Vec<xb_proto.CmdWireNode> = Vec.with_capacity(next_idx.to_u64())
+    for i in 0..n {
+        if !include[i] {
+            continue
+        }
+        let node = std.mem.replace(mut old_entries[i], xb_proto.CmdWireNode.new_root())
+        let new_kids: Vec<i32> = Vec.with_capacity(node.children.len())
+        for j in 0..node.children.len() {
+            let ci = node.children[j]
+            if ci >= 0 && ci.to_u64() < n {
+                let mapped = remap[ci.to_u64()]
+                if mapped >= 0 {
+                    new_kids.push(mapped)
+                }
+            }
+        }
+        node.children = move new_kids
+        if node.redirect >= 0 && node.redirect.to_u64() < n {
+            node.redirect = remap[node.redirect.to_u64()]
+        } else {
+            node.redirect = -1
+        }
+        new_entries.push(move node)
+    }
+    tree.entries = move new_entries
+    tree.root_index = remap[root]
+}
+
+/// The registry and effective grants must be synchronized before projecting a
+/// tree. Joins can supply an actor before their session is registered.
+priv fn cv_resolved_tree(
+    srv: ServerState,
+    viewer: CommandViewer,
+    perm_nodes: Map<str, bool>,
+) -> xb_proto.CommandsCb {
+    let tree = cwt_effective_wire_tree(srv, viewer.op)
+    append_hot_command_nodes_from_registry(
+        mut tree, srv.hot_command_registry, viewer.op, viewer.name, viewer.uuid,
+        perm_nodes, viewer.hidden_paths.view_of(),
+    )
+    if !viewer.hidden_paths.is_empty() {
+        cv_prune_hidden_wire_nodes_with_aliases(mut tree, viewer.hidden_paths.view_of(), viewer.alias_targets)
+    }
+    dedup_wire_root_children(mut tree)
+    move tree
+}
+
+priv fn command_viewer_wire_tree(
+    mut srv: ServerState,
+    conn_id: xb_net.ConnId,
+    op_level: u8,
+) -> xb_proto.CommandsCb {
+    let viewer = command_viewer_for(srv, conn_id, op_level)
+    let _ = perm_sync_command_registry(mut srv)
+    let grants = perm_interactive_grants(mut srv, conn_id.raw, viewer.name, viewer.uuid)
+    cv_resolved_tree(srv, viewer, grants)
+}

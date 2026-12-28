@@ -1,0 +1,394 @@
+/// Verified synchronous HTTPS REST/JSON service exchange over `Native.service_exchange`.
+///
+/// Validates operator-pinned route fields and request bounds (`timeout_ms` in
+/// `1..=15000`) before crossing FFI, keeps `Host` and TLS SNI strictly bound to
+/// `route.host`, concatenates
+/// `route.base_path` onto `job.path` exactly once, frees response handles on
+/// every exit, enforces the 256 KiB response bound, preserves HTTP statuses
+/// (including empty bodies), rejects malformed UTF-8, and never logs credentials.
+namespace xb_http_tls
+
+priv const SERVICE_ERR_INVALID: i32 = -1i32
+priv const SERVICE_ERR_IO: i32 = -5i32
+priv const SERVICE_ERR_HTTP: i32 = -6i32
+priv const MAX_SERVICE_HOST_LEN: u64 = 253u64
+priv const MAX_SERVICE_HEADER_NAME_LEN: u64 = 128u64
+
+priv fn service_fail(ticket: u64, code: i32) -> ServiceReply {
+    ServiceReply { ticket, code, body: "" }
+}
+
+priv fn read_i32_le(buf: [u8]) -> i32 {
+    let b0 = buf[0u64].to_u32()
+    let b1 = buf[1u64].to_u32() << 8u32
+    let b2 = buf[2u64].to_u32() << 16u32
+    let b3 = buf[3u64].to_u32() << 24u32
+    (b0 | b1 | b2 | b3).to_i32()
+}
+
+priv fn hex_value(b: u8) -> i32 {
+    if b >= 48u8 && b <= 57u8 {
+        return (b - 48u8).to_i32()
+    }
+    if b >= 65u8 && b <= 70u8 {
+        return (b - 55u8).to_i32()
+    }
+    if b >= 97u8 && b <= 102u8 {
+        return (b - 87u8).to_i32()
+    }
+    -1i32
+}
+
+priv fn is_host_alnum(b: u8) -> bool {
+    (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8)
+}
+
+priv fn validate_service_host(host: [u8]) -> bool {
+    let n = host.len()
+    if n == 0u64 || n > MAX_SERVICE_HOST_LEN {
+        return false
+    }
+    if host[0u64] == 46u8 || host[n - 1u64] == 46u8 {
+        return false
+    }
+    let label_start: u64 = 0u64
+    for i in 0u64..n {
+        let b = host[i]
+        if b == 46u8 {
+            let label_len = i - label_start
+            if label_len == 0u64 || label_len > 63u64 {
+                return false
+            }
+            if host[label_start] == 45u8 || host[i - 1u64] == 45u8 {
+                return false
+            }
+            label_start = i + 1u64
+        } else if !is_host_alnum(b) && b != 45u8 {
+            return false
+        }
+    }
+    let last_len = n - label_start
+    if last_len == 0u64 || last_len > 63u64 {
+        return false
+    }
+    if host[label_start] == 45u8 || host[n - 1u64] == 45u8 {
+        return false
+    }
+    let last_first = host[label_start]
+    last_first >= 97u8 && last_first <= 122u8
+}
+
+priv fn is_header_tchar(b: u8) -> bool {
+    if (b >= 97u8 && b <= 122u8) || (b >= 65u8 && b <= 90u8) || (b >= 48u8 && b <= 57u8) {
+        return true
+    }
+    b == 33u8 || b == 35u8 || b == 36u8 || b == 37u8 || b == 38u8 || b == 39u8 ||
+        b == 42u8 || b == 43u8 || b == 45u8 || b == 46u8 || b == 94u8 || b == 95u8 ||
+        b == 96u8 || b == 124u8 || b == 126u8
+}
+
+priv fn validate_service_header_name(name: [u8]) -> bool {
+    let n = name.len()
+    if n < 3u64 || n > MAX_SERVICE_HEADER_NAME_LEN {
+        return false
+    }
+    if (name[0u64] != 88u8 && name[0u64] != 120u8) || name[1u64] != 45u8 {
+        return false
+    }
+    for i in 2u64..n {
+        if !is_header_tchar(name[i]) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn validate_service_header_value(val: [u8]) -> bool {
+    let n = val.len()
+    if n == 0u64 || n > MAX_AUTH_HEADER_LEN {
+        return false
+    }
+    for i in 0u64..n {
+        let b = val[i]
+        // Safe visible ASCII only: no whitespace, controls, non-ASCII, or markup (`<`, `>`).
+        if b < 33u8 || b > 126u8 || b == 60u8 || b == 62u8 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn is_bad_dot_segment(path: [u8], start: u64, end: u64) -> bool {
+    let seg_len = end - start
+    if seg_len == 1u64 && path[start] == 46u8 {
+        return true
+    }
+    if seg_len == 2u64 && path[start] == 46u8 && path[start + 1u64] == 46u8 {
+        return true
+    }
+    if seg_len >= 2u64 && path[start] == 46u8 && path[start + 1u64] == 59u8 {
+        return true
+    }
+    if seg_len >= 3u64 && path[start] == 46u8 && path[start + 1u64] == 46u8 && path[start + 2u64] == 59u8 {
+        return true
+    }
+    false
+}
+
+priv fn validate_origin_path(path: [u8], allow_query: bool, allow_trailing_slash: bool) -> bool {
+    let n = path.len()
+    if n == 0u64 || n > MAX_PATH_LEN {
+        return false
+    }
+    if path[0u64] != 47u8 {
+        return false
+    }
+    if !allow_trailing_slash && path[n - 1u64] == 47u8 {
+        return false
+    }
+    let in_query = false
+    let seg_start: u64 = 1u64
+    let i: u64 = 1u64
+    while i < n {
+        let b = path[i]
+        if b < 33u8 || b > 126u8 || b == 92u8 || b == 35u8 {
+            return false
+        }
+        if !in_query {
+            if b == 63u8 {
+                if !allow_query {
+                    return false
+                }
+                if is_bad_dot_segment(path, seg_start, i) {
+                    return false
+                }
+                in_query = true
+                i += 1u64
+            } else if b == 47u8 {
+                if i == seg_start {
+                    return false
+                }
+                if is_bad_dot_segment(path, seg_start, i) {
+                    return false
+                }
+                seg_start = i + 1u64
+                i += 1u64
+            } else if b == 37u8 {
+                if i + 2u64 >= n {
+                    return false
+                }
+                let hi = hex_value(path[i + 1u64])
+                let lo = hex_value(path[i + 2u64])
+                if hi < 0i32 || lo < 0i32 {
+                    return false
+                }
+                let decoded = ((hi << 4i32) | lo).to_u8()
+                if decoded <= 32u8 || decoded >= 127u8 || decoded == 35u8 || decoded == 37u8 ||
+                    decoded == 46u8 || decoded == 47u8 || decoded == 63u8 || decoded == 92u8
+                {
+                    return false
+                }
+                i += 3u64
+            } else {
+                i += 1u64
+            }
+        } else {
+            if b == 37u8 {
+                if i + 2u64 >= n {
+                    return false
+                }
+                let hi = hex_value(path[i + 1u64])
+                let lo = hex_value(path[i + 2u64])
+                if hi < 0i32 || lo < 0i32 {
+                    return false
+                }
+                let decoded = ((hi << 4i32) | lo).to_u8()
+                if decoded == 0u8 || decoded == 10u8 || decoded == 13u8 {
+                    return false
+                }
+                i += 3u64
+            } else {
+                i += 1u64
+            }
+        }
+    }
+    if !in_query && is_bad_dot_segment(path, seg_start, n) {
+        return false
+    }
+    true
+}
+
+priv fn build_service_path(base_path: [u8], rel_path: [u8]) -> Option<std.bytes.Bytes> {
+    if base_path.len() > 0u64 && !validate_origin_path(base_path, false, false) {
+        return .None
+    }
+    if !validate_origin_path(rel_path, true, true) {
+        return .None
+    }
+    if base_path.len() > MAX_PATH_LEN || rel_path.len() > MAX_PATH_LEN - base_path.len() {
+        return .None
+    }
+    let full = std.bytes.Bytes.with_capacity(base_path.len() + rel_path.len())
+    if base_path.len() > 0u64 {
+        full.push_bytes(base_path)
+    }
+    full.push_bytes(rel_path)
+    .Some(move full)
+}
+
+/// Executes one pinned HTTPS `GET` or `POST` service request through `Native.service_exchange`.
+/// Accepts `job.timeout_ms` in `1..=15000`. Returns negative error codes with an
+/// empty body on local validation, transport,
+/// size-limit, or UTF-8 failures.
+pub fn exchange_service(route: ServiceRoute, job: ServiceJob) -> ServiceReply needs { Native } {
+    if route.owner.is_empty() || route.owner != job.owner {
+        return service_fail(job.ticket, SERVICE_ERR_INVALID)
+    }
+    if route.service.is_empty() || route.service != job.service {
+        return service_fail(job.ticket, SERVICE_ERR_INVALID)
+    }
+    if !service_request_valid(job.service, job.method, job.path, job.json_body, job.timeout_ms) {
+        return service_fail(job.ticket, SERVICE_ERR_INVALID)
+    }
+    let is_get = job.method == "GET"
+    let is_post = job.method == "POST"
+    if !is_get && !is_post {
+        return service_fail(job.ticket, SERVICE_ERR_INVALID)
+    }
+    if is_get && !job.json_body.is_empty() {
+        return service_fail(job.ticket, SERVICE_ERR_INVALID)
+    }
+    if job.timeout_ms == 0u32 {
+        return service_fail(job.ticket, SERVICE_ERR_INVALID)
+    }
+    let body_b = std.bytes.of_str(job.json_body)
+    let body_v = body_b.view_of()
+    if body_v.len() > MAX_POST_BODY_LEN {
+        return service_fail(job.ticket, SERVICE_ERR_INVALID)
+    }
+    let host_b = std.bytes.of_str(route.host)
+    let host_v = host_b.view_of()
+    if !validate_service_host(host_v) {
+        return service_fail(job.ticket, SERVICE_ERR_INVALID)
+    }
+    let hdr_name_b = std.bytes.of_str(route.header_name)
+    let hdr_name_v = hdr_name_b.view_of()
+    if !validate_service_header_name(hdr_name_v) {
+        return service_fail(job.ticket, SERVICE_ERR_INVALID)
+    }
+    let hdr_val_b = std.bytes.of_str(route.header_value)
+    let hdr_val_v = hdr_val_b.view_of()
+    if !validate_service_header_value(hdr_val_v) {
+        return service_fail(job.ticket, SERVICE_ERR_INVALID)
+    }
+    let base_b = std.bytes.of_str(route.base_path)
+    let base_v = base_b.view_of()
+    let path_b = std.bytes.of_str(job.path)
+    let path_v = path_b.view_of()
+    let .Some(full_path) = build_service_path(base_v, path_v) else {
+        return service_fail(job.ticket, SERVICE_ERR_INVALID)
+    }
+    let full_path_v = full_path.view_of()
+    let method_b = std.bytes.of_str(job.method)
+    let method_v = method_b.view_of()
+    let code_buf = std.bytes.Bytes.zeroed(4u64)
+    let handle = Native.service_exchange(
+        host_v,
+        method_v,
+        full_path_v,
+        hdr_name_v,
+        hdr_val_v,
+        body_v,
+        job.timeout_ms,
+        mut code_buf.slice_mut(0u64, 4u64),
+    )
+    let raw_code = read_i32_le(code_buf.view_of())
+    if handle == 0u64 {
+        let err_code = if raw_code < 0i32 { raw_code } else { SERVICE_ERR_IO }
+        return service_fail(job.ticket, err_code)
+    }
+    if raw_code < 200i32 || raw_code > 599i32 {
+        let _ = Native.get_free(handle)
+        return service_fail(job.ticket, SERVICE_ERR_HTTP)
+    }
+    let len_i = Native.get_len(handle)
+    if len_i < 0i64 {
+        let _ = Native.get_free(handle)
+        return service_fail(job.ticket, SERVICE_ERR_HTTP)
+    }
+    let body_len = len_i.to_u64()
+    if body_len > MAX_POST_BODY_LEN {
+        let _ = Native.get_free(handle)
+        return service_fail(job.ticket, SERVICE_ERR_HTTP)
+    }
+    if body_len == 0u64 {
+        let _ = Native.get_free(handle)
+        return ServiceReply { ticket: job.ticket, code: raw_code, body: "" }
+    }
+    let out = std.bytes.Bytes.zeroed(body_len)
+    let copied = Native.get_copy(handle, mut out.slice_mut(0u64, body_len))
+    let _ = Native.get_free(handle)
+    if copied != len_i {
+        return service_fail(job.ticket, SERVICE_ERR_IO)
+    }
+    let decoded: Option<str> = try {
+        .Some(out.to_str()?)
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+    let .Some(text) = decoded else {
+        return service_fail(job.ticket, SERVICE_ERR_HTTP)
+    }
+    ServiceReply { ticket: job.ticket, code: raw_code, body: move text }
+}
+
+test "service exchange validates host header and prefix concatenation" {
+    let h_ok = std.bytes.of_str("api.example.test")
+    assert validate_service_host(h_ok.view_of())
+    let h_ip = std.bytes.of_str("127.0.0.1")
+    assert !validate_service_host(h_ip.view_of())
+    let h_hex = std.bytes.of_str("0x7f000001")
+    assert !validate_service_host(h_hex.view_of())
+    let h_port = std.bytes.of_str("api.example.test:443")
+    assert !validate_service_host(h_port.view_of())
+    let h_trail = std.bytes.of_str("api.example.test.")
+    assert !validate_service_host(h_trail.view_of())
+    let h_upper = std.bytes.of_str("API.EXAMPLE.TEST")
+    assert !validate_service_host(h_upper.view_of())
+
+    let hn_ok = std.bytes.of_str("X-Service-Key")
+    assert validate_service_header_name(hn_ok.view_of())
+    let hn_bad = std.bytes.of_str("Authorization")
+    assert !validate_service_header_name(hn_bad.view_of())
+    let hn_short = std.bytes.of_str("X-")
+    assert !validate_service_header_name(hn_short.view_of())
+    let hv_ok = std.bytes.of_str("tok_123-abc.def=456")
+    assert validate_service_header_value(hv_ok.view_of())
+    let hv_sp = std.bytes.of_str("tok 123")
+    assert !validate_service_header_value(hv_sp.view_of())
+    let hv_markup = std.bytes.of_str("tok<123>")
+    assert !validate_service_header_value(hv_markup.view_of())
+
+    let b_empty = std.bytes.of_str("")
+    let b_v1 = std.bytes.of_str("/api/v1")
+    let b_slash = std.bytes.of_str("/api/v1/")
+    let p_root = std.bytes.of_str("/")
+    let p_items = std.bytes.of_str("/items?limit=10")
+    let p_trav = std.bytes.of_str("/../admin")
+    let p_enc = std.bytes.of_str("/items/%2e%2e/x")
+    let p_dbl = std.bytes.of_str("//evil.test/x")
+    let p_mat = std.bytes.of_str("/items/..;v=1/x")
+    assert build_service_path(b_empty.view_of(), p_root.view_of()) is .Some(r0) && (r0.to_str() ?? "") == "/"
+    assert build_service_path(b_v1.view_of(), p_items.view_of()) is .Some(r1) && (r1.to_str() ?? "") == "/api/v1/items?limit=10"
+    assert build_service_path(b_v1.view_of(), p_root.view_of()) is .Some(r2) && (r2.to_str() ?? "") == "/api/v1/"
+    assert build_service_path(b_slash.view_of(), p_items.view_of()).is_none()
+    assert build_service_path(b_v1.view_of(), p_trav.view_of()).is_none()
+    assert build_service_path(b_v1.view_of(), p_enc.view_of()).is_none()
+    assert build_service_path(b_v1.view_of(), p_dbl.view_of()).is_none()
+    assert build_service_path(b_v1.view_of(), p_mat.view_of()).is_none()
+
+    let ok_code: [u8; 4] = [204u8, 0u8, 0u8, 0u8]
+    assert read_i32_le(ok_code[..]) == 204i32
+    let err_code: [u8; 4] = [251u8, 255u8, 255u8, 255u8]
+    assert read_i32_le(err_code[..]) == -5i32
+}

@@ -1,0 +1,335 @@
+/// Deterministic tests for read-only spectator container viewing, pending-loot
+/// denial, unmodifiable click rollback, and spectator item/fire suppression.
+namespace xb_server
+
+priv fn ou_setup_server() -> (bool, ServerState) {
+    let srv = ServerState.minimal(ServerConfig.default())
+    let blocks_json = """
+    {"state_fields":["props","destroy_speed","explosion_resistance","light","light_damp","occludes","solid","blocks_motion","random_tick","air","replaceable","liquid","extra"],"shapes":[],"blocks":[{"name":"minecraft:air","id":0,"friction":0.6,"speed_factor":1.0,"jump_factor":1.0,"explosion_resistance":0.0,"bounce_restitution":0.0,"property_keys":[],"property_values":[],"state_min":0,"state_max":0,"default_state":0,"has_block_entity":false},{"name":"minecraft:stone","id":1,"item":"minecraft:stone","friction":0.6,"speed_factor":1.0,"jump_factor":1.0,"explosion_resistance":6.0,"bounce_restitution":0.0,"property_keys":[],"property_values":[],"state_min":1,"state_max":1,"default_state":1,"has_block_entity":false},{"name":"minecraft:chest","id":2,"item":"minecraft:chest","friction":0.6,"speed_factor":1.0,"jump_factor":1.0,"explosion_resistance":2.5,"bounce_restitution":0.0,"property_keys":["facing","type"],"property_values":[["north","south","east","west"],["single","left","right"]],"state_min":2,"state_max":13,"default_state":2,"has_block_entity":true},{"name":"minecraft:barrel","id":3,"item":"minecraft:barrel","friction":0.6,"speed_factor":1.0,"jump_factor":1.0,"explosion_resistance":2.5,"bounce_restitution":0.0,"property_keys":["open"],"property_values":[["false","true"]],"state_min":14,"state_max":15,"default_state":14,"has_block_entity":true},{"name":"minecraft:fire","id":4,"friction":0.6,"speed_factor":1.0,"jump_factor":1.0,"explosion_resistance":0.0,"bounce_restitution":0.0,"property_keys":[],"property_values":[],"state_min":16,"state_max":16,"default_state":16,"has_block_entity":false}],"states":[[[],0.0,0.0,0,0,false,false,false,false,true,true,false,0],[[],1.5,6.0,0,15,true,true,true,false,false,false,false,1],[["north","single"],2.5,2.5,0,0,false,true,true,false,false,false,false,2],[["north","left"],2.5,2.5,0,0,false,true,true,false,false,false,false,2],[["north","right"],2.5,2.5,0,0,false,true,true,false,false,false,false,2],[["south","single"],2.5,2.5,0,0,false,true,true,false,false,false,false,2],[["south","left"],2.5,2.5,0,0,false,true,true,false,false,false,false,2],[["south","right"],2.5,2.5,0,0,false,true,true,false,false,false,false,2],[["east","single"],2.5,2.5,0,0,false,true,true,false,false,false,false,2],[["east","left"],2.5,2.5,0,0,false,true,true,false,false,false,false,2],[["east","right"],2.5,2.5,0,0,false,true,true,false,false,false,false,2],[["west","single"],2.5,2.5,0,0,false,true,true,false,false,false,false,2],[["west","left"],2.5,2.5,0,0,false,true,true,false,false,false,false,2],[["west","right"],2.5,2.5,0,0,false,true,true,false,false,false,false,2],[["false"],2.5,2.5,0,15,true,true,true,false,false,false,false,3],[["true"],2.5,2.5,0,15,true,true,true,false,false,false,false,3],[[],0.0,0.0,15,0,false,false,false,false,false,true,false,4]]}
+    """
+    let items_json = """
+    {"items":[{"id":0,"name":"minecraft:air","class":"AirItem","max_stack_size":64,"components":"{}"},{"id":1,"name":"minecraft:diamond","class":"Item","max_stack_size":64,"components":"{}"},{"id":2,"name":"minecraft:flint_and_steel","class":"FlintAndSteelItem","max_stack_size":1,"components":"{\\"minecraft:max_damage\\":64}"},{"id":3,"name":"minecraft:fire_charge","class":"FireChargeItem","max_stack_size":64,"components":"{}"},{"id":4,"name":"minecraft:golden_apple","class":"Item","max_stack_size":64,"components":"{\\"minecraft:consumable\\":{\\"consume_seconds\\":1.6,\\"animation\\":\\"eat\\"},\\"minecraft:food\\":{\\"nutrition\\":4,\\"saturation\\":9.6,\\"can_always_eat\\":true}}"}]}
+    """
+    let breg_opt: Option<xb_data.BlockRegistry> = try {
+        .Some(xb_data.BlockRegistry.parse(std.bytes.of_str(blocks_json).view_of(), "mem:blocks.json")?)
+    } catch {
+        err => { let _ = err; .None },
+    }
+    let ireg_opt: Option<xb_data.ItemRegistry> = try {
+        .Some(xb_data.ItemRegistry.parse(std.bytes.of_str(items_json).view_of(), "mem:items.json")?)
+    } catch {
+        err => { let _ = err; .None },
+    }
+    let .Some(breg) = move breg_opt else { return (false, move srv) }
+    let .Some(ireg) = move ireg_opt else { return (false, move srv) }
+    srv.item_components = load_item_components(ireg)
+    let breg_view: Option<view xb_data.BlockRegistry> = .Some(breg)
+    srv.stage6 = Stage6State.new_seeded(breg_view, 0i64)
+    srv.block_registry = .Some(move breg)
+    srv.item_registry = .Some(move ireg)
+    (true, move srv)
+}
+
+priv fn ou_make_uio(hand: i32, pos: xb_math.BlockPos, direction: i32, seq: i32) -> xb_proto.UseItemOn {
+    xb_proto.UseItemOn {
+        hand,
+        block_hit: xb_proto.BlockHitResult {
+            pos,
+            direction,
+            cursor_x: 0.5f32,
+            cursor_y: 1.0f32,
+            cursor_z: 0.5f32,
+            inside: false,
+            world_border_hit: false,
+        },
+        sequence: seq,
+    }
+}
+
+priv fn ou_count_pkt(frames: [Vec<u8>], want_id: i32) -> u64 {
+    let count: u64 = 0u64
+    for i in 0..frames.len() {
+        let pid_opt: Option<i32> = try {
+            let (pid, _) = read_pkt_id(frames[i].view_of())?
+            .Some(pid)
+        } catch {
+            err => { let _ = err; .None },
+        }
+        if pid_opt == .Some(want_id) {
+            count += 1u64
+        }
+    }
+    count
+}
+
+priv fn ou_first_open_screen(frames: [Vec<u8>]) -> Option<xb_proto.OpenScreen> {
+    for i in 0..frames.len() {
+        let res: Option<xb_proto.OpenScreen> = try {
+            let (pid, r) = read_pkt_id(frames[i].view_of())?
+            if pid == xb_proto.PLAY_CB_OPEN_SCREEN {
+                .Some(xb_proto.OpenScreen.decode(mut r)?)
+            } else {
+                .None
+            }
+        } catch {
+            err => { let _ = err; .None },
+        }
+        if res is .Some(os) {
+            return .Some(os)
+        }
+    }
+    .None
+}
+
+test "spectator_chest_and_barrel_open_read_only_without_lid_or_sound" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let (ok, srv) = ou_setup_server()
+        assert ok
+        let spec = join_offline_player(mut srv, hub, "SpecA")
+        let diam_id = resolve_item_id(srv, "minecraft:diamond") ?? 0u32
+        assert diam_id != 0u32
+
+        let cpos = xb_math.BlockPos.new(2, -60, 0)
+        let bpos = xb_math.BlockPos.new(2, -60, 2)
+        ensure_chunk_loaded(mut srv, cpos.chunk_pos())
+        let _ = srv.world.set_block(cpos, 2u32)
+        let _ = srv.world.set_block(bpos, 14u32)
+        let chest = xb_block_entities.ContainerBe.new()
+        chest.slots[0] = xb_menu.ItemStack.new(diam_id, 3u8, 64u8)
+        srv.stage6.block_entities.insert(cpos, xb_block_entities.BlockEntity.Chest(move chest))
+        let barrel = xb_block_entities.ContainerBe.new()
+        barrel.slots[0] = xb_menu.ItemStack.new(diam_id, 5u8, 64u8)
+        srv.stage6.block_entities.insert(bpos, xb_block_entities.BlockEntity.Barrel(move barrel))
+
+        // Sneaking with a held item must NOT suppress spectator container open.
+        if srv.sessions.remove(spec.raw) is .Some(s) {
+            s.x = 0.5
+            s.y = -60.0
+            s.z = 0.5
+            s.vitals.gamemode = .Spectator
+            s.sneaking = true
+            s.inventory.slots[xb_menu.selected_slot_index(s.inventory)] = xb_menu.ItemStack.new(diam_id, 1u8, 64u8)
+            srv.sessions.insert(spec.raw, move s)
+        }
+        let _ = drain_s2c(hub, spec)
+
+        // Open single chest.
+        handle_use_item_on_vanilla(mut srv, spec.raw, ou_make_uio(0, cpos, 1, 1))
+        let open_chest = drain_s2c(hub, spec)
+        let .Some(os_chest) = ou_first_open_screen(open_chest.view_of()) else { assert false }
+        assert os_chest.menu_type == MENU_TYPE_GENERIC_9X3
+        assert ou_count_pkt(open_chest.view_of(), xb_proto.PLAY_CB_CONTAINER_SET_CONTENT) == 1u64
+        assert ou_count_pkt(open_chest.view_of(), xb_proto.PLAY_CB_BLOCK_EVENT) == 0u64
+        assert ou_count_pkt(open_chest.view_of(), xb_proto.PLAY_CB_SOUND) == 0u64
+        assert srv.stage6.lid_counts.lookup(cpos.pack_long()).is_none()
+
+        // Clicking slot 0 must not mutate the chest or player cursor and must resync content.
+        let cc = xb_proto.ContainerClick {
+            container_id: os_chest.container_id,
+            state_id: -1,
+            slot_num: 0i16,
+            button_num: 0i8,
+            container_input: 0,
+            changed_slots: [],
+            carried_item: .Empty,
+        }
+        assert !handle_open_container_click(mut srv, spec.raw, cc)
+        let click_frames = drain_s2c(hub, spec)
+        assert ou_count_pkt(click_frames.view_of(), xb_proto.PLAY_CB_CONTAINER_SET_CONTENT) == 1u64
+        if srv.stage6.block_entities.get_view(cpos) is .Some(.Chest(cv)) {
+            assert cv.slots[0].item_id == diam_id && cv.slots[0].count == 3u8
+        } else {
+            assert false
+        }
+        if srv.sessions.get_view(spec.raw) is .Some(sv) {
+            assert xb_menu.is_empty(sv.inventory.cursor)
+        } else {
+            assert false
+        }
+
+        // Close chest: zero lid events, zero sounds.
+        handle_container_close_pkt(mut srv, spec.raw, os_chest.container_id)
+        let close_chest = drain_s2c(hub, spec)
+        assert ou_count_pkt(close_chest.view_of(), xb_proto.PLAY_CB_BLOCK_EVENT) == 0u64
+        assert ou_count_pkt(close_chest.view_of(), xb_proto.PLAY_CB_SOUND) == 0u64
+        if srv.sessions.get_view(spec.raw) is .Some(sv) {
+            assert sv.open_container_id == 0
+        } else {
+            assert false
+        }
+
+        // Open and close barrel: lid stays closed (`open=false`), zero sounds/events.
+        handle_use_item_on_vanilla(mut srv, spec.raw, ou_make_uio(0, bpos, 1, 2))
+        let open_barrel = drain_s2c(hub, spec)
+        let .Some(os_barrel) = ou_first_open_screen(open_barrel.view_of()) else { assert false }
+        assert os_barrel.menu_type == MENU_TYPE_GENERIC_9X3
+        assert ou_count_pkt(open_barrel.view_of(), xb_proto.PLAY_CB_BLOCK_EVENT) == 0u64
+        assert ou_count_pkt(open_barrel.view_of(), xb_proto.PLAY_CB_SOUND) == 0u64
+        assert s6_prop_value(srv, srv.world.get_block(bpos), "open") == .Some("false")
+        handle_container_close_pkt(mut srv, spec.raw, os_barrel.container_id)
+        let close_barrel = drain_s2c(hub, spec)
+        assert ou_count_pkt(close_barrel.view_of(), xb_proto.PLAY_CB_BLOCK_EVENT) == 0u64
+        assert ou_count_pkt(close_barrel.view_of(), xb_proto.PLAY_CB_SOUND) == 0u64
+        assert s6_prop_value(srv, srv.world.get_block(bpos), "open") == .Some("false")
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "spectator_barrel_close_preserves_live_opener_lid_and_pending_loot_refuses" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let (ok, srv) = ou_setup_server()
+        assert ok
+        let surv = join_offline_player(mut srv, hub, "SurvB")
+        let spec = join_offline_player(mut srv, hub, "SpecA")
+
+        let bpos = xb_math.BlockPos.new(2, -60, 1)
+        let loot_pos = xb_math.BlockPos.new(2, -60, 3)
+        let no_be_pos = xb_math.BlockPos.new(3, -60, 1)
+        ensure_chunk_loaded(mut srv, bpos.chunk_pos())
+        let _ = srv.world.set_block(bpos, 14u32)
+        let _ = srv.world.set_block(loot_pos, 2u32)
+        let _ = srv.world.set_block(no_be_pos, 2u32)
+        srv.stage6.block_entities.insert(bpos, xb_block_entities.BlockEntity.Barrel(xb_block_entities.ContainerBe.new()))
+        let loot_chest = xb_block_entities.ContainerBe.new()
+        loot_chest.extra.put_str("LootTable", "minecraft:chests/simple_dungeon")
+        srv.stage6.block_entities.insert(loot_pos, xb_block_entities.BlockEntity.Chest(move loot_chest))
+
+        if srv.sessions.remove(surv.raw) is .Some(s) {
+            s.x = 0.5
+            s.y = -60.0
+            s.z = 0.5
+            s.vitals.gamemode = .Survival
+            assert menu_open_chest_block(mut srv, mut s, "minecraft:barrel", bpos, srv.world.get_block(bpos))
+            srv.sessions.insert(surv.raw, move s)
+        }
+        assert s6_prop_value(srv, srv.world.get_block(bpos), "open") == .Some("true")
+        assert (srv.stage6.lid_counts.lookup(bpos.pack_long()) ?? 0u32) == 1u32
+
+        if srv.sessions.remove(spec.raw) is .Some(s) {
+            s.x = 0.5
+            s.y = -60.0
+            s.z = 0.5
+            s.vitals.gamemode = .Spectator
+            srv.sessions.insert(spec.raw, move s)
+        }
+        let _ = drain_s2c(hub, spec)
+
+        // Spectator open + close must leave the real opener's barrel lid open.
+        handle_use_item_on_vanilla(mut srv, spec.raw, ou_make_uio(0, bpos, 1, 1))
+        let open_frames = drain_s2c(hub, spec)
+        let .Some(os_b) = ou_first_open_screen(open_frames.view_of()) else { assert false }
+        handle_container_close_pkt(mut srv, spec.raw, os_b.container_id)
+        let close_frames = drain_s2c(hub, spec)
+        assert ou_count_pkt(close_frames.view_of(), xb_proto.PLAY_CB_SOUND) == 0u64
+        assert s6_prop_value(srv, srv.world.get_block(bpos), "open") == .Some("true")
+        assert (srv.stage6.lid_counts.lookup(bpos.pack_long()) ?? 0u32) == 1u32
+
+        // Pending LootTable chest must refuse spectator without rolling loot.
+        handle_use_item_on_vanilla(mut srv, spec.raw, ou_make_uio(0, loot_pos, 1, 2))
+        let loot_frames = drain_s2c(hub, spec)
+        assert ou_count_pkt(loot_frames.view_of(), xb_proto.PLAY_CB_OPEN_SCREEN) == 0u64
+        assert ou_count_pkt(loot_frames.view_of(), xb_proto.PLAY_CB_SET_ACTION_BAR_TEXT) == 1u64
+        if srv.stage6.block_entities.get_view(loot_pos) is .Some(.Chest(lc)) {
+            assert lc.extra.get_str("LootTable") == .Some("minecraft:chests/simple_dungeon")
+            assert xb_menu.is_empty(lc.slots[0])
+        } else {
+            assert false
+        }
+
+        // Chest block with no BE must refuse without fabricating a BE.
+        handle_use_item_on_vanilla(mut srv, spec.raw, ou_make_uio(0, no_be_pos, 1, 3))
+        let nobe_frames = drain_s2c(hub, spec)
+        assert ou_count_pkt(nobe_frames.view_of(), xb_proto.PLAY_CB_OPEN_SCREEN) == 0u64
+        assert srv.stage6.block_entities.get_view(no_be_pos).is_none()
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "spectator_double_chest_and_fire_custom_item_suppression" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let (ok, srv) = ou_setup_server()
+        assert ok
+        let spec = join_offline_player(mut srv, hub, "SpecA")
+        let flint_id = resolve_item_id(srv, "minecraft:flint_and_steel") ?? 0u32
+        let gapple_id = resolve_item_id(srv, "minecraft:golden_apple") ?? 0u32
+        assert flint_id != 0u32 && gapple_id != 0u32
+
+        let left_pos = xb_math.BlockPos.new(2, -60, 0)
+        let right_pos = xb_math.BlockPos.new(3, -60, 0)
+        let stone_pos = xb_math.BlockPos.new(1, -60, 0)
+        ensure_chunk_loaded(mut srv, left_pos.chunk_pos())
+        // State 3 = chest[facing=north,type=left], state 4 = chest[facing=north,type=right].
+        let _ = srv.world.set_block(left_pos, 3u32)
+        let _ = srv.world.set_block(right_pos, 4u32)
+        let _ = srv.world.set_block(stone_pos, 1u32)
+        let _ = srv.world.set_block(stone_pos.offset(0, 1, 0), 0u32)
+        srv.stage6.block_entities.insert(left_pos, xb_block_entities.BlockEntity.Chest(xb_block_entities.ContainerBe.new()))
+        srv.stage6.block_entities.insert(right_pos, xb_block_entities.BlockEntity.Chest(xb_block_entities.ContainerBe.new()))
+
+        if srv.sessions.remove(spec.raw) is .Some(s) {
+            s.x = 0.5
+            s.y = -60.0
+            s.z = 0.5
+            s.vitals.gamemode = .Spectator
+            s.inventory.slots[xb_menu.selected_slot_index(s.inventory)] = xb_menu.ItemStack.new_tool(flint_id, 64u16)
+            srv.sessions.insert(spec.raw, move s)
+        }
+        let _ = drain_s2c(hub, spec)
+
+        // Double chest opens as 9x6 read-only with zero lid events/sounds on both halves.
+        handle_use_item_on_vanilla(mut srv, spec.raw, ou_make_uio(0, left_pos, 1, 1))
+        let dc_frames = drain_s2c(hub, spec)
+        let .Some(os_dc) = ou_first_open_screen(dc_frames.view_of()) else { assert false }
+        assert os_dc.menu_type == MENU_TYPE_GENERIC_9X6
+        assert ou_count_pkt(dc_frames.view_of(), xb_proto.PLAY_CB_BLOCK_EVENT) == 0u64
+        assert ou_count_pkt(dc_frames.view_of(), xb_proto.PLAY_CB_SOUND) == 0u64
+        assert srv.stage6.lid_counts.lookup(left_pos.pack_long()).is_none()
+        assert srv.stage6.lid_counts.lookup(right_pos.pack_long()).is_none()
+        handle_container_close_pkt(mut srv, spec.raw, os_dc.container_id)
+
+        // Partner pending loot blocks double-chest viewer open without unpacking either half.
+        if srv.stage6.block_entities.remove(right_pos) is .Some(.Chest(rc)) {
+            rc.extra.put_str("LootTable", "minecraft:chests/simple_dungeon")
+            srv.stage6.block_entities.insert(right_pos, xb_block_entities.BlockEntity.Chest(move rc))
+        }
+        let _ = drain_s2c(hub, spec)
+        handle_use_item_on_vanilla(mut srv, spec.raw, ou_make_uio(0, left_pos, 1, 2))
+        let dc_loot = drain_s2c(hub, spec)
+        assert ou_count_pkt(dc_loot.view_of(), xb_proto.PLAY_CB_OPEN_SCREEN) == 0u64
+        assert ou_count_pkt(dc_loot.view_of(), xb_proto.PLAY_CB_SET_ACTION_BAR_TEXT) == 1u64
+
+        // Flint and steel on stone as spectator places no fire and wears no durability.
+        handle_use_item_on_vanilla(mut srv, spec.raw, ou_make_uio(0, stone_pos, 1, 3))
+        assert srv.world.get_block(stone_pos.offset(0, 1, 0)) == 0u32
+        if srv.sessions.get_view(spec.raw) is .Some(sv) {
+            assert sv.inventory.slots[xb_menu.selected_slot_index(sv.inventory)].damage == 0u16
+            assert !sv.is_using_item
+        } else {
+            assert false
+        }
+
+        // Custom consumable stack cannot start use as spectator even directly.
+        if srv.sessions.remove(spec.raw) is .Some(s) {
+            let slot = xb_menu.selected_slot_index(s.inventory)
+            let custom = xb_menu.ItemStack.new(gapple_id, 2u8, 64u8)
+            let cd = xb_nbt.NbtCompound.new()
+            cd.put_str("custom_role", "golden_head")
+            custom.components.put_compound("minecraft:custom_data", move cd)
+            s.inventory.slots[slot] = xb_menu.clone_stack(custom)
+            assert !start_item_use(mut srv, mut s, 0, slot, "minecraft:golden_apple", custom)
+            assert !s.is_using_item
+            assert s.inventory.slots[slot].count == 2u8
+            srv.sessions.insert(spec.raw, move s)
+        }
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}

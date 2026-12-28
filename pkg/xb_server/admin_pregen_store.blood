@@ -1,0 +1,581 @@
+/// Per-world target isolation and Java `.properties` task persistence for `/pregen`.
+namespace xb_server
+
+/// Resolved and validated disk target for one pregeneration world.
+pub struct PregenTarget {
+    pub dim: xb_survival.SurvivalDim,
+    pub dcode: u8,
+    pub world_key: str,
+    pub dim_path: str,
+    pub region_dir: str,
+    pub task_file: str,
+    pub legacy_task_file: str,
+    pub env: str,
+    pub generator: str,
+    pub seed: i64,
+}
+
+/// Persisted `/pregen` task state matching Rust `beichen-state/src/pregen.rs::SavedTask`.
+pub struct PregenSavedTask {
+    pub world: str,
+    pub cancelled: bool,
+    pub center_x: f64,
+    pub center_z: f64,
+    pub radius: i32,
+    pub shape: PregenShape,
+    pub chunks: u64,
+    pub lanes: Option<Vec<(u64, u64)>>,
+    pub time_ms: u64,
+    pub owner: Option<str>,
+}
+
+priv fn ap_dim_task_paths(dim_dir: str, dim_path: str) -> (str, str) {
+    let file_name = "$dim_path.properties"
+    let new_dir = std.path.join(dim_dir, "pregen/tasks")
+    let old_dir = std.path.join(dim_dir, "chunky/tasks")
+    (std.path.join(new_dir, file_name), std.path.join(old_dir, file_name))
+}
+
+/// Resolves and strictly validates the target world's generator and Anvil storage path.
+/// Refuses missing `AnvilWorldStore`, legacy-flat Nether/End aliasing, immutable
+/// `generator == "region"` worlds, and worlds without a terrain generator.
+pub fn ap_resolve_target(
+    srv: ServerState,
+    dim: xb_survival.SurvivalDim,
+) -> Result<PregenTarget, str> needs { std.sys.Fs } {
+    let .Some(store) = srv.anvil else {
+        return .Err("No hay almacenamiento de mundo (Anvil) configurado; no se puede pregenerar.")
+    }
+    if store.root_dir.trim().is_empty() {
+        return .Err("Directorio de mundo vacío; no se puede pregenerar.")
+    }
+    let layout_res: Result<xb_anvil.WorldLayout, str> = try {
+        .Ok(xb_anvil.WorldLayout.resolve(store.root_dir)?)
+    } catch {
+        err => .Err("No se pudo resolver la estructura del mundo: ${std.text.show(err)}"),
+    }
+    let layout = match layout_res {
+        .Ok(l) => l,
+        .Err(e) => return .Err(e),
+    }
+    match dim {
+        .Overworld => {
+            if srv.stage9.enabled && srv.stage9.vanilla_gen.is_none() && srv.stage9.gen.is_none() {
+                return .Err("El mundo minecraft:overworld no tiene generador de terreno; no se puede pregenerar.")
+            }
+            let (task_file, legacy_task_file) = ap_dim_task_paths(layout.overworld.dir, "overworld")
+            let gen_name = if srv.stage9.enabled { "normal" } else { "flat" }
+            let seed = if srv.stage9.enabled { srv.stage9.seed } else { srv.level_dat.seed }
+            .Ok(PregenTarget {
+                dim: .Overworld,
+                dcode: 0u8,
+                world_key: "minecraft:overworld",
+                dim_path: "overworld",
+                region_dir: store.region_dir.clone(),
+                task_file,
+                legacy_task_file,
+                env: "normal",
+                generator: gen_name.clone(),
+                seed,
+            })
+        },
+        .Nether => {
+            if layout.legacy_flat {
+                return .Err("El diseño de mundo plano heredado no aísla minecraft:the_nether; no se puede pregenerar.")
+            }
+            if srv.block_registry.is_none() {
+                return .Err("El mundo minecraft:the_nether no tiene generador de terreno; no se puede pregenerar.")
+            }
+            let reg_dir = layout.nether.region_dir.clone()
+            if reg_dir == store.region_dir || reg_dir == layout.overworld.region_dir {
+                return .Err("Destino de región inválido para minecraft:the_nether.")
+            }
+            let (task_file, legacy_task_file) = ap_dim_task_paths(layout.nether.dir, "the_nether")
+            .Ok(PregenTarget {
+                dim: .Nether,
+                dcode: 1u8,
+                world_key: "minecraft:the_nether",
+                dim_path: "the_nether",
+                region_dir: reg_dir,
+                task_file,
+                legacy_task_file,
+                env: "nether",
+                generator: "normal",
+                seed: srv.level_dat.seed,
+            })
+        },
+        .TheEnd => {
+            if layout.legacy_flat {
+                return .Err("El diseño de mundo plano heredado no aísla minecraft:the_end; no se puede pregenerar.")
+            }
+            if srv.block_registry.is_none() {
+                return .Err("El mundo minecraft:the_end no tiene generador de terreno; no se puede pregenerar.")
+            }
+            let reg_dir = layout.the_end.region_dir.clone()
+            if reg_dir == store.region_dir || reg_dir == layout.overworld.region_dir {
+                return .Err("Destino de región inválido para minecraft:the_end.")
+            }
+            let (task_file, legacy_task_file) = ap_dim_task_paths(layout.the_end.dir, "the_end")
+            .Ok(PregenTarget {
+                dim: .TheEnd,
+                dcode: 2u8,
+                world_key: "minecraft:the_end",
+                dim_path: "the_end",
+                region_dir: reg_dir,
+                task_file,
+                legacy_task_file,
+                env: "end",
+                generator: "normal",
+                seed: srv.level_dat.seed,
+            })
+        },
+        .Custom(code) => {
+            let .Some((name, env, generator, seed)) = ml_meta(srv, code) else {
+                return .Err("Mundo personalizado $code no está cargado.")
+            }
+            let world_key = "minecraft:$name"
+            if generator == "region" {
+                return .Err("El mundo $world_key usa regiones importadas de solo lectura; no se puede pregenerar.")
+            }
+            if generator != "void" && generator != "flat" && srv.block_registry.is_none() {
+                return .Err("El mundo $world_key no tiene generador de terreno; no se puede pregenerar.")
+            }
+            let .Some(dd) = ms_custom_dim_dirs(srv, store.root_dir, code) else {
+                return .Err("No se pudo resolver el directorio aislado para $world_key.")
+            }
+            if dd.region_dir == store.region_dir || dd.region_dir == layout.overworld.region_dir {
+                return .Err("Destino de región inválido para $world_key.")
+            }
+            let (task_file, legacy_task_file) = ap_dim_task_paths(dd.dir, name)
+            .Ok(PregenTarget {
+                dim: .Custom(code),
+                dcode: code,
+                world_key,
+                dim_path: name,
+                region_dir: dd.region_dir,
+                task_file,
+                legacy_task_file,
+                env,
+                generator,
+                seed,
+            })
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Java `.properties` escaping & decoding
+// ---------------------------------------------------------------------------
+
+/// Escape Java properties delimiters without cutting UTF-8 scalar values.
+pub fn ap_props_escape(raw: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw.len() + 8u64)
+    let n = raw.len()
+    for i in 0..n {
+        let b = raw.byte(i)
+        if b == 92u8 || b == 61u8 || b == 58u8 || b == 35u8 || b == 33u8 || b == 32u8 {
+            out.push_byte(92u8)
+            out.push_byte(b)
+        } else if b == 9u8 {
+            out.push_byte(92u8)
+            out.push_byte(116u8)
+        } else if b == 10u8 {
+            out.push_byte(92u8)
+            out.push_byte(110u8)
+        } else if b == 13u8 {
+            out.push_byte(92u8)
+            out.push_byte(114u8)
+        } else if b == 12u8 {
+            out.push_byte(92u8)
+            out.push_byte(102u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() catch { std.Malformed { .. } => raw.clone() }
+}
+
+priv fn ap_hex_val(b: u8) -> Option<u32> {
+    if b >= 48u8 && b <= 57u8 {
+        .Some((b - 48u8).to_u32())
+    } else if b >= 97u8 && b <= 102u8 {
+        .Some((b - 87u8).to_u32())
+    } else if b >= 65u8 && b <= 70u8 {
+        .Some((b - 55u8).to_u32())
+    } else {
+        .None
+    }
+}
+
+priv fn ap_push_utf8_scalar(mut out: std.bytes.Bytes, cp: u32) {
+    if cp <= 0x7Fu32 {
+        out.push_byte(cp.to_u8())
+    } else if cp <= 0x7FFu32 {
+        out.push_byte((0xC0u32 | (cp >> 6u32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else if cp <= 0xFFFFu32 {
+        out.push_byte((0xE0u32 | (cp >> 12u32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else if cp <= 0x10FFFFu32 {
+        out.push_byte((0xF0u32 | (cp >> 18u32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 12u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    }
+}
+
+pub fn ap_props_unescape(raw: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let n = raw.len()
+    let i: u64 = 0u64
+    while i < n {
+        let b = raw.byte(i)
+        if b != 92u8 {
+            out.push_byte(b)
+            i += 1u64
+            continue
+        }
+        i += 1u64
+        if i >= n {
+            break
+        }
+        let esc = raw.byte(i)
+        if esc == 116u8 {
+            out.push_byte(9u8)
+            i += 1u64
+        } else if esc == 110u8 {
+            out.push_byte(10u8)
+            i += 1u64
+        } else if esc == 114u8 {
+            out.push_byte(13u8)
+            i += 1u64
+        } else if esc == 102u8 {
+            out.push_byte(12u8)
+            i += 1u64
+        } else if esc == 117u8 && i + 4u64 < n {
+            let h0 = ap_hex_val(raw.byte(i + 1u64))
+            let h1 = ap_hex_val(raw.byte(i + 2u64))
+            let h2 = ap_hex_val(raw.byte(i + 3u64))
+            let h3 = ap_hex_val(raw.byte(i + 4u64))
+            if h0 is .Some(a) && h1 is .Some(b1) && h2 is .Some(c) && h3 is .Some(d) {
+                let cp = (a << 12u32) | (b1 << 8u32) | (c << 4u32) | d
+                if cp < 0xD800u32 || cp > 0xDFFFu32 {
+                    ap_push_utf8_scalar(mut out, cp)
+                    i += 5u64
+                    continue
+                }
+            }
+            out.push_byte(92u8)
+            out.push_byte(117u8)
+            i += 1u64
+        } else {
+            out.push_byte(esc)
+            i += 1u64
+        }
+    }
+    out.to_str() catch { std.Malformed { .. } => raw.clone() }
+}
+
+priv fn ap_is_ws_byte(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 12u8 || b == 13u8
+}
+
+priv fn ap_trim_start_ascii(s: str) -> str {
+    let n = s.len()
+    let i: u64 = 0u64
+    while i < n && ap_is_ws_byte(s.byte(i)) {
+        i += 1u64
+    }
+    s[i..n].clone()
+}
+
+priv fn ap_props_key_end(line: str) -> u64 {
+    let escaped = false
+    let n = line.len()
+    for i in 0..n {
+        let b = line.byte(i)
+        if escaped {
+            escaped = false
+        } else if b == 92u8 {
+            escaped = true
+        } else if b == 61u8 || b == 58u8 || ap_is_ws_byte(b) {
+            return i
+        }
+    }
+    n
+}
+
+pub fn ap_parse_properties(text: str) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    let lines = text.lines()
+    for i in 0..lines.len() {
+        let line = ap_trim_start_ascii(lines[i])
+        if line.is_empty() {
+            continue
+        }
+        let first = line.byte(0u64)
+        if first == 35u8 || first == 33u8 {
+            continue
+        }
+        let end = ap_props_key_end(line)
+        let key = ap_props_unescape(line[0u64..end].clone())
+        let rest = ap_trim_start_ascii(line[end..line.len()].clone())
+        if !rest.is_empty() && (rest.byte(0u64) == 61u8 || rest.byte(0u64) == 58u8) {
+            rest = ap_trim_start_ascii(rest[1u64..rest.len()].clone())
+        }
+        out.insert(key, ap_props_unescape(rest))
+    }
+    out
+}
+
+priv fn ap_prop_required(map: Map<str, str>, key: str) -> Result<str, str> {
+    match map.lookup(key) {
+        .Some(v) => .Ok(v),
+        .None => .Err("no $key key"),
+    }
+}
+
+pub fn PregenSavedTask.encode(saved: PregenSavedTask) -> str {
+    let b = std.text.Builder.with_capacity(256u64)
+    b.push_str("world=")
+    b.push_str(ap_props_escape(saved.world))
+    b.push_str("\ncancelled=")
+    b.push_str(if saved.cancelled { "true" } else { "false" })
+    b.push_str("\ncenter-x=")
+    b.push_str(std.text.show(saved.center_x))
+    b.push_str("\ncenter-z=")
+    b.push_str(std.text.show(saved.center_z))
+    b.push_str("\nradius=")
+    b.push_i64(saved.radius.to_i64())
+    b.push_str("\nshape=")
+    b.push_str(saved.shape.name())
+    b.push_str("\npattern=")
+    b.push_str(PREGEN_WALK_PATTERN)
+    b.push_str("\nchunks=")
+    b.push_u64(saved.chunks)
+    b.push_str("\ntime=")
+    b.push_u64(saved.time_ms)
+    b.push_str("\n")
+    if saved.lanes is .Some(lanes) {
+        b.push_str("lanes=")
+        for i in 0..lanes.len() {
+            if i > 0u64 {
+                b.push_str(",")
+            }
+            let (next_s, end_s) = lanes[i]
+            b.push_u64(next_s)
+            b.push_str("-")
+            b.push_u64(end_s)
+        }
+        b.push_str("\n")
+    }
+    if saved.owner is .Some(owner) {
+        if !owner.is_empty() {
+            b.push_str("owner=")
+            b.push_str(ap_props_escape(owner))
+            b.push_str("\n")
+        }
+    }
+    b.finish()
+}
+
+pub fn PregenSavedTask.decode(text: str) -> Result<PregenSavedTask, str> {
+    let map = ap_parse_properties(text)
+    let world = match ap_prop_required(map, "world") {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    let shape_raw = match ap_prop_required(map, "shape") {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    let .Some(shape) = PregenShape.parse(shape_raw) else {
+        return .Err("unknown shape $shape_raw")
+    }
+    let pattern = match ap_prop_required(map, "pattern") {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    if pattern != PREGEN_WALK_PATTERN {
+        return .Err("pattern $pattern is not $PREGEN_WALK_PATTERN")
+    }
+    let cx_raw = match ap_prop_required(map, "center-x") {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    let .Some(center_x) = ap_parse_finite_f64(cx_raw) else {
+        return .Err("center-x is not a number: $cx_raw")
+    }
+    let cz_raw = match ap_prop_required(map, "center-z") {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    let .Some(center_z) = ap_parse_finite_f64(cz_raw) else {
+        return .Err("center-z is not a number: $cz_raw")
+    }
+    let radius_raw = match ap_prop_required(map, "radius") {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    let .Some(radius_i64) = ap_parse_strict_i64(radius_raw) else {
+        return .Err("radius is not a number: $radius_raw")
+    }
+    if radius_i64 < -2147483648i64 || radius_i64 > 2147483647i64 {
+        return .Err("radius out of range: $radius_raw")
+    }
+    let chunks_raw = match ap_prop_required(map, "chunks") {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    let .Some(chunks) = ap_parse_strict_u64(chunks_raw) else {
+        return .Err("chunks is not a number: $chunks_raw")
+    }
+    let time_raw = match ap_prop_required(map, "time") {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    let .Some(time_ms) = ap_parse_strict_u64(time_raw) else {
+        return .Err("time is not a number: $time_raw")
+    }
+    let lanes: Option<Vec<(u64, u64)>> = match map.lookup("lanes") {
+        .None => .None,
+        .Some(raw) => {
+            let trimmed = raw.trim()
+            if trimmed.is_empty() {
+                .Some(Vec.new())
+            } else {
+                let parts = trimmed.split(",")
+                let parsed: Vec<(u64, u64)> = Vec.with_capacity(parts.len())
+                for i in 0..parts.len() {
+                    let p = parts[i].trim()
+                    let dash: Option<u64> = try {
+                        .Some(p.find("-")?)
+                    } catch {
+                        NotFound { .. } => .None,
+                    }
+                    let .Some(di) = dash else {
+                        return .Err("lanes entry is not start-end: $p")
+                    }
+                    let a_tok = p[0u64..di].trim()
+                    let b_tok = p[(di + 1u64)..p.len()].trim()
+                    let .Some(next_s) = ap_parse_strict_u64(a_tok) else {
+                        return .Err("lanes start is not a number: $a_tok")
+                    }
+                    let .Some(end_s) = ap_parse_strict_u64(b_tok) else {
+                        return .Err("lanes end is not a number: $b_tok")
+                    }
+                    parsed.push((next_s, end_s))
+                }
+                .Some(move parsed)
+            }
+        },
+    }
+    let cancelled = match map.lookup("cancelled") {
+        .Some(v) => v == "true",
+        .None => false,
+    }
+    let owner: Option<str> = match map.lookup("owner") {
+        .Some(v) => {
+            if v.is_empty() { .None } else { .Some(v) }
+        },
+        .None => .None,
+    }
+    .Ok(PregenSavedTask {
+        world,
+        cancelled,
+        center_x,
+        center_z,
+        radius: radius_i64.to_i32(),
+        shape,
+        chunks,
+        lanes: move lanes,
+        time_ms,
+        owner: move owner,
+    })
+}
+
+/// Moves a legacy `chunky/tasks/<dim>.properties` file into `pregen/tasks/<dim>.properties`
+/// once when the newer path does not already exist.
+pub fn ap_migrate_legacy_task(target: PregenTarget) needs { std.sys.Fs } {
+    let has_new = try { std.sys.Fs.exists(target.task_file)? } catch { std.sys.IoError { .. } => true }
+    if has_new {
+        return
+    }
+    let has_old = try { std.sys.Fs.exists(target.legacy_task_file)? } catch { std.sys.IoError { .. } => false }
+    if !has_old {
+        return
+    }
+    ops_ensure_parent_dir(target.task_file)
+    let _ = try {
+        std.sys.Fs.rename(target.legacy_task_file, target.task_file)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+pub fn ap_save_task_file(target: PregenTarget, saved: PregenSavedTask) -> Result<(), str> needs { std.sys.Fs } {
+    ops_ensure_parent_dir(target.task_file)
+    let data = std.bytes.of_str(saved.encode())
+    try {
+        xb_anvil.atomic_write_file(target.task_file, move data)?
+        .Ok(())
+    } catch {
+        err => .Err("failed to save pregen task '${target.task_file}': ${std.text.show(err)}"),
+    }
+}
+
+pub fn ap_load_task_file(mut srv: ServerState, target: PregenTarget) -> Option<PregenSavedTask> needs { std.sys.Fs } {
+    ap_migrate_legacy_task(target)
+    let exists = try { std.sys.Fs.exists(target.task_file)? } catch { std.sys.IoError { .. } => false }
+    if !exists {
+        return .None
+    }
+    let text_opt: Option<str> = try {
+        .Some(std.sys.Fs.read_text(target.task_file)?)
+    } catch {
+        std.sys.IoError { .. } => {
+            srv.log_line("[Pregen] could not read ${target.task_file}: io error")
+            .None
+        },
+        std.Malformed { .. } => {
+            srv.log_line("[Pregen] could not read ${target.task_file}: invalid UTF-8")
+            .None
+        },
+    }
+    let .Some(text) = text_opt else {
+        return .None
+    }
+    let saved = match PregenSavedTask.decode(text) {
+        .Ok(s) => s,
+        .Err(e) => {
+            srv.log_line("[Pregen] ${target.task_file} is not a saved task: $e")
+            return .None
+        },
+    }
+    if saved.world != target.world_key {
+        srv.log_line("[Pregen] ${target.task_file} names world ${saved.world}, not ${target.world_key}")
+        return .None
+    }
+    if saved.cancelled {
+        return .None
+    }
+    if ap_validate_center_f64(saved.center_x, saved.center_z) is .Err(e) {
+        srv.log_line("[Pregen] saved task for ${target.world_key} cannot be walked: $e")
+        return .None
+    }
+    if ap_validate_radius_i64(saved.radius.to_i64()) is .Err(e) {
+        srv.log_line("[Pregen] saved task for ${target.world_key} cannot be walked: $e")
+        return .None
+    }
+    .Some(move saved)
+}
+
+pub fn ap_remove_task_file(mut srv: ServerState, target: PregenTarget) needs { std.sys.Fs } {
+    xb_anvil.remove_file_if_exists(target.task_file) catch {
+        err => {
+            srv.log_line("[Pregen] could not remove saved task for ${target.world_key}: ${std.text.show(err)}")
+        },
+    }
+}

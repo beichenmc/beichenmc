@@ -1,0 +1,573 @@
+/// Consumer-visible regression tests for `plugin_actor_refresh`,
+/// `plugin_actor_forget`, staggered 40-tick slices, and runtime KV isolation.
+namespace xb_server
+
+priv fn pai_test_kv_or(ctx: xb_api.HotPluginContext, prefix: str, id: str) -> str {
+    ctx.kv.lookup("$prefix$id") ?? "<unset>"
+}
+
+priv fn pai_test_has_persisted(ctx: xb_api.HotPluginContext, id: str) -> bool {
+    ctx.persisted_data.contains("host.biome.$id")
+        || ctx.persisted_data.contains("host.dimension.$id")
+        || ctx.persisted_data.contains("host.world.$id")
+        || ctx.persisted_data.contains("host.gamemode.$id")
+        || ctx.persisted_data.contains("host.time.$id")
+        || ctx.persisted_data.contains("host.pos.$id")
+        || ctx.persisted_data.contains("host.held.$id")
+        || ctx.persisted_data.contains("host.silk.$id")
+        || ctx.persisted_data.contains("host.health.$id")
+}
+
+priv fn pai_test_mock_dispatch(fn_ptr: u64, ctx_handle: u64) -> i32 {
+    std.hot.with_box_mut<xb_api.HotPluginContext, i32>(ctx_handle) { mut ctx =>
+        if ctx.event_kind == xb_api.HOT_EVENT_COMMAND {
+            let hit1 = fn_ptr == 201u64 && ctx.text_arg.starts_with("dump_id ")
+            let hit2 = fn_ptr == 202u64 && ctx.text_arg.starts_with("dump2_id ")
+            if hit1 || hit2 {
+                let start = if hit1 { 8u64 } else { 9u64 }
+                let id = ctx.text_arg[start..ctx.text_arg.len()]
+                let biome = pai_test_kv_or(ctx, "host.biome.", id)
+                let dim = pai_test_kv_or(ctx, "host.dimension.", id)
+                let world = pai_test_kv_or(ctx, "host.world.", id)
+                let gm = pai_test_kv_or(ctx, "host.gamemode.", id)
+                let time = pai_test_kv_or(ctx, "host.time.", id)
+                let pos = pai_test_kv_or(ctx, "host.pos.", id)
+                let held = pai_test_kv_or(ctx, "host.held.", id)
+                let silk = pai_test_kv_or(ctx, "host.silk.", id)
+                let hp = pai_test_kv_or(ctx, "host.health.", id)
+                let leak = if pai_test_has_persisted(ctx, id) { "true" } else { "false" }
+                ctx.handled_command = true
+                ctx.reply_text = xb_api.own_str("biome=$biome|dim=$dim|world=$world|gm=$gm|time=$time|pos=$pos|held=$held|silk=$silk|hp=$hp|leak=$leak")
+            }
+        }
+        xb_api.HOT_RET_ALLOW
+    }
+}
+
+layer HotLoader.ActorInputMock: xb_plugins.HotLoader {
+    fn open(path: str) -> u64 {
+        if path == "sim://actor1.so" { 201u64 }
+        else if path == "sim://actor2.so" { 202u64 }
+        else { 0u64 }
+    }
+    fn abi_version(lib: u64) -> u32 {
+        if lib == 201u64 || lib == 202u64 { xb_api.HOT_ABI_VERSION } else { 0u32 }
+    }
+    fn resolve_on_event(lib: u64) -> u64 { lib }
+    fn invoke_on_event(fn_ptr: u64, ctx_handle: u64) -> i32 { pai_test_mock_dispatch(fn_ptr, ctx_handle) }
+    fn invoke_unguarded(fn_ptr: u64, ctx_handle: u64) -> i32 { pai_test_mock_dispatch(fn_ptr, ctx_handle) }
+    fn close(_lib: u64) -> i32 { 0i32 }
+    fn last_error() -> str { "" }
+}
+
+priv fn pai_test_set_chunk_biome(
+    mut world: xb_world_core.WorldMap,
+    bx: i32,
+    by: i32,
+    bz: i32,
+    biome_id: u32,
+) {
+    let cpos = xb_math.BlockPos.new(bx, by, bz).chunk_pos()
+    let col = match world.unload_chunk(cpos) {
+        .Some(existing) => move existing,
+        .None => xb_world_core.ChunkColumn.empty(cpos, -64i32, 24u64, 0u32),
+    }
+    if col.section_index(by) is .Some(si) {
+        let qx = ((bx & 15) >> 2).to_u64()
+        let qy = (((by - col.min_y) & 15) >> 2).to_u64()
+        let qz = ((bz & 15) >> 2).to_u64()
+        let _ = col.sections[si].set_biome(qx, qy, qz, biome_id)
+    }
+    world.insert_chunk(move col)
+}
+
+priv fn pai_test_ensure_biome(mut srv: ServerState, name: str) -> u32 {
+    for i in 0u64..srv.biome_names.len() {
+        if srv.biome_names[i] == name {
+            return i.to_u32()
+        }
+    }
+    let id = srv.biome_names.len().to_u32()
+    srv.biome_names.push(xb_api.own_str(name))
+    id
+}
+
+test "plugin_actor_refresh publishes active and stored chunk biome, gamemode, time, pos, health, held, silk, and world" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    let srv = ServerState.minimal(ServerConfig.default())
+    let desert_id = pai_test_ensure_biome(mut srv, "minecraft:desert")
+    let nether_id = pai_test_ensure_biome(mut srv, "minecraft:nether_wastes")
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), HotLoader.ActorInputMock } {
+        assert handle_plugin_rcon_command(mut srv, "xload actor1 sim://actor1.so") == .Some("Loaded plugin actor1 from sim://actor1.so")
+        let alice = join_offline_player(mut srv, hub, "Alice")
+        let bob = join_offline_player(mut srv, hub, "Bob")
+        let _ = test_drain_packets(hub, alice)
+        let _ = test_drain_packets(hub, bob)
+        plugin_actor_forget(mut srv, bob.raw)
+
+        // Set the clock after the join handshake ticks that advance world time.
+        srv.stage7.world_time.day_time = 25005i64
+        pai_test_set_chunk_biome(mut srv.world, 4, 64, 8, desert_id)
+        if srv.sessions.remove(alice.raw) is .Some(s) {
+            s.x = 4.5
+            s.y = 64.0
+            s.z = 8.25
+            s.vitals.health = 14.5f32
+            let st = xb_menu.ItemStack.new(xb_menu.FALLBACK_DIAMOND_SWORD, 1u8, 1u8)
+            st.enchants.push(xb_menu.EnchantEntry {
+                name: xb_api.own_str("minecraft:silk_touch"),
+                level: 1u8,
+            })
+            let sel = xb_menu.selected_slot_index(s.inventory)
+            s.inventory.slots[sel] = move st
+            srv.sessions.insert(alice.raw, move s)
+        }
+
+        plugin_actor_refresh(mut srv, alice.raw)
+        let a_reply = handle_plugin_rcon_command(mut srv, "xplugin_cmd CONSOLE dump_id ${alice.raw}") ?? ""
+        assert a_reply.starts_with("handled=true ")
+        assert a_reply.contains("biome=minecraft:desert")
+        assert a_reply.contains("dim=minecraft:overworld")
+        assert a_reply.contains("world=world")
+        assert a_reply.contains("gm=survival")
+        assert a_reply.contains("time=1005")
+        assert a_reply.contains("pos=4.5 64 8.25")
+        assert a_reply.contains("held=minecraft:diamond_sword")
+        assert a_reply.contains("silk=true")
+        assert a_reply.contains("hp=14.5")
+        assert a_reply.contains("leak=false")
+
+        // Bob must remain untouched by refreshing Alice.
+        let b_reply = handle_plugin_rcon_command(mut srv, "xplugin_cmd CONSOLE dump_id ${bob.raw}") ?? ""
+        assert b_reply.contains("biome=<unset>")
+        assert b_reply.contains("gm=<unset>")
+        assert b_reply.contains("time=<unset>")
+        assert b_reply.contains("pos=<unset>")
+
+        // Stored Nether chunk is sampled even while active_dim remains Overworld.
+        pai_test_set_chunk_biome(mut srv.stage10.nether_world, 0, 64, 0, nether_id)
+        apply_plugin_set_world_time_weather(mut srv, "the_nether", 18000i64, "", 0)
+        srv.stage10.player_dims.insert(alice.raw, .Nether)
+        if srv.sessions.remove(alice.raw) is .Some(s) {
+            s.x = 0.5
+            s.y = 64.0
+            s.z = 0.5
+            s.vitals.health = std.f32.from_bits(0x7fc00000u32)
+            let sel = xb_menu.selected_slot_index(s.inventory)
+            s.inventory.slots[sel] = xb_menu.ItemStack.empty()
+            srv.sessions.insert(alice.raw, move s)
+        }
+        plugin_actor_refresh(mut srv, alice.raw)
+        let n_reply = handle_plugin_rcon_command(mut srv, "xplugin_cmd CONSOLE dump_id ${alice.raw}") ?? ""
+        assert n_reply.contains("biome=minecraft:nether_wastes")
+        assert n_reply.contains("dim=minecraft:the_nether")
+        assert n_reply.contains("time=18000")
+        assert n_reply.contains("held=|")
+        assert n_reply.contains("silk=false")
+        assert n_reply.contains("hp=0")
+
+        // Loaded custom world without chunks or world clock meta omits biome and time (no fallback).
+        assert managed_create(mut srv, "arena_e", "end", "void", 7i64)
+        let .Some(cdim) = managed_resolve(srv, "arena_e") else { assert false; return }
+        srv.stage10.player_dims.insert(alice.raw, cdim)
+        plugin_actor_refresh(mut srv, alice.raw)
+        let c_reply = handle_plugin_rcon_command(mut srv, "xplugin_cmd CONSOLE dump_id ${alice.raw}") ?? ""
+        assert c_reply.contains("biome=<unset>")
+        assert c_reply.contains("dim=minecraft:arena_e")
+        assert c_reply.contains("world=arena_e")
+        assert c_reply.contains("time=<unset>")
+
+        // Unknown custom slot omits biome, dim, world, and time while keeping live gamemode.
+        srv.stage10.player_dims.insert(alice.raw, .Custom(99u8))
+        plugin_actor_refresh(mut srv, alice.raw)
+        let u_reply = handle_plugin_rcon_command(mut srv, "xplugin_cmd CONSOLE dump_id ${alice.raw}") ?? ""
+        assert u_reply.contains("biome=<unset>")
+        assert u_reply.contains("dim=<unset>")
+        assert u_reply.contains("world=<unset>")
+        assert u_reply.contains("time=<unset>")
+        assert u_reply.contains("gm=survival")
+
+        // Restore Nether and verify newly loaded plugin receives cached inputs without value changes.
+        srv.stage10.player_dims.insert(alice.raw, .Nether)
+        plugin_actor_refresh(mut srv, alice.raw)
+        assert handle_plugin_rcon_command(mut srv, "xload actor2 sim://actor2.so") == .Some("Loaded plugin actor2 from sim://actor2.so")
+        plugin_actor_refresh(mut srv, alice.raw)
+        let a2_reply = handle_plugin_rcon_command(mut srv, "xplugin_cmd CONSOLE dump2_id ${alice.raw}") ?? ""
+        assert a2_reply.contains("biome=minecraft:nether_wastes")
+        assert a2_reply.contains("dim=minecraft:the_nether")
+        assert a2_reply.contains("gm=survival")
+        assert a2_reply.contains("time=18000")
+        assert a2_reply.contains("hp=0")
+        srv.hot_plugins.close_all()
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "plugin_actor_refresh updates promptly on quart, teleport, gamemode, clock, and dimension reset" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    let srv = ServerState.minimal(ServerConfig.default())
+    let desert_id = pai_test_ensure_biome(mut srv, "minecraft:desert")
+    let forest_id = pai_test_ensure_biome(mut srv, "minecraft:forest")
+    let nether_id = pai_test_ensure_biome(mut srv, "minecraft:nether_wastes")
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), HotLoader.ActorInputMock } {
+        assert handle_plugin_rcon_command(mut srv, "xload actor1 sim://actor1.so") == .Some("Loaded plugin actor1 from sim://actor1.so")
+        let alice = join_offline_player(mut srv, hub, "Alice")
+        let _ = test_drain_packets(hub, alice)
+        srv.stage7.world_time.day_time = -1i64
+
+        // Fresh player in unloaded chunk omits biome rather than substituting plains.
+        let fresh_cp = xb_math.BlockPos.new(400, 64, 400).chunk_pos()
+        let _ = srv.world.unload_chunk(fresh_cp)
+        if srv.sessions.remove(alice.raw) is .Some(s) {
+            s.x = 400.5
+            s.y = 64.0
+            s.z = 400.5
+            srv.sessions.insert(alice.raw, move s)
+        }
+        plugin_actor_refresh(mut srv, alice.raw)
+        let f_reply = handle_plugin_rcon_command(mut srv, "xplugin_cmd CONSOLE dump_id ${alice.raw}") ?? ""
+        assert f_reply.contains("biome=<unset>")
+        assert f_reply.contains("dim=minecraft:overworld")
+        assert f_reply.contains("world=world")
+        assert f_reply.contains("gm=survival")
+        assert f_reply.contains("time=23999")
+        assert f_reply.contains("leak=false")
+
+        // Same-tick quart change and teleport + gamemode transitions publish promptly.
+        pai_test_set_chunk_biome(mut srv.world, 400, 64, 400, desert_id)
+        pai_test_set_chunk_biome(mut srv.world, 404, 64, 400, forest_id)
+        plugin_actor_refresh(mut srv, alice.raw)
+        let d_reply = handle_plugin_rcon_command(mut srv, "xplugin_cmd CONSOLE dump_id ${alice.raw}") ?? ""
+        assert d_reply.contains("biome=minecraft:desert")
+
+        let acts: Vec<xb_api.PluginAction> = [
+            .Teleport { target: alice.raw, x: 404.5, y: 64.0, z: 400.5, yaw: 0.0f32, pitch: 0.0f32 },
+            .SetGamemode { target: alice.raw, gamemode: 1u8 },
+        ]
+        apply_plugin_actions(mut srv, acts.view_of())
+        let c_reply = handle_plugin_rcon_command(mut srv, "xplugin_cmd CONSOLE dump_id ${alice.raw}") ?? ""
+        assert c_reply.contains("biome=minecraft:forest")
+        assert c_reply.contains("gm=creative")
+        assert c_reply.contains("pos=404.5 64 400.5")
+
+        let adv_acts: Vec<xb_api.PluginAction> = [.SetGamemode { target: alice.raw, gamemode: 2u8 }]
+        apply_plugin_actions(mut srv, adv_acts.view_of())
+        let adv_reply = handle_plugin_rcon_command(mut srv, "xplugin_cmd CONSOLE dump_id ${alice.raw}") ?? ""
+        assert adv_reply.contains("gm=adventure")
+
+        let spec_acts: Vec<xb_api.PluginAction> = [.SetGamemode { target: alice.raw, gamemode: 3u8 }]
+        apply_plugin_actions(mut srv, spec_acts.view_of())
+        let spec_reply = handle_plugin_rcon_command(mut srv, "xplugin_cmd CONSOLE dump_id ${alice.raw}") ?? ""
+        assert spec_reply.contains("gm=spectator")
+
+        // Out-of-range biome id in a loaded chunk stays absent (never plains).
+        pai_test_set_chunk_biome(mut srv.world, 404, 64, 400, 9999u32)
+        plugin_actor_refresh(mut srv, alice.raw)
+        let bad_reply = handle_plugin_rcon_command(mut srv, "xplugin_cmd CONSOLE dump_id ${alice.raw}") ?? ""
+        assert bad_reply.contains("biome=<unset>")
+
+        // Invalid custom slot 0 never aliases Overworld.
+        srv.stage10.player_dims.insert(alice.raw, .Custom(0u8))
+        plugin_actor_refresh(mut srv, alice.raw)
+        let bad_dim = handle_plugin_rcon_command(mut srv, "xplugin_cmd CONSOLE dump_id ${alice.raw}") ?? ""
+        assert bad_dim.contains("biome=<unset>")
+        assert bad_dim.contains("dim=<unset>")
+        assert bad_dim.contains("world=<unset>")
+        assert bad_dim.contains("time=<unset>")
+        assert bad_dim.contains("gm=spectator")
+
+        // Custom world created via CreateWorld tracks its own clock and clears stale biome on reset.
+        apply_plugin_create_world(mut srv, "arena_t", "normal", "void", 11i64)
+        apply_plugin_set_world_time_weather(mut srv, "arena_t", 24000i64, "", 0)
+        let .Some(adim) = managed_resolve(srv, "arena_t") else { assert false; return }
+        let .Custom(acode) = adim else { assert false; return }
+        if srv.stage10.managed.remove(acode) is .Some(ml) {
+            pai_test_set_chunk_biome(mut ml.world, 404, 64, 400, desert_id)
+            srv.stage10.managed.insert(acode, move ml)
+        }
+        srv.stage10.player_dims.insert(alice.raw, adim)
+        plugin_actor_refresh(mut srv, alice.raw)
+        let cw1 = handle_plugin_rcon_command(mut srv, "xplugin_cmd CONSOLE dump_id ${alice.raw}") ?? ""
+        assert cw1.contains("biome=minecraft:desert")
+        assert cw1.contains("dim=minecraft:arena_t")
+        assert cw1.contains("world=arena_t")
+        assert cw1.contains("time=0")
+
+        // Reset custom world chunks: stale desert sample must vanish immediately.
+        if srv.stage10.managed.remove(acode) is .Some(ml) {
+            ml.world = xb_world_core.WorldMap.new()
+            srv.stage10.managed.insert(acode, move ml)
+        }
+        plugin_actor_refresh(mut srv, alice.raw)
+        let cw2 = handle_plugin_rcon_command(mut srv, "xplugin_cmd CONSOLE dump_id ${alice.raw}") ?? ""
+        assert cw2.contains("biome=<unset>")
+        assert cw2.contains("time=0")
+
+        // Swapped active_dim still samples each player's own dimension accurately.
+        pai_test_set_chunk_biome(mut srv.stage10.nether_world, 404, 64, 400, nether_id)
+        srv.stage10.player_dims.insert(alice.raw, .Nether)
+        let entered = dim_enter(mut srv, .Nether)
+        assert entered
+        plugin_actor_refresh(mut srv, alice.raw)
+        let sw_reply = handle_plugin_rcon_command(mut srv, "xplugin_cmd CONSOLE dump_id ${alice.raw}") ?? ""
+        assert sw_reply.contains("biome=minecraft:nether_wastes")
+        assert sw_reply.contains("dim=minecraft:the_nether")
+        dim_leave(mut srv)
+
+        // Reset Nether world map: no stale biome after dimension reset.
+        srv.stage10.nether_world = xb_world_core.WorldMap.new()
+        plugin_actor_refresh(mut srv, alice.raw)
+        let nr_reply = handle_plugin_rcon_command(mut srv, "xplugin_cmd CONSOLE dump_id ${alice.raw}") ?? ""
+        assert nr_reply.contains("biome=<unset>")
+        assert nr_reply.contains("dim=minecraft:the_nether")
+
+        // Unload custom world after moving player out, then verify clean recreate.
+        srv.stage10.player_dims.insert(alice.raw, .Overworld)
+        apply_plugin_unload_world(mut srv, "arena_t")
+        srv.stage7.world_time.day_time = 12345i64
+        plugin_actor_refresh(mut srv, alice.raw)
+        let ow_reply = handle_plugin_rcon_command(mut srv, "xplugin_cmd CONSOLE dump_id ${alice.raw}") ?? ""
+        assert ow_reply.contains("dim=minecraft:overworld")
+        assert ow_reply.contains("time=12345")
+
+        // Quit clears all published fields; rejoin publishes fresh server state.
+        remove_session(mut srv, alice.raw)
+        let quit_reply = handle_plugin_rcon_command(mut srv, "xplugin_cmd CONSOLE dump_id ${alice.raw}") ?? ""
+        assert quit_reply.contains("biome=<unset>")
+        assert quit_reply.contains("dim=<unset>")
+        assert quit_reply.contains("world=<unset>")
+        assert quit_reply.contains("gm=<unset>")
+        assert quit_reply.contains("time=<unset>")
+        assert quit_reply.contains("pos=<unset>")
+        assert quit_reply.contains("held=<unset>")
+        assert quit_reply.contains("silk=<unset>")
+        assert quit_reply.contains("hp=<unset>")
+
+        let alice2 = join_offline_player(mut srv, hub, "Alice")
+        let _ = test_drain_packets(hub, alice2)
+        srv.stage7.world_time.day_time = 3000i64
+        if srv.sessions.remove(alice2.raw) is .Some(s) {
+            s.vitals.gamemode = .Adventure
+            srv.sessions.insert(alice2.raw, move s)
+        }
+        plugin_actor_refresh(mut srv, alice2.raw)
+        let rejoin_reply = handle_plugin_rcon_command(mut srv, "xplugin_cmd CONSOLE dump_id ${alice2.raw}") ?? ""
+        assert rejoin_reply.contains("dim=minecraft:overworld")
+        assert rejoin_reply.contains("world=world")
+        assert rejoin_reply.contains("gm=adventure")
+        assert rejoin_reply.contains("time=3000")
+        assert rejoin_reply.contains("leak=false")
+        srv.hot_plugins.close_all()
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "plugin_actor_refresh preserves checked-out sessions and plugin_actor_forget cleans only target" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    let srv = ServerState.minimal(ServerConfig.default())
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), HotLoader.ActorInputMock } {
+        assert handle_plugin_rcon_command(mut srv, "xload actor1 sim://actor1.so") == .Some("Loaded plugin actor1 from sim://actor1.so")
+        let alice = join_offline_player(mut srv, hub, "Alice")
+        let bob = join_offline_player(mut srv, hub, "Bob")
+        let _ = test_drain_packets(hub, alice)
+        let _ = test_drain_packets(hub, bob)
+
+        plugin_actor_refresh(mut srv, alice.raw)
+        plugin_actor_refresh(mut srv, bob.raw)
+
+        // Temporarily check Alice out of sessions while keeping her in play_conns.
+        let held_alice = srv.sessions.remove(alice.raw)
+        plugin_actor_refresh(mut srv, alice.raw)
+        let mid_reply = handle_plugin_rcon_command(mut srv, "xplugin_cmd CONSOLE dump_id ${alice.raw}") ?? ""
+        assert mid_reply.contains("world=world")
+        assert !mid_reply.contains("world=<unset>")
+        if held_alice is .Some(s) {
+            srv.sessions.insert(alice.raw, move s)
+        }
+
+        plugin_actor_forget(mut srv, alice.raw)
+        let after_a = handle_plugin_rcon_command(mut srv, "xplugin_cmd CONSOLE dump_id ${alice.raw}") ?? ""
+        assert after_a.contains("biome=<unset>")
+        assert after_a.contains("dim=<unset>")
+        assert after_a.contains("world=<unset>")
+        assert after_a.contains("gm=<unset>")
+        assert after_a.contains("time=<unset>")
+        assert after_a.contains("pos=<unset>")
+        assert after_a.contains("held=<unset>")
+        assert after_a.contains("silk=<unset>")
+        assert after_a.contains("hp=<unset>")
+
+        let after_b = handle_plugin_rcon_command(mut srv, "xplugin_cmd CONSOLE dump_id ${bob.raw}") ?? ""
+        assert after_b.contains("world=world")
+        assert !after_b.contains("gm=<unset>")
+        assert !after_b.contains("time=<unset>")
+        assert !after_b.contains("hp=<unset>")
+        srv.hot_plugins.close_all()
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "step_tick refreshes actor inputs in staggered 40-tick slices" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    let srv = ServerState.minimal(ServerConfig.default())
+    // Isolate staggered refresh cadence from natural health regeneration across the 40-tick wait.
+    srv.stage7.gamerules.natural_regeneration = false
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), HotLoader.ActorInputMock } {
+        assert handle_plugin_rcon_command(mut srv, "xload actor1 sim://actor1.so") == .Some("Loaded plugin actor1 from sim://actor1.so")
+        let alice = join_offline_player(mut srv, hub, "Alice")
+        let bob = join_offline_player(mut srv, hub, "Bob")
+        let _ = test_drain_packets(hub, alice)
+        let _ = test_drain_packets(hub, bob)
+
+        plugin_actor_refresh(mut srv, alice.raw)
+        plugin_actor_refresh(mut srv, bob.raw)
+
+        if srv.sessions.remove(alice.raw) is .Some(s) {
+            s.vitals.health = 11.25f32
+            srv.sessions.insert(alice.raw, move s)
+        }
+        if srv.sessions.remove(bob.raw) is .Some(s) {
+            s.vitals.health = 9.75f32
+            srv.sessions.insert(bob.raw, move s)
+        }
+
+        let target_alice = alice.raw % 40u64
+        let saw_alice_updated = false
+        let saw_bob_still_old_when_alice_updated = false
+        for _ in 0..40 {
+            step_tick(mut srv, .Some(0u64))
+            if (srv.tick % 40u64) == target_alice {
+                let ra = handle_plugin_rcon_command(mut srv, "xplugin_cmd CONSOLE dump_id ${alice.raw}") ?? ""
+                let rb = handle_plugin_rcon_command(mut srv, "xplugin_cmd CONSOLE dump_id ${bob.raw}") ?? ""
+                saw_alice_updated = ra.contains("hp=11.25")
+                if (bob.raw % 40u64) != target_alice {
+                    saw_bob_still_old_when_alice_updated = rb.contains("hp=20")
+                } else {
+                    saw_bob_still_old_when_alice_updated = true
+                }
+                break
+            }
+        }
+        assert saw_alice_updated
+        assert saw_bob_still_old_when_alice_updated
+        srv.hot_plugins.close_all()
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "committed movement publishes host.pos only including within-quart while denied movement stays" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    let cfg = ServerConfig.default()
+    cfg.prevent_unloaded_moves = true
+    let srv = ServerState.minimal(cfg)
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), HotLoader.ActorInputMock } {
+        assert handle_plugin_rcon_command(mut srv, "xload actor1 sim://actor1.so") == .Some("Loaded plugin actor1 from sim://actor1.so")
+        let alice = join_offline_player(mut srv, hub, "Alice")
+        let _ = test_drain_packets(hub, alice)
+        let (ix, iy, iz, iyaw, ipitch) = match srv.sessions.remove(alice.raw) {
+            .Some(s) => {
+                s.last_plugin_move_x = s.x
+                s.last_plugin_move_y = s.y
+                s.last_plugin_move_z = s.z
+                let out = (s.x, s.y, s.z, s.yaw, s.pitch)
+                srv.sessions.insert(alice.raw, move s)
+                out
+            },
+            .None => {
+                assert false
+                return
+            },
+        }
+        let target_x1 = ix + 0.0625
+        let target_x2 = ix + 0.125
+        let target_z2 = iz + 0.0625
+        assert (floor_to_i32(ix) >> 2) == (floor_to_i32(target_x1) >> 2)
+
+        ensure_chunk_loaded(mut srv, xb_math.BlockPos.new(floor_to_i32(ix), floor_to_i32(iy), floor_to_i32(iz)).chunk_pos())
+        ensure_chunk_loaded(mut srv, xb_math.BlockPos.new(floor_to_i32(target_x1), floor_to_i32(iy), floor_to_i32(iz)).chunk_pos())
+        ensure_chunk_loaded(mut srv, xb_math.BlockPos.new(floor_to_i32(target_x2), floor_to_i32(iy), floor_to_i32(target_z2)).chunk_pos())
+
+        let ack = xb_proto.PacketWriter.new()
+        xb_proto.AcceptTeleportation { id: 1, x: ix, y: iy, z: iz, y_rot: iyaw, x_rot: ipitch }.encode(mut ack)
+        send_c2s(hub, alice, xb_proto.PLAY_SB_ACCEPT_TELEPORTATION, ack)
+        send_c2s_empty(hub, alice, xb_proto.PLAY_SB_PLAYER_LOADED)
+        drain_net_events(mut srv, .Some(0u64))
+
+        let pos1 = pai_format_pos(target_x1, iy, iz)
+        let pos2 = pai_format_pos(target_x2, iy, target_z2)
+
+        // Sub-threshold within-quart MovePlayerPos publishes host.pos without move callback.
+        let w1 = xb_proto.PacketWriter.new()
+        xb_proto.MovePlayerPos { x: target_x1, y: iy, z: iz, on_ground: true, horizontal_collision: false }.encode(mut w1)
+        send_c2s(hub, alice, xb_proto.PLAY_SB_MOVE_PLAYER_POS, w1)
+        drain_net_events(mut srv, .Some(0u64))
+        let (sx1, sy1, sz1) = match srv.sessions.get_view(alice.raw) {
+            .Some(s) => (s.x, s.y, s.z),
+            .None => {
+                assert false
+                return
+            },
+        }
+        assert sx1 == target_x1
+        assert sy1 == iy
+        assert sz1 == iz
+        let r1 = handle_plugin_rcon_command(mut srv, "xplugin_cmd CONSOLE dump_id ${alice.raw}") ?? ""
+        assert r1.contains("pos=$pos1|")
+
+        // Sub-threshold MovePlayerPosRot updates host.pos without move callback.
+        let w2 = xb_proto.PacketWriter.new()
+        xb_proto.MovePlayerPosRot { x: target_x2, y: iy, z: target_z2, y_rot: 15.0f32, x_rot: 0.0f32, on_ground: true, horizontal_collision: false }.encode(mut w2)
+        send_c2s(hub, alice, xb_proto.PLAY_SB_MOVE_PLAYER_POS_ROT, w2)
+        drain_net_events(mut srv, .Some(0u64))
+        let (sx2, sy2, sz2) = match srv.sessions.get_view(alice.raw) {
+            .Some(s) => (s.x, s.y, s.z),
+            .None => {
+                assert false
+                return
+            },
+        }
+        assert sx2 == target_x2
+        assert sy2 == iy
+        assert sz2 == target_z2
+        let r2 = handle_plugin_rcon_command(mut srv, "xplugin_cmd CONSOLE dump_id ${alice.raw}") ?? ""
+        assert r2.contains("pos=$pos2|")
+
+        // Denied distant move into an unloaded chunk leaves session and host.pos unchanged.
+        let denied_cp = xb_math.BlockPos.new(1600, floor_to_i32(iy), 1600).chunk_pos()
+        let _ = srv.world.unload_chunk(denied_cp)
+        let w3 = xb_proto.PacketWriter.new()
+        xb_proto.MovePlayerPos { x: 1600.5, y: iy, z: 1600.5, on_ground: true, horizontal_collision: false }.encode(mut w3)
+        send_c2s(hub, alice, xb_proto.PLAY_SB_MOVE_PLAYER_POS, w3)
+        drain_net_events(mut srv, .Some(0u64))
+        let (sx3, sy3, sz3) = match srv.sessions.get_view(alice.raw) {
+            .Some(s) => (s.x, s.y, s.z),
+            .None => {
+                assert false
+                return
+            },
+        }
+        assert sx3 == target_x2
+        assert sy3 == iy
+        assert sz3 == target_z2
+        let r3 = handle_plugin_rcon_command(mut srv, "xplugin_cmd CONSOLE dump_id ${alice.raw}") ?? ""
+        assert r3.contains("pos=$pos2|")
+
+        // Full refresh afterward syncs all non-position fields while keeping the committed pos.
+        plugin_actor_refresh(mut srv, alice.raw)
+        let r4 = handle_plugin_rcon_command(mut srv, "xplugin_cmd CONSOLE dump_id ${alice.raw}") ?? ""
+        assert r4.contains("dim=minecraft:overworld|world=world|")
+        assert r4.contains("pos=$pos2|")
+        srv.hot_plugins.close_all()
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}

@@ -1,0 +1,727 @@
+/// Edge tests for generic `/attribute` diff-only wire sync (`scale`, `step_height`,
+/// `block_interaction_range`, `entity_interaction_range`), bounds clamping,
+/// non-finite rejection, op-level gating, creative bonus preservation, living vs
+/// non-living sync, `ir_player_step_height`, and `ir_can_attack_player`.
+namespace xb_server
+
+priv fn cat_near(a: f64, b: f64) -> bool {
+    (a - b).abs() < 1.0e-6
+}
+
+priv fn cat_attr_pkts(frames: [Vec<u8>]) -> (bool, Vec<xb_proto.UpdateAttributes>) {
+    let out: Vec<xb_proto.UpdateAttributes> = []
+    let ok = true
+    for i in 0..frames.len() {
+        let dec: Option<xb_proto.UpdateAttributes> = try {
+            let (pid, r) = read_pkt_id(frames[i].view_of())?
+            if pid == xb_proto.PLAY_CB_UPDATE_ATTRIBUTES {
+                .Some(xb_proto.UpdateAttributes.decode(mut r)?)
+            } else {
+                .None
+            }
+        } catch {
+            xb_proto.ProtoError.UnexpectedEof | xb_proto.ProtoError.VarIntTooLong
+                | xb_proto.ProtoError.StringTooLong | xb_proto.ProtoError.InvalidUtf8
+                | xb_proto.ProtoError.InvalidPacketId(_) | xb_proto.ProtoError.PacketTooLarge
+                | xb_proto.ProtoError.DecompressError | xb_proto.ProtoError.InvalidForwarding
+                | xb_proto.ProtoError.Nbt(_) | xb_proto.ProtoError.InvalidData(_) => {
+                ok = false
+                .None
+            },
+        }
+        if dec is .Some(pkt) {
+            out.push(move pkt)
+        }
+    }
+    (ok, out)
+}
+
+priv fn cat_drain_attrs(
+    hub: std.sync.Shared<std.sync.Mutex<xb_net.LoopbackHub>>,
+    conn: xb_net.ConnId,
+) -> Vec<xb_proto.UpdateAttributes> {
+    let frames = drain_s2c(hub, conn)
+    let (ok, pkts) = cat_attr_pkts(frames.view_of())
+    assert ok
+    pkts
+}
+
+priv fn cat_move_player(mut srv: ServerState, conn: u64, x: f64, y: f64, z: f64) {
+    if srv.sessions.remove(conn) is .Some(s) {
+        s.x = x
+        s.y = y
+        s.z = z
+        s.last_tick_x = x
+        s.last_tick_y = y
+        s.last_tick_z = z
+        sync_session_to_entity_table(mut srv, s)
+        srv.sessions.insert(conn, move s)
+    }
+}
+
+priv fn cat_player_eid(srv: ServerState, conn: u64) -> i32 {
+    match srv.sessions.get_view(conn) {
+        .Some(s) => s.entity_id,
+        .None => 0i32,
+    }
+}
+
+priv fn cat_exec_attr_cmd(
+    mut srv: ServerState,
+    move cmd: xb_commands.AttributeCmd,
+) -> (str, bool) needs { std.sys.Fs, xb_net.NetTransport, xb_plugins.HotLoader } {
+    let ctx = make_rcon_ctx(srv)
+    let budget = s7_initial_execute_budget(srv)
+    let (reply, _, ok, _) = exec_s7_parsed_result(
+        mut srv,
+        xb_commands.ParsedCommand.Attribute(move cmd),
+        ctx,
+        mut budget,
+    )
+    (reply, ok)
+}
+
+test "attr_cmd_syncs_diff_only_for_scale_step_block_entity_and_reset" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        let alice = join_offline_player(mut srv, hub, "Alice")
+        let bob = join_offline_player(mut srv, hub, "Bob")
+        let alice_eid = cat_player_eid(srv, alice.raw)
+        cat_move_player(mut srv, alice.raw, 0.5, 64.0, 0.5)
+        cat_move_player(mut srv, bob.raw, 2.5, 64.0, 0.5)
+        tr_reconcile_all_now(mut srv)
+        assert tr_is_tracked(srv, bob.raw, alice_eid)
+        let _ = drain_s2c(hub, alice)
+        let _ = drain_s2c(hub, bob)
+
+        let id_scale = attr_id_or(srv, "minecraft:scale", 30i32)
+        let id_step = attr_id_or(srv, "minecraft:step_height", 33i32)
+        let id_block = attr_id_or(srv, "minecraft:block_interaction_range", 8i32)
+        let id_entity = attr_id_or(srv, "minecraft:entity_interaction_range", 13i32)
+
+        // Setting an unset attribute to its implicit default sends zero packets.
+        let (noop_reply, noop_stop) = handle_rcon_command(mut srv, "attribute Alice minecraft:scale base set 1.0")
+        assert !noop_stop
+        assert noop_reply.contains("1")
+        assert cat_drain_attrs(hub, alice).is_empty()
+        assert cat_drain_attrs(hub, bob).is_empty()
+
+        // Mutating each of the 4 attributes sends one single-property packet to self + tracker.
+        let _ = handle_rcon_command(mut srv, "attribute Alice minecraft:scale base set 0.7")
+        let pa = cat_drain_attrs(hub, alice)
+        let pb = cat_drain_attrs(hub, bob)
+        assert pa.len() == 1u64
+        assert pb.len() == 1u64
+        assert pa[0].entity_id == alice_eid
+        assert pa[0].properties.len() == 1u64
+        assert pa[0].properties[0].attr_id == id_scale
+        assert cat_near(pa[0].properties[0].base, 0.7)
+        assert pa[0].properties[0].modifiers.is_empty()
+        assert pb[0].entity_id == alice_eid
+        assert pb[0].properties.len() == 1u64
+        assert pb[0].properties[0].attr_id == id_scale
+        assert cat_near(pb[0].properties[0].base, 0.7)
+
+        // Repeating the identical value emits zero packets.
+        let _ = handle_rcon_command(mut srv, "attribute Alice minecraft:scale base set 0.7")
+        assert cat_drain_attrs(hub, alice).is_empty()
+        assert cat_drain_attrs(hub, bob).is_empty()
+
+        // step_height
+        let _ = handle_rcon_command(mut srv, "attribute Alice minecraft:step_height base set 0.4")
+        let st_a = cat_drain_attrs(hub, alice)
+        let st_b = cat_drain_attrs(hub, bob)
+        assert st_a.len() == 1u64
+        assert st_b.len() == 1u64
+        assert st_a[0].properties.len() == 1u64
+        assert st_a[0].properties[0].attr_id == id_step
+        assert cat_near(st_a[0].properties[0].base, 0.4)
+
+        // block_interaction_range
+        let _ = handle_rcon_command(mut srv, "attribute Alice minecraft:block_interaction_range base set 3.5")
+        let br_a = cat_drain_attrs(hub, alice)
+        let br_b = cat_drain_attrs(hub, bob)
+        assert br_a.len() == 1u64
+        assert br_b.len() == 1u64
+        assert br_a[0].properties.len() == 1u64
+        assert br_a[0].properties[0].attr_id == id_block
+        assert cat_near(br_a[0].properties[0].base, 3.5)
+
+        // entity_interaction_range
+        let _ = handle_rcon_command(mut srv, "attribute Alice minecraft:entity_interaction_range base set 3.5")
+        let er_a = cat_drain_attrs(hub, alice)
+        let er_b = cat_drain_attrs(hub, bob)
+        assert er_a.len() == 1u64
+        assert er_b.len() == 1u64
+        assert er_a[0].properties.len() == 1u64
+        assert er_a[0].properties[0].attr_id == id_entity
+        assert cat_near(er_a[0].properties[0].base, 3.5)
+
+        // Read-only queries send zero packets.
+        let (rg, _) = handle_rcon_command(mut srv, "attribute Alice minecraft:scale get")
+        let (rbg, _) = handle_rcon_command(mut srv, "attribute Alice minecraft:step_height base get")
+        assert rg.contains("0.7")
+        assert rbg.contains("0.4")
+        assert cat_drain_attrs(hub, alice).is_empty()
+        assert cat_drain_attrs(hub, bob).is_empty()
+
+        // Resetting back to default sends one diff packet per changed attribute, repeat sends zero.
+        let _ = handle_rcon_command(mut srv, "attribute Alice minecraft:scale base set 1.0")
+        let rs = cat_drain_attrs(hub, alice)
+        assert rs.len() == 1u64
+        assert rs[0].properties[0].attr_id == id_scale
+        assert cat_near(rs[0].properties[0].base, 1.0)
+        let _ = handle_rcon_command(mut srv, "attribute Alice minecraft:scale base set 1.0")
+        assert cat_drain_attrs(hub, alice).is_empty()
+
+        let _ = handle_rcon_command(mut srv, "attribute Alice minecraft:step_height base set 0.6")
+        let rst = cat_drain_attrs(hub, alice)
+        assert rst.len() == 1u64
+        assert rst[0].properties[0].attr_id == id_step
+        assert cat_near(rst[0].properties[0].base, 0.6)
+
+        let _ = handle_rcon_command(mut srv, "attribute Alice minecraft:block_interaction_range base set 4.5")
+        let rbr = cat_drain_attrs(hub, alice)
+        assert rbr.len() == 1u64
+        assert rbr[0].properties[0].attr_id == id_block
+        assert cat_near(rbr[0].properties[0].base, 4.5)
+
+        let _ = handle_rcon_command(mut srv, "attribute Alice minecraft:entity_interaction_range base set 3.0")
+        let rer = cat_drain_attrs(hub, alice)
+        assert rer.len() == 1u64
+        assert rer[0].properties[0].attr_id == id_entity
+        assert cat_near(rer[0].properties[0].base, 3.0)
+        let _ = drain_s2c(hub, bob)
+
+        // Modifier add, duplicate fail, value get, remove, missing fail.
+        let (_, add_ok) = cat_exec_attr_cmd(
+            mut srv,
+            xb_commands.AttributeCmd.ModifierAdd {
+                target: xb_commands.EntitySelector.empty(.PlayerName, "Alice"),
+                attr: "minecraft:scale",
+                id: "test:grow",
+                amount: 0.5,
+                operation: "add_value",
+            },
+        )
+        assert add_ok
+        let ma = cat_drain_attrs(hub, alice)
+        assert ma.len() == 1u64
+        assert ma[0].properties[0].attr_id == id_scale
+        assert ma[0].properties[0].modifiers.len() == 1u64
+        assert ma[0].properties[0].modifiers[0].id == "test:grow"
+        assert cat_near(ma[0].properties[0].modifiers[0].amount, 0.5)
+        assert ma[0].properties[0].modifiers[0].op == 0i32
+        let _ = drain_s2c(hub, bob)
+
+        let (_, dup_ok) = cat_exec_attr_cmd(
+            mut srv,
+            xb_commands.AttributeCmd.ModifierAdd {
+                target: xb_commands.EntitySelector.empty(.PlayerName, "Alice"),
+                attr: "minecraft:scale",
+                id: "test:grow",
+                amount: 0.5,
+                operation: "add_value",
+            },
+        )
+        assert !dup_ok
+        assert cat_drain_attrs(hub, alice).is_empty()
+
+        let (mg, _) = handle_rcon_command(mut srv, "attribute Alice minecraft:scale get")
+        let (mv, _) = handle_rcon_command(mut srv, "attribute Alice minecraft:scale modifier value get test:grow")
+        assert mg.contains("1.5")
+        assert mv.contains("0.5")
+        assert cat_drain_attrs(hub, alice).is_empty()
+
+        let _ = handle_rcon_command(mut srv, "attribute Alice minecraft:scale modifier remove test:grow")
+        let mr = cat_drain_attrs(hub, alice)
+        assert mr.len() == 1u64
+        assert mr[0].properties[0].modifiers.is_empty()
+
+        let (_, miss_ok) = cat_exec_attr_cmd(
+            mut srv,
+            xb_commands.AttributeCmd.ModifierRemove {
+                target: xb_commands.EntitySelector.empty(.PlayerName, "Alice"),
+                attr: "minecraft:scale",
+                id: "test:missing",
+            },
+        )
+        assert !miss_ok
+        assert cat_drain_attrs(hub, alice).is_empty()
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "attr_cmd_clamps_bounds_rejects_nonfinite_preserves_creative_and_op_gate" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        let alice = join_offline_player(mut srv, hub, "Alice")
+        let bob = join_offline_player(mut srv, hub, "Bob")
+        let alice_eid = cat_player_eid(srv, alice.raw)
+        cat_move_player(mut srv, alice.raw, 0.5, 64.0, 0.5)
+        cat_move_player(mut srv, bob.raw, 2.5, 64.0, 0.5)
+        tr_reconcile_all_now(mut srv)
+        let _ = drain_s2c(hub, alice)
+        let _ = drain_s2c(hub, bob)
+
+        // Non-op cannot execute /attribute directly or via /execute.
+        let .Some((deny_attr, _)) = handle_stage7_command(mut srv, "attribute Alice minecraft:scale base set 0.7", .Some(alice.raw)) else {
+            assert false
+            return
+        }
+        assert deny_attr.contains("permission denied")
+        let .Some((deny_exec, _)) = handle_stage7_command(mut srv, "execute as @s run attribute @s minecraft:scale base set 0.7", .Some(alice.raw)) else {
+            assert false
+            return
+        }
+        assert deny_exec.contains("permission denied")
+        assert srv.stage7.player_attributes.lookup(s7_attr_key(alice_eid, "scale")).is_none()
+        assert cat_drain_attrs(hub, alice).is_empty()
+
+        // Bounds clamping for all 4 synced attributes.
+        let _ = handle_rcon_command(mut srv, "attribute Alice minecraft:scale base set 0.0")
+        assert cat_near(srv.stage7.player_attributes.lookup(s7_attr_key(alice_eid, "scale")) ?? -1.0, MIN_SCALE)
+        let _ = handle_rcon_command(mut srv, "attribute Alice minecraft:scale base set 100.0")
+        assert cat_near(srv.stage7.player_attributes.lookup(s7_attr_key(alice_eid, "scale")) ?? -1.0, MAX_SCALE)
+
+        let _ = handle_rcon_command(mut srv, "attribute Alice minecraft:step_height base set -1.0")
+        assert cat_near(srv.stage7.player_attributes.lookup(s7_attr_key(alice_eid, "step_height")) ?? -1.0, MIN_STEP_HEIGHT)
+        let _ = handle_rcon_command(mut srv, "attribute Alice minecraft:step_height base set 25.0")
+        assert cat_near(srv.stage7.player_attributes.lookup(s7_attr_key(alice_eid, "step_height")) ?? -1.0, MAX_STEP_HEIGHT)
+
+        let _ = handle_rcon_command(mut srv, "attribute Alice minecraft:block_interaction_range base set -2.0")
+        assert cat_near(srv.stage7.player_attributes.lookup(s7_attr_key(alice_eid, "block_interaction_range")) ?? -1.0, 0.0)
+        let _ = handle_rcon_command(mut srv, "attribute Alice minecraft:block_interaction_range base set 99.0")
+        assert cat_near(srv.stage7.player_attributes.lookup(s7_attr_key(alice_eid, "block_interaction_range")) ?? -1.0, BLOCK_INTERACTION_RANGE_MAX)
+
+        let _ = handle_rcon_command(mut srv, "attribute Alice minecraft:entity_interaction_range base set -5.0")
+        assert cat_near(srv.stage7.player_attributes.lookup(s7_attr_key(alice_eid, "entity_interaction_range")) ?? -1.0, 0.0)
+        let _ = handle_rcon_command(mut srv, "attribute Alice minecraft:entity_interaction_range base set 128.0")
+        assert cat_near(srv.stage7.player_attributes.lookup(s7_attr_key(alice_eid, "entity_interaction_range")) ?? -1.0, ENTITY_INTERACTION_RANGE_MAX)
+        let _ = drain_s2c(hub, alice)
+        let _ = drain_s2c(hub, bob)
+
+        // Non-finite BaseSet and ModifierAdd fail closed with zero packets.
+        let nan = 0.0 / 0.0
+        let inf = 1.0 / 0.0
+        let (_, nan_ok) = cat_exec_attr_cmd(
+            mut srv,
+            xb_commands.AttributeCmd.BaseSet {
+                target: xb_commands.EntitySelector.empty(.PlayerName, "Alice"),
+                attr: "minecraft:scale",
+                value: nan,
+            },
+        )
+        let (_, inf_ok) = cat_exec_attr_cmd(
+            mut srv,
+            xb_commands.AttributeCmd.BaseSet {
+                target: xb_commands.EntitySelector.empty(.PlayerName, "Alice"),
+                attr: "minecraft:step_height",
+                value: inf,
+            },
+        )
+        let (_, mod_nan_ok) = cat_exec_attr_cmd(
+            mut srv,
+            xb_commands.AttributeCmd.ModifierAdd {
+                target: xb_commands.EntitySelector.empty(.PlayerName, "Alice"),
+                attr: "minecraft:scale",
+                id: "test:nan",
+                amount: nan,
+                operation: "add_value",
+            },
+        )
+        assert !nan_ok
+        assert !inf_ok
+        assert !mod_nan_ok
+        assert cat_near(srv.stage7.player_attributes.lookup(s7_attr_key(alice_eid, "scale")) ?? -1.0, MAX_SCALE)
+        assert cat_drain_attrs(hub, alice).is_empty()
+
+        // Creative mode preserves synthetic creative reach modifier, overrides without dup, and restores on remove.
+        if srv.sessions.remove(alice.raw) is .Some(s) {
+            s.vitals.gamemode = .Creative
+            srv.sessions.insert(alice.raw, move s)
+        }
+        let _ = handle_rcon_command(mut srv, "attribute Alice minecraft:block_interaction_range base set 3.5")
+        let cp = cat_drain_attrs(hub, alice)
+        assert cp.len() == 1u64
+        assert cp[0].properties[0].modifiers.len() == 1u64
+        assert cp[0].properties[0].modifiers[0].id == "minecraft:creative_mode_block_range"
+        assert cat_near(cp[0].properties[0].modifiers[0].amount, CREATIVE_BLOCK_INTERACTION_BONUS)
+
+        let _ = handle_rcon_command(
+            mut srv,
+            "attribute Alice minecraft:block_interaction_range modifier add minecraft:creative_mode_block_range 1.0 add_value",
+        )
+        let cov = cat_drain_attrs(hub, alice)
+        assert cov.len() == 1u64
+        assert cov[0].properties[0].modifiers.len() == 1u64
+        assert cat_near(cov[0].properties[0].modifiers[0].amount, 1.0)
+
+        let _ = handle_rcon_command(
+            mut srv,
+            "attribute Alice minecraft:block_interaction_range modifier remove minecraft:creative_mode_block_range",
+        )
+        let cres = cat_drain_attrs(hub, alice)
+        assert cres.len() == 1u64
+        assert cres[0].properties[0].modifiers.len() == 1u64
+        assert cres[0].properties[0].modifiers[0].id == "minecraft:creative_mode_block_range"
+        assert cat_near(cres[0].properties[0].modifiers[0].amount, CREATIVE_BLOCK_INTERACTION_BONUS)
+
+        // Non-living entity (item frame extra) never emits UpdateAttributes.
+        let frame_eid = 9901i32
+        srv.stage8.extras.push(S8ExtraEntity {
+            entity_id: frame_eid,
+            kind: S8_EXTRA_ITEM_FRAME,
+            dim: 0u8,
+            x: 1.5,
+            y: 64.0,
+            z: 0.5,
+            vx: 0.0,
+            vy: 0.0,
+            vz: 0.0,
+            yaw: 0.0f32,
+            pitch: 0.0f32,
+            on_ground: true,
+            age: 0u32,
+            fuse: 0,
+            size: 0,
+            no_ai: false,
+            in_ground: false,
+            alive: true,
+        })
+        tr_reconcile_all_now(mut srv)
+        let _ = drain_s2c(hub, bob)
+        let _ = handle_rcon_command(mut srv, "attribute @e[type=item_frame,limit=1] minecraft:scale base set 0.5")
+        assert cat_near(srv.stage7.player_attributes.lookup(s7_attr_key(frame_eid, "scale")) ?? -1.0, 0.5)
+        let frame_pkts = cat_drain_attrs(hub, bob)
+        for i in 0..frame_pkts.len() {
+            assert frame_pkts[i].entity_id != frame_eid
+        }
+
+        // Op grant allows /attribute from player session.
+        let _ = handle_rcon_command(mut srv, "op Alice")
+        let _ = drain_s2c(hub, alice)
+        let .Some((ok_attr, _)) = handle_stage7_command(mut srv, "attribute Alice minecraft:scale base set 1.0", .Some(alice.raw)) else {
+            assert false
+            return
+        }
+        assert !ok_attr.contains("permission denied")
+        let op_p = cat_drain_attrs(hub, alice)
+        assert op_p.len() == 1u64
+        assert cat_near(op_p[0].properties[0].base, 1.0)
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "ir_can_attack_player_enforces_scale_reach_creative_spear_and_guards" {
+    let cfg = ServerConfig.default()
+    let srv = ServerState.minimal(move cfg)
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_plugins.HotLoader.Noop, xb_net.NetTransport.Loopback(hub_lay) } {
+        let atk = xb_net.client_connect(hub, "127.0.0.1:44101")
+        let vic = xb_net.client_connect(hub, "127.0.0.1:44102")
+        ir_test_attach_player(mut srv, atk, "Attacker", 50, 0.5, 64.0, 0.5, .Survival)
+        ir_test_attach_player(mut srv, vic, "Victim", 51, 7.05, 64.0, 0.5, .Survival)
+        let empty = xb_menu.ItemStack.empty()
+
+        // Default survival reach: max 3.0 + 0.3 + 3.0 = 6.3 from eye (0.5, 65.62, 0.5).
+        // Victim center 7.05, half-width 0.3 -> box min_x 6.75 -> dist 6.25 <= 6.3 (HIT).
+        if srv.sessions.get_view(atk.raw) is .Some(a_s) && srv.sessions.get_view(vic.raw) is .Some(v_s) {
+            assert ir_can_attack_player(srv, a_s, atk.raw, v_s, vic.raw, empty)
+            assert !ir_can_attack_player(srv, a_s, atk.raw, a_s, atk.raw, empty)
+            assert cat_near(ir_player_step_height(srv, a_s), STEP_HEIGHT_DEFAULT)
+        } else {
+            assert false
+        }
+
+        // step_height combines add_value, add_multiplied_base, and multiple add_multiplied_total multiplicatively.
+        srv.stage7.attr_modifiers.insert(s7_attr_modifier_key(50, "step_height", "test:add"), ("add_value", 0.4))
+        srv.stage7.attr_modifiers.insert(s7_attr_modifier_key(50, "step_height", "test:mb"), ("add_multiplied_base", 0.5))
+        srv.stage7.attr_modifiers.insert(s7_attr_modifier_key(50, "step_height", "test:mt1"), ("add_multiplied_total", 0.5))
+        srv.stage7.attr_modifiers.insert(s7_attr_modifier_key(50, "step_height", "test:mt2"), ("add_multiplied_total", 1.0))
+        if srv.sessions.get_view(atk.raw) is .Some(a_s) {
+            assert cat_near(ir_player_step_height(srv, a_s), 4.5)
+        } else {
+            assert false
+        }
+        let _ = srv.stage7.attr_modifiers.remove(s7_attr_modifier_key(50, "step_height", "test:add"))
+        let _ = srv.stage7.attr_modifiers.remove(s7_attr_modifier_key(50, "step_height", "test:mb"))
+        let _ = srv.stage7.attr_modifiers.remove(s7_attr_modifier_key(50, "step_height", "test:mt1"))
+        let _ = srv.stage7.attr_modifiers.remove(s7_attr_modifier_key(50, "step_height", "test:mt2"))
+
+        // Shrinking victim (scale 0.7 -> half-width 0.21) pushes min_x to 6.84 -> dist 6.34 > 6.3 (MISS).
+        srv.stage7.player_attributes.insert(s7_attr_key(51, "scale"), 0.7)
+        if srv.sessions.get_view(atk.raw) is .Some(a_s) && srv.sessions.get_view(vic.raw) is .Some(v_s) {
+            assert !ir_can_attack_player(srv, a_s, atk.raw, v_s, vic.raw, empty)
+        } else {
+            assert false
+        }
+
+        // Raising attacker entity_interaction_range to 3.5 -> max 6.8 (HIT even with small victim).
+        srv.stage7.player_attributes.insert(s7_attr_key(50, "entity_interaction_range"), 3.5)
+        srv.stage7.player_attributes.insert(s7_attr_key(50, "scale"), 0.7)
+        srv.stage7.player_attributes.insert(s7_attr_key(50, "step_height"), 0.4)
+        if srv.sessions.get_view(atk.raw) is .Some(a_s) && srv.sessions.get_view(vic.raw) is .Some(v_s) {
+            assert ir_can_attack_player(srv, a_s, atk.raw, v_s, vic.raw, empty)
+            assert cat_near(ir_player_step_height(srv, a_s), 0.4)
+        } else {
+            assert false
+        }
+
+        // Lowering attacker entity_interaction_range to 1.0 -> max 4.3 (MISS).
+        srv.stage7.player_attributes.insert(s7_attr_key(50, "entity_interaction_range"), 1.0)
+        if srv.sessions.get_view(atk.raw) is .Some(a_s) && srv.sessions.get_view(vic.raw) is .Some(v_s) {
+            assert !ir_can_attack_player(srv, a_s, atk.raw, v_s, vic.raw, empty)
+        } else {
+            assert false
+        }
+
+        // Creative adds +2.0 entity reach (1.0 + 2.0 + 0.3 + 3.0 = 6.3 -> still MISS at 6.34).
+        if srv.sessions.remove(atk.raw) is .Some(s) {
+            s.vitals.gamemode = .Creative
+            srv.sessions.insert(atk.raw, move s)
+        }
+        if srv.sessions.get_view(atk.raw) is .Some(a_s) && srv.sessions.get_view(vic.raw) is .Some(v_s) {
+            assert !ir_can_attack_player(srv, a_s, atk.raw, v_s, vic.raw, empty)
+        } else {
+            assert false
+        }
+
+        // Restore attacker base 3.0 in Creative -> 5.0 + 0.3 + 3.0 = 8.3 (HIT).
+        srv.stage7.player_attributes.insert(s7_attr_key(50, "entity_interaction_range"), 3.0)
+        if srv.sessions.get_view(atk.raw) is .Some(a_s) && srv.sessions.get_view(vic.raw) is .Some(v_s) {
+            assert ir_can_attack_player(srv, a_s, atk.raw, v_s, vic.raw, empty)
+        } else {
+            assert false
+        }
+
+        // Piercing weapon is rejected on melee attack packet.
+        let spear = xb_menu.ItemStack.new(1u32, 1u8, 1u8)
+        spear.components.put_compound("minecraft:piercing_weapon", xb_nbt.NbtCompound.new())
+        if srv.sessions.get_view(atk.raw) is .Some(a_s) && srv.sessions.get_view(vic.raw) is .Some(v_s) {
+            assert !ir_can_attack_player(srv, a_s, atk.raw, v_s, vic.raw, spear)
+        } else {
+            assert false
+        }
+
+        // Negative hitbox_margin fails closed.
+        let bad_ar = SpearAttackRange {
+            min_reach: 0.0f32,
+            max_reach: 5.0f32,
+            min_creative_reach: 0.0f32,
+            max_creative_reach: 5.0f32,
+            hitbox_margin: -0.5f32,
+            mob_factor: 1.0f32,
+        }
+        assert !ir_attack_in_range(
+            xb_math.Vec3.new(0.5, 65.62, 0.5),
+            xb_math.Aabb.new(2.0, 64.0, 0.2, 2.6, 65.8, 0.8),
+            bad_ar,
+            false,
+            ATTACK_RANGE_BUFFER,
+        )
+
+        // Active spectator camera, cross-dimension, dead victim, spectator victim, and NaN pos fail.
+        srv.spectate_targets.insert(atk.raw, 51)
+        if srv.sessions.get_view(atk.raw) is .Some(a_s) && srv.sessions.get_view(vic.raw) is .Some(v_s) {
+            assert !ir_can_attack_player(srv, a_s, atk.raw, v_s, vic.raw, empty)
+        }
+        let _ = srv.spectate_targets.remove(atk.raw)
+
+        srv.stage10.player_dims.insert(vic.raw, .Nether)
+        if srv.sessions.get_view(atk.raw) is .Some(a_s) && srv.sessions.get_view(vic.raw) is .Some(v_s) {
+            assert !ir_can_attack_player(srv, a_s, atk.raw, v_s, vic.raw, empty)
+        }
+        let _ = srv.stage10.player_dims.remove(vic.raw)
+
+        if srv.sessions.remove(vic.raw) is .Some(s) {
+            s.vitals.dead = true
+            srv.sessions.insert(vic.raw, move s)
+        }
+        if srv.sessions.get_view(atk.raw) is .Some(a_s) && srv.sessions.get_view(vic.raw) is .Some(v_s) {
+            assert !ir_can_attack_player(srv, a_s, atk.raw, v_s, vic.raw, empty)
+        }
+
+        if srv.sessions.remove(vic.raw) is .Some(s) {
+            s.vitals.dead = false
+            s.vitals.gamemode = .Spectator
+            srv.sessions.insert(vic.raw, move s)
+        }
+        if srv.sessions.get_view(atk.raw) is .Some(a_s) && srv.sessions.get_view(vic.raw) is .Some(v_s) {
+            assert !ir_can_attack_player(srv, a_s, atk.raw, v_s, vic.raw, empty)
+        }
+
+        if srv.sessions.remove(vic.raw) is .Some(s) {
+            s.vitals.gamemode = .Survival
+            srv.sessions.insert(vic.raw, move s)
+        }
+        if srv.sessions.remove(atk.raw) is .Some(s) {
+            s.x = 0.0 / 0.0
+            srv.sessions.insert(atk.raw, move s)
+        }
+        if srv.sessions.get_view(atk.raw) is .Some(a_s) && srv.sessions.get_view(vic.raw) is .Some(v_s) {
+            assert !ir_can_attack_player(srv, a_s, atk.raw, v_s, vic.raw, empty)
+        }
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+priv fn cat_find_prop(
+    pkt: xb_proto.UpdateAttributes,
+    attr_id: i32,
+) -> Option<u64> {
+    for i in 0..pkt.properties.len() {
+        if pkt.properties[i].attr_id == attr_id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+test "wire_sync_join_track_respawn_includes_nondefault_synced_attrs_and_unified_errors" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        let alice = join_offline_player(mut srv, hub, "Alice")
+        let alice_eid = cat_player_eid(srv, alice.raw)
+        cat_move_player(mut srv, alice.raw, 0.5, 64.0, 0.5)
+        let _ = drain_s2c(hub, alice)
+
+        let id_scale = attr_id_or(srv, "minecraft:scale", 30i32)
+        let id_step = attr_id_or(srv, "minecraft:step_height", 33i32)
+        let id_block = attr_id_or(srv, "minecraft:block_interaction_range", 8i32)
+        let id_entity = attr_id_or(srv, "minecraft:entity_interaction_range", 13i32)
+
+        // Default Creative player emits no extra UpdateAttributes on full sync.
+        if srv.sessions.remove(alice.raw) is .Some(s) {
+            s.vitals.gamemode = .Creative
+            sync_player_attributes_if_changed(mut srv, mut s)
+            srv.sessions.insert(alice.raw, move s)
+        }
+        let _ = drain_s2c(hub, alice)
+        if srv.sessions.get_view(alice.raw) is .Some(s) {
+            assert send_player_attributes_full(mut srv, alice, s)
+        }
+        assert cat_drain_attrs(hub, alice).is_empty()
+
+        // Non-synced errors are returned accurately from unified exec_s7_attribute.
+        let nan = 0.0 / 0.0
+        let inf = 1.0 / 0.0
+        let (_, ns_nan_ok) = cat_exec_attr_cmd(
+            mut srv,
+            xb_commands.AttributeCmd.BaseSet {
+                target: xb_commands.EntitySelector.empty(.PlayerName, "Alice"),
+                attr: "minecraft:armor",
+                value: nan,
+            },
+        )
+        let (_, ns_op_ok) = cat_exec_attr_cmd(
+            mut srv,
+            xb_commands.AttributeCmd.ModifierAdd {
+                target: xb_commands.EntitySelector.empty(.PlayerName, "Alice"),
+                attr: "minecraft:armor",
+                id: "test:badop",
+                amount: 1.0,
+                operation: "invalid_op",
+            },
+        )
+        let (_, ns_inf_ok) = cat_exec_attr_cmd(
+            mut srv,
+            xb_commands.AttributeCmd.ModifierAdd {
+                target: xb_commands.EntitySelector.empty(.PlayerName, "Alice"),
+                attr: "minecraft:armor",
+                id: "test:inf",
+                amount: inf,
+                operation: "add_value",
+            },
+        )
+        let (_, unk_ok) = cat_exec_attr_cmd(
+            mut srv,
+            xb_commands.AttributeCmd.Get {
+                target: xb_commands.EntitySelector.empty(.PlayerName, "Alice"),
+                attr: "minecraft:not_an_attribute",
+            },
+        )
+        assert !ns_nan_ok
+        assert !ns_op_ok
+        assert !ns_inf_ok
+        assert !unk_ok
+
+        // Set non-default scale, step_height modifier, and block_interaction_range.
+        let _ = handle_rcon_command(mut srv, "attribute Alice minecraft:scale base set 0.7")
+        let _ = handle_rcon_command(mut srv, "attribute Alice minecraft:step_height modifier add test:step 0.4 add_value")
+        let _ = handle_rcon_command(mut srv, "attribute Alice minecraft:block_interaction_range base set 3.5")
+        // Invalid stored modifier on default entity_interaction_range must be ignored.
+        srv.stage7.attr_modifiers.insert(s7_attr_modifier_key(alice_eid, "entity_interaction_range", "test:bogus"), ("bogus", 5.0))
+        let _ = drain_s2c(hub, alice)
+
+        // Idle tick after /attribute sync must not re-send duplicate packets.
+        if srv.sessions.remove(alice.raw) is .Some(s) {
+            sync_player_attributes_if_changed(mut srv, mut s)
+            srv.sessions.insert(alice.raw, move s)
+        }
+        assert cat_drain_attrs(hub, alice).is_empty()
+
+        // New tracker receives non-default attributes (with creative bonus, no dup, no bogus entry).
+        let bob = join_offline_player(mut srv, hub, "Bob")
+        cat_move_player(mut srv, bob.raw, 2.5, 64.0, 0.5)
+        tr_reconcile_all_now(mut srv)
+        assert tr_is_tracked(srv, bob.raw, alice_eid)
+        // Joining sends a self snapshot as well as the newly tracked player.
+        let joined = cat_drain_attrs(hub, bob)
+        let bob_eid = tr_viewer_eid_of(srv, bob.raw)
+        let bob_pkts: Vec<xb_proto.UpdateAttributes> = []
+        let self_snapshots = 0u64
+        for pkt in move joined {
+            if pkt.entity_id == bob_eid {
+                self_snapshots += 1u64
+            } else {
+                assert pkt.entity_id == alice_eid
+                bob_pkts.push(move pkt)
+            }
+        }
+        assert self_snapshots == 1u64
+        assert bob_pkts.len() == 1u64
+        let .Some(i_sc) = cat_find_prop(bob_pkts[0], id_scale) else {
+            assert false
+            return
+        }
+        let .Some(i_st) = cat_find_prop(bob_pkts[0], id_step) else {
+            assert false
+            return
+        }
+        let .Some(i_bl) = cat_find_prop(bob_pkts[0], id_block) else {
+            assert false
+            return
+        }
+        assert cat_find_prop(bob_pkts[0], id_entity).is_none()
+        assert cat_near(bob_pkts[0].properties[i_sc].base, 0.7)
+        assert bob_pkts[0].properties[i_st].modifiers.len() == 1u64
+        assert bob_pkts[0].properties[i_st].modifiers[0].id == "test:step"
+        assert cat_near(bob_pkts[0].properties[i_bl].base, 3.5)
+        assert bob_pkts[0].properties[i_bl].modifiers.len() == 1u64
+        assert bob_pkts[0].properties[i_bl].modifiers[0].id == "minecraft:creative_mode_block_range"
+        assert cat_near(bob_pkts[0].properties[i_bl].modifiers[0].amount, CREATIVE_BLOCK_INTERACTION_BONUS)
+
+        // Respawn/dim-change full sync re-delivers the same non-default attributes.
+        let _ = drain_s2c(hub, alice)
+        dt_send_player_sync_after_dim_change(mut srv, alice.raw)
+        let r_pkts = cat_drain_attrs(hub, alice)
+        assert r_pkts.len() == 1u64
+        assert cat_find_prop(r_pkts[0], id_scale).is_some()
+        assert cat_find_prop(r_pkts[0], id_step).is_some()
+        assert cat_find_prop(r_pkts[0], id_block).is_some()
+        assert cat_find_prop(r_pkts[0], id_entity).is_none()
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}

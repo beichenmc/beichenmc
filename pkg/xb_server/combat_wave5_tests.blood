@@ -1,0 +1,514 @@
+/// Targeted Wave 5 edge regression tests for cancellable explosion preflight
+/// with direct source kind/id, post-veto allowed receipts (absorption, shield,
+/// fatal before death), exact f32 health bits, and health-only setter preservation.
+namespace xb_server
+
+struct Wave5DamageRecord {
+    event_kind: u32,
+    direct_kind: str,
+    direct_eid: i32,
+    cause: str,
+    hp_loss: f64,
+    absorbed: f32,
+    post_hit_hp: f32,
+    flags: i64,
+}
+
+layer HotLoader.Wave5Combat(log: std.sync.Shared<std.sync.Mutex<Vec<Wave5DamageRecord>>>, cancel_crystal: bool): xb_plugins.HotLoader {
+    fn open(_path: str) -> u64 { 1u64 }
+    fn abi_version(_lib: u64) -> u32 { xb_api.HOT_ABI_VERSION }
+    fn resolve_on_event(_lib: u64) -> u64 { 1u64 }
+    fn invoke_on_event(_fn_ptr: u64, ctx_handle: u64) -> i32 {
+        if xb_api.handle_abi_probes(ctx_handle) is .Some(ret) { return ret }
+        std.hot.with_box_mut<xb_api.HotPluginContext, i32>(ctx_handle) { mut ctx =>
+            if ctx.event_kind == xb_api.HOT_EVENT_LOAD {
+                ctx.observations.observe_damage = true
+                return xb_api.HOT_RET_ALLOW
+            }
+            if ctx.event_kind == xb_api.HOT_EVENT_PLAYER_DAMAGE {
+                let dk = xb_api.own_str(ctx.entity_kind)
+                let deid = ctx.entity_id
+                let cause = xb_api.own_str(ctx.text_arg)
+                let amt = ctx.float_arg
+                std.sync.Shared.with_mutex(log) { mut rows =>
+                    rows.push(Wave5DamageRecord {
+                        event_kind: xb_api.HOT_EVENT_PLAYER_DAMAGE,
+                        direct_kind: dk,
+                        direct_eid: deid,
+                        cause,
+                        hp_loss: amt,
+                        absorbed: 0.0f32,
+                        post_hit_hp: 0.0f32,
+                        flags: 0i64,
+                    })
+                }
+                if cancel_crystal && ctx.entity_kind == "end_crystal" {
+                    ctx.cancel_event = true
+                }
+                return xb_api.HOT_RET_ALLOW
+            }
+            if ctx.event_kind == xb_api.HOT_EVENT_PLAYER_DAMAGE_ALLOWED {
+                let dk = xb_api.own_str(ctx.entity_kind)
+                let deid = ctx.entity_id
+                let cause = xb_api.own_str(ctx.text_arg)
+                let hp_loss = ctx.float_arg
+                let absorbed = ctx.damage_absorbed
+                let post_hp = ctx.post_hit_hp
+                let flags = ctx.int_arg
+                std.sync.Shared.with_mutex(log) { mut rows =>
+                    rows.push(Wave5DamageRecord {
+                        event_kind: xb_api.HOT_EVENT_PLAYER_DAMAGE_ALLOWED,
+                        direct_kind: dk,
+                        direct_eid: deid,
+                        cause,
+                        hp_loss,
+                        absorbed,
+                        post_hit_hp: post_hp,
+                        flags,
+                    })
+                }
+            }
+            xb_api.HOT_RET_ALLOW
+        }
+    }
+    fn invoke_unguarded(_fn_ptr: u64, _ctx_handle: u64) -> i32 { xb_api.HOT_RET_ALLOW }
+    fn close(_lib: u64) -> i32 { 0i32 }
+    fn last_error() -> str { "" }
+}
+
+test "wave5_blast_preflight_direct_kind_id_and_cancel_suppresses_effects" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    let log = std.sync.Shared.new_mutex(Vec.new<Wave5DamageRecord>())
+    let log_lay = log.share()
+    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs, HotLoader.Wave5Combat(log_lay, true), xb_net.NetTransport.Loopback(hub_lay) } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        srv.stage7.gamerules.do_mob_spawning = false
+        let (ld, _) = handle_rcon_command(mut srv, "xload w5 sim://w5.so")
+        assert ld.contains("Loaded")
+        let alice = join_offline_player(mut srv, hub, "Alice")
+        let _ = handle_rcon_command(mut srv, "xgamemode Alice survival")
+        if srv.sessions.remove(alice.raw) is .Some(s) {
+            s.x = 0.5
+            s.y = -60.0
+            s.z = 0.5
+            s.vitals.health = 20.0f32
+            srv.sessions.insert(alice.raw, move s)
+        }
+        prepare_plugin_inputs(mut srv, 1000i64)
+
+        // End crystal blast cancelled in preflight: no HP loss, no blast_motion, no ALLOWED event.
+        let crystal = Blast.normal(0u8, 0.5, -60.0, 2.0, 6.0f32)
+        crystal.source = 701
+        crystal.breaks_blocks = false
+        crystal.direct_kind = "end_crystal"
+        let _ = explode(mut srv, crystal)
+        flush_pending_plugin_events(mut srv)
+        assert srv.sessions.get_view(alice.raw) is .Some(a1) && a1.vitals.health == 20.0f32
+        assert srv.stage8.blast_motion.lookup(alice.raw) is .None
+
+        // TNT blast allowed: direct_kind="tnt", direct_eid=702, HP drops and ALLOWED fires.
+        let tnt = Blast.normal(0u8, 0.5, -60.0, 2.0, 4.0f32)
+        tnt.source = 702
+        tnt.breaks_blocks = false
+        tnt.direct_kind = "tnt"
+        let _ = explode(mut srv, tnt)
+        flush_pending_plugin_events(mut srv)
+        assert srv.sessions.get_view(alice.raw) is .Some(a2) && a2.vitals.health < 20.0f32
+
+        // Generic blast with empty direct_kind defaults to "explosion".
+        let generic = Blast.normal(0u8, 0.5, -60.0, 2.0, 4.0f32)
+        generic.source = 703
+        generic.breaks_blocks = false
+        if srv.sessions.remove(alice.raw) is .Some(s) {
+            s.hurt_invuln_ticks = 0u8
+            s.last_hurt_raw = 0.0f32
+            s.vitals.dead = false
+            s.vitals.health = 20.0f32
+            srv.sessions.insert(alice.raw, move s)
+        }
+        let _ = explode(mut srv, generic)
+        flush_pending_plugin_events(mut srv)
+
+        let saw_crystal_pf = false
+        let saw_crystal_allowed = false
+        let saw_tnt_pf = false
+        let saw_tnt_allowed = false
+        let saw_generic_pf = false
+        std.sync.Shared.with_mutex(log) { rows =>
+            for i in 0..rows.len() {
+                if rows[i].event_kind == xb_api.HOT_EVENT_PLAYER_DAMAGE && rows[i].direct_kind == "end_crystal" && rows[i].direct_eid == 701 {
+                    saw_crystal_pf = true
+                }
+                if rows[i].event_kind == xb_api.HOT_EVENT_PLAYER_DAMAGE_ALLOWED && rows[i].direct_kind == "end_crystal" {
+                    saw_crystal_allowed = true
+                }
+                if rows[i].event_kind == xb_api.HOT_EVENT_PLAYER_DAMAGE && rows[i].direct_kind == "tnt" && rows[i].direct_eid == 702 {
+                    saw_tnt_pf = true
+                }
+                if rows[i].event_kind == xb_api.HOT_EVENT_PLAYER_DAMAGE_ALLOWED && rows[i].direct_kind == "tnt" && rows[i].direct_eid == 702 {
+                    saw_tnt_allowed = true
+                }
+                if rows[i].event_kind == xb_api.HOT_EVENT_PLAYER_DAMAGE && rows[i].direct_kind == "explosion" && rows[i].direct_eid == 703 {
+                    saw_generic_pf = true
+                }
+            }
+        }
+        assert saw_crystal_pf && !saw_crystal_allowed
+        assert saw_tnt_pf && saw_tnt_allowed
+        assert saw_generic_pf
+        shutdown_plugins(mut srv)
+    }
+    std.sync.Shared.release_mutex(move log_lay)
+    std.sync.Shared.release_mutex(move log)
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "wave5_allowed_event_absorption_shield_and_fatal_before_death" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    let log = std.sync.Shared.new_mutex(Vec.new<Wave5DamageRecord>())
+    let log_lay = log.share()
+    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs, HotLoader.Wave5Combat(log_lay, false), xb_net.NetTransport.Loopback(hub_lay) } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        srv.stage7.gamerules.do_mob_spawning = false
+        let (ld, _) = handle_rcon_command(mut srv, "xload w5 sim://w5.so")
+        assert ld.contains("Loaded")
+        let alice = join_offline_player(mut srv, hub, "Alice")
+        let _ = handle_rcon_command(mut srv, "xgamemode Alice survival")
+        let alice_eid = 0i32
+        if srv.sessions.remove(alice.raw) is .Some(s) {
+            alice_eid = s.entity_id
+            s.x = 0.5
+            s.y = -60.0
+            s.z = 0.5
+            s.yaw = 0.0f32
+            s.vitals.health = 20.0f32
+            s.vitals.absorption = 8.0f32
+            srv.sessions.insert(alice.raw, move s)
+        }
+        prepare_plugin_inputs(mut srv, 1000i64)
+
+        // Absorption-only hit: HP stays 20, absorption absorbs 3.0, ALLOWED fires.
+        let abs_hit = s8_apply_mob_damage_to_player_direct_kind(
+            mut srv, alice_eid, 3.0f32, .Explosion, -1, 801,
+            .Some(xb_proto.WireVec3 { x: 0.5, y: -60.0, z: 2.5 }),
+            true, true, "was blown up", "tnt",
+        )
+        assert abs_hit
+        flush_pending_plugin_events(mut srv)
+        assert srv.sessions.get_view(alice.raw) is .Some(aa) && aa.vitals.health == 20.0f32 && aa.vitals.absorption == 5.0f32
+
+        // Full frontal shield block: 0 HP loss / 0 absorption, ALLOWED fires with bit 2.
+        if srv.sessions.remove(alice.raw) is .Some(s) {
+            s.hurt_invuln_ticks = 0u8
+            s.last_hurt_raw = 0.0f32
+            s.shield_blocking = true
+            s.shield_cooldown_ticks = 0u16
+            s.is_using_item = true
+            s.use_item_hand = 1
+            s.use_item_slot = xb_menu.SLOT_OFFHAND.to_u8()
+            s.use_item_elapsed = xb_combat.SHIELD_BLOCK_DELAY_TICKS + 1
+            let shield_id = resolve_item_id(srv, "minecraft:shield") ?? xb_menu.FALLBACK_SHIELD
+            s.inventory.slots[xb_menu.SLOT_OFFHAND] = xb_menu.ItemStack.new(shield_id, 1u8, 1u8)
+            srv.sessions.insert(alice.raw, move s)
+        }
+        let _ = s8_apply_mob_damage_to_player_direct_kind(
+            mut srv, alice_eid, 4.0f32, .Explosion, -1, 802,
+            .Some(xb_proto.WireVec3 { x: 0.5, y: -60.0, z: 3.5 }),
+            false, false, "was blown up", "end_crystal",
+        )
+        flush_pending_plugin_events(mut srv)
+
+        // Fatal hit before death: ALLOWED fires with bit 4 and post_hit_hp == 0.
+        if srv.sessions.remove(alice.raw) is .Some(s) {
+            s.hurt_invuln_ticks = 0u8
+            s.last_hurt_raw = 0.0f32
+            s.shield_blocking = false
+            s.vitals.health = 2.0f32
+            s.vitals.absorption = 0.0f32
+            srv.sessions.insert(alice.raw, move s)
+        }
+        let fatal_hit = s8_apply_mob_damage_to_player_direct_kind(
+            mut srv, alice_eid, 10.0f32, .Explosion, -1, 803,
+            .Some(xb_proto.WireVec3 { x: 0.5, y: -60.0, z: 2.5 }),
+            true, true, "was blown up", "end_crystal",
+        )
+        assert fatal_hit
+        flush_pending_plugin_events(mut srv)
+        assert srv.sessions.get_view(alice.raw) is .Some(dead_a) && dead_a.vitals.dead
+
+        let saw_abs = false
+        let saw_shield = false
+        let saw_fatal = false
+        std.sync.Shared.with_mutex(log) { rows =>
+            for i in 0..rows.len() {
+                if rows[i].event_kind == xb_api.HOT_EVENT_PLAYER_DAMAGE_ALLOWED {
+                    if rows[i].direct_eid == 801 && rows[i].hp_loss == 0.0 && rows[i].absorbed == 3.0f32 && rows[i].post_hit_hp == 20.0f32 {
+                        saw_abs = true
+                    }
+                    if rows[i].direct_eid == 802 && rows[i].hp_loss == 0.0 && rows[i].absorbed == 0.0f32 && (rows[i].flags & 2i64) != 0i64 {
+                        saw_shield = true
+                    }
+                    if rows[i].direct_eid == 803 && (rows[i].flags & 4i64) != 0i64 && rows[i].post_hit_hp == 0.0f32 {
+                        saw_fatal = true
+                    }
+                }
+            }
+        }
+        assert saw_abs && saw_shield && saw_fatal
+        shutdown_plugins(mut srv)
+    }
+    std.sync.Shared.release_mutex(move log_lay)
+    std.sync.Shared.release_mutex(move log)
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "wave5_exact_f32_health_bits_and_health_only_setter_preserves_food_saturation" {
+    let base: f32 = 10.0f32
+    let next_ulp: f32 = xb_api.exact_f32_from_bits(xb_api.exact_f32_bits(base) + 1u32)
+    assert next_ulp > base
+    assert pai_format_f32_bits(next_ulp) != pai_format_f32_bits(base)
+    assert xb_api.exact_f32_bits(xb_api.exact_f32_from_bits(xb_api.exact_f32_bits(next_ulp))) == xb_api.exact_f32_bits(next_ulp)
+
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs, xb_plugins.HotLoader.Noop, xb_net.NetTransport.Loopback(hub_lay) } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        let alice = join_offline_player(mut srv, hub, "Alice")
+        if srv.sessions.remove(alice.raw) is .Some(s) {
+            s.vitals.health = 18.0f32
+            s.vitals.food.food = 11
+            s.vitals.food.saturation = 3.25f32
+            srv.sessions.insert(alice.raw, move s)
+        }
+        let ctx = xb_api.HotPluginContext.new("w5")
+        ctx.emit_set_health_only(alice.raw, 7.5f32)
+        apply_plugin_actions(mut srv, ctx.actions.view_of())
+        assert srv.sessions.get_view(alice.raw) is .Some(a)
+            && a.vitals.health == 7.5f32
+            && a.vitals.food.food == 11
+            && a.vitals.food.saturation == 3.25f32
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+priv fn w5_packet_ids(frames: [Vec<u8>]) -> Vec<i32> fails { xb_proto.ProtoError } {
+    let out: Vec<i32> = []
+    for i in 0..frames.len() {
+        let (pid, _) = read_pkt_id(frames[i].view_of())?
+        out.push(pid)
+    }
+    out
+}
+
+priv fn w5_count_id(ids: [i32], want: i32) -> u64 {
+    let n: u64 = 0u64
+    for i in 0..ids.len() {
+        if ids[i] == want {
+            n += 1u64
+        }
+    }
+    n
+}
+
+priv fn w5_first_index(ids: [i32], want: i32) -> Option<u64> {
+    for i in 0..ids.len() {
+        if ids[i] == want {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+test "d5_enter_01_cb69_on_real_victim_damage_and_cb44_victim_only" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    let cfg = ServerConfig.default()
+    cfg.compression_threshold = -1
+    cfg.view_distance = 3u8
+    let err_seen = false
+    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs, xb_plugins.HotLoader.Noop, xb_net.NetTransport.Loopback(hub_lay) } {
+      try {
+        let srv = ServerState.minimal(move cfg)
+        srv.stage7.gamerules.do_mob_spawning = false
+        srv.stage7.gamerules.pvp = true
+        let alice = join_offline_player(mut srv, hub, "Alice")
+        let bob = join_offline_player(mut srv, hub, "Bob")
+        let obs = join_offline_player(mut srv, hub, "Obs")
+        let _ = handle_rcon_command(mut srv, "xgamemode Alice survival")
+        let _ = handle_rcon_command(mut srv, "xgamemode Bob survival")
+        let _ = handle_rcon_command(mut srv, "xgamemode Obs survival")
+        let _ = handle_rcon_command(mut srv, "xgive Alice minecraft:stone_sword 1 36")
+        let _ = handle_rcon_command(mut srv, "xgive Bob minecraft:stone_sword 1 36")
+        let alice_eid = 0i32
+        let bob_eid = 0i32
+        if srv.sessions.remove(alice.raw) is .Some(s) {
+            alice_eid = s.entity_id
+            s.loaded = true
+            s.x = 0.5
+            s.y = -60.0
+            s.z = 0.5
+            s.yaw = -90.0f32
+            s.on_ground = true
+            s.ticks_since_attack = 100u32
+            s.vitals.health = 20.0f32
+            srv.sessions.insert(alice.raw, move s)
+        }
+        if srv.sessions.remove(bob.raw) is .Some(s) {
+            bob_eid = s.entity_id
+            s.loaded = true
+            s.x = 2.5
+            s.y = -60.0
+            s.z = 0.5
+            s.yaw = 90.0f32
+            s.on_ground = true
+            s.ticks_since_attack = 100u32
+            s.vitals.health = 20.0f32
+            srv.sessions.insert(bob.raw, move s)
+        }
+        if srv.sessions.remove(obs.raw) is .Some(s) {
+            s.loaded = true
+            s.x = 1.5
+            s.y = -60.0
+            s.z = 4.5
+            s.yaw = 180.0f32
+            s.on_ground = true
+            srv.sessions.insert(obs.raw, move s)
+        }
+        tr_reconcile_all_now(mut srv)
+        let _ = drain_s2c(hub, alice)
+        let _ = drain_s2c(hub, bob)
+        let _ = drain_s2c(hub, obs)
+
+        // Switching hotbar slots must not emit CB69 prematurely.
+        handle_set_carried_item_pkt(mut srv, alice.raw, 0i16)
+        handle_set_carried_item_pkt(mut srv, bob.raw, 0i16)
+        assert w5_count_id(w5_packet_ids(drain_s2c(hub, alice).view_of())?.view_of(), xb_proto.PLAY_CB_PLAYER_COMBAT_ENTER) == 0u64
+        assert w5_count_id(w5_packet_ids(drain_s2c(hub, bob).view_of())?.view_of(), xb_proto.PLAY_CB_PLAYER_COMBAT_ENTER) == 0u64
+
+        // Charge Alice's attack and hit Bob: Bob gets CB69 once immediately before CB44 + CB26;
+        // Alice and Obs get CB26 with zero CB69 and zero CB44.
+        for _ in 0..25 {
+            step_tick(mut srv, .Some(0u64))
+        }
+        let _ = drain_s2c(hub, alice)
+        let _ = drain_s2c(hub, bob)
+        let _ = drain_s2c(hub, obs)
+        let w1 = xb_proto.PacketWriter.new()
+        xb_proto.Attack { entity_id: bob_eid }.encode(mut w1)
+        send_c2s(hub, alice, xb_proto.PLAY_SB_ATTACK, w1)
+        step_tick(mut srv, .Some(0u64))
+        let a_ids1 = w5_packet_ids(drain_s2c(hub, alice).view_of())?
+        let b_ids1 = w5_packet_ids(drain_s2c(hub, bob).view_of())?
+        let o_ids1 = w5_packet_ids(drain_s2c(hub, obs).view_of())?
+        assert w5_count_id(b_ids1.view_of(), xb_proto.PLAY_CB_PLAYER_COMBAT_ENTER) == 1u64
+        assert w5_count_id(b_ids1.view_of(), xb_proto.PLAY_CB_HURT_ANIMATION) == 1u64
+        assert w5_count_id(b_ids1.view_of(), xb_proto.PLAY_CB_DAMAGE_EVENT) == 1u64
+        if w5_first_index(b_ids1.view_of(), xb_proto.PLAY_CB_PLAYER_COMBAT_ENTER) is .Some(i69) {
+            if w5_first_index(b_ids1.view_of(), xb_proto.PLAY_CB_DAMAGE_EVENT) is .Some(i26) {
+                if w5_first_index(b_ids1.view_of(), xb_proto.PLAY_CB_HURT_ANIMATION) is .Some(i44) {
+                    assert i69 + 1u64 == i26
+                    assert i26 + 1u64 == i44
+                } else {
+                    assert false
+                }
+            } else {
+                assert false
+            }
+        } else {
+            assert false
+        }
+        assert w5_count_id(a_ids1.view_of(), xb_proto.PLAY_CB_PLAYER_COMBAT_ENTER) == 0u64
+        assert w5_count_id(a_ids1.view_of(), xb_proto.PLAY_CB_HURT_ANIMATION) == 0u64
+        assert w5_count_id(a_ids1.view_of(), xb_proto.PLAY_CB_DAMAGE_EVENT) == 1u64
+        assert w5_count_id(o_ids1.view_of(), xb_proto.PLAY_CB_PLAYER_COMBAT_ENTER) == 0u64
+        assert w5_count_id(o_ids1.view_of(), xb_proto.PLAY_CB_HURT_ANIMATION) == 0u64
+        assert w5_count_id(o_ids1.view_of(), xb_proto.PLAY_CB_DAMAGE_EVENT) == 1u64
+
+        // A second hit on Bob inside the same combat window does not re-emit CB69.
+        for _ in 0..25 {
+            step_tick(mut srv, .Some(0u64))
+        }
+        let _ = drain_s2c(hub, bob)
+        let w2 = xb_proto.PacketWriter.new()
+        xb_proto.Attack { entity_id: bob_eid }.encode(mut w2)
+        send_c2s(hub, alice, xb_proto.PLAY_SB_ATTACK, w2)
+        step_tick(mut srv, .Some(0u64))
+        let b_ids2 = w5_packet_ids(drain_s2c(hub, bob).view_of())?
+        assert w5_count_id(b_ids2.view_of(), xb_proto.PLAY_CB_PLAYER_COMBAT_ENTER) == 0u64
+        assert w5_count_id(b_ids2.view_of(), xb_proto.PLAY_CB_HURT_ANIMATION) == 1u64
+
+        // Reverse hit (Bob -> Alice): Alice gets CB69 once immediately before CB44 + CB26;
+        // Bob and Obs get CB26 with zero CB44.
+        for _ in 0..25 {
+            step_tick(mut srv, .Some(0u64))
+        }
+        let _ = drain_s2c(hub, alice)
+        let _ = drain_s2c(hub, bob)
+        let _ = drain_s2c(hub, obs)
+        let w3 = xb_proto.PacketWriter.new()
+        xb_proto.Attack { entity_id: alice_eid }.encode(mut w3)
+        send_c2s(hub, bob, xb_proto.PLAY_SB_ATTACK, w3)
+        step_tick(mut srv, .Some(0u64))
+        let a_ids3 = w5_packet_ids(drain_s2c(hub, alice).view_of())?
+        let b_ids3 = w5_packet_ids(drain_s2c(hub, bob).view_of())?
+        let o_ids3 = w5_packet_ids(drain_s2c(hub, obs).view_of())?
+        assert w5_count_id(a_ids3.view_of(), xb_proto.PLAY_CB_PLAYER_COMBAT_ENTER) == 1u64
+        assert w5_count_id(a_ids3.view_of(), xb_proto.PLAY_CB_HURT_ANIMATION) == 1u64
+        assert w5_count_id(a_ids3.view_of(), xb_proto.PLAY_CB_DAMAGE_EVENT) == 1u64
+        if w5_first_index(a_ids3.view_of(), xb_proto.PLAY_CB_PLAYER_COMBAT_ENTER) is .Some(i69r) {
+            if w5_first_index(a_ids3.view_of(), xb_proto.PLAY_CB_DAMAGE_EVENT) is .Some(i26r) {
+                if w5_first_index(a_ids3.view_of(), xb_proto.PLAY_CB_HURT_ANIMATION) is .Some(i44r) {
+                    assert i69r + 1u64 == i26r
+                    assert i26r + 1u64 == i44r
+                } else {
+                    assert false
+                }
+            } else {
+                assert false
+            }
+        } else {
+            assert false
+        }
+        assert w5_count_id(b_ids3.view_of(), xb_proto.PLAY_CB_PLAYER_COMBAT_ENTER) == 0u64
+        assert w5_count_id(b_ids3.view_of(), xb_proto.PLAY_CB_HURT_ANIMATION) == 0u64
+        assert w5_count_id(b_ids3.view_of(), xb_proto.PLAY_CB_DAMAGE_EVENT) == 1u64
+        assert w5_count_id(o_ids3.view_of(), xb_proto.PLAY_CB_PLAYER_COMBAT_ENTER) == 0u64
+        assert w5_count_id(o_ids3.view_of(), xb_proto.PLAY_CB_HURT_ANIMATION) == 0u64
+        assert w5_count_id(o_ids3.view_of(), xb_proto.PLAY_CB_DAMAGE_EVENT) == 1u64
+
+        // Absorption-only hit (0 HP loss) must not start a new combat window (no CB69).
+        let charlie = join_offline_player(mut srv, hub, "Charlie")
+        let _ = handle_rcon_command(mut srv, "xgamemode Charlie survival")
+        let charlie_eid = 0i32
+        if srv.sessions.remove(charlie.raw) is .Some(s) {
+            charlie_eid = s.entity_id
+            s.loaded = true
+            s.x = 0.5
+            s.y = -60.0
+            s.z = 10.5
+            s.vitals.health = 20.0f32
+            s.vitals.absorption = 8.0f32
+            srv.sessions.insert(charlie.raw, move s)
+        }
+        let _ = drain_s2c(hub, charlie)
+        let abs_hit = s8_apply_mob_damage_to_player_direct_kind(
+            mut srv, charlie_eid, 3.0f32, .Explosion, alice_eid, 901,
+            .Some(xb_proto.WireVec3 { x: 0.5, y: -60.0, z: 12.5 }),
+            true, true, "was blown up", "tnt",
+        )
+        assert abs_hit
+        let c_abs_ids = w5_packet_ids(drain_s2c(hub, charlie).view_of())?
+        assert w5_count_id(c_abs_ids.view_of(), xb_proto.PLAY_CB_PLAYER_COMBAT_ENTER) == 0u64
+      } catch {
+        err => { let _ = err; err_seen = true },
+      }
+    }
+    assert !err_seen
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}

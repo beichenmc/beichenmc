@@ -1,0 +1,249 @@
+/// PlHide-style command blacklist/whitelist policy. Command execution blocking is
+/// enforced at the proxy play boundary (serverbound command packets); the Brigadier
+/// command graph itself is passed through unchanged.
+namespace xb_proxy_addons
+
+pub struct PlHideConfig {
+    pub enabled: bool
+    pub mode: str
+    pub commands: Vec<str>
+    pub bypass_permission: str
+}
+
+pub fn PlHideConfig.disabled() -> PlHideConfig {
+    PlHideConfig {
+        enabled: false,
+        mode: "blacklist",
+        commands: [],
+        bypass_permission: "beichen.plhide.bypass",
+    }
+}
+
+pub struct PlHideGroupRule {
+    pub mode: str
+    pub commands: Vec<str>
+}
+
+priv fn strip_leading_slashes(s: str) -> str {
+    let i = 0u64
+    let n = s.len()
+    while i < n {
+        let b = s.byte(i)
+        if b == '/' || b == ' ' || b == '\t' || b == '\n' || b == '\r' {
+            i += 1u64
+        } else {
+            break
+        }
+    }
+    if i == 0u64 {
+        s.trim().clone()
+    } else {
+        s[i..n].trim().clone()
+    }
+}
+
+pub fn normalize_command(cmd: str) -> str {
+    let no_slash = strip_leading_slashes(cmd)
+    let cut = no_slash.len()
+    for i in 0..no_slash.len() {
+        let b = no_slash.byte(i)
+        if b == ' ' || b == '\t' || b == '\n' || b == '\r' {
+            cut = i
+            break
+        }
+    }
+    std.text.ascii_lower_str(no_slash[0..cut].clone())
+}
+
+priv fn strip_namespace(name: str) -> str {
+    let last_colon = 0u64
+    let saw_colon = false
+    for i in 0..name.len() {
+        if name.byte(i) == ':' {
+            last_colon = i
+            saw_colon = true
+        }
+    }
+    if saw_colon && last_colon + 1u64 < name.len() {
+        name[last_colon + 1u64..name.len()].clone()
+    } else {
+        name.clone()
+    }
+}
+
+priv fn pattern_token_matches(pat: str, tok: str) -> bool {
+    if pat.is_empty() || pat == ":*" {
+        return false
+    }
+    if pat == "*" {
+        return true
+    }
+    if pat.ends_with("*") {
+        return tok.starts_with(pat[0u64..pat.len() - 1u64])
+    }
+    tok == pat
+}
+
+priv fn clean_pattern_words(pattern: str) -> Vec<str> {
+    let p = strip_leading_slashes(std.text.ascii_lower_str(pattern.trim()))
+    split_ascii_words(p)
+}
+
+priv fn is_whitelist_mode(mode: str) -> bool {
+    std.text.eq_ignore_ascii_case(mode.trim(), "whitelist")
+}
+
+/// Resolves the active `(mode, commands)` rule for a player from their
+/// descending-weight groups, falling back to `cfg`. Fast exact lookup handles
+/// lowercased keys; falls back to case-insensitive matching like Rust.
+pub fn resolve_plhide_rule(cfg: PlHideConfig, groups: Map<str, PlHideGroupRule>, user_groups_desc: Vec<str>) -> PlHideGroupRule {
+    if groups.len() > 0u64 {
+        let keys = groups.keys_view()
+        for i in 0..user_groups_desc.len() {
+            let key = std.text.ascii_lower_str(user_groups_desc[i].trim())
+            if key.is_empty() {
+                continue
+            }
+            if groups.get_view(key) is .Some(rule) {
+                return PlHideGroupRule {
+                    mode: rule.mode.clone(),
+                    commands: rule.commands.clone(),
+                }
+            }
+            for ki in 0..keys.len() {
+                let gkey = keys[ki]
+                if std.text.eq_ignore_ascii_case(gkey.trim(), key) {
+                    if groups.get_view(gkey) is .Some(rule) {
+                        return PlHideGroupRule {
+                            mode: rule.mode.clone(),
+                            commands: rule.commands.clone(),
+                        }
+                    }
+                }
+            }
+        }
+    }
+    PlHideGroupRule {
+        mode: cfg.mode.clone(),
+        commands: cfg.commands.clone(),
+    }
+}
+
+priv fn is_root_blocked_with_rule(name: str, mode: str, commands: Vec<str>) -> bool {
+    let no_slash = strip_leading_slashes(name)
+    let raw = std.text.ascii_lower_str(no_slash)
+    if raw.is_empty() {
+        return false
+    }
+    let stripped = strip_namespace(raw.clone())
+    let listed = false
+    for i in 0..commands.len() {
+        let pwords = clean_pattern_words(commands[i])
+        // Subcommand patterns (`"help plugins"`) do not hide the root literal itself.
+        if pwords.len() != 1u64 {
+            continue
+        }
+        let pat = pwords[0u64]
+        if pattern_token_matches(pat, raw) || pattern_token_matches(pat, stripped) {
+            listed = true
+            break
+        }
+    }
+    if is_whitelist_mode(mode) {
+        !listed
+    } else {
+        listed
+    }
+}
+
+pub fn is_root_blocked(name: str, cfg: PlHideConfig, bypass: bool) -> bool {
+    if !cfg.enabled || bypass {
+        return false
+    }
+    is_root_blocked_with_rule(name, cfg.mode, cfg.commands)
+}
+
+pub fn is_root_blocked_for(name: str, cfg: PlHideConfig, groups: Map<str, PlHideGroupRule>, user_groups_desc: Vec<str>, bypass: bool) -> bool {
+    if !cfg.enabled || bypass {
+        return false
+    }
+    let rule = resolve_plhide_rule(cfg, groups, user_groups_desc)
+    is_root_blocked_with_rule(name, rule.mode, rule.commands)
+}
+
+priv fn is_command_blocked_with_rule(line: str, mode: str, commands: Vec<str>) -> bool {
+    let no_slash = strip_leading_slashes(line)
+    let words = split_ascii_words(no_slash)
+    if words.len() == 0u64 {
+        return false
+    }
+    let root_raw = std.text.ascii_lower_str(words[0u64])
+    let root_stripped = strip_namespace(root_raw.clone())
+    let listed = false
+    for i in 0..commands.len() {
+        let pwords = clean_pattern_words(commands[i])
+        if pwords.len() == 0u64 {
+            continue
+        }
+        let p_root = pwords[0u64]
+        if !pattern_token_matches(p_root, root_raw) && !pattern_token_matches(p_root, root_stripped) {
+            continue
+        }
+        if pwords.len() == 1u64 {
+            listed = true
+            break
+        }
+        if words.len() < pwords.len() {
+            continue
+        }
+        let sub_match = true
+        for j in 1u64..pwords.len() {
+            let tok = std.text.ascii_lower_str(words[j])
+            let pat_tok = pwords[j]
+            let ok = if j + 1u64 == pwords.len() {
+                pattern_token_matches(pat_tok, tok)
+            } else {
+                tok == pat_tok
+            }
+            if !ok {
+                sub_match = false
+                break
+            }
+        }
+        if sub_match {
+            listed = true
+            break
+        }
+    }
+    if is_whitelist_mode(mode) {
+        !listed
+    } else {
+        listed
+    }
+}
+
+pub fn is_command_blocked(line: str, cfg: PlHideConfig, bypass: bool) -> bool {
+    if !cfg.enabled || bypass {
+        return false
+    }
+    is_command_blocked_with_rule(line, cfg.mode, cfg.commands)
+}
+
+pub fn is_command_blocked_for(line: str, cfg: PlHideConfig, groups: Map<str, PlHideGroupRule>, user_groups_desc: Vec<str>, bypass: bool) -> bool {
+    if !cfg.enabled || bypass {
+        return false
+    }
+    let rule = resolve_plhide_rule(cfg, groups, user_groups_desc)
+    is_command_blocked_with_rule(line, rule.mode, rule.commands)
+}
+
+/// Returns the blocked root command names in stable order (for diagnostics/tests).
+pub fn blocked_roots(cfg: PlHideConfig, roots: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(roots.len())
+    for i in 0..roots.len() {
+        if is_root_blocked(roots[i], cfg, false) {
+            out.push(roots[i].clone())
+        }
+    }
+    out
+}

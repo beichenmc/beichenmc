@@ -1,0 +1,230 @@
+/// Shared player game-mode transition helper: updates abilities, flight,
+/// fall distance, spectator edges, tab-list game mode, client game event,
+/// entity metadata flags, attributes, and observer visibility.
+namespace xb_server
+
+/// Checks whether `box` intersects any colliding block in dimension `dim_code`.
+priv fn gm_box_collides(srv: ServerState, dim_code: u8, box: xb_math.Aabb) -> bool {
+    if srv.block_registry is .Some(reg) {
+        let min_x = xb_math.floor_f64(box.min_x - xb_math.COLLIDE_EPS) - 1
+        let max_x = xb_math.floor_f64(box.max_x + xb_math.COLLIDE_EPS) + 1
+        let min_y = xb_math.floor_f64(box.min_y - xb_math.COLLIDE_EPS) - 1
+        let max_y = xb_math.floor_f64(box.max_y + xb_math.COLLIDE_EPS) + 1
+        let min_z = xb_math.floor_f64(box.min_z - xb_math.COLLIDE_EPS) - 1
+        let max_z = xb_math.floor_f64(box.max_z + xb_math.COLLIDE_EPS) + 1
+        let has_pistons = srv.stage6.redstone.moving_pistons.len() > 0u64
+        for bz in min_z..=max_z {
+            for by in min_y..=max_y {
+                for bx in min_x..=max_x {
+                    let shell: i32 = (if bx == min_x || bx == max_x { 1 } else { 0 })
+                        + (if by == min_y || by == max_y { 1 } else { 0 })
+                        + (if bz == min_z || bz == max_z { 1 } else { 0 })
+                    if shell == 3 || (shell == 2 && !has_pistons) {
+                        continue
+                    }
+                    let pos = xb_math.BlockPos.new(bx, by, bz)
+                    let state = dim_get_block(srv, dim_code, pos)
+                    if state == 0u32 {
+                        continue
+                    }
+                    let special = reg.shapes.special(state)
+                    if shell == 2 && special != xb_data.SHAPE_SPECIAL_MOVING_PISTON {
+                        continue
+                    }
+                    if shell == 1 && !reg.shapes.is_large(state) {
+                        continue
+                    }
+                    if special == xb_data.SHAPE_SPECIAL_MOVING_PISTON {
+                        let parts = s8_moving_piston_boxes(srv, reg, bx, by, bz)
+                        for i in 0..parts.len() {
+                            if s8_aabb_intersects(box, parts[i]) {
+                                return true
+                            }
+                        }
+                        continue
+                    }
+                    if special == xb_data.SHAPE_SPECIAL_POWDER_SNOW || special == xb_data.SHAPE_SPECIAL_LAVA {
+                        continue
+                    }
+                    let boxes = reg.shapes.boxes(state)
+                    if boxes.len() == 0u64 {
+                        continue
+                    }
+                    let bx_f = bx.to_f64()
+                    let by_f = by.to_f64()
+                    let bz_f = bz.to_f64()
+                    let (odx, odz) = reg.shapes.offset_delta(state, bx, bz)
+                    for i in 0..boxes.len() {
+                        let obs = s8_blockbox_world(boxes[i], bx_f + odx, by_f, bz_f + odz)
+                        if s8_aabb_intersects(box, obs) {
+                            return true
+                        }
+                    }
+                }
+            }
+        }
+        return false
+    }
+    let min_x = xb_math.floor_f64(box.min_x)
+    let max_x = xb_math.floor_f64(box.max_x)
+    let min_y = xb_math.floor_f64(box.min_y)
+    let max_y = xb_math.floor_f64(box.max_y)
+    let min_z = xb_math.floor_f64(box.min_z)
+    let max_z = xb_math.floor_f64(box.max_z)
+    for by in min_y..=max_y {
+        for bz in min_z..=max_z {
+            for bx in min_x..=max_x {
+                let state = dim_get_block(srv, dim_code, xb_math.BlockPos.new(bx, by, bz))
+                if s8_state_is_solid(srv, state) {
+                    let obs = xb_math.Aabb.new(
+                        bx.to_f64(), by.to_f64(), bz.to_f64(),
+                        bx.to_f64() + 1.0, by.to_f64() + 1.0, bz.to_f64() + 1.0,
+                    )
+                    if s8_aabb_intersects(box, obs) {
+                        return true
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+/// True when `s` is not clipping inside solid blocks and has collision within 1 block below feet.
+priv fn gm_is_in_range_of_ground(srv: ServerState, s: Session) -> bool {
+    let dim_code = s8_dim_to_u8(stage10_player_dim(srv.stage10, s.conn_id.raw))
+    let hw = xb_player.PLAYER_HALF_WIDTH
+    let h = if s.sneaking { xb_player.PLAYER_SNEAK_HEIGHT } else { xb_player.PLAYER_HEIGHT }
+    let aabb = xb_math.Aabb.new(s.x - hw, s.y, s.z - hw, s.x + hw, s.y + h, s.z + hw)
+    if gm_box_collides(srv, dim_code, aabb) {
+        return false
+    }
+    let below = xb_math.Aabb.new(aabb.min_x, aabb.min_y - 1.0, aabb.min_z, aabb.max_x, aabb.min_y, aabb.max_z)
+    gm_box_collides(srv, dim_code, below)
+}
+
+/// Sends shared entity-flags metadata to current trackers and the player itself.
+/// `compute_session_entity_flags` includes spectator invisibility alongside active
+/// effect flags such as glowing so self, observers, and dirty flushes stay aligned.
+priv fn gm_send_flags_update(
+    mut srv: ServerState,
+    mut s: Session,
+    force_send: bool,
+) -> u8 needs { xb_net.NetTransport } {
+    let wire_flags = compute_session_entity_flags(s)
+    if !force_send && wire_flags == s.last_sent_entity_flags {
+        return wire_flags
+    }
+    let b = xb_proto.EntityDataBuilder.new()
+    b.push_byte(xb_proto.META_ENTITY_FLAGS, wire_flags)
+    srv.writer.clear()
+    b.finish(s.entity_id).encode(mut srv.writer)
+    tr_broadcast_to_trackers_and_conn(mut srv, s.entity_id, s.conn_id.raw, xb_proto.PLAY_CB_SET_ENTITY_DATA)
+    s.last_sent_entity_flags = wire_flags
+    wire_flags
+}
+
+/// Resets `conn_id`'s spectator camera back to `self_eid` when currently attached.
+priv fn gm_clear_camera(
+    mut srv: ServerState,
+    conn_id: xb_net.ConnId,
+    self_eid: i32,
+) needs { xb_net.NetTransport } {
+    if srv.spectate_targets.remove(conn_id.raw).is_some() && self_eid > 0 {
+        srv.writer.clear()
+        xb_proto.SetCamera { entity_id: self_eid }.encode(mut srv.writer)
+        let _ = send_packet_from_writer(mut srv, conn_id, xb_proto.PLAY_CB_SET_CAMERA)
+    }
+}
+
+/// Schedules a viewer scan for `s` itself on a spectator mode edge without
+/// forcing observer remove/re-add churn on already-tracked actors.
+priv fn gm_sync_observer_visibility(
+    mut srv: ServerState,
+    mut s: Session,
+    was_spectator: bool,
+    is_spectator: bool,
+) needs { xb_net.NetTransport } {
+    if was_spectator == is_spectator || srv.play_conns.len() <= 1u64 {
+        return
+    }
+    tr_mark_scan_now(mut srv, s.conn_id.raw)
+}
+
+/// Applies a game-mode transition to a session that is currently detached from
+/// `srv.sessions` (leaving position, rotation, and unrelated state untouched).
+pub fn set_session_game_mode(
+    mut srv: ServerState,
+    mut s: Session,
+    mode: xb_player.GameMode,
+) needs { xb_net.NetTransport } {
+    if s.vitals.gamemode == mode {
+        return
+    }
+    let was_spectator = s.vitals.gamemode == .Spectator
+    let is_spectator = mode == .Spectator
+    let was_flying = s.flying || was_spectator
+    let in_range_of_ground = if !is_spectator && was_flying && mode.allows_flying() {
+        gm_is_in_range_of_ground(srv, s)
+    } else {
+        false
+    }
+    s.vitals.gamemode = mode
+    if is_spectator {
+        s.flying = true
+    } else if !mode.allows_flying() {
+        s.flying = false
+    } else if was_flying && !in_range_of_ground {
+        s.flying = true
+    } else if in_range_of_ground {
+        s.flying = false
+    }
+    if was_flying || s.flying || is_spectator {
+        s.fall_distance = 0.0
+        s.vitals.fall_distance = 0.0
+    }
+    if was_spectator && !is_spectator && mode == .Creative && s.flying {
+        if tr_any_viewer_missing_player(srv, s.entity_id, s.conn_id.raw) {
+            tr_defer_player_readd(mut srv, s.conn_id.raw, s.entity_id)
+        } else {
+            tr_clear_player_readd_defer(mut srv, s.conn_id.raw)
+        }
+    } else if !is_spectator {
+        tr_clear_player_readd_defer(mut srv, s.conn_id.raw)
+    }
+    let _ = send_player_abilities_state(mut srv, s.conn_id, mode, s.flying)
+    broadcast_game_mode(mut srv, s)
+    srv.writer.clear()
+    xb_proto.GameEvent { event: 3u8, param: mode.to_wire_u8().to_f32() }.encode(mut srv.writer)
+    let _ = send_packet_from_writer(mut srv, s.conn_id, xb_proto.PLAY_CB_GAME_EVENT)
+    if is_spectator {
+        seat_wire_clear_for_conn(mut srv, s.conn_id.raw)
+        if srv.stage8.rider_vehicle.contains(s.entity_id) {
+            let _ = s8_dismount_entity(mut srv, s.entity_id, false, true)
+        }
+        spectator_on_target_gone(mut srv, s.entity_id)
+        s.is_using_item = false
+        s.shield_blocking = false
+        s.use_item_ticks_remaining = 0
+        s.use_item_elapsed = 0
+        if s.dig_active {
+            s.dig_active = false
+            s.dig_stage = -1
+        }
+        if s.inventory.sleeping {
+            wi_stop_sleeping(mut srv, mut s, true, true)
+        }
+    } else {
+        gm_clear_camera(mut srv, s.conn_id, s.entity_id)
+    }
+    let _ = send_player_abilities_state(mut srv, s.conn_id, mode, s.flying)
+    sync_session_to_entity_table(mut srv, s)
+    if is_spectator {
+        gm_sync_observer_visibility(mut srv, mut s, was_spectator, is_spectator)
+    }
+    let _ = gm_send_flags_update(mut srv, mut s, was_spectator || is_spectator)
+    sync_player_attributes_if_changed(mut srv, mut s)
+    if !is_spectator {
+        gm_sync_observer_visibility(mut srv, mut s, was_spectator, is_spectator)
+    }
+}

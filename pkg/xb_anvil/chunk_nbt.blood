@@ -120,8 +120,8 @@ priv fn encode_block_state_entry(state_id: u32, blocks: Option<view xb_data.Bloc
     .String(fallback_state_name(state_id))
 }
 
-/// Reads a palette entry in the current form (`id` or `{id, properties}`) or the one used before
-/// DataVersion 5006 (`{Name, Properties}`).
+/// Reads a palette entry in the current form (`id`, `{"": id}`, or `{id, properties}`) or the one
+/// used before DataVersion 5006 (`{Name, Properties}`).
 priv fn decode_block_state_entry(tag: xb_nbt.NbtTag, blocks: Option<view xb_data.BlockRegistry>) -> Option<u32> {
     match tag {
         .String(name) => {
@@ -129,6 +129,10 @@ priv fn decode_block_state_entry(tag: xb_nbt.NbtTag, blocks: Option<view xb_data
                 if reg.default_state_id(name) is .Some(sid) {
                     return .Some(sid)
                 }
+                if name.starts_with("xbeichen:state_") {
+                    return .Some(fallback_state_id(name))
+                }
+                return .Some(0u32)
             }
             .Some(fallback_state_id(name))
         },
@@ -138,6 +142,18 @@ priv fn decode_block_state_entry(tag: xb_nbt.NbtTag, blocks: Option<view xb_data
             }
             if entry.get_str("Name") is .Some(name) {
                 return .Some(decode_named_state(name, entry, "Properties", blocks))
+            }
+            if entry.get_str("") is .Some(name) {
+                if blocks is .Some(reg) {
+                    if reg.default_state_id(name) is .Some(sid) {
+                        return .Some(sid)
+                    }
+                    if name.starts_with("xbeichen:state_") {
+                        return .Some(fallback_state_id(name))
+                    }
+                    return .Some(0u32)
+                }
+                return .Some(fallback_state_id(name))
             }
             .None
         },
@@ -164,7 +180,13 @@ priv fn decode_named_state(
             }
             match reg.state_from_name_and_props(name, props) {
                 .Some(sid) => sid,
-                .None => fallback_state_id(name),
+                .None => {
+                    if name.starts_with("xbeichen:state_") {
+                        fallback_state_id(name)
+                    } else {
+                        0u32
+                    }
+                },
             }
         },
         .None => fallback_state_id(name),
@@ -352,21 +374,25 @@ priv fn heightmap_flags(state_id: u32, reg: xb_data.BlockRegistry) -> u8 {
         return 0u8
     }
     let flags = HM_WORLD_SURFACE
-    let name = match reg.block_by_id(st.block_id) {
-        .Some(blk) => blk.name.clone(),
-        .None => "",
-    }
     let has_fluid = st.liquid
-        || name == "minecraft:seagrass"
-        || name == "minecraft:tall_seagrass"
-        || name == "minecraft:kelp"
-        || name == "minecraft:kelp_plant"
-        || name == "minecraft:bubble_column"
+    let is_leaves = false
+    if reg.block_by_id(st.block_id) is .Some(blk) {
+        let bname = blk.name
+        if !has_fluid {
+            has_fluid = bname == "minecraft:seagrass"
+                || bname == "minecraft:tall_seagrass"
+                || bname == "minecraft:kelp"
+                || bname == "minecraft:kelp_plant"
+                || bname == "minecraft:bubble_column"
+        }
+        is_leaves = bname.ends_with("_leaves")
+    }
     if !has_fluid && !st.blocks_motion {
         if reg.state_props(state_id) is .Some(props) {
             for i in 0..props.len() {
                 if props[i].0 == "waterlogged" && props[i].1 == "true" {
                     has_fluid = true
+                    break
                 }
             }
         }
@@ -376,7 +402,7 @@ priv fn heightmap_flags(state_id: u32, reg: xb_data.BlockRegistry) -> u8 {
     }
     if st.blocks_motion || has_fluid {
         flags = flags | HM_MOTION_BLOCKING
-        if !name.ends_with("_leaves") {
+        if !is_leaves {
             flags = flags | HM_NO_LEAVES
         }
     }
@@ -384,16 +410,34 @@ priv fn heightmap_flags(state_id: u32, reg: xb_data.BlockRegistry) -> u8 {
 }
 
 /// Computes the four heightmaps a full chunk is saved with, in one top-down pass per column.
-priv fn encode_final_heightmaps(
+priv fn compute_final_heightmaps(
     chunk: xb_world_core.ChunkColumn,
     reg: xb_data.BlockRegistry,
-) -> xb_nbt.NbtCompound {
-    let height = chunk.sections.len() * 16
+) -> (xb_world_core.Heightmap, xb_world_core.Heightmap, xb_world_core.Heightmap, xb_world_core.Heightmap) {
+    let nsec = chunk.sections.len()
+    let height = nsec * 16
     let surface = xb_world_core.Heightmap.new(chunk.world_surface.kind, chunk.min_y, height)
-    let floor = xb_world_core.Heightmap.new(chunk.world_surface.kind, chunk.min_y, height)
-    let motion = xb_world_core.Heightmap.new(chunk.world_surface.kind, chunk.min_y, height)
-    let no_leaves = xb_world_core.Heightmap.new(chunk.world_surface.kind, chunk.min_y, height)
+    let floor = xb_world_core.Heightmap.new(chunk.ocean_floor.kind, chunk.min_y, height)
+    let motion = xb_world_core.Heightmap.new(chunk.motion_blocking.kind, chunk.min_y, height)
+    let no_leaves = xb_world_core.Heightmap.new(chunk.motion_blocking_no_leaves.kind, chunk.min_y, height)
     let known: Map<u32, u8> = Map.new()
+    let sv_flags: Vec<u8> = Vec.with_capacity(nsec)
+    for si in 0..nsec {
+        match chunk.sections[si].blocks {
+            .SingleValue { state } => {
+                let f = match known.lookup(state) {
+                    .Some(fv) => fv,
+                    .None => {
+                        let fv = heightmap_flags(state, reg)
+                        known.insert(state, fv)
+                        fv
+                    },
+                }
+                sv_flags.push(f)
+            },
+            _ => sv_flags.push(0xFFu8),
+        }
+    }
     for z in 0..16 {
         for x in 0..16 {
             let missing = HM_ALL
@@ -403,10 +447,22 @@ priv fn encode_final_heightmaps(
                 }
                 let y = top - 1
                 let si = y >> 4
-                if chunk.sections[si].has_only_air() {
+                let sf = sv_flags[si]
+                if sf != 0xFFu8 {
+                    if sf != 0u8 {
+                        let hit = sf & missing
+                        if hit != 0u8 {
+                            let offset = top.to_u32()
+                            if (hit & HM_WORLD_SURFACE) != 0u8 { surface.set_offset(x, z, offset) }
+                            if (hit & HM_OCEAN_FLOOR) != 0u8 { floor.set_offset(x, z, offset) }
+                            if (hit & HM_MOTION_BLOCKING) != 0u8 { motion.set_offset(x, z, offset) }
+                            if (hit & HM_NO_LEAVES) != 0u8 { no_leaves.set_offset(x, z, offset) }
+                            missing = missing ^ hit
+                        }
+                    }
                     continue(si * 16)
                 }
-                let state = chunk.sections[si].get_block(x, y & 15, z)
+                let state = chunk.sections[si].blocks.get_at(((y & 15) << 8) | (z << 4) | x)
                 let flags = match known.lookup(state) {
                     .Some(f) => f,
                     .None => {
@@ -428,12 +484,111 @@ priv fn encode_final_heightmaps(
             }
         }
     }
+    (surface, floor, motion, no_leaves)
+}
+
+priv fn encode_final_heightmaps(
+    chunk: xb_world_core.ChunkColumn,
+    reg: xb_data.BlockRegistry,
+) -> xb_nbt.NbtCompound {
+    let (surface, floor, motion, no_leaves) = compute_final_heightmaps(chunk, reg)
     let out = xb_nbt.NbtCompound.new()
     out.put_long_array("WORLD_SURFACE", u64_vec_to_i64_vec(surface.data.view_of()))
     out.put_long_array("OCEAN_FLOOR", u64_vec_to_i64_vec(floor.data.view_of()))
     out.put_long_array("MOTION_BLOCKING", u64_vec_to_i64_vec(motion.data.view_of()))
     out.put_long_array("MOTION_BLOCKING_NO_LEAVES", u64_vec_to_i64_vec(no_leaves.data.view_of()))
     out
+}
+
+/// Computes only the heightmaps missing from a loaded chunk without overwriting restored ones.
+priv fn recompute_missing_heightmaps(
+    mut chunk: xb_world_core.ChunkColumn,
+    blocks_reg: Option<view xb_data.BlockRegistry>,
+    restored_ws: bool,
+    restored_of: bool,
+    restored_mb: bool,
+    restored_nl: bool,
+) {
+    let need_mask: u8 =
+        (if restored_ws { 0u8 } else { HM_WORLD_SURFACE })
+        | (if restored_of { 0u8 } else { HM_OCEAN_FLOOR })
+        | (if restored_mb { 0u8 } else { HM_MOTION_BLOCKING })
+        | (if restored_nl { 0u8 } else { HM_NO_LEAVES })
+    if need_mask == 0u8 {
+        return
+    }
+    let nsec = chunk.sections.len()
+    let height = nsec * 16
+    let known: Map<u32, u8> = Map.new()
+    let sv_flags: Vec<u8> = Vec.with_capacity(nsec)
+    for si in 0..nsec {
+        match chunk.sections[si].blocks {
+            .SingleValue { state } => {
+                let f = match blocks_reg {
+                    .Some(reg) => match known.lookup(state) {
+                        .Some(fv) => fv,
+                        .None => {
+                            let fv = heightmap_flags(state, reg)
+                            known.insert(state, fv)
+                            fv
+                        },
+                    },
+                    .None => if state == 0u32 { 0u8 } else { HM_ALL },
+                }
+                sv_flags.push(f)
+            },
+            _ => sv_flags.push(0xFFu8),
+        }
+    }
+    for z in 0..16 {
+        for x in 0..16 {
+            let missing = need_mask
+            loop (top: u64 = height) {
+                if top == 0 || missing == 0u8 {
+                    break
+                }
+                let y = top - 1
+                let si = y >> 4
+                let sf = sv_flags[si]
+                if sf != 0xFFu8 {
+                    if sf != 0u8 {
+                        let hit = sf & missing
+                        if hit != 0u8 {
+                            let offset = top.to_u32()
+                            if (hit & HM_WORLD_SURFACE) != 0u8 { chunk.world_surface.set_offset(x, z, offset) }
+                            if (hit & HM_OCEAN_FLOOR) != 0u8 { chunk.ocean_floor.set_offset(x, z, offset) }
+                            if (hit & HM_MOTION_BLOCKING) != 0u8 { chunk.motion_blocking.set_offset(x, z, offset) }
+                            if (hit & HM_NO_LEAVES) != 0u8 { chunk.motion_blocking_no_leaves.set_offset(x, z, offset) }
+                            missing = missing ^ hit
+                        }
+                    }
+                    continue(si * 16)
+                }
+                let state = chunk.sections[si].blocks.get_at(((y & 15) << 8) | (z << 4) | x)
+                let flags = match blocks_reg {
+                    .Some(reg) => match known.lookup(state) {
+                        .Some(f) => f,
+                        .None => {
+                            let f = heightmap_flags(state, reg)
+                            known.insert(state, f)
+                            f
+                        },
+                    },
+                    .None => if state == 0u32 { 0u8 } else { HM_ALL },
+                }
+                let hit = flags & missing
+                if hit != 0u8 {
+                    let offset = top.to_u32()
+                    if (hit & HM_WORLD_SURFACE) != 0u8 { chunk.world_surface.set_offset(x, z, offset) }
+                    if (hit & HM_OCEAN_FLOOR) != 0u8 { chunk.ocean_floor.set_offset(x, z, offset) }
+                    if (hit & HM_MOTION_BLOCKING) != 0u8 { chunk.motion_blocking.set_offset(x, z, offset) }
+                    if (hit & HM_NO_LEAVES) != 0u8 { chunk.motion_blocking_no_leaves.set_offset(x, z, offset) }
+                    missing = missing ^ hit
+                }
+                continue(y)
+            }
+        }
+    }
 }
 
 /// Bytes of a light layer's bottom row (`y == 0`), which come first in the layer.
@@ -544,7 +699,13 @@ priv fn attach_section_light(
     let attached = false
     if si_light < keep_sky.len() && keep_sky[si_light] {
         let layer = match light.sky[si_light] {
-            .Some(arr) => u8_slice_to_i8_vec(arr.view_of()),
+            .Some(arr) => {
+                if arr.len() == xb_world_core.LIGHT_LAYER_BYTES {
+                    u8_slice_to_i8_vec(arr.view_of())
+                } else {
+                    u8_slice_to_i8_vec(xb_world_core.new_light_layer(0u8).view_of())
+                }
+            },
             .None => u8_slice_to_i8_vec(xb_world_core.new_light_layer(0u8).view_of()),
         }
         sec_comp.put_byte_array("SkyLight", move layer)
@@ -552,7 +713,8 @@ priv fn attach_section_light(
     }
     if si_light < light.block.len() {
         if light.block[si_light] is .Some(arr) {
-            if arr.len() == xb_world_core.LIGHT_LAYER_BYTES && !xb_world_core.is_all_zero_light(arr.view_of()) {
+            // Preserve materialized all-zero layers (`DataZero`) distinct from absent (`.None`).
+            if arr.len() == xb_world_core.LIGHT_LAYER_BYTES {
                 sec_comp.put_byte_array("BlockLight", u8_slice_to_i8_vec(arr.view_of()))
                 attached = true
             }
@@ -564,6 +726,31 @@ priv fn attach_section_light(
 // ---------------------------------------------------------------------------
 // Public Chunk NBT encoder
 // ---------------------------------------------------------------------------
+
+priv fn encode_post_processing_list(chunk: xb_world_core.ChunkColumn) -> xb_nbt.NbtList {
+    let nsec = chunk.sections.len()
+    let outer = xb_nbt.NbtList.with_capacity(nsec)
+    if chunk.post_processing.is_empty() {
+        for _ in 0..nsec {
+            outer.push(.List(xb_nbt.NbtList.new()))
+        }
+        return outer
+    }
+    for si in 0..nsec {
+        if chunk.post_processing.get_view(si) is .Some(marks) {
+            if !marks.is_empty() {
+                let inner = xb_nbt.NbtList.with_capacity(marks.len())
+                for mi in 0..marks.len() {
+                    inner.push(.Short(marks[mi].to_i16()))
+                }
+                outer.push(.List(move inner))
+                continue
+            }
+        }
+        outer.push(.List(xb_nbt.NbtList.new()))
+    }
+    outer
+}
 
 /// Encodes a `ChunkColumn` and optional `ChunkLightData` into a MC 26.4 root compound.
 pub fn encode_chunk_nbt(
@@ -595,6 +782,7 @@ pub fn encode_chunk_nbt(
         .None => {
             let m = xb_nbt.NbtCompound.new()
             m.put_long_array("WORLD_SURFACE", u64_vec_to_i64_vec(chunk.world_surface.data.view_of()))
+            m.put_long_array("OCEAN_FLOOR", u64_vec_to_i64_vec(chunk.ocean_floor.data.view_of()))
             m.put_long_array("MOTION_BLOCKING", u64_vec_to_i64_vec(chunk.motion_blocking.data.view_of()))
             m.put_long_array("MOTION_BLOCKING_NO_LEAVES", u64_vec_to_i64_vec(chunk.motion_blocking_no_leaves.data.view_of()))
             m
@@ -636,15 +824,24 @@ pub fn encode_chunk_nbt(
 
     let be_list = xb_nbt.NbtList.with_capacity(block_entities.len())
     for i in 0..block_entities.len() {
-        // The disk format carries these two even when they say nothing.
+        // The disk format carries these two even when they say nothing; keep explicit keepPacked.
         let be = xb_nbt.clone_compound(block_entities[i])
-        be.put_bool("keepPacked", false)
+        if !be.contains("keepPacked") {
+            be.put_bool("keepPacked", false)
+        }
         if !be.contains("components") {
             be.put_compound("components", xb_nbt.NbtCompound.new())
         }
         be_list.push(.Compound(move be))
     }
     root.put_list("block_entities", move be_list)
+    root.put_list("PostProcessing", encode_post_processing_list(chunk))
+    if !chunk.block_ticks.is_empty() {
+        root.put_list("block_ticks", encode_generated_ticks_list(chunk.block_ticks.view_of()))
+    }
+    if !chunk.fluid_ticks.is_empty() {
+        root.put_list("fluid_ticks", encode_generated_ticks_list(chunk.fluid_ticks.view_of()))
+    }
 
     root
 }
@@ -769,6 +966,12 @@ priv fn write_block_palette_list_direct(
     blocks: Option<view xb_data.BlockRegistry>,
     mut out: std.bytes.Bytes,
 ) fails { AnvilError } {
+    nbt_write_header_ascii(xb_nbt.TAG_LIST, "palette", mut out)
+    if states.is_empty() {
+        out.push_byte(xb_nbt.TAG_END)
+        out.push_u32_be(0u32)
+        return
+    }
     let all_strings = true
     for i in 0..states.len() {
         if !is_default_block_state(states[i], blocks) {
@@ -776,7 +979,6 @@ priv fn write_block_palette_list_direct(
             break
         }
     }
-    nbt_write_header_ascii(xb_nbt.TAG_LIST, "palette", mut out)
     if all_strings {
         out.push_byte(xb_nbt.TAG_STRING)
         out.push_u32_be(states.len().to_u32())
@@ -880,12 +1082,25 @@ priv fn write_block_states_compound_direct(
                                 break
                             }
                             if remap[pid] == 0u32 {
-                                let ulen = unique.len()
-                                if pid != ulen {
-                                    identity = false
+                                let sid = palette[pid]
+                                let found: u32 = 0u32
+                                for ui in 0..unique.len() {
+                                    if unique[ui] == sid {
+                                        found = (ui + 1u64).to_u32()
+                                        break
+                                    }
                                 }
-                                unique.push(palette[pid])
-                                remap[pid] = (ulen + 1u64).to_u32()
+                                if found != 0u32 {
+                                    identity = false
+                                    remap[pid] = found
+                                } else {
+                                    let ulen = unique.len()
+                                    if pid != ulen {
+                                        identity = false
+                                    }
+                                    unique.push(sid)
+                                    remap[pid] = (ulen + 1u64).to_u32()
+                                }
                             }
                             idx += 1u64
                             slot += 1u64
@@ -961,6 +1176,11 @@ priv fn write_biome_palette_list_direct(
     mut out: std.bytes.Bytes,
 ) fails { AnvilError } {
     nbt_write_header_ascii(xb_nbt.TAG_LIST, "palette", mut out)
+    if biomes.is_empty() {
+        out.push_byte(xb_nbt.TAG_END)
+        out.push_u32_be(0u32)
+        return
+    }
     out.push_byte(xb_nbt.TAG_STRING)
     out.push_u32_be(biomes.len().to_u32())
     for i in 0..biomes.len() {
@@ -1055,8 +1275,20 @@ priv fn write_biomes_compound_direct(
                                 break
                             }
                             if remap[pid] == 0u32 {
-                                unique.push(palette[pid])
-                                remap[pid] = unique.len().to_u32()
+                                let bid = palette[pid]
+                                let found: u32 = 0u32
+                                for ui in 0..unique.len() {
+                                    if unique[ui] == bid {
+                                        found = (ui + 1u64).to_u32()
+                                        break
+                                    }
+                                }
+                                if found != 0u32 {
+                                    remap[pid] = found
+                                } else {
+                                    unique.push(bid)
+                                    remap[pid] = unique.len().to_u32()
+                                }
                             }
                             q_npid[qi] = (remap[pid] - 1u32).to_u64()
                             qi += 1u64
@@ -1106,47 +1338,6 @@ priv fn write_biomes_compound_direct(
     out.push_byte(xb_nbt.TAG_END)
 }
 
-priv fn heightmap_flags_fast(state_id: u32, reg: xb_data.BlockRegistry) -> u8 {
-    let .Some(st) = reg.state_by_id(state_id) else { return HM_WORLD_SURFACE }
-    if st.is_air {
-        return 0u8
-    }
-    let flags = HM_WORLD_SURFACE
-    let has_fluid = st.liquid
-    let is_leaves = false
-    if reg.block_by_id(st.block_id) is .Some(blk) {
-        let bname = blk.name
-        if !has_fluid {
-            has_fluid = bname == "minecraft:seagrass"
-                || bname == "minecraft:tall_seagrass"
-                || bname == "minecraft:kelp"
-                || bname == "minecraft:kelp_plant"
-                || bname == "minecraft:bubble_column"
-        }
-        is_leaves = bname.ends_with("_leaves")
-    }
-    if !has_fluid && !st.blocks_motion {
-        if reg.state_props(state_id) is .Some(props) {
-            for i in 0..props.len() {
-                if props[i].0 == "waterlogged" && props[i].1 == "true" {
-                    has_fluid = true
-                    break
-                }
-            }
-        }
-    }
-    if st.blocks_motion {
-        flags = flags | HM_OCEAN_FLOOR
-    }
-    if st.blocks_motion || has_fluid {
-        flags = flags | HM_MOTION_BLOCKING
-        if !is_leaves {
-            flags = flags | HM_NO_LEAVES
-        }
-    }
-    flags
-}
-
 priv fn write_final_heightmaps_direct(
     chunk: xb_world_core.ChunkColumn,
     blocks_reg: Option<view xb_data.BlockRegistry>,
@@ -1155,76 +1346,7 @@ priv fn write_final_heightmaps_direct(
     nbt_write_header_ascii(xb_nbt.TAG_COMPOUND, "Heightmaps", mut out)
     match blocks_reg {
         .Some(reg) => {
-            let nsec = chunk.sections.len()
-            let height = nsec * 16
-            let surface = xb_world_core.Heightmap.new(chunk.world_surface.kind, chunk.min_y, height)
-            let floor = xb_world_core.Heightmap.new(chunk.world_surface.kind, chunk.min_y, height)
-            let motion = xb_world_core.Heightmap.new(chunk.world_surface.kind, chunk.min_y, height)
-            let no_leaves = xb_world_core.Heightmap.new(chunk.world_surface.kind, chunk.min_y, height)
-            let known: Map<u32, u8> = Map.new()
-            let sv_flags: Vec<u8> = Vec.with_capacity(nsec)
-            for si in 0..nsec {
-                match chunk.sections[si].blocks {
-                    .SingleValue { state } => {
-                        let f = match known.lookup(state) {
-                            .Some(fv) => fv,
-                            .None => {
-                                let fv = heightmap_flags_fast(state, reg)
-                                known.insert(state, fv)
-                                fv
-                            },
-                        }
-                        sv_flags.push(f)
-                    },
-                    _ => sv_flags.push(0xFFu8),
-                }
-            }
-            for z in 0..16 {
-                for x in 0..16 {
-                    let missing = HM_ALL
-                    loop (top: u64 = height) {
-                        if top == 0 || missing == 0u8 {
-                            break
-                        }
-                        let y = top - 1
-                        let si = y >> 4
-                        let sf = sv_flags[si]
-                        if sf != 0xFFu8 {
-                            if sf != 0u8 {
-                                let hit = sf & missing
-                                if hit != 0u8 {
-                                    let offset = top.to_u32()
-                                    if (hit & HM_WORLD_SURFACE) != 0u8 { surface.set_offset(x, z, offset) }
-                                    if (hit & HM_OCEAN_FLOOR) != 0u8 { floor.set_offset(x, z, offset) }
-                                    if (hit & HM_MOTION_BLOCKING) != 0u8 { motion.set_offset(x, z, offset) }
-                                    if (hit & HM_NO_LEAVES) != 0u8 { no_leaves.set_offset(x, z, offset) }
-                                    missing = missing ^ hit
-                                }
-                            }
-                            continue(si * 16)
-                        }
-                        let state = chunk.sections[si].blocks.get_at(((y & 15) << 8) | (z << 4) | x)
-                        let flags = match known.lookup(state) {
-                            .Some(f) => f,
-                            .None => {
-                                let f = heightmap_flags_fast(state, reg)
-                                known.insert(state, f)
-                                f
-                            },
-                        }
-                        let hit = flags & missing
-                        if hit != 0u8 {
-                            let offset = top.to_u32()
-                            if (hit & HM_WORLD_SURFACE) != 0u8 { surface.set_offset(x, z, offset) }
-                            if (hit & HM_OCEAN_FLOOR) != 0u8 { floor.set_offset(x, z, offset) }
-                            if (hit & HM_MOTION_BLOCKING) != 0u8 { motion.set_offset(x, z, offset) }
-                            if (hit & HM_NO_LEAVES) != 0u8 { no_leaves.set_offset(x, z, offset) }
-                            missing = missing ^ hit
-                        }
-                        continue(y)
-                    }
-                }
-            }
+            let (surface, floor, motion, no_leaves) = compute_final_heightmaps(chunk, reg)
             nbt_write_u64_array_tag("WORLD_SURFACE", surface.data.view_of(), mut out)
             nbt_write_u64_array_tag("OCEAN_FLOOR", floor.data.view_of(), mut out)
             nbt_write_u64_array_tag("MOTION_BLOCKING", motion.data.view_of(), mut out)
@@ -1232,6 +1354,7 @@ priv fn write_final_heightmaps_direct(
         },
         .None => {
             nbt_write_u64_array_tag("WORLD_SURFACE", chunk.world_surface.data.view_of(), mut out)
+            nbt_write_u64_array_tag("OCEAN_FLOOR", chunk.ocean_floor.data.view_of(), mut out)
             nbt_write_u64_array_tag("MOTION_BLOCKING", chunk.motion_blocking.data.view_of(), mut out)
             nbt_write_u64_array_tag("MOTION_BLOCKING_NO_LEAVES", chunk.motion_blocking_no_leaves.data.view_of(), mut out)
         },
@@ -1250,7 +1373,7 @@ priv fn section_has_light_to_write(
     }
     if si_light < light.block.len() {
         if light.block[si_light] is .Some(arr) {
-            if arr.len() == xb_world_core.LIGHT_LAYER_BYTES && !xb_world_core.is_all_zero_light(arr.view_of()) {
+            if arr.len() == xb_world_core.LIGHT_LAYER_BYTES {
                 return true
             }
         }
@@ -1267,7 +1390,16 @@ priv fn write_section_light_direct(
     let .Some(light) = light_opt else { return }
     if si_light < keep_sky.len() && keep_sky[si_light] {
         match light.sky[si_light] {
-            .Some(arr) => nbt_write_u8_array_tag("SkyLight", arr.view_of(), mut out),
+            .Some(arr) => {
+                if arr.len() == xb_world_core.LIGHT_LAYER_BYTES {
+                    nbt_write_u8_array_tag("SkyLight", arr.view_of(), mut out)
+                } else {
+                    nbt_write_header_ascii(xb_nbt.TAG_BYTE_ARRAY, "SkyLight", mut out)
+                    out.push_u32_be(xb_world_core.LIGHT_LAYER_BYTES.to_u32())
+                    let zlen = out.len()
+                    out.resize(zlen + xb_world_core.LIGHT_LAYER_BYTES, 0u8)
+                }
+            },
             .None => {
                 nbt_write_header_ascii(xb_nbt.TAG_BYTE_ARRAY, "SkyLight", mut out)
                 out.push_u32_be(xb_world_core.LIGHT_LAYER_BYTES.to_u32())
@@ -1278,10 +1410,46 @@ priv fn write_section_light_direct(
     }
     if si_light < light.block.len() {
         if light.block[si_light] is .Some(arr) {
-            if arr.len() == xb_world_core.LIGHT_LAYER_BYTES && !xb_world_core.is_all_zero_light(arr.view_of()) {
+            if arr.len() == xb_world_core.LIGHT_LAYER_BYTES {
                 nbt_write_u8_array_tag("BlockLight", arr.view_of(), mut out)
             }
         }
+    }
+}
+
+priv fn write_post_processing_direct(
+    chunk: xb_world_core.ChunkColumn,
+    mut out: std.bytes.Bytes,
+) {
+    nbt_write_header_ascii(xb_nbt.TAG_LIST, "PostProcessing", mut out)
+    let nsec = chunk.sections.len()
+    if nsec == 0 {
+        out.push_byte(xb_nbt.TAG_END)
+        out.push_u32_be(0u32)
+        return
+    }
+    out.push_byte(xb_nbt.TAG_LIST)
+    out.push_u32_be(nsec.to_u32())
+    if chunk.post_processing.is_empty() {
+        for _ in 0..nsec {
+            out.push_byte(xb_nbt.TAG_END)
+            out.push_u32_be(0u32)
+        }
+        return
+    }
+    for si in 0..nsec {
+        if chunk.post_processing.get_view(si) is .Some(marks) {
+            if !marks.is_empty() {
+                out.push_byte(xb_nbt.TAG_SHORT)
+                out.push_u32_be(marks.len().to_u32())
+                for mi in 0..marks.len() {
+                    out.push_u16_be(marks[mi])
+                }
+                continue
+            }
+        }
+        out.push_byte(xb_nbt.TAG_END)
+        out.push_u32_be(0u32)
     }
 }
 
@@ -1311,6 +1479,26 @@ pub fn encode_save_chunk_bytes(
         let ekeys = entry.extra_root.keys_view()
         for i in 0..ekeys.len() {
             let ek = ekeys[i]
+            if ek == "Status" || ek == "PostProcessing" || ek == "block_ticks" || ek == "fluid_ticks" {
+                continue
+            }
+            if ek == "Heightmaps" {
+                if entry.extra_root.get_view(ek) is .Some(xb_nbt.NbtTag.Compound(extra_hm)) {
+                    if root.get_compound("Heightmaps") is .Some(hm) {
+                        let hkeys = extra_hm.keys_view()
+                        for hi in 0..hkeys.len() {
+                            let hk = hkeys[hi]
+                            if !hm.contains(hk) {
+                                if extra_hm.get_cloned(hk) is .Some(hv) {
+                                    hm.insert(hk.clone(), move hv)
+                                }
+                            }
+                        }
+                        root.put_compound("Heightmaps", move hm)
+                    }
+                }
+                continue
+            }
             if !root.contains(ek) {
                 if entry.extra_root.get_cloned(ek) is .Some(v) {
                     root.insert(ek.clone(), move v)
@@ -1358,7 +1546,7 @@ pub fn encode_save_chunk_bytes(
     let sec_total = nsec + (if has_below { 1u64 } else { 0u64 }) + (if has_above { 1u64 } else { 0u64 })
 
     nbt_write_header_ascii(xb_nbt.TAG_LIST, "sections", mut raw)
-    raw.push_byte(xb_nbt.TAG_COMPOUND)
+    raw.push_byte(if sec_total == 0 { xb_nbt.TAG_END } else { xb_nbt.TAG_COMPOUND })
     raw.push_u32_be(sec_total.to_u32())
 
     if has_below {
@@ -1381,13 +1569,15 @@ pub fn encode_save_chunk_bytes(
 
     let bes = entry.block_entities.view_of()
     nbt_write_header_ascii(xb_nbt.TAG_LIST, "block_entities", mut raw)
-    raw.push_byte(xb_nbt.TAG_COMPOUND)
+    raw.push_byte(if bes.is_empty() { xb_nbt.TAG_END } else { xb_nbt.TAG_COMPOUND })
     raw.push_u32_be(bes.len().to_u32())
     if !bes.is_empty() {
         let be_buf = std.bytes.Bytes.with_capacity(256)
         for i in 0..bes.len() {
             let be = xb_nbt.clone_compound(bes[i])
-            be.put_bool("keepPacked", false)
+            if !be.contains("keepPacked") {
+                be.put_bool("keepPacked", false)
+            }
             if !be.contains("components") {
                 be.put_compound("components", xb_nbt.NbtCompound.new())
             }
@@ -1402,6 +1592,10 @@ pub fn encode_save_chunk_bytes(
             }
         }
     }
+
+    write_post_processing_direct(chunk, mut raw)
+    write_generated_ticks_direct("block_ticks", chunk.block_ticks.view_of(), mut raw)?
+    write_generated_ticks_direct("fluid_ticks", chunk.fluid_ticks.view_of(), mut raw)?
 
     raw.push_byte(xb_nbt.TAG_END)
     std.bytes.Bytes.into_vec(move raw)
@@ -1424,6 +1618,9 @@ priv fn is_known_chunk_root_key(key: str) -> bool {
         || key == "Heightmaps"
         || key == "sections"
         || key == "block_entities"
+        || key == "PostProcessing"
+        || key == "block_ticks"
+        || key == "fluid_ticks"
 }
 
 priv fn decode_block_states_palette(
@@ -1481,8 +1678,8 @@ priv fn decode_block_states_palette(
     let bits = if raw_bits < 4u8 { 4u8 } else { raw_bits }
     let data = i64_vec_to_u64_vec(raw_data.view_of())
     let expected_words = xb_math.packed_u64_len(bits.to_u32(), xb_world_core.BLOCK_SECTION_ENTRIES)
-    if data.len() < expected_words {
-        fail .InvalidSchema("block_states.data shorter than required packed word count")
+    if data.len() != expected_words {
+        fail .InvalidSchema("block_states.data length does not match required packed word count")
     }
 
     let non_empty_count: u16 = 0u16
@@ -1552,9 +1749,10 @@ priv fn decode_biomes_palette(
     let data = i64_vec_to_u64_vec(raw_data.view_of())
     // MC 26.4 stores one entry per block; older versions stored one per 4x4x4 quart.
     let quart_words = xb_math.packed_u64_len(bits.to_u32(), xb_world_core.BIOME_QUART_ENTRIES)
+    let wire_words = xb_math.packed_u64_len(bits.to_u32(), xb_world_core.BIOME_WIRE_ENTRIES)
     let is_quart = data.len() == quart_words
-    if !is_quart && data.len() < xb_math.packed_u64_len(bits.to_u32(), xb_world_core.BIOME_WIRE_ENTRIES) {
-        fail .InvalidSchema("biomes.data shorter than required packed word count")
+    if !is_quart && data.len() != wire_words {
+        fail .InvalidSchema("biomes.data length does not match required packed word count")
     }
     let dview = data.view_of()
     let b32 = bits.to_u32()
@@ -1572,6 +1770,22 @@ priv fn decode_biomes_palette(
         cells.push(ids[pid])
     }
     xb_world_core.BiomePalette.from_cells(cells.view_of())
+}
+
+priv fn push_post_processing(mut chunk: xb_world_core.ChunkColumn, section: u64, offset: u16) {
+    let nsec = chunk.sections.len()
+    if section >= nsec {
+        return
+    }
+    if chunk.post_processing.is_empty() {
+        chunk.post_processing = Vec.with_capacity(nsec)
+        for _ in 0..nsec {
+            chunk.post_processing.push([])
+        }
+    }
+    if section < chunk.post_processing.len() {
+        chunk.post_processing[section].push(offset)
+    }
 }
 
 /// Decodes a MC 26.4 chunk root NBT compound into a `LoadedChunkRecord`.
@@ -1603,7 +1817,7 @@ pub fn decode_chunk_nbt(
     let max_block_sec: i32 = min_section
     for i in 0..sections_list.len() {
         if sections_list.get_compound(i) is .Some(sec_comp) {
-            if sec_comp.contains("block_states") {
+            if sec_comp.contains("block_states") || sec_comp.contains("biomes") {
                 if sec_comp.get_byte("Y") is .Some(yb) {
                     let sy = yb.to_i32()
                     if sy >= min_section {
@@ -1678,15 +1892,23 @@ pub fn decode_chunk_nbt(
         fill_missing_sky_layers(mut light)
     }
 
-    // Restore Heightmaps when present with matching lengths, otherwise recompute.
+    // Restore modeled Heightmaps without overwriting them; keep unmodeled keys (e.g. *_WG) in extra_root.
     let restored_ws = false
+    let restored_of = false
     let restored_mb = false
     let restored_nl = false
+    let extra_hm = xb_nbt.NbtCompound.new()
     if root.get_compound("Heightmaps") is .Some(hmaps) {
         if hmaps.get_long_array("WORLD_SURFACE") is .Some(ws_i64) {
             if ws_i64.len() == chunk.world_surface.data.len() {
                 chunk.world_surface.data = i64_vec_to_u64_vec(ws_i64.view_of())
                 restored_ws = true
+            }
+        }
+        if hmaps.get_long_array("OCEAN_FLOOR") is .Some(of_i64) {
+            if of_i64.len() == chunk.ocean_floor.data.len() {
+                chunk.ocean_floor.data = i64_vec_to_u64_vec(of_i64.view_of())
+                restored_of = true
             }
         }
         if hmaps.get_long_array("MOTION_BLOCKING") is .Some(mb_i64) {
@@ -1701,9 +1923,18 @@ pub fn decode_chunk_nbt(
                 restored_nl = true
             }
         }
+        let hm_keys = hmaps.keys_view()
+        for i in 0..hm_keys.len() {
+            let hk = hm_keys[i]
+            if hk != "WORLD_SURFACE" && hk != "OCEAN_FLOOR" && hk != "MOTION_BLOCKING" && hk != "MOTION_BLOCKING_NO_LEAVES" {
+                if hmaps.get_cloned(hk) is .Some(hv) {
+                    extra_hm.insert(hk.clone(), move hv)
+                }
+            }
+        }
     }
-    if !restored_ws || !restored_mb || !restored_nl {
-        chunk.recompute_heightmaps()
+    if !restored_ws || !restored_of || !restored_mb || !restored_nl {
+        recompute_missing_heightmaps(mut chunk, blocks_reg, restored_ws, restored_of, restored_mb, restored_nl)
     }
 
     let block_entities: Vec<xb_nbt.NbtCompound> = Vec.new()
@@ -1715,7 +1946,30 @@ pub fn decode_chunk_nbt(
         }
     }
 
+    // Consume `PostProcessing` in place without cloning nested lists (matches Anvil/Rust:
+    // one short list per section; absent, empty, or invalid entries never allocate eagerly).
+    if root.get_view("PostProcessing") is .Some(xb_nbt.NbtTag.List(pp_lists)) {
+        for si in 0..pp_lists.len() {
+            if si >= section_count {
+                break
+            }
+            if pp_lists.get_view(si) is .Some(xb_nbt.NbtTag.List(offsets)) {
+                for oi in 0..offsets.len() {
+                    if offsets.get_view(oi) is .Some(xb_nbt.NbtTag.Short(p)) {
+                        push_post_processing(mut chunk, si, p.to_u16())
+                    }
+                }
+            }
+        }
+    }
+
+    chunk.block_ticks = decode_generated_ticks_list(root, "block_ticks")
+    chunk.fluid_ticks = decode_generated_ticks_list(root, "fluid_ticks")
+
     let extra_root = xb_nbt.NbtCompound.new()
+    if !extra_hm.is_empty() {
+        extra_root.put_compound("Heightmaps", move extra_hm)
+    }
     let keys = root.keys_view()
     for i in 0..keys.len() {
         let k = keys[i]

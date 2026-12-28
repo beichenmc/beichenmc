@@ -1,0 +1,348 @@
+/// Offline shortest-path leaf-distance settling and provably no-op `delay == 1`
+/// leaf tick pruning matching Rust `beichen-world/src/pregen.rs`.
+namespace xb_pregen
+
+/// Cached leaf tag, own `distance`, and `distance=1..=7` state mapping per
+/// encountered block state ID using only public `xb_blocks` APIs.
+pub struct LeafStateCache {
+    tag_kind: Map<u32, u8>,
+    own_dist: Map<u32, i32>,
+    dist_states: Map<u32, Vec<u32>>,
+}
+
+pub fn ls_cache_new() -> LeafStateCache {
+    LeafStateCache {
+        tag_kind: Map.new(),
+        own_dist: Map.new(),
+        dist_states: Map.new(),
+    }
+}
+
+/// Returns `true` when all 9 chunks in `pos ⊕ 1` are resident in `world`.
+pub fn ls_has_full_3x3(world: xb_world_core.WorldMap, pos: xb_math.ChunkPos) -> bool {
+    loop (dz: i32 = -1) {
+        if dz > 1 { break }
+        loop (dx: i32 = -1) {
+            if dx > 1 { break }
+            if !world.contains_chunk(xb_math.ChunkPos.new(pos.x + dx, pos.z + dz)) {
+                return false
+            }
+            continue(dx + 1)
+        }
+        continue(dz + 1)
+    }
+    true
+}
+
+/// Returns `true` when `chunk` has any `delay == 1` saved block tick targeting
+/// a leaf block (candidate for offline distance settling).
+pub fn ls_has_delay1_leaf_tick(chunk: xb_world_core.ChunkColumn) -> bool {
+    for i in 0u64..chunk.block_ticks.len() {
+        let t = chunk.block_ticks[i]
+        if t.delay == 1 && t.id.ends_with("_leaves") {
+            return true
+        }
+    }
+    false
+}
+
+/// Parses `"Block{name}[k=v,...]"` returning `(distance_opt, non_distance_props)`.
+priv fn ls_split_distance_prop(desc: str) -> (Option<i32>, str) {
+    let open = desc.find("[") catch { NotFound => return (.None, "") }
+    let close = desc.find_from("]", open + 1u64) catch { NotFound => return (.None, "") }
+    let inner = desc[open + 1u64..close].clone()
+    let parts = inner.split(",")
+    let dist_opt: Option<i32> = .None
+    let rest = ""
+    let first = true
+    for i in 0u64..parts.len() {
+        let part = parts[i]
+        if part.starts_with("distance=") {
+            let val_s = part[9u64..part.len()]
+            let parsed: Option<i64> = try { Option.Some(std.num.parse_i64(val_s)?) } catch {
+                std.Malformed { .. } | std.Overflow { .. } => Option.None,
+            }
+            if parsed is .Some(dv) {
+                dist_opt = .Some(dv.to_i32())
+            }
+        } else {
+            if !first {
+                rest.push(",")
+            }
+            rest.push(part)
+            first = false
+        }
+    }
+    (dist_opt, rest)
+}
+
+/// Tag classification matching Rust `leaf_tag_lut`:
+/// `0 = other`, `1 = #minecraft:prevents_nearby_leaf_decay`, `2 = #minecraft:leaves`.
+pub fn ls_tag_kind(facts: xb_blocks.ObuFacts, mut cache: LeafStateCache, state: u32) -> u8 {
+    if cache.tag_kind.lookup(state) is .Some(k) {
+        return k
+    }
+    let k: u8 = if xb_blocks.obu_state_has_tag(facts, state, xb_blocks.OBU_TAG_PREVENTS_NEARBY_LEAF_DECAY) {
+        1u8
+    } else if xb_blocks.obu_state_has_tag(facts, state, xb_blocks.OBU_TAG_LEAVES) {
+        2u8
+    } else {
+        0u8
+    }
+    cache.tag_kind.insert(state, k)
+    k
+}
+
+/// Returns the state's own `distance` property (`1..=7`), or `7` if absent.
+pub fn ls_own_distance(facts: xb_blocks.ObuFacts, mut cache: LeafStateCache, state: u32) -> i32 {
+    if cache.own_dist.lookup(state) is .Some(d) {
+        return d
+    }
+    let desc = xb_blocks.obu_describe_ours(facts, state)
+    let (dist_opt, _) = ls_split_distance_prop(desc)
+    let d = match dist_opt {
+        .Some(v) => v,
+        .None => 7,
+    }
+    cache.own_dist.insert(state, d)
+    d
+}
+
+/// Maps a leaf state to `distance=dist` (`1..=7`), preserving all other properties.
+pub fn ls_leaf_state_with_distance(
+    facts: xb_blocks.ObuFacts,
+    mut cache: LeafStateCache,
+    state: u32,
+    dist: i32,
+) -> u32 {
+    let clamped = if dist < 1 { 1 } else if dist > 7 { 7 } else { dist }
+    let idx = (clamped - 1).to_u64()
+    if cache.dist_states.get_view(state) is .Some(table) {
+        return table[idx]
+    }
+    let table: Vec<u32> = Vec.filled(7u64, state)
+    let name = xb_blocks.obu_state_name(facts, state)
+    let desc = xb_blocks.obu_describe_ours(facts, state)
+    let (own_opt, target_rest) = ls_split_distance_prop(desc)
+    if own_opt is .Some(own_d) {
+        cache.own_dist.insert(state, own_d)
+        let lo = state
+        let back = 0u32
+        while lo > 0u32 && back < 64u32 {
+            if xb_blocks.obu_state_name(facts, lo - 1u32) == name {
+                lo -= 1u32
+                back += 1u32
+            } else {
+                break
+            }
+        }
+        let sid = lo
+        let steps = 0u32
+        while steps < 128u32 {
+            if xb_blocks.obu_state_name(facts, sid) != name {
+                break
+            }
+            let sdesc = xb_blocks.obu_describe_ours(facts, sid)
+            let (sd_opt, srest) = ls_split_distance_prop(sdesc)
+            if srest == target_rest {
+                if sd_opt is .Some(sd) {
+                    if sd >= 1 && sd <= 7 {
+                        table[(sd - 1).to_u64()] = sid
+                    }
+                }
+            }
+            sid += 1u32
+            steps += 1u32
+        }
+    }
+    let out = table[idx]
+    cache.dist_states.insert(state, move table)
+    out
+}
+
+priv fn ls_mark_visited(mut visited: Vec<u64>, rx: i32, ry: i32, rz: i32) -> bool {
+    if rx < 0 || rx > 12 || ry < 0 || ry > 12 || rz < 0 || rz > 12 {
+        return false
+    }
+    let idx = (ry * 13 + rz) * 13 + rx
+    let word = (idx >> 6).to_u64()
+    let mask = 1u64 << (idx & 63).to_u32()
+    if (visited[word] & mask) != 0u64 {
+        return false
+    }
+    visited[word] = visited[word] | mask
+    true
+}
+
+/// Purely local, order-independent shortest-path distance (`1..=7`) from `origin`
+/// through `#minecraft:leaves` blocks to the nearest `#minecraft:prevents_nearby_leaf_decay`
+/// block (logs), bounded to Manhattan radius `<= 6` (< 1 chunk = 16 blocks).
+/// Matches Rust `pregen.rs::exact_leaf_distance`.
+pub fn ls_exact_leaf_distance(
+    world: xb_world_core.WorldMap,
+    facts: xb_blocks.ObuFacts,
+    mut cache: LeafStateCache,
+    origin: xb_math.BlockPos,
+) -> i32 {
+    let dxs: [i32; 6] = [1, -1, 0, 0, 0, 0]
+    let dys: [i32; 6] = [0, 0, 1, -1, 0, 0]
+    let dzs: [i32; 6] = [0, 0, 0, 0, 1, -1]
+
+    // Fast path (depth 1): check the 6 immediate face neighbors before allocating BFS state.
+    let d1_x: Vec<i32> = Vec.with_capacity(6u64)
+    let d1_y: Vec<i32> = Vec.with_capacity(6u64)
+    let d1_z: Vec<i32> = Vec.with_capacity(6u64)
+    for dir in 0u64..6u64 {
+        let nb = xb_math.BlockPos.new(origin.x + dxs[dir], origin.y + dys[dir], origin.z + dzs[dir])
+        let tag = ls_tag_kind(facts, mut cache, world.get_block(nb))
+        if tag == 1u8 {
+            return 1
+        }
+        if tag == 2u8 {
+            d1_x.push(dxs[dir] + 6)
+            d1_y.push(dys[dir] + 6)
+            d1_z.push(dzs[dir] + 6)
+        }
+    }
+    if d1_x.is_empty() {
+        return 7
+    }
+
+    let visited: Vec<u64> = Vec.filled(35u64, 0u64)
+    let _ = ls_mark_visited(mut visited, 6, 6, 6)
+    let q_x: Vec<i32> = Vec.with_capacity(64u64)
+    let q_y: Vec<i32> = Vec.with_capacity(64u64)
+    let q_z: Vec<i32> = Vec.with_capacity(64u64)
+    let q_d: Vec<i32> = Vec.with_capacity(64u64)
+    for i in 0u64..d1_x.len() {
+        let _ = ls_mark_visited(mut visited, d1_x[i], d1_y[i], d1_z[i])
+        q_x.push(d1_x[i])
+        q_y.push(d1_y[i])
+        q_z.push(d1_z[i])
+        q_d.push(1)
+    }
+
+    let ox = origin.x - 6
+    let oy = origin.y - 6
+    let oz = origin.z - 6
+    let head = 0u64
+    while head < q_x.len() {
+        let rxi = q_x[head]
+        let ryi = q_y[head]
+        let rzi = q_z[head]
+        let next_dist = q_d[head] + 1
+        head += 1u64
+        for dir in 0u64..6u64 {
+            let nx = rxi + dxs[dir]
+            let ny = ryi + dys[dir]
+            let nz = rzi + dzs[dir]
+            if !ls_mark_visited(mut visited, nx, ny, nz) {
+                continue
+            }
+            let nb = xb_math.BlockPos.new(ox + nx, oy + ny, oz + nz)
+            let tag = ls_tag_kind(facts, mut cache, world.get_block(nb))
+            if tag == 1u8 {
+                return next_dist
+            }
+            if next_dist < 6 && tag == 2u8 {
+                q_x.push(nx)
+                q_y.push(ny)
+                q_z.push(nz)
+                q_d.push(next_dist)
+            }
+        }
+    }
+    7
+}
+
+/// Returns `true` when `tick` is a provably no-op `delay == 1` leaf-distance tick:
+/// the live block at `tick.pos` is that exact leaf block, all 6 orthogonal face
+/// neighbors are resident in `world`, and `LeavesBlock.updateDistance` already
+/// agrees with the stored state (`leaf_distance == state`).
+/// Matches Rust `pregen.rs::is_noop_leaf_tick_cached`.
+pub fn ls_is_noop_leaf_tick(
+    world: xb_world_core.WorldMap,
+    facts: xb_blocks.ObuFacts,
+    mut cache: LeafStateCache,
+    tick: xb_world_core.GeneratedTick,
+) -> bool {
+    if tick.delay != 1 {
+        return false
+    }
+    let pos = xb_math.BlockPos.new(tick.x, tick.y, tick.z)
+    let state = world.get_block(pos)
+    if ls_tag_kind(facts, mut cache, state) != 2u8 {
+        return false
+    }
+    if xb_blocks.obu_state_name(facts, state) != tick.id {
+        return false
+    }
+    let cx = pos.x >> 4
+    let cz = pos.z >> 4
+    let lx = pos.x & 15
+    let lz = pos.z & 15
+    if lx == 0 && !world.contains_chunk(xb_math.ChunkPos.new(cx - 1, cz)) {
+        return false
+    }
+    if lx == 15 && !world.contains_chunk(xb_math.ChunkPos.new(cx + 1, cz)) {
+        return false
+    }
+    if lz == 0 && !world.contains_chunk(xb_math.ChunkPos.new(cx, cz - 1)) {
+        return false
+    }
+    if lz == 15 && !world.contains_chunk(xb_math.ChunkPos.new(cx, cz + 1)) {
+        return false
+    }
+    let dxs: [i32; 6] = [1, -1, 0, 0, 0, 0]
+    let dys: [i32; 6] = [0, 0, 1, -1, 0, 0]
+    let dzs: [i32; 6] = [0, 0, 0, 0, 1, -1]
+    let best = 7
+    for dir in 0u64..6u64 {
+        let nb = xb_math.BlockPos.new(pos.x + dxs[dir], pos.y + dys[dir], pos.z + dzs[dir])
+        let nst = world.get_block(nb)
+        let ntag = ls_tag_kind(facts, mut cache, nst)
+        let nd = if ntag == 1u8 {
+            0
+        } else if ntag == 2u8 {
+            ls_own_distance(facts, mut cache, nst)
+        } else {
+            7
+        }
+        let cand = if nd + 1 < 7 { nd + 1 } else { 7 }
+        if cand < best {
+            best = cand
+        }
+        if best == 1 {
+            break
+        }
+    }
+    ls_leaf_state_with_distance(facts, mut cache, state, best) == state
+}
+
+/// Resolves the canonical fluid ID (`"minecraft:water"` / `"minecraft:lava"`)
+/// from the final block state after decoration, matching Rust
+/// `chunkgen.rs::proto_to_chunk`. Returns `.None` if no fluid remains.
+pub fn ls_resolve_final_fluid_id(facts: xb_blocks.ObuFacts, state: u32) -> Option<str> {
+    if !xb_blocks.obu_has_fluid_state(facts, state) {
+        return .None
+    }
+    let name = xb_blocks.obu_state_name(facts, state)
+    if name == "minecraft:water" || name == "minecraft:flowing_water" {
+        return .Some("minecraft:water")
+    }
+    if name == "minecraft:lava" || name == "minecraft:flowing_lava" {
+        return .Some("minecraft:lava")
+    }
+    if name == "minecraft:seagrass"
+        || name == "minecraft:tall_seagrass"
+        || name == "minecraft:kelp"
+        || name == "minecraft:kelp_plant"
+        || name == "minecraft:bubble_column" {
+        return .Some("minecraft:water")
+    }
+    let desc = xb_blocks.obu_describe_ours(facts, state)
+    if desc.contains("waterlogged=true") {
+        return .Some("minecraft:water")
+    }
+    .None
+}

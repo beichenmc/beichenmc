@@ -24,6 +24,34 @@ pub struct ExtraPack {
     pub is_builtin: bool,
 }
 
+/// Authorized click-action binding recorded when an inline dialog is shown.
+pub struct HotDialogActionBinding {
+    pub action_id: str,
+    pub owner: str,
+    pub is_dynamic: bool,
+    pub static_payload: str,
+    pub allowed_keys: Set<str>,
+}
+
+/// Active inline dialog session tracked per online player connection.
+pub struct HotDialogSession {
+    pub owner: str,
+    pub actions: Map<str, HotDialogActionBinding>,
+    pub input_keys: Set<str>,
+    pub after_action: u8,
+    pub seq: u64,
+}
+
+/// Per-player `CombatTracker` window state (matches Rust `CombatTracker` enter/end edges).
+@derive(Copy)
+pub struct CombatWindow {
+    pub in_combat: bool,
+    pub combat_start_tick: u64,
+    pub last_damage_tick: u64,
+    pub last_player: i32,
+    pub last_player_tick: u64,
+}
+
 /// Extra command state: save toggle, idle timeout, default gamemode, spawn angle
 /// and per-connection idle activity timestamps.
 pub struct ExtraState {
@@ -33,6 +61,8 @@ pub struct ExtraState {
     pub default_gamemode: u8,
     pub spawn_angle: f32,
     pub last_action_ms: Map<u64, i64>,
+    /// Per-connection victim combat-window state for `PLAY_CB_PLAYER_COMBAT_ENTER`/`END`.
+    pub combat_windows: Map<u64, CombatWindow>,
     /// Objectives/holders whose `/trigger` score is unlocked (`scoreboard players enable`).
     pub trigger_open: Map<str, bool>,
     /// Defaults for new named random sequences (`RandomSequences`).
@@ -58,6 +88,8 @@ pub struct ExtraState {
     pub func_value: i32,
     pub func_failed: bool,
     pub func_returned: bool,
+    /// Active plugin-shown dialog sessions keyed by connection raw id.
+    pub dialog_sessions: Map<u64, HotDialogSession>,
 }
 
 pub fn ExtraState.new() -> ExtraState {
@@ -68,6 +100,7 @@ pub fn ExtraState.new() -> ExtraState {
         default_gamemode: 0u8,
         spawn_angle: 0.0f32,
         last_action_ms: Map.new(),
+        combat_windows: Map.new(),
         trigger_open: Map.new(),
         rand_salt: 0,
         rand_inc_world: true,
@@ -86,6 +119,7 @@ pub fn ExtraState.new() -> ExtraState {
         func_value: 0,
         func_failed: false,
         func_returned: false,
+        dialog_sessions: Map.new(),
     }
 }
 
@@ -556,16 +590,7 @@ pub fn extra_default_gamemode(srv: ServerState) -> xb_player.GameMode {
 }
 
 pub fn extra_session_op_level(srv: ServerState, uuid: xb_proto.Uuid, name: str) -> u8 {
-    let key = ac_uuid_norm(uuid.to_dashed_str())
-    let lvl = ac_op_level_for(srv, key, name)
-    if lvl > 0u8 {
-        return lvl
-    }
-    if srv.ops.contains(name) || srv.ops.contains(uuid.to_dashed_str()) {
-        4u8
-    } else {
-        0u8
-    }
+    op_session_level_for(srv, uuid, name)
 }
 
 /// Records the wall-clock time of a packet from `conn_raw` for the idle timeout.
@@ -726,6 +751,86 @@ priv fn extra_send_title(
     }
 }
 
+/// Rewrites JSON's escaped solidus (`\/`) inside quoted strings to a bare `/`
+/// so valid JSON text components also parse as SNBT (which rejects `\/`).
+priv fn extra_tellraw_json_normalize(s: str) -> str {
+    if !s.contains("\\/") {
+        return s.clone()
+    }
+    let n = s.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let quote: u8 = 0u8
+    let escaped = false
+    for i in 0..n {
+        let b = s.byte(i)
+        if quote == 0u8 {
+            if b == 34u8 || b == 39u8 {
+                quote = b
+            }
+            out.push_byte(b)
+            continue
+        }
+        if escaped {
+            if b == 47u8 {
+                out.push_byte(b)
+            } else {
+                out.push_byte(92u8)
+                out.push_byte(b)
+            }
+            escaped = false
+            continue
+        }
+        if b == 92u8 {
+            escaped = true
+            continue
+        }
+        if b == quote {
+            quote = 0u8
+        }
+        out.push_byte(b)
+    }
+    if escaped {
+        out.push_byte(92u8)
+    }
+    out.into_str_lossy()
+}
+
+/// Converts a raw `/tellraw` JSON/SNBT text component into NBT while preserving
+/// modern `click_event`/`hover_event` fields, arrays, `extra`, and arbitrary NBT.
+/// Invalid or non-component text stays literal.
+priv fn extra_tellraw_component_nbt(raw: str) -> xb_nbt.NbtTag {
+    let s = raw.trim()
+    if !s.is_empty() {
+        let first = s.byte(0u64)
+        if first == 123u8 || first == 91u8 || first == 34u8 || first == 39u8 {
+            let parsed: Option<xb_nbt.NbtTag> = try {
+                .Some(xb_nbt.parse_snbt(s)?)
+            } catch {
+                err => {
+                    let _ = err
+                    .None
+                }
+            }
+            if parsed is .Some(tag) {
+                return xb_proto.compact_text_component(tag)
+            }
+            let normalized = extra_tellraw_json_normalize(s)
+            let retry: Option<xb_nbt.NbtTag> = try {
+                .Some(xb_nbt.parse_snbt(normalized)?)
+            } catch {
+                err => {
+                    let _ = err
+                    .None
+                }
+            }
+            if retry is .Some(tag) {
+                return xb_proto.compact_text_component(tag)
+            }
+        }
+    }
+    .String(raw.clone())
+}
+
 /// Sends an arbitrary text component (JSON/SNBT or plain string) as a
 /// `SystemChat` packet, preserving its formatting tree.
 priv fn extra_send_json_chat(
@@ -736,7 +841,7 @@ priv fn extra_send_json_chat(
 ) needs { xb_net.NetTransport } {
     srv.writer.clear()
     let ok = try {
-        srv.writer.write_nbt_network_tag(xb_proto.cb_text_nbt(text))?
+        srv.writer.write_nbt_network_tag(extra_tellraw_component_nbt(text))?
         true
     } catch {
         err => {
@@ -899,85 +1004,108 @@ priv fn extra_teleport_session(
     let _ = send_packet_from_writer(mut srv, s.conn_id, xb_proto.PLAY_CB_PLAYER_POSITION)
 }
 
-/// Sends `InitializeBorder` (id 45) with the current world-border state.
+/// Sends `InitializeBorder` (id 45) with the receiving player's level border state,
+/// preserving active interpolation, timing, and warning fields.
 pub fn wb_send_initialize(mut srv: ServerState, conn_id: xb_net.ConnId) needs { xb_net.NetTransport } {
-    let wb = srv.stage7.world_border
+    let dim = stage10_player_dim(srv.stage10, conn_id.raw)
+    let wb = wb_for_dim(srv, dim)
+    let cur = wb.current_size(srv.tick)
+    let remaining = wb_remaining_lerp_ticks(wb, srv.tick)
+    let new_size = if remaining > 0u64 { wb.target_size } else { cur }
+    let lerp_time = wb_lerp_wire_ticks(remaining)
     srv.writer.clear()
     xb_proto.InitializeBorderCb {
         new_center_x: wb.center_x,
         new_center_z: wb.center_z,
-        old_size: wb.size,
-        new_size: wb.size,
-        lerp_time: 0i64,
+        old_size: cur,
+        new_size,
+        lerp_time,
         new_absolute_max_size: 29999984,
         warning_blocks: wb.warning_blocks,
-        warning_time: wb.warning_time.wrapping_mul(20i32),
+        warning_time: wb.warning_time,
     }.encode(mut srv.writer)
     let _ = send_packet_from_writer(mut srv, conn_id, xb_proto.PLAY_CB_INITIALIZE_BORDER)
 }
 
-/// Broadcasts the world-border delta packets after a `/worldborder` edit.
+/// Broadcasts Overworld world-border delta packets for legacy command callers until
+/// `commands_world_ops` migrates each call site to `wb_broadcast_dim`.
 /// `kind`: 0 size/lerp, 1 center, 2 warning distance, 3 warning time.
 pub fn wb_broadcast_sync(mut srv: ServerState, kind: i32) needs { xb_net.NetTransport } {
-    let wb = srv.stage7.world_border
-    let conns = snapshot_play_conns(srv)
-    for i in 0..conns.len() {
-        srv.writer.clear()
-        if kind == 0 {
-            let cur = wb.current_size(srv.tick)
-            let remaining = if wb.lerp_duration_ticks > srv.tick.saturating_sub(wb.lerp_start_tick) {
-                wb.lerp_duration_ticks - srv.tick.saturating_sub(wb.lerp_start_tick)
-            } else {
-                0u64
-            }
-            if remaining > 0u64 {
-                xb_proto.SetBorderLerpSizeCb {
-                    old_size: cur,
-                    new_size: wb.target_size,
-                    lerp_time: remaining.cast_signed(),
-                }.encode(mut srv.writer)
-                let _ = send_packet_from_writer(mut srv, xb_net.ConnId { raw: conns[i] }, xb_proto.PLAY_CB_SET_BORDER_LERP_SIZE)
-            } else {
-                xb_proto.SetBorderSizeCb { size: wb.size }.encode(mut srv.writer)
-                let _ = send_packet_from_writer(mut srv, xb_net.ConnId { raw: conns[i] }, xb_proto.PLAY_CB_SET_BORDER_SIZE)
-            }
-        } else if kind == 1 {
-            xb_proto.SetBorderCenterCb { new_center_x: wb.center_x, new_center_z: wb.center_z }.encode(mut srv.writer)
-            let _ = send_packet_from_writer(mut srv, xb_net.ConnId { raw: conns[i] }, xb_proto.PLAY_CB_SET_BORDER_CENTER)
-        } else if kind == 2 {
-            xb_proto.SetBorderWarningDistanceCb { warning_blocks: wb.warning_blocks }.encode(mut srv.writer)
-            let _ = send_packet_from_writer(mut srv, xb_net.ConnId { raw: conns[i] }, xb_proto.PLAY_CB_SET_BORDER_WARNING_DISTANCE)
-        } else if kind == 3 {
-            xb_proto.SetBorderWarningDelayCb { warning_delay: wb.warning_time.wrapping_mul(20i32) }.encode(mut srv.writer)
-            let _ = send_packet_from_writer(mut srv, xb_net.ConnId { raw: conns[i] }, xb_proto.PLAY_CB_SET_BORDER_WARNING_DELAY)
-        }
-    }
+    wb_broadcast_dim(mut srv, .Overworld, kind)
 }
 
-/// Sends `PlayerCombatEnter` (id 69) when a hit starts a new combat window.
-pub fn combat_send_enter_if_started(
+/// Sends `PlayerCombatEnter` (id 69) once when real nonzero damage from another entity
+/// starts a new victim combat window (matching Rust `CombatTracker.recordDamage`).
+pub fn combat_send_enter_if_victim_hit(
     mut srv: ServerState,
     conn_id: xb_net.ConnId,
     s: Session,
+    health_dmg: f32,
+    cause_eid: i32,
 ) needs { xb_net.NetTransport } {
-    if s.ticks_since_attack >= 100u32 {
+    if health_dmg <= 0.0f32 {
+        return
+    }
+    let at_tick = srv.tick
+    let alive = !s.vitals.dead && s.vitals.health > 0.0f32
+    let w = srv.extra.combat_windows.remove(conn_id.raw) ?? CombatWindow {
+        in_combat: false,
+        combat_start_tick: 0u64,
+        last_damage_tick: 0u64,
+        last_player: -1,
+        last_player_tick: 0u64,
+    }
+    if w.in_combat && (!alive || at_tick > w.last_damage_tick + 300u64) {
+        let dur = if at_tick >= w.combat_start_tick {
+            (at_tick - w.combat_start_tick).to_i32()
+        } else {
+            0
+        }
+        srv.writer.clear()
+        xb_proto.PlayerCombatEndCb { duration_ticks: dur }.encode(mut srv.writer)
+        let _ = send_packet_from_writer(mut srv, conn_id, xb_proto.PLAY_CB_PLAYER_COMBAT_END)
+        w.in_combat = false
+    }
+    w.last_damage_tick = at_tick
+    if cause_eid >= 0 && cause_eid != s.entity_id && srv.entity_to_conn.contains(cause_eid) {
+        w.last_player = cause_eid
+        w.last_player_tick = at_tick
+    }
+    if !w.in_combat && alive && cause_eid >= 0 && cause_eid != s.entity_id {
+        w.in_combat = true
+        w.combat_start_tick = at_tick
         srv.writer.clear()
         xb_proto.encode_cb_combat_enter(mut srv.writer)
         let _ = send_packet_from_writer(mut srv, conn_id, xb_proto.PLAY_CB_PLAYER_COMBAT_ENTER)
     }
+    srv.extra.combat_windows.insert(conn_id.raw, move w)
 }
 
-/// Sends `PlayerCombatEnd` (id 68) when the 100-tick window expires.
+/// Sends `PlayerCombatEnd` (id 68) when a victim's `CombatTracker` window expires
+/// (checked every 20 ticks, matching Rust `tick_combat` / `recheck_status`).
 pub fn combat_send_end_if_due(
     mut srv: ServerState,
     conn_id: xb_net.ConnId,
     s: Session,
 ) needs { xb_net.NetTransport } {
-    if s.ticks_since_attack == 100u32 {
-        srv.writer.clear()
-        xb_proto.PlayerCombatEndCb { duration_ticks: 100 }.encode(mut srv.writer)
-        let _ = send_packet_from_writer(mut srv, conn_id, xb_proto.PLAY_CB_PLAYER_COMBAT_END)
+    let at_tick = srv.tick
+    if at_tick % 20u64 != 0u64 {
+        return
     }
+    let alive = !s.vitals.dead && s.vitals.health > 0.0f32
+    let .Some(w) = srv.extra.combat_windows.remove(conn_id.raw) else { return }
+    if w.in_combat && (!alive || at_tick > w.last_damage_tick + 300u64) {
+        let dur = if at_tick >= w.combat_start_tick {
+            (at_tick - w.combat_start_tick).to_i32()
+        } else {
+            0
+        }
+        srv.writer.clear()
+        xb_proto.PlayerCombatEndCb { duration_ticks: dur }.encode(mut srv.writer)
+        let _ = send_packet_from_writer(mut srv, conn_id, xb_proto.PLAY_CB_PLAYER_COMBAT_END)
+        w.in_combat = false
+    }
+    srv.extra.combat_windows.insert(conn_id.raw, move w)
 }
 
 /// Formats a floating-point number the way vanilla's `java_float`/`java_double`
@@ -1205,6 +1333,7 @@ pub fn extra_on_world_open(mut srv: ServerState) needs { std.sys.Fs } {
 
 pub fn extra_refresh_packs(mut srv: ServerState, enable_discovered: bool) needs { std.sys.Fs } {
     let root = extra_world_datapacks_dir(srv)
+    let saved: Option<Set<str>> = if enable_discovered { pack_world_selection(srv) } else { .None }
     let packs: Vec<ExtraPack> = Vec.new()
     let van_en = srv.extra.pack_enabled.contains("vanilla")
         && !srv.extra.pack_disabled.contains("vanilla")
@@ -1221,7 +1350,17 @@ pub fn extra_refresh_packs(mut srv: ServerState, enable_discovered: bool) needs 
                 .Dir => {
                     let id = "file/${entry.name}"
                     let path = std.path.join(root, entry.name)
-                    let en = if srv.extra.pack_disabled.contains(id.clone()) {
+                    let en = if saved is .Some(selection) {
+                        if selection.contains(id.clone()) {
+                            let _ = srv.extra.pack_disabled.remove(id.clone())
+                            let _ = srv.extra.pack_enabled.insert(id.clone())
+                            true
+                        } else {
+                            let _ = srv.extra.pack_enabled.remove(id.clone())
+                            let _ = srv.extra.pack_disabled.insert(id.clone())
+                            false
+                        }
+                    } else if srv.extra.pack_disabled.contains(id.clone()) {
                         false
                     } else if srv.extra.pack_enabled.contains(id.clone()) {
                         true
@@ -1517,6 +1656,9 @@ priv fn extra_exec_function(
         }
         let fid = fids[fi].clone()
         let body: Vec<str> = Vec.new()
+        if srv.admin_ops.debug_trace.is_some() {
+            admin_trace_record(mut srv, "[F]", fid)
+        }
         if srv.extra.funcs.get_view(fid) is .Some(lines) {
             for li in 0..lines.len() {
                 body.push(lines[li].clone())
@@ -1571,7 +1713,10 @@ priv fn extra_exec_function(
                 }
                 b.finish()
             }
-            let _ = execute_command_line(
+            if srv.admin_ops.debug_trace.is_some() {
+                admin_trace_record(mut srv, "[C]", line)
+            }
+            let (response, _) = execute_command_line(
                 mut srv,
                 xb_net.ConnId { raw: conn_raw },
                 player_name,
@@ -1584,6 +1729,11 @@ priv fn extra_exec_function(
                 is_console,
                 true,
             )
+            if srv.admin_ops.debug_trace.is_some() {
+                let failed = srv.extra.func_failed || exec_is_reply_failure(response)
+                let value = if srv.extra.func_returned { srv.extra.func_value } else if failed { 0i32 } else { 1i32 }
+                admin_trace_record(mut srv, if failed { "[E]" } else { "[R]" }, "$value")
+            }
         }
     }
     let failed = srv.extra.func_failed
@@ -2044,119 +2194,94 @@ priv fn extra_container_insert(
     used
 }
 
-/// Replaces one container slot with the first rolled drop; returns the accepted drop stack(s).
 priv fn extra_container_replace(
-    mut srv: ServerState,
-    bpos: xb_math.BlockPos,
-    bname: str,
-    slot: str,
-    drops: [xb_menu.ItemStack],
-) -> (bool, Vec<xb_menu.ItemStack>) {
-    let used: Vec<xb_menu.ItemStack> = Vec.new()
-    let first_idx: i64 = -1i64
-    for di in 0..drops.len() {
-        if !xb_menu.is_empty(drops[di]) {
-            first_idx = di.to_i64()
-            break
-        }
-    }
-    let new_stack = if first_idx >= 0i64 { xb_menu.clone_stack(drops[first_idx.to_u64()]) } else { xb_menu.ItemStack.empty() }
+    mut srv: ServerState, bpos: xb_math.BlockPos, bname: str,
+    start: u64, end: u64, drops: [xb_menu.ItemStack],
+) -> Option<LootWrites> {
     extra_ensure_container_be(mut srv, bpos, bname)
-    let owned_opt = srv.stage6.block_entities.remove(bpos)
-    let .Some(owned) = owned_opt else { return (false, used) }
-    let replaced = false
+    let .Some(owned) = srv.stage6.block_entities.remove(bpos) else { return .None }
+    let writes = LootWrites { count: 0, first: 0 }
+    let result = (false, false)
     match move owned {
         .Chest(c) => {
-            if s7_container_slot_index(slot, c.slots.len()) is .Some(idx) {
-                c.slots[idx] = xb_menu.clone_stack(new_stack)
-                replaced = true
-            }
+            result = loot_container_slots(mut srv, mut c.extra, mut c.slots, start, end, drops, mut writes)
             srv.stage6.block_entities.insert(bpos, xb_block_entities.BlockEntity.Chest(move c))
         },
         .Barrel(c) => {
-            if s7_container_slot_index(slot, c.slots.len()) is .Some(idx) {
-                c.slots[idx] = xb_menu.clone_stack(new_stack)
-                replaced = true
-            }
+            result = loot_container_slots(mut srv, mut c.extra, mut c.slots, start, end, drops, mut writes)
             srv.stage6.block_entities.insert(bpos, xb_block_entities.BlockEntity.Barrel(move c))
         },
         .ShulkerBox(c) => {
-            if s7_container_slot_index(slot, c.slots.len()) is .Some(idx) {
-                c.slots[idx] = xb_menu.clone_stack(new_stack)
-                replaced = true
-            }
+            result = loot_container_slots(mut srv, mut c.extra, mut c.slots, start, end, drops, mut writes)
             srv.stage6.block_entities.insert(bpos, xb_block_entities.BlockEntity.ShulkerBox(move c))
         },
         .Hopper(h) => {
-            if s7_container_slot_index(slot, h.slots.len()) is .Some(idx) {
-                h.slots[idx] = xb_menu.clone_stack(new_stack)
-                replaced = true
-            }
+            result = loot_container_slots(mut srv, mut h.extra, mut h.slots, start, end, drops, mut writes)
             srv.stage6.block_entities.insert(bpos, xb_block_entities.BlockEntity.Hopper(move h))
         },
         .Furnace(f) => {
-            if s7_container_slot_index(slot, 3u64) is .Some(idx) {
-                if idx == 0u64 {
-                    xb_block_entities.furnace_set_input(mut f, mut xb_menu.clone_stack(new_stack))
-                } else if idx == 1u64 {
-                    f.fuel = xb_menu.clone_stack(new_stack)
+            let changed = false
+            for id in start..std.num.min(end, 2u64) {
+                let i = id - start
+                let st = loot_drop(drops, i)
+                if id == 0 {
+                    if !ip_stacks_equal(f.input, st) {
+                        xb_block_entities.furnace_set_input(mut f, mut st)
+                        changed = true
+                    }
                 } else {
-                    f.output = xb_menu.clone_stack(new_stack)
+                    if xb_menu.lookup_fuel_burn_time(srv.recipes, st.item_id) == 0
+                        && (item_name_by_id(srv, st.item_id) != "minecraft:bucket" || item_name_by_id(srv, f.fuel.item_id) == "minecraft:bucket") {
+                        continue
+                    }
+                    if loot_put(mut f.fuel, move st) { changed = true }
                 }
-                replaced = true
+                loot_accept(mut writes, i)
             }
+            result = (start < 3, changed)
             srv.stage6.block_entities.insert(bpos, xb_block_entities.BlockEntity.Furnace(move f))
         },
         .BrewingStand(bs) => {
-            if s7_container_slot_index(slot, 5u64) is .Some(idx) {
-                if idx < 3u64 {
-                    while bs.bottles.len() <= idx {
-                        bs.bottles.push(xb_menu.ItemStack.empty())
-                    }
-                    bs.bottles[idx] = xb_menu.clone_stack(new_stack)
-                    replaced = true
-                } else if idx == 3u64 {
-                    bs.ingredient = xb_menu.clone_stack(new_stack)
-                    replaced = true
-                } else if idx == 4u64 {
-                    bs.blaze_powder = xb_menu.clone_stack(new_stack)
-                    replaced = true
+            let changed = false
+            for id in start..std.num.min(end, 5u64) {
+                let i = id - start
+                let st = loot_drop(drops, i)
+                if id < 3 {
+                    let name = item_name_by_id(srv, st.item_id)
+                    if name != "minecraft:potion" && name != "minecraft:splash_potion"
+                        && name != "minecraft:lingering_potion" && name != "minecraft:glass_bottle" { continue }
+                    if !xb_menu.is_empty(bs.bottles[id]) { continue }
+                    bs.bottles[id] = move st
+                    changed = true
+                } else if id == 3 {
+                    if !xb_menu.is_brewing_ingredient(srv.recipes, st.item_id) { continue }
+                    if loot_put(mut bs.ingredient, move st) { changed = true }
+                } else {
+                    if !xb_menu.brewing_fuel_may_place(st, srv.stage6.block_entities.blaze_powder_id) { continue }
+                    if loot_put(mut bs.blaze_powder, move st) { changed = true }
                 }
+                loot_accept(mut writes, i)
             }
+            result = (start < 5, changed)
             srv.stage6.block_entities.insert(bpos, xb_block_entities.BlockEntity.BrewingStand(move bs))
         },
         .Dispenser(d) => {
-            if s7_container_slot_index(slot, d.slots.len()) is .Some(idx) {
-                d.slots[idx] = xb_menu.clone_stack(new_stack)
-                replaced = true
-            }
+            result = loot_container_slots(mut srv, mut d.extra, mut d.slots, start, end, drops, mut writes)
             srv.stage6.block_entities.insert(bpos, xb_block_entities.BlockEntity.Dispenser(move d))
         },
         .Dropper(d) => {
-            if s7_container_slot_index(slot, d.slots.len()) is .Some(idx) {
-                d.slots[idx] = xb_menu.clone_stack(new_stack)
-                replaced = true
-            }
+            result = loot_container_slots(mut srv, mut d.extra, mut d.slots, start, end, drops, mut writes)
             srv.stage6.block_entities.insert(bpos, xb_block_entities.BlockEntity.Dropper(move d))
         },
         .Crafter(c) => {
-            if s7_container_slot_index(slot, c.slots.len()) is .Some(idx) {
-                c.slots[idx] = xb_menu.clone_stack(new_stack)
-                replaced = true
-            }
+            result = loot_container_slots(mut srv, mut c.extra, mut c.slots, start, end, drops, mut writes)
             srv.stage6.block_entities.insert(bpos, xb_block_entities.BlockEntity.Crafter(move c))
         },
-        other => {
-            srv.stage6.block_entities.insert(bpos, move other)
-        },
+        other => srv.stage6.block_entities.insert(bpos, move other),
     }
-    if replaced {
-        stage6_mark_chunk_dirty(mut srv, bpos.chunk_pos())
-        if first_idx >= 0i64 {
-            used.push(xb_menu.clone_stack(drops[first_idx.to_u64()]))
-        }
-    }
-    (replaced, used)
+    if !result.0 { return .None }
+    if result.1 { stage6_mark_chunk_dirty(mut srv, bpos.chunk_pos()) }
+    .Some(writes)
 }
 
 priv fn extra_time_pad3(n: i64) -> str {
@@ -2237,7 +2362,12 @@ priv fn extra_dialog_reorder_compound(c: xb_nbt.NbtCompound) -> xb_nbt.NbtCompou
     let order: [str] = [
         "title", "body", "inputs", "can_close_with_escape", "pause", "after_action",
         "exit_action", "columns", "button_width", "dialogs", "external_title", "contents",
-        "label", "width", "action", "tooltip", "items", "id", "payload", "type",
+        "label", "width", "action", "tooltip", "items", "id", "payload",
+        "actions", "yes", "no", "dialog", "additions", "template", "command", "url",
+        "value", "page", "key", "initial", "on_true", "on_false", "label_visible",
+        "max_length", "multiline", "max_lines", "height", "options", "display",
+        "label_format", "start", "end", "step", "item", "description",
+        "show_decorations", "show_tooltip", "count", "components", "type",
     ]
     for i in 0..order.len() {
         let k = order[i]
@@ -2261,202 +2391,6 @@ priv fn extra_dialog_reorder_compound(c: xb_nbt.NbtCompound) -> xb_nbt.NbtCompou
         }
     }
     out
-}
-
-/// Alias roots display `/<alias> -> <target>` and produce no `/help <alias>` lines.
-priv fn extra_help_alias_target(root: str) -> str {
-    if root == "tp" { return "teleport" }
-    if root == "xp" { return "experience" }
-    if root == "tm" { return "teammsg" }
-    if root == "tell" { return "msg" }
-    if root == "w" { return "msg" }
-    ""
-}
-
-/// One node's own usage text: literal name or `<arg>`.
-priv fn extra_help_node_text(node: view xb_commands.CommandNodeSpec) -> str {
-    if node.kind == xb_commands.CommandNodeKind.Argument {
-        "<${node.name}>"
-    } else {
-        node.name.clone()
-    }
-}
-
-/// Full usage starting at `node`: its text followed by its children's usage.
-priv fn extra_help_path(node: view xb_commands.CommandNodeSpec) -> str {
-    let head = extra_help_node_text(node)
-    let sub = extra_help_children_usage(node)
-    if sub.is_empty() {
-        head
-    } else {
-        "$head $sub"
-    }
-}
-
-/// Brigadier smart usage of a node's children: single child recurses, several
-/// children collapse to their usage texts joined with `|`, wrapped in `[...]`
-/// when the parent is executable and `(...)` otherwise.
-priv fn extra_help_children_usage(node: view xb_commands.CommandNodeSpec) -> str {
-    let n = node.children.len()
-    if n == 0u64 {
-        return ""
-    }
-    if n == 1u64 {
-        let .Some(child) = node.children.get_view(0u64) else { return "" }
-        let cu = extra_help_path(child)
-        if node.executable {
-            return "[$cu]"
-        }
-        return cu
-    }
-    let items: Vec<str> = Vec.with_capacity(n)
-    for i in 0..n {
-        if node.children.get_view(i) is .Some(c) {
-            items.push(extra_help_node_text(c))
-        }
-    }
-    let joined = std.text.join(items, "|")
-    if node.executable {
-        "[$joined]"
-    } else {
-        "($joined)"
-    }
-}
-
-/// One plain `/help` line for a root command.
-priv fn extra_help_root_line(node: view xb_commands.CommandNodeSpec) -> str {
-    let alias = extra_help_alias_target(node.name.clone())
-    if !alias.is_empty() {
-        return "/${node.name} -> $alias"
-    }
-    let sub = extra_help_children_usage(node)
-    if sub.is_empty() {
-        "/${node.name}"
-    } else {
-        "/${node.name} $sub"
-    }
-}
-
-/// Detailed `/help <root>` lines: one per child of the root, or the single
-/// recursive usage when the root has only one child.
-priv fn extra_help_detail_lines(root: view xb_commands.CommandNodeSpec) -> Vec<str> {
-    let out: Vec<str> = []
-    let n = root.children.len()
-    if n == 0u64 {
-        return out
-    }
-    if n == 1u64 {
-        let .Some(c) = root.children.get_view(0u64) else { return out }
-        let cu = extra_help_path(c)
-        if root.executable {
-            out.push("/${root.name} [$cu]")
-        } else {
-            out.push("/${root.name} $cu")
-        }
-        return out
-    }
-    for i in 0..n {
-        if root.children.get_view(i) is .Some(c) {
-            if c.kind == xb_commands.CommandNodeKind.Literal && c.children.is_empty()
-                && (c.name == "run") && (root.name == "execute" || root.name == "return") {
-                out.push("/${root.name} run ...")
-            } else {
-                out.push("/${root.name} ${extra_help_path(c)}")
-            }
-        }
-    }
-    out
-}
-
-/// Resolves `/help <root> <path...>` by walking the command tree.
-priv fn extra_help_walk(
-    node: view xb_commands.CommandNodeSpec,
-    path: str,
-    parts: Vec<str>,
-    idx: u64,
-) -> str {
-    if idx >= parts.len() {
-        let sub = extra_help_children_usage(node)
-        if sub.is_empty() {
-            return path.clone()
-        }
-        return "$path $sub"
-    }
-    let tok = parts[idx].trim().clone()
-    if tok.is_empty() {
-        return extra_help_walk(node, path, parts, idx + 1u64)
-    }
-    let low = xb_commands.ascii_lower_str(tok.clone())
-    let n = node.children.len()
-    for i in 0..n {
-        if node.children.get_view(i) is .Some(c) {
-            if c.kind == xb_commands.CommandNodeKind.Literal
-                && xb_commands.ascii_lower_str(c.name.clone()) == low {
-                return extra_help_walk(c, "$path ${c.name.clone()}", parts, idx + 1u64)
-            }
-        }
-    }
-    for i in 0..n {
-        if node.children.get_view(i) is .Some(c) {
-            if c.kind == xb_commands.CommandNodeKind.Argument {
-                return extra_help_walk(c, "$path $tok", parts, idx + 1u64)
-            }
-        }
-    }
-    "Unknown command or insufficient permissions"
-}
-
-/// Vanilla `/help [<command>]` reply text (lines separated by `\n`), rendered
-/// from the same command tree the client receives.
-pub fn extra_help_reply(arg: str, op_level: u8) -> str {
-    let tree = xb_commands.build_command_tree()
-    let trimmed = arg.trim()
-    let n = tree.children.len()
-    if trimmed.is_empty() {
-        let b = std.text.Builder.with_capacity(8192u64)
-        let count = 0u64
-        for i in 0..n {
-            if tree.children.get_view(i) is .Some(root) {
-                if xb_commands.command_root_level(root.name.clone()) > op_level {
-                    continue
-                }
-                if count > 0u64 {
-                    b.push_str("\n")
-                }
-                b.push_str(extra_help_root_line(root))
-                count += 1u64
-            }
-        }
-        return b.finish()
-    }
-    let parts = trimmed.split(" ")
-    let first = parts[0].trim().clone()
-    let low = xb_commands.ascii_lower_str(first)
-    for i in 0..n {
-        if tree.children.get_view(i) is .Some(root) {
-            if xb_commands.ascii_lower_str(root.name.clone()) == low {
-                if !extra_help_alias_target(root.name.clone()).is_empty() {
-                    return ""
-                }
-                if parts.len() <= 1u64 {
-                    let lines = extra_help_detail_lines(root)
-                    if lines.is_empty() {
-                        return ""
-                    }
-                    let b = std.text.Builder.with_capacity(512u64)
-                    for j in 0..lines.len() {
-                        if j > 0u64 {
-                            b.push_str("\n")
-                        }
-                        b.push_str(lines[j].clone())
-                    }
-                    return b.finish()
-                }
-                return extra_help_walk(root, "/${root.name}", parts, 1u64)
-            }
-        }
-    }
-    "Unknown command or insufficient permissions"
 }
 
 pub fn handle_extra_command(
@@ -2506,6 +2440,9 @@ pub fn handle_extra_command(
             }
         },
         .Tellraw { targets, text } => {
+            if extra_op_level(srv, conn_id.raw) < 2u8 {
+                return "You do not have permission to use this command"
+            }
             let conns = extra_resolve_targets(mut srv, targets, conn_id.raw, player_name, px, py, pz, yaw, pitch)
             if conns.is_empty() {
                 return "No player was found"
@@ -2517,7 +2454,7 @@ pub fn handle_extra_command(
         },
         .Me { text } => {
             let name_tag: xb_nbt.NbtTag = if conn_id.raw == 0u64 {
-                .String("Rcon")
+                .String("rcon")
             } else {
                 let sender_uuid = match srv.sessions.get_view(conn_id.raw) {
                     .Some(ss) => ss.uuid,
@@ -2530,61 +2467,9 @@ pub fn handle_extra_command(
             ""
         },
         .Msg { targets, text } => {
-            let conns = extra_resolve_targets(mut srv, targets, conn_id.raw, player_name, px, py, pz, yaw, pitch)
-            if conns.is_empty() {
-                return "No player was found"
-            }
-            let sender_is_player = conn_id.raw != 0u64
-            let sender_tag: xb_nbt.NbtTag = if sender_is_player {
-                let sender_uuid = match srv.sessions.get_view(conn_id.raw) {
-                    .Some(ss) => ss.uuid,
-                    .None => xb_proto.Uuid.nil(),
-                }
-                chat_player_display_tag(srv, player_name.clone(), sender_uuid)
-            } else {
-                .String("Rcon")
-            }
-            let feedback = std.text.Builder.with_capacity(64u64)
-            for i in 0..conns.len() {
-                let tname = match srv.sessions.get_view(conns[i]) {
-                    .Some(ts) => ts.name.clone(),
-                    .None => "",
-                }
-                let tuuid = match srv.sessions.get_view(conns[i]) {
-                    .Some(ts) => ts.uuid,
-                    .None => xb_proto.Uuid.nil(),
-                }
-                if sender_is_player {
-                    let target_tag = chat_player_display_tag(srv, tname.clone(), tuuid)
-                    chat_send_disguised_to(
-                        mut srv,
-                        conn_id.raw,
-                        3i32,
-                        text,
-                        xb_nbt.clone_tag(sender_tag),
-                        .Some(target_tag),
-                    )
-                }
-                chat_send_disguised_to(
-                    mut srv,
-                    conns[i],
-                    2i32,
-                    text,
-                    xb_nbt.clone_tag(sender_tag),
-                    .None,
-                )
-                if i > 0u64 {
-                    feedback.push_str("\n")
-                }
-                let whom = tname.clone()
-                let body = text
-                feedback.push_str("You whisper to $whom: $body")
-            }
-            if sender_is_player {
-                ""
-            } else {
-                feedback.finish()
-            }
+            let caller_conn: Option<u64> = if conn_id.raw == 0u64 { .None } else { .Some(conn_id.raw) }
+            let outcome = cpr_deliver_whisper(mut srv, caller_conn, player_name, px, py, pz, yaw, pitch, "", targets, text)
+            cpr_whisper_feedback(mut srv, caller_conn, "", move outcome)
         },
         .TeamMsg { text } => {
             let sname = match srv.sessions.get_view(conn_id.raw) {
@@ -2638,7 +2523,7 @@ pub fn handle_extra_command(
             srv.log_line("[Team $team_name] <$sname> $text")
             ""
         },
-        .Help { arg } => extra_help_reply(arg, extra_op_level(srv, conn_id.raw)),
+        .Help { arg } => command_help_reply(mut srv, conn_id, extra_op_level(srv, conn_id.raw), conn_id.raw == 0u64, arg),
         .Version => {
             "Server version info:\nid = 26.4.1\nname = 26.4.1\ndata = 5141\nseries = main\nprotocol = 779 (0x30b)\nbuild_time = Thu Dec 17 15:34:37 CET 2026\npack_resource = 104.0\npack_data = 129.0\nstable = yes"
         },
@@ -2660,6 +2545,7 @@ pub fn handle_extra_command(
                 entry_id = idx.cast_signed()
             }
             for i in 0..conns.len() {
+                clear_hot_dialog_session(mut srv, conns[i])
                 srv.writer.clear()
                 match dialog_tag {
                     .Some(tag) => {
@@ -2691,6 +2577,7 @@ pub fn handle_extra_command(
                 return "No player was found"
             }
             for i in 0..conns.len() {
+                clear_hot_dialog_session(mut srv, conns[i])
                 srv.writer.clear()
                 xb_proto.encode_cb_clear_dialog(mut srv.writer)
                 let _ = send_packet_from_writer(mut srv, xb_net.ConnId { raw: conns[i] }, xb_proto.PLAY_CB_CLEAR_DIALOG)
@@ -2774,92 +2661,13 @@ pub fn handle_extra_command(
                 return "You do not have permission to use this command"
             }
             let conns = extra_resolve_targets(mut srv, targets, conn_id.raw, player_name, px, py, pz, yaw, pitch)
-            if conns.is_empty() {
-                return "No player was found"
-            }
-            let who = match srv.sessions.get_view(conns[0]) {
-                .Some(ts) => ts.name.clone(),
-                .None => "",
-            }
-            let u = match srv.sessions.get_view(conns[0]) {
-                .Some(ts) => ts.uuid.to_dashed_str(),
-                .None => xb_proto.Uuid.offline_player(who).to_dashed_str(),
-            }
-            if op {
-                if !access_op_add(mut srv, u, who.clone(), 4u8) {
-                    return "Nothing changed. The player is already an operator"
-                }
-                for i in 0..conns.len() {
-                    let raw = conns[i]
-                    if srv.sessions.remove(raw) is .Some(ts) {
-                        ts.op_level = 4u8
-                        srv.sessions.insert(raw, move ts)
-                    }
-                    send_commands_packet(mut srv, xb_net.ConnId { raw }, 4u8)
-                }
-                "Made $who a server operator"
-            } else {
-                if !access_op_remove(mut srv, u, who.clone()) {
-                    return "Nothing changed. The player is not an operator"
-                }
-                for i in 0..conns.len() {
-                    let raw = conns[i]
-                    if srv.sessions.remove(raw) is .Some(ts) {
-                        ts.op_level = 0u8
-                        srv.sessions.insert(raw, move ts)
-                    }
-                    send_commands_packet(mut srv, xb_net.ConnId { raw }, 0u8)
-                }
-                "Made $who no longer a server operator"
-            }
+            op_handle_targets(mut srv, op, conns.view_of())
         },
         .AccessOp { op, names } => {
             if extra_op_level(srv, conn_id.raw) < 3u8 {
                 return "You do not have permission to use this command"
             }
-            let b = std.text.Builder.with_capacity(128u64)
-            let added: u64 = 0u64
-            for i in 0..names.len() {
-                let nm = names[i].clone()
-                let pr = extra_profile(srv, nm)
-                let u = pr.0
-                let dname = pr.1
-                if i > 0u64 {
-                    b.push_str("\n")
-                }
-                if op {
-                    if access_op_add(mut srv, u.clone(), dname.clone(), 4u8) {
-                        let conn = extra_find_conn_by_name(srv, dname)
-                        if conn != 0u64 {
-                            if srv.sessions.remove(conn) is .Some(ts) {
-                                ts.op_level = 4u8
-                                srv.sessions.insert(conn, move ts)
-                            }
-                            send_commands_packet(mut srv, xb_net.ConnId { raw: conn }, 4u8)
-                        }
-                        b.push_str("Made $dname a server operator")
-                        added += 1u64
-                    } else {
-                        b.push_str("Nothing changed. The player is already an operator")
-                    }
-                } else {
-                    if access_op_remove(mut srv, u.clone(), dname.clone()) {
-                        let conn = extra_find_conn_by_name(srv, dname)
-                        if conn != 0u64 {
-                            if srv.sessions.remove(conn) is .Some(ts) {
-                                ts.op_level = 0u8
-                                srv.sessions.insert(conn, move ts)
-                            }
-                            send_commands_packet(mut srv, xb_net.ConnId { raw: conn }, 0u8)
-                        }
-                        b.push_str("Made $dname no longer a server operator")
-                    } else {
-                        b.push_str("Nothing changed. The player is not an operator")
-                    }
-                }
-            }
-            let _ = added
-            b.finish()
+            op_handle_names(mut srv, conn_id.raw, player_name, px, py, pz, yaw, pitch, op, names.view_of())
         },
         .Ban { names, reason } => {
             if extra_op_level(srv, conn_id.raw) < 3u8 {
@@ -3437,7 +3245,7 @@ pub fn handle_extra_command(
             if target_spec {
                 return "Cannot spectate a spectator"
             }
-            if !spectator_enter_pov(mut srv, conn_id.raw, eid, false) {
+            if !ir_can_spectate_entity(srv, conn_id.raw, eid, false) || !spectator_enter_pov(mut srv, conn_id.raw, eid, false) {
                 return "Cannot spectate $tname"
             }
             "Now spectating $tname"
@@ -3832,6 +3640,9 @@ pub fn handle_extra_command(
         .Locate { kind, target } => {
             if extra_op_level(srv, conn_id.raw) < 2u8 {
                 return "You do not have permission to use this command"
+            }
+            if kind == "biome" {
+                return extra_locate_biome(srv, conn_id.raw, px, py, pz, target)
             }
             if kind != "structure" {
                 return "Could not find a $kind of type \"$target\" nearby"
@@ -4341,10 +4152,14 @@ pub fn handle_extra_command(
             }
             "Displaying particle $key"
         },
-        .Loot { action, targets, pos, slot, source } => {
+        .Loot { action, targets, pos, slot, count, source } => {
             if extra_op_level(srv, conn_id.raw) < 2u8 {
                 return "You do not have permission to use this command"
             }
+            let start = if action == "replace" {
+                let .Some(id) = loot_slot_id(slot) else { return "Unknown slot '$slot'" }
+                id
+            } else { 0u64 }
             let (drops, err, table_label) = extra_roll_loot_source(mut srv, conn_id.raw, player_name.clone(), move source, px, py, pz, yaw, pitch)
             if !err.is_empty() {
                 return err
@@ -4383,6 +4198,7 @@ pub fn handle_extra_command(
                 }
                 return extra_loot_reply(srv, drops.view_of(), table_label)
             }
+            let end = start + (count ?? drops.len())
             let is_block_target = targets.is_none()
             if is_block_target {
                 let .Some(c3) = pos else { return "Unknown or incomplete command. See below for error" }
@@ -4405,11 +4221,10 @@ pub fn handle_extra_command(
                     let used = extra_container_insert(mut srv, bpos, bname, drops.view_of())
                     return extra_loot_reply(srv, used.view_of(), table_label)
                 }
-                let (ok, used) = extra_container_replace(mut srv, bpos, bname, slot.clone(), drops.view_of())
-                if !ok {
-                    return "The target does not have slot $slot"
+                let .Some(writes) = extra_container_replace(mut srv, bpos, bname, start, end, drops.view_of()) else {
+                    return "The target does not have slot $start"
                 }
-                return extra_loot_reply(srv, used.view_of(), table_label)
+                return loot_write_reply(srv, writes, drops.view_of(), table_label)
             }
             // replace entity <targets> <slot>
             let .Some(sel) = targets else { return "No entity was found" }
@@ -4417,57 +4232,8 @@ pub fn handle_extra_command(
             if ents.is_empty() {
                 return "No entity was found"
             }
-            let first_drop: i64 = -1i64
-            for di in 0..drops.len() {
-                if first_drop < 0i64 && !xb_menu.is_empty(drops[di]) {
-                    first_drop = di.to_i64()
-                }
-            }
-            let used: Vec<xb_menu.ItemStack> = Vec.new()
-            for ei in 0..ents.len() {
-                let eid = ents[ei]
-                if find_conn_by_entity_id(srv, eid) is .Some(cid) {
-                    let .Some(s) = srv.sessions.remove(cid) else { continue }
-                    let slot_opt = s7_parse_item_slot(slot, s.inventory)
-                    let .Some(slot_idx) = slot_opt else {
-                        srv.sessions.insert(cid, move s)
-                        return "The target does not have slot $slot"
-                    }
-                    if first_drop >= 0i64 {
-                        s.inventory.slots[slot_idx] = xb_menu.clone_stack(drops[first_drop.to_u64()])
-                    } else {
-                        s.inventory.slots[slot_idx] = xb_menu.ItemStack.empty()
-                    }
-                    let _ = xb_menu.bump_state(mut s.inventory)
-                    let _ = send_container_content(mut srv, s.conn_id, s.inventory)
-                    sync_session_to_entity_table(mut srv, s)
-                    srv.sessions.insert(cid, move s)
-                    if first_drop >= 0i64 && used.is_empty() {
-                        used.push(xb_menu.clone_stack(drops[first_drop.to_u64()]))
-                    }
-                    continue
-                }
-                let low = xb_commands.ascii_lower_str(slot.trim().clone())
-                if !low.starts_with("container.") {
-                    return "The target does not have slot $slot"
-                }
-                let .Some(idx) = s7_container_slot_index(low, 256u64) else {
-                    return "The target does not have slot $slot"
-                }
-                let ueid = eid.cast_unsigned()
-                let is_cart = srv.stage8.vehicle_kinds.lookup(ueid) is .Some(_) || srv.stage6.cart_items.contains(eid)
-                if !is_cart {
-                    return "The target does not have slot $slot"
-                }
-                let put = if first_drop >= 0i64 { xb_menu.clone_stack(drops[first_drop.to_u64()]) } else { xb_menu.ItemStack.empty() }
-                if s6_cart_replace_slot(mut srv, eid, idx, move put) {
-                    s8_veh_sync_container(mut srv, ueid)
-                    if first_drop >= 0i64 && used.is_empty() {
-                        used.push(xb_menu.clone_stack(drops[first_drop.to_u64()]))
-                    }
-                }
-            }
-            extra_loot_reply(srv, used.view_of(), table_label)
+            let writes = loot_replace_entities(mut srv, ents.view_of(), start, end, drops.view_of())
+            loot_write_reply(srv, writes, drops.view_of(), table_label)
         },
         .Return { mode, value, command } => {
             if srv.extra.func_depth == 0u32 {
@@ -4559,12 +4325,14 @@ pub fn handle_extra_command(
                 px, py, pz, yaw, pitch, is_console,
             )
         },
-        .Datapack { action, name } => {
-            if extra_op_level(srv, conn_id.raw) < 2u8 {
+        .Datapack { action, name, description } => {
+            let required = if action == "create" { 4u8 } else { 2u8 }
+            if extra_op_level(srv, conn_id.raw) < required {
                 return "You do not have permission to use this command"
             }
             extra_ensure_packs(mut srv)
             extra_refresh_packs(mut srv, false)
+            if action == "create" { return pack_create(mut srv, name, description) }
             if action == "list" {
                 let en_n: u64 = 0u64
                 let av_n: u64 = 0u64
@@ -4607,10 +4375,11 @@ pub fn handle_extra_command(
                 }
                 return "${en_part}${av_part}"
             }
-            let target = extra_unquote(name)
+            let target = name
+            let file_id = "file/$target"
             let found_idx: i64 = -1i64
             for i in 0..srv.extra.packs.len() {
-                if srv.extra.packs[i].id == target {
+                if srv.extra.packs[i].id == target || srv.extra.packs[i].id == file_id {
                     found_idx = i.to_i64()
                 }
             }
@@ -4622,6 +4391,13 @@ pub fn handle_extra_command(
             let builtin = srv.extra.packs[idx].is_builtin
             let enabled = srv.extra.packs[idx].enabled
             let src = if builtin { "built-in" } else { "world" }
+            if !builtin && enabled != (action == "enable") {
+                if srv.config.world_dir is .Some(world) {
+                    pack_save_selection(srv, world, pid, action == "enable") catch {
+                        std.sys.IoError { .. } => return "Failed to save data pack selection",
+                    }
+                }
+            }
             if action == "enable" {
                 if enabled {
                     return "Pack '$pid' is already enabled!"
@@ -4757,11 +4533,7 @@ pub fn handle_extra_command(
             let conns = snapshot_play_conns(srv)
             for i in 0..conns.len() {
                 let cid = conns[i]
-                let op = match srv.sessions.get_view(cid) {
-                    .Some(ps) => ac_op_level(srv, ps),
-                    .None => 0u8,
-                }
-                send_commands_packet(mut srv, xb_net.ConnId { raw: cid }, op)
+                op_refresh_session_level(mut srv, cid)
                 if tags_pkt_opt is .Some(tp) {
                     let _ = send_raw_packet(mut srv, xb_net.ConnId { raw: cid }, tp.view_of())
                 }
@@ -4778,961 +4550,26 @@ pub fn handle_extra_command(
 }
 
 // ---------------------------------------------------------------------------
-// Clientbound Commands packet (permission-filtered tree -> wire entries)
+// Clientbound Commands packet (OcmTree -> wire entries via command_wire_tree.blood)
 // ---------------------------------------------------------------------------
 
-priv fn cmd_id_bytes(s: str) -> Vec<u8> {
-    let out: Vec<u8> = []
-    out.push(s.len().to_u8())
-    for i in 0..s.len() {
-        out.push(s.byte(i))
-    }
-    out
-}
-
-/// Argument parser registry id and property bytes for a tree node's argument type.
-priv fn cmd_arg_info(arg_type: str) -> (i32, Vec<u8>) {
-    let t = arg_type.clone()
-    if t == "brigadier:bool" || t == "minecraft:bool" {
-        return (xb_proto.command_argument_type_id("minecraft:bool"), [])
-    }
-    if t == "brigadier:integer" || t == "minecraft:integer" {
-        return (xb_proto.command_argument_type_id("minecraft:integer"), [0u8])
-    }
-    if t == "brigadier:long" || t == "minecraft:long" {
-        return (xb_proto.command_argument_type_id("minecraft:long"), [0u8])
-    }
-    if t == "brigadier:float" || t == "minecraft:float" {
-        return (xb_proto.command_argument_type_id("minecraft:float"), [0u8])
-    }
-    if t == "brigadier:double" || t == "minecraft:double" {
-        return (xb_proto.command_argument_type_id("minecraft:double"), [0u8])
-    }
-    if t == "brigadier:string" || t == "minecraft:word" {
-        return (xb_proto.command_argument_type_id("minecraft:word"), [])
-    }
-    if t == "brigadier:greedy" || t == "minecraft:greedy_string" {
-        return (xb_proto.command_argument_type_id("minecraft:greedy_string"), [])
-    }
-    if t == "brigadier:phrase" || t == "minecraft:quoted_string" {
-        return (xb_proto.command_argument_type_id("minecraft:quoted_string"), [])
-    }
-    if t == "minecraft:entity" {
-        return (xb_proto.command_argument_type_id("minecraft:entity"), [0u8])
-    }
-    if t == "minecraft:entities_single" {
-        return (xb_proto.command_argument_type_id("minecraft:entity"), [1u8])
-    }
-    if t == "minecraft:players" {
-        return (xb_proto.command_argument_type_id("minecraft:entity"), [2u8])
-    }
-    if t == "minecraft:player" || t == "minecraft:player_single" {
-        return (xb_proto.command_argument_type_id("minecraft:entity"), [3u8])
-    }
-    if t == "minecraft:vec3" {
-        return (xb_proto.command_argument_type_id("minecraft:vec3"), [1u8])
-    }
-    if t == "minecraft:vec3_plain" {
-        return (xb_proto.command_argument_type_id("minecraft:vec3"), [0u8])
-    }
-    if t == "minecraft:vec2" {
-        return (xb_proto.command_argument_type_id("minecraft:vec2"), [1u8])
-    }
-    if t == "minecraft:vec2_plain" {
-        return (xb_proto.command_argument_type_id("minecraft:vec2"), [0u8])
-    }
-    if t == "minecraft:time" {
-        return (xb_proto.command_argument_type_id("minecraft:time"), [1u8, 0u8, 0u8, 0u8, 0u8])
-    }
-    if t == "minecraft:score_holder" {
-        return (xb_proto.command_argument_type_id("minecraft:score_holder"), [0u8])
-    }
-    if t == "minecraft:score_holder_multi" {
-        return (xb_proto.command_argument_type_id("minecraft:score_holder"), [1u8])
-    }
-    if t.starts_with("minecraft:resource:") {
-        let reg = t[19u64..t.len()].clone()
-        return (xb_proto.command_argument_type_id("minecraft:resource"), cmd_id_bytes(reg))
-    }
-    if t.starts_with("minecraft:resource_or_tag:") {
-        let reg = t[26u64..t.len()].clone()
-        return (xb_proto.command_argument_type_id("minecraft:resource_or_tag"), cmd_id_bytes(reg))
-    }
-    if t.starts_with("minecraft:resource_selector:") {
-        let reg = t[28u64..t.len()].clone()
-        return (xb_proto.command_argument_type_id("minecraft:resource_selector"), cmd_id_bytes(reg))
-    }
-    if t == "minecraft:resource" || t == "minecraft:resource_key" {
-        return (xb_proto.command_argument_type_id("minecraft:resource"), cmd_id_bytes("minecraft:item"))
-    }
-    if t == "minecraft:resource_or_tag" || t == "minecraft:resource_or_tag_key" {
-        return (xb_proto.command_argument_type_id("minecraft:resource_or_tag"), cmd_id_bytes("minecraft:item"))
-    }
-    if t == "minecraft:game_profile" {
-        return (xb_proto.command_argument_type_id("minecraft:game_profile"), [])
-    }
-    if t == "minecraft:game_mode" || t == "minecraft:gamemode" {
-        return (xb_proto.command_argument_type_id("minecraft:gamemode"), [])
-    }
-    if t == "minecraft:block_pos" {
-        return (xb_proto.command_argument_type_id("minecraft:block_pos"), [])
-    }
-    if t == "minecraft:column_pos" {
-        return (xb_proto.command_argument_type_id("minecraft:column_pos"), [])
-    }
-    if t == "minecraft:component" {
-        return (xb_proto.command_argument_type_id("minecraft:component"), [])
-    }
-    if t == "minecraft:message" {
-        return (xb_proto.command_argument_type_id("minecraft:message"), [])
-    }
-    if t == "minecraft:resource_location" || t == "minecraft:sound" || t == "minecraft:post_effect"
-        || t == "minecraft:summon_entity" || t == "minecraft:available_sounds" {
-        return (xb_proto.command_argument_type_id("minecraft:resource_location"), [])
-    }
-    if t == "minecraft:loot_table" || t == "minecraft:loot_modifier"
-        || t == "minecraft:loot_predicate" || t == "minecraft:slot_source"
-        || t == "minecraft:context_float_provider" || t == "minecraft:context_int_provider" {
-        return (xb_proto.command_argument_type_id(t), [0u8])
-    }
-    if t == "minecraft:pattern" {
-        return (xb_proto.command_argument_type_id("minecraft:pattern"), [0u8, 0u8])
-    }
-    if t.starts_with("minecraft:") {
-        return (xb_proto.command_argument_type_id(t), [])
-    }
-    (xb_proto.command_argument_type_id("minecraft:word"), [])
-}
-
-/// Suggestion provider id for an argument type (0 = ask_server, 1 = sounds,
-/// 2 = summonable entities, 3 = post effects, -1 = none).
-priv fn cmd_suggestion_for(arg_type: str) -> i32 {
-    if arg_type == "minecraft:sound" || arg_type == "minecraft:available_sounds" {
-        return 1
-    }
-    if arg_type == "minecraft:summon_entity" || arg_type == "minecraft:summonable_entities" {
-        return 2
-    }
-    if arg_type == "minecraft:post_effect" {
-        return 3
-    }
-    if arg_type == "minecraft:entity" || arg_type == "minecraft:entities_single"
-        || arg_type == "minecraft:players" || arg_type == "minecraft:player"
-        || arg_type == "minecraft:player_single" || arg_type == "minecraft:game_profile"
-        || arg_type == "minecraft:resource_location" || arg_type == "minecraft:sound"
-        || arg_type.starts_with("minecraft:resource") || arg_type == "minecraft:game_mode"
-        || arg_type == "minecraft:gamemode" || arg_type == "minecraft:block_state"
-        || arg_type == "minecraft:block_predicate" || arg_type == "minecraft:item_stack"
-        || arg_type == "minecraft:item_predicate" || arg_type == "minecraft:objective"
-        || arg_type == "minecraft:objective_criteria" || arg_type == "minecraft:particle"
-        || arg_type == "minecraft:dimension" || arg_type == "minecraft:function"
-        || arg_type == "minecraft:team" || arg_type == "minecraft:team_color"
-        || arg_type == "minecraft:loot_table" || arg_type == "minecraft:scoreboard_slot"
-        || arg_type == "minecraft:score_holder" || arg_type == "minecraft:score_holder_multi" {
-        return 0
-    }
-    -1
-}
-
-/// Builds the wire command graph for a player at `op_level` in vanilla BFS order,
-/// with redirects for aliases (`tp`, `xp`, `tm`), `execute run`/`return run` and
-/// the restricted flag on op-gated roots.
+/// Builds the wire command graph for a player at `op_level` directly from the
+/// shared verified `xb_commands.ocm_fallback_tree()` and real runtime ops roots.
 pub fn wire_commands_tree(op_level: u8) -> xb_proto.CommandsCb {
-    let spec = xb_commands.build_command_tree_for(op_level)
-    let rchs = spec.children
-    let rlist: Vec<i32> = []
-    for k in 0..rchs.len() {
-        rlist.push(k.to_i32() + 1i32)
-    }
-    let root = xb_proto.CmdWireNode.new_root()
-    root.children = move rlist
-    let entries: Vec<xb_proto.CmdWireNode> = [root]
-    let names: Vec<str> = [""]
-    let parents: Vec<i32> = [-1]
-    let q: Vec<(xb_commands.CommandNodeSpec, i32, i32)> = []
-    let next_child: i32 = 1i32
-    while !rchs.is_empty() {
-        let ch = rchs.pop() catch { NotFound => break }
-        q.push((ch, 0i32, next_child))
-        next_child += 1i32
-    }
-    let qi: u64 = 0u64
-    while qi < q.len() {
-        let item = q[qi]
-        let node = item.0
-        let parent = item.1
-        let idx = item.2
-        qi += 1u64
-        let _ = idx
-        let pending_after = q.len() - qi
-        let cn = node.children.len()
-        let child_base = entries.len().to_i32() + 1i32 + pending_after.to_i32()
-        let child_idx: Vec<i32> = []
-        for k in 0..cn {
-            child_idx.push(child_base + k.to_i32())
-        }
-        let kind = node.kind
-        let nm = node.name.clone()
-        let pid: i32 = 0
-        let props: Vec<u8> = []
-        let sugg: i32 = -1
-        if kind == .Argument {
-            let info = cmd_arg_info(node.arg_type)
-            pid = info.0
-            props = move info.1
-            sugg = cmd_suggestion_for(node.arg_type)
-        }
-        let restricted = parent == 0 && xb_commands.command_root_level(nm) > 0u8
-        entries.push(xb_proto.CmdWireNode {
-            kind: match kind {
-                .Root => xb_proto.CmdNodeKind.Root,
-                .Literal => xb_proto.CmdNodeKind.Literal,
-                .Argument => xb_proto.CmdNodeKind.Argument,
-            },
-            name: nm.clone(),
-            executable: node.executable,
-            restricted,
-            redirect: -1,
-            parser_id: pid,
-            props: move props,
-            suggestion: sugg,
-            suggestion_literals: [],
-            children: move child_idx,
-        })
-        names.push(nm)
-        parents.push(parent)
-        let chs = node.children.clone()
-        for k2 in 0..chs.len() {
-            q.push((chs[k2].clone(), idx, child_base + k2.to_i32()))
-        }
-    }
-    // Resolve alias / run redirects by full path.
-    let paths: Vec<str> = []
-    for i in 0..entries.len() {
-        if parents[i] < 0 {
-            paths.push("")
-        } else if parents[i] == 0 {
-            paths.push(names[i].clone())
-        } else {
-            paths.push("${paths[parents[i].to_u64()]}/${names[i]}")
-        }
-    }
-    let teleport_idx: i32 = -1
-    let experience_idx: i32 = -1
-    let teammsg_idx: i32 = -1
-    let msg_idx: i32 = -1
-    let execute_idx: i32 = -1
-    for i in 0..entries.len() {
-        if paths[i] == "teleport" {
-            teleport_idx = i.to_i32()
-        } else if paths[i] == "experience" {
-            experience_idx = i.to_i32()
-        } else if paths[i] == "teammsg" {
-            teammsg_idx = i.to_i32()
-        } else if paths[i] == "msg" {
-            msg_idx = i.to_i32()
-        } else if paths[i] == "execute" {
-            execute_idx = i.to_i32()
-        }
-    }
-    // `execute <modifier> …`: the terminal node of every modifier branch
-    // redirects back to the `execute` node (`ExecuteCommand`). Only `if`/`unless`
-    // leaves remain executable in Vanilla 26.4.1.
-    if execute_idx >= 0 {
-        for i in 0..entries.len() {
-            if entries[i].children.is_empty()
-                && paths[i].starts_with("execute/")
-                && paths[i] != "execute/run" {
-                entries[i].redirect = execute_idx
-                if !(paths[i].starts_with("execute/if/") || paths[i].starts_with("execute/unless/")) {
-                    entries[i].executable = false
-                }
-                let empty_ch2: Vec<i32> = []
-                entries[i].children = move empty_ch2
-            }
-        }
-    }
-    for i in 0..entries.len() {
-        let p = paths[i].clone()
-        let target: i32 = -1
-        if p == "tp" {
-            target = teleport_idx
-        } else if p == "xp" {
-            target = experience_idx
-        } else if p == "tm" {
-            target = teammsg_idx
-        } else if p == "w" || p == "tell" {
-            target = msg_idx
-        } else if p == "execute/run" || p == "return/run" {
-            target = 0
-        }
-        if target >= 0 {
-            entries[i].redirect = target
-            entries[i].executable = false
-            let empty_ch: Vec<i32> = []
-            entries[i].children = move empty_ch
-        }
-    }
-    cmd_normalize_special_trees(mut entries, paths.view_of())
-    let vec3_pid = xb_proto.command_argument_type_id("minecraft:vec3")
-    for i in 0..paths.len() {
-        if paths[i] == "particle/name/pos/delta" && entries[i].parser_id == vec3_pid {
-            entries[i].props = [0u8]
-        }
-    }
-    let compact = cmd_compact_wire_nodes(move entries)
-    xb_proto.CommandsCb { entries: move compact, root_index: 0 }
-}
-
-priv fn cmd_float_props(has_min: bool, min_v: f32, has_max: bool, max_v: f32) -> Vec<u8> {
-    let w = xb_proto.PacketWriter.with_capacity(9u64)
-    let flags: u8 = (if has_min { 1u8 } else { 0u8 }) | (if has_max { 2u8 } else { 0u8 })
-    w.write_u8(flags)
-    if has_min {
-        w.write_f32_be(min_v)
-    }
-    if has_max {
-        w.write_f32_be(max_v)
-    }
-    xb_proto.PacketWriter.into_vec(move w)
-}
-
-priv fn cmd_push_lit(
-    mut entries: Vec<xb_proto.CmdWireNode>,
-    name: str,
-    executable: bool,
-    move children: Vec<i32>,
-) -> i32 {
-    let idx = entries.len().to_i32()
-    let empty_props: Vec<u8> = []
-    entries.push(xb_proto.CmdWireNode {
-        kind: xb_proto.CmdNodeKind.Literal,
-        name: name.clone(),
-        executable,
-        restricted: false,
-        redirect: -1,
-        parser_id: 0,
-        props: move empty_props,
-        suggestion: -1,
-        suggestion_literals: [],
-        children: move children,
-    })
-    idx
-}
-
-priv fn cmd_push_arg(
-    mut entries: Vec<xb_proto.CmdWireNode>,
-    name: str,
-    executable: bool,
-    parser_id: i32,
-    move props: Vec<u8>,
-    suggestion: i32,
-    move children: Vec<i32>,
-) -> i32 {
-    let idx = entries.len().to_i32()
-    entries.push(xb_proto.CmdWireNode {
-        kind: xb_proto.CmdNodeKind.Argument,
-        name: name.clone(),
-        executable,
-        restricted: false,
-        redirect: -1,
-        parser_id,
-        props: move props,
-        suggestion,
-        suggestion_literals: [],
-        children: move children,
-    })
-    idx
-}
-
-/// Drops nodes orphaned by subtree normalization while preserving root index 0
-/// and remapping every child and redirect edge.
-priv fn cmd_compact_wire_nodes(move entries: Vec<xb_proto.CmdWireNode>) -> Vec<xb_proto.CmdWireNode> {
-    let n = entries.len()
-    if n == 0u64 {
-        return entries
-    }
-    let remap: Vec<i32> = Vec.with_capacity(n)
-    for _ in 0..n {
-        remap.push(-1i32)
-    }
-    let order: Vec<u64> = Vec.with_capacity(n)
-    remap[0u64] = 0i32
-    order.push(0u64)
-    let oi: u64 = 0u64
-    while oi < order.len() {
-        let cur = order[oi]
-        oi += 1u64
-        let chlen = entries[cur].children.len()
-        for k in 0..chlen {
-            let ci = entries[cur].children[k]
-            if ci >= 0 && ci.to_u64() < n {
-                let cu = ci.to_u64()
-                if remap[cu] < 0 {
-                    remap[cu] = order.len().to_i32()
-                    order.push(cu)
-                }
-            }
-        }
-        let red = entries[cur].redirect
-        if red >= 0 && red.to_u64() < n {
-            let ru = red.to_u64()
-            if remap[ru] < 0 {
-                remap[ru] = order.len().to_i32()
-                order.push(ru)
-            }
-        }
-    }
-    let out: Vec<xb_proto.CmdWireNode> = Vec.with_capacity(order.len())
-    for k in 0..order.len() {
-        let src_idx = order[k]
-        let node = std.mem.replace(mut entries[src_idx], xb_proto.CmdWireNode.new_root())
-        let new_ch: Vec<i32> = Vec.with_capacity(node.children.len())
-        for j in 0..node.children.len() {
-            let ci = node.children[j]
-            if ci >= 0 && ci.to_u64() < n {
-                let mapped = remap[ci.to_u64()]
-                if mapped >= 0 {
-                    new_ch.push(mapped)
-                }
-            }
-        }
-        node.children = move new_ch
-        if node.redirect >= 0 && node.redirect.to_u64() < n {
-            node.redirect = remap[node.redirect.to_u64()]
-        } else {
-            node.redirect = -1
-        }
-        out.push(move node)
-    }
-    out
-}
-
-/// Normalizes `/recipe`, `/playsound`, and `/stopsound` wire subtrees to exact
-/// Vanilla 26.4.1 parsers, bounds, suggestion providers, and child nodes.
-/// Idempotent whether `xb_commands` emits the legacy or lifted shapes.
-priv fn cmd_normalize_special_trees(
-    mut entries: Vec<xb_proto.CmdWireNode>,
-    paths: [str],
-) {
-    let ent_pid = xb_proto.command_argument_type_id("minecraft:entity")
-    let rl_pid = xb_proto.command_argument_type_id("minecraft:resource_location")
-    let res_pid = xb_proto.command_argument_type_id("minecraft:resource")
-    let vec3_pid = xb_proto.command_argument_type_id("minecraft:vec3")
-    let float_pid = xb_proto.command_argument_type_id("minecraft:float")
-    let srcs: [str; 11] = [
-        "ambient", "block", "hostile", "master", "music",
-        "neutral", "player", "record", "ui", "voice", "weather",
-    ]
-    let orig_len = paths.len()
-    for i in 0..orig_len {
-        let p = paths[i]
-        if p == "recipe/give/targets" || p == "recipe/take/targets" {
-            entries[i].kind = xb_proto.CmdNodeKind.Argument
-            entries[i].parser_id = ent_pid
-            entries[i].props = [2u8]
-            entries[i].executable = false
-            entries[i].suggestion = -1
-            let star_idx: i32 = -1
-            let recipe_idx: i32 = -1
-            let old_kids = std.mem.replace(mut entries[i].children, [])
-            for k in 0..old_kids.len() {
-                let ci = old_kids[k]
-                if ci < 0 || ci.to_u64() >= entries.len() {
-                    continue
-                }
-                let cu = ci.to_u64()
-                if entries[cu].kind == .Literal && entries[cu].name == "*" {
-                    star_idx = ci
-                } else if entries[cu].kind == .Argument && entries[cu].name == "recipe" {
-                    recipe_idx = ci
-                }
-            }
-            if star_idx < 0 {
-                let no_kids: Vec<i32> = []
-                star_idx = cmd_push_lit(mut entries, "*", true, move no_kids)
-            } else {
-                let su = star_idx.to_u64()
-                entries[su].executable = true
-                entries[su].children = []
-            }
-            if recipe_idx < 0 {
-                let r_props = cmd_id_bytes("minecraft:recipe")
-                let no_kids: Vec<i32> = []
-                recipe_idx = cmd_push_arg(mut entries, "recipe", true, res_pid, move r_props, 0, move no_kids)
-            } else {
-                let ru = recipe_idx.to_u64()
-                entries[ru].parser_id = res_pid
-                entries[ru].props = cmd_id_bytes("minecraft:recipe")
-                entries[ru].executable = true
-                entries[ru].suggestion = 0
-                entries[ru].children = []
-            }
-            let kids: Vec<i32> = [star_idx, recipe_idx]
-            entries[i].children = move kids
-        } else if p == "playsound" {
-            entries[i].executable = false
-            let sound_idx: i32 = -1
-            let ch_len = entries[i].children.len()
-            for k in 0..ch_len {
-                let ci = entries[i].children[k]
-                if ci >= 0 && ci.to_u64() < entries.len() {
-                    let cu = ci.to_u64()
-                    if entries[cu].kind == .Argument && entries[cu].name == "sound" {
-                        sound_idx = ci
-                    }
-                }
-            }
-            if sound_idx < 0 {
-                let no_props: Vec<u8> = []
-                let no_kids: Vec<i32> = []
-                sound_idx = cmd_push_arg(mut entries, "sound", true, rl_pid, move no_props, 1, move no_kids)
-            }
-            let root_kids: Vec<i32> = [sound_idx]
-            entries[i].children = move root_kids
-            let su = sound_idx.to_u64()
-            entries[su].kind = xb_proto.CmdNodeKind.Argument
-            entries[su].name = "sound"
-            entries[su].executable = true
-            entries[su].parser_id = rl_pid
-            entries[su].props = []
-            entries[su].suggestion = 1
-            let src_children: Vec<i32> = Vec.with_capacity(srcs.len())
-            for si in 0..srcs.len() {
-                let mv_props = cmd_float_props(true, 0.0f32, true, 1.0f32)
-                let mv_kids: Vec<i32> = []
-                let min_vol_idx = cmd_push_arg(mut entries, "minVolume", true, float_pid, move mv_props, -1, move mv_kids)
-                let pi_props = cmd_float_props(true, 0.0f32, true, 2.0f32)
-                let pi_kids: Vec<i32> = [min_vol_idx]
-                let pitch_idx = cmd_push_arg(mut entries, "pitch", true, float_pid, move pi_props, -1, move pi_kids)
-                let vl_props = cmd_float_props(true, 0.0f32, false, 0.0f32)
-                let vl_kids: Vec<i32> = [pitch_idx]
-                let vol_idx = cmd_push_arg(mut entries, "volume", true, float_pid, move vl_props, -1, move vl_kids)
-                let po_props: Vec<u8> = [1u8]
-                let po_kids: Vec<i32> = [vol_idx]
-                let pos_idx = cmd_push_arg(mut entries, "pos", true, vec3_pid, move po_props, -1, move po_kids)
-                let tg_props: Vec<u8> = [2u8]
-                let tg_kids: Vec<i32> = [pos_idx]
-                let tgt_idx = cmd_push_arg(mut entries, "targets", true, ent_pid, move tg_props, -1, move tg_kids)
-                let sr_kids: Vec<i32> = [tgt_idx]
-                let src_idx = cmd_push_lit(mut entries, srcs[si], true, move sr_kids)
-                src_children.push(src_idx)
-            }
-            entries[su].children = move src_children
-        } else if p == "stopsound" {
-            entries[i].executable = false
-            let tgt_idx: i32 = -1
-            let ch_len = entries[i].children.len()
-            for k in 0..ch_len {
-                let ci = entries[i].children[k]
-                if ci >= 0 && ci.to_u64() < entries.len() {
-                    let cu = ci.to_u64()
-                    if entries[cu].kind == .Argument && entries[cu].name == "targets" {
-                        tgt_idx = ci
-                    }
-                }
-            }
-            if tgt_idx < 0 {
-                let tg_props: Vec<u8> = [2u8]
-                let no_kids: Vec<i32> = []
-                tgt_idx = cmd_push_arg(mut entries, "targets", true, ent_pid, move tg_props, -1, move no_kids)
-            }
-            let root_kids: Vec<i32> = [tgt_idx]
-            entries[i].children = move root_kids
-            let tu = tgt_idx.to_u64()
-            entries[tu].kind = xb_proto.CmdNodeKind.Argument
-            entries[tu].name = "targets"
-            entries[tu].executable = true
-            entries[tu].parser_id = ent_pid
-            entries[tu].props = [2u8]
-            entries[tu].suggestion = -1
-            let t_children: Vec<i32> = Vec.with_capacity(srcs.len() + 1u64)
-            let ss_props: Vec<u8> = []
-            let ss_kids: Vec<i32> = []
-            let star_snd_idx = cmd_push_arg(mut entries, "sound", true, rl_pid, move ss_props, 1, move ss_kids)
-            let st_kids: Vec<i32> = [star_snd_idx]
-            let star_idx = cmd_push_lit(mut entries, "*", false, move st_kids)
-            t_children.push(star_idx)
-            for si in 0..srcs.len() {
-                let s_props: Vec<u8> = []
-                let s_kids: Vec<i32> = []
-                let src_snd_idx = cmd_push_arg(mut entries, "sound", true, rl_pid, move s_props, 1, move s_kids)
-                let sr_kids: Vec<i32> = [src_snd_idx]
-                let src_idx = cmd_push_lit(mut entries, srcs[si], true, move sr_kids)
-                t_children.push(src_idx)
-            }
-            entries[tu].children = move t_children
-        }
-    }
-}
-
-priv fn cmd_str_bytes(s: str) -> Vec<u8> {
-    let w = xb_proto.PacketWriter.with_capacity(s.len() + 5u64)
-    w.write_str(s)
-    xb_proto.PacketWriter.into_vec(move w)
-}
-
-priv fn cmd_varint_bytes(v: i32) -> Vec<u8> {
-    let w = xb_proto.PacketWriter.with_capacity(5u64)
-    w.write_varint(v)
-    xb_proto.PacketWriter.into_vec(move w)
-}
-
-priv fn cmd_int_props(has_min: bool, min_v: i32, has_max: bool, max_v: i32) -> Vec<u8> {
-    let w = xb_proto.PacketWriter.with_capacity(9u64)
-    let flags: u8 = (if has_min { 1u8 } else { 0u8 }) | (if has_max { 2u8 } else { 0u8 })
-    w.write_u8(flags)
-    if has_min {
-        w.write_i32_be(min_v)
-    }
-    if has_max {
-        w.write_i32_be(max_v)
-    }
-    xb_proto.PacketWriter.into_vec(move w)
-}
-
-priv fn cmd_long_props(has_min: bool, min_v: i64, has_max: bool, max_v: i64) -> Vec<u8> {
-    let w = xb_proto.PacketWriter.with_capacity(17u64)
-    let flags: u8 = (if has_min { 1u8 } else { 0u8 }) | (if has_max { 2u8 } else { 0u8 })
-    w.write_u8(flags)
-    if has_min {
-        w.write_i64_be(min_v)
-    }
-    if has_max {
-        w.write_i64_be(max_v)
-    }
-    xb_proto.PacketWriter.into_vec(move w)
-}
-
-priv fn cmd_double_props(has_min: bool, min_v: f64, has_max: bool, max_v: f64) -> Vec<u8> {
-    let w = xb_proto.PacketWriter.with_capacity(17u64)
-    let flags: u8 = (if has_min { 1u8 } else { 0u8 }) | (if has_max { 2u8 } else { 0u8 })
-    w.write_u8(flags)
-    if has_min {
-        w.write_f64_be(min_v)
-    }
-    if has_max {
-        w.write_f64_be(max_v)
-    }
-    xb_proto.PacketWriter.into_vec(move w)
-}
-
-priv fn cmd_ocm_parent_name(graph: [xb_commands.OcmWireNode], idx: u64) -> str {
-    let p = graph[idx].parent
-    if p < 0 || p.to_u64() >= graph.len() {
-        return ""
-    }
-    graph[p.to_u64()].name.clone()
-}
-
-priv fn cmd_ocm_node_path(graph: [xb_commands.OcmWireNode], idx: u64) -> str {
-    let rev: Vec<str> = []
-    let cur: i32 = idx.to_i32()
-    let guard: u64 = 0u64
-    while cur > 0 && cur.to_u64() < graph.len() && guard < 32u64 {
-        let cu = cur.to_u64()
-        rev.push(graph[cu].name.clone())
-        cur = graph[cu].parent
-        guard += 1u64
-    }
-    let out = std.text.Builder.with_capacity(64u64)
-    let i = rev.len()
-    while i > 0u64 {
-        i -= 1u64
-        if out.len() > 0u64 {
-            out.push_str("/")
-        }
-        out.push_str(rev[i])
-    }
-    out.finish()
-}
-
-/// Resolves the `minecraft:context_key_set` protocol id for compute provider arguments
-/// from the enclosing grammar branch (`default` = 6, `block/computePos` = 7, `entity/computeTarget` = 8).
-priv fn cmd_ocm_compute_ctx_id(graph: [xb_commands.OcmWireNode], idx: u64) -> i32 {
-    let p = graph[idx].parent
-    if p < 0 || p.to_u64() >= graph.len() {
-        return 6
-    }
-    let gp = graph[p.to_u64()].parent
-    if gp < 0 || gp.to_u64() >= graph.len() {
-        return 6
-    }
-    let gname = graph[gp.to_u64()].name
-    if gname == "computePos" {
-        return 7
-    }
-    if gname == "computeTarget" {
-        return 8
-    }
-    if gname == "default" {
-        return 6
-    }
-    let ggp = graph[gp.to_u64()].parent
-    if ggp >= 0 && ggp.to_u64() < graph.len() {
-        let ggname = graph[ggp.to_u64()].name
-        if ggname == "block" {
-            return 7
-        }
-        if ggname == "entity" {
-            return 8
-        }
-    }
-    6
-}
-
-/// Resolves MC 26.4.1 parser registry id and exact serialized property bytes for an `OcmWireNode`.
-priv fn cmd_ocm_arg_info(
-    graph: [xb_commands.OcmWireNode],
-    idx: u64,
-    wn: view xb_commands.OcmWireNode,
-) -> (i32, Vec<u8>) {
-    let t = wn.arg_type
-    if t == "brigadier:bool" || t == "minecraft:bool" {
-        return (xb_proto.command_argument_type_id("minecraft:bool"), [])
-    }
-    if t == "brigadier:integer" || t == "minecraft:integer" {
-        return (
-            xb_proto.command_argument_type_id("minecraft:integer"),
-            cmd_int_props(wn.has_min_i32, wn.min_i32.to_i32(), wn.has_max_i32, wn.max_i32.to_i32()),
-        )
-    }
-    if t == "brigadier:long" || t == "minecraft:long" {
-        return (
-            xb_proto.command_argument_type_id("minecraft:long"),
-            cmd_long_props(wn.has_min_i32, wn.min_i32, wn.has_max_i32, wn.max_i32),
-        )
-    }
-    if t == "brigadier:float" || t == "minecraft:float" {
-        return (
-            xb_proto.command_argument_type_id("minecraft:float"),
-            cmd_float_props(wn.has_min_f64, wn.min_f64.to_f32(), wn.has_max_f64, wn.max_f64.to_f32()),
-        )
-    }
-    if t == "brigadier:double" || t == "minecraft:double" {
-        return (
-            xb_proto.command_argument_type_id("minecraft:double"),
-            cmd_double_props(wn.has_min_f64, wn.min_f64, wn.has_max_f64, wn.max_f64),
-        )
-    }
-    if t == "minecraft:time" {
-        return (
-            xb_proto.command_argument_type_id("minecraft:time"),
-            cmd_int_props(wn.has_min_i32, wn.min_i32.to_i32(), wn.has_max_i32, wn.max_i32.to_i32()),
-        )
-    }
-    if t == "minecraft:entities_single" {
-        return (xb_proto.command_argument_type_id("minecraft:entity"), [1u8])
-    }
-    if t == "minecraft:players" {
-        return (xb_proto.command_argument_type_id("minecraft:entity"), [2u8])
-    }
-    if t == "minecraft:player" || t == "minecraft:player_single" {
-        return (xb_proto.command_argument_type_id("minecraft:entity"), [3u8])
-    }
-    if t == "minecraft:entity" {
-        let flags: u8 = (if wn.single_result { 1u8 } else { 0u8 })
-            | (if wn.players_only { 2u8 } else { 0u8 })
-        return (xb_proto.command_argument_type_id("minecraft:entity"), [flags])
-    }
-    if t == "minecraft:score_holder_multi" {
-        return (xb_proto.command_argument_type_id("minecraft:score_holder"), [1u8])
-    }
-    if t == "minecraft:score_holder" {
-        let flags: u8 = if !wn.single_result { 1u8 } else { 0u8 }
-        return (xb_proto.command_argument_type_id("minecraft:score_holder"), [flags])
-    }
-    if t == "brigadier:string" || t == "minecraft:string"
-        || t == "word" || t == "phrase" || t == "greedy" {
-        if wn.str_type == "greedy" || t == "greedy" {
-            return (xb_proto.command_argument_type_id("minecraft:greedy_string"), [])
-        }
-        if wn.str_type == "phrase" || t == "phrase" {
-            return (xb_proto.command_argument_type_id("minecraft:quoted_string"), [])
-        }
-        return (xb_proto.command_argument_type_id("minecraft:word"), [])
-    }
-    if t == "brigadier:greedy" || t == "minecraft:greedy_string" {
-        return (xb_proto.command_argument_type_id("minecraft:greedy_string"), [])
-    }
-    if t == "brigadier:phrase" || t == "minecraft:quoted_string" {
-        return (xb_proto.command_argument_type_id("minecraft:quoted_string"), [])
-    }
-    if t == "minecraft:word" {
-        return (xb_proto.command_argument_type_id("minecraft:word"), [])
-    }
-    if t == "minecraft:vec2_plain" {
-        return (xb_proto.command_argument_type_id("minecraft:vec2"), [0u8])
-    }
-    if t == "minecraft:vec2" {
-        return (xb_proto.command_argument_type_id("minecraft:vec2"), [1u8])
-    }
-    if t == "minecraft:vec3_plain" {
-        return (xb_proto.command_argument_type_id("minecraft:vec3"), [0u8])
-    }
-    if t == "minecraft:vec3" {
-        let auto_center: u8 = if cmd_ocm_node_path(graph, idx) == "particle/name/pos/delta" {
-            0u8
-        } else {
-            1u8
-        }
-        return (xb_proto.command_argument_type_id("minecraft:vec3"), [auto_center])
-    }
-    if t == "minecraft:game_mode" || t == "minecraft:gamemode" {
-        return (xb_proto.command_argument_type_id("minecraft:gamemode"), [])
-    }
-    if t == "minecraft:sound" || t == "minecraft:post_effect"
-        || t == "minecraft:summon_entity" || t == "minecraft:available_sounds" {
-        return (xb_proto.command_argument_type_id("minecraft:resource_location"), [])
-    }
-    if t.starts_with("minecraft:resource:") {
-        let reg = if !wn.registry.is_empty() { wn.registry.clone() } else { t[19u64..t.len()].clone() }
-        return (xb_proto.command_argument_type_id("minecraft:resource"), cmd_str_bytes(reg))
-    }
-    if t.starts_with("minecraft:resource_key:") {
-        let reg = if !wn.registry.is_empty() { wn.registry.clone() } else { t[23u64..t.len()].clone() }
-        return (xb_proto.command_argument_type_id("minecraft:resource"), cmd_str_bytes(reg))
-    }
-    if t.starts_with("minecraft:resource_or_tag:") {
-        let reg = if !wn.registry.is_empty() { wn.registry.clone() } else { t[26u64..t.len()].clone() }
-        return (xb_proto.command_argument_type_id("minecraft:resource_or_tag"), cmd_str_bytes(reg))
-    }
-    if t.starts_with("minecraft:resource_or_tag_key:") {
-        let reg = if !wn.registry.is_empty() { wn.registry.clone() } else { t[30u64..t.len()].clone() }
-        return (xb_proto.command_argument_type_id("minecraft:resource_or_tag"), cmd_str_bytes(reg))
-    }
-    if t.starts_with("minecraft:resource_selector:") {
-        let reg = if !wn.registry.is_empty() { wn.registry.clone() } else { t[28u64..t.len()].clone() }
-        return (xb_proto.command_argument_type_id("minecraft:resource_selector"), cmd_str_bytes(reg))
-    }
-    if t == "minecraft:resource" || t == "minecraft:resource_key" {
-        return (xb_proto.command_argument_type_id("minecraft:resource"), cmd_str_bytes(wn.registry))
-    }
-    if t == "minecraft:resource_or_tag" || t == "minecraft:resource_or_tag_key" {
-        return (
-            xb_proto.command_argument_type_id("minecraft:resource_or_tag"),
-            cmd_str_bytes(wn.registry),
-        )
-    }
-    if t == "minecraft:resource_selector" {
-        return (
-            xb_proto.command_argument_type_id("minecraft:resource_selector"),
-            cmd_str_bytes(wn.registry),
-        )
-    }
-    if t == "minecraft:context_float_provider" {
-        return (
-            xb_proto.command_argument_type_id("minecraft:context_float_provider"),
-            cmd_varint_bytes(cmd_ocm_compute_ctx_id(graph, idx)),
-        )
-    }
-    if t == "minecraft:context_int_provider" {
-        return (
-            xb_proto.command_argument_type_id("minecraft:context_int_provider"),
-            cmd_varint_bytes(cmd_ocm_compute_ctx_id(graph, idx)),
-        )
-    }
-    if t == "minecraft:loot_modifier" {
-        return (
-            xb_proto.command_argument_type_id("minecraft:loot_modifier"),
-            cmd_varint_bytes(4),
-        )
-    }
-    if t == "minecraft:loot_predicate" {
-        return (
-            xb_proto.command_argument_type_id("minecraft:loot_predicate"),
-            cmd_varint_bytes(3),
-        )
-    }
-    if t == "minecraft:loot_table" {
-        let ctx_id = if cmd_ocm_parent_name(graph, idx) == "fish" { 11 } else { 2 }
-        return (
-            xb_proto.command_argument_type_id("minecraft:loot_table"),
-            cmd_varint_bytes(ctx_id),
-        )
-    }
-    if t == "minecraft:slot_source" {
-        return (
-            xb_proto.command_argument_type_id("minecraft:slot_source"),
-            cmd_varint_bytes(5),
-        )
-    }
-    if t == "minecraft:pattern" {
-        return (xb_proto.command_argument_type_id("minecraft:pattern"), [0u8, 0u8])
-    }
-    if t.starts_with("minecraft:") {
-        return (xb_proto.command_argument_type_id(t), [])
-    }
-    (xb_proto.command_argument_type_id("minecraft:word"), [])
+    cwt_wire_tree_for_ocm(xb_commands.ocm_fallback_tree(), op_level)
 }
 
 /// Builds `ClientboundCommandsPacket` directly from the shared verified `OcmTree`
-/// (exact BFS order, permissions, redirects, bounds, registry keys, and suggestion providers).
-/// Falls back to `wire_commands_tree(op_level)` only if `tree` is empty or invalid.
+/// (exact BFS order, permissions, redirects, bounds, registry keys, suggestion providers,
+/// and real runtime ops roots/aliases).
 pub fn wire_commands_tree_from_ocm(tree: xb_commands.OcmTree, op_level: u8) -> xb_proto.CommandsCb {
-    let graph = xb_commands.ocm_wire_graph_for(tree, op_level)
-    if graph.is_empty() {
-        return wire_commands_tree(op_level)
-    }
-    let entries: Vec<xb_proto.CmdWireNode> = Vec.with_capacity(graph.len())
-    for i in 0..graph.len() {
-        if graph.get_view(i) is .Some(wn) {
-            let pid: i32 = 0
-            let props: Vec<u8> = []
-            let sugg: i32 = -1
-            let slits: Vec<str> = []
-            if wn.kind == .Argument {
-                let info = cmd_ocm_arg_info(graph.view_of(), i, wn)
-                pid = info.0
-                props = move info.1
-                if !wn.provider.is_empty() {
-                    let sid = xb_proto.command_suggestion_type_id(wn.provider)
-                    if sid == 4 {
-                        if !wn.custom.is_empty() {
-                            sugg = 4
-                            for ck in 0..wn.custom.len() {
-                                slits.push(wn.custom[ck].clone())
-                            }
-                        }
-                    } else if sid >= 0 {
-                        sugg = sid
-                    }
-                }
-            }
-            let children: Vec<i32> = Vec.with_capacity(wn.children.len())
-            for k in 0..wn.children.len() {
-                children.push(wn.children[k])
-            }
-            entries.push(xb_proto.CmdWireNode {
-                kind: match wn.kind {
-                    .Root => xb_proto.CmdNodeKind.Root,
-                    .Literal => xb_proto.CmdNodeKind.Literal,
-                    .Argument => xb_proto.CmdNodeKind.Argument,
-                },
-                name: wn.name.clone(),
-                executable: wn.executable,
-                restricted: wn.restricted,
-                redirect: wn.redirect,
-                parser_id: pid,
-                props: move props,
-                suggestion: sugg,
-                suggestion_literals: move slits,
-                children: move children,
-            })
-        }
-    }
-    xb_proto.CommandsCb { entries: move entries, root_index: 0 }
+    cwt_wire_tree_for_ocm(tree, op_level)
 }
 
 /// Sends `ClientboundCommandsPacket` (id 17) with the tree for `op_level`.
-/// Walks the shared verified `srv.stage7.cmd_tree` whenever `srv.stage7.cmd_report_loaded`
-/// is true; otherwise falls back to `wire_commands_tree(op_level)`.
+/// Always projects from `srv.stage7.cmd_tree` (loaded report or canonical fallback).
 pub fn send_commands_packet(mut srv: ServerState, conn_id: xb_net.ConnId, op_level: u8) needs { xb_net.NetTransport } {
-    let tree = if srv.stage7.cmd_report_loaded {
-        wire_commands_tree_from_ocm(srv.stage7.cmd_tree, op_level)
-    } else {
-        wire_commands_tree(op_level)
-    }
+    let tree = command_viewer_wire_tree(mut srv, conn_id, op_level)
     srv.writer.clear()
     tree.encode(mut srv.writer)
     let _ = send_packet_from_writer(mut srv, conn_id, xb_proto.PLAY_CB_COMMANDS)

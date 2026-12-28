@@ -1,0 +1,326 @@
+/// Edge telemetry: authenticated `beichen:client_meta` (23 B) and
+/// `beichen:tcp_info` (53 B) payloads, Linux kernel `TCP_INFO` sampling via
+/// `std.os.Libc.getsockopt`, and Prometheus metrics rendering matching the
+/// reference edge proxy metric names.
+namespace xb_proxy_addons
+
+pub const TCP_INFO_CHANNEL: str = "beichen:tcp_info"
+pub const TCP_INFO_WIRE_VERSION: u8 = 1
+pub const TCP_INFO_BODY_LEN: u64 = 37
+pub const TCP_INFO_TAG_LEN: u64 = 16
+pub const TCP_INFO_PAYLOAD_LEN: u64 = 53
+
+pub const CLIENT_META_CHANNEL: str = "beichen:client_meta"
+pub const CLIENT_META_WIRE_VERSION: u8 = 1
+pub const CLIENT_META_PAYLOAD_LEN: u64 = 23
+pub const CLIENT_META_FLAG_BEDROCK: u8 = 1
+pub const TRANSLATOR_KIND_NATIVE: u8 = 0
+pub const TRANSLATOR_KIND_VIA: u8 = 1
+pub const TRANSLATOR_KIND_BEICHEN_VIA: u8 = 2
+pub const TRANSLATOR_KIND_GEYSER: u8 = 3
+
+// Linux `struct tcp_info` byte offsets (stable across x86_64/arm64, all u32 LE).
+// `tcpi_min_rtt` sits at offset 148, beyond `std.os.SockValue`'s 128-byte buffer.
+priv const LINUX_TCPI_LOST_OFF: u64 = 32
+priv const LINUX_TCPI_RETRANS_OFF: u64 = 36
+priv const LINUX_TCPI_LAST_ACK_RECV_OFF: u64 = 56
+priv const LINUX_TCPI_RTT_OFF: u64 = 68
+priv const LINUX_TCPI_RTTVAR_OFF: u64 = 72
+priv const LINUX_TCPI_TOTAL_RETRANS_OFF: u64 = 100
+priv const LINUX_TCPI_MIN_LEN: u32 = 104
+priv const LINUX_TCP_INFO_BUF_LEN: u32 = 128
+
+priv fn read_u32_be(buf: [u8], at: u64) -> u32 {
+    (buf[at].to_u32() << 24u32)
+        | (buf[at + 1u64].to_u32() << 16u32)
+        | (buf[at + 2u64].to_u32() << 8u32)
+        | buf[at + 3u64].to_u32()
+}
+
+priv fn read_u64_be(buf: [u8], at: u64) -> u64 {
+    let acc: u64 = 0
+    for i in 0u64..8u64 {
+        acc = (acc << 8u64) | buf[at + i].to_u64()
+    }
+    acc
+}
+
+priv fn sat_mul_u32(x: u32, k: u32) -> u32 {
+    let prod = x.to_u64() * k.to_u64()
+    if prod > 4294967295u64 { 4294967295u32 } else { prod.to_u32() }
+}
+
+@derive(Copy)
+pub struct ClientMeta {
+    pub protocol_version: i32
+    pub is_bedrock: bool
+    pub translator_kind: u8
+}
+
+@derive(Copy)
+pub struct TelemetrySample {
+    pub timestamp_us: u64
+    pub rtt_us: u32
+    pub rttvar_us: u32
+    pub min_rtt_us: u32
+    pub total_retrans: u32
+    pub lost: u32
+    pub retrans: u32
+    pub last_ack_age_us: u32
+}
+
+/// Builds `ClientMeta` from client protocol, Bedrock bridge flag, and passthrough flag.
+pub fn build_client_meta(protocol_version: i32, is_bedrock: bool, passthrough: bool) -> ClientMeta {
+    let kind = if is_bedrock {
+        TRANSLATOR_KIND_GEYSER
+    } else if passthrough {
+        TRANSLATOR_KIND_NATIVE
+    } else {
+        TRANSLATOR_KIND_BEICHEN_VIA
+    }
+    ClientMeta {
+        protocol_version: protocol_version,
+        is_bedrock: is_bedrock,
+        translator_kind: kind,
+    }
+}
+
+/// Encodes `version(1) | protocol BE(4) | flags(1) | kind(1) | hmac16`.
+pub fn encode_client_meta(meta: ClientMeta, secret: [u8]) -> Option<Vec<u8>> needs { xb_ossl.Ossl } {
+    if secret.len() == 0 {
+        return .None
+    }
+    let out = std.bytes.Bytes.with_capacity(CLIENT_META_PAYLOAD_LEN)
+    out.push_byte(CLIENT_META_WIRE_VERSION)
+    out.push_u32_be(meta.protocol_version.cast_unsigned())
+    let flags: u8 = if meta.is_bedrock { CLIENT_META_FLAG_BEDROCK } else { 0u8 }
+    out.push_byte(flags)
+    out.push_byte(meta.translator_kind)
+    let tag_opt = xb_ossl.hmac_sha256(secret, out.view_of())
+    let .Some(tag) = tag_opt else { return .None }
+    if tag.len() < 16 {
+        return .None
+    }
+    out.push_bytes(tag[0..16])
+    .Some(std.bytes.Bytes.into_vec(move out))
+}
+
+pub fn decode_and_verify_client_meta(payload: [u8], secret: [u8]) -> Option<ClientMeta> needs { xb_ossl.Ossl } {
+    if secret.len() == 0 || payload.len() != CLIENT_META_PAYLOAD_LEN || payload[0] != CLIENT_META_WIRE_VERSION {
+        return .None
+    }
+    let tag_opt = xb_ossl.hmac_sha256(secret, payload[0..7])
+    let .Some(tag) = tag_opt else { return .None }
+    if tag.len() < 16 {
+        return .None
+    }
+    if !xb_ossl.equal(tag[0..16], payload[7..23]) {
+        return .None
+    }
+    let proto = read_u32_be(payload, 1u64).cast_signed()
+    .Some(ClientMeta {
+        protocol_version: proto,
+        is_bedrock: (payload[5] & CLIENT_META_FLAG_BEDROCK) != 0,
+        translator_kind: payload[6],
+    })
+}
+
+/// Encodes `version(1) | timestamp_us BE(8) | 7 x u32 BE | hmac16` (53 bytes).
+pub fn encode_tcp_info(sample: TelemetrySample, secret: [u8]) -> Option<Vec<u8>> needs { xb_ossl.Ossl } {
+    if secret.len() == 0 {
+        return .None
+    }
+    let body = std.bytes.Bytes.with_capacity(TCP_INFO_PAYLOAD_LEN)
+    body.push_byte(TCP_INFO_WIRE_VERSION)
+    body.push_u64_be(sample.timestamp_us)
+    body.push_u32_be(sample.rtt_us)
+    body.push_u32_be(sample.rttvar_us)
+    body.push_u32_be(sample.min_rtt_us)
+    body.push_u32_be(sample.total_retrans)
+    body.push_u32_be(sample.lost)
+    body.push_u32_be(sample.retrans)
+    body.push_u32_be(sample.last_ack_age_us)
+    let tag_opt = xb_ossl.hmac_sha256(secret, body.view_of())
+    let .Some(tag) = tag_opt else { return .None }
+    if tag.len() < TCP_INFO_TAG_LEN {
+        return .None
+    }
+    body.push_bytes(tag[0..TCP_INFO_TAG_LEN])
+    .Some(std.bytes.Bytes.into_vec(move body))
+}
+
+/// Decodes and constant-time verifies a 53-byte `beichen:tcp_info` payload.
+pub fn decode_and_verify_tcp_info(payload: [u8], secret: [u8]) -> Option<TelemetrySample> needs { xb_ossl.Ossl } {
+    if secret.len() == 0 || payload.len() != TCP_INFO_PAYLOAD_LEN || payload[0] != TCP_INFO_WIRE_VERSION {
+        return .None
+    }
+    let tag_opt = xb_ossl.hmac_sha256(secret, payload[0..TCP_INFO_BODY_LEN])
+    let .Some(tag) = tag_opt else { return .None }
+    if tag.len() < TCP_INFO_TAG_LEN {
+        return .None
+    }
+    if !xb_ossl.equal(tag[0..TCP_INFO_TAG_LEN], payload[TCP_INFO_BODY_LEN..TCP_INFO_PAYLOAD_LEN]) {
+        return .None
+    }
+    .Some(TelemetrySample {
+        timestamp_us: read_u64_be(payload, 1u64),
+        rtt_us: read_u32_be(payload, 9u64),
+        rttvar_us: read_u32_be(payload, 13u64),
+        min_rtt_us: read_u32_be(payload, 17u64),
+        total_retrans: read_u32_be(payload, 21u64),
+        lost: read_u32_be(payload, 25u64),
+        retrans: read_u32_be(payload, 29u64),
+        last_ack_age_us: read_u32_be(payload, 33u64),
+    })
+}
+
+/// Samples live Linux kernel `TCP_INFO` from `fd` via `std.os.Libc.getsockopt`.
+/// `min_rtt_us` stays `0` because Linux `tcpi_min_rtt` sits at offset 148,
+/// beyond `std.os.SockValue`'s 128-byte buffer (never fabricated from `rtt_us`).
+/// Returns `None` off Linux, for invalid/non-TCP fds, or short kernel replies.
+pub fn sample_tcp_info(fd: i32) -> Option<TelemetrySample> needs { std.os.Libc, std.sys.Clock } {
+    if !std.os.linux() || fd < 0 {
+        return .None
+    }
+    let val = std.os.SockValue { bytes: [0u8; 128] }
+    let optlen = std.os.SockLen { len: LINUX_TCP_INFO_BUF_LEN }
+    let rc = try {
+        std.os.Libc.getsockopt(fd, std.os.IPPROTO_TCP, std.os.TCP_INFO, mut val, mut optlen)?
+    } catch {
+        std.os.Errno { .. } => return .None,
+    }
+    if rc != 0 || optlen.len < LINUX_TCPI_MIN_LEN {
+        return .None
+    }
+    let wall_ns = std.sys.Clock.wall().ns
+    let ts_us = if wall_ns > 0i64 { (wall_ns / 1000i64).to_u64() } else { 0u64 }
+    let last_ack_ms = std.os.SockValue.load_u32_le(val, LINUX_TCPI_LAST_ACK_RECV_OFF)
+    .Some(TelemetrySample {
+        timestamp_us: ts_us,
+        rtt_us: std.os.SockValue.load_u32_le(val, LINUX_TCPI_RTT_OFF),
+        rttvar_us: std.os.SockValue.load_u32_le(val, LINUX_TCPI_RTTVAR_OFF),
+        min_rtt_us: 0u32,
+        total_retrans: std.os.SockValue.load_u32_le(val, LINUX_TCPI_TOTAL_RETRANS_OFF),
+        lost: std.os.SockValue.load_u32_le(val, LINUX_TCPI_LOST_OFF),
+        retrans: std.os.SockValue.load_u32_le(val, LINUX_TCPI_RETRANS_OFF),
+        last_ack_age_us: sat_mul_u32(last_ack_ms, 1000u32),
+    })
+}
+
+pub struct ProxyMetrics {
+    pub connections_accepted: u64
+    pub status_pings: u64
+    pub logins_succeeded: u64
+    pub logins_failed: u64
+    pub packets_client_to_backend: u64
+    pub packets_backend_to_client: u64
+    pub bytes_client_to_backend: u64
+    pub bytes_backend_to_client: u64
+    pub backends_connected: u64
+    pub backends_failed: u64
+    pub packets_passthrough: u64
+    pub packets_translated: u64
+    pub server_switches: u64
+    pub limbo_reconnect_catches: u64
+    pub tcp_info_frames_sent: u64
+    pub spoofed_tcp_info_dropped: u64
+    pub auth_premium_logins: u64
+    pub auth_cracked_logins: u64
+    pub auth_session_resumes: u64
+    pub auth_totp_challenges: u64
+    pub auth_rejections: u64
+    pub auth_bruteforce_bans: u64
+    pub bans_login_blocked: u64
+    pub mutes_messages_blocked: u64
+}
+
+pub fn ProxyMetrics.new() -> ProxyMetrics {
+    ProxyMetrics {
+        connections_accepted: 0,
+        status_pings: 0,
+        logins_succeeded: 0,
+        logins_failed: 0,
+        packets_client_to_backend: 0,
+        packets_backend_to_client: 0,
+        bytes_client_to_backend: 0,
+        bytes_backend_to_client: 0,
+        backends_connected: 0,
+        backends_failed: 0,
+        packets_passthrough: 0,
+        packets_translated: 0,
+        server_switches: 0,
+        limbo_reconnect_catches: 0,
+        tcp_info_frames_sent: 0,
+        spoofed_tcp_info_dropped: 0,
+        auth_premium_logins: 0,
+        auth_cracked_logins: 0,
+        auth_session_resumes: 0,
+        auth_totp_challenges: 0,
+        auth_rejections: 0,
+        auth_bruteforce_bans: 0,
+        bans_login_blocked: 0,
+        mutes_messages_blocked: 0,
+    }
+}
+
+pub fn ProxyMetrics.render_prometheus(m: ProxyMetrics, online_players: u64, active_connections: u64, rejected: u64) -> str {
+    let out = ""
+    out.push("# HELP beichen_proxy_active_players Currently connected Play-state players.\n")
+    out.push("# TYPE beichen_proxy_active_players gauge\n")
+    out.push("beichen_proxy_active_players $online_players\n")
+    out.push("# HELP beichen_proxy_active_connections Currently open client TCP sockets.\n")
+    out.push("# TYPE beichen_proxy_active_connections gauge\n")
+    out.push("beichen_proxy_active_connections $active_connections\n")
+    out.push("# HELP beichen_proxy_rejected_total Connections rejected by anti-bot firewall.\n")
+    out.push("# TYPE beichen_proxy_rejected_total counter\n")
+    out.push("beichen_proxy_rejected_total $rejected\n")
+    out.push("# HELP beichen_proxy_connections_total Total accepted client connections.\n")
+    out.push("# TYPE beichen_proxy_connections_total counter\n")
+    out.push("beichen_proxy_connections_total ${m.connections_accepted}\n")
+    out.push("# HELP beichen_proxy_status_pings_total Total server-list status pings served.\n")
+    out.push("# TYPE beichen_proxy_status_pings_total counter\n")
+    out.push("beichen_proxy_status_pings_total ${m.status_pings}\n")
+    out.push("# HELP beichen_proxy_logins_total Total completed player logins.\n")
+    out.push("# TYPE beichen_proxy_logins_total counter\n")
+    out.push("beichen_proxy_logins_total ${m.logins_succeeded}\n")
+    out.push("# HELP beichen_proxy_packets_passthrough_total Zero-copy same-version Play packets forwarded.\n")
+    out.push("# TYPE beichen_proxy_packets_passthrough_total counter\n")
+    out.push("beichen_proxy_packets_passthrough_total ${m.packets_passthrough}\n")
+    out.push("# HELP beichen_proxy_packets_translated_total Cross-version translated packets (beichen-via).\n")
+    out.push("# TYPE beichen_proxy_packets_translated_total counter\n")
+    out.push("beichen_proxy_packets_translated_total ${m.packets_translated}\n")
+    out.push("# HELP beichen_proxy_server_switches_total Live Configuration-phase backend switches.\n")
+    out.push("# TYPE beichen_proxy_server_switches_total counter\n")
+    out.push("beichen_proxy_server_switches_total ${m.server_switches}\n")
+    out.push("# HELP beichen_proxy_limbo_reconnect_catches_total Players caught in reconnect Limbo.\n")
+    out.push("# TYPE beichen_proxy_limbo_reconnect_catches_total counter\n")
+    out.push("beichen_proxy_limbo_reconnect_catches_total ${m.limbo_reconnect_catches}\n")
+    out.push("# HELP beichen_proxy_tcp_info_frames_total Kernel TCP_INFO telemetry frames forwarded.\n")
+    out.push("# TYPE beichen_proxy_tcp_info_frames_total counter\n")
+    out.push("beichen_proxy_tcp_info_frames_total ${m.tcp_info_frames_sent}\n")
+    out.push("# HELP beichen_auth_premium_logins_total Mojang verified premium logins (FastLogin).\n")
+    out.push("# TYPE beichen_auth_premium_logins_total counter\n")
+    out.push("beichen_auth_premium_logins_total ${m.auth_premium_logins}\n")
+    out.push("# HELP beichen_auth_cracked_logins_total Auth Limbo cracked logins/registrations.\n")
+    out.push("# TYPE beichen_auth_cracked_logins_total counter\n")
+    out.push("beichen_auth_cracked_logins_total ${m.auth_cracked_logins}\n")
+    out.push("# HELP beichen_auth_session_resumes_total IP-bound auto-login session resumes.\n")
+    out.push("# TYPE beichen_auth_session_resumes_total counter\n")
+    out.push("beichen_auth_session_resumes_total ${m.auth_session_resumes}\n")
+    out.push("# HELP beichen_auth_totp_challenges_total TOTP 2FA challenges issued.\n")
+    out.push("# TYPE beichen_auth_totp_challenges_total counter\n")
+    out.push("beichen_auth_totp_challenges_total ${m.auth_totp_challenges}\n")
+    out.push("# HELP beichen_auth_rejections_total Logins refused by beichen-auth policy guards.\n")
+    out.push("# TYPE beichen_auth_rejections_total counter\n")
+    out.push("beichen_auth_rejections_total ${m.auth_rejections}\n")
+    out.push("# HELP beichen_auth_bruteforce_bans_total Automatic brute-force IP tempbans triggered.\n")
+    out.push("# TYPE beichen_auth_bruteforce_bans_total counter\n")
+    out.push("beichen_auth_bruteforce_bans_total ${m.auth_bruteforce_bans}\n")
+    out.push("# HELP beichen_bans_login_blocked_total Logins blocked by active bans or IP bans.\n")
+    out.push("# TYPE beichen_bans_login_blocked_total counter\n")
+    out.push("beichen_bans_login_blocked_total ${m.bans_login_blocked}\n")
+    out.push("# HELP beichen_bans_mutes_blocked_total Chat/command messages blocked by active mutes.\n")
+    out.push("# TYPE beichen_bans_mutes_blocked_total counter\n")
+    out.push("beichen_bans_mutes_blocked_total ${m.mutes_messages_blocked}\n")
+    out
+}

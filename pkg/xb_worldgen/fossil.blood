@@ -1,0 +1,377 @@
+/// Vanilla MC 26.4.1 `FossilFeature` (`minecraft:fossil`): places a paired
+/// base + overlay structure template with rotation, chunk-clipped bounding box,
+/// `OCEAN_FLOOR_WG`-based underground `targetY`, `max_empty_corners_allowed`
+/// check, and runtime-loaded `StructureProcessorList`s.
+/// Zero embedded Vanilla templates or assets; all assets load from operator data.
+namespace xb_worldgen
+
+
+// ---------------------------------------------------------------------------
+// Runtime loader for fossil templates & processor lists referenced by pack
+// ---------------------------------------------------------------------------
+
+priv fn fs_load_one_template(
+    vanilla_root: str,
+    template_id: str,
+    resolver: BlockStateResolver,
+    mut pack: FeatureDataPack,
+) needs { std.sys.Fs } {
+    if template_id.len() == 0u64 {
+        return
+    }
+    let norm = normalize_mc_id(template_id)
+    if pack.fossil_templates.contains(norm) {
+        return
+    }
+    let rel = strip_mc_prefix(norm)
+    let path = std.path.join(vanilla_root, "worldgen/structure/$rel.nbt")
+    let bytes = try { std.sys.Fs.read(path)? } catch {
+        std.sys.IoError { .. } => { return },
+    }
+    let tpl = try { decode_template_nbt(norm, bytes.view_of(), resolver)? } catch {
+        xb_worldgen_noise.WorldgenDataError.Io(_) | xb_worldgen_noise.WorldgenDataError.Parse(_) => {
+            return
+        },
+    }
+    pack.fossil_templates.insert(norm, tpl)
+}
+
+priv fn fs_load_one_processor_list(
+    vanilla_root: str,
+    list_id: str,
+    mut pack: FeatureDataPack,
+) needs { std.sys.Fs } {
+    if list_id.len() == 0u64 {
+        return
+    }
+    let norm = normalize_mc_id(list_id)
+    if pack.fossil_processor_lists.contains(norm) {
+        return
+    }
+    let rel = strip_mc_prefix(norm)
+    let path = std.path.join(vanilla_root, "worldgen/worldgen/processor_list/$rel.json")
+    let bytes = try { std.sys.Fs.read(path)? } catch {
+        std.sys.IoError { .. } => { return },
+    }
+    let pl = parse_processor_list_json(norm, bytes.view_of())
+    pack.fossil_processor_lists.insert(norm, pl)
+}
+
+/// Loads only the structure templates and processor lists referenced by
+/// `minecraft:fossil` configured features in `pack.fossil_extras`.
+pub fn ft_load_fossil_assets(
+    vanilla_root: str,
+    resolver: BlockStateResolver,
+    mut pack: FeatureDataPack,
+) needs { std.sys.Fs } {
+    for i in 0u64..pack.fossil_extras.len() {
+        let extra = pack.fossil_extras[i]
+        for j in 0u64..extra.fossil_structures.len() {
+            fs_load_one_template(vanilla_root, extra.fossil_structures[j], resolver, mut pack)
+        }
+        for j in 0u64..extra.overlay_structures.len() {
+            fs_load_one_template(vanilla_root, extra.overlay_structures[j], resolver, mut pack)
+        }
+        for j in 0u64..extra.fossil_processors.len() {
+            fs_load_one_processor_list(vanilla_root, extra.fossil_processors[j], mut pack)
+        }
+        for j in 0u64..extra.overlay_processors.len() {
+            fs_load_one_processor_list(vanilla_root, extra.overlay_processors[j], mut pack)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Transform, bounds, corner check, and block rotation helpers
+// ---------------------------------------------------------------------------
+
+/// `StructureTemplate.getZeroPositionWithTransform` for `Mirror.None`.
+pub fn fs_zero_pos_with_transform(
+    low_x: i32,
+    low_y: i32,
+    low_z: i32,
+    rot: Rotation,
+    size_x: i32,
+    size_z: i32,
+) -> (i32, i32, i32) {
+    let sx = size_x - 1
+    let sz = size_z - 1
+    match rot {
+        .Cw270 => (low_x, low_y, low_z + sx),
+        .Cw90 => (low_x + sz, low_y, low_z),
+        .Cw180 => (low_x + sx, low_y, low_z + sz),
+        .None => (low_x, low_y, low_z),
+    }
+}
+
+/// `StructureTemplate.getBoundingBox` for `Mirror.None` and zero pivot.
+pub fn fs_template_bbox(
+    pos_x: i32,
+    pos_y: i32,
+    pos_z: i32,
+    rot: Rotation,
+    size_x: i32,
+    size_y: i32,
+    size_z: i32,
+) -> (i32, i32, i32, i32, i32, i32) {
+    let (c1x, c1y, c1z) = rot.rotate_pos(0, 0, 0)
+    let (c2x, c2y, c2z) = rot.rotate_pos(size_x - 1, size_y - 1, size_z - 1)
+    let min_x = std.num.min(c1x, c2x) + pos_x
+    let min_y = std.num.min(c1y, c2y) + pos_y
+    let min_z = std.num.min(c1z, c2z) + pos_z
+    let max_x = std.num.max(c1x, c2x) + pos_x
+    let max_y = std.num.max(c1y, c2y) + pos_y
+    let max_z = std.num.max(c1z, c2z) + pos_z
+    (min_x, min_y, min_z, max_x, max_y, max_z)
+}
+
+priv fn fs_is_empty_corner_state(r: Region3x3, state: u32) -> bool {
+    if r.resolver.is_air(state) {
+        return true
+    }
+    if state == r.resolver.blocks.water || state == r.resolver.blocks.lava {
+        return true
+    }
+    if r.resolver.registry is .Some(reg) {
+        if reg.state_by_id(state) is .Some(sr) {
+            if reg.block_by_id(sr.block_id) is .Some(br) {
+                return br.name == "minecraft:water" || br.name == "minecraft:lava"
+            }
+        }
+    }
+    false
+}
+
+/// `FossilFeature.countEmptyCorners`: checks all 8 corners (even if degenerate).
+pub fn fs_count_empty_corners(
+    r: Region3x3,
+    x0: i32,
+    y0: i32,
+    z0: i32,
+    x1: i32,
+    y1: i32,
+    z1: i32,
+) -> i32 {
+    let count: i32 = 0
+    for i in 0i32..8i32 {
+        let cx = if (i & 1) != 0 { x1 } else { x0 }
+        let cy = if (i & 2) != 0 { y1 } else { y0 }
+        let cz = if (i & 4) != 0 { z1 } else { z0 }
+        if fs_is_empty_corner_state(r, r.get_block(cx, cy, cz)) {
+            count += 1
+        }
+    }
+    count
+}
+
+
+priv fn fs_existing_block_info(r: Region3x3, state: u32) -> (str, Map<str, str>) {
+    let props: Map<str, str> = Map.new()
+    if r.resolver.registry is .Some(reg) {
+        if reg.state_by_id(state) is .Some(sr) {
+            if reg.block_by_id(sr.block_id) is .Some(br) {
+                if reg.state_props(state) is .Some(ps) {
+                    for i in 0u64..ps.len() {
+                        props.insert(ps[i].0.clone(), ps[i].1.clone())
+                    }
+                }
+                return (br.name.clone(), props)
+            }
+        }
+    }
+    let b = r.resolver.blocks
+    if state == b.air || state == r.resolver.cave_air || state == r.resolver.void_air {
+        return ("minecraft:air", props)
+    }
+    if state == b.water { return ("minecraft:water", props) }
+    if state == b.lava { return ("minecraft:lava", props) }
+    if state == b.bedrock { return ("minecraft:bedrock", props) }
+    if state == b.stone { return ("minecraft:stone", props) }
+    if state == b.deepslate { return ("minecraft:deepslate", props) }
+    if state == b.dirt { return ("minecraft:dirt", props) }
+    if state == b.sand { return ("minecraft:sand", props) }
+    if state == b.gravel { return ("minecraft:gravel", props) }
+    if state == b.coal_ore { return ("minecraft:coal_ore", props) }
+    if state == r.resolver.bone_block { return ("minecraft:bone_block", props) }
+    ("", props)
+}
+
+priv fn fs_collect_processors(
+    pack: FeatureDataPack,
+    list_ids: [str],
+) -> Vec<StructureProcessorDef> {
+    let out: Vec<StructureProcessorDef> = []
+    for i in 0u64..list_ids.len() {
+        let norm = normalize_mc_id(list_ids[i])
+        if pack.fossil_processor_lists.get_view(norm) is .Some(pl) {
+            for j in 0u64..pl.processors.len() {
+                out.push(pl.processors[j].clone())
+            }
+        }
+    }
+    out
+}
+
+priv fn fs_place_template(
+    mut r: Region3x3,
+    tpl: StructureTemplate,
+    target_x: i32,
+    target_y: i32,
+    target_z: i32,
+    rot: Rotation,
+    bb_min_x: i32,
+    bb_min_y: i32,
+    bb_min_z: i32,
+    bb_max_x: i32,
+    bb_max_y: i32,
+    bb_max_z: i32,
+    processors: Vec<StructureProcessorDef>,
+    mut rng: xb_rng.WorldgenRandom,
+) {
+    // Unlike pool placement, fossils select a palette on the live decoration
+    // stream. Even a one-palette template consumes a bounded draw.
+    let palette = rng.next_int_bounded(tpl.palette_count().to_i32()).to_u64()
+    if tpl.size_x < 1 || tpl.size_y < 1 || tpl.size_z < 1 || tpl.blocks.len() == 0u64 {
+        return
+    }
+    for bi in 0u64..tpl.blocks.len() {
+        let blk = tpl.blocks[bi]
+        let (name, props, _) = tpl.resolve_block_in_palette(palette, blk)
+        let (rx, ry, rz) = rot.rotate_pos(blk.x, blk.y, blk.z)
+        let wx = target_x + rx
+        let wy = target_y + ry
+        let wz = target_z + rz
+        if wx < bb_min_x || wx > bb_max_x
+            || wy < bb_min_y || wy > bb_max_y
+            || wz < bb_min_z || wz > bb_max_z
+        {
+            continue
+        }
+        let existing_state = r.get_block(wx, wy, wz)
+        let (existing_name, existing_props) = fs_existing_block_info(r, existing_state)
+        let proc_out = apply_processors_to_block_full_ex(
+            processors, name, props, blk.nbt, "", existing_name, existing_props, -1,
+            blk.x, blk.y, blk.z, wx, wy, wz, target_x, target_y, target_z, false, mut rng,
+        )
+        let .Some((out_name, out_props, _)) = proc_out else { continue }
+        let state = transform_block_state(r.resolver, out_name, out_props, rot, Mirror.None)
+        let _ = r.set_block_with_flags(wx, wy, wz, state, 260)
+    }
+}
+
+/// `FossilFeature.place`: chooses a random rotation and template index from
+/// `pack.fossil_extras`, lowers `target_y` below `OCEAN_FLOOR_WG`, enforces
+/// `max_empty_corners_allowed`, and places base + overlay with their processor
+/// lists advancing `rng` directly (`flags = 260`).
+pub fn place_fossil_feature_in_pack(
+    pack: FeatureDataPack,
+    feat_idx: u32,
+    mut r: Region3x3,
+    origin: xb_math.BlockPos,
+    mut rng: xb_rng.WorldgenRandom,
+) -> bool {
+    let .Some(eidx) = pack.fossil_extra_map.lookup(feat_idx) else {
+        return false
+    }
+    if eidx.to_u64() >= pack.fossil_extras.len() {
+        return false
+    }
+    let extra = pack.fossil_extras[eidx.to_u64()]
+    let count = extra.fossil_structures.len()
+    if count == 0u64 || extra.overlay_structures.len() < count {
+        return false
+    }
+
+    let rotation = Rotation.random(mut rng)
+    let fossil_index = rng.next_int_bounded(count.to_i32()).to_u64()
+    let base_id = normalize_mc_id(extra.fossil_structures[fossil_index])
+    let overlay_id = normalize_mc_id(extra.overlay_structures[fossil_index])
+    let .Some(fossil_base) = pack.fossil_templates.get_view(base_id) else {
+        return false
+    }
+    let .Some(fossil_overlay) = pack.fossil_templates.get_view(overlay_id) else {
+        return false
+    }
+
+    let cx = origin.x >> 4
+    let cz = origin.z >> 4
+    let bb_min_x = (cx << 4) - 16
+    let bb_min_z = (cz << 4) - 16
+    let bb_max_x = (cx << 4) + 31
+    let bb_max_z = (cz << 4) + 31
+    let bb_min_y = r.min_y
+    let bb_max_y = r.max_y - 1
+
+    let (sx, _sy, sz) = rotation.rotate_size(fossil_base.size_x, fossil_base.size_y, fossil_base.size_z)
+    let low_x = origin.x - sx / 2
+    let low_z = origin.z - sz / 2
+
+    let lowest_surface_y = origin.y
+    for xscan in 0i32..sx {
+        for zscan in 0i32..sz {
+            let h = r.get_heightmap(.OceanFloorWg, low_x + xscan, low_z + zscan)
+            if h < lowest_surface_y {
+                lowest_surface_y = h
+            }
+        }
+    }
+
+    let target_y = std.num.max(lowest_surface_y - 15 - rng.next_int_bounded(10), r.min_y + 10)
+    let (target_x, target_pos_y, target_z) = fs_zero_pos_with_transform(
+        low_x,
+        target_y,
+        low_z,
+        rotation,
+        fossil_base.size_x,
+        fossil_base.size_z,
+    )
+    let (t_min_x, t_min_y, t_min_z, t_max_x, t_max_y, t_max_z) = fs_template_bbox(
+        target_x,
+        target_pos_y,
+        target_z,
+        rotation,
+        fossil_base.size_x,
+        fossil_base.size_y,
+        fossil_base.size_z,
+    )
+    if fs_count_empty_corners(r, t_min_x, t_min_y, t_min_z, t_max_x, t_max_y, t_max_z) > extra.max_empty_corners_allowed {
+        return false
+    }
+
+    let base_procs = fs_collect_processors(pack, extra.fossil_processors.view_of())
+    fs_place_template(
+        mut r,
+        fossil_base,
+        target_x,
+        target_pos_y,
+        target_z,
+        rotation,
+        bb_min_x,
+        bb_min_y,
+        bb_min_z,
+        bb_max_x,
+        bb_max_y,
+        bb_max_z,
+        base_procs,
+        mut rng,
+    )
+
+    let overlay_procs = fs_collect_processors(pack, extra.overlay_processors.view_of())
+    fs_place_template(
+        mut r,
+        fossil_overlay,
+        target_x,
+        target_pos_y,
+        target_z,
+        rotation,
+        bb_min_x,
+        bb_min_y,
+        bb_min_z,
+        bb_max_x,
+        bb_max_y,
+        bb_max_z,
+        overlay_procs,
+        mut rng,
+    )
+    true
+}

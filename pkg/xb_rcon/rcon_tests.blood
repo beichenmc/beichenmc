@@ -289,3 +289,121 @@ test "rcon server live loopback auth failure, auth success, exec, chunked reply,
         close(mut srv)
     }
 }
+
+priv fn run_single_cycle(
+    mut srv: RconServer,
+    cli: std.os.Fd,
+    req_id: i32,
+    cmd_text: str,
+    mut tx: std.bytes.Bytes,
+    mut rx: std.bytes.Bytes,
+    mut cmds: Vec<RconCommand>,
+) -> bool needs { std.sys.Poll, std.sys.Net } fails { std.sys.IoError } {
+    std.sys.Net.set_nonblocking(cli, true)?
+    tx.clear()
+    encode_rcon_packet(RconPacket { request_id: req_id, kind: RCON_AUTH, body: "cycle-secret" }, mut tx)
+    std.sys.Net.send(cli, tx.view_of())?
+    rx.clear()
+    let ar_opt = wait_client_packet(mut srv, cli, mut rx, mut cmds)
+    let .Some(ar) = ar_opt else { return false }
+    if ar.kind != RCON_AUTH_RESPONSE || ar.request_id != req_id {
+        return false
+    }
+    cmds.clear()
+    tx.clear()
+    encode_rcon_packet(RconPacket { request_id: req_id + 1, kind: RCON_EXEC, body: cmd_text.clone() }, mut tx)
+    std.sys.Net.send(cli, tx.view_of())?
+    let got_cmd = loop (iters: u64 = 0) {
+        if iters >= 5000 { break false }
+        poll_commands(mut srv, mut cmds)
+        if cmds.len() > 0 { break true }
+        continue(iters + 1)
+    }
+    if !got_cmd || cmds.len() != 1 || cmds[0].command != cmd_text {
+        return false
+    }
+    send_response(mut srv, cmds[0].client_fd, req_id + 1, "ok")
+    let rr_opt = wait_client_packet(mut srv, cli, mut rx, mut cmds)
+    match rr_opt {
+        .Some(rr) => rr.kind == RCON_RESPONSE && rr.request_id == req_id + 1 && rr.body == "ok",
+        .None => false,
+    }
+}
+
+priv fn wait_clients_drained(
+    mut srv: RconServer,
+    mut cmds: Vec<RconCommand>,
+) needs { std.sys.Poll, std.sys.Net } {
+    loop (iters: u64 = 0) {
+        if client_count(srv) == 0 || iters >= 5000 {
+            break
+        }
+        cmds.clear()
+        poll_commands(mut srv, mut cmds)
+        continue(iters + 1)
+    }
+}
+
+priv fn run_cycle_checked(
+    mut srv: RconServer,
+    addr: std.sys.SocketAddr,
+    req_id: i32,
+    cmd_text: str,
+    mut tx: std.bytes.Bytes,
+    mut rx: std.bytes.Bytes,
+    mut cmds: Vec<RconCommand>,
+) -> bool needs { std.sys.Poll, std.sys.Net } fails { std.sys.IoError } {
+    let cli = std.sys.Net.connect(addr, .None)?
+    let ok = try {
+        run_single_cycle(mut srv, cli, req_id, cmd_text, mut tx, mut rx, mut cmds)?
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    std.sys.Net.close_quiet(move cli)
+    // Drain disconnect event with a bounded wait so client_count settles on loopback EOF.
+    wait_clients_drained(mut srv, mut cmds)
+    ok
+}
+
+test "rcon server repeated op deop cycles, unauth exec ignored, and poll after close" {
+    provide { std.sys.Poll.Live, std.sys.Net.Live } {
+        let srv = RconServer.bind(RconConfig.loopback(0u16, "cycle-secret"))?
+        defer close(mut srv)
+        let port = local_port(srv)
+        let addr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(DEFAULT_BIND_IP), port)
+        let cmds: Vec<RconCommand> = Vec.new()
+        let tx = std.bytes.Bytes.with_capacity(256)
+        let rx = std.bytes.Bytes.with_capacity(4096)
+
+        // Unauthenticated EXEC must never emit a command or block later clients.
+        {
+            let unauth = std.sys.Net.connect(addr, .None)?
+            defer std.sys.Net.close_quiet(move unauth)
+            std.sys.Net.set_nonblocking(unauth, true)?
+            tx.clear()
+            encode_rcon_packet(RconPacket { request_id: 1, kind: RCON_EXEC, body: "op Ghost" }, mut tx)
+            std.sys.Net.send(unauth, tx.view_of())?
+            for _ in 0..16 {
+                poll_commands(mut srv, mut cmds)
+            }
+            assert cmds.len() == 0
+        }
+        wait_clients_drained(mut srv, mut cmds)
+
+        // Repeated op/deop cycles followed by stop.
+        for i in 0..6 {
+            let base = (i.to_i32() + 1) * 10
+            let cmd = if i % 2 == 0 { "op ParityActorA" } else { "deop ParityActorA" }
+            assert run_cycle_checked(mut srv, addr, base, cmd, mut tx, mut rx, mut cmds)?
+        }
+        assert run_cycle_checked(mut srv, addr, 100, "stop", mut tx, mut rx, mut cmds)?
+        assert client_count(srv) == 0
+
+        close(mut srv)
+        // Polling after close returns immediately on `s.closed` without touching closed sockets.
+        cmds.clear()
+        poll_commands(mut srv, mut cmds)
+        assert cmds.len() == 0
+        assert client_count(srv) == 0
+    }
+}

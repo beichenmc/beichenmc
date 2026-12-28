@@ -1,0 +1,149 @@
+/// Regression tests for `/locate biome` resolution, messages, dimensions and
+/// managed flat/void/region world settings.
+namespace xb_server
+
+priv fn lbt_tags_with_plains(plains_id: u32) -> xb_data.TagRegistry {
+    let by_registry: Map<str, Map<str, xb_data.TagEntry>> = Map.new()
+    let biome_tags: Map<str, xb_data.TagEntry> = Map.new()
+    let ids: Vec<u32> = []
+    ids.push(plains_id)
+    let sorted_ids: Vec<u32> = []
+    sorted_ids.push(plains_id)
+    biome_tags.insert(
+        "minecraft:test_biomes",
+        xb_data.TagEntry {
+            name: "minecraft:test_biomes",
+            ids: move ids,
+            sorted_ids: move sorted_ids,
+        },
+    )
+    by_registry.insert("minecraft:worldgen/biome", move biome_tags)
+    xb_data.TagRegistry { by_registry, total_tags: 1u64, total_members: 1u64 }
+}
+
+test "locate biome flat reports floor origin and rejects unknown, invalid and unavailable targets" {
+    let srv = ServerState.minimal(ServerConfig.default())
+    let plains_opt = srv.synced_registries.entry_index("minecraft:worldgen/biome", "minecraft:plains")
+    let .Some(plains_id) = plains_opt else { assert false; return }
+    srv.flat_spec.biome_id = plains_id
+
+    let hit = extra_locate_biome(srv, 0u64, -12.3, 65.9, -0.2, "minecraft:plains")
+    assert hit.contains("The nearest minecraft:plains is at [-13, 65, -1]")
+    assert hit.contains("(0 blocks away)")
+
+    let missing = extra_locate_biome(srv, 0u64, 0.0, 64.0, 0.0, "minecraft:nether_wastes")
+    assert missing.contains("Could not find a biome of type \"minecraft:nether_wastes\" nearby")
+
+    let unknown = extra_locate_biome(srv, 0u64, 0.0, 64.0, 0.0, "minecraft:nope")
+    assert unknown == "Can't find element 'minecraft:nope' of type 'minecraft:worldgen/biome'"
+
+    let invalid = extra_locate_biome(srv, 0u64, 0.0, 64.0, 0.0, "Minecraft:plains")
+    assert invalid == "Invalid ID"
+
+    srv.tags = .Some(move lbt_tags_with_plains(plains_id))
+    let tagged = extra_locate_biome(srv, 0u64, 10.0, 70.0, -5.0, "#minecraft:test_biomes")
+    assert tagged.contains("#minecraft:test_biomes (minecraft:plains)")
+    assert tagged.contains("[10, 70, -5]")
+
+    let missing_tag = extra_locate_biome(srv, 0u64, 0.0, 64.0, 0.0, "#minecraft:missing")
+    assert missing_tag == "Can't find tag 'minecraft:missing' of type 'minecraft:worldgen/biome'"
+}
+
+test "locate biome follows active and player dimensions instead of overworld flat" {
+    let srv = ServerState.minimal(ServerConfig.default())
+
+    // Active End uses the End sampler; the End centre biome is `the_end`.
+    srv.active_dim = 2u8
+    let end_out = extra_locate_biome(srv, 0u64, 0.0, 64.0, 0.0, "minecraft:the_end")
+    assert end_out.contains("The nearest minecraft:the_end is at [")
+
+    // Active Nether must not locate Overworld flat plains.
+    srv.active_dim = 1u8
+    let nether_miss = extra_locate_biome(srv, 0u64, 0.0, 64.0, 0.0, "minecraft:plains")
+    assert nether_miss.contains("Could not find a biome of type \"minecraft:plains\" nearby")
+
+    // With no execute override, the player's own dimension wins over active Overworld.
+    srv.active_dim = 0u8
+    let conn: u64 = 77u64
+    let _ = srv.stage10.player_dims.insert(conn, xb_survival.SurvivalDim.Nether)
+    let player_miss = extra_locate_biome(srv, conn, 0.0, 64.0, 0.0, "minecraft:plains")
+    assert player_miss.contains("Could not find a biome of type \"minecraft:plains\" nearby")
+}
+
+test "locate biome respects managed flat, void and region generators" {
+    let srv = ServerState.minimal(ServerConfig.default())
+
+    assert managed_create(mut srv, "flat_test", "overworld", "flat", 1i64)
+    let flat_code = srv.stage10.managed_names.lookup("flat_test") ?? 0u8
+    assert flat_code >= 3u8
+    srv.active_dim = flat_code
+    let flat_hit = extra_locate_biome(srv, 0u64, -4.2, 70.1, 2.9, "minecraft:plains")
+    assert flat_hit.contains("[-5, 70, 2]")
+    let flat_miss = extra_locate_biome(srv, 0u64, 0.0, 64.0, 0.0, "minecraft:nether_wastes")
+    assert flat_miss.contains("Could not find a biome of type \"minecraft:nether_wastes\" nearby")
+
+    assert managed_create(mut srv, "void_nether", "nether", "void", 2i64)
+    let void_code = srv.stage10.managed_names.lookup("void_nether") ?? 0u8
+    assert void_code >= 3u8
+    srv.active_dim = void_code
+    let void_hit = extra_locate_biome(srv, 0u64, 1.0, 64.0, 1.0, "minecraft:nether_wastes")
+    assert void_hit.contains("minecraft:nether_wastes")
+    assert void_hit.contains("[1, 64, 1]")
+
+    assert managed_create(mut srv, "region_test", "overworld", "region", 3i64)
+    let region_code = srv.stage10.managed_names.lookup("region_test") ?? 0u8
+    assert region_code >= 3u8
+    srv.active_dim = region_code
+    let region_miss = extra_locate_biome(srv, 0u64, 0.0, 64.0, 0.0, "minecraft:plains")
+    assert region_miss.contains("Could not find a biome of type \"minecraft:plains\" nearby")
+}
+
+test "locate biome dispatcher gates permissions and preserves structure handling" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let lay = hub.share()
+    provide { std.sys.MemFs, xb_plugins.HotLoader.Noop, xb_net.NetTransport.Loopback(lay) } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        let guest = xb_net.ConnId { raw: 999u64 }
+        let denied = handle_extra_command(
+            mut srv,
+            guest,
+            "Guest",
+            0.0,
+            64.0,
+            0.0,
+            0.0f32,
+            0.0f32,
+            .Locate { kind: "biome", target: "minecraft:plains" },
+        )
+        assert denied == "You do not have permission to use this command"
+
+        let console = xb_net.ConnId { raw: 0u64 }
+        let allowed = handle_extra_command(
+            mut srv,
+            console,
+            "Server",
+            0.0,
+            64.0,
+            0.0,
+            0.0f32,
+            0.0f32,
+            .Locate { kind: "biome", target: "minecraft:plains" },
+        )
+        assert allowed.contains("The nearest minecraft:plains is at [0, 64, 0]")
+
+        let structure = handle_extra_command(
+            mut srv,
+            console,
+            "Server",
+            0.0,
+            64.0,
+            0.0,
+            0.0f32,
+            0.0f32,
+            .Locate { kind: "structure", target: "#minecraft:villages" },
+        )
+        assert structure == "Structure tags are not supported by this server"
+    }
+    std.sync.Shared.release_mutex(move lay)
+    std.sync.Shared.release_mutex(move hub)
+}

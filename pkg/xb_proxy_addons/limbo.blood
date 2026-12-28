@@ -1,0 +1,268 @@
+/// Limbo / bot-challenge gate state: per-IP verification cache with TTL, challenge
+/// deadlines, and a bounded set of parked players awaiting backend recovery.
+namespace xb_proxy_addons
+
+pub struct LimboConfig {
+    pub enabled: bool
+    pub reconnect_on_backend_drop: bool
+    pub verify_timeout_secs: u64
+    pub verify_cache_ttl_secs: u64
+    pub reconnect_max_wait_secs: u64
+    pub brand: str
+}
+
+pub fn LimboConfig.disabled() -> LimboConfig {
+    LimboConfig {
+        enabled: false,
+        reconnect_on_backend_drop: false,
+        verify_timeout_secs: 60,
+        verify_cache_ttl_secs: 3600,
+        reconnect_max_wait_secs: 180,
+        brand: "XBeichen Proxy",
+    }
+}
+
+pub struct LimboGate {
+    pub cfg: LimboConfig
+    priv verified: Map<str, u64>
+    priv challenges: Map<str, u64>
+    priv parked: Map<str, u64>
+}
+
+pub fn LimboGate.new(cfg: LimboConfig) -> LimboGate {
+    LimboGate {
+        cfg: cfg.clone(),
+        verified: Map.new(),
+        challenges: Map.new(),
+        parked: Map.new(),
+    }
+}
+
+priv const LIMBO_MAX_VERIFIED: u64 = 65_536u64
+priv const LIMBO_MAX_CHALLENGES: u64 = 16_384u64
+priv const LIMBO_MAX_PARKED: u64 = 4_096u64
+
+priv fn limbo_secs_to_ms(secs: u64) -> u64 {
+    if secs > std.u64.MAX / 1_000u64 {
+        std.u64.MAX
+    } else {
+        secs * 1_000u64
+    }
+}
+
+priv fn limbo_elapsed_within(now_ms: u64, started_ms: u64, limit_ms: u64) -> bool {
+    now_ms >= started_ms && now_ms - started_ms <= limit_ms
+}
+
+priv fn limbo_ip_key(ip: str) -> str {
+    if parse_ip_addr(ip) is .Some(parsed) {
+        canonical_ip_text(parsed)
+    } else {
+        ip.trim().clone()
+    }
+}
+
+priv fn limbo_player_key(player: str) -> str {
+    std.text.ascii_lower_str(player.trim().clone())
+}
+
+priv fn limbo_first_key(keys: [str]) -> Option<str> {
+    if keys.len() > 0u64 {
+        .Some(keys[0u64].clone())
+    } else {
+        .None
+    }
+}
+
+priv fn limbo_prune_verified(mut g: LimboGate, now_ms: u64) {
+    if g.verified.len() == 0u64 {
+        return
+    }
+    let ttl_ms = limbo_secs_to_ms(g.cfg.verify_cache_ttl_secs)
+    let all = g.verified.keys_view()
+    let stale: Vec<str> = Vec.with_capacity(0u64)
+    for i in 0u64..all.len() {
+        let k = all[i].clone()
+        if g.verified.lookup(k.clone()) is .Some(seen) {
+            if !limbo_elapsed_within(now_ms, seen, ttl_ms) {
+                stale.push(k)
+            }
+        }
+    }
+    for i in 0u64..stale.len() {
+        let _ = g.verified.remove(stale[i].clone())
+    }
+}
+
+priv fn limbo_prune_challenges(mut g: LimboGate, now_ms: u64) {
+    if g.challenges.len() == 0u64 {
+        return
+    }
+    let limit_ms = limbo_secs_to_ms(g.cfg.verify_timeout_secs)
+    let all = g.challenges.keys_view()
+    let stale: Vec<str> = Vec.with_capacity(0u64)
+    for i in 0u64..all.len() {
+        let k = all[i].clone()
+        if g.challenges.lookup(k.clone()) is .Some(started) {
+            if !limbo_elapsed_within(now_ms, started, limit_ms) {
+                stale.push(k)
+            }
+        }
+    }
+    for i in 0u64..stale.len() {
+        let _ = g.challenges.remove(stale[i].clone())
+    }
+}
+
+priv fn limbo_prune_parked(mut g: LimboGate, now_ms: u64) {
+    if g.parked.len() == 0u64 {
+        return
+    }
+    let max_wait = limbo_secs_to_ms(g.cfg.reconnect_max_wait_secs)
+    let all = g.parked.keys_view()
+    let stale: Vec<str> = Vec.with_capacity(0u64)
+    for i in 0u64..all.len() {
+        let k = all[i].clone()
+        if g.parked.lookup(k.clone()) is .Some(v) {
+            if now_ms >= v && now_ms - v > max_wait {
+                stale.push(k)
+            }
+        }
+    }
+    for i in 0u64..stale.len() {
+        let _ = g.parked.remove(stale[i].clone())
+    }
+}
+
+priv fn limbo_json_escape(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b == '"' {
+            out.push_str("\\\"")
+        } else if b == '\\' {
+            out.push_str("\\\\")
+        } else if b == '\n' {
+            out.push_str("\\n")
+        } else if b == '\r' {
+            out.push_str("\\r")
+        } else if b == '\t' {
+            out.push_str("\\t")
+        } else if b < 0x20u8 {
+            out.push_byte(' ')
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? ""
+}
+
+pub fn LimboGate.mark_verified(mut g: LimboGate, ip: str, now_ms: u64) {
+    let key = limbo_ip_key(ip)
+    if key.is_empty() {
+        return
+    }
+    if !g.verified.contains(key.clone()) && g.verified.len() >= LIMBO_MAX_VERIFIED {
+        limbo_prune_verified(mut g, now_ms)
+        if g.verified.len() >= LIMBO_MAX_VERIFIED {
+            if limbo_first_key(g.verified.keys_view()) is .Some(victim) {
+                let _ = g.verified.remove(victim)
+            }
+        }
+    }
+    g.verified.insert(key, now_ms)
+}
+
+pub fn LimboGate.is_verified(g: LimboGate, ip: str, now_ms: u64) -> bool {
+    if !g.cfg.enabled {
+        return true
+    }
+    let key = limbo_ip_key(ip)
+    let .Some(seen) = g.verified.lookup(key) else {
+        return false
+    }
+    limbo_elapsed_within(now_ms, seen, limbo_secs_to_ms(g.cfg.verify_cache_ttl_secs))
+}
+
+pub fn LimboGate.begin_challenge(mut g: LimboGate, ip: str, now_ms: u64) {
+    let key = limbo_ip_key(ip)
+    if key.is_empty() {
+        return
+    }
+    if !g.challenges.contains(key.clone()) && g.challenges.len() >= LIMBO_MAX_CHALLENGES {
+        limbo_prune_challenges(mut g, now_ms)
+        if g.challenges.len() >= LIMBO_MAX_CHALLENGES {
+            if limbo_first_key(g.challenges.keys_view()) is .Some(victim) {
+                let _ = g.challenges.remove(victim)
+            }
+        }
+    }
+    g.challenges.insert(key, now_ms)
+}
+
+pub fn LimboGate.challenge_active(g: LimboGate, ip: str, now_ms: u64) -> bool {
+    let key = limbo_ip_key(ip)
+    let .Some(started) = g.challenges.lookup(key) else {
+        return false
+    }
+    limbo_elapsed_within(now_ms, started, limbo_secs_to_ms(g.cfg.verify_timeout_secs))
+}
+
+pub fn LimboGate.clear_challenge(mut g: LimboGate, ip: str) {
+    let key = limbo_ip_key(ip)
+    if !key.is_empty() {
+        let _ = g.challenges.remove(key)
+    }
+}
+
+/// Parks a player whose backend dropped while `reconnect-on-backend-drop` is active.
+/// Returns `false` if disabled, empty, already actively parked (preserving the
+/// original park timestamp), or at capacity after expiring stale entries.
+pub fn LimboGate.park(mut g: LimboGate, player: str, now_ms: u64) -> bool {
+    if !g.cfg.enabled || !g.cfg.reconnect_on_backend_drop {
+        return false
+    }
+    let key = limbo_player_key(player)
+    if key.is_empty() {
+        return false
+    }
+    let max_wait = limbo_secs_to_ms(g.cfg.reconnect_max_wait_secs)
+    if g.parked.lookup(key.clone()) is .Some(prev) {
+        if now_ms < prev || now_ms - prev <= max_wait {
+            return false
+        }
+        g.parked.insert(key, now_ms)
+        return true
+    }
+    if g.parked.len() >= LIMBO_MAX_PARKED {
+        limbo_prune_parked(mut g, now_ms)
+        if g.parked.len() >= LIMBO_MAX_PARKED {
+            return false
+        }
+    }
+    g.parked.insert(key, now_ms)
+    true
+}
+
+pub fn LimboGate.unpark(mut g: LimboGate, player: str) {
+    let key = limbo_player_key(player)
+    if !key.is_empty() {
+        let _ = g.parked.remove(key)
+    }
+}
+
+pub fn LimboGate.parked_count(g: LimboGate) -> u64 {
+    g.parked.len()
+}
+
+pub fn LimboGate.expire(mut g: LimboGate, now_ms: u64) {
+    limbo_prune_parked(mut g, now_ms)
+    limbo_prune_verified(mut g, now_ms)
+    limbo_prune_challenges(mut g, now_ms)
+}
+
+/// Human-readable restart message used when a backend is unreachable.
+pub fn restart_message(brand: str) -> str {
+    let safe = limbo_json_escape(brand)
+    "{\"text\":\"$safe: backend is restarting, please reconnect shortly.\"}"
+}

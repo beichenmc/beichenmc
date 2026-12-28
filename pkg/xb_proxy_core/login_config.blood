@@ -1,0 +1,633 @@
+/// Authentication policy configuration (`[auth]`) for `xbeichen_proxy`.
+/// Parses BeichenMC Rust `beichen-auth` TOML keys, preserves `"disabled"` and
+/// global `online-mode`, defaults to Rust values (`schema = "authme_fastlogin"`,
+/// `write_hash = "auto"`), and fails closed on unsupported modes/options without
+/// ever echoing DSNs, credentials, or secrets in diagnostics.
+namespace xb_proxy_core
+
+pub const DEFAULT_AUTH_REGISTRY_PATH: str = "auth-registries.bin"
+
+priv const DEFAULT_MOJANG_SESSION_URL: str = "https://sessionserver.mojang.com/session/minecraft/hasJoined"
+priv const DEFAULT_MOJANG_PROFILE_URL: str = "https://api.mojang.com/users/profiles/minecraft"
+priv const DEFAULT_MOJANG_FALLBACK_PROFILE_URL: str = "https://api.minecraftservices.com/minecraft/profile/lookup/name"
+
+pub struct LoginPolicy {
+    pub database: str
+    pub authme_table: str
+    pub fastlogin_table: str
+    pub auto_detect_mojang_premium: bool
+    pub auto_register_unknown: bool
+    pub auto_login_premium: bool
+    pub premium_uuid: bool
+    pub name_change_check: bool
+    pub fail_closed_on_mojang_error: bool
+    pub sessions_enabled: bool
+    pub session_ttl_secs: u64
+    pub auth_timeout_secs: u64
+    pub reminder_interval_secs: u64
+    pub max_login_attempts: u64
+    pub kick_on_wrong_password: bool
+    pub force_single_session: bool
+    pub prevent_other_case: bool
+    pub max_reg_per_ip: u64
+    pub min_password_len: u64
+    pub max_password_len: u64
+    pub register_require_confirm: bool
+    pub registration_enabled: bool
+    pub kick_non_registered: bool
+    pub switch_mode: bool
+    pub bruteforce_max_attempts: u64
+    pub bruteforce_window_secs: u64
+    pub bruteforce_tempban_secs: u64
+    pub mojang_request_limit_per_10m: u64
+    pub require_totp_for_premium: bool
+    pub write_hash: str
+    pub schema: str
+    pub rehash_on_login: bool
+    pub isolate_premium_collisions: bool
+    pub registry_path: str
+}
+
+pub fn LoginPolicy.new() -> LoginPolicy {
+    LoginPolicy {
+        database: "",
+        authme_table: "authme",
+        fastlogin_table: "premium",
+        auto_detect_mojang_premium: true,
+        auto_register_unknown: true,
+        auto_login_premium: true,
+        premium_uuid: true,
+        name_change_check: true,
+        fail_closed_on_mojang_error: true,
+        sessions_enabled: true,
+        session_ttl_secs: 3600u64,
+        auth_timeout_secs: 60u64,
+        reminder_interval_secs: 5u64,
+        max_login_attempts: 5u64,
+        kick_on_wrong_password: false,
+        force_single_session: true,
+        prevent_other_case: true,
+        max_reg_per_ip: 5u64,
+        min_password_len: 5u64,
+        max_password_len: 30u64,
+        register_require_confirm: true,
+        registration_enabled: true,
+        kick_non_registered: false,
+        switch_mode: false,
+        bruteforce_max_attempts: 10u64,
+        bruteforce_window_secs: 600u64,
+        bruteforce_tempban_secs: 900u64,
+        mojang_request_limit_per_10m: 600u64,
+        require_totp_for_premium: false,
+        write_hash: "auto",
+        schema: "authme_fastlogin",
+        rehash_on_login: false,
+        isolate_premium_collisions: false,
+        registry_path: DEFAULT_AUTH_REGISTRY_PATH,
+    }
+}
+
+priv fn unquote_auth_str(s: str) -> str {
+    let t = s.trim()
+    if t.len() >= 2 && t.starts_with("'") && t.ends_with("'") {
+        return t[1..t.len() - 1].clone()
+    }
+    unquote(t)
+}
+
+priv fn parse_auth_bool(s: str) -> Option<bool> {
+    let t = std.text.ascii_lower_str(s.trim())
+    if t == "true" || t == "1" || t == "yes" {
+        .Some(true)
+    } else if t == "false" || t == "0" || t == "no" {
+        .Some(false)
+    } else {
+        .None
+    }
+}
+
+priv fn parse_auth_u64(s: str) -> Option<u64> {
+    let t = s.trim()
+    if t.is_empty() {
+        return .None
+    }
+    try {
+        .Some(std.num.parse_u64(t)?)
+    } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow { .. } => .None,
+    }
+}
+
+priv fn parse_auth_string_array_strict(s: str) -> Option<Vec<str>> {
+    let t = s.trim()
+    if !t.starts_with("[") || !t.ends_with("]") {
+        return .None
+    }
+    let out: Vec<str> = Vec.new()
+    let inner = t[1..t.len() - 1].trim()
+    if inner.is_empty() {
+        return .Some(out)
+    }
+    let parts = inner.split(",")
+    for i in 0..parts.len() {
+        let p = parts[i].trim()
+        if !p.is_empty() {
+            out.push(unquote_auth_str(p))
+        }
+    }
+    .Some(out)
+}
+
+priv fn set_auth_error(mut cfg: Config, msg: str) {
+    if cfg.auth_error.is_empty() {
+        cfg.auth_error = msg.clone()
+    }
+}
+
+priv fn trim_trailing_slash(s: str) -> str {
+    if s.ends_with("/") && s.len() > 1 {
+        return s[0..s.len() - 1].clone()
+    }
+    s.clone()
+}
+
+priv fn is_default_url(val: str, expected: str) -> bool {
+    trim_trailing_slash(val.trim()) == expected
+}
+
+/// Validates an SQL table identifier strictly (`[A-Za-z_][A-Za-z0-9_]*`, max 64 bytes).
+pub fn is_valid_sql_ident(name: str) -> bool {
+    let n = name.len()
+    if n == 0 || n > 64 {
+        return false
+    }
+    let first = name.byte(0)
+    let first_ok = (first >= 'a' && first <= 'z') || (first >= 'A' && first <= 'Z') || first == '_'
+    if !first_ok {
+        return false
+    }
+    for i in 1..n {
+        let b = name.byte(i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+priv fn normalize_auth_schema(raw: str) -> Option<str> {
+    let v = std.text.ascii_lower_str(raw.trim())
+    if v == "auto" || v == "authme_fastlogin" || v == "authme-fastlogin" || v == "authme_and_fastlogin" {
+        .Some("authme_fastlogin")
+    } else {
+        .None
+    }
+}
+
+priv fn normalize_write_hash(raw: str) -> Option<str> {
+    let v = std.text.ascii_lower_str(raw.trim())
+    if v == "auto" {
+        .Some("auto")
+    } else if v == "authme_sha256" || v == "authme-sha256" || v == "authme" || v == "sha256" {
+        .Some("authme_sha256")
+    } else if v == "bcrypt" {
+        .Some("bcrypt")
+    } else if v == "argon2id" {
+        .Some("argon2id")
+    } else if v == "pbkdf2_sha256" || v == "pbkdf2-sha256" {
+        .Some("pbkdf2_sha256")
+    } else {
+        .None
+    }
+}
+
+priv fn has_control_byte(s: str) -> bool {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < 0x20u8 || b == 0x7fu8 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn has_control_or_ws(s: str) -> bool {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b <= 0x20u8 || b == 0x7fu8 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn valid_port_str(s: str) -> bool {
+    if s.is_empty() || s.len() > 5 {
+        return false
+    }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < '0' || b > '9' {
+            return false
+        }
+    }
+    let port_opt = parse_auth_u64(s)
+    match port_opt {
+        .Some(port) => port >= 1u64 && port <= 65535u64,
+        .None => false,
+    }
+}
+
+/// Validates a `mysql://` or `mariadb://` DSN structurally without ever echoing its contents.
+pub fn validate_mysql_dsn(dsn: str) -> str {
+    if dsn.is_empty() {
+        return "[auth].database is required when auth.mode is \"hybrid\" or \"offline\" (expected mysql:// or mariadb:// DSN)"
+    }
+    if dsn.len() > 2048u64 {
+        return "[auth].database exceeds maximum DSN length (2048 bytes)"
+    }
+    let separator = dsn.find("://") ?? dsn.len()
+    let scheme = dsn[0..separator]
+    if separator == dsn.len() || (!std.text.eq_ignore_ascii_case(scheme, "mysql") && !std.text.eq_ignore_ascii_case(scheme, "mariadb")) {
+        return "[auth].database must use the mysql:// or mariadb:// scheme (only existing MySQL/MariaDB tables are supported)"
+    }
+    if has_control_or_ws(dsn) {
+        return "[auth].database must not contain whitespace or control characters"
+    }
+    let rest = dsn[separator + 3..dsn.len()]
+    let q_pos = try {
+        rest.find("?")?
+    } catch {
+        std.NotFound {} => rest.len()
+    }
+    let before_q = rest[0..q_pos]
+    let slash_pos = try {
+        before_q.find("/")?
+    } catch {
+        std.NotFound {} => return "[auth].database must include a /<database> name"
+    }
+    let authority = before_q[0..slash_pos]
+    let db_name = before_q[slash_pos + 1..before_q.len()]
+    if db_name.is_empty() {
+        return "[auth].database must include a non-empty database name"
+    }
+    // Passwords may contain '@'; split at the last '@' in the authority segment.
+    let at_pos = authority.len()
+    for i in 0..authority.len() {
+        if authority.byte(i) == '@' {
+            at_pos = i
+        }
+    }
+    let hostport = if at_pos < authority.len() {
+        authority[at_pos + 1..authority.len()]
+    } else {
+        authority
+    }
+    if hostport.is_empty() {
+        return "[auth].database must include a non-empty host"
+    }
+    if hostport.starts_with("[") {
+        let close_pos = try {
+            hostport.find("]")?
+        } catch {
+            std.NotFound {} => return "[auth].database has an unclosed IPv6 host bracket"
+        }
+        if close_pos <= 1 {
+            return "[auth].database has an empty IPv6 host"
+        }
+        if close_pos + 1 < hostport.len() {
+            if hostport.byte(close_pos + 1) != ':' {
+                return "[auth].database has an invalid host:port separator"
+            }
+            let port_str = hostport[close_pos + 2..hostport.len()]
+            if !valid_port_str(port_str) {
+                return "[auth].database has an invalid port (expected 1-65535)"
+            }
+        }
+    } else {
+        let colon_pos = try {
+            hostport.find(":")?
+        } catch {
+            std.NotFound {} => hostport.len()
+        }
+        if colon_pos == 0 {
+            return "[auth].database must include a non-empty host"
+        }
+        if colon_pos < hostport.len() {
+            let port_str = hostport[colon_pos + 1..hostport.len()]
+            if !valid_port_str(port_str) {
+                return "[auth].database has an invalid port (expected 1-65535)"
+            }
+        }
+    }
+    ""
+}
+
+priv fn apply_auth_bool(mut cfg: Config, key: str, raw: str) -> Option<bool> {
+    let parsed = parse_auth_bool(raw)
+    if parsed is .None {
+        set_auth_error(mut cfg, "invalid boolean value for [auth].$key")
+    }
+    parsed
+}
+
+priv fn apply_auth_u64(mut cfg: Config, key: str, raw: str) -> Option<u64> {
+    let parsed = parse_auth_u64(raw)
+    if parsed is .None {
+        set_auth_error(mut cfg, "invalid unsigned integer value for [auth].$key")
+    }
+    parsed
+}
+
+/// Applies one key/value pair from `[auth]` (with `key` already ASCII-lowercased).
+/// Never echoes DSNs, passwords, or secret values into `cfg.auth_error`.
+/// Unrecognized cosmetic keys are intentionally ignored (no blanket failure).
+pub fn apply_auth_entry(mut cfg: Config, key: str, val: str) {
+    if key == "mode" {
+        cfg.auth_mode = std.text.ascii_lower_str(unquote_auth_str(val).trim())
+    } else if key == "database" {
+        cfg.auth.database = unquote_auth_str(val).trim().clone()
+    } else if key == "fastlogin-database" {
+        if !unquote_auth_str(val).trim().is_empty() {
+            set_auth_error(mut cfg, "[auth].fastlogin-database is not supported (use a single mysql:// or mariadb:// [auth].database)")
+        }
+    } else if key == "schema" {
+        let raw = unquote_auth_str(val)
+        match normalize_auth_schema(raw) {
+            .Some(norm) => { cfg.auth.schema = norm },
+            .None => { set_auth_error(mut cfg, "unsupported [auth].schema (only \"authme_fastlogin\" / \"auto\" is supported)") },
+        }
+    } else if key == "auto-create-tables" {
+        if apply_auth_bool(mut cfg, key, val) is .Some(v) {
+            if v {
+                set_auth_error(mut cfg, "[auth].auto-create-tables = true is not supported (existing tables only)")
+            }
+        }
+    } else if key == "authme-table" {
+        cfg.auth.authme_table = unquote_auth_str(val).trim().clone()
+    } else if key == "fastlogin-table" {
+        cfg.auth.fastlogin_table = unquote_auth_str(val).trim().clone()
+    } else if key == "write-hash" {
+        let raw = unquote_auth_str(val)
+        match normalize_write_hash(raw) {
+            .Some(norm) => { cfg.auth.write_hash = norm },
+            .None => { set_auth_error(mut cfg, "unsupported [auth].write-hash (expected auto, authme_sha256, bcrypt, argon2id, or pbkdf2_sha256)") },
+        }
+    } else if key == "rehash-on-login" {
+        if apply_auth_bool(mut cfg, key, val) is .Some(v) {
+            cfg.auth.rehash_on_login = v
+        }
+    } else if key == "auto-detect-mojang-premium" || key == "auto-register-premium" {
+        if apply_auth_bool(mut cfg, key, val) is .Some(v) {
+            cfg.auth.auto_detect_mojang_premium = v
+        }
+    } else if key == "auto-register-unknown" {
+        if apply_auth_bool(mut cfg, key, val) is .Some(v) {
+            cfg.auth.auto_register_unknown = v
+        }
+    } else if key == "auto-login-premium" {
+        if apply_auth_bool(mut cfg, key, val) is .Some(v) {
+            cfg.auth.auto_login_premium = v
+        }
+    } else if key == "premium-uuid" {
+        if apply_auth_bool(mut cfg, key, val) is .Some(v) {
+            cfg.auth.premium_uuid = v
+        }
+    } else if key == "name-change-check" {
+        if apply_auth_bool(mut cfg, key, val) is .Some(v) {
+            cfg.auth.name_change_check = v
+        }
+    } else if key == "second-attempt-cracked" {
+        if apply_auth_bool(mut cfg, key, val) is .Some(v) {
+            if v {
+                set_auth_error(mut cfg, "[auth].second-attempt-cracked = true is not supported")
+            }
+        }
+    } else if key == "switch-mode" {
+        if apply_auth_bool(mut cfg, key, val) is .Some(v) {
+            cfg.auth.switch_mode = v
+        }
+    } else if key == "fail-closed-on-mojang-error" {
+        if apply_auth_bool(mut cfg, key, val) is .Some(v) {
+            cfg.auth.fail_closed_on_mojang_error = v
+        }
+    } else if key == "mojang-request-limit-per-10m" {
+        if apply_auth_u64(mut cfg, key, val) is .Some(v) {
+            cfg.auth.mojang_request_limit_per_10m = v
+        }
+    } else if key == "mojang-session-url" {
+        let raw = unquote_auth_str(val)
+        if !is_default_url(raw, DEFAULT_MOJANG_SESSION_URL) {
+            set_auth_error(mut cfg, "custom [auth].mojang-session-url is not supported")
+        }
+    } else if key == "mojang-profile-url" {
+        let raw = unquote_auth_str(val)
+        if !is_default_url(raw, DEFAULT_MOJANG_PROFILE_URL) {
+            set_auth_error(mut cfg, "custom [auth].mojang-profile-url is not supported")
+        }
+    } else if key == "mojang-fallback-profile-url" {
+        let raw = unquote_auth_str(val)
+        if !is_default_url(raw, DEFAULT_MOJANG_FALLBACK_PROFILE_URL) {
+            set_auth_error(mut cfg, "custom [auth].mojang-fallback-profile-url is not supported")
+        }
+    } else if key == "sessions-enabled" {
+        if apply_auth_bool(mut cfg, key, val) is .Some(v) {
+            cfg.auth.sessions_enabled = v
+        }
+    } else if key == "session-ttl-secs" {
+        if apply_auth_u64(mut cfg, key, val) is .Some(v) {
+            cfg.auth.session_ttl_secs = v
+        }
+    } else if key == "auth-timeout-secs" {
+        if apply_auth_u64(mut cfg, key, val) is .Some(v) {
+            cfg.auth.auth_timeout_secs = v
+        }
+    } else if key == "reminder-interval-secs" {
+        if apply_auth_u64(mut cfg, key, val) is .Some(v) {
+            cfg.auth.reminder_interval_secs = v
+        }
+    } else if key == "max-login-attempts" {
+        if apply_auth_u64(mut cfg, key, val) is .Some(v) {
+            cfg.auth.max_login_attempts = v
+        }
+    } else if key == "kick-on-wrong-password" {
+        if apply_auth_bool(mut cfg, key, val) is .Some(v) {
+            cfg.auth.kick_on_wrong_password = v
+        }
+    } else if key == "force-single-session" {
+        if apply_auth_bool(mut cfg, key, val) is .Some(v) {
+            cfg.auth.force_single_session = v
+        }
+    } else if key == "prevent-other-case" {
+        if apply_auth_bool(mut cfg, key, val) is .Some(v) {
+            cfg.auth.prevent_other_case = v
+        }
+    } else if key == "max-reg-per-ip" {
+        if apply_auth_u64(mut cfg, key, val) is .Some(v) {
+            cfg.auth.max_reg_per_ip = v
+        }
+    } else if key == "max-login-per-ip" {
+        if apply_auth_u64(mut cfg, key, val) is .Some(v) {
+            if v > 0u64 {
+                set_auth_error(mut cfg, "[auth].max-login-per-ip > 0 is not supported (must be 0)")
+            }
+        }
+    } else if key == "min-password-len" {
+        if apply_auth_u64(mut cfg, key, val) is .Some(v) {
+            cfg.auth.min_password_len = v
+        }
+    } else if key == "max-password-len" {
+        if apply_auth_u64(mut cfg, key, val) is .Some(v) {
+            cfg.auth.max_password_len = v
+        }
+    } else if key == "register-require-confirm" {
+        if apply_auth_bool(mut cfg, key, val) is .Some(v) {
+            cfg.auth.register_require_confirm = v
+        }
+    } else if key == "registration-enabled" {
+        if apply_auth_bool(mut cfg, key, val) is .Some(v) {
+            cfg.auth.registration_enabled = v
+        }
+    } else if key == "kick-non-registered" {
+        if apply_auth_bool(mut cfg, key, val) is .Some(v) {
+            cfg.auth.kick_non_registered = v
+        }
+    } else if key == "bruteforce-max-attempts" {
+        if apply_auth_u64(mut cfg, key, val) is .Some(v) {
+            cfg.auth.bruteforce_max_attempts = v
+        }
+    } else if key == "bruteforce-window-secs" {
+        if apply_auth_u64(mut cfg, key, val) is .Some(v) {
+            cfg.auth.bruteforce_window_secs = v
+        }
+    } else if key == "bruteforce-tempban-secs" {
+        if apply_auth_u64(mut cfg, key, val) is .Some(v) {
+            cfg.auth.bruteforce_tempban_secs = v
+        }
+    } else if key == "require-totp-for-premium" {
+        if apply_auth_bool(mut cfg, key, val) is .Some(v) {
+            cfg.auth.require_totp_for_premium = v
+        }
+    } else if key == "require-totp-for-permission" {
+        if !unquote_auth_str(val).trim().is_empty() {
+            set_auth_error(mut cfg, "[auth].require-totp-for-permission is not supported")
+        }
+    } else if key == "floodgate-policy" {
+        let policy = std.text.ascii_lower_str(unquote_auth_str(val).trim())
+        if policy != "require-auth" {
+            set_auth_error(mut cfg, "unsupported [auth].floodgate-policy (only \"require-auth\" is supported)")
+        }
+    } else if key == "unrestricted-names" {
+        match parse_auth_string_array_strict(val) {
+            .Some(list) => {
+                if list.len() > 0 {
+                    set_auth_error(mut cfg, "[auth].unrestricted-names is not supported (must be empty)")
+                }
+            },
+            .None => {
+                set_auth_error(mut cfg, "invalid array for [auth].unrestricted-names")
+            },
+        }
+    } else if key == "allow-restricted-users" {
+        if apply_auth_bool(mut cfg, key, val) is .Some(v) {
+            if v {
+                set_auth_error(mut cfg, "[auth].allow-restricted-users = true is not supported")
+            }
+        }
+    } else if key == "restricted-users" {
+        let t = val.trim()
+        if !(t.starts_with("{") && t.ends_with("}") && t[1..t.len() - 1].trim().is_empty()) {
+            set_auth_error(mut cfg, "[auth].restricted-users is not supported")
+        }
+    } else if key.starts_with("restricted-users.") {
+        set_auth_error(mut cfg, "[auth].restricted-users is not supported")
+    } else if key == "isolate-premium-collisions" {
+        if apply_auth_bool(mut cfg, key, val) is .Some(v) {
+            cfg.auth.isolate_premium_collisions = v
+        }
+    } else if key == "registry-path" || key == "registry_path" {
+        cfg.auth.registry_path = unquote_auth_str(val).trim().clone()
+    }
+    // Other Rust cosmetic/UX keys (welcome-*, limbo-bossbar-*, limbo-blindness,
+    // display-other-accounts*, totp-issuer, floodgate-prefix, unsafe-passwords,
+    // quick-commands-delay-ms, allow-self-unregister, kick-non-registered-message,
+    // mojang-cache-ttl-secs, mojang-negative-cache-ttl-secs, etc.) are ignored
+    // rather than failing closed on unrelated cosmetic options.
+}
+
+/// Validates `[auth]` mode and `LoginPolicy` invariants.
+/// Returns `""` on success or a safe diagnostic message (never echoing DSNs/passwords).
+pub fn validate_auth_config(cfg: Config) -> str {
+    let mode = cfg.auth_mode
+    if mode != "disabled" && mode != "online" && mode != "offline" && mode != "hybrid" {
+        return "unsupported [auth].mode (expected \"disabled\", \"online\", \"offline\", or \"hybrid\")"
+    }
+    if mode == "disabled" || mode == "online" {
+        return ""
+    }
+    if !cfg.auth_error.is_empty() {
+        return cfg.auth_error.clone()
+    }
+    let dsn_err = validate_mysql_dsn(cfg.auth.database)
+    if !dsn_err.is_empty() {
+        return dsn_err
+    }
+    if normalize_auth_schema(cfg.auth.schema) is .None {
+        return "unsupported [auth].schema (only \"authme_fastlogin\" / \"auto\" is supported)"
+    }
+    if cfg.auth.rehash_on_login {
+        return "[auth].rehash-on-login must be false for shared AuthMe accounts"
+    }
+    if normalize_write_hash(cfg.auth.write_hash) is .None {
+        return "unsupported [auth].write-hash (expected auto, authme_sha256, bcrypt, argon2id, or pbkdf2_sha256)"
+    }
+    if !is_valid_sql_ident(cfg.auth.authme_table) {
+        return "invalid [auth].authme-table identifier (expected ASCII [A-Za-z_][A-Za-z0-9_]*, max 64 bytes)"
+    }
+    if !is_valid_sql_ident(cfg.auth.fastlogin_table) {
+        return "invalid [auth].fastlogin-table identifier (expected ASCII [A-Za-z_][A-Za-z0-9_]*, max 64 bytes)"
+    }
+    if cfg.auth.registry_path.trim().is_empty() || has_control_byte(cfg.auth.registry_path) {
+        return "invalid [auth].registry-path (must be non-empty without control characters)"
+    }
+    if cfg.auth.min_password_len < 1u64 {
+        return "[auth].min-password-len must be >= 1"
+    }
+    if cfg.auth.max_password_len < cfg.auth.min_password_len {
+        return "[auth].max-password-len must be >= min-password-len"
+    }
+    if cfg.auth.max_password_len > 1024u64 {
+        return "[auth].max-password-len must be <= 1024"
+    }
+    if cfg.auth.auth_timeout_secs < 1u64 {
+        return "[auth].auth-timeout-secs must be >= 1"
+    }
+    if cfg.auth.max_login_attempts < 1u64 {
+        return "[auth].max-login-attempts must be >= 1"
+    }
+    if cfg.auth.sessions_enabled && cfg.auth.session_ttl_secs < 1u64 {
+        return "[auth].session-ttl-secs must be >= 1 when sessions-enabled = true"
+    }
+    if cfg.auth.bruteforce_max_attempts > 0u64 {
+        if cfg.auth.bruteforce_window_secs < 1u64 {
+            return "[auth].bruteforce-window-secs must be >= 1 when bruteforce-max-attempts > 0"
+        }
+        if cfg.auth.bruteforce_tempban_secs < 1u64 {
+            return "[auth].bruteforce-tempban-secs must be >= 1 when bruteforce-max-attempts > 0"
+        }
+    }
+    if mode == "hybrid" && cfg.auth.auto_detect_mojang_premium && cfg.auth.mojang_request_limit_per_10m < 1u64 {
+        return "[auth].mojang-request-limit-per-10m must be >= 1 when auto-detect-mojang-premium = true"
+    }
+    if cfg.auth.isolate_premium_collisions {
+        if cfg.forwarding_mode != "modern" {
+            return "[auth].isolate-premium-collisions = true requires player-info-forwarding-mode = \"modern\""
+        }
+        if !cfg.auth.premium_uuid {
+            return "[auth].isolate-premium-collisions = true requires [auth].premium-uuid = true"
+        }
+    }
+    ""
+}

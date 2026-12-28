@@ -44,11 +44,13 @@ priv fn pb_block_name_at(srv: ServerState, bx: i32, by: i32, bz: i32) -> str {
 }
 
 priv fn pb_is_water_name(name: str) -> bool {
-    name.contains("minecraft:water")
+    name == "minecraft:water"
+        || name == "minecraft:flowing_water"
+        || name == "minecraft:bubble_column"
 }
 
 priv fn pb_is_lava_name(name: str) -> bool {
-    name.contains("minecraft:lava")
+    name == "minecraft:lava" || name == "minecraft:flowing_lava"
 }
 
 priv fn pb_is_climbable_name(name: str) -> bool {
@@ -56,7 +58,7 @@ priv fn pb_is_climbable_name(name: str) -> bool {
 }
 
 priv fn pb_is_fire_name(name: str) -> bool {
-    name.contains("minecraft:fire") || name.contains("minecraft:soul_fire")
+    name == "minecraft:fire" || name == "minecraft:soul_fire"
 }
 
 priv fn pb_landing_kind_for_name(name: str) -> u8 {
@@ -75,24 +77,122 @@ priv fn pb_landing_kind_for_name(name: str) -> u8 {
     }
 }
 
-/// Samples the blocks at feet (`y`), body (`y + 0.5`), eyes (`y + 1.62`),
-/// and support (`y - 0.2`) without allocating collections.
-pub fn player_env_flags(srv: ServerState, x: f64, y: f64, z: f64) -> PlayerEnvFlags {
-    let bx = floor_to_i32(x)
-    let bz = floor_to_i32(z)
-    let feet = pb_block_name_at(srv, bx, floor_to_i32(y), bz)
-    let body = pb_block_name_at(srv, bx, floor_to_i32(y + PB_BODY_HEIGHT), bz)
-    let eyes = pb_block_name_at(srv, bx, floor_to_i32(y + PB_EYE_HEIGHT), bz)
-    let support = pb_block_name_at(srv, bx, floor_to_i32(y - PB_SUPPORT_OFFSET), bz)
+priv fn pb_player_env_flags_with_dims(
+    srv: ServerState,
+    x: f64,
+    y: f64,
+    z: f64,
+    half_w: f64,
+    height: f64,
+    eye_height: f64,
+) -> PlayerEnvFlags {
+    if !is_valid_finite_f64(x) || !is_valid_finite_f64(y) || !is_valid_finite_f64(z) {
+        return PlayerEnvFlags {
+            in_water_body: false,
+            in_water_eyes: false,
+            in_lava: false,
+            on_climbable: false,
+            in_cobweb: false,
+            in_fire: false,
+            landing_block_kind: 0u8,
+        }
+    }
+    let box = xb_math.Aabb.new(x - half_w, y, z - half_w, x + half_w, y + height, z + half_w)
+    let in_water_body = fp_box_in_water(srv, box)
+    let in_water_eyes = fp_eye_in_water(srv, x, y + eye_height, z)
+    let in_lava = false
+    let in_fire = false
+    let in_cobweb = false
+    let x0 = xb_math.floor_f64(box.min_x + FP_BOX_EPS)
+    let x1 = xb_math.floor_f64(box.max_x - FP_BOX_EPS)
+    let y0 = xb_math.floor_f64(box.min_y + FP_BOX_EPS)
+    let y1 = xb_math.floor_f64(box.max_y - FP_BOX_EPS)
+    let z0 = xb_math.floor_f64(box.min_z + FP_BOX_EPS)
+    let z1 = xb_math.floor_f64(box.max_z - FP_BOX_EPS)
+    let bx = x0
+    while bx <= x1 {
+        let by = y0
+        while by <= y1 {
+            let bz = z0
+            while bz <= z1 {
+                let st = srv.world.get_block(xb_math.BlockPos.new(bx, by, bz))
+                if st != 0u32 {
+                    if !in_lava {
+                        let fs = fp_fluid_of_state(srv, st)
+                        if fs.kind == xb_fluids.FluidKind.Lava {
+                            let surface = by.to_f64() + fp_fluid_surface_height(srv, bx, by, bz, fs)
+                            if surface > box.min_y {
+                                in_lava = true
+                            }
+                        }
+                    }
+                    if !in_fire {
+                        if srv.stage6.blocks.meta(st).kind == xb_blocks.BlockKind.Fire
+                            || pb_is_fire_name(s6_block_name_for_state(srv, st))
+                        {
+                            in_fire = true
+                        }
+                    }
+                    if !in_cobweb && s6_state_name_is(srv, st, "minecraft:cobweb") {
+                        in_cobweb = true
+                    }
+                }
+                bz += 1i32
+            }
+            by += 1i32
+        }
+        bx += 1i32
+    }
+    let cx = floor_to_i32(x)
+    let cz = floor_to_i32(z)
+    let body_h = if height < 1.0 { height * 0.5 } else { PB_BODY_HEIGHT }
+    let feet = pb_block_name_at(srv, cx, floor_to_i32(y), cz)
+    let body = pb_block_name_at(srv, cx, floor_to_i32(y + body_h), cz)
+    let support = pb_block_name_at(srv, cx, floor_to_i32(y - PB_SUPPORT_OFFSET), cz)
     PlayerEnvFlags {
-        in_water_body: pb_is_water_name(feet) || pb_is_water_name(body),
-        in_water_eyes: pb_is_water_name(eyes),
-        in_lava: pb_is_lava_name(feet) || pb_is_lava_name(body),
+        in_water_body,
+        in_water_eyes,
+        in_lava,
         on_climbable: pb_is_climbable_name(feet) || pb_is_climbable_name(body),
-        in_cobweb: feet.contains("cobweb") || body.contains("cobweb"),
-        in_fire: pb_is_fire_name(feet) || pb_is_fire_name(body),
+        in_cobweb,
+        in_fire,
         landing_block_kind: pb_landing_kind_for_name(support),
     }
+}
+
+/// Samples player environment flags using the standing hitbox, exact fluid
+/// surface heights, full box overlap for water/lava/fire/cobweb, and support
+/// block at `y - 0.2`.
+pub fn player_env_flags(srv: ServerState, x: f64, y: f64, z: f64) -> PlayerEnvFlags {
+    pb_player_env_flags_with_dims(
+        srv,
+        x,
+        y,
+        z,
+        xb_player.PLAYER_HALF_WIDTH,
+        xb_player.PLAYER_HEIGHT,
+        PB_EYE_HEIGHT,
+    )
+}
+
+/// Session-aware variant using the player's active pose box/eye heights
+/// (standing, crouching, swimming, sleeping).
+pub fn player_env_flags_for_session(
+    srv: ServerState,
+    s: Session,
+    x: f64,
+    y: f64,
+    z: f64,
+) -> PlayerEnvFlags {
+    pb_player_env_flags_with_dims(
+        srv,
+        x,
+        y,
+        z,
+        fp_player_half_width(s),
+        fp_player_height(s),
+        fp_player_eye_height(s),
+    )
 }
 
 /// Multiplier applied to raw fall damage for the landing environment.
@@ -173,6 +273,28 @@ priv fn pb_decay_velocity(v: f64, factor: f64) -> f64 {
     }
 }
 
+/// Environmental hits start with a detached session. Expose it to listeners
+/// and keep their changes even on cancellation. None means they removed it.
+priv fn environmental_damage_amount(
+    mut srv: ServerState, mut s: Session, kind: xb_combat.DamageKind, cause: str, amount: f32,
+) -> Option<f32> needs { xb_net.NetTransport, xb_plugins.HotLoader } {
+    if amount <= 0.0f32 || !s7_damage_allowed(srv, s, 0u64, cause, kind, amount) {
+        return .Some(0.0f32)
+    }
+    if srv.hot_plugins.is_empty() { return .Some(amount) }
+
+    let conn = s.conn_id
+    let owned = std.mem.replace(mut s, Session.new(conn, ""))
+    srv.sessions.insert(conn.raw, move owned)
+    let (decision, edited) = dispatch_plugin_combat_event_detailed(
+        mut srv, xb_api.HOT_EVENT_PLAYER_DAMAGE, conn.raw, 0u64, "", amount.to_f64(), cause,
+    )
+    let .Some(back) = srv.sessions.remove(conn.raw) else { return .None }
+    let _ = std.mem.replace(mut s, move back)
+    if decision is .Cancel { .. } || s.vitals.dead { return .Some(0.0f32) }
+    .Some(edited.to_f32())
+}
+
 /// Validates a client movement packet and applies it to the session when legal.
 /// Non-finite coordinates and absurd survival teleports are rejected with a
 /// corrective `PlayerPosition` packet (incrementing `next_teleport_id`).
@@ -207,11 +329,13 @@ pub fn validate_and_apply_player_move(
         }
     }
 
-    let env = player_env_flags(srv, new_x, new_y, new_z)
+    let env = player_env_flags_for_session(srv, s, new_x, new_y, new_z)
     let in_water = env.in_water_body || env.in_water_eyes
     let horiz_dist = horiz_dist_sq.sqrt()
-    let sprinting = s.sprinting && !s.sneaking
     let flying = s.vitals.gamemode.allows_flying()
+    let sprinting = s.sprinting
+        && !s.sneaking
+        && (flying || (xb_player.can_sprint(s.vitals.food) && !xb_player.has(s.vitals.effects, .Blindness)))
 
     if !flying {
         if in_water && horiz_dist > 0.0 {

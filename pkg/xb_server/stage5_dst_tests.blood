@@ -215,15 +215,20 @@ test "stage5 dst 2-player pvp shield axe totem death drop conservation respawn a
         assert req1 == "Equipped Bob diamond_armor"
         s5_send_carried_item(hub, alice, 0i16)
         step_tick(mut srv, .Some(0u64))
+        let _ = drain_s2c(hub, alice)
         let _ = drain_s2c(hub, bob)
 
         s5_send_attack(hub, alice, bob_eid)
         step_tick(mut srv, .Some(0u64))
+        let alice_hit = drain_s2c(hub, alice)
         let bob_hit = drain_s2c(hub, bob)
+        assert s5_count_pkt(bob_hit.view_of(), xb_proto.PLAY_CB_PLAYER_COMBAT_ENTER) == 1u64
         assert s5_count_pkt(bob_hit.view_of(), xb_proto.PLAY_CB_HURT_ANIMATION) == 1u64
         assert s5_count_pkt(bob_hit.view_of(), xb_proto.PLAY_CB_DAMAGE_EVENT) == 1u64
         assert s5_count_pkt(bob_hit.view_of(), xb_proto.PLAY_CB_SET_ENTITY_MOTION) == 1u64
         assert s5_count_pkt(bob_hit.view_of(), xb_proto.PLAY_CB_SET_HEALTH) >= 1u64
+        assert s5_count_pkt(alice_hit.view_of(), xb_proto.PLAY_CB_PLAYER_COMBAT_ENTER) == 0u64
+        assert s5_count_pkt(alice_hit.view_of(), xb_proto.PLAY_CB_HURT_ANIMATION) == 0u64
         let (h_after_hit, _) = handle_rcon_command(mut srv, "xhealth Bob")
         if srv.sessions.get_view(bob.raw) is .Some(bs_hit) {
             assert bs_hit.vitals.health < 20.0f32
@@ -247,7 +252,8 @@ test "stage5 dst 2-player pvp shield axe totem death drop conservation respawn a
         s5_send_attack(hub, alice, bob_eid)
         step_tick(mut srv, .Some(0u64))
         let bob_blk = drain_s2c(hub, bob)
-        assert s5_count_pkt(bob_blk.view_of(), xb_proto.PLAY_CB_ENTITY_EVENT) >= 1u64
+        assert s5_count_pkt(bob_blk.view_of(), xb_proto.PLAY_CB_ENTITY_EVENT) == 0u64
+        assert s5_count_pkt(bob_blk.view_of(), xb_proto.PLAY_CB_SOUND) >= 1u64
         if srv.sessions.get_view(bob.raw) is .Some(bs_blk) {
             assert bs_blk.vitals.health == 20.0f32
         } else {
@@ -590,6 +596,17 @@ priv fn s5_send_player_input(
     send_c2s(hub, id, xb_proto.PLAY_SB_PLAYER_INPUT, w)
 }
 
+priv fn s5_send_player_command(
+    hub: std.sync.Shared<std.sync.Mutex<xb_net.LoopbackHub>>,
+    id: xb_net.ConnId,
+    entity_id: i32,
+    action: i32,
+) {
+    let w = xb_proto.PacketWriter.new()
+    xb_proto.PlayerCommand { entity_id, action, data: 0 }.encode(mut w)
+    send_c2s(hub, id, xb_proto.PLAY_SB_PLAYER_COMMAND, w)
+}
+
 test "stage5 regression guards: chunk-crossing drop dead spectator pearl fall wither despawn void armor shield" {
     let cfg = ServerConfig.default()
     cfg.compression_threshold = -1
@@ -724,6 +741,7 @@ test "stage5 regression guards: chunk-crossing drop dead spectator pearl fall wi
         assert rd_dead.contains("dead=true")
         assert srv.projectiles.is_empty()
         s5_send_move_pos(hub, bob, 40.5, -60.0, 40.5, true)
+        s5_send_player_command(hub, bob, bob_eid, xb_proto.PLAYER_CMD_START_SPRINTING)
         s5_send_player_input(hub, bob, xb_proto.INPUT_SPRINT)
         s5_send_carried_item(hub, bob, 5i16)
         step_tick(mut srv, .Some(0u64))
@@ -737,20 +755,74 @@ test "stage5 regression guards: chunk-crossing drop dead spectator pearl fall wi
         s5_send_client_command(hub, bob, xb_proto.CLIENT_CMD_PERFORM_RESPAWN)
         step_tick(mut srv, .Some(0u64))
 
-        // 6. LOW: PlayerInput clears sprinting when INPUT_SPRINT bit is unset.
-        s5_send_player_input(hub, bob, xb_proto.INPUT_SPRINT)
+        // 6. PlayerInput carries raw keyboard state and never overrides PlayerCommand sprint state.
+        // Double-tap W: START_SPRINTING survives INPUT_FORWARD without INPUT_SPRINT.
+        s5_send_player_command(hub, bob, bob_eid, xb_proto.PLAYER_CMD_START_SPRINTING)
+        s5_send_player_input(hub, bob, xb_proto.INPUT_FORWARD)
         step_tick(mut srv, .Some(0u64))
         if srv.sessions.get_view(bob.raw) is .Some(b6a) {
             assert b6a.sprinting
         } else {
             assert false
         }
-        s5_send_player_input(hub, bob, 0u8)
+        // STOP_SPRINTING is not undone by a held INPUT_SPRINT key bit.
+        s5_send_player_command(hub, bob, bob_eid, xb_proto.PLAYER_CMD_STOP_SPRINTING)
+        s5_send_player_input(hub, bob, xb_proto.INPUT_SPRINT)
         step_tick(mut srv, .Some(0u64))
         if srv.sessions.get_view(bob.raw) is .Some(b6b) {
             assert !b6b.sprinting
         } else {
             assert false
+        }
+        // Sneaking in Survival clears active sprint and blocks START_SPRINTING.
+        s5_send_player_command(hub, bob, bob_eid, xb_proto.PLAYER_CMD_START_SPRINTING)
+        s5_send_player_input(hub, bob, xb_proto.INPUT_SHIFT)
+        step_tick(mut srv, .Some(0u64))
+        if srv.sessions.get_view(bob.raw) is .Some(b6c) {
+            assert !b6c.sprinting
+        } else {
+            assert false
+        }
+        s5_send_player_command(hub, bob, bob_eid, xb_proto.PLAYER_CMD_START_SPRINTING)
+        step_tick(mut srv, .Some(0u64))
+        if srv.sessions.get_view(bob.raw) is .Some(b6d) {
+            assert !b6d.sprinting
+        } else {
+            assert false
+        }
+        s5_send_player_input(hub, bob, 0u8)
+        step_tick(mut srv, .Some(0u64))
+        // Food <= 6 blocks START_SPRINTING in Survival.
+        if srv.sessions.remove(bob.raw) is .Some(bs_f) {
+            bs_f.vitals.food.food = 6
+            srv.sessions.insert(bob.raw, move bs_f)
+        }
+        s5_send_player_command(hub, bob, bob_eid, xb_proto.PLAYER_CMD_START_SPRINTING)
+        step_tick(mut srv, .Some(0u64))
+        if srv.sessions.get_view(bob.raw) is .Some(b6e) {
+            assert !b6e.sprinting
+        } else {
+            assert false
+        }
+        if srv.sessions.remove(bob.raw) is .Some(bs_f2) {
+            bs_f2.vitals.food.food = 20
+            srv.sessions.insert(bob.raw, move bs_f2)
+        }
+        // Blindness blocks START_SPRINTING in Survival.
+        if srv.sessions.remove(bob.raw) is .Some(bs_bl) {
+            xb_player.apply(mut bs_bl.vitals.effects, xb_player.EffectInstance.new(.Blindness, 0u8, 100))
+            srv.sessions.insert(bob.raw, move bs_bl)
+        }
+        s5_send_player_command(hub, bob, bob_eid, xb_proto.PLAYER_CMD_START_SPRINTING)
+        step_tick(mut srv, .Some(0u64))
+        if srv.sessions.get_view(bob.raw) is .Some(b6f) {
+            assert !b6f.sprinting
+        } else {
+            assert false
+        }
+        if srv.sessions.remove(bob.raw) is .Some(bs_bl2) {
+            let _ = xb_player.remove_effect(mut bs_bl2.vitals, .Blindness)
+            srv.sessions.insert(bob.raw, move bs_bl2)
         }
 
         // 7. M13: Non-armor item with Protection in armor slot 5 grants zero EPF.

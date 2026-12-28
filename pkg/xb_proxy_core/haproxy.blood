@@ -1,0 +1,231 @@
+/// HAProxy PROXY protocol v1 (text) and v2 (binary) header parser operating on an
+/// already-buffered byte slice so the Minecraft handshake can stay in the same inbox.
+namespace xb_proxy_core
+
+@derive(Eq, Show)
+pub enum ProxyHeader {
+    NeedMore
+    Invalid
+    Local
+    Remote { ip: str, port: u16, consumed: u64 }
+}
+
+priv const V2_SIG: [u8; 12] = [13, 10, 13, 10, 0, 13, 10, 81, 85, 73, 84, 10]
+
+pub fn parse_proxy_header(buf: [u8]) -> ProxyHeader {
+    if buf.len() == 0 {
+        return .NeedMore
+    }
+    // v1 text header starts with "PROXY ".
+    if buf.len() >= 6 && matches_v1_prefix(buf) {
+        let crlf = find_crlf(buf)
+        let .Some(end) = crlf else {
+            if buf.len() > 108 {
+                return .Invalid
+            }
+            return .NeedMore
+        }
+        let line = std.text.from_utf8_slice(buf[0..end]) catch { std.Malformed { .. } => return .Invalid }
+        let parts = line.split(" ")
+        if parts.len() < 2 {
+            return .Invalid
+        }
+        if parts[1] == "UNKNOWN" {
+            return .Local
+        }
+        if parts.len() != 6 {
+            return .Invalid
+        }
+        let proto = parts[1]
+        let src = parts[2]
+        let port = try {
+            std.num.parse_u64(parts[4])?
+        } catch {
+            std.Malformed { .. } => return .Invalid,
+            std.Overflow { .. } => return .Invalid,
+        }
+        if port > 65535 || (proto != "TCP4" && proto != "TCP6") {
+            return .Invalid
+        }
+        if proto == "TCP4" && !valid_ipv4(src) {
+            return .Invalid
+        }
+        return .Remote { ip: src.clone(), port: port.to_u16(), consumed: end + 2 }
+    }
+    // v2 binary signature: need 16 bytes to read the fixed header.
+    if buf.len() < 12 {
+        // Could still become "PROXY " or the v2 signature.
+        if v2_prefix_ok(buf) {
+            return .NeedMore
+        }
+        return .Invalid
+    }
+    if !matches_v2_sig(buf) {
+        return .Invalid
+    }
+    if buf.len() < 16 {
+        return .NeedMore
+    }
+    let ver_cmd = buf[12]
+    if (ver_cmd >> 4) != 2 {
+        return .Invalid
+    }
+    let cmd = ver_cmd & 15
+    if cmd != 0 && cmd != 1 {
+        return .Invalid
+    }
+    let fam_proto = buf[13]
+    let addr_len = (buf[14].to_u64() << 8u64) | buf[15].to_u64()
+    let total = 16 + addr_len
+    if total > 65535 + 16 {
+        return .Invalid
+    }
+    if buf.len() < total {
+        return .NeedMore
+    }
+    if cmd == 0 {
+        return .Local
+    }
+    let fam = fam_proto >> 4
+    let proto = fam_proto & 15
+    if proto != 1 {
+        return .Invalid
+    }
+    if fam == 1 {
+        if addr_len < 12 {
+            return .Invalid
+        }
+        let ip = format_ipv4(buf, 16)
+        let port = ((buf[24].to_u32() << 8u32) | buf[25].to_u32()).to_u16()
+        return .Remote { ip: ip, port: port, consumed: total }
+    }
+    if fam == 2 {
+        if addr_len < 36 {
+            return .Invalid
+        }
+        let ip = format_ipv6(buf, 16)
+        let port = ((buf[48].to_u32() << 8u32) | buf[49].to_u32()).to_u16()
+        return .Remote { ip: ip, port: port, consumed: total }
+    }
+    .Invalid
+}
+
+priv fn matches_v1_prefix(buf: [u8]) -> bool {
+    let p = "PROXY "
+    let pb = std.bytes.of_str(p)
+    let n = if buf.len() < pb.len() { buf.len() } else { pb.len() }
+    for i in 0..n {
+        if buf[i] != pb[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn v2_prefix_ok(buf: [u8]) -> bool {
+    let n = if buf.len() < 12 { buf.len() } else { 12 }
+    for i in 0..n {
+        if buf[i] != V2_SIG[i] {
+            // Also allow a partial "PROXY " prefix.
+            let p = std.bytes.of_str("PROXY ")
+            let m = if buf.len() < 6 { buf.len() } else { 6 }
+            let ok = true
+            for j in 0..m {
+                if buf[j] != p[j] {
+                    ok = false
+                    break
+                }
+            }
+            return ok
+        }
+    }
+    true
+}
+
+priv fn matches_v2_sig(buf: [u8]) -> bool {
+    if buf.len() < 12 {
+        return false
+    }
+    for i in 0..12 {
+        if buf[i] != V2_SIG[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn find_crlf(buf: [u8]) -> Option<u64> {
+    let n = if buf.len() > 108 { 108 } else { buf.len() }
+    let i = 0u64
+    while i + 1 < n {
+        if buf[i] == '\r' && buf[i + 1] == '\n' {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn valid_ipv4(s: str) -> bool {
+    let parts = s.split(".")
+    if parts.len() != 4 {
+        return false
+    }
+    for i in 0..4 {
+        let v = try {
+            std.num.parse_u64(parts[i])?
+        } catch {
+            std.Malformed { .. } => return false,
+            std.Overflow { .. } => return false,
+        }
+        if v > 255 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn format_ipv4(buf: [u8], at: u64) -> str {
+    "${buf[at]}.${buf[at + 1]}.${buf[at + 2]}.${buf[at + 3]}"
+}
+
+priv fn hex4(v: u32) -> str {
+    const_hex4(v)
+}
+
+priv fn const_hex4(v: u32) -> str {
+    let out = ""
+    for k in 0..4u64 {
+        let shift: u64 = (3u64 - k) * 4
+        let nib = (v >> shift.to_u32()) & 15
+        if nib < 10 {
+            out.push("${nib}")
+        } else if nib == 10 {
+            out.push("a")
+        } else if nib == 11 {
+            out.push("b")
+        } else if nib == 12 {
+            out.push("c")
+        } else if nib == 13 {
+            out.push("d")
+        } else if nib == 14 {
+            out.push("e")
+        } else {
+            out.push("f")
+        }
+    }
+    out
+}
+
+priv fn format_ipv6(buf: [u8], at: u64) -> str {
+    let out = ""
+    for g in 0..8 {
+        if g > 0 {
+            out.push(":")
+        }
+        let hi = buf[at + g * 2].to_u32()
+        let lo = buf[at + g * 2 + 1].to_u32()
+        out.push(hex4((hi << 8u32) | lo))
+    }
+    out
+}

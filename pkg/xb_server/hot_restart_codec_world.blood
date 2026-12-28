@@ -2,6 +2,440 @@
 /// Stage 6, Stage 7, Stage 9, portal tracker, and Stage 10.
 namespace xb_server
 
+priv const S7_GR_EXT_MAGIC_LO: u32 = 0x4C4D5247u32 // "GRML"
+priv const S7_GR_EXT_MAGIC_HI: u32 = 0x31565842u32 // "BXV1"
+priv const S7_GR_EXT_VERSION: u32 = 1u32
+
+priv const S7_GR_EXT2_MAGIC_LO: u32 = 0x32585247u32 // "GRX2"
+priv const S7_GR_EXT2_MAGIC_HI: u32 = 0x31565842u32 // "BXV1"
+// Version 1 stored only the TNT and spectator flags.
+priv const S7_GR_EXT2_VERSION: u32 = 2u32
+
+priv const S7_WB_EXT_MAGIC_LO: u32 = 0x31444257u32 // "WBD1"
+priv const S7_WB_EXT_MAGIC_HI: u32 = 0x31565842u32 // "BXV1"
+priv const S7_WB_EXT_VERSION: u32 = 1u32
+
+priv const S10_DIM_TRIALS_EXT_MAGIC_LO: u32 = 0x31525444u32 // "DTR1"
+priv const S10_DIM_TRIALS_EXT_MAGIC_HI: u32 = 0x31565842u32 // "BXV1"
+priv const S10_DIM_TRIALS_EXT_VERSION: u32 = 1u32
+priv const S10_DIM_TRIALS_MAX_DIMS: u64 = 254u64
+priv const S10_DIM_TRIALS_MAX_PER_DIM: u64 = 4096u64
+priv const S10_DIM_TRIALS_MAX_LIST: u64 = 4096u64
+
+priv fn hr_peek_magic8(r: HotReader, want_lo: u32, want_hi: u32) -> bool {
+    if hr_remaining(r) < 8u64 {
+        return false
+    }
+    let b0 = r.data[r.pos].to_u32()
+    let b1 = r.data[r.pos + 1u64].to_u32()
+    let b2 = r.data[r.pos + 2u64].to_u32()
+    let b3 = r.data[r.pos + 3u64].to_u32()
+    let lo = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+    if lo != want_lo {
+        return false
+    }
+    let b4 = r.data[r.pos + 4u64].to_u32()
+    let b5 = r.data[r.pos + 5u64].to_u32()
+    let b6 = r.data[r.pos + 6u64].to_u32()
+    let b7 = r.data[r.pos + 7u64].to_u32()
+    let hi = b4 | (b5 << 8) | (b6 << 16) | (b7 << 24)
+    hi == want_hi
+}
+
+priv fn hr_peek_s7_gr_ext(r: HotReader) -> bool {
+    hr_peek_magic8(r, S7_GR_EXT_MAGIC_LO, S7_GR_EXT_MAGIC_HI)
+}
+
+priv fn hr_peek_s7_gr_ext2(r: HotReader) -> bool {
+    hr_peek_magic8(r, S7_GR_EXT2_MAGIC_LO, S7_GR_EXT2_MAGIC_HI)
+}
+
+priv fn hr_peek_s7_wb_ext(r: HotReader) -> bool {
+    hr_peek_magic8(r, S7_WB_EXT_MAGIC_LO, S7_WB_EXT_MAGIC_HI)
+}
+
+priv fn hr_peek_s10_dim_trials_ext(r: HotReader) -> bool {
+    hr_peek_magic8(r, S10_DIM_TRIALS_EXT_MAGIC_LO, S10_DIM_TRIALS_EXT_MAGIC_HI)
+}
+
+priv fn s10_trial_phase_to_u8(ph: xb_survival.TrialPhase) -> u8 {
+    match ph {
+        .Inactive => 0u8,
+        .WaitingForPlayers => 1u8,
+        .Active => 2u8,
+        .EjectingReward => 3u8,
+        .Cooldown => 4u8,
+    }
+}
+
+/// Appends the versioned `DTR1` non-Overworld trial-spawner and vault trailer
+/// after `WBD1` so custom dimension slots validate against the restored `managed`
+/// table. `dim_scanned_chunks` is derived cache state and is cleared on restore.
+priv fn put_s10_dim_trials_ext(mut b: std.bytes.Bytes, srv: ServerState) fails { HotBridgeError } {
+    if srv.stage10.dim_trial_spawners.contains(0u8) || srv.stage10.dim_trial_spawners.contains(255u8) {
+        fail .BadValue
+    }
+    if srv.stage10.dim_vaults.contains(0u8) || srv.stage10.dim_vaults.contains(255u8) {
+        fail .BadValue
+    }
+    let trial_dims: Vec<u8> = []
+    for ci in 1u64..255u64 {
+        let dim = ci.to_u8()
+        if srv.stage10.dim_trial_spawners.get_view(dim) is .Some(bucket) && !bucket.is_empty() {
+            if dim >= MANAGED_SLOT_MIN && !srv.stage10.managed.contains(dim) {
+                fail .BadValue
+            }
+            if bucket.len() > S10_DIM_TRIALS_MAX_PER_DIM {
+                fail .BadValue
+            }
+            let pkeys = bucket.keys_view()
+            for i in 0..pkeys.len() {
+                let pkey = pkeys[i]
+                if bucket.get_view(pkey) is .Some(sp) {
+                    if sp.pos.pack_long() != pkey || sp.detected_players.len() > S10_DIM_TRIALS_MAX_LIST {
+                        fail .BadValue
+                    }
+                }
+            }
+            trial_dims.push(dim)
+        }
+    }
+    let vault_dims: Vec<u8> = []
+    for ci in 1u64..255u64 {
+        let dim = ci.to_u8()
+        if srv.stage10.dim_vaults.get_view(dim) is .Some(bucket) && !bucket.is_empty() {
+            if dim >= MANAGED_SLOT_MIN && !srv.stage10.managed.contains(dim) {
+                fail .BadValue
+            }
+            if bucket.len() > S10_DIM_TRIALS_MAX_PER_DIM {
+                fail .BadValue
+            }
+            let pkeys = bucket.keys_view()
+            for i in 0..pkeys.len() {
+                let pkey = pkeys[i]
+                if bucket.get_view(pkey) is .Some(v) {
+                    if v.pos.pack_long() != pkey
+                        || v.rewarded_players.len() > S10_DIM_TRIALS_MAX_LIST
+                        || v.rewarded_uuids.len() > S10_DIM_TRIALS_MAX_LIST
+                    {
+                        fail .BadValue
+                    }
+                }
+            }
+            vault_dims.push(dim)
+        }
+    }
+    put_u32(mut b, S10_DIM_TRIALS_EXT_MAGIC_LO)
+    put_u32(mut b, S10_DIM_TRIALS_EXT_MAGIC_HI)
+    put_u32(mut b, S10_DIM_TRIALS_EXT_VERSION)
+    put_u32(mut b, trial_dims.len().to_u32())
+    for di in 0..trial_dims.len() {
+        let dim = trial_dims[di]
+        let .Some(bucket) = srv.stage10.dim_trial_spawners.get_view(dim) else {
+            continue
+        }
+        let pkeys = bucket.keys_view()
+        put_u8(mut b, dim)
+        put_u32(mut b, pkeys.len().to_u32())
+        for i in 0..pkeys.len() {
+            let pkey = pkeys[i]
+            let .Some(sp) = bucket.get_view(pkey) else {
+                fail .BadValue
+            }
+            put_block_pos(mut b, sp.pos)
+            put_bool(mut b, sp.ominous)
+            put_u8(mut b, s10_trial_phase_to_u8(sp.state))
+            put_u32(mut b, sp.detected_players.len().to_u32())
+            for j in 0..sp.detected_players.len() {
+                put_u32(mut b, sp.detected_players[j])
+            }
+            put_u32(mut b, sp.mobs_remaining)
+            put_u32(mut b, sp.cooldown_ticks)
+            put_u32(mut b, sp.base_mobs)
+        }
+    }
+    put_u32(mut b, vault_dims.len().to_u32())
+    for di in 0..vault_dims.len() {
+        let dim = vault_dims[di]
+        let .Some(bucket) = srv.stage10.dim_vaults.get_view(dim) else {
+            continue
+        }
+        let pkeys = bucket.keys_view()
+        put_u8(mut b, dim)
+        put_u32(mut b, pkeys.len().to_u32())
+        for i in 0..pkeys.len() {
+            let pkey = pkeys[i]
+            let .Some(v) = bucket.get_view(pkey) else {
+                fail .BadValue
+            }
+            put_block_pos(mut b, v.pos)
+            put_bool(mut b, v.ominous)
+            put_u32(mut b, v.rewarded_players.len().to_u32())
+            for j in 0..v.rewarded_players.len() {
+                put_u32(mut b, v.rewarded_players[j])
+            }
+            put_u32(mut b, v.rewarded_uuids.len().to_u32())
+            for j in 0..v.rewarded_uuids.len() {
+                put_str(mut b, v.rewarded_uuids[j])
+            }
+        }
+    }
+}
+
+/// Reads the optional versioned `DTR1` non-Overworld trial-spawner and vault
+/// trailer after `WBD1`. Pre-`DTR1` streams leave `r.pos` and existing state
+/// untouched (`S10_DIM_TRIALS_EXT_MAGIC_LO` exceeds `read_stage6`'s `100_000`
+/// `bell_resonations` cap). Validates fully before replacing live maps.
+priv fn read_s10_dim_trials_ext(mut r: HotReader, mut srv: ServerState) fails { HotBridgeError } {
+    if !hr_peek_s10_dim_trials_ext(r) {
+        return
+    }
+    let _ = hr_u32(mut r)?
+    let _ = hr_u32(mut r)?
+    let ver = hr_u32(mut r)?
+    if ver != S10_DIM_TRIALS_EXT_VERSION {
+        fail .BadVersion
+    }
+    let trial_dim_n = hr_u32(mut r)?.to_u64()
+    if trial_dim_n > S10_DIM_TRIALS_MAX_DIMS {
+        fail .BadValue
+    }
+    let loaded_trials: Map<u8, Map<i64, xb_survival.TrialSpawnerState>> = Map.new()
+    let seen_trial_dims: Set<u8> = Set.new()
+    for _ in 0..trial_dim_n {
+        let dim = hr_u8(mut r)?
+        if dim == 0u8 || dim > MANAGED_SLOT_MAX {
+            fail .BadValue
+        }
+        if dim >= MANAGED_SLOT_MIN && !srv.stage10.managed.contains(dim) {
+            fail .BadValue
+        }
+        if !seen_trial_dims.insert(dim) {
+            fail .BadValue
+        }
+        let entry_n = hr_u32(mut r)?.to_u64()
+        if entry_n == 0u64 || entry_n > S10_DIM_TRIALS_MAX_PER_DIM {
+            fail .BadValue
+        }
+        let bucket: Map<i64, xb_survival.TrialSpawnerState> = Map.new()
+        for _ in 0..entry_n {
+            let pos = hr_block_pos(mut r)?
+            let pkey = pos.pack_long()
+            if bucket.contains(pkey) {
+                fail .BadValue
+            }
+            let ominous = hr_bool(mut r)?
+            let ph_raw = hr_u8(mut r)?
+            let state: xb_survival.TrialPhase = if ph_raw == 0u8 {
+                .Inactive
+            } else if ph_raw == 1u8 {
+                .WaitingForPlayers
+            } else if ph_raw == 2u8 {
+                .Active
+            } else if ph_raw == 3u8 {
+                .EjectingReward
+            } else if ph_raw == 4u8 {
+                .Cooldown
+            } else {
+                fail .BadValue
+            }
+            let det_n = hr_u32(mut r)?.to_u64()
+            if det_n > S10_DIM_TRIALS_MAX_LIST {
+                fail .BadValue
+            }
+            let detected_players: Vec<u32> = Vec.with_capacity(det_n)
+            for _ in 0..det_n {
+                detected_players.push(hr_u32(mut r)?)
+            }
+            let mobs_remaining = hr_u32(mut r)?
+            let cooldown_ticks = hr_u32(mut r)?
+            let base_mobs = hr_u32(mut r)?
+            bucket.insert(pkey, xb_survival.TrialSpawnerState {
+                pos,
+                ominous,
+                state,
+                detected_players: move detected_players,
+                mobs_remaining,
+                cooldown_ticks,
+                base_mobs,
+            })
+        }
+        loaded_trials.insert(dim, move bucket)
+    }
+    let vault_dim_n = hr_u32(mut r)?.to_u64()
+    if vault_dim_n > S10_DIM_TRIALS_MAX_DIMS {
+        fail .BadValue
+    }
+    let loaded_vaults: Map<u8, Map<i64, xb_survival.VaultState>> = Map.new()
+    let seen_vault_dims: Set<u8> = Set.new()
+    for _ in 0..vault_dim_n {
+        let dim = hr_u8(mut r)?
+        if dim == 0u8 || dim > MANAGED_SLOT_MAX {
+            fail .BadValue
+        }
+        if dim >= MANAGED_SLOT_MIN && !srv.stage10.managed.contains(dim) {
+            fail .BadValue
+        }
+        if !seen_vault_dims.insert(dim) {
+            fail .BadValue
+        }
+        let entry_n = hr_u32(mut r)?.to_u64()
+        if entry_n == 0u64 || entry_n > S10_DIM_TRIALS_MAX_PER_DIM {
+            fail .BadValue
+        }
+        let bucket: Map<i64, xb_survival.VaultState> = Map.new()
+        for _ in 0..entry_n {
+            let pos = hr_block_pos(mut r)?
+            let pkey = pos.pack_long()
+            if bucket.contains(pkey) {
+                fail .BadValue
+            }
+            let ominous = hr_bool(mut r)?
+            let rp_n = hr_u32(mut r)?.to_u64()
+            if rp_n > S10_DIM_TRIALS_MAX_LIST {
+                fail .BadValue
+            }
+            let rewarded_players: Vec<u32> = Vec.with_capacity(rp_n)
+            for _ in 0..rp_n {
+                rewarded_players.push(hr_u32(mut r)?)
+            }
+            let ru_n = hr_u32(mut r)?.to_u64()
+            if ru_n > S10_DIM_TRIALS_MAX_LIST {
+                fail .BadValue
+            }
+            let rewarded_uuids: Vec<str> = Vec.with_capacity(ru_n)
+            for _ in 0..ru_n {
+                rewarded_uuids.push(hr_str(mut r)?)
+            }
+            bucket.insert(pkey, xb_survival.VaultState {
+                pos,
+                ominous,
+                rewarded_players: move rewarded_players,
+                rewarded_uuids: move rewarded_uuids,
+            })
+        }
+        loaded_vaults.insert(dim, move bucket)
+    }
+    srv.stage10.dim_trial_spawners = move loaded_trials
+    srv.stage10.dim_vaults = move loaded_vaults
+    srv.stage10.dim_scanned_chunks.clear()
+}
+
+/// Appends the versioned `WBD1` per-dimension world-border trailer after `MLV1`
+/// so custom dimension keys resolve against the restored `managed` table.
+priv fn put_s7_wb_ext(mut b: std.bytes.Bytes, srv: ServerState) {
+    let entries: Vec<(u8, str)> = []
+    for ci in 1u64..256u64 {
+        let code = ci.to_u8()
+        if !srv.stage7.world_borders.contains(code) {
+            continue
+        }
+        let key: str = if code == 1u8 {
+            "minecraft:the_nether"
+        } else if code == 2u8 {
+            "minecraft:the_end"
+        } else {
+            let k = managed_key(srv, .Custom(code))
+            if k.is_empty() || ms_validate_custom_name(k).is_none() {
+                continue
+            }
+            k
+        }
+        entries.push((code, key))
+    }
+    put_u32(mut b, S7_WB_EXT_MAGIC_LO)
+    put_u32(mut b, S7_WB_EXT_MAGIC_HI)
+    put_u32(mut b, S7_WB_EXT_VERSION)
+    put_u32(mut b, entries.len().to_u32())
+    for i in 0..entries.len() {
+        let (code, key) = entries[i]
+        let .Some(wb) = srv.stage7.world_borders.get_view(code) else {
+            continue
+        }
+        put_str(mut b, key)
+        put_f64(mut b, wb.center_x)
+        put_f64(mut b, wb.center_z)
+        put_f64(mut b, wb.size)
+        put_f64(mut b, wb.target_size)
+        put_u64(mut b, wb.lerp_start_tick)
+        put_u64(mut b, wb.lerp_duration_ticks)
+        put_f64(mut b, wb.damage_per_block)
+        put_f64(mut b, wb.damage_safe_zone)
+        put_i32(mut b, wb.warning_blocks)
+        put_i32(mut b, wb.warning_time)
+    }
+}
+
+/// Reads the optional versioned `WBD1` per-dimension world-border trailer after `MLV1`.
+/// Pre-`WBD1` streams leave `r.pos` and disk-loaded `world_borders` untouched
+/// (`S7_WB_EXT_MAGIC_LO` exceeds `read_stage6`'s `100_000` `bell_resonations` cap).
+priv fn read_s7_wb_ext(mut r: HotReader, mut srv: ServerState) fails { HotBridgeError } {
+    if !hr_peek_s7_wb_ext(r) {
+        return
+    }
+    let _ = hr_u32(mut r)?
+    let _ = hr_u32(mut r)?
+    let ver = hr_u32(mut r)?
+    if ver != S7_WB_EXT_VERSION {
+        fail .BadVersion
+    }
+    let count = hr_u32(mut r)?.to_u64()
+    if count > 255u64 {
+        fail .BadValue
+    }
+    let loaded: Map<u8, xb_rules.WorldBorder> = Map.new()
+    let seen_codes: Set<u8> = Set.new()
+    for _ in 0..count {
+        let dim_key = hr_str(mut r)?
+        let center_x = hr_f64(mut r)?
+        let center_z = hr_f64(mut r)?
+        let size = hr_f64(mut r)?
+        let target_size = hr_f64(mut r)?
+        let lerp_start_tick = hr_u64(mut r)?
+        let lerp_duration_ticks = hr_u64(mut r)?
+        let damage_per_block = hr_f64(mut r)?
+        let damage_safe_zone = hr_f64(mut r)?
+        let warning_blocks = hr_i32(mut r)?
+        let warning_time = hr_i32(mut r)?
+        let .Some(dim) = managed_resolve(srv, dim_key) else {
+            continue
+        }
+        if dim == .Overworld {
+            fail .BadValue
+        }
+        let code: u8 = match dim {
+            .Nether => 1u8,
+            .TheEnd => 2u8,
+            .Custom(c) => c,
+            .Overworld => 0u8,
+        }
+        if code == 0u8 {
+            fail .BadValue
+        }
+        if code >= MANAGED_SLOT_MIN && (code > MANAGED_SLOT_MAX || !srv.stage10.managed.contains(code)) {
+            continue
+        }
+        if !seen_codes.insert(code) {
+            fail .BadValue
+        }
+        let wb = xb_rules.WorldBorder.default()
+        wb.center_x = center_x
+        wb.center_z = center_z
+        wb.damage_per_block = damage_per_block
+        wb.damage_safe_zone = damage_safe_zone
+        wb.warning_blocks = warning_blocks
+        wb.warning_time = warning_time
+        if lerp_duration_ticks == 0u64 {
+            wb.set_size(target_size)
+        } else {
+            wb.set_size(size)
+            wb.start_lerp(target_size, lerp_duration_ticks, lerp_start_tick)
+        }
+        loaded.insert(code, move wb)
+    }
+    srv.stage7.world_borders = move loaded
+}
+
 priv fn put_stage7(mut b: std.bytes.Bytes, srv: ServerState) fails { HotBridgeError } {
     put_i64(mut b, srv.stage7.world_time.world_age)
     put_i64(mut b, srv.stage7.world_time.day_time)
@@ -105,12 +539,7 @@ priv fn put_stage7(mut b: std.bytes.Bytes, srv: ServerState) fails { HotBridgeEr
         let k = rp_keys[i]
         put_u64(mut b, k)
         let (dim, rx, ry, rz, ryaw) = srv.stage7.respawn_points.get(k) ?? (xb_survival.SurvivalDim.Overworld, 0i32, 0i32, 0i32, 0.0f32)
-        let raw: u8 = match dim {
-            .Overworld => 0u8,
-            .Nether => 1u8,
-            .TheEnd => 2u8,
-        }
-        put_u8(mut b, raw)
+        put_u8(mut b, s8_dim_to_u8(dim))
         put_i32(mut b, rx)
         put_i32(mut b, ry)
         put_i32(mut b, rz)
@@ -119,12 +548,7 @@ priv fn put_stage7(mut b: std.bytes.Bytes, srv: ServerState) fails { HotBridgeEr
     put_u32(mut b, srv.stage7.lightning_bolts.len().to_u32())
     for i in 0..srv.stage7.lightning_bolts.len() {
         let lb = srv.stage7.lightning_bolts[i]
-        let raw: u8 = match lb.dim {
-            .Overworld => 0u8,
-            .Nether => 1u8,
-            .TheEnd => 2u8,
-        }
-        put_u8(mut b, raw)
+        put_u8(mut b, s8_dim_to_u8(lb.dim))
         put_f64(mut b, lb.x)
         put_f64(mut b, lb.y)
         put_f64(mut b, lb.z)
@@ -207,6 +631,17 @@ priv fn put_stage7(mut b: std.bytes.Bytes, srv: ServerState) fails { HotBridgeEr
     put_i32(mut b, sp.trader_delay)
     put_i32(mut b, sp.trader_chance)
     put_bool(mut b, sp.trader_dirty)
+    // Keep S7_GR_EXT as the final 13 bytes so existing trailer checks remain valid.
+    put_u32(mut b, S7_GR_EXT2_MAGIC_LO)
+    put_u32(mut b, S7_GR_EXT2_MAGIC_HI)
+    put_u32(mut b, S7_GR_EXT2_VERSION)
+    put_bool(mut b, g.tnt_explodes)
+    put_bool(mut b, g.spectators_generate_chunks)
+    put_bool(mut b, g.allow_entering_nether_using_portals)
+    put_u32(mut b, S7_GR_EXT_MAGIC_LO)
+    put_u32(mut b, S7_GR_EXT_MAGIC_HI)
+    put_u32(mut b, S7_GR_EXT_VERSION)
+    put_bool(mut b, g.do_mob_loot)
 }
 
 priv fn read_stage7(mut r: HotReader, mut srv: ServerState) fails { HotBridgeError } {
@@ -335,13 +770,7 @@ priv fn read_stage7(mut r: HotReader, mut srv: ServerState) fails { HotBridgeErr
     for _ in 0..rpn {
         let k = hr_u64(mut r)?
         let raw = hr_u8(mut r)?
-        let dim: xb_survival.SurvivalDim = if raw == 1u8 {
-            .Nether
-        } else if raw == 2u8 {
-            .TheEnd
-        } else {
-            .Overworld
-        }
+        let dim = dim_of_code(raw)
         let rx = hr_i32(mut r)?
         let ry = hr_i32(mut r)?
         let rz = hr_i32(mut r)?
@@ -355,13 +784,7 @@ priv fn read_stage7(mut r: HotReader, mut srv: ServerState) fails { HotBridgeErr
     srv.stage7.lightning_bolts.clear()
     for _ in 0..lbn {
         let raw = hr_u8(mut r)?
-        let dim: xb_survival.SurvivalDim = if raw == 1u8 {
-            .Nether
-        } else if raw == 2u8 {
-            .TheEnd
-        } else {
-            .Overworld
-        }
+        let dim = dim_of_code(raw)
         let x = hr_f64(mut r)?
         let y = hr_f64(mut r)?
         let z = hr_f64(mut r)?
@@ -470,6 +893,28 @@ priv fn read_stage7(mut r: HotReader, mut srv: ServerState) fails { HotBridgeErr
     sp.trader_chance = hr_i32(mut r)?
     sp.trader_dirty = hr_bool(mut r)?
     srv.stage7.spawners = sp
+    if hr_peek_s7_gr_ext2(r) {
+        let _ = hr_u32(mut r)?
+        let _ = hr_u32(mut r)?
+        let ver = hr_u32(mut r)?
+        if ver != 1u32 && ver != S7_GR_EXT2_VERSION {
+            fail .BadVersion
+        }
+        srv.stage7.gamerules.tnt_explodes = hr_bool(mut r)?
+        srv.stage7.gamerules.spectators_generate_chunks = hr_bool(mut r)?
+        if ver >= 2u32 {
+            srv.stage7.gamerules.allow_entering_nether_using_portals = hr_bool(mut r)?
+        }
+    }
+    if hr_peek_s7_gr_ext(r) {
+        let _ = hr_u32(mut r)?
+        let _ = hr_u32(mut r)?
+        let ver = hr_u32(mut r)?
+        if ver != S7_GR_EXT_VERSION {
+            fail .BadVersion
+        }
+        srv.stage7.gamerules.do_mob_loot = hr_bool(mut r)?
+    }
 }
 
 priv fn put_stage9(mut b: std.bytes.Bytes, srv: ServerState) {
@@ -788,12 +1233,7 @@ priv fn put_stage10(mut b: std.bytes.Bytes, srv: ServerState) fails { HotBridgeE
         let k = keys[i]
         put_u64(mut b, k)
         let d = srv.stage10.player_dims.get(k) ?? .Overworld
-        let raw: u8 = match d {
-            .Overworld => 0u8,
-            .Nether => 1u8,
-            .TheEnd => 2u8,
-        }
-        put_u8(mut b, raw)
+        put_u8(mut b, s8_dim_to_u8(d))
     }
     put_i64(mut b, srv.stage10.rng.seed_lo)
     put_i64(mut b, srv.stage10.rng.seed_hi)
@@ -810,12 +1250,7 @@ priv fn put_stage10(mut b: std.bytes.Bytes, srv: ServerState) fails { HotBridgeE
             put_u8(mut b, m.scale)
             put_i32(mut b, m.center_x)
             put_i32(mut b, m.center_z)
-            let raw: u8 = match m.dimension {
-                .Overworld => 0u8,
-                .Nether => 1u8,
-                .TheEnd => 2u8,
-            }
-            put_u8(mut b, raw)
+            put_u8(mut b, s8_dim_to_u8(m.dimension))
             put_bool(mut b, m.locked)
             put_bytes(mut b, m.colors.view_of())
             put_u8(mut b, m.dirty_min_x)
@@ -1119,12 +1554,15 @@ priv fn put_stage10(mut b: std.bytes.Bytes, srv: ServerState) fails { HotBridgeE
         put_u64(mut b, k)
         put_i32(mut b, srv.stage10.brush_elapsed.lookup(k) ?? 0i32)
     }
+    ms_put_hot_managed(mut b, srv)?
+    put_s7_wb_ext(mut b, srv)
+    put_s10_dim_trials_ext(mut b, srv)?
 }
 
 priv fn read_stage10(
     mut r: HotReader,
     mut srv: ServerState,
-) -> (Vec<i64>, Vec<i64>) fails { HotBridgeError } {
+) -> (Vec<i64>, Vec<i64>) needs { std.sys.Fs } fails { HotBridgeError } {
     let n = hr_u32(mut r)?.to_u64()
     if n > 100_000u64 {
         fail .BadValue
@@ -1133,13 +1571,7 @@ priv fn read_stage10(
     for _ in 0..n {
         let k = hr_u64(mut r)?
         let raw = hr_u8(mut r)?
-        let d: xb_survival.SurvivalDim = if raw == 1u8 {
-            .Nether
-        } else if raw == 2u8 {
-            .TheEnd
-        } else {
-            .Overworld
-        }
+        let d = dim_of_code(raw)
         srv.stage10.player_dims.insert(k, d)
     }
     let slo = hr_i64(mut r)?
@@ -1159,13 +1591,7 @@ priv fn read_stage10(
         let center_x = hr_i32(mut r)?
         let center_z = hr_i32(mut r)?
         let dim_raw = hr_u8(mut r)?
-        let dimension: xb_survival.SurvivalDim = if dim_raw == 1u8 {
-            .Nether
-        } else if dim_raw == 2u8 {
-            .TheEnd
-        } else {
-            .Overworld
-        }
+        let dimension = dim_of_code(dim_raw)
         let locked = hr_bool(mut r)?
         let colors = hr_bytes(mut r)?
         if colors.len() > 65_536u64 {
@@ -1630,6 +2056,10 @@ priv fn read_stage10(
     }
     // Trial/vault discovery rescans loaded chunks idempotently by position.
     srv.stage10.scanned_chunks.clear()
+    ms_read_hot_managed(mut r, mut srv)?
+    read_s7_wb_ext(mut r, mut srv)?
+    read_s10_dim_trials_ext(mut r, mut srv)?
+    srv.stage10.dim_scanned_chunks.clear()
     (nw_keys, end_keys)
 }
 
@@ -1795,13 +2225,7 @@ priv fn put_stage6(mut b: std.bytes.Bytes, srv: ServerState) fails { HotBridgeEr
     put_map_i64_u64(mut b, srv.stage6.frosted_ice_due)
     put_map_i64_u64(mut b, srv.stage6.coral_due)
     put_map_i64_u64(mut b, srv.stage6.rod_power_due)
-    let th_keys = srv.stage6.trap_horses.keys_view()
-    put_u32(mut b, th_keys.len().to_u32())
-    for i in 0..th_keys.len() {
-        let k = th_keys[i]
-        put_u32(mut b, k)
-        put_u64(mut b, srv.stage6.trap_horses.lookup(k) ?? 0u64)
-    }
+    put_stage6_traps(mut b, srv.stage6)
     let bc_keys = srv.stage6.biome_climate.keys_view()
     put_u32(mut b, bc_keys.len().to_u32())
     for i in 0..bc_keys.len() {
@@ -2190,16 +2614,7 @@ priv fn read_stage6(mut r: HotReader, mut srv: ServerState) fails { HotBridgeErr
     read_map_i64_u64(mut r, mut srv.stage6.frosted_ice_due)?
     read_map_i64_u64(mut r, mut srv.stage6.coral_due)?
     read_map_i64_u64(mut r, mut srv.stage6.rod_power_due)?
-    let th_n = hr_u32(mut r)?.to_u64()
-    if th_n > 1_000_000u64 {
-        fail .BadValue
-    }
-    srv.stage6.trap_horses.clear()
-    for _ in 0..th_n {
-        let k = hr_u32(mut r)?
-        let v = hr_u64(mut r)?
-        srv.stage6.trap_horses.insert(k, v)
-    }
+    read_stage6_traps(mut r, mut srv.stage6)?
     let bc_n = hr_u32(mut r)?.to_u64()
     if bc_n > 1_000_000u64 {
         fail .BadValue

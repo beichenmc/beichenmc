@@ -39,6 +39,97 @@ priv fn mob_kill_credit(srv: ServerState, ueid: u32) -> Option<u64> {
     .None
 }
 
+priv fn is_vehicle_kind(kind: xb_mobs.MobKind) -> bool {
+    kind == .Boat || kind == .Minecart
+}
+
+priv fn close_vehicle_menus(mut srv: ServerState, eid: i32) needs { xb_net.NetTransport } {
+    let target = eid.to_i64()
+    let conns = snapshot_play_conns(srv)
+    for i in 0..conns.len() {
+        let conn_raw = conns[i]
+        let matches = match srv.sessions.get_view(conn_raw) {
+            .Some(s) => s.open_container_id != 0 && s.open_container_kind == OPEN_CONT_VEHICLE && s.open_container_pos == target,
+            .None => false,
+        }
+        if !matches {
+            continue
+        }
+        let .Some(sv) = srv.sessions.remove(conn_raw) else { continue }
+        wi_close_open_container(mut srv, mut sv, true)
+        srv.sessions.insert(conn_raw, move sv)
+    }
+}
+
+priv fn vehicle_drop_count(srv: ServerState, ueid: u32, kind: xb_mobs.MobKind, creative: bool) -> u64 {
+    let eid = ueid.cast_signed()
+    let drops: u64 = 0u64
+    if !creative && srv.stage7.gamerules.do_entity_drops {
+        let vname = match srv.stage8.vehicle_kinds.lookup(ueid) {
+            .Some(v) => if v == "minecraft:command_block_minecart" || v == "minecraft:spawner_minecart" {
+                "minecraft:minecart"
+            } else {
+                v.clone()
+            },
+            .None => if kind == .Boat {
+                "minecraft:oak_boat"
+            } else {
+                "minecraft:minecart"
+            },
+        }
+        if new_item_stack_by_name(srv, vname, 1u8).is_some() {
+            drops += 1u64
+        }
+    }
+    if srv.stage6.cart_items.get_view(eid) is .Some(slots) {
+        for i in 0..slots.len() {
+            if !xb_menu.is_empty(slots[i]) {
+                drops += 1u64
+            }
+        }
+    }
+    drops
+}
+
+priv fn finish_vehicle_destroy(
+    mut srv: ServerState,
+    ueid: u32,
+    kind: xb_mobs.MobKind,
+    at: (f64, f64, f64),
+    creative: bool,
+    despawn_from_table: bool,
+) -> u64 needs { xb_net.NetTransport } {
+    let (x, y, z) = at
+    let eid = ueid.cast_signed()
+    if despawn_from_table {
+        if !srv.stage8.mobs.contains(ueid) {
+            return 0u64
+        }
+    } else if !srv.stage8.mobs.contains(ueid)
+        && !srv.stage8.vehicle_kinds.contains(ueid)
+        && !srv.stage8.vehicle_state.contains(ueid)
+        && !srv.stage6.cart_items.contains(eid)
+        && !srv.stage8.vehicle_passengers.contains(ueid)
+        && !srv.stage8.last_sent_pos.contains(ueid)
+        && !srv.stage8.entity_dims.contains(eid) {
+        return 0u64
+    }
+    let shown_dim = s8_use_entity_dim(mut srv, eid)
+    close_vehicle_menus(mut srv, eid)
+    let drops = vehicle_drop_count(srv, ueid, kind, creative)
+    s8_cart_destroy_drops(mut srv, ueid, x, y, z, creative)
+    let _ = srv.stage8.mobs.despawn_mob(ueid)
+    s8_broadcast_mob_remove_at_with_kind(mut srv, ueid, kind, x, z)
+    let _ = srv.stage8.last_sent_pos.remove(ueid)
+    let _ = srv.stage8.last_sent_on_fire.remove(ueid)
+    s8_cleanup_entity_state(mut srv, eid)
+    let _ = srv.stage7.entity_tags.remove(eid)
+    let _ = srv.stage7.entity_no_ai.remove(eid)
+    let _ = srv.stage7.entity_invulnerable.remove(eid)
+    srv.stage8.pending_dim = shown_dim
+    drops
+}
+
 /// Computes post-armor, post-resistance effective damage and projected remaining HP
 /// for a hit on `ueid`, matching `xb_mobs.damage_mob` without mutating mob state.
 pub fn preview_mob_damage(
@@ -63,6 +154,13 @@ pub fn preview_mob_damage(
         max_hp = v.max_hp[row]
         let .Some(mk) = xb_mobs.MobKind.from_id(v.kind_id[row]) else { return (0.0f32, hp) }
         mob_kind = mk
+    }
+    if is_vehicle_kind(mob_kind) {
+        let adj_raw = std.f32.max(0.0f32, raw_damage)
+        if srv.stage7.entity_invulnerable.contains(ueid.cast_signed()) || adj_raw <= 0.0f32 {
+            return (0.0f32, 1.0f32)
+        }
+        return (adj_raw, 1.0f32)
     }
     let spec = xb_mobs.mob_spec(mob_kind)
     let armor = xb_mobs.mob_armor_profile(srv.stage8.mobs, ueid, spec)
@@ -103,15 +201,60 @@ pub fn hurt_mob(mut srv: ServerState, ueid: u32, hit: MobHit) -> MobHitResult ne
     let missed = MobHitResult { applied: false, died: false, remaining_hp: 0.0f32, drops: 0u64 }
     let .Some((x, y, z)) = srv.stage8.mobs.pos_of(ueid) else { return missed }
     let .Some(kind) = srv.stage8.mobs.kind_of(ueid) else { return missed }
+    if is_vehicle_kind(kind) {
+        let eid = ueid.cast_signed()
+        let eff_attacker = s8_resolve_attacker_eid(srv, hit.attacker, hit.direct)
+        let creative = false
+        let spectator = false
+        if eff_attacker > 0 {
+            if find_conn_by_entity_id(srv, eff_attacker) is .Some(conn) {
+                if srv.sessions.get_view(conn) is .Some(att_s) {
+                    creative = att_s.vitals.gamemode == .Creative
+                    spectator = att_s.vitals.gamemode == .Spectator
+                }
+            }
+        }
+        let is_direct_player_attack = hit.kind == .PlayerAttack && (hit.direct <= 0 || hit.direct == eff_attacker)
+        let creative_destroy = creative && is_direct_player_attack
+        if spectator && hit.amount < 1000.0f32 {
+            return missed
+        }
+        if srv.stage7.entity_invulnerable.contains(eid) && !creative_destroy && hit.amount < 1000.0f32 {
+            return missed
+        }
+        if !creative_destroy && hit.amount <= 0.0f32 {
+            return missed
+        }
+        let destroy = s8_vehicle_apply_hit(mut srv, ueid, kind, hit.amount, creative_destroy)
+        if destroy {
+            if !creative_destroy && kind == .Minecart && s8_veh_is_tnt(srv, ueid)
+                && effective_world_tnt_explodes(srv) && srv.stage8.mobs.row_of(ueid) is .Some(row) {
+                let m = srv.stage8.mobs.hot.view_of()
+                let speed_sq = m.vx[row] * m.vx[row] + m.vz[row] * m.vz[row]
+                if speed_sq >= 0.009999999776482582 || hit.kind == .Fire || hit.kind == .Explosion || hit.kind == .OnFire {
+                    if (srv.stage8.vehicle_tnt_fuse.lookup(ueid) ?? -1) == -1 {
+                        let fuse = srv.stage8.rng.next_int_bounded(20) + srv.stage8.rng.next_int_bounded(20)
+                        srv.stage8.vehicle_tnt_fuse.insert(ueid, fuse)
+                    }
+                    return MobHitResult { applied: true, died: false, remaining_hp: 1.0f32, drops: 0u64 }
+                }
+            }
+            let drops = finish_vehicle_destroy(mut srv, ueid, kind, (x, y, z), creative_destroy, true)
+            return MobHitResult { applied: true, died: true, remaining_hp: 0.0f32, drops }
+        }
+        return MobHitResult { applied: true, died: false, remaining_hp: 1.0f32, drops: 0u64 }
+    }
     if kind == .Enderman && enderman_is_projectile_kind(hit.kind) {
         enderman_on_projectile_hit(mut srv, ueid)
         return missed
     }
-    let (adj_amount, cancelled) = s8_mob_damage_parity_adjust(mut srv, ueid, kind, hit.amount, hit.kind, hit.attacker)
+    let eff_attacker = s8_resolve_attacker_eid(srv, hit.attacker, hit.direct)
+    let eff_direct = if hit.direct > 0 { hit.direct } else if hit.attacker > 0 { hit.attacker } else { eff_attacker }
+    let (adj_amount, cancelled) = s8_mob_damage_parity_adjust(mut srv, ueid, kind, hit.amount, hit.kind, eff_attacker)
     if cancelled {
         return missed
     }
-    if hit.attacker >= 0 && find_conn_by_entity_id(srv, hit.attacker) is .Some(conn) {
+    if eff_attacker > 0 && eff_attacker != ueid.cast_signed() && find_conn_by_entity_id(srv, eff_attacker) is .Some(conn) {
         s8_note_player_hurt(mut srv, ueid, conn)
     }
     // Advancements look at the victim as it was before it died.
@@ -128,7 +271,7 @@ pub fn hurt_mob(mut srv: ServerState, ueid: u32, hit: MobHit) -> MobHitResult ne
             }
         }
     }
-    let attacker: u32 = if hit.attacker > 0 { hit.attacker.cast_unsigned() } else { 0u32 }
+    let attacker: u32 = if eff_attacker > 0 { eff_attacker.cast_unsigned() } else { 0u32 }
     let outcome = xb_mobs.damage_mob(
         mut srv.stage8.mobs, ueid, adj_amount, hit.kind, attacker, hit.from_x, hit.from_z,
         srv.stage7.loot_reg, mut srv.stage8.loot_rng,
@@ -139,11 +282,14 @@ pub fn hurt_mob(mut srv: ServerState, ueid: u32, hit: MobHit) -> MobHitResult ne
         xb_proto.DamageEvent {
             entity_id: ueid.cast_signed(),
             source_type: damage_type_wire_id(srv, hit.kind),
-            source_cause_id: hit.attacker,
-            source_direct_id: if hit.direct >= 0 { hit.direct } else { hit.attacker },
+            source_cause_id: eff_attacker,
+            source_direct_id: eff_direct,
             source_position: .None,
         }.encode(mut srv.writer)
         tr_broadcast_to_trackers(mut srv, ueid.cast_signed(), xb_proto.PLAY_CB_DAMAGE_EVENT)
+    }
+    if !outcome.died && outcome.dragon_phase_changed.is_some() {
+        dragon_sync_phase_metadata(mut srv, ueid)
     }
     if outcome.applied && !outcome.died && check_vel {
         if srv.stage8.mobs.row_of(ueid) is .Some(row1) {
@@ -174,12 +320,27 @@ pub fn hurt_mob(mut srv: ServerState, ueid: u32, hit: MobHit) -> MobHitResult ne
     let drops: u64 = 0u64
     if outcome.died {
         drops = finish_mob_death(
-            mut srv, ueid, kind, (x, y, z), hit.kind, hit.attacker, hit.direct, outcome.xp, outcome.drops.view_of(),
+            mut srv, ueid, kind, (x, y, z), hit.kind, eff_attacker, eff_direct, outcome.xp, outcome.drops.view_of(),
         )
+        if outcome.death_motion is .Some(motion) && srv.stage8.tracking.dying.lookup(ueid.cast_signed()) is .Some(initial) {
+            let body = initial
+            body.vx = motion.0
+            body.vy = motion.1
+            body.vz = motion.2
+            body.yaw = motion.3
+            body.pitch = motion.4
+            body.grounded = motion.5
+            srv.stage8.tracking.dying.insert(ueid.cast_signed(), body)
+            if !body.no_ai && (motion.0 != 0.0 || motion.1 != 0.0 || motion.2 != 0.0) {
+                srv.writer.clear()
+                xb_proto.SetEntityMotion { id: ueid.cast_signed(), vx: motion.0, vy: motion.1, vz: motion.2 }.encode(mut srv.writer)
+                tr_broadcast_to_trackers(mut srv, ueid.cast_signed(), xb_proto.PLAY_CB_SET_ENTITY_MOTION)
+            }
+        }
     } else if outcome.applied && kind == .Enderman {
-        enderman_after_hurt(mut srv, ueid, hit.attacker >= 0)
+        enderman_after_hurt(mut srv, ueid, eff_attacker > 0)
     } else if outcome.applied {
-        s8_mob_parity_post_hurt(mut srv, ueid, kind, hit.attacker)
+        s8_mob_parity_post_hurt(mut srv, ueid, kind, eff_attacker)
     }
     MobHitResult { applied: outcome.applied, died: outcome.died, remaining_hp: outcome.remaining_hp, drops }
 }
@@ -197,6 +358,9 @@ pub fn finish_mob_death(
     xp: u32,
     drops: [xb_menu.ItemStack],
 ) -> u64 needs { xb_net.NetTransport } {
+    if is_vehicle_kind(kind) {
+        return finish_vehicle_destroy(mut srv, ueid, kind, at, false, false)
+    }
     let (x, y, z) = at
     let eid = ueid.cast_signed()
     let registry_name = xb_mobs.mob_spec(kind).registry_name
@@ -236,17 +400,13 @@ pub fn finish_mob_death(
             adv_on_kill_mob_near_sculk_catalyst(mut srv, conn, eid, cause, direct_eid, attacker)
         }
     }
-    if kind == .Boat || kind == .Minecart {
-        s8_cart_destroy_drops(mut srv, ueid, x, y, z)
-    }
-    s8_broadcast_mob_remove_at_with_kind(mut srv, ueid, kind, x, z)
     let looting = match credit {
         .Some(conn) => s8_player_looting_level(srv, conn),
         .None => 0u8,
     }
     let dropped = s8_spawn_mob_loot_drops(mut srv, eid, x, y, z, drops, credit.is_some(), looting)
     if credit is .Some(conn) {
-        if xp > 0u32 && !eaten {
+        if srv.stage7.gamerules.do_mob_loot && xp > 0u32 && !eaten {
             spawn_xp_orbs(mut srv, x, y, z, xp.to_i32())
         }
         let player = match srv.sessions.get_view(conn) {

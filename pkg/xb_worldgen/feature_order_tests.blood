@@ -1,0 +1,397 @@
+/// Tests for exact MC 26.4.1 `FeatureSorter`, preset `possible_biomes`,
+/// biome-union filtering, DFS `Stream.flatMap` placement RNG order,
+/// `RarityFilter(1)` draw parity, `EnvironmentScan`, `Offset`, `ClampedNormal`,
+/// `RelativeToSeaLevel`, and `RandomlySelected` placement modifiers.
+namespace xb_worldgen
+
+priv fn fo_test_assert(cond: bool, msg: str) {
+    if !cond {
+        let _ = dbg(msg.clone())
+        assert(false)
+    }
+}
+
+priv fn fo_make_biome(biome_id: u32, name: str, step: u64, placed_ids: [u32]) -> BiomeFeatureData {
+    let b = BiomeFeatureData.empty(biome_id, name)
+    for i in 0..placed_ids.len() {
+        b.step_placed_indices[step].push(placed_ids[i])
+    }
+    b
+}
+
+test "feature sorter matches rust btreemap ascending key order" {
+    // Source 1 (plains) introduces A(local 0), C(local 1), D(local 2): A -> C -> D.
+    // Source 2 (forest) introduces B(local 3), and constrains B -> D.
+    // With BTreeMap ascending `(step, local)` key order, roots are visited A(0), C(1), D(2), B(3).
+    // Post-order DFS: A -> C -> D (pushes D, C, A), then B (D discovered, pushes B).
+    // Reversed: [B, A, C, D] (NOT [A, C, B, D] which unsorted insertion order would give if B ran differently).
+    // Actually: test a diamond/branch where ascending key order strictly controls tie-break:
+    // Source 1: [10 (local 0), 30 (local 2)] -> 0 -> 2
+    // Source 2: [20 (local 1), 30 (local 2)] -> wait: introduce 10, 20, 30 via source 1=[10,20], source 2=[30,20]?
+    // Better: Source 1: [10(0), 20(1)], Source 2: [30(2), 40(3)], Source 3: [10(0), 40(3)].
+    // Roots: 0, 1, 2, 3. Edges: 0 -> {1, 3}, 2 -> {3}.
+    // Visit 0: children sorted [1, 3], push rev (3 then 1), expand 1 first -> post-order [1, 3, 0].
+    // Visit 2: 3 already done -> post-order [1, 3, 0, 2].
+    // Reversed: [2(30), 0(10), 3(40), 1(20)].
+    let b1 = fo_make_biome(BIOME_PLAINS, "minecraft:plains", 6, [10u32, 20u32])
+    let b2 = fo_make_biome(BIOME_FOREST, "minecraft:forest", 6, [30u32, 40u32])
+    let b3 = fo_make_biome(BIOME_TAIGA, "minecraft:taiga", 6, [10u32, 40u32])
+    let biomes: Vec<BiomeFeatureData> = [b1, b2, b3]
+    let id_to_slot: Map<u32, u32> = Map.new()
+    id_to_slot.insert(BIOME_PLAINS, 0u32)
+    id_to_slot.insert(BIOME_FOREST, 1u32)
+    id_to_slot.insert(BIOME_TAIGA, 2u32)
+    let lut: Vec<i32> = Vec.with_capacity(128)
+    for _ in 0..128 { lut.push(-1) }
+    lut[BIOME_PLAINS.to_u64()] = 0
+    lut[BIOME_FOREST.to_u64()] = 1
+    lut[BIOME_TAIGA.to_u64()] = 2
+
+    let (steps, ok) = build_features_per_step_exact(
+        [BIOME_PLAINS, BIOME_FOREST, BIOME_TAIGA],
+        biomes,
+        lut,
+        id_to_slot,
+    )
+    fo_test_assert(ok, "expected acyclic graph")
+    fo_test_assert(steps.len() == DECORATION_STEP_COUNT, "expected 11 steps")
+    fo_test_assert(steps[6].len() == 4, "expected 4 features in step 6")
+    fo_test_assert(steps[6][0] == 30u32, "expected 30 first, got ${steps[6][0]}")
+    fo_test_assert(steps[6][1] == 10u32, "expected 10 second, got ${steps[6][1]}")
+    fo_test_assert(steps[6][2] == 40u32, "expected 40 third, got ${steps[6][2]}")
+    fo_test_assert(steps[6][3] == 20u32, "expected 20 fourth, got ${steps[6][3]}")
+
+    // Verify reversing source order yields a valid but distinct deterministic topological order.
+    let (steps_rev, ok_rev) = build_features_per_step_exact(
+        [BIOME_TAIGA, BIOME_FOREST, BIOME_PLAINS],
+        biomes,
+        lut,
+        id_to_slot,
+    )
+    fo_test_assert(ok_rev, "expected acyclic reversed graph")
+    fo_test_assert(steps_rev[6].len() == 4, "expected 4 features in reversed step 6")
+    // Taiga introduces 10(0), 40(1); Forest introduces 30(2) -> 40(1); Plains adds 10(0) -> 20(3).
+    // Roots: 0 -> {1, 3}, 2 -> {1}. Post-order: [1, 3, 0, 2] -> reversed: [2(30), 0(10), 3(20), 1(40)].
+    fo_test_assert(steps_rev[6][0] == 30u32, "rev[0] expected 30")
+    fo_test_assert(steps_rev[6][1] == 10u32, "rev[1] expected 10")
+    fo_test_assert(steps_rev[6][2] == 20u32, "rev[2] expected 20")
+    fo_test_assert(steps_rev[6][3] == 40u32, "rev[3] expected 40")
+}
+
+test "feature sorter detects cycles" {
+    let b1 = fo_make_biome(BIOME_PLAINS, "minecraft:plains", 6, [1u32, 2u32])
+    let b2 = fo_make_biome(BIOME_FOREST, "minecraft:forest", 6, [2u32, 1u32])
+    let biomes: Vec<BiomeFeatureData> = [b1, b2]
+    let id_to_slot: Map<u32, u32> = Map.new()
+    id_to_slot.insert(BIOME_PLAINS, 0u32)
+    id_to_slot.insert(BIOME_FOREST, 1u32)
+    let lut: Vec<i32> = Vec.with_capacity(128)
+    for _ in 0..128 { lut.push(-1) }
+    lut[BIOME_PLAINS.to_u64()] = 0
+    lut[BIOME_FOREST.to_u64()] = 1
+    let (_, ok) = build_features_per_step_exact(
+        [BIOME_PLAINS, BIOME_FOREST],
+        biomes,
+        lut,
+        id_to_slot,
+    )
+    fo_test_assert(!ok, "expected cycle to be detected")
+}
+
+test "preset possible biomes match rust order" {
+    let ow = preset_possible_biomes_for_dim(.Overworld)
+    fo_test_assert(ow.len() > 40, "expected full overworld biome list")
+    fo_test_assert(ow[0] == BIOME_MUSHROOM_FIELDS, "overworld possible biomes must start with mushroom_fields")
+    fo_test_assert(!ow.contains(BIOME_THE_VOID), "the_void must not be in overworld preset")
+    fo_test_assert(!ow.contains(BIOME_NETHER_WASTES), "nether_wastes must not be in overworld preset")
+
+    let ne = preset_possible_biomes_for_dim(.Nether)
+    fo_test_assert(ne.len() == 5, "expected 5 nether biomes")
+    fo_test_assert(ne[0] == BIOME_NETHER_WASTES, "nether[0]")
+    fo_test_assert(ne[1] == BIOME_SOUL_SAND_VALLEY, "nether[1]")
+    fo_test_assert(ne[2] == BIOME_CRIMSON_FOREST, "nether[2]")
+    fo_test_assert(ne[3] == BIOME_WARPED_FOREST, "nether[3]")
+    fo_test_assert(ne[4] == BIOME_BASALT_DELTAS, "nether[4]")
+
+    let en = preset_possible_biomes_for_dim(.TheEnd)
+    fo_test_assert(en.len() == 5, "expected 5 end biomes")
+    fo_test_assert(en[0] == BIOME_THE_END, "end[0]")
+    fo_test_assert(en[1] == BIOME_END_HIGHLANDS, "end[1]")
+    fo_test_assert(en[2] == BIOME_END_MIDLANDS, "end[2]")
+    fo_test_assert(en[3] == BIOME_SMALL_END_ISLANDS, "end[3] must be small_end_islands before barrens")
+    fo_test_assert(en[4] == BIOME_END_BARRENS, "end[4] must be end_barrens")
+}
+
+test "mixed biome snapshot drops stale defaults but keeps a real plains quart in the feature union" {
+    let resolver = BlockStateResolver.from_fallback(move WorldgenBlocks.default_fallback())
+    let r = Region3x3.empty(0, 0, .Overworld, BIOME_FOREST, move resolver)
+    let snap = ChunkBiomeSnapshot.uniform(0, 0, -64, 1u64, std.u32.MAX)
+    snap.quarts = Vec.filled(64u64, BIOME_FOREST)
+    snap.quarts[7] = BIOME_TAIGA
+    r.chunks[4].sections[0].biomes = xb_world_core.BiomePalette.single(BIOME_PLAINS)
+    let _ = snap.apply_to_chunk(-64, mut r.chunks[4])
+    let ids: Vec<u32> = []
+    let (_, a, b, c, d, _) = collect_region_biomes_raw(r, BIOME_PLAINS, mut ids)
+    let words = [a, b, c, d]
+    let word = (BIOME_PLAINS >> 6).to_u64()
+    let bit = 1u64 << (BIOME_PLAINS & 63u32).to_u64()
+    assert (words[word] & bit) == 0u64
+    assert r.chunks[4].sections[0].biomes.get_at(7u64) == BIOME_TAIGA
+    snap.quarts[63] = BIOME_PLAINS
+    let _ = snap.apply_to_chunk(-64, mut r.chunks[4])
+    let (_, a2, b2, c2, d2, _) = collect_region_biomes_raw(r, BIOME_FOREST, mut ids)
+    let real = [a2, b2, c2, d2]
+    assert (real[word] & bit) != 0u64
+}
+
+test "dfs placement interleaves rng per position and rarity 1 consumes draw" {
+    let resolver = BlockStateResolver.from_fallback(move WorldgenBlocks.default_fallback())
+    let r = Region3x3.empty(0, 0, .Overworld, BIOME_PLAINS, move resolver)
+    let int_a = IntProviderArena.new()
+    let height_a = HeightProviderArena.new()
+    let pred_a = BlockPredicateArena.new()
+    let tags = BlockTagTable.default_fallback(r.resolver)
+
+    let count_ip = int_a.push_const(2)
+    let y_hp = height_a.push_node(.Uniform(.Absolute(10), .Absolute(50)))
+    let mods: Vec<PlacementModifier> = [.Count(count_ip), .InSquare, .HeightRange(y_hp)]
+    let rng = xb_rng.WorldgenRandom.new(xb_rng.RandomSource.xoroshiro(0))
+    let dec_seed = rng.set_decoration_seed(999, 0, 0)
+    rng.set_feature_seed(dec_seed, 3, 6)
+
+    let out: Vec<xb_math.BlockPos> = []
+    eval_placement_chain(
+        mods,
+        [],
+        int_a,
+        height_a,
+        pred_a,
+        tags,
+        r,
+        mut rng,
+        xb_math.BlockPos.new(0, -64, 0),
+        0u32,
+        true,
+        999,
+        mut out,
+    )
+    fo_test_assert(out.len() == 2, "expected 2 positions")
+
+    // Reference DFS draw sequence:
+    // pos 0: InSquare (x, z), HeightRange (y)
+    // pos 1: InSquare (x, z), HeightRange (y)
+    let ref_rng = xb_rng.WorldgenRandom.new(xb_rng.RandomSource.xoroshiro(0))
+    let ref_dec = ref_rng.set_decoration_seed(999, 0, 0)
+    ref_rng.set_feature_seed(ref_dec, 3, 6)
+    let x0 = ref_rng.next_int_bounded(16)
+    let z0 = ref_rng.next_int_bounded(16)
+    let y0 = 10 + ref_rng.next_int_bounded(41)
+    let x1 = ref_rng.next_int_bounded(16)
+    let z1 = ref_rng.next_int_bounded(16)
+    let y1 = 10 + ref_rng.next_int_bounded(41)
+    fo_test_assert(out[0].x == x0 && out[0].y == y0 && out[0].z == z0, "pos 0 mismatch")
+    fo_test_assert(out[1].x == x1 && out[1].y == y1 && out[1].z == z1, "pos 1 mismatch")
+
+    // RarityFilter(1) MUST consume one next_float() draw (matching Rust placement.rs).
+    let r_rng = xb_rng.WorldgenRandom.new(xb_rng.RandomSource.xoroshiro(123))
+    let r_before = r_rng.count
+    let r_out: Vec<xb_math.BlockPos> = []
+    eval_placement_chain(
+        [.RarityFilter(1)],
+        [],
+        int_a,
+        height_a,
+        pred_a,
+        tags,
+        r,
+        mut r_rng,
+        xb_math.BlockPos.new(0, 64, 0),
+        0u32,
+        true,
+        123,
+        mut r_out,
+    )
+    fo_test_assert(r_out.len() == 1, "RarityFilter(1) must accept")
+    fo_test_assert(r_rng.count == r_before + 1, "RarityFilter(1) must draw once")
+}
+
+test "environment scan checks start allowed and final step target" {
+    let resolver = BlockStateResolver.from_fallback(move WorldgenBlocks.default_fallback())
+    let stone = resolver.blocks.stone
+    let r = Region3x3.empty(0, 0, .Overworld, BIOME_PLAINS, move resolver)
+    let _ = r.set_block(4, 62, 4, stone)
+    let int_a = IntProviderArena.new()
+    let height_a = HeightProviderArena.new()
+    let pred_a = BlockPredicateArena.new()
+    let tags = BlockTagTable.default_fallback(r.resolver)
+
+    let air_idx = pred_a.states.len().to_u32()
+    pred_a.states.push(r.resolver.blocks.air)
+    let allowed_air = pred_a.push_node(.MatchingBlocks(0, 0, 0, air_idx, 1u32))
+    let stone_idx = pred_a.states.len().to_u32()
+    pred_a.states.push(stone)
+    let target_stone = pred_a.push_node(.MatchingBlocks(0, 0, 0, stone_idx, 1u32))
+
+    // Start at y=64 (air), step down max_steps=2 -> checks target at 64, steps to 63 (air, allowed),
+    // steps to 62 (stone, not allowed -> breaks), post-loop target check at 62 MUST succeed!
+    let rng = xb_rng.WorldgenRandom.new(xb_rng.RandomSource.xoroshiro(1))
+    let out: Vec<xb_math.BlockPos> = []
+    eval_placement_chain(
+        [.EnvironmentScan(-1i8, target_stone, allowed_air, 2)],
+        [],
+        int_a,
+        height_a,
+        pred_a,
+        tags,
+        r,
+        mut rng,
+        xb_math.BlockPos.new(4, 64, 4),
+        0u32,
+        true,
+        1,
+        mut out,
+    )
+    fo_test_assert(out.len() == 1 && out[0].y == 62, "post-loop target check must find stone at y=62")
+
+    // Start at y=62 (stone, NOT allowed) searching for air -> must reject immediately.
+    let out2: Vec<xb_math.BlockPos> = []
+    eval_placement_chain(
+        [.EnvironmentScan(1i8, allowed_air, allowed_air, 4)],
+        [],
+        int_a,
+        height_a,
+        pred_a,
+        tags,
+        r,
+        mut rng,
+        xb_math.BlockPos.new(4, 62, 4),
+        0u32,
+        true,
+        1,
+        mut out2,
+    )
+    fo_test_assert(out2.is_empty(), "disallowed start position must reject immediately")
+}
+
+test "relative to sea level anchor and offset x y z order" {
+    let a = VerticalAnchor.RelativeToSeaLevel(4)
+    fo_test_assert(a.resolve_with_sea_level(-64, 384, 63) == 67, "overworld sea level + 4 == 67")
+    fo_test_assert(a.resolve_with_sea_level(0, 256, 31) == 35, "nether sea level + 4 == 35")
+
+    let resolver = BlockStateResolver.from_fallback(move WorldgenBlocks.default_fallback())
+    let r = Region3x3.empty(0, 0, .Overworld, BIOME_PLAINS, move resolver)
+    let int_a = IntProviderArena.new()
+    let height_a = HeightProviderArena.new()
+    let pred_a = BlockPredicateArena.new()
+    let tags = BlockTagTable.default_fallback(r.resolver)
+
+    let ox = int_a.push_uniform(1, 3)
+    let oy = int_a.push_uniform(10, 20)
+    let oz = int_a.push_uniform(-5, -1)
+    let rng = xb_rng.WorldgenRandom.new(xb_rng.RandomSource.xoroshiro(77))
+    let ref_rng = xb_rng.WorldgenRandom.new(xb_rng.RandomSource.xoroshiro(77))
+    let dx = 1 + ref_rng.next_int_bounded(3)
+    let dy = 10 + ref_rng.next_int_bounded(11)
+    let dz = -5 + ref_rng.next_int_bounded(5)
+    let out: Vec<xb_math.BlockPos> = []
+    eval_placement_chain(
+        [.Offset(ox, oy, oz)],
+        [],
+        int_a,
+        height_a,
+        pred_a,
+        tags,
+        r,
+        mut rng,
+        xb_math.BlockPos.new(8, 64, 8),
+        0u32,
+        true,
+        77,
+        mut out,
+    )
+    fo_test_assert(out.len() == 1, "expected 1 offset position")
+    fo_test_assert(out[0].x == 8 + dx && out[0].y == 64 + dy && out[0].z == 8 + dz, "offset xyz order mismatch")
+}
+
+test "biome union filters out non-preset biomes" {
+    let biomes: Vec<BiomeFeatureData> = [
+        fo_make_biome(BIOME_PLAINS, "minecraft:plains", 6, [1u32]),
+        fo_make_biome(BIOME_THE_VOID, "minecraft:the_void", 6, [2u32]),
+    ]
+    let id_to_slot: Map<u32, u32> = Map.new()
+    id_to_slot.insert(BIOME_PLAINS, 0u32)
+    id_to_slot.insert(BIOME_THE_VOID, 1u32)
+    let lut: Vec<i32> = Vec.with_capacity(128)
+    for _ in 0..128 { lut.push(-1) }
+    lut[BIOME_PLAINS.to_u64()] = 0
+    lut[BIOME_THE_VOID.to_u64()] = 1
+    let ow = build_preset_feature_order(.Overworld, biomes, lut, id_to_slot)
+    fo_test_assert(ow.has_loaded_biomes, "overworld should have plains loaded")
+    fo_test_assert(ow.sort_ok, "overworld order must be acyclic")
+    fo_test_assert(ow.allows_biome(BIOME_PLAINS), "plains allowed")
+    fo_test_assert(!ow.allows_biome(BIOME_THE_VOID), "the_void rejected")
+    fo_test_assert(ow.steps[6].features.len() == 1 && ow.steps[6].features[0] == 1u32, "only plains feature included")
+}
+
+test "bilinear preliminary surface interpolates four chunk corners with floor" {
+    let g = pg_bilinear_prelim_256(64, 80, 48, 96)
+    fo_test_assert(g[0] == 64, "corner (0,0)")
+    fo_test_assert(g[8] == 72, "edge (8,0)")
+    fo_test_assert(g[8 * 16] == 56, "edge (0,8)")
+    fo_test_assert(g[8 * 16 + 8] == 72, "center (8,8)")
+    fo_test_assert(g[15 * 16 + 15] == 92, "corner (15,15) floor(92.125)")
+    let gn = pg_bilinear_prelim_256(0, -1, 0, -1)
+    fo_test_assert(gn[0] == 0, "neg corner (0,0)")
+    fo_test_assert(gn[1] == -1, "neg floor(-0.0625) == -1")
+}
+
+test "degenerate int and float providers preserve rust rng draw counts" {
+    let int_a = IntProviderArena.new()
+    let u_eq = int_a.push_uniform(5, 5)
+    let b_eq = int_a.push_node(.BiasedToBottom(5, 5))
+
+    let rng_u = xb_rng.WorldgenRandom.new(xb_rng.RandomSource.xoroshiro(11))
+    fo_test_assert(int_a.sample(u_eq, mut rng_u) == 5, "uniform(5,5) value")
+    fo_test_assert(rng_u.count == 1, "uniform(5,5) must draw once")
+
+    let rng_b = xb_rng.WorldgenRandom.new(xb_rng.RandomSource.xoroshiro(11))
+    fo_test_assert(int_a.sample(b_eq, mut rng_b) == 5, "biased_to_bottom(5,5) value")
+    fo_test_assert(rng_b.count == 2, "biased_to_bottom(5,5) must draw twice")
+
+    let rng_fu = xb_rng.WorldgenRandom.new(xb_rng.RandomSource.xoroshiro(11))
+    let fu_v = FloatProvider.Uniform(2.0f32, 2.0f32).sample(mut rng_fu)
+    fo_test_assert(fu_v == 2.0f32 && rng_fu.count == 1, "float uniform(2,2) must draw once")
+
+    let rng_ft = xb_rng.WorldgenRandom.new(xb_rng.RandomSource.xoroshiro(11))
+    let ft_v = FloatProvider.Trapezoid(2.0f32, 2.0f32, 0.0f32).sample(mut rng_ft)
+    fo_test_assert(ft_v == 2.0f32 && rng_ft.count == 2, "float trapezoid(2,2,0) must draw twice")
+}
+
+test "matching_fluids empty accepts dry blocks and biome zoom clamps edge quarts" {
+    let resolver = BlockStateResolver.from_fallback(move WorldgenBlocks.default_fallback())
+    let r = Region3x3.empty(0, 0, .Overworld, BIOME_PLAINS, move resolver)
+    let _ = r.set_block(4, 64, 4, r.resolver.short_grass)
+    let _ = r.set_block(5, 64, 4, r.resolver.blocks.water)
+    let _ = r.set_block(6, 64, 4, r.resolver.cave_air)
+    let pred_a = BlockPredicateArena.new()
+    let tags = BlockTagTable.default_fallback(r.resolver)
+    let air_idx = pred_a.states.len().to_u32()
+    pred_a.states.push(r.resolver.blocks.air)
+    let empty_fluid = pred_a.push_node(.MatchingFluids(0, 0, 0, air_idx, 1u32))
+    fo_test_assert(pred_a.test(empty_fluid, r, tags, 4, 64, 4), "short_grass has empty fluid")
+    fo_test_assert(!pred_a.test(empty_fluid, r, tags, 5, 64, 4), "water is not empty fluid")
+    fo_test_assert(pred_a.test(empty_fluid, r, tags, 6, 64, 4), "cave_air has empty fluid")
+
+    for qy in 0u64..4u64 {
+        for qz in 0u64..4u64 {
+            let _ = r.chunks[0].sections[0].set_biome(0u64, qy, qz, BIOME_DESERT)
+            let _ = r.chunks[0].sections[0].set_biome(3u64, qy, qz, BIOME_FOREST)
+            let _ = r.chunks[3].sections[0].set_biome(0u64, qy, qz, BIOME_DESERT)
+            let _ = r.chunks[3].sections[0].set_biome(3u64, qy, qz, BIOME_FOREST)
+            let _ = r.chunks[6].sections[0].set_biome(0u64, qy, qz, BIOME_DESERT)
+            let _ = r.chunks[6].sections[0].set_biome(3u64, qy, qz, BIOME_FOREST)
+        }
+    }
+    let zseed = xb_worldgen_noise.obfuscate_seed(42)
+    fo_test_assert(region_get_biome_zoomed(r, zseed, -100, -64, 0) == BIOME_DESERT, "west oob must clamp to lqx=0")
+}

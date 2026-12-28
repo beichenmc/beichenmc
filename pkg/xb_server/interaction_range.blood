@@ -1,0 +1,744 @@
+/// Entity and block interaction reach, actor bounds, alive/dimension checks,
+/// spectator pickability, and melee attack-range attribute evaluation.
+///
+/// Mirrors Rust `beichen-combat/src/{interaction_range,combat,spectator}.rs`
+/// and `mc-rules/src/spear.rs` for Vanilla 26.3/26.4 parity.
+namespace xb_server
+
+pub const BLOCK_INTERACTION_RANGE_DEFAULT: f64 = 4.5
+pub const CREATIVE_BLOCK_INTERACTION_BONUS: f64 = 0.5
+pub const BLOCK_INTERACTION_RANGE_MAX: f64 = 64.0
+pub const BLOCK_INTERACTION_DISTANCE_VERIFICATION_BUFFER: f64 = 1.0
+
+pub const ENTITY_INTERACTION_RANGE_DEFAULT: f64 = 3.0
+pub const CREATIVE_ENTITY_INTERACTION_BONUS: f64 = 2.0
+pub const ENTITY_INTERACTION_RANGE_MAX: f64 = 64.0
+pub const ENTITY_INTERACTION_DISTANCE_VERIFICATION_BUFFER: f64 = 3.0
+
+pub const ATTACK_HITBOX_MARGIN_DEFAULT: f64 = 0.3
+pub const ATTACK_RANGE_BUFFER: f64 = 3.0
+
+pub const MIN_SCALE: f64 = 0.0625
+pub const MAX_SCALE: f64 = 16.0
+
+pub const STEP_HEIGHT_DEFAULT: f64 = 0.6
+pub const MIN_STEP_HEIGHT: f64 = 0.0
+pub const MAX_STEP_HEIGHT: f64 = 10.0
+
+pub const DEFAULT_PLAYER_HALF_WIDTH: f64 = 0.3
+pub const DEFAULT_PLAYER_HEIGHT: f64 = 1.8
+
+priv const HANGING_HALF_THICKNESS: f64 = 0.03125
+
+@derive(Copy, Show)
+pub struct InteractionReach {
+    pub eye: xb_math.Vec3,
+    pub block: f64,
+    pub entity: f64,
+    pub scale: f64,
+}
+
+priv fn ir_clamp_finite(val: f64, lo: f64, hi: f64, fallback: f64) -> f64 {
+    if !std.f64.is_finite(val) {
+        return fallback
+    }
+    if val < lo {
+        lo
+    } else if val > hi {
+        hi
+    } else {
+        val
+    }
+}
+
+priv fn ir_valid_vec3(v: xb_math.Vec3) -> bool {
+    std.f64.is_finite(v.x) && std.f64.is_finite(v.y) && std.f64.is_finite(v.z)
+}
+
+priv fn ir_valid_box(bb: xb_math.Aabb) -> bool {
+    std.f64.is_finite(bb.min_x) && std.f64.is_finite(bb.min_y) && std.f64.is_finite(bb.min_z)
+        && std.f64.is_finite(bb.max_x) && std.f64.is_finite(bb.max_y) && std.f64.is_finite(bb.max_z)
+        && bb.min_x <= bb.max_x && bb.min_y <= bb.max_y && bb.min_z <= bb.max_z
+}
+
+/// Pose-aware eye height matching `beichen_player::pose_eye_height`.
+pub fn ir_pose_eye_height(pose: i32) -> f64 {
+    match pose {
+        xb_proto.POSE_CROUCHING => 1.27,
+        xb_proto.POSE_SWIMMING | xb_proto.POSE_SPIN_ATTACK | xb_proto.POSE_FALL_FLYING => 0.4,
+        xb_proto.POSE_SLEEPING => 0.2,
+        _ => 1.62,
+    }
+}
+
+pub fn ir_player_scale(srv: ServerState, s: Session) -> f64 {
+    attr_effective_for_session(srv, s, "scale", attr_spec_scale())
+}
+
+pub fn ir_player_step_height(srv: ServerState, s: Session) -> f64 {
+    attr_effective_for_session(srv, s, "step_height", attr_spec_step_height())
+}
+
+pub fn ir_player_block_range(srv: ServerState, s: Session) -> f64 {
+    attr_effective_for_session(srv, s, "block_interaction_range", attr_spec_block_range())
+}
+
+pub fn ir_player_entity_range(srv: ServerState, s: Session) -> f64 {
+    attr_effective_for_session(srv, s, "entity_interaction_range", attr_spec_entity_range())
+}
+
+/// Pose- and scale-adjusted player eye position.
+pub fn ir_eye_position(srv: ServerState, s: Session) -> xb_math.Vec3 {
+    let scale = ir_player_scale(srv, s)
+    let eye_h = ir_pose_eye_height(compute_session_pose(s)) * scale
+    xb_math.Vec3.new(s.x, s.y + eye_h, s.z)
+}
+
+pub fn ir_reach_for_session(srv: ServerState, s: Session) -> InteractionReach {
+    let scale = ir_player_scale(srv, s)
+    let eye = xb_math.Vec3.new(s.x, s.y + ir_pose_eye_height(compute_session_pose(s)) * scale, s.z)
+    InteractionReach {
+        eye,
+        block: ir_player_block_range(srv, s),
+        entity: ir_player_entity_range(srv, s),
+        scale,
+    }
+}
+
+pub fn ir_reach(srv: ServerState, conn_raw: u64) -> Option<InteractionReach> {
+    match srv.sessions.get_view(conn_raw) {
+        .Some(s) => .Some(ir_reach_for_session(srv, s)),
+        .None => .None,
+    }
+}
+
+/// `Player.isWithinBlockInteractionRange(pos, buffer)` (strict `<`).
+pub fn ir_within_block_range(eye: xb_math.Vec3, block_range: f64, pos: xb_math.BlockPos, buffer: f64) -> bool {
+    if !ir_valid_vec3(eye) || !std.f64.is_finite(block_range) || !std.f64.is_finite(buffer) {
+        return false
+    }
+    let max_range = block_range + buffer
+    if !std.f64.is_finite(max_range) || max_range <= 0.0 {
+        return false
+    }
+    let d_sq = xb_math.Aabb.from_block(pos).distance_to_sqr(eye)
+    std.f64.is_finite(d_sq) && d_sq < max_range * max_range
+}
+
+/// `Player.isWithinEntityInteractionRange(bb, buffer)` (strict `<`).
+pub fn ir_within_entity_range(eye: xb_math.Vec3, entity_range: f64, bb: xb_math.Aabb, buffer: f64) -> bool {
+    if !ir_valid_vec3(eye) || !ir_valid_box(bb) || !std.f64.is_finite(entity_range) || !std.f64.is_finite(buffer) {
+        return false
+    }
+    let max_range = entity_range + buffer
+    if !std.f64.is_finite(max_range) || max_range <= 0.0 {
+        return false
+    }
+    let d_sq = bb.distance_to_sqr(eye)
+    std.f64.is_finite(d_sq) && d_sq < max_range * max_range
+}
+
+/// Effective melee attack range for a held item: uses `minecraft:attack_range`
+/// when present; otherwise uses `entity_interaction_range` (incl. creative +2.0)
+/// with Vanilla `AttackRange.CODEC` default hitbox margin `0.3`.
+pub fn ir_attack_range_for(srv: ServerState, s: Session, weapon_stack: xb_menu.ItemStack) -> SpearAttackRange {
+    let comps = resolve_spear(srv, weapon_stack)
+    if comps.attack_range is .Some(r) {
+        return r
+    }
+    let eff = ir_player_entity_range(srv, s).to_f32()
+    SpearAttackRange {
+        min_reach: 0.0f32,
+        max_reach: eff,
+        min_creative_reach: 0.0f32,
+        max_creative_reach: eff,
+        hitbox_margin: ATTACK_HITBOX_MARGIN_DEFAULT.to_f32(),
+        mob_factor: 1.0f32,
+    }
+}
+
+/// `AttackRange.isInRange(attacker, bb, extra_buffer)` (inclusive on both bounds).
+pub fn ir_attack_in_range(
+    eye: xb_math.Vec3,
+    bb: xb_math.Aabb,
+    range: SpearAttackRange,
+    creative: bool,
+    extra_buffer: f64,
+) -> bool {
+    if !ir_valid_vec3(eye) || !ir_valid_box(bb) || !std.f64.is_finite(extra_buffer) {
+        return false
+    }
+    if !std.f32.is_finite(range.min_reach) || !std.f32.is_finite(range.max_reach)
+        || !std.f32.is_finite(range.min_creative_reach) || !std.f32.is_finite(range.max_creative_reach)
+        || !std.f32.is_finite(range.hitbox_margin) || range.hitbox_margin < 0.0f32
+    {
+        return false
+    }
+    let margin = range.hitbox_margin.to_f64()
+    let min_r = range.effective_min(true, creative).to_f64() - margin - extra_buffer
+    let max_r = range.effective_max(true, creative).to_f64() + margin + extra_buffer
+    if !std.f64.is_finite(min_r) || !std.f64.is_finite(max_r) || max_r < 0.0 {
+        return false
+    }
+    let d_sq = bb.distance_to_sqr(eye)
+    if !std.f64.is_finite(d_sq) {
+        return false
+    }
+    if min_r > 0.0 && d_sq < min_r * min_r {
+        return false
+    }
+    d_sq <= max_r * max_r
+}
+
+pub fn ir_find_extra_index(srv: ServerState, eid: i32) -> Option<u64> {
+    for i in 0..srv.stage8.extras.len() {
+        let e = srv.stage8.extras[i]
+        if e.entity_id == eid && e.alive {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+pub fn ir_extra_dim_u8(srv: ServerState, e: S8ExtraEntity) -> u8 {
+    srv.stage8.entity_dims.lookup(e.entity_id) ?? e.dim
+}
+
+pub fn ir_mob_dim_u8(srv: ServerState, eid: i32) -> u8 {
+    srv.stage8.entity_dims.lookup(eid) ?? 0u8
+}
+
+pub fn ir_mob_alive(srv: ServerState, ueid: u32) -> bool {
+    let .Some(row) = srv.stage8.mobs.row_of(ueid) else { return false }
+    let v = srv.stage8.mobs.hot.view_of()
+    if row >= srv.stage8.mobs.hot.len() || !v.alive[row] {
+        return false
+    }
+    if xb_mobs.MobKind.from_id(v.kind_id[row]) is .Some(k) {
+        if xb_mobs.mob_spec(k).is_vehicle {
+            return true
+        }
+    }
+    v.hp[row] > 0.0f32
+}
+
+pub fn ir_extra_is_marker_stand(srv: ServerState, e: S8ExtraEntity) -> bool {
+    if e.kind != S8_EXTRA_ARMOR_STAND {
+        return false
+    }
+    if srv.stage7.extra_summon_nbt.get_cloned(e.entity_id.cast_unsigned()) is .Some(c) {
+        return c.get_bool("Marker") ?? false
+    }
+    false
+}
+
+priv fn ir_is_centered_projectile_extra(kind: u8) -> bool {
+    match kind {
+        S8_EXTRA_ARROW
+        | S8_EXTRA_ENDER_PEARL
+        | S8_EXTRA_SNOWBALL
+        | S8_EXTRA_TRIDENT
+        | S8_EXTRA_FIREBALL
+        | S8_EXTRA_WIND_CHARGE
+        | S8_EXTRA_WITHER_SKULL
+        | S8_EXTRA_EGG
+        | S8_EXTRA_XP_BOTTLE
+        | S8_EXTRA_LINGERING_POTION
+        | S8_EXTRA_FIREWORK
+        | S8_EXTRA_ENDER_EYE
+        | S8_EXTRA_FISHING_BOBBER
+        | S8_EXTRA_SPLASH_POTION
+        | S8_EXTRA_SMALL_FIREBALL
+        | S8_EXTRA_BREEZE_WIND_CHARGE
+        | S8_EXTRA_DRAGON_FIREBALL
+        | S8_EXTRA_ICE_BALL
+        | S8_EXTRA_LLAMA_SPIT
+        | S8_EXTRA_OMINOUS_ITEM_SPAWNER
+        | S8_EXTRA_SHULKER_BULLET => true,
+        _ => false,
+    }
+}
+
+pub fn ir_player_box(srv: ServerState, s: Session) -> xb_math.Aabb {
+    let scale = ir_player_scale(srv, s)
+    let hw = DEFAULT_PLAYER_HALF_WIDTH * scale
+    let h = DEFAULT_PLAYER_HEIGHT * scale
+    xb_math.Aabb.new(s.x - hw, s.y, s.z - hw, s.x + hw, s.y + h, s.z + hw)
+}
+
+pub fn ir_mob_box(srv: ServerState, ueid: u32) -> Option<xb_math.Aabb> {
+    let .Some((x, y, z)) = srv.stage8.mobs.pos_of(ueid) else { return .None }
+    let .Some(kind) = srv.stage8.mobs.kind_of(ueid) else { return .None }
+    let spec = xb_mobs.mob_spec(kind)
+    let scale = ir_clamp_finite(s7_attr_value(srv, ueid.cast_signed(), "scale"), MIN_SCALE, MAX_SCALE, 1.0)
+    let hw = spec.width * 0.5 * scale
+    let h = spec.height * scale
+    .Some(xb_math.Aabb.new(x - hw, y, z - hw, x + hw, y + h, z + hw))
+}
+
+/// Exact world-space bounding box for any Stage 8 extra or decoration entity.
+pub fn ir_extra_box(srv: ServerState, e: S8ExtraEntity) -> xb_math.Aabb {
+    if e.kind == S8_EXTRA_ARMOR_STAND {
+        let small = false
+        let marker = false
+        if srv.stage7.extra_summon_nbt.get_cloned(e.entity_id.cast_unsigned()) is .Some(c) {
+            small = c.get_bool("Small") ?? false
+            marker = c.get_bool("Marker") ?? false
+        }
+        if marker {
+            return xb_math.Aabb.new(e.x, e.y, e.z, e.x, e.y, e.z)
+        }
+        let hw = if small { 0.125 } else { 0.25 }
+        let h = if small { 0.9875 } else { 1.975 }
+        return xb_math.Aabb.new(e.x - hw, e.y, e.z - hw, e.x + hw, e.y + h, e.z + hw)
+    }
+    if e.kind == S8_EXTRA_ITEM_FRAME || e.kind == S8_EXTRA_GLOW_ITEM_FRAME {
+        let face: u8 = match srv.stage7.extra_summon_nbt.get_cloned(e.entity_id.cast_unsigned()) {
+            .Some(c) => (c.get_byte("Facing") ?? 3i8).to_u8() % 6u8,
+            .None => 3u8,
+        }
+        let hx = if face == 4u8 || face == 5u8 { HANGING_HALF_THICKNESS } else { 0.375 }
+        let hy = if face == 0u8 || face == 1u8 { HANGING_HALF_THICKNESS } else { 0.375 }
+        let hz = if face == 2u8 || face == 3u8 { HANGING_HALF_THICKNESS } else { 0.375 }
+        return xb_math.Aabb.new(e.x - hx, e.y - hy, e.z - hz, e.x + hx, e.y + hy, e.z + hz)
+    }
+    if e.kind == S8_EXTRA_PAINTING {
+        let face: u8 = match srv.stage7.extra_summon_nbt.get_cloned(e.entity_id.cast_unsigned()) {
+            .Some(c) => match (c.get_byte("facing") ?? 0i8).to_u8() % 4u8 {
+                1u8 => 4u8,
+                2u8 => 2u8,
+                3u8 => 5u8,
+                _ => 3u8,
+            },
+            .None => 3u8,
+        }
+        let (w, h) = s8_extra_dims(e.kind, e.size)
+        let hx = if face == 4u8 || face == 5u8 { HANGING_HALF_THICKNESS } else { w * 0.5 }
+        let hy = h * 0.5
+        let hz = if face == 4u8 || face == 5u8 { w * 0.5 } else { HANGING_HALF_THICKNESS }
+        return xb_math.Aabb.new(e.x - hx, e.y - hy, e.z - hz, e.x + hx, e.y + hy, e.z + hz)
+    }
+    if e.kind == S8_EXTRA_INTERACTION {
+        let raw_w = 1.0
+        let raw_h = 1.0
+        if srv.stage7.extra_summon_nbt.get_cloned(e.entity_id.cast_unsigned()) is .Some(c) {
+            raw_w = s7_nbt_num(c, "width", 1.0)
+            raw_h = s7_nbt_num(c, "height", 1.0)
+        }
+        let w = ir_clamp_finite(raw_w, 0.0, 64.0, 1.0)
+        let h = ir_clamp_finite(raw_h, 0.0, 64.0, 1.0)
+        let hw = w * 0.5
+        return xb_math.Aabb.new(e.x - hw, e.y, e.z - hw, e.x + hw, e.y + h, e.z + hw)
+    }
+    if e.kind == S8_EXTRA_AREA_EFFECT_CLOUD {
+        let r = ir_clamp_finite(s8_extra_meta_of(srv, e.entity_id, e.kind).cloud_radius.to_f64(), 0.0, 64.0, 3.0)
+        return xb_math.Aabb.new(e.x - r, e.y, e.z - r, e.x + r, e.y + 0.5, e.z + r)
+    }
+    if ir_is_centered_projectile_extra(e.kind) {
+        let (w, h) = s8_extra_dims(e.kind, e.size)
+        let hw = w * 0.5
+        let hh = h * 0.5
+        return xb_math.Aabb.new(e.x - hw, e.y - hh, e.z - hw, e.x + hw, e.y + hh, e.z + hw)
+    }
+    s8_extra_aabb(e)
+}
+
+pub fn ir_entity_box(srv: ServerState, eid: i32) -> Option<xb_math.Aabb> {
+    if eid <= 0 {
+        return .None
+    }
+    if srv.entity_to_conn.lookup(eid) is .Some(tc) {
+        return match srv.sessions.get_view(tc) {
+            .Some(ts) => .Some(ir_player_box(srv, ts)),
+            .None => .None,
+        }
+    }
+    if ir_mob_box(srv, eid.cast_unsigned()) is .Some(mb) {
+        return .Some(mb)
+    }
+    if ir_find_extra_index(srv, eid) is .Some(idx) {
+        return .Some(ir_extra_box(srv, srv.stage8.extras[idx]))
+    }
+    .None
+}
+
+priv fn ir_held_weapon(srv: ServerState, s: Session) -> xb_menu.ItemStack {
+    let sel = xb_menu.selected_slot_index(s.inventory)
+    if sel < s.inventory.slots.len() {
+        xb_menu.clone_stack(s.inventory.slots[sel])
+    } else {
+        xb_menu.ItemStack.empty()
+    }
+}
+
+/// Validates attacker life, non-spectator/no-camera state, target life/non-marker,
+/// dimension match, non-piercing held weapon, and attack-range bounds for an extra/decor actor.
+pub fn ir_can_attack_extra(srv: ServerState, attacker_conn_raw: u64, e: S8ExtraEntity) -> bool {
+    if !e.alive || ir_extra_is_marker_stand(srv, e) {
+        return false
+    }
+    let .Some(s) = srv.sessions.get_view(attacker_conn_raw) else { return false }
+    if s.vitals.dead || s.vitals.gamemode == .Spectator || srv.spectate_targets.contains(attacker_conn_raw) {
+        return false
+    }
+    let pdim = s8_dim_to_u8(stage10_player_dim(srv.stage10, attacker_conn_raw))
+    if pdim != ir_extra_dim_u8(srv, e) {
+        return false
+    }
+    let weapon_stack = ir_held_weapon(srv, s)
+    if item_has_component(srv, weapon_stack, "minecraft:piercing_weapon") {
+        return false
+    }
+    let eye = ir_eye_position(srv, s)
+    let bb = ir_extra_box(srv, e)
+    let range = ir_attack_range_for(srv, s, weapon_stack)
+    ir_attack_in_range(eye, bb, range, s.vitals.gamemode == .Creative, ATTACK_RANGE_BUFFER)
+}
+
+/// Validates player life, non-spectator/no-camera state, target life/non-marker,
+/// dimension match, and entity-interaction-range bounds for an extra/decor actor.
+pub fn ir_can_interact_extra(srv: ServerState, conn_raw: u64, e: S8ExtraEntity) -> bool {
+    if !e.alive || ir_extra_is_marker_stand(srv, e) {
+        return false
+    }
+    let .Some(s) = srv.sessions.get_view(conn_raw) else { return false }
+    if s.vitals.dead || s.vitals.gamemode == .Spectator || srv.spectate_targets.contains(conn_raw) {
+        return false
+    }
+    let pdim = s8_dim_to_u8(stage10_player_dim(srv.stage10, conn_raw))
+    if pdim != ir_extra_dim_u8(srv, e) {
+        return false
+    }
+    let reach = ir_reach_for_session(srv, s)
+    let bb = ir_extra_box(srv, e)
+    ir_within_entity_range(reach.eye, reach.entity, bb, ENTITY_INTERACTION_DISTANCE_VERIFICATION_BUFFER)
+}
+
+/// Validates attacker life, non-spectator/no-camera state, mob liveness,
+/// dimension match, non-piercing held weapon, and attack-range bounds for a mob actor.
+pub fn ir_can_attack_mob(
+    srv: ServerState,
+    s: Session,
+    attacker_conn_raw: u64,
+    mob_eid: u32,
+    target_entity_id: i32,
+    weapon_stack: xb_menu.ItemStack,
+) -> bool {
+    if s.vitals.dead || s.vitals.gamemode == .Spectator || srv.spectate_targets.contains(attacker_conn_raw) {
+        return false
+    }
+    if !ir_mob_alive(srv, mob_eid) {
+        return false
+    }
+    let pdim = s8_dim_to_u8(stage10_player_dim(srv.stage10, attacker_conn_raw))
+    if pdim != ir_mob_dim_u8(srv, mob_eid.cast_signed()) {
+        return false
+    }
+    if item_has_component(srv, weapon_stack, "minecraft:piercing_weapon") {
+        return false
+    }
+    let .Some(bb) = ir_mob_box(srv, mob_eid) else { return false }
+    let eye = ir_eye_position(srv, s)
+    if target_entity_id != mob_eid.cast_signed() {
+        if target_entity_id <= mob_eid.cast_signed() { return false }
+        let index = (target_entity_id - mob_eid.cast_signed() - 1).to_u64()
+        let .Some((x, y, z, yaw, sitting)) = dragon_pose_of(srv, mob_eid) else { return false }
+        let boxes = dragon_part_boxes(x, y, z, yaw, sitting)
+        let .Some(b) = boxes.get_view(index) else { return false }
+        let part = xb_math.Aabb.new(b.min_x, b.min_y, b.min_z, b.max_x, b.max_y, b.max_z)
+        if part.distance_to_sqr(eye) < bb.distance_to_sqr(eye) {
+            bb = part
+        }
+    }
+    let range = ir_attack_range_for(srv, s, weapon_stack)
+    ir_attack_in_range(eye, bb, range, s.vitals.gamemode == .Creative, ATTACK_RANGE_BUFFER)
+}
+
+/// Validates attacker/victim liveness, non-self, non-spectator/no-camera state,
+/// dimension match, non-piercing held weapon, pose/scale eye position, scaled
+/// victim bounding box, and attack-range bounds for a player melee attack.
+///
+/// Exact melee hook for `pvp_bridge.handle_attack_pkt` to replace the flat
+/// `PLAYER_ATTACK_REACH` distance check.
+pub fn ir_can_attack_player(
+    srv: ServerState,
+    attacker: Session,
+    attacker_conn_raw: u64,
+    victim: Session,
+    target_conn_raw: u64,
+    weapon_stack: xb_menu.ItemStack,
+) -> bool {
+    if attacker_conn_raw == target_conn_raw || attacker.entity_id == victim.entity_id {
+        return false
+    }
+    if attacker.vitals.dead || victim.vitals.dead
+        || attacker.vitals.gamemode == .Spectator
+        || victim.vitals.gamemode == .Spectator
+        || srv.spectate_targets.contains(attacker_conn_raw)
+    {
+        return false
+    }
+    if stage10_player_dim(srv.stage10, attacker_conn_raw) != stage10_player_dim(srv.stage10, target_conn_raw) {
+        return false
+    }
+    if item_has_component(srv, weapon_stack, "minecraft:piercing_weapon") {
+        return false
+    }
+    let eye = ir_eye_position(srv, attacker)
+    let bb = ir_player_box(srv, victim)
+    let range = ir_attack_range_for(srv, attacker, weapon_stack)
+    ir_attack_in_range(eye, bb, range, attacker.vitals.gamemode == .Creative, ATTACK_RANGE_BUFFER)
+}
+
+/// Validates player life, non-spectator/no-camera state, mob liveness,
+/// dimension match, and entity-interaction-range bounds for a mob actor.
+pub fn ir_can_interact_mob(srv: ServerState, conn_raw: u64, target_entity_id: i32) -> bool {
+    if target_entity_id <= 0 {
+        return false
+    }
+    let mob_eid = target_entity_id.cast_unsigned()
+    if !ir_mob_alive(srv, mob_eid) {
+        return false
+    }
+    let .Some(s) = srv.sessions.get_view(conn_raw) else { return false }
+    if s.vitals.dead || s.vitals.gamemode == .Spectator || srv.spectate_targets.contains(conn_raw) {
+        return false
+    }
+    let pdim = s8_dim_to_u8(stage10_player_dim(srv.stage10, conn_raw))
+    if pdim != ir_mob_dim_u8(srv, target_entity_id) {
+        return false
+    }
+    let .Some(bb) = ir_mob_box(srv, mob_eid) else { return false }
+    let reach = ir_reach_for_session(srv, s)
+    ir_within_entity_range(reach.eye, reach.entity, bb, ENTITY_INTERACTION_DISTANCE_VERIFICATION_BUFFER)
+}
+
+/// Matches Rust `spectator::is_pickable` for Stage 8 extra and decoration entities.
+pub fn ir_is_pickable_extra(srv: ServerState, e: S8ExtraEntity) -> bool {
+    if !e.alive {
+        return false
+    }
+    if e.kind == S8_EXTRA_ARMOR_STAND {
+        return !ir_extra_is_marker_stand(srv, e)
+    }
+    match e.kind {
+        S8_EXTRA_END_CRYSTAL
+        | S8_EXTRA_INTERACTION
+        | S8_EXTRA_ITEM_FRAME
+        | S8_EXTRA_GLOW_ITEM_FRAME
+        | S8_EXTRA_PAINTING
+        | S8_EXTRA_LEASH_KNOT
+        | S8_EXTRA_SHULKER_BULLET
+        | S8_EXTRA_FIREBALL
+        | S8_EXTRA_WIND_CHARGE
+        | S8_EXTRA_BREEZE_WIND_CHARGE
+        | S8_EXTRA_TNT
+        | S8_EXTRA_MANNEQUIN
+        | S8_EXTRA_SLIME
+        | S8_EXTRA_MAGMA_CUBE => true,
+        _ => false,
+    }
+}
+
+/// Matches Rust `spectator::is_pickable`: non-spectator players (including dead
+/// un-removed bodies for the one-tick camera rule), live mobs/vehicles, and pickable extras.
+pub fn ir_is_pickable_entity(srv: ServerState, target_eid: i32) -> bool {
+    if target_eid <= 0 {
+        return false
+    }
+    if srv.entity_to_conn.lookup(target_eid) is .Some(tc) {
+        return match srv.sessions.get_view(tc) {
+            .Some(ts) => ts.vitals.gamemode != .Spectator,
+            .None => false,
+        }
+    }
+    let ueid = target_eid.cast_unsigned()
+    if ir_mob_alive(srv, ueid) {
+        return match srv.stage8.mobs.kind_of(ueid) {
+            .Some(.EnderDragon) => false,
+            _ => true,
+        }
+    }
+    if ir_find_extra_index(srv, target_eid) is .Some(idx) {
+        return ir_is_pickable_extra(srv, srv.stage8.extras[idx])
+    }
+    false
+}
+
+/// True when an online player at `target_conn` is a valid, visible target for
+/// `viewer_conn`: not self, live, non-spectator, and not vanished above the
+/// viewer's current op level. Spectator clicks use this before invsee/POV.
+pub fn ir_spectator_player_visible(
+    srv: ServerState,
+    viewer_conn: u64,
+    target_conn: u64,
+) -> bool {
+    if viewer_conn == target_conn {
+        return false
+    }
+    let .Some(vs) = srv.sessions.get_view(viewer_conn) else { return false }
+    let .Some(ts) = srv.sessions.get_view(target_conn) else { return false }
+    if ts.vitals.dead || ts.vitals.gamemode == .Spectator {
+        return false
+    }
+    if srv.vanished_players.lookup(target_conn) is .Some(see_level) && ac_op_level(srv, vs) < see_level {
+        return false
+    }
+    true
+}
+
+/// Matches Vanilla `WorldBorder.isWithinBounds(BlockPos)` (half-open `[min, max)`
+/// on floored block coordinates, clamped to `±(WORLD_BORDER_MAX_SIZE / 2)`).
+priv fn ir_wb_within_block(wb: xb_rules.WorldBorder, tick: u64, x: f64, z: f64) -> bool {
+    if !std.f64.is_finite(x) || !std.f64.is_finite(z)
+        || !std.f64.is_finite(wb.center_x) || !std.f64.is_finite(wb.center_z)
+    {
+        return false
+    }
+    let half = wb.current_size(tick) * 0.5
+    if !std.f64.is_finite(half) || half <= 0.0 {
+        return false
+    }
+    let lim = xb_rules.WORLD_BORDER_MAX_SIZE * 0.5
+    if x < -lim || x >= lim || z < -lim || z >= lim {
+        return false
+    }
+    let raw_min_x = wb.center_x - half
+    let raw_max_x = wb.center_x + half
+    let raw_min_z = wb.center_z - half
+    let raw_max_z = wb.center_z + half
+    let min_x = if raw_min_x < -lim { -lim } else if raw_min_x > lim { lim } else { raw_min_x }
+    let max_x = if raw_max_x < -lim { -lim } else if raw_max_x > lim { lim } else { raw_max_x }
+    let min_z = if raw_min_z < -lim { -lim } else if raw_min_z > lim { lim } else { raw_min_z }
+    let max_z = if raw_max_z < -lim { -lim } else if raw_max_z > lim { lim } else { raw_max_z }
+    let bx = floor_to_i32(x).to_f64()
+    let bz = floor_to_i32(z).to_f64()
+    bx >= min_x && bx < max_x && bz >= min_z && bz < max_z
+}
+
+/// Matches Rust `spectator::handle_spectator_action`: loaded spectator, live
+/// same-dimension target inside the world border, within entity interaction range,
+/// and pickable.
+pub fn ir_can_spectate_entity(
+    srv: ServerState,
+    conn_raw: u64,
+    target_eid: i32,
+    check_range: bool,
+) -> bool {
+    let .Some(s) = srv.sessions.get_view(conn_raw) else { return false }
+    if !s.loaded || s.vitals.dead || s.vitals.gamemode != .Spectator {
+        return false
+    }
+    if target_eid <= 0 || target_eid == s.entity_id {
+        return false
+    }
+    let self_dim_val = stage10_player_dim(srv.stage10, conn_raw)
+    let self_dim = s8_dim_to_u8(self_dim_val)
+    let tdim: u8 = 0u8
+    let tx: f64 = 0.0
+    let tz: f64 = 0.0
+    let found = false
+    if srv.entity_to_conn.lookup(target_eid) is .Some(tc) {
+        if srv.vanished_players.lookup(tc) is .Some(see_level) && ac_op_level(srv, s) < see_level {
+            return false
+        }
+        if srv.sessions.get_view(tc) is .Some(ts) {
+            tdim = s8_dim_to_u8(stage10_player_dim(srv.stage10, tc))
+            tx = ts.x
+            tz = ts.z
+            found = true
+        }
+    } else if ir_mob_alive(srv, target_eid.cast_unsigned()) {
+        if srv.stage8.mobs.pos_of(target_eid.cast_unsigned()) is .Some((mx, _my, mz)) {
+            tdim = ir_mob_dim_u8(srv, target_eid)
+            tx = mx
+            tz = mz
+            found = true
+        }
+    } else if ir_find_extra_index(srv, target_eid) is .Some(idx) {
+        let e = srv.stage8.extras[idx]
+        tdim = ir_extra_dim_u8(srv, e)
+        tx = e.x
+        tz = e.z
+        found = true
+    }
+    if !found || tdim != self_dim {
+        return false
+    }
+    let wb = wb_for_dim(srv, self_dim_val)
+    if !ir_wb_within_block(wb, srv.tick, tx, tz) {
+        return false
+    }
+    if check_range {
+        let .Some(bb) = ir_entity_box(srv, target_eid) else { return false }
+        let reach = ir_reach_for_session(srv, s)
+        if !ir_within_entity_range(reach.eye, reach.entity, bb, ENTITY_INTERACTION_DISTANCE_VERIFICATION_BUFFER) {
+            return false
+        }
+    }
+    ir_is_pickable_entity(srv, target_eid)
+}
+
+test "ir_can_spectate_entity_uses_subject_dimension_border" {
+    let cfg = ServerConfig.default()
+    let srv = ServerState.minimal(move cfg)
+    let spec = xb_net.ConnId { raw: 1u64 }
+    let s = Session.new(spec, "127.0.0.1:44020")
+    s.phase = .Play
+    s.entity_id = 20
+    s.name = xb_api.own_str("Watcher")
+    s.uuid = xb_proto.Uuid.offline_player("Watcher")
+    s.loaded = true
+    s.x = 0.5
+    s.y = 64.0
+    s.z = 0.5
+    s.vitals.gamemode = .Spectator
+    let _ = srv.play_conns.insert(spec.raw)
+    srv.entity_to_conn.insert(20, spec.raw)
+    srv.sessions.insert(spec.raw, move s)
+    srv.stage8.extras.push(S8ExtraEntity {
+        entity_id: 101,
+        kind: S8_EXTRA_ARMOR_STAND,
+        dim: 0u8,
+        x: 4.5,
+        y: 64.0,
+        z: 0.5,
+        vx: 0.0,
+        vy: 0.0,
+        vz: 0.0,
+        yaw: 0.0f32,
+        pitch: 0.0f32,
+        on_ground: true,
+        age: 0u32,
+        fuse: 0,
+        size: 0,
+        no_ai: false,
+        in_ground: false,
+        alive: true,
+    })
+    srv.stage8.extras.push(S8ExtraEntity {
+        entity_id: 102,
+        kind: S8_EXTRA_ARMOR_STAND,
+        dim: 0u8,
+        x: 5.0,
+        y: 64.0,
+        z: 0.5,
+        vx: 0.0,
+        vy: 0.0,
+        vz: 0.0,
+        yaw: 0.0f32,
+        pitch: 0.0f32,
+        on_ground: true,
+        age: 0u32,
+        fuse: 0,
+        size: 0,
+        no_ai: false,
+        in_ground: false,
+        alive: true,
+    })
+    wb_store_dim(mut srv, s8_u8_to_dim(0u8), xb_rules.WorldBorder.with_center_and_size(0.0, 0.0, 10.0))
+    wb_store_dim(mut srv, s8_u8_to_dim(1u8), xb_rules.WorldBorder.with_center_and_size(0.0, 0.0, 2.0))
+    srv.active_dim = 1u8
+    assert ir_can_spectate_entity(srv, spec.raw, 101, true)
+    assert !ir_can_spectate_entity(srv, spec.raw, 102, false)
+}

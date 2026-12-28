@@ -1,0 +1,261 @@
+/// Tests for extended local moderation actions (`moderation_extra`), pagination,
+/// expiry/index cleanup, attributed reversible notes/corrections, JSON backward
+/// compatibility, validation errors, and unauthorized alt-lookup refusal.
+namespace xb_proxy_addons
+
+test "moderation_extra returns None for non-extra verbs and rejects when disabled" {
+    let s = ModerationStore.new(true)
+    let now = 1_700_000_000_000i64
+    assert moderation_extra(mut s, "ban", "DummyUser", 0i64, "r", "Mod1", "", now) is .None
+    assert moderation_extra(mut s, "kick", "DummyUser", 0i64, "r", "Mod1", "", now) is .None
+    assert moderation_extra(mut s, "check", "DummyUser", 0i64, "", "Mod1", "", now) is .None
+    assert moderation_extra(mut s, "history", "DummyUser", 0i64, "", "Mod1", "", now) is .None
+    assert moderation_extra(mut s, "change-reason", "1", 0i64, "r", "Mod1", "", now) is .None
+    assert moderation_extra(mut s, "unknown", "DummyUser", 0i64, "", "Mod1", "", now) is .None
+    assert moderation_extra(mut s, "", "DummyUser", 0i64, "", "Mod1", "", now) is .None
+    assert !s.dirty && s.records.len() == 0u64
+
+    let disabled = ModerationStore.new(false)
+    let .Some((ok, lines)) = moderation_extra(mut disabled, "banlist", "", 0i64, "", "Mod1", "", now) else { assert false; return }
+    assert !ok && lines.len() == 1u64 && lines[0u64].contains("disabled")
+    assert moderation_extra(mut disabled, "bogus", "", 0i64, "", "Mod1", "", now) is .None
+    assert !disabled.dirty && disabled.records.len() == 0u64
+}
+
+test "moderation_extra tempipban enforces IP/CIDR, duration, expiry, and index cleanup" {
+    let s = ModerationStore.new(true)
+    let now = 1_700_000_000_000i64
+
+    let .Some((ok_empty, _)) = moderation_extra(mut s, "tempipban", "", 60_000i64, "x", "Mod1", "", now) else { assert false; return }
+    assert !ok_empty
+    let .Some((ok_zero_dur, _)) = moderation_extra(mut s, "tempipban", "198.51.100.7", 0i64, "x", "Mod1", "", now) else { assert false; return }
+    assert !ok_zero_dur
+    let .Some((ok_neg_dur, _)) = moderation_extra(mut s, "tempipban", "198.51.100.7", -1000i64, "x", "Mod1", "", now) else { assert false; return }
+    assert !ok_neg_dur
+    let .Some((ok_huge_dur, _)) = moderation_extra(mut s, "tempipban", "198.51.100.7", MAX_DURATION_MS + 1i64, "x", "Mod1", "", now) else { assert false; return }
+    assert !ok_huge_dur
+    let .Some((ok_no_ip, _)) = moderation_extra(mut s, "tempipban", "DummyUser", 60_000i64, "evasion", "Mod1", "", now) else { assert false; return }
+    assert !ok_no_ip
+    let .Some((ok_bad_ip, _)) = moderation_extra(mut s, "tempipban", "DummyUser", 60_000i64, "evasion", "Mod1", "play.example.test", now) else { assert false; return }
+    assert !ok_bad_ip
+    assert !s.dirty && s.records.len() == 0u64
+
+    let .Some((ok_cidr, l_cidr)) = moderation_extra(mut s, "tempipban", "::ffff:198.51.100.0/120", 120_000i64, "range ban", "Mod1", "", now) else { assert false; return }
+    assert ok_cidr && l_cidr[0u64].contains("198.51.100.0/24")
+    assert s.check_ban("Any", "198.51.100.42", now + 1000i64) is .Some(_)
+    assert s.check_ban("Any", "::ffff:198.51.100.42", now + 1000i64) is .Some(_)
+    assert s.check_ban("198.51.100.0/24", "", now + 1000i64) is .None
+    assert s.check_ban("Any", "198.51.100.42", now + 120_000i64) is .None
+
+    let .Some((ok_user, l_user)) = moderation_extra(mut s, "tempipban", "DummyAlt", 60_000i64, "alt ban", "Mod1", "::ffff:203.0.113.9", now + 10_000i64) else { assert false; return }
+    assert ok_user && l_user[0u64].contains("DummyAlt") && l_user[0u64].contains("203.0.113.9")
+    assert s.check_ban("dummyalt", "", now + 20_000i64) is .Some(_)
+    assert s.check_ban("Other", "203.0.113.9", now + 20_000i64) is .Some(_)
+
+    let .Some(json) = s.take_dirty_json() else { assert false; return }
+    let loaded = ModerationStore.from_json(true, json)
+    assert loaded.check_ban("Other", "203.0.113.9", now + 69_999i64) is .Some(_)
+    assert loaded.check_ban("Other", "203.0.113.9", now + 70_000i64) is .None
+    assert loaded.check_ban("dummyalt", "", now + 70_000i64) is .None
+}
+
+test "moderation_extra banlist paginates newest-first, hides notes/kicks, expires mutes/warns/ips" {
+    let s = ModerationStore.new(true)
+    let now = 1_700_000_000_000i64
+
+    let .Some((ok_empty, l_empty)) = moderation_extra(mut s, "banlist", "", 0i64, "", "Mod1", "", now) else { assert false; return }
+    assert ok_empty && l_empty[0u64].contains("No active punishments")
+    let .Some((ok_p2_empty, _)) = moderation_extra(mut s, "banlist", "2", 0i64, "", "Mod1", "", now) else { assert false; return }
+    assert !ok_p2_empty
+    let .Some((ok_p0, _)) = moderation_extra(mut s, "banlist", "0", 0i64, "", "Mod1", "", now) else { assert false; return }
+    assert !ok_p0
+    let .Some((ok_pneg, _)) = moderation_extra(mut s, "banlist", "-1", 0i64, "", "Mod1", "", now) else { assert false; return }
+    assert !ok_pneg
+    let .Some((ok_pbad, _)) = moderation_extra(mut s, "banlist", "abc", 0i64, "", "Mod1", "", now) else { assert false; return }
+    assert !ok_pbad
+    assert !s.dirty
+
+    // Expiring mute, tempwarn, tempipban, kick, and note.
+    let _ = s.tempmute("ShortMute", "Mod1", 5_000i64, "spam", now)
+    let .Some((ok_tw, _)) = moderation_extra(mut s, "tempwarn", "ShortWarn", 5_000i64, "caps", "Mod1", "", now) else { assert false; return }
+    assert ok_tw
+    let .Some((ok_ti, _)) = moderation_extra(mut s, "tempipban", "198.51.100.50", 5_000i64, "short ip", "Mod1", "", now) else { assert false; return }
+    assert ok_ti
+    let _ = s.kick("KickedUser", "Mod1", "kick log", now)
+    let .Some((ok_note, _)) = moderation_extra(mut s, "note", "NotedUser", 0i64, "private staff note", "Mod1", "", now) else { assert false; return }
+    assert ok_note
+
+    // 17 active permanent bans -> 2 pages (15 on page 1, 2 on page 2).
+    for i in 1..18u64 {
+        let _ = s.ban("Dummy$i", "198.51.100.$i", now, "Mod1", "rule $i")
+    }
+    let _ = s.take_dirty_json()
+
+    // After 5s, the short mute/warn/ipban must expire during banlist and mark store dirty.
+    let .Some((ok_p1, p1)) = moderation_extra(mut s, "banlist", "1", 0i64, "", "Mod1", "", now + 5_000i64) else { assert false; return }
+    assert ok_p1
+    assert p1.len() == 16u64
+    assert p1[0u64].contains("page 1/2") && p1[0u64].contains("showing 15 of 17")
+    assert p1[1u64].contains("Dummy17")
+    // Must not disclose target IP stored on an account ban.
+    assert !p1[1u64].contains("198.51.100.17")
+    assert s.dirty
+    assert s.check_mute("ShortMute", now + 5_000i64) is .None
+    assert s.check_ban("Any", "198.51.100.50", now + 5_000i64) is .None
+
+    let .Some((ok_p2, p2)) = moderation_extra(mut s, "banlist", "2", 0i64, "", "Mod1", "", now + 5_000i64) else { assert false; return }
+    assert ok_p2
+    assert p2.len() == 3u64
+    assert p2[0u64].contains("page 2/2") && p2[0u64].contains("showing 2 of 17")
+    assert p2[1u64].contains("Dummy2") && p2[2u64].contains("Dummy1")
+    for i in 0..p2.len() {
+        assert !p2[i].contains("KickedUser") && !p2[i].contains("private staff note")
+        assert !p2[i].contains("ShortMute") && !p2[i].contains("ShortWarn")
+    }
+
+    let .Some((ok_p3, _)) = moderation_extra(mut s, "banlist", "3", 0i64, "", "Mod1", "", now + 5_000i64) else { assert false; return }
+    assert !ok_p3
+}
+
+test "moderation_extra tempwarn, warns, and unwarn handle expiry, attribution, and type checks" {
+    let s = ModerationStore.new(true)
+    let now = 1_700_000_000_000i64
+
+    let _ = s.ban("ProtectedBan", "", now, "Mod1", "cheats")
+    let w1 = s.warn("WarnTarget", "Mod1", "first warning", now)
+    let .Some((ok_tw, _)) = moderation_extra(mut s, "tempwarn", "WarnTarget", 10_000i64, "temp warning", "Mod2", "", now) else { assert false; return }
+    assert ok_tw
+    let .Some((ok_tw2, _)) = moderation_extra(mut s, "tempwarn", "WarnTarget", 60_000i64, "longer temp warning", "Mod2", "", now) else { assert false; return }
+    assert ok_tw2
+
+    // Invalid tempwarn calls.
+    let .Some((bad_tw1, _)) = moderation_extra(mut s, "tempwarn", "", 10_000i64, "x", "Mod1", "", now) else { assert false; return }
+    assert !bad_tw1
+    let .Some((bad_tw2, _)) = moderation_extra(mut s, "tempwarn", "WarnTarget", 0i64, "x", "Mod1", "", now) else { assert false; return }
+    assert !bad_tw2
+
+    // unwarn refuses non-warning IDs, invalid IDs, and missing IDs.
+    let .Some((bad_kind, l_bad_kind)) = moderation_extra(mut s, "unwarn", "#1", 0i64, "", "Mod3", "", now + 1000i64) else { assert false; return }
+    assert !bad_kind && l_bad_kind[0u64].contains("not a warning")
+    assert s.check_ban("ProtectedBan", "", now + 1000i64) is .Some(_)
+    let .Some((bad_zero, _)) = moderation_extra(mut s, "unwarn", "#0", 0i64, "", "Mod3", "", now + 1000i64) else { assert false; return }
+    assert !bad_zero
+    let .Some((bad_neg, _)) = moderation_extra(mut s, "unwarn", "-1", 0i64, "", "Mod3", "", now + 1000i64) else { assert false; return }
+    assert !bad_neg
+    let .Some((bad_miss, _)) = moderation_extra(mut s, "unwarn", "999", 0i64, "", "Mod3", "", now + 1000i64) else { assert false; return }
+    assert !bad_miss
+
+    // After 10s, record #3 (10s tempwarn) expires and unwarn #3 reports expired honestly.
+    let .Some((ok_exp, l_exp)) = moderation_extra(mut s, "unwarn", "#3", 0i64, "", "Mod3", "", now + 10_000i64) else { assert false; return }
+    assert !ok_exp && l_exp[0u64].contains("expired")
+
+    // Revoke perm warn by ID, check attribution and active warning count.
+    let .Some((ok_id, l_id)) = moderation_extra(mut s, "unwarn", "#${w1.id}", 0i64, "", "Mod3", "", now + 11_000i64) else { assert false; return }
+    assert ok_id && l_id[0u64].contains("Mod3")
+    let .Some((ok_dup, _)) = moderation_extra(mut s, "unwarn", "#${w1.id}", 0i64, "", "Mod3", "", now + 11_000i64) else { assert false; return }
+    assert !ok_dup
+
+    let .Some((ok_warns, wl)) = moderation_extra(mut s, "warns", "WarnTarget", 0i64, "", "Mod3", "", now + 11_000i64) else { assert false; return }
+    assert ok_warns && wl.len() == 2u64 && wl[1u64].contains("longer temp warning")
+
+    // Revoke remaining active warning by player name.
+    let .Some((ok_all, l_all)) = moderation_extra(mut s, "unwarn", "warntarget", 0i64, "", "Mod4", "", now + 12_000i64) else { assert false; return }
+    assert ok_all && l_all[0u64].contains("1 active warning")
+    let sum = s.check_summary("WarnTarget", now + 12_000i64)
+    assert sum.len() == 4u64 && sum[3u64].contains("Warnings: 0")
+
+    let hist = s.history_lines("WarnTarget", 10u64, now + 12_000i64)
+    assert hist.len() == 4u64
+    assert hist[1u64].contains("revoked by Mod4")
+    assert hist[2u64].contains("expired")
+    assert hist[3u64].contains("revoked by Mod3")
+}
+
+test "moderation_extra notes, delnote, changereason persist reversibly with old JSON compatibility" {
+    let old_json = "{\"version\":1,\"next_id\":2,\"records\":[{\"id\":1,\"kind\":\"ban\",\"target\":\"LegacyUser\",\"target_key\":\"legacyuser\",\"ip\":\"\",\"actor\":\"OldMod\",\"reason\":\"old reason\",\"created_ms\":1000,\"expires_ms\":0,\"active\":true,\"revoked_by\":\"\",\"revoked_ms\":0}]}"
+    let s = ModerationStore.from_json(true, old_json)
+    let now = 1_700_000_000_000i64
+
+    // Unedited store preserves legacy JSON shape without corrections key.
+    let plain_json = s.to_json()
+    assert !plain_json.contains("\"corrections\"")
+    assert s.check_ban("LegacyUser", "", now) is .Some(_)
+
+    // Validation failures do not mutate store.
+    let .Some((bad_n1, _)) = moderation_extra(mut s, "note", "", 0i64, "hi", "Mod1", "", now) else { assert false; return }
+    assert !bad_n1
+    let .Some((bad_n2, _)) = moderation_extra(mut s, "note", "LegacyUser", 0i64, "   ", "Mod1", "", now) else { assert false; return }
+    assert !bad_n2
+    let .Some((bad_dn_type, _)) = moderation_extra(mut s, "delnote", "#1", 0i64, "", "Mod1", "", now) else { assert false; return }
+    assert !bad_dn_type
+    let .Some((bad_cr_id, _)) = moderation_extra(mut s, "changereason", "abc", 0i64, "new", "Mod1", "", now) else { assert false; return }
+    assert !bad_cr_id
+    let .Some((bad_cr_miss, _)) = moderation_extra(mut s, "changereason", "99", 0i64, "new", "Mod1", "", now) else { assert false; return }
+    assert !bad_cr_miss
+    let .Some((bad_cr_empty, _)) = moderation_extra(mut s, "changereason", "1", 0i64, "   ", "Mod1", "", now) else { assert false; return }
+    assert !bad_cr_empty
+    assert !s.dirty
+
+    // Add note, view notes, correct note text and ban reason, delete note reversibly.
+    let .Some((ok_n, _)) = moderation_extra(mut s, "note", "LegacyUser", 0i64, "initial note", "ModA", "", now) else { assert false; return }
+    assert ok_n
+    let .Some((ok_cr1, l_cr1)) = moderation_extra(mut s, "changereason", "#1", 0i64, "corrected ban", "ModB", "", now + 1000i64) else { assert false; return }
+    assert ok_cr1 && l_cr1[0u64].contains("old reason") && l_cr1[0u64].contains("ModB")
+    let .Some((ok_cr2, _)) = moderation_extra(mut s, "changereason", "2", 0i64, "edited note", "ModC", "", now + 2000i64) else { assert false; return }
+    assert ok_cr2
+
+    let .Some((ok_ns, ns)) = moderation_extra(mut s, "notes", "legacyuser", 0i64, "", "ModC", "", now + 2000i64) else { assert false; return }
+    assert ok_ns && ns.len() == 2u64 && ns[1u64].contains("edited note") && ns[1u64].contains("edited by ModC")
+    assert s.check_ban("LegacyUser", "", now + 2000i64) is .Some(_)
+
+    let .Some((ok_dn, l_dn)) = moderation_extra(mut s, "delnote", "#2", 0i64, "", "ModD", "", now + 3000i64) else { assert false; return }
+    assert ok_dn && l_dn[0u64].contains("ModD")
+    let .Some((ok_dn_again, _)) = moderation_extra(mut s, "delnote", "2", 0i64, "", "ModD", "", now + 3000i64) else { assert false; return }
+    assert !ok_dn_again
+
+    // Serialize and reload: active notes empty, history retains deleted note & edit attribution, index stays valid.
+    let .Some(saved) = s.take_dirty_json() else { assert false; return }
+    assert saved.contains("\"corrections\"")
+    let loaded = ModerationStore.from_json(true, saved)
+    let .Some((ok_ns_after, ns_after)) = moderation_extra(mut loaded, "notes", "LegacyUser", 0i64, "", "ModD", "", now + 4000i64) else { assert false; return }
+    assert ok_ns_after && ns_after.len() == 1u64 && ns_after[0u64].contains("No active moderation notes")
+    let hist = loaded.history_lines("LegacyUser", 10u64, now + 4000i64)
+    assert hist.len() == 3u64
+    assert hist[1u64].contains("[note/revoked]") && hist[1u64].contains("revoked by ModD") && hist[1u64].contains("prev: initial note")
+    assert hist[2u64].contains("corrected ban") && hist[2u64].contains("edited by ModB, prev: old reason")
+    assert loaded.check_ban("LegacyUser", "", now + 4000i64) is .Some(_)
+    assert loaded.unban("LegacyUser", "ModE", now + 5000i64)
+    assert loaded.check_ban("LegacyUser", "", now + 5000i64) is .None
+}
+
+test "moderation_extra alts refuses account discovery and discloses no stored IPs or records" {
+    let s = ModerationStore.new(true)
+    let now = 1_700_000_000_000i64
+    let _ = s.ban("DummyA", "198.51.100.77", now, "Mod1", "reason A")
+    let _ = s.ban("DummyB", "198.51.100.77", now, "Mod1", "reason B")
+    let _ = s.take_dirty_json()
+
+    let .Some((ok_empty, _)) = moderation_extra(mut s, "alts", "", 0i64, "", "Viewer", "", now) else { assert false; return }
+    assert !ok_empty
+    let .Some((ok_user, l_user)) = moderation_extra(mut s, "alts", "DummyA", 0i64, "", "Viewer", "198.51.100.77", now) else { assert false; return }
+    assert !ok_user && l_user[0u64].contains("unavailable")
+    assert !l_user[0u64].contains("DummyB") && !l_user[0u64].contains("198.51.100.77")
+    let .Some((ok_ip, l_ip)) = moderation_extra(mut s, "alts", "198.51.100.77", 0i64, "", "Viewer", "", now) else { assert false; return }
+    assert !ok_ip && l_ip[0u64].contains("unavailable")
+    assert !l_ip[0u64].contains("DummyA") && !l_ip[0u64].contains("DummyB")
+    assert !s.dirty
+}
+
+test "moderation duplicate active records in legacy JSON clean up cleanly on unban and unmute" {
+    let dup_json = "{\"version\":1,\"next_id\":5,\"records\":[{\"id\":1,\"kind\":\"ban\",\"target\":\"DupUser\",\"target_key\":\"dupuser\",\"ip\":\"\",\"actor\":\"M1\",\"reason\":\"old ban\",\"created_ms\":100,\"expires_ms\":0,\"active\":true,\"revoked_by\":\"\",\"revoked_ms\":0},{\"id\":2,\"kind\":\"ban\",\"target\":\"DupUser\",\"target_key\":\"dupuser\",\"ip\":\"\",\"actor\":\"M2\",\"reason\":\"new ban\",\"created_ms\":200,\"expires_ms\":0,\"active\":true,\"revoked_by\":\"\",\"revoked_ms\":0},{\"id\":3,\"kind\":\"mute\",\"target\":\"DupUser\",\"target_key\":\"dupuser\",\"ip\":\"\",\"actor\":\"M1\",\"reason\":\"old mute\",\"created_ms\":100,\"expires_ms\":0,\"active\":true,\"revoked_by\":\"\",\"revoked_ms\":0},{\"id\":4,\"kind\":\"mute\",\"target\":\"DupUser\",\"target_key\":\"dupuser\",\"ip\":\"\",\"actor\":\"M2\",\"reason\":\"new mute\",\"created_ms\":200,\"expires_ms\":0,\"active\":true,\"revoked_by\":\"\",\"revoked_ms\":0}]}"
+    let s = ModerationStore.from_json(true, dup_json)
+    let now = 1_700_000_000_000i64
+    assert s.unban("DupUser", "Mod3", now)
+    assert s.unmute("DupUser", "Mod3", now)
+    let .Some(saved) = s.take_dirty_json() else { assert false; return }
+    let reloaded = ModerationStore.from_json(true, saved)
+    assert reloaded.check_ban("DupUser", "", now + 1000i64) is .None
+    assert reloaded.check_mute("DupUser", now + 1000i64) is .None
+    let .Some((ok_bl, bl)) = moderation_extra(mut reloaded, "banlist", "", 0i64, "", "Mod3", "", now + 1000i64) else { assert false; return }
+    assert ok_bl && bl[0u64].contains("No active punishments")
+}

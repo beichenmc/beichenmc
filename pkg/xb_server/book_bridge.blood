@@ -1,12 +1,48 @@
 /// `ServerboundEditBookPacket` handler: writable book page updates and signing.
 namespace xb_server
 
-priv fn book_clamp_chars(raw: str, max_chars: u64) -> str {
-    if raw.len() <= max_chars {
-        return raw.clone()
+/// Counts Unicode scalar characters in `raw`.
+priv fn book_char_count(raw: str) -> u64 {
+    let count: u64 = 0u64
+    let n = raw.len()
+    loop (pos: u64 = 0u64) {
+        if pos >= n {
+            break count
+        }
+        let d = std.text.decode_char(raw, pos)
+        if d.len == 0u64 {
+            continue(pos + 1u64)
+        }
+        count += 1u64
+        continue(pos + d.len)
     }
-    let end = raw.floor_char_boundary(max_chars)
-    raw[0..end].clone()
+}
+
+/// Truncates `raw` to at most `max_chars` Unicode characters and applies
+/// Vanilla `StringUtil.filterText` (strips `§`, DEL, and controls `< 0x20`,
+/// keeping `'\n'` only when `allow_line_breaks` is true).
+priv fn book_clean_text(raw: str, max_chars: u64, allow_line_breaks: bool) -> str {
+    let out = std.text.Builder.with_capacity(raw.len())
+    let n = raw.len()
+    let chars: u64 = 0u64
+    let pos: u64 = 0u64
+    while pos < n && chars < max_chars {
+        let d = std.text.decode_char(raw, pos)
+        if d.len == 0u64 {
+            pos += 1u64
+            continue
+        }
+        let end_pos = if pos + d.len > n { n } else { pos + d.len }
+        let cp = d.c
+        let keep = (allow_line_breaks && cp == 10u32)
+            || (cp != 167u32 && cp >= 32u32 && cp != 127u32)
+        if keep {
+            out.push_str(raw[pos..end_pos])
+        }
+        chars += 1u64
+        pos = end_pos
+    }
+    out.finish()
 }
 
 pub fn handle_edit_book_pkt(
@@ -27,8 +63,15 @@ pub fn handle_edit_book_pkt(
         return
     }
     let stack = xb_menu.clone_stack(s.inventory.slots[flat])
+    if xb_menu.is_empty(stack) {
+        srv.sessions.insert(conn_raw, move s)
+        return
+    }
     let name = item_name_by_id(srv, stack.item_id)
-    if name != "minecraft:writable_book" {
+    let has_writable = !stack.components.contains("!minecraft:writable_book_content")
+        && (stack.components.contains("minecraft:writable_book_content")
+            || name == "minecraft:writable_book")
+    if !has_writable {
         srv.sessions.insert(conn_raw, move s)
         return
     }
@@ -36,26 +79,50 @@ pub fn handle_edit_book_pkt(
         srv.sessions.insert(conn_raw, move s)
         return
     }
-    let pages: Vec<str> = Vec.with_capacity(eb.pages.len())
-    for i in 0..eb.pages.len() {
-        pages.push(book_clamp_chars(eb.pages[i], 1024u64))
-    }
     if eb.title is .Some(title_raw) {
-        let title = book_clamp_chars(title_raw, 32u64)
+        if book_char_count(title_raw) > 32u64 {
+            srv.sessions.insert(conn_raw, move s)
+            return
+        }
+        let title = book_clean_text(title_raw, 32u64, false)
         let .Some(written_id) = resolve_item_id(srv, "minecraft:written_book") else {
             srv.sessions.insert(conn_raw, move s)
             return
         }
+        let pages: Vec<str> = Vec.with_capacity(eb.pages.len())
+        for i in 0..eb.pages.len() {
+            pages.push(book_clean_text(eb.pages[i], 1024u64, true))
+        }
         let written = xb_menu.clone_stack(stack)
         written.item_id = written_id
-        written.max_stack = 16u8
-        let _ = written.components.remove("minecraft:writable_book_content")
+        let has_max_override = match written.components.get_view("minecraft:max_stack_size") {
+            .Some(ms_tag) => ip_nbt_int_opt(ms_tag).is_some(),
+            .None => false,
+        }
+        if written.components.contains("!minecraft:max_stack_size") {
+            written.max_stack = 1u8
+            written.count = 1u8
+        } else if has_max_override {
+            let cap = ip_effective_max_stack(written)
+            written.max_stack = cap
+            let raw_cnt = if written.count == 0u8 { 1i32 } else { written.count.to_i32() }
+            written.count = ip_clamp_u8_count(raw_cnt, cap)
+        } else {
+            written.max_stack = 16u8
+            if written.count == 0u8 {
+                written.count = 1u8
+            } else if written.count > 16u8 {
+                written.count = 16u8
+            }
+        }
+        ip_clear_component(mut written.components, "minecraft:writable_book_content")
         let content = xb_nbt.NbtCompound.new()
         let title_rec = xb_nbt.NbtCompound.new()
         title_rec.put_str("raw", title.clone())
         content.put_compound("title", move title_rec)
         content.put_str("author", s.name.clone())
         content.put_int("generation", 0i32)
+        content.put_bool("resolved", true)
         let page_list = xb_nbt.NbtList.with_capacity(pages.len())
         for i in 0..pages.len() {
             let rec = xb_nbt.NbtCompound.new()
@@ -63,9 +130,13 @@ pub fn handle_edit_book_pkt(
             page_list.push(.Compound(move rec))
         }
         content.put_list("pages", move page_list)
-        written.components.insert("minecraft:written_book_content", .Compound(move content))
+        ip_set_component(mut written.components, "minecraft:written_book_content", .Compound(move content))
         s.inventory.slots[flat] = move written
     } else {
+        let pages: Vec<str> = Vec.with_capacity(eb.pages.len())
+        for i in 0..eb.pages.len() {
+            pages.push(book_clean_text(eb.pages[i], 1024u64, true))
+        }
         let content = xb_nbt.NbtCompound.new()
         let page_list = xb_nbt.NbtList.with_capacity(pages.len())
         for i in 0..pages.len() {
@@ -74,7 +145,7 @@ pub fn handle_edit_book_pkt(
             page_list.push(.Compound(move rec))
         }
         content.put_list("pages", move page_list)
-        stack.components.insert("minecraft:writable_book_content", .Compound(move content))
+        ip_set_component(mut stack.components, "minecraft:writable_book_content", .Compound(move content))
         s.inventory.slots[flat] = move stack
     }
     let _ = xb_menu.bump_state(mut s.inventory)

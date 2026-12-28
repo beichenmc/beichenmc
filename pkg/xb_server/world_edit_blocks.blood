@@ -1,0 +1,838 @@
+/// Strict canonical block-state parsing and bounded chunk-efficient block edits
+/// for `xb_server.WorldEdits` (`Fill` and full-state `Batch`).
+namespace xb_server
+
+pub const WORLD_EDIT_MAX_FILL_VOLUME: i64 = 262144i64
+pub const WORLD_EDIT_MAX_BATCH_LEN: u64 = 65536u64
+pub const WORLD_EDIT_MAX_CHUNKS: u64 = 256u64
+priv const WE_LIGHT_REINIT_THRESHOLD: u64 = 4096u64
+
+priv struct WeResolvedBlock {
+    pos: xb_math.BlockPos,
+    state_id: u32,
+}
+
+priv struct WeLightChange {
+    pos: xb_math.BlockPos,
+    old_state: u32,
+    new_state: u32,
+}
+
+priv struct WeReinitChunk {
+    pos: xb_math.ChunkPos,
+    was_lit: bool,
+    has_viewers: bool,
+}
+
+priv struct WePoiSection {
+    pos: xb_math.ChunkPos,
+    sec_y: i32,
+    old_state: u32,
+    new_state: u32,
+}
+
+priv fn we_find_byte(s: str, target: u8, start: u64) -> Option<u64> {
+    let n = s.len()
+    for i in start..n {
+        if s.byte(i) == target {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn we_is_ns_char(b: u8) -> bool {
+    (b >= 97u8 && b <= 122u8)
+        || (b >= 48u8 && b <= 57u8)
+        || b == 95u8
+        || b == 45u8
+        || b == 46u8
+}
+
+priv fn we_is_path_char(b: u8) -> bool {
+    we_is_ns_char(b) || b == 47u8
+}
+
+priv fn we_is_prop_key_char(b: u8) -> bool {
+    (b >= 97u8 && b <= 122u8)
+        || (b >= 48u8 && b <= 57u8)
+        || b == 95u8
+}
+
+priv fn we_is_prop_val_char(b: u8) -> bool {
+    (b >= 97u8 && b <= 122u8)
+        || (b >= 48u8 && b <= 57u8)
+        || b == 95u8
+        || b == 45u8
+}
+
+priv fn we_is_all_digits(s: str) -> bool {
+    if s.is_empty() {
+        return false
+    }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < 48u8 || b > 57u8 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn we_validate_ns(ns: str) -> bool {
+    if ns.is_empty() {
+        return false
+    }
+    for i in 0..ns.len() {
+        if !we_is_ns_char(ns.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn we_validate_path(path: str) -> bool {
+    if path.is_empty() || path.starts_with("/") || path.ends_with("/") || path.contains("..") || path.contains("//") {
+        return false
+    }
+    if we_is_all_digits(path) {
+        return false
+    }
+    for i in 0..path.len() {
+        if !we_is_path_char(path.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn we_validate_token(s: str, is_key: bool) -> bool {
+    if s.is_empty() {
+        return false
+    }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let ok = if is_key { we_is_prop_key_char(b) } else { we_is_prop_val_char(b) }
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+/// Strictly parses a canonical block spec (`[namespace:]path` with optional `[k=v,...]`).
+/// Rejects raw numeric IDs, tags, NBT, malformed brackets, duplicate/empty properties,
+/// and never falls back to a block's default state when explicit properties fail to resolve.
+pub fn we_parse_block_spec(srv: ServerState, raw_spec: str) -> Result<(str, u32), str> {
+    let spec = raw_spec.trim()
+    if spec.is_empty() {
+        return .Err("empty block spec")
+    }
+    if spec.starts_with("#") {
+        return .Err("block tags are not allowed: '$spec'")
+    }
+    if we_find_byte(spec, 123u8, 0u64).is_some() || we_find_byte(spec, 125u8, 0u64).is_some() {
+        return .Err("block entity NBT is not supported in '$spec'")
+    }
+
+    let base: str = ""
+    let props: Map<str, str> = Map.new()
+    let has_props = false
+    if we_find_byte(spec, 91u8, 0u64) is .Some(open_idx) {
+        if open_idx == 0u64 || !spec.ends_with("]") {
+            return .Err("malformed block state brackets in '$spec'")
+        }
+        let close_idx = spec.len() - 1u64
+        if close_idx <= open_idx {
+            return .Err("malformed block state brackets in '$spec'")
+        }
+        base = xb_api.own_str(spec[0..open_idx])
+        let inner = xb_api.own_str(spec[(open_idx + 1u64)..close_idx])
+        if we_find_byte(inner, 91u8, 0u64).is_some() || we_find_byte(inner, 93u8, 0u64).is_some() {
+            return .Err("nested brackets in block state '$spec'")
+        }
+        if !inner.trim().is_empty() {
+            let n_inner = inner.len()
+            let seg_start: u64 = 0u64
+            loop {
+                let seg_end = we_find_byte(inner, 44u8, seg_start) ?? n_inner
+                let kv = inner[seg_start..seg_end].trim()
+                if kv.is_empty() {
+                    return .Err("empty property entry in '$spec'")
+                }
+                let .Some(eq_idx) = we_find_byte(kv, 61u8, 0u64) else {
+                    return .Err("missing '=' in block property '$kv'")
+                }
+                let k = kv[0..eq_idx].trim()
+                let v = kv[(eq_idx + 1u64)..kv.len()].trim()
+                if !we_validate_token(k, true) {
+                    return .Err("invalid block property key '$k' in '$spec'")
+                }
+                if !we_validate_token(v, false) {
+                    return .Err("invalid block property value '$v' in '$spec'")
+                }
+                if props.contains(k) {
+                    return .Err("duplicate block property '$k' in '$spec'")
+                }
+                props.insert(k.clone(), v.clone())
+                has_props = true
+                if seg_end >= n_inner {
+                    break
+                }
+                seg_start = seg_end + 1u64
+            }
+        }
+    } else {
+        if we_find_byte(spec, 93u8, 0u64).is_some() {
+            return .Err("unexpected ']' in block spec '$spec'")
+        }
+        base = spec.clone()
+    }
+
+    let full: str = if we_find_byte(base, 58u8, 0u64) is .Some(colon_idx) {
+        if we_find_byte(base, 58u8, colon_idx + 1u64).is_some() {
+            return .Err("invalid block id '$base'")
+        }
+        let ns = base[0..colon_idx]
+        let path = base[(colon_idx + 1u64)..base.len()]
+        if !we_validate_ns(ns) || !we_validate_path(path) {
+            return .Err("invalid block id '$base'")
+        }
+        base.clone()
+    } else {
+        if !we_validate_path(base) {
+            return .Err("invalid block id '$base'")
+        }
+        "minecraft:$base"
+    }
+
+    if srv.block_registry is .Some(reg) {
+        if has_props {
+            return match reg.state_from_name_and_props(full, props) {
+                .Some(sid) => .Ok((full, sid)),
+                .None => .Err("unknown block state '$spec'"),
+            }
+        }
+        return match reg.default_state_id(full) {
+            .Some(sid) => .Ok((full, sid)),
+            .None => .Err("unknown block '$full'"),
+        }
+    }
+    if has_props {
+        return .Err("block registry unavailable for properties in '$spec'")
+    }
+    match s6_resolve_block_state(srv, full) {
+        .Some((resolved_name, sid)) => .Ok((resolved_name, sid)),
+        .None => .Err("unknown block '$full'"),
+    }
+}
+
+priv fn we_min_i32(a: i32, b: i32) -> i32 {
+    if a < b { a } else { b }
+}
+
+priv fn we_max_i32(a: i32, b: i32) -> i32 {
+    if a > b { a } else { b }
+}
+
+priv fn we_area_saturating(sx: i64, sy: i64, sz: i64, cap: i64) -> i64 {
+    if sx <= 0i64 || sy <= 0i64 || sz <= 0i64 {
+        return 0i64
+    }
+    if sx > cap {
+        return cap + 1i64
+    }
+    let xy = sx * sy
+    if sy > 0i64 && xy > cap {
+        return cap + 1i64
+    }
+    if sz > cap / xy + 1i64 {
+        return cap + 1i64
+    }
+    let vol = xy * sz
+    if vol > cap { cap + 1i64 } else { vol }
+}
+
+priv fn we_chunk_has_viewers(mut srv: ServerState, cpos: xb_math.ChunkPos) -> bool {
+    let viewers = std.mem.replace(mut srv.viewers_buf, [])
+    viewers.clear()
+    active_block_viewers(srv, cpos, mut viewers)
+    let has = !viewers.is_empty()
+    viewers.clear()
+    srv.viewers_buf = move viewers
+    has
+}
+
+priv fn we_full_light_mask(eng: xb_light.LightEngine) -> u64 {
+    let n = eng.section_count() + 2u64
+    if n >= 64u64 {
+        std.u64.MAX
+    } else {
+        (1u64 << n) - 1u64
+    }
+}
+
+priv fn we_send_full_light_to_viewers(
+    mut srv: ServerState,
+    cpos: xb_math.ChunkPos,
+) needs { xb_net.NetTransport } {
+    let mask = we_full_light_mask(srv.light)
+    let sky_mask = if srv.light.has_skylight() { mask } else { 0u64 }
+    send_light_update_to_viewers(
+        mut srv,
+        xb_light.DirtyLightChunk { pos: cpos, sky_mask, block_mask: mask },
+    )
+}
+
+priv fn we_record_full_section_dirty(
+    mut tracker: xb_world_core.DirtySectionTracker,
+    cpos: xb_math.ChunkPos,
+    sec_y: i32,
+    old_state: u32,
+    new_state: u32,
+) {
+    let base_x = cpos.x << 4
+    let base_y = sec_y << 4
+    let base_z = cpos.z << 4
+    for ly in 0i32..16i32 {
+        for lz in 0i32..16i32 {
+            for lx in 0i32..16i32 {
+                tracker.record(
+                    xb_math.BlockPos.new(base_x + lx, base_y + ly, base_z + lz),
+                    old_state,
+                    new_state,
+                )
+            }
+        }
+    }
+}
+
+priv fn we_flush_post_edit_sync(
+    mut srv: ServerState,
+    be_syncs: [WeLightChange],
+    tv_syncs: [WeLightChange],
+    tv_sections: [(xb_math.ChunkPos, i32)],
+    poi_syncs: [WeLightChange],
+    poi_sections: [WePoiSection],
+    light_changes: [WeLightChange],
+    reinit_chunks: [WeReinitChunk],
+    any_viewer_dirty: bool,
+) needs { xb_net.NetTransport } {
+    if !tv_sections.is_empty() {
+        for i in 0..tv_sections.len() {
+            s10_remove_trials_vaults_in_section(mut srv, tv_sections[i].0, tv_sections[i].1)
+        }
+    }
+    if !tv_syncs.is_empty() {
+        for i in 0..tv_syncs.len() {
+            let ch = tv_syncs[i]
+            s10_sync_trial_vault_mutation(mut srv, ch.pos, ch.old_state, ch.new_state)
+        }
+    }
+    if !be_syncs.is_empty() {
+        let prev_silent = srv.stage6.silent_replace
+        srv.stage6.silent_replace = true
+        for i in 0..be_syncs.len() {
+            let ch = be_syncs[i]
+            s6_live_be_sync(mut srv, ch.pos, ch.old_state, ch.new_state)
+        }
+        srv.stage6.silent_replace = prev_silent
+    }
+    if !poi_syncs.is_empty() {
+        for i in 0..poi_syncs.len() {
+            let ch = poi_syncs[i]
+            pl_poi_on_block_mutated(mut srv, ch.pos, ch.old_state, ch.new_state)
+        }
+    }
+    if !poi_sections.is_empty() {
+        for i in 0..poi_sections.len() {
+            let ps = poi_sections[i]
+            let bx = ps.pos.x << 4
+            let by = ps.sec_y << 4
+            let bz = ps.pos.z << 4
+            for ly in 0i32..16i32 {
+                for lz in 0i32..16i32 {
+                    for lx in 0i32..16i32 {
+                        pl_poi_on_block_mutated(
+                            mut srv,
+                            xb_math.BlockPos.new(bx + lx, by + ly, bz + lz),
+                            ps.old_state,
+                            ps.new_state,
+                        )
+                    }
+                }
+            }
+        }
+    }
+    if !light_changes.is_empty() || !reinit_chunks.is_empty() {
+        let reinit_set: Set<i64> = Set.new()
+        for i in 0..reinit_chunks.len() {
+            let _ = reinit_set.insert(reinit_chunks[i].pos.pack_long())
+        }
+        for i in 0..light_changes.len() {
+            let ch = light_changes[i]
+            if !reinit_set.contains(ch.pos.chunk_pos().pack_long()) {
+                srv.light.on_block_changed(srv.world, ch.pos, ch.old_state, ch.new_state)
+            }
+        }
+        for i in 0..reinit_chunks.len() {
+            srv.light.init_chunk(srv.world, reinit_chunks[i].pos)
+        }
+        let _ = srv.light.run_updates(srv.world)
+        let dirty_lights = srv.light.take_dirty_chunks()
+        let sent_full: Set<i64> = Set.new()
+        for i in 0..reinit_chunks.len() {
+            let rc = reinit_chunks[i]
+            if rc.was_lit && rc.has_viewers {
+                we_send_full_light_to_viewers(mut srv, rc.pos)
+                let _ = sent_full.insert(rc.pos.pack_long())
+            }
+        }
+        for i in 0..dirty_lights.len() {
+            let dl = dirty_lights[i]
+            if !sent_full.contains(dl.pos.pack_long()) {
+                stage6_mark_chunk_dirty(mut srv, dl.pos)
+                send_light_update_to_viewers(mut srv, dl)
+            }
+        }
+    }
+    if any_viewer_dirty {
+        srv.stage6.block_updates_pending = true
+        stage6_flush_block_updates(mut srv)
+    }
+}
+
+/// Applies a bounded chunk-efficient fill inside the already-active `dim`.
+/// Validates bounds, volume, chunk count, and block spec before loading or mutating anything.
+pub fn we_apply_fill(
+    mut srv: ServerState,
+    dim: xb_survival.SurvivalDim,
+    x1: i32,
+    y1: i32,
+    z1: i32,
+    x2: i32,
+    y2: i32,
+    z2: i32,
+    block_spec: str,
+) -> Result<u64, str> needs { std.sys.Fs, xb_net.NetTransport } {
+    let min_x = we_min_i32(x1, x2)
+    let max_x = we_max_i32(x1, x2)
+    let min_y = we_min_i32(y1, y2)
+    let max_y = we_max_i32(y1, y2)
+    let min_z = we_min_i32(z1, z2)
+    let max_z = we_max_i32(z1, z2)
+    if !s7_valid_block_xz(min_x, min_z) || !s7_valid_block_xz(max_x, max_z) {
+        return .Err("fill region is out of world XZ bounds")
+    }
+    if min_y < srv.light.min_y() || max_y >= srv.light.max_y() {
+        return .Err("fill region is out of world Y bounds")
+    }
+    let sx = max_x.to_i64() - min_x.to_i64() + 1i64
+    let sy = max_y.to_i64() - min_y.to_i64() + 1i64
+    let sz = max_z.to_i64() - min_z.to_i64() + 1i64
+    let vol = we_area_saturating(sx, sy, sz, WORLD_EDIT_MAX_FILL_VOLUME)
+    if vol > WORLD_EDIT_MAX_FILL_VOLUME {
+        return .Err("fill volume exceeds limit ($WORLD_EDIT_MAX_FILL_VOLUME)")
+    }
+    let cmin_x = min_x >> 4
+    let cmax_x = max_x >> 4
+    let cmin_z = min_z >> 4
+    let cmax_z = max_z >> 4
+    let cx_span = (cmax_x.to_i64() - cmin_x.to_i64() + 1i64).to_u64()
+    let cz_span = (cmax_z.to_i64() - cmin_z.to_i64() + 1i64).to_u64()
+    if cx_span > WORLD_EDIT_MAX_CHUNKS || cz_span > WORLD_EDIT_MAX_CHUNKS || cx_span * cz_span > WORLD_EDIT_MAX_CHUNKS {
+        return .Err("fill touches too many chunks (max $WORLD_EDIT_MAX_CHUNKS)")
+    }
+    let (resolved_name, new_state) = we_parse_block_spec(srv, block_spec)?
+    let new_is_be = !s6_be_registry_name(resolved_name).is_empty()
+    let new_is_tv = s10_state_block_kind(srv, new_state) != 0u8
+    let check_bes = !srv.stage6.block_entities.is_empty()
+    let check_tv = s10_has_trial_vault_in_dim(srv, srv.active_dim)
+    let check_poi = !srv.stage6.poi_lut.is_empty()
+
+    for cz in cmin_z..=cmax_z {
+        for cx in cmin_x..=cmax_x {
+            let cpos = xb_math.ChunkPos.new(cx, cz)
+            cmd_ensure_chunk_loaded(mut srv, dim, cpos)
+            if !srv.world.contains_chunk(cpos) {
+                return .Err("chunk ($cx,$cz) failed to load")
+            }
+        }
+    }
+
+    let total_changed: u64 = 0u64
+    let any_viewer_dirty = false
+    let be_syncs: Vec<WeLightChange> = []
+    let tv_syncs: Vec<WeLightChange> = []
+    let tv_sections: Vec<(xb_math.ChunkPos, i32)> = []
+    let poi_syncs: Vec<WeLightChange> = []
+    let poi_sections: Vec<WePoiSection> = []
+    let light_changes: Vec<WeLightChange> = []
+    let reinit_chunks: Vec<WeReinitChunk> = []
+
+    for cz in cmin_z..=cmax_z {
+        for cx in cmin_x..=cmax_x {
+            let cpos = xb_math.ChunkPos.new(cx, cz)
+            let ckey = cpos.pack_long()
+            let base_x = cx << 4
+            let base_z = cz << 4
+            let bx0 = we_max_i32(min_x, base_x)
+            let bx1 = we_min_i32(max_x, base_x + 15)
+            let bz0 = we_max_i32(min_z, base_z)
+            let bz1 = we_min_i32(max_z, base_z + 15)
+            let lx0 = (bx0 - base_x).to_u64()
+            let lx1 = (bx1 - base_x).to_u64()
+            let lz0 = (bz0 - base_z).to_u64()
+            let lz1 = (bz1 - base_z).to_u64()
+
+            let has_viewers = we_chunk_has_viewers(mut srv, cpos)
+            let chunk_was_lit = srv.light.is_chunk_lit(cpos)
+            let chunk_use_reinit = !chunk_was_lit
+            let chunk_changed: u64 = 0u64
+            let chunk_light_start = light_changes.len()
+            let need_hm_recalc = false
+
+            let .Some(col) = srv.world.chunks.remove(ckey) else { continue }
+            let nsec = col.sections.len()
+            for si in 0..nsec {
+                let sec_min_y = col.min_y + (si.to_i32() << 4)
+                let sec_max_y = sec_min_y + 15
+                if sec_max_y < min_y || sec_min_y > max_y {
+                    continue
+                }
+                let wy0 = we_max_i32(min_y, sec_min_y)
+                let wy1 = we_min_i32(max_y, sec_max_y)
+                let full_sec = lx0 == 0u64 && lx1 == 15u64 && lz0 == 0u64 && lz1 == 15u64
+                    && wy0 == sec_min_y && wy1 == sec_max_y
+                if full_sec {
+                    if col.sections[si].blocks.single_value() is .Some(old_u) {
+                        if old_u == new_state {
+                            continue
+                        }
+                        if (!check_bes || old_u == 0u32) && !new_is_be && !new_is_tv {
+                            let old_biomes = std.mem.replace(
+                                mut col.sections[si].biomes,
+                                xb_world_core.BiomePalette.single(0u32),
+                            )
+                            let non_empty: u16 = if new_state != 0u32 {
+                                xb_world_core.BLOCK_SECTION_ENTRIES.to_u16()
+                            } else {
+                                0u16
+                            }
+                            col.sections[si] = xb_world_core.ChunkSection {
+                                non_empty_block_count: non_empty,
+                                fluid_count: 0u16,
+                                blocks: xb_world_core.BlockPalette.single(new_state),
+                                biomes: move old_biomes,
+                            }
+                            col.dirty = true
+                            need_hm_recalc = true
+                            chunk_changed += xb_world_core.BLOCK_SECTION_ENTRIES
+                            chunk_use_reinit = true
+                            let sec_y = sec_min_y >> 4
+                            if has_viewers {
+                                we_record_full_section_dirty(
+                                    mut srv.world.dirty_tracker,
+                                    cpos,
+                                    sec_y,
+                                    old_u,
+                                    new_state,
+                                )
+                            }
+                            if check_tv && s10_state_block_kind(srv, old_u) != 0u8 {
+                                tv_sections.push((cpos, sec_y))
+                            }
+                            if check_poi {
+                                poi_sections.push(WePoiSection {
+                                    pos: cpos,
+                                    sec_y,
+                                    old_state: old_u,
+                                    new_state,
+                                })
+                            }
+                            continue
+                        }
+                    }
+                }
+                for wy in wy0..=wy1 {
+                    for bz in bz0..=bz1 {
+                        let lz = (bz - base_z).to_u64()
+                        for bx in bx0..=bx1 {
+                            let lx = (bx - base_x).to_u64()
+                            let old_st = col.set_block(lx, wy, lz, new_state)
+                            if old_st != new_state {
+                                chunk_changed += 1u64
+                                let bpos = xb_math.BlockPos.new(bx, wy, bz)
+                                if has_viewers {
+                                    srv.world.dirty_tracker.record(bpos, old_st, new_state)
+                                }
+                                if !chunk_use_reinit {
+                                    if chunk_changed <= WE_LIGHT_REINIT_THRESHOLD {
+                                        light_changes.push(WeLightChange {
+                                            pos: bpos,
+                                            old_state: old_st,
+                                            new_state,
+                                        })
+                                    } else {
+                                        chunk_use_reinit = true
+                                    }
+                                }
+                                if check_bes || new_is_be {
+                                    let old_has_be = check_bes && srv.stage6.block_entities.get_view(bpos).is_some()
+                                    if old_has_be || new_is_be {
+                                        be_syncs.push(WeLightChange {
+                                            pos: bpos,
+                                            old_state: old_st,
+                                            new_state,
+                                        })
+                                    }
+                                }
+                                if check_tv || new_is_tv {
+                                    let old_is_tv = check_tv && s10_state_block_kind(srv, old_st) != 0u8
+                                    if old_is_tv || new_is_tv {
+                                        tv_syncs.push(WeLightChange {
+                                            pos: bpos,
+                                            old_state: old_st,
+                                            new_state,
+                                        })
+                                    }
+                                }
+                                if check_poi {
+                                    poi_syncs.push(WeLightChange {
+                                        pos: bpos,
+                                        old_state: old_st,
+                                        new_state,
+                                    })
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if need_hm_recalc {
+                col.recompute_heightmaps()
+            }
+            srv.world.chunks.insert(ckey, move col)
+
+            if chunk_changed > 0u64 {
+                total_changed += chunk_changed
+                stage6_mark_chunk_dirty(mut srv, cpos)
+                if has_viewers {
+                    any_viewer_dirty = true
+                }
+                if chunk_use_reinit {
+                    while light_changes.len() > chunk_light_start {
+                        let _ = light_changes.pop() catch { NotFound { .. } => break }
+                    }
+                    reinit_chunks.push(WeReinitChunk {
+                        pos: cpos,
+                        was_lit: chunk_was_lit,
+                        has_viewers,
+                    })
+                }
+            }
+        }
+    }
+
+    we_flush_post_edit_sync(
+        mut srv,
+        be_syncs.view_of(),
+        tv_syncs.view_of(),
+        tv_sections.view_of(),
+        poi_syncs.view_of(),
+        poi_sections.view_of(),
+        light_changes.view_of(),
+        reinit_chunks.view_of(),
+        any_viewer_dirty,
+    )
+    .Ok(total_changed)
+}
+
+/// Applies a bounded chunk-grouped full-state `Batch` inside the already-active `dim`.
+/// Validates every block spec, coordinate, and chunk bound before loading or mutating anything.
+/// Duplicate coordinates preserve submission order (last write wins), and reverted positions
+/// drop their light/viewer updates cleanly.
+pub fn we_apply_batch(
+    mut srv: ServerState,
+    dim: xb_survival.SurvivalDim,
+    blocks: [xb_api.WorldEditBlock],
+) -> Result<u64, str> needs { std.sys.Fs, xb_net.NetTransport } {
+    if blocks.is_empty() {
+        return .Ok(0u64)
+    }
+    if blocks.len() > WORLD_EDIT_MAX_BATCH_LEN {
+        return .Err("batch length exceeds limit ($WORLD_EDIT_MAX_BATCH_LEN)")
+    }
+    let min_y = srv.light.min_y()
+    let max_y = srv.light.max_y()
+    let spec_cache: Map<str, (str, u32)> = Map.new()
+    let be_state_set: Set<u32> = Set.new()
+    let tv_state_set: Set<u32> = Set.new()
+    let by_chunk: Map<i64, Vec<WeResolvedBlock>> = Map.new()
+    let chunk_order: Vec<i64> = []
+
+    for i in 0..blocks.len() {
+        let entry = blocks[i]
+        if !s7_valid_block_xz(entry.x, entry.z) || entry.y < min_y || entry.y >= max_y {
+            return .Err("batch block out of world bounds at (${entry.x},${entry.y},${entry.z})")
+        }
+        let sid: u32 = match spec_cache.lookup(entry.block) {
+            .Some((_, cached_id)) => cached_id,
+            .None => {
+                let (rname, parsed_id) = we_parse_block_spec(srv, entry.block)?
+                if !s6_be_registry_name(rname).is_empty() {
+                    let _ = be_state_set.insert(parsed_id)
+                }
+                if rname == "minecraft:trial_spawner" || rname == "minecraft:vault" {
+                    let _ = tv_state_set.insert(parsed_id)
+                }
+                spec_cache.insert(entry.block.clone(), (rname, parsed_id))
+                parsed_id
+            },
+        }
+        let bpos = xb_math.BlockPos.new(entry.x, entry.y, entry.z)
+        let ckey = bpos.chunk_pos().pack_long()
+        if by_chunk.remove(ckey) is .Some(list) {
+            list.push(WeResolvedBlock { pos: bpos, state_id: sid })
+            by_chunk.insert(ckey, move list)
+        } else {
+            if chunk_order.len() >= WORLD_EDIT_MAX_CHUNKS {
+                return .Err("batch touches too many chunks (max $WORLD_EDIT_MAX_CHUNKS)")
+            }
+            let list: Vec<WeResolvedBlock> = [WeResolvedBlock { pos: bpos, state_id: sid }]
+            by_chunk.insert(ckey, move list)
+            chunk_order.push(ckey)
+        }
+    }
+
+    for ci in 0..chunk_order.len() {
+        let cpos = xb_math.ChunkPos.unpack_long(chunk_order[ci])
+        cmd_ensure_chunk_loaded(mut srv, dim, cpos)
+        if !srv.world.contains_chunk(cpos) {
+            return .Err("chunk (${cpos.x},${cpos.z}) failed to load")
+        }
+    }
+
+    let check_bes = !srv.stage6.block_entities.is_empty()
+    let check_tv = s10_has_trial_vault_in_dim(srv, srv.active_dim)
+    let check_poi = !srv.stage6.poi_lut.is_empty()
+    let total_changed: u64 = 0u64
+    let any_viewer_dirty = false
+    let be_syncs: Vec<WeLightChange> = []
+    let tv_syncs: Vec<WeLightChange> = []
+    let tv_sections: Vec<(xb_math.ChunkPos, i32)> = []
+    let poi_syncs: Vec<WeLightChange> = []
+    let poi_sections: Vec<WePoiSection> = []
+    let light_changes: Vec<WeLightChange> = []
+    let reinit_chunks: Vec<WeReinitChunk> = []
+
+    for ci in 0..chunk_order.len() {
+        let ckey = chunk_order[ci]
+        let cpos = xb_math.ChunkPos.unpack_long(ckey)
+        let .Some(entries) = by_chunk.remove(ckey) else { continue }
+        let has_viewers = we_chunk_has_viewers(mut srv, cpos)
+        let chunk_was_lit = srv.light.is_chunk_lit(cpos)
+        let chunk_net: Map<i64, (u32, u32)> = Map.new()
+
+        let .Some(col) = srv.world.chunks.remove(ckey) else { continue }
+        let base_x = cpos.x << 4
+        let base_z = cpos.z << 4
+        for ei in 0..entries.len() {
+            let rb = entries[ei]
+            let lx = (rb.pos.x - base_x).to_u64()
+            let lz = (rb.pos.z - base_z).to_u64()
+            let cur_st = col.get_block(lx, rb.pos.y, lz)
+            if cur_st == rb.state_id {
+                continue
+            }
+            let _ = col.set_block(lx, rb.pos.y, lz, rb.state_id)
+            if has_viewers {
+                srv.world.dirty_tracker.record(rb.pos, cur_st, rb.state_id)
+            }
+            let pkey = rb.pos.pack_long()
+            let orig_old = match chunk_net.lookup(pkey) {
+                .Some((o, _)) => o,
+                .None => cur_st,
+            }
+            if orig_old == rb.state_id {
+                let _ = chunk_net.remove(pkey)
+            } else {
+                chunk_net.insert(pkey, (orig_old, rb.state_id))
+            }
+        }
+        srv.world.chunks.insert(ckey, move col)
+
+        let net_len = chunk_net.len()
+        if net_len == 0u64 {
+            continue
+        }
+        total_changed += net_len
+        stage6_mark_chunk_dirty(mut srv, cpos)
+        if has_viewers {
+            any_viewer_dirty = true
+        }
+        let use_reinit = !chunk_was_lit || net_len > WE_LIGHT_REINIT_THRESHOLD
+        if use_reinit {
+            reinit_chunks.push(WeReinitChunk {
+                pos: cpos,
+                was_lit: chunk_was_lit,
+                has_viewers,
+            })
+        }
+        let pkeys = chunk_net.keys_view()
+        for pi in 0..pkeys.len() {
+            let pkey = pkeys[pi]
+            let .Some((orig_old, final_new)) = chunk_net.lookup(pkey) else { continue }
+            let bpos = xb_math.BlockPos.unpack_long(pkey)
+            if !use_reinit {
+                light_changes.push(WeLightChange {
+                    pos: bpos,
+                    old_state: orig_old,
+                    new_state: final_new,
+                })
+            }
+            let new_is_be = be_state_set.contains(final_new)
+            if check_bes || new_is_be {
+                let old_has_be = check_bes && srv.stage6.block_entities.get_view(bpos).is_some()
+                if old_has_be || new_is_be {
+                    be_syncs.push(WeLightChange {
+                        pos: bpos,
+                        old_state: orig_old,
+                        new_state: final_new,
+                    })
+                }
+            }
+            let new_is_tv = tv_state_set.contains(final_new)
+            if check_tv || new_is_tv {
+                let old_is_tv = check_tv && s10_state_block_kind(srv, orig_old) != 0u8
+                if old_is_tv || new_is_tv {
+                    tv_syncs.push(WeLightChange {
+                        pos: bpos,
+                        old_state: orig_old,
+                        new_state: final_new,
+                    })
+                }
+            }
+            if check_poi {
+                poi_syncs.push(WeLightChange {
+                    pos: bpos,
+                    old_state: orig_old,
+                    new_state: final_new,
+                })
+            }
+        }
+    }
+
+    we_flush_post_edit_sync(
+        mut srv,
+        be_syncs.view_of(),
+        tv_syncs.view_of(),
+        tv_sections.view_of(),
+        poi_syncs.view_of(),
+        poi_sections.view_of(),
+        light_changes.view_of(),
+        reinit_chunks.view_of(),
+        any_viewer_dirty,
+    )
+    .Ok(total_changed)
+}

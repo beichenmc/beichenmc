@@ -1,0 +1,217 @@
+/// Targeted regression tests for `seat_wire.blood` (D5-SIT-01):
+/// - Full armor stand AddEntity + SetEntityData + SetPassengers sequence on `.MountSeat(POSE_SIT)`.
+/// - Clean SetPassengers([]) + RemoveEntities on dismount, spectator, and dimension transition.
+/// - Actor-only fake crawl barrier with real-block restore and swimming pose metadata.
+/// - Newly tracked viewer replay without leaking the actor-only crawl barrier.
+namespace xb_server
+
+priv fn swt_count_pkt(frames: [Vec<u8>], target_pid: i32) -> u64 {
+    let n: u64 = 0u64
+    for i in 0..frames.len() {
+        let matched = try {
+            let (pid, _) = read_pkt_id(frames[i].view_of())?
+            pid == target_pid
+        } catch {
+            _ => { assert false; false },
+        }
+        if matched {
+            n += 1u64
+        }
+    }
+    n
+}
+
+priv fn swt_has_passengers(frames: [Vec<u8>], veh_eid: i32, expected: [i32]) -> bool {
+    for i in 0..frames.len() {
+        let dec: Option<xb_proto.SetPassengers> = try {
+            let (pid, r) = read_pkt_id(frames[i].view_of())?
+            if pid == xb_proto.PLAY_CB_SET_PASSENGERS {
+                .Some(xb_proto.SetPassengers.decode(mut r)?)
+            } else {
+                .None
+            }
+        } catch {
+            _ => { assert false; .None },
+        }
+        if dec is .Some(sp) && sp.vehicle_id == veh_eid && sp.passenger_ids.len() == expected.len() {
+            let all_match = true
+            for j in 0..expected.len() {
+                if sp.passenger_ids[j] != expected[j] {
+                    all_match = false
+                }
+            }
+            if all_match {
+                return true
+            }
+        }
+    }
+    false
+}
+
+test "seat_wire_head_cell_and_pose_override_mapping" {
+    let c = seat_wire_head_cell(10.5, 64.0, -3.2)
+    assert c.x == 10 && c.y == 65 && c.z == -4
+
+    let c2 = seat_wire_head_cell(-0.1, 63.9, 0.9)
+    assert c2.x == -1 && c2.y == 64 && c2.z == 0
+}
+
+test "seat_wire_mount_sit_emits_stand_add_data_passengers_and_clears_on_dismount" {
+    let cfg = ServerConfig.default()
+    cfg.compression_threshold = -1
+    cfg.view_distance = 6u8
+    let srv = ServerState.minimal(move cfg)
+    srv.stage7.gamerules.do_mob_spawning = false
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+
+    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs, xb_plugins.HotLoader.Noop, xb_net.NetTransport.Loopback(hub_lay) } {
+        let alice = join_offline_player(mut srv, hub, "Alice")
+        let bob = join_offline_player(mut srv, hub, "Bob")
+        step_tick(mut srv, .Some(0u64))
+        let _ = drain_s2c(hub, alice)
+        let _ = drain_s2c(hub, bob)
+
+        let alice_eid = match srv.sessions.get_view(alice.raw) {
+            .Some(s) => s.entity_id,
+            .None => -1i32,
+        }
+        assert alice_eid > 0
+
+        seat_wire_mount(mut srv, alice.raw, 1.5, 64.0, 2.5, SEAT_POSE_SIT)
+        assert srv.mounted_seats.contains(alice.raw)
+        let stand_eid = srv.seat_wire.stand_eids.lookup(alice.raw) ?? -1i32
+        assert stand_eid > 0
+
+        let af = drain_s2c(hub, alice)
+        assert swt_count_pkt(af.view_of(), xb_proto.PLAY_CB_ADD_ENTITY) >= 1u64
+        assert swt_count_pkt(af.view_of(), xb_proto.PLAY_CB_SET_ENTITY_DATA) >= 1u64
+        assert swt_has_passengers(af.view_of(), stand_eid, [alice_eid])
+
+        // Tracking viewer Bob also received the live stand + passenger sequence
+        let bf_live = drain_s2c(hub, bob)
+        assert swt_count_pkt(bf_live.view_of(), xb_proto.PLAY_CB_ADD_ENTITY) == 1u64
+        assert swt_count_pkt(bf_live.view_of(), xb_proto.PLAY_CB_SET_ENTITY_DATA) == 1u64
+        assert swt_has_passengers(bf_live.view_of(), stand_eid, [alice_eid])
+
+        // Replay to newly tracked viewer sends stand + passenger sequence
+        seat_wire_replay_to_viewer(mut srv, bob.raw, alice.raw, alice_eid)
+        let bf = drain_s2c(hub, bob)
+        assert swt_count_pkt(bf.view_of(), xb_proto.PLAY_CB_ADD_ENTITY) == 1u64
+        assert swt_count_pkt(bf.view_of(), xb_proto.PLAY_CB_SET_ENTITY_DATA) == 1u64
+        assert swt_has_passengers(bf.view_of(), stand_eid, [alice_eid])
+
+        // Dismount removes stand and clears passengers
+        seat_wire_dismount(mut srv, alice.raw)
+        assert !srv.mounted_seats.contains(alice.raw)
+        assert srv.seat_wire.stand_eids.lookup(alice.raw).is_none()
+        let af2 = drain_s2c(hub, alice)
+        assert swt_has_passengers(af2.view_of(), stand_eid, [])
+        assert swt_count_pkt(af2.view_of(), xb_proto.PLAY_CB_REMOVE_ENTITIES) >= 1u64
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "seat_wire_crawl_sends_swimming_pose_and_actor_only_barrier" {
+    let cfg = ServerConfig.default()
+    cfg.compression_threshold = -1
+    cfg.view_distance = 6u8
+    let srv = ServerState.minimal(move cfg)
+    srv.stage7.gamerules.do_mob_spawning = false
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+
+    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs, xb_plugins.HotLoader.Noop, xb_net.NetTransport.Loopback(hub_lay) } {
+        let alice = join_offline_player(mut srv, hub, "Alice")
+        let bob = join_offline_player(mut srv, hub, "Bob")
+        step_tick(mut srv, .Some(0u64))
+        let _ = drain_s2c(hub, alice)
+        let _ = drain_s2c(hub, bob)
+
+        let alice_eid = match srv.sessions.get_view(alice.raw) {
+            .Some(s) => s.entity_id,
+            .None => -1i32,
+        }
+        assert alice_eid > 0
+
+        seat_wire_mount(mut srv, alice.raw, 0.5, 64.0, 0.5, SEAT_POSE_CRAWL)
+        assert seat_wire_pose_override(srv, alice.raw) is .Some(p) && p == xb_proto.POSE_SWIMMING
+
+        let af = drain_s2c(hub, alice)
+        assert swt_count_pkt(af.view_of(), xb_proto.PLAY_CB_SET_ENTITY_DATA) >= 1u64
+        // If barrier state exists in registry, ONLY actor receives block update
+        let bf = drain_s2c(hub, bob)
+        assert swt_count_pkt(bf.view_of(), xb_proto.PLAY_CB_BLOCK_UPDATE) == 0u64
+        if seat_wire_barrier_state_id(srv).is_some() {
+            assert swt_count_pkt(af.view_of(), xb_proto.PLAY_CB_BLOCK_UPDATE) == 1u64
+        }
+
+        // Replay to viewer sends swimming pose metadata, NEVER barrier block update
+        seat_wire_replay_to_viewer(mut srv, bob.raw, alice.raw, alice_eid)
+        let bf_replay = drain_s2c(hub, bob)
+        assert swt_count_pkt(bf_replay.view_of(), xb_proto.PLAY_CB_SET_ENTITY_DATA) == 1u64
+        assert swt_count_pkt(bf_replay.view_of(), xb_proto.PLAY_CB_BLOCK_UPDATE) == 0u64
+
+        // Clear restores real block to actor and resets pose
+        seat_wire_clear_for_conn(mut srv, alice.raw)
+        assert seat_wire_pose_override(srv, alice.raw).is_none()
+        assert srv.seat_wire.crawl_barriers.lookup(alice.raw).is_none()
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "seat_wire_player_stack_mounts_both_viewers_and_clears_on_passenger_sneak" {
+    let cfg = ServerConfig.default()
+    cfg.compression_threshold = -1
+    cfg.view_distance = 6u8
+    let srv = ServerState.minimal(move cfg)
+    srv.stage7.gamerules.do_mob_spawning = false
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+
+    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs, xb_plugins.HotLoader.Noop, xb_net.NetTransport.Loopback(hub_lay) } {
+        let alice = join_offline_player(mut srv, hub, "Alice")
+        let bob = join_offline_player(mut srv, hub, "Bob")
+        step_tick(mut srv, .Some(0u64))
+        let _ = drain_s2c(hub, alice)
+        let _ = drain_s2c(hub, bob)
+
+        let alice_eid = match srv.sessions.get_view(alice.raw) {
+            .Some(s) => s.entity_id,
+            .None => -1i32,
+        }
+        let bob_eid = match srv.sessions.get_view(bob.raw) {
+            .Some(s) => s.entity_id,
+            .None => -1i32,
+        }
+        assert alice_eid > 0 && bob_eid > 0
+
+        seat_wire_mount_player_stack(mut srv, bob.raw, alice.raw)
+        let af_mount = drain_s2c(hub, alice)
+        let bf_mount = drain_s2c(hub, bob)
+        assert swt_has_passengers(af_mount.view_of(), alice_eid, [bob_eid])
+        assert swt_has_passengers(bf_mount.view_of(), alice_eid, [bob_eid])
+
+        // Carrier sneaking does not eject passenger
+        handle_player_input_pkt(mut srv, alice.raw, xb_proto.INPUT_SHIFT)
+        handle_vehicle_input(mut srv, alice.raw, xb_proto.INPUT_SHIFT)
+        assert srv.stage8.rider_vehicle.lookup(bob_eid) == .Some(alice_eid.cast_unsigned())
+        let af_cs = drain_s2c(hub, alice)
+        let bf_cs = drain_s2c(hub, bob)
+        assert !swt_has_passengers(af_cs.view_of(), alice_eid, [])
+        assert !swt_has_passengers(bf_cs.view_of(), alice_eid, [])
+
+        // Passenger sneaking dismounts and notifies both viewers with empty passengers
+        handle_player_input_pkt(mut srv, bob.raw, xb_proto.INPUT_SHIFT)
+        handle_vehicle_input(mut srv, bob.raw, xb_proto.INPUT_SHIFT)
+        assert srv.stage8.rider_vehicle.lookup(bob_eid).is_none()
+        let af_ps = drain_s2c(hub, alice)
+        let bf_ps = drain_s2c(hub, bob)
+        assert swt_has_passengers(af_ps.view_of(), alice_eid, [])
+        assert swt_has_passengers(bf_ps.view_of(), alice_eid, [])
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}

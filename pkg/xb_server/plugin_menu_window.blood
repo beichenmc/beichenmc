@@ -1,0 +1,536 @@
+/// Server-side plugin menu windows (`generic_9xN` chests and 5-slot hoppers).
+///
+/// A plugin menu is either a vanilla `generic_9xN` container (`rows * 9` local
+/// top slots) or, when `rows == PLUGIN_MENU_ROWS_HOPPER` (`255u8`), a vanilla
+/// `minecraft:hopper` container (`5` local top slots), followed by the viewer's
+/// real 36-slot player inventory block and the carried stack. Opening and its
+/// slot writes inside one plugin action list collapse into one OpenScreen plus
+/// one full `ContainerSetContent` snapshot (state id 1) with no per-slot
+/// duplicates; later edits emit only changed `ContainerSetSlot` diffs with
+/// fresh state ids.
+namespace xb_server
+
+pub struct PluginMenuSlotEdit {
+    pub target: u64,
+    pub container_id: i32,
+    pub menu_id: str,
+    pub slot: u8,
+}
+
+pub struct PluginMenuBatch {
+    pub opened_targets: Vec<u64>,
+    pub edits: Vec<PluginMenuSlotEdit>,
+}
+
+pub fn plugin_menu_batch_new() -> PluginMenuBatch {
+    PluginMenuBatch { opened_targets: [], edits: [] }
+}
+
+pub const PLUGIN_MENU_ROWS_HOPPER: u8 = xb_api.MENU_ROWS_HOPPER
+pub const PLUGIN_MENU_HOPPER_SLOTS: u64 = 5u64
+
+pub fn plugin_menu_is_hopper(rows: u8) -> bool {
+    rows == PLUGIN_MENU_ROWS_HOPPER
+}
+
+pub fn plugin_menu_rows_valid(rows: u8) -> bool {
+    plugin_menu_is_hopper(rows) || (rows >= 1u8 && rows <= 6u8)
+}
+
+pub fn plugin_menu_top_slots(rows: u8) -> u64 {
+    if plugin_menu_is_hopper(rows) { return PLUGIN_MENU_HOPPER_SLOTS }
+    let clamped: u8 = if rows < 1u8 { 1u8 } else if rows > 6u8 { 6u8 } else { rows }
+    clamped.to_u64() * 9u64
+}
+
+pub fn plugin_menu_screen_type(rows: u8) -> i32 {
+    if plugin_menu_is_hopper(rows) {
+        MENU_TYPE_HOPPER
+    } else {
+        let clamped: u8 = if rows < 1u8 { 1u8 } else if rows > 6u8 { 6u8 } else { rows }
+        clamped.to_i32() - 1
+    }
+}
+
+pub fn plugin_menu_next_state_id(current: i32) -> i32 {
+    if current < 0i32 { 1i32 } else { (current + 1i32) & 32767i32 }
+}
+
+priv fn plugin_menu_slot_is_air(item_name: str, count: u8) -> bool {
+    count == 0u8 || item_name.is_empty() || item_name == "minecraft:air" || item_name == "air"
+}
+
+priv fn plugin_menu_batch_has_open(batch: PluginMenuBatch, target: u64) -> bool {
+    for i in 0..batch.opened_targets.len() {
+        if batch.opened_targets[i] == target {
+            return true
+        }
+    }
+    false
+}
+
+priv fn plugin_menu_batch_mark_open(mut batch: PluginMenuBatch, target: u64) {
+    if plugin_menu_batch_has_open(batch, target) {
+        return
+    }
+    batch.opened_targets.push(target)
+}
+
+// Project only the final value at flush, even for repeated large stack edits.
+priv fn plugin_menu_batch_edit(mut batch: PluginMenuBatch, target: u64, cid: i32, menu_id: str, slot: u8) {
+    if plugin_menu_batch_has_open(batch, target) { return }
+    for edit in batch.edits.view_of() {
+        if edit.target == target && edit.container_id == cid && edit.slot == slot { return }
+    }
+    batch.edits.push(PluginMenuSlotEdit { target, container_id: cid, menu_id: menu_id.clone(), slot })
+}
+
+priv fn plugin_menu_remote_drop(mut srv: ServerState, target: u64, cid: i32) {
+    let drop_it = match srv.menu_remote.get_view(target) {
+        .Some(r) => r.valid && r.container_id == cid,
+        .None => false,
+    }
+    if drop_it {
+        menu_remote_clear(mut srv, target)
+    }
+}
+
+priv fn plugin_menu_next_state_for(srv: ServerState, target: u64, cid: i32) -> i32 {
+    match srv.menu_remote.get_view(target) {
+        .Some(r) => {
+            if r.valid && r.container_id == cid {
+                plugin_menu_next_state_id(r.state_id)
+            } else {
+                1i32
+            }
+        },
+        .None => 1i32,
+    }
+}
+
+priv fn plugin_menu_add_text_components(
+    mut srv: ServerState,
+    move wire: xb_proto.WireItemStack,
+    display_name: str,
+    lore: str,
+) -> xb_proto.WireItemStack {
+    let has_name = !plugin_is_empty_hud_text(display_name)
+    let lore_lines: Vec<str> = []
+    if !lore.is_empty() {
+        let raw_lines = lore.split("\n")
+        for li in 0..raw_lines.len() {
+            lore_lines.push(xb_api.own_str(raw_lines[li]))
+        }
+    }
+    let has_lore = !lore_lines.is_empty()
+    if has_name {
+        let pw = xb_proto.PacketWriter.new()
+        let ok = try {
+            pw.write_nbt_network_tag(plugin_text_component_nbt(display_name))?
+            true
+        } catch {
+            err => {
+                srv.log_line("plugin menu slot encode error: ${std.text.show(err)}")
+                false
+            },
+        }
+        if ok {
+            wire.add_payload(COMP_CUSTOM_NAME_ID, xb_proto.PacketWriter.into_vec(move pw))
+        }
+    }
+    if has_lore {
+        let pw = xb_proto.PacketWriter.new()
+        let ok = try {
+            pw.write_varint(lore_lines.len().to_i32())
+            for li in 0..lore_lines.len() {
+                pw.write_nbt_network_tag(plugin_text_component_nbt(lore_lines[li]))?
+            }
+            true
+        } catch {
+            err => {
+                srv.log_line("plugin menu slot encode error: ${std.text.show(err)}")
+                false
+            },
+        }
+        if ok {
+            wire.add_payload(COMP_LORE_ID, xb_proto.PacketWriter.into_vec(move pw))
+        }
+    }
+    wire
+}
+
+priv fn plugin_menu_wire_stack_parts(
+    mut srv: ServerState,
+    item_name: str,
+    count: u8,
+    display_name: str,
+    lore: str,
+) -> xb_proto.WireItemStack {
+    if plugin_menu_slot_is_air(item_name, count) {
+        return xb_proto.WireItemStack.empty()
+    }
+    let base = match new_item_stack_by_name(srv, item_name, count) {
+        .Some(st) => to_wire_item_stack(srv, st),
+        // Preserve the historical host fallback for names unavailable without
+        // a loaded registry; air/count 0 was already handled above.
+        .None => xb_proto.WireItemStack.plain(count.to_i32(), 1i32),
+    }
+    if xb_proto.WireItemStack.is_empty(base) {
+        return xb_proto.WireItemStack.empty()
+    }
+    plugin_menu_add_text_components(mut srv, move base, display_name, lore)
+}
+
+priv fn plugin_menu_host_slot_wire(
+    mut srv: ServerState,
+    hs: xb_plugins.HostMenuSlot,
+) -> xb_proto.WireItemStack {
+    plugin_menu_wire_stack_parts(
+        mut srv,
+        hs.item_name,
+        hs.count,
+        hs.display_name,
+        hs.lore,
+    )
+}
+
+pub fn plugin_menu_action_open(
+    mut srv: ServerState,
+    mut batch: PluginMenuBatch,
+    target: u64,
+    menu_id: str,
+    title: str,
+    rows: u8,
+) needs { xb_net.NetTransport } {
+    if target == 0u64 || !srv.play_conns.contains(target) {
+        return
+    }
+    let stored_rows: u8 = if plugin_menu_is_hopper(rows) {
+        PLUGIN_MENU_ROWS_HOPPER
+    } else if rows < 1u8 {
+        1u8
+    } else if rows > 6u8 {
+        6u8
+    } else {
+        rows
+    }
+    // `ServerPlayer.openMenu`: replacing a window closes the old one first.
+    if srv.hot_plugins.open_menus.remove(target) is .Some(old) {
+        let _ = send_container_close(mut srv, xb_net.ConnId { raw: target }, old.container_id)
+        plugin_menu_remote_drop(mut srv, target, old.container_id)
+        viewer_stacks_clear_for_container(mut srv, target, old.container_id)
+    }
+    viewer_stacks_clear(mut srv, target)
+    let cid = alloc_plugin_container_id(mut srv)
+    let menu_type = plugin_menu_screen_type(stored_rows)
+    srv.hot_plugins.open_menus.insert(
+        target,
+        xb_plugins.HostOpenMenu {
+            container_id: cid,
+            menu_id: xb_api.own_str(menu_id),
+            title: xb_api.own_str(title),
+            rows: stored_rows,
+            slots: Map.new(),
+        },
+    )
+    let _ = send_plugin_open_screen(mut srv, xb_net.ConnId { raw: target }, cid, menu_type, title)
+    plugin_menu_batch_mark_open(mut batch, target)
+}
+
+pub fn plugin_menu_action_slot(
+    mut srv: ServerState,
+    mut batch: PluginMenuBatch,
+    target: u64,
+    menu_id: str,
+    slot: u8,
+    item_name: str,
+    count: u8,
+    display_name: str,
+    lore: str,
+) needs { xb_net.NetTransport } {
+    let cid: i32 = 0
+    let top_size: u64 = 0u64
+    let matched = false
+    if srv.hot_plugins.open_menus.get_view(target) is .Some(menu) {
+        if menu_id.is_empty() || menu.menu_id == menu_id {
+            cid = menu.container_id
+            top_size = plugin_menu_top_slots(menu.rows)
+            matched = true
+        }
+    }
+    if !matched || slot.to_u64() >= top_size {
+        return
+    }
+    if srv.plugin_editors.get_view(target) is .Some(editor) {
+        if menu_id.is_empty() || !plugin_editor_locked(editor.locked_slots, slot.to_u64()) { return }
+    }
+    if srv.hot_plugins.open_menus.remove(target) is .Some(menu) {
+        let eff_menu_id = menu.menu_id.clone()
+        menu.slots.insert(
+            slot,
+            xb_plugins.HostMenuSlot {
+                item_name: xb_api.own_str(item_name),
+                count,
+                display_name: xb_api.own_str(display_name),
+                lore: xb_api.own_str(lore),
+            },
+        )
+        srv.hot_plugins.open_menus.insert(target, move menu)
+        viewer_stacks_clear_slot(mut srv, target, cid, eff_menu_id, slot)
+    }
+    if srv.play_conns.contains(target) {
+        plugin_menu_batch_edit(mut batch, target, cid, menu_id, slot)
+    }
+}
+
+pub fn plugin_menu_action_close(
+    mut srv: ServerState,
+    target: u64,
+) needs { xb_net.NetTransport } {
+    if srv.hot_plugins.open_menus.remove(target) is .Some(menu) {
+        if srv.play_conns.contains(target) {
+            let _ = send_container_close(mut srv, xb_net.ConnId { raw: target }, menu.container_id)
+        }
+        plugin_menu_remote_drop(mut srv, target, menu.container_id)
+        viewer_stacks_clear_for_container(mut srv, target, menu.container_id)
+    }
+}
+
+priv fn plugin_menu_carried_wire(srv: ServerState, target: u64) -> xb_proto.WireItemStack {
+    if srv.sessions.get_view(target) is .Some(sess) {
+        return to_wire_item_stack(srv, sess.inventory.cursor)
+    }
+    xb_proto.WireItemStack.empty()
+}
+
+priv fn plugin_menu_top_wire(
+    mut srv: ServerState, menu: xb_plugins.HostOpenMenu, target: u64, slot: u64,
+) -> xb_proto.WireItemStack {
+    viewer_stack_top_wire(mut srv, menu, target, slot)
+}
+
+priv fn plugin_menu_build_full_items(
+    mut srv: ServerState,
+    menu: xb_plugins.HostOpenMenu,
+    target: u64,
+) -> Vec<xb_proto.WireItemStack> {
+    let top_size = plugin_menu_top_slots(menu.rows)
+    let items: Vec<xb_proto.WireItemStack> = Vec.with_capacity(top_size + 36u64)
+    for i in 0..top_size {
+        items.push(plugin_menu_top_wire(mut srv, menu, target, i))
+    }
+    if srv.sessions.get_view(target) is .Some(sess) {
+        for i in 9u64..45u64 {
+            items.push(to_wire_item_stack(srv, sess.inventory.slots[i]))
+        }
+    } else {
+        for _ in 0..36u64 { items.push(xb_proto.WireItemStack.empty()) }
+    }
+    items
+}
+
+priv fn plugin_menu_send_full(
+    mut srv: ServerState,
+    target: u64,
+    state_id: i32,
+) -> bool needs { xb_net.NetTransport } {
+    if target == 0u64 || !srv.play_conns.contains(target) {
+        return false
+    }
+    let .Some(menu) = srv.hot_plugins.open_menus.remove(target) else {
+        return false
+    }
+    let cid = menu.container_id
+    let items = plugin_menu_build_full_items(mut srv, menu, target)
+    let carried = plugin_menu_carried_wire(srv, target)
+    srv.hot_plugins.open_menus.insert(target, move menu)
+    let pkt = xb_proto.ContainerSetContent {
+        container_id: cid,
+        state_id,
+        items: move items,
+        carried,
+    }
+    srv.writer.clear()
+    pkt.encode(mut srv.writer)
+    // The packet owns exactly the new remote image; retain it without cloning NBT.
+    let remote = menu_remote_empty(cid)
+    if srv.menu_remote.get_view(target) is .Some(previous) {
+        remote.dirty_equip_mask = previous.dirty_equip_mask
+    }
+    remote.slots = std.mem.replace(mut pkt.items, [])
+    remote.cursor = std.mem.replace(mut pkt.carried, xb_proto.WireItemStack.empty())
+    remote.valid = true
+    remote.state_id = state_id
+    srv.menu_remote.insert(target, move remote)
+    let _ = send_packet_from_writer(mut srv, xb_net.ConnId { raw: target }, xb_proto.PLAY_CB_CONTAINER_SET_CONTENT)
+    true
+}
+
+pub fn plugin_menu_batch_flush(mut srv: ServerState, batch: PluginMenuBatch) needs { xb_net.NetTransport } {
+    for i in 0..batch.opened_targets.len() {
+        let target = batch.opened_targets[i]
+        if srv.play_conns.contains(target) {
+            let _ = plugin_menu_send_full(mut srv, target, 1i32)
+        }
+    }
+    for i in 0..batch.edits.len() {
+        plugin_menu_flush_edit(mut srv, batch.edits[i])
+    }
+}
+
+priv fn plugin_menu_flush_edit(
+    mut srv: ServerState,
+    edit: PluginMenuSlotEdit,
+) needs { xb_net.NetTransport } {
+    if edit.target == 0u64 || !srv.play_conns.contains(edit.target) {
+        return
+    }
+    let matched = false
+    let top_size: u64 = 0u64
+    if srv.hot_plugins.open_menus.get_view(edit.target) is .Some(menu) {
+        if menu.container_id == edit.container_id
+            && (edit.menu_id.is_empty() || menu.menu_id == edit.menu_id)
+        {
+            top_size = plugin_menu_top_slots(menu.rows)
+            matched = true
+        }
+    }
+    if !matched || edit.slot.to_u64() >= top_size {
+        return
+    }
+    let can_diff = match srv.menu_remote.get_view(edit.target) {
+        .Some(r) => r.valid
+            && r.container_id == edit.container_id
+            && r.slots.len() == top_size + 36u64,
+        .None => false,
+    }
+    if !can_diff {
+        let sid = plugin_menu_next_state_for(srv, edit.target, edit.container_id)
+        let _ = plugin_menu_send_full(mut srv, edit.target, sid)
+        return
+    }
+    let sslot = edit.slot.to_u64()
+    let .Some(menu) = srv.hot_plugins.open_menus.remove(edit.target) else { return }
+    let wire = plugin_menu_top_wire(mut srv, menu, edit.target, sslot)
+    srv.hot_plugins.open_menus.insert(edit.target, move menu)
+    let unchanged = match srv.menu_remote.get_view(edit.target) {
+        .Some(r) => r.slots[sslot] == wire,
+        .None => false,
+    }
+    if unchanged {
+        return
+    }
+    let sid = plugin_menu_next_state_for(srv, edit.target, edit.container_id)
+    send_menu_slot_pkt(
+        mut srv,
+        xb_net.ConnId { raw: edit.target },
+        edit.container_id,
+        sid,
+        edit.slot.to_i16(),
+        wire,
+    )
+    if srv.menu_remote.remove(edit.target) is .Some(r) {
+        r.slots[sslot] = move wire
+        r.state_id = sid
+        srv.menu_remote.insert(edit.target, move r)
+    }
+}
+
+pub fn plugin_menu_click_valid(
+    srv: ServerState,
+    conn_raw: u64,
+    container_id: i32,
+    slot: i16,
+) -> bool {
+    if container_id <= 0i32 {
+        return false
+    }
+    let .Some(menu) = srv.hot_plugins.open_menus.get_view(conn_raw) else {
+        return false
+    }
+    if menu.container_id != container_id {
+        return false
+    }
+    if slot == -999i16 {
+        return true
+    }
+    if slot < 0i16 {
+        return false
+    }
+    slot.to_u64() < plugin_menu_top_slots(menu.rows) + 36u64
+}
+
+pub fn plugin_menu_click_state_current(
+    srv: ServerState,
+    conn_raw: u64,
+    container_id: i32,
+    state_id: i32,
+) -> bool {
+    if container_id <= 0i32 {
+        return false
+    }
+    let .Some(menu) = srv.hot_plugins.open_menus.get_view(conn_raw) else {
+        return false
+    }
+    if menu.container_id != container_id {
+        return false
+    }
+    match srv.menu_remote.get_view(conn_raw) {
+        .Some(r) => r.valid && r.container_id == container_id && r.state_id == state_id,
+        .None => false,
+    }
+}
+
+/// Ordinary plugin chests are display-only. A stale prediction for the current window
+/// still reaches the listener, but an old window must never target its replacement.
+priv fn plugin_menu_handle_click(
+    mut srv: ServerState,
+    conn_raw: u64,
+    click: xb_proto.ContainerClick,
+) needs { xb_net.NetTransport, xb_plugins.HotLoader } {
+    if srv.plugin_editors.contains(conn_raw) {
+        if !srv.hot_plugins.open_menus.contains(conn_raw) {
+            let _ = srv.plugin_editors.remove(conn_raw)
+            viewer_stacks_clear(mut srv, conn_raw)
+            plugin_editor_release_cursor(mut srv, conn_raw)
+            return
+        }
+        plugin_editor_click(mut srv, conn_raw, click)
+        return
+    }
+    let cid = click.container_id
+    if !plugin_menu_click_valid(srv, conn_raw, cid, click.slot_num) {
+        return
+    }
+    let alive = match srv.sessions.get_view(conn_raw) {
+        .Some(player) => !player.vitals.dead && player.vitals.health > 0.0f32,
+        .None => false,
+    }
+    if alive && click.slot_num != -999i16 && wire_click_mode(click.container_input).is_some() {
+        let _ = dispatch_plugin_container_event_detailed(
+            mut srv, xb_api.HOT_EVENT_CONTAINER_CLICK, conn_raw, cid.to_i64(),
+            click.slot_num.to_i64(), click.button_num.to_i32(), click.container_input, "", "",
+        )
+    }
+    // Only the original window may undo the client's predicted inventory change.
+    let _ = plugin_menu_resync_click(mut srv, conn_raw, cid)
+}
+
+pub fn plugin_menu_resync_click(
+    mut srv: ServerState,
+    conn_raw: u64,
+    container_id: i32,
+) -> bool needs { xb_net.NetTransport } {
+    if container_id <= 0i32 || !srv.play_conns.contains(conn_raw) {
+        return false
+    }
+    let matched = match srv.hot_plugins.open_menus.get_view(conn_raw) {
+        .Some(menu) => menu.container_id == container_id,
+        .None => false,
+    }
+    if !matched {
+        return false
+    }
+    let sid = plugin_menu_next_state_for(srv, conn_raw, container_id)
+    plugin_menu_send_full(mut srv, conn_raw, sid)
+}

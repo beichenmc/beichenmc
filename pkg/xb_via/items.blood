@@ -1,0 +1,2622 @@
+/// Item `Slot`, `DataComponentPatch`, legacy NBT and hashed-slot translation
+/// across legacy NBT (763..765) and data-component (766..779) representations.
+namespace xb_via
+
+fn comp_short_name(maps: Mappings, ver: u32, cid: i32) -> str {
+    let name_opt = maps.registry_name(REG_DATA_COMPONENT, ver, cid)
+    let .Some(name) = name_opt else { return "" }
+    std.text.strip_prefix(name, "minecraft:") catch { std.NotFound { .. } => name.clone() }
+}
+
+fn comp_id_by_name(maps: Mappings, ver: u32, name: str) -> Option<i32> {
+    maps.registry_id_by_name(REG_DATA_COMPONENT, ver, name)
+}
+
+fn entries_get(entries: Vec<(str, NbtVal)>, key: str) -> Option<NbtVal> {
+    for i in 0..entries.len() {
+        if entries[i].0 == key {
+            return .Some(entries[i].1.clone())
+        }
+    }
+    .None
+}
+
+fn entries_has(entries: Vec<(str, NbtVal)>, key: str) -> bool {
+    for i in 0..entries.len() {
+        if entries[i].0 == key {
+            return true
+        }
+    }
+    false
+}
+
+fn entries_push_if_absent(mut entries: Vec<(str, NbtVal)>, key: str, val: NbtVal) {
+    if !entries_has(entries, key) {
+        entries.push((key.clone(), val.clone()))
+    }
+}
+
+fn display_set(mut nbt: Vec<(str, NbtVal)>, key: str, val: NbtVal) {
+    let disp_opt = entries_get(nbt, "display")
+    let disp = if disp_opt is .Some(d) { d } else { NbtVal.Comp([]) }
+    let disp_entries = nbt_comp_entries(disp) ?? []
+    nbt_comp_put(mut disp_entries, key, val)
+    nbt_comp_put(mut nbt, "display", NbtVal.Comp(disp_entries))
+}
+
+// ---- Text component JSON <-> NBT ----
+
+fn text_rewrite_schema(v: NbtVal, dst: u32) -> NbtVal {
+    let modern = dst >= P_1_21_5
+    if v is .Comp(_) {
+        let entries = nbt_comp_entries(v) ?? []
+        let out: Vec<(str, NbtVal)> = Vec.with_capacity(entries.len())
+        for i in 0..entries.len() {
+            let k = entries[i].0
+            let nk = if modern {
+                if k == "clickEvent" {
+                    "click_event"
+                } else if k == "hoverEvent" {
+                    "hover_event"
+                } else if k == "extra" {
+                    "extra"
+                } else {
+                    k
+                }
+            } else {
+                if k == "click_event" {
+                    "clickEvent"
+                } else if k == "hover_event" {
+                    "hoverEvent"
+                } else {
+                    k
+                }
+            }
+            let child = text_rewrite_schema(entries[i].1, dst)
+            out.push((nk.clone(), child))
+        }
+        NbtVal.Comp(out)
+    } else if v is .List(_) {
+        let items = nbt_list_items(v) ?? []
+        let out: Vec<NbtVal> = Vec.with_capacity(items.len())
+        for i in 0..items.len() {
+            out.push(text_rewrite_schema(items[i], dst))
+        }
+        NbtVal.List(out)
+    } else {
+        v.clone()
+    }
+}
+
+fn json_num_to_nbt(lit: str) -> NbtVal {
+    let is_float = lit.contains(".") || lit.contains("e") || lit.contains("E")
+    if !is_float {
+        let iv: Option<i64> = try {
+            .Some(std.num.parse_i64(lit)?)
+        } catch {
+            std.Malformed { .. } => .None,
+            std.Overflow { .. } => .None,
+        }
+        if iv is .Some(n) {
+            return NbtVal.Int(n.to_i32())
+        }
+    }
+    let d = std.num.parse_f64(lit) catch { std.Malformed { .. } => 0.0f64 }
+    NbtVal.Double(d)
+}
+
+fn json_text_pull(
+    mut p: std.json.Pull,
+    dst: u32,
+    depth: u64,
+) -> Option<NbtVal> {
+    if depth > 64u64 {
+        return .None
+    }
+    let res: Option<NbtVal> = try {
+        let kind = p.peek_kind()?
+        if kind is .Null {
+            p.read_null()?
+            .Some(NbtVal.Str(""))
+        } else if kind is .Bool {
+            .Some(NbtVal.Byte(if p.read_bool()? { 1i8 } else { 0i8 }))
+        } else if kind is .Str {
+            .Some(NbtVal.Str(p.read_str()?))
+        } else if kind is .Number {
+            let raw = p.read_raw()?
+            let lit = std.text.from_utf8_slice(raw) ?? "0"
+            .Some(json_num_to_nbt(lit))
+        } else if kind is .Array {
+            p.enter_array()?
+            let items: Vec<NbtVal> = []
+            loop {
+                let ek = p.next_elem_kind()?
+                let .Some(_k) = ek else { break }
+                items.push(json_text_pull(mut p, dst, depth + 1u64)?)
+            }
+            .Some(NbtVal.List(items))
+        } else {
+            p.enter_object()?
+            let entries: Vec<(str, NbtVal)> = []
+            loop {
+                let ko = p.next_field_key()?
+                let .Some(kb) = ko else { break }
+                let ks = std.text.from_utf8_slice(kb) ?? ""
+                let child = json_text_pull(mut p, dst, depth + 1u64)?
+                entries.push((ks, child))
+            }
+            .Some(text_rewrite_schema(NbtVal.Comp(entries), dst))
+        }
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    res
+}
+
+fn json_text_to_nbt(raw: str, dst: u32) -> NbtVal {
+    if raw.is_empty() {
+        return NbtVal.Str("")
+    }
+    let bytes = std.bytes.of_str(raw)
+    let p = std.json.Pull.new(bytes.view_of())
+    json_text_pull(mut p, dst, 0u64) ?? NbtVal.Str(raw.clone())
+}
+
+fn nbt_num_to_json(mut out: std.bytes.Bytes, v: NbtVal) {
+    match v {
+        .Byte(x) => {
+            if x == 0i8 { out.push_str("false") } else if x == 1i8 { out.push_str("true") } else {
+                let s = ""
+                std.text.push_i64(mut s, x.to_i64())
+                out.push_str(s)
+            }
+        },
+        .Short(x) => {
+            let s = ""
+            std.text.push_i64(mut s, x.to_i64())
+            out.push_str(s)
+        },
+        .Int(x) => {
+            let s = ""
+            std.text.push_i64(mut s, x.to_i64())
+            out.push_str(s)
+        },
+        .Long(x) => {
+            let s = ""
+            std.text.push_i64(mut s, x)
+            out.push_str(s)
+        },
+        .Float(x) => {
+            out.push_str(std.text.show(x))
+        },
+        .Double(x) => {
+            out.push_str(std.text.show(x))
+        },
+        _ => {
+            out.push_str("0")
+        },
+    }
+}
+
+fn nbt_val_to_json(mut out: std.bytes.Bytes, v: NbtVal, depth: u64) {
+    if depth > 64u64 {
+        out.push_str("\"\"")
+        return
+    }
+    match v {
+        .End => { out.push_str("null") },
+        .Byte(_) => nbt_num_to_json(mut out, v),
+        .Short(_) => nbt_num_to_json(mut out, v),
+        .Int(_) => nbt_num_to_json(mut out, v),
+        .Long(_) => nbt_num_to_json(mut out, v),
+        .Float(_) => nbt_num_to_json(mut out, v),
+        .Double(_) => nbt_num_to_json(mut out, v),
+        .Str(s) => {
+            let opts = std.json.PutStrOptions { escape_del: false, escape_non_ascii: false }
+            std.json.push_str_with(mut out, s, opts)
+        },
+        .List(items) => {
+            out.push_byte(91u8)
+            for i in 0..items.len() {
+                if i > 0u64 { out.push_byte(44u8) }
+                nbt_val_to_json(mut out, items[i], depth + 1u64)
+            }
+            out.push_byte(93u8)
+        },
+        .Comp(entries) => {
+            out.push_byte(123u8)
+            for i in 0..entries.len() {
+                if i > 0u64 { out.push_byte(44u8) }
+                let opts = std.json.PutStrOptions { escape_del: false, escape_non_ascii: false }
+                std.json.push_str_with(mut out, entries[i].0, opts)
+                out.push_byte(58u8)
+                nbt_val_to_json(mut out, entries[i].1, depth + 1u64)
+            }
+            out.push_byte(125u8)
+        },
+        .Ints(xs) => {
+            out.push_byte(91u8)
+            for i in 0..xs.len() {
+                if i > 0u64 { out.push_byte(44u8) }
+                let s = ""
+                std.text.push_i64(mut s, xs[i].to_i64())
+                out.push_str(s)
+            }
+            out.push_byte(93u8)
+        },
+        .Longs(xs) => {
+            out.push_byte(91u8)
+            for i in 0..xs.len() {
+                if i > 0u64 { out.push_byte(44u8) }
+                let s = ""
+                std.text.push_i64(mut s, xs[i])
+                out.push_str(s)
+            }
+            out.push_byte(93u8)
+        },
+        .Bytes(xs) => {
+            out.push_byte(91u8)
+            for i in 0..xs.len() {
+                if i > 0u64 { out.push_byte(44u8) }
+                let s = ""
+                std.text.push_i64(mut s, xs[i].to_i64())
+                out.push_str(s)
+            }
+            out.push_byte(93u8)
+        },
+    }
+}
+
+fn nbt_val_to_json_str(v: NbtVal) -> str {
+    let out = std.bytes.Bytes.with_capacity(64u64)
+    nbt_val_to_json(mut out, v, 0u64)
+    out.into_str_lossy()
+}
+
+fn read_text_body(body: [u8], src: u32, dst: u32) -> Option<NbtVal> {
+    let r = Reader.new(body)
+    let v = nbt_read(mut r, true)?
+    .Some(text_rewrite_schema(v, dst))
+}
+
+fn write_text_body(v: NbtVal) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(64u64)
+    nbt_write(mut out, v, true)
+    finish(move out)
+}
+
+// ---- UUID helpers ----
+
+fn uuid_ints_from_bytes(uuid: Vec<u8>) -> Vec<i32> {
+    let out: Vec<i32> = Vec.with_capacity(4u64)
+    if uuid.len() < 16u64 {
+        for _ in 0..4u64 { out.push(0i32) }
+        return out
+    }
+    for i in 0..4u64 {
+        let o = i * 4u64
+        let v = (uuid[o].to_u32() << 24u32) | (uuid[o + 1u64].to_u32() << 16u32)
+            | (uuid[o + 2u64].to_u32() << 8u32) | uuid[o + 3u64].to_u32()
+        out.push(v.to_i32())
+    }
+    out
+}
+
+fn uuid_bytes_from_ints(xs: Vec<i32>) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(16u64)
+    if xs.len() != 4u64 {
+        for _ in 0..16u64 { out.push(0u8) }
+        return out
+    }
+    for i in 0..4u64 {
+        let v = xs[i].cast_unsigned()
+        out.push(((v >> 24u32) & 0xFFu32).to_u8())
+        out.push(((v >> 16u32) & 0xFFu32).to_u8())
+        out.push(((v >> 8u32) & 0xFFu32).to_u8())
+        out.push((v & 0xFFu32).to_u8())
+    }
+    out
+}
+
+fn uuid_simple_str(uuid: Vec<u8>) -> str {
+    let hex = "0123456789abcdef"
+    let out = ""
+    for i in 0..16u64 {
+        let b = if i < uuid.len() { uuid[i] } else { 0u8 }
+        let hi = ((b >> 4u8) & 0x0Fu8).to_u64()
+        let lo = (b & 0x0Fu8).to_u64()
+        out.push(hex[hi..(hi + 1u64)])
+        out.push(hex[lo..(lo + 1u64)])
+    }
+    out
+}
+
+// ---- Legacy map decoration icons ----
+
+fn legacy_deco_name(id: i8) -> str {
+    let idx = if id < 0i8 { 26u64 } else if id.to_u64() > 26u64 { 26u64 } else { id.to_u64() }
+    if idx == 0u64 { "minecraft:player" }
+    else if idx == 1u64 { "minecraft:frame" }
+    else if idx == 2u64 { "minecraft:red_marker" }
+    else if idx == 3u64 { "minecraft:blue_marker" }
+    else if idx == 4u64 { "minecraft:target_x" }
+    else if idx == 5u64 { "minecraft:target_point" }
+    else if idx == 6u64 { "minecraft:player_off_map" }
+    else if idx == 7u64 { "minecraft:player_off_limits" }
+    else if idx == 8u64 { "minecraft:mansion" }
+    else if idx == 9u64 { "minecraft:monument" }
+    else if idx == 10u64 { "minecraft:banner_white" }
+    else if idx == 11u64 { "minecraft:banner_orange" }
+    else if idx == 12u64 { "minecraft:banner_magenta" }
+    else if idx == 13u64 { "minecraft:banner_light_blue" }
+    else if idx == 14u64 { "minecraft:banner_yellow" }
+    else if idx == 15u64 { "minecraft:banner_lime" }
+    else if idx == 16u64 { "minecraft:banner_pink" }
+    else if idx == 17u64 { "minecraft:banner_gray" }
+    else if idx == 18u64 { "minecraft:banner_light_gray" }
+    else if idx == 19u64 { "minecraft:banner_cyan" }
+    else if idx == 20u64 { "minecraft:banner_purple" }
+    else if idx == 21u64 { "minecraft:banner_blue" }
+    else if idx == 22u64 { "minecraft:banner_brown" }
+    else if idx == 23u64 { "minecraft:banner_green" }
+    else if idx == 24u64 { "minecraft:banner_red" }
+    else if idx == 25u64 { "minecraft:banner_black" }
+    else { "minecraft:red_x" }
+}
+
+fn legacy_deco_id(name: str) -> i8 {
+    let n = if name.contains(":") { name.clone() } else { "minecraft:$name" }
+    if n == "minecraft:player" { 0i8 }
+    else if n == "minecraft:frame" { 1i8 }
+    else if n == "minecraft:red_marker" { 2i8 }
+    else if n == "minecraft:blue_marker" { 3i8 }
+    else if n == "minecraft:target_x" { 4i8 }
+    else if n == "minecraft:target_point" { 5i8 }
+    else if n == "minecraft:player_off_map" { 6i8 }
+    else if n == "minecraft:player_off_limits" { 7i8 }
+    else if n == "minecraft:mansion" { 8i8 }
+    else if n == "minecraft:monument" { 9i8 }
+    else if n == "minecraft:banner_white" { 10i8 }
+    else if n == "minecraft:banner_orange" { 11i8 }
+    else if n == "minecraft:banner_magenta" { 12i8 }
+    else if n == "minecraft:banner_light_blue" { 13i8 }
+    else if n == "minecraft:banner_yellow" { 14i8 }
+    else if n == "minecraft:banner_lime" { 15i8 }
+    else if n == "minecraft:banner_pink" { 16i8 }
+    else if n == "minecraft:banner_gray" { 17i8 }
+    else if n == "minecraft:banner_light_gray" { 18i8 }
+    else if n == "minecraft:banner_cyan" { 19i8 }
+    else if n == "minecraft:banner_purple" { 20i8 }
+    else if n == "minecraft:banner_blue" { 21i8 }
+    else if n == "minecraft:banner_brown" { 22i8 }
+    else if n == "minecraft:banner_green" { 23i8 }
+    else if n == "minecraft:banner_red" { 24i8 }
+    else if n == "minecraft:banner_black" { 25i8 }
+    else { 26i8 }
+}
+
+// ---- Legacy NBT -> component bodies ----
+
+fn push_comp(
+    mut comps: Vec<(i32, Vec<u8>)>,
+    maps: Mappings,
+    dst: u32,
+    name: str,
+    move body: Vec<u8>,
+) {
+    let cid_opt = comp_id_by_name(maps, dst, name)
+    if cid_opt is .Some(cid) {
+        comps.push((cid, body))
+    }
+}
+
+fn profile_props_write(mut out: std.bytes.Bytes, props: Vec<(str, str, str, bool)>) {
+    push_varint(mut out, props.len().to_i32())
+    for i in 0..props.len() {
+        push_str(mut out, props[i].0)
+        push_str(mut out, props[i].1)
+        push_bool(mut out, props[i].3)
+        if props[i].3 {
+            push_str(mut out, props[i].2)
+        }
+    }
+}
+
+fn write_profile_body(
+    mut out: std.bytes.Bytes,
+    dst: u32,
+    has_name: bool,
+    name: str,
+    has_uuid: bool,
+    uuid: Vec<u8>,
+    props: Vec<(str, str, str, bool)>,
+) {
+    if dst >= P_1_21_9 {
+        if has_name && has_uuid && !name.is_empty() && utf16_units(name) <= 16u64 {
+            push_varint(mut out, 1)
+            out.push_bytes(uuid.view_of())
+            push_str(mut out, name)
+            profile_props_write(mut out, props)
+            push_bool(mut out, false)
+            push_bool(mut out, false)
+            push_bool(mut out, false)
+            push_bool(mut out, false)
+            return
+        }
+        push_varint(mut out, 0)
+    }
+    push_bool(mut out, has_name)
+    if has_name { push_str(mut out, name) }
+    push_bool(mut out, has_uuid)
+    if has_uuid { out.push_bytes(uuid.view_of()) }
+    profile_props_write(mut out, props)
+    if dst >= P_1_21_9 {
+        push_bool(mut out, false)
+        push_bool(mut out, false)
+        push_bool(mut out, false)
+        push_bool(mut out, false)
+    }
+}
+
+fn firework_explosion_write(mut out: std.bytes.Bytes, comp: NbtVal) {
+    let entries = nbt_comp_entries(comp) ?? []
+    let shape = entries_get(entries, "Type") ?? NbtVal.Byte(0i8)
+    let shape_i = (nbt_as_i64(shape) ?? 0i64).to_i32()
+    push_varint(mut out, if shape_i < 0i32 { 0 } else if shape_i > 4i32 { 4 } else { shape_i })
+    let colors = entries_get(entries, "Colors")
+    if colors is .Some(cv) {
+        let xs = nbt_ints_vec(cv) ?? []
+        push_varint(mut out, xs.len().to_i32())
+        for i in 0..xs.len() { push_i32(mut out, xs[i]) }
+    } else {
+        push_varint(mut out, 0)
+    }
+    let fades = entries_get(entries, "FadeColors")
+    if fades is .Some(fv) {
+        let xs = nbt_ints_vec(fv) ?? []
+        push_varint(mut out, xs.len().to_i32())
+        for i in 0..xs.len() { push_i32(mut out, xs[i]) }
+    } else {
+        push_varint(mut out, 0)
+    }
+    let trail = entries_get(entries, "Trail")
+    let flicker = entries_get(entries, "Flicker")
+    push_bool(mut out, (nbt_as_i64(trail ?? NbtVal.Byte(0i8)) ?? 0i64) != 0i64)
+    push_bool(mut out, (nbt_as_i64(flicker ?? NbtVal.Byte(0i8)) ?? 0i64) != 0i64)
+}
+
+fn legacy_nbt_to_component_entries(
+    maps: Mappings,
+    nbt: NbtVal,
+    src: u32,
+    dst: u32,
+) -> Vec<(i32, Vec<u8>)> {
+    let comps: Vec<(i32, Vec<u8>)> = []
+    let entries_opt = nbt_comp_entries(nbt)
+    let .Some(entries) = entries_opt else { return comps }
+    let consumed: Vec<str> = []
+    let hide_flags_i = entries_get(entries, "HideFlags")
+    let hide_flags = if hide_flags_i is .Some(hv) { (nbt_as_i64(hv) ?? 0i64).to_i32() } else { 0i32 }
+
+    let disp_opt = entries_get(entries, "display")
+    if disp_opt is .Some(disp) {
+        consumed.push("display")
+        let de = nbt_comp_entries(disp) ?? []
+        let name_opt = entries_get(de, "Name")
+        if name_opt is .Some(nv) {
+            let raw = nbt_as_str(nv) ?? ""
+            let tag = json_text_to_nbt(raw, dst)
+            push_comp(mut comps, maps, dst, "minecraft:custom_name", write_text_body(tag))
+        }
+        let lore_opt = entries_get(de, "Lore")
+        if lore_opt is .Some(lv) {
+            let items = nbt_list_items(lv) ?? []
+            let body = std.bytes.Bytes.with_capacity(64u64)
+            push_varint(mut body, items.len().to_i32())
+            for i in 0..items.len() {
+                let raw = nbt_as_str(items[i]) ?? ""
+                let tag = json_text_to_nbt(raw, dst)
+                nbt_write(mut body, tag, true)
+            }
+            push_comp(mut comps, maps, dst, "minecraft:lore", finish(move body))
+        }
+        let color_opt = entries_get(de, "color")
+        if color_opt is .Some(cv) {
+            let rgb = (nbt_as_i64(cv) ?? 0i64).to_i32() & 0x00FFFFFFi32
+            let body = std.bytes.Bytes.with_capacity(8u64)
+            push_i32(mut body, rgb)
+            if dst <= P_1_21_4 {
+                push_bool(mut body, (hide_flags & 64i32) == 0i32)
+            }
+            push_comp(mut comps, maps, dst, "minecraft:dyed_color", finish(move body))
+        }
+        let mc_opt = entries_get(de, "MapColor")
+        if mc_opt is .Some(mv) {
+            let rgb = (nbt_as_i64(mv) ?? 0i64).to_i32() & 0x00FFFFFFi32
+            let body = std.bytes.Bytes.with_capacity(4u64)
+            push_i32(mut body, rgb)
+            push_comp(mut comps, maps, dst, "minecraft:map_color", finish(move body))
+        }
+    }
+
+    let dmg_opt = entries_get(entries, "Damage")
+    if dmg_opt is .Some(dv) {
+        consumed.push("Damage")
+        let d = nbt_as_i64(dv) ?? 0i64
+        let body = std.bytes.Bytes.with_capacity(8u64)
+        push_varint(mut body, if d < 0i64 { 0i32 } else { d.to_i32() })
+        push_comp(mut comps, maps, dst, "minecraft:damage", finish(move body))
+    }
+
+    let unb_opt = entries_get(entries, "Unbreakable")
+    if unb_opt is .Some(uv) {
+        if (nbt_as_i64(uv) ?? 0i64) != 0i64 {
+            consumed.push("Unbreakable")
+            let body = std.bytes.Bytes.with_capacity(4u64)
+            if dst <= P_1_21_4 {
+                push_bool(mut body, (hide_flags & 4i32) == 0i32)
+            }
+            push_comp(mut comps, maps, dst, "minecraft:unbreakable", finish(move body))
+        }
+    }
+
+    let rc_opt = entries_get(entries, "RepairCost")
+    if rc_opt is .Some(rv) {
+        consumed.push("RepairCost")
+        let rc = nbt_as_i64(rv) ?? 0i64
+        let body = std.bytes.Bytes.with_capacity(8u64)
+        push_varint(mut body, if rc < 0i64 { 0i32 } else { rc.to_i32() })
+        push_comp(mut comps, maps, dst, "minecraft:repair_cost", finish(move body))
+    }
+
+    let cmd_opt = entries_get(entries, "CustomModelData")
+    if cmd_opt is .Some(cv) {
+        consumed.push("CustomModelData")
+        let cmd = (nbt_as_i64(cv) ?? 0i64).to_i32()
+        let body = std.bytes.Bytes.with_capacity(16u64)
+        if dst <= P_1_21_2 {
+            push_varint(mut body, cmd)
+        } else {
+            push_varint(mut body, 1)
+            push_f32(mut body, cmd.to_f32())
+            push_varint(mut body, 0)
+            push_varint(mut body, 0)
+            push_varint(mut body, 0)
+        }
+        push_comp(mut comps, maps, dst, "minecraft:custom_model_data", finish(move body))
+    }
+
+    let map_opt = entries_get(entries, "map")
+    if map_opt is .Some(mv) {
+        consumed.push("map")
+        let body = std.bytes.Bytes.with_capacity(8u64)
+        push_varint(mut body, (nbt_as_i64(mv) ?? 0i64).to_i32())
+        push_comp(mut comps, maps, dst, "minecraft:map_id", finish(move body))
+    }
+
+    let deco_opt = entries_get(entries, "Decorations")
+    if deco_opt is .Some(dv) {
+        consumed.push("Decorations")
+        let items = nbt_list_items(dv) ?? []
+        let decos: Vec<(str, NbtVal)> = []
+        for idx in 0..items.len() {
+            if items[idx] is .Comp(_) {
+                let le = nbt_comp_entries(items[idx]) ?? []
+                let id_opt = entries_get(le, "id")
+                let id = if id_opt is .Some(iv) { nbt_as_str(iv) ?? "" } else { "" }
+                let id_str = if id.is_empty() { "deco_$idx" } else { id }
+                let ty_opt = entries_get(le, "type")
+                let ty = if ty_opt is .Some(tv) { legacy_deco_id(legacy_deco_name((nbt_as_i64(tv) ?? 26i64).to_i8())) } else { 26i8 }
+                let x = nbt_as_f64(entries_get(le, "x") ?? NbtVal.Double(0.0)) ?? 0.0
+                let z = nbt_as_f64(entries_get(le, "z") ?? NbtVal.Double(0.0)) ?? 0.0
+                let rot = nbt_as_f64(entries_get(le, "rot") ?? NbtVal.Double(0.0)) ?? 0.0
+                let ee: Vec<(str, NbtVal)> = []
+                ee.push(("type", NbtVal.Str(legacy_deco_name(ty))))
+                ee.push(("x", NbtVal.Double(x)))
+                ee.push(("z", NbtVal.Double(z)))
+                ee.push(("rotation", NbtVal.Float(rot.to_f32())))
+                decos.push((id_str, NbtVal.Comp(ee)))
+            }
+        }
+        if decos.len() > 0u64 {
+            let body = std.bytes.Bytes.with_capacity(64u64)
+            nbt_write(mut body, NbtVal.Comp(decos), true)
+            push_comp(mut comps, maps, dst, "minecraft:map_decorations", finish(move body))
+        }
+    }
+
+    if entries_has(entries, "Enchantments") || entries_has(entries, "StoredEnchantments") {
+        for which in 0..2u64 {
+            let key = if which == 0u64 { "Enchantments" } else { "StoredEnchantments" }
+            let comp_name = if which == 0u64 { "minecraft:enchantments" } else { "minecraft:stored_enchantments" }
+            let hide_bit = if which == 0u64 { 1i32 } else { 32i32 }
+            let list_opt = entries_get(entries, key)
+            if list_opt is .Some(lv) {
+                consumed.push(key)
+                let items = nbt_list_items(lv) ?? []
+                let body = std.bytes.Bytes.with_capacity(64u64)
+                let entries_parsed: Vec<(i32, i32)> = []
+                for i in 0..items.len() {
+                    if items[i] is .Comp(_) {
+                        let ee = nbt_comp_entries(items[i]) ?? []
+                        let id_opt = entries_get(ee, "id")
+                        let lvl_opt = entries_get(ee, "lvl")
+                        let ename = if id_opt is .Some(iv) { nbt_as_str(iv) ?? "" } else { "" }
+                        let lvl = if lvl_opt is .Some(vv) { (nbt_as_i64(vv) ?? 1i64).to_i32() } else { 1i32 }
+                        if !ename.is_empty() {
+                            let eid_opt = ic_resolve_enchantment_id(maps, dst, ename)
+                            if eid_opt is .Some(eid) {
+                                let cl = if lvl < 1i32 { 1i32 } else if lvl > 255i32 { 255i32 } else { lvl }
+                                entries_parsed.push((eid, cl))
+                            }
+                        }
+                    }
+                }
+                if entries_parsed.len() > 0u64 {
+                    push_varint(mut body, entries_parsed.len().to_i32())
+                    for i in 0..entries_parsed.len() {
+                        push_varint(mut body, entries_parsed[i].0)
+                        push_varint(mut body, entries_parsed[i].1)
+                    }
+                    if dst <= P_1_21_4 {
+                        push_bool(mut body, (hide_flags & hide_bit) == 0i32)
+                    }
+                    push_comp(mut comps, maps, dst, comp_name, finish(move body))
+                }
+            }
+        }
+    }
+
+    let pot_opt = entries_get(entries, "Potion")
+    let pcol_opt = entries_get(entries, "CustomPotionColor")
+    let peff_opt = entries_get(entries, "custom_potion_effects")
+    let peff2_opt = entries_get(entries, "CustomPotionEffects")
+    if pot_opt is .Some(_) || pcol_opt is .Some(_) || peff_opt is .Some(_) || peff2_opt is .Some(_) {
+        consumed.push("Potion")
+        consumed.push("CustomPotionColor")
+        consumed.push("custom_potion_effects")
+        consumed.push("CustomPotionEffects")
+        let body = std.bytes.Bytes.with_capacity(64u64)
+        let pid_opt: Option<i32> = if pot_opt is .Some(pv) {
+            let pname = nbt_as_str(pv) ?? ""
+            maps.registry_id_by_name(REG_POTION, dst, pname)
+        } else {
+            Option.None
+        }
+        if pid_opt is .Some(pid) {
+            push_bool(mut body, true)
+            push_varint(mut body, pid)
+        } else {
+            push_bool(mut body, false)
+        }
+        if pcol_opt is .Some(cv) {
+            push_bool(mut body, true)
+            push_i32(mut body, (nbt_as_i64(cv) ?? 0i64).to_i32())
+        } else {
+            push_bool(mut body, false)
+        }
+        let eff_list_val = if peff_opt is .Some(v) { peff_opt } else { peff2_opt }
+        let eff_items = if eff_list_val is .Some(v) { nbt_list_items(v) ?? [] } else { [] }
+        let parsed_effs: Vec<(i32, i32, i32, bool, bool, bool)> = []
+        for i in 0..eff_items.len() {
+            if eff_items[i] is .Comp(_) {
+                let ee = nbt_comp_entries(eff_items[i]) ?? []
+                let id_opt = entries_get(ee, "id")
+                let eid_opt: Option<i32> = if id_opt is .Some(iv) {
+                    let en = nbt_as_str(iv) ?? ""
+                    maps.registry_id_by_name(REG_MOB_EFFECT, dst, en)
+                } else if entries_get(ee, "Id") is .Some(bv) {
+                    let bid = (nbt_as_i64(bv) ?? 0i64).to_i32()
+                    if bid >= 1i32 {
+                        maps.map_registry(REG_MOB_EFFECT, src, dst, bid - 1i32)
+                    } else {
+                        Option.None
+                    }
+                } else {
+                    Option.None
+                }
+                if eid_opt is .Some(eid) {
+                    let amp = (nbt_as_i64(entries_get(ee, "amplifier") ?? entries_get(ee, "Amplifier") ?? NbtVal.Byte(0i8)) ?? 0i64).to_i32()
+                    let dur = (nbt_as_i64(entries_get(ee, "duration") ?? entries_get(ee, "Duration") ?? NbtVal.Int(0)) ?? 0i64).to_i32()
+                    let amb = (nbt_as_i64(entries_get(ee, "ambient") ?? entries_get(ee, "Ambient") ?? NbtVal.Byte(0i8)) ?? 0i64) != 0i64
+                    let sp = (nbt_as_i64(entries_get(ee, "show_particles") ?? entries_get(ee, "ShowParticles") ?? NbtVal.Byte(1i8)) ?? 1i64) != 0i64
+                    let si = (nbt_as_i64(entries_get(ee, "show_icon") ?? entries_get(ee, "ShowIcon") ?? NbtVal.Byte(1i8)) ?? 1i64) != 0i64
+                    parsed_effs.push((eid, amp, dur, amb, sp, si))
+                }
+            }
+        }
+        push_varint(mut body, parsed_effs.len().to_i32())
+        for i in 0..parsed_effs.len() {
+            push_varint(mut body, parsed_effs[i].0)
+            push_varint(mut body, parsed_effs[i].1)
+            push_varint(mut body, parsed_effs[i].2)
+            push_bool(mut body, parsed_effs[i].3)
+            push_bool(mut body, parsed_effs[i].4)
+            push_bool(mut body, parsed_effs[i].5)
+            push_bool(mut body, false)
+        }
+        if dst >= P_1_21_2 {
+            push_bool(mut body, false)
+        }
+        push_comp(mut comps, maps, dst, "minecraft:potion_contents", finish(move body))
+    }
+
+    let skull_opt = entries_get(entries, "SkullOwner")
+    if skull_opt is .Some(sv) {
+        consumed.push("SkullOwner")
+        let has_name = false
+        let name = ""
+        let has_uuid = false
+        let uuid: Vec<u8> = []
+        let props: Vec<(str, str, str, bool)> = []
+        if sv is .Str(_) {
+            has_name = true
+            name = nbt_as_str(sv) ?? ""
+        } else if sv is .Comp(_) {
+            let se = nbt_comp_entries(sv) ?? []
+            let n_opt = entries_get(se, "Name")
+            if n_opt is .Some(nv) {
+                has_name = true
+                name = nbt_as_str(nv) ?? ""
+            }
+            let id_opt = entries_get(se, "Id")
+            if id_opt is .Some(iv) {
+                let ints = nbt_ints_vec(iv) ?? []
+                if ints.len() == 4u64 {
+                    has_uuid = true
+                    uuid = uuid_bytes_from_ints(ints)
+                }
+            }
+            let prop_opt = entries_get(se, "Properties")
+            if prop_opt is .Some(pv) {
+                let pe = nbt_comp_entries(pv) ?? []
+                let tex_opt = entries_get(pe, "textures")
+                if tex_opt is .Some(tv) {
+                    let tlist = nbt_list_items(tv) ?? []
+                    for i in 0..tlist.len() {
+                        if tlist[i] is .Comp(_) {
+                            let te = nbt_comp_entries(tlist[i]) ?? []
+                            let val_opt = entries_get(te, "Value")
+                            if val_opt is .Some(vv) {
+                                let sig_opt = entries_get(te, "Signature")
+                                if sig_opt is .Some(sg) {
+                                    props.push(("textures", nbt_as_str(vv) ?? "", nbt_as_str(sg) ?? "", true))
+                                } else {
+                                    props.push(("textures", nbt_as_str(vv) ?? "", "", false))
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if has_name || has_uuid || props.len() > 0u64 {
+            let body = std.bytes.Bytes.with_capacity(64u64)
+            write_profile_body(mut body, dst, has_name, name, has_uuid, uuid, props)
+            push_comp(mut comps, maps, dst, "minecraft:profile", finish(move body))
+        }
+    }
+
+    let exp_opt = entries_get(entries, "Explosion")
+    if exp_opt is .Some(ev) {
+        consumed.push("Explosion")
+        let body = std.bytes.Bytes.with_capacity(32u64)
+        firework_explosion_write(mut body, ev)
+        push_comp(mut comps, maps, dst, "minecraft:firework_explosion", finish(move body))
+    }
+    let fw_opt = entries_get(entries, "Fireworks")
+    if fw_opt is .Some(fv) {
+        consumed.push("Fireworks")
+        let fe = nbt_comp_entries(fv) ?? []
+        let flight = (nbt_as_i64(entries_get(fe, "Flight") ?? NbtVal.Byte(1i8)) ?? 1i64).to_i32()
+        let exps = entries_get(fe, "Explosions")
+        let exp_items = if exps is .Some(x) { nbt_list_items(x) ?? [] } else { [] }
+        let body = std.bytes.Bytes.with_capacity(64u64)
+        push_varint(mut body, flight)
+        push_varint(mut body, exp_items.len().to_i32())
+        for i in 0..exp_items.len() {
+            firework_explosion_write(mut body, exp_items[i])
+        }
+        push_comp(mut comps, maps, dst, "minecraft:fireworks", finish(move body))
+    }
+
+    if entries_has(entries, "title") || entries_has(entries, "author") {
+        consumed.push("title")
+        consumed.push("author")
+        consumed.push("generation")
+        consumed.push("resolved")
+        consumed.push("pages")
+        let body = std.bytes.Bytes.with_capacity(128u64)
+        push_str(mut body, nbt_as_str(entries_get(entries, "title") ?? NbtVal.Str("")) ?? "")
+        push_bool(mut body, false)
+        push_str(mut body, nbt_as_str(entries_get(entries, "author") ?? NbtVal.Str("")) ?? "")
+        push_varint(mut body, (nbt_as_i64(entries_get(entries, "generation") ?? NbtVal.Int(0)) ?? 0i64).to_i32())
+        let pages_val = entries_get(entries, "pages")
+        let pages = if pages_val is .Some(pv) { nbt_list_items(pv) ?? [] } else { [] }
+        push_varint(mut body, pages.len().to_i32())
+        for i in 0..pages.len() {
+            let raw = nbt_as_str(pages[i]) ?? ""
+            let tag = json_text_to_nbt(raw, dst)
+            nbt_write(mut body, tag, true)
+            push_bool(mut body, false)
+        }
+        let resolved = (nbt_as_i64(entries_get(entries, "resolved") ?? NbtVal.Byte(0i8)) ?? 0i64) != 0i64
+        push_bool(mut body, resolved)
+        push_comp(mut comps, maps, dst, "minecraft:written_book_content", finish(move body))
+    } else if entries_has(entries, "pages") {
+        consumed.push("pages")
+        let pages_val = entries_get(entries, "pages")
+        let pages = if pages_val is .Some(pv) { nbt_list_items(pv) ?? [] } else { [] }
+        let body = std.bytes.Bytes.with_capacity(128u64)
+        push_varint(mut body, pages.len().to_i32())
+        for i in 0..pages.len() {
+            push_str(mut body, nbt_as_str(pages[i]) ?? "")
+            push_bool(mut body, false)
+        }
+        push_comp(mut comps, maps, dst, "minecraft:writable_book_content", finish(move body))
+    }
+
+    let bs_opt = entries_get(entries, "BlockStateTag")
+    if bs_opt is .Some(bv) {
+        consumed.push("BlockStateTag")
+        let be = nbt_comp_entries(bv) ?? []
+        let pairs: Vec<(str, str)> = []
+        for i in 0..be.len() {
+            let v = be[i].1
+            if v is .Str(_) {
+                pairs.push((be[i].0.clone(), nbt_as_str(v) ?? ""))
+            } else if v is .Int(_) || v is .Byte(_) {
+                let s = ""
+                std.text.push_i64(mut s, nbt_as_i64(v) ?? 0i64)
+                pairs.push((be[i].0.clone(), s))
+            }
+        }
+        if pairs.len() > 0u64 {
+            let body = std.bytes.Bytes.with_capacity(64u64)
+            push_varint(mut body, pairs.len().to_i32())
+            for i in 0..pairs.len() {
+                push_str(mut body, pairs[i].0)
+                push_str(mut body, pairs[i].1)
+            }
+            push_comp(mut comps, maps, dst, "minecraft:block_state", finish(move body))
+        }
+    }
+
+    let am_opt = entries_get(entries, "AttributeModifiers")
+    if am_opt is .Some(av) {
+        consumed.push("AttributeModifiers")
+        let items = nbt_list_items(av) ?? []
+        let body = std.bytes.Bytes.with_capacity(128u64)
+        let mods: Vec<(i32, Vec<u8>, str, f64, i32, i32)> = []
+        for i in 0..items.len() {
+            if items[i] is .Comp(_) {
+                let me = nbt_comp_entries(items[i]) ?? []
+                let an_opt = entries_get(me, "AttributeName")
+                if an_opt is .Some(anv) {
+                    let aname = nbt_as_str(anv) ?? ""
+                    let src_aid_opt = maps.registry_id_by_name(REG_ATTRIBUTE, src, aname)
+                    let aid_opt = if src_aid_opt is .Some(said) {
+                        let mapped = maps.map_registry(REG_ATTRIBUTE, src, dst, said)
+                        if mapped is .Some(_) {
+                            mapped
+                        } else {
+                            maps.registry_id_by_name(REG_ATTRIBUTE, dst, aname)
+                        }
+                    } else {
+                        maps.registry_id_by_name(REG_ATTRIBUTE, dst, aname)
+                    }
+                    if aid_opt is .Some(aid) {
+                        let mname = nbt_as_str(entries_get(me, "Name") ?? NbtVal.Str("beichen:modifier")) ?? "beichen:modifier"
+                        let amt = nbt_as_f64(entries_get(me, "Amount") ?? NbtVal.Double(0.0)) ?? 0.0
+                        let op = (nbt_as_i64(entries_get(me, "Operation") ?? NbtVal.Int(0)) ?? 0i64).to_i32()
+                        let op_c = if op < 0i32 { 0i32 } else if op > 2i32 { 2i32 } else { op }
+                        let slot_opt = entries_get(me, "Slot")
+                        let slot = if slot_opt is .Some(sv) {
+                            let ss = nbt_as_str(sv) ?? ""
+                            if ss == "mainhand" { 1i32 } else if ss == "offhand" { 2i32 }
+                            else if ss == "feet" { 4i32 } else if ss == "legs" { 5i32 }
+                            else if ss == "chest" { 6i32 } else if ss == "head" { 7i32 } else { 0i32 }
+                        } else { 0i32 }
+                        let uuid_opt = entries_get(me, "UUID")
+                        let uuid = if uuid_opt is .Some(uv) { uuid_bytes_from_ints(nbt_ints_vec(uv) ?? []) } else { uuid_bytes_from_ints([]) }
+                        mods.push((aid, uuid, mname, amt, op_c, slot))
+                    }
+                }
+            }
+        }
+        if mods.len() > 0u64 {
+            push_varint(mut body, mods.len().to_i32())
+            for i in 0..mods.len() {
+                push_varint(mut body, mods[i].0)
+                if dst == P_1_20_5 {
+                    if mods[i].1.len() == 16u64 {
+                        body.push_bytes(mods[i].1.view_of())
+                    } else if ic_parse_mod_uuid_hex(mods[i].2) is .Some(pu) {
+                        body.push_bytes(pu.view_of())
+                    } else {
+                        push_uuid_nil(mut body)
+                    }
+                    push_str(mut body, mods[i].2)
+                } else {
+                    let mid = if ic_is_valid_rl(mods[i].2) {
+                        mods[i].2.clone()
+                    } else if mods[i].1.len() == 16u64 {
+                        "beichen:mod_${uuid_simple_str(mods[i].1)}"
+                    } else {
+                        ic_sanitize_mod_id(mods[i].2)
+                    }
+                    push_str(mut body, mid)
+                }
+                push_f64(mut body, mods[i].3)
+                push_varint(mut body, mods[i].4)
+                push_varint(mut body, mods[i].5)
+                if dst >= P_1_21_6 {
+                    push_varint(mut body, 0)
+                }
+            }
+            if dst <= P_1_21_4 {
+                push_bool(mut body, (hide_flags & 2i32) == 0i32)
+            }
+            push_comp(mut comps, maps, dst, "minecraft:attribute_modifiers", finish(move body))
+        }
+    }
+
+    let trim_opt = entries_get(entries, "Trim")
+    if trim_opt is .Some(tv) {
+        consumed.push("Trim")
+        let te = nbt_comp_entries(tv) ?? []
+        let mat_opt = entries_get(te, "material")
+        let pat_opt = entries_get(te, "pattern")
+        if mat_opt is .Some(mv) && pat_opt is .Some(pv) {
+            let raw_mat = nbt_as_str(mv) ?? ""
+            let raw_pat = nbt_as_str(pv) ?? ""
+            let mat_key = if raw_mat.contains(":") { raw_mat.clone() } else { "minecraft:$raw_mat" }
+            let pat_key = if raw_pat.contains(":") { raw_pat.clone() } else { "minecraft:$raw_pat" }
+            let mi = maps.synced_entry_index(dst, "minecraft:trim_material", mat_key)
+            let pi = maps.synced_entry_index(dst, "minecraft:trim_pattern", pat_key)
+            if mi is .Some(m_idx) && pi is .Some(p_idx) {
+                let body = std.bytes.Bytes.with_capacity(16u64)
+                push_varint(mut body, m_idx.to_i32() + 1i32)
+                push_varint(mut body, p_idx.to_i32() + 1i32)
+                if dst <= P_1_21_4 {
+                    push_bool(mut body, (hide_flags & 128i32) == 0i32)
+                }
+                push_comp(mut comps, maps, dst, "minecraft:trim", finish(move body))
+            }
+        }
+    }
+
+    if hide_flags != 0i32 {
+        consumed.push("HideFlags")
+        if (hide_flags & 0x7F) == 0x7F {
+            if dst <= P_1_21_4 {
+                push_comp(mut comps, maps, dst, "minecraft:hide_tooltip", [])
+            } else {
+                let body = std.bytes.Bytes.with_capacity(8u64)
+                if dst >= P_26_4 { push_bool(mut body, true) }
+                push_bool(mut body, true)
+                push_varint(mut body, 0)
+                push_comp(mut comps, maps, dst, "minecraft:tooltip_display", finish(move body))
+            }
+        } else if dst <= P_1_21_4 {
+            if (hide_flags & 32i32) != 0i32 {
+                push_comp(mut comps, maps, dst, "minecraft:hide_additional_tooltip", [])
+            }
+        } else {
+            let hidden: Vec<i32> = []
+            if (hide_flags & 1i32) != 0i32 {
+                if comp_id_by_name(maps, dst, "minecraft:enchantments") is .Some(id) { hidden.push(id) }
+            }
+            if (hide_flags & 2i32) != 0i32 {
+                if comp_id_by_name(maps, dst, "minecraft:attribute_modifiers") is .Some(id) { hidden.push(id) }
+            }
+            if (hide_flags & 4i32) != 0i32 {
+                if comp_id_by_name(maps, dst, "minecraft:unbreakable") is .Some(id) { hidden.push(id) }
+            }
+            if (hide_flags & 8i32) != 0i32 {
+                if comp_id_by_name(maps, dst, "minecraft:can_break") is .Some(id) { hidden.push(id) }
+            }
+            if (hide_flags & 16i32) != 0i32 {
+                if comp_id_by_name(maps, dst, "minecraft:can_place_on") is .Some(id) { hidden.push(id) }
+            }
+            if (hide_flags & 32i32) != 0i32 {
+                let names: [str; 7] = [
+                    "minecraft:potion_contents", "minecraft:stored_enchantments",
+                    "minecraft:banner_patterns", "minecraft:fireworks",
+                    "minecraft:firework_explosion", "minecraft:written_book_content",
+                    "minecraft:bundle_contents",
+                ]
+                for ni in 0..7u64 {
+                    if comp_id_by_name(maps, dst, names[ni]) is .Some(id) { hidden.push(id) }
+                }
+            }
+            if (hide_flags & 64i32) != 0i32 {
+                if comp_id_by_name(maps, dst, "minecraft:dyed_color") is .Some(id) { hidden.push(id) }
+            }
+            if (hide_flags & 128i32) != 0i32 {
+                if comp_id_by_name(maps, dst, "minecraft:trim") is .Some(id) { hidden.push(id) }
+            }
+            if hidden.len() > 0u64 {
+                let body = std.bytes.Bytes.with_capacity(32u64)
+                if dst >= P_26_4 { push_bool(mut body, true) }
+                push_bool(mut body, false)
+                push_varint(mut body, hidden.len().to_i32())
+                for i in 0..hidden.len() { push_varint(mut body, hidden[i]) }
+                push_comp(mut comps, maps, dst, "minecraft:tooltip_display", finish(move body))
+            }
+        }
+    }
+
+    let custom: Vec<(str, NbtVal)> = []
+    for i in 0..entries.len() {
+        if !strs_contains(consumed, entries[i].0) {
+            custom.push((entries[i].0.clone(), entries[i].1.clone()))
+        }
+    }
+    if custom.len() > 0u64 {
+        let body = std.bytes.Bytes.with_capacity(64u64)
+        nbt_write(mut body, NbtVal.Comp(custom), true)
+        push_comp(mut comps, maps, dst, "minecraft:custom_data", finish(move body))
+    }
+    comps
+}
+
+fn strs_contains(xs: Vec<str>, key: str) -> bool {
+    for i in 0..xs.len() {
+        if xs[i] == key { return true }
+    }
+    false
+}
+
+// ---- Component body -> legacy NBT ----
+
+fn parse_firework_explosion(mut cr: Reader) -> Option<NbtVal> {
+    let shape = cr.read_varint()?
+    let nc = cr.read_count(65536u64)?
+    let colors: Vec<i32> = Vec.with_capacity(nc.to_u64())
+    for _ in 0..nc.to_u64() { colors.push(cr.read_i32()?) }
+    let nf = cr.read_count(65536u64)?
+    let fades: Vec<i32> = Vec.with_capacity(nf.to_u64())
+    for _ in 0..nf.to_u64() { fades.push(cr.read_i32()?) }
+    let trail = cr.read_bool()?
+    let flicker = cr.read_bool()?
+    let e: Vec<(str, NbtVal)> = []
+    e.push(("Type", NbtVal.Byte(if shape < 0i32 { 0i8 } else if shape > 4i32 { 4i8 } else { shape.to_i8() })))
+    e.push(("Colors", NbtVal.Ints(colors)))
+    if fades.len() > 0u64 { e.push(("FadeColors", NbtVal.Ints(fades))) }
+    if trail { e.push(("Trail", NbtVal.Byte(1i8))) }
+    if flicker { e.push(("Flicker", NbtVal.Byte(1i8))) }
+    .Some(NbtVal.Comp(e))
+}
+
+fn profile_props_read(mut cr: Reader) -> Option<Vec<(str, str, str, bool)>> {
+    let n = cr.read_count(64u64)?
+    let props: Vec<(str, str, str, bool)> = Vec.with_capacity(n.to_u64())
+    for _ in 0..n.to_u64() {
+        let k = cr.read_str(32767u64)?
+        let v = cr.read_str(32767u64)?
+        let has_sig = cr.read_bool()?
+        if has_sig {
+            let s = cr.read_str(32767u64)?
+            props.push((k, v, s, true))
+        } else {
+            props.push((k, v, "", false))
+        }
+    }
+    .Some(props)
+}
+
+fn parse_profile_skull(mut cr: Reader, src: u32) -> Option<NbtVal> {
+    let has_name = false
+    let name = ""
+    let has_uuid = false
+    let uuid: Vec<u8> = []
+    let props: Vec<(str, str, str, bool)> = []
+    if src >= P_1_21_9 {
+        let kind = cr.read_varint()?
+        if kind == 1i32 {
+            uuid = cr.read_uuid_bytes()?
+            has_uuid = true
+            name = cr.read_str(32767u64)?
+            has_name = true
+        } else {
+            if cr.read_bool()? {
+                name = cr.read_str(32767u64)?
+                has_name = true
+            }
+            if cr.read_bool()? {
+                uuid = cr.read_uuid_bytes()?
+                has_uuid = true
+            }
+        }
+        props = profile_props_read(mut cr)?
+        for _ in 0..3u64 {
+            if cr.read_bool()? { let _ = cr.read_str(32767u64)? }
+        }
+        if cr.read_bool()? { let _ = cr.read_varint()? }
+    } else {
+        if cr.read_bool()? {
+            name = cr.read_str(32767u64)?
+            has_name = true
+        }
+        if cr.read_bool()? {
+            uuid = cr.read_uuid_bytes()?
+            has_uuid = true
+        }
+        props = profile_props_read(mut cr)?
+    }
+    let skull: Vec<(str, NbtVal)> = []
+    if has_name { skull.push(("Name", NbtVal.Str(name))) }
+    if has_uuid { skull.push(("Id", NbtVal.Ints(uuid_ints_from_bytes(uuid)))) }
+    let textures: Vec<NbtVal> = []
+    for i in 0..props.len() {
+        if props[i].0 == "textures" {
+            let te: Vec<(str, NbtVal)> = []
+            te.push(("Value", NbtVal.Str(props[i].1.clone())))
+            if props[i].3 { te.push(("Signature", NbtVal.Str(props[i].2.clone()))) }
+            textures.push(NbtVal.Comp(te))
+        }
+    }
+    if textures.len() > 0u64 {
+        let pm: Vec<(str, NbtVal)> = []
+        pm.push(("textures", NbtVal.List(textures)))
+        skull.push(("Properties", NbtVal.Comp(pm)))
+    }
+    .Some(NbtVal.Comp(skull))
+}
+
+fn read_potion_detail(
+    mut cr: Reader,
+    src: u32,
+    dst: u32,
+    maps: Mappings,
+) -> Option<NbtVal> {
+    let amp = cr.read_varint()?
+    let dur = cr.read_varint()?
+    let amb = cr.read_bool()?
+    let show_p = cr.read_bool()?
+    let show_i = cr.read_bool()?
+    if cr.read_bool()? {
+        // hidden effect chain: consume recursively
+        let _ = read_potion_detail(mut cr, src, dst, maps)?
+    }
+    let e: Vec<(str, NbtVal)> = []
+    // caller fills id/name; we store placeholder fields via amp/dur and id later
+    e.push(("amplifier", NbtVal.Byte(amp.to_i8())))
+    e.push(("duration", NbtVal.Int(dur)))
+    e.push(("ambient", NbtVal.Byte(if amb { 1i8 } else { 0i8 })))
+    e.push(("show_particles", NbtVal.Byte(if show_p { 1i8 } else { 0i8 })))
+    e.push(("show_icon", NbtVal.Byte(if show_i { 1i8 } else { 0i8 })))
+    .Some(NbtVal.Comp(e))
+}
+
+fn component_into_legacy(
+    maps: Mappings,
+    short: str,
+    mut cr: Reader,
+    src: u32,
+    dst: u32,
+    mut nbt: Vec<(str, NbtVal)>,
+    mut hide_flags: i32,
+    delimited: bool,
+    untrusted: bool,
+    depth: u64,
+    state: ConfigState,
+    reverse: bool,
+) -> Option<()> {
+    if short == "custom_name" {
+        let tag = text_rewrite_schema(nbt_read(mut cr, true)?, dst)
+        display_set(mut nbt, "Name", NbtVal.Str(nbt_val_to_json_str(tag)))
+    } else if short == "item_name" {
+        let tag = text_rewrite_schema(nbt_read(mut cr, true)?, dst)
+        let disp = entries_get(nbt, "display")
+        let has_name = if disp is .Some(d) { entries_has(nbt_comp_entries(d) ?? [], "Name") } else { false }
+        if !has_name {
+            let styled = if nbt_as_str(tag.clone()) is .Some(plain) {
+                let obj: Vec<(str, NbtVal)> = []
+                obj.push(("text", NbtVal.Str(plain)))
+                obj.push(("italic", NbtVal.Byte(0i8)))
+                NbtVal.Comp(obj)
+            } else if nbt_comp_entries(tag.clone()) is .Some(te) {
+                entries_push_if_absent(mut te, "italic", NbtVal.Byte(0i8))
+                NbtVal.Comp(te)
+            } else {
+                tag
+            }
+            display_set(mut nbt, "Name", NbtVal.Str(nbt_val_to_json_str(styled)))
+        }
+    } else if short == "lore" {
+        let n = cr.read_count(256u64)?
+        let lore: Vec<NbtVal> = Vec.with_capacity(n.to_u64())
+        for _ in 0..n.to_u64() {
+            let tag = text_rewrite_schema(nbt_read(mut cr, true)?, dst)
+            lore.push(NbtVal.Str(nbt_val_to_json_str(tag)))
+        }
+        display_set(mut nbt, "Lore", NbtVal.List(lore))
+    } else if short == "damage" {
+        let d = cr.read_varint()?
+        if d != 0i32 { nbt_comp_put(mut nbt, "Damage", NbtVal.Int(d)) }
+    } else if short == "unbreakable" {
+        let show = if src <= P_1_21_4 { cr.read_bool()? } else { true }
+        nbt_comp_put(mut nbt, "Unbreakable", NbtVal.Byte(1i8))
+        if !show { hide_flags |= 4i32 }
+    } else if short == "repair_cost" {
+        let rc = cr.read_varint()?
+        if rc != 0i32 { nbt_comp_put(mut nbt, "RepairCost", NbtVal.Int(rc)) }
+    } else if short == "custom_model_data" {
+        let val = if src <= P_1_21_2 {
+            cr.read_varint()?
+        } else {
+            let nf = cr.read_count(65536u64)?
+            let first = 0i32
+            for i in 0..nf.to_u64() {
+                let f = cr.read_f32()?
+                if i == 0u64 { first = f.to_i32() }
+            }
+            let nb = cr.read_count(65536u64)?
+            let _ = cr.read_bytes(nb.to_u64())?
+            let ns = cr.read_count(65536u64)?
+            for _ in 0..ns.to_u64() { let _ = cr.read_str(32767u64)? }
+            let nc = cr.read_count(65536u64)?
+            let _ = cr.read_bytes(nc.to_u64() * 4u64)?
+            first
+        }
+        if val != 0i32 { nbt_comp_put(mut nbt, "CustomModelData", NbtVal.Int(val)) }
+    } else if short == "dyed_color" {
+        let rgb = cr.read_i32()?
+        let show = if src <= P_1_21_4 { cr.read_bool()? } else { true }
+        display_set(mut nbt, "color", NbtVal.Int(rgb & 0x00FFFFFFi32))
+        if !show { hide_flags |= 64i32 }
+    } else if short == "map_id" {
+        nbt_comp_put(mut nbt, "map", NbtVal.Int(cr.read_varint()?))
+    } else if short == "map_color" {
+        display_set(mut nbt, "MapColor", NbtVal.Int(cr.read_i32()? & 0x00FFFFFFi32))
+    } else if short == "map_decorations" {
+        let tag = nbt_read(mut cr, true)?
+        let de = nbt_comp_entries(tag) ?? []
+        let list: Vec<NbtVal> = []
+        for i in 0..de.len() {
+            let ec = nbt_comp_entries(de[i].1) ?? []
+            let ty_opt = entries_get(ec, "type")
+            let ty = if ty_opt is .Some(tv) { legacy_deco_id(nbt_as_str(tv) ?? "minecraft:red_x") } else { 26i8 }
+            let x = nbt_as_f64(entries_get(ec, "x") ?? NbtVal.Double(0.0)) ?? 0.0
+            let z = nbt_as_f64(entries_get(ec, "z") ?? NbtVal.Double(0.0)) ?? 0.0
+            let rot = nbt_as_f64(entries_get(ec, "rotation") ?? NbtVal.Double(0.0)) ?? 0.0
+            let le: Vec<(str, NbtVal)> = []
+            le.push(("id", NbtVal.Str(de[i].0.clone())))
+            le.push(("type", NbtVal.Byte(ty)))
+            le.push(("x", NbtVal.Double(x)))
+            le.push(("z", NbtVal.Double(z)))
+            le.push(("rot", NbtVal.Double(rot)))
+            list.push(NbtVal.Comp(le))
+        }
+        if list.len() > 0u64 { nbt_comp_put(mut nbt, "Decorations", NbtVal.List(list)) }
+    } else if short == "enchantments" || short == "stored_enchantments" {
+        let n = cr.read_count(256u64)?
+        let list: Vec<NbtVal> = []
+        for _ in 0..n.to_u64() {
+            let eid = cr.read_varint()?
+            let lvl = cr.read_varint()?
+            let name_opt = ic_resolve_enchantment_name(maps, src, eid)
+            if name_opt is .Some(ename) {
+                let ec: Vec<(str, NbtVal)> = []
+                ec.push(("id", NbtVal.Str(ename.clone())))
+                let cl = if lvl < -32768i32 { -32768i32 } else if lvl > 32767i32 { 32767i32 } else { lvl }
+                ec.push(("lvl", NbtVal.Short(cl.to_i16())))
+                list.push(NbtVal.Comp(ec))
+            }
+        }
+        let show = if src <= P_1_21_4 { cr.read_bool()? } else { true }
+        if list.len() > 0u64 {
+            let key = if short == "stored_enchantments" { "StoredEnchantments" } else { "Enchantments" }
+            nbt_comp_put(mut nbt, key, NbtVal.List(list))
+        }
+        if !show { hide_flags |= if short == "stored_enchantments" { 32i32 } else { 1i32 } }
+    } else if short == "potion_contents" {
+        if cr.read_bool()? {
+            let pid = cr.read_varint()?
+            let pn_opt = maps.registry_name(REG_POTION, src, pid)
+            if pn_opt is .Some(pn) { nbt_comp_put(mut nbt, "Potion", NbtVal.Str(pn.clone())) }
+        }
+        if cr.read_bool()? {
+            nbt_comp_put(mut nbt, "CustomPotionColor", NbtVal.Int(cr.read_i32()?))
+        }
+        let ne = cr.read_count(1024u64)?
+        let effects: Vec<NbtVal> = []
+        for _ in 0..ne.to_u64() {
+            let eid = cr.read_varint()?
+            let eff = read_potion_detail(mut cr, src, dst, maps)?
+            let ee = nbt_comp_entries(eff) ?? []
+            let amp_i = (nbt_as_i64(entries_get(ee, "amplifier") ?? NbtVal.Byte(0i8)) ?? 0i64).to_i32()
+            let amp_c = if amp_i < 0i32 { 0i32 } else if amp_i > 127i32 { 127i32 } else { amp_i }
+            let dur_i = (nbt_as_i64(entries_get(ee, "duration") ?? NbtVal.Int(0)) ?? 0i64).to_i32()
+            let amb_b = (nbt_as_i64(entries_get(ee, "ambient") ?? NbtVal.Byte(0i8)) ?? 0i64) != 0i64
+            let sp_b = (nbt_as_i64(entries_get(ee, "show_particles") ?? NbtVal.Byte(1i8)) ?? 1i64) != 0i64
+            let si_b = (nbt_as_i64(entries_get(ee, "show_icon") ?? NbtVal.Byte(1i8)) ?? 1i64) != 0i64
+            if dst >= P_1_20_2 {
+                if maps.registry_name(REG_MOB_EFFECT, src, eid) is .Some(en) {
+                    let ec: Vec<(str, NbtVal)> = []
+                    ec.push(("id", NbtVal.Str(en.clone())))
+                    ec.push(("amplifier", NbtVal.Byte(amp_c.to_i8())))
+                    ec.push(("duration", NbtVal.Int(dur_i)))
+                    ec.push(("ambient", NbtVal.Byte(if amb_b { 1i8 } else { 0i8 })))
+                    ec.push(("show_particles", NbtVal.Byte(if sp_b { 1i8 } else { 0i8 })))
+                    ec.push(("show_icon", NbtVal.Byte(if si_b { 1i8 } else { 0i8 })))
+                    effects.push(NbtVal.Comp(ec))
+                }
+            } else if maps.map_registry(REG_MOB_EFFECT, src, dst, eid) is .Some(deid) {
+                let id_c = if deid < 0i32 { 1i32 } else if deid >= 126i32 { 127i32 } else { deid + 1i32 }
+                let ec: Vec<(str, NbtVal)> = []
+                ec.push(("Id", NbtVal.Byte(id_c.to_i8())))
+                ec.push(("Amplifier", NbtVal.Byte(amp_c.to_i8())))
+                ec.push(("Duration", NbtVal.Int(dur_i)))
+                ec.push(("Ambient", NbtVal.Byte(if amb_b { 1i8 } else { 0i8 })))
+                ec.push(("ShowParticles", NbtVal.Byte(if sp_b { 1i8 } else { 0i8 })))
+                ec.push(("ShowIcon", NbtVal.Byte(if si_b { 1i8 } else { 0i8 })))
+                effects.push(NbtVal.Comp(ec))
+            }
+        }
+        if src >= P_1_21_2 && cr.read_bool()? { let _ = cr.read_str(32767u64)? }
+        if effects.len() > 0u64 {
+            let key = if dst >= P_1_20_2 { "custom_potion_effects" } else { "CustomPotionEffects" }
+            nbt_comp_put(mut nbt, key, NbtVal.List(effects))
+        }
+    } else if short == "profile" {
+        let skull = parse_profile_skull(mut cr, src)?
+        let se = nbt_comp_entries(skull.clone()) ?? []
+        if se.len() > 0u64 {
+            nbt_comp_put(mut nbt, "SkullOwner", skull)
+        }
+    } else if short == "firework_explosion" {
+        let exp = parse_firework_explosion(mut cr)?
+        nbt_comp_put(mut nbt, "Explosion", exp)
+    } else if short == "fireworks" {
+        let flight = cr.read_varint()?
+        let n = cr.read_count(256u64)?
+        let exps: Vec<NbtVal> = Vec.with_capacity(n.to_u64())
+        for _ in 0..n.to_u64() {
+            exps.push(parse_firework_explosion(mut cr)?)
+        }
+        let fw: Vec<(str, NbtVal)> = []
+        fw.push(("Flight", NbtVal.Byte(flight.to_i8())))
+        if exps.len() > 0u64 { fw.push(("Explosions", NbtVal.List(exps))) }
+        nbt_comp_put(mut nbt, "Fireworks", NbtVal.Comp(fw))
+    } else if short == "writable_book_content" {
+        let n = cr.read_count(256u64)?
+        let pages: Vec<NbtVal> = Vec.with_capacity(n.to_u64())
+        for _ in 0..n.to_u64() {
+            let raw = cr.read_str(32767u64)?
+            if cr.read_bool()? { let _ = cr.read_str(32767u64)? }
+            pages.push(NbtVal.Str(raw))
+        }
+        nbt_comp_put(mut nbt, "pages", NbtVal.List(pages))
+    } else if short == "written_book_content" {
+        let title = cr.read_str(32767u64)?
+        if cr.read_bool()? { let _ = cr.read_str(32767u64)? }
+        let author = cr.read_str(32767u64)?
+        let generation = cr.read_varint()?
+        let n = cr.read_count(256u64)?
+        let pages: Vec<NbtVal> = Vec.with_capacity(n.to_u64())
+        for _ in 0..n.to_u64() {
+            let tag = text_rewrite_schema(nbt_read(mut cr, true)?, dst)
+            if cr.read_bool()? { let _ = nbt_read(mut cr, true)? }
+            pages.push(NbtVal.Str(nbt_val_to_json_str(tag)))
+        }
+        let resolved = cr.read_bool()?
+        nbt_comp_put(mut nbt, "title", NbtVal.Str(title))
+        nbt_comp_put(mut nbt, "author", NbtVal.Str(author))
+        nbt_comp_put(mut nbt, "generation", NbtVal.Int(generation))
+        nbt_comp_put(mut nbt, "resolved", NbtVal.Byte(if resolved { 1i8 } else { 0i8 }))
+        nbt_comp_put(mut nbt, "pages", NbtVal.List(pages))
+    } else if short == "block_state" {
+        let n = cr.read_count(1024u64)?
+        let bs: Vec<(str, NbtVal)> = Vec.with_capacity(n.to_u64())
+        for _ in 0..n.to_u64() {
+            let k = cr.read_str(32767u64)?
+            let v = cr.read_str(32767u64)?
+            bs.push((k, NbtVal.Str(v)))
+        }
+        if bs.len() > 0u64 { nbt_comp_put(mut nbt, "BlockStateTag", NbtVal.Comp(bs)) }
+    } else if short == "custom_data" {
+        let tag = nbt_read(mut cr, true)?
+        let ce = nbt_comp_entries(tag) ?? []
+        for i in 0..ce.len() {
+            if !entries_has(nbt, ce[i].0) {
+                nbt.push((ce[i].0.clone(), ce[i].1.clone()))
+            }
+        }
+    } else if short == "hide_tooltip" {
+        hide_flags |= 0xFFi32
+    } else if short == "hide_additional_tooltip" {
+        hide_flags |= 32i32
+    } else if short == "tooltip_display" {
+        if src >= P_26_4 { let _split = cr.read_bool()? }
+        let hide = cr.read_bool()?
+        let n = cr.read_count(512u64)?
+        for _ in 0..n.to_u64() {
+            let hcid = cr.read_varint()?
+            let hname = comp_short_name(maps, src, hcid)
+            if hname == "enchantments" { hide_flags |= 1i32 }
+            else if hname == "attribute_modifiers" { hide_flags |= 2i32 }
+            else if hname == "unbreakable" { hide_flags |= 4i32 }
+            else if hname == "can_break" { hide_flags |= 8i32 }
+            else if hname == "can_place_on" { hide_flags |= 16i32 }
+            else if hname == "dyed_color" { hide_flags |= 64i32 }
+            else if hname == "trim" { hide_flags |= 128i32 }
+            else if hname == "potion_contents" || hname == "stored_enchantments"
+                || hname == "banner_patterns" || hname == "fireworks"
+                || hname == "firework_explosion" || hname == "written_book_content"
+                || hname == "bundle_contents" || hname == "ominous_bottle_amplifier"
+                || hname == "jukebox_playable" || hname == "instrument" {
+                hide_flags |= 32i32
+            }
+        }
+        if hide { hide_flags |= 0xFFi32 }
+    } else if short == "trim" {
+        let mat_h = cr.read_varint()?
+        let mat_key_opt: Option<str> = if mat_h > 0i32 {
+            maps.synced_entry_name(src, "minecraft:trim_material", (mat_h - 1i32).to_u64())
+        } else if mat_h == 0i32 {
+            let raw_id = cr.read_str(32767u64)?
+            if src <= P_1_21_4 { let _ = cr.read_varint()? }
+            if src <= P_1_21_2 { let _ = cr.read_f32()? }
+            if src < P_26_3 {
+                let no = cr.read_count(256u64)?
+                for _ in 0..no.to_u64() {
+                    let _ = cr.read_str(32767u64)?
+                    let _ = cr.read_str(32767u64)?
+                }
+            }
+            skip_nbt_ver(mut cr, P_1_20_5)?
+            .Some(ic_canonical_key(ic_last_slash_segment(raw_id).clone()))
+        } else {
+            return .None
+        }
+        let pat_h = cr.read_varint()?
+        let pat_key_opt: Option<str> = if pat_h > 0i32 {
+            maps.synced_entry_name(src, "minecraft:trim_pattern", (pat_h - 1i32).to_u64())
+        } else if pat_h == 0i32 {
+            let asset = cr.read_str(32767u64)?
+            if src <= P_1_21_4 { let _ = cr.read_varint()? }
+            skip_nbt_ver(mut cr, P_1_20_5)?
+            let _ = cr.read_bool()?
+            .Some(ic_canonical_key(asset))
+        } else {
+            return .None
+        }
+        let show = if src <= P_1_21_4 { cr.read_bool()? } else { true }
+        if !show { hide_flags |= 128i32 }
+        if mat_key_opt is .Some(mk) {
+            if pat_key_opt is .Some(pk) {
+                if maps.synced_has_entry(dst, "minecraft:trim_material", mk)
+                    && maps.synced_has_entry(dst, "minecraft:trim_pattern", pk) {
+                    let tc: Vec<(str, NbtVal)> = []
+                    tc.push(("material", NbtVal.Str(mk)))
+                    tc.push(("pattern", NbtVal.Str(pk)))
+                    nbt_comp_put(mut nbt, "Trim", NbtVal.Comp(tc))
+                }
+            }
+        }
+    } else if short == "attribute_modifiers" {
+        let n = cr.read_count(4096u64)?
+        let mods: Vec<NbtVal> = []
+        for _ in 0..n.to_u64() {
+            let attr_id = cr.read_varint()?
+            let uuid: Vec<u8> = []
+            let mod_name = ""
+            if src == P_1_20_5 {
+                uuid = cr.read_uuid_bytes()?
+                mod_name = cr.read_str(32767u64)?
+            } else {
+                mod_name = cr.read_str(32767u64)?
+                if ic_parse_mod_uuid_hex(mod_name) is .Some(pu) {
+                    uuid = pu
+                }
+            }
+            let amt = cr.read_f64()?
+            let op = cr.read_varint()?
+            let slot = cr.read_varint()?
+            if src >= P_1_21_6 {
+                let dt = cr.read_varint()?
+                if dt == 2i32 { let _ = nbt_read(mut cr, true)? }
+            }
+            let an_opt = maps.map_registry(REG_ATTRIBUTE, src, dst, attr_id)
+            if an_opt is .Some(daid) {
+                let an_opt2 = maps.registry_name(REG_ATTRIBUTE, dst, daid)
+                if an_opt2 is .Some(aname) {
+                    let mc: Vec<(str, NbtVal)> = []
+                    mc.push(("AttributeName", NbtVal.Str(aname.clone())))
+                    mc.push(("Name", NbtVal.Str(mod_name)))
+                    mc.push(("Amount", NbtVal.Double(amt)))
+                    mc.push(("Operation", NbtVal.Int(op)))
+                    mc.push(("UUID", NbtVal.Ints(uuid_ints_from_bytes(uuid))))
+                    let slot_s = if slot == 1i32 { "mainhand" } else if slot == 2i32 { "offhand" }
+                        else if slot == 4i32 { "feet" } else if slot == 5i32 { "legs" }
+                        else if slot == 6i32 { "chest" } else if slot == 7i32 { "head" } else { "" }
+                    if !slot_s.is_empty() { mc.push(("Slot", NbtVal.Str(slot_s))) }
+                    mods.push(NbtVal.Comp(mc))
+                }
+            }
+        }
+        let show = if src <= P_1_21_4 { cr.read_bool()? } else { true }
+        if mods.len() > 0u64 { nbt_comp_put(mut nbt, "AttributeModifiers", NbtVal.List(mods)) }
+        if !show { hide_flags |= 2i32 }
+    } else if short == "block_entity_data" {
+        if src >= P_1_21_9 { let _ = cr.read_varint()? }
+        let tag = nbt_read(mut cr, true)?
+        if nbt_tag(tag.clone()) == 10u8 {
+            nbt_comp_put(mut nbt, "BlockEntityTag", tag)
+        }
+    } else if short == "entity_data" {
+        if src >= P_1_21_9 { let _ = cr.read_varint()? }
+        let tag = nbt_read(mut cr, true)?
+        if nbt_tag(tag.clone()) == 10u8 {
+            nbt_comp_put(mut nbt, "EntityTag", tag)
+        }
+    } else if short == "lodestone_tracker" {
+        if cr.read_bool()? {
+            let dim = cr.read_str(32767u64)?
+            let pos = cr.read_i64()?
+            nbt_comp_put(mut nbt, "LodestoneDimension", NbtVal.Str(dim))
+            let xr = (pos >> 38i64) & 0x3FFFFFFi64
+            let x = (if xr >= 0x2000000i64 { xr - 0x4000000i64 } else { xr }).to_i32()
+            let yr = pos & 0xFFFi64
+            let y = (if yr >= 0x800i64 { yr - 0x1000i64 } else { yr }).to_i32()
+            let zr = (pos >> 12i64) & 0x3FFFFFFi64
+            let z = (if zr >= 0x2000000i64 { zr - 0x4000000i64 } else { zr }).to_i32()
+            let pc: Vec<(str, NbtVal)> = []
+            pc.push(("X", NbtVal.Int(x)))
+            pc.push(("Y", NbtVal.Int(y)))
+            pc.push(("Z", NbtVal.Int(z)))
+            nbt_comp_put(mut nbt, "LodestonePos", NbtVal.Comp(pc))
+        }
+        let tracked = cr.read_bool()?
+        nbt_comp_put(mut nbt, "LodestoneTracked", NbtVal.Byte(if tracked { 1i8 } else { 0i8 }))
+    } else {
+        let sink = std.bytes.Bytes.with_capacity(0u64)
+        let res = ic_translate_single_component(
+            maps, short, mut cr, mut sink, src, src, untrusted, depth, state, reverse,
+        )
+        if res is .None {
+            if !delimited {
+                return .None
+            }
+        }
+    }
+    .Some(())
+}
+
+// ---- Slot translation ----
+
+pub fn translate_slot(
+    maps: Mappings,
+    body: [u8],
+    src: u32,
+    dst: u32,
+) -> Option<Vec<u8>> {
+    translate_slot_directional(maps, body, src, dst, ConfigState.new(), false)
+}
+
+/// Translate an untrusted creative `Slot` (`1.21.5+` length-delimited component
+/// bodies on either side of that protocol boundary).
+pub fn translate_untrusted_slot(
+    maps: Mappings,
+    body: [u8],
+    src: u32,
+    dst: u32,
+) -> Option<Vec<u8>> {
+    translate_untrusted_slot_with_cfg(maps, body, src, dst, ConfigState.new(), false)
+}
+
+fn translate_legacy_to_legacy_stream(
+    maps: Mappings,
+    mut r: Reader,
+    mut out: std.bytes.Bytes,
+    src: u32,
+    dst: u32,
+    untrusted: bool,
+) -> Option<()> {
+    let present = r.read_bool()?
+    push_bool(mut out, present)
+    if !present {
+        return .Some(())
+    }
+    let src_item = r.read_varint()?
+    if untrusted { ic_validate_untrusted_item_id(maps, src, src_item)? }
+    let mapped_opt = maps.map_registry(REG_ITEM, src, dst, src_item)
+    let dst_item = if mapped_opt is .Some(m) {
+        if untrusted && m <= 0i32 { 1i32 } else { m }
+    } else {
+        1i32
+    }
+    let count = r.read_i8()?
+    if untrusted && (count < 1i8 || count > 64i8) {
+        return .None
+    }
+    push_varint(mut out, dst_item)
+    push_i8(mut out, count)
+    copy_nbt_ver(mut r, mut out, src, dst)
+}
+
+fn translate_legacy_to_components_stream(
+    maps: Mappings,
+    mut r: Reader,
+    mut out: std.bytes.Bytes,
+    src: u32,
+    dst: u32,
+    dst_template: bool,
+    delimited: bool,
+    untrusted: bool,
+    depth: u64,
+) -> Option<()> {
+    if depth >= MAX_ITEM_DEPTH {
+        return .None
+    }
+    let present = r.read_bool()?
+    if !present {
+        if !dst_template {
+            push_varint(mut out, 0)
+        } else {
+            push_varint(mut out, 1)
+            push_varint(mut out, 1)
+            push_varint(mut out, 0)
+            push_varint(mut out, 0)
+        }
+        return .Some(())
+    }
+    let src_item = r.read_varint()?
+    if untrusted { ic_validate_untrusted_item_id(maps, src, src_item)? }
+    let count_i8 = r.read_i8()?.to_i32()
+    if untrusted && (count_i8 < 1i32 || count_i8 > 99i32) {
+        return .None
+    }
+    let count = if count_i8 < 1i32 { 1i32 } else if count_i8 > 127i32 { 127i32 } else { count_i8 }
+    let nbt = nbt_read(mut r, ver_has_nameless_nbt(src))?
+    let mapped_opt = maps.map_registry(REG_ITEM, src, dst, src_item)
+    let dst_item = if mapped_opt is .Some(m) {
+        if m < 1i32 { 1i32 } else { m }
+    } else {
+        1i32
+    }
+    let comps = legacy_nbt_to_component_entries(maps, nbt, src, dst)
+    if !dst_template {
+        push_varint(mut out, count)
+        push_varint(mut out, dst_item)
+    } else {
+        push_varint(mut out, dst_item)
+        push_varint(mut out, count)
+    }
+    push_varint(mut out, comps.len().to_i32())
+    push_varint(mut out, 0)
+    for i in 0..comps.len() {
+        push_varint(mut out, comps[i].0)
+        if delimited {
+            push_varint(mut out, comps[i].1.len().to_i32())
+        }
+        out.push_bytes(comps[i].1.view_of())
+    }
+    .Some(())
+}
+
+fn translate_components_to_legacy_stream(
+    maps: Mappings,
+    mut r: Reader,
+    mut out: std.bytes.Bytes,
+    src: u32,
+    dst: u32,
+    src_template: bool,
+    delimited: bool,
+    untrusted: bool,
+    depth: u64,
+    state: ConfigState,
+    reverse: bool,
+) -> Option<()> {
+    let next = ic_check_depth(depth)?
+    let count = 0i32
+    let src_item = 0i32
+    if !src_template {
+        count = r.read_varint()?
+        if count == 0i32 {
+            push_bool(mut out, false)
+            return .Some(())
+        }
+        if count < 0i32 {
+            if untrusted { return .None }
+            push_bool(mut out, false)
+            return .Some(())
+        }
+        if untrusted && count > 99i32 {
+            return .None
+        }
+        src_item = r.read_varint()?
+    } else {
+        src_item = r.read_varint()?
+        let raw_count = r.read_varint()?
+        if untrusted && (raw_count < 1i32 || raw_count > 99i32) {
+            return .None
+        }
+        count = if raw_count < 1i32 { 1i32 } else { raw_count }
+    }
+    if untrusted { ic_validate_untrusted_item_id(maps, src, src_item)? }
+    let mapped_opt = maps.map_registry(REG_ITEM, src, dst, src_item)
+    let dst_item = if mapped_opt is .Some(m) {
+        if untrusted && m <= 0i32 { 1i32 } else { m }
+    } else {
+        1i32
+    }
+    let added = r.read_count(512u64)?
+    let removed = r.read_count(512u64)?
+    let nbt: Vec<(str, NbtVal)> = []
+    let hide_flags = 0i32
+    for _ in 0..added.to_u64() {
+        let cid = r.read_varint()?
+        let cname_opt = maps.registry_name(REG_DATA_COMPONENT, src, cid)
+        if untrusted && cname_opt is .None {
+            return .None
+        }
+        let short = ic_short_name(cname_opt ?? "")
+        if delimited {
+            let clen = r.read_count(MAX_UNTRUSTED_COMPONENT_BYTES.to_u64())?
+            let raw = r.read_bytes(clen.to_u64())?
+            let cr = Reader.new(raw)
+            let _ = component_into_legacy(
+                maps, short, mut cr, src, dst, mut nbt, mut hide_flags, true, untrusted, next, state, reverse,
+            )?
+        } else {
+            let _ = component_into_legacy(
+                maps, short, mut r, src, dst, mut nbt, mut hide_flags, false, untrusted, next, state, reverse,
+            )?
+        }
+    }
+    for _ in 0..removed.to_u64() {
+        let cid = r.read_varint()?
+        if untrusted && maps.registry_name(REG_DATA_COMPONENT, src, cid) is .None {
+            return .None
+        }
+    }
+    if hide_flags != 0i32 {
+        nbt_comp_put(mut nbt, "HideFlags", NbtVal.Int(hide_flags))
+    }
+    push_bool(mut out, true)
+    push_varint(mut out, dst_item)
+    let c = if count > 127i32 { 127i8 } else { count.to_i8() }
+    push_i8(mut out, c)
+    if nbt.len() == 0u64 {
+        out.push_byte(0u8)
+    } else {
+        nbt_write(mut out, NbtVal.Comp(nbt), ver_has_nameless_nbt(dst))
+    }
+    .Some(())
+}
+
+// ---- Recipe book displays (`RecipeBookAdd`) ----
+
+fn translate_id_set_items(
+    maps: Mappings,
+    mut r: Reader,
+    mut out: std.bytes.Bytes,
+    src: u32,
+    dst: u32,
+) -> Option<()> {
+    let tag_or_len = r.read_varint()?
+    if tag_or_len == 0i32 {
+        push_varint(mut out, 0)
+        copy_str(mut r, mut out, 32767u64)?
+        return .Some(())
+    }
+    if tag_or_len < 0i32 {
+        return .None
+    }
+    let count = tag_or_len - 1i32
+    if count.to_u64() > 65536u64 {
+        return .None
+    }
+    let mapped: Vec<i32> = Vec.with_capacity(count.to_u64())
+    for _ in 0..count.to_u64() {
+        let id = r.read_varint()?
+        if maps.map_registry(REG_ITEM, src, dst, id) is .Some(m) {
+            mapped.push(m)
+        }
+    }
+    push_varint(mut out, mapped.len().to_i32() + 1i32)
+    for i in 0..mapped.len() {
+        push_varint(mut out, mapped[i])
+    }
+    .Some(())
+}
+
+fn translate_item_template_or_slot_reader(
+    maps: Mappings,
+    mut r: Reader,
+    mut out: std.bytes.Bytes,
+    src: u32,
+    dst: u32,
+) -> Option<()> {
+    translate_item_template_or_slot_stream(
+        maps, mut r, mut out, src, dst, src >= P_26_1, dst >= P_26_1, false, 0u64, ConfigState.new(), false,
+    )
+}
+
+fn translate_item_stack_display(
+    maps: Mappings,
+    data: [u8],
+    mut r: Reader,
+    mut out: std.bytes.Bytes,
+    src: u32,
+    dst: u32,
+) -> Option<()> {
+    let _ = data
+    translate_item_template_or_slot_reader(maps, mut r, mut out, src, dst)
+}
+
+fn translate_slot_display_tag(
+    maps: Mappings,
+    mut r: Reader,
+    mut out: std.bytes.Bytes,
+    src: u32,
+    dst: u32,
+    dst_ty: i32,
+) -> Option<()> {
+    let src_hs = src >= P_26_3
+    let dst_hs = dst >= P_26_3
+    if !src_hs && !dst_hs {
+        let tag = r.read_str(32767u64)?
+        push_varint(mut out, dst_ty)
+        push_str(mut out, tag)
+        return .Some(())
+    }
+    if src_hs && dst_hs {
+        push_varint(mut out, dst_ty)
+        return translate_id_set_items(maps, mut r, mut out, src, dst)
+    }
+    if !src_hs && dst_hs {
+        let tag = r.read_str(32767u64)?
+        push_varint(mut out, dst_ty)
+        push_varint(mut out, 0)
+        push_str(mut out, tag)
+        return .Some(())
+    }
+    // HolderSet<Item> (26.3+) -> bare TagKey (<= 26.2).
+    let tag_or_len = r.read_varint()?
+    if tag_or_len == 0i32 {
+        let tag = r.read_str(32767u64)?
+        if tag.is_empty() {
+            push_varint(mut out, 0)
+        } else {
+            push_varint(mut out, dst_ty)
+            push_str(mut out, tag)
+        }
+        return .Some(())
+    }
+    if tag_or_len < 0i32 {
+        return .None
+    }
+    let count = tag_or_len - 1i32
+    if count.to_u64() > 65536u64 {
+        return .None
+    }
+    let items: Vec<i32> = Vec.with_capacity(count.to_u64())
+    for _ in 0..count.to_u64() {
+        let id = r.read_varint()?
+        if maps.map_registry(REG_ITEM, src, dst, id) is .Some(m) {
+            items.push(m)
+        }
+    }
+    let comp_opt = maps.registry_id_by_name(REG_SLOT_DISPLAY, dst, "minecraft:composite")
+    let item_opt = maps.registry_id_by_name(REG_SLOT_DISPLAY, dst, "minecraft:item")
+    let .Some(comp_ty) = comp_opt else {
+        push_varint(mut out, 0)
+        return .Some(())
+    }
+    let .Some(item_ty) = item_opt else {
+        push_varint(mut out, 0)
+        return .Some(())
+    }
+    push_varint(mut out, comp_ty)
+    push_varint(mut out, items.len().to_i32())
+    for i in 0..items.len() {
+        push_varint(mut out, item_ty)
+        push_varint(mut out, items[i])
+    }
+    .Some(())
+}
+
+fn translate_trim_pattern_holder(
+    maps: Mappings,
+    mut r: Reader,
+    mut out: std.bytes.Bytes,
+    src: u32,
+    dst: u32,
+) -> Option<()> {
+    ic_translate_trim_pattern_holder(maps, mut r, mut out, src, dst, ConfigState.new(), false)
+}
+
+fn translate_slot_display(
+    maps: Mappings,
+    data: [u8],
+    mut r: Reader,
+    mut out: std.bytes.Bytes,
+    src: u32,
+    dst: u32,
+    depth: u64,
+) -> Option<()> {
+    if depth > 32u64 {
+        return .None
+    }
+    let ty = r.read_varint()?
+    let name = maps.registry_name(REG_SLOT_DISPLAY, src, ty) ?? ""
+    let short = std.text.strip_prefix(name, "minecraft:") catch { std.NotFound { .. } => name.clone() }
+    let mapped_opt = maps.map_registry(REG_SLOT_DISPLAY, src, dst, ty)
+    let dst_ty = if mapped_opt is .Some(m) { m } else { 0i32 }
+    if short == "empty" || short == "any_fuel" {
+        push_varint(mut out, dst_ty)
+        return .Some(())
+    }
+    if short == "item" {
+        let iid = r.read_varint()?
+        let mapped = maps.map_registry(REG_ITEM, src, dst, iid) ?? 1
+        let dst_item = if mapped < 1i32 { 1i32 } else { mapped }
+        push_varint(mut out, dst_ty)
+        push_varint(mut out, dst_item)
+        return .Some(())
+    }
+    if short == "item_stack" {
+        push_varint(mut out, dst_ty)
+        return translate_item_stack_display(maps, data, mut r, mut out, src, dst)
+    }
+    if short == "tag" {
+        return translate_slot_display_tag(maps, mut r, mut out, src, dst, dst_ty)
+    }
+    if short == "smithing_trim" {
+        let base = std.bytes.Bytes.with_capacity(32u64)
+        translate_slot_display(maps, data, mut r, mut base, src, dst, depth + 1u64)?
+        let mat = std.bytes.Bytes.with_capacity(32u64)
+        translate_slot_display(maps, data, mut r, mut mat, src, dst, depth + 1u64)?
+        if src <= P_1_21_4 {
+            let pat = std.bytes.Bytes.with_capacity(32u64)
+            translate_slot_display(maps, data, mut r, mut pat, src, dst, depth + 1u64)?
+            push_varint(mut out, dst_ty)
+            out.push_bytes(base.view_of())
+            out.push_bytes(mat.view_of())
+            if dst <= P_1_21_4 {
+                out.push_bytes(pat.view_of())
+            } else {
+                push_varint(mut out, 1)
+            }
+        } else {
+            let pat = std.bytes.Bytes.with_capacity(16u64)
+            translate_trim_pattern_holder(maps, mut r, mut pat, src, dst)?
+            push_varint(mut out, dst_ty)
+            out.push_bytes(base.view_of())
+            out.push_bytes(mat.view_of())
+            if dst <= P_1_21_4 {
+                push_varint(mut out, 0)
+            } else {
+                out.push_bytes(pat.view_of())
+            }
+        }
+        return .Some(())
+    }
+    if short == "with_remainder" {
+        push_varint(mut out, dst_ty)
+        translate_slot_display(maps, data, mut r, mut out, src, dst, depth + 1u64)?
+        translate_slot_display(maps, data, mut r, mut out, src, dst, depth + 1u64)?
+        return .Some(())
+    }
+    if short == "composite" {
+        let n = r.read_count(4096u64)?
+        push_varint(mut out, dst_ty)
+        push_varint(mut out, n)
+        for _ in 0..n.to_u64() {
+            translate_slot_display(maps, data, mut r, mut out, src, dst, depth + 1u64)?
+        }
+        return .Some(())
+    }
+    if short == "dyed" || short == "dyed_slot_demo" {
+        let a = std.bytes.Bytes.with_capacity(32u64)
+        translate_slot_display(maps, data, mut r, mut a, src, dst, depth + 1u64)?
+        let b = std.bytes.Bytes.with_capacity(32u64)
+        translate_slot_display(maps, data, mut r, mut b, src, dst, depth + 1u64)?
+        if mapped_opt is .Some(_) {
+            push_varint(mut out, dst_ty)
+            out.push_bytes(a.view_of())
+            out.push_bytes(b.view_of())
+        } else {
+            out.push_bytes(b.view_of())
+        }
+        return .Some(())
+    }
+    if short == "with_any_potion" {
+        let inner = std.bytes.Bytes.with_capacity(32u64)
+        translate_slot_display(maps, data, mut r, mut inner, src, dst, depth + 1u64)?
+        if mapped_opt is .Some(_) {
+            push_varint(mut out, dst_ty)
+            out.push_bytes(inner.view_of())
+        } else {
+            out.push_bytes(inner.view_of())
+        }
+        return .Some(())
+    }
+    if short == "only_with_component" {
+        let inner = std.bytes.Bytes.with_capacity(32u64)
+        translate_slot_display(maps, data, mut r, mut inner, src, dst, depth + 1u64)?
+        let cid = r.read_varint()?
+        let dcid_opt = maps.map_registry(REG_DATA_COMPONENT, src, dst, cid)
+        if mapped_opt is .Some(dt) {
+            if dcid_opt is .Some(dcid) {
+                push_varint(mut out, dt)
+                out.push_bytes(inner.view_of())
+                push_varint(mut out, dcid)
+            } else {
+                out.push_bytes(inner.view_of())
+            }
+        } else {
+            out.push_bytes(inner.view_of())
+        }
+        return .Some(())
+    }
+    push_varint(mut out, 0)
+    .Some(())
+}
+
+fn translate_recipe_display(
+    maps: Mappings,
+    data: [u8],
+    mut r: Reader,
+    mut out: std.bytes.Bytes,
+    src: u32,
+    dst: u32,
+) -> Option<()> {
+    let ty = r.read_varint()?
+    push_varint(mut out, ty)
+    if ty == 0i32 {
+        let n = r.read_count(4096u64)?
+        push_varint(mut out, n)
+        for _ in 0..n.to_u64() {
+            translate_slot_display(maps, data, mut r, mut out, src, dst, 0u64)?
+        }
+        translate_slot_display(maps, data, mut r, mut out, src, dst, 0u64)?
+        translate_slot_display(maps, data, mut r, mut out, src, dst, 0u64)?
+        return .Some(())
+    }
+    if ty == 1i32 {
+        push_varint(mut out, r.read_varint()?)
+        push_varint(mut out, r.read_varint()?)
+        let n = r.read_count(4096u64)?
+        push_varint(mut out, n)
+        for _ in 0..n.to_u64() {
+            translate_slot_display(maps, data, mut r, mut out, src, dst, 0u64)?
+        }
+        translate_slot_display(maps, data, mut r, mut out, src, dst, 0u64)?
+        translate_slot_display(maps, data, mut r, mut out, src, dst, 0u64)?
+        return .Some(())
+    }
+    if ty == 2i32 {
+        for _ in 0..4u64 {
+            translate_slot_display(maps, data, mut r, mut out, src, dst, 0u64)?
+        }
+        push_varint(mut out, r.read_varint()?)
+        copy_bytes(mut r, mut out, 4u64)?
+        return .Some(())
+    }
+    if ty == 3i32 {
+        for _ in 0..3u64 {
+            translate_slot_display(maps, data, mut r, mut out, src, dst, 0u64)?
+        }
+        return .Some(())
+    }
+    if ty == 4i32 {
+        for _ in 0..5u64 {
+            translate_slot_display(maps, data, mut r, mut out, src, dst, 0u64)?
+        }
+        return .Some(())
+    }
+    .Some(())
+}
+
+pub fn translate_recipe_book_add(
+    maps: Mappings,
+    body: [u8],
+    src: u32,
+    dst: u32,
+) -> Option<Vec<u8>> {
+    let r = Reader.new(body)
+    let out = std.bytes.Bytes.with_capacity(body.len() + 64u64)
+    let n = r.read_count(65536u64)?
+    push_varint(mut out, n)
+    for _ in 0..n.to_u64() {
+        push_varint(mut out, r.read_varint()?)
+        translate_recipe_display(maps, body, mut r, mut out, src, dst)?
+        push_varint(mut out, r.read_varint()?)
+        let cat = r.read_varint()?
+        let mapped_cat = if cat >= 0i32 && cat <= 12i32 { cat } else { 3i32 }
+        push_varint(mut out, mapped_cat)
+        let has_ing = r.read_bool()?
+        push_bool(mut out, has_ing)
+        if has_ing {
+            let ni = r.read_count(1024u64)?
+            push_varint(mut out, ni)
+            for _ in 0..ni.to_u64() {
+                translate_id_set_items(maps, mut r, mut out, src, dst)?
+            }
+        }
+        copy_bytes(mut r, mut out, 1u64)?
+    }
+    push_bool(mut out, r.read_bool()?)
+    .Some(finish(move out))
+}
+
+/// Translate `UpdateRecipes` (`declare_recipes`) across 763..779.
+pub fn translate_update_recipes(
+    maps: Mappings,
+    body: [u8],
+    src: u32,
+    dst: u32,
+) -> Option<Vec<u8>> {
+    let src_new = src >= P_1_21_2
+    let dst_new = dst >= P_1_21_2
+    let out = std.bytes.Bytes.with_capacity(body.len() + 64u64)
+    if src_new != dst_new {
+        if dst_new {
+            push_varint(mut out, 0)
+            push_varint(mut out, 0)
+        } else {
+            push_varint(mut out, 0)
+        }
+        return .Some(finish(move out))
+    }
+    if !src_new {
+        if src == dst {
+            let v: Vec<u8> = Vec.with_capacity(body.len())
+            v.push_bytes(body)
+            return .Some(v)
+        }
+        push_varint(mut out, 0)
+        return .Some(finish(move out))
+    }
+    let r = Reader.new(body)
+    // property_sets: Vec<(Identifier, Vec<VarInt item_id>)>
+    let n_sets = r.read_count(65536u64)?
+    push_varint(mut out, n_sets)
+    for _ in 0..n_sets.to_u64() {
+        copy_str(mut r, mut out, 32767u64)?
+        let ni = r.read_count(65536u64)?
+        let mapped: Vec<i32> = Vec.with_capacity(ni.to_u64())
+        for _ in 0..ni.to_u64() {
+            let iid = r.read_varint()?
+            if maps.map_registry(REG_ITEM, src, dst, iid) is .Some(m) {
+                mapped.push(m)
+            }
+        }
+        push_varint(mut out, mapped.len().to_i32())
+        for i in 0..mapped.len() {
+            push_varint(mut out, mapped[i])
+        }
+    }
+    // stonecutter_recipes: Vec<(IDSet<Item>, SlotDisplay)>
+    let n_sc = r.read_count(65536u64)?
+    push_varint(mut out, n_sc)
+    for _ in 0..n_sc.to_u64() {
+        translate_id_set_items(maps, mut r, mut out, src, dst)?
+        translate_slot_display(maps, body, mut r, mut out, src, dst, 0u64)?
+    }
+    .Some(finish(move out))
+}
+
+/// Translate `PlaceGhostRecipe` across 763..779.
+pub fn translate_place_ghost_recipe(
+    maps: Mappings,
+    body: [u8],
+    src: u32,
+    dst: u32,
+) -> Option<Vec<u8>> {
+    let src_new = src >= P_1_21_2
+    let dst_new = dst >= P_1_21_2
+    if src_new != dst_new {
+        return .Some([])
+    }
+    if !src_new {
+        let v: Vec<u8> = Vec.with_capacity(body.len())
+        v.push_bytes(body)
+        return .Some(v)
+    }
+    let r = Reader.new(body)
+    let out = std.bytes.Bytes.with_capacity(body.len() + 32u64)
+    push_varint(mut out, r.read_varint()?)
+    translate_recipe_display(maps, body, mut r, mut out, src, dst)?
+    .Some(finish(move out))
+}
+
+/// Translate `UpdateAdvancements` across 763..779 (handles 26.3+ relocated x/y coords
+/// and 26.1+ `ItemStackTemplate` icons).
+pub fn translate_update_advancements(
+    maps: Mappings,
+    body: [u8],
+    src: u32,
+    dst: u32,
+) -> Option<Vec<u8>> {
+    let r = Reader.new(body)
+    let out = std.bytes.Bytes.with_capacity(body.len() + 64u64)
+    push_bool(mut out, r.read_bool()?) // reset
+    let n_added = r.read_count(4096u64)?
+    push_varint(mut out, n_added)
+    for _ in 0..n_added.to_u64() {
+        copy_str(mut r, mut out, 32767u64)? // advancement id
+        let has_parent = r.read_bool()?
+        push_bool(mut out, has_parent)
+        if has_parent {
+            copy_str(mut r, mut out, 32767u64)?
+        }
+        let has_display = r.read_bool()?
+        let disp_buf = std.bytes.Bytes.with_capacity(128u64)
+        let disp_x = 0.0f32
+        let disp_y = 0.0f32
+        if has_display {
+            copy_text_nbt(mut r, mut disp_buf, src, dst)?
+            copy_text_nbt(mut r, mut disp_buf, src, dst)?
+            translate_item_template_or_slot_reader(maps, mut r, mut disp_buf, src, dst)?
+            push_varint(mut disp_buf, r.read_varint()?) // frame_type
+            let flags = r.read_i32()?
+            push_i32(mut disp_buf, flags)
+            if (flags & 0x01i32) != 0i32 {
+                copy_str(mut r, mut disp_buf, 32767u64)?
+            }
+            if src < P_26_3 {
+                disp_x = r.read_f32()?
+                disp_y = r.read_f32()?
+            }
+        }
+        // 1.20.1 (763) carries a criteria map before requirements.
+        if src == P_1_20 {
+            let n_crit = r.read_count(4096u64)?
+            for _ in 0..n_crit.to_u64() {
+                let _ = r.read_str(32767u64)?
+            }
+        }
+        let req_buf = std.bytes.Bytes.with_capacity(64u64)
+        let nr = r.read_count(4096u64)?
+        let criteria: Vec<str> = []
+        let seen: Set<str> = Set.new()
+        push_varint(mut req_buf, nr)
+        for _ in 0..nr.to_u64() {
+            let nc = r.read_count(4096u64)?
+            push_varint(mut req_buf, nc)
+            for _ in 0..nc.to_u64() {
+                let crit = r.read_str(32767u64)?
+                if dst == P_1_20 && seen.insert(crit.clone()) {
+                    criteria.push(crit.clone())
+                }
+                push_str(mut req_buf, crit)
+            }
+        }
+        let sends_telemetry = if src >= P_1_20 { r.read_bool()? } else { false }
+        if dst >= P_1_20 {
+            push_bool(mut req_buf, sends_telemetry)
+        }
+        if src >= P_26_3 {
+            disp_x = r.read_f32()?
+            disp_y = r.read_f32()?
+        }
+        push_bool(mut out, has_display)
+        if has_display {
+            out.push_bytes(disp_buf.view_of())
+            if dst < P_26_3 {
+                push_f32(mut out, disp_x)
+                push_f32(mut out, disp_y)
+            }
+        }
+        if dst == P_1_20 {
+            push_varint(mut out, criteria.len().to_i32())
+            for i in 0..criteria.len() {
+                push_str(mut out, criteria[i])
+            }
+        }
+        out.push_bytes(req_buf.view_of())
+        if dst >= P_26_3 {
+            push_f32(mut out, disp_x)
+            push_f32(mut out, disp_y)
+        }
+    }
+    // Removed identifiers
+    let n_rem = r.read_count(4096u64)?
+    push_varint(mut out, n_rem)
+    for _ in 0..n_rem.to_u64() {
+        copy_str(mut r, mut out, 32767u64)?
+    }
+    // Progress map
+    let n_prog = r.read_count(4096u64)?
+    push_varint(mut out, n_prog)
+    for _ in 0..n_prog.to_u64() {
+        copy_str(mut r, mut out, 32767u64)?
+        let n_crit = r.read_count(4096u64)?
+        push_varint(mut out, n_crit)
+        for _ in 0..n_crit.to_u64() {
+            copy_str(mut r, mut out, 32767u64)?
+            let done = r.read_bool()?
+            push_bool(mut out, done)
+            if done {
+                copy_bytes(mut r, mut out, 8u64)?
+            }
+        }
+    }
+    let show = if src >= P_1_21_5 { r.read_bool()? } else { true }
+    if dst >= P_1_21_5 {
+        push_bool(mut out, show)
+    }
+    .Some(finish(move out))
+}
+
+// ---- Hashed slots (1.21.5+ ContainerClick) ----
+
+fn hashed_slot_len(data: [u8]) -> Option<u64> {
+    let r = Reader.new(data)
+    let present = r.read_bool()?
+    if !present { return .Some(1u64) }
+    let _ = r.read_varint()?
+    let _ = r.read_varint()?
+    let added = r.read_count(512u64)?
+    for _ in 0..added.to_u64() {
+        let _ = r.read_varint()?
+        let _ = r.read_i32()?
+    }
+    let removed = r.read_count(512u64)?
+    for _ in 0..removed.to_u64() { let _ = r.read_varint()? }
+    .Some(Reader.offset(r))
+}
+
+pub fn translate_hashed_slot_body(
+    maps: Mappings,
+    body: [u8],
+    src: u32,
+    dst: u32,
+) -> Option<(Vec<u8>, u64)> {
+    let consumed = hashed_slot_len(body)?
+    let r = Reader.new(body)
+    let out = std.bytes.Bytes.with_capacity(64u64)
+    let present = r.read_bool()?
+    push_bool(mut out, present)
+    if !present {
+        return .Some((finish(move out), consumed))
+    }
+    let src_item = r.read_varint()?
+    let dst_item = maps.map_registry(REG_ITEM, src, dst, src_item) ?? 1
+    let count = r.read_varint()?
+    push_varint(mut out, dst_item)
+    push_varint(mut out, count)
+    let added = r.read_count(512u64)?
+    let added_out: Vec<(i32, i32)> = Vec.with_capacity(added.to_u64())
+    for _ in 0..added.to_u64() {
+        let cid = r.read_varint()?
+        let hash = r.read_i32()?
+        if maps.map_registry(REG_DATA_COMPONENT, src, dst, cid) is .Some(mcid) {
+            added_out.push((mcid, hash))
+        }
+    }
+    push_varint(mut out, added_out.len().to_i32())
+    for i in 0..added_out.len() {
+        push_varint(mut out, added_out[i].0)
+        push_i32(mut out, added_out[i].1)
+    }
+    let removed = r.read_count(512u64)?
+    let rem_out: Vec<i32> = Vec.with_capacity(removed.to_u64())
+    for _ in 0..removed.to_u64() {
+        let cid = r.read_varint()?
+        if maps.map_registry(REG_DATA_COMPONENT, src, dst, cid) is .Some(mcid) {
+            rem_out.push(mcid)
+        }
+    }
+    push_varint(mut out, rem_out.len().to_i32())
+    for i in 0..rem_out.len() { push_varint(mut out, rem_out[i]) }
+    .Some((finish(move out), consumed))
+}
+
+pub fn translate_hashed_to_slot_body(
+    maps: Mappings,
+    body: [u8],
+    src: u32,
+    dst: u32,
+) -> Option<(Vec<u8>, u64)> {
+    let consumed = hashed_slot_len(body)?
+    let r = Reader.new(body)
+    let out = std.bytes.Bytes.with_capacity(64u64)
+    let present = r.read_bool()?
+    if !present {
+        if ver_has_data_components(dst) {
+            push_varint(mut out, 0)
+        } else {
+            push_bool(mut out, false)
+        }
+        return .Some((finish(move out), consumed))
+    }
+    let src_item = r.read_varint()?
+    let dst_item = maps.map_registry(REG_ITEM, src, dst, src_item) ?? 1
+    let count = r.read_varint()?
+    let added = r.read_count(512u64)?
+    for _ in 0..added.to_u64() {
+        let _ = r.read_varint()?
+        let _ = r.read_i32()?
+    }
+    let removed = r.read_count(512u64)?
+    let rem_out: Vec<i32> = Vec.with_capacity(removed.to_u64())
+    for _ in 0..removed.to_u64() {
+        let cid = r.read_varint()?
+        if maps.map_registry(REG_DATA_COMPONENT, src, dst, cid) is .Some(mcid) {
+            rem_out.push(mcid)
+        }
+    }
+    if ver_has_data_components(dst) {
+        push_varint(mut out, count)
+        push_varint(mut out, dst_item)
+        push_varint(mut out, 0)
+        push_varint(mut out, rem_out.len().to_i32())
+        for i in 0..rem_out.len() { push_varint(mut out, rem_out[i]) }
+    } else {
+        push_bool(mut out, true)
+        push_varint(mut out, dst_item)
+        let c = if count < 1i32 { 1i32 } else if count > 127i32 { 127i32 } else { count }
+        push_i8(mut out, c.to_i8())
+        out.push_byte(0u8)
+    }
+    .Some((finish(move out), consumed))
+}
+
+pub fn translate_slot_to_hashed_body(
+    maps: Mappings,
+    body: [u8],
+    src: u32,
+    dst: u32,
+) -> Option<(Vec<u8>, u64)> {
+    translate_slot_to_hashed_body_with_cfg(maps, body, src, dst, ConfigState.new(), false)
+}
+
+pub fn translate_slot_to_hashed_body_with_cfg(
+    maps: Mappings,
+    body: [u8],
+    src: u32,
+    dst: u32,
+    state: ConfigState,
+    reverse: bool,
+) -> Option<(Vec<u8>, u64)> {
+    let out = std.bytes.Bytes.with_capacity(64u64)
+    if !ver_has_data_components(src) {
+        let r = Reader.new(body)
+        let present = r.read_bool()?
+        if !present {
+            push_bool(mut out, false)
+            return .Some((finish(move out), 1u64))
+        }
+        let src_item = r.read_varint()?
+        let dst_item = maps.map_registry(REG_ITEM, src, dst, src_item) ?? 1
+        let count = r.read_i8()?.to_i32()
+        let count_c = if count < 1i32 { 1i32 } else if count > 127i32 { 127i32 } else { count }
+        let nbt = nbt_read(mut r, ver_has_nameless_nbt(src))?
+        let consumed = Reader.offset(r)
+        let comps = legacy_nbt_to_component_entries(maps, nbt, src, dst)
+        push_bool(mut out, true)
+        push_varint(mut out, dst_item)
+        push_varint(mut out, count_c)
+        push_varint(mut out, comps.len().to_i32())
+        for i in 0..comps.len() {
+            let short = comp_short_name(maps, dst, comps[i].0)
+            let hash = hash_wire_component(maps, short, comps[i].1.view_of(), dst) ?? 0i32
+            push_varint(mut out, comps[i].0)
+            push_i32(mut out, hash)
+        }
+        push_varint(mut out, 0)
+        return .Some((finish(move out), consumed))
+    }
+    let r = Reader.new(body)
+    let count = r.read_varint()?
+    if count <= 0i32 {
+        push_bool(mut out, false)
+        return .Some((finish(move out), Reader.offset(r)))
+    }
+    let src_item = r.read_varint()?
+    let dst_item = maps.map_registry(REG_ITEM, src, dst, src_item) ?? 1
+    let added = r.read_count(512u64)?
+    let removed = r.read_count(512u64)?
+    let added_out: Vec<(i32, i32)> = Vec.with_capacity(added.to_u64())
+    for _ in 0..added.to_u64() {
+        let cid = r.read_varint()?
+        let short = comp_short_name(maps, src, cid)
+        let mapped_opt = maps.map_registry(REG_DATA_COMPONENT, src, dst, cid)
+        let comp_buf = std.bytes.Bytes.with_capacity(if mapped_opt is .Some(_) { 32u64 } else { 0u64 })
+        let dropped = ic_translate_single_component(
+            maps, short, mut r, mut comp_buf, src, dst, false, 1u64, state, reverse,
+        )?
+        if !dropped {
+            if mapped_opt is .Some(mcid) {
+                let dst_short = comp_short_name(maps, dst, mcid)
+                let hash = hash_wire_component(maps, dst_short, comp_buf.view_of(), dst) ?? 0i32
+                added_out.push((mcid, hash))
+            }
+        }
+    }
+    let rem_out: Vec<i32> = Vec.with_capacity(removed.to_u64())
+    for _ in 0..removed.to_u64() {
+        let cid = r.read_varint()?
+        if maps.map_registry(REG_DATA_COMPONENT, src, dst, cid) is .Some(mcid) {
+            rem_out.push(mcid)
+        }
+    }
+    let consumed = Reader.offset(r)
+    push_bool(mut out, true)
+    push_varint(mut out, dst_item)
+    push_varint(mut out, count)
+    push_varint(mut out, added_out.len().to_i32())
+    for i in 0..added_out.len() {
+        push_varint(mut out, added_out[i].0)
+        push_i32(mut out, added_out[i].1)
+    }
+    push_varint(mut out, rem_out.len().to_i32())
+    for i in 0..rem_out.len() { push_varint(mut out, rem_out[i]) }
+    .Some((finish(move out), consumed))
+}
+
+/// Translate `ContainerSetSlot`-style body: container id (`i8` <= 1.21.1, `VarInt` 1.21.2+),
+/// state id, slot i16, slot.
+pub fn translate_container_set_slot(
+    maps: Mappings,
+    body: [u8],
+    src: u32,
+    dst: u32,
+) -> Option<Vec<u8>> {
+    translate_container_set_slot_with_cfg(maps, body, src, dst, ConfigState.new())
+}
+
+pub fn translate_container_set_slot_with_cfg(
+    maps: Mappings,
+    body: [u8],
+    src: u32,
+    dst: u32,
+    state: ConfigState,
+) -> Option<Vec<u8>> {
+    let r = Reader.new(body)
+    let out = std.bytes.Bytes.with_capacity(body.len() + 32u64)
+    let cid = if src >= P_1_21_2 { r.read_varint()? } else { r.read_i8()?.to_i32() }
+    if dst >= P_1_21_2 { push_varint(mut out, cid) } else { push_i8(mut out, cid.to_i8()) }
+    push_varint(mut out, r.read_varint()?)
+    copy_bytes(mut r, mut out, 2u64)?
+    translate_slot_stream_with_cfg(maps, mut r, mut out, src, dst, false, 0u64, state, false)?
+    .Some(finish(move out))
+}
+
+/// Translate `ContainerSetContent`-style body: container id (`u8` <= 1.21.1, `VarInt` 1.21.2+),
+/// state id, items[], carried slot.
+pub fn translate_container_set_content(
+    maps: Mappings,
+    body: [u8],
+    src: u32,
+    dst: u32,
+) -> Option<Vec<u8>> {
+    translate_container_set_content_with_cfg(maps, body, src, dst, ConfigState.new())
+}
+
+pub fn translate_container_set_content_with_cfg(
+    maps: Mappings,
+    body: [u8],
+    src: u32,
+    dst: u32,
+    state: ConfigState,
+) -> Option<Vec<u8>> {
+    let r = Reader.new(body)
+    let out = std.bytes.Bytes.with_capacity(body.len() + 64u64)
+    let cid = if src >= P_1_21_2 { r.read_varint()? } else { r.read_u8()?.to_i32() }
+    if dst >= P_1_21_2 { push_varint(mut out, cid) } else { out.push_byte(cid.to_u8()) }
+    push_varint(mut out, r.read_varint()?)
+    let n = r.read_count(4096u64)?
+    push_varint(mut out, n)
+    for _ in 0..n.to_u64() {
+        translate_slot_stream_with_cfg(maps, mut r, mut out, src, dst, false, 0u64, state, false)?
+    }
+    translate_slot_stream_with_cfg(maps, mut r, mut out, src, dst, false, 0u64, state, false)?
+    .Some(finish(move out))
+}
+
+/// Returns the exact byte length of one source-version Slot at `data[0..]`.
+pub fn slot_wire_len(maps: Mappings, data: [u8], src: u32) -> Option<u64> {
+    let r = Reader.new(data)
+    let sink = std.bytes.Bytes.with_capacity(0u64)
+    translate_slot_stream_with_cfg(maps, mut r, mut sink, src, src, false, 0u64, ConfigState.new(), false)?
+    .Some(Reader.offset(r))
+}

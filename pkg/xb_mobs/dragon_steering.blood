@@ -1,0 +1,155 @@
+/// Pure dragon flight integrator for one tick.
+///
+/// The caller owns the dragon's hot row, target vector and phase state; this
+/// function reads the current position and motion from the hot SoA row, applies
+/// the phase's flight/turn response, integrates the step, and writes back the
+/// new position, velocity, yaw, actual movement delta and grounded flag. The
+/// updated yaw acceleration is returned so the caller can store it without a
+/// second state copy.
+namespace xb_mobs
+
+/// Flight speed ceiling used to clamp the vertical steering term.
+priv fn dragon_steer_fly_speed(phase: u8) -> f32 {
+    match phase {
+        3u8 => 1.5f32
+        10u8 => 1.0f32
+        8u8 => 3.0f32
+        9u8 => 3.0f32
+        _ => 0.6f32
+    }
+}
+
+/// Phase turn response for the dragon's current horizontal speed.
+priv fn dragon_steer_turn_speed(phase: u8, horizontal_speed: f32) -> f32 {
+    let rot_speed = horizontal_speed + 1.0f32
+    let dist = std.f32.min(rot_speed, 40.0f32)
+    if phase == 3u8 {
+        dist / rot_speed
+    } else {
+        0.7f32 / dist / rot_speed
+    }
+}
+
+/// Integrates one dragon flight tick at hot row `row`.
+///
+/// Sitting phases (landing/flaming/scanning/attacking/hover) hold position and
+/// clear momentum. A non-sitting dragon without a target also holds position
+/// and leaves its velocity untouched, reporting zero movement. Otherwise the
+/// target acceleration, facing, turn clamp, velocity drag, residual momentum
+/// and wall damping follow the reference behavior exactly, and the hot delta
+/// columns receive the actual position change of this tick.
+///
+/// Returns the next `state.yaw_accel` value.
+pub fn dragon_steer(mut mobs: MobWorld, row: u64, state: DragonState, phase: u8) -> f32 {
+    let prior_yaw_accel = state.yaw_accel
+    if row >= mobs.hot.len() {
+        return prior_yaw_accel
+    }
+    let active_phase = if phase <= 10u8 { phase } else { 0u8 }
+    let v = mobs.hot.view_of_mut()
+    let x = v.x[row]
+    let y = v.y[row]
+    let z = v.z[row]
+    let vx = v.vx[row]
+    let vy = v.vy[row]
+    let vz = v.vz[row]
+    let yaw = v.yaw[row]
+
+    if dragon_sitting(active_phase) {
+        if vx != 0.0 || vy != 0.0 || vz != 0.0 {
+            v.vx[row] = 0.0
+            v.vy[row] = 0.0
+            v.vz[row] = 0.0
+        }
+        v.last_dx[row] = 0.0
+        v.last_dy[row] = 0.0
+        v.last_dz[row] = 0.0
+        v.on_ground[row] = false
+        return prior_yaw_accel
+    }
+
+    if !state.has_target {
+        v.last_dx[row] = 0.0
+        v.last_dy[row] = 0.0
+        v.last_dz[row] = 0.0
+        v.on_ground[row] = false
+        return prior_yaw_accel
+    }
+
+    let horizontal_speed = (vx * vx + vz * vz).sqrt().to_f32()
+    let fly_speed = dragon_steer_fly_speed(active_phase).to_f64()
+    let turn_speed = dragon_steer_turn_speed(active_phase, horizontal_speed)
+
+    let xdd = state.tx - x
+    let ydd0 = state.ty - y
+    let zdd = state.tz - z
+    let dist_to_target = xdd * xdd + ydd0 * ydd0 + zdd * zdd
+    let horizontal_dist = (xdd * xdd + zdd * zdd).sqrt()
+    let ydd = ydd0
+    if horizontal_dist > 0.0 {
+        ydd = xb_math.clamp_f64(ydd0 / horizontal_dist, 0.0 - fly_speed, fly_speed)
+    }
+
+    let vel_y = vy + ydd * 0.01
+    let vel_x = vx
+    let vel_z = vz
+    let y_rot = xb_ai.wrap_degrees(yaw)
+
+    let aim = xb_math.Vec3.normalize(xb_math.Vec3.new(xdd, ydd0, zdd))
+    let rot = y_rot * xb_math.DEG_TO_RAD
+    let dir_sin = xb_math.sin(rot.to_f64()).to_f64()
+    let dir_cos = xb_math.cos(rot.to_f64()).to_f64()
+    let dir = xb_math.Vec3.normalize(xb_math.Vec3.new(dir_sin, vel_y, 0.0 - dir_cos))
+    let facing_dot = dir.x * aim.x + dir.y * aim.y + dir.z * aim.z
+    let dot = std.f32.max((facing_dot.to_f32() + 0.5f32) / 1.5f32, 0.0f32)
+
+    let y_rot_a = prior_yaw_accel
+    if xdd.abs() > 9.999999747378752e-6 || zdd.abs() > 9.999999747378752e-6 {
+        let raw_yaw = 180.0f32
+            - xb_ai.atan2(xdd, zdd).to_f32() * xb_math.RAD_TO_DEG
+            - y_rot
+        let y_rot_d = xb_math.clamp_f32(
+            xb_ai.wrap_degrees(raw_yaw),
+            0.0f32 - 50.0f32,
+            50.0f32,
+        )
+        y_rot_a *= 0.8f32
+        y_rot_a += y_rot_d * turn_speed
+        y_rot += y_rot_a * 0.1f32
+    }
+
+    let span = (2.0 / (dist_to_target + 1.0)).to_f32()
+    let amount = 0.06f32 * (dot * span + (1.0f32 - span))
+    let move_rot = y_rot * xb_math.DEG_TO_RAD
+    let move_sin = xb_math.sin(move_rot.to_f64()).to_f64()
+    let move_cos = xb_math.cos(move_rot.to_f64()).to_f64()
+    vel_x += amount.to_f64() * move_sin
+    vel_z += (0.0 - amount.to_f64()) * move_cos
+
+    let scale = if state.in_wall { 0.8 } else { 1.0 }
+    let next_x = x + vel_x * scale
+    let next_y = y + vel_y * scale
+    let next_z = z + vel_z * scale
+
+    let actual = xb_math.Vec3.normalize(xb_math.Vec3.new(vel_x, vel_y, vel_z))
+    let slide = 0.8
+        + 0.15
+            * (actual.x * dir.x + actual.y * dir.y + actual.z * dir.z + 1.0)
+            / 2.0
+    let next_vx = vel_x * slide
+    let next_vy = vel_y * 0.91
+    let next_vz = vel_z * slide
+
+    v.x[row] = next_x
+    v.y[row] = next_y
+    v.z[row] = next_z
+    v.vx[row] = next_vx
+    v.vy[row] = next_vy
+    v.vz[row] = next_vz
+    v.yaw[row] = y_rot
+    v.last_dx[row] = next_x - x
+    v.last_dy[row] = next_y - y
+    v.last_dz[row] = next_z - z
+    v.on_ground[row] = false
+    y_rot_a
+}

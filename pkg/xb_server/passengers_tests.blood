@@ -1,0 +1,332 @@
+/// Deterministic passenger wire lifecycle tests for two simultaneous observers,
+/// logout/reconnect ordering, private rider non-disclosure, and boat buoyancy ratio.
+namespace xb_server
+
+priv fn px_bundles_balanced(frames: [Vec<u8>]) -> bool fails { xb_proto.ProtoError } {
+    let open = false
+    for i in 0..frames.len() {
+        let (pid, _) = read_pkt_id(frames[i].view_of())?
+        if pid == xb_proto.PLAY_CB_BUNDLE_DELIMITER {
+            open = !open
+        }
+    }
+    !open
+}
+
+priv fn px_count_set_pax(frames: [Vec<u8>], vehicle_eid: i32) -> u64 fails { xb_proto.ProtoError } {
+    let count: u64 = 0u64
+    for i in 0..frames.len() {
+        let (pid, r) = read_pkt_id(frames[i].view_of())?
+        if pid == xb_proto.PLAY_CB_SET_PASSENGERS {
+            let sp = xb_proto.SetPassengers.decode(mut r)?
+            if sp.vehicle_id == vehicle_eid {
+                count += 1u64
+            }
+        }
+    }
+    count
+}
+
+priv fn px_last_set_pax(frames: [Vec<u8>], vehicle_eid: i32) -> Option<Vec<i32>> fails { xb_proto.ProtoError } {
+    let out: Option<Vec<i32>> = .None
+    for i in 0..frames.len() {
+        let (pid, r) = read_pkt_id(frames[i].view_of())?
+        if pid == xb_proto.PLAY_CB_SET_PASSENGERS {
+            let sp = xb_proto.SetPassengers.decode(mut r)?
+            if sp.vehicle_id == vehicle_eid {
+                out = .Some(move sp.passenger_ids)
+            }
+        }
+    }
+    out
+}
+
+priv fn px_first_set_pax_idx(frames: [Vec<u8>], vehicle_eid: i32) -> Option<u64> fails { xb_proto.ProtoError } {
+    for i in 0..frames.len() {
+        let (pid, r) = read_pkt_id(frames[i].view_of())?
+        if pid == xb_proto.PLAY_CB_SET_PASSENGERS {
+            let sp = xb_proto.SetPassengers.decode(mut r)?
+            if sp.vehicle_id == vehicle_eid {
+                return .Some(i)
+            }
+        }
+    }
+    .None
+}
+
+priv fn px_first_empty_set_pax_idx(frames: [Vec<u8>], vehicle_eid: i32) -> Option<u64> fails { xb_proto.ProtoError } {
+    for i in 0..frames.len() {
+        let (pid, r) = read_pkt_id(frames[i].view_of())?
+        if pid == xb_proto.PLAY_CB_SET_PASSENGERS {
+            let sp = xb_proto.SetPassengers.decode(mut r)?
+            if sp.vehicle_id == vehicle_eid && sp.passenger_ids.is_empty() {
+                return .Some(i)
+            }
+        }
+    }
+    .None
+}
+
+priv fn px_first_add_idx(frames: [Vec<u8>], want_eid: i32) -> Option<u64> fails { xb_proto.ProtoError } {
+    for i in 0..frames.len() {
+        let (pid, r) = read_pkt_id(frames[i].view_of())?
+        if pid == xb_proto.PLAY_CB_ADD_ENTITY {
+            let add = xb_proto.AddEntity.decode(mut r)?
+            if add.id == want_eid {
+                return .Some(i)
+            }
+        }
+    }
+    .None
+}
+
+priv fn px_first_remove_idx(frames: [Vec<u8>], want_eid: i32) -> Option<u64> fails { xb_proto.ProtoError } {
+    for i in 0..frames.len() {
+        let (pid, r) = read_pkt_id(frames[i].view_of())?
+        if pid == xb_proto.PLAY_CB_REMOVE_ENTITIES {
+            let rem = xb_proto.RemoveEntities.decode(mut r)?
+            for j in 0..rem.entity_ids.len() {
+                if rem.entity_ids[j] == want_eid {
+                    return .Some(i)
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn px_mark_chunk_sent(mut srv: ServerState, conn_raw: u64, cx: i32, cz: i32) {
+    let key = xb_math.ChunkPos.new(cx, cz).pack_long()
+    srv.streamer.restore_loaded_keys(conn_raw, [key])
+}
+
+priv fn px_set_pos(mut srv: ServerState, conn_raw: u64, x: f64, y: f64, z: f64) {
+    if srv.sessions.remove(conn_raw) is .Some(ps) {
+        ps.x = x
+        ps.y = y
+        ps.z = z
+        srv.sessions.insert(conn_raw, move ps)
+    }
+}
+
+priv fn px_set_op_level(mut srv: ServerState, conn_raw: u64, op: u8) needs { std.sys.Fs } {
+    let (uuid, name) = match srv.sessions.get_view(conn_raw) {
+        .Some(s) => (s.uuid.to_dashed_str(), s.name.clone()),
+        .None => return,
+    }
+    if srv.sessions.remove(conn_raw) is .Some(ps) {
+        ps.op_level = op
+        srv.sessions.insert(conn_raw, move ps)
+    }
+    let _ = access_op_remove(mut srv, uuid, name)
+    if op > 0u8 {
+        assert access_op_add(mut srv, uuid, name, op)
+    }
+}
+
+test "two simultaneous observers see clear before remove on minecart logout and clean add before passengers on reconnect" {
+    let cfg = ServerConfig.default()
+    cfg.compression_threshold = -1
+    cfg.view_distance = 6u8
+    cfg.work_dir = "/px_pass_reconnect"
+    let srv = ServerState.minimal(move cfg)
+    srv.stage7.gamerules.do_mob_spawning = false
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    let err_seen = false
+    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs, xb_plugins.HotLoader.Noop, xb_net.NetTransport.Loopback(hub_lay) } {
+      try {
+        let rider = join_offline_player(mut srv, hub, "PxRider")
+        let watch_a = join_offline_player(mut srv, hub, "PxWatchA")
+        let watch_b = join_offline_player(mut srv, hub, "PxWatchB")
+        let rider_eid = match srv.sessions.get_view(rider.raw) { .Some(s) => s.entity_id, .None => 0i32 }
+        px_set_pos(mut srv, rider.raw, 0.5, 64.0, 2.5)
+        px_set_pos(mut srv, watch_a.raw, 0.5, 64.0, 4.5)
+        px_set_pos(mut srv, watch_b.raw, 0.5, 64.0, 6.5)
+        px_mark_chunk_sent(mut srv, rider.raw, 0, 0)
+        px_mark_chunk_sent(mut srv, watch_a.raw, 0, 0)
+        px_mark_chunk_sent(mut srv, watch_b.raw, 0, 0)
+
+        let cart_u = srv.stage8.mobs.spawn_mob(.Minecart, 0.5, 64.0, 0.5)
+        let cart_eid = cart_u.cast_signed()
+        srv.stage8.vehicle_kinds.insert(cart_u, "minecraft:minecart")
+        srv.stage8.vehicle_state.insert(cart_u, s8_veh_default_state(.Minecart))
+        tr_reconcile_all_now(mut srv)
+        let _ = drain_s2c(hub, rider)
+        let _ = drain_s2c(hub, watch_a)
+        let _ = drain_s2c(hub, watch_b)
+
+        // Mount notifies rider and both observers simultaneously.
+        assert s8_mount_entity(mut srv, rider_eid, cart_eid)
+        let r_mount = drain_s2c(hub, rider)
+        let a_mount = drain_s2c(hub, watch_a)
+        let b_mount = drain_s2c(hub, watch_b)
+        assert px_last_set_pax(r_mount.view_of(), cart_eid)? == .Some([rider_eid])
+        assert px_last_set_pax(a_mount.view_of(), cart_eid)? == .Some([rider_eid])
+        assert px_last_set_pax(b_mount.view_of(), cart_eid)? == .Some([rider_eid])
+
+        // Solo logout caches RootVehicle, emits SetPassengers([]) strictly before RemoveEntities,
+        // and unloads the minecart cleanly for both observers.
+        remove_session(mut srv, rider.raw)
+        assert srv.stage8.root_vehicle_cache.contains(rider_eid)
+        assert !srv.stage8.mobs.contains(cart_u)
+        assert !srv.stage8.rider_vehicle.contains(rider_eid)
+        assert !srv.stage8.vehicle_passengers.contains(cart_u)
+        let a_out = drain_s2c(hub, watch_a)
+        let b_out = drain_s2c(hub, watch_b)
+        let a_clr = px_first_empty_set_pax_idx(a_out.view_of(), cart_eid)? ?? 999u64
+        let a_rm_cart = px_first_remove_idx(a_out.view_of(), cart_eid)? ?? 999u64
+        let a_rm_rider = px_first_remove_idx(a_out.view_of(), rider_eid)? ?? 999u64
+        assert a_clr < a_rm_cart && a_rm_rider < a_out.len()
+        let b_clr = px_first_empty_set_pax_idx(b_out.view_of(), cart_eid)? ?? 999u64
+        let b_rm_cart = px_first_remove_idx(b_out.view_of(), cart_eid)? ?? 999u64
+        let b_rm_rider = px_first_remove_idx(b_out.view_of(), rider_eid)? ?? 999u64
+        assert b_clr < b_rm_cart && b_rm_rider < b_out.len()
+
+        // Reconnect spawns a fresh minecart id and pairs AddEntity strictly before SetPassengers.
+        let rider2 = join_offline_player(mut srv, hub, "PxRider")
+        let rider2_eid = match srv.sessions.get_view(rider2.raw) { .Some(s) => s.entity_id, .None => 0i32 }
+        px_set_pos(mut srv, rider2.raw, 0.5, 64.0, 2.5)
+        px_mark_chunk_sent(mut srv, rider2.raw, 0, 0)
+        let _ = drain_s2c(hub, rider2)
+        let _ = drain_s2c(hub, watch_a)
+        let _ = drain_s2c(hub, watch_b)
+
+        let cart2_u = srv.stage8.mobs.spawn_mob(.Minecart, 0.5, 64.0, 0.5)
+        let cart2_eid = cart2_u.cast_signed()
+        assert cart2_eid != cart_eid
+        srv.stage8.vehicle_kinds.insert(cart2_u, "minecraft:minecart")
+        srv.stage8.vehicle_state.insert(cart2_u, s8_veh_default_state(.Minecart))
+        srv.stage8.pending_root_mount.insert(rider2_eid, (cart2_eid, cart2_eid))
+        s8_finish_pending_root_mount(mut srv, rider2.raw, rider2_eid)
+        tr_reconcile_all_now(mut srv)
+
+        let r2_in = drain_s2c(hub, rider2)
+        let a_in = drain_s2c(hub, watch_a)
+        let b_in = drain_s2c(hub, watch_b)
+        assert px_bundles_balanced(r2_in.view_of())?
+        assert px_bundles_balanced(a_in.view_of())?
+        assert px_bundles_balanced(b_in.view_of())?
+        let r2_add = px_first_add_idx(r2_in.view_of(), cart2_eid)? ?? 999u64
+        let r2_sp = px_first_set_pax_idx(r2_in.view_of(), cart2_eid)? ?? 0u64
+        assert r2_add < r2_sp
+        assert px_last_set_pax(r2_in.view_of(), cart2_eid)? == .Some([rider2_eid])
+        let a_add = px_first_add_idx(a_in.view_of(), cart2_eid)? ?? 999u64
+        let a_sp = px_first_set_pax_idx(a_in.view_of(), cart2_eid)? ?? 0u64
+        assert a_add < a_sp
+        assert px_last_set_pax(a_in.view_of(), cart2_eid)? == .Some([rider2_eid])
+        let b_add = px_first_add_idx(b_in.view_of(), cart2_eid)? ?? 999u64
+        let b_sp = px_first_set_pax_idx(b_in.view_of(), cart2_eid)? ?? 0u64
+        assert b_add < b_sp
+        assert px_last_set_pax(b_in.view_of(), cart2_eid)? == .Some([rider2_eid])
+        assert !tr_is_tracked(srv, watch_a.raw, cart_eid)
+        assert !tr_is_tracked(srv, watch_b.raw, cart_eid)
+        assert !tr_is_tracked(srv, watch_a.raw, rider_eid)
+        assert !tr_is_tracked(srv, watch_b.raw, rider_eid)
+      } catch {
+          err => { let _ = err; err_seen = true },
+      }
+    }
+    assert !err_seen
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "vanished private rider never leaks to plain observer across mount, join sync, dismount, and player vehicle" {
+    let cfg = ServerConfig.default()
+    cfg.compression_threshold = -1
+    cfg.view_distance = 6u8
+    cfg.work_dir = "/px_pass_privacy"
+    let srv = ServerState.minimal(move cfg)
+    srv.stage7.gamerules.do_mob_spawning = false
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    let err_seen = false
+    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs, xb_plugins.HotLoader.Noop, xb_net.NetTransport.Loopback(hub_lay) } {
+      try {
+        let plain = join_offline_player(mut srv, hub, "PxPlain")
+        let op = join_offline_player(mut srv, hub, "PxOp")
+        let rider = join_offline_player(mut srv, hub, "PxVisRider")
+        let ghost = join_offline_player(mut srv, hub, "PxGhost")
+        let host = join_offline_player(mut srv, hub, "PxHost")
+        let rider_eid = match srv.sessions.get_view(rider.raw) { .Some(s) => s.entity_id, .None => 0i32 }
+        let ghost_eid = match srv.sessions.get_view(ghost.raw) { .Some(s) => s.entity_id, .None => 0i32 }
+        let host_eid = match srv.sessions.get_view(host.raw) { .Some(s) => s.entity_id, .None => 0i32 }
+        px_set_pos(mut srv, plain.raw, 0.5, 64.0, 4.5)
+        px_set_pos(mut srv, op.raw, 0.5, 64.0, 6.5)
+        px_set_pos(mut srv, rider.raw, 0.5, 64.0, 2.5)
+        px_set_pos(mut srv, ghost.raw, 0.5, 64.0, 1.5)
+        px_set_pos(mut srv, host.raw, 2.5, 64.0, 2.5)
+        px_mark_chunk_sent(mut srv, plain.raw, 0, 0)
+        px_mark_chunk_sent(mut srv, op.raw, 0, 0)
+        px_mark_chunk_sent(mut srv, rider.raw, 0, 0)
+        px_mark_chunk_sent(mut srv, ghost.raw, 0, 0)
+        px_mark_chunk_sent(mut srv, host.raw, 0, 0)
+        px_set_op_level(mut srv, op.raw, 2u8)
+        srv.vanished_players.insert(ghost.raw, 2u8)
+
+        let boat_u = srv.stage8.mobs.spawn_mob(.Boat, 0.5, 64.0, 0.5)
+        let boat_eid = boat_u.cast_signed()
+        srv.stage8.vehicle_kinds.insert(boat_u, "minecraft:oak_boat")
+        srv.stage8.vehicle_state.insert(boat_u, s8_veh_default_state(.Boat))
+        tr_reconcile_all_now(mut srv)
+        assert !tr_is_tracked(srv, plain.raw, ghost_eid)
+        assert tr_is_tracked(srv, op.raw, ghost_eid)
+        let _ = drain_s2c(hub, plain)
+        let _ = drain_s2c(hub, op)
+        let _ = drain_s2c(hub, rider)
+        let _ = drain_s2c(hub, ghost)
+        let _ = drain_s2c(hub, host)
+
+        // Private rider mounts alone: plain gets nothing; op and ghost see ghost.
+        assert s8_mount_entity(mut srv, ghost_eid, boat_eid)
+        assert px_count_set_pax(drain_s2c(hub, plain).view_of(), boat_eid)? == 0u64
+        assert px_last_set_pax(drain_s2c(hub, op).view_of(), boat_eid)? == .Some([ghost_eid])
+        assert px_last_set_pax(drain_s2c(hub, ghost).view_of(), boat_eid)? == .Some([ghost_eid])
+
+        // Join sync suppresses SetPassengers when all riders are hidden from viewer.
+        s8_send_set_passengers_to(mut srv, plain, boat_u)
+        assert px_count_set_pax(drain_s2c(hub, plain).view_of(), boat_eid)? == 0u64
+        s8_send_set_passengers_to(mut srv, op, boat_u)
+        assert px_last_set_pax(drain_s2c(hub, op).view_of(), boat_eid)? == .Some([ghost_eid])
+
+        // Visible rider joins and leaves: plain sees only [rider_eid] then []; op sees both.
+        assert s8_mount_entity(mut srv, rider_eid, boat_eid)
+        assert px_last_set_pax(drain_s2c(hub, plain).view_of(), boat_eid)? == .Some([rider_eid])
+        assert px_last_set_pax(drain_s2c(hub, op).view_of(), boat_eid)? == .Some([ghost_eid, rider_eid])
+        assert s8_dismount_entity(mut srv, rider_eid, false, true)
+        assert px_last_set_pax(drain_s2c(hub, plain).view_of(), boat_eid)? == .Some([])
+        assert px_last_set_pax(drain_s2c(hub, op).view_of(), boat_eid)? == .Some([ghost_eid])
+
+        // Private rider leaves: plain gets no unsolicited empty packet; op receives [].
+        assert s8_dismount_entity(mut srv, ghost_eid, false, true)
+        assert px_count_set_pax(drain_s2c(hub, plain).view_of(), boat_eid)? == 0u64
+        assert px_last_set_pax(drain_s2c(hub, op).view_of(), boat_eid)? == .Some([])
+
+        // Private rider on player-mounted vehicle never leaks or spams owner/plain.
+        let _ = drain_s2c(hub, host)
+        assert s8_mount_entity(mut srv, ghost_eid, host_eid)
+        assert px_count_set_pax(drain_s2c(hub, plain).view_of(), host_eid)? == 0u64
+        assert px_count_set_pax(drain_s2c(hub, host).view_of(), host_eid)? == 0u64
+        assert px_last_set_pax(drain_s2c(hub, op).view_of(), host_eid)? == .Some([ghost_eid])
+        assert px_last_set_pax(drain_s2c(hub, ghost).view_of(), host_eid)? == .Some([ghost_eid])
+      } catch {
+          err => { let _ = err; err_seen = true },
+      }
+    }
+    assert !err_seen
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "boat buoyancy uses exact 0.04 / 0.65 f64 division rather than rounded literal" {
+    let ratio = 0.04 / 0.65
+    assert std.f64.to_bits(ratio) != std.f64.to_bits(0.06153846153846154)
+    let fh = 8.0f32 / 9.0f32
+    let wl = (204i32.to_f32() + fh).to_f64()
+    let y7 = (205.0f32 - 0.5625f32).to_f64() + 0.101
+    let b8 = (wl - y7) / 0.5625
+    let vy8 = (-0.04 + b8 * ratio) * 0.75
+    let y8 = y7 + vy8
+    assert std.f64.abs(y8 - 204.53724957932693) < 1.0e-12
+}

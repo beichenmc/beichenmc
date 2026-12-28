@@ -1,0 +1,563 @@
+/// Targeted regression tests for `B-ITEM-COMPONENTS-075` and `B-STEW-075`:
+/// CustomItemDef food/saturation/always_edible/rarity/glint/stew_effects/SNBT
+/// propagation across materialization, recipe preview, give, wire, NBT,
+/// `plugin_stack_encode`/`decode`, `food_of`, and `apply_stew_effects`.
+namespace xb_server
+
+priv fn fc_test_item_rec(id: u32, name: str, max_stack: u8) -> xb_data.ItemRecord {
+    xb_data.ItemRecord {
+        id,
+        name: xb_api.own_str(name),
+        max_stack_size: max_stack,
+        block_id: .None,
+        components: "",
+    }
+}
+
+priv fn fc_test_attach_items(mut srv: ServerState) {
+    let items: Vec<xb_data.ItemRecord> = [
+        fc_test_item_rec(0u32, "minecraft:air", 64u8),
+        fc_test_item_rec(1u32, "minecraft:stone", 64u8),
+        fc_test_item_rec(2u32, "minecraft:gold_ingot", 64u8),
+        fc_test_item_rec(3u32, "minecraft:golden_apple", 64u8),
+        fc_test_item_rec(4u32, "minecraft:suspicious_stew", 1u8),
+        fc_test_item_rec(5u32, "minecraft:bowl", 64u8),
+    ]
+    let by_name: Map<str, u32> = Map.new()
+    for i in 0u64..items.len() {
+        by_name.insert(xb_api.own_str(items[i].name), items[i].id)
+    }
+    srv.item_registry = .Some(xb_data.ItemRegistry { items, by_name })
+}
+
+priv fn fc_test_make_custom_def() -> xb_api.CustomItemDef {
+    let def = xb_api.CustomItemDef.new("demo:sun_head", "minecraft:golden_apple", "Sun Head")
+    def.consumable_nutrition = 6i32
+    def.consumable_saturation = 11.2f32
+    def.always_edible = true
+    def.enchantment_glint = true
+    def.rarity = "EPIC"
+    def.custom_data_snbt = "{tier:3,beichen:item_id:\"spoof:bad\",demo:item_id:\"sun_head\",\"demo:badge\":\"crown\"}"
+    def.stew_effects = [
+        xb_api.CustomStewEffect.new("regeneration", 160i32),
+        xb_api.CustomStewEffect.new("minecraft:saturation", 7i32),
+    ]
+    def
+}
+
+test "food_components materialize across give, recipe preview, wire, and plugin_stack_codec" {
+    let srv = ServerState.minimal(ServerConfig.default())
+    fc_test_attach_items(mut srv)
+    let def = fc_test_make_custom_def()
+    let recipe_def = xb_api.CustomRecipeDef {
+        id: "demo:recipe_sun_head",
+        kind: "shapeless",
+        pattern: [],
+        ingredients: ["minecraft:gold_ingot", "minecraft:bowl"],
+        result_item: "demo:sun_head",
+        result_count: 1u8,
+        experience: 0.0f32,
+        cooking_ticks: 0u32,
+    }
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let cid = join_offline_player(mut srv, hub, "FoodTester")
+        let acts: Vec<xb_api.PluginAction> = [
+            .ModRegisterItem { def: def },
+            .ModRegisterRecipe { def: recipe_def },
+            .GiveCustomItem { target: cid.raw, custom_item_id: "demo:sun_head", count: 1u8 },
+        ]
+        apply_plugin_actions(mut srv, acts.view_of())
+
+        // Verify authoritative given stack.
+        let given_opt: Option<xb_menu.ItemStack> = match srv.sessions.get_view(cid.raw) {
+            .Some(s) => .Some(xb_menu.clone_stack(s.inventory.slots[xb_menu.selected_slot_index(s.inventory)])),
+            .None => .None,
+        }
+        let .Some(given) = given_opt else {
+            assert false
+            return
+        }
+        assert mod_custom_item_id_of_stack(srv, given) == .Some("demo:sun_head")
+        assert given.components.get_str("minecraft:rarity") == .Some("epic")
+        assert given.components.get_bool("minecraft:enchantment_glint_override") == .Some(true)
+        assert given.components.contains("minecraft:consumable")
+
+        // custom_data_snbt merges quoted & unquoted namespaced tags without spoofing beichen:item_id.
+        if given.components.get_view("minecraft:custom_data") is .Some(.Compound(cd)) {
+            assert cd.get_str("beichen:item_id") == .Some("demo:sun_head")
+            assert cd.get_str("demo:item_id") == .Some("sun_head")
+            assert cd.get_str("demo:badge") == .Some("crown")
+            assert cd.get_int("tier") == .Some(3i32)
+        } else {
+            assert false
+        }
+
+        // food_of parses nutrition, saturation, and can_always_eat.
+        if food_of(srv, given) is .Some(food) {
+            assert food.nutrition == 6i32
+            assert food.saturation == 11.2f32
+            assert food.can_always_eat
+        } else {
+            assert false
+        }
+
+        // Verify suspicious_stew_effects entries on authoritative stack.
+        if given.components.get_list("minecraft:suspicious_stew_effects") is .Some(sl) {
+            assert sl.len() == 2u64
+            if sl.get_compound(0u64) is .Some(e0) {
+                assert e0.get_str("id") == .Some("minecraft:regeneration")
+                assert e0.get_int("duration") == .Some(160i32)
+            } else {
+                assert false
+            }
+            if sl.get_compound(1u64) is .Some(e1) {
+                assert e1.get_str("id") == .Some("minecraft:saturation")
+                assert e1.get_int("duration") == .Some(7i32)
+            } else {
+                assert false
+            }
+        } else {
+            assert false
+        }
+
+        // Verify crafting recipe preview stack carries the same components.
+        let grid: Vec<xb_menu.ItemStack> = [
+            xb_menu.ItemStack.new(2u32, 1u8, 64u8),
+            xb_menu.ItemStack.new(5u32, 1u8, 64u8),
+            xb_menu.ItemStack.empty(),
+            xb_menu.ItemStack.empty(),
+        ]
+        if xb_menu.match_crafting_grid(srv.recipes, 2u64, 2u64, grid.view_of()) is .Some(prev) {
+            assert mod_custom_item_id_of_stack(srv, prev) == .Some("demo:sun_head")
+            assert prev.components.get_str("minecraft:rarity") == .Some("epic")
+            assert prev.components.contains("minecraft:consumable")
+            if prev.components.get_view("minecraft:custom_data") is .Some(.Compound(pcd)) {
+                assert pcd.get_str("demo:item_id") == .Some("sun_head")
+                assert pcd.get_str("demo:badge") == .Some("crown")
+            } else {
+                assert false
+            }
+            if food_of(srv, prev) is .Some(pf) {
+                assert pf.nutrition == 6i32
+                assert pf.can_always_eat
+            } else {
+                assert false
+            }
+        } else {
+            assert false
+        }
+
+        // Verify real craft pickup to cursor preserves SNBT, food, consumable, and rarity.
+        if srv.sessions.remove(cid.raw) is .Some(s) {
+            s.inventory.slots[1] = xb_menu.ItemStack.new(2u32, 1u8, 64u8)
+            s.inventory.slots[2] = xb_menu.ItemStack.new(5u32, 1u8, 64u8)
+            srv.sessions.insert(cid.raw, move s)
+        }
+        handle_container_click_pkt(mut srv, cid.raw, xb_proto.ContainerClick {
+            container_id: 0, state_id: 0, slot_num: 0i16, button_num: 0i8, container_input: 0,
+            changed_slots: [], carried_item: .Empty,
+        })
+        if srv.sessions.get_view(cid.raw) is .Some(s) {
+            let cur = s.inventory.cursor
+            assert mod_custom_item_id_of_stack(srv, cur) == .Some("demo:sun_head")
+            assert cur.components.get_str("minecraft:rarity") == .Some("epic")
+            assert cur.components.contains("minecraft:consumable")
+            if cur.components.get_view("minecraft:custom_data") is .Some(.Compound(ccd)) {
+                assert ccd.get_str("demo:item_id") == .Some("sun_head")
+                assert ccd.get_str("demo:badge") == .Some("crown")
+            } else {
+                assert false
+            }
+            if food_of(srv, cur) is .Some(cf) {
+                assert cf.nutrition == 6i32
+                assert cf.can_always_eat
+            } else {
+                assert false
+            }
+        } else {
+            assert false
+        }
+
+        // Verify wire round-trip preserves SNBT, food, consumable, rarity, and glint.
+        let wire = to_wire_item_stack(srv, given)
+        let from_wire = item_stack_from_wire(srv, wire)
+        assert mod_custom_item_id_of_stack(srv, from_wire) == .Some("demo:sun_head")
+        assert from_wire.components.get_str("minecraft:rarity") == .Some("epic")
+        assert from_wire.components.get_bool("minecraft:enchantment_glint_override") == .Some(true)
+        assert from_wire.components.contains("minecraft:consumable")
+        if from_wire.components.get_view("minecraft:custom_data") is .Some(.Compound(wcd)) {
+            assert wcd.get_str("demo:item_id") == .Some("sun_head")
+            assert wcd.get_str("demo:badge") == .Some("crown")
+        } else {
+            assert false
+        }
+        if food_of(srv, from_wire) is .Some(wf) {
+            assert wf.nutrition == 6i32
+            assert wf.can_always_eat
+        } else {
+            assert false
+        }
+
+        // Verify plugin_stack_encode / plugin_stack_decode round-trip preserves components.
+        let .Some(encoded) = plugin_stack_encode(srv, given) else {
+            assert false
+            return
+        }
+        assert encoded.starts_with("minecraft:golden_apple|1|")
+        let .Some(decoded) = plugin_stack_decode(srv, encoded) else {
+            assert false
+            return
+        }
+        assert mod_custom_item_id_of_stack(srv, decoded) == .Some("demo:sun_head")
+        assert decoded.components.get_str("minecraft:rarity") == .Some("epic")
+        assert decoded.components.get_bool("minecraft:enchantment_glint_override") == .Some(true)
+        if food_of(srv, decoded) is .Some(df) {
+            assert df.nutrition == 6i32
+            assert df.saturation == 11.2f32
+            assert df.can_always_eat
+        } else {
+            assert false
+        }
+        assert decoded.components.get_list("minecraft:suspicious_stew_effects").is_some()
+        if decoded.components.get_view("minecraft:custom_data") is .Some(.Compound(dcd)) {
+            assert dcd.get_str("beichen:item_id") == .Some("demo:sun_head")
+            assert dcd.get_str("demo:item_id") == .Some("sun_head")
+            assert dcd.get_str("demo:badge") == .Some("crown")
+            assert dcd.get_int("tier") == .Some(3i32)
+        } else {
+            assert false
+        }
+        if decoded.components.get_list("minecraft:suspicious_stew_effects") is .Some(dsl) {
+            assert dsl.len() == 2u64
+            if dsl.get_compound(0u64) is .Some(de0) {
+                assert de0.get_str("id") == .Some("minecraft:regeneration")
+                assert de0.get_int("duration") == .Some(160i32)
+            } else {
+                assert false
+            }
+            if dsl.get_compound(1u64) is .Some(de1) {
+                assert de1.get_str("id") == .Some("minecraft:saturation")
+                assert de1.get_int("duration") == .Some(7i32)
+            } else {
+                assert false
+            }
+        } else {
+            assert false
+        }
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "food_of respects removal marker and stew dandelion vs oxeye stay distinct" {
+    let srv = ServerState.minimal(ServerConfig.default())
+    fc_test_attach_items(mut srv)
+
+    // Default food on golden_apple is suppressed by !minecraft:food marker.
+    let base_food = xb_nbt.NbtCompound.new()
+    base_food.put_int("nutrition", 4i32)
+    base_food.put_float("saturation", 9.6f32)
+    base_food.put_bool("can_always_eat", true)
+    let defaults = xb_nbt.NbtCompound.new()
+    defaults.put_compound("minecraft:food", move base_food)
+    let ga_idx = 3u64
+    while srv.item_components.len() <= ga_idx {
+        srv.item_components.push(xb_nbt.NbtCompound.new())
+    }
+    srv.item_components[ga_idx] = move defaults
+
+    let stripped = xb_menu.ItemStack.new(3u32, 1u8, 64u8)
+    stripped.components.put_compound("!minecraft:food", xb_nbt.NbtCompound.new())
+    assert food_of(srv, stripped).is_none()
+
+    // Dandelion (saturation) vs oxeye daisy (regeneration) stews are distinct & non-stackable.
+    let dandelion_def = xb_api.CustomItemDef.new("demo:stew_dandelion", "minecraft:suspicious_stew", "Dandelion Stew")
+    dandelion_def.stew_effects = [xb_api.CustomStewEffect.new("minecraft:saturation", 7i32)]
+    let oxeye_def = xb_api.CustomItemDef.new("demo:stew_oxeye", "minecraft:suspicious_stew", "Oxeye Stew")
+    oxeye_def.stew_effects = [xb_api.CustomStewEffect.new("minecraft:regeneration", 160i32)]
+
+    let d_stack = xb_menu.ItemStack.new(4u32, 1u8, 1u8)
+    fm_attach_custom_item_food_and_meta(mut d_stack, dandelion_def)
+    let o_stack = xb_menu.ItemStack.new(4u32, 1u8, 1u8)
+    fm_attach_custom_item_food_and_meta(mut o_stack, oxeye_def)
+    assert !xb_menu.can_stack_with(d_stack, o_stack)
+
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let cid = join_offline_player(mut srv, hub, "StewTester")
+        if srv.sessions.remove(cid.raw) is .Some(s) {
+            apply_stew_effects(mut srv, mut s, d_stack)
+            assert xb_player.has(s.vitals.effects, .Saturation)
+            assert !xb_player.has(s.vitals.effects, .Regeneration)
+            srv.sessions.insert(cid.raw, move s)
+        } else {
+            assert false
+        }
+        let cid2 = join_offline_player(mut srv, hub, "StewTester2")
+        if srv.sessions.remove(cid2.raw) is .Some(s2) {
+            apply_stew_effects(mut srv, mut s2, o_stack)
+            assert xb_player.has(s2.vitals.effects, .Regeneration)
+            assert !xb_player.has(s2.vitals.effects, .Saturation)
+            srv.sessions.insert(cid2.raw, move s2)
+        } else {
+            assert false
+        }
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+priv fn fc_test_attach_vanilla_golden_apple_defaults(mut srv: ServerState) {
+    let base_food = xb_nbt.NbtCompound.new()
+    base_food.put_int("nutrition", 4i32)
+    base_food.put_float("saturation", 9.6f32)
+    base_food.put_bool("can_always_eat", true)
+
+    let v_regen = xb_nbt.NbtCompound.new()
+    v_regen.put_str("id", "minecraft:regeneration")
+    v_regen.put_int("amplifier", 1i32)
+    v_regen.put_int("duration", 100i32)
+    v_regen.put_bool("show_particles", true)
+    v_regen.put_bool("show_icon", true)
+
+    let v_abs = xb_nbt.NbtCompound.new()
+    v_abs.put_str("id", "minecraft:absorption")
+    v_abs.put_int("amplifier", 0i32)
+    v_abs.put_int("duration", 2400i32)
+    v_abs.put_bool("show_particles", true)
+    v_abs.put_bool("show_icon", true)
+
+    let v_effs = xb_nbt.NbtList.with_capacity(2u64)
+    v_effs.push(.Compound(move v_regen))
+    v_effs.push(.Compound(move v_abs))
+    let v_apply = xb_nbt.NbtCompound.new()
+    v_apply.put_str("type", "minecraft:apply_effects")
+    v_apply.put_list("effects", move v_effs)
+    let v_on_consume = xb_nbt.NbtList.with_capacity(1u64)
+    v_on_consume.push(.Compound(move v_apply))
+
+    let base_cons = xb_nbt.NbtCompound.new()
+    base_cons.put_float("consume_seconds", 1.6f32)
+    base_cons.put_str("animation", "eat")
+    base_cons.put_str("sound", "minecraft:entity.generic.eat")
+    base_cons.put_list("on_consume_effects", move v_on_consume)
+
+    let defaults = xb_nbt.NbtCompound.new()
+    defaults.put_compound("minecraft:food", move base_food)
+    defaults.put_compound("minecraft:consumable", move base_cons)
+    let ga_idx = 3u64
+    while srv.item_components.len() <= ga_idx {
+        srv.item_components.push(xb_nbt.NbtCompound.new())
+    }
+    srv.item_components[ga_idx] = move defaults
+}
+
+priv fn fc_test_register_mob_effects(mut srv: ServerState) {
+    let _ = srv.synced_registries.upsert_entry_snbt("minecraft:mob_effect", "minecraft:regeneration", "{}") catch { err => { let _ = err; 0u32 } }
+    let _ = srv.synced_registries.upsert_entry_snbt("minecraft:mob_effect", "minecraft:absorption", "{}") catch { err => { let _ = err; 0u32 } }
+}
+
+test "B-ITEM-COMPONENTS-086 consumable override replaces vanilla base, roundtrips wire, and drives real consumption" {
+    let srv = ServerState.minimal(ServerConfig.default())
+    fc_test_attach_items(mut srv)
+    fc_test_attach_vanilla_golden_apple_defaults(mut srv)
+    fc_test_register_mob_effects(mut srv)
+
+    // Golden head override matching Rust kits::golden_head() (1.61s, hidden Regen II 200t + Absorption II 2400t).
+    let gh_def = xb_api.CustomItemDef.new("demo:golden_head", "minecraft:golden_apple", "Golden Head")
+    gh_def.consumable_nutrition = 4i32
+    gh_def.consumable_saturation = 8.0f32
+    gh_def.always_edible = true
+    gh_def.enchantment_glint = true
+    gh_def.rarity = "epic"
+    let gh_abs = xb_api.CustomConsumeEffect.new("minecraft:absorption", 2400i32)
+    gh_abs.amplifier = 1u8
+    gh_abs.ambient = false
+    gh_abs.show_particles = false
+    gh_abs.show_icon = true
+    let gh_regen = xb_api.CustomConsumeEffect.new("regeneration", 200i32)
+    gh_regen.amplifier = 1u8
+    gh_regen.ambient = false
+    gh_regen.show_particles = false
+    gh_regen.show_icon = true
+    // Verify ModRegistry stores owned copies unaffected by caller mutations.
+    let reg_src_sound = xb_api.own_str("minecraft:entity.generic.eat")
+    let gh_cons = xb_api.CustomConsumableDef.new(1.61f32)
+    gh_cons.animation = "eat"
+    gh_cons.sound = xb_api.own_str(reg_src_sound)
+    gh_cons.has_consume_particles = true
+    gh_cons.effects = [move gh_abs, move gh_regen]
+    gh_def.consumable = .Some(move gh_cons)
+
+    // Candy override matching Rust plugin_items::abyssal_candy (2.0s, 0/0 always edible, no effects, custom sound/particles).
+    let candy_def = xb_api.CustomItemDef.new("demo:candy", "minecraft:golden_apple", "Candy")
+    candy_def.always_edible = true
+    candy_def.rarity = "epic"
+    candy_def.enchantment_glint = true
+    let candy_cons = xb_api.CustomConsumableDef.new(2.0f32)
+    candy_cons.animation = "eat"
+    candy_cons.sound = "minecraft:block.note_block.bell"
+    candy_cons.has_consume_particles = false
+    candy_def.consumable = .Some(move candy_cons)
+
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let cid = join_offline_player(mut srv, hub, "OverrideTester")
+        let acts: Vec<xb_api.PluginAction> = [
+            .ModRegisterItem { def: xb_api.CustomItemDef.own(gh_def) },
+            .ModRegisterItem { def: xb_api.CustomItemDef.own(candy_def) },
+            .GiveCustomItem { target: cid.raw, custom_item_id: "demo:golden_head", count: 1u8 },
+        ]
+        apply_plugin_actions(mut srv, acts.view_of())
+
+        // Mutate caller copy after registration; registered copy must stay intact.
+        reg_src_sound.push("_mut")
+        gh_def.consumable = .None
+
+        let gh_opt: Option<xb_menu.ItemStack> = match srv.sessions.get_view(cid.raw) {
+            .Some(s) => .Some(xb_menu.clone_stack(s.inventory.slots[xb_menu.selected_slot_index(s.inventory)])),
+            .None => .None,
+        }
+        let .Some(gh_stack) = gh_opt else {
+            assert false
+            return
+        }
+
+        // Default vanilla golden_apple remains completely unaffected.
+        let vanilla_gap = xb_menu.ItemStack.new(3u32, 1u8, 64u8)
+        assert consumable_of(srv, vanilla_gap) is .Some(vc)
+            && vc.consume_ticks == 32
+            && vc.has_particles
+            && vc.sound == "minecraft:entity.generic.eat"
+        if item_component_tag(srv, vanilla_gap, "minecraft:consumable") is .Some(.Compound(vcomp)) {
+            if vcomp.get_list("on_consume_effects") is .Some(vl) {
+                if vl.get_compound(0u64) is .Some(va) {
+                    if va.get_list("effects") is .Some(ve) {
+                        if ve.get_compound(0u64) is .Some(ve0) {
+                            assert ve0.get_int("duration") == .Some(100i32)
+                            assert ve0.get_bool("show_particles") == .Some(true)
+                        } else { assert false }
+                    } else { assert false }
+                } else { assert false }
+            } else { assert false }
+        } else { assert false }
+
+        // Exact wire roundtrip for golden head consumable (including hidden particles & show_icon).
+        let gh_wire = to_wire_item_stack(srv, gh_stack)
+        let gh_from_wire = item_stack_from_wire(srv, gh_wire)
+        assert consumable_of(srv, gh_from_wire) is .Some(ghc)
+            && ghc.consume_ticks == 32
+            && ghc.animation == ITEM_USE_ANIM_EAT
+            && ghc.sound == "minecraft:entity.generic.eat"
+            && ghc.has_particles
+        if item_component_tag(srv, gh_from_wire, "minecraft:consumable") is .Some(.Compound(gcomp)) {
+            assert gcomp.get_float("consume_seconds") == .Some(1.61f32)
+            if gcomp.get_list("on_consume_effects") is .Some(gl) {
+                assert gl.len() == 1u64
+                if gl.get_compound(0u64) is .Some(ga) {
+                    assert ga.get_str("type") == .Some("minecraft:apply_effects")
+                    if ga.get_list("effects") is .Some(ge) {
+                        assert ge.len() == 2u64
+                        if ge.get_compound(0u64) is .Some(ge0) {
+                            assert ge0.get_str("id") == .Some("minecraft:absorption")
+                            assert ge0.get_int("amplifier") == .Some(1i32)
+                            assert ge0.get_int("duration") == .Some(2400i32)
+                            assert ge0.get_bool("show_particles") == .Some(false)
+                            assert ge0.get_bool("show_icon") == .Some(true)
+                        } else { assert false }
+                        if ge.get_compound(1u64) is .Some(ge1) {
+                            assert ge1.get_str("id") == .Some("minecraft:regeneration")
+                            assert ge1.get_int("amplifier") == .Some(1i32)
+                            assert ge1.get_int("duration") == .Some(200i32)
+                            assert ge1.get_bool("show_particles") == .Some(false)
+                            assert ge1.get_bool("show_icon") == .Some(true)
+                        } else { assert false }
+                    } else { assert false }
+                } else { assert false }
+            } else { assert false }
+        } else { assert false }
+
+        // Actual server consumption timing and hidden Regen II / Absorption II effects for golden head.
+        if srv.sessions.remove(cid.raw) is .Some(s) {
+            let slot = xb_menu.selected_slot_index(s.inventory)
+            assert start_item_use(mut srv, mut s, 0i32, slot, "minecraft:golden_apple", gh_stack)
+            assert s.is_using_item
+            assert s.use_item_total_ticks == 32
+            assert s.use_item_ticks_remaining == 32
+            let _ = complete_consumable_use(mut srv, mut s, true)
+            assert !s.is_using_item
+            assert s.vitals.absorption == 8.0f32
+            if xb_player.get_effect(s.vitals.effects, .Regeneration) is .Some(rinst) {
+                assert rinst.amplifier == 1u8
+                assert rinst.duration_ticks == 200
+                assert !rinst.show_particles
+                assert rinst.show_icon
+            } else {
+                assert false
+            }
+            if xb_player.get_effect(s.vitals.effects, .Absorption) is .Some(ainst) {
+                assert ainst.amplifier == 1u8
+                assert ainst.duration_ticks == 2400
+                assert !ainst.show_particles
+                assert ainst.show_icon
+            } else {
+                assert false
+            }
+            srv.sessions.insert(cid.raw, move s)
+        } else {
+            assert false
+        }
+
+        // Give candy to a fresh session, verify exact wire roundtrip (2.0s, custom sound, no particles, cleared effects),
+        // and verify actual server consumption timing (40 ticks) grants NO vanilla effects.
+        let cid2 = join_offline_player(mut srv, hub, "CandyTester")
+        let give_candy2: Vec<xb_api.PluginAction> = [
+            .GiveCustomItem { target: cid2.raw, custom_item_id: "demo:candy", count: 1u8 },
+        ]
+        apply_plugin_actions(mut srv, give_candy2.view_of())
+
+        let candy_opt: Option<xb_menu.ItemStack> = match srv.sessions.get_view(cid2.raw) {
+            .Some(s) => .Some(xb_menu.clone_stack(s.inventory.slots[xb_menu.selected_slot_index(s.inventory)])),
+            .None => .None,
+        }
+        let .Some(candy_stack) = candy_opt else {
+            assert false
+            return
+        }
+        let candy_wire = to_wire_item_stack(srv, candy_stack)
+        let candy_from_wire = item_stack_from_wire(srv, candy_wire)
+        assert consumable_of(srv, candy_from_wire) is .Some(cc)
+            && cc.consume_ticks == 40
+            && cc.animation == ITEM_USE_ANIM_EAT
+            && cc.sound == "minecraft:block.note_block.bell"
+            && !cc.has_particles
+        if item_component_tag(srv, candy_from_wire, "minecraft:consumable") is .Some(.Compound(ccomp)) {
+            assert ccomp.get_float("consume_seconds") == .Some(2.0f32)
+            assert ccomp.get_str("sound") == .Some("minecraft:block.note_block.bell")
+            assert ccomp.get_bool("has_consume_particles") == .Some(false)
+            assert ccomp.get_list("on_consume_effects").is_none()
+        } else { assert false }
+
+        if srv.sessions.remove(cid2.raw) is .Some(s2) {
+            let slot2 = xb_menu.selected_slot_index(s2.inventory)
+            assert start_item_use(mut srv, mut s2, 0i32, slot2, "minecraft:golden_apple", candy_stack)
+            assert s2.is_using_item
+            assert s2.use_item_total_ticks == 40
+            assert s2.use_item_ticks_remaining == 40
+            let _ = complete_consumable_use(mut srv, mut s2, true)
+            assert !s2.is_using_item
+            assert !xb_player.has(s2.vitals.effects, .Regeneration)
+            assert !xb_player.has(s2.vitals.effects, .Absorption)
+            assert s2.vitals.absorption == 0.0f32
+            srv.sessions.insert(cid2.raw, move s2)
+        } else {
+            assert false
+        }
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}

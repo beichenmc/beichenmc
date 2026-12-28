@@ -124,6 +124,14 @@ pub struct Stage6State {
     pub biome_climate: Map<u32, (bool, f32)>,
     pub rod_power_due: Map<i64, u64>,
     pub trap_horses: Map<u32, u64>,
+    /// Descendant mob/horse entity id -> root armed trap horse entity id.
+    pub trap_root_of: Map<u32, u32>,
+    /// Root trap horse entity id -> spawned descendant entity ids (riders + extra horses).
+    pub trap_descendants: Map<u32, Vec<u32>>,
+    /// Root trap horse entity id -> dimension code where the trap was armed/sprung.
+    pub trap_world: Map<u32, u8>,
+    /// Owner-scoped forced chunk staging tickets (`"<owner_len>:<owner>:<ticket_id>" -> (ticket_id, dim_code, packed_chunks)`).
+    pub staged_tickets: Map<str, (str, u8, Vec<i64>)>,
     /// Active sign editors: connection raw id -> packed sign position.
     pub sign_editors: Map<u64, i64>,
     /// Verified `xb_blocks` live block-update core (`ObuFacts` + per-dimension `ObuLevel`).
@@ -140,6 +148,23 @@ pub struct Stage6State {
     priv campfire_drops_buf: Vec<xb_menu.ItemStack>,
     /// Minecart container inventories keyed by entity id (chest: 27 slots, hopper: 5).
     pub cart_items: Map<i32, Vec<xb_menu.ItemStack>>,
+    /// Per-state-id POI type code LUT (`0` = not a POI), built once from `blocks_reg`.
+    pub poi_lut: Vec<u8>,
+    /// Sparse POI records keyed by packed chunk -> packed block pos -> POI type code (`1..=21`).
+    pub poi_records: Map<i64, Map<i64, u8>>,
+    /// Persisted `free_tickets` counts keyed by packed block pos.
+    pub poi_tickets: Map<i64, i32>,
+    /// Chunks whose POI sections await flushing to `poi/r.<rx>.<rz>.mca`.
+    pub poi_dirty_chunks: Set<i64>,
+    /// Chunks whose POI state has been loaded/scanned in this session.
+    pub poi_loaded_chunks: Set<i64>,
+    /// Packed region keys `(rx, rz)` known absent in `poi/`.
+    pub poi_missing_regions: Set<i64>,
+    /// Scheduled ticks stashed across chunk unload until reload or disk save.
+    pub stashed_block_ticks: Map<i64, Vec<xb_redstone.ScheduledBlockTick>>,
+    pub stashed_fluid_ticks: Map<i64, Vec<xb_fluids.FluidTick>>,
+    /// Overworld chunk keys that currently carry `block_ticks`/`fluid_ticks` on disk.
+    pub tick_chunks_on_disk: Set<i64>,
 }
 
 /// Constructs Stage 6 with RNG streams derived from the world seed.
@@ -165,6 +190,10 @@ pub fn Stage6State.new_seeded(
     let dead_corals = s6_dead_corals(blocks_tbl)
     let state_track_flags: Vec<u8> = match blocks_reg {
         .Some(reg) => s6_build_state_track_flags(reg, blocks_tbl),
+        .None => [],
+    }
+    let poi_lut: Vec<u8> = match blocks_reg {
+        .Some(reg) => pl_build_poi_lut(reg),
         .None => [],
     }
     Stage6State {
@@ -239,6 +268,10 @@ pub fn Stage6State.new_seeded(
         biome_climate: Map.new(),
         rod_power_due: Map.new(),
         trap_horses: Map.new(),
+        trap_root_of: Map.new(),
+        trap_descendants: Map.new(),
+        trap_world: Map.new(),
+        staged_tickets: Map.new(),
         sign_editors: Map.new(),
         obu_facts: .None,
         obu_level: .None,
@@ -249,6 +282,15 @@ pub fn Stage6State.new_seeded(
         spawner_rng: xb_rng.LegacyRandom.new(world_seed ^ 0x537061776e6572i64),
         campfire_drops_buf: Vec.with_capacity(4),
         cart_items: Map.new(),
+        poi_lut,
+        poi_records: Map.new(),
+        poi_tickets: Map.new(),
+        poi_dirty_chunks: Set.new(),
+        poi_loaded_chunks: Set.new(),
+        poi_missing_regions: Set.new(),
+        stashed_block_ticks: Map.new(),
+        stashed_fluid_ticks: Map.new(),
+        tick_chunks_on_disk: Set.new(),
     }
 }
 
@@ -577,13 +619,19 @@ pub fn stage6_flush_be_broadcasts(mut srv: ServerState) needs { xb_net.NetTransp
         return
     }
     let pending = std.mem.replace(mut srv.stage6.pending_be_broadcasts, [])
-    srv.stage6.pending_be_set.clear()
+    // A trial may already have sent its placement tag before its first tick.
+    let consumed = pending.len() != srv.stage6.pending_be_set.len()
     for i in 0..pending.len() {
+        if consumed {
+            if !srv.stage6.pending_be_set.contains(pending[i]) { continue }
+            let _ = srv.stage6.pending_be_set.remove(pending[i])
+        }
         let pos = xb_math.BlockPos.unpack_long(pending[i])
         if srv.world.get_chunk_view(pos.chunk_pos()).is_some() {
             stage6_send_be_now(mut srv, pos)
         }
     }
+    srv.stage6.pending_be_set.clear()
     pending.clear()
     srv.stage6.pending_be_broadcasts = move pending
 }
@@ -593,6 +641,16 @@ priv fn stage6_send_be_now(mut srv: ServerState, pos: xb_math.BlockPos) needs { 
     let bname = s6_block_name_for_state(srv, state)
     let type_id = s6_be_type_id_for_name(bname)
     if type_id < 0 {
+        return
+    }
+    if type_id == 43i32 {
+        let key = s10_dim_key(srv, pos)
+        let active = (s6_prop_value(srv, state, "trial_spawner_state") ?? "") == "active"
+        let deadline = match srv.stage10.trial_data.get_view(key) {
+            .Some(d) => d.next_mob_spawns_at,
+            .None => 0i64,
+        }
+        s10_broadcast_trial_update(mut srv, pos, key, active, deadline)
         return
     }
     let pair_opt: Option<(i32, i32, bool)> = if type_id == 1i32 || type_id == 2i32 {
@@ -962,6 +1020,15 @@ pub fn stage6_broadcast_block_entity_data(
     let .Some(update_tag) = s6_be_update_tag(tag, entity_type, trial_active) else {
         return
     }
+    s6_broadcast_be_update_tag(mut srv, pos, entity_type, update_tag)
+}
+
+priv fn s6_broadcast_be_update_tag(
+    mut srv: ServerState,
+    pos: xb_math.BlockPos,
+    entity_type: i32,
+    update_tag: xb_nbt.NbtCompound,
+) needs { xb_net.NetTransport } {
     let cpos = pos.chunk_pos()
     let viewers = std.mem.replace(mut srv.viewers_buf, [])
     viewers.clear()
@@ -1007,6 +1074,7 @@ priv fn stage6_update_light_for_change(
     if old_state == new_state {
         return
     }
+    pl_poi_on_block_mutated(mut srv, pos, old_state, new_state)
     srv.light.on_block_changed(srv.world, pos, old_state, new_state)
     let _ = srv.light.run_updates(srv.world)
     let dirty_lights = srv.light.take_dirty_chunks()
@@ -1455,8 +1523,10 @@ pub fn stage6_unload_chunk(mut srv: ServerState, cpos: xb_math.ChunkPos) {
             let _ = srv.stage6.falling_blocks.pop() catch { NotFound { .. } => break }
         }
     }
+    pl_stash_chunk_ticks(mut srv, cpos)
     let _ = srv.stage6.fluids.purge_chunk(cpos)
     let _ = srv.stage6.redstone.purge_chunk(cpos)
+    pl_poi_on_chunk_unload(mut srv, cpos)
     srv.stage6.rt_cache_dirty = true
     if std.mem.replace(mut srv.stage6.obu_level, .None) is .Some(lvl) {
         if xb_blocks.obu_live_has_pending_work(lvl) {
@@ -1657,6 +1727,7 @@ pub fn stage6_on_block_mutated(
     if old_state == new_state {
         return
     }
+    pl_poi_on_block_mutated(mut srv, pos, old_state, new_state)
     if srv.stage6.live_flush_depth < 8u32 && s6_live_ensure(mut srv) {
         s6_live_be_sync(mut srv, pos, old_state, new_state)
         s6_live_sync_container(mut srv, pos)

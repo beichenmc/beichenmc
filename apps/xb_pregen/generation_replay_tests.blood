@@ -1,0 +1,445 @@
+/// Focused tests for deferred post-generation settlement replay and raw NBT
+/// serialization of `PostProcessing`, `block_ticks`, and `fluid_ticks`.
+namespace xb_pregen
+
+priv fn gr_add_test_block(
+    mut blocks: Vec<xb_data.BlockRecord>,
+    mut states: Vec<xb_data.BlockStateRecord>,
+    mut by_name: Map<str, u32>,
+    name: str,
+    is_air: bool,
+    is_solid: bool,
+    collision_shape: u32,
+) -> u32 {
+    let bid = blocks.len().to_u32()
+    let sid = states.len().to_u32()
+    blocks.push(xb_data.BlockRecord {
+        id: bid,
+        name: name.clone(),
+        item: .None,
+        default_state_id: sid,
+        min_state_id: sid,
+        max_state_id: sid,
+        friction: 0.6f32,
+        speed_factor: 1.0f32,
+        jump_factor: 1.0f32,
+        explosion_resistance: 0.0f32,
+        bounce_restitution: 0.0f32,
+        has_block_entity: false,
+        property_keys: [],
+        property_values: [],
+    })
+    states.push(xb_data.BlockStateRecord {
+        block_id: bid,
+        destroy_speed: if is_solid { 1.5f32 } else { 0.0f32 },
+        explosion_resistance: 0.0f32,
+        light_emission: 0u8,
+        light_damp: 0u8,
+        sky_down: !is_solid,
+        is_air,
+        is_solid,
+        blocks_motion: is_solid,
+        occludes: is_solid,
+        redstone_conductor: is_solid,
+        replaceable: is_air,
+        liquid: false,
+        random_tick: false,
+        collision_shape,
+        has_offset: false,
+        special_shape: xb_data.SHAPE_SPECIAL_NONE,
+        instrument: 0u8,
+    })
+    by_name.insert(name.clone(), bid)
+    sid
+}
+
+priv fn gr_synthetic_facts() -> xb_blocks.ObuFacts {
+    let blocks: Vec<xb_data.BlockRecord> = []
+    let states: Vec<xb_data.BlockStateRecord> = []
+    let by_name: Map<str, u32> = Map.new()
+    let _air = gr_add_test_block(mut blocks, mut states, mut by_name, "minecraft:air", true, false, xb_data.NO_SHAPE_DATA)
+    let _stone = gr_add_test_block(mut blocks, mut states, mut by_name, "minecraft:stone", false, true, 0u32)
+    let reg = xb_data.BlockRegistry {
+        blocks,
+        states,
+        by_name,
+        shapes: xb_data.CollisionShapes.default(),
+    }
+    xb_blocks.ObuFacts.from_registry(reg, .None, .None, .None)
+}
+
+test "encode_chunk_fast_nbt writes real PostProcessing lists retaining order, duplicates, and edges" {
+    let cp = xb_math.ChunkPos.new(1, -2)
+    let col = xb_world_core.ChunkColumn.empty(cp, -64, 2u64, 0u32)
+    let p_a = xb_math.BlockPos.new(16 + 2, -61, -32 + 5)
+    let p_edge = xb_math.BlockPos.new(16 + 15, -64, -32 + 15)
+    let p_other_chunk = xb_math.BlockPos.new(0, -61, 0)
+
+    col.mark_post_processing(p_a)
+    col.mark_post_processing(p_a)
+    col.mark_post_processing(p_edge)
+    col.mark_post_processing(p_other_chunk)
+
+    let tbl = build_fast_nbt_table(.None, [])
+    let sc = new_fast_encode_scratch(0u64, 0u64)
+    let empty_lt = empty_chunk_light_layers(2u64)
+    encode_chunk_fast_nbt(col, empty_lt, .None, .None, tbl, mut sc)
+
+    let decoded = xb_nbt.decode_named(sc.raw.view_of()) catch {
+        err => {
+            dbg(err)
+            assert false
+            return
+        }
+    }
+    let .Some(pp) = decoded.root.get_list("PostProcessing") else { assert false; return }
+    assert pp.len() == 2u64
+
+    let want0: u16 = (2u16 | (3u16 << 4u16) | (5u16 << 8u16))
+    let want_edge: u16 = (15u16 | (0u16 << 4u16) | (15u16 << 8u16))
+    match pp.get_view(0u64) {
+        .Some(.List(inner)) => {
+            assert inner.len() == 3u64
+            match inner.get_view(0u64) {
+                .Some(.Short(v)) => {
+                    assert v == want0.to_i16()
+                    assert xb_world_core.unpack_post_processing_pos(cp, -64, 0u64, v.to_u16()) == p_a
+                },
+                _ => assert false,
+            }
+            match inner.get_view(1u64) {
+                .Some(.Short(v)) => assert v == want0.to_i16(),
+                _ => assert false,
+            }
+            match inner.get_view(2u64) {
+                .Some(.Short(v)) => {
+                    assert v == want_edge.to_i16()
+                    assert xb_world_core.unpack_post_processing_pos(cp, -64, 0u64, v.to_u16()) == p_edge
+                },
+                _ => assert false,
+            }
+        },
+        _ => assert false,
+    }
+    match pp.get_view(1u64) {
+        .Some(.List(inner)) => assert inner.len() == 0u64,
+        _ => assert false,
+    }
+}
+
+test "encode_chunk_fast_nbt writes block_ticks and fluid_ticks matching persist_level schema" {
+    let col = xb_world_core.ChunkColumn.empty(xb_math.ChunkPos.new(-1, 0), -64, 1u64, 0u32)
+    let tbl = build_fast_nbt_table(.None, [])
+    let sc = new_fast_encode_scratch(0u64, 0u64)
+    let empty_lt = empty_chunk_light_layers(1u64)
+
+    let ticks = ChunkGenerationTicks {
+        block_ticks: [
+            xb_blocks.ObuGenerationTick {
+                pos: xb_math.BlockPos.new(-15, -60, 4),
+                name: "minecraft:oak_leaves",
+                delay: 1i32,
+                priority: -1i32,
+            },
+        ],
+        fluid_ticks: [
+            xb_blocks.ObuGenerationTick {
+                pos: xb_math.BlockPos.new(-10, -58, 7),
+                name: "minecraft:water",
+                delay: 5i32,
+                priority: 0i32,
+            },
+        ],
+    }
+
+    encode_chunk_fast_nbt(col, empty_lt, .None, .Some(ticks), tbl, mut sc)
+    let decoded = xb_nbt.decode_named(sc.raw.view_of()) catch {
+        err => {
+            dbg(err)
+            assert false
+            return
+        }
+    }
+    let .Some(bt) = decoded.root.get_list("block_ticks") else { assert false; return }
+    assert bt.len() == 1u64
+    let .Some(b0) = bt.get_compound(0u64) else { assert false; return }
+    assert b0.get_str("i") == .Some("minecraft:oak_leaves")
+    assert b0.get_int("x") == .Some(-15i32)
+    assert b0.get_int("y") == .Some(-60i32)
+    assert b0.get_int("z") == .Some(4i32)
+    assert b0.get_int("t") == .Some(1i32)
+    assert b0.get_int("p") == .Some(-1i32)
+
+    let .Some(ft) = decoded.root.get_list("fluid_ticks") else { assert false; return }
+    assert ft.len() == 1u64
+    let .Some(f0) = ft.get_compound(0u64) else { assert false; return }
+    assert f0.get_str("i") == .Some("minecraft:water")
+    assert f0.get_int("x") == .Some(-10i32)
+    assert f0.get_int("y") == .Some(-58i32)
+    assert f0.get_int("z") == .Some(7i32)
+    assert f0.get_int("t") == .Some(5i32)
+    assert f0.get_int("p") == .Some(0i32)
+
+    let empty_ticks = ChunkGenerationTicks { block_ticks: [], fluid_ticks: [] }
+    encode_chunk_fast_nbt(col, empty_lt, .None, .Some(empty_ticks), tbl, mut sc)
+    let decoded2 = xb_nbt.decode_named(sc.raw.view_of()) catch {
+        err => {
+            dbg(err)
+            assert false
+            return
+        }
+    }
+    assert !decoded2.root.contains("block_ticks")
+    assert !decoded2.root.contains("fluid_ticks")
+}
+
+test "merge_tick_list_into_nbt deduplicates existing entries and preserves distinct names" {
+    let root = xb_nbt.NbtCompound.new()
+    let existing = xb_nbt.NbtList.new()
+    let c0 = xb_nbt.NbtCompound.new()
+    c0.put_str("i", "minecraft:water")
+    c0.put_int("x", 10i32)
+    c0.put_int("y", 64i32)
+    c0.put_int("z", 20i32)
+    c0.put_int("t", 5i32)
+    c0.put_int("p", 0i32)
+    existing.push(.Compound(move c0))
+    root.put_list("fluid_ticks", move existing)
+
+    let incoming: Vec<xb_blocks.ObuGenerationTick> = [
+        xb_blocks.ObuGenerationTick {
+            pos: xb_math.BlockPos.new(10, 64, 20),
+            name: "minecraft:water",
+            delay: 5i32,
+            priority: 0i32,
+        },
+        xb_blocks.ObuGenerationTick {
+            pos: xb_math.BlockPos.new(10, 64, 20),
+            name: "minecraft:lava",
+            delay: 30i32,
+            priority: 0i32,
+        },
+        xb_blocks.ObuGenerationTick {
+            pos: xb_math.BlockPos.new(11, 64, 20),
+            name: "minecraft:water",
+            delay: 5i32,
+            priority: 0i32,
+        },
+    ]
+    assert merge_tick_list_into_nbt(mut root, "fluid_ticks", incoming.view_of())
+    let .Some(merged) = root.get_list("fluid_ticks") else { assert false; return }
+    assert merged.len() == 3u64
+    assert !merge_tick_list_into_nbt(mut root, "fluid_ticks", incoming.view_of()[0..1u64])
+    let .Some(after) = root.get_list("fluid_ticks") else { assert false; return }
+    assert after.len() == 3u64
+}
+
+
+
+test "replay_post_processing_world skips unmarked work and settles full 3x3 only" {
+    let facts = gr_synthetic_facts()
+
+    // Unmarked chunk slot check is false without allocating a WorldMap.
+    let empty_slots: Vec<Option<xb_world_core.ChunkColumn>> = [
+        .Some(xb_world_core.ChunkColumn.empty(xb_math.ChunkPos.new(0, 0), 0, 1u64, 0u32)),
+    ]
+    assert !chunk_slots_have_post_processing(empty_slots.view_of())
+
+    let world = xb_world_core.WorldMap.new()
+    let positions: Vec<xb_math.ChunkPos> = []
+    loop (dz: i32 = -1) {
+        if dz > 1 { break }
+        loop (dx: i32 = -1) {
+            if dx > 1 { break }
+            let cp = xb_math.ChunkPos.new(dx, dz)
+            let col = xb_world_core.ChunkColumn.empty(cp, 0, 1u64, 0u32)
+            let _ = col.set_block(8u64, 0, 8u64, 1u32)
+            if (dx == 0 && dz == 0) || (dx == 1 && dz == 0) {
+                col.mark_post_processing_local(8u64, 0, 8u64)
+            }
+            positions.push(cp)
+            col.dirty = false
+            world.insert_chunk(move col)
+            continue(dx + 1)
+        }
+        continue(dz + 1)
+    }
+
+    let res = replay_post_processing_world(move world, facts, 42i64, "minecraft:overworld", positions.view_of(), Set.new())
+    assert res.replayed == 1u64
+    assert res.ticks_by_chunk.is_empty()
+    let .Some(center) = res.world.get_chunk_view(xb_math.ChunkPos.new(0, 0)) else {
+        assert false
+        return
+    }
+    assert !center.has_post_processing()
+    assert center.dirty
+
+    let .Some(edge) = res.world.get_chunk_view(xb_math.ChunkPos.new(1, 0)) else {
+        assert false
+        return
+    }
+    assert edge.has_post_processing()
+    assert !edge.dirty
+}
+
+priv fn gr_prop_map(key: str, val: str) -> Map<str, str> {
+    let props: Map<str, str> = Map.new()
+    props.insert(key.clone(), val.clone())
+    props
+}
+
+@tag("vanilla")
+test "generation_replay_real_bubbles_stop_at_flowing_falling_water_and_stone" {
+    let result = provide { std.sys.SystemFs } {
+        try xb_data.BlockRegistry.load("vanilla-data")
+    }
+    let .Ok(reg) = result else {
+        assert false
+        return
+    }
+    let .Some(flowing_1) = reg.state_from_name_and_props("minecraft:water", gr_prop_map("level", "1")) else {
+        assert false
+        return
+    }
+    let .Some(falling_8) = reg.state_from_name_and_props("minecraft:water", gr_prop_map("level", "8")) else {
+        assert false
+        return
+    }
+    let .Some(bubble_down) = reg.state_from_name_and_props("minecraft:bubble_column", gr_prop_map("drag", "true")) else { assert false; return }
+    let .Some(bubble_up) = reg.state_from_name_and_props("minecraft:bubble_column", gr_prop_map("drag", "false")) else { assert false; return }
+    let tags_res = provide { std.sys.SystemFs } { try xb_data.TagRegistry.load("vanilla-data") }
+    let .Ok(tags) = tags_res else { assert false; return }
+    let facts = xb_blocks.ObuFacts.from_registry(reg, .Some(tags), .None, .None)
+    let resolver = xb_worldgen.BlockStateResolver.from_registry(reg)
+    let r = xb_worldgen.Region3x3.empty(0, 0, .Overworld, 1u32, move resolver)
+    let water = r.resolver.blocks.water
+    let stone = r.resolver.blocks.stone
+    let magma = r.resolver.magma_block
+    let soul = r.resolver.blocks.soul_sand
+    let _ = r.set_block(2, 10, 2, water)
+    let _ = r.set_block(2, 11, 2, water)
+    let _ = r.set_block(2, 9, 2, magma)
+    for x in 3i32..=5i32 {
+        let _ = r.set_block(x, 9, 2, if x == 5 { magma } else { soul })
+        let _ = r.set_block(x, 10, 2, water)
+        let _ = r.set_block(x, 11, 2, if x == 3 { flowing_1 } else if x == 4 { falling_8 } else { stone })
+        let _ = r.set_block(x, 12, 2, water)
+    }
+    for x in 2i32..=5i32 {
+        let _ = r.set_block(x, 10, 1, stone)
+        let _ = r.set_block(x, 10, 3, stone)
+    }
+    let _ = r.set_block(1, 10, 2, stone)
+    let _ = r.set_block(6, 10, 2, stone)
+    let world = xb_world_core.WorldMap.new()
+    let positions: Vec<xb_math.ChunkPos> = []
+    for ch in move r.chunks {
+        positions.push(ch.pos)
+        world.insert_chunk(move ch)
+    }
+    let replay = replay_post_processing_world(move world, facts, 5i64, "minecraft:overworld", positions.view_of(), Set.new())
+    assert replay.replayed == 1u64
+    let .Some(c) = replay.world.get_chunk_view(xb_math.ChunkPos.new(0, 0)) else { assert false; return }
+    assert !c.has_post_processing()
+    assert c.get_block(2u64, 10, 2u64) == bubble_down
+    assert c.get_block(2u64, 11, 2u64) == bubble_down
+    assert c.get_block(3u64, 10, 2u64) == bubble_up
+    assert c.get_block(3u64, 11, 2u64) == flowing_1
+    assert c.get_block(4u64, 10, 2u64) == bubble_up
+    assert c.get_block(4u64, 11, 2u64) == falling_8
+    assert c.get_block(5u64, 10, 2u64) == bubble_down
+    assert c.get_block(5u64, 11, 2u64) == stone
+    for x in 3u64..=5u64 { assert c.get_block(x, 12, 2u64) == water }
+}
+
+@tag("vanilla")
+test "replay_post_processing_world settles interior leaves but preserves untouched rim proto ticks" {
+    let reg_res = provide { std.sys.SystemFs } { try xb_data.BlockRegistry.load("vanilla-data") }
+    let .Ok(reg) = reg_res else { assert false; return }
+    let tags_res = provide { std.sys.SystemFs } { try xb_data.TagRegistry.load("vanilla-data") }
+    let .Ok(tags) = tags_res else { assert false; return }
+    let .Some(leaf_d7) = reg.state_from_name_and_props("minecraft:oak_leaves", gr_prop_map("distance", "7")) else { assert false; return }
+    let .Some(leaf_d1) = reg.state_from_name_and_props("minecraft:oak_leaves", gr_prop_map("distance", "1")) else { assert false; return }
+    let .Some(oak_log) = reg.state_from_name_and_props("minecraft:oak_log", gr_prop_map("axis", "y")) else { assert false; return }
+    let facts = xb_blocks.ObuFacts.from_registry(reg, .Some(tags), .None, .None)
+
+    let world = xb_world_core.WorldMap.new()
+    let positions: Vec<xb_math.ChunkPos> = []
+    loop (dz: i32 = -1) {
+        if dz > 1 { break }
+        loop (dx: i32 = -1) {
+            if dx > 1 { break }
+            let cp = xb_math.ChunkPos.new(dx, dz)
+            let col = xb_world_core.ChunkColumn.empty(cp, 0, 1u64, 0u32)
+            if dx == 0 && dz == 0 {
+                // Interior leaf at distance=7 adjacent to log -> must settle to distance=1 and drop tick.
+                let _ = col.set_block(8u64, 4, 8u64, oak_log)
+                let _ = col.set_block(9u64, 4, 8u64, leaf_d7)
+                col.schedule_block_tick("minecraft:oak_leaves", 9, 4, 8, 1, 0)
+            }
+            if dx == 1 && dz == 0 {
+                // No live ticks reach this rim chunk. Even its no-op tick survives.
+                let _ = col.set_block(8u64, 4, 8u64, oak_log)
+                let _ = col.set_block(9u64, 4, 8u64, leaf_d1)
+                col.schedule_block_tick("minecraft:oak_leaves", 16 + 9, 4, 8, 1, 0)
+                let _ = col.set_block(15u64, 4, 8u64, leaf_d7)
+                col.schedule_block_tick("minecraft:oak_leaves", 16 + 15, 4, 8, 1, 0)
+                col.schedule_block_tick("minecraft:oak_leaves", 16 + 15, 4, 8, 1, 0)
+            }
+            positions.push(cp)
+            world.insert_chunk(move col)
+            continue(dx + 1)
+        }
+        continue(dz + 1)
+    }
+
+    let replay = replay_post_processing_world(move world, facts, 42i64, "minecraft:overworld", positions.view_of(), Set.new())
+    assert replay.ticks_by_chunk.is_empty()
+
+    let .Some(center) = replay.world.get_chunk_view(xb_math.ChunkPos.new(0, 0)) else { assert false; return }
+    assert center.get_block(9u64, 4, 8u64) == leaf_d1
+    assert center.block_ticks.is_empty()
+
+    let .Some(rim) = replay.world.get_chunk_view(xb_math.ChunkPos.new(1, 0)) else { assert false; return }
+    assert rim.block_ticks.len() == 3u64
+    assert rim.block_ticks[0].x == 25
+    assert rim.block_ticks[1].x == 31 && rim.block_ticks[2].x == 31
+}
+
+@tag("vanilla")
+test "replay_post_processing_world resolves final leaf and fluid ticks before settling" {
+    let reg_res = provide { std.sys.SystemFs } { try xb_data.BlockRegistry.load("vanilla-data") }
+    let .Ok(reg) = reg_res else { assert false; return }
+    let tags_res = provide { std.sys.SystemFs } { try xb_data.TagRegistry.load("vanilla-data") }
+    let .Ok(tags) = tags_res else { assert false; return }
+    let .Some(dark_d7) = reg.state_from_name_and_props("minecraft:dark_oak_leaves", gr_prop_map("distance", "7")) else { assert false; return }
+    let .Some(stone) = reg.state_from_name_and_props("minecraft:stone", Map.new()) else { assert false; return }
+    let .Some(water) = reg.state_from_name_and_props("minecraft:water", gr_prop_map("level", "0")) else { assert false; return }
+    let facts = xb_blocks.ObuFacts.from_registry(reg, .Some(tags), .None, .None)
+
+    let world = xb_world_core.WorldMap.new()
+    let cp = xb_math.ChunkPos.new(0, 0)
+    let col = xb_world_core.ChunkColumn.empty(cp, 0, 1u64, 0u32)
+    // Leaf overwritten after scheduling: must resolve to dark_oak_leaves (preserving duplicate).
+    let _ = col.set_block(15u64, 4, 8u64, dark_d7)
+    col.schedule_block_tick("minecraft:birch_leaves", 15, 4, 8, 1, 0)
+    col.schedule_block_tick("minecraft:birch_leaves", 15, 4, 8, 1, 0)
+    // Fluid gone -> discarded; fluid present -> kept with duplicate.
+    let _ = col.set_block(4u64, 4, 4u64, stone)
+    col.schedule_fluid_tick("minecraft:water", 4, 4, 4, 0, 0)
+    let _ = col.set_block(5u64, 4, 4u64, water)
+    col.schedule_fluid_tick("minecraft:water", 5, 4, 4, 0, 0)
+    col.schedule_fluid_tick("minecraft:water", 5, 4, 4, 0, 0)
+    world.insert_chunk(move col)
+
+    let positions: Vec<xb_math.ChunkPos> = [cp]
+    let replay = replay_post_processing_world(move world, facts, 42i64, "minecraft:overworld", positions.view_of(), Set.new())
+    let .Some(out) = replay.world.get_chunk_view(cp) else { assert false; return }
+    assert out.block_ticks.len() == 2u64
+    assert out.block_ticks[0].id == "minecraft:dark_oak_leaves"
+    assert out.block_ticks[1].id == "minecraft:dark_oak_leaves"
+    assert out.fluid_ticks.len() == 2u64
+    assert out.fluid_ticks[0].id == "minecraft:water"
+    assert out.fluid_ticks[1].id == "minecraft:water"
+}

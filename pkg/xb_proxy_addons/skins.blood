@@ -1,0 +1,1022 @@
+/// Skin texture service: bounded local `skins.json` cache, per-player overrides,
+/// per-player cooldowns, strict public URL validation/redaction, gated URL provider
+/// selection (no arbitrary raw fetches or credentials), and Mojang session-server
+/// texture lookup through `xb_ossl.Ossl.https_get` when enabled, with
+/// case-insensitive keys and TTL expiry for both positive and negative entries.
+namespace xb_proxy_addons
+
+pub const DEFAULT_SKIN_CACHE_TTL_SECS: u64 = 86_400
+pub const DEFAULT_SKIN_NEGATIVE_TTL_SECS: u64 = 300
+pub const DEFAULT_SKIN_COOLDOWN_SECS: u64 = 30
+pub const MAX_SKIN_CACHE_ENTRIES: u64 = 50_000
+pub const MAX_SKIN_OVERRIDES: u64 = 50_000
+pub const MAX_SKIN_COOLDOWNS: u64 = 20_000
+pub const MAX_PROFILE_TEXTURE_VALUE: u64 = 32_767
+pub const MAX_PROFILE_TEXTURE_SIGNATURE: u64 = 1_024
+
+pub struct SkinTexture {
+    pub value: str
+    pub signature: str
+}
+
+@derive(Copy, Eq, Show)
+pub enum SkinOverrideKind {
+    PlayerName
+    SignedTexture
+}
+
+pub struct SkinOverride {
+    pub kind: SkinOverrideKind
+    pub name: str
+    pub texture: SkinTexture
+}
+
+pub fn SkinOverride.player_name(name: str) -> SkinOverride {
+    SkinOverride {
+        kind: SkinOverrideKind.PlayerName,
+        name: name.clone(),
+        texture: SkinTexture { value: "", signature: "" },
+    }
+}
+
+pub fn SkinOverride.signed_texture(tex: SkinTexture) -> SkinOverride {
+    SkinOverride {
+        kind: SkinOverrideKind.SignedTexture,
+        name: "",
+        texture: SkinTexture { value: tex.value.clone(), signature: tex.signature.clone() },
+    }
+}
+
+/// Non-secret metadata describing an authorized public URL-to-skin provider.
+/// Raw provider API keys and borrowed user credentials are never stored here.
+pub struct SkinUrlProviderConfig {
+    pub enabled: bool
+    pub endpoint_url: str
+    pub provider_name: str
+}
+
+pub fn SkinUrlProviderConfig.disabled() -> SkinUrlProviderConfig {
+    SkinUrlProviderConfig {
+        enabled: false,
+        endpoint_url: "",
+        provider_name: "",
+    }
+}
+
+priv struct CachedSkinEntry {
+    value: str
+    signature: str
+    fetched_ms: u64
+    expires_ms: u64
+    has_timestamp: bool
+}
+
+pub struct SkinService {
+    pub enabled: bool
+    pub cache_ttl_secs: u64
+    pub negative_cache_ttl_secs: u64
+    pub cooldown_secs: u64
+    priv cache: Map<str, CachedSkinEntry>
+    priv negative: Map<str, u64>
+    priv overrides: Map<str, SkinOverride>
+    priv cooldowns: Map<str, u64>
+    priv url_provider: SkinUrlProviderConfig
+    priv fetch_remote: bool
+}
+
+pub fn SkinService.new(enabled: bool) -> SkinService {
+    SkinService {
+        enabled: enabled,
+        cache_ttl_secs: DEFAULT_SKIN_CACHE_TTL_SECS,
+        negative_cache_ttl_secs: DEFAULT_SKIN_NEGATIVE_TTL_SECS,
+        cooldown_secs: DEFAULT_SKIN_COOLDOWN_SECS,
+        cache: Map.new(),
+        negative: Map.new(),
+        overrides: Map.new(),
+        cooldowns: Map.new(),
+        url_provider: SkinUrlProviderConfig.disabled(),
+        fetch_remote: enabled,
+    }
+}
+
+pub fn SkinService.new_offline(enabled: bool) -> SkinService {
+    let svc = SkinService.new(enabled)
+    svc.fetch_remote = false
+    svc
+}
+
+pub fn SkinService.set_fetch_remote(mut svc: SkinService, enabled: bool) {
+    svc.fetch_remote = enabled
+}
+
+pub fn SkinService.can_fetch_remote(svc: SkinService) -> bool {
+    svc.enabled && svc.fetch_remote
+}
+
+priv fn skin_key(username: str) -> str {
+    std.text.ascii_lower_str(username.trim())
+}
+
+priv fn skin_saturating_mul_1000(secs: u64) -> u64 {
+    if secs > std.u64.MAX / 1_000u64 {
+        std.u64.MAX
+    } else {
+        secs * 1_000u64
+    }
+}
+
+/// Validates a Minecraft skin/username strictly as `[A-Za-z0-9_]{1,16}`
+/// (blocks path traversal, query injection, and fragment injection).
+pub fn is_valid_skin_name(name: str) -> bool {
+    if name.is_empty() || name.len() > 16u64 {
+        return false
+    }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        let ok = (b >= 'a' && b <= 'z')
+            || (b >= 'A' && b <= 'Z')
+            || (b >= '0' && b <= '9')
+            || b == '_'
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+priv fn skin_entry_expired(e: CachedSkinEntry, ttl_secs: u64, now_ms: u64) -> bool {
+    if e.expires_ms > 0u64 && now_ms >= e.expires_ms {
+        return true
+    }
+    if e.has_timestamp {
+        if ttl_secs == 0u64 {
+            return true
+        }
+        let ttl_ms = skin_saturating_mul_1000(ttl_secs)
+        if now_ms < e.fetched_ms || now_ms - e.fetched_ms > ttl_ms {
+            return true
+        }
+    }
+    false
+}
+
+priv fn skin_neg_active(missed_ms: u64, neg_ttl_secs: u64, now_ms: u64) -> bool {
+    if neg_ttl_secs == 0u64 {
+        return false
+    }
+    let ttl_ms = skin_saturating_mul_1000(neg_ttl_secs)
+    now_ms >= missed_ms && now_ms - missed_ms <= ttl_ms
+}
+
+/// Validates a signed Minecraft `textures` property against wire codec bounds.
+/// Rejects empty values, missing signatures, and oversized fields.
+pub fn is_valid_signed_skin_texture(tex: SkinTexture) -> bool {
+    tex.value.len() > 0u64
+        && tex.value.len() <= MAX_PROFILE_TEXTURE_VALUE
+        && tex.signature.len() > 0u64
+        && tex.signature.len() <= MAX_PROFILE_TEXTURE_SIGNATURE
+}
+
+priv fn skin_all_ascii_digits(s: str) -> bool {
+    if s.is_empty() {
+        return false
+    }
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b < '0' || b > '9' {
+            return false
+        }
+    }
+    true
+}
+
+priv fn skin_all_hex_digits(s: str) -> bool {
+    if s.is_empty() {
+        return false
+    }
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        let ok = (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+priv fn skin_find_byte(s: str, needle: u8, start: u64) -> Option<u64> {
+    for i in start..s.len() {
+        if s.byte(i) == needle {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn skin_find_last_byte(s: str, needle: u8) -> Option<u64> {
+    let found: Option<u64> = .None
+    for i in 0u64..s.len() {
+        if s.byte(i) == needle {
+            found = .Some(i)
+        }
+    }
+    found
+}
+
+priv fn skin_authority_end(rest: str) -> u64 {
+    for i in 0u64..rest.len() {
+        let b = rest.byte(i)
+        if b == '/' || b == '?' || b == '#' {
+            return i
+        }
+    }
+    rest.len()
+}
+
+priv fn skin_validate_port(port_str: str) -> bool {
+    if port_str.is_empty() || port_str.len() > 5u64 || !skin_all_ascii_digits(port_str) {
+        return false
+    }
+    if port_str.len() > 1u64 && port_str.byte(0u64) == '0' {
+        return false
+    }
+    let port = try {
+        std.num.parse_u64(port_str)?
+    } catch {
+        std.Malformed { .. } => return false,
+        std.Overflow { .. } => return false,
+    }
+    port >= 1u64 && port <= 65_535u64
+}
+
+priv fn skin_validate_host_labels(host: str) -> bool {
+    if !host.contains(".") || host.starts_with(".") || host.contains("..") {
+        return false
+    }
+    let parts = host.split(".")
+    if parts.len() < 2u64 {
+        return false
+    }
+    for i in 0u64..parts.len() {
+        let lbl = parts[i]
+        if lbl.is_empty() || lbl.len() > 63u64 || lbl.starts_with("-") || lbl.ends_with("-") {
+            return false
+        }
+        for j in 0u64..lbl.len() {
+            let b = lbl.byte(j)
+            let ok = (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '-'
+            if !ok {
+                return false
+            }
+        }
+    }
+    let last = parts[parts.len() - 1u64]
+    if skin_all_ascii_digits(last) {
+        return false
+    }
+    if last.starts_with("0x") && last.len() > 2u64 && skin_all_hex_digits(last[2u64..last.len()].clone()) {
+        return false
+    }
+    true
+}
+
+priv fn skin_is_valid_provider_name(name: str) -> bool {
+    if name.is_empty() || name.len() > 32u64 {
+        return false
+    }
+    for i in 0u64..name.len() {
+        let b = name.byte(i)
+        let ok = (b >= 'a' && b <= 'z')
+            || (b >= 'A' && b <= 'Z')
+            || (b >= '0' && b <= '9')
+            || b == '.'
+            || b == '_'
+            || b == '-'
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+/// Returns `true` if `ip` (including canonicalized IPv4-mapped IPv6 addresses)
+/// is loopback, private, link-local, metadata, unspecified, CGNAT, benchmarking,
+/// multicast, or reserved.
+pub fn is_forbidden_skin_ip(ip: ParsedIp) -> bool {
+    let is_mapped_v4 = ip.is_v6 && ip.w0 == 0u32 && ip.w1 == 0u32 && ip.w2 == 0xFFFFu32
+    if ip.is_v6 && !is_mapped_v4 {
+        let s0 = (ip.w0 >> 16u32) & 0xFFFFu32
+        let s1 = ip.w0 & 0xFFFFu32
+        let is_loopback = ip.w0 == 0u32 && ip.w1 == 0u32 && ip.w2 == 0u32 && ip.w3 == 1u32
+        let is_unspec = ip.w0 == 0u32 && ip.w1 == 0u32 && ip.w2 == 0u32 && ip.w3 == 0u32
+        let is_multicast = (s0 & 0xFF00u32) == 0xFF00u32
+        let is_ula = (s0 & 0xFE00u32) == 0xFC00u32
+        let is_link_local = (s0 & 0xFFC0u32) == 0xFE80u32
+        let is_site_local = (s0 & 0xFFC0u32) == 0xFEC0u32
+        let is_discard = s0 == 0x0100u32 && s1 == 0u32 && ip.w1 == 0u32
+        is_loopback || is_unspec || is_multicast || is_ula || is_link_local || is_site_local || is_discard
+    } else {
+        let v4 = if is_mapped_v4 { ip.w3 } else { ip.v4 }
+        let o0 = (v4 >> 24u32) & 0xFFu32
+        let o1 = (v4 >> 16u32) & 0xFFu32
+        o0 == 0u32
+            || o0 == 10u32
+            || (o0 == 100u32 && (o1 & 0xC0u32) == 64u32)
+            || o0 == 127u32
+            || (o0 == 169u32 && o1 == 254u32)
+            || (o0 == 172u32 && o1 >= 16u32 && o1 <= 31u32)
+            || (o0 == 192u32 && o1 == 168u32)
+            || (o0 == 198u32 && (o1 == 18u32 || o1 == 19u32))
+            || o0 >= 224u32
+    }
+}
+
+/// Validates a candidate skin URL syntactically without performing DNS or network I/O.
+/// Blocks non-http(s) schemes, control characters, embedded credentials, local/internal
+/// hostnames, and forbidden private/loopback/link-local/mapped IP literals.
+/// Returns `.None` when valid, or a redacted public error message when rejected.
+pub fn validate_public_skin_url(raw_url: str) -> Option<str> {
+    if raw_url.is_empty() {
+        return .Some("Invalid skin URL (must start with https:// or http://).")
+    }
+    for i in 0u64..raw_url.len() {
+        let b = raw_url.byte(i)
+        if b <= 0x20u8 || b == 0x7Fu8 {
+            return .Some("Invalid skin URL (contains whitespace or control characters).")
+        }
+    }
+    let lower = std.text.ascii_lower_str(raw_url)
+    let scheme_len = if lower.starts_with("https://") {
+        8u64
+    } else if lower.starts_with("http://") {
+        7u64
+    } else {
+        return .Some("Only http:// or https:// skin URLs are allowed.")
+    }
+    let rest = raw_url[scheme_len..raw_url.len()].clone()
+    let auth_end = skin_authority_end(rest)
+    let auth = rest[0u64..auth_end].clone()
+    if auth.is_empty() {
+        return .Some("Skin URL is missing a valid host.")
+    }
+    if auth.contains("@") {
+        return .Some("Skin URL must not contain embedded credentials.")
+    }
+    if auth.contains("\\") {
+        return .Some("Invalid host in skin URL.")
+    }
+    if auth.starts_with("[") {
+        let close_opt = skin_find_byte(auth, ']', 1u64)
+        let .Some(close_idx) = close_opt else {
+            return .Some("Invalid IPv6 host in skin URL.")
+        }
+        let host = auth[1u64..close_idx].clone()
+        if close_idx + 1u64 < auth.len() {
+            if auth.byte(close_idx + 1u64) != ':' {
+                return .Some("Invalid host or port in skin URL.")
+            }
+            let port_str = auth[close_idx + 2u64..auth.len()].clone()
+            if !skin_validate_port(port_str) {
+                return .Some("Invalid port in skin URL.")
+            }
+        }
+        let .Some(ip) = parse_ip_addr(host) else {
+            return .Some("Invalid IPv6 host in skin URL.")
+        }
+        if is_forbidden_skin_ip(ip) {
+            return .Some("Private, local, or reserved skin URL host is not allowed.")
+        }
+        return .None
+    }
+    let host_raw = ""
+    let colon_opt = skin_find_byte(auth, ':', 0u64)
+    if colon_opt is .Some(colon) {
+        host_raw = auth[0u64..colon].clone()
+        let port_str = auth[colon + 1u64..auth.len()].clone()
+        if port_str.contains(":") || !skin_validate_port(port_str) {
+            return .Some("Invalid host or port in skin URL.")
+        }
+    } else {
+        host_raw = auth.clone()
+    }
+    let host = std.text.ascii_lower_str(host_raw)
+    let host_end = host.len()
+    while host_end > 0u64 && host.byte(host_end - 1u64) == '.' {
+        host_end -= 1u64
+    }
+    let host_trimmed = host[0u64..host_end].clone()
+    if host_trimmed.is_empty() || host_trimmed.len() > 253u64 {
+        return .Some("Skin URL is missing a valid host.")
+    }
+    if host_trimmed == "localhost"
+        || host_trimmed.ends_with(".localhost")
+        || host_trimmed.ends_with(".local")
+        || host_trimmed.ends_with(".internal")
+    {
+        return .Some("Private, local, or reserved skin URL host is not allowed.")
+    }
+    if parse_ip_addr(host_trimmed) is .Some(ip) {
+        if is_forbidden_skin_ip(ip) {
+            return .Some("Private, local, or reserved skin URL host is not allowed.")
+        }
+        return .None
+    }
+    if !skin_validate_host_labels(host_trimmed) {
+        return .Some("Invalid host in skin URL.")
+    }
+    .None
+}
+
+pub fn is_public_skin_url(raw_url: str) -> bool {
+    validate_public_skin_url(raw_url) is .None
+}
+
+/// Parses `"<url>"` or `"<url> slim|classic"` into `(url, slim)`.
+pub fn parse_skin_url_arg(raw_value: str) -> Option<(str, bool)> {
+    let trimmed = raw_value.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    if skin_find_byte(trimmed, ' ', 0u64) is .Some(idx) {
+        let url = trimmed[0u64..idx].clone()
+        let rest = trimmed[idx + 1u64..trimmed.len()].trim()
+        if url.is_empty() || rest.is_empty() {
+            return .None
+        }
+        let variant = std.text.ascii_lower_str(rest)
+        if variant == "slim" {
+            return .Some((url, true))
+        }
+        if variant == "classic" {
+            return .Some((url, false))
+        }
+        return .None
+    }
+    .Some((trimmed, false))
+}
+
+/// Produces a redacted URL safe for public messages: strips any userinfo before
+/// the last `@`, removes query values and fragments, drops control characters,
+/// and replaces non-http(s) strings with `"[redacted-url]"`.
+pub fn redact_skin_url(raw_url: str) -> str {
+    let s = raw_url.trim()
+    if s.is_empty() {
+        return "[redacted-url]"
+    }
+    let lower = std.text.ascii_lower_str(s)
+    let scheme_len = if lower.starts_with("https://") {
+        8u64
+    } else if lower.starts_with("http://") {
+        7u64
+    } else {
+        return "[redacted-url]"
+    }
+    let scheme = if scheme_len == 8u64 { "https://" } else { "http://" }
+    let rest = s[scheme_len..s.len()].clone()
+    let auth_end = skin_authority_end(rest)
+    let auth = rest[0u64..auth_end].clone()
+    let host_part = match skin_find_last_byte(auth, '@') {
+        .Some(at_idx) => auth[at_idx + 1u64..auth.len()].clone(),
+        .None => auth,
+    }
+    if host_part.is_empty() {
+        return "[redacted-url]"
+    }
+    for i in 0u64..host_part.len() {
+        let b = host_part.byte(i)
+        if b <= 0x20u8 || b == 0x7Fu8 || b == '\\' {
+            return "[redacted-url]"
+        }
+    }
+    let tail = rest[auth_end..rest.len()].clone()
+    let path_end = tail.len()
+    let has_query = false
+    for i in 0u64..tail.len() {
+        let b = tail.byte(i)
+        if b == '?' {
+            path_end = i
+            has_query = true
+            break
+        }
+        if b == '#' || b <= 0x20u8 || b == 0x7Fu8 {
+            path_end = i
+            break
+        }
+    }
+    let out = ""
+    out.push(scheme)
+    out.push(host_part)
+    out.push(tail[0u64..path_end].clone())
+    if has_query {
+        out.push("?[redacted]")
+    }
+    if out.len() > 128u64 {
+        let cut = out.floor_char_boundary(128u64)
+        out[0u64..cut].clone()
+    } else {
+        out
+    }
+}
+
+priv fn skin_cooldown_active(last_ms: u64, cooldown_secs: u64, now_ms: u64) -> bool {
+    if cooldown_secs == 0u64 {
+        return false
+    }
+    let dur_ms = skin_saturating_mul_1000(cooldown_secs)
+    now_ms >= last_ms && now_ms - last_ms < dur_ms
+}
+
+priv fn skin_prune_cooldowns(mut svc: SkinService, now_ms: u64) {
+    let keys_src = svc.cooldowns.keys_view()
+    let keys: Vec<str> = Vec.with_capacity(keys_src.len())
+    for i in 0u64..keys_src.len() {
+        keys.push(keys_src[i].clone())
+    }
+    for i in 0u64..keys.len() {
+        let k = keys[i].clone()
+        if svc.cooldowns.lookup(k.clone()) is .Some(last_ms) {
+            if !skin_cooldown_active(last_ms, svc.cooldown_secs, now_ms) {
+                let _ = svc.cooldowns.remove(k)
+            }
+        }
+    }
+}
+
+/// Checks if `player` is on `/skin` cooldown without consuming it.
+/// Returns `.Some(remaining_secs)` (>= 1) when still cooling down.
+pub fn SkinService.check_cooldown_at(svc: SkinService, player: str, bypass: bool, now_ms: u64) -> Option<u64> {
+    if bypass || svc.cooldown_secs == 0u64 {
+        return .None
+    }
+    let key = skin_key(player)
+    if key.is_empty() {
+        return .None
+    }
+    let .Some(last_ms) = svc.cooldowns.lookup(key) else {
+        return .None
+    }
+    let dur_ms = skin_saturating_mul_1000(svc.cooldown_secs)
+    if now_ms >= last_ms && now_ms - last_ms < dur_ms {
+        let rem_secs = (dur_ms - (now_ms - last_ms)) / 1_000u64
+        return .Some(if rem_secs == 0u64 { 1u64 } else { rem_secs })
+    }
+    .None
+}
+
+/// Records a completed `/skin` change for `player`.
+pub fn SkinService.record_cooldown_at(mut svc: SkinService, player: str, now_ms: u64) {
+    if svc.cooldown_secs == 0u64 {
+        return
+    }
+    let key = skin_key(player)
+    if key.is_empty() || key.len() > 64u64 {
+        return
+    }
+    if svc.cooldowns.len() > MAX_SKIN_COOLDOWNS {
+        skin_prune_cooldowns(mut svc, now_ms)
+    }
+    if !svc.cooldowns.contains(key.clone()) && svc.cooldowns.len() >= MAX_SKIN_COOLDOWNS {
+        svc.cooldowns.clear()
+    }
+    svc.cooldowns.insert(key, now_ms)
+}
+
+/// Enforces per-player `/skin` cooldown; records timestamp only when allowed and not bypassed.
+pub fn SkinService.check_and_record_cooldown_at(mut svc: SkinService, player: str, bypass: bool, now_ms: u64) -> Option<u64> {
+    if svc.check_cooldown_at(player, bypass, now_ms) is .Some(rem) {
+        return .Some(rem)
+    }
+    if !bypass {
+        svc.record_cooldown_at(player, now_ms)
+    }
+    .None
+}
+
+/// Stores a bounded, validated named-player skin override (case-insensitive key).
+pub fn SkinService.set_player_override(mut svc: SkinService, player: str, skin_name: str) -> bool {
+    let clean_player = player.trim()
+    let clean_skin = skin_name.trim()
+    if !is_valid_skin_name(clean_player) || !is_valid_skin_name(clean_skin) {
+        return false
+    }
+    let key = skin_key(clean_player)
+    if !svc.overrides.contains(key.clone()) && svc.overrides.len() >= MAX_SKIN_OVERRIDES {
+        svc.overrides.clear()
+    }
+    svc.overrides.insert(key, SkinOverride.player_name(skin_key(clean_skin)))
+    true
+}
+
+/// Stores a bounded, signed custom texture override for `player`.
+/// Rejects invalid names, empty values, missing signatures, and oversized fields.
+pub fn SkinService.set_player_texture_override(mut svc: SkinService, player: str, tex: SkinTexture) -> bool {
+    let clean_player = player.trim()
+    if !is_valid_skin_name(clean_player) || !is_valid_signed_skin_texture(tex) {
+        return false
+    }
+    let key = skin_key(clean_player)
+    if !svc.overrides.contains(key.clone()) && svc.overrides.len() >= MAX_SKIN_OVERRIDES {
+        svc.overrides.clear()
+    }
+    svc.overrides.insert(key, SkinOverride.signed_texture(tex))
+    true
+}
+
+/// Clears any stored skin override for `player`. Returns `true` if one existed.
+pub fn SkinService.clear_player_override(mut svc: SkinService, player: str) -> bool {
+    let key = skin_key(player)
+    if key.is_empty() {
+        return false
+    }
+    svc.overrides.remove(key).is_some()
+}
+
+/// Returns the stored override for `player`, if any.
+pub fn SkinService.player_override(svc: SkinService, player: str) -> Option<SkinOverride> {
+    let key = skin_key(player)
+    if key.is_empty() {
+        return .None
+    }
+    match svc.overrides.lookup(key) {
+        .Some(ov) => .Some(SkinOverride {
+            kind: ov.kind,
+            name: ov.name.clone(),
+            texture: SkinTexture { value: ov.texture.value.clone(), signature: ov.texture.signature.clone() },
+        }),
+        .None => .None,
+    }
+}
+
+/// Configures an authorized public HTTPS URL signing provider (metadata only;
+/// no API keys or borrowed user credentials are stored or accepted).
+/// Returns `.None` on success or a safe public error message when rejected.
+pub fn SkinService.configure_url_provider(mut svc: SkinService, cfg: SkinUrlProviderConfig) -> Option<str> {
+    if !cfg.enabled {
+        svc.url_provider = SkinUrlProviderConfig.disabled()
+        return .None
+    }
+    let name = cfg.provider_name.trim()
+    if !skin_is_valid_provider_name(name) {
+        return .Some("Invalid URL skin provider name.")
+    }
+    let endpoint = cfg.endpoint_url.trim()
+    let lower = std.text.ascii_lower_str(endpoint)
+    if !lower.starts_with("https://") {
+        return .Some("URL skin provider endpoint must use https://.")
+    }
+    if validate_public_skin_url(endpoint) is .Some(err) {
+        return .Some(err)
+    }
+    svc.url_provider = SkinUrlProviderConfig {
+        enabled: true,
+        endpoint_url: endpoint,
+        provider_name: name,
+    }
+    .None
+}
+
+pub fn SkinService.url_provider_config(svc: SkinService) -> SkinUrlProviderConfig {
+    SkinUrlProviderConfig {
+        enabled: svc.url_provider.enabled,
+        endpoint_url: svc.url_provider.endpoint_url.clone(),
+        provider_name: svc.url_provider.provider_name.clone(),
+    }
+}
+
+/// Evaluates whether a URL skin request can proceed using an authorized public
+/// provider. Never fetches user-supplied URLs directly and never signs locally.
+pub fn SkinService.url_provider_reject_reason(svc: SkinService, raw_url: str) -> str {
+    if validate_public_skin_url(raw_url) is .Some(err) {
+        return err
+    }
+    if !svc.url_provider.enabled {
+        return "URL skin provider is not configured on this proxy. Use a Minecraft player name instead."
+    }
+    "Configured URL skin provider '${svc.url_provider.provider_name}' requires HTTPS POST with provider authentication, which is unavailable in the GET-only TLS transport."
+}
+
+/// Returns an unexpired, validly signed cached texture for `username`, or `.None`.
+pub fn SkinService.resolve_signed_cached_at(svc: SkinService, username: str, now_ms: u64) -> Option<SkinTexture> {
+    let key = skin_key(username)
+    if key.is_empty() {
+        return .None
+    }
+    let .Some(t) = svc.cache.lookup(key) else {
+        return .None
+    }
+    if skin_entry_expired(t, svc.cache_ttl_secs, now_ms) {
+        return .None
+    }
+    let tex = SkinTexture { value: t.value.clone(), signature: t.signature.clone() }
+    if !is_valid_signed_skin_texture(tex) {
+        return .None
+    }
+    .Some(tex)
+}
+
+priv fn prune_skin_cache(mut svc: SkinService, now_ms: u64) {
+    let keys_src = svc.cache.keys_view()
+    let keys: Vec<str> = Vec.with_capacity(keys_src.len())
+    for i in 0u64..keys_src.len() {
+        keys.push(keys_src[i].clone())
+    }
+    for i in 0u64..keys.len() {
+        let k = keys[i].clone()
+        if svc.cache.lookup(k.clone()) is .Some(entry) {
+            if skin_entry_expired(entry, svc.cache_ttl_secs, now_ms) {
+                let _ = svc.cache.remove(k)
+            }
+        }
+    }
+}
+
+priv fn prune_skin_negative(mut svc: SkinService, now_ms: u64) {
+    let keys_src = svc.negative.keys_view()
+    let keys: Vec<str> = Vec.with_capacity(keys_src.len())
+    for i in 0u64..keys_src.len() {
+        keys.push(keys_src[i].clone())
+    }
+    for i in 0u64..keys.len() {
+        let k = keys[i].clone()
+        if svc.negative.lookup(k.clone()) is .Some(missed_ms) {
+            if !skin_neg_active(missed_ms, svc.negative_cache_ttl_secs, now_ms) {
+                let _ = svc.negative.remove(k)
+            }
+        }
+    }
+}
+
+pub fn SkinService.from_json(enabled: bool, text: str) -> SkinService {
+    if text.len() == 0u64 || text.len() > 1_048_576u64 {
+        return SkinService.new(enabled)
+    }
+    let svc = SkinService.new(enabled)
+    let p = std.json.Pull.new(std.bytes.of_str(text).view_of())
+    let res: Option<()> = try {
+        p.enter_object()?
+        loop {
+            let key_opt = p.next_field_key()?
+            let .Some(key) = key_opt else { break }
+            let key_raw = std.text.from_utf8_slice(key) ?? ""
+            let name = skin_key(key_raw)
+            let pk = p.peek_kind()?
+            if pk is .Null {
+                p.read_null()?
+                continue
+            }
+            p.enter_object()?
+            let value = ""
+            let signature = ""
+            let expires_ms = 0u64
+            let invalid_expiry = false
+            loop {
+                let fk_opt = p.next_field_key()?
+                let .Some(fk) = fk_opt else { break }
+                let field = std.text.from_utf8_slice(fk) ?? ""
+                if field == "value" {
+                    value = p.read_str()?
+                } else if field == "signature" {
+                    signature = p.read_str()?
+                } else if field == "expires_ms" {
+                    let v = p.read_i64()?
+                    if v > 0i64 {
+                        expires_ms = v.to_u64()
+                    } else if v < 0i64 {
+                        invalid_expiry = true
+                    }
+                } else {
+                    p.skip_value()?
+                }
+            }
+            if !invalid_expiry && value.len() > 0u64 && value.len() <= 32767u64 && signature.len() <= 32767u64 && name.len() > 0u64 && name.len() <= 64u64 {
+                svc.cache.insert(name, CachedSkinEntry {
+                    value: value,
+                    signature: signature,
+                    fetched_ms: 0u64,
+                    expires_ms: expires_ms,
+                    has_timestamp: false,
+                })
+            }
+        }
+        .Some(())
+    } catch {
+        std.json.Bad { .. } => .None
+    }
+    if res is .Some(()) {
+        svc
+    } else {
+        SkinService.new(enabled)
+    }
+}
+
+pub fn SkinService.cached(svc: SkinService, username: str) -> Option<SkinTexture> {
+    let key = skin_key(username)
+    if key.is_empty() {
+        return .None
+    }
+    match svc.cache.lookup(key) {
+        .Some(t) => .Some(SkinTexture { value: t.value.clone(), signature: t.signature.clone() }),
+        .None => .None,
+    }
+}
+
+pub fn SkinService.cached_at(svc: SkinService, username: str, now_ms: u64) -> Option<SkinTexture> {
+    let key = skin_key(username)
+    if key.is_empty() {
+        return .None
+    }
+    let .Some(t) = svc.cache.lookup(key) else {
+        return .None
+    }
+    if skin_entry_expired(t, svc.cache_ttl_secs, now_ms) {
+        return .None
+    }
+    .Some(SkinTexture { value: t.value.clone(), signature: t.signature.clone() })
+}
+
+pub fn SkinService.put_cached_at(mut svc: SkinService, username: str, tex: SkinTexture, now_ms: u64) {
+    let key = skin_key(username)
+    if key.is_empty() || key.len() > 64u64 {
+        return
+    }
+    if svc.cache.len() > 20_000u64 {
+        prune_skin_cache(mut svc, now_ms)
+    }
+    if !svc.cache.contains(key.clone()) && svc.cache.len() >= 50_000u64 {
+        svc.cache.clear()
+    }
+    let _ = svc.negative.remove(key.clone())
+    svc.cache.insert(key, CachedSkinEntry {
+        value: tex.value.clone(),
+        signature: tex.signature.clone(),
+        fetched_ms: now_ms,
+        expires_ms: 0u64,
+        has_timestamp: true,
+    })
+}
+
+pub fn SkinService.put_negative_at(mut svc: SkinService, username: str, now_ms: u64) {
+    if svc.negative_cache_ttl_secs == 0u64 {
+        return
+    }
+    let key = skin_key(username)
+    if key.is_empty() || key.len() > 64u64 {
+        return
+    }
+    if svc.negative.len() > 20_000u64 {
+        prune_skin_negative(mut svc, now_ms)
+    }
+    if !svc.negative.contains(key.clone()) && svc.negative.len() >= 50_000u64 {
+        svc.negative.clear()
+    }
+    svc.negative.insert(key, now_ms)
+}
+
+pub fn SkinService.is_negatively_cached_at(svc: SkinService, username: str, now_ms: u64) -> bool {
+    let key = skin_key(username)
+    if key.is_empty() {
+        return false
+    }
+    let .Some(missed_ms) = svc.negative.lookup(key) else {
+        return false
+    }
+    skin_neg_active(missed_ms, svc.negative_cache_ttl_secs, now_ms)
+}
+
+/// Looks up a texture property at an explicit monotonic millisecond timestamp.
+/// Local cache is checked first (evicting expired entries); when enabled and not
+/// actively negatively cached, the Mojang session server is queried via the TLS shim.
+pub fn SkinService.resolve_at(mut svc: SkinService, username: str, uuid: [u8], now_ms: u64) -> Option<SkinTexture> needs { xb_ossl.Ossl } {
+    if !svc.enabled {
+        return .None
+    }
+    let clean = username.trim()
+    if !is_valid_skin_name(clean) {
+        return .None
+    }
+    let key = skin_key(clean)
+    if svc.cache.lookup(key.clone()) is .Some(t) {
+        if !skin_entry_expired(t, svc.cache_ttl_secs, now_ms) {
+            let tex = SkinTexture { value: t.value.clone(), signature: t.signature.clone() }
+            if is_valid_signed_skin_texture(tex) {
+                return .Some(tex)
+            }
+        }
+        let _ = svc.cache.remove(key.clone())
+    }
+    if !svc.fetch_remote {
+        return .None
+    }
+    if svc.negative.lookup(key.clone()) is .Some(missed_ms) {
+        if skin_neg_active(missed_ms, svc.negative_cache_ttl_secs, now_ms) {
+            return .None
+        }
+        let _ = svc.negative.remove(key.clone())
+    }
+    if uuid.len() != 16u64 {
+        return .None
+    }
+    let hex = hex_of(uuid)
+    let path = "/session/minecraft/profile/$hex?unsigned=false"
+    let h = std.bytes.of_str("sessionserver.mojang.com")
+    let p = std.bytes.of_str(path)
+    let out = std.bytes.Bytes.zeroed(262_144u64)
+    let n = xb_ossl.Ossl.https_get(h.view_of(), p.view_of(), 262_144u64, mut out.slice_mut(0u64, 262_144u64))
+    if n == -404i64 {
+        svc.put_negative_at(key, now_ms)
+        return .None
+    }
+    if n <= 0i64 || n > 262_144i64 {
+        return .None
+    }
+    let parsed = parse_profile_textures(out.view_of()[0u64..n.to_u64()])
+    match parsed {
+        .Some(t) => {
+            svc.put_cached_at(key, SkinTexture { value: t.value.clone(), signature: t.signature.clone() }, now_ms)
+            .Some(t)
+        },
+        .None => {
+            svc.put_negative_at(key, now_ms)
+            .None
+        },
+    }
+}
+
+/// Looks up a texture property using the monotonic clock for cache/negative expiry.
+pub fn SkinService.resolve(mut svc: SkinService, username: str, uuid: [u8]) -> Option<SkinTexture> needs { xb_ossl.Ossl, std.sys.Clock } {
+    svc.resolve_at(username, uuid, std.sys.Clock.now() / 1_000_000u64)
+}
+
+pub fn SkinService.invalidate(mut svc: SkinService, username: str) {
+    let key = skin_key(username)
+    let _ = svc.cache.remove(key.clone())
+    let _ = svc.negative.remove(key)
+}
+
+priv const HEX_DIGITS: str = "0123456789abcdef"
+
+pub fn hex_of(bytes: [u8]) -> str {
+    let out = ""
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        let hi = (b >> 4) & 15
+        let lo = b & 15
+        out.push_byte(HEX_DIGITS.byte(hi.to_u64()) & 127)
+        out.push_byte(HEX_DIGITS.byte(lo.to_u64()) & 127)
+    }
+    out
+}
+
+/// Extracts the signed `"textures"` property from a session-server profile JSON.
+priv fn parse_profile_textures(bytes: [u8]) -> Option<SkinTexture> {
+    let text = std.text.from_utf8_slice(bytes) catch { std.Malformed { .. } => return .None }
+    if text.len() > 262144u64 {
+        return .None
+    }
+    let p = std.json.Pull.new(bytes)
+    let res: Option<SkinTexture> = try {
+        p.enter_object()?
+        let found: Option<SkinTexture> = .None
+        loop {
+            let kopt = p.next_field_key()?
+            let .Some(k) = kopt else { break }
+            let key = std.text.from_utf8_slice(k) ?? ""
+            if key == "properties" {
+                p.enter_array()?
+                loop {
+                    let kind = p.next_elem_kind()?
+                    if kind is .None {
+                        break
+                    }
+                    p.enter_object()?
+                    let pname = ""
+                    let val = ""
+                    let sig = ""
+                    loop {
+                        let fkopt = p.next_field_key()?
+                        let .Some(fk) = fkopt else { break }
+                        let field = std.text.from_utf8_slice(fk) ?? ""
+                        if field == "name" {
+                            pname = p.read_str()?
+                        } else if field == "value" {
+                            val = p.read_str()?
+                        } else if field == "signature" {
+                            sig = p.read_str()?
+                        } else {
+                            p.skip_value()?
+                        }
+                    }
+                    if pname == "textures" && val.len() > 0u64 && val.len() <= MAX_PROFILE_TEXTURE_VALUE && sig.len() > 0u64 && sig.len() <= MAX_PROFILE_TEXTURE_SIGNATURE && (found is .None) {
+                        found = .Some(SkinTexture { value: val.clone(), signature: sig.clone() })
+                    }
+                }
+            } else {
+                p.skip_value()?
+            }
+        }
+        found
+    } catch {
+        std.json.Bad { .. } => .None
+    }
+    res
+}

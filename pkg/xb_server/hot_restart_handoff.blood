@@ -32,6 +32,7 @@ pub fn hot_restart_poll(mut srv: ServerState) -> bool needs { std.sys.Stdio, xb_
     if xb_hot_restart.take_stop_flag() {
         srv.should_stop = true
     }
+    admin_try_request_restart(mut srv)
     let requested = xb_hot_restart.take_restart_flag()
     if srv.hot_standby is .Some((sock, pid, give_up)) {
         if srv.should_stop {
@@ -244,8 +245,9 @@ priv fn send_handoff_frames(
 pub fn hot_restart_execute(
     mut srv: ServerState,
     reactor: std.sync.Shared<std.sync.Mutex<xb_net.LiveReactor>>,
-) needs { xb_hot_restart.HotRestartProc, xb_hot_restart.HotRestartSys, std.sys.Fs, std.sys.Poll, std.sys.Stdio } {
+) needs { xb_net.NetTransport, xb_hot_restart.HotRestartProc, xb_hot_restart.HotRestartSys, std.sys.Fs, std.sys.Poll, std.sys.Stdio } {
     let .Some((sock, child_pid, _)) = srv.hot_standby else { return }
+    mode_windows_end_all(mut srv)
     match save_all_world(mut srv) {
         .Ok(n) => srv.log_line("Hot restart: saved $n dirty chunks"),
         .Err(e) => {
@@ -490,6 +492,7 @@ priv fn standby_run_loop(
         }
         if hot_restart_poll(mut srv) {
             if !srv.should_stop {
+                plugin_editors_finish_shutdown(mut srv)
                 xb_net.FramePool.drain(frames, reactor)
                 hot_restart_execute(mut srv, reactor)
             }
@@ -497,7 +500,7 @@ priv fn standby_run_loop(
         if srv.should_stop {
             break
         }
-        srv.unix_millis = std.time.wall_ns() / 1_000_000i64
+        sample_server_clocks(mut srv)
         let t0 = std.time.Timer.start()
         step_tick(mut srv, .Some(0u64))
         standby_poll_rcon_once(mut rcon_opt, mut srv, mut cmd_buf)
@@ -552,7 +555,6 @@ pub fn run_hot_standby(
     // its players, then tell it to hand over.
     let srv = ServerState.new(move config, move synced, move vdata)
     load_static_data(mut srv)
-    srv.static_data_loaded = true
     if !send_msg_ok(standby_fd, xb_hot_restart.HandoffMsg.Hello {
         protocol_version: xb_proto.PROTOCOL_VERSION,
         generation: 0u64,
@@ -761,6 +763,7 @@ priv fn run_standby_session(
                         xb_net.FramePool.flush_ready(frames, layer)
                         srv.log_line("Hot standby active: players=${srv.play_conns.len()} tick=${srv.tick}")
                         standby_run_loop(mut srv, mut rcon_opt, frames, layer)
+                        plugin_editors_finish_shutdown(mut srv)
                         shutdown_plugins(mut srv)
                         shutdown_world(mut srv)
                         xb_net.NetTransport.shutdown()

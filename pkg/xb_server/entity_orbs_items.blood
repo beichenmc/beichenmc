@@ -57,6 +57,7 @@ priv fn s8_broadcast_orb_add(mut srv: ServerState, orb: S8XpOrb) needs { xb_net.
 }
 
 priv fn s8_broadcast_orb_remove(mut srv: ServerState, entity_id: i32, dim: u8, x: f64, z: f64) needs { xb_net.NetTransport } {
+    s8_set_entity_dim_u8(mut srv, entity_id, 0u8)
     tr_remove_entity(mut srv, entity_id)
 }
 
@@ -99,9 +100,10 @@ priv fn s8_spawn_one_orb(mut srv: ServerState, x: f64, y: f64, z: f64, value: i3
     let vx = (srv.stage8.rng.next_double() * 0.2 - 0.1) * 2.0
     let vy = srv.stage8.rng.next_double() * 0.2 * 2.0
     let vz = (srv.stage8.rng.next_double() * 0.2 - 0.1) * 2.0
+    let dim = srv.stage8.pending_dim
     let orb = S8XpOrb {
         entity_id: eid,
-        dim: srv.stage8.pending_dim,
+        dim,
         x, y, z,
         vx, vy, vz,
         yaw,
@@ -112,6 +114,7 @@ priv fn s8_spawn_one_orb(mut srv: ServerState, x: f64, y: f64, z: f64, value: i3
         following: 0,
         alive: true,
     }
+    s8_set_entity_dim_u8(mut srv, eid, dim)
     let orb_copy = orb.clone()
     srv.stage8.xp_orbs.push(move orb)
     s8_broadcast_orb_add(mut srv, orb_copy)
@@ -166,9 +169,10 @@ pub fn spawn_xp_orb_raw(
 ) needs { xb_net.NetTransport } {
     let eid = srv.next_entity_id
     srv.next_entity_id += 1
+    let dim = srv.stage8.pending_dim
     let orb = S8XpOrb {
         entity_id: eid,
-        dim: srv.stage8.pending_dim,
+        dim,
         x, y, z,
         vx, vy, vz,
         yaw: 0.0f32,
@@ -179,6 +183,7 @@ pub fn spawn_xp_orb_raw(
         following: 0,
         alive: true,
     }
+    s8_set_entity_dim_u8(mut srv, eid, dim)
     let orb_copy = orb.clone()
     srv.stage8.xp_orbs.push(move orb)
     s8_broadcast_orb_add(mut srv, orb_copy)
@@ -217,7 +222,7 @@ priv fn s8_orb_attraction(mut srv: ServerState, orb: S8XpOrb) -> (i32, f64, f64,
         }
     }
     if !keep_current {
-        let ids = srv.play_conns.items_view()
+        let ids = snapshot_play_conns(srv)
         for i in 0..ids.len() {
             if srv.sessions.get_view(ids[i]) is .Some(p) {
                 if p.vitals.dead || p.vitals.gamemode == .Spectator || s8_dim_to_u8(stage10_player_dim(srv.stage10, ids[i])) != orb.dim {
@@ -317,7 +322,7 @@ priv fn s8_give_xp_to_session(mut srv: ServerState, mut s: Session, amount: i32)
     let _ = send_set_experience(mut srv, s.conn_id, s.xp_progress, s.xp_level, s.xp_total)
 }
 
-priv fn s8_orb_player_touch(mut srv: ServerState, conn_raw: u64, orb_index: u64) needs { xb_net.NetTransport } {
+priv fn s8_orb_player_touch(mut srv: ServerState, conn_raw: u64, orb_index: u64) needs { xb_net.NetTransport, xb_plugins.HotLoader } {
     let orb = srv.stage8.xp_orbs[orb_index]
     if !orb.alive {
         return
@@ -347,7 +352,7 @@ priv fn s8_orb_player_touch(mut srv: ServerState, conn_raw: u64, orb_index: u64)
         player_id: s.entity_id,
         amount: 1,
     }.encode(mut srv.writer)
-    let _ = send_packet_from_writer(mut srv, s.conn_id, xb_proto.PLAY_CB_TAKE_ITEM_ENTITY)
+    tr_broadcast_to_trackers_and_conn(mut srv, orb.entity_id, conn_raw, xb_proto.PLAY_CB_TAKE_ITEM_ENTITY)
     srv.sessions.insert(conn_raw, move s)
     srv.stage8.xp_orbs[orb_index].count -= 1i32
     if srv.stage8.xp_orbs[orb_index].count <= 0i32 {
@@ -356,11 +361,11 @@ priv fn s8_orb_player_touch(mut srv: ServerState, conn_raw: u64, orb_index: u64)
     }
 }
 
-priv fn s8_orb_pickup_scan(mut srv: ServerState) needs { xb_net.NetTransport } {
+priv fn s8_orb_pickup_scan(mut srv: ServerState) needs { xb_net.NetTransport, xb_plugins.HotLoader } {
     if srv.stage8.xp_orbs.is_empty() || srv.play_conns.is_empty() {
         return
     }
-    let ids = srv.play_conns.items_view()
+    let ids = snapshot_play_conns(srv)
     for pi in 0..ids.len() {
         let cid = ids[pi]
         let px: f64 = 0.0
@@ -573,7 +578,7 @@ priv fn s8_tick_xp_orb(mut srv: ServerState, i: u64) needs { xb_net.NetTransport
     }
 }
 
-priv fn s8_tick_xp_orbs(mut srv: ServerState) needs { xb_net.NetTransport } {
+priv fn s8_tick_xp_orbs(mut srv: ServerState) needs { xb_net.NetTransport, xb_plugins.HotLoader } {
     if srv.stage8.xp_orbs.is_empty() {
         return
     }
@@ -657,7 +662,10 @@ priv fn s8_current_at(
     let body = xb_mobs.MobBox {
         min_x: x - half, min_y: y, min_z: z - half, max_x: x + half, max_y: y + height, max_z: z + half,
     }
-    xb_mobs.current_at(er_world(srv, dim), srv.stage8.node_table, body, vx, vz, dim == 1u8)
+    match er_world(srv, dim) {
+        .Some(world) => xb_mobs.current_at(world, srv.stage8.node_table, body, vx, vz, dim == 1u8),
+        .None => (0.0, 0.0, 0.0),
+    }
 }
 
 /// What burns or stings a lying item this tick: lava and soul fire 4, fire 2, cactus 1.
@@ -721,7 +729,7 @@ priv fn s8_item_resists(srv: ServerState, stack: xb_menu.ItemStack, kind: xb_com
 priv fn s8_item_can_merge(srv: ServerState, idx: u64) -> bool {
     let v = srv.entities.rows.view_of()
     if !v.alive[idx] || v.kind[idx] != xb_entity.EntityKind.DroppedItem
-        || v.pickup_delay[idx] == xb_entity.NEVER_PICKED_UP || v.age_ticks[idx] >= ITEM_DESPAWN_TICKS
+        || v.pickup_delay[idx] == xb_entity.NEVER_PICKED_UP || v.age_ticks[idx].cast_signed() == -32768 || v.age_ticks[idx].cast_signed() >= ITEM_DESPAWN_TICKS.cast_signed()
     {
         return false
     }
@@ -734,6 +742,7 @@ priv fn s8_item_can_merge(srv: ServerState, idx: u64) -> bool {
 /// Takes an absorbed item out of the world and off every client.
 priv fn s8_drop_absorbed_item(mut srv: ServerState, eid: i32) needs { xb_net.NetTransport } {
     let _ = srv.ground_stacks.remove(eid)
+    give_clear_item_target(mut srv, eid)
     if srv.entities.slot_by_entity_id(eid) is .Some(slot) {
         if srv.entities.handle_of_slot(slot) is .Some(h) {
             let _ = srv.entities.despawn(h)
@@ -747,6 +756,9 @@ priv fn s8_drop_absorbed_item(mut srv: ServerState, eid: i32) needs { xb_net.Net
 
 /// Sizes of two lying stacks that fit together, or zeros when they do not.
 priv fn s8_joinable_counts(srv: ServerState, eid: i32, other: i32) -> (u8, u8) {
+    if !give_same_item_target(srv, eid, other) {
+        return (0u8, 0u8)
+    }
     let .Some(a) = srv.ground_stacks.get_view(eid) else { return (0u8, 0u8) }
     let .Some(b) = srv.ground_stacks.get_view(other) else { return (0u8, 0u8) }
     if xb_menu.can_stack_with(a, b) && a.count.to_u32() + b.count.to_u32() <= a.max_stack.to_u32() {
@@ -763,7 +775,7 @@ priv fn s8_join_items(
     {
         let v = srv.entities.rows.view_of_mut()
         let delay = std.num.max(v.pickup_delay[keep_idx], v.pickup_delay[drop_idx])
-        let age = std.num.min(v.age_ticks[keep_idx], v.age_ticks[drop_idx])
+        let age = std.num.min(v.age_ticks[keep_idx].cast_signed(), v.age_ticks[drop_idx].cast_signed()).cast_unsigned()
         v.item_count[keep_idx] = count
         v.pickup_delay[keep_idx] = delay
         v.age_ticks[keep_idx] = age
@@ -872,7 +884,9 @@ pub fn s8_tick_ground_items(mut srv: ServerState) needs { xb_net.NetTransport } 
         }
         {
             let v = srv.entities.rows.view_of_mut()
-            v.age_ticks[idx] = v.age_ticks[idx] + 1u32
+            if !is_item || age.cast_signed() != -32768 {
+                v.age_ticks[idx] = if age == std.u32.MAX { 0u32 } else { v.age_ticks[idx] + 1u32 }
+            }
             if v.hurt_time[idx] > 0u8 { v.hurt_time[idx] = v.hurt_time[idx] - 1u8 }
             if !is_player && v.invuln_ticks[idx] > 0u8 { v.invuln_ticks[idx] = v.invuln_ticks[idx] - 1u8 }
             if v.pickup_delay[idx] > 0u16 && v.pickup_delay[idx] != xb_entity.NEVER_PICKED_UP { v.pickup_delay[idx] = v.pickup_delay[idx] - 1u16 }
@@ -913,7 +927,7 @@ pub fn s8_tick_ground_items(mut srv: ServerState) needs { xb_net.NetTransport } 
             vy = vy - 0.04
         }
         // Resting item skips the move and the friction on three of every four ticks.
-        let lane = age.cast_signed() + 1i32 + eid
+        let lane = if age.cast_signed() == -32768 { (srv.tick % 4u64).to_i32() } else { age.cast_signed() + 1i32 + eid }
         let horizontal_sq = vx * vx + vz * vz
         if on_ground && !(horizontal_sq > 9.999999747378752e-6) && (lane % 4) != 0i32 {
             let v = srv.entities.rows.view_of_mut()
@@ -936,6 +950,7 @@ pub fn s8_tick_ground_items(mut srv: ServerState) needs { xb_net.NetTransport } 
             y += mv.y
             z += mv.z
         }
+        let ground_changed = on_ground != mv.on_ground
         on_ground = mv.on_ground
         let rest = s8_restitute_move(
             srv, y + 0.125, x, z, vx, vy, vz, mv.x, mv.y, mv.z, 0.04, 0.9800000190734863, false,
@@ -984,7 +999,9 @@ pub fn s8_tick_ground_items(mut srv: ServerState) needs { xb_net.NetTransport } 
         es_entity_contact(mut srv, dim, eid, x, y, z, 0.125, 0.25, on_ground, false, false)
         s8_arm_item_portal(mut srv, eid, dim, x, y, z)
         let itid = srv.dropped_item_entity_type_id
-        if s8_type_due(age, s8_type_update_interval(srv, itid)) {
+        // The resting lane can skip every scheduled update. Send the ground edge
+        // immediately, including takeoff so the next landing is absolute again.
+        if ground_changed || s8_type_due(age, s8_type_update_interval(srv, itid)) {
             s8_emit_entity_move_delta(mut srv, eid, srv.dropped_item_entity_type_id, dim, x, y, z, 0.0f32, 0.0f32, on_ground)
             if s8_type_track_deltas(srv, itid) {
                 s8_send_entity_motion(mut srv, eid, itid, dim, x, z, vx, vy, vz, .None)
@@ -1232,47 +1249,19 @@ priv fn s8_broadcast_extra_add(mut srv: ServerState, e: S8ExtraEntity) needs { x
         return
     }
     tr_reconcile_all_now(mut srv)
-    return
-    let uuid = entity_uuid(srv, e.entity_id.cast_unsigned())
-    let add_data: i32 = if e.kind == S8_EXTRA_BREEZE_WIND_CHARGE || e.kind == S8_EXTRA_DRAGON_FIREBALL
-        || e.kind == S8_EXTRA_ICE_BALL || e.kind == S8_EXTRA_LLAMA_SPIT || e.kind == S8_EXTRA_SHULKER_BULLET
-    {
-        s8_extra_meta_of(srv, e.entity_id, e.kind).owner_eid
-    } else {
-        0i32
-    }
+
+}
+
+priv fn s8_extra_send_firework_meta(mut srv: ServerState, e: S8ExtraEntity) needs { xb_net.NetTransport } {
+    let nb_opt = srv.stage7.extra_summon_nbt.get_cloned(e.entity_id.cast_unsigned())
+    let .Some(stored) = nb_opt else { return }
+    let .Some(ic) = stored.get_compound("item") else { return }
+    let .Some(st) = s8_stack_from_template(srv, ic) else { return }
+    let b = xb_proto.EntityDataBuilder.new()
+    b.push_item_stack(8u8, to_wire_item_stack(srv, st))
     srv.writer.clear()
-    xb_proto.AddEntity {
-        id: e.entity_id,
-        uuid,
-        entity_type: s8_extra_type_id(e.kind),
-        x: e.x,
-        y: e.y,
-        z: e.z,
-        vx: e.vx,
-        vy: e.vy,
-        vz: e.vz,
-        x_rot: xb_proto.pack_angle_byte(e.pitch),
-        y_rot: xb_proto.pack_angle_byte(e.yaw),
-        y_head_rot: xb_proto.pack_angle_byte(e.yaw),
-        data: add_data,
-    }.encode(mut srv.writer)
-    let etid_add = s8_extra_type_id(e.kind)
-    s8_broadcast_to_viewers_dim_type(mut srv, e.dim, e.x, e.z, xb_proto.PLAY_CB_ADD_ENTITY, etid_add)
-    if e.kind == S8_EXTRA_FIREWORK && !s8_mob_is_silent(srv, e.entity_id.cast_unsigned()) {
-        broadcast_sound(mut srv, "minecraft:entity.firework_rocket.launch", xb_proto.SOUND_SRC_AMBIENT, e.x, e.y, e.z, 1.0f32, 1.0f32, .None)
-    }
-    if e.kind == S8_EXTRA_SLIME || e.kind == S8_EXTRA_MAGMA_CUBE {
-        s8_extra_send_slime_meta(mut srv, e)
-    }
-    if e.kind == S8_EXTRA_WITHER_SKULL && e.fuse == 1 {
-        let b = xb_proto.EntityDataBuilder.new()
-        b.push_bool(8u8, true)
-        srv.writer.clear()
-        b.finish(e.entity_id).encode(mut srv.writer)
-        s8_broadcast_to_viewers_dim_type(mut srv, e.dim, e.x, e.z, xb_proto.PLAY_CB_SET_ENTITY_DATA, etid_add)
-    }
-    et_on_extra_add(mut srv, e)
+    b.finish(e.entity_id).encode(mut srv.writer)
+    s8_broadcast_to_viewers_dim_type(mut srv, e.dim, e.x, e.z, xb_proto.PLAY_CB_SET_ENTITY_DATA, s8_extra_type_id(e.kind))
 }
 
 priv fn s8_broadcast_extra_remove_kind(mut srv: ServerState, entity_id: i32, kind: u8, dim: u8, x: f64, z: f64) needs { xb_net.NetTransport } {
@@ -1311,6 +1300,20 @@ pub fn move_step(at: (f64, f64, f64), old: (f64, f64, f64)) -> Option<(i16, i16,
     .Some((sx.to_i16(), sy.to_i16(), sz.to_i16()))
 }
 
+priv fn s8_encode_absolute_move(
+    mut writer: xb_proto.PacketWriter, eid: i32, at: (f64, f64, f64), yaw: f32, pitch: f32, on_ground: bool,
+) {
+    let (x, y, z) = at
+    xb_proto.EntityPositionSync {
+        id: eid,
+        position: xb_proto.PositionPath.Linear { x, y, z },
+        y_rot: yaw,
+        x_rot: pitch,
+        y_head_rot: yaw,
+        on_ground,
+    }.encode(mut writer)
+}
+
 /// Tells viewers about a movement: a small step when they know the last position and the entity did
 /// not land or take off, else the full position.
 priv fn s8_send_move(
@@ -1325,7 +1328,6 @@ priv fn s8_send_move(
     old_pos: Option<(f64, f64, f64)>,
     old_ang: Option<(u8, u8, bool)>,
 ) needs { xb_net.NetTransport } {
-    let (x, y, z) = at
     let y_rot = xb_proto.pack_angle_byte(yaw)
     let x_rot = xb_proto.pack_angle_byte(pitch)
     let step: Option<(i16, i16, i16)> = .None
@@ -1338,14 +1340,7 @@ priv fn s8_send_move(
     }
     srv.writer.clear()
     let .Some((xa, ya, za)) = step else {
-        xb_proto.EntityPositionSync {
-            id: eid,
-            position: xb_proto.PositionPath.Linear { x, y, z },
-            y_rot: yaw,
-            x_rot: pitch,
-            y_head_rot: yaw,
-            on_ground,
-        }.encode(mut srv.writer)
+        s8_encode_absolute_move(mut srv.writer, eid, at, yaw, pitch, on_ground)
         tr_broadcast_to_trackers(mut srv, eid, xb_proto.PLAY_CB_ENTITY_POSITION_SYNC)
         return
     }

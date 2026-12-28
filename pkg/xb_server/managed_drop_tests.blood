@@ -1,0 +1,440 @@
+/// Regression tests for C-SDK-020: items, projectiles, XP orbs, and tracked
+/// table entities spawned in managed worlds must record their dimension in
+/// `stage8.entity_dims` so ground collision and `@e[type=item]` selection run
+/// in the item's own world rather than falling back to Overworld (dim 0).
+namespace xb_server
+
+priv fn md_fill_floor(mut srv: ServerState, dim_code: u8, floor_y: i32) {
+    let stone = srv.stage6.blocks.ids.stone
+    if dim_code == 0u8 {
+        let _ = srv.world.get_or_generate_void(xb_math.ChunkPos.new(0, 0), srv.light.min_y(), srv.light.section_count(), 0u32)
+        for bx in 0..16 {
+            for bz in 0..16 {
+                let _ = srv.world.set_block_checked(xb_math.BlockPos.new(bx.to_i32(), floor_y, bz.to_i32()), stone)
+            }
+        }
+        return
+    }
+    let dim = s8_u8_to_dim(dim_code)
+    assert dim_enter(mut srv, dim)
+    let _ = srv.world.get_or_generate_void(xb_math.ChunkPos.new(0, 0), srv.light.min_y(), srv.light.section_count(), 0u32)
+    for bx in 0..16 {
+        for bz in 0..16 {
+            let _ = srv.world.set_block_checked(xb_math.BlockPos.new(bx.to_i32(), floor_y, bz.to_i32()), stone)
+        }
+    }
+    dim_leave(mut srv)
+}
+
+priv fn md_item_pose(srv: ServerState, eid: i32) -> (f64, bool) {
+    let .Some(slot) = srv.entities.slot_by_entity_id(eid) else {
+        assert false
+        return (0.0, false)
+    }
+    let idx = slot.to_u64()
+    let v = srv.entities.rows.view_of()
+    (v.y[idx], v.on_ground[idx])
+}
+
+priv fn md_landings(frames: [Vec<u8>], eid: i32) -> u64 fails { xb_proto.ProtoError } {
+    let count = 0u64
+    for i in 0..frames.len() {
+        let (pid, r) = read_pkt_id(frames[i].view_of())?
+        if pid != xb_proto.PLAY_CB_ENTITY_POSITION_SYNC { continue }
+        let pose = xb_proto.EntityPositionSync.decode(mut r)?
+        if pose.id != eid || !pose.on_ground { continue }
+        match pose.position {
+            .Linear { x, y, z } => { assert x == 8.5 && y == 140.0 && z == 8.5 },
+            _ => { assert false },
+        }
+        count += 1u64
+    }
+    count
+}
+
+test "managed_drop: off-cadence landing reaches early and late viewers once before pickup" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    let err_seen = false
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+      try {
+        let srv = ServerState.minimal(ServerConfig.default())
+        srv.stage7.gamerules.do_mob_spawning = false
+        assert managed_create(mut srv, "landing", "normal", "void", 77i64)
+        let .Some(dim) = managed_resolve(srv, "landing") else { assert false; return }
+        let code = s8_dim_to_u8(dim)
+        md_fill_floor(mut srv, code, 139)
+        let early = join_offline_player(mut srv, hub, "Early")
+        let late = join_offline_player(mut srv, hub, "Late")
+        let outside = join_offline_player(mut srv, hub, "Outside")
+        for conn in [early, late, outside] {
+            tv_set_pos(mut srv, conn.raw, 8.5, 140.0, 8.5)
+            let _ = drain_s2c(hub, conn)
+        }
+        vcrt_set_dim_with_chunk(mut srv, early.raw, dim)
+        vcrt_set_dim_with_chunk(mut srv, outside.raw, .Overworld)
+        // The last scheduled sample before impact is still airborne.
+        let tid = srv.dropped_item_entity_type_id.to_u64()
+        while srv.stage8.entity_update_intervals.len() <= tid {
+            srv.stage8.entity_update_intervals.push(3u32)
+        }
+        srv.stage8.entity_update_intervals[tid] = 20u32
+        let .Some(stack) = new_item_stack_by_name(srv, "minecraft:diamond", 1u8) else { assert false; return }
+        let item_id = stack.item_id
+        srv.stage8.pending_dim = code
+        let eid = spawn_ground_item(mut srv, 8.5, 145.0, 8.5, 0.0, 0.2, 0.0, move stack, 40u16)
+        srv.stage8.pending_dim = 0u8
+        assert tr_is_tracked(srv, early.raw, eid)
+        assert !tr_is_tracked(srv, late.raw, eid)
+        assert !tr_is_tracked(srv, outside.raw, eid)
+        for _ in 0..40 {
+            s8_tick_ground_items(mut srv)
+            if md_item_pose(srv, eid).1 { break }
+        }
+        let (y, grounded) = md_item_pose(srv, eid)
+        assert grounded && y == 140.0
+        let arrival = drain_s2c(hub, early)
+        assert tv_has_add_entity(arrival.view_of(), eid)?
+        assert md_landings(arrival.view_of(), eid)? == 1u64
+
+        vcrt_set_dim_with_chunk(mut srv, late.raw, dim)
+        tr_reconcile_conn_now(mut srv, late.raw)
+        let pairing = drain_s2c(hub, late)
+        assert tv_has_add_entity(pairing.view_of(), eid)?
+        assert md_landings(pairing.view_of(), eid)? == 1u64
+        for _ in 0..80 { s8_tick_ground_items(mut srv) }
+        for conn in [early, late, outside] {
+            let idle = drain_s2c(hub, conn)
+            assert !tv_has_any_move_pkt(idle.view_of(), eid)?
+            assert !tv_has_add_entity(idle.view_of(), eid)?
+            assert !has_packet_id(idle.view_of(), xb_proto.PLAY_CB_SET_ENTITY_MOTION)
+        }
+        pickup_nearby_items_for_conn(mut srv, outside.raw)
+        assert srv.ground_stacks.contains(eid)
+        assert mi_count_inv_item(srv, outside.raw, item_id) == 0u64
+        let .Some(picker) = srv.sessions.remove(late.raw) else { assert false; return }
+        picker.vitals.gamemode = .Survival
+        let picker_id = picker.entity_id
+        srv.sessions.insert(late.raw, move picker)
+        pickup_nearby_items_for_conn(mut srv, late.raw)
+        assert srv.entities.slot_by_entity_id(eid).is_none() && !srv.ground_stacks.contains(eid)
+        assert mi_count_inv_item(srv, late.raw, item_id) == 1u64
+        for conn in [early, late] {
+            let frames = drain_s2c(hub, conn)
+            assert s5_count_pkt(frames.view_of(), xb_proto.PLAY_CB_TAKE_ITEM_ENTITY) == 1u64
+            for i in 0..frames.len() {
+                let (pid, r) = read_pkt_id(frames[i].view_of())?
+                if pid == xb_proto.PLAY_CB_TAKE_ITEM_ENTITY {
+                    let take = xb_proto.TakeItemEntity.decode(mut r)?
+                    assert take.item_id == eid && take.player_id == picker_id && take.amount == 1
+                }
+            }
+        }
+        assert !has_packet_id(drain_s2c(hub, outside).view_of(), xb_proto.PLAY_CB_TAKE_ITEM_ENTITY)
+        shutdown_plugins(mut srv)
+      } catch {
+          err => { let _ = err; err_seen = true },
+      }
+    }
+    assert !err_seen
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "managed_drop: death, block, and thrown items rest on managed floor instead of main floor" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        srv.stage7.gamerules.do_mob_spawning = false
+        assert managed_create(mut srv, "drop_arena", "normal", "void", 77i64)
+        let .Some(arena_dim) = managed_resolve(srv, "drop_arena") else {
+            assert false
+            return
+        }
+        let arena_code = s8_dim_to_u8(arena_dim)
+        assert arena_code != 0u8
+
+        // Main Overworld floor is at y=10 (top surface y=11.0).
+        // Managed arena floor is at y=20 (top surface y=21.0), where Overworld is air.
+        md_fill_floor(mut srv, 0u8, 10)
+        md_fill_floor(mut srv, arena_code, 20)
+
+        let player = join_offline_player(mut srv, hub, "Dropper")
+        let .Some(s0) = srv.sessions.remove(player.raw) else { assert false; return }
+        s0.x = 8.5
+        s0.y = 22.0
+        s0.z = 8.5
+        s0.yaw = 0.0f32
+        s0.pitch = 0.0f32
+        s0.vitals.gamemode = .Survival
+        s0.vitals.dead = false
+        srv.stage10.player_dims.insert(player.raw, arena_dim)
+
+        let prev_pd = srv.stage8.pending_dim
+        srv.stage8.pending_dim = arena_code
+
+        let .Some(death_st) = new_item_stack_by_name(srv, "minecraft:apple", 1u8) else { assert false; return }
+        let death_eid = scatter_item(mut srv, s0, move death_st)
+
+        let .Some(block_st) = new_item_stack_by_name(srv, "minecraft:cobblestone", 1u8) else { assert false; return }
+        let block_eid = drop_from_block(mut srv, xb_math.BlockPos.new(8, 23, 8), move block_st)
+
+        let .Some(throw_st) = new_item_stack_by_name(srv, "minecraft:bread", 1u8) else { assert false; return }
+        let throw_eid = throw_item(mut srv, s0, move throw_st)
+
+        srv.sessions.insert(player.raw, move s0)
+        srv.stage8.pending_dim = prev_pd
+
+        // All three birth paths must populate both tracking.item_dims and stage8.entity_dims.
+        assert s8_entity_dim_u8(srv, death_eid) == arena_code
+        assert s8_entity_dim_u8(srv, block_eid) == arena_code
+        assert s8_entity_dim_u8(srv, throw_eid) == arena_code
+        assert srv.stage8.tracking.item_dims.lookup(death_eid) == .Some(arena_code)
+        assert srv.stage8.tracking.item_dims.lookup(block_eid) == .Some(arena_code)
+        assert srv.stage8.tracking.item_dims.lookup(throw_eid) == .Some(arena_code)
+
+        // Reverse check: an item dropped in Overworld must stay in dim 0 (absent from entity_dims)
+        // and fall past y=21.0 to rest on Overworld's y=11.0 floor.
+        let .Some(ow_st) = new_item_stack_by_name(srv, "minecraft:stick", 1u8) else { assert false; return }
+        srv.stage8.pending_dim = 0u8
+        let ow_eid = drop_from_block(mut srv, xb_math.BlockPos.new(8, 23, 8), move ow_st)
+        assert s8_entity_dim_u8(srv, ow_eid) == 0u8
+        assert !srv.stage8.entity_dims.contains(ow_eid)
+
+        for _ in 0..80 {
+            s8_tick_ground_items(mut srv)
+        }
+
+        let (dy, d_ground) = md_item_pose(srv, death_eid)
+        let (by, b_ground) = md_item_pose(srv, block_eid)
+        let (ty, t_ground) = md_item_pose(srv, throw_eid)
+        assert d_ground && dy >= 20.99 && dy <= 21.05
+        assert b_ground && by >= 20.99 && by <= 21.05
+        assert t_ground && ty >= 20.99 && ty <= 21.05
+
+        let (oy, o_ground) = md_item_pose(srv, ow_eid)
+        assert o_ground && oy >= 10.99 && oy <= 11.05
+
+        shutdown_plugins(mut srv)
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "managed_drop: execute at @e[type=item] selects managed item only in its own world" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        srv.stage7.gamerules.do_mob_spawning = false
+        assert managed_create(mut srv, "sel_arena", "normal", "void", 88i64)
+        let .Some(arena_dim) = managed_resolve(srv, "sel_arena") else {
+            assert false
+            return
+        }
+        let arena_code = s8_dim_to_u8(arena_dim)
+        md_fill_floor(mut srv, 0u8, 10)
+        md_fill_floor(mut srv, arena_code, 30)
+
+        let player = join_offline_player(mut srv, hub, "Scout")
+        let .Some(s) = srv.sessions.remove(player.raw) else { assert false; return }
+        s.x = 6.5
+        s.y = 31.0
+        s.z = 6.5
+        s.vitals.gamemode = .Survival
+        s.vitals.dead = false
+        srv.stage10.player_dims.insert(player.raw, arena_dim)
+        srv.sessions.insert(player.raw, move s)
+
+        let prev_pd = srv.stage8.pending_dim
+        srv.stage8.pending_dim = arena_code
+        let .Some(st) = new_item_stack_by_name(srv, "minecraft:diamond", 1u8) else { assert false; return }
+        let item_eid = spawn_ground_item(mut srv, 6.5, 31.5, 6.5, 0.0, 0.0, 0.0, move st, 0u16)
+        srv.stage8.pending_dim = prev_pd
+        assert s8_entity_dim_u8(srv, item_eid) == arena_code
+
+        // World-level selection from inside the managed world via `execute at <player>`.
+        let .Some((seen_from_player, _)) = handle_stage7_command(
+            mut srv,
+            "execute at Scout if entity @e[type=item,distance=..4]",
+            .None,
+        ) else {
+            assert false
+            return
+        }
+        assert seen_from_player == "Test passed. Count: 1"
+
+        // Actual `execute at @e[type=item]` action lands at the managed item's coordinates.
+        let dirt = srv.stage6.blocks.ids.dirt
+        let _ = handle_stage7_command(
+            mut srv,
+            "execute in minecraft:sel_arena at @e[type=item] run setblock ~ ~-1 ~ minecraft:dirt",
+            .None,
+        )
+        assert dim_get_block(srv, arena_code, xb_math.BlockPos.new(6, 30, 6)) == dirt
+        assert srv.world.get_block(xb_math.BlockPos.new(6, 30, 6)) != dirt
+
+        // Overworld must not see the managed item.
+        let .Some((seen_in_ow, _)) = handle_stage7_command(
+            mut srv,
+            "execute in minecraft:overworld positioned 6.5 31.5 6.5 if entity @e[type=item,distance=..4]",
+            .None,
+        ) else {
+            assert false
+            return
+        }
+        assert seen_in_ow == "Test failed"
+
+        shutdown_plugins(mut srv)
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "managed_drop: tr_note_table_entity and XP orb spawns keep stage8.entity_dims in sync" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        assert managed_create(mut srv, "orb_arena", "normal", "void", 99i64)
+        let .Some(arena_dim) = managed_resolve(srv, "orb_arena") else {
+            assert false
+            return
+        }
+        let arena_code = s8_dim_to_u8(arena_dim)
+        assert arena_code != 0u8
+
+        let table_eid = 900001
+        tr_note_table_entity(mut srv, table_eid, arena_code, 6)
+        assert s8_entity_dim_u8(srv, table_eid) == arena_code
+        assert srv.stage8.tracking.item_dims.lookup(table_eid) == .Some(arena_code)
+
+        // Resetting to Overworld (0) clears the sparse entry.
+        tr_note_table_entity(mut srv, table_eid, 0u8, 6)
+        assert s8_entity_dim_u8(srv, table_eid) == 0u8
+        assert !srv.stage8.entity_dims.contains(table_eid)
+
+        let item_eid = 900002
+        tr_note_item_spawn(mut srv, item_eid, arena_code)
+        assert s8_entity_dim_u8(srv, item_eid) == arena_code
+
+        let prev_pd = srv.stage8.pending_dim
+        srv.stage8.pending_dim = arena_code
+        let orb_eid = s8_spawn_one_orb(mut srv, 2.5, 64.0, 2.5, 5)
+        spawn_xp_orb_raw(mut srv, 3.5, 64.0, 3.5, 7, 0.0, 0.0, 0.0)
+        srv.stage8.pending_dim = prev_pd
+        let raw_orb_eid = srv.stage8.xp_orbs[srv.stage8.xp_orbs.len() - 1u64].entity_id
+        assert s8_entity_dim_u8(srv, orb_eid) == arena_code
+        assert s8_entity_dim_u8(srv, raw_orb_eid) == arena_code
+
+        shutdown_plugins(mut srv)
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "managed_drop: pending death drop snapshots hand height clears ledge lands on custom floor and is picked up" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        srv.stage7.gamerules.do_mob_spawning = false
+        assert managed_create(mut srv, "ledge_arena", "normal", "void", 122i64)
+        let .Some(arena_dim) = managed_resolve(srv, "ledge_arena") else {
+            assert false
+            return
+        }
+        let arena_code = s8_dim_to_u8(arena_dim)
+        let stone = srv.stage6.blocks.ids.stone
+
+        // Differing Overworld floor (y=10) vs custom arena floor (y=139, top surface y=140.0) with 1x1 ledge at (0,143,32).
+        let _ = srv.world.get_or_generate_void(xb_math.ChunkPos.new(0, 2), srv.light.min_y(), srv.light.section_count(), 0u32)
+        for bx in -4i32..6i32 {
+            for bz in 28..38 {
+                let _ = srv.world.set_block_checked(xb_math.BlockPos.new(bx, 10, bz.to_i32()), stone)
+            }
+        }
+        assert dim_enter(mut srv, arena_dim)
+        for cx in -1i32..1i32 {
+            let _ = srv.world.get_or_generate_void(xb_math.ChunkPos.new(cx, 2), srv.light.min_y(), srv.light.section_count(), 0u32)
+        }
+        for bx in -6i32..8i32 {
+            for bz in 26..40 {
+                let _ = srv.world.set_block_checked(xb_math.BlockPos.new(bx, 139, bz.to_i32()), stone)
+            }
+        }
+        let _ = srv.world.set_block_checked(xb_math.BlockPos.new(0, 143, 32), stone)
+        dim_leave(mut srv)
+
+        let victim = join_offline_player(mut srv, hub, "LedgeVictim")
+        let picker = join_offline_player(mut srv, hub, "LedgePicker")
+        let .Some(sv) = srv.sessions.remove(victim.raw) else { assert false; return }
+        sv.x = 1.32
+        sv.y = 143.68
+        sv.z = 32.5
+        sv.vitals.gamemode = .Survival
+        sv.vitals.dead = false
+        let snap_y = drop_hand_y(sv)
+        assert snap_y > 144.9 && snap_y < 145.1
+
+        // Queue pending death loot with snapshot hand height, then move victim away to prove current position is unused.
+        let .Some(diamond) = new_item_stack_by_name(srv, "minecraft:diamond", 1u8) else { assert false; return }
+        let diamond_id = diamond.item_id
+        srv.pending_death_items.insert(victim.raw, PendingDeathLoot {
+            items: [move diamond],
+            x: sv.x,
+            y: snap_y,
+            z: sv.z,
+            dim: arena_code,
+        })
+        sv.x = -20.0
+        sv.y = 100.0
+        sv.z = -20.0
+        srv.sessions.insert(victim.raw, move sv)
+        srv.stage10.player_dims.insert(victim.raw, arena_dim)
+        srv.stage10.player_dims.insert(picker.raw, arena_dim)
+
+        // Dispatch pending scatter in the item's dimension.
+        let .Some(pd) = srv.pending_death_items.remove(victim.raw) else { assert false; return }
+        let spawned_eid = deliver_death_loot(mut srv, move pd, .None)
+        assert spawned_eid > 0
+        assert s8_entity_dim_u8(srv, spawned_eid) == arena_code
+        let (sy0, _g0) = md_item_pose(srv, spawned_eid)
+        assert sy0 >= 144.9 && sy0 <= 145.1
+
+        for _ in 0..80 {
+            s8_tick_ground_items(mut srv)
+        }
+        let (sy1, g1) = md_item_pose(srv, spawned_eid)
+        assert g1 && sy1 >= 139.99 && sy1 <= 140.05
+
+        // Move picker to landed item and verify pickup transfers the diamond.
+        let .Some(slot) = srv.entities.slot_by_entity_id(spawned_eid) else { assert false; return }
+        let v = srv.entities.rows.view_of()
+        let ix = v.x[slot.to_u64()]
+        let iz = v.z[slot.to_u64()]
+        let .Some(sp) = srv.sessions.remove(picker.raw) else { assert false; return }
+        sp.x = ix
+        sp.y = sy1
+        sp.z = iz
+        sp.vitals.gamemode = .Survival
+        sp.vitals.dead = false
+        srv.sessions.insert(picker.raw, move sp)
+        pickup_nearby_items_for_conn(mut srv, picker.raw)
+        assert srv.entities.slot_by_entity_id(spawned_eid).is_none()
+        let picked_count: u64 = 0u64
+        if srv.sessions.get_view(picker.raw) is .Some(sp_after) {
+            for si in 0u64..sp_after.inventory.slots.len() {
+                if sp_after.inventory.slots[si].item_id == diamond_id {
+                    picked_count += sp_after.inventory.slots[si].count.to_u64()
+                }
+            }
+        }
+        assert picked_count == 1u64
+
+        shutdown_plugins(mut srv)
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}

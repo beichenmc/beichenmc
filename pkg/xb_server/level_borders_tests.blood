@@ -1,0 +1,416 @@
+/// Tests for per-level world borders: isolation, defaults, interpolation on init and
+/// broadcast, viewer scoping, per-level damage ticking, and unload/reset cleanup.
+namespace xb_server
+
+priv fn lb_bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn lb_find_payload(pkts: [(i32, Vec<u8>)], want_pid: i32) -> Option<Vec<u8>> {
+    for i in 0..pkts.len() {
+        let (pid, payload) = pkts[i]
+        if pid == want_pid {
+            let copy: Vec<u8> = Vec.with_capacity(payload.len())
+            if !payload.is_empty() {
+                copy.push_bytes(payload.view_of())
+            }
+            return .Some(move copy)
+        }
+    }
+    .None
+}
+
+priv fn lb_set_player_pose(mut srv: ServerState, cid: u64, x: f64, z: f64) {
+    if srv.sessions.remove(cid) is .Some(s) {
+        s.x = x
+        s.z = z
+        s.vitals.dead = false
+        s.vitals.gamemode = .Survival
+        s.vitals.health = 20.0f32
+        s.hurt_invuln_ticks = 0u8
+        srv.sessions.insert(cid, move s)
+    }
+}
+
+priv fn lb_player_hp(srv: ServerState, cid: u64) -> f32 {
+    match srv.sessions.get_view(cid) {
+        .Some(s) => s.vitals.health,
+        .None => -1.0f32,
+    }
+}
+
+test "level_borders isolates storage defaults warning/damage fields and avoids mutating on read" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        assert(srv.stage7.world_borders.is_empty())
+
+        // Absent nonzero codes return default border with warning_time=300 without inserting.
+        let n_def = wb_for_dim(srv, .Nether)
+        let e_def = wb_for_dim(srv, .TheEnd)
+        let c_def = wb_for_dim(srv, .Custom(7u8))
+        assert(n_def.size == xb_rules.WORLD_BORDER_MAX_SIZE && n_def.warning_time == 300i32)
+        assert(e_def.size == xb_rules.WORLD_BORDER_MAX_SIZE && e_def.warning_time == 300i32)
+        assert(c_def.size == xb_rules.WORLD_BORDER_MAX_SIZE && c_def.warning_time == 300i32)
+        assert(srv.stage7.world_borders.is_empty())
+
+        // Overworld writes stay in stage7.world_border; nonzero writes stay in world_borders.
+        let ow = xb_rules.WorldBorder.with_center_and_size(12.0, -8.0, 200.0)
+        ow.warning_blocks = 11
+        ow.warning_time = 40i32
+        ow.damage_per_block = 0.5
+        ow.damage_safe_zone = 2.0
+        wb_store_dim(mut srv, .Overworld, ow)
+        assert(srv.stage7.world_borders.is_empty())
+        assert(srv.stage7.world_border.size == 200.0)
+
+        let nw = xb_rules.WorldBorder.with_center_and_size(-5.0, 3.0, 64.0)
+        nw.warning_blocks = 9
+        nw.warning_time = 120i32
+        nw.damage_per_block = 1.25
+        nw.damage_safe_zone = 1.5
+        wb_store_dim(mut srv, .Nether, nw)
+
+        let end_wb = xb_rules.WorldBorder.with_center_and_size(1.0, 2.0, 320.0)
+        end_wb.warning_blocks = 3
+        end_wb.warning_time = 60i32
+        wb_store_dim(mut srv, .TheEnd, end_wb)
+
+        let ow_r = wb_for_dim(srv, .Overworld)
+        let nw_r = wb_for_dim(srv, .Nether)
+        let end_r = wb_for_dim(srv, .TheEnd)
+        assert(ow_r.center_x == 12.0 && ow_r.center_z == -8.0 && ow_r.size == 200.0)
+        assert(ow_r.warning_blocks == 11 && ow_r.warning_time == 40i32)
+        assert(ow_r.damage_per_block == 0.5 && ow_r.damage_safe_zone == 2.0)
+        assert(nw_r.center_x == -5.0 && nw_r.center_z == 3.0 && nw_r.size == 64.0)
+        assert(nw_r.warning_blocks == 9 && nw_r.warning_time == 120i32)
+        assert(nw_r.damage_per_block == 1.25 && nw_r.damage_safe_zone == 1.5)
+        assert(end_r.center_x == 1.0 && end_r.center_z == 2.0 && end_r.size == 320.0)
+        assert(end_r.warning_blocks == 3 && end_r.warning_time == 60i32)
+        assert(srv.stage7.world_borders.len() == 2u64)
+
+        // Mutating a returned value never aliases stored state.
+        ow_r.size = 10.0
+        nw_r.size = 10.0
+        assert(wb_for_dim(srv, .Overworld).size == 200.0)
+        assert(wb_for_dim(srv, .Nether).size == 64.0)
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "level_borders preserves active and completed lerps on init and broadcast without leaking to off-level viewers" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        srv.tick = 10u64
+        assert(managed_create(mut srv, "arena_wb", "normal", "void", 19i64))
+        let .Some(arena_dim) = managed_resolve(srv, "arena_wb") else {
+            assert(false)
+            return
+        }
+        let alice = join_offline_player(mut srv, hub, "Alice")
+        let bob = join_offline_player(mut srv, hub, "Bob")
+        let carol = join_offline_player(mut srv, hub, "Carol")
+        let _ = s10_portal_transfer(mut srv, bob.raw, .Nether, false, false)
+        assert(managed_transfer(mut srv, carol.raw, arena_dim, 0.5, 64.0, 0.5, 0.0f32, 0.0f32))
+        let _ = test_drain_packets(hub, alice)
+        let _ = test_drain_packets(hub, bob)
+        let _ = test_drain_packets(hub, carol)
+
+        // Start distinct lerps in Nether and arena_wb while Overworld stays stationary.
+        let ow = wb_for_dim(srv, .Overworld)
+        ow.center_x = 15.0
+        ow.center_z = -5.0
+        ow.set_size(400.0)
+        ow.warning_blocks = 8
+        ow.warning_time = 200i32
+        wb_store_dim(mut srv, .Overworld, ow)
+
+        let nw = wb_for_dim(srv, .Nether)
+        nw.center_x = 2.0
+        nw.center_z = 4.0
+        nw.set_size(200.0)
+        nw.warning_blocks = 14
+        nw.warning_time = 240i32
+        nw.start_lerp(100.0, 100u64, 10u64)
+        wb_store_dim(mut srv, .Nether, nw)
+
+        let cw = wb_for_dim(srv, arena_dim)
+        cw.center_x = -10.0
+        cw.center_z = 20.0
+        cw.set_size(50.0)
+        cw.warning_blocks = 6
+        cw.warning_time = 90i32
+        cw.start_lerp(150.0, 100u64, 10u64)
+        wb_store_dim(mut srv, arena_dim, cw)
+
+        // Advance halfway through both lerps.
+        srv.tick = 60u64
+
+        // wb_send_initialize emits each viewer's own level border with live interpolation.
+        wb_send_initialize(mut srv, alice)
+        wb_send_initialize(mut srv, bob)
+        wb_send_initialize(mut srv, carol)
+        let a_init = test_drain_packets(hub, alice)
+        let b_init = test_drain_packets(hub, bob)
+        let c_init = test_drain_packets(hub, carol)
+
+        let w_ow = xb_proto.PacketWriter.with_capacity(64)
+        xb_proto.InitializeBorderCb {
+            new_center_x: 15.0,
+            new_center_z: -5.0,
+            old_size: 400.0,
+            new_size: 400.0,
+            lerp_time: 0i64,
+            new_absolute_max_size: 29999984,
+            warning_blocks: 8,
+            warning_time: 200i32,
+        }.encode(mut w_ow)
+        assert(lb_find_payload(a_init.view_of(), xb_proto.PLAY_CB_INITIALIZE_BORDER) is .Some(pa)
+            && lb_bytes_eq(pa.view_of(), w_ow.view_of()))
+
+        let w_nw = xb_proto.PacketWriter.with_capacity(64)
+        xb_proto.InitializeBorderCb {
+            new_center_x: 2.0,
+            new_center_z: 4.0,
+            old_size: 150.0,
+            new_size: 100.0,
+            lerp_time: 50i64,
+            new_absolute_max_size: 29999984,
+            warning_blocks: 14,
+            warning_time: 240i32,
+        }.encode(mut w_nw)
+        assert(lb_find_payload(b_init.view_of(), xb_proto.PLAY_CB_INITIALIZE_BORDER) is .Some(pb)
+            && lb_bytes_eq(pb.view_of(), w_nw.view_of()))
+
+        let w_cw = xb_proto.PacketWriter.with_capacity(64)
+        xb_proto.InitializeBorderCb {
+            new_center_x: -10.0,
+            new_center_z: 20.0,
+            old_size: 100.0,
+            new_size: 150.0,
+            lerp_time: 50i64,
+            new_absolute_max_size: 29999984,
+            warning_blocks: 6,
+            warning_time: 90i32,
+        }.encode(mut w_cw)
+        assert(lb_find_payload(c_init.view_of(), xb_proto.PLAY_CB_INITIALIZE_BORDER) is .Some(pc)
+            && lb_bytes_eq(pc.view_of(), w_cw.view_of()))
+
+        // wb_broadcast_dim sends only to viewers in that level across kinds 0..3.
+        wb_broadcast_dim(mut srv, .Nether, 0)
+        wb_broadcast_dim(mut srv, .Nether, 1)
+        wb_broadcast_dim(mut srv, .Nether, 2)
+        wb_broadcast_dim(mut srv, .Nether, 3)
+        wb_broadcast_dim(mut srv, .Nether, 99)
+        assert(test_drain_packets(hub, alice).is_empty())
+        assert(test_drain_packets(hub, carol).is_empty())
+        let b_sync = test_drain_packets(hub, bob)
+        assert(test_count_pkt(b_sync.view_of(), xb_proto.PLAY_CB_SET_BORDER_LERP_SIZE) == 1u64)
+        assert(test_count_pkt(b_sync.view_of(), xb_proto.PLAY_CB_SET_BORDER_CENTER) == 1u64)
+        assert(test_count_pkt(b_sync.view_of(), xb_proto.PLAY_CB_SET_BORDER_WARNING_DISTANCE) == 1u64)
+        assert(test_count_pkt(b_sync.view_of(), xb_proto.PLAY_CB_SET_BORDER_WARNING_DELAY) == 1u64)
+        if lb_find_payload(b_sync.view_of(), xb_proto.PLAY_CB_SET_BORDER_LERP_SIZE) is .Some(pl) {
+            let r = xb_proto.PacketReader.new(pl.view_of())
+            let dec: Option<xb_proto.SetBorderLerpSizeCb> = try {
+                .Some(xb_proto.SetBorderLerpSizeCb.decode(mut r)?)
+            } catch {
+                err => { let _ = err; .None },
+            }
+            assert(dec is .Some(lp) && lp.old_size == 150.0 && lp.new_size == 100.0 && lp.lerp_time == 50i64)
+        } else {
+            assert(false)
+        }
+
+        // Legacy wb_broadcast_sync only notifies Overworld viewers (no Nether/custom leak).
+        wb_broadcast_sync(mut srv, 0)
+        assert(test_count_pkt(test_drain_packets(hub, alice).view_of(), xb_proto.PLAY_CB_SET_BORDER_SIZE) == 1u64)
+        assert(test_drain_packets(hub, bob).is_empty())
+        assert(test_drain_packets(hub, carol).is_empty())
+
+        // After lerp completes, both init and broadcast emit final target size (100.0), not stale wb.size (200.0).
+        srv.tick = 150u64
+        wb_send_initialize(mut srv, bob)
+        wb_broadcast_dim(mut srv, .Nether, 0)
+        let b_done = test_drain_packets(hub, bob)
+        let w_init_done = xb_proto.PacketWriter.with_capacity(64)
+        xb_proto.InitializeBorderCb {
+            new_center_x: 2.0,
+            new_center_z: 4.0,
+            old_size: 100.0,
+            new_size: 100.0,
+            lerp_time: 0i64,
+            new_absolute_max_size: 29999984,
+            warning_blocks: 14,
+            warning_time: 240i32,
+        }.encode(mut w_init_done)
+        assert(lb_find_payload(b_done.view_of(), xb_proto.PLAY_CB_INITIALIZE_BORDER) is .Some(pdi)
+            && lb_bytes_eq(pdi.view_of(), w_init_done.view_of()))
+
+        let w_size_done = xb_proto.PacketWriter.with_capacity(16)
+        xb_proto.SetBorderSizeCb { size: 100.0 }.encode(mut w_size_done)
+        assert(lb_find_payload(b_done.view_of(), xb_proto.PLAY_CB_SET_BORDER_SIZE) is .Some(pds)
+            && lb_bytes_eq(pds.view_of(), w_size_done.view_of()))
+
+        // Oversize lerp_ticks clamps wire lerp_time to positive i64 max in wb_send_initialize.
+        let max_wb = wb_for_dim(srv, arena_dim)
+        max_wb.start_lerp(200.0, std.u64.MAX, 150u64)
+        wb_store_dim(mut srv, arena_dim, max_wb)
+        wb_send_initialize(mut srv, carol)
+        let c_max = test_drain_packets(hub, carol)
+        let w_max = xb_proto.PacketWriter.with_capacity(64)
+        xb_proto.InitializeBorderCb {
+            new_center_x: -10.0,
+            new_center_z: 20.0,
+            old_size: 150.0,
+            new_size: 200.0,
+            lerp_time: 9223372036854775807i64,
+            new_absolute_max_size: 29999984,
+            warning_blocks: 6,
+            warning_time: 90i32,
+        }.encode(mut w_max)
+        assert(lb_find_payload(c_max.view_of(), xb_proto.PLAY_CB_INITIALIZE_BORDER) is .Some(pcm)
+            && lb_bytes_eq(pcm.view_of(), w_max.view_of()))
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "level_borders damages players strictly by their own level border" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        assert(managed_create(mut srv, "arena_dmg", "normal", "void", 23i64))
+        let .Some(arena_dim) = managed_resolve(srv, "arena_dmg") else {
+            assert(false)
+            return
+        }
+        let alice = join_offline_player(mut srv, hub, "Alice")
+        let bob = join_offline_player(mut srv, hub, "Bob")
+        let carol = join_offline_player(mut srv, hub, "Carol")
+        let _ = s10_portal_transfer(mut srv, bob.raw, .Nether, false, false)
+        assert(managed_transfer(mut srv, carol.raw, arena_dim, 0.5, 64.0, 0.5, 0.0f32, 0.0f32))
+
+        // Overworld stays at default max stationary border; shrunk Nether border must still tick damage.
+        let nw = wb_for_dim(srv, .Nether)
+        nw.center_x = 0.0
+        nw.center_z = 0.0
+        nw.set_size(10.0)
+        nw.damage_safe_zone = 0.0
+        nw.damage_per_block = 1.0
+        wb_store_dim(mut srv, .Nether, nw)
+
+        let cw = wb_for_dim(srv, arena_dim)
+        cw.center_x = 0.0
+        cw.center_z = 0.0
+        cw.set_size(10.0)
+        cw.damage_safe_zone = 0.0
+        cw.damage_per_block = 1.0
+        wb_store_dim(mut srv, arena_dim, cw)
+
+        lb_set_player_pose(mut srv, alice.raw, 20.0, 0.0)
+        lb_set_player_pose(mut srv, bob.raw, 10.0, 0.0)
+        lb_set_player_pose(mut srv, carol.raw, 2.0, 0.0)
+
+        step_stage7_world_tick(mut srv)
+        assert(lb_player_hp(srv, alice.raw) == 20.0f32)
+        assert(lb_player_hp(srv, bob.raw) == 15.0f32)
+        assert(lb_player_hp(srv, carol.raw) == 20.0f32)
+
+        // Reverse: shrunk Overworld damages Alice; Bob in wide Nether stays unharmed; Carol outside arena_dmg takes damage.
+        let ow = wb_for_dim(srv, .Overworld)
+        ow.center_x = 0.0
+        ow.center_z = 0.0
+        ow.set_size(10.0)
+        ow.damage_safe_zone = 0.0
+        ow.damage_per_block = 1.0
+        wb_store_dim(mut srv, .Overworld, ow)
+
+        let nw_wide = wb_for_dim(srv, .Nether)
+        nw_wide.set_size(xb_rules.WORLD_BORDER_MAX_SIZE)
+        wb_store_dim(mut srv, .Nether, nw_wide)
+
+        lb_set_player_pose(mut srv, alice.raw, 8.0, 0.0)
+        lb_set_player_pose(mut srv, bob.raw, 20.0, 0.0)
+        lb_set_player_pose(mut srv, carol.raw, 9.0, 0.0)
+
+        step_stage7_world_tick(mut srv)
+        assert(lb_player_hp(srv, alice.raw) == 17.0f32)
+        assert(lb_player_hp(srv, bob.raw) == 20.0f32)
+        assert(lb_player_hp(srv, carol.raw) == 16.0f32)
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "managed_unload clears border entry and recreating gets a clean default border" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        assert(managed_create(mut srv, "temp_wb", "normal", "void", 31i64))
+        let .Some(old_dim) = managed_resolve(srv, "temp_wb") else {
+            assert(false)
+            return
+        }
+        let .Custom(old_code) = old_dim else {
+            assert(false)
+            return
+        }
+
+        let custom = xb_rules.WorldBorder.with_center_and_size(50.0, -50.0, 40.0)
+        custom.warning_blocks = 22
+        custom.warning_time = 77i32
+        custom.damage_per_block = 2.0
+        custom.damage_safe_zone = 0.5
+        custom.start_lerp(12.0, 80u64, 5u64)
+        wb_store_dim(mut srv, old_dim, custom)
+
+        let ow = wb_for_dim(srv, .Overworld)
+        ow.set_size(500.0)
+        wb_store_dim(mut srv, .Overworld, ow)
+
+        // Occupied unload refuses and preserves the custom border entry.
+        srv.stage10.player_dims.insert(900u64, old_dim)
+        assert(!managed_unload(mut srv, "temp_wb"))
+        assert(srv.stage7.world_borders.contains(old_code))
+        let _ = srv.stage10.player_dims.remove(900u64)
+
+        // Successful unload drops only old_code and leaves Overworld untouched.
+        assert(managed_unload(mut srv, "temp_wb"))
+        assert(!srv.stage7.world_borders.contains(old_code))
+        assert(wb_for_dim(srv, .Overworld).size == 500.0)
+        let reset = wb_for_dim(srv, old_dim)
+        assert(reset.size == xb_rules.WORLD_BORDER_MAX_SIZE)
+        assert(reset.center_x == 0.0 && reset.center_z == 0.0)
+        assert(reset.lerp_duration_ticks == 0u64)
+        assert(reset.warning_time == 300i32)
+        assert(reset.warning_blocks == xb_rules.WORLD_BORDER_DEFAULT_WARNING_BLOCKS)
+        assert(reset.damage_per_block == xb_rules.WORLD_BORDER_DEFAULT_DAMAGE_PER_BLOCK)
+        assert(reset.damage_safe_zone == xb_rules.WORLD_BORDER_DEFAULT_SAFE_ZONE)
+
+        // Recreating gets a new slot code starting from default border state.
+        assert(managed_create(mut srv, "temp_wb", "normal", "void", 32i64))
+        let .Some(new_dim) = managed_resolve(srv, "temp_wb") else {
+            assert(false)
+            return
+        }
+        assert(new_dim != old_dim)
+        let fresh = wb_for_dim(srv, new_dim)
+        assert(fresh.size == xb_rules.WORLD_BORDER_MAX_SIZE && fresh.warning_time == 300i32)
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}

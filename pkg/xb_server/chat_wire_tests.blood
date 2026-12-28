@@ -1,0 +1,87 @@
+namespace xb_server
+
+priv fn chat_test_public(frame: [u8], index: i32, body: str) -> bool fails { xb_proto.ProtoError } {
+    let (pid, r) = read_pkt_id(frame)?
+    assert pid == xb_proto.PLAY_CB_PLAYER_CHAT
+    assert r.read_varint()? == index
+    assert r.read_uuid()? == xb_proto.Uuid.offline_player("Alex")
+    assert r.read_varint()? == 0
+    assert r.read_bool()? == false
+    assert r.read_str(256)? == body
+    assert r.read_i64_be()? == 123
+    assert r.read_i64_be()? == -8
+    assert r.read_varint()? == 0
+    assert r.read_bool()?
+    assert r.read_nbt_network_tag()? == .String(body.clone())
+    assert r.read_varint()? == 0
+    assert r.read_varint()? == 1
+    assert r.read_nbt_network_tag()? == .String("Alex")
+    assert r.read_bool()? == false
+    r.is_empty()
+}
+
+test "public chat mirrors literal body and stamps each viewer independently of team membership" {
+    let srv = mw_test_server()
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let lay = hub.share()
+    provide { xb_net.NetTransport.Loopback(lay) } {
+        let first = mw_test_add_player(mut srv, hub, "Alex", .Survival, false)
+        assert srv.stage7.scoreboard.add_team("blue")
+        assert srv.stage7.scoreboard.add_team_member("blue", "Alex")
+        let uuid = xb_proto.Uuid.offline_player("Alex")
+        chat_broadcast_player_chat(mut srv, uuid, "Alex", "one", 123, -8)
+        let second = mw_test_add_player(mut srv, hub, "Sam", .Survival, false)
+        let body = "&a<blue>café</blue> @a"
+        chat_broadcast_player_chat(mut srv, uuid, "Alex", body, 123, -8)
+        let a = drain_s2c(hub, first)
+        let b = drain_s2c(hub, second)
+        assert a.len() == 2 && b.len() == 1
+        assert (chat_test_public(a[0].view_of(), 0, "one") ?? false)
+        assert (chat_test_public(a[1].view_of(), 1, body) ?? false)
+        assert (chat_test_public(b[0].view_of(), 0, body) ?? false)
+    }
+    std.sync.Shared.release_mutex(move lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+priv fn chat_test_team(frame: [u8], key: str) -> bool fails { xb_proto.ProtoError } {
+    let (pid, r) = read_pkt_id(frame)?
+    assert pid == xb_proto.PLAY_CB_SYSTEM_CHAT
+    let .Compound(line) = r.read_nbt_network_tag()? else { return false }
+    assert line.get_str("translate") == .Some(key.clone())
+    assert r.read_bool()? == false
+    r.is_empty()
+}
+
+test "team messages exclude outsiders but emotes reach them with a plain sender" {
+    let srv = mw_test_server()
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let lay = hub.share()
+    provide { std.sys.MemFs, xb_plugins.HotLoader.Noop, xb_net.NetTransport.Loopback(lay) } {
+        let a = mw_test_add_player(mut srv, hub, "Alex", .Survival, false)
+        let b = mw_test_add_player(mut srv, hub, "Sam", .Survival, false)
+        let c = mw_test_add_player(mut srv, hub, "Kim", .Survival, false)
+        assert srv.stage7.scoreboard.add_team("blue")
+        assert srv.stage7.scoreboard.add_team_member("blue", "Alex")
+        assert srv.stage7.scoreboard.add_team_member("blue", "Sam")
+        let team = handle_extra_command(mut srv, a, "Alex", 0.0, 0.0, 0.0, 0.0f32, 0.0f32, .TeamMsg { text: "ready" })
+        assert team.is_empty()
+        let sent = drain_s2c(hub, a)
+        let received = drain_s2c(hub, b)
+        assert sent.len() == 1 && received.len() == 1
+        assert (chat_test_team(sent[0].view_of(), "chat.type.team.sent") ?? false)
+        assert (chat_test_team(received[0].view_of(), "chat.type.team.text") ?? false)
+        assert drain_s2c(hub, c).is_empty()
+        let emote = handle_extra_command(mut srv, a, "Alex", 0.0, 0.0, 0.0, 0.0f32, 0.0f32, .Me { text: "waves" })
+        assert emote.is_empty()
+        let packets = test_drain_packets(hub, c)
+        if cpr_test_decode_disguised(packets.view_of()) is .Some(line) {
+            assert line.type_id == 6 && line.msg_text == "waves"
+            assert line.name_text == "Alex" && line.name_click.is_empty() && line.name_hover.is_empty()
+        } else {
+            assert false
+        }
+    }
+    std.sync.Shared.release_mutex(move lay)
+    std.sync.Shared.release_mutex(move hub)
+}

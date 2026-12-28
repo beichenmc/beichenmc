@@ -1,0 +1,238 @@
+/// Server-authoritative splash potion launch and owner-/world-scoped AoE impact
+/// handling for virtual players (C-SDK-016).
+namespace xb_server
+
+/// Launches a real `SplashPotion` projectile from a virtual player's `use_hand`
+/// (`0` = main hand, `1` = offhand), binds the projectile carrier to `vp.dim`,
+/// and consumes exactly one item from that hand slot.
+pub fn vp_launch_splash_potion(
+    mut srv: ServerState,
+    mut vp: VirtualPlayerEntry,
+    use_hand: u8,
+) -> bool needs { xb_net.NetTransport } {
+    if vp.dead || vp.health <= 0.0f32 {
+        return false
+    }
+    let eq_idx = if use_hand == 1u8 { 1u64 } else { 0u64 }
+    if eq_idx >= vp.equipment.len() || xb_menu.is_empty(vp.equipment[eq_idx]) {
+        return false
+    }
+    let pot_id_raw = xb_menu.brewing_potion_id(vp.equipment[eq_idx])
+    let pot_id = if pot_id_raw == xb_menu.POTION_NONE {
+        xb_menu.POTION_HEALING
+    } else {
+        pot_id_raw
+    }
+    let eye_y = vp.y + (if vp.crouching { 1.27 } else { PLAYER_EYE_HEIGHT })
+    let proj = xb_combat.spawn_projectile(
+        .SplashPotion,
+        vp.entity_id,
+        vp.x,
+        eye_y,
+        vp.z,
+        vp.yaw,
+        vp.pitch,
+        0.5,
+        0u8,
+        0u8,
+        false,
+        pot_id,
+    )
+    let carrier_eid = srv.next_entity_id
+    let vp_dim = vp.dim
+    vp_consume_hand_one(mut srv, mut vp, use_hand)
+    launch_projectile_wire(mut srv, move proj, DEFAULT_SPLASH_POTION_ENTITY_TYPE_ID)
+    srv.stage8.entity_dims.insert(carrier_eid, vp_dim)
+    srv.stage8.tracking.item_dims.insert(carrier_eid, vp_dim)
+    vp_broadcast_sound(
+        mut srv,
+        vp.entity_id,
+        .None,
+        "minecraft:entity.splash_potion.throw",
+        vp.x,
+        vp.y + 1.0,
+        vp.z,
+        1.0f32,
+        1.0f32,
+    )
+    true
+}
+
+/// Applies an attenuated splash potion effect to a live virtual player.
+pub fn vp_apply_splash_potion_to_vp(
+    mut srv: ServerState,
+    mut vp: VirtualPlayerEntry,
+    pot_id: u8,
+    attenuation: f32,
+) needs { xb_net.NetTransport } {
+    if vp.dead || vp.health <= 0.0f32 {
+        return
+    }
+    let atten = xb_math.clamp_finite_f32(attenuation, 0.0f32, 1.0f32)
+    if atten <= 0.0f32 {
+        return
+    }
+    let pid = if pot_id == xb_menu.POTION_NONE { xb_menu.POTION_HEALING } else { pot_id }
+    let raw_name = xb_menu.potion_name_of(pid)
+    if raw_name.is_empty() {
+        return
+    }
+    let bare = strip_mc_name(raw_name)
+    let base = xb_menu.potion_base_name(raw_name)
+    let amp: u8 = if bare.starts_with("strong_") { 1u8 } else { 0u8 }
+    let hp_changed = false
+    let fx_changed = false
+
+    if base == "healing" {
+        let heal = xb_player.apply_instant_health_or_damage(.InstantHealth, amp.to_i32(), false) * atten
+        if heal > 0.0f32 {
+            let next_hp = xb_math.clamp_finite_f32(vp.health + heal, 0.0f32, vp.max_health)
+            if next_hp != vp.health {
+                vp.health = next_hp
+                hp_changed = true
+            }
+        }
+    } else if base == "harming" {
+        let dmg = -xb_player.apply_instant_health_or_damage(.InstantDamage, amp.to_i32(), false) * atten
+        if dmg > 0.0f32 {
+            let hurt = xb_combat.HurtState {
+                health: vp.health,
+                max_health: vp.max_health,
+                absorption: vp.absorption,
+                invuln_ticks: vp.hurt_invuln_ticks,
+                last_hurt_raw: vp.last_hurt_raw,
+                has_totem: false,
+                shield_blocking: false,
+                shield_cooldown_ticks: vp.shield_cooldown_ticks,
+                is_creative_or_spectator: false,
+            }
+            let armor = vp_armor_profile(srv, vp, .Magic, 0.0f32)
+            let res = xb_combat.apply_hurt_with_iframes(hurt, dmg, .Magic, armor, .None)
+            if res.applied {
+                vp.health = res.new_health
+                vp.absorption = res.new_absorption
+                vp.hurt_invuln_ticks = res.new_invuln_ticks
+                vp.last_hurt_raw = res.new_last_hurt_raw
+                hp_changed = true
+                if vp.health <= 0.0f32 {
+                    vp.dead = true
+                    vp.absorption = 0.0f32
+                    vp.sprinting = false
+                    vp.using_item = false
+                    vp_broadcast_death_feedback(mut srv, vp.entity_id, vp.x, vp.y, vp.z)
+                }
+            }
+        }
+    } else {
+        let effects = named_potion_effects(raw_name)
+        for ei in 0..effects.len() {
+            let (kind, final_amp, base_t) = effects[ei]
+            let scaled = xb_math.floor_f32(base_t.to_f32() * atten)
+            let dur = if base_t > 0 && scaled < 1 { 1 } else { scaled }
+            xb_player.apply(mut vp.effects, xb_player.EffectInstance.new(kind, final_amp, dur))
+            fx_changed = true
+        }
+    }
+
+    if hp_changed {
+        vp_sync_hp_kv(mut srv, mut vp)
+    }
+    if hp_changed || fx_changed {
+        vp_broadcast_metadata_diff(mut srv, mut vp)
+    }
+}
+
+/// Applies splash potion AoE on impact within `expected_dim` only.
+///
+/// Owner isolation rule:
+/// - If `owner_id` is a live virtual player, virtual targets are strictly limited
+///   to bots with the same `owner`.
+/// - If `owner_id` is a real player, any live virtual player in `expected_dim`
+///   can be hit.
+/// - If `owner_id` is neither (e.g. a removed bot), virtual targets are skipped
+///   so late splashes never cross plugin boundaries.
+pub fn vp_splash_potion_on_impact(
+    mut srv: ServerState,
+    owner_id: i32,
+    expected_dim: u8,
+    hit_x: f64,
+    hit_y: f64,
+    hit_z: f64,
+    pot_id: u8,
+) needs { xb_net.NetTransport, xb_plugins.HotLoader } {
+    if !is_valid_coord(hit_x) || !is_valid_coord(hit_y) || !is_valid_coord(hit_z) {
+        return
+    }
+    let has_vp_owner = false
+    let vp_owner = ""
+    let allow_vp_targets = false
+    if srv.virtual_players.entries.get_view(owner_id) is .Some(shooter) {
+        has_vp_owner = true
+        vp_owner = shooter.owner.clone()
+        allow_vp_targets = true
+    } else if srv.entity_to_conn.lookup(owner_id).is_some() {
+        allow_vp_targets = true
+    }
+
+    // Real players strictly in `expected_dim`.
+    let conns = snapshot_play_conns(srv)
+    for i in 0..conns.len() {
+        let cid = conns[i]
+        if s8_dim_to_u8(stage10_player_dim(srv.stage10, cid)) != expected_dim {
+            continue
+        }
+        if srv.sessions.remove(cid) is .Some(p) {
+            if !p.vitals.dead {
+                let dx = p.x - hit_x
+                let dy = (p.y + 0.9) - hit_y
+                let dz = p.z - hit_z
+                let dist = (dx * dx + dy * dy + dz * dz).sqrt()
+                let atten = xb_combat.splash_potion_attenuation(dist)
+                if atten > 0.0f32 {
+                    apply_potion_to_session(mut srv, mut p, pot_id, atten, true, owner_id)
+                }
+            }
+            srv.sessions.insert(cid, move p)
+        }
+    }
+
+    if !allow_vp_targets {
+        return
+    }
+
+    // Virtual players strictly in `expected_dim` and owner-scoped for bot shooters.
+    let target_eids: Vec<i32> = []
+    if has_vp_owner {
+        if srv.virtual_players.owner_to_eids.get_view(vp_owner) is .Some(eids) {
+            for i in 0..eids.len() {
+                target_eids.push(eids[i])
+            }
+        }
+    } else {
+        let keys = srv.virtual_players.entries.keys_view()
+        for i in 0..keys.len() {
+            target_eids.push(keys[i])
+        }
+    }
+
+    for i in 0..target_eids.len() {
+        let eid = target_eids[i]
+        if srv.virtual_players.entries.remove(eid) is .Some(vp) {
+            let eligible = vp.dim == expected_dim
+                && !vp.dead
+                && vp.health > 0.0f32
+                && (!has_vp_owner || vp.owner == vp_owner)
+            if eligible {
+                let dx = vp.x - hit_x
+                let dy = (vp.y + 0.9) - hit_y
+                let dz = vp.z - hit_z
+                let dist = (dx * dx + dy * dy + dz * dz).sqrt()
+                let atten = xb_combat.splash_potion_attenuation(dist)
+                if atten > 0.0f32 {
+                    vp_apply_splash_potion_to_vp(mut srv, mut vp, pot_id, atten)
+                }
+            }
+            srv.virtual_players.entries.insert(eid, move vp)
+        }
+    }
+}

@@ -1,0 +1,94 @@
+namespace xb_server
+
+priv fn pack_selection_path(world: str) -> str {
+    std.path.join(world, "data/minecraft/datapacks.json")
+}
+
+priv fn pack_read_selection(bytes: [u8]) -> Set<str> fails { std.json.Bad } {
+    let p = std.json.Pull.new(bytes)
+    let ids: Set<str> = Set.new()
+    p.enter_object()?
+    loop {
+        let .Some(key) = p.next_field_key()? else { break }
+        if !xb_data.key_eq(key, "Enabled") {
+            p.skip_value()?
+            continue
+        }
+        p.enter_array()?
+        loop {
+            let .Some(_) = p.next_elem_kind()? else { break }
+            let name = p.read_str()?
+            let _ = ids.insert("file/$name")
+        }
+    }
+    ids
+}
+
+priv fn pack_world_selection(srv: ServerState) -> Option<Set<str>> needs { std.sys.Fs } {
+    let .Some(world) = srv.config.world_dir else { return .None }
+    let path = pack_selection_path(world)
+    if !extra_fs_exists(path) { return .None }
+    try {
+        let bytes = std.sys.Fs.read(path)?
+        .Some(pack_read_selection(bytes.view_of())?)
+    } catch {
+        std.sys.IoError { .. } | std.json.Bad { .. } => .Some(Set.new()),
+    }
+}
+
+// Snapshot the current selection before publishing a new directory. A newly
+// created pack must not become enabled by the next reload or world open.
+priv fn pack_save_selection(srv: ServerState, world: str, target: str, enable: bool) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = pack_selection_path(world)
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"Enabled\":[")
+    let first = true
+    for pack in srv.extra.packs.view_of() {
+        if pack.is_builtin { continue }
+        let selected = if pack.id == target { enable } else { pack.enabled }
+        if !selected { continue }
+        if !first { out.push_byte(44u8) }
+        first = false
+        std.json.push_str_with(mut out, pack.id[5..pack.id.len()], std.json.PutStrOptions { escape_del: false, escape_non_ascii: false })
+    }
+    out.push_str("]}")
+    std.sys.Fs.make_dir_all(std.path.join(world, "data/minecraft"))?
+    let tmp = "$path.tmp"
+    std.sys.Fs.write(tmp, std.bytes.Bytes.into_vec(move out))?
+    std.sys.Fs.rename(tmp, path)?
+}
+
+priv fn pack_create(mut srv: ServerState, id: str, description: str) -> str needs { std.sys.Fs } {
+    if id.is_empty() || id == "." || id == ".." || id.contains("/") || id.contains("\\") || id.contains(":") || id.contains("\0") {
+        return "Invalid characters in new pack name '$id'"
+    }
+    let failure = "Failed to create data pack"
+    let .Some(world) = srv.config.world_dir else { return failure }
+    if world.is_empty() { return failure }
+    let root = extra_world_datapacks_dir(srv)
+    let dir = std.path.join(root, id)
+    try {
+        std.sys.Fs.make_dir_all(root)?
+        // A dangling link also occupies the name; never follow it on write.
+        let entries = std.sys.Fs.list(root)?
+        for entry in entries.view_of() {
+            if entry.name == id { return "Pack with name '$id' already exists" }
+        }
+        if !std.sys.Fs.exists(pack_selection_path(world))? {
+            pack_save_selection(srv, world, "", false)?
+        }
+        let meta = std.bytes.Bytes.new()
+        meta.push_str("{\"pack\":{\"min_format\":1,\"max_format\":200,\"description\":")
+        std.json.push_str_with(mut meta, description, std.json.PutStrOptions { escape_del: false, escape_non_ascii: false })
+        meta.push_str("}}")
+        std.sys.Fs.make_dir_all(std.path.join(dir, "data"))?
+        std.sys.Fs.write(std.path.join(dir, "pack.mcmeta"), std.bytes.Bytes.into_vec(move meta))?
+    } catch {
+        std.sys.IoError { .. } => return failure,
+    }
+    let pid = "file/$id"
+    let _ = srv.extra.pack_enabled.remove(pid.clone())
+    let _ = srv.extra.pack_disabled.insert(pid.clone())
+    srv.extra.packs.push(ExtraPack { id: pid, path: dir, enabled: false, is_builtin: false })
+    "Created new empty pack with name '$id'"
+}

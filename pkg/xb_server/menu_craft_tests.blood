@@ -1,0 +1,100 @@
+namespace xb_server
+
+priv fn craft_claim(id: u32, count: i32) -> xb_proto.HashedStack {
+    .Item { item_id: id.cast_signed(), count, patch: xb_proto.HashedPatchMap.empty() }
+}
+
+priv fn craft_result_packet(frames: [Vec<u8>]) -> Option<xb_proto.ContainerSetSlot> {
+    for i in 0..frames.len() {
+        let result: Option<xb_proto.ContainerSetSlot> = try {
+            let (pid, r) = read_pkt_id(frames[i].view_of())?
+            if pid == xb_proto.PLAY_CB_CONTAINER_SET_SLOT {
+                .Some(xb_proto.ContainerSetSlot.decode(mut r)?)
+            } else {
+                .None
+            }
+        } catch {
+            err => { let _ = err; .None },
+        }
+        if result is .Some(slot) && slot.container_id == 0 && slot.slot == 0i16 {
+            return .Some(move slot)
+        }
+    }
+    .None
+}
+
+test "predicted pickup keeps the wire ID, grid writes publish results even before stale resync" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        let cid = join_offline_player(mut srv, hub, "Crafter")
+        let _ = drain_s2c(hub, cid)
+        let log_id = xb_menu.FALLBACK_OAK_LOG
+        let planks = xb_menu.FALLBACK_OAK_PLANKS
+        if srv.sessions.remove(cid.raw) is .Some(s) {
+            s.inventory.slots[36] = xb_menu.ItemStack.new(log_id, 2u8, 64u8)
+            s.inventory.state_id = 32767
+            srv.sessions.insert(cid.raw, move s)
+        }
+        handle_container_click_pkt(mut srv, cid.raw, xb_proto.ContainerClick {
+            container_id: 0, state_id: 32767, slot_num: 36i16, button_num: 0i8, container_input: 0,
+            changed_slots: [xb_proto.ChangedSlot { slot: 36i16, stack: .Empty }],
+            carried_item: craft_claim(log_id, 2),
+        })
+        handle_container_click_pkt(mut srv, cid.raw, xb_proto.ContainerClick {
+            container_id: 0, state_id: 32767, slot_num: 1i16, button_num: 1i8, container_input: 0,
+            changed_slots: [xb_proto.ChangedSlot { slot: 1i16, stack: craft_claim(log_id, 1) }],
+            carried_item: craft_claim(log_id, 1),
+        })
+        let frames = drain_s2c(hub, cid)
+        assert s5_count_pkt(frames.view_of(), xb_proto.PLAY_CB_CONTAINER_SET_CONTENT) == 0u64
+        assert s5_count_pkt(frames.view_of(), xb_proto.PLAY_CB_CONTAINER_SET_SLOT) == 1u64
+        if craft_result_packet(frames.view_of()) is .Some(result) {
+            assert result.state_id == 0
+            assert result.stack.item_id == planks.cast_signed() && result.stack.count == 4
+        } else {
+            assert false
+        }
+
+        // A claimed take cannot replace a different carried stack or consume its input.
+        handle_container_click_pkt(mut srv, cid.raw, xb_proto.ContainerClick {
+            container_id: 0, state_id: 0, slot_num: 0i16, button_num: 0i8, container_input: 0,
+            changed_slots: [xb_proto.ChangedSlot { slot: 0i16, stack: .Empty }],
+            carried_item: craft_claim(planks, 4),
+        })
+        if srv.sessions.get_view(cid.raw) is .Some(s) {
+            assert s.inventory.cursor.item_id == log_id && s.inventory.cursor.count == 1u8
+            assert s.inventory.slots[1].item_id == log_id && s.inventory.slots[1].count == 1u8
+            assert xb_menu.is_empty(s.inventory.slots[0])
+        } else {
+            assert false
+        }
+        let rejected = drain_s2c(hub, cid)
+        assert s5_count_pkt(rejected.view_of(), xb_proto.PLAY_CB_SET_CURSOR_ITEM) == 1u64
+        assert craft_result_packet(rejected.view_of()).is_some()
+
+        // Return the log, take the actual result and split it vertically without
+        // waiting for each intermediate state ID.
+        let slots: Vec<i16> = [36i16, 0i16, 1i16, 3i16]
+        for slot in slots.view_of() {
+            handle_container_click_pkt(mut srv, cid.raw, xb_proto.ContainerClick {
+                container_id: 0, state_id: 1, slot_num: slot,
+                button_num: if slot == 1i16 || slot == 3i16 { 1i8 } else { 0i8 },
+                container_input: 0, changed_slots: [], carried_item: .Empty,
+            })
+            let sent = drain_s2c(hub, cid)
+            if slot == 3i16 {
+                assert s5_count_pkt(sent.view_of(), xb_proto.PLAY_CB_CONTAINER_SET_CONTENT) == 1u64
+                if craft_result_packet(sent.view_of()) is .Some(result) {
+                    assert result.stack.item_id == xb_menu.FALLBACK_STICK.cast_signed()
+                    assert result.stack.count == 4
+                } else {
+                    assert false
+                }
+            }
+        }
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}

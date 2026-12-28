@@ -136,6 +136,63 @@ test "zombie A* chases player, lands melee hit, and drops xb_loot items on death
     assert total_drops > 0
 }
 
+test "mob death selects only the override table and isolates explicit seeds from loot streams" {
+    let reg = xb_loot.LootTableRegistry.default_builtin()
+    let .Some(custom) = reg.tables.remove("minecraft:entities/cow") else { assert false; return }
+    custom.id = "example:harvest"
+    custom.random_sequence = "example:sequence"
+    reg.insert(move custom)
+    let mobs = MobWorld.with_capacity(4)
+    let rng = xb_loot.LootRandom.new(77, 12)
+    let control = xb_rng.LegacyRandom.new(77)
+    for seed in [424242i64, 0i64] {
+        let id = mobs.spawn_mob(.Zombie, 0.5, 64.0, 0.5)
+        mobs.death_loot.insert(id, ("example:harvest", seed))
+        let hit = damage_mob(mut mobs, id, 100.0f32, .PlayerAttack, 1u32, 0.0, 0.0, reg, mut rng)
+        assert hit.died
+        assert !mobs.death_loot.contains(id)
+        let beef = false
+        for st in hit.drops {
+            if st.item_id == xb_loot.fallback_item_id("minecraft:beef") { beef = true }
+        }
+        assert beef
+        assert rng.sequences.contains("example:sequence") == (seed == 0i64)
+    }
+    assert rng.level.next_long() == control.next_long()
+}
+
+test "seed-only mob NBT rolls the default table with that exact seed" {
+    let reg = xb_loot.LootTableRegistry.default_builtin()
+    let mobs = MobWorld.new()
+    let rng = xb_loot.LootRandom.new(93, 0)
+    let id = mobs.spawn_mob(.Cow, 0.5, 64.0, 0.5)
+    let seed = -77i64
+    mobs.death_loot.insert(id, ("", seed))
+    let hit = damage_mob(mut mobs, id, 100.0f32, .Fall, 0u32, 0.0, 0.0, reg, mut rng)
+    let expected: Vec<xb_menu.ItemStack> = []
+    let seeded = xb_rng.LegacyRandom.new(seed)
+    xb_loot.roll_loot_table(reg, "minecraft:entities/cow", xb_loot.LootContext.default(), .None, mut seeded, mut expected)
+    assert !expected.is_empty() && hit.drops.len() == expected.len()
+    for i in 0..expected.len() {
+        assert hit.drops[i].item_id == expected[i].item_id
+        assert hit.drops[i].count == expected[i].count
+    }
+    let control = xb_rng.LegacyRandom.new(93)
+    assert rng.level.next_long() == control.next_long()
+}
+
+test "empty and missing overrides suppress guaranteed natural drops" {
+    let reg = xb_loot.LootTableRegistry.default_builtin()
+    let mobs = MobWorld.new()
+    let rng = xb_loot.LootRandom.new(93, 0)
+    for table in ["minecraft:empty", "example:unknown"] {
+        let eid = mobs.spawn_mob(.Cow, 0.5, 64.0, 0.5)
+        mobs.death_loot.insert(eid, (table.clone(), 0i64))
+        let hit = damage_mob(mut mobs, eid, 100.0f32, .Fall, 0u32, 0.0, 0.0, reg, mut rng)
+        assert hit.died && hit.drops.is_empty()
+    }
+}
+
 test "creeper swells for 30 ticks then explodes, and cancels when player retreats past 7 blocks" {
     let world = build_test_world(-1, 1, -1, 1)
     let loot_reg = xb_loot.LootTableRegistry.default_builtin()
@@ -332,11 +389,32 @@ test "bosses and daylight burn behave per vanilla rules" {
     let _ = damage_mob(mut mobs, wither, 20.0f32, .PlayerAttack, 7u32, 0.5, 2.5, loot_reg, mut rng)
     assert (mobs.hp_of(wither) ?? 0.0f32) < before
 
-    // EnderDragon toggles circle (0) <-> perch (1) at tick % 200 == 0.
+    // EnderDragon advances per-phase state instead of a 200-tick global toggle.
     let dragon = mobs.spawn_mob(.EnderDragon, 0.0, 80.0, 0.0)
     assert mobs.dragon_phase.lookup(dragon) == .Some(0u8)
-    let _ = step_mobs_tick(mut mobs, world, players.view_of(), false, 2u8, rules, loot_reg, mut rng, 200)
-    assert mobs.dragon_phase.lookup(dragon) == .Some(1u8)
+    let ev_d = step_mobs_tick(mut mobs, world, players.view_of(), false, 2u8, rules, loot_reg, mut rng, 200)
+    let final_phase = mobs.dragon_phase.lookup(dragon) ?? 255u8
+    assert final_phase <= 10u8
+    let last_phase = 0u8
+    let saw_change = false
+    for ei in 0..ev_d.events.len() {
+        if ev_d.events[ei] is .DragonPhaseChanged { entity_id, phase } {
+            assert entity_id == dragon
+            assert phase <= 10u8 && phase != last_phase
+            last_phase = phase
+            saw_change = true
+        }
+    }
+    if saw_change {
+        assert final_phase == last_phase
+    } else {
+        assert final_phase == 0u8
+    }
+    if mobs.dragon_state.get_view(dragon) is .Some(st) {
+        assert st.age == 1u64
+    } else {
+        assert false
+    }
 }
 
 test "natural spawning enforces monster cap 70, 24-block exclusion, 128-block despawn, and persistence" {
@@ -689,6 +767,98 @@ test "warden anger decays over time, chases target, and melee-attacks at close r
     let ev_melee = step_mobs_tick(mut m2, world, players.view_of(), false, 2u8, rules, loot_reg, mut rng, 1)
     assert ev_melee.melee_hit_count() == 1
     assert ev_melee.sonic_boom_count() == 0
+}
+
+test "ender dragon phases advance by per-entity state without a global tick schedule" {
+    let world = build_test_world(-1, 1, -1, 1)
+    let loot_reg = xb_loot.LootTableRegistry.default_builtin()
+    let rules = xb_rules.GameRules.default()
+    let rng = xb_loot.LootRandom.new(23, 0i64)
+    let mobs = MobWorld.new()
+    let players: Vec<PlayerSnapshot> = [PlayerSnapshot.new(1u32, 0.0, 66.0, 0.0)]
+
+    let dragon = mobs.spawn_mob_persistent(.EnderDragon, 0.5, 66.0, 0.5)
+    let stray = mobs.spawn_mob_persistent(.EnderDragon, 0.5, 66.0, 0.5)
+    mobs.dragon_phase.insert(stray, 99u8)
+    assert mobs.dragon_phase.lookup(dragon) == .Some(0u8)
+
+    let prev_pos: (f64, f64, f64) = (0.5, 66.0, 0.5)
+    let max_step = 0.0
+    let max_radius = 0.0
+    let saw_yaw_turn = false
+    let saw_nonzero_vel = false
+    let saw_phase_change = false
+    let stray_normalized = false
+    let ticks: u64 = 600u64
+
+    for t in 0..ticks {
+        let tick_id = 5_000_001u64 + t
+        let before_dragon = mobs.dragon_phase.lookup(dragon) ?? 0u8
+        let before_stray = mobs.dragon_phase.lookup(stray) ?? 0u8
+        let evs = step_mobs_tick(mut mobs, world, players.view_of(), false, 2u8, rules, loot_reg, mut rng, tick_id)
+        let last_dragon = before_dragon
+        let last_stray = before_stray
+        for ei in 0..evs.events.len() {
+            if evs.events[ei] is .DragonPhaseChanged { entity_id, phase } {
+                assert phase <= 10u8
+                if entity_id == dragon {
+                    assert phase != last_dragon
+                    last_dragon = phase
+                } else {
+                    assert entity_id == stray
+                    assert phase != last_stray
+                    if t == 0u64 && phase == 0u8 {
+                        stray_normalized = true
+                    }
+                    last_stray = phase
+                }
+                saw_phase_change = true
+            }
+        }
+        assert mobs.dragon_phase.lookup(dragon) == .Some(last_dragon)
+        assert mobs.dragon_phase.lookup(stray) == .Some(last_stray)
+        assert last_dragon <= 10u8 && last_stray <= 10u8
+
+        let .Some((dx, dy, dz)) = mobs.pos_of(dragon) else {
+            assert false
+            break
+        }
+        let sdx = dx - prev_pos.0
+        let sdy = dy - prev_pos.1
+        let sdz = dz - prev_pos.2
+        let step = (sdx * sdx + sdy * sdy + sdz * sdz).sqrt()
+        if step > max_step { max_step = step }
+        prev_pos = (dx, dy, dz)
+        let r = (dx * dx + dz * dz).sqrt()
+        if r > max_radius { max_radius = r }
+        if mobs.row_of(dragon) is .Some(row) {
+            let v = mobs.hot.view_of()
+            if (v.vx[row] * v.vx[row] + v.vz[row] * v.vz[row]) > 0.01 {
+                saw_nonzero_vel = true
+            }
+            if v.yaw[row].to_f64().abs() > 0.1 {
+                saw_yaw_turn = true
+            }
+            assert !v.on_ground[row]
+        }
+    }
+
+    assert max_radius > 5.0
+    assert saw_nonzero_vel
+    assert saw_yaw_turn
+    assert saw_phase_change
+    assert stray_normalized
+    assert max_step < 4.0
+    if mobs.dragon_state.get_view(dragon) is .Some(st) {
+        assert st.age == ticks
+    } else {
+        assert false
+    }
+    if mobs.dragon_state.get_view(stray) is .Some(st) {
+        assert st.age == ticks
+    } else {
+        assert false
+    }
 }
 
 test "fuzz spawn damage despawn trade and breed invariants" (seed: u64, mut random: std.Tape) {

@@ -1,0 +1,542 @@
+/// Login decisions are correlated with one accepted connection, never just a
+/// name or fd. Only the session server can populate `verified`.
+namespace xb_proxy_core
+
+pub struct LoginState {
+    pub connection: u64
+    pub token: u64
+    pub reserved: bool
+    pub admitted: bool
+    pub isolated: bool
+    pub expected: str
+    pub verified: str
+    pub old_name: str
+    pub prompt: str
+    pub command: str
+    pub deadline: u64
+    pub reminder: u64
+    pub attempts: u64
+}
+
+pub fn LoginState.new() -> LoginState {
+    LoginState { connection: 0u64, token: 0u64, reserved: false, admitted: false, isolated: false, expected: "", verified: "", old_name: "", prompt: "", command: "", deadline: 0u64, reminder: 0u64, attempts: 0u64 }
+}
+
+pub fn login_enabled(cfg: Config) -> bool {
+    cfg.auth_mode == "offline" || cfg.auth_mode == "hybrid"
+}
+
+pub fn login_load_registry(cfg: Config) -> Vec<Vec<u8>> needs { std.sys.Fs } {
+    if !login_enabled(cfg) { return [] }
+    let path = if cfg.auth.registry_path.starts_with("/") { cfg.auth.registry_path.clone() } else { join_path(cfg.data_dir, cfg.auth.registry_path) }
+    let data = std.sys.Fs.read(path) ?? []
+    if data.len() < 8u64 || data.len() > 33554432u64 || data[0] != 'X' || data[1] != 'A' || data[2] != 'R' || data[3] != '1' { return [] }
+    let out: Vec<Vec<u8>> = Vec.new()
+    let at = 4u64
+    while at < data.len() {
+        if data.len() - at < 4u64 || out.len() >= 256u64 { return [] }
+        let n = (data[at].to_u64() << 24) | (data[at + 1].to_u64() << 16) | (data[at + 2].to_u64() << 8) | data[at + 3].to_u64()
+        at += 4u64
+        if n == 0u64 || n > 2097150u64 || n > data.len() - at { return [] }
+        out.push(data.slice(at, at + n))
+        at += n
+    }
+    out
+}
+
+pub fn login_profile_matches(name: str, expected: str, profile: AuthProfile) -> bool {
+    profile.uuid.len() == 16u64 && std.text.ascii_lower_str(name) == std.text.ascii_lower_str(profile.name)
+        && (expected.is_empty() || hex_of(profile.uuid.view_of()) == expected)
+}
+
+priv fn query_profile(host: str, path: str, name: str) -> Option<str> needs { xb_ossl.Ossl } {
+    let h = std.bytes.of_str(host)
+    let p = std.bytes.of_str(path)
+    let out = std.bytes.Bytes.zeroed(4096u64)
+    let n = xb_ossl.Ossl.https_get(h.view_of(), p.view_of(), 4096u64, mut out.slice_mut(0, 4096u64))
+    if n == -404i64 { return .Some("") }
+    if n <= 0i64 || n > 4096i64 { return .None }
+    let .Some(profile) = parse_has_joined(out.view_of()[0u64..n.to_u64()]) else { return .None }
+    if !login_profile_matches(name, "", profile) { return .None }
+    .Some(hex_of(profile.uuid.view_of()))
+}
+
+pub fn login_profile(name: str) -> Option<str> needs { xb_ossl.Ossl } {
+    if !is_valid_login_name(name) { return .None }
+    let result = query_profile("api.mojang.com", "/users/profiles/minecraft/$name", name)
+    if result is .Some(_) { return result }
+    query_profile("api.minecraftservices.com", "/minecraft/profile/lookup/name/$name", name)
+}
+
+priv fn login_dispatch(mut state: ServerState, mut c: ClientConn, rt: SharedRuntime, move kind: str, move id: str, move password: str, move confirm: str) needs { std.sys.Clock, xb_ossl.Ossl } {
+    if c.auth.token != 0u64 { return }
+    let seq = c.auth.connection
+    let job = LoginJob { worker: rt.worker_id, token: seq, kind: kind, name: c.username.clone(), ip: c.peer_ip.clone(), password: password, confirm: confirm, id: id, old_name: c.auth.old_name.clone(), now: wall_now_ms() }
+    if !login_submit(rt, move job) {
+        let _ = send_disconnect_mapped(state, mut c, "Authentication service busy. Please reconnect.")
+        return
+    }
+    c.auth.token = seq
+    state.auth_pending.insert(seq, c.fd)
+}
+
+pub fn login_end_connection(rt: SharedRuntime, c: ClientConn) {
+    if c.auth.isolated { return }
+    let _ = login_submit(rt, LoginJob { worker: rt.worker_id, token: 0u64, kind: "disconnect", name: c.username.clone(), ip: c.peer_ip.clone(), password: "", confirm: "", id: c.auth.verified.clone(), old_name: "", now: 0i64 })
+}
+
+pub fn login_start(mut state: ServerState, mut c: ClientConn, cfg: Config, rt: SharedRuntime, move hint: str, now_ms: u64) needs { std.sys.Clock, xb_ossl.Ossl } {
+    if !is_valid_login_name(c.username) {
+        let _ = send_disconnect(mut c, "Invalid account name.")
+        return
+    }
+    if cfg.auth.force_single_session {
+        if !login_reserve(rt, c.username) {
+            let _ = send_disconnect(mut c, "An account with that name is already connected.")
+            return
+        }
+        c.auth.reserved = true
+    }
+    state.auth_next += 1u64
+    c.auth.connection = state.auth_next
+    c.phase = Phase.AuthPending
+    let timeout_secs = if cfg.auth.auth_timeout_secs > 0u64 { cfg.auth.auth_timeout_secs } else { DEFAULT_AUTH_TIMEOUT_SECS }
+    c.auth.deadline = now_ms + timeout_secs * 1000u64
+    login_dispatch(mut state, mut c, rt, "start", move hint, "", "")
+}
+
+pub fn login_after_proof(mut state: ServerState, mut c: ClientConn, cfg: Config, rt: SharedRuntime, now_ms: u64) needs { std.sys.Poll, std.sys.Net, std.sys.Clock, xb_ossl.Ossl } {
+    if !login_enabled(cfg) {
+        complete_client_login(mut state, mut c, cfg, rt, now_ms)
+        return
+    }
+    c.phase = Phase.AuthPending
+    let id = hex_of(c.uuid.view_of())
+    if id.len() != 32u64 || (!c.auth.expected.is_empty() && id != c.auth.expected) {
+        let _ = send_disconnect_mapped(state, mut c, "Invalid authentication identity.")
+        return
+    }
+    c.auth.verified = id.clone()
+    login_dispatch(mut state, mut c, rt, "verified", move id, "", "")
+}
+
+pub fn login_prompt(prompt: str) -> str {
+    if prompt == "register" { "Regístrate con /register <contraseña> <confirmación>" }
+    else if prompt == "totp" { "Verifica tu cuenta con /2fa <código>" }
+    else if prompt == "link" { "Cuenta premium verificada. Para vincular la cuenta local usa /premium <contraseña actual> (o /premium cancel para cancelar)." }
+    else { "Inicia sesión con /login <contraseña>" }
+}
+
+pub fn login_limbo_command(mut c: ClientConn, move command: str) {
+    if c.auth.token == 0u64 && command.len() <= 512u64 { c.auth.command = command }
+}
+
+pub fn login_handle_command(mut state: ServerState, mut c: ClientConn, cfg: Config, rt: SharedRuntime) needs { std.sys.Clock, xb_ossl.Ossl } {
+    let args = c.auth.command.trim().split(" ")
+    c.auth.command = ""
+    if c.phase != Phase.AuthPlay || c.auth.token != 0u64 || args.is_empty() { return }
+    let cmd = std.text.ascii_lower_str(args[0])
+    let action = if cmd.starts_with("/") { cmd[1u64..cmd.len()].clone() } else { cmd }
+    if (c.auth.prompt == "link" || c.auth.prompt == "totp") && action == "premium" && args.len() == 2u64
+        && !c.auth.verified.is_empty() && std.text.ascii_lower_str(args[1]) == "cancel" {
+        let proof = c.auth.verified.clone()
+        login_dispatch(mut state, mut c, rt, "cancel_link", move proof, "", "cancel")
+        return
+    }
+    let valid = if c.auth.prompt == "password" {
+        (action == "login" || action == "l") && args.len() == 2u64
+    } else if c.auth.prompt == "link" {
+        action == "premium" && args.len() == 2u64 && !c.auth.verified.is_empty()
+    } else if c.auth.prompt == "register" {
+        (action == "register" || action == "reg") && (args.len() == 3u64 || (!cfg.auth.register_require_confirm && args.len() == 2u64))
+    } else {
+        c.auth.prompt == "totp" && action == "2fa" && args.len() == 2u64
+    }
+    if !valid || args[1].is_empty() {
+        let prompt = login_prompt(c.auth.prompt)
+        let _ = login_limbo_message(mut state, mut c, prompt)
+        return
+    }
+    let kind = if c.auth.prompt == "password" || c.auth.prompt == "link" { "login" } else { c.auth.prompt.clone() }
+    let confirm = if args.len() == 3u64 { args[2].clone() } else { "" }
+    let proof = c.auth.verified.clone()
+    login_dispatch(mut state, mut c, rt, move kind, move proof, args[1].clone(), move confirm)
+}
+
+priv struct LoginAccountAction {
+    pub kind: str
+    pub password: str
+    pub confirm: str
+    pub message: str
+}
+
+priv fn login_account_message(move message: str) -> LoginAccountAction {
+    LoginAccountAction { kind: "", password: "", confirm: "", message: message }
+}
+
+priv fn login_auth_known_root(clean: str) -> bool {
+    if clean == "changepassword" || clean == "cpw" || clean == "cp" {
+        return true
+    }
+    if clean == "logout" || clean == "unregister" || clean == "premium" || clean == "cracked"
+        || clean == "2fa" || clean == "totp" || clean == "email"
+        || clean == "login" || clean == "l" || clean == "register" || clean == "reg" {
+        return true
+    }
+    login_admin_root(clean)
+}
+
+priv fn login_play_line(words: [str]) -> str {
+    let line = ""
+    for i in 0u64..words.len() {
+        if i > 0u64 {
+            line.push(" ")
+        }
+        line.push(words[i].clone())
+    }
+    line
+}
+
+priv fn login_account_action(
+    perms: xb_proxy_addons.PermissionStore,
+    username: str,
+    isolated: bool,
+    clean: str,
+    words: [str],
+) -> LoginAccountAction {
+    if clean == "changepassword" || clean == "cpw" || clean == "cp" {
+        if isolated {
+            return login_account_message("Account name conflict. Please contact an administrator.")
+        }
+        if words.len() != 3u64 || words[1].is_empty() || words[2].is_empty()
+            || words[1].len() > MAX_INPUT_PASSWORD_LEN || words[2].len() > MAX_INPUT_PASSWORD_LEN {
+            return login_account_message("Usage: /changepassword <current> <new>.")
+        }
+        return LoginAccountAction {
+            kind: "change_password",
+            password: words[1].clone(),
+            confirm: words[2].clone(),
+            message: "",
+        }
+    }
+    if login_admin_root(clean) {
+        if !login_admin_visible(perms, username) {
+            return login_account_message("Sin permiso de administrador de auth.")
+        }
+        if isolated {
+            return login_account_message("Account name conflict. Please contact an administrator.")
+        }
+        if words.len() != 3u64 {
+            return login_account_message("Usage: /authme info <player>.")
+        }
+        let sub = std.text.ascii_lower_str(words[1])
+        if sub != "info" && sub != "status" {
+            return login_account_message("Usage: /authme info <player>.")
+        }
+        let target = words[2]
+        if target.is_empty() || !is_valid_login_name(target) {
+            return login_account_message("Usage: /authme info <player>.")
+        }
+        return LoginAccountAction {
+            kind: "account_info",
+            password: "",
+            confirm: target.clone(),
+            message: "",
+        }
+    }
+    if clean == "login" || clean == "l" || clean == "register" || clean == "reg"
+        || clean == "2fa" || clean == "totp" || clean == "premium" {
+        return login_account_message("Ya has iniciado sesión.")
+    }
+    login_account_message("Este comando no está disponible.")
+}
+
+pub fn login_play_command(mut state: ServerState, mut c: ClientConn, cfg: Config, rt: SharedRuntime, root: str, words: [str]) -> bool needs { std.sys.Clock, xb_ossl.Ossl } {
+    let clean = xb_proxy_addons.strip_command_namespace(root)
+    if !login_auth_known_root(clean) {
+        return false
+    }
+    if !login_enabled(cfg) {
+        return clean == "beichenauth"
+    }
+    if words.len() == 0u64 {
+        return false
+    }
+    if cfg.plhide_enabled && state.plhide.enabled {
+        let line = login_play_line(words)
+        if command_blocked_by_plhide(state, cfg, c.username, line) {
+            let _ = send_system_chat_mapped(state, mut c, "Unknown or incomplete command.")
+            return true
+        }
+    }
+    if !c.auth.admitted {
+        let _ = send_system_chat_mapped(state, mut c, "Inicia sesión con /login <contraseña>")
+        return true
+    }
+    if c.auth.token != 0u64 {
+        let _ = send_system_chat_mapped(state, mut c, "Authentication service busy. Please try again.")
+        return true
+    }
+    if clean == "logout" || (clean == "premium" && cfg.auth_mode == "hybrid") {
+        if c.auth.isolated {
+            if clean == "logout" {
+                let _ = send_disconnect_mapped(state, mut c, "Sesión cerrada.")
+            } else {
+                let _ = send_system_chat_mapped(state, mut c, "Tu sesión premium ya está verificada.")
+            }
+            return true
+        }
+        if clean == "premium" && words.len() > 2u64 {
+            let _ = send_system_chat_mapped(state, mut c, "Uso: /premium [código 2FA | cancel]")
+            return true
+        }
+        let op = if clean == "logout" { "logout" } else { "upgrade" }
+        let proof = c.auth.verified.clone()
+        let confirm = if words.len() == 2u64 { words[1].clone() } else { "" }
+        login_dispatch(mut state, mut c, rt, move op, move proof, "", move confirm)
+        return true
+    }
+    // Never pass a repeated password, verification code, or admin input to a backend.
+    let action = login_account_action(state.perms, c.username, c.auth.isolated, clean, words)
+    let LoginAccountAction { kind, password, confirm, message } = move action
+    if kind.len() > 0u64 {
+        let proof = c.auth.verified.clone()
+        login_dispatch(mut state, mut c, rt, move kind, move proof, move password, move confirm)
+    } else if message.len() > 0u64 {
+        let _ = send_system_chat_mapped(state, mut c, message)
+    }
+    true
+}
+
+pub fn login_tick(mut state: ServerState, mut c: ClientConn, cfg: Config, now_ms: u64) -> bool needs { std.sys.Poll, xb_ossl.Ossl } {
+    if now_ms >= c.auth.deadline {
+        let _ = send_disconnect_mapped(state, mut c, "Authentication timed out.")
+        return true
+    }
+    if c.phase == Phase.AuthPlay && now_ms >= c.auth.reminder && cfg.auth.reminder_interval_secs > 0u64 {
+        c.auth.reminder = now_ms + cfg.auth.reminder_interval_secs * 1000u64
+        let prompt = login_prompt(c.auth.prompt)
+        if !send_system_chat_mapped(state, mut c, prompt) { return true }
+        let _ = watch_token(mut state.poll, c.fd, c.fd.to_u64() + 1u64, client_interest(c))
+    }
+    false
+}
+
+priv fn login_accept(mut state: ServerState, mut c: ClientConn, cfg: Config, rt: SharedRuntime, answer: LoginAnswer, now_ms: u64) needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Stdio, xb_ossl.Ossl } {
+    let id_ok = if !c.auth.verified.is_empty() {
+        let exp_ok = c.auth.expected.is_empty() || c.auth.verified == c.auth.expected
+        if cfg.auth.premium_uuid {
+            exp_ok && !answer.id.is_empty() && answer.id == c.auth.verified && answer.id == hex_of(c.uuid.view_of())
+        } else {
+            exp_ok && answer.id.is_empty()
+        }
+    } else {
+        answer.id.is_empty()
+    }
+    if !id_ok {
+        let _ = send_disconnect_mapped(state, mut c, "Invalid authentication identity.")
+        return
+    }
+    if cfg.bans_enabled {
+        let now_wall = wall_now_ms()
+        if check_ban_shared(rt, c.username, c.peer_ip, now_wall) is .Some(rec) {
+            let _ = send_disconnect_mapped(state, mut c, xb_proxy_addons.format_ban_disconnect(rec, now_wall))
+            return
+        }
+    }
+    c.auth.admitted = true
+    c.auth.prompt = ""
+    if c.phase == Phase.AuthPlay {
+        if !login_limbo_release(mut state, mut c) {
+            c.closing = true
+            return
+        }
+        register_online_player(rt, c.fd, c.username, c.peer_ip)
+        c.hub_registered = true
+        if c.proto == 763 {
+            c.auth.deadline = 0u64
+            c.phase = Phase.Play
+            if !start_backend(mut state, mut c, cfg, now_ms) {
+                let _ = send_disconnect_mapped(state, mut c, "Could not connect to the backend server.")
+            }
+        }
+        return
+    }
+    c.auth.deadline = 0u64
+    if c.auth.verified.is_empty() {
+        begin_java_login(mut state, mut c, cfg, rt, false, now_ms)
+    } else {
+        if answer.id.is_empty() {
+            let .Some(uuid) = offline_uuid(c.username) else { c.closing = true; return }
+            c.uuid = uuid
+        }
+        complete_client_login(mut state, mut c, cfg, rt, now_ms)
+    }
+}
+
+priv fn login_apply(mut state: ServerState, mut c: ClientConn, cfg: Config, rt: SharedRuntime, answer: LoginAnswer, now_ms: u64) needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Stdio, xb_ossl.Ossl } {
+    if c.auth.admitted {
+        if std.text.ascii_lower_str(answer.name) != std.text.ascii_lower_str(c.username) {
+            return
+        }
+        if answer.kind != "online" {
+            if !c.auth.verified.is_empty() {
+                if !answer.id.is_empty() && answer.id != c.auth.verified {
+                    return
+                }
+            } else if !answer.id.is_empty() {
+                return
+            }
+        }
+        if answer.kind == "retry" {
+            let _ = send_system_chat_mapped(state, mut c, answer.reason)
+        } else {
+            let _ = send_disconnect_mapped(state, mut c, answer.reason)
+        }
+        return
+    }
+    if answer.kind == "reject" {
+        state.metrics.logins_failed += 1u64
+        let _ = send_disconnect_mapped(state, mut c, answer.reason)
+        return
+    }
+    if now_ms >= c.auth.deadline || std.text.ascii_lower_str(answer.name) != std.text.ascii_lower_str(c.username) {
+        let _ = send_disconnect_mapped(state, mut c, "Authentication expired or identity changed.")
+        return
+    }
+    if answer.kind == "cancelled" {
+        let cancel_ok = c.phase == Phase.AuthPlay
+            && (c.auth.prompt == "link" || c.auth.prompt == "totp")
+            && !c.auth.verified.is_empty()
+            && (c.auth.expected.is_empty() || c.auth.verified == c.auth.expected)
+            && !answer.id.is_empty()
+            && answer.id == c.auth.verified
+            && (!cfg.auth.premium_uuid || answer.id == hex_of(c.uuid.view_of()))
+        if !cancel_ok {
+            c.closing = true
+            return
+        }
+        let msg = if answer.reason.is_empty() { "Account linking cancelled. No changes were made." } else { answer.reason.clone() }
+        let _ = send_disconnect_mapped(state, mut c, msg)
+        return
+    }
+    if answer.kind == "online" && c.phase == Phase.AuthPending && c.auth.verified.is_empty() {
+        if !answer.id.is_empty() && normalize_uuid_hex(answer.id) != answer.id {
+            let _ = send_disconnect_mapped(state, mut c, "Invalid authentication identity.")
+            return
+        }
+        if !answer.old_name.is_empty() && !is_valid_login_name(answer.old_name) {
+            let _ = send_disconnect_mapped(state, mut c, "Invalid authentication identity.")
+            return
+        }
+        c.auth.expected = answer.id.clone()
+        c.auth.old_name = answer.old_name.clone()
+        begin_java_login(mut state, mut c, cfg, rt, true, now_ms)
+        return
+    }
+    if answer.kind == "retry" && c.phase == Phase.AuthPlay {
+        let retry_id_ok = if !c.auth.verified.is_empty() {
+            (c.auth.expected.is_empty() || c.auth.verified == c.auth.expected)
+                && !answer.id.is_empty()
+                && answer.id == c.auth.verified
+                && (!cfg.auth.premium_uuid || answer.id == hex_of(c.uuid.view_of()))
+        } else {
+            answer.id.is_empty()
+        }
+        if !retry_id_ok {
+            let _ = send_disconnect_mapped(state, mut c, "Invalid authentication identity.")
+            return
+        }
+        c.auth.attempts += 1u64
+        if cfg.auth.max_login_attempts > 0u64 && c.auth.attempts >= cfg.auth.max_login_attempts {
+            let _ = send_disconnect_mapped(state, mut c, answer.reason)
+        } else {
+            let _ = login_limbo_message(mut state, mut c, answer.reason)
+        }
+        return
+    }
+    if c.phase != Phase.AuthPlay && c.phase != Phase.AuthPending {
+        c.closing = true
+        return
+    }
+    if c.phase == Phase.AuthPending && c.auth.verified.is_empty() {
+        c.username = answer.name.clone()
+    }
+    if answer.kind == "isolated" {
+        if c.phase != Phase.AuthPending
+            || !cfg.auth.isolate_premium_collisions || cfg.forwarding_mode != "modern" || !cfg.auth.premium_uuid
+            || c.auth.verified.is_empty()
+            || (!c.auth.expected.is_empty() && c.auth.verified != c.auth.expected)
+            || answer.id != c.auth.verified
+            || answer.id != hex_of(c.uuid.view_of())
+            || state.perms.has_named_user(c.username) {
+            let _ = send_disconnect_mapped(state, mut c, "Account name conflict. Please contact an administrator.")
+            return
+        }
+        c.auth.isolated = true
+    }
+    if answer.kind == "allow" || answer.kind == "isolated" {
+        login_accept(mut state, mut c, cfg, rt, answer, now_ms)
+        return
+    }
+    if answer.kind != "password" && answer.kind != "register" && answer.kind != "totp" && answer.kind != "link" {
+        c.closing = true
+        return
+    }
+    let valid_prompt = if !c.auth.verified.is_empty() {
+        if c.phase == Phase.AuthPending {
+            (answer.kind == "password" || answer.kind == "totp" || answer.kind == "link")
+                && (c.auth.expected.is_empty() || c.auth.verified == c.auth.expected)
+                && !answer.id.is_empty()
+                && answer.id == c.auth.verified
+                && answer.id == hex_of(c.uuid.view_of())
+        } else {
+            answer.kind == "totp"
+                && (c.auth.prompt == "password" || c.auth.prompt == "link")
+                && (c.auth.expected.is_empty() || c.auth.verified == c.auth.expected)
+                && !answer.id.is_empty()
+                && answer.id == c.auth.verified
+                && (!cfg.auth.premium_uuid || answer.id == hex_of(c.uuid.view_of()))
+        }
+    } else {
+        if c.phase == Phase.AuthPending {
+            (answer.kind == "password" || answer.kind == "register") && answer.id.is_empty()
+        } else {
+            answer.kind == "totp" && c.auth.prompt == "password" && answer.id.is_empty()
+        }
+    }
+    if !valid_prompt {
+        let _ = send_disconnect_mapped(state, mut c, "Invalid authentication identity.")
+        return
+    }
+    c.auth.prompt = answer.kind.clone()
+    c.auth.reminder = now_ms + cfg.auth.reminder_interval_secs * 1000u64
+    if c.phase == Phase.AuthPlay {
+        let msg = login_prompt(c.auth.prompt)
+        let _ = login_limbo_message(mut state, mut c, msg)
+    } else if c.auth.verified.is_empty() {
+        begin_java_login(mut state, mut c, cfg, rt, false, now_ms)
+    } else {
+        if !cfg.auth.premium_uuid {
+            let .Some(uuid) = offline_uuid(c.username) else { c.closing = true; return }
+            c.uuid = uuid
+        }
+        complete_client_login(mut state, mut c, cfg, rt, now_ms)
+    }
+}
+
+pub fn login_pump(mut state: ServerState, cfg: Config, rt: SharedRuntime, now_ms: u64) needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Stdio, xb_ossl.Ossl } {
+    // Also drain completions for sockets which closed while the DB was busy.
+    let answers = login_take(rt)
+    for i in 0..answers.len() {
+        let token = answers[i].token
+        let .Some(fd) = state.auth_pending.remove(token) else { continue }
+        let .Some(c) = state.conns.remove(fd) else { continue }
+        if !c.closing && c.auth.token == token && answers[i].worker == rt.worker_id {
+            c.auth.token = 0u64
+            login_apply(mut state, mut c, cfg, rt, answers[i], now_ms)
+            let _ = watch_token(mut state.poll, fd, fd.to_u64() + 1u64, client_interest(c))
+        }
+        state.conns.insert(fd, move c)
+    }
+}

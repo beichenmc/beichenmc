@@ -1,0 +1,139 @@
+/// Generic host action for dimension-scoped firework rocket spawns routed through
+/// `s8_summon_extra` and `srv.stage7.extra_summon_nbt`.
+namespace xb_server
+
+priv const PLUGIN_FIREWORK_MAX_LIFETIME: i32 = 200i32
+priv const PLUGIN_FIREWORK_MAX_COLORS: u64 = 64u64
+priv const PLUGIN_FIREWORK_MAX_RGB: i32 = 0x00FFFFFFi32
+priv const PLUGIN_FIREWORK_INITIAL_VY: f64 = 0.6
+
+priv fn pfw_normalize_shape(shape: str) -> Option<str> {
+    let s = shape.trim()
+    if s == "small_ball" || s == "large_ball" || s == "star" || s == "creeper" || s == "burst" {
+        .Some(s.clone())
+    } else {
+        .None
+    }
+}
+
+priv fn pfw_colors_valid(colors: [i32]) -> bool {
+    if colors.len() > PLUGIN_FIREWORK_MAX_COLORS {
+        return false
+    }
+    for i in 0u64..colors.len() {
+        let c = colors[i]
+        if c < 0i32 || c > PLUGIN_FIREWORK_MAX_RGB {
+            return false
+        }
+    }
+    true
+}
+
+/// Spawns a dimension-scoped `minecraft:firework_rocket` extra entity with one explosion payload.
+/// Resolves only loaded worlds via `managed_resolve` with no fallback for unknown or empty names.
+priv fn plugin_spawn_firework(
+    mut srv: ServerState,
+    world: str,
+    x: f64,
+    y: f64,
+    z: f64,
+    flight_duration: i8,
+    lifetime_ticks: i32,
+    shape: str,
+    colors: [i32],
+    fade_colors: [i32],
+    has_trail: bool,
+    has_twinkle: bool,
+) needs { xb_net.NetTransport } {
+    let trimmed_world = world.trim()
+    if trimmed_world.is_empty() {
+        return
+    }
+    if !is_valid_coord(x) || !is_valid_coord(y) || !is_valid_coord(z) {
+        return
+    }
+    if flight_duration < 0i8 {
+        return
+    }
+    if lifetime_ticks <= 0i32 || lifetime_ticks > PLUGIN_FIREWORK_MAX_LIFETIME {
+        return
+    }
+    let .Some(norm_shape) = pfw_normalize_shape(shape) else {
+        return
+    }
+    if colors.is_empty() || !pfw_colors_valid(colors) || !pfw_colors_valid(fade_colors) {
+        return
+    }
+    let .Some(dim) = managed_resolve(srv, trimmed_world) else {
+        return
+    }
+    let dim_u8 = s8_dim_to_u8(dim)
+    if er_world(srv, dim_u8).is_none() {
+        return
+    }
+
+    let exp_nbt = xb_nbt.NbtCompound.new()
+    exp_nbt.put_str("shape", norm_shape)
+    let color_list = xb_nbt.NbtList.with_capacity(colors.len())
+    for i in 0u64..colors.len() {
+        color_list.push(.Int(colors[i]))
+    }
+    exp_nbt.put_list("colors", move color_list)
+    if !fade_colors.is_empty() {
+        let fade_list = xb_nbt.NbtList.with_capacity(fade_colors.len())
+        for i in 0u64..fade_colors.len() {
+            fade_list.push(.Int(fade_colors[i]))
+        }
+        exp_nbt.put_list("fade_colors", move fade_list)
+    }
+    if has_trail {
+        exp_nbt.put_bool("has_trail", true)
+    }
+    if has_twinkle {
+        exp_nbt.put_bool("has_twinkle", true)
+    }
+
+    let exps = xb_nbt.NbtList.with_capacity(1u64)
+    exps.push(.Compound(move exp_nbt))
+
+    let fw_comp = xb_nbt.NbtCompound.new()
+    fw_comp.put_byte("flight_duration", flight_duration)
+    fw_comp.put_list("explosions", move exps)
+
+    let comp_nbt = xb_nbt.NbtCompound.new()
+    comp_nbt.put_compound("minecraft:fireworks", move fw_comp)
+
+    let item_nbt = xb_nbt.NbtCompound.new()
+    item_nbt.put_str("id", "minecraft:firework_rocket")
+    item_nbt.put_int("count", 1i32)
+    item_nbt.put_compound("components", move comp_nbt)
+
+    let motion = xb_nbt.NbtList.with_capacity(3u64)
+    motion.push(.Double(0.0))
+    motion.push(.Double(PLUGIN_FIREWORK_INITIAL_VY))
+    motion.push(.Double(0.0))
+
+    let nbt = xb_nbt.NbtCompound.new()
+    nbt.put_int("life", 0i32)
+    nbt.put_int("LifeTime", lifetime_ticks)
+    nbt.put_int("FlightDuration", flight_duration.to_i32())
+    nbt.put_list("Motion", move motion)
+    nbt.put_compound("item", move item_nbt)
+
+    nbt.put_bool("FixedLifetime", true)
+    let keep = xb_nbt.clone_compound(nbt)
+    let prev_dim = srv.stage8.pending_dim
+    srv.stage8.pending_dim = dim_u8
+    let fres = s8_summon_extra(mut srv, "minecraft:firework_rocket", x, y, z, .Some(move nbt))
+    srv.stage8.pending_dim = prev_dim
+    if fres is .Ok(_) && srv.stage8.last_summon_eid > 0i32 {
+        let eid = srv.stage8.last_summon_eid
+        srv.stage7.extra_summon_nbt.insert(eid.cast_unsigned(), keep)
+        for i in 0u64..srv.stage8.extras.len() {
+            if srv.stage8.extras[i].entity_id == eid {
+                s8_extra_send_firework_meta(mut srv, srv.stage8.extras[i])
+                break
+            }
+        }
+    }
+}

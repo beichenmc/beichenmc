@@ -1,0 +1,237 @@
+/// Unit tests for Velocity modern forwarding profile name and XUID UUID rules.
+namespace xb_proto
+
+priv fn profile_forwarding_err(secret: [u8], payload: [u8]) -> Option<ProtoError> {
+    try {
+        let _ = verify_modern_forwarding(secret, payload)?
+        .None
+    } catch {
+        e => .Some(e),
+    }
+}
+
+priv fn signed_raw_name_payload(
+    secret: [u8],
+    version: u8,
+    addr: str,
+    uuid: Uuid,
+    name_bytes: [u8],
+) -> Vec<u8> {
+    let w = PacketWriter.with_capacity(64 + addr.len() + name_bytes.len())
+    w.write_varint(version.to_i32())
+    w.write_str(addr)
+    w.write_uuid(uuid)
+    w.write_byte_array(name_bytes)
+    w.write_varint(0i32)
+    let data = w.view_of()
+    let mac = hmac_sha256(secret, data)
+    let out = std.bytes.Bytes.with_capacity(32 + data.len())
+    out.push_bytes(mac)
+    out.push_bytes(data)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+test "velocity_dot_prefixed_signed_xuid_profile_roundtrip" {
+    let secret_buf = std.bytes.of_str("test-velocity-secret")
+    let secret = secret_buf.view_of()
+    let xuid_uuid = Uuid.new(0u64, 0x0009_01F0_1234_5678u64)
+    let xuid_bytes = xuid_uuid.to_bytes()
+    for i in 0..8 {
+        assert xuid_bytes[i] == 0u8
+    }
+    assert xuid_bytes[15] == 0x78u8
+
+    let props: Vec<ProfileProperty> = [
+        ProfileProperty { name: "textures", value: "dGVzdC12YWx1ZQ==", signature: .Some("test-sig") },
+        ProfileProperty { name: "extra", value: "unsigned", signature: .None },
+    ]
+    let versions: [u8; 4] = [1u8, 2u8, 3u8, 4u8]
+    for i in 0..4 {
+        let p = build_modern_forwarding_payload(
+            secret,
+            versions[i],
+            "198.51.100.20:41234",
+            xuid_uuid,
+            ".Sample_1",
+            props.view_of(),
+        )
+        let prof = verify_modern_forwarding(secret, p.view_of())?
+        assert prof.uuid == xuid_uuid
+        assert prof.name == ".Sample_1"
+        assert prof.forwarded_addr == "198.51.100.20:41234"
+        assert prof.properties.len() == 2
+        assert prof.properties[0].name == "textures"
+        assert prof.properties[0].value == "dGVzdC12YWx1ZQ=="
+        assert prof.properties[0].signature == .Some("test-sig")
+        assert prof.properties[1].name == "extra"
+        assert prof.properties[1].value == "unsigned"
+        assert prof.properties[1].signature.is_none()
+    }
+
+    // Minimal and maximal nonzero lower 64 bits are accepted on the signed path.
+    let edge_lo: [u64; 2] = [1u64, 0xFFFF_FFFF_FFFF_FFFFu64]
+    for i in 0..2 {
+        let edge_uuid = Uuid.new(0u64, edge_lo[i])
+        let pe = build_modern_forwarding_payload(secret, 4u8, "203.0.113.9", edge_uuid, ".Ab0_Cd1_Ef2_Ghi", [])
+        let prof_e = verify_modern_forwarding(secret, pe.view_of())?
+        assert prof_e.uuid == edge_uuid
+        assert prof_e.name == ".Ab0_Cd1_Ef2_Ghi"
+        assert prof_e.forwarded_addr == "203.0.113.9"
+    }
+
+    // Property clamping to 16 entries and 64-entry parse ceiling remain enforced.
+    let many: Vec<ProfileProperty> = []
+    for i in 0..20 {
+        many.push(ProfileProperty { name: "prop$i", value: "v$i", signature: .None })
+    }
+    let pmany = build_modern_forwarding_payload(secret, 4u8, "198.51.100.21", xuid_uuid, ".Sample_1", many.view_of())
+    let prof_many = verify_modern_forwarding(secret, pmany.view_of())?
+    assert prof_many.properties.len() == MAX_PROFILE_PROPERTIES
+    assert prof_many.properties[0].name == "prop0"
+    assert prof_many.properties[15].name == "prop15"
+    assert prof_many.properties[15].value == "v15"
+
+    let exact_max: Vec<ProfileProperty> = []
+    for i in 0..64 {
+        exact_max.push(ProfileProperty { name: "m$i", value: "v", signature: .None })
+    }
+    let p64 = build_modern_forwarding_payload(secret, 4u8, "198.51.100.21", xuid_uuid, ".Sample_1", exact_max.view_of())
+    let prof_64 = verify_modern_forwarding(secret, p64.view_of())?
+    assert prof_64.properties.len() == MAX_PROFILE_PROPERTIES
+
+    exact_max.push(ProfileProperty { name: "m64", value: "v", signature: .None })
+    let p65 = build_modern_forwarding_payload(secret, 4u8, "198.51.100.21", xuid_uuid, ".Sample_1", exact_max.view_of())
+    assert profile_forwarding_err(secret, p65.view_of()) is .Some(ProtoError.InvalidForwarding)
+}
+
+test "velocity_dot_prefixed_requires_valid_signature_and_xuid_uuid" {
+    let secret_buf = std.bytes.of_str("test-velocity-secret")
+    let secret = secret_buf.view_of()
+    let xuid_uuid = Uuid.new(0u64, 0x0009_01F0_1234_5678u64)
+
+    // Even when validly signed, nil UUID and nonzero-upper UUIDs must fail for dot-prefixed names.
+    let bad_uuids: [Uuid; 4] = [
+        Uuid.nil(),
+        Uuid.offline_player("Sample_1"),
+        Uuid.new(1u64, 0u64),
+        Uuid.new(1u64, 1u64),
+    ]
+    for i in 0..4 {
+        let p = build_modern_forwarding_payload(secret, 4u8, "198.51.100.20:41234", bad_uuids[i], ".Sample_1", [])
+        assert profile_forwarding_err(secret, p.view_of()) is .Some(ProtoError.InvalidForwarding)
+    }
+
+    // Tampered MAC, tampered payload, empty secret, and invalid version all fail closed.
+    let valid_p = build_modern_forwarding_payload(secret, 4u8, "198.51.100.20:41234", xuid_uuid, ".Sample_1", [])
+    let bad_mac = valid_p.clone()
+    bad_mac[0] = bad_mac[0] ^ 0x01u8
+    assert profile_forwarding_err(secret, bad_mac.view_of()) is .Some(ProtoError.InvalidForwarding)
+
+    let bad_body = valid_p.clone()
+    let last_idx = bad_body.len() - 1
+    bad_body[last_idx] = bad_body[last_idx] ^ 0xFFu8
+    assert profile_forwarding_err(secret, bad_body.view_of()) is .Some(ProtoError.InvalidForwarding)
+
+    assert profile_forwarding_err([], valid_p.view_of()) is .Some(ProtoError.InvalidForwarding)
+
+    let bad_v0 = build_modern_forwarding_payload(secret, 0u8, "198.51.100.20:41234", xuid_uuid, ".Sample_1", [])
+    assert profile_forwarding_err(secret, bad_v0.view_of()) is .Some(ProtoError.InvalidForwarding)
+    let bad_v5 = build_modern_forwarding_payload(secret, 5u8, "198.51.100.20:41234", xuid_uuid, ".Sample_1", [])
+    assert profile_forwarding_err(secret, bad_v5.view_of()) is .Some(ProtoError.InvalidForwarding)
+}
+
+test "velocity_dot_prefixed_name_bounds_and_character_policy" {
+    let secret_buf = std.bytes.of_str("test-velocity-secret")
+    let secret = secret_buf.view_of()
+    let xuid_uuid = Uuid.new(0u64, 42u64)
+
+    let accepted: Vec<str> = [".a", ".Z", ".0", "._", ".Ab0_Cd1_Ef2_Ghi"]
+    for i in 0..accepted.len() {
+        let p = build_modern_forwarding_payload(secret, 4u8, "198.51.100.22", xuid_uuid, accepted[i], [])
+        let prof = verify_modern_forwarding(secret, p.view_of())?
+        assert prof.name == accepted[i]
+        assert prof.uuid == xuid_uuid
+    }
+
+    let rejected: Vec<str> = [
+        "",
+        ".",
+        ".abcdefghijklmnop",
+        "..abc",
+        ".a.b",
+        "abc.",
+        "a.b",
+        ".a b",
+        ".a-b",
+        ".a/b",
+        ".a:b",
+    ]
+    for i in 0..rejected.len() {
+        let p = build_modern_forwarding_payload(secret, 4u8, "198.51.100.22", xuid_uuid, rejected[i], [])
+        assert profile_forwarding_err(secret, p.view_of()) is .Some(ProtoError.InvalidForwarding)
+    }
+
+    // Reject ASCII control characters, DEL, multi-byte UTF-8, and invalid UTF-8 after the dot.
+    let ctrl_bytes: [u8; 6] = [0x00u8, 0x09u8, 0x0Au8, 0x0Du8, 0x1Fu8, 0x7Fu8]
+    for i in 0..6 {
+        let raw_ctrl: [u8; 3] = [46u8, ctrl_bytes[i], 97u8]
+        let p = signed_raw_name_payload(secret, 4u8, "198.51.100.22", xuid_uuid, raw_ctrl)
+        assert profile_forwarding_err(secret, p.view_of()) is .Some(ProtoError.InvalidForwarding)
+    }
+    let non_ascii: [u8; 3] = [46u8, 0xC3u8, 0xA9u8]
+    let p_non_ascii = signed_raw_name_payload(secret, 4u8, "198.51.100.22", xuid_uuid, non_ascii)
+    assert profile_forwarding_err(secret, p_non_ascii.view_of()) is .Some(ProtoError.InvalidForwarding)
+    let invalid_utf8: [u8; 2] = [46u8, 0xFFu8]
+    let p_invalid_utf8 = signed_raw_name_payload(secret, 4u8, "198.51.100.22", xuid_uuid, invalid_utf8)
+    assert profile_forwarding_err(secret, p_invalid_utf8.view_of()) is .Some(ProtoError.InvalidUtf8)
+}
+
+test "velocity_ordinary_name_policy_unchanged_and_preserves_ascii_prefix" {
+    let secret_buf = std.bytes.of_str("test-velocity-secret")
+    let secret = secret_buf.view_of()
+
+    // valid_player_name remains strict for offline and normal login.
+    let valid_ordinary: Vec<str> = ["a", "Steve", "P_Player1", "Valid_16_Char_Id"]
+    for i in 0..valid_ordinary.len() {
+        assert valid_player_name(valid_ordinary[i])
+    }
+    let invalid_ordinary: Vec<str> = [
+        "",
+        ".",
+        ".a",
+        ".Sample_1",
+        "._abc",
+        ".a.b",
+        "SeventeenCharName",
+        "bad name",
+        "bad-name",
+        "a.b",
+    ]
+    for i in 0..invalid_ordinary.len() {
+        assert !valid_player_name(invalid_ordinary[i])
+    }
+
+    // Ordinary ASCII-prefixed names continue to work with both normal and XUID-shaped UUIDs.
+    let normal_uuid = Uuid.offline_player("P_Player1")
+    let xuid_uuid = Uuid.new(0u64, 0x0009_01F0_1234_5678u64)
+    let props: Vec<ProfileProperty> = [
+        ProfileProperty { name: "textures", value: "dmFsdWU=", signature: .Some("sig") },
+    ]
+    let p_norm = build_modern_forwarding_payload(secret, 4u8, "198.51.100.30:5555", normal_uuid, "P_Player1", props.view_of())
+    let prof_norm = verify_modern_forwarding(secret, p_norm.view_of())?
+    assert prof_norm.uuid == normal_uuid
+    assert prof_norm.name == "P_Player1"
+    assert prof_norm.forwarded_addr == "198.51.100.30:5555"
+    assert prof_norm.properties.len() == 1
+
+    let p_xuid = build_modern_forwarding_payload(secret, 4u8, "198.51.100.31:6666", xuid_uuid, "P_Player1", props.view_of())
+    let prof_xuid = verify_modern_forwarding(secret, p_xuid.view_of())?
+    assert prof_xuid.uuid == xuid_uuid
+    assert prof_xuid.name == "P_Player1"
+    assert prof_xuid.forwarded_addr == "198.51.100.31:6666"
+    assert prof_xuid.properties.len() == 1
+
+    // Overlong ordinary names stay rejected even when validly signed with an XUID-shaped UUID.
+    let p_long = build_modern_forwarding_payload(secret, 4u8, "198.51.100.31", xuid_uuid, "SeventeenCharName", [])
+    assert profile_forwarding_err(secret, p_long.view_of()) is .Some(ProtoError.InvalidForwarding)
+}

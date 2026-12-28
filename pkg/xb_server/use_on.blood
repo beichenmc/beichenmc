@@ -2,6 +2,32 @@
 /// and `useWithoutItem`) for players. Called from `wi_use_item_on_inner`.
 namespace xb_server
 
+priv fn sp_use_item_on_held_id(s: Session, hand: i32) -> u32 {
+    if hand != 0 && hand != 1 {
+        return 0u32
+    }
+    let slot = wi_held_slot_index(s, hand)
+    if slot < s.inventory.slots.len() && !xb_menu.is_empty(s.inventory.slots[slot]) {
+        s.inventory.slots[slot].item_id
+    } else {
+        0u32
+    }
+}
+
+priv fn sp_use_item_on_held_channel(srv: ServerState, held_id: u32) -> (str, str) {
+    let held_name = if held_id != 0u32 {
+        item_name_by_id(srv, held_id)
+    } else {
+        ""
+    }
+    let held_channel = if !held_name.is_empty() {
+        "right:$held_name"
+    } else {
+        ""
+    }
+    (held_name, held_channel)
+}
+
 // ---------------------------------------------------------------------------
 // Shared feedback helpers
 // ---------------------------------------------------------------------------
@@ -40,7 +66,7 @@ priv fn uo_consume_one(mut srv: ServerState, mut s: Session, slot_idx: u64) need
 priv fn uo_damage_tool(mut srv: ServerState, mut s: Session, slot_idx: u64, held: str) needs { xb_net.NetTransport } {
     if s.vitals.gamemode == .Survival && slot_idx < s.inventory.slots.len() {
         let holder = s.name.clone()
-        let broke = xb_menu.apply_damage(mut s.inventory.slots[slot_idx], 1u16)
+        let broke = cf_damage_item_slot_session(mut srv, mut s, slot_idx, 1u16)
         if broke {
             award_item_broken_holder(mut srv, holder, held)
         }
@@ -281,6 +307,31 @@ priv fn uo_do_transform(
     true
 }
 
+priv fn uo_drop_from_face(
+    mut srv: ServerState,
+    pos: xb_math.BlockPos,
+    face: xb_math.Direction,
+    move stack: xb_menu.ItemStack,
+) needs { xb_net.NetTransport } {
+    if !srv.stage7.gamerules.do_tile_drops {
+        return
+    }
+    let dx = face.step_x()
+    let dy = face.step_y()
+    let dz = face.step_z()
+    let half_w = 0.125
+    let half_h = 0.125
+    let x = pos.x.to_f64() + 0.5 + (if dx == 0 { srv.stage8.rng.next_double() * 0.5 - 0.25 } else { dx.to_f64() * (0.5 + half_w) })
+    let y = pos.y.to_f64() + 0.5 + (if dy == 0 { srv.stage8.rng.next_double() * 0.5 - 0.25 } else { dy.to_f64() * (0.5 + half_h) }) - half_h
+    let z = pos.z.to_f64() + 0.5 + (if dz == 0 { srv.stage8.rng.next_double() * 0.5 - 0.25 } else { dz.to_f64() * (0.5 + half_w) })
+    let vx = if dx == 0 { srv.stage8.rng.next_double() * 0.2 - 0.1 } else { dx.to_f64() * 0.1 }
+    let vy = if dy == 0 { srv.stage8.rng.next_double() * 0.1 } else { dy.to_f64() * 0.1 + 0.1 }
+    let vz = if dz == 0 { srv.stage8.rng.next_double() * 0.2 - 0.1 } else { dz.to_f64() * 0.1 }
+    if stack.count > 0u8 {
+        let _ = spawn_ground_item(mut srv, x, y, z, vx, vy, vz, move stack, 10u16)
+    }
+}
+
 priv fn uo_try_hoe(
     mut srv: ServerState,
     mut s: Session,
@@ -290,11 +341,19 @@ priv fn uo_try_hoe(
     slot_idx: u64,
     item_name: str,
 ) -> bool needs { xb_net.NetTransport } {
-    let bid = srv.stage6.blocks.block_id_of_state(state)
-    if !uo_tag_has(srv, "minecraft:turns_into_farmland", bid) {
+    if wi_face_direction(uio.block_hit.direction) == xb_math.Direction.Down {
         return false
     }
-    let _ = uio
+    let bid = srv.stage6.blocks.block_id_of_state(state)
+    let tillable = if srv.tags is .Some(_) {
+        uo_tag_has(srv, "minecraft:turns_into_farmland", bid)
+    } else {
+        let bname = s6_block_name_for_state(srv, state)
+        bname == "minecraft:dirt" || bname == "minecraft:grass_block" || bname == "minecraft:dirt_path"
+    }
+    if !tillable {
+        return false
+    }
     let above = srv.world.get_block(pos.offset(0, 1, 0))
     if !srv.stage6.blocks.meta(above).is_air {
         return false
@@ -304,7 +363,9 @@ priv fn uo_try_hoe(
         .None => return false,
     }
     let ns = s6_state_with_prop(srv, target, "moisture", "0") ?? target
-    let _ = pr_set_block_diff(mut srv, pos, ns, .Some(s.conn_id.raw), s.entity_id)
+    if !pr_set_block_diff(mut srv, pos, ns, .Some(s.conn_id.raw), s.entity_id) {
+        return false
+    }
     uo_sound_for(mut srv, "minecraft:item.hoe.till", pos, 1.0f32, .Some(s.conn_id.raw))
     let holder = s.name.clone()
     uo_used(mut srv, holder, item_name)
@@ -368,6 +429,14 @@ priv fn uo_try_honeycomb(
         return false
     }
     if name.ends_with("_sign") {
+        if !dp_may_build(s) {
+            return false
+        }
+        if uo_sign_editor_at(mut srv, pos) is .Some(oc) {
+            if oc != s.conn_id.raw {
+                return false
+            }
+        }
         let updated = false
         if srv.stage6.block_entities.get_view(pos) is .Some(be) {
             if be is .Sign(sg) {
@@ -389,6 +458,9 @@ priv fn uo_try_honeycomb(
             }
         }
         if updated {
+            stage6_mark_chunk_dirty(mut srv, pos.chunk_pos())
+            stage6_broadcast_be_at(mut srv, pos)
+            broadcast_level_event(mut srv, 3003, pos, 0, false, .None)
             uo_sound(mut srv, "minecraft:item.honeycomb.wax_on", pos, 1.0f32)
             uo_consume_one(mut srv, mut s, slot_idx)
             let holder = s.name.clone()
@@ -420,6 +492,9 @@ priv fn uo_try_flint(
     fire_charge: bool,
 ) -> bool needs { xb_net.NetTransport } {
     let pos = uio.block_hit.pos
+    if !dp_world_border_contains_block(srv, pos) {
+        return true
+    }
     let state = srv.world.get_block(pos)
     let name = s6_block_name_for_state(srv, state)
     if (name.ends_with("campfire") || name.ends_with("candle") || name.ends_with("candle_cake"))
@@ -442,15 +517,11 @@ priv fn uo_try_flint(
         return true
     }
     if name == "minecraft:tnt" {
-        let nbt = xb_nbt.NbtCompound.new()
-        nbt.put_int("fuse", 80)
-        let sx = pos.x.to_f64() + 0.5
-        let sy = pos.y.to_f64()
-        let sz = pos.z.to_f64() + 0.5
-        let _ = s8_summon_extra(mut srv, "minecraft:tnt", sx, sy, sz, .Some(move nbt))
+        if !s8_prime_tnt(mut srv, pos, s.entity_id, GE_PRIME_FUSE) {
+            return false
+        }
         let air = srv.stage6.blocks.ids.air
         let _ = pr_set_block_diff(mut srv, pos, air, .None, s.entity_id)
-        uo_sound(mut srv, "minecraft:entity.tnt.primed", pos, 1.0f32)
         if fire_charge {
             uo_consume_one(mut srv, mut s, slot_idx)
         } else {
@@ -460,6 +531,9 @@ priv fn uo_try_flint(
     }
     let face = wi_face_direction(uio.block_hit.direction)
     let rel = pos.offset_dir(face, 1)
+    if !dp_world_border_contains_block(srv, rel) {
+        return true
+    }
     let rel_state = srv.world.get_block(rel)
     if !srv.stage6.blocks.meta(rel_state).is_air {
         return true
@@ -506,6 +580,9 @@ priv fn uo_try_shears(
     item_name: str,
 ) -> bool needs { xb_net.NetTransport } {
     let pos = uio.block_hit.pos
+    if !dp_world_border_contains_block(srv, pos) {
+        return true
+    }
     let state = srv.world.get_block(pos)
     let name = s6_block_name_for_state(srv, state)
     if name == "minecraft:pumpkin" {
@@ -861,6 +938,9 @@ priv fn uo_try_bonemeal(
     item_name: str,
 ) -> bool needs { xb_net.NetTransport } {
     let pos = uio.block_hit.pos
+    if !dp_world_border_contains_block(srv, pos) {
+        return true
+    }
     let state = srv.world.get_block(pos)
     let changed = uo_bonemeal_block(mut srv, pos, state)
     if changed {
@@ -950,6 +1030,9 @@ priv fn uo_try_ender_eye(
     item_name: str,
 ) -> bool needs { xb_net.NetTransport } {
     let pos = uio.block_hit.pos
+    if !dp_world_border_contains_block(srv, pos) {
+        return true
+    }
     let state = srv.world.get_block(pos)
     let name = s6_block_name_for_state(srv, state)
     if name != "minecraft:end_portal_frame" || s6_prop_bool(srv, state, "eye") {
@@ -1187,6 +1270,15 @@ priv fn uo_try_lodestone(
 // Dyes / ink / glow ink on signs
 // ---------------------------------------------------------------------------
 
+priv fn uo_lines_have_message(lines: [str]) -> bool {
+    for i in 0..lines.len() {
+        if !lines[i].trim().is_empty() {
+            return true
+        }
+    }
+    false
+}
+
 priv fn uo_try_sign_color(
     mut srv: ServerState,
     mut s: Session,
@@ -1197,44 +1289,89 @@ priv fn uo_try_sign_color(
     if item_name != "minecraft:ink_sac" && item_name != "minecraft:glow_ink_sac" && !item_name.ends_with("_dye") {
         return false
     }
+    if !dp_may_build(s) {
+        return false
+    }
     let pos = uio.block_hit.pos
-    let name = s6_block_name_for_state(srv, srv.world.get_block(pos))
+    let state = srv.world.get_block(pos)
+    let name = s6_block_name_for_state(srv, state)
     if !name.ends_with("_sign") {
         return false
     }
+    if uo_sign_editor_at(mut srv, pos) is .Some(oc) {
+        if oc != s.conn_id.raw {
+            return false
+        }
+    }
+    let is_front = uo_sign_is_front(srv, s, pos, state)
     let updated = false
     if srv.stage6.block_entities.get_view(pos) is .Some(be) {
-        if be is .Sign(sg) {
-            let bare = uo_strip_mc(item_name)
-            let new_color = sg.front_color.clone()
-            let new_glow_f = sg.front_glowing
-            let new_glow_b = sg.back_glowing
-            if item_name.ends_with("_dye") {
-                new_color = bare[0..(bare.len() - 4u64)].clone()
-            } else if item_name == "minecraft:ink_sac" {
-                new_glow_f = false
-                new_glow_b = false
-            } else if item_name == "minecraft:glow_ink_sac" {
-                new_glow_f = true
-                new_glow_b = true
+        if be is .Sign(sg) && !sg.waxed {
+            let has_msg = if is_front {
+                uo_lines_have_message(sg.front_lines.view_of())
+            } else {
+                uo_lines_have_message(sg.back_lines.view_of())
             }
-            let snew = xb_block_entities.SignBe {
-                front_lines: uo_clone_lines(sg.front_lines.view_of()),
-                back_lines: uo_clone_lines(sg.back_lines),
-                front_color: new_color.clone(),
-                back_color: new_color,
-                front_glowing: new_glow_f,
-                back_glowing: new_glow_b,
-                waxed: sg.waxed,
-                glowing: new_glow_f || new_glow_b,
-                extra: xb_nbt.clone_compound(sg.extra),
+            if has_msg {
+                let bare = uo_strip_mc(item_name)
+                let new_color_f = sg.front_color.clone()
+                let new_color_b = sg.back_color.clone()
+                let new_glow_f = sg.front_glowing
+                let new_glow_b = sg.back_glowing
+                let changed = false
+                if item_name.ends_with("_dye") {
+                    let dye_color = bare[0..(bare.len() - 4u64)].clone()
+                    if is_front {
+                        if new_color_f != dye_color {
+                            new_color_f = dye_color
+                            changed = true
+                        }
+                    } else if new_color_b != dye_color {
+                        new_color_b = dye_color
+                        changed = true
+                    }
+                } else if item_name == "minecraft:ink_sac" {
+                    if is_front {
+                        if new_glow_f {
+                            new_glow_f = false
+                            changed = true
+                        }
+                    } else if new_glow_b {
+                        new_glow_b = false
+                        changed = true
+                    }
+                } else if item_name == "minecraft:glow_ink_sac" {
+                    if is_front {
+                        if !new_glow_f {
+                            new_glow_f = true
+                            changed = true
+                        }
+                    } else if !new_glow_b {
+                        new_glow_b = true
+                        changed = true
+                    }
+                }
+                if changed {
+                    let snew = xb_block_entities.SignBe {
+                        front_lines: uo_clone_lines(sg.front_lines.view_of()),
+                        back_lines: uo_clone_lines(sg.back_lines.view_of()),
+                        front_color: new_color_f,
+                        back_color: new_color_b,
+                        front_glowing: new_glow_f,
+                        back_glowing: new_glow_b,
+                        waxed: sg.waxed,
+                        glowing: new_glow_f || new_glow_b,
+                        extra: xb_nbt.clone_compound(sg.extra),
+                    }
+                    srv.stage6.block_entities.insert(pos, xb_block_entities.BlockEntity.Sign(move snew))
+                    updated = true
+                }
             }
-            srv.stage6.block_entities.insert(pos, xb_block_entities.BlockEntity.Sign(move snew))
-            stage6_broadcast_be_at(mut srv, pos)
-            updated = true
         }
     }
     if updated {
+        stage6_mark_chunk_dirty(mut srv, pos.chunk_pos())
+        stage6_broadcast_be_at(mut srv, pos)
         let snd = if item_name == "minecraft:glow_ink_sac" {
             "minecraft:item.glow_ink_sac.use"
         } else if item_name == "minecraft:ink_sac" {
@@ -1267,6 +1404,9 @@ priv fn uo_try_minecart(
         return false
     }
     let pos = uio.block_hit.pos
+    if !dp_world_border_contains_block(srv, pos) {
+        return true
+    }
     let state = srv.world.get_block(pos)
     if !srv.stage6.blocks.state_has_tag(state, xb_blocks.BTAG_RAILS) {
         return true
@@ -1289,37 +1429,6 @@ priv fn uo_try_minecart(
     true
 }
 
-priv fn uo_try_water_lily(
-    mut srv: ServerState,
-    mut s: Session,
-    uio: xb_proto.UseItemOn,
-    slot_idx: u64,
-    item_name: str,
-) -> bool needs { std.sys.Fs, xb_net.NetTransport } {
-    if item_name != "minecraft:lily_pad" {
-        return false
-    }
-    let _ = pr_place_block_live(mut srv, mut s, uio, slot_idx, item_name, false)
-    true
-}
-
-// ---------------------------------------------------------------------------
-// Item dispatcher (`Item.useOn`)
-// ---------------------------------------------------------------------------
-
-/// `ScaffoldingBlockItem`: delegates directly to the shared `oplp_plan_item_placement`
-/// scaffolding walk, distance-7 refusal, pose-aware fit check, and diff-based apply.
-priv fn uo_try_scaffolding(
-    mut srv: ServerState,
-    mut s: Session,
-    uio: xb_proto.UseItemOn,
-    slot_idx: u64,
-    item_name: str,
-) -> bool needs { std.sys.Fs, xb_net.NetTransport } {
-    let _ = pr_place_block_live(mut srv, mut s, uio, slot_idx, item_name, false)
-    true
-}
-
 /// Returns `true` when the item-on-block interaction was consumed.
 pub fn wi_use_on_item(
     mut srv: ServerState,
@@ -1335,9 +1444,6 @@ pub fn wi_use_on_item(
         return true
     }
     let bare = uo_strip_mc(item_name)
-    if item_name == "minecraft:scaffolding" {
-        return uo_try_scaffolding(mut srv, mut s, uio, slot_idx, item_name)
-    }
     if item_name == "minecraft:flint_and_steel" {
         return uo_try_flint(mut srv, mut s, uio, slot_idx, item_name, false)
     }
@@ -1374,11 +1480,37 @@ pub fn wi_use_on_item(
         if uo_try_hoe(mut srv, mut s, pos, state, uio, slot_idx, item_name) {
             return true
         }
-        // Coarse dirt -> dirt is also a hoe transform.
         let name = s6_block_name_for_state(srv, state)
-        if name == "minecraft:coarse_dirt" && srv.stage6.blocks.meta(srv.world.get_block(pos.offset(0, 1, 0))).is_air {
+        // Coarse dirt -> dirt is also a hoe transform (disallows down face, requires air above).
+        if wi_face_direction(uio.block_hit.direction) != xb_math.Direction.Down
+            && name == "minecraft:coarse_dirt"
+            && srv.stage6.blocks.meta(srv.world.get_block(pos.offset(0, 1, 0))).is_air
+        {
             if s6_resolve_block_state(srv, "minecraft:dirt") is .Some(pair) {
-                let _ = pr_set_block_diff(mut srv, pos, pair.1, .Some(s.conn_id.raw), s.entity_id)
+                if !pr_set_block_diff(mut srv, pos, pair.1, .Some(s.conn_id.raw), s.entity_id) {
+                    return false
+                }
+                uo_sound_for(mut srv, "minecraft:item.hoe.till", pos, 1.0f32, .Some(s.conn_id.raw))
+                let holder = s.name.clone()
+                uo_used(mut srv, holder, item_name)
+                uo_damage_tool(mut srv, mut s, slot_idx, item_name)
+                return true
+            }
+        }
+        // Rooted dirt -> dirt + hanging_roots drop on clicked face (no face or air-above gate).
+        if name == "minecraft:rooted_dirt" {
+            if s6_resolve_block_state(srv, "minecraft:dirt") is .Some(pair) {
+                if !pr_set_block_diff(mut srv, pos, pair.1, .Some(s.conn_id.raw), s.entity_id) {
+                    return false
+                }
+                if resolve_item_id(srv, "minecraft:hanging_roots") is .Some(roots_id) {
+                    let roots = xb_menu.ItemStack.new(
+                        roots_id,
+                        1u8,
+                        item_max_stack(srv, roots_id, "minecraft:hanging_roots"),
+                    )
+                    uo_drop_from_face(mut srv, pos, wi_face_direction(uio.block_hit.direction), move roots)
+                }
                 uo_sound_for(mut srv, "minecraft:item.hoe.till", pos, 1.0f32, .Some(s.conn_id.raw))
                 let holder = s.name.clone()
                 uo_used(mut srv, holder, item_name)
@@ -1397,7 +1529,7 @@ pub fn wi_use_on_item(
         // Campfire dousing is also ShovelItem behaviour.
         let name = s6_block_name_for_state(srv, state)
         if name.ends_with("campfire") && s6_prop_bool(srv, state, "lit") {
-            broadcast_level_event(mut srv, 1009, pos, 0, false, .Some(s.conn_id.raw))
+            broadcast_level_event(mut srv, 1009, pos, 0, false, .None)
             if s6_state_with_prop(srv, state, "lit", "false") is .Some(ns) {
                 let _ = pr_set_block_diff(mut srv, pos, ns, .Some(s.conn_id.raw), s.entity_id)
             }
@@ -1426,9 +1558,6 @@ pub fn wi_use_on_item(
     if bare == "minecart" || bare.ends_with("_minecart") {
         return uo_try_minecart(mut srv, mut s, uio, slot_idx, item_name)
     }
-    if item_name == "minecraft:lily_pad" {
-        return uo_try_water_lily(mut srv, mut s, uio, slot_idx, item_name)
-    }
     if item_name == "minecraft:brush" {
         let bname0 = s6_block_name_for_state(srv, srv.world.get_block(uio.block_hit.pos))
         if bname0 == "minecraft:suspicious_sand" || bname0 == "minecraft:suspicious_gravel" {
@@ -1439,7 +1568,7 @@ pub fn wi_use_on_item(
         let bname0 = s6_block_name_for_state(srv, srv.world.get_block(uio.block_hit.pos))
         let b0 = uo_strip_mc(bname0)
         if b0.ends_with("_fence") || b0 == "fence" || b0 == "nether_brick_fence" {
-            return lead_use_on_fence(mut srv, mut s, uio.block_hit.pos, slot_idx)
+            return lead_use_on_fence(mut srv, mut s, uio.block_hit.pos)
         }
     }
     false
@@ -1469,6 +1598,7 @@ priv fn uo_play_note(mut srv: ServerState, s: Session, pos: xb_math.BlockPos, st
 
 /// Moves a dragon egg to a random free block nearby.
 priv fn uo_teleport_dragon_egg(mut srv: ServerState, pos: xb_math.BlockPos, state: u32) needs { xb_net.NetTransport } {
+    let wb = wb_for_dim(srv, s8_u8_to_dim(srv.active_dim))
     let rng = srv.stage6.random_tick_rng
     let moved = false
     let target = pos
@@ -1479,7 +1609,7 @@ priv fn uo_teleport_dragon_egg(mut srv: ServerState, pos: xb_math.BlockPos, stat
         if ty < -64i32 || ty >= 320i32 {
             continue
         }
-        if !srv.stage7.world_border.is_inside(srv.tick, tx.to_f64() + 0.5f64, tz.to_f64() + 0.5f64) {
+        if !wb.is_inside(srv.tick, tx.to_f64() + 0.5f64, tz.to_f64() + 0.5f64) {
             continue
         }
         let cand = xb_math.BlockPos.new(tx, ty, tz)
@@ -1528,6 +1658,9 @@ pub fn wi_use_block_interact(
     item_name: str,
 ) -> bool needs { std.sys.Fs, xb_net.NetTransport } {
     let pos = uio.block_hit.pos
+    if !dp_world_border_contains_block(srv, pos) {
+        return true
+    }
     let state = srv.world.get_block(pos)
     let name = s6_block_name_for_state(srv, state)
     let bare = uo_strip_mc(name)
@@ -1622,7 +1755,9 @@ pub fn wi_use_block_interact(
         let next = if mode == "compare" { "subtract" } else { "compare" }
         if s6_state_with_prop(srv, state, "mode", next) is .Some(ns) {
             let _ = pr_set_block_diff(mut srv, pos, ns, .Some(s.conn_id.raw), s.entity_id)
-            uo_sound_for(mut srv, "minecraft:block.comparator.click", pos, 1.0f32, .Some(s.conn_id.raw))
+            let pitch = if next == "subtract" { 0.55f32 } else { 0.5f32 }
+            broadcast_sound(mut srv, "minecraft:block.comparator.click", xb_proto.SOUND_SRC_BLOCKS,
+                pos.x.to_f64() + 0.5, pos.y.to_f64() + 0.5, pos.z.to_f64() + 0.5, 0.3f32, pitch, .Some(s.conn_id.raw))
             return true
         }
         return true
@@ -1888,39 +2023,6 @@ pub fn wi_use_block_interact(
         }
         return false
     }
-    // Respawn anchor: charge with glowstone; use empty hand in wrong dimension explodes.
-    if bare == "respawn_anchor" {
-        let charges = s6_prop_i32(srv, state, "charges")
-        if item_name == "minecraft:glowstone" {
-            if charges < 4i32 {
-                let nv = charges + 1i32
-                if s6_state_with_prop(srv, state, "charges", "$nv") is .Some(ns) {
-                    let _ = pr_set_block_diff(mut srv, pos, ns, .Some(s.conn_id.raw), s.entity_id)
-                    uo_sound(mut srv, "minecraft:block.respawn_anchor.charge", pos, 1.0f32)
-                    uo_consume_one(mut srv, mut s, slot_idx)
-                    return true
-                }
-            }
-            return true
-        }
-        if item_name == "" && charges > 0i32 {
-            if srv.active_dim != 0u8 {
-                // Use in the Nether: explode with fire, destroying the anchor.
-                let ex = pos.x.to_f64() + 0.5
-                let ey = pos.y.to_f64() + 0.5
-                let ez = pos.z.to_f64() + 0.5
-                let _ = s10_cmd_explode(mut srv, ex, ey, ez, 5.0)
-                let air = srv.stage6.blocks.ids.air
-                if s6_state_name_is(srv, srv.world.get_block(pos), "minecraft:respawn_anchor") {
-                    let _ = pr_set_block_diff(mut srv, pos, air, .None, s.entity_id)
-                }
-                return true
-            }
-            broadcast_level_event(mut srv, 1048, pos, 0, false, .None)
-            return true
-        }
-        return false
-    }
     // Cake: a candle on an untouched cake swaps in the candle cake, else an empty
     // hand eats a slice when cake remains.
     if bare == "cake" {
@@ -2083,6 +2185,9 @@ pub fn wi_use_block_interact(
             uo_sound(mut srv, "minecraft:block.sign.waxed_interact_fail", pos, 1.0f32)
             return true
         }
+        if !dp_may_build(s) {
+            return false
+        }
         let other = uo_sign_editor_at(mut srv, pos)
         if other is .Some(oc) {
             if oc != s.conn_id.raw {
@@ -2116,17 +2221,35 @@ priv fn uo_sign_editor_at(mut srv: ServerState, pos: xb_math.BlockPos) -> Option
             continue
         }
         let stale = false
+        let has_sess = false
+        let eid = 0
+        let gm = xb_player.GameMode.Survival
+        let dead = true
+        let sx = 0.0
+        let sy = 0.0
+        let sz = 0.0
+        let pose = xb_proto.POSE_STANDING
         if srv.sessions.get_view(conn) is .Some(se) {
-            let cx = pos.x.to_f64() + 0.5
-            let cy = pos.y.to_f64() + 0.5
-            let cz = pos.z.to_f64() + 0.5
-            let dx = se.x - cx
-            let dy = se.y - cy
-            let dz = se.z - cz
-            if dx * dx + dy * dy + dz * dz > 8.5 * 8.5 {
-                stale = true
-            }
-        } else {
+            has_sess = true
+            eid = se.entity_id
+            gm = se.vitals.gamemode
+            dead = se.vitals.dead
+            sx = se.x
+            sy = se.y
+            sz = se.z
+            pose = compute_session_pose(se)
+        }
+        if !has_sess || dead || gm == .Spectator || !dp_within_block_range_for_fields(
+            srv,
+            eid,
+            gm,
+            sx,
+            sy,
+            sz,
+            pose,
+            pos,
+            DP_SIGN_EDITOR_DISTANCE_BUFFER,
+        ) {
             stale = true
         }
         if stale {
@@ -2199,7 +2322,7 @@ priv fn uo_four_lines(src: Vec<str>) -> Vec<str> {
     let out: Vec<str> = Vec.with_capacity(4)
     for i in 0..4u64 {
         if i < src.len() {
-            out.push(src[i].clone())
+            out.push(dp_sanitize_sign_line(src[i], DP_SIGN_MAX_LINE_CHARS))
         } else {
             out.push("")
         }
@@ -2208,6 +2331,9 @@ priv fn uo_four_lines(src: Vec<str>) -> Vec<str> {
 }
 
 /// `ServerboundSignUpdatePacket` handler (`SignBlockEntity.updateSignText`).
+/// Enforces allowed editor lock, alive/non-spectator/mayBuild, attribute-aware
+/// reach (`block_interaction_range + 4.0` to block extents), world border, and
+/// per-line sanitization/length caps. Note: `xb_api` defines no sign-change hook.
 pub fn handle_sign_update_pkt(
     mut srv: ServerState,
     conn_raw: u64,
@@ -2218,7 +2344,39 @@ pub fn handle_sign_update_pkt(
     if editor_pos != pkey {
         return
     }
-    if srv.sessions.get_view(conn_raw) is .None {
+    let has_sess = false
+    let eid = 0
+    let gm = xb_player.GameMode.Spectator
+    let dead = true
+    let sx = 0.0
+    let sy = 0.0
+    let sz = 0.0
+    let pose = xb_proto.POSE_STANDING
+    if srv.sessions.get_view(conn_raw) is .Some(se) {
+        has_sess = true
+        eid = se.entity_id
+        gm = se.vitals.gamemode
+        dead = se.vitals.dead
+        sx = se.x
+        sy = se.y
+        sz = se.z
+        pose = compute_session_pose(se)
+    }
+    if !has_sess || dead || gm == .Spectator || gm == .Adventure {
+        let _ = srv.stage6.sign_editors.remove(conn_raw)
+        return
+    }
+    if !dp_within_block_range_for_fields(
+        srv,
+        eid,
+        gm,
+        sx,
+        sy,
+        sz,
+        pose,
+        su.pos,
+        DP_SIGN_EDITOR_DISTANCE_BUFFER,
+    ) || !dp_world_border_contains_block(srv, su.pos) {
         let _ = srv.stage6.sign_editors.remove(conn_raw)
         return
     }
@@ -2232,8 +2390,11 @@ pub fn handle_sign_update_pkt(
     if srv.stage6.block_entities.get_view(su.pos) is .Some(be) {
         if be is .Sign(sg) && !sg.waxed {
             let lines = uo_four_lines(su.lines)
-            let front = if su.slot == xb_proto.SIGN_TEXT_SLOT_FRONT { lines } else { uo_clone_lines(sg.front_lines.view_of()) }
-            let back = if su.slot == xb_proto.SIGN_TEXT_SLOT_FRONT { uo_clone_lines(sg.back_lines.view_of()) } else { uo_four_lines(su.lines) }
+            let (front, back) = if su.slot == xb_proto.SIGN_TEXT_SLOT_FRONT {
+                (move lines, uo_clone_lines(sg.back_lines.view_of()))
+            } else {
+                (uo_clone_lines(sg.front_lines.view_of()), move lines)
+            }
             let snew = xb_block_entities.SignBe {
                 front_lines: front,
                 back_lines: back,

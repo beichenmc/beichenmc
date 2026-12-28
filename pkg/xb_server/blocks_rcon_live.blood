@@ -221,6 +221,7 @@ priv fn s6_apply_explosion_blocks(
         spec,
         srv.stage6.blocks,
         srv.stage6.fluids.table,
+        match srv.block_registry { .Some(reg) => .Some(reg.shapes), .None => .None },
         empty_targets.view_of(),
         srv.stage10.fire_state_id,
         mut exp_rng,
@@ -231,6 +232,13 @@ priv fn s6_apply_explosion_blocks(
     for i in 0..res.broken_blocks.len() {
         let bp = res.broken_blocks[i]
         let old = res.broken_states[i]
+        // The blast already broke the block. Only the secondary fuse is optional.
+        if s6_state_name_is(srv, old, "minecraft:tnt") && effective_world_tnt_explodes(srv) {
+            let angle = srv.stage6.random_tick_rng.next_double()
+            let fuse = srv.stage6.random_tick_rng.next_int_bounded(20) + 10
+            let owner = s8_resolve_attacker_eid(srv, -1, source_eid)
+            s8_spawn_primed_tnt(mut srv, bp, angle, fuse, owner)
+        }
         stage6_update_light_for_change(mut srv, bp, old, air)
         stage6_mark_chunk_dirty(mut srv, bp.chunk_pos())
         srv.stage6.block_updates_pending = true
@@ -278,7 +286,7 @@ priv fn s6_apply_explosion_blocks(
 pub fn handle_stage6_rcon_command(
     mut srv: ServerState,
     trimmed: str,
-) -> Option<str> needs { std.sys.Fs, xb_net.NetTransport } {
+) -> Option<str> needs { std.sys.Fs, xb_net.NetTransport, xb_plugins.HotLoader } {
     if trimmed == "s6_place" || trimmed.starts_with("s6_place ") {
         let toks = split_ws_tokens(trimmed)
         if toks.len() != 5 {
@@ -632,6 +640,7 @@ priv fn s6_live_env(srv: ServerState) -> xb_blocks.ObuLiveEnv {
         dim_max_y: max_y,
         difficulty_id: srv.stage8.difficulty.to_i32(),
         do_fire_tick: srv.stage7.gamerules.do_fire_tick,
+        tnt_explodes: effective_world_tnt_explodes(srv),
         any_player: !srv.play_conns.is_empty(),
     }
 }
@@ -962,7 +971,7 @@ priv fn s6_live_flush_deltas_full(
     for i in 0..events.len() {
         match events[i] {
             .LevelEvent { event, pos, data } => {
-                broadcast_level_event(mut srv, event, pos, data, false, .None)
+                if event != 1001 { broadcast_level_event(mut srv, event, pos, data, false, .None) }
                 if event == 1001 {
                     let st = srv.world.get_block(pos)
                     let bname = s6_block_name_for_state(srv, st)
@@ -984,6 +993,8 @@ priv fn s6_live_flush_deltas_full(
                         if is_dropper {
                             s6_live_sync_container(mut srv, pos.offset_dir(facing, 1))
                         }
+                    } else {
+                        broadcast_level_event(mut srv, event, pos, data, false, .None)
                     }
                 } else if event == 1050 {
                     let st = srv.world.get_block(pos)
@@ -1049,29 +1060,7 @@ priv fn s6_live_flush_deltas_full(
                 if name == "minecraft:item" {
                     continue
                 }
-                if name == "minecraft:tnt" {
-                    let dup = for fi in 0..fire_events.len() {
-                        if fire_events[fi] is .PrimeTnt { x, y, z, .. } {
-                            if x == pos.x && y == pos.y && z == pos.z {
-                                break true
-                            }
-                        }
-                    } else {
-                        false
-                    }
-                    if !dup {
-                        let nbt = xb_nbt.NbtCompound.new()
-                        nbt.put_int("fuse", 80)
-                        let _ = s8_summon_extra(
-                            mut srv,
-                            "minecraft:tnt",
-                            pos.x.to_f64() + 0.5,
-                            pos.y.to_f64(),
-                            pos.z.to_f64() + 0.5,
-                            .Some(move nbt),
-                        )
-                    }
-                } else if name == "minecraft:falling_block" {
+                if name == "minecraft:falling_block" {
                     if state != 0u32 {
                         let fx = pos.x.to_f64() + 0.5
                         let fy = pos.y.to_f64()
@@ -1128,17 +1117,7 @@ priv fn s6_live_flush_deltas_full(
         match fire_events[i] {
             .ScheduleFireTick { .. } => {},
             .PrimeTnt { x, y, z, launch_angle } => {
-                let _ = launch_angle
-                let nbt = xb_nbt.NbtCompound.new()
-                nbt.put_int("fuse", 80)
-                let _ = s8_summon_extra(
-                    mut srv,
-                    "minecraft:tnt",
-                    x.to_f64() + 0.5,
-                    y.to_f64(),
-                    z.to_f64() + 0.5,
-                    .Some(move nbt),
-                )
+                s8_spawn_primed_tnt(mut srv, xb_math.BlockPos.new(x, y, z), launch_angle, 80, -1)
             },
             .Sound { x, y, z, name } => {
                 broadcast_sound(
@@ -1146,7 +1125,7 @@ priv fn s6_live_flush_deltas_full(
                     name,
                     xb_proto.SOUND_SRC_BLOCKS,
                     x.to_f64() + 0.5,
-                    y.to_f64() + 0.5,
+                    y.to_f64(),
                     z.to_f64() + 0.5,
                     1.0f32,
                     1.0f32,
@@ -1217,6 +1196,9 @@ pub fn s6_live_on_block_mutated(
     let env = s6_live_env(srv)
     let world_in = std.mem.replace(mut srv.world, xb_world_core.WorldMap.new())
     xb_blocks.obu_live_swap_in_world(mut lvl, move world_in)
+    let wb = wb_for_dim(srv, s8_u8_to_dim(srv.active_dim))
+    let half = wb.current_size(srv.tick) * 0.5
+    lvl.piston_bounds = .Some((wb.center_x - half, wb.center_x + half, wb.center_z - half, wb.center_z + half))
     xb_blocks.obu_live_sync_env(
         mut lvl,
         s6_live_dim_name(srv.active_dim),
@@ -1255,7 +1237,8 @@ pub fn s6_live_on_block_mutated(
     )
 }
 
-/// Runs one tick of scheduled block/fluid ticks, block events, and moving pistons through
+/// Runs deferred generation post-processing for newly ready 3x3 chunk neighborhoods, then
+/// runs one tick of scheduled block/fluid ticks, block events, and moving pistons through
 /// the verified `ObuLevel` core on `srv.world` by move (zero copy, zero-alloc when idle).
 pub fn s6_live_step_tick(
     mut srv: ServerState,
@@ -1269,7 +1252,10 @@ pub fn s6_live_step_tick(
         srv.stage6.obu_facts = .Some(move facts)
         return
     }
-    if !xb_blocks.obu_live_has_pending_work(lvl) {
+    let ready_pp = srv.world.take_post_process_ready()
+    let has_pp = !ready_pp.is_empty()
+    let has_pending = xb_blocks.obu_live_has_pending_work(lvl)
+    if !has_pp && !has_pending {
         srv.stage6.obu_facts = .Some(move facts)
         srv.stage6.obu_level = .Some(move lvl)
         return
@@ -1277,6 +1263,9 @@ pub fn s6_live_step_tick(
     let env = s6_live_env(srv)
     let world_in = std.mem.replace(mut srv.world, xb_world_core.WorldMap.new())
     xb_blocks.obu_live_swap_in_world(mut lvl, move world_in)
+    let wb = wb_for_dim(srv, s8_u8_to_dim(srv.active_dim))
+    let half = wb.current_size(srv.tick) * 0.5
+    lvl.piston_bounds = .Some((wb.center_x - half, wb.center_x + half, wb.center_z - half, wb.center_z + half))
     xb_blocks.obu_live_sync_env(
         mut lvl,
         s6_live_dim_name(srv.active_dim),
@@ -1285,7 +1274,22 @@ pub fn s6_live_step_tick(
         srv.stage7.weather.thundering,
     )
     xb_blocks.obu_live_set_fire_env(mut lvl, env, false, true)
-    let (block_events, pushes) = xb_blocks.obu_live_step_tick(mut lvl, facts, cur_tick.to_i64())
+    let consumed_len: u64 = 0u64
+    if has_pp {
+        for i in 0..ready_pp.len() {
+            let cpos = ready_pp[i]
+            if xb_blocks.obu_post_process_generation(mut lvl, facts, cpos) {
+                ready_pp[consumed_len] = cpos
+                consumed_len += 1u64
+            }
+        }
+    }
+    let run_scheduled = has_pending || xb_blocks.obu_live_has_pending_work(lvl)
+    let (block_events, pushes): (Vec<xb_blocks.ObuLiveBlockEvent>, Vec<xb_blocks.ObuLiveMovingPush>) = if run_scheduled {
+        xb_blocks.obu_live_step_tick(mut lvl, facts, cur_tick.to_i64())
+    } else {
+        ([], [])
+    }
     let had_delta = !lvl.changes.is_empty()
         || !lvl.live_events.is_empty()
         || !lvl.fire_events.is_empty()
@@ -1304,6 +1308,9 @@ pub fn s6_live_step_tick(
     if !had_delta {
         srv.stage6.obu_facts = .Some(move facts)
         srv.stage6.obu_level = .Some(move lvl)
+        for i in 0..consumed_len {
+            stage6_mark_chunk_dirty(mut srv, ready_pp[i])
+        }
         return
     }
     let changes = xb_blocks.obu_live_take_changes(mut lvl)
@@ -1312,6 +1319,9 @@ pub fn s6_live_step_tick(
     let drop_events = xb_blocks.obu_live_take_drop_events(mut lvl)
     srv.stage6.obu_facts = .Some(move facts)
     srv.stage6.obu_level = .Some(move lvl)
+    for i in 0..consumed_len {
+        stage6_mark_chunk_dirty(mut srv, ready_pp[i])
+    }
     s6_live_flush_deltas_full(
         mut srv,
         move changes,
@@ -1340,6 +1350,9 @@ priv fn s6_live_run_random_ticks(
     }
     let world_in = std.mem.replace(mut srv.world, xb_world_core.WorldMap.new())
     xb_blocks.obu_live_swap_in_world(mut lvl, move world_in)
+    let wb = wb_for_dim(srv, s8_u8_to_dim(srv.active_dim))
+    let half = wb.current_size(srv.tick) * 0.5
+    lvl.piston_bounds = .Some((wb.center_x - half, wb.center_x + half, wb.center_z - half, wb.center_z + half))
     xb_blocks.obu_live_sync_env(
         mut lvl,
         s6_live_dim_name(srv.active_dim),
@@ -1413,6 +1426,9 @@ priv fn s6_live_eval_hopper_locks(
     }
     let world_in = std.mem.replace(mut srv.world, xb_world_core.WorldMap.new())
     xb_blocks.obu_live_swap_in_world(mut lvl, move world_in)
+    let wb = wb_for_dim(srv, s8_u8_to_dim(srv.active_dim))
+    let half = wb.current_size(srv.tick) * 0.5
+    lvl.piston_bounds = .Some((wb.center_x - half, wb.center_x + half, wb.center_z - half, wb.center_z + half))
     xb_blocks.obu_live_sync_env(
         mut lvl,
         s6_live_dim_name(srv.active_dim),

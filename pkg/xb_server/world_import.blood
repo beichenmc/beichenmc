@@ -1,0 +1,1054 @@
+/// Safe, bounded, atomic plugin-local world region importer.
+///
+/// Imports validated `DIM1/region/r.<x>.<z>.mca` or `region/r.<x>.<z>.mca` members from
+/// `<plugins>/<owner>/<relative_path>` into `<world_root>/dimensions/minecraft/<path>/region`
+/// with symlink rejection, canonical path confinement, single-member decoding memory bounds,
+/// fsynced staging, and atomic directory/file commit with rollback on failure.
+namespace xb_server
+
+priv const WIMP_DIR_MODE: u32 = 493u32
+priv const WIMP_STAGE_DIR_MODE: u32 = 448u32
+priv const WIMP_MAX_REL_PATH_LEN: u64 = 512u64
+priv const WIMP_MAX_REL_DEPTH: u64 = 16u64
+priv const WIMP_MAX_WORLD_PATH_LEN: u64 = 128u64
+priv const WIMP_MAX_WORLD_DEPTH: u64 = 4u64
+priv const WIMP_MAX_TEMP_ATTEMPTS: u64 = 64u64
+
+priv fn wimp_format_io_error(ctx: str, err: std.sys.IoError) -> str {
+    let kind_name = match err.kind {
+        .NotFound => "not found",
+        .Denied => "permission denied",
+        .Exists => "already exists",
+        .NotDir => "not a directory",
+        .IsDir => "is a directory",
+        .Invalid => "invalid argument",
+        .NotEmpty => "directory not empty",
+        .TimedOut => "timed out",
+        .BrokenPipe => "broken pipe",
+        .UnexpectedEof => "unexpected eof",
+        .WouldBlock => "would block",
+        .Other { code } => "os error $code",
+    }
+    "$ctx: $kind_name"
+}
+
+priv fn wimp_has_control_or_nul(s: str) -> bool {
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b < 32u8 || b == 127u8 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn wimp_has_dot_dot_segment(p: str) -> bool {
+    let n = p.len()
+    let start: u64 = 0u64
+    for i in 0u64..=n {
+        let is_sep = i == n || p.byte(i) == 47u8 || p.byte(i) == 92u8
+        if is_sep {
+            if i - start == 2u64 && p.byte(start) == 46u8 && p.byte(start + 1u64) == 46u8 {
+                return true
+            }
+            start = i + 1u64
+        }
+    }
+    false
+}
+
+priv fn wimp_is_ascii_alpha(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+}
+
+priv fn wimp_is_safe_rel_seg_byte(b: u8) -> bool {
+    (b >= 97u8 && b <= 122u8)
+        || (b >= 65u8 && b <= 90u8)
+        || (b >= 48u8 && b <= 57u8)
+        || b == 95u8
+        || b == 45u8
+        || b == 46u8
+        || b == 64u8
+}
+
+priv fn wimp_is_safe_world_seg_byte(b: u8) -> bool {
+    (b >= 97u8 && b <= 122u8)
+        || (b >= 48u8 && b <= 57u8)
+        || b == 95u8
+        || b == 45u8
+        || b == 46u8
+}
+
+priv fn wimp_file_ids_match(a: std.sys.Stat, b: std.sys.Stat) -> bool {
+    match a.file_id() {
+        .Some(ida) => match b.file_id() {
+            .Some(idb) => ida.dev == idb.dev && ida.low == idb.low && ida.high == idb.high,
+            .None => true,
+        },
+        .None => true,
+    }
+}
+
+priv fn wimp_lstat_opt(path: str, label: str) -> Result<Option<std.sys.Stat>, str> needs { std.sys.Fs } {
+    try {
+        .Ok(.Some(std.sys.Fs.lstat(path)?))
+    } catch {
+        std.sys.IoError { kind, path: ep } => {
+            if kind is .NotFound {
+                .Ok(.None)
+            } else {
+                .Err(wimp_format_io_error(label, std.sys.IoError { kind, path: ep }))
+            }
+        },
+    }
+}
+
+priv fn wimp_validate_rel_segments(rel: str, require_zip_ext: bool) -> Result<Vec<str>, str> {
+    if rel.is_empty() || rel.len() > WIMP_MAX_REL_PATH_LEN {
+        return .Err("relative path is empty or exceeds limit")
+    }
+    if wimp_has_control_or_nul(rel) {
+        return .Err("relative path contains control or NUL byte")
+    }
+    if rel.contains("\\") {
+        return .Err("relative path must not contain backslash")
+    }
+    if rel.starts_with("/") || rel.ends_with("/") {
+        return .Err("relative path must be a relative file path")
+    }
+    if rel.len() >= 2u64 && wimp_is_ascii_alpha(rel.byte(0u64)) && rel.byte(1u64) == 58u8 {
+        return .Err("relative path must not contain drive prefix")
+    }
+    let parts = rel.split("/")
+    if parts.is_empty() || parts.len() > WIMP_MAX_REL_DEPTH {
+        return .Err("relative path depth is invalid")
+    }
+    let segs: Vec<str> = Vec.with_capacity(parts.len())
+    for i in 0u64..parts.len() {
+        let seg = parts[i]
+        if seg.is_empty() || seg == "." || seg == ".." {
+            return .Err("relative path traversal segment rejected")
+        }
+        for j in 0u64..seg.len() {
+            if !wimp_is_safe_rel_seg_byte(seg.byte(j)) {
+                return .Err("relative path contains disallowed character")
+            }
+        }
+        segs.push(xb_api.own_str(seg))
+    }
+    if require_zip_ext && !rel.ends_with(".zip") {
+        return .Err("import archive path must end with .zip")
+    }
+    .Ok(move segs)
+}
+
+priv fn wimp_normalize_world_segments(world: str) -> Result<Vec<str>, str> {
+    if wimp_has_control_or_nul(world) {
+        return .Err("world name contains control or NUL byte")
+    }
+    let trimmed = ascii_lower_str(world.trim())
+    if trimmed.is_empty() {
+        return .Err("world name cannot be empty")
+    }
+    if trimmed.contains("\\") {
+        return .Err("world name must not contain backslash")
+    }
+    let raw_path = if trimmed.contains(":") {
+        if !trimmed.starts_with("minecraft:") {
+            return .Err("unsupported world namespace (only minecraft: allowed)")
+        }
+        let rest = trimmed[10u64..trimmed.len()]
+        if rest.contains(":") {
+            return .Err("invalid world identifier")
+        }
+        xb_api.own_str(rest)
+    } else {
+        xb_api.own_str(trimmed)
+    }
+    if raw_path.is_empty() || raw_path.len() > WIMP_MAX_WORLD_PATH_LEN {
+        return .Err("world path is empty or exceeds limit")
+    }
+    if raw_path == "world" || raw_path == "overworld" {
+        return .Ok(["overworld"])
+    }
+    if raw_path == "nether" || raw_path == "the_nether" || raw_path == "world_nether" {
+        return .Ok(["the_nether"])
+    }
+    if raw_path == "end" || raw_path == "the_end" || raw_path == "world_the_end" {
+        return .Ok(["the_end"])
+    }
+    if raw_path.starts_with("/") || raw_path.ends_with("/") {
+        return .Err("world path must not start or end with '/'")
+    }
+    let parts = raw_path.split("/")
+    if parts.is_empty() || parts.len() > WIMP_MAX_WORLD_DEPTH {
+        return .Err("world path depth is invalid")
+    }
+    let segs: Vec<str> = Vec.with_capacity(parts.len())
+    for i in 0u64..parts.len() {
+        let seg = parts[i]
+        if seg.is_empty() || seg == "." || seg == ".." {
+            return .Err("world path traversal segment rejected")
+        }
+        for j in 0u64..seg.len() {
+            if !wimp_is_safe_world_seg_byte(seg.byte(j)) {
+                return .Err("world path contains disallowed character")
+            }
+        }
+        segs.push(xb_api.own_str(seg))
+    }
+    .Ok(move segs)
+}
+
+priv fn wimp_plugins_base_dir(srv: ServerState) -> Result<str, str> {
+    let base = match srv.config.plugin_dir {
+        .Some(pd) => {
+            let trimmed = pd.trim()
+            if trimmed.is_empty() {
+                return .Err("configured plugin_dir is empty")
+            }
+            xb_api.own_str(trimmed)
+        },
+        .None => {
+            let wd = srv.config.work_dir.trim()
+            if wd.is_empty() {
+                return .Err("server work_dir is empty")
+            }
+            std.path.join(wd, "plugins")
+        },
+    }
+    if wimp_has_control_or_nul(base) || wimp_has_dot_dot_segment(base) {
+        return .Err("plugins directory path is unsafe")
+    }
+    .Ok(move base)
+}
+
+/// Validates and returns `(plugins_dir, <plugins_dir>/<owner>)`, refusing symlinks.
+priv fn wimp_plugin_owner_dir(srv: ServerState, owner: str) -> Result<(str, str), str> needs { std.sys.Fs } {
+    if !xb_plugins.is_safe_plugin_name(owner) {
+        return .Err("unsafe plugin owner identifier")
+    }
+    let flavor = std.path.host_flavor()
+    let plugins_dir = wimp_plugins_base_dir(srv)?
+    let st_plugins_opt = wimp_lstat_opt(plugins_dir, "stat plugins directory")?
+    let .Some(st_plugins) = st_plugins_opt else {
+        return .Err("plugins directory does not exist")
+    }
+    if st_plugins.kind is .Symlink || !(st_plugins.kind is .Dir) {
+        return .Err("refusing symlink or non-directory plugins root")
+    }
+    let owner_dir = std.path.join_in(flavor, plugins_dir, owner)
+    let st_owner_opt = wimp_lstat_opt(owner_dir, "stat plugin owner directory")?
+    let .Some(st_owner) = st_owner_opt else {
+        return .Err("plugin data directory does not exist")
+    }
+    if st_owner.kind is .Symlink || !(st_owner.kind is .Dir) {
+        return .Err("refusing symlink or non-directory plugin data root")
+    }
+    let res_plugins = try {
+        std.sys.Fs.resolve(plugins_dir)?
+    } catch {
+        err => return .Err(wimp_format_io_error("resolve plugins root", err)),
+    }
+    let res_owner = try {
+        std.sys.Fs.resolve(owner_dir)?
+    } catch {
+        err => return .Err(wimp_format_io_error("resolve plugin data root", err)),
+    }
+    if res_owner == res_plugins || !std.path.is_under_in(flavor, res_owner, res_plugins) {
+        return .Err("plugin data root escapes plugins directory")
+    }
+    .Ok((move plugins_dir, move owner_dir))
+}
+
+/// Opens a regular non-symlink file strictly under `base_dir` via validated segments.
+/// Caller owns the returned `std.os.Fd` and must close it on every path.
+priv fn wimp_open_confined_regular_nofollow(
+    base_dir: str,
+    segs: [str],
+    max_bytes: u64,
+    label: str,
+) -> Result<(std.os.Fd, std.sys.Stat), str> needs { std.sys.Fs } {
+    if segs.is_empty() {
+        return .Err("$label path is empty")
+    }
+    let base_st_opt = wimp_lstat_opt(base_dir, "stat base directory for $label")?
+    let .Some(base_st) = base_st_opt else {
+        return .Err("$label base directory does not exist")
+    }
+    if base_st.kind is .Symlink || !(base_st.kind is .Dir) {
+        return .Err("refusing symlink or non-directory base root for $label")
+    }
+    let flavor = std.path.host_flavor()
+    let cur = xb_api.own_str(base_dir)
+    for i in 0u64..(segs.len() - 1u64) {
+        cur = std.path.join_in(flavor, cur, segs[i])
+        let st_opt = wimp_lstat_opt(cur, "stat parent directory for $label")?
+        let .Some(st) = st_opt else {
+            return .Err("$label parent directory does not exist")
+        }
+        if st.kind is .Symlink || !(st.kind is .Dir) {
+            return .Err("refusing symlink or non-directory in $label path")
+        }
+    }
+    let leaf_path = std.path.join_in(flavor, cur, segs[segs.len() - 1u64])
+    let lstat_opt = wimp_lstat_opt(leaf_path, "stat $label")?
+    let .Some(lst) = lstat_opt else {
+        return .Err("$label does not exist")
+    }
+    if lst.kind is .Symlink || !(lst.kind is .File) {
+        return .Err("refusing symlink or non-regular file for $label")
+    }
+    if lst.len > max_bytes {
+        return .Err("$label exceeds maximum allowed size")
+    }
+    let res_base = try {
+        std.sys.Fs.resolve(base_dir)?
+    } catch {
+        err => return .Err(wimp_format_io_error("resolve base root for $label", err)),
+    }
+    let res_leaf = try {
+        std.sys.Fs.resolve(leaf_path)?
+    } catch {
+        err => return .Err(wimp_format_io_error("resolve $label", err)),
+    }
+    if res_leaf == res_base || !std.path.is_under_in(flavor, res_leaf, res_base) {
+        return .Err("$label escapes plugin data directory")
+    }
+    let fd = try {
+        std.sys.Fs.open(leaf_path, .ReadNonBlockNoFollow)?
+    } catch {
+        err => return .Err(wimp_format_io_error("open $label", err)),
+    }
+    let fst_res: Result<std.sys.Stat, str> = try {
+        .Ok(std.sys.Fs.stat_fd(fd)?)
+    } catch {
+        err => .Err(wimp_format_io_error("fstat $label", err)),
+    }
+    let fst = match fst_res {
+        .Ok(s) => s,
+        .Err(msg) => {
+            std.sys.Fs.close_quiet(move fd)
+            return .Err(msg)
+        },
+    }
+    if !(fst.kind is .File) || fst.len > max_bytes || !wimp_file_ids_match(lst, fst) {
+        std.sys.Fs.close_quiet(move fd)
+        return .Err("$label changed or is not a bounded regular file")
+    }
+    .Ok((move fd, fst))
+}
+
+priv const WIMP_COPY_CHUNK_BYTES: u64 = 65536u64
+
+/// Walks `base_dir` and `segs`, rejecting any existing symlink (and any non-directory
+/// on `base_dir` or intermediate segments). Returns the joined path without creating dirs.
+priv fn wimp_check_chain_nofollow(
+    base_dir: str,
+    segs: [str],
+    label: str,
+) -> Result<str, str> needs { std.sys.Fs } {
+    if wimp_lstat_opt(base_dir, "stat $label root")? is .Some(rst) {
+        if rst.kind is .Symlink || !(rst.kind is .Dir) {
+            return .Err("refusing symlink or non-directory $label root")
+        }
+    }
+    let flavor = std.path.host_flavor()
+    let cur = xb_api.own_str(base_dir)
+    for i in 0u64..segs.len() {
+        cur = std.path.join_in(flavor, cur, segs[i])
+        if wimp_lstat_opt(cur, "stat $label")? is .Some(st) {
+            if st.kind is .Symlink {
+                return .Err("refusing symlink in $label path")
+            }
+            if i + 1u64 < segs.len() && !(st.kind is .Dir) {
+                return .Err("refusing non-directory in $label path")
+            }
+        }
+    }
+    .Ok(move cur)
+}
+
+/// Copies a confined regular non-symlink file into a new fsynced file at `dst_path`,
+/// enforcing `max_bytes`, checking `close` errors, and removing partial output on failure.
+priv fn wimp_copy_file_staged(
+    base_dir: str,
+    segs: [str],
+    dst_path: str,
+    max_bytes: u64,
+    label: str,
+) -> Result<u64, str> needs { std.sys.Fs } {
+    let (src_fd, src_st) = wimp_open_confined_regular_nofollow(base_dir, segs, max_bytes, label)?
+    let dst_fd_res: Result<std.os.Fd, str> = try {
+        .Ok(std.sys.Fs.open(dst_path, .CreateNew)?)
+    } catch {
+        err => .Err(wimp_format_io_error("create staged $label", err)),
+    }
+    let dst_fd = match move dst_fd_res {
+        .Ok(fd) => move fd,
+        .Err(msg) => {
+            std.sys.Fs.close_quiet(move src_fd)
+            return .Err(msg)
+        },
+    }
+    let file_len = src_st.len
+    let off: u64 = 0u64
+    let copy_res: Result<(), str> = .Ok(())
+    while off < file_len {
+        let rem = file_len - off
+        let want = if rem > WIMP_COPY_CHUNK_BYTES { WIMP_COPY_CHUNK_BYTES } else { rem }
+        let chunk_res: Result<Vec<u8>, str> = try {
+            .Ok(std.sys.Fs.read_exact_at(src_fd, off, want)?)
+        } catch {
+            err => .Err(wimp_format_io_error("read $label", err)),
+        }
+        let chunk = match move chunk_res {
+            .Ok(c) => move c,
+            .Err(msg) => {
+                copy_res = .Err(msg)
+                break
+            },
+        }
+        if chunk.len() != want {
+            copy_res = .Err("short read while copying $label")
+            break
+        }
+        let write_res: Result<(), str> = try {
+            std.sys.Fs.write_all(dst_fd, chunk.view_of())?
+            .Ok(())
+        } catch {
+            err => .Err(wimp_format_io_error("write staged $label", err)),
+        }
+        if write_res is .Err(msg) {
+            copy_res = .Err(msg)
+            break
+        }
+        off += want
+    }
+    if copy_res is .Ok(()) {
+        copy_res = try {
+            std.sys.Fs.sync(dst_fd, .Stable)?
+            .Ok(())
+        } catch {
+            err => .Err(wimp_format_io_error("sync staged $label", err)),
+        }
+    }
+    std.sys.Fs.close_quiet(move src_fd)
+    let close_res: Result<(), str> = try {
+        std.sys.Fs.close(move dst_fd)?
+        .Ok(())
+    } catch {
+        err => .Err(wimp_format_io_error("close staged $label", err)),
+    }
+    if copy_res is .Err(msg) {
+        let err = xb_api.own_str(msg)
+        if close_res is .Err(cmsg) {
+            wimp_push_err(mut err, cmsg)
+        }
+        if wimp_remove_file_quiet(dst_path) is .Err(rmsg) {
+            wimp_push_err(mut err, rmsg)
+        }
+        return .Err(move err)
+    }
+    if close_res is .Err(msg) {
+        let err = xb_api.own_str(msg)
+        if wimp_remove_file_quiet(dst_path) is .Err(rmsg) {
+            wimp_push_err(mut err, rmsg)
+        }
+        return .Err(move err)
+    }
+    .Ok(file_len)
+}
+
+priv fn wimp_world_root(srv: ServerState) -> Result<str, str> {
+    let root = match srv.anvil {
+        .Some(store) => {
+            if !store.root_dir.is_empty() {
+                xb_api.own_str(store.root_dir)
+            } else {
+                ""
+            }
+        },
+        .None => "",
+    }
+    if root.is_empty() {
+        match srv.config.world_dir {
+            .Some(wd) => {
+                if !wd.is_empty() {
+                    root = xb_api.own_str(wd)
+                }
+            },
+            .None => {},
+        }
+    }
+    let trimmed = root.trim()
+    if trimmed.is_empty() {
+        return .Err("world directory is not configured")
+    }
+    if wimp_has_control_or_nul(trimmed) || wimp_has_dot_dot_segment(trimmed) {
+        return .Err("world directory path is unsafe")
+    }
+    .Ok(xb_api.own_str(trimmed))
+}
+
+priv fn wimp_check_dest_chain_no_symlinks(
+    world_root: str,
+    world_segs: [str],
+    flavor: std.path.PathFlavor,
+) -> Result<(str, str), str> needs { std.sys.Fs } {
+    if wimp_lstat_opt(world_root, "stat world root")? is .Some(rst) {
+        if rst.kind is .Symlink || !(rst.kind is .Dir) {
+            return .Err("refusing symlink or non-directory world root")
+        }
+    }
+    let cur = std.path.join_in(flavor, world_root, "dimensions")
+    if wimp_lstat_opt(cur, "stat dimensions directory")? is .Some(st1) {
+        if st1.kind is .Symlink || !(st1.kind is .Dir) {
+            return .Err("refusing symlink or non-directory dimensions path")
+        }
+    }
+    cur = std.path.join_in(flavor, cur, "minecraft")
+    if wimp_lstat_opt(cur, "stat minecraft dimensions directory")? is .Some(st2) {
+        if st2.kind is .Symlink || !(st2.kind is .Dir) {
+            return .Err("refusing symlink or non-directory minecraft dimensions path")
+        }
+    }
+    for i in 0u64..world_segs.len() {
+        cur = std.path.join_in(flavor, cur, world_segs[i])
+        if wimp_lstat_opt(cur, "stat target dimension directory")? is .Some(st) {
+            if st.kind is .Symlink || !(st.kind is .Dir) {
+                return .Err("refusing symlink or non-directory target dimension path")
+            }
+        }
+    }
+    let region_dir = std.path.join_in(flavor, cur, "region")
+    if wimp_lstat_opt(region_dir, "stat target region directory")? is .Some(reg_st) {
+        if reg_st.kind is .Symlink || !(reg_st.kind is .Dir) {
+            return .Err("refusing symlink or non-directory target region path")
+        }
+    }
+    .Ok((move cur, move region_dir))
+}
+
+priv fn wimp_ensure_dir_nofollow(dir: str, label: str) -> Result<(), str> needs { std.sys.Fs } {
+    if wimp_lstat_opt(dir, "stat $label")? is .Some(st) {
+        if st.kind is .Symlink || !(st.kind is .Dir) {
+            return .Err("refusing symlink or non-directory $label")
+        }
+        return .Ok(())
+    }
+    try {
+        std.sys.Fs.create_dir_mode(dir, WIMP_DIR_MODE)?
+    } catch {
+        err => return .Err(wimp_format_io_error("create $label", err)),
+    }
+    let created_opt = wimp_lstat_opt(dir, "verify created $label")?
+    let .Some(created) = created_opt else {
+        return .Err("created $label vanished")
+    }
+    if created.kind is .Symlink || !(created.kind is .Dir) {
+        return .Err("created $label is not a regular directory")
+    }
+    .Ok(())
+}
+
+priv fn wimp_ensure_dim_dirs_nofollow(
+    world_root: str,
+    world_segs: [str],
+    flavor: std.path.PathFlavor,
+) -> Result<(str, str), str> needs { std.sys.Fs } {
+    wimp_ensure_dir_nofollow(world_root, "world root")?
+    let cur = std.path.join_in(flavor, world_root, "dimensions")
+    wimp_ensure_dir_nofollow(cur, "dimensions directory")?
+    cur = std.path.join_in(flavor, cur, "minecraft")
+    wimp_ensure_dir_nofollow(cur, "minecraft dimensions directory")?
+    for i in 0u64..world_segs.len() {
+        cur = std.path.join_in(flavor, cur, world_segs[i])
+        wimp_ensure_dir_nofollow(cur, "target dimension directory")?
+    }
+    let region_dir = std.path.join_in(flavor, cur, "region")
+    if wimp_lstat_opt(region_dir, "stat target region directory")? is .Some(reg_st) {
+        if reg_st.kind is .Symlink || !(reg_st.kind is .Dir) {
+            return .Err("refusing symlink or non-directory target region path")
+        }
+    }
+    .Ok((move cur, move region_dir))
+}
+
+priv fn wimp_create_unique_dir(
+    parent: str,
+    prefix: str,
+    mode: u32,
+    flavor: std.path.PathFlavor,
+) -> Result<str, str> needs { std.sys.Fs } {
+    let (seed_pid, seed_nonce) = std.sys.Fs.temp_seed(prefix)
+    let pid_u64: u64 = if seed_pid < 0i32 { 0u64 } else { seed_pid.to_u64() }
+    let base_nonce = seed_nonce ^ pid_u64
+    for attempt in 0u64..WIMP_MAX_TEMP_ATTEMPTS {
+        let name = "${prefix}-${pid_u64}-${base_nonce}-${attempt}"
+        let candidate = std.path.join_in(flavor, parent, name)
+        let created = try {
+            std.sys.Fs.create_dir_mode(candidate, mode)?
+            true
+        } catch {
+            std.sys.IoError { kind, path: ep } => {
+                if kind is .Exists {
+                    false
+                } else {
+                    return .Err(wimp_format_io_error("create staging directory", std.sys.IoError { kind, path: ep }))
+                }
+            },
+        }
+        if created {
+            let st_opt = wimp_lstat_opt(candidate, "verify staging directory")?
+            let .Some(st) = st_opt else {
+                return .Err("created staging directory disappeared")
+            }
+            if st.kind is .Symlink || !(st.kind is .Dir) {
+                return .Err("created staging directory is not a regular directory")
+            }
+            return .Ok(move candidate)
+        }
+    }
+    .Err("failed to allocate unique staging directory")
+}
+
+priv fn wimp_push_err(mut out: str, detail: str) {
+    if !out.is_empty() {
+        out.push("; ")
+    }
+    out.push(detail)
+}
+
+priv fn wimp_cleanup_stage_err(root_msg: str, stage_dir: str) -> str needs { std.sys.Fs } {
+    let out = xb_api.own_str(root_msg)
+    if wimp_remove_tree_quiet(stage_dir) is .Err(cleanup_msg) {
+        wimp_push_err(mut out, cleanup_msg)
+    }
+    move out
+}
+
+priv fn wimp_remove_file_quiet(path: str) -> Result<(), str> needs { std.sys.Fs } {
+    let st_opt = wimp_lstat_opt(path, "stat temporary file")?
+    let .Some(st) = st_opt else {
+        return .Ok(())
+    }
+    if st.kind is .Symlink || !(st.kind is .File) {
+        return .Err("refusing to remove symlink or non-regular temporary file")
+    }
+    try {
+        std.sys.Fs.remove(path)?
+        .Ok(())
+    } catch {
+        std.sys.IoError { kind, path: ep } => {
+            if kind is .NotFound {
+                .Ok(())
+            } else {
+                .Err(wimp_format_io_error("remove temporary file", std.sys.IoError { kind, path: ep }))
+            }
+        },
+    }
+}
+
+priv fn wimp_remove_tree_quiet(path: str) -> Result<(), str> needs { std.sys.Fs } {
+    let st_opt = wimp_lstat_opt(path, "stat temporary directory")?
+    let .Some(st) = st_opt else {
+        return .Ok(())
+    }
+    if st.kind is .Symlink || !(st.kind is .Dir) {
+        return .Err("refusing to remove symlink or non-directory temporary path")
+    }
+    try {
+        std.sys.Fs.remove_tree(path)?
+        .Ok(())
+    } catch {
+        std.sys.IoError { kind, path: ep } => {
+            if kind is .NotFound {
+                .Ok(())
+            } else {
+                .Err(wimp_format_io_error("remove temporary directory", std.sys.IoError { kind, path: ep }))
+            }
+        },
+    }
+}
+
+priv fn wimp_write_and_sync_fd(fd: std.os.Fd, data: [u8]) -> Result<(), str> needs { std.sys.Fs } {
+    if !data.is_empty() {
+        try {
+            std.sys.Fs.write_all(fd, data)?
+        } catch {
+            err => return .Err(wimp_format_io_error("write staged region file", err)),
+        }
+    }
+    try {
+        std.sys.Fs.sync(fd, .Stable)?
+    } catch {
+        err => return .Err(wimp_format_io_error("sync staged region file", err)),
+    }
+    .Ok(())
+}
+
+priv fn wimp_write_staged_file(path: str, data: [u8]) -> Result<(), str> needs { std.sys.Fs } {
+    let fd = try {
+        std.sys.Fs.open(path, .CreateNew)?
+    } catch {
+        err => return .Err(wimp_format_io_error("create staged region file", err)),
+    }
+    let write_res = wimp_write_and_sync_fd(fd, data)
+    let close_res: Result<(), str> = try {
+        std.sys.Fs.close(move fd)?
+        .Ok(())
+    } catch {
+        err => .Err(wimp_format_io_error("close staged region file", err)),
+    }
+    if write_res is .Err(msg) {
+        let err = xb_api.own_str(msg)
+        if close_res is .Err(cmsg) {
+            wimp_push_err(mut err, cmsg)
+        }
+        if wimp_remove_file_quiet(path) is .Err(rmsg) {
+            wimp_push_err(mut err, rmsg)
+        }
+        return .Err(move err)
+    }
+    if close_res is .Err(msg) {
+        let err = xb_api.own_str(msg)
+        if wimp_remove_file_quiet(path) is .Err(rmsg) {
+            wimp_push_err(mut err, rmsg)
+        }
+        return .Err(move err)
+    }
+    .Ok(())
+}
+
+priv fn wimp_rename(from: str, to: str, label: str) -> Result<(), str> needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.rename(from, to)?
+        .Ok(())
+    } catch {
+        err => .Err(wimp_format_io_error(label, err)),
+    }
+}
+
+priv fn wimp_rollback_region_commit(
+    root_msg: str,
+    stage_dir: str,
+    backup_dir: str,
+    region_dir: str,
+    installed: [str],
+    installed_stats: [std.sys.Stat],
+    backed_up: [str],
+    flavor: std.path.PathFlavor,
+) -> str needs { std.sys.Fs } {
+    let err = xb_api.own_str(root_msg)
+    let unreverted: Set<str> = Set.new()
+    for ii in 0u64..installed.len() {
+        let idx = installed.len() - 1u64 - ii
+        let ileaf = installed[idx]
+        let dst = std.path.join_in(flavor, region_dir, ileaf)
+        let src = std.path.join_in(flavor, stage_dir, ileaf)
+        let cur_st_opt = match wimp_lstat_opt(dst, "stat installed region file before revert") {
+            .Ok(v) => v,
+            .Err(lmsg) => {
+                wimp_push_err(mut err, lmsg)
+                let _ = unreverted.insert(xb_api.own_str(ileaf))
+                continue
+            },
+        }
+        let .Some(cur_st) = cur_st_opt else {
+            continue
+        }
+        if cur_st.kind is .Symlink || !(cur_st.kind is .File) || !wimp_file_ids_match(installed_stats[idx], cur_st) {
+            wimp_push_err(mut err, "refusing to revert modified or non-regular region file $ileaf")
+            let _ = unreverted.insert(xb_api.own_str(ileaf))
+            continue
+        }
+        if wimp_rename(dst, src, "revert installed region file") is .Err(rmsg) {
+            wimp_push_err(mut err, rmsg)
+            let _ = unreverted.insert(xb_api.own_str(ileaf))
+        }
+    }
+
+    let restore_ok = true
+    for ri in 0u64..backed_up.len() {
+        let idx = backed_up.len() - 1u64 - ri
+        let rleaf = backed_up[idx]
+        if unreverted.contains(rleaf) {
+            restore_ok = false
+            wimp_push_err(mut err, "cannot restore region file $rleaf while target remains occupied")
+            continue
+        }
+        let bak = std.path.join_in(flavor, backup_dir, rleaf)
+        let dst = std.path.join_in(flavor, region_dir, rleaf)
+        let dst_st_opt = match wimp_lstat_opt(dst, "check region target before restore") {
+            .Ok(v) => v,
+            .Err(lmsg) => {
+                restore_ok = false
+                wimp_push_err(mut err, lmsg)
+                continue
+            },
+        }
+        if dst_st_opt is .Some(_) {
+            restore_ok = false
+            wimp_push_err(mut err, "cannot restore region file $rleaf because target already exists")
+            continue
+        }
+        if wimp_rename(bak, dst, "restore region file") is .Err(rmsg) {
+            restore_ok = false
+            wimp_push_err(mut err, rmsg)
+        }
+    }
+
+    if restore_ok {
+        if wimp_remove_tree_quiet(backup_dir) is .Err(bmsg) {
+            wimp_push_err(mut err, bmsg)
+        }
+    } else {
+        wimp_push_err(mut err, "backup preserved at $backup_dir")
+    }
+    if wimp_remove_tree_quiet(stage_dir) is .Err(smsg) {
+        wimp_push_err(mut err, smsg)
+    }
+    move err
+}
+
+priv fn wimp_commit_staged_region(
+    mut srv: ServerState,
+    dim_dir: str,
+    stage_dir: str,
+    region_dir: str,
+    leaves: [str],
+    flavor: std.path.PathFlavor,
+) -> Result<(), str> needs { std.sys.Fs } {
+    let dim_st_opt = match wimp_lstat_opt(dim_dir, "re-stat target dimension directory") {
+        .Ok(v) => v,
+        .Err(msg) => {
+            return .Err("$msg; staging cleanup skipped: cannot verify parent")
+        },
+    }
+    let .Some(dim_st) = dim_st_opt else {
+        return .Err("target dimension directory vanished before commit")
+    }
+    if dim_st.kind is .Symlink || !(dim_st.kind is .Dir) {
+        return .Err("refusing symlink or non-directory target dimension at commit; staging cleanup skipped: unsafe parent")
+    }
+
+    let reg_st_opt = match wimp_lstat_opt(region_dir, "re-stat target region directory") {
+        .Ok(v) => v,
+        .Err(msg) => {
+            return .Err(wimp_cleanup_stage_err(msg, stage_dir))
+        },
+    }
+    let .Some(reg_st) = reg_st_opt else {
+        // Fresh destination: single atomic directory rename.
+        if wimp_rename(stage_dir, region_dir, "commit imported region directory") is .Err(msg) {
+            return .Err(wimp_cleanup_stage_err(msg, stage_dir))
+        }
+        return .Ok(())
+    }
+    if reg_st.kind is .Symlink || !(reg_st.kind is .Dir) {
+        return .Err(wimp_cleanup_stage_err("refusing symlink or non-directory target region directory", stage_dir))
+    }
+
+    // Existing destination: validate every target leaf before mutating anything.
+    let existing_flags: Vec<bool> = Vec.with_capacity(leaves.len())
+    for i in 0u64..leaves.len() {
+        let target = std.path.join_in(flavor, region_dir, leaves[i])
+        let tst_opt = match wimp_lstat_opt(target, "stat existing region target") {
+            .Ok(v) => v,
+            .Err(msg) => {
+                return .Err(wimp_cleanup_stage_err(msg, stage_dir))
+            },
+        }
+        if tst_opt is .Some(tst) {
+            if tst.kind is .Symlink || !(tst.kind is .File) {
+                return .Err(wimp_cleanup_stage_err("refusing to replace symlink or non-regular target region file", stage_dir))
+            }
+            existing_flags.push(true)
+        } else {
+            existing_flags.push(false)
+        }
+    }
+
+    let backup_dir = match wimp_create_unique_dir(dim_dir, ".region.xb-bak", WIMP_STAGE_DIR_MODE, flavor) {
+        .Ok(b) => b,
+        .Err(msg) => {
+            return .Err(wimp_cleanup_stage_err(msg, stage_dir))
+        },
+    }
+
+    let backed_up: Vec<str> = []
+    for i in 0u64..leaves.len() {
+        if !existing_flags[i] {
+            continue
+        }
+        let leaf = leaves[i]
+        let dst = std.path.join_in(flavor, region_dir, leaf)
+        let bak = std.path.join_in(flavor, backup_dir, leaf)
+        if wimp_rename(dst, bak, "backup existing region file") is .Err(msg) {
+            let empty_installed: Vec<str> = []
+            let empty_stats: Vec<std.sys.Stat> = []
+            return .Err(wimp_rollback_region_commit(
+                msg,
+                stage_dir,
+                backup_dir,
+                region_dir,
+                empty_installed.view_of(),
+                empty_stats.view_of(),
+                backed_up.view_of(),
+                flavor,
+            ))
+        }
+        backed_up.push(xb_api.own_str(leaf))
+    }
+
+    let installed: Vec<str> = []
+    let installed_stats: Vec<std.sys.Stat> = []
+    for i in 0u64..leaves.len() {
+        let leaf = leaves[i]
+        let src = std.path.join_in(flavor, stage_dir, leaf)
+        let dst = std.path.join_in(flavor, region_dir, leaf)
+        let src_st_opt = match wimp_lstat_opt(src, "stat staged region file") {
+            .Ok(v) => v,
+            .Err(msg) => {
+                return .Err(wimp_rollback_region_commit(
+                    msg,
+                    stage_dir,
+                    backup_dir,
+                    region_dir,
+                    installed.view_of(),
+                    installed_stats.view_of(),
+                    backed_up.view_of(),
+                    flavor,
+                ))
+            },
+        }
+        let .Some(src_st) = src_st_opt else {
+            return .Err(wimp_rollback_region_commit(
+                "staged region file missing before install",
+                stage_dir,
+                backup_dir,
+                region_dir,
+                installed.view_of(),
+                installed_stats.view_of(),
+                backed_up.view_of(),
+                flavor,
+            ))
+        }
+        if src_st.kind is .Symlink || !(src_st.kind is .File) {
+            return .Err(wimp_rollback_region_commit(
+                "refusing symlink or non-regular staged region file",
+                stage_dir,
+                backup_dir,
+                region_dir,
+                installed.view_of(),
+                installed_stats.view_of(),
+                backed_up.view_of(),
+                flavor,
+            ))
+        }
+        if wimp_rename(src, dst, "install staged region file") is .Err(msg) {
+            return .Err(wimp_rollback_region_commit(
+                msg,
+                stage_dir,
+                backup_dir,
+                region_dir,
+                installed.view_of(),
+                installed_stats.view_of(),
+                backed_up.view_of(),
+                flavor,
+            ))
+        }
+        installed.push(xb_api.own_str(leaf))
+        installed_stats.push(src_st)
+    }
+
+    let cleanup_err = ""
+    if wimp_remove_tree_quiet(stage_dir) is .Err(smsg) {
+        wimp_push_err(mut cleanup_err, smsg)
+    }
+    if wimp_remove_tree_quiet(backup_dir) is .Err(bmsg) {
+        wimp_push_err(mut cleanup_err, bmsg)
+    }
+    if !cleanup_err.is_empty() {
+        srv.log_line("World import committed, but cleanup failed: $cleanup_err")
+    }
+    .Ok(())
+}
+
+priv fn wimp_import_from_open_fd(
+    mut srv: ServerState,
+    fd: std.os.Fd,
+    file_len: u64,
+    world_root: str,
+    world_segs: [str],
+    flavor: std.path.PathFlavor,
+) -> Result<u64, str> needs { std.sys.Fs } {
+    // Fully validate destination symlinks and archive index/LFHs before creating any directory.
+    let _ = wimp_check_dest_chain_no_symlinks(world_root, world_segs, flavor)?
+    let index = zm_read_index(fd, file_len)?
+
+    let (dim_dir, region_dir) = wimp_ensure_dim_dirs_nofollow(world_root, world_segs, flavor)?
+    let stage_dir = wimp_create_unique_dir(dim_dir, ".region.xb-stage", WIMP_STAGE_DIR_MODE, flavor)?
+
+    let scratch = std.compress.deflate.InflateScratch.new()
+    let member_buf: Vec<u8> = []
+    let leaves: Vec<str> = Vec.with_capacity(index.members.len())
+    let total_written: u64 = 0u64
+
+    for i in 0u64..index.members.len() {
+        let member = index.members[i]
+        let remaining = if total_written <= ZM_MAX_TOTAL_UNCOMP_BYTES {
+            ZM_MAX_TOTAL_UNCOMP_BYTES - total_written
+        } else {
+            0u64
+        }
+        if zm_decode_member(fd, member, remaining, mut scratch, mut member_buf) is .Err(msg) {
+            return .Err(wimp_cleanup_stage_err(msg, stage_dir))
+        }
+        let staged_path = std.path.join_in(flavor, stage_dir, member.leaf_name)
+        if wimp_write_staged_file(staged_path, member_buf.view_of()) is .Err(msg) {
+            return .Err(wimp_cleanup_stage_err(msg, stage_dir))
+        }
+        total_written += member_buf.len()
+        leaves.push(xb_api.own_str(member.leaf_name))
+    }
+
+    wimp_commit_staged_region(mut srv, dim_dir, stage_dir, region_dir, leaves.view_of(), flavor)?
+    .Ok(leaves.len())
+}
+
+/// Imports validated region files (`DIM1/region/r.<x>.<z>.mca` or `region/r.<x>.<z>.mca`)
+/// from `<plugins>/<owner>/<relative_path>` into `<world_root>/dimensions/minecraft/<path>/region`.
+/// Returns the number of committed region files only after atomic commit succeeds.
+pub fn world_import(
+    mut srv: ServerState,
+    owner: str,
+    world: str,
+    relative_path: str,
+) -> Result<u64, str> needs { std.sys.Fs } {
+    let world_segs = wimp_normalize_world_segments(world)?
+    let rel_segs = wimp_validate_rel_segments(relative_path, true)?
+    let world_root = wimp_world_root(srv)?
+    let (_, owner_dir) = wimp_plugin_owner_dir(srv, owner)?
+    let (fd, st) = wimp_open_confined_regular_nofollow(
+        owner_dir,
+        rel_segs.view_of(),
+        ZM_MAX_ZIP_BYTES,
+        "world import archive",
+    )?
+    let flavor = std.path.host_flavor()
+    let res = wimp_import_from_open_fd(mut srv, fd, st.len, world_root, world_segs.view_of(), flavor)
+    try {
+        std.sys.Fs.close(move fd)?
+    } catch {
+        err => {
+            let detail = wimp_format_io_error("close world import archive", err)
+            if res is .Err(msg) {
+                return .Err("$msg; $detail")
+            }
+            srv.log_line("World import committed, but cleanup failed: $detail")
+        },
+    }
+    res
+}

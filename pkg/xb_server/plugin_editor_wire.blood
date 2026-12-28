@@ -1,0 +1,84 @@
+namespace xb_server
+
+// Controls exist only on the wire, never in the movable top inventory.
+priv fn plugin_editor_mark_control(mut wire: xb_proto.WireItemStack, tag: str) {
+    if tag.is_empty() || xb_proto.WireItemStack.is_empty(wire) { return }
+    let data = xb_nbt.NbtCompound.new()
+    data.put_byte(tag.clone(), 1i8)
+    let writer = xb_proto.PacketWriter.new()
+    writer.write_nbt_network(data) catch {
+        err => {
+            let _ = err
+            wire = xb_proto.WireItemStack.empty()
+            return
+        },
+    }
+    wire.add_payload(xb_proto.COMP_CUSTOM_DATA, xb_proto.PacketWriter.into_vec(move writer))
+}
+
+pub fn plugin_editor_action_stack(
+    mut srv: ServerState, mut batch: PluginMenuBatch, owner: str, target: u64,
+    menu_id: str, slot: u8, encoded: str,
+) needs { xb_net.NetTransport } {
+    let _ = viewer_stack_set(mut srv, mut batch, owner, target, menu_id, slot, encoded)
+}
+
+// Claims are physical window indices, not the compact indices used for clicks.
+// A correct prediction advances the cache without advancing the wire state ID.
+/// Reports a changed top stack, including component-only and predicted changes.
+pub fn plugin_editor_sync_click(
+    mut srv: ServerState, target: u64, cid: i32, click: xb_proto.ContainerClick,
+) -> bool needs { xb_net.NetTransport } {
+    if click.container_id != cid || !srv.play_conns.contains(target) { return false }
+    let .Some(menu) = srv.hot_plugins.open_menus.get_view(target) else { return false }
+    if menu.container_id != cid { return false }
+    let top = plugin_menu_top_slots(menu.rows)
+    let .Some(editor) = srv.plugin_editors.get_view(target) else { return false }
+    let locked = editor.locked_slots
+    let total = top + 36u64
+    if !menu_remote_valid_for(srv, target, cid, total) {
+        let _ = plugin_menu_resync_click(mut srv, target, cid)
+        return true
+    }
+    // Last claim wins, as in the wire map. At most six rows plus inventory.
+    let claims: [i32; 90] = [-1i32; 90]
+    for i in 0..click.changed_slots.len() {
+        let slot = click.changed_slots[i].slot
+        if slot >= 0i16 && slot.to_u64() < total { claims[slot.to_u64()] = i.to_i32() }
+    }
+    let conn = xb_net.ConnId { raw: target }
+    let .Some(remote) = srv.menu_remote.remove(target) else { return false }
+    let top_changed = false
+    for slot in 0..total {
+        let claim = claims[slot]
+        if slot < top && plugin_editor_locked(locked, slot) {
+            // Batched SetMenuSlot writes already installed the decorated control.
+            if claim < 0 || ip_matches_hashed(srv, remote.slots[slot], click.changed_slots[claim.to_u64()].stack) { continue }
+        } else {
+            let wire = if slot < top {
+                let .Some(active) = srv.plugin_editors.get_view(target) else { continue }
+                to_wire_item_stack(srv, active.top[slot])
+            } else {
+                let .Some(player) = srv.sessions.get_view(target) else { continue }
+                to_wire_item_stack(srv, player.inventory.slots[9u64 + slot - top])
+            }
+            if remote.slots[slot] == wire {
+                if claim < 0 { continue }
+            } else {
+                if slot < top { top_changed = true }
+                remote.slots[slot] = move wire
+            }
+            if claim >= 0 && ip_matches_hashed(srv, remote.slots[slot], click.changed_slots[claim.to_u64()].stack) { continue }
+        }
+        remote.state_id = plugin_menu_next_state_id(remote.state_id)
+        send_menu_slot_pkt(mut srv, conn, cid, remote.state_id, slot.to_i16(), remote.slots[slot])
+    }
+    remote.cursor = plugin_menu_carried_wire(srv, target)
+    if !ip_matches_hashed(srv, remote.cursor, click.carried_item) {
+        srv.writer.clear()
+        remote.cursor.encode(mut srv.writer)
+        let _ = send_packet_from_writer(mut srv, conn, xb_proto.PLAY_CB_SET_CURSOR_ITEM)
+    }
+    srv.menu_remote.insert(target, move remote)
+    top_changed
+}

@@ -1,0 +1,69 @@
+namespace xb_server
+
+test "place feature commits inline state only inside a loaded neighborhood" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let layer_hub = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(layer_hub), xb_plugins.HotLoader.Noop } {
+        let (ready, srv) = wet_setup_server()
+        assert ready
+        let p = xb_math.BlockPos.new(1, 180, 1)
+        let command = "place feature {type:\"minecraft:simple_block\", config:{to_place:{type:\"minecraft:simple_state_provider\",state:{Name:\"minecraft:stone\"}}}} 1 180 1"
+        let (unknown, _) = handle_rcon_command(mut srv, "place feature not_registered 100000 180 0")
+        assert unknown.contains("Can't find element 'minecraft:not_registered'")
+        let (unloaded, _) = handle_rcon_command(mut srv, "place feature {type:\"minecraft:end_island\",config:{}} 100000 180 0")
+        assert unloaded.contains("not loaded")
+        for z in -1i32..=1i32 {
+            for x in -1i32..=1i32 {
+                cmd_ensure_chunk_loaded(mut srv, xb_survival.SurvivalDim.Overworld, xb_math.ChunkPos.new(x, z))
+            }
+        }
+        assert srv.world.get_block(p) == 0u32
+        let (placed, _) = handle_rcon_command(mut srv, command)
+        assert placed.contains("Placed feature at 1, 180, 1")
+        assert srv.world.get_block(p) == 1u32
+        let (unchanged, _) = handle_rcon_command(mut srv, command)
+        assert unchanged.contains("Failed to place feature")
+        let (invalid, _) = handle_rcon_command(mut srv, "place feature {type:\"minecraft:not_registered\",config:{}} 1 180 1")
+        assert invalid.contains("Failed to parse structure:")
+        assert srv.world.get_block(p) == 1u32
+    }
+    std.sync.Shared.release_mutex(move layer_hub)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "place jigsaw requires the requested connector and strict template respects integrity" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/place/worldgen/structure")?
+        std.sys.Fs.make_dir_all("/place/worldgen/worldgen/template_pool")?
+        std.sys.write_text("/place/worldgen/worldgen/template_pool/house.json", """
+        {"elements":[{"weight":1,"element":{"element_type":"minecraft:single_pool_element","location":"minecraft:house"}}]}
+        """)?
+        let template = xb_nbt.parse_snbt_compound("""
+        {size:[2,1,1],palette:[{Name:"minecraft:stone"},{Name:"minecraft:jigsaw"}],blocks:[{pos:[0,0,0],state:0},{pos:[1,0,0],state:1,nbt:{name:"minecraft:door",final_state:"minecraft:air"}}]}
+        """)?
+        std.sys.Fs.write("/place/worldgen/structure/house.nbt", xb_nbt.encode_named_gzip("", template)?)?
+        let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+        let layer_hub = hub.share()
+        provide { xb_net.NetTransport.Loopback(layer_hub), xb_plugins.HotLoader.Noop } {
+            let srv = ServerState.minimal(ServerConfig.default())
+            srv.config.vanilla_data_dir = .Some("/place")
+            cmd_ensure_chunk_loaded(mut srv, xb_survival.SurvivalDim.Overworld, xb_math.ChunkPos.new(0, 0))
+            let p = xb_math.BlockPos.new(3, 180, 1)
+            let (wrong, _) = handle_rcon_command(mut srv, "place jigsaw house roof 1 4 180 1")
+            assert wrong.contains("Failed to generate jigsaw")
+            assert srv.world.get_block(p) == 0u32
+            let (placed, _) = handle_rcon_command(mut srv, "place jigsaw house door 20 4 180 1")
+            assert placed.contains("Generated jigsaw at 4, 180, 1")
+            assert srv.world.get_block(p) == srv.stage6.blocks.ids.stone
+            let q = p.offset(4, 0, 0)
+            let (empty, _) = handle_rcon_command(mut srv, "place template house 7 180 1 none none 0 42 strict")
+            assert empty.contains("Failed to place template")
+            assert srv.world.get_block(q) == 0u32
+            let (loaded, _) = handle_rcon_command(mut srv, "place template house 7 180 1 none none 1 42 strict")
+            assert loaded.contains("Loaded template \"minecraft:house\" at 7, 180, 1")
+            assert srv.world.get_block(q) == srv.stage6.blocks.ids.stone
+        }
+        std.sync.Shared.release_mutex(move layer_hub)
+        std.sync.Shared.release_mutex(move hub)
+    }
+}

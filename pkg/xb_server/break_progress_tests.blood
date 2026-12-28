@@ -1,0 +1,126 @@
+/// Targeted regressions for `dp_tool_mining_speed` and breaking blocks whose
+/// `xb_blocks` metadata falls back to `BlockKind.Generic` (e.g. `emerald_ore`, `coal_ore`).
+namespace xb_server
+
+priv fn bpt_setup_server() -> (bool, ServerState) {
+    let srv = ServerState.minimal(ServerConfig.default())
+    let blocks_json = """
+    {"state_fields":["props","destroy_speed","explosion_resistance","light","light_damp","occludes","solid","blocks_motion","random_tick","air","replaceable","liquid","extra"],"shapes":[],"blocks":[{"name":"minecraft:air","id":0,"friction":0.6,"speed_factor":1.0,"jump_factor":1.0,"explosion_resistance":0.0,"bounce_restitution":0.0,"property_keys":[],"property_values":[],"state_min":0,"state_max":0,"default_state":0,"has_block_entity":false},{"name":"minecraft:stone","id":1,"item":"minecraft:stone","friction":0.6,"speed_factor":1.0,"jump_factor":1.0,"explosion_resistance":6.0,"bounce_restitution":0.0,"property_keys":[],"property_values":[],"state_min":1,"state_max":1,"default_state":1,"has_block_entity":false},{"name":"minecraft:dirt","id":2,"item":"minecraft:dirt","friction":0.6,"speed_factor":1.0,"jump_factor":1.0,"explosion_resistance":0.5,"bounce_restitution":0.0,"property_keys":[],"property_values":[],"state_min":2,"state_max":2,"default_state":2,"has_block_entity":false},{"name":"minecraft:emerald_ore","id":3,"item":"minecraft:emerald_ore","friction":0.6,"speed_factor":1.0,"jump_factor":1.0,"explosion_resistance":3.0,"bounce_restitution":0.0,"property_keys":[],"property_values":[],"state_min":3,"state_max":3,"default_state":3,"has_block_entity":false},{"name":"minecraft:coal_ore","id":4,"item":"minecraft:coal_ore","friction":0.6,"speed_factor":1.0,"jump_factor":1.0,"explosion_resistance":3.0,"bounce_restitution":0.0,"property_keys":[],"property_values":[],"state_min":4,"state_max":4,"default_state":4,"has_block_entity":false}],"states":[[[],0.0,0.0,0,0,false,false,false,false,true,true,false,0],[[],1.5,6.0,0,15,true,true,true,false,false,false,false,1],[[],0.5,0.5,0,15,true,true,true,false,false,false,false,2],[[],3.0,3.0,0,15,true,true,true,false,false,false,false,3],[[],3.0,3.0,0,15,true,true,true,false,false,false,false,4]]}
+    """
+    let items_json = """
+    {"items":[{"id":0,"name":"minecraft:air","class":"AirItem","max_stack_size":64,"components":"{}"},{"id":1,"name":"minecraft:diamond_pickaxe","class":"PickaxeItem","max_stack_size":1,"components":"{\\"minecraft:tool\\":{\\"rules\\":[{\\"blocks\\":\\"#minecraft:incorrect_for_diamond_tool\\",\\"correct_for_drops\\":0b},{\\"blocks\\":\\"#minecraft:mineable/pickaxe\\",\\"speed\\":8.0f,\\"correct_for_drops\\":1b}]}}"},{"id":2,"name":"minecraft:iron_pickaxe","class":"PickaxeItem","max_stack_size":1,"components":"{}"},{"id":3,"name":"minecraft:wooden_shovel","class":"ShovelItem","max_stack_size":1,"components":"{\\"minecraft:tool\\":{\\"rules\\":[{\\"blocks\\":\\"#minecraft:mineable/shovel\\",\\"speed\\":2.0f}],\\"default_mining_speed\\":1.5f}}"},{"id":4,"name":"minecraft:stone_pickaxe","class":"PickaxeItem","max_stack_size":1,"components":"{\\"minecraft:tool\\":{\\"rules\\":[{\\"blocks\\":\\"minecraft:emerald_ore\\",\\"speed\\":4.0f}]}}"}]}
+    """
+    let tags_json = """
+    {"minecraft:block":{"minecraft:mineable/pickaxe":[1,3,4],"minecraft:mineable/shovel":[2]}}
+    """
+    let breg_opt: Option<xb_data.BlockRegistry> = try {
+        .Some(xb_data.BlockRegistry.parse(std.bytes.of_str(blocks_json).view_of(), "mem:blocks.json")?)
+    } catch {
+        err => { let _ = err; .None },
+    }
+    let ireg_opt: Option<xb_data.ItemRegistry> = try {
+        .Some(xb_data.ItemRegistry.parse(std.bytes.of_str(items_json).view_of(), "mem:items.json")?)
+    } catch {
+        err => { let _ = err; .None },
+    }
+    let tags_opt: Option<xb_data.TagRegistry> = try {
+        .Some(xb_data.TagRegistry.parse(std.bytes.of_str(tags_json).view_of(), "mem:tags.json")?)
+    } catch {
+        err => { let _ = err; .None },
+    }
+    let .Some(breg) = move breg_opt else { return (false, move srv) }
+    let .Some(ireg) = move ireg_opt else { return (false, move srv) }
+    let .Some(tags) = move tags_opt else { return (false, move srv) }
+    srv.item_components = load_item_components(ireg)
+    let breg_view: Option<view xb_data.BlockRegistry> = .Some(breg)
+    srv.stage6 = Stage6State.new_seeded(breg_view, 0i64)
+    srv.block_registry = .Some(move breg)
+    srv.item_registry = .Some(move ireg)
+    srv.tags = .Some(move tags)
+    (true, move srv)
+}
+
+test "dig_progress_honors_tool_rules_and_mineable_tags_for_generic_ores" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let (ok, srv) = bpt_setup_server()
+        assert ok
+        let alice = join_offline_player(mut srv, hub, "Alice")
+        let emerald = xb_math.BlockPos.new(2, -60, 0)
+        let coal = xb_math.BlockPos.new(2, -60, 1)
+        ensure_chunk_loaded(mut srv, emerald.chunk_pos())
+        let _ = srv.world.set_block(emerald, 3u32)
+        let _ = srv.world.set_block(coal, 4u32)
+        let dp_id = resolve_item_id(srv, "minecraft:diamond_pickaxe") ?? 0u32
+        let ip_id = resolve_item_id(srv, "minecraft:iron_pickaxe") ?? 0u32
+        let ws_id = resolve_item_id(srv, "minecraft:wooden_shovel") ?? 0u32
+        let sp_id = resolve_item_id(srv, "minecraft:stone_pickaxe") ?? 0u32
+        let dp_stack = xb_menu.ItemStack.new_tool(dp_id, 1561u16)
+        let ip_stack = xb_menu.ItemStack.new_tool(ip_id, 250u16)
+        let ws_stack = xb_menu.ItemStack.new_tool(ws_id, 59u16)
+        let sp_stack = xb_menu.ItemStack.new_tool(sp_id, 131u16)
+
+        if srv.sessions.remove(alice.raw) is .Some(s) {
+            s.x = 0.5
+            s.y = -60.0
+            s.z = 0.5
+            s.on_ground = true
+            s.vitals.gamemode = .Survival
+            s.inventory.slots[xb_menu.selected_slot_index(s.inventory)] = xb_menu.clone_stack(dp_stack)
+            assert dp_expected_ticks(dp_destroy_progress(srv, s, 3u32, "minecraft:diamond_pickaxe", dp_stack)) == 12
+            assert dp_expected_ticks(dp_destroy_progress(srv, s, 4u32, "minecraft:diamond_pickaxe", dp_stack)) == 12
+            assert dp_expected_ticks(dp_destroy_progress(srv, s, 2u32, "minecraft:diamond_pickaxe", dp_stack)) == 15
+            assert dp_expected_ticks(dp_destroy_progress(srv, s, 3u32, "minecraft:iron_pickaxe", ip_stack)) == 15
+            assert dp_expected_ticks(dp_destroy_progress(srv, s, 3u32, "minecraft:wooden_shovel", ws_stack)) == 201
+            srv.sessions.insert(alice.raw, move s)
+        } else {
+            assert false
+        }
+
+        // START + STOP after 13 ticks (0.65 s) breaks both emerald_ore and coal_ore to air.
+        srv.tick = 100u64
+        handle_player_dig_action(mut srv, alice.raw, xb_proto.PlayerAction {
+            action: xb_proto.PLAYER_ACTION_START_DESTROY_BLOCK,
+            pos: emerald,
+            direction: 1u8,
+            sequence: 1,
+        })
+        srv.tick = 113u64
+        handle_player_dig_action(mut srv, alice.raw, xb_proto.PlayerAction {
+            action: xb_proto.PLAYER_ACTION_STOP_DESTROY_BLOCK,
+            pos: emerald,
+            direction: 1u8,
+            sequence: 2,
+        })
+        assert srv.world.get_block(emerald) == 0u32
+
+        srv.tick = 120u64
+        handle_player_dig_action(mut srv, alice.raw, xb_proto.PlayerAction {
+            action: xb_proto.PLAYER_ACTION_START_DESTROY_BLOCK,
+            pos: coal,
+            direction: 1u8,
+            sequence: 3,
+        })
+        srv.tick = 133u64
+        handle_player_dig_action(mut srv, alice.raw, xb_proto.PlayerAction {
+            action: xb_proto.PLAYER_ACTION_STOP_DESTROY_BLOCK,
+            pos: coal,
+            direction: 1u8,
+            sequence: 4,
+        })
+        assert srv.world.get_block(coal) == 0u32
+
+        // Without tags, #tag rules fall back to block metadata while literal rules still match.
+        let saved_tags = std.mem.replace(mut srv.tags, .None)
+        if srv.sessions.get_view(alice.raw) is .Some(sv) {
+            assert dp_expected_ticks(dp_destroy_progress(srv, sv, 1u32, "minecraft:diamond_pickaxe", dp_stack)) == 6
+            assert dp_expected_ticks(dp_destroy_progress(srv, sv, 3u32, "minecraft:stone_pickaxe", sp_stack)) == 75
+        } else {
+            assert false
+        }
+        srv.tags = move saved_tags
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}

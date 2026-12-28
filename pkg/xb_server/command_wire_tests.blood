@@ -1,0 +1,297 @@
+/// Pure unit tests for `OcmTree` wire projection, typed providers, numeric/time
+/// bounds, `context_key_set` ids, redirects, runtime ops roots, husk pruning,
+/// wire round-trip encoding, and alias-aware suggestion path resolution.
+namespace xb_server
+
+priv fn cwt_t_find_child(
+    tree: xb_proto.CommandsCb,
+    parent_idx: i32,
+    name: str,
+    kind: xb_proto.CmdNodeKind,
+) -> i32 {
+    let n = tree.entries.len()
+    if parent_idx < 0i32 || parent_idx.to_u64() >= n {
+        return -1i32
+    }
+    let kids = tree.entries[parent_idx.to_u64()].children.view_of()
+    for i in 0..kids.len() {
+        let ci = kids[i]
+        if ci >= 0i32 && ci.to_u64() < n {
+            let cu = ci.to_u64()
+            if tree.entries[cu].kind == kind && tree.entries[cu].name == name {
+                return ci
+            }
+        }
+    }
+    -1i32
+}
+
+priv fn cwt_t_read_varint_prop(node: view xb_proto.CmdWireNode) -> i32 {
+    let r = xb_proto.PacketReader.new(node.props.view_of())
+    try { r.read_varint()? } catch { err => { let _ = err; -1i32 } }
+}
+
+priv fn cwt_t_find_path(tree: xb_proto.CommandsCb, segs: [str]) -> i32 {
+    let cur = tree.root_index
+    let n = tree.entries.len()
+    for si in 0..segs.len() {
+        if cur < 0i32 || cur.to_u64() >= n {
+            return -1i32
+        }
+        let found: i32 = -1i32
+        let kids = tree.entries[cur.to_u64()].children.view_of()
+        for ki in 0..kids.len() {
+            let ci = kids[ki]
+            if ci >= 0i32 && ci.to_u64() < n && tree.entries[ci.to_u64()].name == segs[si] {
+                found = ci
+                break
+            }
+        }
+        cur = found
+    }
+    cur
+}
+
+test "cwt_wire_tree_for_ocm connects OcmTree bounds, providers, context ids, and runtime aliases" {
+    let fb = xb_commands.ocm_fallback_tree()
+    let t0 = cwt_wire_tree_for_ocm(fb, 0u8)
+    let t2 = cwt_wire_tree_for_ocm(fb, 2u8)
+    let t4 = cwt_wire_tree_for_ocm(fb, 4u8)
+
+    // No duplicate root literals at op 4.
+    let seen: Set<str> = Set.new()
+    let r4_kids = t4.entries[t4.root_index.to_u64()].children.view_of()
+    for i in 0..r4_kids.len() {
+        let cu = r4_kids[i].to_u64()
+        let key = hot_unicode_lower_str(t4.entries[cu].name)
+        assert seen.insert(move key)
+    }
+
+    // Dedicated exclusions remain omitted.
+    assert !cwt_has_root(t4, "publish")
+    assert !cwt_has_root(t4, "unpublish")
+
+    // Op gating on runtime ops roots and aliases.
+    assert cwt_has_root(t0, "reply")
+    assert cwt_has_root(t0, "r")
+    assert cwt_resolve_alias_target(t0, "r") == "reply"
+    assert !cwt_has_root(t0, "tps")
+    assert !cwt_has_root(t0, "mobcap")
+    assert !cwt_has_root(t0, "viewdistance")
+    assert !cwt_has_root(t0, "pregen")
+    assert !cwt_has_root(t0, "pregenerate")
+    assert !cwt_has_root(t0, "ver")
+    assert !cwt_has_root(t0, "bukkit:ver")
+    assert !cwt_has_root(t0, "bukkit:version")
+    assert !cwt_has_root(t0, "hotrestart")
+    assert !cwt_has_root(t0, "plugin")
+    assert !cwt_has_root(t0, "profiler")
+
+    assert cwt_has_root(t2, "tps")
+    let tps_i = cwt_find_root_index(t2, "tps")
+    assert tps_i >= 0i32 && !t2.entries[tps_i.to_u64()].restricted
+    assert cwt_has_root(t2, "mobcap")
+    assert cwt_has_root(t2, "viewdistance")
+    assert cwt_has_root(t2, "pregen")
+    assert cwt_has_root(t2, "pregenerate")
+    let pg_cx = cwt_t_find_path(t2, ["pregen", "start", "world", "shape", "centerX"])
+    assert pg_cx >= 0i32 && !t2.entries[pg_cx.to_u64()].executable
+    let pg_world = cwt_t_find_path(t2, ["pregen", "world"])
+    assert pg_world >= 0i32 && t2.entries[pg_world.to_u64()].executable
+    let pg_world_arg = cwt_t_find_path(t2, ["pregen", "world", "world"])
+    assert pg_world_arg >= 0i32 && t2.entries[pg_world_arg.to_u64()].suggestion == xb_proto.command_suggestion_type_id("ask_server")
+    assert cwt_resolve_alias_target(t2, "pregenerate") == "pregen"
+    assert cwt_resolve_alias_target(t2, "ver") == "version"
+    assert cwt_resolve_alias_target(t2, "bukkit:ver") == "version"
+    assert cwt_resolve_alias_target(t2, "bukkit:version") == "version"
+    assert !cwt_has_root(t2, "hotrestart")
+    assert !cwt_has_root(t2, "plugin")
+    assert !cwt_has_root(t2, "profiler")
+
+    assert cwt_has_root(t4, "hotrestart")
+    let hr_i = cwt_find_root_index(t4, "hotrestart")
+    assert hr_i >= 0i32 && !t4.entries[hr_i.to_u64()].restricted
+    let help_arg0 = cwt_t_find_path(t0, ["help", "command"])
+    assert help_arg0 >= 0i32 && t0.entries[help_arg0.to_u64()].parser_id == xb_proto.command_argument_type_id("minecraft:greedy_string")
+    let help_arg4 = cwt_t_find_path(t4, ["help", "command"])
+    assert help_arg4 >= 0i32 && t4.entries[help_arg4.to_u64()].parser_id == xb_proto.command_argument_type_id("minecraft:greedy_string")
+    assert cwt_has_root(t4, "plugin")
+    assert cwt_has_root(t4, "profiler")
+    let pf = cwt_find_root_index(t4, "profiler")
+    assert pf >= 0i32 && !t4.entries[pf.to_u64()].executable
+    let pf_start = cwt_t_find_path(t4, ["profiler", "start"])
+    assert pf_start >= 0i32 && t4.entries[pf_start.to_u64()].executable
+
+    // Handler-level gates hide commands without declaring a client restriction.
+    let gated = ["clear", "difficulty", "kill", "save-all", "save-off", "save-on", "stop", "tp", "xp"]
+    for i in 0..gated.len() {
+        assert !cwt_has_root(t0, gated[i])
+        let idx = cwt_find_root_index(t4, gated[i])
+        assert idx >= 0i32 && !t4.entries[idx.to_u64()].restricted
+    }
+    let wl = cwt_find_root_index(t4, "whitelist")
+    assert wl >= 0i32 && t4.entries[wl.to_u64()].restricted && !t4.entries[wl.to_u64()].executable
+    let wl_list = cwt_t_find_path(t4, ["whitelist", "list"])
+    assert wl_list >= 0i32 && t4.entries[wl_list.to_u64()].executable
+    assert cwt_t_find_path(t2, ["datapack", "create"]) < 0i32
+    let create = cwt_t_find_path(t4, ["datapack", "create"])
+    assert create >= 0i32 && t4.entries[create.to_u64()].restricted
+
+    // All 10 alias redirects match canonical targets.
+    assert cwt_resolve_alias_target(t4, "tp") == "teleport"
+    assert cwt_resolve_alias_target(t4, "xp") == "experience"
+    assert cwt_resolve_alias_target(t4, "tm") == "teammsg"
+    assert cwt_resolve_alias_target(t4, "tell") == "msg"
+    assert cwt_resolve_alias_target(t4, "w") == "msg"
+    assert cwt_resolve_alias_target(t4, "ver") == "version"
+    assert cwt_resolve_alias_target(t4, "bukkit:ver") == "version"
+    assert cwt_resolve_alias_target(t4, "bukkit:version") == "version"
+    assert cwt_resolve_alias_target(t4, "pregenerate") == "pregen"
+    assert cwt_resolve_alias_target(t4, "r") == "reply"
+
+    // No dangling redirects anywhere in the graph.
+    for i in 0..t4.entries.len() {
+        let red = t4.entries[i].redirect
+        assert red < 0i32 || red.to_u64() < t4.entries.len()
+    }
+
+    // Numeric and time bounds.
+    let vd_ch = cwt_t_find_path(t4, ["viewdistance", "chunks"])
+    assert vd_ch >= 0i32
+    assert t4.entries[vd_ch.to_u64()].props.len() == 5u64
+    assert t4.entries[vd_ch.to_u64()].props[0u64] == 1u8
+    let time_set = cwt_t_find_path(t4, ["time", "set", "time"])
+    assert time_set >= 0i32
+    assert t4.entries[time_set.to_u64()].props.len() == 5u64
+    assert t4.entries[time_set.to_u64()].props[0u64] == 1u8
+
+    let duration = cwt_t_find_path(t4, ["title", "targets", "times"])
+    let times = ["fadeIn", "stay", "fadeOut"]
+    for i in 0..times.len() {
+        duration = cwt_t_find_child(t4, duration, times[i], .Argument)
+        assert duration >= 0i32
+        assert t4.entries[duration.to_u64()].parser_id == xb_proto.command_argument_type_id("minecraft:time")
+        let props = t4.entries[duration.to_u64()].props.view_of()
+        assert props.len() == 5u64 && props[0u64] == 1u8
+        for k in 1u64..props.len() {
+            assert props[k] == 0u8
+        }
+    }
+    let slots = cwt_t_find_path(t4, ["execute", "unless", "items", "entity", "source", "slots"])
+    assert slots >= 0i32
+    assert t4.entries[slots.to_u64()].parser_id == xb_proto.command_argument_type_id("minecraft:slot_source")
+    assert cwt_t_read_varint_prop(t4.entries[slots.to_u64()]) == 5i32
+
+    // Particle delta vec3 is uncentered (0u8).
+    let p_delta = cwt_t_find_path(t4, ["particle", "name", "pos", "delta"])
+    assert p_delta >= 0i32
+    assert p_delta.to_u64() < t4.entries.len()
+    assert t4.entries[p_delta.to_u64()].props.len() == 1u64
+    assert t4.entries[p_delta.to_u64()].props[0u64] == 0u8
+
+    // Typed context_key_set ids.
+    let c_def = cwt_t_find_path(t4, ["compute", "default", "float", "provider"])
+    if c_def >= 0i32 {
+        assert cwt_t_read_varint_prop(t4.entries[c_def.to_u64()]) == 6i32
+    }
+    let c_blk = cwt_t_find_path(t4, ["compute", "block", "computePos", "float", "provider"])
+    if c_blk >= 0i32 {
+        assert cwt_t_read_varint_prop(t4.entries[c_blk.to_u64()]) == 7i32
+    }
+    let c_ent = cwt_t_find_path(t4, ["compute", "entity", "computeTarget", "float", "provider"])
+    if c_ent >= 0i32 {
+        assert cwt_t_read_varint_prop(t4.entries[c_ent.to_u64()]) == 8i32
+    }
+
+    // Typed suggestion providers.
+    let r_seq = cwt_t_find_path(t4, ["random", "roll", "range", "sequence"])
+    assert r_seq >= 0i32 && t4.entries[r_seq.to_u64()].suggestion == 0i32
+    assert t4.entries[r_seq.to_u64()].restricted
+    let ps_snd = cwt_t_find_path(t4, ["playsound", "sound"])
+    assert ps_snd >= 0i32 && t4.entries[ps_snd.to_u64()].suggestion == 1i32
+    let sm_ent = cwt_t_find_path(t4, ["summon", "entity"])
+    assert sm_ent >= 0i32 && t4.entries[sm_ent.to_u64()].suggestion == 2i32
+
+    // Full wire encode/decode round-trip.
+    let w = xb_proto.PacketWriter.new()
+    xb_proto.CommandsCb.encode(t4, mut w)
+    let bytes = w.into_vec()
+    let r = xb_proto.PacketReader.new(bytes.view_of())
+    let dec_opt: Option<xb_proto.CommandsCb> = try {
+        .Some(xb_proto.CommandsCb.decode(mut r)?)
+    } catch {
+        err => {
+            let _ = err
+            .None
+        },
+    }
+    assert dec_opt is .Some(_)
+    if dec_opt is .Some(dec) {
+        assert dec.entries.len() == t4.entries.len()
+        assert dec.root_index == t4.root_index
+    }
+}
+
+test "cwt_wire_tree_for_ocm carries custom literal suggestions and avoids duplicating loaded ops roots" {
+    let raw = r#"{"type":"root","children":{"custom":{"type":"literal","children":{"mode":{"type":"argument","parser":"brigadier:string","properties":{"type":"word"},"executable":true,"custom_suggestion":{"type":"minecraft:literal","values":["fast","fancy"]}}}},"tps":{"type":"literal","executable":true}}}"#
+    let ocm = xb_commands.ocm_load_tree_from_json(raw)
+    assert ocm.ok
+    let wire = cwt_wire_tree_for_ocm(ocm, 2u8)
+    let mode_idx = cwt_t_find_path(wire, ["custom", "mode"])
+    assert mode_idx >= 0i32
+    assert wire.entries[mode_idx.to_u64()].suggestion == 4i32
+    assert wire.entries[mode_idx.to_u64()].suggestion_literals.len() == 2u64
+    // Loaded `tps` is not duplicated.
+    let tps_count: u64 = 0u64
+    let rkids = wire.entries[wire.root_index.to_u64()].children.view_of()
+    for i in 0..rkids.len() {
+        if wire.entries[rkids[i].to_u64()].name == "tps" {
+            tps_count += 1u64
+        }
+    }
+    assert tps_count == 1u64
+}
+
+test "cwt_prune_dangling_husks drops unredirected empty non-executable branches" {
+    let root = xb_proto.CmdWireNode.new_root()
+    root.children = [1i32, 2i32]
+    let husk = xb_proto.CmdWireNode {
+        kind: xb_proto.CmdNodeKind.Literal,
+        name: "husk",
+        executable: false,
+        restricted: false,
+        redirect: 99i32,
+        parser_id: 0,
+        props: [],
+        suggestion: -1,
+        suggestion_literals: [],
+        children: [],
+    }
+    let live = xb_proto.CmdWireNode {
+        kind: xb_proto.CmdNodeKind.Literal,
+        name: "live",
+        executable: true,
+        restricted: false,
+        redirect: -1i32,
+        parser_id: 0,
+        props: [],
+        suggestion: -1,
+        suggestion_literals: [],
+        children: [],
+    }
+    let tree = xb_proto.CommandsCb { entries: [root, husk, live], root_index: 0i32 }
+    cwt_prune_dangling_husks(mut tree)
+    assert !cwt_has_root(tree, "husk")
+    assert cwt_has_root(tree, "live")
+    assert tree.entries.len() == 2u64
+}
+
+test "vs_node_at_path follows alias redirects and blocks absent roots" {
+    let fb = xb_commands.ocm_fallback_tree()
+    let t0 = cwt_wire_tree_for_ocm(fb, 0u8)
+    let t2 = cwt_wire_tree_for_ocm(fb, 2u8)
+    assert vs_node_at_path(t0, ["gamemode"]) < 0i32
+    assert vs_node_at_path(t0, ["tell"]) == vs_node_at_path(t0, ["msg"])
+    assert vs_node_at_path(t0, ["r"]) == vs_node_at_path(t0, ["reply"])
+    assert vs_node_at_path(t2, ["pregenerate"]) == vs_node_at_path(t2, ["pregen"])
+}

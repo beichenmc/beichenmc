@@ -1,0 +1,353 @@
+/// EnderDragon damage, sitting threshold, dying flight, death animation and
+/// per-phase progression tests. Timers are per-entity phase counters, never
+/// global tick multiples.
+namespace xb_mobs
+
+priv const DD_STONE: u32 = 1u32
+
+priv fn dd_world() -> xb_world_core.WorldMap {
+    let world = xb_world_core.WorldMap.new()
+    let layers: Vec<xb_world_core.FlatLayer> = [
+        xb_world_core.FlatLayer.new(DD_STONE, 64u32),
+    ]
+    let spec = xb_world_core.FlatSpec.custom(0, 8, 0u32, move layers)
+    for cx in -1i32..=1i32 {
+        for cz in -1i32..=1i32 {
+            let _ = world.get_or_generate_flat(xb_math.ChunkPos.new(cx, cz), spec)
+        }
+    }
+    world
+}
+
+priv fn dd_egg_y(world: xb_world_core.WorldMap) -> i32 {
+    let .Some(column) = world.get_chunk_view(xb_math.ChunkPos.new(0i32, 0i32)) else {
+        return 64i32
+    }
+    column.motion_blocking_no_leaves.first_available(0u64, 0u64)
+}
+
+priv fn dd_set_phase(mut mobs: MobWorld, eid: u32, phase: u8) {
+    mobs.dragon_phase.insert(eid, phase)
+    if mobs.dragon_state.remove(eid) is .Some(st) {
+        let state = st
+        dragon_begin(mut state, phase)
+        mobs.dragon_state.insert(eid, move state)
+    }
+}
+
+test "sitting dragon thresholds damage to takeoff and ignores projectiles" {
+    let loot_reg = xb_loot.LootTableRegistry.default_builtin()
+    let rng = xb_loot.LootRandom.new(303, 0i64)
+    let mobs = MobWorld.new()
+    let dragon = mobs.spawn_mob(.EnderDragon, 0.5, 66.0, 0.5)
+    dd_set_phase(mut mobs, dragon, 6u8)
+
+    let arrow = damage_mob(mut mobs, dragon, 100.0f32, .Arrow, 7u32, 0.0, 0.0, loot_reg, mut rng)
+    assert !arrow.applied && !arrow.died
+    assert (mobs.hp_of(dragon) ?? 0.0f32) == 200.0f32
+    assert mobs.dragon_phase.lookup(dragon) == .Some(6u8)
+
+    let first = damage_mob(mut mobs, dragon, 50.0f32, .PlayerAttack, 7u32, 0.0, 0.0, loot_reg, mut rng)
+    assert first.applied && !first.died
+    assert first.dragon_phase_changed.is_none()
+    assert (first.remaining_hp - 150.0f32).abs() < 0.01f32
+    assert mobs.dragon_phase.lookup(dragon) == .Some(6u8)
+
+    for _ in 0..11 {
+        step_mob_timers(mut mobs)
+    }
+    let second = damage_mob(mut mobs, dragon, 1.0f32, .PlayerAttack, 7u32, 0.0, 0.0, loot_reg, mut rng)
+    assert second.applied && !second.died
+    assert second.dragon_phase_changed == .Some(4u8)
+    assert (second.remaining_hp - 149.0f32).abs() < 0.01f32
+    assert mobs.dragon_phase.lookup(dragon) == .Some(4u8)
+    if mobs.dragon_state.get_view(dragon) is .Some(st) {
+        assert st.sitting_damage == 0.0f32
+    } else {
+        assert false
+    }
+}
+
+test "hovering dragon stays stationary and alive until sitting damage sends it to takeoff" {
+    let world = dd_world()
+    let loot_reg = xb_loot.LootTableRegistry.default_builtin()
+    let rules = xb_rules.GameRules.default()
+    let rng = xb_loot.LootRandom.new(404, 0i64)
+    let mobs = MobWorld.new()
+    let players: Vec<PlayerSnapshot> = []
+    let dragon = mobs.spawn_mob(.EnderDragon, 8.5, 70.0, 8.5)
+    dd_set_phase(mut mobs, dragon, 10u8)
+
+    for k in 0..30u64 {
+        let evs = step_mobs_tick(mut mobs, world, players.view_of(), false, 2u8, rules, loot_reg, mut rng, 700_001u64 + k)
+        assert evs.death_count() == 0u64
+        assert mobs.contains(dragon)
+        assert mobs.dragon_phase.lookup(dragon) == .Some(10u8)
+        assert (mobs.hp_of(dragon) ?? 0.0f32) == 200.0f32
+        let .Some((px, py, pz)) = mobs.pos_of(dragon) else {
+            assert false
+            break
+        }
+        assert (px - 8.5f64).abs() < 1.0e-9f64
+        assert (py - 70.0f64).abs() < 1.0e-9f64
+        assert (pz - 8.5f64).abs() < 1.0e-9f64
+    }
+    if mobs.dragon_state.get_view(dragon) is .Some(st) {
+        assert st.age == 30u64
+        assert st.ticks == 30u32
+    } else {
+        assert false
+    }
+
+    let first = damage_mob(mut mobs, dragon, 10.0f32, .PlayerAttack, 7u32, 0.0, 0.0, loot_reg, mut rng)
+    assert first.applied && !first.died
+    assert first.dragon_phase_changed.is_none()
+    assert (first.remaining_hp - 190.0f32).abs() < 0.01f32
+    assert mobs.dragon_phase.lookup(dragon) == .Some(10u8)
+
+    for _ in 0..11 {
+        step_mob_timers(mut mobs)
+    }
+    let second = damage_mob(mut mobs, dragon, 41.0f32, .PlayerAttack, 7u32, 0.0, 0.0, loot_reg, mut rng)
+    assert second.applied && !second.died
+    assert second.dragon_phase_changed == .Some(4u8)
+    assert (second.remaining_hp - 149.0f32).abs() < 0.01f32
+    assert mobs.dragon_phase.lookup(dragon) == .Some(4u8)
+    if mobs.dragon_state.get_view(dragon) is .Some(st) {
+        assert st.sitting_damage == 0.0f32
+    } else {
+        assert false
+    }
+}
+
+test "non-sitting lethal damage enters dying flight, then death completes after 200 ticks with credit" {
+    let world = dd_world()
+    let loot_reg = xb_loot.LootTableRegistry.default_builtin()
+    let rules = xb_rules.GameRules.default()
+    let rng = xb_loot.LootRandom.new(505, 0i64)
+    let mobs = MobWorld.new()
+    let players: Vec<PlayerSnapshot> = []
+    let dragon = mobs.spawn_mob(.EnderDragon, 20.0, 80.0, 20.0)
+
+    let hit = damage_mob(mut mobs, dragon, 500.0f32, .PlayerAttack, 7u32, 0.0, 0.0, loot_reg, mut rng)
+    assert hit.applied && !hit.died
+    assert hit.dragon_phase_changed == .Some(9u8)
+    assert (hit.remaining_hp - 1.0f32).abs() < 0.01f32
+    assert (mobs.hp_of(dragon) ?? 0.0f32) == 1.0f32
+    assert mobs.dragon_phase.lookup(dragon) == .Some(9u8)
+
+    let start_dx = 20.0f64 - 0.5f64
+    let start_dz = 20.0f64 - 0.5f64
+    let start_dist = (start_dx * start_dx + start_dz * start_dz).sqrt()
+    let moved_before_death = false
+    let reached_death = false
+    let death_x = 0.0f64
+    let death_y = 0.0f64
+    let death_z = 0.0f64
+    for k in 1u64..=150u64 {
+        let _ = step_mobs_tick(mut mobs, world, players.view_of(), false, 2u8, rules, loot_reg, mut rng, 900_000u64 + k)
+        let .Some((px, py, pz)) = mobs.pos_of(dragon) else {
+            assert false
+            break
+        }
+        let hp_now = mobs.hp_of(dragon) ?? 0.0f32
+        if hp_now > 0.0f32 {
+            assert mobs.dragon_phase.lookup(dragon) == .Some(9u8)
+            let ddx = px - 0.5f64
+            let ddz = pz - 0.5f64
+            let cur_dist = (ddx * ddx + ddz * ddz).sqrt()
+            if cur_dist < start_dist - 0.5f64 { moved_before_death = true }
+        } else {
+            reached_death = true
+            death_x = px
+            death_y = py
+            death_z = pz
+            break
+        }
+    }
+    assert moved_before_death
+    assert reached_death
+    assert mobs.contains(dragon)
+    assert mobs.dragon_phase.lookup(dragon) == .Some(9u8)
+
+    let died_event = false
+    let killer_seen = 0u32
+    let xp_seen = 0u32
+    let event_y = 0.0f64
+    for k in 1u64..=200u64 {
+        let evs = step_mobs_tick(mut mobs, world, players.view_of(), false, 2u8, rules, loot_reg, mut rng, 950_000u64 + k)
+        for ei in 0..evs.events.len() {
+            if evs.events[ei] is .MobDied { entity_id, kind, pos, killer_id, xp, drops } {
+                if entity_id == dragon {
+                    assert !died_event
+                    assert kind == .EnderDragon
+                    died_event = true
+                    killer_seen = killer_id
+                    xp_seen = xp
+                    event_y = pos.1
+                    assert (pos.0 - death_x).abs() < 1.0e-9f64
+                    assert (pos.2 - death_z).abs() < 1.0e-9f64
+                    let _ = drops
+                }
+            }
+        }
+        if k < 200u64 {
+            assert mobs.contains(dragon)
+            let .Some((_px, py, _pz)) = mobs.pos_of(dragon) else {
+                assert false
+                break
+            }
+            let expected = death_y + k.to_f64() * 0.1f64
+            assert (py - expected).abs() < 0.01f64
+        } else {
+            assert !mobs.contains(dragon)
+        }
+    }
+    assert died_event
+    assert killer_seen == 7u32
+    assert xp_seen == 500u32
+    assert (event_y - (death_y + 20.0f64)).abs() < 0.05f64
+}
+
+test "dragon progresses off fountain using per-phase timers at arbitrary global ticks" {
+    let world = dd_world()
+    let loot_reg = xb_loot.LootTableRegistry.default_builtin()
+    let rules = xb_rules.GameRules.default()
+    let rng = xb_loot.LootRandom.new(606, 0i64)
+    let mobs = MobWorld.new()
+    let players: Vec<PlayerSnapshot> = []
+    let egg_y = dd_egg_y(world).to_f64()
+    let dragon = mobs.spawn_mob(.EnderDragon, 0.5, egg_y, 0.5)
+    mobs.dragon_phase.insert(dragon, 5u8)
+    if mobs.dragon_state.remove(dragon) is .Some(st) {
+        let state = st
+        state.ticks = 199u32
+        state.flame_count = 4u32
+        state.has_target = false
+        state.path.clear()
+        state.path_index = 0u64
+        mobs.dragon_state.insert(dragon, move state)
+    } else {
+        assert false
+        return
+    }
+
+    let saw_takeoff = false
+    let saw_breath_end = false
+    let saw_holding = false
+    let max_dist = 0.0f64
+    for step in 0u64..500u64 {
+        let tick_id = 3_000_017u64 + step
+        let evs = step_mobs_tick(mut mobs, world, players.view_of(), false, 2u8, rules, loot_reg, mut rng, tick_id)
+        for ei in 0..evs.events.len() {
+            if evs.events[ei] is .DragonBreath { entity_id, origin: _, end } {
+                if entity_id == dragon && end { saw_breath_end = true }
+            }
+        }
+        let phase = mobs.dragon_phase.lookup(dragon) ?? 255u8
+        assert phase <= 10u8
+        assert phase != 9u8
+        let .Some((px, _py, pz)) = mobs.pos_of(dragon) else {
+            assert false
+            break
+        }
+        let dx = px - 0.5f64
+        let dz = pz - 0.5f64
+        let dist = (dx * dx + dz * dz).sqrt()
+        if dist > max_dist { max_dist = dist }
+        if phase == 4u8 { saw_takeoff = true }
+        if phase == 0u8 {
+            saw_holding = true
+            break
+        }
+    }
+    assert saw_takeoff
+    assert saw_breath_end
+    assert saw_holding
+    assert max_dist > 10.0f64
+    assert mobs.contains(dragon)
+    assert (mobs.hp_of(dragon) ?? 0.0f32) == 200.0f32
+}
+
+test "dragon endures late dimension entry and respects no-AI and dimension filters" {
+    let world = dd_world()
+    let loot_reg = xb_loot.LootTableRegistry.default_builtin()
+    let rules = xb_rules.GameRules.default()
+    let rng = xb_loot.LootRandom.new(707, 0i64)
+    let mobs = MobWorld.new()
+    let nav = default_nav_table()
+    let empty_players: Vec<PlayerSnapshot> = []
+    let no_ai_none: Vec<i32> = []
+    let dragon = mobs.spawn_mob(.EnderDragon, 5.5, 72.0, 5.5)
+    let no_ai_dragon: Vec<i32> = [dragon.cast_signed()]
+    let dims: Map<i32, u8> = Map.new()
+    dims.insert(dragon.cast_signed(), 2u8)
+
+    let wrong_dim_out = MobTickEvents.new()
+    let _ = step_mobs_tick_with_nav_no_ai_dim(
+        mut mobs, world, nav, empty_players.view_of(), false, 2u8, rules, loot_reg,
+        mut rng, 8_000_000u64, no_ai_none.view_of(), no_ai_none.view_of(), 0, dims, mut wrong_dim_out,
+    )
+    if mobs.dragon_state.get_view(dragon) is .Some(st) {
+        assert st.age == 0u64
+    } else {
+        assert false
+    }
+
+    let .Some((fx, fy, fz)) = mobs.pos_of(dragon) else {
+        assert false
+        return
+    }
+    let no_ai_out = MobTickEvents.new()
+    let _ = step_mobs_tick_with_nav_no_ai_dim(
+        mut mobs, world, nav, empty_players.view_of(), false, 2u8, rules, loot_reg,
+        mut rng, 8_000_001u64, no_ai_dragon.view_of(), no_ai_none.view_of(), 2, dims, mut no_ai_out,
+    )
+    if mobs.dragon_state.get_view(dragon) is .Some(st) {
+        assert st.age == 0u64
+    } else {
+        assert false
+    }
+    let .Some((gx, gy, gz)) = mobs.pos_of(dragon) else {
+        assert false
+        return
+    }
+    assert (fx - gx).abs() < 1.0e-9f64
+    assert (fy - gy).abs() < 1.0e-9f64
+    assert (fz - gz).abs() < 1.0e-9f64
+
+    let moved = false
+    let ticks: u64 = 400u64
+    for k in 0..ticks {
+        let step_out = MobTickEvents.new()
+        let tick_id = 8_000_010u64 + k
+        let _ = step_mobs_tick_with_nav_no_ai_dim(
+            mut mobs, world, nav, empty_players.view_of(), false, 2u8, rules, loot_reg,
+            mut rng, tick_id, no_ai_none.view_of(), no_ai_none.view_of(), 2, dims, mut step_out,
+        )
+        assert mobs.contains(dragon)
+        let phase = mobs.dragon_phase.lookup(dragon) ?? 255u8
+        assert phase <= 10u8
+        if mobs.dragon_state.get_view(dragon) is .Some(st) {
+            assert st.age == k + 1u64
+        } else {
+            assert false
+        }
+        if mobs.pos_of(dragon) is .Some((px, py, pz)) {
+            let dx = px - gx
+            let dy = py - gy
+            let dz = pz - gz
+            if dx * dx + dy * dy + dz * dz > 0.01f64 { moved = true }
+        }
+        let last_phase = phase
+        for ei in 0..step_out.events.len() {
+            if step_out.events[ei] is .DragonPhaseChanged { entity_id, phase: changed_phase } {
+                assert entity_id == dragon
+                assert changed_phase <= 10u8
+                last_phase = changed_phase
+            }
+        }
+        assert mobs.dragon_phase.lookup(dragon) == .Some(last_phase)
+    }
+    assert moved
+}

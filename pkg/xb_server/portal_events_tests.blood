@@ -1,0 +1,599 @@
+/// Bounded tests for `HOT_EVENT_PLAYER_PORTAL` (45) and `HOT_EVENT_PORTAL_CREATE` (46):
+/// - Allow vs veto on player portal entry (nether portal, custom End gateway, pearls)
+/// - Action delivery on both allow and veto
+/// - Vanilla 10-tick portal cooldown preserved
+/// - Custom world identity and zero wrong-world leakage (including outer End platform)
+/// - Stale `player_worlds` metadata refresh and cross-world pearl restoration
+/// - Gateway elytra inventory validity (worn, carried, offhand, cursor vs empty, zero-count,
+///   craft result slot 0, wrong item, dead player, other world)
+/// - Portal creation veto after frame validation before any block fills, including managed
+///   normal worlds, and zero needless events on non-portals
+namespace xb_server
+
+priv struct PortalEventRecord {
+    event_kind: u32,
+    actor_id: u64,
+    world_name: str,
+    text_arg: str,
+    channel: str,
+    bx: i32,
+    by: i32,
+    bz: i32,
+    state_id: u32,
+}
+
+priv struct PortalMockState {
+    cancel_player_portal: bool,
+    cancel_portal_create: bool,
+    emit_score_on_event: bool,
+    records: Vec<PortalEventRecord>,
+}
+
+priv fn pm_new() -> PortalMockState {
+    PortalMockState {
+        cancel_player_portal: false,
+        cancel_portal_create: false,
+        emit_score_on_event: false,
+        records: [],
+    }
+}
+
+priv layer HotLoader.PortalEventsMock(
+    st: std.sync.Shared<std.sync.Mutex<PortalMockState>>,
+): xb_plugins.HotLoader {
+    fn open(_path: str) -> u64 { 945u64 }
+    fn abi_version(_lib: u64) -> u32 { xb_api.HOT_ABI_VERSION }
+    fn resolve_on_event(_lib: u64) -> u64 { 945u64 }
+    fn invoke_on_event(_fn_ptr: u64, ctx_handle: u64) -> i32 {
+        if xb_api.handle_abi_probes(ctx_handle) is .Some(ret) { return ret }
+        std.hot.with_box_mut<xb_api.HotPluginContext, i32>(ctx_handle) { mut ctx =>
+            let kind = ctx.event_kind
+            if kind == xb_api.HOT_EVENT_PLAYER_PORTAL || kind == xb_api.HOT_EVENT_PORTAL_CREATE {
+                let (cancel, emit_score) = std.sync.Shared.with_mutex(st) { mut m =>
+                    m.records.push(PortalEventRecord {
+                        event_kind: kind,
+                        actor_id: ctx.actor_id,
+                        world_name: xb_api.own_str(ctx.world_name),
+                        text_arg: xb_api.own_str(ctx.text_arg),
+                        channel: xb_api.own_str(ctx.channel),
+                        bx: ctx.block_x,
+                        by: ctx.block_y,
+                        bz: ctx.block_z,
+                        state_id: ctx.block_state_id,
+                    })
+                    let c = if kind == xb_api.HOT_EVENT_PLAYER_PORTAL {
+                        m.cancel_player_portal
+                    } else {
+                        m.cancel_portal_create
+                    }
+                    (c, m.emit_score_on_event)
+                }
+                if emit_score {
+                    let obj = if kind == xb_api.HOT_EVENT_PLAYER_PORTAL { "portal_entry" } else { "portal_create" }
+                    ctx.emit_add_score(obj, "events", 1i64)
+                }
+                if cancel {
+                    ctx.cancel_event = true
+                    ctx.cancel_reason = xb_api.own_str("blocked")
+                }
+            }
+            xb_api.HOT_RET_ALLOW
+        }
+    }
+    fn invoke_unguarded(_fn_ptr: u64, _ctx_handle: u64) -> i32 { xb_api.HOT_RET_ALLOW }
+    fn close(_lib: u64) -> i32 { 0i32 }
+    fn last_error() -> str { "" }
+}
+
+priv fn pe_test_setup_server() -> ServerState {
+    let srv = ServerState.minimal(ServerConfig.default())
+    let blocks_json = """
+    {"state_fields":["props","destroy_speed","explosion_resistance","light","light_damp","occludes","solid","blocks_motion","random_tick","air","replaceable","liquid","extra"],"shapes":[],"blocks":[{"name":"minecraft:air","id":0,"friction":0.6,"speed_factor":1.0,"jump_factor":1.0,"explosion_resistance":0.0,"bounce_restitution":0.0,"property_keys":[],"property_values":[],"state_min":0,"state_max":0,"default_state":0,"has_block_entity":false},{"name":"minecraft:obsidian","id":1,"friction":0.6,"speed_factor":1.0,"jump_factor":1.0,"explosion_resistance":1200.0,"bounce_restitution":0.0,"property_keys":[],"property_values":[],"state_min":1,"state_max":1,"default_state":1,"has_block_entity":false},{"name":"minecraft:nether_portal","id":2,"friction":0.6,"speed_factor":1.0,"jump_factor":1.0,"explosion_resistance":0.0,"bounce_restitution":0.0,"property_keys":["axis"],"property_values":[["x","z"]],"state_min":2,"state_max":3,"default_state":2,"has_block_entity":false},{"name":"minecraft:fire","id":3,"friction":0.6,"speed_factor":1.0,"jump_factor":1.0,"explosion_resistance":0.0,"bounce_restitution":0.0,"property_keys":[],"property_values":[],"state_min":4,"state_max":4,"default_state":4,"has_block_entity":false},{"name":"minecraft:end_portal","id":4,"friction":0.6,"speed_factor":1.0,"jump_factor":1.0,"explosion_resistance":3600000.0,"bounce_restitution":0.0,"property_keys":[],"property_values":[],"state_min":5,"state_max":5,"default_state":5,"has_block_entity":false},{"name":"minecraft:end_gateway","id":5,"friction":0.6,"speed_factor":1.0,"jump_factor":1.0,"explosion_resistance":3600000.0,"bounce_restitution":0.0,"property_keys":[],"property_values":[],"state_min":6,"state_max":6,"default_state":6,"has_block_entity":false},{"name":"minecraft:end_stone","id":6,"friction":0.6,"speed_factor":1.0,"jump_factor":1.0,"explosion_resistance":9.0,"bounce_restitution":0.0,"property_keys":[],"property_values":[],"state_min":7,"state_max":7,"default_state":7,"has_block_entity":false},{"name":"minecraft:stone","id":7,"friction":0.6,"speed_factor":1.0,"jump_factor":1.0,"explosion_resistance":6.0,"bounce_restitution":0.0,"property_keys":[],"property_values":[],"state_min":8,"state_max":8,"default_state":8,"has_block_entity":false}],"states":[[[],0.0,0.0,0,0,false,false,false,false,true,true,false,0],[[],50.0,1200.0,0,15,true,true,true,false,false,false,false,0],[["x"],-1.0,0.0,11,0,false,false,false,false,false,false,false,0],[["z"],-1.0,0.0,11,0,false,false,false,false,false,false,false,0],[[],0.0,0.0,15,0,false,false,false,false,false,true,false,0],[[],-1.0,3600000.0,0,0,false,false,false,false,false,false,false,0],[[],-1.0,3600000.0,15,0,false,false,false,false,false,false,false,0],[[],3.0,9.0,0,15,true,true,true,false,false,false,false,0],[[],1.5,6.0,0,15,true,true,true,false,false,false,false,0]]}
+    """
+    let items_json = """
+    {"items":[{"id":0,"name":"minecraft:air","class":"AirItem","max_stack_size":64,"components":"{}"},{"id":1,"name":"minecraft:elytra","class":"Item","max_stack_size":1,"components":"{\\"minecraft:max_damage\\":432}"},{"id":2,"name":"minecraft:diamond_chestplate","class":"Item","max_stack_size":1,"components":"{\\"minecraft:max_damage\\":528}"}]}
+    """
+    let breg_opt: Option<xb_data.BlockRegistry> = try {
+        .Some(xb_data.BlockRegistry.parse(std.bytes.of_str(blocks_json).view_of(), "mem:pe_blocks.json")?)
+    } catch {
+        err => {
+            let _ = err
+            .None
+        },
+    }
+    let ireg_opt: Option<xb_data.ItemRegistry> = try {
+        .Some(xb_data.ItemRegistry.parse(std.bytes.of_str(items_json).view_of(), "mem:pe_items.json")?)
+    } catch {
+        err => {
+            let _ = err
+            .None
+        },
+    }
+    assert breg_opt.is_some()
+    assert ireg_opt.is_some()
+    let .Some(breg) = move breg_opt else { return srv }
+    let .Some(ireg) = move ireg_opt else { return srv }
+    let breg_view: Option<view xb_data.BlockRegistry> = .Some(breg)
+    srv.stage6 = Stage6State.new_seeded(breg_view, 0i64)
+    srv.stage10.obsidian_state_id = 1u32
+    srv.stage10.nether_portal_state_id = 2u32
+    srv.stage10.fire_state_id = 4u32
+    srv.stage10.end_portal_state_id = 5u32
+    srv.stage10.end_gateway_state_id = 6u32
+    srv.stage10.end_stone_state_id = 7u32
+    srv.block_registry = .Some(move breg)
+    srv.item_registry = .Some(move ireg)
+    srv
+}
+
+priv fn pe_build_obsidian_frame(mut srv: ServerState, bl: xb_math.BlockPos) {
+    let obs = srv.stage10.obsidian_state_id
+    let air = srv.stage6.blocks.ids.air
+    for x in -1i32..=2i32 {
+        let _ = srv.world.set_block(bl.offset(x, -1, 0), obs)
+        let _ = srv.world.set_block(bl.offset(x, 3, 0), obs)
+    }
+    for y in 0i32..=2i32 {
+        let _ = srv.world.set_block(bl.offset(-1, y, 0), obs)
+        let _ = srv.world.set_block(bl.offset(2, y, 0), obs)
+        for x in 0i32..=1i32 {
+            let _ = srv.world.set_block(bl.offset(x, y, 0), air)
+        }
+    }
+}
+
+priv fn pe_count_records(st: std.sync.Shared<std.sync.Mutex<PortalMockState>>) -> u64 {
+    std.sync.Shared.with_mutex(st) { m => m.records.len() }
+}
+
+priv fn pe_last_record(st: std.sync.Shared<std.sync.Mutex<PortalMockState>>) -> PortalEventRecord {
+    std.sync.Shared.with_mutex(st) { m =>
+        let last = m.records[m.records.len() - 1u64]
+        PortalEventRecord {
+            event_kind: last.event_kind,
+            actor_id: last.actor_id,
+            world_name: xb_api.own_str(last.world_name),
+            text_arg: xb_api.own_str(last.text_arg),
+            channel: xb_api.own_str(last.channel),
+            bx: last.bx,
+            by: last.by,
+            bz: last.bz,
+            state_id: last.state_id,
+        }
+    }
+}
+
+priv fn pe_csv_contains_u64(csv: str, want: u64) -> bool {
+    if csv.is_empty() {
+        return false
+    }
+    let want_s = "$want"
+    let parts = csv.split(",")
+    for i in 0..parts.len() {
+        if parts[i] == want_s {
+            return true
+        }
+    }
+    false
+}
+
+priv fn pe_score_value(srv: ServerState, objective: str, holder: str) -> i64 {
+    (srv.stage7.scoreboard.get_score(objective, holder) ?? 0i32).to_i64()
+}
+
+priv fn pe_move_player(mut srv: ServerState, conn_raw: u64, x: f64, y: f64, z: f64) {
+    if srv.sessions.remove(conn_raw) is .Some(s) {
+        s.x = x
+        s.y = y
+        s.z = z
+        s.last_tick_x = x
+        s.last_tick_y = y
+        s.last_tick_z = z
+        srv.sessions.insert(conn_raw, move s)
+    }
+}
+
+priv fn pe_set_slot_item(mut srv: ServerState, conn_raw: u64, slot: u64, item_id: u32, count: u8) {
+    if srv.sessions.remove(conn_raw) is .Some(s) {
+        s.inventory.slots[slot] = xb_menu.ItemStack.new(item_id, count, 1u8)
+        srv.sessions.insert(conn_raw, move s)
+    }
+}
+
+priv fn pe_set_cursor_item(mut srv: ServerState, conn_raw: u64, item_id: u32, count: u8) {
+    if srv.sessions.remove(conn_raw) is .Some(s) {
+        s.inventory.cursor = xb_menu.ItemStack.new(item_id, count, 1u8)
+        srv.sessions.insert(conn_raw, move s)
+    }
+}
+
+test "portal_events: player portal allow vs veto, stale world refresh, cooldown, and actions" {
+    let mstate = std.sync.Shared.new_mutex(pm_new())
+    let mlay = mstate.share()
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), HotLoader.PortalEventsMock(mlay) } {
+        let srv = pe_test_setup_server()
+        let (loaded, _) = handle_rcon_command(mut srv, "xload pe_rules sim://pe_rules.so")
+        assert loaded.contains("Loaded")
+        let alice = join_offline_player(mut srv, hub, "Alice")
+        let _ = handle_rcon_command(mut srv, "xgamemode Alice creative")
+        let alice_eid: u32 = match srv.sessions.get_view(alice.raw) {
+            .Some(s) => s.entity_id.cast_unsigned(),
+            .None => 0u32,
+        }
+
+        // Player standing in air triggers zero portal events.
+        ensure_chunk_loaded(mut srv, xb_math.ChunkPos.new(0, 0))
+        pe_move_player(mut srv, alice.raw, 4.5, 64.0, 4.5)
+        step_stage10_tick(mut srv)
+        assert pe_count_records(mstate) == 0u64
+
+        // Place a Nether portal block and poison player_worlds with stale metadata.
+        let ppos = xb_math.BlockPos.new(2, 64, 2)
+        let _ = srv.world.set_block(ppos, srv.stage10.nether_portal_state_id)
+        pe_move_player(mut srv, alice.raw, 2.5, 64.0, 2.5)
+        srv.hot_plugins.player_worlds.insert(alice.raw, xb_api.own_str("stale_wrong_world"))
+
+        // Veto path: delivers actions, preserves 10-tick cooldown, prevents transfer, clears stale world.
+        std.sync.Shared.with_mutex(mstate) { mut m =>
+            m.cancel_player_portal = true
+            m.emit_score_on_event = true
+        }
+        let _ = drain_s2c(hub, alice)
+        step_stage10_tick(mut srv)
+        assert pe_count_records(mstate) == 1u64
+        let rec = pe_last_record(mstate)
+        assert rec.event_kind == xb_api.HOT_EVENT_PLAYER_PORTAL
+        assert rec.actor_id == alice.raw
+        assert rec.world_name == "world"
+        assert rec.text_arg == "minecraft:nether_portal"
+        assert rec.channel.is_empty()
+        assert rec.bx == ppos.x && rec.by == ppos.y && rec.bz == ppos.z
+        assert rec.state_id == srv.stage10.nether_portal_state_id
+        assert stage10_player_dim(srv.stage10, alice.raw) == .Overworld
+        assert dt_player_portal_cooldown(srv, alice_eid) == DT_PLAYER_PORTAL_COOLDOWN_TICKS
+        assert pe_score_value(srv, "portal_entry", "events") == 1i64
+        assert srv.hot_plugins.player_worlds.lookup(alice.raw) == .Some("world")
+        assert s5_count_pkt(drain_s2c(hub, alice).view_of(), xb_proto.PLAY_CB_RESPAWN) == 0u64
+
+        // Still on cooldown next tick: no second dispatch.
+        step_stage10_tick(mut srv)
+        assert pe_count_records(mstate) == 1u64
+
+        // Allow path via direct dt_portal_transfer with entry pos: delivers action and transfers.
+        std.sync.Shared.with_mutex(mstate) { mut m => m.cancel_player_portal = false }
+        let reply = dt_portal_transfer(mut srv, alice.raw, .Nether, false, false, .Some(ppos))
+        assert reply.starts_with("Portal ")
+        assert stage10_player_dim(srv.stage10, alice.raw) == .Nether
+        assert pe_count_records(mstate) == 2u64
+        assert pe_score_value(srv, "portal_entry", "events") == 2i64
+        assert dt_player_portal_cooldown(srv, alice_eid) == DT_PLAYER_PORTAL_COOLDOWN_TICKS
+        shutdown_plugins(mut srv)
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+    std.sync.Shared.release_mutex(move mlay)
+    std.sync.Shared.release_mutex(move mstate)
+}
+
+test "portal_events: managed custom End gateway veto, allow, and elytra inventory validity" {
+    let mstate = std.sync.Shared.new_mutex(pm_new())
+    let mlay = mstate.share()
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), HotLoader.PortalEventsMock(mlay) } {
+        let srv = pe_test_setup_server()
+        let (loaded, _) = handle_rcon_command(mut srv, "xload pe_rules sim://pe_rules.so")
+        assert loaded.contains("Loaded")
+        assert managed_create(mut srv, "event_end", "end", "void", 11i64)
+        let .Some(cend_dim) = managed_resolve(srv, "event_end") else {
+            assert false
+            return
+        }
+        let cend_code = ml_dim_code(cend_dim)
+
+        let p_worn = join_offline_player(mut srv, hub, "Worn")
+        let p_inv = join_offline_player(mut srv, hub, "Carried")
+        let p_off = join_offline_player(mut srv, hub, "Offhand")
+        let p_cur = join_offline_player(mut srv, hub, "Cursor")
+        let p_bad = join_offline_player(mut srv, hub, "Invalid")
+        let p_dead = join_offline_player(mut srv, hub, "Dead")
+        let p_other = join_offline_player(mut srv, hub, "OtherEnd")
+
+        assert managed_transfer(mut srv, p_worn.raw, cend_dim, 4.5, 64.0, 4.5, 0.0f32, 0.0f32)
+        assert managed_transfer(mut srv, p_inv.raw, cend_dim, 10.5, 64.0, 10.5, 0.0f32, 0.0f32)
+        assert managed_transfer(mut srv, p_off.raw, cend_dim, 12.5, 64.0, 12.5, 0.0f32, 0.0f32)
+        assert managed_transfer(mut srv, p_cur.raw, cend_dim, 14.5, 64.0, 14.5, 0.0f32, 0.0f32)
+        assert managed_transfer(mut srv, p_bad.raw, cend_dim, 16.5, 64.0, 16.5, 0.0f32, 0.0f32)
+        assert managed_transfer(mut srv, p_dead.raw, cend_dim, 18.5, 64.0, 18.5, 0.0f32, 0.0f32)
+        assert managed_transfer(mut srv, p_other.raw, .TheEnd, 4.5, 64.0, 4.5, 0.0f32, 0.0f32)
+
+        // Valid elytra placements: armor chest (6), main inventory (10), offhand (45), cursor.
+        pe_set_slot_item(mut srv, p_worn.raw, 6u64, 1u32, 1u8)
+        pe_set_slot_item(mut srv, p_inv.raw, 10u64, 1u32, 1u8)
+        pe_set_slot_item(mut srv, p_off.raw, xb_menu.SLOT_OFFHAND, 1u32, 1u8)
+        pe_set_cursor_item(mut srv, p_cur.raw, 1u32, 1u8)
+        // Invalid elytra cases: craft result slot 0, zero-count, wrong item (chestplate).
+        pe_set_slot_item(mut srv, p_bad.raw, xb_menu.SLOT_CRAFT_RESULT, 1u32, 1u8)
+        pe_set_slot_item(mut srv, p_bad.raw, 11u64, 1u32, 0u8)
+        pe_set_slot_item(mut srv, p_bad.raw, 6u64, 2u32, 1u8)
+        // Dead player with elytra in source world must be excluded.
+        pe_set_slot_item(mut srv, p_dead.raw, 6u64, 1u32, 1u8)
+        if srv.sessions.remove(p_dead.raw) is .Some(ds) {
+            ds.vitals.dead = true
+            srv.sessions.insert(p_dead.raw, move ds)
+        }
+        // Living player wearing elytra in vanilla `.TheEnd` must not leak into `event_end`.
+        pe_set_slot_item(mut srv, p_other.raw, 6u64, 1u32, 1u8)
+
+        // Place gateway inside `event_end` and confirm overlap detects it.
+        let gw_pos = xb_math.BlockPos.new(4, 64, 4)
+        dim_ensure_chunk(mut srv, cend_code, gw_pos.chunk_pos())
+        if dim_enter(mut srv, cend_dim) {
+            let _ = srv.world.set_block(gw_pos, srv.stage10.end_gateway_state_id)
+            dim_leave(mut srv)
+        }
+        assert dt_portal_overlap_for_player(srv, cend_dim, 4.5, 64.0, 4.5) == .Some((3u8, gw_pos))
+
+        // Veto keeps player in place and builds no outer platform in either End world.
+        std.sync.Shared.with_mutex(mstate) { mut m => m.cancel_player_portal = true }
+        step_stage10_tick(mut srv)
+        assert pe_count_records(mstate) == 1u64
+        let rec = pe_last_record(mstate)
+        assert rec.event_kind == xb_api.HOT_EVENT_PLAYER_PORTAL
+        assert rec.world_name == "event_end"
+        assert rec.text_arg == "minecraft:end_gateway"
+        assert rec.bx == gw_pos.x && rec.by == gw_pos.y && rec.bz == gw_pos.z
+        assert pe_csv_contains_u64(rec.channel, p_worn.raw)
+        assert pe_csv_contains_u64(rec.channel, p_inv.raw)
+        assert pe_csv_contains_u64(rec.channel, p_off.raw)
+        assert pe_csv_contains_u64(rec.channel, p_cur.raw)
+        assert !pe_csv_contains_u64(rec.channel, p_bad.raw)
+        assert !pe_csv_contains_u64(rec.channel, p_dead.raw)
+        assert !pe_csv_contains_u64(rec.channel, p_other.raw)
+        assert stage10_player_dim(srv.stage10, p_worn.raw) == cend_dim
+        if srv.sessions.get_view(p_worn.raw) is .Some(ws) {
+            assert ws.x == 4.5 && ws.y == 64.0 && ws.z == 4.5
+        } else {
+            assert false
+        }
+        let outer_pos = xb_math.BlockPos.new(1000, 48, 1000)
+        assert dim_get_block(srv, 2u8, outer_pos) == 0u32
+        assert dim_get_block(srv, cend_code, outer_pos) == 0u32
+
+        // Allow teleports to the outer island platform inside `event_end`, not vanilla End.
+        std.sync.Shared.with_mutex(mstate) { mut m => m.cancel_player_portal = false }
+        let ok_reply = dt_portal_transfer(mut srv, p_worn.raw, cend_dim, false, true, .Some(gw_pos))
+        assert ok_reply.starts_with("Portal ")
+        assert stage10_player_dim(srv.stage10, p_worn.raw) == cend_dim
+        if srv.sessions.get_view(p_worn.raw) is .Some(ws2) {
+            assert ws2.x == 1000.5 && ws2.y == 49.0 && ws2.z == 1000.5
+        } else {
+            assert false
+        }
+        assert dim_get_block(srv, cend_code, outer_pos) == srv.stage10.end_stone_state_id
+        assert dim_get_block(srv, 2u8, outer_pos) == 0u32
+        shutdown_plugins(mut srv)
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+    std.sync.Shared.release_mutex(move mlay)
+    std.sync.Shared.release_mutex(move mstate)
+}
+
+priv fn pe_fire_pearl(mut srv: ServerState, dim: xb_survival.SurvivalDim, owner: i32) -> bool needs { std.sys.Fs, xb_net.NetTransport, xb_plugins.HotLoader } {
+    let proj = xb_combat.spawn_projectile(.EnderPearl, owner, 8.5, 64.5, 7.5, 0.0f32, 0.0f32, 1.0, 0u8, 0u8, false, 0u8)
+    let code = ml_dim_code(dim)
+    let snapshot = pd_snapshot_world_hitboxes(srv)
+    let away = dim_enter(mut srv, dim)
+    let hit = pd_step_projectile_in_world(mut srv, mut proj, snapshot, code)
+    if away { dim_leave(mut srv) }
+    pvp_pearl_try_portal_transfer(mut srv, code, proj, 8.5, 64.5, 7.5, hit, .None, -1i32)
+}
+
+test "portal_events: pearl portal entry paths enforce veto and restore cross-world metadata" {
+    let mstate = std.sync.Shared.new_mutex(pm_new())
+    let mlay = mstate.share()
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), HotLoader.PortalEventsMock(mlay) } {
+        let srv = pe_test_setup_server()
+        let (loaded, _) = handle_rcon_command(mut srv, "xload pe_rules sim://pe_rules.so")
+        assert loaded.contains("Loaded")
+        assert managed_create(mut srv, "pearl_end", "end", "void", 19i64)
+        let .Some(cend_dim) = managed_resolve(srv, "pearl_end") else {
+            assert false
+            return
+        }
+        let cend_code = ml_dim_code(cend_dim)
+        let alice = join_offline_player(mut srv, hub, "Alice")
+        let _ = handle_rcon_command(mut srv, "xgamemode Alice survival")
+        pe_set_slot_item(mut srv, alice.raw, 6u64, 1u32, 1u8)
+        let alice_eid: i32 = match srv.sessions.get_view(alice.raw) {
+            .Some(s) => s.entity_id,
+            .None => 0,
+        }
+        let gw_pos = xb_math.BlockPos.new(8, 64, 8)
+        dim_ensure_chunk(mut srv, cend_code, gw_pos.chunk_pos())
+        if dim_enter(mut srv, cend_dim) {
+            let _ = srv.world.set_block(gw_pos, srv.stage10.end_gateway_state_id)
+            dim_leave(mut srv)
+        }
+
+        // Cross-world pearl veto: event sees `pearl_end` (not owner's Overworld), owner stays
+        // unhurt in Overworld, and owner's `player_worlds` is restored to `"world"`.
+        std.sync.Shared.with_mutex(mstate) { mut m => m.cancel_player_portal = true }
+        assert pe_fire_pearl(mut srv, cend_dim, alice_eid)
+        assert pe_count_records(mstate) == 1u64
+        let rec = pe_last_record(mstate)
+        assert rec.event_kind == xb_api.HOT_EVENT_PLAYER_PORTAL
+        assert rec.world_name == "pearl_end"
+        assert rec.text_arg == "minecraft:end_gateway"
+        assert rec.channel.is_empty()
+        assert stage10_player_dim(srv.stage10, alice.raw) == .Overworld
+        assert srv.hot_plugins.player_worlds.lookup(alice.raw) == .Some("world")
+        if srv.sessions.get_view(alice.raw) is .Some(s) {
+            assert s.vitals.health == 20.0f32
+        } else {
+            assert false
+        }
+
+        // Throwable-extra pearl path (`s8_tick_throwable_like`) also delivers veto & stops pearl.
+        let .Ok(eid) = s8_load_extra_nbt(mut srv, "minecraft:ender_pearl", 8.5, 64.5, 8.5, .None) else {
+            assert false
+            return
+        }
+        let meta = s8_extra_meta_of(srv, eid, S8_EXTRA_ENDER_PEARL)
+        meta.owner_eid = alice_eid
+        s8_extra_meta_put(mut srv, eid, meta)
+        for i in 0..srv.stage8.extras.len() {
+            if srv.stage8.extras[i].entity_id == eid {
+                srv.stage8.extras[i].dim = cend_code
+            }
+        }
+        step_stage8_tick(mut srv)
+        for i in 0..srv.stage8.extras.len() {
+            assert srv.stage8.extras[i].entity_id != eid || !srv.stage8.extras[i].alive
+        }
+        assert pe_count_records(mstate) == 2u64
+        assert stage10_player_dim(srv.stage10, alice.raw) == .Overworld
+        assert srv.hot_plugins.player_worlds.lookup(alice.raw) == .Some("world")
+        if srv.sessions.get_view(alice.raw) is .Some(s2) {
+            assert s2.vitals.health == 20.0f32
+        } else {
+            assert false
+        }
+
+        // Allow path via `pvp_pearl_try_portal_transfer` teleports player into `pearl_end`.
+        std.sync.Shared.with_mutex(mstate) { mut m => m.cancel_player_portal = false }
+        assert pe_fire_pearl(mut srv, cend_dim, alice_eid)
+        assert pe_count_records(mstate) == 3u64
+        assert stage10_player_dim(srv.stage10, alice.raw) == cend_dim
+        assert srv.hot_plugins.player_worlds.lookup(alice.raw) == .Some("pearl_end")
+        shutdown_plugins(mut srv)
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+    std.sync.Shared.release_mutex(move mlay)
+    std.sync.Shared.release_mutex(move mstate)
+}
+
+test "portal_events: portal create veto before fill in Overworld and managed normal world" {
+    let mstate = std.sync.Shared.new_mutex(pm_new())
+    let mlay = mstate.share()
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), HotLoader.PortalEventsMock(mlay) } {
+        let srv = pe_test_setup_server()
+        let (loaded, _) = handle_rcon_command(mut srv, "xload pe_rules sim://pe_rules.so")
+        assert loaded.contains("Loaded")
+        let _ = join_offline_player(mut srv, hub, "Builder")
+
+        // Non-portal fire does not invoke `HOT_EVENT_PORTAL_CREATE`.
+        ensure_chunk_loaded(mut srv, xb_math.ChunkPos.new(0, 0))
+        let plain_fire = xb_math.BlockPos.new(1, 70, 1)
+        let fire = srv.stage10.fire_state_id
+        let air = srv.stage6.blocks.ids.air
+        let _ = srv.world.set_block(plain_fire, fire)
+        stage6_on_block_mutated(mut srv, plain_fire, air, fire)
+        assert srv.pending_plugin_events.is_empty()
+        flush_pending_plugin_events(mut srv)
+        assert pe_count_records(mstate) == 0u64
+
+        // Valid Overworld obsidian frame: veto leaves every interior cell empty and delivers actions.
+        let bl = xb_math.BlockPos.new(4, 70, 4)
+        pe_build_obsidian_frame(mut srv, bl)
+        let _ = srv.world.set_block(bl, srv.stage10.fire_state_id)
+        std.sync.Shared.with_mutex(mstate) { mut m =>
+            m.cancel_portal_create = true
+            m.emit_score_on_event = true
+        }
+        let before = srv.stage10.portal_count
+        stage6_on_block_mutated(mut srv, bl, air, fire)
+        assert pe_count_records(mstate) == 0u64
+        assert srv.world.get_block(bl) == fire
+        flush_pending_plugin_events(mut srv)
+        assert pe_count_records(mstate) == 1u64
+        assert srv.stage10.portal_count == before
+        let ow_rec = pe_last_record(mstate)
+        assert ow_rec.event_kind == xb_api.HOT_EVENT_PORTAL_CREATE
+        assert ow_rec.channel == "world"
+        assert ow_rec.text_arg == "minecraft:nether_portal"
+        assert ow_rec.bx == bl.x && ow_rec.by == bl.y && ow_rec.bz == bl.z
+        assert pe_score_value(srv, "portal_create", "events") == 1i64
+        for y in 0i32..=2i32 {
+            for x in 0i32..=1i32 {
+                assert !dt_state_is_nether_portal(srv, srv.world.get_block(bl.offset(x, y, 0)))
+            }
+        }
+
+        // A fire extinguished between the mutation and the plugin drain
+        // cannot light a still-intact frame or increment an objective.
+        let _ = srv.world.set_block(bl, air)
+        stage6_on_block_mutated(mut srv, bl, fire, air)
+        let _ = srv.world.set_block(bl, fire)
+        stage6_on_block_mutated(mut srv, bl, air, fire)
+        let _ = srv.world.set_block(bl, air)
+        stage6_on_block_mutated(mut srv, bl, fire, air)
+        flush_pending_plugin_events(mut srv)
+        assert pe_count_records(mstate) == 1u64
+        assert srv.world.get_block(bl) == air
+        assert srv.stage10.portal_count == before
+
+        // Managed custom `normal` world ignition: veto then allow strictly inside `custom_norm`.
+        assert managed_create(mut srv, "custom_norm", "normal", "void", 23i64)
+        let .Some(cnorm_dim) = managed_resolve(srv, "custom_norm") else {
+            assert false
+            return
+        }
+        let cnorm_code = ml_dim_code(cnorm_dim)
+        let cbl = xb_math.BlockPos.new(4, 70, 4)
+        dim_ensure_chunk(mut srv, cnorm_code, cbl.chunk_pos())
+        assert dim_enter(mut srv, cnorm_dim)
+        pe_build_obsidian_frame(mut srv, cbl)
+        let _ = srv.world.set_block(cbl, fire)
+        stage6_on_block_mutated(mut srv, cbl, air, fire)
+        dim_leave(mut srv)
+        flush_pending_plugin_events(mut srv)
+        assert srv.active_dim == 0u8
+        assert pe_count_records(mstate) == 2u64
+        let cre_rec = pe_last_record(mstate)
+        assert cre_rec.event_kind == xb_api.HOT_EVENT_PORTAL_CREATE
+        assert cre_rec.channel == "custom_norm"
+        assert cre_rec.text_arg == "minecraft:nether_portal"
+        assert dim_get_block(srv, cnorm_code, cbl) == fire
+        assert srv.stage10.portal_count == before
+
+        std.sync.Shared.with_mutex(mstate) { mut m => m.cancel_portal_create = false }
+        assert dim_enter(mut srv, cnorm_dim)
+        let _ = srv.world.set_block(cbl, air)
+        stage6_on_block_mutated(mut srv, cbl, fire, air)
+        let _ = srv.world.set_block(cbl, fire)
+        stage6_on_block_mutated(mut srv, cbl, air, fire)
+        dim_leave(mut srv)
+        dim_ensure_chunk(mut srv, 2u8, cbl.chunk_pos())
+        assert dim_enter(mut srv, .TheEnd)
+        pe_build_obsidian_frame(mut srv, cbl)
+        let _ = srv.world.set_block(cbl, fire)
+        stage6_on_block_mutated(mut srv, cbl, air, fire)
+        flush_pending_plugin_events(mut srv)
+        assert srv.active_dim == 2u8
+        assert !dt_state_is_nether_portal(srv, srv.world.get_block(cbl))
+        dim_leave(mut srv)
+        assert pe_count_records(mstate) == 3u64
+        assert srv.stage10.portal_count == before + 1u32
+        for y in 0i32..=2i32 {
+            for x in 0i32..=1i32 {
+                assert dt_state_is_nether_portal(srv, dim_get_block(srv, cnorm_code, cbl.offset(x, y, 0)))
+            }
+        }
+        // Overworld frame remained unfilled.
+        assert !dt_state_is_nether_portal(srv, srv.world.get_block(bl))
+        shutdown_plugins(mut srv)
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+    std.sync.Shared.release_mutex(move mlay)
+    std.sync.Shared.release_mutex(move mstate)
+}

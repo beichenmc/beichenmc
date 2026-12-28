@@ -1,0 +1,1811 @@
+/// Strict TOML configuration validator and hot-reload parser for `xb_proxy_core`.
+/// Fails closed on malformed syntax, invalid scalar/array types, out-of-range
+/// values, unsupported modes, missing files, and any change to restart-only
+/// fields (bind, EULA, forwarding credentials, HAProxy trust
+/// boundary, auth policy, bans file path, or metrics bind) without ever
+/// echoing secret values or DSNs.
+namespace xb_proxy_core
+
+priv const MAX_TOML_DEPTH: u64 = 16u64
+
+priv fn is_ascii_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn is_bare_key_byte(b: u8, allow_colon: bool) -> bool {
+    (b >= 'A' && b <= 'Z')
+        || (b >= 'a' && b <= 'z')
+        || (b >= '0' && b <= '9')
+        || b == '_'
+        || b == '-'
+        || (allow_colon && b == ':')
+}
+
+priv fn strict_hex_digit(b: u8) -> Option<u32> {
+    if b >= '0' && b <= '9' {
+        .Some((b - '0').to_u32())
+    } else if b >= 'a' && b <= 'f' {
+        .Some((b - 'a').to_u32() + 10u32)
+    } else if b >= 'A' && b <= 'F' {
+        .Some((b - 'A').to_u32() + 10u32)
+    } else {
+        .None
+    }
+}
+
+priv fn parse_hex_scalar(s: str, start: u64, count: u64) -> Option<std.text.Char> {
+    if start + count > s.len() {
+        return .None
+    }
+    let acc = 0u32
+    for i in 0u64..count {
+        let .Some(d) = strict_hex_digit(s.byte(start + i)) else { return .None }
+        acc = (acc << 4u32) | d
+    }
+    std.text.Char.check(acc)
+}
+
+priv fn trim_trailing_cr(line: str) -> str {
+    let n = line.len()
+    if n > 0u64 && line.byte(n - 1u64) == '\r' {
+        let v: view str = line[0u64..n - 1u64]
+        v.to_owned()
+    } else {
+        line.clone()
+    }
+}
+
+priv fn strip_comment_strict(raw_line: str) -> Result<str, str> {
+    let line = trim_trailing_cr(raw_line)
+    let in_double = false
+    let in_single = false
+    let escaped = false
+    let cut = line.len()
+    for i in 0u64..line.len() {
+        let b = line.byte(i)
+        if b == 0u8 {
+            return .Err("unexpected NUL byte")
+        }
+        if in_double {
+            if (b < 0x20u8 && b != '\t') || b == 0x7fu8 {
+                return .Err("invalid control character in string literal")
+            }
+            if escaped {
+                escaped = false
+            } else if b == '\\' {
+                escaped = true
+            } else if b == '"' {
+                in_double = false
+            }
+        } else if in_single {
+            if (b < 0x20u8 && b != '\t') || b == 0x7fu8 {
+                return .Err("invalid control character in string literal")
+            }
+            if b == 0x27u8 {
+                in_single = false
+            }
+        } else {
+            if b == '#' {
+                cut = i
+                break
+            }
+            if (b < 0x20u8 && b != '\t') || b == 0x7fu8 {
+                return .Err("invalid control character")
+            }
+            if b == '"' {
+                in_double = true
+            } else if b == 0x27u8 {
+                in_single = true
+            }
+        }
+    }
+    if in_double || in_single || escaped {
+        return .Err("unterminated string literal")
+    }
+    .Ok(line[0u64..cut].trim().clone())
+}
+
+priv fn find_eq_outside_quotes(line: str) -> Result<u64, str> {
+    let in_double = false
+    let in_single = false
+    let escaped = false
+    for i in 0u64..line.len() {
+        let b = line.byte(i)
+        if in_double {
+            if escaped {
+                escaped = false
+            } else if b == '\\' {
+                escaped = true
+            } else if b == '"' {
+                in_double = false
+            }
+        } else if in_single {
+            if b == 0x27u8 {
+                in_single = false
+            }
+        } else if b == '"' {
+            in_double = true
+        } else if b == 0x27u8 {
+            in_single = true
+        } else if b == '=' {
+            return .Ok(i)
+        }
+    }
+    .Err("expected key = value")
+}
+
+/// Scans one quoted string starting at `start`, returning the index immediately
+/// after its closing quote and the decoded string value.
+priv fn scan_toml_string(s: str, start: u64) -> Result<(str, u64), str> {
+    if start >= s.len() {
+        return .Err("expected string literal")
+    }
+    let q = s.byte(start)
+    if q == 0x27u8 {
+        if start + 2u64 < s.len() && s.byte(start + 1u64) == 0x27u8 && s.byte(start + 2u64) == 0x27u8 {
+            return .Err("triple-quoted strings are not supported")
+        }
+        let i = start + 1u64
+        while i < s.len() {
+            let b = s.byte(i)
+            if (b < 0x20u8 && b != '\t') || b == 0x7fu8 {
+                return .Err("invalid control character in string literal")
+            }
+            if b == 0x27u8 {
+                let inner: view str = s[start + 1u64..i]
+                return .Ok((inner.to_owned(), i + 1u64))
+            }
+            i += 1u64
+        }
+        return .Err("unterminated literal string")
+    }
+    if q == '"' {
+        if start + 2u64 < s.len() && s.byte(start + 1u64) == '"' && s.byte(start + 2u64) == '"' {
+            return .Err("triple-quoted strings are not supported")
+        }
+        let out = ""
+        let i = start + 1u64
+        while i < s.len() {
+            let b = s.byte(i)
+            if (b < 0x20u8 && b != '\t') || b == 0x7fu8 {
+                return .Err("invalid control character in string literal")
+            }
+            if b == '"' {
+                return .Ok((out, i + 1u64))
+            }
+            if b == '\\' {
+                if i + 1u64 >= s.len() {
+                    return .Err("trailing escape in string literal")
+                }
+                let n = s.byte(i + 1u64)
+                if n == 'n' {
+                    out.push("\n")
+                    i += 2u64
+                } else if n == 'r' {
+                    out.push("\r")
+                    i += 2u64
+                } else if n == 't' {
+                    out.push("\t")
+                    i += 2u64
+                } else if n == 'b' {
+                    out.push("\x08")
+                    i += 2u64
+                } else if n == 'f' {
+                    out.push("\x0c")
+                    i += 2u64
+                } else if n == '"' {
+                    out.push("\"")
+                    i += 2u64
+                } else if n == '\\' {
+                    out.push("\\")
+                    i += 2u64
+                } else if n == 'u' {
+                    let .Some(cp) = parse_hex_scalar(s, i + 2u64, 4u64) else {
+                        return .Err("invalid \\u escape in string literal")
+                    }
+                    out.push_char(cp)
+                    i += 6u64
+                } else if n == 'U' {
+                    let .Some(cp) = parse_hex_scalar(s, i + 2u64, 8u64) else {
+                        return .Err("invalid \\U escape in string literal")
+                    }
+                    out.push_char(cp)
+                    i += 10u64
+                } else {
+                    return .Err("unsupported escape sequence in string literal")
+                }
+                continue
+            }
+            let d = std.text.decode_char(s, i)
+            out.push_char(d.c)
+            let step = if d.len > 0u64 { d.len } else { 1u64 }
+            i += step
+        }
+        return .Err("unterminated basic string")
+    }
+    .Err("expected quoted string")
+}
+
+priv fn parse_toml_string_strict(val: str) -> Result<str, str> {
+    let t = val.trim()
+    let (decoded, end) = scan_toml_string(t, 0u64)?
+    if end != t.len() {
+        return .Err("trailing characters after string literal")
+    }
+    .Ok(decoded)
+}
+
+priv fn parse_toml_key_segments_strict(raw: str, allow_colon: bool) -> Result<Vec<str>, str> {
+    let t = raw.trim()
+    if t.is_empty() {
+        return .Err("empty key")
+    }
+    let segs: Vec<str> = []
+    let i = 0u64
+    while i < t.len() {
+        while i < t.len() && (t.byte(i) == ' ' || t.byte(i) == '\t') {
+            i += 1u64
+        }
+        if i >= t.len() {
+            return .Err("trailing dot in key")
+        }
+        let b = t.byte(i)
+        if b == '"' || b == 0x27u8 {
+            let (seg, next_i) = scan_toml_string(t, i)?
+            segs.push(seg)
+            i = next_i
+        } else {
+            let start = i
+            while i < t.len() && is_bare_key_byte(t.byte(i), allow_colon) {
+                i += 1u64
+            }
+            if i == start {
+                return .Err("invalid character in key")
+            }
+            let seg: view str = t[start..i]
+            segs.push(seg.to_owned())
+        }
+        while i < t.len() && (t.byte(i) == ' ' || t.byte(i) == '\t') {
+            i += 1u64
+        }
+        if i == t.len() {
+            break
+        }
+        if t.byte(i) != '.' {
+            return .Err("unexpected character in key")
+        }
+        i += 1u64
+        if i == t.len() {
+            return .Err("trailing dot in key")
+        }
+    }
+    if segs.is_empty() {
+        return .Err("empty key")
+    }
+    .Ok(segs)
+}
+
+priv fn parse_toml_key_strict(raw: str, allow_colon: bool) -> Result<str, str> {
+    let segs = parse_toml_key_segments_strict(raw, allow_colon)?
+    let out = ""
+    for i in 0u64..segs.len() {
+        if i > 0u64 {
+            out.push(".")
+        }
+        out.push(segs[i])
+    }
+    .Ok(out)
+}
+
+priv fn parse_section_segments_strict(clean: str) -> Result<Vec<str>, str> {
+    if clean.starts_with("[[") {
+        return .Err("array-of-tables syntax is not supported")
+    }
+    if !clean.starts_with("[") || !clean.ends_with("]") || clean.len() < 3u64 {
+        return .Err("invalid section header")
+    }
+    let inner: view str = clean[1u64..clean.len() - 1u64]
+    let segs = parse_toml_key_segments_strict(inner.to_owned(), false)?
+    if segs.is_empty() {
+        return .Err("empty section header")
+    }
+    .Ok(segs)
+}
+
+priv fn parse_toml_bool_strict(val: str) -> Result<bool, str> {
+    let t = val.trim()
+    if t == "true" {
+        .Ok(true)
+    } else if t == "false" {
+        .Ok(false)
+    } else {
+        .Err("expected boolean (true or false)")
+    }
+}
+
+priv fn strip_toml_int_underscores(s: str) -> Result<str, str> {
+    if s.is_empty() {
+        return .Err("expected integer")
+    }
+    let out = ""
+    let prev_under = true
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b == '_' {
+            if prev_under || i + 1u64 >= s.len() {
+                return .Err("invalid integer underscore placement")
+            }
+            prev_under = true
+        } else if is_ascii_digit(b) {
+            out.push_byte(b & 127u8)
+            prev_under = false
+        } else {
+            return .Err("expected integer")
+        }
+    }
+    if out.is_empty() {
+        return .Err("expected integer")
+    }
+    .Ok(out)
+}
+
+priv fn parse_toml_u64_strict(val: str) -> Result<u64, str> {
+    let t = val.trim()
+    let cleaned = strip_toml_int_underscores(t)?
+    let parsed: Option<u64> = try {
+        .Some(std.num.parse_u64(cleaned)?)
+    } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow { .. } => .None,
+    }
+    let .Some(n) = parsed else { return .Err("invalid unsigned integer") }
+    .Ok(n)
+}
+
+priv fn parse_toml_u32_strict(val: str) -> Result<u32, str> {
+    let n = parse_toml_u64_strict(val)?
+    if n > 4_294_967_295u64 {
+        return .Err("integer out of u32 range")
+    }
+    .Ok(n.to_u32())
+}
+
+priv fn parse_toml_i64_strict(val: str) -> Result<i64, str> {
+    let t = val.trim()
+    if t.is_empty() {
+        return .Err("expected integer")
+    }
+    let neg = false
+    let start = 0u64
+    let first = t.byte(0u64)
+    if first == '-' {
+        neg = true
+        start = 1u64
+    } else if first == '+' {
+        start = 1u64
+    }
+    let body: view str = t[start..t.len()]
+    let digits = strip_toml_int_underscores(body.to_owned())?
+    let full = if neg { "-$digits" } else { digits }
+    let parsed: Option<i64> = try {
+        .Some(std.num.parse_i64(full)?)
+    } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow { .. } => .None,
+    }
+    let .Some(n) = parsed else { return .Err("invalid signed integer") }
+    .Ok(n)
+}
+
+priv fn is_valid_number_token(s: str) -> bool {
+    let t = s.trim()
+    if t.is_empty() {
+        return false
+    }
+    let start = 0u64
+    let first = t.byte(0u64)
+    if first == '-' || first == '+' {
+        start = 1u64
+    }
+    if start >= t.len() {
+        return false
+    }
+    let dot_pos = t.len()
+    let dots = 0u64
+    for i in start..t.len() {
+        if t.byte(i) == '.' {
+            dots += 1u64
+            dot_pos = i
+        }
+    }
+    if dots == 0u64 {
+        let rest: view str = t[start..t.len()]
+        return strip_toml_int_underscores(rest.to_owned()) is .Ok(_)
+    }
+    if dots == 1u64 && dot_pos > start && dot_pos + 1u64 < t.len() {
+        let int_p: view str = t[start..dot_pos]
+        let frac_p: view str = t[dot_pos + 1u64..t.len()]
+        return (strip_toml_int_underscores(int_p.to_owned()) is .Ok(_))
+            && (strip_toml_int_underscores(frac_p.to_owned()) is .Ok(_))
+    }
+    false
+}
+
+priv fn parse_string_array_strict(val: str) -> Result<Vec<str>, str> {
+    let t = val.trim()
+    if t.len() < 2u64 || t.byte(0u64) != '[' || t.byte(t.len() - 1u64) != ']' {
+        return .Err("expected string array")
+    }
+    let out: Vec<str> = Vec.with_capacity(4u64)
+    let inner: view str = t[1u64..t.len() - 1u64]
+    let inner_s = inner.to_owned()
+    let i = 0u64
+    while i < inner_s.len() {
+        while i < inner_s.len() && is_ascii_ws(inner_s.byte(i)) {
+            i += 1u64
+        }
+        if i == inner_s.len() {
+            break
+        }
+        let b = inner_s.byte(i)
+        if b != '"' && b != 0x27u8 {
+            return .Err("expected quoted string element in array")
+        }
+        let (elem, next_i) = scan_toml_string(inner_s, i)?
+        out.push(elem)
+        i = next_i
+        while i < inner_s.len() && is_ascii_ws(inner_s.byte(i)) {
+            i += 1u64
+        }
+        if i == inner_s.len() {
+            break
+        }
+        if inner_s.byte(i) != ',' {
+            return .Err("expected ',' between array elements")
+        }
+        i += 1u64
+    }
+    .Ok(out)
+}
+
+priv fn scan_array_line(s: str, cur_depth: i64) -> Result<(i64, bool), str> {
+    let in_double = false
+    let in_single = false
+    let escaped = false
+    let depth = cur_depth
+    let closed = false
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if closed {
+            if !is_ascii_ws(b) {
+                return .Err("trailing characters after array")
+            }
+            continue
+        }
+        if in_double {
+            if escaped {
+                escaped = false
+            } else if b == '\\' {
+                escaped = true
+            } else if b == '"' {
+                in_double = false
+            }
+        } else if in_single {
+            if b == 0x27u8 {
+                in_single = false
+            }
+        } else if b == '"' {
+            in_double = true
+        } else if b == 0x27u8 {
+            in_single = true
+        } else if b == '[' {
+            depth += 1i64
+            if depth.to_u64() > MAX_TOML_DEPTH {
+                return .Err("nesting depth exceeded")
+            }
+        } else if b == ']' {
+            depth -= 1i64
+            if depth < 0i64 {
+                return .Err("unexpected ']'")
+            }
+            if depth == 0i64 {
+                closed = true
+            }
+        }
+    }
+    if in_double || in_single || escaped {
+        return .Err("unterminated string literal in array")
+    }
+    .Ok((depth, closed))
+}
+
+priv fn scan_balanced_delimiter(s: str, start: u64, open_b: u8, close_b: u8) -> Result<u64, str> {
+    let depth = 0i64
+    let in_double = false
+    let in_single = false
+    let escaped = false
+    let i = start
+    while i < s.len() {
+        let b = s.byte(i)
+        if in_double {
+            if escaped {
+                escaped = false
+            } else if b == '\\' {
+                escaped = true
+            } else if b == '"' {
+                in_double = false
+            }
+        } else if in_single {
+            if b == 0x27u8 {
+                in_single = false
+            }
+        } else if b == '"' {
+            in_double = true
+        } else if b == 0x27u8 {
+            in_single = true
+        } else if b == open_b {
+            depth += 1i64
+        } else if b == close_b {
+            depth -= 1i64
+            if depth == 0i64 {
+                return .Ok(i)
+            }
+            if depth < 0i64 {
+                return .Err("mismatched delimiter")
+            }
+        }
+        i += 1u64
+    }
+    .Err("unclosed delimiter")
+}
+
+priv fn scan_value_end(s: str, start: u64) -> Result<u64, str> {
+    if start >= s.len() {
+        return .Err("missing value")
+    }
+    let b = s.byte(start)
+    if b == '"' || b == 0x27u8 {
+        let (_, end) = scan_toml_string(s, start)?
+        return .Ok(end)
+    }
+    if b == '[' {
+        let close = scan_balanced_delimiter(s, start, '[', ']')?
+        return .Ok(close + 1u64)
+    }
+    if b == '{' {
+        let close = scan_balanced_delimiter(s, start, '{', '}')?
+        return .Ok(close + 1u64)
+    }
+    let i = start
+    while i < s.len() {
+        let ch = s.byte(i)
+        if is_ascii_ws(ch) || ch == ',' || ch == ']' || ch == '}' {
+            break
+        }
+        i += 1u64
+    }
+    .Ok(i)
+}
+
+priv fn validate_any_toml_value_depth(val: str, depth: u64) -> Result<(), str> {
+    if depth > MAX_TOML_DEPTH {
+        return .Err("nesting depth exceeded")
+    }
+    let t = val.trim()
+    if t.is_empty() {
+        return .Err("missing value")
+    }
+    let first = t.byte(0u64)
+    if first == '"' || first == 0x27u8 {
+        let _ = parse_toml_string_strict(t)?
+        return .Ok(())
+    }
+    if first == '[' {
+        if t.byte(t.len() - 1u64) != ']' {
+            return .Err("unclosed array")
+        }
+        let inner: view str = t[1u64..t.len() - 1u64]
+        let inner_s = inner.to_owned()
+        let i = 0u64
+        while i < inner_s.len() {
+            while i < inner_s.len() && is_ascii_ws(inner_s.byte(i)) {
+                i += 1u64
+            }
+            if i == inner_s.len() {
+                break
+            }
+            let end = scan_value_end(inner_s, i)?
+            let elem: view str = inner_s[i..end]
+            validate_any_toml_value_depth(elem.to_owned(), depth + 1u64)?
+            i = end
+            while i < inner_s.len() && is_ascii_ws(inner_s.byte(i)) {
+                i += 1u64
+            }
+            if i == inner_s.len() {
+                break
+            }
+            if inner_s.byte(i) != ',' {
+                return .Err("expected ',' in array")
+            }
+            i += 1u64
+        }
+        return .Ok(())
+    }
+    if first == '{' {
+        if t.byte(t.len() - 1u64) != '}' {
+            return .Err("unclosed inline table")
+        }
+        let inner: view str = t[1u64..t.len() - 1u64]
+        let inner_s = inner.to_owned()
+        let i = 0u64
+        while i < inner_s.len() {
+            while i < inner_s.len() && is_ascii_ws(inner_s.byte(i)) {
+                i += 1u64
+            }
+            if i == inner_s.len() {
+                break
+            }
+            let eq = i
+            let in_double = false
+            let in_single = false
+            let escaped = false
+            let found_eq = false
+            while eq < inner_s.len() {
+                let ch = inner_s.byte(eq)
+                if in_double {
+                    if escaped {
+                        escaped = false
+                    } else if ch == '\\' {
+                        escaped = true
+                    } else if ch == '"' {
+                        in_double = false
+                    }
+                } else if in_single {
+                    if ch == 0x27u8 {
+                        in_single = false
+                    }
+                } else if ch == '"' {
+                    in_double = true
+                } else if ch == 0x27u8 {
+                    in_single = true
+                } else if ch == '=' {
+                    found_eq = true
+                    break
+                } else if ch == ',' {
+                    break
+                }
+                eq += 1u64
+            }
+            if !found_eq {
+                return .Err("expected key = value in inline table")
+            }
+            let k_raw: view str = inner_s[i..eq]
+            let _ = parse_toml_key_strict(k_raw.to_owned(), false)?
+            let v_start = eq + 1u64
+            while v_start < inner_s.len() && is_ascii_ws(inner_s.byte(v_start)) {
+                v_start += 1u64
+            }
+            let v_end = scan_value_end(inner_s, v_start)?
+            let v_slice: view str = inner_s[v_start..v_end]
+            validate_any_toml_value_depth(v_slice.to_owned(), depth + 1u64)?
+            i = v_end
+            while i < inner_s.len() && is_ascii_ws(inner_s.byte(i)) {
+                i += 1u64
+            }
+            if i == inner_s.len() {
+                break
+            }
+            if inner_s.byte(i) != ',' {
+                return .Err("expected ',' in inline table")
+            }
+            i += 1u64
+        }
+        return .Ok(())
+    }
+    if t == "true" || t == "false" {
+        return .Ok(())
+    }
+    if is_valid_number_token(t) {
+        return .Ok(())
+    }
+    .Err("invalid value syntax")
+}
+
+priv fn validate_any_toml_value_syntax(val: str) -> Result<(), str> {
+    validate_any_toml_value_depth(val, 0u64)
+}
+
+priv fn validate_inline_table_syntax(val: str) -> Result<(), str> {
+    let t = val.trim()
+    if t.len() < 2u64 || t.byte(0u64) != '{' || t.byte(t.len() - 1u64) != '}' {
+        return .Err("expected inline table")
+    }
+    validate_any_toml_value_depth(t, 0u64)
+}
+
+priv fn vec_contains_str(xs: [str], target: str) -> bool {
+    for i in 0u64..xs.len() {
+        if xs[i] == target {
+            return true
+        }
+    }
+    false
+}
+
+priv fn parse_inline_table_entries(val: str) -> Result<Vec<(str, str)>, str> {
+    let t = val.trim()
+    if t.len() < 2u64 || t.byte(0u64) != '{' || t.byte(t.len() - 1u64) != '}' {
+        return .Err("expected inline table")
+    }
+    let close = scan_balanced_delimiter(t, 0u64, '{', '}')?
+    if close != t.len() - 1u64 {
+        return .Err("trailing characters after inline table")
+    }
+    let inner: view str = t[1u64..t.len() - 1u64]
+    let inner_s = inner.to_owned()
+    let entries: Vec<(str, str)> = []
+    let i = 0u64
+    while i < inner_s.len() {
+        while i < inner_s.len() && is_ascii_ws(inner_s.byte(i)) {
+            i += 1u64
+        }
+        if i == inner_s.len() {
+            break
+        }
+        let eq = i
+        let in_double = false
+        let in_single = false
+        let escaped = false
+        let found_eq = false
+        while eq < inner_s.len() {
+            let ch = inner_s.byte(eq)
+            if in_double {
+                if escaped {
+                    escaped = false
+                } else if ch == '\\' {
+                    escaped = true
+                } else if ch == '"' {
+                    in_double = false
+                }
+            } else if in_single {
+                if ch == 0x27u8 {
+                    in_single = false
+                }
+            } else if ch == '"' {
+                in_double = true
+            } else if ch == 0x27u8 {
+                in_single = true
+            } else if ch == '=' {
+                found_eq = true
+                break
+            } else if ch == ',' {
+                break
+            }
+            eq += 1u64
+        }
+        if in_double || in_single || escaped {
+            return .Err("unterminated string literal in inline table")
+        }
+        if !found_eq {
+            return .Err("expected key = value in inline table")
+        }
+        let k_raw: view str = inner_s[i..eq]
+        let k_owned = k_raw.to_owned()
+        let _ = parse_toml_key_segments_strict(k_owned.clone(), false)?
+        let v_start = eq + 1u64
+        while v_start < inner_s.len() && is_ascii_ws(inner_s.byte(v_start)) {
+            v_start += 1u64
+        }
+        let v_end = scan_value_end(inner_s, v_start)?
+        let v_slice: view str = inner_s[v_start..v_end]
+        entries.push((k_owned, v_slice.to_owned()))
+        i = v_end
+        while i < inner_s.len() && is_ascii_ws(inner_s.byte(i)) {
+            i += 1u64
+        }
+        if i == inner_s.len() {
+            break
+        }
+        if inner_s.byte(i) != ',' {
+            return .Err("expected ',' in inline table")
+        }
+        i += 1u64
+        while i < inner_s.len() && is_ascii_ws(inner_s.byte(i)) {
+            i += 1u64
+        }
+        if i == inner_s.len() {
+            return .Err("trailing comma in inline table")
+        }
+    }
+    .Ok(entries)
+}
+
+priv fn normalize_plhide_group_name(raw_name: str) -> Result<str, str> {
+    let norm = std.text.ascii_lower_str(raw_name.trim())
+    if norm.is_empty() {
+        return .Err("empty group name under [plhide.groups]")
+    }
+    .Ok(norm)
+}
+
+priv fn parse_plhide_mode_strict(val: str, group_name: str) -> Result<str, str> {
+    let raw = parse_toml_string_strict(val)?
+    let norm = std.text.ascii_lower_str(raw)
+    if norm != "blacklist" && norm != "whitelist" {
+        return .Err("unsupported [plhide.groups.$group_name].mode (expected blacklist or whitelist)")
+    }
+    .Ok(norm)
+}
+
+priv fn apply_plhide_group_field(mut cfg: Config, group_name: str, field: str, val: str) -> Result<(), str> {
+    if field == "mode" {
+        let mode = parse_plhide_mode_strict(val, group_name)?
+        let existing_cmds: Vec<str> = match cfg.plhide_groups.get_view(group_name) {
+            .Some(rule) => rule.commands.clone(),
+            .None => [],
+        }
+        cfg.plhide_groups.insert(group_name.clone(), xb_proxy_addons.PlHideGroupRule {
+            mode: mode,
+            commands: move existing_cmds,
+        })
+    } else if field == "commands" {
+        let cmds = parse_string_array_strict(val)?
+        let existing_mode = match cfg.plhide_groups.get_view(group_name) {
+            .Some(rule) => rule.mode.clone(),
+            .None => "blacklist",
+        }
+        cfg.plhide_groups.insert(group_name.clone(), xb_proxy_addons.PlHideGroupRule {
+            mode: existing_mode,
+            commands: move cmds,
+        })
+    } else {
+        validate_any_toml_value_syntax(val)?
+        if !cfg.plhide_groups.contains(group_name) {
+            cfg.plhide_groups.insert(group_name.clone(), xb_proxy_addons.PlHideGroupRule {
+                mode: "blacklist",
+                commands: [],
+            })
+        }
+    }
+    .Ok(())
+}
+
+priv fn parse_plhide_group_inline_table(val: str, group_name: str) -> Result<xb_proxy_addons.PlHideGroupRule, str> {
+    let entries = parse_inline_table_entries(val)?
+    let mode = "blacklist"
+    let commands: Vec<str> = []
+    let saw_mode = false
+    let saw_commands = false
+    for i in 0u64..entries.len() {
+        let k_segs = parse_toml_key_segments_strict(entries[i].0, false)?
+        let first = std.text.ascii_lower_str(k_segs[0u64].trim())
+        if k_segs.len() != 1u64 {
+            if first == "mode" || first == "commands" {
+                return .Err("invalid nested key `$first` in [plhide.groups.$group_name]")
+            }
+            validate_any_toml_value_depth(entries[i].1, 2u64)?
+            continue
+        }
+        if first == "mode" {
+            if saw_mode {
+                return .Err("duplicate key `mode` in [plhide.groups.$group_name]")
+            }
+            saw_mode = true
+            mode = parse_plhide_mode_strict(entries[i].1, group_name)?
+        } else if first == "commands" {
+            if saw_commands {
+                return .Err("duplicate key `commands` in [plhide.groups.$group_name]")
+            }
+            saw_commands = true
+            commands = parse_string_array_strict(entries[i].1)?
+        } else {
+            validate_any_toml_value_depth(entries[i].1, 2u64)?
+        }
+    }
+    .Ok(xb_proxy_addons.PlHideGroupRule {
+        mode: mode,
+        commands: move commands,
+    })
+}
+
+priv fn parse_plhide_groups_inline_table(val: str) -> Result<Map<str, xb_proxy_addons.PlHideGroupRule>, str> {
+    let entries = parse_inline_table_entries(val)?
+    let out: Map<str, xb_proxy_addons.PlHideGroupRule> = Map.new()
+    let sealed: Vec<str> = []
+    let saw_mode: Vec<str> = []
+    let saw_commands: Vec<str> = []
+    for i in 0u64..entries.len() {
+        let k_segs = parse_toml_key_segments_strict(entries[i].0, false)?
+        if k_segs.len() == 1u64 {
+            let grp = normalize_plhide_group_name(k_segs[0u64])?
+            if out.contains(grp) || vec_contains_str(sealed.view_of(), grp) {
+                return .Err("duplicate group `$grp` under [plhide.groups]")
+            }
+            let rule = parse_plhide_group_inline_table(entries[i].1, grp)?
+            sealed.push(grp.clone())
+            out.insert(grp, move rule)
+        } else if k_segs.len() == 2u64 {
+            let grp = normalize_plhide_group_name(k_segs[0u64])?
+            if vec_contains_str(sealed.view_of(), grp) {
+                return .Err("cannot redefine inline group `$grp` under [plhide.groups]")
+            }
+            let field = std.text.ascii_lower_str(k_segs[1u64].trim())
+            if field == "mode" {
+                if vec_contains_str(saw_mode.view_of(), grp) {
+                    return .Err("duplicate key `mode` in [plhide.groups.$grp]")
+                }
+                let mode = parse_plhide_mode_strict(entries[i].1, grp)?
+                let existing_cmds: Vec<str> = match out.get_view(grp) {
+                    .Some(r) => r.commands.clone(),
+                    .None => [],
+                }
+                saw_mode.push(grp.clone())
+                out.insert(grp, xb_proxy_addons.PlHideGroupRule {
+                    mode: mode,
+                    commands: move existing_cmds,
+                })
+            } else if field == "commands" {
+                if vec_contains_str(saw_commands.view_of(), grp) {
+                    return .Err("duplicate key `commands` in [plhide.groups.$grp]")
+                }
+                let cmds = parse_string_array_strict(entries[i].1)?
+                let existing_mode = match out.get_view(grp) {
+                    .Some(r) => r.mode.clone(),
+                    .None => "blacklist",
+                }
+                saw_commands.push(grp.clone())
+                out.insert(grp, xb_proxy_addons.PlHideGroupRule {
+                    mode: existing_mode,
+                    commands: move cmds,
+                })
+            } else {
+                validate_any_toml_value_depth(entries[i].1, 2u64)?
+                if !out.contains(grp) {
+                    out.insert(grp, xb_proxy_addons.PlHideGroupRule {
+                        mode: "blacklist",
+                        commands: [],
+                    })
+                }
+            }
+        } else {
+            return .Err("invalid nested key under [plhide.groups]")
+        }
+    }
+    .Ok(out)
+}
+
+priv fn apply_plhide_inline_table(mut cfg: Config, val: str) -> Result<(), str> {
+    let entries = parse_inline_table_entries(val)?
+    let saw_enabled = false
+    let saw_mode = false
+    let saw_commands = false
+    let saw_bypass = false
+    let saw_groups = false
+    let saw_dotted_groups = false
+    for i in 0u64..entries.len() {
+        let k_segs = parse_toml_key_segments_strict(entries[i].0, false)?
+        let first = std.text.ascii_lower_str(k_segs[0u64].trim())
+        if k_segs.len() == 1u64 {
+            if first == "enabled" {
+                if saw_enabled {
+                    return .Err("duplicate key `enabled` in [plhide]")
+                }
+                saw_enabled = true
+                cfg.plhide_enabled = parse_toml_bool_strict(entries[i].1)?
+            } else if first == "mode" {
+                if saw_mode {
+                    return .Err("duplicate key `mode` in [plhide]")
+                }
+                saw_mode = true
+                cfg.plhide_mode = std.text.ascii_lower_str(parse_toml_string_strict(entries[i].1)?)
+            } else if first == "commands" {
+                if saw_commands {
+                    return .Err("duplicate key `commands` in [plhide]")
+                }
+                saw_commands = true
+                cfg.plhide_commands = parse_string_array_strict(entries[i].1)?
+            } else if first == "bypass-permission" {
+                if saw_bypass {
+                    return .Err("duplicate key `bypass-permission` in [plhide]")
+                }
+                saw_bypass = true
+                cfg.plhide_bypass_permission = parse_toml_string_strict(entries[i].1)?
+            } else if first == "groups" {
+                if saw_groups || saw_dotted_groups {
+                    return .Err("duplicate key `groups` in [plhide]")
+                }
+                saw_groups = true
+                cfg.plhide_groups = parse_plhide_groups_inline_table(entries[i].1)?
+            } else {
+                validate_any_toml_value_depth(entries[i].1, 1u64)?
+            }
+        } else if first == "groups" {
+            if saw_groups {
+                return .Err("cannot redefine `groups` in [plhide]")
+            }
+            saw_dotted_groups = true
+            if k_segs.len() == 2u64 {
+                let grp = normalize_plhide_group_name(k_segs[1u64])?
+                let rule = parse_plhide_group_inline_table(entries[i].1, grp)?
+                cfg.plhide_groups.insert(grp, move rule)
+            } else if k_segs.len() == 3u64 {
+                let grp = normalize_plhide_group_name(k_segs[1u64])?
+                let field = std.text.ascii_lower_str(k_segs[2u64].trim())
+                apply_plhide_group_field(mut cfg, grp, field, entries[i].1)?
+            } else {
+                return .Err("invalid nested key under [plhide].groups")
+            }
+        } else if first == "enabled" || first == "mode" || first == "commands" || first == "bypass-permission" {
+            return .Err("invalid nested key `$first` in [plhide]")
+        } else {
+            validate_any_toml_value_depth(entries[i].1, 1u64)?
+        }
+    }
+    .Ok(())
+}
+
+priv fn is_auth_string_key(key: str) -> bool {
+    key == "mode"
+        || key == "database"
+        || key == "fastlogin-database"
+        || key == "schema"
+        || key == "authme-table"
+        || key == "fastlogin-table"
+        || key == "write-hash"
+        || key == "mojang-session-url"
+        || key == "mojang-profile-url"
+        || key == "mojang-fallback-profile-url"
+        || key == "require-totp-for-permission"
+        || key == "floodgate-policy"
+        || key == "registry-path"
+        || key == "registry_path"
+}
+
+priv fn is_legacy_geyser_key(key: str) -> bool {
+    key == "enabled"
+        || key == "bind"
+        || key == "online-mode"
+        || key == "transport"
+        || key == "username-prefix"
+        || key == "replace-spaces"
+        || key == "auth-type"
+}
+
+priv fn legacy_geyser_migration_err(detail: str) -> str {
+    "unsupported $detail: built-in native Bedrock bridge was removed from this Java-only server. Remove [geyser] or keep only [geyser] with enabled = false, and migrate Bedrock support to official GeyserMC (https://geysermc.org/) running externally against the Java listener."
+}
+
+priv fn validate_legacy_geyser_entry(key: str, val: str) -> Result<(), str> {
+    if key == "enabled" {
+        let enabled = match parse_toml_bool_strict(val) {
+            .Ok(v) => v,
+            .Err(_) => return .Err(legacy_geyser_migration_err("[geyser].enabled value (expected boolean false)")),
+        }
+        if enabled {
+            return .Err(legacy_geyser_migration_err("[geyser].enabled = true"))
+        }
+    } else if key == "online-mode" {
+        let _ = parse_toml_bool_strict(val)?
+    } else if key == "bind" || key == "transport" || key == "username-prefix" || key == "replace-spaces" {
+        let _ = parse_toml_string_strict(val)?
+    } else if key == "auth-type" {
+        let at = std.text.ascii_lower_str(parse_toml_string_strict(val)?)
+        if at != "offline" && at != "online" {
+            return .Err(legacy_geyser_migration_err("[geyser].auth-type (expected online or offline)"))
+        }
+    } else {
+        validate_any_toml_value_syntax(val)?
+    }
+    .Ok(())
+}
+
+priv fn apply_config_entry_strict(mut cfg: Config, section: str, raw_key: str, key: str, val: str) -> Result<(), str> {
+    if section == "" {
+        if key == "eula" || key == "accept-eula" || key == "workers" || key == "worker-count" || key == "worker_count" {
+            return .Err("key `$key` is not supported in config file (use CLI/environment or restart)")
+        }
+        if key == "bind" {
+            cfg.bind = parse_toml_string_strict(val)?
+        } else if key == "motd" {
+            cfg.motd = parse_toml_string_strict(val)?
+        } else if key == "brand-prefix" {
+            cfg.brand_prefix = parse_toml_string_strict(val)?
+        } else if key == "show-max-players" {
+            cfg.max_players = parse_toml_u64_strict(val)?
+        } else if key == "sample-players-in-ping" {
+            cfg.sample_players_in_ping = parse_toml_bool_strict(val)?
+        } else if key == "online-mode" {
+            cfg.online_mode = parse_toml_bool_strict(val)?
+        } else if key == "force-key-authentication" {
+            cfg.force_key_authentication = parse_toml_bool_strict(val)?
+        } else if key == "player-info-forwarding-mode" {
+            cfg.forwarding_mode = std.text.ascii_lower_str(parse_toml_string_strict(val)?)
+        } else if key == "forwarding-secret" {
+            let sec_val = match parse_toml_string_strict(val) {
+                .Ok(s) => s,
+                .Err(_) => return .Err("forwarding-secret must be a valid string"),
+            }
+            cfg.secret = sec_val
+        } else if key == "forwarding-secret-file" {
+            cfg.secret_file = parse_toml_string_strict(val)?
+        } else if key == "plhide" {
+            apply_plhide_inline_table(mut cfg, val)?
+        } else if key.starts_with("plhide") {
+            let segs = parse_toml_key_segments_strict(raw_key, false)?
+            let s0 = std.text.ascii_lower_str(segs[0u64])
+            if s0 == "plhide" && segs.len() >= 2u64 && std.text.ascii_lower_str(segs[1u64]) == "groups" {
+                if segs.len() == 2u64 {
+                    cfg.plhide_groups = parse_plhide_groups_inline_table(val)?
+                } else if segs.len() == 3u64 {
+                    let grp = normalize_plhide_group_name(segs[2u64])?
+                    let rule = parse_plhide_group_inline_table(val, grp)?
+                    cfg.plhide_groups.insert(grp, move rule)
+                } else if segs.len() == 4u64 {
+                    let grp = normalize_plhide_group_name(segs[2u64])?
+                    let field = std.text.ascii_lower_str(segs[3u64].trim())
+                    apply_plhide_group_field(mut cfg, grp, field, val)?
+                } else {
+                    return .Err("invalid nested key under [plhide.groups]")
+                }
+            } else {
+                validate_any_toml_value_syntax(val)?
+            }
+        } else if key == "geyser" {
+            let entries = match parse_inline_table_entries(val) {
+                .Ok(es) => es,
+                .Err(_) => return .Err(legacy_geyser_migration_err("[geyser] value (expected inline table with enabled = false)")),
+            }
+            let saw_enabled = false
+            for i in 0u64..entries.len() {
+                let k_segs = parse_toml_key_segments_strict(entries[i].0, false)?
+                let first = std.text.ascii_lower_str(k_segs[0u64].trim())
+                if k_segs.len() != 1u64 {
+                    if is_legacy_geyser_key(first) {
+                        return .Err("invalid nested key `$first` in [geyser]")
+                    }
+                    validate_any_toml_value_depth(entries[i].1, 1u64)?
+                    continue
+                }
+                if first == "enabled" {
+                    if saw_enabled {
+                        return .Err(legacy_geyser_migration_err("duplicate key `enabled` in [geyser]"))
+                    }
+                    saw_enabled = true
+                }
+                validate_legacy_geyser_entry(first, entries[i].1)?
+            }
+        } else if key.starts_with("geyser") {
+            let segs = parse_toml_key_segments_strict(raw_key, false)?
+            let s0 = std.text.ascii_lower_str(segs[0u64])
+            if s0 == "geyser" {
+                if segs.len() == 2u64 {
+                    let gkey = std.text.ascii_lower_str(segs[1u64].trim())
+                    validate_legacy_geyser_entry(gkey, val)?
+                } else if segs.len() > 2u64 && is_legacy_geyser_key(std.text.ascii_lower_str(segs[1u64].trim())) {
+                    return .Err("invalid nested key under [geyser]")
+                } else {
+                    validate_any_toml_value_syntax(val)?
+                }
+            } else {
+                validate_any_toml_value_syntax(val)?
+            }
+        } else {
+            validate_any_toml_value_syntax(val)?
+        }
+        return .Ok(())
+    }
+    if section == "servers" {
+        let srv_key = std.text.ascii_lower_str(parse_toml_key_strict(raw_key, false)?.trim().clone())
+        if srv_key == "try" {
+            cfg.try_order = parse_string_array_strict(val)?
+        } else if srv_key.is_empty() {
+            return .Err("empty server name under [servers]")
+        } else {
+            let addr = parse_toml_string_strict(val)?
+            if !is_valid_host_port(addr, false) {
+                return .Err("invalid backend address for [servers].$srv_key")
+            }
+            cfg.backends.insert(srv_key, addr)
+        }
+        return .Ok(())
+    }
+    if section == "forced-hosts" {
+        let host_key = normalize_handshake_host(parse_toml_key_strict(raw_key, true)?)
+        if host_key.is_empty() {
+            return .Err("empty hostname under [forced-hosts]")
+        }
+        let routes = parse_string_array_strict(val)?
+        let cleaned: Vec<str> = Vec.with_capacity(routes.len())
+        for ri in 0u64..routes.len() {
+            let route = std.text.ascii_lower_str(routes[ri].trim().clone())
+            if !route.is_empty() {
+                cleaned.push(route)
+            }
+        }
+        if cleaned.len() > 0u64 {
+            cfg.forced_hosts.insert(host_key.clone(), cleaned[0u64].clone())
+            cfg.forced_host_routes.insert(host_key, move cleaned)
+        } else {
+            let _ = cfg.forced_hosts.remove(host_key)
+            let _ = cfg.forced_host_routes.remove(host_key)
+        }
+        return .Ok(())
+    }
+    if section == "forced-host-motds" {
+        let host_key = normalize_handshake_host(parse_toml_key_strict(raw_key, true)?)
+        if host_key.is_empty() {
+            return .Err("empty hostname under [forced-host-motds]")
+        }
+        cfg.forced_host_motds.insert(host_key, parse_toml_string_strict(val)?)
+        return .Ok(())
+    }
+    if section == "advanced" {
+        let _ = parse_toml_key_strict(raw_key, false)?
+        if key == "compression-threshold" {
+            let thr = parse_toml_i64_strict(val)?
+            if thr < -1i64 || thr > 2_147_483_647i64 {
+                return .Err("advanced.compression-threshold must be within -1..=2147483647")
+            }
+            cfg.compression_threshold = thr.to_i32()
+        } else if key == "compression-level" {
+            let lvl = parse_toml_u64_strict(val)?
+            if lvl > 9u64 {
+                return .Err("advanced.compression-level must be within 0..=9")
+            }
+            cfg.compression_level = lvl.to_u8()
+        } else if key == "login-ratelimit" {
+            cfg.login_ratelimit_ms = parse_toml_u64_strict(val)?
+        } else if key == "connection-timeout" {
+            cfg.connection_timeout_ms = parse_toml_u64_strict(val)?
+        } else if key == "read-timeout" {
+            cfg.read_timeout_ms = parse_toml_u64_strict(val)?
+        } else if key == "haproxy-protocol" {
+            cfg.haproxy_protocol = parse_toml_bool_strict(val)?
+        } else if key == "haproxy-trusted-proxies" {
+            cfg.haproxy_trusted = parse_string_array_strict(val)?
+        } else if key == "accepts-transfers" {
+            cfg.accepts_transfers = parse_toml_bool_strict(val)?
+        } else if key == "strip-chat-signing" {
+            cfg.strip_chat_signing = parse_toml_bool_strict(val)?
+        } else if key == "bungee-plugin-message-channel" {
+            cfg.bungee_plugin_message_channel = parse_toml_bool_strict(val)?
+        } else if key == "failover-on-unexpected-server-disconnect" {
+            cfg.failover_on_unexpected_server_disconnect = parse_toml_bool_strict(val)?
+        } else {
+            validate_any_toml_value_syntax(val)?
+        }
+        return .Ok(())
+    }
+    if section == "via" {
+        let _ = parse_toml_key_strict(raw_key, false)?
+        if key == "enabled" {
+            cfg.via_enabled = parse_toml_bool_strict(val)?
+        } else if key == "min-protocol" {
+            cfg.via_min_protocol = parse_toml_u32_strict(val)?
+        } else if key == "max-protocol" {
+            cfg.via_max_protocol = parse_toml_u32_strict(val)?
+        } else if key == "default-backend-protocol" {
+            cfg.via_default_backend_protocol = parse_toml_u32_strict(val)?
+        } else {
+            validate_any_toml_value_syntax(val)?
+        }
+        return .Ok(())
+    }
+    if section == "via.backend-protocols" {
+        let srv_key = std.text.ascii_lower_str(parse_toml_key_strict(raw_key, false)?.trim().clone())
+        if srv_key.is_empty() {
+            return .Err("empty server name under [via.backend-protocols]")
+        }
+        let vp = parse_toml_u32_strict(val)?
+        if vp < 763u32 || vp > 779u32 {
+            return .Err("via.backend-protocols.$srv_key must be within 763..=779")
+        }
+        cfg.via_backend_protocols.insert(srv_key, vp)
+        return .Ok(())
+    }
+    if section == "auth" {
+        let _ = parse_toml_key_strict(raw_key, false)?
+        if is_auth_string_key(key) {
+            if parse_toml_string_strict(val) is .Err(_) {
+                return .Err("[auth].$key must be a valid quoted string")
+            }
+        } else if key == "unrestricted-names" {
+            if parse_string_array_strict(val) is .Err(_) {
+                return .Err("invalid array for [auth].$key")
+            }
+        } else if key == "restricted-users" {
+            if validate_inline_table_syntax(val) is .Err(_) {
+                return .Err("invalid inline table for [auth].$key")
+            }
+        } else {
+            if validate_any_toml_value_syntax(val) is .Err(_) {
+                return .Err("invalid value syntax for [auth].$key")
+            }
+        }
+        apply_auth_entry(mut cfg, key, val)
+        return .Ok(())
+    }
+    if section == "auth.restricted-users" {
+        let _ = parse_toml_key_strict(raw_key, false)?
+        if validate_any_toml_value_syntax(val) is .Err(_) {
+            return .Err("invalid value syntax under [auth.restricted-users]")
+        }
+        apply_auth_entry(mut cfg, "restricted-users.$key", val)
+        return .Ok(())
+    }
+    if section == "bans" {
+        let _ = parse_toml_key_strict(raw_key, false)?
+        if key == "enabled" {
+            cfg.bans_enabled = parse_toml_bool_strict(val)?
+        } else if key == "file" {
+            let f = parse_toml_string_strict(val)?
+            if f.trim().is_empty() || f.len() > 256u64 || cfg_has_control_byte(f) {
+                return .Err("bans.file must be 1..=256 bytes without control characters")
+            }
+            cfg.bans_file = f
+        } else {
+            validate_any_toml_value_syntax(val)?
+        }
+        return .Ok(())
+    }
+    if section == "geyser" {
+        let segs = parse_toml_key_segments_strict(raw_key, false)?
+        if segs.len() != 1u64 {
+            let first = std.text.ascii_lower_str(segs[0u64].trim())
+            if is_legacy_geyser_key(first) {
+                return .Err("invalid nested key `$first` under [geyser]")
+            }
+            validate_any_toml_value_syntax(val)?
+            return .Ok(())
+        }
+        let gkey = std.text.ascii_lower_str(segs[0u64].trim())
+        validate_legacy_geyser_entry(gkey, val)?
+        return .Ok(())
+    }
+    if section == "antibot" || section == "anti-bot" {
+        let _ = parse_toml_key_strict(raw_key, false)?
+        if key == "enabled" {
+            cfg.antibot_enabled = parse_toml_bool_strict(val)?
+        } else if key == "max-connections-per-ip" {
+            cfg.antibot_max_per_ip = parse_toml_u64_strict(val)?
+        } else if key == "max-global-connections" {
+            cfg.antibot_max_global = parse_toml_u64_strict(val)?
+        } else if key == "connections-per-ip-per-minute" {
+            cfg.antibot_connections_per_minute = parse_toml_u64_strict(val)?
+        } else if key == "ping-before-join" {
+            cfg.antibot_ping_before_join = parse_toml_bool_strict(val)?
+        } else if key == "ping-ttl-secs" {
+            cfg.antibot_ping_ttl_secs = parse_toml_u64_strict(val)?
+        } else if key == "blocked-ips" {
+            cfg.antibot_blocked_ips = parse_string_array_strict(val)?
+        } else {
+            validate_any_toml_value_syntax(val)?
+        }
+        return .Ok(())
+    }
+    if section == "limbo" {
+        let _ = parse_toml_key_strict(raw_key, false)?
+        if key == "enabled" {
+            cfg.limbo_enabled = parse_toml_bool_strict(val)?
+        } else if key == "reconnect-on-backend-drop" {
+            cfg.limbo_reconnect = parse_toml_bool_strict(val)?
+        } else if key == "verify-timeout-secs" {
+            cfg.limbo_verify_timeout_secs = parse_toml_u64_strict(val)?
+        } else if key == "verify-cache-ttl-secs" {
+            cfg.limbo_verify_cache_ttl_secs = parse_toml_u64_strict(val)?
+        } else if key == "reconnect-max-wait-secs" {
+            cfg.limbo_reconnect_max_wait_secs = parse_toml_u64_strict(val)?
+        } else if key == "brand" {
+            cfg.limbo_brand = parse_toml_string_strict(val)?
+        } else {
+            validate_any_toml_value_syntax(val)?
+        }
+        return .Ok(())
+    }
+    if section == "skins" {
+        let _ = parse_toml_key_strict(raw_key, false)?
+        if key == "enabled" {
+            cfg.skins_enabled = parse_toml_bool_strict(val)?
+        } else {
+            validate_any_toml_value_syntax(val)?
+        }
+        return .Ok(())
+    }
+    if section == "luckperms" {
+        let _ = parse_toml_key_strict(raw_key, false)?
+        if key == "enabled" {
+            cfg.luckperms_enabled = parse_toml_bool_strict(val)?
+        } else if key == "default-group" {
+            cfg.luckperms_default_group = parse_toml_string_strict(val)?
+        } else {
+            validate_any_toml_value_syntax(val)?
+        }
+        return .Ok(())
+    }
+    if section == "luckperms.groups" {
+        let g = parse_toml_key_strict(raw_key, false)?
+        cfg.luckperms_groups.insert(g, parse_string_array_strict(val)?)
+        return .Ok(())
+    }
+    if section == "luckperms.users" {
+        let u = parse_toml_key_strict(raw_key, false)?
+        cfg.luckperms_users.insert(u, parse_string_array_strict(val)?)
+        return .Ok(())
+    }
+    if section == "plhide" {
+        let segs = parse_toml_key_segments_strict(raw_key, false)?
+        let first = std.text.ascii_lower_str(segs[0u64].trim())
+        if first == "groups" {
+            if segs.len() == 1u64 {
+                cfg.plhide_groups = parse_plhide_groups_inline_table(val)?
+            } else if segs.len() == 2u64 {
+                let grp = normalize_plhide_group_name(segs[1u64])?
+                let rule = parse_plhide_group_inline_table(val, grp)?
+                cfg.plhide_groups.insert(grp, move rule)
+            } else if segs.len() == 3u64 {
+                let grp = normalize_plhide_group_name(segs[1u64])?
+                let field = std.text.ascii_lower_str(segs[2u64].trim())
+                apply_plhide_group_field(mut cfg, grp, field, val)?
+            } else {
+                return .Err("invalid nested key under [plhide].groups")
+            }
+        } else if segs.len() != 1u64 {
+            if first == "enabled" || first == "mode" || first == "commands" || first == "bypass-permission" {
+                return .Err("invalid nested key `$first` under [plhide]")
+            }
+            validate_any_toml_value_syntax(val)?
+        } else if first == "enabled" {
+            cfg.plhide_enabled = parse_toml_bool_strict(val)?
+        } else if first == "mode" {
+            cfg.plhide_mode = std.text.ascii_lower_str(parse_toml_string_strict(val)?)
+        } else if first == "commands" {
+            cfg.plhide_commands = parse_string_array_strict(val)?
+        } else if first == "bypass-permission" {
+            cfg.plhide_bypass_permission = parse_toml_string_strict(val)?
+        } else {
+            validate_any_toml_value_syntax(val)?
+        }
+        return .Ok(())
+    }
+    if section == "plhide.groups" {
+        let segs = parse_toml_key_segments_strict(raw_key, false)?
+        if segs.len() == 1u64 {
+            let grp = normalize_plhide_group_name(segs[0u64])?
+            let rule = parse_plhide_group_inline_table(val, grp)?
+            cfg.plhide_groups.insert(grp, move rule)
+        } else if segs.len() == 2u64 {
+            let grp = normalize_plhide_group_name(segs[0u64])?
+            let field = std.text.ascii_lower_str(segs[1u64].trim())
+            apply_plhide_group_field(mut cfg, grp, field, val)?
+        } else {
+            return .Err("invalid nested key under [plhide.groups]")
+        }
+        return .Ok(())
+    }
+    if section.starts_with("plhide.groups.") {
+        let grp_view: view str = section[14u64..section.len()]
+        let grp = normalize_plhide_group_name(grp_view.to_owned())?
+        let segs = parse_toml_key_segments_strict(raw_key, false)?
+        if segs.len() != 1u64 {
+            let first = std.text.ascii_lower_str(segs[0u64].trim())
+            if first == "mode" || first == "commands" {
+                return .Err("invalid nested key `$first` under [plhide.groups.$grp]")
+            }
+            validate_any_toml_value_syntax(val)?
+            return .Ok(())
+        }
+        let field = std.text.ascii_lower_str(segs[0u64].trim())
+        apply_plhide_group_field(mut cfg, grp, field, val)?
+        return .Ok(())
+    }
+    if section == "telemetry" {
+        let _ = parse_toml_key_strict(raw_key, false)?
+        if key == "tcp-info-enabled" {
+            cfg.telemetry_tcp_info_enabled = parse_toml_bool_strict(val)?
+        } else if key == "tcp-info-channel" {
+            cfg.telemetry_channel = effective_tcp_info_channel(parse_toml_string_strict(val)?)
+        } else if key == "tcp-info-interval-ms" {
+            let iv = parse_toml_u64_strict(val)?
+            if iv < MIN_TCP_INFO_INTERVAL_MS {
+                return .Err("telemetry.tcp-info-interval-ms must be >= $MIN_TCP_INFO_INTERVAL_MS")
+            }
+            cfg.telemetry_tcp_info_interval_ms = iv
+        } else if key == "metrics-bind" {
+            cfg.telemetry_metrics_bind = parse_toml_string_strict(val)?
+        } else {
+            validate_any_toml_value_syntax(val)?
+        }
+        return .Ok(())
+    }
+    let _ = parse_toml_key_strict(raw_key, false)?
+    validate_any_toml_value_syntax(val)?
+    .Ok(())
+}
+
+/// Strictly parses TOML text into a `Config` without touching the filesystem.
+/// Rejects malformed syntax, unclosed quotes/arrays, invalid scalar types, and
+/// out-of-range fields while never echoing secret values in error messages.
+pub fn parse_config_text_strict(text: str, config_dir: str) -> Result<Config, str> {
+    let cfg = Config.defaults()
+    cfg.config_dir = config_dir.clone()
+    let section = ""
+    let in_array = false
+    let arr_line_no = 0u64
+    let arr_section = ""
+    let arr_raw_key = ""
+    let arr_key = ""
+    let arr_buf = ""
+    let arr_depth = 0i64
+    let line_no = 0u64
+    let inline_secret = false
+    for line in text.lines() {
+        line_no += 1u64
+        let clean = match strip_comment_strict(line) {
+            .Ok(s) => s,
+            .Err(e) => return .Err("line $line_no: $e"),
+        }
+        if in_array {
+            if !clean.is_empty() {
+                arr_buf.push(" ")
+                arr_buf.push(clean)
+                let (next_depth, closed) = match scan_array_line(clean, arr_depth) {
+                    .Ok(r) => r,
+                    .Err(e) => return .Err("line $line_no: $e"),
+                }
+                arr_depth = next_depth
+                if closed {
+                    match apply_config_entry_strict(mut cfg, arr_section, arr_raw_key, arr_key, arr_buf) {
+                        .Ok(()) => {},
+                        .Err(e) => return .Err("line $arr_line_no: $e"),
+                    }
+                    in_array = false
+                    arr_line_no = 0u64
+                    arr_section = ""
+                    arr_raw_key = ""
+                    arr_key = ""
+                    arr_buf = ""
+                    arr_depth = 0i64
+                }
+            }
+            continue
+        }
+        if clean.is_empty() {
+            continue
+        }
+        if clean.starts_with("[") {
+            let sec_segs = match parse_section_segments_strict(clean) {
+                .Ok(segs) => segs,
+                .Err(e) => return .Err("line $line_no: $e"),
+            }
+            let sec_joined = ""
+            for si in 0u64..sec_segs.len() {
+                if si > 0u64 {
+                    sec_joined.push(".")
+                }
+                sec_joined.push(sec_segs[si])
+            }
+            if sec_joined.trim().is_empty() {
+                return .Err("line $line_no: empty section header")
+            }
+            if sec_segs.len() >= 2u64
+                && std.text.ascii_lower_str(sec_segs[0u64]) == "plhide"
+                && std.text.ascii_lower_str(sec_segs[1u64]) == "groups"
+            {
+                if sec_segs.len() == 2u64 {
+                    section = "plhide.groups"
+                } else if sec_segs.len() == 3u64 {
+                    let grp_name = match normalize_plhide_group_name(sec_segs[2u64]) {
+                        .Ok(n) => n,
+                        .Err(e) => return .Err("line $line_no: $e"),
+                    }
+                    if !cfg.plhide_groups.contains(grp_name) {
+                        cfg.plhide_groups.insert(grp_name.clone(), xb_proxy_addons.PlHideGroupRule {
+                            mode: "blacklist",
+                            commands: [],
+                        })
+                    }
+                    section = "plhide.groups.$grp_name"
+                } else {
+                    return .Err("line $line_no: nested subtables under [plhide.groups] are not supported")
+                }
+            } else if sec_segs.len() == 1u64 && std.text.ascii_lower_str(sec_segs[0u64]).starts_with("plhide.groups") {
+                return .Err("line $line_no: quoted key cannot name [plhide.groups] table")
+            } else {
+                section = std.text.ascii_lower_str(sec_joined)
+            }
+            if section == "luckperms.groups" {
+                cfg.explicit_groups = true
+            }
+            if section == "luckperms.users" {
+                cfg.explicit_users = true
+            }
+            continue
+        }
+        let eq = match find_eq_outside_quotes(clean) {
+            .Ok(pos) => pos,
+            .Err(e) => return .Err("line $line_no: $e"),
+        }
+        let raw_key = clean[0u64..eq].trim().clone()
+        let key = if section.is_empty() {
+            match parse_toml_key_strict(raw_key, false) {
+                .Ok(k) => std.text.ascii_lower_str(k),
+                .Err(e) => return .Err("line $line_no: $e"),
+            }
+        } else {
+            std.text.ascii_lower_str(raw_key)
+        }
+        if section.is_empty() && key == "forwarding-secret" {
+            inline_secret = true
+        }
+        let val = clean[eq + 1u64..clean.len()].trim().clone()
+        if val.is_empty() {
+            return .Err("line $line_no: missing value for $key")
+        }
+        if val.starts_with("[") {
+            let (next_depth, closed) = match scan_array_line(val, 0i64) {
+                .Ok(r) => r,
+                .Err(e) => return .Err("line $line_no: $e"),
+            }
+            if !closed {
+                in_array = true
+                arr_line_no = line_no
+                arr_section = section.clone()
+                arr_raw_key = raw_key
+                arr_key = key
+                arr_buf = val
+                arr_depth = next_depth
+                continue
+            }
+        }
+        match apply_config_entry_strict(mut cfg, section, raw_key, key, val) {
+            .Ok(()) => {},
+            .Err(e) => return .Err("line $line_no: $e"),
+        }
+    }
+    if in_array {
+        return .Err("line $arr_line_no: unclosed array for $arr_key")
+    }
+    // An explicit empty literal must not fall through to a valid default file.
+    if inline_secret && cfg.forwarding_mode == "modern" && cfg.secret.is_empty() {
+        return .Err("modern forwarding requires a non-empty forwarding secret")
+    }
+    if !cfg.auth_error.is_empty() {
+        return .Err(cfg.auth_error.clone())
+    }
+    .Ok(cfg)
+}
+
+priv fn str_vec_eq(a: [str], b: [str]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0u64..a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn check_reload_immutable_fields(previous: Config, next: Config) -> str {
+    if previous.bind != next.bind {
+        return "bind changed"
+    }
+    if previous.online_mode != next.online_mode {
+        return "online-mode changed"
+    }
+    if previous.force_key_authentication != next.force_key_authentication {
+        return "force-key-authentication changed"
+    }
+    if previous.forwarding_mode != next.forwarding_mode {
+        return "player-info-forwarding-mode changed"
+    }
+    if previous.secret_file != next.secret_file {
+        return "forwarding-secret-file changed"
+    }
+    if previous.secret != next.secret {
+        return "forwarding credentials changed"
+    }
+    if previous.haproxy_protocol != next.haproxy_protocol {
+        return "advanced.haproxy-protocol changed"
+    }
+    if !str_vec_eq(previous.haproxy_trusted.view_of(), next.haproxy_trusted.view_of()) {
+        return "advanced.haproxy-trusted-proxies changed"
+    }
+    if previous.auth_mode != next.auth_mode {
+        return "auth.mode changed"
+    }
+    if !login_policy_eq(previous.auth, next.auth) {
+        return "auth policy changed"
+    }
+    if previous.bans_file != next.bans_file {
+        return "bans.file changed"
+    }
+    if previous.telemetry_metrics_bind != next.telemetry_metrics_bind {
+        return "telemetry.metrics-bind changed"
+    }
+    ""
+}
+
+/// Re-reads and strictly validates `previous.config_path` for live hot reload.
+/// Preserves `previous.config_path` and `previous.data_dir` (CLI/env startup
+/// values), resolves forwarding secret and favicon relative to the config file
+/// directory, never logs secrets, leaves `previous` untouched on error, and
+/// rejects any change to restart-only fields (bind, forwarding
+/// credentials, HAProxy trust boundary, auth policy, bans file, metrics bind).
+pub fn parse_reload_config(previous: Config) -> Result<Config, str> needs { std.sys.Fs } {
+    if previous.config_path.trim().is_empty() {
+        return .Err("reload failed: no config path configured")
+    }
+    let path = previous.config_path.clone()
+    if !fs_exists(path.clone()) {
+        return .Err("reload failed: config file not found: $path")
+    }
+    let text_opt: Option<str> = try {
+        .Some(std.sys.Fs.read_text(path.clone())?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+    let .Some(text) = text_opt else {
+        return .Err("reload failed: failed to read config file as UTF-8: $path")
+    }
+    if text.len() > MAX_CONFIG_FILE_BYTES {
+        return .Err("reload failed: config file exceeds maximum size (${MAX_CONFIG_FILE_BYTES} bytes)")
+    }
+    let config_dir = parent_dir(path.clone())
+    let next = match parse_config_text_strict(text, config_dir) {
+        .Ok(parsed) => parsed,
+        .Err(err) => return .Err("reload failed: $err"),
+    }
+    next.config_path = path
+    next.data_dir = previous.data_dir.clone()
+
+    let sec_err = resolve_forwarding_secret(mut next)
+    if !sec_err.is_empty() {
+        return .Err("reload failed: $sec_err")
+    }
+    let val_err = validate_config_common(next)
+    if !val_err.is_empty() {
+        return .Err("reload failed: $val_err")
+    }
+    let srv_err = select_primary_backend(mut next)
+    if !srv_err.is_empty() {
+        return .Err("reload failed: $srv_err")
+    }
+    let restart_err = check_reload_immutable_fields(previous, next)
+    if !restart_err.is_empty() {
+        return .Err("reload rejected: $restart_err (restart required)")
+    }
+    next.favicon_path = resolve_favicon_path(next)
+    .Ok(next)
+}
+
+/// Strictly validates TOML text for startup `--check-config` using the same
+/// strict parser and common validator as live reload, without imposing the
+/// old/new runtime compatibility constraint. Pure (performs no filesystem I/O).
+pub fn validate_config_for_check(text: str, cfg: Config) -> Result<Config, str> {
+    if text.len() > MAX_CONFIG_FILE_BYTES {
+        return .Err("config file exceeds maximum size (${MAX_CONFIG_FILE_BYTES} bytes)")
+    }
+    let next = parse_config_text_strict(text, cfg.config_dir.clone())?
+    let bridge_err = validate_legacy_bridge_stanzas(text)
+    if !bridge_err.is_empty() {
+        return .Err(bridge_err)
+    }
+    next.config_path = cfg.config_path.clone()
+    next.data_dir = cfg.data_dir.clone()
+    next.favicon_path = cfg.favicon_path.clone()
+    if next.secret.is_empty() && !cfg.secret.is_empty() && next.secret_file.trim().len() > 0u64 && next.secret_file == cfg.secret_file {
+        next.secret = cfg.secret.clone()
+    }
+    let val_err = validate_config_common(next)
+    if !val_err.is_empty() {
+        return .Err(val_err)
+    }
+    let srv_err = select_primary_backend(mut next)
+    if !srv_err.is_empty() {
+        return .Err(srv_err)
+    }
+    .Ok(next)
+}

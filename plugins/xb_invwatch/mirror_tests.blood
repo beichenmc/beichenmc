@@ -1,0 +1,389 @@
+/// Targeted D5-INVWATCH-01 / D5-ACCESS-PAIR-01 mirror regression tests.
+namespace xb_invwatch
+
+priv fn mirror_test_setup() -> xb_api.HotPluginContext {
+    let ctx = xb_api.HotPluginContext.new("xb_invwatch")
+    ctx.prepare_event(xb_api.HOT_EVENT_LOAD, 0u64, 0u64)
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+    ctx
+}
+
+priv fn mirror_join(
+    mut ctx: xb_api.HotPluginContext,
+    tick: u64,
+    actor_id: u64,
+    actor_name: str,
+    op_level: u8,
+    snap: str,
+) -> i32 {
+    ctx.prepare_event(xb_api.HOT_EVENT_PLAYER_JOIN, tick, 2u64)
+    ctx.actor_id = actor_id
+    ctx.actor_name = xb_api.own_str(actor_name)
+    ctx.actor_op_level = op_level
+    ctx.actor_inventory_snap = xb_api.own_str(snap)
+    handle_event(mut ctx)
+}
+
+priv fn mirror_tab(
+    mut ctx: xb_api.HotPluginContext,
+    tick: u64,
+    op_level: u8,
+    input: str,
+    online: [str],
+    seed: [str],
+) -> i32 {
+    ctx.prepare_event(xb_api.HOT_EVENT_TAB_COMPLETE, tick, online.len())
+    ctx.actor_op_level = op_level
+    ctx.text_arg = xb_api.own_str(input)
+    ctx.online_players.clear()
+    for i in 0..online.len() {
+        ctx.online_players.push(xb_api.own_str(online[i]))
+    }
+    ctx.suggestions.clear()
+    for i in 0..seed.len() {
+        ctx.suggestions.push(xb_api.own_str(seed[i]))
+    }
+    handle_event(mut ctx)
+}
+
+priv fn mirror_cmd(
+    mut ctx: xb_api.HotPluginContext,
+    tick: u64,
+    actor_id: u64,
+    actor_name: str,
+    op_level: u8,
+    cmd: str,
+) -> i32 {
+    ctx.prepare_event(xb_api.HOT_EVENT_COMMAND, tick, 2u64)
+    ctx.actor_id = actor_id
+    ctx.actor_name = xb_api.own_str(actor_name)
+    ctx.actor_op_level = op_level
+    ctx.text_arg = xb_api.own_str(cmd)
+    handle_event(mut ctx)
+}
+
+test "D5-INVWATCH-01 wire-to-mirror layout and locked padding mask match InvSee++" {
+    assert view_of_wire(36u64) == .Some(0u64)
+    assert view_of_wire(44u64) == .Some(8u64)
+    assert view_of_wire(9u64) == .Some(9u64)
+    assert view_of_wire(35u64) == .Some(35u64)
+    assert view_of_wire(8u64) == .Some(36u64)
+    assert view_of_wire(5u64) == .Some(39u64)
+    assert view_of_wire(45u64) == .Some(40u64)
+    assert view_of_wire(0u64).is_none()
+
+    assert wire_of_view(0u64) == 36u64
+    assert wire_of_view(10u64) == 10u64
+    assert wire_of_view(36u64) == 8u64
+    assert wire_of_view(39u64) == 5u64
+    assert wire_of_view(40u64) == 45u64
+
+    // Physical bits 41..=53 locked; 0..=40 and >=54 unlocked.
+    assert (INV_LOCKED_MASK >> 54u64) == 0u64
+    assert ((INV_LOCKED_MASK >> 40u64) & 1u64) == 0u64
+    assert ((INV_LOCKED_MASK >> 41u64) & 1u64) == 1u64
+    assert ((INV_LOCKED_MASK >> 53u64) & 1u64) == 1u64
+}
+
+test "D5-INVWATCH-01 op /invsee /inv /isee /inventorysee open 9x6 mirror with contents" {
+    let ctx = mirror_test_setup()
+    let peer_snap = "sel=0;36:minecraft:diamond:3:0:0;10:minecraft:emerald:1:0:0;5:minecraft:diamond_helmet:1:0:363;45:minecraft:shield:1:0:336"
+    assert mirror_join(mut ctx, 1u64, 1u64, "OpUser", 2u8, "sel=0") == xb_api.HOT_RET_ALLOW
+    assert mirror_join(mut ctx, 2u64, 2u64, "Peer", 0u8, peer_snap) == xb_api.HOT_RET_ALLOW
+
+    // Typed encoded stack on wire slot 36 overrides legacy fallback.
+    ctx.kv.insert(stack_key("inv", "peer", 36u64), xb_api.own_str("minecraft:diamond|3|0a"))
+
+    for alias in ["/invsee Peer", "/inv Peer", "/isee Peer", "/inventorysee Peer"] {
+        assert mirror_cmd(mut ctx, 3u64, 1u64, "OpUser", 2u8, alias) == xb_api.HOT_RET_CANCEL
+        assert ctx.reply_text.is_empty()
+        assert ctx.actions.len() == 5u64
+        assert ctx.actions[0] is .OpenEditableChestMenu { owner, target, rows, title, locked_slots, action_tag, .. }
+            && owner == "xb_invwatch"
+            && target == 1u64
+            && rows == 6u8
+            && title == "Peer's inventory"
+            && locked_slots == INV_LOCKED_MASK
+            && action_tag == MIRROR_ACTION_TAG
+        // wire 36 -> mirror 0 (typed override)
+        assert ctx.actions[1] is .SetMenuStack { owner, slot, encoded, .. }
+            && owner == "xb_invwatch" && slot == 0u8 && encoded == "minecraft:diamond|3|0a"
+        // wire 10 -> mirror 10
+        assert ctx.actions[2] is .SetMenuStack { slot, encoded, .. }
+            && slot == 10u8 && encoded == "minecraft:emerald|1|"
+        // wire 5 (helmet) -> mirror 39
+        assert ctx.actions[3] is .SetMenuStack { slot, encoded, .. }
+            && slot == 39u8 && encoded == "minecraft:diamond_helmet|1|"
+        // wire 45 (offhand) -> mirror 40
+        assert ctx.actions[4] is .SetMenuStack { slot, encoded, .. }
+            && slot == 40u8 && encoded == "minecraft:shield|1|"
+    }
+
+    // Online peer is subscribed once for live observation refreshes and cleaned up on close.
+    assert ctx.observations.players.len() == 1u64
+    let active_menu = match ctx.kv.get_view("viewer_menu:opuser") {
+        .Some(m) => xb_api.own_str(m),
+        .None => "",
+    }
+    assert !active_menu.is_empty()
+
+    ctx.prepare_event(xb_api.HOT_EVENT_CONTAINER_CLOSE, 4u64, 2u64)
+    ctx.actor_id = 1u64
+    ctx.actor_name = xb_api.own_str("OpUser")
+    ctx.menu_id = xb_api.own_str(active_menu)
+    ctx.menu_contents = xb_api.own_str("v1;0|minecraft:diamond|3|")
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+    assert ctx.kv.get_view("viewer:opuser").is_none()
+    assert ctx.kv.get_view("viewer_menu:opuser").is_none()
+    assert ctx.observations.players.is_empty()
+}
+
+test "D5-INVWATCH-01 self refusal and console refusal never open mirror or leak inventory" {
+    let ctx = mirror_test_setup()
+    assert mirror_join(mut ctx, 1u64, 1u64, "SelfStaff", 2u8, "sel=0;36:minecraft:diamond:10:0:0") == xb_api.HOT_RET_ALLOW
+
+    for alias in ["/invsee SelfStaff", "/inv selfstaff", "/isee SELFSTAFF", "/inventorysee SelfStaff"] {
+        assert mirror_cmd(mut ctx, 2u64, 1u64, "SelfStaff", 2u8, alias) == xb_api.HOT_RET_CANCEL
+        assert ctx.actions.is_empty()
+        assert ctx.reply_text.contains("cannot use")
+        assert ctx.reply_text.contains("yourself")
+        assert !ctx.reply_text.contains("diamond")
+        assert ctx.kv.get_view("viewer:selfstaff").is_none()
+    }
+
+    // Console caller refused cleanly
+    assert mirror_cmd(mut ctx, 3u64, 0u64, "", 4u8, "/invsee SelfStaff") == xb_api.HOT_RET_CANCEL
+    assert ctx.actions.is_empty()
+    assert ctx.reply_text.contains("must be a player")
+}
+
+test "D5-ACCESS-PAIR-01 exempt controls readonly viewer path and full alias schema" {
+    let ctx = mirror_test_setup()
+    assert mirror_join(mut ctx, 1u64, 1u64, "Staff", 2u8, "sel=0") == xb_api.HOT_RET_ALLOW
+    assert mirror_join(mut ctx, 2u64, 2u64, "Vip", 0u8, "sel=0;36:minecraft:stone:5:0:0") == xb_api.HOT_RET_ALLOW
+
+    // Exempt online target blocks /invsee, /invgive, /invclear, /invclone without bypass.
+    ctx.flags.insert(xb_api.own_str("exempt:inv:vip"), true)
+    assert mirror_cmd(mut ctx, 3u64, 1u64, "Staff", 2u8, "/invsee Vip") == xb_api.HOT_RET_CANCEL
+    assert ctx.actions.is_empty()
+    assert ctx.reply_text.contains("exempt from being spectated")
+
+    assert mirror_cmd(mut ctx, 4u64, 1u64, "Staff", 2u8, "/invgive Vip diamond 1") == xb_api.HOT_RET_CANCEL
+    assert ctx.actions.is_empty()
+    assert ctx.reply_text.contains("exempt from being spectated")
+
+    assert mirror_cmd(mut ctx, 5u64, 1u64, "Staff", 2u8, "/invclear Vip") == xb_api.HOT_RET_CANCEL
+    assert ctx.reply_text.contains("exempt from being spectated")
+    assert ctx.kv.get_view("inv:vip") is .Some(keep) && keep.contains("minecraft:stone:5")
+
+    assert mirror_cmd(mut ctx, 6u64, 1u64, "Staff", 2u8, "/invclone Vip Staff") == xb_api.HOT_RET_CANCEL
+    assert ctx.reply_text.contains("exempt from being spectated")
+
+    // Bypass + explicit read-only edit=false opens non-editable chest menu via viewer stack path.
+    ctx.flags.insert(xb_api.own_str("bypass:inv:staff"), true)
+    ctx.flags.insert(xb_api.own_str("edit:inv:staff"), false)
+    assert mirror_cmd(mut ctx, 7u64, 1u64, "Staff", 2u8, "/isee Vip") == xb_api.HOT_RET_CANCEL
+    assert ctx.reply_text.is_empty()
+    assert ctx.actions.len() == 2u64
+    assert ctx.actions[0] is .OpenChestMenu { target, rows, title, .. }
+        && target == 1u64 && rows == 6u8 && title == "Vip's inventory"
+    assert ctx.actions[1] is .SetMenuStack { owner, slot, encoded, .. }
+        && owner == "xb_invwatch" && slot == 0u8 && encoded == "minecraft:stone|5|"
+
+    // Read-only mirror cancels clicks.
+    let menu_id = match ctx.kv.get_view("viewer_menu:staff") {
+        .Some(m) => xb_api.own_str(m),
+        .None => "",
+    }
+    ctx.prepare_event(xb_api.HOT_EVENT_CONTAINER_CLICK, 8u64, 2u64)
+    ctx.actor_id = 1u64
+    ctx.actor_name = xb_api.own_str("Staff")
+    ctx.menu_id = xb_api.own_str(menu_id)
+    ctx.int_arg = 0i64
+    assert handle_event(mut ctx) == xb_api.HOT_RET_CANCEL
+
+    // View aliases inherit the read grant, never a write permission.
+    let .Some(schema) = ctx.command_schema() else {
+        assert false
+        return
+    }
+    let doc = std.json.Value.parse(schema) catch {
+        _ => {
+            assert false
+            return
+        },
+    }
+    assert doc.get_view("permissions").is_none()
+    let .Some(grants) = doc.get_view("command-permissions") else {
+        assert false
+        return
+    }
+    let .Some(cmds) = doc.get_view("commands") else {
+        assert false
+        return
+    }
+    for alias in [
+        "invsee", "inv", "isee", "inventorysee",
+        "endersee", "esee", "enderchestsee",
+        "invgive", "igive", "inventorygive",
+        "endergive", "egive", "enderchestgive",
+        "invclear", "iclear", "inventoryclear",
+        "enderclear", "eclear", "enderchestclear",
+        "invclone", "iclone", "inventoryclone",
+        "enderclone", "eclone", "enderchestclone",
+    ] {
+        let .Some(entry) = cmds.get_view(alias) else {
+            assert false
+            return
+        }
+        assert entry.get_view("op") is .Some(ov) && ov.as_i64() == .Some(2i64)
+        let .Some(grant) = grants.get_view(alias) else {
+            assert false
+            return
+        }
+        let ender = alias.starts_with("e")
+        if alias.ends_with("see") || alias == "inv" {
+            let node = if ender { "invseeplusplus.endersee.view" } else { "invseeplusplus.invsee.view" }
+            assert grant.get_view("node") is .Some(.Str { value }) && value == node
+            assert grant.get_view("parent") is .Some(.Str { value }) && value == "invseeplusplus.view"
+        } else {
+            let mode = if alias.ends_with("give") { "give" } else if alias.ends_with("clear") { "clear" } else { "clone" }
+            let container = if ender { "enderchest" } else { "inventory" }
+            assert grant is .Str { value } && value == "invseeplusplus.${mode}.$container"
+        }
+    }
+}
+
+test "D5-ACCESS-PAIR-01 ordinary and revoked completion prunes all aliases" {
+    let ctx = mirror_test_setup()
+    let online = ["Alice", "Peer"]
+    let seed = ["Alice", "Peer"]
+    for input in ["/invsee ", "/inv ", "/isee ", "/inventorysee ", "/endersee ", "/esee ", "/invgive "] {
+        assert mirror_tab(mut ctx, 1u64, 0u8, input, online, seed) == xb_api.HOT_RET_ALLOW
+        assert ctx.suggestions.is_empty()
+        assert mirror_tab(mut ctx, 2u64, 1u8, input, online, seed) == xb_api.HOT_RET_ALLOW
+        assert ctx.suggestions.is_empty()
+        assert mirror_tab(mut ctx, 3u64, 2u8, input, online, []) == xb_api.HOT_RET_ALLOW
+        assert ctx.suggestions.len() == 2u64
+    }
+}
+
+priv fn count_restore_actions(ctx: xb_api.HotPluginContext, target_id: u64) -> u64 {
+    let n: u64 = 0u64
+    for i in 0u64..ctx.actions.len() {
+        if ctx.actions[i] is .RestoreInventory { target, .. } && target == target_id {
+            n += 1u64
+        }
+    }
+    n
+}
+
+priv fn last_restore_snap(ctx: xb_api.HotPluginContext, target_id: u64) -> Option<str> {
+    let out: Option<str> = .None
+    for i in 0u64..ctx.actions.len() {
+        if ctx.actions[i] is .RestoreInventory { target, serialized } && target == target_id {
+            out = .Some(xb_api.own_str(serialized))
+        }
+    }
+    out
+}
+
+test "editable mirror commits v1 snapshot changes to online and offline targets while preserving readonly" {
+    let ctx = mirror_test_setup()
+    assert mirror_join(mut ctx, 1u64, 1u64, "OpUser", 2u8, "sel=0") == xb_api.HOT_RET_ALLOW
+    // Include non-mirrored slot 1 plus mirrored wire slot 36 (hotbar 0 -> mirror 0).
+    assert mirror_join(
+        mut ctx,
+        2u64,
+        2u64,
+        "Peer",
+        0u8,
+        "sel=2;1:minecraft:stick:1:0:0;36:minecraft:diamond:3:0:0",
+    ) == xb_api.HOT_RET_ALLOW
+
+    assert mirror_cmd(mut ctx, 3u64, 1u64, "OpUser", 2u8, "/isee Peer") == xb_api.HOT_RET_CANCEL
+    let menu_id = match ctx.kv.get_view("viewer_menu:opuser") {
+        .Some(m) => xb_api.own_str(m),
+        .None => "",
+    }
+    assert !menu_id.is_empty()
+
+    // Pre-click HOT_EVENT_CONTAINER_CLICK is guard-only and never commits even if snapshot differs.
+    ctx.prepare_event(xb_api.HOT_EVENT_CONTAINER_CLICK, 4u64, 2u64)
+    ctx.actor_id = 1u64
+    ctx.actor_name = xb_api.own_str("OpUser")
+    ctx.menu_id = xb_api.own_str(menu_id)
+    ctx.int_arg = 0i64
+    ctx.menu_contents = xb_api.own_str("v1;")
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+    assert count_restore_actions(ctx, 2u64) == 0u64
+
+    // Locked padding slot (41) is cancelled and never commits on click or changed event.
+    ctx.prepare_event(xb_api.HOT_EVENT_CONTAINER_CHANGED, 5u64, 2u64)
+    ctx.actor_id = 1u64
+    ctx.actor_name = xb_api.own_str("OpUser")
+    ctx.menu_id = xb_api.own_str(menu_id)
+    ctx.int_arg = 41i64
+    ctx.menu_contents = xb_api.own_str("v1;")
+    assert handle_event(mut ctx) == xb_api.HOT_RET_CANCEL
+    assert count_restore_actions(ctx, 2u64) == 0u64
+
+    // Post-mutation HOT_EVENT_CONTAINER_CHANGED with real slot/mode commits immediately to target.
+    ctx.prepare_event(xb_api.HOT_EVENT_CONTAINER_CHANGED, 6u64, 2u64)
+    ctx.actor_id = 1u64
+    ctx.actor_name = xb_api.own_str("OpUser")
+    ctx.menu_id = xb_api.own_str(menu_id)
+    ctx.int_arg = 0i64
+    ctx.click_button = 0i32
+    ctx.click_mode = 0i32
+    ctx.menu_contents = xb_api.own_str("v1;")
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+    assert count_restore_actions(ctx, 2u64) == 1u64
+    let .Some(restored_empty) = last_restore_snap(ctx, 2u64) else {
+        assert false
+        return
+    }
+    assert restored_empty.starts_with("sel=2;")
+    assert restored_empty.contains("1:minecraft:stick:1:0:0")
+    assert !restored_empty.contains("minecraft:diamond")
+
+    // Closing with a newly placed item in mirror slot 10 commits wire slot 10.
+    ctx.prepare_event(xb_api.HOT_EVENT_CONTAINER_CLOSE, 7u64, 2u64)
+    ctx.actor_id = 1u64
+    ctx.actor_name = xb_api.own_str("OpUser")
+    ctx.menu_id = xb_api.own_str(menu_id)
+    ctx.menu_contents = xb_api.own_str("v1;10|minecraft:emerald|5|")
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+    assert count_restore_actions(ctx, 2u64) == 1u64
+    let .Some(restored_emerald) = last_restore_snap(ctx, 2u64) else {
+        assert false
+        return
+    }
+    assert restored_emerald.contains("10:minecraft:emerald:5:0:0")
+    assert restored_emerald.contains("1:minecraft:stick:1:0:0")
+
+    // Read-only viewer cancels clicks and changed events and never commits on click, changed, or close.
+    ctx.flags.insert(xb_api.own_str("edit:inv:opuser"), false)
+    assert mirror_cmd(mut ctx, 8u64, 1u64, "OpUser", 2u8, "/isee Peer") == xb_api.HOT_RET_CANCEL
+    let ro_menu = match ctx.kv.get_view("viewer_menu:opuser") {
+        .Some(m) => xb_api.own_str(m),
+        .None => "",
+    }
+    ctx.prepare_event(xb_api.HOT_EVENT_CONTAINER_CHANGED, 9u64, 2u64)
+    ctx.actor_id = 1u64
+    ctx.actor_name = xb_api.own_str("OpUser")
+    ctx.menu_id = xb_api.own_str(ro_menu)
+    ctx.int_arg = 10i64
+    ctx.menu_contents = xb_api.own_str("v1;")
+    assert handle_event(mut ctx) == xb_api.HOT_RET_CANCEL
+    assert count_restore_actions(ctx, 2u64) == 0u64
+
+    ctx.prepare_event(xb_api.HOT_EVENT_CONTAINER_CLOSE, 10u64, 2u64)
+    ctx.actor_id = 1u64
+    ctx.actor_name = xb_api.own_str("OpUser")
+    ctx.menu_id = xb_api.own_str(ro_menu)
+    ctx.menu_contents = xb_api.own_str("v1;")
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+    assert count_restore_actions(ctx, 2u64) == 0u64
+    assert ctx.kv.get_view("inv:peer") is .Some(kept) && kept.contains("10:minecraft:emerald:5:0:0")
+}

@@ -1,0 +1,222 @@
+namespace xb_server
+
+// Feedback counts accepted writes (including clears), not nonempty drops.
+priv struct LootWrites {
+    count: u64,
+    first: u64,
+}
+
+priv fn loot_accept(mut w: LootWrites, offset: u64) {
+    if w.count == 0 { w.first = offset }
+    w.count += 1
+}
+
+priv fn loot_write_reply(srv: ServerState, writes: LootWrites, drops: [xb_menu.ItemStack], label: str) -> str {
+    let suffix = if label.is_empty() { "" } else { " from loot table $label" }
+    if writes.count != 1 { return "Dropped ${writes.count} items$suffix" }
+    if writes.first >= drops.len() { return "Dropped 0 [Air]$suffix" }
+    "Dropped ${drops[writes.first].count} [${s7_item_display_name(srv, drops[writes.first])}]$suffix"
+}
+
+priv fn loot_range_slot(slot: str, prefix: str, base: u64, size: u64) -> Option<u64> {
+    let suffix = slot[prefix.len()..slot.len()]
+    let i = std.num.parse_u64(suffix) catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
+    if i >= size || "$i" != suffix { return .None }
+    .Some(base + i)
+}
+
+priv fn loot_slot_id(slot: str) -> Option<u64> {
+    if slot.starts_with("container.") { return loot_range_slot(slot, "container.", 0, 54) }
+    if slot.starts_with("hotbar.") { return loot_range_slot(slot, "hotbar.", 0, 9) }
+    if slot.starts_with("inventory.") { return loot_range_slot(slot, "inventory.", 9, 27) }
+    if slot.starts_with("enderchest.") { return loot_range_slot(slot, "enderchest.", 200, 27) }
+    if slot.starts_with("mob.inventory.") { return loot_range_slot(slot, "mob.inventory.", 300, 8) }
+    if slot.starts_with("horse.") && slot != "horse.chest" { return loot_range_slot(slot, "horse.", 500, 15) }
+    if slot.starts_with("player.crafting.") { return loot_range_slot(slot, "player.crafting.", 500, 4) }
+    match slot {
+        "contents" => .Some(0),
+        "weapon" | "weapon.mainhand" => .Some(98),
+        "weapon.offhand" => .Some(99),
+        "armor.feet" => .Some(100),
+        "armor.legs" => .Some(101),
+        "armor.chest" => .Some(102),
+        "armor.head" => .Some(103),
+        "armor.body" => .Some(105),
+        "saddle" => .Some(106),
+        "horse.chest" | "player.cursor" => .Some(499),
+        _ => .None,
+    }
+}
+
+priv fn loot_drop(drops: [xb_menu.ItemStack], i: u64) -> xb_menu.ItemStack {
+    if i < drops.len() { xb_menu.clone_stack(drops[i]) } else { xb_menu.ItemStack.empty() }
+}
+
+priv fn loot_put(mut dest: xb_menu.ItemStack, move stack: xb_menu.ItemStack) -> bool {
+    if ip_stacks_equal(dest, stack) { return false }
+    dest = move stack
+    true
+}
+
+priv fn loot_fill_slots(mut slots: Vec<xb_menu.ItemStack>, start: u64, end: u64, drops: [xb_menu.ItemStack], mut writes: LootWrites) -> bool {
+    let changed = false
+    for id in start..std.num.min(end, slots.len()) {
+        let i = id - start
+        if loot_put(mut slots[id], loot_drop(drops, i)) { changed = true }
+        loot_accept(mut writes, i)
+    }
+    changed
+}
+
+// Iterate intersections with addressable slot IDs, not 0..count. Offsets
+// still include holes, and mainhand may alias an earlier hotbar write.
+priv fn loot_player_range(mut srv: ServerState, mut s: Session, start: u64, end: u64, lo: u64, hi: u64, drops: [xb_menu.ItemStack], mut writes: LootWrites) -> bool {
+    let changed = false
+    for id in std.num.max(start, lo)..std.num.min(end, hi) {
+        let i = id - start
+        let stack = loot_drop(drops, i)
+        if id >= 100 && id <= 102 && !xb_menu.is_empty(stack) {
+            let .Some(def) = equippable_of(srv, stack) else { continue }
+            let key = if id == 100 { "feet" } else if id == 101 { "legs" } else { "chest" }
+            if def.slot != key { continue }
+        }
+        if id == 499 {
+            if loot_put(mut s.inventory.cursor, move stack) { changed = true }
+        } else {
+            let idx = if id < 9 { xb_menu.SLOT_HOTBAR_START + id }
+                else if id < 36 { xb_menu.SLOT_MAIN_START + (id - 9) }
+                else if id == 98 { xb_menu.selected_slot_index(s.inventory) }
+                else if id == 99 { xb_menu.SLOT_OFFHAND }
+                else if id <= 103 { xb_menu.SLOT_ARMOR_START + (103u64 - id) }
+                else { xb_menu.SLOT_CRAFT_START + (id - 500) }
+            if loot_put(mut s.inventory.slots[idx], move stack) { changed = true }
+        }
+        loot_accept(mut writes, i)
+    }
+    changed
+}
+
+priv fn loot_replace_entities(mut srv: ServerState, ents: [i32], start: u64, end: u64, drops: [xb_menu.ItemStack]) -> LootWrites needs { xb_net.NetTransport } {
+    let writes = LootWrites { count: 0, first: 0 }
+    if end == start { return writes }
+    for eid in ents {
+        if find_conn_by_entity_id(srv, eid) is .Some(cid) {
+            let .Some(s) = srv.sessions.remove(cid) else { continue }
+            let changed = loot_player_range(mut srv, mut s, start, end, 0, 36, drops, mut writes)
+            if loot_player_range(mut srv, mut s, start, end, 98, 104, drops, mut writes) { changed = true }
+            let ender_changed = false
+            if end > 200 && start < 227 {
+                let chest = match srv.ender_chests.remove(cid) {
+                    .Some(ec) => ec,
+                    .None => xb_menu.EnderChestContainer.new(),
+                }
+                for id in std.num.max(start, 200u64)..std.num.min(end, 227u64) {
+                    let i = id - start
+                    if loot_put(mut chest.slots[id - 200], loot_drop(drops, i)) { ender_changed = true }
+                    loot_accept(mut writes, i)
+                }
+                srv.ender_chests.insert(cid, move chest)
+            }
+            if loot_player_range(mut srv, mut s, start, end, 499, 504, drops, mut writes) { changed = true }
+            if changed {
+                let _ = xb_menu.bump_state(mut s.inventory)
+                let _ = send_container_content(mut srv, s.conn_id, s.inventory)
+                sync_session_to_entity_table(mut srv, s)
+            }
+            if ender_changed && s.open_container_kind == OPEN_CONT_ENDER {
+                let _ = wi_send_open_content(mut srv, mut s)
+            }
+            srv.sessions.insert(cid, move s)
+            continue
+        }
+        let ueid = eid.cast_unsigned()
+        if menu_vehicle_meta(srv, eid) is .Some((size, _, _)) {
+            if start >= size { continue }
+            s6_cart_ensure(mut srv, eid, size)
+            let .Some(items) = srv.stage6.cart_items.remove(eid) else { continue }
+            let changed = false
+            if srv.stage8.mob_nbt_extra.remove(ueid) is .Some(extra) {
+                changed = loot_unpack(mut srv, mut extra, mut items)
+                srv.stage8.mob_nbt_extra.insert(ueid, move extra)
+            }
+            if loot_fill_slots(mut items, start, std.num.min(end, size), drops, mut writes) { changed = true }
+            if changed && menu_vehicle_chest_boat(srv, ueid) {
+                menu_vehicle_sync_chest_boat(mut srv, eid, items.view_of())
+            } else {
+                srv.stage6.cart_items.insert(eid, move items)
+                if changed { s8_veh_sync_container(mut srv, ueid) }
+            }
+            continue
+        }
+        for id in std.num.max(start, 98u64)..std.num.min(end, 107u64) {
+            let key = match id {
+                98 => "mainhand", 99 => "offhand", 100 => "feet", 101 => "legs",
+                102 => "chest", 103 => "head", 105 => "body", 106 => "saddle",
+                _ => continue,
+            }
+            let i = id - start
+            let stack = loot_drop(drops, i)
+            if s7_write_mob_equipment(mut srv, eid, key, stack) { loot_accept(mut writes, i) }
+        }
+        if start >= 308 || end <= 300 { continue }
+        let kind = srv.stage8.mobs.kind_of(ueid)
+        if !(kind is .Some(.Villager) || kind is .Some(.WanderingTrader)) { continue }
+        let inv = match srv.stage8.mob_inventory.remove(ueid) {
+            .Some(items) => items,
+            .None => Vec.new(),
+        }
+        let changed = false
+        for id in std.num.max(start, 300u64)..std.num.min(end, 308u64) {
+            let i = id - start
+            let idx = id - 300
+            let stack = loot_drop(drops, i)
+            while inv.len() <= idx { inv.push(xb_menu.ItemStack.empty()) }
+            if loot_put(mut inv[idx], move stack) { changed = true }
+            loot_accept(mut writes, i)
+        }
+        srv.stage8.mob_inventory.insert(ueid, move inv)
+        if changed { smp_sync_inventory_nbt(mut srv, ueid) }
+    }
+    writes
+}
+
+// Command-driven unpack has no opening player, luck or advancement trigger.
+priv fn loot_unpack(mut srv: ServerState, mut extra: xb_nbt.NbtCompound, mut slots: Vec<xb_menu.ItemStack>) -> bool {
+    let .Some(raw) = extra.get_str("LootTable") else { return false }
+    if raw.is_empty() { return false }
+    let table = raw.clone()
+    let seed = extra.get_long("LootTableSeed") ?? 0i64
+    let _ = extra.remove("LootTable")
+    let _ = extra.remove("LootTableSeed")
+    let registry: Option<view xb_data.ItemRegistry> = match srv.item_registry {
+        .Some(reg) => .Some(reg),
+        .None => .None,
+    }
+    let rolled: Vec<xb_menu.ItemStack> = []
+    if seed != 0 {
+        let rng = xb_loot.LootRandom.new(seed, srv.level_dat.seed)
+        xb_loot.roll_loot(srv.stage7.loot_reg, table, xb_loot.LootContext.default(), registry, mut rng, mut rolled)
+    } else {
+        xb_loot.roll_loot(srv.stage7.loot_reg, table, xb_loot.LootContext.default(), registry, mut srv.stage8.loot_rng, mut rolled)
+    }
+    let idx = 0u64
+    for st in rolled.view_of() {
+        if xb_menu.is_empty(st) { continue }
+        while idx < slots.len() && !xb_menu.is_empty(slots[idx]) { idx += 1 }
+        if idx == slots.len() { break }
+        slots[idx] = xb_menu.clone_stack(st)
+        idx += 1
+    }
+    true
+}
+
+priv fn loot_container_slots(
+    mut srv: ServerState, mut extra: xb_nbt.NbtCompound, mut slots: Vec<xb_menu.ItemStack>,
+    start: u64, end: u64, drops: [xb_menu.ItemStack], mut writes: LootWrites,
+) -> (bool, bool) {
+    if start >= slots.len() { return (false, false) }
+    if start == end { return (true, false) }
+    let unpacked = loot_unpack(mut srv, mut extra, mut slots)
+    let changed = loot_fill_slots(mut slots, start, end, drops, mut writes)
+    (true, unpacked || changed)
+}

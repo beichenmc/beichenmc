@@ -1,0 +1,992 @@
+/// Deterministic self-contained tests for tree feature sizes, maximum free
+/// height, clipping, dark oak / oak / fancy oak trunk and leaf rows, rule-based
+/// below-trunk placement, RNG across failures, and provider-backed placers.
+namespace xb_worldgen
+
+priv fn tgr_assert(cond: bool, msg: str) {
+    if !cond {
+        let _ = dbg(msg.clone())
+        assert(false)
+    }
+}
+
+priv fn tgr_flat_region(
+    biome_id: u32,
+    surface_y: i32,
+    surface_block: u32,
+    filler_block: u32,
+) -> Region3x3 {
+    let resolver = BlockStateResolver.from_fallback(move WorldgenBlocks.default_fallback())
+    let r = Region3x3.empty(0, 0, .Overworld, biome_id, move resolver)
+    for ci in 0..r.chunks.len() {
+        let sc = r.chunks[ci].sections.len()
+        for si in 0..sc {
+            let base_y = r.min_y + (si * 16).to_i32()
+            for ly in 0..16 {
+                let wy = base_y + ly.to_i32()
+                let st = if wy == r.min_y {
+                    r.resolver.blocks.bedrock
+                } else if wy < surface_y {
+                    filler_block
+                } else if wy == surface_y {
+                    surface_block
+                } else {
+                    r.resolver.blocks.air
+                }
+                if st == r.resolver.blocks.air { continue }
+                for lz in 0..16 {
+                    for lx in 0..16 {
+                        let _ = r.chunks[ci].sections[si].set_block(lx, ly, lz, st)
+                    }
+                }
+            }
+        }
+        r.chunks[ci].recompute_heightmaps()
+    }
+    r
+}
+
+priv fn tgr_dark_oak_config(mut pack: FeatureDataPack, r: Region3x3) -> TreeConfigDef {
+    let tp = pack.state_arena.push_simple(r.resolver.dark_oak_log)
+    let fp = pack.state_arena.push_simple(r.resolver.dark_oak_leaves)
+    let bp = pack.state_arena.push_simple(r.resolver.blocks.dirt)
+    TreeConfigDef {
+        trunk_provider_idx: tp,
+        foliage_provider_idx: fp,
+        below_trunk_provider_idx: bp,
+        has_root_placer: false,
+        root_provider_idx: bp,
+        trunk: TrunkPlacerDef {
+            kind: .DarkOak,
+            base_height: 6,
+            height_rand_a: 0,
+            height_rand_b: 0,
+            extra_int_a: 0,
+            extra_int_b: 0,
+            bend_chance: 0.0f32,
+        },
+        foliage: FoliagePlacerDef {
+            kind: .DarkOak,
+            radius_ip: pack.int_arena.push_const(0),
+            offset_ip: pack.int_arena.push_const(0),
+            height: 0,
+            crown_height_ip: pack.int_arena.push_const(0),
+            hanging_leaves_chance: 0.0f32,
+            corner_hole_chance: 0.0f32,
+        },
+        decorators: [],
+        ignore_vines: true,
+    }
+}
+
+test "dark oak three layers clearance uses upper_limit 1 not 2" {
+    let fb = WorldgenBlocks.default_fallback()
+    let origin = xb_math.BlockPos.new(8, 65, 8)
+    let trunk = TrunkPlacerDef {
+        kind: .DarkOak,
+        base_height: 6,
+        height_rand_a: 0,
+        height_rand_b: 0,
+        extra_int_a: 0,
+        extra_int_b: 0,
+        bend_chance: 0.0f32,
+    }
+    let fs = ft_default_feature_size_for_trunk(trunk)
+    tgr_assert(ft_feature_size_get_size_at_height(fs, 6, 0) == 0, "dark oak y=0 radius 0")
+    tgr_assert(ft_feature_size_get_size_at_height(fs, 6, 1) == 1, "dark oak y=1 radius 1")
+    tgr_assert(ft_feature_size_get_size_at_height(fs, 6, 4) == 1, "dark oak y=h-2 radius 1")
+    tgr_assert(ft_feature_size_get_size_at_height(fs, 6, 5) == 2, "dark oak y=h-1 radius 2")
+    tgr_assert(ft_feature_size_get_size_at_height(fs, 6, 7) == 2, "dark oak y=h+1 radius 2")
+
+    // Stone at (dx=2, dy=4 = h-2) must pass with upper_limit=1.
+    let r_ok = tgr_flat_region(BIOME_DARK_FOREST, 64, fb.grass_block, fb.dirt)
+    let _ = r_ok.set_block(origin.x + 2, origin.y + 4, origin.z, fb.stone)
+    tgr_assert(ft_check_tree_clearance(r_ok, origin, trunk, 6, true, false), "stone at dx=2, dy=h-2 must pass")
+
+    // Stone at (dx=1, dy=4) must fail.
+    let r_mid = tgr_flat_region(BIOME_DARK_FOREST, 64, fb.grass_block, fb.dirt)
+    let _ = r_mid.set_block(origin.x + 1, origin.y + 4, origin.z, fb.stone)
+    tgr_assert(!ft_check_tree_clearance(r_mid, origin, trunk, 6, true, false), "stone at dx=1, dy=h-2 must fail")
+
+    // Stone at (dx=2, dy=5 = h-1) must fail.
+    let r_top = tgr_flat_region(BIOME_DARK_FOREST, 64, fb.grass_block, fb.dirt)
+    let _ = r_top.set_block(origin.x + 2, origin.y + 5, origin.z, fb.stone)
+    tgr_assert(!ft_check_tree_clearance(r_top, origin, trunk, 6, true, false), "stone at dx=2, dy=h-1 must fail")
+}
+
+test "dark oak data backed minimum_size overrides fallback" {
+    let fb = WorldgenBlocks.default_fallback()
+    let r = tgr_flat_region(BIOME_DARK_FOREST, 64, fb.grass_block, fb.dirt)
+    let pack = FeatureDataPack.empty(r.resolver)
+    let origin = xb_math.BlockPos.new(8, 65, 8)
+    let _ = r.set_block(origin.x + 2, origin.y + 4, origin.z, fb.stone)
+
+    let fs_idx = pack.feature_sizes.len().to_u32()
+    pack.feature_sizes.push(FeatureSizeDef {
+        kind: .ThreeLayers,
+        limit: 1,
+        upper_limit: 2,
+        lower_size: 0,
+        middle_size: 1,
+        upper_size: 2,
+        has_min_clipped_height: false,
+        min_clipped_height: 0,
+    })
+    let cfg = tgr_dark_oak_config(mut pack, r)
+    cfg.has_minimum_size = true
+    cfg.minimum_size_idx = fs_idx
+
+    let rng = xb_rng.WorldgenRandom.new(xb_rng.RandomSource.xoroshiro(77))
+    let ctrl = xb_rng.WorldgenRandom.new(xb_rng.RandomSource.xoroshiro(77))
+    let _ = ctrl.next_int_bounded(1)
+    let _ = ctrl.next_int_bounded(1)
+    tgr_assert(!place_tree_feature_with_pack(mut r, origin, cfg, pack, mut rng), "upper_limit=2 must reject dx=2, dy=h-2")
+    tgr_assert(rng.count == ctrl.count, "rejected dark oak must match pre-clearance RNG draw count")
+}
+
+test "fancy oak clipping uses min_clipped_height and preserves failure rng" {
+    let fb = WorldgenBlocks.default_fallback()
+    let origin = xb_math.BlockPos.new(8, 65, 8)
+
+    // Case 1: obstruction at y=6 -> clipped_tree_height = 4 >= min_clipped_height(4), succeeds.
+    let r_clip = tgr_flat_region(BIOME_FOREST, 64, fb.grass_block, fb.dirt)
+    let _ = r_clip.set_block(origin.x, origin.y + 6, origin.z, fb.stone)
+    let pack = FeatureDataPack.empty(r_clip.resolver)
+    let tp = pack.state_arena.push_simple(fb.oak_log)
+    let fp = pack.state_arena.push_simple(fb.oak_leaves)
+    let bp = pack.state_arena.push_simple(fb.dirt)
+    let fs_idx = pack.feature_sizes.len().to_u32()
+    pack.feature_sizes.push(FeatureSizeDef {
+        kind: .TwoLayers,
+        limit: 0,
+        upper_limit: 0,
+        lower_size: 0,
+        middle_size: 0,
+        upper_size: 0,
+        has_min_clipped_height: true,
+        min_clipped_height: 4,
+    })
+    let cfg = TreeConfigDef {
+        trunk_provider_idx: tp,
+        foliage_provider_idx: fp,
+        below_trunk_provider_idx: bp,
+        has_root_placer: false,
+        root_provider_idx: bp,
+        trunk: TrunkPlacerDef {
+            kind: .Fancy,
+            base_height: 8,
+            height_rand_a: 0,
+            height_rand_b: 0,
+            extra_int_a: 0,
+            extra_int_b: 0,
+            bend_chance: 0.0f32,
+        },
+        foliage: FoliagePlacerDef {
+            kind: .Fancy,
+            radius_ip: pack.int_arena.push_const(2),
+            offset_ip: pack.int_arena.push_const(4),
+            height: 4,
+            crown_height_ip: pack.int_arena.push_const(0),
+            hanging_leaves_chance: 0.0f32,
+            corner_hole_chance: 0.0f32,
+        },
+        decorators: [],
+        ignore_vines: true,
+        has_minimum_size: true,
+        minimum_size_idx: fs_idx,
+    }
+    let rng_clip = xb_rng.WorldgenRandom.new(xb_rng.RandomSource.xoroshiro(101))
+    tgr_assert(place_tree_feature_with_pack(mut r_clip, origin, cfg, pack, mut rng_clip), "fancy oak clipped to 4 must succeed")
+    tgr_assert(r_clip.get_block(origin.x, origin.y, origin.z) == fb.oak_log, "clipped fancy oak base log")
+    // Clipped height 4 => h = 6 => trunk_h = floor(6 * 0.618) = 3 => logs at origin.y..=origin.y+3.
+    tgr_assert(r_clip.get_block(origin.x, origin.y + 3, origin.z) == fb.oak_log, "clipped fancy oak top log at y+3")
+    tgr_assert(r_clip.get_block(origin.x, origin.y + 6, origin.z) == fb.stone, "obstruction stone preserved")
+
+    // Case 2: obstruction at y=5 -> clipped_tree_height = 3 < 4, fails without extra RNG draws.
+    let r_fail = tgr_flat_region(BIOME_FOREST, 64, fb.grass_block, fb.dirt)
+    let _ = r_fail.set_block(origin.x, origin.y + 5, origin.z, fb.stone)
+    let rng_fail = xb_rng.WorldgenRandom.new(xb_rng.RandomSource.xoroshiro(101))
+    let ctrl = xb_rng.WorldgenRandom.new(xb_rng.RandomSource.xoroshiro(101))
+    let _ = ctrl.next_int_bounded(1)
+    let _ = ctrl.next_int_bounded(1)
+    tgr_assert(!place_tree_feature_with_pack(mut r_fail, origin, cfg, pack, mut rng_fail), "fancy oak clipped to 3 must fail")
+    tgr_assert(rng_fail.count == ctrl.count, "failed clipped fancy oak must match pre-clearance RNG draw count")
+}
+
+test "dark oak trunk skips non air non leaf slice and places exact foliage rows" {
+    let fb = WorldgenBlocks.default_fallback()
+    let r = tgr_flat_region(BIOME_DARK_FOREST, 64, fb.grass_block, fb.dirt)
+    let origin = xb_math.BlockPos.new(8, 65, 8)
+    let _ = r.set_block(origin.x, origin.y, origin.z, r.resolver.short_grass)
+
+    let pack = FeatureDataPack.empty(r.resolver)
+    let cfg = tgr_dark_oak_config(mut pack, r)
+    let rng = xb_rng.WorldgenRandom.new(xb_rng.RandomSource.xoroshiro(4242))
+    tgr_assert(place_tree_feature_with_pack(mut r, origin, cfg, pack, mut rng), "dark oak with grass at origin places")
+    // `is_air_or_leaves` is false for short_grass, so the bottom 2x2 slice is skipped.
+    tgr_assert(r.get_block(origin.x, origin.y, origin.z) == r.resolver.short_grass, "bottom slice skipped on short_grass")
+    tgr_assert(r.get_block(origin.x + 1, origin.y, origin.z) == fb.air, "bottom east slice skipped on short_grass")
+    tgr_assert(r.get_block(origin.x, origin.y + 1, origin.z) == r.resolver.dark_oak_log, "second slice log placed")
+}
+
+test "rule based soil beneath tree writes dirt instead of air" {
+    let fb = WorldgenBlocks.default_fallback()
+    let origin = xb_math.BlockPos.new(8, 65, 8)
+
+    // 1. Pack-backed rule_based provider matching not(#cannot_replace_below_tree_trunk) -> dirt.
+    let r_pack = tgr_flat_region(BIOME_FOREST, 64, fb.grass_block, fb.dirt)
+    let pack = FeatureDataPack.empty(r_pack.resolver)
+    let tag_idx = pack.tags.add_tag("minecraft:cannot_replace_below_tree_trunk", mut [fb.stone])
+    let match_tag = pack.pred_arena.push_node(.MatchingBlockTag(0, 0, 0, tag_idx))
+    let not_tag = pack.pred_arena.push_node(.Not(match_tag))
+    let dirt_prov = pack.state_arena.push_simple(fb.dirt)
+    let rb_node = pack.state_arena.push_node(.RuleBased(0u32))
+    let rb_def_idx = pack.rule_based_providers.len().to_u32()
+    pack.rule_based_providers.push(RuleBasedStateDef {
+        has_fallback: false,
+        fallback_provider_idx: 0u32,
+        rules: [RuleBasedStateRule { predicate_idx: not_tag, provider_idx: dirt_prov }],
+    })
+    pack.rule_based_provider_map.insert(rb_node, rb_def_idx)
+
+    let tp = pack.state_arena.push_simple(fb.oak_log)
+    let fp = pack.state_arena.push_simple(fb.oak_leaves)
+    let oak_cfg = TreeConfigDef {
+        trunk_provider_idx: tp,
+        foliage_provider_idx: fp,
+        below_trunk_provider_idx: rb_node,
+        has_root_placer: false,
+        root_provider_idx: dirt_prov,
+        trunk: TrunkPlacerDef {
+            kind: .Straight,
+            base_height: 4,
+            height_rand_a: 0,
+            height_rand_b: 0,
+            extra_int_a: 0,
+            extra_int_b: 0,
+            bend_chance: 0.0f32,
+        },
+        foliage: FoliagePlacerDef {
+            kind: .Blob,
+            radius_ip: pack.int_arena.push_const(2),
+            offset_ip: pack.int_arena.push_const(0),
+            height: 3,
+            crown_height_ip: pack.int_arena.push_const(0),
+            hanging_leaves_chance: 0.0f32,
+            corner_hole_chance: 0.0f32,
+        },
+        decorators: [],
+        ignore_vines: true,
+    }
+    let rng1 = xb_rng.WorldgenRandom.new(xb_rng.RandomSource.xoroshiro(19))
+    tgr_assert(place_tree_feature_with_pack(mut r_pack, origin, oak_cfg, pack, mut rng1), "oak pack placement")
+    tgr_assert(r_pack.get_block(origin.x, origin.y - 1, origin.z) == fb.dirt, "soil_beneath_tree replaces grass with dirt")
+
+    // Stone is in cannot_replace_below_tree_trunk so it must stay stone.
+    let r_stone = tgr_flat_region(BIOME_FOREST, 64, fb.stone, fb.stone)
+    let rng2 = xb_rng.WorldgenRandom.new(xb_rng.RandomSource.xoroshiro(19))
+    tgr_assert(place_tree_feature_with_pack(mut r_stone, origin, oak_cfg, pack, mut rng2), "oak on stone placement")
+    tgr_assert(r_stone.get_block(origin.x, origin.y - 1, origin.z) == fb.stone, "cannot_replace block preserved")
+
+    // 2. Legacy `place_tree_feature` with `.RuleBased(0)` must never carve air under grass.
+    let r_leg = tgr_flat_region(BIOME_FOREST, 64, fb.grass_block, fb.dirt)
+    let rng3 = xb_rng.WorldgenRandom.new(xb_rng.RandomSource.xoroshiro(19))
+    tgr_assert(place_tree_feature(mut r_leg, origin, oak_cfg, pack.int_arena, pack.state_arena, mut rng3), "legacy oak placement")
+    tgr_assert(r_leg.get_block(origin.x, origin.y - 1, origin.z) == fb.dirt, "legacy rule_based(0) must write dirt not air")
+}
+
+test "oak blob leaf rows match exact rng draw count and corners" {
+    let fb = WorldgenBlocks.default_fallback()
+    let r = tgr_flat_region(BIOME_FOREST, 64, fb.grass_block, fb.dirt)
+    let pack = FeatureDataPack.empty(r.resolver)
+    let tp = pack.state_arena.push_simple(fb.oak_log)
+    let fp = pack.state_arena.push_simple(fb.oak_leaves)
+    let bp = pack.state_arena.push_simple(fb.dirt)
+    let cfg = TreeConfigDef {
+        trunk_provider_idx: tp,
+        foliage_provider_idx: fp,
+        below_trunk_provider_idx: bp,
+        has_root_placer: false,
+        root_provider_idx: bp,
+        trunk: TrunkPlacerDef {
+            kind: .Straight,
+            base_height: 4,
+            height_rand_a: 0,
+            height_rand_b: 0,
+            extra_int_a: 0,
+            extra_int_b: 0,
+            bend_chance: 0.0f32,
+        },
+        foliage: FoliagePlacerDef {
+            kind: .Blob,
+            radius_ip: pack.int_arena.push_const(2),
+            offset_ip: pack.int_arena.push_const(0),
+            height: 3,
+            crown_height_ip: pack.int_arena.push_const(0),
+            hanging_leaves_chance: 0.0f32,
+            corner_hole_chance: 0.0f32,
+        },
+        decorators: [],
+        ignore_vines: true,
+    }
+    let origin = xb_math.BlockPos.new(8, 65, 8)
+    let rng = xb_rng.WorldgenRandom.new(xb_rng.RandomSource.xoroshiro(88))
+    let ctrl = xb_rng.WorldgenRandom.new(xb_rng.RandomSource.xoroshiro(88))
+    let _ = ctrl.next_int_bounded(1)
+    let _ = ctrl.next_int_bounded(1)
+    // 4 blob rows (yo = 0, -1, -2, -3), each calls next_int_bounded(2) on 4 corners = 16 draws.
+    for _ in 0u64..16u64 {
+        let _ = ctrl.next_int_bounded(2)
+    }
+    tgr_assert(place_tree_feature_with_pack(mut r, origin, cfg, pack, mut rng), "oak placed")
+    tgr_assert(rng.count == ctrl.count, "oak rng draw count must match exact corner draws")
+    // Top row (yo=0) always skips all 4 corners regardless of RNG draw.
+    let top_y = origin.y + 4
+    tgr_assert(r.get_block(origin.x - 1, top_y, origin.z - 1) == fb.air, "blob yo=0 NW corner skipped")
+    tgr_assert(r.get_block(origin.x + 1, top_y, origin.z + 1) == fb.air, "blob yo=0 SE corner skipped")
+    tgr_assert(r.get_block(origin.x, top_y, origin.z) == fb.oak_leaves, "blob yo=0 center leaf")
+}
+
+test "mangrove root column failure preserves trunk offset rng" {
+    let fb = WorldgenBlocks.default_fallback()
+    let r = tgr_flat_region(BIOME_PLAINS, 64, fb.grass_block, fb.dirt)
+    let origin = xb_math.BlockPos.new(8, 65, 8)
+    // Block column right at origin.y with stone so mangrove root placer rejects before place_trunk.
+    let _ = r.set_block(origin.x, origin.y, origin.z, fb.stone)
+
+    let pack = FeatureDataPack.empty(r.resolver)
+    let tp = pack.state_arena.push_simple(r.resolver.mangrove_log)
+    let fp = pack.state_arena.push_simple(r.resolver.mangrove_leaves)
+    let rp = pack.state_arena.push_simple(r.resolver.mangrove_roots)
+    let mr_idx = pack.mangrove_roots.len().to_u32()
+    let empty_bs = pack.block_sets.len().to_u32()
+    pack.block_sets.push(BlockSetDef {
+        kind: .Empty,
+        tag_idx: 0u32,
+        tag_name: "",
+        blocks_start: 0u32,
+        blocks_count: 0u32,
+    })
+    pack.mangrove_roots.push(MangroveRootPlacerDef {
+        can_grow_through_set_idx: empty_bs,
+        muddy_roots_in_set_idx: empty_bs,
+        muddy_roots_provider_idx: rp,
+        max_root_width: 8,
+        max_root_length: 15,
+        random_skew_chance: 0.2f32,
+    })
+    let cfg = TreeConfigDef {
+        trunk_provider_idx: tp,
+        foliage_provider_idx: fp,
+        below_trunk_provider_idx: rp,
+        has_root_placer: true,
+        root_provider_idx: rp,
+        trunk: TrunkPlacerDef {
+            kind: .UpwardsBranching,
+            base_height: 4,
+            height_rand_a: 1,
+            height_rand_b: 2,
+            extra_int_a: 0,
+            extra_int_b: 0,
+            bend_chance: 0.0f32,
+        },
+        foliage: FoliagePlacerDef {
+            kind: .RandomSpread,
+            radius_ip: pack.int_arena.push_const(3),
+            offset_ip: pack.int_arena.push_const(0),
+            height: 2,
+            crown_height_ip: pack.int_arena.push_const(0),
+            hanging_leaves_chance: 0.0f32,
+            corner_hole_chance: 0.0f32,
+            leaf_placement_attempts: 70,
+        },
+        decorators: [],
+        ignore_vines: true,
+        has_mangrove_root: true,
+        mangrove_root_idx: mr_idx,
+        has_trunk_offset_y: true,
+        trunk_offset_y_ip: pack.int_arena.push_uniform(1, 3),
+    }
+    let rng = xb_rng.WorldgenRandom.new(xb_rng.RandomSource.xoroshiro(333))
+    let ctrl = xb_rng.WorldgenRandom.new(xb_rng.RandomSource.xoroshiro(333))
+    let _ = ctrl.next_int_bounded(2)
+    let _ = ctrl.next_int_bounded(3)
+    let _ = ctrl.next_int_bounded(3)
+    tgr_assert(!place_tree_feature_with_pack(mut r, origin, cfg, pack, mut rng), "blocked root column must fail")
+    tgr_assert(rng.count == ctrl.count, "failed mangrove root column must match pre-clearance RNG draw count")
+}
+
+test "spruce foliage height_ip and random spread attempts are consumed" {
+    let fb = WorldgenBlocks.default_fallback()
+    let r = tgr_flat_region(BIOME_FOREST, 64, fb.grass_block, fb.dirt)
+    let pack = FeatureDataPack.empty(r.resolver)
+    let tp = pack.state_arena.push_simple(fb.spruce_log)
+    let fp = pack.state_arena.push_simple(fb.spruce_leaves)
+    let bp = pack.state_arena.push_simple(fb.dirt)
+    let th_ip = pack.int_arena.push_uniform(1, 2)
+    let cfg = TreeConfigDef {
+        trunk_provider_idx: tp,
+        foliage_provider_idx: fp,
+        below_trunk_provider_idx: bp,
+        has_root_placer: false,
+        root_provider_idx: bp,
+        trunk: TrunkPlacerDef {
+            kind: .Straight,
+            base_height: 5,
+            height_rand_a: 0,
+            height_rand_b: 0,
+            extra_int_a: 0,
+            extra_int_b: 0,
+            bend_chance: 0.0f32,
+        },
+        foliage: FoliagePlacerDef {
+            kind: .Spruce,
+            radius_ip: pack.int_arena.push_const(2),
+            offset_ip: pack.int_arena.push_const(0),
+            height: 0,
+            crown_height_ip: pack.int_arena.push_const(0),
+            hanging_leaves_chance: 0.0f32,
+            corner_hole_chance: 0.0f32,
+            has_height_ip: true,
+            height_ip: th_ip,
+        },
+        decorators: [],
+        ignore_vines: true,
+    }
+    let rng = xb_rng.WorldgenRandom.new(xb_rng.RandomSource.xoroshiro(12))
+    let ctrl = xb_rng.WorldgenRandom.new(xb_rng.RandomSource.xoroshiro(12))
+    let _ = ctrl.next_int_bounded(1)
+    let _ = ctrl.next_int_bounded(1)
+    let _ = ctrl.next_int_bounded(2)
+    let _ = ctrl.next_int_bounded(2)
+    tgr_assert(place_tree_feature_with_pack(mut r, xb_math.BlockPos.new(8, 65, 8), cfg, pack, mut rng), "spruce placed")
+    tgr_assert(rng.count == ctrl.count, "spruce must draw trunk_height_ip and initial radius")
+
+    // RandomSpread honors explicit leaf_placement_attempts (5 attempts * 6 draws = 30 draws).
+    let r_rs = tgr_flat_region(BIOME_FOREST, 64, fb.grass_block, fb.dirt)
+    let rs_cfg = TreeConfigDef {
+        trunk_provider_idx: tp,
+        foliage_provider_idx: fp,
+        below_trunk_provider_idx: bp,
+        has_root_placer: false,
+        root_provider_idx: bp,
+        trunk: TrunkPlacerDef {
+            kind: .Straight,
+            base_height: 4,
+            height_rand_a: 0,
+            height_rand_b: 0,
+            extra_int_a: 0,
+            extra_int_b: 0,
+            bend_chance: 0.0f32,
+        },
+        foliage: FoliagePlacerDef {
+            kind: .RandomSpread,
+            radius_ip: pack.int_arena.push_const(2),
+            offset_ip: pack.int_arena.push_const(0),
+            height: 2,
+            crown_height_ip: pack.int_arena.push_const(0),
+            hanging_leaves_chance: 0.0f32,
+            corner_hole_chance: 0.0f32,
+            leaf_placement_attempts: 5,
+        },
+        decorators: [],
+        ignore_vines: true,
+    }
+    let rng_rs = xb_rng.WorldgenRandom.new(xb_rng.RandomSource.xoroshiro(21))
+    let ctrl_rs = xb_rng.WorldgenRandom.new(xb_rng.RandomSource.xoroshiro(21))
+    let _ = ctrl_rs.next_int_bounded(1)
+    let _ = ctrl_rs.next_int_bounded(1)
+    for _ in 0u64..30u64 {
+        let _ = ctrl_rs.next_int_bounded(2)
+    }
+    tgr_assert(place_tree_feature_with_pack(mut r_rs, xb_math.BlockPos.new(8, 65, 8), rs_cfg, pack, mut rng_rs), "random spread placed")
+    tgr_assert(rng_rs.count == ctrl_rs.count, "random spread must consume exact leaf_placement_attempts draws")
+
+    // A zero-attempt spread leaves the stream at the first draw after trunk height.
+    rs_cfg.foliage.leaf_placement_attempts = 0
+    let rng_empty = xb_rng.WorldgenRandom.new(xb_rng.RandomSource.xoroshiro(21))
+    let ctrl_empty = xb_rng.WorldgenRandom.new(xb_rng.RandomSource.xoroshiro(21))
+    let _ = ctrl_empty.next_int_bounded(1)
+    let _ = ctrl_empty.next_int_bounded(1)
+    tgr_assert(place_tree_feature_with_pack(mut r_rs, xb_math.BlockPos.new(1, 65, 1), rs_cfg, pack, mut rng_empty), "bare trunk placed")
+    tgr_assert(r_rs.get_block(1, 68, 1) == fb.spruce_log, "bare trunk reaches its sampled height")
+    tgr_assert(rng_empty.next_int_bounded(65536) == ctrl_empty.next_int_bounded(65536) && rng_empty.count == ctrl_empty.count, "zero attempts must not draw spread offsets")
+}
+
+test "bending negative bend_length skips extension and cherry branch_count is unclamped" {
+    let fb = WorldgenBlocks.default_fallback()
+    let origin = xb_math.BlockPos.new(8, 65, 8)
+    let r_bend = tgr_flat_region(BIOME_FOREST, 64, fb.grass_block, fb.dirt)
+    let pack = FeatureDataPack.empty(r_bend.resolver)
+    let tp = pack.state_arena.push_simple(fb.oak_log)
+    let fp = pack.state_arena.push_simple(fb.oak_leaves)
+    let bp = pack.state_arena.push_simple(fb.dirt)
+    let bend_cfg = TreeConfigDef {
+        trunk_provider_idx: tp,
+        foliage_provider_idx: fp,
+        below_trunk_provider_idx: bp,
+        has_root_placer: false,
+        root_provider_idx: bp,
+        trunk: TrunkPlacerDef {
+            kind: .Bending,
+            base_height: 4,
+            height_rand_a: 0,
+            height_rand_b: 0,
+            extra_int_a: 1,
+            extra_int_b: -1,
+            bend_chance: 0.0f32,
+            has_providers: true,
+            extra_ip_a: pack.int_arena.push_const(-1),
+        },
+        foliage: FoliagePlacerDef {
+            kind: .RandomSpread,
+            radius_ip: pack.int_arena.push_const(1),
+            offset_ip: pack.int_arena.push_const(0),
+            height: 1,
+            crown_height_ip: pack.int_arena.push_const(0),
+            hanging_leaves_chance: 0.0f32,
+            corner_hole_chance: 0.0f32,
+            leaf_placement_attempts: 0,
+        },
+        decorators: [],
+        ignore_vines: true,
+    }
+    let rng_b = xb_rng.WorldgenRandom.new(xb_rng.RandomSource.xoroshiro(42))
+    tgr_assert(place_tree_feature_with_pack(mut r_bend, origin, bend_cfg, pack, mut rng_b), "bending tree places")
+    let bend_logs: i32 = 0
+    for y in 65i32..=70i32 {
+        for z in 5i32..=11i32 {
+            for x in 5i32..=11i32 {
+                if r_bend.get_block(x, y, z) == fb.oak_log {
+                    bend_logs += 1
+                }
+            }
+        }
+    }
+    // `for _ in 0..=dir_length` runs 0 extension steps when dir_length == -1.
+    tgr_assert(bend_logs == 4, "negative bend_length must not place an extension log")
+
+    let r_ch = tgr_flat_region(BIOME_FOREST, 64, fb.grass_block, fb.dirt)
+    let cherry_cfg = TreeConfigDef {
+        trunk_provider_idx: tp,
+        foliage_provider_idx: fp,
+        below_trunk_provider_idx: bp,
+        has_root_placer: false,
+        root_provider_idx: bp,
+        trunk: TrunkPlacerDef {
+            kind: .Cherry,
+            base_height: 7,
+            height_rand_a: 0,
+            height_rand_b: 0,
+            extra_int_a: 0,
+            extra_int_b: 4,
+            bend_chance: 0.0f32,
+            has_providers: true,
+            extra_ip_a: pack.int_arena.push_const(4),
+            extra_ip_b: pack.int_arena.push_const(2),
+            extra_ip_c: pack.int_arena.push_const(-1),
+            start_offset_min: -3,
+            start_offset_max: -2,
+        },
+        foliage: FoliagePlacerDef {
+            kind: .RandomSpread,
+            radius_ip: pack.int_arena.push_const(1),
+            offset_ip: pack.int_arena.push_const(0),
+            height: 1,
+            crown_height_ip: pack.int_arena.push_const(0),
+            hanging_leaves_chance: 0.0f32,
+            corner_hole_chance: 0.0f32,
+            leaf_placement_attempts: 0,
+        },
+        decorators: [],
+        ignore_vines: true,
+    }
+    let rng_c = xb_rng.WorldgenRandom.new(xb_rng.RandomSource.xoroshiro(20260930))
+    tgr_assert(place_tree_feature_with_pack(mut r_ch, origin, cherry_cfg, pack, mut rng_c), "cherry tree places")
+    // With branch_count == 4 (unclamped), has_mid is false so trunk stops at max(3, 4) + 1 = 5.
+    tgr_assert(r_ch.get_block(origin.x, origin.y + 4, origin.z) == fb.oak_log, "cherry trunk reaches highest side branch")
+    tgr_assert(r_ch.get_block(origin.x, origin.y + 5, origin.z) == fb.air, "branch_count=4 must not emit middle trunk log")
+    tgr_assert(r_ch.get_block(origin.x, origin.y + 6, origin.z) == fb.air, "branch_count=4 must not reach tree_height")
+}
+
+test "tree foliage height preserves raw samples and write acceptance uses validTreePos only" {
+    let fb = WorldgenBlocks.default_fallback()
+    let origin = xb_math.BlockPos.new(8, 65, 8)
+    let r = tgr_flat_region(BIOME_FOREST, 64, fb.grass_block, fb.dirt)
+    let pack = FeatureDataPack.empty(r.resolver)
+    let rng = xb_rng.WorldgenRandom.new(xb_rng.RandomSource.xoroshiro(5))
+
+    let mp = FoliagePlacerDef {
+        kind: .MegaPine,
+        radius_ip: pack.int_arena.push_const(0),
+        offset_ip: pack.int_arena.push_const(0),
+        height: 0,
+        crown_height_ip: pack.int_arena.push_const(0),
+        hanging_leaves_chance: 0.0f32,
+        corner_hole_chance: 0.0f32,
+    }
+    tgr_assert(ft_tree_foliage_height(mp, 10, pack.int_arena, mut rng) == 0, "mega pine crown_height 0 must not clamp to 1")
+    let rs = FoliagePlacerDef {
+        kind: .RandomSpread,
+        radius_ip: pack.int_arena.push_const(2),
+        offset_ip: pack.int_arena.push_const(0),
+        height: -2,
+        crown_height_ip: pack.int_arena.push_const(0),
+        hanging_leaves_chance: 0.0f32,
+        corner_hole_chance: 0.0f32,
+        has_height_ip: true,
+        height_ip: pack.int_arena.push_const(-2),
+    }
+    tgr_assert(ft_tree_foliage_height(rs, 6, pack.int_arena, mut rng) == -2, "random spread height must not clamp to 0")
+    let bl = FoliagePlacerDef {
+        kind: .Blob,
+        radius_ip: pack.int_arena.push_const(2),
+        offset_ip: pack.int_arena.push_const(0),
+        height: -1,
+        crown_height_ip: pack.int_arena.push_const(0),
+        hanging_leaves_chance: 0.0f32,
+        corner_hole_chance: 0.0f32,
+    }
+    tgr_assert(ft_tree_foliage_height(bl, 6, pack.int_arena, mut rng) == -1, "blob height must not clamp to 0")
+
+    // With bedrock explicitly listed in replaceable_by_trees, write acceptance follows validTreePos only.
+    let _ = pack.tags.add_tag("minecraft:replaceable_by_trees", mut [fb.air, fb.bedrock])
+    let _ = r.set_block(origin.x, origin.y, origin.z, fb.bedrock)
+    let _ = r.set_block(origin.x, origin.y + 4, origin.z, fb.bedrock)
+    let tp = pack.state_arena.push_simple(fb.oak_log)
+    let fp = pack.state_arena.push_simple(fb.oak_leaves)
+    let bp = pack.state_arena.push_simple(fb.dirt)
+    let cfg = TreeConfigDef {
+        trunk_provider_idx: tp,
+        foliage_provider_idx: fp,
+        below_trunk_provider_idx: bp,
+        has_root_placer: false,
+        root_provider_idx: bp,
+        trunk: TrunkPlacerDef {
+            kind: .Straight,
+            base_height: 4,
+            height_rand_a: 0,
+            height_rand_b: 0,
+            extra_int_a: 0,
+            extra_int_b: 0,
+            bend_chance: 0.0f32,
+        },
+        foliage: FoliagePlacerDef {
+            kind: .Blob,
+            radius_ip: pack.int_arena.push_const(2),
+            offset_ip: pack.int_arena.push_const(0),
+            height: 3,
+            crown_height_ip: pack.int_arena.push_const(0),
+            hanging_leaves_chance: 0.0f32,
+            corner_hole_chance: 0.0f32,
+        },
+        decorators: [],
+        ignore_vines: true,
+    }
+    let rng_w = xb_rng.WorldgenRandom.new(xb_rng.RandomSource.xoroshiro(17))
+    tgr_assert(place_tree_feature_with_pack(mut r, origin, cfg, pack, mut rng_w), "tree places when validTreePos accepts")
+    tgr_assert(r.get_block(origin.x, origin.y, origin.z) == fb.oak_log, "trunk write follows validTreePos")
+    tgr_assert(r.get_block(origin.x, origin.y + 4, origin.z) == fb.oak_leaves, "leaf write follows validTreePos")
+
+    let has_blocks = provide { std.sys.SystemFs } {
+        (try { std.sys.Fs.exists(std.path.join("vanilla-data", "data/blocks.json"))? } catch { std.sys.IoError { .. } => false })
+    }
+    if has_blocks {
+        let reg = provide { std.sys.SystemFs } {
+            xb_data.BlockRegistry.load("vanilla-data") catch {
+                xb_data.DataError.Io { .. } => { assert(false); return },
+                xb_data.DataError.Malformed { .. } => { assert(false); return },
+                xb_data.DataError.MissingField { .. } => { assert(false); return },
+                xb_data.DataError.InvalidSchema { .. } => { assert(false); return },
+                xb_data.DataError.NotFound { .. } => { assert(false); return },
+            }
+        }
+        let resolver = BlockStateResolver.from_registry(reg)
+        let rr = Region3x3.empty(0, 0, .Overworld, BIOME_MANGROVE_SWAMP, move resolver)
+        let seagrass = rr.resolver.resolve("minecraft:seagrass")
+        let wl_props: Map<str, str> = Map.new()
+        wl_props.insert("waterlogged", "true")
+        let dry_props: Map<str, str> = Map.new()
+        dry_props.insert("waterlogged", "false")
+        let root_wl = rr.resolver.resolve_with_props("minecraft:mangrove_roots", wl_props)
+        let root_dry = rr.resolver.resolve_with_props("minecraft:mangrove_roots", dry_props)
+        let oak_leaf_dry = rr.resolver.resolve_with_props("minecraft:oak_leaves", dry_props)
+
+        let p2 = FeatureDataPack.empty(rr.resolver)
+        let _ = p2.tags.add_tag("minecraft:replaceable_by_trees", mut [rr.resolver.blocks.air, seagrass])
+        let _ = rr.set_block(origin.x, origin.y + 4, origin.z, seagrass)
+        let tp2 = p2.state_arena.push_simple(rr.resolver.blocks.oak_log)
+        let fp2 = p2.state_arena.push_simple(oak_leaf_dry)
+        let bp2 = p2.state_arena.push_simple(rr.resolver.blocks.dirt)
+        // Provider indices belong to their own pack. A zero-radius blob
+        // skips its top cell, leaving seagrass instead of placing a leaf.
+        let canopy = cfg.foliage
+        canopy.radius_ip = p2.int_arena.push_const(2)
+        canopy.offset_ip = p2.int_arena.push_const(0)
+        canopy.crown_height_ip = p2.int_arena.push_const(0)
+        let oak_cfg2 = TreeConfigDef {
+            trunk_provider_idx: tp2,
+            foliage_provider_idx: fp2,
+            below_trunk_provider_idx: bp2,
+            has_root_placer: false,
+            root_provider_idx: bp2,
+            trunk: cfg.trunk,
+            foliage: canopy,
+            decorators: [],
+            ignore_vines: true,
+        }
+        let rng_l = xb_rng.WorldgenRandom.new(xb_rng.RandomSource.xoroshiro(17))
+        tgr_assert(place_tree_feature_with_pack(mut rr, origin, oak_cfg2, p2, mut rng_l), "oak in seagrass places")
+        let placed_leaf = rr.get_block(origin.x, origin.y + 4, origin.z)
+        tgr_assert(rr.resolver.is_leaf_state(placed_leaf), "the canopy must replace the seagrass")
+        tgr_assert(td_leaf_with_waterlogged(rr, placed_leaf, false) != placed_leaf, "leaf replacing seagrass must be waterlogged")
+        tgr_assert(td_optional_distance_at(rr, placed_leaf) == 1, "leaf touching trunk must keep water while its distance updates")
+
+        let bs_start = p2.block_set_states.len().to_u32()
+        p2.block_set_states.push(root_dry)
+        let cgt_bs = p2.block_sets.len().to_u32()
+        p2.block_sets.push(BlockSetDef { kind: .Blocks, tag_idx: 0u32, tag_name: "", blocks_start: bs_start, blocks_count: 1u32 })
+        let empty_bs = p2.block_sets.len().to_u32()
+        p2.block_sets.push(BlockSetDef { kind: .Empty, tag_idx: 0u32, tag_name: "", blocks_start: 0u32, blocks_count: 0u32 })
+        let rp = p2.state_arena.push_simple(root_dry)
+        let mr = MangroveRootPlacerDef {
+            can_grow_through_set_idx: cgt_bs,
+            muddy_roots_in_set_idx: empty_bs,
+            muddy_roots_provider_idx: rp,
+            max_root_width: 8,
+            max_root_length: 15,
+            random_skew_chance: 0.0f32,
+        }
+        let m_cfg = TreeConfigDef {
+            trunk_provider_idx: p2.state_arena.push_simple(rr.resolver.mangrove_log),
+            foliage_provider_idx: p2.state_arena.push_simple(rr.resolver.mangrove_leaves),
+            below_trunk_provider_idx: rp,
+            has_root_placer: true,
+            root_provider_idx: rp,
+            trunk: TrunkPlacerDef {
+                kind: .UpwardsBranching,
+                base_height: 4,
+                height_rand_a: 0,
+                height_rand_b: 0,
+                extra_int_a: 0,
+                extra_int_b: 0,
+                bend_chance: 0.0f32,
+                has_can_grow_through: true,
+                can_grow_through_set_idx: cgt_bs,
+            },
+            foliage: FoliagePlacerDef {
+                kind: .RandomSpread,
+                radius_ip: p2.int_arena.push_const(1),
+                offset_ip: p2.int_arena.push_const(0),
+                height: 1,
+                crown_height_ip: p2.int_arena.push_const(0),
+                hanging_leaves_chance: 0.0f32,
+                corner_hole_chance: 0.0f32,
+            },
+            decorators: [],
+            ignore_vines: true,
+        }
+        let m_origin = xb_math.BlockPos.new(24, 66, 24)
+        let east = xb_math.BlockPos.new(25, 66, 24)
+        // Block every cardinal simulation step with stone so only the 4 start_pos cells are placed.
+        let stone = rr.resolver.blocks.stone
+        for h in 0i32..4i32 {
+            let (dx, dz) = td_dir_step_xz(h)
+            let _ = rr.set_block(m_origin.x + dx, m_origin.y - 1, m_origin.z + dz, stone)
+            let _ = rr.set_block(m_origin.x + dx * 2, m_origin.y, m_origin.z + dz * 2, stone)
+        }
+        let _ = rr.set_block(east.x, east.y, east.z, root_wl)
+        let roots_out: Vec<xb_math.BlockPos> = []
+        let tag_ids = ft_tree_tag_ids_from_pack(p2.tags, m_cfg.trunk)
+        let rng_m = xb_rng.WorldgenRandom.new(xb_rng.RandomSource.xoroshiro(12345))
+        tgr_assert(ft_place_mangrove_roots_exact(mut rr, m_origin, m_origin, m_cfg, mr, p2.state_arena, p2.block_sets, p2.block_set_states, p2.tags, tag_ids, mut rng_m, mut roots_out), "mangrove roots place")
+        tgr_assert(rr.get_block(east.x, east.y, east.z) == root_wl, "mangrove root replacing waterlogged root stays waterlogged")
+    }
+}
+
+test "fallen tree runs stump then log decorators with exact draw order" {
+    let fb = WorldgenBlocks.default_fallback()
+    let r = tgr_flat_region(BIOME_FOREST, 64, fb.grass_block, fb.dirt)
+    let pack = FeatureDataPack.empty(r.resolver)
+    let tp = pack.state_arena.push_simple(fb.oak_log)
+    let len_ip = pack.int_arena.push_const(6)
+    let stump_prov = pack.state_arena.push_simple(r.resolver.podzol)
+    let log_prov = pack.state_arena.push_simple(r.resolver.moss_block)
+    let stump_decs: Vec<TreeDecoratorDef> = [TreeDecoratorDef {
+        kind: .AttachedToLogs,
+        probability: 1.0f32,
+        provider_idx: stump_prov,
+        trunk_probability: 0.0f32,
+        ground_probability: 0.0f32,
+        tries: 0,
+        radius: 0,
+        height: 0,
+        exclusion_radius_xz: 0,
+        exclusion_radius_y: 0,
+        required_empty_blocks: 0,
+        dir_count: 1u8,
+        dir_packed: 1u32,
+        has_extra_fields: true,
+    }]
+    let log_decs: Vec<TreeDecoratorDef> = [TreeDecoratorDef {
+        kind: .AttachedToLogs,
+        probability: 1.0f32,
+        provider_idx: log_prov,
+        trunk_probability: 0.0f32,
+        ground_probability: 0.0f32,
+        tries: 0,
+        radius: 0,
+        height: 0,
+        exclusion_radius_xz: 0,
+        exclusion_radius_y: 0,
+        required_empty_blocks: 0,
+        dir_count: 1u8,
+        dir_packed: 1u32,
+        has_extra_fields: true,
+    }]
+    pack.fallen_tree_extras.push(FallenTreeExtraDef {
+        stump_decorators: stump_decs,
+        log_decorators: log_decs,
+    })
+    pack.fallen_tree_extra_map.insert(0u32, 0u32)
+    pack.configured.push(ConfiguredFeatureDef {
+        id: "minecraft:test_fallen_tree",
+        kind_name: "minecraft:fallen_tree",
+        kind: .FallenTree(tp, len_ip),
+    })
+    let origin = xb_math.BlockPos.new(8, 65, 8)
+    let rng = xb_rng.WorldgenRandom.new(xb_rng.RandomSource.xoroshiro(71))
+    let ctrl = xb_rng.WorldgenRandom.new(xb_rng.RandomSource.xoroshiro(71))
+    // Stump decorator: direction draw + probability float.
+    let _ = ctrl.next_int_bounded(1)
+    let _ = ctrl.next_float()
+    // Direction, start distance; constant log length draws nothing.
+    let _ = ctrl.next_int_bounded(4)
+    let _ = ctrl.next_int_bounded(2)
+    // Log decorator: shuffle 4 logs, then direction + probability per log.
+    let _ = ctrl.next_int_bounded(4)
+    let _ = ctrl.next_int_bounded(3)
+    let _ = ctrl.next_int_bounded(2)
+    for _ in 0u64..4u64 {
+        let _ = ctrl.next_int_bounded(1)
+        let _ = ctrl.next_float()
+    }
+    tgr_assert(execute_configured_feature(pack, 0u32, mut r, origin, mut rng, 0i64, 0i32), "fallen tree places")
+    let logs_found: i32 = 0
+    let moss_found: i32 = 0
+    for z in 0i32..16i32 {
+        for x in 0i32..16i32 {
+            if r.get_block(x, 65, z) == fb.oak_log { logs_found += 1 }
+            if r.get_block(x, 66, z) == r.resolver.moss_block { moss_found += 1 }
+        }
+    }
+    tgr_assert(r.get_block(origin.x, origin.y + 1, origin.z) == r.resolver.podzol, "stump decorator wrote above stump")
+    tgr_assert(logs_found == 5, "stump plus four fallen logs placed")
+    tgr_assert(moss_found == 4, "log decorator wrote above every fallen log")
+    tgr_assert(rng.count == ctrl.count, "fallen tree decorators consume exact rng draw order")
+    tgr_assert(rng.next_int_bounded(65536) == ctrl.next_int_bounded(65536), "fallen tree rng stream matches after decorators")
+}
+
+test "pale moss decorator executes configured pale moss patch through tree dispatch" {
+    let fb = WorldgenBlocks.default_fallback()
+    let r_a = tgr_flat_region(BIOME_FOREST, 64, fb.grass_block, fb.dirt)
+    let pack = FeatureDataPack.empty(r_a.resolver)
+    let moss_prov = pack.state_arena.push_simple(r_a.resolver.moss_block)
+    let bs_start = pack.block_set_states.len().to_u32()
+    pack.block_set_states.push(fb.grass_block)
+    let rep_set = pack.block_sets.len().to_u32()
+    pack.block_sets.push(BlockSetDef {
+        kind: .Blocks,
+        tag_idx: 0u32,
+        tag_name: "",
+        blocks_start: bs_start,
+        blocks_count: 1u32,
+    })
+    let patch_cfg = VegetationPatchConfigDef {
+        waterlogged: false,
+        is_ceiling: false,
+        depth_ip: pack.int_arena.push_const(1),
+        vertical_range: 5,
+        xz_radius_ip: pack.int_arena.push_const(1),
+        ground_provider_idx: moss_prov,
+        vegetation_placed_idx: 0u32,
+        vegetation_chance: 0.0f32,
+        replaceable_tag_idx: 0u32,
+        has_replaceable_tag: false,
+        extra_bottom_block_chance: 0.0f32,
+        extra_edge_column_chance: 0.0f32,
+        has_replaceable_set: true,
+        replaceable_set_idx: rep_set,
+    }
+    pack.configured.push(ConfiguredFeatureDef {
+        id: "minecraft:pale_moss_patch",
+        kind_name: "minecraft:vegetation_patch",
+        kind: .VegetationPatch(patch_cfg),
+    })
+    pack.configured_id_to_idx.insert("minecraft:pale_moss_patch", 0u32)
+    let tp = pack.state_arena.push_simple(fb.oak_log)
+    let fp = pack.state_arena.push_simple(fb.oak_leaves)
+    let bp = pack.state_arena.push_simple(fb.dirt)
+    let decs: Vec<TreeDecoratorDef> = [TreeDecoratorDef {
+        kind: .PaleMoss,
+        probability: 0.0f32,
+        provider_idx: 0u32,
+        trunk_probability: 0.0f32,
+        ground_probability: 1.0f32,
+        tries: 0,
+        radius: 0,
+        height: 0,
+        exclusion_radius_xz: 0,
+        exclusion_radius_y: 0,
+        required_empty_blocks: 0,
+        dir_count: 0u8,
+        dir_packed: 0u32,
+        has_extra_fields: true,
+    }]
+    let tree_cfg = TreeConfigDef {
+        trunk_provider_idx: tp,
+        foliage_provider_idx: fp,
+        below_trunk_provider_idx: bp,
+        has_root_placer: false,
+        root_provider_idx: bp,
+        trunk: TrunkPlacerDef {
+            kind: .Straight,
+            base_height: 2,
+            height_rand_a: 0,
+            height_rand_b: 0,
+            extra_int_a: 0,
+            extra_int_b: 0,
+            bend_chance: 0.0f32,
+        },
+        foliage: FoliagePlacerDef {
+            kind: .Blob,
+            radius_ip: pack.int_arena.push_const(1),
+            offset_ip: pack.int_arena.push_const(0),
+            height: 0,
+            crown_height_ip: pack.int_arena.push_const(0),
+            hanging_leaves_chance: 0.0f32,
+            corner_hole_chance: 0.0f32,
+        },
+        decorators: decs,
+        ignore_vines: true,
+    }
+    pack.configured.push(ConfiguredFeatureDef {
+        id: "minecraft:test_pale_oak",
+        kind_name: "minecraft:tree",
+        kind: .Tree(tree_cfg),
+    })
+    let origin = xb_math.BlockPos.new(8, 65, 8)
+    let rng_a = xb_rng.WorldgenRandom.new(xb_rng.RandomSource.xoroshiro(501))
+    tgr_assert(execute_configured_feature(pack, 1u32, mut r_a, origin, mut rng_a, 99i64, 0i32), "pale oak tree places")
+    tgr_assert(r_a.get_block(8, 65, 8) == fb.oak_log && r_a.get_block(8, 66, 8) == fb.oak_log, "pale oak trunk preserved")
+    tgr_assert(r_a.get_block(8, 64, 9) == r_a.resolver.moss_block, "pale moss patch replaces grass beside trunk")
+    tgr_assert(r_a.get_block(8, 64, 10) == fb.grass_block, "patch edge column skipped")
+
+    let _ = pack.configured_id_to_idx.remove("minecraft:pale_moss_patch")
+    let r_b = tgr_flat_region(BIOME_FOREST, 64, fb.grass_block, fb.dirt)
+    let rng_b = xb_rng.WorldgenRandom.new(xb_rng.RandomSource.xoroshiro(501))
+    tgr_assert(execute_configured_feature(pack, 1u32, mut r_b, origin, mut rng_b, 99i64, 0i32), "tree without patch still places")
+    tgr_assert(r_b.get_block(8, 64, 9) == fb.grass_block, "no pale moss patch without configured id")
+    tgr_assert(rng_a.count == rng_b.count, "pale moss patch preserves tree rng draw count")
+    tgr_assert(rng_a.next_int_bounded(65536) == rng_b.next_int_bounded(65536), "pale moss rng stream matches tree without patch")
+}

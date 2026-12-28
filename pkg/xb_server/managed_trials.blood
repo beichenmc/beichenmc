@@ -1,0 +1,675 @@
+/// Dimension-isolated trial spawner and vault registries, chunk-scan tracking,
+/// lifecycle pruning, and per-dimension tick orchestration.
+///
+/// Overworld (`dim == 0u8`) keeps using `Stage10State.trial_spawners`,
+/// `Stage10State.vaults`, and `Stage10State.scanned_chunks` so existing Overworld
+/// codecs, RCON status helpers, and zero-allocation idle ticks remain untouched.
+/// Non-Overworld dimensions (`1u8` Nether, `2u8` End, `3u8..=254u8` managed worlds)
+/// keep independent per-dimension maps keyed by `(dim, pos.pack_long())`.
+namespace xb_server
+
+/// Classifies `state_id`: `0u8` = other, `1u8` = `minecraft:trial_spawner`, `2u8` = `minecraft:vault`.
+priv fn s10_state_block_kind(srv: ServerState, state_id: u32) -> u8 {
+    if state_id == 0u32 {
+        return 0u8
+    }
+    let trial_bid = srv.stage10.trial_spawner_block_id
+    let vault_bid = srv.stage10.vault_block_id
+    if trial_bid.is_none() && vault_bid.is_none() {
+        if srv.block_registry.is_some() {
+            return 0u8
+        }
+        if s6_state_name_is(srv, state_id, "minecraft:trial_spawner") {
+            return 1u8
+        }
+        if s6_state_name_is(srv, state_id, "minecraft:vault") {
+            return 2u8
+        }
+        return 0u8
+    }
+    if s10_state_block_id(srv, state_id) is .Some(bid) {
+        if trial_bid is .Some(t) && t == bid {
+            return 1u8
+        }
+        if vault_bid is .Some(v) && v == bid {
+            return 2u8
+        }
+    }
+    0u8
+}
+
+priv fn s10_has_trial_vault_in_dim(srv: ServerState, dim: u8) -> bool {
+    if dim == 0u8 {
+        return !srv.stage10.trial_spawners.is_empty() || !srv.stage10.vaults.is_empty()
+    }
+    if srv.stage10.dim_trial_spawners.get_view(dim) is .Some(m) && !m.is_empty() {
+        return true
+    }
+    if srv.stage10.dim_vaults.get_view(dim) is .Some(m) && !m.is_empty() {
+        return true
+    }
+    false
+}
+
+priv fn s10_dim_needs_scan(srv: ServerState, dim: u8, chunk_count: u64) -> bool {
+    if chunk_count == 0u64 {
+        return false
+    }
+    if srv.stage10.trial_spawner_block_id.is_none() && srv.stage10.vault_block_id.is_none() {
+        return false
+    }
+    if dim == 0u8 {
+        return srv.stage10.scanned_chunks.len() != chunk_count
+    }
+    match srv.stage10.dim_scanned_chunks.get_view(dim) {
+        .Some(sc) => sc.len() != chunk_count,
+        .None => true,
+    }
+}
+
+priv fn s10_is_chunk_scanned(srv: ServerState, dim: u8, ckey: i64) -> bool {
+    if dim == 0u8 {
+        return srv.stage10.scanned_chunks.contains(ckey)
+    }
+    match srv.stage10.dim_scanned_chunks.get_view(dim) {
+        .Some(sc) => sc.contains(ckey),
+        .None => false,
+    }
+}
+
+priv fn s10_mark_chunk_scanned(mut srv: ServerState, dim: u8, ckey: i64) {
+    if dim == 0u8 {
+        let _ = srv.stage10.scanned_chunks.insert(ckey)
+        return
+    }
+    let sc: Set<i64> = match srv.stage10.dim_scanned_chunks.remove(dim) {
+        .Some(existing) => move existing,
+        .None => Set.new(),
+    }
+    let _ = sc.insert(ckey)
+    srv.stage10.dim_scanned_chunks.insert(dim, move sc)
+}
+
+priv fn s10_unmark_chunk_scanned(mut srv: ServerState, dim: u8, ckey: i64) {
+    if dim == 0u8 {
+        let _ = srv.stage10.scanned_chunks.remove(ckey)
+        return
+    }
+    if srv.stage10.dim_scanned_chunks.remove(dim) is .Some(sc) {
+        let _ = sc.remove(ckey)
+        if !sc.is_empty() {
+            srv.stage10.dim_scanned_chunks.insert(dim, move sc)
+        }
+    }
+}
+
+priv fn s10_any_player_in_dim(srv: ServerState, dim: u8) -> bool {
+    if srv.play_conns.is_empty() {
+        return false
+    }
+    if dim == 0u8 {
+        if srv.stage10.player_dims.is_empty() {
+            return true
+        }
+        let ids = srv.play_conns.items_view()
+        for i in 0..ids.len() {
+            if s8_dim_to_u8(stage10_player_dim(srv.stage10, ids[i])) == 0u8 {
+                return true
+            }
+        }
+        return false
+    }
+    if srv.stage10.player_dims.is_empty() {
+        return false
+    }
+    let keys = srv.stage10.player_dims.keys_view()
+    for i in 0..keys.len() {
+        let cid = keys[i]
+        if srv.stage10.player_dims.lookup(cid) is .Some(d)
+            && s8_dim_to_u8(d) == dim
+            && srv.sessions.contains(cid)
+        {
+            return true
+        }
+    }
+    false
+}
+
+priv fn s10_dim_world_seed(srv: ServerState, dim: u8) -> i64 {
+    if dim >= MANAGED_SLOT_MIN && dim <= MANAGED_SLOT_MAX {
+        if srv.stage10.managed.get_view(dim) is .Some(ml) {
+            return ml.seed
+        }
+    }
+    srv.level_dat.seed
+}
+
+priv fn s10_find_trial_index(srv: ServerState, pos: xb_math.BlockPos) -> Option<u64> {
+    for i in 0..srv.stage10.trial_spawners.len() {
+        if srv.stage10.trial_spawners[i].pos == pos {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn s10_find_vault_index(srv: ServerState, pos: xb_math.BlockPos) -> Option<u64> {
+    for i in 0..srv.stage10.vaults.len() {
+        if srv.stage10.vaults[i].pos == pos {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn s10_has_vault_at(srv: ServerState, pos: xb_math.BlockPos) -> bool {
+    let dim = srv.active_dim
+    if dim == 0u8 {
+        return s10_find_vault_index(srv, pos).is_some()
+    }
+    if srv.stage10.dim_vaults.get_view(dim) is .Some(bucket) {
+        return bucket.contains(pos.pack_long())
+    }
+    false
+}
+
+priv fn s10_add_trial_at(mut srv: ServerState, pos: xb_math.BlockPos, ominous: bool) {
+    let dim = srv.active_dim
+    if dim == 0u8 {
+        if s10_find_trial_index(srv, pos) is .Some(idx) {
+            srv.stage10.trial_spawners[idx].ominous = ominous
+        } else {
+            srv.stage10.trial_spawners.push(xb_survival.TrialSpawnerState.new(pos, 2u32, ominous))
+        }
+        return
+    }
+    let pkey = pos.pack_long()
+    let bucket: Map<i64, xb_survival.TrialSpawnerState> = match srv.stage10.dim_trial_spawners.remove(dim) {
+        .Some(existing) => move existing,
+        .None => Map.new(),
+    }
+    if bucket.remove(pkey) is .Some(sp) {
+        sp.ominous = ominous
+        bucket.insert(pkey, move sp)
+    } else {
+        bucket.insert(pkey, xb_survival.TrialSpawnerState.new(pos, 2u32, ominous))
+    }
+    srv.stage10.dim_trial_spawners.insert(dim, move bucket)
+}
+
+priv fn s10_add_vault_at(mut srv: ServerState, pos: xb_math.BlockPos, ominous: bool) {
+    let dim = srv.active_dim
+    if dim == 0u8 {
+        if s10_find_vault_index(srv, pos) is .Some(idx) {
+            srv.stage10.vaults[idx].ominous = ominous
+        } else {
+            srv.stage10.vaults.push(xb_survival.VaultState.new(pos, ominous))
+            s10_vault_ensure_maps(mut srv, pos)
+        }
+        return
+    }
+    let pkey = pos.pack_long()
+    let added = false
+    let bucket: Map<i64, xb_survival.VaultState> = match srv.stage10.dim_vaults.remove(dim) {
+        .Some(existing) => move existing,
+        .None => Map.new(),
+    }
+    if bucket.remove(pkey) is .Some(v) {
+        v.ominous = ominous
+        bucket.insert(pkey, move v)
+    } else {
+        bucket.insert(pkey, xb_survival.VaultState.new(pos, ominous))
+        added = true
+    }
+    srv.stage10.dim_vaults.insert(dim, move bucket)
+    if added {
+        s10_vault_ensure_maps(mut srv, pos)
+    }
+}
+
+priv fn s10_remove_trial_data_at(mut srv: ServerState, key: S10DimKey) {
+    let _ = srv.stage10.trial_data.remove(key)
+    let _ = srv.stage10.trial_pots_normal.remove(key)
+    let _ = srv.stage10.trial_pots_ominous.remove(key)
+    let _ = srv.stage10.trial_next_spawn.remove(key)
+    let _ = srv.stage10.trial_dispensing.remove(key)
+}
+
+priv fn s10_remove_vault_data_at(mut srv: ServerState, key: S10DimKey) {
+    let _ = srv.stage10.vault_cfgs.remove(key)
+    let _ = srv.stage10.vault_servers.remove(key)
+    let _ = srv.stage10.vault_shared.remove(key)
+}
+
+priv fn s10_remove_trial_at(mut srv: ServerState, pos: xb_math.BlockPos) {
+    let dim = srv.active_dim
+    let key = S10DimKey { dim, pos: pos.pack_long() }
+    if dim == 0u8 {
+        if s10_find_trial_index(srv, pos).is_some() {
+            let old = std.mem.replace(mut srv.stage10.trial_spawners, [])
+            let kept: Vec<xb_survival.TrialSpawnerState> = Vec.with_capacity(old.len())
+            while !old.is_empty() {
+                let item_opt: Option<xb_survival.TrialSpawnerState> = try {
+                    .Some(old.pop()?)
+                } catch {
+                    NotFound { .. } => .None,
+                }
+                if item_opt is .Some(sp) {
+                    if sp.pos != pos {
+                        kept.push(move sp)
+                    }
+                } else {
+                    break
+                }
+            }
+            srv.stage10.trial_spawners = move kept
+        }
+        s10_remove_trial_data_at(mut srv, key)
+        return
+    }
+    if srv.stage10.dim_trial_spawners.remove(dim) is .Some(bucket) {
+        let _ = bucket.remove(key.pos)
+        if !bucket.is_empty() {
+            srv.stage10.dim_trial_spawners.insert(dim, move bucket)
+        }
+    }
+    s10_remove_trial_data_at(mut srv, key)
+}
+
+priv fn s10_take_vault_at(mut srv: ServerState, pos: xb_math.BlockPos) -> Option<xb_survival.VaultState> {
+    let dim = srv.active_dim
+    if dim == 0u8 {
+        if s10_find_vault_index(srv, pos).is_none() {
+            return .None
+        }
+        let old = std.mem.replace(mut srv.stage10.vaults, [])
+        let kept: Vec<xb_survival.VaultState> = Vec.with_capacity(old.len())
+        let taken: Option<xb_survival.VaultState> = .None
+        while !old.is_empty() {
+            let item_opt: Option<xb_survival.VaultState> = try {
+                .Some(old.pop()?)
+            } catch {
+                NotFound { .. } => .None,
+            }
+            if item_opt is .Some(v) {
+                if v.pos == pos && taken.is_none() {
+                    taken = .Some(move v)
+                } else {
+                    kept.push(move v)
+                }
+            } else {
+                break
+            }
+        }
+        srv.stage10.vaults = move kept
+        return taken
+    }
+    let taken: Option<xb_survival.VaultState> = .None
+    if srv.stage10.dim_vaults.remove(dim) is .Some(bucket) {
+        taken = bucket.remove(pos.pack_long())
+        if !bucket.is_empty() {
+            srv.stage10.dim_vaults.insert(dim, move bucket)
+        }
+    }
+    taken
+}
+
+priv fn s10_put_vault(mut srv: ServerState, move vault: xb_survival.VaultState) {
+    let dim = srv.active_dim
+    if dim == 0u8 {
+        srv.stage10.vaults.push(move vault)
+        return
+    }
+    let pkey = vault.pos.pack_long()
+    let bucket: Map<i64, xb_survival.VaultState> = match srv.stage10.dim_vaults.remove(dim) {
+        .Some(existing) => move existing,
+        .None => Map.new(),
+    }
+    bucket.insert(pkey, move vault)
+    srv.stage10.dim_vaults.insert(dim, move bucket)
+}
+
+priv fn s10_remove_vault_at(mut srv: ServerState, pos: xb_math.BlockPos) {
+    let dim = srv.active_dim
+    let key = S10DimKey { dim, pos: pos.pack_long() }
+    if dim == 0u8 {
+        if s10_find_vault_index(srv, pos).is_some() {
+            let old = std.mem.replace(mut srv.stage10.vaults, [])
+            let kept: Vec<xb_survival.VaultState> = Vec.with_capacity(old.len())
+            while !old.is_empty() {
+                let item_opt: Option<xb_survival.VaultState> = try {
+                    .Some(old.pop()?)
+                } catch {
+                    NotFound { .. } => .None,
+                }
+                if item_opt is .Some(v) {
+                    if v.pos != pos {
+                        kept.push(move v)
+                    }
+                } else {
+                    break
+                }
+            }
+            srv.stage10.vaults = move kept
+        }
+        s10_remove_vault_data_at(mut srv, key)
+        return
+    }
+    if srv.stage10.dim_vaults.remove(dim) is .Some(bucket) {
+        let _ = bucket.remove(key.pos)
+        if !bucket.is_empty() {
+            srv.stage10.dim_vaults.insert(dim, move bucket)
+        }
+    }
+    s10_remove_vault_data_at(mut srv, key)
+}
+
+priv fn s10_clone_vault_rewarded_uuids(srv: ServerState, dim: u8, pos: xb_math.BlockPos) -> Vec<str> {
+    let out: Vec<str> = []
+    if dim == 0u8 {
+        if s10_find_vault_index(srv, pos) is .Some(idx) {
+            let list = srv.stage10.vaults[idx].rewarded_uuids.view_of()
+            for j in 0..list.len() {
+                out.push(list[j].clone())
+            }
+        }
+        return out
+    }
+    if srv.stage10.dim_vaults.get_view(dim) is .Some(bucket) {
+        if bucket.get_view(pos.pack_long()) is .Some(v) {
+            let list = v.rewarded_uuids.view_of()
+            for j in 0..list.len() {
+                out.push(list[j].clone())
+            }
+        }
+    }
+    out
+}
+
+priv fn s10_set_vault_rewarded_uuids(mut srv: ServerState, pos: xb_math.BlockPos, rewards: [str]) {
+    let dim = srv.active_dim
+    if dim == 0u8 {
+        if s10_find_vault_index(srv, pos) is .Some(idx) {
+            srv.stage10.vaults[idx].rewarded_uuids.clear()
+            for i in 0..rewards.len() {
+                srv.stage10.vaults[idx].rewarded_uuids.push(rewards[i].clone())
+            }
+        }
+        return
+    }
+    let pkey = pos.pack_long()
+    if srv.stage10.dim_vaults.remove(dim) is .Some(bucket) {
+        if bucket.remove(pkey) is .Some(v) {
+            v.rewarded_uuids.clear()
+            for i in 0..rewards.len() {
+                v.rewarded_uuids.push(rewards[i].clone())
+            }
+            bucket.insert(pkey, move v)
+        }
+        srv.stage10.dim_vaults.insert(dim, move bucket)
+    }
+}
+
+priv fn s10_vault_update_connected_for(
+    srv: ServerState,
+    pos: xb_math.BlockPos,
+    mut shared: S10VaultShared,
+    detected: Vec<str>,
+) {
+    let dim = srv.active_dim
+    if dim == 0u8 {
+        if s10_find_vault_index(srv, pos) is .Some(idx) {
+            s10_vault_update_connected(mut shared, detected, srv.stage10.vaults[idx])
+            return
+        }
+    } else if srv.stage10.dim_vaults.get_view(dim) is .Some(bucket) {
+        if bucket.get_view(pos.pack_long()) is .Some(v) {
+            s10_vault_update_connected(mut shared, detected, v)
+            return
+        }
+    }
+    let empty = xb_survival.VaultState.new(pos, false)
+    s10_vault_update_connected(mut shared, detected, empty)
+}
+
+priv fn s10_sync_trial_vault_mutation(
+    mut srv: ServerState,
+    pos: xb_math.BlockPos,
+    old_state: u32,
+    new_state: u32,
+) {
+    let new_kind = s10_state_block_kind(srv, new_state)
+    let old_kind = s10_state_block_kind(srv, old_state)
+    if new_kind == 1u8 {
+        s10_add_trial_at(mut srv, pos, s6_prop_bool(srv, new_state, "ominous"))
+    } else if old_kind == 1u8 {
+        s10_remove_trial_at(mut srv, pos)
+    }
+    if new_kind == 2u8 {
+        s10_add_vault_at(mut srv, pos, s6_prop_bool(srv, new_state, "ominous"))
+    } else if old_kind == 2u8 {
+        s10_remove_vault_at(mut srv, pos)
+    }
+}
+
+priv fn s10_remove_trials_vaults_in_section(
+    mut srv: ServerState,
+    cpos: xb_math.ChunkPos,
+    sec_y: i32,
+) {
+    let dim = srv.active_dim
+    let drop_trials: Vec<xb_math.BlockPos> = []
+    let drop_vaults: Vec<xb_math.BlockPos> = []
+    if dim == 0u8 {
+        for i in 0..srv.stage10.trial_spawners.len() {
+            let p = srv.stage10.trial_spawners[i].pos
+            if p.chunk_pos() == cpos && (p.y >> 4) == sec_y {
+                drop_trials.push(p)
+            }
+        }
+        for i in 0..srv.stage10.vaults.len() {
+            let p = srv.stage10.vaults[i].pos
+            if p.chunk_pos() == cpos && (p.y >> 4) == sec_y {
+                drop_vaults.push(p)
+            }
+        }
+    } else {
+        if srv.stage10.dim_trial_spawners.get_view(dim) is .Some(bucket) {
+            let kv = bucket.keys_view()
+            for i in 0..kv.len() {
+                let p = xb_math.BlockPos.unpack_long(kv[i])
+                if p.chunk_pos() == cpos && (p.y >> 4) == sec_y {
+                    drop_trials.push(p)
+                }
+            }
+        }
+        if srv.stage10.dim_vaults.get_view(dim) is .Some(bucket) {
+            let kv = bucket.keys_view()
+            for i in 0..kv.len() {
+                let p = xb_math.BlockPos.unpack_long(kv[i])
+                if p.chunk_pos() == cpos && (p.y >> 4) == sec_y {
+                    drop_vaults.push(p)
+                }
+            }
+        }
+    }
+    for i in 0..drop_trials.len() {
+        s10_remove_trial_at(mut srv, drop_trials[i])
+    }
+    for i in 0..drop_vaults.len() {
+        s10_remove_vault_at(mut srv, drop_vaults[i])
+    }
+}
+
+priv fn s10_unload_dim_chunk_trials_vaults(
+    mut srv: ServerState,
+    dim: u8,
+    cpos: xb_math.ChunkPos,
+) {
+    s10_unmark_chunk_scanned(mut srv, dim, cpos.pack_long())
+    if dim == 0u8 {
+        return
+    }
+    if srv.stage10.dim_trial_spawners.remove(dim) is .Some(bucket) {
+        let drop: Vec<i64> = []
+        {
+            let kv = bucket.keys_view()
+            for i in 0..kv.len() {
+                if xb_math.BlockPos.unpack_long(kv[i]).chunk_pos() == cpos {
+                    drop.push(kv[i])
+                }
+            }
+        }
+        for i in 0..drop.len() {
+            let _ = bucket.remove(drop[i])
+        }
+        if !bucket.is_empty() {
+            srv.stage10.dim_trial_spawners.insert(dim, move bucket)
+        }
+    }
+    if srv.stage10.dim_vaults.remove(dim) is .Some(bucket) {
+        let drop: Vec<i64> = []
+        {
+            let kv = bucket.keys_view()
+            for i in 0..kv.len() {
+                if xb_math.BlockPos.unpack_long(kv[i]).chunk_pos() == cpos {
+                    drop.push(kv[i])
+                }
+            }
+        }
+        for i in 0..drop.len() {
+            let _ = bucket.remove(drop[i])
+        }
+        if !bucket.is_empty() {
+            srv.stage10.dim_vaults.insert(dim, move bucket)
+        }
+    }
+}
+
+/// Drops all trial spawner, vault, scanned-chunk, and auxiliary NBT state for `dim`.
+/// Safe to call from `managed_unload` for tombstoned custom dimension slots.
+pub fn s10_clear_dim_trials_vaults(mut srv: ServerState, dim: u8) {
+    if dim == 0u8 {
+        srv.stage10.trial_spawners.clear()
+        srv.stage10.vaults.clear()
+        srv.stage10.scanned_chunks.clear()
+    } else {
+        let _ = srv.stage10.dim_trial_spawners.remove(dim)
+        let _ = srv.stage10.dim_vaults.remove(dim)
+        let _ = srv.stage10.dim_scanned_chunks.remove(dim)
+    }
+    let keys: Vec<S10DimKey> = []
+    if !srv.stage10.trial_data.is_empty() {
+        let kv = srv.stage10.trial_data.keys_view()
+        for i in 0..kv.len() {
+            if kv[i].dim == dim { keys.push(kv[i]) }
+        }
+        for i in 0..keys.len() { let _ = srv.stage10.trial_data.remove(keys[i]) }
+        keys.clear()
+    }
+    if !srv.stage10.trial_pots_normal.is_empty() {
+        let kv = srv.stage10.trial_pots_normal.keys_view()
+        for i in 0..kv.len() {
+            if kv[i].dim == dim { keys.push(kv[i]) }
+        }
+        for i in 0..keys.len() { let _ = srv.stage10.trial_pots_normal.remove(keys[i]) }
+        keys.clear()
+    }
+    if !srv.stage10.trial_pots_ominous.is_empty() {
+        let kv = srv.stage10.trial_pots_ominous.keys_view()
+        for i in 0..kv.len() {
+            if kv[i].dim == dim { keys.push(kv[i]) }
+        }
+        for i in 0..keys.len() { let _ = srv.stage10.trial_pots_ominous.remove(keys[i]) }
+        keys.clear()
+    }
+    if !srv.stage10.trial_next_spawn.is_empty() {
+        let kv = srv.stage10.trial_next_spawn.keys_view()
+        for i in 0..kv.len() {
+            if kv[i].dim == dim { keys.push(kv[i]) }
+        }
+        for i in 0..keys.len() { let _ = srv.stage10.trial_next_spawn.remove(keys[i]) }
+        keys.clear()
+    }
+    if !srv.stage10.trial_dispensing.is_empty() {
+        let kv = srv.stage10.trial_dispensing.keys_view()
+        for i in 0..kv.len() {
+            if kv[i].dim == dim { keys.push(kv[i]) }
+        }
+        for i in 0..keys.len() { let _ = srv.stage10.trial_dispensing.remove(keys[i]) }
+        keys.clear()
+    }
+    if !srv.stage10.vault_cfgs.is_empty() {
+        let kv = srv.stage10.vault_cfgs.keys_view()
+        for i in 0..kv.len() {
+            if kv[i].dim == dim { keys.push(kv[i]) }
+        }
+        for i in 0..keys.len() { let _ = srv.stage10.vault_cfgs.remove(keys[i]) }
+        keys.clear()
+    }
+    if !srv.stage10.vault_servers.is_empty() {
+        let kv = srv.stage10.vault_servers.keys_view()
+        for i in 0..kv.len() {
+            if kv[i].dim == dim { keys.push(kv[i]) }
+        }
+        for i in 0..keys.len() { let _ = srv.stage10.vault_servers.remove(keys[i]) }
+        keys.clear()
+    }
+    if !srv.stage10.vault_shared.is_empty() {
+        let kv = srv.stage10.vault_shared.keys_view()
+        for i in 0..kv.len() {
+            if kv[i].dim == dim { keys.push(kv[i]) }
+        }
+        for i in 0..keys.len() { let _ = srv.stage10.vault_shared.remove(keys[i]) }
+        keys.clear()
+    }
+}
+
+
+
+priv fn s10_sync_detected_u32(mut dst: Vec<u32>, src: [u64]) {
+    let same = dst.len() == src.len()
+    if same {
+        for di in 0..dst.len() {
+            if dst[di] != src[di].to_u32() {
+                same = false
+                break
+            }
+        }
+    }
+    if !same {
+        dst.clear()
+        for di in 0..src.len() {
+            dst.push(src[di].to_u32())
+        }
+    }
+}
+
+/// Discovers unscanned trial spawners and vaults in `srv.active_dim`, prunes
+/// removed entries in loaded chunks, and ticks active trial spawners and vaults
+/// against the currently entered dimension world.
+pub fn step_dim_trials_and_vaults(mut srv: ServerState) needs { xb_net.NetTransport } {
+    let dim = srv.active_dim
+    let wlen = srv.world.chunks.len()
+    if s10_dim_needs_scan(srv, dim, wlen) {
+        let to_scan: Vec<i64> = []
+        {
+            let wkeys = srv.world.chunks.keys_view()
+            for i in 0..wkeys.len() {
+                let key = wkeys[i]
+                if !s10_is_chunk_scanned(srv, dim, key) {
+                    to_scan.push(key)
+                }
+            }
+        }
+        for i in 0..to_scan.len() {
+            s10_scan_chunk_blocks(mut srv, xb_math.ChunkPos.unpack_long(to_scan[i]))
+        }
+    }
+    if !s10_has_trial_vault_in_dim(srv, dim) {
+        return
+    }
+    s10_prune_loaded_structures(mut srv)
+    s10_tick_trial_spawners(mut srv)
+    s10_tick_vaults(mut srv)
+}

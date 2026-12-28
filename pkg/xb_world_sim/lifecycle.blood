@@ -538,3 +538,186 @@ pub fn ChunkTicketManager.total_tickets(mgr: ChunkTicketManager) -> u64 {
 pub fn ChunkTicketManager.flushing_count(mgr: ChunkTicketManager) -> u64 {
     mgr.flushing
 }
+
+// ---------------------------------------------------------------------------
+// Per-chunk staging load/residency receipts (general bounded coordinates)
+// ---------------------------------------------------------------------------
+
+/// Default hard upper bound on chunks accepted in a single guest staging batch.
+pub const MAX_STAGE_BATCH_CHUNKS: u64 = 64u64
+
+/// Outcome for a single chunk in an explicit staging batch.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum ChunkStageStatus {
+    Absent
+    Resident
+    Loaded
+    Error
+    DimUnloaded
+}
+
+pub fn ChunkStageStatus.code(s: ChunkStageStatus) -> i64 {
+    match s {
+        .Absent => 0i64,
+        .Resident => 1i64,
+        .Loaded => 2i64,
+        .Error => 3i64,
+        .DimUnloaded => 4i64,
+    }
+}
+
+pub fn ChunkStageStatus.label(s: ChunkStageStatus) -> str {
+    match s {
+        .Absent => "absent",
+        .Resident => "resident",
+        .Loaded => "loaded",
+        .Error => "error",
+        .DimUnloaded => "dim_unloaded",
+    }
+}
+
+pub fn ChunkStageStatus.is_resident(s: ChunkStageStatus) -> bool {
+    s == ChunkStageStatus.Resident || s == ChunkStageStatus.Loaded
+}
+
+/// Authoritative per-chunk residency or failure receipt.
+pub struct ChunkStageReceipt {
+    pub pos: xb_math.ChunkPos,
+    pub status: ChunkStageStatus,
+    pub resident: bool,
+    pub detail: str,
+}
+
+/// Aggregated receipt for a batch of staged chunks.
+pub struct ChunkStageBatchReceipt {
+    pub ticket_id: str,
+    pub world_key: str,
+    pub total: u64,
+    pub resident_count: u64,
+    pub failed_count: u64,
+    pub receipts: Vec<ChunkStageReceipt>,
+}
+
+pub fn ChunkStageBatchReceipt.new(ticket_id: str, world_key: str, capacity: u64) -> ChunkStageBatchReceipt {
+    ChunkStageBatchReceipt {
+        ticket_id: ticket_id.clone(),
+        world_key: world_key.clone(),
+        total: 0u64,
+        resident_count: 0u64,
+        failed_count: 0u64,
+        receipts: Vec.with_capacity(capacity),
+    }
+}
+
+pub fn ChunkStageBatchReceipt.record(
+    mut batch: ChunkStageBatchReceipt,
+    pos: xb_math.ChunkPos,
+    status: ChunkStageStatus,
+    detail: str,
+) {
+    let resident = status.is_resident()
+    batch.total += 1u64
+    if resident {
+        batch.resident_count += 1u64
+    } else {
+        batch.failed_count += 1u64
+    }
+    batch.receipts.push(ChunkStageReceipt { pos, status, resident, detail: detail.clone() })
+}
+
+pub fn ChunkStageBatchReceipt.all_resident(batch: ChunkStageBatchReceipt) -> bool {
+    batch.total > 0u64 && batch.failed_count == 0u64 && batch.resident_count == batch.total
+}
+
+/// Appends unique chunk coordinates forming a `(2*radius + 1) x (2*radius + 1)` square
+/// centered at `center`, bounded by `max_chunks`. Returns `false` (leaving `out`
+/// unchanged) when `radius < 0` or the required additions exceed `max_chunks`.
+pub fn push_bounded_stage_square(
+    center: xb_math.ChunkPos,
+    radius: i32,
+    max_chunks: u64,
+    mut out: Vec<xb_math.ChunkPos>,
+) -> bool {
+    if radius < 0i32 || max_chunks == 0u64 {
+        return false
+    }
+    let side = (radius.to_u64() * 2u64) + 1u64
+    if side > max_chunks {
+        return false
+    }
+    let area = side * side
+    if area > max_chunks {
+        return false
+    }
+    let added: Vec<xb_math.ChunkPos> = []
+    let dz: i32 = -radius
+    while dz <= radius {
+        let dx: i32 = -radius
+        while dx <= radius {
+            let pos = xb_math.ChunkPos.new(center.x + dx, center.z + dz)
+            if !out.contains(pos) && !added.contains(pos) {
+                if out.len() + added.len() >= max_chunks {
+                    return false
+                }
+                added.push(pos)
+            }
+            dx += 1i32
+        }
+        dz += 1i32
+    }
+    for i in 0..added.len() {
+        out.push(added[i])
+    }
+    true
+}
+
+/// Parses a semicolon-separated list of `cx,cz` chunk coordinates bounded by `max_chunks`.
+/// Deduplicates repeated coordinates while preserving order.
+pub fn parse_bounded_stage_coords(
+    spec: str,
+    max_chunks: u64,
+) -> Result<Vec<xb_math.ChunkPos>, str> {
+    if max_chunks == 0u64 {
+        return .Err("stage chunk limit must be positive")
+    }
+    let trimmed = spec.trim()
+    if trimmed.is_empty() {
+        return .Err("empty chunk coordinate list")
+    }
+    let parts = trimmed.split(";")
+    let out: Vec<xb_math.ChunkPos> = []
+    for i in 0..parts.len() {
+        let item = parts[i].trim()
+        if item.is_empty() {
+            continue
+        }
+        let pair = item.split(",")
+        if pair.len() != 2u64 {
+            return .Err("invalid chunk coordinate pair")
+        }
+        let xs = pair[0].trim()
+        let zs = pair[1].trim()
+        let cx64 = std.num.parse_i64(xs) catch {
+            _ => return .Err("invalid chunk x coordinate"),
+        }
+        let cz64 = std.num.parse_i64(zs) catch {
+            _ => return .Err("invalid chunk z coordinate"),
+        }
+        if cx64 < std.i32.MIN.to_i64() || cx64 > std.i32.MAX.to_i64()
+            || cz64 < std.i32.MIN.to_i64() || cz64 > std.i32.MAX.to_i64()
+        {
+            return .Err("chunk coordinate out of i32 range")
+        }
+        let pos = xb_math.ChunkPos.new(cx64.to_i32(), cz64.to_i32())
+        if !out.contains(pos) {
+            if out.len() >= max_chunks {
+                return .Err("chunk batch exceeds limit")
+            }
+            out.push(pos)
+        }
+    }
+    if out.is_empty() {
+        return .Err("empty chunk coordinate list")
+    }
+    .Ok(move out)
+}

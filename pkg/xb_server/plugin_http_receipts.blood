@@ -1,0 +1,775 @@
+/// Tracked outbound plugin HTTP POST correlation, single-delivery runtime KV
+/// receipts (`host.http.<request>.result`), owner generation invalidation,
+/// and bounded expiry/cleanup sharing the canonical `pending_http_posts` and
+/// `http_egress.inflight` FIFO queues.
+namespace xb_server
+
+priv const HTTP_RESULT_INVALID: i32 = xb_http_tls.POST_ERR_INVALID
+priv const HTTP_RESULT_CLOSED: i32 = xb_http_tls.POST_ERR_SHUTDOWN
+priv const HTTP_RESULT_NO_RELAY: i32 = -10i32
+priv const HTTP_RESULT_QUEUE_FULL: i32 = -11i32
+priv const HTTP_RESULT_EXPIRED: i32 = -12i32
+
+priv const HTTP_TRACKED_TIMEOUT_TICKS: u64 = 600u64
+priv const HTTP_RESULT_TTL_TICKS: u64 = 1200u64
+priv const HTTP_RESULT_RING_CAP: u64 = 64u64
+priv const HTTP_MAX_TRACKED_OWNERS: u64 = 64u64
+
+priv struct HttpOwnerState {
+    epoch: u64,
+    observed_rev: u64,
+}
+
+priv struct HttpQueuedMeta {
+    owner: str,
+    request: u64,
+    revision: u64,
+    epoch: u64,
+    enqueued_tick: u64,
+}
+
+priv struct DeliveredHttpReceipt {
+    owner: str,
+    revision: u64,
+    epoch: u64,
+    key: str,
+    delivered_tick: u64,
+}
+
+priv fn http_req_key(owner: str, request: u64) -> str {
+    "${owner.len()}:$owner:$request"
+}
+
+priv fn http_is_timed_out_span(now_tick: u64, start_tick: u64, limit: u64) -> bool {
+    now_tick > start_tick && now_tick - start_tick >= limit
+}
+
+priv fn http_remove_queued_meta(mut srv: ServerState, owner: str, request: u64) {
+    let qkey = http_req_key(owner, request)
+    let _ = srv.http_egress.queued_meta.remove(qkey)
+}
+
+priv fn http_owner_has_queued_meta(srv: ServerState, owner: str) -> bool {
+    let keys = srv.http_egress.queued_meta.keys_view()
+    for i in 0u64..keys.len() {
+        if srv.http_egress.queued_meta.get_view(keys[i]) is .Some(meta) {
+            if meta.owner == owner {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn http_owner_has_active_inflight(mut srv: ServerState, owner: str) -> bool {
+    let n = srv.http_egress.inflight.len()
+    let found = false
+    for _ in 0u64..n {
+        let .Some(item) = srv.http_egress.inflight.pop_front() else { break }
+        if item.delivery_request != 0u64 && !item.result_delivered && item.delivery_owner == owner {
+            found = true
+        }
+        srv.http_egress.inflight.push_back(move item)
+    }
+    found
+}
+
+priv fn http_has_active_request(mut srv: ServerState, owner: str, request: u64) -> bool {
+    let qkey = http_req_key(owner, request)
+    if srv.http_egress.queued_meta.contains(qkey) {
+        return true
+    }
+    let n = srv.http_egress.inflight.len()
+    let found = false
+    for _ in 0u64..n {
+        let .Some(item) = srv.http_egress.inflight.pop_front() else { break }
+        if item.delivery_request == request && !item.result_delivered && item.delivery_owner == owner {
+            found = true
+        }
+        srv.http_egress.inflight.push_back(move item)
+    }
+    found
+}
+
+priv fn http_prune_owner_if_idle(mut srv: ServerState, owner: str) {
+    if owner.is_empty() || !srv.http_egress.owners.contains(owner) {
+        return
+    }
+    if !http_owner_has_queued_meta(srv, owner) && !http_owner_has_active_inflight(mut srv, owner) {
+        let _ = srv.http_egress.owners.remove(owner)
+    }
+}
+
+priv fn http_remove_delivered_receipt_key(mut srv: ServerState, owner: str, key: str) {
+    let n = srv.http_egress.delivered_receipts.len()
+    if n == 0u64 {
+        return
+    }
+    for _ in 0u64..n {
+        let .Some(rec) = srv.http_egress.delivered_receipts.pop_front() else { break }
+        if rec.owner != owner || rec.key != key {
+            srv.http_egress.delivered_receipts.push_back(move rec)
+        }
+    }
+}
+
+priv fn http_remove_receipt_if_same_gen(
+    mut srv: ServerState,
+    owner: str,
+    revision: u64,
+    key: str,
+) {
+    if tj_lookup_plugin_rev(srv, owner) is .Some(cur_rev) {
+        if cur_rev != revision {
+            return
+        }
+        if srv.http_egress.owners.get_view(owner) is .Some(st) {
+            if st.observed_rev != revision {
+                return
+            }
+        }
+        srv.hot_plugins.remove_runtime_input(owner, key)
+    }
+}
+
+priv fn http_prune_delivered_receipts(mut srv: ServerState) {
+    let n = srv.http_egress.delivered_receipts.len()
+    if n == 0u64 {
+        return
+    }
+    let extra = if n > HTTP_RESULT_RING_CAP { n - HTTP_RESULT_RING_CAP } else { 0u64 }
+    for _ in 0u64..n {
+        let .Some(rec) = srv.http_egress.delivered_receipts.pop_front() else { break }
+        let expired = http_is_timed_out_span(srv.tick, rec.delivered_tick, HTTP_RESULT_TTL_TICKS)
+        if extra > 0u64 {
+            extra -= 1u64
+            http_remove_receipt_if_same_gen(mut srv, rec.owner, rec.revision, rec.key)
+        } else if expired {
+            http_remove_receipt_if_same_gen(mut srv, rec.owner, rec.revision, rec.key)
+        } else {
+            srv.http_egress.delivered_receipts.push_back(move rec)
+        }
+    }
+}
+
+priv fn http_record_delivered_result(
+    mut srv: ServerState,
+    owner: str,
+    request: u64,
+    revision: u64,
+    epoch: u64,
+    code: i32,
+) {
+    if owner.is_empty() || request == 0u64 {
+        return
+    }
+    let key = "host.http.$request.result"
+    let val = "$code"
+    // Keep at most one ring entry per (owner, key) so an older entry cannot expire and wipe a reused request's receipt.
+    http_remove_delivered_receipt_key(mut srv, owner, key)
+    srv.hot_plugins.set_runtime_input(owner, key, val)
+    srv.http_egress.delivered_receipts.push_back(DeliveredHttpReceipt {
+        owner: xb_api.own_str(owner),
+        revision,
+        epoch,
+        key: move key,
+        delivered_tick: srv.tick,
+    })
+    http_prune_delivered_receipts(mut srv)
+}
+
+priv fn http_owner_matches_active(
+    srv: ServerState,
+    owner: str,
+    revision: u64,
+    epoch: u64,
+) -> bool {
+    if owner.is_empty() || epoch == 0u64 {
+        return false
+    }
+    let .Some(cur_rev) = tj_lookup_plugin_rev(srv, owner) else {
+        return false
+    }
+    if cur_rev != revision {
+        return false
+    }
+    match srv.http_egress.owners.get_view(owner) {
+        .Some(st) => st.epoch == epoch && st.observed_rev == revision,
+        .None => false,
+    }
+}
+
+priv fn http_deliver_result_if_active(
+    mut srv: ServerState,
+    owner: str,
+    request: u64,
+    revision: u64,
+    epoch: u64,
+    code: i32,
+) {
+    if request == 0u64 || !http_owner_matches_active(srv, owner, revision, epoch) {
+        return
+    }
+    http_record_delivered_result(mut srv, owner, request, revision, epoch, code)
+}
+
+/// Detaches in-flight delivery attribution, drops queued metadata, clears
+/// tracked delivered receipt keys from `ctx.kv`, and removes `owner` state.
+/// Keeps every in-flight FIFO placeholder intact so relay statuses never shift.
+priv fn http_detach_owner_state(mut srv: ServerState, owner: str) {
+    if owner.is_empty() {
+        return
+    }
+    let inflight_n = srv.http_egress.inflight.len()
+    for _ in 0u64..inflight_n {
+        let .Some(item) = srv.http_egress.inflight.pop_front() else { break }
+        if item.delivery_request != 0u64 && item.delivery_owner == owner {
+            let InflightHttpPost {
+                seq,
+                host,
+                body_len,
+                delivery_owner: _,
+                delivery_request: _,
+                delivery_revision: _,
+                delivery_epoch: _,
+                enqueued_tick,
+                result_delivered: _,
+            } = item
+            srv.http_egress.inflight.push_back(InflightHttpPost {
+                seq,
+                host: move host,
+                body_len,
+                delivery_owner: "",
+                delivery_request: 0u64,
+                delivery_revision: 0u64,
+                delivery_epoch: 0u64,
+                enqueued_tick,
+                result_delivered: true,
+            })
+        } else {
+            srv.http_egress.inflight.push_back(move item)
+        }
+    }
+    let qkeys = srv.http_egress.queued_meta.keys_view()
+    let drop_qkeys: Vec<str> = []
+    for i in 0u64..qkeys.len() {
+        if srv.http_egress.queued_meta.get_view(qkeys[i]) is .Some(meta) {
+            if meta.owner == owner {
+                drop_qkeys.push(xb_api.own_str(qkeys[i]))
+            }
+        }
+    }
+    for i in 0u64..drop_qkeys.len() {
+        let _ = srv.http_egress.queued_meta.remove(drop_qkeys[i])
+    }
+    let rec_n = srv.http_egress.delivered_receipts.len()
+    for _ in 0u64..rec_n {
+        let .Some(rec) = srv.http_egress.delivered_receipts.pop_front() else { break }
+        if rec.owner == owner {
+            srv.hot_plugins.remove_runtime_input(owner, rec.key)
+        } else {
+            srv.http_egress.delivered_receipts.push_back(move rec)
+        }
+    }
+    let _ = srv.http_egress.owners.remove(owner)
+}
+
+priv fn http_reconcile_existing_owner(mut srv: ServerState, owner: str, cur_rev: u64) {
+    let stale = false
+    if srv.http_egress.owners.get_view(owner) is .Some(st) {
+        if st.observed_rev != cur_rev {
+            stale = true
+        }
+    }
+    if !stale {
+        let rec_n = srv.http_egress.delivered_receipts.len()
+        for _ in 0u64..rec_n {
+            let .Some(rec) = srv.http_egress.delivered_receipts.pop_front() else { break }
+            if rec.owner == owner && rec.revision != cur_rev {
+                stale = true
+            }
+            srv.http_egress.delivered_receipts.push_back(move rec)
+        }
+    }
+    if stale {
+        http_forget_owner(mut srv, owner)
+    }
+}
+
+priv fn http_ensure_owner(mut srv: ServerState, owner: str, cur_rev: u64) -> Option<u64> {
+    if srv.http_egress.owners.get_view(owner) is .Some(st) {
+        if st.observed_rev == cur_rev {
+            return .Some(st.epoch)
+        }
+        http_forget_owner(mut srv, owner)
+    }
+    if srv.http_egress.owners.len() >= HTTP_MAX_TRACKED_OWNERS {
+        return .None
+    }
+    let epoch = srv.http_egress.next_owner_epoch
+    srv.http_egress.next_owner_epoch += 1u64
+    srv.http_egress.owners.insert(
+        xb_api.own_str(owner),
+        HttpOwnerState {
+            epoch,
+            observed_rev: cur_rev,
+        },
+    )
+    .Some(epoch)
+}
+
+/// Detaches in-flight tracked HTTP delivery attribution, removes queued tracked
+/// jobs for `owner` from the shared FIFO queue (leaving ordinary posts intact),
+/// and clears stale delivered receipt keys on plugin reload, rollback, or unload.
+pub fn http_forget_owner(mut srv: ServerState, owner: str) {
+    if owner.is_empty() {
+        return
+    }
+    service_forget_owner(mut srv, owner)
+    svc_clear_owner_tracking(mut srv, owner)
+    let has_owner = srv.http_egress.owners.contains(owner)
+    let has_queued = !srv.http_egress.queued_meta.is_empty()
+    let has_inflight = !srv.http_egress.inflight.is_empty()
+    let has_receipts = !srv.http_egress.delivered_receipts.is_empty()
+    if !has_owner && !has_queued && !has_inflight && !has_receipts && srv.hot_plugins.pending_http_posts.is_empty() {
+        return
+    }
+    http_detach_owner_state(mut srv, owner)
+    if !srv.hot_plugins.pending_http_posts.is_empty() {
+        let queued = std.mem.replace(mut srv.hot_plugins.pending_http_posts, [])
+        let keep: Vec<xb_plugins.HostHttpRequest> = []
+        for req in move queued {
+            if req.delivery_request != 0u64 && req.delivery_owner == owner {
+                audit_blocked_http_post(mut srv, "owner_reset", req.json_body.len())
+            } else {
+                keep.push(move req)
+            }
+        }
+        srv.hot_plugins.pending_http_posts = move keep
+    }
+}
+
+priv fn http_check_queued_ready(
+    mut srv: ServerState,
+    owner: str,
+    request: u64,
+    revision: u64,
+) -> Option<(u64, u64)> {
+    let qkey = http_req_key(owner, request)
+    let (meta_rev, meta_epoch, meta_tick) = match srv.http_egress.queued_meta.get_view(qkey) {
+        .Some(meta) => (meta.revision, meta.epoch, meta.enqueued_tick),
+        .None => return .None,
+    }
+    if meta_rev != revision {
+        http_detach_owner_state(mut srv, owner)
+        return .None
+    }
+    if !http_owner_matches_active(srv, owner, meta_rev, meta_epoch) {
+        http_detach_owner_state(mut srv, owner)
+        return .None
+    }
+    .Some((meta_epoch, meta_tick))
+}
+
+priv fn http_finish_queued_failure(
+    mut srv: ServerState,
+    owner: str,
+    request: u64,
+    revision: u64,
+    epoch: u64,
+    code: i32,
+) {
+    http_remove_queued_meta(mut srv, owner, request)
+    http_deliver_result_if_active(mut srv, owner, request, revision, epoch, code)
+    http_prune_owner_if_idle(mut srv, owner)
+}
+
+priv fn http_fail_queued_req(
+    mut srv: ServerState,
+    move req: xb_plugins.HostHttpRequest,
+    reason: str,
+    code: i32,
+) {
+    match move req {
+        xb_plugins.HostHttpRequest {
+            tag: _,
+            host: _,
+            url: _,
+            redacted_url: _,
+            json_body,
+            auth_header: _,
+            has_auth: _,
+            delivery_owner,
+            delivery_request,
+            delivery_revision,
+        } => {
+            audit_blocked_http_post(mut srv, reason, json_body.len())
+            if delivery_request != 0u64 {
+                let qkey = http_req_key(delivery_owner, delivery_request)
+                if srv.http_egress.queued_meta.remove(qkey) is .Some(meta) {
+                    if meta.revision == delivery_revision {
+                        http_deliver_result_if_active(
+                            mut srv,
+                            delivery_owner,
+                            delivery_request,
+                            meta.revision,
+                            meta.epoch,
+                            code,
+                        )
+                    }
+                    http_prune_owner_if_idle(mut srv, delivery_owner)
+                }
+            }
+        },
+    }
+}
+
+priv fn http_queued_needs_sweep(srv: ServerState) -> bool {
+    let keys = srv.http_egress.queued_meta.keys_view()
+    for i in 0u64..keys.len() {
+        if srv.http_egress.queued_meta.get_view(keys[i]) is .Some(meta) {
+            if http_is_timed_out_span(srv.tick, meta.enqueued_tick, HTTP_TRACKED_TIMEOUT_TICKS) {
+                return true
+            }
+            if !http_owner_matches_active(srv, meta.owner, meta.revision, meta.epoch) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn http_expire_stale(mut srv: ServerState) {
+    let inflight_n = srv.http_egress.inflight.len()
+    let pruned_owners: Vec<str> = []
+    for _ in 0u64..inflight_n {
+        let .Some(item) = srv.http_egress.inflight.pop_front() else { break }
+        if item.delivery_request != 0u64 && !item.result_delivered {
+            let active = http_owner_matches_active(srv, item.delivery_owner, item.delivery_revision, item.delivery_epoch)
+            let timed_out = http_is_timed_out_span(srv.tick, item.enqueued_tick, HTTP_TRACKED_TIMEOUT_TICKS)
+            if !active || timed_out {
+                let InflightHttpPost {
+                    seq,
+                    host,
+                    body_len,
+                    delivery_owner,
+                    delivery_request,
+                    delivery_revision,
+                    delivery_epoch,
+                    enqueued_tick,
+                    result_delivered: _,
+                } = item
+                if active {
+                    audit_blocked_http_post(mut srv, "expired", body_len)
+                    http_deliver_result_if_active(
+                        mut srv,
+                        delivery_owner,
+                        delivery_request,
+                        delivery_revision,
+                        delivery_epoch,
+                        HTTP_RESULT_EXPIRED,
+                    )
+                }
+                pruned_owners.push(move delivery_owner)
+                // Keep the FIFO slot so subsequent relay statuses stay aligned.
+                srv.http_egress.inflight.push_back(InflightHttpPost {
+                    seq,
+                    host: move host,
+                    body_len,
+                    delivery_owner: "",
+                    delivery_request: 0u64,
+                    delivery_revision: 0u64,
+                    delivery_epoch: 0u64,
+                    enqueued_tick,
+                    result_delivered: true,
+                })
+            } else {
+                srv.http_egress.inflight.push_back(move item)
+            }
+        } else {
+            srv.http_egress.inflight.push_back(move item)
+        }
+    }
+    for i in 0u64..pruned_owners.len() {
+        http_prune_owner_if_idle(mut srv, pruned_owners[i])
+    }
+    if srv.http_egress.queued_meta.is_empty() || srv.hot_plugins.pending_http_posts.is_empty() {
+        return
+    }
+    if !http_queued_needs_sweep(srv) {
+        return
+    }
+    let queued = std.mem.replace(mut srv.hot_plugins.pending_http_posts, [])
+    let keep: Vec<xb_plugins.HostHttpRequest> = []
+    for req in move queued {
+        if req.delivery_request == 0u64 {
+            keep.push(move req)
+        } else {
+            let qkey = http_req_key(req.delivery_owner, req.delivery_request)
+            let state: u8 = match srv.http_egress.queued_meta.get_view(qkey) {
+                .Some(meta) => {
+                    if meta.revision != req.delivery_revision || !http_owner_matches_active(srv, meta.owner, meta.revision, meta.epoch) {
+                        2u8
+                    } else if http_is_timed_out_span(srv.tick, meta.enqueued_tick, HTTP_TRACKED_TIMEOUT_TICKS) {
+                        1u8
+                    } else {
+                        0u8
+                    }
+                },
+                .None => 2u8,
+            }
+            if state == 0u8 {
+                keep.push(move req)
+            } else if state == 1u8 {
+                http_fail_queued_req(mut srv, move req, "expired", HTTP_RESULT_EXPIRED)
+            } else {
+                http_fail_queued_req(mut srv, move req, "owner_reset", HTTP_RESULT_CLOSED)
+            }
+        }
+    }
+    srv.hot_plugins.pending_http_posts = move keep
+}
+
+priv fn http_fail_tracked_no_relay(mut srv: ServerState) {
+    let inflight_n = srv.http_egress.inflight.len()
+    let touched_owners: Vec<str> = []
+    for _ in 0u64..inflight_n {
+        let .Some(item) = srv.http_egress.inflight.pop_front() else { break }
+        if item.delivery_request != 0u64 && !item.result_delivered {
+            let InflightHttpPost {
+                seq,
+                host,
+                body_len,
+                delivery_owner,
+                delivery_request,
+                delivery_revision,
+                delivery_epoch,
+                enqueued_tick,
+                result_delivered: _,
+            } = item
+            audit_blocked_http_post(mut srv, "relay_unavailable", body_len)
+            http_deliver_result_if_active(
+                mut srv,
+                delivery_owner,
+                delivery_request,
+                delivery_revision,
+                delivery_epoch,
+                HTTP_RESULT_NO_RELAY,
+            )
+            touched_owners.push(move delivery_owner)
+            srv.http_egress.inflight.push_back(InflightHttpPost {
+                seq,
+                host: move host,
+                body_len,
+                delivery_owner: "",
+                delivery_request: 0u64,
+                delivery_revision: 0u64,
+                delivery_epoch: 0u64,
+                enqueued_tick,
+                result_delivered: true,
+            })
+        } else {
+            srv.http_egress.inflight.push_back(move item)
+        }
+    }
+    if !srv.hot_plugins.pending_http_posts.is_empty() {
+        let queued = std.mem.replace(mut srv.hot_plugins.pending_http_posts, [])
+        let keep: Vec<xb_plugins.HostHttpRequest> = []
+        for req in move queued {
+            if req.delivery_request != 0u64 {
+                http_fail_queued_req(mut srv, move req, "relay_unavailable", HTTP_RESULT_NO_RELAY)
+            } else {
+                keep.push(move req)
+            }
+        }
+        srv.hot_plugins.pending_http_posts = move keep
+    }
+    for i in 0u64..touched_owners.len() {
+        http_prune_owner_if_idle(mut srv, touched_owners[i])
+    }
+    http_prune_delivered_receipts(mut srv)
+}
+
+priv fn http_fail_inflight_shutdown(mut srv: ServerState) {
+    let n = srv.http_egress.inflight.len()
+    for _ in 0u64..n {
+        let .Some(item) = srv.http_egress.inflight.pop_front() else { break }
+        if item.delivery_request != 0u64 && !item.result_delivered {
+            let InflightHttpPost {
+                seq,
+                host,
+                body_len,
+                delivery_owner,
+                delivery_request,
+                delivery_revision,
+                delivery_epoch,
+                enqueued_tick,
+                result_delivered: _,
+            } = item
+            http_deliver_result_if_active(
+                mut srv,
+                delivery_owner,
+                delivery_request,
+                delivery_revision,
+                delivery_epoch,
+                HTTP_RESULT_CLOSED,
+            )
+            srv.http_egress.inflight.push_back(InflightHttpPost {
+                seq,
+                host: move host,
+                body_len,
+                delivery_owner: "",
+                delivery_request: 0u64,
+                delivery_revision: 0u64,
+                delivery_epoch: 0u64,
+                enqueued_tick,
+                result_delivered: true,
+            })
+        } else {
+            srv.http_egress.inflight.push_back(move item)
+        }
+    }
+}
+
+priv fn http_fail_queued_shutdown(
+    mut srv: ServerState,
+    owner: str,
+    request: u64,
+    revision: u64,
+) {
+    let qkey = http_req_key(owner, request)
+    if srv.http_egress.queued_meta.remove(qkey) is .Some(meta) {
+        if meta.revision == revision {
+            http_deliver_result_if_active(mut srv, owner, request, meta.revision, meta.epoch, HTTP_RESULT_CLOSED)
+        }
+    }
+}
+
+priv fn http_clear_tracking_state(mut srv: ServerState) {
+    srv.http_egress.owners = Map.new()
+    srv.http_egress.queued_meta = Map.new()
+    srv.http_egress.delivered_receipts.clear()
+}
+
+/// Validates and enqueues a tracked outbound HTTP POST onto the canonical FIFO
+/// egress queue, delivering exactly one signed decimal status code into
+/// `ctx.kv["host.http.<request>.result"]` for the originating plugin generation.
+/// Never yields success for audit-only writes or an absent live relay.
+pub fn apply_tracked_http_post(
+    mut srv: ServerState,
+    owner: str,
+    request: u64,
+    url: str,
+    json_body: str,
+    auth_header: str,
+) {
+    let body_len = json_body.len()
+    if owner.is_empty() || !xb_plugins.is_safe_plugin_name(owner) {
+        audit_blocked_http_post(mut srv, "invalid_owner", body_len)
+        return
+    }
+    let .Some(cur_rev) = tj_lookup_plugin_rev(srv, owner) else {
+        audit_blocked_http_post(mut srv, "owner_not_loaded", body_len)
+        return
+    }
+    if request == 0u64 {
+        audit_blocked_http_post(mut srv, "invalid_request_id", body_len)
+        return
+    }
+    http_prune_delivered_receipts(mut srv)
+    http_reconcile_existing_owner(mut srv, owner, cur_rev)
+    if http_has_active_request(mut srv, owner, request) {
+        audit_blocked_http_post(mut srv, "duplicate_request", body_len)
+        return
+    }
+    if !srv.config.http_live || srv.config.http_relay == 0u64 {
+        audit_blocked_http_post(mut srv, "relay_unavailable", body_len)
+        http_record_delivered_result(mut srv, owner, request, cur_rev, 0u64, HTTP_RESULT_NO_RELAY)
+        return
+    }
+    if body_len > xb_http_tls.MAX_POST_BODY_LEN {
+        audit_blocked_http_post(mut srv, "body_too_large", body_len)
+        http_record_delivered_result(mut srv, owner, request, cur_rev, 0u64, HTTP_RESULT_INVALID)
+        return
+    }
+    let val_res: Result<str, str> = match validate_live_discord_url(url) {
+        .Ok(host) => match validate_live_auth_header(auth_header) {
+            .Ok(()) => .Ok(move host),
+            .Err(reason) => .Err(reason),
+        },
+        .Err(reason) => .Err(reason),
+    }
+    let host = match val_res {
+        .Ok(h) => move h,
+        .Err(reason) => {
+            audit_blocked_http_post(mut srv, reason, body_len)
+            http_record_delivered_result(mut srv, owner, request, cur_rev, 0u64, HTTP_RESULT_INVALID)
+            return
+        },
+    }
+    if srv.hot_plugins.pending_http_posts.len() >= HTTP_EGRESS_RING_CAP {
+        srv.log_line("dropped plugin HttpPostJson tag=<redacted> url=<redacted> reason=queue_overflow")
+        push_http_audit_bounded(
+            mut srv.hot_plugins.http_egress_log,
+            HTTP_EGRESS_RING_CAP,
+            xb_plugins.HostHttpAudit {
+                tag: xb_api.own_str("<redacted>"),
+                host: xb_api.own_str(""),
+                redacted_url: xb_api.own_str("<redacted>"),
+                allowed: false,
+                reason: xb_api.own_str("queue_overflow"),
+                body_len,
+            },
+        )
+        http_record_delivered_result(mut srv, owner, request, cur_rev, 0u64, HTTP_RESULT_QUEUE_FULL)
+        return
+    }
+    let .Some(epoch) = http_ensure_owner(mut srv, owner, cur_rev) else {
+        audit_blocked_http_post(mut srv, "owner_cap", body_len)
+        http_record_delivered_result(mut srv, owner, request, cur_rev, 0u64, HTTP_RESULT_QUEUE_FULL)
+        return
+    }
+    let redacted = "https://$host/<redacted>"
+    push_http_audit_bounded(
+        mut srv.hot_plugins.http_egress_log,
+        HTTP_EGRESS_RING_CAP,
+        xb_plugins.HostHttpAudit {
+            tag: xb_api.own_str("<redacted>"),
+            host: host.clone(),
+            redacted_url: redacted.clone(),
+            allowed: true,
+            reason: xb_api.own_str("queued"),
+            body_len,
+        },
+    )
+    // Clear any prior receipt for this reused request ID so callers never observe stale completion while queued.
+    let rkey = "host.http.$request.result"
+    http_remove_delivered_receipt_key(mut srv, owner, rkey)
+    srv.hot_plugins.remove_runtime_input(owner, rkey)
+    srv.http_egress.queued_meta.insert(
+        http_req_key(owner, request),
+        HttpQueuedMeta {
+            owner: xb_api.own_str(owner),
+            request,
+            revision: cur_rev,
+            epoch,
+            enqueued_tick: srv.tick,
+        },
+    )
+    push_http_req_bounded(
+        mut srv.hot_plugins.pending_http_posts,
+        HTTP_EGRESS_RING_CAP,
+        xb_plugins.HostHttpRequest {
+            tag: xb_api.own_str("<redacted>"),
+            host: move host,
+            url: xb_api.own_str(url),
+            redacted_url: move redacted,
+            json_body: xb_api.own_str(json_body),
+            auth_header: xb_api.own_str(auth_header),
+            has_auth: !auth_header.is_empty(),
+            delivery_owner: xb_api.own_str(owner),
+            delivery_request: request,
+            delivery_revision: cur_rev,
+        },
+    )
+}

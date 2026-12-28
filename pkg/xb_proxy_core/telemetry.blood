@@ -1,0 +1,218 @@
+/// Core edge-telemetry helpers: C2S reserved-channel suppression, fixed-channel
+/// `beichen:client_meta` framing, periodic live `beichen:tcp_info` emission, and
+/// `beichen:vanish` backend report parsing.
+namespace xb_proxy_core
+
+pub const MAX_C2S_CUSTOM_PAYLOAD_BYTES: u64 = 32767
+pub const TCP_INFO_DEFAULT_CHANNEL: str = "beichen:tcp_info"
+pub const CLIENT_META_CHANNEL: str = "beichen:client_meta"
+pub const VANISH_CHANNEL: str = "beichen:vanish"
+pub const RESTART_LIMBO_CHANNEL: str = "beichen:restart_limbo"
+pub const VELOCITY_PLAYER_INFO_CHANNEL: str = "velocity:player_info"
+pub const SKINS_RESTORER_CHANNEL: str = "sr:messagechannel"
+pub const MIN_TCP_INFO_INTERVAL_MS: u64 = 50
+pub const DEFAULT_TCP_INFO_INTERVAL_MS: u64 = 250
+
+@derive(Copy, Eq, Show)
+pub enum C2sCustomPayloadAction {
+    Allow
+    Drop
+    DropSpoofedTcpInfo
+}
+
+/// Returns the effective `beichen:tcp_info` channel name. Falls back to
+/// `"beichen:tcp_info"` when `configured` is blank or accidentally set to the
+/// fixed `"beichen:client_meta"` channel so the two streams never collide.
+pub fn effective_tcp_info_channel(configured: str) -> str {
+    let trimmed = configured.trim()
+    if trimmed.is_empty() || std.text.eq_ignore_ascii_case(trimmed, CLIENT_META_CHANNEL) {
+        return TCP_INFO_DEFAULT_CHANNEL
+    }
+    trimmed.clone()
+}
+
+/// Returns true when `channel` is reserved for proxy-to-backend control or
+/// authenticated telemetry and must never be forwarded from a client.
+pub fn is_proxy_reserved_channel(channel: str, tcp_info_channel: str) -> bool {
+    let c = std.text.ascii_lower_str(channel.trim())
+    let t = std.text.ascii_lower_str(tcp_info_channel.trim())
+    if !t.is_empty() && c == t {
+        return true
+    }
+    c == TCP_INFO_DEFAULT_CHANNEL
+        || c == CLIENT_META_CHANNEL
+        || c == "bungeecord:main"
+        || c == "bungeecord"
+        || c == SKINS_RESTORER_CHANNEL
+        || c == VELOCITY_PLAYER_INFO_CHANNEL
+        || c == RESTART_LIMBO_CHANNEL
+        || c == VANISH_CHANNEL
+}
+
+/// Classifies one client-originated Configuration/Play `CustomPayload` body.
+/// Drops oversized (>32,767 B), malformed, empty-channel, and reserved frames.
+pub fn inspect_c2s_custom_payload(body: [u8], tcp_info_channel: str) -> C2sCustomPayloadAction {
+    if body.len() > MAX_C2S_CUSTOM_PAYLOAD_BYTES {
+        return .Drop
+    }
+    let .Some((ch, _)) = read_string(body, 0u64, MAX_C2S_CUSTOM_PAYLOAD_BYTES) else {
+        return .Drop
+    }
+    let trimmed = ch.trim()
+    if trimmed.is_empty() {
+        return .Drop
+    }
+    if is_proxy_reserved_channel(trimmed, tcp_info_channel) {
+        let tc = tcp_info_channel.trim()
+        if !tc.is_empty() && std.text.eq_ignore_ascii_case(trimmed, tc) {
+            return .DropSpoofedTcpInfo
+        }
+        return .Drop
+    }
+    .Allow
+}
+
+/// Encodes a complete C2S `CustomPayload` body on fixed `beichen:client_meta`
+/// using the pre-translation `client_proto`, Bedrock flag, and passthrough kind.
+/// Returns `None` when `secret` is empty (no HMAC secret configured).
+pub fn build_client_meta_packet_body(
+    client_proto: i32,
+    backend_proto: i32,
+    is_bedrock: bool,
+    secret: [u8],
+) -> Option<Vec<u8>> needs { xb_ossl.Ossl } {
+    if secret.len() == 0 {
+        return .None
+    }
+    let passthrough = client_proto == backend_proto
+    let meta = xb_proxy_addons.build_client_meta(client_proto, is_bedrock, passthrough)
+    let wire_opt = xb_proxy_addons.encode_client_meta(meta, secret)
+    let .Some(wire) = wire_opt else { return .None }
+    let body = std.bytes.Bytes.with_capacity(CLIENT_META_CHANNEL.len() + wire.len() + 8u64)
+    write_string(mut body, CLIENT_META_CHANNEL)
+    body.push_bytes(wire.view_of())
+    .Some(std.bytes.Bytes.into_vec(move body))
+}
+
+/// Emits `beichen:client_meta` once per backend leg whenever a forwarding secret
+/// is configured, including translated and `<778` clients.
+pub fn send_client_meta_if_ready(
+    state: ServerState,
+    mut c: ClientConn,
+    cfg: Config,
+    is_bedrock: bool,
+) -> bool needs { xb_ossl.Ossl } {
+    if c.telemetry_sent || cfg.secret.is_empty() || c.backend_fd <= 0 || c.backend_phase != BackendPhase.Play {
+        return false
+    }
+    let cp_opt = canon_to_raw_id(state, 2u8, false, c.backend_proto, CANON_PLAY_C2S_CUSTOM_PAYLOAD)
+    let .Some(cp_id) = cp_opt else { return false }
+    let secret = std.bytes.of_str(cfg.secret)
+    let body_opt = build_client_meta_packet_body(c.proto, c.backend_proto, is_bedrock, secret.view_of())
+    let .Some(body) = body_opt else { return false }
+    let sent = send_packet_to_backend(mut c, cp_id, body.view_of())
+    if sent {
+        c.telemetry_sent = true
+    }
+    sent
+}
+
+/// Encodes a complete C2S `CustomPayload` body for one 53-byte `TCP_INFO` sample.
+pub fn build_tcp_info_packet_body(
+    channel: str,
+    sample: xb_proxy_addons.TelemetrySample,
+    secret: [u8],
+) -> Option<Vec<u8>> needs { xb_ossl.Ossl } {
+    if secret.len() == 0 {
+        return .None
+    }
+    let ch = effective_tcp_info_channel(channel)
+    let wire_opt = xb_proxy_addons.encode_tcp_info(sample, secret)
+    let .Some(wire) = wire_opt else { return .None }
+    let body = std.bytes.Bytes.with_capacity(ch.len() + wire.len() + 8u64)
+    write_string(mut body, ch)
+    body.push_bytes(wire.view_of())
+    .Some(std.bytes.Bytes.into_vec(move body))
+}
+
+/// Samples live Linux `TCP_INFO` on `c.fd` and queues an authenticated frame to
+/// the backend if enabled, configured with a secret, and past the interval.
+/// Returns `Some(now_ms)` when a frame was queued.
+pub fn maybe_send_tcp_info(
+    mut state: ServerState,
+    mut c: ClientConn,
+    cfg: Config,
+    last_sent_ms: u64,
+    interval_ms: u64,
+    now_ms: u64,
+) -> Option<u64> needs { std.os.Libc, std.sys.Clock, xb_ossl.Ossl } {
+    if !cfg.telemetry_tcp_info_enabled || cfg.secret.is_empty() {
+        return .None
+    }
+    if c.phase != Phase.Play || c.backend_fd <= 0 || c.backend_phase != BackendPhase.Play || c.fd < 0 {
+        return .None
+    }
+    let eff_interval = if interval_ms < MIN_TCP_INFO_INTERVAL_MS {
+        MIN_TCP_INFO_INTERVAL_MS
+    } else {
+        interval_ms
+    }
+    if last_sent_ms > 0u64 && now_ms >= last_sent_ms && now_ms - last_sent_ms < eff_interval {
+        return .None
+    }
+    let cp_opt = canon_to_raw_id(state, 2u8, false, c.backend_proto, CANON_PLAY_C2S_CUSTOM_PAYLOAD)
+    let .Some(cp_id) = cp_opt else { return .None }
+    let .Some(sample) = xb_proxy_addons.sample_tcp_info(c.fd) else { return .None }
+    let secret = std.bytes.of_str(cfg.secret)
+    let body_opt = build_tcp_info_packet_body(cfg.telemetry_channel, sample, secret.view_of())
+    let .Some(body) = body_opt else { return .None }
+    if !send_packet_to_backend(mut c, cp_id, body.view_of()) {
+        return .None
+    }
+    state.metrics.tcp_info_frames_sent += 1u64
+    .Some(now_ms)
+}
+
+priv fn is_canonical_uuid_text(s: str) -> bool {
+    if s.len() == 32u64 {
+        return true
+    }
+    s.len() == 36u64
+        && s.byte(8u64) == '-'
+        && s.byte(13u64) == '-'
+        && s.byte(18u64) == '-'
+        && s.byte(23u64) == '-'
+}
+
+/// Parses a backend-to-proxy `beichen:vanish` payload (`<uuid>|1` or `<uuid>|0`)
+/// bound to `expected_uuid` (16 bytes). Returns `None` for any mismatch or bad input.
+pub fn parse_vanish_report(data: [u8], expected_uuid: [u8]) -> Option<bool> {
+    if expected_uuid.len() != 16u64 {
+        return .None
+    }
+    let text = std.text.from_utf8_slice(data) catch {
+        std.Malformed { .. } => return .None,
+    }
+    let parts = text.split("|")
+    if parts.len() != 2u64 {
+        return .None
+    }
+    let uuid_text = parts[0].trim()
+    if !is_canonical_uuid_text(uuid_text) {
+        return .None
+    }
+    let .Some(parsed) = uuid_from_hex(uuid_text) else { return .None }
+    for i in 0u64..16u64 {
+        if parsed[i] != expected_uuid[i] {
+            return .None
+        }
+    }
+    let verb = parts[1].trim()
+    if verb == "1" {
+        return .Some(true)
+    }
+    if verb == "0" {
+        return .Some(false)
+    }
+    .None
+}

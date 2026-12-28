@@ -1103,7 +1103,14 @@ pub fn et_on_joiner(mut srv: ServerState, conn_id: xb_net.ConnId, eid: i32) need
 
 pub fn et_interaction_record(mut srv: ServerState, eid: i32, conn_raw: u64, is_attack: bool) -> bool {
     let .Some(idx) = et_find_extra(srv, eid) else { return false }
-    if srv.stage8.extras[idx].kind != S8_EXTRA_INTERACTION { return false }
+    let e = srv.stage8.extras[idx]
+    if e.kind != S8_EXTRA_INTERACTION { return false }
+    let allowed = if is_attack {
+        ir_can_attack_extra(srv, conn_raw, e)
+    } else {
+        ir_can_interact_extra(srv, conn_raw, e)
+    }
+    if !allowed { return false }
     let hi: u64 = 0u64
     let lo: u64 = 0u64
     let ok = false
@@ -1112,7 +1119,7 @@ pub fn et_interaction_record(mut srv: ServerState, eid: i32, conn_raw: u64, is_a
         lo = sv.uuid.lo
         ok = true
     }
-    if !ok { return true }
+    if !ok { return false }
     let m = s8_extra_meta_of(srv, eid, S8_EXTRA_INTERACTION)
     let gt = srv.tick.cast_signed()
     if is_attack {
@@ -1136,18 +1143,30 @@ pub fn et_try_melee_extra(mut srv: ServerState, attacker_conn_raw: u64, target_e
     let .Some(idx) = et_find_extra(srv, target_eid) else { return false }
     let e = srv.stage8.extras[idx]
     if e.kind == S8_EXTRA_INTERACTION {
+        if !ir_can_attack_extra(srv, attacker_conn_raw, e) {
+            return true
+        }
         let _ = et_interaction_record(mut srv, target_eid, attacker_conn_raw, true)
         return true
     }
     if e.kind == S8_EXTRA_SHULKER_BULLET {
-        s8_broadcast_extra_remove(mut srv, e.entity_id, e.dim, e.x, e.z)
-        let _ = srv.stage8.last_sent_extra_pos.remove(e.entity_id)
-        let _ = srv.stage8.extra_meta.remove(e.entity_id)
-        srv.stage8.extras[idx].alive = false
-        broadcast_sound(mut srv, "minecraft:entity.shulker_bullet.hurt", xb_proto.SOUND_SRC_HOSTILE, e.x, e.y, e.z, 1.0f32, 1.0f32, .None)
+        if !ir_can_attack_extra(srv, attacker_conn_raw, e) {
+            return true
+        }
+        let creative = match srv.sessions.get_view(attacker_conn_raw) {
+            .Some(atk) => atk.vitals.gamemode == .Creative,
+            .None => false,
+        }
+        if !creative && (et_stored_nbt(srv, e.entity_id).get_bool("Invulnerable") ?? false) {
+            return true
+        }
+        pe_destroy_shulker_bullet(mut srv, idx)
         return true
     }
     if e.kind == S8_EXTRA_CUSHION {
+        if !ir_can_attack_extra(srv, attacker_conn_raw, e) {
+            return true
+        }
         let stored = et_stored_nbt(srv, e.entity_id)
         let color = et_dye_name(et_dye_id(stored.get_str("color") ?? "white"))
         let item = "minecraft:${color}_cushion"
@@ -1170,7 +1189,7 @@ pub fn et_try_melee_extra(mut srv: ServerState, attacker_conn_raw: u64, target_e
 // Ticking
 // ---------------------------------------------------------------------------
 
-pub fn et_tick_kind(mut srv: ServerState, mut e: S8ExtraEntity) -> S8ExtraEntity needs { std.sys.Fs, xb_net.NetTransport } {
+pub fn et_tick_kind(mut srv: ServerState, mut e: S8ExtraEntity) -> S8ExtraEntity needs { std.sys.Fs, xb_net.NetTransport, xb_plugins.HotLoader } {
     let kind = e.kind
     if kind == S8_EXTRA_AREA_EFFECT_CLOUD {
         return et_tick_cloud(mut srv, mut e)
@@ -1221,7 +1240,7 @@ priv fn et_send_cloud_wait(mut srv: ServerState, e: S8ExtraEntity, waiting: bool
     tr_broadcast_to_trackers(mut srv, e.entity_id, xb_proto.PLAY_CB_SET_ENTITY_DATA)
 }
 
-priv fn et_tick_cloud(mut srv: ServerState, mut e: S8ExtraEntity) -> S8ExtraEntity needs { std.sys.Fs, xb_net.NetTransport } {
+priv fn et_tick_cloud(mut srv: ServerState, mut e: S8ExtraEntity) -> S8ExtraEntity needs { std.sys.Fs, xb_net.NetTransport, xb_plugins.HotLoader } {
     let m0 = s8_extra_meta_of(srv, e.entity_id, e.kind)
     let m = m0
     e.age += 1u32
@@ -1388,7 +1407,7 @@ priv fn et_cloud_apply_hits(
     stored: xb_nbt.NbtCompound,
     scale: f32,
     hits: Vec<(i32, f64, f64)>,
-) needs { xb_net.NetTransport } {
+) needs { xb_net.NetTransport, xb_plugins.HotLoader } {
     let fx: Vec<(xb_player.EffectKind, u8, i32, bool, bool)> = []
     if stored.get_compound("potion_contents") is .Some(pc) {
         if pc.get_str("potion") is .Some(pn) {
@@ -1418,6 +1437,7 @@ priv fn et_cloud_apply_hits(
                     for fi in 0..fx.len() {
                         let (k, amp, dur, sp, si) = fx[fi]
                         if k == xb_player.EffectKind.InstantHealth || k == xb_player.EffectKind.InstantDamage {
+                            if !player_effect_allowed(mut srv, mut ps, k, amp) { continue }
                             let delta = xb_player.apply_instant_health_or_damage(k, amp.to_i32(), false) * 0.5f32
                             if delta > 0.0f32 {
                                 ps.vitals.health = xb_math.clamp_finite_f32(ps.vitals.health + delta, 0.0f32, ps.vitals.max_health)
@@ -1532,7 +1552,7 @@ pub fn et_spawn_creeper_cloud(
     et_spawn_cloud(mut srv, dim, x, y, z, pc, 2.5f32, 300, 10, 20, -0.5f32, -0.008333334f32, 1.0f32, owner_eid)
 }
 
-priv fn et_tick_fangs(mut srv: ServerState, mut e: S8ExtraEntity) -> S8ExtraEntity needs { std.sys.Fs, xb_net.NetTransport } {
+priv fn et_tick_fangs(mut srv: ServerState, mut e: S8ExtraEntity) -> S8ExtraEntity needs { std.sys.Fs, xb_net.NetTransport, xb_plugins.HotLoader } {
     let m0 = s8_extra_meta_of(srv, e.entity_id, e.kind)
     let m = m0
     let next_warmup = e.fuse - 1
@@ -1565,7 +1585,7 @@ priv fn et_tick_fangs(mut srv: ServerState, mut e: S8ExtraEntity) -> S8ExtraEnti
     e
 }
 
-priv fn et_fangs_damage(mut srv: ServerState, e: S8ExtraEntity) needs { xb_net.NetTransport } {
+priv fn et_fangs_damage(mut srv: ServerState, e: S8ExtraEntity) needs { xb_net.NetTransport, xb_plugins.HotLoader } {
     let min_x = e.x - 0.45
     let max_x = e.x + 0.45
     let min_y = e.y - 0.4
@@ -1631,7 +1651,7 @@ priv fn et_grow_steer(v: f64) -> f64 {
     if grown > 1.0 { 1.0 } else if grown < -1.0 { -1.0 } else { grown }
 }
 
-priv fn et_tick_shulker_bullet(mut srv: ServerState, mut e: S8ExtraEntity) -> S8ExtraEntity needs { std.sys.Fs, xb_net.NetTransport } {
+priv fn et_tick_shulker_bullet(mut srv: ServerState, mut e: S8ExtraEntity) -> S8ExtraEntity needs { std.sys.Fs, xb_net.NetTransport, xb_plugins.HotLoader } {
     let m0 = s8_extra_meta_of(srv, e.entity_id, e.kind)
     let m = m0
     let owner = s8_extra_owner_eid(srv, e.entity_id, e.kind)
@@ -1658,6 +1678,15 @@ priv fn et_tick_shulker_bullet(mut srv: ServerState, mut e: S8ExtraEntity) -> S8
     let hitp = et_segment_hit_player(mut srv, e.dim, e.entity_id, owner, ox, oy, oz, nvx, nvy, nvz)
     let hitm = et_segment_hit_mob(srv, e.dim, e.entity_id, owner, ox, oy, oz, nvx, nvy, nvz)
     if hitp is .Some(peid) {
+        let hit_cid = find_conn_by_entity_id(srv, peid) ?? 0u64
+        let hit_name = match srv.sessions.get_view(hit_cid) {
+            .Some(vp) => vp.name.clone(),
+            .None => "",
+        }
+        queue_plugin_extra_projectile_hit(
+            mut srv, e.dim, e.entity_id, "minecraft:shulker_bullet", owner,
+            hit_cid, hit_name, peid, "player", ox, oy, oz,
+        )
         let hurt = s8_apply_mob_damage_to_player_ex(
             mut srv, peid, 4.0f32, .Magic, owner,
             .Some(xb_proto.WireVec3 { x: ox, y: oy, z: oz }), false, false, "was shot by a shulker",
@@ -1671,6 +1700,14 @@ priv fn et_tick_shulker_bullet(mut srv: ServerState, mut e: S8ExtraEntity) -> S8
     }
     if hitm is .Some(meid) {
         let ueid = meid.cast_unsigned()
+        let mkind_name = match srv.stage8.mobs.kind_of(ueid) {
+            .Some(mk) => xb_mobs.mob_spec(mk).registry_name,
+            .None => "",
+        }
+        queue_plugin_extra_projectile_hit(
+            mut srv, e.dim, e.entity_id, "minecraft:shulker_bullet", owner,
+            0u64, "", meid, mkind_name, ox, oy, oz,
+        )
         let outcome = hurt_mob(mut srv, ueid, MobHit {
             amount: 4.0f32, kind: .Magic, attacker: owner, direct: e.entity_id, from_x: ox, from_z: oz,
         })
@@ -1974,7 +2011,7 @@ priv fn et_ominous_uncertainty(item_name: str) -> f64 {
     }
 }
 
-priv fn et_tick_ice_ball(mut srv: ServerState, mut e: S8ExtraEntity) -> S8ExtraEntity needs { std.sys.Fs, xb_net.NetTransport } {
+priv fn et_tick_ice_ball(mut srv: ServerState, mut e: S8ExtraEntity) -> S8ExtraEntity needs { std.sys.Fs, xb_net.NetTransport, xb_plugins.HotLoader } {
     let ox = e.x; let oy = e.y; let oz = e.z
     let in_water = e.age > 0u32 && s8_is_water_at_pos(srv, e.x, e.y, e.z)
     let inertia = if in_water { 0.800000011920929 } else { 0.9900000095367432 }
@@ -2019,7 +2056,7 @@ priv fn et_ray_clip_with_trap(srv: ServerState, ox: f64, oy: f64, oz: f64, dx: f
     }
 }
 
-priv fn et_tick_llama_spit(mut srv: ServerState, mut e: S8ExtraEntity) -> S8ExtraEntity needs { std.sys.Fs, xb_net.NetTransport } {
+priv fn et_tick_llama_spit(mut srv: ServerState, mut e: S8ExtraEntity) -> S8ExtraEntity needs { std.sys.Fs, xb_net.NetTransport, xb_plugins.HotLoader } {
     // `Projectile.tick`: move by the current velocity, then apply inertia/gravity for the next tick.
     let dx = e.vx
     let dy = e.vy
@@ -2042,12 +2079,22 @@ priv fn et_tick_llama_spit(mut srv: ServerState, mut e: S8ExtraEntity) -> S8Extr
         return e
     }
     let owner = s8_extra_owner_eid(srv, e.entity_id, e.kind)
-    if s8_extra_hit_players(mut srv, e.x, e.y + 0.15, e.z, dx, dy, dz, 1.0f32, .Generic, owner) {
+    let (hp_hit, hp_cid, hp_name, hp_eid) = s8_extra_hit_players_target(mut srv, e.x, e.y + 0.15, e.z, dx, dy, dz, 1.0f32, .Generic, owner)
+    if hp_hit {
+        queue_plugin_extra_projectile_hit(
+            mut srv, e.dim, e.entity_id, "minecraft:llama_spit", owner,
+            hp_cid, hp_name, hp_eid, "player", e.x, e.y, e.z,
+        )
         e.vx = nvx; e.vy = nvy; e.vz = nvz
         e.alive = false
         return e
     }
-    if s8_extra_hit_mobs(mut srv, e.dim, e.x, e.y, e.z, dx, dy, dz, 1.0f32, .Generic, owner, 0.0, 0u8) {
+    let (hm_hit, hm_eid, hm_kind) = s8_extra_hit_mobs_target(mut srv, e.dim, e.x, e.y, e.z, dx, dy, dz, 1.0f32, .Generic, owner, 0.0, 0u8)
+    if hm_hit {
+        queue_plugin_extra_projectile_hit(
+            mut srv, e.dim, e.entity_id, "minecraft:llama_spit", owner,
+            0u64, "", hm_eid, hm_kind, e.x, e.y, e.z,
+        )
         e.vx = nvx; e.vy = nvy; e.vz = nvz
         e.alive = false
         return e
@@ -2065,7 +2112,7 @@ priv fn et_tick_llama_spit(mut srv: ServerState, mut e: S8ExtraEntity) -> S8Extr
     e
 }
 
-priv fn et_tick_breeze_charge(mut srv: ServerState, mut e: S8ExtraEntity) -> S8ExtraEntity needs { std.sys.Fs, xb_net.NetTransport } {
+priv fn et_tick_breeze_charge(mut srv: ServerState, mut e: S8ExtraEntity) -> S8ExtraEntity needs { std.sys.Fs, xb_net.NetTransport, xb_plugins.HotLoader } {
     let m0 = s8_extra_meta_of(srv, e.entity_id, e.kind)
     let m = m0
     let dx0 = e.vx
@@ -2097,13 +2144,23 @@ priv fn et_tick_breeze_charge(mut srv: ServerState, mut e: S8ExtraEntity) -> S8E
         return e
     }
     let owner = s8_extra_owner_eid(srv, e.entity_id, e.kind)
-    if s8_extra_hit_players(mut srv, e.x, e.y, e.z, mvx, mvy, mvz, 1.0f32, .Generic, owner) {
+    let (hp_hit, hp_cid, hp_name, hp_eid) = s8_extra_hit_players_target(mut srv, e.x, e.y, e.z, mvx, mvy, mvz, 1.0f32, .Generic, owner)
+    if hp_hit {
+        queue_plugin_extra_projectile_hit(
+            mut srv, e.dim, e.entity_id, "minecraft:breeze_wind_charge", owner,
+            hp_cid, hp_name, hp_eid, "player", e.x, e.y, e.z,
+        )
         et_wind_burst(mut srv, e.dim, e.x, e.y, e.z, e.entity_id)
         e.alive = false
         s8_extra_meta_put(mut srv, e.entity_id, m)
         return e
     }
-    if s8_extra_hit_mobs(mut srv, e.dim, e.x, e.y, e.z, mvx, mvy, mvz, 1.0f32, .Generic, owner, 1.0, 0u8) {
+    let (hm_hit, hm_eid, hm_kind) = s8_extra_hit_mobs_target(mut srv, e.dim, e.x, e.y, e.z, mvx, mvy, mvz, 1.0f32, .Generic, owner, 1.0, 0u8)
+    if hm_hit {
+        queue_plugin_extra_projectile_hit(
+            mut srv, e.dim, e.entity_id, "minecraft:breeze_wind_charge", owner,
+            0u64, "", hm_eid, hm_kind, e.x, e.y, e.z,
+        )
         et_wind_burst(mut srv, e.dim, e.x, e.y, e.z, e.entity_id)
         e.alive = false
         s8_extra_meta_put(mut srv, e.entity_id, m)
@@ -2127,7 +2184,7 @@ priv fn et_face_step(face: xb_math.Direction) -> (i32, i32, i32) {
     }
 }
 
-priv fn et_wind_burst(mut srv: ServerState, dim: u8, x: f64, y: f64, z: f64, cause: i32) needs { xb_net.NetTransport } {
+priv fn et_wind_burst(mut srv: ServerState, dim: u8, x: f64, y: f64, z: f64, cause: i32) needs { xb_net.NetTransport, xb_plugins.HotLoader } {
     wind_burst(mut srv, dim, x, y, z, 3.0f32, cause, 1.0, .WindLarge)
 }
 
@@ -2246,6 +2303,39 @@ pub fn et_spawn_cloud(
     }
 }
 
+priv fn et_load_extra(
+    mut srv: ServerState,
+    name: str,
+    dim: u8,
+    x: f64,
+    y: f64,
+    z: f64,
+    nbt_opt: Option<xb_nbt.NbtCompound>,
+) -> i32 {
+    let prev_dim = srv.stage8.pending_dim
+    srv.stage8.pending_dim = dim
+    let res = s8_load_extra_nbt(mut srv, name, x, y, z, nbt_opt)
+    srv.stage8.pending_dim = prev_dim
+    match res {
+        .Ok(eid) => eid,
+        .Err(_) => -1i32,
+    }
+}
+
+priv fn et_announce_extra(mut srv: ServerState, eid: i32) needs { xb_net.NetTransport } {
+    if eid < 0 {
+        return
+    }
+    let _ = srv.stage8.sent_extra_add.insert(eid)
+    for i in 0..srv.stage8.extras.len() {
+        if srv.stage8.extras[i].entity_id == eid {
+            let e = srv.stage8.extras[i]
+            s8_broadcast_extra_add(mut srv, e)
+            return
+        }
+    }
+}
+
 priv fn et_spawn_announced(
     mut srv: ServerState,
     name: str,
@@ -2290,6 +2380,98 @@ priv fn et_mob_center(srv: ServerState, eid: u32) -> (f64, f64, f64, f64, u8) {
     (pos.0, pos.1, pos.2, spec.height, dim)
 }
 
+/// Fires a real attributable `minecraft:arrow` for a Skeleton ranged attack.
+/// Dispatches vetoable `HOT_EVENT_PROJECTILE_LAUNCH` (event 82) before committing
+/// the arrow entity, spawn broadcast, or shoot sound. On veto, returns
+/// `(false, true)` with zero spawn, broadcast, sound, or damage side effects.
+/// Returns `(launched, handled)` so the caller never falls back to direct damage.
+pub fn et_fire_skeleton_arrow(
+    mut srv: ServerState,
+    attacker_id: u32,
+    target_id: u32,
+    origin: (f64, f64, f64),
+    target_pos: (f64, f64, f64),
+) -> (bool, bool) needs { xb_net.NetTransport, xb_plugins.HotLoader } {
+    let dim = srv.stage8.entity_dims.lookup(attacker_id.cast_signed()) ?? 0u8
+    let (ox, oy, oz) = origin
+    let shooter_eid = attacker_id.cast_signed()
+    let tgt_eid = target_id.cast_signed()
+    let preview_eid = srv.next_entity_id
+    if !srv.hot_plugins.is_empty() {
+        let target_conn: u64 = if tgt_eid > 0i32 { find_conn_by_entity_id(srv, tgt_eid) ?? 0u64 } else { 0u64 }
+        let target_name: str = if target_conn != 0u64 {
+            match srv.sessions.get_view(target_conn) {
+                .Some(ts) => ts.name.clone(),
+                .None => "",
+            }
+        } else {
+            ""
+        }
+        let world_name = canonical_player_world_for_srv_dim(srv, dim_of_code(dim))
+        let actor = xb_plugins.HotActorMeta.empty()
+        let actions = take_actions_buf(mut srv)
+        let dec = srv.hot_plugins.dispatch_projectile_launch(
+            srv.tick,
+            srv.play_conns.len(),
+            actor,
+            world_name,
+            preview_eid,
+            "minecraft:arrow",
+            shooter_eid,
+            tgt_eid,
+            target_conn,
+            target_name,
+            ox,
+            oy,
+            oz,
+            mut actions,
+        )
+        apply_and_restore_actions(mut srv, move actions)
+        if dec is .Cancel { .. } {
+            return (false, true)
+        }
+    }
+    let xd = target_pos.0 - ox
+    let zd = target_pos.2 - oz
+    let horiz = (xd * xd + zd * zd).sqrt()
+    let yd = target_pos.1 - oy + horiz * 0.2
+    let unc_raw = 14.0 - srv.stage8.difficulty.to_f64() * 4.0
+    let unc = if unc_raw < 2.0 { 2.0 } else { unc_raw }
+    let (vx, vy, vz) = et_shoot_dir(mut srv, xd, yd, zd, 1.6, unc)
+    let horiz_v = (vx * vx + vz * vz).sqrt()
+    let yaw = (xb_ai.atan2(vx, vz) * 57.29577951308232).to_f32()
+    let pitch = (xb_ai.atan2(vy, horiz_v) * 57.29577951308232).to_f32()
+    let nbt = xb_nbt.NbtCompound.new()
+    let mot = xb_nbt.NbtList.new()
+    mot.push(.Double(vx))
+    mot.push(.Double(vy))
+    mot.push(.Double(vz))
+    nbt.put_list("Motion", move mot)
+    let rot = xb_nbt.NbtList.new()
+    rot.push(.Float(yaw))
+    rot.push(.Float(pitch))
+    nbt.put_list("Rotation", move rot)
+    nbt.put_byte("pickup", 0i8)
+    nbt.put_double("damage", 2.0)
+    let eid = et_load_extra(mut srv, "minecraft:arrow", dim, ox, oy, oz, .Some(move nbt))
+    if eid < 0 {
+        return (false, true)
+    }
+    let m = s8_extra_meta_of(srv, eid, S8_EXTRA_ARROW)
+    m.owner_eid = shooter_eid
+    m.pickup = 0u8
+    if m.damage <= 0.0 {
+        m.damage = 2.0
+    }
+    s8_extra_meta_put(mut srv, eid, m)
+    et_announce_extra(mut srv, eid)
+    let prev_dim = srv.stage8.pending_dim
+    srv.stage8.pending_dim = dim
+    broadcast_sound(mut srv, "minecraft:entity.skeleton.shoot", xb_proto.SOUND_SRC_HOSTILE, ox, oy, oz, 1.0f32, 1.0f32, .None)
+    srv.stage8.pending_dim = prev_dim
+    (true, true)
+}
+
 /// Fires the projectile/spell a ranged mob kind uses. Returns true when handled.
 pub fn et_fire_mob_projectile(
     mut srv: ServerState,
@@ -2302,9 +2484,8 @@ pub fn et_fire_mob_projectile(
     if kind == .Shulker {
         let (cx, feet_y, cz, h, dim) = et_mob_center(srv, attacker_id)
         let cy = feet_y + h * 0.5
-        let eid = et_spawn_announced(mut srv, "minecraft:shulker_bullet", dim, cx, cy, cz, .None)
+        let eid = et_load_extra(mut srv, "minecraft:shulker_bullet", dim, cx, cy, cz, .None)
         if eid < 0 { return true }
-        broadcast_sound(mut srv, "minecraft:entity.shulker.shoot", xb_proto.SOUND_SRC_HOSTILE, cx, feet_y, cz, 2.0f32, 1.0f32, .None)
         let (dir, steps, tdx, tdy, tdz) = et_select_bullet_dir(srv, dim, cx, cy, cz, 255u8, target_id.cast_signed())
         let m = s8_extra_meta_of(srv, eid, S8_EXTRA_SHULKER_BULLET)
         m.owner_eid = attacker_id.cast_signed()
@@ -2315,6 +2496,12 @@ pub fn et_fire_mob_projectile(
         m.target_y = tdy
         m.target_z = tdz
         s8_extra_meta_put(mut srv, eid, m)
+        et_announce_extra(mut srv, eid)
+        broadcast_sound(mut srv, "minecraft:entity.shulker.shoot", xb_proto.SOUND_SRC_HOSTILE, cx, feet_y, cz, 2.0f32, 1.0f32, .None)
+        queue_plugin_projectile_launch(
+            mut srv, 0u64, dim, eid, "minecraft:shulker_bullet",
+            attacker_id.cast_signed(), target_id.cast_signed(), cx, cy, cz,
+        )
         return true
     }
     if kind == .Breeze {
@@ -2329,12 +2516,17 @@ pub fn et_fire_mob_projectile(
         mot.push(.Double(vz))
         nbt.put_list("Motion", move mot)
         let spawn_y = fy + 0.15625
-        let eid = et_spawn_announced(mut srv, "minecraft:breeze_wind_charge", dim, feet_x, spawn_y, feet_z, .Some(move nbt))
+        let eid = et_load_extra(mut srv, "minecraft:breeze_wind_charge", dim, feet_x, spawn_y, feet_z, .Some(move nbt))
         if eid >= 0 {
             let m = s8_extra_meta_of(srv, eid, S8_EXTRA_BREEZE_WIND_CHARGE)
             m.owner_eid = attacker_id.cast_signed()
             m.accel_power = 0.0
             s8_extra_meta_put(mut srv, eid, m)
+            et_announce_extra(mut srv, eid)
+            queue_plugin_projectile_launch(
+                mut srv, 0u64, dim, eid, "minecraft:breeze_wind_charge",
+                attacker_id.cast_signed(), target_id.cast_signed(), feet_x, spawn_y, feet_z,
+            )
         }
         broadcast_sound(mut srv, "minecraft:entity.breeze.shoot", xb_proto.SOUND_SRC_HOSTILE, feet_x, feet_y + height * 0.5, feet_z, 1.5f32, 1.0f32, .None)
         return true
@@ -2351,11 +2543,16 @@ pub fn et_fire_mob_projectile(
         mot.push(.Double(vy))
         mot.push(.Double(vz))
         nbt.put_list("Motion", move mot)
-        let eid = et_spawn_announced(mut srv, "minecraft:llama_spit", dim, feet_x, mouth_y, feet_z, .Some(move nbt))
+        let eid = et_load_extra(mut srv, "minecraft:llama_spit", dim, feet_x, mouth_y, feet_z, .Some(move nbt))
         if eid >= 0 {
             let m = s8_extra_meta_of(srv, eid, S8_EXTRA_LLAMA_SPIT)
             m.owner_eid = attacker_id.cast_signed()
             s8_extra_meta_put(mut srv, eid, m)
+            et_announce_extra(mut srv, eid)
+            queue_plugin_projectile_launch(
+                mut srv, 0u64, dim, eid, "minecraft:llama_spit",
+                attacker_id.cast_signed(), target_id.cast_signed(), feet_x, mouth_y, feet_z,
+            )
         }
         return true
     }
@@ -2589,12 +2786,13 @@ pub fn et_spawn_dragon_fireball(
     mot.push(.Double(vy))
     mot.push(.Double(vz))
     nbt.put_list("Motion", move mot)
-    let eid = et_spawn_announced(mut srv, "minecraft:dragon_fireball", dim, origin.0, origin.1 + 0.5, origin.2, .Some(move nbt))
+    let eid = et_load_extra(mut srv, "minecraft:dragon_fireball", dim, origin.0, origin.1 + 0.5, origin.2, .Some(move nbt))
     if eid >= 0 {
         let m = s8_extra_meta_of(srv, eid, S8_EXTRA_DRAGON_FIREBALL)
         m.owner_eid = attacker_id.cast_signed()
         m.accel_power = 0.1
         s8_extra_meta_put(mut srv, eid, m)
+        et_announce_extra(mut srv, eid)
     }
     let bp = xb_math.BlockPos.new(floor_to_i32(origin.0), floor_to_i32(origin.1), floor_to_i32(origin.2))
     broadcast_level_event(mut srv, 1017, bp, 0, false, .None)

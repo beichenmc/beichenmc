@@ -1,0 +1,240 @@
+/// Configuration parser for Simple Voice Chat `voicechat-server.properties`
+/// and host command schema registration for `xb_voice` (`caps: []`).
+namespace xb_voice
+
+pub const CONFIG_ASSET_KEY: str = "host.asset.voicechat-server.properties"
+pub const CONFIG_FALLBACK_KEY: str = "voicechat-server.properties"
+pub const ADMIN_OP_LEVEL: u8 = 2u8
+
+/// Host command manifest registering `/voicechat` (public root) with its
+/// permission defaults. `"game":false` keeps this utility plugin out of
+/// dedicated game-profile classification.
+pub const COMMAND_SCHEMA_JSON: str = "{\"game\":false,\"commands\":{\"voicechat\":{\"op\":0}},\"permissions\":{\"voicechat.speak\":\"true\",\"voicechat.listen\":\"true\",\"voicechat.groups\":\"true\",\"voicechat.admin\":\"op\"}}"
+
+/// Parsed server configuration matching `voicechat-server.properties` (compat v20).
+pub struct VoiceConfig {
+    pub port: i32,
+    pub bind_address: str,
+    pub max_voice_distance: f64,
+    pub whisper_distance: f64,
+    pub codec: VoiceCodec,
+    pub mtu_size: i32,
+    pub keep_alive_ms: i32,
+    pub enable_groups: bool,
+    pub voice_host: str,
+    pub allow_recording: bool,
+    pub spectator_interaction: bool,
+    pub force_voice_chat: bool,
+    pub login_timeout_ms: i64,
+    pub broadcast_range: f64,
+    pub allow_pings: bool,
+    pub tcp_rate_limit: u32,
+}
+
+pub fn VoiceConfig.default() -> VoiceConfig {
+    VoiceConfig {
+        port: DEFAULT_UDP_PORT,
+        bind_address: "0.0.0.0",
+        max_voice_distance: DEFAULT_VOICE_DISTANCE,
+        whisper_distance: DEFAULT_WHISPER_DISTANCE,
+        codec: .Voip,
+        mtu_size: DEFAULT_MTU_SIZE,
+        keep_alive_ms: DEFAULT_KEEP_ALIVE_MS,
+        enable_groups: DEFAULT_GROUPS_ENABLED,
+        voice_host: DEFAULT_VOICE_HOST,
+        allow_recording: DEFAULT_ALLOW_RECORDING,
+        spectator_interaction: false,
+        force_voice_chat: false,
+        login_timeout_ms: 10000i64,
+        broadcast_range: -1.0,
+        allow_pings: true,
+        tcp_rate_limit: 16u32,
+    }
+}
+
+priv fn to_upper_ascii(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b >= 97u8 && b <= 122u8 {
+            out.push_byte(b - 32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.into_str_lossy()
+}
+
+priv fn parse_codec_lossy(s: str) -> VoiceCodec {
+    let upper = to_upper_ascii(s.trim())
+    if upper == "AUDIO" {
+        .Audio
+    } else if upper == "RESTRICTED_LOWDELAY" {
+        .RestrictedLowdelay
+    } else {
+        .Voip
+    }
+}
+
+priv fn parse_bool_strict(s: str) -> Option<bool> {
+    if s == "true" {
+        .Some(true)
+    } else if s == "false" {
+        .Some(false)
+    } else {
+        .None
+    }
+}
+
+priv fn parse_i64_opt(s: str) -> Option<i64> {
+    if s.is_empty() {
+        return .None
+    }
+    try {
+        .Some(std.num.parse_i64(s)?)
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } => .None,
+    }
+}
+
+priv fn parse_f64_opt(s: str) -> Option<f64> {
+    if s.is_empty() {
+        return .None
+    }
+    try {
+        .Some(std.num.parse_f64(s)?)
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+}
+
+priv fn split_prop_line(line: str) -> Option<(str, str)> {
+    let n = line.len()
+    for i in 0u64..n {
+        let b = line.byte(i)
+        if b == 61u8 || b == 58u8 {
+            let k = line[0u64..i].trim()
+            let v = line[(i + 1u64)..n].trim()
+            return .Some((xb_api.own_str(k), xb_api.own_str(v)))
+        }
+    }
+    .None
+}
+
+/// Parses a Java `.properties` string (ignoring `#`/`!` comments and blank lines).
+pub fn VoiceConfig.parse_properties(text: str) -> VoiceConfig {
+    let cfg = VoiceConfig.default()
+    let explicit_whisper: Option<f64> = .None
+    let whisper_mult: Option<f64> = .None
+    let lines = text.lines()
+    for raw_line in lines {
+        let line = raw_line.trim()
+        if line.is_empty() || line.starts_with("#") || line.starts_with("!") {
+            continue
+        }
+        let .Some((key, val)) = split_prop_line(line) else {
+            continue
+        }
+        if key == "port" {
+            if parse_i64_opt(val) is .Some(p) && p >= 0i64 && p <= 65535i64 {
+                cfg.port = p.to_i32()
+            }
+        } else if key == "bind_address" {
+            if val.is_empty() || val == "*" {
+                cfg.bind_address = "0.0.0.0"
+            } else {
+                cfg.bind_address = xb_api.own_str(val)
+            }
+        } else if key == "max_voice_distance" {
+            if parse_f64_opt(val) is .Some(d) && std.f64.is_finite(d) && d > 0.0 {
+                cfg.max_voice_distance = d
+            }
+        } else if key == "whisper_distance" {
+            if parse_f64_opt(val) is .Some(d) && std.f64.is_finite(d) && d > 0.0 {
+                explicit_whisper = .Some(d)
+            }
+        } else if key == "whisper_distance_multiplier" {
+            if parse_f64_opt(val) is .Some(m) && std.f64.is_finite(m) && m > 0.0 {
+                whisper_mult = .Some(m)
+            }
+        } else if key == "codec" {
+            cfg.codec = parse_codec_lossy(val)
+        } else if key == "mtu_size" {
+            if parse_i64_opt(val) is .Some(m) {
+                if m < 256i64 {
+                    cfg.mtu_size = 256i32
+                } else if m > 1400i64 {
+                    cfg.mtu_size = 1400i32
+                } else {
+                    cfg.mtu_size = m.to_i32()
+                }
+            }
+        } else if key == "keep_alive" {
+            if parse_i64_opt(val) is .Some(k) {
+                if k < 250i64 {
+                    cfg.keep_alive_ms = 250i32
+                } else if k > 10000i64 {
+                    cfg.keep_alive_ms = 10000i32
+                } else {
+                    cfg.keep_alive_ms = k.to_i32()
+                }
+            }
+        } else if key == "enable_groups" {
+            if parse_bool_strict(val) is .Some(b) {
+                cfg.enable_groups = b
+            }
+        } else if key == "voice_host" {
+            cfg.voice_host = xb_api.own_str(val)
+        } else if key == "allow_recording" {
+            if parse_bool_strict(val) is .Some(b) {
+                cfg.allow_recording = b
+            }
+        } else if key == "spectator_interaction" {
+            if parse_bool_strict(val) is .Some(b) {
+                cfg.spectator_interaction = b
+            }
+        } else if key == "force_voice_chat" {
+            if parse_bool_strict(val) is .Some(b) {
+                cfg.force_voice_chat = b
+            }
+        } else if key == "login_timeout" {
+            if parse_i64_opt(val) is .Some(ms) {
+                cfg.login_timeout_ms = if ms < 1000i64 { 1000i64 } else { ms }
+            }
+        } else if key == "broadcast_range" {
+            if parse_f64_opt(val) is .Some(r) && std.f64.is_finite(r) {
+                cfg.broadcast_range = r
+            }
+        } else if key == "allow_pings" {
+            if parse_bool_strict(val) is .Some(b) {
+                cfg.allow_pings = b
+            }
+        } else if key == "tcp_rate_limit" {
+            if parse_i64_opt(val) is .Some(n) && n >= 0i64 && n <= 4294967295i64 {
+                cfg.tcp_rate_limit = if n < 1i64 { 1u32 } else { n.to_u32() }
+            }
+        }
+    }
+    if explicit_whisper is .Some(d) {
+        cfg.whisper_distance = d
+    } else if whisper_mult is .Some(m) {
+        cfg.whisper_distance = cfg.max_voice_distance * m
+    }
+    cfg
+}
+
+/// Resolves `voicechat-server.properties` staged by `plugin_asset_index.blood`
+/// in `ctx.persisted_data` (or `ctx.kv`), falling back to `VoiceConfig.default()`.
+pub fn load_voice_config(ctx: xb_api.HotPluginContext) -> VoiceConfig {
+    for key in [CONFIG_ASSET_KEY, CONFIG_FALLBACK_KEY] {
+        if ctx.persisted_data.lookup(key) is .Some(raw) && !raw.trim().is_empty() {
+            return VoiceConfig.parse_properties(raw)
+        }
+    }
+    for key in [CONFIG_ASSET_KEY, CONFIG_FALLBACK_KEY] {
+        if ctx.kv.lookup(key) is .Some(raw) && !raw.trim().is_empty() {
+            return VoiceConfig.parse_properties(raw)
+        }
+    }
+    VoiceConfig.default()
+}

@@ -1,0 +1,1679 @@
+/// Bounded arena/block-delta capture, BCRP v7 coalescing, RFC 1952 gzip encoding,
+/// atomic `.partial` -> `.bcreplay` publication, and verified receipt reporting.
+namespace xb_server
+
+priv fn mr_is_slug_byte(b: u8) -> bool {
+    (b >= 97u8 && b <= 122u8)
+        || (b >= 48u8 && b <= 57u8)
+        || b == 95u8
+        || b == 45u8
+}
+
+priv fn mr_is_upper_byte(b: u8) -> bool {
+    b >= 65u8 && b <= 90u8
+}
+
+/// Validates an owner name strictly for persistent owner-scoped replay directories.
+/// Rejects empty values, traversal segments, separators, NULs, control bytes, and non-slug chars.
+priv fn mr_validate_owner_slug(raw: str) -> Result<str, str> {
+    let trimmed = raw.trim()
+    let n = trimmed.len()
+    if n == 0u64 || n > MR_MAX_ID_LEN {
+        return .Err("invalid_owner")
+    }
+    if trimmed == "." || trimmed == ".." || trimmed.contains("..") {
+        return .Err("invalid_owner")
+    }
+    for i in 0u64..n {
+        let b = trimmed.byte(i)
+        if !mr_is_slug_byte(b) && !mr_is_upper_byte(b) {
+            return .Err("invalid_owner")
+        }
+    }
+    .Ok(xb_api.own_str(trimmed))
+}
+
+/// Validates a round identifier for both filesystem safety and KV result routing.
+/// Rejects empty values, traversal segments, separators, NULs, and control bytes.
+priv fn mr_validate_round_id(raw: str) -> Result<(str, str), str> {
+    let trimmed = raw.trim()
+    let n = trimmed.len()
+    if n == 0u64 || n > MR_MAX_ID_LEN {
+        return .Err("invalid_id")
+    }
+    if trimmed == "." || trimmed == ".." || trimmed.contains("..") {
+        return .Err("invalid_id")
+    }
+    let slug = std.bytes.Bytes.with_capacity(n)
+    for i in 0u64..n {
+        let b = trimmed.byte(i)
+        if b < 32u8 || b == 127u8 || b == 47u8 || b == 92u8 || b == 0u8 {
+            return .Err("invalid_id")
+        }
+        if mr_is_slug_byte(b) || mr_is_upper_byte(b) {
+            slug.push_byte(b)
+        } else {
+            slug.push_byte(45u8)
+        }
+    }
+    let safe_id = slug.into_str_lossy()
+    if safe_id.is_empty() {
+        return .Err("invalid_id")
+    }
+    .Ok((xb_api.own_str(trimmed), move safe_id))
+}
+
+priv fn mr_safe_kv_id_hint(raw: str) -> str {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() || trimmed.len() > MR_MAX_ID_LEN {
+        return ""
+    }
+    for i in 0u64..trimmed.len() {
+        let b = trimmed.byte(i)
+        if !mr_is_slug_byte(b) && !mr_is_upper_byte(b) && b != 46u8 {
+            return ""
+        }
+    }
+    if trimmed == "." || trimmed == ".." || trimmed.contains("..") {
+        return ""
+    }
+    xb_api.own_str(trimmed)
+}
+
+/// Normalizes a replay mode subdirectory slug to lowercase `[a-z0-9_-]`.
+/// Falls back to `"match"` when empty or invalid.
+priv fn mr_sanitize_mode_slug(raw: str) -> str {
+    let trimmed = raw.trim()
+    let n = trimmed.len()
+    if n == 0u64 {
+        return xb_api.own_str("match")
+    }
+    let limit = if n < MR_MAX_MODE_LEN { n } else { MR_MAX_MODE_LEN }
+    let out = std.bytes.Bytes.with_capacity(limit)
+    for i in 0u64..limit {
+        let b = trimmed.byte(i)
+        let low = if mr_is_upper_byte(b) { b + 32u8 } else { b }
+        if mr_is_slug_byte(low) {
+            out.push_byte(low)
+        } else {
+            return xb_api.own_str("match")
+        }
+    }
+    let s = out.into_str_lossy()
+    if s.is_empty() { xb_api.own_str("match") } else { move s }
+}
+
+priv fn mr_sanitize_reason(raw: str) -> str {
+    let limit = if raw.len() < 120u64 { raw.len() } else { 120u64 }
+    let out = std.bytes.Bytes.with_capacity(limit)
+    for i in 0u64..limit {
+        let b = raw.byte(i)
+        if b == 10u8 || b == 13u8 || b == 58u8 {
+            out.push_byte(95u8)
+        } else if b >= 32u8 && b != 127u8 {
+            out.push_byte(b)
+        }
+    }
+    let clean = out.into_str_lossy().trim()
+    if clean.is_empty() { "write_failed" } else { clean }
+}
+
+priv fn mr_report_result(
+    mut srv: ServerState,
+    owner: str,
+    result_id: str,
+    value: str,
+) {
+    // Never pass an empty owner (empty broadcasts to every loaded plugin).
+    if owner.is_empty() || result_id.is_empty() {
+        return
+    }
+    srv.hot_plugins.set_runtime_input(owner, "host.replay.$result_id.result", value)
+}
+
+priv fn mr_world_chunk_keys(srv: ServerState, dim_code: u8) -> Vec<i64> {
+    let out: Vec<i64> = []
+    let keys = if dim_code == srv.active_dim {
+        srv.world.chunks.keys_view()
+    } else if dim_code == 1u8 {
+        srv.stage10.nether_world.chunks.keys_view()
+    } else if dim_code == 2u8 {
+        srv.stage10.end_world.chunks.keys_view()
+    } else {
+        match srv.stage10.managed.get_view(dim_code) {
+            .Some(lvl) => lvl.world.chunks.keys_view(),
+            .None => return out,
+        }
+    }
+    for i in 0u64..keys.len() {
+        out.push(keys[i])
+    }
+    out
+}
+
+priv fn mr_is_seed_only_supported(srv: ServerState, seeds: [i64; 3]) -> bool {
+    if seeds[0] == 0i64 {
+        return false
+    }
+    if ops_normalize_worldgen_profile(srv.config.worldgen_profile) == "flat" {
+        return false
+    }
+    srv.config.generator_mode == .Vanilla
+}
+
+priv fn mr_chunk_key(dim_code: u8, cx: i32, cz: i32) -> str {
+    "$dim_code:$cx:$cz"
+}
+
+priv fn mr_chunk_in_region(rec: MrActiveRecording, cx: i32, cz: i32) -> bool {
+    let min_cx = rec.min_x >> 4
+    let max_cx = rec.max_x >> 4
+    let min_cz = rec.min_z >> 4
+    let max_cz = rec.max_z >> 4
+    cx >= min_cx && cx <= max_cx && cz >= min_cz && cz <= max_cz
+}
+
+priv fn mr_chunk_view_in_dim(
+    srv: ServerState,
+    dim_code: u8,
+    cpos: xb_math.ChunkPos,
+) -> Option<view xb_world_core.ChunkColumn> {
+    if dim_code == srv.active_dim {
+        return srv.world.get_chunk_view(cpos)
+    }
+    let slot = if dim_code == 0u8 { srv.active_dim } else { dim_code }
+    if slot == 1u8 {
+        srv.stage10.nether_world.get_chunk_view(cpos)
+    } else if slot == 2u8 {
+        srv.stage10.end_world.get_chunk_view(cpos)
+    } else {
+        match srv.stage10.managed.get_view(slot) {
+            .Some(lvl) => lvl.world.get_chunk_view(cpos),
+            .None => .None,
+        }
+    }
+}
+
+priv fn mr_build_arena_section(
+    sy: i8,
+    sec: xb_world_core.ChunkSection,
+) -> Option<xb_replay.BcArenaSection> {
+    if sec.non_empty_block_count == 0u16 {
+        return .None
+    }
+    let first = mr_u32_to_u16_clamped(sec.get_block(0u64, 0u64, 0u64))
+    let uniform = true
+    let all_air = first == 0u16
+    let palette: Vec<u16> = []
+    let pal_map: Map<u16, u16> = Map.new()
+    let indices: Vec<u16> = Vec.with_capacity(4096u64)
+
+    for y in 0u64..16u64 {
+        for z in 0u64..16u64 {
+            for x in 0u64..16u64 {
+                let st = mr_u32_to_u16_clamped(sec.get_block(x, y, z))
+                if st != 0u16 {
+                    all_air = false
+                }
+                if st != first {
+                    uniform = false
+                }
+                let idx = match pal_map.lookup(st) {
+                    .Some(existing) => existing,
+                    .None => {
+                        let next = palette.len().to_u16()
+                        palette.push(st)
+                        pal_map.insert(st, next)
+                        next
+                    },
+                }
+                indices.push(idx)
+            }
+        }
+    }
+    if all_air {
+        return .None
+    }
+    if uniform {
+        return .Some(xb_replay.BcArenaSection {
+            sy,
+            palette: [first],
+            indices: [],
+        })
+    }
+    .Some(xb_replay.BcArenaSection {
+        sy,
+        palette: move palette,
+        indices: move indices,
+    })
+}
+
+priv fn mr_build_arena_chunk(
+    rdim: u8,
+    col: xb_world_core.ChunkColumn,
+    max_sections: u64,
+) -> (xb_replay.BcArenaChunk, bool) {
+    let biomes: [u16; 16] = [0u16; 16]
+    let sec_len = col.sections.len()
+    if sec_len > 0u64 {
+        for bz in 0u64..4u64 {
+            for bx in 0u64..4u64 {
+                let surf_y = col.world_surface.first_available(bx * 4u64, bz * 4u64) - 1i32
+                let bval: u32 = match col.section_index(surf_y) {
+                    .Some(si) => {
+                        let qy = (((surf_y - col.min_y) & 15i32) >> 2i32).to_u64()
+                        col.sections[si].get_biome(bx, qy, bz)
+                    },
+                    .None => col.sections[0u64].get_biome(bx, 0u64, bz),
+                }
+                biomes[bz * 4u64 + bx] = mr_u32_to_u16_clamped(bval)
+            }
+        }
+    }
+    let sections: Vec<xb_replay.BcArenaSection> = []
+    let truncated = false
+    for si in 0u64..sec_len {
+        let sec_world_y = col.min_y + (si * 16u64).to_i32()
+        let sy_i32 = sec_world_y >> 4i32
+        if sy_i32 < -128i32 || sy_i32 > 127i32 {
+            continue
+        }
+        if mr_build_arena_section(sy_i32.to_i8(), col.sections[si]) is .Some(built) {
+            if sections.len() >= max_sections {
+                truncated = true
+                break
+            }
+            sections.push(move built)
+        }
+    }
+    (
+        xb_replay.BcArenaChunk {
+            dim: rdim,
+            cx: col.pos.x,
+            cz: col.pos.z,
+            biomes_4x4: biomes,
+            sections: move sections,
+        },
+        truncated,
+    )
+}
+
+priv fn mr_note_incomplete_terrain(mut rec: MrActiveRecording) {
+    rec.arena_incomplete = true
+    rec.arena_dropped_chunks += 1u64
+}
+
+priv fn mr_capture_arena_chunk_if_room(
+    _srv: ServerState,
+    mut rec: MrActiveRecording,
+    dim_code: u8,
+    col: xb_world_core.ChunkColumn,
+) {
+    if rec.seed_only {
+        return
+    }
+    let .Some(rdim) = mr_rec_rdim_for_dim(rec, dim_code) else {
+        return
+    }
+    let key = mr_chunk_key(dim_code, col.pos.x, col.pos.z)
+    if rec.captured_chunk_keys.contains(key) {
+        return
+    }
+    if rec.arena_chunks.len() >= MR_MAX_ARENA_CHUNKS || rec.arena_section_count >= MR_MAX_ARENA_SECTIONS {
+        mr_note_incomplete_terrain(mut rec)
+        return
+    }
+    let remaining_secs = MR_MAX_ARENA_SECTIONS - rec.arena_section_count
+    let (ac, truncated) = mr_build_arena_chunk(rdim, col, remaining_secs)
+    if truncated {
+        rec.arena_incomplete = true
+    }
+    rec.arena_section_count += ac.sections.len()
+    rec.arena_chunks.push(move ac)
+    let _ = rec.captured_chunk_keys.insert(move key)
+}
+
+priv fn mr_capture_arena_bounded(srv: ServerState, mut rec: MrActiveRecording) {
+    if rec.seed_only {
+        return
+    }
+    for wi in 0u64..rec.worlds.len() {
+        let dim_code = rec.worlds[wi].dim_code
+        let keys = mr_world_chunk_keys(srv, dim_code)
+        for i in 0u64..keys.len() {
+            let cpos = xb_math.ChunkPos.unpack_long(keys[i])
+            if !mr_chunk_in_region(rec, cpos.x, cpos.z) {
+                continue
+            }
+            let key = mr_chunk_key(dim_code, cpos.x, cpos.z)
+            if rec.captured_chunk_keys.contains(key) {
+                continue
+            }
+            if rec.arena_chunks.len() >= MR_MAX_ARENA_CHUNKS || rec.arena_section_count >= MR_MAX_ARENA_SECTIONS {
+                mr_note_incomplete_terrain(mut rec)
+                continue
+            }
+            if mr_chunk_view_in_dim(srv, dim_code, cpos) is .Some(col) {
+                mr_capture_arena_chunk_if_room(srv, mut rec, dim_code, col)
+            }
+        }
+    }
+}
+
+priv fn mr_snapshot_section_voxels(sec: xb_world_core.ChunkSection) -> Vec<u16> {
+    let vox: Vec<u16> = Vec.with_capacity(4096u64)
+    for y in 0u64..16u64 {
+        for z in 0u64..16u64 {
+            for x in 0u64..16u64 {
+                vox.push(mr_u32_to_u16_clamped(sec.get_block(x, y, z)))
+            }
+        }
+    }
+    vox
+}
+
+priv fn mr_push_delta_bounded(
+    mut rec: MrActiveRecording,
+    rel_tick: u32,
+    rdim: u8,
+    min_y: i32,
+    max_y: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+    old_st: u16,
+    new_st: u16,
+    mut emitted: u64,
+) -> u64 {
+    if old_st == new_st || emitted >= MR_MAX_SHADOW_DELTAS_PER_TICK {
+        return emitted
+    }
+    if x < rec.min_x || x > rec.max_x || y < min_y || y > max_y || z < rec.min_z || z > rec.max_z {
+        return emitted
+    }
+    if rec.deltas.len() >= MR_MAX_DELTAS {
+        if !rec.delta_overflow {
+            rec.delta_overflow = true
+            mr_push_marker(mut rec, rel_tick, "archive.gap", "block delta cap reached")
+        }
+        return emitted
+    }
+    rec.deltas.push(xb_replay.BcBlockDelta {
+        tick: rel_tick,
+        dim: rdim,
+        x,
+        y: y.to_i16(),
+        z,
+        old_state: old_st,
+        new_state: new_st,
+    })
+    emitted + 1u64
+}
+
+priv fn mr_find_shadow_sec(secs: [MrShadowSection], sy: i8) -> Option<u64> {
+    for i in 0u64..secs.len() {
+        if secs[i].sy == sy {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn mr_scan_chunk(
+    srv: ServerState,
+    mut rec: MrActiveRecording,
+    dim_code: u8,
+    cpos: xb_math.ChunkPos,
+    rel_tick: u32,
+    mut emitted: u64,
+) -> u64 {
+    if !mr_chunk_in_region(rec, cpos.x, cpos.z) {
+        return emitted
+    }
+    let .Some(col) = mr_chunk_view_in_dim(srv, dim_code, cpos) else {
+        return emitted
+    }
+    mr_capture_arena_chunk_if_room(srv, mut rec, dim_code, col)
+
+    let .Some(w) = mr_rec_world_for_dim(rec, dim_code) else {
+        return emitted
+    }
+    let rdim = w.rdim
+    let world_min_y = w.min_y
+    let world_max_y = w.max_y
+    let key = mr_chunk_key(dim_code, cpos.x, cpos.z)
+    let base_x = cpos.x << 4i32
+    let base_z = cpos.z << 4i32
+
+    let existing_opt = rec.shadow_chunks.remove(key)
+    let is_new = existing_opt.is_none()
+    if is_new && rec.shadow_chunks.len() >= MR_MAX_SHADOW_CHUNKS {
+        return emitted
+    }
+
+    let sh_chunk = match move existing_opt {
+        .Some(prev) => move prev,
+        .None => MrShadowChunk {
+            key: key.clone(),
+            dim_code,
+            cx: cpos.x,
+            cz: cpos.z,
+            sections: [],
+            last_scan_tick: srv.tick,
+        },
+    }
+
+    let next_secs: Vec<MrShadowSection> = []
+    let old_sec_count = sh_chunk.sections.len()
+    if rec.shadow_section_count >= old_sec_count {
+        rec.shadow_section_count -= old_sec_count
+    } else {
+        rec.shadow_section_count = 0u64
+    }
+
+    for si in 0u64..col.sections.len() {
+        let sec = col.sections[si]
+        let sec_world_y = col.min_y + (si * 16u64).to_i32()
+        let sy_i32 = sec_world_y >> 4i32
+        if sy_i32 < -128i32 || sy_i32 > 127i32 {
+            continue
+        }
+        let sy = sy_i32.to_i8()
+        let old_idx_opt = mr_find_shadow_sec(sh_chunk.sections.view_of(), sy)
+
+        if sec.non_empty_block_count == 0u16 {
+            if !is_new {
+                if old_idx_opt is .Some(oi) {
+                    let old_vox = sh_chunk.sections[oi].voxels
+                    for idx in 0u64..old_vox.len() {
+                        let ov = old_vox[idx]
+                        if ov != 0u16 {
+                            let ly = ((idx >> 8u64) & 15u64).to_i32()
+                            let lz = ((idx >> 4u64) & 15u64).to_i32()
+                            let lx = (idx & 15u64).to_i32()
+                            emitted = mr_push_delta_bounded(
+                                mut rec, rel_tick, rdim, world_min_y, world_max_y, base_x + lx, sec_world_y + ly, base_z + lz, ov, 0u16, mut emitted,
+                            )
+                        }
+                    }
+                }
+            }
+            continue
+        }
+
+        if old_idx_opt is .Some(oi) {
+            let old_vox = sh_chunk.sections[oi].voxels
+            let updated: Vec<u16> = Vec.with_capacity(4096u64)
+            let idx: u64 = 0u64
+            for y in 0u64..16u64 {
+                for z in 0u64..16u64 {
+                    for x in 0u64..16u64 {
+                        let nv = mr_u32_to_u16_clamped(sec.get_block(x, y, z))
+                        let ov = if idx < old_vox.len() { old_vox[idx] } else { 0u16 }
+                        if ov != nv {
+                            emitted = mr_push_delta_bounded(
+                                mut rec, rel_tick, rdim, world_min_y, world_max_y, base_x + x.to_i32(), sec_world_y + y.to_i32(), base_z + z.to_i32(), ov, nv, mut emitted,
+                            )
+                        }
+                        updated.push(nv)
+                        idx += 1u64
+                    }
+                }
+            }
+            if rec.shadow_section_count < MR_MAX_SHADOW_SECTIONS {
+                rec.shadow_section_count += 1u64
+                next_secs.push(MrShadowSection { sy, voxels: move updated })
+            }
+        } else {
+            if !is_new {
+                for y in 0u64..16u64 {
+                    for z in 0u64..16u64 {
+                        for x in 0u64..16u64 {
+                            let nv = mr_u32_to_u16_clamped(sec.get_block(x, y, z))
+                            if nv != 0u16 {
+                                emitted = mr_push_delta_bounded(
+                                    mut rec, rel_tick, rdim, world_min_y, world_max_y, base_x + x.to_i32(), sec_world_y + y.to_i32(), base_z + z.to_i32(), 0u16, nv, mut emitted,
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+            if rec.shadow_section_count < MR_MAX_SHADOW_SECTIONS {
+                rec.shadow_section_count += 1u64
+                next_secs.push(MrShadowSection { sy, voxels: mr_snapshot_section_voxels(sec) })
+            }
+        }
+    }
+
+    sh_chunk.sections = move next_secs
+    sh_chunk.last_scan_tick = srv.tick
+    rec.shadow_chunks.insert(key.clone(), move sh_chunk)
+    if is_new {
+        rec.shadow_order.push(move key)
+    }
+    emitted
+}
+
+priv fn mr_sample_blocks_bounded(srv: ServerState, mut rec: MrActiveRecording, rel_tick: u32) {
+    if rec.deltas.len() >= MR_MAX_DELTAS {
+        return
+    }
+    let cur_epoch = srv.block_mutation_epoch
+    let dirty_epoch = cur_epoch != rec.last_mutation_epoch
+    let scanned: u64 = 0u64
+    let emitted: u64 = 0u64
+
+    // First ensure chunks under online players in any recorded world are baselined.
+    let pids = srv.play_conns.items_view()
+    for i in 0u64..pids.len() {
+        if scanned >= MR_MAX_CHUNKS_SCANNED_PER_TICK || emitted >= MR_MAX_SHADOW_DELTAS_PER_TICK {
+            break
+        }
+        let cid = pids[i]
+        let .Some(s) = srv.sessions.get_view(cid) else { continue }
+        if s.vitals.gamemode == .Spectator || !mr_participant_allowed(rec, s.name) { continue }
+        let dim = stage10_player_dim(srv.stage10, cid)
+        let dim_code = s8_dim_to_u8(dim)
+        if !mr_rec_contains_dim(rec, dim_code) { continue }
+        let cx = floor_to_i32(s.x) >> 4i32
+        let cz = floor_to_i32(s.z) >> 4i32
+        let key = mr_chunk_key(dim_code, cx, cz)
+        if !dirty_epoch && rec.shadow_chunks.contains(key) {
+            continue
+        }
+        if rec.chunk_baseline_captured && !dirty_epoch && rec.shadow_chunks.len() >= MR_MAX_SHADOW_CHUNKS {
+            continue
+        }
+        emitted = mr_scan_chunk(srv, mut rec, dim_code, xb_math.ChunkPos.new(cx, cz), rel_tick, mut emitted)
+        scanned += 1u64
+    }
+
+    // If no mutation happened since the last full sweep, skip voxel scanning entirely.
+    if rec.chunk_baseline_captured && !dirty_epoch {
+        return
+    }
+    if dirty_epoch && cur_epoch != rec.scan_epoch_target {
+        rec.scan_epoch_target = cur_epoch
+        rec.scan_cursor = 0u64
+    }
+
+    // Baseline a few loaded chunks across the ordered recorded worlds when player count is 0.
+    if !rec.chunk_baseline_captured {
+        for wi in 0u64..rec.worlds.len() {
+            if scanned >= MR_MAX_CHUNKS_SCANNED_PER_TICK || rec.shadow_chunks.len() >= MR_MAX_SHADOW_CHUNKS {
+                break
+            }
+            let dim_code = rec.worlds[wi].dim_code
+            let keys = mr_world_chunk_keys(srv, dim_code)
+            for i in 0u64..keys.len() {
+                if scanned >= MR_MAX_CHUNKS_SCANNED_PER_TICK || rec.shadow_chunks.len() >= MR_MAX_SHADOW_CHUNKS {
+                    break
+                }
+                let cpos = xb_math.ChunkPos.unpack_long(keys[i])
+                if !mr_chunk_in_region(rec, cpos.x, cpos.z) { continue }
+                let key = mr_chunk_key(dim_code, cpos.x, cpos.z)
+                if rec.shadow_chunks.contains(key) { continue }
+                emitted = mr_scan_chunk(srv, mut rec, dim_code, cpos, rel_tick, mut emitted)
+                scanned += 1u64
+            }
+        }
+        rec.chunk_baseline_captured = true
+        if !dirty_epoch {
+            rec.last_mutation_epoch = cur_epoch
+            return
+        }
+    }
+
+    // Advance rolling sweep across shadowed chunks until every shadowed chunk has seen this epoch.
+    let total_shadow = rec.shadow_order.len()
+    if total_shadow == 0u64 {
+        rec.last_mutation_epoch = cur_epoch
+        return
+    }
+    while scanned < MR_MAX_CHUNKS_SCANNED_PER_TICK
+        && emitted < MR_MAX_SHADOW_DELTAS_PER_TICK
+        && rec.scan_cursor < total_shadow
+    {
+        let skey = rec.shadow_order[rec.scan_cursor].clone()
+        rec.scan_cursor += 1u64
+        let coords_opt: Option<(u8, i32, i32, u64)> = match rec.shadow_chunks.get_view(skey) {
+            .Some(sc) => .Some((sc.dim_code, sc.cx, sc.cz, sc.last_scan_tick)),
+            .None => .None,
+        }
+        if coords_opt is .Some((dc, cx, cz, last_st)) {
+            if last_st != srv.tick {
+                emitted = mr_scan_chunk(srv, mut rec, dc, xb_math.ChunkPos.new(cx, cz), rel_tick, mut emitted)
+                scanned += 1u64
+            }
+        }
+    }
+    if rec.scan_cursor >= total_shadow {
+        rec.scan_cursor = 0u64
+        rec.last_mutation_epoch = rec.scan_epoch_target
+    }
+}
+
+priv fn mr_flush_coalesce_buf(
+    mut buf: Vec<xb_replay.BcBlockDelta>,
+    mut idx_map: Map<str, u64>,
+    mut out: Vec<xb_replay.BcBlockDelta>,
+) {
+    for i in 0u64..buf.len() {
+        let d = buf[i]
+        if d.old_state != d.new_state {
+            out.push(d)
+        }
+    }
+    buf.clear()
+    idx_map.clear()
+}
+
+/// Coalesces same-tick block mutations at identical `(dim, x, y, z)` coordinates:
+/// `A -> B -> C` collapses to `A -> C`; `A -> B -> A` and `A -> A` are dropped.
+pub fn mr_coalesce_block_deltas(move deltas: Vec<xb_replay.BcBlockDelta>) -> Vec<xb_replay.BcBlockDelta> {
+    if deltas.is_empty() {
+        return deltas
+    }
+    let out: Vec<xb_replay.BcBlockDelta> = Vec.with_capacity(deltas.len())
+    let buf: Vec<xb_replay.BcBlockDelta> = []
+    let idx_map: Map<str, u64> = Map.new()
+    let cur_tick = deltas[0u64].tick
+
+    for i in 0u64..deltas.len() {
+        let d = deltas[i]
+        if d.old_state == d.new_state {
+            continue
+        }
+        if d.tick != cur_tick {
+            mr_flush_coalesce_buf(mut buf, mut idx_map, mut out)
+            cur_tick = d.tick
+        }
+        let key = "${d.dim}:${d.x}:${d.y}:${d.z}"
+        match idx_map.lookup(key) {
+            .Some(pos) => {
+                buf[pos].new_state = d.new_state
+            },
+            .None => {
+                let pos = buf.len()
+                buf.push(d)
+                idx_map.insert(move key, pos)
+            },
+        }
+    }
+    mr_flush_coalesce_buf(mut buf, mut idx_map, mut out)
+    out
+}
+
+priv const MR_MS_PER_TICK: u64 = 50u64
+
+priv fn mr_skip_json_ws(s: str, start: u64) -> u64 {
+    let n = s.len()
+    let i = start
+    while i < n {
+        let b = s.byte(i)
+        if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 {
+            i += 1u64
+        } else {
+            break
+        }
+    }
+    i
+}
+
+priv fn mr_skip_json_string(s: str, start: u64) -> Option<u64> {
+    let n = s.len()
+    if start >= n || s.byte(start) != 34u8 {
+        return .None
+    }
+    let i = start + 1u64
+    while i < n {
+        let b = s.byte(i)
+        if b == 92u8 {
+            i += 2u64
+            continue
+        }
+        if b == 34u8 {
+            return .Some(i + 1u64)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn mr_skip_json_value(s: str, start: u64) -> Option<u64> {
+    let n = s.len()
+    if start >= n {
+        return .None
+    }
+    let first = s.byte(start)
+    if first == 34u8 {
+        return mr_skip_json_string(s, start)
+    }
+    if first == 123u8 || first == 91u8 {
+        let depth: u64 = 0u64
+        let i = start
+        while i < n {
+            let c = s.byte(i)
+            if c == 34u8 {
+                let .Some(end) = mr_skip_json_string(s, i) else { return .None }
+                i = end
+                continue
+            }
+            if c == 123u8 || c == 91u8 {
+                depth += 1u64
+            } else if c == 125u8 || c == 93u8 {
+                if depth == 0u64 {
+                    return .None
+                }
+                depth -= 1u64
+                if depth == 0u64 {
+                    return .Some(i + 1u64)
+                }
+            }
+            i += 1u64
+        }
+        return .None
+    }
+    let i = start
+    while i < n {
+        let c = s.byte(i)
+        if c == 44u8 || c == 125u8 || c == 93u8 || c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8 {
+            break
+        }
+        i += 1u64
+    }
+    .Some(i)
+}
+
+/// Keeps archive metadata coherent with the authoritative recording tick span:
+/// replaces only a top-level non-negative integer `elapsed_ms` with
+/// `duration_ticks * 50`, preserving every other field and nested/string values.
+priv fn mr_align_meta_duration(raw: str, duration_ticks: u32) -> str {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return ""
+    }
+    let n = trimmed.len()
+    let open = mr_skip_json_ws(trimmed, 0u64)
+    if open >= n || trimmed.byte(open) != 123u8 {
+        return xb_api.own_str(trimmed)
+    }
+    let replacement = "${duration_ticks.to_u64() * MR_MS_PER_TICK}"
+    let out = std.bytes.Bytes.with_capacity(n + 8u64)
+    let copied: u64 = 0u64
+    let changed = false
+    let done = false
+    let i = open + 1u64
+    while i < n && !done {
+        i = mr_skip_json_ws(trimmed, i)
+        if i >= n || trimmed.byte(i) != 34u8 {
+            break
+        }
+        let key_start = i
+        let .Some(key_end) = mr_skip_json_string(trimmed, key_start) else { break }
+        i = mr_skip_json_ws(trimmed, key_end)
+        if i >= n || trimmed.byte(i) != 58u8 {
+            break
+        }
+        i = mr_skip_json_ws(trimmed, i + 1u64)
+        let val_start = i
+        let .Some(val_end) = mr_skip_json_value(trimmed, val_start) else { break }
+        let key_matches = (key_end - key_start) == 12u64
+            && trimmed[key_start..key_end] == "\"elapsed_ms\""
+        if key_matches && val_end > val_start {
+            let digits = true
+            for j in val_start..val_end {
+                let c = trimmed.byte(j)
+                if c < 48u8 || c > 57u8 {
+                    digits = false
+                    break
+                }
+            }
+            if digits {
+                out.push_str(trimmed[copied..val_start])
+                out.push_str(replacement)
+                copied = val_end
+                changed = true
+            }
+        }
+        i = mr_skip_json_ws(trimmed, val_end)
+        if i < n && trimmed.byte(i) == 44u8 {
+            i += 1u64
+        } else if i < n && trimmed.byte(i) == 125u8 {
+            done = true
+        } else {
+            break
+        }
+    }
+    if !changed {
+        return xb_api.own_str(trimmed)
+    }
+    out.push_str(trimmed[copied..n])
+    out.into_str_lossy()
+}
+
+priv fn mr_finalize_to_pending(
+    move rec: MrActiveRecording,
+    duration_ticks: u32,
+) -> MrPendingFinish {
+    if rec.arena_incomplete && !rec.arena_gap_recorded {
+        rec.arena_gap_recorded = true
+        let captured = rec.arena_chunks.len()
+        let dropped = rec.arena_dropped_chunks
+        mr_push_marker(
+            mut rec,
+            duration_ticks,
+            "archive.gap",
+            "incomplete terrain: captured=$captured dropped=$dropped cap=$MR_MAX_ARENA_CHUNKS",
+        )
+    }
+    let aligned_meta = mr_align_meta_duration(rec.meta_json, duration_ticks)
+    let coalesced = mr_coalesce_block_deltas(move rec.deltas)
+    let arena_sha: [u8; 32] = [0u8; 32]
+    let embedded: Option<xb_replay.BcArenaSnapshot> = .None
+    let arena_missing = false
+
+    if !rec.seed_only {
+        if rec.arena_chunks.is_empty() {
+            arena_missing = true
+        } else {
+            let min_cx = rec.arena_chunks[0u64].cx
+            let max_cx = min_cx
+            let min_cz = rec.arena_chunks[0u64].cz
+            let max_cz = min_cz
+            for i in 1u64..rec.arena_chunks.len() {
+                let c = rec.arena_chunks[i]
+                if c.cx < min_cx { min_cx = c.cx }
+                if c.cx > max_cx { max_cx = c.cx }
+                if c.cz < min_cz { min_cz = c.cz }
+                if c.cz > max_cz { max_cz = c.cz }
+            }
+            let arena = xb_replay.BcArenaSnapshot {
+                mc_data_version: MR_DATA_VERSION,
+                origin_x: rec.origin_x,
+                origin_z: rec.origin_z,
+                min_cx,
+                max_cx,
+                min_cz,
+                max_cz,
+                chunks: move rec.arena_chunks,
+            }
+            let raw_arena = xb_replay.bc_encode_arena_raw(arena)
+            arena_sha = std.crypto.sha256(raw_arena.view_of())
+            embedded = .Some(move arena)
+        }
+    }
+
+    let file = xb_replay.BcReplayFile.new()
+    file.header = xb_replay.BcReplayHeader {
+        mc_data_version: MR_DATA_VERSION,
+        round_id: rec.safe_id.clone(),
+        mode: rec.safe_mode.clone(),
+        started_at_ms: rec.started_at_ms,
+        duration_ticks,
+        origin_x: rec.origin_x,
+        origin_z: rec.origin_z,
+        half_size: rec.half_size,
+        arena_sha256: arena_sha,
+        roster: move rec.roster,
+        seeds: rec.seeds,
+    }
+    file.deltas = move coalesced
+    file.poses = move rec.poses
+    file.events = move rec.events
+    file.projectiles = move rec.projectiles
+    file.mobs = move rec.mobs
+    file.markers = move rec.markers
+    file.meta_json = move aligned_meta
+    file.embedded_arena = move embedded
+    file.item_meta = move rec.item_meta
+    file.inv_deltas = move rec.inv_deltas
+    file.hud_deltas = move rec.hud_deltas
+
+    MrPendingFinish {
+        owner: move rec.owner,
+        safe_owner: move rec.safe_owner,
+        result_id: move rec.result_id,
+        safe_id: move rec.safe_id,
+        safe_mode: move rec.safe_mode,
+        file: move file,
+        arena_missing,
+    }
+}
+
+priv fn mr_is_valid_bcrp_v7(raw: [u8]) -> bool {
+    raw.len() >= 10u64
+        && raw[0u64] == 66u8
+        && raw[1u64] == 67u8
+        && raw[2u64] == 82u8
+        && raw[3u64] == 80u8
+        && raw[4u64] == 7u8
+        && raw[5u64] == 0u8
+}
+
+priv fn mr_is_valid_gzip(gz: [u8]) -> bool {
+    gz.len() >= 18u64
+        && gz[0u64] == 0x1fu8
+        && gz[1u64] == 0x8bu8
+        && gz[2u64] == 0x08u8
+}
+
+priv fn mr_gzip_isize_matches(gz: [u8], raw_len: u64) -> bool {
+    let n = gz.len()
+    if n < 18u64 {
+        return false
+    }
+    let isize = gz[n - 4u64].to_u32()
+        | (gz[n - 3u64].to_u32() << 8u32)
+        | (gz[n - 2u64].to_u32() << 16u32)
+        | (gz[n - 1u64].to_u32() << 24u32)
+    isize == (raw_len & 4294967295u64).to_u32()
+}
+
+priv const MR_MAX_PARTIAL_ATTEMPTS: u64 = 64u64
+
+priv fn mr_io_err_tag(err: std.sys.IoError) -> str {
+    match err.kind {
+        .NotFound => "not_found",
+        .Denied => "denied",
+        .Exists => "exists",
+        .NotDir => "not_dir",
+        .IsDir => "is_dir",
+        .Invalid => "invalid",
+        .NotEmpty => "not_empty",
+        .TimedOut => "timed_out",
+        .BrokenPipe => "broken_pipe",
+        .UnexpectedEof => "eof",
+        .WouldBlock => "would_block",
+        .Other { code } => "os_$code",
+    }
+}
+
+priv fn mr_join_err(primary: str, tag: str, secondary: str) -> str {
+    "${primary}_${tag}_${secondary}"
+}
+
+priv fn mr_lstat_opt(path: str) -> Result<Option<std.sys.Stat>, str> needs { std.sys.Fs } {
+    try {
+        .Ok(.Some(std.sys.Fs.lstat(path)?))
+    } catch {
+        std.sys.IoError { kind, path: ep } => {
+            if kind is .NotFound {
+                .Ok(.None)
+            } else {
+                .Err(mr_io_err_tag(std.sys.IoError { kind, path: ep }))
+            }
+        },
+    }
+}
+
+priv fn mr_close_fd_err(move fd: std.os.Fd) -> Result<(), str> needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.close(move fd)?
+        .Ok(())
+    } catch {
+        std.sys.IoError { kind, path: ep } => {
+            .Err(mr_io_err_tag(std.sys.IoError { kind, path: ep }))
+        },
+    }
+}
+
+priv fn mr_remove_owned_partial(
+    partial_path: str,
+    owned_stat: std.sys.Stat,
+    res_runs: str,
+    flavor: std.path.PathFlavor,
+) -> Result<(), str> needs { std.sys.Fs } {
+    if partial_path.is_empty() || !partial_path.ends_with(".partial") {
+        return .Err("unsafe_partial_path")
+    }
+    if wimp_has_control_or_nul(partial_path) || wimp_has_dot_dot_segment(partial_path) {
+        return .Err("unsafe_partial_path")
+    }
+    let cur = match mr_lstat_opt(partial_path) {
+        .Ok(.Some(st)) => st,
+        .Ok(.None) => return .Ok(()),
+        .Err(tag) => return .Err(tag.clone()),
+    }
+    if cur.kind is .Symlink || !(cur.kind is .File) || !wimp_file_ids_match(owned_stat, cur) {
+        return .Err("unsafe_partial_target")
+    }
+    let res_opt: Result<Option<str>, str> = try {
+        .Ok(.Some(std.sys.Fs.resolve(partial_path)?))
+    } catch {
+        std.sys.IoError { kind, path: ep } => {
+            if kind is .NotFound {
+                .Ok(.None)
+            } else {
+                .Err(mr_io_err_tag(std.sys.IoError { kind, path: ep }))
+            }
+        },
+    }
+    let res_partial = match res_opt {
+        .Ok(.Some(p)) => p,
+        .Ok(.None) => return .Ok(()),
+        .Err(tag) => return .Err(tag.clone()),
+    }
+    if res_partial == res_runs || !std.path.is_under_in(flavor, res_partial, res_runs) {
+        return .Err("partial_path_escape")
+    }
+    try {
+        std.sys.Fs.remove(partial_path)?
+        .Ok(())
+    } catch {
+        std.sys.IoError { kind, path: ep } => {
+            if kind is .NotFound {
+                .Ok(())
+            } else {
+                .Err(mr_io_err_tag(std.sys.IoError { kind, path: ep }))
+            }
+        },
+    }
+}
+
+priv fn mr_error_with_cleanup(
+    primary: str,
+    partial_path: str,
+    owned_stat: std.sys.Stat,
+    res_runs: str,
+    flavor: std.path.PathFlavor,
+) -> str needs { std.sys.Fs } {
+    match mr_remove_owned_partial(partial_path, owned_stat, res_runs, flavor) {
+        .Ok(()) => primary.clone(),
+        .Err(clean_err) => mr_join_err(primary, "cleanup", clean_err),
+    }
+}
+
+priv fn mr_stat_and_verify_partial(
+    candidate: str,
+    fd: std.os.Fd,
+) -> Result<std.sys.Stat, str> needs { std.sys.Fs } {
+    let fst = try {
+        std.sys.Fs.stat_fd(fd)?
+    } catch {
+        std.sys.IoError { kind, path: ep } => {
+            return .Err("stat_partial_${mr_io_err_tag(std.sys.IoError { kind, path: ep })}")
+        },
+    }
+    if !(fst.kind is .File) {
+        return .Err("unsafe_partial_target")
+    }
+    let lst = match mr_lstat_opt(candidate) {
+        .Ok(.Some(st)) => st,
+        .Ok(.None) => return .Err("partial_vanished"),
+        .Err(tag) => return .Err("stat_partial_$tag"),
+    }
+    if lst.kind is .Symlink || !(lst.kind is .File) || !wimp_file_ids_match(lst, fst) {
+        return .Err("unsafe_partial_target")
+    }
+    .Ok(fst)
+}
+
+priv fn mr_write_partial_once(
+    candidate: str,
+    gz: [u8],
+    res_runs: str,
+    flavor: std.path.PathFlavor,
+) -> Option<Result<std.sys.Stat, str>> needs { std.sys.Fs } {
+    let fd = try {
+        std.sys.Fs.open(candidate, .CreateNew)?
+    } catch {
+        std.sys.IoError { kind, path: ep } => {
+            if kind is .Exists {
+                return .None
+            }
+            return .Some(.Err("open_failed_${mr_io_err_tag(std.sys.IoError { kind, path: ep })}"))
+        },
+    }
+    let owned_stat = match mr_stat_and_verify_partial(candidate, fd) {
+        .Ok(st) => st,
+        .Err(msg) => {
+            let err_msg = match mr_close_fd_err(move fd) {
+                .Ok(()) => msg.clone(),
+                .Err(ce) => mr_join_err(msg, "close", ce),
+            }
+            return .Some(.Err(err_msg))
+        },
+    }
+    let write_res: Result<(), str> = try {
+        std.sys.Fs.write_all(fd, gz)?
+        std.sys.Fs.sync(fd, .Stable)?
+        let st = std.sys.Fs.stat_fd(fd)?
+        if !(st.kind is .File) || st.len != gz.len() {
+            .Err("partial_size_mismatch")
+        } else {
+            .Ok(())
+        }
+    } catch {
+        std.sys.IoError { kind, path: ep } => {
+            .Err("write_failed_${mr_io_err_tag(std.sys.IoError { kind, path: ep })}")
+        },
+    }
+    let close_res = mr_close_fd_err(move fd)
+    if write_res is .Err(wmsg) {
+        let primary = match close_res {
+            .Ok(()) => wmsg.clone(),
+            .Err(ce) => mr_join_err(wmsg, "close", ce),
+        }
+        return .Some(.Err(mr_error_with_cleanup(primary, candidate, owned_stat, res_runs, flavor)))
+    }
+    if close_res is .Err(cmsg) {
+        return .Some(.Err(mr_error_with_cleanup("close_failed_$cmsg", candidate, owned_stat, res_runs, flavor)))
+    }
+    .Some(.Ok(owned_stat))
+}
+
+priv fn mr_write_gzip_atomic_verified(
+    root_dir: str,
+    runs_dir: str,
+    final_path: str,
+    gz: [u8],
+) -> Result<(), str> needs { std.sys.Fs } {
+    if !mr_is_valid_gzip(gz) {
+        return .Err("gzip_failed")
+    }
+    if root_dir.is_empty() || runs_dir.is_empty() || final_path.is_empty() {
+        return .Err("unsafe_target_path")
+    }
+    if wimp_has_control_or_nul(root_dir)
+        || wimp_has_control_or_nul(runs_dir)
+        || wimp_has_control_or_nul(final_path)
+        || wimp_has_dot_dot_segment(root_dir)
+        || wimp_has_dot_dot_segment(runs_dir)
+        || wimp_has_dot_dot_segment(final_path)
+        || !final_path.ends_with(".bcreplay")
+    {
+        return .Err("unsafe_target_path")
+    }
+    let final_parent = try {
+        std.path.parent(final_path)?
+    } catch {
+        NotFound { .. } => return .Err("unsafe_target_path"),
+    }
+    if std.path.normalize(final_parent) != std.path.normalize(runs_dir) {
+        return .Err("path_escape")
+    }
+
+    match mr_lstat_opt(root_dir) {
+        .Ok(.Some(rst)) => {
+            if rst.kind is .Symlink || !(rst.kind is .Dir) {
+                return .Err("unsafe_root_target")
+            }
+        },
+        .Ok(.None) => {},
+        .Err(tag) => return .Err("stat_root_$tag"),
+    }
+    match mr_lstat_opt(runs_dir) {
+        .Ok(.Some(dst)) => {
+            if dst.kind is .Symlink || !(dst.kind is .Dir) {
+                return .Err("unsafe_dir_target")
+            }
+        },
+        .Ok(.None) => {},
+        .Err(tag) => return .Err("stat_dir_$tag"),
+    }
+
+    try {
+        std.sys.Fs.make_dir_all(runs_dir)?
+    } catch {
+        std.sys.IoError { kind, path: ep } => {
+            return .Err("mkdir_failed_${mr_io_err_tag(std.sys.IoError { kind, path: ep })}")
+        },
+    }
+    let root_st = match mr_lstat_opt(root_dir) {
+        .Ok(.Some(st)) => st,
+        .Ok(.None) => return .Err("root_vanished"),
+        .Err(tag) => return .Err("stat_root_$tag"),
+    }
+    if root_st.kind is .Symlink || !(root_st.kind is .Dir) {
+        return .Err("unsafe_root_target")
+    }
+    let runs_st = match mr_lstat_opt(runs_dir) {
+        .Ok(.Some(st)) => st,
+        .Ok(.None) => return .Err("dir_vanished"),
+        .Err(tag) => return .Err("stat_dir_$tag"),
+    }
+    if runs_st.kind is .Symlink || !(runs_st.kind is .Dir) {
+        return .Err("unsafe_dir_target")
+    }
+
+    let res_root = try {
+        std.sys.Fs.resolve(root_dir)?
+    } catch {
+        std.sys.IoError { kind, path: ep } => {
+            return .Err("resolve_root_${mr_io_err_tag(std.sys.IoError { kind, path: ep })}")
+        },
+    }
+    let res_runs = try {
+        std.sys.Fs.resolve(runs_dir)?
+    } catch {
+        std.sys.IoError { kind, path: ep } => {
+            return .Err("resolve_dir_${mr_io_err_tag(std.sys.IoError { kind, path: ep })}")
+        },
+    }
+    let flavor = std.path.host_flavor()
+    if res_runs == res_root || !std.path.is_under_in(flavor, res_runs, res_root) {
+        return .Err("path_escape")
+    }
+
+    match mr_lstat_opt(final_path) {
+        .Ok(.Some(tst)) => {
+            if tst.kind is .Symlink || !(tst.kind is .File) {
+                return .Err("unsafe_target")
+            }
+            let res_final = try {
+                std.sys.Fs.resolve(final_path)?
+            } catch {
+                std.sys.IoError { kind, path: ep } => {
+                    return .Err("resolve_target_${mr_io_err_tag(std.sys.IoError { kind, path: ep })}")
+                },
+            }
+            if res_final == res_runs || !std.path.is_under_in(flavor, res_final, res_runs) {
+                return .Err("path_escape")
+            }
+        },
+        .Ok(.None) => {},
+        .Err(tag) => return .Err("stat_target_$tag"),
+    }
+
+    let (seed_pid, seed_nonce) = std.sys.Fs.temp_seed("bcreplay")
+    let pid_u64: u64 = if seed_pid < 0i32 { 0u64 } else { seed_pid.to_u64() }
+    let base_nonce = seed_nonce ^ pid_u64
+    let partial_path = ""
+    let owned_stat_opt: Option<std.sys.Stat> = .None
+    for attempt in 0u64..MR_MAX_PARTIAL_ATTEMPTS {
+        let candidate = "$final_path.$pid_u64-$base_nonce-$attempt.partial"
+        match mr_write_partial_once(candidate, gz, res_runs, flavor) {
+            .None => continue,
+            .Some(.Err(msg)) => return .Err(msg.clone()),
+            .Some(.Ok(st)) => {
+                partial_path = move candidate
+                owned_stat_opt = .Some(st)
+                break
+            },
+        }
+    }
+    let .Some(owned_stat) = owned_stat_opt else {
+        return .Err("partial_alloc_failed")
+    }
+
+    let runs_now = match mr_lstat_opt(runs_dir) {
+        .Ok(.Some(st)) => st,
+        .Ok(.None) => return .Err(mr_error_with_cleanup("dir_vanished", partial_path, owned_stat, res_runs, flavor)),
+        .Err(tag) => return .Err(mr_error_with_cleanup("stat_dir_$tag", partial_path, owned_stat, res_runs, flavor)),
+    }
+    if runs_now.kind is .Symlink || !(runs_now.kind is .Dir) || !wimp_file_ids_match(runs_st, runs_now) {
+        return .Err(mr_error_with_cleanup("unsafe_dir_target", partial_path, owned_stat, res_runs, flavor))
+    }
+    let res_runs_now = try {
+        std.sys.Fs.resolve(runs_dir)?
+    } catch {
+        std.sys.IoError { kind, path: ep } => {
+            return .Err(mr_error_with_cleanup(
+                "resolve_dir_${mr_io_err_tag(std.sys.IoError { kind, path: ep })}",
+                partial_path,
+                owned_stat,
+                res_runs,
+                flavor,
+            ))
+        },
+    }
+    if res_runs_now != res_runs || res_runs_now == res_root || !std.path.is_under_in(flavor, res_runs_now, res_root) {
+        return .Err(mr_error_with_cleanup("path_escape", partial_path, owned_stat, res_runs, flavor))
+    }
+    match mr_lstat_opt(final_path) {
+        .Ok(.Some(tst2)) => {
+            if tst2.kind is .Symlink || !(tst2.kind is .File) {
+                return .Err(mr_error_with_cleanup("unsafe_target", partial_path, owned_stat, res_runs, flavor))
+            }
+            let res_final2 = try {
+                std.sys.Fs.resolve(final_path)?
+            } catch {
+                std.sys.IoError { kind, path: ep } => {
+                    return .Err(mr_error_with_cleanup(
+                        "resolve_target_${mr_io_err_tag(std.sys.IoError { kind, path: ep })}",
+                        partial_path,
+                        owned_stat,
+                        res_runs,
+                        flavor,
+                    ))
+                },
+            }
+            if res_final2 == res_runs || !std.path.is_under_in(flavor, res_final2, res_runs) {
+                return .Err(mr_error_with_cleanup("path_escape", partial_path, owned_stat, res_runs, flavor))
+            }
+        },
+        .Ok(.None) => {},
+        .Err(tag) => return .Err(mr_error_with_cleanup("stat_target_$tag", partial_path, owned_stat, res_runs, flavor)),
+    }
+    let partial_now = match mr_lstat_opt(partial_path) {
+        .Ok(.Some(st)) => st,
+        .Ok(.None) => return .Err("partial_vanished"),
+        .Err(tag) => return .Err("stat_partial_$tag"),
+    }
+    if partial_now.kind is .Symlink || !(partial_now.kind is .File) || !wimp_file_ids_match(owned_stat, partial_now) {
+        return .Err("unsafe_partial_target")
+    }
+
+    try {
+        std.sys.Fs.rename(partial_path, final_path)?
+    } catch {
+        std.sys.IoError { kind, path: ep } => {
+            let primary = "rename_failed_${mr_io_err_tag(std.sys.IoError { kind, path: ep })}"
+            return .Err(mr_error_with_cleanup(primary, partial_path, owned_stat, res_runs, flavor))
+        },
+    }
+
+    // Confirm published archive stays confined, matches our synced inode and length, and reads back as gzip.
+    let vfd = try {
+        std.sys.Fs.open(final_path, .ReadNonBlockNoFollow)?
+    } catch {
+        std.sys.IoError { kind, path: ep } => {
+            return .Err("verify_open_${mr_io_err_tag(std.sys.IoError { kind, path: ep })}")
+        },
+    }
+    let verify_res: Result<(), str> = try {
+        let res_final = std.sys.Fs.resolve(final_path)?
+        if res_final == res_runs || !std.path.is_under_in(flavor, res_final, res_runs) {
+            .Err("verify_path_escape")
+        } else {
+            let fst = std.sys.Fs.stat_fd(vfd)?
+            if !(fst.kind is .File) || fst.len != gz.len() {
+                .Err("verify_size_mismatch")
+            } else if !wimp_file_ids_match(owned_stat, fst) {
+                .Err("verify_identity_mismatch")
+            } else {
+                let head = std.sys.Fs.read_exact_at(vfd, 0u64, 3u64)?
+                if head.len() != 3u64 || head[0u64] != 0x1fu8 || head[1u64] != 0x8bu8 || head[2u64] != 0x08u8 {
+                    .Err("verify_header_mismatch")
+                } else {
+                    .Ok(())
+                }
+            }
+        }
+    } catch {
+        std.sys.IoError { kind, path: ep } => {
+            .Err("verify_stat_${mr_io_err_tag(std.sys.IoError { kind, path: ep })}")
+        },
+    }
+    let vclose_res = mr_close_fd_err(move vfd)
+    if verify_res is .Err(vmsg) {
+        return match vclose_res {
+            .Ok(()) => .Err(vmsg),
+            .Err(ce) => .Err(mr_join_err(vmsg, "close", ce)),
+        }
+    }
+    if vclose_res is .Err(ce) {
+        return .Err("verify_close_$ce")
+    }
+    .Ok(())
+}
+
+priv fn mr_is_safe_path_segment(name: str) -> bool {
+    !name.is_empty()
+        && name != "."
+        && name != ".."
+        && !name.contains("/")
+        && !name.contains("\\")
+        && !wimp_has_control_or_nul(name)
+        && !wimp_has_dot_dot_segment(name)
+}
+
+priv fn mr_delete_replay_verified(
+    root_dir: str,
+    safe_owner: str,
+    safe_id: str,
+) -> Result<str, str> needs { std.sys.Fs } {
+    if root_dir.is_empty() || !mr_is_safe_path_segment(safe_owner) || !mr_is_safe_path_segment(safe_id) {
+        return .Err("unsafe_target_path")
+    }
+    if wimp_has_control_or_nul(root_dir) || wimp_has_dot_dot_segment(root_dir) {
+        return .Err("unsafe_target_path")
+    }
+    let root_st = match mr_lstat_opt(root_dir) {
+        .Ok(.Some(st)) => st,
+        .Ok(.None) => return .Err("not_found"),
+        .Err(tag) => return .Err("stat_root_$tag"),
+    }
+    if root_st.kind is .Symlink || !(root_st.kind is .Dir) {
+        return .Err("unsafe_root_target")
+    }
+    let res_root = try {
+        std.sys.Fs.resolve(root_dir)?
+    } catch {
+        std.sys.IoError { kind, path: ep } => {
+            return .Err("resolve_root_${mr_io_err_tag(std.sys.IoError { kind, path: ep })}")
+        },
+    }
+    let flavor = std.path.host_flavor()
+    let owner_dir = std.path.join(root_dir, safe_owner)
+    let owner_st = match mr_lstat_opt(owner_dir) {
+        .Ok(.Some(st)) => st,
+        .Ok(.None) => return .Err("not_found"),
+        .Err(tag) => return .Err("stat_owner_$tag"),
+    }
+    if owner_st.kind is .Symlink || !(owner_st.kind is .Dir) {
+        return .Err("unsafe_owner_target")
+    }
+    let res_owner = try {
+        std.sys.Fs.resolve(owner_dir)?
+    } catch {
+        std.sys.IoError { kind, path: ep } => {
+            return .Err("resolve_owner_${mr_io_err_tag(std.sys.IoError { kind, path: ep })}")
+        },
+    }
+    if res_owner == res_root || !std.path.is_under_in(flavor, res_owner, res_root) {
+        return .Err("path_escape")
+    }
+    let entries: Vec<std.sys.DirEntry> = try {
+        std.sys.Fs.list(owner_dir)?
+    } catch {
+        std.sys.IoError { kind, path: ep } => {
+            return .Err("list_failed_${mr_io_err_tag(std.sys.IoError { kind, path: ep })}")
+        },
+    }
+    let filename = "$safe_id.bcreplay"
+    let matched_count: u64 = 0u64
+    let matched_path = ""
+    let matched_rel = ""
+    let matched_res_mode = ""
+    let matched_stat_opt: Option<std.sys.Stat> = .None
+    let saw_unsafe = false
+
+    for i in 0u64..entries.len() {
+        let mode_name = entries[i].name.clone()
+        if !mr_is_safe_path_segment(mode_name) {
+            continue
+        }
+        let mode_dir = std.path.join(owner_dir, mode_name)
+        let mode_st = match mr_lstat_opt(mode_dir) {
+            .Ok(.Some(st)) => st,
+            .Ok(.None) => continue,
+            .Err(_) => continue,
+        }
+        if mode_st.kind is .Symlink || !(mode_st.kind is .Dir) {
+            saw_unsafe = true
+            continue
+        }
+        let res_mode_opt: Option<str> = try {
+            .Some(std.sys.Fs.resolve(mode_dir)?)
+        } catch {
+            std.sys.IoError { .. } => .None,
+        }
+        let .Some(res_mode) = res_mode_opt else { continue }
+        if res_mode == res_owner || !std.path.is_under_in(flavor, res_mode, res_owner) {
+            saw_unsafe = true
+            continue
+        }
+        let candidate = std.path.join(mode_dir, filename)
+        let cand_st = match mr_lstat_opt(candidate) {
+            .Ok(.Some(st)) => st,
+            .Ok(.None) => continue,
+            .Err(tag) => return .Err("stat_target_$tag"),
+        }
+        if cand_st.kind is .Symlink || !(cand_st.kind is .File) {
+            saw_unsafe = true
+            continue
+        }
+        let res_cand = try {
+            std.sys.Fs.resolve(candidate)?
+        } catch {
+            std.sys.IoError { kind, path: ep } => {
+                return .Err("resolve_target_${mr_io_err_tag(std.sys.IoError { kind, path: ep })}")
+            },
+        }
+        if res_cand == res_mode || !std.path.is_under_in(flavor, res_cand, res_mode) {
+            saw_unsafe = true
+            continue
+        }
+        matched_count += 1u64
+        if matched_count > 1u64 {
+            return .Err("ambiguous_replay")
+        }
+        matched_path = move candidate
+        matched_rel = "$safe_owner/$mode_name/$filename"
+        matched_res_mode = move res_mode
+        matched_stat_opt = .Some(cand_st)
+    }
+    if matched_count == 0u64 {
+        if saw_unsafe {
+            return .Err("unsafe_target")
+        }
+        return .Err("not_found")
+    }
+    let .Some(cand_st) = matched_stat_opt else {
+        return .Err("not_found")
+    }
+    let owner_now = match mr_lstat_opt(owner_dir) {
+        .Ok(.Some(st)) => st,
+        .Ok(.None) => return .Err("not_found"),
+        .Err(tag) => return .Err("stat_owner_$tag"),
+    }
+    if owner_now.kind is .Symlink || !(owner_now.kind is .Dir) || !wimp_file_ids_match(owner_st, owner_now) {
+        return .Err("unsafe_owner_target")
+    }
+    let cand_now = match mr_lstat_opt(matched_path) {
+        .Ok(.Some(st)) => st,
+        .Ok(.None) => return .Err("not_found"),
+        .Err(tag) => return .Err("stat_target_$tag"),
+    }
+    if cand_now.kind is .Symlink || !(cand_now.kind is .File) || !wimp_file_ids_match(cand_st, cand_now) {
+        return .Err("unsafe_target")
+    }
+    let res_cand_now = try {
+        std.sys.Fs.resolve(matched_path)?
+    } catch {
+        std.sys.IoError { kind, path: ep } => {
+            return .Err("resolve_target_${mr_io_err_tag(std.sys.IoError { kind, path: ep })}")
+        },
+    }
+    if res_cand_now == matched_res_mode || !std.path.is_under_in(flavor, res_cand_now, matched_res_mode) {
+        return .Err("path_escape")
+    }
+    try {
+        std.sys.Fs.remove(matched_path)?
+    } catch {
+        std.sys.IoError { kind, path: ep } => {
+            return .Err("remove_failed_${mr_io_err_tag(std.sys.IoError { kind, path: ep })}")
+        },
+    }
+    .Ok(move matched_rel)
+}
+
+/// Encodes, gzip-compresses, atomically writes, verifies queued finished replays
+/// under `<root>/<safe-owner>/<safe-mode>/<safe-id>.bcreplay`, and executes queued
+/// owner-safe single-file deletions.
+/// Saves report `ok:<rel-path>`; deletes report `deleted:<rel-path>`; rejections report `error:<reason>`.
+pub fn match_record_flush(mut srv: ServerState) needs { std.sys.Fs } {
+    if srv.match_recorder.pending_finish.is_empty() && srv.match_recorder.pending_delete.is_empty() {
+        return
+    }
+    let root_dir = ops_match_replay_root(srv)
+
+    if !srv.match_recorder.pending_finish.is_empty() {
+        let queue = std.mem.replace(mut srv.match_recorder.pending_finish, [])
+        for item in move queue {
+            if item.arena_missing {
+                let reason = "no_arena_data"
+                srv.match_recorder.failed_count += 1u64
+                srv.match_recorder.last_error = xb_api.own_str(reason)
+                mr_report_result(mut srv, item.owner, item.result_id, "error:$reason")
+                continue
+            }
+            let raw = xb_replay.bc_encode_raw(item.file)
+            if !mr_is_valid_bcrp_v7(raw.view_of()) {
+                let reason = "encode_failed"
+                srv.match_recorder.failed_count += 1u64
+                srv.match_recorder.last_error = xb_api.own_str(reason)
+                mr_report_result(mut srv, item.owner, item.result_id, "error:$reason")
+                continue
+            }
+            let gz = std.compress.gzip.compress(raw.view_of())
+            if !mr_is_valid_gzip(gz.view_of()) || !mr_gzip_isize_matches(gz.view_of(), raw.len()) {
+                let reason = "gzip_failed"
+                srv.match_recorder.failed_count += 1u64
+                srv.match_recorder.last_error = xb_api.own_str(reason)
+                mr_report_result(mut srv, item.owner, item.result_id, "error:$reason")
+                continue
+            }
+            let owner_dir = std.path.join(root_dir, item.safe_owner)
+            let owner_check: Result<(), str> = match mr_lstat_opt(owner_dir) {
+                .Ok(.Some(ost)) => {
+                    if ost.kind is .Symlink || !(ost.kind is .Dir) {
+                        .Err("unsafe_owner_target")
+                    } else {
+                        .Ok(())
+                    }
+                },
+                .Ok(.None) => .Ok(()),
+                .Err(tag) => .Err("stat_owner_$tag"),
+            }
+            if owner_check is .Err(reason) {
+                let clean = mr_sanitize_reason(reason)
+                srv.match_recorder.failed_count += 1u64
+                srv.match_recorder.last_error = xb_api.own_str(clean)
+                mr_report_result(mut srv, item.owner, item.result_id, "error:$clean")
+                continue
+            }
+            let runs_dir = std.path.join(owner_dir, item.safe_mode)
+            let filename = "${item.safe_id}.bcreplay"
+            let final_path = std.path.join(runs_dir, filename)
+            let rel_path = "${item.safe_owner}/${item.safe_mode}/$filename"
+
+            match mr_write_gzip_atomic_verified(root_dir, runs_dir, final_path, gz.view_of()) {
+                .Ok(()) => {
+                    srv.match_recorder.completed_count += 1u64
+                    srv.match_recorder.last_written_path = rel_path.clone()
+                    srv.match_recorder.last_error = ""
+                    mr_report_result(mut srv, item.owner, item.result_id, "ok:$rel_path")
+                },
+                .Err(reason) => {
+                    let clean = mr_sanitize_reason(reason)
+                    srv.match_recorder.failed_count += 1u64
+                    srv.match_recorder.last_error = xb_api.own_str(clean)
+                    mr_report_result(mut srv, item.owner, item.result_id, "error:$clean")
+                },
+            }
+        }
+    }
+
+    if !srv.match_recorder.pending_delete.is_empty() {
+        let del_queue = std.mem.replace(mut srv.match_recorder.pending_delete, [])
+        for item in move del_queue {
+            match mr_delete_replay_verified(root_dir, item.safe_owner, item.safe_id) {
+                .Ok(rel_path) => {
+                    srv.match_recorder.deleted_count += 1u64
+                    srv.match_recorder.last_error = ""
+                    mr_report_result(mut srv, item.owner, item.result_id, "deleted:$rel_path")
+                },
+                .Err(reason) => {
+                    let clean = mr_sanitize_reason(reason)
+                    srv.match_recorder.failed_count += 1u64
+                    srv.match_recorder.last_error = xb_api.own_str(clean)
+                    mr_report_result(mut srv, item.owner, item.result_id, "error:$clean")
+                },
+            }
+        }
+    }
+}

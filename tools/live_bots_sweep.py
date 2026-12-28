@@ -18,13 +18,13 @@ or modifying any bot assertion/check/threshold:
 
 Transport architecture:
   - The 13 Mineflayer bots run on the unmodified 26.1 (protocol 775) dependency
-    tree (--node-modules) through two dedicated loopback xbeichen-proxy Via
+    tree (--node-modules) through two dedicated loopback xbeichen_proxy Via
     fronts (one per backend, [via].default-backend-protocol=779, offline mode,
     player-info-forwarding-mode="none").
   - The scripts are staged into a unique scratch subpath under --scratch-root
     (or system temp / $TMPDIR); the source BeichenMC repo is never written to.
   - Unmodified Mineflayer 4.39.0 (26.1, protocol 775) never emits `tick_end`
-    (0x0d), and xbeichen-proxy only synthesizes ClientTickEnd for <1.21.2
+    (0x0d), and xbeichen_proxy only synthesizes ClientTickEnd for <1.21.2
     clients, causing Vanilla 26.4.1 to disconnect with "Invalid move player
     packet received" on the second movement packet in one tick (e.g. teleport
     position_look followed by physics position). In the scratch copy of
@@ -72,7 +72,7 @@ Usage:
       --vanilla-data /path/to/vanilla-data-2641 \\
       --beichen-root /path/to/beichenmc \\
       --node-modules /path/to/node_modules \\
-      --proxy-bin /path/to/xbeichen-proxy \\
+      --proxy-bin /path/to/xbeichen_proxy \\
       [--proxy-data-dir DIR] [--only combat,kb_diff] \\
       [--jobs 1] [--no-parallel-engines] \\
       [--soak-seconds 120] [--soak-bots 2] [--json-out report.json]
@@ -102,6 +102,7 @@ from dataclasses import dataclass, field
 from typing import Any, Optional
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+REPO_ROOT = os.path.abspath(os.path.join(SCRIPT_DIR, ".."))
 if SCRIPT_DIR not in sys.path:
     sys.path.insert(0, SCRIPT_DIR)
 
@@ -486,8 +487,29 @@ def default_node_modules(beichen_root: str) -> str:
     return os.path.join(beichen_root, "tools", "bots", "node_modules")
 
 
-def default_proxy_bin() -> str:
-    return os.environ.get("XB_PROXY_BIN") or shutil.which("xbeichen-proxy") or ""
+def default_proxy_bin(xbeichen_bin: Optional[str] = None) -> str:
+    env_bin = os.environ.get("XB_PROXY_BIN", "").strip()
+    if env_bin:
+        return env_bin
+    candidates: list[str] = []
+    if xbeichen_bin:
+        candidates.append(
+            os.path.join(
+                os.path.dirname(os.path.abspath(xbeichen_bin)),
+                "xbeichen_proxy",
+            )
+        )
+    candidates.extend(
+        [
+            os.path.join(REPO_ROOT, "xbeichen_proxy"),
+            os.path.join(REPO_ROOT, "dist", "xbeichen_proxy"),
+            os.path.join(REPO_ROOT, "build", "xbeichen_proxy"),
+        ]
+    )
+    for cand in candidates:
+        if os.path.isfile(cand) and os.access(cand, os.X_OK):
+            return cand
+    return shutil.which("xbeichen_proxy") or ""
 
 
 def parse_only_list(raw: str) -> list[str]:
@@ -3379,7 +3401,10 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
         "--proxy-bin",
         metavar="BIN",
         default=None,
-        help="xbeichen-proxy binary (env: XB_PROXY_BIN, or PATH lookup)",
+        help=(
+            "xbeichen_proxy binary (env: XB_PROXY_BIN; default: sibling of "
+            "--xbeichen, core dist/ or build/, or PATH)"
+        ),
     )
     ap.add_argument(
         "--proxy-data-dir",
@@ -3480,7 +3505,11 @@ def main(argv: Optional[list[str]] = None) -> int:
         return 2
 
     node_modules = args.node_modules or default_node_modules(args.beichen_root)
-    proxy_bin = args.proxy_bin if args.proxy_bin is not None else default_proxy_bin()
+    proxy_bin = (
+        args.proxy_bin
+        if args.proxy_bin is not None
+        else default_proxy_bin(args.xbeichen)
+    )
     proxy_data_dir = args.proxy_data_dir or args.vanilla_data
 
     node_bin, java_bin, prereq_errors = validate_prerequisites(

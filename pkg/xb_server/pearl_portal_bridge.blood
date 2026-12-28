@@ -1,0 +1,232 @@
+/// Ender Pearl portal traversal and impact handlers extracted from `pvp_bridge.blood`
+/// to keep grandfathered `pvp_bridge.blood` non-growing under the 3000-line gate.
+namespace xb_server
+
+/// Checks whether a live `EnderPearl` projectile traversed an active End portal or
+/// End gateway along `(ox, oy, oz) -> hit/proj`. On traversal, consumes the carrier,
+/// clears tracked weapon/kill state and lands the owner at the pearl destination.
+priv fn pvp_pearl_try_portal_transfer(
+    mut srv: ServerState,
+    p_dim: u8,
+    proj: xb_combat.Projectile,
+    ox: f64,
+    oy: f64,
+    oz: f64,
+    hit: xb_combat.ProjectileHit,
+    carrier_opt: Option<u32>,
+    carrier_eid: i32,
+) -> bool needs { std.sys.Fs, xb_net.NetTransport, xb_plugins.HotLoader } {
+    if proj.kind != xb_combat.ProjectileKind.EnderPearl {
+        return false
+    }
+    let end_x = if hit.kind == xb_combat.HitKind.None { proj.x } else { hit.hit_x }
+    let end_y = if hit.kind == xb_combat.HitKind.None { proj.y } else { hit.hit_y }
+    let end_z = if hit.kind == xb_combat.HitKind.None { proj.z } else { hit.hit_z }
+    let hit_block: Option<xb_math.BlockPos> = if hit.kind == xb_combat.HitKind.Block {
+        .Some(hit.block_pos)
+    } else {
+        .None
+    }
+    let .Some(phit) = s10_pearl_portal_hit_with_entry(srv, p_dim, ox, oy, oz, end_x, end_y, end_z, hit_block) else {
+        return false
+    }
+    let ptarget = (phit.0, phit.1, phit.2)
+    let entry_pos = phit.3
+    let owner = find_conn_by_entity_id(srv, proj.owner_id)
+    if ptarget.1 && owner is .Some(raw) && !dt_player_seen_credits(srv, raw) {
+        return false
+    }
+    if carrier_opt is .Some(cslot) {
+        despawn_projectile_carrier(mut srv, cslot)
+    }
+    if carrier_eid > 0 {
+        let _ = srv.stage8.projectile_weapons.remove(carrier_eid)
+        let _ = srv.stage8.projectile_kills.remove(carrier_eid)
+    }
+    if owner is .Some(owner_raw) {
+        pvp_pearl_land_through_portal_at(mut srv, owner_raw, ptarget, dim_of_code(p_dim), .Some(entry_pos))
+    }
+    true
+}
+
+priv fn pvp_pearl_land_through_portal(
+    mut srv: ServerState,
+    owner: u64,
+    target: (xb_survival.SurvivalDim, bool, bool),
+) needs { std.sys.Fs, xb_net.NetTransport, xb_plugins.HotLoader } {
+    let entry_dim = stage10_player_dim(srv.stage10, owner)
+    pvp_pearl_land_through_portal_at(mut srv, owner, target, entry_dim, .None)
+}
+
+priv fn pvp_pearl_land_through_portal_at(
+    mut srv: ServerState,
+    owner: u64,
+    target: (xb_survival.SurvivalDim, bool, bool),
+    entry_dim: xb_survival.SurvivalDim,
+    entry_opt: Option<xb_math.BlockPos>,
+) needs { std.sys.Fs, xb_net.NetTransport, xb_plugins.HotLoader } {
+    let allowed = match srv.sessions.get_view(owner) {
+        .Some(s) => !s.vitals.dead && (!s.inventory.sleeping || stage10_player_dim(srv.stage10, owner) != target.0),
+        .None => false,
+    }
+    if !allowed || (target.1 && !dt_player_seen_credits(srv, owner)) { return }
+    let reply = dt_transfer_in(mut srv, owner, target.0, target.1, target.2, entry_dim, entry_opt, true)
+    if reply.starts_with("Portal ") {
+        dt_apply_pearl_landing_effects(mut srv, owner)
+    }
+}
+
+/// Lands a live virtual player bot at a pearl's pre-step impact position,
+/// guarding against removed, dead, invalid-coordinate, or cross-world actors.
+priv fn vp_pearl_on_impact(
+    mut srv: ServerState,
+    owner_id: i32,
+    expected_dim: Option<u8>,
+    px: f64,
+    py: f64,
+    pz: f64,
+) needs { xb_net.NetTransport } {
+    if !is_valid_coord(px) || !is_valid_coord(py) || !is_valid_coord(pz) {
+        return
+    }
+    let .Some(vp) = srv.virtual_players.entries.remove(owner_id) else {
+        return
+    }
+    if expected_dim is .Some(p_dim) && vp.dim != p_dim {
+        srv.virtual_players.entries.insert(owner_id, move vp)
+        return
+    }
+    if vp.dead || vp.health <= 0.0f32 {
+        srv.virtual_players.entries.insert(owner_id, move vp)
+        return
+    }
+    let _ = s8_dismount_entity(mut srv, owner_id, false, true)
+    let old_x = vp.x
+    let old_y = vp.y
+    let old_z = vp.z
+    vp.x = px
+    vp.y = py
+    vp.z = pz
+    vp.vx = 0.0
+    vp.vy = 0.0
+    vp.vz = 0.0
+    vp.fall_distance = 0.0
+    vp.impulse_y = .None
+    let pos_changed = px != old_x || py != old_y || pz != old_z
+    if pos_changed {
+        vp_vis_update_pos(mut srv, owner_id, vp.dim, px, pz)
+        vp_vis_prune_watchers_for_move(mut srv, mut vp)
+    }
+    let hurt = vp_hurt_state(srv, vp)
+    let armor = vp_armor_profile(srv, vp, .EnderPearl, 0.0f32)
+    let res = xb_combat.apply_hurt_with_iframes(hurt, 5.0f32, .EnderPearl, armor, .None)
+    if res.applied {
+        vp.hurt_invuln_ticks = res.new_invuln_ticks
+        vp.last_hurt_raw = res.new_last_hurt_raw
+        vp.health = res.new_health
+        vp.absorption = res.new_absorption
+        vp.dead = res.died
+        if res.died {
+            vp.absorption = 0.0f32
+            vp.sprinting = false
+            vp.using_item = false
+            vp.fire_ticks = 0i32
+        }
+        if !res.totem_triggered {
+            vp_sync_hp_kv(mut srv, mut vp)
+            vp_broadcast_metadata_diff(mut srv, mut vp)
+        }
+    }
+    let vyaw = vp.yaw
+    let vpitch = vp.pitch
+    let vog = vp.on_ground
+    srv.virtual_players.entries.insert(owner_id, move vp)
+    if pos_changed {
+        vp_broadcast_move(mut srv, owner_id, px, py, pz, vyaw, vpitch, vog, true, false, false)
+    }
+    if res.applied {
+        srv.writer.clear()
+        xb_proto.HurtAnimation { entity_id: owner_id, yaw: vyaw }.encode(mut srv.writer)
+        vp_broadcast_to_watchers(mut srv, owner_id, xb_proto.PLAY_CB_HURT_ANIMATION)
+        let dtype_id = damage_type_wire_id(srv, .EnderPearl)
+        srv.writer.clear()
+        xb_proto.DamageEvent {
+            entity_id: owner_id,
+            source_type: dtype_id,
+            source_cause_id: -1,
+            source_direct_id: -1,
+            source_position: .None,
+        }.encode(mut srv.writer)
+        vp_broadcast_to_watchers(mut srv, owner_id, xb_proto.PLAY_CB_DAMAGE_EVENT)
+        if res.totem_triggered {
+            if srv.virtual_players.entries.remove(owner_id) is .Some(vp_t) {
+                let _ = vp_apply_totem_save(mut srv, mut vp_t, .None)
+                srv.virtual_players.entries.insert(owner_id, move vp_t)
+            }
+        } else if res.died {
+            vp_broadcast_death_feedback(mut srv, owner_id, px, py, pz)
+        } else {
+            vp_broadcast_sound(mut srv, owner_id, .None, "minecraft:entity.player.hurt", px, py, pz, 1.0f32, 1.0f32)
+        }
+    }
+    vp_broadcast_sound(mut srv, owner_id, .None, "minecraft:entity.player.teleport", px, py, pz, 1.0f32, 1.0f32)
+}
+
+/// A pearl lands at its pre-step position, not at the collision plane.
+priv fn pvp_pearl_on_impact(
+    mut srv: ServerState,
+    owner_id: i32,
+    p_dim: u8,
+    px: f64,
+    py: f64,
+    pz: f64,
+) needs { std.sys.Fs, xb_net.NetTransport } {
+    if !is_valid_coord(px) || !is_valid_coord(py) || !is_valid_coord(pz) {
+        return
+    }
+    let .Some(owner_raw) = find_conn_by_entity_id(srv, owner_id) else {
+        vp_pearl_on_impact(mut srv, owner_id, .Some(p_dim), px, py, pz)
+        return
+    }
+    let .Some(owner_s) = srv.sessions.remove(owner_raw) else {
+        return
+    }
+    if !owner_s.vitals.dead && !owner_s.inventory.sleeping {
+        let _ = s8_dismount_entity(mut srv, owner_id, false, true)
+        owner_s.x = px
+        owner_s.y = py
+        owner_s.z = pz
+        owner_s.last_tick_x = px
+        owner_s.last_tick_y = py
+        owner_s.last_tick_z = pz
+        owner_s.vel_x = 0.0
+        owner_s.vel_y = 0.0
+        owner_s.vel_z = 0.0
+        owner_s.fall_distance = 0.0
+        owner_s.vx_horiz = 0.0
+        owner_s.vz_horiz = 0.0
+        let pyaw = owner_s.yaw
+        let ppitch = owner_s.pitch
+        let pog = owner_s.on_ground
+        sync_session_to_entity_table(mut srv, owner_s)
+        players_cache_update_pose(mut srv.players_cache, owner_raw, px, py, pz, pyaw, ppitch, pog)
+        let tid = dt_next_teleport_id(mut srv)
+        srv.writer.clear()
+        xb_proto.PlayerPosition {
+            teleport_id: tid,
+            change: xb_proto.PositionMoveRotation {
+                x: px, y: py, z: pz,
+                dx: 0.0, dy: 0.0, dz: 0.0,
+                y_rot: 0.0f32, x_rot: 0.0f32,
+            },
+            relatives: DT_REL_ENDER_PEARL,
+        }.encode(mut srv.writer)
+        let _ = send_packet_from_writer(mut srv, owner_s.conn_id, xb_proto.PLAY_CB_PLAYER_POSITION)
+        let conn_id = owner_s.conn_id
+        srv.sessions.insert(owner_raw, move owner_s)
+        handle_player_chunk_center_change(mut srv, conn_id, px, py, pz)
+        dt_apply_pearl_landing_effects(mut srv, owner_raw)
+        return
+    }
+    srv.sessions.insert(owner_raw, move owner_s)
+}

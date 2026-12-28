@@ -1,0 +1,132 @@
+/// Focused regression tests for coral mushroom and coral block placement parity.
+namespace xb_worldgen
+
+priv fn fvt_fill_water_region(cx: i32, cz: i32) -> Region3x3 {
+    let resolver = BlockStateResolver.from_fallback(move WorldgenBlocks.default_fallback())
+    let water = resolver.blocks.water
+    let reg = Region3x3.empty(cx, cz, .Overworld, BIOME_PLAINS, move resolver)
+    let wx0 = (cx - 1) * 16
+    let wz0 = (cz - 1) * 16
+    for ox in 0..48 {
+        let wx = wx0 + ox.to_i32()
+        for oz in 0..48 {
+            let wz = wz0 + oz.to_i32()
+            for oy in 20..50 {
+                let _ = reg.set_block_with_flags(wx, oy.to_i32(), wz, water, 2)
+            }
+        }
+    }
+    reg
+}
+
+test "coral mushroom returns false without consuming rng when coral_blocks tag is empty" {
+    let r = BlockStateResolver.from_fallback(move WorldgenBlocks.default_fallback())
+    let pack = FeatureDataPack.empty(r)
+    let reg = fvt_fill_water_region(0, 0)
+    let rng = xb_rng.WorldgenRandom.new(xb_rng.RandomSource.xoroshiro(12345))
+    let rng_ref = xb_rng.WorldgenRandom.new(xb_rng.RandomSource.xoroshiro(12345))
+    let ok = ft_vg_place_coral_mushroom_in_pack(pack, mut reg, xb_math.BlockPos.new(8, 32, 8), mut rng)
+    assert(!ok)
+    assert(rng.next_int_bounded(1000000) == rng_ref.next_int_bounded(1000000))
+}
+
+test "coral block replaces water and corals tag and places facing wall fans" {
+    let r = BlockStateResolver.from_fallback(move WorldgenBlocks.default_fallback())
+    let pack = FeatureDataPack.empty(r)
+    let coral_blk = r.tube_coral_block
+    let coral_plant = 9001u32
+    let fan_n = 9100u32
+    let fan_e = 9101u32
+    let fan_s = 9102u32
+    let fan_w = 9103u32
+    pack.coral_block_defaults.push(coral_blk)
+    pack.coral_plant_defaults.push(coral_plant)
+    pack.wall_coral_defaults.push(fan_n)
+    pack.wall_coral_facing_states.push(fan_n)
+    pack.wall_coral_facing_states.push(fan_e)
+    pack.wall_coral_facing_states.push(fan_s)
+    pack.wall_coral_facing_states.push(fan_w)
+    let _ = pack.tags.add_tag("minecraft:corals", mut [coral_plant])
+    pack.sea_pickle_states.push(9201u32)
+    pack.sea_pickle_states.push(9202u32)
+    pack.sea_pickle_states.push(9203u32)
+    pack.sea_pickle_states.push(9204u32)
+
+    let reg = fvt_fill_water_region(0, 0)
+    // Dry above must fail without writing.
+    let _ = reg.set_block_with_flags(8, 33, 8, r.blocks.air, 2)
+    let rng_dry = xb_rng.WorldgenRandom.new(xb_rng.RandomSource.xoroshiro(1))
+    assert(!ft_vg_place_coral_block_in_pack(pack, mut reg, xb_math.BlockPos.new(8, 32, 8), coral_blk, mut rng_dry))
+    assert(reg.get_block(8, 32, 8) == r.blocks.water)
+
+    // Water above + coral_plant at target must be replaceable.
+    let _ = reg.set_block_with_flags(8, 33, 8, r.blocks.water, 2)
+    let _ = reg.set_block_with_flags(8, 32, 8, coral_plant, 2)
+    let rng_rep = xb_rng.WorldgenRandom.new(xb_rng.RandomSource.xoroshiro(7))
+    assert(ft_vg_place_coral_block_in_pack(pack, mut reg, xb_math.BlockPos.new(8, 32, 8), coral_blk, mut rng_rep))
+    assert(reg.get_block(8, 32, 8) == coral_blk)
+
+    // Across multiple seeds, at least one east wall fan must be placed with east facing state.
+    let saw_east = false
+    for s in 0..64 {
+        let reg2 = fvt_fill_water_region(0, 0)
+        let rng2 = xb_rng.WorldgenRandom.new(xb_rng.RandomSource.xoroshiro(s.to_i64() + 100))
+        let ok = ft_vg_place_coral_block_in_pack(pack, mut reg2, xb_math.BlockPos.new(8, 32, 8), coral_blk, mut rng2)
+        assert(ok)
+        if reg2.get_block(9, 32, 8) == fan_e {
+            saw_east = true
+            break
+        }
+    }
+    assert(saw_east)
+}
+
+test "coral mushroom builds hollow shell and skips non-water origin cell" {
+    let r = BlockStateResolver.from_fallback(move WorldgenBlocks.default_fallback())
+    let pack = FeatureDataPack.empty(r)
+    pack.coral_block_defaults.push(r.tube_coral_block)
+    pack.coral_block_defaults.push(r.brain_coral_block)
+    let reg = fvt_fill_water_region(0, 0)
+    // Make origin itself stone; Vanilla still runs the shell loop and places elsewhere.
+    let _ = reg.set_block_with_flags(8, 32, 8, r.blocks.stone, 2)
+    let rng = xb_rng.WorldgenRandom.new(xb_rng.RandomSource.xoroshiro(42))
+    assert(ft_vg_place_coral_mushroom_in_pack(pack, mut reg, xb_math.BlockPos.new(8, 32, 8), mut rng))
+    let placed_count: u64 = 0u64
+    for wx in 8..16 {
+        for wy in 28..40 {
+            for wz in 8..16 {
+                let st = reg.get_block(wx.to_i32(), wy.to_i32(), wz.to_i32())
+                if st == r.tube_coral_block || st == r.brain_coral_block {
+                    placed_count += 1u64
+                }
+            }
+        }
+    }
+    assert(placed_count > 0u64)
+    assert(reg.get_block(8, 32, 8) == r.blocks.stone)
+}
+
+test "deep nested overlay chain executes coral block decoration past depth 6" {
+    let r = BlockStateResolver.from_fallback(move WorldgenBlocks.default_fallback())
+    let leaf_state = r.tube_coral_block
+    let pack = FeatureDataPack.empty(r)
+    let reg = fvt_fill_water_region(0, 0)
+    let rng = xb_rng.WorldgenRandom.new(xb_rng.RandomSource.xoroshiro(7))
+    // Mirror warm_ocean_vegetation -> coral_tree -> coral/*_block -> block_decoration
+    // -> weighted_random_selector -> simple_block (placed depth 10, configured depth 11).
+    let leaf_sp = pack.state_arena.push_simple(leaf_state)
+    let leaf_cf = pack.configured.len().to_u32()
+    pack.configured.push(ConfiguredFeatureDef { id: "t:leaf", kind_name: "minecraft:simple_block", kind: .SimpleBlock(leaf_sp) })
+    let cur_pf = pack.placed.len().to_u32()
+    pack.placed.push(PlacedFeatureDef { id: "t:p5", feature_idx: leaf_cf, modifiers: [] })
+    for i in 0..5 {
+        let cf_i = pack.configured.len().to_u32()
+        pack.configured.push(ConfiguredFeatureDef { id: "t:ov_$i", kind_name: "minecraft:overlay", kind: .Overlay([cur_pf]) })
+        let pf_i = pack.placed.len().to_u32()
+        pack.placed.push(PlacedFeatureDef { id: "t:p_$i", feature_idx: cf_i, modifiers: [] })
+        cur_pf = pf_i
+    }
+    let ok = execute_placed_feature(pack, cur_pf, mut reg, xb_math.BlockPos.new(8, 32, 8), mut rng, 0, false, 0)
+    assert(ok)
+    assert(reg.get_block(8, 32, 8) == leaf_state)
+}

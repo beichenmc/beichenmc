@@ -8,15 +8,18 @@ priv fn new_loaded_ctx() -> xb_api.HotPluginContext {
     ctx
 }
 
-test "abi_version matches HOT_ABI_VERSION" {
-    assert abi_version() == xb_api.HOT_ABI_VERSION
+test "abi_version matches HOT_ABI_VERSION_SCHEMA" {
+    assert abi_version() == xb_api.HOT_ABI_VERSION_SCHEMA
 }
 
 test "group allowlist inheritance and namespaced bypass blocking" {
     let ctx = new_loaded_ctx()
 
-    // Default group allows expected baseline commands.
-    assert is_command_allowed(ctx, "default", "/help")
+    // Command schema is registered on load.
+    assert ctx.command_schema() is .Some(schema) && schema.contains("\"ver\"") && schema.contains("\"plugins\"")
+
+    // Default group uses Rust block-list mode: ordinary commands pass,
+    // help/version/plugin/me/namespaced roots are hidden.
     assert is_command_allowed(ctx, "default", "list")
     assert is_command_allowed(ctx, "default", "/msg Alice hi")
     assert is_command_allowed(ctx, "default", "/tell Bob hi")
@@ -26,19 +29,29 @@ test "group allowlist inheritance and namespaced bypass blocking" {
     assert is_command_allowed(ctx, "default", "/chatcolor red")
     assert is_command_allowed(ctx, "default", "/sit")
 
-    // Default group blocks staff/admin and namespaced plugin bypass commands.
-    assert !is_command_allowed(ctx, "default", "/vanish")
-    assert !is_command_allowed(ctx, "default", "/tp")
-    assert !is_command_allowed(ctx, "default", "/stop")
+    assert !is_command_allowed(ctx, "default", "/help")
+    assert !is_command_allowed(ctx, "default", "/?")
+    assert !is_command_allowed(ctx, "default", "/ver")
+    assert !is_command_allowed(ctx, "default", "/version")
+    assert !is_command_allowed(ctx, "default", "/about")
+    assert !is_command_allowed(ctx, "default", "/bukkit")
+    assert !is_command_allowed(ctx, "default", "/icanhasbukkit")
+    assert !is_command_allowed(ctx, "default", "/me hello")
+    assert !is_command_allowed(ctx, "default", "/pl")
+    assert !is_command_allowed(ctx, "default", "/plugins")
     assert !is_command_allowed(ctx, "default", "/bukkit:plugins")
     assert !is_command_allowed(ctx, "default", "/bukkit:pl")
+    assert !is_command_allowed(ctx, "default", "/bukkit:ver")
+    assert !is_command_allowed(ctx, "default", "/bukkit:version")
+    assert !is_command_allowed(ctx, "default", "/bukkit:about")
+    assert !is_command_allowed(ctx, "default", "/bukkit:?")
+    assert !is_command_allowed(ctx, "default", "/bukkit:help")
     assert !is_command_allowed(ctx, "default", "/minecraft:me hello")
-    assert !is_command_allowed(ctx, "default", "/plugin:cmd")
     assert !is_command_allowed(ctx, "default", "/minecraft:help")
 
-    // Staff inherits default + adds vanish, invsee, co, tp, still blocks namespaced bypasses.
-    assert is_command_allowed(ctx, "staff", "/help")
-    assert is_command_allowed(ctx, "staff", "/sit")
+    // Staff inherits default blocks + adds vanish, invsee, co, tp (allow-list mode without `*`).
+    assert !is_command_allowed(ctx, "staff", "/help")
+    assert !is_command_allowed(ctx, "staff", "/sit")
     assert is_command_allowed(ctx, "staff", "/vanish")
     assert is_command_allowed(ctx, "staff", "/invsee Alice")
     assert is_command_allowed(ctx, "staff", "/co i")
@@ -51,6 +64,7 @@ test "group allowlist inheritance and namespaced bypass blocking" {
     assert is_command_allowed(ctx, "admin", "/stop")
     assert is_command_allowed(ctx, "admin", "/vanish")
     assert is_command_allowed(ctx, "admin", "/plugin:cmd")
+    assert is_command_allowed(ctx, "admin", "/help")
 
     // Explicit allow of a namespaced command unblocks only that command.
     let _ = allow_group_command(mut ctx, "staff", "minecraft:me")
@@ -74,8 +88,18 @@ test "group allowlist inheritance and namespaced bypass blocking" {
 test "HOT_EVENT_COMMAND intercepts plugins, blocks disallowed, and allows visible commands" {
     let ctx = new_loaded_ctx()
 
-    // /pl, /plugins, /bukkit:pl, /bukkit:plugins return custom pl_message.
-    let pl_cmds = ["/pl", "/plugins", "/bukkit:pl", "/bukkit:plugins", "  /BUKKIT:PLUGINS  "]
+    // /pl, /plugins, /ver, /version and bukkit:* forms return custom pl_message.
+    let pl_cmds = [
+        "/pl",
+        "/plugins",
+        "/ver",
+        "/version",
+        "/bukkit:pl",
+        "/bukkit:plugins",
+        "/bukkit:ver",
+        "/bukkit:version",
+        "  /BUKKIT:PLUGINS  ",
+    ]
     for i in 0..pl_cmds.len() {
         ctx.prepare_event(xb_api.HOT_EVENT_COMMAND, i + 1u64, 1u64)
         ctx.actor_id = 1u64
@@ -87,7 +111,7 @@ test "HOT_EVENT_COMMAND intercepts plugins, blocks disallowed, and allows visibl
         assert ctx.reply_text == DEFAULT_PL_MESSAGE
     }
 
-    // Disallowed non-op command returns vanilla unknown-command error.
+    // Disallowed non-op /help and namespaced commands return vanilla unknown-command error.
     ctx.prepare_event(xb_api.HOT_EVENT_COMMAND, 10u64, 1u64)
     ctx.actor_id = 1u64
     ctx.actor_name = "Alice"
@@ -96,11 +120,19 @@ test "HOT_EVENT_COMMAND intercepts plugins, blocks disallowed, and allows visibl
     assert ctx.handled_command
     assert ctx.reply_text == VANILLA_UNKNOWN_CMD
 
-    // Allowed default command passes through.
     ctx.prepare_event(xb_api.HOT_EVENT_COMMAND, 11u64, 1u64)
     ctx.actor_id = 1u64
     ctx.actor_name = "Alice"
     ctx.text_arg = "/help"
+    assert handle_event(mut ctx) == xb_api.HOT_RET_CANCEL
+    assert ctx.handled_command
+    assert ctx.reply_text == VANILLA_UNKNOWN_CMD
+
+    // Allowed default command passes through.
+    ctx.prepare_event(xb_api.HOT_EVENT_COMMAND, 12u64, 1u64)
+    ctx.actor_id = 1u64
+    ctx.actor_name = "Alice"
+    ctx.text_arg = "/list"
     assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
     assert !ctx.cancel_event
     assert !ctx.handled_command
@@ -132,29 +164,28 @@ test "HOT_EVENT_COMMAND intercepts plugins, blocks disallowed, and allows visibl
 test "HOT_EVENT_TAB_COMPLETE filters suggestions by group and ops bypass unless restricted" {
     let ctx = new_loaded_ctx()
 
-    // Default player sees only allowed root commands; namespaced bypasses stripped.
+    // Default player sees allowed root commands; help/ver/namespaced bypasses stripped.
     ctx.prepare_event(xb_api.HOT_EVENT_TAB_COMPLETE, 1u64, 1u64)
     ctx.actor_id = 1u64
     ctx.actor_name = "Alice"
     ctx.text_arg = "/"
     ctx.suggestions.push("help")
-    ctx.suggestions.push("vanish")
+    ctx.suggestions.push("ver")
     ctx.suggestions.push("bukkit:plugins")
     ctx.suggestions.push("msg")
     ctx.suggestions.push("minecraft:me")
     ctx.suggestions.push("sit")
     assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
-    assert ctx.suggestions.len() == 3u64
-    assert ctx.suggestions[0] == "help"
-    assert ctx.suggestions[1] == "msg"
-    assert ctx.suggestions[2] == "sit"
+    assert ctx.suggestions.len() == 2u64
+    assert ctx.suggestions[0] == "msg"
+    assert ctx.suggestions[1] == "sit"
 
     // Argument completion of a hidden command drops all suggestions.
     ctx.prepare_event(xb_api.HOT_EVENT_TAB_COMPLETE, 2u64, 1u64)
     ctx.actor_id = 1u64
     ctx.actor_name = "Alice"
-    ctx.text_arg = "/vanish "
-    ctx.suggestions.push("Bob")
+    ctx.text_arg = "/help "
+    ctx.suggestions.push("list")
     assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
     assert ctx.suggestions.is_empty()
 
@@ -192,9 +223,8 @@ test "HOT_EVENT_TAB_COMPLETE filters suggestions by group and ops bypass unless 
     ctx.suggestions.push("stop")
     ctx.suggestions.push("plugin:cmd")
     assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
-    assert ctx.suggestions.len() == 2u64
-    assert ctx.suggestions[0] == "help"
-    assert ctx.suggestions[1] == "vanish"
+    assert ctx.suggestions.len() == 1u64
+    assert ctx.suggestions[0] == "vanish"
 }
 
 test "op_protection emits deop and optional kick on join and command" {
@@ -377,7 +407,7 @@ priv fn run_cmdhide_fuzz_ops(ops: [u8]) -> (u64, u64, u64, bool) {
             ctx.actor_op_level = 0u8
             ctx.text_arg = "/$cmd"
             let ret = handle_event(mut ctx)
-            if is_plugins_command(extract_cmd_root(cmd)) {
+            if is_plugins_command(extract_cmd_root(cmd)) || is_version_alias_command(extract_cmd_root(cmd)) {
                 assert ret == xb_api.HOT_RET_CANCEL
                 assert ctx.reply_text == get_pl_message(ctx)
             } else if is_command_allowed(ctx, grp, cmd) {
@@ -456,24 +486,118 @@ test "fuzz cmdhide policy, tab filtering, op protection, and reload invariants" 
     assert r1 == r2
 }
 
-test "bypass actors can still run real /plugins while players see pl_message" {
-    let ctx = xb_api.HotPluginContext.new("xb_cmdhide")
-    ctx.prepare_event(xb_api.HOT_EVENT_LOAD, 0u64, 2u64)
-    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
-
-    // Non-op is intercepted on /plugins
-    ctx.prepare_event(xb_api.HOT_EVENT_COMMAND, 1u64, 2u64)
-    ctx.actor_name = xb_api.own_str("Guest")
-    ctx.actor_op_level = 0u8
-    ctx.text_arg = xb_api.own_str("/plugins")
-    assert handle_event(mut ctx) == xb_api.HOT_RET_CANCEL
-    assert ctx.handled_command
-
-    // Op bypasses /plugins interception
-    ctx.prepare_event(xb_api.HOT_EVENT_COMMAND, 2u64, 2u64)
-    ctx.actor_name = xb_api.own_str("Admin")
-    ctx.actor_op_level = 2u8
-    ctx.text_arg = xb_api.own_str("/plugins")
+test "operator bypass does not expose plugins or version to players" {
+    let ctx = new_loaded_ctx()
+    for command in ["/pl", "/plugins", "/ver", "/version", "/bukkit:pl", "/bukkit:version"] {
+        ctx.prepare_event(xb_api.HOT_EVENT_COMMAND, 1u64, 1u64)
+        ctx.actor_id = 1u64
+        ctx.actor_name = "Admin"
+        ctx.actor_op_level = 4u8
+        ctx.text_arg = xb_api.own_str(command)
+        assert handle_event(mut ctx) == xb_api.HOT_RET_CANCEL
+        assert ctx.handled_command && ctx.reply_text == "Plugins (0):"
+        assert ctx.actions.is_empty()
+    }
+    ctx.prepare_event(xb_api.HOT_EVENT_COMMAND, 2u64, 1u64)
+    ctx.actor_name = "CONSOLE"
+    ctx.actor_op_level = 4u8
+    ctx.text_arg = "version"
     assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
     assert !ctx.handled_command
+}
+
+test "D5-HIDE-01 schema replaces builtin ver/version decoys and gates help/me to op 2" {
+    let ctx = new_loaded_ctx()
+    let .Some(schema) = ctx.command_schema() else {
+        assert false
+        return
+    }
+    let doc = std.json.Value.parse(schema) catch {
+        std.json.Bad { .. } => {
+            assert false
+            return
+        },
+    }
+    let .Some(cmds) = doc.get_view("commands") else {
+        assert false
+        return
+    }
+    let pl_cmds: Vec<str> = ["pl", "plugins", "bukkit:pl", "bukkit:plugins"]
+    for i in 0u64..pl_cmds.len() {
+        let .Some(entry) = cmds.get_view(pl_cmds[i]) else {
+            assert false
+            return
+        }
+        assert entry.get_view("op") is .Some(.Number { value }) && value.text == "2"
+        assert entry.get_view("denied") is .Some(.Str { value }) && value == DEFAULT_PL_MESSAGE
+        let .Some(.List { items: args }) = entry.get_view("args") else {
+            assert false
+            return
+        }
+        assert args.len() == 1u64
+        assert args[0].get_view("name") is .Some(.Str { value }) && value == "args"
+        assert args[0].get_view("type") is .Some(.Str { value }) && value == "greedy"
+        assert args[0].get_view("exec") is .Some(.Bool { value }) && value
+        assert args[0].get_view("ask_server") is .Some(.Bool { value }) && value
+    }
+    let builtin_decoys: Vec<str> = ["ver", "version", "bukkit:ver", "bukkit:version"]
+    for i in 0u64..builtin_decoys.len() {
+        let .Some(entry) = cmds.get_view(builtin_decoys[i]) else {
+            assert false
+            return
+        }
+        assert entry.get_view("op") is .Some(.Number { value }) && value.text == "2"
+        assert entry.get_view("replaces-builtin").is_none()
+        assert entry.get_view("args").is_none()
+    }
+    let gated_builtins: Vec<str> = ["help", "me"]
+    for i in 0u64..gated_builtins.len() {
+        let .Some(entry) = cmds.get_view(gated_builtins[i]) else {
+            assert false
+            return
+        }
+        assert entry.get_view("op") is .Some(.Number { value }) && value.text == "2"
+        assert entry.get_view("replaces-builtin") is .Some(.Bool { value }) && value
+        assert entry.get_view("args").is_none()
+    }
+
+    // Op still bypasses /help and /me (no op view break).
+    ctx.prepare_event(xb_api.HOT_EVENT_COMMAND, 1u64, 1u64)
+    ctx.actor_name = xb_api.own_str("Admin")
+    ctx.actor_op_level = 4u8
+    ctx.text_arg = xb_api.own_str("/help")
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+    assert !ctx.handled_command
+
+    // Ordinary players are denied /help and /me with vanilla unknown-command reply.
+    let ord_denied: Vec<str> = ["/help", "/me hi"]
+    for i in 0u64..ord_denied.len() {
+        ctx.prepare_event(xb_api.HOT_EVENT_COMMAND, 2u64 + i, 2u64)
+        ctx.actor_name = xb_api.own_str("Guest")
+        ctx.actor_op_level = 0u8
+        ctx.text_arg = xb_api.own_str(ord_denied[i])
+        assert handle_event(mut ctx) == xb_api.HOT_RET_CANCEL
+        assert ctx.handled_command && ctx.cancel_event
+        assert ctx.reply_text == VANILLA_UNKNOWN_CMD
+    }
+
+    // Schema marks utility non-game and hides admin-only cmdhide/plhide without
+    // hiding visible op commands or replacing builtin help/me/ver/version trees.
+    assert doc.get_view("game") is .Some(.Bool { value }) && !value
+    let .Some(.List { items: hidden }) = doc.get_view("hidden-roots") else {
+        assert false
+        return
+    }
+    assert hidden.len() == 2u64
+    let expected_hidden: Vec<str> = ["cmdhide", "plhide"]
+    for i in 0u64..expected_hidden.len() {
+        let want = expected_hidden[i]
+        let found = false
+        for j in 0u64..hidden.len() {
+            if hidden[j] is .Str { value } && value == want {
+                found = true
+            }
+        }
+        assert found
+    }
 }

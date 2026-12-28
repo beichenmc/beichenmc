@@ -1,0 +1,1569 @@
+/// Owner- and world-scoped block region snapshots stored on `srv.world_edits.snapshots`.
+///
+/// Captures real block state IDs (including air so restore removes placed blocks) and
+/// block entities inside an axis-aligned box. Restore swaps into the resolved target
+/// dimension, restores blocks and block entities, clears non-player objects and stale
+/// paired dynamic state inside the snapshot box without drops, updates real chunk dirty
+/// flags and light, notifies redstone/observers, and flushes live block, light,
+/// entity-removal, and block-entity packets to active viewers.
+namespace xb_server
+
+pub const MAX_WORLD_SNAPSHOTS: u64 = 128u64
+pub const MAX_WORLD_SNAPSHOT_VOLUME: i64 = 2097152i64
+pub const MAX_WORLD_SNAPSHOT_TOTAL_CELLS: u64 = 16777216u64
+pub const MAX_WORLD_SNAPSHOT_CHUNKS: i64 = 1024i64
+pub const MAX_WORLD_SNAPSHOT_KEY_LEN: u64 = 128u64
+
+priv struct WorldSnapshotData {
+    owner: str,
+    world_key: str,
+    id: str,
+    dim_min_y: i32,
+    dim_max_y: i32,
+    min_x: i32,
+    min_y: i32,
+    min_z: i32,
+    size_x: i32,
+    size_y: i32,
+    size_z: i32,
+    blocks: Vec<u32>,
+    block_entities: Map<i64, xb_nbt.NbtCompound>,
+}
+
+/// In-memory store for owner- and world-scoped region snapshots.
+pub struct WorldSnapshots {
+    entries: Map<str, WorldSnapshotData>,
+    total_cells: u64,
+}
+
+pub fn WorldSnapshots.new() -> WorldSnapshots {
+    WorldSnapshots {
+        entries: Map.new(),
+        total_cells: 0u64,
+    }
+}
+
+pub fn WorldSnapshots.len(s: WorldSnapshots) -> u64 {
+    s.entries.len()
+}
+
+pub fn WorldSnapshots.is_empty(s: WorldSnapshots) -> bool {
+    s.entries.is_empty()
+}
+
+pub fn WorldSnapshots.contains(s: WorldSnapshots, owner: str, world_key: str, id: str) -> bool {
+    let key = ws_make_key(owner, world_key, id)
+    s.entries.contains(key)
+}
+
+/// Removes a single snapshot matching `(owner, world_key, id)`. Returns true if removed.
+pub fn WorldSnapshots.remove(mut s: WorldSnapshots, owner: str, world_key: str, id: str) -> bool {
+    let key = ws_make_key(owner, world_key, id)
+    if s.entries.remove(key) is .Some(snap) {
+        let cells = snap.blocks.len()
+        s.total_cells = if s.total_cells >= cells { s.total_cells - cells } else { 0u64 }
+        return true
+    }
+    false
+}
+
+/// Removes every snapshot owned by `owner`. Returns how many snapshots were deleted.
+pub fn WorldSnapshots.remove_owner(mut s: WorldSnapshots, owner: str) -> u64 {
+    let keys = s.entries.keys_view()
+    let to_remove: Vec<str> = []
+    for i in 0..keys.len() {
+        let k = keys[i]
+        if s.entries.get_view(k) is .Some(snap) {
+            if snap.owner == owner {
+                to_remove.push(k.clone())
+            }
+        }
+    }
+    let removed: u64 = 0u64
+    for i in 0..to_remove.len() {
+        if s.entries.remove(to_remove[i]) is .Some(snap) {
+            let cells = snap.blocks.len()
+            s.total_cells = if s.total_cells >= cells { s.total_cells - cells } else { 0u64 }
+            removed += 1u64
+        }
+    }
+    removed
+}
+
+priv struct SnapshotBox {
+    min_x: i32,
+    min_y: i32,
+    min_z: i32,
+    max_x: i32,
+    max_y: i32,
+    max_z: i32,
+    size_x: i32,
+    size_y: i32,
+    size_z: i32,
+    volume: u64,
+}
+
+priv fn ws_make_key(owner: str, world_key: str, id: str) -> str {
+    "${owner.len()}:$owner\n${world_key.len()}:$world_key\n${id.len()}:$id"
+}
+
+priv fn ws_validate_label(raw: str, kind: str) -> Result<str, str> {
+    if wimp_has_control_or_nul(raw) {
+        return .Err("$kind contains control or NUL byte")
+    }
+    let clean = xb_api.own_str(raw.trim())
+    if clean.is_empty() {
+        return .Err("empty $kind")
+    }
+    if clean.len() > MAX_WORLD_SNAPSHOT_KEY_LEN {
+        return .Err("$kind exceeds maximum length $MAX_WORLD_SNAPSHOT_KEY_LEN")
+    }
+    if clean == "." || clean == ".." || clean.contains("/") || clean.contains("\\") || clean.contains("..") {
+        return .Err("$kind contains disallowed path characters")
+    }
+    .Ok(clean)
+}
+
+priv fn ws_resolve_world(srv: ServerState, raw_world: str) -> Result<(xb_survival.SurvivalDim, str), str> {
+    if wimp_has_control_or_nul(raw_world) {
+        return .Err("world name contains control or NUL byte")
+    }
+    let w = raw_world.trim()
+    if w.is_empty() {
+        return .Err("empty world name")
+    }
+    let .Some(dim) = managed_resolve(srv, w) else {
+        return .Err("unknown world: $w")
+    }
+    let world_key = xb_api.own_str(managed_key(srv, dim))
+    if world_key.is_empty() || !world_key.starts_with("minecraft:") || wimp_has_control_or_nul(world_key) {
+        return .Err("invalid resolved world key for: $w")
+    }
+    .Ok((dim, world_key))
+}
+
+priv fn ws_validate_box(
+    srv: ServerState,
+    x1: i32,
+    y1: i32,
+    z1: i32,
+    x2: i32,
+    y2: i32,
+    z2: i32,
+) -> Result<SnapshotBox, str> {
+    let min_x = if x1 <= x2 { x1 } else { x2 }
+    let max_x = if x1 <= x2 { x2 } else { x1 }
+    let min_y = if y1 <= y2 { y1 } else { y2 }
+    let max_y = if y1 <= y2 { y2 } else { y1 }
+    let min_z = if z1 <= z2 { z1 } else { z2 }
+    let max_z = if z1 <= z2 { z2 } else { z1 }
+
+    if min_x < -MAX_WORLD_COORD || max_x > MAX_WORLD_COORD {
+        return .Err("x bounds ($min_x..$max_x) out of world limits")
+    }
+    if min_z < -MAX_WORLD_COORD || max_z > MAX_WORLD_COORD {
+        return .Err("z bounds ($min_z..$max_z) out of world limits")
+    }
+    let world_min_y = srv.light.min_y()
+    let world_max_y = srv.light.max_y()
+    if min_y < world_min_y || max_y >= world_max_y {
+        return .Err("y bounds ($min_y..$max_y) out of world limits ($world_min_y..${world_max_y - 1})")
+    }
+
+    let min_cx = min_x >> 4
+    let max_cx = max_x >> 4
+    let min_cz = min_z >> 4
+    let max_cz = max_z >> 4
+    let chunk_dx = max_cx.to_i64() - min_cx.to_i64() + 1i64
+    let chunk_dz = max_cz.to_i64() - min_cz.to_i64() + 1i64
+    if chunk_dx <= 0i64 || chunk_dz <= 0i64
+        || chunk_dx > MAX_WORLD_SNAPSHOT_CHUNKS
+        || chunk_dz > MAX_WORLD_SNAPSHOT_CHUNKS
+        || chunk_dx * chunk_dz > MAX_WORLD_SNAPSHOT_CHUNKS
+    {
+        return .Err("snapshot chunk footprint exceeds limit $MAX_WORLD_SNAPSHOT_CHUNKS")
+    }
+
+    let sx = max_x.to_i64() - min_x.to_i64() + 1i64
+    let sy = max_y.to_i64() - min_y.to_i64() + 1i64
+    let sz = max_z.to_i64() - min_z.to_i64() + 1i64
+    if sx <= 0i64 || sy <= 0i64 || sz <= 0i64
+        || sx > MAX_WORLD_SNAPSHOT_VOLUME
+        || sy > MAX_WORLD_SNAPSHOT_VOLUME
+        || sz > MAX_WORLD_SNAPSHOT_VOLUME
+    {
+        return .Err("snapshot volume exceeds limit $MAX_WORLD_SNAPSHOT_VOLUME")
+    }
+    let xy = sx * sy
+    if xy > MAX_WORLD_SNAPSHOT_VOLUME || sz > (MAX_WORLD_SNAPSHOT_VOLUME / xy) {
+        return .Err("snapshot volume exceeds limit $MAX_WORLD_SNAPSHOT_VOLUME")
+    }
+    let volume = (xy * sz).to_u64()
+    .Ok(SnapshotBox {
+        min_x,
+        min_y,
+        min_z,
+        max_x,
+        max_y,
+        max_z,
+        size_x: sx.to_i32(),
+        size_y: sy.to_i32(),
+        size_z: sz.to_i32(),
+        volume,
+    })
+}
+
+priv fn ws_check_quota(store: WorldSnapshots, key: str, new_cells: u64) -> Result<(), str> {
+    let existing_cells: u64 = match store.entries.get_view(key) {
+        .Some(prev) => prev.blocks.len(),
+        .None => 0u64,
+    }
+    let replacing = store.entries.contains(key)
+    if !replacing && store.entries.len() >= MAX_WORLD_SNAPSHOTS {
+        return .Err("snapshot count limit reached ($MAX_WORLD_SNAPSHOTS)")
+    }
+    let base_cells = if store.total_cells >= existing_cells {
+        store.total_cells - existing_cells
+    } else {
+        0u64
+    }
+    if new_cells > MAX_WORLD_SNAPSHOT_TOTAL_CELLS
+        || base_cells > MAX_WORLD_SNAPSHOT_TOTAL_CELLS - new_cells
+    {
+        return .Err("snapshot memory limit reached ($MAX_WORLD_SNAPSHOT_TOTAL_CELLS cells)")
+    }
+    .Ok(())
+}
+
+priv fn ws_store_snapshot(mut store: WorldSnapshots, move key: str, move snap: WorldSnapshotData) {
+    let added = snap.blocks.len()
+    if store.entries.remove(key) is .Some(prev) {
+        let old_cells = prev.blocks.len()
+        store.total_cells = if store.total_cells >= old_cells {
+            store.total_cells - old_cells
+        } else {
+            0u64
+        }
+    }
+    store.entries.insert(move key, move snap)
+    store.total_cells += added
+}
+
+priv fn ws_export_chunk_bes(srv: ServerState, cpos: xb_math.ChunkPos) -> Vec<xb_nbt.NbtCompound> {
+    let items_view: Option<view xb_data.ItemRegistry> = match srv.item_registry {
+        .Some(reg) => .Some(reg),
+        .None => .None,
+    }
+    srv.stage6.block_entities.export_chunk_nbt(cpos, items_view)
+}
+
+priv fn ws_decode_be(srv: ServerState, tag: xb_nbt.NbtCompound) -> Option<xb_block_entities.BlockEntity> {
+    let items_view: Option<view xb_data.ItemRegistry> = match srv.item_registry {
+        .Some(reg) => .Some(reg),
+        .None => .None,
+    }
+    match xb_block_entities.decode_block_entity_nbt(tag, items_view) {
+        .Some((_, be)) => .Some(move be),
+        .None => .None,
+    }
+}
+
+priv fn ws_insert_be(
+    mut srv: ServerState,
+    pos: xb_math.BlockPos,
+    state_id: u32,
+    move be: xb_block_entities.BlockEntity,
+) {
+    let facing = s6_facing_index_of_state(srv, state_id)
+    match move be {
+        .Hopper(h) => {
+            h.facing_dir = facing
+            srv.stage6.block_entities.insert(pos, xb_block_entities.BlockEntity.Hopper(move h))
+        },
+        other => {
+            srv.stage6.block_entities.insert(pos, move other)
+        },
+    }
+}
+
+priv fn ws_custom_world_has_region_mca(
+    srv: ServerState,
+    dim: xb_survival.SurvivalDim,
+) -> bool needs { std.sys.Fs } {
+    let name = managed_name(srv, dim)
+    if name.is_empty() {
+        return false
+    }
+    let .Some(region_dir) = ml_region_dir(srv, name) else {
+        return false
+    }
+    let .Some(st) = (match wimp_lstat_opt(region_dir, "stat managed region dir") {
+        .Ok(v) => v,
+        .Err(_) => return false,
+    }) else {
+        return false
+    }
+    if st.kind is .Symlink || !(st.kind is .Dir) {
+        return false
+    }
+    let listing: std.os.DirListing = try {
+        std.sys.Fs.list_lossless(region_dir)?
+    } catch {
+        std.sys.IoError { .. } => return false,
+    }
+    for i in 0u64..listing.entries.len() {
+        let entry = listing.entries[i]
+        if !(entry.kind is .Symlink) && entry.kind is .File && entry.name.ends_with(".mca") {
+            return true
+        }
+    }
+    false
+}
+
+priv fn ws_ensure_box_chunks(
+    mut srv: ServerState,
+    dim: xb_survival.SurvivalDim,
+    allow_generate: bool,
+    min_x: i32,
+    min_z: i32,
+    max_x: i32,
+    max_z: i32,
+) -> Result<(), str> needs { std.sys.Fs, xb_net.NetTransport } {
+    let min_cx = min_x >> 4
+    let max_cx = max_x >> 4
+    let min_cz = min_z >> 4
+    let max_cz = max_z >> 4
+    let target_code = s8_dim_to_u8(dim)
+    let custom_can_load_missing = target_code < MANAGED_SLOT_MIN
+        || allow_generate
+        || ws_custom_world_has_region_mca(srv, dim)
+    let cz = min_cz
+    while cz <= max_cz {
+        let cx = min_cx
+        while cx <= max_cx {
+            let cpos = xb_math.ChunkPos.new(cx, cz)
+            if !srv.world.contains_chunk(cpos) {
+                if !custom_can_load_missing {
+                    return .Err("chunk not loaded at ($cx, $cz)")
+                }
+                if target_code == 0u8 {
+                    ensure_chunk_loaded(mut srv, cpos)
+                } else if !allow_generate && target_code >= MANAGED_SLOT_MIN {
+                    let name = managed_name(srv, dim)
+                    let resume = dim_suspend(mut srv)
+                    let loaded = ml_load_region_chunk(mut srv, target_code, name, cpos)
+                    if loaded == ML_REGION_LOADED && dim_enter(mut srv, dim) {
+                        game_event_index_chunk(mut srv, cpos)
+                        dim_leave(mut srv)
+                    }
+                    dim_resume(mut srv, resume)
+                    if loaded != ML_REGION_LOADED || !srv.world.contains_chunk(cpos) {
+                        return .Err("chunk unavailable at ($cx, $cz)")
+                    }
+                } else {
+                    dim_ensure_chunk(mut srv, target_code, cpos)
+                }
+                if !srv.world.contains_chunk(cpos) {
+                    return .Err("chunk unavailable at ($cx, $cz)")
+                }
+            }
+            cx += 1
+        }
+        cz += 1
+    }
+    .Ok(())
+}
+
+priv fn ws_snapshot_active(
+    mut srv: ServerState,
+    dim: xb_survival.SurvivalDim,
+    owner: str,
+    world_key: str,
+    id: str,
+    key: str,
+    x1: i32,
+    y1: i32,
+    z1: i32,
+    x2: i32,
+    y2: i32,
+    z2: i32,
+) -> Result<WorldSnapshotData, str> needs { std.sys.Fs, xb_net.NetTransport } {
+    let bx = ws_validate_box(srv, x1, y1, z1, x2, y2, z2)?
+    ws_check_quota(srv.world_edits.snapshots, key, bx.volume)?
+    ws_ensure_box_chunks(mut srv, dim, false, bx.min_x, bx.min_z, bx.max_x, bx.max_z)?
+
+    let dim_min_y = srv.light.min_y()
+    let dim_max_y = srv.light.max_y()
+    let blocks: Vec<u32> = Vec.with_capacity(bx.volume)
+    let dy: i32 = 0
+    while dy < bx.size_y {
+        let wy = bx.min_y + dy
+        let dz: i32 = 0
+        while dz < bx.size_z {
+            let wz = bx.min_z + dz
+            let dx: i32 = 0
+            while dx < bx.size_x {
+                let wx = bx.min_x + dx
+                blocks.push(srv.world.get_block(xb_math.BlockPos.new(wx, wy, wz)))
+                dx += 1
+            }
+            dz += 1
+        }
+        dy += 1
+    }
+
+    let block_entities: Map<i64, xb_nbt.NbtCompound> = Map.new()
+    let min_cx = bx.min_x >> 4
+    let max_cx = bx.max_x >> 4
+    let min_cz = bx.min_z >> 4
+    let max_cz = bx.max_z >> 4
+    let cz = min_cz
+    while cz <= max_cz {
+        let cx = min_cx
+        while cx <= max_cx {
+            let bes = ws_export_chunk_bes(srv, xb_math.ChunkPos.new(cx, cz))
+            for i in 0..bes.len() {
+                let .Some(px) = bes[i].get_int("x") else { continue }
+                let .Some(py) = bes[i].get_int("y") else { continue }
+                let .Some(pz) = bes[i].get_int("z") else { continue }
+                if px >= bx.min_x && px <= bx.max_x
+                    && py >= bx.min_y && py <= bx.max_y
+                    && pz >= bx.min_z && pz <= bx.max_z
+                {
+                    let pkey = xb_math.BlockPos.new(px, py, pz).pack_long()
+                    let _ = ws_validate_be_in_bounds(
+                        bes[i], pkey, bx.min_x, bx.min_y, bx.min_z, bx.max_x, bx.max_y, bx.max_z,
+                    )?
+                    block_entities.insert(pkey, xb_nbt.clone_compound(bes[i]))
+                }
+            }
+            cx += 1
+        }
+        cz += 1
+    }
+
+    .Ok(WorldSnapshotData {
+        owner: xb_api.own_str(owner),
+        world_key: xb_api.own_str(world_key),
+        id: xb_api.own_str(id),
+        dim_min_y,
+        dim_max_y,
+        min_x: bx.min_x,
+        min_y: bx.min_y,
+        min_z: bx.min_z,
+        size_x: bx.size_x,
+        size_y: bx.size_y,
+        size_z: bx.size_z,
+        blocks: move blocks,
+        block_entities: move block_entities,
+    })
+}
+
+priv struct WsSweepBox {
+    min_x: f64,
+    min_y: f64,
+    min_z: f64,
+    max_x: f64,
+    max_y: f64,
+    max_z: f64,
+    min_cx: i32,
+    max_cx: i32,
+    min_cz: i32,
+    max_cz: i32,
+    exclusive_max: bool,
+}
+
+priv fn ws_pos_in_sweep_box(sbx: WsSweepBox, x: f64, y: f64, z: f64) -> bool {
+    if sbx.exclusive_max {
+        x >= sbx.min_x && x < sbx.max_x
+            && y >= sbx.min_y && y < sbx.max_y
+            && z >= sbx.min_z && z < sbx.max_z
+    } else {
+        x >= sbx.min_x && x <= sbx.max_x
+            && y >= sbx.min_y && y <= sbx.max_y
+            && z >= sbx.min_z && z <= sbx.max_z
+    }
+}
+
+priv fn ws_normalize_kind_filter(raw: str) -> str {
+    if raw.starts_with("minecraft:") { raw.clone() } else { "minecraft:$raw" }
+}
+
+priv fn ws_kind_matches(filter: [str], canonical: str) -> bool {
+    if filter.is_empty() {
+        return true
+    }
+    if canonical.is_empty() {
+        return false
+    }
+    for i in 0u64..filter.len() {
+        if filter[i] == canonical {
+            return true
+        }
+    }
+    false
+}
+
+priv fn ws_entity_table_kind_name(kind: xb_entity.EntityKind) -> str {
+    match kind {
+        .DroppedItem => "minecraft:item",
+        .Arrow | .CrossbowBolt => "minecraft:arrow",
+        .Trident => "minecraft:trident",
+        .Snowball => "minecraft:snowball",
+        .EnderPearl => "minecraft:ender_pearl",
+        .SplashPotion => "minecraft:splash_potion",
+        _ => "",
+    }
+}
+
+priv fn ws_pos_in_box(bx: SnapshotBox, x: f64, y: f64, z: f64) -> bool {
+    let min_x = bx.min_x.to_f64()
+    let max_x = (bx.max_x.to_i64() + 1i64).to_f64()
+    let min_y = bx.min_y.to_f64()
+    let max_y = (bx.max_y.to_i64() + 1i64).to_f64()
+    let min_z = bx.min_z.to_f64()
+    let max_z = (bx.max_z.to_i64() + 1i64).to_f64()
+    x >= min_x && x < max_x
+        && y >= min_y && y < max_y
+        && z >= min_z && z < max_z
+}
+
+priv fn ws_block_in_box(bx: SnapshotBox, pos: xb_math.BlockPos) -> bool {
+    pos.x >= bx.min_x && pos.x <= bx.max_x
+        && pos.y >= bx.min_y && pos.y <= bx.max_y
+        && pos.z >= bx.min_z && pos.z <= bx.max_z
+}
+
+priv fn ws_is_player_eid(srv: ServerState, eid: i32) -> bool {
+    find_conn_by_entity_id(srv, eid).is_some() || srv.virtual_players.entries.contains(eid)
+}
+
+priv fn ws_remove_attr_modifiers_for_eid(mut srv: ServerState, eid: i32) {
+    if srv.stage7.attr_modifiers.is_empty() {
+        return
+    }
+    let prefix = "$eid:"
+    let keys = srv.stage7.attr_modifiers.keys_view()
+    let drop: Vec<str> = []
+    for i in 0u64..keys.len() {
+        if keys[i].starts_with(prefix) {
+            drop.push(keys[i].clone())
+        }
+    }
+    for i in 0u64..drop.len() {
+        let _ = srv.stage7.attr_modifiers.remove(drop[i])
+    }
+}
+
+priv fn ws_cleanup_common_eid(mut srv: ServerState, eid: i32) {
+    let ueid = eid.cast_unsigned()
+    let _ = srv.stage8.entity_dims.remove(eid)
+    let _ = srv.stage8.mob_nbt_extra.remove(ueid)
+    let _ = srv.stage7.entity_tags.remove(eid)
+    let _ = srv.stage7.entity_no_ai.remove(eid)
+    let _ = srv.stage7.entity_invulnerable.remove(eid)
+    ws_remove_attr_modifiers_for_eid(mut srv, eid)
+    let _ = srv.stage8.waypoint_rows.remove(eid)
+    let _ = srv.stage8.waypoint_last_pos.remove(eid)
+    let _ = srv.stage8.waypoint_icons.remove(eid)
+    let _ = srv.stage8.waypoint_dirty.remove(eid)
+    let _ = srv.stage8.last_sent_extra_pos.remove(eid)
+    let _ = srv.stage8.last_sent_extra_ang.remove(eid)
+    let _ = srv.stage8.last_sent_extra_vel.remove(eid)
+    let _ = srv.stage8.projectile_weapons.remove(eid)
+    let _ = srv.stage8.projectile_kills.remove(eid)
+    let _ = srv.stage8.item_portal_inside.remove(eid)
+    tr_forget_item(mut srv, eid)
+    srv.tracker.forget_entity(eid)
+}
+
+priv fn ws_cleanup_mob_eid(mut srv: ServerState, ueid: u32) needs { xb_net.NetTransport } {
+    let eid = ueid.cast_signed()
+    s8_detach_for_removal(mut srv, eid, false)
+    tr_remove_entity(mut srv, eid)
+    let _ = srv.stage8.last_sent_pos.remove(ueid)
+    let _ = srv.stage8.last_sent_ang.remove(ueid)
+    let _ = srv.stage8.last_sent_on_fire.remove(ueid)
+    let _ = srv.stage8.last_sent_vel.remove(eid)
+    let _ = srv.stage8.zombie_door_ticks.remove(ueid)
+    let _ = srv.stage8.villager_food.remove(ueid)
+    let _ = srv.stage8.mob_inventory.remove(ueid)
+    let _ = srv.stage8.villager_slept.remove(ueid)
+    let _ = srv.stage8.mob_ticks_frozen.remove(ueid)
+    let _ = srv.stage8.mob_barter.remove(ueid)
+    let _ = srv.stage8.mob_zombify_ticks.remove(ueid)
+    let _ = srv.stage8.mob_love_cause.remove(ueid)
+    let _ = srv.stage7.adv_cure_cause.remove(ueid)
+    s8_cleanup_entity_state(mut srv, eid)
+    ws_cleanup_common_eid(mut srv, eid)
+    let _ = srv.stage8.mobs.despawn_mob(ueid)
+}
+
+priv fn ws_cleanup_extra_eid(mut srv: ServerState, e: S8ExtraEntity) needs { xb_net.NetTransport } {
+    let eid = e.entity_id
+    let ueid = eid.cast_unsigned()
+    s8_detach_for_removal(mut srv, eid, false)
+    tr_remove_entity(mut srv, eid)
+    if e.kind == S8_EXTRA_ITEM_FRAME || e.kind == S8_EXTRA_GLOW_ITEM_FRAME {
+        let fkey = xb_math.BlockPos.new(
+            xb_math.floor_f64(e.x),
+            xb_math.floor_f64(e.y),
+            xb_math.floor_f64(e.z),
+        ).pack_long()
+        let _ = srv.stage6.last_comp_signals.remove(fkey)
+        let _ = srv.stage6.redstone.comparator_overrides.remove(fkey)
+        let _ = srv.stage6.redstone.comparator_outputs.remove(fkey)
+    }
+    let _ = srv.stage8.sent_extra_add.remove(eid)
+    let _ = srv.stage8.cloud_victims.remove(eid)
+    let _ = srv.stage8.trident_owner.remove(eid)
+    let _ = srv.stage8.trident_loyalty.remove(eid)
+    let _ = srv.stage8.trident_dealt.remove(eid)
+    let _ = srv.stage7.extra_summon_nbt.remove(ueid)
+    let _ = srv.stage10.fishing.remove(eid)
+    s8_cleanup_entity_state(mut srv, eid)
+    ws_cleanup_common_eid(mut srv, eid)
+}
+
+priv fn ws_cleanup_pos_dynamic_state(
+    mut srv: ServerState,
+    dim_code: u8,
+    pkey: i64,
+    old_name: str,
+    new_name: str,
+    state_changed: bool,
+    be_touched: bool,
+) {
+    let block_replaced = state_changed && old_name != new_name
+    if be_touched || block_replaced {
+        let _ = srv.stage6.lid_counts.remove(pkey)
+        let _ = srv.stage6.lid_recheck.remove(pkey)
+        if !srv.stage6.sign_editors.is_empty() {
+            let se_keys = srv.stage6.sign_editors.keys_view()
+            let se_drop: Vec<u64> = []
+            for i in 0u64..se_keys.len() {
+                let cid = se_keys[i]
+                if srv.stage6.sign_editors.lookup(cid) is .Some(sp) && sp == pkey {
+                    se_drop.push(cid)
+                }
+            }
+            for i in 0u64..se_drop.len() {
+                let _ = srv.stage6.sign_editors.remove(se_drop[i])
+            }
+        }
+    }
+    if be_touched || state_changed {
+        let _ = srv.stage6.last_comp_signals.remove(pkey)
+        let _ = srv.stage6.redstone.comparator_overrides.remove(pkey)
+        let _ = srv.stage6.redstone.comparator_outputs.remove(pkey)
+    }
+    if !state_changed {
+        return
+    }
+    let _ = srv.stage6.arrow_buttons.remove(pkey)
+    let _ = srv.stage6.sensor_due.remove(pkey)
+    let _ = srv.stage6.target_reset.remove(pkey)
+    let _ = srv.stage6.fire_tick_due.remove(pkey)
+    let _ = srv.stage6.coral_due.remove(pkey)
+    let _ = srv.stage6.rod_power_due.remove(pkey)
+    let _ = srv.stage6.cauldron_drip_due.remove(pkey)
+    let _ = srv.stage6.dried_ghast_due.remove(pkey)
+    let _ = srv.stage6.frosted_ice_due.remove(pkey)
+    let _ = srv.stage6.bell_resonations.remove(pkey)
+    let _ = srv.stage6.game_vibrations.remove(pkey)
+    let _ = srv.stage6.sculk_catalysts.remove(pkey)
+    let _ = srv.stage6.sculk_bloom_due.remove(pkey)
+    let _ = srv.stage6.detector_rails.remove(pkey)
+    let _ = srv.stage6.detector_tick_due.remove(pkey)
+    let _ = srv.stage6.detector_checked.remove(pkey)
+    let _ = srv.stage6.composter_ready.remove(pkey)
+    let _ = srv.stage6.analog_blocks.remove(pkey)
+    let _ = srv.stage6.redstone.piston_extended_tick.remove(pkey)
+    if dim_code == 0u8 && old_name.ends_with("sculk_shrieker") {
+        let _ = srv.stage8.shriekers.remove(pkey)
+    }
+    if srv.stage10.brushables.get_view(pkey) is .Some(br) && br.dim == dim_code {
+        let _ = srv.stage10.brushables.remove(pkey)
+        if !srv.stage10.brush_targets.is_empty() {
+            let bt_keys = srv.stage10.brush_targets.keys_view()
+            let bt_drop: Vec<u64> = []
+            for i in 0u64..bt_keys.len() {
+                let cid = bt_keys[i]
+                if srv.stage10.brush_targets.lookup(cid) is .Some(tp) && tp == pkey
+                    && s8_dim_to_u8(stage10_player_dim(srv.stage10, cid)) == dim_code
+                {
+                    bt_drop.push(cid)
+                }
+            }
+            for i in 0u64..bt_drop.len() {
+                let _ = srv.stage10.brush_targets.remove(bt_drop[i])
+                let _ = srv.stage10.brush_elapsed.remove(bt_drop[i])
+            }
+        }
+    }
+}
+
+priv fn ws_purge_box_scheduled_state(mut srv: ServerState, bx: SnapshotBox) {
+    if srv.stage6.fluids.pending_ticks() > 0u64 {
+        let f_order = srv.stage6.fluids.next_tick_order()
+        let f_ticks = srv.stage6.fluids.scheduled_ticks()
+        let kept_f: Vec<xb_fluids.FluidTick> = []
+        let f_dropped = false
+        for i in 0u64..f_ticks.len() {
+            let ft = f_ticks[i]
+            if ws_block_in_box(bx, ft.pos) {
+                f_dropped = true
+            } else {
+                kept_f.push(ft)
+            }
+        }
+        if f_dropped {
+            srv.stage6.fluids.restore_scheduled_ticks(kept_f.view_of(), f_order)
+        }
+    }
+    if !srv.stage6.redstone.scheduler.is_empty() {
+        let r_order = srv.stage6.redstone.scheduler.next_sub_tick_order()
+        let r_ticks = srv.stage6.redstone.scheduler.scheduled_ticks()
+        let kept_r: Vec<xb_redstone.ScheduledBlockTick> = []
+        let r_dropped = false
+        for i in 0u64..r_ticks.len() {
+            let rt = r_ticks[i]
+            if ws_block_in_box(bx, rt.pos) {
+                r_dropped = true
+            } else {
+                kept_r.push(rt)
+            }
+        }
+        if r_dropped {
+            srv.stage6.redstone.scheduler.restore_scheduled_ticks(kept_r.view_of(), r_order)
+        }
+    }
+    if !srv.stage6.redstone.moving_pistons.is_empty() {
+        let old_mp = std.mem.replace(mut srv.stage6.redstone.moving_pistons, [])
+        let kept_mp: Vec<xb_redstone.MovingPiston> = []
+        for i in 0u64..old_mp.len() {
+            let mp = old_mp[i]
+            if !ws_block_in_box(bx, mp.pos) {
+                kept_mp.push(mp)
+            }
+        }
+        srv.stage6.redstone.moving_pistons = move kept_mp
+    }
+    if !srv.stage6.redstone.block_events.is_empty() {
+        let old_be = std.mem.replace(mut srv.stage6.redstone.block_events, [])
+        let kept_be: Vec<xb_redstone.BlockEvent> = []
+        for i in 0u64..old_be.len() {
+            let ev = old_be[i]
+            if !ws_block_in_box(bx, ev.pos) {
+                kept_be.push(ev)
+            }
+        }
+        srv.stage6.redstone.block_events = move kept_be
+    }
+}
+
+priv fn ws_scrub_removed_refs(
+    mut srv: ServerState,
+    removed_eids: Set<i32>,
+    removed_ueids: Set<u32>,
+) {
+    if !srv.stage8.mobs.leashed_to.is_empty() {
+        let lkeys = srv.stage8.mobs.leashed_to.keys_view()
+        let ldrop: Vec<u32> = []
+        for i in 0u64..lkeys.len() {
+            let mid = lkeys[i]
+            if srv.stage8.mobs.leashed_to.lookup(mid) is .Some(holder) && removed_ueids.contains(holder) {
+                ldrop.push(mid)
+            }
+        }
+        for i in 0u64..ldrop.len() {
+            let _ = srv.stage8.mobs.leashed_to.remove(ldrop[i])
+        }
+    }
+    if !srv.spectate_targets.is_empty() {
+        let skeys = srv.spectate_targets.keys_view()
+        let sdrop: Vec<u64> = []
+        for i in 0u64..skeys.len() {
+            let cid = skeys[i]
+            if srv.spectate_targets.lookup(cid) is .Some(teid) && removed_eids.contains(teid) {
+                sdrop.push(cid)
+            }
+        }
+        for i in 0u64..sdrop.len() {
+            let cid = sdrop[i]
+            let _ = srv.spectate_targets.remove(cid)
+            tr_mark_scan_now(mut srv, cid)
+        }
+    }
+    if !srv.stage8.pending_root_mount.is_empty() {
+        let pkeys = srv.stage8.pending_root_mount.keys_view()
+        let pdrop: Vec<i32> = []
+        for i in 0u64..pkeys.len() {
+            let peid = pkeys[i]
+            if srv.stage8.pending_root_mount.lookup(peid) is .Some((attach, fresh)) {
+                if removed_eids.contains(attach) || removed_eids.contains(fresh) {
+                    pdrop.push(peid)
+                }
+            }
+        }
+        for i in 0u64..pdrop.len() {
+            let _ = srv.stage8.pending_root_mount.remove(pdrop[i])
+        }
+    }
+    if !srv.stage8.dirty_passenger_vehicles.is_empty() {
+        let old_dp = std.mem.replace(mut srv.stage8.dirty_passenger_vehicles, [])
+        let kept_dp: Vec<u32> = []
+        for i in 0u64..old_dp.len() {
+            let vid = old_dp[i]
+            if !removed_ueids.contains(vid) {
+                kept_dp.push(vid)
+            }
+        }
+        srv.stage8.dirty_passenger_vehicles = move kept_dp
+    }
+    if !srv.stage8.pending_mob_first_tick.is_empty() {
+        let old_ft = std.mem.replace(mut srv.stage8.pending_mob_first_tick, [])
+        let kept_ft: Vec<(u32, u64)> = []
+        for i in 0u64..old_ft.len() {
+            let entry = old_ft[i]
+            if !removed_ueids.contains(entry.0) {
+                kept_ft.push(entry)
+            }
+        }
+        srv.stage8.pending_mob_first_tick = move kept_ft
+    }
+    if srv.stage8.adv_victim is .Some((veid, _)) && removed_eids.contains(veid) {
+        srv.stage8.adv_victim = .None
+    }
+    if removed_eids.contains(srv.stage8.last_summon_eid) {
+        srv.stage8.last_summon_eid = -1i32
+    }
+    if !srv.play_conns.is_empty() {
+        tr_mark_all_scan_now(mut srv)
+    }
+}
+
+/// Removes all non-player objects inside `sbx` in `dim_code` matching `kinds`
+/// (or all non-player objects when `kinds` is empty) without triggering loot drops,
+/// slime splits, leash drops, or death events, and scrubs all paired dynamic/tracking
+/// references. Returns the number of removed entities.
+priv fn ws_sweep_box_entities(
+    mut srv: ServerState,
+    dim_code: u8,
+    sbx: WsSweepBox,
+    kinds: [str],
+) -> u64 needs { xb_net.NetTransport } {
+    let removed_eids: Set<i32> = Set.new()
+    let removed_ueids: Set<u32> = Set.new()
+    let removed_count: u64 = 0u64
+
+    // 1. Mobs and split vehicles (boats, minecarts).
+    let mob_drops: Vec<u32> = []
+    {
+        let v = srv.stage8.mobs.hot.view_of()
+        let n = srv.stage8.mobs.hot.len()
+        for i in 0u64..n {
+            if !v.alive[i] {
+                continue
+            }
+            let ueid = v.entity_id[i]
+            let eid = ueid.cast_signed()
+            if ws_is_player_eid(srv, eid) {
+                continue
+            }
+            if (srv.stage8.entity_dims.lookup(eid) ?? 0u8) != dim_code {
+                continue
+            }
+            if !kinds.is_empty() {
+                let mname = match xb_mobs.MobKind.from_id(v.kind_id[i]) {
+                    .Some(mk) => xb_mobs.mob_spec(mk).registry_name,
+                    .None => "",
+                }
+                if !ws_kind_matches(kinds, mname) {
+                    continue
+                }
+            }
+            if ws_pos_in_sweep_box(sbx, v.x[i], v.y[i], v.z[i]) {
+                mob_drops.push(ueid)
+            }
+        }
+    }
+    for i in 0u64..mob_drops.len() {
+        let ueid = mob_drops[i]
+        ws_cleanup_mob_eid(mut srv, ueid)
+        let _ = removed_eids.insert(ueid.cast_signed())
+        let _ = removed_ueids.insert(ueid)
+        removed_count += 1u64
+    }
+
+    // 2. Stage 8 extra entities (projectiles, TNT, slimes, crystals, decor, world displays).
+    if !srv.stage8.extras.is_empty() {
+        let old_extras = std.mem.replace(mut srv.stage8.extras, [])
+        let kept_extras: Vec<S8ExtraEntity> = []
+        let drop_extras: Vec<S8ExtraEntity> = []
+        for i in 0u64..old_extras.len() {
+            let e = old_extras[i]
+            let kind_ok = kinds.is_empty() || ws_kind_matches(kinds, s8_extra_registry_name(e.kind))
+            if e.alive && e.dim == dim_code && kind_ok && !ws_is_player_eid(srv, e.entity_id)
+                && ws_pos_in_sweep_box(sbx, e.x, e.y, e.z)
+            {
+                drop_extras.push(e)
+            } else {
+                kept_extras.push(e)
+            }
+        }
+        srv.stage8.extras = move kept_extras
+        for i in 0u64..drop_extras.len() {
+            let e = drop_extras[i]
+            ws_cleanup_extra_eid(mut srv, e)
+            let _ = removed_eids.insert(e.entity_id)
+            let _ = removed_ueids.insert(e.entity_id.cast_unsigned())
+            removed_count += 1u64
+        }
+    }
+
+    // 3. Experience orbs.
+    if !srv.stage8.xp_orbs.is_empty() && ws_kind_matches(kinds, "minecraft:experience_orb") {
+        let old_orbs = std.mem.replace(mut srv.stage8.xp_orbs, [])
+        let kept_orbs: Vec<S8XpOrb> = []
+        let drop_orb_eids: Vec<i32> = []
+        for orb in move old_orbs {
+            let oalive = orb.alive
+            let odim = orb.dim
+            let oeid = orb.entity_id
+            let ox = orb.x
+            let oy = orb.y
+            let oz = orb.z
+            if oalive && odim == dim_code && !ws_is_player_eid(srv, oeid)
+                && ws_pos_in_sweep_box(sbx, ox, oy, oz)
+            {
+                drop_orb_eids.push(oeid)
+            } else {
+                kept_orbs.push(move orb)
+            }
+        }
+        srv.stage8.xp_orbs = move kept_orbs
+        for i in 0u64..drop_orb_eids.len() {
+            let oeid = drop_orb_eids[i]
+            s8_detach_for_removal(mut srv, oeid, false)
+            tr_remove_entity(mut srv, oeid)
+            ws_cleanup_common_eid(mut srv, oeid)
+            let _ = removed_eids.insert(oeid)
+            let _ = removed_ueids.insert(oeid.cast_unsigned())
+            removed_count += 1u64
+        }
+    }
+
+    // 4. Stage 7 falling blocks.
+    if !srv.stage7.falling_blocks.is_empty() && ws_kind_matches(kinds, "minecraft:falling_block") {
+        let old_s7fb = std.mem.replace(mut srv.stage7.falling_blocks, [])
+        let kept_s7fb: Vec<S7FallingBlock> = []
+        let drop_fb_eids: Vec<i32> = []
+        for fb in move old_s7fb {
+            let falive = fb.alive
+            let feid = fb.entity_id
+            let fx = fb.pos_x
+            let fy = fb.pos_y
+            let fz = fb.pos_z
+            if falive && !ws_is_player_eid(srv, feid)
+                && (srv.stage8.entity_dims.lookup(feid) ?? 0u8) == dim_code
+                && ws_pos_in_sweep_box(sbx, fx, fy, fz)
+            {
+                drop_fb_eids.push(feid)
+            } else {
+                kept_s7fb.push(move fb)
+            }
+        }
+        srv.stage7.falling_blocks = move kept_s7fb
+        for i in 0u64..drop_fb_eids.len() {
+            let feid = drop_fb_eids[i]
+            s8_detach_for_removal(mut srv, feid, false)
+            tr_remove_entity(mut srv, feid)
+            ws_cleanup_common_eid(mut srv, feid)
+            let _ = removed_eids.insert(feid)
+            let _ = removed_ueids.insert(feid.cast_unsigned())
+            removed_count += 1u64
+        }
+    }
+
+    // 5. Stage 6 falling blocks (already swapped to the active target dimension).
+    if !srv.stage6.falling_blocks.is_empty() && ws_kind_matches(kinds, "minecraft:falling_block") {
+        let old_s6fb = std.mem.replace(mut srv.stage6.falling_blocks, [])
+        let kept_s6fb: Vec<xb_blocks.FallingBlockEntity> = []
+        for i in 0u64..old_s6fb.len() {
+            let fb = old_s6fb[i]
+            if fb.alive && ws_pos_in_sweep_box(sbx, fb.pos_x, fb.pos_y, fb.pos_z) {
+                removed_count += 1u64
+            } else {
+                kept_s6fb.push(fb)
+            }
+        }
+        srv.stage6.falling_blocks = move kept_s6fb
+    }
+
+    // 6. Lightning bolts scoped to `dim_code`.
+    if !srv.stage7.lightning_bolts.is_empty() && ws_kind_matches(kinds, "minecraft:lightning_bolt") {
+        let old_bolts = std.mem.replace(mut srv.stage7.lightning_bolts, [])
+        let kept_bolts: Vec<S7LightningBolt> = []
+        for i in 0u64..old_bolts.len() {
+            let bolt = old_bolts[i]
+            if s8_dim_to_u8(bolt.dim) == dim_code && ws_pos_in_sweep_box(sbx, bolt.x, bolt.y, bolt.z) {
+                removed_count += 1u64
+            } else {
+                kept_bolts.push(bolt)
+            }
+        }
+        srv.stage7.lightning_bolts = move kept_bolts
+    }
+
+    // 7. EntityTable rows (dropped items + combat projectile carriers) paired with `srv.projectiles`.
+    let table_drop_slots: Set<u32> = Set.new()
+    {
+        let v = srv.entities.rows.view_of()
+        let n = srv.entities.rows.len()
+        for i in 0u64..n {
+            if !v.alive[i] || v.kind[i] == xb_entity.EntityKind.Player {
+                continue
+            }
+            if !kinds.is_empty() && !ws_kind_matches(kinds, ws_entity_table_kind_name(v.kind[i])) {
+                continue
+            }
+            let eid = v.entity_id[i]
+            if ws_is_player_eid(srv, eid) {
+                continue
+            }
+            let edim = srv.stage8.tracking.item_dims.lookup(eid)
+                ?? (srv.stage8.entity_dims.lookup(eid) ?? 0u8)
+            if edim == dim_code && ws_pos_in_sweep_box(sbx, v.x[i], v.y[i], v.z[i]) {
+                let _ = table_drop_slots.insert(i.to_u32())
+            }
+        }
+    }
+    if !srv.projectiles.is_empty() {
+        let old_projs = std.mem.replace(mut srv.projectiles, [])
+        let kept_projs: Vec<xb_combat.Projectile> = []
+        for proj in move old_projs {
+            let carrier_opt = find_projectile_carrier(srv, proj)
+            let proj_dim: u8 = match carrier_opt {
+                .Some(cslot) => {
+                    let ci = cslot.to_u64()
+                    let ceid: i32 = if ci < srv.entities.rows.len() {
+                        srv.entities.rows.view_of().entity_id[ci]
+                    } else {
+                        -1i32
+                    }
+                    srv.stage8.tracking.item_dims.lookup(ceid)
+                        ?? (srv.stage8.entity_dims.lookup(ceid) ?? 0u8)
+                },
+                .None => s8_entity_dim_u8(srv, proj.owner_id),
+            }
+            let carrier_dropped = match carrier_opt {
+                .Some(cslot) => table_drop_slots.contains(cslot),
+                .None => false,
+            }
+            let proj_kind_ok = kinds.is_empty()
+                || ws_kind_matches(kinds, ws_entity_table_kind_name(projectile_kind_entity_kind(proj.kind)))
+            let p_alive = proj.alive
+            let p_x = proj.x
+            let p_y = proj.y
+            let p_z = proj.z
+            if (p_alive && proj_dim == dim_code && proj_kind_ok && ws_pos_in_sweep_box(sbx, p_x, p_y, p_z))
+                || carrier_dropped
+            {
+                match carrier_opt {
+                    .Some(cslot) => {
+                        let _ = table_drop_slots.insert(cslot)
+                    },
+                    .None => {
+                        removed_count += 1u64
+                    },
+                }
+            } else {
+                kept_projs.push(move proj)
+            }
+        }
+        srv.projectiles = move kept_projs
+    }
+    if !table_drop_slots.is_empty() {
+        let table_drops: Vec<(u32, i32, bool)> = []
+        {
+            let sv = table_drop_slots.items_view()
+            let rv = srv.entities.rows.view_of()
+            let rn = srv.entities.rows.len()
+            for i in 0u64..sv.len() {
+                let slot = sv[i]
+                let idx = slot.to_u64()
+                if idx < rn && rv.alive[idx] && rv.kind[idx] != xb_entity.EntityKind.Player {
+                    let eid = rv.entity_id[idx]
+                    if !ws_is_player_eid(srv, eid) {
+                        table_drops.push((slot, eid, rv.kind[idx] == xb_entity.EntityKind.DroppedItem))
+                    }
+                }
+            }
+        }
+        for i in 0u64..table_drops.len() {
+            let (slot, eid, is_item) = table_drops[i]
+            if is_item {
+                let _ = srv.ground_stacks.remove(eid)
+                tr_forget_item(mut srv, eid)
+            }
+            s8_detach_for_removal(mut srv, eid, false)
+            if srv.entities.handle_of_slot(slot) is .Some(h) {
+                let _ = srv.entities.despawn(h)
+            }
+            srv.spatial.remove(slot)
+            tr_remove_entity(mut srv, eid)
+            ws_cleanup_common_eid(mut srv, eid)
+            let _ = removed_eids.insert(eid)
+            let _ = removed_ueids.insert(eid.cast_unsigned())
+            removed_count += 1u64
+        }
+    }
+
+    // 8. Suspended unloaded-chunk entities overlapping the box (keep outside entries in same chunk).
+    let didx = dim_code.to_u64()
+    if didx < srv.stage8.suspended_entities.len() && !srv.stage8.suspended_entities[didx].is_empty() {
+        let cz = sbx.min_cz
+        while cz <= sbx.max_cz {
+            let cx = sbx.min_cx
+            while cx <= sbx.max_cx {
+                let ckey = xb_math.ChunkPos.new(cx, cz).pack_long()
+                if srv.stage8.suspended_entities[didx].remove(ckey) is .Some(list) {
+                    let kept_nbt: Vec<xb_nbt.NbtCompound> = []
+                    let dropped_any = false
+                    for tag in move list {
+                        let raw_id = tag.get_str("id") ?? ""
+                        let norm_id = if raw_id.is_empty() { "" } else { ws_normalize_kind_filter(raw_id) }
+                        let is_player = norm_id == "minecraft:player"
+                        let kind_ok = kinds.is_empty() || ws_kind_matches(kinds, norm_id)
+                        let drop_it = if is_player || !kind_ok {
+                            false
+                        } else {
+                            match pb_read_vec3(tag, "Pos") {
+                                .Some(p) => ws_pos_in_sweep_box(sbx, p.0, p.1, p.2),
+                                .None => false,
+                            }
+                        }
+                        if drop_it {
+                            dropped_any = true
+                            removed_count += 1u64
+                        } else {
+                            kept_nbt.push(move tag)
+                        }
+                    }
+                    if !kept_nbt.is_empty() {
+                        srv.stage8.suspended_entities[didx].insert(ckey, move kept_nbt)
+                    }
+                    if dropped_any && dim_code < 3u8 {
+                        mark_entity_chunk_dirty(mut srv, dim_code, ckey)
+                    }
+                }
+                cx += 1
+            }
+            cz += 1
+        }
+    }
+
+    if !removed_eids.is_empty() {
+        ws_scrub_removed_refs(mut srv, removed_eids, removed_ueids)
+    }
+    removed_count
+}
+
+/// Removes all non-player objects strictly inside `[min, max + 1)` in `dim_code`
+/// without triggering loot drops, slime splits, leash drops, or death events,
+/// and scrubs all paired dynamic/tracking references.
+priv fn ws_cleanup_box_entities(
+    mut srv: ServerState,
+    dim_code: u8,
+    bx: SnapshotBox,
+) needs { xb_net.NetTransport } {
+    let sbx = WsSweepBox {
+        min_x: bx.min_x.to_f64(),
+        min_y: bx.min_y.to_f64(),
+        min_z: bx.min_z.to_f64(),
+        max_x: (bx.max_x.to_i64() + 1i64).to_f64(),
+        max_y: (bx.max_y.to_i64() + 1i64).to_f64(),
+        max_z: (bx.max_z.to_i64() + 1i64).to_f64(),
+        min_cx: bx.min_x >> 4,
+        max_cx: bx.max_x >> 4,
+        min_cz: bx.min_z >> 4,
+        max_cz: bx.max_z >> 4,
+        exclusive_max: true,
+    }
+    let empty_kinds: Vec<str> = []
+    let _ = ws_sweep_box_entities(mut srv, dim_code, sbx, empty_kinds.view_of())
+}
+
+priv fn ws_restore_active(
+    mut srv: ServerState,
+    dim: xb_survival.SurvivalDim,
+    snap: WorldSnapshotData,
+) -> Result<u64, str> needs { std.sys.Fs, xb_net.NetTransport } {
+    if snap.size_x <= 0 || snap.size_y <= 0 || snap.size_z <= 0 {
+        return .Err("corrupt snapshot dimensions")
+    }
+    let world_min_y = srv.light.min_y()
+    let world_max_y = srv.light.max_y()
+    if snap.dim_min_y != world_min_y || snap.dim_max_y != world_max_y {
+        return .Err("snapshot dimension height mismatch (${snap.dim_min_y}..${snap.dim_max_y} vs $world_min_y..$world_max_y)")
+    }
+    let max_x64 = snap.min_x.to_i64() + snap.size_x.to_i64() - 1i64
+    let max_y64 = snap.min_y.to_i64() + snap.size_y.to_i64() - 1i64
+    let max_z64 = snap.min_z.to_i64() + snap.size_z.to_i64() - 1i64
+    let world_lim = MAX_WORLD_COORD.to_i64()
+    if snap.min_x.to_i64() < -world_lim || max_x64 > world_lim
+        || snap.min_z.to_i64() < -world_lim || max_z64 > world_lim
+        || snap.min_y.to_i64() < world_min_y.to_i64() || max_y64 >= world_max_y.to_i64()
+    {
+        return .Err("corrupt snapshot bounds")
+    }
+    let bx = ws_validate_box(
+        srv,
+        snap.min_x,
+        snap.min_y,
+        snap.min_z,
+        max_x64.to_i32(),
+        max_y64.to_i32(),
+        max_z64.to_i32(),
+    )?
+    if snap.blocks.len() != bx.volume {
+        return .Err("corrupt snapshot block buffer length")
+    }
+    if srv.block_registry is .Some(reg) {
+        let state_cap = reg.state_count()
+        for i in 0u64..snap.blocks.len() {
+            if snap.blocks[i].to_u64() >= state_cap {
+                return .Err("corrupt snapshot contains invalid block state id")
+            }
+        }
+    }
+
+    // Pre-validate and decode every saved block entity before mutating any block.
+    let decoded_bes: Map<i64, xb_block_entities.BlockEntity> = Map.new()
+    let be_keys = snap.block_entities.keys_view()
+    for i in 0u64..be_keys.len() {
+        let pkey = be_keys[i]
+        let .Some(saved_be) = snap.block_entities.get_view(pkey) else {
+            return .Err("corrupt snapshot block entity entry")
+        }
+        let (ex, ey, ez) = ws_validate_be_in_bounds(
+            saved_be, pkey, bx.min_x, bx.min_y, bx.min_z, bx.max_x, bx.max_y, bx.max_z,
+        )?
+        let .Some(be) = ws_decode_be(srv, saved_be) else {
+            return .Err("failed to decode snapshot block entity at ($ex, $ey, $ez)")
+        }
+        decoded_bes.insert(pkey, move be)
+    }
+
+    ws_ensure_box_chunks(mut srv, dim, true, bx.min_x, bx.min_z, bx.max_x, bx.max_z)?
+
+    let prev_silent = srv.stage6.silent_replace
+    srv.stage6.silent_replace = true
+    let dim_code = s8_dim_to_u8(dim)
+
+    let changed_positions: Vec<xb_math.BlockPos> = []
+    let changed_old: Vec<u32> = []
+    let changed_new: Vec<u32> = []
+    let be_restored: Vec<xb_math.BlockPos> = []
+    let be_removed: Vec<xb_math.BlockPos> = []
+    let changed_count: u64 = 0u64
+
+    // Phase 1: write real block diffs, restore/remove block entities, clear paired state,
+    // mark dirty, and queue light.
+    let idx: u64 = 0u64
+    let dy: i32 = 0
+    while dy < bx.size_y {
+        let wy = bx.min_y + dy
+        let dz: i32 = 0
+        while dz < bx.size_z {
+            let wz = bx.min_z + dz
+            let dx: i32 = 0
+            while dx < bx.size_x {
+                let wx = bx.min_x + dx
+                let pos = xb_math.BlockPos.new(wx, wy, wz)
+                let pkey = pos.pack_long()
+                let new_state = snap.blocks[idx]
+                idx += 1u64
+                let old_state = srv.world.get_block(pos)
+                let state_changed = old_state != new_state
+                if state_changed {
+                    if !srv.world.set_block_checked(pos, new_state) {
+                        srv.stage6.silent_replace = prev_silent
+                        return .Err("failed to write block at ($wx, $wy, $wz)")
+                    }
+                    stage6_mark_chunk_dirty(mut srv, pos.chunk_pos())
+                    pl_poi_on_block_mutated(mut srv, pos, old_state, new_state)
+                    srv.light.on_block_changed(srv.world, pos, old_state, new_state)
+                    changed_positions.push(pos)
+                    changed_old.push(old_state)
+                    changed_new.push(new_state)
+                    changed_count += 1u64
+                }
+                let be_touched = false
+                if decoded_bes.remove(pkey) is .Some(be) {
+                    let unchanged = !state_changed
+                        && snap.block_entities.get_view(pkey) is .Some(saved)
+                        && s6_capture_be_nbt(srv, pos) is .Some(current)
+                        && xb_nbt.compounds_equal_unordered(saved, current)
+                    if !unchanged {
+                        let _ = srv.stage6.block_entities.remove(pos)
+                        ws_insert_be(mut srv, pos, new_state, move be)
+                        stage6_mark_chunk_dirty(mut srv, pos.chunk_pos())
+                        be_restored.push(pos)
+                        be_touched = true
+                        if !state_changed {
+                            changed_count += 1u64
+                        }
+                    }
+                } else if srv.stage6.block_entities.remove(pos).is_some() {
+                    stage6_mark_chunk_dirty(mut srv, pos.chunk_pos())
+                    be_removed.push(pos)
+                    be_touched = true
+                    if !state_changed {
+                        changed_count += 1u64
+                    }
+                }
+                if state_changed {
+                    let old_name = s6_block_name_for_state(srv, old_state)
+                    let new_name = s6_block_name_for_state(srv, new_state)
+                    ws_cleanup_pos_dynamic_state(mut srv, dim_code, pkey, old_name, new_name, true, be_touched)
+                    if old_name != new_name {
+                        menu_block_disappeared(mut srv, pos, old_name)
+                    }
+                } else if be_touched {
+                    ws_cleanup_pos_dynamic_state(mut srv, dim_code, pkey, "", "", false, true)
+                }
+                dx += 1
+            }
+            dz += 1
+        }
+        dy += 1
+    }
+
+    // Phase 1b: drop stale scheduled ticks and active pistons/block events inside the restored box
+    // before Phase 3 re-schedules restored fluids/redstone/observers.
+    if !changed_positions.is_empty() {
+        ws_purge_box_scheduled_state(mut srv, bx)
+    }
+
+    // Phase 1c: remove non-player objects scoped strictly to this dimension and snapshot box.
+    ws_cleanup_box_entities(mut srv, dim_code, bx)
+
+    // Phase 2: batched light propagation and viewer light updates.
+    if !changed_positions.is_empty() {
+        let _ = srv.light.run_updates(srv.world)
+        let dirty_lights = srv.light.take_dirty_chunks()
+        for i in 0..dirty_lights.len() {
+            let dl = dirty_lights[i]
+            stage6_mark_chunk_dirty(mut srv, dl.pos)
+            send_light_update_to_viewers(mut srv, dl)
+        }
+
+        // Phase 3: tracking, fluids, redstone, and observer notifications on complete state.
+        srv.block_mutation_epoch += 1u64
+        srv.stage6.block_updates_pending = true
+        if srv.stage6.obu_ready {
+            for i in 0..changed_positions.len() {
+                let pos = changed_positions[i]
+                let old_st = changed_old[i]
+                let new_st = changed_new[i]
+                s6_live_on_block_mutated(mut srv, pos, old_st, new_st)
+                s6_track_block_change_core(mut srv, pos, old_st, new_st, false)
+            }
+        } else {
+            let cur_tick = srv.tick
+            for i in 0..changed_positions.len() {
+                let pos = changed_positions[i]
+                let old_st = changed_old[i]
+                let new_st = changed_new[i]
+                s6_track_block_change_core(mut srv, pos, old_st, new_st, true)
+                if srv.stage6.use_real_registry_ids {
+                    let new_fs = srv.stage6.fluids.table.fluid_of(new_st)
+                    let old_fs = srv.stage6.fluids.table.fluid_of(old_st)
+                    if !new_fs.is_empty() {
+                        srv.stage6.fluids.schedule_tick(pos, new_fs.kind, cur_tick)
+                    }
+                    if new_fs.waterlogged || old_fs.waterlogged {
+                        srv.stage6.fluids.schedule_tick(pos, xb_fluids.FluidKind.Water, cur_tick)
+                    }
+                    srv.stage6.fluids.notify_neighbors(srv.world, pos, cur_tick)
+                }
+                srv.stage6.redstone.notify_block_changed(mut srv.world, pos, cur_tick)
+                srv.stage6.redstone.notify_observer_placed(srv.world, pos, cur_tick)
+            }
+        }
+    }
+
+    // Re-sync container slots in the live block engine after mutation hooks run.
+    for i in 0..be_removed.len() {
+        s6_live_sync_container(mut srv, be_removed[i])
+    }
+    for i in 0..be_restored.len() {
+        s6_live_sync_container(mut srv, be_restored[i])
+    }
+
+    // Phase 4: flush block and block-entity wire updates to viewers of this dimension.
+    if !changed_positions.is_empty() {
+        stage6_flush_block_updates(mut srv)
+    }
+    if !be_restored.is_empty() {
+        for i in 0..be_restored.len() {
+            stage6_broadcast_be_at(mut srv, be_restored[i])
+        }
+        stage6_flush_be_broadcasts(mut srv)
+    }
+
+    srv.stage6.silent_replace = prev_silent
+    .Ok(changed_count)
+}
+
+priv fn ws_take_snapshot(
+    mut srv: ServerState,
+    owner: str,
+    world: str,
+    id: str,
+    x1: i32,
+    y1: i32,
+    z1: i32,
+    x2: i32,
+    y2: i32,
+    z2: i32,
+) -> Result<u64, str> needs { std.sys.Fs, xb_net.NetTransport } {
+    let clean_owner = ws_validate_label(owner, "owner")?
+    let clean_id = ws_validate_label(id, "snapshot id")?
+    let (dim, world_key) = ws_resolve_world(srv, world)?
+    let key = ws_make_key(clean_owner, world_key, clean_id)
+
+    let target_code = s8_dim_to_u8(dim)
+    let need_swap = srv.active_dim != target_code
+    let resume_code = if need_swap { dim_suspend(mut srv) } else { 0u8 }
+    let entered = if need_swap && target_code != 0u8 {
+        dim_enter(mut srv, dim)
+    } else {
+        false
+    }
+    if need_swap && target_code != 0u8 && !entered {
+        dim_resume(mut srv, resume_code)
+        return .Err("failed to enter world: $world_key")
+    }
+
+    let res = ws_snapshot_active(
+        mut srv,
+        dim,
+        clean_owner,
+        world_key,
+        clean_id,
+        key,
+        x1,
+        y1,
+        z1,
+        x2,
+        y2,
+        z2,
+    )
+
+    if entered {
+        dim_leave(mut srv)
+    }
+    if need_swap {
+        dim_resume(mut srv, resume_code)
+    }
+
+    match move res {
+        .Ok(snap) => {
+            if ws_disk_configured(srv) {
+                ws_disk_save(srv, snap)?
+            }
+            let count = snap.blocks.len()
+            ws_store_snapshot(mut srv.world_edits.snapshots, move key, move snap)
+            .Ok(count)
+        },
+        .Err(err) => .Err(err),
+    }
+}
+
+priv fn ws_restore_snapshot(
+    mut srv: ServerState,
+    owner: str,
+    world: str,
+    id: str,
+) -> Result<u64, str> needs { std.sys.Fs, xb_net.NetTransport } {
+    let clean_owner = ws_validate_label(owner, "owner")?
+    let clean_id = ws_validate_label(id, "snapshot id")?
+    let (dim, world_key) = ws_resolve_world(srv, world)?
+    let key = ws_make_key(clean_owner, world_key, clean_id)
+
+    let from_disk = false
+    let cached_opt = srv.world_edits.snapshots.entries.remove(key)
+    let snap: WorldSnapshotData = match move cached_opt {
+        .Some(cached) => move cached,
+        .None => {
+            if !ws_disk_configured(srv) {
+                return .Err("snapshot not found: $clean_id")
+            }
+            let loaded = ws_disk_load(srv, clean_owner, world_key, clean_id)?
+            ws_check_quota(srv.world_edits.snapshots, key, loaded.blocks.len())?
+            from_disk = true
+            move loaded
+        },
+    }
+    if snap.owner != clean_owner || snap.world_key != world_key || snap.id != clean_id {
+        if !from_disk {
+            srv.world_edits.snapshots.entries.insert(move key, move snap)
+        }
+        return .Err("snapshot owner or world mismatch: $clean_id")
+    }
+
+    let target_code = s8_dim_to_u8(dim)
+    let need_swap = srv.active_dim != target_code
+    let resume_code = if need_swap { dim_suspend(mut srv) } else { 0u8 }
+    let entered = if need_swap && target_code != 0u8 {
+        dim_enter(mut srv, dim)
+    } else {
+        false
+    }
+    if need_swap && target_code != 0u8 && !entered {
+        dim_resume(mut srv, resume_code)
+        if !from_disk {
+            srv.world_edits.snapshots.entries.insert(move key, move snap)
+        }
+        return .Err("failed to enter world: $world_key")
+    }
+
+    let res = ws_restore_active(mut srv, dim, snap)
+
+    if entered {
+        dim_leave(mut srv)
+    }
+    if need_swap {
+        dim_resume(mut srv, resume_code)
+    }
+
+    if from_disk {
+        if res.is_ok() {
+            ws_store_snapshot(mut srv.world_edits.snapshots, move key, move snap)
+        }
+    } else {
+        srv.world_edits.snapshots.entries.insert(move key, move snap)
+    }
+    res
+}
+
+/// Captures or restores an owner- and world-scoped block region snapshot.
+/// Handles `WorldEditOp.Snapshot` and `WorldEditOp.Restore`; returns `.Err` for other variants.
+pub fn world_snapshot(
+    mut srv: ServerState,
+    owner: str,
+    op: xb_api.WorldEditOp,
+) -> Result<u64, str> needs { std.sys.Fs, xb_net.NetTransport } {
+    match op {
+        .Snapshot { world, id, x1, y1, z1, x2, y2, z2 } => {
+            ws_take_snapshot(mut srv, owner, world, id, x1, y1, z1, x2, y2, z2)
+        },
+        .Restore { world, id } => {
+            ws_restore_snapshot(mut srv, owner, world, id)
+        },
+        _ => .Err("world_snapshot only supports Snapshot and Restore operations"),
+    }
+}

@@ -34,6 +34,16 @@ pub fn own_str_vec(items: [str]) -> Vec<str> {
     out
 }
 
+/// Allocates a fresh host-heap-owned `Vec<i32>` copy so score buffers stored in
+/// `HotPluginContext` or emitted in `PluginAction` never borrow `.so` static memory.
+pub fn own_i32_vec(items: [i32]) -> Vec<i32> {
+    let out: Vec<i32> = Vec.with_capacity(items.len())
+    for i in 0..items.len() {
+        out.push(items[i])
+    }
+    out
+}
+
 /// Stable player handle (matches connection raw ID).
 @derive(Copy, Eq, Ord, Hash, Show)
 pub struct PlayerId {
@@ -87,7 +97,7 @@ pub enum PluginAction {
     GiveItem { target: u64, item_name: str, count: u8 }
     ClearInventory { target: u64 }
     RestoreInventory { target: u64, serialized: str }
-    SetWorldBorder { size: f64, center_x: f64, center_z: f64, lerp_ticks: u64 }
+    SetWorldBorder { world: str, size: f64, center_x: f64, center_z: f64, lerp_ticks: u64 }
     SendActionBar { target: u64, text: str }
     SendTitle { target: u64, title: str, subtitle: str }
     SendPluginMessage { target: u64, channel: str, payload: Vec<u8> }
@@ -98,6 +108,7 @@ pub enum PluginAction {
     SetChatColor { target_name: str, color_code: str }
     MountSeat { target: u64, x: f64, y: f64, z: f64, pose: u8 }
     DismountSeat { target: u64 }
+    MountPlayerStack { passenger: u64, carrier: u64 }
     LogTelemetry { stream: str, json_line: str }
     // Host-persisted plugin config/data KV store (strictly additive)
     SavePluginData { plugin_name: str, key: str, value: str }
@@ -111,7 +122,9 @@ pub enum PluginAction {
     SetBossBar { target: u64, bar_id: str, title: str, progress: f32, color: u8, style: u8 }
     RemoveBossBar { target: u64, bar_id: str }
     SetSidebarLines { target: u64, title: str, lines: Vec<str> }
-    SetTeamMeta { team_name: str, display_name: str, prefix: str, suffix: str, color: u8, nametag_vis: u8, members: Vec<str> }
+    SetScoredSidebar { target: u64, title: str, lines: Vec<str>, scores: Vec<i32> }
+    SetTeamMeta { team_name: str, display_name: str, prefix: str, suffix: str, color: u8, nametag_vis: u8, friendly_flags: u8, members: Vec<str> }
+    RemoveTeam { team_name: str }
     // Display/NPC entity actions
     SpawnDisplayEntity {
         entity_key: str,
@@ -146,6 +159,7 @@ pub enum PluginAction {
     SetWorldGamerule { world: str, rule: str, value: str }
     SetWorldTimeWeather { world: str, day_time: i64, weather: str, duration_ticks: i32 }
     TeleportWorld { target: u64, world: str, x: f64, y: f64, z: f64, yaw: f32, pitch: f32 }
+    TeleportSurface { target: u64, world: str, x: f64, z: f64, yaw: f32, pitch: f32 }
     // Allowlisted host HTTP egress action
     HttpPostJson { tag: str, url: str, json_body: str, auth_header: str }
     // Death-loot suppression & atomic container transfer (strictly additive)
@@ -193,6 +207,119 @@ pub enum PluginAction {
     SpawnCustomEntity { entity_key: str, custom_entity_id: str, world: str, x: f64, y: f64, z: f64, yaw: f32, pitch: f32 }
     SendModPayload { target: u64, mod_id: str, msg_type: str, format: u8, body: Vec<u8> }
     PushResourcePack { target: u64, url: str, sha1_hex: str, forced: bool, prompt: str }
+    // Per-viewer tab list display name override (strictly additive; viewer=0 broadcasts, empty clears)
+    SetTabDisplayName { viewer: u64, target: u64, text: str }
+    // Typed virtual player, world edit, dialog, and match recording actions (strictly additive)
+    VirtualPlayer { owner: str, op: VirtualPlayerOp }
+    WorldEdit { owner: str, op: WorldEditOp }
+    ShowDialog { owner: str, target: u64, json: str }
+    RecordMatch { owner: str, op: MatchRecordOp }
+    TrackedHttpPost { owner: str, request: u64, url: str, json_body: str, auth_header: str }
+    ServiceRequest { owner: str, request: u64, service: str, method: str, path: str, json_body: str, timeout_ms: u32 }
+    AppendEvent { owner: str, kind: str, payload_json: str }
+    // Scoped temporary creative-mode window (target=0 with ticks=0 revokes all owner windows)
+    TimedGamemode { owner: str, target: u64, ticks: u64, allowed_items: Vec<str> }
+    // Targeted one-way cross-plugin message (strictly additive)
+    GuestMessage { owner: str, recipient: str, actor: u64, channel: str, text: str }
+    // Explicit food level and saturation override (strictly additive)
+    SetFood { target: u64, food: i32, saturation: f32 }
+    OpenEditableChestMenu { owner: str, target: u64, menu_id: str, title: str, rows: u8, locked_slots: u64, action_tag: str }
+    SetMenuStack { owner: str, target: u64, menu_id: str, slot: u8, encoded: str }
+    GiveStack { target: u64, encoded: str }
+    SetVelocity { target: u64, vx: f64, vy: f64, vz: f64 }
+    /// Heals player `target` by `amount` health points (host clamps to valid range).
+    HealPlayer { target: u64, amount: f32 }
+    /// Sets entity/player `target`'s remaining fire ticks (`0` extinguishes).
+    SetFireTicks { target: u64, ticks: i32 }
+    /// Retargets mobs carrying scoreboard `tag` in `world` onto `target`.
+    TargetTaggedMob { world: str, tag: str, target: u64 }
+    /// Triggers an explosion in `world` at `(x, y, z)` with `power` (host validates bounds).
+    Explode { world: str, x: f64, y: f64, z: f64, power: f32, causes_fire: bool, breaks_blocks: bool }
+    /// Grants status `effect` to player `target` (`duration_ticks == -1` for infinite).
+    AddEffect { target: u64, effect: str, duration_ticks: i32, amplifier: u8, ambient: bool, particles: bool, icon: bool }
+    /// Plays a sound to `target` (or broadcasts to `world` / all worlds when `target == 0`).
+    PlaySound { target: u64, world: str, sound_id: str, source: i32, x: f64, y: f64, z: f64, volume: f32, pitch: f32 }
+    /// Sets a persistent per-viewer player-list visibility override independent of entity hide.
+    SetViewerListVisibility { viewer: u64, target: u64, listed: bool }
+    /// Clears a persistent per-viewer (or global `viewer == 0`) player-list visibility override.
+    ClearViewerListVisibility { viewer: u64, target: u64 }
+    /// Adds a named attribute modifier (`operation`: 0=add, 1=mult_base, 2=mult_total) and syncs wire.
+    AddAttributeModifier { target: u64, attribute: str, modifier_id: str, amount: f64, operation: i32 }
+    /// Removes a named attribute modifier and syncs wire.
+    RemoveAttributeModifier { target: u64, attribute: str, modifier_id: str }
+    /// Spawns a firework rocket entity in `world` at `(x, y, z)` with one explosion payload.
+    /// `shape`: `"small_ball"`, `"large_ball"`, `"star"`, `"creeper"`, or `"burst"`.
+    /// `colors` / `fade_colors`: packed 24-bit RGB ints (`0x00RRGGBB`).
+    SpawnFirework {
+        world: str,
+        x: f64,
+        y: f64,
+        z: f64,
+        flight_duration: i8,
+        lifetime_ticks: i32,
+        shape: str,
+        colors: Vec<i32>,
+        fade_colors: Vec<i32>,
+        has_trail: bool,
+        has_twinkle: bool,
+    }
+    /// Configures per-viewer (or global `viewer == 0`) health objectives on
+    /// player-list (slot 0) and/or below-name (slot 2), preserving sidebar (slot 1).
+    /// Empty `tab_objective` / `below_objective` clears that slot.
+    /// `*_render`: `0` (`HEALTH_RENDER_INTEGER`) or `1` (`HEALTH_RENDER_HEARTS`).
+    /// `tab_number_color`: optional named style color for tab `Styled` number format (empty = none).
+    SetHealthObjectives {
+        viewer: u64,
+        tab_objective: str,
+        tab_render: u8,
+        tab_display_name: str,
+        tab_number_color: str,
+        below_objective: str,
+        below_render: u8,
+        below_display_name: str,
+    }
+    /// Requests a host-managed voice control-plane session for `target`.
+    /// `uuid`: 16-byte big-endian player UUID; `bind_ip`: configured UDP bind address;
+    /// `port`: configured UDP port; `payload`: encoded `voicechat:secret` template with
+    /// 16 reserved zero bytes followed by the encoded remaining wire fields.
+    VoiceSession {
+        owner: str,
+        target: u64,
+        uuid: Vec<u8>,
+        bind_ip: str,
+        port: i32,
+        payload: Vec<u8>,
+    }
+}
+
+/// Render type constants for `PluginAction.SetHealthObjectives`.
+pub const HEALTH_RENDER_INTEGER: u8 = 0u8
+pub const HEALTH_RENDER_HEARTS: u8 = 1u8
+
+/// Appends an owned `PluginAction.SetHealthObjectives` to `actions`.
+/// Pass `viewer == 0` for the global default / broadcast, or a connection ID
+/// for a per-viewer override. Empty objective names clear their display slot.
+pub fn emit_set_health_objectives(
+    mut actions: Vec<PluginAction>,
+    viewer: u64,
+    tab_objective: str,
+    tab_render: u8,
+    tab_display_name: str,
+    tab_number_color: str,
+    below_objective: str,
+    below_render: u8,
+    below_display_name: str,
+) {
+    actions.push(.SetHealthObjectives {
+        viewer,
+        tab_objective: own_str(tab_objective),
+        tab_render,
+        tab_display_name: own_str(tab_display_name),
+        tab_number_color: own_str(tab_number_color),
+        below_objective: own_str(below_objective),
+        below_render,
+        below_display_name: own_str(below_display_name),
+    })
 }
 
 // ---------------------------------------------------------------------------

@@ -1,0 +1,1842 @@
+/// Exact MC 26.4.1 Vanilla speleothem / dripstone worldgen port mirroring Rust
+/// `worldgen/src/feature/dripstone.rs`: `Column`, `SpeleothemThickness`,
+/// `SpeleothemUtils`, `SpeleothemClusterFeature`, `LargeDripstoneFeature`, and
+/// `SpeleothemFeature`. Pure package (`caps: []`).
+namespace xb_worldgen
+
+// ---------------------------------------------------------------------------
+// Speleothem thickness, Column, and configuration structs
+// ---------------------------------------------------------------------------
+
+priv const DS_THICK_TIP_MERGE: u32 = 0u32
+priv const DS_THICK_TIP: u32 = 1u32
+priv const DS_THICK_FRUSTUM: u32 = 2u32
+priv const DS_THICK_MIDDLE: u32 = 3u32
+priv const DS_THICK_BASE: u32 = 4u32
+
+priv const DS_KIND_DRIPSTONE_CLUSTER: u8 = 0u8
+priv const DS_KIND_SULFUR_CLUSTER: u8 = 1u8
+priv const DS_KIND_ICICLE_CLUSTER: u8 = 2u8
+
+priv const DS_LARGE_DRIPSTONE: u8 = 0u8
+priv const DS_LARGE_ICICLE: u8 = 1u8
+
+/// Exact Vanilla `Column` (`Line`, `Range`, `Ray`) returned by `Column.scan`.
+@derive(Copy, Eq, Show)
+pub enum SpeleothemColumn {
+    Line
+    Range { floor: i32, ceiling: i32 }
+    Ray { edge: i32, pointing_up: bool }
+}
+
+pub fn ds_column_create(floor: Option<i32>, ceiling: Option<i32>) -> SpeleothemColumn {
+    match floor {
+        .Some(f) => match ceiling {
+            .Some(c) => SpeleothemColumn.Range { floor: f, ceiling: c },
+            .None => SpeleothemColumn.Ray { edge: f, pointing_up: true },
+        },
+        .None => match ceiling {
+            .Some(c) => SpeleothemColumn.Ray { edge: c, pointing_up: false },
+            .None => SpeleothemColumn.Line,
+        },
+    }
+}
+
+pub fn ds_column_ceiling(col: SpeleothemColumn) -> Option<i32> {
+    match col {
+        .Line => .None,
+        .Range { ceiling, .. } => .Some(ceiling),
+        .Ray { edge, pointing_up } => if pointing_up { .None } else { .Some(edge) },
+    }
+}
+
+pub fn ds_column_floor(col: SpeleothemColumn) -> Option<i32> {
+    match col {
+        .Line => .None,
+        .Range { floor, .. } => .Some(floor),
+        .Ray { edge, pointing_up } => if pointing_up { .Some(edge) } else { .None },
+    }
+}
+
+pub fn ds_column_height(col: SpeleothemColumn) -> Option<i32> {
+    match col {
+        .Range { floor, ceiling } => .Some(ceiling - floor - 1),
+        _ => .None,
+    }
+}
+
+priv struct DsClusterOpts {
+    kind: u8,
+    allow_water_placement: bool,
+    allow_floor: bool,
+    allow_ceiling: bool,
+    set_attached_base: bool,
+    use_thickness_ip: bool,
+    thickness_ip: u32,
+    thickness_min: i32,
+    thickness_max: i32,
+    max_height_diff: i32,
+    height_deviation: i32,
+    density: FloatProvider,
+    wetness: FloatProvider,
+    chance_at_max_dist: f32,
+    max_dist_edge_chance: i32,
+    max_dist_center_height_bias: i32,
+}
+
+priv struct DsLargeOpts {
+    kind: u8,
+    height_scale: FloatProvider,
+    max_col_rad_ratio: f32,
+    stalactite_bluntness: FloatProvider,
+    stalagmite_bluntness: FloatProvider,
+    wind_speed: FloatProvider,
+    min_radius_for_wind: i32,
+    min_bluntness_for_wind: f32,
+}
+
+priv struct DsLargeDripstone {
+    root_x: i32,
+    root_y: i32,
+    root_z: i32,
+    pointing_up: bool,
+    radius: i32,
+    bluntness: f64,
+    scale: f64,
+}
+
+priv struct DsWindOffsetter {
+    has_wind: bool,
+    origin_y: i32,
+    wind_x: f64,
+    wind_z: f64,
+    max_offset: i32,
+}
+
+// ---------------------------------------------------------------------------
+// Exact Vanilla math & RNG helpers
+// ---------------------------------------------------------------------------
+
+priv fn ds_abs_i32(v: i32) -> i32 {
+    if v < 0 { -v } else { v }
+}
+
+@overflow(wrap)
+priv fn ds_sq_sum_wrap(dx: i32, dz: i32) -> i32 {
+    dx * dx + dz * dz
+}
+
+priv fn ds_java_min(a: f64, b: f64) -> f64 {
+    if std.f64.is_nan(a) {
+        a
+    } else if a == 0.0 && b == 0.0 && std.f64.to_bits(b) == std.f64.to_bits(-0.0) {
+        b
+    } else if a <= b {
+        a
+    } else {
+        b
+    }
+}
+
+priv fn ds_java_max(a: f64, b: f64) -> f64 {
+    if std.f64.is_nan(a) {
+        a
+    } else if a == 0.0 && b == 0.0 && std.f64.to_bits(a) == std.f64.to_bits(-0.0) {
+        b
+    } else if a >= b {
+        a
+    } else {
+        b
+    }
+}
+
+priv fn ds_clamped_map_f32(
+    value: f32,
+    from_min: f32,
+    from_max: f32,
+    to_min: f32,
+    to_max: f32,
+) -> f32 {
+    let factor = (value - from_min) / (from_max - from_min)
+    if factor < 0.0f32 {
+        to_min
+    } else if factor > 1.0f32 {
+        to_max
+    } else {
+        to_min + factor * (to_max - to_min)
+    }
+}
+
+priv fn ds_clamped_map_f64(
+    value: f64,
+    from_min: f64,
+    from_max: f64,
+    to_min: f64,
+    to_max: f64,
+) -> f64 {
+    let factor = (value - from_min) / (from_max - from_min)
+    if factor < 0.0 {
+        to_min
+    } else if factor > 1.0 {
+        to_max
+    } else {
+        to_min + factor * (to_max - to_min)
+    }
+}
+
+priv fn ds_random_between_inclusive(mut rng: xb_rng.WorldgenRandom, min_v: i32, max_inc: i32) -> i32 {
+    if max_inc < min_v {
+        min_v
+    } else {
+        rng.next_int_bounded(max_inc - min_v + 1) + min_v
+    }
+}
+
+priv fn ds_random_between_f32(mut rng: xb_rng.WorldgenRandom, min_v: f32, max_exc: f32) -> f32 {
+    rng.next_float() * (max_exc - min_v) + min_v
+}
+
+/// Exact Vanilla `FloatProvider.sample` matching Rust `providers.rs:268-291`
+/// (Marsaglia polar gaussian for `.ClampedNormal` and unguarded `.Uniform`).
+priv fn ds_sample_float_provider(p: FloatProvider, mut rng: xb_rng.WorldgenRandom) -> f32 {
+    match p {
+        .Constant(v) => v,
+        .Uniform(lo, hi) => ds_random_between_f32(mut rng, lo, hi),
+        .ClampedNormal(mean, dev, lo, hi) => {
+            let value = mean + ft_rng_next_gaussian(mut rng).to_f32() * dev
+            ds_java_max(lo.to_f64(), ds_java_min(value.to_f64(), hi.to_f64())).to_f32()
+        },
+        .Trapezoid(lo, hi, plateau) => {
+            let range = hi - lo
+            let plateau_start = (range - plateau) / 2.0f32
+            let plateau_end = range - plateau_start
+            lo + rng.next_float() * plateau_end + rng.next_float() * plateau_start
+        },
+    }
+}
+
+/// Exact Vanilla `Mth.normal` + `ClampedNormalFloat` clamp using Marsaglia polar gaussian.
+priv fn ds_random_between_biased(
+    mut rng: xb_rng.WorldgenRandom,
+    min_v: f32,
+    max_exc: f32,
+    mean: f32,
+    deviation: f32,
+) -> f32 {
+    let value = mean + ft_rng_next_gaussian(mut rng).to_f32() * deviation
+    if value < min_v {
+        min_v
+    } else {
+        ds_java_min(value.to_f64(), max_exc.to_f64()).to_f32()
+    }
+}
+
+priv fn ds_int_provider_bounds_depth(a: IntProviderArena, idx: u32, depth: i32) -> (i32, i32) {
+    if depth > 8 || idx.to_u64() >= a.nodes.len() {
+        return (0, 0)
+    }
+    match a.nodes[idx.to_u64()] {
+        .Constant(v) => (v, v),
+        .Uniform(lo, hi) => (lo, hi),
+        .BiasedToBottom(lo, hi) => (lo, hi),
+        .Clamped(src, lo, hi) => {
+            if depth >= 8 || src.to_u64() >= a.nodes.len() {
+                (lo, hi)
+            } else {
+                let (slo, shi) = ds_int_provider_bounds_depth(a, src, depth + 1)
+                (std.num.max(slo, lo), std.num.min(shi, hi))
+            }
+        },
+        .ClampedNormal(_mean, _dev, lo, hi) => (lo, hi),
+        .Trapezoid(lo, hi, _plateau) => (lo, hi),
+        .WeightedList(start, count) => {
+            let s = start.to_u64()
+            let c = count.to_u64()
+            let found = false
+            let min_v: i32 = 0
+            let max_v: i32 = 0
+            for i in 0u64..c {
+                if s + i < a.weighted.len() {
+                    let (lo, hi) = ds_int_provider_bounds_depth(a, a.weighted[s + i].value_idx, depth + 1)
+                    if !found {
+                        min_v = lo
+                        max_v = hi
+                        found = true
+                    } else {
+                        min_v = std.num.min(min_v, lo)
+                        max_v = std.num.max(max_v, hi)
+                    }
+                }
+            }
+            (min_v, max_v)
+        },
+    }
+}
+
+/// Exact `SpeleothemUtils.getSpeleothemHeight`.
+pub fn ds_get_speleothem_height(
+    xz_distance_from_center: f64,
+    speleothem_radius: f64,
+    scale: f64,
+    bluntness: f64,
+) -> f64 {
+    if speleothem_radius <= 0.0 {
+        return 0.0
+    }
+    let dist = if xz_distance_from_center < bluntness { bluntness } else { xz_distance_from_center }
+    let cutoff = 0.384
+    let r = dist / speleothem_radius * cutoff
+    let part1 = 0.75 * std.f64.pow(r, 1.3333333333333333)
+    let part2 = std.f64.pow(r, 0.6666666666666666)
+    let part3 = 0.3333333333333333 * std.f64.ln(r)
+    let rel = ds_java_max(scale * (part1 - part2 - part3), 0.0)
+    rel / cutoff * speleothem_radius
+}
+
+// ---------------------------------------------------------------------------
+// Block & fluid predicates (registry-backed + stripped MC 26.4.1 layout)
+// ---------------------------------------------------------------------------
+
+/// Detects the stripped runtime MC 26.4.1 block-state ID layout when
+/// `BlockStateResolver.without_registry()` cleared `r.resolver.registry`.
+priv fn ds_is_mc264_stripped_layout(r: Region3x3) -> bool {
+    let res = r.resolver
+    res.blocks.stone == 1u32
+        && res.blocks.water == 89u32
+        && res.blocks.lava == 105u32
+        && res.pointed_dripstone >= 512u32
+        && res.pointed_dripstone > res.dripstone_block
+        && (res.pointed_dripstone - res.dripstone_block) == 46u32
+}
+
+pub fn ds_is_water_block(r: Region3x3, state: u32) -> bool {
+    if r.resolver.registry is .Some(reg) {
+        if reg.state_by_id(state) is .Some(sr) {
+            if reg.block_by_id(sr.block_id) is .Some(blk) {
+                return blk.name == "minecraft:water"
+            }
+        }
+        return false
+    }
+    let w = r.resolver.blocks.water
+    if ds_is_mc264_stripped_layout(r) {
+        state >= w && state <= w + 15u32
+    } else {
+        state == w
+    }
+}
+
+priv fn ds_is_lava_block(r: Region3x3, state: u32) -> bool {
+    if r.resolver.registry is .Some(reg) {
+        if reg.state_by_id(state) is .Some(sr) {
+            if reg.block_by_id(sr.block_id) is .Some(blk) {
+                return blk.name == "minecraft:lava"
+            }
+        }
+        return false
+    }
+    let l = r.resolver.blocks.lava
+    if ds_is_mc264_stripped_layout(r) {
+        state >= l && state <= l + 15u32
+    } else {
+        state == l
+    }
+}
+
+/// Exact `level.getFluidState(pos).is(FluidTags.WATER)` across water, aquatic plants,
+/// and waterlogged blocks.
+priv fn ds_is_water_fluid(r: Region3x3, state: u32) -> bool {
+    if ds_is_water_block(r, state) {
+        return true
+    }
+    if r.resolver.registry is .Some(reg) {
+        if reg.state_by_id(state) is .Some(sr) {
+            if reg.block_by_id(sr.block_id) is .Some(blk) {
+                if blk.name == "minecraft:seagrass"
+                    || blk.name == "minecraft:tall_seagrass"
+                    || blk.name == "minecraft:kelp"
+                    || blk.name == "minecraft:kelp_plant"
+                    || blk.name == "minecraft:bubble_column" {
+                    return true
+                }
+            }
+        }
+        if reg.state_props(state) is .Some(pairs) {
+            for i in 0..pairs.len() {
+                let p = pairs[i]
+                if p.0 == "waterlogged" && p.1 == "true" {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+    let res = r.resolver
+    if state == res.seagrass || state == res.kelp {
+        return true
+    }
+    if ds_is_mc264_stripped_layout(r) {
+        // MC 26.4.1 contiguous speleothem range: icicle (pd-45..=pd-6),
+        // pointed_dripstone (pd-5..=pd+14), sulfur_spike (pd+15..=pd+34).
+        // `waterlogged=true` occupies every even offset from state_min.
+        let pd = res.pointed_dripstone
+        let lo = pd - 45u32
+        let hi = pd + 34u32
+        if state >= lo && state <= hi && ((state - lo) & 1u32) == 0u32 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn ds_is_empty_or_water(r: Region3x3, state: u32) -> bool {
+    r.resolver.is_air(state) || ds_is_water_block(r, state)
+}
+
+priv fn ds_is_neither_empty_nor_water(r: Region3x3, state: u32) -> bool {
+    !r.resolver.is_air(state) && !ds_is_water_block(r, state)
+}
+
+priv fn ds_is_empty_or_water_or_lava(r: Region3x3, state: u32) -> bool {
+    r.resolver.is_air(state) || ds_is_water_block(r, state) || ds_is_lava_block(r, state)
+}
+
+priv fn ds_is_empty_or_water_at(r: Region3x3, x: i32, y: i32, z: i32) -> bool {
+    ds_is_empty_or_water(r, r.get_block(x, y, z))
+}
+
+priv fn ds_is_empty_or_water_or_lava_at(r: Region3x3, x: i32, y: i32, z: i32) -> bool {
+    ds_is_empty_or_water_or_lava(r, r.get_block(x, y, z))
+}
+
+priv fn ds_is_lava_at(r: Region3x3, x: i32, y: i32, z: i32) -> bool {
+    ds_is_lava_block(r, r.get_block(x, y, z))
+}
+
+priv fn ds_is_same_block(r: Region3x3, state: u32, target_default: u32) -> bool {
+    if state == target_default {
+        return true
+    }
+    if r.resolver.registry is .Some(reg) {
+        if reg.state_by_id(state) is .Some(sa) {
+            if reg.state_by_id(target_default) is .Some(sb) {
+                return sa.block_id == sb.block_id
+            }
+        }
+        return false
+    }
+    if ds_is_mc264_stripped_layout(r) {
+        let pd = r.resolver.pointed_dripstone
+        if target_default == pd || target_default == pd + 20u32 {
+            return state >= target_default - 5u32 && state <= target_default + 14u32
+        }
+        if target_default == pd - 20u32 {
+            return state >= target_default - 25u32 && state <= target_default + 14u32
+        }
+        if target_default == r.resolver.blocks.deepslate && target_default > 0u32 {
+            return state >= target_default - 1u32 && state <= target_default + 1u32
+        }
+        if target_default == r.resolver.blocks.water || target_default == r.resolver.blocks.lava {
+            return state >= target_default && state <= target_default + 15u32
+        }
+    }
+    false
+}
+
+/// Exact `minecraft:base_stone_overworld` (`tags.json`):
+/// stone, granite, diorite, andesite, tuff, deepslate.
+priv fn ds_is_base_stone_overworld(r: Region3x3, state: u32) -> bool {
+    if r.resolver.registry is .Some(reg) {
+        if reg.state_by_id(state) is .Some(sr) {
+            if reg.block_by_id(sr.block_id) is .Some(blk) {
+                let nm = blk.name
+                return nm == "minecraft:stone"
+                    || nm == "minecraft:granite"
+                    || nm == "minecraft:diorite"
+                    || nm == "minecraft:andesite"
+                    || nm == "minecraft:tuff"
+                    || nm == "minecraft:deepslate"
+            }
+        }
+        return false
+    }
+    let res = r.resolver
+    let ds = res.blocks.deepslate
+    let is_ds = state == ds || (ds_is_mc264_stripped_layout(r) && ds > 0u32 && state >= ds - 1u32 && state <= ds + 1u32)
+    state == res.blocks.stone
+        || state == res.granite
+        || state == res.diorite
+        || state == res.andesite
+        || state == res.tuff
+        || is_ds
+}
+
+/// Exact `minecraft:large_icicle_replaceable` (`tags.json`):
+/// calcite, stone, deepslate, packed_ice.
+priv fn ds_is_large_icicle_replaceable(r: Region3x3, state: u32) -> bool {
+    if r.resolver.registry is .Some(reg) {
+        if reg.state_by_id(state) is .Some(sr) {
+            if reg.block_by_id(sr.block_id) is .Some(blk) {
+                let nm = blk.name
+                return nm == "minecraft:calcite"
+                    || nm == "minecraft:stone"
+                    || nm == "minecraft:deepslate"
+                    || nm == "minecraft:packed_ice"
+            }
+        }
+        return false
+    }
+    let res = r.resolver
+    let ds = res.blocks.deepslate
+    let is_ds = state == ds || (ds_is_mc264_stripped_layout(r) && ds > 0u32 && state >= ds - 1u32 && state <= ds + 1u32)
+    state == res.calcite
+        || state == res.blocks.stone
+        || is_ds
+        || state == res.blocks.packed_ice
+}
+
+/// Exact `minecraft:sulfur_spike_replaceable_blocks` (`tags.json`):
+/// sulfur, cinnabar.
+priv fn ds_is_sulfur_spike_replaceable(r: Region3x3, state: u32) -> bool {
+    if r.resolver.registry is .Some(reg) {
+        if reg.state_by_id(state) is .Some(sr) {
+            if reg.block_by_id(sr.block_id) is .Some(blk) {
+                return blk.name == "minecraft:sulfur" || blk.name == "minecraft:cinnabar"
+            }
+        }
+        return false
+    }
+    if ds_is_mc264_stripped_layout(r) && r.resolver.pointed_dripstone >= 6803u32 {
+        let sulfur = r.resolver.pointed_dripstone - 6803u32
+        let cinnabar = r.resolver.pointed_dripstone - 5564u32
+        state == sulfur || state == cinnabar
+    } else {
+        state == r.resolver.sulfur_block
+    }
+}
+
+/// Evaluates a decoded `BlockSetDef` against `state` using loaded tags or explicit block lists.
+priv fn ds_block_set_matches(
+    r: Region3x3,
+    set_idx: u32,
+    block_sets: [BlockSetDef],
+    block_set_states: [u32],
+    tags: BlockTagTable,
+    state: u32,
+) -> bool {
+    let si = set_idx.to_u64()
+    if si >= block_sets.len() {
+        return false
+    }
+    match block_sets[si].kind {
+        .Empty => false,
+        .Tag => {
+            let ti = block_sets[si].tag_idx
+            if ti.to_u64() < tags.tag_lens.len() && tags.tag_lens[ti.to_u64()] > 0u32 {
+                return tags.contains_id(ti, state)
+            }
+            let tn = block_sets[si].tag_name
+            if !tn.is_empty() {
+                if tags.find_tag(tn) is .Some(found) {
+                    if tags.tag_lens[found.to_u64()] > 0u32 {
+                        return tags.contains_id(found, state)
+                    }
+                }
+                if tn == "minecraft:dripstone_replaceable_blocks"
+                    || tn == "minecraft:base_stone_overworld" {
+                    return ds_is_base_stone_overworld(r, state)
+                }
+                if tn == "minecraft:large_icicle_replaceable" {
+                    return ds_is_large_icicle_replaceable(r, state)
+                }
+                if tn == "minecraft:sulfur_spike_replaceable_blocks" {
+                    return ds_is_sulfur_spike_replaceable(r, state)
+                }
+            }
+            false
+        },
+        .Blocks => {
+            let start = block_sets[si].blocks_start.to_u64()
+            let count = block_sets[si].blocks_count.to_u64()
+            for i in 0u64..count {
+                if start + i < block_set_states.len() {
+                    if ds_is_same_block(r, state, block_set_states[start + i]) {
+                        return true
+                    }
+                }
+            }
+            false
+        },
+    }
+}
+
+priv fn ds_detect_cluster_opts(r: Region3x3, config: SpeleothemConfigDef) -> DsClusterOpts {
+    let is_icicle = false
+    let is_sulfur = false
+    if r.resolver.registry is .Some(reg) {
+        if reg.state_by_id(config.pointed_block) is .Some(sr) {
+            if reg.block_by_id(sr.block_id) is .Some(blk) {
+                if blk.name == "minecraft:icicle" {
+                    is_icicle = true
+                } else if blk.name == "minecraft:sulfur_spike" {
+                    is_sulfur = true
+                }
+            }
+        }
+    } else if ds_is_mc264_stripped_layout(r) {
+        let pd = r.resolver.pointed_dripstone
+        if config.pointed_block == pd - 20u32 {
+            is_icicle = true
+        } else if config.pointed_block == pd + 20u32 {
+            is_sulfur = true
+        }
+    }
+    if !is_icicle && !is_sulfur && config.base_block == r.resolver.blocks.packed_ice {
+        is_icicle = true
+    }
+    if is_icicle {
+        DsClusterOpts {
+            kind: DS_KIND_ICICLE_CLUSTER,
+            allow_water_placement: false,
+            allow_floor: false,
+            allow_ceiling: true,
+            set_attached_base: true,
+            use_thickness_ip: false,
+            thickness_ip: 0u32,
+            thickness_min: 2,
+            thickness_max: 3,
+            max_height_diff: 1,
+            height_deviation: 3,
+            density: FloatProvider.Uniform(0.3f32, 0.7f32),
+            wetness: FloatProvider.Constant(0.0f32),
+            chance_at_max_dist: 0.1f32,
+            max_dist_edge_chance: 3,
+            max_dist_center_height_bias: 8,
+        }
+    } else if is_sulfur {
+        DsClusterOpts {
+            kind: DS_KIND_SULFUR_CLUSTER,
+            allow_water_placement: true,
+            allow_floor: true,
+            allow_ceiling: true,
+            set_attached_base: false,
+            use_thickness_ip: false,
+            thickness_ip: 0u32,
+            thickness_min: 2,
+            thickness_max: 4,
+            max_height_diff: 1,
+            height_deviation: 3,
+            density: FloatProvider.Uniform(0.3f32, 0.7f32),
+            wetness: FloatProvider.Constant(0.0f32),
+            chance_at_max_dist: 0.1f32,
+            max_dist_edge_chance: 3,
+            max_dist_center_height_bias: 8,
+        }
+    } else {
+        DsClusterOpts {
+            kind: DS_KIND_DRIPSTONE_CLUSTER,
+            allow_water_placement: true,
+            allow_floor: true,
+            allow_ceiling: true,
+            set_attached_base: false,
+            use_thickness_ip: false,
+            thickness_ip: 0u32,
+            thickness_min: 2,
+            thickness_max: 4,
+            max_height_diff: 1,
+            height_deviation: 3,
+            density: FloatProvider.Uniform(0.3f32, 0.7f32),
+            wetness: FloatProvider.ClampedNormal(0.1f32, 0.3f32, 0.1f32, 0.9f32),
+            chance_at_max_dist: 0.1f32,
+            max_dist_edge_chance: 3,
+            max_dist_center_height_bias: 8,
+        }
+    }
+}
+
+priv fn ds_detect_large_opts(r: Region3x3, config: SpeleothemConfigDef) -> DsLargeOpts {
+    let is_icicle = config.base_block == r.resolver.blocks.packed_ice
+    if r.resolver.registry is .Some(reg) {
+        if reg.state_by_id(config.base_block) is .Some(sr) {
+            if reg.block_by_id(sr.block_id) is .Some(blk) {
+                if blk.name == "minecraft:packed_ice" {
+                    is_icicle = true
+                }
+            }
+        }
+    }
+    DsLargeOpts {
+        kind: if is_icicle { DS_LARGE_ICICLE } else { DS_LARGE_DRIPSTONE },
+        height_scale: FloatProvider.Uniform(0.4f32, 2.0f32),
+        max_col_rad_ratio: 0.33f32,
+        stalactite_bluntness: FloatProvider.Uniform(0.3f32, 0.9f32),
+        stalagmite_bluntness: FloatProvider.Uniform(0.4f32, 1.0f32),
+        wind_speed: FloatProvider.Uniform(0.0f32, 0.3f32),
+        min_radius_for_wind: 4,
+        min_bluntness_for_wind: 0.6f32,
+    }
+}
+
+priv fn ds_is_replaceable_for_cluster(r: Region3x3, state: u32, kind: u8) -> bool {
+    if kind == DS_KIND_DRIPSTONE_CLUSTER {
+        ds_is_base_stone_overworld(r, state)
+    } else if kind == DS_KIND_SULFUR_CLUSTER {
+        ds_is_sulfur_spike_replaceable(r, state)
+    } else {
+        false
+    }
+}
+
+priv fn ds_is_replaceable_for_cluster_cfg(
+    r: Region3x3,
+    state: u32,
+    kind: u8,
+    use_set: bool,
+    rep_set_idx: u32,
+    block_sets: [BlockSetDef],
+    block_set_states: [u32],
+    tags: BlockTagTable,
+) -> bool {
+    if use_set {
+        ds_block_set_matches(r, rep_set_idx, block_sets, block_set_states, tags, state)
+    } else {
+        ds_is_replaceable_for_cluster(r, state, kind)
+    }
+}
+
+priv fn ds_is_base_for_cluster_cfg(
+    r: Region3x3,
+    state: u32,
+    base_block: u32,
+    kind: u8,
+    use_set: bool,
+    rep_set_idx: u32,
+    block_sets: [BlockSetDef],
+    block_set_states: [u32],
+    tags: BlockTagTable,
+) -> bool {
+    ds_is_same_block(r, state, base_block)
+        || ds_is_replaceable_for_cluster_cfg(r, state, kind, use_set, rep_set_idx, block_sets, block_set_states, tags)
+}
+
+priv fn ds_is_replaceable_for_large(r: Region3x3, state: u32, kind: u8) -> bool {
+    if kind == DS_LARGE_ICICLE {
+        ds_is_large_icicle_replaceable(r, state)
+    } else {
+        ds_is_base_stone_overworld(r, state)
+    }
+}
+
+priv fn ds_is_base_or_lava_for_large_cfg(
+    r: Region3x3,
+    state: u32,
+    base_block: u32,
+    kind: u8,
+    use_set: bool,
+    rep_set_idx: u32,
+    block_sets: [BlockSetDef],
+    block_set_states: [u32],
+    tags: BlockTagTable,
+) -> bool {
+    let rep = if use_set {
+        ds_block_set_matches(r, rep_set_idx, block_sets, block_set_states, tags, state)
+    } else {
+        ds_is_replaceable_for_large(r, state, kind)
+    }
+    ds_is_same_block(r, state, base_block) || rep || ds_is_lava_block(r, state)
+}
+
+// ---------------------------------------------------------------------------
+// Pointed speleothem state-ID resolution
+// ---------------------------------------------------------------------------
+
+/// Resolves exact MC 26.4.1 state ID for `pointed_block` with `(thickness,
+/// vertical_direction, waterlogged[, attached])`. Matches `blocks.json` layout
+/// (`tip_merge=0, tip=1, frustum=2, middle=3, base=4`; `up=0, down=1`;
+/// `waterlogged: true=0, false=1`) on both registry-backed and stripped resolvers.
+pub fn ds_pointed_state(
+    r: Region3x3,
+    pointed_block: u32,
+    tip_is_up: bool,
+    thickness_idx: u32,
+    waterlogged: bool,
+    attached: bool,
+) -> u32 {
+    if r.resolver.registry is .Some(reg) {
+        if reg.state_by_id(pointed_block) is .Some(sr) {
+            if reg.block_by_id(sr.block_id) is .Some(blk) {
+                let thick_s = match thickness_idx {
+                    0u32 => "tip_merge",
+                    1u32 => "tip",
+                    2u32 => "frustum",
+                    3u32 => "middle",
+                    _ => "base",
+                }
+                let props: Map<str, str> = Map.new()
+                props.insert("thickness", thick_s)
+                props.insert("vertical_direction", if tip_is_up { "up" } else { "down" })
+                props.insert("waterlogged", if waterlogged { "true" } else { "false" })
+                if blk.name == "minecraft:icicle" {
+                    props.insert("attached", if attached { "true" } else { "false" })
+                }
+                return reg.state_from_name_and_props(blk.name, props) ?? pointed_block
+            }
+        }
+        return pointed_block
+    }
+    if ds_is_mc264_stripped_layout(r) {
+        let dir_off: u32 = if tip_is_up { 0u32 } else { 1u32 }
+        let wl_off: u32 = if waterlogged { 0u32 } else { 1u32 }
+        let pd = r.resolver.pointed_dripstone
+        if pointed_block == pd || pointed_block == pd + 20u32 {
+            return (pointed_block - 5u32) + thickness_idx * 4u32 + dir_off * 2u32 + wl_off
+        }
+        if pointed_block == pd - 20u32 {
+            let att_base = if attached { pointed_block - 25u32 } else { pointed_block - 5u32 }
+            return att_base + thickness_idx * 4u32 + dir_off * 2u32 + wl_off
+        }
+    }
+    pointed_block
+}
+
+// ---------------------------------------------------------------------------
+// Column.scan
+// ---------------------------------------------------------------------------
+
+priv fn ds_scan_direction(
+    r: Region3x3,
+    x: i32,
+    start_y: i32,
+    z: i32,
+    search_range: i32,
+    dy: i32,
+    allow_water: bool,
+    large_mode: bool,
+    base_block: u32,
+    large_kind: u8,
+    use_set: bool,
+    rep_set_idx: u32,
+    block_sets: [BlockSetDef],
+    block_set_states: [u32],
+    tags: BlockTagTable,
+) -> Option<i32> {
+    let cur_y = start_y
+    let i: i32 = 1
+    let st = r.get_block(x, cur_y, z)
+    while i < search_range {
+        let inside = if allow_water { ds_is_empty_or_water(r, st) } else { r.resolver.is_air(st) }
+        if !inside {
+            break
+        }
+        cur_y += dy
+        i += 1
+        st = r.get_block(x, cur_y, z)
+    }
+    let valid = if large_mode {
+        ds_is_base_or_lava_for_large_cfg(r, st, base_block, large_kind, use_set, rep_set_idx, block_sets, block_set_states, tags)
+    } else if allow_water {
+        ds_is_neither_empty_nor_water(r, st)
+    } else {
+        !r.resolver.is_air(st)
+    }
+    if valid { .Some(cur_y) } else { .None }
+}
+
+/// Exact `Column.scan` matching Rust `dripstone.rs:173-242`.
+priv fn ds_column_scan(
+    r: Region3x3,
+    x: i32,
+    y: i32,
+    z: i32,
+    search_range: i32,
+    allow_water: bool,
+    large_mode: bool,
+    base_block: u32,
+    large_kind: u8,
+    use_set: bool,
+    rep_set_idx: u32,
+    block_sets: [BlockSetDef],
+    block_set_states: [u32],
+    tags: BlockTagTable,
+) -> Option<SpeleothemColumn> {
+    if search_range <= 0 {
+        return .None
+    }
+    let start_st = r.get_block(x, y, z)
+    let start_inside = if allow_water { ds_is_empty_or_water(r, start_st) } else { r.resolver.is_air(start_st) }
+    if !start_inside {
+        return .None
+    }
+    let ceiling = ds_scan_direction(r, x, y, z, search_range, 1, allow_water, large_mode, base_block, large_kind, use_set, rep_set_idx, block_sets, block_set_states, tags)
+    let floor = ds_scan_direction(r, x, y, z, search_range, -1, allow_water, large_mode, base_block, large_kind, use_set, rep_set_idx, block_sets, block_set_states, tags)
+    .Some(ds_column_create(floor, ceiling))
+}
+
+// ---------------------------------------------------------------------------
+// SpeleothemUtils placement helpers
+// ---------------------------------------------------------------------------
+
+priv fn ds_place_pointed_step(
+    mut r: Region3x3,
+    x: i32,
+    y: i32,
+    z: i32,
+    tip_is_up: bool,
+    thickness_idx: u32,
+    pointed_block: u32,
+    attached: bool,
+) -> bool {
+    let wl = ds_is_water_fluid(r, r.get_block(x, y, z))
+    let st = ds_pointed_state(r, pointed_block, tip_is_up, thickness_idx, wl, attached)
+    r.set_block(x, y, z, st)
+}
+
+/// Exact `SpeleothemUtils.growSpeleothem` / `grow_speleothem_with_options`.
+priv fn ds_grow_speleothem(
+    mut r: Region3x3,
+    start_x: i32,
+    start_y: i32,
+    start_z: i32,
+    tip_is_up: bool,
+    height: i32,
+    merged_tip: bool,
+    base_block: u32,
+    pointed_block: u32,
+    cluster_kind: u8,
+    use_set: bool,
+    rep_set_idx: u32,
+    block_sets: [BlockSetDef],
+    block_set_states: [u32],
+    tags: BlockTagTable,
+    set_attached_base: bool,
+) -> bool {
+    if height <= 0 {
+        return false
+    }
+    let behind_y = if tip_is_up { start_y - 1 } else { start_y + 1 }
+    if !ds_is_base_for_cluster_cfg(r, r.get_block(start_x, behind_y, start_z), base_block, cluster_kind, use_set, rep_set_idx, block_sets, block_set_states, tags) {
+        return false
+    }
+    let cur_y = start_y
+    let dy: i32 = if tip_is_up { 1 } else { -1 }
+    let first = true
+    let placed = false
+    if height >= 3 {
+        if ds_place_pointed_step(mut r, start_x, cur_y, start_z, tip_is_up, DS_THICK_BASE, pointed_block, first && set_attached_base) {
+            placed = true
+        }
+        first = false
+        cur_y += dy
+        let middles = height - 3
+        for _ in 0u64..middles.to_u64() {
+            if ds_place_pointed_step(mut r, start_x, cur_y, start_z, tip_is_up, DS_THICK_MIDDLE, pointed_block, first && set_attached_base) {
+                placed = true
+            }
+            first = false
+            cur_y += dy
+        }
+    }
+    if height >= 2 {
+        if ds_place_pointed_step(mut r, start_x, cur_y, start_z, tip_is_up, DS_THICK_FRUSTUM, pointed_block, first && set_attached_base) {
+            placed = true
+        }
+        first = false
+        cur_y += dy
+    }
+    if height >= 1 {
+        let tip_thick = if merged_tip { DS_THICK_TIP_MERGE } else { DS_THICK_TIP }
+        if ds_place_pointed_step(mut r, start_x, cur_y, start_z, tip_is_up, tip_thick, pointed_block, first && set_attached_base) {
+            placed = true
+        }
+    }
+    placed
+}
+
+priv fn ds_can_be_adjacent_to_water(r: Region3x3, x: i32, y: i32, z: i32) -> bool {
+    let st = r.get_block(x, y, z)
+    ds_is_base_stone_overworld(r, st) || ds_is_water_fluid(r, st)
+}
+
+/// Exact `SpeleothemClusterFeature.canPlacePool` checking horizontal plane + below.
+priv fn ds_can_place_pool(
+    r: Region3x3,
+    x: i32,
+    y: i32,
+    z: i32,
+    config: SpeleothemConfigDef,
+) -> bool {
+    let st = r.get_block(x, y, z)
+    if ds_is_water_block(r, st)
+        || ds_is_same_block(r, st, config.base_block)
+        || ds_is_same_block(r, st, config.pointed_block) {
+        return false
+    }
+    if ds_is_water_fluid(r, r.get_block(x, y + 1, z)) {
+        return false
+    }
+    if !ds_can_be_adjacent_to_water(r, x, y, z - 1) { return false }
+    if !ds_can_be_adjacent_to_water(r, x + 1, y, z) { return false }
+    if !ds_can_be_adjacent_to_water(r, x, y, z + 1) { return false }
+    if !ds_can_be_adjacent_to_water(r, x - 1, y, z) { return false }
+    ds_can_be_adjacent_to_water(r, x, y - 1, z)
+}
+
+/// Exact `SpeleothemClusterFeature.replaceBlocksWithBaseBlocks`.
+/// Stops on the first non-replaceable block; returns `true` iff any block changed.
+priv fn ds_replace_blocks_with_base(
+    mut r: Region3x3,
+    x: i32,
+    start_y: i32,
+    z: i32,
+    max_count: i32,
+    dy: i32,
+    base_block: u32,
+    cluster_kind: u8,
+    use_set: bool,
+    rep_set_idx: u32,
+    block_sets: [BlockSetDef],
+    block_set_states: [u32],
+    tags: BlockTagTable,
+) -> bool {
+    if max_count <= 0 {
+        return false
+    }
+    let cur_y = start_y
+    let changed = false
+    for _ in 0u64..max_count.to_u64() {
+        let cur = r.get_block(x, cur_y, z)
+        if !ds_is_replaceable_for_cluster_cfg(r, cur, cluster_kind, use_set, rep_set_idx, block_sets, block_set_states, tags) {
+            return changed
+        }
+        if r.set_block(x, cur_y, z, base_block) {
+            changed = true
+        }
+        cur_y += dy
+    }
+    changed
+}
+
+priv fn ds_chance_of_stalagmite_or_stalactite(
+    x_radius: i32,
+    z_radius: i32,
+    dx: i32,
+    dz: i32,
+    opts: DsClusterOpts,
+) -> f64 {
+    let x_dist = x_radius - ds_abs_i32(dx)
+    let z_dist = z_radius - ds_abs_i32(dz)
+    let dist_from_edge = std.num.min(x_dist, z_dist)
+    ds_clamped_map_f32(
+        dist_from_edge.to_f32(),
+        0.0f32,
+        opts.max_dist_edge_chance.to_f32(),
+        opts.chance_at_max_dist,
+        1.0f32,
+    ).to_f64()
+}
+
+priv fn ds_get_column_speleothem_height(
+    mut rng: xb_rng.WorldgenRandom,
+    dx: i32,
+    dz: i32,
+    density: f32,
+    max_height: i32,
+    opts: DsClusterOpts,
+) -> i32 {
+    if rng.next_float() > density {
+        return 0
+    }
+    let dist = ds_abs_i32(dx) + ds_abs_i32(dz)
+    let height_mean = ds_clamped_map_f64(
+        dist.to_f64(),
+        0.0,
+        opts.max_dist_center_height_bias.to_f64(),
+        max_height.to_f64() / 2.0,
+        0.0,
+    ).to_f32()
+    ds_random_between_biased(mut rng, 0.0f32, max_height.to_f32(), height_mean, opts.height_deviation.to_f32()).to_i32()
+}
+
+// ---------------------------------------------------------------------------
+// SpeleothemClusterFeature
+// ---------------------------------------------------------------------------
+
+priv fn ds_place_cluster_column(
+    mut r: Region3x3,
+    mut rng: xb_rng.WorldgenRandom,
+    x: i32,
+    y: i32,
+    z: i32,
+    dx: i32,
+    dz: i32,
+    chance_of_water: f32,
+    chance: f64,
+    cluster_height: i32,
+    density: f32,
+    config: SpeleothemConfigDef,
+    opts: DsClusterOpts,
+    int_arena: IntProviderArena,
+    use_set: bool,
+    rep_set_idx: u32,
+    block_sets: [BlockSetDef],
+    block_set_states: [u32],
+    tags: BlockTagTable,
+) -> bool {
+    let base_col_opt = ds_column_scan(
+        r,
+        x,
+        y,
+        z,
+        config.floor_to_ceiling_search_range,
+        opts.allow_water_placement,
+        false,
+        config.base_block,
+        DS_LARGE_DRIPSTONE,
+        false,
+        0u32,
+        block_sets,
+        block_set_states,
+        tags,
+    )
+    let .Some(base_col) = base_col_opt else { return false }
+
+    let ceiling: Option<i32> = if opts.allow_ceiling { ds_column_ceiling(base_col) } else { .None }
+    let base_floor: Option<i32> = if opts.allow_floor { ds_column_floor(base_col) } else { .None }
+    if ceiling is .None && base_floor is .None {
+        return false
+    }
+
+    let placed = false
+    let want_pool = opts.allow_water_placement && rng.next_float() < chance_of_water
+    let column = base_col
+    if want_pool {
+        if base_floor is .Some(bfy) {
+            if ds_can_place_pool(r, x, bfy, z, config) {
+                column = ds_column_create(.Some(bfy - 1), ds_column_ceiling(base_col))
+                if r.set_block(x, bfy, z, r.resolver.blocks.water) {
+                    placed = true
+                }
+            }
+        }
+    }
+
+    let physical_floor = ds_column_floor(column)
+    let floor: Option<i32> = if opts.allow_floor { physical_floor } else { .None }
+
+    let want_stalactite = rng.next_double() < chance
+    let stalactite_height: i32 = 0
+    if ceiling is .Some(cy) {
+        if want_stalactite && !ds_is_lava_at(r, x, cy, z) {
+            let ceiling_thickness = if opts.use_thickness_ip {
+                int_arena.sample(opts.thickness_ip, mut rng)
+            } else {
+                ds_random_between_inclusive(mut rng, opts.thickness_min, opts.thickness_max)
+            }
+            if ds_replace_blocks_with_base(mut r, x, cy, z, ceiling_thickness, 1, config.base_block, opts.kind, use_set, rep_set_idx, block_sets, block_set_states, tags) {
+                placed = true
+            }
+            let max_h = match physical_floor {
+                .Some(fy) => std.num.min(cluster_height, cy - fy),
+                .None => cluster_height,
+            }
+            stalactite_height = ds_get_column_speleothem_height(mut rng, dx, dz, density, max_h, opts)
+        }
+    }
+
+    let want_stalagmite = rng.next_double() < chance
+    let stalagmite_height: i32 = 0
+    if floor is .Some(fy) {
+        if want_stalagmite && !ds_is_lava_at(r, x, fy, z) {
+            let floor_thickness = if opts.use_thickness_ip {
+                int_arena.sample(opts.thickness_ip, mut rng)
+            } else {
+                ds_random_between_inclusive(mut rng, opts.thickness_min, opts.thickness_max)
+            }
+            if ds_replace_blocks_with_base(mut r, x, fy, z, floor_thickness, -1, config.base_block, opts.kind, use_set, rep_set_idx, block_sets, block_set_states, tags) {
+                placed = true
+            }
+            if ceiling is .Some(_) {
+                let diff = ds_random_between_inclusive(mut rng, -opts.max_height_diff, opts.max_height_diff)
+                stalagmite_height = std.num.max(0, stalactite_height + diff)
+            } else {
+                stalagmite_height = ds_get_column_speleothem_height(mut rng, dx, dz, density, cluster_height, opts)
+            }
+        }
+    }
+
+    let actual_stalactite_h = stalactite_height
+    let actual_stalagmite_h = stalagmite_height
+    if ceiling is .Some(cy) {
+        if floor is .Some(fy) {
+            if cy - stalactite_height <= fy + stalagmite_height {
+                let lowest_ceil_bot = std.num.max(cy - stalactite_height, fy + 1)
+                let highest_floor_top = std.num.min(fy + stalagmite_height, cy - 1)
+                let actual_ceil_bot = ds_random_between_inclusive(mut rng, lowest_ceil_bot, highest_floor_top + 1)
+                let actual_floor_top = actual_ceil_bot - 1
+                actual_stalactite_h = cy - actual_ceil_bot
+                actual_stalagmite_h = actual_floor_top - fy
+            }
+        }
+    }
+
+    let merge_roll = rng.next_bool()
+    let col_h_matches = match ds_column_height(column) {
+        .Some(ch) => actual_stalactite_h + actual_stalagmite_h == ch,
+        .None => false,
+    }
+    let merge_tips = merge_roll && actual_stalactite_h > 0 && actual_stalagmite_h > 0 && col_h_matches
+
+    if ceiling is .Some(cy) {
+        if ds_grow_speleothem(mut r, x, cy - 1, z, false, actual_stalactite_h, merge_tips, config.base_block, config.pointed_block, opts.kind, use_set, rep_set_idx, block_sets, block_set_states, tags, opts.set_attached_base) {
+            placed = true
+        }
+    }
+    if floor is .Some(fy) {
+        if ds_grow_speleothem(mut r, x, fy + 1, z, true, actual_stalagmite_h, merge_tips, config.base_block, config.pointed_block, opts.kind, use_set, rep_set_idx, block_sets, block_set_states, tags, opts.set_attached_base) {
+            placed = true
+        }
+    }
+    placed
+}
+
+priv fn ds_place_speleothem_cluster_impl(
+    mut r: Region3x3,
+    origin: xb_math.BlockPos,
+    config: SpeleothemConfigDef,
+    opts: DsClusterOpts,
+    use_set: bool,
+    rep_set_idx: u32,
+    block_sets: [BlockSetDef],
+    block_set_states: [u32],
+    tags: BlockTagTable,
+    int_arena: IntProviderArena,
+    mut rng: xb_rng.WorldgenRandom,
+) -> bool {
+    let origin_ok = if opts.allow_water_placement {
+        ds_is_empty_or_water_at(r, origin.x, origin.y, origin.z)
+    } else {
+        r.is_air(origin.x, origin.y, origin.z)
+    }
+    if !origin_ok {
+        return false
+    }
+
+    let height = int_arena.sample(config.height_ip, mut rng)
+    let wetness = ds_sample_float_provider(opts.wetness, mut rng)
+    let density = ds_sample_float_provider(opts.density, mut rng)
+    let x_radius = int_arena.sample(config.radius_ip, mut rng)
+    let z_radius = int_arena.sample(config.radius_ip, mut rng)
+
+    let placed = false
+    loop (dx: i32 = -x_radius) {
+        if dx > x_radius { break }
+        loop (dz: i32 = -z_radius) {
+            if dz > z_radius { break }
+            let chance = ds_chance_of_stalagmite_or_stalactite(x_radius, z_radius, dx, dz, opts)
+            if ds_place_cluster_column(
+                mut r,
+                mut rng,
+                origin.x + dx,
+                origin.y,
+                origin.z + dz,
+                dx,
+                dz,
+                wetness,
+                chance,
+                height,
+                density,
+                config,
+                opts,
+                int_arena,
+                use_set,
+                rep_set_idx,
+                block_sets,
+                block_set_states,
+                tags,
+            ) {
+                placed = true
+            }
+            continue(dz + 1)
+        }
+        continue(dx + 1)
+    }
+    placed
+}
+
+/// Exact Vanilla `SpeleothemClusterFeature.place` (returns `true` iff any block changed
+/// so open-sky probes with zero floor/ceiling hits return `false`).
+pub fn ds_place_speleothem_cluster(
+    mut r: Region3x3,
+    origin: xb_math.BlockPos,
+    config: SpeleothemConfigDef,
+    int_arena: IntProviderArena,
+    mut rng: xb_rng.WorldgenRandom,
+) -> bool {
+    let opts = ds_detect_cluster_opts(r, config)
+    let empty_sets: Vec<BlockSetDef> = []
+    let empty_states: Vec<u32> = []
+    let empty_tags = BlockTagTable.empty()
+    ds_place_speleothem_cluster_impl(
+        mut r,
+        origin,
+        config,
+        opts,
+        false,
+        0u32,
+        empty_sets,
+        empty_states,
+        empty_tags,
+        int_arena,
+        mut rng,
+    )
+}
+
+/// Data-backed `SpeleothemClusterFeature.place` consuming `SpeleothemClusterExtraDef`,
+/// `BlockSetDef`, and `BlockTagTable` directly from `FeatureDataPack`.
+pub fn ds_place_speleothem_cluster_with_extra(
+    mut r: Region3x3,
+    origin: xb_math.BlockPos,
+    config: SpeleothemConfigDef,
+    extra: SpeleothemClusterExtraDef,
+    block_sets: [BlockSetDef],
+    block_set_states: [u32],
+    tags: BlockTagTable,
+    int_arena: IntProviderArena,
+    mut rng: xb_rng.WorldgenRandom,
+) -> bool {
+    let (allow_floor, allow_ceiling) = match extra.placement_mode {
+        .FloorAndCeiling => (true, true),
+        .FloorOnly => (true, false),
+        .CeilingOnly => (false, true),
+    }
+    let set_attached_base = match extra.base_block_transformer {
+        .SetAttached => true,
+        .None => false,
+    }
+    let opts = DsClusterOpts {
+        kind: DS_KIND_DRIPSTONE_CLUSTER,
+        allow_water_placement: extra.allow_water_placement,
+        allow_floor,
+        allow_ceiling,
+        set_attached_base,
+        use_thickness_ip: true,
+        thickness_ip: extra.speleothem_block_layer_thickness_ip,
+        thickness_min: 0,
+        thickness_max: 0,
+        max_height_diff: extra.max_stalagmite_stalactite_height_diff,
+        height_deviation: extra.height_deviation,
+        density: extra.density,
+        wetness: extra.wetness,
+        chance_at_max_dist: extra.chance_of_speleothem_at_max_distance_from_center,
+        max_dist_edge_chance: extra.max_distance_from_edge_affecting_chance_of_speleothem,
+        max_dist_center_height_bias: extra.max_distance_from_center_affecting_height_bias,
+    }
+    ds_place_speleothem_cluster_impl(
+        mut r,
+        origin,
+        config,
+        opts,
+        true,
+        extra.replaceable_set_idx,
+        block_sets,
+        block_set_states,
+        tags,
+        int_arena,
+        mut rng,
+    )
+}
+
+// ---------------------------------------------------------------------------
+// LargeDripstoneFeature / LargeSpeleothemFeature
+// ---------------------------------------------------------------------------
+
+priv fn ds_wind_offset(wind: DsWindOffsetter, x: i32, y: i32, z: i32) -> (i32, i32, i32) {
+    if !wind.has_wind {
+        return (x, y, z)
+    }
+    let dy = (wind.origin_y - y).to_f64()
+    let dx = xb_math.clamp_i32(xb_math.floor_f64(wind.wind_x * dy), -wind.max_offset, wind.max_offset)
+    let dz = xb_math.clamp_i32(xb_math.floor_f64(wind.wind_z * dy), -wind.max_offset, wind.max_offset)
+    (x + dx, y, z + dz)
+}
+
+priv fn ds_is_circle_mostly_embedded_in_stone(
+    r: Region3x3,
+    cx: i32,
+    cy: i32,
+    cz: i32,
+    xz_radius: i32,
+) -> bool {
+    if xz_radius <= 0 {
+        return false
+    }
+    if ds_is_empty_or_water_or_lava_at(r, cx, cy, cz) {
+        return false
+    }
+    let angle_inc = 6.0f32 / xz_radius.to_f32()
+    let angle = 0.0f32
+    while angle < 6.2831855f32 {
+        let dx = (xb_math.cos(angle.to_f64()) * xz_radius.to_f32()).to_i32()
+        let dz = (xb_math.sin(angle.to_f64()) * xz_radius.to_f32()).to_i32()
+        if ds_is_empty_or_water_or_lava_at(r, cx + dx, cy, cz + dz) {
+            return false
+        }
+        angle += angle_inc
+    }
+    true
+}
+
+priv fn ds_large_height_at_radius(d: DsLargeDripstone, check_radius: f32) -> i32 {
+    ds_get_speleothem_height(check_radius.to_f64(), d.radius.to_f64(), d.scale, d.bluntness).to_i32()
+}
+
+priv fn ds_move_back_until_embedded(
+    r: Region3x3,
+    mut d: DsLargeDripstone,
+    wind: DsWindOffsetter,
+) -> bool {
+    while d.radius > 1 {
+        let new_y = d.root_y
+        let max_tries = std.num.min(10, ds_large_height_at_radius(d, 0.0f32))
+        let dy: i32 = if d.pointing_up { -1 } else { 1 }
+        for _ in 0u64..max_tries.to_u64() {
+            if ds_is_lava_at(r, d.root_x, new_y, d.root_z) {
+                return false
+            }
+            let (wx, wy, wz) = ds_wind_offset(wind, d.root_x, new_y, d.root_z)
+            if ds_is_circle_mostly_embedded_in_stone(r, wx, wy, wz, d.radius) {
+                d.root_y = new_y
+                return true
+            }
+            new_y += dy
+        }
+        d.radius = d.radius / 2
+    }
+    false
+}
+
+priv fn ds_place_large_blocks(
+    mut r: Region3x3,
+    mut rng: xb_rng.WorldgenRandom,
+    d: DsLargeDripstone,
+    wind: DsWindOffsetter,
+    base_block: u32,
+) -> bool {
+    let placed = false
+    loop (dx: i32 = -d.radius) {
+        if dx > d.radius { break }
+        loop (dz: i32 = -d.radius) {
+            if dz > d.radius { break }
+            let cur_rad = std.f64.sqrt(ds_sq_sum_wrap(dx, dz).to_f64()).to_f32()
+            if cur_rad <= d.radius.to_f32() {
+                let h = ds_large_height_at_radius(d, cur_rad)
+                if h > 0 {
+                    if rng.next_float().to_f64() < 0.2 {
+                        h = (h.to_f32() * ds_random_between_f32(mut rng, 0.8f32, 1.0f32)).to_i32()
+                    }
+                    let px = d.root_x + dx
+                    let py = d.root_y
+                    let pz = d.root_z + dz
+                    let has_been_out_of_stone = false
+                    let max_y = if d.pointing_up {
+                        r.get_heightmap(.WorldSurfaceWg, px, pz)
+                    } else {
+                        std.i32.MAX
+                    }
+                    let dy_step: i32 = if d.pointing_up { 1 } else { -1 }
+                    let i: i32 = 0
+                    while i < h && py < max_y {
+                        if !d.pointing_up && py < r.min_y {
+                            break
+                        }
+                        let (wx, wy, wz) = ds_wind_offset(wind, px, py, pz)
+                        if ds_is_empty_or_water_or_lava_at(r, wx, wy, wz) {
+                            has_been_out_of_stone = true
+                            if r.set_block(wx, wy, wz, base_block) {
+                                placed = true
+                            }
+                        } else if has_been_out_of_stone && ds_is_base_stone_overworld(r, r.get_block(wx, wy, wz)) {
+                            break
+                        }
+                        py += dy_step
+                        i += 1
+                    }
+                }
+            }
+            continue(dz + 1)
+        }
+        continue(dx + 1)
+    }
+    placed
+}
+
+priv fn ds_make_large_dripstone(
+    x: i32,
+    y: i32,
+    z: i32,
+    pointing_up: bool,
+    mut rng: xb_rng.WorldgenRandom,
+    radius: i32,
+    blunt_fp: FloatProvider,
+    scale_fp: FloatProvider,
+) -> DsLargeDripstone {
+    let bluntness = ds_sample_float_provider(blunt_fp, mut rng).to_f64()
+    let scale = ds_sample_float_provider(scale_fp, mut rng).to_f64()
+    DsLargeDripstone {
+        root_x: x,
+        root_y: y,
+        root_z: z,
+        pointing_up,
+        radius,
+        bluntness,
+        scale,
+    }
+}
+
+priv fn ds_place_large_speleothem_impl(
+    mut r: Region3x3,
+    origin: xb_math.BlockPos,
+    config: SpeleothemConfigDef,
+    opts: DsLargeOpts,
+    use_set: bool,
+    rep_set_idx: u32,
+    block_sets: [BlockSetDef],
+    block_set_states: [u32],
+    tags: BlockTagTable,
+    int_arena: IntProviderArena,
+    mut rng: xb_rng.WorldgenRandom,
+) -> bool {
+    if !ds_is_empty_or_water_at(r, origin.x, origin.y, origin.z) {
+        return false
+    }
+    let col_opt = ds_column_scan(
+        r,
+        origin.x,
+        origin.y,
+        origin.z,
+        config.floor_to_ceiling_search_range,
+        true,
+        true,
+        config.base_block,
+        opts.kind,
+        use_set,
+        rep_set_idx,
+        block_sets,
+        block_set_states,
+        tags,
+    )
+    let .Some(col) = col_opt else { return false }
+    let SpeleothemColumn.Range { floor, ceiling } = col else { return false }
+    let column_height = ceiling - floor - 1
+    if column_height < 4 {
+        return false
+    }
+
+    let (rad_min, rad_max) = ds_int_provider_bounds_depth(int_arena, config.radius_ip, 0)
+    let max_from_h = (column_height.to_f32() * opts.max_col_rad_ratio).to_i32()
+    let max_col_rad = std.num.min(std.num.max(max_from_h, rad_min), rad_max)
+    let radius = ds_random_between_inclusive(mut rng, rad_min, max_col_rad)
+
+    let stalactite = ds_make_large_dripstone(
+        origin.x,
+        ceiling - 1,
+        origin.z,
+        false,
+        mut rng,
+        radius,
+        opts.stalactite_bluntness,
+        opts.height_scale,
+    )
+    let stalagmite = ds_make_large_dripstone(
+        origin.x,
+        floor + 1,
+        origin.z,
+        true,
+        mut rng,
+        radius,
+        opts.stalagmite_bluntness,
+        opts.height_scale,
+    )
+
+    let st_ok_wind = stalactite.radius >= opts.min_radius_for_wind && stalactite.bluntness >= opts.min_bluntness_for_wind.to_f64()
+    let sg_ok_wind = stalagmite.radius >= opts.min_radius_for_wind && stalagmite.bluntness >= opts.min_bluntness_for_wind.to_f64()
+    let wind = if st_ok_wind && sg_ok_wind {
+        let speed = ds_sample_float_provider(opts.wind_speed, mut rng)
+        let dir = ds_random_between_f32(mut rng, 0.0f32, 3.1415927f32)
+        DsWindOffsetter {
+            has_wind: true,
+            origin_y: origin.y,
+            wind_x: (xb_math.cos(dir.to_f64()) * speed).to_f64(),
+            wind_z: (xb_math.sin(dir.to_f64()) * speed).to_f64(),
+            max_offset: 16 - radius,
+        }
+    } else {
+        DsWindOffsetter {
+            has_wind: false,
+            origin_y: 0,
+            wind_x: 0.0,
+            wind_z: 0.0,
+            max_offset: 0,
+        }
+    }
+
+    let st_embedded = ds_move_back_until_embedded(r, mut stalactite, wind)
+    let sg_embedded = ds_move_back_until_embedded(r, mut stalagmite, wind)
+    let placed = false
+    if st_embedded {
+        if ds_place_large_blocks(mut r, mut rng, stalactite, wind, config.base_block) {
+            placed = true
+        }
+    }
+    if sg_embedded {
+        if ds_place_large_blocks(mut r, mut rng, stalagmite, wind, config.base_block) {
+            placed = true
+        }
+    }
+    placed
+}
+
+/// Exact Vanilla `LargeDripstoneFeature.place` / `large_speleothem`.
+pub fn ds_place_large_speleothem(
+    mut r: Region3x3,
+    origin: xb_math.BlockPos,
+    config: SpeleothemConfigDef,
+    int_arena: IntProviderArena,
+    mut rng: xb_rng.WorldgenRandom,
+) -> bool {
+    let opts = ds_detect_large_opts(r, config)
+    let empty_sets: Vec<BlockSetDef> = []
+    let empty_states: Vec<u32> = []
+    let empty_tags = BlockTagTable.empty()
+    ds_place_large_speleothem_impl(
+        mut r,
+        origin,
+        config,
+        opts,
+        false,
+        0u32,
+        empty_sets,
+        empty_states,
+        empty_tags,
+        int_arena,
+        mut rng,
+    )
+}
+
+/// Data-backed `LargeDripstoneFeature.place` / `large_speleothem` consuming
+/// `LargeSpeleothemExtraDef`, `BlockSetDef`, and `BlockTagTable` directly from `FeatureDataPack`.
+pub fn ds_place_large_speleothem_with_extra(
+    mut r: Region3x3,
+    origin: xb_math.BlockPos,
+    config: SpeleothemConfigDef,
+    extra: LargeSpeleothemExtraDef,
+    block_sets: [BlockSetDef],
+    block_set_states: [u32],
+    tags: BlockTagTable,
+    int_arena: IntProviderArena,
+    mut rng: xb_rng.WorldgenRandom,
+) -> bool {
+    let opts = DsLargeOpts {
+        kind: DS_LARGE_DRIPSTONE,
+        height_scale: extra.height_scale,
+        max_col_rad_ratio: extra.max_column_radius_to_cave_height_ratio,
+        stalactite_bluntness: extra.stalactite_bluntness,
+        stalagmite_bluntness: extra.stalagmite_bluntness,
+        wind_speed: extra.wind_speed,
+        min_radius_for_wind: extra.min_radius_for_wind,
+        min_bluntness_for_wind: extra.min_bluntness_for_wind,
+    }
+    ds_place_large_speleothem_impl(
+        mut r,
+        origin,
+        config,
+        opts,
+        true,
+        extra.replaceable_set_idx,
+        block_sets,
+        block_set_states,
+        tags,
+        int_arena,
+        mut rng,
+    )
+}
+
+// ---------------------------------------------------------------------------
+// SpeleothemFeature (single pointed dripstone / sulfur spike)
+// ---------------------------------------------------------------------------
+
+priv fn ds_random_direction(mut rng: xb_rng.WorldgenRandom) -> (i32, i32, i32) {
+    match rng.next_int_bounded(6) {
+        0 => (0, -1, 0),
+        1 => (0, 1, 0),
+        2 => (0, 0, -1),
+        3 => (0, 0, 1),
+        4 => (-1, 0, 0),
+        _ => (1, 0, 0),
+    }
+}
+
+priv fn ds_horiz_plane_step(i: u64) -> (i32, i32) {
+    match i {
+        0 => (0, -1),
+        1 => (1, 0),
+        2 => (0, 1),
+        _ => (-1, 0),
+    }
+}
+
+priv fn ds_try_place_base_single(
+    mut r: Region3x3,
+    x: i32,
+    y: i32,
+    z: i32,
+    base_block: u32,
+    cluster_kind: u8,
+    use_set: bool,
+    rep_set_idx: u32,
+    block_sets: [BlockSetDef],
+    block_set_states: [u32],
+    tags: BlockTagTable,
+) -> bool {
+    if ds_is_replaceable_for_cluster_cfg(r, r.get_block(x, y, z), cluster_kind, use_set, rep_set_idx, block_sets, block_set_states, tags) {
+        r.set_block(x, y, z, base_block)
+    } else {
+        false
+    }
+}
+
+priv fn ds_place_speleothem_feature_impl(
+    mut r: Region3x3,
+    origin: xb_math.BlockPos,
+    base_block: u32,
+    pointed_block: u32,
+    chance_taller: f32,
+    chance_spread: f32,
+    chance_spread_r2: f32,
+    chance_spread_r3: f32,
+    cluster_kind: u8,
+    use_set: bool,
+    rep_set_idx: u32,
+    block_sets: [BlockSetDef],
+    block_set_states: [u32],
+    tags: BlockTagTable,
+    mut rng: xb_rng.WorldgenRandom,
+) -> bool {
+    let can_above = ds_is_base_for_cluster_cfg(r, r.get_block(origin.x, origin.y + 1, origin.z), base_block, cluster_kind, use_set, rep_set_idx, block_sets, block_set_states, tags)
+    let can_below = ds_is_base_for_cluster_cfg(r, r.get_block(origin.x, origin.y - 1, origin.z), base_block, cluster_kind, use_set, rep_set_idx, block_sets, block_set_states, tags)
+    let tip_is_up = if can_above && can_below {
+        !rng.next_bool()
+    } else if can_above {
+        false
+    } else if can_below {
+        true
+    } else {
+        return false
+    }
+
+    let root_y = if tip_is_up { origin.y - 1 } else { origin.y + 1 }
+    let _ = ds_try_place_base_single(mut r, origin.x, root_y, origin.z, base_block, cluster_kind, use_set, rep_set_idx, block_sets, block_set_states, tags)
+    for i in 0u64..4u64 {
+        if rng.next_float() > chance_spread {
+            continue
+        }
+        let (dx1, dz1) = ds_horiz_plane_step(i)
+        let p1x = origin.x + dx1
+        let p1z = origin.z + dz1
+        let _ = ds_try_place_base_single(mut r, p1x, root_y, p1z, base_block, cluster_kind, use_set, rep_set_idx, block_sets, block_set_states, tags)
+        if rng.next_float() > chance_spread_r2 {
+            continue
+        }
+        let (dx2, dy2, dz2) = ds_random_direction(mut rng)
+        let p2x = p1x + dx2
+        let p2y = root_y + dy2
+        let p2z = p1z + dz2
+        let _ = ds_try_place_base_single(mut r, p2x, p2y, p2z, base_block, cluster_kind, use_set, rep_set_idx, block_sets, block_set_states, tags)
+        if rng.next_float() > chance_spread_r3 {
+            continue
+        }
+        let (dx3, dy3, dz3) = ds_random_direction(mut rng)
+        let _ = ds_try_place_base_single(mut r, p2x + dx3, p2y + dy3, p2z + dz3, base_block, cluster_kind, use_set, rep_set_idx, block_sets, block_set_states, tags)
+    }
+
+    let next_y = if tip_is_up { origin.y + 1 } else { origin.y - 1 }
+    let h: i32 = if rng.next_float() < chance_taller && ds_is_empty_or_water(r, r.get_block(origin.x, next_y, origin.z)) {
+        2
+    } else {
+        1
+    }
+    let _ = ds_grow_speleothem(mut r, origin.x, origin.y, origin.z, tip_is_up, h, false, base_block, pointed_block, cluster_kind, use_set, rep_set_idx, block_sets, block_set_states, tags, false)
+    true
+}
+
+/// Exact Vanilla `SpeleothemFeature.place` (single `pointed_dripstone` / `sulfur_spike`).
+pub fn ds_place_speleothem_feature(
+    mut r: Region3x3,
+    origin: xb_math.BlockPos,
+    base_block: u32,
+    pointed_block: u32,
+    chance_taller: f32,
+    chance_spread: f32,
+    chance_spread_r2: f32,
+    chance_spread_r3: f32,
+    mut rng: xb_rng.WorldgenRandom,
+) -> bool {
+    let cfg = SpeleothemConfigDef {
+        base_block,
+        pointed_block,
+        radius_ip: 0u32,
+        height_ip: 0u32,
+        floor_to_ceiling_search_range: 12,
+    }
+    let opts = ds_detect_cluster_opts(r, cfg)
+    let empty_sets: Vec<BlockSetDef> = []
+    let empty_states: Vec<u32> = []
+    let empty_tags = BlockTagTable.empty()
+    ds_place_speleothem_feature_impl(
+        mut r,
+        origin,
+        base_block,
+        pointed_block,
+        chance_taller,
+        chance_spread,
+        chance_spread_r2,
+        chance_spread_r3,
+        opts.kind,
+        false,
+        0u32,
+        empty_sets,
+        empty_states,
+        empty_tags,
+        mut rng,
+    )
+}
+
+/// Data-backed `SpeleothemFeature.place` consuming `SpeleothemSingleExtraDef`,
+/// `BlockSetDef`, and `BlockTagTable` directly from `FeatureDataPack`.
+pub fn ds_place_speleothem_feature_with_extra(
+    mut r: Region3x3,
+    origin: xb_math.BlockPos,
+    extra: SpeleothemSingleExtraDef,
+    block_sets: [BlockSetDef],
+    block_set_states: [u32],
+    tags: BlockTagTable,
+    mut rng: xb_rng.WorldgenRandom,
+) -> bool {
+    ds_place_speleothem_feature_impl(
+        mut r,
+        origin,
+        extra.base_block,
+        extra.pointed_block,
+        extra.chance_of_taller_generation,
+        extra.chance_of_directional_spread,
+        extra.chance_of_spread_radius2,
+        extra.chance_of_spread_radius3,
+        DS_KIND_DRIPSTONE_CLUSTER,
+        true,
+        extra.replaceable_set_idx,
+        block_sets,
+        block_set_states,
+        tags,
+        mut rng,
+    )
+}

@@ -6,30 +6,23 @@
 /// `dlclose` never leaves dangling pointers into `.rodata`.
 namespace xb_invrollback
 
-priv fn current_abi_version() -> u32 {
-    xb_api.HOT_ABI_VERSION
-}
-
 @export("xb_plugin_abi_version")
 pub fn abi_version() -> u32 {
-    current_abi_version()
+    xb_api.HOT_ABI_VERSION_SCHEMA
 }
 
 @export("xb_plugin_on_event")
 pub fn on_event(ctx_handle: u64) -> i32 {
-    // Sentinel handle 0 probes the ABI version (Blood --emit dylib roots one @export entry).
-    if ctx_handle == 0u64 {
-        return current_abi_version().cast_signed()
-    }
-    if current_abi_version() != xb_api.HOT_ABI_VERSION {
-        return xb_api.HOT_RET_ALLOW
+    // Verify BOTH HOT_ABI_VERSION_SCHEMA and full 64-bit ABI_SCHEMA_HASH BEFORE touching the box.
+    if xb_api.handle_abi_probes(ctx_handle) is .Some(probe_ret) {
+        return probe_ret
     }
     std.hot.with_box_mut<xb_api.HotPluginContext, i32>(ctx_handle) { mut ctx =>
         handle_event(mut ctx)
     }
 }
 
-priv fn set_reply(mut ctx: xb_api.HotPluginContext, message: str) {
+pub fn set_reply(mut ctx: xb_api.HotPluginContext, message: str) {
     ctx.reply_text = xb_api.own_str(message)
 }
 
@@ -94,48 +87,90 @@ priv fn collect_force_all_targets(ctx: xb_api.HotPluginContext) -> Vec<str> {
     targets
 }
 
+priv fn is_known_player_target(ctx: xb_api.HotPluginContext, target_name: str) -> bool {
+    let lower = to_lower_ascii(target_name)
+    if lower.is_empty() {
+        return false
+    }
+    if resolve_player_id(ctx, target_name) != 0u64 {
+        return true
+    }
+    for i in 0..ctx.online_players.len() {
+        if to_lower_ascii(ctx.online_players[i]) == lower {
+            return true
+        }
+    }
+    if ctx.lists.get_view(LIST_KNOWN_PLAYERS) is .Some(known) {
+        if known.contains(lower) {
+            return true
+        }
+    }
+    false
+}
+
 priv fn handle_restore_command(mut ctx: xb_api.HotPluginContext, toks: [str]) -> i32 {
+    if ctx.actor_id == 0u64 {
+        set_reply(mut ctx, "§c[IR] This command must be run by a player.")
+        return xb_api.HOT_RET_CANCEL
+    }
+
     if toks.len() < 3u64 {
-        set_reply(mut ctx, "§cUsage: /ir restore <player> [death|join|quit|force] [index|id] [tp]")
+        open_players_menu(mut ctx, ctx.actor_id, 0u64)
+        set_reply(mut ctx, "§7[IR] Opened backup player selector.")
         return xb_api.HOT_RET_CANCEL
     }
 
     let target_name = toks[2]
+    if !is_known_player_target(ctx, target_name) {
+        set_reply(mut ctx, "§c[IR] Player $target_name not found.")
+        return xb_api.HOT_RET_CANCEL
+    }
+
+    if toks.len() == 3u64 {
+        let display = display_name_for(ctx, target_name)
+        open_player_menu(mut ctx, ctx.actor_id, display)
+        set_reply(mut ctx, "§7[IR] Opened backup selector for $display.")
+        return xb_api.HOT_RET_CANCEL
+    }
+
     let cat_opt: Option<str> = .None
     let sel_opt: Option<str> = .None
-    let with_tp = false
 
     for i in 3u64..toks.len() {
         let tok_lower = to_lower_ascii(toks[i])
-        if tok_lower == "tp" || tok_lower == "--tp" {
-            with_tp = true
-        } else if cat_opt is .None && normalize_category(tok_lower) is .Some(cat) {
+        if cat_opt is .None && normalize_category(tok_lower) is .Some(cat) {
             cat_opt = .Some(move cat)
         } else if sel_opt is .None {
             sel_opt = .Some(xb_api.own_str(toks[i]))
         } else {
-            set_reply(mut ctx, "§cUsage: /ir restore <player> [death|join|quit|force] [index|id] [tp]")
+            set_reply(mut ctx, "§cUsage: /ir restore [player] [death|join|quit|force] [index|id]")
             return xb_api.HOT_RET_CANCEL
         }
     }
 
-    let .Some(snap) = find_snapshot(ctx, target_name, cat_opt, sel_opt) else {
-        set_reply(mut ctx, "§c[IR] No matching backup found for $target_name.")
-        return xb_api.HOT_RET_CANCEL
-    }
-
-    let target_id = resolve_player_id(ctx, target_name)
-    if target_id == 0u64 {
-        set_reply(mut ctx, "§c[IR] Player $target_name is not available (no known session ID).")
-        return xb_api.HOT_RET_CANCEL
-    }
-
-    let tp_note = if with_tp { " + tp" } else { "" }
     let display = display_name_for(ctx, target_name)
+    if sel_opt is .None {
+        if cat_opt is .Some(cat) {
+            open_list_menu(mut ctx, ctx.actor_id, display, cat, 0u64)
+            set_reply(mut ctx, "§7[IR] Opened $cat backups for $display.")
+            return xb_api.HOT_RET_CANCEL
+        }
+        open_player_menu(mut ctx, ctx.actor_id, display)
+        set_reply(mut ctx, "§7[IR] Opened backup selector for $display.")
+        return xb_api.HOT_RET_CANCEL
+    }
+
+    let .Some(snap) = find_snapshot(ctx, display, cat_opt, sel_opt) else {
+        set_reply(mut ctx, "§c[IR] No matching backup found for $display.")
+        return xb_api.HOT_RET_CANCEL
+    }
+
     let id = snap.id
     let cat = snap.category.clone()
-    emit_restore_actions(mut ctx, target_id, snap, with_tp)
-    set_reply(mut ctx, "§a[IR] Restored backup #$id ($cat$tp_note) for $display.")
+    // Never auto-restore from command: open the backup confirmation GUI so staff
+    // must explicitly click Restore (and shift-click for repeats).
+    open_backup_menu(mut ctx, ctx.actor_id, display, cat, id)
+    set_reply(mut ctx, "§7[IR] Opened backup #$id ($cat) for $display.")
     xb_api.HOT_RET_CANCEL
 }
 
@@ -329,7 +364,17 @@ pub fn handle_event(mut ctx: xb_api.HotPluginContext) -> i32 {
             let lower = to_lower_ascii(ctx.actor_name)
             let _ = ctx.counters.remove("ir:pid:$lower")
         }
+        clear_ui(mut ctx, ctx.actor_id)
         return xb_api.HOT_RET_ALLOW
+    }
+
+    if ctx.event_kind == xb_api.HOT_EVENT_CONTAINER_CLICK {
+        ensure_defaults(mut ctx)
+        return handle_container_click(mut ctx)
+    }
+
+    if ctx.event_kind == xb_api.HOT_EVENT_CONTAINER_CLOSE {
+        return handle_container_close(mut ctx)
     }
 
     if ctx.event_kind == xb_api.HOT_EVENT_COMMAND {

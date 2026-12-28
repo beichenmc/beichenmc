@@ -1,0 +1,527 @@
+/// Server-side click handler for plugin-owned editable chest menus.
+///
+/// Editable menus expose physical `rows * 9` top slots (with locked control
+/// slots kept permanently empty in `editor.top` and described solely by
+/// `.SetMenuSlot` metadata in `srv.hot_plugins.open_menus`) followed by the
+/// viewer's real 36-slot player inventory block (`slots[9..45]`) and cursor.
+///
+/// All inventory mechanics delegate to `wi_menu_click_ctx` over a compact view
+/// containing only unlocked top slots plus the 36 player inventory slots.
+/// Creative hosts are allowed to edit, while `is_creative = false` and clone
+/// rejections prevent item duplication.
+namespace xb_server
+
+priv fn plugin_editor_actor_ok(srv: ServerState, conn_raw: u64) -> bool {
+    match srv.sessions.get_view(conn_raw) {
+        .Some(player) => !player.vitals.dead
+            && player.vitals.health > 0.0f32
+            && player.vitals.gamemode != .Spectator,
+        .None => false,
+    }
+}
+
+priv fn plugin_editor_same_window(
+    srv: ServerState,
+    conn_raw: u64,
+    cid: i32,
+    menu_id: str,
+    rows: u8,
+    owner: str,
+    action_tag: str,
+    locked_slots: u64,
+    top_size: u64,
+) -> bool {
+    if !srv.play_conns.contains(conn_raw) {
+        return false
+    }
+    let menu_ok = match srv.hot_plugins.open_menus.get_view(conn_raw) {
+        .Some(m) => m.container_id == cid && m.menu_id == menu_id && m.rows == rows,
+        .None => false,
+    }
+    if !menu_ok {
+        return false
+    }
+    match srv.plugin_editors.get_view(conn_raw) {
+        .Some(ed) => ed.owner == owner
+            && ed.action_tag == action_tag
+            && ed.locked_slots == locked_slots
+            && ed.top.len() == top_size,
+        .None => false,
+    }
+}
+
+priv fn plugin_editor_clear_drag(mut srv: ServerState, conn_raw: u64) {
+    if srv.sessions.remove(conn_raw) is .Some(s) {
+        s.inventory.quickcraft_status = 0
+        s.inventory.quickcraft_slots.clear()
+        srv.sessions.insert(conn_raw, move s)
+    }
+}
+
+priv fn plugin_editor_unlocked_slots(top_size: u64, locked_mask: u64) -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity(top_size)
+    for p in 0u64..top_size {
+        if !plugin_editor_locked(locked_mask, p) {
+            out.push(p)
+        }
+    }
+    out
+}
+
+priv fn plugin_editor_to_compact(
+    phys_slot: i16,
+    top_size: u64,
+    locked_mask: u64,
+    compact_top: u64,
+) -> Option<i16> {
+    if phys_slot == -999i16 {
+        return .Some(-999i16)
+    }
+    if phys_slot < 0i16 {
+        return .None
+    }
+    let p = phys_slot.to_u64()
+    if p < top_size {
+        if plugin_editor_locked(locked_mask, p) {
+            return .None
+        }
+        let ci: u64 = 0u64
+        for j in 0u64..p {
+            if !plugin_editor_locked(locked_mask, j) {
+                ci += 1u64
+            }
+        }
+        return .Some(ci.to_i16())
+    }
+    let off = p - top_size
+    if off >= 36u64 {
+        return .None
+    }
+    .Some((compact_top + off).to_i16())
+}
+
+priv fn plugin_editor_swap_button_valid(button: i8) -> bool {
+    (button >= 0i8 && button <= 8i8) || button == 40i8
+}
+
+priv fn plugin_editor_slot_tagged(
+    editor: PluginEditor,
+    inv: xb_menu.PlayerInventory,
+    top_size: u64,
+    phys_slot: i16,
+) -> bool {
+    let tag = editor.action_tag
+    if tag.is_empty() || phys_slot < 0i16 {
+        return false
+    }
+    let p = phys_slot.to_u64()
+    if p < top_size {
+        if !plugin_editor_locked(editor.locked_slots, p) && p < editor.top.len() {
+            return !xb_menu.is_empty(editor.top[p]) && plugin_stack_tagged(editor.top[p], tag)
+        }
+        return false
+    }
+    let off = p - top_size
+    if off < 36u64 {
+        let idx = 9u64 + off
+        if idx < inv.slots.len() {
+            return !xb_menu.is_empty(inv.slots[idx]) && plugin_stack_tagged(inv.slots[idx], tag)
+        }
+    }
+    false
+}
+
+priv fn plugin_editor_cursor_tagged(editor: PluginEditor, inv: xb_menu.PlayerInventory) -> bool {
+    !editor.action_tag.is_empty()
+        && !xb_menu.is_empty(inv.cursor)
+        && plugin_stack_tagged(inv.cursor, editor.action_tag)
+}
+
+priv fn plugin_editor_cursor_tagged_for(srv: ServerState, conn_raw: u64) -> bool {
+    let .Some(ed) = srv.plugin_editors.get_view(conn_raw) else {
+        return false
+    }
+    let .Some(player) = srv.sessions.get_view(conn_raw) else {
+        return false
+    }
+    plugin_editor_cursor_tagged(ed, player.inventory)
+}
+
+priv fn plugin_editor_slot_tagged_for(
+    srv: ServerState,
+    conn_raw: u64,
+    top_size: u64,
+    phys_slot: i16,
+) -> bool {
+    let .Some(ed) = srv.plugin_editors.get_view(conn_raw) else {
+        return false
+    }
+    let .Some(player) = srv.sessions.get_view(conn_raw) else {
+        return false
+    }
+    plugin_editor_slot_tagged(ed, player.inventory, top_size, phys_slot)
+}
+
+priv fn plugin_editor_qc_end_blocked(srv: ServerState, conn_raw: u64) -> bool {
+    let .Some(ed) = srv.plugin_editors.get_view(conn_raw) else {
+        return true
+    }
+    let .Some(player) = srv.sessions.get_view(conn_raw) else {
+        return true
+    }
+    player.inventory.quickcraft_type == 2 || plugin_editor_cursor_tagged(ed, player.inventory)
+}
+
+priv fn plugin_editor_click_tagged_for(
+    srv: ServerState,
+    conn_raw: u64,
+    top_size: u64,
+    click: xb_proto.ContainerClick,
+    mode: xb_menu.ClickMode,
+) -> bool {
+    let .Some(ed) = srv.plugin_editors.get_view(conn_raw) else {
+        return true
+    }
+    let .Some(player) = srv.sessions.get_view(conn_raw) else {
+        return true
+    }
+    plugin_editor_click_touches_tagged(ed, player.inventory, top_size, click, mode)
+}
+
+priv fn plugin_editor_click_touches_tagged(
+    editor: PluginEditor,
+    inv: xb_menu.PlayerInventory,
+    top_size: u64,
+    click: xb_proto.ContainerClick,
+    mode: xb_menu.ClickMode,
+) -> bool {
+    if editor.action_tag.is_empty() {
+        return false
+    }
+    if plugin_editor_cursor_tagged(editor, inv) {
+        return true
+    }
+    if plugin_editor_slot_tagged(editor, inv, top_size, click.slot_num) {
+        return true
+    }
+    if mode is .Swap {
+        let src_opt: Option<u64> = if click.button_num >= 0i8 && click.button_num <= 8i8 {
+            .Some(xb_menu.SLOT_HOTBAR_START + click.button_num.to_u64())
+        } else if click.button_num == 40i8 {
+            .Some(xb_menu.SLOT_OFFHAND)
+        } else {
+            .None
+        }
+        if src_opt is .Some(src_idx) && src_idx < inv.slots.len() {
+            if !xb_menu.is_empty(inv.slots[src_idx]) && plugin_stack_tagged(inv.slots[src_idx], editor.action_tag) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn plugin_editor_exec_compact_click(
+    mut srv: ServerState,
+    conn_raw: u64,
+    cid: i32,
+    top_size: u64,
+    locked_mask: u64,
+    click: xb_proto.ContainerClick,
+    mode: xb_menu.ClickMode,
+) needs { xb_net.NetTransport, xb_plugins.HotLoader } {
+    let unlocked_phys = plugin_editor_unlocked_slots(top_size, locked_mask)
+    let compact_top = unlocked_phys.len()
+    let .Some(compact_slot) = plugin_editor_to_compact(click.slot_num, top_size, locked_mask, compact_top) else {
+        plugin_editor_clear_drag(mut srv, conn_raw)
+        let _ = plugin_menu_resync_click(mut srv, conn_raw, cid)
+        return
+    }
+    let .Some(s) = srv.sessions.remove(conn_raw) else {
+        return
+    }
+    let .Some(editor) = srv.plugin_editors.remove(conn_raw) else {
+        srv.sessions.insert(conn_raw, move s)
+        return
+    }
+    if editor.top.len() != top_size {
+        srv.plugin_editors.insert(conn_raw, move editor)
+        srv.sessions.insert(conn_raw, move s)
+        let _ = plugin_menu_resync_click(mut srv, conn_raw, cid)
+        return
+    }
+    let compact_menu: Vec<xb_menu.ItemStack> = Vec.with_capacity(compact_top + 36u64)
+    for ci in 0u64..compact_top {
+        let p = unlocked_phys[ci]
+        let st = std.mem.replace(mut editor.top[p], xb_menu.ItemStack.empty())
+        compact_menu.push(move st)
+    }
+    for i in 0u64..36u64 {
+        let idx = 9u64 + i
+        if idx < s.inventory.slots.len() {
+            compact_menu.push(std.mem.replace(mut s.inventory.slots[idx], xb_menu.ItemStack.empty()))
+        } else {
+            compact_menu.push(xb_menu.ItemStack.empty())
+        }
+    }
+    let inv_state_before = s.inventory.state_id
+    // Pass `is_creative = false` so creative hosts can edit normally without
+    // middle-click cloning or creative quick-craft duplication.
+    let drops = wi_menu_click_ctx(
+        mut s.inventory,
+        mut compact_menu,
+        compact_slot,
+        click.button_num,
+        mode,
+        false,
+        compact_top,
+        -1,
+        mut srv,
+        WI_RULE_NONE,
+        0i64,
+    )
+    s.inventory.state_id = inv_state_before
+    for ci in 0u64..compact_top {
+        let p = unlocked_phys[ci]
+        let st = std.mem.replace(mut compact_menu[ci], xb_menu.ItemStack.empty())
+        editor.top[p] = move st
+    }
+    for i in 0u64..36u64 {
+        let idx = 9u64 + i
+        if idx < s.inventory.slots.len() {
+            s.inventory.slots[idx] = std.mem.replace(mut compact_menu[compact_top + i], xb_menu.ItemStack.empty())
+        }
+    }
+    wi_spawn_click_drops(mut srv, s, mut drops)
+    srv.plugin_editors.insert(conn_raw, move editor)
+    srv.sessions.insert(conn_raw, move s)
+    if plugin_editor_sync_click(mut srv, conn_raw, cid, click) {
+        let _ = dispatch_plugin_container_event_detailed(
+            mut srv,
+            xb_api.HOT_EVENT_CONTAINER_CHANGED,
+            conn_raw,
+            cid.to_i64(),
+            click.slot_num.to_i64(),
+            click.button_num.to_i32(),
+            click.container_input,
+            "",
+            "",
+        )
+    }
+}
+
+/// Handles a `ServerboundContainerClickPacket` for a player whose active menu
+/// is backed by `srv.plugin_editors`.
+pub fn plugin_editor_click(
+    mut srv: ServerState,
+    conn_raw: u64,
+    click: xb_proto.ContainerClick,
+) needs { xb_net.NetTransport, xb_plugins.HotLoader } {
+    if !srv.play_conns.contains(conn_raw) || !srv.plugin_editors.contains(conn_raw) {
+        return
+    }
+    let cid = click.container_id
+    if !plugin_menu_click_valid(srv, conn_raw, cid, click.slot_num) {
+        return
+    }
+    let (open_cid, open_menu_id, open_rows, has_menu) = match srv.hot_plugins.open_menus.get_view(conn_raw) {
+        .Some(m) => (m.container_id, xb_api.own_str(m.menu_id), m.rows, true),
+        .None => (0i32, "", 0u8, false),
+    }
+    if !has_menu {
+        return
+    }
+    let top_size = plugin_menu_top_slots(open_rows)
+    let (editor_owner, editor_tag, locked_mask, top_len, has_editor) = match srv.plugin_editors.get_view(conn_raw) {
+        .Some(ed) => (xb_api.own_str(ed.owner), xb_api.own_str(ed.action_tag), ed.locked_slots, ed.top.len(), true),
+        .None => ("", "", 0u64, 0u64, false),
+    }
+    if !has_editor {
+        return
+    }
+    if top_len != top_size {
+        let _ = plugin_menu_resync_click(mut srv, conn_raw, open_cid)
+        return
+    }
+    if !srv.sessions.contains(conn_raw) {
+        return
+    }
+    if !plugin_editor_actor_ok(srv, conn_raw) {
+        plugin_editor_clear_drag(mut srv, conn_raw)
+        let _ = plugin_menu_resync_click(mut srv, conn_raw, open_cid)
+        return
+    }
+    let .Some(mode) = wire_click_mode(click.container_input) else {
+        plugin_editor_clear_drag(mut srv, conn_raw)
+        let _ = plugin_menu_resync_click(mut srv, conn_raw, open_cid)
+        return
+    }
+    if !plugin_menu_click_state_current(srv, conn_raw, open_cid, click.state_id) {
+        plugin_editor_clear_drag(mut srv, conn_raw)
+        let _ = plugin_menu_resync_click(mut srv, conn_raw, open_cid)
+        return
+    }
+
+    let is_locked = click.slot_num >= 0i16
+        && click.slot_num.to_u64() < top_size
+        && plugin_editor_locked(locked_mask, click.slot_num.to_u64())
+
+    // QuickCraft drag state machine: preserve drag state when sweeping across
+    // locked or tagged slots, reject creative clone drags, and dispatch before
+    // applying the drag end distribution.
+    if mode is .QuickCraft {
+        let btn = click.button_num.to_i32()
+        let qc_status = btn & 3
+        let qc_type_btn = (btn >> 2) & 3
+        let cur_qc_type = match srv.sessions.get_view(conn_raw) {
+            .Some(player) => player.inventory.quickcraft_type,
+            .None => 0,
+        }
+        let cursor_tagged = plugin_editor_cursor_tagged_for(srv, conn_raw)
+        if qc_status == 0 {
+            if qc_type_btn == 2 || cursor_tagged {
+                plugin_editor_clear_drag(mut srv, conn_raw)
+                let _ = plugin_menu_resync_click(mut srv, conn_raw, open_cid)
+                return
+            }
+            plugin_editor_exec_compact_click(mut srv, conn_raw, open_cid, top_size, locked_mask, click, mode)
+            return
+        }
+        if qc_status == 1 {
+            if cur_qc_type == 2 || cursor_tagged {
+                plugin_editor_clear_drag(mut srv, conn_raw)
+                let _ = plugin_menu_resync_click(mut srv, conn_raw, open_cid)
+                return
+            }
+            let hover_tagged = plugin_editor_slot_tagged_for(srv, conn_raw, top_size, click.slot_num)
+            if is_locked || hover_tagged {
+                // Skip protected cell without breaking the ongoing drag.
+                let _ = plugin_editor_sync_click(mut srv, conn_raw, open_cid, click)
+                return
+            }
+            plugin_editor_exec_compact_click(mut srv, conn_raw, open_cid, top_size, locked_mask, click, mode)
+            return
+        }
+        if qc_status == 2 {
+            if cur_qc_type == 2 || cursor_tagged {
+                plugin_editor_clear_drag(mut srv, conn_raw)
+                let _ = plugin_menu_resync_click(mut srv, conn_raw, open_cid)
+                return
+            }
+            let dec = dispatch_plugin_container_event_detailed(
+                mut srv,
+                xb_api.HOT_EVENT_CONTAINER_CLICK,
+                conn_raw,
+                open_cid.to_i64(),
+                click.slot_num.to_i64(),
+                click.button_num.to_i32(),
+                click.container_input,
+                "",
+                "",
+            )
+            if !plugin_editor_same_window(
+                srv,
+                conn_raw,
+                open_cid,
+                open_menu_id,
+                open_rows,
+                editor_owner,
+                editor_tag,
+                locked_mask,
+                top_size,
+            ) || !plugin_editor_actor_ok(srv, conn_raw) {
+                return
+            }
+            if dec is .Cancel { .. } {
+                plugin_editor_clear_drag(mut srv, conn_raw)
+                let _ = plugin_menu_resync_click(mut srv, conn_raw, open_cid)
+                return
+            }
+            if plugin_editor_qc_end_blocked(srv, conn_raw) {
+                plugin_editor_clear_drag(mut srv, conn_raw)
+                let _ = plugin_menu_resync_click(mut srv, conn_raw, open_cid)
+                return
+            }
+            plugin_editor_exec_compact_click(mut srv, conn_raw, open_cid, top_size, locked_mask, click, mode)
+            return
+        }
+        plugin_editor_clear_drag(mut srv, conn_raw)
+        let _ = plugin_menu_resync_click(mut srv, conn_raw, open_cid)
+        return
+    }
+
+    // Non-drag click on a locked control slot: never enters compact cargo,
+    // dispatches to the owning plugin, and restores control metadata.
+    if is_locked {
+        plugin_editor_clear_drag(mut srv, conn_raw)
+        let _ = dispatch_plugin_container_event_detailed(
+            mut srv,
+            xb_api.HOT_EVENT_CONTAINER_CLICK,
+            conn_raw,
+            open_cid.to_i64(),
+            click.slot_num.to_i64(),
+            click.button_num.to_i32(),
+            click.container_input,
+            "",
+            "",
+        )
+        if !plugin_editor_same_window(
+            srv,
+            conn_raw,
+            open_cid,
+            open_menu_id,
+            open_rows,
+            editor_owner,
+            editor_tag,
+            locked_mask,
+            top_size,
+        ) || !plugin_editor_actor_ok(srv, conn_raw) {
+            return
+        }
+        let _ = plugin_menu_resync_click(mut srv, conn_raw, open_cid)
+        return
+    }
+
+    if mode is .Swap && !plugin_editor_swap_button_valid(click.button_num) {
+        plugin_editor_clear_drag(mut srv, conn_raw)
+        let _ = plugin_menu_resync_click(mut srv, conn_raw, open_cid)
+        return
+    }
+
+    let pre_tagged = plugin_editor_click_tagged_for(srv, conn_raw, top_size, click, mode)
+    let dec = dispatch_plugin_container_event_detailed(
+        mut srv,
+        xb_api.HOT_EVENT_CONTAINER_CLICK,
+        conn_raw,
+        open_cid.to_i64(),
+        click.slot_num.to_i64(),
+        click.button_num.to_i32(),
+        click.container_input,
+        "",
+        "",
+    )
+    if !plugin_editor_same_window(
+        srv,
+        conn_raw,
+        open_cid,
+        open_menu_id,
+        open_rows,
+        editor_owner,
+        editor_tag,
+        locked_mask,
+        top_size,
+    ) || !plugin_editor_actor_ok(srv, conn_raw) {
+        return
+    }
+    if dec is .Cancel { .. } || mode is .Clone || pre_tagged {
+        plugin_editor_clear_drag(mut srv, conn_raw)
+        let _ = plugin_menu_resync_click(mut srv, conn_raw, open_cid)
+        return
+    }
+    if plugin_editor_click_tagged_for(srv, conn_raw, top_size, click, mode) {
+        plugin_editor_clear_drag(mut srv, conn_raw)
+        let _ = plugin_menu_resync_click(mut srv, conn_raw, open_cid)
+        return
+    }
+    plugin_editor_exec_compact_click(mut srv, conn_raw, open_cid, top_size, locked_mask, click, mode)
+}

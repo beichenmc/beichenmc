@@ -1,0 +1,345 @@
+/// Component-bearing virtual-bot kit equipment, owner-scoped durable kit
+/// persistence via `HotPluginManager.record_persisted_kv`/`delete_persisted_kv`,
+/// and guest-callable read event dispatchers (events 80 and 81).
+namespace xb_server
+
+pub const VP_KIT_KV_PREFIX: str = "virtual.kit."
+pub const VP_MAX_KIT_ID_LEN: u64 = 48u64
+pub const VP_MAX_KIT_SLOTS: u64 = 46u64
+pub const VP_MAX_KIT_LORE_LINES: u64 = 16u64
+pub const VP_MAX_KIT_ENCHANTS: u64 = 16u64
+
+/// Returns true when `kit_id` is a safe bounded identifier (`[a-zA-Z0-9_-]`).
+pub fn vp_is_valid_kit_id(kit_id: str) -> bool {
+    if kit_id.is_empty() || kit_id.len() > VP_MAX_KIT_ID_LEN {
+        return false
+    }
+    for i in 0..kit_id.len() {
+        let ch = kit_id.byte(i)
+        let ok = (ch >= 48u8 && ch <= 57u8)
+            || (ch >= 65u8 && ch <= 90u8)
+            || (ch >= 97u8 && ch <= 122u8)
+            || ch == 95u8
+            || ch == 45u8
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+/// Returns the owner-scoped persisted KV key for `kit_id`.
+pub fn vp_kit_kv_key(kit_id: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(VP_KIT_KV_PREFIX.len() + kit_id.len())
+    b.push_str(VP_KIT_KV_PREFIX)
+    b.push_str(kit_id)
+    b.into_str_lossy()
+}
+
+priv fn vk_parse_enchant_spec(spec: str) -> Option<(str, u8)> {
+    let raw = spec.trim()
+    if raw.is_empty() {
+        return .None
+    }
+    let eq_opt: Option<u64> = try { .Some(raw.find("=")?) } catch { NotFound => .None }
+    let sep_opt: Option<u64> = match eq_opt {
+        .Some(eq) => .Some(eq),
+        .None => {
+            let last_colon: Option<u64> = .None
+            for i in 0..raw.len() {
+                if raw.byte(i) == 58u8 {
+                    last_colon = .Some(i)
+                }
+            }
+            last_colon
+        },
+    }
+    let .Some(sep) = sep_opt else {
+        return .None
+    }
+    let name_raw = raw[0..sep].trim()
+    let lvl_raw = raw[(sep + 1u64)..raw.len()].trim()
+    if name_raw.is_empty() || lvl_raw.is_empty() {
+        return .None
+    }
+    let lvl_u64 = std.num.parse_u64(lvl_raw) catch {
+        std.Malformed { .. } | std.Overflow { .. } => { return .None },
+    }
+    if lvl_u64 == 0u64 || lvl_u64 > 255u64 {
+        return .None
+    }
+    let name = if name_raw.contains(":") { xb_api.own_str(name_raw) } else { "minecraft:$name_raw" }
+    .Some((move name, lvl_u64.to_u8()))
+}
+
+/// Builds an `ItemStack` with custom name, lore, enchantments, and potion contents.
+pub fn vp_build_component_stack(
+    srv: ServerState,
+    item: str,
+    count: i32,
+    display_name: str,
+    lore: [str],
+    enchants: [str],
+    potion: str,
+) -> Option<xb_menu.ItemStack> {
+    let .Some(stack) = vp_resolve_equip_stack(srv, item, count) else {
+        return .None
+    }
+    if xb_menu.is_empty(stack) {
+        return .Some(xb_menu.ItemStack.empty())
+    }
+    let dn = display_name.trim()
+    if !dn.is_empty() {
+        stack.components.put_str("minecraft:custom_name", xb_api.own_str(dn))
+    }
+    let lore_cap = if lore.len() > VP_MAX_KIT_LORE_LINES { VP_MAX_KIT_LORE_LINES } else { lore.len() }
+    if lore_cap > 0u64 {
+        let lore_list = xb_nbt.NbtList.with_capacity(lore_cap)
+        for i in 0..lore_cap {
+            lore_list.push(.String(xb_api.own_str(lore[i])))
+        }
+        stack.components.put_list("minecraft:lore", move lore_list)
+    }
+    let ench_cap = if enchants.len() > VP_MAX_KIT_ENCHANTS { VP_MAX_KIT_ENCHANTS } else { enchants.len() }
+    for i in 0..ench_cap {
+        if vk_parse_enchant_spec(enchants[i]) is .Some((ename, elvl)) {
+            xb_menu.set_enchant_named(mut stack, ename, elvl)
+        }
+    }
+    let pid = vp_potion_id_from_name(potion)
+    if pid != xb_menu.POTION_NONE {
+        stack.potion_id = pid
+    }
+    .Some(move stack)
+}
+
+priv fn vk_apply_slot_stack(
+    mut srv: ServerState,
+    mut vp: VirtualPlayerEntry,
+    slot: i32,
+    move next_stack: xb_menu.ItemStack,
+) needs { xb_net.NetTransport } {
+    if slot < xb_api.VIRTUAL_SLOT_MAIN || slot > xb_api.VIRTUAL_SLOT_HEAD {
+        return
+    }
+    let sidx = slot.to_u64()
+    if sidx >= vp.equipment.len() {
+        return
+    }
+    if eq_stacks_equal(vp.equipment[sidx], next_stack) {
+        return
+    }
+    let wire_stack = to_wire_item_stack(srv, next_stack)
+    if vp_wire_slot_for_equip(vp, slot) is .Some(ws) {
+        let widx = ws.to_u64()
+        if widx < vp.inventory.len() {
+            vp.inventory[widx] = xb_menu.clone_stack(next_stack)
+        }
+    }
+    vp_replace_equipment(mut vp, sidx, move next_stack)
+    if slot == xb_api.VIRTUAL_SLOT_MAIN || slot == xb_api.VIRTUAL_SLOT_OFFHAND {
+        vp_broadcast_metadata_diff(mut srv, mut vp)
+    }
+    vp_broadcast_equipment_slot(mut srv, vp.entity_id, slot.to_u8(), move wire_stack)
+    if slot == xb_api.VIRTUAL_SLOT_MAIN || slot >= xb_api.VIRTUAL_SLOT_FEET {
+        vp_broadcast_attributes_if_changed(mut srv, mut vp)
+    }
+}
+
+/// Equips a component-bearing item stack onto an owned virtual player slot.
+pub fn vp_handle_equip_stack(
+    mut srv: ServerState,
+    owner: str,
+    key: str,
+    slot: i32,
+    item: str,
+    count: i32,
+    display_name: str,
+    lore: [str],
+    enchants: [str],
+    potion: str,
+) needs { xb_net.NetTransport } {
+    if slot < xb_api.VIRTUAL_SLOT_MAIN || slot > xb_api.VIRTUAL_SLOT_HEAD {
+        return
+    }
+    let .Some(eid) = vp_entity_id_for(srv, owner, key) else { return }
+    let .Some(next_stack) = vp_build_component_stack(srv, item, count, display_name, lore, enchants, potion) else { return }
+    let .Some(vp) = srv.virtual_players.entries.remove(eid) else { return }
+    vk_apply_slot_stack(mut srv, mut vp, slot, move next_stack)
+    srv.virtual_players.entries.insert(eid, move vp)
+}
+
+/// Encodes and persists an owner-scoped kit definition into `persisted_store`.
+pub fn vp_handle_save_kit(
+    mut srv: ServerState,
+    owner: str,
+    kit_id: str,
+    slots: [xb_api.VirtualKitSlot],
+) -> bool {
+    if owner.is_empty() || !srv.hot_plugins.runtime_owner_loaded(owner) {
+        return false
+    }
+    if !vp_is_valid_kit_id(kit_id) {
+        return false
+    }
+    let limit = if slots.len() > VP_MAX_KIT_SLOTS { VP_MAX_KIT_SLOTS } else { slots.len() }
+    let out = std.bytes.Bytes.new()
+    let written: u64 = 0u64
+    for i in 0..limit {
+        let entry = slots[i]
+        if entry.slot < xb_api.VIRTUAL_SLOT_MAIN || entry.slot > xb_api.VIRTUAL_SLOT_HEAD {
+            continue
+        }
+        let .Some(st) = vp_build_component_stack(
+            srv,
+            entry.item,
+            entry.count,
+            entry.display_name,
+            entry.lore.view_of(),
+            entry.enchants.view_of(),
+            entry.potion,
+        ) else {
+            continue
+        }
+        if xb_menu.is_empty(st) {
+            continue
+        }
+        let .Some(encoded) = plugin_stack_encode(srv, st) else {
+            continue
+        }
+        if written > 0u64 {
+            out.push_byte(10u8)
+        }
+        out.push_i64(entry.slot.to_i64())
+        out.push_byte(124u8)
+        out.push_str(encoded)
+        written += 1u64
+    }
+    let payload = out.into_str_lossy()
+    srv.hot_plugins.record_persisted_kv(owner, vp_kit_kv_key(kit_id), payload)
+    true
+}
+
+/// Decodes persisted `(slot, ItemStack)` rows for `(owner, kit_id)`.
+pub fn vp_load_kit_entries(
+    srv: ServerState,
+    owner: str,
+    kit_id: str,
+) -> Option<Vec<(i32, xb_menu.ItemStack)>> {
+    if owner.is_empty() || !vp_is_valid_kit_id(kit_id) {
+        return .None
+    }
+    let .Some(bucket) = srv.hot_plugins.persisted_store.get_view(owner) else {
+        return .None
+    }
+    let .Some(raw) = bucket.lookup(vp_kit_kv_key(kit_id)) else {
+        return .None
+    }
+    let entries: Vec<(i32, xb_menu.ItemStack)> = []
+    if raw.is_empty() {
+        return .Some(move entries)
+    }
+    let lines = raw.lines()
+    for i in 0..lines.len() {
+        let line = lines[i]
+        if line.is_empty() {
+            continue
+        }
+        let sep_opt: Option<u64> = try { .Some(line.find("|")?) } catch { NotFound => .None }
+        let .Some(sep) = sep_opt else {
+            continue
+        }
+        let slot_i64 = std.num.parse_i64(line[0..sep]) catch {
+            std.Malformed { .. } | std.Overflow { .. } => { continue },
+        }
+        if slot_i64 < xb_api.VIRTUAL_SLOT_MAIN.to_i64() || slot_i64 > xb_api.VIRTUAL_SLOT_HEAD.to_i64() {
+            continue
+        }
+        let enc = line[(sep + 1u64)..line.len()]
+        if plugin_stack_decode(srv, enc) is .Some(st) {
+            entries.push((slot_i64.to_i32(), move st))
+        }
+    }
+    .Some(move entries)
+}
+
+/// Applies a persisted owner kit onto an owned virtual player.
+pub fn vp_handle_apply_kit(
+    mut srv: ServerState,
+    owner: str,
+    key: str,
+    kit_id: str,
+) -> bool needs { xb_net.NetTransport } {
+    let .Some(eid) = vp_entity_id_for(srv, owner, key) else { return false }
+    let .Some(entries) = vp_load_kit_entries(srv, owner, kit_id) else { return false }
+    let .Some(vp) = srv.virtual_players.entries.remove(eid) else { return false }
+    for i in 0..entries.len() {
+        let (slot, st) = entries[i]
+        vk_apply_slot_stack(mut srv, mut vp, slot, xb_menu.clone_stack(st))
+    }
+    srv.virtual_players.entries.insert(eid, move vp)
+    true
+}
+
+/// Deletes a persisted owner kit from `persisted_store`.
+pub fn vp_handle_delete_kit(
+    mut srv: ServerState,
+    owner: str,
+    kit_id: str,
+) -> bool {
+    if owner.is_empty() || !srv.hot_plugins.runtime_owner_loaded(owner) {
+        return false
+    }
+    if !vp_is_valid_kit_id(kit_id) {
+        return false
+    }
+    srv.hot_plugins.delete_persisted_kv(owner, vp_kit_kv_key(kit_id))
+    true
+}
+
+/// Guest read handler for `VirtualPlayerOp.QueryIsBot` (event 80).
+pub fn vp_handle_query_is_bot(
+    mut srv: ServerState,
+    owner: str,
+    request: u64,
+    target_ref: str,
+) needs { xb_net.NetTransport, xb_plugins.HotLoader } {
+    if owner.is_empty() || !srv.hot_plugins.runtime_owner_loaded(owner) {
+        return
+    }
+    let matched = vp_is_bot(srv, owner, target_ref)
+    vp_deliver_query_event(
+        mut srv,
+        owner,
+        xb_api.HOT_EVENT_VIRTUAL_QUERY_IS_BOT,
+        request,
+        "",
+        if matched { "true" } else { "false" },
+        if matched { 1i64 } else { 0i64 },
+        if matched { 1.0 } else { 0.0 },
+    )
+}
+
+/// Guest read handler for `VirtualPlayerOp.QueryHasEffect` (event 81).
+pub fn vp_handle_query_has_effect(
+    mut srv: ServerState,
+    owner: str,
+    request: u64,
+    target_ref: str,
+    effect_name: str,
+) needs { xb_net.NetTransport, xb_plugins.HotLoader } {
+    if owner.is_empty() || !srv.hot_plugins.runtime_owner_loaded(owner) {
+        return
+    }
+    let matched = vp_has_effect(srv, owner, target_ref, effect_name)
+    vp_deliver_query_event(
+        mut srv,
+        owner,
+        xb_api.HOT_EVENT_VIRTUAL_QUERY_HAS_EFFECT,
+        request,
+        "",
+        if matched { "true" } else { "false" },
+        if matched { 1i64 } else { 0i64 },
+        if matched { 1.0 } else { 0.0 },
+    )
+}

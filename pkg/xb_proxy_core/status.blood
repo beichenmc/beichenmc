@@ -1,0 +1,225 @@
+/// Server-list status JSON, MOTD formatting (legacy & MiniMessage-ish colors),
+/// and PNG favicon base64 encoding.
+namespace xb_proxy_core
+
+priv const HEX_LOWER: str = "0123456789abcdef"
+
+pub fn json_escape(s: str) -> str {
+    let out = ""
+    for c in s.chars() {
+        if c == '"' {
+            out.push("\\\"")
+        } else if c == '\\' {
+            out.push("\\\\")
+        } else if c == '\n' {
+            out.push("\\n")
+        } else if c == '\r' {
+            out.push("\\r")
+        } else if c == '\t' {
+            out.push("\\t")
+        } else if c == 8u32 {
+            out.push("\\b")
+        } else if c == 12u32 {
+            out.push("\\f")
+        } else if c < 32u32 {
+            out.push("\\u00")
+            let hi = (c >> 4u32) & 15u32
+            let lo = c & 15u32
+            out.push_byte(HEX_LOWER.byte(hi.to_u64()) & 127)
+            out.push_byte(HEX_LOWER.byte(lo.to_u64()) & 127)
+        } else {
+            out.push_char(c)
+        }
+    }
+    out
+}
+
+/// Converts legacy `&`/`§` codes and MiniMessage tags into a Minecraft JSON
+/// text component string by delegating to `minimessage_to_component_json`.
+pub fn motd_component_json(input: str) -> str {
+    minimessage_to_component_json(input)
+}
+
+pub fn base64_encode(bytes: [u8]) -> str {
+    let alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+    let out = ""
+    let i = 0u64
+    while i + 3 <= bytes.len() {
+        let a = bytes[i].to_u32()
+        let b = bytes[i + 1].to_u32()
+        let c = bytes[i + 2].to_u32()
+        let n = (a << 16u32) | (b << 8u32) | c
+        out.push_byte(alphabet.byte(((n >> 18u32) & 63).to_u64()) & 127)
+        out.push_byte(alphabet.byte(((n >> 12u32) & 63).to_u64()) & 127)
+        out.push_byte(alphabet.byte(((n >> 6u32) & 63).to_u64()) & 127)
+        out.push_byte(alphabet.byte((n & 63).to_u64()) & 127)
+        i += 3
+    }
+    let rem = bytes.len() - i
+    if rem == 1 {
+        let a = bytes[i].to_u32()
+        let n = a << 16u32
+        out.push_byte(alphabet.byte(((n >> 18u32) & 63).to_u64()) & 127)
+        out.push_byte(alphabet.byte(((n >> 12u32) & 63).to_u64()) & 127)
+        out.push("==")
+    } else if rem == 2 {
+        let a = bytes[i].to_u32()
+        let b = bytes[i + 1].to_u32()
+        let n = (a << 16u32) | (b << 8u32)
+        out.push_byte(alphabet.byte(((n >> 18u32) & 63).to_u64()) & 127)
+        out.push_byte(alphabet.byte(((n >> 12u32) & 63).to_u64()) & 127)
+        out.push_byte(alphabet.byte(((n >> 6u32) & 63).to_u64()) & 127)
+        out.push("=")
+    }
+    out
+}
+
+priv fn clamp_u32_to_i32(v: u32) -> i32 {
+    if v > 2147483647u32 { 2147483647 } else { v.to_i32() }
+}
+
+priv fn lookup_backend_protocol_ci(cfg: Config, server_name: str) -> u32 {
+    let target = server_name.trim()
+    if cfg.via_backend_protocols.lookup(server_name) is .Some(p) {
+        if p != 0u32 {
+            return p
+        }
+    }
+    if cfg.via_backend_protocols.lookup(target) is .Some(p) {
+        if p != 0u32 {
+            return p
+        }
+    }
+    let keys = cfg.via_backend_protocols.keys_view()
+    for i in 0u64..keys.len() {
+        let k = keys[i]
+        if std.text.eq_ignore_ascii_case(k.trim(), target) {
+            if cfg.via_backend_protocols.lookup(k) is .Some(p) {
+                if p != 0u32 {
+                    return p
+                }
+            }
+        }
+    }
+    cfg.via_default_backend_protocol
+}
+
+priv fn resolve_status_backend_proto(cfg: Config, host: str) -> i32 {
+    let routes = route_for_host(cfg, host)
+    for i in 0u64..routes.len() {
+        let name = routes[i].trim()
+        if !name.is_empty() {
+            if backend_addr(cfg, name) is .Some(addr) {
+                if !addr.trim().is_empty() {
+                    let p = lookup_backend_protocol_ci(cfg, name)
+                    return if p == 0u32 { V26_4_PROTOCOL } else { clamp_u32_to_i32(p) }
+                }
+            }
+        }
+    }
+    if !cfg.server_name.trim().is_empty() {
+        let p = lookup_backend_protocol_ci(cfg, cfg.server_name)
+        return if p == 0u32 { V26_4_PROTOCOL } else { clamp_u32_to_i32(p) }
+    }
+    if cfg.via_default_backend_protocol == 0u32 { V26_4_PROTOCOL } else { clamp_u32_to_i32(cfg.via_default_backend_protocol) }
+}
+
+priv fn clamp_supported_protocol(proto: i32) -> i32 {
+    if proto >= MIN_PROTOCOL && proto <= MAX_PROTOCOL { proto } else { MAX_PROTOCOL }
+}
+
+priv fn bound_via_protocol(min_protocol: u32, max_protocol: u32, requested: i32) -> i32 {
+    let (min_v, max_v) = resolve_protocol_bounds(
+        clamp_u32_to_i32(min_protocol),
+        clamp_u32_to_i32(max_protocol),
+    )
+    if min_v > max_v {
+        return MAX_PROTOCOL
+    }
+    if requested >= min_v && requested <= max_v && protocol_version_name(requested) is .Some(_) {
+        return requested
+    }
+    max_v
+}
+
+priv fn bound_status_protocol(cfg: Config, host: str, advertised: i32, has_maps: bool) -> i32 {
+    if has_maps && cfg.via_enabled {
+        return bound_via_protocol(cfg.via_min_protocol, cfg.via_max_protocol, advertised)
+    }
+    let backend = resolve_status_backend_proto(cfg, host)
+    if advertised == backend && backend >= MIN_PROTOCOL && backend <= MAX_PROTOCOL {
+        return backend
+    }
+    if cfg.via_enabled && advertised >= V26_4_PROTOCOL && advertised <= V26_4_1_PROTOCOL {
+        let (min_v, max_v) = resolve_protocol_bounds(
+            clamp_u32_to_i32(cfg.via_min_protocol),
+            clamp_u32_to_i32(cfg.via_max_protocol),
+        )
+        if min_v <= max_v && advertised >= min_v && advertised <= max_v {
+            return advertised
+        }
+    }
+    clamp_supported_protocol(backend)
+}
+
+// Handshake validation already rejected protocols outside the supported range.
+// A Java client marks the server incompatible when the status protocol differs.
+pub fn status_protocol(cfg: Config, host: str, requested: i32, has_maps: bool) -> i32 {
+    if cfg.via_enabled && has_maps {
+        return bound_via_protocol(cfg.via_min_protocol, cfg.via_max_protocol, requested)
+    }
+    clamp_supported_protocol(resolve_status_backend_proto(cfg, host))
+}
+
+test "Java status matches translated clients and falls back to the actual backend without translation" {
+    let cfg = Config.defaults()
+    cfg.via_default_backend_protocol = 779
+    assert status_protocol(cfg, "localhost", 777, true) == 777
+    assert status_protocol(cfg, "localhost", 779, true) == 779
+    assert status_protocol(cfg, "localhost", 777, false) == 779
+    cfg.via_enabled = false
+    assert status_protocol(cfg, "localhost", 777, true) == 779
+}
+
+/// Builds the server-list status JSON response from shared `ProxyHub` presence
+/// via `scoped_presence_with_sample`, applying `[forced-host-motds]` fallback MiniMessage
+/// formatting, `show-max-players`, `sample-players-in-ping`, and bounded
+/// protocol/version strings for both native and mapped modes.
+pub fn status_json_for_proxy(
+    cfg: Config,
+    rt: SharedRuntime,
+    host: str,
+    favicon_b64: str,
+    advertised: i32,
+    has_maps: bool,
+) -> str {
+    let forced = forced_route_for_host(cfg, host)
+    let scope_routes: Vec<str> = match move forced {
+        .Some(rs) => rs,
+        .None => [],
+    }
+    let (online, sample) = scoped_presence_with_sample(rt, scope_routes.view_of(), cfg.sample_players_in_ping)
+    let min_p = clamp_u32_to_i32(cfg.via_min_protocol)
+    let max_p = clamp_u32_to_i32(cfg.via_max_protocol)
+    let version_name = format_version_name(has_maps, cfg.via_enabled, min_p, max_p)
+    let proto = bound_status_protocol(cfg, host, advertised, has_maps)
+    let motd = motd_for_host(cfg, host)
+    let sample_json = ""
+    if cfg.sample_players_in_ping {
+        for i in 0u64..sample.len() {
+            if i >= PRESENCE_SAMPLE_CAP {
+                break
+            }
+            if i > 0u64 {
+                sample_json.push(",")
+            }
+            sample_json.push("{\"name\":\"${json_escape(sample[i].0)}\",\"id\":\"${json_escape(sample[i].1)}\"}")
+        }
+    }
+    let out = "{\"version\":{\"name\":\"${json_escape(version_name)}\",\"protocol\":$proto},\"players\":{\"max\":${cfg.max_players},\"online\":$online,\"sample\":[$sample_json]},\"description\":${minimessage_to_component_json(motd)},\"enforcesSecureChat\":false"
+    if favicon_b64.len() > 0u64 {
+        out.push(",\"favicon\":\"data:image/png;base64,${json_escape(favicon_b64)}\"")
+    }
+    out.push("}")
+    out
+}

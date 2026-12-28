@@ -1,0 +1,1324 @@
+/// FIFO off-tick `WorldEdits` queue and flusher executing typed `xb_api.WorldEditOp`
+/// actions against exact managed worlds without Overworld aliasing.
+namespace xb_server
+
+pub const WORLD_EDIT_MAX_QUEUE: u64 = 1024u64
+pub const WORLD_EDIT_MAX_FLUSH_OPS: u64 = 256u64
+pub const WORLD_EDIT_MAX_FLUSH_BLOCKS: u64 = 524288u64
+pub const WORLD_EDIT_MAX_RESULT_BYTES: u64 = 1048576u64
+pub const WORLD_EDIT_MAX_RECEIPTS_PER_OWNER: u64 = 64u64
+pub const WORLD_EDIT_MAX_PLAYER_LOOT_ROLLS: u32 = 64u32
+pub const WORLD_EDIT_MAX_SWEEP_KINDS: u64 = 64u64
+pub const WORLD_EDIT_MAX_SWEEP_Y_ABS: f64 = 4096.0
+pub const WORLD_EDIT_MAX_DUST_COUNT: i32 = 1024
+pub const WORLD_EDIT_MAX_DUST_OFFSET: f32 = 64.0f32
+pub const WORLD_EDIT_MAX_DUST_SPEED: f32 = 16.0f32
+pub const WORLD_EDIT_MIN_DUST_SCALE: f32 = 0.01f32
+pub const WORLD_EDIT_MAX_DUST_SCALE: f32 = 4.0f32
+priv const WE_COST_PLUGIN_FILE_BASE: u64 = 1024u64
+priv const WE_COST_LEVEL_FILES: u64 = 65536u64
+priv const WE_COST_ROLL_CONTAINER_LOOT: u64 = 64u64
+priv const WE_COST_ROLL_PLAYER_LOOT_PER_ROLL: u64 = 16u64
+priv const WE_COST_SWEEP_ENTITIES: u64 = 256u64
+priv const WE_COST_SHELF_OP: u64 = 16u64
+
+@derive(Copy)
+priv struct WeOwnerState {
+    epoch: u64,
+    observed_loaded: bool,
+    observed_rev: u64,
+    observed_tj_epoch: u64,
+}
+
+priv struct PendingWorldEdit {
+    owner: str,
+    owner_epoch: u64,
+    op: xb_api.WorldEditOp,
+}
+
+/// Server-owned FIFO queue of deferred plugin world-edit operations.
+pub struct WorldEdits {
+    priv pending: Vec<PendingWorldEdit>,
+    pub snapshots: WorldSnapshots,
+    pub template_jobs: TemplateJobs,
+    priv op_owners: Map<str, WeOwnerState>,
+    priv next_owner_epoch: u64,
+    priv receipt_keys: Map<str, std.VecDeque<str>>,
+    pub completed_ops: u64,
+    pub failed_ops: u64,
+    pub dropped_ops: u64,
+}
+
+pub fn WorldEdits.new() -> WorldEdits {
+    WorldEdits {
+        pending: [],
+        snapshots: WorldSnapshots.new(),
+        template_jobs: TemplateJobs.new(),
+        op_owners: Map.new(),
+        next_owner_epoch: 1u64,
+        receipt_keys: Map.new(),
+        completed_ops: 0u64,
+        failed_ops: 0u64,
+        dropped_ops: 0u64,
+    }
+}
+
+pub fn WorldEdits.pending_len(we: WorldEdits) -> u64 {
+    we.pending.len()
+}
+
+pub fn WorldEdits.is_empty(we: WorldEdits) -> bool {
+    we.pending.is_empty()
+}
+
+priv fn we_saturating_add(a: u64, b: u64) -> u64 {
+    if b > std.u64.MAX - a { std.u64.MAX } else { a + b }
+}
+
+priv fn we_op_is_owner_gated(op: xb_api.WorldEditOp) -> bool {
+    match op {
+        .PluginFile { .. }
+        | .LevelFiles { .. }
+        | .RollContainerLoot { .. }
+        | .RollPlayerLoot { .. }
+        | .SweepEntities { .. }
+        | .DustParticle { .. }
+        | .ShelfRead { .. }
+        | .ShelfWrite { .. } => true,
+        _ => false,
+    }
+}
+
+priv fn we_is_known_plugin_file_op(op: str) -> bool {
+    op == "read"
+        || op == "write"
+        || op == "append"
+        || op == "rename"
+        || op == "list"
+        || op == "remove"
+        || op == "read-config"
+}
+
+priv fn we_is_traps_lane_op(op: str) -> bool {
+    op == "stage_chunks"
+        || op == "release_ticket"
+        || op == "resolve_surface"
+        || op == "cleanup_trap"
+}
+
+priv fn we_is_known_level_files_op(op: str) -> bool {
+    op == "save"
+        || op == "list"
+        || op == "restore"
+        || op == "remove"
+        || op == "reset"
+        || we_is_traps_lane_op(op)
+}
+
+priv fn split_ticket_and_arg(label: str) -> Option<(str, str)> {
+    let sep = label.find("|") catch {
+        NotFound => return .None,
+    }
+    let ticket_id = label[0u64..sep].trim()
+    let arg = label[sep + 1u64..label.len()].trim()
+    if !is_safe_stage_ticket_id(ticket_id) || arg.is_empty() {
+        return .None
+    }
+    .Some((xb_api.own_str(ticket_id), xb_api.own_str(arg)))
+}
+
+priv fn dispatch_traps_lane_action(
+    mut srv: ServerState,
+    owner: str,
+    op: str,
+    world: str,
+    label: str,
+) -> Result<str, str> needs { std.sys.Fs, xb_net.NetTransport } {
+    if owner.is_empty() || !xb_plugins.is_safe_plugin_name(owner) {
+        return .Err("unsafe plugin owner identifier")
+    }
+    match op {
+        "stage_chunks" => {
+            let .Some((ticket_id, spec)) = split_ticket_and_arg(label) else {
+                return .Err("invalid stage_chunks label; expected ticket_id|cx,cz;...")
+            }
+            let .Some(dim) = managed_resolve(srv, world.trim()) else {
+                let coords = match xb_world_sim.parse_bounded_stage_coords(spec, xb_world_sim.MAX_STAGE_BATCH_CHUNKS) {
+                    .Ok(c) => c,
+                    .Err(_) => [],
+                }
+                for i in 0u64..coords.len() {
+                    queue_plugin_chunk_stage_receipt(
+                        mut srv,
+                        world.trim(),
+                        ticket_id,
+                        coords[i],
+                        xb_world_sim.ChunkStageStatus.DimUnloaded,
+                        "dim_unloaded",
+                    )
+                }
+                return .Err("dim_unloaded:$world")
+            }
+            let coords = match xb_world_sim.parse_bounded_stage_coords(spec, xb_world_sim.MAX_STAGE_BATCH_CHUNKS) {
+                .Ok(c) => c,
+                .Err(reason) => return .Err(reason),
+            }
+            match stage_chunks_with_receipts_owned(mut srv, owner, dim, ticket_id, coords.view_of()) {
+                .Ok(batch) => {
+                    if batch.all_resident() {
+                        .Ok("resident=${batch.resident_count}/${batch.total},failed=0")
+                    } else {
+                        .Err("staging_failed:resident=${batch.resident_count}/${batch.total},failed=${batch.failed_count}")
+                    }
+                },
+                .Err(reason) => .Err(reason),
+            }
+        },
+        "release_ticket" => {
+            let ticket_id = label.trim()
+            if !is_safe_stage_ticket_id(ticket_id) {
+                return .Err("invalid stage ticket_id")
+            }
+            let key = stage_ticket_key(owner, ticket_id)
+            if !srv.stage6.staged_tickets.contains(key) {
+                return .Err("ticket not found")
+            }
+            let released = release_owned_stage_ticket(mut srv, owner, ticket_id)
+            .Ok("released=$released")
+        },
+        "resolve_surface" => {
+            let .Some((ticket_id, arg)) = split_ticket_and_arg(label) else {
+                return .Err("invalid resolve_surface label; expected ticket_id|x,z")
+            }
+            let parts = arg.split(",")
+            if parts.len() != 2u64 {
+                return .Err("invalid resolve_surface coords")
+            }
+            let bx64 = std.num.parse_i64(parts[0].trim()) catch {
+                _ => return .Err("invalid resolve_surface x"),
+            }
+            let bz64 = std.num.parse_i64(parts[1].trim()) catch {
+                _ => return .Err("invalid resolve_surface z"),
+            }
+            if bx64 < std.i32.MIN.to_i64() || bx64 > std.i32.MAX.to_i64()
+                || bz64 < std.i32.MIN.to_i64() || bz64 > std.i32.MAX.to_i64()
+            {
+                return .Err("resolve_surface coords out of i32 range")
+            }
+            let bx = bx64.to_i32()
+            let bz = bz64.to_i32()
+            let .Some(dim) = managed_resolve(srv, world.trim()) else {
+                queue_plugin_surface_resolved(mut srv, world.trim(), ticket_id, bx.to_f64(), 0.0, bz.to_f64(), 0.0, 0i64, "dim_unloaded")
+                return .Err("dim_unloaded")
+            }
+            let world_key = xb_api.own_str(managed_key(srv, dim))
+            let wb = wb_for_dim(srv, dim)
+            let half = wb.current_size(srv.tick) * 0.5
+            let tx = bx.to_f64() + 0.5
+            let tz = bz.to_f64() + 0.5
+            let dx = if tx >= wb.center_x { tx - wb.center_x } else { wb.center_x - tx }
+            let dz = if tz >= wb.center_z { tz - wb.center_z } else { wb.center_z - tz }
+            if dx > half || dz > half {
+                queue_plugin_surface_resolved(mut srv, world_key, ticket_id, tx, 0.0, tz, half, -1i64, "outside_border")
+                return .Err("outside_border")
+            }
+            match resolve_surface_target_fs(mut srv, dim, tx, tz) {
+                .Some((rx, ry, rz)) => {
+                    queue_plugin_surface_resolved(mut srv, world_key, ticket_id, rx, ry, rz, half, 1i64, "ok")
+                    .Ok("$rx,$ry,$rz,border=$half")
+                },
+                .None => {
+                    queue_plugin_surface_resolved(mut srv, world_key, ticket_id, tx, 0.0, tz, half, 0i64, "no_surface")
+                    .Err("no_surface")
+                },
+            }
+        },
+        "cleanup_trap" => {
+            let .Some((ticket_id, arg)) = split_ticket_and_arg(label) else {
+                return .Err("invalid cleanup_trap label; expected ticket_id|root_eid,expected_dim")
+            }
+            let parts = arg.split(",")
+            if parts.len() != 2u64 {
+                return .Err("invalid cleanup_trap args")
+            }
+            let eid64 = std.num.parse_u64(parts[0].trim()) catch {
+                _ => return .Err("invalid cleanup_trap root_eid"),
+            }
+            let dim64 = std.num.parse_u64(parts[1].trim()) catch {
+                _ => return .Err("invalid cleanup_trap expected_dim"),
+            }
+            if eid64 == 0u64 || eid64 > std.u32.MAX.to_u64() || dim64 > 255u64 {
+                return .Err("cleanup_trap args out of range")
+            }
+            let root_eid = eid64.to_u32()
+            let expected_dim = dim64.to_u8()
+            let .Some(dim) = managed_resolve(srv, world.trim()) else {
+                queue_plugin_trap_lineage_cleaned(mut srv, world.trim(), ticket_id, root_eid, 0u64, "dim_unloaded")
+                return .Err("dim_unloaded")
+            }
+            let world_key = xb_api.own_str(managed_key(srv, dim))
+            let actual_dim = ml_dim_code(dim)
+            if actual_dim != expected_dim {
+                queue_plugin_trap_lineage_cleaned(mut srv, world_key, ticket_id, root_eid, 0u64, "scope_mismatch")
+                return .Err("scope_mismatch")
+            }
+            let removed = special_cleanup_trap_lineage(mut srv, root_eid, expected_dim)
+            let status = if removed > 0u64 {
+                "ok"
+            } else if srv.stage6.trap_world.lookup(root_eid) is .Some(rec_dim) && rec_dim != expected_dim {
+                "scope_mismatch"
+            } else {
+                "not_found"
+            }
+            queue_plugin_trap_lineage_cleaned(mut srv, world_key, ticket_id, root_eid, removed, status)
+            if removed > 0u64 {
+                .Ok("removed=$removed")
+            } else {
+                .Err(status)
+            }
+        },
+        _ => .Err("unsupported traps lane op"),
+    }
+}
+
+priv fn we_validate_ok_payload(
+    payload: str,
+    allow_empty: bool,
+    empty_err: str,
+) -> Result<(), str> {
+    if payload.len() > WORLD_EDIT_MAX_RESULT_BYTES {
+        return .Err("result exceeds limit")
+    }
+    if pai_has_nul(payload) {
+        return .Err("invalid result payload")
+    }
+    if !allow_empty && payload.is_empty() {
+        return .Err(empty_err.clone())
+    }
+    .Ok(())
+}
+
+/// Returns an owned copy of the target world name carried by `op`.
+pub fn we_op_world(op: xb_api.WorldEditOp) -> str {
+    match op {
+        .Fill { world, .. } => world.clone(),
+        .Batch { world, .. } => world.clone(),
+        .Snapshot { world, .. } => world.clone(),
+        .Restore { world, .. } => world.clone(),
+        .Import { world, .. } => world.clone(),
+        .Bake { world, .. } => world.clone(),
+        .Stamp { world, .. } => world.clone(),
+        .PluginFile { .. } => "",
+        .LevelFiles { world, .. } => world.clone(),
+        .RollContainerLoot { world, .. } => world.clone(),
+        .RollPlayerLoot { .. } => "",
+        .SweepEntities { world, .. } => world.clone(),
+        .DustParticle { world, .. } => world.clone(),
+        .ShelfRead { world, .. } => world.clone(),
+        .ShelfWrite { world, .. } => world.clone(),
+    }
+}
+
+priv fn we_op_cost_estimate(op: xb_api.WorldEditOp) -> u64 {
+    match op {
+        .Fill { x1, y1, z1, x2, y2, z2, .. } => {
+            let sx = we_max_i32(x1, x2).to_i64() - we_min_i32(x1, x2).to_i64() + 1i64
+            let sy = we_max_i32(y1, y2).to_i64() - we_min_i32(y1, y2).to_i64() + 1i64
+            let sz = we_max_i32(z1, z2).to_i64() - we_min_i32(z1, z2).to_i64() + 1i64
+            we_area_saturating(sx, sy, sz, WORLD_EDIT_MAX_FLUSH_BLOCKS.to_i64()).to_u64()
+        },
+        .Batch { blocks, .. } => blocks.len(),
+        .Snapshot { x1, y1, z1, x2, y2, z2, .. } => {
+            let sx = we_max_i32(x1, x2).to_i64() - we_min_i32(x1, x2).to_i64() + 1i64
+            let sy = we_max_i32(y1, y2).to_i64() - we_min_i32(y1, y2).to_i64() + 1i64
+            let sz = we_max_i32(z1, z2).to_i64() - we_min_i32(z1, z2).to_i64() + 1i64
+            we_area_saturating(sx, sy, sz, WORLD_EDIT_MAX_FLUSH_BLOCKS.to_i64()).to_u64()
+        },
+        .Restore { .. } => 1u64,
+        .Import { .. } => 1u64,
+        .Bake { .. } => 1u64,
+        .Stamp { .. } => 1u64,
+        .PluginFile { value, .. } => we_saturating_add(WE_COST_PLUGIN_FILE_BASE, value.len()),
+        .LevelFiles { .. } => WE_COST_LEVEL_FILES,
+        .RollContainerLoot { .. } => WE_COST_ROLL_CONTAINER_LOOT,
+        .RollPlayerLoot { rolls, .. } => {
+            let r = if rolls == 0u32 {
+                1u64
+            } else if rolls > WORLD_EDIT_MAX_PLAYER_LOOT_ROLLS {
+                WORLD_EDIT_MAX_PLAYER_LOOT_ROLLS.to_u64()
+            } else {
+                rolls.to_u64()
+            }
+            r * WE_COST_ROLL_PLAYER_LOOT_PER_ROLL
+        },
+        .SweepEntities { .. } => WE_COST_SWEEP_ENTITIES,
+        .DustParticle { count, .. } => {
+            if count <= 0 {
+                1u64
+            } else if count > WORLD_EDIT_MAX_DUST_COUNT {
+                WORLD_EDIT_MAX_DUST_COUNT.to_u64()
+            } else {
+                count.to_u64()
+            }
+        },
+        .ShelfRead { .. } | .ShelfWrite { .. } => WE_COST_SHELF_OP,
+    }
+}
+
+priv fn we_validate_entity_kind_id(raw: str) -> Result<str, str> {
+    if pai_has_nul(raw) {
+        return .Err("entity kind contains NUL byte")
+    }
+    let clean = raw.trim()
+    if clean.is_empty() {
+        return .Err("empty entity kind")
+    }
+    let colon_opt = we_find_byte(clean, 58u8, 0u64)
+    let (ns, path) = match colon_opt {
+        .Some(idx) => {
+            if we_find_byte(clean, 58u8, idx + 1u64).is_some() {
+                return .Err("invalid entity kind '$clean'")
+            }
+            (clean[0u64..idx].clone(), clean[(idx + 1u64)..clean.len()].clone())
+        },
+        .None => ("minecraft", clean.clone()),
+    }
+    if ns.is_empty() || path.is_empty() {
+        return .Err("invalid entity kind '$clean'")
+    }
+    for i in 0u64..ns.len() {
+        if !we_is_ns_char(ns.byte(i)) {
+            return .Err("invalid entity kind namespace '$clean'")
+        }
+    }
+    for i in 0u64..path.len() {
+        if !we_is_path_char(path.byte(i)) {
+            return .Err("invalid entity kind path '$clean'")
+        }
+    }
+    .Ok(xb_api.own_str("$ns:$path"))
+}
+
+priv fn we_exec_sweep_entities(
+    mut srv: ServerState,
+    world: str,
+    min_x: f64,
+    min_y: f64,
+    min_z: f64,
+    max_x: f64,
+    max_y: f64,
+    max_z: f64,
+    kinds: [str],
+) -> Result<u64, str> needs { xb_net.NetTransport } {
+    let dim = we_resolve_dim(srv, world)?
+    if !std.f64.is_finite(min_x) || !std.f64.is_finite(min_y) || !std.f64.is_finite(min_z)
+        || !std.f64.is_finite(max_x) || !std.f64.is_finite(max_y) || !std.f64.is_finite(max_z)
+    {
+        return .Err("sweep bounds must be finite")
+    }
+    let lo_x = if min_x <= max_x { min_x } else { max_x }
+    let hi_x = if min_x <= max_x { max_x } else { min_x }
+    let lo_y = if min_y <= max_y { min_y } else { max_y }
+    let hi_y = if min_y <= max_y { max_y } else { min_y }
+    let lo_z = if min_z <= max_z { min_z } else { max_z }
+    let hi_z = if min_z <= max_z { max_z } else { min_z }
+    let world_lim = MAX_WORLD_COORD.to_f64()
+    if lo_x < -world_lim || hi_x > world_lim || lo_z < -world_lim || hi_z > world_lim {
+        return .Err("sweep horizontal bounds out of world limits")
+    }
+    if lo_y < -WORLD_EDIT_MAX_SWEEP_Y_ABS || hi_y > WORLD_EDIT_MAX_SWEEP_Y_ABS {
+        return .Err("sweep vertical bounds out of range")
+    }
+    let min_cx = xb_math.floor_f64(lo_x) >> 4
+    let max_cx = xb_math.floor_f64(hi_x) >> 4
+    let min_cz = xb_math.floor_f64(lo_z) >> 4
+    let max_cz = xb_math.floor_f64(hi_z) >> 4
+    let chunk_dx = max_cx.to_i64() - min_cx.to_i64() + 1i64
+    let chunk_dz = max_cz.to_i64() - min_cz.to_i64() + 1i64
+    if chunk_dx <= 0i64 || chunk_dz <= 0i64
+        || chunk_dx > MAX_WORLD_SNAPSHOT_CHUNKS
+        || chunk_dz > MAX_WORLD_SNAPSHOT_CHUNKS
+        || chunk_dx * chunk_dz > MAX_WORLD_SNAPSHOT_CHUNKS
+    {
+        return .Err("sweep chunk footprint exceeds limit $MAX_WORLD_SNAPSHOT_CHUNKS")
+    }
+    if kinds.len() > WORLD_EDIT_MAX_SWEEP_KINDS {
+        return .Err("sweep kinds count exceeds limit $WORLD_EDIT_MAX_SWEEP_KINDS")
+    }
+    let norm_kinds: Vec<str> = Vec.with_capacity(kinds.len())
+    for i in 0u64..kinds.len() {
+        norm_kinds.push(we_validate_entity_kind_id(kinds[i])?)
+    }
+    let target_code = s8_dim_to_u8(dim)
+    let need_swap = srv.active_dim != target_code
+    let resume = if need_swap { dim_suspend(mut srv) } else { 0u8 }
+    let entered = if need_swap { dim_enter(mut srv, dim) } else { false }
+    if need_swap && target_code != 0u8 && !entered {
+        dim_resume(mut srv, resume)
+        return .Err("failed to enter world '${world.trim()}'")
+    }
+    let sbx = WsSweepBox {
+        min_x: lo_x,
+        min_y: lo_y,
+        min_z: lo_z,
+        max_x: hi_x,
+        max_y: hi_y,
+        max_z: hi_z,
+        min_cx,
+        max_cx,
+        min_cz,
+        max_cz,
+        exclusive_max: false,
+    }
+    let removed = ws_sweep_box_entities(mut srv, target_code, sbx, norm_kinds.view_of())
+    if need_swap {
+        if entered {
+            dim_leave(mut srv)
+        }
+        dim_resume(mut srv, resume)
+    }
+    .Ok(removed)
+}
+
+priv fn we_exec_dust_particle(
+    mut srv: ServerState,
+    world: str,
+    x: f64,
+    y: f64,
+    z: f64,
+    offset_x: f32,
+    offset_y: f32,
+    offset_z: f32,
+    speed: f32,
+    count: i32,
+    color: i32,
+    scale: f32,
+    long_distance: bool,
+) -> Result<u64, str> needs { xb_net.NetTransport } {
+    let dim = we_resolve_dim(srv, world)?
+    if !std.f64.is_finite(x) || !std.f64.is_finite(y) || !std.f64.is_finite(z) {
+        return .Err("dust particle position must be finite")
+    }
+    let world_lim = MAX_WORLD_COORD.to_f64()
+    if x < -world_lim || x > world_lim || z < -world_lim || z > world_lim {
+        return .Err("dust particle horizontal position out of world limits")
+    }
+    if y < -WORLD_EDIT_MAX_SWEEP_Y_ABS || y > WORLD_EDIT_MAX_SWEEP_Y_ABS {
+        return .Err("dust particle vertical position out of range")
+    }
+    if !std.f32.is_finite(offset_x) || !std.f32.is_finite(offset_y) || !std.f32.is_finite(offset_z)
+        || offset_x < 0.0f32 || offset_y < 0.0f32 || offset_z < 0.0f32
+        || offset_x > WORLD_EDIT_MAX_DUST_OFFSET
+        || offset_y > WORLD_EDIT_MAX_DUST_OFFSET
+        || offset_z > WORLD_EDIT_MAX_DUST_OFFSET
+    {
+        return .Err("dust particle offset out of range")
+    }
+    if !std.f32.is_finite(speed) || speed < 0.0f32 || speed > WORLD_EDIT_MAX_DUST_SPEED {
+        return .Err("dust particle speed out of range")
+    }
+    if count < 1 || count > WORLD_EDIT_MAX_DUST_COUNT {
+        return .Err("dust particle count must be in 1..$WORLD_EDIT_MAX_DUST_COUNT")
+    }
+    if !std.f32.is_finite(scale) || scale < WORLD_EDIT_MIN_DUST_SCALE || scale > WORLD_EDIT_MAX_DUST_SCALE {
+        return .Err("dust particle scale must be in $WORLD_EDIT_MIN_DUST_SCALE..$WORLD_EDIT_MAX_DUST_SCALE")
+    }
+    if srv.play_conns.is_empty() {
+        return .Ok(0u64)
+    }
+    let target_code = s8_dim_to_u8(dim)
+    let options = xb_proto.ParticleOptionsWire {
+        particle_type: xb_proto.PARTICLE_DUST,
+        data: .Dust { color, scale },
+    }
+    srv.writer.clear()
+    options.encode(mut srv.writer)
+    srv.writer.write_bool(long_distance)
+    srv.writer.write_bool(false)
+    srv.writer.write_f64_be(x)
+    srv.writer.write_f64_be(y)
+    srv.writer.write_f64_be(z)
+    srv.writer.write_f32_be(offset_x)
+    srv.writer.write_f32_be(offset_y)
+    srv.writer.write_f32_be(offset_z)
+    srv.writer.write_f32_be(speed)
+    srv.writer.write_f32_be(speed)
+    srv.writer.write_f32_be(speed)
+    srv.writer.write_varint(count)
+    srv.writer.write_varint(0)
+    let targets = snapshot_play_conns(srv)
+    let buf = std.mem.replace(mut srv.tx_buf, std.bytes.Bytes.new())
+    buf.clear()
+    xb_compat.encode_varint(PLAY_CB_LEVEL_PARTICLES.cast_unsigned(), mut buf)
+    buf.push_bytes(srv.writer.view_of())
+    let range: f64 = if long_distance { 512.0 } else { 32.0 }
+    let max_d2 = range * range
+    let sent: u64 = 0u64
+    for i in 0u64..targets.len() {
+        let cid = targets[i]
+        let hears = match srv.sessions.get_view(cid) {
+            .Some(ps) => {
+                let pdim = s8_dim_to_u8(stage10_player_dim(srv.stage10, cid))
+                let ccx = xb_math.floor_f64(ps.x).to_f64() + 0.5
+                let ccy = xb_math.floor_f64(ps.y).to_f64() + 0.5
+                let ccz = xb_math.floor_f64(ps.z).to_f64() + 0.5
+                let ddx = ccx - x
+                let ddy = ccy - y
+                let ddz = ccz - z
+                pdim == target_code && ddx * ddx + ddy * ddy + ddz * ddz < max_d2
+            },
+            .None => false,
+        }
+        if hears {
+            let _ = send_raw_packet(mut srv, xb_net.ConnId { raw: cid }, buf.view_of())
+            sent += 1u64
+        }
+    }
+    srv.tx_buf = move buf
+    .Ok(sent)
+}
+
+priv fn we_sanitize_reason(reason: str) -> str {
+    let limit = if reason.len() < 160u64 { reason.len() } else { 160u64 }
+    let out = std.bytes.Bytes.with_capacity(limit)
+    for i in 0..limit {
+        let b = reason.byte(i)
+        if b == 10u8 || b == 13u8 {
+            out.push_byte(32u8)
+        } else if b >= 32u8 && b != 127u8 {
+            out.push_byte(b)
+        }
+    }
+    let clean = out.into_str_lossy().trim()
+    if clean.is_empty() { "failed" } else { clean }
+}
+
+priv fn we_report_result_str(
+    mut srv: ServerState,
+    owner: str,
+    world: str,
+    val: str,
+) {
+    let world_key = world.trim()
+    // Never pass an empty owner to set_runtime_input (empty broadcasts to all plugins).
+    if !owner.is_empty() && !world_key.is_empty() {
+        srv.hot_plugins.set_runtime_input(owner, "host.edit.$world_key.result", val)
+    }
+}
+
+priv fn we_track_receipt_key(mut we: WorldEdits, owner: str, key: str) -> Vec<str> {
+    let evicted: Vec<str> = []
+    let ring = match we.receipt_keys.remove(owner) {
+        .Some(r) => move r,
+        .None => std.VecDeque.new(),
+    }
+    if !ring.is_empty() {
+        let n = ring.len()
+        for _ in 0u64..n {
+            let .Some(existing) = ring.pop_front() else { break }
+            if existing != key {
+                ring.push_back(move existing)
+            }
+        }
+    }
+    ring.push_back(xb_api.own_str(key))
+    while ring.len() > WORLD_EDIT_MAX_RECEIPTS_PER_OWNER {
+        let .Some(old) = ring.pop_front() else { break }
+        if old != key {
+            evicted.push(move old)
+        }
+    }
+    we.receipt_keys.insert(xb_api.own_str(owner), move ring)
+    evicted
+}
+
+priv fn we_publish_receipt(
+    mut srv: ServerState,
+    owner: str,
+    key: str,
+    val: str,
+) {
+    // Never pass an empty/unsafe/unloaded owner to set_runtime_input.
+    if owner.is_empty()
+        || !xb_plugins.is_safe_plugin_name(owner)
+        || key.is_empty()
+        || !srv.hot_plugins.runtime_owner_loaded(owner)
+    {
+        return
+    }
+    let evicted = we_track_receipt_key(mut srv.world_edits, owner, key)
+    for i in 0u64..evicted.len() {
+        srv.hot_plugins.remove_runtime_input(owner, evicted[i])
+    }
+    srv.hot_plugins.set_runtime_input(owner, key, val)
+}
+
+priv fn we_clear_owner_receipts(mut srv: ServerState, owner: str, is_loaded: bool) {
+    let .Some(ring) = srv.world_edits.receipt_keys.remove(owner) else { return }
+    if !is_loaded {
+        return
+    }
+    let to_remove: Vec<str> = []
+    while ring.pop_front() is .Some(old_key) {
+        to_remove.push(move old_key)
+    }
+    for i in 0u64..to_remove.len() {
+        srv.hot_plugins.remove_runtime_input(owner, to_remove[i])
+    }
+}
+
+priv fn we_current_epoch(srv: ServerState, owner: str) -> u64 {
+    match srv.world_edits.op_owners.get_view(owner) {
+        .Some(st) => st.epoch,
+        .None => 0u64,
+    }
+}
+
+priv fn we_reconcile_owner_with_rev(
+    mut srv: ServerState,
+    owner: str,
+    rev_opt: Option<u64>,
+) -> u64 {
+    let is_loaded = rev_opt.is_some()
+    let cur_rev = rev_opt ?? 0u64
+    let cur_tj_epoch = tj_current_epoch(srv, owner)
+    if !is_loaded {
+        let _ = srv.world_edits.op_owners.remove(owner)
+        let _ = release_all_owner_stage_tickets(mut srv, owner)
+        we_clear_owner_receipts(mut srv, owner, false)
+        return 0u64
+    }
+    let need_bump = true
+    let existing_epoch: u64 = 0u64
+    let update_tj_only = false
+    if srv.world_edits.op_owners.get_view(owner) is .Some(st) {
+        existing_epoch = st.epoch
+        let tj_reset = if st.observed_tj_epoch == 0u64 {
+            cur_tj_epoch >= 2u64
+        } else {
+            cur_tj_epoch != st.observed_tj_epoch
+        }
+        if st.observed_loaded && st.observed_rev == cur_rev && !tj_reset {
+            need_bump = false
+            if st.observed_tj_epoch != cur_tj_epoch {
+                update_tj_only = true
+            }
+        }
+    }
+    if update_tj_only {
+        srv.world_edits.op_owners.insert(xb_api.own_str(owner), WeOwnerState {
+            epoch: existing_epoch,
+            observed_loaded: true,
+            observed_rev: cur_rev,
+            observed_tj_epoch: cur_tj_epoch,
+        })
+        return existing_epoch
+    }
+    if !need_bump {
+        return existing_epoch
+    }
+    let epoch = srv.world_edits.next_owner_epoch
+    srv.world_edits.next_owner_epoch += 1u64
+    srv.world_edits.op_owners.insert(xb_api.own_str(owner), WeOwnerState {
+        epoch,
+        observed_loaded: true,
+        observed_rev: cur_rev,
+        observed_tj_epoch: cur_tj_epoch,
+    })
+    we_clear_owner_receipts(mut srv, owner, true)
+    epoch
+}
+
+priv fn we_reconcile_owner(mut srv: ServerState, owner: str) -> u64 {
+    we_reconcile_owner_with_rev(mut srv, owner, tj_lookup_plugin_rev(srv, owner))
+}
+
+priv fn we_reconcile_all_owners(mut srv: ServerState) {
+    if srv.world_edits.op_owners.is_empty() && srv.world_edits.receipt_keys.is_empty() {
+        return
+    }
+    let loaded_revs: Map<str, u64> = Map.new()
+    if !srv.hot_plugins.is_empty() {
+        let summaries = srv.hot_plugins.list_summaries()
+        for i in 0u64..summaries.len() {
+            loaded_revs.insert(xb_api.own_str(summaries[i].name), summaries[i].revision)
+        }
+    }
+    let seen: Set<str> = Set.new()
+    let owners: Vec<str> = []
+    let op_keys = srv.world_edits.op_owners.keys_view()
+    for i in 0u64..op_keys.len() {
+        if seen.insert(xb_api.own_str(op_keys[i])) {
+            owners.push(xb_api.own_str(op_keys[i]))
+        }
+    }
+    let rk_keys = srv.world_edits.receipt_keys.keys_view()
+    for i in 0u64..rk_keys.len() {
+        if seen.insert(xb_api.own_str(rk_keys[i])) {
+            owners.push(xb_api.own_str(rk_keys[i]))
+        }
+    }
+    for i in 0u64..owners.len() {
+        let owner = owners[i]
+        let rev_opt = loaded_revs.lookup(owner)
+        let _ = we_reconcile_owner_with_rev(mut srv, owner, rev_opt)
+    }
+}
+
+priv fn we_resolve_dim(srv: ServerState, world: str) -> Result<xb_survival.SurvivalDim, str> {
+    let w = world.trim()
+    if w.is_empty() {
+        return .Err("empty world name")
+    }
+    match managed_resolve(srv, w) {
+        .Some(dim) => .Ok(dim),
+        .None => .Err("unknown world '$w'"),
+    }
+}
+
+priv fn we_exec_fill(
+    mut srv: ServerState,
+    world: str,
+    x1: i32,
+    y1: i32,
+    z1: i32,
+    x2: i32,
+    y2: i32,
+    z2: i32,
+    block: str,
+) -> Result<u64, str> needs { std.sys.Fs, xb_net.NetTransport } {
+    let dim = we_resolve_dim(srv, world)?
+    let target_code = s8_dim_to_u8(dim)
+    let need_swap = srv.active_dim != target_code
+    let resume = if need_swap { dim_suspend(mut srv) } else { 0u8 }
+    let entered = if need_swap { dim_enter(mut srv, dim) } else { false }
+    if need_swap && target_code != 0u8 && !entered {
+        dim_resume(mut srv, resume)
+        return .Err("failed to enter world '${world.trim()}'")
+    }
+    let res = we_apply_fill(mut srv, dim, x1, y1, z1, x2, y2, z2, block)
+    if need_swap {
+        if entered {
+            dim_leave(mut srv)
+        }
+        dim_resume(mut srv, resume)
+    }
+    res
+}
+
+priv fn we_exec_batch(
+    mut srv: ServerState,
+    world: str,
+    blocks: [xb_api.WorldEditBlock],
+) -> Result<u64, str> needs { std.sys.Fs, xb_net.NetTransport } {
+    let dim = we_resolve_dim(srv, world)?
+    let target_code = s8_dim_to_u8(dim)
+    let need_swap = srv.active_dim != target_code
+    let resume = if need_swap { dim_suspend(mut srv) } else { 0u8 }
+    let entered = if need_swap { dim_enter(mut srv, dim) } else { false }
+    if need_swap && target_code != 0u8 && !entered {
+        dim_resume(mut srv, resume)
+        return .Err("failed to enter world '${world.trim()}'")
+    }
+    let res = we_apply_batch(mut srv, dim, blocks)
+    if need_swap {
+        if entered {
+            dim_leave(mut srv)
+        }
+        dim_resume(mut srv, resume)
+    }
+    res
+}
+
+priv fn we_exec_op(
+    mut srv: ServerState,
+    owner: str,
+    op: xb_api.WorldEditOp,
+) -> Result<u64, str> needs { std.sys.Fs, xb_net.NetTransport } {
+    if op is .Snapshot { .. } || op is .Restore { .. } {
+        let w = we_op_world(op)
+        let _ = we_resolve_dim(srv, w)?
+        let resume = dim_suspend(mut srv)
+        let res = world_snapshot(mut srv, owner, op)
+        dim_resume(mut srv, resume)
+        return res
+    }
+    match op {
+        .Fill { world, x1, y1, z1, x2, y2, z2, block } => {
+            we_exec_fill(mut srv, world, x1, y1, z1, x2, y2, z2, block)
+        },
+        .Batch { world, blocks } => {
+            we_exec_batch(mut srv, world, blocks.view_of())
+        },
+        .Import { world, relative_path } => {
+            let _ = we_resolve_dim(srv, world)?
+            let resume = dim_suspend(mut srv)
+            let res = world_import(mut srv, owner, world, relative_path)
+            dim_resume(mut srv, resume)
+            res
+        },
+        .Snapshot { .. }
+        | .Restore { .. }
+        | .Bake { .. }
+        | .Stamp { .. }
+        | .PluginFile { .. }
+        | .LevelFiles { .. }
+        | .RollContainerLoot { .. }
+        | .RollPlayerLoot { .. }
+        | .SweepEntities { .. }
+        | .DustParticle { .. }
+        | .ShelfRead { .. }
+        | .ShelfWrite { .. } => .Err("unreachable"),
+    }
+}
+
+priv fn we_exec_owner_gated_op(
+    mut srv: ServerState,
+    owner: str,
+    owner_epoch: u64,
+    move op: xb_api.WorldEditOp,
+    est: u64,
+) -> u64 needs { std.sys.Fs, xb_net.NetTransport } {
+    let cur_epoch = we_current_epoch(srv, owner)
+    let owner_loaded = !owner.is_empty()
+        && xb_plugins.is_safe_plugin_name(owner)
+        && srv.hot_plugins.runtime_owner_loaded(owner)
+    if !owner_loaded || cur_epoch == 0u64 || owner_epoch != cur_epoch {
+        let safe_owner = we_sanitize_reason(owner)
+        srv.world_edits.failed_ops += 1u64
+        srv.log_line("[world-edit] dropped stale op for owner=$safe_owner")
+        if owner_loaded {
+            match op {
+                .PluginFile { request, .. } => {
+                    we_publish_receipt(mut srv, owner, "host.file.$request.result", "error:stale")
+                },
+                .LevelFiles { request, .. } => {
+                    we_publish_receipt(mut srv, owner, "host.level.$request.result", "error:stale")
+                },
+                .RollPlayerLoot { request, .. } => {
+                    we_publish_receipt(mut srv, owner, "host.loot.$request.result", "error:stale")
+                },
+                .RollContainerLoot { world, .. } => {
+                    we_report_result_str(mut srv, owner, world, "error:stale")
+                },
+                .SweepEntities { world, .. } => {
+                    we_report_result_str(mut srv, owner, world, "error:stale")
+                },
+                .DustParticle { world, .. } => {
+                    we_report_result_str(mut srv, owner, world, "error:stale")
+                },
+                .ShelfRead { request, .. } => {
+                    we_publish_receipt(mut srv, owner, "host.shelf.$request", "error:stale")
+                },
+                .ShelfWrite { request, .. } => {
+                    we_publish_receipt(mut srv, owner, "host.shelf.$request", "error:stale")
+                },
+                _ => {},
+            }
+        }
+        return 1u64
+    }
+    match op {
+        .PluginFile { request, op: file_op, path, value } => {
+            if !we_is_known_plugin_file_op(file_op) {
+                let clean = we_sanitize_reason("unsupported plugin file operation")
+                srv.world_edits.failed_ops += 1u64
+                srv.log_line("[world-edit] owner=$owner plugin_file req=$request error=$clean")
+                we_publish_receipt(mut srv, owner, "host.file.$request.result", "error:$clean")
+                return est
+            }
+            match dispatch_plugin_file_action(mut srv, owner, request, file_op, path, value) {
+                .Ok(payload) => {
+                    if we_validate_ok_payload(payload, true, "") is .Err(reason) {
+                        let clean = we_sanitize_reason(reason)
+                        srv.world_edits.failed_ops += 1u64
+                        srv.log_line("[world-edit] owner=$owner plugin_file req=$request error=$clean")
+                        we_publish_receipt(mut srv, owner, "host.file.$request.result", "error:$clean")
+                        return est
+                    }
+                    let actual = we_saturating_add(WE_COST_PLUGIN_FILE_BASE, payload.len())
+                    srv.world_edits.completed_ops += 1u64
+                    we_publish_receipt(mut srv, owner, "host.file.$request.result", "ok:$payload")
+                    if actual > est { actual } else { est }
+                },
+                .Err(reason) => {
+                    let clean = we_sanitize_reason(reason)
+                    srv.world_edits.failed_ops += 1u64
+                    srv.log_line("[world-edit] owner=$owner plugin_file req=$request error=$clean")
+                    we_publish_receipt(mut srv, owner, "host.file.$request.result", "error:$clean")
+                    est
+                },
+            }
+        },
+        .LevelFiles { request, op: level_op, world, label } => {
+            if !we_is_known_level_files_op(level_op) {
+                let clean = we_sanitize_reason("unsupported level_files op")
+                srv.world_edits.failed_ops += 1u64
+                srv.log_line("[world-edit] owner=$owner level_files req=$request world=$world error=$clean")
+                we_publish_receipt(mut srv, owner, "host.level.$request.result", "error:$clean")
+                return est
+            }
+            if (level_op == "save" || level_op == "restore" || level_op == "reset")
+                && world.trim().is_empty()
+            {
+                let clean = we_sanitize_reason("empty world name")
+                srv.world_edits.failed_ops += 1u64
+                srv.log_line("[world-edit] owner=$owner level_files req=$request error=$clean")
+                we_publish_receipt(mut srv, owner, "host.level.$request.result", "error:$clean")
+                return est
+            }
+            let action_res = if we_is_traps_lane_op(level_op) {
+                dispatch_traps_lane_action(mut srv, owner, level_op, world, label)
+            } else {
+                dispatch_level_files_action(mut srv, owner, request, level_op, world, label)
+            }
+            match action_res {
+                .Ok(payload) => {
+                    let allow_empty = level_op == "list"
+                    if we_validate_ok_payload(payload, allow_empty, "empty level files result") is .Err(reason) {
+                        let clean = we_sanitize_reason(reason)
+                        srv.world_edits.failed_ops += 1u64
+                        srv.log_line("[world-edit] owner=$owner level_files req=$request world=$world error=$clean")
+                        we_publish_receipt(mut srv, owner, "host.level.$request.result", "error:$clean")
+                        return est
+                    }
+                    srv.world_edits.completed_ops += 1u64
+                    we_publish_receipt(mut srv, owner, "host.level.$request.result", "ok:$payload")
+                    est
+                },
+                .Err(reason) => {
+                    let clean = we_sanitize_reason(reason)
+                    srv.world_edits.failed_ops += 1u64
+                    srv.log_line("[world-edit] owner=$owner level_files req=$request world=$world error=$clean")
+                    we_publish_receipt(mut srv, owner, "host.level.$request.result", "error:$clean")
+                    est
+                },
+            }
+        },
+        .RollContainerLoot { world, x, y, z, table, title } => {
+            let res: Result<u64, str> = match we_resolve_dim(srv, world) {
+                .Err(reason) => .Err(reason),
+                .Ok(_) => {
+                    if table.trim().is_empty() {
+                        .Err("empty loot table")
+                    } else {
+                        dispatch_roll_container_loot_action(mut srv, owner, world, x, y, z, table, title)
+                    }
+                },
+            }
+            match res {
+                .Ok(n) => {
+                    srv.world_edits.completed_ops += 1u64
+                    we_report_result_str(mut srv, owner, world, "ok:$n")
+                    if n > est { n } else { est }
+                },
+                .Err(reason) => {
+                    let clean = we_sanitize_reason(reason)
+                    srv.world_edits.failed_ops += 1u64
+                    srv.log_line("[world-edit] owner=$owner roll_container_loot world=$world error=$clean")
+                    we_report_result_str(mut srv, owner, world, "error:$clean")
+                    est
+                },
+            }
+        },
+        .RollPlayerLoot { request, target, table, rolls } => {
+            let res: Result<u64, str> = if target == 0u64 {
+                .Err("invalid target player")
+            } else if table.trim().is_empty() {
+                .Err("empty loot table")
+            } else if rolls < 1u32 || rolls > WORLD_EDIT_MAX_PLAYER_LOOT_ROLLS {
+                .Err("rolls must be in 1..$WORLD_EDIT_MAX_PLAYER_LOOT_ROLLS")
+            } else {
+                dispatch_roll_player_loot_action(mut srv, owner, request, target, table, rolls)
+            }
+            match res {
+                .Ok(n) => {
+                    srv.world_edits.completed_ops += 1u64
+                    we_publish_receipt(mut srv, owner, "host.loot.$request.result", "ok:$n")
+                    if n > est { n } else { est }
+                },
+                .Err(reason) => {
+                    let clean = we_sanitize_reason(reason)
+                    srv.world_edits.failed_ops += 1u64
+                    srv.log_line("[world-edit] owner=$owner roll_player_loot req=$request target=$target error=$clean")
+                    we_publish_receipt(mut srv, owner, "host.loot.$request.result", "error:$clean")
+                    est
+                },
+            }
+        },
+        .SweepEntities { world, min_x, min_y, min_z, max_x, max_y, max_z, kinds } => {
+            match we_exec_sweep_entities(mut srv, world, min_x, min_y, min_z, max_x, max_y, max_z, kinds.view_of()) {
+                .Ok(removed) => {
+                    srv.world_edits.completed_ops += 1u64
+                    we_report_result_str(mut srv, owner, world, "ok:$removed")
+                    if removed > est { removed } else { est }
+                },
+                .Err(reason) => {
+                    let clean = we_sanitize_reason(reason)
+                    srv.world_edits.failed_ops += 1u64
+                    srv.log_line("[world-edit] owner=$owner sweep_entities world=$world error=$clean")
+                    we_report_result_str(mut srv, owner, world, "error:$clean")
+                    est
+                },
+            }
+        },
+        .DustParticle {
+            world,
+            x,
+            y,
+            z,
+            offset_x,
+            offset_y,
+            offset_z,
+            speed,
+            count,
+            color,
+            scale,
+            long_distance,
+        } => {
+            match we_exec_dust_particle(
+                mut srv,
+                world,
+                x,
+                y,
+                z,
+                offset_x,
+                offset_y,
+                offset_z,
+                speed,
+                count,
+                color,
+                scale,
+                long_distance,
+            ) {
+                .Ok(sent) => {
+                    srv.world_edits.completed_ops += 1u64
+                    we_report_result_str(mut srv, owner, world, "ok:$sent")
+                    if sent > est { sent } else { est }
+                },
+                .Err(reason) => {
+                    let clean = we_sanitize_reason(reason)
+                    srv.world_edits.failed_ops += 1u64
+                    srv.log_line("[world-edit] owner=$owner dust_particle world=$world error=$clean")
+                    we_report_result_str(mut srv, owner, world, "error:$clean")
+                    est
+                },
+            }
+        },
+        .ShelfRead { world, x, y, z, request } => {
+            match shelf_read_op(mut srv, world, x, y, z) {
+                .Ok(payload) => {
+                    if we_validate_ok_payload(payload, true, "") is .Err(reason) {
+                        let clean = we_sanitize_reason(reason)
+                        srv.world_edits.failed_ops += 1u64
+                        srv.log_line("[world-edit] owner=$owner shelf_read req=$request world=$world error=$clean")
+                        we_publish_receipt(mut srv, owner, "host.shelf.$request", "error:$clean")
+                        return est
+                    }
+                    srv.world_edits.completed_ops += 1u64
+                    we_publish_receipt(mut srv, owner, "host.shelf.$request", payload)
+                    est
+                },
+                .Err(reason) => {
+                    let clean = we_sanitize_reason(reason)
+                    srv.world_edits.failed_ops += 1u64
+                    if clean != "block is not a chiseled bookshelf" {
+                        srv.log_line("[world-edit] owner=$owner shelf_read req=$request world=$world error=$clean")
+                    }
+                    we_publish_receipt(mut srv, owner, "host.shelf.$request", "error:$clean")
+                    est
+                },
+            }
+        },
+        .ShelfWrite { world, x, y, z, request, slot, stack } => {
+            match shelf_write_op(mut srv, world, x, y, z, slot, stack) {
+                .Ok(payload) => {
+                    if we_validate_ok_payload(payload, true, "") is .Err(reason) {
+                        let clean = we_sanitize_reason(reason)
+                        srv.world_edits.failed_ops += 1u64
+                        srv.log_line("[world-edit] owner=$owner shelf_write req=$request world=$world error=$clean")
+                        we_publish_receipt(mut srv, owner, "host.shelf.$request", "error:$clean")
+                        return est
+                    }
+                    srv.world_edits.completed_ops += 1u64
+                    we_publish_receipt(mut srv, owner, "host.shelf.$request", payload)
+                    est
+                },
+                .Err(reason) => {
+                    let clean = we_sanitize_reason(reason)
+                    srv.world_edits.failed_ops += 1u64
+                    srv.log_line("[world-edit] owner=$owner shelf_write req=$request world=$world error=$clean")
+                    we_publish_receipt(mut srv, owner, "host.shelf.$request", "error:$clean")
+                    est
+                },
+            }
+        },
+        _ => {
+            srv.world_edits.failed_ops += 1u64
+            1u64
+        },
+    }
+}
+
+/// Enqueues a host-heap-owned copy of `op` in strict FIFO submission order.
+pub fn world_edit_queue(mut srv: ServerState, owner: str, op: xb_api.WorldEditOp) {
+    let owned_owner = xb_api.own_str(owner)
+    let owned_op = xb_api.WorldEditOp.owned(op)
+    if owned_op is .Bake { .. } || owned_op is .Stamp { .. } {
+        tj_queue_op(mut srv, owned_owner, move owned_op)
+        return
+    }
+    if we_op_is_owner_gated(owned_op) {
+        if owned_owner.is_empty()
+            || !xb_plugins.is_safe_plugin_name(owned_owner)
+            || !srv.hot_plugins.runtime_owner_loaded(owned_owner)
+        {
+            let safe_owner = we_sanitize_reason(owned_owner)
+            srv.world_edits.failed_ops += 1u64
+            srv.log_line("[world-edit] rejected op for unloaded or unsafe owner=$safe_owner")
+            return
+        }
+        let epoch = we_reconcile_owner(mut srv, owned_owner)
+        if srv.world_edits.pending.len() >= WORLD_EDIT_MAX_QUEUE {
+            srv.world_edits.dropped_ops += 1u64
+            srv.world_edits.failed_ops += 1u64
+            match owned_op {
+                .PluginFile { request, .. } => {
+                    we_publish_receipt(mut srv, owned_owner, "host.file.$request.result", "error:world edit queue full")
+                    srv.log_line("[world-edit] dropped plugin_file op for owner=$owned_owner req=$request: queue full")
+                },
+                .LevelFiles { request, world, .. } => {
+                    we_publish_receipt(mut srv, owned_owner, "host.level.$request.result", "error:world edit queue full")
+                    srv.log_line("[world-edit] dropped level_files op for owner=$owned_owner req=$request world=$world: queue full")
+                },
+                .RollPlayerLoot { request, .. } => {
+                    we_publish_receipt(mut srv, owned_owner, "host.loot.$request.result", "error:world edit queue full")
+                    srv.log_line("[world-edit] dropped roll_player_loot op for owner=$owned_owner req=$request: queue full")
+                },
+                .RollContainerLoot { world, .. } => {
+                    we_report_result_str(mut srv, owned_owner, world, "error:world edit queue full")
+                    srv.log_line("[world-edit] dropped roll_container_loot op for owner=$owned_owner world=$world: queue full")
+                },
+                .SweepEntities { world, .. } => {
+                    we_report_result_str(mut srv, owned_owner, world, "error:world edit queue full")
+                    srv.log_line("[world-edit] dropped sweep_entities op for owner=$owned_owner world=$world: queue full")
+                },
+                .DustParticle { world, .. } => {
+                    we_report_result_str(mut srv, owned_owner, world, "error:world edit queue full")
+                    srv.log_line("[world-edit] dropped dust_particle op for owner=$owned_owner world=$world: queue full")
+                },
+                .ShelfRead { request, world, .. } => {
+                    we_publish_receipt(mut srv, owned_owner, "host.shelf.$request", "error:world edit queue full")
+                    srv.log_line("[world-edit] dropped shelf_read op for owner=$owned_owner req=$request world=$world: queue full")
+                },
+                .ShelfWrite { request, world, .. } => {
+                    we_publish_receipt(mut srv, owned_owner, "host.shelf.$request", "error:world edit queue full")
+                    srv.log_line("[world-edit] dropped shelf_write op for owner=$owned_owner req=$request world=$world: queue full")
+                },
+                _ => {},
+            }
+            return
+        }
+        srv.world_edits.pending.push(PendingWorldEdit {
+            owner: move owned_owner,
+            owner_epoch: epoch,
+            op: move owned_op,
+        })
+        return
+    }
+    if srv.world_edits.pending.len() >= WORLD_EDIT_MAX_QUEUE {
+        let world = we_op_world(owned_op)
+        srv.world_edits.dropped_ops += 1u64
+        srv.world_edits.failed_ops += 1u64
+        we_report_result_str(mut srv, owned_owner, world, "error:world edit queue full")
+        srv.log_line("[world-edit] dropped op for owner=$owned_owner world=$world: queue full")
+        return
+    }
+    srv.world_edits.pending.push(PendingWorldEdit {
+        owner: move owned_owner,
+        owner_epoch: 0u64,
+        op: move owned_op,
+    })
+}
+
+/// Polls schematic template jobs (even when `pending` is empty), drains queued world edits
+/// in FIFO order with bounded per-flush work, and dispatches newly admitted bakes.
+/// Reports `host.edit.<world>.result`, `host.file.<request>.result`,
+/// `host.level.<request>.result`, `host.loot.<request>.result`,
+/// `host.bake.<world>.<id>.result`, and `host.stamp.<world>.<id>.result` to each exact owner.
+pub fn world_edit_flush(
+    mut srv: ServerState,
+) needs { std.sys.Fs, xb_net.NetTransport, xb_plugins.HotLoader } {
+    template_jobs_poll(mut srv)
+    we_reconcile_all_owners(mut srv)
+    if srv.world_edits.pending.is_empty() {
+        template_jobs_dispatch(mut srv)
+        return
+    }
+    let queue = std.mem.replace(mut srv.world_edits.pending, [])
+    let next_pending: Vec<PendingWorldEdit> = []
+    let ops_run: u64 = 0u64
+    let blocks_run: u64 = 0u64
+    let defer_rest = false
+
+    for elem in move queue {
+        if defer_rest {
+            next_pending.push(move elem)
+            continue
+        }
+        let est = we_op_cost_estimate(elem.op)
+        if ops_run > 0u64
+            && (ops_run >= WORLD_EDIT_MAX_FLUSH_OPS
+                || (est > 0u64 && (blocks_run > WORLD_EDIT_MAX_FLUSH_BLOCKS || est > WORLD_EDIT_MAX_FLUSH_BLOCKS - blocks_run)))
+        {
+            defer_rest = true
+            next_pending.push(move elem)
+            continue
+        }
+        ops_run += 1u64
+        let PendingWorldEdit { owner, owner_epoch, op } = move elem
+        if op is .Bake { .. } || op is .Stamp { .. } {
+            blocks_run = we_saturating_add(blocks_run, est)
+            match op {
+                .Bake { world, id, relative_path, base_y } => {
+                    tj_exec_bake(mut srv, owner, owner_epoch, world, id, relative_path, base_y)
+                },
+                .Stamp { world, id, x, z, request } => {
+                    tj_exec_stamp(mut srv, owner, owner_epoch, world, id, x, z, request)
+                },
+                _ => {},
+            }
+            continue
+        }
+        if we_op_is_owner_gated(op) {
+            let cost = we_exec_owner_gated_op(mut srv, owner, owner_epoch, move op, est)
+            blocks_run = we_saturating_add(blocks_run, cost)
+            continue
+        }
+        let world = we_op_world(op)
+        let outcome = we_exec_op(mut srv, owner, op)
+        match outcome {
+            .Ok(n) => {
+                blocks_run = we_saturating_add(blocks_run, if n > est { n } else { est })
+                srv.world_edits.completed_ops += 1u64
+                we_report_result_str(mut srv, owner, world, "ok:$n")
+            },
+            .Err(reason) => {
+                let clean = we_sanitize_reason(reason)
+                blocks_run = we_saturating_add(blocks_run, est)
+                srv.world_edits.failed_ops += 1u64
+                srv.log_line("[world-edit] owner=$owner world=$world error=$clean")
+                we_report_result_str(mut srv, owner, world, "error:$clean")
+            },
+        }
+    }
+
+    if !next_pending.is_empty() {
+        let extra = std.mem.replace(mut srv.world_edits.pending, [])
+        for elem in move extra {
+            next_pending.push(move elem)
+        }
+        srv.world_edits.pending = move next_pending
+    }
+    template_jobs_dispatch(mut srv)
+}

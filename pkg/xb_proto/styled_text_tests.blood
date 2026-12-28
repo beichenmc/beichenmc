@@ -1,0 +1,543 @@
+/// Behavioral edge tests for opt-in rich text markup parsing and NBT encoding.
+namespace xb_proto
+
+priv fn mark_rich(markup: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(4u64 + markup.len())
+    out.push_byte(30u8)
+    out.push_str("xb:")
+    out.push_str(markup)
+    out.into_str_lossy()
+}
+
+priv fn escape_markup(plain: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(plain.len())
+    for i in 0u64..plain.len() {
+        let b = plain.byte(i)
+        if b == 92u8 || b == 60u8 {
+            out.push_byte(92u8)
+        }
+        out.push_byte(b)
+    }
+    out.into_str_lossy()
+}
+
+priv fn expect_str_tag(tag: xb_nbt.NbtTag, expected: str) {
+    match tag {
+        .String(s) => { assert s == expected },
+        _ => { assert false },
+    }
+}
+
+priv fn expect_compound(tag: xb_nbt.NbtTag) -> xb_nbt.NbtCompound {
+    match tag {
+        .Compound(c) => xb_nbt.clone_compound(c),
+        _ => {
+            assert false
+            xb_nbt.NbtCompound.new()
+        },
+    }
+}
+
+priv fn expect_extra_list(root: xb_nbt.NbtCompound) -> xb_nbt.NbtList {
+    match root.get_list("extra") {
+        .Some(l) => move l,
+        .None => {
+            assert false
+            xb_nbt.NbtList.new()
+        },
+    }
+}
+
+test "styled_text_unmarked_plain_never_parsed" {
+    let inputs: [str; 5] = [
+        "<red><b>alert</b></red>",
+        "<sprite:items:item/clock_00>",
+        "<gradient:gold:yellow>Title</gradient>",
+        "{\"text\":\"literal\"}",
+        "\\<escaped\\\\path",
+    ]
+    for i in 0u64..5u64 {
+        expect_str_tag(styled_text_nbt(inputs[i]), inputs[i])
+    }
+    // Wrong prefix byte (0x1F) must remain literal.
+    let bad_buf = std.bytes.Bytes.with_capacity(12u64)
+    bad_buf.push_byte(31u8)
+    bad_buf.push_str("xb:<red>x")
+    let bad_str = bad_buf.into_str_lossy()
+    expect_str_tag(styled_text_nbt(bad_str), bad_str)
+}
+
+test "styled_text_empty_and_escaped_markup" {
+    expect_str_tag(styled_text_nbt(mark_rich("")), "")
+    expect_str_tag(styled_text_nbt(mark_rich("plain text")), "plain text")
+
+    let user_input = "<red>x\\<y>\\end"
+    let escaped = mark_rich("<gray>${escape_markup(user_input)}</gray>")
+    let comp = expect_compound(styled_text_nbt(escaped))
+    assert (comp.get_str("text") ?? "") == user_input
+    assert (comp.get_str("color") ?? "") == "gray"
+    assert !comp.contains("type")
+    assert !comp.contains("extra")
+
+    // Escapes inside unmarked-style rich text collapse to a single NBT String.
+    expect_str_tag(styled_text_nbt(mark_rich("a\\<b\\\\c")), "a<b\\c")
+    // Trailing lone backslash and unknown escape remain literal.
+    expect_str_tag(styled_text_nbt(mark_rich("x\\n\\")), "x\\n\\")
+}
+
+test "styled_text_named_hex_nested_and_reset" {
+    let tag = styled_text_nbt(mark_rich("<#12ab34><b><i><u>HI</u></i></b><reset> end"))
+    let root = expect_compound(tag)
+    assert (root.get_str("text") ?? "") == ""
+    let extras = expect_extra_list(root)
+    assert extras.len() == 2u64
+
+    let .Some(first) = extras.get_compound(0u64) else {
+        assert false
+        return
+    }
+    assert (first.get_str("text") ?? "") == "HI"
+    assert (first.get_str("color") ?? "") == "#12AB34"
+    assert (first.get_bool("bold") ?? false)
+    assert (first.get_bool("italic") ?? false)
+    assert (first.get_bool("underlined") ?? false)
+    assert !first.contains("type")
+
+    let .Some(second_tag) = extras.get_cloned(1u64) else {
+        assert false
+        return
+    }
+    expect_str_tag(second_tag, " end")
+
+    // Closing an outer tag also closes inner tags opened after it.
+    let nested = expect_compound(styled_text_nbt(mark_rich("<b>a<red>b</b>c")))
+    let nlist = expect_extra_list(nested)
+    assert nlist.len() == 3u64
+    let .Some(na) = nlist.get_compound(0u64) else {
+        assert false
+        return
+    }
+    assert (na.get_str("text") ?? "") == "a"
+    assert (na.get_bool("bold") ?? false)
+    assert !na.contains("color")
+    let .Some(nb) = nlist.get_compound(1u64) else {
+        assert false
+        return
+    }
+    assert (nb.get_str("text") ?? "") == "b"
+    assert (nb.get_bool("bold") ?? false)
+    assert (nb.get_str("color") ?? "") == "red"
+    let .Some(nc) = nlist.get_cloned(2u64) else {
+        assert false
+        return
+    }
+    expect_str_tag(nc, "c")
+
+    // Newline tag emits a plain "\n" sibling while keeping outer styles open.
+    let nl = expect_compound(styled_text_nbt(mark_rich("<gold>top<newline>bottom")))
+    let nl_list = expect_extra_list(nl)
+    assert nl_list.len() == 3u64
+    let .Some(nl0) = nl_list.get_compound(0u64) else {
+        assert false
+        return
+    }
+    assert (nl0.get_str("text") ?? "") == "top"
+    assert (nl0.get_str("color") ?? "") == "gold"
+    let .Some(nl1) = nl_list.get_cloned(1u64) else {
+        assert false
+        return
+    }
+    expect_str_tag(nl1, "\n")
+    let .Some(nl2) = nl_list.get_compound(2u64) else {
+        assert false
+        return
+    }
+    assert (nl2.get_str("text") ?? "") == "bottom"
+    assert (nl2.get_str("color") ?? "") == "gold"
+}
+
+test "styled_text_gradient_per_unicode_scalar_and_override" {
+    // 2-byte (é), 3-byte (⚔), and 4-byte (🔥) scalars must never split bytes.
+    let grad = expect_compound(styled_text_nbt(mark_rich("<gradient:#FF0000:#0000FF>é⚔🔥")))
+    let items = expect_extra_list(grad)
+    assert items.len() == 3u64
+    let .Some(c0) = items.get_compound(0u64) else {
+        assert false
+        return
+    }
+    let .Some(c1) = items.get_compound(1u64) else {
+        assert false
+        return
+    }
+    let .Some(c2) = items.get_compound(2u64) else {
+        assert false
+        return
+    }
+    assert (c0.get_str("text") ?? "") == "é"
+    assert (c0.get_str("color") ?? "") == "#FF0000"
+    assert (c1.get_str("text") ?? "") == "⚔"
+    assert (c1.get_str("color") ?? "") == "#800080"
+    assert (c2.get_str("text") ?? "") == "🔥"
+    assert (c2.get_str("color") ?? "") == "#0000FF"
+
+    // At 7/10, the blue channel is exactly 59.5 in the plugin renderer.
+    let ramp = expect_compound(styled_text_nbt(mark_rich("<gradient:gold:yellow>abcdefghijk</gradient>")))
+    let steps = expect_extra_list(ramp)
+    assert steps.get_compound(7u64) is .Some(step) && step.get_str("color") == .Some("#FFE63C")
+
+    // Inner explicit color overrides gradient while keeping ramp positions.
+    let ov = expect_compound(styled_text_nbt(mark_rich("<gradient:#FF0000:#0000FF>a<gold>b</gold>c</gradient>")))
+    let oitems = expect_extra_list(ov)
+    assert oitems.len() == 3u64
+    let .Some(o0) = oitems.get_compound(0u64) else {
+        assert false
+        return
+    }
+    let .Some(o1) = oitems.get_compound(1u64) else {
+        assert false
+        return
+    }
+    let .Some(o2) = oitems.get_compound(2u64) else {
+        assert false
+        return
+    }
+    assert (o0.get_str("color") ?? "") == "#FF0000"
+    assert (o1.get_str("color") ?? "") == "gold"
+    assert (o2.get_str("color") ?? "") == "#0000FF"
+
+    // Named gradient with shadow and bold carries shadow_color + bold onto every scalar.
+    let hdr = expect_compound(styled_text_nbt(mark_rich("<shadow:#6B3FA0:0.6><gradient:gold:yellow><b>AB")))
+    let hitems = expect_extra_list(hdr)
+    assert hitems.len() == 2u64
+    let .Some(h0) = hitems.get_compound(0u64) else {
+        assert false
+        return
+    }
+    let .Some(h1) = hitems.get_compound(1u64) else {
+        assert false
+        return
+    }
+    assert (h0.get_str("color") ?? "") == "#FFAA00"
+    assert (h1.get_str("color") ?? "") == "#FFFF55"
+    assert (h0.get_int("shadow_color") ?? 0) == 0x996B_3FA0u32.cast_signed()
+    assert (h1.get_int("shadow_color") ?? 0) == 0x996B_3FA0u32.cast_signed()
+    assert (h0.get_bool("bold") ?? false)
+    assert (h1.get_bool("bold") ?? false)
+}
+
+test "styled_text_shadow_alpha_and_sprite_shapes" {
+    let s_def = expect_compound(styled_text_nbt(mark_rich("<shadow:#000000>x")))
+    assert (s_def.get_int("shadow_color") ?? 0) == 0x3F00_0000u32.cast_signed()
+
+    let s_rgba = expect_compound(styled_text_nbt(mark_rich("<shadow:#000000FF>x")))
+    assert (s_rgba.get_int("shadow_color") ?? 0) == 0xFF00_0000u32.cast_signed()
+
+    let s_named = expect_compound(styled_text_nbt(mark_rich("<shadow:red>x")))
+    assert (s_named.get_int("shadow_color") ?? 0) == 0x3FFF_5555u32.cast_signed()
+
+    let s_off = expect_compound(styled_text_nbt(mark_rich("<!shadow>x")))
+    assert (s_off.get_int("shadow_color") ?? 1) == 0
+
+    // Non-default atlas emits flat {atlas, sprite} with no type key.
+    let items_sp = expect_compound(styled_text_nbt(mark_rich("<sprite:items:item/clock_00>")))
+    assert (items_sp.get_str("atlas") ?? "") == "minecraft:items"
+    assert (items_sp.get_str("sprite") ?? "") == "minecraft:item/clock_00"
+    assert !items_sp.contains("type")
+
+    // Default minecraft:blocks atlas is omitted.
+    let blocks_sp = expect_compound(styled_text_nbt(mark_rich("<sprite:blocks:block/bedrock>")))
+    assert !blocks_sp.contains("atlas")
+    assert (blocks_sp.get_str("sprite") ?? "") == "minecraft:block/bedrock"
+
+    // Bare and minecraft:-prefixed sprite forms omit default atlas.
+    let bare_sp = expect_compound(styled_text_nbt(mark_rich("<sprite:minecraft:block/stone>")))
+    assert !bare_sp.contains("atlas")
+    assert (bare_sp.get_str("sprite") ?? "") == "minecraft:block/stone"
+
+    // Quoted full atlas + sprite form.
+    let quoted_sp = expect_compound(styled_text_nbt(mark_rich("<sprite:'minecraft:gui':'minecraft:hud/heart/full'>")))
+    assert (quoted_sp.get_str("atlas") ?? "") == "minecraft:gui"
+    assert (quoted_sp.get_str("sprite") ?? "") == "minecraft:hud/heart/full"
+}
+
+test "styled_text_unsupported_and_partial_markup_preserved" {
+    let cases: [str; 10] = [
+        "<unknown>hi</unknown>",
+        "<gradient:gold>x",
+        "<gradient:nope:red>x",
+        "<shadow:#6B3FA0:2.0>x",
+        "<shadow:notacolor>x",
+        "<sprite:a:b:c>",
+        "<sprite:items:>",
+        "<#12345>x",
+        "<>x",
+        "<unterminated",
+    ]
+    for i in 0u64..10u64 {
+        expect_str_tag(styled_text_nbt(mark_rich(cases[i])), cases[i])
+    }
+
+    // Partial `<` before a valid tag must not swallow the valid tag.
+    let partial = expect_compound(styled_text_nbt(mark_rich("a < <red>b")))
+    let plist = expect_extra_list(partial)
+    assert plist.len() == 2u64
+    let .Some(p0) = plist.get_cloned(0u64) else {
+        assert false
+        return
+    }
+    let .Some(p1) = plist.get_compound(1u64) else {
+        assert false
+        return
+    }
+    expect_str_tag(p0, "a < ")
+    assert (p1.get_str("text") ?? "") == "b"
+    assert (p1.get_str("color") ?? "") == "red"
+}
+
+priv fn roundtrip_nbt(tag: xb_nbt.NbtTag) -> (xb_nbt.NbtTag, u64) {
+    let w = PacketWriter.new()
+    let enc_ok = try {
+        w.write_nbt_network_tag(tag)?
+        true
+    } catch {
+        err => {
+            let _ = err
+            false
+        },
+    }
+    assert enc_ok
+    let wire = w.view_of()
+    let wire_len = wire.len()
+    let r = PacketReader.new(wire)
+    let back_opt: Option<xb_nbt.NbtTag> = try {
+        let decoded = r.read_nbt_network_tag()?
+        assert r.remaining() == 0u64
+        .Some(move decoded)
+    } catch {
+        err => {
+            let _ = err
+            .None
+        },
+    }
+    let .Some(back) = back_opt else {
+        assert false
+        return (.End, wire_len)
+    }
+    assert xb_nbt.eq_tag(tag, back)
+    (move back, wire_len)
+}
+
+test "styled_text_head_object_roundtrip" {
+    let (h_def_tag, h_def_len) = roundtrip_nbt(styled_text_nbt(mark_rich("<head:PlayerOne>")))
+    let h_def = expect_compound(h_def_tag)
+    assert !h_def.contains("type")
+    assert !h_def.contains("hat")
+    let .Some(p_def) = h_def.get_compound("player") else {
+        assert false
+        return
+    }
+    assert (p_def.get_str("name") ?? "") == "PlayerOne"
+
+    // Explicit hat=true/1 omits hat and matches default wire size byte-for-byte.
+    let (_, h_true_len) = roundtrip_nbt(styled_text_nbt(mark_rich("<head:PlayerOne:true>")))
+    let (_, h_one_len) = roundtrip_nbt(styled_text_nbt(mark_rich("<head:PlayerOne:1>")))
+    assert h_true_len == h_def_len
+    assert h_one_len == h_def_len
+
+    let (h_nohat_tag, _) = roundtrip_nbt(styled_text_nbt(mark_rich("<head:Test_User:false>")))
+    let h_nohat = expect_compound(h_nohat_tag)
+    let .Some(h_byte) = h_nohat.get_byte("hat") else {
+        assert false
+        return
+    }
+    assert h_byte == 0i8
+    let .Some(p_nohat) = h_nohat.get_compound("player") else {
+        assert false
+        return
+    }
+    assert (p_nohat.get_str("name") ?? "") == "Test_User"
+
+    let (h_uuid_tag, _) = roundtrip_nbt(styled_text_nbt(mark_rich("<head:01020304-0506-0708-090a-0b0c0d0e0f10:0>")))
+    let h_uuid = expect_compound(h_uuid_tag)
+    let .Some(u_byte) = h_uuid.get_byte("hat") else {
+        assert false
+        return
+    }
+    assert u_byte == 0i8
+    let .Some(p_uuid) = h_uuid.get_compound("player") else {
+        assert false
+        return
+    }
+    let .Some(ids) = p_uuid.get_int_array("id") else {
+        assert false
+        return
+    }
+    assert ids.len() == 4u64
+    assert ids[0] == 0x0102_0304u32.cast_signed()
+    assert ids[1] == 0x0506_0708u32.cast_signed()
+    assert ids[2] == 0x090A_0B0Cu32.cast_signed()
+    assert ids[3] == 0x0D0E_0F10u32.cast_signed()
+
+    // Malformed head tags stay literal.
+    let bad_heads: [str; 4] = [
+        "<head:>",
+        "<head:PlayerOne:maybe>",
+        "<head:bad name>",
+        "<head:abcdefghijklmnopq>",
+    ]
+    for i in 0u64..4u64 {
+        expect_str_tag(styled_text_nbt(mark_rich(bad_heads[i])), bad_heads[i])
+    }
+}
+
+test "styled_text_modern_style_and_events_roundtrip" {
+    // Clear/negated decorations emit explicit Byte(0) and close cleanly.
+    let (neg_tag, _) = roundtrip_nbt(styled_text_nbt(mark_rich("<b><!italic>item</!italic></b>")))
+    let neg = expect_compound(neg_tag)
+    assert (neg.get_bool("bold") ?? false)
+    let .Some(neg_it) = neg.get_byte("italic") else {
+        assert false
+        return
+    }
+    assert neg_it == 0i8
+
+    let (bf_tag, _) = roundtrip_nbt(styled_text_nbt(mark_rich("<bold:false>plain</bold>")))
+    let bf = expect_compound(bf_tag)
+    let .Some(bf_b) = bf.get_byte("bold") else {
+        assert false
+        return
+    }
+    assert bf_b == 0i8
+
+    // grey/dark_grey normalize to canonical Java color names.
+    let (gy_tag, _) = roundtrip_nbt(styled_text_nbt(mark_rich("<grey>a</grey>")))
+    assert (expect_compound(gy_tag).get_str("color") ?? "") == "gray"
+    let (dgy_tag, _) = roundtrip_nbt(styled_text_nbt(mark_rich("<dark_grey>a</dark_grey>")))
+    assert (expect_compound(dgy_tag).get_str("color") ?? "") == "dark_gray"
+
+    // Unmatched specific color closer must not close an outer different color.
+    let (cc_tag, _) = roundtrip_nbt(styled_text_nbt(mark_rich("<gold>a<red>b</red></blue>c</gold>")))
+    let cc_list = expect_extra_list(expect_compound(cc_tag))
+    assert cc_list.len() == 3u64
+    let .Some(cc_c) = cc_list.get_compound(2u64) else {
+        assert false
+        return
+    }
+    assert (cc_c.get_str("text") ?? "") == "c"
+    assert (cc_c.get_str("color") ?? "") == "gold"
+
+    // Shadow disable forms and explicit alpha.
+    let (sf_tag, _) = roundtrip_nbt(styled_text_nbt(mark_rich("<shadow:false>x")))
+    assert (expect_compound(sf_tag).get_int("shadow_color") ?? 1) == 0
+    let (sn_tag, _) = roundtrip_nbt(styled_text_nbt(mark_rich("<shadow:none>x")))
+    assert (expect_compound(sn_tag).get_int("shadow_color") ?? 1) == 0
+    let (sa_tag, _) = roundtrip_nbt(styled_text_nbt(mark_rich("<shadow:#336699:0.5>x")))
+    assert (expect_compound(sa_tag).get_int("shadow_color") ?? 0) == 0x7F33_6699u32.cast_signed()
+
+    // Gradient phase shifts positions; out-of-range phase stays literal.
+    let (gp_tag, _) = roundtrip_nbt(styled_text_nbt(mark_rich("<gradient:#FF0000:#0000FF:0.25>ABC")))
+    let gp = expect_extra_list(expect_compound(gp_tag))
+    assert gp.len() == 3u64
+    let .Some(g0) = gp.get_compound(0u64) else {
+        assert false
+        return
+    }
+    let .Some(g1) = gp.get_compound(1u64) else {
+        assert false
+        return
+    }
+    let .Some(g2) = gp.get_compound(2u64) else {
+        assert false
+        return
+    }
+    assert (g0.get_str("color") ?? "") == "#BF0040"
+    assert (g1.get_str("color") ?? "") == "#4000BF"
+    assert (g2.get_str("color") ?? "") == "#BF0040"
+    expect_str_tag(styled_text_nbt(mark_rich("<gradient:#FF0000:#0000FF:2.0>x")), "<gradient:#FF0000:#0000FF:2.0>x")
+
+    // Translatable preserves key case and enclosing style.
+    let (tr_tag, _) = roundtrip_nbt(styled_text_nbt(mark_rich("<green><lang:block.minecraft.stone></green>")))
+    let tr = expect_compound(tr_tag)
+    assert (tr.get_str("translate") ?? "") == "block.minecraft.stone"
+    assert (tr.get_str("color") ?? "") == "green"
+    assert !tr.contains("type")
+
+    // Snake_case click_event, hover_event, font, and insertion roundtrip cleanly.
+    let (ck_tag, _) = roundtrip_nbt(styled_text_nbt(mark_rich("<click:run_command:'/say hi'>go</click>")))
+    let .Some(ck) = expect_compound(ck_tag).get_compound("click_event") else {
+        assert false
+        return
+    }
+    assert (ck.get_str("action") ?? "") == "run_command"
+    assert (ck.get_str("command") ?? "") == "/say hi"
+
+    let (url_tag, _) = roundtrip_nbt(styled_text_nbt(mark_rich("<click:open_url:https://example.org>u</click>")))
+    let .Some(url_ev) = expect_compound(url_tag).get_compound("click_event") else {
+        assert false
+        return
+    }
+    assert (url_ev.get_str("action") ?? "") == "open_url"
+    assert (url_ev.get_str("url") ?? "") == "https://example.org"
+
+    let (pg_tag, _) = roundtrip_nbt(styled_text_nbt(mark_rich("<click:change_page:3>p</click>")))
+    let .Some(pg_ev) = expect_compound(pg_tag).get_compound("click_event") else {
+        assert false
+        return
+    }
+    assert (pg_ev.get_str("action") ?? "") == "change_page"
+    assert (pg_ev.get_int("page") ?? 0) == 3
+    expect_str_tag(styled_text_nbt(mark_rich("<click:change_page:0>x")), "<click:change_page:0>x")
+
+    let (hv_tag, _) = roundtrip_nbt(styled_text_nbt(mark_rich("<hover:show_text:'<aqua>it\\'s ok'>H</hover>")))
+    let .Some(hv) = expect_compound(hv_tag).get_compound("hover_event") else {
+        assert false
+        return
+    }
+    assert (hv.get_str("action") ?? "") == "show_text"
+    let .Some(hv_val) = hv.get_compound("value") else {
+        assert false
+        return
+    }
+    assert (hv_val.get_str("text") ?? "") == "it's ok"
+    assert (hv_val.get_str("color") ?? "") == "aqua"
+
+    let (fi_tag, _) = roundtrip_nbt(styled_text_nbt(mark_rich("<font:uniform><insertion:'note'>N</insertion></font>")))
+    let fi = expect_compound(fi_tag)
+    assert (fi.get_str("font") ?? "") == "minecraft:uniform"
+    assert (fi.get_str("insertion") ?? "") == "note"
+}
+
+test "styled_text_body_size_and_coalescence_roundtrip" {
+    // Plain text and whitespace spacer compact to bare TAG_String (tag + u16 len + UTF-8).
+    let (plain_tag, plain_len) = roundtrip_nbt(styled_text_nbt(mark_rich("hello")))
+    expect_str_tag(plain_tag, "hello")
+    assert plain_len == 8u64
+
+    let (space_tag, space_len) = roundtrip_nbt(styled_text_nbt(mark_rich(" ")))
+    expect_str_tag(space_tag, " ")
+    assert space_len == 4u64
+
+    // Adjacent equal-style spans and flat gradient collapse into one compound.
+    let (coal_tag, _) = roundtrip_nbt(styled_text_nbt(mark_rich("<red>a</red><red>b</red>")))
+    let coal = expect_compound(coal_tag)
+    assert (coal.get_str("text") ?? "") == "ab"
+    assert (coal.get_str("color") ?? "") == "red"
+    assert !coal.contains("extra")
+
+    let (flat_tag, _) = roundtrip_nbt(styled_text_nbt(mark_rich("<gradient:#FF0000:#FF0000>abc</gradient>")))
+    let flat = expect_compound(flat_tag)
+    assert (flat.get_str("text") ?? "") == "abc"
+    assert (flat.get_str("color") ?? "") == "#FF0000"
+    assert !flat.contains("extra")
+
+    // Unknown/malformed tags stay literal and coalesce with adjacent plain text.
+    let (unk_tag, _) = roundtrip_nbt(styled_text_nbt(mark_rich("a <bogus> b")))
+    expect_str_tag(unk_tag, "a <bogus> b")
+    let (sp_lit, _) = roundtrip_nbt(styled_text_nbt(mark_rich("<spacer:4>x")))
+    expect_str_tag(sp_lit, "<spacer:4>x")
+
+    // Explicit default sprite atlas matches omitted atlas wire size byte-for-byte.
+    let (_, sp_def_len) = roundtrip_nbt(styled_text_nbt(mark_rich("<sprite:block/stone>")))
+    let (_, sp_exp_len) = roundtrip_nbt(styled_text_nbt(mark_rich("<sprite:blocks:block/stone>")))
+    assert sp_def_len == sp_exp_len
+}

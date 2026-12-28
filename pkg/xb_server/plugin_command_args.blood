@@ -1,0 +1,841 @@
+/// Argument AST, JSON manifest parsing, MC 26.4.1 wire encoding, and Unicode
+/// text/span helpers for dynamic hot-reload plugin commands.
+namespace xb_server
+
+/// All Brigadier argument kinds supported by the plugin manifest contract.
+pub enum HotArgKind {
+    Word
+    Greedy
+    Phrase
+    Message
+    Integer
+    IntegerRange { has_min: bool, min: i32, has_max: bool, max: i32 }
+    FloatBounded { has_min: bool, min: f32, has_max: bool, max: f32 }
+    Bool
+    Player
+    Entity { single: bool, players_only: bool }
+    Vec3
+    BlockPos
+    Rotation
+    Item
+    Particle
+    Gamemode
+    Dimension
+    Time { min: i32 }
+    Resource { registry: str }
+}
+
+/// One typed argument descriptor parsed from a plugin command manifest.
+pub struct HotManifestArg {
+    pub name: str,
+    pub kind: HotArgKind,
+    pub executable: bool,
+    pub optional: bool,
+    pub restricted: bool,
+    pub has_ask_override: bool,
+    pub ask_override: bool,
+}
+
+/// One literal subcommand path and optional typed argument tail from a manifest.
+pub struct HotManifestSub {
+    pub path: Vec<str>,
+    pub executable: bool,
+    pub restricted: bool,
+    pub args: Vec<HotManifestArg>,
+}
+
+/// Pre-encoded MC 26.4.1 wire parser specification for one `HotArgKind`.
+pub struct HotArgWire {
+    pub parser_id: i32,
+    pub props: Vec<u8>,
+    pub ask_server: bool,
+}
+
+// ---------------------------------------------------------------------------
+// Wire property encoders (matching commands_extra.blood & MC 26.4.1 protocol)
+// ---------------------------------------------------------------------------
+
+priv fn hot_str_bytes(s: str) -> Vec<u8> {
+    let w = xb_proto.PacketWriter.with_capacity(s.len() + 5u64)
+    w.write_str(s)
+    xb_proto.PacketWriter.into_vec(move w)
+}
+
+priv fn hot_int_props(has_min: bool, min_v: i32, has_max: bool, max_v: i32) -> Vec<u8> {
+    let w = xb_proto.PacketWriter.with_capacity(9u64)
+    let flags: u8 = (if has_min { 1u8 } else { 0u8 }) | (if has_max { 2u8 } else { 0u8 })
+    w.write_u8(flags)
+    if has_min {
+        w.write_i32_be(min_v)
+    }
+    if has_max {
+        w.write_i32_be(max_v)
+    }
+    xb_proto.PacketWriter.into_vec(move w)
+}
+
+priv fn hot_float_props(has_min: bool, min_v: f32, has_max: bool, max_v: f32) -> Vec<u8> {
+    let w = xb_proto.PacketWriter.with_capacity(9u64)
+    let flags: u8 = (if has_min { 1u8 } else { 0u8 }) | (if has_max { 2u8 } else { 0u8 })
+    w.write_u8(flags)
+    if has_min {
+        w.write_f32_be(min_v)
+    }
+    if has_max {
+        w.write_f32_be(max_v)
+    }
+    xb_proto.PacketWriter.into_vec(move w)
+}
+
+/// Encodes a manifest `HotArgKind` into MC 26.4.1 parser id, property bytes,
+/// and whether `minecraft:ask_server` should be advertised on newly created nodes.
+pub fn encode_hot_arg_wire(kind: HotArgKind) -> HotArgWire {
+    let (props, ask_server): (Vec<u8>, bool) = match kind {
+        .Word | .Greedy | .Phrase => ([], true),
+        .Integer => ([0u8], true),
+        .IntegerRange { has_min, min, has_max, max } => (hot_int_props(has_min, min, has_max, max), true),
+        .FloatBounded { has_min, min, has_max, max } => (hot_float_props(has_min, min, has_max, max), true),
+        .Player => ([3u8], false),
+        .Entity { single, players_only } => {
+            let flags: u8 = (if single { 1u8 } else { 0u8 }) | (if players_only { 2u8 } else { 0u8 })
+            ([flags], false)
+        },
+        .Vec3 => ([1u8], false),
+        .Time { min } => (hot_int_props(true, min, false, 0), false),
+        .Resource { registry } => (hot_str_bytes(registry), false),
+        _ => ([], false),
+    }
+    HotArgWire {
+        parser_id: xb_proto.command_argument_type_id(hot_arg_type(kind)),
+        props: move props,
+        ask_server,
+    }
+}
+
+priv fn hot_arg_type(kind: HotArgKind) -> str {
+    match kind {
+        .Word => "minecraft:word",
+        .Greedy => "minecraft:greedy_string",
+        .Phrase => "minecraft:quoted_string",
+        .Message => "minecraft:message",
+        .Integer | .IntegerRange { .. } => "minecraft:integer",
+        .FloatBounded { .. } => "minecraft:float",
+        .Bool => "minecraft:bool",
+        .Player | .Entity { .. } => "minecraft:entity",
+        .Vec3 => "minecraft:vec3",
+        .BlockPos => "minecraft:block_pos",
+        .Rotation => "minecraft:rotation",
+        .Item => "minecraft:item_stack",
+        .Particle => "minecraft:particle",
+        .Gamemode => "minecraft:gamemode",
+        .Dimension => "minecraft:dimension",
+        .Time { .. } => "minecraft:time",
+        .Resource { .. } => "minecraft:resource",
+    }
+}
+
+// Preserve manifest constraints directly rather than decoding the wire bytes.
+priv fn hot_arg_node(name: str, kind: HotArgKind) -> xb_commands.OcmNode {
+    let n = xb_commands.ocm_empty_node(name, false)
+    n.arg_type = hot_arg_type(kind)
+    match kind {
+        .IntegerRange { has_min, min, has_max, max } => {
+            n.has_min_i32 = has_min
+            n.min_i32 = min.to_i64()
+            n.has_max_i32 = has_max
+            n.max_i32 = max.to_i64()
+        },
+        .FloatBounded { has_min, min, has_max, max } => {
+            n.has_min_f64 = has_min
+            n.min_f64 = min.to_f64()
+            n.has_max_f64 = has_max
+            n.max_f64 = max.to_f64()
+        },
+        .Player => {
+            n.single_result = true
+            n.players_only = true
+        },
+        .Entity { single, players_only } => {
+            n.single_result = single
+            n.players_only = players_only
+        },
+        .Time { min } => {
+            n.has_min_i32 = true
+            n.min_i32 = min.to_i64()
+        },
+        .Resource { registry } => n.registry = registry.clone(),
+        _ => {},
+    }
+    n
+}
+
+// ---------------------------------------------------------------------------
+// Unicode case-folding, whitespace, validation, and UTF-16 span helpers
+// ---------------------------------------------------------------------------
+
+pub fn hot_is_ascii(s: str) -> bool {
+    let n = s.len()
+    for i in 0..n {
+        if s.byte(i) >= 128u8 {
+            return false
+        }
+    }
+    true
+}
+
+pub fn hot_is_unicode_whitespace(cp: u32) -> bool {
+    cp == 0x20u32 || cp == 0x09u32 || cp == 0x0Au32 || cp == 0x0Bu32 || cp == 0x0Cu32
+        || cp == 0x0Du32 || cp == 0x85u32 || cp == 0xA0u32 || cp == 0x1680u32
+        || (cp >= 0x2000u32 && cp <= 0x200Au32)
+        || cp == 0x2028u32 || cp == 0x2029u32 || cp == 0x202Fu32
+        || cp == 0x205Fu32 || cp == 0x3000u32
+}
+
+pub fn hot_starts_with_unicode_ws(s: str) -> bool {
+    if s.is_empty() {
+        return false
+    }
+    let first = s.byte(0u64)
+    if first < 128u8 {
+        return hot_is_unicode_whitespace(first.to_u32())
+    }
+    let dec = std.text.decode_char(s, 0u64)
+    hot_is_unicode_whitespace(dec.c)
+}
+
+pub fn hot_ends_with_unicode_ws(s: str) -> bool {
+    if s.is_empty() {
+        return false
+    }
+    let last_b = s.byte(s.len() - 1u64)
+    if last_b < 128u8 {
+        return hot_is_unicode_whitespace(last_b.to_u32())
+    }
+    let start = s.floor_char_boundary(s.len() - 1u64)
+    let dec = std.text.decode_char(s, start)
+    hot_is_unicode_whitespace(dec.c)
+}
+
+pub fn hot_unicode_lower_scalar(cp: u32) -> u32 {
+    if cp >= 65u32 && cp <= 90u32 {
+        return cp + 32u32
+    }
+    if cp < 128u32 {
+        return cp
+    }
+    // Latin-1 uppercase block (À-Ö, Ø-Þ)
+    if (cp >= 0x00C0u32 && cp <= 0x00D6u32) || (cp >= 0x00D8u32 && cp <= 0x00DEu32) {
+        return cp + 32u32
+    }
+    // Latin Extended-A alternating pairs
+    if cp >= 0x0100u32 && cp <= 0x012Eu32 && (cp & 1u32) == 0u32 {
+        return cp + 1u32
+    }
+    if cp >= 0x0132u32 && cp <= 0x0136u32 && (cp & 1u32) == 0u32 {
+        return cp + 1u32
+    }
+    if cp >= 0x0139u32 && cp <= 0x0147u32 && (cp & 1u32) == 1u32 {
+        return cp + 1u32
+    }
+    if cp >= 0x014Au32 && cp <= 0x0176u32 && (cp & 1u32) == 0u32 {
+        return cp + 1u32
+    }
+    if cp == 0x0178u32 {
+        return 0x00FFu32
+    }
+    if cp >= 0x0179u32 && cp <= 0x017Du32 && (cp & 1u32) == 1u32 {
+        return cp + 1u32
+    }
+    // Greek uppercase (Α-Ρ, Σ-Ω)
+    if (cp >= 0x0391u32 && cp <= 0x03A1u32) || (cp >= 0x03A3u32 && cp <= 0x03ABu32) {
+        return cp + 32u32
+    }
+    // Cyrillic uppercase (Ѐ-Џ, А-Я)
+    if cp >= 0x0400u32 && cp <= 0x040Fu32 {
+        return cp + 80u32
+    }
+    if cp >= 0x0410u32 && cp <= 0x042Fu32 {
+        return cp + 32u32
+    }
+    cp
+}
+
+pub fn hot_unicode_lower_str(s: str) -> str {
+    if hot_is_ascii(s) {
+        return xb_commands.ascii_lower_str(s)
+    }
+    let out = std.text.Builder.with_capacity(s.len())
+    for c in s.chars() {
+        let _ = out.push_scalar(hot_unicode_lower_scalar(c))
+    }
+    out.finish()
+}
+
+pub fn hot_ascii_lower_str(s: str) -> str {
+    xb_commands.ascii_lower_str(s)
+}
+
+pub fn hot_eq_ignore_case_unicode(a: str, b: str) -> bool {
+    if hot_is_ascii(a) && hot_is_ascii(b) {
+        return xb_commands.eq_ascii_ic(a, b)
+    }
+    hot_unicode_lower_str(a) == hot_unicode_lower_str(b)
+}
+
+pub fn hot_starts_with_ignore_case_unicode(haystack: str, prefix: str) -> bool {
+    if prefix.is_empty() {
+        return true
+    }
+    if hot_is_ascii(haystack) && hot_is_ascii(prefix) {
+        let plen = prefix.len()
+        if haystack.len() < plen {
+            return false
+        }
+        for i in 0..plen {
+            let ca = haystack.byte(i)
+            let cb = prefix.byte(i)
+            let la = if ca >= 65u8 && ca <= 90u8 { ca + 32u8 } else { ca }
+            let lb = if cb >= 65u8 && cb <= 90u8 { cb + 32u8 } else { cb }
+            if la != lb {
+                return false
+            }
+        }
+        return true
+    }
+    hot_unicode_lower_str(haystack).starts_with(hot_unicode_lower_str(prefix))
+}
+
+priv fn hot_push_utf16_folded(cp: u32, mut out: Vec<u16>) {
+    let lc = hot_unicode_lower_scalar(cp)
+    if lc <= 0xFFFFu32 {
+        out.push(lc.to_u16())
+    } else {
+        let adj = lc - 0x10000u32
+        out.push((0xD800u32 + (adj >> 10u32)).to_u16())
+        out.push((0xDC00u32 + (adj & 0x3FFu32)).to_u16())
+    }
+}
+
+/// Compares two suggestion strings matching Brigadier's `Suggestion::compareToIgnoreCase`
+/// (ASCII-folded UTF-16 order with a fast ASCII loop).
+pub fn hot_cmp_ignore_case_utf16(a: str, b: str) -> Ordering {
+    if hot_is_ascii(a) && hot_is_ascii(b) {
+        let al = a.len()
+        let bl = b.len()
+        let lim = if al < bl { al } else { bl }
+        for i in 0..lim {
+            let ca = a.byte(i)
+            let cb = b.byte(i)
+            let la = if ca >= 65u8 && ca <= 90u8 { ca + 32u8 } else { ca }
+            let lb = if cb >= 65u8 && cb <= 90u8 { cb + 32u8 } else { cb }
+            if la < lb {
+                return Ordering.Less
+            }
+            if la > lb {
+                return Ordering.Greater
+            }
+        }
+        if al < bl {
+            return Ordering.Less
+        }
+        if al > bl {
+            return Ordering.Greater
+        }
+        return Ordering.Equal
+    }
+    let au: Vec<u16> = Vec.with_capacity(a.len())
+    let bu: Vec<u16> = Vec.with_capacity(b.len())
+    for c in a.chars() {
+        hot_push_utf16_folded(c, mut au)
+    }
+    for c in b.chars() {
+        hot_push_utf16_folded(c, mut bu)
+    }
+    let lim = if au.len() < bu.len() { au.len() } else { bu.len() }
+    for i in 0..lim {
+        if au[i] < bu[i] {
+            return Ordering.Less
+        }
+        if au[i] > bu[i] {
+            return Ordering.Greater
+        }
+    }
+    if au.len() < bu.len() {
+        Ordering.Less
+    } else if au.len() > bu.len() {
+        Ordering.Greater
+    } else {
+        Ordering.Equal
+    }
+}
+
+pub fn hot_split_unicode_ws(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let cur = std.text.Builder.new()
+    let has_tok = false
+    for c in s.chars() {
+        if hot_is_unicode_whitespace(c) {
+            if has_tok {
+                out.push(cur.finish())
+                cur = std.text.Builder.new()
+                has_tok = false
+            }
+        } else {
+            let _ = cur.push_scalar(c)
+            has_tok = true
+        }
+    }
+    if has_tok {
+        out.push(cur.finish())
+    }
+    out
+}
+
+pub fn hot_completed_words(line: str) -> Vec<str> {
+    let words = hot_split_unicode_ws(line)
+    if !hot_ends_with_unicode_ws(line) && !words.is_empty() {
+        words.truncate(words.len() - 1u64)
+    }
+    words
+}
+
+/// Converts a UTF-8 byte offset in `line` (without optional leading `/`) into
+/// the UTF-16 `(start, length)` replacement range for `CommandSuggestions`.
+/// Floors `start_byte` to a UTF-8 char boundary so multibyte input never traps.
+pub fn hot_utf16_suggestion_span(line: str, start_byte: u64, slash_utf16: i32) -> (i32, i32) {
+    let clamped = if start_byte > line.len() { line.len() } else { start_byte }
+    let split = line.floor_char_boundary(clamped)
+    let head_u16 = xb_proto.utf16_unit_count(line[0u64..split])
+    let tail_u16 = xb_proto.utf16_unit_count(line[split..line.len()])
+    (slash_utf16 + head_u16.to_i32(), tail_u16.to_i32())
+}
+
+pub fn hot_is_unicode_word_char(cp: u32, allow_colon: bool) -> bool {
+    if cp < 128u32 {
+        return (cp >= 97u32 && cp <= 122u32)
+            || (cp >= 65u32 && cp <= 90u32)
+            || (cp >= 48u32 && cp <= 57u32)
+            || cp == 95u32
+            || cp == 45u32
+            || cp == 46u32
+            || (allow_colon && cp == 58u32)
+    }
+    if hot_is_unicode_whitespace(cp) {
+        return false
+    }
+    // Reject C1 control characters and common Unicode punctuation separators.
+    if cp <= 0x00BFu32 {
+        return false
+    }
+    if cp >= 0x2000u32 && cp <= 0x206Fu32 {
+        return false
+    }
+    true
+}
+
+/// Validates and normalizes a manifest command root name (lowercased Unicode).
+/// Accepts one optional leading `/` (e.g. `/set`), rejecting empty bodies,
+/// a second leading `/`, path separators, and whitespace.
+pub fn hot_validate_command_name(raw: str) -> Option<str> {
+    let lowered = hot_unicode_lower_str(raw.trim())
+    let body: view str = if lowered.starts_with("/") {
+        lowered[1u64..lowered.len()]
+    } else {
+        lowered
+    }
+    if body.is_empty() {
+        return .None
+    }
+    for c in body.chars() {
+        if !hot_is_unicode_word_char(c, true) {
+            return .None
+        }
+    }
+    .Some(xb_api.own_str(lowered))
+}
+
+/// Validates and normalizes a permission node identifier (trimmed, non-empty,
+/// no whitespace, ASCII lowercase).
+pub fn hot_normalize_perm_node(raw: str) -> Option<str> {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    for c in trimmed.chars() {
+        if hot_is_unicode_whitespace(c) {
+            return .None
+        }
+    }
+    .Some(xb_api.own_str(hot_ascii_lower_str(trimmed)))
+}
+
+/// Matches `plugin_bridge.blood`'s `perm_node_key` encoding exactly.
+pub fn hot_perm_node_key(subject: str, node: str) -> str {
+    "${subject.len()}:$subject:$node"
+}
+
+// ---------------------------------------------------------------------------
+// Strict JSON number/bool helpers and manifest argument/sub parsing
+// ---------------------------------------------------------------------------
+
+pub fn hot_json_i64_strict(v: view std.json.Value) -> Option<i64> {
+    match v {
+        .Number { value } => {
+            try {
+                .Some(std.num.parse_i64(value.text)?)
+            } catch {
+                std.Malformed { .. } | std.Overflow { .. } => .None,
+            }
+        },
+        _ => .None,
+    }
+}
+
+pub fn hot_json_i32_strict(v: view std.json.Value) -> Option<i32> {
+    let .Some(n) = hot_json_i64_strict(v) else {
+        return .None
+    }
+    if n < -2147483648i64 || n > 2147483647i64 {
+        return .None
+    }
+    .Some(n.to_i32())
+}
+
+pub fn hot_json_f64_strict(v: view std.json.Value) -> Option<f64> {
+    match v {
+        .Number { value } => {
+            try {
+                .Some(std.num.parse_f64(value.text)?)
+            } catch {
+                std.Malformed { .. } => .None,
+            }
+        },
+        _ => .None,
+    }
+}
+
+priv fn hot_json_field_str(obj_v: view std.json.Value, key: str) -> Option<str> {
+    match obj_v.get_view(key) {
+        .Some(fv) => fv.as_str(),
+        .None => .None,
+    }
+}
+
+priv fn parse_opt_bool_field(obj_v: view std.json.Value, key: str, default_val: bool) -> (bool, bool) {
+    match obj_v.get_view(key) {
+        .None => (default_val, true),
+        .Some(fv) => match fv {
+            .Bool { value } => (value, true),
+            _ => (default_val, false),
+        },
+    }
+}
+
+priv fn parse_arg_flags(
+    arg_v: view std.json.Value,
+    single: bool,
+    players_only: bool,
+    exec_flag: bool,
+    optional_flag: bool,
+    restricted_flag: bool,
+) -> (bool, bool, bool, bool, bool, bool) {
+    let s = single
+    let po = players_only
+    let ex = exec_flag
+    let opt = optional_flag
+    let rest = restricted_flag
+    let .Some(fv) = arg_v.get_view("flags") else {
+        return (s, po, ex, opt, rest, true)
+    }
+    match fv {
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                let k = keys[i]
+                let bv = match values[i] {
+                    .Bool { value } => value,
+                    _ => return (s, po, ex, opt, rest, false),
+                }
+                if k == "single" {
+                    s = bv
+                } else if k == "players_only" || k == "players-only" {
+                    po = bv
+                } else if k == "exec" {
+                    ex = bv
+                } else if k == "optional" {
+                    opt = bv
+                } else if k == "restricted" {
+                    rest = bv
+                }
+            }
+            (s, po, ex, opt, rest, true)
+        },
+        .List { items } => {
+            for i in 0..items.len() {
+                let .Some(name) = items[i].as_str() else {
+                    return (s, po, ex, opt, rest, false)
+                }
+                if name == "single" {
+                    s = true
+                } else if name == "players_only" || name == "players-only" {
+                    po = true
+                } else if name == "exec" {
+                    ex = true
+                } else if name == "optional" {
+                    opt = true
+                } else if name == "restricted" {
+                    rest = true
+                }
+            }
+            (s, po, ex, opt, rest, true)
+        },
+        _ => (s, po, ex, opt, rest, false),
+    }
+}
+
+priv fn parse_one_manifest_arg(arg_v: view std.json.Value, require_type: bool) -> Option<HotManifestArg> {
+    if !arg_v.is_object() {
+        return .None
+    }
+    let .Some(name_raw) = hot_json_field_str(arg_v, "name") else {
+        return .None
+    }
+    if name_raw.trim().is_empty() {
+        return .None
+    }
+    let ty: str = match arg_v.get_view("type") {
+        .Some(tv) => {
+            let .Some(s) = tv.as_str() else {
+                return .None
+            }
+            s
+        },
+        .None => {
+            if require_type {
+                return .None
+            }
+            "word"
+        },
+    }
+    let (exec_val, exec_ok) = parse_opt_bool_field(arg_v, "exec", false)
+    if !exec_ok {
+        return .None
+    }
+    let (opt_val, opt_ok) = parse_opt_bool_field(arg_v, "optional", false)
+    if !opt_ok {
+        return .None
+    }
+    let (rest_val, rest_ok) = parse_opt_bool_field(arg_v, "restricted", false)
+    if !rest_ok {
+        return .None
+    }
+    let (single_val, single_ok) = parse_opt_bool_field(arg_v, "single", false)
+    if !single_ok {
+        return .None
+    }
+    let (po_a, po_a_ok) = parse_opt_bool_field(arg_v, "players_only", false)
+    if !po_a_ok {
+        return .None
+    }
+    let (po_b, po_b_ok) = parse_opt_bool_field(arg_v, "players-only", false)
+    if !po_b_ok {
+        return .None
+    }
+    let (single_f, players_only_f, exec_f, optional_f, restricted_f, flags_ok) = parse_arg_flags(
+        arg_v,
+        single_val,
+        po_a || po_b,
+        exec_val,
+        opt_val,
+        rest_val,
+    )
+    if !flags_ok {
+        return .None
+    }
+    let has_ask_override = false
+    let ask_override = false
+    if arg_v.get_view("ask_server") is .Some(av) {
+        match av {
+            .Bool { value } => {
+                has_ask_override = true
+                ask_override = value
+            },
+            _ => return .None,
+        }
+    }
+
+    let kind: HotArgKind = if ty == "word" || ty == "string" {
+        HotArgKind.Word
+    } else if ty == "greedy" || ty == "greedy_string" {
+        HotArgKind.Greedy
+    } else if ty == "phrase" || ty == "quoted_string" {
+        HotArgKind.Phrase
+    } else if ty == "message" {
+        HotArgKind.Message
+    } else if ty == "integer" || ty == "int" {
+        HotArgKind.Integer
+    } else if ty == "integer_range" || ty == "int_range" {
+        let has_min = false
+        let min_v = 0
+        if arg_v.get_view("min") is .Some(mv) {
+            let .Some(n) = hot_json_i32_strict(mv) else { return .None }
+            has_min = true
+            min_v = n
+        }
+        let has_max = false
+        let max_v = 0
+        if arg_v.get_view("max") is .Some(xv) {
+            let .Some(n) = hot_json_i32_strict(xv) else { return .None }
+            has_max = true
+            max_v = n
+        }
+        HotArgKind.IntegerRange { has_min, min: min_v, has_max, max: max_v }
+    } else if ty == "float_range" || ty == "double_range" || ty == "bounded_float" || ty == "float" {
+        let has_min = false
+        let min_v = 0.0f32
+        if arg_v.get_view("min") is .Some(mv) {
+            let .Some(f) = hot_json_f64_strict(mv) else { return .None }
+            has_min = true
+            min_v = f.to_f32()
+        }
+        let has_max = false
+        let max_v = 0.0f32
+        if arg_v.get_view("max") is .Some(xv) {
+            let .Some(f) = hot_json_f64_strict(xv) else { return .None }
+            has_max = true
+            max_v = f.to_f32()
+        }
+        HotArgKind.FloatBounded { has_min, min: min_v, has_max, max: max_v }
+    } else if ty == "bool" || ty == "boolean" {
+        HotArgKind.Bool
+    } else if ty == "player" || ty == "players" {
+        HotArgKind.Player
+    } else if ty == "entity" || ty == "entities" {
+        HotArgKind.Entity { single: single_f, players_only: players_only_f }
+    } else if ty == "vec3" {
+        HotArgKind.Vec3
+    } else if ty == "block_pos" || ty == "blockpos" {
+        HotArgKind.BlockPos
+    } else if ty == "rotation" {
+        HotArgKind.Rotation
+    } else if ty == "item" || ty == "item_stack" {
+        HotArgKind.Item
+    } else if ty == "particle" {
+        HotArgKind.Particle
+    } else if ty == "gamemode" {
+        HotArgKind.Gamemode
+    } else if ty == "dimension" {
+        HotArgKind.Dimension
+    } else if ty == "time" {
+        let min_t = 0
+        if arg_v.get_view("min") is .Some(mv) {
+            let .Some(n) = hot_json_i32_strict(mv) else { return .None }
+            min_t = n
+        }
+        HotArgKind.Time { min: min_t }
+    } else if ty == "resource" {
+        let .Some(reg_raw) = hot_json_field_str(arg_v, "registry") else {
+            return .None
+        }
+        if reg_raw.trim().is_empty() {
+            return .None
+        }
+        HotArgKind.Resource { registry: xb_api.own_str(reg_raw.trim()) }
+    } else {
+        return .None
+    }
+
+    .Some(HotManifestArg {
+        name: xb_api.own_str(name_raw),
+        kind,
+        executable: exec_f,
+        optional: optional_f,
+        restricted: restricted_f,
+        has_ask_override,
+        ask_override,
+    })
+}
+
+/// Parses an entry's `"args"` array. When `strict` is `true` (used for `sub`
+/// entries, matching `beichen-plugin-bridge`), any invalid entry sets the
+/// returned validity flag to `false` so the caller skips the whole subcommand.
+pub fn parse_hot_manifest_args(entry_v: view std.json.Value, strict: bool) -> (Vec<HotManifestArg>, bool) {
+    let .Some(raw_args) = entry_v.get_view("args") else {
+        return ([], true)
+    }
+    match raw_args {
+        .List { items } => {
+            let out: Vec<HotManifestArg> = Vec.with_capacity(items.len())
+            for i in 0..items.len() {
+                if parse_one_manifest_arg(items[i], strict) is .Some(arg) {
+                    out.push(move arg)
+                } else if strict {
+                    return ([], false)
+                }
+            }
+            (out, true)
+        },
+        _ => ([], !strict),
+    }
+}
+
+/// Parses an entry's `"sub"` array into validated `HotManifestSub` records.
+/// Malformed sibling entries are skipped without dropping valid ones.
+pub fn parse_hot_manifest_subs(entry_v: view std.json.Value) -> Vec<HotManifestSub> {
+    let .Some(raw_subs) = entry_v.get_view("sub") else {
+        return []
+    }
+    let out: Vec<HotManifestSub> = []
+    match raw_subs {
+        .List { items } => {
+            for i in 0..items.len() {
+                let sv = items[i]
+                if !sv.is_object() {
+                    continue
+                }
+                let .Some(path_raw) = hot_json_field_str(sv, "path") else {
+                    continue
+                }
+                let words = hot_split_unicode_ws(path_raw)
+                if words.is_empty() {
+                    continue
+                }
+                let valid_path = true
+                for wi in 0..words.len() {
+                    let w = words[wi]
+                    for c in w.chars() {
+                        if !hot_is_unicode_word_char(c, false) {
+                            valid_path = false
+                            break
+                        }
+                    }
+                    if !valid_path {
+                        break
+                    }
+                }
+                if !valid_path {
+                    continue
+                }
+                let (exec_val, exec_ok) = parse_opt_bool_field(sv, "exec", true)
+                if !exec_ok {
+                    continue
+                }
+                let (rest_val, rest_ok) = parse_opt_bool_field(sv, "restricted", false)
+                if !rest_ok {
+                    continue
+                }
+                let (args, args_ok) = parse_hot_manifest_args(sv, true)
+                if !args_ok {
+                    continue
+                }
+                out.push(HotManifestSub {
+                    path: move words,
+                    executable: exec_val,
+                    restricted: rest_val,
+                    args: move args,
+                })
+            }
+        },
+        _ => {},
+    }
+    out
+}

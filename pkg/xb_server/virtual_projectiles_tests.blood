@@ -1,0 +1,522 @@
+/// Edge regression tests for Wave 5 C-SDK-003 virtual projectile release,
+/// ender pearl launch, crystal/projectile attack, nearby world entity queries,
+/// buckets/liquids, and usable block interactions.
+namespace xb_server
+
+test "virtual bot bow release requires charge and ammo and launches world-bound arrow" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { xb_net.NetTransport.Loopback(hub_lay), HotLoader.VirtualPlayerMock } {
+        let (ok, srv) = wet_setup_server()
+        assert ok
+        assert srv.hot_plugins.load_plugin("vp1", "sim://vp1.so", srv.tick, srv.play_conns.len()) is .Ok(_)
+        virtual_apply(mut srv, "vp1", .Spawn {
+            key: "archer", name: "Archer", world: "world",
+            x: 0.0, y: 64.0, z: 0.0, yaw: 0.0f32, pitch: 0.0f32, health: 20.0f32, listed: false,
+        })
+        virtual_apply(mut srv, "vp1", .Equip {
+            key: "archer", slot: xb_api.VIRTUAL_SLOT_MAIN, item: "minecraft:bow", count: 1i32,
+        })
+        if vp_entity_id_for(srv, "vp1", "archer") is .Some(eid) {
+            // Release with insufficient charge does not fire.
+            virtual_apply(mut srv, "vp1", .UseItem { key: "archer", hand: 0u8 })
+            virtual_apply(mut srv, "vp1", .ReleaseUseItem { key: "archer" })
+            assert srv.projectiles.is_empty()
+
+            // Release with full charge but no arrows does not fire.
+            virtual_apply(mut srv, "vp1", .UseItem { key: "archer", hand: 0u8 })
+            for _ in 0..20u64 {
+                srv.tick += 1u64
+                virtual_tick(mut srv)
+            }
+            virtual_apply(mut srv, "vp1", .ReleaseUseItem { key: "archer" })
+            assert srv.projectiles.is_empty()
+
+            // Equip arrow in offhand and release at full charge -> spawns real Arrow projectile.
+            virtual_apply(mut srv, "vp1", .Equip {
+                key: "archer", slot: xb_api.VIRTUAL_SLOT_OFFHAND, item: "minecraft:arrow", count: 2i32,
+            })
+            virtual_apply(mut srv, "vp1", .UseItem { key: "archer", hand: 0u8 })
+            for _ in 0..20u64 {
+                srv.tick += 1u64
+                virtual_tick(mut srv)
+            }
+            virtual_apply(mut srv, "vp1", .ReleaseUseItem { key: "archer" })
+            assert srv.projectiles.len() == 1u64
+            assert srv.projectiles[0].kind == .Arrow
+            assert srv.projectiles[0].owner_id == eid
+            assert srv.projectiles[0].is_crit
+            assert srv.virtual_players.entries.get_view(eid) is .Some(vp_after) && vp_after.equipment[1].count == 1u8
+        } else {
+            assert false
+        }
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "virtual bot trident release enforces throw charge and launches trident projectile" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { xb_net.NetTransport.Loopback(hub_lay), HotLoader.VirtualPlayerMock } {
+        let (ok, srv) = wet_setup_server()
+        assert ok
+        assert srv.hot_plugins.load_plugin("vp1", "sim://vp1.so", srv.tick, srv.play_conns.len()) is .Ok(_)
+        virtual_apply(mut srv, "vp1", .Spawn {
+            key: "trident_bot", name: "TridentBot", world: "world",
+            x: 0.0, y: 64.0, z: 0.0, yaw: 0.0f32, pitch: 0.0f32, health: 20.0f32, listed: false,
+        })
+        virtual_apply(mut srv, "vp1", .Equip {
+            key: "trident_bot", slot: xb_api.VIRTUAL_SLOT_MAIN, item: "minecraft:trident", count: 1i32,
+        })
+        if vp_entity_id_for(srv, "vp1", "trident_bot") is .Some(eid) {
+            // Short pull (< 10 ticks) does not throw.
+            virtual_apply(mut srv, "vp1", .UseItem { key: "trident_bot", hand: 0u8 })
+            for _ in 0..4u64 {
+                srv.tick += 1u64
+                virtual_tick(mut srv)
+            }
+            virtual_apply(mut srv, "vp1", .ReleaseUseItem { key: "trident_bot" })
+            assert srv.projectiles.is_empty()
+
+            // Full pull (>= 10 ticks) launches real Trident projectile and consumes from hand.
+            virtual_apply(mut srv, "vp1", .UseItem { key: "trident_bot", hand: 0u8 })
+            for _ in 0..12u64 {
+                srv.tick += 1u64
+                virtual_tick(mut srv)
+            }
+            virtual_apply(mut srv, "vp1", .ReleaseUseItem { key: "trident_bot" })
+            assert srv.projectiles.len() == 1u64
+            assert srv.projectiles[0].kind == .Trident
+            assert srv.projectiles[0].owner_id == eid
+            assert srv.virtual_players.entries.get_view(eid) is .Some(vp_after) && xb_menu.is_empty(vp_after.equipment[0])
+        } else {
+            assert false
+        }
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "virtual bot ender pearl spawns real projectile without instant teleport" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { xb_net.NetTransport.Loopback(hub_lay), HotLoader.VirtualPlayerMock } {
+        let (ok, srv) = wet_setup_server()
+        assert ok
+        assert srv.hot_plugins.load_plugin("vp1", "sim://vp1.so", srv.tick, srv.play_conns.len()) is .Ok(_)
+        virtual_apply(mut srv, "vp1", .Spawn {
+            key: "pearler", name: "Pearler", world: "world",
+            x: 0.0, y: 64.0, z: 0.0, yaw: 0.0f32, pitch: 0.0f32, health: 20.0f32, listed: false,
+        })
+        virtual_apply(mut srv, "vp1", .Equip {
+            key: "pearler", slot: xb_api.VIRTUAL_SLOT_MAIN, item: "minecraft:ender_pearl", count: 2i32,
+        })
+        if vp_entity_id_for(srv, "vp1", "pearler") is .Some(eid) {
+            virtual_apply(mut srv, "vp1", .UseItem { key: "pearler", hand: 0u8 })
+            assert srv.projectiles.len() == 1u64
+            assert srv.projectiles[0].kind == .EnderPearl
+            assert srv.projectiles[0].owner_id == eid
+            if srv.virtual_players.entries.get_view(eid) is .Some(vp) {
+                // Must not teleport or deal fall damage before pearl impact.
+                assert vp.x == 0.0 && vp.y == 64.0 && vp.z == 0.0
+                assert vp.health == 20.0f32
+                assert vp.equipment[0].count == 1u8
+            } else {
+                assert false
+            }
+        } else {
+            assert false
+        }
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "virtual bot attack_entity rejects cross-world crystal and detonates same-world crystal" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { xb_net.NetTransport.Loopback(hub_lay), HotLoader.VirtualPlayerMock } {
+        let (ok, srv) = wet_setup_server()
+        assert ok
+        assert srv.hot_plugins.load_plugin("vp1", "sim://vp1.so", srv.tick, srv.play_conns.len()) is .Ok(_)
+        virtual_apply(mut srv, "vp1", .Spawn {
+            key: "breaker", name: "Breaker", world: "world",
+            x: 0.0, y: 64.0, z: 0.0, yaw: 0.0f32, pitch: 0.0f32, health: 20.0f32, listed: false,
+        })
+        let .Some(actor) = vp_entity_id_for(srv, "vp1", "breaker") else { assert false; return }
+        let crystal_nether = 9501i32
+        srv.stage8.extras.push(S8ExtraEntity {
+            entity_id: crystal_nether,
+            kind: S8_EXTRA_END_CRYSTAL,
+            dim: 1u8,
+            x: 0.0, y: 64.0, z: 1.5,
+            vx: 0.0, vy: 0.0, vz: 0.0,
+            yaw: 0.0f32, pitch: 0.0f32,
+            on_ground: true, age: 0u32, fuse: 0, size: 0,
+            no_ai: false, in_ground: false, alive: true,
+        })
+        srv.stage8.entity_dims.insert(crystal_nether, 1u8)
+
+        // Cross-world attack must not destroy Nether crystal.
+        virtual_apply(mut srv, "vp1", .AttackEntity { key: "breaker", target_eid: crystal_nether })
+        assert srv.stage8.extras[0].alive
+        assert srv.virtual_players.entries.get_view(actor) is .Some(before) && before.health == 20.0f32 && before.vz == 0.0
+
+        // Same-world crystal within reach must be destroyed.
+        let crystal_ow = 9502i32
+        srv.stage8.extras.push(S8ExtraEntity {
+            entity_id: crystal_ow,
+            kind: S8_EXTRA_END_CRYSTAL,
+            dim: 0u8,
+            x: 0.0, y: 64.0, z: 1.5,
+            vx: 0.0, vy: 0.0, vz: 0.0,
+            yaw: 0.0f32, pitch: 0.0f32,
+            on_ground: true, age: 0u32, fuse: 0, size: 0,
+            no_ai: false, in_ground: false, alive: true,
+        })
+        srv.stage8.entity_dims.insert(crystal_ow, 0u8)
+        virtual_apply(mut srv, "vp1", .AttackEntity { key: "breaker", target_eid: crystal_ow })
+        assert !srv.stage8.extras[1].alive
+        let .Some(after) = srv.virtual_players.entries.get_view(actor) else { assert false; return }
+        assert after.dead && after.health == 0.0f32
+        assert after.vz < 0.0 && after.vy > 0.0
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "virtual bot attack_entity deflects same-world fireball and ignores cross-world fireball" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { xb_net.NetTransport.Loopback(hub_lay), HotLoader.VirtualPlayerMock } {
+        let (ok, srv) = wet_setup_server()
+        assert ok
+        assert srv.hot_plugins.load_plugin("vp1", "sim://vp1.so", srv.tick, srv.play_conns.len()) is .Ok(_)
+        virtual_apply(mut srv, "vp1", .Spawn {
+            key: "deflector", name: "Deflector", world: "world",
+            x: 0.0, y: 64.0, z: 0.0, yaw: 0.0f32, pitch: 0.0f32, health: 20.0f32, listed: false,
+        })
+        if vp_entity_id_for(srv, "vp1", "deflector") is .Some(eid) {
+            let fb_eid = 9601i32
+            srv.stage8.extras.push(S8ExtraEntity {
+                entity_id: fb_eid,
+                kind: S8_EXTRA_FIREBALL,
+                dim: 0u8,
+                x: 0.0, y: 65.0, z: 1.5,
+                vx: 0.0, vy: 0.0, vz: -0.5,
+                yaw: 0.0f32, pitch: 0.0f32,
+                on_ground: false, age: 0u32, fuse: 0, size: 0,
+                no_ai: false, in_ground: false, alive: true,
+            })
+            srv.stage8.entity_dims.insert(fb_eid, 0u8)
+            virtual_apply(mut srv, "vp1", .AttackEntity { key: "deflector", target_eid: fb_eid })
+            assert srv.stage8.extras[0].vz > 0.0
+            assert s8_extra_meta_of(srv, fb_eid, S8_EXTRA_FIREBALL).owner_eid == eid
+        } else {
+            assert false
+        }
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "virtual bot nearby world entities helper isolates dimensions and reports crystals and projectiles" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { xb_net.NetTransport.Loopback(hub_lay), HotLoader.VirtualPlayerMock } {
+        let (ok, srv) = wet_setup_server()
+        assert ok
+        let c_ow = 9701i32
+        let c_nether = 9702i32
+        srv.stage8.extras.push(S8ExtraEntity {
+            entity_id: c_ow, kind: S8_EXTRA_END_CRYSTAL, dim: 0u8,
+            x: 1.0, y: 64.0, z: 1.0, vx: 0.0, vy: 0.0, vz: 0.0,
+            yaw: 0.0f32, pitch: 0.0f32, on_ground: true, age: 0u32, fuse: 0, size: 0,
+            no_ai: false, in_ground: false, alive: true,
+        })
+        srv.stage8.entity_dims.insert(c_ow, 0u8)
+        srv.stage8.extras.push(S8ExtraEntity {
+            entity_id: c_nether, kind: S8_EXTRA_END_CRYSTAL, dim: 1u8,
+            x: 1.0, y: 64.0, z: 1.0, vx: 0.0, vy: 0.0, vz: 0.0,
+            yaw: 0.0f32, pitch: 0.0f32, on_ground: true, age: 0u32, fuse: 0, size: 0,
+            no_ai: false, in_ground: false, alive: true,
+        })
+        srv.stage8.entity_dims.insert(c_nether, 1u8)
+
+        let b = std.bytes.Bytes.new()
+        let count: u64 = 0u64
+        vp_append_nearby_world_entities(srv, 0u8, 0.0, 64.0, 0.0, 100.0, mut b, mut count)
+        let out = b.into_str_lossy()
+        assert count == 1u64
+        assert out.contains("9701|minecraft:end_crystal|")
+        assert !out.contains("9702")
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "virtual bot pearl impact teleports live owner, applies cost, and ignores removed or cross-world actors" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), HotLoader.VirtualPlayerMock } {
+        let (ok, srv) = wet_setup_server()
+        assert ok
+        assert srv.hot_plugins.load_plugin("vp1", "sim://vp1.so", srv.tick, srv.play_conns.len()) is .Ok(_)
+        virtual_apply(mut srv, "vp1", .Spawn {
+            key: "pearler", name: "Pearler", world: "world",
+            x: 0.0, y: 64.0, z: 0.0, yaw: 0.0f32, pitch: 0.0f32, health: 20.0f32, listed: false,
+        })
+        if vp_entity_id_for(srv, "vp1", "pearler") is .Some(eid) {
+            // Seed velocity and fall distance to verify landing clears both.
+            if srv.virtual_players.entries.remove(eid) is .Some(vp_pre) {
+                vp_pre.vx = 0.8
+                vp_pre.vy = -0.5
+                vp_pre.vz = 0.4
+                vp_pre.fall_distance = 12.0
+                srv.virtual_players.entries.insert(eid, move vp_pre)
+            }
+
+            // Cross-world arrival must be ignored without moving or damaging the bot.
+            vp_pearl_on_impact(mut srv, eid, .Some(1u8), 5.0, 65.0, 5.0)
+            if srv.virtual_players.entries.get_view(eid) is .Some(vp_xw) {
+                assert vp_xw.x == 0.0 && vp_xw.y == 64.0 && vp_xw.z == 0.0
+                assert vp_xw.health == 20.0f32
+                assert vp_xw.fall_distance == 12.0
+            } else {
+                assert false
+            }
+
+            // Live arrival via pvp_pearl_on_impact teleports, resets motion/fall, and applies 5.0 ender pearl cost.
+            pvp_pearl_on_impact(mut srv, eid, 0u8, 8.0, 66.0, -4.0)
+            if srv.virtual_players.entries.get_view(eid) is .Some(vp_landed) {
+                assert vp_landed.x == 8.0 && vp_landed.y == 66.0 && vp_landed.z == -4.0
+                assert vp_landed.vx == 0.0 && vp_landed.vy == 0.0 && vp_landed.vz == 0.0
+                assert vp_landed.fall_distance == 0.0
+                assert vp_landed.health == 15.0f32
+                assert !vp_landed.dead
+            } else {
+                assert false
+            }
+
+            // Despawned bot must be ignored safely on late pearl arrival.
+            virtual_apply(mut srv, "vp1", .Remove { key: "pearler" })
+            pvp_pearl_on_impact(mut srv, eid, 0u8, 20.0, 70.0, 20.0)
+            assert srv.virtual_players.entries.get_view(eid) is .None
+        } else {
+            assert false
+        }
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "step_projectiles_tick enforces launch dimension and removed shooter guards for virtual bot pearls" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), HotLoader.VirtualPlayerMock } {
+        let (ok, srv) = wet_setup_server()
+        assert ok
+        assert srv.hot_plugins.load_plugin("vp1", "sim://vp1.so", srv.tick, srv.play_conns.len()) is .Ok(_)
+        virtual_apply(mut srv, "vp1", .Spawn {
+            key: "pearler", name: "Pearler", world: "world",
+            x: 0.0, y: 64.0, z: 0.0, yaw: 0.0f32, pitch: 0.0f32, health: 20.0f32, listed: false,
+        })
+        if vp_entity_id_for(srv, "vp1", "pearler") is .Some(eid) {
+            let _ = srv.world.set_block(xb_math.BlockPos.new(2, 65, 0), 1u32)
+
+            // Launch pearl in Overworld (dim 0), then move the bot to Nether (dim 1) before impact.
+            let p_xw = xb_combat.spawn_projectile(.EnderPearl, eid, 0.5, 65.5, 0.5, 0.0f32, 0.0f32, 2.5, 0u8, 0u8, false, 0u8)
+            p_xw.vx = 2.5
+            p_xw.vy = 0.0
+            p_xw.vz = 0.0
+            launch_projectile_wire(mut srv, move p_xw, DEFAULT_ENDER_PEARL_ENTITY_TYPE_ID)
+            if srv.virtual_players.entries.remove(eid) is .Some(vp_move) {
+                vp_move.dim = 1u8
+                srv.virtual_players.entries.insert(eid, move vp_move)
+            }
+            srv.virtual_players.vp_dims.insert(eid, 1u8)
+
+            step_projectiles_tick(mut srv)
+            assert srv.projectiles.is_empty()
+            if srv.virtual_players.entries.get_view(eid) is .Some(vp_after_xw) {
+                assert vp_after_xw.x == 0.0 && vp_after_xw.y == 64.0 && vp_after_xw.z == 0.0
+                assert vp_after_xw.health == 20.0f32
+                assert !vp_after_xw.dead
+            } else {
+                assert false
+            }
+
+            // Launch second pearl in Overworld, despawn bot before impact, and step live path.
+            if srv.virtual_players.entries.remove(eid) is .Some(vp_back) {
+                vp_back.dim = 0u8
+                srv.virtual_players.entries.insert(eid, move vp_back)
+            }
+            srv.virtual_players.vp_dims.insert(eid, 0u8)
+            let p_rm = xb_combat.spawn_projectile(.EnderPearl, eid, 0.5, 65.5, 0.5, 0.0f32, 0.0f32, 2.5, 0u8, 0u8, false, 0u8)
+            p_rm.vx = 2.5
+            p_rm.vy = 0.0
+            p_rm.vz = 0.0
+            launch_projectile_wire(mut srv, move p_rm, DEFAULT_ENDER_PEARL_ENTITY_TYPE_ID)
+            virtual_apply(mut srv, "vp1", .Remove { key: "pearler" })
+
+            step_projectiles_tick(mut srv)
+            assert srv.projectiles.is_empty()
+            assert srv.virtual_players.entries.get_view(eid) is .None
+        } else {
+            assert false
+        }
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "virtual bot wind charge enforces cooldown, consumes item, tracks owner, and applies own knockback" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), HotLoader.VirtualPlayerMock } {
+        let (ok, srv) = wet_setup_server()
+        assert ok
+        assert srv.hot_plugins.load_plugin("vp1", "sim://vp1.so", srv.tick, srv.play_conns.len()) is .Ok(_)
+        virtual_apply(mut srv, "vp1", .Spawn {
+            key: "macer", name: "Macer", world: "world",
+            x: 0.5, y: 64.0, z: 0.5, yaw: 0.0f32, pitch: 90.0f32, health: 20.0f32, listed: false,
+        })
+        virtual_apply(mut srv, "vp1", .Equip {
+            key: "macer", slot: xb_api.VIRTUAL_SLOT_MAIN, item: "minecraft:wind_charge", count: 2i32,
+        })
+        let .Some(eid) = vp_entity_id_for(srv, "vp1", "macer") else {
+            assert false
+            return
+        }
+        vft_fill_floor(mut srv.world, 0, 0, 63, 0, 0, 1u32)
+
+        // Rejected use: empty offhand does nothing.
+        virtual_apply(mut srv, "vp1", .UseItem { key: "macer", hand: 1u8 })
+        assert srv.stage8.extras.is_empty()
+
+        // Valid launch: spawns S8_EXTRA_WIND_CHARGE with owner, zero accel, downward velocity, count 1, cooldown 10.
+        virtual_apply(mut srv, "vp1", .UseItem { key: "macer", hand: 0u8 })
+        assert srv.stage8.extras.len() == 1u64
+        let wc = srv.stage8.extras[0]
+        assert wc.alive
+        assert wc.kind == S8_EXTRA_WIND_CHARGE
+        assert wc.dim == 0u8
+        assert wc.vy < -1.49 && wc.vy > -1.51
+        if srv.stage8.extra_meta.get_view(wc.entity_id) is .Some(m) {
+            assert m.owner_eid == eid
+            assert m.accel_power == 0.0
+        } else {
+            assert false
+        }
+        if srv.virtual_players.entries.get_view(eid) is .Some(vp1) {
+            assert vp1.equipment[0].count == 1u8
+            assert vp1.wind_charge_cooldown_ticks == 10u16
+        } else {
+            assert false
+        }
+
+        // Immediate retry while on cooldown is rejected.
+        virtual_apply(mut srv, "vp1", .UseItem { key: "macer", hand: 0u8 })
+        assert srv.stage8.extras.len() == 1u64
+        if srv.virtual_players.entries.get_view(eid) is .Some(vp_cd) {
+            assert vp_cd.equipment[0].count == 1u8
+        } else {
+            assert false
+        }
+
+        // Tick world extras until the wind charge hits the floor and bursts; shooter receives own upward knockback.
+        for _ in 0..4u64 {
+            s8_tick_extras(mut srv)
+        }
+        assert srv.stage8.extras.is_empty()
+        if srv.virtual_players.entries.get_view(eid) is .Some(vp_kb) {
+            assert vp_kb.vy > 0.0
+            assert vp_kb.health == 20.0f32
+        } else {
+            assert false
+        }
+
+        // A full flight builds smash distance without hurting the shooter at launch height.
+        virtual_apply(mut srv, "vp1", .SetInput {
+            key: "macer", forward: 0.0f32, strafe: 0.0f32, jump: false, sprint: false,
+            sneak: false, yaw: 0.0f32, pitch: 90.0f32,
+        })
+        let descent = 0.0
+        for tick in 1u64..=60u64 {
+            srv.tick += 1u64
+            virtual_tick(mut srv)
+            let .Some(flying) = srv.virtual_players.entries.get_view(eid) else { assert false; return }
+            descent = std.f64.max(descent, flying.fall_distance)
+            // The explosion imparts velocity; collision updates ground contact on travel.
+            if tick == 1u64 { assert !flying.on_ground && flying.vy > 0.0 }
+            if tick == 9u64 { assert flying.wind_charge_cooldown_ticks == 1u16 }
+            if tick == 10u64 { assert flying.wind_charge_cooldown_ticks == 0u16 }
+            if flying.on_ground { break }
+        }
+        assert descent > 3.0
+        assert srv.virtual_players.entries.get_view(eid) is .Some(landed) && landed.on_ground && landed.health == 20.0f32
+
+        // The second charge can now be thrown.
+        virtual_apply(mut srv, "vp1", .UseItem { key: "macer", hand: 0u8 })
+        assert srv.stage8.extras.len() == 1u64
+        assert srv.stage8.extras[0].entity_id != wc.entity_id
+        assert srv.stage8.extras[0].kind == S8_EXTRA_WIND_CHARGE
+        if srv.virtual_players.entries.get_view(eid) is .Some(vp_empty) {
+            assert xb_menu.is_empty(vp_empty.equipment[0])
+            assert vp_empty.wind_charge_cooldown_ticks == 10u16
+        } else {
+            assert false
+        }
+        for _ in 0..4u64 {
+            s8_tick_extras(mut srv)
+        }
+        assert srv.virtual_players.entries.get_view(eid) is .Some(boosted) && boosted.vy > 0.0
+        // Remove the launch platform. Only the six blocks below it count.
+        for y in 58i32..=63i32 {
+            let _ = srv.world.set_block(xb_math.BlockPos.new(0, y, 0), 0u32)
+        }
+        let _ = srv.world.set_block(xb_math.BlockPos.new(0, 57, 0), 1u32)
+        for _ in 0..60u64 {
+            srv.tick += 1u64
+            virtual_tick(mut srv)
+            if srv.virtual_players.entries.get_view(eid) is .Some(falling) && falling.on_ground { break }
+        }
+        let .Some(lower) = srv.virtual_players.entries.get_view(eid) else { assert false; return }
+        assert lower.on_ground && (lower.y - 58.0).abs() < 0.001
+        assert lower.health == 17.0f32
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "virtual bot wind charge rejects dead shooter" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { xb_net.NetTransport.Loopback(hub_lay), HotLoader.VirtualPlayerMock } {
+        let (ok, srv) = wet_setup_server()
+        assert ok
+        assert srv.hot_plugins.load_plugin("vp1", "sim://vp1.so", srv.tick, srv.play_conns.len()) is .Ok(_)
+        virtual_apply(mut srv, "vp1", .Spawn {
+            key: "dead_macer", name: "DeadMacer", world: "world",
+            x: 0.5, y: 64.0, z: 0.5, yaw: 0.0f32, pitch: 90.0f32, health: 20.0f32, listed: false,
+        })
+        virtual_apply(mut srv, "vp1", .Equip {
+            key: "dead_macer", slot: xb_api.VIRTUAL_SLOT_MAIN, item: "minecraft:wind_charge", count: 1i32,
+        })
+        virtual_apply(mut srv, "vp1", .Health { key: "dead_macer", health: 0.0f32 })
+        virtual_apply(mut srv, "vp1", .UseItem { key: "dead_macer", hand: 0u8 })
+        assert srv.stage8.extras.is_empty()
+        if vp_entity_id_for(srv, "vp1", "dead_macer") is .Some(eid) {
+            assert srv.virtual_players.entries.get_view(eid) is .Some(vp) && vp.dead && vp.equipment[0].count == 1u8
+        } else {
+            assert false
+        }
+        // Stale/removed shooter is also rejected.
+        virtual_apply(mut srv, "vp1", .Remove { key: "dead_macer" })
+        virtual_apply(mut srv, "vp1", .UseItem { key: "dead_macer", hand: 0u8 })
+        assert srv.stage8.extras.is_empty()
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}

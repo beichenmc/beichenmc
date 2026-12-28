@@ -1,0 +1,371 @@
+/// `/locate biome` resolver for the live server. Resolves registry elements or
+/// biome tags, respects the command source dimension (including `/execute in`),
+/// flat/void/custom managed generators, and defers all search math to the pure
+/// `xb_worldgen` locator without loading or generating chunks.
+namespace xb_server
+
+priv const LB_BIOME_REGISTRY: str = "minecraft:worldgen/biome"
+
+priv fn lb_tr_or(srv: ServerState, key: str, args: [str], fallback: str) -> str {
+    let tpl = s7_lang(srv, key)
+    if tpl.is_empty() {
+        return s7_lang_format(fallback, args)
+    }
+    s7_lang_format(tpl, args)
+}
+
+priv fn lb_valid_part(part: str, allow_slash: bool) -> bool {
+    if part.is_empty() {
+        return false
+    }
+    for i in 0..part.len() {
+        let c = part.byte(i)
+        let ok = (c >= 97u8 && c <= 122u8)
+            || (c >= 48u8 && c <= 57u8)
+            || c == 95u8
+            || c == 45u8
+            || c == 46u8
+            || (allow_slash && c == 47u8)
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+/// `Identifier.parse` validation with the `minecraft:` default namespace.
+priv fn lb_normalize_id(raw: str) -> Option<str> {
+    let t = raw.trim()
+    if t.is_empty() {
+        return .None
+    }
+    let colon_opt: Option<u64> = try { .Some(t.find(":")?) } catch { NotFound { .. } => .None }
+    let ns = ""
+    let path = ""
+    match colon_opt {
+        .Some(colon) => {
+            ns = t[0u64..colon].clone()
+            path = t[(colon + 1u64)..t.len()].clone()
+        },
+        .None => {
+            ns = "minecraft"
+            path = t.clone()
+        },
+    }
+    if !lb_valid_part(ns, false) || !lb_valid_part(path, true) {
+        return .None
+    }
+    .Some("$ns:$path")
+}
+
+/// Command-source dimension: an active `/execute in` slot takes precedence;
+/// otherwise the player's own dimension (or Overworld for console).
+priv fn lb_command_dim(srv: ServerState, conn_raw: u64) -> xb_survival.SurvivalDim {
+    if srv.active_dim != 0u8 {
+        dim_of_code(srv.active_dim)
+    } else {
+        stage10_player_dim(srv.stage10, conn_raw)
+    }
+}
+
+priv fn lb_registry_name(srv: ServerState, registry_id: u32) -> str {
+    let idx = registry_id.to_u64()
+    if idx < srv.biome_names.len() {
+        srv.biome_names[idx].clone()
+    } else {
+        "minecraft:plains"
+    }
+}
+
+priv fn lb_dim_kind(env: str) -> xb_worldgen.DimensionKind {
+    if env == "nether" {
+        .Nether
+    } else if env == "end" {
+        .TheEnd
+    } else {
+        .Overworld
+    }
+}
+
+priv fn lb_env_bounds(srv: ServerState, env: str) -> (i32, i32) {
+    if env == "nether" {
+        (S10_NETHER_MIN_Y, S10_NETHER_MIN_Y + (S10_NETHER_SECTIONS * 16u64).to_i32())
+    } else if env == "end" {
+        (S10_END_MIN_Y, S10_END_MIN_Y + (S10_END_SECTIONS * 16u64).to_i32())
+    } else {
+        let min_y = srv.flat_spec.min_y
+        (min_y, min_y + (srv.flat_spec.section_count * 16u64).to_i32())
+    }
+}
+
+priv fn lb_void_biome_id(srv: ServerState, env: str) -> u32 {
+    if env == "nether" {
+        srv.stage10.nether_wastes_biome_id
+    } else if env == "end" {
+        srv.stage10.the_end_biome_id
+    } else {
+        srv.plains_biome_id
+    }
+}
+
+priv fn lb_flat_biome_id(srv: ServerState, env: str) -> u32 {
+    if env == "nether" || env == "end" {
+        lb_void_biome_id(srv, env)
+    } else {
+        srv.flat_spec.biome_id
+    }
+}
+
+priv fn lb_constant_hit(
+    srv: ServerState,
+    biome_id: u32,
+    ox: i32,
+    oy: i32,
+    oz: i32,
+    allowed_regs: Set<u32>,
+) -> Option<xb_worldgen.BiomeLocateHit> {
+    if !allowed_regs.contains(biome_id) {
+        return .None
+    }
+    .Some(xb_worldgen.BiomeLocateHit {
+        x: ox,
+        y: oy,
+        z: oz,
+        biome: lb_registry_name(srv, biome_id),
+    })
+}
+
+priv fn lb_find_custom(
+    srv: ServerState,
+    code: u8,
+    ox: i32,
+    oy: i32,
+    oz: i32,
+    allowed_names: Set<str>,
+    allowed_regs: Set<u32>,
+) -> Option<xb_worldgen.BiomeLocateHit> {
+    let .Some(ml) = srv.stage10.managed.get_view(code) else { return .None }
+    let generator = ml.generator.clone()
+    let env = ml.env.clone()
+    let seed = ml.seed
+    if generator == "flat" {
+        let bid = lb_flat_biome_id(srv, env)
+        return lb_constant_hit(srv, bid, ox, oy, oz, allowed_regs)
+    }
+    if generator == "void" {
+        let bid = lb_void_biome_id(srv, env)
+        return lb_constant_hit(srv, bid, ox, oy, oz, allowed_regs)
+    }
+    if generator == "region" {
+        return .None
+    }
+    // `normal` with no block registry takes the constant-column fallback path.
+    if srv.block_registry.is_none() {
+        let bid = if env == "nether" {
+            srv.stage10.nether_wastes_biome_id
+        } else if env == "end" {
+            srv.stage10.the_end_biome_id
+        } else {
+            srv.flat_spec.biome_id
+        }
+        return lb_constant_hit(srv, bid, ox, oy, oz, allowed_regs)
+    }
+    let dim = lb_dim_kind(env)
+    let (min_y, max_y_excl) = lb_env_bounds(srv, env)
+    xb_worldgen.locate_biome_pure(
+        seed,
+        dim,
+        ox,
+        oy,
+        oz,
+        min_y,
+        max_y_excl,
+        allowed_names,
+    )
+}
+
+priv fn lb_find_biome(
+    srv: ServerState,
+    dim: xb_survival.SurvivalDim,
+    ox: i32,
+    oy: i32,
+    oz: i32,
+    allowed_names: Set<str>,
+    allowed_regs: Set<u32>,
+) -> Option<xb_worldgen.BiomeLocateHit> {
+    match dim {
+        .Overworld => {
+            if !srv.stage9.enabled {
+                return lb_constant_hit(srv, srv.flat_spec.biome_id, ox, oy, oz, allowed_regs)
+            }
+            if srv.stage9.vanilla_gen is .Some(vgen) {
+                if vgen.dim is .Overworld {
+                    let min_y = vgen.data.rs.min_y
+                    let max_y_excl = min_y + vgen.data.rs.height
+                    return xb_worldgen.locate_biome_in_vanilla_data(
+                        vgen.data,
+                        ox,
+                        oy,
+                        oz,
+                        min_y,
+                        max_y_excl,
+                        allowed_names,
+                    )
+                }
+            }
+            let min_y = xb_worldgen.DimensionKind.Overworld.min_y()
+            let max_y_excl = min_y + xb_worldgen.DimensionKind.Overworld.height()
+            let seed = if srv.stage9.gen is .Some(gen) {
+                gen.seed
+            } else {
+                srv.level_dat.seed
+            }
+            xb_worldgen.locate_biome_pure(
+                seed,
+                .Overworld,
+                ox,
+                oy,
+                oz,
+                min_y,
+                max_y_excl,
+                allowed_names,
+            )
+        },
+        .Nether => {
+            let min_y = xb_worldgen.DimensionKind.Nether.min_y()
+            let max_y_excl = min_y + xb_worldgen.DimensionKind.Nether.height()
+            let seed = if srv.stage10.nether_gen is .Some(gen) {
+                gen.seed
+            } else {
+                srv.level_dat.seed
+            }
+            xb_worldgen.locate_biome_pure(
+                seed,
+                .Nether,
+                ox,
+                oy,
+                oz,
+                min_y,
+                max_y_excl,
+                allowed_names,
+            )
+        },
+        .TheEnd => {
+            let min_y = xb_worldgen.DimensionKind.TheEnd.min_y()
+            let max_y_excl = min_y + xb_worldgen.DimensionKind.TheEnd.height()
+            let seed = if srv.stage10.end_gen is .Some(gen) {
+                gen.seed
+            } else {
+                srv.level_dat.seed
+            }
+            xb_worldgen.locate_biome_pure(
+                seed,
+                .TheEnd,
+                ox,
+                oy,
+                oz,
+                min_y,
+                max_y_excl,
+                allowed_names,
+            )
+        },
+        .Custom(code) => lb_find_custom(
+            srv,
+            code,
+            ox,
+            oy,
+            oz,
+            allowed_names,
+            allowed_regs,
+        ),
+    }
+}
+
+/// Executes `/locate biome <resource_or_tag>` for the current command source.
+pub fn extra_locate_biome(
+    srv: ServerState,
+    conn_raw: u64,
+    px: f64,
+    py: f64,
+    pz: f64,
+    raw_target: str,
+) -> str {
+    let raw = raw_target.trim()
+    let is_tag = raw.starts_with("#")
+    let body = if is_tag { raw[1u64..raw.len()].clone() } else { raw.clone() }
+    let .Some(id) = lb_normalize_id(body) else {
+        return lb_tr_or(srv, "argument.id.invalid", [], "Invalid ID")
+    }
+    let printable = if is_tag { "#$id" } else { id.clone() }
+    let allowed_names: Set<str> = Set.new()
+    let allowed_regs: Set<u32> = Set.new()
+    if is_tag {
+        let ids_opt: Option<view Vec<u32>> = match srv.tags {
+            .Some(tags) => tags.tag_ids(LB_BIOME_REGISTRY, id.clone()),
+            .None => .None,
+        }
+        let .Some(raw_ids) = ids_opt else {
+            return lb_tr_or(
+                srv,
+                "argument.resource_tag.not_found",
+                [id, LB_BIOME_REGISTRY.clone()],
+                "Can't find tag '%s' of type '%s'",
+            )
+        }
+        for i in 0..raw_ids.len() {
+            let rid = raw_ids[i]
+            let _ = allowed_regs.insert(rid)
+            let idx = rid.to_u64()
+            if idx < srv.biome_names.len() {
+                let _ = allowed_names.insert(srv.biome_names[idx].clone())
+            }
+        }
+    } else {
+        let reg_opt = srv.synced_registries.entry_index(LB_BIOME_REGISTRY, id.clone())
+        let .Some(rid) = reg_opt else {
+            return lb_tr_or(
+                srv,
+                "argument.resource.not_found",
+                [id, LB_BIOME_REGISTRY.clone()],
+                "Can't find element '%s' of type '%s'",
+            )
+        }
+        let _ = allowed_regs.insert(rid)
+        let idx = rid.to_u64()
+        if idx < srv.biome_names.len() {
+            let _ = allowed_names.insert(srv.biome_names[idx].clone())
+        } else {
+            let _ = allowed_names.insert(id.clone())
+        }
+    }
+    let ox = xb_math.floor_f64(px)
+    let oy = xb_math.floor_f64(py)
+    let oz = xb_math.floor_f64(pz)
+    let dim = lb_command_dim(srv, conn_raw)
+    let found = lb_find_biome(srv, dim, ox, oy, oz, allowed_names, allowed_regs)
+    let .Some(hit) = found else {
+        return lb_tr_or(
+            srv,
+            "commands.locate.biome.not_found",
+            [printable],
+            "Could not find a biome of type \"%s\" nearby",
+        )
+    }
+    let dx = (hit.x - ox).to_i64()
+    let dy = (hit.y - oy).to_i64()
+    let dz = (hit.z - oz).to_i64()
+    let d2 = dx * dx + dy * dy + dz * dz
+    let distance = d2.to_f32().sqrt().floor().to_i32()
+    let coords = "[${hit.x}, ${hit.y}, ${hit.z}]"
+    let display = if is_tag {
+        "$printable (${hit.biome})"
+    } else {
+        printable.clone()
+    }
+    lb_tr_or(
+        srv,
+        "commands.locate.biome.success",
+        [display, coords, "$distance"],
+        "The nearest %s is at %s (%s blocks away)",
+    )
+}

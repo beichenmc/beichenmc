@@ -1,0 +1,975 @@
+/// Edge-case tests for BVIA0002 parsing, packet-ID/block-state/registry
+/// remapping, login/config/play translation, chunks, text, commands, and the
+/// 778 <-> 779 SetGameRule patch.
+namespace xb_via
+
+priv fn push_archive_str(mut out: std.bytes.Bytes, s: str) {
+    out.push_u32_le(s.len().to_u32())
+    out.push_str(s)
+}
+
+priv fn build_fixture(n_vers: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(65536u64)
+    out.push_bytes(std.bytes.of_str("BVIA0002").view_of())
+    out.push_u32_le(n_vers.to_u32())
+    out.push_u32_le(6u32) // tables
+    let counts: [u64; 6] = [9, 6, 23, 10, 151, 73]
+    for t in 0..6u64 {
+        let nc = counts[t]
+        out.push_u32_le(nc.to_u32())
+        for _ in 0..n_vers {
+            for c in 0..nc {
+                out.push_u16_le(c.to_u16())
+            }
+        }
+    }
+    // Block-state hops: identity except hop 14 (777 -> 778) swaps 1 and 2.
+    for hop in 0..(n_vers - 1u64) {
+        out.push_u32_le(4u32)
+        for s in 0..4u64 {
+            if hop == 14u64 && s == 1u64 {
+                out.push_u16_le(2u16)
+            } else if hop == 14u64 && s == 2u64 {
+                out.push_u16_le(1u16)
+            } else {
+                out.push_u16_le(s.to_u16())
+            }
+        }
+        out.push_u32_le(4u32)
+        for s in 0..4u64 {
+            if hop == 14u64 && s == 1u64 {
+                out.push_u16_le(2u16)
+            } else if hop == 14u64 && s == 2u64 {
+                out.push_u16_le(1u16)
+            } else {
+                out.push_u16_le(s.to_u16())
+            }
+        }
+    }
+    // 19 static registries, each hop identity of 4 entries.
+    out.push_u32_le(19u32)
+    for _ in 0..19u64 {
+        for _ in 0..(n_vers - 1u64) {
+            out.push_u32_le(4u32)
+            for s in 0..4u64 {
+                out.push_u16_le(s.to_u16())
+            }
+            out.push_u32_le(4u32)
+            for s in 0..4u64 {
+                out.push_u16_le(s.to_u16())
+            }
+        }
+    }
+    // Named registries: item, block, command_argument_type.
+    out.push_u32_le(3u32)
+    for r in 0..3u64 {
+        if r == 0u64 {
+            push_archive_str(mut out, "minecraft:item")
+        } else if r == 1u64 {
+            push_archive_str(mut out, "minecraft:block")
+        } else {
+            push_archive_str(mut out, "minecraft:command_argument_type")
+        }
+        for _ in 0..n_vers {
+            out.push_u32_le(4u32)
+            for i in 0..4u64 {
+                if r == 0u64 {
+                    if i == 0u64 {
+                        push_archive_str(mut out, "minecraft:air")
+                    } else if i == 1u64 {
+                        push_archive_str(mut out, "minecraft:stone")
+                    } else if i == 2u64 {
+                        push_archive_str(mut out, "minecraft:diamond")
+                    } else {
+                        push_archive_str(mut out, "minecraft:dirt")
+                    }
+                } else if r == 1u64 {
+                    if i == 0u64 {
+                        push_archive_str(mut out, "minecraft:air")
+                    } else if i == 1u64 {
+                        push_archive_str(mut out, "minecraft:stone")
+                    } else if i == 2u64 {
+                        push_archive_str(mut out, "minecraft:dirt")
+                    } else {
+                        push_archive_str(mut out, "minecraft:grass_block")
+                    }
+                } else {
+                    if i == 0u64 {
+                        push_archive_str(mut out, "brigadier:string")
+                    } else if i == 1u64 {
+                        push_archive_str(mut out, "minecraft:word")
+                    } else if i == 2u64 {
+                        push_archive_str(mut out, "minecraft:quoted_string")
+                    } else {
+                        push_archive_str(mut out, "minecraft:greedy_string")
+                    }
+                }
+            }
+        }
+    }
+    out.push_u32_le(0u32) // json pool
+    for _ in 0..n_vers {
+        out.push_u32_le(1u32) // synced registries
+        push_archive_str(mut out, "minecraft:worldgen/biome")
+        out.push_u32_le(0u32) // entries
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+test "archive_rejects_bad_magic_and_truncated" {
+    let bad: [u8; 8] = [0, 0, 0, 0, 0, 0, 0, 0]
+    assert parse_archive(bad) is .None
+    let short: [u8; 4] = [66, 86, 73, 65]
+    assert parse_archive(short) is .None
+    let fixture = build_fixture(16u64)
+    let truncated = fixture[0..(fixture.len() - 4u64)]
+    assert parse_archive(truncated) is .None
+    provide { std.sys.MemFs } {
+        assert load("/definitely/not/a/real/via/data/dir") is .None
+    }
+}
+
+test "mappings_extend_to_779_and_remap_states" {
+    let raw = build_fixture(16u64)
+    let .Some(maps) = parse_archive(raw.view_of()) else { assert false; return }
+    assert maps.version_count() == 17u64
+    // Packet IDs: play clientbound raw 10 -> canonical 10 -> 779 raw 10.
+    assert maps.raw_to_canon(2u8, true, 778u32, 10) is .Some(10u16)
+    assert maps.canon_to_raw(2u8, true, 779u32, 10u16) is .Some(10)
+    assert maps.canon_to_raw(2u8, true, 763u32, 10u16) is .Some(10)
+    assert maps.raw_to_canon(2u8, true, 778u32, 500) is .None
+    assert maps.canon_to_raw(2u8, true, 778u32, 500u16) is .None
+
+    // Block-state hop 14 (777 -> 778) swaps states 1 and 2; 779 aliases 778.
+    assert maps.block_state_count(778u32) == 4u64
+    assert maps.map_block_state(777u32, 778u32, 1) == 2
+    assert maps.map_block_state(777u32, 778u32, 2) == 1
+    assert maps.map_block_state(778u32, 777u32, 2) == 1
+    assert maps.map_block_state(779u32, 777u32, 2) == 1
+    assert maps.map_block_state(777u32, 779u32, 1) == 2
+    assert maps.try_map_block_state(777u32, 778u32, 99) is .None
+    assert maps.try_map_block_state(778u32, 778u32, 3) is .Some(3)
+    assert maps.try_map_block_state(778u32, 778u32, 4) is .None
+    assert maps.try_map_block_state(777u32, 778u32, -1) is .None
+
+    // Static registry mappings and named lookups.
+    assert maps.map_registry(REG_ITEM, 763u32, 779u32, 2) is .Some(2)
+    assert maps.map_registry(99u32, 763u32, 778u32, 0) is .None
+    let .Some(diamond_name) = maps.registry_name(REG_ITEM, 763u32, 2) else { assert false; return }
+    assert diamond_name == "minecraft:diamond"
+    assert maps.registry_id_by_name(REG_ITEM, 763u32, "minecraft:stone") is .Some(1)
+    assert maps.registry_id_by_name(REG_ITEM, 763u32, "stone") is .Some(1)
+    assert maps.registry_id_by_name(REG_ITEM, 763u32, "minecraft:nope") is .None
+    assert maps.registry_id_by_name(REG_COMMAND_ARGUMENT, 769u32, "brigadier:string") is .Some(0)
+    let .Some(greedy_name) = maps.registry_name(REG_COMMAND_ARGUMENT, 769u32, 3) else { assert false; return }
+    assert greedy_name == "minecraft:greedy_string"
+    assert maps.synced_has(778u32, "minecraft:worldgen/biome")
+    assert !maps.synced_has(778u32, "minecraft:enchantment")
+}
+
+test "login_hello_auth_flag_conversion" {
+    let .Some(maps) = parse_archive(build_fixture(16u64).view_of()) else { assert false; return }
+    // Backend 766 sends Hello with auth bool; client 763 lacks it.
+    let body = std.bytes.Bytes.with_capacity(64u64)
+    push_str(mut body, "server")
+    push_byte_array(mut body, [1u8, 2u8])
+    push_byte_array(mut body, [3u8, 4u8])
+    push_bool(mut body, true)
+    let payload = wrap_packet(3, body.view_of())
+    let s_down = ViaSession.new(763u32, 766u32)
+    let out = translate(mut s_down, maps, true, 0u8, payload.view_of()) ?? Vec.new()
+    assert out.len() == 1u64
+    let r = Reader.new(out[0])
+    assert (r.read_varint() ?? -999999) == 3
+    assert (r.read_str(32767u64) ?? "__NONE__") == "server"
+    assert (r.read_byte_array(1024u64) ?? []).len() == 2u64
+    assert (r.read_byte_array(1024u64) ?? []).len() == 2u64
+    assert r.is_empty() // no auth bool for 763
+
+    // Reverse: 763 client (has_uuid bool + optional uuid) -> 766 backend (bare uuid).
+    let body2 = std.bytes.Bytes.with_capacity(64u64)
+    push_str(mut body2, "Player")
+    push_bool(mut body2, true)
+    for i in 0..16u64 {
+        body2.push_byte((i + 1u64).to_u8())
+    }
+    let p2 = wrap_packet(2, body2.view_of())
+    let s_up = ViaSession.new(763u32, 766u32)
+    let out3 = translate(mut s_up, maps, false, 0u8, p2.view_of()) ?? Vec.new()
+    assert out3.len() == 1u64
+    let r3 = Reader.new(out3[0])
+    assert (r3.read_varint() ?? -999999) == 2
+    assert (r3.read_str(32767u64) ?? "__NONE__") == "Player"
+    let uuid = r3.read_uuid_bytes() ?? Vec.new()
+    assert uuid.len() == 16u64
+    assert uuid[0] == 1u8 && uuid[15] == 16u8
+    assert r3.is_empty()
+}
+
+test "known_packs_rewrite_and_echo" {
+    let .Some(maps) = parse_archive(build_fixture(16u64).view_of()) else { assert false; return }
+    let body = std.bytes.Bytes.with_capacity(128u64)
+    push_varint(mut body, 2)
+    push_str(mut body, "minecraft")
+    push_str(mut body, "core")
+    push_str(mut body, "26.4")
+    push_str(mut body, "custom")
+    push_str(mut body, "pack")
+    push_str(mut body, "1.0")
+    let payload = wrap_packet(16, body.view_of())
+    let sess = ViaSession.new(774u32, 778u32)
+    let out = translate(mut sess, maps, true, 1u8, payload.view_of()) ?? Vec.new()
+    assert out.len() == 1u64
+    let r = Reader.new(out[0])
+    assert (r.read_varint() ?? -999999) == 16
+    assert (r.read_varint() ?? -999999) == 2
+    assert (r.read_str(32767u64) ?? "__NONE__") == "minecraft"
+    assert (r.read_str(32767u64) ?? "__NONE__") == "core"
+    assert (r.read_str(32767u64) ?? "__NONE__") == "1.21.11"
+    assert (r.read_str(32767u64) ?? "__NONE__") == "custom"
+    assert (r.read_str(32767u64) ?? "__NONE__") == "pack"
+    assert (r.read_str(32767u64) ?? "__NONE__") == "1.0"
+
+    // Client accepts its core pack -> backend receives the backend's core pack.
+    let c2s = std.bytes.Bytes.with_capacity(64u64)
+    push_varint(mut c2s, 1)
+    push_str(mut c2s, "minecraft")
+    push_str(mut c2s, "core")
+    push_str(mut c2s, "1.21.11")
+    let cp = wrap_packet(9, c2s.view_of())
+    let out2 = translate(mut sess, maps, false, 1u8, cp.view_of()) ?? Vec.new()
+    assert out2.len() == 1u64
+    let r2 = Reader.new(out2[0])
+    assert (r2.read_varint() ?? -999999) == 9
+    assert (r2.read_varint() ?? -999999) == 1
+    assert (r2.read_str(32767u64) ?? "__NONE__") == "minecraft"
+    assert (r2.read_str(32767u64) ?? "__NONE__") == "core"
+    assert (r2.read_str(32767u64) ?? "__NONE__") == "26.4"
+}
+
+test "block_update_section_update_and_chunk_palette" {
+    let .Some(maps) = parse_archive(build_fixture(16u64).view_of()) else { assert false; return }
+    let sess = ViaSession.new(778u32, 777u32)
+    // BlockUpdate: pos + state 1 -> 2.
+    let b = std.bytes.Bytes.with_capacity(16u64)
+    for _ in 0..8u64 {
+        b.push_byte(0u8)
+    }
+    push_varint(mut b, 1)
+    let p = wrap_packet(11, b.view_of())
+    let out = translate(mut sess, maps, true, 2u8, p.view_of()) ?? Vec.new()
+    let r = Reader.new(out[0])
+    assert (r.read_varint() ?? -999999) == 11
+    let _pos = r.read_bytes(8u64) ?? []
+    assert (r.read_varint() ?? -999999) == 2
+
+    // SectionBlocksUpdate: state 1 at local 5 -> state 2 at local 5.
+    let sb = std.bytes.Bytes.with_capacity(24u64)
+    for _ in 0..8u64 {
+        sb.push_byte(0u8)
+    }
+    push_varint(mut sb, 1)
+    push_varlong(mut sb, (1i64 << 12i64) | 5i64)
+    let sp = wrap_packet(95, sb.view_of())
+    let sout = translate(mut sess, maps, true, 2u8, sp.view_of()) ?? Vec.new()
+    let sr = Reader.new(sout[0])
+    assert (sr.read_varint() ?? -999999) == 95
+    let _pos2 = sr.read_bytes(8u64) ?? []
+    assert (sr.read_varint() ?? -999999) == 1
+    let packed = sr.read_varlong() ?? -1i64
+    assert (packed & 0xFFFi64) == 5i64
+    assert (packed >> 12i64) == 2i64
+
+    // LevelChunkWithLight 777 -> 778: one section with single block state 1
+    // (mapped to 2) and single biome 0 (4x4x4 -> 16x16x16 expansion).
+    let chunk = std.bytes.Bytes.with_capacity(128u64)
+    chunk.push_u32_be(0u32) // x
+    chunk.push_u32_be(0u32) // z
+    push_varint(mut chunk, 0) // heightmaps count
+    let sections = std.bytes.Bytes.with_capacity(64u64)
+    push_i16(mut sections, 1i16) // non_empty_block_count
+    push_i16(mut sections, 0i16) // fluid_count (26.1+)
+    sections.push_byte(0u8) // block bpe 0
+    push_varint(mut sections, 1) // block state
+    sections.push_byte(0u8) // biome bpe 0
+    push_varint(mut sections, 0) // biome id
+    push_byte_array(mut chunk, sections.view_of())
+    push_varint(mut chunk, 0) // block entities
+    for _ in 0..4u64 {
+        push_varint(mut chunk, 0) // byte bitsets (26.3+)
+    }
+    push_varint(mut chunk, 0) // sky updates
+    push_varint(mut chunk, 0) // block updates
+    let cp = wrap_packet(51, chunk.view_of())
+    let cout = translate(mut sess, maps, true, 2u8, cp.view_of()) ?? Vec.new()
+    let cr = Reader.new(cout[0])
+    assert (cr.read_varint() ?? -999999) == 51
+    let _xz = cr.read_bytes(8u64) ?? []
+    assert (cr.read_varint() ?? -999999) == 0 // heightmaps count
+    let sec_out = cr.read_byte_array(1048576u64) ?? []
+    let rr = Reader.new(sec_out)
+    assert (rr.read_i16() ?? 32767i16) == 1i16
+    assert (rr.read_i16() ?? 32767i16) == 0i16
+    assert (rr.read_u8() ?? 0xFEu8) == 0u8
+    assert (rr.read_varint() ?? -999999) == 2
+    // Biome container expanded to 4096 entries, single-valued palette 0.
+    assert (rr.read_u8() ?? 0xFEu8) == 0u8
+    assert (rr.read_varint() ?? -999999) == 0
+    assert rr.is_empty()
+}
+
+test "text_json_nbt_and_event_schema_conversion" {
+    let .Some(maps) = parse_archive(build_fixture(16u64).view_of()) else { assert false; return }
+    // NBT String tag -> JSON string for 764 client.
+    let nbt = std.bytes.Bytes.with_capacity(16u64)
+    nbt.push_byte(8u8)
+    nbt.push_u16_be(2u16)
+    nbt.push_str("Hi")
+    let out = std.bytes.Bytes.with_capacity(16u64)
+    let nr = Reader.new(nbt.view_of())
+    copy_text_nbt(mut nr, mut out, 778u32, 764u32) ?? ()
+    let r = Reader.new(out.view_of())
+    let json = r.read_str(MAX_JSON_TEXT_CHARS) ?? "__NONE__"
+    assert json == "\"Hi\""
+    assert r.is_empty()
+
+    // JSON object -> NBT compound for 778 client. Protocol 764 sends the
+    // JSON text component as a VarInt-length-prefixed string.
+    let js = std.bytes.Bytes.with_capacity(64u64)
+    push_str(mut js, "{\"text\":\"Hi\",\"bold\":true}")
+    let out2 = std.bytes.Bytes.with_capacity(32u64)
+    let jr = Reader.new(js.view_of())
+    copy_text_nbt(mut jr, mut out2, 764u32, 778u32) ?? ()
+    let rr = Reader.new(out2.view_of())
+    assert (rr.read_u8() ?? 0xFEu8) == 10u8 // compound root (nameless for 764+)
+    // Contains the "text" key and string value.
+    let found = false
+    let ob = out2.view_of()
+    for i in 0..(ob.len() - 5u64) {
+        if ob[i] == 116u8 && ob[i + 1u64] == 101u8 && ob[i + 2u64] == 120u8 && ob[i + 3u64] == 116u8 {
+            found = true
+        }
+    }
+    assert found
+
+    // Legacy camelCase clickEvent -> modern snake_case click_event.
+    let legacy = std.bytes.Bytes.with_capacity(96u64)
+    legacy.push_byte(10u8) // root compound nameless
+    legacy.push_byte(8u8) // text: Hi
+    legacy.push_u16_be(4u16)
+    legacy.push_str("text")
+    legacy.push_u16_be(2u16)
+    legacy.push_str("Hi")
+    legacy.push_byte(10u8) // clickEvent compound
+    legacy.push_u16_be(10u16)
+    legacy.push_str("clickEvent")
+    legacy.push_byte(8u8) // action: open_url
+    legacy.push_u16_be(6u16)
+    legacy.push_str("action")
+    legacy.push_u16_be(8u16)
+    legacy.push_str("open_url")
+    legacy.push_byte(8u8) // value: https://a
+    legacy.push_u16_be(5u16)
+    legacy.push_str("value")
+    legacy.push_u16_be(9u16)
+    legacy.push_str("https://a")
+    legacy.push_byte(0u8) // end clickEvent
+    legacy.push_byte(0u8) // end root
+    let out3 = std.bytes.Bytes.with_capacity(128u64)
+    let lr = Reader.new(legacy.view_of())
+    copy_text_nbt(mut lr, mut out3, 769u32, 770u32) ?? ()
+    let ob3 = out3.view_of()
+    let found_modern = false
+    let found_url = false
+    for i in 0..(ob3.len() - 4u64) {
+        if ob3[i] == 99u8 && ob3[i + 1u64] == 108u8 && ob3[i + 2u64] == 105u8 && ob3[i + 3u64] == 99u8 && ob3[i + 4u64] == 107u8 {
+            found_modern = true
+        }
+        if ob3[i] == 117u8 && ob3[i + 1u64] == 114u8 && ob3[i + 2u64] == 108u8 {
+            found_url = true
+        }
+    }
+    assert found_modern
+    assert found_url
+}
+
+test "commands_parser_id_rewrite_769_to_778" {
+    let .Some(maps) = parse_archive(build_fixture(16u64).view_of()) else { assert false; return }
+    let body = std.bytes.Bytes.with_capacity(64u64)
+    push_varint(mut body, 2) // two nodes
+    body.push_byte(0u8) // root literal? flags 0
+    push_varint(mut body, 1)
+    push_varint(mut body, 1) // child 1
+    body.push_byte(0x02u8) // argument node
+    push_varint(mut body, 0) // no children
+    push_str(mut body, "x")
+    push_varint(mut body, 0) // brigadier:string (fixture id 0)
+    push_varint(mut body, 2) // GREEDY_PHRASE
+    push_varint(mut body, 0) // root index
+    let p = wrap_packet(21, body.view_of())
+    let sess = ViaSession.new(778u32, 769u32)
+    let out = translate(mut sess, maps, true, 2u8, p.view_of()) ?? Vec.new()
+    assert out.len() == 1u64
+    let r = Reader.new(out[0])
+    assert (r.read_varint() ?? -999999) == 21
+    assert (r.read_varint() ?? -999999) == 2
+    assert (r.read_u8() ?? 0xFEu8) == 0u8
+    assert (r.read_varint() ?? -999999) == 1
+    assert (r.read_varint() ?? -999999) == 1
+    assert (r.read_u8() ?? 0xFEu8) == 0x02u8
+    assert (r.read_varint() ?? -999999) == 0
+    assert (r.read_str(32767u64) ?? "__NONE__") == "x"
+    // 26.4 (778) uses minecraft:greedy_string = fixture id 3.
+    assert (r.read_varint() ?? -999999) == 3
+    assert (r.read_varint() ?? -999999) == 0
+}
+
+test "set_game_rule_778_779_patch" {
+    let .Some(maps) = parse_archive(build_fixture(16u64).view_of()) else { assert false; return }
+    // 779 client -> 778 backend: id 0 -> minecraft:advance_time.
+    let b779 = std.bytes.Bytes.with_capacity(32u64)
+    push_varint(mut b779, 1)
+    push_varint(mut b779, 0)
+    push_str(mut b779, "true")
+    let p = wrap_packet(61, b779.view_of())
+    let s1 = ViaSession.new(779u32, 778u32)
+    let out = translate(mut s1, maps, false, 2u8, p.view_of()) ?? Vec.new()
+    assert out.len() == 1u64
+    let r = Reader.new(out[0])
+    assert (r.read_varint() ?? -999999) == 61
+    assert (r.read_varint() ?? -999999) == 1
+    assert (r.read_str(32767u64) ?? "__NONE__") == "minecraft:advance_time"
+    assert (r.read_str(32767u64) ?? "__NONE__") == "true"
+
+    // 778 client -> 779 backend: key -> id 0.
+    let b778 = std.bytes.Bytes.with_capacity(32u64)
+    push_varint(mut b778, 1)
+    push_str(mut b778, "minecraft:advance_time")
+    push_str(mut b778, "false")
+    let p2 = wrap_packet(61, b778.view_of())
+    let s2 = ViaSession.new(778u32, 779u32)
+    let out2 = translate(mut s2, maps, false, 2u8, p2.view_of()) ?? Vec.new()
+    assert out2.len() == 1u64
+    let r2 = Reader.new(out2[0])
+    assert (r2.read_varint() ?? -999999) == 61
+    assert (r2.read_varint() ?? -999999) == 1
+    assert (r2.read_varint() ?? -999999) == 0
+    assert (r2.read_str(32767u64) ?? "__NONE__") == "false"
+
+    // Unknown keys and >64-unit values are dropped.
+    let b3 = std.bytes.Bytes.with_capacity(64u64)
+    push_varint(mut b3, 2)
+    push_str(mut b3, "minecraft:unknown_rule")
+    push_str(mut b3, "1")
+    push_str(mut b3, "minecraft:advance_time")
+    push_str(mut b3, "12345678901234567890123456789012345678901234567890123456789012345")
+    let p3 = wrap_packet(61, b3.view_of())
+    let s3 = ViaSession.new(778u32, 779u32)
+    let out3 = translate(mut s3, maps, false, 2u8, p3.view_of()) ?? Vec.new()
+    assert out3.len() == 0u64
+}
+
+test "legacy_ack_chat_movement_shaping" {
+    let .Some(maps) = parse_archive(build_fixture(16u64).view_of()) else { assert false; return }
+
+    // 778 backend PlayerPosition (new layout) -> 767 client (old layout).
+    let pp = std.bytes.Bytes.with_capacity(64u64)
+    push_varint(mut pp, 7)
+    push_f64(mut pp, 1.5f64)
+    push_f64(mut pp, 64.0f64)
+    push_f64(mut pp, -2.5f64)
+    push_f64(mut pp, 0.0f64)
+    push_f64(mut pp, 0.0f64)
+    push_f64(mut pp, 0.0f64)
+    push_f32(mut pp, 90.0f32)
+    push_f32(mut pp, 15.0f32)
+    push_i32(mut pp, 0)
+    let pp_pkt = wrap_packet(78, pp.view_of())
+    let sess = ViaSession.new(767u32, 778u32)
+    let out = translate(mut sess, maps, true, 2u8, pp_pkt.view_of()) ?? Vec.new()
+    assert out.len() == 1u64
+    let r = Reader.new(out[0])
+    assert (r.read_varint() ?? -1) == 78
+    assert (r.read_f64() ?? 0.0f64) == 1.5f64
+    assert (r.read_f64() ?? 0.0f64) == 64.0f64
+    assert (r.read_f64() ?? 0.0f64) == -2.5f64
+    assert (r.read_f32() ?? 0.0f32) == 90.0f32
+    assert (r.read_f32() ?? 0.0f32) == 15.0f32
+    assert (r.read_i8() ?? -1i8) == 0i8
+    assert (r.read_varint() ?? -1) == 7
+    assert r.is_empty()
+
+    // 767 client AcceptTeleportation (id only) -> 778 backend echoes tracked coords.
+    let ack = std.bytes.Bytes.with_capacity(8u64)
+    push_varint(mut ack, 7)
+    let ack_pkt = wrap_packet(0, ack.view_of())
+    let out2 = translate(mut sess, maps, false, 2u8, ack_pkt.view_of()) ?? Vec.new()
+    assert out2.len() == 1u64
+    let r2 = Reader.new(out2[0])
+    assert (r2.read_varint() ?? -1) == 0
+    assert (r2.read_varint() ?? -1) == 7
+    assert (r2.read_f64() ?? 0.0f64) == 1.5f64
+    assert (r2.read_f64() ?? 0.0f64) == 64.0f64
+    assert (r2.read_f64() ?? 0.0f64) == -2.5f64
+    assert (r2.read_f32() ?? 0.0f32) == 90.0f32
+    assert (r2.read_f32() ?? 0.0f32) == 15.0f32
+    assert r2.is_empty()
+
+    // 767 client Chat -> 778 backend appends checksum byte 0.
+    let chat = std.bytes.Bytes.with_capacity(64u64)
+    push_str(mut chat, "hi")
+    push_i64(mut chat, 123i64)
+    push_i64(mut chat, 0i64)
+    chat.push_byte(0u8)
+    push_varint(mut chat, 0)
+    chat.push_byte(0u8)
+    chat.push_byte(0u8)
+    chat.push_byte(0u8)
+    let chat_pkt = wrap_packet(6, chat.view_of())
+    let out3 = translate(mut sess, maps, false, 2u8, chat_pkt.view_of()) ?? Vec.new()
+    assert out3.len() == 1u64
+    let chat_out = out3[0].clone()
+    let cob = chat_out.view_of()
+    assert cob.len() == chat_pkt.len() + 1u64
+    assert cob[cob.len() - 1u64] == 0u8
+
+    // 767 client MovePlayerPos -> 778 backend plus synthetic ClientTickEnd.
+    let mv = std.bytes.Bytes.with_capacity(32u64)
+    push_f64(mut mv, 0.5f64)
+    push_f64(mut mv, 64.0f64)
+    push_f64(mut mv, 0.5f64)
+    mv.push_byte(1u8)
+    let mv_pkt = wrap_packet(32, mv.view_of())
+    let out4 = translate(mut sess, maps, false, 2u8, mv_pkt.view_of()) ?? Vec.new()
+    assert out4.len() == 2u64
+    let r4 = Reader.new(out4[0])
+    assert (r4.read_varint() ?? -1) == 32
+    let r4b = Reader.new(out4[1])
+    assert (r4b.read_varint() ?? -1) == 14
+    assert r4b.is_empty()
+
+    // 763 signed chat command (canonical 8) -> 778 unsigned command body.
+    let sess_old = ViaSession.new(763u32, 778u32)
+    let cmd = std.bytes.Bytes.with_capacity(64u64)
+    push_str(mut cmd, "time set day")
+    push_i64(mut cmd, 5i64)
+    push_i64(mut cmd, 0i64)
+    push_varint(mut cmd, 0)
+    push_varint(mut cmd, 0)
+    cmd.push_byte(0u8)
+    cmd.push_byte(0u8)
+    cmd.push_byte(0u8)
+    let cmd_pkt = wrap_packet(8, cmd.view_of())
+    let out5 = translate(mut sess_old, maps, false, 2u8, cmd_pkt.view_of()) ?? Vec.new()
+    assert out5.len() == 1u64
+    let r5 = Reader.new(out5[0])
+    assert (r5.read_varint() ?? -1) == 8
+    assert (r5.read_str(32767u64) ?? "__NONE__") == "time set day"
+    assert r5.is_empty()
+}
+
+test "malformed_payloads_and_drains" {
+    let .Some(maps) = parse_archive(build_fixture(16u64).view_of()) else { assert false; return }
+    let sess = ViaSession.new(763u32, 778u32)
+    let empty: [u8; 0] = []
+    assert translate(mut sess, maps, true, 2u8, empty) is .None
+    let bad_id: [u8; 5] = [0xFF, 0xFF, 0xFF, 0xFF, 0xFF]
+    assert translate(mut sess, maps, true, 2u8, bad_id) is .None
+    // Unknown canonical raw ID -> dropped.
+    let unknown = wrap_packet(999, empty)
+    let out = translate(mut sess, maps, true, 2u8, unknown.view_of()) ?? Vec.new()
+    assert out.len() == 0u64
+    // Malformed Hello body.
+    let hello = wrap_packet(3, [0u8, 1u8])
+    assert translate(mut sess, maps, true, 0u8, hello.view_of()) is .None
+    // Draining pending backend packets clears them.
+    assert drain_backend(mut sess).len() == 0u64
+}
+
+test "lp_vec3_writes_full_six_bytes_and_roundtrips" {
+    let out = std.bytes.Bytes.with_capacity(16u64)
+    write_lp_vec3(mut out, 0.25f64, -0.5f64, 0.75f64)
+    let raw = finish(move out)
+    assert raw.len() == 6u64
+    let r = Reader.new(raw.view_of())
+    let .Some((x, y, z)) = read_lp_vec3(mut r) else { assert false; return }
+    assert r.is_empty()
+    assert std.f64.abs(x - 0.25f64) < 0.002f64
+    assert std.f64.abs(y + 0.5f64) < 0.002f64
+    assert std.f64.abs(z - 0.75f64) < 0.002f64
+
+    // Zero vector encodes as single byte 0.
+    let zero = std.bytes.Bytes.with_capacity(4u64)
+    write_lp_vec3(mut zero, 0.0f64, 0.0f64, 0.0f64)
+    let zraw = finish(move zero)
+    assert zraw.len() == 1u64
+    assert zraw[0] == 0u8
+}
+
+test "update_advancements_relocates_xy_between_26_4_1_and_26_1" {
+    let .Some(maps) = parse_archive(build_fixture(17u64).view_of()) else { assert false; return }
+    let body = std.bytes.Bytes.with_capacity(128u64)
+    push_bool(mut body, true) // reset
+    push_varint(mut body, 1) // 1 advancement
+    push_str(mut body, "minecraft:recipes/decorations/crafting_table")
+    push_bool(mut body, true) // has_parent
+    push_str(mut body, "minecraft:recipes/root")
+    push_bool(mut body, true) // has_display
+    // title & description (nameless NBT TAG_String)
+    body.push_byte(8u8)
+    body.push_u16_be(1u16)
+    body.push_str("T")
+    body.push_byte(8u8)
+    body.push_u16_be(1u16)
+    body.push_str("D")
+    // 26.4.1 ItemStackTemplate icon: item=1, count=1, added=0, removed=0
+    push_varint(mut body, 1)
+    push_varint(mut body, 1)
+    push_varint(mut body, 0)
+    push_varint(mut body, 0)
+    push_varint(mut body, 0) // frame_type
+    push_i32(mut body, 0) // flags
+    // requirements
+    push_varint(mut body, 1)
+    push_varint(mut body, 1)
+    push_str(mut body, "has_the_recipe")
+    push_bool(mut body, false) // sends_telemetry
+    // 26.3+ relocated x/y coords
+    push_f32(mut body, 3.5f32)
+    push_f32(mut body, -2.0f32)
+    // removed + progress + show
+    push_varint(mut body, 0)
+    push_varint(mut body, 0)
+    push_bool(mut body, true)
+
+    let pkt = wrap_packet(PLAY_S2C_UPDATE_ADVANCEMENTS.to_i32(), body.view_of())
+    let sess = ViaSession.new(775u32, 779u32)
+    let out = translate(mut sess, maps, true, 2u8, pkt.view_of()) ?? Vec.new()
+    assert out.len() == 1u64
+    let r = Reader.new(out[0])
+    assert (r.read_varint() ?? -1) == PLAY_S2C_UPDATE_ADVANCEMENTS.to_i32()
+    assert (r.read_bool() ?? false) == true
+    assert (r.read_varint() ?? -1) == 1
+    assert (r.read_str(32767u64) ?? "") == "minecraft:recipes/decorations/crafting_table"
+    assert (r.read_bool() ?? false) == true
+    assert (r.read_str(32767u64) ?? "") == "minecraft:recipes/root"
+    assert (r.read_bool() ?? false) == true // has_display
+    // Skip title + description TAG_String
+    assert (r.read_u8() ?? 0u8) == 8u8
+    let _ = r.read_bytes(3u64)
+    assert (r.read_u8() ?? 0u8) == 8u8
+    let _ = r.read_bytes(3u64)
+    // 775 (26.1) keeps ItemStackTemplate icon
+    assert (r.read_varint() ?? -1) == 1
+    assert (r.read_varint() ?? -1) == 1
+    assert (r.read_varint() ?? -1) == 0
+    assert (r.read_varint() ?? -1) == 0
+    assert (r.read_varint() ?? -1) == 0 // frame_type
+    assert (r.read_i32() ?? -1) == 0 // flags
+    // x/y moved inside displayData for 775
+    assert (r.read_f32() ?? 0.0f32) == 3.5f32
+    assert (r.read_f32() ?? 0.0f32) == -2.0f32
+    // requirements + telemetry + removed + progress + show
+    assert (r.read_varint() ?? -1) == 1
+    assert (r.read_varint() ?? -1) == 1
+    assert (r.read_str(32767u64) ?? "") == "has_the_recipe"
+    assert (r.read_bool() ?? true) == false
+    assert (r.read_varint() ?? -1) == 0
+    assert (r.read_varint() ?? -1) == 0
+    assert (r.read_bool() ?? false) == true
+    assert r.is_empty()
+}
+
+test "update_recipes_translates_property_sets_and_stonecutter_slot_display" {
+    let .Some(maps) = parse_archive(build_fixture(17u64).view_of()) else { assert false; return }
+    let body = std.bytes.Bytes.with_capacity(64u64)
+    push_varint(mut body, 1) // 1 property set
+    push_str(mut body, "minecraft:smithing_base")
+    push_varint(mut body, 2)
+    push_varint(mut body, 1)
+    push_varint(mut body, 2)
+    push_varint(mut body, 1) // 1 stonecutter recipe
+    // IDSet::Named("minecraft:stone")
+    push_varint(mut body, 0)
+    push_str(mut body, "minecraft:stone")
+    // SlotDisplay::empty (id 0)
+    push_varint(mut body, 0)
+
+    let pkt = wrap_packet(PLAY_S2C_UPDATE_RECIPES.to_i32(), body.view_of())
+    let sess = ViaSession.new(774u32, 779u32)
+    let out = translate(mut sess, maps, true, 2u8, pkt.view_of()) ?? Vec.new()
+    assert out.len() == 1u64
+    let r = Reader.new(out[0])
+    assert (r.read_varint() ?? -1) == PLAY_S2C_UPDATE_RECIPES.to_i32()
+    assert (r.read_varint() ?? -1) == 1
+    assert (r.read_str(32767u64) ?? "") == "minecraft:smithing_base"
+    assert (r.read_varint() ?? -1) == 2
+    assert (r.read_varint() ?? -1) == 1
+    assert (r.read_varint() ?? -1) == 2
+    assert (r.read_varint() ?? -1) == 1
+    assert (r.read_varint() ?? -1) == 0
+    assert (r.read_str(32767u64) ?? "") == "minecraft:stone"
+    assert (r.read_varint() ?? -1) == 0
+    assert r.is_empty()
+}
+
+test "teleport_echo_suppresses_matching_companion_move_and_keeps_changed" {
+    let .Some(maps) = parse_archive(build_fixture(17u64).view_of()) else { assert false; return }
+    let sess = ViaSession.new(775u32, 779u32)
+    let pp = std.bytes.Bytes.with_capacity(64u64)
+    push_varint(mut pp, 42)
+    push_f64(mut pp, 10.5f64)
+    push_f64(mut pp, 64.0f64)
+    push_f64(mut pp, -3.5f64)
+    push_f64(mut pp, 0.0f64)
+    push_f64(mut pp, 0.0f64)
+    push_f64(mut pp, 0.0f64)
+    push_f32(mut pp, 90.0f32)
+    push_f32(mut pp, 12.0f32)
+    push_i32(mut pp, 0)
+    let pp_pkt = wrap_packet(PLAY_S2C_PLAYER_POSITION.to_i32(), pp.view_of())
+    let _ = translate(mut sess, maps, true, 2u8, pp_pkt.view_of()) ?? Vec.new()
+
+    // 775 client sends ID-only AcceptTeleportation.
+    let ack = std.bytes.Bytes.with_capacity(8u64)
+    push_varint(mut ack, 42)
+    let ack_pkt = wrap_packet(PLAY_C2S_ACCEPT_TELEPORTATION.to_i32(), ack.view_of())
+    let ack_out = translate(mut sess, maps, false, 2u8, ack_pkt.view_of()) ?? Vec.new()
+    assert ack_out.len() == 1u64
+
+    // Immediately following matching MovePlayerPosRot (flags=0) is suppressed.
+    let echo = std.bytes.Bytes.with_capacity(40u64)
+    push_f64(mut echo, 10.5f64)
+    push_f64(mut echo, 64.0f64)
+    push_f64(mut echo, -3.5f64)
+    push_f32(mut echo, 90.0f32)
+    push_f32(mut echo, 12.0f32)
+    echo.push_byte(0u8)
+    let echo_pkt = wrap_packet(PLAY_C2S_MOVE_PLAYER_POS_ROT.to_i32(), echo.view_of())
+    let suppressed = translate(mut sess, maps, false, 2u8, echo_pkt.view_of()) ?? Vec.new()
+    assert suppressed.len() == 0u64
+
+    // Subsequent MovePlayerPosRot with the same coords is forwarded normally.
+    let forwarded = translate(mut sess, maps, false, 2u8, echo_pkt.view_of()) ?? Vec.new()
+    assert forwarded.len() == 1u64
+}
+
+test "set_equipment_strips_empty_body_saddle_and_swing_downgrades" {
+    let .Some(maps) = parse_archive(build_fixture(17u64).view_of()) else { assert false; return }
+    let sess = ViaSession.new(775u32, 779u32)
+    play_set_entity_type(mut sess.play, 7, "minecraft:player")
+
+    // Mainhand=stone (slot 0, has_more) + empty Body (slot 6, has_more) + empty Saddle (slot 7).
+    let eq = std.bytes.Bytes.with_capacity(32u64)
+    push_varint(mut eq, 7)
+    eq.push_byte(0x80u8)
+    push_varint(mut eq, 1)
+    push_varint(mut eq, 1)
+    push_varint(mut eq, 0)
+    push_varint(mut eq, 0)
+    eq.push_byte(0x86u8)
+    push_varint(mut eq, 0)
+    eq.push_byte(0x07u8)
+    push_varint(mut eq, 0)
+    let eq_pkt = wrap_packet(PLAY_S2C_SET_EQUIPMENT.to_i32(), eq.view_of())
+    let eq_out = translate(mut sess, maps, true, 2u8, eq_pkt.view_of()) ?? Vec.new()
+    assert eq_out.len() == 1u64
+    let er = Reader.new(eq_out[0])
+    assert (er.read_varint() ?? -1) == PLAY_S2C_SET_EQUIPMENT.to_i32()
+    assert (er.read_varint() ?? -1) == 7
+    assert (er.read_u8() ?? 0xFFu8) == 0u8 // last flag cleared after stripping 6 & 7
+    assert (er.read_varint() ?? -1) == 1
+    assert (er.read_varint() ?? -1) == 1
+    assert (er.read_varint() ?? -1) == 0
+    assert (er.read_varint() ?? -1) == 0
+    assert er.is_empty()
+
+    // SwingAnimation (779) -> Animate (775).
+    let sw = std.bytes.Bytes.with_capacity(16u64)
+    push_varint(mut sw, 7)
+    push_varint(mut sw, 0) // main hand
+    push_varint(mut sw, 1) // swing anim
+    push_varint(mut sw, 6) // duration
+    let sw_pkt = wrap_packet(PLAY_S2C_SWING_ANIMATION.to_i32(), sw.view_of())
+    let sw_out = translate(mut sess, maps, true, 2u8, sw_pkt.view_of()) ?? Vec.new()
+    assert sw_out.len() == 1u64
+    let sr = Reader.new(sw_out[0])
+    assert (sr.read_varint() ?? -1) == PLAY_S2C_ANIMATE.to_i32()
+    assert (sr.read_varint() ?? -1) == 7
+    assert (sr.read_u8() ?? 0xFFu8) == 0u8
+    assert sr.is_empty()
+}
+
+test "set_entity_data_non_player_index_18_no_double_consume" {
+    let .Some(maps) = parse_archive(build_fixture(17u64).view_of()) else { assert false; return }
+    // Wire payload captured from a non-player mob (e.g. zombie/husk/misc entity with index 18 = MS_INT(1)):
+    // eid=2, (0, BYTE, 0), (6, POSE, 0), (9, FLOAT, 1.0), (15, BYTE, 0), (16, BOOL, 0), (17, BOOL, 0), (18, INT, 1), 0xff
+    let body: [u8; 26] = [
+        0x02,
+        0x00, 0x00, 0x00,
+        0x06, 0x14, 0x00,
+        0x09, 0x03, 0x3f, 0x80, 0x00, 0x00,
+        0x0f, 0x00, 0x00,
+        0x10, 0x08, 0x00,
+        0x11, 0x08, 0x00,
+        0x12, 0x01, 0x01,
+        0xff,
+    ]
+    let pairs: [(u32, u32); 3] = [(778u32, 774u32), (779u32, 774u32), (779u32, 775u32)]
+    for pi in 0..pairs.len() {
+        let (src, dst) = pairs[pi]
+        let cfg = ConfigState.new()
+        let out_opt = translate_set_entity_data(maps, body, src, dst, "", cfg)
+        let .Some(out) = out_opt else { assert false; return }
+        // Also ensure a named non-player mob never fails with double-consume.
+        assert translate_set_entity_data(maps, body, src, dst, "minecraft:iron_golem", ConfigState.new()) is .Some(_)
+        let r = Reader.new(out.view_of())
+        assert (r.read_varint() ?? -1) == 2
+        let saw_18 = false
+        let src_table = meta_table(dst)
+        loop {
+            let idx = r.read_u8() ?? 254u8
+            if idx == 255u8 {
+                break
+            }
+            let sid = r.read_varint() ?? -1
+            let ser = meta_from_id(src_table, sid) ?? 255u8
+            if idx == 18u8 {
+                assert ser == MS_INT
+                assert (r.read_varint() ?? -1) == 1
+                saw_18 = true
+            } else if ser == MS_BYTE || ser == MS_BOOL {
+                let _ = r.read_u8()
+            } else if ser == MS_POSE || ser == MS_INT {
+                let _ = r.read_varint()
+            } else if ser == MS_FLOAT {
+                let _ = r.read_f32()
+            } else {
+                assert false
+            }
+        }
+        assert saw_18
+        assert r.is_empty()
+    }
+}
+
+test "copy_text_nbt_preserves_hover_show_entity_int_array_and_all_nbt_tags" {
+    // Build a 26.4.1 (779) nameless Network NBT text component containing a
+    // hover_event {action: "show_entity", id: "minecraft:player", name: "ProxyA", uuid: IntArray(4)}
+    // plus Short, Long, Float, Double, ByteArray, LongArray, and List tags.
+    let nbt = std.bytes.Bytes.with_capacity(256u64)
+    nbt.push_byte(10u8) // root compound (nameless)
+    // text: "ProxyA"
+    nbt.push_byte(8u8)
+    nbt.push_u16_be(4u16)
+    nbt.push_str("text")
+    nbt.push_u16_be(6u16)
+    nbt.push_str("ProxyA")
+    // hover_event compound
+    nbt.push_byte(10u8)
+    nbt.push_u16_be(11u16)
+    nbt.push_str("hover_event")
+    nbt.push_byte(8u8)
+    nbt.push_u16_be(6u16)
+    nbt.push_str("action")
+    nbt.push_u16_be(11u16)
+    nbt.push_str("show_entity")
+    nbt.push_byte(8u8)
+    nbt.push_u16_be(2u16)
+    nbt.push_str("id")
+    nbt.push_u16_be(16u16)
+    nbt.push_str("minecraft:player")
+    nbt.push_byte(8u8)
+    nbt.push_u16_be(4u16)
+    nbt.push_str("name")
+    nbt.push_u16_be(6u16)
+    nbt.push_str("ProxyA")
+    nbt.push_byte(11u8) // TAG_Int_Array uuid
+    nbt.push_u16_be(4u16)
+    nbt.push_str("uuid")
+    push_i32(mut nbt, 4)
+    push_i32(mut nbt, 1)
+    push_i32(mut nbt, 2)
+    push_i32(mut nbt, 3)
+    push_i32(mut nbt, 4)
+    nbt.push_byte(0u8) // end hover_event
+    // Scalar/array tag coverage
+    nbt.push_byte(2u8) // TAG_Short
+    nbt.push_u16_be(1u16)
+    nbt.push_str("s")
+    nbt.push_u16_be(7u16)
+    nbt.push_byte(4u8) // TAG_Long
+    nbt.push_u16_be(1u16)
+    nbt.push_str("l")
+    push_i64(mut nbt, 1234567890123i64)
+    nbt.push_byte(5u8) // TAG_Float
+    nbt.push_u16_be(1u16)
+    nbt.push_str("f")
+    nbt.push_u32_be(std.f32.to_bits(1.5f32))
+    nbt.push_byte(6u8) // TAG_Double
+    nbt.push_u16_be(1u16)
+    nbt.push_str("d")
+    nbt.push_u64_be(std.f64.to_bits(2.25f64))
+    nbt.push_byte(7u8) // TAG_Byte_Array
+    nbt.push_u16_be(2u16)
+    nbt.push_str("ba")
+    push_i32(mut nbt, 2)
+    nbt.push_byte(1u8)
+    nbt.push_byte(2u8)
+    nbt.push_byte(12u8) // TAG_Long_Array
+    nbt.push_u16_be(2u16)
+    nbt.push_str("la")
+    push_i32(mut nbt, 2)
+    push_i64(mut nbt, 10i64)
+    push_i64(mut nbt, -20i64)
+    nbt.push_byte(9u8) // TAG_List of TAG_Int_Array (1 elem)
+    nbt.push_u16_be(2u16)
+    nbt.push_str("li")
+    nbt.push_byte(11u8)
+    push_i32(mut nbt, 1)
+    push_i32(mut nbt, 1)
+    push_i32(mut nbt, 99)
+    nbt.push_byte(0u8) // end root
+
+    // 779 -> 775 (NBT, modern hover_event) and 779 -> 774 (NBT, modern hover_event)
+    let nbt_dsts: [u32; 2] = [775u32, 774u32]
+    for di in 0..nbt_dsts.len() {
+        let dst = nbt_dsts[di]
+        let r = Reader.new(nbt.view_of())
+        let out = std.bytes.Bytes.with_capacity(256u64)
+        let ok = copy_text_nbt(mut r, mut out, 779u32, dst)
+        assert ok is .Some(())
+        assert r.is_empty()
+        let rr = Reader.new(out.view_of())
+        let parsed = parse_text_nbt(mut rr, dst)
+        let .Some(tv) = parsed else { assert false; return }
+        assert rr.is_empty()
+        let .Some(he) = comp_get(tv.clone(), "hover_event") else { assert false; return }
+        let .Some(uuid) = comp_get(he, "uuid") else { assert false; return }
+        match uuid {
+            .IntArray(xs) => {
+                assert xs.len() == 4u64 && xs[0] == 1 && xs[1] == 2 && xs[2] == 3 && xs[3] == 4
+            },
+            _ => { assert false },
+        }
+        assert comp_get(tv.clone(), "s") is .Some(.Short(7i16))
+        assert comp_get(tv.clone(), "l") is .Some(.Long(1234567890123i64))
+        assert comp_get(tv.clone(), "ba") is .Some(.ByteArray(_))
+        assert comp_get(tv.clone(), "la") is .Some(.LongArray(_))
+        assert comp_get(tv.clone(), "li") is .Some(.List(_))
+    }
+
+    // 779 -> 763 (JSON string, legacy hoverEvent)
+    let rj = Reader.new(nbt.view_of())
+    let outj = std.bytes.Bytes.with_capacity(256u64)
+    let okj = copy_text_nbt(mut rj, mut outj, 779u32, 763u32)
+    assert okj is .Some(())
+    assert rj.is_empty()
+    let rjr = Reader.new(outj.view_of())
+    let js = rjr.read_str(MAX_JSON_TEXT_CHARS) ?? ""
+    assert js.contains("\"hoverEvent\"")
+    assert js.contains("[1,2,3,4]")
+    assert js.contains("1234567890123")
+    assert js.contains("[10,-20]")
+    assert rjr.is_empty()
+}

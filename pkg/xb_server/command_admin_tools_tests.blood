@@ -1,0 +1,245 @@
+namespace xb_server
+
+priv fn admin_test_command(mut srv: ServerState, id: u64, cmd: str) -> str needs { std.sys.Fs, xb_net.NetTransport, xb_plugins.HotLoader } {
+    let (reply, _) = execute_command_line(mut srv, xb_net.ConnId { raw: id }, if id == 0u64 { "Server" } else { "Operator" }, 0.0, 64.0, 0.0, 0.0f32, 0.0f32, cmd, id == 0u64, true)
+    reply
+}
+
+test "admin player actions honor role changes, warning bounds and nearby raid lifecycle" {
+    provide { std.sys.MemFs, xb_plugins.HotLoader.Noop } {
+        let srv = ac_test_server("/admin-tools", 1766620800i64, .None)
+        let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+        let transport = hub.share()
+        provide { xb_net.NetTransport.Loopback(transport) } {
+            let (conn, uuid) = op_test_attach_player(mut srv, hub, "127.0.0.1:43301", "Operator", 17, 0u8)
+            let cid = conn.raw
+            let _ = admin_test_command(mut srv, cid, "warden_spawn_tracker set 4")
+            assert !srv.stage10.warden_warn.contains(cid)
+            assert access_op_add(mut srv, uuid.to_dashed_str(), "Operator", 2u8)
+            let _ = admin_test_command(mut srv, cid, "/warden_spawn_tracker set 3")
+            assert srv.stage10.warden_warn.lookup(cid) == .Some(3u8)
+            let _ = admin_test_command(mut srv, cid, "warden_spawn_tracker set 5")
+            assert srv.stage10.warden_warn.lookup(cid) == .Some(3u8)
+            let _ = admin_test_command(mut srv, cid, "warden_spawn_tracker clear")
+            assert !srv.stage10.warden_warn.contains(cid)
+            assert !admin_test_command(mut srv, 0u64, "warden_spawn_tracker set 3").is_empty()
+            assert !srv.stage10.warden_warn.contains(0u64)
+            srv.stage8.difficulty = 2u8
+            let _ = admin_test_command(mut srv, cid, "raid start 2")
+            assert srv.stage10.raids.is_empty()
+            assert access_op_remove(mut srv, uuid.to_dashed_str(), "Operator")
+            assert access_op_add(mut srv, uuid.to_dashed_str(), "Operator", 3u8)
+            assert admin_test_command(mut srv, cid, "raid start 2") == "Created a raid in your local village"
+            assert admin_test_command(mut srv, cid, "raid start 3") == "Raid already started close by"
+            assert admin_test_command(mut srv, cid, "raid setomen 6").contains("max raid omen")
+            assert admin_test_command(mut srv, cid, "raid check").contains("Raid omen level: 2")
+            assert admin_test_command(mut srv, cid, "raid setomen 5").contains("from 2 to 5")
+            assert admin_test_command(mut srv, cid, "raid stop") == "Stopped raid"
+            assert admin_test_command(mut srv, cid, "raid check") == "Found no started raids"
+        }
+        std.sync.Shared.release_mutex(move transport)
+        std.sync.Shared.release_mutex(move hub)
+    }
+}
+
+test "debug records live POI tickets, measured ticks and nested function early return" {
+    provide { std.sys.MemFs, xb_plugins.HotLoader.Noop } {
+        let srv = ac_test_server("/admin-debug", 1766620800i64, .None)
+        let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+        let transport = hub.share()
+        provide { xb_net.NetTransport.Loopback(transport) } {
+            let pos = xb_math.BlockPos.new(-8, 64, 10)
+            let records: Map<i64, u8> = Map.new()
+            records.insert(pos.pack_long(), 14u8)
+            srv.stage6.poi_records.insert(pos.chunk_pos().pack_long(), move records)
+            srv.stage6.poi_tickets.insert(pos.pack_long(), 0i32)
+            assert admin_test_command(mut srv, 0u64, "debugpoi").contains("x: -8, y: 64, z: 10 } minecraft:home free=0")
+            let started = admin_test_command(mut srv, 0u64, "debug start")
+            srv.tick += 1u64
+            srv.unix_millis += 50i64
+            srv.mspt_last_ms = 9.0
+            admin_debug_sample(mut srv)
+            assert admin_test_command(mut srv, 0u64, "debug start") != started
+            let stopped = admin_test_command(mut srv, 0u64, "debug stop")
+            assert stopped.contains("20.00")
+            assert admin_test_command(mut srv, 0u64, "debug stop") != stopped
+            srv.extra.packs_scanned = true
+            srv.extra.funcs.insert("test:outer", ["function test:inner"])
+            srv.extra.funcs.insert("test:inner", ["return 7", "stop"])
+            let reply = admin_test_command(mut srv, 0u64, "debug function test:outer")
+            assert reply.contains("debug-trace-")
+            assert !srv.should_stop
+            let dir = "/admin-debug/debug"
+            let files: Vec<std.sys.DirEntry> = std.sys.Fs.list(dir) catch { _ => { assert false; [] } }
+            let profile = false
+            let trace = false
+            for file in files.view_of() {
+                let body = std.sys.Fs.read_text(std.path.join(dir, file.name)) catch { _ => { assert false; "" } }
+                if file.name.starts_with("profile-results-") {
+                    profile = body.contains("Tick span: 1 ticks") && body.contains("Mean MSPT: 9.00")
+                } else if file.name.starts_with("debug-trace-") {
+                    trace = body.contains("[F] test:inner") && body.contains("[C] return 7") && body.contains("[R] 7") && !body.contains("[C] stop")
+                }
+            }
+            assert profile && trace
+        }
+        std.sync.Shared.release_mutex(move transport)
+        std.sync.Shared.release_mutex(move hub)
+    }
+}
+
+test "worldborder command reads, mutates, validates, and broadcasts strictly in ctx.dim without leaking" {
+    provide { std.sys.MemFs, xb_plugins.HotLoader.Noop } {
+        let srv = ac_test_server("/admin-wb", 1766620800i64, .None)
+        let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+        let transport = hub.share()
+        provide { xb_net.NetTransport.Loopback(transport) } {
+            let (alice, _auuid) = op_test_attach_player(mut srv, hub, "127.0.0.1:43302", "Alice", 21, 3u8)
+            let (bob, buuid) = op_test_attach_player(mut srv, hub, "127.0.0.1:43303", "Operator", 22, 3u8)
+            assert access_op_add(mut srv, buuid.to_dashed_str(), "Operator", 3u8)
+            let portal_reply = s10_portal_transfer(mut srv, bob.raw, .Nether, false, false)
+            assert portal_reply.starts_with("Portal player=Operator from=minecraft:overworld to=minecraft:the_nether ")
+            assert stage10_player_dim(srv.stage10, bob.raw) == .Nether
+            apply_plugin_actions(mut srv, [
+                .CreateWorld { name: "arena_wb", env: "normal", generator: "flat", seed: 3i64 },
+            ])
+            let .Some(arena_dim) = managed_resolve(srv, "arena_wb") else {
+                assert false
+                return
+            }
+            let _ = test_drain_packets(hub, alice)
+            let _ = test_drain_packets(hub, bob)
+
+            // Overworld set scopes to Overworld and leaves Nether at default with warning_time=300.
+            let _ = admin_test_command(mut srv, 0u64, "worldborder set 200")
+            assert wb_for_dim(srv, .Overworld).size == 200.0
+            assert wb_for_dim(srv, .Nether).size == xb_rules.WORLD_BORDER_MAX_SIZE
+            assert wb_for_dim(srv, .Nether).warning_time == 300
+            let a_set = test_drain_packets(hub, alice)
+            let b_set = test_drain_packets(hub, bob)
+            assert test_count_pkt(a_set.view_of(), xb_proto.PLAY_CB_SET_BORDER_SIZE) == 1u64
+            assert b_set.is_empty()
+
+            // Nether set, get, no-change, and invalid size stay isolated to Nether.
+            let _ = admin_test_command(mut srv, 0u64, "execute in minecraft:the_nether run worldborder set 100")
+            assert wb_for_dim(srv, .Nether).size == 100.0
+            assert wb_for_dim(srv, .Overworld).size == 200.0
+            assert admin_test_command(mut srv, bob.raw, "worldborder get").contains("100")
+            assert admin_test_command(mut srv, 0u64, "worldborder get").contains("200")
+            let a_nset = test_drain_packets(hub, alice)
+            let b_nset = test_drain_packets(hub, bob)
+            assert a_nset.is_empty()
+            assert test_count_pkt(b_nset.view_of(), xb_proto.PLAY_CB_SET_BORDER_SIZE) == 1u64
+
+            let _ = admin_test_command(mut srv, 0u64, "execute in minecraft:the_nether run worldborder set 100")
+            let _ = admin_test_command(mut srv, 0u64, "execute in minecraft:the_nether run worldborder set 0")
+            assert wb_for_dim(srv, .Nether).size == 100.0
+            assert test_drain_packets(hub, alice).is_empty()
+            assert test_drain_packets(hub, bob).is_empty()
+
+            // Lerp set and add mutate only Nether and broadcast only to Bob.
+            let _ = admin_test_command(mut srv, 0u64, "execute in minecraft:the_nether run worldborder set 140 2")
+            let nl = wb_for_dim(srv, .Nether)
+            assert nl.target_size == 140.0 && nl.lerp_duration_ticks > 0u64
+            assert wb_for_dim(srv, .Overworld).lerp_duration_ticks == 0u64
+            let a_lerp = test_drain_packets(hub, alice)
+            let b_lerp = test_drain_packets(hub, bob)
+            assert a_lerp.is_empty()
+            assert test_count_pkt(b_lerp.view_of(), xb_proto.PLAY_CB_SET_BORDER_LERP_SIZE) == 1u64
+
+            let _ = admin_test_command(mut srv, 0u64, "execute in minecraft:the_nether run worldborder add -20 1")
+            assert wb_for_dim(srv, .Nether).target_size < 140.0
+            assert wb_for_dim(srv, .Overworld).size == 200.0
+            assert test_drain_packets(hub, alice).is_empty()
+            assert test_count_pkt(test_drain_packets(hub, bob).view_of(), xb_proto.PLAY_CB_SET_BORDER_LERP_SIZE) == 1u64
+
+            // Center, damage, and warnings stay scoped per dimension and preserve failures.
+            let _ = admin_test_command(mut srv, 0u64, "execute in minecraft:the_nether run worldborder center 10 -6")
+            assert wb_for_dim(srv, .Nether).center_x == 10.5 && wb_for_dim(srv, .Nether).center_z == -5.5
+            assert wb_for_dim(srv, .Overworld).center_x == 0.0 && wb_for_dim(srv, .Overworld).center_z == 0.0
+            assert test_drain_packets(hub, alice).is_empty()
+            assert test_count_pkt(test_drain_packets(hub, bob).view_of(), xb_proto.PLAY_CB_SET_BORDER_CENTER) == 1u64
+
+            let _ = admin_test_command(mut srv, 0u64, "execute in minecraft:the_nether run worldborder center 10 -6")
+            assert test_drain_packets(hub, bob).is_empty()
+
+            let _ = admin_test_command(mut srv, 0u64, "execute in minecraft:the_nether run worldborder damage amount 1.5")
+            let _ = admin_test_command(mut srv, 0u64, "execute in minecraft:the_nether run worldborder damage amount -1.0")
+            let _ = admin_test_command(mut srv, 0u64, "execute in minecraft:the_nether run worldborder damage buffer 2.5")
+            let _ = admin_test_command(mut srv, 0u64, "execute in minecraft:the_nether run worldborder damage buffer -1.0")
+            assert wb_for_dim(srv, .Nether).damage_per_block == 1.5
+            assert wb_for_dim(srv, .Nether).damage_safe_zone == 2.5
+            assert wb_for_dim(srv, .Overworld).damage_per_block == xb_rules.WORLD_BORDER_DEFAULT_DAMAGE_PER_BLOCK
+            assert wb_for_dim(srv, .Overworld).damage_safe_zone == xb_rules.WORLD_BORDER_DEFAULT_SAFE_ZONE
+            assert test_drain_packets(hub, alice).is_empty()
+            assert test_drain_packets(hub, bob).is_empty()
+
+            let _ = admin_test_command(mut srv, 0u64, "execute in minecraft:the_nether run worldborder warning distance 12")
+            let _ = admin_test_command(mut srv, 0u64, "execute in minecraft:the_nether run worldborder warning distance -1")
+            assert wb_for_dim(srv, .Nether).warning_blocks == 12
+            assert wb_for_dim(srv, .Overworld).warning_blocks == xb_rules.WORLD_BORDER_DEFAULT_WARNING_BLOCKS
+            assert test_drain_packets(hub, alice).is_empty()
+            assert !test_drain_packets(hub, bob).is_empty()
+
+            let _ = admin_test_command(mut srv, 0u64, "execute in minecraft:the_nether run worldborder warning time 7")
+            let _ = admin_test_command(mut srv, 0u64, "execute in minecraft:the_nether run worldborder warning time -1")
+            assert wb_for_dim(srv, .Nether).warning_time > 0 && wb_for_dim(srv, .Nether).warning_time != 300
+            assert wb_for_dim(srv, .Overworld).warning_time == 300
+            assert test_drain_packets(hub, alice).is_empty()
+            assert !test_drain_packets(hub, bob).is_empty()
+
+            // Custom world border stays isolated from both Overworld and Nether viewers.
+            let _ = admin_test_command(mut srv, 0u64, "execute in minecraft:arena_wb run worldborder set 64")
+            let _ = admin_test_command(mut srv, 0u64, "execute in minecraft:arena_wb run worldborder center 4 8")
+            let awb = wb_for_dim(srv, arena_dim)
+            assert awb.size == 64.0 && awb.center_x == 4.5 && awb.center_z == 8.5
+            assert wb_for_dim(srv, .Overworld).size == 200.0 && wb_for_dim(srv, .Nether).center_x == 10.5
+            assert test_drain_packets(hub, alice).is_empty()
+            assert test_drain_packets(hub, bob).is_empty()
+        }
+        std.sync.Shared.release_mutex(move transport)
+        std.sync.Shared.release_mutex(move hub)
+    }
+}
+
+test "gamerule command queries and writes strictly in ctx.dim sharing plugin overrides without mutating defaults" {
+    provide { std.sys.MemFs, xb_plugins.HotLoader.Noop } {
+        let srv = ac_test_server("/admin-gr", 1766620800i64, .None)
+        let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+        let transport = hub.share()
+        provide { xb_net.NetTransport.Loopback(transport) } {
+            apply_plugin_actions(mut srv, [
+                .CreateWorld { name: "arena_gr", env: "normal", generator: "flat", seed: 5i64 },
+                .SetWorldGamerule { world: "minecraft:the_nether", rule: "pvp", value: "false" },
+                .SetWorldGamerule { world: "arena_gr", rule: "natural_health_regeneration", value: "false" },
+            ])
+            assert srv.stage7.gamerules.pvp
+            assert srv.stage7.gamerules.natural_regeneration
+            assert srv.stage7.gamerules.random_tick_speed == 3
+
+            // Queries see per-world plugin overrides strictly in ctx.dim.
+            assert admin_test_command(mut srv, 0u64, "execute in minecraft:the_nether run gamerule pvp").contains("false")
+            assert admin_test_command(mut srv, 0u64, "execute in minecraft:overworld run gamerule pvp").contains("true")
+            assert admin_test_command(mut srv, 0u64, "execute in minecraft:arena_gr run gamerule natural_health_regeneration").contains("false")
+            assert admin_test_command(mut srv, 0u64, "execute in minecraft:the_end run gamerule natural_health_regeneration").contains("true")
+
+            // Overworld command writes update "world" metadata only and never leak into defaults or other dims.
+            assert admin_test_command(mut srv, 0u64, "execute in minecraft:overworld run gamerule pvp false").contains("false")
+            assert srv.stage7.gamerules.pvp
+            assert !srv.hot_plugins.world_gamerule_bool("world", "pvp", true)
+            assert admin_test_command(mut srv, 0u64, "execute in minecraft:the_end run gamerule pvp").contains("true")
+
+            // Alias and int rules written by command share the same per-world override map.
+            assert admin_test_command(mut srv, 0u64, "execute in minecraft:arena_gr run gamerule random_tick_speed 9").contains("9")
+            assert srv.stage7.gamerules.random_tick_speed == 3
+            assert srv.hot_plugins.world_gamerule_override("arena_gr", "randomTickSpeed") is .Some(rt) && rt == "9"
+            assert admin_test_command(mut srv, 0u64, "execute in minecraft:overworld run gamerule random_tick_speed").contains("3")
+            assert admin_test_command(mut srv, 0u64, "execute in minecraft:arena_gr run gamerule natural_health_regeneration true").contains("true")
+            assert srv.hot_plugins.world_gamerule_bool("arena_gr", "naturalRegeneration", false)
+            assert srv.hot_plugins.world_gamerule_bool("arena_gr", "natural_regeneration", false)
+            assert srv.hot_plugins.world_gamerule_bool("arena_gr", "natural_health_regeneration", false)
+        }
+        std.sync.Shared.release_mutex(move transport)
+        std.sync.Shared.release_mutex(move hub)
+    }
+}

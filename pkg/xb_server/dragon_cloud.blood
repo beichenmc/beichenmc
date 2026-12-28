@@ -1,0 +1,121 @@
+/// Server-side Ender Dragon breath cloud ownership on the shared extras path.
+/// The phase engine emits `DragonBreath` events; this translates them into one
+/// real hazardous area-effect cloud owned by the dragon and removes only that
+/// dragon's cloud on the matching end event.
+namespace xb_server
+
+const DRAGON_BREATH_RADIUS: f32 = 5.0f32
+const DRAGON_BREATH_DURATION: i32 = 200
+const DRAGON_BREATH_WAIT_TICKS: i32 = 10
+const DRAGON_BREATH_REAPP: i32 = 20
+const DRAGON_BREATH_RADIUS_ON_USE: f32 = -0.5f32
+const DRAGON_BREATH_RADIUS_PER_TICK: f32 = -0.005f32
+
+/// Spawns the sitting-flame dragon breath cloud for `entity_id` at `origin`.
+/// Returns the new cloud extra id, or `-1` when the cloud could not be loaded.
+pub fn dragon_cloud_spawn(
+    mut srv: ServerState,
+    entity_id: u32,
+    origin: (f64, f64, f64),
+) -> i32 needs { xb_net.NetTransport } {
+    let dim = srv.stage8.entity_dims.lookup(entity_id.cast_signed()) ?? 0u8
+    let owner = entity_id.cast_signed()
+    let pc = xb_nbt.NbtCompound.new()
+    let fx = xb_nbt.NbtList.new()
+    let inst = xb_nbt.NbtCompound.new()
+    inst.put_str("id", "minecraft:instant_damage")
+    inst.put_byte("amplifier", 1i8)
+    inst.put_int("duration", 1)
+    inst.put_bool("show_icon", true)
+    fx.push(.Compound(move inst))
+    pc.put_list("custom_effects", move fx)
+    let ceid = et_spawn_cloud(
+        mut srv,
+        dim,
+        origin.0,
+        origin.1,
+        origin.2,
+        move pc,
+        DRAGON_BREATH_RADIUS,
+        DRAGON_BREATH_DURATION,
+        DRAGON_BREATH_WAIT_TICKS,
+        DRAGON_BREATH_REAPP,
+        DRAGON_BREATH_RADIUS_ON_USE,
+        DRAGON_BREATH_RADIUS_PER_TICK,
+        1.0f32,
+        owner,
+    )
+    if ceid >= 0i32 {
+        let m = s8_extra_meta_of(srv, ceid, S8_EXTRA_AREA_EFFECT_CLOUD)
+        m.cloud_dragon_particle = true
+        m.cloud_has_effects = true
+        m.owner_eid = owner
+        s8_extra_meta_put(mut srv, ceid, m)
+    }
+    ceid
+}
+
+/// Broadcasts the dragon's authoritative phase metadata to its trackers and to
+/// any spectator camera attached to it even from another dimension.
+pub fn dragon_sync_phase_metadata(mut srv: ServerState, entity_id: u32) needs { xb_net.NetTransport } {
+    s8_sync_mob_metadata(mut srv, entity_id)
+    if srv.spectate_targets.is_empty() {
+        return
+    }
+    let eid = entity_id.cast_signed()
+    let viewers: Vec<u64> = []
+    let keys = srv.spectate_targets.keys_view()
+    for i in 0..keys.len() {
+        let cid = keys[i]
+        if (srv.spectate_targets.lookup(cid) ?? 0i32) != eid {
+            continue
+        }
+        if !srv.play_conns.contains(cid) || tr_is_tracked(srv, cid, eid) {
+            continue
+        }
+        viewers.push(cid)
+    }
+    for j in 0..viewers.len() {
+        s8_send_mob_metadata_to(mut srv, xb_net.ConnId { raw: viewers[j] }, entity_id)
+    }
+}
+
+/// Removes the exact dragon-breath clouds owned by `entity_id`, broadcasting
+/// each entity removal and clearing its shared extra metadata. Returns the
+/// number of clouds removed.
+pub fn dragon_cloud_remove(mut srv: ServerState, entity_id: u32) -> u64 needs { xb_net.NetTransport } {
+    let owner = entity_id.cast_signed()
+    let ids: Vec<i32> = []
+    let n = srv.stage8.extras.len()
+    for i in 0..n {
+        let e = srv.stage8.extras[i]
+        if !e.alive || e.kind != S8_EXTRA_AREA_EFFECT_CLOUD {
+            continue
+        }
+        let m = s8_extra_meta_of(srv, e.entity_id, e.kind)
+        if m.owner_eid != owner || !m.cloud_dragon_particle {
+            continue
+        }
+        ids.push(e.entity_id)
+    }
+    for j in 0..ids.len() {
+        let cid = ids[j]
+        let n2 = srv.stage8.extras.len()
+        for i in 0..n2 {
+            let e2 = srv.stage8.extras[i]
+            if e2.entity_id != cid {
+                continue
+            }
+            srv.stage8.extras[i].alive = false
+            let _ = srv.stage8.sent_extra_add.remove(cid)
+            let _ = srv.stage8.last_sent_extra_pos.remove(cid)
+            let _ = srv.stage8.extra_meta.remove(cid)
+            let _ = srv.stage8.cloud_victims.remove(cid)
+            let _ = srv.stage7.extra_summon_nbt.remove(cid.cast_unsigned())
+            let _ = srv.stage7.entity_tags.remove(cid)
+            s8_broadcast_extra_remove(mut srv, cid, e2.dim, e2.x, e2.z)
+            break
+        }
+    }
+    ids.len()
+}

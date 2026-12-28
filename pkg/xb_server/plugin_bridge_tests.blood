@@ -1,6 +1,52 @@
 /// Unit tests split from `plugin_bridge.blood`.
 namespace xb_server
 
+test "plugin motion updates the live player and current trackers once per change" {
+    let cfg = ServerConfig.default()
+    cfg.compression_threshold = -1
+    cfg.view_distance = 2u8
+    let srv = ServerState.minimal(move cfg)
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let lay = hub.share()
+    provide { std.sys.MemFs, xb_plugins.HotLoader.Noop, xb_net.NetTransport.Loopback(lay) } {
+        let player = peq_join(mut srv, hub, "Mover")
+        let viewer = peq_join(mut srv, hub, "Watcher")
+        let eid = peq_entity_id(srv, player.raw)
+        peq_pair_players(mut srv, hub, player, viewer, eid)
+
+        let actions: Vec<xb_api.PluginAction> = [
+            .SetVelocity { target: player.raw, vx: 0.25, vy: 0.5, vz: -0.75 },
+            .SetVelocity { target: player.raw, vx: 0.25, vy: 0.5, vz: -0.75 },
+            .SetVelocity { target: player.raw, vx: 0.0, vy: 0.0 / 0.0, vz: 0.0 },
+        ]
+        apply_plugin_actions(mut srv, actions.view_of())
+        if srv.sessions.get_view(player.raw) is .Some(s) {
+            assert s.vel_x == 0.25 && s.vel_y == 0.5 && s.vel_z == -0.75
+        } else { assert false }
+        let direct = drain_s2c(hub, player)
+        let tracked = drain_s2c(hub, viewer)
+        assert s5_count_pkt(direct.view_of(), xb_proto.PLAY_CB_SET_ENTITY_MOTION) == 1u64
+        assert s5_count_pkt(tracked.view_of(), xb_proto.PLAY_CB_SET_ENTITY_MOTION) == 1u64
+        assert s10_has_motion_of(direct.view_of(), eid) && s10_has_motion_of(tracked.view_of(), eid)
+
+        peq_set_player_z(mut srv, viewer.raw, 40.5)
+        tr_reconcile_all_now(mut srv)
+        assert !tr_is_tracked(srv, viewer.raw, eid)
+        let _ = drain_s2c(hub, viewer)
+        let _ = drain_s2c(hub, player)
+        let stop: Vec<xb_api.PluginAction> = [
+            .SetVelocity { target: player.raw, vx: 0.0, vy: 0.0, vz: 0.0 },
+        ]
+        apply_plugin_actions(mut srv, stop.view_of())
+        let last = drain_s2c(hub, player)
+        let distant = drain_s2c(hub, viewer)
+        assert s10_has_motion_of(last.view_of(), eid)
+        assert !s10_has_motion_of(distant.view_of(), eid)
+    }
+    std.sync.Shared.release_mutex(move lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
 test "plugin_bridge Phase A KV roundtrip, HUD, display, world, menu, and HTTP allowlist" {
     let m: Map<str, str> = Map.new()
     m.insert("a=b", "line1\nline2\\end")
@@ -30,7 +76,7 @@ test "plugin_bridge Phase A KV roundtrip, HUD, display, world, menu, and HTTP al
         let _ = srv.play_conns.insert(p1.raw)
         let _ = srv.play_conns.insert(p2.raw)
 
-        // SetMenuSlot emits PLAY_CB_CONTAINER_SET_SLOT (21) with custom_name (6) & lore (11)
+        // The initial snapshot includes the button, its custom name and lore.
         let menu_acts: Vec<xb_api.PluginAction> = [
             .OpenChestMenu { target: p1.raw, menu_id: "shop", title: "Shop", rows: 3u8 },
             .SetMenuSlot {
@@ -47,34 +93,16 @@ test "plugin_bridge Phase A KV roundtrip, HUD, display, world, menu, and HTTP al
         let m1 = test_drain_packets(hub, p1)
         let m2 = test_drain_packets(hub, p2)
         assert test_count_pkt(m1.view_of(), xb_proto.PLAY_CB_OPEN_SCREEN) == 1u64
-        assert test_count_pkt(m1.view_of(), xb_proto.PLAY_CB_CONTAINER_SET_SLOT) == 1u64
+        assert test_count_pkt(m1.view_of(), xb_proto.PLAY_CB_CONTAINER_SET_CONTENT) == 1u64
+        assert test_count_pkt(m1.view_of(), xb_proto.PLAY_CB_CONTAINER_SET_SLOT) == 0u64
         assert m2.is_empty()
-        let saw_slot_comp = false
-        for i in 0..m1.len() {
-            let (pid, payload) = m1[i]
-            if pid == xb_proto.PLAY_CB_CONTAINER_SET_SLOT {
-                let decoded: bool = try {
-                    let r = xb_proto.PacketReader.new(payload.view_of())
-                    let _cid = r.read_varint()?
-                    let _sid = r.read_varint()?
-                    let slot_i16 = r.read_i16_be()?
-                    let cnt = r.read_varint()?
-                    let item_id = r.read_varint()?
-                    let added = r.read_varint()?
-                    let removed = r.read_varint()?
-                    let first_comp = r.read_varint()?
-                    slot_i16 == 13i16 && cnt == 2 && item_id > 0 && added == 2 && removed == 0 && first_comp == 6
-                } catch {
-                    xb_proto.ProtoError.UnexpectedEof | xb_proto.ProtoError.VarIntTooLong
-                        | xb_proto.ProtoError.StringTooLong | xb_proto.ProtoError.InvalidUtf8
-                        | xb_proto.ProtoError.InvalidPacketId(_) | xb_proto.ProtoError.PacketTooLarge
-                        | xb_proto.ProtoError.DecompressError | xb_proto.ProtoError.InvalidForwarding
-                        | xb_proto.ProtoError.Nbt(_) | xb_proto.ProtoError.InvalidData(_) => false,
-                }
-                if decoded { saw_slot_comp = true }
-            }
-        }
-        assert saw_slot_comp
+        let .Some(contents) = pmw_content(m1.view_of()) else { assert false; return }
+        assert contents.items.len() == 63u64
+        let button = contents.items[13]
+        assert button.count == 2 && button.item_id > 0
+        assert button.added.len() == 2u64 && button.removed.is_empty()
+        assert pmw_name_matches(button, xb_proto.COMP_CUSTOM_NAME, "Magic Rock")
+        assert pmw_component_bytes(button, xb_proto.COMP_LORE).is_some()
 
         // SpawnDisplayEntity & UpdateDisplayEntity emit AddEntity (1), TeleportEntity (129), SetEntityData (102)
         let disp_acts: Vec<xb_api.PluginAction> = [
@@ -128,26 +156,29 @@ test "plugin_bridge Phase A KV roundtrip, HUD, display, world, menu, and HTTP al
         assert !srv.hot_plugins.bossbars.contains("${p1.raw}:quest")
         assert srv.hot_plugins.bossbars.contains("${p2.raw}:quest")
 
-        // SetSidebarLines is strictly per-player and diffs removed lines
+        // Changing text reuses the same score owners; only shortening the board removes a slot.
         let sb_acts: Vec<xb_api.PluginAction> = [
             .SetSidebarLines { target: p1.raw, title: "Title1", lines: ["a", "b"] },
             .SetSidebarLines { target: p1.raw, title: "Title1b", lines: ["b", "c"] },
+            .SetSidebarLines { target: p1.raw, title: "Title1b", lines: ["b", "c"] },
+            .SetSidebarLines { target: p1.raw, title: "Title1b", lines: ["b"] },
             .SetSidebarLines { target: p1.raw, title: "Title1b", lines: [] },
         ]
         apply_plugin_actions(mut srv, sb_acts.view_of())
         let s1 = test_drain_packets(hub, p1)
         let s2 = test_drain_packets(hub, p2)
+        // Shortening 2 rows to 1 resets ml01 and updates ml00's score (2 -> 1), matching Rust objective semantics; step 3 duplicate remains suppressed.
         assert test_count_pkt(s1.view_of(), PLAY_CB_SET_OBJECTIVE_ID) == 3u64
         assert test_count_pkt(s1.view_of(), PLAY_CB_SET_DISPLAY_OBJECTIVE_ID) == 2u64
         assert test_count_pkt(s1.view_of(), PLAY_CB_RESET_SCORE_ID) == 1u64
-        assert test_count_pkt(s1.view_of(), PLAY_CB_SET_SCORE_ID) == 4u64
+        assert test_count_pkt(s1.view_of(), PLAY_CB_SET_SCORE_ID) == 5u64
         assert s2.is_empty()
         assert !srv.hot_plugins.sidebar_has_obj.contains(p1.raw)
 
         // SetTeamMeta sends Add then Remove+Add on update
         let tm_acts: Vec<xb_api.PluginAction> = [
-            .SetTeamMeta { team_name: "vip", display_name: "VIP", prefix: "[VIP] ", suffix: "", color: 6u8, nametag_vis: 0u8, members: ["Alice"] },
-            .SetTeamMeta { team_name: "vip", display_name: "VIP+", prefix: "[VIP+] ", suffix: "", color: 14u8, nametag_vis: 0u8, members: ["Alice", "Bob"] },
+            .SetTeamMeta { team_name: "vip", display_name: "VIP", prefix: "[VIP] ", suffix: "", color: 6u8, nametag_vis: 0u8, friendly_flags: 1u8, members: ["Alice"] },
+            .SetTeamMeta { team_name: "vip", display_name: "VIP+", prefix: "[VIP+] ", suffix: "", color: 14u8, nametag_vis: 0u8, friendly_flags: 1u8, members: ["Alice", "Bob"] },
         ]
         apply_plugin_actions(mut srv, tm_acts.view_of())
         let t1 = test_drain_packets(hub, p1)
@@ -301,6 +332,724 @@ test "plugin_bridge live HTTP validation, decoupled FIFO tracking, and safe diag
             && !o.contains("LiveTok")
             && !o.contains("LiveAuth")
             && !o.contains("wait=true")
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "plugin_bridge cross-dimension player_worlds sync and TeleportWorld dim switch" {
+    assert resolve_native_dim_name("") is .Some(.Overworld)
+    assert resolve_native_dim_name("world") is .Some(.Overworld)
+    assert resolve_native_dim_name("minecraft:overworld") is .Some(.Overworld)
+    assert resolve_native_dim_name("MINECRAFT:THE_NETHER") is .Some(.Nether)
+    assert resolve_native_dim_name("world_nether") is .Some(.Nether)
+    assert resolve_native_dim_name("minecraft:the_end") is .Some(.TheEnd)
+    assert resolve_native_dim_name("world_the_end") is .Some(.TheEnd)
+    assert resolve_native_dim_name("arena_custom") is .None
+    assert canonical_player_world_for_dim(.Overworld) == "world"
+    assert canonical_player_world_for_dim(.Nether) == "minecraft:the_nether"
+    assert canonical_player_world_for_dim(.TheEnd) == "minecraft:the_end"
+
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        let alice = join_offline_player(mut srv, hub, "Alice")
+        let _ = test_drain_packets(hub, alice)
+
+        // Portal transitions update hot_plugins.player_worlds to canonical native dim names.
+        let _ = s10_portal_transfer(mut srv, alice.raw, .Nether, false, false)
+        assert stage10_player_dim(srv.stage10, alice.raw) == .Nether
+        assert srv.hot_plugins.player_world_of(alice.raw) == "minecraft:the_nether"
+        let _ = s10_portal_transfer(mut srv, alice.raw, .TheEnd, false, false)
+        assert stage10_player_dim(srv.stage10, alice.raw) == .TheEnd
+        assert srv.hot_plugins.player_world_of(alice.raw) == "minecraft:the_end"
+        let _ = s10_portal_transfer(mut srv, alice.raw, .Overworld, true, false)
+        assert stage10_player_dim(srv.stage10, alice.raw) == .Overworld
+        assert srv.hot_plugins.player_world_of(alice.raw) == "world"
+        let _ = test_drain_packets(hub, alice)
+
+        // Uncreated world names must be rejected rather than aliased onto Overworld.
+        apply_plugin_actions(mut srv, [
+            .TeleportWorld { target: alice.raw, world: "arena_custom", x: 10.5, y: 65.0, z: -4.5, yaw: 45.0f32, pitch: 5.0f32 },
+        ])
+        assert srv.pending_console_cmds.is_empty()
+        assert stage10_player_dim(srv.stage10, alice.raw) == .Overworld
+        assert srv.hot_plugins.player_world_of(alice.raw) == "world"
+        let c_pkts = test_drain_packets(hub, alice)
+        assert test_count_pkt(c_pkts.view_of(), xb_proto.PLAY_CB_RESPAWN) == 0u64
+
+        // Invalid coordinates on cross-dim TeleportWorld are dropped cleanly.
+        let nan_val = std.f64.from_bits(0x7ff8000000000000)
+        apply_plugin_actions(mut srv, [
+            .TeleportWorld { target: alice.raw, world: "minecraft:the_nether", x: nan_val, y: 64.0, z: 0.0, yaw: 0.0f32, pitch: 0.0f32 },
+        ])
+        assert srv.pending_console_cmds.is_empty()
+        assert stage10_player_dim(srv.stage10, alice.raw) == .Overworld
+        assert srv.hot_plugins.player_world_of(alice.raw) == "world"
+
+        // Cross-dim TeleportWorld queues typed PendingPluginOp.TeleportDimension and switches via managed_transfer on flush.
+        apply_plugin_actions(mut srv, [
+            .TeleportWorld { target: alice.raw, world: "minecraft:the_nether", x: 12.25, y: 70.0, z: -8.5, yaw: 90.0f32, pitch: -15.0f32 },
+        ])
+        assert srv.pending_console_cmds.len() == 1u64
+        assert srv.pending_console_cmds[0] is .TeleportDimension { target, dim, .. } && target == alice.raw && dim == .Nether
+        assert stage10_player_dim(srv.stage10, alice.raw) == .Overworld
+        flush_pending_console_cmds(mut srv)
+        assert srv.pending_console_cmds.is_empty()
+        assert stage10_player_dim(srv.stage10, alice.raw) == .Nether
+        assert srv.hot_plugins.player_world_of(alice.raw) == "minecraft:the_nether"
+        if srv.sessions.get_view(alice.raw) is .Some(s) {
+            assert s.x == 12.25 && s.y == 70.0 && s.z == -8.5
+            assert s.yaw == 90.0f32 && s.pitch == -15.0f32
+        } else {
+            assert false
+        }
+        let n_pkts = test_drain_packets(hub, alice)
+        assert test_count_pkt(n_pkts.view_of(), xb_proto.PLAY_CB_RESPAWN) == 1u64
+
+        // Return cross-dim TeleportWorld back to Overworld updates player_worlds to "world".
+        apply_plugin_actions(mut srv, [
+            .TeleportWorld { target: alice.raw, world: "world", x: 0.5, y: 64.0, z: 0.5, yaw: 0.0f32, pitch: 0.0f32 },
+        ])
+        flush_pending_console_cmds(mut srv)
+        assert stage10_player_dim(srv.stage10, alice.raw) == .Overworld
+        assert srv.hot_plugins.player_world_of(alice.raw) == "world"
+        let ow_pkts = test_drain_packets(hub, alice)
+        assert test_count_pkt(ow_pkts.view_of(), xb_proto.PLAY_CB_RESPAWN) == 1u64
+
+        // Stale queued TeleportDimension to current dimension skips redundant Respawn.
+        srv.pending_console_cmds.push(.TeleportDimension {
+            target: alice.raw,
+            dim: .Overworld,
+            x: 2.5,
+            y: 64.0,
+            z: 3.5,
+            yaw: 0.0f32,
+            pitch: 0.0f32,
+        })
+        flush_pending_console_cmds(mut srv)
+        let dup_pkts = test_drain_packets(hub, alice)
+        assert test_count_pkt(dup_pkts.view_of(), xb_proto.PLAY_CB_RESPAWN) == 0u64
+        assert srv.hot_plugins.player_world_of(alice.raw) == "world"
+
+        // Creating a real custom world registers a slot; TeleportWorld queues a managed transfer to it.
+        apply_plugin_actions(mut srv, [
+            .CreateWorld { name: "arena_custom", env: "normal", generator: "void", seed: 42i64 },
+        ])
+        let custom_dim = managed_resolve(srv, "arena_custom")
+        assert custom_dim is .Some(.Custom(_))
+        apply_plugin_actions(mut srv, [
+            .TeleportWorld { target: alice.raw, world: "arena_custom", x: 10.5, y: 65.0, z: -4.5, yaw: 45.0f32, pitch: 5.0f32 },
+        ])
+        assert srv.pending_console_cmds.len() == 1u64
+        assert srv.pending_console_cmds[0] is .TeleportDimension { target, dim, .. }
+            && target == alice.raw
+            && dim is .Custom(_)
+        flush_pending_console_cmds(mut srv)
+        assert srv.pending_console_cmds.is_empty()
+        assert stage10_player_dim(srv.stage10, alice.raw) is .Custom(_)
+        assert srv.hot_plugins.player_world_of(alice.raw) == "arena_custom"
+
+        // Privileged console commands remain blocked even with minecraft: prefix.
+        assert is_blocked_plugin_console_cmd("op Alice")
+        assert is_blocked_plugin_console_cmd("deop Alice")
+        assert is_blocked_plugin_console_cmd("minecraft:op Alice")
+        assert is_blocked_plugin_console_cmd("minecraft:stop")
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+priv fn gm_test_decode_lerp(pkts: [(i32, Vec<u8>)]) -> Option<xb_proto.SetBorderLerpSizeCb> {
+    for i in 0..pkts.len() {
+        let (pid, payload) = pkts[i]
+        if pid == xb_proto.PLAY_CB_SET_BORDER_LERP_SIZE {
+            let r = xb_proto.PacketReader.new(payload.view_of())
+            return try {
+                .Some(xb_proto.SetBorderLerpSizeCb.decode(mut r)?)
+            } catch {
+                err => { let _ = err; .None },
+            }
+        }
+    }
+    .None
+}
+
+priv fn gm_test_kv_or(ctx: xb_api.HotPluginContext, key: str) -> str {
+    ctx.kv.lookup(key) ?? "<unset>"
+}
+
+priv fn gm_test_mock_dispatch(fn_ptr: u64, ctx_handle: u64) -> i32 {
+    std.hot.with_box_mut<xb_api.HotPluginContext, i32>(ctx_handle) { mut ctx =>
+        let me = if fn_ptr == 401u64 {
+            "alpha"
+        } else if fn_ptr == 402u64 {
+            "beta"
+        } else if fn_ptr == 403u64 {
+            "gamma"
+        } else {
+            ""
+        }
+        if ctx.event_kind == xb_api.HOT_EVENT_GUEST_MESSAGE && !me.is_empty() {
+            let prev = ctx.counters.lookup("gm_count") ?? 0i64
+            ctx.counters.insert(xb_api.own_str("gm_count"), prev + 1i64)
+            ctx.kv.insert(xb_api.own_str("gm.from"), xb_api.own_str(ctx.target_name))
+            ctx.kv.insert(xb_api.own_str("gm.ch"), xb_api.own_str(ctx.channel))
+            ctx.kv.insert(xb_api.own_str("gm.txt"), xb_api.own_str(ctx.text_arg))
+            ctx.kv.insert(xb_api.own_str("gm.aid"), "${ctx.actor_id}")
+            ctx.kv.insert(xb_api.own_str("gm.aname"), xb_api.own_str(ctx.actor_name))
+            ctx.kv.insert(xb_api.own_str("gm.auuid"), xb_api.own_str(ctx.actor_uuid))
+            ctx.kv.insert(xb_api.own_str("gm.aop"), "${ctx.actor_op_level}")
+            if me == "beta" && ctx.channel == "request" {
+                ctx.actions.push(.SendMessage {
+                    target: ctx.actor_id,
+                    text: xb_api.own_str("ok:${ctx.target_name}:${ctx.channel}"),
+                })
+                ctx.actions.push(.GuestMessage {
+                    owner: xb_api.own_str("beta"),
+                    recipient: xb_api.own_str("alpha"),
+                    actor: ctx.actor_id,
+                    channel: xb_api.own_str("reply"),
+                    text: xb_api.own_str("ack:${ctx.text_arg}"),
+                })
+            } else if me == "alpha" && ctx.channel == "reply" {
+                ctx.actions.push(.SendMessage {
+                    target: ctx.actor_id,
+                    text: xb_api.own_str("ok:${ctx.target_name}:${ctx.channel}"),
+                })
+                ctx.actions.push(.GuestMessage {
+                    owner: xb_api.own_str("alpha"),
+                    recipient: xb_api.own_str("beta"),
+                    actor: ctx.actor_id,
+                    channel: xb_api.own_str("third"),
+                    text: xb_api.own_str("loop"),
+                })
+            } else if me == "beta" && ctx.channel == "relay" {
+                let alt_actor = ctx.counters.lookup("alt_actor") ?? 0i64
+                ctx.actions.push(.GuestMessage {
+                    owner: xb_api.own_str("beta"),
+                    recipient: xb_api.own_str("gamma"),
+                    actor: ctx.actor_id,
+                    channel: xb_api.own_str("hop"),
+                    text: xb_api.own_str("bad_relay"),
+                })
+                ctx.actions.push(.GuestMessage {
+                    owner: xb_api.own_str("beta"),
+                    recipient: xb_api.own_str("alpha"),
+                    actor: alt_actor.to_u64(),
+                    channel: xb_api.own_str("bad_actor"),
+                    text: xb_api.own_str("wrong_actor"),
+                })
+                ctx.actions.push(.GuestMessage {
+                    owner: xb_api.own_str("beta"),
+                    recipient: xb_api.own_str("alpha"),
+                    actor: ctx.actor_id,
+                    channel: xb_api.own_str("reply_once"),
+                    text: xb_api.own_str("ok"),
+                })
+                ctx.actions.push(.GuestMessage {
+                    owner: xb_api.own_str("beta"),
+                    recipient: xb_api.own_str("alpha"),
+                    actor: ctx.actor_id,
+                    channel: xb_api.own_str("reply_twice"),
+                    text: xb_api.own_str("dup"),
+                })
+            } else if me == "alpha" && ctx.channel == "self" {
+                ctx.actions.push(.GuestMessage {
+                    owner: xb_api.own_str("alpha"),
+                    recipient: xb_api.own_str("alpha"),
+                    actor: ctx.actor_id,
+                    channel: xb_api.own_str("self_loop"),
+                    text: xb_api.own_str("stop"),
+                })
+            }
+        } else if ctx.event_kind == xb_api.HOT_EVENT_COMMAND && !me.is_empty() && ctx.text_arg == "gm_probe_$me" {
+            let cnt = ctx.counters.lookup("gm_count") ?? 0i64
+            let from = gm_test_kv_or(ctx, "gm.from")
+            let ch = gm_test_kv_or(ctx, "gm.ch")
+            let txt = gm_test_kv_or(ctx, "gm.txt")
+            let aid = gm_test_kv_or(ctx, "gm.aid")
+            let aname = gm_test_kv_or(ctx, "gm.aname")
+            let auuid = gm_test_kv_or(ctx, "gm.auuid")
+            let aop = gm_test_kv_or(ctx, "gm.aop")
+            ctx.reply_text = xb_api.own_str("$me|cnt=$cnt|from=$from|ch=$ch|txt=$txt|aid=$aid|aname=$aname|auuid=$auuid|aop=$aop")
+            ctx.handled_command = true
+        } else if ctx.event_kind == xb_api.HOT_EVENT_COMMAND && me == "beta" && ctx.text_arg == "gm_alt_actor" {
+            ctx.counters.insert(xb_api.own_str("alt_actor"), ctx.actor_id.to_i64())
+            ctx.handled_command = true
+        }
+        xb_api.HOT_RET_ALLOW
+    }
+}
+
+layer HotLoader.GuestMsgMock: xb_plugins.HotLoader {
+    fn open(path: str) -> u64 {
+        if path == "sim://gm_alpha.so" { 401u64 }
+        else if path == "sim://gm_beta.so" { 402u64 }
+        else if path == "sim://gm_gamma.so" { 403u64 }
+        else { 0u64 }
+    }
+    fn abi_version(lib: u64) -> u32 {
+        if lib == 401u64 || lib == 402u64 || lib == 403u64 { xb_api.HOT_ABI_VERSION } else { 0u32 }
+    }
+    fn resolve_on_event(lib: u64) -> u64 { lib }
+    fn invoke_on_event(fn_ptr: u64, ctx_handle: u64) -> i32 { gm_test_mock_dispatch(fn_ptr, ctx_handle) }
+    fn invoke_unguarded(fn_ptr: u64, ctx_handle: u64) -> i32 { gm_test_mock_dispatch(fn_ptr, ctx_handle) }
+    fn close(_lib: u64) -> i32 { 0i32 }
+    fn last_error() -> str { "" }
+}
+
+test "plugin_bridge SetWorldBorder validates world, isolates dims, interpolates safely, and skips same-value updates" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        let alice = join_offline_player(mut srv, hub, "Alice")
+        let bob = join_offline_player(mut srv, hub, "Bob")
+        let _ = s10_portal_transfer(mut srv, bob.raw, .Nether, false, false)
+        let _ = test_drain_packets(hub, alice)
+        let _ = test_drain_packets(hub, bob)
+        // Joining consumes ticks; anchor border interpolation at the test's tick 10.
+        srv.tick = 10u64
+
+        let ow_init = wb_for_dim(srv, .Overworld)
+        ow_init.warning_blocks = 12
+        ow_init.warning_time = 25
+        ow_init.damage_per_block = 0.75
+        ow_init.damage_safe_zone = 3.0
+        wb_store_dim(mut srv, .Overworld, ow_init)
+
+        // Empty or unknown worlds must not resolve to Overworld or broadcast.
+        apply_plugin_actions(mut srv, [
+            .SetWorldBorder { world: "", size: 120.0, center_x: 1.0, center_z: 2.0, lerp_ticks: 0u64 },
+            .SetWorldBorder { world: "missing_world", size: 120.0, center_x: 1.0, center_z: 2.0, lerp_ticks: 0u64 },
+        ])
+        assert wb_for_dim(srv, .Overworld).center_x == 0.0
+        assert test_drain_packets(hub, alice).is_empty()
+        assert test_drain_packets(hub, bob).is_empty()
+
+        // Valid Overworld update preserves warning/damage and targets only Overworld viewers.
+        apply_plugin_actions(mut srv, [
+            .SetWorldBorder { world: "minecraft:overworld", size: 200.0, center_x: 10.0, center_z: -5.0, lerp_ticks: 0u64 },
+        ])
+        let ow1 = wb_for_dim(srv, .Overworld)
+        assert ow1.size == 200.0 && ow1.target_size == 200.0
+        assert ow1.center_x == 10.0 && ow1.center_z == -5.0
+        assert ow1.warning_blocks == 12 && ow1.warning_time == 25
+        assert ow1.damage_per_block == 0.75 && ow1.damage_safe_zone == 3.0
+        let a1 = test_drain_packets(hub, alice)
+        let b1 = test_drain_packets(hub, bob)
+        assert test_count_pkt(a1.view_of(), xb_proto.PLAY_CB_SET_BORDER_CENTER) == 1u64
+        assert test_count_pkt(a1.view_of(), xb_proto.PLAY_CB_SET_BORDER_SIZE) == 1u64
+        assert b1.is_empty()
+
+        // Same-value stationary update sends zero packets.
+        apply_plugin_actions(mut srv, [
+            .SetWorldBorder { world: "minecraft:overworld", size: 200.0, center_x: 10.0, center_z: -5.0, lerp_ticks: 0u64 },
+            .SetWorldBorder { world: "minecraft:overworld", size: 200.0, center_x: 10.0, center_z: -5.0, lerp_ticks: 40u64 },
+        ])
+        assert test_drain_packets(hub, alice).is_empty()
+        assert test_drain_packets(hub, bob).is_empty()
+
+        // Lerp ticks actually interpolate and preserve warning/damage.
+        apply_plugin_actions(mut srv, [
+            .SetWorldBorder { world: "minecraft:overworld", size: 100.0, center_x: 10.0, center_z: -5.0, lerp_ticks: 100u64 },
+        ])
+        let ow2 = wb_for_dim(srv, .Overworld)
+        assert ow2.current_size(60u64) == 150.0
+        assert ow2.warning_blocks == 12 && ow2.warning_time == 25
+        assert ow2.damage_per_block == 0.75 && ow2.damage_safe_zone == 3.0
+        let a2 = test_drain_packets(hub, alice)
+        assert test_count_pkt(a2.view_of(), xb_proto.PLAY_CB_SET_BORDER_CENTER) == 0u64
+        assert test_count_pkt(a2.view_of(), xb_proto.PLAY_CB_SET_BORDER_LERP_SIZE) == 1u64
+        assert gm_test_decode_lerp(a2.view_of()) is .Some(lp)
+            && lp.old_size == 200.0 && lp.new_size == 100.0 && lp.lerp_time == 100i64
+        assert test_drain_packets(hub, bob).is_empty()
+
+        // Repeating the identical remaining lerp sends zero packets.
+        apply_plugin_actions(mut srv, [
+            .SetWorldBorder { world: "minecraft:overworld", size: 100.0, center_x: 10.0, center_z: -5.0, lerp_ticks: 100u64 },
+        ])
+        assert test_drain_packets(hub, alice).is_empty()
+
+        // Oversize lerp_ticks clamps to positive i64 max on the wire.
+        apply_plugin_actions(mut srv, [
+            .SetWorldBorder { world: "minecraft:overworld", size: 100.0, center_x: 10.0, center_z: -5.0, lerp_ticks: std.u64.MAX },
+        ])
+        let a_max = test_drain_packets(hub, alice)
+        assert gm_test_decode_lerp(a_max.view_of()) is .Some(lp_max) && lp_max.lerp_time == 9223372036854775807i64
+
+        // Non-Overworld border stays isolated and preserves default warning_time=300.
+        apply_plugin_actions(mut srv, [
+            .SetWorldBorder { world: "minecraft:the_nether", size: 80.0, center_x: 2.0, center_z: 4.0, lerp_ticks: 0u64 },
+        ])
+        let n1 = wb_for_dim(srv, .Nether)
+        assert n1.size == 80.0 && n1.center_x == 2.0 && n1.center_z == 4.0 && n1.warning_time == 300
+        assert wb_for_dim(srv, .Overworld).center_x == 10.0
+        let a3 = test_drain_packets(hub, alice)
+        let b3 = test_drain_packets(hub, bob)
+        assert a3.is_empty()
+        assert test_count_pkt(b3.view_of(), xb_proto.PLAY_CB_SET_BORDER_CENTER) == 1u64
+        assert test_count_pkt(b3.view_of(), xb_proto.PLAY_CB_SET_BORDER_SIZE) == 1u64
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "plugin_bridge ShowDialog explicit owner and GuestMessage non-recursive in-process dispatch" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), HotLoader.GuestMsgMock } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        assert (handle_plugin_rcon_command(mut srv, "xload alpha sim://gm_alpha.so") ?? "") == "Loaded plugin alpha from sim://gm_alpha.so"
+        assert (handle_plugin_rcon_command(mut srv, "xload beta sim://gm_beta.so") ?? "") == "Loaded plugin beta from sim://gm_beta.so"
+        assert (handle_plugin_rcon_command(mut srv, "xload gamma sim://gm_gamma.so") ?? "") == "Loaded plugin gamma from sim://gm_gamma.so"
+        let alice = join_offline_player(mut srv, hub, "Alice")
+        let bob = join_offline_player(mut srv, hub, "Bob")
+        let alice_uuid = match srv.sessions.get_view(alice.raw) {
+            .Some(s) => s.uuid.to_dashed_str(),
+            .None => "",
+        }
+        let _ = handle_plugin_rcon_command(mut srv, "xplugin_cmd Bob gm_alt_actor")
+        let _ = test_drain_packets(hub, alice)
+        let _ = test_drain_packets(hub, bob)
+
+        let dlg = r#"{"type":"notice","title":"Hi","action":{"label":"Ok","action":{"type":"custom","id":"alpha:ui/ok"}}}"#
+        // Empty, unknown, or unsafe owner must be rejected with no implicit namespace fallback.
+        apply_plugin_actions(mut srv, [
+            .ShowDialog { owner: "", target: alice.raw, json: dlg.clone() },
+            .ShowDialog { owner: "missing", target: alice.raw, json: dlg.clone() },
+            .ShowDialog { owner: "../bad", target: alice.raw, json: dlg.clone() },
+        ])
+        assert test_count_pkt(test_drain_packets(hub, alice).view_of(), xb_proto.PLAY_CB_SHOW_DIALOG) == 0u64
+        assert srv.extra.dialog_sessions.is_empty()
+
+        // Valid owner transfers to send_hot_dialog_for_owner and binds the session explicitly.
+        apply_plugin_actions(mut srv, [
+            .ShowDialog { owner: "alpha", target: alice.raw, json: dlg },
+        ])
+        assert test_count_pkt(test_drain_packets(hub, alice).view_of(), xb_proto.PLAY_CB_SHOW_DIALOG) == 1u64
+        assert srv.extra.dialog_sessions.get_view(alice.raw) is .Some(sess) && sess.owner == "alpha"
+
+        // Invalid GuestMessage targets, channels, actors, and oversize text are dropped.
+        let ch_buf = std.bytes.Bytes.with_capacity(129u64)
+        for _ in 0..129u64 { ch_buf.push_byte(99u8) }
+        let long_ch = ch_buf.into_str_lossy()
+        let txt_buf = std.bytes.Bytes.with_capacity(65537u64)
+        for _ in 0..65537u64 { txt_buf.push_byte(120u8) }
+        let long_txt = txt_buf.into_str_lossy()
+
+        apply_plugin_actions(mut srv, [
+            .GuestMessage { owner: "", recipient: "beta", actor: alice.raw, channel: "c", text: "t" },
+            .GuestMessage { owner: "ghost", recipient: "beta", actor: alice.raw, channel: "c", text: "t" },
+            .GuestMessage { owner: "alpha", recipient: "", actor: alice.raw, channel: "c", text: "t" },
+            .GuestMessage { owner: "alpha", recipient: "ghost", actor: alice.raw, channel: "c", text: "t" },
+            .GuestMessage { owner: "alpha", recipient: "../bad", actor: alice.raw, channel: "c", text: "t" },
+            .GuestMessage { owner: "alpha", recipient: "beta", actor: 0u64, channel: "c", text: "t" },
+            .GuestMessage { owner: "alpha", recipient: "beta", actor: 999999u64, channel: "c", text: "t" },
+            .GuestMessage { owner: "alpha", recipient: "beta", actor: alice.raw, channel: "", text: "t" },
+            .GuestMessage { owner: "alpha", recipient: "beta", actor: alice.raw, channel: long_ch, text: "t" },
+            .GuestMessage { owner: "alpha", recipient: "beta", actor: alice.raw, channel: "c", text: long_txt },
+        ])
+        let p_none_a = handle_plugin_rcon_command(mut srv, "xplugin_cmd Alice gm_probe_alpha") ?? ""
+        let p_none_b = handle_plugin_rcon_command(mut srv, "xplugin_cmd Alice gm_probe_beta") ?? ""
+        assert p_none_a.contains("cnt=0|")
+        assert p_none_b.contains("cnt=0|")
+        assert test_drain_packets(hub, alice).is_empty()
+
+        // Bounded two-step round trip (alpha -> beta, then single reverse beta -> alpha for same actor)
+        // succeeds, applies non-GuestMessage actions, refuses third hop (alpha -> beta), and never sends wire payload.
+        apply_plugin_actions(mut srv, [
+            .GuestMessage { owner: "alpha", recipient: "beta", actor: alice.raw, channel: "request", text: "hello" },
+        ])
+        let gm_pkts = test_drain_packets(hub, alice)
+        assert test_count_pkt(gm_pkts.view_of(), PLAY_CB_CUSTOM_PAYLOAD_ID) == 0u64
+        assert test_count_pkt(gm_pkts.view_of(), xb_proto.PLAY_CB_SYSTEM_CHAT) == 2u64
+        let p_after_a = handle_plugin_rcon_command(mut srv, "xplugin_cmd Alice gm_probe_alpha") ?? ""
+        let p_after_b = handle_plugin_rcon_command(mut srv, "xplugin_cmd Alice gm_probe_beta") ?? ""
+        let p_after_g = handle_plugin_rcon_command(mut srv, "xplugin_cmd Alice gm_probe_gamma") ?? ""
+        assert p_after_a.contains("alpha|cnt=1|from=beta|ch=reply|txt=ack:hello|aid=${alice.raw}|aname=Alice|auuid=$alice_uuid|aop=0")
+        assert p_after_b.contains("beta|cnt=1|from=alpha|ch=request|txt=hello|aid=${alice.raw}|aname=Alice|auuid=$alice_uuid|aop=0")
+        assert p_after_g.contains("cnt=0|")
+
+        // Arbitrary relay (beta -> gamma), mismatched actor, and duplicate reverse reply are all refused.
+        apply_plugin_actions(mut srv, [
+            .GuestMessage { owner: "alpha", recipient: "beta", actor: alice.raw, channel: "relay", text: "check" },
+        ])
+        let p_rel_a = handle_plugin_rcon_command(mut srv, "xplugin_cmd Alice gm_probe_alpha") ?? ""
+        let p_rel_b = handle_plugin_rcon_command(mut srv, "xplugin_cmd Alice gm_probe_beta") ?? ""
+        let p_rel_g = handle_plugin_rcon_command(mut srv, "xplugin_cmd Alice gm_probe_gamma") ?? ""
+        assert p_rel_a.contains("cnt=2|") && p_rel_a.contains("|ch=reply_once|")
+        assert p_rel_b.contains("cnt=2|")
+        assert p_rel_g.contains("cnt=0|")
+
+        // Self-send never recurses back into itself.
+        apply_plugin_actions(mut srv, [
+            .GuestMessage { owner: "alpha", recipient: "alpha", actor: alice.raw, channel: "self", text: "once" },
+        ])
+        let p_self_a = handle_plugin_rcon_command(mut srv, "xplugin_cmd Alice gm_probe_alpha") ?? ""
+        assert p_self_a.contains("cnt=3|") && p_self_a.contains("|ch=self|")
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+priv fn sf_test_last_health(pkts: [(i32, Vec<u8>)]) -> Option<(f32, i32, f32)> {
+    let found: Option<(f32, i32, f32)> = .None
+    for i in 0..pkts.len() {
+        let (pid, payload) = pkts[i]
+        if pid == xb_proto.PLAY_CB_SET_HEALTH {
+            let r = xb_proto.PacketReader.new(payload.view_of())
+            let dec: Option<(f32, i32, f32)> = try {
+                let hp = r.read_f32_be()?
+                let fd = r.read_varint()?
+                let sat = r.read_f32_be()?
+                .Some((hp, fd, sat))
+            } catch {
+                err => { let _ = err; .None },
+            }
+            if dec is .Some(v) {
+                found = .Some(v)
+            }
+        }
+    }
+    found
+}
+
+test "plugin_bridge SetFood clamps finite saturation, refuses NaN/inf, isolates targets, and coalesces after SetHealth" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        let alice = join_offline_player(mut srv, hub, "Alice")
+        let bob = join_offline_player(mut srv, hub, "Bob")
+        let _ = test_drain_packets(hub, alice)
+        let _ = test_drain_packets(hub, bob)
+
+        let nan_f32 = std.f64.from_bits(0x7ff8000000000000).to_f32()
+        let inf_f32 = std.f64.from_bits(0x7ff0000000000000).to_f32()
+        let neg_inf_f32 = std.f64.from_bits(0xfff0000000000000).to_f32()
+
+        // Invalid targets and non-finite saturation are ignored without packets or mutation.
+        apply_plugin_actions(mut srv, [
+            .SetFood { target: 0u64, food: 10, saturation: 2.0f32 },
+            .SetFood { target: 999999u64, food: 10, saturation: 2.0f32 },
+            .SetFood { target: alice.raw, food: 10, saturation: nan_f32 },
+            .SetFood { target: alice.raw, food: 10, saturation: inf_f32 },
+            .SetFood { target: alice.raw, food: 10, saturation: neg_inf_f32 },
+        ])
+        assert test_drain_packets(hub, alice).is_empty()
+        assert test_drain_packets(hub, bob).is_empty()
+
+        // Immediately following SetHealth for the same player sends one combined packet.
+        apply_plugin_actions(mut srv, [
+            .SetHealth { target: alice.raw, health: 16.0f32, food: 10 },
+            .SetFood { target: alice.raw, food: 20, saturation: 20.0f32 },
+        ])
+        let a1 = test_drain_packets(hub, alice)
+        assert test_count_pkt(a1.view_of(), xb_proto.PLAY_CB_SET_HEALTH) == 1u64
+        assert sf_test_last_health(a1.view_of()) is .Some((hp, fd, sat))
+            && hp == 16.0f32 && fd == 20 && sat == 20.0f32
+        assert test_drain_packets(hub, bob).is_empty()
+        assert srv.sessions.get_view(alice.raw) is .Some(sa1)
+            && sa1.vitals.health == 16.0f32 && sa1.vitals.food.food == 20 && sa1.vitals.food.saturation == 20.0f32
+
+        // Clamp saturation to [0, min(food, 20)] and leave Bob untouched.
+        apply_plugin_actions(mut srv, [
+            .SetFood { target: alice.raw, food: 12, saturation: 20.0f32 },
+        ])
+        let a2 = test_drain_packets(hub, alice)
+        assert sf_test_last_health(a2.view_of()) is .Some((_, fd2, sat2)) && fd2 == 12 && sat2 == 12.0f32
+        apply_plugin_actions(mut srv, [
+            .SetFood { target: alice.raw, food: 25, saturation: 25.0f32 },
+        ])
+        let a3 = test_drain_packets(hub, alice)
+        assert sf_test_last_health(a3.view_of()) is .Some((_, fd3, sat3)) && fd3 == 20 && sat3 == 20.0f32
+        apply_plugin_actions(mut srv, [
+            .SetFood { target: alice.raw, food: -3, saturation: 5.0f32 },
+        ])
+        let a4 = test_drain_packets(hub, alice)
+        assert sf_test_last_health(a4.view_of()) is .Some((_, fd4, sat4)) && fd4 == 0 && sat4 == 0.0f32
+
+        // SetHealth followed by invalid SetFood still sends SetHealth and keeps prior saturation.
+        apply_plugin_actions(mut srv, [
+            .SetFood { target: alice.raw, food: 20, saturation: 5.0f32 },
+            .SetHealth { target: alice.raw, health: 20.0f32, food: 18 },
+            .SetFood { target: alice.raw, food: 10, saturation: nan_f32 },
+        ])
+        let a5 = test_drain_packets(hub, alice)
+        assert test_count_pkt(a5.view_of(), xb_proto.PLAY_CB_SET_HEALTH) == 2u64
+        assert sf_test_last_health(a5.view_of()) is .Some((hp5, fd5, sat5))
+            && hp5 == 20.0f32 && fd5 == 18 && sat5 == 5.0f32
+        assert test_drain_packets(hub, bob).is_empty()
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+
+layer HotLoader.DylibMock: xb_plugins.HotLoader {
+    fn open(path: str) -> u64 {
+        if path == "plugins/alpha.so" { 501u64 }
+        else if path == "plugins/beta.dll" { 502u64 }
+        else if path == "plugins/gamma.so" { 503u64 }
+        else if path == "plugins/gamma.dll" { 504u64 }
+        else if path == "plugins/sub/beta.dll" { 505u64 }
+        else { 0u64 }
+    }
+    fn abi_version(lib: u64) -> u32 {
+        if lib >= 501u64 && lib <= 505u64 { xb_api.HOT_ABI_VERSION } else { 0u32 }
+    }
+    fn resolve_on_event(lib: u64) -> u64 { lib }
+    fn invoke_on_event(_fn_ptr: u64, _ctx_handle: u64) -> i32 { xb_api.HOT_RET_ALLOW }
+    fn invoke_unguarded(_fn_ptr: u64, _ctx_handle: u64) -> i32 { xb_api.HOT_RET_ALLOW }
+    fn close(_lib: u64) -> i32 { 0i32 }
+    fn last_error() -> str { "" }
+}
+
+test "plugin_bridge accepts .so and .dll with separator normalization and rejects traversal" {
+    let cfg = ServerConfig.default()
+    cfg.plugin_dir = .None
+    let srv = ServerState.minimal(move cfg)
+
+    // Valid without configured plugin_dir
+    assert validate_plugin_path(srv, "plugins/alpha.so") is .Ok(())
+    assert validate_plugin_path(srv, "plugins\\beta.dll") is .Ok(())
+    assert validate_plugin_path(srv, "C:\\srv\\plugins\\beta.dll") is .Ok(())
+    assert validate_plugin_path(srv, "plugins\\sub/beta.dll") is .Ok(())
+
+    // Invalid without configured plugin_dir
+    assert validate_plugin_path(srv, "") is .Err(_)
+    assert validate_plugin_path(srv, "   ") is .Err(_)
+    assert validate_plugin_path(srv, "plugins/bad\0.dll") is .Err(_)
+    assert validate_plugin_path(srv, "plugins/../escape.so") is .Err(_)
+    assert validate_plugin_path(srv, "plugins\\..\\escape.dll") is .Err(_)
+    assert validate_plugin_path(srv, "C:\\plugins\\..\\escape.dll") is .Err(_)
+    assert validate_plugin_path(srv, "plugins/bad.dylib") is .Err(_)
+    assert validate_plugin_path(srv, "plugins/bad.exe") is .Err(_)
+    assert validate_plugin_path(srv, ".so") is .Err(_)
+    assert validate_plugin_path(srv, ".dll") is .Err(_)
+    assert validate_plugin_path(srv, "plugins/.so") is .Err(_)
+    assert validate_plugin_path(srv, "plugins\\.dll") is .Err(_)
+
+    // Confinement with normalized Windows separators
+    srv.config.plugin_dir = .Some("plugins")
+    assert validate_plugin_path(srv, "plugins/alpha.so") is .Ok(())
+    assert validate_plugin_path(srv, "plugins\\beta.dll") is .Ok(())
+    assert validate_plugin_path(srv, "plugins\\sub\\beta.dll") is .Ok(())
+    assert validate_plugin_path(srv, "plugins_evil/alpha.so") is .Err(_)
+    assert validate_plugin_path(srv, "plugins_evil\\beta.dll") is .Err(_)
+    assert validate_plugin_path(srv, "other/beta.dll") is .Err(_)
+    assert validate_plugin_path(srv, "plugins\\..\\other\\beta.dll") is .Err(_)
+
+    srv.config.plugin_dir = .Some("C:\\srv\\plugins\\")
+    assert validate_plugin_path(srv, "C:\\srv\\plugins\\beta.dll") is .Ok(())
+    assert validate_plugin_path(srv, "C:/srv/plugins/alpha.so") is .Ok(())
+    assert validate_plugin_path(srv, "C:\\srv\\plugins_evil\\beta.dll") is .Err(_)
+
+    // Directory enumeration, xload/xreload normalization, and /plugin load resolution
+    srv.config.plugin_dir = .Some("plugins")
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), HotLoader.DylibMock } {
+        try {
+            std.sys.Fs.make_dir_all("plugins")?
+            std.sys.Fs.write("plugins/alpha.so", [])?
+            std.sys.Fs.write("plugins/beta.dll", [])?
+            std.sys.Fs.write("plugins/.so", [])?
+            std.sys.Fs.write("plugins/.dll", [])?
+            std.sys.Fs.write("plugins/notes.txt", [])?
+            std.sys.Fs.write("plugins/gamma.so", [])?
+            std.sys.Fs.write("plugins/gamma.dll", [])?
+        } catch {
+            std.sys.IoError { .. } => assert false,
+        }
+        assert load_plugin_dir(mut srv, "plugins") is .Ok(n) && n == 3u64
+        assert srv.hot_plugins.has_plugin("alpha")
+        assert srv.hot_plugins.has_plugin("beta")
+        assert srv.hot_plugins.has_plugin("gamma")
+
+        assert (handle_plugin_rcon_command(mut srv, "xload") ?? "").contains(".dll")
+        assert (handle_plugin_rcon_command(mut srv, "xreload") ?? "").contains(".dll")
+        assert (handle_plugin_rcon_command(mut srv, "xreload beta plugins\\sub\\beta.dll") ?? "") == "Reloaded plugin beta (reloads=1)"
+        assert (handle_plugin_rcon_command(mut srv, "xreload beta plugins\\..\\beta.dll") ?? "").contains("traversal")
+
+        // /plugin load resolves .dll when .so is absent, and prefers .so when both exist
+        let srv2 = ServerState.minimal(ServerConfig.default())
+        srv2.config.plugin_dir = .Some("plugins")
+        let res_dll = rt_exec_plugin(mut srv2, "/plugin load beta", "load beta")
+        assert res_dll.ok && res_dll.reply.contains("plugins/beta.dll")
+        let res_so = rt_exec_plugin(mut srv2, "/plugin load gamma", "load gamma")
+        assert res_so.ok && res_so.reply.contains("plugins/gamma.so")
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+layer HotLoader.StrictLoadMock: xb_plugins.HotLoader {
+    fn open(path: str) -> u64 {
+        if path == "plugins/alpha.so" { 601u64 }
+        else { 0u64 }
+    }
+    fn abi_version(lib: u64) -> u32 {
+        if lib == 601u64 { xb_api.HOT_ABI_VERSION_SCHEMA } else { 0u32 }
+    }
+    fn resolve_on_event(lib: u64) -> u64 { lib }
+    fn invoke_on_event(_fn_ptr: u64, ctx_handle: u64) -> i32 {
+        if xb_api.handle_abi_probes(ctx_handle) is .Some(v) {
+            return v
+        }
+        xb_api.HOT_RET_ALLOW
+    }
+    fn invoke_unguarded(_fn_ptr: u64, ctx_handle: u64) -> i32 {
+        if xb_api.handle_abi_probes(ctx_handle) is .Some(v) {
+            return v
+        }
+        xb_api.HOT_RET_ALLOW
+    }
+    fn close(_lib: u64) -> i32 { 0i32 }
+    fn last_error() -> str { "mock open failed" }
+}
+
+test "plugin_bridge strict startup load rejects missing/empty/mixed and skips already-loaded stem" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), HotLoader.StrictLoadMock } {
+        // Missing plugin_dir fails cleanly
+        let srv_missing_dir = ServerState.minimal(ServerConfig.default())
+        assert load_plugin_dir(mut srv_missing_dir, "missing_plugins_dir") is .Err(_)
+
+        // Empty startup plugin path fails cleanly
+        let cfg_empty = ServerConfig.default()
+        cfg_empty.startup_plugins.push(("empty", ""))
+        let srv_empty = ServerState.minimal(move cfg_empty)
+        assert load_startup_plugins(mut srv_empty) is .Err(_)
+        assert srv_empty.hot_plugins.is_empty()
+
+        // Mixed valid + malformed startup plugins fails and shutdown_plugins unloads the valid one
+        let cfg_mixed = ServerConfig.default()
+        cfg_mixed.startup_plugins.push(("alpha", "plugins/alpha.so"))
+        cfg_mixed.startup_plugins.push(("bad", "plugins/missing.so"))
+        let srv_mixed = ServerState.minimal(move cfg_mixed)
+        assert load_startup_plugins(mut srv_mixed) is .Err(_)
+        assert srv_mixed.hot_plugins.has_plugin("alpha")
+        shutdown_plugins(mut srv_mixed)
+        assert srv_mixed.hot_plugins.is_empty()
+
+        // Directory scan skips stems already loaded by startup_plugins (no double load)
+        try {
+            std.sys.Fs.make_dir_all("plugins_dedup")?
+            std.sys.Fs.write("plugins_dedup/alpha.so", [])?
+        } catch {
+            std.sys.IoError { .. } => assert false,
+        }
+        let cfg_dedup = ServerConfig.default()
+        cfg_dedup.startup_plugins.push(("alpha", "plugins/alpha.so"))
+        let srv_dedup = ServerState.minimal(move cfg_dedup)
+        assert load_startup_plugins(mut srv_dedup) is .Ok(())
+        assert load_plugin_dir(mut srv_dedup, "plugins_dedup") is .Ok(n) && n == 0u64
+        shutdown_plugins(mut srv_dedup)
     }
     std.sync.Shared.release_mutex(move hub_lay)
     std.sync.Shared.release_mutex(move hub)

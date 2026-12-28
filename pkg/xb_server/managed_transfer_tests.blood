@@ -1,0 +1,328 @@
+/// Focused regression tests for `managed_transfer`, custom-alias `Login`/`Respawn`
+/// metadata and chunk-stream isolation, spectator/death/respawn preservation across
+/// custom dimensions, and real serverbound `Attack` routing.
+namespace xb_server
+
+priv fn mt_first_login(frames: [Vec<u8>]) -> Option<xb_proto.Login> {
+    for i in 0..frames.len() {
+        let got: Option<xb_proto.Login> = try {
+            let r = xb_proto.PacketReader.new(frames[i].view_of())
+            if r.read_varint()? == xb_proto.PLAY_CB_LOGIN {
+                .Some(xb_proto.Login.decode(mut r)?)
+            } else {
+                .None
+            }
+        } catch {
+            err => { let _ = err; .None }
+        }
+        if got is .Some(pkt) {
+            return .Some(move pkt)
+        }
+    }
+    .None
+}
+
+priv fn mt_last_spawn_pos(frames: [Vec<u8>]) -> Option<xb_proto.SetDefaultSpawnPosition> {
+    let found: Option<xb_proto.SetDefaultSpawnPosition> = .None
+    for i in 0..frames.len() {
+        let got: Option<xb_proto.SetDefaultSpawnPosition> = try {
+            let r = xb_proto.PacketReader.new(frames[i].view_of())
+            if r.read_varint()? == xb_proto.PLAY_CB_SET_DEFAULT_SPAWN_POSITION {
+                .Some(xb_proto.SetDefaultSpawnPosition.decode(mut r)?)
+            } else {
+                .None
+            }
+        } catch {
+            err => { let _ = err; .None }
+        }
+        if got is .Some(pkt) {
+            found = .Some(move pkt)
+        }
+    }
+    found
+}
+
+priv fn mt_last_cache_center(frames: [Vec<u8>]) -> Option<xb_proto.SetChunkCacheCenter> {
+    let found: Option<xb_proto.SetChunkCacheCenter> = .None
+    for i in 0..frames.len() {
+        let got: Option<xb_proto.SetChunkCacheCenter> = try {
+            let r = xb_proto.PacketReader.new(frames[i].view_of())
+            if r.read_varint()? == xb_proto.PLAY_CB_SET_CHUNK_CACHE_CENTER {
+                .Some(xb_proto.SetChunkCacheCenter.decode(mut r)?)
+            } else {
+                .None
+            }
+        } catch {
+            err => { let _ = err; .None }
+        }
+        if got is .Some(pkt) {
+            found = .Some(pkt)
+        }
+    }
+    found
+}
+
+priv fn mt_last_set_camera(frames: [Vec<u8>]) -> Option<i32> {
+    let found: Option<i32> = .None
+    for i in 0..frames.len() {
+        let got: Option<i32> = try {
+            let r = xb_proto.PacketReader.new(frames[i].view_of())
+            if r.read_varint()? == xb_proto.PLAY_CB_SET_CAMERA {
+                .Some(xb_proto.SetCamera.decode(mut r)?.entity_id)
+            } else {
+                .None
+            }
+        } catch {
+            err => { let _ = err; .None }
+        }
+        if got is .Some(eid) {
+            found = .Some(eid)
+        }
+    }
+    found
+}
+
+test "managed_transfer Login levels include custom aliases and Respawn uses physical dimension type without chunk leakage" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        srv.stage10.overworld_dim_type_id = 0u32
+        srv.stage10.nether_dim_type_id = 1u32
+        srv.stage10.end_dim_type_id = 2u32
+        assert managed_create(mut srv, "arena_void", "normal", "void", 11i64)
+        assert managed_create(mut srv, "arena_nether", "the_nether", "normal", 22i64)
+        assert managed_create(mut srv, "arena_end", "the_end", "normal", 33i64)
+        let .Some(c_void) = managed_resolve(srv, "arena_void") else {
+            assert false
+            return
+        }
+        let .Some(c_nether) = managed_resolve(srv, "arena_nether") else {
+            assert false
+            return
+        }
+        let .Some(c_end) = managed_resolve(srv, "arena_end") else {
+            assert false
+            return
+        }
+        assert c_void != c_nether
+        assert c_void != c_end
+        assert c_nether != c_end
+
+        let alice = join_offline_player(mut srv, hub, "Alice")
+        let login_frames = drain_s2c(hub, alice)
+        if mt_first_login(login_frames.view_of()) is .Some(lp) {
+            assert lp.levels.contains("minecraft:overworld")
+            assert lp.levels.contains("minecraft:the_nether")
+            assert lp.levels.contains("minecraft:the_end")
+            assert lp.levels.contains("minecraft:arena_void")
+            assert lp.levels.contains("minecraft:arena_nether")
+            assert lp.levels.contains("minecraft:arena_end")
+        } else {
+            assert false
+        }
+
+        // Unregistered custom slots and non-finite coordinates must fail cleanly with no leakage.
+        assert !managed_transfer(mut srv, alice.raw, .Custom(200u8), 0.5, 64.0, 0.5, 0.0f32, 0.0f32)
+        assert !managed_transfer(mut srv, alice.raw, .Custom(0u8), 0.5, 64.0, 0.5, 0.0f32, 0.0f32)
+        assert !managed_transfer(mut srv, alice.raw, c_void, std.f64.NAN, 64.0, 0.5, 0.0f32, 0.0f32)
+        assert stage10_player_dim(srv.stage10, alice.raw) == .Overworld
+        assert s5_count_pkt(drain_s2c(hub, alice).view_of(), xb_proto.PLAY_CB_RESPAWN) == 0u64
+
+        assert managed_transfer(mut srv, alice.raw, c_void, 32.5, 65.0, -16.5, 45.0f32, 10.0f32)
+        assert stage10_player_dim(srv.stage10, alice.raw) == c_void
+        assert srv.hot_plugins.player_world_of(alice.raw) == "arena_void"
+        assert srv.streamer.player_count() == 0u64
+        let vf = drain_s2c(hub, alice)
+        if ppd_last_respawn(vf.view_of()) is .Some(rp) {
+            assert rp.common.dimension == "minecraft:arena_void"
+            assert rp.common.dimension_type == 0
+            assert rp.common.is_flat
+            assert rp.common.sea_level == -63
+        } else {
+            assert false
+        }
+        if mt_last_spawn_pos(vf.view_of()) is .Some(sp) {
+            assert sp.respawn.global_pos.dimension == "minecraft:arena_void"
+        } else {
+            assert false
+        }
+        if mt_last_cache_center(vf.view_of()) is .Some(cc) {
+            assert cc.x == 2 && cc.z == -2
+        } else {
+            assert false
+        }
+
+        assert managed_transfer(mut srv, alice.raw, c_nether, -48.5, 70.0, 64.5, 90.0f32, 0.0f32)
+        assert stage10_player_dim(srv.stage10, alice.raw) == c_nether
+        assert srv.hot_plugins.player_world_of(alice.raw) == "arena_nether"
+        let nf = drain_s2c(hub, alice)
+        if ppd_last_respawn(nf.view_of()) is .Some(rp) {
+            assert rp.common.dimension == "minecraft:arena_nether"
+            assert rp.common.dimension_type == 1
+            assert !rp.common.is_flat
+            assert rp.common.sea_level == S10_NETHER_SEA_LEVEL
+        } else {
+            assert false
+        }
+        if mt_last_cache_center(nf.view_of()) is .Some(cc) {
+            assert cc.x == -4 && cc.z == 4
+        } else {
+            assert false
+        }
+
+        assert managed_transfer(mut srv, alice.raw, c_end, 16.5, 50.0, 16.5, 0.0f32, 0.0f32)
+        let ef = drain_s2c(hub, alice)
+        if ppd_last_respawn(ef.view_of()) is .Some(rp) {
+            assert rp.common.dimension == "minecraft:arena_end"
+            assert rp.common.dimension_type == 2
+            assert !rp.common.is_flat
+            assert rp.common.sea_level == S10_END_SEA_LEVEL
+        } else {
+            assert false
+        }
+
+        assert managed_transfer(mut srv, alice.raw, .Overworld, 0.5, 64.0, 0.5, 0.0f32, 0.0f32)
+        assert stage10_player_dim(srv.stage10, alice.raw) == .Overworld
+        assert srv.hot_plugins.player_world_of(alice.raw) == "world"
+        assert srv.stage10.dim_streamer.player_count() == 0u64
+        let owf = drain_s2c(hub, alice)
+        if ppd_last_respawn(owf.view_of()) is .Some(rp) {
+            assert rp.common.dimension == "minecraft:overworld"
+            assert rp.common.dimension_type == 0
+        } else {
+            assert false
+        }
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "managed_transfer preserves spectator camera detachment and death respawn in custom dimension" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        assert managed_create(mut srv, "arena_sp", "normal", "void", 77i64)
+        let .Some(c_sp) = managed_resolve(srv, "arena_sp") else {
+            assert false
+            return
+        }
+        let alice = join_offline_player(mut srv, hub, "Alice")
+        let bob = join_offline_player(mut srv, hub, "Bob")
+        let _ = handle_rcon_command(mut srv, "xgamemode Alice spectator")
+        let _ = handle_rcon_command(mut srv, "xgamemode Bob survival")
+        let alice_eid = match srv.sessions.get_view(alice.raw) {
+            .Some(s) => s.entity_id,
+            .None => 0,
+        }
+        let bob_eid = match srv.sessions.get_view(bob.raw) {
+            .Some(s) => s.entity_id,
+            .None => 0,
+        }
+        srv.spectate_targets.insert(alice.raw, bob_eid)
+        let _ = drain_s2c(hub, alice)
+        let _ = drain_s2c(hub, bob)
+
+        assert managed_transfer(mut srv, alice.raw, c_sp, 8.5, 65.0, 8.5, 0.0f32, 0.0f32)
+        assert !srv.spectate_targets.contains(alice.raw)
+        if srv.sessions.get_view(alice.raw) is .Some(as_) {
+            assert as_.vitals.gamemode == .Spectator
+            assert as_.flying
+        } else {
+            assert false
+        }
+        assert mt_last_set_camera(drain_s2c(hub, alice).view_of()) == .Some(alice_eid)
+
+        assert managed_transfer(mut srv, bob.raw, c_sp, 10.5, 65.0, 10.5, 0.0f32, 0.0f32)
+        let _ = drain_s2c(hub, bob)
+        if srv.sessions.remove(bob.raw) is .Some(bs) {
+            handle_player_death(mut srv, mut bs, "Bob fell")
+            srv.sessions.insert(bob.raw, move bs)
+        } else {
+            assert false
+        }
+        if last_death_of(srv, bob.raw) is .Some(ld) {
+            assert ld.dimension == "minecraft:arena_sp"
+        } else {
+            assert false
+        }
+        srv.stage7.respawn_points.insert(bob.raw, (c_sp, 12, 65, 12, 0.0f32))
+        let _ = srv.stage7.respawn_forced.insert(bob.raw)
+        if srv.sessions.remove(bob.raw) is .Some(bs2) {
+            handle_player_respawn(mut srv, mut bs2)
+            srv.sessions.insert(bob.raw, move bs2)
+        } else {
+            assert false
+        }
+        assert stage10_player_dim(srv.stage10, bob.raw) == c_sp
+        assert srv.hot_plugins.player_world_of(bob.raw) == "arena_sp"
+        let r1 = drain_s2c(hub, bob)
+        if ppd_last_respawn(r1.view_of()) is .Some(rp) {
+            assert rp.common.dimension == "minecraft:arena_sp"
+            if rp.common.last_death_location is .Some(ld) {
+                assert ld.dimension == "minecraft:arena_sp"
+            } else {
+                assert false
+            }
+        } else {
+            assert false
+        }
+
+        // Without a custom spawnpoint, death respawn returns cleanly to Overworld with no dim_streamer leak.
+        let _ = srv.stage7.respawn_points.remove(bob.raw)
+        let _ = srv.stage7.respawn_forced.remove(bob.raw)
+        if srv.sessions.remove(bob.raw) is .Some(bs3) {
+            handle_player_death(mut srv, mut bs3, "Bob fell again")
+            handle_player_respawn(mut srv, mut bs3)
+            srv.sessions.insert(bob.raw, move bs3)
+        } else {
+            assert false
+        }
+        assert stage10_player_dim(srv.stage10, bob.raw) == .Overworld
+        assert srv.hot_plugins.player_world_of(bob.raw) == "world"
+        if ppd_last_respawn(drain_s2c(hub, bob).view_of()) is .Some(rp2) {
+            assert rp2.common.dimension == "minecraft:overworld"
+        } else {
+            assert false
+        }
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "serverbound Attack keeps regular PvP gated and spectator POV intact" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        srv.stage7.gamerules.pvp = false
+        let alice = join_offline_player(mut srv, hub, "Alice")
+        let bob = join_offline_player(mut srv, hub, "Bob")
+        let _ = handle_rcon_command(mut srv, "xgamemode Alice survival")
+        let _ = handle_rcon_command(mut srv, "xgamemode Bob survival")
+        let bob_eid = match srv.sessions.get_view(bob.raw) {
+            .Some(s) => s.entity_id,
+            .None => 0,
+        }
+        let w = xb_proto.PacketWriter.new()
+        xb_proto.Attack { entity_id: bob_eid }.encode(mut w)
+        let atk_frame = encode_c2s(xb_proto.PLAY_SB_ATTACK, w)
+        handle_frame(mut srv, alice, atk_frame.view_of())
+        if srv.sessions.get_view(bob.raw) is .Some(bs) {
+            assert bs.vitals.health == 20.0f32
+        } else {
+            assert false
+        }
+
+        let _ = handle_rcon_command(mut srv, "xgamemode Alice spectator")
+        if srv.sessions.remove(alice.raw) is .Some(as_) {
+            as_.loaded = true
+            srv.sessions.insert(alice.raw, move as_)
+        }
+        handle_frame(mut srv, alice, atk_frame.view_of())
+        assert srv.spectate_targets.lookup(alice.raw) == .Some(bob_eid)
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}

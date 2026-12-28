@@ -1,0 +1,409 @@
+/// Real actor identity, alias resolution, authoritative permission checks,
+/// and actor-aware entry points for runtime ops commands (`v4-kit7` command_tree
+/// holes: `/tps`, `/mobcap`, `/viewdistance`, `/ver`, `/version`, `/bukkit:ver`,
+/// `/bukkit:version`, `/hotrestart`, `/plugin`, `/profiler`, `/pregen`,
+/// `/pregenerate`, `/r`, `/reply`).
+namespace xb_server
+
+/// Authenticated execution identity for a runtime command caller.
+pub struct RuntimeActor {
+    pub conn_raw: u64,
+    pub entity_id: i32,
+    pub name: str,
+    pub uuid: str,
+    pub op_level: u8,
+    pub dim: xb_survival.SurvivalDim,
+    pub x: f64,
+    pub y: f64,
+    pub z: f64,
+    pub yaw: f32,
+    pub pitch: f32,
+    pub is_console: bool,
+    pub silent: bool,
+}
+
+/// Constructs the console/RCON owner actor (op level 4, active world dim).
+pub fn rt_console_actor(srv: ServerState) -> RuntimeActor {
+    RuntimeActor {
+        conn_raw: 0u64,
+        entity_id: 0,
+        name: if srv.access.in_rcon { "rcon" } else { "Server" },
+        uuid: "",
+        op_level: 4u8,
+        dim: s8_u8_to_dim(srv.active_dim),
+        x: 0.0,
+        y: srv.spawn_y,
+        z: 0.0,
+        yaw: 0.0f32,
+        pitch: 0.0f32,
+        is_console: true,
+        silent: false,
+    }
+}
+
+/// Resolves an online player actor from `srv.sessions` using authoritative
+/// `ac_op_level` and `stage10_player_dim`. Returns `.None` if offline or `conn_raw == 0`.
+pub fn rt_player_actor(srv: ServerState, conn_raw: u64, silent: bool) -> Option<RuntimeActor> {
+    if conn_raw == 0u64 {
+        return .None
+    }
+    let .Some(s) = srv.sessions.get_view(conn_raw) else {
+        return .None
+    }
+    .Some(RuntimeActor {
+        conn_raw,
+        entity_id: s.entity_id,
+        name: s.name.clone(),
+        uuid: s.uuid.to_dashed_str(),
+        op_level: ac_op_level(srv, s),
+        dim: stage10_player_dim(srv.stage10, conn_raw),
+        x: s.x,
+        y: s.y,
+        z: s.z,
+        yaw: s.yaw,
+        pitch: s.pitch,
+        is_console: false,
+        silent,
+    })
+}
+
+/// Resolves console (`caller_conn == .None`) or player (`caller_conn == .Some(cid)`).
+pub fn rt_actor_from_conn(
+    srv: ServerState,
+    caller_conn: Option<u64>,
+    silent: bool,
+) -> Option<RuntimeActor> {
+    match caller_conn {
+        .None => {
+            let a = rt_console_actor(srv)
+            a.silent = silent
+            .Some(move a)
+        },
+        .Some(cid) => rt_player_actor(srv, cid, silent),
+    }
+}
+
+/// Maps every supported runtime command root or alias to its canonical root.
+/// Returns `""` for non-runtime commands.
+pub fn rt_canonical_root(raw_root_lower: str) -> str {
+    if raw_root_lower == "tps" {
+        "tps"
+    } else if raw_root_lower == "mobcap" {
+        "mobcap"
+    } else if raw_root_lower == "viewdistance" {
+        "viewdistance"
+    } else if raw_root_lower == "version"
+        || raw_root_lower == "ver"
+        || raw_root_lower == "bukkit:ver"
+        || raw_root_lower == "bukkit:version" {
+        "version"
+    } else if raw_root_lower == "hotrestart" {
+        "hotrestart"
+    } else if raw_root_lower == "plugin" {
+        "plugin"
+    } else if raw_root_lower == "profiler" {
+        "profiler"
+    } else if raw_root_lower == "pregen" || raw_root_lower == "pregenerate" {
+        "pregen"
+    } else if raw_root_lower == "reply" || raw_root_lower == "r" {
+        "reply"
+    } else {
+        ""
+    }
+}
+
+/// Redirect-only aliases in Rust `v4-kit7` command_tree whose bare literal is
+/// non-executable (`pregenerate` -> `pregen`, `r` -> `reply`). Note that
+/// `ver`, `bukkit:ver`, and `bukkit:version` ARE executable bare in `misc_cmds.rs`.
+pub fn rt_is_redirect_only_alias(raw_root_lower: str) -> bool {
+    raw_root_lower == "pregenerate" || raw_root_lower == "r"
+}
+
+/// Splits a raw command line (optional leading `/`) into
+/// `(raw_root_lower, canonical_root, rest_after_root)`, preserving original
+/// spacing and casing inside `rest_after_root`.
+pub fn rt_split_command(raw_cmd: str) -> (str, str, str) {
+    let trimmed = raw_cmd.trim()
+    let body = if trimmed.starts_with("/") {
+        trimmed[1u64..trimmed.len()].trim()
+    } else {
+        trimmed
+    }
+    if body.is_empty() {
+        return ("", "", "")
+    }
+    let n = body.len()
+    let end: u64 = 0u64
+    while end < n {
+        let b = body.byte(end)
+        if b == 32u8 || b == 9u8 {
+            break
+        }
+        end += 1u64
+    }
+    let raw_root = xb_commands.ascii_lower_str(body[0u64..end].clone())
+    let canon = rt_canonical_root(raw_root)
+    let rest = if end < n { body[end..n].trim() } else { "" }
+    (raw_root, canon, rest)
+}
+
+/// Returns `true` if `raw_cmd` targets one of the runtime ops command roots/aliases.
+pub fn rt_is_runtime_command_root(raw_cmd: str) -> bool {
+    let (_, canon, _) = rt_split_command(raw_cmd)
+    !canon.is_empty()
+}
+
+/// Checks an explicit plugin permission node override only: returns `.Some(allowed)`
+/// when a snapshot, Tier-B perm plugin, host grant, or `plugin_perm_nodes` decided
+/// the node (`src == "plugin"`), or `.None` when falling through to OP level.
+pub fn rt_plugin_node_override(
+    mut srv: ServerState,
+    actor: RuntimeActor,
+    perm_node: str,
+) -> Option<bool> needs { xb_plugins.HotLoader } {
+    if actor.is_console || perm_node.is_empty() {
+        return .None
+    }
+    if actor.conn_raw == 0u64 {
+        return .Some(false)
+    }
+    let (live_name, live_uuid) = match srv.sessions.get_view(actor.conn_raw) {
+        .Some(s) => (s.name.clone(), s.uuid.to_dashed_str()),
+        .None => return .Some(false),
+    }
+    let (allowed, src) = check_plugin_permission_unified(
+        mut srv,
+        actor.conn_raw,
+        live_name,
+        live_uuid,
+        perm_node,
+    )
+    if src == "plugin" {
+        .Some(allowed)
+    } else {
+        .None
+    }
+}
+
+/// Authoritative runtime command permission check matching Rust `v4-kit7`:
+/// 1. Console/RCON is always permitted.
+/// 2. Live session is re-read from `srv.sessions` (fails closed if gone).
+/// 3. Explicit plugin permission decision (`src == "plugin"`) wins: deny blocks OP,
+///    allow opens non-OP.
+/// 4. Otherwise compares live `ac_op_level(srv, s) >= req_op` (never trusting
+///    stale `s.op_level` or allowing `src == "op"` to bypass level 4).
+pub fn rt_check_permission(
+    mut srv: ServerState,
+    actor: RuntimeActor,
+    req_op: u8,
+    perm_node: str,
+) -> bool needs { xb_plugins.HotLoader } {
+    if actor.is_console {
+        return true
+    }
+    if actor.conn_raw == 0u64 {
+        return false
+    }
+    let (live_op, live_name, live_uuid) = match srv.sessions.get_view(actor.conn_raw) {
+        .Some(s) => (ac_op_level(srv, s), s.name.clone(), s.uuid.to_dashed_str()),
+        .None => return false,
+    }
+    if !perm_node.is_empty() {
+        let (allowed, src) = check_plugin_permission_unified(
+            mut srv,
+            actor.conn_raw,
+            live_name,
+            live_uuid,
+            perm_node,
+        )
+        if src == "plugin" {
+            return allowed
+        }
+    }
+    live_op >= req_op
+}
+
+/// Checks `/pregen` root deny (`beichen.pregen=false`) plus subcommand permission
+/// node (`beichen.pregen.<sub>` when present), matching Rust `pregen_cmds.rs`.
+pub fn rt_check_pregen_permission(
+    mut srv: ServerState,
+    actor: RuntimeActor,
+    sub_node: str,
+) -> bool needs { xb_plugins.HotLoader } {
+    if actor.is_console {
+        return true
+    }
+    if rt_plugin_node_override(mut srv, actor, "beichen.pregen") is .Some(false) {
+        return false
+    }
+    let node = if sub_node.is_empty() { "beichen.pregen" } else { sub_node }
+    rt_check_permission(mut srv, actor, 2u8, node)
+}
+
+/// Counts online players visible to `actor` (console sees all; players respect vanish).
+pub fn rt_visible_player_count(srv: ServerState, actor: RuntimeActor) -> u64 {
+    if actor.is_console {
+        return srv.play_conns.len()
+    }
+    let ids = srv.play_conns.items_view()
+    let count: u64 = 0u64
+    for i in 0..ids.len() {
+        if tr_player_visible_to_conn(srv, actor.conn_raw, ids[i]) {
+            count += 1u64
+        }
+    }
+    count
+}
+
+priv fn rt_dispatch_common(
+    mut srv: ServerState,
+    actor: RuntimeActor,
+    raw_cmd: str,
+    raw_root: str,
+    canon: str,
+    rest: str,
+) -> RuntimeCmdOutcome needs { std.sys.Fs, xb_net.NetTransport, xb_plugins.HotLoader } {
+    if canon == "tps" {
+        if !rt_check_permission(mut srv, actor, 2u8, "bukkit.command.tps") {
+            return RuntimeCmdOutcome.permission_denied(actor.is_console)
+        }
+        return rt_exec_tps(mut srv, actor, raw_cmd, rest)
+    }
+    if canon == "mobcap" {
+        if !rt_check_permission(mut srv, actor, 2u8, "beichen.mobcap") {
+            return RuntimeCmdOutcome.permission_denied(actor.is_console)
+        }
+        return rt_exec_mobcap(srv, raw_cmd, rest)
+    }
+    if canon == "viewdistance" {
+        if !rt_check_permission(mut srv, actor, 2u8, "beichen.viewdistance") {
+            return RuntimeCmdOutcome.permission_denied(actor.is_console)
+        }
+        return rt_exec_viewdistance(mut srv, actor, raw_cmd, rest)
+    }
+    if canon == "version" {
+        if !rt_check_permission(mut srv, actor, 2u8, "") {
+            return RuntimeCmdOutcome.permission_denied(actor.is_console)
+        }
+        return rt_exec_version(raw_cmd, rest)
+    }
+    if canon == "plugin" {
+        if !rt_check_permission(mut srv, actor, 4u8, "") {
+            return RuntimeCmdOutcome.permission_denied(actor.is_console)
+        }
+        return rt_exec_plugin(mut srv, raw_cmd, rest)
+    }
+    if canon == "profiler" {
+        if !rt_check_permission(mut srv, actor, 4u8, "") {
+            return RuntimeCmdOutcome.permission_denied(actor.is_console)
+        }
+        return rt_exec_profiler(mut srv, raw_cmd, rest)
+    }
+    if canon == "pregen" {
+        let sub_node = rt_pregen_sub_permission(rest)
+        if !rt_check_pregen_permission(mut srv, actor, sub_node) {
+            return RuntimeCmdOutcome.permission_denied(actor.is_console)
+        }
+        if rest.is_empty() && rt_is_redirect_only_alias(raw_root) {
+            return RuntimeCmdOutcome.syntax_error(raw_cmd, "Unknown or incomplete command. See below for error", 0u64)
+        }
+        return admin_pregen_command(mut srv, actor, raw_cmd, raw_root, rest)
+    }
+    if canon == "reply" {
+        return rt_exec_reply(mut srv, actor, raw_cmd, raw_root, rest)
+    }
+    RuntimeCmdOutcome.pass()
+}
+
+/// Executes a runtime command without `HotRestartProc`/`HotRestartSys`.
+/// `/hotrestart` queues a pending restart on `srv.admin_ops` for draining by
+/// `admin_try_request_restart` at the production process poll site.
+pub fn rt_dispatch_outcome(
+    mut srv: ServerState,
+    actor: RuntimeActor,
+    raw_cmd: str,
+) -> RuntimeCmdOutcome needs { std.sys.Fs, xb_net.NetTransport, xb_plugins.HotLoader } {
+    let (raw_root, canon, rest) = rt_split_command(raw_cmd)
+    if canon.is_empty() {
+        return RuntimeCmdOutcome.pass()
+    }
+    if canon == "hotrestart" {
+        if !rt_check_permission(mut srv, actor, 4u8, "") {
+            return RuntimeCmdOutcome.permission_denied(actor.is_console)
+        }
+        return rt_exec_hotrestart_pending(mut srv, actor, raw_cmd, rest)
+    }
+    rt_dispatch_common(mut srv, actor, raw_cmd, raw_root, canon, rest)
+}
+
+/// Executes a runtime command with live `HotRestartProc`/`HotRestartSys`
+/// capabilities so `/hotrestart` invokes `request_hot_restart()`.
+pub fn rt_dispatch_with_hotrestart_outcome(
+    mut srv: ServerState,
+    actor: RuntimeActor,
+    raw_cmd: str,
+) -> RuntimeCmdOutcome needs { std.sys.Fs, xb_net.NetTransport, xb_plugins.HotLoader, xb_hot_restart.HotRestartProc, xb_hot_restart.HotRestartSys } {
+    let (raw_root, canon, rest) = rt_split_command(raw_cmd)
+    if canon.is_empty() {
+        return RuntimeCmdOutcome.pass()
+    }
+    if canon == "hotrestart" {
+        if !rt_check_permission(mut srv, actor, 4u8, "") {
+            return RuntimeCmdOutcome.permission_denied(actor.is_console)
+        }
+        return rt_exec_hotrestart_live(mut srv, actor, raw_cmd, rest)
+    }
+    rt_dispatch_common(mut srv, actor, raw_cmd, raw_root, canon, rest)
+}
+
+/// Actor-aware runtime command handler (without hot-restart process effects).
+/// Returns `.None` when `raw_cmd` is not a runtime command root.
+pub fn handle_runtime_command_as(
+    mut srv: ServerState,
+    caller_conn: Option<u64>,
+    raw_cmd: str,
+    silent: bool,
+) -> Option<(str, bool)> needs { std.sys.Fs, xb_net.NetTransport, xb_plugins.HotLoader } {
+    if !rt_is_runtime_command_root(raw_cmd) {
+        return .None
+    }
+    let .Some(actor) = rt_actor_from_conn(srv, caller_conn, silent) else {
+        return .Some(("Error: caller session not found", false))
+    }
+    let outcome = rt_dispatch_outcome(mut srv, actor, raw_cmd)
+    if !outcome.handled {
+        return .None
+    }
+    let reply = rt_deliver_feedback(mut srv, actor, raw_cmd, outcome)
+    .Some((reply, false))
+}
+
+/// Actor-aware runtime command handler wired to live `HotRestartProc`/`HotRestartSys`.
+/// Returns `.None` when `raw_cmd` is not a runtime command root.
+pub fn handle_runtime_command_with_hotrestart_as(
+    mut srv: ServerState,
+    caller_conn: Option<u64>,
+    raw_cmd: str,
+    silent: bool,
+) -> Option<(str, bool)> needs { std.sys.Fs, xb_net.NetTransport, xb_plugins.HotLoader, xb_hot_restart.HotRestartProc, xb_hot_restart.HotRestartSys } {
+    if !rt_is_runtime_command_root(raw_cmd) {
+        return .None
+    }
+    let .Some(actor) = rt_actor_from_conn(srv, caller_conn, silent) else {
+        return .Some(("Error: caller session not found", false))
+    }
+    let outcome = rt_dispatch_with_hotrestart_outcome(mut srv, actor, raw_cmd)
+    if !outcome.handled {
+        return .None
+    }
+    let reply = rt_deliver_feedback(mut srv, actor, raw_cmd, outcome)
+    .Some((reply, false))
+}
+
+/// Console/RCON entry point for runtime ops commands.
+pub fn handle_runtime_console_command(
+    mut srv: ServerState,
+    raw_cmd: str,
+) -> Option<(str, bool)> needs { std.sys.Fs, xb_net.NetTransport, xb_plugins.HotLoader } {
+    handle_runtime_command_as(mut srv, .None, raw_cmd, false)
+}

@@ -1,0 +1,357 @@
+/// Feedback formatting, outcome classification, permission masking, and
+/// vanish-aware whisper reply delivery for runtime ops commands.
+namespace xb_server
+
+/// Structured result of executing a runtime command against `ServerState`.
+/// `handled == false` means the input was not a runtime command root.
+pub struct RuntimeCmdOutcome {
+    pub handled: bool,
+    pub ok: bool,
+    pub reply: str,
+    pub error_cursor: Option<u64>,
+    pub admin_broadcast: bool,
+    pub is_player_only_err: bool,
+}
+
+pub fn RuntimeCmdOutcome.pass() -> RuntimeCmdOutcome {
+    RuntimeCmdOutcome {
+        handled: false,
+        ok: false,
+        reply: "",
+        error_cursor: .None,
+        admin_broadcast: false,
+        is_player_only_err: false,
+    }
+}
+
+pub fn RuntimeCmdOutcome.query(reply: str) -> RuntimeCmdOutcome {
+    RuntimeCmdOutcome {
+        handled: true,
+        ok: true,
+        reply: reply.clone(),
+        error_cursor: .None,
+        admin_broadcast: false,
+        is_player_only_err: false,
+    }
+}
+
+pub fn RuntimeCmdOutcome.success(reply: str, admin_broadcast: bool) -> RuntimeCmdOutcome {
+    RuntimeCmdOutcome {
+        handled: true,
+        ok: true,
+        reply: reply.clone(),
+        error_cursor: .None,
+        admin_broadcast,
+        is_player_only_err: false,
+    }
+}
+
+pub fn RuntimeCmdOutcome.error(reply: str) -> RuntimeCmdOutcome {
+    RuntimeCmdOutcome {
+        handled: true,
+        ok: false,
+        reply: reply.clone(),
+        error_cursor: .None,
+        admin_broadcast: false,
+        is_player_only_err: false,
+    }
+}
+
+pub fn RuntimeCmdOutcome.syntax_error(
+    raw_cmd: str,
+    message: str,
+    cursor: u64,
+) -> RuntimeCmdOutcome {
+    RuntimeCmdOutcome {
+        handled: true,
+        ok: false,
+        reply: s7_error_reply(raw_cmd, message, cursor),
+        error_cursor: .Some(cursor),
+        admin_broadcast: false,
+        is_player_only_err: false,
+    }
+}
+
+pub fn RuntimeCmdOutcome.player_only() -> RuntimeCmdOutcome {
+    RuntimeCmdOutcome {
+        handled: true,
+        ok: false,
+        reply: "Only players can use this command",
+        error_cursor: .None,
+        admin_broadcast: false,
+        is_player_only_err: true,
+    }
+}
+
+pub fn RuntimeCmdOutcome.permission_denied(is_console: bool) -> RuntimeCmdOutcome {
+    let msg = rt_format_permission_error(is_console)
+    RuntimeCmdOutcome {
+        handled: true,
+        ok: false,
+        reply: msg,
+        error_cursor: .None,
+        admin_broadcast: false,
+        is_player_only_err: false,
+    }
+}
+
+/// Vanilla 26.4.1 version report matching `commands_extra.blood` `.Version` and
+/// Rust `VersionCommand` (`misc_cmds.rs`).
+pub fn rt_version_info_text() -> str {
+    "Server version info:\nid = 26.4.1\nname = 26.4.1\ndata = 5141\nseries = main\nprotocol = 779 (0x30b)\nbuild_time = Thu Dec 17 15:34:37 CET 2026\npack_resource = 104.0\npack_data = 129.0\nstable = yes"
+}
+
+/// Players see Vanilla's masked unknown-command response so unauthorized roots
+/// and aliases are not leaked; console/RCON sees an explicit denial if reached.
+pub fn rt_format_permission_error(is_console: bool) -> str {
+    if is_console {
+        "You do not have permission to use this command"
+    } else {
+        "Unknown or incomplete command. See below for error"
+    }
+}
+
+/// Appends Brigadier's cursor-0 `<command><--[HERE]` hint for player
+/// unknown/incomplete and masked permission errors (no leading `/` or `...`).
+pub fn rt_append_here_hint(raw_cmd: str, msg: str) -> str {
+    if !msg.starts_with("Unknown or incomplete command") || msg.contains("<--[HERE]") {
+        return msg.clone()
+    }
+    let clean = cpr_normalize_cmd(raw_cmd)
+    if clean.is_empty() {
+        return msg.clone()
+    }
+    "$msg\n$clean<--[HERE]"
+}
+
+/// Formats a floating-point value to 2 decimal places (NaN/Inf -> `0.00`).
+pub fn rt_fmt_f64_2(raw: f64) -> str {
+    ops_fmt_f64_2(raw)
+}
+
+/// Formats a floating-point value to 1 decimal place (NaN/Inf -> `0.0`).
+pub fn rt_fmt_f64_1(raw: f64) -> str {
+    let x = if std.f64.is_nan(raw) || std.f64.is_infinite(raw) { 0.0 } else { raw }
+    let neg = x < 0.0
+    let ax = if neg { -x } else { x }
+    let scaled_f = std.f64.round(ax * 10.0)
+    let scaled = if scaled_f <= 0.0 {
+        0u64
+    } else if scaled_f >= 18446744073709551615.0 {
+        std.u64.MAX
+    } else {
+        scaled_f.to_u64()
+    }
+    let whole = scaled / 10u64
+    let frac = scaled % 10u64
+    let b = std.text.Builder.with_capacity(16u64)
+    if neg && scaled > 0u64 {
+        b.push_str("-")
+    }
+    b.push_u64(whole)
+    b.push_str(".")
+    b.push_u64(frac)
+    b.finish()
+}
+
+/// Counts Unicode scalar values in `s` (matching Rust `raw.chars().count()`).
+pub fn rt_count_utf8_chars(s: str) -> u64 {
+    let count: u64 = 0u64
+    for _ in s.chars() {
+        count += 1u64
+    }
+    count
+}
+
+priv fn rt_line_is_error_style(line: str) -> bool {
+    line.starts_with("Syntax error")
+        || line.starts_with("Failed:")
+        || line.starts_with("Unknown ")
+        || line.starts_with("Invalid ")
+        || line.starts_with("No ")
+        || line.starts_with("no ")
+        || line.starts_with("Only players")
+        || line.starts_with("You do not have permission")
+        || line.starts_with("View distance ")
+        || line.starts_with("Chat message was too long")
+        || line.starts_with("Selector not allowed")
+        || line.starts_with("Mundo ")
+        || line.starts_with("Forma ")
+        || line.starts_with("El ")
+        || line.starts_with("Ya existe")
+        || line.starts_with("--")
+        || line.contains("<--[HERE]")
+}
+
+priv fn rt_broadcast_admin_lines(
+    mut srv: ServerState,
+    exclude_conn: Option<u64>,
+    actor_label: str,
+    reply: str,
+) needs { xb_net.NetTransport } {
+    let parts = reply.split("\n")
+    for line in parts {
+        if !line.is_empty() {
+            s7_broadcast_admin_tc(mut srv, exclude_conn, actor_label, xb_proto.TextComponent.plain(line))
+        }
+    }
+}
+
+/// Keep the clickable context separate from the English console rendering.
+/// The cursor is a byte offset, but the visible prefix is ten characters.
+priv fn rt_send_command_context(
+    mut srv: ServerState,
+    cid: u64,
+    cmd: str,
+    cursor: u64,
+) needs { xb_net.NetTransport } {
+    let at = cmd.floor_char_boundary(std.num.min(cursor, cmd.len()))
+    let start = at
+    for _ in 0u64..10u64 {
+        if start == 0u64 { break }
+        start = cmd.floor_char_boundary(start - 1u64)
+    }
+    // Keep this literal a string: the mixed NBT list wraps it under the empty key.
+    let before = if start == 0u64 { cmd[start..at].clone() } else { "...${cmd[start..at]}" }
+    let tail = xb_nbt.NbtCompound.new()
+    tail.put_str("text", cmd[at..cmd.len()].clone())
+    tail.put_str("color", "red")
+    tail.put_bool("underlined", true)
+    let here = xb_nbt.NbtCompound.new()
+    here.put_str("translate", "command.context.here")
+    here.put_str("color", "red")
+    here.put_bool("italic", true)
+    let extra = xb_nbt.NbtList.with_capacity(3u64)
+    extra.push(.String(move before))
+    extra.push(.Compound(move tail))
+    extra.push(.Compound(move here))
+    let click = xb_nbt.NbtCompound.new()
+    click.put_str("action", "suggest_command")
+    click.put_str("command", "/$cmd")
+    let root = xb_nbt.NbtCompound.new()
+    root.put_str("text", "")
+    root.put_str("color", "gray")
+    root.put_compound("click_event", move click)
+    root.put_list("extra", move extra)
+    srv.writer.clear()
+    srv.writer.write_nbt_network_tag(.Compound(move root)) catch {
+        err => {
+            srv.log_line("command context encode error: ${std.text.show(err)}")
+            return
+        },
+    }
+    srv.writer.write_bool(false)
+    let _ = send_packet_from_writer(mut srv, xb_net.ConnId { raw: cid }, xb_proto.PLAY_CB_SYSTEM_CHAT)
+}
+
+priv fn rt_send_player_lines(
+    mut srv: ServerState,
+    conn_id: xb_net.ConnId,
+    cmd: str,
+    reply: str,
+    failed: bool,
+    cursor: Option<u64>,
+) needs { xb_net.NetTransport } {
+    if cursor is .Some(at) {
+        let end = reply.find("\n") ?? reply.len()
+        let _ = send_system_chat(mut srv, conn_id, reply[0u64..end], .Some("red"), false)
+        rt_send_command_context(mut srv, conn_id.raw, cmd, at)
+        return
+    }
+    let parts = reply.split("\n")
+    for line in parts {
+        if line.is_empty() { continue }
+        let color: Option<str> = if failed || rt_line_is_error_style(line) { .Some("red") } else { .None }
+        let _ = send_system_chat(mut srv, conn_id, line, color, false)
+    }
+}
+
+/// Delivers command output to the invoking player (when `!actor.is_console`
+/// and `!actor.silent`), masks permission errors for players, and relays
+/// successful mutating actions to online operators (`>= 3`).
+pub fn rt_deliver_feedback(
+    mut srv: ServerState,
+    actor: RuntimeActor,
+    raw_cmd: str,
+    outcome: RuntimeCmdOutcome,
+) -> str needs { xb_net.NetTransport } {
+    let reply = if !actor.is_console && !outcome.ok {
+        cpr_mask_player_denial(raw_cmd, false, outcome.reply)
+    } else {
+        outcome.reply.clone()
+    }
+    if actor.is_console {
+        if !actor.silent && !reply.is_empty() && outcome.ok && outcome.admin_broadcast {
+            if srv.stage7.gamerules.send_command_feedback && access_broadcast_console_to_ops(srv) {
+                let label = if actor.name.is_empty() { "Server" } else { actor.name }
+                rt_broadcast_admin_lines(mut srv, .None, label, reply)
+            }
+        }
+        return reply
+    }
+    if !actor.silent && !reply.is_empty() && (!outcome.ok || srv.stage7.gamerules.send_command_feedback) {
+        let conn_id = xb_net.ConnId { raw: actor.conn_raw }
+        let cursor: Option<u64> = if !outcome.ok && outcome.error_cursor.is_none() && cpr_unknown_or_denied(outcome.reply) {
+            .Some(0u64)
+        } else {
+            outcome.error_cursor
+        }
+        let cmd = if cursor.is_some() { cpr_normalize_cmd(raw_cmd) } else { "" }
+        rt_send_player_lines(mut srv, conn_id, cmd, reply, !outcome.ok, cursor)
+        if outcome.ok && outcome.admin_broadcast {
+            rt_broadcast_admin_lines(mut srv, .Some(actor.conn_raw), actor.name, reply)
+        }
+    }
+    reply
+}
+
+/// Real vanish-checked whisper reply delivery helper (`DisguisedChatCb` outgoing
+/// type 3 + incoming type 2 with click-to-reply affordance), invoked by `/r` and
+/// `/reply` using `srv.admin_ops.last_whisper_partner`.
+pub fn rt_deliver_whisper_reply(
+    mut srv: ServerState,
+    sender_conn: u64,
+    partner_conn: u64,
+    text: str,
+) -> Result<(), str> needs { xb_net.NetTransport } {
+    if sender_conn == 0u64 || partner_conn == 0u64 || sender_conn == partner_conn {
+        return .Err("No player was found")
+    }
+    let (sender_uuid, sender_name) = match srv.sessions.get_view(sender_conn) {
+        .Some(ss) => (ss.uuid, ss.name.clone()),
+        .None => return .Err("No player was found"),
+    }
+    let (partner_uuid, partner_name) = match srv.sessions.get_view(partner_conn) {
+        .Some(ts) => (ts.uuid, ts.name.clone()),
+        .None => return .Err("No player was found"),
+    }
+    if sender_uuid == xb_proto.Uuid.nil()
+        || partner_uuid == xb_proto.Uuid.nil()
+        || sender_uuid == partner_uuid {
+        return .Err("No player was found")
+    }
+    if !tr_player_visible_to_conn(srv, sender_conn, partner_conn) {
+        return .Err("No player was found")
+    }
+    let out_sender_tag: xb_nbt.NbtTag = .String(sender_name.clone())
+    let target_tag: xb_nbt.NbtTag = .String(partner_name)
+    chat_send_disguised_to(
+        mut srv,
+        sender_conn,
+        3i32,
+        text,
+        out_sender_tag,
+        .Some(target_tag),
+    )
+    let in_sender_tag = chat_reply_message_tag(sender_name.clone(), sender_name)
+    let msg_tag = chat_reply_message_tag(text, sender_name)
+    chat_send_disguised_tag_to(
+        mut srv,
+        partner_conn,
+        2i32,
+        msg_tag,
+        in_sender_tag,
+        .None,
+    )
+    .Ok(())
+}

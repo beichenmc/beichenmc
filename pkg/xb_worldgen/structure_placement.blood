@@ -377,14 +377,43 @@ pub fn transform_local_pos(x: i32, y: i32, z: i32, mirror: Mirror, rot: Rotation
     rot.rotate_pos(mx, my, mz)
 }
 
+/// Transforms a local template offset around an explicit rotation/mirror pivot `(pivot_x, pivot_z)`.
+pub fn transform_local_pos_with_pivot(
+    x: i32,
+    y: i32,
+    z: i32,
+    mirror: Mirror,
+    rot: Rotation,
+    pivot_x: i32,
+    pivot_z: i32,
+) -> (i32, i32, i32) {
+    let mx = x
+    let mz = z
+    let was_mirrored = true
+    match mirror {
+        .LeftRight => { mz = -mz },
+        .FrontBack => { mx = -mx },
+        .None => { was_mirrored = false },
+    }
+    match rot {
+        .Cw270 => (pivot_x - pivot_z + mz, y, pivot_x + pivot_z - mx),
+        .Cw90 => (pivot_x + pivot_z - mz, y, pivot_z - pivot_x + mx),
+        .Cw180 => (pivot_x + pivot_x - mx, y, pivot_z + pivot_z - mz),
+        .None => if was_mirrored { (mx, y, mz) } else { (x, y, z) },
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Exact Vanilla ChunkPos pack/unpack & floor_div
 // ---------------------------------------------------------------------------
 
 pub fn st_floor_div_i32(a: i32, b: i32) -> i32 {
+    if b == 0 {
+        return 0
+    }
     let q = a / b
     let r = a % b
-    if r < 0 { q - 1 } else { q }
+    if r != 0 && (r < 0) != (b < 0) { q - 1 } else { q }
 }
 
 /// Vanilla `ChunkPos.asLong(x, z)`: low 32 bits = x, high 32 bits = z.
@@ -855,6 +884,9 @@ pub fn StructureState264.set_ring_positions(
 
 @inline(always)
 priv fn st_fast_potential_in_grid(spec: FastSetSpec, seed: i64, gx: i32, gz: i32) -> (i32, i32) {
+    if spec.spacing <= 0 || spec.limit <= 0 {
+        return (gx * spec.spacing, gz * spec.spacing)
+    }
     let r = xb_rng.WorldgenRandom.new(xb_rng.RandomSource.legacy(0))
     r.set_large_feature_with_salt(seed, gx, gz, spec.salt)
     let ox = if spec.is_triangular {
@@ -882,6 +914,9 @@ pub fn StructureState264.is_placement_chunk(
     }
     let spec = state.fast_sets[set_idx]
     if !spec.is_concentric {
+        if spec.spacing <= 0 || spec.limit <= 0 {
+            return false
+        }
         if spec.spacing == 1 {
             return true
         }
@@ -918,6 +953,9 @@ priv fn has_in_range_idx(
     let min_z = sz - range
     let max_z = sz + range
     if !spec.is_concentric {
+        if spec.spacing <= 0 || spec.limit <= 0 {
+            return false
+        }
         let gx0 = st_floor_div_i32(min_x, spec.spacing)
         let gx1 = st_floor_div_i32(max_x, spec.spacing)
         let gz0 = st_floor_div_i32(min_z, spec.spacing)
@@ -958,7 +996,14 @@ priv fn has_in_range_idx(
                 if spec.frequency >= 1.0f32
                     || spec.freq_method.should_generate(state.level_seed, spec.salt, p.x, p.z, spec.frequency)
                 {
-                    return true
+                    let excl = if spec.excl_set_idx == NO_EXCLUSION_SET {
+                        false
+                    } else {
+                        has_in_range_idx(state, spec.excl_set_idx, p.x, p.z, spec.excl_range, depth + 1)
+                    }
+                    if !excl {
+                        return true
+                    }
                 }
             }
         }
@@ -992,6 +1037,9 @@ pub fn StructureState264.is_structure_chunk_at(
     }
     let spec = state.fast_sets[set_idx]
     if !spec.is_concentric {
+        if spec.spacing <= 0 || spec.limit <= 0 {
+            return false
+        }
         if spec.spacing != 1 {
             let gx = st_floor_div_i32(cx, spec.spacing)
             let gz = st_floor_div_i32(cz, spec.spacing)
@@ -1180,7 +1228,7 @@ pub fn select_weighted_structure_order(
                 break
             }
         }
-        let chosen = try { remaining.swap_remove(pick_idx)? } catch { std.NotFound { .. } => break }
+        let chosen = try { remaining.remove(pick_idx)? } catch { std.NotFound { .. } => break }
         total -= chosen.weight
         out.push(chosen.structure)
         continue()
@@ -1250,6 +1298,11 @@ pub struct StructurePiece {
     pub variant: i32,
     pub seed_salt: i64,
     pub is_mesa: bool,
+    pub is_legacy: bool,
+    pub has_override_liquid: bool,
+    pub override_liquid_settings: LiquidSettings,
+    pub inline_processors: Vec<StructureProcessorDef>,
+    pub extra_templates: Vec<str>,
 }
 
 pub fn StructurePiece.new_procedural(
@@ -1274,6 +1327,11 @@ pub fn StructurePiece.new_procedural(
         variant,
         seed_salt: 0,
         is_mesa: false,
+        is_legacy: false,
+        has_override_liquid: false,
+        override_liquid_settings: LiquidSettings.ApplyWaterlogging,
+        inline_processors: [],
+        extra_templates: [],
     }
 }
 
@@ -1305,6 +1363,11 @@ pub fn StructurePiece.new_template(
         variant: 0,
         seed_salt: 0,
         is_mesa: false,
+        is_legacy: false,
+        has_override_liquid: false,
+        override_liquid_settings: LiquidSettings.ApplyWaterlogging,
+        inline_processors: [],
+        extra_templates: [],
     }
 }
 
@@ -1371,6 +1434,112 @@ pub fn ChunkStructureRefs.add_ref(mut r: ChunkStructureRefs, structure_id: str, 
     }
 }
 
+@overflow(wrap)
+priv fn st_fastutil_mix_i64(key: i64) -> u64 {
+    let h = key.cast_unsigned() * 0x9E3779B97F4A7C15u64
+    h = h ^ (h >> 32)
+    h = h ^ (h >> 16)
+    h
+}
+
+priv fn st_fastutil_next_pow2(x: u64) -> u64 {
+    if x <= 1u64 {
+        return 1u64
+    }
+    let p: u64 = 1u64
+    while p < x {
+        p = p << 1
+    }
+    p
+}
+
+priv fn st_fastutil_array_size(expected: u64) -> u64 {
+    let needed = (expected * 4u64 + 2u64) / 3u64
+    let p = st_fastutil_next_pow2(needed)
+    if p < 2u64 { 2u64 } else { p }
+}
+
+priv fn st_fastutil_max_fill(n: u64) -> u64 {
+    let m = (n * 3u64 + 3u64) / 4u64
+    if m < n - 1u64 { m } else { n - 1u64 }
+}
+
+/// Reorders packed chunk keys to match fastutil `LongOpenHashSet` (8.5.18) iteration order
+/// (`StructureManager.fillStartsForStructure` / `ChunkSerializer`).
+priv fn st_long_open_hash_set_order(keys: [i64]) -> Vec<i64> {
+    let n: u64 = st_fastutil_array_size(16u64)
+    let mask = n - 1u64
+    let max_f = st_fastutil_max_fill(n)
+    let tbl: Vec<i64> = Vec.with_capacity(n)
+    for _ in 0u64..n {
+        tbl.push(0i64)
+    }
+    let size: u64 = 0u64
+    let contains_null = false
+    for ki in 0u64..keys.len() {
+        let key = keys[ki]
+        if key == 0i64 {
+            if !contains_null {
+                contains_null = true
+                size += 1u64
+            }
+        } else {
+            let pos = st_fastutil_mix_i64(key) & mask
+            let found = false
+            while tbl[pos] != 0i64 {
+                if tbl[pos] == key {
+                    found = true
+                    break
+                }
+                pos = (pos + 1u64) & mask
+            }
+            if !found {
+                tbl[pos] = key
+                size += 1u64
+            }
+        }
+        if size > max_f {
+            let new_n = st_fastutil_array_size(size + 1u64)
+            let new_mask = new_n - 1u64
+            let new_tbl: Vec<i64> = Vec.with_capacity(new_n)
+            for _ in 0u64..new_n {
+                new_tbl.push(0i64)
+            }
+            let remaining = if contains_null { size - 1u64 } else { size }
+            let i = n
+            while remaining != 0u64 {
+                remaining -= 1u64
+                i -= 1u64
+                while tbl[i] == 0i64 {
+                    i -= 1u64
+                }
+                let rk = tbl[i]
+                let np = st_fastutil_mix_i64(rk) & new_mask
+                while new_tbl[np] != 0i64 {
+                    np = (np + 1u64) & new_mask
+                }
+                new_tbl[np] = rk
+            }
+            n = new_n
+            mask = new_mask
+            max_f = st_fastutil_max_fill(new_n)
+            tbl = move new_tbl
+        }
+    }
+    let out: Vec<i64> = Vec.with_capacity(size)
+    if contains_null {
+        out.push(0i64)
+    }
+    let i = n
+    while i != 0u64 {
+        i -= 1u64
+        if tbl[i] != 0i64 {
+            out.push(tbl[i])
+        }
+    }
+    out
+}
+
 /// Propagates structure start references across all chunks within the Vanilla 8-chunk
 /// radius whose chunk box intersects `start.bbox`.
 pub fn propagate_structure_references(
@@ -1393,8 +1562,26 @@ pub fn propagate_structure_references(
         if dx < -8 || dx > 8 || dz < -8 || dz > 8 {
             continue
         }
-        if s.bbox.intersects_xz(min_bx, min_bz, max_bx, max_bz) {
+        let eff_bb = if s.terrain_adaptation != TerrainAdaptation.None {
+            s.bbox.inflated_by(12)
+        } else {
+            s.bbox
+        }
+        if eff_bb.intersects_xz(min_bx, min_bz, max_bx, max_bz) {
             out.add_ref(s.structure_id, s.origin_cx, s.origin_cz)
+        }
+    }
+    let ref_keys: Vec<str> = []
+    let kv = out.refs.keys_view()
+    for i in 0u64..kv.len() {
+        ref_keys.push(kv[i].clone())
+    }
+    for i in 0u64..ref_keys.len() {
+        let k = ref_keys[i]
+        if out.refs.get_cloned(k) is .Some(list) {
+            if list.len() > 1u64 {
+                out.refs.insert(k.clone(), st_long_open_hash_set_order(list.view_of()))
+            }
         }
     }
     out
@@ -1605,6 +1792,7 @@ pub fn locate_nearest_structure(
 
 priv fn put_block_safe(
     mut chunk: xb_world_core.ChunkColumn,
+    blocks: WorldgenBlocks,
     lx: i32,
     wy: i32,
     lz: i32,
@@ -1614,7 +1802,11 @@ priv fn put_block_safe(
         return
     }
     let rel_y = (wy - chunk.min_y).to_u64()
-    let _ = chunk.sections[rel_y >> 4].set_block(lx.to_u64(), rel_y & 15, lz.to_u64(), state)
+    let prev = chunk.sections[rel_y >> 4].set_block(lx.to_u64(), rel_y & 15, lz.to_u64(), state)
+    if prev != state && (prev == blocks.chest || prev == blocks.spawner) {
+        let pos = xb_math.BlockPos.new((chunk.pos.x << 4) + lx, wy, (chunk.pos.z << 4) + lz)
+        chunk.remove_generated_entity(pos)
+    }
 }
 
 priv fn stamp_box_room(
@@ -1643,12 +1835,12 @@ priv fn stamp_box_room(
                 if lx > x1 { break }
                 let is_edge = lx == x0 || lx == x1 || is_z_edge
                 if is_floor {
-                    put_block_safe(mut chunk, lx, wy, lz, floor_b)
+                    put_block_safe(mut chunk, blocks, lx, wy, lz, floor_b)
                 } else if is_ceil || is_edge {
                     let is_door = door_row && lz == z0 && lx == door_x
-                    put_block_safe(mut chunk, lx, wy, lz, if is_door { air } else { wall_b })
+                    put_block_safe(mut chunk, blocks, lx, wy, lz, if is_door { air } else { wall_b })
                 } else {
-                    put_block_safe(mut chunk, lx, wy, lz, air)
+                    put_block_safe(mut chunk, blocks, lx, wy, lz, air)
                 }
                 continue(lx + 1)
             }
@@ -1667,14 +1859,34 @@ priv fn add_chest_marker(
     lz: i32,
     blocks: WorldgenBlocks,
 ) {
-    put_block_safe(mut chunk, lx, wy, lz, blocks.chest)
-    let wx = (chunk.pos.x << 4) + lx
-    let wz = (chunk.pos.z << 4) + lz
-    markers.push(StructureChestMarker {
-        pos: xb_math.BlockPos.new(wx, wy, wz),
-        kind,
-        loot_table: structure_loot_table(kind),
-    })
+    if !chunk.contains_y(wy) { return }
+    put_block_safe(mut chunk, blocks, lx, wy, lz, blocks.chest)
+    let pos = xb_math.BlockPos.new((chunk.pos.x << 4) + lx, wy, (chunk.pos.z << 4) + lz)
+    if chunk.generated_entity_index(pos).is_none() {
+        add_generated_entity(mut chunk, pos, "minecraft:chest")
+    }
+    let table = structure_loot_table(kind)
+    if chunk.generated_entity_index(pos) is .Some(idx) {
+        chunk.generated_entities[idx].tag.put_str("LootTable", table.clone())
+    }
+    markers.push(StructureChestMarker { pos, kind, loot_table: table })
+}
+
+priv fn stamp_spawner(
+    mut chunk: xb_world_core.ChunkColumn, lx: i32, wy: i32, lz: i32,
+    blocks: WorldgenBlocks, move mob: Option<str>,
+) {
+    if !chunk.contains_y(wy) { return }
+    put_block_safe(mut chunk, blocks, lx, wy, lz, blocks.spawner)
+    let pos = xb_math.BlockPos.new((chunk.pos.x << 4) + lx, wy, (chunk.pos.z << 4) + lz)
+    if chunk.generated_entity_index(pos).is_none() {
+        add_generated_entity(mut chunk, pos, "minecraft:mob_spawner")
+    }
+    if mob is .Some(id) {
+        if chunk.generated_entity_index(pos) is .Some(idx) {
+            set_generated_spawner(mut chunk.generated_entities[idx].tag, move id)
+        }
+    }
 }
 
 priv fn center_biome_id(chunk: xb_world_core.ChunkColumn, wy: i32) -> u32 {
@@ -1711,18 +1923,18 @@ pub fn stamp_structure(
             // Cobblestone foundation + path
             loop (lz: i32 = 2) {
                 if lz > 13 { break }
-                put_block_safe(mut chunk, 3, gy, lz, blocks.cobblestone)
-                put_block_safe(mut chunk, 4, gy, lz, blocks.cobblestone)
+                put_block_safe(mut chunk, blocks, 3, gy, lz, blocks.cobblestone)
+                put_block_safe(mut chunk, blocks, 4, gy, lz, blocks.cobblestone)
                 continue(lz + 1)
             }
             stamp_box_room(mut chunk, 5, 11, gy, gy + 4, 5, 11, blocks.cobblestone, blocks.oak_planks, blocks)
             // Corner oak log pillars
             loop (wy: i32 = gy + 1) {
                 if wy > gy + 4 { break }
-                put_block_safe(mut chunk, 5, wy, 5, blocks.oak_log)
-                put_block_safe(mut chunk, 11, wy, 5, blocks.oak_log)
-                put_block_safe(mut chunk, 5, wy, 11, blocks.oak_log)
-                put_block_safe(mut chunk, 11, wy, 11, blocks.oak_log)
+                put_block_safe(mut chunk, blocks, 5, wy, 5, blocks.oak_log)
+                put_block_safe(mut chunk, blocks, 11, wy, 5, blocks.oak_log)
+                put_block_safe(mut chunk, blocks, 5, wy, 11, blocks.oak_log)
+                put_block_safe(mut chunk, blocks, 11, wy, 11, blocks.oak_log)
                 continue(wy + 1)
             }
             add_chest_marker(mut chunk, mut markers, kind, 8, gy + 1, 9, blocks)
@@ -1733,13 +1945,13 @@ pub fn stamp_structure(
             // 12-block End Portal frame ring centered at (8, -11, 8) surrounding a 3x3 opening.
             loop (d: i32 = 7) {
                 if d > 9 { break }
-                put_block_safe(mut chunk, d, -11, 6, blocks.end_portal_frame)
-                put_block_safe(mut chunk, d, -11, 10, blocks.end_portal_frame)
-                put_block_safe(mut chunk, 6, -11, d, blocks.end_portal_frame)
-                put_block_safe(mut chunk, 10, -11, d, blocks.end_portal_frame)
+                put_block_safe(mut chunk, blocks, d, -11, 6, blocks.end_portal_frame)
+                put_block_safe(mut chunk, blocks, d, -11, 10, blocks.end_portal_frame)
+                put_block_safe(mut chunk, blocks, 6, -11, d, blocks.end_portal_frame)
+                put_block_safe(mut chunk, blocks, 10, -11, d, blocks.end_portal_frame)
                 continue(d + 1)
             }
-            put_block_safe(mut chunk, 8, -11, 4, blocks.spawner)
+            stamp_spawner(mut chunk, 8, -11, 4, blocks, .Some("minecraft:silverfish"))
             add_chest_marker(mut chunk, mut markers, kind, 4, -11, 10, blocks)
             true
         },
@@ -1747,8 +1959,8 @@ pub fn stamp_structure(
             stamp_box_room(mut chunk, 1, 14, -52, -45, 1, 14, blocks.deepslate, blocks.deepslate, blocks)
             loop (lx: i32 = 3) {
                 if lx > 12 { break }
-                put_block_safe(mut chunk, lx, -51, 3, blocks.sculk)
-                put_block_safe(mut chunk, lx, -51, 12, blocks.sculk)
+                put_block_safe(mut chunk, blocks, lx, -51, 3, blocks.sculk)
+                put_block_safe(mut chunk, blocks, lx, -51, 12, blocks.sculk)
                 continue(lx + 1)
             }
             add_chest_marker(mut chunk, mut markers, kind, 8, -51, 8, blocks)
@@ -1756,7 +1968,7 @@ pub fn stamp_structure(
         },
         .TrialChamber => {
             stamp_box_room(mut chunk, 2, 13, -24, -17, 2, 13, blocks.tuff_bricks, blocks.tuff_bricks, blocks)
-            put_block_safe(mut chunk, 8, -23, 8, blocks.spawner)
+            stamp_spawner(mut chunk, 8, -23, 8, blocks, .None)
             add_chest_marker(mut chunk, mut markers, kind, 4, -23, 4, blocks)
             true
         },
@@ -1766,18 +1978,18 @@ pub fn stamp_structure(
                 if lx > 10 { break }
                 loop (lz: i32 = 0) {
                     if lz > 15 { break }
-                    put_block_safe(mut chunk, lx, 64, lz, blocks.nether_bricks)
+                    put_block_safe(mut chunk, blocks, lx, 64, lz, blocks.nether_bricks)
                     if lx == 5 || lx == 10 {
-                        put_block_safe(mut chunk, lx, 65, lz, blocks.nether_bricks)
+                        put_block_safe(mut chunk, blocks, lx, 65, lz, blocks.nether_bricks)
                     } else {
-                        put_block_safe(mut chunk, lx, 65, lz, blocks.air)
-                        put_block_safe(mut chunk, lx, 66, lz, blocks.air)
+                        put_block_safe(mut chunk, blocks, lx, 65, lz, blocks.air)
+                        put_block_safe(mut chunk, blocks, lx, 66, lz, blocks.air)
                     }
                     continue(lz + 1)
                 }
                 continue(lx + 1)
             }
-            put_block_safe(mut chunk, 8, 65, 8, blocks.spawner)
+            stamp_spawner(mut chunk, 8, 65, 8, blocks, .Some("minecraft:blaze"))
             add_chest_marker(mut chunk, mut markers, kind, 6, 65, 12, blocks)
             true
         },
@@ -1797,7 +2009,7 @@ pub fn stamp_structure(
             }
             // Vertical purpur tower
             stamp_box_room(mut chunk, 4, 11, gy, gy + 12, 4, 11, blocks.purpur_block, blocks.purpur_block, blocks)
-            put_block_safe(mut chunk, 7, gy + 13, 7, blocks.purpur_block)
+            put_block_safe(mut chunk, blocks, 7, gy + 13, 7, blocks.purpur_block)
             add_chest_marker(mut chunk, mut markers, kind, 8, gy + 1, 8, blocks)
             true
         },
@@ -1808,77 +2020,94 @@ pub fn stamp_structure(
 // Vanilla 26.4.1 multi-chunk starts, 8-chunk references & clipped placement
 // ---------------------------------------------------------------------------
 
-/// Generates all valid Vanilla 26.4.1 `StructureStart264`s anchored in chunk `(cx, cz)`.
-/// Fast-rejects non-candidate chunks using flat pre-indexed `state.fast_sets` per dimension
-/// with zero `Map<str>` lookups, zero `Fs` calls, and lazy surface/biome evaluation.
-pub fn generate_chunk_structure_starts(
-    mut pack: StructureDataPack,
-    state: StructureState264,
-    resolver: BlockStateResolver,
-    seed: i64,
-    dim: DimensionKind,
+priv fn st_lowest_y_4corners(
+    min_x: i32,
+    min_z: i32,
+    size_x: i32,
+    size_z: i32,
+    surface_y_at: |i32, i32| -> i32,
+) -> i32 {
+    let h0 = surface_y_at(min_x, min_z)
+    let h1 = surface_y_at(min_x, min_z + size_z)
+    let h2 = surface_y_at(min_x + size_x, min_z)
+    let h3 = surface_y_at(min_x + size_x, min_z + size_z)
+    let m0 = if h0 < h1 { h0 } else { h1 }
+    let m1 = if h2 < h3 { h2 } else { h3 }
+    if m0 < m1 { m0 } else { m1 }
+}
+
+priv fn st_lowest_y_5x5_offset7(
     cx: i32,
     cz: i32,
+    rot: Rotation,
     surface_y_at: |i32, i32| -> i32,
-    biome_at: |i32, i32, i32| -> u32,
-) -> ChunkStructureStarts needs { std.sys.Fs } {
-    let starts: Vec<StructureStart264> = []
-    let dim_bit = match dim {
-        .Overworld => 1u8,
-        .Nether => 2u8,
-        .TheEnd => 4u8,
+) -> (i32, i32, i32) {
+    let (ox, oz): (i32, i32) = match rot {
+        .Cw90 => (-5, 5),
+        .Cw180 => (-5, -5),
+        .Cw270 => (5, -5),
+        _ => (5, 5),
     }
-    let min_y = dim.min_y()
-    let max_y = min_y + dim.height() - 1
-    let probe_x = (cx << 4) + 8
-    let probe_z = (cz << 4) + 8
-    let has_biome = false
-    let center_biome: u32 = 0u32
-
-    for si in 0..state.fast_sets.len() {
-        if (state.fast_sets[si].dim_mask & dim_bit) == 0u8 {
-            continue
-        }
-        if !state.is_structure_chunk_at(si, cx, cz) {
-            continue
-        }
-        if !has_biome {
-            let probe_y = surface_y_at(probe_x, probe_z)
-            center_biome = biome_at(probe_x, probe_y, probe_z)
-            has_biome = true
-        }
-        let sset = state.sets[si]
-        let order = select_weighted_structure_order(sset.structures, seed, cx, cz)
-        for oi in 0..order.len() {
-            let sid = order[oi]
-            let .Some(sidx) = pack.structure_idx(sid) else {
-                continue
-            }
-            if !pack.is_biome_allowed_by_idx(sidx, center_biome) {
-                continue
-            }
-            let sdef = pack.structures[sidx]
-            if generate_structure_start_for_def(
-                mut pack,
-                resolver,
-                sdef,
-                sset.id,
-                seed,
-                cx,
-                cz,
-                surface_y_at,
-                min_y,
-                max_y,
-            ) is .Some(st) {
-                if st.is_valid() {
-                    starts.push(st)
-                    break
-                }
-            }
-        }
-    }
-    ChunkStructureStarts { cx, cz, starts }
+    let bx = (cx << 4) + 7
+    let bz = (cz << 4) + 7
+    let y = st_lowest_y_4corners(bx, bz, ox, oz, surface_y_at)
+    (bx, y, bz)
 }
+
+priv fn st_biome_list_contains(ids: [u32], bid: u32) -> bool {
+    for i in 0..ids.len() {
+        if ids[i] == bid {
+            return true
+        }
+    }
+    false
+}
+
+priv fn st_ocean_monument_surrounding_ok(
+    pack: StructureDataPack,
+    cx: i32,
+    cz: i32,
+    sea_level: i32,
+    biome_at: |i32, i32, i32| -> u32,
+) -> bool {
+    let .Some(tag_ids) = pack.biome_tags.get_view("minecraft:required_ocean_monument_surrounding") else {
+        return false
+    }
+    let ox = (cx << 4) + 9
+    let oz = (cz << 4) + 9
+    let qx0 = (ox - 29) >> 2
+    let qx1 = (ox + 29) >> 2
+    let qz0 = (oz - 29) >> 2
+    let qz1 = (oz + 29) >> 2
+    loop (qz: i32 = qz0) {
+        if qz > qz1 { break true }
+        loop (qx: i32 = qx0) {
+            if qx > qx1 { break }
+            let bid = biome_at(qx << 2, sea_level, qz << 2)
+            if !st_biome_list_contains(tag_ids.view_of(), bid) {
+                return false
+            }
+            continue(qx + 1)
+        }
+        continue(qz + 1)
+    }
+}
+
+priv fn st_rp_is_cold_biome(bid: u32) -> bool {
+    bid == biome_id_from_name("minecraft:snowy_plains")
+        || bid == biome_id_from_name("minecraft:ice_spikes")
+        || bid == biome_id_from_name("minecraft:snowy_taiga")
+        || bid == biome_id_from_name("minecraft:snowy_beach")
+        || bid == biome_id_from_name("minecraft:snowy_slopes")
+        || bid == biome_id_from_name("minecraft:jagged_peaks")
+        || bid == biome_id_from_name("minecraft:frozen_peaks")
+        || bid == biome_id_from_name("minecraft:grove")
+        || bid == biome_id_from_name("minecraft:frozen_river")
+        || bid == biome_id_from_name("minecraft:frozen_ocean")
+        || bid == biome_id_from_name("minecraft:deep_frozen_ocean")
+}
+
+// `generate_chunk_structure_starts` and exact-height variant extracted to `template_starts.blood`.
 
 /// Collects all 8-chunk structure references overlapping chunk `(cx, cz)`.
 pub fn collect_structure_references(
@@ -1901,6 +2130,7 @@ pub fn place_chunk_structures(
 ) -> (Vec<StructureKind>, Vec<StructureChestMarker>) needs { std.sys.Fs } {
     let canvas = ChunkCanvas.new(chunk, blocks, move resolver)
     let placed: Vec<StructureKind> = []
+    let rolls = StructureRolls { seed, streams: Map.new() }
     let markers: Vec<StructureChestMarker> = []
 
     for si in 0..starts.len() {
@@ -1911,6 +2141,9 @@ pub fn place_chunk_structures(
         if !st.bbox.intersects_xz(canvas.chunk_min_x, canvas.chunk_min_z, canvas.chunk_max_x, canvas.chunk_max_z) {
             continue
         }
+        let first_bb = st.pieces[0].bbox
+        let (ref_cx, _, ref_cz) = first_bb.center()
+        let ref_y = first_bb.min_y
         let any_hit = false
         for pi in 0..st.pieces.len() {
             let p = st.pieces[pi]
@@ -1918,10 +2151,17 @@ pub fn place_chunk_structures(
                 continue
             }
             any_hit = true
-            if p.kind == StructurePieceKind.PoolElement && p.template_id.len() > 0 {
-                place_template_piece_in_chunk(mut pack, mut chunk, canvas, p, st.structure_id, seed, mut markers)
+            if p.kind == StructurePieceKind.PoolElement && (p.template_id.len() > 0 || p.extra_templates.len() > 0) {
+                place_template_piece_in_chunk_with_ref(mut pack, mut chunk, canvas, p, st.structure_id, ref_cx, ref_y, ref_cz, mut rolls, mut markers)
             } else {
-                place_procedural_piece_in_chunk(mut chunk, canvas, p, st.structure_id, mut markers)
+                let first = markers.len()
+                place_procedural_piece_in_chunk_with_rolls(mut chunk, canvas, p, pack, st.structure_id, mut rolls, mut markers)
+                if lr_is_cave_air_piece(p) {
+                    lr_reconcile_section_counts_for_piece(mut chunk, canvas.resolver, p)
+                }
+                if !(p.kind is .MineshaftCorridor) || p.variant == 2 {
+                    seed_structure_chests(mut chunk, pack, st.structure_id, markers.view_of(), first, mut rolls)
+                }
             }
         }
         if any_hit {
@@ -1932,4 +2172,207 @@ pub fn place_chunk_structures(
         }
     }
     (placed, markers)
+}
+
+// ---------------------------------------------------------------------------
+// Step-aligned procedural structure decoration helpers (RW decoration.rs)
+// ---------------------------------------------------------------------------
+
+/// Metadata collected while placing procedural structures during decoration.
+pub struct StructureDecorationOutput {
+    pub placed_kinds: Vec<StructureKind>,
+    pub chest_markers: Vec<StructureChestMarker>,
+}
+
+pub fn StructureDecorationOutput.new() -> StructureDecorationOutput {
+    StructureDecorationOutput {
+        placed_kinds: [],
+        chest_markers: [],
+    }
+}
+
+priv struct DecorStructureState {
+    active: bool,
+    step_starts: Vec<Vec<u64>>,
+    rolls: StructureRolls,
+    canvas: Option<ChunkCanvas>,
+    cave_canvas: Option<ChunkCanvas>,
+}
+
+priv fn st_inactive_decoration(seed: i64) -> DecorStructureState {
+    DecorStructureState {
+        active: false,
+        step_starts: [],
+        rolls: StructureRolls { seed, streams: Map.new() },
+        canvas: .None,
+        cave_canvas: .None,
+    }
+}
+
+priv fn st_decoration_step_index(step: str) -> i32 {
+    match step {
+        "raw_generation" => 0,
+        "lakes" => 1,
+        "local_modifications" => 2,
+        "underground_structures" => 3,
+        "surface_structures" => 4,
+        "strongholds" => 5,
+        "underground_ores" => 6,
+        "underground_decoration" => 7,
+        "fluid_springs" => 8,
+        "vegetal_decoration" => 9,
+        "top_layer_modification" => 10,
+        _ => -1,
+    }
+}
+
+priv fn st_sort_step_start_indices(
+    mut idxs: Vec<u64>,
+    starts: [StructureStart264],
+) {
+    let n = idxs.len()
+    if n <= 1u64 {
+        return
+    }
+    // Sort by registry structure id order, matching `st_structure_stream` ranks.
+    for i in 1u64..n {
+        let cur = idxs[i]
+        let j = i
+        while j > 0u64 && st_id_before(starts[cur].structure_id, starts[idxs[j - 1u64]].structure_id) {
+            idxs[j] = idxs[j - 1u64]
+            j -= 1u64
+        }
+        idxs[j] = cur
+    }
+    // Within each structure id run, match fastutil `LongOpenHashSet` iteration order.
+    let run_start: u64 = 0u64
+    while run_start < n {
+        let run_end = run_start + 1u64
+        while run_end < n && starts[idxs[run_end]].structure_id == starts[idxs[run_start]].structure_id {
+            run_end += 1u64
+        }
+        let span = run_end - run_start
+        if span > 1u64 {
+            let keys: Vec<i64> = Vec.with_capacity(span)
+            for k in run_start..run_end {
+                let st = starts[idxs[k]]
+                keys.push(pack_chunk_pos(st.origin_cx, st.origin_cz))
+            }
+            let ordered_keys = st_long_open_hash_set_order(keys.view_of())
+            let reordered: Vec<u64> = Vec.with_capacity(span)
+            let used: Vec<bool> = Vec.filled(span, false)
+            for oi in 0u64..ordered_keys.len() {
+                let want = ordered_keys[oi]
+                for k in run_start..run_end {
+                    let loc = k - run_start
+                    if !used[loc] {
+                        let st = starts[idxs[k]]
+                        if pack_chunk_pos(st.origin_cx, st.origin_cz) == want {
+                            used[loc] = true
+                            reordered.push(idxs[k])
+                            break
+                        }
+                    }
+                }
+            }
+            for k in run_start..run_end {
+                if !used[k - run_start] {
+                    reordered.push(idxs[k])
+                }
+            }
+            for oi in 0u64..reordered.len() {
+                idxs[run_start + oi] = reordered[oi]
+            }
+        }
+        run_start = run_end
+    }
+}
+
+priv fn st_prepare_decor_structures(
+    seed: i64,
+    center_cx: i32,
+    center_cz: i32,
+    center_chunk: xb_world_core.ChunkColumn,
+    resolver: BlockStateResolver,
+    starts: [StructureStart264],
+    pack: StructureDataPack,
+) -> DecorStructureState {
+    if starts.len() == 0u64 {
+        return st_inactive_decoration(seed)
+    }
+    let min_bx = center_cx << 4
+    let min_bz = center_cz << 4
+    let max_bx = min_bx + 15
+    let max_bz = min_bz + 15
+    let any_hit = false
+    let has_cave_piece = false
+    let step_starts: Vec<Vec<u64>> = []
+
+    for si in 0u64..starts.len() {
+        let st = starts[si]
+        if !st.is_valid() {
+            continue
+        }
+        if st.origin_cx < center_cx - 8 || st.origin_cx > center_cx + 8
+            || st.origin_cz < center_cz - 8 || st.origin_cz > center_cz + 8
+        {
+            continue
+        }
+        if !st.bbox.intersects_xz(min_bx, min_bz, max_bx, max_bz) {
+            continue
+        }
+        let .Some(sidx) = pack.structure_idx(st.structure_id) else {
+            continue
+        }
+        let step_i = st_decoration_step_index(pack.structures[sidx].step)
+        if step_i < 0 || step_i.to_u64() >= DECORATION_STEP_COUNT {
+            continue
+        }
+        let st_has_piece = false
+        for pi in 0u64..st.pieces.len() {
+            let p = st.pieces[pi]
+            if !p.bbox.intersects_xz(min_bx, min_bz, max_bx, max_bz) {
+                continue
+            }
+            st_has_piece = true
+            if lr_is_cave_air_piece(p) {
+                has_cave_piece = true
+            }
+        }
+        if !st_has_piece {
+            continue
+        }
+        if !any_hit {
+            any_hit = true
+            step_starts = Vec.with_capacity(DECORATION_STEP_COUNT)
+            for _ in 0u64..DECORATION_STEP_COUNT {
+                step_starts.push([])
+            }
+        }
+        step_starts[step_i.to_u64()].push(si)
+    }
+    if !any_hit {
+        return st_inactive_decoration(seed)
+    }
+    for s in 0u64..step_starts.len() {
+        if step_starts[s].len() > 1u64 {
+            st_sort_step_start_indices(mut step_starts[s], starts)
+        }
+    }
+    let blocks = resolver.blocks
+    let canvas = ChunkCanvas.new(center_chunk, blocks, resolver.clone())
+    let cave_canvas: Option<ChunkCanvas> = if has_cave_piece && resolver.cave_air != blocks.air {
+        let cave_blocks = blocks.duplicate()
+        cave_blocks.air = resolver.cave_air
+        .Some(ChunkCanvas.new(center_chunk, cave_blocks, resolver.clone()))
+    } else {
+        .None
+    }
+    DecorStructureState {
+        active: true,
+        step_starts,
+        rolls: StructureRolls { seed, streams: Map.new() },
+        canvas: .Some(canvas),
+        cave_canvas,
+    }
 }

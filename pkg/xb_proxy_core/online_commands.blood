@@ -1,0 +1,194 @@
+/// Online DeclareCommands packet cache, generation-driven policy refresh, and
+/// viewer-effective PlHide gating helpers shared by session and reactor paths.
+namespace xb_proxy_core
+
+/// Clears the cached post-translation source packet, last-sent packet, and
+/// observed policy generation so stale command trees can never be replayed.
+pub fn clear_cached_commands(mut c: ClientConn) {
+    c.command_source_packet.clear()
+    c.command_sent_packet.clear()
+    c.command_generation = 0u64
+}
+
+/// Records the full post-translation source `Commands` packet and the exact
+/// packet queued to the viewer (both before compression and encryption), tagged
+/// with the policy generation applied at delivery.
+pub fn record_sent_commands(
+    mut c: ClientConn,
+    source_packet: [u8],
+    sent_packet: [u8],
+    policy_gen: u64,
+) {
+    c.command_source_packet = copy_bytes(source_packet)
+    c.command_sent_packet = copy_bytes(sent_packet)
+    c.command_generation = policy_gen
+}
+
+/// Evaluates whether `line` is blocked for `username` under the viewer's
+/// effective PlHide group rule (with `eff_plhide.bypass_permission`).
+/// Fails closed when PlHide is disabled or permissions are disabled.
+pub fn command_blocked_by_plhide(
+    state: ServerState,
+    cfg: Config,
+    username: str,
+    line: str,
+) -> bool {
+    if !cfg.plhide_enabled || !state.plhide.enabled {
+        return false
+    }
+    let eff_plhide = effective_plhide(cfg, state.perms, state.plhide, username)
+    if !eff_plhide.enabled {
+        return false
+    }
+    let bypass = state.perms.has_permission(username, eff_plhide.bypass_permission)
+    xb_proxy_addons.is_command_blocked(line, eff_plhide, bypass)
+}
+
+priv fn bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0u64..a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn cached_commands_raw_id(
+    state: ServerState,
+    proto: i32,
+    mut cmd_id_cache: Map<i32, i32>,
+) -> Option<i32> {
+    if cmd_id_cache.lookup(proto) is .Some(cached) {
+        return if cached >= 0 { .Some(cached) } else { .None }
+    }
+    let raw = match canon_to_raw_id(state, 2u8, true, proto, CANON_PLAY_S2C_COMMANDS) {
+        .Some(id) => id,
+        .None => -1i32,
+    }
+    cmd_id_cache.insert(proto, raw)
+    if raw >= 0 { .Some(raw) } else { .None }
+}
+
+priv fn rebuild_commands_packet(
+    state: ServerState,
+    cfg: Config,
+    c: ClientConn,
+    mut cmd_id_cache: Map<i32, i32>,
+) -> Option<Vec<u8>> {
+    let src = c.command_source_packet.view_of()
+    let .Some((cid, cat)) = packet_id_of(src) else { return .None }
+    let .Some(expected_cid) = cached_commands_raw_id(state, c.proto, mut cmd_id_cache) else {
+        return .None
+    }
+    if cid != expected_cid {
+        return .None
+    }
+    let body = src[cat..src.len()]
+    let bypass = state.plhide.enabled
+    match filter_commands_body_for(state, cfg, c, body, c.proto, bypass) {
+        .Some(filtered) => {
+            let np = std.bytes.Bytes.with_capacity(filtered.len() + 8u64)
+            write_varint(mut np, cid)
+            np.push_bytes(filtered.view_of())
+            .Some(std.bytes.Bytes.into_vec(move np))
+        },
+        .None => .Some(copy_bytes(src)),
+    }
+}
+
+/// Rebuilds and enqueues `Commands` for a single connected viewer if the output
+/// differs from `c.command_sent_packet`. Returns `true` when bytes were queued
+/// into `c.outbox` and the caller should re-arm poll interest.
+pub fn refresh_client_commands(
+    state: ServerState,
+    mut c: ClientConn,
+    cfg: Config,
+    policy_gen: u64,
+    mut cmd_id_cache: Map<i32, i32>,
+) -> bool needs { xb_ossl.Ossl } {
+    if state.maps is .None {
+        return false
+    }
+    if c.closing
+        || c.phase != Phase.Play
+        || c.backend_fd <= 0
+        || c.backend_phase != BackendPhase.Play
+        || c.reconnecting
+        || c.awaiting_config_ack
+        || c.command_source_packet.len() == 0u64
+        || c.command_generation == policy_gen
+    {
+        return false
+    }
+    let .Some(next_piece) = rebuild_commands_packet(state, cfg, c, mut cmd_id_cache) else {
+        return false
+    }
+    if bytes_eq(next_piece.view_of(), c.command_sent_packet.view_of()) {
+        c.command_generation = policy_gen
+        return false
+    }
+    if !send_payload_to_client(mut c, next_piece.view_of()) {
+        c.closing = true
+        return false
+    }
+    c.command_sent_packet = move next_piece
+    c.command_generation = policy_gen
+    true
+}
+
+/// Generation-driven policy command refresh called after a reload snapshot is
+/// installed. Returns immediately when `state.policy_generation` has not
+/// changed since `state.refreshed_generation`, performs no filesystem reads,
+/// reuses packet-ID lookups per protocol version, skips unchanged outputs, and
+/// re-arms poll interest on the viewer's normal send queue.
+pub fn refresh_policy_commands(
+    mut state: ServerState,
+    cfg: Config,
+    now_ms: u64,
+) needs { std.sys.Poll, xb_ossl.Ossl } {
+    let _ = now_ms
+    let policy_gen = state.policy_generation
+    if policy_gen == state.refreshed_generation {
+        return
+    }
+    if state.maps is .None || state.conns.len() == 0u64 {
+        state.refreshed_generation = policy_gen
+        return
+    }
+    let keys: Vec<i32> = Vec.with_capacity(state.conns.len())
+    let all = state.conns.keys_view()
+    for i in 0u64..all.len() {
+        keys.push(all[i])
+    }
+    let cmd_id_cache: Map<i32, i32> = Map.new()
+    for i in 0u64..keys.len() {
+        let fd = keys[i]
+        let eligible = if state.conns.get_view(fd) is .Some(cv) {
+            !cv.closing
+                && cv.phase == Phase.Play
+                && cv.backend_fd > 0
+                && cv.backend_phase == BackendPhase.Play
+                && !cv.reconnecting
+                && !cv.awaiting_config_ack
+                && cv.command_source_packet.len() > 0u64
+                && cv.command_generation != policy_gen
+        } else {
+            false
+        }
+        if !eligible {
+            continue
+        }
+        let held = state.conns.remove(fd)
+        let .Some(conn_val) = held else { continue }
+        let c = conn_val
+        let queued = refresh_client_commands(state, mut c, cfg, policy_gen, mut cmd_id_cache)
+        if queued || c.closing {
+            let _ = watch_token(mut state.poll, fd, fd.to_u64() + 1u64, client_interest(c))
+        }
+        state.conns.insert(fd, move c)
+    }
+    state.refreshed_generation = policy_gen
+}

@@ -1,0 +1,1043 @@
+/// AuthMe + FastLogin MySQL/MariaDB storage adapter.
+///
+/// All dynamic SQL values are encoded as hex literals or validated against
+/// strict ASCII allowlists (including table identifiers).  Write paths run
+/// inside explicit transactions with row locking (`FOR UPDATE`) and guarded
+/// predicates so cracked/password accounts are never implicitly converted to
+/// premium, and renames require a verified premium UUID match.
+///
+/// Database access uses the narrow `xb_ossl.Ossl.login_sql` FFI entry point
+/// backed by `dlopen("libmariadb.so.3")` in `pkg/xb_ossl/c_shim/xb_login_db.inc`.
+namespace xb_proxy_core
+
+pub struct LoginAccount {
+    pub name: str
+    pub password: str
+    pub premium: bool
+    pub premium_id: str
+    pub ip: str
+    pub last_ms: i64
+    pub session: bool
+    pub totp: str
+    pub floodgate: bool
+    pub registered: bool
+}
+
+pub fn LoginAccount.empty() -> LoginAccount {
+    LoginAccount {
+        name: "",
+        password: "",
+        premium: false,
+        premium_id: "",
+        ip: "",
+        last_ms: 0i64,
+        session: false,
+        totp: "",
+        floodgate: false,
+        registered: false,
+    }
+}
+
+pub const LOGIN_SQL_MAX_OUT: u64 = 65536u64
+pub const LOGIN_SQL_NULL_LEN: u32 = 0xffffffffu32
+
+pub struct LoginSqlCell {
+    pub is_null: bool
+    pub value: str
+}
+
+pub struct LoginSqlResult {
+    pub row_count: u64
+    pub col_count: u64
+    pub affected_rows: u64
+    pub cells: Vec<LoginSqlCell>
+}
+
+pub struct LoginSchemaTables {
+    pub valid: bool
+    pub use_authme: bool
+    pub use_fastlogin: bool
+}
+
+pub fn login_store_ascii_lower(s: str) -> str {
+    std.text.ascii_lower_str(s)
+}
+
+pub fn login_store_valid_ident(raw: str) -> bool {
+    if raw.len() == 0u64 || raw.len() > 64u64 {
+        return false
+    }
+    let bytes = std.bytes.of_str(raw)
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        let ok = (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '_'
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+pub fn login_store_valid_name(raw: str) -> bool {
+    if raw.len() == 0u64 || raw.len() > 64u64 {
+        return false
+    }
+    let bytes = std.bytes.of_str(raw)
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        let ok = (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '_' || b == '.' || b == '*'
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+pub fn login_store_valid_ip(raw: str) -> bool {
+    if raw.len() > 45u64 {
+        return false
+    }
+    let bytes = std.bytes.of_str(raw)
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        let ok = (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F') || b == '.' || b == ':'
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+pub fn login_store_valid_hash(raw: str) -> bool {
+    if raw.len() > 255u64 {
+        return false
+    }
+    let bytes = std.bytes.of_str(raw)
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        if b < 0x20u8 || b == 0x7fu8 {
+            return false
+        }
+    }
+    true
+}
+
+pub fn login_store_valid_dsn(raw: str) -> bool {
+    if raw.len() == 0u64 || raw.len() > 2048u64 {
+        return false
+    }
+    let lower = login_store_ascii_lower(raw)
+    lower.starts_with("mysql://") || lower.starts_with("mariadb://")
+}
+
+/// Normalizes a 32-char hex or 36-char dashed UUID to 32 lowercase hex chars.
+pub fn login_store_normalize_uuid(raw: str) -> Option<str> {
+    let trimmed = raw.trim()
+    if trimmed.len() != 32u64 && trimmed.len() != 36u64 {
+        return .None
+    }
+    let bytes = std.bytes.of_str(trimmed)
+    let out = std.bytes.Bytes.with_capacity(32u64)
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        if b == '-' {
+            if trimmed.len() != 36u64 {
+                return .None
+            }
+            if i != 8u64 && i != 13u64 && i != 18u64 && i != 23u64 {
+                return .None
+            }
+            continue
+        }
+        if b >= '0' && b <= '9' {
+            out.push_byte(b)
+        } else if b >= 'a' && b <= 'f' {
+            out.push_byte(b)
+        } else if b >= 'A' && b <= 'F' {
+            out.push_byte(b + 32u8)
+        } else {
+            return .None
+        }
+    }
+    if out.len() != 32u64 {
+        return .None
+    }
+    let vec = std.bytes.Bytes.into_vec(move out)
+    let s = std.text.from_utf8(vec) catch { std.Malformed { .. } => return .None }
+    .Some(s)
+}
+
+/// Formats a normalized 32-char lowercase hex UUID as 36-char dashed UUID.
+pub fn login_store_uuid_dashed(simple: str) -> Option<str> {
+    let .Some(norm) = login_store_normalize_uuid(simple) else { return .None }
+    let bytes = std.bytes.of_str(norm)
+    let out = std.bytes.Bytes.with_capacity(36u64)
+    for i in 0..32u64 {
+        if i == 8u64 || i == 12u64 || i == 16u64 || i == 20u64 {
+            out.push_byte('-')
+        }
+        out.push_byte(bytes[i])
+    }
+    let vec = std.bytes.Bytes.into_vec(move out)
+    let s = std.text.from_utf8(vec) catch { std.Malformed { .. } => return .None }
+    .Some(s)
+}
+
+pub fn login_store_schema_tables(schema: str) -> LoginSchemaTables {
+    let s = login_store_ascii_lower(schema.trim())
+    if s == "" || s == "auto" || s == "authme_fastlogin" || s == "authme-fastlogin" || s == "authme_and_fastlogin" {
+        return LoginSchemaTables { valid: true, use_authme: true, use_fastlogin: true }
+    }
+    if s == "authme" {
+        return LoginSchemaTables { valid: true, use_authme: true, use_fastlogin: false }
+    }
+    if s == "fastlogin" {
+        return LoginSchemaTables { valid: true, use_authme: false, use_fastlogin: true }
+    }
+    LoginSchemaTables { valid: false, use_authme: false, use_fastlogin: false }
+}
+
+/// Quotes a pre-validated SQL table identifier (`[A-Za-z0-9_]{1,64}`).
+pub fn login_store_sql_ident(name: str) -> Option<str> {
+    if !login_store_valid_ident(name) {
+        return .None
+    }
+    .Some("`${name}`")
+}
+
+/// A character-set introducer leaves the literal coercible to each column's
+/// collation. CONVERT has the same precedence as a column and can cause 1267
+/// when AuthMe uses unicode_ci and FastLogin uses general_ci.
+pub fn login_store_sql_hex_str(s: str) -> str {
+    let bytes = std.bytes.of_str(s)
+    let hex = hex_of(bytes.view_of())
+    "_utf8mb4 X'$hex'"
+}
+
+/// Encodes any string as a safe raw binary SQL literal for byte-exact comparisons.
+pub fn login_store_sql_hex_bin(s: str) -> str {
+    if s.len() == 0u64 {
+        return "BINARY ''"
+    }
+    let bytes = std.bytes.of_str(s)
+    let hex = hex_of(bytes.view_of())
+    "X'$hex'"
+}
+
+priv fn login_store_read_u32_le(buf: [u8], at: u64) -> Option<u32> {
+    if at + 4u64 > buf.len() {
+        return .None
+    }
+    let b0 = buf[at].to_u32()
+    let b1 = buf[at + 1u64].to_u32() << 8u32
+    let b2 = buf[at + 2u64].to_u32() << 16u32
+    let b3 = buf[at + 3u64].to_u32() << 24u32
+    .Some(b0 | b1 | b2 | b3)
+}
+
+priv fn login_store_read_u64_le(buf: [u8], at: u64) -> Option<u64> {
+    if at + 8u64 > buf.len() {
+        return .None
+    }
+    let acc = 0u64
+    for i in 0..8u64 {
+        acc = acc | (buf[at + i].to_u64() << (i * 8u64).to_u32())
+    }
+    .Some(acc)
+}
+
+/// Parses the little-endian binary result framing emitted by `xb_login_sql`.
+pub fn login_store_parse_result(buf: [u8]) -> Option<LoginSqlResult> {
+    if buf.len() < 16u64 {
+        return .None
+    }
+    let .Some(rows_u32) = login_store_read_u32_le(buf, 0u64) else { return .None }
+    let .Some(cols_u32) = login_store_read_u32_le(buf, 4u64) else { return .None }
+    let .Some(affected) = login_store_read_u64_le(buf, 8u64) else { return .None }
+    let rows = rows_u32.to_u64()
+    let cols = cols_u32.to_u64()
+    if rows > 4096u64 || cols > 64u64 {
+        return .None
+    }
+    let total = rows * cols
+    let cells: Vec<LoginSqlCell> = Vec.with_capacity(total)
+    let pos = 16u64
+    for _i in 0..total {
+        let .Some(clen_u32) = login_store_read_u32_le(buf, pos) else { return .None }
+        pos += 4u64
+        if clen_u32 == LOGIN_SQL_NULL_LEN {
+            cells.push(LoginSqlCell { is_null: true, value: "" })
+        } else {
+            let clen = clen_u32.to_u64()
+            if pos + clen > buf.len() {
+                return .None
+            }
+            let val = std.text.from_utf8_slice(buf[pos..pos + clen]) catch {
+                std.Malformed { .. } => return .None,
+            }
+            pos += clen
+            cells.push(LoginSqlCell { is_null: false, value: val })
+        }
+    }
+    if pos != buf.len() {
+        return .None
+    }
+    .Some(LoginSqlResult {
+        row_count: rows,
+        col_count: cols,
+        affected_rows: affected,
+        cells: cells,
+    })
+}
+
+pub fn login_store_cell(res: LoginSqlResult, row: u64, col: u64) -> Option<str> {
+    if row >= res.row_count || col >= res.col_count {
+        return .None
+    }
+    let idx = row * res.col_count + col
+    let .Some(cell) = res.cells.get_view(idx) else { return .None }
+    if cell.is_null {
+        return .None
+    }
+    .Some(cell.value.clone())
+}
+
+priv fn login_store_cell_or_empty(res: LoginSqlResult, row: u64, col: u64) -> str {
+    let .Some(s) = login_store_cell(res, row, col) else { return "" }
+    s
+}
+
+priv fn login_store_parse_i64_strict(s: str) -> Option<i64> {
+    let t = s.trim()
+    if t.is_empty() {
+        return .None
+    }
+    try {
+        .Some(std.num.parse_i64(t)?)
+    } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow { .. } => .None,
+    }
+}
+
+priv fn login_store_cell_i64(res: LoginSqlResult, row: u64, col: u64) -> i64 {
+    let .Some(s) = login_store_cell(res, row, col) else { return 0i64 }
+    login_store_parse_i64_strict(s) ?? 0i64
+}
+
+priv fn login_store_cell_i64_default(res: LoginSqlResult, row: u64, col: u64, default_val: i64) -> Option<i64> {
+    if row >= res.row_count || col >= res.col_count {
+        return .None
+    }
+    let idx = row * res.col_count + col
+    let .Some(cell) = res.cells.get_view(idx) else { return .None }
+    if cell.is_null {
+        return .Some(default_val)
+    }
+    login_store_parse_i64_strict(cell.value.clone())
+}
+
+priv fn login_store_cell_required_i64(res: LoginSqlResult, row: u64, col: u64) -> Option<i64> {
+    let .Some(s) = login_store_cell(res, row, col) else { return .None }
+    login_store_parse_i64_strict(s)
+}
+
+priv fn login_store_non_empty(s: str) -> str {
+    let t = s.trim()
+    if t.len() == 0u64 {
+        return ""
+    }
+    t
+}
+
+/// Maps the canonical 13-column AuthMe + FastLogin result row into `LoginAccount`.
+/// Columns:
+///   0..8:  a.username, a.realname, a.password, a.ip, a.lastlogin, a.regip, a.hasSession, a.totp
+///   8..13: f.UUID, f.Name, f.Premium, f.LastIp, f.Floodgate
+/// Empty results represent new players. Malformed or inconsistent identity,
+/// premium, or numeric columns are database failures, never unlinked accounts.
+pub fn login_store_decode_account(res: LoginSqlResult) -> Option<LoginAccount> {
+    if res.row_count == 0u64 {
+        return .Some(LoginAccount.empty())
+    }
+    if res.col_count < 13u64 || res.cells.len() < res.col_count {
+        return .None
+    }
+    let a_user_raw = login_store_cell(res, 0u64, 0u64)
+    let a_user_clean = ""
+    if a_user_raw is .Some(u) {
+        let trimmed = login_store_non_empty(u)
+        if trimmed.len() == 0u64 {
+            return .None
+        }
+        a_user_clean = trimmed
+    }
+    let f_name_raw = login_store_cell(res, 0u64, 9u64)
+    let f_name_clean = ""
+    if f_name_raw is .Some(fn_raw) {
+        let trimmed = login_store_non_empty(fn_raw)
+        if trimmed.len() == 0u64 {
+            return .None
+        }
+        f_name_clean = trimmed
+    }
+    let has_fl = f_name_clean.len() > 0u64
+    let f_uuid_raw = login_store_cell_or_empty(res, 0u64, 8u64)
+    let f_prem = if has_fl {
+        let .Some(pv) = login_store_cell_required_i64(res, 0u64, 10u64) else { return .None }
+        pv != 0i64
+    } else {
+        let .Some(pv) = login_store_cell_i64_default(res, 0u64, 10u64, 0i64) else { return .None }
+        if pv != 0i64 || !f_uuid_raw.is_empty() {
+            return .None
+        }
+        false
+    }
+    let .Some(fg_i64) = login_store_cell_i64_default(res, 0u64, 12u64, 0i64) else { return .None }
+    if !has_fl && fg_i64 != 0i64 {
+        return .None
+    }
+    let f_floodgate = fg_i64 != 0i64
+    let f_uuid = if f_prem && has_fl && !f_uuid_raw.is_empty() {
+        let .Some(id) = login_store_normalize_uuid(f_uuid_raw) else { return .None }
+        id.clone()
+    } else { "" }
+    let f_last_ip = login_store_non_empty(login_store_cell_or_empty(res, 0u64, 11u64))
+
+    if a_user_clean.len() > 0u64 {
+        if has_fl && login_store_ascii_lower(a_user_clean) != login_store_ascii_lower(f_name_clean) {
+            return .None
+        }
+        let realname = login_store_non_empty(login_store_cell_or_empty(res, 0u64, 1u64))
+        let name = if realname.len() > 0u64 { realname } else { a_user_clean.clone() }
+        let password = login_store_cell_or_empty(res, 0u64, 2u64)
+        let a_ip = login_store_non_empty(login_store_cell_or_empty(res, 0u64, 3u64))
+        // Neither the registration address nor FastLogin's last address
+        // proves the origin of the current AuthMe session.
+        let .Some(last_ms) = login_store_cell_i64_default(res, 0u64, 4u64, 0i64) else { return .None }
+        let .Some(session_i64) = login_store_cell_i64_default(res, 0u64, 6u64, 0i64) else { return .None }
+        let session = session_i64 != 0i64
+        let totp = login_store_non_empty(login_store_cell_or_empty(res, 0u64, 7u64))
+        return .Some(LoginAccount {
+            name: name,
+            password: password,
+            premium: has_fl && f_prem,
+            premium_id: if has_fl && f_prem { f_uuid } else { "" },
+            ip: a_ip,
+            last_ms: last_ms,
+            session: session,
+            totp: totp,
+            floodgate: has_fl && f_floodgate,
+            registered: true,
+        })
+    }
+
+    if has_fl {
+        if f_prem {
+            return .Some(LoginAccount {
+                name: f_name_clean,
+                password: "",
+                premium: true,
+                premium_id: f_uuid,
+                ip: f_last_ip,
+                last_ms: 0i64,
+                session: false,
+                totp: "",
+                floodgate: f_floodgate,
+                registered: false,
+            })
+        }
+    }
+
+    .Some(LoginAccount.empty())
+}
+
+/// Decodes the 5-column FastLogin UUID lookup row:
+///   0..5: UUID, Name, Premium, LastIp, Floodgate
+/// Empty results represent an unlinked UUID. Malformed rows, non-premium rows,
+/// or mismatched UUIDs are database failures (`.None`).
+pub fn login_store_decode_uuid_result(res: LoginSqlResult, expected_id: str) -> Option<LoginAccount> {
+    let .Some(norm_expected) = login_store_normalize_uuid(expected_id) else { return .None }
+    if res.row_count == 0u64 {
+        return .Some(LoginAccount.empty())
+    }
+    if res.col_count < 5u64 || res.cells.len() < res.col_count {
+        return .None
+    }
+    let f_uuid_raw = login_store_cell_or_empty(res, 0u64, 0u64)
+    let .Some(f_uuid) = login_store_normalize_uuid(f_uuid_raw) else { return .None }
+    if f_uuid != norm_expected {
+        return .None
+    }
+    let f_name = login_store_non_empty(login_store_cell_or_empty(res, 0u64, 1u64))
+    if f_name.len() == 0u64 {
+        return .None
+    }
+    let .Some(f_prem_i64) = login_store_cell_required_i64(res, 0u64, 2u64) else { return .None }
+    if f_prem_i64 == 0i64 {
+        return .None
+    }
+    let f_last_ip = login_store_non_empty(login_store_cell_or_empty(res, 0u64, 3u64))
+    let .Some(f_fg_i64) = login_store_cell_i64_default(res, 0u64, 4u64, 0i64) else { return .None }
+    .Some(LoginAccount {
+        name: f_name,
+        password: "",
+        premium: true,
+        premium_id: f_uuid,
+        ip: f_last_ip,
+        last_ms: 0i64,
+        session: false,
+        totp: "",
+        floodgate: f_fg_i64 != 0i64,
+        registered: false,
+    })
+}
+
+/// Overlays an 8-column AuthMe row onto a verified FastLogin UUID result:
+///   0..8: username, realname, password, ip, lastlogin, regip, hasSession, totp
+/// Missing AuthMe rows keep the FastLogin-only premium account (`registered: false`).
+/// Malformed or mismatched AuthMe rows fail closed (`.None`).
+pub fn login_store_decode_uuid_account(move fl_acc: LoginAccount, am_res: LoginSqlResult) -> Option<LoginAccount> {
+    if !fl_acc.premium || fl_acc.name.len() == 0u64 {
+        return .None
+    }
+    let .Some(norm_id) = login_store_normalize_uuid(fl_acc.premium_id) else { return .None }
+    if am_res.row_count == 0u64 {
+        return .Some(LoginAccount {
+            name: fl_acc.name,
+            password: "",
+            premium: true,
+            premium_id: norm_id,
+            ip: fl_acc.ip,
+            last_ms: 0i64,
+            session: false,
+            totp: "",
+            floodgate: fl_acc.floodgate,
+            registered: false,
+        })
+    }
+    if am_res.col_count < 8u64 || am_res.cells.len() < am_res.col_count {
+        return .None
+    }
+    let a_user = login_store_non_empty(login_store_cell_or_empty(am_res, 0u64, 0u64))
+    if a_user.len() == 0u64 || login_store_ascii_lower(a_user) != login_store_ascii_lower(fl_acc.name) {
+        return .None
+    }
+    let realname = login_store_non_empty(login_store_cell_or_empty(am_res, 0u64, 1u64))
+    let name = if realname.len() > 0u64 { realname } else { a_user.clone() }
+    let password = login_store_cell_or_empty(am_res, 0u64, 2u64)
+    let a_ip = login_store_non_empty(login_store_cell_or_empty(am_res, 0u64, 3u64))
+    // Neither the registration address nor FastLogin's last address
+    // proves the origin of the current AuthMe session.
+    let .Some(last_ms) = login_store_cell_i64_default(am_res, 0u64, 4u64, 0i64) else { return .None }
+    let .Some(session_i64) = login_store_cell_i64_default(am_res, 0u64, 6u64, 0i64) else { return .None }
+    let totp = login_store_non_empty(login_store_cell_or_empty(am_res, 0u64, 7u64))
+    .Some(LoginAccount {
+        name: name,
+        password: password,
+        premium: true,
+        premium_id: norm_id,
+        ip: a_ip,
+        last_ms: last_ms,
+        session: session_i64 != 0i64,
+        totp: totp,
+        floodgate: fl_acc.floodgate,
+        registered: true,
+    })
+}
+
+priv fn login_store_result_ok(res: LoginSqlResult) -> bool {
+    if res.row_count == 0u64 || res.col_count == 0u64 {
+        return false
+    }
+    login_store_cell_i64(res, 0u64, 0u64) == 1i64
+}
+
+priv fn login_store_exec(dsn: str, sql: str) -> Option<LoginSqlResult> needs { xb_ossl.Ossl } {
+    if !login_store_valid_dsn(dsn) || sql.len() == 0u64 || sql.len() > 65536u64 {
+        return .None
+    }
+    let dsn_bytes = std.bytes.of_str(dsn)
+    let sql_bytes = std.bytes.of_str(sql)
+    let out = std.bytes.Bytes.zeroed(LOGIN_SQL_MAX_OUT)
+    let n = xb_ossl.Ossl.login_sql(dsn_bytes.view_of(), sql_bytes.view_of(), mut out.slice_mut(0u64, LOGIN_SQL_MAX_OUT))
+    if n < 0i64 {
+        return .None
+    }
+    let un = n.to_u64()
+    if un > out.len() {
+        return .None
+    }
+    let buf = out
+    buf.truncate(un)
+    let vec = std.bytes.Bytes.into_vec(move buf)
+    login_store_parse_result(vec.view_of())
+}
+
+pub fn login_store_build_lookup_sql(policy: LoginPolicy, name: str) -> Option<str> {
+    if !login_store_valid_name(name) {
+        return .None
+    }
+    let modes = login_store_schema_tables(policy.schema)
+    if !modes.valid {
+        return .None
+    }
+    let lower_hex = login_store_sql_hex_str(login_store_ascii_lower(name))
+
+    if modes.use_authme && modes.use_fastlogin {
+        let .Some(am) = login_store_sql_ident(policy.authme_table) else { return .None }
+        let .Some(fl) = login_store_sql_ident(policy.fastlogin_table) else { return .None }
+        return .Some("SELECT a.`username`, a.`realname`, a.`password`, a.`ip`, a.`lastlogin`, a.`regip`, a.`hasSession`, a.`totp`, f.`UUID`, f.`Name`, f.`Premium`, f.`LastIp`, f.`Floodgate` FROM (SELECT 1 AS _k) AS _d LEFT JOIN $am AS a ON a.`username` = $lower_hex LEFT JOIN $fl AS f ON LOWER(f.`Name`) = $lower_hex ORDER BY (f.`Premium` <> 0) DESC LIMIT 1")
+    }
+    if modes.use_authme {
+        let .Some(am) = login_store_sql_ident(policy.authme_table) else { return .None }
+        return .Some("SELECT `username`, `realname`, `password`, `ip`, `lastlogin`, `regip`, `hasSession`, `totp`, NULL, NULL, 0, NULL, 0 FROM $am WHERE `username` = $lower_hex LIMIT 1")
+    }
+    if modes.use_fastlogin {
+        let .Some(fl) = login_store_sql_ident(policy.fastlogin_table) else { return .None }
+        return .Some("SELECT NULL, NULL, NULL, NULL, NULL, NULL, 0, NULL, `UUID`, `Name`, `Premium`, `LastIp`, `Floodgate` FROM $fl WHERE LOWER(`Name`) = $lower_hex ORDER BY (`Premium` <> 0) DESC LIMIT 1")
+    }
+    .None
+}
+
+pub fn login_store_build_uuid_sql(policy: LoginPolicy, id: str) -> Option<str> {
+    let modes = login_store_schema_tables(policy.schema)
+    if !modes.valid || !modes.use_fastlogin {
+        return .None
+    }
+    let .Some(fl) = login_store_sql_ident(policy.fastlogin_table) else { return .None }
+    let .Some(simple) = login_store_normalize_uuid(id) else { return .None }
+    let .Some(dashed) = login_store_uuid_dashed(simple) else { return .None }
+    let simple_hex = login_store_sql_hex_str(simple)
+    let dashed_hex = login_store_sql_hex_str(dashed)
+    .Some("SELECT `UUID`, `Name`, `Premium`, `LastIp`, `Floodgate` FROM $fl WHERE (LOWER(`UUID`) = $simple_hex OR LOWER(`UUID`) = $dashed_hex) AND `Premium` <> 0 LIMIT 1")
+}
+
+pub fn login_store_build_authme_only_sql(policy: LoginPolicy, name: str) -> Option<str> {
+    if !login_store_valid_name(name) {
+        return .None
+    }
+    let modes = login_store_schema_tables(policy.schema)
+    if !modes.valid || !modes.use_authme {
+        return .None
+    }
+    let .Some(am) = login_store_sql_ident(policy.authme_table) else { return .None }
+    let lower_hex = login_store_sql_hex_str(login_store_ascii_lower(name))
+    .Some("SELECT `username`, `realname`, `password`, `ip`, `lastlogin`, `regip`, `hasSession`, `totp` FROM $am WHERE `username` = $lower_hex LIMIT 1")
+}
+
+pub fn login_store_build_register_sql(policy: LoginPolicy, name: str, ip: str, hash: str, now: i64) -> Option<str> {
+    if !login_store_valid_name(name) || !login_store_valid_ip(ip) || !login_store_valid_hash(hash) || hash.len() == 0u64 {
+        return .None
+    }
+    if policy.max_reg_per_ip > 0u64 && ip.len() == 0u64 {
+        return .None
+    }
+    let modes = login_store_schema_tables(policy.schema)
+    if !modes.valid || !modes.use_authme {
+        return .None
+    }
+    let .Some(am) = login_store_sql_ident(policy.authme_table) else { return .None }
+    let name_hex = login_store_sql_hex_str(name)
+    let lower_hex = login_store_sql_hex_str(login_store_ascii_lower(name))
+    let hash_hex = login_store_sql_hex_str(hash)
+    let ip_hex = login_store_sql_hex_str(ip)
+
+    let sql = "START TRANSACTION; SET @ok := 0; SET @a_cnt := 0; SET @f_prem := 0; SET @f_any := 0; SET @ip_cnt := 0; "
+    sql.push("SELECT COUNT(*) INTO @a_cnt FROM $am WHERE `username` = $lower_hex FOR UPDATE; ")
+    if modes.use_fastlogin {
+        let .Some(fl) = login_store_sql_ident(policy.fastlogin_table) else { return .None }
+        sql.push("SELECT COUNT(*), COALESCE(SUM(CASE WHEN `Premium` <> 0 THEN 1 ELSE 0 END), 0) INTO @f_any, @f_prem FROM $fl WHERE LOWER(`Name`) = $lower_hex FOR UPDATE; ")
+    }
+    if policy.max_reg_per_ip > 0u64 {
+        sql.push("SELECT COUNT(*) INTO @ip_cnt FROM $am WHERE `regip` = $ip_hex OR (`regip` IS NULL AND `ip` = $ip_hex) FOR UPDATE; ")
+    }
+    sql.push("INSERT INTO $am (`username`, `realname`, `password`, `ip`, `lastlogin`, `x`, `y`, `z`, `world`, `regdate`, `regip`, `isLogged`, `hasSession`) SELECT $lower_hex, $name_hex, $hash_hex, $ip_hex, ")
+    std.text.push_i64(mut sql, now)
+    sql.push(", 0, 0, 0, 'world', ")
+    std.text.push_i64(mut sql, now)
+    sql.push(", $ip_hex, 1, 1 FROM DUAL WHERE @a_cnt = 0 AND @f_prem = 0")
+    if policy.max_reg_per_ip > 0u64 {
+        sql.push(" AND @ip_cnt < ")
+        std.text.push_u64(mut sql, policy.max_reg_per_ip)
+    }
+    sql.push("; SET @ok := ROW_COUNT(); ")
+    if modes.use_fastlogin {
+        let .Some(fl) = login_store_sql_ident(policy.fastlogin_table) else { return .None }
+        sql.push("UPDATE $fl SET `LastIp` = $ip_hex, `LastLogin` = CURRENT_TIMESTAMP WHERE @ok = 1 AND @f_any > 0 AND @f_prem = 0 AND LOWER(`Name`) = $lower_hex AND `Premium` = 0; ")
+        sql.push("INSERT INTO $fl (`UUID`, `Name`, `Premium`, `LastIp`, `Floodgate`) SELECT NULL, $name_hex, 0, $ip_hex, 0 FROM DUAL WHERE @ok = 1 AND @f_any = 0; ")
+    }
+    sql.push("COMMIT; SELECT @ok")
+    .Some(sql)
+}
+
+pub fn login_store_build_touch_sql(policy: LoginPolicy, name: str, ip: str, expected_hash: str, now: i64) -> Option<str> {
+    if !login_store_valid_name(name) || !login_store_valid_ip(ip) || !login_store_valid_hash(expected_hash) {
+        return .None
+    }
+    let modes = login_store_schema_tables(policy.schema)
+    if !modes.valid {
+        return .None
+    }
+    if modes.use_authme && expected_hash.len() == 0u64 {
+        return .None
+    }
+    let lower_hex = login_store_sql_hex_str(login_store_ascii_lower(name))
+    let hash_bin = login_store_sql_hex_bin(expected_hash)
+    let ip_hex = login_store_sql_hex_str(ip)
+
+    if !modes.use_authme && modes.use_fastlogin {
+        let .Some(fl) = login_store_sql_ident(policy.fastlogin_table) else { return .None }
+        let sql = "START TRANSACTION; SET @ok := 0; SET @f_any := 0; SET @f_prem := 0; "
+        sql.push("SELECT COUNT(*), COALESCE(SUM(CASE WHEN `Premium` <> 0 THEN 1 ELSE 0 END), 0) INTO @f_any, @f_prem FROM $fl WHERE LOWER(`Name`) = $lower_hex FOR UPDATE; ")
+        sql.push("SET @ok := IF(@f_any = 1 AND @f_prem = 0, 1, 0); ")
+        sql.push("UPDATE $fl SET `LastIp` = $ip_hex, `LastLogin` = CURRENT_TIMESTAMP WHERE @ok = 1 AND LOWER(`Name`) = $lower_hex AND `Premium` = 0; ")
+        sql.push("COMMIT; SELECT @ok")
+        return .Some(sql)
+    }
+
+    let .Some(am) = login_store_sql_ident(policy.authme_table) else { return .None }
+    let sql = "START TRANSACTION; SET @ok := 0; SET @a_ok := 0; SET @f_prem := 0; "
+    if modes.use_fastlogin {
+        let .Some(fl) = login_store_sql_ident(policy.fastlogin_table) else { return .None }
+        sql.push("SELECT COUNT(*) INTO @f_prem FROM $fl WHERE LOWER(`Name`) = $lower_hex AND `Premium` <> 0 FOR UPDATE; ")
+    }
+    sql.push("SELECT COUNT(*) INTO @a_ok FROM $am WHERE `username` = $lower_hex AND CAST(`password` AS BINARY) = $hash_bin FOR UPDATE; ")
+    sql.push("SET @ok := IF(@f_prem = 0 AND @a_ok = 1, 1, 0); ")
+    sql.push("UPDATE $am SET `ip` = $ip_hex, `lastlogin` = ")
+    std.text.push_i64(mut sql, now)
+    sql.push(", `isLogged` = 1, `hasSession` = 1 WHERE @ok = 1 AND `username` = $lower_hex AND CAST(`password` AS BINARY) = $hash_bin; ")
+    if modes.use_fastlogin {
+        let .Some(fl) = login_store_sql_ident(policy.fastlogin_table) else { return .None }
+        sql.push("UPDATE $fl SET `LastIp` = $ip_hex, `LastLogin` = CURRENT_TIMESTAMP WHERE @ok = 1 AND LOWER(`Name`) = $lower_hex AND `Premium` = 0; ")
+    }
+    sql.push("COMMIT; SELECT @ok")
+    .Some(sql)
+}
+
+pub fn login_store_build_premium_sql(policy: LoginPolicy, name: str, id: str, old_name: str, ip: str, new_hash: str, now: i64) -> Option<str> {
+    if !login_store_valid_name(name) || !login_store_valid_ip(ip) || !login_store_valid_hash(new_hash) {
+        return .None
+    }
+    let modes = login_store_schema_tables(policy.schema)
+    if !modes.valid || !modes.use_fastlogin {
+        return .None
+    }
+    let .Some(fl) = login_store_sql_ident(policy.fastlogin_table) else { return .None }
+    let .Some(simple) = login_store_normalize_uuid(id) else { return .None }
+    let .Some(dashed) = login_store_uuid_dashed(simple) else { return .None }
+
+    let lower = login_store_ascii_lower(name)
+    let is_rename = false
+    let old_lower = ""
+    if old_name.len() > 0u64 {
+        if !login_store_valid_name(old_name) {
+            return .None
+        }
+        let ol = login_store_ascii_lower(old_name)
+        if ol != lower {
+            is_rename = true
+            old_lower = ol
+        }
+    }
+
+    let name_hex = login_store_sql_hex_str(name)
+    let lower_hex = login_store_sql_hex_str(lower)
+    let simple_hex = login_store_sql_hex_str(simple)
+    let dashed_hex = login_store_sql_hex_str(dashed)
+    let ip_hex = login_store_sql_hex_str(ip)
+    let hash_hex = login_store_sql_hex_str(new_hash)
+    let has_hash = if new_hash.len() > 0u64 { "1" } else { "0" }
+
+    if is_rename {
+        let old_lower_hex = login_store_sql_hex_str(old_lower)
+        let sql = "START TRANSACTION; SET @ok := 0; SET @f_old_ok := 0; SET @f_new_cnt := 0; SET @f_other_uuid := 0; SET @a_old_cnt := 0; SET @a_new_cnt := 0; "
+        sql.push("SELECT COUNT(*) INTO @f_old_ok FROM $fl WHERE LOWER(`Name`) = $old_lower_hex AND `Premium` <> 0 AND (LOWER(`UUID`) = $simple_hex OR LOWER(`UUID`) = $dashed_hex) FOR UPDATE; ")
+        sql.push("SELECT COUNT(*) INTO @f_new_cnt FROM $fl WHERE LOWER(`Name`) = $lower_hex FOR UPDATE; ")
+        sql.push("SELECT COUNT(*) INTO @f_other_uuid FROM $fl WHERE (LOWER(`UUID`) = $simple_hex OR LOWER(`UUID`) = $dashed_hex) AND LOWER(`Name`) <> $old_lower_hex FOR UPDATE; ")
+        if modes.use_authme {
+            let .Some(am) = login_store_sql_ident(policy.authme_table) else { return .None }
+            sql.push("SELECT COUNT(*) INTO @a_old_cnt FROM $am WHERE `username` = $old_lower_hex FOR UPDATE; ")
+            sql.push("SELECT COUNT(*) INTO @a_new_cnt FROM $am WHERE `username` = $lower_hex FOR UPDATE; ")
+            sql.push("SET @ok := IF(@f_old_ok = 1 AND @f_new_cnt = 0 AND @f_other_uuid = 0 AND @a_new_cnt = 0 AND (@a_old_cnt = 1 OR $has_hash = 1), 1, 0); ")
+        } else {
+            sql.push("SET @ok := IF(@f_old_ok = 1 AND @f_new_cnt = 0 AND @f_other_uuid = 0, 1, 0); ")
+        }
+        sql.push("UPDATE $fl SET `Name` = $name_hex, `UUID` = $simple_hex, `LastIp` = $ip_hex, `LastLogin` = CURRENT_TIMESTAMP WHERE @ok = 1 AND LOWER(`Name`) = $old_lower_hex AND `Premium` <> 0 AND (LOWER(`UUID`) = $simple_hex OR LOWER(`UUID`) = $dashed_hex); ")
+        if modes.use_authme {
+            let .Some(am) = login_store_sql_ident(policy.authme_table) else { return .None }
+            sql.push("UPDATE $am SET `username` = $lower_hex, `realname` = $name_hex, `ip` = $ip_hex, `lastlogin` = ")
+            std.text.push_i64(mut sql, now)
+            sql.push(", `isLogged` = 1, `hasSession` = 1 WHERE @ok = 1 AND @a_old_cnt = 1 AND `username` = $old_lower_hex; ")
+            sql.push("INSERT INTO $am (`username`, `realname`, `password`, `ip`, `lastlogin`, `x`, `y`, `z`, `world`, `regdate`, `regip`, `isLogged`, `hasSession`) SELECT $lower_hex, $name_hex, $hash_hex, $ip_hex, ")
+            std.text.push_i64(mut sql, now)
+            sql.push(", 0, 0, 0, 'world', ")
+            std.text.push_i64(mut sql, now)
+            sql.push(", $ip_hex, 1, 1 FROM DUAL WHERE @ok = 1 AND @a_old_cnt = 0; ")
+        }
+        sql.push("COMMIT; SELECT @ok")
+        return .Some(sql)
+    }
+
+    let sql = "START TRANSACTION; SET @ok := 0; SET @f_other_uuid := 0; SET @f_name_cnt := 0; SET @f_name_prem := 0; SET @f_name_id_ok := 0; SET @a_cnt := 0; "
+    sql.push("SELECT COUNT(*) INTO @f_other_uuid FROM $fl WHERE (LOWER(`UUID`) = $simple_hex OR LOWER(`UUID`) = $dashed_hex) AND LOWER(`Name`) <> $lower_hex FOR UPDATE; ")
+    sql.push("SELECT COUNT(*), COALESCE(SUM(CASE WHEN `Premium` <> 0 THEN 1 ELSE 0 END), 0), COALESCE(SUM(CASE WHEN `Premium` <> 0 AND (`UUID` IS NULL OR `UUID` = '' OR LOWER(`UUID`) = $simple_hex OR LOWER(`UUID`) = $dashed_hex) THEN 1 ELSE 0 END), 0) INTO @f_name_cnt, @f_name_prem, @f_name_id_ok FROM $fl WHERE LOWER(`Name`) = $lower_hex FOR UPDATE; ")
+    if modes.use_authme {
+        let .Some(am) = login_store_sql_ident(policy.authme_table) else { return .None }
+        sql.push("SELECT COUNT(*) INTO @a_cnt FROM $am WHERE `username` = $lower_hex FOR UPDATE; ")
+        sql.push("SET @can_existing := IF(@f_other_uuid = 0 AND @f_name_cnt = 1 AND @f_name_prem = 1 AND @f_name_id_ok = 1, 1, 0); ")
+        sql.push("SET @can_new := IF(@f_other_uuid = 0 AND @f_name_cnt = 0 AND @a_cnt = 0 AND $has_hash = 1, 1, 0); ")
+        sql.push("SET @ok := IF(@can_existing = 1 AND (@a_cnt > 0 OR $has_hash = 1), 1, IF(@can_new = 1, 1, 0)); ")
+    } else {
+        sql.push("SET @can_existing := IF(@f_other_uuid = 0 AND @f_name_cnt = 1 AND @f_name_prem = 1 AND @f_name_id_ok = 1, 1, 0); ")
+        sql.push("SET @can_new := IF(@f_other_uuid = 0 AND @f_name_cnt = 0, 1, 0); ")
+        sql.push("SET @ok := IF(@can_existing = 1 OR @can_new = 1, 1, 0); ")
+    }
+    sql.push("UPDATE $fl SET `UUID` = $simple_hex, `Name` = $name_hex, `LastIp` = $ip_hex, `LastLogin` = CURRENT_TIMESTAMP WHERE @ok = 1 AND @can_existing = 1 AND LOWER(`Name`) = $lower_hex AND `Premium` <> 0; ")
+    sql.push("INSERT INTO $fl (`UUID`, `Name`, `Premium`, `LastIp`, `Floodgate`) SELECT $simple_hex, $name_hex, 1, $ip_hex, 0 FROM DUAL WHERE @ok = 1 AND @can_new = 1; ")
+    if modes.use_authme {
+        let .Some(am) = login_store_sql_ident(policy.authme_table) else { return .None }
+        sql.push("UPDATE $am SET `realname` = $name_hex, `ip` = $ip_hex, `lastlogin` = ")
+        std.text.push_i64(mut sql, now)
+        sql.push(", `isLogged` = 1, `hasSession` = 1 WHERE @ok = 1 AND @a_cnt > 0 AND `username` = $lower_hex; ")
+        sql.push("INSERT INTO $am (`username`, `realname`, `password`, `ip`, `lastlogin`, `x`, `y`, `z`, `world`, `regdate`, `regip`, `isLogged`, `hasSession`) SELECT $lower_hex, $name_hex, $hash_hex, $ip_hex, ")
+        std.text.push_i64(mut sql, now)
+        sql.push(", 0, 0, 0, 'world', ")
+        std.text.push_i64(mut sql, now)
+        sql.push(", $ip_hex, 1, 1 FROM DUAL WHERE @ok = 1 AND @a_cnt = 0; ")
+    }
+    sql.push("COMMIT; SELECT @ok")
+    .Some(sql)
+}
+
+/// Looks up an account by player name across AuthMe and FastLogin tables.
+/// Returns `.None` on database/config error, or `.Some(LoginAccount.empty())` when absent.
+pub fn login_lookup(policy: LoginPolicy, name: str) -> Option<LoginAccount> needs { xb_ossl.Ossl } {
+    if !login_store_valid_dsn(policy.database) {
+        return .None
+    }
+    let .Some(sql) = login_store_build_lookup_sql(policy, name) else {
+        return .Some(LoginAccount.empty())
+    }
+    let .Some(res) = login_store_exec(policy.database, sql) else {
+        return .None
+    }
+    login_store_decode_account(res)
+}
+
+/// Looks up a premium account by verified Mojang UUID (32-char hex or 36-char dashed).
+/// Returns `.None` on database/config error, or `.Some(LoginAccount.empty())` when absent.
+pub fn login_by_uuid(policy: LoginPolicy, id: str) -> Option<LoginAccount> needs { xb_ossl.Ossl } {
+    if !login_store_valid_dsn(policy.database) {
+        return .None
+    }
+    let modes = login_store_schema_tables(policy.schema)
+    if !modes.valid {
+        return .None
+    }
+    if !modes.use_fastlogin {
+        return .Some(LoginAccount.empty())
+    }
+    let .Some(expected_id) = login_store_normalize_uuid(id) else {
+        return .Some(LoginAccount.empty())
+    }
+    let .Some(fl_sql) = login_store_build_uuid_sql(policy, expected_id.clone()) else {
+        return .None
+    }
+    let .Some(fl_res) = login_store_exec(policy.database, fl_sql) else {
+        return .None
+    }
+    let .Some(fl_acc) = login_store_decode_uuid_result(fl_res, expected_id) else {
+        return .None
+    }
+    if fl_acc.name.len() == 0u64 {
+        return .Some(LoginAccount.empty())
+    }
+    if !modes.use_authme {
+        return .Some(fl_acc)
+    }
+
+    // Second indexed lookup avoids cross-table collation errors (e.g. unicode_ci vs general_ci).
+    let .Some(am_sql) = login_store_build_authme_only_sql(policy, fl_acc.name.clone()) else {
+        return .None
+    }
+    let .Some(am_res) = login_store_exec(policy.database, am_sql) else {
+        return .None
+    }
+    login_store_decode_uuid_account(move fl_acc, am_res)
+}
+
+/// Atomically registers a new cracked account in AuthMe (and FastLogin `Premium = 0`).
+pub fn login_register(policy: LoginPolicy, name: str, ip: str, hash: str, now: i64) -> bool needs { xb_ossl.Ossl } {
+    if !login_store_valid_dsn(policy.database) {
+        return false
+    }
+    let .Some(sql) = login_store_build_register_sql(policy, name, ip, hash, now) else {
+        return false
+    }
+    let .Some(res) = login_store_exec(policy.database, sql) else {
+        return false
+    }
+    login_store_result_ok(res)
+}
+
+/// Atomically updates login IP/timestamp/session only when hash matches and no premium conflict exists.
+pub fn login_touch(policy: LoginPolicy, name: str, ip: str, expected_hash: str, now: i64) -> bool needs { xb_ossl.Ossl } {
+    if !login_store_valid_dsn(policy.database) {
+        return false
+    }
+    let .Some(sql) = login_store_build_touch_sql(policy, name, ip, expected_hash, now) else {
+        return false
+    }
+    let .Some(res) = login_store_exec(policy.database, sql) else {
+        return false
+    }
+    login_store_result_ok(res)
+}
+
+pub fn login_store_build_end_sql(policy: LoginPolicy, name: str, ip: str, logout: bool) -> Option<str> {
+    if !login_store_valid_name(name) || !login_store_valid_ip(ip) || ip.len() == 0u64 {
+        return .None
+    }
+    let modes = login_store_schema_tables(policy.schema)
+    if !modes.valid || !modes.use_authme {
+        return .None
+    }
+    let .Some(am) = login_store_sql_ident(policy.authme_table) else { return .None }
+    let lower_hex = login_store_sql_hex_str(login_store_ascii_lower(name))
+    let ip_hex = login_store_sql_hex_str(ip)
+
+    let sql = "START TRANSACTION; SET @ok := 0; SET @a_ok := 0; "
+    sql.push("SELECT COUNT(*) INTO @a_ok FROM $am WHERE `username` = $lower_hex AND `ip` = $ip_hex FOR UPDATE; ")
+    sql.push("SET @ok := IF(@a_ok = 1, 1, 0); ")
+    if logout {
+        sql.push("UPDATE $am SET `isLogged` = 0, `hasSession` = 0 WHERE @ok = 1 AND `username` = $lower_hex AND `ip` = $ip_hex; ")
+    } else {
+        sql.push("UPDATE $am SET `isLogged` = 0 WHERE @ok = 1 AND `username` = $lower_hex AND `ip` = $ip_hex; ")
+    }
+    sql.push("COMMIT; SELECT @ok")
+    .Some(sql)
+}
+
+/// Atomically ends a login session for the matching `(username, ip)` AuthMe row.
+/// When `logout` is true, clears both `isLogged` and `hasSession`; otherwise clears `isLogged` only.
+pub fn login_end(policy: LoginPolicy, name: str, ip: str, logout: bool) -> bool needs { xb_ossl.Ossl } {
+    if !login_store_valid_dsn(policy.database) {
+        return false
+    }
+    let .Some(sql) = login_store_build_end_sql(policy, name, ip, logout) else {
+        return false
+    }
+    let .Some(res) = login_store_exec(policy.database, sql) else {
+        return false
+    }
+    login_store_result_ok(res)
+}
+
+pub fn login_store_build_upgrade_sql(policy: LoginPolicy, name: str, id: str, ip: str, expected_hash: str, now: i64) -> Option<str> {
+    if !login_store_valid_name(name) || !login_store_valid_ip(ip) || ip.len() == 0u64 || !login_store_valid_hash(expected_hash) || expected_hash.len() == 0u64 {
+        return .None
+    }
+    let modes = login_store_schema_tables(policy.schema)
+    if !modes.valid || !modes.use_authme || !modes.use_fastlogin {
+        return .None
+    }
+    let .Some(am) = login_store_sql_ident(policy.authme_table) else { return .None }
+    let .Some(fl) = login_store_sql_ident(policy.fastlogin_table) else { return .None }
+    let .Some(simple) = login_store_normalize_uuid(id) else { return .None }
+    let .Some(dashed) = login_store_uuid_dashed(simple) else { return .None }
+
+    let name_hex = login_store_sql_hex_str(name)
+    let lower_hex = login_store_sql_hex_str(login_store_ascii_lower(name))
+    let simple_hex = login_store_sql_hex_str(simple)
+    let dashed_hex = login_store_sql_hex_str(dashed)
+    let ip_hex = login_store_sql_hex_str(ip)
+    let hash_bin = login_store_sql_hex_bin(expected_hash)
+
+    let sql = "START TRANSACTION; SET @ok := 0; SET @a_total := 0; SET @a_ok := 0; SET @f_other_uuid := 0; SET @f_name_cnt := 0; SET @f_name_cracked_ok := 0; "
+    sql.push("SELECT COUNT(*) INTO @a_total FROM $am WHERE `username` = $lower_hex FOR UPDATE; ")
+    sql.push("SELECT COUNT(*) INTO @a_ok FROM $am WHERE `username` = $lower_hex AND CAST(`password` AS BINARY) = $hash_bin FOR UPDATE; ")
+    sql.push("SELECT COUNT(*) INTO @f_other_uuid FROM $fl WHERE (LOWER(`UUID`) = $simple_hex OR LOWER(`UUID`) = $dashed_hex) AND LOWER(`Name`) <> $lower_hex FOR UPDATE; ")
+    sql.push("SELECT COUNT(*), COALESCE(SUM(CASE WHEN `Premium` = 0 AND (`UUID` IS NULL OR `UUID` = '') THEN 1 ELSE 0 END), 0) INTO @f_name_cnt, @f_name_cracked_ok FROM $fl WHERE LOWER(`Name`) = $lower_hex FOR UPDATE; ")
+    sql.push("SET @ok := IF(@a_total = 1 AND @a_ok = 1 AND @f_other_uuid = 0 AND (@f_name_cnt = 0 OR (@f_name_cnt = 1 AND @f_name_cracked_ok = 1)), 1, 0); ")
+    sql.push("UPDATE $fl SET `UUID` = $simple_hex, `Name` = $name_hex, `Premium` = 1, `LastIp` = $ip_hex, `LastLogin` = CURRENT_TIMESTAMP WHERE @ok = 1 AND @f_name_cnt = 1 AND LOWER(`Name`) = $lower_hex AND `Premium` = 0 AND (`UUID` IS NULL OR `UUID` = ''); ")
+    sql.push("INSERT INTO $fl (`UUID`, `Name`, `Premium`, `LastIp`, `Floodgate`) SELECT $simple_hex, $name_hex, 1, $ip_hex, 0 FROM DUAL WHERE @ok = 1 AND @f_name_cnt = 0; ")
+    sql.push("UPDATE $am SET `realname` = $name_hex, `ip` = $ip_hex, `lastlogin` = ")
+    std.text.push_i64(mut sql, now)
+    sql.push(", `isLogged` = 1, `hasSession` = 0 WHERE @ok = 1 AND `username` = $lower_hex AND CAST(`password` AS BINARY) = $hash_bin; ")
+    sql.push("COMMIT; SELECT @ok")
+    .Some(sql)
+}
+
+/// Atomically upgrades an authenticated non-premium AuthMe account to FastLogin premium
+/// using a verified Mojang UUID. Preserves AuthMe password hash and TOTP secret, clears
+/// any stale `hasSession`, and refuses collisions or mismatched hashes.
+pub fn login_upgrade(policy: LoginPolicy, name: str, id: str, ip: str, expected_hash: str, now: i64) -> bool needs { xb_ossl.Ossl } {
+    if !login_store_valid_dsn(policy.database) {
+        return false
+    }
+    let .Some(sql) = login_store_build_upgrade_sql(policy, name, id, ip, expected_hash, now) else {
+        return false
+    }
+    let .Some(res) = login_store_exec(policy.database, sql) else {
+        return false
+    }
+    login_store_result_ok(res)
+}
+
+/// Atomically creates, refreshes, or renames a verified Mojang premium account.
+/// Never converts an existing password/cracked account implicitly.
+pub fn login_premium(policy: LoginPolicy, name: str, id: str, old_name: str, ip: str, new_hash: str, now: i64) -> bool needs { xb_ossl.Ossl } {
+    if !login_store_valid_dsn(policy.database) {
+        return false
+    }
+    let .Some(sql) = login_store_build_premium_sql(policy, name, id, old_name, ip, new_hash, now) else {
+        return false
+    }
+    let .Some(res) = login_store_exec(policy.database, sql) else {
+        return false
+    }
+    login_store_result_ok(res)
+}
+
+/// Builds an atomic AuthMe-only password change guarded by exact account count
+/// and byte-exact comparison against the current password hash.  Only the
+/// password hash and persisted remember-me flag (`hasSession`) are changed.
+pub fn login_store_build_change_password_sql(policy: LoginPolicy, name: str, expected_hash: str, new_hash: str) -> Option<str> {
+    if !login_store_valid_name(name) || !login_store_valid_hash(expected_hash) || expected_hash.len() == 0u64 || !login_store_valid_hash(new_hash) || new_hash.len() == 0u64 {
+        return .None
+    }
+    let modes = login_store_schema_tables(policy.schema)
+    if !modes.valid || !modes.use_authme {
+        return .None
+    }
+    let .Some(am) = login_store_sql_ident(policy.authme_table) else { return .None }
+    let lower_hex = login_store_sql_hex_str(login_store_ascii_lower(name))
+    let old_bin = login_store_sql_hex_bin(expected_hash)
+    let new_hex = login_store_sql_hex_str(new_hash)
+
+    let sql = "START TRANSACTION; SET @ok := 0; SET @a_cnt := 0; SET @a_ok := 0; "
+    sql.push("SELECT COUNT(*) INTO @a_cnt FROM $am WHERE `username` = $lower_hex FOR UPDATE; ")
+    sql.push("SELECT COUNT(*) INTO @a_ok FROM $am WHERE `username` = $lower_hex AND CAST(`password` AS BINARY) = $old_bin FOR UPDATE; ")
+    sql.push("SET @ok := IF(@a_cnt = 1 AND @a_ok = 1, 1, 0); ")
+    sql.push("UPDATE $am SET `password` = $new_hex, `hasSession` = 0 WHERE @ok = 1 AND `username` = $lower_hex AND CAST(`password` AS BINARY) = $old_bin; ")
+    sql.push("SET @ok := IF(@ok = 1 AND ROW_COUNT() = 1, 1, 0); ")
+    sql.push("COMMIT; SELECT @ok")
+    .Some(sql)
+}
+
+/// Atomically changes a self-owned AuthMe password when the stored hash still
+/// matches `expected_hash` byte-for-byte and exactly one account row is updated.
+/// Clears persisted remember-me state; never alters other account fields.
+pub fn login_change_password(policy: LoginPolicy, name: str, expected_hash: str, new_hash: str) -> bool needs { xb_ossl.Ossl } {
+    if !login_store_valid_dsn(policy.database) {
+        return false
+    }
+    let .Some(sql) = login_store_build_change_password_sql(policy, name, expected_hash, new_hash) else {
+        return false
+    }
+    let .Some(res) = login_store_exec(policy.database, sql) else {
+        return false
+    }
+    login_store_result_ok(res)
+}

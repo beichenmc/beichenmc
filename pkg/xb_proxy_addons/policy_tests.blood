@@ -1,0 +1,475 @@
+/// Policy tests reconciling Blood proxy addons with the Rust proxy reference
+/// (disabled fail-closed permissions, role capabilities, moderation timing and
+/// matching semantics, skin cache case/expiry, and anti-bot windows/whitelists).
+namespace xb_proxy_addons
+
+test "permissions disabled fails closed for every check" {
+    let disabled = PermissionStore.new(false, "default")
+    assert !disabled.has_permission("Carol", "anything")
+    assert !disabled.has_permission("Carol", "beichen.proxy.server")
+    assert disabled.check_permission("Carol", "beichen.proxy.admin") is .None
+    assert !disabled.has_command_permission("Carol", "server")
+    assert !disabled.has_command_permission("Carol", "hub")
+    assert !disabled.has_command_permission("Carol", "tempban")
+    assert !disabled.has_notify_permission("Carol", "ab.notify.tempban")
+
+    let disabled_json = PermissionStore.from_json(false, "{\"groups\":{\"admin\":[\"*\"]},\"users\":{\"Alice\":[\"group.admin\"]}}")
+    assert !disabled_json.has_permission("Alice", "beichen.proxy.admin")
+    assert !disabled_json.has_command_permission("Alice", "ban")
+}
+
+test "permissions role capabilities, negation, weights, and console-only stop" {
+    let json = "{\"default_group\":\"default\",\"groups\":{\"default\":[\"beichen.proxy.server\",\"beichen.proxy.hub\",\"beichen.proxy.glist\",\"beichen.proxy.skin\"],\"admin\":[\"*\"],\"trial\":[\"weight.10\",\"-ab.ban.perma\",\"beichen.proxy.find\"],\"senior\":[\"weight.50\",\"ab.ban.perma\",\"group.trial\"],\"eq_a\":[\"weight.20\",\"-ab.kick.use\"],\"eq_b\":[\"weight.20\",\"ab.kick.use\"],\"abmod\":[\"ab.ban.*\",\"-ab.ban.perma\",\"beichen.bans.tempban\"]},\"users\":{\"Weighted\":[\"group.trial\",\"group.senior\"],\"Tie\":[\"group.eq_a\",\"group.eq_b\"],\"AbMod\":[\"group.abmod\"],\"DeniedPlayer\":[\"-beichen.proxy.server\"],\"RootAdmin\":[\"group:admin\"]}}"
+    let s = PermissionStore.from_json(true, json)
+
+    assert s.has_command_permission("Regular", "server")
+    assert s.has_command_permission("Regular", "hub")
+    assert s.has_command_permission("Regular", "glist")
+    assert s.has_command_permission("Regular", "skin")
+    assert !s.has_command_permission("Regular", "help")
+    assert !s.has_command_permission("Regular", "send")
+    assert !s.has_command_permission("Regular", "ban")
+    assert !s.has_command_permission("Regular", "stop")
+
+    assert !s.has_command_permission("RootAdmin", "stop")
+    assert !s.has_command_permission("RootAdmin", "end")
+    assert !s.has_command_permission("RootAdmin", "shutdown")
+    assert !s.has_command_permission("RootAdmin", "beichen:stop")
+    assert s.has_command_permission("RootAdmin", "advancedban:ban")
+
+    assert !s.has_command_permission("DeniedPlayer", "server")
+    assert s.has_command_permission("Weighted", "ban")
+    assert s.has_command_permission("Weighted", "find")
+    let wgroups = s.user_groups("Weighted")
+    assert wgroups.len() > 0u64 && wgroups[0u64] == "senior"
+
+    assert !s.has_permission("Tie", "ab.kick.use")
+    assert !s.has_command_permission("AbMod", "ban")
+    assert s.has_command_permission("AbMod", "tempban")
+
+    let broken = PermissionStore.from_json(true, "{\"users\":{\"Alice\":[\"*\"]},")
+    assert !broken.has_permission("Alice", "beichen.proxy.admin")
+    assert !broken.has_command_permission("Regular", "server")
+    assert !broken.has_command_permission("Regular", "hub")
+}
+
+test "permissions distinguish no config, default fallback, and explicit hub-only overrides" {
+    let missing = PermissionStore.from_json(true, "")
+    assert missing.check_permission("Regular", "beichen.proxy.server") is .None
+    assert !missing.has_command_permission("Regular", "server")
+    assert !missing.has_command_permission("Regular", "hub")
+    assert !missing.has_command_permission("Regular", "glist")
+    assert !missing.has_command_permission("Regular", "skin")
+    assert !missing.has_command_permission("Regular", "ban")
+
+    let ws = PermissionStore.from_json(true, "   \n\t  ")
+    assert !ws.has_command_permission("Regular", "server")
+    assert !ws.has_command_permission("Regular", "hub")
+
+    let empty_obj = PermissionStore.from_json(true, "{}")
+    assert !empty_obj.has_command_permission("Regular", "server")
+    assert !empty_obj.has_command_permission("Regular", "hub")
+
+    let defaults = PermissionStore.new(true, "default")
+    assert defaults.has_command_permission("Regular", "server")
+    assert defaults.has_command_permission("Regular", "hub")
+    assert defaults.has_command_permission("Regular", "lobby")
+    assert defaults.has_command_permission("Regular", "glist")
+    assert defaults.has_command_permission("Regular", "list")
+    assert defaults.has_command_permission("Regular", "skin")
+    assert !defaults.has_command_permission("Regular", "help")
+    assert !defaults.has_command_permission("Regular", "send")
+    assert !defaults.has_command_permission("Regular", "ban")
+    let staff_try: Vec<str> = Vec.with_capacity(1u64)
+    staff_try.push("group:staff")
+    defaults.add_user("StaffTry", staff_try)
+    assert !defaults.has_command_permission("StaffTry", "tempban")
+    let admin_try: Vec<str> = Vec.with_capacity(1u64)
+    admin_try.push("group:admin")
+    defaults.add_user("AdminTry", admin_try)
+    assert defaults.has_command_permission("AdminTry", "ban")
+    assert !defaults.has_command_permission("AdminTry", "stop")
+
+    let hub_default = PermissionStore.from_json(true, "{\"default_group\":\"default\",\"groups\":{\"default\":[\"beichen.proxy.hub\"]},\"users\":{\"AdminTry\":[\"group:admin\"]}}")
+    assert hub_default.has_command_permission("Regular", "hub")
+    assert hub_default.has_command_permission("Regular", "lobby")
+    assert !hub_default.has_command_permission("Regular", "server")
+    assert !hub_default.has_command_permission("Regular", "glist")
+    assert !hub_default.has_command_permission("Regular", "list")
+    assert !hub_default.has_command_permission("Regular", "skin")
+    assert !hub_default.has_command_permission("Regular", "help")
+    assert !hub_default.has_command_permission("AdminTry", "ban")
+
+    let hub_group = PermissionStore.from_json(true, "{\"default_group\":\"default\",\"groups\":{\"hubonly\":[\"beichen.proxy.hub\"]},\"users\":{\"HubUser\":[\"group:hubonly\"]}}")
+    assert hub_group.has_command_permission("HubUser", "hub")
+    assert hub_group.has_command_permission("HubUser", "lobby")
+    assert !hub_group.has_command_permission("HubUser", "server")
+    assert !hub_group.has_command_permission("Other", "hub")
+    assert !hub_group.has_command_permission("Other", "server")
+
+    let hub_user_only = PermissionStore.from_json(true, "{\"users\":{\"HubUser\":[\"beichen.proxy.hub\"]}}")
+    assert hub_user_only.has_command_permission("HubUser", "hub")
+    assert hub_user_only.has_command_permission("HubUser", "lobby")
+    assert !hub_user_only.has_command_permission("HubUser", "server")
+    assert !hub_user_only.has_command_permission("Other", "hub")
+    assert !hub_user_only.has_command_permission("Other", "server")
+
+    let hub_empty_groups = PermissionStore.from_json(true, "{\"groups\":{},\"users\":{\"HubUser\":[\"beichen.proxy.hub\"]}}")
+    assert hub_empty_groups.has_command_permission("HubUser", "hub")
+    assert !hub_empty_groups.has_command_permission("HubUser", "server")
+
+    let hub_disabled = PermissionStore.from_json(false, "{\"default_group\":\"default\",\"groups\":{\"default\":[\"beichen.proxy.hub\"]}}")
+    assert !hub_disabled.has_command_permission("Regular", "hub")
+    assert !hub_disabled.has_command_permission("Regular", "server")
+}
+
+test "permissions dot-boundary wildcards reject prefix collisions" {
+    let s = PermissionStore.new(true, "default")
+    let perms: Vec<str> = Vec.with_capacity(2u64)
+    perms.push("ab.ban*")
+    perms.push("beichen.mod.*")
+    s.add_user("Tester", perms)
+    assert !s.has_permission("Tester", "ab.banlist")
+    assert !s.has_permission("Tester", "beichen.mod")
+    assert s.has_permission("Tester", "beichen.mod.kick")
+}
+
+test "skins json normalizes key case and expires positive and negative cache entries" {
+    let json = "{\"Notch\":{\"value\":\"val_notch\",\"signature\":\"sig_notch\"},\"TempSkin\":{\"value\":\"val_tmp\",\"signature\":\"sig_tmp\",\"expires_ms\":5000}}"
+    let svc = SkinService.from_json(true, json)
+    assert svc.cached("notch") is .Some(_)
+    assert svc.cached("NOTCH") is .Some(_)
+    assert svc.cached("  Notch  ") is .Some(_)
+    assert svc.cached_at("tempskin", 4999u64) is .Some(_)
+    assert svc.cached_at("TempSkin", 5000u64) is .None
+
+    svc.cache_ttl_secs = 60u64
+    svc.negative_cache_ttl_secs = 10u64
+    svc.put_cached_at("MixedCase", SkinTexture { value: "v", signature: "s" }, 1000u64)
+    assert svc.cached_at("mixedcase", 61_000u64) is .Some(_)
+    assert svc.cached_at("mixedcase", 61_001u64) is .None
+
+    svc.put_negative_at("NoSuchUser", 0u64)
+    assert svc.is_negatively_cached_at("nosuchuser", 10_000u64)
+    assert !svc.is_negatively_cached_at("nosuchuser", 10_001u64)
+
+    assert is_valid_skin_name("Notch_123")
+    assert !is_valid_skin_name("../admin")
+    assert !is_valid_skin_name("Notch?x=1")
+    assert !is_valid_skin_name("TooLongSkinName17")
+    assert parse_profile_textures(std.bytes.of_str("{\"properties\":[{\"name\":\"other\",\"value\":\"bad\",\"signature\":\"bad\"},{\"name\":\"textures\",\"value\":\"good\",\"signature\":\"gsig\"}]}").view_of()) is .Some(SkinTexture { value: "good", signature: "gsig" })
+}
+
+test "moderation duration units, temp expiry, namespace mute match, and IP/CIDR semantics" {
+    assert parse_duration_ms("1mo") is .Some(2_592_000_000i64)
+    assert parse_duration_ms("1y") is .Some(31_536_000_000i64)
+    assert parse_duration_ms("1d12h30m") is .Some(131_400_000i64)
+    assert parse_duration_ms("2mins") is .Some(120_000i64)
+    assert parse_duration_ms("0s") is .None
+
+    assert canonical_command_name("/advancedban:banip") == "ipban"
+    assert canonical_command_name("beichen:baninfo") == "check"
+    assert canonical_command_name("change-reason") == "changereason"
+
+    let mutes = default_mute_commands()
+    assert is_command_blocked_when_muted("/minecraft:me hello", mutes)
+    assert is_command_blocked_when_muted("/essentials:msg Bob hi", mutes)
+    assert is_command_blocked_when_muted("/p msg Bob hi", mutes)
+    assert !is_command_blocked_when_muted("/server lobby", mutes)
+
+    assert looks_like_ip("198.51.100.7")
+    assert looks_like_ip("::ffff:198.51.100.7")
+    assert looks_like_ip("2001:db8::1")
+    assert !looks_like_ip("foo:bar")
+    assert !looks_like_ip("198.51.100.0/24")
+    assert looks_like_ip_or_cidr("198.51.100.0/24")
+
+    let s = ModerationStore.new(true)
+    let now = 1_700_000_000_000i64
+    let _ = s.ipban("198.51.100.0/24", "", now, "Staff1", "subnet")
+    assert s.check_ban("Any", "198.51.100.42", now + 1000i64) is .Some(_)
+    assert s.check_ban("Any", "::ffff:198.51.100.42", now + 1000i64) is .Some(_)
+    assert s.check_ban("Any", "198.51.101.42", now + 1000i64) is .None
+    assert s.unban("::ffff:198.51.100.0/120", "Staff2", now + 2000i64)
+    assert s.check_ban("Any", "198.51.100.42", now + 3000i64) is .None
+
+    let _ = s.tempipban("2001:0db8::1", "", "Staff1", 60_000i64, "temp6", now)
+    assert s.check_ban("Any", "2001:db8::1", now + 59_999i64) is .Some(_)
+    assert s.check_ban("Any", "2001:db8::1", now + 60_000i64) is .None
+
+    let zero_exp = "{\"version\":1,\"next_id\":2,\"records\":[{\"id\":1,\"kind\":\"tempban\",\"target\":\"Ghost\",\"target_key\":\"ghost\",\"ip\":\"\",\"actor\":\"Staff\",\"reason\":\"old\",\"created_ms\":100,\"expires_ms\":0,\"active\":true,\"revoked_by\":\"\",\"revoked_ms\":0}]}"
+    let loaded = ModerationStore.from_json(true, zero_exp)
+    assert loaded.check_ban("Ghost", "", 200i64) is .None
+}
+
+test "antibot windows, canonical IPv6/mapped matching, login cooldown, and whitelist policy" {
+    let allow: Vec<str> = Vec.with_capacity(3u64)
+    allow.push("198.51.100.0/24")
+    allow.push("2001:db8:abcd::/48")
+    allow.push("::ffff:203.0.113.0/120")
+    assert !ip_in_list("10.0.0.1", [])
+    assert !ip_in_list("not-an-ip", ["*"])
+    assert ip_in_list("::ffff:198.51.100.60", allow)
+    assert ip_in_list("203.0.113.9", allow)
+    assert ip_in_list("2001:0db8:abcd::1", allow)
+    assert !ip_in_list("198.51.100.60", ["2001:db8:abcd::/48"])
+    assert ip_in_list("2001:db8::1", ["*"])
+    assert !ip_matches_cidr_or_exact("198.51.100.60", "*")
+
+    let cfg = AntiBotConfig.new()
+    cfg.max_per_ip = 2u64
+    cfg.connections_per_ip_per_minute = 3u64
+    cfg.ping_before_join = true
+    cfg.ping_ttl_secs = 60u64
+    cfg.blocked_ips = ["198.51.100.0/24"]
+    let fw = AntiBotFirewall.new(cfg)
+
+    assert fw.try_accept("::ffff:198.51.100.99", 1000u64) is .Some(RejectReason.BlockedIp)
+    assert fw.check_login_allowed("10.0.0.1", 0u64) is .Some(RejectReason.PingRequired)
+    fw.record_status_ping("::ffff:10.0.0.1", 0u64)
+    assert fw.check_login_allowed("10.0.0.1", 60_000u64) is .None
+    assert fw.check_login_allowed("10.0.0.1", 60_001u64) is .Some(RejectReason.PingRequired)
+
+    assert fw.try_accept("10.0.0.1", 1000u64) is .None
+    assert fw.try_accept("::ffff:10.0.0.1", 1001u64) is .None
+    assert fw.try_accept("10.0.0.1", 1002u64) is .Some(RejectReason.PerIpConcurrentCap)
+    fw.release("::ffff:10.0.0.1")
+    fw.release("10.0.0.1")
+    assert fw.try_accept("10.0.0.1", 1003u64) is .Some(RejectReason.RateLimited)
+    assert fw.try_accept("10.0.0.1", 61_001u64) is .None
+
+    let disabled_cfg = AntiBotConfig.disabled()
+    let dfw = AntiBotFirewall.new(disabled_cfg)
+    assert dfw.check_login_ratelimit("10.0.0.1", 2000u64, 3000u64) is .None
+    assert dfw.check_login_ratelimit("::ffff:10.0.0.1", 4000u64, 3000u64) is .Some(RejectReason.LoginCooldown)
+    assert dfw.rejected_total() == 1u64
+
+    let lim = SlidingRateLimiter.new(2u64)
+    assert lim.allow_at(1000u64)
+    assert lim.allow_at(1100u64)
+    assert !lim.allow_at(1200u64)
+    assert !lim.allow_at(1999u64)
+    assert lim.allow_at(2001u64)
+
+    let defaults = AntiBotConfig.new()
+    assert defaults.enabled
+    assert defaults.max_per_ip == 16u64
+    assert defaults.max_global == 2000u64
+    assert defaults.connections_per_ip_per_minute == 60u64
+    assert !defaults.ping_before_join
+    assert defaults.ping_ttl_secs == 300u64
+    assert defaults.blocked_ips.is_empty()
+
+    let gcfg = AntiBotConfig.new()
+    gcfg.max_global = 1u64
+    gcfg.max_per_ip = 1u64
+    gcfg.connections_per_ip_per_minute = 10u64
+    let gfw = AntiBotFirewall.new(gcfg)
+    assert gfw.try_accept("10.0.0.1", 1000u64) is .None
+    assert gfw.try_accept("10.0.0.1", 1001u64) is .Some(RejectReason.GlobalCap)
+    assert gfw.active_connections() == 1u64
+    assert gfw.rejected_total() == 1u64
+
+    let bypass_cfg = AntiBotConfig.disabled()
+    bypass_cfg.max_global = 1u64
+    bypass_cfg.max_per_ip = 1u64
+    bypass_cfg.blocked_ips = ["198.51.100.0/24"]
+    let bfw = AntiBotFirewall.new(bypass_cfg)
+    assert bfw.try_accept("198.51.100.7", 1000u64) is .None
+    assert bfw.try_accept("198.51.100.7", 1001u64) is .None
+    assert bfw.active_connections() == 2u64
+
+    assert dfw.check_login_ratelimit("10.0.0.1", 4999u64, 3000u64) is .Some(RejectReason.LoginCooldown)
+    assert dfw.check_login_ratelimit("10.0.0.1", 5000u64, 3000u64) is .None
+    assert dfw.check_login_ratelimit("10.0.0.1", 5001u64, 0u64) is .None
+
+    let unlim = SlidingRateLimiter.new(0u64)
+    for i in 0..10u64 {
+        assert unlim.allow_at(1000u64 + i)
+    }
+}
+
+test "permissions unset vs disabled tristate, identity guard, and parent revocation" {
+    let json = "{\"default_group\":\"default\",\"groups\":{\"default\":[\"beichen.proxy.server\",\"beichen.proxy.hub\",\"beichen.proxy.glist\",\"beichen.proxy.skin\"],\"staff\":[\"beichen.bans.tempban\"],\"admin\":[\"*\"],\"eq_a\":[\"weight.20\",\"-ab.kick.use\",\"perm.tie_a\",\"-perm.tie_b\"],\"eq_b\":[\"weight.20\",\"ab.kick.use\",\"-perm.tie_a\",\"perm.tie_b\"],\"vip\":[\"weight.30\",\"beichen.proxy.send\"]},\"users\":{\"Alice\":[\"group:admin\"],\"Override\":[\"group:admin\",\"group.eq_a\",\"-beichen.proxy.alert\",\"ab.kick.use\"],\"RevokedA\":[\"group:staff\",\"-group.staff\"],\"RevokedB\":[\"-group.staff\",\"group:staff\"]}}"
+    let s = PermissionStore.from_json(true, json)
+
+    assert s.check_permission("Regular", "beichen.proxy.unset") is .None
+    assert !s.has_permission("Regular", "beichen.proxy.unset")
+
+    let unset_only: Vec<str> = Vec.with_capacity(2u64)
+    unset_only.push("beichen.proxy.unset_a")
+    unset_only.push("beichen.proxy.unset_b")
+    assert !s.has_any_permission("Regular", unset_only)
+
+    let mixed_allow: Vec<str> = Vec.with_capacity(2u64)
+    mixed_allow.push("beichen.proxy.unset_a")
+    mixed_allow.push("beichen.proxy.server")
+    assert s.has_any_permission("Regular", mixed_allow)
+
+    let mixed_deny: Vec<str> = Vec.with_capacity(2u64)
+    mixed_deny.push("beichen.proxy.server")
+    mixed_deny.push("beichen.proxy.alert")
+    assert !s.has_any_permission("Override", mixed_deny)
+    assert s.check_permission("Override", "beichen.proxy.alert") is .Some(false)
+    assert s.check_permission("Override", "ab.kick.use") is .Some(true)
+
+    let tie_s = PermissionStore.from_json(true, json)
+    let tie_groups: Vec<str> = Vec.with_capacity(2u64)
+    tie_groups.push("group.eq_b")
+    tie_groups.push("group.eq_a")
+    tie_s.add_user("TieUser", tie_groups)
+    assert tie_s.check_permission("TieUser", "perm.tie_a") is .Some(false)
+    assert tie_s.check_permission("TieUser", "perm.tie_b") is .Some(false)
+
+    assert s.has_named_user("alice")
+    assert s.has_named_user("  ALICE  ")
+    assert !s.has_named_user("Bob")
+
+    assert !s.has_command_permission("RevokedA", "tempban")
+    assert !s.has_command_permission("RevokedB", "tempban")
+
+    let disabled = PermissionStore.from_json(false, "{\"default_group\":\"default\",\"groups\":{\"vip\":[\"weight.30\",\"beichen.proxy.send\"]},\"users\":{\"Alice\":[\"group:vip\"]}}")
+    assert disabled.has_named_user("Alice")
+    assert disabled.check_permission("Alice", "beichen.proxy.send") is .None
+    assert !disabled.has_permission("Alice", "beichen.proxy.send")
+    assert !disabled.has_any_permission("Alice", mixed_allow)
+    let dgroups = disabled.user_groups("Alice")
+    assert dgroups.len() >= 2u64 && dgroups[0u64] == "vip"
+}
+
+test "moderation stays DNS-free, disabled allows, and preserves CIDR and -1 expiry" {
+    assert !looks_like_ip("play.example.test")
+    assert !looks_like_ip("localhost")
+    assert !looks_like_ip("198.51.100.1:25565")
+    assert !looks_like_ip_or_cidr("play.example.test")
+    assert canonical_ip_or_cidr("play.example.test") == ""
+    assert !ip_matches_cidr_or_exact("play.example.test", "198.51.100.0/24")
+
+    let now = 1_700_000_000_000i64
+    let disabled = ModerationStore.new(false)
+    let _ = disabled.ban("Carol", "198.51.100.5", now, "Staff", "test")
+    let _ = disabled.mute("Carol", "Staff", "test", now)
+    assert disabled.check_ban("Carol", "198.51.100.5", now + 1000i64) is .None
+    assert disabled.check_mute("Carol", now + 1000i64) is .None
+
+    let s = ModerationStore.new(true)
+    let _ = s.ipban("198.51.100.0/24", "", now, "Staff", "subnet")
+    assert !s.unban("198.51.100.42", "Staff2", now + 500i64)
+    assert s.check_ban("Any", "198.51.100.42", now + 1000i64) is .Some(_)
+    assert s.check_ban("Any", "play.example.test", now + 1000i64) is .None
+
+    let perm_temp = "{\"version\":1,\"next_id\":2,\"records\":[{\"id\":1,\"kind\":\"tempban\",\"target\":\"Forever\",\"target_key\":\"forever\",\"ip\":\"\",\"actor\":\"Staff\",\"reason\":\"legacy\",\"created_ms\":100,\"expires_ms\":-1,\"active\":true,\"revoked_by\":\"\",\"revoked_ms\":0}]}"
+    let loaded = ModerationStore.from_json(true, perm_temp)
+    assert loaded.check_ban("Forever", "", 999_999_999i64) is .Some(_)
+}
+
+test "permissions mutations, shorthand groups and weights, regex precedence, and case-variant JSON groups" {
+    let s = PermissionStore.empty(true, "Guest")
+    s.add_group("Guest", ["beichen.proxy.hub"])
+    s.add_group("alpha", ["weight.20", "perm.tie"])
+    s.add_group("beta", ["weight.20", "-perm.tie"])
+    s.add_group("senior", ["weight.50", "beichen.proxy.send", "r=^uhc\\.arena\\.[0-9]+$"])
+    s.add_group("low", ["weight.10", "-beichen.proxy.send", "-r=^uhc\\.arena\\..+$"])
+    s.add_group("badw", ["weight. 50", "perm.badw"])
+    s.add_group("shw", ["weight.(10|60)", "perm.shw"])
+    s.add_group("admin", ["*"])
+    s.add_user("Alice", ["group.(alpha|beta)", "group:senior"])
+    s.add_user("ALICE", ["group:low"])
+
+    let groups_before = s.user_groups("alice")
+    assert groups_before.len() == 5u64
+    assert groups_before[0u64] == "senior"
+    assert groups_before[1u64] == "beta"
+    assert groups_before[2u64] == "alpha"
+    assert groups_before[3u64] == "low"
+    assert groups_before[4u64] == "guest"
+    assert s.check_permission("Alice", "perm.tie") is .Some(false)
+    assert s.has_permission("Alice", "beichen.proxy.send")
+    assert s.has_permission("Alice", "uhc.arena.42")
+    assert !s.has_permission("Alice", "uhc.arena.lobby")
+
+    // Mutate role assignment and group weight: lower weight now loses to low's denies.
+    s.add_group("senior", ["weight.5", "beichen.proxy.send", "r=^uhc\\.arena\\.[0-9]+$"])
+    assert s.user_groups("Alice")[0u64] == "beta"
+    assert !s.has_permission("Alice", "beichen.proxy.send")
+    assert !s.has_permission("Alice", "uhc.arena.42")
+    s.add_user("Alice", ["-group.(alpha|beta)"])
+    let groups_after = s.user_groups("Alice")
+    assert groups_after.len() == 3u64
+    assert groups_after[0u64] == "low" && groups_after[1u64] == "senior" && groups_after[2u64] == "guest"
+
+    // Shorthand weight expands while whitespace after weight. is ignored.
+    s.add_user("WTest", ["group:badw", "group:shw"])
+    let wgroups = s.user_groups("WTest")
+    assert wgroups[0u64] == "shw"
+    assert wgroups[1u64] == "guest"
+
+    // User regex deny beats admin wildcard; prefix wildcard and exact still precede regex.
+    s.add_user("RegexUser", ["group:admin", "-r=^beichen\\.mod\\..*$", "app.exact", "app.sub.*", "-r=^app\\..*$"])
+    assert !s.has_command_permission("RegexUser", "kick")
+    assert !s.has_command_permission("RegexUser", "beichen:kick")
+    assert s.has_command_permission("RegexUser", "server")
+    assert s.check_permission("RegexUser", "app.exact") is .Some(true)
+    assert s.check_permission("RegexUser", "app.sub.leaf") is .Some(true)
+    assert s.check_permission("RegexUser", "app.other") is .Some(false)
+
+    // Regex start anchor strips ^ only; tie on equal weight denies.
+    s.add_user("Anchor", ["r=^ab\\.ban"])
+    assert s.has_permission("Anchor", "ab.ban.perma")
+    assert !s.has_permission("Anchor", "other.ab.ban")
+    s.add_group("req_a", ["weight.15", "r=^x\\.a$"])
+    s.add_group("req_b", ["weight.15", "-r=^x\\.a$"])
+    s.add_user("RTie", ["group:req_a", "group:req_b"])
+    assert s.check_permission("RTie", "x.a") is .Some(false)
+
+    // Case-variant group keys in JSON merge instead of dropping earlier entries.
+    let merged = PermissionStore.from_json(true, "{\"default_group\":\"default\",\"groups\":{\"VIP\":[\"weight.40\",\"beichen.proxy.server\"],\"vip\":[\"-beichen.proxy.glist\"]},\"users\":{\"Member\":[\"group:vip\"]}}")
+    assert merged.user_groups("Member")[0u64] == "vip"
+    assert merged.has_command_permission("Member", "velocity:server")
+    assert !merged.has_command_permission("Member", "velocity:glist")
+    assert !merged.has_command_permission("Member", "minecraft:unknown_cmd")
+    assert !merged.has_command_permission("Member", "beichen:stop")
+
+    // Exact alias negation and negation of alternate node both deny.
+    merged.add_user("AliasDeny", ["beichen.proxy.hub", "-beichen.proxy.lobby", "beichen.proxy.server", "-velocity.command.server"])
+    assert merged.has_command_permission("AliasDeny", "hub")
+    assert !merged.has_command_permission("AliasDeny", "beichen:lobby")
+    assert !merged.has_command_permission("AliasDeny", "server")
+}
+
+test "plhide resolves mixed-case group keys, resists double-slash bypass, and honors namespaces" {
+    let base = PlHideConfig {
+        enabled: true,
+        mode: "blacklist",
+        commands: ["plugins", "bukkit:*", "help plugins"],
+        bypass_permission: "beichen.plhide.bypass",
+    }
+    let groups: Map<str, PlHideGroupRule> = Map.new()
+    groups.insert("VIP", PlHideGroupRule { mode: "whitelist", commands: ["help", "minecraft:msg"] })
+    groups.insert("Staff", PlHideGroupRule { mode: "blacklist", commands: [] })
+    groups.insert("", PlHideGroupRule { mode: "whitelist", commands: [] })
+
+    let vip_rule = resolve_plhide_rule(base, groups, ["", "vip", "default"])
+    assert vip_rule.mode == "whitelist" && vip_rule.commands.len() == 2u64
+    let staff_rule = resolve_plhide_rule(base, groups, ["staff", "default"])
+    assert staff_rule.mode == "blacklist" && staff_rule.commands.len() == 0u64
+
+    // Empty group name does not match an empty key in groups.
+    let fallback_rule = resolve_plhide_rule(base, groups, [""])
+    assert fallback_rule.mode == "blacklist" && fallback_rule.commands.len() == 3u64
+
+    // Leading slash runs cannot bypass blacklist or root matching.
+    assert normalize_command("//Plugins arg") == "plugins"
+    assert is_command_blocked("//plugins", base, false)
+    assert is_command_blocked("/ /bukkit:ver", base, false)
+    assert is_root_blocked("//plugins", base, false)
+    assert is_command_blocked("/bukkit:help plugins", base, false)
+    assert !is_command_blocked("/help", base, false)
+
+    // Mixed-case group rules honor exact namespaced whitelist entries and bypass.
+    assert !is_command_blocked_for("/minecraft:msg Bob hi", base, groups, ["vip"], false)
+    assert is_command_blocked_for("/msg Bob hi", base, groups, ["vip"], false)
+    assert is_command_blocked_for("//plugins", base, groups, ["vip"], false)
+    assert !is_command_blocked_for("//plugins", base, groups, ["vip"], true)
+    assert !is_command_blocked_for("//plugins", base, groups, ["STAFF"], false)
+}

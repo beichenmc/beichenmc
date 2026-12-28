@@ -572,14 +572,19 @@ priv fn send_chunk_batch_to_player(
 
 /// Loads everything that comes from the vanilla data folder and never changes while running.
 pub fn load_static_data(mut srv: ServerState) needs { std.sys.Fs } {
+    if srv.static_data_loaded {
+        return
+    }
     if srv.config.vanilla_data_dir is .Some(vd_dir) {
         if srv.item_registry is .Some(items) {
             srv.recipes = xb_menu.RecipeBook.load_from_vanilla_data(vd_dir, items)
         }
         stage7_load_vanilla_data(mut srv.stage7, vd_dir)
         tree_features_load_server(mut srv, vd_dir)
+        locate_structures_load_server(mut srv, vd_dir)
     }
     adv_build_tree(mut srv)
+    srv.static_data_loaded = true
 }
 
 /// Shared persistence entry setup: loads vanilla data, then opens the configured
@@ -587,10 +592,7 @@ pub fn load_static_data(mut srv: ServerState) needs { std.sys.Fs } {
 priv fn open_world_persistence_prepare(
     mut srv: ServerState,
 ) -> Result<Option<bool>, str> needs { std.sys.Fs } {
-    if !srv.static_data_loaded {
-        load_static_data(mut srv)
-        srv.static_data_loaded = true
-    }
+    load_static_data(mut srv)
     extra_on_world_open(mut srv)
     access_ensure_loaded(mut srv)
     let .Some(dir) = srv.config.world_dir else {
@@ -673,7 +675,8 @@ pub fn open_world_persistence(mut srv: ServerState) -> Result<(), str> needs { s
 /// for both persistent and memory-only vanilla servers.
 pub fn open_world_persistence_live(
     mut srv: ServerState,
-) -> Result<(), str> needs { std.sys.Fs, std.tasks.Tasks } {
+) -> Result<(), str> needs { std.sys.Fs, std.tasks.Tasks, std.sys.Clock } {
+    sample_server_clocks(mut srv)
     let prepared = open_world_persistence_prepare(mut srv)?
     let loaded_level_dat = match prepared {
         .Some(v) => v,
@@ -795,6 +798,19 @@ pub fn save_all_world(mut srv: ServerState) -> Result<u64, str> needs { std.sys.
         .Err(e) => return .Err(e),
     }
 
+    let dim_saved = match persistence_save_dimension_chunks(mut srv) {
+        .Ok(n) => n,
+        .Err(e) => return .Err(e),
+    }
+    match persistence_save_entities(mut srv) {
+        .Ok(_) => {},
+        .Err(e) => return .Err(e),
+    }
+    match persistence_save_world_data(mut srv) {
+        .Ok(_) => {},
+        .Err(e) => return .Err(e),
+    }
+    // Write `level.dat` only after chunks, entities, and every dimension's POI are on disk.
     srv.level_dat.time = srv.stage7.world_time.world_age
     srv.level_dat.day_time = srv.stage7.world_time.day_time
     if srv.anvil is .Some(store) {
@@ -808,18 +824,6 @@ pub fn save_all_world(mut srv: ServerState) -> Result<u64, str> needs { std.sys.
             return .Err(e)
         }
     }
-    let dim_saved = match persistence_save_dimension_chunks(mut srv) {
-        .Ok(n) => n,
-        .Err(e) => return .Err(e),
-    }
-    match persistence_save_entities(mut srv) {
-        .Ok(_) => {},
-        .Err(e) => return .Err(e),
-    }
-    match persistence_save_world_data(mut srv) {
-        .Ok(_) => {},
-        .Err(e) => return .Err(e),
-    }
     match persistence_save_players(mut srv) {
         .Ok(_) => {},
         .Err(e) => return .Err(e),
@@ -830,6 +834,16 @@ pub fn save_all_world(mut srv: ServerState) -> Result<u64, str> needs { std.sys.
 /// Gracefully flushes all dirty chunks and `level.dat` on server shutdown,
 /// and clears transient Stage 8 mob state.
 pub fn shutdown_world(mut srv: ServerState) needs { std.sys.Fs } {
+    if !srv.play_conns.is_empty() {
+        let cids = snapshot_play_conns(srv)
+        for i in 0..cids.len() {
+            let cid = cids[i]
+            if srv.sessions.remove(cid) is .Some(s) {
+                mode_window_finalize(mut srv, mut s)
+                srv.sessions.insert(cid, move s)
+            }
+        }
+    }
     if srv.anvil.is_some() {
         match save_all_world(mut srv) {
             .Ok(n) => srv.log_line("Saved $n dirty chunks on shutdown"),
@@ -1179,6 +1193,9 @@ priv fn drain_net_events(
                 srv.sessions.insert(id.raw, Session.new(id, peer))
             },
             .Frame { id, payload } => {
+                if srv.play_conns.contains(id.raw) {
+                    mode_windows_tick(mut srv)
+                }
                 // Whatever the packet touches is in its player's dimension.
                 let _ = dim_enter(mut srv, stage10_player_dim(srv.stage10, id.raw))
                 handle_frame(mut srv, id, payload.view_of())
@@ -1296,6 +1313,29 @@ priv fn parse_i32_arg(s: str) -> Option<i32> {
     }
 }
 
+priv const PLUGIN_ACTOR_REFRESH_SLICE_TICKS: u64 = 40u64
+
+priv fn plugin_actor_refresh_slice(mut srv: ServerState) {
+    if srv.hot_plugins.is_empty() || srv.play_conns.is_empty() {
+        return
+    }
+    let slice = srv.tick % PLUGIN_ACTOR_REFRESH_SLICE_TICKS
+    let ids = std.mem.replace(mut srv.play_cids_buf, [])
+    ids.clear()
+    let pview = srv.play_conns.items_view()
+    for i in 0..pview.len() {
+        let cid = pview[i]
+        if (cid % PLUGIN_ACTOR_REFRESH_SLICE_TICKS) == slice {
+            ids.push(cid)
+        }
+    }
+    for i in 0..ids.len() {
+        plugin_actor_refresh(mut srv, ids[i])
+    }
+    ids.clear()
+    srv.play_cids_buf = move ids
+}
+
 /// Runs one server tick: polls transport events, flushes chunk streaming & ticket unloads,
 /// handles keepalives, dispatches plugin ticks, advances `srv.tick`, and refreshes packet counters.
 pub fn step_tick(
@@ -1303,9 +1343,11 @@ pub fn step_tick(
     timeout_ns: Option<u64>,
 ) needs { std.sys.Fs, xb_net.NetTransport, xb_plugins.HotLoader } {
     ops_on_tick_start(mut srv)
+    if srv.config.enable_bug_reports { beta_bug_tick(mut srv) }
     drain_net_events(mut srv, timeout_ns)
     persistence_flush_departed(mut srv)
     flush_pending_chunk_streams(mut srv)
+    admin_ops_tick(mut srv)
     let dirty_to_flush = std.mem.replace(mut srv.dirty_flush_buf, [])
     let ready_to_unload = std.mem.replace(mut srv.unload_ready_buf, [])
     dirty_to_flush.clear()
@@ -1369,6 +1411,7 @@ pub fn step_tick(
     }
     if !srv.stage7.tick_ctrl.should_step_world_tick() {
         // A frozen world still ticks its players.
+        mode_windows_tick(mut srv)
         s8_tick_player_timers(mut srv)
         tick_open_containers(mut srv)
         tick_players(mut srv)
@@ -1376,6 +1419,7 @@ pub fn step_tick(
     } else {
         // Game time advances first: everything in this tick sees the new time.
         srv.tick += 1
+        mode_windows_tick(mut srv)
         step_stage6_tick(mut srv)
         step_other_dimensions(mut srv)
         tick_open_containers(mut srv)
@@ -1388,30 +1432,22 @@ pub fn step_tick(
         blast_flush_motion(mut srv)
         adv_tick_players(mut srv)
         flush_pending_plugin_events(mut srv)
+        plugin_actor_refresh_slice(mut srv)
         dispatch_plugin_tick(mut srv)
         dispatch_native_tick(mut srv)
         flush_pending_console_cmds(mut srv)
+        mode_windows_tick(mut srv)
         if (srv.tick % 20) == 0 {
             srv.rx_packets_sec = srv.rx_window
             srv.tx_packets_sec = srv.tx_window
             srv.rx_window = 0
             srv.tx_window = 0
-            let time_cids = std.mem.replace(mut srv.play_cids_buf, [])
-            fill_play_conns_buf(srv.play_conns, mut time_cids)
-            for i in 0..time_cids.len() {
-                let _ = send_set_time(
-                    mut srv,
-                    xb_net.ConnId { raw: time_cids[i] },
-                    srv.stage7.world_time.world_age,
-                    srv.stage7.world_time.day_time,
-                    srv.hot_plugins.world_gamerule_bool(srv.hot_plugins.player_world_of(time_cids[i]), "doDaylightCycle", srv.stage7.gamerules.do_daylight_cycle),
-                )
-            }
-            time_cids.clear()
-            srv.play_cids_buf = move time_cids
+            world_climate_tick_sync(mut srv)
+            prune_stale_health_slots(mut srv)
         }
     }
     player_criteria_tick(mut srv)
+    sync_health_scores_all(mut srv)
     if srv.stage6.block_updates_pending {
         srv.block_mutation_epoch += 1u64
     }
@@ -1432,9 +1468,24 @@ pub fn handle_rcon_command(
     mut srv: ServerState,
     cmd: str,
 ) -> (str, bool) needs { std.sys.Fs, xb_net.NetTransport, xb_plugins.HotLoader } {
+    run_server_command(mut srv, cmd, true)
+}
+
+/// Only a real console request may enter a plugin as the administrator.
+/// Plugin actions keep their existing engine dispatch and recursion limits.
+pub fn run_server_command(
+    mut srv: ServerState,
+    cmd: str,
+    from_console: bool,
+) -> (str, bool) needs { std.sys.Fs, xb_net.NetTransport, xb_plugins.HotLoader } {
     // Commands name their dimension themselves.
     let resume = dim_suspend(mut srv)
-    let reply = handle_rcon_command_inner(mut srv, cmd)
+    // A native command may invoke another command while servicing RCON.
+    // The nested source owns its feedback; restore the outer source on return.
+    let outer_rcon = srv.access.in_rcon
+    access_set_in_rcon(mut srv, from_console)
+    let reply = handle_rcon_command_inner(mut srv, cmd, from_console)
+    access_set_in_rcon(mut srv, outer_rcon)
     stage6_flush_block_updates(mut srv)
     dim_resume(mut srv, resume)
     reply
@@ -1443,6 +1494,7 @@ pub fn handle_rcon_command(
 priv fn handle_rcon_command_inner(
     mut srv: ServerState,
     cmd: str,
+    from_console: bool,
 ) -> (str, bool) needs { std.sys.Fs, xb_net.NetTransport, xb_plugins.HotLoader } {
     let trimmed = cmd.trim()
     if trimmed.is_empty() {
@@ -1452,6 +1504,18 @@ priv fn handle_rcon_command_inner(
         flush_pending_plugin_events(mut srv)
         flush_pending_console_cmds(mut srv)
         return (reply, false)
+    }
+    if from_console {
+        if dispatch_registered_console_command(mut srv, trimmed) is .Some(reply) {
+            flush_pending_plugin_events(mut srv)
+            flush_pending_console_cmds(mut srv)
+            return (reply, srv.should_stop)
+        }
+    }
+    if from_console && srv.config.enable_bug_reports {
+        if beta_bug_command(mut srv, .None, trimmed) is .Some(message) {
+            return (message, false)
+        }
     }
     let (nat_handled, nat_reply) = dispatch_native_command(mut srv, .None, trimmed)
     if nat_handled {
@@ -1504,15 +1568,24 @@ priv fn handle_rcon_command_inner(
     }
     if trimmed == "xgetblock" || trimmed.starts_with("xgetblock ") {
         let toks = split_ws_tokens(trimmed)
-        if toks.len() != 4 {
-            return ("Usage: xgetblock <x> <y> <z>", false)
+        if toks.len() != 4 && toks.len() != 5 {
+            return ("Usage: xgetblock <x> <y> <z> [dimension]", false)
         }
         let .Some(bx) = parse_i32_arg(toks[1]) else { return ("Invalid x: ${toks[1]}", false) }
         let .Some(by) = parse_i32_arg(toks[2]) else { return ("Invalid y: ${toks[2]}", false) }
         let .Some(bz) = parse_i32_arg(toks[3]) else { return ("Invalid z: ${toks[3]}", false) }
         let pos = xb_math.BlockPos.new(bx, by, bz)
-        ensure_chunk_loaded(mut srv, pos.chunk_pos())
-        let state_id = srv.world.get_block(pos)
+        let state_id = if toks.len() == 5 {
+            let .Some(dim) = exec_resolve_dim(srv, toks[4]) else { return ("Unknown dimension", false) }
+            // A scoped inspection must not generate a missing chunk or read another world.
+            if exec_check_loaded_block(srv, dim, pos) is .Err(reason) {
+                return (reason, false)
+            }
+            cmd_world_get_block(srv, dim, pos)
+        } else {
+            ensure_chunk_loaded(mut srv, pos.chunk_pos())
+            srv.world.get_block(pos)
+        }
         let suffix = format_block_name_suffix(srv, state_id)
         return ("Block ($bx,$by,$bz) = state=$state_id$suffix", false)
     }
@@ -1542,7 +1615,6 @@ priv fn handle_rcon_command_inner(
         }
         return (std.text.join(out, "\n"), false)
     }
-    access_set_in_rcon(mut srv, true)
     let (reply, stop) = execute_command_line(
         mut srv,
         xb_net.ConnId { raw: 0u64 },
@@ -1554,9 +1626,8 @@ priv fn handle_rcon_command_inner(
         0.0f32,
         trimmed,
         true,
-        false,
+        !from_console,
     )
-    access_set_in_rcon(mut srv, false)
     flush_pending_plugin_events(mut srv)
     flush_pending_console_cmds(mut srv)
     (reply, stop)
@@ -1653,9 +1724,12 @@ priv fn plugin_check_pending_consumables(
         let check_item_name = ""
         let check_count: i64 = 0i64
         let check_slot: u64 = 0u64
+        let check_hand: i32 = -1i32
+        let check_stack = xb_menu.ItemStack.empty()
         if srv.sessions.get_view(cid) is .Some(s) {
             if !s.vitals.dead && s.is_using_item && s.use_item_total_ticks <= 100 && s.use_item_ticks_remaining <= 1 {
-                let expected_slot = if s.use_item_hand == 1 {
+                let hand_code = ivb_hand_code(s.use_item_hand)
+                let expected_slot = if hand_code == 1i32 {
                     xb_menu.SLOT_OFFHAND
                 } else {
                     xb_menu.selected_slot_index(s.inventory)
@@ -1667,30 +1741,24 @@ priv fn plugin_check_pending_consumables(
                         check_item_name = item_name_by_id(srv, st.item_id)
                         check_count = st.count.to_i64()
                         check_slot = expected_slot
+                        check_hand = hand_code
+                        check_stack = xb_menu.clone_stack(st)
                     }
                 }
             }
         }
         if check_item_id != 0u32 {
-            let dec = dispatch_plugin_item_consume(
+            let dec = ivb_dispatch_item_consume_stack(
                 mut srv,
                 cid,
+                check_stack,
+                check_hand,
                 check_item_id,
                 check_item_name,
                 check_count,
             )
             if dec is .Cancel { .. } {
-                if srv.sessions.remove(cid) is .Some(cs) {
-                    cs.is_using_item = false
-                    cs.shield_blocking = false
-                    cs.use_item_ticks_remaining = 0
-                    cs.use_item_elapsed = 0
-                    sync_session_to_entity_table(mut srv, cs)
-                    flush_player_metadata_if_dirty(mut srv, mut cs)
-                    let cur_st = xb_menu.clone_stack(cs.inventory.slots[check_slot])
-                    let _ = send_container_slot(mut srv, cs.conn_id, cs.inventory.state_id, check_slot.to_i16(), cur_st)
-                    srv.sessions.insert(cid, move cs)
-                }
+                ivb_resync_consume_after_veto(mut srv, cid, check_slot)
             }
         }
     }

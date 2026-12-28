@@ -1,0 +1,156 @@
+namespace xb_server
+
+test "tracked mob equipment: copied count, slot validation, explicit clear and no duplicate update" {
+    let cfg = ServerConfig.default()
+    cfg.compression_threshold = -1
+    let srv = ServerState.minimal(move cfg)
+    srv.stage7.gamerules.do_mob_spawning = false
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let layer = hub.share()
+    provide { std.sys.MemFs, xb_plugins.HotLoader.Noop, xb_net.NetTransport.Loopback(layer) } {
+        let viewer = join_offline_player(mut srv, hub, "EquipmentWatch")
+        let (summon, _) = handle_rcon_command(mut srv, "summon minecraft:zombie 3 -60 0 {Tags:[\"SlotTest\"],NoAI:1b}")
+        assert summon == "Summoned new Zombie"
+        let _ = drain_s2c(hub, viewer)
+        let target = "@e[tag=SlotTest,limit=1]"
+        let add = "item replace entity $target weapon.mainhand with minecraft:arrow 5"
+        let (first, _) = handle_rcon_command(mut srv, add)
+        assert first.starts_with("Replaced 1 slot(s) on Zombie")
+        let frames = drain_s2c(hub, viewer)
+        assert s5_count_pkt(frames.view_of(), xb_proto.PLAY_CB_SET_EQUIPMENT) == 1u64
+        let _ = handle_rcon_command(mut srv, add)
+        let (wrong, _) = handle_rcon_command(mut srv, "item replace entity $target armor.chest with minecraft:arrow")
+        assert wrong.starts_with("No targets accepted item")
+        let skipped = drain_s2c(hub, viewer)
+        assert s5_count_pkt(skipped.view_of(), xb_proto.PLAY_CB_SET_EQUIPMENT) == 0u64
+        let (copied, _) = handle_rcon_command(mut srv, "item replace entity $target weapon.offhand from entity $target weapon")
+        assert copied == "Replaced 1 slot(s) on Zombie"
+        let (head, _) = handle_rcon_command(mut srv, "item replace entity $target armor.head with minecraft:arrow 3")
+        assert head.starts_with("Replaced 1 slot(s) on Zombie")
+        let _ = drain_s2c(hub, viewer)
+        let (cleared, _) = handle_rcon_command(mut srv, "item replace entity $target weapon.mainhand with minecraft:air")
+        assert cleared.ends_with("with [Air]")
+        let removed = drain_s2c(hub, viewer)
+        assert s5_count_pkt(removed.view_of(), xb_proto.PLAY_CB_SET_EQUIPMENT) == 1u64
+        let (equip, _) = handle_rcon_command(mut srv, "data get entity $target equipment")
+        assert !equip.contains("mainhand")
+        assert equip.contains("offhand") && equip.contains("count: 5")
+        assert equip.contains("head") && equip.contains("count: 3")
+    }
+    std.sync.Shared.release_mutex(move layer)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "mob equipment and spawn bundle order survive reconnect without duplicate first-tick resend" {
+    let cfg = ServerConfig.default()
+    cfg.compression_threshold = -1
+    cfg.view_distance = 4u8
+    let srv = ServerState.minimal(move cfg)
+    srv.stage7.gamerules.do_mob_spawning = false
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let layer = hub.share()
+    let err_seen = false
+    provide { std.sys.MemFs, xb_plugins.HotLoader.Noop, xb_net.NetTransport.Loopback(layer) } {
+      try {
+        let viewer = join_offline_player(mut srv, hub, "EquipReconA")
+        let (summon, _) = handle_rcon_command(mut srv, "summon minecraft:zombie 3 -60 0 {Tags:[\"ReconEq\"],NoAI:1b}")
+        assert summon == "Summoned new Zombie"
+        let z_eid = srv.stage8.last_summon_eid
+        assert z_eid > 0i32
+        let target = "@e[tag=ReconEq,limit=1]"
+        let _ = handle_rcon_command(mut srv, "item replace entity $target weapon.offhand with minecraft:arrow 5")
+        let _ = handle_rcon_command(mut srv, "item replace entity $target armor.head with minecraft:arrow 3")
+        let _ = drain_s2c(hub, viewer)
+
+        // Advance past spawn tick: no duplicate equipment/meta/attribute packets should flush.
+        srv.tick += 1u64
+        s8_flush_first_tick_mob_sync(mut srv)
+        let after_tick = drain_s2c(hub, viewer)
+        assert s5_count_pkt(after_tick.view_of(), xb_proto.PLAY_CB_SET_EQUIPMENT) == 0u64
+        assert s5_count_pkt(after_tick.view_of(), xb_proto.PLAY_CB_UPDATE_ATTRIBUTES) == 0u64
+
+        // Disconnect and rejoin: reconnected client receives full ordered bundle + live equipment.
+        remove_session(mut srv, viewer.raw)
+        let viewer2 = join_offline_player(mut srv, hub, "EquipReconB")
+        let frames = drain_s2c(hub, viewer2)
+        let in_bundle = false
+        let matched = false
+        let found_bundle = false
+        let i_add = 99u64
+        let i_meta = 99u64
+        let i_attr = 99u64
+        let i_eq = 99u64
+        let pos = 0u64
+        let saw_off = false
+        let saw_head = false
+        let saw_main = false
+        let off_count = 0i32
+        let head_count = 0i32
+        for i in 0..frames.len() {
+            let (pid, r) = read_pkt_id(frames[i].view_of())?
+            if pid == xb_proto.PLAY_CB_BUNDLE_DELIMITER {
+                if in_bundle {
+                    if matched {
+                        found_bundle = true
+                        break
+                    }
+                    in_bundle = false
+                    pos = 0u64
+                    i_add = 99u64
+                    i_meta = 99u64
+                    i_attr = 99u64
+                    i_eq = 99u64
+                } else {
+                    in_bundle = true
+                    matched = false
+                    pos = 0u64
+                    i_add = 99u64
+                    i_meta = 99u64
+                    i_attr = 99u64
+                    i_eq = 99u64
+                }
+            } else if in_bundle {
+                if pid == xb_proto.PLAY_CB_ADD_ENTITY {
+                    let add = xb_proto.AddEntity.decode(mut r)?
+                    if add.id == z_eid {
+                        matched = true
+                    }
+                    i_add = pos
+                } else if pid == xb_proto.PLAY_CB_SET_ENTITY_DATA {
+                    i_meta = pos
+                } else if pid == xb_proto.PLAY_CB_UPDATE_ATTRIBUTES {
+                    i_attr = pos
+                } else if pid == xb_proto.PLAY_CB_SET_EQUIPMENT {
+                    i_eq = pos
+                    let eq = xb_proto.SetEquipment.decode(mut r)?
+                    if eq.entity_id == z_eid {
+                        for j in 0..eq.entries.len() {
+                            let e = eq.entries[j]
+                            if e.slot == xb_proto.EQUIP_MAIN_HAND {
+                                saw_main = true
+                            } else if e.slot == xb_proto.EQUIP_OFF_HAND {
+                                saw_off = true
+                                off_count = e.stack.count
+                            } else if e.slot == xb_proto.EQUIP_HEAD {
+                                saw_head = true
+                                head_count = e.stack.count
+                            }
+                        }
+                    }
+                }
+                pos += 1u64
+            }
+        }
+        assert found_bundle
+        assert i_add < i_meta && i_meta < i_attr && i_attr < i_eq
+        assert !saw_main
+        assert saw_off && off_count == 5i32
+        assert saw_head && head_count == 3i32
+      } catch {
+          err => { let _ = err; err_seen = true },
+      }
+    }
+    assert !err_seen
+    std.sync.Shared.release_mutex(move layer)
+    std.sync.Shared.release_mutex(move hub)
+}

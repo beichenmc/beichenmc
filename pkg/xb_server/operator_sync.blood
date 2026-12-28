@@ -1,0 +1,337 @@
+/// Operator permission-level resolution, client synchronization, and `/op`/`/deop` handling.
+namespace xb_server
+
+pub const OP_PERMISSION_EVENT_BASE: u8 = 24u8
+
+/// Clamps an operator permission level into the wire range `0..=4`.
+pub fn op_clamp_level(level: u8) -> u8 {
+    if level > 4u8 { 4u8 } else { level }
+}
+
+/// Maps operator permission level `0..=4` to the client entity-event byte `24..=28`.
+pub fn op_permission_event_id(level: u8) -> i8 {
+    let clamped = op_clamp_level(level)
+    if clamped == 0u8 {
+        24i8
+    } else if clamped == 1u8 {
+        25i8
+    } else if clamped == 2u8 {
+        26i8
+    } else if clamped == 3u8 {
+        27i8
+    } else {
+        28i8
+    }
+}
+
+/// Resolves a joining player's operator level without relying on stale legacy entries
+/// after `access_ensure_loaded` has run.
+pub fn op_session_level_for(srv: ServerState, uuid: xb_proto.Uuid, name: str) -> u8 {
+    let key = ac_uuid_norm(uuid.to_dashed_str())
+    let lvl = ac_op_level_for(srv, key, name)
+    if lvl > 0u8 {
+        return op_clamp_level(lvl)
+    }
+    if srv.access.loaded {
+        return 0u8
+    }
+    if srv.ops.contains(name) || srv.ops.contains(uuid.to_dashed_str()) {
+        4u8
+    } else {
+        0u8
+    }
+}
+
+/// Sends `EntityEvent(entity_id, 24 + level)` solely to `conn_id`.
+pub fn op_send_permission_event(
+    mut srv: ServerState,
+    conn_id: xb_net.ConnId,
+    entity_id: i32,
+    op_level: u8,
+) needs { xb_net.NetTransport } {
+    srv.writer.clear()
+    srv.writer.write_varint(xb_proto.PLAY_CB_ENTITY_EVENT)
+    xb_proto.EntityEvent {
+        entity_id,
+        event_id: op_permission_event_id(op_level),
+    }.encode(mut srv.writer)
+    let _ = send_raw_packet_counted(mut srv.tx_packets_total, mut srv.tx_window, conn_id, srv.writer.view_of())
+}
+
+/// Sends `EntityEvent(entity_id, 24 + level)` followed by `Commands` solely to `conn_id`.
+/// Works before a joining session is inserted into `srv.sessions`.
+pub fn op_send_permission_level_for(
+    mut srv: ServerState,
+    conn_id: xb_net.ConnId,
+    entity_id: i32,
+    op_level: u8,
+) needs { xb_net.NetTransport } {
+    perm_push_op_commands(mut srv, conn_id, entity_id, op_level, true)
+}
+
+/// Sends initial `EntityEvent(s.entity_id, 24 + s.op_level)` followed by `Commands`
+/// for a detached joining session using its resolved viewer identity and grants so
+/// post-join permission reconciliation does not replay an unchanged pair.
+pub fn op_send_initial_permission_level(
+    mut srv: ServerState,
+    s: Session,
+) needs { xb_net.NetTransport } {
+    let lvl = op_clamp_level(s.op_level)
+    let viewer = command_viewer_for_session(srv, s, lvl)
+    perm_push_op_commands_for_viewer(mut srv, s.conn_id, s.entity_id, viewer, true)
+}
+
+priv fn op_publish_runtime_level(mut srv: ServerState, name: str, level: u8) {
+    if srv.hot_plugins.is_empty() {
+        return
+    }
+    let key = ac_lower(name.trim())
+    if key.is_empty() || key == "console" {
+        return
+    }
+    let val = match op_clamp_level(level) {
+        0u8 => "0",
+        1u8 => "1",
+        2u8 => "2",
+        3u8 => "3",
+        _ => "4",
+    }
+    srv.hot_plugins.set_runtime_input("", "host.op.$key", val)
+}
+
+/// Sends the current operator permission event and command tree to one play session.
+/// No-op when `conn_raw` is absent or not in the play phase.
+pub fn op_send_permission_level(
+    mut srv: ServerState,
+    conn_raw: u64,
+) needs { xb_net.NetTransport } {
+    let eid: i32 = 0
+    let lvl: u8 = 0u8
+    let who = ""
+    let is_play = false
+    if srv.sessions.get_view(conn_raw) is .Some(s) {
+        is_play = match s.phase {
+            .Play => true,
+            _ => false,
+        }
+        eid = s.entity_id
+        lvl = ac_op_level(srv, s)
+        who = s.name.clone()
+    }
+    if is_play {
+        op_publish_runtime_level(mut srv, who, lvl)
+        op_send_permission_level_for(mut srv, xb_net.ConnId { raw: conn_raw }, eid, lvl)
+    } else {
+        let _ = srv.hot_plugins.viewer_perm_fps.remove(conn_raw)
+    }
+}
+
+/// Updates an online session's cached `op_level`, reinserts the session before sending,
+/// publishes `host.op.<norm>` to loaded plugins, and emits `EntityEvent` then `Commands`
+/// strictly to that player if in play phase.
+priv fn op_apply_online_level(
+    mut srv: ServerState,
+    conn_raw: u64,
+    level: u8,
+) needs { xb_net.NetTransport } {
+    let lvl = op_clamp_level(level)
+    let eid: i32 = 0
+    let who = ""
+    let is_play = false
+    if srv.sessions.remove(conn_raw) is .Some(ts) {
+        ts.op_level = lvl
+        eid = ts.entity_id
+        who = ts.name.clone()
+        is_play = match ts.phase {
+            .Play => true,
+            _ => false,
+        }
+        srv.sessions.insert(conn_raw, move ts)
+    }
+    if !who.is_empty() {
+        op_publish_runtime_level(mut srv, who, lvl)
+    }
+    if is_play {
+        op_send_permission_level_for(mut srv, xb_net.ConnId { raw: conn_raw }, eid, lvl)
+    } else {
+        let _ = srv.hot_plugins.viewer_perm_fps.remove(conn_raw)
+    }
+}
+
+/// Refreshes one play session's command tree on `/reload`, sending the permission
+/// `EntityEvent` first only when the cached session level drifted.
+pub fn op_refresh_session_level(
+    mut srv: ServerState,
+    conn_raw: u64,
+) needs { xb_net.NetTransport } {
+    let op: u8 = 0u8
+    let drifted = false
+    if srv.sessions.get_view(conn_raw) is .Some(ps) {
+        op = ac_op_level(srv, ps)
+        drifted = ps.op_level != op
+    } else {
+        return
+    }
+    if drifted {
+        op_apply_online_level(mut srv, conn_raw, op)
+    } else {
+        perm_push_op_commands(mut srv, xb_net.ConnId { raw: conn_raw }, 0, op, false)
+    }
+}
+
+/// Persists and synchronizes `/op` or `/deop` across every resolved target connection.
+pub fn op_handle_targets(
+    mut srv: ServerState,
+    op: bool,
+    conns: [u64],
+) -> str needs { std.sys.Fs, xb_net.NetTransport, xb_plugins.HotLoader } {
+    if conns.is_empty() {
+        return "No player was found"
+    }
+    access_ensure_loaded(mut srv)
+    let target_level = op_clamp_level(srv.access.op_permission_level)
+    let lines = ""
+    let changed: u64 = 0u64
+    for i in 0..conns.len() {
+        let raw = conns[i]
+        let who = ""
+        let u = ""
+        let found = false
+        if srv.sessions.get_view(raw) is .Some(ts) {
+            who = ts.name.clone()
+            u = ts.uuid.to_dashed_str()
+            found = true
+        }
+        if !found {
+            continue
+        }
+        if op {
+            if access_op_add(mut srv, u, who.clone(), target_level) {
+                op_apply_online_level(mut srv, raw, target_level)
+                let line = "Made $who a server operator"
+                lines = if lines.is_empty() { line } else { "${lines}\n$line" }
+                changed += 1u64
+            }
+        } else if access_op_remove(mut srv, u, who.clone()) {
+            op_apply_online_level(mut srv, raw, 0u8)
+            let line = "Made $who no longer a server operator"
+            lines = if lines.is_empty() { line } else { "${lines}\n$line" }
+            changed += 1u64
+        } else if !srv.access.ops_protected && ac_op_level_for(srv, ac_uuid_norm(u), who) == 0u8 {
+            let stale_lvl = match srv.sessions.get_view(raw) {
+                .Some(ts) => ts.op_level,
+                .None => 0u8,
+            }
+            if stale_lvl > 0u8 {
+                op_apply_online_level(mut srv, raw, 0u8)
+                let line = "Made $who no longer a server operator"
+                lines = if lines.is_empty() { line } else { "${lines}\n$line" }
+                changed += 1u64
+            }
+        }
+    }
+    if changed == 0u64 {
+        return if op {
+            "Nothing changed. The player is already an operator"
+        } else {
+            "Nothing changed. The player is not an operator"
+        }
+    }
+    if !op {
+        let _ = access_kick_unlisted(mut srv)
+    }
+    lines
+}
+
+/// Persists and synchronizes `/op` or `/deop` across every named player profile or
+/// selector token (since `parser_extra` emits `AccessOp` for `/op @a` and `/deop @a`).
+pub fn op_handle_names(
+    mut srv: ServerState,
+    conn_raw: u64,
+    player_name: str,
+    px: f64,
+    py: f64,
+    pz: f64,
+    yaw: f32,
+    pitch: f32,
+    op: bool,
+    names: [str],
+) -> str needs { std.sys.Fs, xb_net.NetTransport, xb_plugins.HotLoader } {
+    access_ensure_loaded(mut srv)
+    let target_level = op_clamp_level(srv.access.op_permission_level)
+    let b = std.text.Builder.with_capacity(128u64)
+    let removed_any = false
+    for i in 0..names.len() {
+        let nm = names[i].clone()
+        if i > 0u64 {
+            b.push_str("\n")
+        }
+        if nm.starts_with("@") {
+            let sel_opt: Option<xb_commands.EntitySelector> = try {
+                .Some(xb_commands.parse_selector_str(nm)?)
+            } catch {
+                xb_commands.ParseError { message: _, cursor: _ } => .None,
+            }
+            match sel_opt {
+                .Some(sel) => {
+                    let conns = extra_resolve_targets(mut srv, sel, conn_raw, player_name, px, py, pz, yaw, pitch)
+                    let msg = op_handle_targets(mut srv, op, conns.view_of())
+                    if names.len() == 1u64 {
+                        return msg
+                    }
+                    b.push_str(msg)
+                },
+                .None => b.push_str("Unknown or incomplete command. See below for error"),
+            }
+            continue
+        }
+        let pr = extra_profile(srv, nm)
+        let u = pr.0
+        let dname = pr.1
+        if op {
+            if access_op_add(mut srv, u, dname.clone(), target_level) {
+                let conn = extra_find_conn_by_name(srv, dname)
+                if conn != 0u64 {
+                    op_apply_online_level(mut srv, conn, target_level)
+                } else {
+                    op_publish_runtime_level(mut srv, dname, target_level)
+                }
+                b.push_str("Made $dname a server operator")
+            } else {
+                b.push_str("Nothing changed. The player is already an operator")
+            }
+        } else if access_op_remove(mut srv, u, dname.clone()) {
+            let conn = extra_find_conn_by_name(srv, dname)
+            if conn != 0u64 {
+                op_apply_online_level(mut srv, conn, 0u8)
+            } else {
+                op_publish_runtime_level(mut srv, dname, 0u8)
+            }
+            b.push_str("Made $dname no longer a server operator")
+            removed_any = true
+        } else if !srv.access.ops_protected && ac_op_level_for(srv, ac_uuid_norm(u), dname) == 0u8 {
+            let conn = extra_find_conn_by_name(srv, dname)
+            let stale_lvl = if conn != 0u64 {
+                match srv.sessions.get_view(conn) {
+                    .Some(ts) => ts.op_level,
+                    .None => 0u8,
+                }
+            } else {
+                0u8
+            }
+            if stale_lvl > 0u8 {
+                op_apply_online_level(mut srv, conn, 0u8)
+                b.push_str("Made $dname no longer a server operator")
+                removed_any = true
+            } else {
+                b.push_str("Nothing changed. The player is not an operator")
+            }
+        } else {
+            b.push_str("Nothing changed. The player is not an operator")
+        }
+    }
+    if !op && removed_any {
+        let _ = access_kick_unlisted(mut srv)
+    }
+    b.finish()
+}

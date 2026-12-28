@@ -1,0 +1,2008 @@
+/// Exact MC 26.4.1 Vanilla underground/patch feature ports mirroring Rust
+/// `worldgen/src/feature/{disk,lake,spring,geode,dripstone,patch,misc,crevasse,states}.rs`
+/// and `tree/roots.rs`. Pure package (`caps: []`).
+namespace xb_worldgen
+
+// ---------------------------------------------------------------------------
+// Direction constants (`Direction.VALUES` order: D, U, N, S, W, E)
+// ---------------------------------------------------------------------------
+
+priv const UP_DIR_DOWN: u8 = 0u8
+priv const UP_DIR_UP: u8 = 1u8
+priv const UP_DIR_NORTH: u8 = 2u8
+priv const UP_DIR_SOUTH: u8 = 3u8
+priv const UP_DIR_WEST: u8 = 4u8
+priv const UP_DIR_EAST: u8 = 5u8
+
+priv fn up_dir_step(dir: u8) -> (i32, i32, i32) {
+    match dir {
+        0u8 => (0, -1, 0),
+        1u8 => (0, 1, 0),
+        2u8 => (0, 0, -1),
+        3u8 => (0, 0, 1),
+        4u8 => (-1, 0, 0),
+        _ => (1, 0, 0),
+    }
+}
+
+priv fn up_dir_opp(dir: u8) -> u8 {
+    match dir {
+        0u8 => 1u8,
+        1u8 => 0u8,
+        2u8 => 3u8,
+        3u8 => 2u8,
+        4u8 => 5u8,
+        _ => 4u8,
+    }
+}
+
+priv fn up_dir_name(dir: u8) -> str {
+    match dir {
+        0u8 => "down",
+        1u8 => "up",
+        2u8 => "north",
+        3u8 => "south",
+        4u8 => "west",
+        _ => "east",
+    }
+}
+
+priv fn up_dir_axis(dir: u8) -> u8 {
+    match dir {
+        0u8 | 1u8 => 1u8,
+        2u8 | 3u8 => 2u8,
+        _ => 0u8,
+    }
+}
+
+priv fn up_dir_axis_name(dir: u8) -> str {
+    match up_dir_axis(dir) {
+        0u8 => "x",
+        1u8 => "y",
+        _ => "z",
+    }
+}
+
+priv fn up_dir_is_horiz(dir: u8) -> bool {
+    dir >= 2u8
+}
+
+priv fn up_dir_clockwise(dir: u8) -> u8 {
+    match dir {
+        2u8 => 5u8,
+        3u8 => 4u8,
+        4u8 => 2u8,
+        5u8 => 3u8,
+        _ => 2u8,
+    }
+}
+
+priv fn up_horiz_plane_dir(i: u64) -> u8 {
+    match i {
+        0u64 => UP_DIR_NORTH,
+        1u64 => UP_DIR_EAST,
+        2u64 => UP_DIR_SOUTH,
+        _ => UP_DIR_WEST,
+    }
+}
+
+priv fn up_horiz_2d_dir(i: u64) -> u8 {
+    match i {
+        0u64 => UP_DIR_NORTH,
+        1u64 => UP_DIR_SOUTH,
+        2u64 => UP_DIR_WEST,
+        _ => UP_DIR_EAST,
+    }
+}
+
+priv fn up_abs_i32(v: i32) -> i32 {
+    if v < 0 { -v } else { v }
+}
+
+priv fn up_dist_sqr_i32(ax: i32, ay: i32, az: i32, bx: i32, by: i32, bz: i32) -> i32 {
+    let dx = ax - bx
+    let dy = ay - by
+    let dz = az - bz
+    dx * dx + dy * dy + dz * dz
+}
+
+priv fn up_dist_sqr_f64(ax: i32, ay: i32, az: i32, bx: i32, by: i32, bz: i32) -> f64 {
+    let dx = (ax - bx).to_f64()
+    let dy = (ay - by).to_f64()
+    let dz = (az - bz).to_f64()
+    dx * dx + dy * dy + dz * dz
+}
+
+priv fn up_dist_manhattan(ax: i32, ay: i32, az: i32, bx: i32, by: i32, bz: i32) -> i32 {
+    let xd = up_abs_i32(ax - bx).to_f32()
+    let yd = up_abs_i32(ay - by).to_f32()
+    let zd = up_abs_i32(az - bz).to_f32()
+    (xd + yd + zd).to_i32()
+}
+
+priv fn up_closer_than(ax: i32, ay: i32, az: i32, bx: i32, by: i32, bz: i32, dist: f64) -> bool {
+    up_dist_sqr_f64(ax, ay, az, bx, by, bz) < dist * dist
+}
+
+// ---------------------------------------------------------------------------
+// Fisher-Yates shuffle & Marsaglia polar FloatProvider sampling
+// ---------------------------------------------------------------------------
+
+priv fn up_java_shuffle_u8(mut list: [u8; 6], len: u64, mut rng: xb_rng.WorldgenRandom) {
+    loop (i: u64 = len) {
+        if i <= 1u64 { break }
+        let swap_to = rng.next_int_bounded(i.to_i32()).to_u64()
+        let tmp = list[i - 1u64]
+        list[i - 1u64] = list[swap_to]
+        list[swap_to] = tmp
+        continue(i - 1u64)
+    }
+}
+
+priv fn up_java_shuffle_i32(mut list: [i32; 18], len: u64, mut rng: xb_rng.WorldgenRandom) {
+    loop (i: u64 = len) {
+        if i <= 1u64 { break }
+        let swap_to = rng.next_int_bounded(i.to_i32()).to_u64()
+        let tmp = list[i - 1u64]
+        list[i - 1u64] = list[swap_to]
+        list[swap_to] = tmp
+        continue(i - 1u64)
+    }
+}
+
+priv fn up_shuffled_dirs(mut rng: xb_rng.WorldgenRandom) -> [u8; 6] {
+    let list: [u8; 6] = [0u8, 1u8, 2u8, 3u8, 4u8, 5u8]
+    up_java_shuffle_u8(mut list, 6u64, mut rng)
+    list
+}
+
+/// Marsaglia polar `FloatProvider.sample` matching Vanilla `ClampedNormalFloat`.
+priv fn up_marsaglia_float_sample(p: FloatProvider, mut rng: xb_rng.WorldgenRandom) -> f32 {
+    match p {
+        .Constant(v) => v,
+        .Uniform(lo, hi) => {
+            if hi <= lo { lo } else { rng.next_float() * (hi - lo) + lo }
+        },
+        .ClampedNormal(mean, dev, lo, hi) => {
+            let v = mean + ft_rng_next_gaussian(mut rng).to_f32() * dev
+            if v < lo {
+                lo
+            } else {
+                ds_java_min(v.to_f64(), hi.to_f64()).to_f32()
+            }
+        },
+        .Trapezoid(lo, hi, plateau) => {
+            if hi <= lo {
+                return lo
+            }
+            let range = hi - lo
+            let pc = xb_math.clamp_f32(plateau, 0.0f32, range)
+            let ramp = (range - pc) * 0.5f32
+            let a = rng.next_float() * (range - ramp)
+            let b = rng.next_float() * ramp
+            lo + a + b
+        },
+    }
+}
+
+priv fn up_rand_offset(rad: i32, mut rng: xb_rng.WorldgenRandom) -> i32 {
+    if rad <= 0 {
+        0
+    } else {
+        rng.next_int_bounded(rad) - rng.next_int_bounded(rad)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// JDK `HashSet<BlockPos>` iteration-order table (`UpPosSet`)
+// ---------------------------------------------------------------------------
+
+@overflow(wrap)
+priv fn up_java_hash_pos(pos: xb_math.BlockPos) -> u64 {
+    let h = (pos.y + pos.z * 31) * 31 + pos.x
+    let hu = h.cast_unsigned()
+    (hu ^ (hu >> 16u32)).to_u64()
+}
+
+/// Faithful emulation of `java.util.HashSet<BlockPos>` bucket layout and resize order.
+pub struct UpPosSet {
+    pub buckets: Vec<Vec<xb_math.BlockPos>>,
+    pub threshold: u64,
+    pub size: u64,
+}
+
+pub fn UpPosSet.new() -> UpPosSet {
+    UpPosSet {
+        buckets: [],
+        threshold: 0u64,
+        size: 0u64,
+    }
+}
+
+pub fn UpPosSet.is_empty(s: UpPosSet) -> bool {
+    s.size == 0u64
+}
+
+pub fn UpPosSet.resize(mut s: UpPosSet) {
+    let old_cap = s.buckets.len()
+    let new_cap = old_cap * 2u64
+    let next: Vec<Vec<xb_math.BlockPos>> = Vec.with_capacity(new_cap)
+    for _ in 0u64..new_cap {
+        next.push([])
+    }
+    for bi in 0u64..old_cap {
+        let b_len = s.buckets[bi].len()
+        let lo: Vec<xb_math.BlockPos> = []
+        let hi: Vec<xb_math.BlockPos> = []
+        for j in 0u64..b_len {
+            let p = s.buckets[bi][j]
+            if (up_java_hash_pos(p) & old_cap) == 0u64 {
+                lo.push(p)
+            } else {
+                hi.push(p)
+            }
+        }
+        next[bi] = move lo
+        next[bi + old_cap] = move hi
+    }
+    s.buckets = move next
+    s.threshold = (new_cap * 3u64) / 4u64
+}
+
+pub fn UpPosSet.add(mut s: UpPosSet, pos: xb_math.BlockPos) -> bool {
+    if s.buckets.is_empty() {
+        for _ in 0u64..16u64 {
+            s.buckets.push([])
+        }
+        s.threshold = 12u64
+    }
+    let idx = up_java_hash_pos(pos) & (s.buckets.len() - 1u64)
+    let cur_len = s.buckets[idx].len()
+    for i in 0u64..cur_len {
+        let q = s.buckets[idx][i]
+        if q.x == pos.x && q.y == pos.y && q.z == pos.z {
+            return false
+        }
+    }
+    s.buckets[idx].push(pos)
+    s.size += 1u64
+    if s.buckets[idx].len() >= 9u64 && s.buckets.len() < 64u64 {
+        s.resize()
+    }
+    if s.size > s.threshold {
+        s.resize()
+    }
+    true
+}
+
+pub fn UpPosSet.to_ordered_vec(s: UpPosSet) -> Vec<xb_math.BlockPos> {
+    let out: Vec<xb_math.BlockPos> = Vec.with_capacity(s.size)
+    for bi in 0u64..s.buckets.len() {
+        let b_len = s.buckets[bi].len()
+        for j in 0u64..b_len {
+            out.push(s.buckets[bi][j])
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Block identity, BlockSet matching, fluid/shape/visibility queries
+// ---------------------------------------------------------------------------
+
+priv fn up_is_same_block(r: Region3x3, a: u32, b: u32) -> bool {
+    if b == 0xFFFFFFFFu32 || a == 0xFFFFFFFFu32 {
+        return false
+    }
+    if a == b {
+        return true
+    }
+    if r.resolver.registry is .Some(reg) {
+        if reg.state_by_id(a) is .Some(sa) {
+            if reg.state_by_id(b) is .Some(sb) {
+                return sa.block_id == sb.block_id
+            }
+        }
+        return false
+    }
+    ds_is_same_block(r, a, b)
+}
+
+priv fn up_block_set_matches(pack: FeatureDataPack, set_idx: u32, r: Region3x3, state: u32) -> bool {
+    let si = set_idx.to_u64()
+    if si >= pack.block_sets.len() {
+        return false
+    }
+    let bs = pack.block_sets[si]
+    match bs.kind {
+        .Empty => false,
+        .Tag => pack.tags.contains_id(bs.tag_idx, state),
+        .Blocks => {
+            let start = bs.blocks_start.to_u64()
+            let count = bs.blocks_count.to_u64()
+            for i in 0u64..count {
+                if start + i < pack.block_set_states.len() {
+                    if up_is_same_block(r, state, pack.block_set_states[start + i]) {
+                        return true
+                    }
+                }
+            }
+            false
+        },
+    }
+}
+
+priv fn up_block_set_random_state(
+    pack: FeatureDataPack,
+    set_idx: u32,
+    r: Region3x3,
+    mut rng: xb_rng.WorldgenRandom,
+) -> Option<u32> {
+    let si = set_idx.to_u64()
+    if si >= pack.block_sets.len() {
+        return .None
+    }
+    let bs = pack.block_sets[si]
+    match bs.kind {
+        .Empty => .None,
+        .Blocks => {
+            if bs.blocks_count == 0u32 {
+                return .None
+            }
+            let pick = rng.next_int_bounded(bs.blocks_count.to_i32()).to_u64()
+            let pos = bs.blocks_start.to_u64() + pick
+            if pos < pack.block_set_states.len() {
+                .Some(pack.block_set_states[pos])
+            } else {
+                .None
+            }
+        },
+        .Tag => {
+            let ti = bs.tag_idx.to_u64()
+            if ti >= pack.tags.tag_lens.len() || pack.tags.tag_lens[ti] == 0u32 {
+                return .None
+            }
+            let start = pack.tags.tag_starts[ti].to_u64()
+            let len = pack.tags.tag_lens[ti].to_u64()
+            if r.resolver.registry is .Some(reg) {
+                let unique: Vec<u32> = []
+                let last_bid: u32 = 0xFFFFFFFFu32
+                for i in 0u64..len {
+                    let st = pack.tags.members[start + i]
+                    if reg.state_by_id(st) is .Some(sr) {
+                        if sr.block_id != last_bid {
+                            last_bid = sr.block_id
+                            if reg.block_by_id(sr.block_id) is .Some(blk) {
+                                unique.push(blk.default_state_id)
+                            }
+                        }
+                    }
+                }
+                if unique.is_empty() {
+                    return .None
+                }
+                let pick = rng.next_int_bounded(unique.len().to_i32()).to_u64()
+                .Some(unique[pick])
+            } else {
+                let pick = rng.next_int_bounded(len.to_i32()).to_u64()
+                .Some(pack.tags.members[start + pick])
+            }
+        },
+    }
+}
+
+priv fn up_is_visible_from_outside(r: Region3x3, state: u32) -> bool {
+    if r.resolver.registry is .Some(reg) {
+        if reg.state_by_id(state) is .Some(sr) {
+            return !sr.occludes
+        }
+    }
+    !r.is_solid_state(state)
+}
+
+priv fn up_is_collision_full_block(r: Region3x3, state: u32) -> bool {
+    if r.resolver.registry is .Some(reg) {
+        let boxes = reg.collision_boxes(state)
+        if boxes.is_empty() {
+            return false
+        }
+        if boxes.len() == 1u64 {
+            let b0 = boxes[0]
+            return b0.min_x <= 0.0 && b0.max_x >= 1.0
+                && b0.min_y <= 0.0 && b0.max_y >= 1.0
+                && b0.min_z <= 0.0 && b0.max_z >= 1.0
+        }
+        for d in 0u8..6u8 {
+            if !ft_shape_face_full(boxes, d) {
+                return false
+            }
+        }
+        return true
+    }
+    r.is_solid_state(state)
+}
+
+priv fn up_can_attach_to_face(r: Region3x3, neighbour_state: u32, face_dir: u8) -> bool {
+    let opp = up_dir_opp(face_dir)
+    if ft_is_face_sturdy(r, neighbour_state, opp) {
+        return true
+    }
+    if r.resolver.registry is .Some(reg) {
+        return ft_shape_face_full(reg.collision_boxes(neighbour_state), opp)
+    }
+    r.is_solid_state(neighbour_state)
+}
+
+priv fn up_is_air_or_water_block(r: Region3x3, state: u32) -> bool {
+    r.resolver.is_air(state) || ds_is_water_block(r, state)
+}
+
+priv fn up_is_water_source_block(r: Region3x3, state: u32) -> bool {
+    if ds_is_water_block(r, state) {
+        if r.resolver.registry is .Some(reg) {
+            return ft_water_is_source_prop(reg, state)
+        }
+        return state == r.resolver.blocks.water
+    }
+    false
+}
+
+priv fn up_has_non_empty_fluid(r: Region3x3, state: u32) -> bool {
+    ft_has_fluid_state(r, state) || ds_is_water_fluid(r, state) || ds_is_lava_block(r, state)
+}
+
+priv fn up_is_fluid_water(r: Region3x3, state: u32) -> bool {
+    ft_has_water_fluid(r, state) || ds_is_water_fluid(r, state)
+}
+
+priv fn up_is_fluid_lava(r: Region3x3, state: u32) -> bool {
+    ds_is_lava_block(r, state)
+}
+
+priv fn up_is_solid_render(r: Region3x3, state: u32) -> bool {
+    if r.resolver.registry is .Some(reg) {
+        if reg.state_by_id(state) is .Some(sr) {
+            return sr.occludes
+        }
+    }
+    r.is_solid_state(state)
+}
+
+/// Share one provider evaluator with trees and vegetation. Keep the
+/// recursion depth when a nested provider is entered by a patch.
+pub fn up_eval_state_provider_optional(
+    pack: FeatureDataPack,
+    idx: u32,
+    r: Region3x3,
+    mut rng: xb_rng.WorldgenRandom,
+    x: i32,
+    y: i32,
+    z: i32,
+    depth: i32,
+) -> Option<u32> {
+    sp_eval_in_region(pack.state_arena, idx, pack.pred_arena, pack.tags, r, false, 0i64, mut rng, x, y, z, depth)
+}
+
+pub fn up_eval_state_provider(
+    pack: FeatureDataPack,
+    idx: u32,
+    r: Region3x3,
+    mut rng: xb_rng.WorldgenRandom,
+    x: i32,
+    y: i32,
+    z: i32,
+    depth: i32,
+) -> u32 {
+    match up_eval_state_provider_optional(pack, idx, r, mut rng, x, y, z, depth) {
+        .Some(st) => st,
+        .None => r.get_block(x, y, z),
+    }
+}
+
+priv fn up_eval_state_provider_zoomed(
+    pack: FeatureDataPack,
+    idx: u32,
+    r: Region3x3,
+    biome_zoom_seed: i64,
+    mut rng: xb_rng.WorldgenRandom,
+    x: i32,
+    y: i32,
+    z: i32,
+    depth: i32,
+) -> u32 {
+    match sp_eval_in_region(pack.state_arena, idx, pack.pred_arena, pack.tags, r, true, biome_zoom_seed, mut rng, x, y, z, depth) {
+        .Some(st) => st,
+        .None => r.get_block(x, y, z),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Disk (`disk.rs`)
+// ---------------------------------------------------------------------------
+
+priv fn up_place_disk_impl(
+    mut r: Region3x3,
+    origin: xb_math.BlockPos,
+    config: DiskConfigDef,
+    int_arena: IntProviderArena,
+    state_arena: StateProviderArena,
+    pred_arena: BlockPredicateArena,
+    tags: BlockTagTable,
+    mut rng: xb_rng.WorldgenRandom,
+    use_pack: bool,
+    pack: FeatureDataPack,
+) -> bool {
+    let rad = int_arena.sample(config.radius_ip, mut rng)
+    if rad < 0 {
+        return false
+    }
+    let r2 = rad * rad
+    let top = origin.y + config.half_height
+    let bottom = origin.y - config.half_height - 1
+    let placed_any = false
+    loop (wz: i32 = origin.z - rad) {
+        if wz > origin.z + rad { break }
+        loop (wx: i32 = origin.x - rad) {
+            if wx > origin.x + rad { break }
+            let dx = wx - origin.x
+            let dz = wz - origin.z
+            if dx * dx + dz * dz <= r2 {
+                let col_placed = false
+                let placed_above = false
+                let wy = top
+                while wy > bottom {
+                    if pred_arena.test(config.target_pred_idx, r, tags, wx, wy, wz) {
+                        let st_opt: Option<u32> = if use_pack {
+                            up_eval_state_provider_optional(pack, config.state_provider_idx, r, mut rng, wx, wy, wz, 0)
+                        } else {
+                            .Some(state_arena.get_state_with_resolver(config.state_provider_idx, r.resolver, mut rng, wx, wy, wz))
+                        }
+                        if st_opt is .Some(st) {
+                            let _ = r.set_block(wx, wy, wz, st)
+                            if !placed_above {
+                                r.mark_above_for_post_processing(wx, wy, wz)
+                            }
+                            col_placed = true
+                            placed_above = true
+                        }
+                    } else {
+                        placed_above = false
+                    }
+                    wy -= 1
+                }
+                if col_placed {
+                    placed_any = true
+                }
+            }
+            continue(wx + 1)
+        }
+        continue(wz + 1)
+    }
+    placed_any
+}
+
+pub fn up_place_disk_core(
+    mut r: Region3x3,
+    origin: xb_math.BlockPos,
+    config: DiskConfigDef,
+    int_arena: IntProviderArena,
+    state_arena: StateProviderArena,
+    pred_arena: BlockPredicateArena,
+    tags: BlockTagTable,
+    mut rng: xb_rng.WorldgenRandom,
+) -> bool {
+    let dummy = FeatureDataPack.empty(r.resolver)
+    up_place_disk_impl(mut r, origin, config, int_arena, state_arena, pred_arena, tags, mut rng, false, dummy)
+}
+
+pub fn place_disk_feature_in_pack(
+    pack: FeatureDataPack,
+    mut r: Region3x3,
+    origin: xb_math.BlockPos,
+    config: DiskConfigDef,
+    mut rng: xb_rng.WorldgenRandom,
+) -> bool {
+    up_place_disk_impl(mut r, origin, config, pack.int_arena, pack.state_arena, pack.pred_arena, pack.tags, mut rng, true, pack)
+}
+
+// ---------------------------------------------------------------------------
+// Lake (`lake.rs`)
+// ---------------------------------------------------------------------------
+
+priv fn up_lake_get(grid: [u64; 32], xx: i32, zz: i32, yy: i32) -> bool {
+    let idx = ((xx * 16 + zz) * 8 + yy).to_u64()
+    ((grid[idx >> 6u64] >> (idx & 63u64)) & 1u64) != 0u64
+}
+
+priv fn up_lake_is_border(grid: [u64; 32], xx: i32, zz: i32, yy: i32) -> bool {
+    !up_lake_get(grid, xx, zz, yy)
+        && ((xx < 15 && up_lake_get(grid, xx + 1, zz, yy))
+            || (xx > 0 && up_lake_get(grid, xx - 1, zz, yy))
+            || (zz < 15 && up_lake_get(grid, xx, zz + 1, yy))
+            || (zz > 0 && up_lake_get(grid, xx, zz - 1, yy))
+            || (yy < 7 && up_lake_get(grid, xx, zz, yy + 1))
+            || (yy > 0 && up_lake_get(grid, xx, zz, yy - 1)))
+}
+
+priv fn up_place_lake_impl(
+    mut r: Region3x3,
+    origin: xb_math.BlockPos,
+    config: LakeConfigDef,
+    mut rng: xb_rng.WorldgenRandom,
+    use_pack: bool,
+    pack: FeatureDataPack,
+    has_extra: bool,
+    extra: LakeExtraDef,
+) -> bool {
+    if origin.y <= r.min_y + 4 {
+        return false
+    }
+    let ox = origin.x - 8
+    let oy = origin.y - 4
+    let oz = origin.z - 8
+    let grid: [u64; 32] = [0u64; 32]
+    let spots = rng.next_int_bounded(4) + 4
+    for _ in 0u64..spots.to_u64() {
+        let xr = rng.next_double() * 6.0 + 3.0
+        let yr = rng.next_double() * 4.0 + 2.0
+        let zr = rng.next_double() * 6.0 + 3.0
+        let xp = rng.next_double() * (16.0 - xr - 2.0) + 1.0 + xr / 2.0
+        let yp = rng.next_double() * (8.0 - yr - 4.0) + 2.0 + yr / 2.0
+        let zp = rng.next_double() * (16.0 - zr - 2.0) + 1.0 + zr / 2.0
+        loop (xx: i32 = 1) {
+            if xx >= 15 { break }
+            loop (zz: i32 = 1) {
+                if zz >= 15 { break }
+                loop (yy: i32 = 1) {
+                    if yy >= 7 { break }
+                    let xd = (xx.to_f64() - xp) / (xr / 2.0)
+                    let yd = (yy.to_f64() - yp) / (yr / 2.0)
+                    let zd = (zz.to_f64() - zp) / (zr / 2.0)
+                    if xd * xd + yd * yd + zd * zd < 1.0 {
+                        let idx = ((xx * 16 + zz) * 8 + yy).to_u64()
+                        let w = idx >> 6u64
+                        grid[w] = grid[w] | (1u64 << (idx & 63u64))
+                    }
+                    continue(yy + 1)
+                }
+                continue(zz + 1)
+            }
+            continue(xx + 1)
+        }
+    }
+    let fluid = if has_extra {
+        up_eval_state_provider(pack, extra.fluid_provider_idx, r, mut rng, ox, oy, oz, 0)
+    } else {
+        config.fluid_state
+    }
+    let cave_air = r.resolver.cave_air
+    loop (xx: i32 = 0) {
+        if xx >= 16 { break }
+        loop (zz: i32 = 0) {
+            if zz >= 16 { break }
+            loop (yy: i32 = 0) {
+                if yy >= 8 { break }
+                if up_lake_is_border(grid, xx, zz, yy) {
+                    let wx = ox + xx
+                    let wy = oy + yy
+                    let wz = oz + zz
+                    let st = r.get_block(wx, wy, wz)
+                    if yy >= 4 && up_has_non_empty_fluid(r, st) {
+                        return false
+                    }
+                    if yy < 4 && !r.is_solid_state(st) && st != fluid {
+                        return false
+                    }
+                    if has_extra && !pack.pred_arena.test(extra.can_place_feature_pred_idx, r, pack.tags, wx, wy, wz) {
+                        return false
+                    }
+                }
+                continue(yy + 1)
+            }
+            continue(zz + 1)
+        }
+        continue(xx + 1)
+    }
+    loop (px: i32 = 0) {
+        if px >= 16 { break }
+        loop (pz: i32 = 0) {
+            if pz >= 16 { break }
+            loop (py: i32 = 0) {
+                if py >= 8 { break }
+                if up_lake_get(grid, px, pz, py) {
+                    let wx = ox + px
+                    let wy = oy + py
+                    let wz = oz + pz
+                    let ok = if has_extra {
+                        pack.pred_arena.test(extra.can_replace_with_air_or_fluid_pred_idx, r, pack.tags, wx, wy, wz)
+                    } else {
+                        !r.is_cannot_replace_state(r.get_block(wx, wy, wz))
+                    }
+                    if ok {
+                        let place_air = py >= 4
+                        let _ = r.set_block(wx, wy, wz, if place_air { cave_air } else { fluid })
+                        if place_air {
+                            r.mark_above_for_post_processing(wx, wy, wz)
+                        }
+                    }
+                }
+                continue(py + 1)
+            }
+            continue(pz + 1)
+        }
+        continue(px + 1)
+    }
+    let barrier = if has_extra {
+        up_eval_state_provider(pack, extra.barrier_provider_idx, r, mut rng, ox, oy, oz, 0)
+    } else {
+        config.barrier_state
+    }
+    if !r.resolver.is_air(barrier) {
+        loop (bx: i32 = 0) {
+            if bx >= 16 { break }
+            loop (bz: i32 = 0) {
+                if bz >= 16 { break }
+                loop (by: i32 = 0) {
+                    if by >= 8 { break }
+                    if up_lake_is_border(grid, bx, bz, by) && (by < 4 || rng.next_int_bounded(2) != 0) {
+                        let wx = ox + bx
+                        let wy = oy + by
+                        let wz = oz + bz
+                        let cur = r.get_block(wx, wy, wz)
+                        let ok = if has_extra {
+                            pack.pred_arena.test(extra.can_replace_with_barrier_pred_idx, r, pack.tags, wx, wy, wz)
+                        } else {
+                            !r.is_cannot_replace_state(cur)
+                        }
+                        if r.is_solid_state(cur) && ok {
+                            let _ = r.set_block(wx, wy, wz, barrier)
+                            r.mark_above_for_post_processing(wx, wy, wz)
+                        }
+                    }
+                    continue(by + 1)
+                }
+                continue(bz + 1)
+            }
+            continue(bx + 1)
+        }
+    }
+    if up_is_fluid_water(r, fluid) {
+        let sea_level = r.dim.sea_level()
+        let ice = r.resolver.blocks.ice
+        loop (fx: i32 = 0) {
+            if fx >= 16 { break }
+            loop (fz: i32 = 0) {
+                if fz >= 16 { break }
+                let wx = ox + fx
+                let wy = oy + 4
+                let wz = oz + fz
+                if wy >= r.min_y && wy < r.max_y {
+                    let bid = r.get_biome(wx, wy, wz)
+                    let climate = if use_pack {
+                        match pack.biome_data(bid) {
+                            .Some(bd) => bd.climate,
+                            .None => BiomeClimate.default_for_biome(bid),
+                        }
+                    } else {
+                        BiomeClimate.default_for_biome(bid)
+                    }
+                    if biome_cold_enough_to_snow(climate, wx, wy, wz, sea_level)
+                        && up_is_water_source_block(r, r.get_block(wx, wy, wz)) {
+                        let ok = if has_extra {
+                            pack.pred_arena.test(extra.can_replace_with_air_or_fluid_pred_idx, r, pack.tags, wx, wy, wz)
+                        } else {
+                            !r.is_cannot_replace_state(r.get_block(wx, wy, wz))
+                        }
+                        if ok {
+                            let _ = r.set_block(wx, wy, wz, ice)
+                        }
+                    }
+                }
+                continue(fz + 1)
+            }
+            continue(fx + 1)
+        }
+    }
+    true
+}
+
+pub fn up_place_lake_core(
+    mut r: Region3x3,
+    origin: xb_math.BlockPos,
+    config: LakeConfigDef,
+    mut rng: xb_rng.WorldgenRandom,
+) -> bool {
+    let dummy_pack = FeatureDataPack.empty(r.resolver)
+    let dummy_ex = LakeExtraDef {
+        fluid_provider_idx: 0u32,
+        barrier_provider_idx: 0u32,
+        can_place_feature_pred_idx: 0u32,
+        can_replace_with_air_or_fluid_pred_idx: 0u32,
+        can_replace_with_barrier_pred_idx: 0u32,
+    }
+    up_place_lake_impl(mut r, origin, config, mut rng, false, dummy_pack, false, dummy_ex)
+}
+
+pub fn place_lake_feature_in_pack(
+    pack: FeatureDataPack,
+    feat_idx: u32,
+    mut r: Region3x3,
+    origin: xb_math.BlockPos,
+    config: LakeConfigDef,
+    mut rng: xb_rng.WorldgenRandom,
+) -> bool {
+    if pack.lake_extra_map.lookup(feat_idx) is .Some(ei) {
+        let eu = ei.to_u64()
+        if eu < pack.lake_extras.len() {
+            return up_place_lake_impl(mut r, origin, config, mut rng, true, pack, true, pack.lake_extras[eu])
+        }
+    }
+    let dummy_ex = LakeExtraDef {
+        fluid_provider_idx: 0u32,
+        barrier_provider_idx: 0u32,
+        can_place_feature_pred_idx: 0u32,
+        can_replace_with_air_or_fluid_pred_idx: 0u32,
+        can_replace_with_barrier_pred_idx: 0u32,
+    }
+    up_place_lake_impl(mut r, origin, config, mut rng, true, pack, false, dummy_ex)
+}
+
+// ---------------------------------------------------------------------------
+// Spring (`spring.rs`)
+// ---------------------------------------------------------------------------
+
+priv fn up_spring_valid_state(
+    r: Region3x3,
+    config: SpringConfigDef,
+    use_set: bool,
+    pack: FeatureDataPack,
+    set_idx: u32,
+    state: u32,
+) -> bool {
+    if use_set {
+        return up_block_set_matches(pack, set_idx, r, state)
+    }
+    if config.valid_blocks.is_empty() {
+        return false
+    }
+    for i in 0u64..config.valid_blocks.len() {
+        if up_is_same_block(r, state, config.valid_blocks[i]) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn up_place_spring_impl(
+    mut r: Region3x3,
+    origin: xb_math.BlockPos,
+    config: SpringConfigDef,
+    use_set: bool,
+    pack: FeatureDataPack,
+    set_idx: u32,
+) -> bool {
+    if !up_spring_valid_state(r, config, use_set, pack, set_idx, r.get_block(origin.x, origin.y + 1, origin.z)) {
+        return false
+    }
+    let below_st = r.get_block(origin.x, origin.y - 1, origin.z)
+    if config.requires_block_below && !up_spring_valid_state(r, config, use_set, pack, set_idx, below_st) {
+        return false
+    }
+    let cur = r.get_block(origin.x, origin.y, origin.z)
+    if !r.resolver.is_air(cur) && !up_spring_valid_state(r, config, use_set, pack, set_idx, cur) {
+        return false
+    }
+    let nb: [u32; 5] = [
+        r.get_block(origin.x - 1, origin.y, origin.z),
+        r.get_block(origin.x + 1, origin.y, origin.z),
+        r.get_block(origin.x, origin.y, origin.z - 1),
+        r.get_block(origin.x, origin.y, origin.z + 1),
+        below_st,
+    ]
+    let rocks: i32 = 0
+    let holes: i32 = 0
+    for i in 0u64..5u64 {
+        let st = nb[i]
+        if up_spring_valid_state(r, config, use_set, pack, set_idx, st) {
+            rocks += 1
+        }
+        if r.resolver.is_air(st) {
+            holes += 1
+        }
+    }
+    if rocks == config.rock_count && holes == config.hole_count {
+        let _ = r.set_block(origin.x, origin.y, origin.z, config.state_id)
+        let _ = r.schedule_fluid_tick(origin.x, origin.y, origin.z)
+        true
+    } else {
+        false
+    }
+}
+
+pub fn up_place_spring_core(
+    mut r: Region3x3,
+    origin: xb_math.BlockPos,
+    config: SpringConfigDef,
+) -> bool {
+    let dummy = FeatureDataPack.empty(r.resolver)
+    up_place_spring_impl(mut r, origin, config, false, dummy, 0u32)
+}
+
+pub fn place_spring_feature_in_pack(
+    pack: FeatureDataPack,
+    feat_idx: u32,
+    mut r: Region3x3,
+    origin: xb_math.BlockPos,
+    config: SpringConfigDef,
+) -> bool {
+    if pack.spring_valid_set_map.lookup(feat_idx) is .Some(set_idx) {
+        return up_place_spring_impl(mut r, origin, config, true, pack, set_idx)
+    }
+    up_place_spring_impl(mut r, origin, config, false, pack, 0u32)
+}
+
+// ---------------------------------------------------------------------------
+// Geode (`geode.rs`)
+// ---------------------------------------------------------------------------
+
+priv fn up_geode_inv_sqrt(x: i32) -> f64 {
+    1.0 / std.f64.sqrt(x.to_f64())
+}
+
+priv fn up_geode_noise(seed: i64) -> xb_worldgen_noise.NoiseStack263 {
+    let mods: Vec<f64> = []
+    mods.push(1.0)
+    let params = xb_worldgen_noise.NoiseParameters263 {
+        base_amplitude: 1.0,
+        base_octave: -4,
+        octave_count: 1,
+        normalize: xb_worldgen_noise.Normalization263.Legacy,
+        amplitude_modifiers: mods,
+    }
+    let rs = xb_rng.RandomSource.legacy(seed)
+    xb_worldgen_noise.NormalNoise263.new(move params).create(mut rs)
+}
+
+priv fn up_can_cluster_grow_at_state(r: Region3x3, state: u32) -> bool {
+    if r.resolver.is_air(state) {
+        return true
+    }
+    if ds_is_water_block(r, state) {
+        if r.resolver.registry is .Some(reg) {
+            return ft_water_fluid_amount(reg, state) == 8u8
+        }
+        return state == r.resolver.blocks.water
+    }
+    false
+}
+
+priv fn up_geode_can_replace(
+    r: Region3x3,
+    use_pack: bool,
+    pack: FeatureDataPack,
+    cannot_rep_set: u32,
+    state: u32,
+) -> bool {
+    if use_pack {
+        return !up_block_set_matches(pack, cannot_rep_set, r, state)
+    }
+    !r.is_cannot_replace_state(state)
+}
+
+priv fn up_geode_is_invalid(
+    r: Region3x3,
+    use_pack: bool,
+    pack: FeatureDataPack,
+    invalid_set: u32,
+    state: u32,
+) -> bool {
+    if r.resolver.is_air(state) {
+        return true
+    }
+    if use_pack {
+        return up_block_set_matches(pack, invalid_set, r, state)
+    }
+    if pack.tags.find_tag("minecraft:geode_invalid_blocks") is .Some(ti) {
+        if pack.tags.tag_lens[ti.to_u64()] > 0u32 {
+            return pack.tags.contains_id(ti, state)
+        }
+    }
+    let b = r.resolver.blocks
+    state == b.bedrock || state == b.water || state == b.lava || state == b.ice || state == b.packed_ice || state == r.resolver.blue_ice
+}
+
+priv fn up_geode_safe_set(
+    mut r: Region3x3,
+    use_pack: bool,
+    pack: FeatureDataPack,
+    cannot_rep_set: u32,
+    x: i32,
+    y: i32,
+    z: i32,
+    state: u32,
+) {
+    if up_geode_can_replace(r, use_pack, pack, cannot_rep_set, r.get_block(x, y, z)) {
+        let _ = r.set_block(x, y, z, state)
+    }
+}
+
+priv fn up_resolve_non_air(r: Region3x3, name: str) -> u32 {
+    if r.resolver.registry is .Some(reg) {
+        let st_opt: Option<u32> = match reg.default_state_id(name) {
+            .Some(id) => .Some(id),
+            .None => if !name.starts_with("minecraft:") {
+                let full = "minecraft:$name"
+                reg.default_state_id(full)
+            } else {
+                .None
+            },
+        }
+        match st_opt {
+            .Some(id) => if id == r.resolver.blocks.air { 0xFFFFFFFFu32 } else { id },
+            .None => 0xFFFFFFFFu32,
+        }
+    } else {
+        let st = r.resolver.resolve(name)
+        if st == r.resolver.blocks.air || (st == r.resolver.blocks.stone && name != "minecraft:stone" && name != "stone") {
+            0xFFFFFFFFu32
+        } else {
+            st
+        }
+    }
+}
+
+priv fn up_place_geode_impl(
+    mut r: Region3x3,
+    origin: xb_math.BlockPos,
+    config: GeodeConfigDef,
+    mut rng: xb_rng.WorldgenRandom,
+    seed: i64,
+    use_pack: bool,
+    pack: FeatureDataPack,
+    ex: GeodeExtraDef,
+) -> bool {
+    let min_off = ex.min_gen_offset
+    let max_off = ex.max_gen_offset
+    let num_points = if use_pack {
+        pack.int_arena.sample(ex.distribution_points_ip, mut rng)
+    } else {
+        3 + rng.next_int_bounded(2)
+    }
+    if num_points < 0 {
+        return false
+    }
+    let owd_max = if use_pack {
+        let (_, mx) = ds_int_provider_bounds_depth(pack.int_arena, ex.outer_wall_distance_ip, 0)
+        mx
+    } else {
+        5
+    }
+    let crack_adj = num_points.to_f64() / (if owd_max == 0 { 1.0 } else { owd_max.to_f64() })
+    let inner_air = 1.0 / std.f64.sqrt(ex.layer_filling)
+    let innermost_layer = 1.0 / std.f64.sqrt(ex.layer_inner + crack_adj)
+    let inner_crust = 1.0 / std.f64.sqrt(ex.layer_middle + crack_adj)
+    let outer_crust = 1.0 / std.f64.sqrt(ex.layer_outer + crack_adj)
+    let crack_size = 1.0 / std.f64.sqrt(
+        ex.base_crack_size
+            + rng.next_double() / 2.0
+            + (if num_points > 3 { crack_adj } else { 0.0 })
+    )
+    let should_crack = rng.next_float() < config.crack_chance.to_f32()
+
+    let pts_x: Vec<i32> = []
+    let pts_y: Vec<i32> = []
+    let pts_z: Vec<i32> = []
+    let pts_off: Vec<i32> = []
+    let num_invalid: i32 = 0
+    for _ in 0u64..num_points.to_u64() {
+        let ox = if use_pack { pack.int_arena.sample(ex.outer_wall_distance_ip, mut rng) } else { 4 + rng.next_int_bounded(2) }
+        let oy = if use_pack { pack.int_arena.sample(ex.outer_wall_distance_ip, mut rng) } else { 4 + rng.next_int_bounded(2) }
+        let oz = if use_pack { pack.int_arena.sample(ex.outer_wall_distance_ip, mut rng) } else { 4 + rng.next_int_bounded(2) }
+        let px = origin.x + ox
+        let py = origin.y + oy
+        let pz = origin.z + oz
+        if up_geode_is_invalid(r, use_pack, pack, ex.invalid_blocks_set_idx, r.get_block(px, py, pz)) {
+            num_invalid += 1
+            if num_invalid > config.invalid_blocks_threshold {
+                return false
+            }
+        }
+        let poff = if use_pack { pack.int_arena.sample(ex.point_offset_ip, mut rng) } else { 1 + rng.next_int_bounded(2) }
+        pts_x.push(px)
+        pts_y.push(py)
+        pts_z.push(pz)
+        pts_off.push(poff)
+    }
+
+    let c_x: [i32; 3] = [0, 0, 0]
+    let c_y: [i32; 3] = [0, 0, 0]
+    let c_z: [i32; 3] = [0, 0, 0]
+    if should_crack {
+        let off_idx = rng.next_int_bounded(4)
+        let coff = num_points * 2 + 1
+        let (dx_c, dz_c): (i32, i32) = match off_idx {
+            0 => (coff, 0),
+            1 => (0, coff),
+            2 => (coff, coff),
+            _ => (0, 0),
+        }
+        c_x[0] = origin.x + dx_c
+        c_y[0] = origin.y + 7
+        c_z[0] = origin.z + dz_c
+        c_x[1] = origin.x + dx_c
+        c_y[1] = origin.y + 5
+        c_z[1] = origin.z + dz_c
+        c_x[2] = origin.x + dx_c
+        c_y[2] = origin.y + 1
+        c_z[2] = origin.z + dz_c
+    }
+
+    let noise = up_geode_noise(seed)
+    let n_pts = pts_x.len()
+    let max_boost = match noise.tight_perlin_abs_bound() {
+        .Some(b) => (b.to_f64() * std.f64.abs(ex.noise_multiplier) + 0.00001) * n_pts.to_f64(),
+        .None => 1.0e300,
+    }
+    let dyz_off: Vec<i32> = Vec.filled(n_pts, 0)
+    let invs: Vec<f64> = Vec.filled(n_pts, 0.0)
+    let pot_crystals: Vec<xb_math.BlockPos> = []
+    let air = r.resolver.blocks.air
+
+    loop (wz: i32 = origin.z + min_off) {
+        if wz > origin.z + max_off { break }
+        loop (wy: i32 = origin.y + min_off) {
+            if wy > origin.y + max_off { break }
+            let row_max = 0.0
+            for i in 0u64..n_pts {
+                let dz = wz - pts_z[i]
+                let dy = wy - pts_y[i]
+                let d = dy * dy + dz * dz + pts_off[i]
+                dyz_off[i] = d
+                row_max += up_geode_inv_sqrt(d)
+            }
+            if row_max + max_boost < outer_crust {
+                continue(wy + 1)
+            }
+            loop (wx: i32 = origin.x + min_off) {
+                if wx > origin.x + max_off { break }
+                let base_shell = 0.0
+                for i in 0u64..n_pts {
+                    let dx = wx - pts_x[i]
+                    let inv = up_geode_inv_sqrt(dx * dx + dyz_off[i])
+                    invs[i] = inv
+                    base_shell += inv
+                }
+                if base_shell + max_boost < outer_crust {
+                    continue(wx + 1)
+                }
+                let n_off = noise.get(wx.to_f64(), wy.to_f64(), wz.to_f64()).to_f64() * ex.noise_multiplier
+                let dist_shell = 0.0
+                for i in 0u64..n_pts {
+                    dist_shell += invs[i] + n_off
+                }
+                if dist_shell < outer_crust {
+                    continue(wx + 1)
+                }
+                let dist_crack = 0.0
+                if should_crack && dist_shell < inner_air {
+                    for ci in 0u64..3u64 {
+                        dist_crack += up_geode_inv_sqrt(up_dist_sqr_i32(wx, wy, wz, c_x[ci], c_y[ci], c_z[ci]) + ex.crack_point_offset) + n_off
+                    }
+                }
+                if should_crack && dist_crack >= crack_size && dist_shell < inner_air {
+                    up_geode_safe_set(mut r, use_pack, pack, ex.cannot_replace_set_idx, wx, wy, wz, air)
+                    for d in 0u8..6u8 {
+                        let (dx, dy, dz) = up_dir_step(d)
+                        let _ = r.schedule_fluid_tick(wx + dx, wy + dy, wz + dz)
+                    }
+                } else if dist_shell >= inner_air {
+                    let st = if use_pack {
+                        up_eval_state_provider(pack, ex.filling_provider_idx, r, mut rng, wx, wy, wz, 0)
+                    } else {
+                        config.filling_state
+                    }
+                    up_geode_safe_set(mut r, use_pack, pack, ex.cannot_replace_set_idx, wx, wy, wz, st)
+                } else if dist_shell >= innermost_layer {
+                    let use_alt = rng.next_float().to_f64() < config.use_alternate_layer0_chance
+                    let st = if use_alt {
+                        if use_pack { up_eval_state_provider(pack, ex.alternate_inner_layer_provider_idx, r, mut rng, wx, wy, wz, 0) } else { config.alternate_inner_state }
+                    } else {
+                        if use_pack { up_eval_state_provider(pack, ex.inner_layer_provider_idx, r, mut rng, wx, wy, wz, 0) } else { config.inner_layer_state }
+                    }
+                    up_geode_safe_set(mut r, use_pack, pack, ex.cannot_replace_set_idx, wx, wy, wz, st)
+                    if (!ex.placements_require_layer0_alternate || use_alt)
+                        && rng.next_float().to_f64() < ex.use_potential_placements_chance {
+                        pot_crystals.push(xb_math.BlockPos.new(wx, wy, wz))
+                    }
+                } else if dist_shell >= inner_crust {
+                    let st = if use_pack {
+                        up_eval_state_provider(pack, ex.middle_layer_provider_idx, r, mut rng, wx, wy, wz, 0)
+                    } else {
+                        config.middle_layer_state
+                    }
+                    up_geode_safe_set(mut r, use_pack, pack, ex.cannot_replace_set_idx, wx, wy, wz, st)
+                } else {
+                    let st = if use_pack {
+                        up_eval_state_provider(pack, ex.outer_layer_provider_idx, r, mut rng, wx, wy, wz, 0)
+                    } else {
+                        config.outer_layer_state
+                    }
+                    up_geode_safe_set(mut r, use_pack, pack, ex.cannot_replace_set_idx, wx, wy, wz, st)
+                }
+                continue(wx + 1)
+            }
+            continue(wy + 1)
+        }
+        continue(wz + 1)
+    }
+
+    let inner_list: Vec<u32> = []
+    if use_pack {
+        let s = ex.inner_placements_start.to_u64()
+        let c = ex.inner_placements_count.to_u64()
+        for i in 0u64..c {
+            if s + i < pack.geode_inner_placements.len() {
+                inner_list.push(pack.geode_inner_placements[s + i])
+            }
+        }
+    } else {
+        let b0 = up_resolve_non_air(r, "minecraft:small_amethyst_bud")
+        let b1 = up_resolve_non_air(r, "minecraft:medium_amethyst_bud")
+        let b2 = up_resolve_non_air(r, "minecraft:large_amethyst_bud")
+        let b3 = up_resolve_non_air(r, "minecraft:amethyst_cluster")
+        if b0 != 0xFFFFFFFFu32 { inner_list.push(b0) }
+        if b1 != 0xFFFFFFFFu32 { inner_list.push(b1) }
+        if b2 != 0xFFFFFFFFu32 { inner_list.push(b2) }
+        if b3 != 0xFFFFFFFFu32 { inner_list.push(b3) }
+    }
+    if !inner_list.is_empty() {
+        for ci in 0u64..pot_crystals.len() {
+            let cp = pot_crystals[ci]
+            let pick = rng.next_int_bounded(inner_list.len().to_i32()).to_u64()
+            let base_st = inner_list[pick]
+            for d in 0u8..6u8 {
+                let (dx, dy, dz) = up_dir_step(d)
+                let px = cp.x + dx
+                let py = cp.y + dy
+                let pz = cp.z + dz
+                let pst = r.get_block(px, py, pz)
+                let out_st = base_st
+                if r.resolver.registry is .Some(reg) {
+                    if reg.state_by_id(out_st) is .Some(sr) {
+                        if reg.block_by_id(sr.block_id) is .Some(b) {
+                            if ft_block_has_prop_key(b, "facing") {
+                                out_st = ft_with_block_prop(reg, out_st, "facing", up_dir_name(d))
+                            }
+                            if ft_block_has_prop_key(b, "waterlogged") {
+                                let wl = up_is_fluid_water(r, pst) && up_is_water_source_block(r, pst)
+                                out_st = ft_with_block_prop(reg, out_st, "waterlogged", if wl { "true" } else { "false" })
+                            }
+                        }
+                    }
+                }
+                if up_can_cluster_grow_at_state(r, pst) {
+                    up_geode_safe_set(mut r, use_pack, pack, ex.cannot_replace_set_idx, px, py, pz, out_st)
+                    break
+                }
+            }
+        }
+    }
+    true
+}
+
+priv fn up_default_geode_extra() -> GeodeExtraDef {
+    GeodeExtraDef {
+        filling_provider_idx: 0u32,
+        inner_layer_provider_idx: 0u32,
+        alternate_inner_layer_provider_idx: 0u32,
+        middle_layer_provider_idx: 0u32,
+        outer_layer_provider_idx: 0u32,
+        inner_placements_start: 0u32,
+        inner_placements_count: 0u32,
+        cannot_replace_set_idx: 0u32,
+        invalid_blocks_set_idx: 0u32,
+        layer_filling: 1.7,
+        layer_inner: 2.2,
+        layer_middle: 3.2,
+        layer_outer: 4.2,
+        base_crack_size: 2.0,
+        crack_point_offset: 2,
+        use_potential_placements_chance: 0.35,
+        placements_require_layer0_alternate: true,
+        outer_wall_distance_ip: 0u32,
+        distribution_points_ip: 0u32,
+        point_offset_ip: 0u32,
+        min_gen_offset: -16,
+        max_gen_offset: 16,
+        noise_multiplier: 0.05,
+    }
+}
+
+pub fn up_place_geode_core(
+    mut r: Region3x3,
+    origin: xb_math.BlockPos,
+    config: GeodeConfigDef,
+    mut rng: xb_rng.WorldgenRandom,
+) -> bool {
+    let dummy = FeatureDataPack.empty(r.resolver)
+    up_place_geode_impl(mut r, origin, config, mut rng, 0i64, false, dummy, up_default_geode_extra())
+}
+
+pub fn place_geode_feature_in_pack(
+    pack: FeatureDataPack,
+    feat_idx: u32,
+    mut r: Region3x3,
+    origin: xb_math.BlockPos,
+    config: GeodeConfigDef,
+    mut rng: xb_rng.WorldgenRandom,
+    seed: i64,
+) -> bool {
+    if pack.geode_extra_map.lookup(feat_idx) is .Some(ei) {
+        let eu = ei.to_u64()
+        if eu < pack.geode_extras.len() {
+            return up_place_geode_impl(mut r, origin, config, mut rng, seed, true, pack, pack.geode_extras[eu])
+        }
+    }
+    up_place_geode_impl(mut r, origin, config, mut rng, seed, false, pack, up_default_geode_extra())
+}
+
+pub fn place_speleothem_cluster_feature_in_pack(
+    pack: FeatureDataPack,
+    mut r: Region3x3,
+    origin: xb_math.BlockPos,
+    config: SpeleothemConfigDef,
+    mut rng: xb_rng.WorldgenRandom,
+) -> bool {
+    if config.has_extra && config.extra_idx.to_u64() < pack.speleothem_cluster_extras.len() {
+        let ex = pack.speleothem_cluster_extras[config.extra_idx.to_u64()]
+        return ds_place_speleothem_cluster_with_extra(
+            mut r, origin, config, ex, pack.block_sets, pack.block_set_states, pack.tags, pack.int_arena, mut rng,
+        )
+    }
+    ds_place_speleothem_cluster(mut r, origin, config, pack.int_arena, mut rng)
+}
+
+pub fn place_large_speleothem_feature_in_pack(
+    pack: FeatureDataPack,
+    mut r: Region3x3,
+    origin: xb_math.BlockPos,
+    config: SpeleothemConfigDef,
+    mut rng: xb_rng.WorldgenRandom,
+) -> bool {
+    if config.has_extra && config.extra_idx.to_u64() < pack.large_speleothem_extras.len() {
+        let ex = pack.large_speleothem_extras[config.extra_idx.to_u64()]
+        return ds_place_large_speleothem_with_extra(
+            mut r, origin, config, ex, pack.block_sets, pack.block_set_states, pack.tags, pack.int_arena, mut rng,
+        )
+    }
+    ds_place_large_speleothem(mut r, origin, config, pack.int_arena, mut rng)
+}
+
+// ---------------------------------------------------------------------------
+// Vegetation Patch & Waterlogged Vegetation Patch (`patch.rs:345-582`)
+// ---------------------------------------------------------------------------
+
+priv fn up_vp_replaceable(
+    r: Region3x3,
+    config: VegetationPatchConfigDef,
+    use_pack: bool,
+    pack: FeatureDataPack,
+    tags: BlockTagTable,
+    state: u32,
+) -> bool {
+    if use_pack && config.has_replaceable_set {
+        return up_block_set_matches(pack, config.replaceable_set_idx, r, state)
+    }
+    if config.has_replaceable_tag {
+        return tags.contains_id(config.replaceable_tag_idx, state)
+    }
+    r.is_solid_state(state)
+}
+
+priv fn up_vp_is_exposed_dir(r: Region3x3, pos: xb_math.BlockPos, dir: u8) -> bool {
+    let (dx, dy, dz) = up_dir_step(dir)
+    !ft_is_face_sturdy(r, r.get_block(pos.x + dx, pos.y + dy, pos.z + dz), up_dir_opp(dir))
+}
+
+priv fn up_vp_is_exposed(r: Region3x3, pos: xb_math.BlockPos) -> bool {
+    up_vp_is_exposed_dir(r, pos, UP_DIR_NORTH)
+        || up_vp_is_exposed_dir(r, pos, UP_DIR_EAST)
+        || up_vp_is_exposed_dir(r, pos, UP_DIR_SOUTH)
+        || up_vp_is_exposed_dir(r, pos, UP_DIR_WEST)
+        || up_vp_is_exposed_dir(r, pos, UP_DIR_DOWN)
+}
+
+priv fn up_vp_place_ground(
+    mut r: Region3x3,
+    config: VegetationPatchConfigDef,
+    use_pack: bool,
+    pack: FeatureDataPack,
+    state_arena: StateProviderArena,
+    tags: BlockTagTable,
+    biome_zoom_seed: i64,
+    mut rng: xb_rng.WorldgenRandom,
+    wx: i32,
+    start_y: i32,
+    wz: i32,
+    inwards_dy: i32,
+    ground_depth: i32,
+) -> bool {
+    if ground_depth <= 0 {
+        return true
+    }
+    let cur_y = start_y
+    for i in 0u64..ground_depth.to_u64() {
+        let st_place = if use_pack {
+            up_eval_state_provider_zoomed(pack, config.ground_provider_idx, r, biome_zoom_seed, mut rng, wx, cur_y, wz, 0)
+        } else {
+            state_arena.get_state_with_resolver(config.ground_provider_idx, r.resolver, mut rng, wx, cur_y, wz)
+        }
+        let below_st = r.get_block(wx, cur_y, wz)
+        if !up_is_same_block(r, st_place, below_st) {
+            if !up_vp_replaceable(r, config, use_pack, pack, tags, below_st) {
+                return i != 0u64
+            }
+            let _ = r.set_block(wx, cur_y, wz, st_place)
+            cur_y += inwards_dy
+        }
+    }
+    true
+}
+
+priv fn up_place_veg_patch_impl(
+    mut r: Region3x3,
+    origin: xb_math.BlockPos,
+    config: VegetationPatchConfigDef,
+    int_arena: IntProviderArena,
+    state_arena: StateProviderArena,
+    tags: BlockTagTable,
+    mut rng: xb_rng.WorldgenRandom,
+    use_pack: bool,
+    pack: FeatureDataPack,
+    seed: i64,
+    call_depth: i32,
+) -> bool {
+    let x_rad = int_arena.sample(config.xz_radius_ip, mut rng) + 1
+    let z_rad = int_arena.sample(config.xz_radius_ip, mut rng) + 1
+    let inwards_dir: u8 = if config.is_ceiling { UP_DIR_UP } else { UP_DIR_DOWN }
+    let outwards_dir: u8 = up_dir_opp(inwards_dir)
+    let inwards_dy: i32 = if config.is_ceiling { 1 } else { -1 }
+    let outwards_dy: i32 = -inwards_dy
+    let biome_zoom_seed = if use_pack { xb_worldgen_noise.obfuscate_seed(seed) } else { 0i64 }
+    let surface = UpPosSet.new()
+
+    loop (dx: i32 = -x_rad) {
+        if dx > x_rad { break }
+        let is_x_edge = dx == -x_rad || dx == x_rad
+        loop (dz: i32 = -z_rad) {
+            if dz > z_rad { break }
+            let is_z_edge = dz == -z_rad || dz == z_rad
+            let is_edge = is_x_edge || is_z_edge
+            let is_corner = is_x_edge && is_z_edge
+            if is_corner {
+                continue(dz + 1)
+            }
+            if is_edge && (config.extra_edge_column_chance == 0.0f32 || rng.next_float() > config.extra_edge_column_chance) {
+                continue(dz + 1)
+            }
+            let wx = origin.x + dx
+            let wz = origin.z + dz
+            let wy = origin.y
+            let offset: i32 = 0
+            while r.is_air(wx, wy, wz) && offset < config.vertical_range {
+                wy += inwards_dy
+                offset += 1
+            }
+            let count: i32 = 0
+            while !r.is_air(wx, wy, wz) && count < config.vertical_range {
+                wy += outwards_dy
+                count += 1
+            }
+            let below_y = wy + inwards_dy
+            let below_st = r.get_block(wx, below_y, wz)
+            if r.is_air(wx, wy, wz) && ft_is_face_sturdy(r, below_st, outwards_dir) {
+                let g_depth = int_arena.sample(config.depth_ip, mut rng)
+                if config.extra_bottom_block_chance > 0.0f32 && rng.next_float() < config.extra_bottom_block_chance {
+                    g_depth += 1
+                }
+                if up_vp_place_ground(mut r, config, use_pack, pack, state_arena, tags, biome_zoom_seed, mut rng, wx, below_y, wz, inwards_dy, g_depth) {
+                    let _ = surface.add(xb_math.BlockPos.new(wx, below_y, wz))
+                }
+            }
+            continue(dz + 1)
+        }
+        continue(dx + 1)
+    }
+
+    let active = if config.waterlogged {
+        let base_list = surface.to_ordered_vec()
+        let water_set = UpPosSet.new()
+        for i in 0u64..base_list.len() {
+            let sp = base_list[i]
+            if !up_vp_is_exposed(r, sp) {
+                let _ = water_set.add(sp)
+            }
+        }
+        let w_list = water_set.to_ordered_vec()
+        let water = r.resolver.blocks.water
+        for i in 0u64..w_list.len() {
+            let sp = w_list[i]
+            let _ = r.set_block(sp.x, sp.y, sp.z, water)
+        }
+        move water_set
+    } else {
+        move surface
+    }
+
+    if use_pack {
+        let ordered = active.to_ordered_vec()
+        for i in 0u64..ordered.len() {
+            if config.vegetation_chance > 0.0f32 && rng.next_float() < config.vegetation_chance {
+                let sp = ordered[i]
+                if config.waterlogged {
+                    let target = xb_math.BlockPos.new(sp.x, sp.y - 1 + outwards_dy, sp.z)
+                    if execute_placed_feature(pack, config.vegetation_placed_idx, mut r, target, mut rng, seed, true, call_depth + 1) {
+                        let placed_st = r.get_block(sp.x, sp.y, sp.z)
+                        if r.resolver.registry is .Some(reg) {
+                            if ft_block_prop_val_eq(reg, placed_st, "waterlogged", "false") {
+                                let _ = r.set_block(sp.x, sp.y, sp.z, ft_with_block_prop(reg, placed_st, "waterlogged", "true"))
+                            }
+                        }
+                    }
+                } else {
+                    let target = xb_math.BlockPos.new(sp.x, sp.y + outwards_dy, sp.z)
+                    let _ = execute_placed_feature(pack, config.vegetation_placed_idx, mut r, target, mut rng, seed, true, call_depth + 1)
+                }
+            }
+        }
+    }
+    !active.is_empty()
+}
+
+pub fn up_place_vegetation_patch_core(
+    mut r: Region3x3,
+    origin: xb_math.BlockPos,
+    config: VegetationPatchConfigDef,
+    int_arena: IntProviderArena,
+    state_arena: StateProviderArena,
+    tags: BlockTagTable,
+    mut rng: xb_rng.WorldgenRandom,
+) -> bool {
+    let dummy = FeatureDataPack.empty(r.resolver)
+    up_place_veg_patch_impl(mut r, origin, config, int_arena, state_arena, tags, mut rng, false, dummy, 0i64, 0)
+}
+
+pub fn place_vegetation_patch_feature_in_pack(
+    pack: FeatureDataPack,
+    mut r: Region3x3,
+    origin: xb_math.BlockPos,
+    config: VegetationPatchConfigDef,
+    mut rng: xb_rng.WorldgenRandom,
+    seed: i64,
+    depth: i32,
+) -> bool {
+    up_place_veg_patch_impl(mut r, origin, config, pack.int_arena, pack.state_arena, pack.tags, mut rng, true, pack, seed, depth)
+}
+
+// ---------------------------------------------------------------------------
+// Multiface & `MultifaceSpreader` (`patch.rs:760-1370`)
+// ---------------------------------------------------------------------------
+
+priv struct UpMfCtx {
+    is_vein: bool,
+    vein_config: bool,
+    same_space_only: bool,
+    block_default: u32,
+    sculk_default: u32,
+    sculk_vein_default: u32,
+    sculk_catalyst_default: u32,
+    moving_piston_default: u32,
+    fire_tag_idx: u32,
+    has_fire_tag: bool,
+    sculk_rep_idx: u32,
+    has_sculk_rep: bool,
+    sculk_rep_wg_idx: u32,
+    has_sculk_rep_wg: bool,
+}
+
+priv fn up_mf_ctx(
+    r: Region3x3,
+    tags: BlockTagTable,
+    is_vein: bool,
+    vein_cfg: bool,
+    same_only: bool,
+    fallback_block: u32,
+) -> UpMfCtx {
+    let ft = tags.find_tag("minecraft:fire")
+    let has_ft = match ft { .Some(ti) => tags.tag_lens[ti.to_u64()] > 0u32, .None => false }
+    let sr = tags.find_tag("minecraft:sculk_replaceable")
+    let has_sr = match sr { .Some(ti) => tags.tag_lens[ti.to_u64()] > 0u32, .None => false }
+    let sw = tags.find_tag("minecraft:sculk_replaceable_world_gen")
+    let has_sw = match sw { .Some(ti) => tags.tag_lens[ti.to_u64()] > 0u32, .None => false }
+    let sv = up_resolve_non_air(r, "minecraft:sculk_vein")
+    let gl = up_resolve_non_air(r, "minecraft:glow_lichen")
+    let chosen = if is_vein { sv } else { gl }
+    UpMfCtx {
+        is_vein,
+        vein_config: vein_cfg,
+        same_space_only: same_only,
+        block_default: if chosen == 0xFFFFFFFFu32 { fallback_block } else { chosen },
+        sculk_default: r.resolver.blocks.sculk,
+        sculk_vein_default: sv,
+        sculk_catalyst_default: up_resolve_non_air(r, "minecraft:sculk_catalyst"),
+        moving_piston_default: up_resolve_non_air(r, "minecraft:moving_piston"),
+        fire_tag_idx: ft ?? 0u32,
+        has_fire_tag: has_ft,
+        sculk_rep_idx: sr ?? 0u32,
+        has_sculk_rep: has_sr,
+        sculk_rep_wg_idx: sw ?? 0u32,
+        has_sculk_rep_wg: has_sw,
+    }
+}
+
+priv fn up_mf_face_mask(r: Region3x3, target_default: u32, state: u32) -> u8 {
+    if !up_is_same_block(r, state, target_default) {
+        return 0u8
+    }
+    if r.resolver.registry is .Some(reg) {
+        if reg.state_props(state) is .Some(props) {
+            let mask: u8 = 0u8
+            for i in 0u64..props.len() {
+                let (k, v) = props[i]
+                if v == "true" {
+                    if k == "down" { mask = mask | 1u8 }
+                    else if k == "up" { mask = mask | 2u8 }
+                    else if k == "north" { mask = mask | 4u8 }
+                    else if k == "south" { mask = mask | 8u8 }
+                    else if k == "west" { mask = mask | 16u8 }
+                    else if k == "east" { mask = mask | 32u8 }
+                }
+            }
+            return mask
+        }
+    }
+    0u8
+}
+
+priv fn up_mf_has_face(r: Region3x3, target_default: u32, state: u32, dir: u8) -> bool {
+    (up_mf_face_mask(r, target_default, state) & (1u8 << dir)) != 0u8
+}
+
+priv fn up_mf_build_state(r: Region3x3, target_default: u32, face_mask: u8, waterlogged: bool) -> u32 {
+    if r.resolver.registry is .Some(reg) {
+        if reg.state_by_id(target_default) is .Some(sr) {
+            if reg.block_by_id(sr.block_id) is .Some(blk) {
+                let props: Map<str, str> = Map.new()
+                for d in 0u8..6u8 {
+                    props.insert(up_dir_name(d), if (face_mask & (1u8 << d)) != 0u8 { "true" } else { "false" })
+                }
+                if ft_block_has_prop_key(blk, "waterlogged") {
+                    props.insert("waterlogged", if waterlogged { "true" } else { "false" })
+                }
+                return reg.state_from_name_and_props(blk.name, props) ?? target_default
+            }
+        }
+    }
+    target_default
+}
+
+priv fn up_mf_is_waterlogged(r: Region3x3, state: u32) -> bool {
+    if r.resolver.registry is .Some(reg) {
+        return ft_block_prop_val_eq(reg, state, "waterlogged", "true")
+    }
+    false
+}
+
+priv fn up_mf_valid_for_placement(r: Region3x3, ctx: UpMfCtx, old_st: u32, px: i32, py: i32, pz: i32, dir: u8) -> bool {
+    if up_is_same_block(r, old_st, ctx.block_default) && up_mf_has_face(r, ctx.block_default, old_st, dir) {
+        return false
+    }
+    let (dx, dy, dz) = up_dir_step(dir)
+    up_can_attach_to_face(r, r.get_block(px + dx, py + dy, pz + dz), dir)
+}
+
+priv fn up_mf_state_for_placement(r: Region3x3, ctx: UpMfCtx, old_st: u32, px: i32, py: i32, pz: i32, dir: u8) -> Option<u32> {
+    if !up_mf_valid_for_placement(r, ctx, old_st, px, py, pz, dir) {
+        return .None
+    }
+    let bit = 1u8 << dir
+    if up_is_same_block(r, old_st, ctx.block_default) {
+        let mask = up_mf_face_mask(r, ctx.block_default, old_st) | bit
+        let wl = up_mf_is_waterlogged(r, old_st)
+        .Some(up_mf_build_state(r, ctx.block_default, mask, wl))
+    } else {
+        let wl = up_is_fluid_water(r, old_st) && up_is_water_source_block(r, old_st)
+        .Some(up_mf_build_state(r, ctx.block_default, bit, wl))
+    }
+}
+
+priv fn up_mf_default_replaceable(r: Region3x3, ctx: UpMfCtx, existing: u32) -> bool {
+    r.resolver.is_air(existing)
+        || up_is_same_block(r, existing, ctx.block_default)
+        || up_is_water_source_block(r, existing)
+}
+
+priv fn up_mf_state_can_be_replaced(
+    r: Region3x3,
+    tags: BlockTagTable,
+    ctx: UpMfCtx,
+    sx: i32,
+    sy: i32,
+    sz: i32,
+    px: i32,
+    py: i32,
+    pz: i32,
+    dir: u8,
+    existing: u32,
+) -> bool {
+    if !ctx.vein_config {
+        return up_mf_default_replaceable(r, ctx, existing)
+    }
+    let (dx, dy, dz) = up_dir_step(dir)
+    let against = r.get_block(px + dx, py + dy, pz + dz)
+    if up_is_same_block(r, against, ctx.sculk_default)
+        || up_is_same_block(r, against, ctx.sculk_catalyst_default)
+        || up_is_same_block(r, against, ctx.moving_piston_default) {
+        return false
+    }
+    if up_dist_manhattan(sx, sy, sz, px, py, pz) == 2 {
+        let (odx, ody, odz) = up_dir_step(up_dir_opp(dir))
+        if ft_is_face_sturdy(r, r.get_block(sx + odx, sy + ody, sz + odz), dir) {
+            return false
+        }
+    }
+    if up_has_non_empty_fluid(r, existing) && !up_is_fluid_water(r, existing) {
+        return false
+    }
+    if ctx.has_fire_tag && tags.contains_id(ctx.fire_tag_idx, existing) {
+        return false
+    }
+    r.is_replaceable_state(existing) || up_mf_default_replaceable(r, ctx, existing)
+}
+
+priv fn up_mf_can_spread_into(
+    r: Region3x3,
+    tags: BlockTagTable,
+    ctx: UpMfCtx,
+    sx: i32,
+    sy: i32,
+    sz: i32,
+    px: i32,
+    py: i32,
+    pz: i32,
+    face: u8,
+) -> bool {
+    let existing = r.get_block(px, py, pz)
+    up_mf_state_can_be_replaced(r, tags, ctx, sx, sy, sz, px, py, pz, face, existing)
+        && up_mf_valid_for_placement(r, ctx, existing, px, py, pz, face)
+}
+
+priv fn up_mf_spread_from_face_dir(
+    mut r: Region3x3,
+    tags: BlockTagTable,
+    ctx: UpMfCtx,
+    state: u32,
+    px: i32,
+    py: i32,
+    pz: i32,
+    start_face: u8,
+    spread_dir: u8,
+) -> bool {
+    if up_dir_axis(spread_dir) == up_dir_axis(start_face) {
+        return false
+    }
+    let other_src = ctx.vein_config && !up_is_same_block(r, state, ctx.sculk_vein_default)
+    if !(other_src || (up_mf_has_face(r, ctx.block_default, state, start_face) && !up_mf_has_face(r, ctx.block_default, state, spread_dir))) {
+        return false
+    }
+    let max_t: i32 = if ctx.same_space_only { 1 } else { 3 }
+    let (sdx, sdy, sdz) = up_dir_step(spread_dir)
+    let (fdx, fdy, fdz) = up_dir_step(start_face)
+    for t in 0i32..max_t {
+        let (tx, ty, tz, tf): (i32, i32, i32, u8) = match t {
+            0 => (px, py, pz, spread_dir),
+            1 => (px + sdx, py + sdy, pz + sdz, start_face),
+            _ => (px + sdx + fdx, py + sdy + fdy, pz + sdz + fdz, up_dir_opp(spread_dir)),
+        }
+        if up_mf_can_spread_into(r, tags, ctx, px, py, pz, tx, ty, tz, tf) {
+            let old_st = r.get_block(tx, ty, tz)
+            if up_mf_state_for_placement(r, ctx, old_st, tx, ty, tz, tf) is .Some(nst) {
+                r.mark_pos_for_post_processing(tx, ty, tz)
+                return r.set_block(tx, ty, tz, nst)
+            }
+            return false
+        }
+    }
+    false
+}
+
+priv fn up_mf_spread_random_dir(
+    mut r: Region3x3,
+    tags: BlockTagTable,
+    ctx: UpMfCtx,
+    state: u32,
+    px: i32,
+    py: i32,
+    pz: i32,
+    start_face: u8,
+    mut rng: xb_rng.WorldgenRandom,
+) {
+    let dirs = up_shuffled_dirs(mut rng)
+    for i in 0u64..6u64 {
+        if up_mf_spread_from_face_dir(mut r, tags, ctx, state, px, py, pz, start_face, dirs[i]) {
+            return
+        }
+    }
+}
+
+priv fn up_mf_spread_all(
+    mut r: Region3x3,
+    tags: BlockTagTable,
+    ctx: UpMfCtx,
+    state: u32,
+    px: i32,
+    py: i32,
+    pz: i32,
+) -> i64 {
+    let count: i64 = 0
+    for fd in 0u8..6u8 {
+        let other_src = ctx.vein_config && !up_is_same_block(r, state, ctx.sculk_vein_default)
+        if !other_src && !up_mf_has_face(r, ctx.block_default, state, fd) {
+            continue
+        }
+        for sd in 0u8..6u8 {
+            if up_mf_spread_from_face_dir(mut r, tags, ctx, state, px, py, pz, fd, sd) {
+                count += 1
+            }
+        }
+    }
+    count
+}
+
+priv fn up_mf_place_growth_if_possible(
+    mut r: Region3x3,
+    tags: BlockTagTable,
+    ctx: UpMfCtx,
+    px: i32,
+    py: i32,
+    pz: i32,
+    old_st: u32,
+    chance: f32,
+    dirs: [u8; 6],
+    dir_len: u64,
+    use_pack: bool,
+    pack: FeatureDataPack,
+    cbpo_set_idx: u32,
+    mut rng: xb_rng.WorldgenRandom,
+) -> bool {
+    for i in 0u64..dir_len {
+        let d = dirs[i]
+        let (dx, dy, dz) = up_dir_step(d)
+        let nb_st = r.get_block(px + dx, py + dy, pz + dz)
+        let can_on = if use_pack {
+            up_block_set_matches(pack, cbpo_set_idx, r, nb_st)
+        } else {
+            ds_is_base_stone_overworld(r, nb_st) || nb_st == r.resolver.calcite || nb_st == r.resolver.dripstone_block
+        }
+        if can_on {
+            let .Some(new_st) = up_mf_state_for_placement(r, ctx, old_st, px, py, pz, d) else {
+                return false
+            }
+            let _ = r.set_block(px, py, pz, new_st)
+            r.mark_pos_for_post_processing(px, py, pz)
+            if rng.next_float() < chance {
+                up_mf_spread_random_dir(mut r, tags, ctx, new_st, px, py, pz, d, mut rng)
+            }
+            return true
+        }
+    }
+    false
+}
+
+priv fn up_place_multiface_impl(
+    mut r: Region3x3,
+    origin: xb_math.BlockPos,
+    block_state: u32,
+    search_range: i32,
+    chance: f32,
+    can_floor: bool,
+    can_ceil: bool,
+    can_wall: bool,
+    mut rng: xb_rng.WorldgenRandom,
+    use_pack: bool,
+    pack: FeatureDataPack,
+    cbpo_set_idx: u32,
+) -> bool {
+    let origin_st = r.get_block(origin.x, origin.y, origin.z)
+    if !up_is_air_or_water_block(r, origin_st) {
+        return false
+    }
+    let sculk_vein = up_resolve_non_air(r, "minecraft:sculk_vein")
+    let is_vein = up_is_same_block(r, block_state, sculk_vein)
+    let ctx = up_mf_ctx(r, pack.tags, is_vein, is_vein, false, block_state)
+
+    let valid: [u8; 6] = [0u8; 6]
+    let vlen: u64 = 0u64
+    if can_ceil {
+        valid[vlen] = UP_DIR_UP
+        vlen += 1u64
+    }
+    if can_floor {
+        valid[vlen] = UP_DIR_DOWN
+        vlen += 1u64
+    }
+    if can_wall {
+        for i in 0u64..4u64 {
+            valid[vlen] = up_horiz_plane_dir(i)
+            vlen += 1u64
+        }
+    }
+    if vlen == 0u64 {
+        return false
+    }
+    let search_dirs: [u8; 6] = valid
+    up_java_shuffle_u8(mut search_dirs, vlen, mut rng)
+    if up_mf_place_growth_if_possible(mut r, pack.tags, ctx, origin.x, origin.y, origin.z, origin_st, chance, search_dirs, vlen, use_pack, pack, cbpo_set_idx, mut rng) {
+        return true
+    }
+    for i in 0u64..vlen {
+        let sdir = search_dirs[i]
+        let excl = up_dir_opp(sdir)
+        let place_dirs: [u8; 6] = [0u8; 6]
+        let plen: u64 = 0u64
+        for j in 0u64..vlen {
+            if valid[j] != excl {
+                place_dirs[plen] = valid[j]
+                plen += 1u64
+            }
+        }
+        up_java_shuffle_u8(mut place_dirs, plen, mut rng)
+        if search_range > 0 {
+            let (dx, dy, dz) = up_dir_step(sdir)
+            let px = origin.x + dx
+            let py = origin.y + dy
+            let pz = origin.z + dz
+            let st = r.get_block(px, py, pz)
+            if (up_is_air_or_water_block(r, st) || up_is_same_block(r, st, ctx.block_default))
+                && up_mf_place_growth_if_possible(mut r, pack.tags, ctx, px, py, pz, st, chance, place_dirs, plen, use_pack, pack, cbpo_set_idx, mut rng) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+pub fn up_place_multiface_growth_core(
+    mut r: Region3x3,
+    origin: xb_math.BlockPos,
+    block_state: u32,
+    search_range: i32,
+    chance: f32,
+    mut rng: xb_rng.WorldgenRandom,
+) -> bool {
+    let dummy = FeatureDataPack.empty(r.resolver)
+    up_place_multiface_impl(mut r, origin, block_state, search_range, chance, true, true, true, mut rng, false, dummy, 0u32)
+}
+
+pub fn place_multiface_growth_feature_in_pack(
+    pack: FeatureDataPack,
+    feat_idx: u32,
+    mut r: Region3x3,
+    origin: xb_math.BlockPos,
+    block_state: u32,
+    search_range: i32,
+    chance: f32,
+    can_floor: bool,
+    can_ceil: bool,
+    can_wall: bool,
+    mut rng: xb_rng.WorldgenRandom,
+) -> bool {
+    if pack.multiface_extra_map.lookup(feat_idx) is .Some(ei) {
+        let eu = ei.to_u64()
+        if eu < pack.multiface_extras.len() {
+            let ex = pack.multiface_extras[eu]
+            return up_place_multiface_impl(mut r, origin, block_state, search_range, chance, can_floor, can_ceil, can_wall, mut rng, true, pack, ex.can_be_placed_on_set_idx)
+        }
+    }
+    up_place_multiface_impl(mut r, origin, block_state, search_range, chance, can_floor, can_ceil, can_wall, mut rng, false, pack, 0u32)
+}

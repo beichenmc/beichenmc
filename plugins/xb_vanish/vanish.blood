@@ -13,14 +13,29 @@
 /// - `ctx.lists["online_ops"]`: currently online op >= 2 lowercase names (for staff notifications)
 namespace xb_vanish
 
+/// Host command manifest registering `vanish`, `v`, `sv`, `supervanish`, `vanish-list`,
+/// and `vanish-show` with op level 2, command permissions, and permission defaults.
+/// `"game":false` keeps this utility plugin out of dedicated game-profile classification.
+pub const COMMAND_SCHEMA_JSON: str = "{\"game\":false,\"command-permission-op\":2,\"commands\":{\"vanish\":{\"op\":2},\"v\":{\"op\":2},\"sv\":{\"op\":2},\"supervanish\":{\"op\":2},\"vanish-list\":{\"op\":2},\"vanish-show\":{\"op\":2}},\"command-permissions\":{\"vanish\":[\"sv.use\",\"sv.others\",\"sv.list\",\"sv.see\",\"sv.reload\"],\"v\":[\"sv.use\",\"sv.others\",\"sv.list\",\"sv.see\",\"sv.reload\"],\"sv\":[\"sv.use\",\"sv.others\",\"sv.list\",\"sv.see\",\"sv.reload\"],\"supervanish\":[\"sv.use\",\"sv.others\",\"sv.list\",\"sv.see\",\"sv.reload\"],\"vanish-list\":[\"sv.list\",\"sv.see\"],\"vanish-show\":\"sv.see\"},\"permissions\":{\"sv.use\":\"op\",\"sv.others\":\"op\",\"sv.see\":\"op\",\"sv.list\":\"op\",\"sv.reload\":\"op\",\"sv.notoggle\":\"false\"}}"
+
 pub const VANISH_SEE_LEVEL: u8 = 2u8
+pub const PERM_USE: str = "sv.use"
+pub const PERM_SEE: str = "sv.see"
+pub const PERM_OTHERS: str = "sv.others"
+pub const PERM_LIST: str = "sv.list"
+pub const PERM_RELOAD: str = "sv.reload"
+pub const PERM_NOTOGGLE: str = "sv.notoggle"
+
 pub const LIST_VANISHED_KEY: str = "vanished_names"
 pub const LIST_ONLINE_OPS_KEY: str = "online_ops"
 pub const FLAG_FAKE_MESSAGES: str = "cfg:fake_messages"
 pub const FLAG_PROTECT_VANISHED: str = "cfg:protect_vanished"
 pub const FLAG_SILENT_CONTAINERS: str = "cfg:silent_containers"
 pub const FLAG_NOTIFY_STAFF: str = "cfg:notify_staff"
+pub const FLAG_PREVENT_CHAT: str = "cfg:prevent_chat"
 pub const SILENT_CONTAINER_ACTIONBAR: str = "Opening container silently"
+pub const CHAT_BLOCKED_MSG: str = "§cYou cannot send public chat while vanished. Use /sc for staff chat."
+pub const NOT_ONLINE_MSG: str = "§cThat player is not online!"
 
 pub fn to_lower_ascii(s: str) -> str {
     let out = std.bytes.Bytes.with_capacity(s.len())
@@ -55,9 +70,36 @@ pub fn id_counter_key(lower_name: str) -> str {
     xb_api.own_str("id:$lower_name")
 }
 
+/// Restores persisted vanish entries from `ctx.persisted_data` on load/reload.
+priv fn restore_persisted_vanished(mut ctx: xb_api.HotPluginContext) {
+    if ctx.persisted_data.is_empty() {
+        return
+    }
+    let keys = ctx.persisted_data.keys_view()
+    for i in 0..keys.len() {
+        let key = keys[i]
+        if key.starts_with("display:") && key.len() > 8u64 {
+            if !ctx.kv.contains(key) {
+                if ctx.persisted_data.lookup(key) is .Some(val) && !val.is_empty() {
+                    ctx.kv.insert(xb_api.own_str(key), xb_api.own_str(val))
+                }
+            }
+        } else if key.starts_with("vanished:") && key.len() > 9u64 {
+            if ctx.persisted_data.lookup(key) is .Some(val) {
+                if val == "1" || val == "true" {
+                    let lower = xb_api.own_str(key[9u64..key.len()])
+                    ctx.flags.insert(xb_api.own_str(key), true)
+                    list_add_unique(mut ctx, LIST_VANISHED_KEY, lower)
+                }
+            }
+        }
+    }
+}
+
 /// Ensures default configuration flags and the `vanished_names` list exist
 /// without overwriting any state preserved across `/xreload`.
 pub fn ensure_defaults(mut ctx: xb_api.HotPluginContext) {
+    ctx.register_command_schema(COMMAND_SCHEMA_JSON)
     if !ctx.flags.contains(FLAG_FAKE_MESSAGES) {
         ctx.flags.insert(xb_api.own_str(FLAG_FAKE_MESSAGES), true)
     }
@@ -70,11 +112,29 @@ pub fn ensure_defaults(mut ctx: xb_api.HotPluginContext) {
     if !ctx.flags.contains(FLAG_NOTIFY_STAFF) {
         ctx.flags.insert(xb_api.own_str(FLAG_NOTIFY_STAFF), true)
     }
+    if !ctx.flags.contains(FLAG_PREVENT_CHAT) {
+        ctx.flags.insert(xb_api.own_str(FLAG_PREVENT_CHAT), true)
+    }
     if !ctx.lists.contains(LIST_VANISHED_KEY) {
         ctx.lists.insert(xb_api.own_str(LIST_VANISHED_KEY), [])
     }
     if !ctx.lists.contains(LIST_ONLINE_OPS_KEY) {
         ctx.lists.insert(xb_api.own_str(LIST_ONLINE_OPS_KEY), [])
+    }
+    restore_persisted_vanished(mut ctx)
+}
+
+pub fn prevent_chat_enabled(ctx: xb_api.HotPluginContext) -> bool {
+    ctx.flags.lookup(FLAG_PREVENT_CHAT) ?? true
+}
+
+/// Explicit-deny-wins permission check against `host.permission.<node>`.
+pub fn has_host_perm(ctx: xb_api.HotPluginContext, node: str, default_op: bool) -> bool {
+    let key = "${xb_api.HOST_PERM_FLAG_PREFIX}$node"
+    match ctx.flags.lookup(key) {
+        .Some(false) => false,
+        .Some(true) => true,
+        .None => if default_op { ctx.actor_op_level >= VANISH_SEE_LEVEL } else { false },
     }
 }
 
@@ -106,7 +166,13 @@ pub fn is_vanished_name(ctx: xb_api.HotPluginContext, player_name: str) -> bool 
 }
 
 pub fn can_see_vanished(ctx: xb_api.HotPluginContext, viewer_name: str, op_level: u8) -> bool {
-    if op_level < VANISH_SEE_LEVEL {
+    let key = "${xb_api.HOST_PERM_FLAG_PREFIX}$PERM_SEE"
+    let allowed = match ctx.flags.lookup(key) {
+        .Some(false) => false,
+        .Some(true) => true,
+        .None => op_level >= VANISH_SEE_LEVEL,
+    }
+    if !allowed {
         return false
     }
     let lower = to_lower_ascii(viewer_name)
@@ -278,6 +344,12 @@ pub fn set_player_vanished(
             }
             ctx.emit_message(resolved_id, target_note)
         }
+        if vanished {
+            ctx.emit_save_plugin_data(vanished_flag_key(lower), "1")
+            ctx.emit_save_plugin_data(display_kv_key(lower), display)
+        } else {
+            ctx.emit_delete_plugin_data(vanished_flag_key(lower))
+        }
         true
     } else {
         false
@@ -316,6 +388,21 @@ pub fn handle_container_open(mut ctx: xb_api.HotPluginContext) -> i32 {
         if ctx.actor_id != 0u64 {
             ctx.emit_send_action_bar(ctx.actor_id, SILENT_CONTAINER_ACTIONBAR)
         }
+    }
+    xb_api.HOT_RET_ALLOW
+}
+
+/// Blocks accidental public/team/formatted chat while vanished (D5-VANISH-01, D5-ACCESS-PAIR-01).
+pub fn handle_chat(mut ctx: xb_api.HotPluginContext) -> i32 {
+    ensure_defaults(mut ctx)
+    if prevent_chat_enabled(ctx) && is_vanished_name(ctx, ctx.actor_name) {
+        ctx.cancel_event = true
+        ctx.cancel_reason = xb_api.own_str(CHAT_BLOCKED_MSG)
+        ctx.reply_text = ""
+        if ctx.actor_id != 0u64 {
+            ctx.emit_message(ctx.actor_id, CHAT_BLOCKED_MSG)
+        }
+        return xb_api.HOT_RET_CANCEL
     }
     xb_api.HOT_RET_ALLOW
 }
@@ -580,35 +667,54 @@ pub fn handle_command(mut ctx: xb_api.HotPluginContext) -> i32 {
     ctx.handled_command = true
     ctx.cancel_event = true
 
-    if ctx.actor_op_level < VANISH_SEE_LEVEL {
-        set_reply(mut ctx, "§cYou do not have permission to use vanish.")
-        return xb_api.HOT_RET_CANCEL
-    }
-
     remember_actor(mut ctx)
 
     if is_list_alias {
+        if !has_host_perm(ctx, PERM_LIST, true) && !has_host_perm(ctx, PERM_SEE, true) {
+            set_reply(mut ctx, "§cYou do not have permission to use vanish.")
+            return xb_api.HOT_RET_CANCEL
+        }
         return handle_list_command(mut ctx)
     }
 
     if is_show_alias {
+        if !has_host_perm(ctx, PERM_SEE, true) {
+            set_reply(mut ctx, "§cYou do not have permission to use vanish.")
+            return xb_api.HOT_RET_CANCEL
+        }
         let mode_opt: Option<str> = if toks.len() >= 2u64 { .Some(toks[1].clone()) } else { .None }
         return handle_show_command(mut ctx, mode_opt)
     }
 
     if toks.len() == 1u64 {
+        if !has_host_perm(ctx, PERM_USE, true) {
+            set_reply(mut ctx, "§cYou do not have permission to use vanish.")
+            return xb_api.HOT_RET_CANCEL
+        }
         return handle_toggle_command(mut ctx, ctx.actor_name, ctx.actor_id, .None)
     }
 
     let arg1 = to_lower_ascii(toks[1])
     if arg1 == "list" {
+        if !has_host_perm(ctx, PERM_LIST, true) && !has_host_perm(ctx, PERM_SEE, true) {
+            set_reply(mut ctx, "§cYou do not have permission to use vanish.")
+            return xb_api.HOT_RET_CANCEL
+        }
         return handle_list_command(mut ctx)
     }
     if arg1 == "show" {
+        if !has_host_perm(ctx, PERM_SEE, true) {
+            set_reply(mut ctx, "§cYou do not have permission to use vanish.")
+            return xb_api.HOT_RET_CANCEL
+        }
         let mode_opt: Option<str> = if toks.len() >= 3u64 { .Some(toks[2].clone()) } else { .None }
         return handle_show_command(mut ctx, mode_opt)
     }
     if arg1 == "reload" {
+        if !has_host_perm(ctx, PERM_RELOAD, true) {
+            set_reply(mut ctx, "§cYou do not have permission to use vanish.")
+            return xb_api.HOT_RET_CANCEL
+        }
         ensure_defaults(mut ctx)
         set_reply(mut ctx, "§7[Vanish] §aReloaded (vanished=${vanished_count(ctx)}).")
         return xb_api.HOT_RET_CANCEL
@@ -618,8 +724,21 @@ pub fn handle_command(mut ctx: xb_api.HotPluginContext) -> i32 {
         if toks.len() >= 3u64 {
             let target_name = toks[2]
             let is_self = to_lower_ascii(target_name) == to_lower_ascii(ctx.actor_name)
+            let needed = if is_self { PERM_USE } else { PERM_OTHERS }
+            if !has_host_perm(ctx, needed, true) {
+                set_reply(mut ctx, "§cYou do not have permission to use vanish.")
+                return xb_api.HOT_RET_CANCEL
+            }
+            if !is_self && is_vanished_name(ctx, target_name) && !has_host_perm(ctx, PERM_SEE, true) {
+                set_reply(mut ctx, NOT_ONLINE_MSG)
+                return xb_api.HOT_RET_CANCEL
+            }
             let hint = if is_self { ctx.actor_id } else { 0u64 }
             return handle_toggle_command(mut ctx, target_name, hint, .Some(mode))
+        }
+        if !has_host_perm(ctx, PERM_USE, true) {
+            set_reply(mut ctx, "§cYou do not have permission to use vanish.")
+            return xb_api.HOT_RET_CANCEL
         }
         return handle_toggle_command(mut ctx, ctx.actor_name, ctx.actor_id, .Some(mode))
     }
@@ -627,6 +746,15 @@ pub fn handle_command(mut ctx: xb_api.HotPluginContext) -> i32 {
     // /vanish <target>
     let target_name = toks[1]
     let is_self = to_lower_ascii(target_name) == to_lower_ascii(ctx.actor_name)
+    let needed = if is_self { PERM_USE } else { PERM_OTHERS }
+    if !has_host_perm(ctx, needed, true) {
+        set_reply(mut ctx, "§cYou do not have permission to use vanish.")
+        return xb_api.HOT_RET_CANCEL
+    }
+    if !is_self && is_vanished_name(ctx, target_name) && !has_host_perm(ctx, PERM_SEE, true) {
+        set_reply(mut ctx, NOT_ONLINE_MSG)
+        return xb_api.HOT_RET_CANCEL
+    }
     let hint = if is_self { ctx.actor_id } else { 0u64 }
     handle_toggle_command(mut ctx, target_name, hint, .None)
 }

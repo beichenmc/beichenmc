@@ -5,13 +5,40 @@ namespace xb_server
 // RCON Command Implementations
 // ---------------------------------------------------------------------------
 
+priv fn s10_open_water_in_dim(
+    srv: ServerState,
+    dim: xb_survival.SurvivalDim,
+    bx: i32,
+    by: i32,
+    bz: i32,
+) -> bool {
+    let code = s8_dim_to_u8(dim)
+    if code == 1u8 {
+        return false
+    }
+    if code == srv.active_dim {
+        return xb_survival.check_open_water(srv.world, bx, by, bz, srv.stage6.fluids.table)
+    }
+    let slot = if code == 0u8 { srv.active_dim } else { code }
+    if slot == 1u8 {
+        xb_survival.check_open_water(srv.stage10.nether_world, bx, by, bz, srv.stage6.fluids.table)
+    } else if slot == 2u8 {
+        xb_survival.check_open_water(srv.stage10.end_world, bx, by, bz, srv.stage6.fluids.table)
+    } else {
+        match srv.stage10.managed.get_view(slot) {
+            .Some(lv) => xb_survival.check_open_water(lv.world, bx, by, bz, srv.stage6.fluids.table),
+            .None => false,
+        }
+    }
+}
+
 priv fn s10_cmd_portal(
     mut srv: ServerState,
     player_name: str,
     dim_arg: str,
 ) -> str needs { std.sys.Fs, xb_net.NetTransport } {
-    let .Some(to_dim) = s10_parse_dim_arg(dim_arg) else {
-        return "Error: unknown dimension '$dim_arg' (expected overworld, nether, or the_end)"
+    let .Some(to_dim) = managed_resolve(srv, dim_arg) else {
+        return "Error: unknown dimension '$dim_arg' (expected overworld, nether, the_end, or a loaded world name)"
     }
     let .Some(conn_raw) = find_conn_by_name(srv, player_name) else {
         return "Error: player not found: $player_name"
@@ -51,7 +78,7 @@ priv fn s10_cmd_explode(
     let p_ids = snapshot_play_conns(srv)
     for i in 0..p_ids.len() {
         let cid = p_ids[i]
-        if stage10_player_dim(srv.stage10, cid) != .Overworld {
+        if s8_dim_to_u8(stage10_player_dim(srv.stage10, cid)) != srv.active_dim {
             continue
         }
         if srv.sessions.get_view(cid) is .Some(s) {
@@ -84,6 +111,7 @@ priv fn s10_cmd_explode(
         spec,
         srv.stage6.blocks,
         srv.stage6.fluids.table,
+        match srv.block_registry { .Some(reg) => .Some(reg.shapes), .None => .None },
         targets.view_of(),
         srv.stage10.fire_state_id,
         mut exp_rng,
@@ -187,11 +215,7 @@ priv fn s10_cmd_fish(
     let by = floor_to_i32(s.y)
     let bz = floor_to_i32(s.z)
     let pdim = stage10_player_dim(srv.stage10, conn_raw)
-    let open_water = match pdim {
-        .Overworld => xb_survival.check_open_water(srv.world, bx, by, bz, srv.stage6.fluids.table),
-        .Nether => false,
-        .TheEnd => xb_survival.check_open_water(srv.stage10.end_world, bx, by, bz, srv.stage6.fluids.table),
-    }
+    let open_water = s10_open_water_in_dim(srv, pdim, bx, by, bz)
 
     let bobber = xb_survival.FishingBobber.new(
         s.entity_id.cast_unsigned(),
@@ -338,7 +362,7 @@ pub fn handle_stage10_rcon_command(
     if trimmed == "s10_portal" || trimmed.starts_with("s10_portal ") {
         let toks = split_ws_tokens(trimmed)
         if toks.len() != 3 {
-            return .Some("Usage: s10_portal <player> <overworld|nether|the_end>")
+            return .Some("Usage: s10_portal <player> <overworld|nether|the_end|world>")
         }
         return .Some(s10_cmd_portal(mut srv, toks[1], toks[2]))
     }
@@ -493,11 +517,7 @@ pub fn s10_fishing_rod_use(
     let bx = floor_to_i32(s.x)
     let by = floor_to_i32(s.y)
     let bz = floor_to_i32(s.z)
-    let open_water = match pdim {
-        .Overworld => xb_survival.check_open_water(srv.world, bx, by, bz, srv.stage6.fluids.table),
-        .Nether => false,
-        .TheEnd => xb_survival.check_open_water(srv.stage10.end_world, bx, by, bz, srv.stage6.fluids.table),
-    }
+    let open_water = s10_open_water_in_dim(srv, pdim, bx, by, bz)
     let (dx, dy, dz) = wi_view_vector(s.yaw, s.pitch)
     let sp_y = s.y + PLAYER_EYE_HEIGHT - 0.1
     let r = srv.stage8.rng
@@ -602,7 +622,8 @@ pub fn s10_fishing_extra_tick(mut srv: ServerState, mut e: S8ExtraEntity) -> S8E
             let peid: i32 = 0
             let hit = false
             if srv.sessions.get_view(cid) is .Some(p) {
-                if p.entity_id != st.bobber.owner_id.cast_signed() && !p.vitals.dead {
+                if p.entity_id != st.bobber.owner_id.cast_signed() && !p.vitals.dead
+                    && s8_dim_to_u8(stage10_player_dim(srv.stage10, cid)) == e.dim {
                     let pb = xb_math.Aabb.new(
                         p.x - xb_player.PLAYER_HALF_WIDTH,
                         p.y,
@@ -702,7 +723,6 @@ pub fn lead_use_on_fence(
     mut srv: ServerState,
     mut s: Session,
     pos: xb_math.BlockPos,
-    slot: u64,
 ) -> bool needs { xb_net.NetTransport } {
     let owner_id = s.entity_id.cast_unsigned()
     let tied: Vec<u32> = []
@@ -728,10 +748,9 @@ pub fn lead_use_on_fence(
     let knot_id = srv.stage8.last_summon_eid.cast_unsigned()
     for i in 0..tied.len() {
         srv.stage8.mobs.leashed_to.insert(tied[i], knot_id)
+        update_leash(mut srv, tied[i], knot_id, 0u64)
     }
-    if s.vitals.gamemode != .Creative {
-        let _ = consume_one_in_slot(mut srv, mut s, slot, .None)
-    }
+
     broadcast_sound(mut srv, "minecraft:item.lead.tied", xb_proto.SOUND_SRC_NEUTRAL, kx, ky, kz, 1.0f32, 1.0f32, .None)
     award_item_used_holder(mut srv, s.name, "minecraft:lead")
     true
@@ -793,11 +812,7 @@ priv fn s10_tick_leash_knots(mut srv: ServerState) needs { xb_net.NetTransport }
     for i in 0..broken.len() {
         let meid = broken[i]
         let _ = srv.stage8.mobs.leashed_to.remove(meid)
-        if srv.stage8.mobs.pos_of(meid) is .Some(mp) {
-            if new_item_stack_by_name(srv, "minecraft:lead", 1u8) is .Some(st) {
-                let _ = drop_at(mut srv, mp.0, mp.1 + 1.0, mp.2, move st)
-            }
-        }
+        leash_snapped(mut srv, meid)
         broadcast_sound(mut srv, "minecraft:item.lead.untied", xb_proto.SOUND_SRC_NEUTRAL, 0.0, 0.0, 0.0, 1.0f32, 1.0f32, .None)
     }
 }
@@ -1009,11 +1024,15 @@ priv fn s10_tick_brushables(mut srv: ServerState) needs { xb_net.NetTransport } 
                 let new_stage = s10_brush_completion_state(b.progress)
                 if new_stage != prev {
                     let pos = xb_math.BlockPos.unpack_long(key)
+                    let away = dim_enter(mut srv, dim_of_code(b.dim))
                     let st = srv.world.get_block(pos)
                     if s6_state_with_prop(srv, st, "dusted", "${new_stage}") is .Some(ns) {
                         if ns != st {
                             s6_apply_block_state(mut srv, pos, ns)
                         }
+                    }
+                    if away {
+                        dim_leave(mut srv)
                     }
                 }
                 if b.progress == 0 {
@@ -1034,41 +1053,28 @@ pub fn s10_apply_splash_at(
     y: f64,
     z: f64,
     potion_id: u8,
-) needs { xb_net.NetTransport } {
+) needs { xb_net.NetTransport, xb_plugins.HotLoader } {
     et_bottle_shatters(mut srv, x, y, z, potion_id)
     if potion_id == 0u8 {
         return
     }
+    let potion_box = pe_splash_impact_box(x, y, z)
+    let effect_box = xb_math.Aabb.new(
+        potion_box.min_x - 4.0,
+        potion_box.min_y - 2.0,
+        potion_box.min_z - 4.0,
+        potion_box.max_x + 4.0,
+        potion_box.max_y + 2.0,
+        potion_box.max_z + 4.0,
+    )
+    let raw_name = strip_mc_name(potion_id_name(potion_id))
     let ids = snapshot_play_conns(srv)
     for pi in 0..ids.len() {
         let cid = ids[pi]
         if s8_dim_to_u8(stage10_player_dim(srv.stage10, cid)) != dim {
             continue
         }
-        let hit = false
-        if srv.sessions.get_view(cid) is .Some(p) {
-            let dx = p.x - x
-            let dy = (p.y + 0.9) - y
-            let dz = p.z - z
-            let dist = (dx * dx + dy * dy + dz * dz).sqrt()
-            hit = xb_combat.splash_potion_attenuation(dist) > 0.0f32
-        }
-        if hit {
-            if srv.sessions.remove(cid) is .Some(ps) {
-                if !ps.vitals.dead {
-                    let dx = ps.x - x
-                    let dy = (ps.y + 0.9) - y
-                    let dz = ps.z - z
-                    let dist = (dx * dx + dy * dy + dz * dz).sqrt()
-                    let atten = xb_combat.splash_potion_attenuation(dist)
-                    if atten > 0.0f32 {
-                        let st = potion_stack_for_id(srv, potion_id)
-                        apply_potion_contents_to_session(mut srv, mut ps, st, atten, true)
-                    }
-                }
-                srv.sessions.insert(cid, move ps)
-            }
-        }
+        pe_apply_splash_to_player(mut srv, cid, x, y, z, potion_id, raw_name, potion_box, effect_box)
     }
     let mob_n = srv.stage8.mobs.hot.len()
     for mi in 0..mob_n {

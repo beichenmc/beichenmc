@@ -1,0 +1,1278 @@
+/// Bounded, zero-copy-span binary NBT scanner and block-entity decoder for
+/// Sponge Schematic v2/v3 payloads (`schematic_decode.blood`).
+///
+/// Scans structural compounds and validates every tag ID, length, MUTF-8 string,
+/// nesting depth, duplicate key, and trailing byte without duplicating large
+/// `Data` / `BlockData` byte arrays or materializing skipped `Entities`/`Metadata`.
+namespace xb_server
+
+priv const SNBT_MAX_COMPRESSED_BYTES: u64 = 134217728u64
+priv const SNBT_MAX_UNCOMPRESSED_BYTES: u64 = 134217728u64
+priv const SNBT_MAX_NBT_QUOTA: u64 = 268435456u64
+priv const SNBT_MAX_DEPTH: u32 = xb_nbt.MAX_DEPTH
+priv const SNBT_MAX_COMPOUND_FIELDS: u64 = 524288u64
+priv const SNBT_MAX_PALETTE_ENTRIES: u64 = 262144u64
+priv const SNBT_MAX_BLOCK_ENTITIES: u64 = 262144u64
+
+@derive(Copy)
+priv struct SnbtByteSpan {
+    present: bool,
+    start: u64,
+    len: u64,
+}
+
+priv fn snbt_empty_span() -> SnbtByteSpan {
+    SnbtByteSpan { present: false, start: 0u64, len: 0u64 }
+}
+
+priv struct SnbtPaletteEntry {
+    raw_id: u32,
+    raw_name: str,
+}
+
+priv struct SnbtRawBlockEntity {
+    rel_x: i32,
+    rel_y: i32,
+    rel_z: i32,
+    raw_id: str,
+    has_inner_id: bool,
+    inner_id: str,
+    nbt: xb_nbt.NbtCompound,
+}
+
+@derive(Copy)
+priv struct SnbtBlocksScan {
+    palette: SnbtByteSpan,
+    data: SnbtByteSpan,
+    block_entities: SnbtByteSpan,
+    body_depth: u32,
+}
+
+@derive(Copy)
+priv struct SnbtBiomesScan {
+    palette: SnbtByteSpan,
+    data: SnbtByteSpan,
+}
+
+@derive(Copy)
+priv struct SnbtSchemHeader {
+    has_version: bool,
+    version: i32,
+    has_width: bool,
+    width: i16,
+    has_height: bool,
+    height: i16,
+    has_length: bool,
+    length: i16,
+    has_blocks_compound: bool,
+    blocks: SnbtBlocksScan,
+    has_biomes_compound: bool,
+    biomes: SnbtBiomesScan,
+    v2_palette: SnbtByteSpan,
+    v2_block_data: SnbtByteSpan,
+    v2_block_entities: SnbtByteSpan,
+    v2_tile_entities: SnbtByteSpan,
+    v2_biome_palette: SnbtByteSpan,
+    v2_biome_data: SnbtByteSpan,
+    body_depth: u32,
+}
+
+priv struct SnbtRootScan {
+    root_name: str,
+    has_schematic_child: bool,
+    header: SnbtSchemHeader,
+}
+
+priv fn snbt_empty_blocks_scan() -> SnbtBlocksScan {
+    SnbtBlocksScan {
+        palette: snbt_empty_span(),
+        data: snbt_empty_span(),
+        block_entities: snbt_empty_span(),
+        body_depth: 0u32,
+    }
+}
+
+priv fn snbt_empty_biomes_scan() -> SnbtBiomesScan {
+    SnbtBiomesScan {
+        palette: snbt_empty_span(),
+        data: snbt_empty_span(),
+    }
+}
+
+priv fn snbt_empty_header(body_depth: u32) -> SnbtSchemHeader {
+    SnbtSchemHeader {
+        has_version: false,
+        version: 0i32,
+        has_width: false,
+        width: 0i16,
+        has_height: false,
+        height: 0i16,
+        has_length: false,
+        length: 0i16,
+        has_blocks_compound: false,
+        blocks: snbt_empty_blocks_scan(),
+        has_biomes_compound: false,
+        biomes: snbt_empty_biomes_scan(),
+        v2_palette: snbt_empty_span(),
+        v2_block_data: snbt_empty_span(),
+        v2_block_entities: snbt_empty_span(),
+        v2_tile_entities: snbt_empty_span(),
+        v2_biome_palette: snbt_empty_span(),
+        v2_biome_data: snbt_empty_span(),
+        body_depth,
+    }
+}
+
+// ---- Overflow-safe big-endian readers ----
+
+@inline
+priv fn snbt_read_u8(bytes: [u8], at: u64) -> Result<(u8, u64), str> {
+    if at >= bytes.len() {
+        return .Err("unexpected EOF in schematic NBT")
+    }
+    .Ok((bytes[at], at + 1u64))
+}
+
+@inline
+priv fn snbt_read_u16_be(bytes: [u8], at: u64) -> Result<(u16, u64), str> {
+    if at > bytes.len() || bytes.len() - at < 2u64 {
+        return .Err("unexpected EOF reading NBT u16")
+    }
+    let b0 = bytes[at].to_u16()
+    let b1 = bytes[at + 1u64].to_u16()
+    .Ok(((b0 << 8u16) | b1, at + 2u64))
+}
+
+@inline
+priv fn snbt_read_i16_be(bytes: [u8], at: u64) -> Result<(i16, u64), str> {
+    let (u, next) = snbt_read_u16_be(bytes, at)?
+    .Ok((u.to_i16(), next))
+}
+
+@inline
+priv fn snbt_read_u32_be(bytes: [u8], at: u64) -> Result<(u32, u64), str> {
+    if at > bytes.len() || bytes.len() - at < 4u64 {
+        return .Err("unexpected EOF reading NBT u32")
+    }
+    let b0 = bytes[at].to_u32()
+    let b1 = bytes[at + 1u64].to_u32()
+    let b2 = bytes[at + 2u64].to_u32()
+    let b3 = bytes[at + 3u64].to_u32()
+    .Ok(((b0 << 24u32) | (b1 << 16u32) | (b2 << 8u32) | b3, at + 4u64))
+}
+
+@inline
+priv fn snbt_read_i32_be(bytes: [u8], at: u64) -> Result<(i32, u64), str> {
+    let (u, next) = snbt_read_u32_be(bytes, at)?
+    .Ok((u.to_i32(), next))
+}
+
+@inline
+priv fn snbt_read_u64_be(bytes: [u8], at: u64) -> Result<(u64, u64), str> {
+    if at > bytes.len() || bytes.len() - at < 8u64 {
+        return .Err("unexpected EOF reading NBT u64")
+    }
+    let b0 = bytes[at].to_u64()
+    let b1 = bytes[at + 1u64].to_u64()
+    let b2 = bytes[at + 2u64].to_u64()
+    let b3 = bytes[at + 3u64].to_u64()
+    let b4 = bytes[at + 4u64].to_u64()
+    let b5 = bytes[at + 5u64].to_u64()
+    let b6 = bytes[at + 6u64].to_u64()
+    let b7 = bytes[at + 7u64].to_u64()
+    let v = (b0 << 56u64) | (b1 << 48u64) | (b2 << 40u64) | (b3 << 32u64)
+        | (b4 << 24u64) | (b5 << 16u64) | (b6 << 8u64) | b7
+    .Ok((v, at + 8u64))
+}
+
+@inline
+priv fn snbt_read_i64_be(bytes: [u8], at: u64) -> Result<(i64, u64), str> {
+    let (u, next) = snbt_read_u64_be(bytes, at)?
+    .Ok((u.to_i64(), next))
+}
+
+@inline
+priv fn snbt_read_f32_be(bytes: [u8], at: u64) -> Result<(f32, u64), str> {
+    let (u, next) = snbt_read_u32_be(bytes, at)?
+    .Ok((std.f32.from_bits(u), next))
+}
+
+@inline
+priv fn snbt_read_f64_be(bytes: [u8], at: u64) -> Result<(f64, u64), str> {
+    let (u, next) = snbt_read_u64_be(bytes, at)?
+    .Ok((std.f64.from_bits(u), next))
+}
+
+priv fn snbt_skip_bytes(bytes: [u8], at: u64, count: u64) -> Result<u64, str> {
+    if at > bytes.len() || bytes.len() - at < count {
+        return .Err("unexpected EOF in schematic NBT payload")
+    }
+    .Ok(at + count)
+}
+
+priv fn snbt_read_utf(bytes: [u8], at: u64) -> Result<(str, u64), str> {
+    let (len_u16, p1) = snbt_read_u16_be(bytes, at)?
+    let n = len_u16.to_u64()
+    if p1 > bytes.len() || bytes.len() - p1 < n {
+        return .Err("unexpected EOF reading NBT string")
+    }
+    let s = try {
+        xb_nbt.mutf8_decode(bytes[p1..p1 + n])?
+    } catch {
+        err => return .Err("invalid MUTF-8 in schematic NBT string: ${std.text.show(err)}"),
+    }
+    .Ok((move s, p1 + n))
+}
+
+priv fn snbt_skip_utf(bytes: [u8], at: u64) -> Result<u64, str> {
+    let (len_u16, p1) = snbt_read_u16_be(bytes, at)?
+    let n = len_u16.to_u64()
+    if p1 > bytes.len() || bytes.len() - p1 < n {
+        return .Err("unexpected EOF skipping NBT string")
+    }
+    try {
+        xb_nbt.validate_mutf8(bytes[p1..p1 + n])?
+    } catch {
+        err => return .Err("invalid MUTF-8 in schematic NBT string: ${std.text.show(err)}"),
+    }
+    .Ok(p1 + n)
+}
+
+priv fn snbt_acc_add(mut acc: xb_nbt.Accounter, size: u64) -> Result<(), str> {
+    try {
+        acc.account(size)?
+    } catch {
+        err => return .Err("schematic NBT quota exceeded: ${std.text.show(err)}"),
+    }
+    .Ok(())
+}
+
+priv fn snbt_acc_each(mut acc: xb_nbt.Accounter, per_entry: u64, count: u64) -> Result<(), str> {
+    try {
+        acc.account_each(per_entry, count)?
+    } catch {
+        err => return .Err("schematic NBT quota exceeded: ${std.text.show(err)}"),
+    }
+    .Ok(())
+}
+
+// ---- Zero-allocation structural validator & span scanner ----
+
+priv fn snbt_skip_payload(bytes: [u8], at: u64, tag_id: u8, depth: u32) -> Result<u64, str> {
+    if tag_id == xb_nbt.TAG_BYTE {
+        snbt_skip_bytes(bytes, at, 1u64)
+    } else if tag_id == xb_nbt.TAG_SHORT {
+        snbt_skip_bytes(bytes, at, 2u64)
+    } else if tag_id == xb_nbt.TAG_INT || tag_id == xb_nbt.TAG_FLOAT {
+        snbt_skip_bytes(bytes, at, 4u64)
+    } else if tag_id == xb_nbt.TAG_LONG || tag_id == xb_nbt.TAG_DOUBLE {
+        snbt_skip_bytes(bytes, at, 8u64)
+    } else if tag_id == xb_nbt.TAG_BYTE_ARRAY {
+        let (len, p1) = snbt_read_i32_be(bytes, at)?
+        if len < 0i32 {
+            return .Err("negative TAG_Byte_Array length $len in schematic NBT")
+        }
+        snbt_skip_bytes(bytes, p1, len.to_u64())
+    } else if tag_id == xb_nbt.TAG_STRING {
+        snbt_skip_utf(bytes, at)
+    } else if tag_id == xb_nbt.TAG_LIST {
+        if depth >= SNBT_MAX_DEPTH {
+            return .Err("schematic NBT nesting depth exceeded")
+        }
+        let next_depth = depth + 1u32
+        let (elem_id, p1) = snbt_read_u8(bytes, at)?
+        let (len, p2) = snbt_read_i32_be(bytes, p1)?
+        if len < 0i32 {
+            return .Err("negative TAG_List length $len in schematic NBT")
+        }
+        if elem_id > xb_nbt.TAG_LONG_ARRAY {
+            return .Err("invalid TAG_List element id $elem_id in schematic NBT")
+        }
+        let count = len.to_u64()
+        if count == 0u64 {
+            return .Ok(p2)
+        }
+        if elem_id == xb_nbt.TAG_END {
+            return .Err("non-empty TAG_List has TAG_End element type")
+        }
+        if elem_id == xb_nbt.TAG_BYTE {
+            return snbt_skip_bytes(bytes, p2, count)
+        } else if elem_id == xb_nbt.TAG_SHORT {
+            if count > (bytes.len() - p2) / 2u64 {
+                return .Err("unexpected EOF in TAG_List of shorts")
+            }
+            return .Ok(p2 + count * 2u64)
+        } else if elem_id == xb_nbt.TAG_INT || elem_id == xb_nbt.TAG_FLOAT {
+            if count > (bytes.len() - p2) / 4u64 {
+                return .Err("unexpected EOF in TAG_List of 32-bit values")
+            }
+            return .Ok(p2 + count * 4u64)
+        } else if elem_id == xb_nbt.TAG_LONG || elem_id == xb_nbt.TAG_DOUBLE {
+            if count > (bytes.len() - p2) / 8u64 {
+                return .Err("unexpected EOF in TAG_List of 64-bit values")
+            }
+            return .Ok(p2 + count * 8u64)
+        }
+        let pos = p2
+        for _ in 0u64..count {
+            pos = snbt_skip_payload(bytes, pos, elem_id, next_depth)?
+        }
+        .Ok(pos)
+    } else if tag_id == xb_nbt.TAG_COMPOUND {
+        if depth >= SNBT_MAX_DEPTH {
+            return .Err("schematic NBT nesting depth exceeded")
+        }
+        let next_depth = depth + 1u32
+        let pos = at
+        loop {
+            let (entry_id, p1) = snbt_read_u8(bytes, pos)?
+            if entry_id == xb_nbt.TAG_END {
+                break .Ok(p1)
+            }
+            if entry_id > xb_nbt.TAG_LONG_ARRAY {
+                break .Err("invalid NBT tag id $entry_id in schematic compound")
+            }
+            let p2 = snbt_skip_utf(bytes, p1)?
+            pos = snbt_skip_payload(bytes, p2, entry_id, next_depth)?
+        }
+    } else if tag_id == xb_nbt.TAG_INT_ARRAY {
+        let (len, p1) = snbt_read_i32_be(bytes, at)?
+        if len < 0i32 {
+            return .Err("negative TAG_Int_Array length $len in schematic NBT")
+        }
+        let count = len.to_u64()
+        if count > (bytes.len() - p1) / 4u64 {
+            return .Err("unexpected EOF in TAG_Int_Array")
+        }
+        .Ok(p1 + count * 4u64)
+    } else if tag_id == xb_nbt.TAG_LONG_ARRAY {
+        let (len, p1) = snbt_read_i32_be(bytes, at)?
+        if len < 0i32 {
+            return .Err("negative TAG_Long_Array length $len in schematic NBT")
+        }
+        let count = len.to_u64()
+        if count > (bytes.len() - p1) / 8u64 {
+            return .Err("unexpected EOF in TAG_Long_Array")
+        }
+        .Ok(p1 + count * 8u64)
+    } else {
+        .Err("invalid NBT tag id $tag_id in schematic")
+    }
+}
+
+priv fn snbt_scan_byte_array(bytes: [u8], at: u64, label: str) -> Result<(SnbtByteSpan, u64), str> {
+    let (len, p1) = snbt_read_i32_be(bytes, at)?
+    if len < 0i32 {
+        return .Err("negative $label length $len")
+    }
+    let count = len.to_u64()
+    if p1 > bytes.len() || bytes.len() - p1 < count {
+        return .Err("unexpected EOF reading $label")
+    }
+    .Ok((SnbtByteSpan { present: true, start: p1, len: count }, p1 + count))
+}
+
+priv fn snbt_scan_offset_array(bytes: [u8], at: u64) -> Result<u64, str> {
+    let (len, p1) = snbt_read_i32_be(bytes, at)?
+    if len != 3i32 {
+        return .Err("schematic Offset must be a TAG_Int_Array of length 3")
+    }
+    snbt_skip_bytes(bytes, p1, 12u64)
+}
+
+priv fn snbt_scan_palette_max(bytes: [u8], at: u64, label: str) -> Result<u64, str> {
+    let (v, p1) = snbt_read_i32_be(bytes, at)?
+    if v < 0i32 {
+        return .Err("$label PaletteMax must be non-negative")
+    }
+    .Ok(p1)
+}
+
+priv fn snbt_scan_blocks(bytes: [u8], at: u64, depth: u32) -> Result<(SnbtBlocksScan, u64), str> {
+    if depth >= SNBT_MAX_DEPTH {
+        return .Err("schematic NBT nesting depth exceeded")
+    }
+    let next_depth = depth + 1u32
+    let out = snbt_empty_blocks_scan()
+    out.body_depth = next_depth
+    let seen: Set<str> = Set.new()
+    let pos = at
+    loop {
+        let (entry_id, p1) = snbt_read_u8(bytes, pos)?
+        if entry_id == xb_nbt.TAG_END {
+            break .Ok((move out, p1))
+        }
+        if entry_id > xb_nbt.TAG_LONG_ARRAY {
+            break .Err("invalid NBT tag id $entry_id in Blocks compound")
+        }
+        let (key, p2) = snbt_read_utf(bytes, p1)?
+        if seen.len() >= SNBT_MAX_COMPOUND_FIELDS {
+            break .Err("too many fields in Blocks compound")
+        }
+        if !seen.insert(key.clone()) {
+            break .Err("duplicate field '$key' in Blocks compound")
+        }
+        if key == "Palette" {
+            if entry_id != xb_nbt.TAG_COMPOUND {
+                break .Err("Blocks.Palette must be a TAG_Compound")
+            }
+            let p3 = snbt_skip_payload(bytes, p2, entry_id, next_depth)?
+            out.palette = SnbtByteSpan { present: true, start: p2, len: p3 - p2 }
+            pos = p3
+        } else if key == "Data" {
+            if entry_id != xb_nbt.TAG_BYTE_ARRAY {
+                break .Err("Blocks.Data must be a TAG_Byte_Array")
+            }
+            let (span, p3) = snbt_scan_byte_array(bytes, p2, "Blocks.Data")?
+            out.data = span
+            pos = p3
+        } else if key == "BlockEntities" {
+            if entry_id != xb_nbt.TAG_LIST {
+                break .Err("Blocks.BlockEntities must be a TAG_List")
+            }
+            let p3 = snbt_skip_payload(bytes, p2, entry_id, next_depth)?
+            out.block_entities = SnbtByteSpan { present: true, start: p2, len: p3 - p2 }
+            pos = p3
+        } else if key == "PaletteMax" {
+            if entry_id != xb_nbt.TAG_INT {
+                break .Err("Blocks.PaletteMax must be a TAG_Int")
+            }
+            pos = snbt_scan_palette_max(bytes, p2, "Blocks")?
+        } else {
+            pos = snbt_skip_payload(bytes, p2, entry_id, next_depth)?
+        }
+    }
+}
+
+priv fn snbt_scan_biomes(bytes: [u8], at: u64, depth: u32) -> Result<(SnbtBiomesScan, u64), str> {
+    if depth >= SNBT_MAX_DEPTH {
+        return .Err("schematic NBT nesting depth exceeded")
+    }
+    let next_depth = depth + 1u32
+    let out = snbt_empty_biomes_scan()
+    let seen: Set<str> = Set.new()
+    let pos = at
+    loop {
+        let (entry_id, p1) = snbt_read_u8(bytes, pos)?
+        if entry_id == xb_nbt.TAG_END {
+            break .Ok((move out, p1))
+        }
+        if entry_id > xb_nbt.TAG_LONG_ARRAY {
+            break .Err("invalid NBT tag id $entry_id in Biomes compound")
+        }
+        let (key, p2) = snbt_read_utf(bytes, p1)?
+        if seen.len() >= SNBT_MAX_COMPOUND_FIELDS {
+            break .Err("too many fields in Biomes compound")
+        }
+        if !seen.insert(key.clone()) {
+            break .Err("duplicate field '$key' in Biomes compound")
+        }
+        if key == "Palette" {
+            if entry_id != xb_nbt.TAG_COMPOUND {
+                break .Err("Biomes.Palette must be a TAG_Compound")
+            }
+            let p3 = snbt_skip_payload(bytes, p2, entry_id, next_depth)?
+            out.palette = SnbtByteSpan { present: true, start: p2, len: p3 - p2 }
+            pos = p3
+        } else if key == "Data" {
+            if entry_id != xb_nbt.TAG_BYTE_ARRAY {
+                break .Err("Biomes.Data must be a TAG_Byte_Array")
+            }
+            let (span, p3) = snbt_scan_byte_array(bytes, p2, "Biomes.Data")?
+            out.data = span
+            pos = p3
+        } else if key == "PaletteMax" {
+            if entry_id != xb_nbt.TAG_INT {
+                break .Err("Biomes.PaletteMax must be a TAG_Int")
+            }
+            pos = snbt_scan_palette_max(bytes, p2, "Biomes")?
+        } else {
+            pos = snbt_skip_payload(bytes, p2, entry_id, next_depth)?
+        }
+    }
+}
+
+priv fn snbt_scan_schem_fields(
+    bytes: [u8],
+    at: u64,
+    depth: u32,
+) -> Result<(SnbtSchemHeader, u64), str> {
+    if depth >= SNBT_MAX_DEPTH {
+        return .Err("schematic NBT nesting depth exceeded")
+    }
+    let next_depth = depth + 1u32
+    let hdr = snbt_empty_header(next_depth)
+    let seen: Set<str> = Set.new()
+    let pos = at
+    loop {
+        let (entry_id, p1) = snbt_read_u8(bytes, pos)?
+        if entry_id == xb_nbt.TAG_END {
+            break .Ok((move hdr, p1))
+        }
+        if entry_id > xb_nbt.TAG_LONG_ARRAY {
+            break .Err("invalid NBT tag id $entry_id in schematic compound")
+        }
+        let (key, p2) = snbt_read_utf(bytes, p1)?
+        if seen.len() >= SNBT_MAX_COMPOUND_FIELDS {
+            break .Err("too many fields in schematic compound")
+        }
+        if !seen.insert(key.clone()) {
+            break .Err("duplicate field '$key' in schematic compound")
+        }
+        if key == "Version" {
+            if entry_id != xb_nbt.TAG_INT {
+                break .Err("schematic Version must be a TAG_Int")
+            }
+            let (v, p3) = snbt_read_i32_be(bytes, p2)?
+            hdr.has_version = true
+            hdr.version = v
+            pos = p3
+        } else if key == "Width" {
+            if entry_id != xb_nbt.TAG_SHORT {
+                break .Err("schematic Width must be a TAG_Short")
+            }
+            let (v, p3) = snbt_read_i16_be(bytes, p2)?
+            hdr.has_width = true
+            hdr.width = v
+            pos = p3
+        } else if key == "Height" {
+            if entry_id != xb_nbt.TAG_SHORT {
+                break .Err("schematic Height must be a TAG_Short")
+            }
+            let (v, p3) = snbt_read_i16_be(bytes, p2)?
+            hdr.has_height = true
+            hdr.height = v
+            pos = p3
+        } else if key == "Length" {
+            if entry_id != xb_nbt.TAG_SHORT {
+                break .Err("schematic Length must be a TAG_Short")
+            }
+            let (v, p3) = snbt_read_i16_be(bytes, p2)?
+            hdr.has_length = true
+            hdr.length = v
+            pos = p3
+        } else if key == "Offset" {
+            if entry_id != xb_nbt.TAG_INT_ARRAY {
+                break .Err("schematic Offset must be a TAG_Int_Array")
+            }
+            pos = snbt_scan_offset_array(bytes, p2)?
+        } else if key == "Blocks" {
+            if entry_id != xb_nbt.TAG_COMPOUND {
+                break .Err("schematic Blocks must be a TAG_Compound")
+            }
+            let (bs, p3) = snbt_scan_blocks(bytes, p2, next_depth)?
+            hdr.has_blocks_compound = true
+            hdr.blocks = bs
+            pos = p3
+        } else if key == "Biomes" {
+            if entry_id != xb_nbt.TAG_COMPOUND {
+                break .Err("schematic Biomes must be a TAG_Compound")
+            }
+            let (bm, p3) = snbt_scan_biomes(bytes, p2, next_depth)?
+            hdr.has_biomes_compound = true
+            hdr.biomes = bm
+            pos = p3
+        } else if key == "Palette" {
+            if entry_id != xb_nbt.TAG_COMPOUND {
+                break .Err("schematic Palette must be a TAG_Compound")
+            }
+            let p3 = snbt_skip_payload(bytes, p2, entry_id, next_depth)?
+            hdr.v2_palette = SnbtByteSpan { present: true, start: p2, len: p3 - p2 }
+            pos = p3
+        } else if key == "BlockData" {
+            if entry_id != xb_nbt.TAG_BYTE_ARRAY {
+                break .Err("schematic BlockData must be a TAG_Byte_Array")
+            }
+            let (span, p3) = snbt_scan_byte_array(bytes, p2, "BlockData")?
+            hdr.v2_block_data = span
+            pos = p3
+        } else if key == "BlockEntities" {
+            if entry_id != xb_nbt.TAG_LIST {
+                break .Err("schematic BlockEntities must be a TAG_List")
+            }
+            let p3 = snbt_skip_payload(bytes, p2, entry_id, next_depth)?
+            hdr.v2_block_entities = SnbtByteSpan { present: true, start: p2, len: p3 - p2 }
+            pos = p3
+        } else if key == "TileEntities" {
+            if entry_id != xb_nbt.TAG_LIST {
+                break .Err("schematic TileEntities must be a TAG_List")
+            }
+            let p3 = snbt_skip_payload(bytes, p2, entry_id, next_depth)?
+            hdr.v2_tile_entities = SnbtByteSpan { present: true, start: p2, len: p3 - p2 }
+            pos = p3
+        } else if key == "BiomePalette" {
+            if entry_id != xb_nbt.TAG_COMPOUND {
+                break .Err("schematic BiomePalette must be a TAG_Compound")
+            }
+            let p3 = snbt_skip_payload(bytes, p2, entry_id, next_depth)?
+            hdr.v2_biome_palette = SnbtByteSpan { present: true, start: p2, len: p3 - p2 }
+            pos = p3
+        } else if key == "BiomeData" {
+            if entry_id != xb_nbt.TAG_BYTE_ARRAY {
+                break .Err("schematic BiomeData must be a TAG_Byte_Array")
+            }
+            let (span, p3) = snbt_scan_byte_array(bytes, p2, "BiomeData")?
+            hdr.v2_biome_data = span
+            pos = p3
+        } else if key == "PaletteMax" {
+            if entry_id != xb_nbt.TAG_INT {
+                break .Err("schematic PaletteMax must be a TAG_Int")
+            }
+            pos = snbt_scan_palette_max(bytes, p2, "schematic")?
+        } else {
+            pos = snbt_skip_payload(bytes, p2, entry_id, next_depth)?
+        }
+    }
+}
+
+/// Validates the entire named root NBT compound, rejects duplicate keys and
+/// trailing bytes, and captures byte spans for schematic decoding.
+priv fn snbt_scan_root(bytes: [u8]) -> Result<SnbtRootScan, str> {
+    let (tag_id, p1) = snbt_read_u8(bytes, 0u64)?
+    if tag_id != xb_nbt.TAG_COMPOUND {
+        return .Err("schematic NBT root must be a TAG_Compound")
+    }
+    let (root_name, p2) = snbt_read_utf(bytes, p1)?
+    let seen: Set<str> = Set.new()
+    let has_schematic_child = false
+    let child_hdr = snbt_empty_header(2u32)
+    let root_hdr = snbt_empty_header(1u32)
+    let pos = p2
+
+    let end_pos = loop {
+        let (entry_id, ep1) = snbt_read_u8(bytes, pos)?
+        if entry_id == xb_nbt.TAG_END {
+            break ep1
+        }
+        if entry_id > xb_nbt.TAG_LONG_ARRAY {
+            return .Err("invalid NBT tag id $entry_id in schematic root compound")
+        }
+        let (key, ep2) = snbt_read_utf(bytes, ep1)?
+        if seen.len() >= SNBT_MAX_COMPOUND_FIELDS {
+            return .Err("too many fields in schematic root compound")
+        }
+        if !seen.insert(key.clone()) {
+            return .Err("duplicate field '$key' in schematic root compound")
+        }
+        if key == "Schematic" {
+            if entry_id != xb_nbt.TAG_COMPOUND {
+                return .Err("root Schematic field must be a TAG_Compound")
+            }
+            let (sh, ep3) = snbt_scan_schem_fields(bytes, ep2, 1u32)?
+            has_schematic_child = true
+            child_hdr = sh
+            pos = ep3
+        } else if key == "Version" {
+            if entry_id != xb_nbt.TAG_INT {
+                return .Err("schematic Version must be a TAG_Int")
+            }
+            let (v, ep3) = snbt_read_i32_be(bytes, ep2)?
+            root_hdr.has_version = true
+            root_hdr.version = v
+            pos = ep3
+        } else if key == "Width" {
+            if entry_id != xb_nbt.TAG_SHORT {
+                return .Err("schematic Width must be a TAG_Short")
+            }
+            let (v, ep3) = snbt_read_i16_be(bytes, ep2)?
+            root_hdr.has_width = true
+            root_hdr.width = v
+            pos = ep3
+        } else if key == "Height" {
+            if entry_id != xb_nbt.TAG_SHORT {
+                return .Err("schematic Height must be a TAG_Short")
+            }
+            let (v, ep3) = snbt_read_i16_be(bytes, ep2)?
+            root_hdr.has_height = true
+            root_hdr.height = v
+            pos = ep3
+        } else if key == "Length" {
+            if entry_id != xb_nbt.TAG_SHORT {
+                return .Err("schematic Length must be a TAG_Short")
+            }
+            let (v, ep3) = snbt_read_i16_be(bytes, ep2)?
+            root_hdr.has_length = true
+            root_hdr.length = v
+            pos = ep3
+        } else if key == "Offset" {
+            if entry_id != xb_nbt.TAG_INT_ARRAY {
+                return .Err("schematic Offset must be a TAG_Int_Array")
+            }
+            pos = snbt_scan_offset_array(bytes, ep2)?
+        } else if key == "Blocks" {
+            if entry_id != xb_nbt.TAG_COMPOUND {
+                return .Err("schematic Blocks must be a TAG_Compound")
+            }
+            let (bs, ep3) = snbt_scan_blocks(bytes, ep2, 1u32)?
+            root_hdr.has_blocks_compound = true
+            root_hdr.blocks = bs
+            pos = ep3
+        } else if key == "Biomes" {
+            if entry_id != xb_nbt.TAG_COMPOUND {
+                return .Err("schematic Biomes must be a TAG_Compound")
+            }
+            let (bm, ep3) = snbt_scan_biomes(bytes, ep2, 1u32)?
+            root_hdr.has_biomes_compound = true
+            root_hdr.biomes = bm
+            pos = ep3
+        } else if key == "Palette" {
+            if entry_id != xb_nbt.TAG_COMPOUND {
+                return .Err("schematic Palette must be a TAG_Compound")
+            }
+            let ep3 = snbt_skip_payload(bytes, ep2, entry_id, 1u32)?
+            root_hdr.v2_palette = SnbtByteSpan { present: true, start: ep2, len: ep3 - ep2 }
+            pos = ep3
+        } else if key == "BlockData" {
+            if entry_id != xb_nbt.TAG_BYTE_ARRAY {
+                return .Err("schematic BlockData must be a TAG_Byte_Array")
+            }
+            let (span, ep3) = snbt_scan_byte_array(bytes, ep2, "BlockData")?
+            root_hdr.v2_block_data = span
+            pos = ep3
+        } else if key == "BlockEntities" {
+            if entry_id != xb_nbt.TAG_LIST {
+                return .Err("schematic BlockEntities must be a TAG_List")
+            }
+            let ep3 = snbt_skip_payload(bytes, ep2, entry_id, 1u32)?
+            root_hdr.v2_block_entities = SnbtByteSpan { present: true, start: ep2, len: ep3 - ep2 }
+            pos = ep3
+        } else if key == "TileEntities" {
+            if entry_id != xb_nbt.TAG_LIST {
+                return .Err("schematic TileEntities must be a TAG_List")
+            }
+            let ep3 = snbt_skip_payload(bytes, ep2, entry_id, 1u32)?
+            root_hdr.v2_tile_entities = SnbtByteSpan { present: true, start: ep2, len: ep3 - ep2 }
+            pos = ep3
+        } else if key == "BiomePalette" {
+            if entry_id != xb_nbt.TAG_COMPOUND {
+                return .Err("schematic BiomePalette must be a TAG_Compound")
+            }
+            let ep3 = snbt_skip_payload(bytes, ep2, entry_id, 1u32)?
+            root_hdr.v2_biome_palette = SnbtByteSpan { present: true, start: ep2, len: ep3 - ep2 }
+            pos = ep3
+        } else if key == "BiomeData" {
+            if entry_id != xb_nbt.TAG_BYTE_ARRAY {
+                return .Err("schematic BiomeData must be a TAG_Byte_Array")
+            }
+            let (span, ep3) = snbt_scan_byte_array(bytes, ep2, "BiomeData")?
+            root_hdr.v2_biome_data = span
+            pos = ep3
+        } else if key == "PaletteMax" {
+            if entry_id != xb_nbt.TAG_INT {
+                return .Err("schematic PaletteMax must be a TAG_Int")
+            }
+            pos = snbt_scan_palette_max(bytes, ep2, "schematic")?
+        } else {
+            pos = snbt_skip_payload(bytes, ep2, entry_id, 1u32)?
+        }
+    }
+
+    if end_pos != bytes.len() {
+        return .Err("trailing bytes after schematic root NBT compound")
+    }
+    let header = if has_schematic_child { move child_hdr } else { move root_hdr }
+    .Ok(SnbtRootScan {
+        root_name: move root_name,
+        has_schematic_child,
+        header: move header,
+    })
+}
+
+// ---- Palette compound reader (no HashDoS; exact duplicate-key check) ----
+
+priv fn snbt_read_palette_entries(
+    bytes: [u8],
+    span: SnbtByteSpan,
+    label: str,
+) -> Result<Vec<SnbtPaletteEntry>, str> {
+    if !span.present {
+        return .Err("missing $label compound")
+    }
+    let end = span.start + span.len
+    let entries: Vec<SnbtPaletteEntry> = []
+    let pos = span.start
+    loop {
+        if pos >= end {
+            return .Err("unterminated $label compound")
+        }
+        let (entry_id, p1) = snbt_read_u8(bytes, pos)?
+        if entry_id == xb_nbt.TAG_END {
+            if p1 != end {
+                return .Err("unexpected trailing bytes in $label compound")
+            }
+            break
+        }
+        if entry_id != xb_nbt.TAG_INT {
+            return .Err("$label entry value must be a TAG_Int")
+        }
+        if entries.len() >= SNBT_MAX_PALETTE_ENTRIES {
+            return .Err("$label exceeds maximum entry count ($SNBT_MAX_PALETTE_ENTRIES)")
+        }
+        let (raw_name, p2) = snbt_read_utf(bytes, p1)?
+        let (raw_id, p3) = snbt_read_i32_be(bytes, p2)?
+        if raw_id < 0i32 {
+            return .Err("negative $label id $raw_id")
+        }
+        entries.push(SnbtPaletteEntry { raw_id: raw_id.to_u32(), raw_name: move raw_name })
+        pos = p3
+    }
+    if entries.len() > 1u64 {
+        entries.sort_by { a, b => schem_str_cmp(a.raw_name, b.raw_name) }
+        for i in 1u64..entries.len() {
+            if entries[i].raw_name == entries[i - 1u64].raw_name {
+                return .Err("duplicate key '${entries[i].raw_name}' in $label")
+            }
+        }
+    }
+    .Ok(move entries)
+}
+
+// ---- Bounded recursive NBT decoder for BlockEntities ----
+
+priv fn snbt_read_tag(
+    bytes: [u8],
+    at: u64,
+    tag_id: u8,
+    depth: u32,
+    mut acc: xb_nbt.Accounter,
+) -> Result<(xb_nbt.NbtTag, u64), str> {
+    if tag_id == xb_nbt.TAG_BYTE {
+        snbt_acc_add(mut acc, 9u64)?
+        let (b, p1) = snbt_read_u8(bytes, at)?
+        .Ok((xb_nbt.NbtTag.Byte(b.to_i8()), p1))
+    } else if tag_id == xb_nbt.TAG_SHORT {
+        snbt_acc_add(mut acc, 10u64)?
+        let (v, p1) = snbt_read_i16_be(bytes, at)?
+        .Ok((xb_nbt.NbtTag.Short(v), p1))
+    } else if tag_id == xb_nbt.TAG_INT {
+        snbt_acc_add(mut acc, 12u64)?
+        let (v, p1) = snbt_read_i32_be(bytes, at)?
+        .Ok((xb_nbt.NbtTag.Int(v), p1))
+    } else if tag_id == xb_nbt.TAG_LONG {
+        snbt_acc_add(mut acc, 16u64)?
+        let (v, p1) = snbt_read_i64_be(bytes, at)?
+        .Ok((xb_nbt.NbtTag.Long(v), p1))
+    } else if tag_id == xb_nbt.TAG_FLOAT {
+        snbt_acc_add(mut acc, 12u64)?
+        let (v, p1) = snbt_read_f32_be(bytes, at)?
+        .Ok((xb_nbt.NbtTag.Float(v), p1))
+    } else if tag_id == xb_nbt.TAG_DOUBLE {
+        snbt_acc_add(mut acc, 16u64)?
+        let (v, p1) = snbt_read_f64_be(bytes, at)?
+        .Ok((xb_nbt.NbtTag.Double(v), p1))
+    } else if tag_id == xb_nbt.TAG_BYTE_ARRAY {
+        snbt_acc_add(mut acc, 24u64)?
+        let (len, p1) = snbt_read_i32_be(bytes, at)?
+        if len < 0i32 {
+            return .Err("negative TAG_Byte_Array length $len in block entity")
+        }
+        let count = len.to_u64()
+        if count > bytes.len() - p1 {
+            return .Err("unexpected EOF in block entity TAG_Byte_Array")
+        }
+        snbt_acc_each(mut acc, 1u64, count)?
+        let out = Vec.with_capacity<i8>(count)
+        for i in 0u64..count {
+            out.push(bytes[p1 + i].to_i8())
+        }
+        .Ok((xb_nbt.NbtTag.ByteArray(move out), p1 + count))
+    } else if tag_id == xb_nbt.TAG_STRING {
+        snbt_acc_add(mut acc, 36u64)?
+        let (s, p1) = snbt_read_utf(bytes, at)?
+        snbt_acc_each(mut acc, 2u64, xb_nbt.utf16_len(s))?
+        .Ok((xb_nbt.NbtTag.String(move s), p1))
+    } else if tag_id == xb_nbt.TAG_LIST {
+        snbt_read_list(bytes, at, depth, mut acc)
+    } else if tag_id == xb_nbt.TAG_COMPOUND {
+        let (c, p1) = snbt_read_compound_body(bytes, at, depth, mut acc)?
+        .Ok((xb_nbt.NbtTag.Compound(move c), p1))
+    } else if tag_id == xb_nbt.TAG_INT_ARRAY {
+        snbt_acc_add(mut acc, 24u64)?
+        let (len, p1) = snbt_read_i32_be(bytes, at)?
+        if len < 0i32 {
+            return .Err("negative TAG_Int_Array length $len in block entity")
+        }
+        let count = len.to_u64()
+        if count > (bytes.len() - p1) / 4u64 {
+            return .Err("unexpected EOF in block entity TAG_Int_Array")
+        }
+        snbt_acc_each(mut acc, 4u64, count)?
+        let out = Vec.with_capacity<i32>(count)
+        let pos = p1
+        for _ in 0u64..count {
+            let (v, np) = snbt_read_i32_be(bytes, pos)?
+            out.push(v)
+            pos = np
+        }
+        .Ok((xb_nbt.NbtTag.IntArray(move out), pos))
+    } else if tag_id == xb_nbt.TAG_LONG_ARRAY {
+        snbt_acc_add(mut acc, 24u64)?
+        let (len, p1) = snbt_read_i32_be(bytes, at)?
+        if len < 0i32 {
+            return .Err("negative TAG_Long_Array length $len in block entity")
+        }
+        let count = len.to_u64()
+        if count > (bytes.len() - p1) / 8u64 {
+            return .Err("unexpected EOF in block entity TAG_Long_Array")
+        }
+        snbt_acc_each(mut acc, 8u64, count)?
+        let out = Vec.with_capacity<i64>(count)
+        let pos = p1
+        for _ in 0u64..count {
+            let (v, np) = snbt_read_i64_be(bytes, pos)?
+            out.push(v)
+            pos = np
+        }
+        .Ok((xb_nbt.NbtTag.LongArray(move out), pos))
+    } else {
+        .Err("invalid NBT tag id $tag_id in block entity")
+    }
+}
+
+priv fn snbt_read_list(
+    bytes: [u8],
+    at: u64,
+    depth: u32,
+    mut acc: xb_nbt.Accounter,
+) -> Result<(xb_nbt.NbtTag, u64), str> {
+    if depth >= SNBT_MAX_DEPTH {
+        return .Err("block entity NBT nesting depth exceeded")
+    }
+    let next_depth = depth + 1u32
+    snbt_acc_add(mut acc, 36u64)?
+    let (elem_id, p1) = snbt_read_u8(bytes, at)?
+    let (len, p2) = snbt_read_i32_be(bytes, p1)?
+    if len < 0i32 {
+        return .Err("negative TAG_List length $len in block entity")
+    }
+    if elem_id > xb_nbt.TAG_LONG_ARRAY {
+        return .Err("invalid TAG_List element id $elem_id in block entity")
+    }
+    let count = len.to_u64()
+    if count == 0u64 {
+        return .Ok((xb_nbt.NbtTag.List(xb_nbt.NbtList.new()), p2))
+    }
+    if elem_id == xb_nbt.TAG_END {
+        return .Err("non-empty TAG_List has TAG_End element type in block entity")
+    }
+    if count > bytes.len() - p2 {
+        return .Err("unexpected EOF in block entity TAG_List")
+    }
+    snbt_acc_each(mut acc, 4u64, count)?
+    let init_cap = if count < 1024u64 { count } else { 1024u64 }
+    let items = Vec.with_capacity<xb_nbt.NbtTag>(init_cap)
+    let pos = p2
+    for _ in 0u64..count {
+        let (tag, np) = snbt_read_tag(bytes, pos, elem_id, next_depth, mut acc)?
+        let unwrapped = match tag {
+            .Compound(c) => {
+                if c.len() == 1u64 && c.contains("") {
+                    match c.remove("") {
+                        .Some(inner) => move inner,
+                        .None => xb_nbt.NbtTag.Compound(move c),
+                    }
+                } else {
+                    xb_nbt.NbtTag.Compound(move c)
+                }
+            },
+            other => move other,
+        }
+        items.push(move unwrapped)
+        pos = np
+    }
+    .Ok((xb_nbt.NbtTag.List(xb_nbt.NbtList.from_vec(move items)), pos))
+}
+
+priv fn snbt_read_compound_body(
+    bytes: [u8],
+    at: u64,
+    depth: u32,
+    mut acc: xb_nbt.Accounter,
+) -> Result<(xb_nbt.NbtCompound, u64), str> {
+    if depth >= SNBT_MAX_DEPTH {
+        return .Err("block entity NBT nesting depth exceeded")
+    }
+    let next_depth = depth + 1u32
+    snbt_acc_add(mut acc, 48u64)?
+    let map = xb_nbt.NbtCompound.new()
+    let pos = at
+    loop {
+        let (entry_id, p1) = snbt_read_u8(bytes, pos)?
+        if entry_id == xb_nbt.TAG_END {
+            break .Ok((move map, p1))
+        }
+        if entry_id > xb_nbt.TAG_LONG_ARRAY {
+            break .Err("invalid NBT tag id $entry_id in block entity compound")
+        }
+        if map.len() >= SNBT_MAX_COMPOUND_FIELDS {
+            break .Err("too many fields in block entity compound")
+        }
+        let (key, p2) = snbt_read_utf(bytes, p1)?
+        if map.contains(key) {
+            break .Err("duplicate key '$key' in block entity compound")
+        }
+        snbt_acc_add(mut acc, 28u64)?
+        snbt_acc_each(mut acc, 2u64, xb_nbt.utf16_len(key))?
+        let (val, p3) = snbt_read_tag(bytes, p2, entry_id, next_depth, mut acc)?
+        snbt_acc_add(mut acc, 36u64)?
+        map.insert(move key, move val)
+        pos = p3
+    }
+}
+
+priv fn snbt_read_pos3_array(bytes: [u8], at: u64) -> Result<(i32, i32, i32, u64), str> {
+    let (len, p1) = snbt_read_i32_be(bytes, at)?
+    if len != 3i32 {
+        return .Err("block entity Pos must be a TAG_Int_Array of length 3")
+    }
+    let (x, p2) = snbt_read_i32_be(bytes, p1)?
+    let (y, p3) = snbt_read_i32_be(bytes, p2)?
+    let (z, p4) = snbt_read_i32_be(bytes, p3)?
+    .Ok((x, y, z, p4))
+}
+
+priv fn snbt_read_be_v3_entry(
+    bytes: [u8],
+    at: u64,
+    depth: u32,
+    mut acc: xb_nbt.Accounter,
+) -> Result<(SnbtRawBlockEntity, u64), str> {
+    if depth >= SNBT_MAX_DEPTH {
+        return .Err("block entity NBT nesting depth exceeded")
+    }
+    let next_depth = depth + 1u32
+    snbt_acc_add(mut acc, 48u64)?
+    let seen: Set<str> = Set.new()
+    let has_pos = false
+    let px: i32 = 0i32
+    let py: i32 = 0i32
+    let pz: i32 = 0i32
+    let has_id = false
+    let raw_id: str = ""
+    let data = xb_nbt.NbtCompound.new()
+    let pos = at
+
+    let end_pos = loop {
+        let (entry_id, p1) = snbt_read_u8(bytes, pos)?
+        if entry_id == xb_nbt.TAG_END {
+            break p1
+        }
+        if entry_id > xb_nbt.TAG_LONG_ARRAY {
+            return .Err("invalid NBT tag id $entry_id in v3 block entity")
+        }
+        if seen.len() >= SNBT_MAX_COMPOUND_FIELDS {
+            return .Err("too many fields in v3 block entity")
+        }
+        let (key, p2) = snbt_read_utf(bytes, p1)?
+        if !seen.insert(key.clone()) {
+            return .Err("duplicate field '$key' in v3 block entity")
+        }
+        if key == "Pos" {
+            if entry_id != xb_nbt.TAG_INT_ARRAY {
+                return .Err("v3 block entity Pos must be a TAG_Int_Array")
+            }
+            let (rx, ry, rz, p3) = snbt_read_pos3_array(bytes, p2)?
+            has_pos = true
+            px = rx
+            py = ry
+            pz = rz
+            pos = p3
+        } else if key == "Id" {
+            if entry_id != xb_nbt.TAG_STRING {
+                return .Err("v3 block entity Id must be a TAG_String")
+            }
+            let (s, p3) = snbt_read_utf(bytes, p2)?
+            has_id = true
+            raw_id = move s
+            pos = p3
+        } else if key == "Data" {
+            if entry_id != xb_nbt.TAG_COMPOUND {
+                return .Err("v3 block entity Data must be a TAG_Compound")
+            }
+            let (d, p3) = snbt_read_compound_body(bytes, p2, next_depth, mut acc)?
+            data = move d
+            pos = p3
+        } else {
+            pos = snbt_skip_payload(bytes, p2, entry_id, next_depth)?
+        }
+    }
+
+    if !has_pos {
+        return .Err("v3 block entity missing Pos")
+    }
+    if !has_id {
+        return .Err("v3 block entity missing Id")
+    }
+    .Ok((
+        SnbtRawBlockEntity {
+            rel_x: px,
+            rel_y: py,
+            rel_z: pz,
+            raw_id: move raw_id,
+            has_inner_id: false,
+            inner_id: "",
+            nbt: move data,
+        },
+        end_pos,
+    ))
+}
+
+priv fn snbt_read_be_v2_entry(
+    bytes: [u8],
+    at: u64,
+    depth: u32,
+    mut acc: xb_nbt.Accounter,
+) -> Result<(SnbtRawBlockEntity, u64), str> {
+    if depth >= SNBT_MAX_DEPTH {
+        return .Err("block entity NBT nesting depth exceeded")
+    }
+    let next_depth = depth + 1u32
+    snbt_acc_add(mut acc, 48u64)?
+    let seen: Set<str> = Set.new()
+    let has_pos = false
+    let px: i32 = 0i32
+    let py: i32 = 0i32
+    let pz: i32 = 0i32
+    let has_upper_id = false
+    let upper_id: str = ""
+    let has_lower_id = false
+    let lower_id: str = ""
+    let data = xb_nbt.NbtCompound.new()
+    let pos = at
+
+    let end_pos = loop {
+        let (entry_id, p1) = snbt_read_u8(bytes, pos)?
+        if entry_id == xb_nbt.TAG_END {
+            break p1
+        }
+        if entry_id > xb_nbt.TAG_LONG_ARRAY {
+            return .Err("invalid NBT tag id $entry_id in v2 block entity")
+        }
+        if seen.len() >= SNBT_MAX_COMPOUND_FIELDS {
+            return .Err("too many fields in v2 block entity")
+        }
+        let (key, p2) = snbt_read_utf(bytes, p1)?
+        if !seen.insert(key.clone()) {
+            return .Err("duplicate field '$key' in v2 block entity")
+        }
+        if key == "Pos" {
+            if entry_id != xb_nbt.TAG_INT_ARRAY {
+                return .Err("v2 block entity Pos must be a TAG_Int_Array")
+            }
+            let (rx, ry, rz, p3) = snbt_read_pos3_array(bytes, p2)?
+            has_pos = true
+            px = rx
+            py = ry
+            pz = rz
+            pos = p3
+        } else if key == "Id" {
+            if entry_id != xb_nbt.TAG_STRING {
+                return .Err("v2 block entity Id must be a TAG_String")
+            }
+            let (s, p3) = snbt_read_utf(bytes, p2)?
+            has_upper_id = true
+            upper_id = move s
+            pos = p3
+        } else if key == "id" {
+            if entry_id != xb_nbt.TAG_STRING {
+                return .Err("v2 block entity id must be a TAG_String")
+            }
+            let (s, p3) = snbt_read_utf(bytes, p2)?
+            has_lower_id = true
+            lower_id = move s
+            pos = p3
+        } else {
+            snbt_acc_add(mut acc, 28u64)?
+            snbt_acc_each(mut acc, 2u64, xb_nbt.utf16_len(key))?
+            let (val, p3) = snbt_read_tag(bytes, p2, entry_id, next_depth, mut acc)?
+            snbt_acc_add(mut acc, 36u64)?
+            data.insert(move key, move val)
+            pos = p3
+        }
+    }
+
+    if !has_pos {
+        return .Err("v2 block entity missing Pos")
+    }
+    if !has_upper_id && !has_lower_id {
+        return .Err("v2 block entity missing Id/id")
+    }
+    let primary_id: str = ""
+    let secondary_id: str = ""
+    let has_inner = false
+    if has_upper_id {
+        primary_id = move upper_id
+        if has_lower_id {
+            has_inner = true
+            secondary_id = move lower_id
+        }
+    } else {
+        primary_id = move lower_id
+    }
+    .Ok((
+        SnbtRawBlockEntity {
+            rel_x: px,
+            rel_y: py,
+            rel_z: pz,
+            raw_id: move primary_id,
+            has_inner_id: has_inner,
+            inner_id: move secondary_id,
+            nbt: move data,
+        },
+        end_pos,
+    ))
+}
+
+priv fn snbt_read_block_entities(
+    bytes: [u8],
+    span: SnbtByteSpan,
+    is_v3: bool,
+    depth: u32,
+    max_count: u64,
+) -> Result<Vec<SnbtRawBlockEntity>, str> {
+    if !span.present {
+        return .Ok([])
+    }
+    if depth >= SNBT_MAX_DEPTH {
+        return .Err("block entities list exceeds NBT nesting depth")
+    }
+    let end = span.start + span.len
+    let (elem_id, p1) = snbt_read_u8(bytes, span.start)?
+    let (len, p2) = snbt_read_i32_be(bytes, p1)?
+    if len < 0i32 {
+        return .Err("negative BlockEntities list length $len")
+    }
+    if elem_id > xb_nbt.TAG_LONG_ARRAY {
+        return .Err("invalid BlockEntities element tag id $elem_id")
+    }
+    let count = len.to_u64()
+    if count == 0u64 {
+        if p2 != end {
+            return .Err("unexpected trailing bytes in empty BlockEntities list")
+        }
+        return .Ok([])
+    }
+    if elem_id != xb_nbt.TAG_COMPOUND {
+        return .Err("BlockEntities elements must be TAG_Compound")
+    }
+    if count > max_count {
+        return .Err("BlockEntities count ($count) exceeds limit ($max_count)")
+    }
+    let acc = xb_nbt.Accounter.with_depth(SNBT_MAX_NBT_QUOTA, SNBT_MAX_DEPTH)
+    let out = Vec.with_capacity<SnbtRawBlockEntity>(count)
+    let pos = p2
+    let next_depth = depth + 1u32
+    for _ in 0u64..count {
+        let (entry, np) = if is_v3 {
+            snbt_read_be_v3_entry(bytes, pos, next_depth, mut acc)?
+        } else {
+            snbt_read_be_v2_entry(bytes, pos, next_depth, mut acc)?
+        }
+        out.push(move entry)
+        pos = np
+    }
+    if pos != end {
+        return .Err("unexpected trailing bytes in BlockEntities list")
+    }
+    .Ok(move out)
+}

@@ -1,0 +1,534 @@
+/// Focused deterministic tests for terrain/carver/surface `PostProcessing` marks
+/// and `NoiseAquifer.should_schedule_fluid_update()` propagation.
+/// Self-contained: requires no external `vanilla-data/` files.
+namespace xb_worldgen
+
+priv fn np_default_air_state() -> xb_data.BlockStateRecord {
+    xb_data.BlockStateRecord {
+        block_id: 0u32,
+        destroy_speed: 0.0f32,
+        explosion_resistance: 0.0f32,
+        light_emission: 0u8,
+        light_damp: 0u8,
+        sky_down: false,
+        is_air: true,
+        is_solid: false,
+        blocks_motion: false,
+        occludes: false,
+        redstone_conductor: false,
+        replaceable: true,
+        liquid: false,
+        random_tick: false,
+        collision_shape: xb_data.NO_SHAPE_DATA,
+        has_offset: false,
+        special_shape: xb_data.SHAPE_SPECIAL_NONE,
+        instrument: 0u8,
+    }
+}
+
+priv fn np_push_state(
+    mut blocks: Vec<xb_data.BlockRecord>,
+    mut states: Vec<xb_data.BlockStateRecord>,
+    mut by_name: Map<str, u32>,
+    name: str,
+    state_id: u32,
+    is_air: bool,
+    is_solid: bool,
+    blocks_motion: bool,
+    liquid: bool,
+) {
+    while states.len() <= state_id.to_u64() {
+        states.push(np_default_air_state())
+    }
+    let bid = blocks.len().to_u32()
+    let st = states[state_id.to_u64()]
+    st.block_id = bid
+    st.is_air = is_air
+    st.is_solid = is_solid
+    st.blocks_motion = blocks_motion
+    st.liquid = liquid
+    st.occludes = blocks_motion
+    st.replaceable = is_air || liquid || !blocks_motion
+    states[state_id.to_u64()] = st
+    by_name.insert(name.clone(), bid)
+    blocks.push(xb_data.BlockRecord {
+        id: bid,
+        name: name.clone(),
+        item: .None,
+        default_state_id: state_id,
+        min_state_id: state_id,
+        max_state_id: state_id,
+        friction: 0.6f32,
+        speed_factor: 1.0f32,
+        jump_factor: 1.0f32,
+        explosion_resistance: 0.0f32,
+        bounce_restitution: 0.0f32,
+        has_block_entity: false,
+        property_keys: [],
+        property_values: [],
+    })
+}
+
+priv fn np_push_snowy_block(
+    mut blocks: Vec<xb_data.BlockRecord>,
+    mut states: Vec<xb_data.BlockStateRecord>,
+    mut by_name: Map<str, u32>,
+    name: str,
+    snowy_state_id: u32,
+    default_state_id: u32,
+) {
+    while states.len() <= default_state_id.to_u64() {
+        states.push(np_default_air_state())
+    }
+    let bid = blocks.len().to_u32()
+    let st_snow = states[snowy_state_id.to_u64()]
+    st_snow.block_id = bid
+    st_snow.is_air = false
+    st_snow.is_solid = true
+    st_snow.blocks_motion = true
+    st_snow.occludes = true
+    st_snow.replaceable = false
+    st_snow.liquid = false
+    states[snowy_state_id.to_u64()] = st_snow
+    let st_def = states[default_state_id.to_u64()]
+    st_def.block_id = bid
+    st_def.is_air = false
+    st_def.is_solid = true
+    st_def.blocks_motion = true
+    st_def.occludes = true
+    st_def.replaceable = false
+    st_def.liquid = false
+    states[default_state_id.to_u64()] = st_def
+    by_name.insert(name.clone(), bid)
+    blocks.push(xb_data.BlockRecord {
+        id: bid,
+        name: name.clone(),
+        item: .None,
+        default_state_id,
+        min_state_id: snowy_state_id,
+        max_state_id: default_state_id,
+        friction: 0.6f32,
+        speed_factor: 1.0f32,
+        jump_factor: 1.0f32,
+        explosion_resistance: 0.6f32,
+        bounce_restitution: 0.0f32,
+        has_block_entity: false,
+        property_keys: ["snowy"],
+        property_values: [["true", "false"]],
+    })
+}
+
+priv fn np_make_resolver() -> BlockStateResolver {
+    let blocks: Vec<xb_data.BlockRecord> = []
+    let states: Vec<xb_data.BlockStateRecord> = []
+    let by_name: Map<str, u32> = Map.new()
+    np_push_state(mut blocks, mut states, mut by_name, "minecraft:air", 0u32, true, false, false, false)
+    np_push_state(mut blocks, mut states, mut by_name, "minecraft:stone", 1u32, false, true, true, false)
+    np_push_state(mut blocks, mut states, mut by_name, "minecraft:deepslate", 2u32, false, true, true, false)
+    np_push_state(mut blocks, mut states, mut by_name, "minecraft:bedrock", 3u32, false, true, true, false)
+    np_push_state(mut blocks, mut states, mut by_name, "minecraft:water", 4u32, false, false, false, true)
+    np_push_state(mut blocks, mut states, mut by_name, "minecraft:lava", 5u32, false, false, false, true)
+    np_push_state(mut blocks, mut states, mut by_name, "minecraft:dirt", 6u32, false, true, true, false)
+    np_push_snowy_block(mut blocks, mut states, mut by_name, "minecraft:grass_block", 7u32, 8u32)
+    np_push_snowy_block(mut blocks, mut states, mut by_name, "minecraft:mycelium", 9u32, 10u32)
+    np_push_state(mut blocks, mut states, mut by_name, "minecraft:cave_air", 894u32, true, false, false, false)
+    np_push_state(mut blocks, mut states, mut by_name, "minecraft:void_air", 895u32, true, false, false, false)
+    let reg = xb_data.BlockRegistry {
+        blocks,
+        states,
+        by_name,
+        shapes: xb_data.CollisionShapes.default(),
+    }
+    BlockStateResolver.from_registry(move reg)
+}
+
+priv fn np_put_flagged(
+    mut chunk: xb_world_core.ChunkColumn,
+    resolver: BlockStateResolver,
+    lx: u64,
+    wy: i32,
+    lz: u64,
+    state: u32,
+) {
+    let rel = (wy - chunk.min_y).to_u64()
+    let si = rel >> 4
+    let ly = rel & 15
+    let prev = chunk.sections[si].get_block(lx, ly, lz)
+    let prev_flags = cv_block_flags(resolver, prev)
+    let next_flags = cv_block_flags(resolver, state)
+    let db = cv_direct_bits(resolver)
+    let _ = chunk.sections[si].set_block_with_flags(lx, ly, lz, state, prev_flags, next_flags, db)
+}
+
+priv fn np_make_rs(
+    seed: i64,
+    min_y: i32,
+    height: i32,
+    sea_level: i32,
+    final_density: str,
+    aquifers_json: str,
+) -> Option<xb_worldgen_noise.RandomState264> {
+    let settings: Map<str, str> = Map.new()
+    let aq_part = if aquifers_json.is_empty() {
+        ""
+    } else {
+        ",\"aquifers\":$aquifers_json"
+    }
+    settings.insert(
+        "minecraft:overworld",
+        "{\"legacy_random_source\":false,\"sea_level\":$sea_level,\"default_fluid\":\"minecraft:water\",\"noise\":{\"min_y\":$min_y,\"height\":$height},\"noise_router\":{\"final_density\":$final_density}$aq_part}",
+    )
+    let pack = xb_worldgen_noise.NoisePack264 {
+        noises: Map.new(),
+        densities: Map.new(),
+        settings,
+    }
+    try {
+        .Some(xb_worldgen_noise.RandomState264.create(pack, "minecraft:overworld", seed)?)
+    } catch {
+        xb_worldgen_noise.WorldgenDataError.Io(_) => .None,
+        xb_worldgen_noise.WorldgenDataError.Parse(_) => .None,
+    }
+}
+
+priv fn np_pos_key(x: i32, y: i32, z: i32) -> i64 {
+    (x & 15).to_i64() | ((z & 15).to_i64() << 4) | ((y + 2048).to_i64() << 8)
+}
+
+priv fn np_collect_marks(chunk: xb_world_core.ChunkColumn) -> Vec<xb_math.BlockPos> {
+    let out: Vec<xb_math.BlockPos> = []
+    for si in 0u64..chunk.post_processing.len() {
+        for i in 0u64..chunk.post_processing[si].len() {
+            out.push(xb_world_core.unpack_post_processing_pos(
+                chunk.pos,
+                chunk.min_y,
+                si,
+                chunk.post_processing[si][i],
+            ))
+        }
+    }
+    out
+}
+
+priv fn np_mark_counts(marks: Vec<xb_math.BlockPos>) -> Map<i64, u64> {
+    let counts: Map<i64, u64> = Map.new()
+    for i in 0u64..marks.len() {
+        let p = marks[i]
+        let key = np_pos_key(p.x, p.y, p.z)
+        counts.insert(key, (counts.lookup(key) ?? 0u64) + 1u64)
+    }
+    counts
+}
+
+priv fn np_eq_pos(a: xb_math.BlockPos, x: i32, y: i32, z: i32) -> bool {
+    a.x == x && a.y == y && a.z == z
+}
+
+test "np_aquifer_should_schedule_accessors_and_clear" {
+    let aq_json = "{\"barrier\":-1.0,\"fluid_level_floodedness\":0.5,\"fluid_level_spread\":0.0,\"lava\":0.0,\"exclusion\":0.0,\"surface_level\":64.0}"
+    let .Some(rs) = np_make_rs(12345, -64, 128, 63, "-1.0", aq_json) else {
+        assert false
+        return
+    }
+    let blocks = WorldgenBlocks.default_fallback()
+    let picker = FluidPicker.new(rs.sea_level, blocks.water, blocks.water, blocks.lava, blocks.air)
+    let aq = NoiseAquifer.new(SampleVolume.chunk(0, 0, -64, 128), rs.aquifer_random, picker, 64)
+    assert !aq.should_schedule_fluid_update()
+
+    // Solid density clears should_schedule.
+    aq.should_schedule = true
+    assert aq.should_schedule_fluid_update()
+    let solid = aq.compute_substance(4, 0, 4, 0.5, rs)
+    assert solid.is_none()
+    assert !aq.should_schedule_fluid_update()
+
+    // Deep lava clears should_schedule.
+    aq.should_schedule = true
+    let deep = aq.compute_substance(4, -55, 4, -0.5, rs)
+    assert deep == .Some(blocks.lava)
+    assert !aq.should_schedule_fluid_update()
+
+    // Above skip_sampling_above_y clears should_schedule.
+    aq.should_schedule = true
+    let high = aq.compute_substance(4, aq.skip_sampling_above_y + 1, 4, -0.5, rs)
+    assert high == .Some(blocks.air)
+    assert !aq.should_schedule_fluid_update()
+
+    // Explicit clear resets flag.
+    aq.should_schedule = true
+    aq.clear_should_schedule()
+    assert !aq.should_schedule_fluid_update()
+}
+
+test "np_fill_chunk_leaves_unmarked_chunks_empty_without_alloc" {
+    let blocks = WorldgenBlocks.default_fallback()
+    let vb = OreVeinBlocks.from_worldgen(blocks)
+
+    // Disabled aquifer: even when all-wet (-1.0), no post_processing marks are recorded.
+    let .Some(rs_dis) = np_make_rs(42, -64, 128, 63, "-1.0", "") else {
+        assert false
+        return
+    }
+    let picker_dis = FluidPicker.new(rs_dis.sea_level, blocks.water, blocks.water, blocks.lava, blocks.air)
+    let sc_dis = NoiseChunkScratch.new(picker_dis, rs_dis.aquifer_random)
+    let ch_dis = fill_chunk_vanilla_264(
+        rs_dis, 0, 0, blocks.stone, blocks.water, blocks.water, blocks.lava, blocks.air, vb, BeardifierGrid264.none(), mut sc_dis,
+    )
+    assert !ch_dis.has_post_processing()
+    assert ch_dis.post_processing.is_empty()
+
+    // Enabled aquifer with all-solid density (1.0): fast-path bulk fill leaves post_processing empty.
+    let aq_json = "{\"barrier\":-1.0,\"fluid_level_floodedness\":0.5,\"fluid_level_spread\":0.0,\"lava\":0.0,\"exclusion\":0.0,\"surface_level\":64.0}"
+    let .Some(rs_solid) = np_make_rs(42, -64, 128, 63, "1.0", aq_json) else {
+        assert false
+        return
+    }
+    let picker_sol = FluidPicker.new(rs_solid.sea_level, blocks.water, blocks.water, blocks.lava, blocks.air)
+    let sc_sol = NoiseChunkScratch.new(picker_sol, rs_solid.aquifer_random)
+    let ch_sol = fill_chunk_vanilla_264(
+        rs_solid, 0, 0, blocks.stone, blocks.water, blocks.water, blocks.lava, blocks.air, vb, BeardifierGrid264.none(), mut sc_sol,
+    )
+    assert !ch_sol.has_post_processing()
+    assert ch_sol.post_processing.is_empty()
+}
+
+test "np_fill_chunk_enabled_aquifer_marks_exact_should_schedule_fluids" {
+    let aq_json = "{\"barrier\":-1.0,\"fluid_level_floodedness\":0.5,\"fluid_level_spread\":0.0,\"lava\":0.0,\"exclusion\":0.0,\"surface_level\":64.0}"
+    let .Some(rs) = np_make_rs(2026, -64, 128, 63, "-1.0", aq_json) else {
+        assert false
+        return
+    }
+    let blocks = WorldgenBlocks.default_fallback()
+    let vb = OreVeinBlocks.from_worldgen(blocks)
+    let picker = FluidPicker.new(rs.sea_level, blocks.water, blocks.water, blocks.lava, blocks.air)
+    let sc = NoiseChunkScratch.new(picker, rs.aquifer_random)
+    let ch = fill_chunk_vanilla_264(
+        rs, 0, 0, blocks.stone, blocks.water, blocks.water, blocks.lava, blocks.air, vb, BeardifierGrid264.none(), mut sc,
+    )
+    let got_marks = np_collect_marks(ch)
+    let got_counts = np_mark_counts(got_marks)
+
+    let ref_aq = NoiseAquifer.new(SampleVolume.chunk(0, 0, -64, 128), rs.aquifer_random, picker, 64)
+    let exp_counts: Map<i64, u64> = Map.new()
+    let exp_total: u64 = 0u64
+    for wx in 0i32..16i32 {
+        for wz in 0i32..16i32 {
+            for wy in -64i32..64i32 {
+                let st_opt = ref_aq.compute_substance(wx, wy, wz, -1.0, rs)
+                let sched = ref_aq.should_schedule_fluid_update()
+                if st_opt is .Some(st) {
+                    if st != blocks.air && sched && (st == blocks.water || st == blocks.lava) {
+                        let key = np_pos_key(wx, wy, wz)
+                        exp_counts.insert(key, (exp_counts.lookup(key) ?? 0u64) + 1u64)
+                        exp_total += 1u64
+                    }
+                }
+            }
+        }
+    }
+    assert exp_total > 0u64
+    assert ch.has_post_processing()
+    assert got_counts.len() == exp_counts.len()
+
+    let matched: u64 = 0u64
+    for si in 0u64..ch.post_processing.len() {
+        for i in 0u64..ch.post_processing[si].len() {
+            let p = xb_world_core.unpack_post_processing_pos(ch.pos, ch.min_y, si, ch.post_processing[si][i])
+            assert p.x >= 0 && p.x < 16 && p.z >= 0 && p.z < 16
+            let st = ch.get_block(p.x.to_u64(), p.y, p.z.to_u64())
+            assert st == blocks.water || st == blocks.lava
+            let key = np_pos_key(p.x, p.y, p.z)
+            assert (got_counts.lookup(key) ?? 0u64) == (exp_counts.lookup(key) ?? 0u64)
+            matched += 1u64
+        }
+    }
+    assert matched == exp_total
+}
+
+test "np_carvers_mark_fluid_triggers_and_ignore_stale_flag_when_disabled" {
+    let resolver = np_make_resolver()
+    let blocks = resolver.blocks
+    let noises = SurfaceNoiseSet.seeded(42, false)
+    let water_rule_src = RuleSource {
+        rules: [RuleNode.Block { name: "minecraft:water", props: Map.new() }],
+        conds: [],
+        root: 0u32,
+    }
+    let sys = SurfaceSystem264.new(42, DimensionKind.Overworld, resolver, false)
+
+    // Case 1: Disabled aquifer ignores a pre-existing stale should_schedule=true.
+    let .Some(rs_dis) = np_make_rs(42, -64, 128, 30, "1.0", "") else {
+        assert false
+        return
+    }
+    let picker_dis = FluidPicker.new(30, blocks.water, blocks.water, blocks.lava, blocks.air)
+    let sc_dis = NoiseChunkScratch.new(picker_dis, rs_dis.aquifer_random)
+    sc_dis.aquifer.should_schedule = true
+    let rule_dis = CompiledSurfaceRule.compile(water_rule_src, resolver, noises, -64, 128, 30, 42, false)
+    let ctx_dis = SurfaceEvalContext.for_rule(rule_dis)
+    let ch_dis = xb_world_core.ChunkColumn.empty(xb_math.ChunkPos.new(0, 0), -64, 8u64, BIOME_PLAINS)
+    np_put_flagged(mut ch_dis, resolver, 4u64, 10, 4u64, blocks.stone)
+    np_put_flagged(mut ch_dis, resolver, 5u64, 20, 5u64, resolver.snowy_grass_block)
+    np_put_flagged(mut ch_dis, resolver, 5u64, 19, 5u64, blocks.dirt)
+    let wg_dis: [i32; 256] = [-64; 256]
+    wg_dis[4 * 16 + 4] = 11
+    wg_dis[5 * 16 + 5] = 21
+    let prelim_dis: [i32; 256] = [30; 256]
+    let mask_dis = CarvingMask.new(-63, 60)
+    mask_dis.carve(4, 10, 4)
+    mask_dis.carve(5, 20, 5)
+    apply_carving_mask_with_aquifer_and_resolver(
+        DimensionKind.Overworld,
+        mut ch_dis,
+        mask_dis,
+        blocks,
+        rs_dis,
+        mut sc_dis,
+        blocks.water,
+        blocks.grass_block,
+        resolver.mycelium,
+        sys,
+        mut rule_dis,
+        mut ctx_dis,
+        wg_dis,
+        prelim_dis,
+        .None,
+        resolver,
+    )
+    // (4, 10, 4) carved to water with disabled aquifer -> NOT marked despite stale flag.
+    // (5, 20, 5) carved to water with disabled aquifer -> NOT marked.
+    // (5, 19, 5) dirt beneath snowy_grass_block replaced by fluid top_material (water) -> MARKED.
+    assert ch_dis.get_block(4u64, 10, 4u64) == blocks.water
+    assert ch_dis.get_block(5u64, 19, 5u64) == blocks.water
+    let dis_marks = np_collect_marks(ch_dis)
+    assert dis_marks.len() == 1u64
+    assert np_eq_pos(dis_marks[0], 5, 19, 5)
+
+    // Case 2: Enabled aquifer marks carved positions matching should_schedule && has_fluid,
+    // and skips preserved cave_air.
+    let aq_json = "{\"barrier\":-1.0,\"fluid_level_floodedness\":0.5,\"fluid_level_spread\":0.0,\"lava\":0.0,\"exclusion\":0.0,\"surface_level\":64.0}"
+    let .Some(rs_en) = np_make_rs(2026, -64, 128, 63, "-1.0", aq_json) else {
+        assert false
+        return
+    }
+    let picker_en = FluidPicker.new(63, blocks.water, blocks.water, blocks.lava, blocks.air)
+    let sc_en = NoiseChunkScratch.new(picker_en, rs_en.aquifer_random)
+    let _ = init_chunk_aquifer_264(rs_en, 0, 0, blocks.water, blocks.water, blocks.lava, blocks.air, mut sc_en)
+    let ref_aq = NoiseAquifer.new(SampleVolume.chunk(0, 0, -64, 128), rs_en.aquifer_random, picker_en, 64)
+
+    let grass_rule_src = RuleSource {
+        rules: [RuleNode.Block { name: "minecraft:grass_block", props: Map.new() }],
+        conds: [],
+        root: 0u32,
+    }
+    let rule_en = CompiledSurfaceRule.compile(grass_rule_src, resolver, noises, -64, 128, 63, 42, false)
+    let ctx_en = SurfaceEvalContext.for_rule(rule_en)
+    let ch_en = xb_world_core.ChunkColumn.empty(xb_math.ChunkPos.new(0, 0), -64, 8u64, BIOME_PLAINS)
+    let mask_en = CarvingMask.new(-63, 60)
+    let exp_en: Map<i64, u64> = Map.new()
+    let wg_en: [i32; 256] = [60; 256]
+    let prelim_en: [i32; 256] = [64; 256]
+    for wx in 0i32..4i32 {
+        for wz in 0i32..4i32 {
+            for wy in -56i32..56i32 {
+                // Place cave_air at y=30 on col (0,0) to verify dry air preservation isn't marked.
+                let init_st = if wx == 0 && wz == 0 && wy == 30 { resolver.cave_air } else { blocks.stone }
+                np_put_flagged(mut ch_en, resolver, wx.to_u64(), wy, wz.to_u64(), init_st)
+                mask_en.carve(wx, wy, wz)
+                let st_opt = ref_aq.compute_substance(wx, wy, wz, 0.0, rs_en)
+                if ref_aq.should_schedule_fluid_update() {
+                    if st_opt is .Some(st) {
+                        if blocks.is_fluid(st) {
+                            exp_en.insert(np_pos_key(wx, wy, wz), 1u64)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    apply_carving_mask_with_aquifer_and_resolver(
+        DimensionKind.Overworld,
+        mut ch_en,
+        mask_en,
+        blocks,
+        rs_en,
+        mut sc_en,
+        blocks.water,
+        blocks.grass_block,
+        resolver.mycelium,
+        sys,
+        mut rule_en,
+        mut ctx_en,
+        wg_en,
+        prelim_en,
+        .None,
+        resolver,
+    )
+    let en_marks = np_collect_marks(ch_en)
+    let en_counts = np_mark_counts(en_marks)
+    assert exp_en.len() > 0u64
+    assert en_counts.len() == exp_en.len()
+    for i in 0u64..en_marks.len() {
+        let p = en_marks[i]
+        let key = np_pos_key(p.x, p.y, p.z)
+        assert (exp_en.lookup(key) ?? 0u64) == 1u64
+    }
+    assert ch_en.get_block(0u64, 30, 0u64) != blocks.stone
+}
+
+test "np_surface_system_marks_fluid_writes_in_uniform_and_mixed_sections" {
+    let resolver = np_make_resolver()
+    let blocks = resolver.blocks
+    let noises = SurfaceNoiseSet.seeded(77, false)
+    let sys = SurfaceSystem264.new(77, DimensionKind.Overworld, resolver, false)
+
+    // Non-fluid surface rule leaves post_processing empty.
+    let grass_src = RuleSource {
+        rules: [RuleNode.Block { name: "minecraft:grass_block", props: Map.new() }],
+        conds: [],
+        root: 0u32,
+    }
+    let grass_rule = CompiledSurfaceRule.compile(grass_src, resolver, noises, -64, 128, 63, 77, false)
+    let grass_ctx = SurfaceEvalContext.for_rule(grass_rule)
+    let ch_dry = xb_world_core.ChunkColumn.empty(xb_math.ChunkPos.new(0, 0), -64, 8u64, BIOME_PLAINS)
+    ch_dry.sections[5u64] = xb_world_core.ChunkSection.uniform(blocks.stone, BIOME_PLAINS)
+    let wg_dry: [i32; 256] = [-64; 256]
+    wg_dry[2 * 16 + 2] = 20
+    let prelim: [i32; 256] = [64; 256]
+    sys.build_surface(mut grass_rule, mut grass_ctx, mut ch_dry, prelim, wg_dry)
+    assert !ch_dry.has_post_processing()
+
+    // Fluid surface rule marks exact replaced blocks in both uniform section 5 (y=16..20)
+    // and non-uniform section 4 (y=10, 9), leaving air and unchanged blocks unmarked.
+    let water_src = RuleSource {
+        rules: [RuleNode.Block { name: "minecraft:water", props: Map.new() }],
+        conds: [],
+        root: 0u32,
+    }
+    let water_rule = CompiledSurfaceRule.compile(water_src, resolver, noises, -64, 128, 63, 77, false)
+    let water_ctx = SurfaceEvalContext.for_rule(water_rule)
+    let ch_wet = xb_world_core.ChunkColumn.empty(xb_math.ChunkPos.new(0, 0), -64, 8u64, BIOME_PLAINS)
+    ch_wet.sections[5u64] = xb_world_core.ChunkSection.uniform(blocks.stone, BIOME_PLAINS)
+    let _ = ch_wet.set_block(2u64, 10, 2u64, blocks.stone)
+    let _ = ch_wet.set_block(2u64, 9, 2u64, blocks.dirt)
+    let _ = ch_wet.set_block(2u64, 8, 2u64, blocks.water)
+    let wg_wet: [i32; 256] = [-64; 256]
+    wg_wet[2 * 16 + 2] = 20
+    sys.build_surface(mut water_rule, mut water_ctx, mut ch_wet, prelim, wg_wet)
+
+    assert ch_wet.has_post_processing()
+    assert ch_wet.post_processing[4u64].len() == 2u64
+    assert ch_wet.post_processing[5u64].len() == 5u64
+
+    let s4_0 = xb_world_core.unpack_post_processing_pos(ch_wet.pos, ch_wet.min_y, 4u64, ch_wet.post_processing[4u64][0u64])
+    let s4_1 = xb_world_core.unpack_post_processing_pos(ch_wet.pos, ch_wet.min_y, 4u64, ch_wet.post_processing[4u64][1u64])
+    assert np_eq_pos(s4_0, 2, 10, 2)
+    assert np_eq_pos(s4_1, 2, 9, 2)
+
+    let expected_y: i32 = 20
+    for i in 0u64..5u64 {
+        let p = xb_world_core.unpack_post_processing_pos(ch_wet.pos, ch_wet.min_y, 5u64, ch_wet.post_processing[5u64][i])
+        assert np_eq_pos(p, 2, expected_y, 2)
+        expected_y -= 1
+    }
+}

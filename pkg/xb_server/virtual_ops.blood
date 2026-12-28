@@ -1,0 +1,1447 @@
+/// Server-authoritative virtual player operations: physics input stepping,
+/// item use/release/placement, full 46-slot container-0 inventory management,
+/// potion application, effect ticking, and owner-scoped spatial/combat queries.
+namespace xb_server
+
+pub const VP_MAX_QUERY_RADIUS: f64 = 128.0
+pub const VP_MAX_NEARBY_RESULTS: u64 = 64u64
+pub const VP_MAX_RAYCAST_DIST: f64 = 128.0
+pub const VP_MAX_RAYCAST_STEPS: u64 = 256u64
+pub const VP_MAX_PATHFIND_NODES: u32 = 1024u32
+pub const VP_DEFAULT_PATHFIND_NODES: u32 = 256u32
+/// Numeric event kind for `VirtualPlayerOp.QueryInventory` until named in `hot_abi`.
+pub const VP_EVENT_VIRTUAL_QUERY_INVENTORY: u32 = 85u32
+
+// ---------------------------------------------------------------------------
+// Physics input & tick
+// ---------------------------------------------------------------------------
+
+/// Updates a virtual player's per-tick movement and look input.
+/// Non-finite axes or look angles are ignored to prevent NaN poisoning.
+pub fn vp_handle_set_input(
+    mut srv: ServerState,
+    owner: str,
+    key: str,
+    forward: f32,
+    strafe: f32,
+    jump: bool,
+    sprint: bool,
+    sneak: bool,
+    yaw: f32,
+    pitch: f32,
+) {
+    if !std.f32.is_finite(forward) || !std.f32.is_finite(strafe) {
+        return
+    }
+    if !std.f32.is_finite(yaw) || !std.f32.is_finite(pitch) {
+        return
+    }
+    let .Some(eid) = vp_entity_id_for(srv, owner, key) else { return }
+    let .Some(vp) = srv.virtual_players.entries.remove(eid) else { return }
+    if vp.dead {
+        srv.virtual_players.entries.insert(eid, move vp)
+        return
+    }
+    vp.input_active = true
+    vp.input_fwd = xb_math.clamp_finite_f32(forward, -1.0f32, 1.0f32)
+    vp.input_strafe = xb_math.clamp_finite_f32(strafe, -1.0f32, 1.0f32)
+    vp.input_jump = jump
+    vp.input_sprint = sprint && !sneak
+    vp.input_sneak = sneak
+    vp.input_yaw = xb_math.wrap_degrees_f32(yaw)
+    vp.input_pitch = clamp_player_pitch(pitch)
+    srv.virtual_players.entries.insert(eid, move vp)
+}
+
+priv fn vp_is_block_solid(srv: ServerState, dim: u8, bx: i32, by: i32, bz: i32) -> bool {
+    let st = dim_get_block(srv, dim, xb_math.BlockPos.new(bx, by, bz))
+    if st == 0u32 {
+        return false
+    }
+    match srv.block_registry {
+        .Some(reg) => match reg.states.get_view(st.to_u64()) {
+            .Some(entry) => entry.blocks_motion,
+            .None => false,
+        },
+        .None => false,
+    }
+}
+
+priv fn vp_build_local_physics_world(
+    srv: ServerState,
+    dim: u8,
+    cx: f64,
+    cy: f64,
+    cz: f64,
+) -> (xb_world_core.WorldMap, xb_player.BlockPhysicsTable) {
+    let wm = xb_world_core.WorldMap.new()
+    let table = xb_player.BlockPhysicsTable.empty(2u64)
+    table.set_state(0u32, xb_player.BlockPhysicsFlags.air())
+    table.set_state(1u32, xb_player.BlockPhysicsFlags.solid())
+    let min_x = xb_math.floor_f64(cx) - 2
+    let max_x = xb_math.floor_f64(cx) + 2
+    let min_y = xb_math.floor_f64(cy) - 2
+    let max_y = xb_math.floor_f64(cy) + 3
+    let min_z = xb_math.floor_f64(cz) - 2
+    let max_z = xb_math.floor_f64(cz) + 2
+    let chunk_min_y = (min_y >> 4) * 16
+    let span_y = max_y - chunk_min_y + 1
+    let section_count = ((span_y + 15) >> 4).to_u64()
+    for by in min_y..=max_y {
+        for bz in min_z..=max_z {
+            for bx in min_x..=max_x {
+                if vp_is_block_solid(srv, dim, bx, by, bz) {
+                    let pos = xb_math.BlockPos.new(bx, by, bz)
+                    let _ = wm.get_or_generate_void(pos.chunk_pos(), chunk_min_y, section_count, 0u32)
+                    let _ = wm.set_block(pos, 1u32)
+                }
+            }
+        }
+    }
+    (move wm, move table)
+}
+
+priv fn vp_record_impulse(mut vp: VirtualPlayerEntry) {
+    vp.impulse_y = .Some(std.f64.min(vp.impulse_y ?? vp.y, vp.y))
+}
+
+/// Steps one 50ms vanilla-equivalent physics tick for a virtual player using
+/// `xb_player.step_player_physics` over a local world collision window.
+pub fn vp_tick_physics(
+    mut srv: ServerState,
+    mut vp: VirtualPlayerEntry,
+) needs { xb_net.NetTransport } {
+    if vp.dead || !vp.input_active {
+        return
+    }
+    let feet_name = vp_block_name_at(srv, vp.dim, vp.x, vp.y + 0.1, vp.z)
+    let eye_name = vp_block_name_at(srv, vp.dim, vp.x, vp.y + PLAYER_EYE_HEIGHT, vp.z)
+    let in_water = feet_name.contains("water") || eye_name.contains("water")
+    let in_cobweb = feet_name.contains("cobweb") || eye_name.contains("cobweb")
+
+    let old_x = vp.x
+    let old_y = vp.y
+    let old_z = vp.z
+    let old_yaw = vp.yaw
+    let old_pitch = vp.pitch
+    let old_ground = vp.on_ground
+
+    let body = xb_player.PlayerBody.new(vp.x, vp.y, vp.z)
+    body.vx = vp.vx
+    body.vy = vp.vy
+    body.vz = vp.vz
+    body.yaw = vp.yaw
+    body.pitch = vp.pitch
+    body.on_ground = vp.on_ground
+    body.in_water = in_water
+    body.in_cobweb = in_cobweb
+    body.fall_distance = vp.fall_distance
+    body.sprinting = vp.sprinting && !vp.using_item
+    body.sneaking = vp.crouching
+
+    let scale = if vp.using_item { 0.2f32 } else { 1.0f32 }
+    let input = xb_player.MoveInput {
+        forward: vp.input_fwd * scale,
+        strafe: vp.input_strafe * scale,
+        jump: vp.input_jump,
+        sprint: vp.input_sprint && !vp.using_item,
+        sneak: vp.input_sneak,
+        yaw: vp.input_yaw,
+        pitch: vp.input_pitch,
+        elytra_active: false,
+    }
+    let (wm, ptable) = vp_build_local_physics_world(srv, vp.dim, vp.x, vp.y, vp.z)
+    let res = xb_player.step_player_physics(
+        mut body,
+        input,
+        vp.effects,
+        vp.food,
+        .Survival,
+        wm,
+        ptable,
+    )
+
+    vp.x = body.x
+    vp.y = body.y
+    vp.z = body.z
+    vp.vx = body.vx
+    vp.vy = body.vy
+    vp.vz = body.vz
+    vp.yaw = body.yaw
+    vp.pitch = clamp_player_pitch(body.pitch)
+    vp.on_ground = body.on_ground
+    vp.in_water = in_water
+    vp.in_cobweb = in_cobweb
+    vp.fall_distance = body.fall_distance
+    vp.crouching = body.sneaking
+    vp.sprinting = body.sprinting
+
+    if res.exhaustion_added > 0.0f32 {
+        xb_player.add_exhaustion(mut vp.food, res.exhaustion_added)
+    }
+    // Keep full airborne distance for mace attacks. Only landing damage is
+    // capped, and a drop below the launch point still costs health.
+    let damage = res.fall_damage
+    if body.on_ground || in_water || in_cobweb {
+        if damage > 0.0f32 && vp.impulse_y is .Some(launch_y) {
+            let jump = match xb_player.amplifier_of(vp.effects, .JumpBoost) {
+                .Some(amp) => amp.to_f64() + 1.0,
+                .None => 0.0,
+            }
+            damage = std.f32.min(damage, xb_math.ceil_f64(launch_y - body.y - 3.0 - jump).to_f32())
+        }
+        vp.impulse_y = .None
+    }
+    if damage > 0.0f32 && !vp.dead {
+        let next_hp = std.f32.max(0.0f32, vp.health - damage)
+        vp.health = next_hp
+        if next_hp <= 0.0f32 {
+            if vp_apply_totem_save(mut srv, mut vp, .None).is_none() {
+                vp.dead = true
+                vp.absorption = 0.0f32
+                vp.sprinting = false
+                vp.using_item = false
+                vp_broadcast_death_feedback(mut srv, vp.entity_id, vp.x, vp.y, vp.z)
+                vp_sync_hp_kv(mut srv, mut vp)
+            }
+        } else {
+            vp_sync_hp_kv(mut srv, mut vp)
+        }
+    }
+
+    let pos_changed = vp.x != old_x || vp.y != old_y || vp.z != old_z
+    let rot_changed = vp.yaw != old_yaw || vp.pitch != old_pitch
+    let ground_changed = vp.on_ground != old_ground
+    if pos_changed {
+        vp_vis_update_pos(mut srv, vp.entity_id, vp.dim, vp.x, vp.z)
+        vp_vis_prune_watchers_for_move(mut srv, mut vp)
+    }
+    if pos_changed || rot_changed || ground_changed {
+        vp_broadcast_move(mut srv, vp.entity_id, vp.x, vp.y, vp.z, vp.yaw, vp.pitch, vp.on_ground, pos_changed, rot_changed, ground_changed)
+    }
+    vp_broadcast_metadata_diff(mut srv, mut vp)
+}
+
+// ---------------------------------------------------------------------------
+// Effects & Item Consumption
+// ---------------------------------------------------------------------------
+
+/// Advances active status effects on a virtual player and applies HP/death updates.
+pub fn vp_tick_effects(
+    mut srv: ServerState,
+    mut vp: VirtualPlayerEntry,
+) needs { xb_net.NetTransport } {
+    if vp.dead || vp.effects.is_empty() {
+        return
+    }
+    let expired: Vec<xb_player.EffectKind> = []
+    let delta = xb_player.tick_effects(mut vp.effects, mut expired)
+    let hp_changed = false
+    if delta.heal_hp > 0.0f32 {
+        vp.health = std.f32.min(vp.max_health, vp.health + delta.heal_hp)
+        hp_changed = true
+    }
+    if delta.poison_dmg > 0.0f32 && vp.health > 1.0f32 {
+        vp.health = std.f32.max(1.0f32, vp.health - delta.poison_dmg)
+        hp_changed = true
+    }
+    if delta.wither_dmg > 0.0f32 {
+        vp.health = std.f32.max(0.0f32, vp.health - delta.wither_dmg)
+        hp_changed = true
+    }
+    if delta.food_add > 0 {
+        vp.food.food = std.num.min(xb_player.MAX_FOOD_LEVEL, vp.food.food + delta.food_add)
+    }
+    if delta.sat_add > 0.0f32 {
+        vp.food.saturation = std.f32.min(vp.food.food.to_f32(), vp.food.saturation + delta.sat_add)
+    }
+    if delta.exhaustion_add > 0.0f32 {
+        xb_player.add_exhaustion(mut vp.food, delta.exhaustion_add)
+    }
+    if vp.health <= 0.0f32 && !vp.dead {
+        if vp_apply_totem_save(mut srv, mut vp, .None).is_some() {
+            hp_changed = false
+        } else {
+            vp.dead = true
+            vp.absorption = 0.0f32
+            vp.sprinting = false
+            vp.using_item = false
+            vp_broadcast_death_feedback(mut srv, vp.entity_id, vp.x, vp.y, vp.z)
+        }
+    }
+    if hp_changed {
+        vp_sync_hp_kv(mut srv, mut vp)
+        vp_broadcast_metadata_diff(mut srv, mut vp)
+    }
+}
+
+pub fn vp_potion_id_from_name(raw: str) -> u8 {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return xb_menu.POTION_NONE
+    }
+    let direct = xb_menu.potion_id_of(trimmed)
+    if direct != xb_menu.POTION_NONE {
+        return direct
+    }
+    let bare: str = if trimmed.starts_with("minecraft:") {
+        xb_api.own_str(trimmed[10..trimmed.len()])
+    } else {
+        xb_api.own_str(trimmed)
+    }
+    match bare {
+        "water" => xb_menu.POTION_WATER,
+        "awkward" => xb_menu.POTION_AWKWARD,
+        "swiftness" | "speed" => xb_menu.POTION_SPEED,
+        "long_swiftness" | "long_speed" => xb_menu.POTION_SPEED_LONG,
+        "strong_swiftness" | "strong_speed" => xb_menu.POTION_SPEED_STRONG,
+        "strength" => xb_menu.POTION_STRENGTH,
+        "long_strength" => xb_menu.POTION_STRENGTH_LONG,
+        "strong_strength" => xb_menu.POTION_STRENGTH_STRONG,
+        "healing" | "instant_health" => xb_menu.POTION_HEALING,
+        "strong_healing" | "strong_instant_health" => xb_menu.POTION_HEALING_STRONG,
+        "regeneration" | "regen" => xb_menu.POTION_REGENERATION,
+        "long_regeneration" | "long_regen" => xb_menu.POTION_REGEN_LONG,
+        "strong_regeneration" | "strong_regen" => xb_menu.POTION_REGEN_STRONG,
+        "fire_resistance" => xb_menu.POTION_FIRE_RESISTANCE,
+        "long_fire_resistance" => xb_menu.POTION_FIRE_RES_LONG,
+        _ => xb_menu.POTION_NONE,
+    }
+}
+
+priv fn vp_apply_potion_effects(mut vp: VirtualPlayerEntry, potion_id: u8) {
+    match potion_id {
+        xb_menu.POTION_SPEED => { xb_player.apply(mut vp.effects, xb_player.EffectInstance.new(.Speed, 0u8, 3600i32)) },
+        xb_menu.POTION_SPEED_LONG => { xb_player.apply(mut vp.effects, xb_player.EffectInstance.new(.Speed, 0u8, 9600i32)) },
+        xb_menu.POTION_SPEED_STRONG => { xb_player.apply(mut vp.effects, xb_player.EffectInstance.new(.Speed, 1u8, 1800i32)) },
+        xb_menu.POTION_STRENGTH => { xb_player.apply(mut vp.effects, xb_player.EffectInstance.new(.Strength, 0u8, 3600i32)) },
+        xb_menu.POTION_STRENGTH_LONG => { xb_player.apply(mut vp.effects, xb_player.EffectInstance.new(.Strength, 0u8, 9600i32)) },
+        xb_menu.POTION_STRENGTH_STRONG => { xb_player.apply(mut vp.effects, xb_player.EffectInstance.new(.Strength, 1u8, 1800i32)) },
+        xb_menu.POTION_HEALING => {
+            vp.health = xb_player.apply_instant_to_health(.InstantHealth, 0i32, false, vp.health, vp.max_health)
+        },
+        xb_menu.POTION_HEALING_STRONG => {
+            vp.health = xb_player.apply_instant_to_health(.InstantHealth, 1i32, false, vp.health, vp.max_health)
+        },
+        xb_menu.POTION_REGENERATION => { xb_player.apply(mut vp.effects, xb_player.EffectInstance.new(.Regeneration, 0u8, 900i32)) },
+        xb_menu.POTION_REGEN_LONG => { xb_player.apply(mut vp.effects, xb_player.EffectInstance.new(.Regeneration, 0u8, 1800i32)) },
+        xb_menu.POTION_REGEN_STRONG => { xb_player.apply(mut vp.effects, xb_player.EffectInstance.new(.Regeneration, 1u8, 450i32)) },
+        xb_menu.POTION_FIRE_RESISTANCE => { xb_player.apply(mut vp.effects, xb_player.EffectInstance.new(.FireResistance, 0u8, 3600i32)) },
+        xb_menu.POTION_FIRE_RES_LONG => { xb_player.apply(mut vp.effects, xb_player.EffectInstance.new(.FireResistance, 0u8, 9600i32)) },
+        _ => {},
+    }
+}
+
+/// Counts, durability and components do not change the held item type.
+priv fn vp_replace_equipment(mut vp: VirtualPlayerEntry, idx: u64, move stack: xb_menu.ItemStack) {
+    if idx == xb_api.VIRTUAL_SLOT_MAIN.to_u64() && vp.equipment[idx].item_id != stack.item_id {
+        vp.ticks_since_attack = 0u32
+    }
+    vp.equipment[idx] = move stack
+}
+
+priv fn vp_sync_equip_from_wire(
+    mut srv: ServerState,
+    mut vp: VirtualPlayerEntry,
+    wire_slot: u8,
+) needs { xb_net.NetTransport } {
+    let equip_idx: i32 = if wire_slot == xb_api.VIRTUAL_WIRE_OFFHAND {
+        xb_api.VIRTUAL_SLOT_OFFHAND
+    } else if wire_slot == (xb_api.VIRTUAL_WIRE_HOTBAR_START + vp.selected_slot) {
+        xb_api.VIRTUAL_SLOT_MAIN
+    } else if wire_slot == xb_api.VIRTUAL_WIRE_ARMOR_FEET {
+        xb_api.VIRTUAL_SLOT_FEET
+    } else if wire_slot == xb_api.VIRTUAL_WIRE_ARMOR_LEGS {
+        xb_api.VIRTUAL_SLOT_LEGS
+    } else if wire_slot == xb_api.VIRTUAL_WIRE_ARMOR_CHEST {
+        xb_api.VIRTUAL_SLOT_CHEST
+    } else if wire_slot == xb_api.VIRTUAL_WIRE_ARMOR_HEAD {
+        xb_api.VIRTUAL_SLOT_HEAD
+    } else {
+        -1i32
+    }
+    if equip_idx < 0i32 {
+        return
+    }
+    let widx = wire_slot.to_u64()
+    let eidx = equip_idx.to_u64()
+    if widx >= vp.inventory.len() || eidx >= vp.equipment.len() {
+        return
+    }
+    let next_stack = xb_menu.clone_stack(vp.inventory[widx])
+    if eq_stacks_equal(vp.equipment[eidx], next_stack) {
+        return
+    }
+    let wire_stack = to_wire_item_stack(srv, next_stack)
+    vp_replace_equipment(mut vp, eidx, move next_stack)
+    vp_broadcast_equipment_slot(mut srv, vp.entity_id, equip_idx.to_u8(), move wire_stack)
+    if equip_idx == xb_api.VIRTUAL_SLOT_MAIN || equip_idx >= xb_api.VIRTUAL_SLOT_FEET {
+        vp_broadcast_attributes_if_changed(mut srv, mut vp)
+    }
+}
+
+priv fn vp_consume_hand_one(
+    mut srv: ServerState,
+    mut vp: VirtualPlayerEntry,
+    hand: u8,
+) needs { xb_net.NetTransport } {
+    let wslot = if hand == 1u8 { xb_api.VIRTUAL_WIRE_OFFHAND } else { xb_api.VIRTUAL_WIRE_HOTBAR_START + vp.selected_slot }
+    let widx = wslot.to_u64()
+    if widx >= vp.inventory.len() {
+        return
+    }
+    let cur = xb_menu.clone_stack(vp.inventory[widx])
+    if xb_menu.is_empty(cur) {
+        return
+    }
+    if cur.count <= 1u8 {
+        vp.inventory[widx] = xb_menu.ItemStack.empty()
+    } else {
+        cur.count -= 1u8
+        vp.inventory[widx] = move cur
+    }
+    vp_sync_equip_from_wire(mut srv, mut vp, wslot)
+}
+
+/// Starts using the item in `hand` (`0` = main hand, `1` = offhand).
+/// Handles food/golden apples, potions, shields, bows/tridents, and ender pearls.
+pub fn vp_handle_use_item(
+    mut srv: ServerState,
+    owner: str,
+    key: str,
+    hand: u8,
+) needs { xb_net.NetTransport, xb_plugins.HotLoader } {
+    let .Some(eid) = vp_entity_id_for(srv, owner, key) else { return }
+    let .Some(vp) = srv.virtual_players.entries.remove(eid) else { return }
+    if vp.dead || vp.health <= 0.0f32 {
+        srv.virtual_players.entries.insert(eid, move vp)
+        return
+    }
+    let norm_hand: u8 = if hand == 1u8 { 1u8 } else { 0u8 }
+    let eq_idx = if norm_hand == 1u8 { 1u64 } else { 0u64 }
+    if eq_idx >= vp.equipment.len() || xb_menu.is_empty(vp.equipment[eq_idx]) {
+        srv.virtual_players.entries.insert(eid, move vp)
+        return
+    }
+    let name = item_name_by_id(srv, vp.equipment[eq_idx].item_id)
+    if name == "minecraft:shield" {
+        if vp.shield_cooldown_ticks > 0u16 {
+            srv.virtual_players.entries.insert(eid, move vp)
+            return
+        }
+        vp.using_item = true
+        vp.using_hand = norm_hand
+        vp.using_ticks = 0i32
+        vp.use_duration = 72000i32
+        vp_broadcast_metadata_diff(mut srv, mut vp)
+        srv.virtual_players.entries.insert(eid, move vp)
+        return
+    }
+    if name == "minecraft:ender_pearl" {
+        let _ = vp_launch_ender_pearl(mut srv, mut vp, norm_hand)
+        vp_broadcast_metadata_diff(mut srv, mut vp)
+        srv.virtual_players.entries.insert(eid, move vp)
+        return
+    }
+    if name == "minecraft:splash_potion" {
+        let _ = vp_launch_splash_potion(mut srv, mut vp, norm_hand)
+        vp_broadcast_metadata_diff(mut srv, mut vp)
+        srv.virtual_players.entries.insert(eid, move vp)
+        return
+    }
+    if name == "minecraft:wind_charge" {
+        let _ = vp_launch_wind_charge(mut srv, mut vp, norm_hand)
+        vp_broadcast_metadata_diff(mut srv, mut vp)
+        srv.virtual_players.entries.insert(eid, move vp)
+        return
+    }
+    let dur = xb_player.oue_use_duration(name)
+    let use_dur = if dur > 0i32 { dur } else if name == "minecraft:bow" || name == "minecraft:trident" { 72000i32 } else if name == "minecraft:potion" { 32i32 } else { 0i32 }
+    if use_dur > 0i32 {
+        vp.using_item = true
+        vp.using_hand = norm_hand
+        vp.using_ticks = 0i32
+        vp.use_duration = use_dur
+        vp_broadcast_metadata_diff(mut srv, mut vp)
+    }
+    srv.virtual_players.entries.insert(eid, move vp)
+}
+
+/// Releases whatever item the virtual player is currently using (fires bow/trident, lowers shield, stops eating).
+pub fn vp_handle_release_use_item(
+    mut srv: ServerState,
+    owner: str,
+    key: str,
+) needs { xb_net.NetTransport } {
+    let .Some(eid) = vp_entity_id_for(srv, owner, key) else { return }
+    let .Some(vp) = srv.virtual_players.entries.remove(eid) else { return }
+    if !vp.using_item {
+        srv.virtual_players.entries.insert(eid, move vp)
+        return
+    }
+    let hand = vp.using_hand
+    let charge_ticks: u32 = if vp.using_ticks > 0i32 { vp.using_ticks.to_u32() } else { 0u32 }
+    let eq_idx = if hand == 1u8 { 1u64 } else { 0u64 }
+    let held_name = if eq_idx < vp.equipment.len() && !xb_menu.is_empty(vp.equipment[eq_idx]) {
+        item_name_by_id(srv, vp.equipment[eq_idx].item_id)
+    } else {
+        ""
+    }
+    vp.using_item = false
+    vp.using_ticks = 0i32
+    vp.use_duration = 0i32
+    if held_name == "minecraft:bow" {
+        let _ = vp_launch_bow_arrow(mut srv, mut vp, hand, charge_ticks)
+    } else if held_name == "minecraft:trident" {
+        let _ = vp_launch_trident(mut srv, mut vp, hand, charge_ticks)
+    }
+    vp_broadcast_metadata_diff(mut srv, mut vp)
+    srv.virtual_players.entries.insert(eid, move vp)
+}
+
+/// Advances active item consumption; completes food/golden apple/potion use when finished.
+pub fn vp_tick_use_item(
+    mut srv: ServerState,
+    mut vp: VirtualPlayerEntry,
+) needs { xb_net.NetTransport } {
+    if !vp.using_item || vp.dead {
+        return
+    }
+    vp.using_ticks += 1i32
+    if vp.use_duration <= 0i32 || vp.use_duration >= 72000i32 || vp.using_ticks < vp.use_duration {
+        return
+    }
+    let eq_idx = if vp.using_hand == 1u8 { 1u64 } else { 0u64 }
+    let hand = vp.using_hand
+    vp.using_item = false
+    vp.using_ticks = 0i32
+    vp.use_duration = 0i32
+    if eq_idx < vp.equipment.len() && !xb_menu.is_empty(vp.equipment[eq_idx]) {
+        let name = item_name_by_id(srv, vp.equipment[eq_idx].item_id)
+        let potion_id = vp.equipment[eq_idx].potion_id
+        if name == "minecraft:golden_apple" {
+            let (nut, sat) = xb_player.oue_food_values(name)
+            vp.food.food = std.num.min(xb_player.MAX_FOOD_LEVEL, vp.food.food + nut)
+            vp.food.saturation = std.f32.min(vp.food.food.to_f32(), vp.food.saturation + sat)
+            xb_player.apply(mut vp.effects, xb_player.EffectInstance.new(.Regeneration, 1u8, 100i32))
+            vp.absorption = std.f32.max(vp.absorption, 4.0f32)
+            vp_consume_hand_one(mut srv, mut vp, hand)
+        } else if name == "minecraft:enchanted_golden_apple" {
+            let (nut, sat) = xb_player.oue_food_values(name)
+            vp.food.food = std.num.min(xb_player.MAX_FOOD_LEVEL, vp.food.food + nut)
+            vp.food.saturation = std.f32.min(vp.food.food.to_f32(), vp.food.saturation + sat)
+            xb_player.apply(mut vp.effects, xb_player.EffectInstance.new(.Regeneration, 1u8, 400i32))
+            xb_player.apply(mut vp.effects, xb_player.EffectInstance.new(.Resistance, 0u8, 6000i32))
+            xb_player.apply(mut vp.effects, xb_player.EffectInstance.new(.FireResistance, 0u8, 6000i32))
+            vp.absorption = std.f32.max(vp.absorption, 16.0f32)
+            vp_consume_hand_one(mut srv, mut vp, hand)
+        } else if name == "minecraft:potion" {
+            vp_apply_potion_effects(mut vp, potion_id)
+            vp_sync_hp_kv(mut srv, mut vp)
+            vp_consume_hand_one(mut srv, mut vp, hand)
+        } else if xb_player.oue_use_is_consumable(name) {
+            let (nut, sat) = xb_player.oue_food_values(name)
+            if nut > 0i32 {
+                vp.food.food = std.num.min(xb_player.MAX_FOOD_LEVEL, vp.food.food + nut)
+                vp.food.saturation = std.f32.min(vp.food.food.to_f32(), vp.food.saturation + sat)
+            }
+            vp_consume_hand_one(mut srv, mut vp, hand)
+        }
+    }
+    vp_broadcast_metadata_diff(mut srv, mut vp)
+}
+
+/// Right-clicks a block face `(x, y, z, face)` with the item in `hand` (same-world + reach check).
+pub fn vp_handle_use_item_on(
+    mut srv: ServerState,
+    owner: str,
+    key: str,
+    x: i32,
+    y: i32,
+    z: i32,
+    face: u8,
+    hit_x: f64,
+    hit_y: f64,
+    hit_z: f64,
+    hand: u8,
+) needs { xb_net.NetTransport, xb_plugins.HotLoader } {
+    if face > 5u8 || !std.f64.is_finite(hit_x) || !std.f64.is_finite(hit_y) || !std.f64.is_finite(hit_z) {
+        return
+    }
+    let .Some(eid) = vp_entity_id_for(srv, owner, key) else { return }
+    let .Some(vp) = srv.virtual_players.entries.remove(eid) else { return }
+    if vp.dead || vp.health <= 0.0f32 {
+        srv.virtual_players.entries.insert(eid, move vp)
+        return
+    }
+    let dx = (x.to_f64() + 0.5) - vp.x
+    let dy = (y.to_f64() + 0.5) - (vp.y + PLAYER_EYE_HEIGHT)
+    let dz = (z.to_f64() + 0.5) - vp.z
+    if dx * dx + dy * dy + dz * dz > 36.0 {
+        srv.virtual_players.entries.insert(eid, move vp)
+        return
+    }
+    let norm_hand: u8 = if hand == 1u8 { 1u8 } else { 0u8 }
+    let eq_idx = if norm_hand == 1u8 { 1u64 } else { 0u64 }
+    let item_name = if eq_idx < vp.equipment.len() && !xb_menu.is_empty(vp.equipment[eq_idx]) {
+        item_name_by_id(srv, vp.equipment[eq_idx].item_id)
+    } else {
+        ""
+    }
+    if !vp.crouching && vp_try_interact_usable_block(mut srv, mut vp, x, y, z) {
+        srv.virtual_players.entries.insert(eid, move vp)
+        vp_broadcast_swing(mut srv, eid, norm_hand.to_i32())
+        return
+    }
+    if vp_crystal_or_anchor(mut srv, mut vp, x, y, z, face, norm_hand, item_name) {
+        srv.virtual_players.entries.insert(eid, move vp)
+        vp_broadcast_swing(mut srv, eid, norm_hand.to_i32())
+        return
+    }
+    if !item_name.is_empty() {
+        if vp_use_bucket_on_block(mut srv, mut vp, x, y, z, face, norm_hand, item_name) {
+            srv.virtual_players.entries.insert(eid, move vp)
+            vp_broadcast_swing(mut srv, eid, norm_hand.to_i32())
+            return
+        }
+        let ox: i32 = match face { 4u8 => -1, 5u8 => 1, _ => 0 }
+        let oy: i32 = match face { 0u8 => -1, 1u8 => 1, _ => 0 }
+        let oz: i32 = match face { 2u8 => -1, 3u8 => 1, _ => 0 }
+        let target_pos = xb_math.BlockPos.new(x + ox, y + oy, z + oz)
+        if wi_placeable_state(srv, item_name) is .Some(new_state) {
+            if new_state != 0u32 && dim_get_block(srv, vp.dim, target_pos) == 0u32 {
+                let placed = false
+                if vp.dim == srv.active_dim {
+                    if set_block_and_propagate(mut srv, target_pos, new_state) {
+                        stage6_on_block_mutated(mut srv, target_pos, 0u32, new_state)
+                        placed = true
+                    }
+                } else {
+                    let prev_dim = dim_suspend(mut srv)
+                    if vp.dim == 0u8 || dim_enter(mut srv, dim_of_code(vp.dim)) {
+                        if set_block_and_propagate(mut srv, target_pos, new_state) {
+                            stage6_on_block_mutated(mut srv, target_pos, 0u32, new_state)
+                            placed = true
+                        }
+                        if vp.dim != 0u8 {
+                            dim_leave(mut srv)
+                        }
+                    }
+                    dim_resume(mut srv, prev_dim)
+                }
+                if placed {
+                    vp_consume_hand_one(mut srv, mut vp, norm_hand)
+                }
+            }
+        }
+    }
+    srv.virtual_players.entries.insert(eid, move vp)
+    vp_broadcast_swing(mut srv, eid, norm_hand.to_i32())
+}
+
+// ---------------------------------------------------------------------------
+// Inventory & Potion Slots
+// ---------------------------------------------------------------------------
+
+/// Selects hotbar slot `0..=8` and syncs the virtual player's main-hand equipment.
+pub fn vp_handle_select_slot(
+    mut srv: ServerState,
+    owner: str,
+    key: str,
+    slot: u8,
+) needs { xb_net.NetTransport } {
+    if slot > 8u8 {
+        return
+    }
+    let .Some(eid) = vp_entity_id_for(srv, owner, key) else { return }
+    let .Some(vp) = srv.virtual_players.entries.remove(eid) else { return }
+    if vp.selected_slot == slot {
+        srv.virtual_players.entries.insert(eid, move vp)
+        return
+    }
+    vp.selected_slot = slot
+    srv.hot_plugins.set_runtime_input(vp.owner, vp.k_selected, vp_format_i32(slot.to_i32()))
+    let wslot = xb_api.VIRTUAL_WIRE_HOTBAR_START + slot
+    vp_sync_equip_from_wire(mut srv, mut vp, wslot)
+    srv.virtual_players.entries.insert(eid, move vp)
+}
+
+/// Swaps two container-0 wire slots (`0..=45`) and syncs any visible equipment slot.
+pub fn vp_handle_swap_slots(
+    mut srv: ServerState,
+    owner: str,
+    key: str,
+    slot_a: u8,
+    slot_b: u8,
+) needs { xb_net.NetTransport } {
+    let a = slot_a.to_u64()
+    let b = slot_b.to_u64()
+    if a >= xb_api.VIRTUAL_WIRE_INV_SIZE || b >= xb_api.VIRTUAL_WIRE_INV_SIZE || a == b {
+        return
+    }
+    let .Some(eid) = vp_entity_id_for(srv, owner, key) else { return }
+    let .Some(vp) = srv.virtual_players.entries.remove(eid) else { return }
+    let sa = xb_menu.clone_stack(vp.inventory[a])
+    let sb = xb_menu.clone_stack(vp.inventory[b])
+    vp.inventory[a] = move sb
+    vp.inventory[b] = move sa
+    vp_sync_equip_from_wire(mut srv, mut vp, slot_a)
+    vp_sync_equip_from_wire(mut srv, mut vp, slot_b)
+    srv.virtual_players.entries.insert(eid, move vp)
+}
+
+/// Swaps the selected hotbar slot with offhand (wire slot 45).
+pub fn vp_handle_swap_offhand(
+    mut srv: ServerState,
+    owner: str,
+    key: str,
+) needs { xb_net.NetTransport } {
+    let .Some(eid) = vp_entity_id_for(srv, owner, key) else { return }
+    let sel_slot: u8 = match srv.virtual_players.entries.get_view(eid) {
+        .Some(vp) => xb_api.VIRTUAL_WIRE_HOTBAR_START + vp.selected_slot,
+        .None => return,
+    }
+    vp_handle_swap_slots(mut srv, owner, key, sel_slot, xb_api.VIRTUAL_WIRE_OFFHAND)
+}
+
+priv fn vp_find_owned_eid_by_ref(srv: ServerState, owner: str, target_ref: str) -> Option<i32> {
+    if owner.is_empty() || target_ref.is_empty() {
+        return .None
+    }
+    if vp_entity_id_for(srv, owner, target_ref) is .Some(eid) {
+        return .Some(eid)
+    }
+    let .Some(eids) = srv.virtual_players.owner_to_eids.get_view(owner) else {
+        return .None
+    }
+    for i in 0..eids.len() {
+        let eid = eids[i]
+        if srv.virtual_players.entries.get_view(eid) is .Some(vp) {
+            if vp.profile_name == target_ref || vp.uuid.to_dashed_str() == target_ref {
+                return .Some(eid)
+            }
+        }
+    }
+    .None
+}
+
+/// Applies `potion_contents` to wire slot `0..=45` of an owned virtual player or online real player.
+pub fn vp_handle_set_slot_potion(
+    mut srv: ServerState,
+    owner: str,
+    target_ref: str,
+    slot: u8,
+    potion: str,
+) needs { xb_net.NetTransport } {
+    if slot.to_u64() >= xb_api.VIRTUAL_WIRE_INV_SIZE {
+        return
+    }
+    let pid = vp_potion_id_from_name(potion)
+    if pid == xb_menu.POTION_NONE {
+        return
+    }
+    let sidx = slot.to_u64()
+    if vp_find_owned_eid_by_ref(srv, owner, target_ref) is .Some(eid) {
+        if srv.virtual_players.entries.remove(eid) is .Some(vp) {
+            if sidx < vp.inventory.len() && !xb_menu.is_empty(vp.inventory[sidx]) {
+                let st = xb_menu.clone_stack(vp.inventory[sidx])
+                st.potion_id = pid
+                vp.inventory[sidx] = move st
+                vp_sync_equip_from_wire(mut srv, mut vp, slot)
+            }
+            srv.virtual_players.entries.insert(eid, move vp)
+        }
+        return
+    }
+    // Online real player fallback (matched by UUID or exact name).
+    let conns = snapshot_play_conns(srv)
+    for i in 0..conns.len() {
+        let cid = conns[i]
+        let matched = match srv.sessions.get_view(cid) {
+            .Some(s) => s.name == target_ref || s.uuid.to_dashed_str() == target_ref,
+            .None => false,
+        }
+        if matched {
+            if srv.sessions.remove(cid) is .Some(s) {
+                if sidx < s.inventory.slots.len() && !xb_menu.is_empty(s.inventory.slots[sidx]) {
+                    let st = xb_menu.clone_stack(s.inventory.slots[sidx])
+                    st.potion_id = pid
+                    s.inventory.slots[sidx] = move st
+                    let _ = xb_menu.bump_state(mut s.inventory)
+                    let upd = xb_menu.clone_stack(s.inventory.slots[sidx])
+                    let _ = send_container_slot(mut srv, s.conn_id, s.inventory.state_id, slot.to_i16(), upd)
+                    broadcast_player_equipment_slot(mut srv, s, sidx)
+                }
+                srv.sessions.insert(cid, move s)
+            }
+            return
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Queries & Owner-Scoped Read Helpers (Events 75-79)
+// ---------------------------------------------------------------------------
+
+/// Returns whether `player_ref` (key, UUID, or name) refers to a live virtual player owned by `owner`.
+pub fn vp_is_bot(srv: ServerState, owner: str, player_ref: str) -> bool {
+    vp_find_owned_eid_by_ref(srv, owner, player_ref).is_some()
+}
+
+/// Returns whether `player_ref` (owned virtual player or online real player) has `effect_name`.
+pub fn vp_has_effect(srv: ServerState, owner: str, player_ref: str, effect_name: str) -> bool {
+    let .Some(kind) = xb_player.EffectKind.from_name(effect_name.trim()) else {
+        return false
+    }
+    if vp_find_owned_eid_by_ref(srv, owner, player_ref) is .Some(eid) {
+        return match srv.virtual_players.entries.get_view(eid) {
+            .Some(vp) => xb_player.has(vp.effects, kind),
+            .None => false,
+        }
+    }
+    let conns = snapshot_play_conns(srv)
+    for i in 0..conns.len() {
+        let cid = conns[i]
+        if srv.sessions.get_view(cid) is .Some(s) {
+            if s.name == player_ref || s.uuid.to_dashed_str() == player_ref {
+                return xb_player.has(s.vitals.effects, kind)
+            }
+        }
+    }
+    false
+}
+
+priv fn is_virtual_query_op(op: xb_api.VirtualPlayerOp) -> bool {
+    match op {
+        .QueryCombatState { .. } => true,
+        .QueryNearbyEntities { .. } => true,
+        .QueryRaycast { .. } => true,
+        .QueryPathfind { .. } => true,
+        .QueryExplosionDamage { .. } => true,
+        .QueryIsBot { .. } => true,
+        .QueryHasEffect { .. } => true,
+        .QueryInventory { .. } => true,
+        _ => false,
+    }
+}
+
+priv fn is_virtual_query_action(act: xb_api.PluginAction) -> bool {
+    match act {
+        .VirtualPlayer { op, .. } => is_virtual_query_op(op),
+        _ => false,
+    }
+}
+
+pub fn vp_deliver_query_event(
+    mut srv: ServerState,
+    owner: str,
+    event_kind: u32,
+    request: u64,
+    world_name: str,
+    text_arg: str,
+    int_arg: i64,
+    float_arg: f64,
+) needs { xb_net.NetTransport, xb_plugins.HotLoader } {
+    if owner.is_empty() || !srv.hot_plugins.runtime_owner_loaded(owner) {
+        return
+    }
+    let actions = take_actions_buf(mut srv)
+    let delivered = srv.hot_plugins.dispatch_virtual_query_event(
+        srv.tick,
+        srv.play_conns.len(),
+        owner,
+        event_kind,
+        request,
+        world_name,
+        text_arg,
+        int_arg,
+        float_arg,
+        mut actions,
+    )
+    if delivered && !actions.is_empty() {
+        let filtered: Vec<xb_api.PluginAction> = []
+        let dropped = false
+        let drained = std.mem.replace(mut actions, [])
+        for act in move drained {
+            if is_virtual_query_action(act) {
+                dropped = true
+                continue
+            }
+            filtered.push(move act)
+        }
+        if dropped {
+            srv.log_line("dropped nested virtual query action emitted from query callback for '$owner'")
+        }
+        if !filtered.is_empty() {
+            apply_plugin_actions_with_guard(mut srv, filtered.view_of(), .DenyAll)
+        }
+        actions = move filtered
+    }
+    restore_actions_buf(mut srv, move actions)
+}
+
+/// Raycasts a block ray in `dim` using bounded DDA stepping.
+pub fn vp_raycast_dim(
+    srv: ServerState,
+    dim: u8,
+    ox: f64,
+    oy: f64,
+    oz: f64,
+    dx: f64,
+    dy: f64,
+    dz: f64,
+    max_dist: f64,
+) -> Option<(i32, i32, i32, u8, f64, f64, f64, str)> {
+    if !std.f64.is_finite(ox) || !std.f64.is_finite(oy) || !std.f64.is_finite(oz) {
+        return .None
+    }
+    if !std.f64.is_finite(dx) || !std.f64.is_finite(dy) || !std.f64.is_finite(dz) {
+        return .None
+    }
+    let len_sq = dx * dx + dy * dy + dz * dz
+    if !std.f64.is_finite(len_sq) || len_sq <= 1.0e-12 {
+        return .None
+    }
+    let inv = 1.0 / len_sq.sqrt()
+    let ndx = dx * inv
+    let ndy = dy * inv
+    let ndz = dz * inv
+    let dist_lim = if !std.f64.is_finite(max_dist) || max_dist <= 0.0 {
+        return .None
+    } else if max_dist > VP_MAX_RAYCAST_DIST {
+        VP_MAX_RAYCAST_DIST
+    } else {
+        max_dist
+    }
+    let x = xb_math.floor_f64(ox)
+    let y = xb_math.floor_f64(oy)
+    let z = xb_math.floor_f64(oz)
+    let step_x: i32 = if ndx > 0.0 { 1 } else if ndx < 0.0 { -1 } else { 0 }
+    let step_y: i32 = if ndy > 0.0 { 1 } else if ndy < 0.0 { -1 } else { 0 }
+    let step_z: i32 = if ndz > 0.0 { 1 } else if ndz < 0.0 { -1 } else { 0 }
+    let t_delta_x = if ndx != 0.0 { (1.0 / ndx).abs() } else { std.f64.INFINITY }
+    let t_delta_y = if ndy != 0.0 { (1.0 / ndy).abs() } else { std.f64.INFINITY }
+    let t_delta_z = if ndz != 0.0 { (1.0 / ndz).abs() } else { std.f64.INFINITY }
+    let t_max_x = if ndx > 0.0 { ((x.to_f64() + 1.0) - ox) / ndx } else if ndx < 0.0 { (ox - x.to_f64()) / (-ndx) } else { std.f64.INFINITY }
+    let t_max_y = if ndy > 0.0 { ((y.to_f64() + 1.0) - oy) / ndy } else if ndy < 0.0 { (oy - y.to_f64()) / (-ndy) } else { std.f64.INFINITY }
+    let t_max_z = if ndz > 0.0 { ((z.to_f64() + 1.0) - oz) / ndz } else if ndz < 0.0 { (oz - z.to_f64()) / (-ndz) } else { std.f64.INFINITY }
+    let face: u8 = 1u8
+    let t: f64 = 0.0
+    for _ in 0..VP_MAX_RAYCAST_STEPS {
+        if t > dist_lim {
+            break
+        }
+        let st = dim_get_block(srv, dim, xb_math.BlockPos.new(x, y, z))
+        if st != 0u32 && vp_is_block_solid(srv, dim, x, y, z) {
+            let state_name = match srv.block_registry {
+                .Some(reg) => reg.format_state(st) ?? "",
+                .None => "",
+            }
+            return .Some((x, y, z, face, ox + ndx * t, oy + ndy * t, oz + ndz * t, state_name))
+        }
+        if t_max_x < t_max_y {
+            if t_max_x < t_max_z {
+                t = t_max_x
+                t_max_x += t_delta_x
+                x += step_x
+                face = if step_x > 0 { 4u8 } else { 5u8 }
+            } else {
+                t = t_max_z
+                t_max_z += t_delta_z
+                z += step_z
+                face = if step_z > 0 { 2u8 } else { 3u8 }
+            }
+        } else if t_max_y < t_max_z {
+            t = t_max_y
+            t_max_y += t_delta_y
+            y += step_y
+            face = if step_y > 0 { 0u8 } else { 1u8 }
+        } else {
+            t = t_max_z
+            t_max_z += t_delta_z
+            z += step_z
+            face = if step_z > 0 { 2u8 } else { 3u8 }
+        }
+    }
+    .None
+}
+
+priv fn vp_pf_key(x: i32, y: i32, z: i32) -> str {
+    "$x,$y,$z"
+}
+
+priv fn vp_pf_walkable(srv: ServerState, dim: u8, x: i32, y: i32, z: i32) -> bool {
+    let feet = vp_is_block_solid(srv, dim, x, y, z)
+    let head = vp_is_block_solid(srv, dim, x, y + 1, z)
+    if feet || head {
+        return false
+    }
+    let below = vp_is_block_solid(srv, dim, x, y - 1, z)
+    let below_water = vp_block_name_at(srv, dim, x.to_f64() + 0.5, y.to_f64() - 0.5, z.to_f64() + 0.5).contains("water")
+    below || below_water
+}
+
+/// Bounded A* ground/water pathfinder returning block waypoints from start to goal.
+pub fn vp_pathfind_dim(
+    srv: ServerState,
+    dim: u8,
+    sx: i32,
+    sy: i32,
+    sz: i32,
+    gx: i32,
+    gy: i32,
+    gz: i32,
+    max_nodes: u32,
+) -> Vec<(i32, i32, i32)> {
+    let budget: u32 = if max_nodes == 0u32 {
+        VP_DEFAULT_PATHFIND_NODES
+    } else if max_nodes > VP_MAX_PATHFIND_NODES {
+        VP_MAX_PATHFIND_NODES
+    } else {
+        max_nodes
+    }
+    if sx == gx && sy == gy && sz == gz {
+        return [(sx, sy, sz)]
+    }
+    let open: Vec<(i32, i32, i32, i32, i32)> = [(sx, sy, sz, 0, (gx - sx).abs() + (gy - sy).abs() + (gz - sz).abs())]
+    let g_score: Map<str, i32> = Map.new()
+    let came_from: Map<str, (i32, i32, i32)> = Map.new()
+    let closed: Set<str> = Set.new()
+    g_score.insert(vp_pf_key(sx, sy, sz), 0)
+
+    let found = false
+    let expanded: u32 = 0u32
+    let dirs_x: [i32; 4] = [1, -1, 0, 0]
+    let dirs_z: [i32; 4] = [0, 0, 1, -1]
+    while !open.is_empty() && expanded < budget {
+        // Select lowest f = g + h node (bounded by VP_MAX_PATHFIND_NODES).
+        let best_i: u64 = 0u64
+        let best_f: i32 = open[0].3 + open[0].4
+        for i in 1u64..open.len() {
+            let fi = open[i].3 + open[i].4
+            if fi < best_f {
+                best_f = fi
+                best_i = i
+            }
+        }
+        let cur = open[best_i]
+        let last_i = open.len() - 1u64
+        if best_i != last_i {
+            open[best_i] = open[last_i]
+        }
+        let _ = open.pop() catch { NotFound => (0i32, 0i32, 0i32, 0i32, 0i32) }
+        let cx = cur.0
+        let cy = cur.1
+        let cz = cur.2
+        let cg = cur.3
+        let ck = vp_pf_key(cx, cy, cz)
+        if closed.contains(ck) {
+            continue
+        }
+        let _ = closed.insert(ck.clone())
+        if cx == gx && cy == gy && cz == gz {
+            found = true
+            break
+        }
+        expanded += 1u32
+        for di in 0u64..4u64 {
+            let nx = cx + dirs_x[di]
+            let nz = cz + dirs_z[di]
+            for dy_step in 0u64..3u64 {
+                let dy: i32 = dy_step.to_i32() - 1i32
+                let ny = cy + dy
+                if !vp_pf_walkable(srv, dim, nx, ny, nz) {
+                    continue
+                }
+                let nk = vp_pf_key(nx, ny, nz)
+                if closed.contains(nk) {
+                    continue
+                }
+                let ng = cg + 1 + (if dy != 0 { 1 } else { 0 })
+                let prev_g = g_score.lookup(nk) ?? 1000000000
+                if ng < prev_g {
+                    g_score.insert(nk.clone(), ng)
+                    came_from.insert(nk, (cx, cy, cz))
+                    let h = (gx - nx).abs() + (gy - ny).abs() + (gz - nz).abs()
+                    open.push((nx, ny, nz, ng, h))
+                }
+                break
+            }
+        }
+    }
+    if !found {
+        return []
+    }
+    let rev: Vec<(i32, i32, i32)> = []
+    let px = gx
+    let py = gy
+    let pz = gz
+    rev.push((px, py, pz))
+    for _ in 0..VP_MAX_PATHFIND_NODES {
+        if px == sx && py == sy && pz == sz {
+            break
+        }
+        let .Some((bx, by, bz)) = came_from.lookup(vp_pf_key(px, py, pz)) else { break }
+        px = bx
+        py = by
+        pz = bz
+        rev.push((px, py, pz))
+    }
+    let out: Vec<(i32, i32, i32)> = Vec.with_capacity(rev.len())
+    let n = rev.len()
+    for i in 0..n {
+        out.push(rev[n - 1u64 - i])
+    }
+    out
+}
+
+/// Estimates mitigated vanilla explosion damage dealt to `target_ref` in `dim`.
+pub fn vp_estimate_explosion_damage_dim(
+    srv: ServerState,
+    dim: u8,
+    cx: f64,
+    cy: f64,
+    cz: f64,
+    power: f32,
+    target_aabb: xb_math.Aabb,
+    armor: xb_combat.ArmorProfile,
+) -> f32 {
+    if !std.f32.is_finite(power) || power <= 0.0f32 {
+        return 0.0f32
+    }
+    let diameter = (power * 2.0f32).to_f64()
+    let tx = (target_aabb.min_x + target_aabb.max_x) * 0.5
+    let ty = target_aabb.min_y
+    let tz = (target_aabb.min_z + target_aabb.max_z) * 0.5
+    let dx = tx - cx
+    let dy = ty - cy
+    let dz = tz - cz
+    let dist = (dx * dx + dy * dy + dz * dz).sqrt()
+    if !std.f64.is_finite(dist) || dist > diameter {
+        return 0.0f32
+    }
+    let .Some(world) = er_world(srv, dim) else { return 0.0f32 }
+    let exposure = xb_survival.compute_entity_exposure(
+        world,
+        srv.stage6.blocks,
+        srv.stage6.fluids.table,
+        match srv.block_registry { .Some(reg) => .Some(reg.shapes), .None => .None },
+        xb_math.Vec3.new(cx, cy, cz),
+        target_aabb,
+        srv.stage6.blocks.ids.air,
+    )
+    let impact = (1.0 - dist / diameter) * exposure.to_f64()
+    let raw = xb_survival.explosion_raw_damage(impact.to_f32(), power)
+    xb_survival.mitigate_explosion_damage(s8_source_player_damage(srv, raw, .Explosion, -1i32, ""), armor)
+}
+
+priv fn vp_format_human_combat_state(srv: ServerState, cid: u64, s: Session) -> (str, str) {
+    let dim_val = stage10_player_dim(srv.stage10, cid)
+    let wname = managed_name(srv, dim_val)
+    let dim = s8_dim_to_u8(dim_val)
+    let feet = vp_block_name_at(srv, dim, s.x, s.y + 0.1, s.z)
+    let eyes = vp_block_name_at(srv, dim, s.x, s.y + PLAYER_EYE_HEIGHT, s.z)
+    let in_water = feet.contains("water") || eyes.contains("water")
+    let in_cobweb = feet.contains("cobweb") || eyes.contains("cobweb")
+    let sel = xb_menu.selected_slot_index(s.inventory)
+    let hotbar_slot: u8 = if s.inventory.selected > 8u8 { 8u8 } else { s.inventory.selected }
+    let main_item = if sel < s.inventory.slots.len() { item_name_by_id(srv, s.inventory.slots[sel].item_id) } else { "" }
+    let off_item = if s.inventory.slots.len() > 45u64 { item_name_by_id(srv, s.inventory.slots[45].item_id) } else { "" }
+    let w_stats = if sel < s.inventory.slots.len() {
+        weapon_stats_of(srv, s.inventory.slots[sel])
+    } else {
+        xb_combat.WeaponStats.fist()
+    }
+    let atk_str = xb_combat.attack_strength_scale(s.ticks_since_attack, w_stats.attack_speed)
+    let payload = "eid=${s.entity_id};uuid=${s.uuid.to_dashed_str()};name=${s.name};is_bot=false;world=$wname;x=${s.x};y=${s.y};z=${s.z};vx=${s.vel_x};vy=${s.vel_y};vz=${s.vel_z};yaw=${s.yaw};pitch=${s.pitch};hp=${s.vitals.health};max_hp=${s.vitals.max_health};abs=${s.vitals.absorption};food=${s.vitals.food.food};ground=${s.on_ground};water=$in_water;cobweb=$in_cobweb;sprint=${s.sprinting};sneak=${s.sneaking};dead=${s.vitals.dead};fall=${s.fall_distance};fire=${s.vitals.fire_ticks};hurt=${s.hurt_invuln_ticks};atk_str=$atk_str;using=${s.is_using_item};use_ticks=${s.use_item_elapsed};shield_cd=${s.shield_cooldown_ticks};slot=$hotbar_slot;main=$main_item;off=$off_item"
+    (wname, payload)
+}
+
+/// Encodes all non-empty container-0 slots (`0..=45`) of a virtual player as
+/// newline-separated `<slot>|<plugin_stack_encode(srv, stack)>` rows.
+/// Returns `(payload, encoded_slot_count)`.
+pub fn vp_format_inventory_payload(srv: ServerState, vp: VirtualPlayerEntry) -> (str, i64) {
+    let out = std.bytes.Bytes.new()
+    let written: u64 = 0u64
+    for slot in 0u64..vp.inventory.len() {
+        let st = vp.inventory[slot]
+        if xb_menu.is_empty(st) {
+            continue
+        }
+        let .Some(encoded) = plugin_stack_encode(srv, st) else {
+            continue
+        }
+        if encoded.is_empty() {
+            continue
+        }
+        if written > 0u64 {
+            out.push_byte(10u8)
+        }
+        out.push_u64(slot)
+        out.push_byte(124u8)
+        out.push_str(encoded)
+        written += 1u64
+    }
+    (out.into_str_lossy(), written.to_i64())
+}
+
+/// Owner-only authoritative inventory query handler for `VirtualPlayerOp.QueryInventory` (event 85).
+/// Delivers decimal `request` ID in `channel` and encoded slot count in `int_arg`.
+pub fn vp_handle_query_inventory(
+    mut srv: ServerState,
+    owner: str,
+    request: u64,
+    key: str,
+) needs { xb_net.NetTransport, xb_plugins.HotLoader } {
+    if owner.is_empty() || !srv.hot_plugins.runtime_owner_loaded(owner) {
+        return
+    }
+    if vp_entity_id_for(srv, owner, key) is .Some(eid) {
+        let payload = ""
+        let world_name = ""
+        let count: i64 = 0i64
+        if srv.virtual_players.entries.get_view(eid) is .Some(vp) {
+            world_name = vp.world.clone()
+            let (p, n) = vp_format_inventory_payload(srv, vp)
+            payload = move p
+            count = n
+        }
+        vp_deliver_query_event(mut srv, owner, xb_api.HOT_EVENT_VIRTUAL_QUERY_INVENTORY, request, world_name, payload, count, count.to_f64())
+        return
+    }
+    vp_deliver_query_event(mut srv, owner, xb_api.HOT_EVENT_VIRTUAL_QUERY_INVENTORY, request, "", "", 0i64, 0.0)
+}
+
+pub fn vp_handle_query_combat_state(
+    mut srv: ServerState,
+    owner: str,
+    request: u64,
+    target_ref: str,
+) needs { xb_net.NetTransport, xb_plugins.HotLoader } {
+    if owner.is_empty() || !srv.hot_plugins.runtime_owner_loaded(owner) {
+        return
+    }
+    if vp_find_owned_eid_by_ref(srv, owner, target_ref) is .Some(eid) {
+        let payload = ""
+        let world_name = ""
+        if srv.virtual_players.entries.get_view(eid) is .Some(vp) {
+            let main_item = if vp.equipment.len() > 0u64 { item_name_by_id(srv, vp.equipment[0].item_id) } else { "" }
+            let off_item = if vp.equipment.len() > 1u64 { item_name_by_id(srv, vp.equipment[1].item_id) } else { "" }
+            let w_stats = vp_main_weapon_stats(srv, vp)
+            let atk_str = xb_combat.attack_strength_scale(vp.ticks_since_attack, w_stats.attack_speed)
+            world_name = vp.world.clone()
+            payload = "eid=${vp.entity_id};uuid=${vp.uuid.to_dashed_str()};name=${vp.profile_name};is_bot=true;world=${vp.world};x=${vp.x};y=${vp.y};z=${vp.z};vx=${vp.vx};vy=${vp.vy};vz=${vp.vz};yaw=${vp.yaw};pitch=${vp.pitch};hp=${vp.health};max_hp=${vp.max_health};abs=${vp.absorption};food=${vp.food.food};ground=${vp.on_ground};water=${vp.in_water};cobweb=${vp.in_cobweb};sprint=${vp.sprinting};sneak=${vp.crouching};dead=${vp.dead};fall=${vp.fall_distance};fire=${vp.fire_ticks};hurt=${vp.hurt_invuln_ticks};atk_str=$atk_str;using=${vp.using_item};use_ticks=${vp.using_ticks};shield_cd=${vp.shield_cooldown_ticks};slot=${vp.selected_slot};main=$main_item;off=$off_item"
+        }
+        vp_deliver_query_event(mut srv, owner, xb_api.HOT_EVENT_VIRTUAL_QUERY_COMBAT, request, world_name, payload, 0i64, 0.0)
+        return
+    }
+    let conns = snapshot_play_conns(srv)
+    for i in 0..conns.len() {
+        let cid = conns[i]
+        if srv.sessions.get_view(cid) is .Some(s) {
+            if s.name == target_ref || s.uuid.to_dashed_str() == target_ref {
+                let (wname, payload) = vp_format_human_combat_state(srv, cid, s)
+                vp_deliver_query_event(mut srv, owner, xb_api.HOT_EVENT_VIRTUAL_QUERY_COMBAT, request, wname, payload, 0i64, 0.0)
+                return
+            }
+        }
+    }
+    vp_deliver_query_event(mut srv, owner, xb_api.HOT_EVENT_VIRTUAL_QUERY_COMBAT, request, "", "", 0i64, 0.0)
+}
+
+pub fn vp_handle_query_nearby_entities(
+    mut srv: ServerState,
+    owner: str,
+    request: u64,
+    world: str,
+    cx: f64,
+    cy: f64,
+    cz: f64,
+    radius: f64,
+) needs { xb_net.NetTransport, xb_plugins.HotLoader } {
+    if owner.is_empty() || !srv.hot_plugins.runtime_owner_loaded(owner) {
+        return
+    }
+    let .Some(dim_val) = managed_resolve(srv, world) else {
+        vp_deliver_query_event(mut srv, owner, xb_api.HOT_EVENT_VIRTUAL_QUERY_ENTITIES, request, "", "", 0i64, 0.0)
+        return
+    }
+    if !std.f64.is_finite(cx) || !std.f64.is_finite(cy) || !std.f64.is_finite(cz) {
+        vp_deliver_query_event(mut srv, owner, xb_api.HOT_EVENT_VIRTUAL_QUERY_ENTITIES, request, managed_name(srv, dim_val), "", 0i64, 0.0)
+        return
+    }
+    let dim = s8_dim_to_u8(dim_val)
+    let wname = managed_name(srv, dim_val)
+    let r = if !std.f64.is_finite(radius) || radius <= 0.0 {
+        0.0
+    } else if radius > VP_MAX_QUERY_RADIUS {
+        VP_MAX_QUERY_RADIUS
+    } else {
+        radius
+    }
+    let r2 = r * r
+    let b = std.bytes.Bytes.new()
+    let count: u64 = 0u64
+
+    // Real players in same dimension.
+    let conns = snapshot_play_conns(srv)
+    for i in 0..conns.len() {
+        if count >= VP_MAX_NEARBY_RESULTS {
+            break
+        }
+        let cid = conns[i]
+        if s8_dim_to_u8(stage10_player_dim(srv.stage10, cid)) != dim {
+            continue
+        }
+        if srv.sessions.get_view(cid) is .Some(s) {
+            let dx = s.x - cx
+            let dy = s.y - cy
+            let dz = s.z - cz
+            if dx * dx + dy * dy + dz * dz <= r2 {
+                if count > 0u64 { b.push_byte(10u8) }
+                b.push_str("${s.entity_id}|player|${s.x}|${s.y}|${s.z}|${s.vel_x}|${s.vel_y}|${s.vel_z}|true|false|${s.uuid.to_dashed_str()}")
+                count += 1u64
+            }
+        }
+    }
+
+    // Virtual bots owned by requesting plugin in same dimension (owner-isolated).
+    if srv.virtual_players.owner_to_eids.get_view(owner) is .Some(eids) {
+        for i in 0..eids.len() {
+            if count >= VP_MAX_NEARBY_RESULTS {
+                break
+            }
+            if srv.virtual_players.entries.get_view(eids[i]) is .Some(vp) {
+                if vp.dim != dim {
+                    continue
+                }
+                let dx = vp.x - cx
+                let dy = vp.y - cy
+                let dz = vp.z - cz
+                if dx * dx + dy * dy + dz * dz <= r2 {
+                    if count > 0u64 { b.push_byte(10u8) }
+                    b.push_str("${vp.entity_id}|player|${vp.x}|${vp.y}|${vp.z}|${vp.vx}|${vp.vy}|${vp.vz}|true|true|${vp.uuid.to_dashed_str()}")
+                    count += 1u64
+                }
+            }
+        }
+    }
+
+    // Same-dimension world entities (end crystals, projectiles, extras).
+    vp_append_nearby_world_entities(srv, dim, cx, cy, cz, r2, mut b, mut count)
+
+    vp_deliver_query_event(mut srv, owner, xb_api.HOT_EVENT_VIRTUAL_QUERY_ENTITIES, request, wname, b.into_str_lossy(), count.to_i64(), count.to_f64())
+}
+
+pub fn vp_handle_query_raycast(
+    mut srv: ServerState,
+    owner: str,
+    request: u64,
+    world: str,
+    ox: f64,
+    oy: f64,
+    oz: f64,
+    dx: f64,
+    dy: f64,
+    dz: f64,
+    max_dist: f64,
+) needs { xb_net.NetTransport, xb_plugins.HotLoader } {
+    if owner.is_empty() || !srv.hot_plugins.runtime_owner_loaded(owner) {
+        return
+    }
+    let .Some(dim_val) = managed_resolve(srv, world) else {
+        vp_deliver_query_event(mut srv, owner, xb_api.HOT_EVENT_VIRTUAL_QUERY_RAYCAST, request, "", "", 0i64, 0.0)
+        return
+    }
+    let dim = s8_dim_to_u8(dim_val)
+    let wname = managed_name(srv, dim_val)
+    match vp_raycast_dim(srv, dim, ox, oy, oz, dx, dy, dz, max_dist) {
+        .Some((bx, by, bz, face, hx, hy, hz, st)) => {
+            vp_deliver_query_event(mut srv, owner, xb_api.HOT_EVENT_VIRTUAL_QUERY_RAYCAST, request, wname, "$bx,$by,$bz,$face,$hx,$hy,$hz,$st", 1i64, 1.0)
+        },
+        .None => {
+            vp_deliver_query_event(mut srv, owner, xb_api.HOT_EVENT_VIRTUAL_QUERY_RAYCAST, request, wname, "", 0i64, 0.0)
+        },
+    }
+}
+
+pub fn vp_handle_query_pathfind(
+    mut srv: ServerState,
+    owner: str,
+    request: u64,
+    world: str,
+    sx: i32,
+    sy: i32,
+    sz: i32,
+    gx: i32,
+    gy: i32,
+    gz: i32,
+    max_nodes: u32,
+) needs { xb_net.NetTransport, xb_plugins.HotLoader } {
+    if owner.is_empty() || !srv.hot_plugins.runtime_owner_loaded(owner) {
+        return
+    }
+    let .Some(dim_val) = managed_resolve(srv, world) else {
+        vp_deliver_query_event(mut srv, owner, xb_api.HOT_EVENT_VIRTUAL_QUERY_PATH, request, "", "", 0i64, 0.0)
+        return
+    }
+    let dim = s8_dim_to_u8(dim_val)
+    let wname = managed_name(srv, dim_val)
+    let pts = vp_pathfind_dim(srv, dim, sx, sy, sz, gx, gy, gz, max_nodes)
+    let b = std.bytes.Bytes.new()
+    for i in 0..pts.len() {
+        if i > 0u64 { b.push_byte(59u8) }
+        b.push_str("${pts[i].0},${pts[i].1},${pts[i].2}")
+    }
+    vp_deliver_query_event(mut srv, owner, xb_api.HOT_EVENT_VIRTUAL_QUERY_PATH, request, wname, b.into_str_lossy(), pts.len().to_i64(), pts.len().to_f64())
+}
+
+pub fn vp_handle_query_explosion_damage(
+    mut srv: ServerState,
+    owner: str,
+    request: u64,
+    world: str,
+    cx: f64,
+    cy: f64,
+    cz: f64,
+    power: f32,
+    target_ref: str,
+) needs { xb_net.NetTransport, xb_plugins.HotLoader } {
+    if owner.is_empty() || !srv.hot_plugins.runtime_owner_loaded(owner) {
+        return
+    }
+    let .Some(dim_val) = managed_resolve(srv, world) else {
+        vp_deliver_query_event(mut srv, owner, xb_api.HOT_EVENT_VIRTUAL_QUERY_EXPLOSION, request, "", "", 0i64, 0.0)
+        return
+    }
+    if !std.f64.is_finite(cx) || !std.f64.is_finite(cy) || !std.f64.is_finite(cz) || !std.f32.is_finite(power) || power <= 0.0f32 {
+        vp_deliver_query_event(mut srv, owner, xb_api.HOT_EVENT_VIRTUAL_QUERY_EXPLOSION, request, managed_name(srv, dim_val), "", 0i64, 0.0)
+        return
+    }
+    let dim = s8_dim_to_u8(dim_val)
+    let wname = managed_name(srv, dim_val)
+    if vp_find_owned_eid_by_ref(srv, owner, target_ref) is .Some(eid) {
+        if srv.virtual_players.entries.get_view(eid) is .Some(vp) {
+            if vp.dim == dim {
+                let est = vp_estimate_explosion_damage_dim(srv, dim, cx, cy, cz, power, vp_bounding_box(vp), vp_armor_profile(srv, vp, .Explosion, 0.0f32))
+                vp_deliver_query_event(mut srv, owner, xb_api.HOT_EVENT_VIRTUAL_QUERY_EXPLOSION, request, wname, "", 0i64, est.to_f64())
+                return
+            }
+        }
+    }
+    let conns = snapshot_play_conns(srv)
+    for i in 0..conns.len() {
+        let cid = conns[i]
+        if s8_dim_to_u8(stage10_player_dim(srv.stage10, cid)) != dim {
+            continue
+        }
+        if srv.sessions.get_view(cid) is .Some(s) {
+            if s.name == target_ref || s.uuid.to_dashed_str() == target_ref {
+                let est = vp_estimate_explosion_damage_dim(srv, dim, cx, cy, cz, power, ir_player_box(srv, s), armor_profile_for_damage(srv, s, .Explosion))
+                vp_deliver_query_event(mut srv, owner, xb_api.HOT_EVENT_VIRTUAL_QUERY_EXPLOSION, request, wname, "", 0i64, est.to_f64())
+                return
+            }
+        }
+    }
+    vp_deliver_query_event(mut srv, owner, xb_api.HOT_EVENT_VIRTUAL_QUERY_EXPLOSION, request, wname, "", 0i64, 0.0)
+}

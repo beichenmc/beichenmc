@@ -1,0 +1,859 @@
+/// Live per-actor runtime inputs published into `ctx.kv` (`host.*.<conn_raw>`).
+/// Samples active or stored dimension chunks without full-player snapshots,
+/// caches prebuilt keys and formatted strings to avoid unchanged allocations
+/// or redundant guest KV updates, omits unknown biome/dimension/world/time keys,
+/// and never holds a `Session` borrow across `HotPluginManager` calls.
+namespace xb_server
+
+priv const PLUGIN_ACTOR_BIOME_REFRESH_TICKS: u64 = 40u64
+
+priv struct PluginActorInputState {
+    k_biome: str,
+    k_dimension: str,
+    k_world: str,
+    k_gamemode: str,
+    k_time: str,
+    k_pos: str,
+    k_held: str,
+    k_silk: str,
+    k_health: str,
+    k_base_max_health: str,
+    k_max_health: str,
+    k_health_bits: str,
+    k_base_max_health_bits: str,
+    k_max_health_bits: str,
+    has_init: bool,
+    plugins_sig: u64,
+    dim_code: u8,
+    dim_loaded: bool,
+    has_dimension: bool,
+    has_world: bool,
+    cell_x: i32,
+    cell_y: i32,
+    cell_z: i32,
+    biome_id: u32,
+    biome_loaded: bool,
+    has_biome_sample: bool,
+    has_biome_val: bool,
+    biome_names_len: u64,
+    biome_tick: u64,
+    biome: str,
+    dimension: str,
+    world: str,
+    has_gamemode: bool,
+    last_gamemode_code: u8,
+    gamemode: str,
+    has_time_val: bool,
+    last_time: u64,
+    time: str,
+    has_pos: bool,
+    last_x: f64,
+    last_y: f64,
+    last_z: f64,
+    pos: str,
+    has_held: bool,
+    last_held_id: u32,
+    held: str,
+    has_silk: bool,
+    silk: bool,
+    has_health: bool,
+    last_health: f32,
+    health: str,
+    health_bits: str,
+    has_base_max_health: bool,
+    last_base_max_health: f32,
+    base_max_health: str,
+    base_max_health_bits: str,
+    has_max_health: bool,
+    last_max_health: f64,
+    max_health: str,
+    max_health_bits: str,
+}
+
+priv fn pai_key(prefix: str, actor: u64) -> str {
+    let b = std.bytes.Bytes.with_capacity(prefix.len() + 20u64)
+    b.push_str(prefix)
+    b.push_u64(actor)
+    b.into_str_lossy()
+}
+
+priv fn pai_new_state(actor: u64) -> PluginActorInputState {
+    PluginActorInputState {
+        k_biome: pai_key("host.biome.", actor),
+        k_dimension: pai_key("host.dimension.", actor),
+        k_world: pai_key("host.world.", actor),
+        k_gamemode: pai_key("host.gamemode.", actor),
+        k_time: pai_key("host.time.", actor),
+        k_pos: pai_key("host.pos.", actor),
+        k_held: pai_key("host.held.", actor),
+        k_silk: pai_key("host.silk.", actor),
+        k_health: pai_key("host.health.", actor),
+        k_base_max_health: pai_key("host.base_max_health.", actor),
+        k_max_health: pai_key("host.max_health.", actor),
+        k_health_bits: pai_key("host.health_bits.", actor),
+        k_base_max_health_bits: pai_key("host.base_max_health_bits.", actor),
+        k_max_health_bits: pai_key("host.max_health_bits.", actor),
+        has_init: false,
+        plugins_sig: 0u64,
+        dim_code: 0u8,
+        dim_loaded: false,
+        has_dimension: false,
+        has_world: false,
+        cell_x: 0i32,
+        cell_y: 0i32,
+        cell_z: 0i32,
+        biome_id: 0u32,
+        biome_loaded: false,
+        has_biome_sample: false,
+        has_biome_val: false,
+        biome_names_len: 0u64,
+        biome_tick: 0u64,
+        biome: "",
+        dimension: "",
+        world: "",
+        has_gamemode: false,
+        last_gamemode_code: 0u8,
+        gamemode: "",
+        has_time_val: false,
+        last_time: 0u64,
+        time: "",
+        has_pos: false,
+        last_x: 0.0,
+        last_y: 0.0,
+        last_z: 0.0,
+        pos: "",
+        has_held: false,
+        last_held_id: 0u32,
+        held: "",
+        has_silk: false,
+        silk: false,
+        has_health: false,
+        last_health: 0.0f32,
+        health: "",
+        health_bits: "",
+        has_base_max_health: false,
+        last_base_max_health: 0.0f32,
+        base_max_health: "",
+        base_max_health_bits: "",
+        has_max_health: false,
+        last_max_health: 0.0,
+        max_health: "",
+        max_health_bits: "",
+    }
+}
+
+priv fn pai_rotl7(x: u64) -> u64 {
+    ((x & 0x01ffffffffffffffu64) << 7u64) | (x >> 57u64)
+}
+
+priv fn pai_mix_u64(h: u64, v: u64) -> u64 {
+    pai_rotl7(h ^ v) ^ (v >> 32u64)
+}
+
+priv fn pai_plugins_sig(mgr: xb_plugins.HotPluginManager) -> u64 {
+    let summaries = mgr.list_summaries()
+    let h = pai_mix_u64(0x9e3779b97f4a7c15u64, summaries.len())
+    for i in 0u64..summaries.len() {
+        let s = summaries[i]
+        h = pai_mix_u64(h, s.revision)
+        h = pai_mix_u64(h, s.reload_count)
+        h = pai_mix_u64(h, s.name.len())
+        for j in 0u64..s.name.len() {
+            h = pai_mix_u64(h, s.name.byte(j).to_u64())
+        }
+    }
+    h
+}
+
+priv fn pai_finite_f64(v: f64) -> f64 {
+    if std.f64.is_finite(v) { v } else { 0.0 }
+}
+
+priv fn pai_finite_f32(v: f32) -> f32 {
+    if std.f32.is_finite(v) { v } else { 0.0f32 }
+}
+
+priv fn pai_format_u64(v: u64) -> str {
+    let b = std.bytes.Bytes.with_capacity(8u64)
+    b.push_u64(v)
+    b.into_str_lossy()
+}
+
+priv fn pai_norm_day_time(raw: i64) -> u64 {
+    let m = raw % 24000i64
+    if m < 0i64 {
+        (m + 24000i64).to_u64()
+    } else {
+        m.to_u64()
+    }
+}
+
+priv fn pai_gamemode_name(mode: xb_player.GameMode) -> str {
+    match mode {
+        .Survival => "survival",
+        .Creative => "creative",
+        .Adventure => "adventure",
+        .Spectator => "spectator",
+    }
+}
+
+priv fn pai_push_decimal_f64(mut b: std.bytes.Bytes, raw: f64) {
+    let x = pai_finite_f64(raw)
+    let neg = x < 0.0
+    let ax = if neg { -x } else { x }
+    if ax >= 9007199254740.0 {
+        if neg {
+            b.push_byte(45u8)
+        }
+        if ax >= 1.8e19 {
+            b.push_u64(std.u64.MAX)
+        } else {
+            b.push_u64(std.f64.round(ax).to_u64())
+        }
+        return
+    }
+    let scaled_f = std.f64.round(ax * 1000.0)
+    let scaled = if scaled_f <= 0.0 { 0u64 } else { scaled_f.to_u64() }
+    let whole = scaled / 1000u64
+    let frac = scaled % 1000u64
+    if neg && scaled > 0u64 {
+        b.push_byte(45u8)
+    }
+    b.push_u64(whole)
+    if frac > 0u64 {
+        b.push_byte(46u8)
+        let d1 = frac / 100u64
+        let d2 = (frac / 10u64) % 10u64
+        let d3 = frac % 10u64
+        b.push_byte((48u64 + d1).to_u8())
+        if d2 > 0u64 || d3 > 0u64 {
+            b.push_byte((48u64 + d2).to_u8())
+        }
+        if d3 > 0u64 {
+            b.push_byte((48u64 + d3).to_u8())
+        }
+    }
+}
+
+priv fn pai_format_pos(x: f64, y: f64, z: f64) -> str {
+    let b = std.bytes.Bytes.with_capacity(32u64)
+    pai_push_decimal_f64(mut b, x)
+    b.push_byte(32u8)
+    pai_push_decimal_f64(mut b, y)
+    b.push_byte(32u8)
+    pai_push_decimal_f64(mut b, z)
+    b.into_str_lossy()
+}
+
+/// Formats a health value with 6-decimal precision without trailing zeros so
+/// values like `10.0001` remain distinct from `10`.
+priv fn pai_push_health_f64(mut b: std.bytes.Bytes, raw: f64) {
+    let x = pai_finite_f64(raw)
+    let neg = x < 0.0
+    let ax = if neg { -x } else { x }
+    if ax >= 9007199254.0 {
+        pai_push_decimal_f64(mut b, raw)
+        return
+    }
+    let scaled_f = std.f64.round(ax * 1000000.0)
+    let scaled = if scaled_f <= 0.0 { 0u64 } else { scaled_f.to_u64() }
+    let whole = scaled / 1000000u64
+    let frac = scaled % 1000000u64
+    if neg && scaled > 0u64 {
+        b.push_byte(45u8)
+    }
+    b.push_u64(whole)
+    if frac > 0u64 {
+        b.push_byte(46u8)
+        let d1 = (frac / 100000u64) % 10u64
+        let d2 = (frac / 10000u64) % 10u64
+        let d3 = (frac / 1000u64) % 10u64
+        let d4 = (frac / 100u64) % 10u64
+        let d5 = (frac / 10u64) % 10u64
+        let d6 = frac % 10u64
+        b.push_byte((48u64 + d1).to_u8())
+        if d2 > 0u64 || d3 > 0u64 || d4 > 0u64 || d5 > 0u64 || d6 > 0u64 {
+            b.push_byte((48u64 + d2).to_u8())
+        }
+        if d3 > 0u64 || d4 > 0u64 || d5 > 0u64 || d6 > 0u64 {
+            b.push_byte((48u64 + d3).to_u8())
+        }
+        if d4 > 0u64 || d5 > 0u64 || d6 > 0u64 {
+            b.push_byte((48u64 + d4).to_u8())
+        }
+        if d5 > 0u64 || d6 > 0u64 {
+            b.push_byte((48u64 + d5).to_u8())
+        }
+        if d6 > 0u64 {
+            b.push_byte((48u64 + d6).to_u8())
+        }
+    }
+}
+
+priv fn pai_format_f32_bits(v: f32) -> str {
+    pai_format_u64(xb_api.exact_f32_bits(v).to_u64())
+}
+
+priv fn pai_format_health(hp: f32) -> str {
+    let b = std.bytes.Bytes.with_capacity(16u64)
+    pai_push_health_f64(mut b, hp.to_f64())
+    b.into_str_lossy()
+}
+
+priv fn pai_format_health_f64(hp: f64) -> str {
+    let b = std.bytes.Bytes.with_capacity(16u64)
+    pai_push_health_f64(mut b, hp)
+    b.into_str_lossy()
+}
+
+priv fn pai_normalize_namespaced(raw: str, fallback: str) -> str {
+    if raw.is_empty() {
+        return xb_api.own_str(fallback)
+    }
+    if raw.contains(":") {
+        return xb_api.own_str(raw)
+    }
+    let b = std.bytes.Bytes.with_capacity(10u64 + raw.len())
+    b.push_str("minecraft:")
+    b.push_str(raw)
+    b.into_str_lossy()
+}
+
+priv fn pai_col_biome_id(
+    col: xb_world_core.ChunkColumn,
+    bx: i32,
+    by: i32,
+    bz: i32,
+) -> Option<u32> {
+    if col.sections.is_empty() {
+        return .None
+    }
+    let qx = ((bx & 15) >> 2).to_u64()
+    let qz = ((bz & 15) >> 2).to_u64()
+    if col.section_index(by) is .Some(si) {
+        let qy = (((by - col.min_y) & 15) >> 2).to_u64()
+        return .Some(col.sections[si].get_biome(qx, qy, qz))
+    }
+    if by < col.min_y {
+        .Some(col.sections[0u64].get_biome(qx, 0u64, qz))
+    } else {
+        .Some(col.sections[col.sections.len() - 1u64].get_biome(qx, 3u64, qz))
+    }
+}
+
+priv fn pai_sample_biome_id(
+    srv: ServerState,
+    dim_code: u8,
+    bx: i32,
+    by: i32,
+    bz: i32,
+) -> Option<u32> {
+    let cpos = xb_math.BlockPos.new(bx, by, bz).chunk_pos()
+    if dim_code == srv.active_dim {
+        return match srv.world.get_chunk_view(cpos) {
+            .Some(col) => pai_col_biome_id(col, bx, by, bz),
+            .None => .None,
+        }
+    }
+    let slot = if dim_code == 0u8 { srv.active_dim } else { dim_code }
+    if slot == 1u8 {
+        match srv.stage10.nether_world.get_chunk_view(cpos) {
+            .Some(col) => pai_col_biome_id(col, bx, by, bz),
+            .None => .None,
+        }
+    } else if slot == 2u8 {
+        match srv.stage10.end_world.get_chunk_view(cpos) {
+            .Some(col) => pai_col_biome_id(col, bx, by, bz),
+            .None => .None,
+        }
+    } else if ml_is_valid_slot_code(slot) {
+        match srv.stage10.managed.get_view(slot) {
+            .Some(lvl) => match lvl.world.get_chunk_view(cpos) {
+                .Some(col) => pai_col_biome_id(col, bx, by, bz),
+                .None => .None,
+            },
+            .None => .None,
+        }
+    } else {
+        .None
+    }
+}
+
+priv fn pai_sample_day_time(
+    srv: ServerState,
+    dim: xb_survival.SurvivalDim,
+    dim_loaded: bool,
+    world_name: str,
+) -> Option<u64> {
+    if !dim_loaded {
+        return .None
+    }
+    if dim == .Overworld {
+        return .Some(pai_norm_day_time(srv.stage7.world_time.day_time))
+    }
+    if !world_name.is_empty() {
+        if srv.hot_plugins.managed_worlds.get_view(world_name) is .Some(wm) {
+            return .Some(pai_norm_day_time(wm.day_time))
+        }
+    }
+    match dim {
+        .Nether | .TheEnd => .Some(pai_norm_day_time(srv.stage7.world_time.day_time)),
+        .Custom(_) => .None,
+        .Overworld => .Some(pai_norm_day_time(srv.stage7.world_time.day_time)),
+    }
+}
+
+/// Refreshes `host.{biome,dimension,world,gamemode,time,pos,held,silk,health}.<actor>`
+/// in `ctx.kv` for one online Play-phase player. Preserves existing inputs if the
+/// player is in `play_conns` while temporarily checked out of `sessions`, and omits
+/// unknown biome, dimension, world, or time keys instead of publishing fallback values.
+pub fn plugin_actor_refresh(mut srv: ServerState, actor: u64) {
+    if srv.hot_plugins.is_empty() {
+        return
+    }
+    if !srv.play_conns.contains(actor) {
+        plugin_actor_forget(mut srv, actor)
+        return
+    }
+    let found = false
+    let px = 0.0
+    let py = 0.0
+    let pz = 0.0
+    let raw_health = 0.0f32
+    let raw_base_max_hp = 20.0f32
+    let raw_eff_max_hp = 20.0
+    let gm = xb_player.GameMode.Survival
+    let held_id = 0u32
+    let silk = false
+    if srv.sessions.get_view(actor) is .Some(s) {
+        found = true
+        px = s.x
+        py = s.y
+        pz = s.z
+        raw_health = s.vitals.health
+        raw_base_max_hp = s.vitals.max_health
+        let base_max_f64 = pai_finite_f32(raw_base_max_hp).to_f64()
+        let eff_max = attr_value_with_base(srv, s, "minecraft:max_health", base_max_f64)
+        raw_eff_max_hp = if !std.f64.is_finite(eff_max) {
+            base_max_f64
+        } else if eff_max < 1.0 {
+            1.0
+        } else if eff_max > 1024.0 {
+            1024.0
+        } else {
+            eff_max
+        }
+        gm = s.vitals.gamemode
+        let slot_idx = xb_menu.selected_slot_index(s.inventory)
+        if slot_idx < s.inventory.slots.len() {
+            let st = s.inventory.slots[slot_idx]
+            if !xb_menu.is_empty(st) {
+                held_id = st.item_id
+                silk = xb_menu.level_of(st, "minecraft:silk_touch") > 0i32
+            }
+        }
+    }
+    if !found {
+        return
+    }
+
+    let dim = stage10_player_dim(srv.stage10, actor)
+    let dim_code = s8_dim_to_u8(dim)
+    let dim_loaded = match dim {
+        .Overworld | .Nether | .TheEnd => true,
+        .Custom(code) => ml_is_valid_slot_code(code) && srv.stage10.managed.contains(code),
+    }
+    let bx = floor_to_i32(px)
+    let by = floor_to_i32(py)
+    let bz = floor_to_i32(pz)
+    let cell_x = bx >> 2
+    let cell_y = by >> 2
+    let cell_z = bz >> 2
+    let npx = pai_finite_f64(px)
+    let npy = pai_finite_f64(py)
+    let npz = pai_finite_f64(pz)
+    let hp = pai_finite_f32(raw_health)
+    let base_max_hp = pai_finite_f32(raw_base_max_hp)
+    let eff_max_hp = pai_finite_f64(raw_eff_max_hp)
+    let gm_code = gm.to_wire_u8()
+
+    let state = match srv.actor_input_cache.remove(actor) {
+        .Some(prev) => move prev,
+        .None => pai_new_state(actor),
+    }
+
+    let plugins_sig = pai_plugins_sig(srv.hot_plugins)
+    let force_sync = !state.has_init || state.plugins_sig != plugins_sig
+    state.plugins_sig = plugins_sig
+
+    let dim_meta_changed = !state.has_init
+        || state.dim_code != dim_code
+        || state.dim_loaded != dim_loaded
+    if !dim_meta_changed && dim_loaded {
+        if dim is .Custom(code) {
+            match srv.stage10.managed.get_view(code) {
+                .Some(ml) => {
+                    if ml.key != state.dimension || ml.name != state.world {
+                        dim_meta_changed = true
+                    }
+                },
+                .None => {
+                    dim_meta_changed = true
+                },
+            }
+        }
+    }
+
+    let dim_dirty = false
+    let world_dirty = false
+    if dim_meta_changed {
+        if dim_loaded {
+            let dim_key = managed_key(srv, dim)
+            if dim_key.is_empty() {
+                if state.has_dimension {
+                    state.has_dimension = false
+                    state.dimension = ""
+                    dim_dirty = true
+                }
+            } else if !state.has_dimension || dim_key != state.dimension {
+                state.has_dimension = true
+                state.dimension = xb_api.own_str(dim_key)
+                dim_dirty = true
+            }
+            let world_name = managed_name(srv, dim)
+            if world_name.is_empty() {
+                if state.has_world {
+                    state.has_world = false
+                    state.world = ""
+                    world_dirty = true
+                }
+            } else if !state.has_world || world_name != state.world {
+                state.has_world = true
+                state.world = xb_api.own_str(world_name)
+                world_dirty = true
+            }
+        } else {
+            if state.has_dimension {
+                state.has_dimension = false
+                state.dimension = ""
+                dim_dirty = true
+            }
+            if state.has_world {
+                state.has_world = false
+                state.world = ""
+                world_dirty = true
+            }
+        }
+    }
+    state.dim_code = dim_code
+    state.dim_loaded = dim_loaded
+
+    let biome_dirty = false
+    let sampled: Option<u32> = if dim_loaded {
+        pai_sample_biome_id(srv, dim_code, bx, by, bz)
+    } else {
+        .None
+    }
+    let biome_loaded = sampled.is_some()
+    let biome_id = sampled ?? 0u32
+    let biome_names_len = srv.biome_names.len()
+    let stale_biome = !state.has_biome_sample
+        || srv.tick < state.biome_tick
+        || (srv.tick - state.biome_tick) >= PLUGIN_ACTOR_BIOME_REFRESH_TICKS
+        || state.biome_names_len != biome_names_len
+    let cell_changed = dim_meta_changed
+        || state.cell_x != cell_x
+        || state.cell_y != cell_y
+        || state.cell_z != cell_z
+    let id_changed = !state.has_biome_sample
+        || state.biome_loaded != biome_loaded
+        || state.biome_id != biome_id
+    if stale_biome || cell_changed || id_changed {
+        let idx = biome_id.to_u64()
+        if biome_loaded && idx < biome_names_len {
+            let raw_biome = srv.biome_names[idx]
+            if raw_biome.is_empty() {
+                if state.has_biome_val {
+                    state.has_biome_val = false
+                    state.biome = ""
+                    biome_dirty = true
+                }
+            } else if raw_biome.contains(":") {
+                if !state.has_biome_val || raw_biome != state.biome {
+                    state.has_biome_val = true
+                    state.biome = xb_api.own_str(raw_biome)
+                    biome_dirty = true
+                }
+            } else {
+                let next_biome = pai_normalize_namespaced(raw_biome, "")
+                if next_biome.is_empty() {
+                    if state.has_biome_val {
+                        state.has_biome_val = false
+                        state.biome = ""
+                        biome_dirty = true
+                    }
+                } else if !state.has_biome_val || next_biome != state.biome {
+                    state.has_biome_val = true
+                    state.biome = move next_biome
+                    biome_dirty = true
+                }
+            }
+        } else if state.has_biome_val {
+            state.has_biome_val = false
+            state.biome = ""
+            biome_dirty = true
+        }
+        state.has_biome_sample = true
+        state.biome_loaded = biome_loaded
+        state.biome_id = biome_id
+        state.biome_tick = srv.tick
+        state.biome_names_len = biome_names_len
+        state.cell_x = cell_x
+        state.cell_y = cell_y
+        state.cell_z = cell_z
+    }
+
+    let gamemode_dirty = false
+    if !state.has_gamemode || state.last_gamemode_code != gm_code {
+        let next_gm = pai_gamemode_name(gm)
+        if !state.has_gamemode || next_gm != state.gamemode {
+            state.gamemode = next_gm
+            gamemode_dirty = true
+        }
+        state.last_gamemode_code = gm_code
+        state.has_gamemode = true
+    }
+
+    let time_dirty = false
+    match pai_sample_day_time(srv, dim, dim_loaded, state.world) {
+        .Some(day_t) => {
+            if !state.has_time_val || state.last_time != day_t {
+                state.last_time = day_t
+                state.has_time_val = true
+                state.time = pai_format_u64(day_t)
+                time_dirty = true
+            }
+        },
+        .None => {
+            if state.has_time_val {
+                state.has_time_val = false
+                state.time = ""
+                time_dirty = true
+            }
+        },
+    }
+
+    let pos_dirty = false
+    if !state.has_pos || npx != state.last_x || npy != state.last_y || npz != state.last_z {
+        let next_pos = pai_format_pos(npx, npy, npz)
+        if !state.has_pos || next_pos != state.pos {
+            state.pos = move next_pos
+            pos_dirty = true
+        }
+        state.last_x = npx
+        state.last_y = npy
+        state.last_z = npz
+        state.has_pos = true
+    }
+
+    let held_dirty = false
+    if !state.has_held || state.last_held_id != held_id {
+        let next_held = if held_id == 0u32 {
+            ""
+        } else {
+            pai_normalize_namespaced(item_name_by_id(srv, held_id), "")
+        }
+        if !state.has_held || next_held != state.held {
+            state.held = move next_held
+            held_dirty = true
+        }
+        state.last_held_id = held_id
+        state.has_held = true
+    }
+
+    let silk_dirty = false
+    if !state.has_silk || state.silk != silk {
+        state.silk = silk
+        state.has_silk = true
+        silk_dirty = true
+    }
+
+    let health_dirty = false
+    if !state.has_health || hp != state.last_health {
+        let next_hp = pai_format_health(hp)
+        let next_hb = pai_format_f32_bits(hp)
+        if !state.has_health || next_hp != state.health || next_hb != state.health_bits {
+            state.health = move next_hp
+            state.health_bits = move next_hb
+            health_dirty = true
+        }
+        state.last_health = hp
+        state.has_health = true
+    }
+
+    let base_max_dirty = false
+    if !state.has_base_max_health || base_max_hp != state.last_base_max_health {
+        let next_bm = pai_format_health(base_max_hp)
+        let next_bmb = pai_format_f32_bits(base_max_hp)
+        if !state.has_base_max_health || next_bm != state.base_max_health || next_bmb != state.base_max_health_bits {
+            state.base_max_health = move next_bm
+            state.base_max_health_bits = move next_bmb
+            base_max_dirty = true
+        }
+        state.last_base_max_health = base_max_hp
+        state.has_base_max_health = true
+    }
+
+    let max_dirty = false
+    if !state.has_max_health || eff_max_hp != state.last_max_health {
+        let next_em = pai_format_health_f64(eff_max_hp)
+        let next_emb = pai_format_f32_bits(eff_max_hp.to_f32())
+        if !state.has_max_health || next_em != state.max_health || next_emb != state.max_health_bits {
+            state.max_health = move next_em
+            state.max_health_bits = move next_emb
+            max_dirty = true
+        }
+        state.last_max_health = eff_max_hp
+        state.has_max_health = true
+    }
+
+    if force_sync || biome_dirty {
+        if state.has_biome_val {
+            srv.hot_plugins.set_runtime_input("", state.k_biome, state.biome)
+        } else {
+            srv.hot_plugins.remove_runtime_input("", state.k_biome)
+        }
+    }
+    if force_sync || dim_dirty {
+        if state.has_dimension {
+            srv.hot_plugins.set_runtime_input("", state.k_dimension, state.dimension)
+        } else {
+            srv.hot_plugins.remove_runtime_input("", state.k_dimension)
+        }
+    }
+    if force_sync || world_dirty {
+        if state.has_world {
+            srv.hot_plugins.set_runtime_input("", state.k_world, state.world)
+        } else {
+            srv.hot_plugins.remove_runtime_input("", state.k_world)
+        }
+    }
+    if force_sync || gamemode_dirty {
+        srv.hot_plugins.set_runtime_input("", state.k_gamemode, state.gamemode)
+    }
+    if force_sync || time_dirty {
+        if state.has_time_val {
+            srv.hot_plugins.set_runtime_input("", state.k_time, state.time)
+        } else {
+            srv.hot_plugins.remove_runtime_input("", state.k_time)
+        }
+    }
+    if force_sync || pos_dirty {
+        srv.hot_plugins.set_runtime_input("", state.k_pos, state.pos)
+    }
+    if force_sync || held_dirty {
+        srv.hot_plugins.set_runtime_input("", state.k_held, state.held)
+    }
+    if force_sync || silk_dirty {
+        let silk_str = if state.silk { "true" } else { "false" }
+        srv.hot_plugins.set_runtime_input("", state.k_silk, silk_str)
+    }
+    if force_sync || health_dirty {
+        srv.hot_plugins.set_runtime_input("", state.k_health, state.health)
+        srv.hot_plugins.set_runtime_input("", state.k_health_bits, state.health_bits)
+    }
+    if force_sync || base_max_dirty {
+        srv.hot_plugins.set_runtime_input("", state.k_base_max_health, state.base_max_health)
+        srv.hot_plugins.set_runtime_input("", state.k_base_max_health_bits, state.base_max_health_bits)
+    }
+    if force_sync || max_dirty {
+        srv.hot_plugins.set_runtime_input("", state.k_max_health, state.max_health)
+        srv.hot_plugins.set_runtime_input("", state.k_max_health_bits, state.max_health_bits)
+    }
+
+    state.has_init = true
+    srv.actor_input_cache.insert(actor, move state)
+}
+
+/// Publishes only `host.pos.<actor>` from an authoritative position (e.g. a detached
+/// session after a committed move), skipping full-actor refresh and unchanged coords.
+/// Leaves `has_init` unchanged so the next `plugin_actor_refresh` still syncs all keys.
+pub fn plugin_actor_publish_pos(mut srv: ServerState, actor: u64, px: f64, py: f64, pz: f64) {
+    if srv.hot_plugins.is_empty() {
+        return
+    }
+    if !srv.play_conns.contains(actor) {
+        plugin_actor_forget(mut srv, actor)
+        return
+    }
+    let npx = pai_finite_f64(px)
+    let npy = pai_finite_f64(py)
+    let npz = pai_finite_f64(pz)
+    if srv.actor_input_cache.get_view(actor) is .Some(prev) {
+        if prev.has_pos && npx == prev.last_x && npy == prev.last_y && npz == prev.last_z {
+            return
+        }
+    }
+    let state = match srv.actor_input_cache.remove(actor) {
+        .Some(prev) => move prev,
+        .None => pai_new_state(actor),
+    }
+    let pos_dirty = false
+    if !state.has_pos || npx != state.last_x || npy != state.last_y || npz != state.last_z {
+        let next_pos = pai_format_pos(npx, npy, npz)
+        if !state.has_pos || next_pos != state.pos {
+            state.pos = move next_pos
+            pos_dirty = true
+        }
+        state.last_x = npx
+        state.last_y = npy
+        state.last_z = npz
+        state.has_pos = true
+    }
+    if pos_dirty {
+        srv.hot_plugins.set_runtime_input("", state.k_pos, state.pos)
+    }
+    srv.actor_input_cache.insert(actor, move state)
+}
+
+/// Removes cached state and `host.*.<actor>` runtime inputs for a departing player.
+pub fn plugin_actor_forget(mut srv: ServerState, actor: u64) {
+    let cached_opt = srv.actor_input_cache.remove(actor)
+    if srv.hot_plugins.is_empty() {
+        return
+    }
+    match move cached_opt {
+        .Some(st) => {
+            srv.hot_plugins.remove_runtime_input("", st.k_biome)
+            srv.hot_plugins.remove_runtime_input("", st.k_dimension)
+            srv.hot_plugins.remove_runtime_input("", st.k_world)
+            srv.hot_plugins.remove_runtime_input("", st.k_gamemode)
+            srv.hot_plugins.remove_runtime_input("", st.k_time)
+            srv.hot_plugins.remove_runtime_input("", st.k_pos)
+            srv.hot_plugins.remove_runtime_input("", st.k_held)
+            srv.hot_plugins.remove_runtime_input("", st.k_silk)
+            srv.hot_plugins.remove_runtime_input("", st.k_health)
+            srv.hot_plugins.remove_runtime_input("", st.k_base_max_health)
+            srv.hot_plugins.remove_runtime_input("", st.k_max_health)
+            srv.hot_plugins.remove_runtime_input("", st.k_health_bits)
+            srv.hot_plugins.remove_runtime_input("", st.k_base_max_health_bits)
+            srv.hot_plugins.remove_runtime_input("", st.k_max_health_bits)
+        },
+        .None => {
+            srv.hot_plugins.remove_runtime_input("", pai_key("host.biome.", actor))
+            srv.hot_plugins.remove_runtime_input("", pai_key("host.dimension.", actor))
+            srv.hot_plugins.remove_runtime_input("", pai_key("host.world.", actor))
+            srv.hot_plugins.remove_runtime_input("", pai_key("host.gamemode.", actor))
+            srv.hot_plugins.remove_runtime_input("", pai_key("host.time.", actor))
+            srv.hot_plugins.remove_runtime_input("", pai_key("host.pos.", actor))
+            srv.hot_plugins.remove_runtime_input("", pai_key("host.held.", actor))
+            srv.hot_plugins.remove_runtime_input("", pai_key("host.silk.", actor))
+            srv.hot_plugins.remove_runtime_input("", pai_key("host.health.", actor))
+            srv.hot_plugins.remove_runtime_input("", pai_key("host.base_max_health.", actor))
+            srv.hot_plugins.remove_runtime_input("", pai_key("host.max_health.", actor))
+            srv.hot_plugins.remove_runtime_input("", pai_key("host.health_bits.", actor))
+            srv.hot_plugins.remove_runtime_input("", pai_key("host.base_max_health_bits.", actor))
+            srv.hot_plugins.remove_runtime_input("", pai_key("host.max_health_bits.", actor))
+        },
+    }
+}

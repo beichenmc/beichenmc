@@ -1,0 +1,359 @@
+/// Integration tests for the bounded two-pass schematic worker pool.
+/// Off-main `decode_template` and `bake_schematic_input` run through the real
+/// scoped `SchematicPool.run()` task and are installed back on the server thread.
+namespace xb_server
+
+priv fn swr_write_v3(path: str, width: i16, height: i16, length: i16) -> bool needs { std.sys.Fs } {
+    let palette = xb_nbt.NbtCompound.new()
+    palette.put_int("minecraft:air", 0i32)
+    palette.put_int("minecraft:stone", 1i32)
+    let count = (width.to_i64() * height.to_i64() * length.to_i64()).to_u64()
+    let data: Vec<i8> = Vec.with_capacity(count)
+    for _ in 0u64..count {
+        data.push(1i8)
+    }
+    let bytes = sdt_make_v3_custom(width, height, length, move palette, move data)
+    try {
+        std.sys.Fs.write(path, bytes)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn swr_has_bake_stage(srv: ServerState) -> bool {
+    let keys = srv.world_edits.template_jobs.inflight.keys_view()
+    let found = false
+    for i in 0u64..keys.len() {
+        if srv.world_edits.template_jobs.inflight.get_view(keys[i]) is .Some(meta) {
+            if meta.stage == .BakeInflight || meta.stage == .BakeReady {
+                found = true
+                break
+            }
+        }
+    }
+    found
+}
+
+priv fn swr_inject_decoded(
+    mut srv: ServerState,
+    owner: str,
+    world: str,
+    id: str,
+    relative_path: str,
+    base_y: i32,
+    bake_gen: u64,
+    owner_epoch: u64,
+    job_id: u64,
+    move source: TemplateSource,
+) {
+    let .Ok((_, dim_code, world_key)) = tj_resolve_world_exact(srv, world) else {
+        assert false
+        return
+    }
+    srv.world_edits.template_jobs.ready_to_prepare.push_back(SchematicDecodeResult {
+        job_id,
+        owner: xb_api.own_str(owner),
+        owner_epoch,
+        world: xb_api.own_str(world),
+        dim_code,
+        world_key: move world_key,
+        id: xb_api.own_str(id),
+        relative_path: xb_api.own_str(relative_path),
+        base_y,
+        bake_gen,
+        decoded: .Ok(move source),
+    })
+}
+
+test "template worker pool runs full two-pass bake off main with exact readiness" {
+    let st = std.sync.Shared.new_mutex(sj_mock_state())
+    let st_lay = st.share()
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), SjHotLoader(st_lay) } {
+        let (ok, srv) = sj_setup_server()
+        assert ok
+        assert srv.hot_plugins.load_plugin("alpha", "/mock/alpha.so", 1u64, 0u64).is_ok()
+        assert swr_write_v3("/sj_plugins/alpha/pve/round.schem", 2i16, 2i16, 2i16)
+        provide { std.tasks.PoolTasks } {
+            scope {
+                let pool = SchematicPool.new()
+                let pkey = pool.attach()
+                assert pkey != 0u64
+                let worker = fork { pool.run() }
+                template_jobs_attach_pool(mut srv, pkey)
+                world_edit_queue(mut srv, "alpha", .Bake {
+                    world: "world", id: "round@1", relative_path: "pve/round.schem", base_y: 16,
+                })
+                world_edit_flush(mut srv)
+                assert sj_job_result(mut srv, st, "alpha", "host.bake.world.round@1") == .Some("pending")
+                assert srv.world_edits.template_jobs.cache_len() == 0u64
+
+                // The poll that captures the decoded source may send the bake request,
+                // but readiness and installation must wait for a later poll.
+                let spins: u64 = 0u64
+                let saw_capture = false
+                while spins < 4000u64 && !saw_capture && srv.world_edits.template_jobs.cache_len() == 0u64 {
+                    world_edit_flush(mut srv)
+                    srv.tick += 1u64
+                    if swr_has_bake_stage(srv) {
+                        assert srv.world_edits.template_jobs.cache_len() == 0u64
+                        assert sj_job_result(mut srv, st, "alpha", "host.bake.world.round@1") == .Some("pending")
+                        saw_capture = true
+                    }
+                    spins += 1u64
+                }
+                assert saw_capture
+                while spins < 4000u64 && srv.world_edits.template_jobs.cache_len() == 0u64 {
+                    world_edit_flush(mut srv)
+                    srv.tick += 1u64
+                    spins += 1u64
+                }
+                assert spins < 4000u64
+                assert srv.world_edits.template_jobs.cache_len() == 1u64
+                assert sj_job_result(mut srv, st, "alpha", "host.bake.world.round@1") == .Some("ok:1")
+                assert srv.world.get_block(xb_math.BlockPos.new(0, 16, 0)) == 0u32
+
+                world_edit_queue(mut srv, "alpha", .Stamp { world: "world", id: "round@1", x: 0, z: 0, request: 1u64 })
+                world_edit_flush(mut srv)
+                assert sj_job_result(mut srv, st, "alpha", "host.stamp.world.round@1") == .Some("1:ok:1")
+                assert srv.world.get_block(xb_math.BlockPos.new(0, 16, 0)) == 1u32
+
+                template_jobs_detach_pool(mut srv)
+                pool.close()
+                std.tasks.Task.join_ok(move worker)
+                SchematicPool.release(move pool, pkey)
+            }
+        }
+    }
+    std.sync.Shared.release_mutex(move st_lay)
+    std.sync.Shared.release_mutex(move st)
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "template worker pool retains full-queue decode bytes and captured bake input" {
+    let st = std.sync.Shared.new_mutex(sj_mock_state())
+    let st_lay = st.share()
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), SjHotLoader(st_lay) } {
+        let (ok, srv) = sj_setup_server()
+        assert ok
+        assert srv.hot_plugins.load_plugin("alpha", "/mock/alpha.so", 1u64, 0u64).is_ok()
+        let pool = SchematicPool.new()
+        let pkey = pool.attach()
+        assert pkey != 0u64
+        for i in 0u64..SCHEMATIC_JOB_QUEUE_CAP {
+            let (st_send, _) = schematic_pool_try_send(pkey, .Decode(SchematicDecodeJob {
+                job_id: i + 1u64,
+                owner: "alpha",
+                owner_epoch: 1u64,
+                world: "world",
+                dim_code: 0u8,
+                world_key: "minecraft:overworld",
+                id: "seed@1",
+                relative_path: "pve/a.schem",
+                base_y: 20,
+                bake_gen: 1u64,
+                raw_bytes: [1u8],
+            }))
+            assert st_send == .Accepted
+        }
+        template_jobs_attach_pool(mut srv, pkey)
+
+        // Full decode queue retains the bytes already read instead of dropping or rereading.
+        world_edit_queue(mut srv, "alpha", .Bake {
+            world: "world", id: "full@1", relative_path: "pve/a.schem", base_y: 20,
+        })
+        world_edit_flush(mut srv)
+        assert srv.world_edits.template_jobs.bake_queue.len() == 1u64
+        assert srv.world_edits.template_jobs.inflight_bakes() == 0u64
+        assert sj_job_result(mut srv, st, "alpha", "host.bake.world.full@1") == .Some("pending")
+        // Truncate the source; a second full flush must use the retained bytes.
+        let truncated = try std.sys.Fs.write("/sj_plugins/alpha/pve/a.schem", [])
+        assert truncated.is_ok()
+        world_edit_flush(mut srv)
+        assert srv.world_edits.template_jobs.bake_queue.len() == 1u64
+        assert sj_job_result(mut srv, st, "alpha", "host.bake.world.full@1") == .Some("pending")
+
+        // Simulate the decoded result for the active slot while the input queue is still full.
+        let (gen, epoch) = sj_slot_gen_and_epoch(srv, "alpha", "world", "full@1")
+        srv.world_edits.template_jobs.bake_queue = std.VecDeque.new()
+        swr_inject_decoded(
+            mut srv,
+            "alpha",
+            "world",
+            "full@1",
+            "pve/a.schem",
+            20,
+            gen,
+            epoch,
+            700u64,
+            sj_make_source("minecraft:stone"),
+        )
+        world_edit_flush(mut srv)
+        assert srv.world_edits.template_jobs.cache_len() == 0u64
+        assert srv.world_edits.template_jobs.inflight_bakes() == 1u64
+        assert swr_has_bake_stage(srv)
+        assert sj_job_result(mut srv, st, "alpha", "host.bake.world.full@1") == .Some("pending")
+
+        template_jobs_detach_pool(mut srv)
+        pool.close()
+        SchematicPool.release(move pool, pkey)
+    }
+    std.sync.Shared.release_mutex(move st_lay)
+    std.sync.Shared.release_mutex(move st)
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "template no-pool fallback is bounded, deterministic, and idles cleanly" {
+    let st = std.sync.Shared.new_mutex(sj_mock_state())
+    let st_lay = st.share()
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), SjHotLoader(st_lay) } {
+        let (ok, srv) = sj_setup_server()
+        assert ok
+        assert srv.hot_plugins.load_plugin("alpha", "/mock/alpha.so", 1u64, 0u64).is_ok()
+        assert srv.world_edits.template_jobs.is_idle()
+        assert swr_write_v3("/sj_plugins/alpha/pve/nopool.schem", 1i16, 1i16, 1i16)
+
+        world_edit_queue(mut srv, "alpha", .Bake {
+            world: "world", id: "nopool@1", relative_path: "pve/nopool.schem", base_y: 18,
+        })
+        world_edit_flush(mut srv)
+        assert srv.world_edits.template_jobs.cache_len() == 0u64
+        assert srv.world_edits.template_jobs.inflight_bakes() == 0u64
+        assert !srv.world_edits.template_jobs.is_idle()
+        assert sj_job_result(mut srv, st, "alpha", "host.bake.world.nopool@1") == .Some("pending")
+
+        world_edit_flush(mut srv)
+        assert srv.world_edits.template_jobs.cache_len() == 1u64
+        assert sj_job_result(mut srv, st, "alpha", "host.bake.world.nopool@1") == .Some("ok:1")
+
+        assert srv.hot_plugins.unload_plugin("alpha", 2u64, 0u64).is_ok()
+        world_edit_reset_owner(mut srv, "alpha")
+        assert srv.world_edits.template_jobs.is_idle()
+        template_jobs_poll(mut srv)
+    }
+    std.sync.Shared.release_mutex(move st_lay)
+    std.sync.Shared.release_mutex(move st)
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "template worker stale completion after owner unload is dropped" {
+    let st = std.sync.Shared.new_mutex(sj_mock_state())
+    let st_lay = st.share()
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), SjHotLoader(st_lay) } {
+        let (ok, srv) = sj_setup_server()
+        assert ok
+        assert srv.hot_plugins.load_plugin("alpha", "/mock/alpha.so", 1u64, 0u64).is_ok()
+        assert srv.hot_plugins.load_plugin("beta", "/mock/beta.so", 1u64, 0u64).is_ok()
+        assert swr_write_v3("/sj_plugins/alpha/pve/unload.schem", 1i16, 1i16, 1i16)
+        assert swr_write_v3("/sj_plugins/beta/pve/unload.schem", 1i16, 1i16, 1i16)
+        provide { std.tasks.PoolTasks } {
+            scope {
+                let pool = SchematicPool.new()
+                let pkey = pool.attach()
+                assert pkey != 0u64
+                let worker = fork { pool.run() }
+                template_jobs_attach_pool(mut srv, pkey)
+                world_edit_queue(mut srv, "alpha", .Bake {
+                    world: "world", id: "gone@1", relative_path: "pve/unload.schem", base_y: 20,
+                })
+                world_edit_queue(mut srv, "beta", .Bake {
+                    world: "world", id: "keep@1", relative_path: "pve/unload.schem", base_y: 20,
+                })
+                world_edit_flush(mut srv)
+                assert sj_job_result(mut srv, st, "alpha", "host.bake.world.gone@1") == .Some("pending")
+                assert sj_job_result(mut srv, st, "beta", "host.bake.world.keep@1") == .Some("pending")
+
+                assert srv.hot_plugins.unload_plugin("alpha", 2u64, 0u64).is_ok()
+                world_edit_reset_owner(mut srv, "alpha")
+                let stale_base = srv.world_edits.template_jobs.stale_dropped
+
+                let spins: u64 = 0u64
+                while spins < 4000u64
+                    && !(srv.world_edits.template_jobs.cache_len() > 0u64
+                        && srv.world_edits.template_jobs.stale_dropped > stale_base)
+                {
+                    world_edit_flush(mut srv)
+                    srv.tick += 1u64
+                    spins += 1u64
+                }
+                assert spins < 4000u64
+                assert srv.world_edits.template_jobs.stale_dropped > stale_base
+                assert sj_job_result(mut srv, st, "alpha", "host.bake.world.gone@1") != .Some("ok:1")
+                assert sj_job_result(mut srv, st, "beta", "host.bake.world.keep@1") == .Some("ok:1")
+
+                template_jobs_detach_pool(mut srv)
+                pool.close()
+                std.tasks.Task.join_ok(move worker)
+                SchematicPool.release(move pool, pkey)
+            }
+        }
+    }
+    std.sync.Shared.release_mutex(move st_lay)
+    std.sync.Shared.release_mutex(move st)
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "template worker pool makes progress on a heavy bake beside player edits" {
+    let st = std.sync.Shared.new_mutex(sj_mock_state())
+    let st_lay = st.share()
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), SjHotLoader(st_lay) } {
+        let (ok, srv) = sj_setup_server()
+        assert ok
+        assert srv.hot_plugins.load_plugin("alpha", "/mock/alpha.so", 1u64, 0u64).is_ok()
+        assert swr_write_v3("/sj_plugins/alpha/pve/heavy.schem", 24i16, 24i16, 24i16)
+        provide { std.tasks.PoolTasks } {
+            scope {
+                let pool = SchematicPool.new()
+                let pkey = pool.attach()
+                assert pkey != 0u64
+                let worker = fork { pool.run() }
+                template_jobs_attach_pool(mut srv, pkey)
+                world_edit_queue(mut srv, "alpha", .Bake {
+                    world: "world", id: "heavy@1", relative_path: "pve/heavy.schem", base_y: 64,
+                })
+                let spins: u64 = 0u64
+                let player_work: u64 = 0u64
+                while spins < 50000u64 && srv.world_edits.template_jobs.cache_len() == 0u64 {
+                    world_edit_flush(mut srv)
+                    world_edit_queue(mut srv, "alpha", .Fill {
+                        world: "world", x1: 2, y1: 10, z1: 2, x2: 2, y2: 10, z2: 2, block: "minecraft:stone",
+                    })
+                    world_edit_flush(mut srv)
+                    if srv.world.get_block(xb_math.BlockPos.new(2, 10, 2)) == 1u32 {
+                        player_work += 1u64
+                    }
+                    srv.tick += 1u64
+                    spins += 1u64
+                }
+                assert spins < 50000u64
+                assert srv.world_edits.template_jobs.cache_len() == 1u64
+                assert player_work > 0u64
+                assert sj_job_result(mut srv, st, "alpha", "host.bake.world.heavy@1") == .Some("ok:4")
+                assert sj_job_result(mut srv, st, "alpha", "host.edit.world").unwrap_or("").starts_with("ok:")
+
+                template_jobs_detach_pool(mut srv)
+                pool.close()
+                std.tasks.Task.join_ok(move worker)
+                SchematicPool.release(move pool, pkey)
+            }
+        }
+    }
+    std.sync.Shared.release_mutex(move st_lay)
+    std.sync.Shared.release_mutex(move st)
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}

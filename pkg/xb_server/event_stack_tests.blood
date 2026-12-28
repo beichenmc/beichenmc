@@ -1,0 +1,195 @@
+/// Regression tests for C-SDK-015 use-air hand/stack wiring and
+/// B-ITEM-COMPONENTS/STEW authoritative craft/consume metadata and veto resync.
+namespace xb_server
+
+priv fn ivb_test_item_rec(id: u32, name: str, max_stack: u8) -> xb_data.ItemRecord {
+    xb_data.ItemRecord {
+        id,
+        name: xb_api.own_str(name),
+        max_stack_size: max_stack,
+        block_id: .None,
+        components: "",
+    }
+}
+
+priv fn ivb_test_attach_items(mut srv: ServerState) {
+    let items: Vec<xb_data.ItemRecord> = [
+        ivb_test_item_rec(0u32, "minecraft:air", 64u8),
+        ivb_test_item_rec(1u32, "minecraft:stone", 64u8),
+        ivb_test_item_rec(2u32, "minecraft:apple", 64u8),
+        ivb_test_item_rec(3u32, "minecraft:suspicious_stew", 1u8),
+    ]
+    let by_name: Map<str, u32> = Map.new()
+    for i in 0u64..items.len() {
+        by_name.insert(xb_api.own_str(items[i].name), items[i].id)
+    }
+    srv.item_registry = .Some(xb_data.ItemRegistry { items, by_name })
+}
+
+test "ivb hand code and use-air channel encode hand controls" {
+    assert ivb_hand_code(0) == 0i32
+    assert ivb_hand_code(1) == 1i32
+    assert ivb_hand_code(2) == -1i32
+    assert ivb_hand_code(-3) == -1i32
+
+    assert ivb_use_air_channel("minecraft:apple") == "right:minecraft:apple"
+    assert ivb_use_air_channel("") == "right_air"
+}
+
+test "ivb actor hand meta resolves custom, vanilla stew, empty, and invalid hands" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let lay = hub.share()
+    provide { xb_plugins.HotLoader.Noop, xb_net.NetTransport.Loopback(lay) } {
+        let (ok, srv) = ip_test_server()
+        assert ok
+        ivb_test_attach_items(mut srv)
+        let player = ip_test_attach_player(mut srv, hub, "127.0.0.1:44101", "StackTester", 11)
+
+        let def = xb_api.CustomItemDef.new("example:berry_stew", "minecraft:suspicious_stew", "Berry Stew")
+        def.rarity = "rare"
+        def.always_edible = true
+        def.consumable_nutrition = 6i32
+        def.consumable_saturation = 7.2f32
+        def.stew_effects.push(xb_api.CustomStewEffect.new("minecraft:regeneration", 160i32))
+        assert mod_apply_action(mut srv, .ModRegisterItem { def: move def })
+
+        if srv.sessions.remove(player.raw) is .Some(s) {
+            s.inventory.selected = 2u8
+            srv.sessions.insert(player.raw, move s)
+        }
+        mod_give_custom_item(mut srv, player.raw, "example:berry_stew", 1u8)
+
+        // Put a vanilla suspicious stew with regeneration in offhand.
+        let .Some(stew_id) = resolve_item_id(srv, "minecraft:suspicious_stew") else {
+            assert false
+            return
+        }
+        let vanilla_stew = xb_menu.ItemStack.new(stew_id, 1u8, 1u8)
+        let eff = xb_nbt.NbtCompound.new()
+        eff.put_str("id", "minecraft:night_vision")
+        eff.put_int("duration", 100i32)
+        let eff_list = xb_nbt.NbtList.with_capacity(1u64)
+        eff_list.push(.Compound(move eff))
+        vanilla_stew.components.put_list("minecraft:suspicious_stew_effects", move eff_list)
+        if srv.sessions.remove(player.raw) is .Some(s) {
+            s.inventory.slots[xb_menu.SLOT_OFFHAND] = move vanilla_stew
+            srv.sessions.insert(player.raw, move s)
+        }
+
+        // Main hand: registered custom stew materialized by mod_bridge + food_materialization.
+        let main_actor = xb_plugins.HotActorMeta.basic(player.raw, "StackTester")
+        ivb_apply_actor_hand_meta(srv, mut main_actor, player.raw, 0)
+        assert main_actor.event_hand == 0i32
+        assert main_actor.held_custom_id == "example:berry_stew"
+        assert main_actor.event_stack.starts_with("minecraft:suspicious_stew|1|")
+        assert main_actor.event_stack.len() > "minecraft:suspicious_stew|1|".len()
+
+        // Verify the actual materialized stack components directly (no pre-veto overlay).
+        let .Some(auth_main) = ivb_authoritative_hand_stack(srv, player.raw, 0) else {
+            assert false
+            return
+        }
+        assert auth_main.components.get_str("minecraft:rarity") == .Some("rare")
+        assert auth_main.components.get_list("minecraft:suspicious_stew_effects").is_some()
+        match auth_main.components.get_view("minecraft:food") {
+            .Some(.Compound(fc)) => assert fc.get_bool("can_always_eat") == .Some(true),
+            _ => assert false,
+        }
+        let .Some(direct_enc) = plugin_stack_encode(srv, auth_main) else {
+            assert false
+            return
+        }
+        assert main_actor.event_stack == direct_enc
+
+        // Off hand: vanilla suspicious stew preserves component NBT with empty held_custom_id.
+        let off_actor = xb_plugins.HotActorMeta.basic(player.raw, "StackTester")
+        ivb_apply_actor_hand_meta(srv, mut off_actor, player.raw, 1)
+        assert off_actor.event_hand == 1i32
+        assert off_actor.held_custom_id.is_empty()
+        assert off_actor.event_stack.starts_with("minecraft:suspicious_stew|1|")
+        assert off_actor.event_stack.len() > "minecraft:suspicious_stew|1|".len()
+
+        // Empty slot: empty event_stack, empty held_custom_id, valid event_hand.
+        if srv.sessions.remove(player.raw) is .Some(s) {
+            s.inventory.selected = 5u8
+            srv.sessions.insert(player.raw, move s)
+        }
+        let empty_actor = xb_plugins.HotActorMeta.basic(player.raw, "StackTester")
+        ivb_apply_actor_hand_meta(srv, mut empty_actor, player.raw, 0)
+        assert empty_actor.event_hand == 0i32
+        assert empty_actor.event_stack.is_empty()
+        assert empty_actor.held_custom_id.is_empty()
+
+        // Invalid hand: event_hand = -1, empty stack and custom id.
+        let bad_actor = xb_plugins.HotActorMeta.basic(player.raw, "StackTester")
+        ivb_apply_actor_hand_meta(srv, mut bad_actor, player.raw, 2)
+        assert bad_actor.event_hand == -1i32
+        assert bad_actor.event_stack.is_empty()
+        assert bad_actor.held_custom_id.is_empty()
+
+        // Empty explicit stack clears prior values on actor.
+        ivb_apply_actor_stack_meta(srv, mut main_actor, xb_menu.ItemStack.empty(), -1i32)
+        assert main_actor.event_hand == -1i32
+        assert main_actor.event_stack.is_empty()
+        assert main_actor.held_custom_id.is_empty()
+    }
+    std.sync.Shared.release_mutex(move lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "ivb veto resync clears consume state and sends container updates" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let lay = hub.share()
+    provide { xb_plugins.HotLoader.Noop, xb_net.NetTransport.Loopback(lay) } {
+        let (ok, srv) = ip_test_server()
+        assert ok
+        ivb_test_attach_items(mut srv)
+        let player = ip_test_attach_player(mut srv, hub, "127.0.0.1:44102", "VetoTester", 12)
+        let .Some(apple_id) = resolve_item_id(srv, "minecraft:apple") else {
+            assert false
+            return
+        }
+        if srv.sessions.remove(player.raw) is .Some(s) {
+            s.inventory.selected = 0u8
+            s.inventory.slots[xb_menu.SLOT_HOTBAR_START] = xb_menu.ItemStack.new(apple_id, 3u8, 64u8)
+            s.is_using_item = true
+            s.shield_blocking = true
+            s.use_item_ticks_remaining = 1
+            s.use_item_elapsed = 31
+            srv.sessions.insert(player.raw, move s)
+        }
+
+        // Drain setup frames so we assert resync emits real packets.
+        loop {
+            if xb_net.client_recv_frame(hub, player).is_none() { break }
+        }
+        ivb_resync_consume_after_veto(mut srv, player.raw, xb_menu.SLOT_HOTBAR_START)
+        let consume_pkts: u64 = 0u64
+        loop {
+            if xb_net.client_recv_frame(hub, player).is_none() { break }
+            consume_pkts += 1u64
+        }
+        assert consume_pkts > 0u64
+        match srv.sessions.get_view(player.raw) {
+            .Some(sv) => {
+                assert !sv.is_using_item
+                assert !sv.shield_blocking
+                assert sv.use_item_ticks_remaining == 0
+                assert sv.use_item_elapsed == 0
+                assert sv.inventory.slots[xb_menu.SLOT_HOTBAR_START].count == 3u8
+            },
+            .None => assert false,
+        }
+
+        ivb_resync_craft_after_veto(mut srv, player.raw, 0i32)
+        let craft_pkts: u64 = 0u64
+        loop {
+            if xb_net.client_recv_frame(hub, player).is_none() { break }
+            craft_pkts += 1u64
+        }
+        assert craft_pkts >= 2u64
+        assert srv.sessions.get_view(player.raw).is_some()
+    }
+    std.sync.Shared.release_mutex(move lay)
+    std.sync.Shared.release_mutex(move hub)
+}

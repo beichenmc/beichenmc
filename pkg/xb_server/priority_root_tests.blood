@@ -1,0 +1,247 @@
+/// Targeted regression tests for `D5-ROOTS-01` and `D5-HIDE-01`:
+/// host schema alias compilation, permission pruning, `help`/`me` ordinary
+/// hiding parity with Rust `cmdhide`, decoy `/pl` `/plugins` `/ver` `/version`
+/// routing for both ordinary and op players, `invsee` + alias pruning with
+/// preserved A7 denied messages and zero unauthorized writes, and spectator
+/// left-click permission gating.
+namespace xb_server
+
+priv const PRT_INVWATCH_DENIED: str = "[InvWatch] Denied access! You are not allowed to do this."
+
+priv const PRT_SCHEMA: str = """
+{
+    "commands": {
+        "pl": { "op": 0 },
+        "plugins": { "op": 0 },
+        "bukkit:pl": { "op": 0 },
+        "bukkit:plugins": { "op": 0 },
+        "ver": { "op": 0, "replaces-builtin": true },
+        "version": { "op": 0, "replaces-builtin": true },
+        "bukkit:ver": { "op": 0, "replaces-builtin": true },
+        "bukkit:version": { "op": 0, "replaces-builtin": true },
+        "invsee": {
+            "op": 2,
+            "denied": "[InvWatch] Denied access! You are not allowed to do this.",
+            "aliases": ["inv", "isee"],
+            "args": [{ "name": "player", "type": "player", "optional": true }]
+        }
+    }
+}
+"""
+
+priv fn prt_mock_dispatch(fn_ptr: u64, ctx_handle: u64) -> i32 {
+    std.hot.with_box_mut<xb_api.HotPluginContext, i32>(ctx_handle) { mut ctx =>
+        if fn_ptr == 211u64 {
+            if ctx.event_kind == xb_api.HOT_EVENT_LOAD || ctx.event_kind == xb_api.HOT_EVENT_RELOAD {
+                ctx.register_command_schema(PRT_SCHEMA)
+                return xb_api.HOT_RET_ALLOW
+            }
+            if ctx.event_kind == xb_api.HOT_EVENT_COMMAND {
+                let raw = ctx.text_arg.trim()
+                let cmd = if raw.starts_with("/") { raw[1u64..raw.len()].trim() } else { raw }
+                let root = cpr_root_word(cmd)
+                if root == "pl" || root == "plugins" || root == "bukkit:pl" || root == "bukkit:plugins"
+                    || root == "ver" || root == "version" || root == "bukkit:ver" || root == "bukkit:version" {
+                    ctx.handled_command = true
+                    ctx.cancel_event = true
+                    ctx.reply_text = xb_api.own_str("Plugins (0):")
+                    return xb_api.HOT_RET_CANCEL
+                }
+                if root == "invsee" || root == "inv" || root == "isee" {
+                    ctx.flags.insert(xb_api.own_str("inv_executed"), true)
+                    ctx.kv.insert(xb_api.own_str("last_viewer"), xb_api.own_str(ctx.actor_name))
+                    ctx.handled_command = true
+                    ctx.reply_text = xb_api.own_str("[InvWatch] ok")
+                    return xb_api.HOT_RET_ALLOW
+                }
+            }
+        }
+        xb_api.HOT_RET_ALLOW
+    }
+}
+
+layer HotLoader.PrtMock: xb_plugins.HotLoader {
+    fn open(path: str) -> u64 {
+        if path == "sim://prt.so" { 211u64 } else { 0u64 }
+    }
+    fn abi_version(lib: u64) -> u32 {
+        if lib == 211u64 { xb_api.HOT_ABI_VERSION } else { 0u32 }
+    }
+    fn resolve_on_event(lib: u64) -> u64 { lib }
+    fn invoke_on_event(fn_ptr: u64, ctx_handle: u64) -> i32 { prt_mock_dispatch(fn_ptr, ctx_handle) }
+    fn invoke_unguarded(fn_ptr: u64, ctx_handle: u64) -> i32 { prt_mock_dispatch(fn_ptr, ctx_handle) }
+    fn close(_lib: u64) -> i32 { 0i32 }
+    fn last_error() -> str { "" }
+}
+
+test "D5-ROOTS-01 schema aliases inherit permission pruning, hidden-root redirects, and A7 denial" {
+    let srv = cpr_test_server("/case-prt-aliases")
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), HotLoader.PrtMock } {
+        let _ = srv.hot_plugins.load_plugin("prt", "sim://prt.so", 1u64, 0u64)
+        let _ = perm_sync_command_registry(mut srv)
+        let (alice, _) = cpr_test_attach(mut srv, hub, "127.0.0.1:47061", "Alice", 701, 0u8)
+        let (admin, admin_id) = cpr_test_attach(mut srv, hub, "127.0.0.1:47062", "Admin", 702, 4u8)
+        let _ = access_op_add(mut srv, admin_id.to_dashed_str(), "Admin", 4u8)
+
+        let empty_perms: Map<str, bool> = Map.new()
+
+        // Ordinary viewer cannot see invsee or its compiled aliases.
+        let tree_ord = test_make_builtin_tree()
+        append_hot_command_nodes_from_registry(
+            mut tree_ord, srv.hot_command_registry, 0u8, "Alice", "", empty_perms, [],
+        )
+        assert test_wire_child_idx(tree_ord, tree_ord.root_index, "invsee", xb_proto.CmdNodeKind.Literal).is_none()
+        assert test_wire_child_idx(tree_ord, tree_ord.root_index, "inv", xb_proto.CmdNodeKind.Literal).is_none()
+        assert test_wire_child_idx(tree_ord, tree_ord.root_index, "isee", xb_proto.CmdNodeKind.Literal).is_none()
+
+        // Op viewer sees invsee plus redirect aliases pointing at invsee.
+        let tree_op = test_make_builtin_tree()
+        append_hot_command_nodes_from_registry(
+            mut tree_op, srv.hot_command_registry, 4u8, "Admin", "", empty_perms, [],
+        )
+        let .Some(invsee_i) = test_wire_child_idx(tree_op, tree_op.root_index, "invsee", xb_proto.CmdNodeKind.Literal) else { assert false; return }
+        let .Some(inv_i) = test_wire_child_idx(tree_op, tree_op.root_index, "inv", xb_proto.CmdNodeKind.Literal) else { assert false; return }
+        let .Some(isee_i) = test_wire_child_idx(tree_op, tree_op.root_index, "isee", xb_proto.CmdNodeKind.Literal) else { assert false; return }
+        assert tree_op.entries[inv_i.to_u64()].redirect == invsee_i
+        assert tree_op.entries[isee_i.to_u64()].redirect == invsee_i
+
+        // Hiding canonical `invsee` prunes its aliases from the wire tree and blocks `/inv ` completion.
+        let tree_hidden = test_make_builtin_tree()
+        append_hot_command_nodes_from_registry(
+            mut tree_hidden, srv.hot_command_registry, 4u8, "Admin", "", empty_perms, ["invsee"],
+        )
+        assert test_wire_child_idx(tree_hidden, tree_hidden.root_index, "invsee", xb_proto.CmdNodeKind.Literal).is_none()
+        assert test_wire_child_idx(tree_hidden, tree_hidden.root_index, "inv", xb_proto.CmdNodeKind.Literal).is_none()
+        assert test_wire_child_idx(tree_hidden, tree_hidden.root_index, "isee", xb_proto.CmdNodeKind.Literal).is_none()
+
+        assert command_viewer_set_hidden(mut srv, admin.raw, ["invsee"], true)
+        let admin_viewer = command_viewer_for(srv, admin, 4u8)
+        assert command_viewer_input_blocked(srv.hot_command_registry, "/inv ", admin_viewer, empty_perms)
+        assert command_viewer_input_blocked(srv.hot_command_registry, "/isee ", admin_viewer, empty_perms)
+
+        // Ordinary dispatch of canonical root and aliases preserves A7 denied message with zero writes.
+        assert hot_player_command_route(mut srv, alice, "invsee Admin") == .Rejected
+        assert hot_player_command_route(mut srv, alice, "/inv Admin") == .Rejected
+        assert hot_player_command_route(mut srv, alice, "isee Admin") == .Rejected
+        let msgs = ch_test_drain_syschat(hub, alice)
+        assert msgs.len() == 3u64
+        assert msgs[0].text == PRT_INVWATCH_DENIED
+        assert msgs[1].text == PRT_INVWATCH_DENIED
+        assert msgs[2].text == PRT_INVWATCH_DENIED
+
+        let executed = false
+        let wrote_viewer = false
+        for i in 0u64..srv.hot_plugins.entries.len() {
+            if srv.hot_plugins.entries[i].name == "prt" {
+                executed = std.hot.with_box<xb_api.HotPluginContext, bool>(srv.hot_plugins.entries[i].ctx_handle) { ctx =>
+                    ctx.flags.lookup("inv_executed") is .Some(true)
+                }
+                wrote_viewer = std.hot.with_box<xb_api.HotPluginContext, bool>(srv.hot_plugins.entries[i].ctx_handle) { ctx =>
+                    ctx.kv.contains("last_viewer")
+                }
+                break
+            }
+        }
+        assert !executed
+        assert !wrote_viewer
+
+        // Op dispatch remains authorized.
+        assert hot_player_command_route(mut srv, admin, "invsee Alice") == .Plugins
+        assert hot_player_command_route(mut srv, admin, "inv Alice") == .Plugins
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "D5-HIDE-01 decoys /pl /plugins /ver /version route to plugin and hide help/me for ordinary viewer" {
+    let srv = cpr_test_server("/case-prt-hide")
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), HotLoader.PrtMock } {
+        let _ = srv.hot_plugins.load_plugin("prt", "sim://prt.so", 1u64, 0u64)
+        let _ = perm_sync_command_registry(mut srv)
+        let (alice, _) = cpr_test_attach(mut srv, hub, "127.0.0.1:47063", "Alice", 703, 0u8)
+        let (admin, admin_id) = cpr_test_attach(mut srv, hub, "127.0.0.1:47064", "Admin", 704, 4u8)
+        let _ = access_op_add(mut srv, admin_id.to_dashed_str(), "Admin", 4u8)
+
+        // Full-root `replaces-builtin: true` decoys route to plugins for BOTH ordinary and op players.
+        assert hot_player_command_route(mut srv, alice, "pl") == .Plugins
+        assert hot_player_command_route(mut srv, alice, "plugins") == .Plugins
+        assert hot_player_command_route(mut srv, alice, "ver") == .Plugins
+        assert hot_player_command_route(mut srv, alice, "version") == .Plugins
+        assert hot_player_command_route(mut srv, admin, "ver") == .Plugins
+        assert hot_player_command_route(mut srv, admin, "version") == .Plugins
+
+        dispatch_player_command(mut srv, alice, "pl")
+        dispatch_player_command(mut srv, alice, "plugins")
+        dispatch_player_command(mut srv, alice, "ver")
+        dispatch_player_command(mut srv, alice, "version")
+        let decoy_msgs = ch_test_drain_syschat(hub, alice)
+        assert decoy_msgs.len() == 4u64
+        for i in 0u64..4u64 {
+            assert decoy_msgs[i].text == "Plugins (0):"
+        }
+
+        // Core without hidden paths matches Rust OP=0 for help/me.
+        let empty_perms: Map<str, bool> = Map.new()
+        let base_ord = cwt_effective_wire_tree(srv, 0u8)
+        assert test_wire_child_idx(base_ord, base_ord.root_index, "help", xb_proto.CmdNodeKind.Literal).is_some()
+        assert test_wire_child_idx(base_ord, base_ord.root_index, "me", xb_proto.CmdNodeKind.Literal).is_some()
+
+        // Hiding help/me/version for ordinary viewer prunes help, me, and ver/bukkit:ver/bukkit:version aliases.
+        assert command_viewer_set_hidden(mut srv, alice.raw, ["help", "me", "version"], true)
+        let alice_viewer = command_viewer_for(srv, alice, 0u8)
+        let filtered_ord = cv_resolved_tree(srv, alice_viewer, empty_perms)
+        assert test_wire_child_idx(filtered_ord, filtered_ord.root_index, "help", xb_proto.CmdNodeKind.Literal).is_none()
+        assert test_wire_child_idx(filtered_ord, filtered_ord.root_index, "me", xb_proto.CmdNodeKind.Literal).is_none()
+        assert test_wire_child_idx(filtered_ord, filtered_ord.root_index, "version", xb_proto.CmdNodeKind.Literal).is_none()
+        assert test_wire_child_idx(filtered_ord, filtered_ord.root_index, "ver", xb_proto.CmdNodeKind.Literal).is_none()
+        assert test_wire_child_idx(filtered_ord, filtered_ord.root_index, "bukkit:ver", xb_proto.CmdNodeKind.Literal).is_none()
+        assert test_wire_child_idx(filtered_ord, filtered_ord.root_index, "bukkit:version", xb_proto.CmdNodeKind.Literal).is_none()
+        assert command_viewer_input_blocked(srv.hot_command_registry, "/ver ", alice_viewer, empty_perms)
+        assert command_viewer_input_blocked(srv.hot_command_registry, "/help ", alice_viewer, empty_perms)
+
+        // Op viewer retains help, me, version, and aliases (no op view break).
+        let admin_viewer = command_viewer_for(srv, admin, 4u8)
+        let op_tree = cv_resolved_tree(srv, admin_viewer, empty_perms)
+        assert test_wire_child_idx(op_tree, op_tree.root_index, "help", xb_proto.CmdNodeKind.Literal).is_some()
+        assert test_wire_child_idx(op_tree, op_tree.root_index, "me", xb_proto.CmdNodeKind.Literal).is_some()
+        assert test_wire_child_idx(op_tree, op_tree.root_index, "version", xb_proto.CmdNodeKind.Literal).is_some()
+        assert test_wire_child_idx(op_tree, op_tree.root_index, "ver", xb_proto.CmdNodeKind.Literal).is_some()
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "D5-ROOTS-01 unauthorized spectator left-click skips protected /inv handler and writes nothing" {
+    let srv = cpr_test_server("/case-prt-spec")
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), HotLoader.PrtMock } {
+        let _ = srv.hot_plugins.load_plugin("prt", "sim://prt.so", 1u64, 0u64)
+        let _ = perm_sync_command_registry(mut srv)
+        let (spec, _) = cpr_test_attach(mut srv, hub, "127.0.0.1:47065", "Spec", 705, 0u8)
+        let (_, _) = cpr_test_attach(mut srv, hub, "127.0.0.1:47066", "Peer", 706, 0u8)
+        if srv.sessions.remove(spec.raw) is .Some(ss) {
+            ss.vitals.gamemode = .Spectator
+            srv.sessions.insert(spec.raw, move ss)
+        }
+        assert !spectator_try_open_player_inv(mut srv, spec, "Peer")
+        let executed = false
+        for i in 0u64..srv.hot_plugins.entries.len() {
+            if srv.hot_plugins.entries[i].name == "prt" {
+                executed = std.hot.with_box<xb_api.HotPluginContext, bool>(srv.hot_plugins.entries[i].ctx_handle) { ctx =>
+                    ctx.flags.lookup("inv_executed") is .Some(true)
+                }
+                break
+            }
+        }
+        assert !executed
+        let stray = ch_test_drain_syschat(hub, spec)
+        assert stray.is_empty()
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}

@@ -1458,6 +1458,15 @@ priv fn sf_item_is_ranged_weapon(name: str) -> bool {
 /// Updates one equipment slot (and optional drop chance; negative keeps the
 /// existing chance) and refreshes the derived combat stats.
 pub fn s8_set_mob_equipment_slot(mut srv: ServerState, eid: u32, slot: str, item_name: str, drop_chance: f32) {
+    let .Some(st) = new_item_stack_by_name(srv, item_name, 1u8) else { return }
+    let _ = s8_set_mob_equipment_stack(mut srv, eid, slot, st, drop_chance)
+}
+
+/// Persist the stack, not just its item name. A command changes neither
+/// the slot's drop chance nor the presence of the drop-chances tag.
+priv fn s8_set_mob_equipment_stack(
+    mut srv: ServerState, eid: u32, slot: str, st: xb_menu.ItemStack, drop_chance: f32,
+) -> bool {
     let extra = match srv.stage8.mob_nbt_extra.remove(eid) {
         .Some(c) => c,
         .None => xb_nbt.NbtCompound.new(),
@@ -1466,29 +1475,53 @@ pub fn s8_set_mob_equipment_slot(mut srv: ServerState, eid: u32, slot: str, item
         .Some(c) => c,
         .None => xb_nbt.NbtCompound.new(),
     }
-    let dc = match extra.get_compound("drop_chances") {
-        .Some(c) => c,
-        .None => xb_nbt.NbtCompound.new(),
-    }
-    if !item_name.is_empty() {
-        if new_item_stack_by_name(srv, item_name, 1u8) is .Some(st) {
-            let c = s7_item_stack_compound(srv, st)
-            eq.put_compound(slot.clone(), move c)
-        }
+    let changed = false
+    if xb_menu.is_empty(st) {
+        changed = eq.remove(slot).is_some()
+    } else {
+        let item = s7_item_stack_compound(srv, st)
+        changed = if eq.get_compound(slot) is .Some(prev) {
+            !xb_nbt.compounds_equal_unordered(prev, item)
+        } else { true }
+        if changed { eq.put_compound(slot.clone(), move item) }
     }
     if drop_chance >= 0.0f32 {
+        let dc = extra.get_compound("drop_chances") ?? xb_nbt.NbtCompound.new()
         sf_set_chance(mut dc, slot, drop_chance)
+        extra.put_compound("drop_chances", move dc)
     }
-    extra.put_compound("equipment", move eq)
-    extra.put_compound("drop_chances", move dc)
-    srv.stage8.mob_nbt_extra.insert(eid, move extra)
-    s8_refresh_mob_equipment_stats(mut srv, eid)
+    if changed {
+        if eq.is_empty() {
+            let _ = extra.remove("equipment")
+        } else {
+            extra.put_compound("equipment", move eq)
+        }
+    }
+    if !extra.is_empty() { srv.stage8.mob_nbt_extra.insert(eid, move extra) }
+    if changed { s8_refresh_mob_equipment_stats(mut srv, eid) }
+    changed
 }
 
 /// Recomputes the MobWorld combat side-maps from the mob's live `equipment`
 /// NBT. Called after finalize, summon NBT, load, and equipment wear.
 pub fn s8_refresh_mob_equipment_stats(mut srv: ServerState, eid: u32) {
     let .Some(kind) = srv.stage8.mobs.kind_of(eid) else { return }
+    // Summon, full /data replacement and disk load all refresh from the merged NBT.
+    if kind != .Boat && kind != .Minecart {
+        let table = ""
+        let seed = 0i64
+        if srv.stage8.mob_nbt_extra.get_view(eid) is .Some(nbt) {
+            if nbt.get_str("DeathLootTable") is .Some(name) {
+                table = xb_loot.normalize_id(name)
+            }
+            seed = nbt.get_long("DeathLootTableSeed") ?? 0i64
+        }
+        if !table.is_empty() || seed != 0i64 {
+            srv.stage8.mobs.death_loot.insert(eid, (table, seed))
+        } else {
+            let _ = srv.stage8.mobs.death_loot.remove(eid)
+        }
+    }
     let armor = 0.0f32
     let toughness = 0.0f32
     let attack = 0.0f32
@@ -1509,7 +1542,7 @@ pub fn s8_refresh_mob_equipment_stats(mut srv: ServerState, eid: u32) {
             main_name = sf_item_name(srv, eq, "mainhand")
             attack = sf_weapon_attack_bonus(main_name)
             if eq.get_compound("mainhand") is .Some(ic) {
-                let mst = s7_nbt_item_stack(srv, ic)
+                let mst = sf_equipment_stack(srv, ic)
                 if !xb_menu.is_empty(mst) {
                     spear_ticks = spear_attack_ticks(srv, mst)
                 }
@@ -1654,6 +1687,14 @@ priv fn sf_push_villager_data(mut b: xb_proto.EntityDataBuilder, idx: u8, type_i
     b.w.write_varint(level)
 }
 
+// The variant lives in NBT, but the job and level can change after loading.
+priv fn sf_push_live_villager_data(srv: ServerState, mut b: xb_proto.EntityDataBuilder, eid: u32) {
+    let type_id = sf_villager_type_protocol_id(tr_villager_variant(srv, eid))
+    let .Some(vd) = srv.stage8.mobs.villagers.get_view(eid) else { return }
+    let prof_id = sf_villager_profession_protocol_id(s7_villager_profession_name(vd.profession))
+    sf_push_villager_data(mut b, 19u8, type_id, prof_id, vd.level.to_i32())
+}
+
 pub fn s8_push_mob_species_metadata(srv: ServerState, mut b: xb_proto.EntityDataBuilder, eid: u32, kind: xb_mobs.MobKind, age_ticks: i32) {
     let is_baby = age_ticks < 0i32
     let extra = match srv.stage8.mob_nbt_extra.get_cloned(eid) {
@@ -1687,6 +1728,7 @@ pub fn s8_push_mob_species_metadata(srv: ServerState, mut b: xb_proto.EntityData
             b.push_bool(3u8, true)
         }
     }
+    if !s8_has_living_wire_data(kind) { return }
     b.push_byte(15u8, mob_flags)
     match kind {
         .Zombie | .Husk | .Drowned | .Frostbite => {
@@ -1992,16 +2034,7 @@ pub fn s8_push_mob_species_metadata(srv: ServerState, mut b: xb_proto.EntityData
             b.push_bool(16u8, is_baby)
             b.push_bool(17u8, false)
             b.push_varint(18u8, 0i32)
-            let vtype = extra.get_compound("VillagerData")
-            let type_id = 2i32
-            let prof_id = 0i32
-            let lvl = 1i32
-            if vtype is .Some(vc) {
-                type_id = sf_villager_type_protocol_id(vc.get_str("type") ?? "minecraft:plains")
-                prof_id = sf_villager_profession_protocol_id(vc.get_str("profession") ?? "minecraft:none")
-                lvl = vc.get_int("level") ?? 1i32
-            }
-            sf_push_villager_data(mut b, 19u8, type_id, prof_id, lvl)
+            sf_push_live_villager_data(srv, mut b, eid)
             b.push_bool(20u8, extra.get_bool("VillagerDataFinalized") ?? false)
         },
         .WanderingTrader => {
@@ -2051,7 +2084,9 @@ pub fn s8_push_mob_species_metadata(srv: ServerState, mut b: xb_proto.EntityData
             b.push_varint(19u8, 0i32)
         },
         .EnderDragon => {
-            b.push_varint(16u8, 0i32)
+            let phase = srv.stage8.mobs.dragon_phase.lookup(eid) ?? 0u8
+            let wire_phase = if phase <= 10u8 { phase.to_i32() } else { 0i32 }
+            b.push_varint(16u8, wire_phase)
         },
         .Warden => {
             b.push_varint(16u8, 0i32)
@@ -2221,6 +2256,7 @@ pub fn s8_spawn_mob_loot_drops(
     player_kill_hint: bool,
     looting_hint: u8,
 ) -> u64 needs { xb_net.NetTransport } {
+    if !srv.stage7.gamerules.do_mob_loot { return 0u64 }
     let ueid = eid.cast_unsigned()
     let player_kill = player_kill_hint
     let looting = looting_hint
@@ -2238,12 +2274,23 @@ pub fn s8_spawn_mob_loot_drops(
     } else {
         0u8
     }
-    let all: Vec<xb_menu.ItemStack> = Vec.with_capacity(drops.len() + 8u64)
-    for i in 0..drops.len() {
-        all.push(xb_menu.clone_stack(drops[i]))
+    let equipment: Vec<xb_menu.ItemStack> = []
+    s8_collect_equipment_drops(mut srv, ueid, pk, loot_lv, mut equipment)
+    let count = s8_spawn_table_drops(mut srv, x, y, z, drops)
+    count + s8_spawn_mob_drops(mut srv, x, y, z, equipment.view_of())
+}
+
+/// Equipment NBT is shared by tracking, command reads and death drops. Older
+/// runtime templates also store a typed potion ID outside the component patch.
+priv fn sf_equipment_stack(srv: ServerState, ic: xb_nbt.NbtCompound) -> xb_menu.ItemStack {
+    let stack = ip_stack_from_nbt(srv, ic, 255u8, true)
+    if !xb_menu.is_empty(stack) && !stack.components.contains("minecraft:potion_contents")
+        && !stack.components.contains("!minecraft:potion_contents") {
+        if ic.get_int("potion_id") is .Some(pid) && pid > 0 && pid <= 255 {
+            stack.potion_id = pid.to_u8()
+        }
     }
-    s8_collect_equipment_drops(mut srv, ueid, pk, loot_lv, mut all)
-    s8_spawn_mob_drops(mut srv, x, y, z, all.view_of())
+    stack
 }
 
 /// Appends the mob's equipment drops (`Mob.dropCustomDeathLoot`):
@@ -2257,67 +2304,33 @@ pub fn s8_collect_equipment_drops(
     looting: u8,
     mut out: Vec<xb_menu.ItemStack>,
 ) {
-    let .Some(extra) = srv.stage8.mob_nbt_extra.get_cloned(eid) else { return }
-    let .Some(eq) = extra.get_compound("equipment") else { return }
-    let dc = match extra.get_compound("drop_chances") {
-        .Some(c) => c,
-        .None => xb_nbt.NbtCompound.new(),
-    }
+    let .Some(extra) = srv.stage8.mob_nbt_extra.get_view(eid) else { return }
+    let .Some(xb_nbt.NbtTag.Compound(eq)) = extra.get_view("equipment") else { return }
     let slots: [str; 8] = ["mainhand", "offhand", "feet", "legs", "chest", "head", "body", "saddle"]
     let rng = srv.stage8.rng
     for i in 0..8u64 {
         let slot = slots[i]
-        if eq.get_compound(slot) is .Some(ic) {
-            let chance0 = dc.get_float(slot) ?? 0.085f32
-            let preserved = chance0 > 1.0f32 || slot == "body" || slot == "saddle"
-            if chance0 <= 0.0f32 {
-                continue
+        let .Some(xb_nbt.NbtTag.Compound(ic)) = eq.get_view(slot) else { continue }
+        let chance0 = if extra.get_view("drop_chances") is .Some(xb_nbt.NbtTag.Compound(dc)) {
+            compound_f32(dc, slot, 0.085f32)
+        } else { 0.085f32 }
+        let preserved = chance0 > 1.0f32 || slot == "body" || slot == "saddle"
+        if chance0 <= 0.0f32 || !(killed_by_player || preserved) { continue }
+        let stack = sf_equipment_stack(srv, ic)
+        if xb_menu.is_empty(stack) || xb_menu.level_of(stack, "minecraft:vanishing_curse") > 0 {
+            continue
+        }
+        let chance = chance0 + looting.to_f32() * 0.01f32
+        if rng.next_float() < chance {
+            if !preserved && stack.max_damage > 0u16 && !stack.components.contains("minecraft:unbreakable")
+                && !stack.components.contains("!minecraft:damage") {
+                let max_d = stack.max_damage.to_i32()
+                let inner = rng.next_int_bounded(if max_d - 3 > 1 { max_d - 3 } else { 1 })
+                let left = rng.next_int_bounded(1 + inner)
+                stack.damage = (max_d - left).to_u16()
             }
-            if !(killed_by_player || preserved) {
-                continue
-            }
-            let id = ic.get_str("id") ?? ""
-            if id.is_empty() {
-                continue
-            }
-            if sf_item_prevents_drop(ic) {
-                continue
-            }
-            let chance = chance0 + looting.to_f32() * 0.01f32
-            let roll = rng.next_float()
-            if roll < chance {
-                if new_item_stack_by_name(srv, id, 1u8) is .Some(st) {
-                    let stack = st
-                    if ic.get_compound("components") is .Some(comps) {
-                        stack.components = xb_nbt.clone_compound(comps)
-                    }
-                    xb_menu.extract_enchants_from_components(mut stack)
-                    if stack.components.get_int("minecraft:damage") is .Some(d) {
-                        stack.damage = d.to_u16()
-                    }
-                    if !preserved && stack.max_damage > 0u16 {
-                        let max_d = stack.max_damage.to_i32()
-                        let inner = rng.next_int_bounded(if max_d - 3 > 1 { max_d - 3 } else { 1 })
-                        let left = rng.next_int_bounded(1 + inner)
-                        let dmg = max_d - left
-                        let clamped = if dmg < 0 { 0 } else if dmg > max_d { max_d } else { dmg }
-                        stack.damage = clamped.to_u16()
-                    }
-                    out.push(move stack)
-                }
-            }
+            out.push(move stack)
         }
     }
     srv.stage8.rng = rng
-}
-
-priv fn sf_item_prevents_drop(ic: xb_nbt.NbtCompound) -> bool {
-    if ic.get_compound("components") is .Some(comps) {
-        if comps.get_compound("minecraft:enchantments") is .Some(ench) {
-            if ench.get_int("minecraft:vanishing_curse") is .Some(v) {
-                if v > 0 { return true }
-            }
-        }
-    }
-    false
 }

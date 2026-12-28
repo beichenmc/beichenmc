@@ -1,0 +1,400 @@
+/// Extracted bucket and placeable-item lookup helpers for `world_interact.blood`.
+namespace xb_server
+
+/// Resolves a held item name into a placeable block state, excluding non-block items.
+priv fn wi_placeable_state(srv: ServerState, item_name: str) -> Option<u32> {
+    let n = strip_mc_prefix(item_name)
+    if n.is_empty() {
+        return .None
+    }
+    if n.ends_with("_sword") || n.ends_with("_pickaxe") || n.ends_with("_axe")
+        || n.ends_with("_shovel") || n.ends_with("_hoe") || n.ends_with("_helmet")
+        || n.ends_with("_chestplate") || n.ends_with("_leggings") || n.ends_with("_boots")
+        || n == "shield" || n == "bow" || n == "crossbow" || n == "arrow" || n == "spectral_arrow"
+        || n == "ender_pearl" || n == "splash_potion" || n == "potion" || n == "lingering_potion"
+        || n == "trident" || n == "totem_of_undying" || n == "bucket" || n == "water_bucket"
+        || n == "lava_bucket" || n == "milk_bucket" || n == "apple" || n == "bread"
+        || n == "golden_apple" || n == "enchanted_golden_apple" || n == "stick" || n == "diamond"
+        || n == "iron_ingot" || n == "gold_ingot" || n == "coal" || n == "raw_iron"
+        || n == "flint" || n == "feather" || n == "gunpowder" || n == "book"
+    {
+        return .None
+    }
+    if srv.block_registry is .Some(reg) {
+        if reg.default_state_id(item_name) is .Some(sid) {
+            if sid != 0u32 {
+                return .Some(sid)
+            }
+        }
+        if srv.item_registry is .Some(ireg) {
+            if ireg.by_name(item_name) is .Some(irec) {
+                if irec.block_id is .Some(bid) {
+                    if reg.block_by_id(bid) is .Some(brec) {
+                        if brec.default_state_id != 0u32 {
+                            return .Some(brec.default_state_id)
+                        }
+                    }
+                }
+            }
+        }
+        return .None
+    }
+    if s6_resolve_block_state(srv, item_name) is .Some((_, sid)) {
+        if sid != 0u32 {
+            return .Some(sid)
+        }
+    }
+    .None
+}
+
+priv fn wi_consume_filled_bucket(
+    mut srv: ServerState,
+    mut s: Session,
+    slot_idx: u64,
+) needs { xb_net.NetTransport } {
+    if s.vitals.gamemode == .Creative || slot_idx >= s.inventory.slots.len() {
+        return
+    }
+    let count = s.inventory.slots[slot_idx].count
+    if count <= 1u8 {
+        if new_item_stack_by_name(srv, "minecraft:bucket", 1u8) is .Some(eb) {
+            s.inventory.slots[slot_idx] = move eb
+        } else {
+            xb_menu.clear_stack(mut s.inventory.slots[slot_idx])
+        }
+    } else {
+        s.inventory.slots[slot_idx].count -= 1u8
+        if new_item_stack_by_name(srv, "minecraft:bucket", 1u8) is .Some(eb) {
+            let rem = xb_menu.give_item(mut s.inventory, move eb)
+            if !xb_menu.is_empty(rem) {
+                wi_spawn_drop_from_player(mut srv, s, move rem)
+            }
+        }
+    }
+    let _ = xb_menu.next_state_id(mut s.inventory)
+    let _ = send_container_content(mut srv, s.conn_id, s.inventory)
+    broadcast_player_equipment(mut srv, s, false)
+}
+
+priv fn wi_refill_empty_bucket(
+    mut srv: ServerState,
+    mut s: Session,
+    slot_idx: u64,
+    target_name: str,
+) needs { xb_net.NetTransport } {
+    if s.vitals.gamemode == .Creative || slot_idx >= s.inventory.slots.len() {
+        return
+    }
+    let count = s.inventory.slots[slot_idx].count
+    if count <= 1u8 {
+        if new_item_stack_by_name(srv, target_name, 1u8) is .Some(nb) {
+            s.inventory.slots[slot_idx] = move nb
+        } else {
+            xb_menu.clear_stack(mut s.inventory.slots[slot_idx])
+        }
+    } else {
+        s.inventory.slots[slot_idx].count -= 1u8
+        if new_item_stack_by_name(srv, target_name, 1u8) is .Some(nb) {
+            let rem = xb_menu.give_item(mut s.inventory, move nb)
+            if !xb_menu.is_empty(rem) {
+                wi_spawn_drop_from_player(mut srv, s, move rem)
+            }
+        }
+    }
+    let _ = xb_menu.next_state_id(mut s.inventory)
+    let _ = send_container_content(mut srv, s.conn_id, s.inventory)
+    broadcast_player_equipment(mut srv, s, false)
+    if slot_idx < s.inventory.slots.len() {
+        let bucket_stack = xb_menu.clone_stack(s.inventory.slots[slot_idx])
+        adv_on_filled_bucket_session(mut srv, s, bucket_stack)
+    }
+}
+
+priv fn wi_ray_aabb_hit(
+    ox: f64,
+    oy: f64,
+    oz: f64,
+    dx: f64,
+    dy: f64,
+    dz: f64,
+    reach: f64,
+    min_x: f64,
+    min_y: f64,
+    min_z: f64,
+    max_x: f64,
+    max_y: f64,
+    max_z: f64,
+    fallback_face: i32,
+) -> Option<(f64, i32)> {
+    if reach < 0.0 {
+        return .None
+    }
+    let t_enter = 0.0
+    let t_exit = reach
+    let hit_face = fallback_face
+    if dx == 0.0 {
+        if ox < min_x || ox > max_x {
+            return .None
+        }
+    } else {
+        let inv_dx = 1.0 / dx
+        let t1 = (min_x - ox) * inv_dx
+        let t2 = (max_x - ox) * inv_dx
+        let tx_min = if t1 < t2 { t1 } else { t2 }
+        let tx_max = if t1 < t2 { t2 } else { t1 }
+        if tx_min > t_enter {
+            t_enter = tx_min
+            hit_face = if dx > 0.0 { 4 } else { 5 }
+        }
+        if tx_max < t_exit {
+            t_exit = tx_max
+        }
+        if t_enter > t_exit {
+            return .None
+        }
+    }
+    if dy == 0.0 {
+        if oy < min_y || oy > max_y {
+            return .None
+        }
+    } else {
+        let inv_dy = 1.0 / dy
+        let t1 = (min_y - oy) * inv_dy
+        let t2 = (max_y - oy) * inv_dy
+        let ty_min = if t1 < t2 { t1 } else { t2 }
+        let ty_max = if t1 < t2 { t2 } else { t1 }
+        if ty_min > t_enter {
+            t_enter = ty_min
+            hit_face = if dy > 0.0 { 0 } else { 1 }
+        }
+        if ty_max < t_exit {
+            t_exit = ty_max
+        }
+        if t_enter > t_exit {
+            return .None
+        }
+    }
+    if dz == 0.0 {
+        if oz < min_z || oz > max_z {
+            return .None
+        }
+    } else {
+        let inv_dz = 1.0 / dz
+        let t1 = (min_z - oz) * inv_dz
+        let t2 = (max_z - oz) * inv_dz
+        let tz_min = if t1 < t2 { t1 } else { t2 }
+        let tz_max = if t1 < t2 { t2 } else { t1 }
+        if tz_min > t_enter {
+            t_enter = tz_min
+            hit_face = if dz > 0.0 { 2 } else { 3 }
+        }
+        if tz_max < t_exit {
+            t_exit = tz_max
+        }
+        if t_enter > t_exit {
+            return .None
+        }
+    }
+    .Some((t_enter, hit_face))
+}
+
+priv fn wi_can_waterlog(srv: ServerState, state: u32) -> bool {
+    if srv.stage6.blocks.state_prop(state, "waterlogged") is .None {
+        return false
+    }
+    if s6_prop_bool(srv, state, "waterlogged") { return false }
+    let bname = s6_block_name_for_state(srv, state)
+    if bname.ends_with("_slab") {
+        if s6_prop_value(srv, state, "type") is .Some("double") {
+            return false
+        }
+    }
+    true
+}
+
+/// Mirrors `BucketItem.emptyContents` cell choice: in-place replaceable or
+/// waterloggable container when not sneaking, with one fallback to the
+/// face-adjacent cell.
+priv fn wi_bucket_fill_target(
+    srv: ServerState,
+    is_water: bool,
+    pos: xb_math.BlockPos,
+    clicked_pos: xb_math.BlockPos,
+    face_dir: xb_math.Direction,
+    has_clicked: bool,
+    sneaking: bool,
+) -> Option<xb_math.BlockPos> {
+    let state = srv.world.get_block(pos)
+    let name = s6_block_name_for_state(srv, state)
+    if wi_is_end_portal_name(name) {
+        if has_clicked {
+            return wi_bucket_fill_target(srv, is_water, clicked_pos.offset_dir(face_dir, 1), clicked_pos, face_dir, false, sneaking)
+        }
+        return .None
+    }
+    let may_replace = wi_is_replaceable(srv, state)
+    let can_wl = is_water && wi_can_waterlog(srv, state)
+    let shift_gate_open = !sneaking || !has_clicked
+    if state == 0u32 || ((may_replace || can_wl) && shift_gate_open) {
+        return .Some(pos)
+    }
+    if has_clicked {
+        return wi_bucket_fill_target(srv, is_water, clicked_pos.offset_dir(face_dir, 1), clicked_pos, face_dir, false, sneaking)
+    }
+    .None
+}
+
+priv fn wi_use_filled_bucket(
+    mut srv: ServerState,
+    mut s: Session,
+    uio: xb_proto.UseItemOn,
+    slot_idx: u64,
+    is_lava: bool,
+) needs { std.sys.Fs, xb_net.NetTransport } {
+    let is_water = !is_lava
+    let face_dir = wi_face_direction(uio.block_hit.direction)
+    let clicked_state = srv.world.get_block(uio.block_hit.pos)
+    let place_pos = if wi_is_replaceable(srv, clicked_state) || (is_water && wi_can_waterlog(srv, clicked_state)) {
+        uio.block_hit.pos
+    } else {
+        uio.block_hit.pos.offset_dir(face_dir, 1)
+    }
+    let .Some(target) = wi_bucket_fill_target(srv, is_water, place_pos, uio.block_hit.pos, face_dir, true, s.sneaking) else {
+        dp_send_block_update_to(mut srv, s.conn_id, uio.block_hit.pos)
+        dp_send_block_update_to(mut srv, s.conn_id, place_pos)
+        return
+    }
+    if !dp_world_border_contains_block(srv, target) {
+        dp_send_block_update_to(mut srv, s.conn_id, target)
+        return
+    }
+    ensure_chunk_loaded(mut srv, target.chunk_pos())
+    let target_state = srv.world.get_block(target)
+    let new_state = if is_water && wi_can_waterlog(srv, target_state) {
+
+        let .Some(wl_state) = srv.stage6.blocks.with_prop(target_state, "waterlogged", "true") else {
+            dp_send_block_update_to(mut srv, s.conn_id, target)
+            return
+        }
+        wl_state
+    } else {
+        if !wi_is_replaceable(srv, target_state) {
+            dp_send_block_update_to(mut srv, s.conn_id, target)
+            return
+        }
+        let fluid_kind = if is_lava {
+            xb_fluids.FluidKind.Lava
+        } else {
+            xb_fluids.FluidKind.Water
+        }
+        srv.stage6.fluids.table.state_for_fluid(xb_fluids.FluidState.source(fluid_kind))
+    }
+    let old_state = target_state
+    if set_block_and_propagate(mut srv, target, new_state) {
+        stage6_on_block_mutated(mut srv, target, old_state, new_state)
+        wi_consume_filled_bucket(mut srv, mut s, slot_idx)
+        observer_swing(mut srv, s.entity_id, uio.hand)
+        let bdim = s8_dim_to_u8(stage10_player_dim(srv.stage10, s.conn_id.raw))
+        game_event_dispatch(mut srv, bdim, GE_FLUID_PLACE, target.x.to_f64() + 0.5, target.y.to_f64() + 0.5, target.z.to_f64() + 0.5, s.entity_id)
+        let _ = broadcast_sound(
+            mut srv,
+            if is_lava { "minecraft:item.bucket.empty_lava" } else { "minecraft:item.bucket.empty" },
+            xb_proto.SOUND_SRC_BLOCKS,
+            target.x.to_f64() + 0.5,
+            target.y.to_f64() + 0.5,
+            target.z.to_f64() + 0.5,
+            1.0f32,
+            1.0f32,
+            .Some(s.conn_id.raw),
+        )
+    } else {
+        dp_send_block_update_to(mut srv, s.conn_id, target)
+    }
+}
+
+priv fn wi_use_empty_bucket(
+    mut srv: ServerState,
+    mut s: Session,
+    uio: xb_proto.UseItemOn,
+    slot_idx: u64,
+) needs { xb_net.NetTransport } {
+    let fluid_pos = uio.block_hit.pos
+    let old_state = srv.world.get_block(fluid_pos)
+    let fs = srv.stage6.fluids.table.fluid_of(old_state)
+    let powder = s6_block_name_for_state(srv, old_state) == "minecraft:powder_snow"
+    let is_lava = fs.kind == xb_fluids.FluidKind.Lava
+    if !powder && (fs.is_empty() || !fs.is_source() || (!is_lava && fs.kind != xb_fluids.FluidKind.Water)) { return }
+    let filled = if powder { "minecraft:powder_snow_bucket" } else if is_lava { "minecraft:lava_bucket" } else { "minecraft:water_bucket" }
+    let cleared_state = if s6_prop_bool(srv, old_state, "waterlogged") {
+        srv.stage6.blocks.with_prop(old_state, "waterlogged", "false") ?? 0u32
+    } else {
+        0u32
+    }
+    if set_block_and_propagate(mut srv, fluid_pos, cleared_state) {
+        stage6_on_block_mutated(mut srv, fluid_pos, old_state, cleared_state)
+        wi_refill_empty_bucket(mut srv, mut s, slot_idx, filled)
+        observer_swing(mut srv, s.entity_id, uio.hand)
+        let bdim = s8_dim_to_u8(stage10_player_dim(srv.stage10, s.conn_id.raw))
+        game_event_dispatch(mut srv, bdim, GE_FLUID_PICKUP, fluid_pos.x.to_f64() + 0.5, fluid_pos.y.to_f64() + 0.5, fluid_pos.z.to_f64() + 0.5, s.entity_id)
+        let _ = broadcast_sound(
+            mut srv,
+            if powder { "minecraft:item.bucket.fill_powder_snow" } else if is_lava { "minecraft:item.bucket.fill_lava" } else { "minecraft:item.bucket.fill" },
+            xb_proto.SOUND_SRC_PLAYERS,
+            fluid_pos.x.to_f64() + 0.5,
+            fluid_pos.y.to_f64() + 0.5,
+            fluid_pos.z.to_f64() + 0.5,
+            1.0f32,
+            1.0f32,
+            .Some(s.conn_id.raw),
+        )
+    }
+}
+
+priv fn wi_place_block_item(
+    mut srv: ServerState,
+    move s: Session,
+    uio: xb_proto.UseItemOn,
+    slot_idx: u64,
+    item_name: str,
+) -> bool needs { std.sys.Fs, xb_net.NetTransport, xb_plugins.HotLoader } {
+    let cid = s.conn_id.raw
+    let .Some((plan, block)) = pr_plan_block_live(mut srv, s, uio, item_name) else {
+        let delegate = consumable_of(srv, s.inventory.slots[slot_idx]).is_some()
+        srv.sessions.insert(cid, move s)
+        return delegate
+    }
+    let target = xb_math.BlockPos.new(plan.px, plan.py, plan.pz)
+    if !dp_world_border_contains_block(srv, target) {
+        dp_send_block_update_to(mut srv, s.conn_id, target)
+        srv.sessions.insert(cid, move s)
+        return false
+    }
+    if srv.config.enable_demo_static || !srv.hot_plugins.is_empty()
+        || (srv.native_events_mask & xb_native_abi.EVENT_MASK_BLOCK_PLACE) != 0u64
+    {
+        let snap = player_snapshot_from_session(s)
+        let before = srv.world.get_block(target)
+        let held_id = s.inventory.slots[slot_idx].item_id
+        let held_custom = mod_stack_id(s.inventory.slots[slot_idx])
+        srv.sessions.insert(cid, move s)
+        let decision = dispatch_plugin_block_place(mut srv, snap, plan.px, plan.py, plan.pz, plan.state, item_name, uio.hand)
+        let cancelled = (decision is .Cancel { .. })
+            || dispatch_native_block_place(mut srv, cid, plan.px, plan.py, plan.pz, plan.state)
+        let .Some(back) = srv.sessions.remove(cid) else { return false }
+        s = move back
+        if cancelled || srv.world.get_block(target) != before || s.vitals.dead
+            || s.vitals.gamemode == .Spectator || s.inventory.slots[slot_idx].item_id != held_id
+            || mod_stack_id(s.inventory.slots[slot_idx]) != held_custom
+        {
+            dp_send_block_update_to(mut srv, s.conn_id, target)
+            let _ = send_container_content(mut srv, s.conn_id, s.inventory)
+            srv.sessions.insert(cid, move s)
+            return false
+        }
+    }
+    let placed = pr_place_block_live(mut srv, mut s, slot_idx, item_name, plan, block)
+    if placed { observer_swing(mut srv, s.entity_id, uio.hand) }
+    let delegate = !placed && consumable_of(srv, s.inventory.slots[slot_idx]).is_some()
+    srv.sessions.insert(cid, move s)
+    delegate
+}

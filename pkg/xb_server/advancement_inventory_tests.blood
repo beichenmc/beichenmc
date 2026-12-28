@@ -1,0 +1,145 @@
+namespace xb_server
+
+priv fn adv_test_inventory_rule(mut srv: ServerState, story: str, criterion: str, item: str) {
+    let id = "minecraft:story/$story"
+    let text = "{\"display\":{\"title\":{\"translate\":\"advancements.story.$story.title\"}},\"criteria\":{\"$criterion\":{\"trigger\":\"minecraft:inventory_changed\",\"conditions\":{\"items\":[{\"items\":\"minecraft:$item\"}]}}}}"
+    let .Some(meta) = s7_parse_adv_meta(id, text) else { assert false; return }
+    srv.stage7.adv_meta.insert(id.clone(), move meta)
+    adv_parse_catalog_text(id, text, mut srv.stage7.adv_catalog)
+}
+
+priv fn adv_test_inventory_setup(mut srv: ServerState) {
+    let items = """
+    {"items":[
+        {"id":0,"name":"minecraft:air","class":"AirItem","max_stack_size":64,"components":"{}"},
+        {"id":1,"name":"minecraft:iron_ingot","class":"Item","max_stack_size":64,"components":"{}"},
+        {"id":2,"name":"minecraft:diamond","class":"Item","max_stack_size":64,"components":"{}"},
+        {"id":3,"name":"minecraft:iron_pickaxe","class":"Item","max_stack_size":1,"components":"{}"}
+    ]}
+    """
+    let reg = xb_data.ItemRegistry.parse(std.bytes.of_str(items).view_of(), "mem:items.json") catch {
+        err => { let _ = err; assert false; return },
+    }
+    srv.item_components = load_item_components(reg)
+    srv.item_registry = .Some(move reg)
+    srv.stage7.gamerules.show_advancement_messages = true
+    adv_test_inventory_rule(mut srv, "smelt_iron", "iron", "iron_ingot")
+    adv_test_inventory_rule(mut srv, "mine_diamond", "diamond", "diamond")
+    adv_test_inventory_rule(mut srv, "iron_tools", "iron_pickaxe", "iron_pickaxe")
+}
+
+priv fn adv_test_inventory_actor(
+    mut srv: ServerState,
+    hub: std.sync.Shared<std.sync.Mutex<xb_net.LoopbackHub>>,
+    mode: xb_player.GameMode,
+) -> xb_net.ConnId needs { xb_net.NetTransport } {
+    let actor = mw_test_add_player(mut srv, hub, "Miner", mode, false)
+    if srv.sessions.remove(actor.raw) is .Some(s) {
+        s.x = 0.5
+        s.y = 64.0
+        s.z = 0.5
+        srv.entity_to_conn.insert(s.entity_id, actor.raw)
+        let _ = send_container_content(mut srv, actor, s.inventory)
+        srv.sessions.insert(actor.raw, move s)
+    }
+    s7_on_player_joined(mut srv, actor.raw)
+    let _ = test_drain_packets(hub, actor)
+    actor
+}
+
+priv fn adv_test_announcement(pkts: [(i32, Vec<u8>)], expected: bool) {
+    if expected {
+        assert test_count_pkt(pkts, xb_proto.PLAY_CB_SYSTEM_CHAT) == 1u64
+        let msg = cpr_test_chat_component(pkts, 0u64)
+        assert msg.get_str("translate") == .Some("chat.type.advancement.task")
+    } else {
+        assert test_count_pkt(pkts, xb_proto.PLAY_CB_SYSTEM_CHAT) == 0u64
+    }
+}
+
+test "inventory advancements: give and ground pickup grant once on actual slot changes" {
+    let srv = mw_test_server()
+    adv_test_inventory_setup(mut srv)
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let lay = hub.share()
+    provide { std.sys.MemFs, xb_plugins.HotLoader.Noop, xb_net.NetTransport.Loopback(lay) } {
+        let actor = adv_test_inventory_actor(mut srv, hub, .Survival)
+        let peer = mw_test_add_player(mut srv, hub, "Viewer", .Survival, false)
+        let spec = mw_test_add_player(mut srv, hub, "Watcher", .Spectator, false)
+        let key = xb_proto.Uuid.offline_player("Miner").to_dashed_str()
+        // Previously held diamonds must not match an unrelated ingot change.
+        if srv.sessions.remove(actor.raw) is .Some(s) {
+            s.inventory.slots[xb_menu.SLOT_MAIN_START] = xb_menu.ItemStack.new(2u32, 1u8, 64u8)
+            let _ = send_container_content(mut srv, actor, s.inventory)
+            srv.sessions.insert(actor.raw, move s)
+        }
+        let _ = test_drain_packets(hub, actor)
+        for pass in 0..2u64 {
+            let _ = handle_stage7_command(mut srv, "give Miner minecraft:iron_ingot 1", .None)
+            let packets = test_drain_packets(hub, actor)
+            assert test_count_pkt(packets.view_of(), xb_proto.PLAY_CB_CONTAINER_SET_SLOT) == 1u64
+            adv_test_announcement(packets.view_of(), pass == 0u64)
+            adv_test_announcement(test_drain_packets(hub, peer).view_of(), pass == 0u64)
+            adv_test_announcement(test_drain_packets(hub, spec).view_of(), pass == 0u64)
+            if srv.stage7.adv_progress.get_view(key) is .Some(p) {
+                assert p.is_completed("minecraft:story/smelt_iron")
+                assert !p.is_completed("minecraft:story/mine_diamond")
+            } else { assert false }
+        }
+        for pass in 0..2u64 {
+            let diamond = xb_menu.ItemStack.new(2u32, 1u8, 64u8)
+            let eid = spawn_ground_item(mut srv, 0.5, 64.0, 0.5, 0.0, 0.0, 0.0, move diamond, 0u16)
+            assert srv.ground_stacks.contains(eid)
+            pickup_nearby_items_for_conn(mut srv, actor.raw)
+            assert !srv.ground_stacks.contains(eid)
+            let packets = test_drain_packets(hub, actor)
+            assert test_count_pkt(packets.view_of(), xb_proto.PLAY_CB_CONTAINER_SET_SLOT) == 1u64
+            adv_test_announcement(packets.view_of(), pass == 0u64)
+            adv_test_announcement(test_drain_packets(hub, peer).view_of(), pass == 0u64)
+            adv_test_announcement(test_drain_packets(hub, spec).view_of(), pass == 0u64)
+        }
+        if srv.stage7.adv_progress.get_view(key) is .Some(p) {
+            assert p.is_completed("minecraft:story/mine_diamond")
+            assert !p.is_completed("minecraft:story/iron_tools")
+        } else { assert false }
+        shutdown_plugins(mut srv)
+    }
+    std.sync.Shared.release_mutex(move lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "inventory advancements: spectator give respects spectator audience, vanish and gamerule" {
+    let srv = mw_test_server()
+    adv_test_inventory_setup(mut srv)
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let lay = hub.share()
+    provide { std.sys.MemFs, xb_plugins.HotLoader.Noop, xb_net.NetTransport.Loopback(lay) } {
+        let actor = adv_test_inventory_actor(mut srv, hub, .Spectator)
+        let peer = mw_test_add_player(mut srv, hub, "Viewer", .Survival, false)
+        let spec = mw_test_add_player(mut srv, hub, "Watcher", .Spectator, false)
+        let _ = handle_stage7_command(mut srv, "give Miner minecraft:iron_pickaxe 1", .None)
+        adv_test_announcement(test_drain_packets(hub, actor).view_of(), true)
+        adv_test_announcement(test_drain_packets(hub, peer).view_of(), false)
+        adv_test_announcement(test_drain_packets(hub, spec).view_of(), true)
+        srv.vanished_players.insert(actor.raw, 1u8)
+        let _ = handle_stage7_command(mut srv, "give Miner minecraft:iron_ingot 1", .None)
+        adv_test_announcement(test_drain_packets(hub, actor).view_of(), true)
+        adv_test_announcement(test_drain_packets(hub, peer).view_of(), false)
+        adv_test_announcement(test_drain_packets(hub, spec).view_of(), false)
+        let _ = srv.vanished_players.remove(actor.raw)
+        srv.stage7.gamerules.show_advancement_messages = false
+        let _ = handle_stage7_command(mut srv, "give Miner minecraft:diamond 1", .None)
+        adv_test_announcement(test_drain_packets(hub, actor).view_of(), false)
+        adv_test_announcement(test_drain_packets(hub, peer).view_of(), false)
+        adv_test_announcement(test_drain_packets(hub, spec).view_of(), false)
+        let key = xb_proto.Uuid.offline_player("Miner").to_dashed_str()
+        if srv.stage7.adv_progress.get_view(key) is .Some(p) {
+            assert p.is_completed("minecraft:story/iron_tools")
+            assert p.is_completed("minecraft:story/smelt_iron")
+            assert p.is_completed("minecraft:story/mine_diamond")
+        } else { assert false }
+        shutdown_plugins(mut srv)
+    }
+    std.sync.Shared.release_mutex(move lay)
+    std.sync.Shared.release_mutex(move hub)
+}

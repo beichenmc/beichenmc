@@ -1,0 +1,1104 @@
+/// Real-state sampling and event conversion helpers for `MatchRecorder` (`BCRP v7`).
+/// Reads live sessions, scoreboard teams, world border, projectiles, mobs, boats,
+/// and 41-slot survival inventories without synthetic state or unbounded copies.
+namespace xb_server
+
+priv fn mr_abs_f32(v: f32) -> f32 {
+    if v < 0.0f32 { 0.0f32 - v } else { v }
+}
+
+priv fn mr_finite_f32(v: f32) -> f32 {
+    if std.f32.is_finite(v) { v } else { 0.0f32 }
+}
+
+priv fn mr_f64_to_f32(v: f64) -> f32 {
+    if std.f64.is_finite(v) { v.to_f32() } else { 0.0f32 }
+}
+
+priv fn mr_hp_to_half(raw: f32) -> u8 {
+    let x = mr_finite_f32(raw)
+    if x <= 0.0f32 {
+        return 0u8
+    }
+    let r = std.f64.round(x.to_f64())
+    if r >= 255.0 { 255u8 } else { r.to_u8() }
+}
+
+priv fn mr_damage_to_tenths(raw: f32) -> u16 {
+    let x = mr_finite_f32(raw)
+    if x <= 0.0f32 {
+        return 0u16
+    }
+    let r = std.f64.round(x.to_f64() * 10.0)
+    if r >= 65535.0 { 65535u16 } else { r.to_u16() }
+}
+
+priv fn mr_u32_to_u16_clamped(v: u32) -> u16 {
+    if v > 65535u32 { 0u16 } else { v.to_u16() }
+}
+
+priv fn mr_i32_to_u16_clamped(v: i32) -> u16 {
+    if v <= 0i32 {
+        0u16
+    } else if v > 65535i32 {
+        65535u16
+    } else {
+        v.to_u16()
+    }
+}
+
+priv fn mr_pose_with_dim(flags: u16, dim: u8) -> u16 {
+    let clamped = if dim <= MR_DIM_LOBBY { dim } else { MR_DIM_OVERWORLD }
+    (flags & (65535u16 ^ MR_POSE_DIM_MASK)) | (clamped.to_u16() << MR_POSE_DIM_SHIFT)
+}
+
+priv fn mr_replay_dim_of(srv: ServerState, dim: xb_survival.SurvivalDim) -> u8 {
+    match dim {
+        .Overworld => MR_DIM_OVERWORLD,
+        .Nether => MR_DIM_NETHER,
+        .TheEnd => MR_DIM_END,
+        .Custom(_) => {
+            let low = ascii_lower_str(managed_name(srv, dim))
+            if low == "lobby" || low.ends_with("_lobby") {
+                MR_DIM_LOBBY
+            } else {
+                MR_DIM_OVERWORLD
+            }
+        },
+    }
+}
+
+priv fn mr_replay_dim_code(srv: ServerState, code: u8) -> u8 {
+    if code == 1u8 {
+        MR_DIM_NETHER
+    } else if code == 2u8 {
+        MR_DIM_END
+    } else if code >= MANAGED_SLOT_MIN {
+        mr_replay_dim_of(srv, dim_of_code(code))
+    } else {
+        MR_DIM_OVERWORLD
+    }
+}
+
+priv fn mr_hex_digit(b: u8) -> Option<u32> {
+    if b >= 48u8 && b <= 57u8 {
+        .Some((b - 48u8).to_u32())
+    } else if b >= 97u8 && b <= 102u8 {
+        .Some((b - 87u8).to_u32())
+    } else if b >= 65u8 && b <= 70u8 {
+        .Some((b - 55u8).to_u32())
+    } else {
+        .None
+    }
+}
+
+priv fn mr_parse_team_color_rgb(raw: str) -> u32 {
+    let low = ascii_lower_str(raw.trim())
+    if low.starts_with("#") && low.len() == 7u64 {
+        let acc: u32 = 0u32
+        for i in 1u64..7u64 {
+            let .Some(d) = mr_hex_digit(low.byte(i)) else { return 0x38bdf8u32 }
+            acc = (acc << 4u32) | d
+        }
+        return if acc == 0u32 { 0x38bdf8u32 } else { acc }
+    }
+    match low {
+        "black" => 0x000000u32,
+        "dark_blue" => 0x0000aau32,
+        "dark_green" => 0x00aa00u32,
+        "dark_aqua" => 0x00aaaau32,
+        "dark_red" => 0xaa0000u32,
+        "dark_purple" => 0xaa00aau32,
+        "gold" => 0xffaa00u32,
+        "gray" => 0xaaaaaau32,
+        "dark_gray" => 0x555555u32,
+        "blue" => 0x5555ffu32,
+        "green" => 0x55ff55u32,
+        "aqua" => 0x55ffffu32,
+        "red" => 0xff5555u32,
+        "light_purple" => 0xff55ffu32,
+        "yellow" => 0xffff55u32,
+        "white" => 0xffffffu32,
+        _ => 0x38bdf8u32,
+    }
+}
+
+priv fn mr_team_color_rgb(srv: ServerState, player_name: str) -> u32 {
+    if player_name.is_empty() {
+        return 0x38bdf8u32
+    }
+    let .Some(team_name) = srv.stage7.scoreboard.member_to_team.get_view(player_name) else {
+        return 0x38bdf8u32
+    }
+    let .Some(team) = srv.stage7.scoreboard.teams.get_view(team_name) else {
+        return 0x38bdf8u32
+    }
+    mr_parse_team_color_rgb(team.color)
+}
+
+priv fn mr_uuid_key(u: [u8; 16]) -> str {
+    let b = std.bytes.Bytes.with_capacity(32u64)
+    let hex = "0123456789abcdef"
+    for i in 0u64..16u64 {
+        let v = u[i]
+        b.push_byte(hex.byte(((v >> 4u8) & 15u8).to_u64()))
+        b.push_byte(hex.byte((v & 15u8).to_u64()))
+    }
+    b.into_str_lossy()
+}
+
+priv fn mr_intern_player(
+    mut rec: MrActiveRecording,
+    uuid_bytes: [u8; 16],
+    name: str,
+    team_color_rgb: u32,
+) -> Option<u16> {
+    let key = mr_uuid_key(uuid_bytes)
+    if rec.slot_by_uuid.lookup(key) is .Some(slot) {
+        let idx = slot.to_u64()
+        if idx < rec.roster.len() {
+            if !name.is_empty() {
+                rec.roster[idx].name = xb_api.own_str(name)
+            }
+            rec.roster[idx].team_color_rgb = team_color_rgb
+        }
+        return .Some(slot)
+    }
+    if rec.roster.len() >= MR_MAX_ROSTER {
+        return .None
+    }
+    let slot = rec.roster.len().to_u16()
+    rec.roster.push(xb_replay.BcRosterEntry {
+        slot,
+        uuid: uuid_bytes,
+        name: xb_api.own_str(name),
+        team_color_rgb,
+    })
+    rec.slot_by_uuid.insert(move key, slot)
+    .Some(slot)
+}
+
+priv fn mr_empty_item_slot() -> xb_replay.BcItemSlot {
+    xb_replay.BcItemSlot {
+        item_id: 0u16,
+        count: 0u8,
+        meta_id: 0u16,
+    }
+}
+
+priv fn mr_empty_inv_vec() -> Vec<xb_replay.BcItemSlot> {
+    let out: Vec<xb_replay.BcItemSlot> = Vec.with_capacity(MR_INV_SLOTS)
+    for _ in 0u64..MR_INV_SLOTS {
+        out.push(mr_empty_item_slot())
+    }
+    out
+}
+
+priv fn mr_item_eq(a: xb_replay.BcItemSlot, b: xb_replay.BcItemSlot) -> bool {
+    a.item_id == b.item_id && a.count == b.count && a.meta_id == b.meta_id
+}
+
+priv fn mr_hud_eq(a: xb_replay.BcHudState, b: xb_replay.BcHudState) -> bool {
+    a.selected_hotbar == b.selected_hotbar && a.food == b.food && a.xp_level == b.xp_level
+}
+
+priv fn mr_roman_small(lvl: u8) -> str {
+    match lvl {
+        1u8 => "I",
+        2u8 => "II",
+        3u8 => "III",
+        4u8 => "IV",
+        5u8 => "V",
+        6u8 => "VI",
+        7u8 => "VII",
+        8u8 => "VIII",
+        9u8 => "IX",
+        10u8 => "X",
+        _ => std.text.show(lvl.to_u64()),
+    }
+}
+
+priv fn mr_pretty_enchant_name(raw: str) -> str {
+    let s = if raw.starts_with("minecraft:") { raw[10..raw.len()] } else { raw }
+    if s.is_empty() {
+        return ""
+    }
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let cap_next = true
+    for i in 0u64..s.len() {
+        let ch = s.byte(i)
+        if ch == 95u8 {
+            out.push_byte(32u8)
+            cap_next = true
+        } else if cap_next && ch >= 97u8 && ch <= 122u8 {
+            out.push_byte(ch - 32u8)
+            cap_next = false
+        } else {
+            out.push_byte(ch)
+            cap_next = false
+        }
+    }
+    out.into_str_lossy()
+}
+
+priv fn mr_stack_custom_name(stack: xb_menu.ItemStack) -> str {
+    if stack.components.get_str("minecraft:custom_name") is .Some(s) {
+        return mr_clamp_marker_str(s)
+    }
+    ""
+}
+
+priv fn mr_stack_enchant_detail(stack: xb_menu.ItemStack) -> str {
+    if stack.enchants.is_empty() {
+        return ""
+    }
+    let b = std.bytes.Bytes.with_capacity(48u64)
+    for i in 0u64..stack.enchants.len() {
+        if i > 0u64 {
+            b.push_str(", ")
+        }
+        let e = stack.enchants[i]
+        b.push_str(mr_pretty_enchant_name(e.name))
+        b.push_byte(32u8)
+        b.push_str(mr_roman_small(e.level))
+        if b.len() >= MR_MAX_MARKER_STR_LEN {
+            break
+        }
+    }
+    mr_clamp_marker_str(b.into_str_lossy())
+}
+
+priv fn mr_intern_item_meta(mut rec: MrActiveRecording, stack: xb_menu.ItemStack) -> u16 {
+    let custom_name = mr_stack_custom_name(stack)
+    let detail = mr_stack_enchant_detail(stack)
+    let flags: u8 = if !stack.enchants.is_empty() { MR_ITEM_META_GLINT } else { 0u8 }
+    if custom_name.is_empty() && detail.is_empty() && flags == 0u8 {
+        return 0u16
+    }
+    let key = "${custom_name.len()}:$custom_name|${detail.len()}:$detail|$flags"
+    if rec.item_meta_index.lookup(key) is .Some(id) {
+        return id
+    }
+    if rec.item_meta.len() >= MR_MAX_ITEM_META {
+        return 0u16
+    }
+    let id = (rec.item_meta.len() + 1u64).to_u16()
+    rec.item_meta.push(xb_replay.BcItemMetaEntry {
+        custom_name: move custom_name,
+        detail: move detail,
+        flags,
+    })
+    rec.item_meta_index.insert(move key, id)
+    id
+}
+
+priv fn mr_item_slot_of(mut rec: MrActiveRecording, stack: xb_menu.ItemStack) -> xb_replay.BcItemSlot {
+    if xb_menu.is_empty(stack) {
+        return mr_empty_item_slot()
+    }
+    let id = mr_u32_to_u16_clamped(stack.item_id)
+    if id == 0u16 {
+        return mr_empty_item_slot()
+    }
+    let meta_id = mr_intern_item_meta(mut rec, stack)
+    xb_replay.BcItemSlot {
+        item_id: id,
+        count: stack.count,
+        meta_id,
+    }
+}
+
+/// Maps `xb_menu.PlayerInventory` (46 slots) into replay survival order (41 slots):
+/// `0..9` = hotbar (`36..45`), `9..36` = main (`9..36`),
+/// `36..40` = armor `[H, C, L, B]` (`5..9`), `40` = offhand (`45`).
+priv fn mr_extract_survival_inv(
+    mut rec: MrActiveRecording,
+    inv: xb_menu.PlayerInventory,
+) -> Vec<xb_replay.BcItemSlot> {
+    let out = mr_empty_inv_vec()
+    let n = inv.slots.len()
+    for i in 0u64..9u64 {
+        let src = xb_menu.SLOT_HOTBAR_START + i
+        if src < n {
+            out[i] = mr_item_slot_of(mut rec, inv.slots[src])
+        }
+    }
+    for i in 0u64..27u64 {
+        let src = xb_menu.SLOT_MAIN_START + i
+        if src < n {
+            out[9u64 + i] = mr_item_slot_of(mut rec, inv.slots[src])
+        }
+    }
+    for i in 0u64..4u64 {
+        let src = xb_menu.SLOT_ARMOR_START + i
+        if src < n {
+            out[36u64 + i] = mr_item_slot_of(mut rec, inv.slots[src])
+        }
+    }
+    if xb_menu.SLOT_OFFHAND < n {
+        out[40u64] = mr_item_slot_of(mut rec, inv.slots[xb_menu.SLOT_OFFHAND])
+    }
+    out
+}
+
+priv fn mr_push_event(mut rec: MrActiveRecording, move ev: xb_replay.BcReplayEvent) {
+    if rec.events.len() < MR_MAX_EVENTS {
+        rec.events.push(move ev)
+    } else if !rec.cap_warned_events {
+        rec.cap_warned_events = true
+        mr_push_marker(mut rec, mr_rel_tick(rec, rec.last_sample_tick), "archive.gap", "event cap reached")
+    }
+}
+
+priv fn mr_push_pose(mut rec: MrActiveRecording, sample: xb_replay.BcPoseSample) {
+    if rec.poses.len() < MR_MAX_POSES {
+        rec.poses.push(sample)
+    } else if !rec.cap_warned_poses {
+        rec.cap_warned_poses = true
+        mr_push_marker(mut rec, sample.tick, "archive.gap", "pose cap reached")
+    }
+}
+
+priv fn mr_add_dim_count(mut counts: Vec<(u8, u8, u64)>, rdim: u8, code: u8) {
+    for i in 0u64..counts.len() {
+        let e = counts[i]
+        if e.0 == rdim && e.1 == code {
+            counts[i] = (e.0, e.1, e.2 + 1u64)
+            return
+        }
+    }
+    counts.push((rdim, code, 1u64))
+}
+
+priv fn mr_pick_best_code(counts: [(u8, u8, u64)], rdim: u8, active_dim: u8) -> Option<u8> {
+    let found = false
+    let best_code = 0u8
+    let best_count = 0u64
+    for i in 0u64..counts.len() {
+        let e = counts[i]
+        if e.0 != rdim {
+            continue
+        }
+        let better = !found
+            || e.2 > best_count
+            || (e.2 == best_count && e.1 == active_dim && best_code != active_dim)
+            || (e.2 == best_count && e.1 != active_dim && best_code != active_dim && e.1 < best_code)
+        if better {
+            found = true
+            best_code = e.1
+            best_count = e.2
+        }
+    }
+    if found { .Some(best_code) } else { .None }
+}
+
+priv fn mr_record_border_dim(
+    srv: ServerState,
+    mut rec: MrActiveRecording,
+    rel_tick: u32,
+    rdim: u8,
+    dim: xb_survival.SurvivalDim,
+) {
+    let slot = rdim.to_u64()
+    if slot >= rec.last_border.len() {
+        return
+    }
+    let wb = wb_for_dim(srv, dim)
+    let cx = mr_f64_to_f32(wb.center_x)
+    let cz = mr_f64_to_f32(wb.center_z)
+    let sz = mr_f64_to_f32(wb.current_size(srv.tick))
+    let prev = rec.last_border[slot]
+    let changed = !prev.valid
+        || mr_abs_f32(prev.center_x - cx) > 0.05f32
+        || mr_abs_f32(prev.center_z - cz) > 0.05f32
+        || mr_abs_f32(prev.size - sz) > 0.05f32
+    if changed {
+        rec.last_border[slot] = MrBorderState {
+            valid: true,
+            center_x: cx,
+            center_z: cz,
+            size: sz,
+        }
+        mr_push_event(mut rec, .Border {
+            tick: rel_tick,
+            dim: rdim,
+            center_x: cx,
+            center_z: cz,
+            size: sz,
+        })
+    }
+}
+
+priv fn mr_sample_border(srv: ServerState, mut rec: MrActiveRecording, rel_tick: u32) {
+    for wi in 0u64..rec.worlds.len() {
+        let rdim = rec.worlds[wi].rdim
+        let dim_code = rec.worlds[wi].dim_code
+        mr_record_border_dim(srv, mut rec, rel_tick, rdim, dim_of_code(dim_code))
+    }
+}
+
+priv fn mr_conn_session_spectator(srv: ServerState, conn_raw: u64) -> bool {
+    if srv.sessions.get_view(conn_raw) is .Some(s) {
+        s.vitals.gamemode == .Spectator
+    } else {
+        false
+    }
+}
+
+priv fn mr_peek_death_killer(srv: ServerState, victim_conn: u64, rec: MrActiveRecording) -> u16 {
+    for i in 0u64..srv.pending_plugin_events.len() {
+        match srv.pending_plugin_events[i] {
+            .PlayerDeath { conn_raw, killer_conn, .. } => {
+                if conn_raw == victim_conn && killer_conn != 0u64 && killer_conn != victim_conn {
+                    if rec.player_shadows.get_view(killer_conn) is .Some(ks) {
+                        if !ks.spectating && !mr_conn_session_spectator(srv, killer_conn) {
+                            return ks.slot
+                        }
+                    }
+                }
+            },
+            .PlayerRespawn { .. } | .PortalIgnition { .. } | .Committed { .. } => {},
+        }
+    }
+    MR_NO_ACTOR
+}
+
+priv fn mr_new_player_shadow(slot: u16) -> MrPlayerShadow {
+    MrPlayerShadow {
+        slot,
+        spectating: false,
+        has_state: false,
+        last_hp: 20.0f32,
+        last_abs: 0.0f32,
+        last_dead: false,
+        last_hurt_invuln: 0u8,
+        last_ticks_since_attack: 100u32,
+        has_inv: false,
+        last_inv_state_id: -1,
+        last_inv: mr_empty_inv_vec(),
+        has_hud: false,
+        last_hud: xb_replay.BcHudState {
+            selected_hotbar: 0u8,
+            food: 20u8,
+            xp_level: 0u16,
+        },
+    }
+}
+
+priv fn mr_sample_players(srv: ServerState, mut rec: MrActiveRecording, rel_tick: u32) {
+    let ids = srv.play_conns.items_view()
+    let limit = if ids.len() < MR_MAX_PLAYERS_PER_TICK { ids.len() } else { MR_MAX_PLAYERS_PER_TICK }
+    for i in 0u64..limit {
+        let cid = ids[i]
+        let .Some(s) = srv.sessions.get_view(cid) else { continue }
+        let dim = stage10_player_dim(srv.stage10, cid)
+        let dim_code = s8_dim_to_u8(dim)
+        let rdim_opt = mr_rec_rdim_for_dim(rec, dim_code)
+        if s.vitals.gamemode == .Spectator || !mr_participant_allowed(rec, s.name) || rdim_opt.is_none() {
+            // Spectators, spectator-role participants, lobby/unrecorded worlds stay out
+            // of the archive roster, poses and events while a prior shadow slot is kept so
+            // reactivation/return resumes the same actor.
+            if rec.player_shadows.remove(cid) is .Some(prev) {
+                prev.spectating = true
+                rec.player_shadows.insert(cid, move prev)
+            }
+            continue
+        }
+        let .Some(rdim) = rdim_opt else { continue }
+        let uuid_bytes = s.uuid.to_bytes()
+        let team_rgb = mr_team_color_rgb(srv, s.name)
+        let .Some(slot) = mr_intern_player(mut rec, uuid_bytes, s.name, team_rgb) else { continue }
+        let px = mr_f64_to_f32(s.x)
+        let py = mr_f64_to_f32(s.y)
+        let pz = mr_f64_to_f32(s.z)
+        let yaw = mr_finite_f32(s.yaw)
+        let pitch = mr_finite_f32(s.pitch)
+        let hp = mr_finite_f32(s.vitals.health)
+        let abs = mr_finite_f32(s.vitals.absorption)
+        let dead = s.vitals.dead
+        let hurt_invuln = s.hurt_invuln_ticks
+        let last_hurt_raw = mr_finite_f32(s.last_hurt_raw)
+        let shield_blocking = s.shield_blocking
+        let tsa = s.ticks_since_attack
+        let is_riding = srv.mounted_seats.contains(cid) || srv.stage8.rider_vehicle.contains(s.entity_id)
+
+        let sh = match rec.player_shadows.remove(cid) {
+            .Some(prev) => move prev,
+            .None => mr_new_player_shadow(slot),
+        }
+        if sh.spectating {
+            // Reactivation after a spectator interval starts a fresh transition sample
+            // while preserving the rostered slot and prior poses.
+            sh.spectating = false
+            sh.has_state = false
+            sh.has_inv = false
+            sh.has_hud = false
+            sh.last_inv_state_id = -1
+        }
+        sh.slot = slot
+
+        let swung = sh.has_state && tsa < sh.last_ticks_since_attack
+        if sh.has_state {
+            let prev_eff = sh.last_hp + sh.last_abs
+            let cur_eff = hp + abs
+            if prev_eff > cur_eff + 0.01f32 {
+                mr_push_event(mut rec, .Damage {
+                    tick: rel_tick,
+                    victim: slot,
+                    attacker: MR_NO_ACTOR,
+                    amount_tenths: mr_damage_to_tenths(prev_eff - cur_eff),
+                    is_crit: false,
+                    blocked: false,
+                })
+            } else if shield_blocking && hurt_invuln > sh.last_hurt_invuln && last_hurt_raw > 0.01f32 {
+                mr_push_event(mut rec, .Damage {
+                    tick: rel_tick,
+                    victim: slot,
+                    attacker: MR_NO_ACTOR,
+                    amount_tenths: mr_damage_to_tenths(last_hurt_raw),
+                    is_crit: false,
+                    blocked: true,
+                })
+            }
+            if !sh.last_dead && dead {
+                let killer = mr_peek_death_killer(srv, cid, rec)
+                mr_push_event(mut rec, .Death {
+                    tick: rel_tick,
+                    victim: slot,
+                    killer,
+                    dim: rdim,
+                    x: px,
+                    y: py,
+                    z: pz,
+                })
+            }
+            if swung {
+                mr_push_event(mut rec, .Swing {
+                    tick: rel_tick,
+                    slot,
+                    offhand: false,
+                })
+            }
+        }
+        sh.has_state = true
+        sh.last_hp = hp
+        sh.last_abs = abs
+        sh.last_dead = dead
+        sh.last_hurt_invuln = hurt_invuln
+        sh.last_ticks_since_attack = tsa
+
+        let flags: u16 = 0u16
+        if !dead { flags |= MR_POSE_ALIVE }
+        if s.vitals.gamemode == .Spectator { flags |= MR_POSE_SPECTATOR }
+        if s.sneaking { flags |= MR_POSE_SNEAKING }
+        if s.sprinting { flags |= MR_POSE_SPRINTING }
+        if swung { flags |= MR_POSE_SWINGING }
+        if s.is_using_item || shield_blocking { flags |= MR_POSE_USING_ITEM }
+        if s.is_using_item && s.use_item_hand != 0 { flags |= MR_POSE_USING_OFFHAND }
+        if s.vitals.fire_ticks > 0 { flags |= MR_POSE_ON_FIRE }
+        if s.on_ground { flags |= MR_POSE_ON_GROUND }
+        if hurt_invuln > 0u8 { flags |= MR_POSE_HURT }
+        if is_riding { flags |= MR_POSE_RIDING }
+        flags = mr_pose_with_dim(flags, rdim)
+
+        // Update 41-slot inventory deltas only when inventory.state_id changes (or first sample).
+        if !sh.has_inv || sh.last_inv_state_id != s.inventory.state_id {
+            let cur_inv = mr_extract_survival_inv(mut rec, s.inventory)
+            for si in 0u64..MR_INV_SLOTS {
+                let old_it = sh.last_inv[si]
+                let new_it = cur_inv[si]
+                if !mr_item_eq(old_it, new_it) {
+                    sh.last_inv[si] = new_it
+                    if rec.inv_deltas.len() < MR_MAX_INV_DELTAS {
+                        rec.inv_deltas.push(xb_replay.BcInvDelta {
+                            tick: rel_tick,
+                            player_slot: slot,
+                            inv_slot: si.to_u8(),
+                            old_item: old_it,
+                            new_item: new_it,
+                        })
+                    }
+                }
+            }
+            sh.has_inv = true
+            sh.last_inv_state_id = s.inventory.state_id
+        }
+
+        let sel_hb = if s.inventory.selected > 8u8 { 8u8 } else { s.inventory.selected }
+        let held_item = sh.last_inv[sel_hb.to_u64()].item_id
+        let off_hand = sh.last_inv[40u64].item_id
+        let armor: [u16; 4] = [
+            sh.last_inv[36u64].item_id,
+            sh.last_inv[37u64].item_id,
+            sh.last_inv[38u64].item_id,
+            sh.last_inv[39u64].item_id,
+        ]
+
+        mr_push_pose(mut rec, xb_replay.BcPoseSample {
+            tick: rel_tick,
+            slot,
+            x: px,
+            y: py,
+            z: pz,
+            yaw,
+            pitch,
+            flags,
+            hp_half: mr_hp_to_half(hp),
+            absorption: mr_hp_to_half(abs),
+            held_item,
+            off_hand,
+            armor,
+        })
+
+        let food_clamped = if s.vitals.food.food < 0 {
+            0u8
+        } else if s.vitals.food.food > 20 {
+            20u8
+        } else {
+            s.vitals.food.food.to_u8()
+        }
+        let hud = xb_replay.BcHudState {
+            selected_hotbar: sel_hb,
+            food: food_clamped,
+            xp_level: mr_i32_to_u16_clamped(s.xp_level),
+        }
+        if !sh.has_hud || !mr_hud_eq(sh.last_hud, hud) {
+            let old_hud = if sh.has_hud {
+                sh.last_hud
+            } else {
+                xb_replay.BcHudState { selected_hotbar: 0u8, food: 0u8, xp_level: 0u16 }
+            }
+            sh.last_hud = hud
+            sh.has_hud = true
+            if rec.hud_deltas.len() < MR_MAX_HUD_DELTAS {
+                rec.hud_deltas.push(xb_replay.BcHudDelta {
+                    tick: rel_tick,
+                    player_slot: slot,
+                    old: old_hud,
+                    new: hud,
+                })
+            }
+        }
+
+        rec.player_shadows.insert(cid, move sh)
+    }
+}
+
+priv fn mr_projectile_kind_of_extra(kind: u8) -> Option<u8> {
+    if kind == S8_EXTRA_ARROW { .Some(1u8) }
+    else if kind == S8_EXTRA_TRIDENT { .Some(3u8) }
+    else if kind == S8_EXTRA_ENDER_PEARL { .Some(4u8) }
+    else if kind == S8_EXTRA_SNOWBALL { .Some(5u8) }
+    else if kind == S8_EXTRA_EGG { .Some(6u8) }
+    else if kind == S8_EXTRA_SPLASH_POTION || kind == S8_EXTRA_LINGERING_POTION { .Some(7u8) }
+    else if kind == S8_EXTRA_WIND_CHARGE || kind == S8_EXTRA_BREEZE_WIND_CHARGE { .Some(8u8) }
+    else if kind == S8_EXTRA_TNT { .Some(9u8) }
+    else if kind == S8_EXTRA_FISHING_BOBBER { .Some(10u8) }
+    else if kind == S8_EXTRA_FIREBALL { .Some(11u8) }
+    else if kind == S8_EXTRA_SMALL_FIREBALL { .Some(12u8) }
+    else if kind == S8_EXTRA_SHULKER_BULLET { .Some(13u8) }
+    else if kind == S8_EXTRA_DRAGON_FIREBALL { .Some(14u8) }
+    else { .None }
+}
+
+priv fn mr_projectile_kind_of_combat(kind: xb_combat.ProjectileKind) -> u8 {
+    match kind {
+        .Arrow | .CrossbowBolt => 1u8,
+        .Trident => 3u8,
+        .EnderPearl => 4u8,
+        .Snowball => 5u8,
+        .SplashPotion => 7u8,
+    }
+}
+
+priv fn mr_sample_projectiles(srv: ServerState, mut rec: MrActiveRecording, rel_tick: u32) {
+    if rec.projectiles.len() >= MR_MAX_PROJECTILES {
+        return
+    }
+    let taken: u64 = 0u64
+    for i in 0u64..srv.stage8.extras.len() {
+        if taken >= MR_MAX_PROJECTILES_PER_TICK || rec.projectiles.len() >= MR_MAX_PROJECTILES {
+            break
+        }
+        let ex = srv.stage8.extras[i]
+        if !ex.alive { continue }
+        let .Some(rdim) = mr_rec_rdim_for_dim(rec, ex.dim) else { continue }
+        let .Some(pk) = mr_projectile_kind_of_extra(ex.kind) else { continue }
+        rec.projectiles.push(xb_replay.BcProjectileSample {
+            tick: rel_tick,
+            entity_id: ex.entity_id.cast_unsigned(),
+            kind: pk,
+            dim: rdim,
+            x: mr_f64_to_f32(ex.x),
+            y: mr_f64_to_f32(ex.y),
+            z: mr_f64_to_f32(ex.z),
+            yaw: mr_finite_f32(ex.yaw),
+            pitch: mr_finite_f32(ex.pitch),
+        })
+        taken += 1u64
+    }
+    let .Some(active_rdim) = mr_rec_rdim_for_dim(rec, srv.active_dim) else {
+        return
+    }
+    for i in 0u64..srv.projectiles.len() {
+        if taken >= MR_MAX_PROJECTILES_PER_TICK || rec.projectiles.len() >= MR_MAX_PROJECTILES {
+            break
+        }
+        let p = srv.projectiles[i]
+        if !p.alive { continue }
+        let birth = if rel_tick >= p.age_ticks { rel_tick - p.age_ticks } else { 0u32 }
+        let synth_id = 0x40000000u32
+            | ((p.owner_id.cast_unsigned() & 0x3FFFu32) << 14u32)
+            | (birth & 0x3FFFu32)
+        rec.projectiles.push(xb_replay.BcProjectileSample {
+            tick: rel_tick,
+            entity_id: synth_id,
+            kind: mr_projectile_kind_of_combat(p.kind),
+            dim: active_rdim,
+            x: mr_f64_to_f32(p.x),
+            y: mr_f64_to_f32(p.y),
+            z: mr_f64_to_f32(p.z),
+            yaw: 0.0f32,
+            pitch: 0.0f32,
+        })
+        taken += 1u64
+    }
+}
+
+priv fn mr_boat_kind_of_name(raw: str) -> u16 {
+    let s = if raw.starts_with("minecraft:") { raw[10..raw.len()] } else { raw }
+    match s {
+        "oak_boat" => 70u16,
+        "spruce_boat" => 71u16,
+        "birch_boat" => 72u16,
+        "jungle_boat" => 73u16,
+        "acacia_boat" => 74u16,
+        "dark_oak_boat" => 75u16,
+        "mangrove_boat" => 76u16,
+        "cherry_boat" => 77u16,
+        "pale_oak_boat" => 78u16,
+        "bamboo_raft" => 79u16,
+        "poplar_boat" => 80u16,
+        "oak_chest_boat" => 81u16,
+        "spruce_chest_boat" => 82u16,
+        "birch_chest_boat" => 83u16,
+        "jungle_chest_boat" => 84u16,
+        "acacia_chest_boat" => 85u16,
+        "dark_oak_chest_boat" => 86u16,
+        "mangrove_chest_boat" => 87u16,
+        "cherry_chest_boat" => 88u16,
+        "pale_oak_chest_boat" => 89u16,
+        "bamboo_chest_raft" => 90u16,
+        "poplar_chest_boat" => 91u16,
+        _ => if s.contains("chest") { 81u16 } else { 70u16 },
+    }
+}
+
+priv fn mr_mob_kind_of_name(raw: str) -> Option<u16> {
+    let s = if raw.starts_with("minecraft:") { raw[10..raw.len()] } else { raw }
+    match s {
+        "piglin" => .Some(1u16),
+        "piglin_brute" => .Some(2u16),
+        "hoglin" | "zoglin" => .Some(3u16),
+        "zombified_piglin" => .Some(4u16),
+        "magma_cube" => .Some(5u16),
+        "blaze" => .Some(6u16),
+        "wither_skeleton" => .Some(7u16),
+        "skeleton" => .Some(8u16),
+        "ghast" => .Some(9u16),
+        "guardian" => .Some(10u16),
+        "elder_guardian" => .Some(11u16),
+        "warden" => .Some(12u16),
+        "breeze" => .Some(13u16),
+        "bogged" => .Some(14u16),
+        "zombie" | "zombie_villager" => .Some(15u16),
+        "husk" => .Some(16u16),
+        "stray" => .Some(17u16),
+        "spider" => .Some(18u16),
+        "cave_spider" => .Some(19u16),
+        "silverfish" => .Some(20u16),
+        "shulker" => .Some(21u16),
+        "enderman" => .Some(22u16),
+        "ender_dragon" => .Some(23u16),
+        "endermite" => .Some(24u16),
+        "iron_golem" => .Some(25u16),
+        "villager" | "wandering_trader" => .Some(26u16),
+        "slime" => .Some(27u16),
+        "creeper" => .Some(28u16),
+        "pillager" => .Some(29u16),
+        "vindicator" | "ravager" => .Some(30u16),
+        "evoker" | "vex" | "illusioner" => .Some(31u16),
+        "witch" => .Some(32u16),
+        "cow" => .Some(33u16),
+        "pig" => .Some(34u16),
+        "sheep" => .Some(35u16),
+        "chicken" => .Some(36u16),
+        "horse" | "skeleton_horse" | "zombie_horse" => .Some(37u16),
+        "donkey" => .Some(38u16),
+        "mule" => .Some(39u16),
+        "wolf" => .Some(40u16),
+        "fox" => .Some(41u16),
+        "rabbit" => .Some(42u16),
+        "squid" => .Some(43u16),
+        "glow_squid" => .Some(44u16),
+        "bat" => .Some(45u16),
+        "bee" => .Some(46u16),
+        "goat" => .Some(47u16),
+        "llama" | "trader_llama" => .Some(48u16),
+        "cat" => .Some(49u16),
+        "ocelot" => .Some(50u16),
+        "turtle" => .Some(51u16),
+        "dolphin" => .Some(52u16),
+        "cod" => .Some(53u16),
+        "salmon" => .Some(54u16),
+        "frog" => .Some(55u16),
+        "polar_bear" => .Some(56u16),
+        "panda" => .Some(57u16),
+        "mooshroom" => .Some(58u16),
+        "drowned" => .Some(59u16),
+        "phantom" => .Some(60u16),
+        "camel" => .Some(61u16),
+        "armadillo" => .Some(62u16),
+        "parrot" => .Some(63u16),
+        "strider" => .Some(64u16),
+        _ => .None,
+    }
+}
+
+priv fn mr_sample_mobs(srv: ServerState, mut rec: MrActiveRecording, rel_tick: u32) {
+    if rec.mobs.len() >= MR_MAX_MOBS {
+        return
+    }
+    let taken: u64 = 0u64
+    let v = srv.stage8.mobs.hot.view_of()
+    let n = srv.stage8.mobs.hot.len()
+    for i in 0u64..n {
+        if taken >= MR_MAX_MOBS_PER_TICK || rec.mobs.len() >= MR_MAX_MOBS {
+            break
+        }
+        if !v.alive[i] { continue }
+        let .Some(mk) = xb_mobs.MobKind.from_id(v.kind_id[i]) else { continue }
+        let spec = xb_mobs.mob_spec(mk)
+        let .Some(kind_u16) = mr_mob_kind_of_name(spec.registry_name) else { continue }
+        let eid = v.entity_id[i]
+        let dim_code = srv.stage8.entity_dims.lookup(eid.cast_signed()) ?? srv.active_dim
+        let .Some(rdim) = mr_rec_rdim_for_dim(rec, dim_code) else { continue }
+        let flags: u8 = 0u8
+        if v.hurt_time[i] > 0u8 { flags |= MR_MOB_HURT }
+        if v.age_ticks[i] < 0 { flags |= MR_MOB_BABY }
+        if srv.stage8.mobs.fire_ticks_of(eid) > 0 { flags |= MR_MOB_ON_FIRE }
+        rec.mobs.push(xb_replay.BcMobSample {
+            tick: rel_tick,
+            entity_id: eid,
+            kind: kind_u16,
+            dim: rdim,
+            x: mr_f64_to_f32(v.x[i]),
+            y: mr_f64_to_f32(v.y[i]),
+            z: mr_f64_to_f32(v.z[i]),
+            yaw: mr_finite_f32(v.yaw[i]),
+            hp_half: mr_hp_to_half(v.hp[i]),
+            max_hp_half: mr_hp_to_half(v.max_hp[i]),
+            flags,
+        })
+        taken += 1u64
+    }
+    // Include live slimes, magma cubes, and boat vehicles tracked in Stage8 extras.
+    for i in 0u64..srv.stage8.extras.len() {
+        if taken >= MR_MAX_MOBS_PER_TICK || rec.mobs.len() >= MR_MAX_MOBS {
+            break
+        }
+        let ex = srv.stage8.extras[i]
+        if !ex.alive { continue }
+        let .Some(ex_rdim) = mr_rec_rdim_for_dim(rec, ex.dim) else { continue }
+        let eid_u = ex.entity_id.cast_unsigned()
+        let kind_opt: Option<u16> = if ex.kind == S8_EXTRA_SLIME {
+            .Some(27u16)
+        } else if ex.kind == S8_EXTRA_MAGMA_CUBE {
+            .Some(5u16)
+        } else if srv.stage8.vehicle_kinds.get_view(eid_u) is .Some(vname) {
+            if vname.contains("boat") || vname.contains("raft") {
+                .Some(mr_boat_kind_of_name(vname))
+            } else {
+                .None
+            }
+        } else {
+            .None
+        }
+        let .Some(kind_u16) = kind_opt else { continue }
+        let flags: u8 = 0u8
+        if srv.stage8.vehicle_state.get_view(eid_u) is .Some(vs) {
+            if vs.paddle_left { flags |= MR_MOB_PADDLE_LEFT }
+            if vs.paddle_right { flags |= MR_MOB_PADDLE_RIGHT }
+        }
+        rec.mobs.push(xb_replay.BcMobSample {
+            tick: rel_tick,
+            entity_id: eid_u,
+            kind: kind_u16,
+            dim: ex_rdim,
+            x: mr_f64_to_f32(ex.x),
+            y: mr_f64_to_f32(ex.y),
+            z: mr_f64_to_f32(ex.z),
+            yaw: mr_finite_f32(ex.yaw),
+            hp_half: 0u8,
+            max_hp_half: 0u8,
+            flags,
+        })
+        taken += 1u64
+    }
+}
+
+/// Optional direct block-delta recorder for engine hooks outside `match_record_tick`.
+pub fn match_record_block_delta(
+    mut srv: ServerState,
+    dim_code: u8,
+    x: i32,
+    y: i32,
+    z: i32,
+    old_state: u32,
+    new_state: u32,
+) {
+    if old_state == new_state || srv.match_recorder.active.is_empty() {
+        return
+    }
+    let old_u16 = mr_u32_to_u16_clamped(old_state)
+    let new_u16 = mr_u32_to_u16_clamped(new_state)
+    if old_u16 == new_u16 {
+        return
+    }
+    let recs = std.mem.replace(mut srv.match_recorder.active, [])
+    for rec in move recs {
+        if mr_rec_world_for_dim(rec, dim_code) is .Some(w) {
+            if x >= rec.min_x && x <= rec.max_x
+                && y >= w.min_y && y <= w.max_y
+                && z >= rec.min_z && z <= rec.max_z
+            {
+                if rec.deltas.len() < MR_MAX_DELTAS {
+                    rec.deltas.push(xb_replay.BcBlockDelta {
+                        tick: mr_rel_tick(rec, srv.tick),
+                        dim: w.rdim,
+                        x,
+                        y: y.to_i16(),
+                        z,
+                        old_state: old_u16,
+                        new_state: new_u16,
+                    })
+                } else if !rec.delta_overflow {
+                    rec.delta_overflow = true
+                    mr_push_marker(mut rec, mr_rel_tick(rec, srv.tick), "archive.gap", "block delta cap reached")
+                }
+            }
+        }
+        srv.match_recorder.active.push(move rec)
+    }
+}
+
+/// Optional direct damage-event recorder preserving exact attacker slot attribution.
+pub fn match_record_damage(
+    mut srv: ServerState,
+    victim_conn: u64,
+    attacker_conn: u64,
+    amount: f32,
+    is_crit: bool,
+    blocked: bool,
+) {
+    if srv.match_recorder.active.is_empty() {
+        return
+    }
+    let recs = std.mem.replace(mut srv.match_recorder.active, [])
+    for rec in move recs {
+        let victim_dim = s8_dim_to_u8(stage10_player_dim(srv.stage10, victim_conn))
+        if mr_rec_contains_dim(rec, victim_dim) {
+            if rec.player_shadows.get_view(victim_conn) is .Some(vs) {
+                if !vs.spectating && !mr_conn_session_spectator(srv, victim_conn) {
+                    let attacker_slot = if attacker_conn != 0u64 && attacker_conn != victim_conn {
+                        let att_dim = s8_dim_to_u8(stage10_player_dim(srv.stage10, attacker_conn))
+                        if mr_rec_contains_dim(rec, att_dim) {
+                            match rec.player_shadows.get_view(attacker_conn) {
+                                .Some(att) => if !att.spectating && !mr_conn_session_spectator(srv, attacker_conn) { att.slot } else { MR_NO_ACTOR },
+                                .None => MR_NO_ACTOR,
+                            }
+                        } else {
+                            MR_NO_ACTOR
+                        }
+                    } else {
+                        MR_NO_ACTOR
+                    }
+                    mr_push_event(mut rec, .Damage {
+                        tick: mr_rel_tick(rec, srv.tick),
+                        victim: vs.slot,
+                        attacker: attacker_slot,
+                        amount_tenths: mr_damage_to_tenths(amount),
+                        is_crit,
+                        blocked,
+                    })
+                }
+            }
+        }
+        srv.match_recorder.active.push(move rec)
+    }
+}
+
+/// Optional direct death-event recorder preserving exact killer slot attribution.
+pub fn match_record_death(
+    mut srv: ServerState,
+    victim_conn: u64,
+    killer_conn: u64,
+    dim_code: u8,
+    x: f64,
+    y: f64,
+    z: f64,
+) {
+    if srv.match_recorder.active.is_empty() {
+        return
+    }
+    let recs = std.mem.replace(mut srv.match_recorder.active, [])
+    for rec in move recs {
+        if mr_rec_rdim_for_dim(rec, dim_code) is .Some(rdim) {
+            if rec.player_shadows.get_view(victim_conn) is .Some(vs) {
+                if !vs.spectating && !mr_conn_session_spectator(srv, victim_conn) {
+                    let killer_slot = if killer_conn != 0u64 && killer_conn != victim_conn {
+                        match rec.player_shadows.get_view(killer_conn) {
+                            .Some(ks) => if !ks.spectating && !mr_conn_session_spectator(srv, killer_conn) { ks.slot } else { MR_NO_ACTOR },
+                            .None => MR_NO_ACTOR,
+                        }
+                    } else {
+                        MR_NO_ACTOR
+                    }
+                    mr_push_event(mut rec, .Death {
+                        tick: mr_rel_tick(rec, srv.tick),
+                        victim: vs.slot,
+                        killer: killer_slot,
+                        dim: rdim,
+                        x: mr_f64_to_f32(x),
+                        y: mr_f64_to_f32(y),
+                        z: mr_f64_to_f32(z),
+                    })
+                }
+            }
+        }
+        srv.match_recorder.active.push(move rec)
+    }
+}
+
+/// Optional direct arm-swing recorder for main-hand or off-hand swings.
+pub fn match_record_swing(mut srv: ServerState, conn_raw: u64, offhand: bool) {
+    if srv.match_recorder.active.is_empty() {
+        return
+    }
+    let recs = std.mem.replace(mut srv.match_recorder.active, [])
+    for rec in move recs {
+        let actor_dim = s8_dim_to_u8(stage10_player_dim(srv.stage10, conn_raw))
+        if mr_rec_contains_dim(rec, actor_dim) {
+            if rec.player_shadows.get_view(conn_raw) is .Some(vs) {
+                if !vs.spectating && !mr_conn_session_spectator(srv, conn_raw) {
+                    mr_push_event(mut rec, .Swing {
+                        tick: mr_rel_tick(rec, srv.tick),
+                        slot: vs.slot,
+                        offhand,
+                    })
+                }
+            }
+        }
+        srv.match_recorder.active.push(move rec)
+    }
+}

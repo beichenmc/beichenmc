@@ -1,0 +1,237 @@
+/// Tests for native extra command routes, tree flags, op-level gating, and edge safety.
+namespace xb_commands
+
+fn nr_roots_has(roots: Vec<str>, target: str) -> bool {
+    for i in 0..roots.len() {
+        if roots[i] == target {
+            return true
+        }
+    }
+    false
+}
+
+fn nr_find_node(nodes: Vec<CommandNodeSpec>, name: str) -> Option<u64> {
+    for i in 0..nodes.len() {
+        if nodes.get_view(i) is .Some(ch) {
+            if ch.name == name {
+                return .Some(i)
+            }
+        }
+    }
+    .None
+}
+
+fn nr_path_exec_from(nodes: Vec<CommandNodeSpec>, path: Vec<str>, pi: u64) -> Option<bool> {
+    if pi >= path.len() {
+        return .None
+    }
+    for i in 0..nodes.len() {
+        if nodes.get_view(i) is .Some(n) {
+            if n.name == path[pi] {
+                if pi + 1u64 == path.len() {
+                    return .Some(n.executable)
+                }
+                return nr_path_exec_from(n.children, path, pi + 1u64)
+            }
+        }
+    }
+    .None
+}
+
+fn nr_path_executable(nodes: Vec<CommandNodeSpec>, path: Vec<str>) -> Option<bool> {
+    nr_path_exec_from(nodes, path, 0u64)
+}
+
+fn nr_extra_err(raw: str) -> bool {
+    try {
+        let _ = parse_extra_command(raw)?
+        false
+    } catch {
+        ParseError { .. } => true,
+    }
+}
+
+fn nr_extra_ok(raw: str) -> bool {
+    try {
+        let _ = parse_extra_command(raw)?
+        true
+    } catch {
+        ParseError { .. } => false,
+    }
+}
+
+test "extra command roots include only backed version/tps aliases and gate op level" {
+    let roots = extra_command_roots()
+    let backed: [str; 5] = ["version", "ver", "bukkit:ver", "bukkit:version", "tps"]
+    for i in 0..backed.len() {
+        assert nr_roots_has(roots, backed[i])
+        assert command_root_level(backed[i]) == 2u8
+    }
+
+    // Runtime commands are dispatched independently of the extra parser.
+    let unbacked: [str; 9] = [
+        "reply", "r",
+        "plugin", "hotrestart", "mobcap", "profiler", "pregen",
+        "pregenerate", "viewdistance",
+    ]
+    for i in 0..unbacked.len() {
+        assert !nr_roots_has(roots, unbacked[i])
+    }
+
+    let t0 = build_command_tree_for(0u8)
+    let t2 = build_command_tree_for(2u8)
+    for i in 0..backed.len() {
+        assert nr_find_node(t0.children, backed[i]).is_none()
+        let .Some(idx) = nr_find_node(t2.children, backed[i]) else {
+            assert false
+            return
+        }
+        let .Some(node) = t2.children.get_view(idx) else {
+            assert false
+            return
+        }
+        assert node.executable
+    }
+}
+
+test "version aliases parse to Version and reject trailing arguments" {
+    let forms: [str; 4] = ["version", "/ver", "bukkit:ver", "/bukkit:version"]
+    for i in 0..forms.len() {
+        assert is_extra_command_root(forms[i])
+        let parsed = parse_extra_command(forms[i]) catch {
+            _ => {
+                assert false
+                return
+            },
+        }
+        assert parsed is .Version
+    }
+    assert nr_extra_err("version extra")
+    assert nr_extra_err("ver extra")
+    assert nr_extra_err("bukkit:ver extra")
+    assert nr_extra_err("bukkit:version extra")
+    assert nr_extra_err("tps extra")
+}
+
+test "admin discovery follows the gamemaster and administrator boundaries" {
+    let low = build_command_tree_for(1u8)
+    let gm = build_command_tree_for(2u8)
+    let admin = build_command_tree_for(3u8)
+    for name in ["anticheat", "debugpoi", "warden_spawn_tracker"] {
+        assert nr_find_node(low.children, name).is_none()
+        assert nr_find_node(gm.children, name).is_some()
+    }
+    for name in ["debug", "raid"] {
+        assert nr_find_node(gm.children, name).is_none()
+        assert nr_find_node(admin.children, name).is_some()
+    }
+    assert nr_path_executable(gm.children, ["setblock", "pos", "block", "strict"]) == .Some(true)
+}
+
+test "extra_command_nodes mark optional-tail endpoints executable" {
+    let nodes = extra_command_nodes()
+    assert nr_path_executable(nodes, ["ban", "targets"]) == .Some(true)
+    assert nr_path_executable(nodes, ["ban-ip", "target"]) == .Some(true)
+    assert nr_path_executable(nodes, ["dialog", "clear", "targets"]) == .Some(true)
+    assert nr_path_executable(nodes, ["fillbiome", "from", "to", "biome"]) == .Some(true)
+    assert nr_path_executable(nodes, ["kick", "targets"]) == .Some(true)
+    assert nr_path_executable(nodes, ["particle", "name"]) == .Some(true)
+    assert nr_path_executable(nodes, ["random", "value", "range"]) == .Some(true)
+    assert nr_path_executable(nodes, ["random", "roll", "range"]) == .Some(true)
+    assert nr_path_executable(nodes, ["random", "reset", "*"]) == .Some(true)
+    assert nr_path_executable(nodes, ["stopwatch", "query", "id"]) == .Some(true)
+    assert nr_path_executable(nodes, ["transfer", "hostname"]) == .Some(true)
+}
+
+test "extra command parser guards locate, UTF-8 time, overflow, rotate, and spreadplayers" {
+    assert nr_extra_err("locate structure")
+    assert nr_extra_err("locate biome ")
+    assert nr_extra_err("schedule function test:fn 1§")
+    assert nr_extra_err("schedule function test:fn 99999999999999999999d")
+    assert nr_extra_err("schedule function test:fn 999999999999999s")
+    assert nr_extra_ok("rotate @s 10 20")
+    assert nr_extra_ok("rotate @s facing 1 2 3")
+    assert nr_extra_ok("spreadplayers 0 0 1 10 true @a")
+    assert nr_extra_err("spreadplayers 0 0 1 10 bogus @a")
+}
+
+test "help greedy arg, unbacked roots removed, version aliases redirect, item targets, and schedule bounds" {
+    let t4 = build_command_tree_for(4u8)
+    let removed: [str; 3] = ["jfr", "perf", "test"]
+    for i in 0..removed.len() {
+        assert nr_find_node(t4.children, removed[i]).is_none()
+    }
+    let .Some(help_idx) = nr_find_node(t4.children, "help") else {
+        assert false
+        return
+    }
+    let .Some(help_node) = t4.children.get_view(help_idx) else {
+        assert false
+        return
+    }
+    let .Some(cmd_idx) = nr_find_node(help_node.children, "command") else {
+        assert false
+        return
+    }
+    let .Some(cmd_node) = help_node.children.get_view(cmd_idx) else {
+        assert false
+        return
+    }
+    assert cmd_node.arg_type == "brigadier:greedy"
+    assert cmd_node.executable
+
+    assert nr_path_executable(t4.children, ["item", "modify", "block", "target"]) == .Some(false)
+    assert nr_path_executable(t4.children, ["item", "modify", "entity", "target"]) == .Some(false)
+    assert nr_path_executable(t4.children, ["item", "replace", "block", "target"]) == .Some(false)
+    assert nr_path_executable(t4.children, ["item", "replace", "entity", "target"]) == .Some(false)
+
+    let fb = build_fallback_ocm_tree()
+    let root_kids = fb.nodes[0u64].children.clone()
+    let ver_red = ""
+    let ver_found = false
+    for i in 0..root_kids.len() {
+        let ci = root_kids[i]
+        if fb.nodes.get_view(ci) is .Some(cn) {
+            if cn.name == "version" {
+                ver_red = "$ci"
+                ver_found = true
+            }
+        }
+    }
+    assert ver_found
+    let aliases_ok: u64 = 0u64
+    let help_kids: Vec<u64> = []
+    for i in 0..root_kids.len() {
+        let ci = root_kids[i]
+        if fb.nodes.get_view(ci) is .Some(cn) {
+            if cn.name == "ver" || cn.name == "bukkit:ver" || cn.name == "bukkit:version" {
+                assert cn.executable
+                assert cn.redirect == ver_red
+                assert cn.children.is_empty()
+                aliases_ok += 1u64
+            } else if cn.name == "help" {
+                help_kids = cn.children.clone()
+            }
+        }
+    }
+    assert aliases_ok == 3u64
+    let help_cmd_ok = false
+    for j in 0..help_kids.len() {
+        let hi = help_kids[j]
+        if fb.nodes.get_view(hi) is .Some(hn) {
+            if hn.name == "command" {
+                assert hn.arg_type == "minecraft:greedy_string"
+                assert hn.str_type == "greedy"
+                help_cmd_ok = true
+            }
+        }
+    }
+    assert help_cmd_ok
+
+    assert nr_extra_ok("schedule function test:fn 0t")
+    assert nr_extra_ok("schedule function test:fn 2147483647t")
+    assert nr_extra_ok("schedule function test:fn 107374182s")
+    assert nr_extra_err("schedule function test:fn 2147483648t")
+    assert nr_extra_err("schedule function test:fn 107374183s")
+    assert nr_extra_err("schedule function test:fn -1s")
+}

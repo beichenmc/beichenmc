@@ -8,17 +8,27 @@ Suites:
   2. Live simultaneous 27-plugin load via `--plugin-dir`, full per-plugin matrix, and zero-drop `/xreload`
   3. Optional live `beichenmc-proxy` -> 27-plugin `xbeichen` verification (--proxy-bin)
 
-Use --self-test for offline CLI, codec, plugin manifest, and assertion checks.
+Live runs require --eula-file PATH pointing to a preexisting accepted regular eula.txt
+copied read-only into every temporary backend/proxy work directory. The suite never
+writes or synthesizes agreement and never passes --accept-eula.
+Use --self-test for offline CLI, codec, plugin manifest, EULA refusal, and assertion checks.
 """
 
 from __future__ import annotations
 
 import argparse
+import hashlib
+import json
 import os
+import re
+import secrets
 import shutil
+import socket
+import stat
 import subprocess
 import sys
 import tempfile
+import threading
 from typing import Any, Callable, Optional
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -30,8 +40,20 @@ import stage3_e2e as s3  # noqa: E402
 
 E2EError = s2.E2EError
 REPO_ROOT = s2.REPO_ROOT
-DEFAULT_RCON_PASSWORD = "xbtest"
-DEFAULT_PROXY_SECRET = "proxy-s11-vel-secret-264"
+PROXY_ROLES: tuple[str, ...] = ("auto", "bundled", "independent", "external-rust")
+BUNDLED_PROXY_BASENAME = "xbeichen_proxy"
+LEGACY_RUST_PROXY_BASENAMES: tuple[str, ...] = ("beichenmc-proxy", "beichenmc-proxy.exe")
+MAX_EULA_BYTES = 64 * 1024
+S11_SERVER_READY_RE = re.compile(
+    r"\bREADY\s+port=(\d+)\s+rcon_port=(\d+)\s+forwarding=(\S+)\s+vanilla_data=(\S+)\b"
+)
+S11_PROXY_READY_RE = re.compile(
+    r"(?:Listening\s+on\s+(?:/|\S+:\d+)"
+    r"|(?:XBeichen\s+Proxy|beichenmc-proxy|proxy)\s+(?:listening|ready)"
+    r"|\bPROXY[_-]?READY\b"
+    r"|\bREADY\s+proxy\b)",
+    re.IGNORECASE,
+)
 
 # MC 26.4.1 (protocol 778) verified Play clientbound/serverbound packet IDs.
 PLAY_CB_ADD_ENTITY = 1
@@ -482,22 +504,386 @@ def wait_custom_payload(
     return found
 
 
+class SecretScrubber:
+    """Removes ephemeral secrets from diagnostics raised or printed by this harness."""
+
+    def __init__(self) -> None:
+        self._secrets: list[str] = []
+
+    def add(self, value: Optional[str]) -> None:
+        if value and value not in self._secrets:
+            self._secrets.append(value)
+            self._secrets.sort(key=len, reverse=True)
+
+    def scrub(self, text: str) -> str:
+        out = text
+        for value in self._secrets:
+            if value and value in out:
+                out = out.replace(value, "<redacted>")
+        return out
+
+
+def scrub_secrets(
+    text: str, scrubber: Optional[SecretScrubber] = None
+) -> str:
+    return scrubber.scrub(text) if scrubber is not None else text
+
+
+def _toml_quote(value: str) -> str:
+    return json.dumps(value, ensure_ascii=False)
+
+
+def parse_validated_eula_bytes(raw: bytes) -> tuple[bool, str]:
+    """Accepts only a UTF-8 eula.txt satisfying both backend and proxy gates."""
+    if not raw:
+        return False, "EULA file is empty"
+    if len(raw) > MAX_EULA_BYTES:
+        return False, f"EULA file exceeds {MAX_EULA_BYTES} bytes"
+    if b"\x00" in raw:
+        return False, "EULA file contains NUL bytes"
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return False, "EULA file is not valid UTF-8"
+
+    seen_key = False
+    last_accepted = False
+    proxy_accepted = False
+    for line in text.splitlines():
+        trimmed = line.strip()
+        if not trimmed or trimmed.startswith("#") or trimmed.startswith("!"):
+            continue
+        if "=" not in trimmed:
+            continue
+        key, value = trimmed.split("=", 1)
+        if key.strip().lower() != "eula":
+            continue
+        seen_key = True
+        accepted = value.strip().lower() == "true"
+        last_accepted = accepted
+        if accepted and trimmed.startswith("eula="):
+            proxy_accepted = True
+    if not seen_key:
+        return False, "EULA file contains no eula=... entry"
+    if not last_accepted:
+        return False, "EULA file does not end with accepted eula=true"
+    if not proxy_accepted:
+        return False, "EULA file must contain lowercase eula=true for proxy compatibility"
+    return True, "accepted"
+
+
+def load_validated_eula_file(path: Optional[str]) -> tuple[bytes, str]:
+    """Loads one preexisting accepted regular non-symlink eula.txt without writing it."""
+    if path is None or not str(path).strip():
+        raise E2EError(
+            "live tests require --eula-file PATH pointing to a preexisting accepted "
+            "regular eula.txt (use --self-test for offline checks)"
+        )
+    abs_path = os.path.abspath(path)
+    try:
+        st = os.lstat(abs_path)
+    except OSError as exc:
+        raise E2EError(
+            f"--eula-file not found or inaccessible: {abs_path} ({exc.strerror or exc})"
+        ) from None
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        raise E2EError(
+            f"--eula-file must be a preexisting regular non-symlink file: {abs_path}"
+        )
+    if st.st_size <= 0 or st.st_size > MAX_EULA_BYTES:
+        raise E2EError(
+            f"--eula-file size out of range (1..{MAX_EULA_BYTES} bytes): {abs_path}"
+        )
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(abs_path, flags)
+    except OSError as exc:
+        raise E2EError(
+            f"cannot read --eula-file {abs_path}: {exc.strerror or exc}"
+        ) from None
+    try:
+        with os.fdopen(fd, "rb") as fh:
+            raw = fh.read(MAX_EULA_BYTES + 1)
+    except OSError as exc:
+        raise E2EError(
+            f"cannot read --eula-file {abs_path}: {exc.strerror or exc}"
+        ) from None
+    if len(raw) > MAX_EULA_BYTES:
+        raise E2EError(f"--eula-file exceeds {MAX_EULA_BYTES} bytes: {abs_path}")
+    ok, reason = parse_validated_eula_bytes(raw)
+    if not ok:
+        raise E2EError(f"--eula-file rejected: {reason}: {abs_path}")
+    return raw, hashlib.sha256(raw).hexdigest()
+
+
+def install_eula_copy(work_dir: str, eula_bytes: bytes) -> str:
+    """Copies the one validated EULA into one private temporary work directory."""
+    if not eula_bytes:
+        raise E2EError("refusing to install an empty EULA copy")
+    os.makedirs(work_dir, mode=0o700, exist_ok=True)
+    dest = os.path.join(work_dir, "eula.txt")
+    if os.path.lexists(dest):
+        try:
+            st = os.lstat(dest)
+        except OSError as exc:
+            raise E2EError(
+                f"cannot inspect temporary EULA copy {dest}: {exc.strerror or exc}"
+            ) from None
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+            raise E2EError(f"refusing non-regular temporary EULA path: {dest}")
+        try:
+            with open(dest, "rb") as fh:
+                existing = fh.read(MAX_EULA_BYTES + 1)
+        except OSError as exc:
+            raise E2EError(
+                f"cannot read temporary EULA copy {dest}: {exc.strerror or exc}"
+            ) from None
+        if existing != eula_bytes:
+            raise E2EError(
+                f"existing temporary EULA copy does not match validated source: {dest}"
+            )
+        try:
+            os.chmod(dest, 0o600)
+        except OSError as exc:
+            raise E2EError(
+                f"cannot secure temporary EULA copy {dest}: {exc.strerror or exc}"
+            ) from None
+        return dest
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(dest, flags, 0o600)
+    except OSError as exc:
+        raise E2EError(
+            f"cannot install temporary EULA copy {dest}: {exc.strerror or exc}"
+        ) from None
+    try:
+        os.fchmod(fd, 0o600)
+        fh = os.fdopen(fd, "wb")
+        fd = -1
+        with fh:
+            fh.write(eula_bytes)
+    except OSError as exc:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        raise E2EError(
+            f"cannot write temporary EULA copy {dest}: {exc.strerror or exc}"
+        ) from None
+    return dest
+
+
+def write_private_file(path: str, content: str | bytes) -> None:
+    """Writes/truncates an owned private config in place with mode 0600."""
+    if os.path.lexists(path):
+        try:
+            st = os.lstat(path)
+        except OSError as exc:
+            raise E2EError(
+                f"cannot inspect private file {path}: {exc.strerror or exc}"
+            ) from None
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+            raise E2EError(f"refusing non-regular private file path: {path}")
+    data = content.encode("utf-8") if isinstance(content, str) else content
+    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(path, flags, 0o600)
+    except OSError as exc:
+        raise E2EError(
+            f"cannot open private file {path}: {exc.strerror or exc}"
+        ) from None
+    try:
+        os.fchmod(fd, 0o600)
+        fh = os.fdopen(fd, "wb")
+        fd = -1
+        with fh:
+            fh.write(data)
+    except OSError as exc:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        raise E2EError(
+            f"cannot write private file {path}: {exc.strerror or exc}"
+        ) from None
+
+
+def write_new_private_file(path: str, content: str | bytes) -> None:
+    """Creates a new 0600 file exclusively, refusing existing paths or symlinks."""
+    data = content.encode("utf-8") if isinstance(content, str) else content
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(path, flags, 0o600)
+    except OSError as exc:
+        raise E2EError(
+            f"cannot create private file {path}: {exc.strerror or exc}"
+        ) from None
+    try:
+        os.fchmod(fd, 0o600)
+        fh = os.fdopen(fd, "wb")
+        fd = -1
+        with fh:
+            fh.write(data)
+    except OSError as exc:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        raise E2EError(
+            f"cannot write private file {path}: {exc.strerror or exc}"
+        ) from None
+
+
+def render_server_toml_s11(
+    *,
+    rcon_password: str,
+    forwarding: str = "none",
+    velocity_secret_file: Optional[str] = None,
+    bind_port: int = 0,
+    rcon_port: int = 0,
+    view_distance: int = 2,
+    compression: int = 256,
+    max_players: int = 20,
+) -> str:
+    """Renders a private server.toml using Java-core keys and no secret argv."""
+    if not rcon_password or "\n" in rcon_password or "\r" in rcon_password:
+        raise E2EError("RCON password must be a non-empty single-line value")
+    lines = [
+        'bind = "127.0.0.1"',
+        f"port = {int(bind_port)}",
+        'motd = "XBeichen Stage 11"',
+        f"max_players = {int(max_players)}",
+        f"view_distance = {int(view_distance)}",
+        f"compression_threshold = {int(compression)}",
+        'difficulty = "normal"',
+        'gamemode = "survival"',
+        "pvp = true",
+        "online_mode = false",
+        "spawn_protection = 0",
+        "white_list = false",
+    ]
+    if forwarding == "modern":
+        if not velocity_secret_file:
+            raise E2EError("modern forwarding requires a private forwarding secret file")
+        lines.append(
+            "forwarding = { velocity_secret_file = "
+            f"{_toml_quote(velocity_secret_file)}, trusted_proxies = [\"127.0.0.1\"] }}"
+        )
+    elif forwarding == "none":
+        lines.append('forwarding = "none"')
+    else:
+        raise E2EError(f"unsupported forwarding mode: {forwarding!r}")
+    lines.extend(
+        [
+            "",
+            "[rcon]",
+            "enabled = true",
+            f"port = {int(rcon_port)}",
+            'bind = "127.0.0.1"',
+            f"password = {_toml_quote(rcon_password)}",
+            "",
+        ]
+    )
+    return "\n".join(lines)
+
+
+def render_proxy_toml_s11(
+    proxy_port: int,
+    backend_port: int,
+    secret_file: str,
+    *,
+    proxy_role: str = "bundled",
+) -> str:
+    """Renders Java-only TOML for Blood; optional legacy Rust mode stays explicit."""
+    if not secret_file:
+        raise E2EError("proxy modern forwarding requires a private secret file path")
+    protocol = int(getattr(s2, "PROTOCOL_VERSION", 778))
+    lines = [
+        f'bind = "127.0.0.1:{int(proxy_port)}"',
+        'motd = "XBeichen Stage 11 Proxy"',
+        "show-max-players = 10",
+        "online-mode = false",
+        "force-key-authentication = false",
+        'player-info-forwarding-mode = "modern"',
+        f"forwarding-secret-file = {_toml_quote(secret_file)}",
+        "",
+        "[servers]",
+        f'xbeichen = "127.0.0.1:{int(backend_port)}"',
+        'try = ["xbeichen"]',
+        "",
+        "[advanced]",
+        "compression-threshold = 256",
+        "login-ratelimit = 0",
+        "connection-timeout = 5000",
+        "read-timeout = 15000",
+        "",
+        "[via]",
+        "enabled = true",
+        f"min-protocol = {protocol}",
+        f"max-protocol = {protocol + 1}",
+        f"default-backend-protocol = {protocol}",
+        "",
+        "[via.backend-protocols]",
+        f"xbeichen = {protocol}",
+        "",
+        "[auth]",
+        'mode = "disabled"',
+        "",
+        "[bans]",
+        "enabled = false",
+        "",
+        "[skins]",
+        "enabled = false",
+        "",
+        "[luckperms]",
+        "enabled = false",
+        "",
+        "[antibot]",
+        "enabled = false",
+        "",
+        "[limbo]",
+        "enabled = false",
+        "",
+        "[telemetry]",
+        "tcp-info-enabled = false",
+        "",
+    ]
+    if proxy_role == "external-rust":
+        lines.extend(["[geyser]", "enabled = false", ""])
+    return "\n".join(lines)
+
+
+def clean_child_env(
+    base_env: Optional[dict[str, str]] = None,
+    *,
+    proxy_vanilla_data: Optional[str] = None,
+) -> dict[str, str]:
+    """Sanitizes child env: no implied EULA consent, update traffic, or gate drift."""
+    env = dict(os.environ if base_env is None else base_env)
+    for key in list(env.keys()):
+        if key.startswith("BEICHEN_"):
+            env.pop(key, None)
+    env["BEICHEN_DISABLE_UPDATE_CHECK"] = "1"
+    if proxy_vanilla_data:
+        env["BEICHEN_DATA_DIR"] = proxy_vanilla_data
+    return env
+
+
 def build_xbeichen_s11_cmd(
     binary: str,
     work_dir: str,
     plugin_dir: str,
     port: int = 0,
-    rcon_port: Optional[int] = None,
-    rcon_password: Optional[str] = None,
-    forwarding: str = "none",
-    velocity_secret: Optional[str] = None,
     vanilla_data: Optional[str] = None,
     view_distance: int = 2,
     compression: int = 256,
     max_players: int = 20,
-    accept_eula: bool = True,
+    http_test_loopback_port: Optional[int] = None,
 ) -> list[str]:
-    """Builds the CLI argv for starting Stage 11 xbeichen with `--plugin-dir`."""
+    """Builds non-secret backend argv; RCON and forwarding live in private TOML."""
     cmd = [
         binary,
         "--bind",
@@ -508,8 +894,6 @@ def build_xbeichen_s11_cmd(
         work_dir,
         "--plugin-dir",
         plugin_dir,
-        "--forwarding",
-        forwarding,
         "--view-distance",
         str(view_distance),
         "--compression",
@@ -517,28 +901,188 @@ def build_xbeichen_s11_cmd(
         "--max-players",
         str(max_players),
     ]
-    if rcon_port is not None:
-        cmd.extend(["--rcon-port", str(rcon_port)])
-    if rcon_password is not None:
-        cmd.extend(["--rcon-password", rcon_password])
-    if velocity_secret is not None:
-        cmd.extend(["--velocity-secret", velocity_secret])
     if vanilla_data:
         cmd.extend(["--vanilla-data", vanilla_data])
-    if accept_eula:
-        cmd.append("--accept-eula")
+    if http_test_loopback_port is not None:
+        cmd.extend(["--http-test-loopback", str(http_test_loopback_port)])
     return cmd
+
+
+def build_proxy_s11_cmd(proxy_bin: str, config_file: str) -> list[str]:
+    """Builds proxy argv without Rust-only flags, data-dir assumptions, or consent flags."""
+    return [proxy_bin, "--config", config_file]
+
+
+def resolve_proxy_role(
+    role: str,
+    proxy_bin: Optional[str],
+    server_bin: Optional[str] = None,
+) -> str:
+    if role not in PROXY_ROLES:
+        raise E2EError(
+            f"invalid --proxy-role {role!r}; expected one of {', '.join(PROXY_ROLES)}"
+        )
+    if role != "auto":
+        return role
+    if not proxy_bin:
+        return "independent"
+    name = os.path.basename(proxy_bin).lower()
+    if name in LEGACY_RUST_PROXY_BASENAMES:
+        return "external-rust"
+    if name == BUNDLED_PROXY_BASENAME:
+        if server_bin is not None:
+            same_parent = os.path.realpath(
+                os.path.dirname(os.path.abspath(proxy_bin))
+            ) == os.path.realpath(os.path.dirname(os.path.abspath(server_bin)))
+            return "bundled" if same_parent else "independent"
+        return "bundled"
+    return "independent"
+
+
+def validate_proxy_selection(
+    server_bin: str,
+    proxy_bin: str,
+    resolved_role: str,
+) -> None:
+    if resolved_role not in PROXY_ROLES or resolved_role == "auto":
+        raise E2EError(f"invalid resolved proxy role: {resolved_role!r}")
+    if not os.path.isfile(proxy_bin):
+        raise E2EError(f"proxy binary not found: {proxy_bin}")
+    if resolved_role == "bundled":
+        if os.path.basename(proxy_bin) != BUNDLED_PROXY_BASENAME:
+            raise E2EError(
+                f"bundled proxy must be named {BUNDLED_PROXY_BASENAME}: {proxy_bin}"
+            )
+        if os.path.realpath(os.path.dirname(os.path.abspath(proxy_bin))) != os.path.realpath(
+            os.path.dirname(os.path.abspath(server_bin))
+        ):
+            raise E2EError(
+                "bundled proxy must live beside xbeichen in the same canonical directory"
+            )
+
+
+class LoopbackSink:
+    """Ephemeral 127.0.0.1 TCP sink that absorbs loopback HTTP redirects safely."""
+
+    def __init__(self) -> None:
+        self._sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self._sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self._sock.bind(("127.0.0.1", 0))
+        self._sock.listen(8)
+        self._sock.settimeout(0.1)
+        self.port = int(self._sock.getsockname()[1])
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._run, daemon=True)
+        self._thread.start()
+
+    def _run(self) -> None:
+        while not self._stop.is_set():
+            try:
+                conn, _ = self._sock.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            try:
+                conn.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            try:
+                conn.close()
+            except OSError:
+                pass
+
+    def close(self) -> None:
+        self._stop.set()
+        try:
+            self._sock.close()
+        except OSError:
+            pass
+        self._thread.join(timeout=2.0)
+
+    def __enter__(self) -> "LoopbackSink":
+        return self
+
+    def __exit__(self, *exc: Any) -> bool:
+        self.close()
+        return False
 
 
 def start_xbeichen_s11(
     binary: str,
     work_dir: str,
     plugin_dir: str,
-    **kwargs: Any,
+    *,
+    eula_bytes: bytes,
+    rcon_password: Optional[str] = None,
+    forwarding: str = "none",
+    velocity_secret_file: Optional[str] = None,
+    vanilla_data: Optional[str] = None,
+    port: int = 0,
+    view_distance: int = 2,
+    compression: int = 256,
+    max_players: int = 20,
+    http_test_loopback_port: Optional[int] = None,
+    scrubber: Optional[SecretScrubber] = None,
 ) -> tuple[s2.ManagedProcess, int, int, str]:
-    cmd = build_xbeichen_s11_cmd(binary, work_dir, plugin_dir, **kwargs)
-    mp = s2.ManagedProcess(cmd, ready_regex=s2.READY_RE, label="xbeichen")
-    m = mp.wait_ready(timeout=25.0)
+    """Starts xbeichen using validated EULA copy, private TOML secrets, and loopback only."""
+    if not eula_bytes:
+        raise E2EError("refusing to start backend without a validated preexisting eula.txt")
+    binary = os.path.abspath(binary)
+    work_dir = os.path.abspath(work_dir)
+    plugin_dir = os.path.abspath(plugin_dir)
+    if vanilla_data:
+        vanilla_data = os.path.abspath(vanilla_data)
+    install_eula_copy(work_dir, eula_bytes)
+    if rcon_password is None:
+        rcon_password = secrets.token_hex(24)
+    if not rcon_password:
+        raise E2EError("RCON password must not be empty")
+    if scrubber is not None:
+        scrubber.add(rcon_password)
+    if forwarding == "modern":
+        if not velocity_secret_file or not os.path.isfile(velocity_secret_file):
+            raise E2EError("modern forwarding requires an existing private secret file")
+        st = os.stat(velocity_secret_file)
+        if stat.S_IMODE(st.st_mode) & 0o077:
+            raise E2EError("forwarding secret file permissions must be private (0600)")
+    server_toml = os.path.join(work_dir, "server.toml")
+    write_private_file(
+        server_toml,
+        render_server_toml_s11(
+            rcon_password=rcon_password,
+            forwarding=forwarding,
+            velocity_secret_file=velocity_secret_file,
+            bind_port=port,
+            rcon_port=0,
+            view_distance=view_distance,
+            compression=compression,
+            max_players=max_players,
+        ),
+    )
+    cmd = build_xbeichen_s11_cmd(
+        binary,
+        work_dir,
+        plugin_dir,
+        port=port,
+        vanilla_data=vanilla_data,
+        view_distance=view_distance,
+        compression=compression,
+        max_players=max_players,
+        http_test_loopback_port=http_test_loopback_port,
+    )
+    mp = s2.ManagedProcess(
+        cmd,
+        cwd=work_dir,
+        env=clean_child_env(),
+        ready_regex=S11_SERVER_READY_RE,
+        label="xbeichen",
+    )
+    try:
+        m = mp.wait_ready(timeout=25.0)
+    except s2.E2EError as exc:
+        mp.stop()
+        raise E2EError(scrub_secrets(str(exc), scrubber)) from None
     return mp, int(m.group(1)), int(m.group(2)), m.group(4)
 
 
@@ -691,21 +1235,34 @@ def suite_2_live_14_plugin_matrix(
     server_bin: str,
     plugins_dir: str,
     vanilla_data: Optional[str],
+    eula_bytes: bytes,
+    *,
+    scrubber: Optional[SecretScrubber] = None,
 ) -> None:
+    if not eula_bytes:
+        raise E2EError("live suite requires a validated preexisting eula.txt")
+    rcon_password = secrets.token_hex(24)
+    if scrubber is not None:
+        scrubber.add(rcon_password)
     with tempfile.TemporaryDirectory(prefix="xb_s11_live_") as work_dir:
-        mp, port, rcon_port, _ = start_xbeichen_s11(
-            server_bin,
-            work_dir,
-            plugins_dir,
-            port=0,
-            rcon_port=0,
-            rcon_password=DEFAULT_RCON_PASSWORD,
-            forwarding="none",
-            vanilla_data=vanilla_data,
-            view_distance=2,
-            compression=256,
-            accept_eula=True,
-        )
+        http_sink = LoopbackSink()
+        try:
+            mp, port, rcon_port, _ = start_xbeichen_s11(
+                server_bin,
+                work_dir,
+                plugins_dir,
+                eula_bytes=eula_bytes,
+                rcon_password=rcon_password,
+                forwarding="none",
+                vanilla_data=vanilla_data,
+                view_distance=2,
+                compression=256,
+                http_test_loopback_port=http_sink.port,
+                scrubber=scrubber,
+            )
+        except Exception:
+            http_sink.close()
+            raise
         alice: Optional[Stage11Client] = None
         bob: Optional[Stage11Client] = None
         rcon: Optional[s2.RconClient] = None
@@ -726,7 +1283,7 @@ def suite_2_live_14_plugin_matrix(
 
             # --- RCON auth & verify ALL 14 plugins loaded simultaneously ---
             rcon = s2.RconClient("127.0.0.1", rcon_port)
-            req_id, resp_id = rcon.auth(DEFAULT_RCON_PASSWORD)
+            req_id, resp_id = rcon.auth(rcon_password)
             if resp_id != req_id:
                 raise E2EError(f"RCON auth failed: resp_id={resp_id}, expected {req_id}")
 
@@ -1038,13 +1595,18 @@ def suite_2_live_14_plugin_matrix(
             )
 
             # 18. xb_worlds
-            _run_cmd_and_expect(alice, "/mv create lobby void flat 42", "lobby")
-            _run_cmd_and_expect(alice, "/mv gamerule doDaylightCycle false lobby", "doDaylightCycle")
-            _run_cmd_and_expect(alice, "/mv list", "lobby")
+            _run_cmd_and_expect(alice, "/mv create lobby void flat 42", "Created world 'lobby' (env=void gen=flat seed=42)")
+            _run_cmd_and_expect(alice, "/mv gamerule doDaylightCycle false lobby", "Set gamerule doDaylightCycle=false in 'lobby'")
+            _run_cmd_and_expect(alice, "/mv list", "lobby [void/flat,pvp]")
             worlds_out = assert_rcon_ok_exec(rcon, "xworlds")
-            if "lobby(" not in worlds_out:
-                raise E2EError(f"xb_worlds host state missing lobby: {worlds_out!r}")
-            _run_cmd_and_expect(alice, "/mv unload lobby", "lobby")
+            if "minecraft:lobby(name=lobby,env=normal,gen=flat," not in worlds_out:
+                raise E2EError(f"xb_worlds host state missing configured lobby: {worlds_out!r}")
+            daylight = assert_rcon_ok_exec(rcon, "execute in minecraft:lobby run gamerule advance_time")
+            if not re.search(r"\badvance_time\b.*\bfalse\b", daylight):
+                raise E2EError(f"xb_worlds lobby daylight override not applied: {daylight!r}")
+            _run_cmd_and_expect(alice, "/mv unload lobby", "Unloaded world 'lobby'")
+            if "minecraft:lobby(" in assert_rcon_ok_exec(rcon, "xworlds"):
+                raise E2EError("xb_worlds host retained lobby after unload")
             print(f"  [ok] 18/{len(MIT_PLUGINS)} xb_worlds: create/gamerule/list/unload ({worlds_out})")
 
             # 19. xb_npcs
@@ -1290,7 +1852,11 @@ def suite_2_live_14_plugin_matrix(
             rc = mp.wait_exit(timeout=10.0)
             if rc != 0:
                 raise E2EError(
-                    f"expected clean exit code 0 after RCON stop, got {rc}\nstderr:\n{mp.stderr_text()}"
+                    scrub_secrets(
+                        f"expected clean exit code 0 after RCON stop, got {rc}\n"
+                        f"stderr:\n{mp.stderr_text()}",
+                        scrubber,
+                    )
                 )
 
             # --- Cold-restart persistence verification (fresh server #2 on same work_dir/plugins_dir) ---
@@ -1298,14 +1864,14 @@ def suite_2_live_14_plugin_matrix(
                 server_bin,
                 work_dir,
                 plugins_dir,
-                port=0,
-                rcon_port=0,
-                rcon_password=DEFAULT_RCON_PASSWORD,
+                eula_bytes=eula_bytes,
+                rcon_password=rcon_password,
                 forwarding="none",
                 vanilla_data=vanilla_data,
                 view_distance=2,
                 compression=256,
-                accept_eula=True,
+                http_test_loopback_port=http_sink.port,
+                scrubber=scrubber,
             )
             alice2 = Stage11Client("127.0.0.1", port2, "Alice")
             alice2.complete_login(forwarding_secret=None)
@@ -1313,7 +1879,7 @@ def suite_2_live_14_plugin_matrix(
             alice2.wait_play_ready(expected_chunks=25)
 
             rcon2 = s2.RconClient("127.0.0.1", rcon_port2)
-            req_id2, resp_id2 = rcon2.auth(DEFAULT_RCON_PASSWORD)
+            req_id2, resp_id2 = rcon2.auth(rcon_password)
             if resp_id2 != req_id2:
                 raise E2EError(f"server #2 RCON auth failed: resp_id={resp_id2}, expected {req_id2}")
 
@@ -1336,7 +1902,11 @@ def suite_2_live_14_plugin_matrix(
             rc2 = mp2.wait_exit(timeout=10.0)
             if rc2 != 0:
                 raise E2EError(
-                    f"expected clean exit code 0 on server #2 after RCON stop, got {rc2}\nstderr:\n{mp2.stderr_text()}"
+                    scrub_secrets(
+                        f"expected clean exit code 0 on server #2 after RCON stop, got {rc2}\n"
+                        f"stderr:\n{mp2.stderr_text()}",
+                        scrubber,
+                    )
                 )
             mp2 = None
             print(
@@ -1357,10 +1927,11 @@ def suite_2_live_14_plugin_matrix(
             if bob is not None:
                 bob.close()
             mp.stop()
+            http_sink.close()
 
 
 # ---------------------------------------------------------------------------
-# Suite 3 — Live `beichenmc-proxy` -> 14-Plugin `xbeichen`
+# Suite 3 — Live proxy -> 27-Plugin `xbeichen`
 # ---------------------------------------------------------------------------
 
 
@@ -1369,102 +1940,131 @@ def suite_3_proxy_14_plugins(
     proxy_bin: str,
     plugins_dir: str,
     vanilla_data: Optional[str],
+    eula_bytes: bytes,
+    *,
+    proxy_role: str = "auto",
+    scrubber: Optional[SecretScrubber] = None,
 ) -> None:
-    if not os.path.isfile(proxy_bin):
-        raise E2EError(f"proxy binary not found: {proxy_bin}")
-    proxy_port = s2.pick_free_loopback_port()
+    if not eula_bytes:
+        raise E2EError("proxy suite requires a validated preexisting eula.txt")
+    abs_proxy_bin = os.path.abspath(proxy_bin)
+    resolved_role = resolve_proxy_role(proxy_role, abs_proxy_bin, server_bin)
+    validate_proxy_selection(server_bin, abs_proxy_bin, resolved_role)
+    rcon_password = secrets.token_hex(24)
+    forwarding_secret = secrets.token_hex(32)
+    if scrubber is not None:
+        scrubber.add(rcon_password)
+        scrubber.add(forwarding_secret)
+    http_sink = LoopbackSink()
+    try:
+        proxy_port = s2.pick_free_loopback_port()
+        with tempfile.TemporaryDirectory(prefix="xb_s11_proxy_") as tmp:
+            be_dir = os.path.join(tmp, "backend")
+            px_dir = os.path.join(tmp, "proxy")
+            os.makedirs(be_dir, mode=0o700, exist_ok=True)
+            os.makedirs(px_dir, mode=0o700, exist_ok=True)
+            install_eula_copy(be_dir, eula_bytes)
+            install_eula_copy(px_dir, eula_bytes)
+            secret_file = os.path.join(tmp, "forwarding.secret")
+            write_new_private_file(secret_file, forwarding_secret)
 
-    with tempfile.TemporaryDirectory(prefix="xb_s11_proxy_") as tmp:
-        be_dir = os.path.join(tmp, "backend")
-        px_dir = os.path.join(tmp, "proxy")
-        os.makedirs(be_dir, exist_ok=True)
-        os.makedirs(px_dir, exist_ok=True)
-
-        be_mp, be_port, rcon_port, _ = start_xbeichen_s11(
-            server_bin,
-            be_dir,
-            plugins_dir,
-            port=0,
-            rcon_port=0,
-            rcon_password=DEFAULT_RCON_PASSWORD,
-            forwarding="modern",
-            velocity_secret=DEFAULT_PROXY_SECRET,
-            vanilla_data=vanilla_data,
-            view_distance=2,
-            compression=256,
-            accept_eula=True,
-        )
-        px_mp: Optional[s2.ManagedProcess] = None
-        client: Optional[Stage11Client] = None
-        rcon: Optional[s2.RconClient] = None
-        try:
-            secret_file = os.path.join(px_dir, "forwarding.secret")
-            with open(secret_file, "w", encoding="utf-8") as fh:
-                fh.write(DEFAULT_PROXY_SECRET)
-            os.chmod(secret_file, 0o600)
-
-            cfg_file = os.path.join(px_dir, "velocity.toml")
-            with open(cfg_file, "w", encoding="utf-8") as fh:
-                fh.write(s2.build_proxy_toml(proxy_port, be_port, secret_file))
-
-            px_cmd = [proxy_bin, "--config", cfg_file, "--accept-eula"]
-            if vanilla_data:
-                px_cmd.extend(["--data-dir", vanilla_data])
-            env = os.environ.copy()
-            env["BEICHEN_DISABLE_UPDATE_CHECK"] = "1"
-            px_mp = s2.ManagedProcess(
-                px_cmd,
-                cwd=px_dir,
-                env=env,
-                ready_regex=s2.PROXY_READY_RE,
-                label="beichenmc-proxy",
+            be_mp, be_port, rcon_port, _ = start_xbeichen_s11(
+                server_bin,
+                be_dir,
+                plugins_dir,
+                eula_bytes=eula_bytes,
+                rcon_password=rcon_password,
+                forwarding="modern",
+                velocity_secret_file=secret_file,
+                vanilla_data=vanilla_data,
+                view_distance=2,
+                compression=256,
+                http_test_loopback_port=http_sink.port,
+                scrubber=scrubber,
             )
-            px_mp.wait_ready(timeout=20.0)
-
-            client = Stage11Client("127.0.0.1", proxy_port, "Charlie")
-            client.complete_login(forwarding_secret=None, timeout=10.0)
-            client.complete_configuration(echo_known_packs=True, timeout=10.0)
-            client.wait_play_ready(expected_chunks=25, timeout=10.0)
-
-            rcon = s2.RconClient("127.0.0.1", rcon_port)
-            req_id, resp_id = rcon.auth(DEFAULT_RCON_PASSWORD)
-            if resp_id != req_id:
-                raise E2EError(f"proxy suite RCON auth failed: resp_id={resp_id}, expected {req_id}")
-
-            xplugins_out = assert_rcon_ok_exec(rcon, "xplugins")
-            assert_all_plugins_loaded(xplugins_out, MIT_PLUGINS)
-
-            # Non-op commands allowed through xb_cmdhide (/sit, /pl)
-            _run_cmd_and_expect(client, "/sit", "Pose set to sit")
-            _run_cmd_and_expect(client, "/pl", "Plugins (0):")
-
-            # Grant op to Charlie so /cc alias & /voicechat bypass cmdhide default group
-            assert_rcon_ok_exec(rcon, "op Charlie")
-            _run_cmd_and_expect(client, "/cc green", "green", case_insensitive=True)
-            _run_cmd_and_expect(client, "/voicechat status", "[VoiceChat")
-
-            rcon.exec("stop")
-            rcon.close()
-            rcon = None
-            rc = be_mp.wait_exit(timeout=10.0)
-            if rc != 0:
-                raise E2EError(
-                    f"proxy suite backend exited {rc} after RCON stop\nstderr:\n{be_mp.stderr_text()}"
+            px_mp: Optional[s2.ManagedProcess] = None
+            client: Optional[Stage11Client] = None
+            rcon: Optional[s2.RconClient] = None
+            try:
+                cfg_file = os.path.join(px_dir, "proxy.toml")
+                write_private_file(
+                    cfg_file,
+                    render_proxy_toml_s11(
+                        proxy_port,
+                        be_port,
+                        secret_file,
+                        proxy_role=resolved_role,
+                    ),
                 )
-            px_mp.stop()
-            px_mp = None
-            print(
-                f"PASS [Suite 3] Live beichenmc-proxy -> {len(MIT_PLUGINS)}-plugin xbeichen "
-                "(/sit, /pl, /cc green, /voicechat status, zero disconnects)"
-            )
-        finally:
-            if rcon is not None:
+                px_cmd = build_proxy_s11_cmd(abs_proxy_bin, cfg_file)
+                env = clean_child_env(
+                    proxy_vanilla_data=os.path.abspath(vanilla_data) if vanilla_data else None
+                )
+                px_mp = s2.ManagedProcess(
+                    px_cmd,
+                    cwd=px_dir,
+                    env=env,
+                    ready_regex=S11_PROXY_READY_RE,
+                    label="proxy",
+                )
+                try:
+                    px_mp.wait_ready(timeout=20.0)
+                except s2.E2EError as exc:
+                    px_mp.stop()
+                    raise E2EError(scrub_secrets(str(exc), scrubber)) from None
+
+                client = Stage11Client("127.0.0.1", proxy_port, "Charlie")
+                client.complete_login(forwarding_secret=None, timeout=10.0)
+                client.complete_configuration(echo_known_packs=True, timeout=10.0)
+                client.wait_play_ready(expected_chunks=25, timeout=10.0)
+
+                rcon = s2.RconClient("127.0.0.1", rcon_port)
+                req_id, resp_id = rcon.auth(rcon_password)
+                if resp_id != req_id:
+                    raise E2EError(
+                        f"proxy suite RCON auth failed: resp_id={resp_id}, expected {req_id}"
+                    )
+
+                xplugins_out = assert_rcon_ok_exec(rcon, "xplugins")
+                assert_all_plugins_loaded(xplugins_out, MIT_PLUGINS)
+
+                # Non-op commands allowed through xb_cmdhide (/sit, /pl)
+                _run_cmd_and_expect(client, "/sit", "Pose set to sit")
+                _run_cmd_and_expect(client, "/pl", "Plugins (0):")
+
+                # Grant op to Charlie so /cc alias & /voicechat bypass cmdhide default group
+                assert_rcon_ok_exec(rcon, "op Charlie")
+                _run_cmd_and_expect(client, "/cc green", "green", case_insensitive=True)
+                _run_cmd_and_expect(client, "/voicechat status", "[VoiceChat")
+
+                rcon.exec("stop")
                 rcon.close()
-            if client is not None:
-                client.close()
-            if px_mp is not None:
+                rcon = None
+                rc = be_mp.wait_exit(timeout=10.0)
+                if rc != 0:
+                    raise E2EError(
+                        scrub_secrets(
+                            f"proxy suite backend exited {rc} after RCON stop\n"
+                            f"stderr:\n{be_mp.stderr_text()}",
+                            scrubber,
+                        )
+                    )
                 px_mp.stop()
-            be_mp.stop()
+                px_mp = None
+                print(
+                    f"PASS [Suite 3] Live {resolved_role} proxy -> {len(MIT_PLUGINS)}-plugin xbeichen "
+                    "(/sit, /pl, /cc green, /voicechat status, zero disconnects)"
+                )
+            finally:
+                if rcon is not None:
+                    rcon.close()
+                if client is not None:
+                    client.close()
+                if px_mp is not None:
+                    px_mp.stop()
+                be_mp.stop()
+    finally:
+        http_sink.close()
 
 
 # ---------------------------------------------------------------------------
@@ -1473,25 +2073,33 @@ def suite_3_proxy_14_plugins(
 
 
 def run_self_test() -> None:
-    # 1. CLI arg parsing
+    # 1. CLI arg parsing (unified archive invocation + explicit Rust role)
     parsed = parse_args(
         [
+            "--skip-build",
+            "--build-dir",
+            "/tmp/unified",
+            "--proxy-bin",
+            "/tmp/unified/xbeichen_proxy",
             "--vanilla-data",
             "/vd",
-            "--proxy-bin",
-            "/px",
-            "--build-dir",
-            "/tmp/b",
-            "--skip-build",
+            "--eula-file",
+            "/tmp/eula.txt",
             "--keep-tmp",
         ]
     )
     assert parsed.vanilla_data == "/vd"
-    assert parsed.proxy_bin == "/px"
-    assert parsed.build_dir == "/tmp/b"
+    assert parsed.proxy_bin == "/tmp/unified/xbeichen_proxy"
+    assert parsed.build_dir == "/tmp/unified"
     assert parsed.skip_build is True
     assert parsed.keep_tmp is True
     assert parsed.self_test is False
+    assert parsed.eula_file == "/tmp/eula.txt"
+    assert parsed.proxy_role == "auto"
+    parsed_rust = parse_args(
+        ["--proxy-role", "external-rust", "--proxy-bin", "/tmp/beichenmc-proxy"]
+    )
+    assert parsed_rust.proxy_role == "external-rust"
 
     # 2. MIT plugin manifest completeness & uniqueness
     assert len(MIT_PLUGINS) == 27, f"expected 27 MIT plugins, got {len(MIT_PLUGINS)}"
@@ -1500,20 +2108,100 @@ def run_self_test() -> None:
         main_path = os.path.join(REPO_ROOT, "plugins", name, "main.blood")
         assert os.path.isfile(main_path), f"missing plugin source: {main_path}"
 
-    # 3. CLI command builder includes --plugin-dir
+    # 3. CLI command/config builders: no secret argv, no --accept-eula, Java-only Blood TOML
     argv = build_xbeichen_s11_cmd(
         "/tmp/xbeichen",
         "/tmp/work",
         "/tmp/plugins",
-        rcon_port=0,
-        rcon_password="xbtest",
-        forwarding="modern",
-        velocity_secret="sec",
+        port=0,
+        vanilla_data="/vd",
+        http_test_loopback_port=34567,
     )
     assert "--plugin-dir" in argv
     assert argv[argv.index("--plugin-dir") + 1] == "/tmp/plugins"
-    assert "--forwarding" in argv and "modern" in argv
-    assert "--velocity-secret" in argv and "sec" in argv
+    assert "--bind" in argv and argv[argv.index("--bind") + 1] == "127.0.0.1"
+    assert "--vanilla-data" in argv and argv[argv.index("--vanilla-data") + 1] == "/vd"
+    assert "--http-test-loopback" in argv
+    assert argv[argv.index("--http-test-loopback") + 1] == "34567"
+    for forbidden in (
+        "--accept-eula",
+        "--rcon-port",
+        "--rcon-password",
+        "--velocity-secret",
+        "--velocity-secret-file",
+        "--forwarding",
+    ):
+        assert forbidden not in argv, f"unexpected argv flag: {forbidden}"
+    fake_rcon = "unit-rcon-secret-not-argv"
+    fake_forward_secret_file = "/tmp/private/forwarding.secret"
+    assert fake_rcon not in argv and fake_forward_secret_file not in argv
+
+    server_toml = render_server_toml_s11(
+        rcon_password=fake_rcon,
+        forwarding="modern",
+        velocity_secret_file=fake_forward_secret_file,
+    )
+    assert "[rcon]" in server_toml and "enabled = true" in server_toml
+    assert f'password = "{fake_rcon}"' in server_toml
+    assert fake_forward_secret_file in server_toml
+    assert 'trusted_proxies = ["127.0.0.1"]' in server_toml
+
+    blood_cfg = render_proxy_toml_s11(
+        25577, 25566, fake_forward_secret_file, proxy_role="bundled"
+    )
+    assert 'bind = "127.0.0.1:25577"' in blood_cfg
+    assert 'xbeichen = "127.0.0.1:25566"' in blood_cfg
+    assert f'forwarding-secret-file = "{fake_forward_secret_file}"' in blood_cfg
+    assert "[geyser]" not in blood_cfg and "[bedrock]" not in blood_cfg
+    rust_cfg = render_proxy_toml_s11(
+        25577, 25566, fake_forward_secret_file, proxy_role="external-rust"
+    )
+    assert "[geyser]" in rust_cfg and "enabled = false" in rust_cfg
+
+    proxy_cmd = build_proxy_s11_cmd("/tmp/xbeichen_proxy", "/tmp/proxy.toml")
+    assert proxy_cmd == ["/tmp/xbeichen_proxy", "--config", "/tmp/proxy.toml"]
+    assert "--data-dir" not in proxy_cmd
+    assert "--accept-eula" not in proxy_cmd
+
+    env = clean_child_env(
+        {
+            "PATH": "/usr/bin",
+            "HOME": "/tmp",
+            "BEICHEN_ACCEPT_EULA": "1",
+            "BEICHEN_DATA_DIR": "/bad",
+            "BEICHEN_STANDALONE_BIND": "0.0.0.0:25565",
+            "BEICHEN_UPDATE_CHECK_URL": "https://example.invalid/update",
+        },
+        proxy_vanilla_data="/vd",
+    )
+    assert "BEICHEN_ACCEPT_EULA" not in env
+    assert "BEICHEN_STANDALONE_BIND" not in env
+    assert "BEICHEN_UPDATE_CHECK_URL" not in env
+    assert env["BEICHEN_DISABLE_UPDATE_CHECK"] == "1"
+    assert env["BEICHEN_DATA_DIR"] == "/vd"
+
+    assert resolve_proxy_role(
+        "auto", "/tmp/unified/xbeichen_proxy", "/tmp/unified/xbeichen"
+    ) == "bundled"
+    assert resolve_proxy_role(
+        "auto", "/tmp/rust/beichenmc-proxy", "/tmp/unified/xbeichen"
+    ) == "external-rust"
+    assert resolve_proxy_role(
+        "external-rust", "/tmp/custom-rust-proxy", "/tmp/unified/xbeichen"
+    ) == "external-rust"
+    assert S11_PROXY_READY_RE.search(
+        "Listening on /127.0.0.1:25577 — Done! XBeichen Proxy listening"
+    )
+    assert S11_PROXY_READY_RE.search(
+        "INFO Listening on /127.0.0.1:25577 — Done (0.4s)! beichenmc-proxy listening"
+    )
+    assert S11_PROXY_READY_RE.search("Listening on 127.0.0.1:25577")
+    try:
+        resolve_proxy_role("bogus", "/tmp/xbeichen_proxy")
+    except E2EError:
+        pass
+    else:
+        raise E2EError("expected invalid --proxy-role to be refused")
 
     # 4. Double-slash builder command encoding strips one leading slash
     raw = encode_chat_command("//pos1 5,-60,5")
@@ -1712,6 +2400,106 @@ def run_self_test() -> None:
     assert cs["custom_name_bytes_len"] > 0
     assert cs["lore"] == ["Click me"]
 
+    # 10. Focused live invocation + preexisting EULA validation/copy + refusal checks
+    valid_eula = b"# preexisting agreement\neula=true\n"
+    with tempfile.TemporaryDirectory(prefix="xb_s11_selftest_") as td:
+        source = os.path.join(td, "source-eula.txt")
+        with open(source, "wb") as fh:
+            fh.write(valid_eula)
+        os.chmod(source, 0o640)
+        raw, sha = load_validated_eula_file(source)
+        assert raw == valid_eula and len(sha) == 64
+        assert stat.S_IMODE(os.stat(source).st_mode) == 0o640
+
+        for bad in (
+            b"",
+            b"eula=false\n",
+            b"EULA=true\n",
+            b"eula=true\neula=false\n",
+            b"eula=true\x00\n",
+        ):
+            ok, _reason = parse_validated_eula_bytes(bad)
+            assert not ok, f"unexpected EULA acceptance for {bad!r}"
+
+        for bad_path in (os.path.join(td, "missing-eula.txt"), td):
+            try:
+                load_validated_eula_file(bad_path)
+            except E2EError:
+                continue
+            raise E2EError(f"expected EULA refusal for {bad_path}")
+
+        link_path = os.path.join(td, "symlink-eula.txt")
+        os.symlink(source, link_path)
+        try:
+            load_validated_eula_file(link_path)
+        except E2EError:
+            pass
+        else:
+            raise E2EError("expected symlink EULA refusal")
+
+        bad_source = os.path.join(td, "bad-eula.txt")
+        with open(bad_source, "wb") as fh:
+            fh.write(b"eula=false\n")
+        try:
+            load_validated_eula_file(bad_source)
+        except E2EError as exc:
+            assert "--eula-file" in str(exc)
+        else:
+            raise E2EError("expected declined EULA refusal")
+
+        try:
+            main(["--skip-build", "--build-dir", os.path.join(td, "missing-build")])
+        except E2EError as exc:
+            assert "--eula-file" in str(exc)
+        else:
+            raise E2EError("expected live run without --eula-file to be refused")
+
+        try:
+            main(
+                [
+                    "--skip-build",
+                    "--build-dir",
+                    os.path.join(td, "missing-build"),
+                    "--eula-file",
+                    bad_source,
+                ]
+            )
+        except E2EError as exc:
+            assert "rejected" in str(exc)
+        else:
+            raise E2EError("expected live run with declined --eula-file to be refused")
+
+        srv_dir = os.path.join(td, "server-copy")
+        proxy_dir = os.path.join(td, "proxy-copy")
+        srv_eula = install_eula_copy(srv_dir, raw)
+        proxy_eula = install_eula_copy(proxy_dir, raw)
+        assert srv_eula != proxy_eula
+        for dest in (srv_eula, proxy_eula):
+            assert stat.S_IMODE(os.stat(dest).st_mode) == 0o600
+            with open(dest, "rb") as fh:
+                assert fh.read() == valid_eula
+        install_eula_copy(srv_dir, raw)  # cold restart verifies existing copy
+
+        secret_path = os.path.join(td, "forwarding.secret")
+        write_new_private_file(secret_path, "unit-secret-value-not-argv")
+        assert stat.S_IMODE(os.stat(secret_path).st_mode) == 0o600
+        private_cfg = os.path.join(td, "server.toml")
+        write_private_file(private_cfg, "private = true\n")
+        assert stat.S_IMODE(os.stat(private_cfg).st_mode) == 0o600
+
+        scrubber = SecretScrubber()
+        scrubber.add(fake_rcon)
+        scrubber.add("unit-secret-value-not-argv")
+        scrubbed = scrub_secrets(
+            "leak unit-secret-value-not-argv and unit-rcon-secret-not-argv", scrubber
+        )
+        assert "unit-secret-value-not-argv" not in scrubbed
+        assert fake_rcon not in scrubbed
+
+        with open(source, "rb") as fh:
+            assert fh.read() == valid_eula
+        assert stat.S_IMODE(os.stat(source).st_mode) == 0o640
+
     print(f"PASS [self-test] stage11_e2e offline checks verified ({len(MIT_PLUGINS)} MIT plugins)")
 
 
@@ -1727,7 +2515,22 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     ap.add_argument("--self-test", action="store_true", help="run offline checks only")
     ap.add_argument("--skip-build", action="store_true", help="reuse artifacts in --build-dir")
     ap.add_argument("--vanilla-data", default=None, help="optional path to vanilla-data/")
-    ap.add_argument("--proxy-bin", default=None, help="optional path to beichenmc-proxy binary")
+    ap.add_argument(
+        "--eula-file",
+        default=None,
+        help="preexisting accepted regular eula.txt required for live tests (read-only)",
+    )
+    ap.add_argument(
+        "--proxy-bin",
+        default=None,
+        help="optional explicit xbeichen_proxy or Rust proxy binary",
+    )
+    ap.add_argument(
+        "--proxy-role",
+        default="auto",
+        choices=PROXY_ROLES,
+        help="proxy mode: auto, bundled, independent, or external-rust",
+    )
     ap.add_argument("--build-dir", default=None, help="directory for built xbeichen and plugins/")
     ap.add_argument("--keep-tmp", action="store_true", help="keep temp build directory")
     return ap.parse_args(argv)
@@ -1739,9 +2542,17 @@ def main(argv: Optional[list[str]] = None) -> int:
         run_self_test()
         return 0
 
+    # Live runs require one validated preexisting EULA before any build/temp/process.
+    eula_bytes, eula_sha = load_validated_eula_file(args.eula_file)
+    if args.proxy_role in ("independent", "external-rust") and not args.proxy_bin:
+        raise E2EError(f"--proxy-role {args.proxy_role} requires --proxy-bin")
+    scrubber = SecretScrubber()
+
     vanilla_data = args.vanilla_data
     if vanilla_data is None and os.path.isdir(s2.DEFAULT_VANILLA_DATA):
         vanilla_data = s2.DEFAULT_VANILLA_DATA
+    if vanilla_data is not None:
+        vanilla_data = os.path.abspath(vanilla_data)
 
     tmp_obj: Optional[tempfile.TemporaryDirectory[str]] = None
     try:
@@ -1771,12 +2582,39 @@ def main(argv: Optional[list[str]] = None) -> int:
         else:
             server_bin, plugins_dir, _ = suite_1_build_all(build_dir)
 
-        suite_2_live_14_plugin_matrix(server_bin, plugins_dir, vanilla_data)
+        if args.proxy_bin:
+            abs_proxy_bin = os.path.abspath(args.proxy_bin)
+            preflight_role = resolve_proxy_role(
+                args.proxy_role, abs_proxy_bin, server_bin
+            )
+            validate_proxy_selection(server_bin, abs_proxy_bin, preflight_role)
+
+        suite_2_live_14_plugin_matrix(
+            server_bin,
+            plugins_dir,
+            vanilla_data,
+            eula_bytes,
+            scrubber=scrubber,
+        )
 
         if args.proxy_bin:
-            suite_3_proxy_14_plugins(server_bin, args.proxy_bin, plugins_dir, vanilla_data)
+            suite_3_proxy_14_plugins(
+                server_bin,
+                args.proxy_bin,
+                plugins_dir,
+                vanilla_data,
+                eula_bytes,
+                proxy_role=args.proxy_role,
+                scrubber=scrubber,
+            )
         else:
             print("SKIP [Suite 3] --proxy-bin not provided")
+
+        final_eula_bytes, final_eula_sha = load_validated_eula_file(args.eula_file)
+        if final_eula_bytes != eula_bytes or final_eula_sha != eula_sha:
+            raise E2EError("--eula-file source was modified during the live run")
+    except E2EError as exc:
+        raise E2EError(scrubber.scrub(str(exc))) from None
     finally:
         if tmp_obj is not None:
             tmp_obj.cleanup()

@@ -1,0 +1,258 @@
+/// Deferred plugin container-loot roller executing against an exact managed
+/// dimension via the live loot table registry and RNG while preserving typed
+/// generated stack components and optional custom container title.
+namespace xb_server
+
+/// Maps `xb_loot.potion_name_to_id`'s table numbering back to its canonical
+/// vanilla potion name so container rolls agree with `xb_menu.potion_id_of`.
+priv fn rcl_loot_potion_name(loot_id: u8) -> str {
+    match loot_id {
+        1u8 => "minecraft:water",
+        2u8 => "minecraft:mundane",
+        3u8 => "minecraft:thick",
+        4u8 => "minecraft:awkward",
+        5u8 => "minecraft:night_vision",
+        6u8 => "minecraft:long_night_vision",
+        7u8 => "minecraft:invisibility",
+        8u8 => "minecraft:long_invisibility",
+        9u8 => "minecraft:leaping",
+        10u8 => "minecraft:long_leaping",
+        11u8 => "minecraft:strong_leaping",
+        12u8 => "minecraft:fire_resistance",
+        13u8 => "minecraft:long_fire_resistance",
+        14u8 => "minecraft:swiftness",
+        15u8 => "minecraft:long_swiftness",
+        16u8 => "minecraft:strong_swiftness",
+        17u8 => "minecraft:slowness",
+        18u8 => "minecraft:long_slowness",
+        19u8 => "minecraft:strong_slowness",
+        20u8 => "minecraft:healing",
+        21u8 => "minecraft:strong_healing",
+        22u8 => "minecraft:harming",
+        23u8 => "minecraft:strong_harming",
+        24u8 => "minecraft:poison",
+        25u8 => "minecraft:long_poison",
+        26u8 => "minecraft:strong_poison",
+        27u8 => "minecraft:regeneration",
+        28u8 => "minecraft:long_regeneration",
+        29u8 => "minecraft:strong_regeneration",
+        30u8 => "minecraft:strength",
+        31u8 => "minecraft:long_strength",
+        32u8 => "minecraft:strong_strength",
+        33u8 => "minecraft:weakness",
+        34u8 => "minecraft:long_weakness",
+        35u8 => "minecraft:luck",
+        36u8 => "minecraft:slow_falling",
+        37u8 => "minecraft:long_slow_falling",
+        38u8 => "minecraft:water_breathing",
+        39u8 => "minecraft:long_water_breathing",
+        40u8 => "minecraft:turtle_master",
+        _ => "",
+    }
+}
+
+/// Translates `xb_loot.potion_name_to_id` IDs into `xb_menu`'s symbolic
+/// `ItemStack.potion_id` space; becomes a no-op once `xb_loot` shares it.
+priv fn rcl_loot_potion_to_menu_id(loot_id: u8) -> u8 {
+    if loot_id == 0u8
+        || xb_loot.potion_name_to_id("minecraft:healing") == xb_menu.potion_id_of("minecraft:healing")
+    {
+        return loot_id
+    }
+    let name = rcl_loot_potion_name(loot_id)
+    if name.is_empty() {
+        return loot_id
+    }
+    let menu_id = xb_menu.potion_id_of(name)
+    if menu_id != 0u8 { menu_id } else { loot_id }
+}
+
+/// Inserts non-empty `stacks` into the first free slots of `c` by move
+/// (preserving all typed components) and applies a non-empty `title` to
+/// `c.custom_name`. Returns `(inserted_stacks, name_changed)`.
+priv fn rcl_insert_into_container(
+    mut c: xb_block_entities.ContainerBe,
+    move stacks: Vec<xb_menu.ItemStack>,
+    title: str,
+) -> (u64, bool) {
+    let name_changed = false
+    if !title.is_empty() && c.custom_name != title {
+        c.custom_name = xb_api.own_str(title)
+        name_changed = true
+    }
+    let inserted: u64 = 0u64
+    let next_slot: u64 = 0u64
+    let nslots = c.slots.len()
+    for st in move stacks {
+        if xb_menu.is_empty(st) {
+            continue
+        }
+        while next_slot < nslots && !xb_menu.is_empty(c.slots[next_slot]) {
+            next_slot += 1u64
+        }
+        if next_slot >= nslots {
+            break
+        }
+        let placed = move st
+        if placed.potion_id > 0u8 && !placed.components.contains("minecraft:potion_contents") {
+            placed.potion_id = rcl_loot_potion_to_menu_id(placed.potion_id)
+        }
+        c.slots[next_slot] = move placed
+        next_slot += 1u64
+        inserted += 1u64
+    }
+    (inserted, name_changed)
+}
+
+/// Immediately pushes refreshed menu contents to players in the active
+/// dimension who currently hold `pos` (or the paired chest half) open.
+priv fn rcl_refresh_open_viewers(
+    mut srv: ServerState,
+    pos: xb_math.BlockPos,
+) needs { xb_net.NetTransport } {
+    if srv.play_conns.is_empty() {
+        return
+    }
+    let pkey = pos.pack_long()
+    let conns = snapshot_play_conns(srv)
+    for i in 0..conns.len() {
+        let cid = conns[i]
+        if !player_in_active_dim(srv, cid) {
+            continue
+        }
+        let viewing = match srv.sessions.get_view(cid) {
+            .Some(s) => {
+                (s.open_container_kind == OPEN_CONT_CHEST
+                    && (s.open_container_pos == pkey || s.inventory.open_aux_pos == pkey))
+                    || (s.open_container_kind == OPEN_CONT_SHULKER
+                        && s.open_container_pos == pkey)
+            },
+            .None => false,
+        }
+        if !viewing {
+            continue
+        }
+        let .Some(s) = srv.sessions.remove(cid) else { continue }
+        let _ = wi_send_open_content(mut srv, mut s)
+        srv.sessions.insert(cid, move s)
+    }
+}
+
+priv fn rcl_apply_in_active_dim(
+    mut srv: ServerState,
+    pos: xb_math.BlockPos,
+    cpos: xb_math.ChunkPos,
+    table_id: str,
+    title: str,
+) -> Result<u64, str> needs { xb_net.NetTransport } {
+    if !srv.world.contains_chunk(cpos) {
+        return .Err("chunk (${cpos.x},${cpos.z}) is not loaded")
+    }
+    if !ensure_chest_block_at(mut srv, pos) {
+        return .Err("protected block at (${pos.x},${pos.y},${pos.z})")
+    }
+    let rolled: Vec<xb_menu.ItemStack> = Vec.new()
+    let items_view: Option<view xb_data.ItemRegistry> = match srv.item_registry {
+        .Some(reg) => .Some(reg),
+        .None => .None,
+    }
+    xb_loot.roll_loot(
+        srv.stage7.loot_reg,
+        table_id,
+        xb_loot.LootContext.default(),
+        items_view,
+        mut srv.stage8.loot_rng,
+        mut rolled,
+    )
+    let .Some(owned) = srv.stage6.block_entities.remove(pos) else {
+        return .Err("missing container block entity at (${pos.x},${pos.y},${pos.z})")
+    }
+    let inserted: u64 = 0u64
+    let name_changed = false
+    let valid_container = true
+    match move owned {
+        .Chest(c) => {
+            let (n, ch) = rcl_insert_into_container(mut c, move rolled, title)
+            inserted = n
+            name_changed = ch
+            srv.stage6.block_entities.insert(pos, xb_block_entities.BlockEntity.Chest(move c))
+        },
+        .Barrel(c) => {
+            let (n, ch) = rcl_insert_into_container(mut c, move rolled, title)
+            inserted = n
+            name_changed = ch
+            srv.stage6.block_entities.insert(pos, xb_block_entities.BlockEntity.Barrel(move c))
+        },
+        .ShulkerBox(c) => {
+            let (n, ch) = rcl_insert_into_container(mut c, move rolled, title)
+            inserted = n
+            name_changed = ch
+            srv.stage6.block_entities.insert(pos, xb_block_entities.BlockEntity.ShulkerBox(move c))
+        },
+        other => {
+            valid_container = false
+            srv.stage6.block_entities.insert(pos, move other)
+        },
+    }
+    if !valid_container {
+        return .Err("non-container block entity at (${pos.x},${pos.y},${pos.z})")
+    }
+    if inserted > 0u64 || name_changed {
+        srv.stage6.block_entities.touch()
+        stage6_mark_chunk_dirty(mut srv, cpos)
+        stage6_broadcast_be_at(mut srv, pos)
+        rcl_refresh_open_viewers(mut srv, pos)
+    }
+    .Ok(inserted)
+}
+
+/// Rolls `table` using the live loot registry and RNG into a container at
+/// `(x, y, z)` in `world`, preserving typed item components and optional
+/// `title`. Fails on unknown/empty world, unknown/empty table, out-of-bounds
+/// `y`, unreadable chunk, or protected destination before mutating loot RNG
+/// or container contents. Returns the true count of inserted non-empty stacks.
+pub fn dispatch_roll_container_loot_action(
+    mut srv: ServerState,
+    owner: str,
+    world: str,
+    x: i32,
+    y: i32,
+    z: i32,
+    table: str,
+    title: str,
+) -> Result<u64, str> needs { std.sys.Fs, xb_net.NetTransport } {
+    let _ = owner
+    let dim = we_resolve_dim(srv, world)?
+    let table_id = table.trim()
+    if table_id.is_empty() {
+        return .Err("empty loot table")
+    }
+    if srv.stage7.loot_reg.get_view(table_id).is_none() {
+        return .Err("unknown loot table '$table_id'")
+    }
+    let (min_y, max_y_excl) = managed_height_bounds(srv, dim)
+    if y < min_y || y >= max_y_excl {
+        return .Err("y=$y out of bounds [$min_y, $max_y_excl)")
+    }
+    let pos = xb_math.BlockPos.new(x, y, z)
+    let cpos = pos.chunk_pos()
+    if !ensure_dim_chunk_fs(mut srv, dim, cpos) {
+        return .Err("failed to load chunk (${cpos.x},${cpos.z}) in '${world.trim()}'")
+    }
+    let target_code = s8_dim_to_u8(dim)
+    let need_swap = srv.active_dim != target_code
+    let resume = if need_swap { dim_suspend(mut srv) } else { 0u8 }
+    let entered = if need_swap { dim_enter(mut srv, dim) } else { false }
+    if need_swap && target_code != 0u8 && !entered {
+        dim_resume(mut srv, resume)
+        return .Err("failed to enter world '${world.trim()}'")
+    }
+    let res = rcl_apply_in_active_dim(mut srv, pos, cpos, table_id, title)
+    if need_swap {
+        if entered {
+            dim_leave(mut srv)
+        }
+        dim_resume(mut srv, resume)
+    }
+    res
+}

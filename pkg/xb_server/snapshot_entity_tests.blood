@@ -1,0 +1,842 @@
+/// Tests for scoped non-player cleanup, paired dynamic state, multi-arena isolation,
+/// and disk snapshot round-trip fidelity in `world_snapshot`.
+namespace xb_server
+
+priv fn set_test_spawn_item(
+    mut srv: ServerState,
+    dim_code: u8,
+    x: f64,
+    y: f64,
+    z: f64,
+    item_id: u32,
+    count: u8,
+) -> (u32, i32) {
+    let eid = srv.next_entity_id
+    srv.next_entity_id += 1
+    let h = srv.entities.spawn(xb_entity.EntityRow {
+        entity_id: eid,
+        gen: 1u32,
+        kind: .DroppedItem,
+        alive: true,
+        x,
+        y,
+        z,
+        vx: 0.0,
+        vy: 0.0,
+        vz: 0.0,
+        yaw: 0.0f32,
+        pitch: 0.0f32,
+        half_w: 0.125,
+        height: 0.25,
+        health: 5.0f32,
+        max_health: 5.0f32,
+        absorption: 0.0f32,
+        flags: 0u16,
+        hurt_time: 0u8,
+        invuln_ticks: 0u8,
+        on_ground: true,
+        age_ticks: 0u32,
+        owner_entity_id: 0,
+        item_id,
+        item_count: count,
+        pickup_delay: 0u16,
+    })
+    srv.spatial.insert(h.slot, x, z)
+    srv.ground_stacks.insert(eid, xb_menu.ItemStack.new(item_id, count, 64u8))
+    tr_note_table_entity(mut srv, eid, dim_code, srv.dropped_item_entity_type_id)
+    (h.slot, eid)
+}
+
+priv fn set_test_spawn_proj_pair(
+    mut srv: ServerState,
+    dim_code: u8,
+    owner_eid: i32,
+    x: f64,
+    y: f64,
+    z: f64,
+) -> (u32, i32) {
+    let eid = srv.next_entity_id
+    srv.next_entity_id += 1
+    let h = srv.entities.spawn(xb_entity.EntityRow {
+        entity_id: eid,
+        gen: 1u32,
+        kind: .Arrow,
+        alive: true,
+        x,
+        y,
+        z,
+        vx: 0.0,
+        vy: 0.0,
+        vz: 0.0,
+        yaw: 0.0f32,
+        pitch: 0.0f32,
+        half_w: 0.25,
+        height: 0.25,
+        health: 1.0f32,
+        max_health: 1.0f32,
+        absorption: 0.0f32,
+        flags: 0u16,
+        hurt_time: 0u8,
+        invuln_ticks: 0u8,
+        on_ground: false,
+        age_ticks: 1u32,
+        owner_entity_id: owner_eid,
+        item_id: 0u32,
+        item_count: 0u8,
+        pickup_delay: 0u16,
+    })
+    tr_note_table_entity(mut srv, eid, dim_code, 6)
+    srv.projectiles.push(xb_combat.Projectile {
+        kind: .Arrow,
+        owner_id: owner_eid,
+        x,
+        y,
+        z,
+        vx: 0.0,
+        vy: 0.0,
+        vz: 0.0,
+        base_damage: 2.0f32,
+        power_level: 0u8,
+        punch_level: 0u8,
+        is_crit: false,
+        potion_effect_id: 0u8,
+        age_ticks: 1u32,
+        in_ground: false,
+        alive: true,
+        pierce_level: 0u8,
+        pierce_skip_entity: -1i32,
+        pierce_skip_ticks: 0u8,
+    })
+    (h.slot, eid)
+}
+
+priv fn set_test_extra(eid: i32, kind: u8, dim_code: u8, x: f64, y: f64, z: f64, size: i32) -> S8ExtraEntity {
+    S8ExtraEntity {
+        entity_id: eid,
+        kind,
+        dim: dim_code,
+        x,
+        y,
+        z,
+        vx: 0.0,
+        vy: 0.0,
+        vz: 0.0,
+        yaw: 0.0f32,
+        pitch: 0.0f32,
+        on_ground: true,
+        age: 1u32,
+        fuse: 0,
+        size,
+        no_ai: false,
+        in_ground: false,
+        alive: true,
+    }
+}
+
+priv fn set_test_orb(eid: i32, dim_code: u8, x: f64, y: f64, z: f64) -> S8XpOrb {
+    S8XpOrb {
+        entity_id: eid,
+        dim: dim_code,
+        x,
+        y,
+        z,
+        vx: 0.0,
+        vy: 0.0,
+        vz: 0.0,
+        yaw: 0.0f32,
+        value: 5,
+        count: 1,
+        age: 1u32,
+        on_ground: true,
+        following: 0,
+        alive: true,
+    }
+}
+
+priv fn set_test_s7_fb(eid: i32, x: f64, y: f64, z: f64) -> S7FallingBlock {
+    S7FallingBlock {
+        entity_id: eid,
+        pos_x: x,
+        pos_y: y,
+        pos_z: z,
+        vel_x: 0.0,
+        vel_y: 0.0,
+        vel_z: 0.0,
+        state_id: DEFAULT_STONE_STATE_ID,
+        start_y: y,
+        fall_ticks: 1u32,
+        hurt_entities: false,
+        alive: true,
+    }
+}
+
+priv fn set_test_s6_fb(x: f64, y: f64, z: f64) -> xb_blocks.FallingBlockEntity {
+    xb_blocks.FallingBlockEntity {
+        pos_x: x,
+        pos_y: y,
+        pos_z: z,
+        vy: -0.04,
+        state_id: DEFAULT_STONE_STATE_ID,
+        start_y: y,
+        fall_ticks: 1u32,
+        hurt_entities: false,
+        alive: true,
+    }
+}
+
+priv fn set_test_suspended_nbt(id: str, x: f64, y: f64, z: f64) -> xb_nbt.NbtCompound {
+    let tag = xb_nbt.NbtCompound.new()
+    tag.put_str("id", xb_api.own_str(id))
+    let pos_list = xb_nbt.NbtList.with_capacity(3u64)
+    pos_list.push(xb_nbt.NbtTag.Double(x))
+    pos_list.push(xb_nbt.NbtTag.Double(y))
+    pos_list.push(xb_nbt.NbtTag.Double(z))
+    tag.insert("Pos", xb_nbt.NbtTag.List(move pos_list))
+    tag
+}
+
+priv fn set_test_spawn_vp(mut srv: ServerState, world: str, dim_code: u8, x: f64, y: f64, z: f64) -> i32 {
+    let eid = srv.next_entity_id
+    srv.next_entity_id += 1
+    let eq: Vec<xb_menu.ItemStack> = Vec.with_capacity(VP_EQUIP_SLOT_COUNT)
+    for _ in 0u64..VP_EQUIP_SLOT_COUNT {
+        eq.push(xb_menu.ItemStack.empty())
+    }
+    let vp = VirtualPlayerEntry {
+        entity_id: eid,
+        owner: xb_api.own_str("owner_vp"),
+        key: xb_api.own_str("vp_keep"),
+        owner_key: xb_api.own_str("owner_vp:vp_keep"),
+        uuid: vp_uuid_for("owner_vp", "vp_keep"),
+        profile_name: xb_api.own_str("VpKeep"),
+        display_name: xb_api.own_str("VpKeep"),
+        has_custom_display: false,
+        skin_value: "",
+        skin_signature: "",
+        world: xb_api.own_str(world),
+        dim: dim_code,
+        x,
+        y,
+        z,
+        vx: 0.0,
+        vy: 0.0,
+        vz: 0.0,
+        fall_distance: 0.0,
+        impulse_y: .None,
+        yaw: 0.0f32,
+        pitch: 0.0f32,
+        on_ground: true,
+        in_water: false,
+        in_cobweb: false,
+        health: VP_DEFAULT_HEALTH,
+        max_health: VP_DEFAULT_HEALTH,
+        absorption: 0.0f32,
+        food: xb_player.FoodStats.new(),
+        effects: xb_player.EffectSet.new(),
+        dead: false,
+        listed: true,
+        crouching: false,
+        sprinting: false,
+        using_item: false,
+        using_hand: 0u8,
+        using_ticks: 0i32,
+        use_duration: 0i32,
+        selected_slot: 0u8,
+        ticks_since_attack: 20u32,
+        input_active: false,
+        input_fwd: 0.0f32,
+        input_strafe: 0.0f32,
+        input_jump: false,
+        input_sprint: false,
+        input_sneak: false,
+        input_yaw: 0.0f32,
+        input_pitch: 0.0f32,
+        fire_ticks: 0,
+        hurt_invuln_ticks: 0u8,
+        last_hurt_raw: 0.0f32,
+        shield_cooldown_ticks: 0u16,
+        wind_charge_cooldown_ticks: 0u16,
+        equipment: move eq,
+        inventory: vp_empty_inventory(),
+        profile_sent_to: Set.new(),
+        last_sent_entity_flags: 0u8,
+        last_sent_pose: 0,
+        last_sent_living_flags: 0u8,
+        last_sent_health: VP_DEFAULT_HEALTH,
+        last_sent_absorption: 0.0f32,
+        last_sent_attr_hash: 0u64,
+        k_entity_id: xb_api.own_str("host.virtual.vp_keep.entity_id"),
+        k_hp: xb_api.own_str("host.virtual.vp_keep.hp"),
+        k_by_id: xb_api.own_str("host.virtual.id.$eid"),
+        k_is_bot: vp_kv_key_is_bot("vp_keep"),
+        k_world: vp_kv_key_world("vp_keep"),
+        k_selected: vp_kv_key_selected("vp_keep"),
+        s_entity_id: xb_api.own_str("$eid"),
+        s_hp: xb_api.own_str("20"),
+    }
+    srv.virtual_players.entries.insert(eid, move vp)
+    eid
+}
+
+priv fn set_test_spawn_mob(
+    mut srv: ServerState,
+    kind: xb_mobs.MobKind,
+    x: f64,
+    y: f64,
+    z: f64,
+) -> u32 {
+    let next_u = srv.next_entity_id.cast_unsigned()
+    if srv.stage8.mobs.next_entity_id < next_u {
+        srv.stage8.mobs.next_entity_id = next_u
+    }
+    let ueid = srv.stage8.mobs.spawn_mob(kind, x, y, z)
+    let after = srv.stage8.mobs.next_entity_id.cast_signed()
+    if after > srv.next_entity_id {
+        srv.next_entity_id = after
+    }
+    ueid
+}
+
+priv fn set_test_has_extra_eid(srv: ServerState, eid: i32) -> bool {
+    for i in 0u64..srv.stage8.extras.len() {
+        if srv.stage8.extras[i].entity_id == eid {
+            return true
+        }
+    }
+    false
+}
+
+priv fn set_test_has_orb_eid(srv: ServerState, eid: i32) -> bool {
+    for i in 0u64..srv.stage8.xp_orbs.len() {
+        if srv.stage8.xp_orbs[i].entity_id == eid {
+            return true
+        }
+    }
+    false
+}
+
+priv fn set_test_has_s7_fb(srv: ServerState, eid: i32) -> bool {
+    for i in 0u64..srv.stage7.falling_blocks.len() {
+        if srv.stage7.falling_blocks[i].entity_id == eid {
+            return true
+        }
+    }
+    false
+}
+
+test "world snapshot restore cleans non-player objects without drops and preserves players and outside state" {
+    provide { std.sys.MemFs, xb_plugins.HotLoader.Noop } {
+        let cfg = ServerConfig.default()
+        cfg.compression_threshold = -1
+        cfg.view_distance = 2u8
+        let srv = ServerState.minimal(move cfg)
+        let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+        let hub_lay = hub.share()
+        provide { xb_net.NetTransport.Loopback(hub_lay) } {
+            let alice = join_offline_player(mut srv, hub, "Alice")
+            let _ = drain_s2c(hub, alice)
+            let alice_eid: i32 = match srv.sessions.remove(alice.raw) {
+                .Some(s) => {
+                    s.x = 3.5
+                    s.y = -59.0
+                    s.z = 3.5
+                    let aeid = s.entity_id
+                    srv.sessions.insert(alice.raw, move s)
+                    aeid
+                },
+                .None => { assert false; -1i32 },
+            }
+            let vp_eid = set_test_spawn_vp(mut srv, "overworld", 0u8, 4.5, -59.0, 4.5)
+
+            let p_saved = xb_math.BlockPos.new(2, -60, 2)
+            let p_extra = xb_math.BlockPos.new(3, -60, 2)
+            let p_sign = xb_math.BlockPos.new(4, -60, 2)
+            let p_out = xb_math.BlockPos.new(7, -60, 2)
+            assert srv.world.set_block_checked(p_saved, xb_redstone.SYM_CHEST)
+            assert srv.world.set_block_checked(p_out, DEFAULT_STONE_STATE_ID)
+            let chest = xb_block_entities.ContainerBe.new()
+            chest.slots[0] = xb_menu.ItemStack.new(7u32, 4u8, 64u8)
+            srv.stage6.block_entities.insert(p_saved, xb_block_entities.BlockEntity.Chest(move chest))
+
+            // Capture box (2,-60,2)..(6,-56,6) => half-open [2,7) x [-60,-55) x [2,7).
+            assert world_snapshot(
+                mut srv,
+                "owner_e",
+                .Snapshot { world: "overworld", id: "arena", x1: 2, y1: -60, z1: 2, x2: 6, y2: -56, z2: 6 },
+            ).is_ok()
+
+            // Mutate blocks, clear chest, and seed paired dynamic state inside and outside.
+            assert srv.world.set_block_checked(p_extra, DEFAULT_GLOWSTONE_STATE_ID)
+            assert srv.world.set_block_checked(p_sign, DEFAULT_DIRT_STATE_ID)
+            srv.stage6.block_entities.insert(
+                p_saved,
+                xb_block_entities.BlockEntity.Chest(xb_block_entities.ContainerBe.new()),
+            )
+            srv.stage6.sign_editors.insert(alice.raw, p_saved.pack_long())
+            srv.stage6.lid_counts.insert(p_saved.pack_long(), 1u32)
+            srv.stage6.lid_recheck.insert(p_saved.pack_long(), srv.tick + 5u64)
+            srv.stage6.arrow_buttons.insert(p_extra.pack_long(), srv.tick + 10u64)
+            srv.stage6.fire_tick_due.insert(p_extra.pack_long(), srv.tick + 10u64)
+            srv.stage6.fluids.schedule_tick(p_extra, .Water, srv.tick)
+            srv.stage6.fluids.schedule_tick(p_out, .Water, srv.tick)
+            assert srv.stage6.redstone.scheduler.schedule(p_extra, 1u32, srv.tick, 2u64, xb_redstone.TickPriority.Normal)
+            assert srv.stage6.redstone.scheduler.schedule(p_out, 1u32, srv.tick, 2u64, xb_redstone.TickPriority.Normal)
+            srv.stage6.redstone.moving_pistons.push(xb_redstone.MovingPiston {
+                pos: p_extra,
+                moved: DEFAULT_STONE_STATE_ID,
+                direction: .Up,
+                extending: true,
+                source: true,
+                progress: 0.5f32,
+                progress_o: 0.0f32,
+                last_ticked: srv.tick,
+            })
+            srv.stage6.redstone.moving_pistons.push(xb_redstone.MovingPiston {
+                pos: p_out,
+                moved: DEFAULT_STONE_STATE_ID,
+                direction: .Up,
+                extending: true,
+                source: true,
+                progress: 0.5f32,
+                progress_o: 0.0f32,
+                last_ticked: srv.tick,
+            })
+            srv.stage6.redstone.block_events.push(xb_redstone.BlockEvent {
+                pos: p_extra,
+                block_id: 1u32,
+                b0: 0u8,
+                b1: 0u8,
+            })
+            srv.stage6.redstone.block_events.push(xb_redstone.BlockEvent {
+                pos: p_out,
+                block_id: 1u32,
+                b0: 0u8,
+                b1: 0u8,
+            })
+
+            // Mob inside with paired side state, plus mob outside on upper boundary (x = 7.0).
+            let in_mob = set_test_spawn_mob(mut srv, .Cow, 3.0, -59.0, 3.0)
+            let in_mob_i = in_mob.cast_signed()
+            srv.stage8.mob_love_cause.insert(in_mob, 1u32)
+            srv.stage8.zombie_door_ticks.insert(in_mob, 12u16)
+            srv.stage8.villager_food.insert(in_mob, 5)
+            srv.stage8.mob_inventory.insert(in_mob, [xb_menu.ItemStack.new(3u32, 1u8, 64u8)])
+            srv.stage8.last_sent_pos.insert(in_mob, (3.0, -59.0, 3.0))
+            srv.stage8.last_sent_ang.insert(in_mob, (0u8, 0u8, true))
+            srv.stage8.last_sent_on_fire.insert(in_mob, false)
+            srv.stage8.last_sent_vel.insert(in_mob_i, (0.0, 0.0, 0.0))
+            let tags_in: Set<str> = Set.new()
+            let _ = tags_in.insert("temp")
+            srv.stage7.entity_tags.insert(in_mob_i, move tags_in)
+            let _ = srv.stage7.entity_no_ai.insert(in_mob_i)
+            let _ = srv.stage7.entity_invulnerable.insert(in_mob_i)
+            srv.stage7.attr_modifiers.insert("$in_mob_i:speed|boost", ("add", 0.2))
+            srv.stage8.last_summon_eid = in_mob_i
+            srv.spectate_targets.insert(alice.raw, in_mob_i)
+
+            let out_mob = set_test_spawn_mob(mut srv, .Cow, 7.0, -59.0, 3.0)
+
+            // Vehicle inside with real player Alice riding it.
+            let boat_u = set_test_spawn_mob(mut srv, .Boat, 3.5, -59.0, 3.5)
+            let boat_i = boat_u.cast_signed()
+            srv.stage8.rider_vehicle.insert(alice_eid, boat_u)
+            srv.stage8.vehicle_passengers.insert(boat_u, [alice_eid])
+            srv.stage8.pending_root_mount.insert(alice_eid, (boat_i, boat_i))
+
+            // Extra entities inside: slime (must not split/drop), item frame, leash knot, arrow.
+            let slime_eid = srv.next_entity_id
+            srv.next_entity_id += 1
+            srv.stage8.extras.push(set_test_extra(slime_eid, S8_EXTRA_SLIME, 0u8, 4.0, -59.0, 3.0, 2))
+            let _ = srv.stage8.sent_extra_add.insert(slime_eid)
+            srv.stage8.cloud_victims.insert(slime_eid, [])
+            srv.stage7.extra_summon_nbt.insert(slime_eid.cast_unsigned(), xb_nbt.NbtCompound.new())
+
+            let frame_eid = srv.next_entity_id
+            srv.next_entity_id += 1
+            srv.stage8.extras.push(set_test_extra(frame_eid, S8_EXTRA_ITEM_FRAME, 0u8, 5.0, -59.0, 3.0, 1))
+            let frame_key = xb_math.BlockPos.new(5, -59, 3).pack_long()
+            srv.stage6.last_comp_signals.insert(frame_key, 4u8)
+            srv.stage6.redstone.comparator_overrides.insert(frame_key, 4u8)
+
+            let knot_eid = srv.next_entity_id
+            srv.next_entity_id += 1
+            srv.stage8.extras.push(set_test_extra(knot_eid, S8_EXTRA_LEASH_KNOT, 0u8, 4.0, -58.0, 4.0, 1))
+            srv.stage8.mobs.leashed_to.insert(out_mob, knot_eid.cast_unsigned())
+
+            let out_extra_eid = srv.next_entity_id
+            srv.next_entity_id += 1
+            srv.stage8.extras.push(set_test_extra(out_extra_eid, S8_EXTRA_ARROW, 0u8, 7.0, -59.0, 3.0, 1))
+
+            // XP orbs, dropped items, paired combat projectiles, falling blocks, lightning bolts.
+            let in_orb = srv.next_entity_id
+            srv.next_entity_id += 1
+            srv.stage8.xp_orbs.push(set_test_orb(in_orb, 0u8, 3.0, -59.0, 4.0))
+            let out_orb = srv.next_entity_id
+            srv.next_entity_id += 1
+            srv.stage8.xp_orbs.push(set_test_orb(out_orb, 0u8, 7.0, -59.0, 4.0))
+
+            let (_, in_item_eid) = set_test_spawn_item(mut srv, 0u8, 3.0, -59.0, 5.0, 10u32, 2u8)
+            let (_, out_item_eid) = set_test_spawn_item(mut srv, 0u8, 7.0, -59.0, 5.0, 11u32, 1u8)
+
+            let (in_proj_slot, in_proj_eid) = set_test_spawn_proj_pair(mut srv, 0u8, alice_eid, 4.0, -59.0, 5.0)
+            srv.stage8.projectile_weapons.insert(in_proj_eid, xb_menu.ItemStack.new(20u32, 1u8, 1u8))
+            srv.stage8.projectile_kills.insert(in_proj_eid, [])
+            let (out_proj_slot, out_proj_eid) = set_test_spawn_proj_pair(mut srv, 0u8, alice_eid, 7.0, -59.0, 5.0)
+
+            let in_fb_eid = srv.next_entity_id
+            srv.next_entity_id += 1
+            srv.stage7.falling_blocks.push(set_test_s7_fb(in_fb_eid, 3.0, -58.0, 5.0))
+            let out_fb_eid = srv.next_entity_id
+            srv.next_entity_id += 1
+            srv.stage7.falling_blocks.push(set_test_s7_fb(out_fb_eid, 7.0, -58.0, 5.0))
+
+            srv.stage6.falling_blocks.push(set_test_s6_fb(3.5, -58.0, 5.5))
+            srv.stage6.falling_blocks.push(set_test_s6_fb(7.0, -58.0, 5.5))
+
+            srv.stage7.lightning_bolts.push(S7LightningBolt { dim: .Overworld, x: 4.0, y: -59.0, z: 4.0, cause: -1, visual_only: true })
+            srv.stage7.lightning_bolts.push(S7LightningBolt { dim: .Overworld, x: 7.0, y: -59.0, z: 4.0, cause: -1, visual_only: true })
+
+            // Suspended entities in the SAME chunk (0, 0): one inside box, one outside, one player.
+            let c0_key = xb_math.ChunkPos.new(0, 0).pack_long()
+            let susp_list: Vec<xb_nbt.NbtCompound> = []
+            susp_list.push(set_test_suspended_nbt("minecraft:pig", 3.0, -59.0, 3.0))
+            susp_list.push(set_test_suspended_nbt("minecraft:pig", 7.0, -59.0, 3.0))
+            susp_list.push(set_test_suspended_nbt("minecraft:player", 3.5, -59.0, 3.5))
+            srv.stage8.suspended_entities[0u64].insert(c0_key, move susp_list)
+
+            // Plugin-owned host display entity inside box must be preserved with paired id/key.
+            let disp_eid = srv.next_entity_id
+            srv.next_entity_id += 1
+            srv.hot_plugins.display_id_to_key.insert(disp_eid, xb_api.own_str("holo_keep"))
+            srv.hot_plugins.display_entities.insert(
+                xb_api.own_str("holo_keep"),
+                xb_plugins.HostDisplayEntity {
+                    entity_id: disp_eid,
+                    entity_key: xb_api.own_str("holo_keep"),
+                    entity_kind: xb_api.own_str("text_display"),
+                    world: xb_api.own_str("world"),
+                    x: 4.0,
+                    y: -57.0,
+                    z: 4.0,
+                    yaw: 0.0f32,
+                    pitch: 0.0f32,
+                    text: xb_api.own_str("KeepMe"),
+                    scale: 1.0f32,
+                    billboard: 3u8,
+                    glowing: false,
+                },
+            )
+
+            tr_reconcile_all_now(mut srv)
+            let _ = drain_s2c(hub, alice)
+
+            // Restore: 2 block diffs (p_extra, p_sign) + 1 BE-only restore (p_saved) = 3.
+            let res = world_snapshot(mut srv, "owner_e", .Restore { world: "overworld", id: "arena" })
+            assert res == .Ok(3u64)
+
+            // Blocks and chest BE restored cleanly.
+            assert srv.world.get_block(p_extra) == 0u32
+            assert srv.world.get_block(p_sign) == 0u32
+            assert srv.world.get_block(p_out) == DEFAULT_STONE_STATE_ID
+            let chest_items = match srv.stage6.block_entities.get_view(p_saved) {
+                .Some(be) => be.total_items(),
+                .None => 0u64,
+            }
+            assert chest_items == 4u64
+
+            // Real player and virtual player preserved; Alice dismounted and camera cleared.
+            assert srv.sessions.contains(alice.raw)
+            assert srv.virtual_players.entries.contains(vp_eid)
+            assert !srv.stage8.rider_vehicle.contains(alice_eid)
+            assert !srv.spectate_targets.contains(alice.raw)
+            assert !srv.stage8.pending_root_mount.contains(alice_eid)
+            assert srv.hot_plugins.display_entities.contains("holo_keep")
+            assert srv.hot_plugins.display_id_to_key.lookup(disp_eid) == .Some("holo_keep")
+
+            // Inside non-player objects removed; zero slime splits, zero duplicate drops.
+            assert !srv.stage8.mobs.contains(in_mob)
+            assert !srv.stage8.mobs.contains(boat_u)
+            assert srv.stage8.mobs.contains(out_mob)
+            assert !srv.stage8.mobs.leashed_to.contains(out_mob)
+            assert srv.stage8.extras.len() == 1u64
+            assert !set_test_has_extra_eid(srv, slime_eid)
+            assert !set_test_has_extra_eid(srv, frame_eid)
+            assert !set_test_has_extra_eid(srv, knot_eid)
+            assert set_test_has_extra_eid(srv, out_extra_eid)
+            assert !set_test_has_orb_eid(srv, in_orb)
+            assert set_test_has_orb_eid(srv, out_orb)
+            assert !srv.ground_stacks.contains(in_item_eid)
+            assert srv.ground_stacks.contains(out_item_eid)
+            assert srv.ground_stacks.len() == 1u64
+            assert srv.entities.handle_of_slot(in_proj_slot).is_none()
+            assert srv.entities.handle_of_slot(out_proj_slot).is_some()
+            assert srv.projectiles.len() == 1u64
+            assert srv.projectiles[0u64].x == 7.0
+            assert !set_test_has_s7_fb(srv, in_fb_eid)
+            assert set_test_has_s7_fb(srv, out_fb_eid)
+            assert srv.stage6.falling_blocks.len() == 1u64
+            assert srv.stage6.falling_blocks[0u64].pos_x == 7.0
+            assert srv.stage7.lightning_bolts.len() == 1u64
+            assert srv.stage7.lightning_bolts[0u64].x == 7.0
+
+            // Paired dynamic state scrubbed for removed entities and restored blocks, kept outside.
+            assert !srv.stage8.mob_love_cause.contains(in_mob)
+            assert !srv.stage8.zombie_door_ticks.contains(in_mob)
+            assert !srv.stage8.villager_food.contains(in_mob)
+            assert !srv.stage8.mob_inventory.contains(in_mob)
+            assert !srv.stage8.last_sent_pos.contains(in_mob)
+            assert !srv.stage8.last_sent_ang.contains(in_mob)
+            assert !srv.stage8.last_sent_on_fire.contains(in_mob)
+            assert !srv.stage8.last_sent_vel.contains(in_mob_i)
+            assert !srv.stage7.entity_tags.contains(in_mob_i)
+            assert !srv.stage7.entity_no_ai.contains(in_mob_i)
+            assert !srv.stage7.entity_invulnerable.contains(in_mob_i)
+            assert !srv.stage7.attr_modifiers.contains("$in_mob_i:speed|boost")
+            assert srv.stage8.last_summon_eid == -1i32
+            assert !srv.stage8.sent_extra_add.contains(slime_eid)
+            assert !srv.stage8.cloud_victims.contains(slime_eid)
+            assert !srv.stage7.extra_summon_nbt.contains(slime_eid.cast_unsigned())
+            assert !srv.stage8.projectile_weapons.contains(in_proj_eid)
+            assert !srv.stage8.projectile_kills.contains(in_proj_eid)
+            assert !srv.stage8.tracking.entity_types.contains(in_proj_eid)
+            assert !srv.stage8.tracking.item_dims.contains(in_item_eid)
+            assert srv.stage8.tracking.entity_types.contains(out_proj_eid)
+            assert srv.stage6.last_comp_signals.lookup(frame_key).is_none()
+            assert srv.stage6.redstone.comparator_overrides.lookup(frame_key).is_none()
+            assert !srv.stage6.sign_editors.contains(alice.raw)
+            assert !srv.stage6.lid_counts.contains(p_saved.pack_long())
+            assert !srv.stage6.lid_recheck.contains(p_saved.pack_long())
+            assert !srv.stage6.arrow_buttons.contains(p_extra.pack_long())
+            assert !srv.stage6.fire_tick_due.contains(p_extra.pack_long())
+            assert srv.stage6.fluids.pending_ticks() == 1u64
+            assert srv.stage6.redstone.scheduler.len() == 1u64
+            assert srv.stage6.redstone.scheduler.has_scheduled_tick(p_out, 1u32)
+            assert srv.stage6.redstone.moving_pistons.len() == 1u64
+            assert srv.stage6.redstone.moving_pistons[0u64].pos == p_out
+            assert srv.stage6.redstone.block_events.len() == 1u64
+            assert srv.stage6.redstone.block_events[0u64].pos == p_out
+
+            // Same-chunk suspended entities: inside pig dropped, outside pig and player kept.
+            let susp_after = srv.stage8.suspended_entities[0u64].get_view(c0_key)
+            assert (match susp_after { .Some(list) => list.len() == 2u64, .None => false })
+
+            // Viewer received entity removal packet(s) and second restore is a 0-diff no-op.
+            let frames = drain_s2c(hub, alice)
+            assert ws_test_count_pkt(frames.view_of(), xb_proto.PLAY_CB_REMOVE_ENTITIES) >= 1u64
+            assert world_snapshot(mut srv, "owner_e", .Restore { world: "overworld", id: "arena" }) == .Ok(0u64)
+
+            xb_net.client_close(hub, alice)
+        }
+        std.sync.Shared.release_mutex(move hub_lay)
+        std.sync.Shared.release_mutex(move hub)
+    }
+}
+
+test "world snapshot multi-arena scope preserves adjacent boundary and other managed worlds" {
+    provide { std.sys.MemFs, xb_plugins.HotLoader.Noop } {
+        let cfg = ServerConfig.default()
+        cfg.compression_threshold = -1
+        cfg.view_distance = 1u8
+        let srv = ServerState.minimal(move cfg)
+        let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+        let hub_lay = hub.share()
+        provide { xb_net.NetTransport.Loopback(hub_lay) } {
+            assert managed_create(mut srv, "arena_a", "normal", "void", 11i64)
+            assert managed_create(mut srv, "arena_b", "normal", "void", 22i64)
+            let .Some(dim_a) = managed_resolve(srv, "arena_a") else { assert false; return }
+            let .Some(dim_b) = managed_resolve(srv, "arena_b") else { assert false; return }
+            let code_a = s8_dim_to_u8(dim_a)
+            let code_b = s8_dim_to_u8(dim_b)
+
+            let ow_pos = xb_math.BlockPos.new(2, 11, 2)
+            assert srv.world.set_block_checked(ow_pos, DEFAULT_STONE_STATE_ID)
+            let ow_mob = set_test_spawn_mob(mut srv, .Cow, 2.5, 11.0, 2.5)
+
+            assert dim_enter(mut srv, dim_a)
+            let _ = srv.world.get_or_generate_void(xb_math.ChunkPos.new(0, 0), srv.light.min_y(), srv.light.section_count(), 0u32)
+            let _ = srv.world.get_or_generate_void(xb_math.ChunkPos.new(1, 0), srv.light.min_y(), srv.light.section_count(), 0u32)
+            assert srv.world.set_block_checked(xb_math.BlockPos.new(2, 11, 2), DEFAULT_GLOWSTONE_STATE_ID)
+            assert srv.world.set_block_checked(xb_math.BlockPos.new(16, 11, 2), DEFAULT_DIRT_STATE_ID)
+            dim_leave(mut srv)
+
+            assert dim_enter(mut srv, dim_b)
+            let _ = srv.world.get_or_generate_void(xb_math.ChunkPos.new(0, 0), srv.light.min_y(), srv.light.section_count(), 0u32)
+            assert srv.world.set_block_checked(xb_math.BlockPos.new(2, 11, 2), DEFAULT_STONE_STATE_ID)
+            dim_leave(mut srv)
+
+            assert world_snapshot(
+                mut srv,
+                "multi_owner",
+                .Snapshot { world: "arena_a", id: "cell_0", x1: 0, y1: 10, z1: 0, x2: 15, y2: 15, z2: 15 },
+            ).is_ok()
+
+            assert dim_enter(mut srv, dim_a)
+            assert srv.world.set_block_checked(xb_math.BlockPos.new(2, 11, 2), DEFAULT_DIRT_STATE_ID)
+            srv.stage6.falling_blocks.push(set_test_s6_fb(2.5, 12.0, 2.5))
+            srv.stage6.falling_blocks.push(set_test_s6_fb(16.0, 12.0, 2.5))
+            dim_leave(mut srv)
+
+            let mob_a_in = set_test_spawn_mob(mut srv, .Cow, 2.5, 11.0, 2.5)
+            s8_set_entity_dim_u8(mut srv, mob_a_in.cast_signed(), code_a)
+            let mob_a_adj = set_test_spawn_mob(mut srv, .Cow, 16.0, 11.0, 2.5)
+            s8_set_entity_dim_u8(mut srv, mob_a_adj.cast_signed(), code_a)
+            let mob_b_same = set_test_spawn_mob(mut srv, .Cow, 2.5, 11.0, 2.5)
+            s8_set_entity_dim_u8(mut srv, mob_b_same.cast_signed(), code_b)
+
+            let (_, item_a_in) = set_test_spawn_item(mut srv, code_a, 3.0, 11.0, 3.0, 10u32, 1u8)
+            let (_, item_a_adj) = set_test_spawn_item(mut srv, code_a, 16.0, 11.0, 3.0, 10u32, 1u8)
+            let (_, item_b_same) = set_test_spawn_item(mut srv, code_b, 3.0, 11.0, 3.0, 10u32, 1u8)
+
+            srv.stage7.lightning_bolts.push(S7LightningBolt { dim: dim_a, x: 2.5, y: 11.0, z: 2.5, cause: -1, visual_only: true })
+            srv.stage7.lightning_bolts.push(S7LightningBolt { dim: dim_a, x: 16.0, y: 11.0, z: 2.5, cause: -1, visual_only: true })
+            srv.stage7.lightning_bolts.push(S7LightningBolt { dim: dim_b, x: 2.5, y: 11.0, z: 2.5, cause: -1, visual_only: true })
+
+            assert world_snapshot(mut srv, "multi_owner", .Restore { world: "arena_a", id: "cell_0" }) == .Ok(1u64)
+            assert srv.active_dim == 0u8
+
+            // Overworld untouched.
+            assert srv.world.get_block(ow_pos) == DEFAULT_STONE_STATE_ID
+            assert srv.stage8.mobs.contains(ow_mob)
+
+            // arena_a cell_0 restored & cleaned; adjacent cell at x=16.0 untouched.
+            assert dim_enter(mut srv, dim_a)
+            assert srv.world.get_block(xb_math.BlockPos.new(2, 11, 2)) == DEFAULT_GLOWSTONE_STATE_ID
+            assert srv.world.get_block(xb_math.BlockPos.new(16, 11, 2)) == DEFAULT_DIRT_STATE_ID
+            assert srv.stage6.falling_blocks.len() == 1u64
+            assert srv.stage6.falling_blocks[0u64].pos_x == 16.0
+            dim_leave(mut srv)
+
+            assert !srv.stage8.mobs.contains(mob_a_in)
+            assert srv.stage8.mobs.contains(mob_a_adj)
+            assert srv.stage8.mobs.contains(mob_b_same)
+            assert !srv.ground_stacks.contains(item_a_in)
+            assert srv.ground_stacks.contains(item_a_adj)
+            assert srv.ground_stacks.contains(item_b_same)
+            assert srv.stage7.lightning_bolts.len() == 2u64
+
+            // arena_b untouched.
+            assert dim_enter(mut srv, dim_b)
+            assert srv.world.get_block(xb_math.BlockPos.new(2, 11, 2)) == DEFAULT_STONE_STATE_ID
+            dim_leave(mut srv)
+        }
+        std.sync.Shared.release_mutex(move hub_lay)
+        std.sync.Shared.release_mutex(move hub)
+    }
+}
+
+test "world snapshot disk restart fidelity restores managed arena metadata and cleans entities" {
+    provide { std.sys.MemFs, xb_plugins.HotLoader.Noop } {
+        let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+        let hub_lay = hub.share()
+        provide { xb_net.NetTransport.Loopback(hub_lay) } {
+            set_test_disk_restart() catch { std.sys.IoError { .. } => { assert false } }
+        }
+        std.sync.Shared.release_mutex(move hub_lay)
+        std.sync.Shared.release_mutex(move hub)
+    }
+}
+
+priv fn set_test_disk_restart() needs { std.sys.Fs, xb_net.NetTransport, xb_plugins.HotLoader } fails { std.sys.IoError } {
+    let wdir = "/ws_entity_disk_arena"
+    let srv1 = ws_test_new_persisted_srv(wdir)
+    assert managed_create(mut srv1, "disk_a", "end", "void", 0i64)
+    let .Some(dim1) = managed_resolve(srv1, "disk_a") else { assert false; return }
+
+    let p_blk = xb_math.BlockPos.new(1, 100, 1)
+    let p_chest = xb_math.BlockPos.new(2, 100, 1)
+    let p_sign = xb_math.BlockPos.new(3, 100, 1)
+    assert dim_enter(mut srv1, dim1)
+    let _ = srv1.world.get_or_generate_void(xb_math.ChunkPos.new(0, 0), srv1.light.min_y(), srv1.light.section_count(), 0u32)
+    assert srv1.world.set_block_checked(p_blk, DEFAULT_GLOWSTONE_STATE_ID)
+    assert srv1.world.set_block_checked(p_chest, xb_redstone.SYM_CHEST)
+    let chest = xb_block_entities.ContainerBe.new()
+    chest.custom_name = "ArenaBox"
+    chest.slots[0] = xb_menu.ItemStack.new(7u32, 5u8, 64u8)
+    chest.extra.put_str("meta_k", "meta_v")
+    srv1.stage6.block_entities.insert(p_chest, xb_block_entities.BlockEntity.Chest(move chest))
+    let sign = xb_block_entities.SignBe.new()
+    sign.front_lines = ["Arena", "Ready", "", ""]
+    sign.back_lines = ["Back", "", "", ""]
+    sign.front_color = "emerald"
+    sign.front_glowing = true
+    sign.waxed = true
+    sign.extra.put_str("sign_k", "sign_v")
+    srv1.stage6.block_entities.insert(p_sign, xb_block_entities.BlockEntity.Sign(move sign))
+    dim_leave(mut srv1)
+
+    assert world_snapshot(
+        mut srv1,
+        "disk_owner",
+        .Snapshot { world: "disk_a", id: "base", x1: 1, y1: 100, z1: 1, x2: 3, y2: 102, z2: 3 },
+    ) == .Ok(27u64)
+
+    let snap_path = "$wdir/xb_snapshots/${ws_disk_filename("disk_owner", "minecraft:disk_a", "base")}"
+    assert std.sys.Fs.exists(snap_path)?
+
+    // Simulate restart with fresh ServerState and empty snapshot cache.
+    let srv2 = ws_test_new_persisted_srv(wdir)
+    assert managed_create(mut srv2, "disk_a", "end", "void", 0i64)
+    assert managed_create(mut srv2, "disk_b", "end", "void", 0i64)
+    let .Some(dim_a2) = managed_resolve(srv2, "disk_a") else { assert false; return }
+    let .Some(dim_b2) = managed_resolve(srv2, "disk_b") else { assert false; return }
+    let code_a2 = s8_dim_to_u8(dim_a2)
+    let code_b2 = s8_dim_to_u8(dim_b2)
+
+    assert dim_enter(mut srv2, dim_a2)
+    let _ = srv2.world.get_or_generate_void(xb_math.ChunkPos.new(0, 0), srv2.light.min_y(), srv2.light.section_count(), 0u32)
+    assert srv2.world.set_block_checked(p_blk, DEFAULT_DIRT_STATE_ID)
+    dim_leave(mut srv2)
+
+    let mob_in = set_test_spawn_mob(mut srv2, .Cow, 2.0, 100.5, 2.0)
+    s8_set_entity_dim_u8(mut srv2, mob_in.cast_signed(), code_a2)
+    let mob_out = set_test_spawn_mob(mut srv2, .Cow, 4.0, 100.5, 2.0)
+    s8_set_entity_dim_u8(mut srv2, mob_out.cast_signed(), code_a2)
+    let mob_other = set_test_spawn_mob(mut srv2, .Cow, 2.0, 100.5, 2.0)
+    s8_set_entity_dim_u8(mut srv2, mob_other.cast_signed(), code_b2)
+    let slime_in = srv2.next_entity_id
+    srv2.next_entity_id += 1
+    srv2.stage8.extras.push(set_test_extra(slime_in, S8_EXTRA_SLIME, code_a2, 2.0, 100.5, 2.0, 2))
+    let orb_in = srv2.next_entity_id
+    srv2.next_entity_id += 1
+    srv2.stage8.xp_orbs.push(set_test_orb(orb_in, code_a2, 2.0, 100.5, 2.0))
+    let (_, item_in) = set_test_spawn_item(mut srv2, code_a2, 2.0, 100.5, 2.0, 7u32, 3u8)
+
+    // Wrong world rejected without mutating disk_b or its entities.
+    assert world_snapshot(mut srv2, "disk_owner", .Restore { world: "disk_b", id: "base" }).is_err()
+    assert srv2.stage8.mobs.contains(mob_other)
+
+    // Restore from disk into disk_a restores blocks + BE metadata and cleans scoped entities.
+    assert world_snapshot(mut srv2, "disk_owner", .Restore { world: "minecraft:disk_a", id: "base" }).is_ok()
+    assert srv2.active_dim == 0u8
+    assert srv2.world_edits.snapshots.contains("disk_owner", "minecraft:disk_a", "base")
+    assert !srv2.stage8.mobs.contains(mob_in)
+    assert srv2.stage8.mobs.contains(mob_out)
+    assert srv2.stage8.mobs.contains(mob_other)
+    assert !set_test_has_extra_eid(srv2, slime_in)
+    assert !set_test_has_orb_eid(srv2, orb_in)
+    assert !srv2.ground_stacks.contains(item_in)
+    assert srv2.ground_stacks.is_empty()
+
+    assert dim_enter(mut srv2, dim_a2)
+    assert srv2.world.get_block(p_blk) == DEFAULT_GLOWSTONE_STATE_ID
+    assert srv2.world.get_block(p_chest) == xb_redstone.SYM_CHEST
+    if srv2.stage6.block_entities.get_view(p_chest) is .Some(.Chest(c)) {
+        assert c.custom_name == "ArenaBox"
+        assert c.total_items() == 5u64
+        assert c.extra.get_str("meta_k") == .Some("meta_v")
+    } else {
+        assert false
+    }
+    if srv2.stage6.block_entities.get_view(p_sign) is .Some(.Sign(s)) {
+        assert s.front_lines[0] == "Arena"
+        assert s.front_lines[1] == "Ready"
+        assert s.back_lines[0] == "Back"
+        assert s.front_color == "emerald"
+        assert s.front_glowing
+        assert s.waxed
+        assert s.extra.get_str("sign_k") == .Some("sign_v")
+    } else {
+        assert false
+    }
+    dim_leave(mut srv2)
+}

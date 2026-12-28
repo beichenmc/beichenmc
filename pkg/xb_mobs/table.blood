@@ -169,6 +169,8 @@ pub struct MobWorld {
     pub leashed_to: Map<u32, u32>,
     pub rider_of: Map<u32, u32>,
     pub dragon_phase: Map<u32, u8>,
+    /// Sparse per-dragon simulation payload; absent for non-dragons.
+    pub dragon_state: Map<u32, DragonState>,
     /// Active evoker cast spell id (`1` fangs, `2` vexes, `3` wololo), keyed by mob id.
     pub evoker_cast: Map<u32, u8>,
     /// Remaining evoker wololo cooldown ticks.
@@ -203,6 +205,8 @@ pub struct MobWorld {
     pub hurt_keys_buf: Vec<u32>,
     /// Equipment-derived armor `(armor_points, toughness)` per mob.
     pub equipment_armor: Map<u32, (f32, f32)>,
+    /// Namespaced table (empty for seed-only overrides) and signed death roll seed.
+    pub death_loot: Map<u32, (str, i64)>,
     /// Equipment-derived main-hand attack damage bonus.
     pub equipment_attack: Map<u32, f32>,
     /// Whether the mob currently has a usable ranged weapon.
@@ -230,6 +234,8 @@ pub struct MobWorld {
     /// Walk targets for the next movement step; consumed by it.
     pub move_intents: Map<u32, MoveIntent>,
     /// `(last start check tick, chasing)` per melee mob.
+    pub bow_strafe: Map<u32, (u32, i32, bool, bool)>,
+    pub step_distance: Map<u32, f64>,
     pub melee_gate: Map<u32, (u64, bool)>,
     /// Active idle stroll target `(x, y, z, expire_tick)` per mob.
     pub stroll_targets: Map<u32, (f64, f64, f64, u64)>,
@@ -266,6 +272,7 @@ pub fn MobWorld.new() -> MobWorld {
         leashed_to: Map.new(),
         rider_of: Map.new(),
         dragon_phase: Map.new(),
+        dragon_state: Map.new(),
         evoker_cast: Map.new(),
         evoker_wololo_cd: Map.new(),
         blue_sheep: Map.new(),
@@ -285,6 +292,7 @@ pub fn MobWorld.new() -> MobWorld {
         hurt_window: Map.new(),
         hurt_keys_buf: Vec.with_capacity(16),
         equipment_armor: Map.new(),
+        death_loot: Map.new(),
         equipment_attack: Map.new(),
         equipment_ranged: Map.new(),
         equipment_spear_ticks: Map.new(),
@@ -299,6 +307,8 @@ pub fn MobWorld.new() -> MobWorld {
         entity_rng: Map.new(),
         pathfinder: xb_ai.Pathfinder.new(64u32),
         move_intents: Map.new(),
+        bow_strafe: Map.new(),
+        step_distance: Map.new(),
         melee_gate: Map.new(),
         stroll_targets: Map.new(),
         look_until: Map.new(),
@@ -328,6 +338,7 @@ pub fn MobWorld.with_capacity(cap: u64) -> MobWorld {
         leashed_to: Map.new(),
         rider_of: Map.new(),
         dragon_phase: Map.new(),
+        dragon_state: Map.new(),
         evoker_cast: Map.new(),
         evoker_wololo_cd: Map.new(),
         blue_sheep: Map.new(),
@@ -347,6 +358,7 @@ pub fn MobWorld.with_capacity(cap: u64) -> MobWorld {
         hurt_window: Map.new(),
         hurt_keys_buf: Vec.with_capacity(16),
         equipment_armor: Map.new(),
+        death_loot: Map.new(),
         equipment_attack: Map.new(),
         equipment_ranged: Map.new(),
         equipment_spear_ticks: Map.new(),
@@ -361,6 +373,8 @@ pub fn MobWorld.with_capacity(cap: u64) -> MobWorld {
         entity_rng: Map.new(),
         pathfinder: xb_ai.Pathfinder.new(64u32),
         move_intents: Map.new(),
+        bow_strafe: Map.new(),
+        step_distance: Map.new(),
         melee_gate: Map.new(),
         stroll_targets: Map.new(),
         look_until: Map.new(),
@@ -567,7 +581,8 @@ priv fn insert_mob_internal(
 ) -> u32 {
     let spec = mob_spec(kind)
     let id = m.next_entity_id
-    m.next_entity_id += 1u32
+    // Clients construct the dragon's eight parts locally, immediately after its root.
+    m.next_entity_id += if kind == .EnderDragon { 9u32 } else { 1u32 }
     let row = m.hot.len()
     m.hot.push(MobHot {
         entity_id: id,
@@ -608,6 +623,7 @@ priv fn insert_mob_internal(
         m.villagers.insert(id, VillagerData.new(.None))
     } else if kind == .EnderDragon {
         m.dragon_phase.insert(id, 0u8)
+        m.dragon_state.insert(id, DragonState.new())
     } else if kind == .Warden {
         m.warden_anger.insert(id, 0u16)
     }
@@ -703,6 +719,7 @@ pub fn MobWorld.despawn_mob(mut m: MobWorld, entity_id: u32) -> bool {
     let _ = m.leashed_to.remove(entity_id)
     let _ = m.rider_of.remove(entity_id)
     let _ = m.dragon_phase.remove(entity_id)
+    let _ = m.dragon_state.remove(entity_id)
     let _ = m.warden_anger.remove(entity_id)
     let _ = m.fire_ticks.remove(entity_id)
     let _ = m.fire_resist.remove(entity_id)
@@ -716,6 +733,7 @@ pub fn MobWorld.despawn_mob(mut m: MobWorld, entity_id: u32) -> bool {
     let _ = m.convert_time.remove(entity_id)
     let _ = m.hurt_window.remove(entity_id)
     let _ = m.equipment_armor.remove(entity_id)
+    let _ = m.death_loot.remove(entity_id)
     let _ = m.equipment_attack.remove(entity_id)
     let _ = m.equipment_ranged.remove(entity_id)
     let _ = m.equipment_spear_ticks.remove(entity_id)
@@ -728,6 +746,8 @@ pub fn MobWorld.despawn_mob(mut m: MobWorld, entity_id: u32) -> bool {
     let _ = m.effect_resist.remove(entity_id)
     let _ = m.entity_rng.remove(entity_id)
     let _ = m.move_intents.remove(entity_id)
+    let _ = m.bow_strafe.remove(entity_id)
+    let _ = m.step_distance.remove(entity_id)
     let _ = m.melee_gate.remove(entity_id)
     let _ = m.fall_distance.remove(entity_id)
     let _ = m.tick_counts.remove(entity_id)

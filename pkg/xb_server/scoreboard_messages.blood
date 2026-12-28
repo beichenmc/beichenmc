@@ -1,0 +1,301 @@
+/// Scoreboard, team, and bossbar component formatting, translatable message helpers,
+/// bytewise holder sorting, and criterion validation matching Rust `scoreboard_cmds`/`team_cmds`.
+namespace xb_server
+
+/// Converts a raw SNBT/JSON or plain component string to plain text, keeping bare
+/// numeric/boolean strings literal instead of dropping them to `""`.
+priv fn sb_component_plain(srv: ServerState, raw: str) -> str {
+    s7_component_plain_lang(srv, s7_component_nbt(raw))
+}
+
+/// Converts a component NBT tag into a wire `TextComponent` preserving styling,
+/// translations, and `extra` children supported by `xb_proto.TextComponent`.
+priv fn sb_nbt_to_tc(tag: xb_nbt.NbtTag) -> xb_proto.TextComponent {
+    match tag {
+        .String(s) => xb_proto.TextComponent.plain(s.clone()),
+        .Compound(c) => {
+            let color = c.get_str("color")
+            let bold = c.get_bool("bold")
+            let italic = c.get_bool("italic")
+            let extra: Vec<xb_proto.TextComponent> = []
+            if c.get_list("extra") is .Some(l) {
+                for i in 0..l.len() {
+                    if l.get_cloned(i) is .Some(child) {
+                        extra.push(sb_nbt_to_tc(child))
+                    }
+                }
+            }
+            if c.get_str("translate") is .Some(tk) {
+                let with_args: Vec<xb_proto.TextComponent> = []
+                if c.get_list("with") is .Some(wl) {
+                    for i in 0..wl.len() {
+                        if wl.get_cloned(i) is .Some(wchild) {
+                            with_args.push(sb_nbt_to_tc(wchild))
+                        }
+                    }
+                }
+                return xb_proto.TextComponent {
+                    text: "",
+                    color: color,
+                    bold: bold,
+                    italic: italic,
+                    extra: move extra,
+                    translate: .Some(tk.clone()),
+                    translate_with: move with_args,
+                }
+            }
+            let text = c.get_str("text") ?? ""
+            xb_proto.TextComponent {
+                text: text,
+                color: color,
+                bold: bold,
+                italic: italic,
+                extra: move extra,
+                translate: .None,
+                translate_with: [],
+            }
+        },
+        .List(l) => {
+            if l.len() == 0u64 {
+                return xb_proto.TextComponent.plain("")
+            }
+            let first = match l.get_cloned(0u64) {
+                .Some(head) => sb_nbt_to_tc(head),
+                .None => xb_proto.TextComponent.plain(""),
+            }
+            let i = 1u64
+            while i < l.len() {
+                if l.get_cloned(i) is .Some(child) {
+                    first.extra.push(sb_nbt_to_tc(child))
+                }
+                i += 1u64
+            }
+            first
+        },
+        _ => xb_proto.TextComponent.plain(""),
+    }
+}
+
+/// Parses a raw SNBT/JSON or plain component string into a `TextComponent`.
+priv fn sb_component_tc(_srv: ServerState, raw: str) -> xb_proto.TextComponent {
+    sb_nbt_to_tc(s7_component_nbt(raw))
+}
+
+/// Wraps `inner` in vanilla `chat.square_brackets`.
+priv fn sb_brackets_tc(move inner: xb_proto.TextComponent) -> xb_proto.TextComponent {
+    xb_proto.TextComponent.translatable("chat.square_brackets", [move inner])
+}
+
+/// Joins components with `", "` (mirrors `ComponentUtils.formatList`).
+priv fn sb_join_tc(move items: Vec<xb_proto.TextComponent>) -> xb_proto.TextComponent {
+    if items.is_empty() {
+        return xb_proto.TextComponent.plain("")
+    }
+    let extra: Vec<xb_proto.TextComponent> = Vec.with_capacity(items.len() * 2u64)
+    let first = true
+    for item in move items {
+        if !first {
+            extra.push(xb_proto.TextComponent.plain(", "))
+        }
+        first = false
+        extra.push(move item)
+    }
+    if extra.len() == 1u64 {
+        return extra.pop() catch { NotFound { .. } => xb_proto.TextComponent.plain("") }
+    }
+    xb_proto.TextComponent {
+        text: "",
+        color: .None,
+        bold: .None,
+        italic: .None,
+        extra: move extra,
+        translate: .None,
+        translate_with: [],
+    }
+}
+
+/// Sends a translatable component with rich `cargs` to live players and returns
+/// the rendered English string (falling back to `fallback` when the lang key is absent).
+priv fn sb_reply_tr_tc(
+    mut srv: ServerState,
+    ctx: CmdExecCtx,
+    key: str,
+    args: [str],
+    cargs: Vec<xb_proto.TextComponent>,
+    fallback: str,
+    is_err: bool,
+) -> str {
+    let plain = s7_tr_fallback(srv, key, args, fallback)
+    s7_reply_tr_tc(mut srv, ctx, key, cargs, move plain, is_err)
+}
+
+/// Sends a translatable error component with plain string arguments.
+priv fn sb_reply_err(
+    mut srv: ServerState,
+    ctx: CmdExecCtx,
+    key: str,
+    args: [str],
+    fallback: str,
+) -> str {
+    let cargs: Vec<xb_proto.TextComponent> = Vec.with_capacity(args.len())
+    for i in 0..args.len() {
+        cargs.push(xb_proto.TextComponent.plain(args[i].clone()))
+    }
+    sb_reply_tr_tc(mut srv, ctx, key, args, cargs, fallback, true)
+}
+
+/// Rich display component for an objective, or its id if missing.
+priv fn sb_obj_disp_tc(srv: ServerState, name: str) -> xb_proto.TextComponent {
+    match srv.stage7.scoreboard.get_objective_view(name) {
+        .Some(o) => sb_component_tc(srv, o.display_name.clone()),
+        .None => xb_proto.TextComponent.plain(name.clone()),
+    }
+}
+
+/// Bracketed rich display component for an objective (`Objective.getFormattedDisplayName`).
+priv fn sb_obj_bracket_tc(srv: ServerState, name: str) -> xb_proto.TextComponent {
+    sb_brackets_tc(sb_obj_disp_tc(srv, name))
+}
+
+/// Bracketed, team-colored display component for a team (`PlayerTeam.getFormattedDisplayName`).
+priv fn sb_team_disp_tc(srv: ServerState, name: str) -> xb_proto.TextComponent {
+    match srv.stage7.scoreboard.get_team_view(name) {
+        .Some(t) => {
+            let root = sb_brackets_tc(sb_component_tc(srv, t.display_name.clone()))
+            if t.color != "reset" && !t.color.is_empty() {
+                root.color = .Some(t.color.clone())
+            }
+            root
+        },
+        .None => sb_brackets_tc(xb_proto.TextComponent.plain(name.clone())),
+    }
+}
+
+/// Rich member name formatted with its team's prefix, suffix, and color.
+priv fn sb_team_member_tc(srv: ServerState, team: str, holder: str) -> xb_proto.TextComponent {
+    let .Some(tv) = srv.stage7.scoreboard.get_team_view(team) else {
+        return xb_proto.TextComponent.plain(holder.clone())
+    }
+    let color: Option<str> = if tv.color != "reset" && !tv.color.is_empty() {
+        .Some(tv.color.clone())
+    } else {
+        .None
+    }
+    let has_prefix = !tv.prefix.is_empty()
+    let has_suffix = !tv.suffix.is_empty()
+    if !has_prefix && !has_suffix {
+        return xb_proto.TextComponent {
+            text: holder.clone(),
+            color: color,
+            bold: .None,
+            italic: .None,
+            extra: [],
+            translate: .None,
+            translate_with: [],
+        }
+    }
+    let extra: Vec<xb_proto.TextComponent> = Vec.with_capacity(3u64)
+    if has_prefix {
+        extra.push(sb_component_tc(srv, tv.prefix.clone()))
+    }
+    extra.push(xb_proto.TextComponent.plain(holder.clone()))
+    if has_suffix {
+        extra.push(sb_component_tc(srv, tv.suffix.clone()))
+    }
+    xb_proto.TextComponent {
+        text: "",
+        color: color,
+        bold: .None,
+        italic: .None,
+        extra: move extra,
+        translate: .None,
+        translate_with: [],
+    }
+}
+
+/// Sorts score holder names in UTF-8 byte order (matching Rust `BTreeMap` `tracked_holders`).
+priv fn sb_sort_holders(move names: Vec<str>) -> Vec<str> {
+    let n = names.len()
+    if n <= 1u64 {
+        return names
+    }
+    let i = 1u64
+    while i < n {
+        let key = names[i].clone()
+        let j = i
+        while j > 0u64 {
+            if !s7_str_less(key, names[j - 1u64]) {
+                break
+            }
+            names[j] = names[j - 1u64].clone()
+            j -= 1u64
+        }
+        names[j] = key
+        i += 1u64
+    }
+    names
+}
+
+/// Validates a scoreboard criterion matching Rust `Criteria::by_name`.
+/// Checks built-in criteria, `teamkill.<color>` / `killedByTeam.<color>`, stat
+/// categories, identifier shape, and loaded block/item registries.
+priv fn sb_criteria_valid(srv: ServerState, raw: str) -> bool {
+    if raw == "dummy" || raw == "trigger" || raw == "deathCount"
+        || raw == "playerKillCount" || raw == "totalKillCount"
+        || raw == "health" || raw == "food" || raw == "air"
+        || raw == "armor" || raw == "xp" || raw == "level" {
+        return true
+    }
+    if raw.starts_with("teamkill.") {
+        return xb_rules.team_color_id(raw[9u64..raw.len()]).is_some()
+    }
+    if raw.starts_with("killedByTeam.") {
+        return xb_rules.team_color_id(raw[13u64..raw.len()]).is_some()
+    }
+    let .Some(colon) = s7_find_opt(raw, ":") else {
+        return false
+    }
+    let st = raw[0u64..colon]
+    let entry = raw[(colon + 1u64)..raw.len()]
+    if entry.is_empty() {
+        return false
+    }
+    let cat = if st.starts_with("minecraft.") || st.starts_with("minecraft:") {
+        st[10u64..st.len()].clone()
+    } else {
+        st.clone()
+    }
+    let known = cat == "mined" || cat == "crafted" || cat == "used"
+        || cat == "broken" || cat == "picked_up" || cat == "dropped"
+        || cat == "killed" || cat == "killed_by" || cat == "custom"
+    if !known {
+        return false
+    }
+    if entry.contains(":") {
+        return sb_criteria_entry_valid(srv, cat, entry)
+    }
+    let normal = xb_api.own_str(entry)
+    sb_criteria_entry_valid(srv, cat, normal.replace(".", ":"))
+}
+
+priv fn sb_criteria_entry_valid(srv: ServerState, cat: str, norm: str) -> bool {
+    if s7_find_opt(norm, ":") is .Some(sep) {
+        if sep == 0u64 || sep + 1u64 >= norm.len() {
+            return false
+        }
+        if s7_find_opt(norm[(sep + 1u64)..norm.len()], ":").is_some() {
+            return false
+        }
+    }
+    if cat == "mined" {
+        if srv.block_registry is .Some(breg) {
+            return breg.block_id_by_name(norm).is_some()
+        }
+    } else if cat == "crafted" || cat == "used" || cat == "broken"
+        || cat == "picked_up" || cat == "dropped" {
+        if srv.item_registry is .Some(ireg) {
+            return ireg.id_by_name(norm).is_some()
+        }
+    }
+    true
+}

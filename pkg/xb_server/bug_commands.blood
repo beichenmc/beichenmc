@@ -1,0 +1,311 @@
+/// Command-tree registration and execution for opt-in beta incident reporting:
+/// `bug <note>` (players, op 0) and `bugreports status|take` (op 4 / console / RCON).
+///
+/// Player feedback is encoded directly as protocol-779 `TextComponent` NBT via
+/// `ClientboundSystemChatPacket`; console/RCON replies are returned as plain text.
+namespace xb_server
+
+priv fn bug_push_lit(
+    mut entries: Vec<xb_proto.CmdWireNode>,
+    name: str,
+    executable: bool,
+    restricted: bool,
+    move children: Vec<i32>,
+) -> i32 {
+    let idx = entries.len().to_i32()
+    entries.push(xb_proto.CmdWireNode {
+        kind: xb_proto.CmdNodeKind.Literal,
+        name: xb_api.own_str(name),
+        executable,
+        restricted,
+        redirect: -1i32,
+        parser_id: 0i32,
+        props: [],
+        suggestion: -1i32,
+        suggestion_literals: [],
+        children: move children,
+    })
+    idx
+}
+
+priv fn bug_push_greedy_arg(
+    mut entries: Vec<xb_proto.CmdWireNode>,
+    name: str,
+) -> i32 {
+    let idx = entries.len().to_i32()
+    entries.push(xb_proto.CmdWireNode {
+        kind: xb_proto.CmdNodeKind.Argument,
+        name: xb_api.own_str(name),
+        executable: true,
+        restricted: false,
+        redirect: -1i32,
+        parser_id: xb_proto.command_argument_type_id("minecraft:greedy_string"),
+        props: [],
+        suggestion: -1i32,
+        suggestion_literals: [],
+        children: [],
+    })
+    idx
+}
+
+/// Appends `/bug <note>` (op 0, greedy string with no selector expansion) and,
+/// for `level >= 4`, `/bugreports status|take` (restricted op 4).
+/// Skips roots that already exist so repeated calls never duplicate nodes.
+pub fn beta_bug_append_commands(mut tree: xb_proto.CommandsCb, level: u8) {
+    if tree.entries.is_empty() || tree.root_index < 0i32 {
+        return
+    }
+    let root_u = tree.root_index.to_u64()
+    if root_u >= tree.entries.len() {
+        return
+    }
+    let added: Vec<i32> = []
+    if !cwt_has_root(tree, "bug") {
+        let note_idx = bug_push_greedy_arg(mut tree.entries, "note")
+        let bug_idx = bug_push_lit(mut tree.entries, "bug", false, false, [note_idx])
+        added.push(bug_idx)
+    }
+    if level >= BUG_OP_ADMIN && !cwt_has_root(tree, "bugreports") {
+        let status_idx = bug_push_lit(mut tree.entries, "status", true, false, [])
+        let take_idx = bug_push_lit(mut tree.entries, "take", true, false, [])
+        let reports_idx = bug_push_lit(mut tree.entries, "bugreports", false, true, [status_idx, take_idx])
+        added.push(reports_idx)
+    }
+    for i in 0..added.len() {
+        tree.entries[root_u].children.push(added[i])
+    }
+}
+
+priv fn bug_rich_text(head: str, head_color: str, move extra: Vec<xb_proto.TextComponent>) -> xb_proto.TextComponent {
+    xb_proto.TextComponent {
+        text: head.clone(),
+        color: .Some(head_color.clone()),
+        bold: .None,
+        italic: .None,
+        extra: move extra,
+        translate: .None,
+        translate_with: [],
+    }
+}
+
+priv fn bug_send_component(
+    mut srv: ServerState,
+    conn_raw: u64,
+    move comp: xb_proto.TextComponent,
+) -> bool needs { xb_net.NetTransport } {
+    srv.writer.clear()
+    let enc_ok = try {
+        xb_proto.SystemChat { content: move comp, overlay: false }.encode(mut srv.writer)?
+        true
+    } catch {
+        err => {
+            srv.log_line("bug system chat encode error: ${std.text.show(err)}")
+            false
+        },
+    }
+    if !enc_ok {
+        return false
+    }
+    send_packet_from_writer(mut srv, xb_net.ConnId { raw: conn_raw }, xb_proto.PLAY_CB_SYSTEM_CHAT)
+}
+
+priv fn bug_send_styled_text(
+    mut srv: ServerState,
+    conn_raw: u64,
+    text: str,
+    color: str,
+) needs { xb_net.NetTransport } {
+    let comp = xb_proto.TextComponent.styled(text, .Some(color.clone()), .None, .Some(false))
+    let _ = bug_send_component(mut srv, conn_raw, move comp)
+}
+
+priv fn bug_send_reject(
+    mut srv: ServerState,
+    conn_raw: u64,
+    reject: BugReject,
+) needs { xb_net.NetTransport } {
+    let msg = match reject {
+        .Cooldown { secs } => bug_rich_text(
+            "[Bug] ",
+            "gold",
+            [
+                xb_proto.TextComponent.colored("Please wait ", "yellow"),
+                xb_proto.TextComponent.colored("${secs}s", "aqua"),
+                xb_proto.TextComponent.colored(" between bug reports.", "yellow"),
+            ],
+        ),
+        .QueueFull => bug_rich_text(
+            "[Bug] ",
+            "gold",
+            [
+                xb_proto.TextComponent.colored("Report backlog is full right now - please try again shortly.", "red"),
+            ],
+        ),
+    }
+    let _ = bug_send_component(mut srv, conn_raw, move msg)
+}
+
+priv fn bug_send_accepted(
+    mut srv: ServerState,
+    conn_raw: u64,
+    id: u64,
+) needs { xb_net.NetTransport } {
+    let msg = bug_rich_text(
+        "[Bug] ",
+        "gold",
+        [
+            xb_proto.TextComponent.colored("Report ", "green"),
+            xb_proto.TextComponent.colored("#$id", "aqua"),
+            xb_proto.TextComponent.colored(" queued - thank you. Quote this number to staff.", "gray"),
+        ],
+    )
+    let _ = bug_send_component(mut srv, conn_raw, move msg)
+}
+
+priv fn bug_split_root(trimmed: str) -> (str, str, u64) {
+    let n = trimmed.len()
+    let end: u64 = 0u64
+    while end < n {
+        let b = trimmed.byte(end)
+        if b == 32u8 || b == 9u8 {
+            break
+        }
+        end += 1u64
+    }
+    let root = trimmed[0u64..end].clone()
+    let rest = if end < n { trimmed[end..n].clone() } else { "" }
+    (root, rest, end)
+}
+
+priv fn bug_exec_submit(
+    mut srv: ServerState,
+    actor: Option<u64>,
+    raw_note: str,
+) -> str needs { xb_net.NetTransport } {
+    let .Some(conn_raw) = actor else {
+        return "Only players can file a bug report."
+    }
+    let .Some(pctx) = bug_resolve_player(srv, conn_raw) else {
+        return ""
+    }
+    let .Some(note) = bug_sanitize_note(raw_note) else {
+        bug_send_styled_text(mut srv, conn_raw, "Bug note is empty.", "red")
+        return ""
+    }
+    let now_ms = bug_now_unix_ms(srv)
+    match srv.beta_bugs.check(pctx.uuid, now_ms) {
+        .Ok(()) => {},
+        .Err(reject) => {
+            bug_send_reject(mut srv, conn_raw, reject)
+            return ""
+        },
+    }
+    let report_json = bug_build_report_for_player(srv, pctx, note, now_ms)
+    match srv.beta_bugs.commit(pctx.uuid, now_ms, report_json) {
+        .Ok(id) => bug_send_accepted(mut srv, conn_raw, id),
+        .Err(reject) => bug_send_reject(mut srv, conn_raw, reject),
+    }
+    ""
+}
+
+priv fn bug_exec_admin(
+    mut srv: ServerState,
+    actor: Option<u64>,
+    trimmed: str,
+    raw_rest: str,
+    sep_idx: u64,
+) -> str needs { xb_net.NetTransport } {
+    let is_console = actor.is_none()
+    let player_conn: u64 = 0u64
+    if actor is .Some(cid) {
+        let .Some(op_level) = bug_player_op_level(srv, cid) else {
+            return ""
+        }
+        if op_level < BUG_OP_ADMIN {
+            let masked = rt_append_here_hint(trimmed, rt_format_permission_error(false))
+            bug_send_styled_text(mut srv, cid, masked, "red")
+            return ""
+        }
+        player_conn = cid
+    }
+
+    if raw_rest == " status" {
+        let line = "BUGREPORTS queued=${srv.beta_bugs.queue.len()} dropped=${srv.beta_bugs.dropped}"
+        if is_console {
+            return line
+        }
+        bug_send_styled_text(mut srv, player_conn, line, "gray")
+        return ""
+    }
+    if raw_rest == " take" {
+        let reports = srv.beta_bugs.take_all()
+        if reports.is_empty() {
+            let empty_line = "BUGREPORTS queued=0"
+            if is_console {
+                return empty_line
+            }
+            bug_send_styled_text(mut srv, player_conn, empty_line, "gray")
+            return ""
+        }
+        if is_console {
+            let out = std.text.Builder.with_capacity(reports.len() * 256u64)
+            for i in 0..reports.len() {
+                if i > 0u64 {
+                    out.push_str("\n")
+                }
+                out.push_str("BUGREPORT ")
+                out.push_str(reports[i])
+            }
+            return out.finish()
+        }
+        for i in 0..reports.len() {
+            let line = "BUGREPORT ${reports[i]}"
+            bug_send_styled_text(mut srv, player_conn, line, "gray")
+        }
+        return ""
+    }
+
+    let (msg, cursor) = if raw_rest.is_empty() {
+        ("Expected literal status or take", trimmed.len())
+    } else if raw_rest.byte(0u64) != 32u8 {
+        ("Expected literal status or take", sep_idx)
+    } else if raw_rest.starts_with(" status") && raw_rest.len() > 7u64 && (raw_rest.byte(7u64) == 32u8 || raw_rest.byte(7u64) == 9u8) {
+        ("Unexpected trailing arguments", sep_idx + 8u64)
+    } else if raw_rest.starts_with(" take") && raw_rest.len() > 5u64 && (raw_rest.byte(5u64) == 32u8 || raw_rest.byte(5u64) == 9u8) {
+        ("Unexpected trailing arguments", sep_idx + 6u64)
+    } else {
+        ("Expected literal status or take", sep_idx + 1u64)
+    }
+    let err_msg = s7_error_reply(trimmed, msg, cursor)
+    if is_console {
+        return err_msg
+    }
+    bug_send_styled_text(mut srv, player_conn, err_msg, "red")
+    ""
+}
+
+/// Handles slash-free `bug <note>` and `bugreports status|take` commands.
+/// Returns `.None` when bug reporting is disabled or `cmd` is unrelated,
+/// `.Some(plain_reply)` for console (`.None` actor), and `.Some("")` once any
+/// player message has been delivered via protocol-779 `SystemChat`.
+pub fn beta_bug_command(
+    mut srv: ServerState,
+    actor: Option<u64>,
+    cmd: str,
+) -> Option<str> needs { xb_net.NetTransport } {
+    if !srv.config.enable_bug_reports {
+        return .None
+    }
+    let trimmed = cmd.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    let (root, raw_rest, sep_idx) = bug_split_root(trimmed)
+    if root == "bug" {
+        return .Some(bug_exec_submit(mut srv, actor, raw_rest))
+    }
+    if root == "bugreports" {
+        return .Some(bug_exec_admin(mut srv, actor, trimmed, raw_rest, sep_idx))
+    }
+    .None
+}

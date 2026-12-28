@@ -1,0 +1,61 @@
+/// Focused poison DOT and sprint-gating helpers extracted from `pvp_bridge.blood`
+/// to keep that grandfathered file non-growing.
+namespace xb_server
+
+/// True when `s` is allowed to sprint under vanilla MC 26.4 rules:
+/// flying modes (Creative/Spectator) always may; otherwise not sneaking,
+/// food > 6, and no Blindness effect.
+priv fn pvp_can_sprint(s: Session) -> bool {
+    s.vitals.gamemode.allows_flying()
+        || (!s.sneaking && xb_player.can_sprint(s.vitals.food) && !xb_player.has(s.vitals.effects, .Blindness))
+}
+
+/// Clears `s.sprinting` when the player is no longer eligible to sprint
+/// (e.g. food dropped to <= 6, Blindness applied, or sneaking in Survival/Adventure).
+priv fn pvp_enforce_sprint_rules(mut s: Session) {
+    if s.sprinting && !pvp_can_sprint(s) {
+        s.sprinting = false
+    }
+}
+
+/// Routes a pending Poison tick through the standard hurt pipeline (`apply_hurt_with_iframes`
+/// and `apply_hurt_resolution_to_session`) so i-frames, Resistance, Protection EPF, absorption,
+/// stats, advancements, and sleep wake-up apply uniformly while preserving the non-lethal
+/// 1.0 HP floor. Returns `true` when hurt health/packets were emitted.
+priv fn pvp_apply_pending_poison(
+    mut srv: ServerState,
+    mut s: Session,
+    pending_poison: f32,
+) -> bool needs { xb_net.NetTransport } {
+    if s.vitals.dead || pending_poison <= 0.0f32 || !std.f32.is_finite(pending_poison) || s.vitals.gamemode.is_invulnerable() || s.vitals.health <= 1.0f32 {
+        return false
+    }
+    let cur_abs = if s.vitals.absorption > 0.0f32 && std.f32.is_finite(s.vitals.absorption) {
+        s.vitals.absorption
+    } else {
+        0.0f32
+    }
+    let max_nonlethal = (s.vitals.health - 1.0f32) + cur_abs
+    let poison_amt = if cur_abs >= pending_poison {
+        pending_poison
+    } else {
+        std.f32.min(pending_poison, max_nonlethal)
+    }
+    if poison_amt <= 0.0f32 {
+        return false
+    }
+    let hurt = session_hurt_state(srv, s)
+    let armor = armor_profile_for_damage(srv, s, .Poison)
+    let res = xb_combat.apply_hurt_with_iframes(hurt, poison_amt, .Poison, armor, .None)
+    if !res.applied {
+        return false
+    }
+    if res.new_health < 1.0f32 {
+        res.new_health = 1.0f32
+        res.died = false
+        res.totem_triggered = false
+    }
+    let pname = s.name.clone()
+    apply_hurt_resolution_to_session(mut srv, mut s, res, .Poison, -1, -1, .None, 0.0f32, "$pname died")
+    true
+}

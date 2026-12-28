@@ -1,0 +1,905 @@
+/// Rust-compatible arena bank layout, deduplication, region read-back verification,
+/// `level.dat` + SavedData persistence, worldgen identity, and manifest writers.
+namespace xb_pregen
+
+pub const BANK_LEVEL_NAME: str = "arena_world"
+pub const BANK_TOOL: str = "apps/xb_pregen/main.blood"
+pub const BANK_GAME_VERSION: str = "26.4.1"
+pub const BANK_PROTOCOL_VERSION: i32 = 779i32
+pub const BANK_DATA_VERSION: i32 = 5141i32
+pub const BANK_PACK_VERSION_DATA: str = "129.0"
+pub const BANK_FULL_STATUS: str = "minecraft:full"
+pub const BANK_DEFAULT_SPAWN_Y: i32 = 80i32
+pub const BANK_DEFAULT_TIME: i64 = 6000i64
+const BANK_SALT_FP_DOMAIN: str = "beichen:worldgen-salt-fingerprint:v1"
+const BANK_HEX_LOWER: str = "0123456789abcdef"
+const BANK_MAX_NBT_DEPTH: u64 = 512u64
+
+// ---------------------------------------------------------------------------
+// Worldgen config & non-secret salt identity
+// ---------------------------------------------------------------------------
+
+/// Resolves worldgen config with explicit CLI precedence over `BEICHEN_WORLDGEN_SALT`.
+/// Explicit `--salt 0` clears any environment salt to unsalted (`0`).
+pub fn resolve_worldgen_config(
+    profile: xb_worldgen.WorldgenProfile,
+    explicit_salt: Option<str>,
+    env_salt: Option<str>,
+) -> xb_worldgen.WorldgenConfig {
+    let salt_val: u64 = match explicit_salt {
+        .Some(raw) => xb_worldgen.WorldgenConfig.parse_salt(raw),
+        .None => match env_salt {
+            .Some(raw) => {
+                let trimmed = raw.trim()
+                if trimmed.is_empty() {
+                    0u64
+                } else {
+                    xb_worldgen.WorldgenConfig.parse_salt(trimmed)
+                }
+            },
+            .None => 0u64,
+        },
+    }
+    xb_worldgen.WorldgenConfig.new(profile, salt_val)
+}
+
+/// Non-secret one-way fingerprint of `config.seed_salt`: `"0"` when unsalted,
+/// otherwise 32 lowercase hex chars of SHA-256 with the Rust domain separator
+/// (`"beichen:worldgen-salt-fingerprint:v1\0" || seed_salt_le_bytes`).
+pub fn worldgen_salt_fingerprint(config: xb_worldgen.WorldgenConfig) -> str {
+    if config.seed_salt == 0u64 {
+        return "0"
+    }
+    let input = std.bytes.Bytes.with_capacity(BANK_SALT_FP_DOMAIN.len() + 9u64)
+    input.push_str(BANK_SALT_FP_DOMAIN)
+    input.push_byte(0u8)
+    input.push_u64_le(config.seed_salt)
+    let digest = std.crypto.sha256(input.view_of())
+    let out = std.bytes.Bytes.with_capacity(32u64)
+    for i in 0..16u64 {
+        let b = digest[i]
+        out.push_byte(BANK_HEX_LOWER.byte(((b >> 4u8) & 0x0Fu8).to_u64()))
+        out.push_byte(BANK_HEX_LOWER.byte((b & 0x0Fu8).to_u64()))
+    }
+    out.to_str() ?? "0"
+}
+
+// ---------------------------------------------------------------------------
+// Row-major cell geometry
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub struct BankCell {
+    pub index: u64,
+    pub col: i32,
+    pub row: i32,
+    pub center_x: i32,
+    pub center_z: i32,
+    pub play: xb_worldgen.PregenRect,
+    pub generation: xb_worldgen.PregenRect,
+}
+
+@derive(Copy, Eq, Show)
+pub struct RectCounts {
+    pub present: u64,
+    pub full: u64,
+    pub expected: u64,
+}
+
+@derive(Copy, Eq, Show)
+pub struct VerifiedBankCell {
+    pub cell: BankCell,
+    pub play: RectCounts,
+    pub generation: RectCounts,
+}
+
+pub struct BankVerification {
+    pub cells: Vec<VerifiedBankCell>,
+    pub expected_distinct_gen: u64,
+    pub full_verified_distinct: u64,
+}
+
+pub struct BankCellTime {
+    pub index: u64,
+    pub batches: i64,
+    pub add_s: str,
+    pub wait_s: str,
+    pub full: u64,
+}
+
+pub struct BankTimingSummary {
+    pub boot_s: str,
+    pub finalize_s: str,
+    pub copy_s: str,
+    pub total_s: str,
+}
+
+/// Computes `gen_half_blocks = pregen_radius + VIEW_MARGIN_CHUNKS * 16`.
+pub fn bank_gen_half_blocks(pregen_radius: i32) -> i32 {
+    pregen_radius + VIEW_MARGIN_CHUNKS * 16
+}
+
+/// Builds `count` bank cells in row-major order (`col = index % COLUMNS`, `row = index / COLUMNS`)
+/// on the `STEP_BLOCKS`-block pitch with Euclidean floor-divided `play` and `gen` chunk bounds.
+pub fn build_bank_cells(count: u64, pregen_radius: i32) -> Vec<BankCell> {
+    let gen_half = bank_gen_half_blocks(pregen_radius)
+    let out: Vec<BankCell> = Vec.with_capacity(count)
+    for idx in 0..count {
+        let i = idx.to_i32()
+        let col = i % COLUMNS
+        let row = i / COLUMNS
+        let center_x = col * STEP_BLOCKS
+        let center_z = row * STEP_BLOCKS
+        let play = xb_worldgen.PregenRect.from_block_radius(center_x, center_z, pregen_radius)
+        let generation = xb_worldgen.PregenRect.from_block_radius(center_x, center_z, gen_half)
+        out.push(BankCell {
+            index: idx,
+            col,
+            row,
+            center_x,
+            center_z,
+            play,
+            generation,
+        })
+    }
+    out
+}
+
+/// Clears any chunk slot (and matching `struct_metas` entry) already emitted by an
+/// earlier cell so overlapping chunks are saved once by the first cell covering them.
+/// Returns the number of fresh distinct chunks retained for saving.
+pub fn dedupe_cell_slots(
+    mut chunk_slots: Vec<Option<xb_world_core.ChunkColumn>>,
+    mut struct_metas: Vec<Option<ChunkStructuresMeta>>,
+    mut written_chunks: Set<i64>,
+) -> u64 {
+    let fresh: u64 = 0u64
+    let n = chunk_slots.len()
+    for i in 0..n {
+        let slot = chunk_slots.items.slice_mut(i, i + 1u64)
+        let ch_opt = std.mem.replace(mut slot[0], Option.None)
+        if ch_opt is .Some(ch) {
+            let key = ch.pos.pack_long()
+            if written_chunks.contains(key) {
+                if i < struct_metas.len() {
+                    let ms = struct_metas.items.slice_mut(i, i + 1u64)
+                    ms[0] = Option.None
+                }
+            } else {
+                let _ = written_chunks.insert(key)
+                slot[0] = Option.Some(move ch)
+                fresh += 1u64
+            }
+        }
+    }
+    fresh
+}
+
+// ---------------------------------------------------------------------------
+// Output directory overwrite safety
+// ---------------------------------------------------------------------------
+
+/// Rejects an existing non-empty `--out` path unless `overwrite` is true, matching
+/// Rust `beichen-pregen` (`--overwrite` / `--force`).
+pub fn prepare_bank_output_dir(out_dir: str, overwrite: bool) -> Result<(), str> needs { std.sys.Fs } {
+    let exists = std.sys.Fs.exists(out_dir) catch {
+        err => return .Err("failed checking output path '$out_dir': ${std.text.show(err)}"),
+    }
+    if !exists {
+        return .Ok(())
+    }
+    let is_empty_dir = false
+    let st_res: Result<std.sys.Stat, std.sys.IoError> = try {
+        .Ok(std.sys.Fs.stat(out_dir)?)
+    } catch {
+        err => .Err(err),
+    }
+    if st_res is .Ok(st) {
+        if st.kind is .Dir {
+            let list_res: Result<Vec<std.sys.DirEntry>, std.sys.IoError> = try {
+                .Ok(std.sys.Fs.list(out_dir)?)
+            } catch {
+                err => .Err(err),
+            }
+            if list_res is .Ok(entries) {
+                is_empty_dir = entries.is_empty()
+            }
+        }
+    }
+    if is_empty_dir {
+        return .Ok(())
+    }
+    if !overwrite {
+        return .Err("output path $out_dir already exists; pass --overwrite (or --force) to replace it")
+    }
+    std.sys.Fs.remove_tree(out_dir) catch {
+        err => return .Err("failed removing existing output path '$out_dir': ${std.text.show(err)}"),
+    }
+    .Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Streaming Anvil region read-back verification (`status` / `Status`)
+// ---------------------------------------------------------------------------
+
+priv struct NbtStatusCursor {
+    pos: u64,
+}
+
+priv fn bank_read_u16_be(bytes: [u8], at: u64) -> u16 {
+    (bytes[at].to_u16() << 8u16) | bytes[at + 1u64].to_u16()
+}
+
+priv fn bank_read_u32_be(bytes: [u8], at: u64) -> u32 {
+    (bytes[at].to_u32() << 24u32)
+        | (bytes[at + 1u64].to_u32() << 16u32)
+        | (bytes[at + 2u64].to_u32() << 8u32)
+        | bytes[at + 3u64].to_u32()
+}
+
+priv fn bank_read_i32_be(bytes: [u8], at: u64) -> i32 {
+    bank_read_u32_be(bytes, at).cast_signed()
+}
+
+priv fn bank_cursor_take(bytes: [u8], mut cur: NbtStatusCursor, need: u64) -> u64 fails { xb_anvil.AnvilError } {
+    let total = bytes.len()
+    if cur.pos > total || need > total - cur.pos {
+        fail .InvalidSchema("unexpected EOF in NBT at ${cur.pos} (need $need)")
+    }
+    let start = cur.pos
+    cur.pos = start + need
+    start
+}
+
+priv fn bank_cursor_u8(bytes: [u8], mut cur: NbtStatusCursor) -> u8 fails { xb_anvil.AnvilError } {
+    let at = bank_cursor_take(bytes, mut cur, 1u64)?
+    bytes[at]
+}
+
+priv fn bank_cursor_u16(bytes: [u8], mut cur: NbtStatusCursor) -> u16 fails { xb_anvil.AnvilError } {
+    let at = bank_cursor_take(bytes, mut cur, 2u64)?
+    bank_read_u16_be(bytes, at)
+}
+
+priv fn bank_cursor_i32(bytes: [u8], mut cur: NbtStatusCursor) -> i32 fails { xb_anvil.AnvilError } {
+    let at = bank_cursor_take(bytes, mut cur, 4u64)?
+    bank_read_i32_be(bytes, at)
+}
+
+priv fn bank_cursor_str_range(bytes: [u8], mut cur: NbtStatusCursor) -> (u64, u64) fails { xb_anvil.AnvilError } {
+    let n = bank_cursor_u16(bytes, mut cur)?.to_u64()
+    let start = bank_cursor_take(bytes, mut cur, n)?
+    (start, start + n)
+}
+
+priv fn bank_bytes_eq_str(slice: [u8], target: str) -> bool {
+    let n = target.len()
+    if slice.len() != n {
+        return false
+    }
+    for i in 0..n {
+        if slice[i] != target.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn bank_skip_scaled(bytes: [u8], mut cur: NbtStatusCursor, count: u64, elem_bytes: u64) fails { xb_anvil.AnvilError } {
+    let rem = bytes.len() - cur.pos
+    if count > rem / elem_bytes {
+        fail .InvalidSchema("NBT array/list length overflow at ${cur.pos}")
+    }
+    let _ = bank_cursor_take(bytes, mut cur, count * elem_bytes)?
+}
+
+priv fn bank_skip_nbt_payload(
+    bytes: [u8],
+    mut cur: NbtStatusCursor,
+    tag_id: u8,
+    depth: u64,
+) fails { xb_anvil.AnvilError } {
+    if depth > BANK_MAX_NBT_DEPTH {
+        fail .InvalidSchema("NBT nesting depth exceeded")
+    }
+    match tag_id {
+        0u8 => {},
+        1u8 => {
+            let _ = bank_cursor_take(bytes, mut cur, 1u64)?
+        },
+        2u8 => {
+            let _ = bank_cursor_take(bytes, mut cur, 2u64)?
+        },
+        3u8 | 5u8 => {
+            let _ = bank_cursor_take(bytes, mut cur, 4u64)?
+        },
+        4u8 | 6u8 => {
+            let _ = bank_cursor_take(bytes, mut cur, 8u64)?
+        },
+        7u8 => {
+            let n = bank_cursor_i32(bytes, mut cur)?
+            if n < 0 {
+                fail .InvalidSchema("negative byte array length $n")
+            }
+            let _ = bank_cursor_take(bytes, mut cur, n.to_u64())?
+        },
+        8u8 => {
+            let _ = bank_cursor_str_range(bytes, mut cur)?
+        },
+        9u8 => {
+            let elem = bank_cursor_u8(bytes, mut cur)?
+            let n = bank_cursor_i32(bytes, mut cur)?
+            if n < 0 {
+                fail .InvalidSchema("negative list length $n")
+            }
+            if n == 0 {
+                return
+            }
+            let count = n.to_u64()
+            match elem {
+                0u8 => {},
+                1u8 => {
+                    let _ = bank_cursor_take(bytes, mut cur, count)?
+                },
+                2u8 => {
+                    bank_skip_scaled(bytes, mut cur, count, 2u64)?
+                },
+                3u8 | 5u8 => {
+                    bank_skip_scaled(bytes, mut cur, count, 4u64)?
+                },
+                4u8 | 6u8 => {
+                    bank_skip_scaled(bytes, mut cur, count, 8u64)?
+                },
+                _ => {
+                    for _ in 0..count {
+                        bank_skip_nbt_payload(bytes, mut cur, elem, depth + 1u64)?
+                    }
+                },
+            }
+        },
+        10u8 => {
+            loop {
+                let id = bank_cursor_u8(bytes, mut cur)?
+                if id == 0u8 {
+                    break
+                }
+                let _ = bank_cursor_str_range(bytes, mut cur)?
+                bank_skip_nbt_payload(bytes, mut cur, id, depth + 1u64)?
+            }
+        },
+        11u8 => {
+            let n = bank_cursor_i32(bytes, mut cur)?
+            if n < 0 {
+                fail .InvalidSchema("negative int array length $n")
+            }
+            bank_skip_scaled(bytes, mut cur, n.to_u64(), 4u64)?
+        },
+        12u8 => {
+            let n = bank_cursor_i32(bytes, mut cur)?
+            if n < 0 {
+                fail .InvalidSchema("negative long array length $n")
+            }
+            bank_skip_scaled(bytes, mut cur, n.to_u64(), 8u64)?
+        },
+        _ => {
+            fail .InvalidSchema("unknown NBT tag id $tag_id")
+        },
+    }
+}
+
+/// Validates root NBT framing in-place and returns top-level `"status"` (preferred) or `"Status"`.
+pub fn read_nbt_root_status(bytes: [u8]) -> Option<str> fails { xb_anvil.AnvilError } {
+    let cur = NbtStatusCursor { pos: 0u64 }
+    let root_id = bank_cursor_u8(bytes, mut cur)?
+    if root_id != 10u8 {
+        fail .InvalidSchema("expected root compound tag, got $root_id")
+    }
+    let _ = bank_cursor_str_range(bytes, mut cur)?
+    let lower_status: Option<str> = .None
+    let upper_status: Option<str> = .None
+    loop {
+        let id = bank_cursor_u8(bytes, mut cur)?
+        if id == 0u8 {
+            break
+        }
+        let (ns, ne) = bank_cursor_str_range(bytes, mut cur)?
+        let name = bytes[ns..ne]
+        if id == 8u8 && (bank_bytes_eq_str(name, "status") || bank_bytes_eq_str(name, "Status")) {
+            let (vs, ve) = bank_cursor_str_range(bytes, mut cur)?
+            let val = std.text.from_utf8_slice(bytes[vs..ve]) catch {
+                _ => fail .InvalidSchema("invalid UTF-8 in chunk status"),
+            }
+            if !val.is_empty() {
+                if bank_bytes_eq_str(name, "status") {
+                    lower_status = .Some(move val)
+                } else {
+                    upper_status = .Some(move val)
+                }
+            }
+        } else {
+            bank_skip_nbt_payload(bytes, mut cur, id, 1u64)?
+        }
+    }
+    match lower_status {
+        .Some(s) => .Some(move s),
+        .None => upper_status,
+    }
+}
+
+priv fn bank_sort_region_keys(mut keys: Vec<i64>) {
+    for i in 1..keys.len() {
+        let k = keys[i]
+        let j = i
+        while j > 0u64 && keys[j - 1u64] > k {
+            keys[j] = keys[j - 1u64]
+            j -= 1u64
+        }
+        keys[j] = k
+    }
+}
+
+priv fn bank_insert_distinct_rect(
+    rect: xb_worldgen.PregenRect,
+    mut distinct_set: Set<i64>,
+    mut by_region: Map<i64, Vec<xb_math.ChunkPos>>,
+) {
+    if rect.width() <= 0 || rect.height() <= 0 {
+        return
+    }
+    loop (cz: i32 = rect.z0) {
+        if cz > rect.z1 {
+            break
+        }
+        loop (cx: i32 = rect.x0) {
+            if cx > rect.x1 {
+                break
+            }
+            let pos = xb_math.ChunkPos.new(cx, cz)
+            let pkey = pos.pack_long()
+            if !distinct_set.contains(pkey) {
+                let _ = distinct_set.insert(pkey)
+                let (rx, rz) = xb_anvil.region_coords(pos)
+                let rkey = xb_math.ChunkPos.new(rx, rz).pack_long()
+                match by_region.remove(rkey) {
+                    .Some(list) => {
+                        list.push(pos)
+                        by_region.insert(rkey, move list)
+                    },
+                    .None => {
+                        let list: Vec<xb_math.ChunkPos> = Vec.with_capacity(64)
+                        list.push(pos)
+                        by_region.insert(rkey, move list)
+                    },
+                }
+            }
+            continue(cx + 1)
+        }
+        continue(cz + 1)
+    }
+}
+
+priv fn bank_count_rect(
+    rect: xb_worldgen.PregenRect,
+    status_map: Map<i64, str>,
+) -> RectCounts {
+    let present: u64 = 0u64
+    let full: u64 = 0u64
+    let expected = rect.count()
+    if rect.width() > 0 && rect.height() > 0 {
+        loop (cz: i32 = rect.z0) {
+            if cz > rect.z1 {
+                break
+            }
+            loop (cx: i32 = rect.x0) {
+                if cx > rect.x1 {
+                    break
+                }
+                let pkey = xb_math.ChunkPos.new(cx, cz).pack_long()
+                if status_map.get_view(pkey) is .Some(st) {
+                    present += 1u64
+                    if st == BANK_FULL_STATUS {
+                        full += 1u64
+                    }
+                }
+                continue(cx + 1)
+            }
+            continue(cz + 1)
+        }
+    }
+    RectCounts { present, full, expected }
+}
+
+/// Reads every distinct `play`/`gen` chunk back from `region_dir` (one file read per
+/// `.mca` region), validates decompression and root NBT framing, and returns per-cell
+/// verified counts plus distinct `gen` totals.
+pub fn verify_bank_cells(
+    region_dir: str,
+    cells: [BankCell],
+) -> BankVerification needs { std.sys.Fs } fails { xb_anvil.AnvilError } {
+    let distinct_set: Set<i64> = Set.new()
+    let by_region: Map<i64, Vec<xb_math.ChunkPos>> = Map.new()
+    for ci in 0..cells.len() {
+        bank_insert_distinct_rect(cells[ci].play, mut distinct_set, mut by_region)
+        bank_insert_distinct_rect(cells[ci].generation, mut distinct_set, mut by_region)
+    }
+
+    let key_view = by_region.keys_view()
+    let region_keys: Vec<i64> = Vec.with_capacity(key_view.len())
+    for i in 0..key_view.len() {
+        region_keys.push(key_view[i])
+    }
+    bank_sort_region_keys(mut region_keys)
+
+    let status_map: Map<i64, str> = Map.new()
+    for ri in 0..region_keys.len() {
+        let rkey = region_keys[ri]
+        let rpos = xb_math.ChunkPos.unpack_long(rkey)
+        let .Some(positions) = by_region.remove(rkey) else { continue }
+        let region_path = xb_anvil.region_file_path(region_dir, rpos.x, rpos.z)
+        if !xb_anvil.file_exists(region_path)? {
+            continue
+        }
+        let file = xb_anvil.read_file_bytes(region_path)?
+        if file.is_empty() {
+            continue
+        }
+        if file.len() < xb_anvil.HEADER_BYTES {
+            fail .InvalidHeader("region file $region_path shorter than 8192 bytes")
+        }
+        let bytes = file.view_of()
+        let file_len = bytes.len()
+        for pi in 0..positions.len() {
+            let pos = positions[pi]
+            let slot_idx = xb_anvil.local_slot_index(pos)
+            let loc = bank_read_u32_be(bytes, slot_idx * 4u64)
+            if loc == 0u32 {
+                continue
+            }
+            let sector_offset = (loc >> 8u32).to_u64()
+            let sector_count = (loc & 0xFFu32).to_u64()
+            if sector_offset < 2u64 || sector_count == 0u64 {
+                fail .CorruptChunk("invalid sector header for chunk (${pos.x}, ${pos.z})")
+            }
+            let byte_offset = sector_offset * xb_anvil.SECTOR_BYTES
+            if byte_offset > file_len || 5u64 > file_len - byte_offset {
+                fail .CorruptChunk("sector offset past EOF for chunk (${pos.x}, ${pos.z})")
+            }
+            let raw_len = bank_read_i32_be(bytes, byte_offset)
+            if raw_len <= 0 {
+                fail .CorruptChunk("non-positive chunk payload length for chunk (${pos.x}, ${pos.z})")
+            }
+            let codec_byte = bytes[byte_offset + 4u64]
+            let is_ext = (codec_byte & xb_anvil.CODEC_EXTERNAL_FLAG) != 0u8
+            let base_codec = codec_byte & 0x7Fu8
+            let raw_nbt: Vec<u8> = if is_ext {
+                let ext_path = xb_anvil.external_chunk_path(region_dir, pos)
+                if !xb_anvil.file_exists(ext_path)? {
+                    fail .CorruptChunk("missing external chunk file $ext_path")
+                }
+                let ext_data = xb_anvil.read_file_bytes(ext_path)?
+                xb_anvil.decompress_payload(ext_data.view_of(), base_codec, xb_anvil.DEFAULT_MAX_DECOMPRESSED_BYTES)?
+            } else {
+                let raw_len_u = raw_len.to_u64()
+                if raw_len_u < 2u64 {
+                    fail .CorruptChunk("empty inline chunk payload for chunk (${pos.x}, ${pos.z})")
+                }
+                let alloc_bytes = sector_count * xb_anvil.SECTOR_BYTES
+                if raw_len_u > alloc_bytes || 4u64 > alloc_bytes - raw_len_u {
+                    fail .CorruptChunk("chunk payload exceeds allocated sectors for chunk (${pos.x}, ${pos.z})")
+                }
+                let payload_len = raw_len_u - 1u64
+                let start = byte_offset + 5u64
+                if start > file_len || payload_len > file_len - start {
+                    fail .CorruptChunk("chunk payload truncated past EOF for chunk (${pos.x}, ${pos.z})")
+                }
+                xb_anvil.decompress_payload(bytes[start..start + payload_len], base_codec, xb_anvil.DEFAULT_MAX_DECOMPRESSED_BYTES)?
+            }
+            if read_nbt_root_status(raw_nbt.view_of())? is .Some(st) {
+                status_map.insert(pos.pack_long(), move st)
+            }
+        }
+    }
+
+    let verified_cells: Vec<VerifiedBankCell> = Vec.with_capacity(cells.len())
+    let gen_distinct: Set<i64> = Set.new()
+    let full_distinct: Set<i64> = Set.new()
+    for ci in 0..cells.len() {
+        let cell = cells[ci]
+        let play_counts = bank_count_rect(cell.play, status_map)
+        let gen_counts = bank_count_rect(cell.generation, status_map)
+        if cell.generation.width() > 0 && cell.generation.height() > 0 {
+            loop (cz: i32 = cell.generation.z0) {
+                if cz > cell.generation.z1 {
+                    break
+                }
+                loop (cx: i32 = cell.generation.x0) {
+                    if cx > cell.generation.x1 {
+                        break
+                    }
+                    let pkey = xb_math.ChunkPos.new(cx, cz).pack_long()
+                    let _ = gen_distinct.insert(pkey)
+                    if status_map.get_view(pkey) is .Some(st) {
+                        if st == BANK_FULL_STATUS {
+                            let _ = full_distinct.insert(pkey)
+                        }
+                    }
+                    continue(cx + 1)
+                }
+                continue(cz + 1)
+            }
+        }
+        verified_cells.push(VerifiedBankCell {
+            cell,
+            play: play_counts,
+            generation: gen_counts,
+        })
+    }
+
+    BankVerification {
+        cells: verified_cells,
+        expected_distinct_gen: gen_distinct.len(),
+        full_verified_distinct: full_distinct.len(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// JSON & metadata writers
+// ---------------------------------------------------------------------------
+
+priv fn bank_push_json_str(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte(34u8)
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == 34u8 {
+            out.push_str("\\\"")
+        } else if b == 92u8 {
+            out.push_str("\\\\")
+        } else if b == 10u8 {
+            out.push_str("\\n")
+        } else if b == 13u8 {
+            out.push_str("\\r")
+        } else if b == 9u8 {
+            out.push_str("\\t")
+        } else if b < 32u8 {
+            out.push_str("\\u00")
+            out.push_byte(BANK_HEX_LOWER.byte(((b >> 4u8) & 0x0Fu8).to_u64()))
+            out.push_byte(BANK_HEX_LOWER.byte((b & 0x0Fu8).to_u64()))
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.push_byte(34u8)
+}
+
+priv fn bank_push_rect_json(mut out: std.bytes.Bytes, r: xb_worldgen.PregenRect, indent: str) {
+    out.push_str("{\n")
+    out.push_str("$indent  \"x0\": ")
+    out.push_i64(r.x0.to_i64())
+    out.push_str(",\n$indent  \"x1\": ")
+    out.push_i64(r.x1.to_i64())
+    out.push_str(",\n$indent  \"z0\": ")
+    out.push_i64(r.z0.to_i64())
+    out.push_str(",\n$indent  \"z1\": ")
+    out.push_i64(r.z1.to_i64())
+    out.push_str(",\n$indent  \"count\": ")
+    out.push_u64(r.count())
+    out.push_str("\n$indent}")
+}
+
+priv fn bank_push_count_json(mut out: std.bytes.Bytes, c: RectCounts, indent: str) {
+    out.push_str("{\n")
+    out.push_str("$indent  \"present\": ")
+    out.push_u64(c.present)
+    out.push_str(",\n$indent  \"full\": ")
+    out.push_u64(c.full)
+    out.push_str(",\n$indent  \"expected\": ")
+    out.push_u64(c.expected)
+    out.push_str("\n$indent}")
+}
+
+/// Formats `beichen_worldgen.json` matching Rust `WorldgenIdentity` (never leaks raw salt).
+pub fn format_worldgen_identity_json(config: xb_worldgen.WorldgenConfig, seed: i64) -> str {
+    let out = std.bytes.Bytes.with_capacity(192u64)
+    out.push_str("{\n  \"version\": 1,\n  \"profile\": ")
+    bank_push_json_str(mut out, config.profile.as_str())
+    out.push_str(",\n  \"salted\": ")
+    out.push_str(if config.is_salted() { "true" } else { "false" })
+    out.push_str(",\n  \"salt_fingerprint\": ")
+    bank_push_json_str(mut out, worldgen_salt_fingerprint(config))
+    out.push_str(",\n  \"public_seed\": ")
+    out.push_i64(seed)
+    out.push_str("\n}\n")
+    out.to_str() ?? ""
+}
+
+/// Formats `arena_bank.json` matching Rust `beichen_world::pregen::Manifest`.
+pub fn format_arena_bank_json(
+    seed: i64,
+    config: xb_worldgen.WorldgenConfig,
+    pregen_radius: i32,
+    verification: BankVerification,
+    cell_times: [BankCellTime],
+    timings: BankTimingSummary,
+) -> str {
+    let gen_half = bank_gen_half_blocks(pregen_radius)
+    let out = std.bytes.Bytes.with_capacity(1024u64 + verification.cells.len() * 512u64)
+    out.push_str("{\n  \"tool\": ")
+    bank_push_json_str(mut out, BANK_TOOL)
+    out.push_str(",\n  \"game_version\": ")
+    bank_push_json_str(mut out, BANK_GAME_VERSION)
+    out.push_str(",\n  \"protocol_version\": ")
+    out.push_i64(BANK_PROTOCOL_VERSION.to_i64())
+    out.push_str(",\n  \"data_version\": ")
+    out.push_i64(BANK_DATA_VERSION.to_i64())
+    out.push_str(",\n  \"pack_version_data\": ")
+    bank_push_json_str(mut out, BANK_PACK_VERSION_DATA)
+    out.push_str(",\n  \"level_name\": ")
+    bank_push_json_str(mut out, BANK_LEVEL_NAME)
+    out.push_str(",\n  \"seed\": ")
+    out.push_i64(seed)
+    out.push_str(",\n  \"worldgen_profile\": ")
+    bank_push_json_str(mut out, config.profile.as_str())
+    out.push_str(",\n  \"salted\": ")
+    out.push_str(if config.is_salted() { "true" } else { "false" })
+    out.push_str(",\n  \"grid\": {\n    \"step_blocks\": ")
+    out.push_i64(STEP_BLOCKS.to_i64())
+    out.push_str(",\n    \"columns\": ")
+    out.push_i64(COLUMNS.to_i64())
+    out.push_str("\n  },\n  \"pregen_radius_blocks\": ")
+    out.push_i64(pregen_radius.to_i64())
+    out.push_str(",\n  \"view_margin_chunks\": ")
+    out.push_i64(VIEW_MARGIN_CHUNKS.to_i64())
+    out.push_str(",\n  \"gen_half_blocks\": ")
+    out.push_i64(gen_half.to_i64())
+    out.push_str(",\n  \"cells\": [")
+
+    for i in 0..verification.cells.len() {
+        let vc = verification.cells[i]
+        let c = vc.cell
+        if i > 0u64 {
+            out.push_str(",")
+        }
+        out.push_str("\n    {\n      \"index\": ")
+        out.push_u64(c.index)
+        out.push_str(",\n      \"col\": ")
+        out.push_i64(c.col.to_i64())
+        out.push_str(",\n      \"row\": ")
+        out.push_i64(c.row.to_i64())
+        out.push_str(",\n      \"center\": {\n        \"x\": ")
+        out.push_i64(c.center_x.to_i64())
+        out.push_str(",\n        \"z\": ")
+        out.push_i64(c.center_z.to_i64())
+        out.push_str("\n      },\n      \"play\": ")
+        bank_push_rect_json(mut out, c.play, "      ")
+        out.push_str(",\n      \"gen\": ")
+        bank_push_rect_json(mut out, c.generation, "      ")
+        out.push_str(",\n      \"verified\": {\n        \"play\": ")
+        bank_push_count_json(mut out, vc.play, "        ")
+        out.push_str(",\n        \"gen\": ")
+        bank_push_count_json(mut out, vc.generation, "        ")
+        out.push_str("\n      }\n    }")
+    }
+    if !verification.cells.is_empty() {
+        out.push_str("\n  ")
+    }
+    out.push_str("],\n  \"cell_times\": [")
+    for i in 0..cell_times.len() {
+        let ct = cell_times[i]
+        if i > 0u64 {
+            out.push_str(",")
+        }
+        out.push_str("\n    {\n      \"index\": ")
+        out.push_u64(ct.index)
+        out.push_str(",\n      \"batches\": ")
+        out.push_i64(ct.batches)
+        out.push_str(",\n      \"add_s\": ")
+        out.push_str(ct.add_s)
+        out.push_str(",\n      \"wait_s\": ")
+        out.push_str(ct.wait_s)
+        out.push_str(",\n      \"full\": ")
+        out.push_u64(ct.full)
+        out.push_str("\n    }")
+    }
+    if !cell_times.is_empty() {
+        out.push_str("\n  ")
+    }
+    out.push_str("],\n  \"datapack\": {\n    \"used\": false,\n    \"packs\": []\n  },\n  \"timing_s\": {\n    \"boot\": ")
+    out.push_str(timings.boot_s)
+    out.push_str(",\n    \"finalize\": ")
+    out.push_str(timings.finalize_s)
+    out.push_str(",\n    \"copy\": ")
+    out.push_str(timings.copy_s)
+    out.push_str(",\n    \"total\": ")
+    out.push_str(timings.total_s)
+    out.push_str("\n  },\n  \"chunks\": {\n    \"expected_distinct_gen\": ")
+    out.push_u64(verification.expected_distinct_gen)
+    out.push_str(",\n    \"full_verified_distinct\": ")
+    out.push_u64(verification.full_verified_distinct)
+    out.push_str("\n  }\n}\n")
+    out.to_str() ?? ""
+}
+
+/// Formats `worldgen_ref.json` with `[x0, z0, x1, z1]` generation rectangles.
+pub fn format_worldgen_ref_json(
+    seed: i64,
+    dim_name: str,
+    cells: [BankCell],
+) -> str {
+    let out = std.bytes.Bytes.with_capacity(256u64 + cells.len() * 48u64)
+    out.push_str("{\n  \"stage\": \"full\",\n  \"seed\": ")
+    out.push_i64(seed)
+    out.push_str(",\n  \"settings\": ")
+    bank_push_json_str(mut out, dim_name)
+    out.push_str(",\n  \"rects\": [")
+    for i in 0..cells.len() {
+        let g = cells[i].generation
+        if i > 0u64 {
+            out.push_str(",")
+        }
+        out.push_str("\n    [\n      ")
+        out.push_i64(g.x0.to_i64())
+        out.push_str(",\n      ")
+        out.push_i64(g.z0.to_i64())
+        out.push_str(",\n      ")
+        out.push_i64(g.x1.to_i64())
+        out.push_str(",\n      ")
+        out.push_i64(g.z1.to_i64())
+        out.push_str("\n    ]")
+    }
+    if cells.len() > 0u64 {
+        out.push_str("\n  ")
+    }
+    out.push_str("],\n  \"note\": \"generated by apps/xb_pregen/main.blood; rect chunks at minecraft:full, no structure_starts ring\"\n}\n")
+    out.to_str() ?? ""
+}
+
+/// Writes 26.4.1 `level.dat`, `data/minecraft/world_gen_settings.dat` (seed), and
+/// `data/minecraft/world_clocks.dat` (overworld `total_ticks = 6000`).
+pub fn write_bank_level_dat(out_dir: str, seed: i64) needs { std.sys.Fs } fails { xb_anvil.AnvilError } {
+    let ld = xb_anvil.LevelDat {
+        level_name: BANK_LEVEL_NAME,
+        data_version: xb_anvil.MC_26_4_1_DATA_VERSION,
+        time: BANK_DEFAULT_TIME,
+        day_time: BANK_DEFAULT_TIME,
+        spawn_x: 0i32,
+        spawn_y: BANK_DEFAULT_SPAWN_Y,
+        spawn_z: 0i32,
+        spawn_angle: 0.0f32,
+        game_type: 0i32,
+        last_played: 0i64,
+        initialized: true,
+        seed,
+    }
+    xb_anvil.write_level_dat(out_dir, ld)?
+    let clocks_overlay = xb_nbt.NbtCompound.new()
+    let ow_clock = xb_nbt.NbtCompound.new()
+    ow_clock.put_long("total_ticks", BANK_DEFAULT_TIME)
+    clocks_overlay.put_compound("minecraft:overworld", move ow_clock)
+    xb_anvil.write_saved_data_file_merged(
+        std.path.join(out_dir, "data/minecraft/world_clocks.dat"),
+        clocks_overlay,
+        xb_anvil.MC_26_4_1_DATA_VERSION,
+    )?
+}
+
+/// Atomically writes `level.dat`, world SavedData files, `arena_bank.json`,
+/// `beichen_worldgen.json`, and `worldgen_ref.json`.
+pub fn write_bank_outputs(
+    out_dir: str,
+    seed: i64,
+    dim_name: str,
+    config: xb_worldgen.WorldgenConfig,
+    pregen_radius: i32,
+    cells: [BankCell],
+    verification: BankVerification,
+    cell_times: [BankCellTime],
+    timings: BankTimingSummary,
+) needs { std.sys.Fs } fails { xb_anvil.AnvilError } {
+    write_bank_level_dat(out_dir, seed)?
+    let bank_json = format_arena_bank_json(seed, config, pregen_radius, verification, cell_times, timings)
+    write_text_file(std.path.join(out_dir, "arena_bank.json"), bank_json)?
+    let wg_json = format_worldgen_identity_json(config, seed)
+    write_text_file(std.path.join(out_dir, "beichen_worldgen.json"), wg_json)?
+    let ref_json = format_worldgen_ref_json(seed, dim_name, cells)
+    write_text_file(std.path.join(out_dir, "worldgen_ref.json"), ref_json)?
+}

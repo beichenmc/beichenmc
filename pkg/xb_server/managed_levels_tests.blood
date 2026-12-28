@@ -1,0 +1,421 @@
+/// Tests for runtime-managed dimension slots (`SurvivalDim.Custom(3..255)`),
+/// swap isolation, aliases, bounds, tombstones, generators, and region persistence.
+namespace xb_server
+
+priv fn ml_test_stone_id(srv: ServerState) -> u32 {
+    srv.stage6.blocks.ids.stone
+}
+
+test "managed_levels resolves builtin aliases and rejects unknown or empty names" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        assert(managed_resolve(srv, "world") is .Some(.Overworld))
+        assert(managed_resolve(srv, "overworld") is .Some(.Overworld))
+        assert(managed_resolve(srv, "minecraft:overworld") is .Some(.Overworld))
+        assert(managed_resolve(srv, "nether") is .Some(.Nether))
+        assert(managed_resolve(srv, "the_nether") is .Some(.Nether))
+        assert(managed_resolve(srv, "world_nether") is .Some(.Nether))
+        assert(managed_resolve(srv, "minecraft:the_nether") is .Some(.Nether))
+        assert(managed_resolve(srv, "end") is .Some(.TheEnd))
+        assert(managed_resolve(srv, "the_end") is .Some(.TheEnd))
+        assert(managed_resolve(srv, "world_the_end") is .Some(.TheEnd))
+        assert(managed_resolve(srv, "minecraft:the_end") is .Some(.TheEnd))
+        assert(managed_resolve(srv, "").is_none())
+        assert(managed_resolve(srv, "   ").is_none())
+        assert(managed_resolve(srv, "unknown_world").is_none())
+        assert(managed_resolve(srv, "minecraft:unknown_world").is_none())
+        assert(managed_name(srv, .Overworld) == "world")
+        assert(managed_name(srv, .Nether) == "the_nether")
+        assert(managed_name(srv, .TheEnd) == "the_end")
+        assert(managed_name(srv, .Custom(9u8)) == "")
+        assert(managed_key(srv, .Overworld) == "minecraft:overworld")
+        assert(managed_key(srv, .Nether) == "minecraft:the_nether")
+        assert(managed_key(srv, .TheEnd) == "minecraft:the_end")
+        assert(managed_key(srv, .Custom(9u8)) == "")
+        assert(dim_of_code(0u8) == .Overworld)
+        assert(dim_of_code(1u8) == .Nether)
+        assert(dim_of_code(2u8) == .TheEnd)
+        assert(dim_of_code(3u8) == .Custom(3u8))
+        let keys = managed_key_list(srv)
+        assert(keys.len() == 3u64)
+        assert(keys[0] == "minecraft:overworld")
+        assert(keys[1] == "minecraft:the_nether")
+        assert(keys[2] == "minecraft:the_end")
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "managed_create validates paths envs generators refuses duplicates and sorts key list" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        assert(!managed_create(mut srv, "", "normal", "void", 1i64))
+        assert(!managed_create(mut srv, "world", "normal", "void", 1i64))
+        assert(!managed_create(mut srv, "overworld", "normal", "void", 1i64))
+        assert(!managed_create(mut srv, "minecraft:the_nether", "nether", "void", 1i64))
+        assert(!managed_create(mut srv, "world_the_end", "end", "void", 1i64))
+        assert(!managed_create(mut srv, "../escape", "normal", "void", 1i64))
+        assert(!managed_create(mut srv, "a/../b", "normal", "void", 1i64))
+        assert(!managed_create(mut srv, "a/./b", "normal", "void", 1i64))
+        assert(!managed_create(mut srv, "/leading", "normal", "void", 1i64))
+        assert(!managed_create(mut srv, "trailing/", "normal", "void", 1i64))
+        assert(!managed_create(mut srv, "a//b", "normal", "void", 1i64))
+        assert(!managed_create(mut srv, "bad\\slash", "normal", "void", 1i64))
+        assert(!managed_create(mut srv, "other:ns", "normal", "void", 1i64))
+        assert(!managed_create(mut srv, "bad space", "normal", "void", 1i64))
+        assert(!managed_create(mut srv, "ok_name", "bogus_env", "void", 1i64))
+        assert(!managed_create(mut srv, "ok_name", "void", "void", 1i64))
+        assert(!managed_create(mut srv, "ok_name", "normal", "bogus_gen", 1i64))
+
+        assert(managed_create(mut srv, "minecraft:Lobby", "end", "void", 77i64))
+        assert(managed_create(mut srv, "Alpha", "normal", "flat", 12i64))
+        let lobby_dim = managed_resolve(srv, "lobby") ?? .Overworld
+        assert(lobby_dim == .Custom(3u8))
+        assert(managed_resolve(srv, "minecraft:lobby") is .Some(.Custom(3u8)))
+        assert(managed_resolve(srv, "ALPHA") is .Some(.Custom(4u8)))
+        assert(managed_name(srv, .Custom(3u8)) == "lobby")
+        assert(managed_key(srv, .Custom(3u8)) == "minecraft:lobby")
+        assert(managed_name(srv, .Custom(4u8)) == "alpha")
+        assert(managed_key(srv, .Custom(4u8)) == "minecraft:alpha")
+
+        let keys = managed_key_list(srv)
+        assert(keys.len() == 5u64)
+        assert(keys[0] == "minecraft:overworld")
+        assert(keys[1] == "minecraft:the_nether")
+        assert(keys[2] == "minecraft:the_end")
+        assert(keys[3] == "minecraft:alpha")
+        assert(keys[4] == "minecraft:lobby")
+
+        // Write a marker block in lobby and confirm repeated create refuses without wiping.
+        let pos = xb_math.BlockPos.new(0, 64, 0)
+        dim_ensure_chunk(mut srv, 3u8, pos.chunk_pos())
+        let stone = ml_test_stone_id(srv)
+        assert(dim_enter(mut srv, .Custom(3u8)))
+        let _ = srv.world.set_block(pos, stone)
+        dim_leave(mut srv)
+        assert(!managed_create(mut srv, "lobby", "normal", "flat", 999i64))
+        assert(dim_get_block(srv, 3u8, pos) == stone)
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "managed_levels swaps isolate worlds blocks light cart_items and refuse invalid codes" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        assert(managed_create(mut srv, "duel_a", "normal", "flat", 11i64))
+        assert(managed_create(mut srv, "nether_b", "nether", "void", 22i64))
+        assert(!dim_enter(mut srv, .Custom(0u8)))
+        assert(!dim_enter(mut srv, .Custom(1u8)))
+        assert(!dim_enter(mut srv, .Custom(2u8)))
+        assert(!dim_enter(mut srv, .Custom(99u8)))
+        assert(!dim_has_chunk(srv, 99u8, xb_math.ChunkPos.new(0, 0)))
+        assert(dim_get_block(srv, 99u8, xb_math.BlockPos.new(0, 64, 0)) == 0u32)
+
+        let p = xb_math.BlockPos.new(2, 10, 2)
+        let stone = ml_test_stone_id(srv)
+        let ow_before = srv.world.get_block(p)
+        srv.stage6.cart_items.insert(501i32, [xb_menu.ItemStack.empty()])
+
+        dim_ensure_chunk(mut srv, 3u8, p.chunk_pos())
+        dim_ensure_chunk(mut srv, 4u8, p.chunk_pos())
+
+        assert(dim_enter(mut srv, .Custom(3u8)))
+        assert(srv.active_dim == 3u8)
+        assert(!dim_enter(mut srv, .Custom(4u8)))
+        assert(srv.stage6.cart_items.contains(501i32))
+        let _ = srv.world.set_block(p, stone)
+        assert(dim_get_block(srv, 3u8, p) == stone)
+        assert(dim_get_block(srv, 0u8, p) == ow_before)
+        let suspended = dim_suspend(mut srv)
+        assert(suspended == 3u8)
+        assert(srv.active_dim == 0u8)
+        assert(dim_enter(mut srv, .Custom(4u8)))
+        assert(srv.stage6.fluids.rules.evaporates_water())
+        assert(srv.stage6.cart_items.contains(501i32))
+        assert(srv.world.get_block(p) == 0u32)
+        dim_leave(mut srv)
+        dim_resume(mut srv, suspended)
+        assert(srv.active_dim == 3u8)
+        assert(srv.world.get_block(p) == stone)
+        dim_leave(mut srv)
+        assert(srv.active_dim == 0u8)
+        assert(srv.stage6.cart_items.contains(501i32))
+        assert(srv.world.get_block(p) == ow_before)
+        assert(dim_get_block(srv, 3u8, p) == stone)
+        assert(dim_get_block(srv, 4u8, p) == 0u32)
+        assert(srv.stage10.managed.get_view(3u8).is_some())
+        if srv.stage10.managed.get_view(4u8) is .Some(ml) {
+            assert(ml.env == "nether")
+            assert(ml.generator == "void")
+            assert(ml.seed == 22i64)
+            assert(ml.blocks.is_some())
+            assert(ml.light.is_some())
+        } else {
+            assert(false)
+        }
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "managed_unload refuses builtins active or occupied and tombstones freed slots" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        assert(!managed_unload(mut srv, "world"))
+        assert(!managed_unload(mut srv, "minecraft:overworld"))
+        assert(!managed_unload(mut srv, "the_nether"))
+        assert(!managed_unload(mut srv, "the_end"))
+        assert(!managed_unload(mut srv, "missing"))
+
+        assert(managed_create(mut srv, "temp_arena", "normal", "void", 5i64))
+        assert(dim_enter(mut srv, .Custom(3u8)))
+        assert(!managed_unload(mut srv, "temp_arena"))
+        dim_leave(mut srv)
+
+        srv.stage10.player_dims.insert(42u64, .Custom(3u8))
+        assert(!managed_unload(mut srv, "temp_arena"))
+        let _ = srv.stage10.player_dims.remove(42u64)
+
+        assert(managed_unload(mut srv, "temp_arena"))
+        assert(managed_resolve(srv, "temp_arena").is_none())
+        assert(managed_name(srv, .Custom(3u8)) == "")
+        assert(managed_key(srv, .Custom(3u8)) == "")
+        assert(!dim_enter(mut srv, .Custom(3u8)))
+
+        // Recreating gets a new slot code rather than reusing tombstoned 3.
+        assert(managed_create(mut srv, "temp_arena", "normal", "void", 6i64))
+        assert(managed_resolve(srv, "temp_arena") is .Some(.Custom(4u8)))
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "managed_levels enforces slot range 3..255 without wrapping" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        for code in 3u16..255u16 {
+            assert(managed_create(mut srv, "slot_$code", "normal", "void", code.to_i64()))
+        }
+        assert(managed_resolve(srv, "slot_254") is .Some(.Custom(254u8)))
+        assert(!managed_create(mut srv, "slot_overflow", "normal", "void", 999i64))
+        assert(managed_resolve(srv, "slot_overflow").is_none())
+        assert(managed_key_list(srv).len() == 255u64)
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "managed_levels persists region-backed chunks under dimensions/minecraft/<name>/region and keeps memory stash isolated" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        // Memory-only stash isolation.
+        let mem_srv = ServerState.minimal(ServerConfig.default())
+        assert(managed_create(mut mem_srv, "mem_box", "normal", "void", 33i64))
+        let pos = xb_math.BlockPos.new(4, 20, 4)
+        let stone = ml_test_stone_id(mem_srv)
+        dim_ensure_chunk(mut mem_srv, 3u8, pos.chunk_pos())
+        assert(dim_enter(mut mem_srv, .Custom(3u8)))
+        let _ = mem_srv.world.set_block(pos, stone)
+        dim_leave(mut mem_srv)
+        dim_unload_chunks(mut mem_srv, .Custom(3u8), [pos.chunk_pos().pack_long()])
+        assert(!dim_has_chunk(mem_srv, 3u8, pos.chunk_pos()))
+        assert(mem_srv.saved_ow_chunks.is_empty())
+        assert(mem_srv.saved_nw_chunks.is_empty())
+        assert(mem_srv.saved_end_chunks.is_empty())
+        dim_ensure_chunk(mut mem_srv, 3u8, pos.chunk_pos())
+        assert(dim_get_block(mem_srv, 3u8, pos) == stone)
+
+        // Disk-backed region roundtrip on MemFs.
+        let cfg = ServerConfig.default()
+        cfg.world_dir = .Some("/ml_test_world")
+        let srv = ServerState.minimal(move cfg)
+        let store_opt: Option<xb_anvil.AnvilWorldStore> = try {
+            .Some(xb_anvil.AnvilWorldStore.open("/ml_test_world")?)
+        } catch {
+            _ => { assert false; .None },
+        }
+        assert(store_opt.is_some())
+        if store_opt is .Some(store) {
+            srv.anvil = .Some(move store)
+            assert(managed_create(mut srv, "disk_arena", "normal", "void", 44i64))
+            dim_ensure_chunk(mut srv, 3u8, pos.chunk_pos())
+            assert(dim_enter(mut srv, .Custom(3u8)))
+            let _ = srv.world.set_block(pos, stone)
+            dim_leave(mut srv)
+            let save_res = managed_save_level(mut srv, 3u8)
+            assert(save_res.is_ok())
+            let mca_exists = std.sys.Fs.exists("/ml_test_world/dimensions/minecraft/disk_arena/region/r.0.0.mca") catch {
+                std.sys.IoError { .. } => false,
+            }
+            assert(mca_exists)
+            dim_unload_chunks(mut srv, .Custom(3u8), [pos.chunk_pos().pack_long()])
+            assert(!dim_has_chunk(srv, 3u8, pos.chunk_pos()))
+            dim_ensure_chunk(mut srv, 3u8, pos.chunk_pos())
+            assert(dim_get_block(srv, 3u8, pos) == stone)
+            assert(srv.world.get_block(pos) == 0u32)
+        }
+
+        // Builtin Nether 8:1 scaling stays intact while custom dims are unscaled.
+        let border = xb_rules.WorldBorder.default()
+        let (nx, nz) = xb_survival.scale_nether_coords(160.0, -80.0, .Overworld, .Nether, border)
+        assert(nx == 20.0 && nz == -10.0)
+        let (cx, cz) = xb_survival.scale_nether_coords(160.0, -80.0, .Overworld, .Custom(3u8), border)
+        assert(cx == 160.0 && cz == -80.0)
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "managed_levels avoids overwriting occupied slots and skips generation on region worlds or corrupt reads" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let cfg = ServerConfig.default()
+        cfg.world_dir = .Some("/ml_guard_world")
+        let srv = ServerState.minimal(move cfg)
+        let store_opt: Option<xb_anvil.AnvilWorldStore> = try {
+            .Some(xb_anvil.AnvilWorldStore.open("/ml_guard_world")?)
+        } catch {
+            _ => { assert false; .None },
+        }
+        assert(store_opt.is_some())
+        if store_opt is .Some(store) {
+            srv.anvil = .Some(move store)
+
+            // Existing occupied slot 3 must not be overwritten when next_managed_code is still 3.
+            assert(ms_insert_managed_level(mut srv, 3u8, "existing_slot", "normal", "void", 1i64))
+            assert(managed_create(mut srv, "after_existing", "normal", "void", 2i64))
+            assert(managed_resolve(srv, "existing_slot") is .Some(.Custom(3u8)))
+            assert(managed_resolve(srv, "after_existing") is .Some(.Custom(4u8)))
+
+            // Region-backed custom world must not silently generate absent chunks.
+            let cpos = xb_math.ChunkPos.new(0, 0)
+            assert(ms_insert_managed_level(mut srv, 5u8, "ro_region", "normal", "region", 3i64))
+            dim_ensure_chunk(mut srv, 5u8, cpos)
+            assert(!dim_has_chunk(srv, 5u8, cpos))
+
+            // Corrupt region file must not be replaced by generated terrain.
+            assert(ms_insert_managed_level(mut srv, 6u8, "corrupt_world", "normal", "void", 4i64))
+            let reg_dir = "/ml_guard_world/dimensions/minecraft/corrupt_world/region"
+            let mca_path = "$reg_dir/r.0.0.mca"
+            let mk_ok = try {
+                std.sys.Fs.make_dir_all(reg_dir)?
+                std.sys.Fs.write(mca_path, std.bytes.of_str("bad"))?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+            assert(mk_ok)
+            dim_ensure_chunk(mut srv, 6u8, cpos)
+            assert(!dim_has_chunk(srv, 6u8, cpos))
+            let kept: Vec<u8> = std.sys.Fs.read(mca_path) catch {
+                std.sys.IoError { .. } => []
+            }
+            assert(kept.len() == 3u64 && kept[0] == 98u8 && kept[1] == 97u8 && kept[2] == 100u8)
+        }
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "cold-reloaded the_end and the_nether envs preserve 16 sections, dim_type_id, and clamped light masks" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let cfg = ServerConfig.default()
+        let srv = ServerState.minimal(move cfg)
+        srv.stage10.overworld_dim_type_id = 0u32
+        srv.stage10.end_dim_type_id = 2u32
+        srv.stage10.nether_dim_type_id = 3u32
+
+        // Simulate cold reload metadata saved by ms_validate_custom_env ("the_end" / "the_nether").
+        assert(ms_insert_managed_level(mut srv, 7u8, "lobby_end", "the_end", "void", 11i64))
+        assert(ms_insert_managed_level(mut srv, 8u8, "arena_nether", "the_nether", "void", 12i64))
+
+        assert(managed_dim_type_id(srv, .Custom(7u8)) == 2u32)
+        assert(managed_dim_type_id(srv, .Custom(8u8)) == 3u32)
+        let (end_min, end_max) = managed_height_bounds(srv, .Custom(7u8))
+        assert(end_min == S10_END_MIN_Y && end_max - end_min == (S10_END_SECTIONS * 16u64).to_i32())
+        let (nether_min, nether_max) = managed_height_bounds(srv, .Custom(8u8))
+        assert(nether_min == S10_NETHER_MIN_Y && nether_max - nether_min == (S10_NETHER_SECTIONS * 16u64).to_i32())
+
+        assert(managed_sea_level(srv, .Custom(7u8)) == S10_END_SEA_LEVEL)
+        assert(managed_sea_level(srv, .Custom(8u8)) == S10_NETHER_SEA_LEVEL)
+
+        let cpos = xb_math.ChunkPos.new(0, 0)
+        dim_ensure_chunk(mut srv, 7u8, cpos)
+        assert(dim_enter(mut srv, .Custom(7u8)))
+        assert(srv.light.section_count() == S10_END_SECTIONS)
+        if srv.world.get_chunk_view(cpos) is .Some(col) {
+            assert(col.sections.len() == S10_END_SECTIONS)
+            // Even if a mismatched 24-section light payload is passed to a 16-section column,
+            // encoded light masks must stay bounded to 18 bits (never bit 26).
+            let oversized = xb_world_core.ChunkLightData.empty(26u64)
+            let buf = std.bytes.Bytes.new()
+            xb_world_core.encode_level_chunk_with_light_data_with_light_bes(col, oversized, [], mut buf)
+            assert(buf.len() > 0u64)
+        } else {
+            assert(false)
+        }
+        dim_leave(mut srv)
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "managed dimension stage ticket pins chunk against unload until released" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let cfg = ServerConfig.default()
+        let srv = ServerState.minimal(move cfg)
+        let code: u8 = 9u8
+        let dim = xb_survival.SurvivalDim.Custom(code)
+        assert(ms_insert_managed_level(mut srv, code, "ticket_lobby", "normal", "void", 13i64))
+        let cpos = xb_math.ChunkPos.new(0, -3)
+        let key = cpos.pack_long()
+        let coords: Vec<xb_math.ChunkPos> = [cpos]
+
+        let batch = match stage_chunks_with_receipts_owned(mut srv, "alpha", dim, "lib_pin", coords.view_of()) {
+            .Ok(b) => b,
+            .Err(_) => {
+                assert(false)
+                return
+            },
+        }
+        assert(batch.all_resident())
+        assert(dim_has_chunk(srv, code, cpos))
+        assert(s10_dim_chunk_ticketed(srv, dim, key))
+        assert(s10_active_ticket_keys(srv, code).contains(key))
+
+        // Cross-owner release must not drop alpha's pin.
+        assert(release_owned_stage_ticket(mut srv, "beta", "lib_pin") == 0u64)
+        assert(s10_dim_chunk_ticketed(srv, dim, key))
+
+        // Direct unload must skip the pinned chunk while ticket is held.
+        let unload_keys: Vec<i64> = [key]
+        ml_unload_chunks(mut srv, code, unload_keys.view_of())
+        assert(dim_has_chunk(srv, code, cpos))
+
+        // Releasing alpha's ticket clears the pin and allows unloading.
+        assert(release_owned_stage_ticket(mut srv, "alpha", "lib_pin") == 1u64)
+        assert(!s10_dim_chunk_ticketed(srv, dim, key))
+        assert(!s10_active_ticket_keys(srv, code).contains(key))
+        ml_unload_chunks(mut srv, code, unload_keys.view_of())
+        assert(!dim_has_chunk(srv, code, cpos))
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}

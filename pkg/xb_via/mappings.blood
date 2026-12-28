@@ -1,0 +1,927 @@
+/// Runtime `BVIA0002` mappings archive loader and protocol 763..779 lookup tables.
+namespace xb_via
+
+pub const MIN_PROTOCOL: u32 = 763
+pub const MAX_PROTOCOL: u32 = 779
+pub const REGISTRY_COUNT: u64 = 19
+
+pub const REG_BLOCK: u32 = 0
+pub const REG_ITEM: u32 = 1
+pub const REG_ENTITY_TYPE: u32 = 2
+pub const REG_PARTICLE_TYPE: u32 = 4
+pub const REG_MENU: u32 = 5
+pub const REG_ATTRIBUTE: u32 = 6
+pub const REG_DATA_COMPONENT: u32 = 7
+pub const REG_MOB_EFFECT: u32 = 8
+pub const REG_BLOCK_ENTITY: u32 = 9
+pub const REG_COMMAND_ARGUMENT: u32 = 10
+pub const REG_POTION: u32 = 13
+pub const REG_SLOT_DISPLAY: u32 = 14
+pub const REG_ENCHANTMENT: u32 = 18
+
+pub struct PacketTable {
+    priv canon_count: u64,
+    priv per_ver_c2r: Vec<Vec<i16>>,
+    priv per_ver_r2c: Vec<Vec<u16>>,
+}
+
+pub struct NamedRegistry {
+    priv name: str,
+    priv per_ver: Vec<Vec<str>>,
+}
+
+pub struct Mappings {
+    priv n_vers: u64,
+    priv tables: Vec<PacketTable>,
+    priv block_up: Vec<Vec<u16>>,
+    priv block_down: Vec<Vec<u16>>,
+    priv reg_up: Vec<Vec<Vec<i16>>>,
+    priv reg_down: Vec<Vec<Vec<i16>>>,
+    priv named: Vec<NamedRegistry>,
+    priv synced_names: Vec<Vec<str>>,
+    priv synced_entries: Vec<Vec<Vec<(str, u32)>>>,
+    priv json_pool: Vec<str>,
+}
+
+pub fn ver_idx(proto: u32) -> Option<u64> {
+    if proto < MIN_PROTOCOL || proto > MAX_PROTOCOL {
+        return .None
+    }
+    .Some((proto - MIN_PROTOCOL).to_u64())
+}
+
+pub fn idx_to_proto(idx: u64) -> u32 {
+    (idx + MIN_PROTOCOL.to_u64()).to_u32()
+}
+
+pub fn table_idx(phase: u8, clientbound: bool) -> Option<u64> {
+    if phase > 2u8 {
+        return .None
+    }
+    let base = phase.to_u64() * 2u64
+    if clientbound {
+        .Some(base)
+    } else {
+        .Some(base + 1u64)
+    }
+}
+
+// ---- Archive little-endian primitives ----
+
+priv fn read_u32_le(mut r: Reader) -> Option<u32> {
+    let b0 = r.read_u8()?.to_u32()
+    let b1 = r.read_u8()?.to_u32()
+    let b2 = r.read_u8()?.to_u32()
+    let b3 = r.read_u8()?.to_u32()
+    .Some(b0 | (b1 << 8u32) | (b2 << 16u32) | (b3 << 24u32))
+}
+
+priv fn read_u16_le(mut r: Reader) -> Option<u16> {
+    let b0 = r.read_u8()?.to_u16()
+    let b1 = r.read_u8()?.to_u16()
+    .Some(b0 | (b1 << 8u16))
+}
+
+priv fn read_i16_le(mut r: Reader) -> Option<i16> {
+    .Some(read_u16_le(mut r)?.to_i16())
+}
+
+priv fn read_archive_str(mut r: Reader) -> Option<str> {
+    let len = read_u32_le(mut r)?.to_u64()
+    if len > 4194304u64 {
+        return .None
+    }
+    let raw = r.read_bytes(len)?
+    let s = std.text.from_utf8_slice(raw) catch {
+        std.Malformed { .. } => { return .None },
+    }
+    .Some(s)
+}
+
+priv fn skip_archive_str(mut r: Reader) -> Option<()> {
+    let len = read_u32_le(mut r)?.to_u64()
+    if len > 4194304u64 {
+        return .None
+    }
+    let _ = r.read_bytes(len)?
+    .Some(())
+}
+
+/// Load `<data_dir>/via/mappings.bin.zlib` (or `data_dir` itself if it ends in `.zlib`).
+pub fn load(data_dir: str) -> Option<Mappings> needs { std.sys.Fs } {
+    let path = if data_dir.ends_with(".zlib") {
+        data_dir.clone()
+    } else {
+        std.path.join(data_dir, "via/mappings.bin.zlib")
+    }
+    let exists = std.sys.Fs.exists(path) catch {
+        std.sys.IoError { .. } => { return .None },
+    }
+    if !exists {
+        return .None
+    }
+    let compressed = std.sys.Fs.read(path) catch {
+        std.sys.IoError { .. } => { return .None },
+    }
+    let opts = std.compress.deflate.Options {
+        max_out: 64u64 * 1024u64 * 1024u64,
+        max_blocks: 65536u64,
+        size_hint: 0u64,
+    }
+    let raw = std.compress.deflate.inflate_zlib(compressed, opts) catch {
+        std.compress.deflate.Error.Malformed
+            | std.compress.deflate.Error.Truncated
+            | std.compress.deflate.Error.OutputTooLarge
+            | std.compress.deflate.Error.ChecksumMismatch
+            | std.compress.deflate.Error.BlockLimit
+            | std.compress.deflate.Error.UnsupportedDictionary => { return .None },
+    }
+    parse_archive(raw)
+}
+
+pub fn parse_archive(raw: [u8]) -> Option<Mappings> {
+    let r = Reader.new(raw)
+    let magic = r.read_bytes(8u64)?
+    if magic.len() != 8u64
+        || magic[0] != 66u8 || magic[1] != 86u8 || magic[2] != 73u8 || magic[3] != 65u8
+        || magic[4] != 48u8 || magic[5] != 48u8 || magic[6] != 48u8 || magic[7] != 50u8 {
+        return .None
+    }
+    let n_vers = read_u32_le(mut r)?.to_u64()
+    if n_vers != 16u64 && n_vers != 17u64 {
+        return .None
+    }
+    let n_tables = read_u32_le(mut r)?.to_u64()
+    if n_tables != 6u64 {
+        return .None
+    }
+
+    let tables: Vec<PacketTable> = Vec.with_capacity(6u64)
+    for _ in 0..n_tables {
+        let n_canon = read_u32_le(mut r)?.to_u64()
+        if n_canon > 4096u64 {
+            return .None
+        }
+        let per_ver_c2r: Vec<Vec<i16>> = Vec.with_capacity(n_vers)
+        let per_ver_r2c: Vec<Vec<u16>> = Vec.with_capacity(n_vers)
+        for _ in 0..n_vers {
+            let c2r: Vec<i16> = Vec.with_capacity(n_canon)
+            let max_raw = -1i32
+            for _ in 0..n_canon {
+                let id = read_i16_le(mut r)?
+                c2r.push(id)
+                if id.to_i32() > max_raw {
+                    max_raw = id.to_i32()
+                }
+            }
+            let r2c: Vec<u16> = Vec.with_capacity(if max_raw >= 0 { (max_raw + 1).to_u64() } else { 0u64 })
+            for _ in 0..(if max_raw >= 0 { (max_raw + 1).to_u64() } else { 0u64 }) {
+                r2c.push(0xFFFFu16)
+            }
+            for ci in 0..c2r.len() {
+                let raw_id = c2r[ci]
+                if raw_id >= 0i16 && raw_id.to_u64() < r2c.len() {
+                    r2c[raw_id.to_u64()] = ci.to_u16()
+                }
+            }
+            per_ver_c2r.push(c2r)
+            per_ver_r2c.push(r2c)
+        }
+        tables.push(PacketTable { canon_count: n_canon, per_ver_c2r, per_ver_r2c })
+    }
+
+    let n_hops = n_vers - 1u64
+    let block_up: Vec<Vec<u16>> = Vec.with_capacity(n_hops)
+    let block_down: Vec<Vec<u16>> = Vec.with_capacity(n_hops)
+    for _ in 0..n_hops {
+        let lu = read_u32_le(mut r)?.to_u64()
+        if lu > 262144u64 {
+            return .None
+        }
+        let up: Vec<u16> = Vec.with_capacity(lu)
+        for _ in 0..lu {
+            up.push(read_u16_le(mut r)?)
+        }
+        let ld = read_u32_le(mut r)?.to_u64()
+        if ld > 262144u64 {
+            return .None
+        }
+        let dn: Vec<u16> = Vec.with_capacity(ld)
+        for _ in 0..ld {
+            dn.push(read_u16_le(mut r)?)
+        }
+        block_up.push(up)
+        block_down.push(dn)
+    }
+
+    let n_regs = read_u32_le(mut r)?.to_u64()
+    if n_regs != REGISTRY_COUNT {
+        return .None
+    }
+    let reg_up: Vec<Vec<Vec<i16>>> = Vec.with_capacity(n_regs)
+    let reg_down: Vec<Vec<Vec<i16>>> = Vec.with_capacity(n_regs)
+    for _ in 0..n_regs {
+        let ups: Vec<Vec<i16>> = Vec.with_capacity(n_hops)
+        let dns: Vec<Vec<i16>> = Vec.with_capacity(n_hops)
+        for _ in 0..n_hops {
+            let lu = read_u32_le(mut r)?.to_u64()
+            if lu > 1048576u64 {
+                return .None
+            }
+            let u: Vec<i16> = Vec.with_capacity(lu)
+            for _ in 0..lu {
+                u.push(read_i16_le(mut r)?)
+            }
+            let ld = read_u32_le(mut r)?.to_u64()
+            if ld > 1048576u64 {
+                return .None
+            }
+            let d: Vec<i16> = Vec.with_capacity(ld)
+            for _ in 0..ld {
+                d.push(read_i16_le(mut r)?)
+            }
+            ups.push(u)
+            dns.push(d)
+        }
+        reg_up.push(ups)
+        reg_down.push(dns)
+    }
+
+    let n_named = read_u32_le(mut r)?.to_u64()
+    if n_named > 64u64 {
+        return .None
+    }
+    let named: Vec<NamedRegistry> = Vec.with_capacity(n_named)
+    for _ in 0..n_named {
+        let rname = read_archive_str(mut r)?
+        let per_ver: Vec<Vec<str>> = Vec.with_capacity(n_vers)
+        for _ in 0..n_vers {
+            let cnt = read_u32_le(mut r)?.to_u64()
+            if cnt > 262144u64 {
+                return .None
+            }
+            let arr: Vec<str> = Vec.with_capacity(cnt)
+            for _ in 0..cnt {
+                arr.push(read_archive_str(mut r)?)
+            }
+            per_ver.push(arr)
+        }
+        named.push(NamedRegistry { name: rname, per_ver })
+    }
+
+    let pool_len = read_u32_le(mut r)?.to_u64()
+    if pool_len > 1048576u64 {
+        return .None
+    }
+    let json_pool: Vec<str> = Vec.with_capacity(pool_len)
+    for _ in 0..pool_len {
+        json_pool.push(read_archive_str(mut r)?)
+    }
+
+    let synced_names: Vec<Vec<str>> = Vec.with_capacity(n_vers)
+    let synced_entries: Vec<Vec<Vec<(str, u32)>>> = Vec.with_capacity(n_vers)
+    for _ in 0..n_vers {
+        let n_sr = read_u32_le(mut r)?.to_u64()
+        if n_sr > 256u64 {
+            return .None
+        }
+        let names: Vec<str> = Vec.with_capacity(n_sr)
+        let per_reg_entries: Vec<Vec<(str, u32)>> = Vec.with_capacity(n_sr)
+        for _ in 0..n_sr {
+            let name = read_archive_str(mut r)?
+            names.push(name)
+            let n_ent = read_u32_le(mut r)?.to_u64()
+            if n_ent > 4194304u64 {
+                return .None
+            }
+            let entries: Vec<(str, u32)> = Vec.with_capacity(n_ent)
+            for _ in 0..n_ent {
+                let key = read_archive_str(mut r)?
+                let pidx = read_u32_le(mut r)?
+                entries.push((key, pidx))
+            }
+            per_reg_entries.push(entries)
+        }
+        synced_names.push(names)
+        synced_entries.push(per_reg_entries)
+    }
+
+    let m = Mappings {
+        n_vers,
+        tables,
+        block_up,
+        block_down,
+        reg_up,
+        reg_down,
+        named,
+        synced_names,
+        synced_entries,
+        json_pool,
+    }
+    if n_vers == 16u64 {
+        extend_to_26_4_1(mut m)?
+    }
+    .Some(m)
+}
+
+priv fn extend_to_26_4_1(mut m: Mappings) -> Option<()> {
+    let v15 = 15u64
+    for t in 0..m.tables.len() {
+        let c2r = m.tables[t].per_ver_c2r[v15].clone()
+        let r2c = m.tables[t].per_ver_r2c[v15].clone()
+        m.tables[t].per_ver_c2r.push(c2r)
+        m.tables[t].per_ver_r2c.push(r2c)
+    }
+    let n_states = if m.block_down.len() >= 15u64 { m.block_down[14].len() } else { 0u64 }
+    let ident_blocks: Vec<u16> = Vec.with_capacity(n_states)
+    for i in 0..n_states {
+        ident_blocks.push(i.to_u16())
+    }
+    m.block_up.push(ident_blocks.clone())
+    m.block_down.push(ident_blocks)
+    for ridx in 0..m.reg_up.len() {
+        let n_ent = if m.reg_down[ridx].len() >= 15u64 { m.reg_down[ridx][14].len() } else { 0u64 }
+        let ident_reg: Vec<i16> = Vec.with_capacity(n_ent)
+        for i in 0..n_ent {
+            ident_reg.push(i.to_i16())
+        }
+        m.reg_up[ridx].push(ident_reg.clone())
+        m.reg_down[ridx].push(ident_reg)
+    }
+    for i in 0..m.named.len() {
+        let cloned = m.named[i].per_ver[v15].clone()
+        m.named[i].per_ver.push(cloned)
+    }
+    let synced = m.synced_names[v15].clone()
+    m.synced_names.push(synced)
+    let synced_ent = m.synced_entries[v15].clone()
+    m.synced_entries.push(synced_ent)
+    m.n_vers = 17u64
+    .Some(())
+}
+
+pub fn Mappings.raw_to_canon(m: Mappings, phase: u8, clientbound: bool, ver: u32, raw_id: i32) -> Option<u16> {
+    if raw_id < 0 {
+        return .None
+    }
+    let ti = table_idx(phase, clientbound)?
+    let vi = ver_idx(ver)?
+    if vi >= m.n_vers || ti >= m.tables.len() {
+        return .None
+    }
+    let tbl = m.tables[ti]
+    if vi >= tbl.per_ver_r2c.len() {
+        return .None
+    }
+    let r2c = tbl.per_ver_r2c[vi]
+    if raw_id.to_u64() >= r2c.len() {
+        return .None
+    }
+    let c = r2c[raw_id.to_u64()]
+    if c == 0xFFFFu16 {
+        return .None
+    }
+    .Some(c)
+}
+
+pub fn Mappings.canon_to_raw(m: Mappings, phase: u8, clientbound: bool, ver: u32, canon: u16) -> Option<i32> {
+    let ti = table_idx(phase, clientbound)?
+    let vi = ver_idx(ver)?
+    if vi >= m.n_vers || ti >= m.tables.len() {
+        return .None
+    }
+    let tbl = m.tables[ti]
+    if vi >= tbl.per_ver_c2r.len() {
+        return .None
+    }
+    let c2r = tbl.per_ver_c2r[vi]
+    if canon.to_u64() >= c2r.len() {
+        return .None
+    }
+    let id = c2r[canon.to_u64()]
+    if id < 0i16 {
+        return .None
+    }
+    .Some(id.to_i32())
+}
+
+pub fn Mappings.remap_packet(
+    m: Mappings,
+    phase: u8,
+    clientbound: bool,
+    src: u32,
+    dst: u32,
+    raw_id: i32,
+) -> Option<i32> {
+    let canon = m.raw_to_canon(phase, clientbound, src, raw_id)?
+    m.canon_to_raw(phase, clientbound, dst, canon)
+}
+
+pub fn Mappings.block_state_count(m: Mappings, ver: u32) -> u64 {
+    let .Some(vi) = ver_idx(ver) else { return 0u64 }
+    if vi < m.block_up.len() {
+        return m.block_up[vi].len()
+    }
+    if vi > 0u64 && vi - 1u64 < m.block_down.len() {
+        return m.block_down[vi - 1u64].len()
+    }
+    0u64
+}
+
+pub fn Mappings.try_map_block_state(m: Mappings, src: u32, dst: u32, state_id: i32) -> Option<i32> {
+    if state_id < 0 {
+        return .None
+    }
+    let si = ver_idx(src)?
+    let di = ver_idx(dst)?
+    if si == di {
+        let max = m.block_state_count(src)
+        if max > 0u64 && state_id.to_u64() >= max {
+            return .None
+        }
+        return .Some(state_id)
+    }
+    let cur = state_id.to_u64()
+    let v = si
+    let target = di
+    while v < target {
+        if v >= m.block_up.len() || cur >= m.block_up[v].len() {
+            return .None
+        }
+        cur = m.block_up[v][cur].to_u64()
+        v += 1u64
+    }
+    while v > target {
+        if v - 1u64 >= m.block_down.len() || cur >= m.block_down[v - 1u64].len() {
+            return .None
+        }
+        cur = m.block_down[v - 1u64][cur].to_u64()
+        v -= 1u64
+    }
+    .Some(cur.to_i32())
+}
+
+pub fn Mappings.map_block_state(m: Mappings, src: u32, dst: u32, state_id: i32) -> i32 {
+    if src == dst || state_id < 0 {
+        return state_id
+    }
+    let .Some(si) = ver_idx(src) else { return state_id }
+    let .Some(di) = ver_idx(dst) else { return state_id }
+    let cur = state_id.to_u64()
+    let v = si
+    let target = di
+    while v < target {
+        if v >= m.block_up.len() || cur >= m.block_up[v].len() {
+            return 0
+        }
+        cur = m.block_up[v][cur].to_u64()
+        v += 1u64
+    }
+    while v > target {
+        if v - 1u64 >= m.block_down.len() || cur >= m.block_down[v - 1u64].len() {
+            return 0
+        }
+        cur = m.block_down[v - 1u64][cur].to_u64()
+        v -= 1u64
+    }
+    cur.to_i32()
+}
+
+pub fn Mappings.map_registry(m: Mappings, kind: u32, src: u32, dst: u32, raw_id: i32) -> Option<i32> {
+    if raw_id < 0 || kind.to_u64() >= REGISTRY_COUNT {
+        return .None
+    }
+    let si = ver_idx(src)?
+    let di = ver_idx(dst)?
+    if si == di {
+        return .Some(raw_id)
+    }
+    let ridx = kind.to_u64()
+    let cur = raw_id.to_u64()
+    let v = si
+    let target = di
+    while v < target {
+        if ridx >= m.reg_up.len() || v >= m.reg_up[ridx].len() || cur >= m.reg_up[ridx][v].len() {
+            return .None
+        }
+        let next = m.reg_up[ridx][v][cur]
+        if next < 0i16 {
+            return .None
+        }
+        cur = next.to_u64()
+        v += 1u64
+    }
+    while v > target {
+        if ridx >= m.reg_down.len() || v - 1u64 >= m.reg_down[ridx].len()
+            || cur >= m.reg_down[ridx][v - 1u64].len() {
+            return .None
+        }
+        let next = m.reg_down[ridx][v - 1u64][cur]
+        if next < 0i16 {
+            return .None
+        }
+        cur = next.to_u64()
+        v -= 1u64
+    }
+    .Some(cur.to_i32())
+}
+
+pub fn Mappings.registry_len(m: Mappings, kind: u32, ver: u32) -> u64 {
+    let .Some(vi) = ver_idx(ver) else { return 0u64 }
+    let ridx = kind.to_u64()
+    if ridx >= REGISTRY_COUNT {
+        return 0u64
+    }
+    if ridx < m.reg_up.len() && vi < m.reg_up[ridx].len() {
+        return m.reg_up[ridx][vi].len()
+    }
+    if ridx < m.reg_down.len() && vi > 0u64 && vi - 1u64 < m.reg_down[ridx].len() {
+        return m.reg_down[ridx][vi - 1u64].len()
+    }
+    0u64
+}
+
+pub fn kind_named_name(kind: u32) -> Option<str> {
+    if kind == REG_BLOCK {
+        .Some("minecraft:block")
+    } else if kind == REG_ITEM {
+        .Some("minecraft:item")
+    } else if kind == REG_ENTITY_TYPE {
+        .Some("minecraft:entity_type")
+    } else if kind == REG_PARTICLE_TYPE {
+        .Some("minecraft:particle_type")
+    } else if kind == REG_MENU {
+        .Some("minecraft:menu")
+    } else if kind == REG_ATTRIBUTE {
+        .Some("minecraft:attribute")
+    } else if kind == REG_DATA_COMPONENT {
+        .Some("minecraft:data_component_type")
+    } else if kind == REG_MOB_EFFECT {
+        .Some("minecraft:mob_effect")
+    } else if kind == REG_BLOCK_ENTITY {
+        .Some("minecraft:block_entity_type")
+    } else if kind == REG_COMMAND_ARGUMENT {
+        .Some("minecraft:command_argument_type")
+    } else if kind == REG_POTION {
+        .Some("minecraft:potion")
+    } else if kind == REG_SLOT_DISPLAY {
+        .Some("minecraft:slot_display")
+    } else if kind == REG_ENCHANTMENT {
+        .Some("minecraft:enchantment")
+    } else {
+        .None
+    }
+}
+
+priv fn find_named(m: Mappings, kind: u32) -> Option<u64> {
+    let name = kind_named_name(kind)?
+    for i in 0..m.named.len() {
+        if m.named[i].name == name {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+pub fn Mappings.registry_name(m: Mappings, kind: u32, ver: u32, id: i32) -> Option<str> {
+    if id < 0 {
+        return .None
+    }
+    let vi = ver_idx(ver)?
+    let ni = find_named(m, kind)?
+    if vi >= m.named[ni].per_ver.len() {
+        return .None
+    }
+    let names = m.named[ni].per_ver[vi]
+    if id.to_u64() >= names.len() {
+        return .None
+    }
+    let s = names[id.to_u64()]
+    if s.is_empty() {
+        return .None
+    }
+    .Some(s.clone())
+}
+
+pub fn Mappings.registry_id_by_name(m: Mappings, kind: u32, ver: u32, name: str) -> Option<i32> {
+    let vi = ver_idx(ver)?
+    let ni = find_named(m, kind)?
+    if vi >= m.named[ni].per_ver.len() {
+        return .None
+    }
+    let names = m.named[ni].per_ver[vi]
+    for i in 0..names.len() {
+        if names[i] == name {
+            return .Some(i.to_i32())
+        }
+    }
+    if !name.contains(":") {
+        let prefixed = "minecraft:$name"
+        for i in 0..names.len() {
+            if names[i] == prefixed {
+                return .Some(i.to_i32())
+            }
+        }
+    }
+    .None
+}
+
+pub fn Mappings.synced_has(m: Mappings, ver: u32, name: str) -> bool {
+    let .Some(vi) = ver_idx(ver) else { return false }
+    if vi >= m.synced_names.len() {
+        return false
+    }
+    let names = m.synced_names[vi]
+    for i in 0..names.len() {
+        if names[i] == name {
+            return true
+        }
+    }
+    false
+}
+
+pub fn Mappings.synced_names_len(m: Mappings, ver: u32) -> u64 {
+    let .Some(vi) = ver_idx(ver) else { return 0u64 }
+    if vi >= m.synced_names.len() {
+        return 0u64
+    }
+    m.synced_names[vi].len()
+}
+
+pub fn Mappings.version_count(m: Mappings) -> u64 {
+    m.n_vers
+}
+
+// ---- Synced registry JSON payloads ----
+
+fn short_registry_name(raw: str) -> str {
+    std.text.strip_prefix(raw, "minecraft:") catch { std.NotFound { .. } => raw.clone() }
+}
+
+fn json_number_to_nbt(lit: str, canon_reg: str, key: str, parent_key: str) -> NbtVal {
+    let is_float_lit = lit.contains(".") || lit.contains("e") || lit.contains("E")
+    if !is_float_lit {
+        let iv_opt: Option<i64> = try {
+            .Some(std.num.parse_i64(lit)?)
+        } catch {
+            std.Malformed { .. } => .None,
+            std.Overflow { .. } => .None,
+        }
+        if iv_opt is .Some(iv) {
+            let is_long = key == "seed" || key == "fixed_time"
+            if !is_long && iv >= -2147483648i64 && iv <= 2147483647i64 {
+                return NbtVal.Int(iv.to_i32())
+            }
+            return NbtVal.Long(iv)
+        }
+    }
+    let d = std.num.parse_f64(lit) catch { std.Malformed { .. } => 0.0f64 }
+    let is_double = if canon_reg == "dimension_type"
+        && (key == "coordinate_scale" || key == "offset") {
+        true
+    } else if canon_reg == "worldgen/biome" && (key == "offset" || key == "tick_chance") {
+        true
+    } else if canon_reg == "enchantment"
+        && (key == "coordinate_scale" || key == "direction" || key == "offset") {
+        true
+    } else if canon_reg == "enchantment" && (key == "min" || key == "max")
+        && (parent_key == "horizontal_speed" || parent_key == "fall_distance"
+            || parent_key == "speed" || parent_key == "vertical_speed"
+            || parent_key == "distance" || parent_key == "x"
+            || parent_key == "y" || parent_key == "z") {
+        true
+    } else if canon_reg == "dispense_behavior" && (key == "scale" || key == "offset") {
+        true
+    } else if canon_reg == "sulfur_cube_archetype" && key == "amount" {
+        true
+    } else if canon_reg == "worldgen/block_state_provider" && key == "base_amplitude" {
+        true
+    } else {
+        false
+    }
+    if is_double {
+        NbtVal.Double(d)
+    } else {
+        NbtVal.Float(d.to_f32())
+    }
+}
+
+priv fn json_to_nbt_val(
+    mut p: std.json.Pull,
+    canon_reg: str,
+    key: str,
+    parent_key: str,
+    depth: u64,
+) -> Option<NbtVal> {
+    if depth > 64u64 {
+        return .None
+    }
+    let res: Option<NbtVal> = try {
+        let kind = p.peek_kind()?
+        if kind is .Null {
+            p.read_null()?
+            .Some(NbtVal.End)
+        } else if kind is .Bool {
+            .Some(NbtVal.Byte(if p.read_bool()? { 1i8 } else { 0i8 }))
+        } else if kind is .Str {
+            .Some(NbtVal.Str(p.read_str()?))
+        } else if kind is .Number {
+            let raw = p.read_raw()?
+            let lit = std.text.from_utf8_slice(raw) ?? "0"
+            .Some(json_number_to_nbt(lit, canon_reg, key, parent_key))
+        } else if kind is .Array {
+            p.enter_array()?
+            let items: Vec<NbtVal> = []
+            loop {
+                let ek = p.next_elem_kind()?
+                let .Some(_k) = ek else { break }
+                let child = json_to_nbt_val(mut p, canon_reg, key, parent_key, depth + 1u64)?
+                items.push(child)
+            }
+            .Some(NbtVal.List(items))
+        } else {
+            p.enter_object()?
+            let entries: Vec<(str, NbtVal)> = []
+            loop {
+                let ko = p.next_field_key()?
+                let .Some(kb) = ko else { break }
+                let ks = std.text.from_utf8_slice(kb) ?? ""
+                let child = json_to_nbt_val(mut p, canon_reg, ks, key, depth + 1u64)?
+                entries.push((ks, child))
+            }
+            .Some(NbtVal.Comp(entries))
+        }
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    res
+}
+
+priv fn synced_find_registry(m: Mappings, ver: u32, reg_name: str) -> Option<u64> {
+    let vi = ver_idx(ver)?
+    if vi >= m.synced_names.len() {
+        return .None
+    }
+    let names = m.synced_names[vi]
+    for i in 0..names.len() {
+        if names[i] == reg_name {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+pub fn Mappings.synced_registry_count(m: Mappings, ver: u32) -> u64 {
+    let .Some(vi) = ver_idx(ver) else { return 0u64 }
+    if vi >= m.synced_names.len() {
+        return 0u64
+    }
+    m.synced_names[vi].len()
+}
+
+pub fn Mappings.synced_registry_name(m: Mappings, ver: u32, idx: u64) -> Option<str> {
+    let vi = ver_idx(ver)?
+    if vi >= m.synced_names.len() || idx >= m.synced_names[vi].len() {
+        return .None
+    }
+    .Some(m.synced_names[vi][idx].clone())
+}
+
+pub fn Mappings.synced_entry_count(m: Mappings, ver: u32, reg_name: str) -> Option<u64> {
+    let vi = ver_idx(ver)?
+    let ri = synced_find_registry(m, ver, reg_name)?
+    if vi >= m.synced_entries.len() || ri >= m.synced_entries[vi].len() {
+        return .None
+    }
+    .Some(m.synced_entries[vi][ri].len())
+}
+
+pub fn Mappings.synced_entry_name(m: Mappings, ver: u32, reg_name: str, idx: u64) -> Option<str> {
+    let vi = ver_idx(ver)?
+    let ri = synced_find_registry(m, ver, reg_name)?
+    if vi >= m.synced_entries.len() || ri >= m.synced_entries[vi].len() {
+        return .None
+    }
+    let entries = m.synced_entries[vi][ri]
+    if idx >= entries.len() {
+        return .None
+    }
+    .Some(entries[idx].0.clone())
+}
+
+pub fn Mappings.synced_entry_pool_index(
+    m: Mappings,
+    ver: u32,
+    reg_name: str,
+    idx: u64,
+) -> Option<u32> {
+    let vi = ver_idx(ver)?
+    let ri = synced_find_registry(m, ver, reg_name)?
+    if vi >= m.synced_entries.len() || ri >= m.synced_entries[vi].len() {
+        return .None
+    }
+    let entries = m.synced_entries[vi][ri]
+    if idx >= entries.len() {
+        return .None
+    }
+    .Some(entries[idx].1)
+}
+
+pub fn Mappings.synced_entry_index(m: Mappings, ver: u32, reg_name: str, key: str) -> Option<u64> {
+    let vi = ver_idx(ver)?
+    let ri = synced_find_registry(m, ver, reg_name)?
+    if vi >= m.synced_entries.len() || ri >= m.synced_entries[vi].len() {
+        return .None
+    }
+    let entries = m.synced_entries[vi][ri]
+    for i in 0..entries.len() {
+        if entries[i].0 == key {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+pub fn Mappings.synced_has_entry(m: Mappings, ver: u32, reg_name: str, key: str) -> bool {
+    m.synced_entry_index(ver, reg_name, key) is .Some(_)
+}
+
+pub fn Mappings.synced_entry_json_at(
+    m: Mappings,
+    ver: u32,
+    reg_name: str,
+    idx: u64,
+) -> Option<str> {
+    let pidx = m.synced_entry_pool_index(ver, reg_name, idx)?
+    if pidx.to_u64() >= m.json_pool.len() {
+        return .None
+    }
+    .Some(m.json_pool[pidx.to_u64()].clone())
+}
+
+pub fn Mappings.synced_entry_json(m: Mappings, ver: u32, reg_name: str, key: str) -> Option<str> {
+    let idx = m.synced_entry_index(ver, reg_name, key)?
+    m.synced_entry_json_at(ver, reg_name, idx)
+}
+
+pub fn Mappings.synced_entry_nbt_at(
+    m: Mappings,
+    ver: u32,
+    reg_name: str,
+    idx: u64,
+) -> Option<NbtVal> {
+    let json = m.synced_entry_json_at(ver, reg_name, idx)?
+    let bytes = std.bytes.of_str(json)
+    let p = std.json.Pull.new(bytes.view_of())
+    json_to_nbt_val(mut p, short_registry_name(reg_name), "", "", 0u64)
+}
+
+pub fn Mappings.synced_entry_nbt(m: Mappings, ver: u32, reg_name: str, key: str) -> Option<NbtVal> {
+    let idx = m.synced_entry_index(ver, reg_name, key)?
+    m.synced_entry_nbt_at(ver, reg_name, idx)
+}
+
+pub fn build_legacy_registry_codec(m: Mappings, ver: u32) -> NbtVal {
+    let root: Vec<(str, NbtVal)> = []
+    let n_regs = m.synced_registry_count(ver)
+    for ri in 0..n_regs {
+        let reg_opt = m.synced_registry_name(ver, ri)
+        let .Some(reg_name) = reg_opt else { continue }
+        let n_ent = m.synced_entry_count(ver, reg_name) ?? 0u64
+        let entries: Vec<NbtVal> = Vec.with_capacity(n_ent)
+        for i in 0..n_ent {
+            let name_opt = m.synced_entry_name(ver, reg_name, i)
+            let .Some(key) = name_opt else { continue }
+            let elem = m.synced_entry_nbt_at(ver, reg_name, i) ?? NbtVal.Comp([])
+            let entry: Vec<(str, NbtVal)> = []
+            entry.push(("name", NbtVal.Str(key)))
+            entry.push(("id", NbtVal.Int(i.to_i32())))
+            entry.push(("element", elem))
+            entries.push(NbtVal.Comp(entry))
+        }
+        let rc: Vec<(str, NbtVal)> = []
+        rc.push(("type", NbtVal.Str(reg_name.clone())))
+        rc.push(("value", NbtVal.List(entries)))
+        root.push((reg_name, NbtVal.Comp(rc)))
+    }
+    NbtVal.Comp(root)
+}
+
+pub fn Mappings.legacy_registry_codec_bytes(m: Mappings, ver: u32) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(16384u64)
+    let root = build_legacy_registry_codec(m, ver)
+    nbt_write(mut out, root, ver_has_nameless_nbt(ver))
+    finish(move out)
+}
+
+pub fn Mappings.synced_dimension_height(m: Mappings, ver: u32, key: str) -> Option<i64> {
+    let tag = m.synced_entry_nbt(ver, "minecraft:dimension_type", key)?
+    let h = nbt_comp_lookup(tag, "height")?
+    nbt_as_i64(h)
+}
+
+pub fn Mappings.synced_dimension_min_y(m: Mappings, ver: u32, key: str) -> Option<i64> {
+    let tag = m.synced_entry_nbt(ver, "minecraft:dimension_type", key)?
+    let y = nbt_comp_lookup(tag, "min_y")?
+    nbt_as_i64(y)
+}

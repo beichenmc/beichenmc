@@ -1,0 +1,79 @@
+/// Shared cancellable item veto dispatchers (`HOT_EVENT_ITEM_CONSUME` and
+/// `HOT_EVENT_ITEM_PICKUP_ATTEMPT`).
+namespace xb_plugins
+
+priv fn dispatch_item_veto_event(
+    mut mgr: HotPluginManager,
+    event_kind: u32,
+    tick: u64,
+    players_online: u64,
+    actor: HotActorMeta,
+    item_id: u32,
+    item_name: str,
+    count: i64,
+    mut out_actions: Vec<xb_api.PluginAction>,
+) -> xb_api.EventDecision needs { HotLoader } {
+    if mgr.entries.is_empty() { return .Allow }
+    let world_name = mgr.player_world_of(actor.actor_id)
+    for i in 0..mgr.entries.len() {
+        if mgr.entries[i].quarantined { continue }
+        let on_event_fn = mgr.entries[i].on_event_fn
+        let ctx_handle = mgr.entries[i].ctx_handle
+        let owner = xb_api.own_str(mgr.entries[i].name)
+        std.hot.with_box_mut<xb_api.HotPluginContext, ()>(ctx_handle) { mut ctx =>
+            restore_ctx_owner(owner, mut ctx)
+            ctx.prepare_event(event_kind, tick, players_online)
+            apply_actor_meta(mut ctx, actor)
+            ctx.world_name = xb_api.own_str(world_name)
+            ctx.target_id = item_id.to_u64()
+            ctx.text_arg = xb_api.own_str(item_name)
+            ctx.int_arg = count
+        }
+        apply_actor_permission_flags(mut mgr, i, actor)
+        let ret = HotLoader.invoke_on_event(on_event_fn, ctx_handle)
+        let decision = std.hot.with_box_mut<xb_api.HotPluginContext, xb_api.EventDecision>(ctx_handle) { mut ctx =>
+            if ret >= 0i32 {
+                drain_actions_for_owner(owner, mut ctx, mut out_actions)
+            } else {
+                restore_ctx_owner(owner, mut ctx)
+            }
+            let d: xb_api.EventDecision = if ret == xb_api.HOT_RET_CANCEL || (ret >= 0i32 && ctx.cancel_event) {
+                let r: Option<str> = if ctx.cancel_reason.is_empty() { .None } else { .Some(xb_api.own_str(ctx.cancel_reason)) }
+                .Cancel { reason: r }
+            } else {
+                .Allow
+            }
+            clear_transient_fields(mut ctx)
+            d
+        }
+        clear_entry_permission_flags(mut mgr, i)
+        let _ = record_invoke_outcome(mut mgr, i, tick, ret)
+        if decision is .Cancel { .. } {
+            return decision
+        }
+    }
+    .Allow
+}
+
+pub fn HotPluginManager.dispatch_pickup_attempt(
+    mut mgr: HotPluginManager,
+    tick: u64,
+    players_online: u64,
+    actor: HotActorMeta,
+    item_id: u32,
+    item_name: str,
+    count: i64,
+    mut out_actions: Vec<xb_api.PluginAction>,
+) -> xb_api.EventDecision needs { HotLoader } {
+    dispatch_item_veto_event(
+        mut mgr,
+        xb_api.HOT_EVENT_ITEM_PICKUP_ATTEMPT,
+        tick,
+        players_online,
+        actor,
+        item_id,
+        item_name,
+        count,
+        mut out_actions,
+    )
+}

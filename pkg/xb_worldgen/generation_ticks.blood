@@ -1,0 +1,187 @@
+/// Worldgen scheduled tick helpers (`block_ticks` / `fluid_ticks`) on `Region3x3`.
+/// Matches Rust `FeatureRegion::schedule_leaf_tick` (delay 1, priority 0) and
+/// `FeatureRegion::schedule_fluid_tick` (delay 0, priority 0), and final promotion
+/// tick resolution in `beichen-world/src/chunkgen.rs` (`proto_to_chunk`).
+namespace xb_worldgen
+
+/// Resolves the canonical block registry name for `state_id` from `resolver.registry`.
+/// Returns `.None` if no registry is attached or the state/block ID is unknown.
+pub fn gt_resolve_block_id_with_resolver(resolver: BlockStateResolver, state_id: u32) -> Option<str> {
+    let .Some(reg) = resolver.registry else { return .None }
+    let .Some(st) = reg.state_by_id(state_id) else { return .None }
+    let .Some(blk) = reg.block_by_id(st.block_id) else { return .None }
+    .Some(blk.name.clone())
+}
+
+/// Resolves the canonical block registry name for `state_id` from `r.resolver.registry`.
+/// Returns `.None` if no registry is attached or the state/block ID is unknown.
+pub fn gt_resolve_block_id(r: Region3x3, state_id: u32) -> Option<str> {
+    gt_resolve_block_id_with_resolver(r.resolver, state_id)
+}
+
+/// Resolves the fluid registry ID for a block state at generation time:
+/// - direct fluid blocks (`minecraft:water`, `minecraft:flowing_water`, `minecraft:lava`, `minecraft:flowing_lava`)
+/// - waterlogged / underwater fluid blocks (`seagrass`, `tall_seagrass`, `kelp`, `kelp_plant`, `bubble_column`, `waterlogged=true`)
+/// Returns `.None` when the block carries no fluid or no registry is attached.
+pub fn gt_resolve_fluid_id_with_resolver(resolver: BlockStateResolver, state_id: u32) -> Option<str> {
+    let .Some(reg) = resolver.registry else { return .None }
+    let .Some(st) = reg.state_by_id(state_id) else { return .None }
+    let .Some(blk) = reg.block_by_id(st.block_id) else { return .None }
+    let name = blk.name
+    if name == "minecraft:water" || name == "minecraft:flowing_water" {
+        return .Some("minecraft:water")
+    }
+    if name == "minecraft:lava" || name == "minecraft:flowing_lava" {
+        return .Some("minecraft:lava")
+    }
+    if name == "minecraft:seagrass"
+        || name == "minecraft:tall_seagrass"
+        || name == "minecraft:kelp"
+        || name == "minecraft:kelp_plant"
+        || name == "minecraft:bubble_column" {
+        return .Some("minecraft:water")
+    }
+    if reg.state_props(state_id) is .Some(props) {
+        for i in 0u64..props.len() {
+            if props[i].0 == "waterlogged" && props[i].1 == "true" {
+                return .Some("minecraft:water")
+            }
+        }
+    }
+    if st.liquid {
+        return .Some(name.clone())
+    }
+    .None
+}
+
+/// Resolves the fluid registry ID for a block state using `r.resolver.registry`.
+pub fn gt_resolve_fluid_id(r: Region3x3, state_id: u32) -> Option<str> {
+    gt_resolve_fluid_id_with_resolver(r.resolver, state_id)
+}
+
+/// Re-resolves generated `block_ticks` and `fluid_ticks` against the chunk's final
+/// post-decoration block states, matching Rust `beichen-world/src/chunkgen.rs`
+/// (`proto_to_chunk`):
+/// - `block_ticks` preserve order, duplicates, delay, and priority while updating `id`
+///   to the final block name at `(x, y, z)`.
+/// - `fluid_ticks` preserve order, duplicates, delay, and priority while updating `id`
+///   to the final fluid name at `(x, y, z)`, dropping entries whose final block carries
+///   no fluid.
+/// Safe no-op when `resolver.registry` is `.None`.
+pub fn gt_finalize_chunk_ticks(mut chunk: xb_world_core.ChunkColumn, resolver: BlockStateResolver) {
+    if resolver.registry.is_none() {
+        return
+    }
+    if !chunk.block_ticks.is_empty() {
+        let old_bt = std.mem.replace(mut chunk.block_ticks, [])
+        let out_bt: Vec<xb_world_core.GeneratedTick> = Vec.with_capacity(old_bt.len())
+        for t in move old_bt {
+            if chunk.contains_y(t.y) {
+                let lx = (t.x & 15).to_u64()
+                let lz = (t.z & 15).to_u64()
+                let st = chunk.get_block(lx, t.y, lz)
+                let id = gt_resolve_block_id_with_resolver(resolver, st) ?? t.id
+                out_bt.push(xb_world_core.GeneratedTick.new(move id, t.x, t.y, t.z, t.delay, t.priority))
+            } else {
+                out_bt.push(move t)
+            }
+        }
+        chunk.block_ticks = move out_bt
+    }
+    if !chunk.fluid_ticks.is_empty() {
+        let old_ft = std.mem.replace(mut chunk.fluid_ticks, [])
+        let out_ft: Vec<xb_world_core.GeneratedTick> = Vec.with_capacity(old_ft.len())
+        for t in move old_ft {
+            if chunk.contains_y(t.y) {
+                let lx = (t.x & 15).to_u64()
+                let lz = (t.z & 15).to_u64()
+                let st = chunk.get_block(lx, t.y, lz)
+                if gt_resolve_fluid_id_with_resolver(resolver, st) is .Some(id) {
+                    out_ft.push(xb_world_core.GeneratedTick.new(move id, t.x, t.y, t.z, t.delay, t.priority))
+                }
+            }
+        }
+        chunk.fluid_ticks = move out_ft
+    }
+}
+
+/// Schedules a generated block tick on the chunk owning `(wx, wy, wz)` inside `r`.
+/// Returns `true` when recorded, `false` if outside the 3x3 region or Y bounds.
+pub fn Region3x3.schedule_block_tick(
+    mut r: Region3x3,
+    wx: i32,
+    wy: i32,
+    wz: i32,
+    move id: str,
+    delay: i32,
+    priority: i32,
+) -> bool {
+    let slot = r.chunk_slot(wx, wz)
+    if slot < 0 {
+        return false
+    }
+    let su = slot.to_u64()
+    if !r.chunks[su].contains_y(wy) {
+        return false
+    }
+    r.chunks[su].schedule_block_tick(move id, wx, wy, wz, delay, priority)
+    true
+}
+
+/// Schedules a generated fluid tick with an explicit fluid ID on the chunk owning `(wx, wy, wz)`.
+/// Returns `true` when recorded, `false` if outside the 3x3 region or Y bounds.
+pub fn Region3x3.schedule_fluid_tick_id(
+    mut r: Region3x3,
+    wx: i32,
+    wy: i32,
+    wz: i32,
+    move id: str,
+    delay: i32,
+    priority: i32,
+) -> bool {
+    let slot = r.chunk_slot(wx, wz)
+    if slot < 0 {
+        return false
+    }
+    let su = slot.to_u64()
+    if !r.chunks[su].contains_y(wy) {
+        return false
+    }
+    r.chunks[su].schedule_fluid_tick(move id, wx, wy, wz, delay, priority)
+    true
+}
+
+/// Matches Rust `FeatureRegion::schedule_leaf_tick` (`LeavesBlock`, delay 1, priority 0).
+/// Records a delay-1, priority-0 block tick unconditionally inside the region,
+/// matching `worldgen/src/feature/region.rs:1187,1502` (final ID re-resolved at promotion).
+pub fn Region3x3.schedule_leaf_tick(mut r: Region3x3, wx: i32, wy: i32, wz: i32) -> bool {
+    let slot = r.chunk_slot(wx, wz)
+    if slot < 0 {
+        return false
+    }
+    let su = slot.to_u64()
+    if !r.chunks[su].contains_y(wy) {
+        return false
+    }
+    let st = r.get_block(wx, wy, wz)
+    let .Some(id) = gt_resolve_block_id(r, st) else { return false }
+    r.chunks[su].schedule_block_tick(move id, wx, wy, wz, 1, 0)
+    true
+}
+
+/// Matches Rust `FeatureRegion::schedule_fluid_tick` (`SpringFeature`, `GeodeFeature`, delay 0, priority 0).
+/// Reads the block state at `(wx, wy, wz)` and schedules its resolved fluid ID if non-empty.
+pub fn Region3x3.schedule_fluid_tick(mut r: Region3x3, wx: i32, wy: i32, wz: i32) -> bool {
+    let slot = r.chunk_slot(wx, wz)
+    if slot < 0 {
+        return false
+    }
+    let su = slot.to_u64()
+    if !r.chunks[su].contains_y(wy) {
+        return false
+    }
+    let st = r.get_block(wx, wy, wz)
+    let .Some(id) = gt_resolve_fluid_id(r, st) else { return false }
+    r.chunks[su].schedule_fluid_tick(move id, wx, wy, wz, 0, 0)
+    true
+}

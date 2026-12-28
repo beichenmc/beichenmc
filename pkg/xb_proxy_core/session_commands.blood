@@ -1,0 +1,686 @@
+/// Shared proxy command visibility, execution gating, namespace normalization,
+/// and live tab-completion so execution, DeclareCommands, and CommandSuggestions
+/// always obey the same grants and active backend rules.
+namespace xb_proxy_core
+
+priv const MAX_COMMAND_SUGGESTIONS: u64 = 50
+
+priv fn is_ascii_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r'
+}
+
+pub fn split_cmd_words(line: str) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(8u64)
+    let start = 0u64
+    let in_word = false
+    let len = line.len()
+    for i in 0u64..len {
+        if is_ascii_ws(line.byte(i)) {
+            if in_word {
+                out.push(line[start..i].clone())
+                in_word = false
+            }
+        } else if !in_word {
+            start = i
+            in_word = true
+        }
+    }
+    if in_word {
+        out.push(line[start..len].clone())
+    }
+    out
+}
+
+/// Replaces the leading command token (with optional `/` and namespace prefix)
+/// with `clean_root`, preserving any trailing whitespace and arguments.
+pub fn strip_namespace_prefix_in_line(line: str, clean_root: str) -> str {
+    let len = line.len()
+    let start = 0u64
+    while start < len && is_ascii_ws(line.byte(start)) {
+        start += 1u64
+    }
+    let end = start
+    while end < len && !is_ascii_ws(line.byte(end)) {
+        end += 1u64
+    }
+    if end >= len {
+        return clean_root.clone()
+    }
+    let rest = line[end..len].clone()
+    "$clean_root$rest"
+}
+
+priv fn login_auth_active(cfg: Config) -> bool {
+    cfg.auth_mode == "offline" || cfg.auth_mode == "hybrid"
+}
+
+/// True only for the four administrative auth roots implemented by the proxy.
+pub fn login_admin_root(root: str) -> bool {
+    let clean = std.text.ascii_lower_str(xb_proxy_addons.strip_command_namespace(root))
+    clean == "beichenauth" || clean == "authme" || clean == "limboauth" || clean == "fastlogin"
+}
+
+/// Full Rust admin predicate: any of the four auth admin nodes grants visibility,
+/// while an explicit negation of any candidate denies access (fail closed).
+pub fn login_admin_visible(perms: xb_proxy_addons.PermissionStore, username: str) -> bool {
+    let nodes: Vec<str> = Vec.with_capacity(4u64)
+    nodes.push("beichen.auth.admin")
+    nodes.push("authme.admin")
+    nodes.push("limboauth.admin")
+    nodes.push("beichen.proxy.admin")
+    perms.has_any_permission(username, nodes)
+}
+
+priv fn login_changepassword_root(lower: str) -> bool {
+    lower == "changepassword" || lower == "cpw" || lower == "cp"
+}
+
+/// Recognized auth roots whose typed arguments may carry passwords, TOTP codes,
+/// or personal data. When login auth is active their completion must stay
+/// proxy-owned and empty instead of leaking the input to a backend.
+priv fn login_sensitive_auth_root(lower: str) -> bool {
+    if lower == "logout" || login_changepassword_root(lower) || lower == "premium" {
+        return true
+    }
+    lower == "unregister" || lower == "cracked" || lower == "2fa" || lower == "totp"
+        || lower == "email" || lower == "login" || lower == "l" || lower == "register" || lower == "reg"
+}
+
+priv fn login_self_service_root(cfg: Config, lower: str) -> bool {
+    if !login_auth_active(cfg) {
+        return false
+    }
+    if lower == "logout" || login_changepassword_root(lower) {
+        return true
+    }
+    lower == "premium" && cfg.auth_mode == "hybrid"
+}
+
+/// PlHide treats the typed `/velocity` alias exactly like `/proxy`; regular
+/// roots keep their original namespace-qualified spelling for matching.
+priv fn plhide_alias_root(raw_root: str) -> str {
+    let stripped = std.text.ascii_lower_str(xb_proxy_addons.strip_command_namespace(raw_root))
+    if stripped == "velocity" {
+        return "proxy"
+    }
+    raw_root.clone()
+}
+
+priv fn plhide_alias_line(line: str) -> str {
+    let n = line.len()
+    let start = 0u64
+    while start < n && (is_ascii_ws(line.byte(start)) || line.byte(start) == '/') {
+        start += 1u64
+    }
+    if start >= n {
+        return line.clone()
+    }
+    let end = start
+    while end < n && !is_ascii_ws(line.byte(end)) {
+        end += 1u64
+    }
+    let token = line[start..end].clone()
+    let stripped = std.text.ascii_lower_str(xb_proxy_addons.strip_command_namespace(token.clone()))
+    if stripped != "velocity" {
+        return line.clone()
+    }
+    let out = ""
+    out.push(line[0u64..start].clone())
+    out.push("proxy")
+    out.push(line[end..n].clone())
+    out
+}
+
+/// True when the proxy owns `cmd` for the viewer's current host/server and config:
+/// - `/help` and `/list` always belong to the backend (only `/glist` is proxy-owned),
+///   matching the Rust reference `PROXY_COMMANDS`.
+/// - `/hub` and `/lobby` only when a global hub switch target exists.
+/// - Only implemented observed auth roots are active: `/logout` and
+///   `/changepassword` (with typed `cpw`/`cp` aliases) in offline/hybrid,
+///   `/premium` only in hybrid, and `/authme`/`/limboauth`/`/fastlogin` only when
+///   auth is active. `/beichenauth` stays proxy-reserved even when auth is off so
+///   administrative input is never forwarded to a backend.
+/// - Moderation commands (including `/kick`, excluding `/alts`) only when
+///   `[bans].enabled = true`.
+pub fn is_active_proxy_command(cfg: Config, host: str, server_name: str, cmd: str) -> bool {
+    let clean = xb_proxy_addons.strip_command_namespace(cmd)
+    if clean.is_empty() || clean == "help" || clean == "list" {
+        return false
+    }
+    let lower = std.text.ascii_lower_str(clean.clone())
+    if lower == "beichenauth" {
+        return true
+    }
+    if login_self_service_root(cfg, lower) {
+        return true
+    }
+    if login_admin_root(lower) {
+        return login_auth_active(cfg)
+    }
+    if clean == "hub" || clean == "lobby" {
+        return hub_switch_target_for_host(cfg, host, server_name).is_some()
+    }
+    if !xb_proxy_addons.is_proxy_command(clean) {
+        return false
+    }
+    let canon = xb_proxy_addons.canonical_proxy_name(clean)
+    if xb_proxy_addons.is_mod_command(canon) && canon != "alts" && !cfg.bans_enabled {
+        return false
+    }
+    true
+}
+
+priv fn skin_root_explicitly_denied(perms: xb_proxy_addons.PermissionStore, username: str) -> bool {
+    let p1 = match perms.check_permission(username, "beichen.proxy.skin") {
+        .Some(false) => true,
+        _ => false,
+    }
+    if p1 {
+        return true
+    }
+    let p2 = match perms.check_permission(username, "skinsrestorer.command.skin") {
+        .Some(false) => true,
+        _ => false,
+    }
+    if p2 {
+        return true
+    }
+    match perms.check_permission(username, "skinsrestorer.player") {
+        .Some(false) => true,
+        _ => false,
+    }
+}
+
+priv fn viewer_effective_plhide(
+    cfg: Config,
+    perms: xb_proxy_addons.PermissionStore,
+    username: str,
+) -> (xb_proxy_addons.PlHideConfig, bool) {
+    if !cfg.plhide_enabled {
+        return (xb_proxy_addons.PlHideConfig.disabled(), false)
+    }
+    let base = xb_proxy_addons.PlHideConfig {
+        enabled: true,
+        mode: cfg.plhide_mode.clone(),
+        commands: cfg.plhide_commands.clone(),
+        bypass_permission: cfg.plhide_bypass_permission.clone(),
+    }
+    let eff = effective_plhide(cfg, perms, base, username)
+    let bypass = eff.enabled && perms.has_permission(username, eff.bypass_permission)
+    (eff, bypass)
+}
+
+priv fn announced_proxy_command_roots_with_plhide(
+    perms: xb_proxy_addons.PermissionStore,
+    cfg: Config,
+    host: str,
+    server_name: str,
+    username: str,
+    eff_plhide: xb_proxy_addons.PlHideConfig,
+    eff_bypass: bool,
+) -> Vec<str> {
+    let add_roots: Vec<str> = []
+    let proxy_cmds = xb_proxy_addons.proxy_command_names()
+    for i in 0u64..proxy_cmds.len() {
+        let cmd = proxy_cmds[i].clone()
+        // Rust PROXY_COMMANDS never announces `/velocity`; it is only a typed alias.
+        if cmd == "velocity" {
+            continue
+        }
+        if !is_active_proxy_command(cfg, host, server_name, cmd) {
+            continue
+        }
+        if xb_proxy_addons.is_root_blocked(cmd, eff_plhide, eff_bypass) {
+            continue
+        }
+        if perms.has_command_permission(username, cmd) {
+            add_roots.push(cmd)
+        } else if cmd == "skin" && !skin_root_explicitly_denied(perms, username) {
+            add_roots.push(cmd)
+        }
+    }
+    if login_auth_active(cfg) {
+        // Self-service auth roots are announced independent of staff nodes when active.
+        if !xb_proxy_addons.is_root_blocked("changepassword", eff_plhide, eff_bypass) {
+            add_roots.push("changepassword")
+        }
+        if !xb_proxy_addons.is_root_blocked("logout", eff_plhide, eff_bypass) {
+            add_roots.push("logout")
+        }
+        if cfg.auth_mode == "hybrid" && !xb_proxy_addons.is_root_blocked("premium", eff_plhide, eff_bypass) {
+            add_roots.push("premium")
+        }
+        if login_admin_visible(perms, username) {
+            if !xb_proxy_addons.is_root_blocked("beichenauth", eff_plhide, eff_bypass) {
+                add_roots.push("beichenauth")
+            }
+            if !xb_proxy_addons.is_root_blocked("authme", eff_plhide, eff_bypass) {
+                add_roots.push("authme")
+            }
+            if !xb_proxy_addons.is_root_blocked("limboauth", eff_plhide, eff_bypass) {
+                add_roots.push("limboauth")
+            }
+            if !xb_proxy_addons.is_root_blocked("fastlogin", eff_plhide, eff_bypass) {
+                add_roots.push("fastlogin")
+            }
+        }
+    }
+    add_roots
+}
+
+/// Returns active proxy root literals to inject into `DeclareCommands` for `username`,
+/// matching Rust `announced_proxy_commands`: staff/switch/moderation roots require
+/// real permissions and active config, backend roots (`/help`, `/list`, unswitchable
+/// `/hub`/`/lobby`, disabled-bans mod commands including `/kick`) are never listed,
+/// viewer-effective PlHide rules apply without widening permissions, self-service
+/// `/skin` is announced unless explicitly negated or blocked by PlHide, `/velocity`
+/// is never announced (typed alias only), and only implemented active auth roots are
+/// announced with staff admin candidates gated by the full four-node predicate.
+pub fn announced_proxy_command_roots(
+    perms: xb_proxy_addons.PermissionStore,
+    cfg: Config,
+    host: str,
+    server_name: str,
+    username: str,
+) -> Vec<str> {
+    let (eff_plhide, eff_bypass) = viewer_effective_plhide(cfg, perms, username)
+    announced_proxy_command_roots_with_plhide(perms, cfg, host, server_name, username, eff_plhide, eff_bypass)
+}
+
+pub fn proxy_command_allowed_for(
+    perms: xb_proxy_addons.PermissionStore,
+    cfg: Config,
+    host: str,
+    server_name: str,
+    username: str,
+    cmd: str,
+) -> bool {
+    if !is_active_proxy_command(cfg, host, server_name, cmd) {
+        return false
+    }
+    let clean = xb_proxy_addons.strip_command_namespace(cmd)
+    let lower = std.text.ascii_lower_str(clean)
+    let (eff_plhide, eff_bypass) = viewer_effective_plhide(cfg, perms, username)
+    let plhide_root = plhide_alias_root(cmd)
+    if login_self_service_root(cfg, lower) {
+        return !xb_proxy_addons.is_root_blocked(plhide_root, eff_plhide, eff_bypass)
+    }
+    if login_admin_root(lower) {
+        if !login_auth_active(cfg) || !login_admin_visible(perms, username) {
+            return false
+        }
+        return !xb_proxy_addons.is_root_blocked(plhide_root, eff_plhide, eff_bypass)
+    }
+    if !perms.has_command_permission(username, cmd) {
+        return false
+    }
+    !xb_proxy_addons.is_root_blocked(plhide_root, eff_plhide, eff_bypass)
+}
+
+/// Partitions active proxy commands into `(hide_roots, add_roots)` for `username`.
+/// Inactive proxy roots (`/help`, `/list`, unswitchable `/hub`/`/lobby`, disabled-bans
+/// moderation commands including `/kick`) appear in neither list so backend commands stay intact.
+pub fn proxy_command_lists_for(
+    perms: xb_proxy_addons.PermissionStore,
+    cfg: Config,
+    host: str,
+    server_name: str,
+    username: str,
+) -> (Vec<str>, Vec<str>) {
+    let hide_roots: Vec<str> = []
+    let add_roots: Vec<str> = []
+    let (eff_plhide, eff_bypass) = viewer_effective_plhide(cfg, perms, username)
+    let proxy_cmds = xb_proxy_addons.proxy_command_names()
+    for i in 0u64..proxy_cmds.len() {
+        let cmd = proxy_cmds[i].clone()
+        if cmd == "velocity" {
+            continue
+        }
+        if !is_active_proxy_command(cfg, host, server_name, cmd) {
+            continue
+        }
+        if perms.has_command_permission(username, cmd) && !xb_proxy_addons.is_root_blocked(cmd, eff_plhide, eff_bypass) {
+            add_roots.push(cmd)
+        } else {
+            hide_roots.push(cmd)
+        }
+    }
+    if login_auth_active(cfg) {
+        if !xb_proxy_addons.is_root_blocked("changepassword", eff_plhide, eff_bypass) {
+            add_roots.push("changepassword")
+        } else {
+            hide_roots.push("changepassword")
+        }
+        if !xb_proxy_addons.is_root_blocked("logout", eff_plhide, eff_bypass) {
+            add_roots.push("logout")
+        } else {
+            hide_roots.push("logout")
+        }
+        if cfg.auth_mode == "hybrid" {
+            if !xb_proxy_addons.is_root_blocked("premium", eff_plhide, eff_bypass) {
+                add_roots.push("premium")
+            } else {
+                hide_roots.push("premium")
+            }
+        }
+        let admin_visible = login_admin_visible(perms, username)
+        let admin_nodes: Vec<str> = Vec.with_capacity(4u64)
+        admin_nodes.push("beichenauth")
+        admin_nodes.push("authme")
+        admin_nodes.push("limboauth")
+        admin_nodes.push("fastlogin")
+        for i in 0u64..admin_nodes.len() {
+            let root = admin_nodes[i].clone()
+            if admin_visible && !xb_proxy_addons.is_root_blocked(root.clone(), eff_plhide, eff_bypass) {
+                add_roots.push(root)
+            } else {
+                hide_roots.push(root)
+            }
+        }
+    }
+    (hide_roots, add_roots)
+}
+
+priv fn str_gt_ci(a: str, b: str) -> bool {
+    let la = std.text.ascii_lower_str(a)
+    let lb = std.text.ascii_lower_str(b)
+    let min_len = std.num.min(la.len(), lb.len())
+    for i in 0u64..min_len {
+        let ba = la.byte(i)
+        let bb = lb.byte(i)
+        if ba != bb {
+            return ba > bb
+        }
+    }
+    la.len() > lb.len()
+}
+
+priv fn sort_strings_ci(mut names: Vec<str>) {
+    let n = names.len()
+    let i = 1u64
+    while i < n {
+        let cur = names[i].clone()
+        let j = i
+        while j > 0u64 {
+            let prev = names[j - 1u64]
+            if !str_gt_ci(prev, cur) {
+                break
+            }
+            names[j] = prev.clone()
+            j -= 1u64
+        }
+        names[j] = cur
+        i += 1u64
+    }
+}
+
+priv fn filter_sort_dedup_suggestions(candidates: Vec<str>, prefix: str) -> Vec<str> {
+    let pref_lc = std.text.ascii_lower_str(prefix)
+    let matched: Vec<str> = Vec.with_capacity(candidates.len())
+    for i in 0u64..candidates.len() {
+        let cand = candidates[i].clone()
+        let lc = std.text.ascii_lower_str(cand)
+        if lc.starts_with(pref_lc) {
+            matched.push(cand)
+        }
+    }
+    sort_strings_ci(mut matched)
+    let out: Vec<str> = Vec.with_capacity(std.num.min(matched.len(), MAX_COMMAND_SUGGESTIONS))
+    for i in 0u64..matched.len() {
+        if out.len() >= MAX_COMMAND_SUGGESTIONS {
+            break
+        }
+        let item = matched[i].clone()
+        if out.len() == 0u64 || !std.text.eq_ignore_ascii_case(out[out.len() - 1u64], item) {
+            out.push(item)
+        }
+    }
+    out
+}
+
+priv fn command_uses_player_suggestions(canon: str) -> bool {
+    canon == "find"
+        || canon == "send"
+        || canon == "skin"
+        || canon == "ban"
+        || canon == "ipban"
+        || canon == "tempban"
+        || canon == "tempipban"
+        || canon == "unban"
+        || canon == "mute"
+        || canon == "tempmute"
+        || canon == "unmute"
+        || canon == "warn"
+        || canon == "tempwarn"
+        || canon == "unwarn"
+        || canon == "kick"
+        || canon == "check"
+        || canon == "history"
+        || canon == "warns"
+        || canon == "alts"
+        || canon == "note"
+        || canon == "notes"
+}
+
+pub fn suggestion_needs_players(
+    perms: xb_proxy_addons.PermissionStore,
+    cfg: Config,
+    host: str,
+    server_name: str,
+    username: str,
+    raw_input: str,
+) -> bool {
+    let len = raw_input.len()
+    if len == 0u64 {
+        return false
+    }
+    let no_slash = if raw_input.starts_with("/") { raw_input[1u64..len].clone() } else { raw_input.clone() }
+    let words = split_cmd_words(no_slash)
+    if words.len() == 0u64 {
+        return false
+    }
+    let clean = xb_proxy_addons.strip_command_namespace(words[0])
+    let lower = std.text.ascii_lower_str(clean.clone())
+    if !proxy_command_allowed_for(perms, cfg, host, server_name, username, words[0]) {
+        return false
+    }
+    if cfg.plhide_enabled {
+        let (eff_plhide, eff_bypass) = viewer_effective_plhide(cfg, perms, username)
+        if xb_proxy_addons.is_command_blocked(plhide_alias_line(raw_input), eff_plhide, eff_bypass) {
+            return false
+        }
+    }
+    if login_self_service_root(cfg, lower) {
+        // Never gather or suggest player names for credential/code commands.
+        return false
+    }
+    if login_admin_root(lower) {
+        if !login_auth_active(cfg) {
+            return false
+        }
+        let ends_with_ws = is_ascii_ws(raw_input.byte(len - 1u64))
+        let arg_index = if ends_with_ws { words.len() } else { words.len() - 1u64 }
+        if arg_index != 2u64 || words.len() < 2u64 {
+            return false
+        }
+        return std.text.eq_ignore_ascii_case(words[1], "info")
+    }
+    command_uses_player_suggestions(xb_proxy_addons.canonical_proxy_name(clean))
+}
+
+/// Computes `(start_utf16, length_utf16, suggestions)` for active proxy commands.
+/// Unauthorized viewers receive `.Some((end_utf16, 0, []))` so requests never leak
+/// to the backend. Returns `.None` when the command belongs to the backend.
+pub fn complete_proxy_command_for(
+    perms: xb_proxy_addons.PermissionStore,
+    cfg: Config,
+    host: str,
+    server_name: str,
+    username: str,
+    online_players: [str],
+    raw_input: str,
+) -> Option<(i32, i32, Vec<str>)> {
+    let len = raw_input.len()
+    if len == 0u64 {
+        return .None
+    }
+    let ends_with_ws = is_ascii_ws(raw_input.byte(len - 1u64))
+    let no_slash = if raw_input.starts_with("/") { raw_input[1u64..len].clone() } else { raw_input.clone() }
+    let words = split_cmd_words(no_slash)
+    if words.len() == 0u64 {
+        return .None
+    }
+    let clean = xb_proxy_addons.strip_command_namespace(words[0])
+    let lower = std.text.ascii_lower_str(clean.clone())
+    if !is_active_proxy_command(cfg, host, server_name, clean) {
+        if login_auth_active(cfg) && login_sensitive_auth_root(lower) && (ends_with_ws || words.len() > 1u64) {
+            if lower != "premium" || cfg.auth_mode == "hybrid" {
+                return .Some((utf16_len(raw_input), 0, []))
+            }
+        }
+        return .None
+    }
+    let self_service = login_self_service_root(cfg, lower)
+    let admin_root = login_admin_root(lower)
+    let end_utf16 = utf16_len(raw_input)
+    let (eff_plhide, eff_bypass) = viewer_effective_plhide(cfg, perms, username)
+    if xb_proxy_addons.is_root_blocked(plhide_alias_root(words[0]), eff_plhide, eff_bypass) {
+        return .Some((end_utf16, 0, []))
+    }
+    if eff_plhide.enabled && !eff_bypass && xb_proxy_addons.is_command_blocked(plhide_alias_line(raw_input), eff_plhide, eff_bypass) {
+        return .Some((end_utf16, 0, []))
+    }
+    if admin_root {
+        if !login_auth_active(cfg) {
+            // `/beichenauth` remains proxy-owned/reserved even when auth is off.
+            return .Some((end_utf16, 0, []))
+        }
+        if !login_admin_visible(perms, username) {
+            return .Some((end_utf16, 0, []))
+        }
+    } else if !self_service && !perms.has_command_permission(username, clean) {
+        return .Some((end_utf16, 0, []))
+    }
+    if words.len() == 1u64 && !ends_with_ws {
+        return .None
+    }
+    let arg_index = if ends_with_ws { words.len() } else { words.len() - 1u64 }
+    let prefix = if ends_with_ws { "" } else { words[words.len() - 1u64].clone() }
+    let token_byte_start = if ends_with_ws { len } else { len - prefix.len() }
+    let canon = xb_proxy_addons.canonical_proxy_name(clean)
+    let candidates: Vec<str> = []
+    if admin_root {
+        if login_auth_active(cfg) && login_admin_visible(perms, username) {
+            if arg_index == 1u64 {
+                candidates.push("help")
+                candidates.push("info")
+            } else if arg_index == 2u64 && words.len() > 1u64 && std.text.eq_ignore_ascii_case(words[1], "info") {
+                for i in 0u64..online_players.len() {
+                    candidates.push(online_players[i].clone())
+                }
+            }
+        }
+    } else if self_service {
+        // Credential/code/token arguments stay proxy-owned and never suggest.
+    } else if canon == "server" && arg_index == 1u64 {
+        candidates = server_names(cfg)
+    } else if canon == "list" && arg_index == 1u64 {
+        candidates.push("all")
+        let srvs = server_names(cfg)
+        for i in 0u64..srvs.len() {
+            candidates.push(srvs[i].clone())
+        }
+    } else if canon == "viaver" {
+        if arg_index == 1u64 {
+            candidates.push("list")
+        } else if arg_index == 2u64 && words.len() > 1u64 && std.text.eq_ignore_ascii_case(words[1], "list") {
+            candidates.push("all")
+            let srvs = server_names(cfg)
+            for i in 0u64..srvs.len() {
+                candidates.push(srvs[i].clone())
+            }
+        }
+    } else if canon == "proxy" && arg_index == 1u64 {
+        candidates.push("status")
+        candidates.push("info")
+        candidates.push("reload")
+    } else if canon == "skin" && arg_index == 1u64 {
+        candidates.push("clear")
+        candidates.push("update")
+        for i in 0u64..online_players.len() {
+            candidates.push(online_players[i].clone())
+        }
+    } else if canon == "send" {
+        if arg_index == 1u64 {
+            candidates.push("all")
+            candidates.push("current")
+            for i in 0u64..online_players.len() {
+                candidates.push(online_players[i].clone())
+            }
+        } else if arg_index == 2u64 {
+            candidates = server_names(cfg)
+        }
+    } else if canon == "tempban" || canon == "tempipban" || canon == "tempmute" || canon == "tempwarn" {
+        let has_silent = words.len() > 1u64 && std.text.eq_ignore_ascii_case(words[1], "-s")
+        let player_idx = if has_silent { 2u64 } else { 1u64 }
+        let dur_idx = player_idx + 1u64
+        if arg_index == 1u64 {
+            candidates.push("-s")
+            for i in 0u64..online_players.len() {
+                candidates.push(online_players[i].clone())
+            }
+        } else if arg_index == player_idx {
+            for i in 0u64..online_players.len() {
+                candidates.push(online_players[i].clone())
+            }
+        } else if arg_index == dur_idx {
+            candidates.push("10m")
+            candidates.push("30m")
+            candidates.push("1h")
+            candidates.push("6h")
+            candidates.push("1d")
+            candidates.push("7d")
+            candidates.push("30d")
+        }
+    } else if canon == "ban" || canon == "ipban" || canon == "mute" || canon == "warn" || canon == "kick" {
+        let has_silent = words.len() > 1u64 && std.text.eq_ignore_ascii_case(words[1], "-s")
+        if arg_index == 1u64 {
+            candidates.push("-s")
+            for i in 0u64..online_players.len() {
+                candidates.push(online_players[i].clone())
+            }
+        } else if has_silent && arg_index == 2u64 {
+            for i in 0u64..online_players.len() {
+                candidates.push(online_players[i].clone())
+            }
+        }
+    } else if command_uses_player_suggestions(canon) && arg_index == 1u64 {
+        for i in 0u64..online_players.len() {
+            candidates.push(online_players[i].clone())
+        }
+    }
+    let blocked_any = false
+    let allowed_candidates: Vec<str> = if eff_plhide.enabled && !eff_bypass {
+        let line_prefix = raw_input[0u64..token_byte_start].clone()
+        let kept: Vec<str> = Vec.with_capacity(candidates.len())
+        for i in 0u64..candidates.len() {
+            let cand = candidates[i].clone()
+            let full_line = "$line_prefix$cand"
+            if xb_proxy_addons.is_command_blocked(plhide_alias_line(full_line), eff_plhide, eff_bypass) {
+                blocked_any = true
+            } else {
+                kept.push(cand)
+            }
+        }
+        kept
+    } else {
+        candidates
+    }
+    let filtered = filter_sort_dedup_suggestions(allowed_candidates, prefix)
+    if blocked_any && filtered.len() == 0u64 {
+        return .Some((end_utf16, 0, []))
+    }
+    let start = utf16_len(raw_input[0u64..token_byte_start].clone())
+    let length = utf16_len(raw_input[token_byte_start..len].clone())
+    .Some((start, length, filtered))
+}

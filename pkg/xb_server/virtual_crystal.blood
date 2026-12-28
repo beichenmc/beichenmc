@@ -1,0 +1,241 @@
+/// Crystal placement shared by players and virtual players.
+namespace xb_server
+
+priv fn crystal_space_blocked(
+    srv: ServerState,
+    dim: u8,
+    bx: i32,
+    by: i32,
+    bz: i32,
+    actor_box: Option<xb_math.Aabb>,
+) -> bool {
+    let area = xb_math.Aabb.new(
+        bx.to_f64(),
+        by.to_f64(),
+        bz.to_f64(),
+        (bx + 1).to_f64(),
+        (by + 2).to_f64(),
+        (bz + 1).to_f64(),
+    )
+    // A virtual actor is temporarily outside the registry.
+    if actor_box is .Some(box) && box.intersects(area) {
+        return true
+    }
+    let conns = srv.play_conns.items_view()
+    for i in 0..conns.len() {
+        let cid = conns[i]
+        if s8_dim_to_u8(stage10_player_dim(srv.stage10, cid)) != dim {
+            continue
+        }
+        if srv.sessions.get_view(cid) is .Some(s) {
+            if !s.vitals.dead && ir_player_box(srv, s).intersects(area) {
+                return true
+            }
+        }
+    }
+    let eids = srv.virtual_players.entries.keys_view()
+    for i in 0..eids.len() {
+        if srv.virtual_players.entries.get_view(eids[i]) is .Some(other) {
+            if !other.dead && other.dim == dim && vp_bounding_box(other).intersects(area) {
+                return true
+            }
+        }
+    }
+    {
+        let mv = srv.stage8.mobs.hot.view_of()
+        for i in 0..srv.stage8.mobs.hot.len() {
+            let eid = mv.entity_id[i]
+            if !mv.alive[i] || (srv.stage8.entity_dims.lookup(eid.cast_signed()) ?? 0u8) != dim {
+                continue
+            }
+            let .Some(kind) = xb_mobs.MobKind.from_id(mv.kind_id[i]) else { continue }
+            let spec = xb_mobs.mob_spec(kind)
+            let hw = spec.width * 0.5
+            let mbox = xb_math.Aabb.new(
+                mv.x[i] - hw, mv.y[i], mv.z[i] - hw,
+                mv.x[i] + hw, mv.y[i] + spec.height, mv.z[i] + hw,
+            )
+            if mbox.intersects(area) {
+                return true
+            }
+        }
+    }
+    for i in 0..srv.stage8.extras.len() {
+        let ex = srv.stage8.extras[i]
+        if !ex.alive || ir_extra_dim_u8(srv, ex) != dim {
+            continue
+        }
+        if ir_extra_box(srv, ex).intersects(area) {
+            return true
+        }
+    }
+    let rows = srv.entities.rows.view_of()
+    for i in 0..srv.entities.rows.len() {
+        if rows.alive[i] && rows.kind[i] == xb_entity.EntityKind.DroppedItem
+            && (srv.stage8.entity_dims.lookup(rows.entity_id[i]) ?? 0u8) == dim
+            && es_item_box(rows.x[i], rows.y[i], rows.z[i]).intersects(area) {
+            return true
+        }
+    }
+    for i in 0..srv.stage8.xp_orbs.len() {
+        let orb = srv.stage8.xp_orbs[i]
+        if orb.alive && orb.dim == dim && es_orb_box(orb.x, orb.y, orb.z).intersects(area) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn try_player_crystal(
+    mut srv: ServerState,
+    conn_raw: u64,
+    uio: xb_proto.UseItemOn,
+    dim: u8,
+    state: u32,
+) -> bool needs { xb_net.NetTransport } {
+    if uio.hand != 0 && uio.hand != 1 {
+        return false
+    }
+    let .Some(s) = srv.sessions.get_view(conn_raw) else { return false }
+    let slot = wi_held_slot_index(s, uio.hand)
+    let stack = s.inventory.slots[slot]
+    if xb_menu.is_empty(stack) || item_name_by_id(srv, stack.item_id) != "minecraft:end_crystal" {
+        return false
+    }
+    let pos = uio.block_hit.pos
+    if uio.block_hit.direction < 0 || uio.block_hit.direction > 5
+        || !dp_may_use_item_at(srv, s, stack, pos, state)
+        || !try_place_end_crystal(mut srv, dim, pos, .None) {
+        return true
+    }
+    let .Some(actor) = srv.sessions.remove(conn_raw) else { return true }
+    adv_on_item_used_on_block_session(mut srv, actor, pos, actor.inventory.slots[slot])
+    uo_consume_one(mut srv, mut actor, slot)
+    uo_used(mut srv, actor.name, "minecraft:end_crystal")
+    srv.sessions.insert(conn_raw, move actor)
+    true
+}
+
+priv fn try_place_end_crystal(
+    mut srv: ServerState,
+    dim: u8,
+    pos: xb_math.BlockPos,
+    actor_box: Option<xb_math.Aabb>,
+) -> bool needs { xb_net.NetTransport } {
+    let (x, y, z) = (pos.x, pos.y, pos.z)
+    if dim >= MANAGED_SLOT_MIN && !srv.stage10.managed.contains(dim) {
+        return false
+    }
+    let (min_y, max_y_excl) = managed_height_bounds(srv, dim_of_code(dim))
+    if y < min_y || y >= max_y_excl - 1 {
+        return false
+    }
+    let above_y = y + 1
+    let base_state = dim_get_block(srv, dim, pos)
+    let is_obsidian = s6_state_name_is(srv, base_state, "minecraft:obsidian")
+    let is_bedrock = s6_state_name_is(srv, base_state, "minecraft:bedrock")
+    if !is_obsidian && !is_bedrock {
+        return false
+    }
+    let above_state = dim_get_block(srv, dim, xb_math.BlockPos.new(x, above_y, z))
+    if above_state != 0u32 && !srv.stage6.blocks.meta(above_state).is_air {
+        return false
+    }
+    if crystal_space_blocked(srv, dim, x, above_y, z, actor_box) {
+        return false
+    }
+    let _ = s8_spawn_end_crystal(
+        mut srv,
+        dim,
+        x.to_f64() + 0.5,
+        above_y.to_f64(),
+        z.to_f64() + 0.5,
+    )
+    true
+}
+
+/// The actor is temporarily outside the registry while using an anchor or
+/// attacking a crystal, so the registry sweep cannot hit it.
+priv fn vp_blast_detached_actor(
+    mut srv: ServerState,
+    mut vp: VirtualPlayerEntry,
+    blast: Blast,
+) needs { xb_net.NetTransport } {
+    if vp.dead || srv.virtual_players.entries.contains(vp.entity_id) {
+        return
+    }
+    let height = if vp.crouching { 1.5 } else { DEFAULT_PLAYER_HEIGHT }
+    let eye = if vp.crouching { 1.27 } else { 1.62 }
+    if blast_hit(srv, blast, vp.x, vp.y, vp.z, DEFAULT_PLAYER_HALF_WIDTH, height, vp.y + eye) is .Some(h) {
+        let dtype_id = damage_type_wire_id(srv, .Explosion)
+        blast_virtual_player_entry(mut srv, blast, mut vp, h, dtype_id)
+    }
+}
+
+/// Handles end crystal placement on obsidian/bedrock and respawn anchor charging
+/// or non-Nether detonation for a virtual player's `UseItemOn` action.
+///
+/// Integration hook for `vp_handle_use_item_on` in `virtual_ops.blood`:
+/// call right after `vp_try_interact_usable_block` and before the
+/// `if !item_name.is_empty()` guard so empty-hand anchor detonation works.
+pub fn vp_crystal_or_anchor(
+    mut srv: ServerState,
+    mut vp: VirtualPlayerEntry,
+    x: i32,
+    y: i32,
+    z: i32,
+    face: u8,
+    hand: u8,
+    item_name: str,
+) -> bool needs { xb_net.NetTransport, xb_plugins.HotLoader } {
+    if face > 5u8 {
+        return false
+    }
+    let norm_hand: u8 = if hand == 1u8 { 1u8 } else { 0u8 }
+    let pos = xb_math.BlockPos.new(x, y, z)
+    let dim = vp.dim
+    let actor_eid = vp.entity_id
+    match respawn_anchor_use_in_dim(mut srv, dim, pos, actor_eid, item_name) {
+        .Charged => {
+            vp_broadcast_sound(
+                mut srv,
+                vp.entity_id,
+                .None,
+                "minecraft:block.respawn_anchor.charge",
+                x.to_f64() + 0.5,
+                y.to_f64() + 0.5,
+                z.to_f64() + 0.5,
+                1.0f32,
+                1.0f32,
+            )
+            vp_consume_hand_one(mut srv, mut vp, norm_hand)
+            true
+        },
+        .SpawnSet => {
+            vp_broadcast_sound(
+                mut srv,
+                vp.entity_id,
+                .None,
+                "minecraft:block.respawn_anchor.set_spawn",
+                x.to_f64() + 0.5,
+                y.to_f64() + 0.5,
+                z.to_f64() + 0.5,
+                1.0f32,
+                1.0f32,
+            )
+            true
+        },
+        .Detonated => {
+            let blast = respawn_anchor_blast(srv, dim, pos, actor_eid)
+            vp_blast_detached_actor(mut srv, mut vp, blast)
+            true
+        },
+        .Ignored => {
+            if item_name != "minecraft:end_crystal" || !try_place_end_crystal(mut srv, dim, pos, .Some(vp_bounding_box(vp))) {
+                return false
+            }
+            vp_consume_hand_one(mut srv, mut vp, norm_hand)
+            true
+        },
+    }
+}

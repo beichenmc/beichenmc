@@ -146,11 +146,13 @@ pub fn generate_flat_chunk(pos: xb_math.ChunkPos, spec: FlatSpec) -> ChunkColumn
     }
 
     let ws = Heightmap.new(HEIGHTMAP_TYPE_WORLD_SURFACE, spec.min_y, height)
+    let of = Heightmap.new(HEIGHTMAP_TYPE_OCEAN_FLOOR, spec.min_y, height)
     let mb = Heightmap.new(HEIGHTMAP_TYPE_MOTION_BLOCKING, spec.min_y, height)
     let mbnl = Heightmap.new(HEIGHTMAP_TYPE_MOTION_BLOCKING_NO_LEAVES, spec.min_y, height)
     if top_rel > 0 {
         let off = top_rel.to_u32()
         ws.set_uniform(off)
+        of.set_uniform(off)
         mb.set_uniform(off)
         mbnl.set_uniform(off)
     }
@@ -160,6 +162,7 @@ pub fn generate_flat_chunk(pos: xb_math.ChunkPos, spec: FlatSpec) -> ChunkColumn
         min_y: spec.min_y,
         sections,
         world_surface: ws,
+        ocean_floor: of,
         motion_blocking: mb,
         motion_blocking_no_leaves: mbnl,
         dirty: false,
@@ -341,16 +344,118 @@ pub fn DirtySectionTracker.drain_batches(mut t: DirtySectionTracker) -> Vec<Sect
 // ---------------------------------------------------------------------------
 
 /// Loaded chunk column table keyed by `ChunkPos.pack_long()` with an integrated
-/// diff-before-send `DirtySectionTracker`.
+/// diff-before-send `DirtySectionTracker` and event-driven 3x3 post-processing
+/// readiness queue.
 pub struct WorldMap {
     pub chunks: Map<i64, ChunkColumn>,
     pub dirty_tracker: DirtySectionTracker,
+    /// Resident chunk keys carrying nonempty `post_processing` marks awaiting promotion.
+    post_process_pending: Set<i64>,
+    /// Subset of `post_process_pending` whose full 3x3 neighborhood is resident.
+    post_process_ready: Set<i64>,
 }
 
 pub fn WorldMap.new() -> WorldMap {
     WorldMap {
         chunks: Map.new(),
         dirty_tracker: DirtySectionTracker.new(),
+        post_process_pending: Set.new(),
+        post_process_ready: Set.new(),
+    }
+}
+
+priv fn is_chunk_pending_mark_live(chunks: Map<i64, ChunkColumn>, key: i64) -> bool {
+    let .Some(chunk) = chunks.get_view(key) else { return false }
+    chunk.has_post_processing()
+}
+
+priv fn cmp_chunk_pos_asc(a: xb_math.ChunkPos, b: xb_math.ChunkPos) -> Ordering {
+    if a.x < b.x {
+        Ordering.Less
+    } else if a.x > b.x {
+        Ordering.Greater
+    } else if a.z < b.z {
+        Ordering.Less
+    } else if a.z > b.z {
+        Ordering.Greater
+    } else {
+        Ordering.Equal
+    }
+}
+
+priv fn is_3x3_loaded_map(chunks: Map<i64, ChunkColumn>, pos: xb_math.ChunkPos) -> bool {
+    for dx in -1i32..=1i32 {
+        if (dx < 0i32 && pos.x == std.i32.MIN) || (dx > 0i32 && pos.x == std.i32.MAX) {
+            return false
+        }
+        let nx = pos.x + dx
+        for dz in -1i32..=1i32 {
+            if (dz < 0i32 && pos.z == std.i32.MIN) || (dz > 0i32 && pos.z == std.i32.MAX) {
+                return false
+            }
+            let nkey = xb_math.ChunkPos.new(nx, pos.z + dz).pack_long()
+            if !chunks.contains(nkey) {
+                return false
+            }
+        }
+    }
+    true
+}
+
+priv fn notify_post_process_installed(mut w: WorldMap, pos: xb_math.ChunkPos) {
+    if w.post_process_pending.is_empty() {
+        return
+    }
+    for dx in -1i32..=1i32 {
+        if (dx < 0i32 && pos.x == std.i32.MIN) || (dx > 0i32 && pos.x == std.i32.MAX) {
+            continue
+        }
+        let nx = pos.x + dx
+        for dz in -1i32..=1i32 {
+            if (dz < 0i32 && pos.z == std.i32.MIN) || (dz > 0i32 && pos.z == std.i32.MAX) {
+                continue
+            }
+            let nb = xb_math.ChunkPos.new(nx, pos.z + dz)
+            let nkey = nb.pack_long()
+            if w.post_process_pending.contains(nkey) {
+                if !is_chunk_pending_mark_live(w.chunks, nkey) {
+                    let _ = w.post_process_pending.remove(nkey)
+                    let _ = w.post_process_ready.remove(nkey)
+                } else if is_3x3_loaded_map(w.chunks, nb) {
+                    let _ = w.post_process_ready.insert(nkey)
+                }
+            }
+        }
+    }
+}
+
+priv fn notify_post_process_unloaded(mut w: WorldMap, pos: xb_math.ChunkPos, key: i64) {
+    if w.post_process_pending.is_empty() && w.post_process_ready.is_empty() {
+        return
+    }
+    let _ = w.post_process_pending.remove(key)
+    if w.post_process_ready.is_empty() {
+        return
+    }
+    let _ = w.post_process_ready.remove(key)
+    if w.post_process_ready.is_empty() {
+        return
+    }
+    for dx in -1i32..=1i32 {
+        if (dx < 0i32 && pos.x == std.i32.MIN) || (dx > 0i32 && pos.x == std.i32.MAX) {
+            continue
+        }
+        let nx = pos.x + dx
+        for dz in -1i32..=1i32 {
+            if dx == 0i32 && dz == 0i32 {
+                continue
+            }
+            if (dz < 0i32 && pos.z == std.i32.MIN) || (dz > 0i32 && pos.z == std.i32.MAX) {
+                continue
+            }
+            let nkey = xb_math.ChunkPos.new(nx, pos.z + dz).pack_long()
+            let _ = w.post_process_ready.remove(nkey)
+        }
     }
 }
 
@@ -378,6 +483,7 @@ pub fn WorldMap.get_or_generate_flat(
         return false
     }
     w.chunks.insert(key, generate_flat_chunk(pos, spec))
+    notify_post_process_installed(mut w, pos)
     true
 }
 
@@ -395,16 +501,81 @@ pub fn WorldMap.get_or_generate_void(
         return false
     }
     w.chunks.insert(key, generate_void_chunk(pos, min_y, section_count, biome_id))
+    notify_post_process_installed(mut w, pos)
     true
 }
 
 pub fn WorldMap.insert_chunk(mut w: WorldMap, move chunk: ChunkColumn) {
-    let key = chunk.pos.pack_long()
+    let pos = chunk.pos
+    let key = pos.pack_long()
+    let has_pp = chunk.has_post_processing()
     w.chunks.insert(key, move chunk)
+    if has_pp {
+        let _ = w.post_process_pending.insert(key)
+        notify_post_process_installed(mut w, pos)
+    } else if !w.post_process_pending.is_empty() {
+        let _ = w.post_process_pending.remove(key)
+        let _ = w.post_process_ready.remove(key)
+        notify_post_process_installed(mut w, pos)
+    }
 }
 
 pub fn WorldMap.unload_chunk(mut w: WorldMap, pos: xb_math.ChunkPos) -> Option<ChunkColumn> {
-    w.chunks.remove(pos.pack_long())
+    let key = pos.pack_long()
+    let removed = w.chunks.remove(key)
+    notify_post_process_unloaded(mut w, pos, key)
+    removed
+}
+
+/// Drains chunks carrying nonempty `post_processing` marks whose full 3x3
+/// neighborhood is currently resident, in deterministic `(x, z)` ascending order.
+/// Pending chunks missing a neighbor stay pending until reloaded.
+pub fn WorldMap.take_post_process_ready(mut w: WorldMap) -> Vec<xb_math.ChunkPos> {
+    if w.post_process_ready.is_empty() {
+        return []
+    }
+    let candidates = w.post_process_ready.items_view()
+    let ready: Vec<xb_math.ChunkPos> = Vec.with_capacity(candidates.len())
+    for i in 0..candidates.len() {
+        let key = candidates[i]
+        if !is_chunk_pending_mark_live(w.chunks, key) {
+            let _ = w.post_process_pending.remove(key)
+            continue
+        }
+        let cp = xb_math.ChunkPos.unpack_long(key)
+        if is_3x3_loaded_map(w.chunks, cp) {
+            let _ = w.post_process_pending.remove(key)
+            ready.push(cp)
+        }
+    }
+    w.post_process_ready.clear()
+    if ready.len() > 1 {
+        ready.sort_by(cmp_chunk_pos_asc)
+    }
+    ready
+}
+
+pub fn WorldMap.has_ready_generation_marks(w: WorldMap) -> bool {
+    !w.post_process_ready.is_empty()
+}
+
+/// Move the packed positions out once, keeping the actual blocks in the
+/// world. A marker-only change must be saved even if every shape is stable.
+pub fn WorldMap.take_generation_marks(
+    mut w: WorldMap, pos: xb_math.ChunkPos,
+) -> Option<(i32, Vec<Vec<u16>>)> {
+    let key = pos.pack_long()
+    if !is_chunk_pending_mark_live(w.chunks, key) || !is_3x3_loaded_map(w.chunks, pos) {
+        return .None
+    }
+    let .Some(chunk) = w.chunks.remove(key) else { return .None }
+    let marks = std.mem.replace(mut chunk.post_processing, [])
+    let min_y = chunk.min_y
+    chunk.dirty = true
+    w.chunks.insert(key, move chunk)
+    let _ = w.post_process_pending.remove(key)
+    let _ = w.post_process_ready.remove(key)
+    .Some((min_y, move marks))
 }
 
 /// Reads block state at world position `pos`. Returns `0` if chunk is unloaded or Y out of range.
@@ -451,4 +622,29 @@ pub fn WorldMap.set_block(mut w: WorldMap, pos: xb_math.BlockPos, state: u32) ->
 
 pub fn WorldMap.drain_dirty_batches(mut w: WorldMap) -> Vec<SectionUpdateBatch> {
     w.dirty_tracker.drain_batches()
+}
+
+/// Builds a pregenerated entity NBT compound matching the Vanilla `entities/*.mca`
+/// entry shape (`id`, `Pos`, and optional `LootTable` / `LootTableSeed` when `loot`
+/// is non-empty).
+pub fn pregen_entity(
+    id: str,
+    x: f64,
+    y: f64,
+    z: f64,
+    loot: str,
+    seed: i64,
+) -> xb_nbt.NbtCompound {
+    let tag = xb_nbt.NbtCompound.new()
+    if !loot.is_empty() {
+        tag.put_str("LootTable", loot.clone())
+        tag.put_long("LootTableSeed", seed)
+    }
+    tag.put_str("id", id.clone())
+    let pos_list = xb_nbt.NbtList.with_capacity(3u64)
+    pos_list.push(xb_nbt.NbtTag.Double(x))
+    pos_list.push(xb_nbt.NbtTag.Double(y))
+    pos_list.push(xb_nbt.NbtTag.Double(z))
+    tag.put_list("Pos", move pos_list)
+    tag
 }

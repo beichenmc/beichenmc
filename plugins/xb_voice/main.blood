@@ -7,22 +7,16 @@ namespace xb_voice
 
 pub const PLUGIN_VERSION_LABEL: str = "1.0.0-alpha.1"
 
-priv fn current_abi_version() -> u32 {
-    xb_api.HOT_ABI_VERSION
-}
-
 @export("xb_plugin_abi_version")
 pub fn abi_version() -> u32 {
-    current_abi_version()
+    xb_api.HOT_ABI_VERSION_SCHEMA
 }
 
 @export("xb_plugin_on_event")
 pub fn on_event(ctx_handle: u64) -> i32 {
-    if ctx_handle == 0u64 {
-        return current_abi_version().cast_signed()
-    }
-    if current_abi_version() != xb_api.HOT_ABI_VERSION {
-        return xb_api.HOT_RET_ALLOW
+    // Verify BOTH HOT_ABI_VERSION_SCHEMA and full 64-bit ABI_SCHEMA_HASH BEFORE touching the box.
+    if xb_api.handle_abi_probes(ctx_handle) is .Some(probe_ret) {
+        return probe_ret
     }
     std.hot.with_box_mut<xb_api.HotPluginContext, i32>(ctx_handle) { mut ctx =>
         handle_event(mut ctx)
@@ -88,6 +82,41 @@ priv fn remove_and_broadcast_empty_groups(mut ctx: xb_api.HotPluginContext) {
     }
 }
 
+priv fn emit_voice_state_update(
+    mut ctx: xb_api.HotPluginContext,
+    st: StoredPlayerState,
+    cfg: VoiceConfig,
+) {
+    let group_type: VoiceGroupType = match st.group_id {
+        .Some(gid) => {
+            match load_group(ctx, gid) {
+                .Some(g) => g.group_type,
+                .None => .Normal,
+            }
+        },
+        .None => .Normal,
+    }
+    let resolved_group: Option<Uuid128> = match st.group_id {
+        .Some(gid) => if load_group(ctx, gid).is_some() { .Some(gid) } else { .None },
+        .None => .None,
+    }
+    let ctrl = VoiceStateCtrl {
+        disabled: st.disabled,
+        disconnected: st.disconnected,
+        group_id: resolved_group,
+        group_type,
+        max_voice_distance: cfg.max_voice_distance,
+        whisper_distance: cfg.whisper_distance,
+        broadcast_range: cfg.broadcast_range,
+        keep_alive_ms: cfg.keep_alive_ms,
+        spectator_interaction: cfg.spectator_interaction,
+        allow_pings: cfg.allow_pings,
+    }
+    let uuid_bytes = st.uuid.to_bytes()
+    let ctrl_bytes = encode_voice_state_ctrl(ctrl)
+    ctx.emit_voice_session(st.player_id, uuid_bytes.view_of(), VOICE_CTRL_STATE_IP, 0i32, ctrl_bytes.view_of())
+}
+
 priv fn assign_player_to_group(
     mut ctx: xb_api.HotPluginContext,
     st: StoredPlayerState,
@@ -103,6 +132,7 @@ priv fn assign_player_to_group(
         pos: st.pos,
     }
     save_player_state(mut ctx, updated)
+    emit_voice_state_update(mut ctx, updated, load_voice_config(ctx))
     let joined_bytes = encode_joined_group(new_group, false)
     ctx.emit_send_plugin_message(updated.player_id, CH_JOINED_GROUP, joined_bytes.view_of())
     let state_bytes = encode_player_state(updated.to_wire())
@@ -122,11 +152,12 @@ priv fn handle_request_secret(mut ctx: xb_api.HotPluginContext) {
     if !is_compat_version_supported(compat_ver) {
         ctx.emit_message(
             ctx.actor_id,
-            "[VoiceChat] Incompatible protocol version (got ${compat_ver}, requires ${COMPAT_VERSION_MIN}-${COMPAT_VERSION}).",
+            "[VoiceChat] Voice chat protocol version mismatch (client compat ${compat_ver}, server expects ${COMPAT_VERSION}).",
         )
         return
     }
 
+    let cfg = load_voice_config(ctx)
     let prev = load_player_state(ctx, ctx.actor_id)
     let preserved_group: Option<Uuid128> = match prev {
         .Some(p) => {
@@ -151,18 +182,18 @@ priv fn handle_request_secret(mut ctx: xb_api.HotPluginContext) {
     }
     save_player_state(mut ctx, st)
 
-    let secret = derive_session_secret(player_uuid, ctx.actor_id, ctx.tick, ctx.reload_count)
+    let secret_template = reserved_secret_placeholder()
     let secret_pkt = SecretPacket {
-        secret,
-        server_port: DEFAULT_UDP_PORT,
+        secret: secret_template,
+        server_port: cfg.port,
         player_uuid,
-        codec: .Voip,
-        mtu_size: DEFAULT_MTU_SIZE,
-        voice_chat_distance: DEFAULT_VOICE_DISTANCE,
-        keep_alive: DEFAULT_KEEP_ALIVE_MS,
-        groups_enabled: DEFAULT_GROUPS_ENABLED,
-        voice_host: DEFAULT_VOICE_HOST,
-        allow_recording: DEFAULT_ALLOW_RECORDING,
+        codec: cfg.codec,
+        mtu_size: cfg.mtu_size,
+        voice_chat_distance: cfg.max_voice_distance,
+        keep_alive: cfg.keep_alive_ms,
+        groups_enabled: cfg.enable_groups,
+        voice_host: cfg.voice_host.clone(),
+        allow_recording: cfg.allow_recording,
     }
     let secret_bytes = match try { encode_secret(secret_pkt)? } {
         .Ok(b) => b,
@@ -171,7 +202,9 @@ priv fn handle_request_secret(mut ctx: xb_api.HotPluginContext) {
             return
         },
     }
-    ctx.emit_send_plugin_message(ctx.actor_id, CH_SECRET, secret_bytes.view_of())
+    let uuid_bytes = player_uuid.to_bytes()
+    ctx.emit_voice_session(ctx.actor_id, uuid_bytes.view_of(), cfg.bind_address, cfg.port, secret_bytes.view_of())
+    emit_voice_state_update(mut ctx, st, cfg)
 
     // Send full player state snapshot to the connecting client.
     let all_states = all_player_states(ctx)
@@ -182,18 +215,20 @@ priv fn handle_request_secret(mut ctx: xb_api.HotPluginContext) {
     let states_bytes = encode_player_states(wire_states.view_of())
     ctx.emit_send_plugin_message(ctx.actor_id, CH_STATES, states_bytes.view_of())
 
-    // Send active non-hidden groups to the connecting client.
-    let groups = all_groups(ctx)
-    for g in groups {
-        if !g.hidden {
-            let add_bytes = encode_add_group(g.to_client())
-            ctx.emit_send_plugin_message(ctx.actor_id, CH_ADD_GROUP, add_bytes.view_of())
+    // Send active non-hidden groups to the connecting client when groups are enabled.
+    if cfg.enable_groups {
+        let groups = all_groups(ctx)
+        for g in groups {
+            if !g.hidden {
+                let add_bytes = encode_add_group(g.to_client())
+                ctx.emit_send_plugin_message(ctx.actor_id, CH_ADD_GROUP, add_bytes.view_of())
+            }
         }
-    }
 
-    if preserved_group is .Some(gid) {
-        let joined = encode_joined_group(.Some(gid), false)
-        ctx.emit_send_plugin_message(ctx.actor_id, CH_JOINED_GROUP, joined.view_of())
+        if preserved_group is .Some(gid) {
+            let joined = encode_joined_group(.Some(gid), false)
+            ctx.emit_send_plugin_message(ctx.actor_id, CH_JOINED_GROUP, joined.view_of())
+        }
     }
 
     // Notify other voice-connected players of this player's state.
@@ -218,11 +253,15 @@ priv fn handle_update_state(mut ctx: xb_api.HotPluginContext) {
         pos: existing.pos,
     }
     save_player_state(mut ctx, updated)
+    emit_voice_state_update(mut ctx, updated, load_voice_config(ctx))
     let payload = encode_player_state(updated.to_wire())
     broadcast_plugin_msg(mut ctx, CH_STATE, payload.view_of(), .None)
 }
 
 priv fn handle_create_group(mut ctx: xb_api.HotPluginContext) {
+    if !load_voice_config(ctx).enable_groups {
+        return
+    }
     let .Ok(req) = try { decode_create_group(ctx.payload.view_of())? } else {
         return
     }
@@ -246,6 +285,9 @@ priv fn handle_create_group(mut ctx: xb_api.HotPluginContext) {
 }
 
 priv fn handle_set_group(mut ctx: xb_api.HotPluginContext) {
+    if !load_voice_config(ctx).enable_groups {
+        return
+    }
     let .Ok(req) = try { decode_set_group(ctx.payload.view_of())? } else {
         return
     }
@@ -325,6 +367,7 @@ priv fn handle_command(mut ctx: xb_api.HotPluginContext) -> i32 {
     }
 
     if rest == "status" {
+        let cfg = load_voice_config(ctx)
         let players = all_player_states(ctx)
         let groups = all_groups(ctx)
         let self_status = match load_player_state(ctx, ctx.actor_id) {
@@ -351,7 +394,7 @@ priv fn handle_command(mut ctx: xb_api.HotPluginContext) -> i32 {
         }
         return reply_and_cancel(
             mut ctx,
-            "[VoiceChat v${PLUGIN_VERSION_LABEL}] compat=${COMPAT_VERSION} port=${DEFAULT_UDP_PORT} dist=${DEFAULT_VOICE_DISTANCE} players=${players.len()} groups=${groups.len()} (${self_status})",
+            "[VoiceChat v${PLUGIN_VERSION_LABEL}] compat=${COMPAT_VERSION} port=${cfg.port} dist=${cfg.max_voice_distance} players=${players.len()} groups=${groups.len()} (${self_status})",
         )
     }
 
@@ -422,8 +465,11 @@ priv fn handle_command(mut ctx: xb_api.HotPluginContext) -> i32 {
         )
     }
 
-    if rest.starts_with("test ") {
-        let target_name = rest[5..rest.len()].trim()
+    if rest == "test" || rest.starts_with("test ") {
+        if ctx.actor_op_level < ADMIN_OP_LEVEL {
+            return reply_and_cancel(mut ctx, "[VoiceChat] You don't have permission to run /voicechat test.")
+        }
+        let target_name = if rest.len() > 5 { rest[5..rest.len()].trim() } else { "" }
         if target_name.is_empty() {
             return reply_and_cancel(mut ctx, "[VoiceChat] Usage: /voicechat test <player>")
         }
@@ -474,6 +520,7 @@ pub fn handle_event(mut ctx: xb_api.HotPluginContext) -> i32 {
 
     if ctx.event_kind == xb_api.HOT_EVENT_LOAD || ctx.event_kind == xb_api.HOT_EVENT_RELOAD {
         ctx.kv.insert(xb_api.own_str(KEY_VERSION), xb_api.own_str(PLUGIN_VERSION_LABEL))
+        ctx.register_command_schema(COMMAND_SCHEMA_JSON)
         return xb_api.HOT_RET_ALLOW
     }
 
@@ -491,6 +538,14 @@ pub fn handle_event(mut ctx: xb_api.HotPluginContext) -> i32 {
                 }
                 save_player_state(mut ctx, updated)
             }
+        }
+        return xb_api.HOT_RET_ALLOW
+    }
+
+    if ctx.event_kind == xb_api.HOT_EVENT_PLAYER_JOIN {
+        if ctx.actor_id != 0u64 {
+            let reg_bytes = minecraft_register_payload()
+            ctx.emit_send_plugin_message(ctx.actor_id, CH_REGISTER, reg_bytes.view_of())
         }
         return xb_api.HOT_RET_ALLOW
     }

@@ -1,0 +1,602 @@
+/// Deterministic edge-case tests for `world_edits.blood`, `schematic_jobs.blood`,
+/// and `schematic_workers.blood`.
+namespace xb_server
+
+priv struct SjMockState {
+    next_lib: u64,
+    next_fn: u64,
+    kv_by_plugin: Map<str, Map<str, str>>,
+}
+
+priv fn sj_mock_state() -> SjMockState {
+    SjMockState {
+        next_lib: 100u64,
+        next_fn: 500u64,
+        kv_by_plugin: Map.new(),
+    }
+}
+
+priv layer SjHotLoader(
+    st: std.sync.Shared<std.sync.Mutex<SjMockState>>,
+): xb_plugins.HotLoader {
+    fn open(_path: str) -> u64 {
+        std.sync.Shared.with_mutex(st) { mut s =>
+            let h = s.next_lib
+            s.next_lib += 1u64
+            h
+        }
+    }
+    fn abi_version(_lib: u64) -> u32 { xb_api.HOT_ABI_VERSION }
+    fn resolve_on_event(_lib: u64) -> u64 {
+        std.sync.Shared.with_mutex(st) { mut s =>
+            let f = s.next_fn
+            s.next_fn += 1u64
+            f
+        }
+    }
+    fn invoke_on_event(_fn_ptr: u64, ctx_handle: u64) -> i32 {
+        let (pname, ekind, snap) = std.hot.with_box<xb_api.HotPluginContext, (str, u32, Map<str, str>)>(ctx_handle) { ctx =>
+            let copy: Map<str, str> = Map.new()
+            let keys = ctx.kv.keys_view()
+            for i in 0u64..keys.len() {
+                if ctx.kv.lookup(keys[i]) is .Some(v) {
+                    copy.insert(xb_api.own_str(keys[i]), xb_api.own_str(v))
+                }
+            }
+            (xb_api.own_str(ctx.plugin_name), ctx.event_kind, move copy)
+        }
+        if ekind == xb_api.HOT_EVENT_TICK {
+            std.sync.Shared.with_mutex(st) { mut s =>
+                s.kv_by_plugin.insert(move pname, move snap)
+            }
+        }
+        xb_api.HOT_RET_ALLOW
+    }
+    fn invoke_unguarded(_fn_ptr: u64, _ctx_handle: u64) -> i32 { xb_api.HOT_RET_ALLOW }
+    fn close(_lib: u64) -> i32 { 0i32 }
+    fn last_error() -> str { "sj mock error" }
+}
+
+priv fn sj_job_result(
+    mut srv: ServerState,
+    st: std.sync.Shared<std.sync.Mutex<SjMockState>>,
+    owner: str,
+    job: str,
+) -> Option<str> needs { xb_plugins.HotLoader } {
+    let acts: Vec<xb_api.PluginAction> = []
+    srv.hot_plugins.dispatch_tick(srv.tick, 0u64, mut acts)
+    std.sync.Shared.with_mutex(st) { mut s =>
+        match s.kv_by_plugin.get_view(owner) {
+            .Some(m) => m.lookup("${job}.result"),
+            .None => .None,
+        }
+    }
+}
+
+priv fn sj_setup_server() -> (bool, ServerState) needs { std.sys.Fs } {
+    let (ok, srv) = wet_setup_server()
+    if !ok {
+        return (false, move srv)
+    }
+    srv.config.work_dir = "/sj_work"
+    srv.config.plugin_dir = .Some("/sj_plugins")
+    let dirs_ok = try {
+        std.sys.Fs.make_dir_all("/sj_plugins/alpha/pve")?
+        std.sys.Fs.make_dir_all("/sj_plugins/beta/pve")?
+        std.sys.Fs.write("/sj_plugins/alpha/pve/a.schem", [0x1fu8, 0x8bu8, 0x08u8])?
+        std.sys.Fs.write("/sj_plugins/alpha/pve/b.schem", [0x1fu8, 0x8bu8, 0x08u8])?
+        std.sys.Fs.write("/sj_plugins/alpha/pve/c.schem", [0x1fu8, 0x8bu8, 0x08u8])?
+        std.sys.Fs.write("/sj_plugins/alpha/pve/big.schem", [0x1fu8, 0x8bu8, 0x08u8])?
+        std.sys.Fs.write("/sj_plugins/beta/pve/a.schem", [0x1fu8, 0x8bu8, 0x08u8])?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    (dirs_ok, move srv)
+}
+
+priv fn sj_make_source(block_name: str) -> TemplateSource {
+    TemplateSource {
+        width: 1,
+        height: 1,
+        length: 1,
+        palette: [xb_api.own_str(block_name)],
+        blocks: [0u32],
+        biome_palette: [],
+        biomes: [],
+        block_entities: [],
+    }
+}
+
+priv fn sj_make_large_source(block_name: str, width: i32, height: i32, length: i32) -> TemplateSource {
+    let count = (width.to_i64() * height.to_i64() * length.to_i64()).to_u64()
+    let blocks: Vec<u32> = Vec.with_capacity(count)
+    for _ in 0u64..count {
+        blocks.push(0u32)
+    }
+    TemplateSource {
+        width,
+        height,
+        length,
+        palette: [xb_api.own_str(block_name)],
+        blocks: move blocks,
+        biome_palette: [],
+        biomes: [],
+        block_entities: [],
+    }
+}
+
+priv fn sj_inject_ready(
+    mut srv: ServerState,
+    owner: str,
+    world: str,
+    id: str,
+    relative_path: str,
+    base_y: i32,
+    bake_gen: u64,
+    owner_epoch: u64,
+    job_id: u64,
+    move source: TemplateSource,
+) {
+    let .Ok((dim, dim_code, world_key)) = tj_resolve_world_exact(srv, world) else {
+        assert false
+        return
+    }
+    let slot_key = tj_make_slot_key(owner, world, id)
+    let submitted_tick = tj_slot_submitted_tick(srv, slot_key)
+    let captured = match capture_schematic_bake(srv, dim, base_y, move source) {
+        .Ok(input) => move input,
+        .Err(msg) => {
+            let meta = InflightBakeMeta {
+                job_id,
+                slot_key: xb_api.own_str(slot_key),
+                owner: xb_api.own_str(owner),
+                owner_epoch,
+                world: xb_api.own_str(world),
+                id: xb_api.own_str(id),
+                relative_path: xb_api.own_str(relative_path),
+                base_y,
+                bake_gen,
+                submitted_tick,
+                dim_code,
+                world_key,
+                stage: .BakeInflight,
+                pending_bake: .None,
+            }
+            tj_install_baked_result(mut srv, move meta, .Err(xb_api.own_str(msg)))
+            return
+        },
+    }
+    let baked = bake_schematic_input(move captured)
+    let meta = InflightBakeMeta {
+        job_id,
+        slot_key: xb_api.own_str(slot_key),
+        owner: xb_api.own_str(owner),
+        owner_epoch,
+        world: xb_api.own_str(world),
+        id: xb_api.own_str(id),
+        relative_path: xb_api.own_str(relative_path),
+        base_y,
+        bake_gen,
+        submitted_tick,
+        dim_code,
+        world_key,
+        stage: .BakeInflight,
+        pending_bake: .None,
+    }
+    tj_install_baked_result(mut srv, move meta, move baked)
+}
+
+priv fn sj_slot_gen_and_epoch(srv: ServerState, owner: str, world: str, id: str) -> (u64, u64) {
+    let sk = tj_make_slot_key(owner, world, id)
+    match srv.world_edits.template_jobs.slots.get_view(sk) {
+        .Some(s) => (s.bake_gen, s.owner_epoch),
+        .None => (0u64, 0u64),
+    }
+}
+
+test "template bake and stamp validate inputs early and preserve exact world names" {
+    let st = std.sync.Shared.new_mutex(sj_mock_state())
+    let st_lay = st.share()
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), SjHotLoader(st_lay) } {
+        let (ok, srv) = sj_setup_server()
+        assert ok
+        assert srv.hot_plugins.load_plugin("alpha", "/mock/alpha.so", 1u64, 0u64).is_ok()
+        assert srv.hot_plugins.load_plugin("beta", "/mock/beta.so", 1u64, 0u64).is_ok()
+
+        // Traversal, non-.schem, bad id, bad base_y, and missing world are rejected without queuing.
+        world_edit_queue(mut srv, "alpha", .Bake { world: "world", id: "room@1", relative_path: "../secret.schem", base_y: 64 })
+        world_edit_queue(mut srv, "alpha", .Bake { world: "world", id: "room@2", relative_path: "pve/a.zip", base_y: 64 })
+        world_edit_queue(mut srv, "alpha", .Bake { world: "world", id: "room@3", relative_path: "pve/.schem", base_y: 64 })
+        world_edit_queue(mut srv, "alpha", .Bake { world: "world", id: "bad/id", relative_path: "pve/a.schem", base_y: 64 })
+        world_edit_queue(mut srv, "alpha", .Bake { world: "world", id: "room@4", relative_path: "pve/a.schem", base_y: 5000 })
+        world_edit_queue(mut srv, "alpha", .Bake { world: "missing_dim", id: "room@5", relative_path: "pve/a.schem", base_y: 64 })
+        world_edit_queue(mut srv, "alpha", .Bake { world: " world", id: "room@6", relative_path: "pve/a.schem", base_y: 64 })
+        assert srv.world_edits.pending_len() == 0u64
+        assert sj_job_result(mut srv, st, "alpha", "host.bake.world.room@1").unwrap_or("").starts_with("error:")
+        assert sj_job_result(mut srv, st, "alpha", "host.bake.world.room@2").unwrap_or("").starts_with("error:")
+        assert sj_job_result(mut srv, st, "alpha", "host.bake.missing_dim.room@5").unwrap_or("").starts_with("error:")
+        // Exact-owner isolation: beta must never receive alpha's keys.
+        assert sj_job_result(mut srv, st, "beta", "host.bake.world.room@1").is_none()
+
+        // Invalid stamp request ids (0) and unaligned coordinates (positive and negative).
+        world_edit_queue(mut srv, "alpha", .Stamp { world: "world", id: "room@1", x: 0, z: 0, request: 0u64 })
+        world_edit_queue(mut srv, "alpha", .Stamp { world: "world", id: "room@1", x: 1, z: 0, request: 1u64 })
+        world_edit_queue(mut srv, "alpha", .Stamp { world: "world", id: "room@1", x: 0, z: -1, request: 2u64 })
+        world_edit_queue(mut srv, "alpha", .Stamp { world: "missing_dim", id: "room@1", x: 0, z: 0, request: 3u64 })
+        assert srv.world_edits.pending_len() == 0u64
+        assert sj_job_result(mut srv, st, "alpha", "host.stamp.world.room@1") == .Some("2:error:stamp coordinates must be chunk-aligned")
+        assert sj_job_result(mut srv, st, "alpha", "host.stamp.missing_dim.room@1").unwrap_or("").starts_with("3:error:")
+
+        // Valid bake admission reports `pending` and never equates admission with `ok:`.
+        world_edit_queue(mut srv, "alpha", .Bake { world: "world", id: "room@7", relative_path: "pve/a.schem", base_y: 16 })
+        assert srv.world_edits.pending_len() == 1u64
+        assert sj_job_result(mut srv, st, "alpha", "host.bake.world.room@7") == .Some("pending")
+        assert sj_job_result(mut srv, st, "alpha", "host.bake.minecraft:overworld.room@7").is_none()
+    }
+    std.sync.Shared.release_mutex(move st_lay)
+    std.sync.Shared.release_mutex(move st)
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "template FIFO never hangs on unready stamp and delivers strict stamp completion" {
+    let st = std.sync.Shared.new_mutex(sj_mock_state())
+    let st_lay = st.share()
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), SjHotLoader(st_lay) } {
+        let (ok, srv) = sj_setup_server()
+        assert ok
+        assert srv.hot_plugins.load_plugin("alpha", "/mock/alpha.so", 1u64, 0u64).is_ok()
+        let pool = SchematicPool.new()
+        let pkey = pool.attach()
+        assert pkey != 0u64
+        template_jobs_attach_pool(mut srv, pkey)
+
+        // Queue Bake followed immediately by Stamp in the same tick: FIFO must not hang.
+        world_edit_queue(mut srv, "alpha", .Bake { world: "world", id: "arena@1", relative_path: "pve/a.schem", base_y: 20 })
+        world_edit_queue(mut srv, "alpha", .Stamp { world: "world", id: "arena@1", x: 0, z: 0, request: 1u64 })
+        world_edit_flush(mut srv)
+        assert srv.world_edits.pending_len() == 0u64
+        assert sj_job_result(mut srv, st, "alpha", "host.bake.world.arena@1") == .Some("pending")
+        assert sj_job_result(mut srv, st, "alpha", "host.stamp.world.arena@1") == .Some("1:error:unready")
+        assert srv.world.get_block(xb_math.BlockPos.new(0, 20, 0)) == 0u32
+
+        // Complete the decode via ready_to_prepare and poll with an EMPTY pending queue.
+        let (gen, epoch) = sj_slot_gen_and_epoch(srv, "alpha", "world", "arena@1")
+        assert gen == 1u64 && epoch == 1u64
+        sj_inject_ready(mut srv, "alpha", "world", "arena@1", "pve/a.schem", 20, gen, epoch, 1u64, sj_make_source("minecraft:stone"))
+        world_edit_flush(mut srv)
+        assert sj_job_result(mut srv, st, "alpha", "host.bake.world.arena@1") == .Some("ok:1")
+        assert srv.world_edits.template_jobs.cache_len() == 1u64
+
+        // Different exact world string does not alias the cached slot.
+        world_edit_queue(mut srv, "alpha", .Stamp { world: "minecraft:overworld", id: "arena@1", x: 0, z: 0, request: 2u64 })
+        world_edit_flush(mut srv)
+        assert sj_job_result(mut srv, st, "alpha", "host.stamp.minecraft:overworld.arena@1") == .Some("2:error:unready")
+
+        // Matching exact world stamps successfully and installs the real block.
+        world_edit_queue(mut srv, "alpha", .Stamp { world: "world", id: "arena@1", x: 0, z: 0, request: 3u64 })
+        world_edit_flush(mut srv)
+        assert sj_job_result(mut srv, st, "alpha", "host.stamp.world.arena@1") == .Some("3:ok:1")
+        assert srv.world.get_block(xb_math.BlockPos.new(0, 20, 0)) == 1u32
+
+        template_jobs_detach_pool(mut srv)
+        pool.close()
+        SchematicPool.release(move pool, pkey)
+    }
+    std.sync.Shared.release_mutex(move st_lay)
+    std.sync.Shared.release_mutex(move st)
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "template coalescing, superseding, and stale out-of-order completions" {
+    let st = std.sync.Shared.new_mutex(sj_mock_state())
+    let st_lay = st.share()
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), SjHotLoader(st_lay) } {
+        let (ok, srv) = sj_setup_server()
+        assert ok
+        assert srv.hot_plugins.load_plugin("alpha", "/mock/alpha.so", 1u64, 0u64).is_ok()
+        let pool = SchematicPool.new()
+        let pkey = pool.attach()
+        template_jobs_attach_pool(mut srv, pkey)
+
+        // Two identical pending bakes coalesce into one active job.
+        world_edit_queue(mut srv, "alpha", .Bake { world: "world", id: "slot@1", relative_path: "pve/a.schem", base_y: 20 })
+        world_edit_flush(mut srv)
+        let (gen1, epoch1) = sj_slot_gen_and_epoch(srv, "alpha", "world", "slot@1")
+        world_edit_queue(mut srv, "alpha", .Bake { world: "world", id: "slot@1", relative_path: "pve/a.schem", base_y: 20 })
+        world_edit_flush(mut srv)
+        assert srv.world_edits.template_jobs.coalesced_bakes == 1u64
+
+        // Supersede with a new path; late gen1 completion must be dropped as stale.
+        world_edit_queue(mut srv, "alpha", .Bake { world: "world", id: "slot@1", relative_path: "pve/b.schem", base_y: 22 })
+        world_edit_flush(mut srv)
+        let (gen2, epoch2) = sj_slot_gen_and_epoch(srv, "alpha", "world", "slot@1")
+        assert gen2 > gen1 && epoch2 == epoch1
+        sj_inject_ready(mut srv, "alpha", "world", "slot@1", "pve/a.schem", 20, gen1, epoch1, 90u64, sj_make_source("minecraft:stone"))
+        world_edit_flush(mut srv)
+        assert srv.world_edits.template_jobs.stale_dropped >= 1u64
+        assert srv.world_edits.template_jobs.cache_len() == 0u64
+        assert sj_job_result(mut srv, st, "alpha", "host.bake.world.slot@1") == .Some("pending")
+
+        // Current gen2 completion succeeds.
+        sj_inject_ready(mut srv, "alpha", "world", "slot@1", "pve/b.schem", 22, gen2, epoch2, 91u64, sj_make_source("minecraft:stone"))
+        world_edit_flush(mut srv)
+        assert sj_job_result(mut srv, st, "alpha", "host.bake.world.slot@1") == .Some("ok:1")
+
+        // Stale and duplicate stamp request numbers are rejected across slots for the same owner.
+        let stale_before = srv.world_edits.template_jobs.stale_dropped
+        world_edit_queue(mut srv, "alpha", .Stamp { world: "world", id: "slot@1", x: 0, z: 0, request: 5u64 })
+        world_edit_queue(mut srv, "alpha", .Stamp { world: "world", id: "slot@1", x: 16, z: 0, request: 5u64 })
+        assert sj_job_result(mut srv, st, "alpha", "host.stamp.world.slot@1") == .Some("5:error:stale request")
+        world_edit_queue(mut srv, "alpha", .Stamp { world: "world", id: "other@1", x: 16, z: 0, request: 4u64 })
+        world_edit_flush(mut srv)
+        // After flush, the valid queued request 5 is the last completion on `slot@1`.
+        assert sj_job_result(mut srv, st, "alpha", "host.stamp.world.slot@1") == .Some("5:ok:1")
+        assert sj_job_result(mut srv, st, "alpha", "host.stamp.world.other@1") == .Some("4:error:stale request")
+        assert srv.world_edits.template_jobs.stale_dropped == stale_before + 2u64
+        assert srv.world_edits.template_jobs.failed_stamps == 2u64
+        assert srv.world_edits.template_jobs.completed_stamps == 1u64
+        assert srv.world.get_block(xb_math.BlockPos.new(0, 22, 0)) == 1u32
+        assert srv.world.get_block(xb_math.BlockPos.new(16, 22, 0)) == 0u32
+        // Duplicate request 5 after flush is rejected without stamping.
+        world_edit_queue(mut srv, "alpha", .Stamp { world: "world", id: "slot@1", x: 16, z: 0, request: 5u64 })
+        assert srv.world_edits.pending_len() == 0u64
+        assert sj_job_result(mut srv, st, "alpha", "host.stamp.world.slot@1") == .Some("5:error:stale request")
+        assert srv.world_edits.template_jobs.stale_dropped == stale_before + 3u64
+        assert srv.world_edits.template_jobs.failed_stamps == 3u64
+        assert srv.world.get_block(xb_math.BlockPos.new(16, 22, 0)) == 0u32
+
+        template_jobs_detach_pool(mut srv)
+        pool.close()
+        SchematicPool.release(move pool, pkey)
+    }
+    std.sync.Shared.release_mutex(move st_lay)
+    std.sync.Shared.release_mutex(move st)
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "template LRU and byte-cap eviction, oversized rejection, and re-bake" {
+    let st = std.sync.Shared.new_mutex(sj_mock_state())
+    let st_lay = st.share()
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), SjHotLoader(st_lay) } {
+        let (ok, srv) = sj_setup_server()
+        assert ok
+        assert srv.hot_plugins.load_plugin("alpha", "/mock/alpha.so", 1u64, 0u64).is_ok()
+        let pool = SchematicPool.new()
+        let pkey = pool.attach()
+        template_jobs_attach_pool(mut srv, pkey)
+
+        // Bake A and measure its exact prepared byte size.
+        world_edit_queue(mut srv, "alpha", .Bake { world: "world", id: "a", relative_path: "pve/a.schem", base_y: 20 })
+        world_edit_flush(mut srv)
+        let (ga, ea) = sj_slot_gen_and_epoch(srv, "alpha", "world", "a")
+        sj_inject_ready(mut srv, "alpha", "world", "a", "pve/a.schem", 20, ga, ea, 1u64, sj_make_source("minecraft:stone"))
+        world_edit_flush(mut srv)
+        let unit_bytes = srv.world_edits.template_jobs.cache_bytes()
+        template_jobs_set_limits(mut srv, TEMPLATE_MAX_FILE_BYTES, 8u64, unit_bytes * 2u64, unit_bytes)
+
+        // Bake B (fits alongside A), then touch A via Stamp so B becomes LRU.
+        world_edit_queue(mut srv, "alpha", .Bake { world: "world", id: "b", relative_path: "pve/b.schem", base_y: 20 })
+        world_edit_flush(mut srv)
+        let (gb, eb) = sj_slot_gen_and_epoch(srv, "alpha", "world", "b")
+        sj_inject_ready(mut srv, "alpha", "world", "b", "pve/b.schem", 20, gb, eb, 2u64, sj_make_source("minecraft:stone"))
+        world_edit_flush(mut srv)
+        assert srv.world_edits.template_jobs.cache_len() == 2u64
+
+        world_edit_queue(mut srv, "alpha", .Stamp { world: "world", id: "a", x: 0, z: 0, request: 1u64 })
+        world_edit_flush(mut srv)
+        assert sj_job_result(mut srv, st, "alpha", "host.stamp.world.a") == .Some("1:ok:1")
+
+        // Bake C evicts B (LRU), keeping A.
+        world_edit_queue(mut srv, "alpha", .Bake { world: "world", id: "c", relative_path: "pve/c.schem", base_y: 20 })
+        world_edit_flush(mut srv)
+        let (gc, ec) = sj_slot_gen_and_epoch(srv, "alpha", "world", "c")
+        sj_inject_ready(mut srv, "alpha", "world", "c", "pve/c.schem", 20, gc, ec, 3u64, sj_make_source("minecraft:stone"))
+        world_edit_flush(mut srv)
+        assert srv.world_edits.template_jobs.cache_len() == 2u64
+        assert srv.world_edits.template_jobs.evicted_count == 1u64
+        assert sj_job_result(mut srv, st, "alpha", "host.bake.world.b") == .Some("error:evicted")
+        assert sj_job_result(mut srv, st, "alpha", "host.bake.world.a") == .Some("ok:1")
+
+        // Stamping evicted B reports `error:evicted`.
+        world_edit_queue(mut srv, "alpha", .Stamp { world: "world", id: "b", x: 16, z: 0, request: 2u64 })
+        world_edit_flush(mut srv)
+        assert sj_job_result(mut srv, st, "alpha", "host.stamp.world.b") == .Some("2:error:evicted")
+
+        // Oversized multi-chunk entry fails without evicting A or C.
+        world_edit_queue(mut srv, "alpha", .Bake { world: "world", id: "big", relative_path: "pve/big.schem", base_y: 20 })
+        world_edit_flush(mut srv)
+        let (gbig, ebig) = sj_slot_gen_and_epoch(srv, "alpha", "world", "big")
+        sj_inject_ready(mut srv, "alpha", "world", "big", "pve/big.schem", 20, gbig, ebig, 4u64, sj_make_large_source("minecraft:stone", 17, 1, 17))
+        world_edit_flush(mut srv)
+        assert sj_job_result(mut srv, st, "alpha", "host.bake.world.big") == .Some("error:template exceeds cache limit")
+        assert srv.world_edits.template_jobs.cache_len() == 2u64
+        assert srv.world_edits.template_jobs.cache_bytes() == unit_bytes * 2u64
+        assert srv.world_edits.template_jobs.evicted_count == 1u64
+        assert sj_job_result(mut srv, st, "alpha", "host.bake.world.a") == .Some("ok:1")
+        assert sj_job_result(mut srv, st, "alpha", "host.bake.world.c") == .Some("ok:1")
+
+        // Re-requesting evicted B works cleanly.
+        world_edit_queue(mut srv, "alpha", .Bake { world: "world", id: "b", relative_path: "pve/b.schem", base_y: 20 })
+        world_edit_flush(mut srv)
+        assert sj_job_result(mut srv, st, "alpha", "host.bake.world.b") == .Some("pending")
+
+        template_jobs_detach_pool(mut srv)
+        pool.close()
+        SchematicPool.release(move pool, pkey)
+    }
+    std.sync.Shared.release_mutex(move st_lay)
+    std.sync.Shared.release_mutex(move st)
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "template reload and unload invalidate owner cache, stale completions, and reset watermarks" {
+    let st = std.sync.Shared.new_mutex(sj_mock_state())
+    let st_lay = st.share()
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), SjHotLoader(st_lay) } {
+        let (ok, srv) = sj_setup_server()
+        assert ok
+        assert srv.hot_plugins.load_plugin("alpha", "/mock/alpha.so", 1u64, 0u64).is_ok()
+        assert srv.hot_plugins.load_plugin("beta", "/mock/beta.so", 1u64, 0u64).is_ok()
+        let pool = SchematicPool.new()
+        let pkey = pool.attach()
+        template_jobs_attach_pool(mut srv, pkey)
+
+        // Bake and cache one slot each for alpha and beta.
+        world_edit_queue(mut srv, "alpha", .Bake { world: "world", id: "t1", relative_path: "pve/a.schem", base_y: 20 })
+        world_edit_queue(mut srv, "beta", .Bake { world: "world", id: "t1", relative_path: "pve/a.schem", base_y: 20 })
+        world_edit_flush(mut srv)
+        let (ga, ea) = sj_slot_gen_and_epoch(srv, "alpha", "world", "t1")
+        let (gb, eb) = sj_slot_gen_and_epoch(srv, "beta", "world", "t1")
+        sj_inject_ready(mut srv, "alpha", "world", "t1", "pve/a.schem", 20, ga, ea, 1u64, sj_make_source("minecraft:stone"))
+        sj_inject_ready(mut srv, "beta", "world", "t1", "pve/a.schem", 20, gb, eb, 2u64, sj_make_source("minecraft:stone"))
+        world_edit_flush(mut srv)
+        world_edit_flush(mut srv)
+        assert srv.world_edits.template_jobs.cache_len() == 2u64
+
+        // Advance alpha's stamp watermark and queue a pre-reload stamp.
+        world_edit_queue(mut srv, "alpha", .Stamp { world: "world", id: "t1", x: 0, z: 0, request: 7u64 })
+        world_edit_flush(mut srv)
+        assert sj_job_result(mut srv, st, "alpha", "host.stamp.world.t1") == .Some("7:ok:1")
+
+        // Reload alpha WITHOUT calling world_edit_reset_owner: revision check must auto-reset.
+        assert srv.hot_plugins.reload_plugin("alpha", .None, 2u64, 0u64).is_ok()
+        world_edit_flush(mut srv)
+        assert sj_job_result(mut srv, st, "alpha", "host.bake.world.t1") == .Some("error:stale")
+        assert srv.world_edits.template_jobs.cache_len() == 1u64
+        assert sj_job_result(mut srv, st, "beta", "host.bake.world.t1") == .Some("ok:1")
+
+        // Watermark reset: post-reload request=1 is accepted (and reports unready until re-baked).
+        world_edit_queue(mut srv, "alpha", .Stamp { world: "world", id: "t1", x: 16, z: 0, request: 1u64 })
+        world_edit_flush(mut srv)
+        assert sj_job_result(mut srv, st, "alpha", "host.stamp.world.t1") == .Some("1:error:unready")
+
+        // Late pre-reload decoded result is dropped silently.
+        sj_inject_ready(mut srv, "alpha", "world", "t1", "pve/a.schem", 20, ga, ea, 99u64, sj_make_source("minecraft:stone"))
+        world_edit_flush(mut srv)
+        assert srv.world_edits.template_jobs.cache_len() == 1u64
+
+        // Unloading beta plus explicit reset removes beta cleanly.
+        assert srv.hot_plugins.unload_plugin("beta", 3u64, 0u64).is_ok()
+        world_edit_reset_owner(mut srv, "beta")
+        assert srv.world_edits.template_jobs.cache_len() == 0u64
+
+        template_jobs_detach_pool(mut srv)
+        pool.close()
+        SchematicPool.release(move pool, pkey)
+    }
+    std.sync.Shared.release_mutex(move st_lay)
+    std.sync.Shared.release_mutex(move st)
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "template worker pool backpressure, closed rejection, and timeout recovery" {
+    let st = std.sync.Shared.new_mutex(sj_mock_state())
+    let st_lay = st.share()
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), SjHotLoader(st_lay) } {
+        let (ok, srv) = sj_setup_server()
+        assert ok
+        assert srv.hot_plugins.load_plugin("alpha", "/mock/alpha.so", 1u64, 0u64).is_ok()
+
+        // NoPool preserves ownership.
+        let (s0, back0) = schematic_pool_try_send(0u64, .Decode(SchematicDecodeJob {
+            job_id: 1u64, owner: "alpha", owner_epoch: 1u64, world: "world",
+            dim_code: 0u8, world_key: "minecraft:overworld", id: "x",
+            relative_path: "pve/a.schem", base_y: 20, bake_gen: 1u64, raw_bytes: [1u8, 2u8],
+        }))
+        assert s0 == .NoPool
+        let .Some(.Decode(b0)) = back0 else { assert false; return }
+        assert b0.raw_bytes.len() == 2u64
+
+        // Fill queue to cap and verify Full preserves ownership.
+        let pool = SchematicPool.new()
+        let pkey = pool.attach()
+        assert pkey != 0u64
+        for i in 0u64..SCHEMATIC_JOB_QUEUE_CAP {
+            let (st_send, _) = schematic_pool_try_send(pkey, .Decode(SchematicDecodeJob {
+                job_id: i + 1u64, owner: "alpha", owner_epoch: 1u64, world: "world",
+                dim_code: 0u8, world_key: "minecraft:overworld", id: "x",
+                relative_path: "pve/a.schem", base_y: 20, bake_gen: 1u64, raw_bytes: [1u8],
+            }))
+            assert st_send == .Accepted
+        }
+        let (s_full, back_full) = schematic_pool_try_send(pkey, .Decode(SchematicDecodeJob {
+            job_id: 999u64, owner: "alpha", owner_epoch: 1u64, world: "world",
+            dim_code: 0u8, world_key: "minecraft:overworld", id: "x",
+            relative_path: "pve/a.schem", base_y: 20, bake_gen: 1u64, raw_bytes: [9u8],
+        }))
+        assert s_full == .Full
+        let .Some(.Decode(bf)) = back_full else { assert false; return }
+        assert bf.job_id == 999u64
+
+        // Closed pool fails inflight bake instead of hanging the slot.
+        template_jobs_attach_pool(mut srv, pkey)
+        world_edit_queue(mut srv, "alpha", .Bake { world: "world", id: "hang@1", relative_path: "pve/a.schem", base_y: 20 })
+        world_edit_flush(mut srv)
+        let (gh, eh) = sj_slot_gen_and_epoch(srv, "alpha", "world", "hang@1")
+        let sk_h = tj_make_slot_key("alpha", "world", "hang@1")
+        srv.world_edits.template_jobs.inflight.insert(77u64, InflightBakeMeta {
+            job_id: 77u64, slot_key: sk_h, owner: "alpha", owner_epoch: eh,
+            world: "world", id: "hang@1", relative_path: "pve/a.schem",
+            base_y: 20, bake_gen: gh, submitted_tick: srv.tick,
+            dim_code: 0u8, world_key: "minecraft:overworld",
+            stage: .DecodeInflight, pending_bake: .None,
+        })
+        pool.close()
+        assert schematic_pool_is_closed(pkey)
+        world_edit_flush(mut srv)
+        assert sj_job_result(mut srv, st, "alpha", "host.bake.world.hang@1") == .Some("error:schematic worker closed")
+        template_jobs_detach_pool(mut srv)
+        SchematicPool.release(move pool, pkey)
+
+        // Attach a fresh open pool (with no worker draining it) so `slow@1` stalls until timeout.
+        let pool2 = SchematicPool.new()
+        let pkey2 = pool2.attach()
+        assert pkey2 != 0u64
+        template_jobs_attach_pool(mut srv, pkey2)
+
+        // Timeout leeway fails a stalled bake, drops late completion, and allows re-request.
+        srv.tick = 10u64
+        world_edit_queue(mut srv, "alpha", .Bake { world: "world", id: "slow@1", relative_path: "pve/a.schem", base_y: 20 })
+        world_edit_flush(mut srv)
+        assert srv.world_edits.template_jobs.inflight_bakes() == 1u64
+        let (gs, es) = sj_slot_gen_and_epoch(srv, "alpha", "world", "slow@1")
+        srv.tick = 10u64 + TEMPLATE_JOB_TIMEOUT_TICKS
+        world_edit_flush(mut srv)
+        assert sj_job_result(mut srv, st, "alpha", "host.bake.world.slow@1") == .Some("error:bake timed out")
+        assert srv.world_edits.template_jobs.inflight_bakes() == 0u64
+        sj_inject_ready(mut srv, "alpha", "world", "slow@1", "pve/a.schem", 20, gs, es, 123u64, sj_make_source("minecraft:stone"))
+        world_edit_flush(mut srv)
+        assert srv.world_edits.template_jobs.cache_len() == 0u64
+        assert sj_job_result(mut srv, st, "alpha", "host.bake.world.slow@1") == .Some("error:bake timed out")
+        world_edit_queue(mut srv, "alpha", .Bake { world: "world", id: "slow@1", relative_path: "pve/a.schem", base_y: 20 })
+        world_edit_flush(mut srv)
+        assert sj_job_result(mut srv, st, "alpha", "host.bake.world.slow@1") == .Some("pending")
+        assert srv.world_edits.template_jobs.inflight_bakes() == 1u64
+
+        template_jobs_detach_pool(mut srv)
+        pool2.close()
+        SchematicPool.release(move pool2, pkey2)
+    }
+    std.sync.Shared.release_mutex(move st_lay)
+    std.sync.Shared.release_mutex(move st)
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}

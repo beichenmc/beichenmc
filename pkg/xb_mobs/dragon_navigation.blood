@@ -1,0 +1,342 @@
+/// 24-node height-aware dragon flight ring and fixed-graph A* navigation.
+namespace xb_mobs
+
+const DRAGON_NODE_COUNT: u64 = 24u64
+const DRAGON_NODE_ALL: u32 = 16777215u32
+const DRAGON_NODE_MIN_Y: i32 = 73i32
+const DRAGON_FALLBACK_Y: i32 = 73i32
+
+/// Per-node 24-bit adjacency masks of the dragon flight ring.
+const DRAGON_NODE_ADJACENCY: [u32; 24] = [
+    6146u32, 8197u32, 8202u32, 16404u32, 32808u32, 32848u32,
+    65696u32, 131392u32, 131712u32, 263424u32, 526848u32, 525313u32,
+    1581057u32, 3166214u32, 2138120u32, 6373424u32, 4358208u32, 12910976u32,
+    9044480u32, 9706496u32, 15216640u32, 13688832u32, 11763712u32, 8257536u32,
+]
+
+/// `(x, z, y_adjustment)` of ring node `i`.
+priv fn dragon_ring_node(i: i32) -> (i32, i32, i32) {
+    let mult: i32 = if i < 12i32 { i } else if i < 20i32 { i - 12i32 } else { i - 20i32 }
+    let radius: f32 = if i < 12i32 { 60.0f32 } else if i < 20i32 { 40.0f32 } else { 20.0f32 }
+    let step: f32 = if i < 12i32 { 0.2617994f32 } else if i < 20i32 { 0.3926991f32 } else { 0.7853982f32 }
+    let y_adjustment: i32 = if i < 12i32 { 5i32 } else if i < 20i32 { 15i32 } else { 5i32 }
+    let angle: f32 = 2.0f32 * (-3.1415927f32 + step * mult.to_f32())
+    let x = xb_math.floor_f32(radius * xb_math.cos(angle.to_f64()))
+    let z = xb_math.floor_f32(radius * xb_math.sin(angle.to_f64()))
+    (x, z, y_adjustment)
+}
+
+/// Motion-blocking-no-leaves column height, or `None` while the chunk is absent.
+priv fn dragon_column_height(world: xb_world_core.WorldMap, x: i32, z: i32) -> Option<i32> {
+    let .Some(column) = world.get_chunk_view(xb_math.ChunkPos.new(x >> 4i32, z >> 4i32)) else {
+        return .None
+    }
+    let lx = (x & 15i32).to_u64()
+    let lz = (z & 15i32).to_u64()
+    .Some(column.motion_blocking_no_leaves.first_available(lx, lz))
+}
+
+/// Resolve the ring into `state.nodes`, reusing loaded nodes and retrying only
+/// unresolved columns on later calls. Each entry is a `(x, y, z)` tuple.
+priv fn dragon_ring_ensure(mut state: DragonState, world: xb_world_core.WorldMap) {
+    while state.nodes.len() < DRAGON_NODE_COUNT {
+        state.nodes.push((0i32, 0i32, 0i32))
+    }
+    if state.node_mask == DRAGON_NODE_ALL {
+        return
+    }
+    let base_y: i32 = DRAGON_FALLBACK_Y
+    if dragon_column_height(world, 0i32, 0i32) is .Some(center_y) {
+        if center_y > base_y {
+            base_y = center_y
+        }
+    }
+    for i in 0..DRAGON_NODE_COUNT {
+        let bit = 1u32 << i.to_u32()
+        if (state.node_mask & bit) != 0u32 {
+            continue
+        }
+        let (x, z, y_adjustment) = dragon_ring_node(i.to_i32())
+        if dragon_column_height(world, x, z) is .Some(height_y) {
+            let clamped_v: i32 = height_y
+            if clamped_v < DRAGON_NODE_MIN_Y {
+                clamped_v = DRAGON_NODE_MIN_Y
+            }
+            state.nodes[i] = (x, clamped_v + y_adjustment, z)
+            state.node_mask = state.node_mask | bit
+        } else {
+            state.nodes[i] = (x, base_y + y_adjustment, z)
+        }
+    }
+}
+
+/// Nearest ring node to the block position `(x, y, z)`. With no alive crystals
+/// only the middle and inner ring nodes are candidates.
+pub fn dragon_closest(
+    mut state: DragonState,
+    world: xb_world_core.WorldMap,
+    x: f64,
+    y: f64,
+    z: f64,
+) -> i32 {
+    dragon_ring_ensure(mut state, world)
+    let start_index: i32 = if state.crystal_count == 0 { 12i32 } else { 0i32 }
+    let cx = xb_math.floor_f64(x)
+    let cy = xb_math.floor_f64(y)
+    let cz = xb_math.floor_f64(z)
+    let closest_dist: f32 = std.f32.MAX
+    let closest_index: i32 = start_index
+    let i: i64 = start_index.to_i64()
+    while i < DRAGON_NODE_COUNT.to_i64() {
+        let n = state.nodes[i.to_u64()]
+        let dx = (n.0 - cx).to_f32()
+        let dy = (n.1 - cy).to_f32()
+        let dz = (n.2 - cz).to_f32()
+        let dist = dx * dx + dy * dy + dz * dz
+        if dist < closest_dist {
+            closest_dist = dist
+            closest_index = i.to_i32()
+        }
+        i += 1i64
+    }
+    closest_index
+}
+
+@derive(Copy)
+priv struct FlightNode {
+    x: i32,
+    y: i32,
+    z: i32,
+    heap_idx: i32,
+    came_from: i64,
+    g: f32,
+    h: f32,
+    f: f32,
+    closed: bool,
+}
+
+priv fn flight_node_new(x: i32, y: i32, z: i32) -> FlightNode {
+    FlightNode {
+        x,
+        y,
+        z,
+        heap_idx: -1i32,
+        came_from: -1i64,
+        g: 0.0f32,
+        h: 0.0f32,
+        f: 0.0f32,
+        closed: false,
+    }
+}
+
+@derive(Copy)
+priv struct FlightHeapEntry {
+    f: f32,
+    idx: u64,
+}
+
+priv fn flight_heap_up(mut heap: Vec<FlightHeapEntry>, mut nodes: Vec<FlightNode>, start: u64) {
+    let entry = heap[start]
+    let cost = entry.f
+    let idx = start
+    while idx > 0u64 {
+        let parent_idx = (idx - 1u64) >> 1u64
+        let parent = heap[parent_idx]
+        if !(cost < parent.f) {
+            break
+        }
+        heap[idx] = parent
+        nodes[parent.idx].heap_idx = idx.to_i32()
+        idx = parent_idx
+    }
+    heap[idx] = entry
+    nodes[entry.idx].heap_idx = idx.to_i32()
+}
+
+priv fn flight_heap_down(mut heap: Vec<FlightHeapEntry>, mut nodes: Vec<FlightNode>, start: u64) {
+    let entry = heap[start]
+    let cost = entry.f
+    let len = heap.len()
+    let idx = start
+    loop {
+        let left_idx = 1u64 + (idx << 1u64)
+        if left_idx >= len {
+            break
+        }
+        let left = heap[left_idx]
+        let right_idx = left_idx + 1u64
+        let right_entry = if right_idx >= len { left } else { heap[right_idx] }
+        let right_cost = if right_idx >= len { std.f32.INFINITY } else { heap[right_idx].f }
+        if left.f < right_cost {
+            if !(left.f < cost) {
+                break
+            }
+            heap[idx] = left
+            nodes[left.idx].heap_idx = idx.to_i32()
+            idx = left_idx
+        } else {
+            if !(right_cost < cost) {
+                break
+            }
+            heap[idx] = right_entry
+            nodes[right_entry.idx].heap_idx = idx.to_i32()
+            idx = right_idx
+        }
+    }
+    heap[idx] = entry
+    nodes[entry.idx].heap_idx = idx.to_i32()
+}
+
+priv fn flight_heap_insert(mut heap: Vec<FlightHeapEntry>, mut nodes: Vec<FlightNode>, idx: u64) {
+    let pos = heap.len()
+    heap.push(FlightHeapEntry { f: nodes[idx].f, idx })
+    nodes[idx].heap_idx = pos.to_i32()
+    flight_heap_up(mut heap, mut nodes, pos)
+}
+
+priv fn flight_heap_pop(mut heap: Vec<FlightHeapEntry>, mut nodes: Vec<FlightNode>) -> u64 {
+    let popped = heap[0].idx
+    let last = heap[heap.len() - 1u64]
+    let _ = heap.pop() catch { std.NotFound => FlightHeapEntry { f: 0.0f32, idx: 0u64 } }
+    if heap.len() > 0u64 {
+        heap[0] = last
+        nodes[last.idx].heap_idx = 0i32
+        flight_heap_down(mut heap, mut nodes, 0u64)
+    }
+    nodes[popped].heap_idx = -1i32
+    popped
+}
+
+priv fn flight_heap_change_cost(
+    mut heap: Vec<FlightHeapEntry>,
+    mut nodes: Vec<FlightNode>,
+    idx: u64,
+    new_cost: f32,
+) {
+    let old = nodes[idx].f
+    nodes[idx].f = new_cost
+    let heap_idx = nodes[idx].heap_idx.to_u64()
+    heap[heap_idx].f = new_cost
+    if new_cost < old {
+        flight_heap_up(mut heap, mut nodes, heap_idx)
+    } else {
+        flight_heap_down(mut heap, mut nodes, heap_idx)
+    }
+}
+
+priv fn flight_same_pos(nodes: Vec<FlightNode>, a: u64, b: u64) -> bool {
+    nodes[a].x == nodes[b].x && nodes[a].y == nodes[b].y && nodes[a].z == nodes[b].z
+}
+
+priv fn flight_dist(nodes: Vec<FlightNode>, a: u64, b: u64) -> f32 {
+    let xd = (nodes[b].x - nodes[a].x).to_f32()
+    let yd = (nodes[b].y - nodes[a].y).to_f32()
+    let zd = (nodes[b].z - nodes[a].z).to_f32()
+    (xd * xd + yd * yd + zd * zd).sqrt()
+}
+
+priv fn flight_reconstruct(nodes: Vec<FlightNode>, to: u64) -> Vec<(i32, i32, i32)> {
+    let rev: Vec<(i32, i32, i32)> = []
+    let cur: u64 = to
+    loop {
+        rev.push((nodes[cur].x, nodes[cur].y, nodes[cur].z))
+        let prev = nodes[cur].came_from
+        if prev < 0i64 {
+            break
+        }
+        cur = prev.to_u64()
+    }
+    let out: Vec<(i32, i32, i32)> = Vec.with_capacity(rev.len())
+    let i: u64 = rev.len()
+    while i > 0u64 {
+        i -= 1u64
+        out.push(rev[i])
+    }
+    out
+}
+
+/// Search the ring from node `start` to node `goal` (optionally appending
+/// `extra`), store the resulting path in `state.path` with `path_index = 0`,
+/// and return whether a path was produced. When the goal is unreachable the
+/// search keeps the closest reachable frontier path; when no frontier improves
+/// on `start` (or indices are invalid), the path is cleared and `false`
+/// returned.
+pub fn dragon_path(
+    mut state: DragonState,
+    world: xb_world_core.WorldMap,
+    start: i32,
+    goal: i32,
+    extra: Option<(i32, i32, i32)>,
+) -> bool {
+    dragon_ring_ensure(mut state, world)
+    if start < 0i32 || start >= 24i32 || goal < 0i32 || goal >= 24i32 {
+        state.path.clear()
+        state.path_index = 0u64
+        return false
+    }
+    let start_u = start.to_u64()
+    let goal_u = goal.to_u64()
+    let nodes: Vec<FlightNode> = Vec.with_capacity(DRAGON_NODE_COUNT)
+    for i in 0..DRAGON_NODE_COUNT {
+        let n = state.nodes[i]
+        nodes.push(flight_node_new(n.0, n.1, n.2))
+    }
+    let heap: Vec<FlightHeapEntry> = Vec.with_capacity(DRAGON_NODE_COUNT)
+    let start_h = flight_dist(nodes, start_u, goal_u)
+    nodes[start_u].g = 0.0f32
+    nodes[start_u].h = start_h
+    nodes[start_u].f = start_h
+    flight_heap_insert(mut heap, mut nodes, start_u)
+    let closest: u64 = start_u
+    let minimum: u64 = if state.crystal_count == 0 { 12u64 } else { 0u64 }
+    let endpoint: i64 = -1i64
+    while heap.len() > 0u64 {
+        let open_idx = flight_heap_pop(mut heap, mut nodes)
+        if flight_same_pos(nodes, open_idx, goal_u) {
+            endpoint = open_idx.to_i64()
+            break
+        }
+        if flight_dist(nodes, open_idx, goal_u) < flight_dist(nodes, closest, goal_u) {
+            closest = open_idx
+        }
+        nodes[open_idx].closed = true
+        let adjacency = DRAGON_NODE_ADJACENCY[open_idx]
+        for i in minimum..DRAGON_NODE_COUNT {
+            if (adjacency & (1u32 << i.to_u32())) == 0u32 {
+                continue
+            }
+            if nodes[i].closed {
+                continue
+            }
+            let tentative = nodes[open_idx].g + flight_dist(nodes, open_idx, i)
+            if nodes[i].heap_idx < 0i32 || tentative < nodes[i].g {
+                let h_i = flight_dist(nodes, i, goal_u)
+                nodes[i].came_from = open_idx.to_i64()
+                nodes[i].g = tentative
+                nodes[i].h = h_i
+                if nodes[i].heap_idx >= 0i32 {
+                    let cost = nodes[i].g + nodes[i].h
+                    flight_heap_change_cost(mut heap, mut nodes, i, cost)
+                } else {
+                    nodes[i].f = nodes[i].g + nodes[i].h
+                    flight_heap_insert(mut heap, mut nodes, i)
+                }
+            }
+        }
+    }
+    if endpoint < 0i64 {
+        if closest == start_u {
+            state.path.clear()
+            state.path_index = 0u64
+            return false
+        }
+        endpoint = closest.to_i64()
+    }
+    let path = flight_reconstruct(nodes, endpoint.to_u64())
+    if extra is .Some(fin) {
+        path.push(fin)
+    }
+    state.path = path
+    state.path_index = 0u64
+    true
+}

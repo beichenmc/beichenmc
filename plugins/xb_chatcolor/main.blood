@@ -9,23 +9,16 @@ namespace xb_chatcolor
 pub const KV_PREFIX: str = "cc:"
 pub const OP_LEVEL_ADMIN: u8 = 2u8
 
-priv fn current_abi_version() -> u32 {
-    xb_api.HOT_ABI_VERSION
-}
-
 @export("xb_plugin_abi_version")
 pub fn abi_version() -> u32 {
-    current_abi_version()
+    xb_api.HOT_ABI_VERSION_SCHEMA
 }
 
 @export("xb_plugin_on_event")
 pub fn on_event(ctx_handle: u64) -> i32 {
-    // Sentinel handle 0 probes the ABI version (Blood --emit dylib roots one @export entry).
-    if ctx_handle == 0u64 {
-        return current_abi_version().cast_signed()
-    }
-    if current_abi_version() != xb_api.HOT_ABI_VERSION {
-        return xb_api.HOT_RET_ALLOW
+    // Verify BOTH HOT_ABI_VERSION_SCHEMA and full 64-bit ABI_SCHEMA_HASH BEFORE touching the box.
+    if xb_api.handle_abi_probes(ctx_handle) is .Some(probe_ret) {
+        return probe_ret
     }
     std.hot.with_box_mut<xb_api.HotPluginContext, i32>(ctx_handle) { mut ctx =>
         handle_event(mut ctx)
@@ -72,9 +65,58 @@ priv fn split_tokens(raw: str) -> Vec<str> {
     out
 }
 
+/// Explicit-deny-wins permission check against `host.permission.<node>`.
+priv fn has_host_perm(ctx: xb_api.HotPluginContext, node: str, default_op: bool) -> bool {
+    let key = "${xb_api.HOST_PERM_FLAG_PREFIX}$node"
+    match ctx.flags.lookup(key) {
+        .Some(false) => false,
+        .Some(true) => true,
+        .None => if default_op { ctx.actor_op_level >= OP_LEVEL_ADMIN } else { false },
+    }
+}
+
+priv fn has_admin_perm(ctx: xb_api.HotPluginContext) -> bool {
+    has_host_perm(ctx, PERM_ADMIN, true)
+}
+
+priv fn has_hex_perm(ctx: xb_api.HotPluginContext) -> bool {
+    if ctx.flags.lookup("${xb_api.HOST_PERM_FLAG_PREFIX}$PERM_USE_HEX") is .Some(false) {
+        return false
+    }
+    has_admin_perm(ctx) || ctx.flags.lookup("${xb_api.HOST_PERM_FLAG_PREFIX}$PERM_USE_HEX") is .Some(true)
+}
+
+priv fn has_rainbow_perm(ctx: xb_api.HotPluginContext) -> bool {
+    if ctx.flags.lookup("${xb_api.HOST_PERM_FLAG_PREFIX}$PERM_CUSTOM_RAINBOW") is .Some(false) {
+        return false
+    }
+    has_admin_perm(ctx)
+        || ctx.flags.lookup("${xb_api.HOST_PERM_FLAG_PREFIX}$PERM_CUSTOM_ALL") is .Some(true)
+        || ctx.flags.lookup("${xb_api.HOST_PERM_FLAG_PREFIX}$PERM_CUSTOM_RAINBOW") is .Some(true)
+}
+
 priv fn set_reply(mut ctx: xb_api.HotPluginContext, msg: str) {
     ctx.handled_command = true
     ctx.reply_text = xb_api.own_str(msg)
+}
+
+priv fn hydrate_saved_colors(mut ctx: xb_api.HotPluginContext) {
+    let keys = ctx.persisted_data.keys_view()
+    for i in 0u64..keys.len() {
+        let key = keys[i]
+        if key.starts_with(KV_PREFIX) && !ctx.kv.contains(key) {
+            if ctx.persisted_data.lookup(key) is .Some(val) && !val.is_empty() {
+                ctx.kv.insert(xb_api.own_str(key), xb_api.own_str(val))
+            }
+        }
+    }
+}
+
+priv fn lookup_saved_color(ctx: xb_api.HotPluginContext, key: str) -> Option<str> {
+    if ctx.kv.lookup(key) is .Some(val) {
+        return .Some(val)
+    }
+    ctx.get_persisted_data(key)
 }
 
 priv fn apply_color_change(
@@ -88,6 +130,7 @@ priv fn apply_color_change(
         .Clear => {
             let _ = ctx.kv.remove(key)
             ctx.emit_set_chat_color(target_name, "")
+            ctx.emit_delete_plugin_data(key)
             if is_self {
                 set_reply(mut ctx, "Chat color reset to default.")
             } else {
@@ -97,6 +140,7 @@ priv fn apply_color_change(
         .Style { code, display_name } => {
             ctx.kv.insert(xb_api.own_str(key), xb_api.own_str(code))
             ctx.emit_set_chat_color(target_name, code)
+            ctx.emit_save_plugin_data(key, code)
             let preview = apply_chat_color(code, "Hello world!")
             if is_self {
                 set_reply(mut ctx, "Chat color set to $display_name. Preview: $preview")
@@ -148,9 +192,10 @@ priv fn handle_command(mut ctx: xb_api.HotPluginContext) -> i32 {
     }
 
     if arg0_low == "reload" {
-        if ctx.actor_op_level < OP_LEVEL_ADMIN {
+        if !has_admin_perm(ctx) {
             set_reply(mut ctx, "Permission denied: op level 2 required for /cc reload.")
-            return xb_api.HOT_RET_ALLOW
+            ctx.cancel_event = true
+            return xb_api.HOT_RET_CANCEL
         }
         if args.len() > 1u64 {
             set_reply(mut ctx, "Usage: /cc reload")
@@ -173,9 +218,11 @@ priv fn handle_command(mut ctx: xb_api.HotPluginContext) -> i32 {
     }
 
     if is_target_player {
-        if ctx.actor_op_level < OP_LEVEL_ADMIN {
+        let can_others = has_admin_perm(ctx) || has_host_perm(ctx, PERM_CHANGE_OTHERS, false)
+        if !can_others {
             set_reply(mut ctx, "Permission denied: op level 2 required to change another player's chat color.")
-            return xb_api.HOT_RET_ALLOW
+            ctx.cancel_event = true
+            return xb_api.HOT_RET_CANCEL
         }
         let target_args = args.slice(1u64, args.len())
         match parse_color_spec(target_args.view_of()) {
@@ -190,7 +237,22 @@ priv fn handle_command(mut ctx: xb_api.HotPluginContext) -> i32 {
         return xb_api.HOT_RET_ALLOW
     }
     match parse_color_spec(args.view_of()) {
-        .Ok(spec) => apply_color_change(mut ctx, ctx.actor_name, spec, true),
+        .Ok(spec) => {
+            // D5-NONOP-CHAT-01 / xb_chatcolor.02: deny hex codes & rainbow without permission before any write.
+            if spec is .Style { code, .. } {
+                if code.starts_with("&#") && !has_hex_perm(ctx) {
+                    set_reply(mut ctx, "§cYou don't have permission to use hex codes.")
+                    ctx.cancel_event = true
+                    return xb_api.HOT_RET_CANCEL
+                }
+                if is_rainbow_code(code) && !has_rainbow_perm(ctx) {
+                    set_reply(mut ctx, "§cNo permission for rainbow.")
+                    ctx.cancel_event = true
+                    return xb_api.HOT_RET_CANCEL
+                }
+            }
+            apply_color_change(mut ctx, ctx.actor_name, spec, true)
+        },
         .Err(msg) => set_reply(mut ctx, msg),
     }
     xb_api.HOT_RET_ALLOW
@@ -259,15 +321,21 @@ pub fn handle_event(mut ctx: xb_api.HotPluginContext) -> i32 {
 
     if ctx.event_kind == xb_api.HOT_EVENT_LOAD
         || ctx.event_kind == xb_api.HOT_EVENT_RELOAD
-        || ctx.event_kind == xb_api.HOT_EVENT_UNLOAD
     {
+        ctx.register_command_schema(COMMAND_SCHEMA_JSON)
+        hydrate_saved_colors(mut ctx)
+        return xb_api.HOT_RET_ALLOW
+    }
+
+    if ctx.event_kind == xb_api.HOT_EVENT_UNLOAD {
         return xb_api.HOT_RET_ALLOW
     }
 
     if ctx.event_kind == xb_api.HOT_EVENT_PLAYER_JOIN {
         if !ctx.actor_name.is_empty() {
             let key = kv_key_for_player(ctx.actor_name)
-            if ctx.kv.lookup(key) is .Some(saved_code) && !saved_code.is_empty() {
+            if lookup_saved_color(ctx, key) is .Some(saved_code) && !saved_code.is_empty() {
+                ctx.kv.insert(xb_api.own_str(key), xb_api.own_str(saved_code))
                 ctx.emit_set_chat_color(ctx.actor_name, saved_code)
             }
         }
@@ -275,9 +343,9 @@ pub fn handle_event(mut ctx: xb_api.HotPluginContext) -> i32 {
     }
 
     if ctx.event_kind == xb_api.HOT_EVENT_CHAT_FORMAT {
-        if !ctx.actor_name.is_empty() {
+        if !ctx.actor_name.is_empty() && !should_bypass_color(ctx.text_arg) {
             let key = kv_key_for_player(ctx.actor_name)
-            if ctx.kv.lookup(key) is .Some(saved_code) && is_rainbow_code(saved_code) {
+            if lookup_saved_color(ctx, key) is .Some(saved_code) && is_rainbow_code(saved_code) {
                 if !is_already_formatted_chat(ctx) {
                     let colored = apply_rainbow(ctx.text_arg, rainbow_modifiers(saved_code))
                     let formatted = "${ctx.meta_prefix}${ctx.actor_name}${ctx.meta_suffix}: $colored"

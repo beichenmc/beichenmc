@@ -1,0 +1,1517 @@
+/// Clean-room local moderation and punishment store (`punishments.json`).
+/// Pure-Blood persistence with O(1) active ban/mute checks, duration parsing,
+/// automatic expiry, and staff-only notification formatting.
+namespace xb_proxy_addons
+
+pub const MAX_PUNISHMENTS_BYTES: u64 = 4_194_304
+pub const MAX_PUNISHMENT_RECORDS: u64 = 50_000
+pub const MAX_CORRECTIONS: u64 = 50_000
+pub const MAX_DURATION_MS: i64 = 3_153_600_000_000
+
+pub struct ReasonCorrection {
+    pub record_id: u64
+    pub old_reason: str
+    pub new_reason: str
+    pub actor: str
+    pub edited_ms: i64
+}
+
+pub struct PunishmentRecord {
+    pub id: u64
+    pub kind: str
+    pub target: str
+    pub target_key: str
+    pub ip: str
+    pub actor: str
+    pub reason: str
+    pub created_ms: i64
+    pub expires_ms: i64
+    pub active: bool
+    pub revoked_by: str
+    pub revoked_ms: i64
+}
+
+pub fn PunishmentRecord.clone_rec(r: PunishmentRecord) -> PunishmentRecord {
+    PunishmentRecord {
+        id: r.id,
+        kind: r.kind.clone(),
+        target: r.target.clone(),
+        target_key: r.target_key.clone(),
+        ip: r.ip.clone(),
+        actor: r.actor.clone(),
+        reason: r.reason.clone(),
+        created_ms: r.created_ms,
+        expires_ms: r.expires_ms,
+        active: r.active,
+        revoked_by: r.revoked_by.clone(),
+        revoked_ms: r.revoked_ms,
+    }
+}
+
+pub struct ModerationStore {
+    pub enabled: bool
+    pub next_id: u64
+    pub records: Vec<PunishmentRecord>
+    priv active_bans: Map<str, u64>
+    priv active_ip_bans: Map<str, u64>
+    priv active_cidr_bans: Vec<u64>
+    priv active_mutes: Map<str, u64>
+    priv corrections: Vec<ReasonCorrection>
+    pub dirty: bool
+}
+
+pub fn ModerationStore.new(enabled: bool) -> ModerationStore {
+    ModerationStore {
+        enabled: enabled,
+        next_id: 1u64,
+        records: [],
+        active_bans: Map.new(),
+        active_ip_bans: Map.new(),
+        active_cidr_bans: [],
+        active_mutes: Map.new(),
+        corrections: [],
+        dirty: false,
+    }
+}
+
+pub fn strip_command_namespace(name: str) -> str {
+    let s = name.trim()
+    let no_slash = if s.starts_with("/") { s[1..s.len()].trim().clone() } else { s.clone() }
+    let lowered = std.text.ascii_lower_str(no_slash)
+    let last_colon = 0u64
+    let saw_colon = false
+    for i in 0..lowered.len() {
+        if lowered.byte(i) == ':' {
+            last_colon = i
+            saw_colon = true
+        }
+    }
+    if saw_colon && last_colon + 1u64 < lowered.len() {
+        lowered[last_colon + 1u64..lowered.len()].clone()
+    } else {
+        lowered
+    }
+}
+
+pub fn canonical_command_name(name: str) -> str {
+    let n = strip_command_namespace(name)
+    if n == "lobby" {
+        "hub"
+    } else if n == "glist" {
+        "list"
+    } else if n == "end" || n == "shutdown" {
+        "stop"
+    } else if n == "pardon" || n == "unipban" {
+        "unban"
+    } else if n == "banip" {
+        "ipban"
+    } else if n == "baninfo" {
+        "check"
+    } else if n == "change-reason" {
+        "changereason"
+    } else if n == "viaversion" || n == "vvbukkit" {
+        "viaver"
+    } else {
+        n
+    }
+}
+
+pub fn is_mod_command(name: str) -> bool {
+    let n = canonical_command_name(name)
+    n == "tempban"
+        || n == "ban"
+        || n == "ipban"
+        || n == "tempipban"
+        || n == "unban"
+        || n == "tempmute"
+        || n == "mute"
+        || n == "unmute"
+        || n == "warn"
+        || n == "tempwarn"
+        || n == "unwarn"
+        || n == "kick"
+        || n == "check"
+        || n == "history"
+        || n == "warns"
+        || n == "banlist"
+        || n == "changereason"
+        || n == "note"
+        || n == "notes"
+        || n == "delnote"
+        || n == "alts"
+}
+
+pub fn default_mute_commands() -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(27u64)
+    out.push("me")
+    out.push("say")
+    out.push("action")
+    out.push("eaction")
+    out.push("describe")
+    out.push("edescribe")
+    out.push("eme")
+    out.push("w")
+    out.push("m")
+    out.push("pm")
+    out.push("whisper")
+    out.push("ewhisper")
+    out.push("emsg")
+    out.push("msg")
+    out.push("etell")
+    out.push("tell")
+    out.push("er")
+    out.push("r")
+    out.push("reply")
+    out.push("ereply")
+    out.push("ac")
+    out.push("eac")
+    out.push("amsg")
+    out.push("eamsg")
+    out.push("helpop")
+    out.push("ehelpop")
+    out.push("p msg")
+    out
+}
+
+priv fn split_cmd_words(s: str) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(4u64)
+    let i = 0u64
+    let n = s.len()
+    while i < n {
+        while i < n && (s.byte(i) == ' ' || s.byte(i) == '\t') {
+            i += 1u64
+        }
+        let start = i
+        while i < n && s.byte(i) != ' ' && s.byte(i) != '\t' {
+            i += 1u64
+        }
+        if i > start {
+            out.push(s[start..i].clone())
+        }
+    }
+    out
+}
+
+/// Checks whether a command line is blocked while muted, stripping namespace
+/// prefixes (e.g. `/minecraft:me`, `/essentials:msg`) and supporting two-word
+/// entries such as `"p msg"`.
+pub fn is_command_blocked_when_muted(cmd_line: str, mute_commands: Vec<str>) -> bool {
+    let s = cmd_line.trim()
+    let no_slash = if s.starts_with("/") { s[1..s.len()].trim().clone() } else { s.clone() }
+    let lowered = std.text.ascii_lower_str(no_slash)
+    let words = split_cmd_words(lowered)
+    if words.len() == 0u64 {
+        return false
+    }
+    let root = strip_command_namespace(words[0u64])
+    let second = if words.len() > 1u64 { words[1u64].clone() } else { "" }
+    for i in 0..mute_commands.len() {
+        let entry_raw = mute_commands[i].trim()
+        let entry_no_slash = if entry_raw.starts_with("/") { entry_raw[1..entry_raw.len()].trim().clone() } else { entry_raw.clone() }
+        let entry = std.text.ascii_lower_str(entry_no_slash)
+        let bwords = split_cmd_words(entry)
+        if bwords.len() >= 2u64 {
+            if root == bwords[0u64] && second == bwords[1u64] {
+                return true
+            }
+        } else if bwords.len() == 1u64 && root == bwords[0u64] {
+            return true
+        }
+    }
+    false
+}
+
+pub fn notify_perm_for(kind: str) -> str {
+    let k = canonical_command_name(kind)
+    "ab.notify.$k"
+}
+
+pub fn looks_like_ip(s: str) -> bool {
+    parse_ip_addr(s) is .Some(_)
+}
+
+pub fn looks_like_ip_or_cidr(s: str) -> bool {
+    canonical_ip_or_cidr(s).len() > 0u64
+}
+
+priv fn is_temp_kind(kind: str) -> bool {
+    let k = std.text.ascii_lower_str(kind.trim())
+    k == "tempban" || k == "tempipban" || k == "tempmute" || k == "tempwarn"
+}
+
+priv fn duration_unit_ms(unit: str) -> i64 {
+    if unit == "s" || unit == "sec" || unit == "secs" {
+        1_000i64
+    } else if unit == "m" || unit == "min" || unit == "mins" {
+        60_000i64
+    } else if unit == "h" || unit == "hr" || unit == "hrs" || unit == "hour" || unit == "hours" {
+        3_600_000i64
+    } else if unit == "d" || unit == "day" || unit == "days" {
+        86_400_000i64
+    } else if unit == "w" || unit == "wk" || unit == "week" || unit == "weeks" {
+        604_800_000i64
+    } else if unit == "mo" || unit == "mon" || unit == "month" || unit == "months" {
+        2_592_000_000i64
+    } else if unit == "y" || unit == "yr" || unit == "year" || unit == "years" {
+        31_536_000_000i64
+    } else {
+        0i64
+    }
+}
+
+/// Parses durations such as `30s`, `10m`, `2h`, `7d`, `1w`, `1mo`, `1y`, or compound `1d12h30m`.
+/// Returns milliseconds (> 0), or `.None` on invalid input, zero, or overflow.
+pub fn parse_duration_ms(raw: str) -> Option<i64> {
+    let s = std.text.ascii_lower_str(raw.trim())
+    if s.is_empty() {
+        return .None
+    }
+    let n = s.len()
+    let i = 0u64
+    let total = 0i64
+    let saw_part = false
+    while i < n {
+        let num_start = i
+        while i < n {
+            let b = s.byte(i)
+            if b >= '0' && b <= '9' {
+                i += 1u64
+            } else {
+                break
+            }
+        }
+        if i == num_start || i >= n {
+            return .None
+        }
+        let num = try {
+            std.num.parse_i64(s[num_start..i])?
+        } catch {
+            std.Malformed { .. } => return .None,
+            std.Overflow { .. } => return .None,
+        }
+        if num <= 0i64 {
+            return .None
+        }
+        let unit_start = i
+        while i < n {
+            let b = s.byte(i)
+            if b >= 'a' && b <= 'z' {
+                i += 1u64
+            } else {
+                break
+            }
+        }
+        if i == unit_start {
+            return .None
+        }
+        let mult = duration_unit_ms(s[unit_start..i])
+        if mult <= 0i64 {
+            return .None
+        }
+        if num > MAX_DURATION_MS / mult {
+            return .None
+        }
+        let part = num * mult
+        if total > MAX_DURATION_MS - part {
+            return .None
+        }
+        total += part
+        saw_part = true
+    }
+    if !saw_part || total <= 0i64 {
+        return .None
+    }
+    .Some(total)
+}
+
+priv fn saturating_add_i64(a: i64, b: i64) -> i64 {
+    let max_i64 = 9_223_372_036_854_775_807i64
+    let min_i64 = -9_223_372_036_854_775_807i64 - 1i64
+    if b > 0i64 && a > max_i64 - b {
+        max_i64
+    } else if b < 0i64 && a < min_i64 - b {
+        min_i64
+    } else {
+        a + b
+    }
+}
+
+/// Formats a duration in milliseconds. `0` formats as `"permanent"`.
+pub fn format_duration_ms(ms: i64) -> str {
+    if ms <= 0i64 {
+        return "permanent"
+    }
+    let max_before_round = 9_223_372_036_854_774_808i64
+    let secs = if ms > max_before_round {
+        ms / 1_000i64
+    } else {
+        (ms + 999i64) / 1_000i64
+    }
+    let weeks = secs / 604_800i64
+    let rem = secs % 604_800i64
+    let days = rem / 86_400i64
+    rem = rem % 86_400i64
+    let hours = rem / 3_600i64
+    rem = rem % 3_600i64
+    let mins = rem / 60i64
+    let s = rem % 60i64
+    let out = ""
+    if weeks > 0i64 {
+        out.push("${weeks}w")
+    }
+    if days > 0i64 {
+        if out.len() > 0u64 { out.push(" ") }
+        out.push("${days}d")
+    }
+    if hours > 0i64 {
+        if out.len() > 0u64 { out.push(" ") }
+        out.push("${hours}h")
+    }
+    if mins > 0i64 {
+        if out.len() > 0u64 { out.push(" ") }
+        out.push("${mins}m")
+    }
+    if s > 0i64 || out.len() == 0u64 {
+        if out.len() > 0u64 { out.push(" ") }
+        out.push("${s}s")
+    }
+    out
+}
+
+pub fn format_remaining_ms(expires_ms: i64, now_ms: i64) -> str {
+    if expires_ms <= 0i64 {
+        return "permanent"
+    }
+    let rem = expires_ms - now_ms
+    if rem <= 0i64 {
+        return "expired"
+    }
+    format_duration_ms(rem)
+}
+
+priv fn format_remaining_for_record(rec: PunishmentRecord, now_ms: i64) -> str {
+    if rec.expires_ms == -1i64 {
+        return "permanent"
+    }
+    if rec.expires_ms <= 0i64 {
+        return if is_temp_kind(rec.kind) { "expired" } else { "permanent" }
+    }
+    if now_ms >= rec.expires_ms {
+        return "expired"
+    }
+    format_duration_ms(rec.expires_ms - now_ms)
+}
+
+pub fn format_staff_notify(kind: str, actor: str, target: str, duration_ms: i64, reason: str) -> str {
+    let k = canonical_command_name(kind)
+    if k == "tempban" {
+        let dur = format_duration_ms(duration_ms)
+        "[Mod] $actor tempbanned $target for $dur: $reason"
+    } else if k == "ban" {
+        "[Mod] $actor banned $target: $reason"
+    } else if k == "ipban" {
+        "[Mod] $actor IP-banned $target: $reason"
+    } else if k == "tempipban" {
+        let dur = format_duration_ms(duration_ms)
+        "[Mod] $actor temp-IP-banned $target for $dur: $reason"
+    } else if k == "unban" {
+        "[Mod] $actor unbanned $target."
+    } else if k == "tempmute" {
+        let dur = format_duration_ms(duration_ms)
+        "[Mod] $actor tempmuted $target for $dur: $reason"
+    } else if k == "mute" {
+        "[Mod] $actor muted $target: $reason"
+    } else if k == "unmute" {
+        "[Mod] $actor unmuted $target."
+    } else if k == "warn" {
+        "[Mod] $actor warned $target: $reason"
+    } else if k == "tempwarn" {
+        let dur = format_duration_ms(duration_ms)
+        "[Mod] $actor tempwarned $target for $dur: $reason"
+    } else if k == "kick" {
+        "[Mod] $actor kicked $target: $reason"
+    } else {
+        "[Mod] $actor ran /$k on $target."
+    }
+}
+
+pub fn format_ban_disconnect(rec: PunishmentRecord, now_ms: i64) -> str {
+    let rem = format_remaining_for_record(rec, now_ms)
+    if rec.kind == "ipban" || rec.kind == "tempipban" {
+        "Your IP address is banned from this proxy. Reason: ${rec.reason} (Duration: $rem)"
+    } else if rec.expires_ms > 0i64 || is_temp_kind(rec.kind) {
+        "You are temporarily banned from this proxy. Reason: ${rec.reason} (Remaining: $rem)"
+    } else {
+        "You are permanently banned from this proxy. Reason: ${rec.reason}"
+    }
+}
+
+pub fn format_mute_notice(rec: PunishmentRecord, now_ms: i64) -> str {
+    if rec.expires_ms > 0i64 || is_temp_kind(rec.kind) {
+        let rem = format_remaining_for_record(rec, now_ms)
+        "You are muted for $rem. Reason: ${rec.reason}"
+    } else {
+        "You are permanently muted. Reason: ${rec.reason}"
+    }
+}
+
+priv fn push_json_escaped(mut out: std.bytes.Bytes, s: str) {
+    let i = 0u64
+    let n = s.len()
+    while i < n {
+        let b = s.byte(i)
+        if b == '"' {
+            out.push_str("\\\"")
+            i += 1
+        } else if b == '\\' {
+            out.push_str("\\\\")
+            i += 1
+        } else if b == '\n' {
+            out.push_str("\\n")
+            i += 1
+        } else if b == '\r' {
+            out.push_str("\\r")
+            i += 1
+        } else if b == '\t' {
+            out.push_str("\\t")
+            i += 1
+        } else if b < 0x20u8 {
+            out.push_byte(' ')
+            i += 1
+        } else if b < 128u8 {
+            out.push_byte(b)
+            i += 1
+        } else {
+            let d = std.text.decode_char(s, i)
+            out.push_str(s[i..i + d.len])
+            i += d.len
+        }
+    }
+}
+
+priv fn push_json_kv_str(mut out: std.bytes.Bytes, key: str, val: str, comma: bool) {
+    if comma {
+        out.push_byte(',')
+    }
+    out.push_byte('"')
+    out.push_str(key)
+    out.push_str("\":\"")
+    push_json_escaped(mut out, val)
+    out.push_byte('"')
+}
+
+priv fn push_json_kv_u64(mut out: std.bytes.Bytes, key: str, val: u64, comma: bool) {
+    if comma {
+        out.push_byte(',')
+    }
+    out.push_byte('"')
+    out.push_str(key)
+    out.push_str("\":")
+    out.push_u64(val)
+}
+
+priv fn push_json_kv_i64(mut out: std.bytes.Bytes, key: str, val: i64, comma: bool) {
+    if comma {
+        out.push_byte(',')
+    }
+    out.push_byte('"')
+    out.push_str(key)
+    out.push_str("\":")
+    out.push_i64(val)
+}
+
+priv fn push_json_kv_bool(mut out: std.bytes.Bytes, key: str, val: bool, comma: bool) {
+    if comma {
+        out.push_byte(',')
+    }
+    out.push_byte('"')
+    out.push_str(key)
+    out.push_str("\":")
+    out.push_str(if val { "true" } else { "false" })
+}
+
+priv fn norm_key(s: str) -> str {
+    std.text.ascii_lower_str(s.trim())
+}
+
+priv fn clean_actor_name(actor: str) -> str {
+    let a = actor.trim()
+    if a.is_empty() {
+        "Console"
+    } else {
+        a.clone()
+    }
+}
+
+priv fn is_ban_kind(kind: str) -> bool {
+    kind == "ban" || kind == "tempban" || kind == "ipban" || kind == "tempipban"
+}
+
+priv fn is_ipban_kind(kind: str) -> bool {
+    kind == "ipban" || kind == "tempipban"
+}
+
+priv fn is_mute_kind(kind: str) -> bool {
+    kind == "mute" || kind == "tempmute"
+}
+
+priv fn is_warn_kind(kind: str) -> bool {
+    kind == "warn" || kind == "tempwarn"
+}
+
+priv fn corrections_len(s: ModerationStore) -> u64 {
+    s.corrections.len()
+}
+
+priv fn record_correction(mut s: ModerationStore, record_id: u64, old_reason: str, new_reason: str, actor: str, edited_ms: i64) {
+    s.corrections.push(ReasonCorrection {
+        record_id: record_id,
+        old_reason: old_reason.clone(),
+        new_reason: new_reason.clone(),
+        actor: actor.clone(),
+        edited_ms: edited_ms,
+    })
+}
+
+priv fn format_edit_suffix(s: ModerationStore, record_id: u64) -> str {
+    let count = 0u64
+    let last_actor = ""
+    let last_old = ""
+    let i = s.corrections.len()
+    while i > 0u64 {
+        i -= 1u64
+        if s.corrections[i].record_id == record_id {
+            if count == 0u64 {
+                last_actor = s.corrections[i].actor.clone()
+                last_old = s.corrections[i].old_reason.clone()
+            }
+            count += 1u64
+        }
+    }
+    if count == 0u64 {
+        ""
+    } else if count == 1u64 {
+        " [edited by $last_actor, prev: $last_old]"
+    } else {
+        " [edited x$count by $last_actor, prev: $last_old]"
+    }
+}
+
+priv fn format_note_edit_tag(s: ModerationStore, record_id: u64) -> str {
+    let count = 0u64
+    let last_actor = ""
+    let i = s.corrections.len()
+    while i > 0u64 {
+        i -= 1u64
+        if s.corrections[i].record_id == record_id {
+            if count == 0u64 {
+                last_actor = s.corrections[i].actor.clone()
+            }
+            count += 1u64
+        }
+    }
+    if count == 0u64 {
+        ""
+    } else if count == 1u64 {
+        " [edited by $last_actor]"
+    } else {
+        " [edited x$count by $last_actor]"
+    }
+}
+
+priv fn norm_ip_or_cidr(s: str) -> str {
+    let c = canonical_ip_or_cidr(s)
+    if c.len() > 0u64 {
+        c
+    } else {
+        s.trim().clone()
+    }
+}
+
+priv fn remove_cidr_idx(mut s: ModerationStore, target_idx: u64) {
+    let kept: Vec<u64> = Vec.with_capacity(s.active_cidr_bans.len())
+    for i in 0..s.active_cidr_bans.len() {
+        if s.active_cidr_bans[i] != target_idx {
+            kept.push(s.active_cidr_bans[i])
+        }
+    }
+    s.active_cidr_bans = move kept
+}
+
+priv fn detach_ban_indexes(mut s: ModerationStore, idx: u64) {
+    if idx >= s.records.len() {
+        return
+    }
+    let rec_key = s.records[idx].target_key.clone()
+    let rec_ip = norm_ip_or_cidr(s.records[idx].ip)
+    if rec_key.len() > 0u64 {
+        if s.active_bans.lookup(rec_key.clone()) is .Some(b_idx) {
+            if b_idx == idx {
+                let _ = s.active_bans.remove(rec_key)
+            }
+        }
+    }
+    if rec_ip.len() > 0u64 {
+        if rec_ip.contains("/") {
+            remove_cidr_idx(mut s, idx)
+        } else if s.active_ip_bans.lookup(rec_ip.clone()) is .Some(ip_idx) {
+            if ip_idx == idx {
+                let _ = s.active_ip_bans.remove(rec_ip)
+            }
+        }
+    }
+}
+
+priv fn detach_record_indexes(mut s: ModerationStore, idx: u64) {
+    if idx >= s.records.len() {
+        return
+    }
+    let kind = s.records[idx].kind.clone()
+    if is_ban_kind(kind) {
+        detach_ban_indexes(mut s, idx)
+    } else if is_mute_kind(kind) {
+        let rec_key = s.records[idx].target_key.clone()
+        if rec_key.len() > 0u64 {
+            if s.active_mutes.lookup(rec_key.clone()) is .Some(m_idx) {
+                if m_idx == idx {
+                    let _ = s.active_mutes.remove(rec_key)
+                }
+            }
+        }
+    }
+}
+
+priv fn index_record(mut s: ModerationStore, idx: u64) {
+    let r = s.records[idx]
+    if !r.active {
+        return
+    }
+    if r.kind == "ban" || r.kind == "tempban" {
+        if r.target_key.len() > 0u64 {
+            s.active_bans.insert(r.target_key.clone(), idx)
+        }
+    } else if r.kind == "ipban" || r.kind == "tempipban" {
+        let cip = canonical_ip_or_cidr(r.ip)
+        if cip.len() > 0u64 {
+            if cip.contains("/") {
+                s.active_cidr_bans.push(idx)
+            } else {
+                s.active_ip_bans.insert(cip, idx)
+            }
+        }
+        if r.target_key.len() > 0u64 && !looks_like_ip_or_cidr(r.target_key) {
+            s.active_bans.insert(r.target_key.clone(), idx)
+        }
+    } else if r.kind == "mute" || r.kind == "tempmute" {
+        if r.target_key.len() > 0u64 {
+            s.active_mutes.insert(r.target_key.clone(), idx)
+        }
+    }
+}
+
+priv fn rebuild_indexes(mut s: ModerationStore) {
+    s.active_bans = Map.new()
+    s.active_ip_bans = Map.new()
+    s.active_cidr_bans = []
+    s.active_mutes = Map.new()
+    for i in 0..s.records.len() {
+        index_record(mut s, i)
+    }
+}
+
+priv fn deactivate_existing_ban(mut s: ModerationStore, target_key: str, ip: str, actor: str, now_ms: i64) {
+    let clean_actor = clean_actor_name(actor)
+    if target_key.len() > 0u64 {
+        if s.active_bans.lookup(target_key.clone()) is .Some(idx) {
+            if idx < s.records.len() {
+                let was_live = s.records[idx].active && !record_expired(s.records[idx], now_ms)
+                detach_ban_indexes(mut s, idx)
+                s.records[idx].active = false
+                if was_live {
+                    s.records[idx].revoked_by = clean_actor.clone()
+                    s.records[idx].revoked_ms = now_ms
+                }
+            } else {
+                let _ = s.active_bans.remove(target_key.clone())
+            }
+        }
+    }
+    let cip = canonical_ip_or_cidr(ip)
+    if cip.len() > 0u64 {
+        if cip.contains("/") {
+            let match_idxs: Vec<u64> = Vec.with_capacity(0u64)
+            for i in 0..s.active_cidr_bans.len() {
+                let idx = s.active_cidr_bans[i]
+                if idx < s.records.len() && canonical_ip_or_cidr(s.records[idx].ip) == cip {
+                    match_idxs.push(idx)
+                }
+            }
+            for i in 0..match_idxs.len() {
+                let idx = match_idxs[i]
+                let was_live = s.records[idx].active && !record_expired(s.records[idx], now_ms)
+                detach_ban_indexes(mut s, idx)
+                s.records[idx].active = false
+                if was_live {
+                    s.records[idx].revoked_by = clean_actor.clone()
+                    s.records[idx].revoked_ms = now_ms
+                }
+            }
+        } else if s.active_ip_bans.lookup(cip.clone()) is .Some(idx) {
+            if idx < s.records.len() {
+                let was_live = s.records[idx].active && !record_expired(s.records[idx], now_ms)
+                detach_ban_indexes(mut s, idx)
+                s.records[idx].active = false
+                if was_live {
+                    s.records[idx].revoked_by = clean_actor.clone()
+                    s.records[idx].revoked_ms = now_ms
+                }
+            } else {
+                let _ = s.active_ip_bans.remove(cip.clone())
+            }
+        }
+    }
+    let i = 0u64
+    while i < s.records.len() {
+        if s.records[i].active {
+            let r_kind = s.records[i].kind.clone()
+            let r_key = s.records[i].target_key.clone()
+            let r_ip = s.records[i].ip.clone()
+            let key_hit = target_key.len() > 0u64 && !looks_like_ip_or_cidr(target_key) && is_ban_kind(r_kind) && r_key == target_key
+            let ip_hit = cip.len() > 0u64 && is_ipban_kind(r_kind) && canonical_ip_or_cidr(r_ip) == cip
+            if key_hit || ip_hit {
+                let was_live = !record_expired(s.records[i], now_ms)
+                detach_ban_indexes(mut s, i)
+                s.records[i].active = false
+                if was_live {
+                    s.records[i].revoked_by = clean_actor.clone()
+                    s.records[i].revoked_ms = now_ms
+                }
+            }
+        }
+        i += 1u64
+    }
+}
+
+priv fn deactivate_existing_mute(mut s: ModerationStore, target_key: str, actor: str, now_ms: i64) {
+    let clean_actor = clean_actor_name(actor)
+    if target_key.len() > 0u64 {
+        if s.active_mutes.remove(target_key.clone()) is .Some(idx) {
+            if idx < s.records.len() {
+                let was_live = s.records[idx].active && !record_expired(s.records[idx], now_ms)
+                s.records[idx].active = false
+                if was_live {
+                    s.records[idx].revoked_by = clean_actor.clone()
+                    s.records[idx].revoked_ms = now_ms
+                }
+            }
+        }
+        let i = 0u64
+        while i < s.records.len() {
+            if s.records[i].active && is_mute_kind(s.records[i].kind) && s.records[i].target_key == target_key {
+                let was_live = !record_expired(s.records[i], now_ms)
+                s.records[i].active = false
+                if was_live {
+                    s.records[i].revoked_by = clean_actor.clone()
+                    s.records[i].revoked_ms = now_ms
+                }
+            }
+            i += 1u64
+        }
+    }
+}
+
+priv fn record_expired(r: PunishmentRecord, now_ms: i64) -> bool {
+    if r.kind == "note" {
+        return false
+    }
+    if r.expires_ms == -1i64 {
+        return false
+    }
+    if r.expires_ms <= 0i64 {
+        return is_temp_kind(r.kind)
+    }
+    now_ms >= r.expires_ms
+}
+
+priv struct NewRecord {
+    kind: str
+    target: str
+    ip: str
+    actor: str
+    reason: str
+    created_ms: i64
+    expires_ms: i64
+    active: bool
+}
+
+priv fn append_record(mut s: ModerationStore, spec: NewRecord) -> PunishmentRecord {
+    let clean_target = spec.target.trim().clone()
+    let clean_ip = if spec.ip.trim().len() > 0u64 { norm_ip_or_cidr(spec.ip) } else { "" }
+    let clean_reason = if spec.reason.trim().is_empty() { "No reason specified." } else { spec.reason.trim().clone() }
+    let rec = PunishmentRecord {
+        id: s.next_id,
+        kind: spec.kind.clone(),
+        target: clean_target.clone(),
+        target_key: norm_key(clean_target),
+        ip: clean_ip,
+        actor: spec.actor.trim().clone(),
+        reason: clean_reason,
+        created_ms: spec.created_ms,
+        expires_ms: spec.expires_ms,
+        active: spec.active,
+        revoked_by: "",
+        revoked_ms: 0i64,
+    }
+    s.next_id += 1u64
+    let idx = s.records.len()
+    s.records.push(PunishmentRecord.clone_rec(rec))
+    if spec.active {
+        index_record(mut s, idx)
+    }
+    s.dirty = true
+    rec
+}
+
+priv fn append_kind_record(
+    mut s: ModerationStore,
+    kind: str,
+    target: str,
+    ip: str,
+    actor: str,
+    reason: str,
+    created_ms: i64,
+    expires_ms: i64,
+    active: bool,
+) -> PunishmentRecord {
+    append_record(mut s, NewRecord {
+        kind: kind.clone(),
+        target: target.clone(),
+        ip: ip.clone(),
+        actor: actor.clone(),
+        reason: reason.clone(),
+        created_ms: created_ms,
+        expires_ms: expires_ms,
+        active: active,
+    })
+}
+
+pub fn ModerationStore.ban(mut s: ModerationStore, target: str, ip: str, now_ms: i64, actor: str, reason: str) -> PunishmentRecord {
+    let tkey = norm_key(target)
+    deactivate_existing_ban(mut s, tkey, "", actor, now_ms)
+    append_record(mut s, NewRecord { kind: "ban", target: target.clone(), ip: ip.clone(), actor: actor.clone(), reason: reason.clone(), created_ms: now_ms, expires_ms: 0i64, active: true })
+}
+
+pub fn ModerationStore.tempban(mut s: ModerationStore, target: str, ip: str, actor: str, duration_ms: i64, reason: str, now_ms: i64) -> PunishmentRecord {
+    let tkey = norm_key(target)
+    deactivate_existing_ban(mut s, tkey, "", actor, now_ms)
+    let dur = if duration_ms > 0i64 { std.num.min(duration_ms, MAX_DURATION_MS) } else { 60_000i64 }
+    let exp = saturating_add_i64(now_ms, dur)
+    append_record(mut s, NewRecord { kind: "tempban", target: target.clone(), ip: ip.clone(), actor: actor.clone(), reason: reason.clone(), created_ms: now_ms, expires_ms: exp, active: true })
+}
+
+pub fn ModerationStore.ipban(mut s: ModerationStore, target: str, ip: str, now_ms: i64, actor: str, reason: str) -> PunishmentRecord {
+    let effective_ip = if ip.trim().len() > 0u64 {
+        norm_ip_or_cidr(ip)
+    } else if looks_like_ip_or_cidr(target) {
+        norm_ip_or_cidr(target)
+    } else {
+        ""
+    }
+    let tkey = norm_key(target)
+    deactivate_existing_ban(mut s, if looks_like_ip_or_cidr(target) { "" } else { tkey }, effective_ip, actor, now_ms)
+    append_record(mut s, NewRecord { kind: "ipban", target: target.clone(), ip: effective_ip, actor: actor.clone(), reason: reason.clone(), created_ms: now_ms, expires_ms: 0i64, active: true })
+}
+
+pub fn ModerationStore.tempipban(mut s: ModerationStore, target: str, ip: str, actor: str, duration_ms: i64, reason: str, now_ms: i64) -> PunishmentRecord {
+    let effective_ip = if ip.trim().len() > 0u64 {
+        norm_ip_or_cidr(ip)
+    } else if looks_like_ip_or_cidr(target) {
+        norm_ip_or_cidr(target)
+    } else {
+        ""
+    }
+    let tkey = norm_key(target)
+    deactivate_existing_ban(mut s, if looks_like_ip_or_cidr(target) { "" } else { tkey }, effective_ip, actor, now_ms)
+    let dur = if duration_ms > 0i64 { std.num.min(duration_ms, MAX_DURATION_MS) } else { 60_000i64 }
+    let exp = saturating_add_i64(now_ms, dur)
+    append_record(mut s, NewRecord { kind: "tempipban", target: target.clone(), ip: effective_ip, actor: actor.clone(), reason: reason.clone(), created_ms: now_ms, expires_ms: exp, active: true })
+}
+
+pub fn ModerationStore.unban(mut s: ModerationStore, target_or_ip: str, actor: str, now_ms: i64) -> bool {
+    let tkey = norm_key(target_or_ip)
+    let ip_key = canonical_ip_or_cidr(target_or_ip)
+    let clean_actor = clean_actor_name(actor)
+    let removed = false
+    let cleaned = false
+    if tkey.len() > 0u64 && !looks_like_ip_or_cidr(tkey) {
+        if s.active_bans.lookup(tkey.clone()) is .Some(idx) {
+            if idx < s.records.len() {
+                let was_live = s.records[idx].active && !record_expired(s.records[idx], now_ms)
+                detach_ban_indexes(mut s, idx)
+                s.records[idx].active = false
+                if was_live {
+                    s.records[idx].revoked_by = clean_actor.clone()
+                    s.records[idx].revoked_ms = now_ms
+                    removed = true
+                }
+                cleaned = true
+            } else {
+                let _ = s.active_bans.remove(tkey.clone())
+            }
+        }
+    }
+    if ip_key.len() > 0u64 {
+        if s.active_ip_bans.lookup(ip_key.clone()) is .Some(idx) {
+            if idx < s.records.len() {
+                let was_live = s.records[idx].active && !record_expired(s.records[idx], now_ms)
+                detach_ban_indexes(mut s, idx)
+                s.records[idx].active = false
+                if was_live {
+                    s.records[idx].revoked_by = clean_actor.clone()
+                    s.records[idx].revoked_ms = now_ms
+                    removed = true
+                }
+                cleaned = true
+            } else {
+                let _ = s.active_ip_bans.remove(ip_key.clone())
+            }
+        }
+        let cidr_hits: Vec<u64> = Vec.with_capacity(0u64)
+        for i in 0..s.active_cidr_bans.len() {
+            let idx = s.active_cidr_bans[i]
+            if idx < s.records.len() && canonical_ip_or_cidr(s.records[idx].ip) == ip_key {
+                cidr_hits.push(idx)
+            }
+        }
+        for i in 0..cidr_hits.len() {
+            let idx = cidr_hits[i]
+            let was_live = s.records[idx].active && !record_expired(s.records[idx], now_ms)
+            detach_ban_indexes(mut s, idx)
+            s.records[idx].active = false
+            if was_live {
+                s.records[idx].revoked_by = clean_actor.clone()
+                s.records[idx].revoked_ms = now_ms
+                removed = true
+            }
+            cleaned = true
+        }
+    }
+    let i = 0u64
+    while i < s.records.len() {
+        if s.records[i].active {
+            let r_kind = s.records[i].kind.clone()
+            let r_key = s.records[i].target_key.clone()
+            let r_ip = s.records[i].ip.clone()
+            let hit = if ip_key.len() > 0u64 {
+                is_ipban_kind(r_kind) && canonical_ip_or_cidr(r_ip) == ip_key
+            } else if tkey.len() > 0u64 && !looks_like_ip_or_cidr(tkey) {
+                is_ban_kind(r_kind) && r_key == tkey
+            } else {
+                false
+            }
+            if hit {
+                let was_live = !record_expired(s.records[i], now_ms)
+                detach_ban_indexes(mut s, i)
+                s.records[i].active = false
+                if was_live {
+                    s.records[i].revoked_by = clean_actor.clone()
+                    s.records[i].revoked_ms = now_ms
+                    removed = true
+                }
+                cleaned = true
+            }
+        }
+        i += 1u64
+    }
+    if cleaned {
+        s.dirty = true
+    }
+    removed
+}
+
+pub fn ModerationStore.mute(mut s: ModerationStore, target: str, actor: str, reason: str, now_ms: i64) -> PunishmentRecord {
+    let tkey = norm_key(target)
+    deactivate_existing_mute(mut s, tkey, actor, now_ms)
+    append_record(mut s, NewRecord { kind: "mute", target: target.clone(), ip: "", actor: actor.clone(), reason: reason.clone(), created_ms: now_ms, expires_ms: 0i64, active: true })
+}
+
+pub fn ModerationStore.tempmute(mut s: ModerationStore, target: str, actor: str, duration_ms: i64, reason: str, now_ms: i64) -> PunishmentRecord {
+    let tkey = norm_key(target)
+    deactivate_existing_mute(mut s, tkey, actor, now_ms)
+    let dur = if duration_ms > 0i64 { std.num.min(duration_ms, MAX_DURATION_MS) } else { 60_000i64 }
+    let exp = saturating_add_i64(now_ms, dur)
+    append_record(mut s, NewRecord { kind: "tempmute", target: target.clone(), ip: "", actor: actor.clone(), reason: reason.clone(), created_ms: now_ms, expires_ms: exp, active: true })
+}
+
+pub fn ModerationStore.unmute(mut s: ModerationStore, target: str, actor: str, now_ms: i64) -> bool {
+    let tkey = norm_key(target)
+    let clean_actor = clean_actor_name(actor)
+    let removed = false
+    let cleaned = false
+    if tkey.len() > 0u64 {
+        if s.active_mutes.remove(tkey.clone()) is .Some(idx) {
+            if idx < s.records.len() {
+                let was_live = s.records[idx].active && !record_expired(s.records[idx], now_ms)
+                s.records[idx].active = false
+                cleaned = true
+                if was_live {
+                    s.records[idx].revoked_by = clean_actor.clone()
+                    s.records[idx].revoked_ms = now_ms
+                    removed = true
+                }
+            }
+        }
+        let i = 0u64
+        while i < s.records.len() {
+            if s.records[i].active && is_mute_kind(s.records[i].kind) && s.records[i].target_key == tkey {
+                let was_live = !record_expired(s.records[i], now_ms)
+                s.records[i].active = false
+                cleaned = true
+                if was_live {
+                    s.records[i].revoked_by = clean_actor.clone()
+                    s.records[i].revoked_ms = now_ms
+                    removed = true
+                }
+            }
+            i += 1u64
+        }
+    }
+    if cleaned {
+        s.dirty = true
+    }
+    removed
+}
+
+pub fn ModerationStore.warn(mut s: ModerationStore, target: str, actor: str, reason: str, now_ms: i64) -> PunishmentRecord {
+    append_record(mut s, NewRecord { kind: "warn", target: target.clone(), ip: "", actor: actor.clone(), reason: reason.clone(), created_ms: now_ms, expires_ms: 0i64, active: true })
+}
+
+pub fn ModerationStore.kick(mut s: ModerationStore, target: str, actor: str, reason: str, now_ms: i64) -> PunishmentRecord {
+    append_record(mut s, NewRecord { kind: "kick", target: target.clone(), ip: "", actor: actor.clone(), reason: reason.clone(), created_ms: now_ms, expires_ms: 0i64, active: false })
+}
+
+/// Checks whether `username` or `ip` (canonicalized IPv4/IPv6 + IPv4-mapped + CIDR)
+/// has an active (non-expired) ban. Automatically deactivates expired entries across
+/// all indexes.
+pub fn ModerationStore.check_ban(mut s: ModerationStore, username: str, ip: str, now_ms: i64) -> Option<PunishmentRecord> {
+    if !s.enabled {
+        return .None
+    }
+    let tkey = norm_key(username)
+    if tkey.len() > 0u64 {
+        if s.active_bans.lookup(tkey.clone()) is .Some(idx) {
+            if idx < s.records.len() {
+                if record_expired(s.records[idx], now_ms) {
+                    s.records[idx].active = false
+                    detach_ban_indexes(mut s, idx)
+                    let _ = s.active_bans.remove(tkey.clone())
+                    s.dirty = true
+                } else if s.records[idx].active {
+                    return .Some(PunishmentRecord.clone_rec(s.records[idx]))
+                } else {
+                    detach_ban_indexes(mut s, idx)
+                    let _ = s.active_bans.remove(tkey.clone())
+                }
+            } else {
+                let _ = s.active_bans.remove(tkey.clone())
+            }
+        }
+    }
+    let clean_ip = canonical_ip_or_cidr(ip)
+    if clean_ip.len() > 0u64 {
+        if s.active_ip_bans.lookup(clean_ip.clone()) is .Some(idx) {
+            if idx < s.records.len() {
+                if record_expired(s.records[idx], now_ms) {
+                    s.records[idx].active = false
+                    detach_ban_indexes(mut s, idx)
+                    let _ = s.active_ip_bans.remove(clean_ip.clone())
+                    s.dirty = true
+                } else if s.records[idx].active {
+                    return .Some(PunishmentRecord.clone_rec(s.records[idx]))
+                } else {
+                    detach_ban_indexes(mut s, idx)
+                    let _ = s.active_ip_bans.remove(clean_ip.clone())
+                }
+            } else {
+                let _ = s.active_ip_bans.remove(clean_ip.clone())
+            }
+        }
+        let expired_cidrs: Vec<u64> = Vec.with_capacity(0u64)
+        let hit: Option<PunishmentRecord> = .None
+        for i in 0..s.active_cidr_bans.len() {
+            let idx = s.active_cidr_bans[i]
+            if idx < s.records.len() {
+                if record_expired(s.records[idx], now_ms) {
+                    s.records[idx].active = false
+                    expired_cidrs.push(idx)
+                    s.dirty = true
+                } else if s.records[idx].active && ip_matches_cidr_or_exact(clean_ip, s.records[idx].ip) {
+                    hit = .Some(PunishmentRecord.clone_rec(s.records[idx]))
+                    break
+                } else if !s.records[idx].active {
+                    expired_cidrs.push(idx)
+                }
+            } else {
+                expired_cidrs.push(idx)
+            }
+        }
+        for i in 0..expired_cidrs.len() {
+            let bad_idx = expired_cidrs[i]
+            if bad_idx < s.records.len() {
+                detach_ban_indexes(mut s, bad_idx)
+            } else {
+                remove_cidr_idx(mut s, bad_idx)
+            }
+        }
+        if hit is .Some(rec) {
+            return .Some(rec)
+        }
+    }
+    .None
+}
+
+/// Checks whether `username` has an active (non-expired) mute.
+/// O(1) map lookup; automatically deactivates expired entries.
+pub fn ModerationStore.check_mute(mut s: ModerationStore, username: str, now_ms: i64) -> Option<PunishmentRecord> {
+    if !s.enabled {
+        return .None
+    }
+    let tkey = norm_key(username)
+    if tkey.len() == 0u64 {
+        return .None
+    }
+    if s.active_mutes.lookup(tkey.clone()) is .Some(idx) {
+        if idx < s.records.len() {
+            if record_expired(s.records[idx], now_ms) {
+                s.records[idx].active = false
+                let _ = s.active_mutes.remove(tkey)
+                s.dirty = true
+            } else if s.records[idx].active {
+                return .Some(PunishmentRecord.clone_rec(s.records[idx]))
+            } else {
+                let _ = s.active_mutes.remove(tkey)
+            }
+        } else {
+            let _ = s.active_mutes.remove(tkey)
+        }
+    }
+    .None
+}
+
+priv fn record_matches_query(r: PunishmentRecord, tkey: str, ip_query: str) -> bool {
+    if tkey.len() > 0u64 && r.target_key == tkey {
+        return true
+    }
+    if ip_query.len() > 0u64 && r.ip.len() > 0u64 {
+        if canonical_ip_or_cidr(r.ip) == ip_query {
+            return true
+        }
+        if !ip_query.contains("/") && ip_matches_cidr_or_exact(ip_query, r.ip) {
+            return true
+        }
+    }
+    false
+}
+
+pub fn ModerationStore.check_summary(mut s: ModerationStore, target: str, now_ms: i64) -> Vec<str> {
+    let lines: Vec<str> = Vec.with_capacity(4u64)
+    let clean = target.trim()
+    let tkey = norm_key(clean)
+    let ip_arg = canonical_ip_or_cidr(clean)
+    let ban_opt = s.check_ban(clean, ip_arg, now_ms)
+    let mute_opt = s.check_mute(clean, now_ms)
+    let warns = 0u64
+    let notes = 0u64
+    let total = 0u64
+    let i = 0u64
+    while i < s.records.len() {
+        let matched = record_matches_query(s.records[i], tkey, ip_arg)
+        if matched {
+            total += 1u64
+            let r_kind = s.records[i].kind.clone()
+            let r_active = s.records[i].active
+            if is_warn_kind(r_kind) && r_active {
+                if record_expired(s.records[i], now_ms) {
+                    s.records[i].active = false
+                    s.dirty = true
+                } else {
+                    warns += 1u64
+                }
+            } else if r_kind == "note" && r_active {
+                notes += 1u64
+            }
+        }
+        i += 1u64
+    }
+    lines.push("Moderation status for $clean:")
+    match ban_opt {
+        .Some(b) => {
+            let rem = format_remaining_for_record(b, now_ms)
+            lines.push("  Ban: ACTIVE (${b.kind}, $rem) by ${b.actor} - ${b.reason}")
+        },
+        .None => lines.push("  Ban: none"),
+    }
+    match mute_opt {
+        .Some(m) => {
+            let rem = format_remaining_for_record(m, now_ms)
+            lines.push("  Mute: ACTIVE (${m.kind}, $rem) by ${m.actor} - ${m.reason}")
+        },
+        .None => lines.push("  Mute: none"),
+    }
+    if notes > 0u64 {
+        lines.push("  Warnings: $warns | Notes: $notes | Total records: $total")
+    } else {
+        lines.push("  Warnings: $warns | Total records: $total")
+    }
+    lines
+}
+
+pub fn ModerationStore.history_lines(s: ModerationStore, target: str, limit: u64, now_ms: i64) -> Vec<str> {
+    let clean = target.trim()
+    let tkey = norm_key(clean)
+    let ip_arg = canonical_ip_or_cidr(clean)
+    let matches: Vec<u64> = Vec.with_capacity(16u64)
+    for i in 0..s.records.len() {
+        let r = s.records[i]
+        if record_matches_query(r, tkey, ip_arg) {
+            matches.push(i)
+        }
+    }
+    let lines: Vec<str> = Vec.with_capacity(limit + 2u64)
+    if matches.len() == 0u64 {
+        lines.push("No punishment history for $clean.")
+        return lines
+    }
+    let cap = if limit == 0u64 { 10u64 } else { limit }
+    let shown = std.num.min(matches.len(), cap)
+    lines.push("Punishment history for $clean (showing $shown of ${matches.len()}):")
+    let k = 0u64
+    while k < shown {
+        let idx = matches[matches.len() - 1u64 - k]
+        let r = s.records[idx]
+        let status = if r.revoked_by.len() > 0u64 {
+            "revoked"
+        } else if is_temp_kind(r.kind) && record_expired(r, now_ms) {
+            "expired"
+        } else if r.active {
+            "active"
+        } else {
+            "logged"
+        }
+        let dur = if r.expires_ms > 0i64 {
+            if r.expires_ms <= r.created_ms {
+                "0s"
+            } else {
+                format_duration_ms(r.expires_ms - r.created_ms)
+            }
+        } else if is_temp_kind(r.kind) && r.expires_ms != -1i64 {
+            "expired"
+        } else if r.kind == "note" {
+            "-"
+        } else if r.kind == "ban" || r.kind == "ipban" || r.kind == "mute" || r.expires_ms == -1i64 {
+            "permanent"
+        } else {
+            "-"
+        }
+        let rev_note = if r.revoked_by.len() > 0u64 {
+            " [revoked by ${r.revoked_by}]"
+        } else {
+            ""
+        }
+        let edit_note = format_edit_suffix(s, r.id)
+        lines.push("  #${r.id} [${r.kind}/$status] ($dur) by ${r.actor}: ${r.reason}$rev_note$edit_note")
+        k += 1u64
+    }
+    lines
+}
+
+pub fn ModerationStore.to_json(s: ModerationStore) -> str {
+    let out = std.bytes.Bytes.with_capacity(256 + s.records.len() * 192 + s.corrections.len() * 128)
+    out.push_str("{\"version\":1,\"next_id\":")
+    out.push_u64(s.next_id)
+    out.push_str(",\"records\":[")
+    for i in 0..s.records.len() {
+        if i > 0 {
+            out.push_byte(',')
+        }
+        let r = s.records[i]
+        out.push_byte('{')
+        push_json_kv_u64(mut out, "id", r.id, false)
+        push_json_kv_str(mut out, "kind", r.kind, true)
+        push_json_kv_str(mut out, "target", r.target, true)
+        push_json_kv_str(mut out, "target_key", r.target_key, true)
+        push_json_kv_str(mut out, "ip", r.ip, true)
+        push_json_kv_str(mut out, "actor", r.actor, true)
+        push_json_kv_str(mut out, "reason", r.reason, true)
+        push_json_kv_i64(mut out, "created_ms", r.created_ms, true)
+        push_json_kv_i64(mut out, "expires_ms", r.expires_ms, true)
+        push_json_kv_bool(mut out, "active", r.active, true)
+        push_json_kv_str(mut out, "revoked_by", r.revoked_by, true)
+        push_json_kv_i64(mut out, "revoked_ms", r.revoked_ms, true)
+        out.push_byte('}')
+    }
+    out.push_byte(']')
+    if s.corrections.len() > 0u64 {
+        out.push_str(",\"corrections\":[")
+        for i in 0..s.corrections.len() {
+            if i > 0 {
+                out.push_byte(',')
+            }
+            let c = s.corrections[i]
+            out.push_byte('{')
+            push_json_kv_u64(mut out, "record_id", c.record_id, false)
+            push_json_kv_str(mut out, "old_reason", c.old_reason, true)
+            push_json_kv_str(mut out, "new_reason", c.new_reason, true)
+            push_json_kv_str(mut out, "actor", c.actor, true)
+            push_json_kv_i64(mut out, "edited_ms", c.edited_ms, true)
+            out.push_byte('}')
+        }
+        out.push_byte(']')
+    }
+    out.push_byte('}')
+    out.to_str() ?? "{\"version\":1,\"next_id\":1,\"records\":[]}"
+}
+
+pub fn ModerationStore.take_dirty_json(mut s: ModerationStore) -> Option<str> {
+    if !s.dirty {
+        return .None
+    }
+    s.dirty = false
+    .Some(s.to_json())
+}
+
+pub fn ModerationStore.from_json(enabled: bool, text: str) -> ModerationStore {
+    if text.len() == 0u64 || text.len() > MAX_PUNISHMENTS_BYTES {
+        return ModerationStore.new(enabled)
+    }
+    let store = ModerationStore.new(enabled)
+    let p = std.json.Pull.new(std.bytes.of_str(text).view_of())
+    let res: Option<()> = try {
+        p.enter_object()?
+        loop {
+            let key_opt = p.next_field_key()?
+            let .Some(key) = key_opt else { break }
+            let key_str = std.text.from_utf8_slice(key) ?? ""
+            if key_str == "next_id" {
+                let v = p.read_i64()?
+                if v > 0 {
+                    store.next_id = v.to_u64()
+                }
+            } else if key_str == "records" {
+                p.enter_array()?
+                loop {
+                    let elem = p.next_elem_kind()?
+                    if elem is .None {
+                        break
+                    }
+                    p.enter_object()?
+                    let rec = PunishmentRecord {
+                        id: 0u64,
+                        kind: "",
+                        target: "",
+                        target_key: "",
+                        ip: "",
+                        actor: "",
+                        reason: "",
+                        created_ms: 0i64,
+                        expires_ms: 0i64,
+                        active: false,
+                        revoked_by: "",
+                        revoked_ms: 0i64,
+                    }
+                    loop {
+                        let fk_opt = p.next_field_key()?
+                        let .Some(fk) = fk_opt else { break }
+                        let field = std.text.from_utf8_slice(fk) ?? ""
+                        if field == "id" {
+                            let v = p.read_i64()?
+                            if v > 0 { rec.id = v.to_u64() }
+                        } else if field == "kind" {
+                            rec.kind = p.read_str()?
+                        } else if field == "target" {
+                            rec.target = p.read_str()?
+                        } else if field == "target_key" {
+                            rec.target_key = p.read_str()?
+                        } else if field == "ip" {
+                            rec.ip = p.read_str()?
+                        } else if field == "actor" {
+                            rec.actor = p.read_str()?
+                        } else if field == "reason" {
+                            rec.reason = p.read_str()?
+                        } else if field == "created_ms" {
+                            rec.created_ms = p.read_i64()?
+                        } else if field == "expires_ms" {
+                            rec.expires_ms = p.read_i64()?
+                        } else if field == "active" {
+                            rec.active = p.read_bool()?
+                        } else if field == "revoked_by" {
+                            rec.revoked_by = p.read_str()?
+                        } else if field == "revoked_ms" {
+                            rec.revoked_ms = p.read_i64()?
+                        } else {
+                            p.skip_value()?
+                        }
+                    }
+                    if rec.target_key.is_empty() && rec.target.len() > 0 {
+                        rec.target_key = norm_key(rec.target)
+                    }
+                    if rec.id < std.u64.MAX && rec.id >= store.next_id {
+                        store.next_id = rec.id + 1u64
+                    }
+                    if rec.kind.len() > 0 && rec.kind.len() <= 32 && store.records.len() < MAX_PUNISHMENT_RECORDS {
+                        store.records.push(move rec)
+                    }
+                }
+            } else if key_str == "corrections" {
+                p.enter_array()?
+                loop {
+                    let elem = p.next_elem_kind()?
+                    if elem is .None {
+                        break
+                    }
+                    p.enter_object()?
+                    let corr = ReasonCorrection {
+                        record_id: 0u64,
+                        old_reason: "",
+                        new_reason: "",
+                        actor: "",
+                        edited_ms: 0i64,
+                    }
+                    loop {
+                        let fk_opt = p.next_field_key()?
+                        let .Some(fk) = fk_opt else { break }
+                        let field = std.text.from_utf8_slice(fk) ?? ""
+                        if field == "record_id" {
+                            let v = p.read_i64()?
+                            if v > 0i64 { corr.record_id = v.to_u64() }
+                        } else if field == "old_reason" {
+                            corr.old_reason = p.read_str()?
+                        } else if field == "new_reason" {
+                            corr.new_reason = p.read_str()?
+                        } else if field == "actor" {
+                            corr.actor = p.read_str()?
+                        } else if field == "edited_ms" {
+                            corr.edited_ms = p.read_i64()?
+                        } else {
+                            p.skip_value()?
+                        }
+                    }
+                    if corr.record_id > 0u64 && corr.new_reason.len() > 0u64 && store.corrections.len() < MAX_CORRECTIONS {
+                        store.corrections.push(move corr)
+                    }
+                }
+            } else {
+                p.skip_value()?
+            }
+        }
+        .Some(())
+    } catch {
+        std.json.Bad { .. } => .None
+    }
+    if res is .Some(()) {
+        rebuild_indexes(mut store)
+        store
+    } else {
+        ModerationStore.new(enabled)
+    }
+}

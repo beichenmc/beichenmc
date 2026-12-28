@@ -1,0 +1,298 @@
+/// Focused mutation tests for committed gameplay event sources queued via
+/// `queue_plugin_item_pickup`, `queue_plugin_trade_complete`, and
+/// `queue_plugin_mob_death` before plugin drain.
+namespace xb_server
+
+priv struct PcsRecord {
+    actor: u64,
+    kind: u32,
+    world_name: str,
+    entity_id: u64,
+    entity_kind: str,
+    text: str,
+    count: i64,
+    tags: str,
+    x: f64,
+    y: f64,
+    z: f64,
+    removal_cause: str,
+    event_entity: i32,
+}
+
+priv fn pcs_take_committed(mut srv: ServerState) -> Vec<PcsRecord> {
+    let queued = std.mem.replace(mut srv.pending_plugin_events, [])
+    let out: Vec<PcsRecord> = []
+    for i in 0..queued.len() {
+        match queued[i] {
+            .Committed { actor, event } => {
+                out.push(PcsRecord {
+                    actor,
+                    kind: event.kind,
+                    world_name: event.world_name.clone(),
+                    entity_id: event.entity_id,
+                    entity_kind: event.entity_kind.clone(),
+                    text: event.text.clone(),
+                    count: event.count,
+                    tags: event.tags.clone(),
+                    x: event.x,
+                    y: event.y,
+                    z: event.z,
+                    removal_cause: event.removal_cause.clone(),
+                    event_entity: event.event_entity,
+                })
+            },
+            _ => {},
+        }
+    }
+    move out
+}
+
+priv fn pcs_fill_inv(srv: ServerState, mut s: Session) {
+    for si in xb_menu.SLOT_MAIN_START..=xb_menu.SLOT_HOTBAR_END {
+        if new_item_stack_by_name(srv, "minecraft:cobblestone", 64u8) is .Some(cb) {
+            s.inventory.slots[si] = move cb
+        }
+    }
+}
+
+priv fn pcs_trade_click(container_id: i32, state_id: i32) -> xb_proto.ContainerClick {
+    xb_proto.ContainerClick {
+        container_id,
+        state_id,
+        slot_num: 2i16,
+        button_num: 0i8,
+        container_input: 0i32,
+        changed_slots: [],
+        carried_item: .Empty,
+    }
+}
+
+priv fn pcs_run_trade_click(
+    mut srv: ServerState,
+    conn_raw: u64,
+    mode: xb_menu.ClickMode,
+) needs { xb_net.NetTransport } {
+    let .Some(s) = srv.sessions.remove(conn_raw) else { assert false; return }
+    let cc = pcs_trade_click(s.open_container_id, s.inventory.state_id)
+    trading_click(mut srv, mut s, cc, mode, false)
+    srv.sessions.insert(conn_raw, move s)
+}
+
+test "committed_sources: item pickup respects idle guard, partial count, full inv, and item dim" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        srv.stage7.gamerules.do_mob_spawning = false
+        let player = join_offline_player(mut srv, hub, "Picker")
+        let .Some(s) = srv.sessions.remove(player.raw) else { assert false; return }
+        s.x = 0.5
+        s.y = 64.0
+        s.z = 0.5
+        s.vitals.gamemode = .Survival
+        s.vitals.dead = false
+        pcs_fill_inv(srv, mut s)
+        if new_item_stack_by_name(srv, "minecraft:apple", 61u8) is .Some(ap) {
+            s.inventory.slots[xb_menu.SLOT_HOTBAR_START] = move ap
+        }
+        srv.sessions.insert(player.raw, move s)
+
+        // Idle guard: pickup mutates inventory without queueing committed events.
+        let .Some(idle_st) = new_item_stack_by_name(srv, "minecraft:apple", 1u8) else { assert false; return }
+        srv.hot_plugins.observing_commits = false
+        srv.stage8.pending_dim = 1u8
+        let idle_eid = spawn_ground_item(mut srv, 0.5, 64.0, 0.5, 0.0, 0.0, 0.0, move idle_st, 0u16)
+        srv.stage8.pending_dim = 0u8
+        pickup_nearby_items_for_conn_inner(mut srv, player.raw, false)
+        assert pcs_take_committed(mut srv).is_empty()
+
+        // Identical XYZ in another level cannot grant items or progress.
+        assert srv.ground_stacks.contains(idle_eid)
+        srv.stage10.player_dims.insert(player.raw, .Nether)
+        pickup_nearby_items_for_conn_inner(mut srv, player.raw, false)
+        assert !srv.ground_stacks.contains(idle_eid)
+        assert pcs_take_committed(mut srv).is_empty()
+
+        // Partial pickup: slot now holds 62/64 apples, so dropping 10 picks up exactly 2.
+        let .Some(partial_st) = new_item_stack_by_name(srv, "minecraft:apple", 10u8) else { assert false; return }
+        srv.hot_plugins.observing_commits = true
+        srv.stage8.pending_dim = 1u8
+        let drop_eid = spawn_ground_item(mut srv, 0.5, 64.0, 0.5, 0.0, 0.0, 0.0, move partial_st, 0u16)
+        srv.stage8.pending_dim = 0u8
+        pickup_nearby_items_for_conn_inner(mut srv, player.raw, false)
+        let partial = pcs_take_committed(mut srv)
+        assert partial.len() == 1u64
+        assert partial[0].actor == player.raw
+        assert partial[0].kind == xb_api.HOT_EVENT_ITEM_PICKUP
+        assert partial[0].world_name == "minecraft:the_nether"
+        assert partial[0].entity_id == drop_eid.cast_unsigned().to_u64()
+        assert partial[0].text == "minecraft:apple"
+        assert partial[0].count == 2i64
+
+        // Full inventory: remaining stack cannot fit (picked == 0), so nothing is queued.
+        pickup_nearby_items_for_conn_inner(mut srv, player.raw, false)
+        assert pcs_take_committed(mut srv).is_empty()
+
+        shutdown_plugins(mut srv)
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "committed_sources: trade complete respects idle guard, cursor check, payment, and quick-move sum" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        srv.stage7.gamerules.do_mob_spawning = false
+        let player = join_offline_player(mut srv, hub, "Trader")
+        srv.stage10.player_dims.insert(player.raw, .Nether)
+        let v_eid = srv.stage8.mobs.spawn_mob(.Villager, 0.5, 64.0, 0.5)
+        srv.stage8.entity_dims.insert(v_eid.cast_signed(), 1u8)
+        let vd = xb_mobs.VillagerData.new(.Farmer)
+        vd.offers.push(xb_mobs.MerchantOffer.new("minecraft:gold_ingot", 1i32, "minecraft:bread", 2i32, 8u32, 1u32, 0.0f32))
+        srv.stage8.mobs.villagers.insert(v_eid, move vd)
+
+        let ms = xb_menu.MerchantSession.new(v_eid.cast_signed())
+        ms.offer_index = 0i32
+        if new_item_stack_by_name(srv, "minecraft:gold_ingot", 5u8) is .Some(pay) {
+            ms.payment_a = move pay
+        }
+        srv.merchant_sessions.insert(player.raw, move ms)
+
+        let .Some(s0) = srv.sessions.remove(player.raw) else { assert false; return }
+        s0.open_container_id = 1
+        s0.open_container_kind = OPEN_CONT_TRADING
+        pcs_fill_inv(srv, mut s0)
+        if new_item_stack_by_name(srv, "minecraft:bread", 61u8) is .Some(br) {
+            s0.inventory.slots[xb_menu.SLOT_MAIN_START] = move br
+        }
+        if new_item_stack_by_name(srv, "minecraft:cobblestone", 1u8) is .Some(blk) {
+            s0.inventory.cursor = move blk
+        }
+        srv.sessions.insert(player.raw, move s0)
+
+        // Blocked cursor: no payment taken and no committed event queued.
+        srv.hot_plugins.observing_commits = true
+        pcs_run_trade_click(mut srv, player.raw, .Pickup)
+        assert pcs_take_committed(mut srv).is_empty()
+        assert match srv.merchant_sessions.get_view(player.raw) {
+            .Some(m) => m.payment_a.count == 5u8,
+            .None => false,
+        }
+
+        // Idle guard: paid pickup succeeds without queueing committed events.
+        if srv.sessions.remove(player.raw) is .Some(s1) {
+            s1.inventory.cursor = xb_menu.ItemStack.empty()
+            srv.sessions.insert(player.raw, move s1)
+        }
+        srv.hot_plugins.observing_commits = false
+        pcs_run_trade_click(mut srv, player.raw, .Pickup)
+        assert pcs_take_committed(mut srv).is_empty()
+        assert match srv.merchant_sessions.get_view(player.raw) {
+            .Some(m) => m.payment_a.count == 4u8,
+            .None => false,
+        }
+
+        // Paid cursor pickup queues exact merchant, dim, item, and count.
+        if srv.sessions.remove(player.raw) is .Some(s2) {
+            s2.inventory.cursor = xb_menu.ItemStack.empty()
+            srv.sessions.insert(player.raw, move s2)
+        }
+        srv.hot_plugins.observing_commits = true
+        pcs_run_trade_click(mut srv, player.raw, .Pickup)
+        let single = pcs_take_committed(mut srv)
+        assert single.len() == 1u64
+        assert single[0].actor == player.raw
+        assert single[0].kind == xb_api.HOT_EVENT_TRADE_COMPLETE
+        assert single[0].world_name == "minecraft:the_nether"
+        assert single[0].entity_id == v_eid.to_u64()
+        assert single[0].entity_kind == "minecraft:villager"
+        assert single[0].text == "minecraft:bread"
+        assert single[0].count == 2i64
+
+        // Quick-move executes remaining 3 trades (3 left in payment_a), overflowing to ground,
+        // and queues one summed event for 6 bread.
+        pcs_run_trade_click(mut srv, player.raw, .QuickMove)
+        let summed = pcs_take_committed(mut srv)
+        assert summed.len() == 1u64
+        assert summed[0].kind == xb_api.HOT_EVENT_TRADE_COMPLETE
+        assert summed[0].count == 6i64
+        assert summed[0].world_name == "minecraft:the_nether"
+        assert summed[0].entity_kind == "minecraft:villager"
+        assert !srv.ground_stacks.is_empty()
+        assert match srv.merchant_sessions.get_view(player.raw) {
+            .Some(m) => xb_menu.is_empty(m.payment_a),
+            .None => false,
+        }
+
+        shutdown_plugins(mut srv)
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "committed_sources: mob death queues before no-viewers return, uses mob dim, skips vehicles" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        srv.stage7.gamerules.do_mob_spawning = false
+        let attacker = join_offline_player(mut srv, hub, "Hunter")
+        let attacker_eid = dk_eid_of(srv, attacker.raw)
+        let cow = srv.stage8.mobs.spawn_mob(.Cow, 1.5, 64.0, -2.5)
+        srv.stage8.entity_dims.insert(cow.cast_signed(), 1u8)
+        let tags: Set<str> = Set.new()
+        let _ = tags.insert("target_tag")
+        srv.stage7.entity_tags.insert(cow.cast_signed(), move tags)
+
+        // Credit via real mob hurt while attacker is in Overworld (dim 0).
+        let _ = hurt_mob(mut srv, cow, MobHit {
+            amount: 1.0f32, kind: .PlayerAttack, attacker: attacker_eid, direct: attacker_eid, from_x: 0.5, from_z: 0.5,
+        })
+        assert mob_kill_credit(srv, cow) is .Some(cc) && cc == attacker.raw
+
+        // Remove all viewers so play_conns is empty.
+        remove_session(mut srv, attacker.raw)
+        assert srv.play_conns.is_empty()
+
+        // Idle guard: queues nothing.
+        srv.hot_plugins.observing_commits = false
+        s8_broadcast_mob_death(mut srv, cow, .Cow, 1.5, 64.0, -2.5)
+        assert pcs_take_committed(mut srv).is_empty()
+
+        // Observing with zero viewers: still queues with mob dim (not attacker dim) and kill credit,
+        // followed by the matching ENTITY_REMOVED("death") receipt.
+        srv.hot_plugins.observing_commits = true
+        s8_broadcast_mob_death(mut srv, cow, .Cow, 1.5, 64.0, -2.5)
+        let events = pcs_take_committed(mut srv)
+        assert events.len() == 2u64
+        assert events[0].actor == attacker.raw
+        assert events[0].kind == xb_api.HOT_EVENT_MOB_DEATH
+        assert events[0].world_name == "minecraft:the_nether"
+        assert events[0].entity_id == cow.to_u64()
+        assert events[0].entity_kind == "minecraft:cow"
+        assert events[0].tags == "target_tag"
+        assert events[0].x == 1.5 && events[0].y == 64.0 && events[0].z == -2.5
+        assert events[1].actor == 0u64
+        assert events[1].kind == xb_api.HOT_EVENT_ENTITY_REMOVED
+        assert events[1].world_name == "minecraft:the_nether"
+        assert events[1].entity_id == cow.to_u64()
+        assert events[1].event_entity == cow.cast_signed()
+        assert events[1].entity_kind == "minecraft:cow"
+        assert events[1].removal_cause == "death"
+        assert events[1].tags == "target_tag"
+        assert events[1].x == 1.5 && events[1].y == 64.0 && events[1].z == -2.5
+
+        // Vehicles are excluded.
+        let boat = srv.stage8.mobs.spawn_mob(.Boat, 0.0, 64.0, 0.0)
+        s8_broadcast_mob_death(mut srv, boat, .Boat, 0.0, 64.0, 0.0)
+        let cart = srv.stage8.mobs.spawn_mob(.Minecart, 0.0, 64.0, 0.0)
+        s8_broadcast_mob_death(mut srv, cart, .Minecart, 0.0, 64.0, 0.0)
+        assert pcs_take_committed(mut srv).is_empty()
+
+        shutdown_plugins(mut srv)
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}

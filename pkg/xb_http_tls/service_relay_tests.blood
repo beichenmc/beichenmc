@@ -1,0 +1,189 @@
+/// Pure offline tests for `ServiceRelay`, exact `(owner, service)` route lookup,
+/// reply bounds and status normalization, invalid/no/closed relay behavior,
+/// 16-outstanding saturation, and FIFO order. Zero network I/O and zero threads.
+namespace xb_http_tls
+
+priv fn svc_test_repeat_byte(ch: u8, n: u64) -> str {
+    let b = std.bytes.Bytes.with_capacity(n)
+    for _ in 0u64..n {
+        b.push_byte(ch)
+    }
+    b.to_str() ?? ""
+}
+
+priv fn svc_test_make_route(owner: str, service: str, host: str, base_path: str) -> ServiceRoute {
+    ServiceRoute {
+        owner: owner.clone(),
+        service: service.clone(),
+        host: host.clone(),
+        base_path: base_path.clone(),
+        header_name: "X-Service-Token",
+        header_value: "token",
+    }
+}
+
+priv fn svc_test_make_job(
+    ticket: u64,
+    owner: str,
+    service: str,
+    method: str,
+    path: str,
+    json_body: str,
+    timeout_ms: u32,
+) -> ServiceJob {
+    ServiceJob {
+        ticket,
+        owner: owner.clone(),
+        service: service.clone(),
+        method: method.clone(),
+        path: path.clone(),
+        json_body: json_body.clone(),
+        timeout_ms,
+    }
+}
+
+priv fn svc_test_default_routes() -> Vec<ServiceRoute> {
+    let routes: Vec<ServiceRoute> = Vec.new()
+    routes.push(svc_test_make_route("owner_a", "svc_a", "alpha.example.test", "/v1"))
+    routes.push(svc_test_make_route("owner_a", "svc_b", "beta.example.test", ""))
+    routes.push(svc_test_make_route("owner_b", "svc_a", "gamma.example.test", "/v2"))
+    routes
+}
+
+test "service route resolution matches exact owner and service and rejects duplicates" {
+    let routes = svc_test_default_routes()
+    let rv = routes.view_of()
+    assert svc_find_unique_route_index(rv, "owner_a", "svc_a") is .Some(i0) && i0 == 0u64
+    assert svc_find_unique_route_index(rv, "owner_a", "svc_b") is .Some(i1) && i1 == 1u64
+    assert svc_find_unique_route_index(rv, "owner_b", "svc_a") is .Some(i2) && i2 == 2u64
+    assert svc_find_unique_route_index(rv, "owner_b", "svc_b").is_none()
+    assert svc_find_unique_route_index(rv, "Owner_A", "svc_a").is_none()
+    assert svc_find_unique_route_index(rv, "owner_a", "svc_").is_none()
+
+    let dup: Vec<ServiceRoute> = Vec.new()
+    dup.push(svc_test_make_route("owner_a", "svc_a", "alpha.example.test", "/v1"))
+    dup.push(svc_test_make_route("owner_a", "svc_a", "other.example.test", "/v2"))
+    assert svc_find_unique_route_index(dup.view_of(), "owner_a", "svc_a").is_none()
+}
+
+test "service reply normalization preserves http errors bounds bodies and binds ticket" {
+    let ok = svc_normalize_reply(11u64, ServiceReply { ticket: 999u64, code: 204i32, body: "" })
+    assert ok.ticket == 11u64 && ok.code == 204i32 && ok.body == ""
+
+    let http_err = svc_normalize_reply(
+        12u64,
+        ServiceReply { ticket: 12u64, code: 422i32, body: "{\"error\":\"bad\"}" },
+    )
+    assert http_err.ticket == 12u64 && http_err.code == 422i32 && http_err.body == "{\"error\":\"bad\"}"
+
+    let neg = svc_normalize_reply(13u64, ServiceReply { ticket: 13u64, code: -5i32, body: "drop" })
+    assert neg.ticket == 13u64 && neg.code == -5i32 && neg.body == ""
+
+    let bad_zero = svc_normalize_reply(14u64, ServiceReply { ticket: 14u64, code: 0i32, body: "drop" })
+    assert bad_zero.ticket == 14u64 && bad_zero.code == SERVICE_ERR_BAD_STATUS && bad_zero.body == ""
+
+    let bad_high = svc_normalize_reply(15u64, ServiceReply { ticket: 15u64, code: 600i32, body: "drop" })
+    assert bad_high.ticket == 15u64 && bad_high.code == SERVICE_ERR_BAD_STATUS && bad_high.body == ""
+
+    let exact_cap = svc_test_repeat_byte(97u8, SERVICE_MAX_RESPONSE_BODY_LEN)
+    let r_exact = svc_normalize_reply(16u64, ServiceReply { ticket: 16u64, code: 200i32, body: move exact_cap })
+    assert r_exact.ticket == 16u64 && r_exact.code == 200i32 && r_exact.body.len() == SERVICE_MAX_RESPONSE_BODY_LEN
+
+    let over_cap = svc_test_repeat_byte(97u8, SERVICE_MAX_RESPONSE_BODY_LEN + 1u64)
+    let r_over = svc_normalize_reply(17u64, ServiceReply { ticket: 17u64, code: 200i32, body: move over_cap })
+    assert r_over.ticket == 17u64 && r_over.code == SERVICE_ERR_RESPONSE_TOO_LARGE && r_over.body == ""
+}
+
+test "service relay rejects no relay and invalid jobs including released handle" {
+    assert !enqueue_service(0u64, svc_test_make_job(1u64, "owner_a", "svc_a", "POST", "/x", "{}", 1000u32))
+    assert poll_service(0u64).is_none()
+
+    let relay = ServiceRelay.new()
+    let key = relay.attach()
+    assert key != 0u64
+    assert poll_service(key).is_none()
+
+    // Empty owner and whitespace/control owner rejected before queueing.
+    assert !enqueue_service(key, svc_test_make_job(2u64, "", "svc_a", "POST", "/x", "{}", 1000u32))
+    assert !enqueue_service(key, svc_test_make_job(3u64, "owner a", "svc_a", "POST", "/x", "{}", 1000u32))
+    assert !enqueue_service(key, svc_test_make_job(4u64, "owner\na", "svc_a", "POST", "/x", "{}", 1000u32))
+    let long_owner = svc_test_repeat_byte(97u8, SERVICE_MAX_OWNER_LEN + 1u64)
+    assert !enqueue_service(key, svc_test_make_job(5u64, long_owner, "svc_a", "POST", "/x", "{}", 1000u32))
+
+    // Invalid request fields rejected via shared service_request_valid check.
+    assert !enqueue_service(key, svc_test_make_job(6u64, "owner_a", "", "POST", "/x", "{}", 1000u32))
+    assert !enqueue_service(key, svc_test_make_job(7u64, "owner_a", "svc_a", "TRACE", "/x", "{}", 1000u32))
+    assert !enqueue_service(key, svc_test_make_job(8u64, "owner_a", "svc_a", "POST", "//evil", "{}", 1000u32))
+    assert !enqueue_service(key, svc_test_make_job(9u64, "owner_a", "svc_a", "POST", "/x", "{}", 0u32))
+
+    relay.close()
+    ServiceRelay.release(move relay, key)
+
+    // Released std.hot key behaves as no relay without panicking.
+    assert !enqueue_service(key, svc_test_make_job(10u64, "owner_a", "svc_a", "POST", "/x", "{}", 1000u32))
+    assert poll_service(key).is_none()
+}
+
+test "service relay enforces 16 outstanding across queue in-flight and unread replies" {
+    let relay = ServiceRelay.new()
+    let key = relay.attach()
+    assert key != 0u64
+
+    for i in 0u64..SERVICE_MAX_OUTSTANDING {
+        assert enqueue_service(key, svc_test_make_job(i, "owner_a", "svc_a", "POST", "/item", "{}", 1000u32))
+    }
+    assert !enqueue_service(key, svc_test_make_job(16u64, "owner_a", "svc_a", "POST", "/item", "{}", 1000u32))
+
+    // Pop one queued job to simulate an in-flight worker call: still 16 outstanding.
+    let inflight = svc_try_recv_job(relay.queues)
+    assert inflight is .Some(j0) && j0.ticket == 0u64
+    assert !enqueue_service(key, svc_test_make_job(16u64, "owner_a", "svc_a", "POST", "/item", "{}", 1000u32))
+
+    // Emit the local misrouted reply without polling: still 16 outstanding.
+    svc_try_send_reply(relay.queues, svc_fail_reply(0u64, SERVICE_ERR_MISROUTED))
+    assert !enqueue_service(key, svc_test_make_job(16u64, "owner_a", "svc_a", "POST", "/item", "{}", 1000u32))
+
+    // Polling that reply releases exactly one outstanding slot.
+    let r0 = poll_service(key)
+    assert r0 is .Some(rep0) && rep0.ticket == 0u64 && rep0.code == SERVICE_ERR_MISROUTED && rep0.body == ""
+    assert enqueue_service(key, svc_test_make_job(16u64, "owner_a", "svc_a", "POST", "/item", "{}", 1000u32))
+    assert !enqueue_service(key, svc_test_make_job(17u64, "owner_a", "svc_a", "POST", "/item", "{}", 1000u32))
+
+    // Remaining queued jobs preserve strict FIFO order (1..=16).
+    for expected in 1u64..17u64 {
+        let qopt = svc_try_recv_job(relay.queues)
+        assert qopt is .Some(qj) && qj.ticket == expected
+    }
+    assert svc_try_recv_job(relay.queues).is_none()
+
+    relay.close()
+    ServiceRelay.release(move relay, key)
+}
+
+test "service relay rejects closed enqueue drains shutdown replies in fifo order and starts once" {
+    let relay = ServiceRelay.new()
+    let key = relay.attach()
+    assert key != 0u64
+
+    assert enqueue_service(key, svc_test_make_job(20u64, "owner_a", "svc_a", "POST", "/a", "{}", 1000u32))
+    assert enqueue_service(key, svc_test_make_job(21u64, "owner_b", "svc_a", "POST", "/b", "{}", 1000u32))
+
+    relay.close()
+    relay.close()
+    assert !enqueue_service(key, svc_test_make_job(22u64, "owner_a", "svc_a", "POST", "/c", "{}", 1000u32))
+
+    // Closed before run(): drains queued jobs as ticket-bound Shutdown replies with zero network I/O.
+    provide { Native } {
+        relay.run(svc_test_default_routes())
+        // Second run call is a safe no-op.
+        relay.run(Vec.new())
+    }
+
+    let r20 = poll_service(key)
+    assert r20 is .Some(rep20) && rep20.ticket == 20u64 && rep20.code == SERVICE_ERR_SHUTDOWN && rep20.body == ""
+    let r21 = poll_service(key)
+    assert r21 is .Some(rep21) && rep21.ticket == 21u64 && rep21.code == SERVICE_ERR_SHUTDOWN && rep21.body == ""
+    assert poll_service(key).is_none()
+
+    ServiceRelay.release(move relay, key)
+}

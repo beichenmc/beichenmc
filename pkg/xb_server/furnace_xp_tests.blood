@@ -1,0 +1,74 @@
+namespace xb_server
+
+test "furnace output tracks the XP orb for the taker before pickup and drains history only once" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let srv = mi_setup_server()
+        srv.recipes = xb_menu.RecipeBook.default_pvp_fallback()
+        let player = join_offline_player(mut srv, hub, "Smelter")
+        let pos = xb_math.BlockPos.new(2, -60, 2)
+        ensure_chunk_loaded(mut srv, pos.chunk_pos())
+        srv.streamer.restore_loaded_keys(player.raw, [pos.chunk_pos().pack_long()])
+        let _ = srv.world.set_block(pos, 4u32)
+        let furnace = xb_block_entities.FurnaceBe.new(.Regular)
+        furnace.output = xb_menu.ItemStack.new(xb_menu.FALLBACK_GOLD_INGOT, 3u8, 64u8)
+        let used = xb_nbt.NbtCompound.new()
+        used.put_int("fallback:raw_gold", 3)
+        used.put_int("removed:recipe", 7)
+        furnace.extra.insert("RecipesUsed", .Compound(move used))
+        srv.stage6.block_entities.insert(pos, .Furnace(move furnace))
+        let cid = 0
+        if srv.sessions.remove(player.raw) is .Some(s) {
+            s.x = 2.5
+            s.y = -60.0
+            s.z = 3.5
+            assert wi_open_workstation(mut srv, mut s, "minecraft:furnace", pos)
+            cid = s.open_container_id
+            srv.sessions.insert(player.raw, move s)
+        }
+        assert cid != 0
+        let _ = drain_s2c(hub, player)
+        let click = xb_proto.ContainerClick {
+            container_id: cid, state_id: -1, slot_num: 2i16, button_num: 1i8,
+            container_input: 0, changed_slots: [], carried_item: .Empty,
+        }
+        handle_container_click_pkt(mut srv, player.raw, click)
+        let frames = drain_s2c(hub, player)
+        assert s5_count_pkt(frames.view_of(), xb_proto.PLAY_CB_ADD_ENTITY) == 1u64
+        assert srv.stage8.xp_orbs.len() == 1u64
+        assert srv.stage8.xp_orbs[0].value == 3
+        assert srv.stage8.xp_orbs[0].y == -60.0
+        assert tr_is_tracked(srv, player.raw, srv.stage8.xp_orbs[0].entity_id)
+        if srv.stage6.block_entities.get_view(pos) is .Some(.Furnace(f)) {
+            assert f.output.count == 1u8
+            assert xb_block_entities.furnace_recipes_used_awards(f, srv.recipes).1.is_empty()
+        } else {
+            assert false
+        }
+        click.button_num = 0i8
+        handle_container_click_pkt(mut srv, player.raw, click)
+        handle_container_click_pkt(mut srv, player.raw, click)
+        assert srv.stage8.xp_orbs.len() == 1u64
+        assert srv.stage8.xp_orbs[0].count == 1
+        if srv.stage7.player_stats.get_view("Smelter") is .Some(stats) {
+            assert stats.values.lookup("crafted:minecraft:gold_ingot") == .Some(3)
+        } else {
+            assert false
+        }
+        if srv.sessions.get_view(player.raw) is .Some(s) {
+            assert s.inventory.cursor.count == 3u8
+            assert s.xp_total == 0
+        } else {
+            assert false
+        }
+        let _ = drain_s2c(hub, player)
+        let _ = srv.world.set_block(pos, 0u32)
+        handle_container_click_pkt(mut srv, player.raw, click)
+        let closed = drain_s2c(hub, player)
+        mi_assert_closed(srv, player.raw, closed.view_of(), cid)
+        assert mi_count_inv_item(srv, player.raw, xb_menu.FALLBACK_GOLD_INGOT) == 3u64
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}

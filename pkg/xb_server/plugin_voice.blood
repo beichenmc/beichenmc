@@ -1,0 +1,297 @@
+/// Simple Voice Chat control-plane and routing-state session bridge.
+///
+/// Enforces owner identity (`xb_voice`), live session UUID matching, and
+/// CH_SECRET template validation before registering a host-side session and
+/// writing the generated 16-byte secret straight into the outbound packet.
+/// Forwards authoritative server position/world/spectator state and validated
+/// mute/disconnect/group/config updates (via `VOICE_CTRL_STATE_IP`) straight
+/// into the UDP transport (`xb_plugins.voice_set_*` / `voice_clear_actor_group`).
+/// Secrets are never stored in plugin IPC, logs, or outbound message rings.
+namespace xb_server
+
+pub const VOICE_OWNER_NAME: str = "xb_voice"
+pub const VOICE_CH_SECRET: str = "voicechat:secret"
+pub const VOICE_SECRET_LEN: u64 = 16u64
+pub const VOICE_UUID_LEN: u64 = 16u64
+
+/// Reserved `PluginAction.VoiceSession` bind tag carrying host-only routing
+/// state updates from `xb_voice` without modifying `hot_abi.blood`.
+pub const VOICE_CTRL_STATE_IP: str = "__xb_voice_state__"
+pub const VOICE_CTRL_STATE_LEN: u64 = 52u64
+pub const VOICE_CTRL_STATE_VERSION: u8 = 1u8
+pub const VOICE_CTRL_FLAG_DISABLED: u8 = 0x01u8
+pub const VOICE_CTRL_FLAG_DISCONNECTED: u8 = 0x02u8
+pub const VOICE_CTRL_FLAG_HAS_GROUP: u8 = 0x04u8
+pub const VOICE_CTRL_FLAG_SPECTATOR_INTERACTION: u8 = 0x08u8
+pub const VOICE_CTRL_FLAG_ALLOW_PINGS: u8 = 0x10u8
+
+/// Decoded 52-byte `XBV1` host state/config/group update frame.
+pub struct VoiceStateCtrl {
+    pub disabled: bool,
+    pub disconnected: bool,
+    pub has_group: bool,
+    pub group_id: xb_plugins.VoiceBytes16,
+    pub group_type: u8,
+    pub max_voice_distance: f64,
+    pub whisper_distance: f64,
+    pub broadcast_range: f64,
+    pub keep_alive_ms: i32,
+    pub spectator_interaction: bool,
+    pub allow_pings: bool,
+}
+
+priv fn voice_read_u32_be(src: [u8], off: u64) -> u32 {
+    let b0 = src[off].to_u32()
+    let b1 = src[off + 1u64].to_u32()
+    let b2 = src[off + 2u64].to_u32()
+    let b3 = src[off + 3u64].to_u32()
+    (b0 << 24) | (b1 << 16) | (b2 << 8) | b3
+}
+
+priv fn voice_read_f64_be(src: [u8], off: u64) -> f64 {
+    let hi = voice_read_u32_be(src, off).to_u64()
+    let lo = voice_read_u32_be(src, off + 4u64).to_u64()
+    std.f64.from_bits((hi << 32) | lo)
+}
+
+/// Strictly decodes a 52-byte `XBV1` routing state update payload.
+pub fn decode_voice_state_ctrl(payload: [u8]) -> Option<VoiceStateCtrl> {
+    if payload.len() != VOICE_CTRL_STATE_LEN {
+        return .None
+    }
+    if payload[0] != 0x58u8 || payload[1] != 0x42u8 || payload[2] != 0x56u8 || payload[3] != 0x31u8 {
+        return .None
+    }
+    if payload[4] != VOICE_CTRL_STATE_VERSION {
+        return .None
+    }
+    let flags = payload[5]
+    if (flags & 0xE0u8) != 0u8 {
+        return .None
+    }
+    let group_type = payload[6]
+    if group_type > xb_plugins.VOICE_GROUP_ISOLATED || payload[7] != 0u8 {
+        return .None
+    }
+    let disabled = (flags & VOICE_CTRL_FLAG_DISABLED) != 0u8
+    let disconnected = (flags & VOICE_CTRL_FLAG_DISCONNECTED) != 0u8
+    let has_group = (flags & VOICE_CTRL_FLAG_HAS_GROUP) != 0u8
+    let spectator_interaction = (flags & VOICE_CTRL_FLAG_SPECTATOR_INTERACTION) != 0u8
+    let allow_pings = (flags & VOICE_CTRL_FLAG_ALLOW_PINGS) != 0u8
+    let .Some(group_id) = xb_plugins.voice_bytes16_from_slice(payload[8u64..24u64]) else {
+        return .None
+    }
+    if !has_group {
+        if group_type != xb_plugins.VOICE_GROUP_NORMAL {
+            return .None
+        }
+        for i in 0u64..VOICE_UUID_LEN {
+            if group_id.data[i] != 0u8 {
+                return .None
+            }
+        }
+    }
+    let max_voice_distance = voice_read_f64_be(payload, 24u64)
+    let whisper_distance = voice_read_f64_be(payload, 32u64)
+    let broadcast_range = voice_read_f64_be(payload, 40u64)
+    let keep_alive_ms = voice_read_u32_be(payload, 48u64).cast_signed()
+    if !std.f64.is_finite(max_voice_distance) || max_voice_distance <= 0.0 {
+        return .None
+    }
+    if !std.f64.is_finite(whisper_distance) || whisper_distance <= 0.0 || !std.f64.is_finite(broadcast_range) {
+        return .None
+    }
+    .Some(VoiceStateCtrl {
+        disabled,
+        disconnected,
+        has_group,
+        group_id,
+        group_type,
+        max_voice_distance,
+        whisper_distance,
+        broadcast_range,
+        keep_alive_ms,
+        spectator_interaction,
+        allow_pings,
+    })
+}
+
+priv fn voice_push_actor_pos(srv: ServerState, actor: u64) needs { xb_plugins.HotLoader } {
+    if actor == 0u64 {
+        return
+    }
+    let .Some(s) = srv.sessions.get_view(actor) else {
+        return
+    }
+    if !std.f64.is_finite(s.x) || !std.f64.is_finite(s.y) || !std.f64.is_finite(s.z) {
+        return
+    }
+    let dim = stage10_player_dim(srv.stage10, actor)
+    let world_raw = native_world_name_in(srv, dim)
+    let world = if world_raw.is_empty() { "dim_${s8_dim_to_u8(dim)}" } else { world_raw }
+    let _ = xb_plugins.voice_set_actor_position(
+        actor,
+        world,
+        s.x,
+        s.y,
+        s.z,
+        s.vitals.gamemode == .Spectator,
+    )
+}
+
+priv fn voice_uuid_matches_session(session_uuid: xb_proto.Uuid, wire_uuid: [u8]) -> bool {
+    if wire_uuid.len() != VOICE_UUID_LEN {
+        return false
+    }
+    let expected = xb_proto.Uuid.to_bytes(session_uuid)
+    for i in 0u64..VOICE_UUID_LEN {
+        if expected[i] != wire_uuid[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn zero_voice_secret_prefix(mut buf: Vec<u8>) {
+    let limit = if buf.len() < VOICE_SECRET_LEN { buf.len() } else { VOICE_SECRET_LEN }
+    for i in 0u64..limit {
+        buf[i] = 0u8
+    }
+}
+
+/// Validates and handles a `PluginAction.VoiceSession` emitted by `owner`.
+/// When `bind_ip == VOICE_CTRL_STATE_IP`, validates and forwards config, mute,
+/// disconnect, and group updates into the UDP transport without sending a secret.
+/// Otherwise registers a session, pushes initial authoritative position, and
+/// sends `voicechat:secret`.
+pub fn voice_session_action(
+    mut srv: ServerState,
+    owner: str,
+    target: u64,
+    uuid: [u8],
+    bind_ip: str,
+    port: i32,
+    payload: [u8],
+) -> bool needs { xb_net.NetTransport, xb_plugins.HotLoader } {
+    if owner != VOICE_OWNER_NAME {
+        return false
+    }
+    if target == 0u64 || !srv.play_conns.contains(target) {
+        return false
+    }
+    if uuid.len() != VOICE_UUID_LEN {
+        return false
+    }
+    let identity_ok = match srv.sessions.get_view(target) {
+        .Some(s) => voice_uuid_matches_session(s.uuid, uuid),
+        .None => false,
+    }
+    if !identity_ok {
+        return false
+    }
+    if bind_ip == VOICE_CTRL_STATE_IP {
+        if port != 0 || !srv.hot_plugins.voice_active_actors.contains(target) {
+            return false
+        }
+        let .Some(ctrl) = decode_voice_state_ctrl(payload) else {
+            return false
+        }
+        let is_spec = match srv.sessions.get_view(target) {
+            .Some(s) => s.vitals.gamemode == .Spectator,
+            .None => false,
+        }
+        let cfg_ok = xb_plugins.voice_set_config(
+            ctrl.max_voice_distance,
+            ctrl.whisper_distance,
+            ctrl.broadcast_range,
+            ctrl.keep_alive_ms,
+            ctrl.spectator_interaction,
+            ctrl.allow_pings,
+        )
+        let st_ok = xb_plugins.voice_set_actor_state(
+            target,
+            ctrl.disabled || ctrl.disconnected,
+            true,
+            true,
+            is_spec,
+        )
+        let grp_ok = if ctrl.has_group {
+            let gid_buf = std.bytes.Bytes.with_capacity(VOICE_UUID_LEN)
+            for i in 0u64..VOICE_UUID_LEN {
+                gid_buf.push_byte(ctrl.group_id.data[i])
+            }
+            xb_plugins.voice_set_actor_group(target, gid_buf.view_of(), ctrl.group_type)
+        } else {
+            xb_plugins.voice_clear_actor_group(target)
+        }
+        return cfg_ok && st_ok && grp_ok
+    }
+    if payload.len() < VOICE_SECRET_LEN {
+        return false
+    }
+    if port <= 0 || port > 65535 || bind_ip.is_empty() || bind_ip.contains("\0") {
+        return false
+    }
+    let .Some(secret) = xb_plugins.voice_register_session(target, uuid, bind_ip, port) else {
+        return false
+    }
+    srv.hot_plugins.voice_active_actors.insert(target)
+    voice_push_actor_pos(srv, target)
+    let filled = xb_api.own_bytes(payload)
+    for i in 0u64..VOICE_SECRET_LEN {
+        filled[i] = secret.data[i]
+    }
+    send_custom_payload_to_target(mut srv, target, VOICE_CH_SECRET, filled.view_of())
+    zero_voice_secret_prefix(mut filled)
+    true
+}
+
+/// Syncs authoritative positions/worlds/spectator flags, prunes stale
+/// disconnected actors, and polls active voice sessions on the server tick.
+pub fn voice_on_tick(mut srv: ServerState) needs { xb_plugins.HotLoader } {
+    if srv.hot_plugins.voice_active_actors.is_empty() {
+        return
+    }
+    let stale: Vec<u64> = []
+    for actor in srv.hot_plugins.voice_active_actors.items_view() {
+        if !srv.play_conns.contains(actor) || !srv.sessions.contains(actor) {
+            stale.push(actor)
+        } else {
+            voice_push_actor_pos(srv, actor)
+        }
+    }
+    for actor in stale {
+        if srv.hot_plugins.voice_active_actors.remove(actor) {
+            xb_plugins.voice_forget_session(actor)
+        }
+    }
+    if srv.hot_plugins.voice_active_actors.is_empty() {
+        return
+    }
+    xb_plugins.voice_poll_sessions()
+}
+
+/// Forgets an actor's voice control session on disconnect.
+pub fn voice_on_player_quit(mut srv: ServerState, actor: u64) needs { xb_plugins.HotLoader } {
+    if srv.hot_plugins.voice_active_actors.remove(actor) {
+        xb_plugins.voice_forget_session(actor)
+    }
+}
+
+/// Clears all voice control sessions when `xb_voice` is reloaded or unloaded.
+pub fn voice_forget_owner(mut srv: ServerState, owner: str) needs { xb_plugins.HotLoader } {
+    if owner != VOICE_OWNER_NAME || srv.hot_plugins.voice_active_actors.is_empty() {
+        return
+    }
+    xb_plugins.voice_shutdown_sessions()
+    srv.hot_plugins.voice_active_actors = Set.new()
+}
+
+/// Shuts down all active voice control sessions on server stop.
+pub fn voice_on_shutdown(mut srv: ServerState) needs { xb_plugins.HotLoader } {
+    if srv.hot_plugins.voice_active_actors.is_empty() {
+        return
+    }
+    xb_plugins.voice_shutdown_sessions()
+    srv.hot_plugins.voice_active_actors = Set.new()
+}

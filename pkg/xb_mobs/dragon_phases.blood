@@ -1,0 +1,1192 @@
+/// Authoritative per-dragon phase simulation: eleven wire phases, per-dragon
+/// timers, path targets and attack effects driven only by explicit parameters.
+namespace xb_mobs
+
+const DP_PHASE_HOLDING: u8 = 0u8
+const DP_PHASE_STRAFE: u8 = 1u8
+const DP_PHASE_APPROACH: u8 = 2u8
+const DP_PHASE_LANDING: u8 = 3u8
+const DP_PHASE_TAKEOFF: u8 = 4u8
+const DP_PHASE_FLAMING: u8 = 5u8
+const DP_PHASE_SCANNING: u8 = 6u8
+const DP_PHASE_ATTACKING: u8 = 7u8
+const DP_PHASE_CHARGING: u8 = 8u8
+const DP_PHASE_DYING: u8 = 9u8
+const DP_PHASE_HOVERING: u8 = 10u8
+
+const DP_DRAGON_EYE_HEIGHT: f64 = 6.8
+const DP_PLAYER_EYE_HEIGHT: f64 = 1.62
+const DP_LOS_MAX_DIST: f64 = 128.0
+
+/// One tick of the dragon phase manager. Advances the lifetime clock once and
+/// runs one phase tick (plus the same-tick dispatch of the new phase when the
+/// first tick changes phase). Returns the final wire phase id.
+pub fn dragon_advance(
+    mut state: DragonState,
+    phase: u8,
+    eid: u32,
+    x: f64,
+    y: f64,
+    z: f64,
+    yaw: f32,
+    world: xb_world_core.WorldMap,
+    players: [PlayerSnapshot],
+    mut rng: xb_loot.LootRandom,
+    mut out: MobTickEvents,
+) -> u8 {
+    let first = if phase <= 10u8 { phase } else { DP_PHASE_HOLDING }
+    state.age += 1u64
+    state.ticks += 1u32
+    let current = dp_tick(
+        mut state,
+        first,
+        eid,
+        x,
+        y,
+        z,
+        yaw,
+        world,
+        players,
+        mut rng,
+        mut out,
+    )
+    if current != first {
+        state.ticks += 1u32
+        current = dp_tick(
+            mut state,
+            current,
+            eid,
+            x,
+            y,
+            z,
+            yaw,
+            world,
+            players,
+            mut rng,
+            mut out,
+        )
+    }
+    current
+}
+
+priv fn dp_tick(
+    mut state: DragonState,
+    phase: u8,
+    eid: u32,
+    x: f64,
+    y: f64,
+    z: f64,
+    yaw: f32,
+    world: xb_world_core.WorldMap,
+    players: [PlayerSnapshot],
+    mut rng: xb_loot.LootRandom,
+    mut out: MobTickEvents,
+) -> u8 {
+    if phase == DP_PHASE_HOLDING {
+        return dp_tick_holding(
+            mut state,
+            eid,
+            x,
+            y,
+            z,
+            yaw,
+            world,
+            players,
+            mut rng,
+            mut out,
+        )
+    }
+    if phase == DP_PHASE_STRAFE {
+        return dp_tick_strafe(
+            mut state,
+            eid,
+            x,
+            y,
+            z,
+            yaw,
+            world,
+            players,
+            mut rng,
+            mut out,
+        )
+    }
+    if phase == DP_PHASE_APPROACH {
+        return dp_tick_approach(
+            mut state,
+            eid,
+            x,
+            y,
+            z,
+            yaw,
+            world,
+            players,
+            mut rng,
+            mut out,
+        )
+    }
+    if phase == DP_PHASE_LANDING {
+        return dp_tick_landing(mut state, eid, x, y, z, yaw, world, mut out)
+    }
+    if phase == DP_PHASE_TAKEOFF {
+        return dp_tick_takeoff(mut state, eid, x, y, z, yaw, world, mut rng, mut out)
+    }
+    if phase == DP_PHASE_FLAMING {
+        return dp_tick_flaming(mut state, eid, x, y, z, yaw, world, mut out)
+    }
+    if phase == DP_PHASE_SCANNING {
+        return dp_tick_scanning(
+            mut state,
+            eid,
+            x,
+            y,
+            z,
+            yaw,
+            world,
+            players,
+            mut out,
+        )
+    }
+    if phase == DP_PHASE_ATTACKING {
+        return dp_tick_attacking(mut state, eid, x, y, z, yaw, world, mut out)
+    }
+    if phase == DP_PHASE_CHARGING {
+        return dp_tick_charging(mut state, eid, x, y, z, yaw, world, mut out)
+    }
+    if phase == DP_PHASE_DYING {
+        return dp_tick_dying(mut state, x, y, z, world)
+    }
+    if phase == DP_PHASE_HOVERING {
+        return dp_tick_hovering(mut state, x, y, z)
+    }
+    DP_PHASE_HOLDING
+}
+
+priv fn dp_set_phase(
+    mut state: DragonState,
+    from_phase: u8,
+    to_phase: u8,
+    eid: u32,
+    x: f64,
+    y: f64,
+    z: f64,
+    yaw: f32,
+    world: xb_world_core.WorldMap,
+    mut out: MobTickEvents,
+) -> u8 {
+    if from_phase == to_phase {
+        return from_phase
+    }
+    if from_phase == DP_PHASE_FLAMING {
+        let (ox, oy, oz) = dragon_attack_breath_origin(x, y, z, yaw, state.yaw_accel, world)
+        out.events.push(.DragonBreath {
+            entity_id: eid,
+            origin: (ox, oy, oz),
+            end: true,
+        })
+    }
+    dragon_begin(mut state, to_phase)
+    out.events.push(.DragonPhaseChanged {
+        entity_id: eid,
+        phase: to_phase,
+    })
+    to_phase
+}
+
+priv fn dp_dist_sq(ax: f64, ay: f64, az: f64, bx: f64, by: f64, bz: f64) -> f64 {
+    let dx = ax - bx
+    let dy = ay - by
+    let dz = az - bz
+    dx * dx + dy * dy + dz * dz
+}
+
+priv fn dp_normalize(x: f64, y: f64, z: f64) -> (f64, f64, f64) {
+    let len = (x * x + y * y + z * z).sqrt()
+    if len < 1.0e-4 {
+        return (0.0, 0.0, 0.0)
+    }
+    (x / len, y / len, z / len)
+}
+
+priv fn dp_alive_crystals(state: DragonState) -> i32 {
+    let count = if state.fight { state.crystal_count } else { 0i32 }
+    if count > 0i32 { count } else { 0i32 }
+}
+
+priv fn dp_egg_y(world: xb_world_core.WorldMap, no_leaves: bool) -> Option<i32> {
+    let .Some(column) = world.get_chunk_view(xb_math.ChunkPos.new(0i32, 0i32)) else {
+        return .None
+    }
+    if no_leaves {
+        return .Some(column.motion_blocking_no_leaves.first_available(0u64, 0u64))
+    }
+    .Some(column.motion_blocking.first_available(0u64, 0u64))
+}
+
+priv fn dp_path_has(state: DragonState) -> bool {
+    !state.path.is_empty()
+}
+
+priv fn dp_path_done(state: DragonState) -> bool {
+    !state.path.is_empty() && state.path_index >= state.path.len()
+}
+
+priv fn dp_store_path_advanced(mut state: DragonState, found: bool) {
+    if found {
+        state.path_index = 1u64
+    } else {
+        state.path.clear()
+        state.path_index = 0u64
+    }
+}
+
+priv fn dp_navigate_next(mut state: DragonState, mut rng: xb_loot.LootRandom) {
+    if state.path_index >= state.path.len() {
+        return
+    }
+    let (nx, ny, nz) = state.path[state.path_index]
+    state.path_index += 1u64
+    let jitter = rng.level.next_float().to_f64() * 20.0
+    state.has_target = true
+    state.tx = nx.to_f64()
+    state.ty = ny.to_f64() + jitter
+    state.tz = nz.to_f64()
+}
+
+priv fn dp_find_player(players: [PlayerSnapshot], target_id: u32) -> Option<PlayerSnapshot> {
+    if target_id == 0u32 {
+        return .None
+    }
+    for i in 0..players.len() {
+        let p = players[i]
+        if p.entity_id == target_id && p.alive {
+            return .Some(p)
+        }
+    }
+    .None
+}
+
+priv fn dp_nearest_player(
+    players: [PlayerSnapshot],
+    ax: f64,
+    ay: f64,
+    az: f64,
+    range_sq: f64,
+    y_limit: f64,
+    line_of_sight: bool,
+    world: xb_world_core.WorldMap,
+) -> Option<PlayerSnapshot> {
+    let best: Option<PlayerSnapshot> = .None
+    let best_d2 = 0.0
+    for i in 0..players.len() {
+        let p = players[i]
+        if !p.alive {
+            continue
+        }
+        if y_limit >= 0.0 && (p.y - ay).abs() > y_limit {
+            continue
+        }
+        let d2 = dp_dist_sq(p.x, p.y, p.z, ax, ay, az)
+        if range_sq >= 0.0 && d2 > range_sq {
+            continue
+        }
+        if line_of_sight && !dp_has_los(world, ax, ay, az, p.x, p.y, p.z) {
+            continue
+        }
+        if best is .None || d2 < best_d2 {
+            best = .Some(p)
+            best_d2 = d2
+        }
+    }
+    best
+}
+
+priv fn dp_has_los(
+    world: xb_world_core.WorldMap,
+    ax: f64,
+    ay: f64,
+    az: f64,
+    bx: f64,
+    by: f64,
+    bz: f64,
+) -> bool {
+    let from_y = ay + DP_DRAGON_EYE_HEIGHT
+    let to_y = by + DP_PLAYER_EYE_HEIGHT
+    let d2 = dp_dist_sq(ax, from_y, az, bx, to_y, bz)
+    if d2 > DP_LOS_MAX_DIST * DP_LOS_MAX_DIST {
+        return false
+    }
+    dp_ray_clear(world, ax, from_y, az, bx, to_y, bz)
+}
+
+priv fn dp_ray_clear(
+    world: xb_world_core.WorldMap,
+    ax: f64,
+    ay: f64,
+    az: f64,
+    bx: f64,
+    by: f64,
+    bz: f64,
+) -> bool {
+    let sx = xb_math.floor_f64(ax)
+    let sy = xb_math.floor_f64(ay)
+    let sz = xb_math.floor_f64(az)
+    let ex = xb_math.floor_f64(bx)
+    let ey = xb_math.floor_f64(by)
+    let ez = xb_math.floor_f64(bz)
+    let dx = bx - ax
+    let dy = by - ay
+    let dz = bz - az
+    let step_x = if dx > 0.0 { 1i32 } else if dx < 0.0 { -1i32 } else { 0i32 }
+    let step_y = if dy > 0.0 { 1i32 } else if dy < 0.0 { -1i32 } else { 0i32 }
+    let step_z = if dz > 0.0 { 1i32 } else if dz < 0.0 { -1i32 } else { 0i32 }
+    let t_max_x = if dx > 0.0 {
+        ((sx + 1i32).to_f64() - ax) / dx
+    } else if dx < 0.0 {
+        (sx.to_f64() - ax) / dx
+    } else {
+        std.f64.INFINITY
+    }
+    let t_max_y = if dy > 0.0 {
+        ((sy + 1i32).to_f64() - ay) / dy
+    } else if dy < 0.0 {
+        (sy.to_f64() - ay) / dy
+    } else {
+        std.f64.INFINITY
+    }
+    let t_max_z = if dz > 0.0 {
+        ((sz + 1i32).to_f64() - az) / dz
+    } else if dz < 0.0 {
+        (sz.to_f64() - az) / dz
+    } else {
+        std.f64.INFINITY
+    }
+    let t_delta_x = if dx != 0.0 { (1.0 / dx).abs() } else { std.f64.INFINITY }
+    let t_delta_y = if dy != 0.0 { (1.0 / dy).abs() } else { std.f64.INFINITY }
+    let t_delta_z = if dz != 0.0 { (1.0 / dz).abs() } else { std.f64.INFINITY }
+    let max_steps = ((ex.to_i64() - sx.to_i64()).abs()
+        + (ey.to_i64() - sy.to_i64()).abs()
+        + (ez.to_i64() - sz.to_i64()).abs()
+        + 4i64).to_u64()
+    let cx = sx
+    let cy = sy
+    let cz = sz
+    let steps = 0u64
+    while steps < max_steps {
+        let pos = xb_math.BlockPos.new(cx, cy, cz)
+        if !world.contains_chunk(pos.chunk_pos()) {
+            return false
+        }
+        if world.get_block(pos) != 0u32 {
+            return false
+        }
+        if cx == ex && cy == ey && cz == ez {
+            return true
+        }
+        if t_max_x < t_max_y {
+            if t_max_x < t_max_z {
+                cx += step_x
+                t_max_x += t_delta_x
+            } else {
+                cz += step_z
+                t_max_z += t_delta_z
+            }
+        } else if t_max_y < t_max_z {
+            cy += step_y
+            t_max_y += t_delta_y
+        } else {
+            cz += step_z
+            t_max_z += t_delta_z
+        }
+        steps += 1u64
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// phase 0: holding pattern
+// ---------------------------------------------------------------------------
+
+priv fn dp_tick_holding(
+    mut state: DragonState,
+    eid: u32,
+    x: f64,
+    y: f64,
+    z: f64,
+    yaw: f32,
+    world: xb_world_core.WorldMap,
+    players: [PlayerSnapshot],
+    mut rng: xb_loot.LootRandom,
+    mut out: MobTickEvents,
+) -> u8 {
+    let dist = if state.has_target {
+        dp_dist_sq(state.tx, state.ty, state.tz, x, y, z)
+    } else {
+        0.0
+    }
+    if dist < 100.0 || dist > 22500.0 {
+        return dp_holding_find_new_target(
+            mut state,
+            eid,
+            x,
+            y,
+            z,
+            yaw,
+            world,
+            players,
+            mut rng,
+            mut out,
+        )
+    }
+    DP_PHASE_HOLDING
+}
+
+priv fn dp_holding_find_new_target(
+    mut state: DragonState,
+    eid: u32,
+    x: f64,
+    y: f64,
+    z: f64,
+    yaw: f32,
+    world: xb_world_core.WorldMap,
+    players: [PlayerSnapshot],
+    mut rng: xb_loot.LootRandom,
+    mut out: MobTickEvents,
+) -> u8 {
+    if dp_path_done(state) {
+        let .Some(egg_y) = dp_egg_y(world, true) else { return DP_PHASE_HOLDING }
+        let crystals = dp_alive_crystals(state)
+        let roll = rng.next_int_bounded(crystals + 3i32)
+        if roll == 0i32 {
+            return dp_set_phase(
+                mut state,
+                DP_PHASE_HOLDING,
+                DP_PHASE_APPROACH,
+                eid,
+                x,
+                y,
+                z,
+                yaw,
+                world,
+                mut out,
+            )
+        }
+        let nearest = dp_nearest_player(
+            players,
+            0.0,
+            egg_y.to_f64(),
+            0.0,
+            -1.0,
+            -1.0,
+            false,
+            world,
+        )
+        if nearest is .Some(p) {
+            let close_d2 = dp_dist_sq(0.5, egg_y.to_f64() + 0.5, 0.5, p.x, p.y, p.z) / 512.0
+            if rng.next_int_bounded(close_d2.to_i32() + 2i32) == 0i32 {
+                let started = dp_set_phase(
+                    mut state,
+                    DP_PHASE_HOLDING,
+                    DP_PHASE_STRAFE,
+                    eid,
+                    x,
+                    y,
+                    z,
+                    yaw,
+                    world,
+                    mut out,
+                )
+                dp_strafe_set_target(mut state, p, x, y, z, world, mut rng)
+                return started
+            }
+            if rng.next_int_bounded(crystals + 2i32) == 0i32 {
+                let started = dp_set_phase(
+                    mut state,
+                    DP_PHASE_HOLDING,
+                    DP_PHASE_STRAFE,
+                    eid,
+                    x,
+                    y,
+                    z,
+                    yaw,
+                    world,
+                    mut out,
+                )
+                dp_strafe_set_target(mut state, p, x, y, z, world, mut rng)
+                return started
+            }
+        }
+    }
+
+    if !dp_path_has(state) || dp_path_done(state) {
+        let current = dragon_closest(mut state, world, x, y, z)
+        let target_index = current
+        let clockwise_prev = state.clockwise
+        let clockwise = clockwise_prev
+        let flip = rng.next_int_bounded(8i32)
+        if flip == 0i32 {
+            clockwise = !clockwise_prev
+            target_index += 6i32
+            state.clockwise = clockwise
+        }
+        if clockwise {
+            target_index += 1i32
+        } else {
+            target_index -= 1i32
+        }
+        let crystals = dp_alive_crystals(state)
+        if state.fight && crystals > 0i32 {
+            target_index %= 12i32
+            if target_index < 0i32 {
+                target_index += 12i32
+            }
+        } else {
+            target_index -= 12i32
+            target_index &= 7i32
+            target_index += 12i32
+        }
+        let found = dragon_path(mut state, world, current, target_index, .None)
+        dp_store_path_advanced(mut state, found)
+    }
+    dp_navigate_next(mut state, mut rng)
+    DP_PHASE_HOLDING
+}
+
+// ---------------------------------------------------------------------------
+// phase 1: strafing a player
+// ---------------------------------------------------------------------------
+
+priv fn dp_strafe_set_target(
+    mut state: DragonState,
+    p: PlayerSnapshot,
+    x: f64,
+    y: f64,
+    z: f64,
+    world: xb_world_core.WorldMap,
+    mut rng: xb_loot.LootRandom,
+) {
+    state.attack_target = p.entity_id
+    let current = dragon_closest(mut state, world, x, y, z)
+    let target_node = dragon_closest(mut state, world, p.x, p.y, p.z)
+    let bx = xb_math.floor_f64(p.x)
+    let bz = xb_math.floor_f64(p.z)
+    let xd = bx.to_f64() - x
+    let zd = bz.to_f64() - z
+    let sd = (xd * xd + zd * zd).sqrt()
+    let offset_raw = 0.4 + sd / 80.0 - 1.0
+    let height_offset = if offset_raw > 10.0 { 10.0 } else { offset_raw }
+    let final_y = xb_math.floor_f64(p.y + height_offset)
+    let found = dragon_path(
+        mut state,
+        world,
+        current,
+        target_node,
+        .Some((bx, final_y, bz)),
+    )
+    dp_store_path_advanced(mut state, found)
+    if found {
+        dp_navigate_next(mut state, mut rng)
+    }
+}
+
+priv fn dp_strafe_find_new_target(
+    mut state: DragonState,
+    x: f64,
+    y: f64,
+    z: f64,
+    world: xb_world_core.WorldMap,
+    mut rng: xb_loot.LootRandom,
+) {
+    if !dp_path_has(state) || dp_path_done(state) {
+        let current = dragon_closest(mut state, world, x, y, z)
+        let target_index = current
+        let clockwise_prev = state.clockwise
+        let clockwise = clockwise_prev
+        let flip = rng.next_int_bounded(8i32)
+        if flip == 0i32 {
+            clockwise = !clockwise_prev
+            target_index += 6i32
+            state.clockwise = clockwise
+        }
+        if clockwise {
+            target_index += 1i32
+        } else {
+            target_index -= 1i32
+        }
+        let crystals = dp_alive_crystals(state)
+        if state.fight && crystals > 0i32 {
+            target_index %= 12i32
+            if target_index < 0i32 {
+                target_index += 12i32
+            }
+        } else {
+            target_index -= 12i32
+            target_index &= 7i32
+            target_index += 12i32
+        }
+        let found = dragon_path(mut state, world, current, target_index, .None)
+        dp_store_path_advanced(mut state, found)
+    }
+    dp_navigate_next(mut state, mut rng)
+}
+
+priv fn dp_tick_strafe(
+    mut state: DragonState,
+    eid: u32,
+    x: f64,
+    y: f64,
+    z: f64,
+    yaw: f32,
+    world: xb_world_core.WorldMap,
+    players: [PlayerSnapshot],
+    mut rng: xb_loot.LootRandom,
+    mut out: MobTickEvents,
+) -> u8 {
+    let target = dp_find_player(players, state.attack_target)
+    let .Some(p) = target else {
+        return dp_set_phase(
+            mut state,
+            DP_PHASE_STRAFE,
+            DP_PHASE_HOLDING,
+            eid,
+            x,
+            y,
+            z,
+            yaw,
+            world,
+            mut out,
+        )
+    }
+
+    if dp_path_done(state) {
+        let xd = p.x - x
+        let zd = p.z - z
+        let dist = (xd * xd + zd * zd).sqrt()
+        let offset_raw = 0.4 + dist / 80.0 - 1.0
+        let height_offset = if offset_raw > 10.0 { 10.0 } else { offset_raw }
+        state.has_target = true
+        state.tx = p.x
+        state.ty = p.y + height_offset
+        state.tz = p.z
+    }
+
+    let dist_to_target = if state.has_target {
+        dp_dist_sq(state.tx, state.ty, state.tz, x, y, z)
+    } else {
+        0.0
+    }
+    if dist_to_target < 100.0 || dist_to_target > 22500.0 {
+        dp_strafe_find_new_target(mut state, x, y, z, world, mut rng)
+    }
+
+    let dist_player = dp_dist_sq(p.x, p.y, p.z, x, y, z)
+    if dist_player < 4096.0 {
+        if dp_has_los(world, x, y, z, p.x, p.y, p.z) {
+            state.fireball_charge += 1i32
+            let charge = state.fireball_charge
+            let (ax, ay, az) = dp_normalize(p.x - x, 0.0, p.z - z)
+            let rot = yaw * 0.017453292f32
+            let dir = dp_normalize(
+                xb_math.sin_f32(rot).to_f64(),
+                0.0,
+                -xb_math.cos_f32(rot).to_f64(),
+            )
+            let dot = xb_math.clamp_f64(dir.0 * ax + dir.1 * ay + dir.2 * az, -1.0, 1.0)
+            let angle = (std.f64.acos(dot) * 57.2957763671875).to_f32() + 0.5f32
+            if charge >= 5i32 && angle >= 0.0f32 && angle < 10.0f32 {
+                let (ox, oy, oz) = dragon_attack_fireball_origin(x, y, z, yaw, state.yaw_accel)
+                out.events.push(.DragonFireball {
+                    attacker_id: eid,
+                    target_id: p.entity_id,
+                    origin: (ox, oy, oz),
+                    target_pos: (p.x, p.y, p.z),
+                })
+                state.fireball_charge = 0i32
+                state.path_index = state.path.len()
+                return dp_set_phase(
+                    mut state,
+                    DP_PHASE_STRAFE,
+                    DP_PHASE_HOLDING,
+                    eid,
+                    x,
+                    y,
+                    z,
+                    yaw,
+                    world,
+                    mut out,
+                )
+            }
+        } else if state.fireball_charge > 0i32 {
+            state.fireball_charge -= 1i32
+        }
+    } else if state.fireball_charge > 0i32 {
+        state.fireball_charge -= 1i32
+    }
+    DP_PHASE_STRAFE
+}
+
+// ---------------------------------------------------------------------------
+// phase 2: landing approach
+// ---------------------------------------------------------------------------
+
+priv fn dp_tick_approach(
+    mut state: DragonState,
+    eid: u32,
+    x: f64,
+    y: f64,
+    z: f64,
+    yaw: f32,
+    world: xb_world_core.WorldMap,
+    players: [PlayerSnapshot],
+    mut rng: xb_loot.LootRandom,
+    mut out: MobTickEvents,
+) -> u8 {
+    let dist = if state.has_target {
+        dp_dist_sq(state.tx, state.ty, state.tz, x, y, z)
+    } else {
+        0.0
+    }
+    if dist < 100.0 || dist > 22500.0 {
+        if !dp_path_has(state) || dp_path_done(state) {
+            let .Some(egg_y) = dp_egg_y(world, true) else { return DP_PHASE_APPROACH }
+            let current = dragon_closest(mut state, world, x, y, z)
+            let nearest = dp_nearest_player(
+                players,
+                0.0,
+                egg_y.to_f64(),
+                0.0,
+                -1.0,
+                -1.0,
+                false,
+                world,
+            )
+            let target_index = if nearest is .Some(p) {
+                let (ax, _ay, az) = dp_normalize(p.x, 0.0, p.z)
+                dragon_closest(mut state, world, -ax * 40.0, 105.0, -az * 40.0)
+            } else {
+                dragon_closest(mut state, world, 40.0, egg_y.to_f64(), 0.0)
+            }
+            let found = dragon_path(
+                mut state,
+                world,
+                current,
+                target_index,
+                .Some((0i32, egg_y, 0i32)),
+            )
+            dp_store_path_advanced(mut state, found)
+        }
+        dp_navigate_next(mut state, mut rng)
+        if dp_path_done(state) {
+            return dp_set_phase(
+                mut state,
+                DP_PHASE_APPROACH,
+                DP_PHASE_LANDING,
+                eid,
+                x,
+                y,
+                z,
+                yaw,
+                world,
+                mut out,
+            )
+        }
+    }
+    DP_PHASE_APPROACH
+}
+
+// ---------------------------------------------------------------------------
+// phase 3: landing
+// ---------------------------------------------------------------------------
+
+priv fn dp_tick_landing(
+    mut state: DragonState,
+    eid: u32,
+    x: f64,
+    y: f64,
+    z: f64,
+    yaw: f32,
+    world: xb_world_core.WorldMap,
+    mut out: MobTickEvents,
+) -> u8 {
+    let tx = state.tx
+    let ty = state.ty
+    let tz = state.tz
+    if !state.has_target {
+        let .Some(egg_y) = dp_egg_y(world, true) else { return DP_PHASE_LANDING }
+        state.has_target = true
+        state.tx = 0.5
+        state.ty = egg_y.to_f64()
+        state.tz = 0.5
+        tx = 0.5
+        ty = egg_y.to_f64()
+        tz = 0.5
+    }
+    if dp_dist_sq(tx, ty, tz, x, y, z) < 1.0 {
+        state.flame_count = 0u32
+        return dp_set_phase(
+            mut state,
+            DP_PHASE_LANDING,
+            DP_PHASE_SCANNING,
+            eid,
+            x,
+            y,
+            z,
+            yaw,
+            world,
+            mut out,
+        )
+    }
+    DP_PHASE_LANDING
+}
+
+// ---------------------------------------------------------------------------
+// phase 4: takeoff
+// ---------------------------------------------------------------------------
+
+priv fn dp_tick_takeoff(
+    mut state: DragonState,
+    eid: u32,
+    x: f64,
+    y: f64,
+    z: f64,
+    yaw: f32,
+    world: xb_world_core.WorldMap,
+    mut rng: xb_loot.LootRandom,
+    mut out: MobTickEvents,
+) -> u8 {
+    let first_tick = state.first_tick
+    let has_path = dp_path_has(state)
+    if !first_tick && has_path {
+        if dp_egg_y(world, true) is .Some(egg_y) {
+            let center_y = egg_y.to_f64() + 0.5
+            if dp_dist_sq(0.5, center_y, 0.5, x, y, z).sqrt() > 10.0 {
+                return dp_set_phase(
+                    mut state,
+                    DP_PHASE_TAKEOFF,
+                    DP_PHASE_HOLDING,
+                    eid,
+                    x,
+                    y,
+                    z,
+                    yaw,
+                    world,
+                    mut out,
+                )
+            }
+        }
+    } else {
+        state.first_tick = false
+        dp_takeoff_find_new_target(mut state, x, y, z, yaw, world, mut rng)
+    }
+    DP_PHASE_TAKEOFF
+}
+
+priv fn dp_takeoff_find_new_target(
+    mut state: DragonState,
+    x: f64,
+    y: f64,
+    z: f64,
+    yaw: f32,
+    world: xb_world_core.WorldMap,
+    mut rng: xb_loot.LootRandom,
+) {
+    let current = dragon_closest(mut state, world, x, y, z)
+    let (vx, _vy, vz) = dragon_attack_view_vector(0.0f32, yaw)
+    let target_index = dragon_closest(mut state, world, -vx * 40.0, 105.0, -vz * 40.0)
+    let crystals = dp_alive_crystals(state)
+    if state.fight && crystals > 0i32 {
+        target_index %= 12i32
+        if target_index < 0i32 {
+            target_index += 12i32
+        }
+    } else {
+        target_index -= 12i32
+        target_index &= 7i32
+        target_index += 12i32
+    }
+    let found = dragon_path(mut state, world, current, target_index, .None)
+    dp_store_path_advanced(mut state, found)
+    state.path_index += 1u64
+    if state.path_index < state.path.len() {
+        let (nx, ny, nz) = state.path[state.path_index]
+        state.path_index += 1u64
+        let jitter = rng.level.next_float().to_f64() * 20.0
+        state.has_target = true
+        state.tx = nx.to_f64()
+        state.ty = ny.to_f64() + jitter
+        state.tz = nz.to_f64()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// phase 5: sitting flaming
+// ---------------------------------------------------------------------------
+
+priv fn dp_tick_flaming(
+    mut state: DragonState,
+    eid: u32,
+    x: f64,
+    y: f64,
+    z: f64,
+    yaw: f32,
+    world: xb_world_core.WorldMap,
+    mut out: MobTickEvents,
+) -> u8 {
+    let ticks = state.ticks
+    if ticks >= 200u32 {
+        if state.flame_count >= 4u32 {
+            return dp_set_phase(
+                mut state,
+                DP_PHASE_FLAMING,
+                DP_PHASE_TAKEOFF,
+                eid,
+                x,
+                y,
+                z,
+                yaw,
+                world,
+                mut out,
+            )
+        }
+        return dp_set_phase(
+            mut state,
+            DP_PHASE_FLAMING,
+            DP_PHASE_SCANNING,
+            eid,
+            x,
+            y,
+            z,
+            yaw,
+            world,
+            mut out,
+        )
+    }
+    if ticks != 10u32 {
+        return DP_PHASE_FLAMING
+    }
+    let (ox, oy, oz) = dragon_attack_breath_origin(x, y, z, yaw, state.yaw_accel, world)
+    out.events.push(.DragonBreath {
+        entity_id: eid,
+        origin: (ox, oy, oz),
+        end: false,
+    })
+    DP_PHASE_FLAMING
+}
+
+// ---------------------------------------------------------------------------
+// phase 6: sitting scanning
+// ---------------------------------------------------------------------------
+
+priv fn dp_tick_scanning(
+    mut state: DragonState,
+    eid: u32,
+    x: f64,
+    y: f64,
+    z: f64,
+    yaw: f32,
+    world: xb_world_core.WorldMap,
+    players: [PlayerSnapshot],
+    mut out: MobTickEvents,
+) -> u8 {
+    let scanning_time = state.ticks
+    let scan = dp_nearest_player(players, x, y, z, 400.0, 10.0, true, world)
+    if scan is .Some(p) {
+        if scanning_time > 25u32 {
+            return dp_set_phase(
+                mut state,
+                DP_PHASE_SCANNING,
+                DP_PHASE_ATTACKING,
+                eid,
+                x,
+                y,
+                z,
+                yaw,
+                world,
+                mut out,
+            )
+        }
+        let (hx, _hy, hz) = dragon_attack_head(x, y, z, yaw, state.yaw_accel, true)
+        let (ax, ay, az) = dp_normalize(p.x - x, 0.0, p.z - z)
+        let rot = yaw * 0.017453292f32
+        let dir = dp_normalize(
+            xb_math.sin_f32(rot).to_f64(),
+            0.0,
+            -xb_math.cos_f32(rot).to_f64(),
+        )
+        let dot = xb_math.clamp_f64(dir.0 * ax + dir.1 * ay + dir.2 * az, -1.0, 1.0)
+        let angle = (std.f64.acos(dot) * 57.2957763671875).to_f32() + 0.5f32
+        if angle < 0.0f32 || angle > 10.0f32 {
+            let x_dist = p.x - hx
+            let z_dist = p.z - hz
+            let dist = (x_dist * x_dist + z_dist * z_dist).sqrt().to_f32() + 1.0f32
+            let rot_speed = dist
+            let clamped_dist = if dist > 40.0f32 { 40.0f32 } else { dist }
+            let raw = (180.0f64
+                - xb_ai.atan2(x_dist, z_dist) * xb_ai.RAD_TO_DEG_F64
+                - yaw.to_f64())
+            let y_rot_delta = xb_math.clamp_f32(
+                xb_ai.wrap_degrees(raw.to_f32()),
+                -100.0f32,
+                100.0f32,
+            )
+            let y_rot_a = (state.yaw_accel * 0.8f32
+                + y_rot_delta * (0.7f32 / clamped_dist / rot_speed))
+            state.yaw_accel = y_rot_a
+        }
+        return DP_PHASE_SCANNING
+    }
+    if scanning_time >= 100u32 {
+        let charge = dp_nearest_player(players, x, y, z, 22500.0, -1.0, true, world)
+        let phase = dp_set_phase(
+            mut state,
+            DP_PHASE_SCANNING,
+            DP_PHASE_TAKEOFF,
+            eid,
+            x,
+            y,
+            z,
+            yaw,
+            world,
+            mut out,
+        )
+        if charge is .Some(cp) {
+            phase = dp_set_phase(
+                mut state,
+                DP_PHASE_TAKEOFF,
+                DP_PHASE_CHARGING,
+                eid,
+                x,
+                y,
+                z,
+                yaw,
+                world,
+                mut out,
+            )
+            state.has_target = true
+            state.tx = cp.x
+            state.ty = cp.y
+            state.tz = cp.z
+        }
+        return phase
+    }
+    DP_PHASE_SCANNING
+}
+
+// ---------------------------------------------------------------------------
+// phase 7: sitting attacking
+// ---------------------------------------------------------------------------
+
+priv fn dp_tick_attacking(
+    mut state: DragonState,
+    eid: u32,
+    x: f64,
+    y: f64,
+    z: f64,
+    yaw: f32,
+    world: xb_world_core.WorldMap,
+    mut out: MobTickEvents,
+) -> u8 {
+    if state.ticks > 40u32 {
+        return dp_set_phase(
+            mut state,
+            DP_PHASE_ATTACKING,
+            DP_PHASE_FLAMING,
+            eid,
+            x,
+            y,
+            z,
+            yaw,
+            world,
+            mut out,
+        )
+    }
+    DP_PHASE_ATTACKING
+}
+
+// ---------------------------------------------------------------------------
+// phase 8: charging a player
+// ---------------------------------------------------------------------------
+
+priv fn dp_tick_charging(
+    mut state: DragonState,
+    eid: u32,
+    x: f64,
+    y: f64,
+    z: f64,
+    yaw: f32,
+    world: xb_world_core.WorldMap,
+    mut out: MobTickEvents,
+) -> u8 {
+    if !state.has_target {
+        return dp_set_phase(
+            mut state,
+            DP_PHASE_CHARGING,
+            DP_PHASE_HOLDING,
+            eid,
+            x,
+            y,
+            z,
+            yaw,
+            world,
+            mut out,
+        )
+    }
+    let time_since = state.since_charge
+    if time_since > 0i32 {
+        if time_since >= 10i32 {
+            return dp_set_phase(
+                mut state,
+                DP_PHASE_CHARGING,
+                DP_PHASE_HOLDING,
+                eid,
+                x,
+                y,
+                z,
+                yaw,
+                world,
+                mut out,
+            )
+        }
+        state.since_charge += 1i32
+    }
+    let dist = dp_dist_sq(state.tx, state.ty, state.tz, x, y, z)
+    if dist < 100.0 || dist > 22500.0 {
+        state.since_charge += 1i32
+    }
+    DP_PHASE_CHARGING
+}
+
+// ---------------------------------------------------------------------------
+// phase 9: dying
+// ---------------------------------------------------------------------------
+
+priv fn dp_tick_dying(
+    mut state: DragonState,
+    _x: f64,
+    _y: f64,
+    _z: f64,
+    world: xb_world_core.WorldMap,
+) -> u8 {
+    if !state.has_target {
+        let .Some(egg_y) = dp_egg_y(world, false) else { return DP_PHASE_DYING }
+        state.has_target = true
+        state.tx = 0.5
+        state.ty = egg_y.to_f64()
+        state.tz = 0.5
+    }
+    DP_PHASE_DYING
+}
+
+// ---------------------------------------------------------------------------
+// phase 10: hovering
+// ---------------------------------------------------------------------------
+
+priv fn dp_tick_hovering(mut state: DragonState, x: f64, y: f64, z: f64) -> u8 {
+    if state.has_target {
+        return DP_PHASE_HOVERING
+    }
+    state.has_target = true
+    state.tx = x
+    state.ty = y
+    state.tz = z
+    DP_PHASE_HOVERING
+}

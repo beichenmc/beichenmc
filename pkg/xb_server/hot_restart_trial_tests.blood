@@ -1,0 +1,531 @@
+/// Hot-restart `DTR1` trailer tests for non-Overworld trial spawners and vaults.
+/// Note: Tests are intentionally not executed in this edit-only assignment.
+namespace xb_server
+
+priv fn hrtt_begin_dtr1(mut b: std.bytes.Bytes, ver: u32) {
+    put_u32(mut b, S10_DIM_TRIALS_EXT_MAGIC_LO)
+    put_u32(mut b, S10_DIM_TRIALS_EXT_MAGIC_HI)
+    put_u32(mut b, ver)
+}
+
+priv fn hrtt_put_trial_entry(
+    mut b: std.bytes.Bytes,
+    pos: xb_math.BlockPos,
+    ominous: bool,
+    phase: u8,
+    detected: [u32],
+    mobs_remaining: u32,
+    cooldown_ticks: u32,
+    base_mobs: u32,
+) {
+    put_block_pos(mut b, pos)
+    put_bool(mut b, ominous)
+    put_u8(mut b, phase)
+    put_u32(mut b, detected.len().to_u32())
+    for i in 0..detected.len() {
+        put_u32(mut b, detected[i])
+    }
+    put_u32(mut b, mobs_remaining)
+    put_u32(mut b, cooldown_ticks)
+    put_u32(mut b, base_mobs)
+}
+
+priv fn hrtt_put_vault_entry(
+    mut b: std.bytes.Bytes,
+    pos: xb_math.BlockPos,
+    ominous: bool,
+    rewarded_players: [u32],
+    rewarded_uuids: [str],
+) {
+    put_block_pos(mut b, pos)
+    put_bool(mut b, ominous)
+    put_u32(mut b, rewarded_players.len().to_u32())
+    for i in 0..rewarded_players.len() {
+        put_u32(mut b, rewarded_players[i])
+    }
+    put_u32(mut b, rewarded_uuids.len().to_u32())
+    for i in 0..rewarded_uuids.len() {
+        put_str(mut b, rewarded_uuids[i])
+    }
+}
+
+priv fn hrtt_expect_err(blob: [u8], mut srv: ServerState, want: HotBridgeError) {
+    let r = hr_new(blob)
+    let res: Result<(), HotBridgeError> = try {
+        read_s10_dim_trials_ext(mut r, mut srv)?
+        .Ok(())
+    } catch {
+        e => .Err(e),
+    }
+    assert(res == .Err(want))
+}
+
+priv fn hrtt_seed_baseline(mut srv: ServerState, dim_code: u8, tpos: xb_math.BlockPos, vpos: xb_math.BlockPos) {
+    let sp = xb_survival.TrialSpawnerState.new(tpos, 2u32, false)
+    sp.state = .Active
+    sp.mobs_remaining = 3u32
+    let tb: Map<i64, xb_survival.TrialSpawnerState> = Map.new()
+    tb.insert(tpos.pack_long(), move sp)
+    srv.stage10.dim_trial_spawners.insert(dim_code, move tb)
+
+    let v = xb_survival.VaultState.new(vpos, true)
+    v.rewarded_players.push(42u32)
+    v.rewarded_uuids.push("base-uuid")
+    let vb: Map<i64, xb_survival.VaultState> = Map.new()
+    vb.insert(vpos.pack_long(), move v)
+    srv.stage10.dim_vaults.insert(dim_code, move vb)
+
+    let sc: Set<i64> = Set.new()
+    let _ = sc.insert(tpos.chunk_pos().pack_long())
+    srv.stage10.dim_scanned_chunks.insert(dim_code, move sc)
+}
+
+priv fn hrtt_assert_baseline(srv: ServerState, dim_code: u8, tpos: xb_math.BlockPos, vpos: xb_math.BlockPos) {
+    if srv.stage10.dim_trial_spawners.get_view(dim_code) is .Some(tb) {
+        if tb.get_view(tpos.pack_long()) is .Some(sp) {
+            assert(sp.state == .Active && sp.mobs_remaining == 3u32 && !sp.ominous)
+        } else {
+            assert(false)
+        }
+    } else {
+        assert(false)
+    }
+    if srv.stage10.dim_vaults.get_view(dim_code) is .Some(vb) {
+        if vb.get_view(vpos.pack_long()) is .Some(v) {
+            assert(v.ominous && v.rewarded_players.len() == 1u64 && v.rewarded_players[0] == 42u32)
+            assert(v.rewarded_uuids.len() == 1u64 && v.rewarded_uuids[0] == "base-uuid")
+        } else {
+            assert(false)
+        }
+    } else {
+        assert(false)
+    }
+    assert(srv.stage10.dim_scanned_chunks.contains(dim_code))
+}
+
+test "stage10 hot codec roundtrips dim trials and vaults with same xyz and active custom dim" {
+    provide { std.sys.MemFs } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        assert(managed_create(mut srv, "arena_a", "normal", "void", 101i64))
+        assert(managed_create(mut srv, "arena_b", "normal", "void", 202i64))
+        let dim_a = managed_resolve(srv, "arena_a") ?? .Overworld
+        let dim_b = managed_resolve(srv, "arena_b") ?? .Overworld
+        let code_a = ml_dim_code(dim_a)
+        let code_b = ml_dim_code(dim_b)
+        assert(code_a >= MANAGED_SLOT_MIN && code_b >= MANAGED_SLOT_MIN && code_a != code_b)
+
+        let tpos = xb_math.BlockPos.new(8, 20, 8)
+        let vpos = xb_math.BlockPos.new(10, 20, 8)
+        let tkey = tpos.pack_long()
+        let vkey = vpos.pack_long()
+
+        // Overworld baseline at the same coordinates must stay isolated.
+        let sp_ow = xb_survival.TrialSpawnerState.new(tpos, 2u32, false)
+        sp_ow.state = .WaitingForPlayers
+        srv.stage10.trial_spawners.push(move sp_ow)
+        let v_ow = xb_survival.VaultState.new(vpos, false)
+        v_ow.rewarded_players.push(1u32)
+        v_ow.rewarded_uuids.push("ow-uuid")
+        srv.stage10.vaults.push(move v_ow)
+
+        // Nether (1u8) at identical xyz.
+        let sp_n = xb_survival.TrialSpawnerState.new(tpos, 4u32, true)
+        sp_n.state = .Active
+        sp_n.detected_players.push(11u32)
+        sp_n.detected_players.push(12u32)
+        sp_n.mobs_remaining = 5u32
+        let tb_n: Map<i64, xb_survival.TrialSpawnerState> = Map.new()
+        tb_n.insert(tkey, move sp_n)
+        srv.stage10.dim_trial_spawners.insert(1u8, move tb_n)
+
+        let v_n = xb_survival.VaultState.new(vpos, true)
+        v_n.rewarded_players.push(11u32)
+        v_n.rewarded_uuids.push("nether-u1")
+        let vb_n: Map<i64, xb_survival.VaultState> = Map.new()
+        vb_n.insert(vkey, move v_n)
+        srv.stage10.dim_vaults.insert(1u8, move vb_n)
+
+        // Managed world arena_a at identical xyz (Cooldown + timer + rewarded players).
+        let sp_a = xb_survival.TrialSpawnerState.new(tpos, 2u32, false)
+        sp_a.state = .Cooldown
+        sp_a.detected_players.push(21u32)
+        sp_a.cooldown_ticks = 12345u32
+        let tb_a: Map<i64, xb_survival.TrialSpawnerState> = Map.new()
+        tb_a.insert(tkey, move sp_a)
+        srv.stage10.dim_trial_spawners.insert(code_a, move tb_a)
+
+        let td_a = s10_trial_data_default()
+        td_a.phase = 5u8
+        td_a.total_mobs_spawned = 4i32
+        td_a.next_mob_spawns_at = 555i64
+        td_a.cooldown_ends_at = 9999i64
+        srv.stage10.trial_data.insert(S10DimKey { dim: code_a, pos: tkey }, move td_a)
+
+        let v_a = xb_survival.VaultState.new(vpos, false)
+        v_a.rewarded_players.push(21u32)
+        v_a.rewarded_players.push(22u32)
+        v_a.rewarded_uuids.push("a-u1")
+        v_a.rewarded_uuids.push("a-u2")
+        let vb_a: Map<i64, xb_survival.VaultState> = Map.new()
+        vb_a.insert(vkey, move v_a)
+        srv.stage10.dim_vaults.insert(code_a, move vb_a)
+
+        // Managed world arena_b at identical xyz (EjectingReward, unrewarded vault).
+        let sp_b = xb_survival.TrialSpawnerState.new(tpos, 3u32, true)
+        sp_b.state = .EjectingReward
+        sp_b.detected_players.push(31u32)
+        let tb_b: Map<i64, xb_survival.TrialSpawnerState> = Map.new()
+        tb_b.insert(tkey, move sp_b)
+        srv.stage10.dim_trial_spawners.insert(code_b, move tb_b)
+
+        let td_b = s10_trial_data_default()
+        td_b.phase = 4u8
+        td_b.next_mob_spawns_at = 777i64
+        srv.stage10.trial_data.insert(S10DimKey { dim: code_b, pos: tkey }, move td_b)
+
+        let v_b = xb_survival.VaultState.new(vpos, true)
+        let vb_b: Map<i64, xb_survival.VaultState> = Map.new()
+        vb_b.insert(vkey, move v_b)
+        srv.stage10.dim_vaults.insert(code_b, move vb_b)
+
+        // Derived scan cache should be cleared on restore for idempotent rescan.
+        let sc_a: Set<i64> = Set.new()
+        let _ = sc_a.insert(tpos.chunk_pos().pack_long())
+        srv.stage10.dim_scanned_chunks.insert(code_a, move sc_a)
+        // Stage 6 belongs to the active world; its first record also checks
+        // that the extension reader stops exactly at the stage boundary.
+        assert(dim_enter(mut srv, dim_a))
+        srv.stage6.bell_resonations.insert(321i64, S6BellRes { ring_tick: 88u64, stage: 1u8 })
+        let buf = std.bytes.Bytes.new()
+        let enc_ok = try {
+            put_stage10(mut buf, srv)?
+            put_stage6(mut buf, srv)?
+            true
+        } catch {
+            err => { let _ = err; false },
+        }
+        dim_leave(mut srv)
+        assert(enc_ok)
+
+        let srv2 = ServerState.minimal(ServerConfig.default())
+        hrtt_seed_baseline(mut srv2, code_a, tpos, vpos)
+        let raw = buf.view_of()
+        let r = hr_new(raw)
+        let dec_ok = try {
+            let _ = read_stage10(mut r, mut srv2)?
+            read_stage6(mut r, mut srv2)?
+            true
+        } catch {
+            err => { let _ = err; false },
+        }
+        assert(dec_ok)
+        assert(srv2.stage10.dim_scanned_chunks.is_empty())
+        assert(srv2.stage10.trial_spawners.len() == 1u64)
+        assert(srv2.stage10.trial_spawners[0].state == .WaitingForPlayers)
+        assert(srv2.stage10.vaults.len() == 1u64)
+        assert(srv2.stage10.vaults[0].rewarded_uuids[0] == "ow-uuid")
+
+        if srv2.stage10.dim_trial_spawners.get_view(1u8) is .Some(tb) {
+            if tb.get_view(tkey) is .Some(sp) {
+                assert(sp.pos == tpos && sp.ominous && sp.state == .Active)
+                assert(sp.detected_players.len() == 2u64 && sp.detected_players[0] == 11u32 && sp.detected_players[1] == 12u32)
+                assert(sp.mobs_remaining == 5u32 && sp.cooldown_ticks == 0u32 && sp.base_mobs == 4u32)
+            } else {
+                assert(false)
+            }
+        } else {
+            assert(false)
+        }
+        if srv2.stage10.dim_trial_spawners.get_view(code_a) is .Some(tb) {
+            if tb.get_view(tkey) is .Some(sp) {
+                assert(sp.pos == tpos && !sp.ominous && sp.state == .Cooldown)
+                assert(sp.detected_players.len() == 1u64 && sp.detected_players[0] == 21u32)
+                assert(sp.cooldown_ticks == 12345u32 && sp.base_mobs == 2u32)
+            } else {
+                assert(false)
+            }
+        } else {
+            assert(false)
+        }
+        if srv2.stage10.dim_trial_spawners.get_view(code_b) is .Some(tb) {
+            if tb.get_view(tkey) is .Some(sp) {
+                assert(sp.pos == tpos && sp.ominous && sp.state == .EjectingReward)
+                assert(sp.detected_players.len() == 1u64 && sp.detected_players[0] == 31u32)
+                assert(sp.base_mobs == 3u32)
+            } else {
+                assert(false)
+            }
+        } else {
+            assert(false)
+        }
+        if srv2.stage10.trial_data.get_view(S10DimKey { dim: code_a, pos: tkey }) is .Some(d) {
+            assert(d.phase == 5u8 && d.total_mobs_spawned == 4i32 && d.next_mob_spawns_at == 555i64 && d.cooldown_ends_at == 9999i64)
+        } else {
+            assert(false)
+        }
+        if srv2.stage10.trial_data.get_view(S10DimKey { dim: code_b, pos: tkey }) is .Some(d) {
+            assert(d.phase == 4u8 && d.next_mob_spawns_at == 777i64 && d.cooldown_ends_at == 0i64)
+        } else {
+            assert(false)
+        }
+        if srv2.stage10.dim_vaults.get_view(1u8) is .Some(vb) {
+            if vb.get_view(vkey) is .Some(v) {
+                assert(v.pos == vpos && v.ominous && v.rewarded_players.len() == 1u64 && v.rewarded_players[0] == 11u32)
+                assert(v.rewarded_uuids.len() == 1u64 && v.rewarded_uuids[0] == "nether-u1")
+            } else {
+                assert(false)
+            }
+        } else {
+            assert(false)
+        }
+        if srv2.stage10.dim_vaults.get_view(code_a) is .Some(vb) {
+            if vb.get_view(vkey) is .Some(v) {
+                assert(v.pos == vpos && !v.ominous && v.rewarded_players.len() == 2u64)
+                assert(v.rewarded_players[0] == 21u32 && v.rewarded_players[1] == 22u32)
+                assert(v.rewarded_uuids.len() == 2u64 && v.rewarded_uuids[0] == "a-u1" && v.rewarded_uuids[1] == "a-u2")
+            } else {
+                assert(false)
+            }
+        } else {
+            assert(false)
+        }
+        if srv2.stage10.dim_vaults.get_view(code_b) is .Some(vb) {
+            if vb.get_view(vkey) is .Some(v) {
+                assert(v.pos == vpos && v.ominous && v.rewarded_players.is_empty() && v.rewarded_uuids.is_empty())
+            } else {
+                assert(false)
+            }
+        } else {
+            assert(false)
+        }
+        if srv2.stage6.bell_resonations.get_view(321i64) is .Some(br) {
+            assert(br.ring_tick == 88u64 && br.stage == 1u8)
+        } else {
+            assert(false)
+        }
+
+        // Empty DTR1 trailer clears existing non-Overworld trial/vault state.
+        let empty_srv = ServerState.minimal(ServerConfig.default())
+        let empty_buf = std.bytes.Bytes.new()
+        let empty_enc_ok = try {
+            put_stage10(mut empty_buf, empty_srv)?
+            put_stage6(mut empty_buf, srv)?
+            true
+        } catch {
+            err => { let _ = err; false },
+        }
+        assert(empty_enc_ok)
+        let empty_raw = empty_buf.view_of()
+        let er = hr_new(empty_raw)
+        let empty_dec_ok = try {
+            let _ = read_stage10(mut er, mut srv2)?
+            read_stage6(mut er, mut srv2)?
+            true
+        } catch {
+            err => { let _ = err; false },
+        }
+        assert(empty_dec_ok)
+        assert(srv2.stage10.dim_trial_spawners.is_empty())
+        assert(srv2.stage10.dim_vaults.is_empty())
+        assert(srv2.stage10.dim_scanned_chunks.is_empty())
+    }
+}
+
+test "stage10 hot codec dtr1 rejects malformed entries without clobbering existing state" {
+    provide { std.sys.MemFs } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        assert(managed_create(mut srv, "arena", "normal", "void", 7i64))
+        let code = ml_dim_code(managed_resolve(srv, "arena") ?? .Overworld)
+        assert(code >= MANAGED_SLOT_MIN)
+        let tpos = xb_math.BlockPos.new(4, 16, 4)
+        let vpos = xb_math.BlockPos.new(6, 16, 4)
+        hrtt_seed_baseline(mut srv, code, tpos, vpos)
+        srv.stage6.bell_resonations.insert(55i64, S6BellRes { ring_tick: 12u64, stage: 1u8 })
+
+        let no_ids: Vec<u32> = []
+        let no_uuids: Vec<str> = []
+        let one_id: Vec<u32> = [7u32]
+        let one_uuid: Vec<str> = ["u7"]
+
+        // Pre-DTR1 stream leaves cursor and state untouched.
+        let legacy_buf = std.bytes.Bytes.new()
+        let leg_enc_ok = try {
+            put_stage6(mut legacy_buf, srv)?
+            true
+        } catch {
+            err => { let _ = err; false },
+        }
+        assert(leg_enc_ok)
+        let legacy_raw = legacy_buf.view_of()
+        let lr = hr_new(legacy_raw)
+        let leg_dec_ok = try {
+            read_s10_dim_trials_ext(mut lr, mut srv)?
+            read_stage6(mut lr, mut srv)?
+            true
+        } catch {
+            err => { let _ = err; false },
+        }
+        assert(leg_dec_ok)
+        hrtt_assert_baseline(srv, code, tpos, vpos)
+
+        // Bad version.
+        let bad_ver = std.bytes.Bytes.new()
+        hrtt_begin_dtr1(mut bad_ver, 99u32)
+        hrtt_expect_err(bad_ver.view_of(), mut srv, .BadVersion)
+        hrtt_assert_baseline(srv, code, tpos, vpos)
+
+        // Overworld dim (0) and reserved slot (255) and unknown managed slot (99).
+        let bad_ow = std.bytes.Bytes.new()
+        hrtt_begin_dtr1(mut bad_ow, S10_DIM_TRIALS_EXT_VERSION)
+        put_u32(mut bad_ow, 1u32)
+        put_u8(mut bad_ow, 0u8)
+        put_u32(mut bad_ow, 1u32)
+        hrtt_put_trial_entry(mut bad_ow, tpos, false, 1u8, no_ids.view_of(), 0u32, 0u32, 2u32)
+        put_u32(mut bad_ow, 0u32)
+        hrtt_expect_err(bad_ow.view_of(), mut srv, .BadValue)
+        hrtt_assert_baseline(srv, code, tpos, vpos)
+
+        let bad_255 = std.bytes.Bytes.new()
+        hrtt_begin_dtr1(mut bad_255, S10_DIM_TRIALS_EXT_VERSION)
+        put_u32(mut bad_255, 1u32)
+        put_u8(mut bad_255, 255u8)
+        put_u32(mut bad_255, 1u32)
+        hrtt_put_trial_entry(mut bad_255, tpos, false, 1u8, no_ids.view_of(), 0u32, 0u32, 2u32)
+        put_u32(mut bad_255, 0u32)
+        hrtt_expect_err(bad_255.view_of(), mut srv, .BadValue)
+        hrtt_assert_baseline(srv, code, tpos, vpos)
+
+        let bad_unmanaged = std.bytes.Bytes.new()
+        hrtt_begin_dtr1(mut bad_unmanaged, S10_DIM_TRIALS_EXT_VERSION)
+        put_u32(mut bad_unmanaged, 1u32)
+        put_u8(mut bad_unmanaged, 99u8)
+        put_u32(mut bad_unmanaged, 1u32)
+        hrtt_put_trial_entry(mut bad_unmanaged, tpos, false, 1u8, no_ids.view_of(), 0u32, 0u32, 2u32)
+        put_u32(mut bad_unmanaged, 0u32)
+        hrtt_expect_err(bad_unmanaged.view_of(), mut srv, .BadValue)
+        hrtt_assert_baseline(srv, code, tpos, vpos)
+
+        // Malformed counts: dim_count > 254, per-dim count == 0, per-dim count > 4096.
+        let bad_dim_n = std.bytes.Bytes.new()
+        hrtt_begin_dtr1(mut bad_dim_n, S10_DIM_TRIALS_EXT_VERSION)
+        put_u32(mut bad_dim_n, 255u32)
+        hrtt_expect_err(bad_dim_n.view_of(), mut srv, .BadValue)
+        hrtt_assert_baseline(srv, code, tpos, vpos)
+
+        let zero_entry = std.bytes.Bytes.new()
+        hrtt_begin_dtr1(mut zero_entry, S10_DIM_TRIALS_EXT_VERSION)
+        put_u32(mut zero_entry, 1u32)
+        put_u8(mut zero_entry, 1u8)
+        put_u32(mut zero_entry, 0u32)
+        put_u32(mut zero_entry, 0u32)
+        hrtt_expect_err(zero_entry.view_of(), mut srv, .BadValue)
+        hrtt_assert_baseline(srv, code, tpos, vpos)
+
+        let huge_entry = std.bytes.Bytes.new()
+        hrtt_begin_dtr1(mut huge_entry, S10_DIM_TRIALS_EXT_VERSION)
+        put_u32(mut huge_entry, 1u32)
+        put_u8(mut huge_entry, 1u8)
+        put_u32(mut huge_entry, 4097u32)
+        hrtt_expect_err(huge_entry.view_of(), mut srv, .BadValue)
+        hrtt_assert_baseline(srv, code, tpos, vpos)
+
+        // Duplicate trial dim and duplicate trial position.
+        let dup_tdim = std.bytes.Bytes.new()
+        hrtt_begin_dtr1(mut dup_tdim, S10_DIM_TRIALS_EXT_VERSION)
+        put_u32(mut dup_tdim, 2u32)
+        put_u8(mut dup_tdim, 1u8)
+        put_u32(mut dup_tdim, 1u32)
+        hrtt_put_trial_entry(mut dup_tdim, tpos, false, 1u8, no_ids.view_of(), 0u32, 0u32, 2u32)
+        put_u8(mut dup_tdim, 1u8)
+        put_u32(mut dup_tdim, 1u32)
+        hrtt_put_trial_entry(mut dup_tdim, vpos, false, 1u8, no_ids.view_of(), 0u32, 0u32, 2u32)
+        put_u32(mut dup_tdim, 0u32)
+        hrtt_expect_err(dup_tdim.view_of(), mut srv, .BadValue)
+        hrtt_assert_baseline(srv, code, tpos, vpos)
+
+        let dup_tpos = std.bytes.Bytes.new()
+        hrtt_begin_dtr1(mut dup_tpos, S10_DIM_TRIALS_EXT_VERSION)
+        put_u32(mut dup_tpos, 1u32)
+        put_u8(mut dup_tpos, 1u8)
+        put_u32(mut dup_tpos, 2u32)
+        hrtt_put_trial_entry(mut dup_tpos, tpos, false, 1u8, no_ids.view_of(), 0u32, 0u32, 2u32)
+        hrtt_put_trial_entry(mut dup_tpos, tpos, true, 2u8, no_ids.view_of(), 1u32, 0u32, 2u32)
+        put_u32(mut dup_tpos, 0u32)
+        hrtt_expect_err(dup_tpos.view_of(), mut srv, .BadValue)
+        hrtt_assert_baseline(srv, code, tpos, vpos)
+
+        // Invalid trial phase byte.
+        let bad_phase = std.bytes.Bytes.new()
+        hrtt_begin_dtr1(mut bad_phase, S10_DIM_TRIALS_EXT_VERSION)
+        put_u32(mut bad_phase, 1u32)
+        put_u8(mut bad_phase, 1u8)
+        put_u32(mut bad_phase, 1u32)
+        hrtt_put_trial_entry(mut bad_phase, tpos, false, 9u8, no_ids.view_of(), 0u32, 0u32, 2u32)
+        put_u32(mut bad_phase, 0u32)
+        hrtt_expect_err(bad_phase.view_of(), mut srv, .BadValue)
+        hrtt_assert_baseline(srv, code, tpos, vpos)
+
+        // Duplicate vault dim and duplicate vault position.
+        let dup_vdim = std.bytes.Bytes.new()
+        hrtt_begin_dtr1(mut dup_vdim, S10_DIM_TRIALS_EXT_VERSION)
+        put_u32(mut dup_vdim, 0u32)
+        put_u32(mut dup_vdim, 2u32)
+        put_u8(mut dup_vdim, 1u8)
+        put_u32(mut dup_vdim, 1u32)
+        hrtt_put_vault_entry(mut dup_vdim, vpos, false, no_ids.view_of(), no_uuids.view_of())
+        put_u8(mut dup_vdim, 1u8)
+        put_u32(mut dup_vdim, 1u32)
+        hrtt_put_vault_entry(mut dup_vdim, tpos, false, no_ids.view_of(), no_uuids.view_of())
+        hrtt_expect_err(dup_vdim.view_of(), mut srv, .BadValue)
+        hrtt_assert_baseline(srv, code, tpos, vpos)
+
+        let dup_vpos = std.bytes.Bytes.new()
+        hrtt_begin_dtr1(mut dup_vpos, S10_DIM_TRIALS_EXT_VERSION)
+        put_u32(mut dup_vpos, 0u32)
+        put_u32(mut dup_vpos, 1u32)
+        put_u8(mut dup_vpos, 1u8)
+        put_u32(mut dup_vpos, 2u32)
+        hrtt_put_vault_entry(mut dup_vpos, vpos, false, no_ids.view_of(), no_uuids.view_of())
+        hrtt_put_vault_entry(mut dup_vpos, vpos, true, no_ids.view_of(), no_uuids.view_of())
+        hrtt_expect_err(dup_vpos.view_of(), mut srv, .BadValue)
+        hrtt_assert_baseline(srv, code, tpos, vpos)
+
+        // Truncated DTR1 payload.
+        let good = std.bytes.Bytes.new()
+        hrtt_begin_dtr1(mut good, S10_DIM_TRIALS_EXT_VERSION)
+        put_u32(mut good, 0u32)
+        put_u32(mut good, 1u32)
+        put_u8(mut good, code)
+        put_u32(mut good, 1u32)
+        hrtt_put_vault_entry(mut good, vpos, true, one_id.view_of(), one_uuid.view_of())
+        hrtt_expect_err(good.view_of()[0u64..(good.len() - 1u64)], mut srv, .Truncated)
+        hrtt_assert_baseline(srv, code, tpos, vpos)
+
+        // Encoder rejects Overworld key (0u8) in dim_trial_spawners and key/pos mismatch.
+        let bad_enc = ServerState.minimal(ServerConfig.default())
+        let bad_b: Map<i64, xb_survival.TrialSpawnerState> = Map.new()
+        bad_b.insert(tpos.pack_long(), xb_survival.TrialSpawnerState.new(tpos, 2u32, false))
+        bad_enc.stage10.dim_trial_spawners.insert(0u8, move bad_b)
+        let enc_out = std.bytes.Bytes.new()
+        let enc_res: Result<(), HotBridgeError> = try {
+            put_s10_dim_trials_ext(mut enc_out, bad_enc)?
+            .Ok(())
+        } catch {
+            e => .Err(e),
+        }
+        assert(enc_res == .Err(.BadValue))
+
+        let bad_key = ServerState.minimal(ServerConfig.default())
+        let bad_kb: Map<i64, xb_survival.TrialSpawnerState> = Map.new()
+        bad_kb.insert(vpos.pack_long(), xb_survival.TrialSpawnerState.new(tpos, 2u32, false))
+        bad_key.stage10.dim_trial_spawners.insert(1u8, move bad_kb)
+        let enc_out2 = std.bytes.Bytes.new()
+        let enc_res2: Result<(), HotBridgeError> = try {
+            put_s10_dim_trials_ext(mut enc_out2, bad_key)?
+            .Ok(())
+        } catch {
+            e => .Err(e),
+        }
+        assert(enc_res2 == .Err(.BadValue))
+    }
+}

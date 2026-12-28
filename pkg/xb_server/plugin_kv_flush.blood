@@ -1,0 +1,89 @@
+/// Safe atomic flush helper for dirty plugin persisted KV maps.
+/// Reuses `plugin_files` / `world_import` atomic staging and commit primitives
+/// so `<work_dir>/plugins_data/<plugin>.kv` is never partially written.
+/// Retains dirty entries and emits at most one summary diagnostic per flush
+/// on directory or write failure. Performs zero allocations when nothing is dirty.
+namespace xb_server
+
+priv fn pkv_ensure_data_dir(work_dir: str) -> Result<(str, str, std.path.PathFlavor), str> needs { std.sys.Fs } {
+    let flavor = std.path.host_flavor()
+    let data_dir = std.path.join_in(flavor, work_dir, "plugins_data")
+    let work_res: Result<(), str> = try {
+        if !std.sys.Fs.exists(work_dir)? {
+            std.sys.Fs.make_dir_all(work_dir)?
+        }
+        .Ok(())
+    } catch {
+        err => .Err(wimp_format_io_error("create server work directory", err)),
+    }
+    work_res?
+    wimp_ensure_dir_nofollow(data_dir, "plugin KV data directory")?
+    let res_data_dir = pf_resolve_path(data_dir, "resolve plugin KV data directory")?
+    .Ok((move data_dir, move res_data_dir, flavor))
+}
+
+priv fn flush_dirty_plugin_data_atomic(mut srv: ServerState) needs { std.sys.Fs } {
+    if srv.hot_plugins.dirty_persisted_plugins.is_empty() {
+        return
+    }
+    let dirty_names: Vec<str> = []
+    let items = srv.hot_plugins.dirty_persisted_plugins.items_view()
+    for i in 0..items.len() {
+        dirty_names.push(items[i].clone())
+    }
+    srv.hot_plugins.dirty_persisted_plugins = Set.new()
+
+    let (data_dir, res_data_dir, flavor) = match pkv_ensure_data_dir(srv.config.work_dir) {
+        .Ok(info) => info,
+        .Err(msg) => {
+            let pending: u64 = 0u64
+            for i in 0..dirty_names.len() {
+                if xb_plugins.is_safe_plugin_name(dirty_names[i]) {
+                    let _ = srv.hot_plugins.dirty_persisted_plugins.insert(dirty_names[i].clone())
+                    pending += 1u64
+                }
+            }
+            if pending > 0u64 {
+                srv.log_line("plugin KV flush failed for directory ($pending pending): $msg")
+            }
+            return
+        },
+    }
+
+    let failed_count: u64 = 0u64
+    let first_plugin = ""
+    let first_err = ""
+    for i in 0..dirty_names.len() {
+        let pname = dirty_names[i]
+        if !xb_plugins.is_safe_plugin_name(pname) {
+            continue
+        }
+        let content = match srv.hot_plugins.persisted_store.get_view(pname) {
+            .Some(m) => serialize_kv_map(m),
+            .None => "",
+        }
+        let raw = std.bytes.of_str(content)
+        let leaf_name = "$pname.kv"
+        if pf_write_atomic_in_parent(
+            data_dir,
+            res_data_dir,
+            leaf_name,
+            raw.view_of(),
+            false,
+            .None,
+            flavor,
+        ) is .Err(msg) {
+            let _ = srv.hot_plugins.dirty_persisted_plugins.insert(pname.clone())
+            if failed_count == 0u64 {
+                first_plugin = pname.clone()
+                first_err = move msg
+            }
+            failed_count += 1u64
+        }
+    }
+    if failed_count == 1u64 {
+        srv.log_line("plugin KV flush failed for '$first_plugin': $first_err")
+    } else if failed_count > 1u64 {
+        srv.log_line("plugin KV flush failed for $failed_count plugins (first: '$first_plugin'): $first_err")
+    }
+}

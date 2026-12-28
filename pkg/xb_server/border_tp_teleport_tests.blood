@@ -1,0 +1,113 @@
+/// Focused edge tests for plugin teleport motion and fall-state resets
+/// (`teleport_player_raw` via `apply_plugin_actions`).
+namespace xb_server
+
+test "plugin_teleport_resets_fall_distance_motion_and_last_plugin_move" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        srv.stage7.gamerules.do_mob_spawning = false
+        srv.stage7.gamerules.fall_damage = true
+        let alice = join_offline_player(mut srv, hub, "Alice")
+        let _ = handle_rcon_command(mut srv, "xgamemode Alice survival")
+        let _ = drain_s2c(hub, alice)
+
+        if srv.sessions.remove(alice.raw) is .Some(s) {
+            s.x = 250.0
+            s.y = 110.0
+            s.z = -300.0
+            s.last_tick_x = 250.0
+            s.last_tick_y = 110.0
+            s.last_tick_z = -300.0
+            s.last_plugin_move_x = 250.0
+            s.last_plugin_move_y = 110.0
+            s.last_plugin_move_z = -300.0
+            s.on_ground = false
+            s.fall_distance = 18.0
+            s.vel_x = 1.5
+            s.vel_y = 0.85
+            s.vel_z = -2.0
+            s.vx_horiz = 0.4
+            s.vz_horiz = -0.3
+            s.vitals.health = 20.0f32
+            srv.sessions.insert(alice.raw, move s)
+        } else {
+            assert(false)
+        }
+
+        apply_plugin_actions(mut srv, [
+            .Teleport {
+                target: alice.raw,
+                x: 190.0,
+                y: 72.0,
+                z: -190.0,
+                yaw: 90.0f32,
+                pitch: 15.0f32,
+            },
+        ])
+
+        let frames = drain_s2c(hub, alice)
+        let saw_pos = false
+        for i in 0..frames.len() {
+            let matched: Option<bool> = try {
+                let (pid, r) = read_pkt_id(frames[i].view_of())?
+                if pid != xb_proto.PLAY_CB_PLAYER_POSITION {
+                    .None
+                } else {
+                    let decoded_ok: bool = try {
+                        let pkt = xb_proto.PlayerPosition.decode(mut r)?
+                        pkt.change.x == 190.0
+                            && pkt.change.y == 72.0
+                            && pkt.change.z == -190.0
+                            && pkt.change.dx == 0.0
+                            && pkt.change.dy == 0.0
+                            && pkt.change.dz == 0.0
+                            && pkt.change.y_rot == 90.0f32
+                            && pkt.change.x_rot == 15.0f32
+                            && pkt.relatives == 0
+                    } catch {
+                        xb_proto.ProtoError.UnexpectedEof | xb_proto.ProtoError.VarIntTooLong
+                            | xb_proto.ProtoError.StringTooLong | xb_proto.ProtoError.InvalidUtf8
+                            | xb_proto.ProtoError.InvalidPacketId(_) | xb_proto.ProtoError.PacketTooLarge
+                            | xb_proto.ProtoError.DecompressError | xb_proto.ProtoError.InvalidForwarding
+                            | xb_proto.ProtoError.Nbt(_) | xb_proto.ProtoError.InvalidData(_) => false,
+                    }
+                    .Some(decoded_ok)
+                }
+            } catch {
+                xb_proto.ProtoError.UnexpectedEof | xb_proto.ProtoError.VarIntTooLong
+                    | xb_proto.ProtoError.StringTooLong | xb_proto.ProtoError.InvalidUtf8
+                    | xb_proto.ProtoError.InvalidPacketId(_) | xb_proto.ProtoError.PacketTooLarge
+                    | xb_proto.ProtoError.DecompressError | xb_proto.ProtoError.InvalidForwarding
+                    | xb_proto.ProtoError.Nbt(_) | xb_proto.ProtoError.InvalidData(_) => .None,
+            }
+            if matched is .Some(decoded_ok) {
+                assert(decoded_ok)
+                saw_pos = true
+            }
+        }
+        assert(saw_pos)
+
+        if srv.sessions.remove(alice.raw) is .Some(s) {
+            assert(s.x == 190.0 && s.y == 72.0 && s.z == -190.0)
+            assert(s.last_tick_x == 190.0 && s.last_tick_y == 72.0 && s.last_tick_z == -190.0)
+            assert(s.last_plugin_move_x == 190.0 && s.last_plugin_move_y == 72.0 && s.last_plugin_move_z == -190.0)
+            assert(s.fall_distance == 0.0)
+            assert(s.vel_x == 0.0 && s.vel_y == 0.0 && s.vel_z == 0.0)
+            assert(s.vx_horiz == 0.0 && s.vz_horiz == 0.0)
+            assert(!s.on_ground)
+
+            // Landing immediately after the teleport must not apply pre-teleport fall damage.
+            s.on_ground = true
+            assert(update_player_move_and_fall(mut srv, mut s, 72.0, false))
+            assert(s.fall_distance == 0.0)
+            assert(s.vitals.health == 20.0f32)
+            srv.sessions.insert(alice.raw, move s)
+        } else {
+            assert(false)
+        }
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}

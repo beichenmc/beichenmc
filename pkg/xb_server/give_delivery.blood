@@ -1,0 +1,146 @@
+/// Shared `/give` stack-limit enforcement and inventory-delivery/overflow drop
+/// spawning helpers matching Rust's `GiveCommand` semantics.
+namespace xb_server
+
+priv const GIVE_MAX_STACKS: u32 = 100u32
+
+/// Effective stack cap for `/give` after component overrides (`max_stack_size`).
+priv fn give_effective_max_stack(probe: xb_menu.ItemStack) -> u32 {
+    let cap = xb_menu.max_stack_size(probe)
+    if cap == 0u8 { 1u32 } else { cap.to_u32() }
+}
+
+/// Maximum total quantity `/give` may grant for one item prototype (`max * 100`).
+priv fn give_max_allowed(probe: xb_menu.ItemStack) -> u32 {
+    give_effective_max_stack(probe) * GIVE_MAX_STACKS
+}
+
+/// Returns true if `eid` is a short-lived uncollectable inventory-delivered drop.
+priv fn give_is_transient_drop(srv: ServerState, eid: i32) -> bool {
+    if eid < 0 {
+        return false
+    }
+    if srv.entities.slot_by_entity_id(eid) is .Some(slot) {
+        let idx = slot.to_u64()
+        let v = srv.entities.rows.view_of()
+        if idx < v.alive.len() && v.alive[idx] && v.kind[idx] == xb_entity.EntityKind.DroppedItem {
+            return v.pickup_delay[idx] == xb_entity.NEVER_PICKED_UP
+        }
+    }
+    false
+}
+
+/// Sets the age of a freshly spawned dropped item so transient drops expire next tick.
+priv fn give_set_item_age(mut srv: ServerState, eid: i32, age_ticks: u32) {
+    if eid >= 0 && srv.entities.slot_by_entity_id(eid) is .Some(slot) {
+        let idx = slot.to_u64()
+        if idx < srv.entities.rows.len() {
+            let v = srv.entities.rows.view_of_mut()
+            v.age_ticks[idx] = age_ticks
+        }
+    }
+}
+
+/// Spawns a short-lived, uncollectable inventory-delivered drop entity.
+/// Call while the target session is live in `srv.sessions` so both the target
+/// player and nearby observers receive `AddEntity` + item metadata immediately.
+priv fn give_emit_delivered_drop(
+    mut srv: ServerState,
+    dim_u8: u8,
+    x: f64,
+    y: f64,
+    z: f64,
+    move prototype: xb_menu.ItemStack,
+) -> i32 needs { xb_net.NetTransport } {
+    if xb_menu.is_empty(prototype) {
+        return -1
+    }
+    let prev_dim = srv.stage8.pending_dim
+    srv.stage8.pending_dim = dim_u8
+    let eid = spawn_ground_item(
+        mut srv, x, y, z, 0.0, 0.0, 0.0, move prototype, xb_entity.NEVER_PICKED_UP,
+    )
+    srv.stage8.pending_dim = prev_dim
+    if eid >= 0 {
+        let age = if ITEM_DESPAWN_TICKS > 0u32 { ITEM_DESPAWN_TICKS - 1u32 } else { 0u32 }
+        give_set_item_age(mut srv, eid, age)
+        let pitch = ((srv.stage8.rng.next_float() - srv.stage8.rng.next_float()) * 0.7f32 + 1.0f32) * 2.0f32
+        broadcast_sound(
+            mut srv,
+            "minecraft:entity.item.pickup",
+            xb_proto.SOUND_SRC_PLAYERS,
+            x,
+            y,
+            z,
+            0.2f32,
+            pitch,
+            .None,
+        )
+    }
+    eid
+}
+
+/// Records the exclusive pickup target UUID for a ground item entity.
+priv fn give_set_item_target(mut srv: ServerState, eid: i32, uuid: xb_proto.Uuid) {
+    if eid >= 0 {
+        srv.ground_item_targets.insert(eid, uuid)
+    }
+}
+
+/// Clears any pickup target restriction associated with `eid`.
+priv fn give_clear_item_target(mut srv: ServerState, eid: i32) {
+    let _ = srv.ground_item_targets.remove(eid)
+}
+
+/// Mirrors vanilla `ItemEntity.playerTouch`: `target == null || target == player.uuid`.
+priv fn give_item_target_allows_player(srv: ServerState, eid: i32, player_uuid: xb_proto.Uuid) -> bool {
+    match srv.ground_item_targets.get_view(eid) {
+        .Some(target) => target == player_uuid,
+        .None => true,
+    }
+}
+
+/// Mirrors vanilla `Objects.equals(this.target, other.target)` for item merging.
+priv fn give_same_item_target(srv: ServerState, a: i32, b: i32) -> bool {
+    match (srv.ground_item_targets.get_view(a), srv.ground_item_targets.get_view(b)) {
+        (.Some(ta), .Some(tb)) => ta == tb,
+        (.None, .None) => true,
+        _ => false,
+    }
+}
+
+/// Spawns a persistent overflow drop entity with zero pickup delay targeted at `owner_eid`.
+/// Call while the target session is live in `srv.sessions` so both the target
+/// player and nearby observers receive `AddEntity` + item metadata immediately.
+///
+/// Mirrors Rust `GiveCommand`: sets `target = Some(uuid)` (distinct from
+/// `thrower`), checked on pickup and item merging via `srv.ground_item_targets`.
+/// Save/reload persistence hooks live outside this lane (`hot_restart_codec.blood`,
+/// `persist_entities.blood`).
+priv fn give_emit_overflow_drop(
+    mut srv: ServerState,
+    dim_u8: u8,
+    owner_eid: i32,
+    x: f64,
+    y: f64,
+    z: f64,
+    move leftover: xb_menu.ItemStack,
+) -> i32 needs { xb_net.NetTransport } {
+    if xb_menu.is_empty(leftover) {
+        return -1
+    }
+    let prev_dim = srv.stage8.pending_dim
+    srv.stage8.pending_dim = dim_u8
+    let eid = spawn_ground_item(
+        mut srv, x, y, z, 0.0, 0.0, 0.0, move leftover, 0u16,
+    )
+    srv.stage8.pending_dim = prev_dim
+    if eid >= 0 {
+        if find_conn_by_entity_id(srv, owner_eid) is .Some(cid) {
+            if srv.sessions.get_view(cid) is .Some(ps) {
+                give_set_item_target(mut srv, eid, ps.uuid)
+            }
+        }
+    }
+    eid
+}

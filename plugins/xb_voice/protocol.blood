@@ -5,7 +5,7 @@
 /// fail cleanly with `VoiceError` instead of trapping.
 namespace xb_voice
 
-pub const COMPAT_VERSION_MIN: i32 = 18i32
+pub const COMPAT_VERSION_MIN: i32 = 20i32
 pub const COMPAT_VERSION: i32 = 20i32
 pub const DEFAULT_UDP_PORT: i32 = 24454i32
 pub const DEFAULT_MTU_SIZE: i32 = 1024i32
@@ -23,6 +23,8 @@ pub const MAX_PASSWORD_LEN: u64 = 512
 pub const MAX_STRING_LEN: u64 = 32767
 pub const MAX_PLAYER_STATES: i32 = 10000i32
 
+pub const CH_REGISTER: str = "minecraft:register"
+
 // Simple Voice Chat control-plane plugin channels.
 pub const CH_REQUEST_SECRET: str = "voicechat:request_secret"
 pub const CH_SECRET: str = "voicechat:secret"
@@ -36,6 +38,33 @@ pub const CH_REMOVE_GROUP: str = "voicechat:remove_group"
 pub const CH_SET_GROUP: str = "voicechat:set_group"
 pub const CH_JOINED_GROUP: str = "voicechat:joined_group"
 pub const CH_LEAVE_GROUP: str = "voicechat:leave_group"
+
+/// Reserved `PluginAction.VoiceSession` bind tag carrying host-only routing
+/// state updates (mute/disconnect/group/distance) without adding a new ABI action.
+pub const VOICE_CTRL_STATE_IP: str = "__xb_voice_state__"
+pub const VOICE_CTRL_STATE_LEN: u64 = 52u64
+pub const VOICE_CTRL_STATE_VERSION: u8 = 1u8
+pub const VOICE_CTRL_FLAG_DISABLED: u8 = 0x01u8
+pub const VOICE_CTRL_FLAG_DISCONNECTED: u8 = 0x02u8
+pub const VOICE_CTRL_FLAG_HAS_GROUP: u8 = 0x04u8
+pub const VOICE_CTRL_FLAG_SPECTATOR_INTERACTION: u8 = 0x08u8
+pub const VOICE_CTRL_FLAG_ALLOW_PINGS: u8 = 0x10u8
+
+/// Null-separated `minecraft:register` payload announcing the exact incoming
+/// `voicechat:*` channels listened to by the server (no trailing NUL).
+pub fn minecraft_register_payload() -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(112)
+    out.push_str(CH_REQUEST_SECRET)
+    out.push_byte(0u8)
+    out.push_str(CH_UPDATE_STATE)
+    out.push_byte(0u8)
+    out.push_str(CH_CREATE_GROUP)
+    out.push_byte(0u8)
+    out.push_str(CH_SET_GROUP)
+    out.push_byte(0u8)
+    out.push_str(CH_LEAVE_GROUP)
+    std.bytes.Bytes.into_vec(move out)
+}
 
 @derive(Copy, Eq, Show)
 pub enum VoiceError {
@@ -67,6 +96,14 @@ pub fn Uuid128.new(hi: u64, lo: u64) -> Uuid128 {
 
 pub fn Uuid128.is_nil(u: Uuid128) -> bool {
     u.hi == 0u64 && u.lo == 0u64
+}
+
+/// Encodes `u` as 16 raw big-endian bytes.
+pub fn Uuid128.to_bytes(u: Uuid128) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(16)
+    out.push_u64_be(u.hi)
+    out.push_u64_be(u.lo)
+    std.bytes.Bytes.into_vec(move out)
 }
 
 priv fn hex_digit_lower(n: u64) -> u8 {
@@ -180,15 +217,13 @@ pub fn derive_group_uuid(seq: u64, name: str, creator_id: u64) -> Uuid128 {
     Uuid128 { hi, lo }
 }
 
-/// Generates a deterministic 16-byte session secret for pure/replayable testing.
-/// Note: a live UDP transport should substitute a CSPRNG secret at socket bind time.
-@overflow(wrap)
-pub fn derive_session_secret(player_uuid: Uuid128, actor_id: u64, tick: u64, reload_count: u64) -> Vec<u8> {
-    let s1 = splitmix64(player_uuid.hi ^ (actor_id * 0x9e3779b97f4a7c15u64) ^ tick)
-    let s2 = splitmix64(player_uuid.lo ^ (reload_count * 0xbf58476d1ce4e5b9u64) ^ s1)
+/// Returns 16 zero-initialized placeholder bytes for a `voicechat:secret` template
+/// payload. The host replaces this prefix with a CSPRNG secret before transmission.
+pub fn reserved_secret_placeholder() -> Vec<u8> {
     let out = std.bytes.Bytes.with_capacity(SECRET_LEN)
-    out.push_u64_be(s1)
-    out.push_u64_be(s2)
+    for _i in 0..SECRET_LEN {
+        out.push_byte(0u8)
+    }
     std.bytes.Bytes.into_vec(move out)
 }
 
@@ -360,6 +395,10 @@ pub fn BufReader.read_f64_be(mut r: BufReader) -> f64 fails { VoiceError } {
     std.f64.from_bits(r.read_u64_be()?)
 }
 
+pub fn BufReader.read_f32_be(mut r: BufReader) -> f32 fails { VoiceError } {
+    std.f32.from_bits(r.read_u32_be()?)
+}
+
 pub fn BufReader.read_fixed(mut r: BufReader, len: u64) -> Vec<u8> fails { VoiceError } {
     if r.remaining() < len {
         fail .UnexpectedEof
@@ -449,6 +488,10 @@ pub fn BufWriter.write_i32_be(mut w: BufWriter, v: i32) {
 
 pub fn BufWriter.write_f64_be(mut w: BufWriter, v: f64) {
     w.buf.push_u64_be(std.f64.to_bits(v))
+}
+
+pub fn BufWriter.write_f32_be(mut w: BufWriter, v: f32) {
+    w.buf.push_u32_be(std.f32.to_bits(v))
 }
 
 pub fn BufWriter.write_raw(mut w: BufWriter, data: [u8]) {
@@ -544,7 +587,7 @@ pub struct JoinedGroupPayload {
 }
 
 pub fn is_compat_version_supported(compat_version: i32) -> bool {
-    compat_version >= COMPAT_VERSION_MIN && compat_version <= COMPAT_VERSION
+    compat_version == COMPAT_VERSION
 }
 
 pub fn is_voicechat_channel(channel: str) -> bool {
@@ -795,4 +838,127 @@ pub fn decode_joined_group(data: [u8]) -> JoinedGroupPayload fails { VoiceError 
     let group: Option<Uuid128> = if has_group { .Some(r.read_uuid()?) } else { .None }
     let wrong_password = r.read_bool()?
     JoinedGroupPayload { group, wrong_password }
+}
+
+/// Host-only voice routing state update encoded inside `PluginAction.VoiceSession`
+/// when `bind_ip == VOICE_CTRL_STATE_IP` and `port == 0`.
+@derive(Copy, Eq, Show)
+pub struct VoiceStateCtrl {
+    pub disabled: bool,
+    pub disconnected: bool,
+    pub group_id: Option<Uuid128>,
+    pub group_type: VoiceGroupType,
+    pub max_voice_distance: f64,
+    pub whisper_distance: f64,
+    pub broadcast_range: f64,
+    pub keep_alive_ms: i32,
+    pub spectator_interaction: bool,
+    pub allow_pings: bool,
+}
+
+/// Encodes a fixed 52-byte `XBV1` host state update frame.
+pub fn encode_voice_state_ctrl(ctrl: VoiceStateCtrl) -> Vec<u8> {
+    let w = BufWriter.with_capacity(VOICE_CTRL_STATE_LEN)
+    w.write_u8(0x58u8) // 'X'
+    w.write_u8(0x42u8) // 'B'
+    w.write_u8(0x56u8) // 'V'
+    w.write_u8(0x31u8) // '1'
+    w.write_u8(VOICE_CTRL_STATE_VERSION)
+    let flags: u8 = 0u8
+    if ctrl.disabled { flags = flags | VOICE_CTRL_FLAG_DISABLED }
+    if ctrl.disconnected { flags = flags | VOICE_CTRL_FLAG_DISCONNECTED }
+    let has_group = ctrl.group_id.is_some()
+    if has_group { flags = flags | VOICE_CTRL_FLAG_HAS_GROUP }
+    if ctrl.spectator_interaction { flags = flags | VOICE_CTRL_FLAG_SPECTATOR_INTERACTION }
+    if ctrl.allow_pings { flags = flags | VOICE_CTRL_FLAG_ALLOW_PINGS }
+    w.write_u8(flags)
+    if has_group {
+        w.write_u8(ctrl.group_type.to_i16().to_u8())
+    } else {
+        w.write_u8(0u8)
+    }
+    w.write_u8(0u8) // reserved
+    match ctrl.group_id {
+        .Some(gid) => w.write_uuid(gid),
+        .None => w.write_uuid(Uuid128.nil()),
+    }
+    let max_d = if std.f64.is_finite(ctrl.max_voice_distance) && ctrl.max_voice_distance > 0.0 {
+        ctrl.max_voice_distance
+    } else {
+        DEFAULT_VOICE_DISTANCE
+    }
+    let wh_d = if std.f64.is_finite(ctrl.whisper_distance) && ctrl.whisper_distance > 0.0 {
+        ctrl.whisper_distance
+    } else {
+        DEFAULT_WHISPER_DISTANCE
+    }
+    let bc_r = if std.f64.is_finite(ctrl.broadcast_range) {
+        ctrl.broadcast_range
+    } else {
+        -1.0
+    }
+    w.write_f64_be(max_d)
+    w.write_f64_be(wh_d)
+    w.write_f64_be(bc_r)
+    w.write_i32_be(ctrl.keep_alive_ms)
+    w.into_vec()
+}
+
+/// Strictly decodes a fixed 52-byte `XBV1` host state update frame.
+pub fn decode_voice_state_ctrl(data: [u8]) -> Option<VoiceStateCtrl> {
+    if data.len() != VOICE_CTRL_STATE_LEN {
+        return .None
+    }
+    if data[0] != 0x58u8 || data[1] != 0x42u8 || data[2] != 0x56u8 || data[3] != 0x31u8 {
+        return .None
+    }
+    if data[4] != VOICE_CTRL_STATE_VERSION {
+        return .None
+    }
+    let flags = data[5]
+    if (flags & 0xE0u8) != 0u8 {
+        return .None
+    }
+    let gtype_raw = data[6]
+    if gtype_raw > 2u8 || data[7] != 0u8 {
+        return .None
+    }
+    let disabled = (flags & VOICE_CTRL_FLAG_DISABLED) != 0u8
+    let disconnected = (flags & VOICE_CTRL_FLAG_DISCONNECTED) != 0u8
+    let has_group = (flags & VOICE_CTRL_FLAG_HAS_GROUP) != 0u8
+    let spectator_interaction = (flags & VOICE_CTRL_FLAG_SPECTATOR_INTERACTION) != 0u8
+    let allow_pings = (flags & VOICE_CTRL_FLAG_ALLOW_PINGS) != 0u8
+    let r = BufReader.new(data[8u64..VOICE_CTRL_STATE_LEN])
+    let .Ok(gid) = try { r.read_uuid()? } else { return .None }
+    let .Ok(max_d) = try { r.read_f64_be()? } else { return .None }
+    let .Ok(wh_d) = try { r.read_f64_be()? } else { return .None }
+    let .Ok(bc_r) = try { r.read_f64_be()? } else { return .None }
+    let .Ok(keep_alive_ms) = try { r.read_i32_be()? } else { return .None }
+    if !std.f64.is_finite(max_d) || max_d <= 0.0 {
+        return .None
+    }
+    if !std.f64.is_finite(wh_d) || wh_d <= 0.0 || !std.f64.is_finite(bc_r) {
+        return .None
+    }
+    let group_id: Option<Uuid128> = if has_group {
+        .Some(gid)
+    } else {
+        if gtype_raw != 0u8 || !gid.is_nil() {
+            return .None
+        }
+        .None
+    }
+    let group_type = VoiceGroupType.from_i16(gtype_raw.to_i16())
+    .Some(VoiceStateCtrl {
+        disabled,
+        disconnected,
+        group_id,
+        group_type,
+        max_voice_distance: max_d,
+        whisper_distance: wh_d,
+        broadcast_range: bc_r,
+        keep_alive_ms,
+        spectator_interaction,
+        allow_pings,
+    })
 }

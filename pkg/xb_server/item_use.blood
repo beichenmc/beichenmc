@@ -126,8 +126,12 @@ pub fn effective_components(srv: ServerState, stack: xb_menu.ItemStack) -> xb_nb
     base
 }
 
-/// Effective value of one component key, preferring the stack patch.
+/// Effective value of one component key, preferring the stack patch and
+/// honoring `!key` removal markers.
 pub fn item_component_tag(srv: ServerState, stack: xb_menu.ItemStack, key: str) -> Option<xb_nbt.NbtTag> {
+    if stack.components.contains("!$key") {
+        return .None
+    }
     if stack.components.get_cloned(key) is .Some(tag) {
         return .Some(move tag)
     }
@@ -148,6 +152,9 @@ pub fn item_component_tag(srv: ServerState, stack: xb_menu.ItemStack, key: str) 
 }
 
 pub fn item_has_component(srv: ServerState, stack: xb_menu.ItemStack, key: str) -> bool {
+    if stack.components.contains("!$key") {
+        return false
+    }
     if stack.components.contains(key) {
         return true
     }
@@ -568,6 +575,47 @@ pub fn emit_consume_cadence(
     )
 }
 
+// Recipients are held outside srv.sessions during use, splash and area ticks.
+// Build only the recipient snapshot, not an online roster per area target.
+priv fn player_effect_allowed(
+    mut srv: ServerState, mut s: Session, kind: xb_player.EffectKind, amp: u8,
+) -> bool needs { xb_net.NetTransport, xb_plugins.HotLoader } {
+    if s.vitals.dead { return false }
+    if srv.hot_plugins.is_empty() { return true }
+    let conn = s.conn_id
+    let actor = xb_plugins.HotActorMeta {
+        actor_id: conn.raw,
+        actor_name: s.name.clone(),
+        actor_uuid: s.uuid.to_dashed_str(),
+        actor_op_level: ac_op_level(srv, s),
+        actor_gamemode: s.vitals.gamemode.to_wire_u8(),
+        actor_health: s.vitals.health,
+        pos_x: s.x,
+        pos_y: s.y,
+        pos_z: s.z,
+        meta_prefix: srv.plugin_prefixes.lookup(s.name) ?? "",
+        meta_suffix: srv.plugin_suffixes.lookup(s.name) ?? "",
+        meta_chat_color: srv.plugin_chat_colors.lookup(s.name) ?? "",
+        actor_inventory_snap: serialize_inventory_snap(srv, s.inventory),
+        online_players: [],
+    }
+    let actions = take_actions_buf(mut srv)
+    let decision = srv.hot_plugins.dispatch_combat_event(
+        xb_api.HOT_EVENT_PLAYER_EFFECT, srv.tick, srv.play_conns.len(), actor,
+        0u64, "", amp.to_f64(), s7_effect_name(kind), mut actions,
+    )
+    if actions.is_empty() {
+        restore_actions_buf(mut srv, move actions)
+    } else {
+        let held = std.mem.replace(mut s, Session.new(conn, ""))
+        srv.sessions.insert(conn.raw, move held)
+        apply_and_restore_actions(mut srv, move actions)
+        let .Some(back) = srv.sessions.remove(conn.raw) else { return false }
+        let _ = std.mem.replace(mut s, move back)
+    }
+    !(decision is .Cancel { .. }) && !s.vitals.dead
+}
+
 /// Applies one status effect instance to a session and syncs it to the client.
 pub fn apply_effect_to_session(
     mut srv: ServerState,
@@ -577,7 +625,7 @@ pub fn apply_effect_to_session(
     duration_ticks: i32,
     show_particles: bool,
     show_icon: bool,
-) needs { xb_net.NetTransport } {
+) needs { xb_net.NetTransport, xb_plugins.HotLoader } {
     apply_effect_to_session_from(mut srv, mut s, kind, amplifier, duration_ticks, show_particles, show_icon, -1i32)
 }
 
@@ -590,11 +638,9 @@ pub fn apply_effect_to_session_from(
     show_particles: bool,
     show_icon: bool,
     source_eid: i32,
-) needs { xb_net.NetTransport } {
-    if s.vitals.dead {
-        return
-    }
-    let amp = if amplifier > 255u8 { 255u8 } else { amplifier }
+) needs { xb_net.NetTransport, xb_plugins.HotLoader } {
+    let amp = amplifier
+    if !player_effect_allowed(mut srv, mut s, kind, amp) { return }
     if kind == xb_player.EffectKind.InstantHealth || kind == xb_player.EffectKind.InstantDamage {
         let heal = xb_player.apply_instant_health_or_damage(kind, amp.to_i32(), false)
         if kind == xb_player.EffectKind.InstantHealth {
@@ -625,18 +671,23 @@ pub fn apply_effect_to_session_from(
     let inst = xb_player.EffectInstance.new(kind, amp, duration_ticks)
     inst.show_particles = show_particles
     inst.show_icon = show_icon
-    xb_player.apply(mut s.vitals.effects, inst)
-    if kind == xb_player.EffectKind.Absorption {
-        let grant = xb_player.absorption_for_amplifier(amp.to_i32())
-        if grant > s.vitals.absorption {
-            s.vitals.absorption = grant
-        }
-    }
-    let _ = send_update_mob_effect(mut srv, s.conn_id, s.entity_id, inst)
+    apply_visible_effect(mut srv, mut s, inst)
     sync_session_to_entity_table(mut srv, s)
     let _ = send_set_health(mut srv, s.conn_id, s.vitals)
     flush_player_metadata_if_dirty(mut srv, mut s)
     adv_on_effects_changed_session(mut srv, s, source_eid)
+}
+
+priv fn apply_visible_effect(mut srv: ServerState, mut s: Session, inst: xb_player.EffectInstance) needs { xb_net.NetTransport } {
+    let prev = xb_player.get_effect(s.vitals.effects, inst.kind)
+    xb_player.apply(mut s.vitals.effects, inst)
+    let .Some(active) = xb_player.get_effect(s.vitals.effects, inst.kind) else { return }
+    if prev is .Some(old) && active == old { return }
+    if active.kind == .Absorption {
+        let grant = xb_player.absorption_for_amplifier(active.amplifier.to_i32())
+        s.vitals.absorption = std.f32.max(s.vitals.absorption, grant)
+    }
+    let _ = send_update_mob_effect_with_blend(mut srv, s.conn_id, s.entity_id, active, prev.is_none())
 }
 
 /// Removes one status effect from a session and notifies the client.
@@ -645,7 +696,7 @@ pub fn remove_effect_from_session(
     mut s: Session,
     kind: xb_player.EffectKind,
 ) needs { xb_net.NetTransport } {
-    if xb_player.remove(mut s.vitals.effects, kind) {
+    if xb_player.remove_effect(mut s.vitals, kind) {
         let _ = send_remove_mob_effect(mut srv, s.conn_id, s.entity_id, kind)
         flush_player_metadata_if_dirty(mut srv, mut s)
         adv_on_effects_changed_session(mut srv, s, -1i32)
@@ -684,7 +735,7 @@ priv fn apply_parsed_effect(
     mut srv: ServerState,
     mut s: Session,
     parsed: (xb_player.EffectKind, u8, i32, bool, bool, bool),
-) needs { xb_net.NetTransport } {
+) needs { xb_net.NetTransport, xb_plugins.HotLoader } {
     let (kind, amp, dur, ambient, show_particles, show_icon) = parsed
     let _ = ambient
     apply_effect_to_session(mut srv, mut s, kind, amp, dur, show_particles, show_icon)
@@ -696,7 +747,7 @@ pub fn apply_on_consume_effects(
     mut s: Session,
     stack: xb_menu.ItemStack,
     def: ConsumableDef,
-) needs { xb_net.NetTransport } {
+) needs { xb_net.NetTransport, xb_plugins.HotLoader } {
     let _ = def
     let .Some(tag) = item_component_tag(srv, stack, "minecraft:consumable") else { return }
     let .Compound(comp) = tag else { return }
@@ -811,7 +862,7 @@ priv fn remove_effect_tag(mut srv: ServerState, mut s: Session, tag_name_raw: st
         "minecraft:night_vision", "minecraft:hunger", "minecraft:poison", "minecraft:wither",
         "minecraft:health_boost", "minecraft:absorption", "minecraft:saturation",
         "minecraft:glowing", "minecraft:levitation", "minecraft:luck", "minecraft:unluck",
-        "minecraft:slow_falling", "minecraft:conduit_power", "minecraft:dolphin_grace",
+        "minecraft:slow_falling", "minecraft:conduit_power", "minecraft:dolphins_grace",
         "minecraft:bad_omen", "minecraft:hero_of_the_village", "minecraft:darkness",
         "minecraft:trial_omen", "minecraft:raid_omen", "minecraft:wind_charged",
         "minecraft:weaving", "minecraft:oozing", "minecraft:infested", "minecraft:freezing",
@@ -974,11 +1025,20 @@ pub fn complete_consumable_use(
     mut srv: ServerState,
     mut s: Session,
     hand_entity_event: bool,
-) -> str needs { xb_net.NetTransport } {
+) -> str needs { xb_net.NetTransport, xb_plugins.HotLoader } {
     let slot_raw = if s.use_item_hand == 1 { xb_menu.SLOT_OFFHAND } else { xb_menu.selected_slot_index(s.inventory) }
     let slot = if slot_raw >= xb_menu.INV_SLOT_COUNT { 0u64 } else { slot_raw }
     let held = if slot < s.inventory.slots.len() { xb_menu.clone_stack(s.inventory.slots[slot]) } else { xb_menu.ItemStack.empty() }
     let item_name = item_name_by_id(srv, held.item_id)
+    if s.vitals.dead || s.vitals.gamemode == .Spectator {
+        s.is_using_item = false
+        s.shield_blocking = false
+        s.use_item_ticks_remaining = 0
+        s.use_item_elapsed = 0
+        sync_session_to_entity_table(mut srv, s)
+        flush_player_metadata_if_dirty(mut srv, mut s)
+        return item_name
+    }
     let is_creative = s.vitals.gamemode == .Creative
 
     if hand_entity_event {
@@ -1013,12 +1073,7 @@ pub fn complete_consumable_use(
             let old_food = s.vitals.food.food
             let new_food = xb_math.clamp_i32(old_food + food.nutrition, 0, xb_player.MAX_FOOD_LEVEL)
             s.vitals.food.food = new_food
-            let gained = (new_food - old_food).to_f32()
-            let added_sat = if food.nutrition > 0 {
-                food.saturation * gained / food.nutrition.to_f32()
-            } else {
-                food.saturation
-            }
+            let added_sat = food.saturation
             let cur_sat = s.vitals.food.saturation
             let cap = new_food.to_f32()
             let next_sat = std.f32.min(cur_sat + added_sat, cap)
@@ -1112,6 +1167,16 @@ pub fn complete_consumable_use(
     if !item_name.is_empty() {
         award_item_used_holder(mut srv, s.name, item_name)
     }
+    let consumed_custom_id = mod_custom_item_id_of_stack(srv, held) ?? ""
+    queue_plugin_item_consume_committed(
+        mut srv,
+        s.conn_id.raw,
+        cdim,
+        slot,
+        held.item_id,
+        item_name,
+        consumed_custom_id,
+    )
     if item_name.is_empty() { "" } else { item_name }
 }
 
@@ -1140,7 +1205,7 @@ pub fn tipped_arrow_stack_for_id(srv: ServerState, pot_id: u8) -> xb_menu.ItemSt
 }
 
 /// Applies `SuspiciousStewEffects` entries (default duration 160).
-pub fn apply_stew_effects(mut srv: ServerState, mut s: Session, stack: xb_menu.ItemStack) needs { xb_net.NetTransport } {
+pub fn apply_stew_effects(mut srv: ServerState, mut s: Session, stack: xb_menu.ItemStack) needs { xb_net.NetTransport, xb_plugins.HotLoader } {
     let .Some(tag) = item_component_tag(srv, stack, "minecraft:suspicious_stew_effects") else { return }
     let .List(list) = tag else { return }
     for i in 0..list.len() {
@@ -1150,7 +1215,8 @@ pub fn apply_stew_effects(mut srv: ServerState, mut s: Session, stack: xb_menu.I
                 if c.get_str("id") is .Some(id) {
                     if xb_player.EffectKind.from_name(id) is .Some(kind) {
                         let dur = component_f64(c, "duration", 160.0).to_i32()
-                        apply_effect_to_session(mut srv, mut s, kind, 0u8, if dur <= 0 { 160 } else { dur }, true, true)
+                        let eff_dur = if dur == -1 { -1 } else if dur <= 0 { 160 } else { dur }
+                        apply_effect_to_session(mut srv, mut s, kind, 0u8, eff_dur, true, true)
                     }
                 }
             },
@@ -1167,7 +1233,7 @@ pub fn apply_potion_contents_to_session(
     stack: xb_menu.ItemStack,
     attenuation: f32,
     splash: bool,
-) needs { xb_net.NetTransport } {
+) needs { xb_net.NetTransport, xb_plugins.HotLoader } {
     apply_potion_contents_to_session_from(mut srv, mut s, stack, attenuation, splash, -1i32)
 }
 
@@ -1178,7 +1244,7 @@ pub fn apply_potion_contents_to_session_from(
     attenuation: f32,
     splash: bool,
     source_eid: i32,
-) needs { xb_net.NetTransport } {
+) needs { xb_net.NetTransport, xb_plugins.HotLoader } {
     let atten = xb_math.clamp_finite_f32(attenuation, 0.0f32, 1.0f32)
     if atten <= 0.0f32 {
         return
@@ -1256,7 +1322,7 @@ pub fn apply_named_potion(
     attenuation: f32,
     splash: bool,
     duration_scale: f32,
-) needs { xb_net.NetTransport } {
+) needs { xb_net.NetTransport, xb_plugins.HotLoader } {
     let name = strip_mc_name(raw_name)
     let base = if name.starts_with("long_") { name[5..name.len()].clone() }
         else if name.starts_with("strong_") { name[7..name.len()].clone() }
@@ -1265,6 +1331,7 @@ pub fn apply_named_potion(
 
     let amp: u8 = if is_strong { 1u8 } else { 0u8 }
     if base == "healing" {
+        if !player_effect_allowed(mut srv, mut s, .InstantHealth, amp) { return }
         let heal = xb_player.apply_instant_health_or_damage(.InstantHealth, amp.to_i32(), false) * attenuation
         if heal > 0.0f32 {
             s.vitals.health = xb_math.clamp_finite_f32(s.vitals.health + heal, 0.0f32, s.vitals.max_health)
@@ -1274,6 +1341,7 @@ pub fn apply_named_potion(
         return
     }
     if base == "harming" {
+        if !player_effect_allowed(mut srv, mut s, .InstantDamage, amp) { return }
         let dmg = -xb_player.apply_instant_health_or_damage(.InstantDamage, amp.to_i32(), false) * attenuation
         if dmg > 0.0f32 {
             let hurt = session_hurt_state(srv, s)
@@ -1401,8 +1469,11 @@ pub fn start_item_use(
     slot_idx: u64,
     item_name: str,
     stack: xb_menu.ItemStack,
-) -> bool needs { xb_net.NetTransport } {
+) -> bool needs { xb_net.NetTransport, xb_plugins.HotLoader } {
     if slot_idx >= s.inventory.slots.len() {
+        return false
+    }
+    if s.vitals.dead || s.vitals.gamemode == .Spectator {
         return false
     }
     if use_cooldown_of(srv, stack) is .Some(cd) {
@@ -1414,7 +1485,7 @@ pub fn start_item_use(
         start_kinetic_use_player(mut srv, mut s, hand, slot_idx, stack)
         return true
     }
-    let is_creative = s.vitals.gamemode.is_invulnerable() || s.vitals.gamemode == .Creative
+    let is_creative = s.vitals.gamemode == .Creative
     if consumable_of(srv, stack) is .Some(cdef) {
         if food_of(srv, stack) is .Some(food) {
             let can_eat = is_creative || food.can_always_eat || s.vitals.food.food < xb_player.MAX_FOOD_LEVEL
@@ -1862,34 +1933,60 @@ pub fn use_firework_rocket_air(
     if !gliding {
         return false
     }
-    let flight = {
-        let comps = effective_components(srv, stack)
-        if comps.get_compound("minecraft:fireworks") is .Some(fw) {
-            fw.get_byte("flight_duration") ?? 1i8
-        } else {
-            1i8
-        }
-    }
-    let lifetime = 10 * (1 + flight.to_i32()) + srv.stage8.rng.next_int_bounded(6) + srv.stage8.rng.next_int_bounded(7)
+    launch_held_firework(mut srv, mut s, slot, stack, s.x, s.y + 0.5, s.z, true)
+}
+
+priv fn firework_flight(srv: ServerState, stack: xb_menu.ItemStack) -> i8 {
+    let comps = effective_components(srv, stack)
+    if comps.get_compound("minecraft:fireworks") is .Some(fw) { return fw.get_byte("flight_duration") ?? 1i8 }
+    1i8
+}
+
+priv fn firework_lifetime(mut srv: ServerState, stack: xb_menu.ItemStack) -> i32 {
+    10 * (1 + firework_flight(srv, stack).to_i32()) + srv.stage8.rng.next_int_bounded(6) + srv.stage8.rng.next_int_bounded(7)
+}
+
+priv fn launch_held_firework(mut srv: ServerState, mut s: Session, slot: u64, stack: xb_menu.ItemStack,
+    x: f64, y: f64, z: f64, attached: bool,
+) -> bool needs { xb_net.NetTransport } {
     let nbt = xb_nbt.NbtCompound.new()
     nbt.put_int("Life", 0)
+    let lifetime = firework_lifetime(mut srv, stack)
     nbt.put_int("LifeTime", lifetime)
     nbt.put_int("FireworkOwner", s.entity_id)
+    let flight = firework_flight(srv, stack)
     nbt.put_int("FlightDuration", flight.to_i32())
     nbt.put_compound("item", stack_to_template_nbt(srv, stack))
-    // Vanilla firework boost: velocity away from player view plus drag.
-    let boost = 0.1f64 * (1.0 + flight.to_f64() * 0.5) + 0.5
-    let (dx, dy, dz) = wi_view_vector(s.yaw, s.pitch)
-    s.vel_x += dx * boost
-    s.vel_y += dy * boost + 0.1
-    s.vel_z += dz * boost
-    send_entity_motion_all(mut srv, s.entity_id, s.vel_x, s.vel_y, s.vel_z)
-    let keep = xb_nbt.clone_compound(nbt)
-    let fres = s8_summon_extra(mut srv, "minecraft:firework_rocket", s.x, s.y + 0.5, s.z, .Some(move nbt))
-    if fres is .Ok(_) && srv.stage8.last_summon_eid > 0i32 {
-        srv.stage7.extra_summon_nbt.insert(srv.stage8.last_summon_eid.cast_unsigned(), keep)
+    if !attached {
+        let motion = xb_nbt.NbtList.with_capacity(3u64)
+        motion.push(.Double(0.0))
+        motion.push(.Double(0.05))
+        motion.push(.Double(0.0))
+        nbt.put_list("Motion", move motion)
     }
-    broadcast_sound(mut srv, "minecraft:entity.firework_rocket.launch", xb_proto.SOUND_SRC_NEUTRAL, s.x, s.y + 1.0, s.z, 1.0f32, 1.0f32, .None)
+    let keep = xb_nbt.clone_compound(nbt)
+    let previous = srv.stage8.pending_dim
+    srv.stage8.pending_dim = s8_dim_to_u8(stage10_player_dim(srv.stage10, s.conn_id.raw))
+    let fres = s8_summon_extra(mut srv, "minecraft:firework_rocket", x, y, z, .Some(move nbt))
+    srv.stage8.pending_dim = previous
+    if fres is .Err(_) { return false }
+    let eid = srv.stage8.last_summon_eid
+    srv.stage7.extra_summon_nbt.insert(eid.cast_unsigned(), keep)
+    for i in 0..srv.stage8.extras.len() {
+        if srv.stage8.extras[i].entity_id == eid {
+            s8_extra_send_firework_meta(mut srv, srv.stage8.extras[i])
+            break
+        }
+    }
+    if attached {
+        let boost = 0.1f64 * (1.0 + flight.to_f64() * 0.5) + 0.5
+        let (dx, dy, dz) = wi_view_vector(s.yaw, s.pitch)
+        s.vel_x += dx * boost
+        s.vel_y += dy * boost + 0.1
+        s.vel_z += dz * boost
+        send_entity_motion_all(mut srv, s.entity_id, s.vel_x, s.vel_y, s.vel_z)
+    }
+
     let _ = consume_held_or_creative(mut srv, mut s, slot, .None)
     award_item_used_holder(mut srv, s.name, "minecraft:firework_rocket")
     true
@@ -1947,10 +2044,9 @@ pub fn use_ender_eye_air(
     let adx = s.x - tx
     let adz = s.z - tz
     adv_on_used_ender_eye_session(mut srv, s, adx * adx + adz * adz)
-    broadcast_swing(mut srv, s.entity_id, if hand == 1 { 1 } else { 0 }, .Some(s.conn_id.raw))
+    observer_swing(mut srv, s.entity_id, hand)
     true
 }
-
 /// Shared armour durability for `equippable` items (elytra/armor) and tool items.
 pub fn damage_held_tool(
     mut srv: ServerState,
@@ -2176,6 +2272,8 @@ pub fn item_use_on_entity(
             award_item_used_holder(mut srv, s.name, held_name)
             handled = true
         }
+    } else if kind == .Wolf && (held_name == "minecraft:wolf_armor" || held_name == "minecraft:shears" || held_name == "minecraft:armadillo_scute") {
+        handled = wolf_armor_interact(mut srv, mut s, ueid, slot, held_name, stack, mx, my, mz)
     } else if held_name == "minecraft:shears" {
         handled = shears_on_mob(mut srv, mut s, ueid, kind, mx, my, mz, slot)
     } else if held_name == "minecraft:bucket" {
@@ -2201,13 +2299,7 @@ pub fn item_use_on_entity(
         broadcast_sound(mut srv, "minecraft:entity.horse.armor", xb_proto.SOUND_SRC_NEUTRAL, mx, my + 0.8, mz, 1.0f32, 1.0f32, .None)
         award_item_used_holder(mut srv, s.name, held_name)
         handled = true
-    } else if held_name == "minecraft:wolf_armor" && kind == .Wolf {
-        equip_mob_nbt_item(mut srv, ueid, "body", stack)
-        send_mob_metadata_and_equipment(mut srv, ueid)
-        let _ = consume_held_or_creative(mut srv, mut s, slot, .None)
-        broadcast_sound(mut srv, "minecraft:item.armor.equip_wolf", xb_proto.SOUND_SRC_NEUTRAL, mx, my + 0.8, mz, 1.0f32, 1.0f32, .None)
-        award_item_used_holder(mut srv, s.name, held_name)
-        handled = true
+
     } else if held_name == "minecraft:golden_apple" && kind == .ZombieVillager {
         if mob_effects_has(srv, ueid, .Weakness) {
             let roll = srv.stage8.rng.next_int_bounded(2401)
@@ -2385,6 +2477,59 @@ priv fn equip_mob_nbt_item(mut srv: ServerState, ueid: u32, key: str, stack: xb_
     srv.stage8.mob_nbt_extra.insert(ueid, move es)
 }
 
+priv fn clear_wolf_body(mut srv: ServerState, id: u32) needs { xb_net.NetTransport } {
+    if srv.stage8.mob_nbt_extra.remove(id) is .Some(extra) {
+        if extra.get_compound("equipment") is .Some(eq) {
+            let _ = eq.remove("body")
+            extra.put_compound("equipment", move eq)
+        }
+        srv.stage8.mob_nbt_extra.insert(id, move extra)
+    }
+    send_mob_metadata_and_equipment(mut srv, id)
+}
+
+priv fn wolf_armor_interact(mut srv: ServerState, mut s: Session, id: u32, slot: u64, name: str,
+    held: xb_menu.ItemStack, x: f64, y: f64, z: f64) -> bool needs { xb_net.NetTransport } {
+    let extra = cf_extra_of(srv, id)
+    if !cf_is_owner(extra, s.uuid) || s8_mob_is_baby(srv, id) { return false }
+    let body: Option<xb_nbt.NbtCompound> = match extra.get_compound("equipment") {
+        .Some(eq) => eq.get_compound("body"),
+        .None => .None,
+    }
+    let w = match srv.stage8.passive_store.wolves.lookup(id) { .Some(state) => state, .None => xb_mobs.WolfState.new(0u8) }
+    w.tamed = true
+    if name == "minecraft:wolf_armor" {
+        if body.is_some() || !xb_mobs.wolf_equip_armor(mut w) { return false }
+        w.armor_durability = std.num.max(1, w.armor_durability - held.damage.to_i32())
+        equip_mob_nbt_item(mut srv, id, "body", held)
+        send_mob_metadata_and_equipment(mut srv, id)
+        let _ = consume_held_or_creative(mut srv, mut s, slot, .None)
+        broadcast_sound(mut srv, "minecraft:item.armor.equip_wolf", xb_proto.SOUND_SRC_NEUTRAL, x, y + 0.8, z, 1.0f32, 1.0f32, .None)
+    } else {
+        let .Some(tag) = body else { return false }
+        let .Some(armor) = s8_stack_from_template(srv, tag) else { return false }
+        if item_name_by_id(srv, armor.item_id) != "minecraft:wolf_armor" { return false }
+        if !w.has_armor {
+            w.has_armor = true
+            w.armor_durability = extra.get_int("ArmorDurability") ?? (xb_mobs.WOLF_ARMOR_MAX_DURABILITY - armor.damage.to_i32())
+        }
+        if name == "minecraft:shears" {
+            let .Some(remain) = xb_mobs.wolf_shear_armor(mut w) else { return false }
+            armor.damage = std.num.max(0, xb_mobs.WOLF_ARMOR_MAX_DURABILITY - remain).to_u16()
+            clear_wolf_body(mut srv, id)
+            let _ = drop_at(mut srv, x, y + 0.5, z, move armor)
+            let _ = damage_held_tool(mut srv, mut s, slot, 1u16)
+        } else {
+            if !(extra.get_bool("Sitting") ?? false) || !xb_mobs.wolf_repair_armor_with_scute(mut w) { return false }
+            let _ = consume_held_or_creative(mut srv, mut s, slot, .None)
+        }
+    }
+    smp_extra_set_i32(mut srv, id, "ArmorDurability", w.armor_durability)
+    srv.stage8.passive_store.wolves.insert(id, w)
+    award_item_used_holder(mut srv, s.name, name)
+    true
+}
+
 priv fn shears_on_mob(
     mut srv: ServerState,
     mut s: Session,
@@ -2396,13 +2541,17 @@ priv fn shears_on_mob(
     slot: u64,
 ) -> bool needs { xb_net.NetTransport } {
     if kind == .Sheep {
-        if mob_extra_bool(srv, ueid, "Sheared") {
+        if mob_extra_bool(srv, ueid, "Sheared") || s8_mob_is_baby(srv, ueid) {
             return false
         }
         let color = mob_extra_i32(srv, ueid, "Color", 0)
-        let table_id = "minecraft:shearing/sheep/${dye_name_for_color(color)}"
-        roll_loot_and_drop(mut srv, table_id, mx, my, mz)
+        if srv.stage7.gamerules.do_mob_loot {
+            let table_id = "minecraft:shearing/sheep/${dye_name_for_color(color)}"
+            roll_loot_and_drop(mut srv, table_id, mx, my, mz)
+        }
         mob_extra_set_bool(mut srv, ueid, "Sheared", true)
+        let dim = ir_mob_dim_u8(srv, ueid.cast_signed())
+        game_event_dispatch(mut srv, dim, GE_SHEAR, mx, my, mz, s.entity_id)
         send_mob_metadata_and_equipment(mut srv, ueid)
         let _ = damage_held_tool(mut srv, mut s, slot, 1u16)
         broadcast_sound(mut srv, "minecraft:entity.sheep.shear", xb_proto.SOUND_SRC_NEUTRAL, mx, my + 0.8, mz, 1.0f32, 1.0f32, .None)
@@ -2512,6 +2661,7 @@ priv fn lead_on_mob(
 ) -> bool needs { xb_net.NetTransport } {
     if srv.stage8.mobs.leashed_to.contains(ueid) {
         let _ = xb_mobs.detach_leash(mut srv.stage8.mobs, ueid)
+        update_leash(mut srv, ueid, 0u32, 0u64)
         if new_item_stack_by_name(srv, "minecraft:lead", 1u8) is .Some(lead_st) {
             let _ = drop_at(mut srv, mx, my + 1.0, mz, move lead_st)
         }
@@ -2520,6 +2670,7 @@ priv fn lead_on_mob(
     }
     let holder = s.entity_id.cast_unsigned()
     if xb_mobs.attach_leash(mut srv.stage8.mobs, ueid, holder) {
+        update_leash(mut srv, ueid, holder, s.conn_id.raw)
         let _ = consume_held_or_creative(mut srv, mut s, slot, .None)
         broadcast_sound(mut srv, "minecraft:item.lead.tied", xb_proto.SOUND_SRC_NEUTRAL, mx, my + 0.8, mz, 1.0f32, 1.0f32, .None)
         award_item_used_holder(mut srv, s.name, "minecraft:lead")
@@ -2559,12 +2710,10 @@ priv fn feed_mob_by_tag(
     }
     if !is_food {
         // Taming a wolf with a bone (not a food tag entry).
-        if kind == .Wolf && held_name == "minecraft:bone" && !srv.stage8.mobs.tame_owners.contains(ueid) {
+        if kind == .Wolf && held_name == "minecraft:bone" && !mob_extra_bool(srv, ueid, "Tame") {
             let roll = srv.stage8.rng.next_int_bounded(3)
             if roll == 0 {
-                srv.stage8.mobs.tame_owners.insert(ueid, s.entity_id.cast_unsigned())
-                mob_extra_set_bool(mut srv, ueid, "Tame", true)
-                send_mob_metadata_and_equipment(mut srv, ueid)
+                cf_apply_tame_success(mut srv, ueid, kind, s.uuid, s.entity_id.cast_unsigned(), true)
                 srv.writer.clear()
                 xb_proto.EntityEvent { entity_id: ueid.cast_signed(), event_id: 7i8 }.encode(mut srv.writer)
                 tr_broadcast_to_trackers(mut srv, ueid.cast_signed(), xb_proto.PLAY_CB_ENTITY_EVENT)

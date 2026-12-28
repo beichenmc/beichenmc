@@ -92,6 +92,7 @@ pub fn HotPluginManager.rollback_plugin(
     let ctx_handle = mgr.entries[idx].ctx_handle
     let discard: Vec<xb_api.PluginAction> = []
     let _ = invoke_entry_lifecycle_ret(
+        name,
         on_event_fn,
         ctx_handle,
         xb_api.HOT_EVENT_HEALTH_CHECK,
@@ -129,6 +130,9 @@ priv fn load_plugin_internal(
     check_dlopen_budget(mut mgr)
 
     let init_ctx = xb_api.HotPluginContext.new(name)
+    if mgr.server_capacity > 0u32 {
+        init_ctx.kv.insert("host.server.max_players", "${mgr.server_capacity}")
+    }
     if mgr.persisted_store.get_view(name) is .Some(preloaded) {
         let keys = preloaded.keys_view()
         for i in 0..keys.len() {
@@ -139,8 +143,10 @@ priv fn load_plugin_internal(
         }
     }
     let ctx_handle = std.hot.box_new(move init_ctx)
+    apply_initial_dedicated_false(ctx_handle)
     let actions: Vec<xb_api.PluginAction> = []
     let load_ret = invoke_entry_lifecycle_ret(
+        name,
         opened.on_event_fn,
         ctx_handle,
         xb_api.HOT_EVENT_LOAD,
@@ -158,6 +164,7 @@ priv fn load_plugin_internal(
     }
     if fire_mod_register {
         let reg_ret = invoke_entry_lifecycle_ret(
+            name,
             opened.on_event_fn,
             ctx_handle,
             xb_api.HOT_EVENT_MOD_REGISTER,
@@ -191,6 +198,8 @@ priv fn load_plugin_internal(
         verify_until_tick: 0u64,
         schema_verified: opened.schema_verified,
         is_mod,
+        declared_game: entry_has_declared_schema(ctx_handle),
+        injected_perm_keys: [],
     })
     .Ok(actions)
 }
@@ -253,7 +262,7 @@ pub fn HotPluginManager.reload_plugin(
         .Some(p) => p.clone(),
         .None => mgr.entries[idx].path.clone(),
     }
-    let require_schema = mgr.require_schema_hash || mgr.entries[idx].is_mod
+    let require_schema = mgr.require_schema_hash || mgr.entries[idx].is_mod || mgr.entries[idx].schema_verified
     let opened = match open_and_validate_opts(target_path, require_schema, .None) {
         .Ok(v) => v,
         .Err(e) => return .Err(e),
@@ -302,8 +311,11 @@ pub fn HotPluginManager.reload_plugin(
     mgr.entries[idx].quarantined_at_tick = 0u64
     mgr.entries[idx].fault_ticks.clear()
 
+    let declared_before = refresh_all_declared_games(mut mgr)
+    apply_dedicated_flag_for_entry(mut mgr, idx, declared_before)
     let actions: Vec<xb_api.PluginAction> = []
     let rc = invoke_entry_lifecycle_ret(
+        name,
         opened.on_event_fn,
         ctx_handle,
         xb_api.HOT_EVENT_RELOAD,
@@ -314,6 +326,7 @@ pub fn HotPluginManager.reload_plugin(
     )
     let final_rc = if rc >= 0i32 {
         invoke_entry_lifecycle_ret(
+            name,
             opened.on_event_fn,
             ctx_handle,
             xb_api.HOT_EVENT_HEALTH_CHECK,
@@ -334,6 +347,7 @@ pub fn HotPluginManager.reload_plugin(
         )
         return .Err("plugin '$name' failed reload verification (ret=$final_rc); auto-rolled back to rev #$old_rev")
     }
+    refresh_entry_declared_game(mut mgr, idx)
     .Ok(actions)
 }
 
@@ -354,6 +368,7 @@ pub fn HotPluginManager.unload_plugin(
     let actions: Vec<xb_api.PluginAction> = []
     if !mgr.entries[idx].quarantined {
         invoke_entry_lifecycle(
+            name,
             on_event_fn,
             ctx_handle,
             xb_api.HOT_EVENT_UNLOAD,
@@ -389,13 +404,18 @@ pub fn HotPluginManager.unload_plugin(
         cur += 1u64
     }
     mgr.entries = move keep
+    if mgr.entries.is_empty() {
+        mgr.observing_commits = false
+        mgr.observing_damage = false
+    }
     .Ok(actions)
 }
 
-pub fn HotPluginManager.dispatch_tick(
+pub fn HotPluginManager.dispatch_tick_with_players(
     mut mgr: HotPluginManager,
     tick: u64,
     players_online: u64,
+    online_players: [str],
     mut out_actions: Vec<xb_api.PluginAction>,
 ) needs { HotLoader } {
     if mgr.entries.is_empty() { return }
@@ -403,7 +423,8 @@ pub fn HotPluginManager.dispatch_tick(
         if mgr.entries[i].quarantined { continue }
         let on_event_fn = mgr.entries[i].on_event_fn
         let ctx_handle = mgr.entries[i].ctx_handle
-        let ret = invoke_entry_simple_ret(
+        let ret = invoke_entry_simple_with_players_ret(
+            mgr.entries[i].name,
             on_event_fn,
             ctx_handle,
             xb_api.HOT_EVENT_TICK,
@@ -412,10 +433,21 @@ pub fn HotPluginManager.dispatch_tick(
             0u64,
             "",
             "",
+            online_players,
             mut out_actions,
         )
         let _ = record_invoke_outcome(mut mgr, i, tick, ret)
     }
+}
+
+pub fn HotPluginManager.dispatch_tick(
+    mut mgr: HotPluginManager,
+    tick: u64,
+    players_online: u64,
+    mut out_actions: Vec<xb_api.PluginAction>,
+) needs { HotLoader } {
+    let empty: Vec<str> = []
+    mgr.dispatch_tick_with_players(tick, players_online, empty.view_of(), mut out_actions)
 }
 
 pub fn HotPluginManager.dispatch_player_join(
@@ -427,11 +459,16 @@ pub fn HotPluginManager.dispatch_player_join(
     mut out_actions: Vec<xb_api.PluginAction>,
 ) needs { HotLoader } {
     if mgr.entries.is_empty() { return }
+    let declared_count = refresh_all_declared_games(mut mgr)
+    let actor = HotActorMeta.basic(actor_id, actor_name)
     for i in 0..mgr.entries.len() {
         if mgr.entries[i].quarantined { continue }
+        apply_dedicated_flag_for_entry(mut mgr, i, declared_count)
+        apply_actor_permission_flags(mut mgr, i, actor)
         let on_event_fn = mgr.entries[i].on_event_fn
         let ctx_handle = mgr.entries[i].ctx_handle
         let ret = invoke_entry_simple_ret(
+            mgr.entries[i].name,
             on_event_fn,
             ctx_handle,
             xb_api.HOT_EVENT_PLAYER_JOIN,
@@ -442,6 +479,7 @@ pub fn HotPluginManager.dispatch_player_join(
             "",
             mut out_actions,
         )
+        clear_entry_permission_flags(mut mgr, i)
         let _ = record_invoke_outcome(mut mgr, i, tick, ret)
     }
 }
@@ -460,6 +498,7 @@ pub fn HotPluginManager.dispatch_player_quit(
         let on_event_fn = mgr.entries[i].on_event_fn
         let ctx_handle = mgr.entries[i].ctx_handle
         let ret = invoke_entry_simple_ret(
+            mgr.entries[i].name,
             on_event_fn,
             ctx_handle,
             xb_api.HOT_EVENT_PLAYER_QUIT,
@@ -489,6 +528,7 @@ pub fn HotPluginManager.dispatch_player_chat(
         let on_event_fn = mgr.entries[i].on_event_fn
         let ctx_handle = mgr.entries[i].ctx_handle
         let (ret, decision) = invoke_entry_cancellable_ret(
+            mgr.entries[i].name,
             on_event_fn,
             ctx_handle,
             xb_api.HOT_EVENT_PLAYER_CHAT,
@@ -536,10 +576,16 @@ pub fn HotPluginManager.dispatch_player_move(
             ctx.pos_y = y
             ctx.pos_z = z
         }
+        if !mgr.permission_grants.is_empty() {
+            apply_actor_permission_flags(mut mgr, i, HotActorMeta.basic(actor_id, actor_name))
+        }
         let ret = HotLoader.invoke_on_event(on_event_fn, ctx_handle)
+        let owner = mgr.entries[i].name
         let decision = std.hot.with_box_mut<xb_api.HotPluginContext, xb_api.EventDecision>(ctx_handle) { mut ctx =>
             if ret >= 0i32 {
-                drain_actions(mut ctx, mut out_actions)
+                drain_actions_for_owner(owner, mut ctx, mut out_actions)
+            } else {
+                restore_ctx_owner(owner, mut ctx)
             }
             let d: xb_api.EventDecision = if ret == xb_api.HOT_RET_CANCEL || (ret >= 0i32 && ctx.cancel_event) {
                 let r: Option<str> = if ctx.cancel_reason.is_empty() { .None } else { .Some(xb_api.own_str(ctx.cancel_reason)) }
@@ -550,6 +596,7 @@ pub fn HotPluginManager.dispatch_player_move(
             clear_transient_fields(mut ctx)
             d
         }
+        clear_entry_permission_flags(mut mgr, i)
         let _ = record_invoke_outcome(mut mgr, i, tick, ret)
         if decision is .Cancel { .. } {
             return decision
@@ -578,9 +625,15 @@ pub fn HotPluginManager.dispatch_command(
     }
 }
 
+/// Persistence-only actions (`SavePluginData`/`DeletePluginData`) let observer
+/// plugins journal commands without claiming them before the real handler runs.
+priv fn action_claims_command(action: xb_api.PluginAction) -> bool {
+    !(action is .SavePluginData { .. } || action is .DeletePluginData { .. })
+}
+
 /// Dispatches `HOT_EVENT_COMMAND` with full actor metadata.
 /// Returns `handled = true` if any plugin set `handled_command = true`, cancelled,
-/// returned `HOT_RET_CANCEL`, or emitted at least one `PluginAction`.
+/// returned `HOT_RET_CANCEL`, or emitted a non-persistence `PluginAction`.
 pub fn HotPluginManager.dispatch_command_with_meta(
     mut mgr: HotPluginManager,
     tick: u64,
@@ -605,10 +658,14 @@ pub fn HotPluginManager.dispatch_command_with_meta(
             ctx.world_name = xb_api.own_str(world_name)
             ctx.text_arg = xb_api.own_str(command)
         }
+        apply_actor_permission_flags(mut mgr, i, actor)
         let ret = HotLoader.invoke_on_event(on_event_fn, ctx_handle)
+        let owner = mgr.entries[i].name
         let (cancelled, reason_str, handled_flag, reply_str) = std.hot.with_box_mut<xb_api.HotPluginContext, (bool, str, bool, str)>(ctx_handle) { mut ctx =>
             if ret >= 0i32 {
-                drain_actions(mut ctx, mut out_actions)
+                drain_actions_for_owner(owner, mut ctx, mut out_actions)
+            } else {
+                restore_ctx_owner(owner, mut ctx)
             }
             let is_cancel = ret == xb_api.HOT_RET_CANCEL || (ret >= 0i32 && ctx.cancel_event)
             let rsn = if ctx.cancel_reason.is_empty() { "" } else { xb_api.own_str(ctx.cancel_reason) }
@@ -617,12 +674,19 @@ pub fn HotPluginManager.dispatch_command_with_meta(
             clear_transient_fields(mut ctx)
             (is_cancel, rsn, hf, rp)
         }
+        clear_entry_permission_flags(mut mgr, i)
         let _ = record_invoke_outcome(mut mgr, i, tick, ret)
         if !reply_str.is_empty() && collected_reply.is_empty() {
             collected_reply = reply_str
         }
-        let emitted_any = out_actions.len() > actions_before
-        if cancelled || handled_flag || emitted_any {
+        let emitted_claim = false
+        for ai in actions_before..out_actions.len() {
+            if action_claims_command(out_actions[ai]) {
+                emitted_claim = true
+                break
+            }
+        }
+        if cancelled || handled_flag || emitted_claim {
             let decision: xb_api.EventDecision = if cancelled {
                 let reason_opt: Option<str> = if reason_str.is_empty() { .None } else { .Some(reason_str) }
                 .Cancel { reason: reason_opt }
@@ -651,9 +715,11 @@ pub fn HotPluginManager.dispatch_player_join_with_meta(
     mut out_actions: Vec<xb_api.PluginAction>,
 ) needs { HotLoader } {
     if mgr.entries.is_empty() { return }
+    let declared_count = refresh_all_declared_games(mut mgr)
     let world_name = mgr.player_world_of(actor.actor_id)
     for i in 0..mgr.entries.len() {
         if mgr.entries[i].quarantined { continue }
+        apply_dedicated_flag_for_entry(mut mgr, i, declared_count)
         let on_event_fn = mgr.entries[i].on_event_fn
         let ctx_handle = mgr.entries[i].ctx_handle
         std.hot.with_box_mut<xb_api.HotPluginContext, ()>(ctx_handle) { mut ctx =>
@@ -661,13 +727,18 @@ pub fn HotPluginManager.dispatch_player_join_with_meta(
             apply_actor_meta(mut ctx, actor)
             ctx.world_name = xb_api.own_str(world_name)
         }
+        apply_actor_permission_flags(mut mgr, i, actor)
         let ret = HotLoader.invoke_on_event(on_event_fn, ctx_handle)
+        let owner = mgr.entries[i].name
         std.hot.with_box_mut<xb_api.HotPluginContext, ()>(ctx_handle) { mut ctx =>
             if ret >= 0i32 {
-                drain_actions(mut ctx, mut out_actions)
+                drain_actions_for_owner(owner, mut ctx, mut out_actions)
+            } else {
+                restore_ctx_owner(owner, mut ctx)
             }
             clear_transient_fields(mut ctx)
         }
+        clear_entry_permission_flags(mut mgr, i)
         let _ = record_invoke_outcome(mut mgr, i, tick, ret)
     }
 }
@@ -690,13 +761,18 @@ pub fn HotPluginManager.dispatch_player_quit_with_meta(
             apply_actor_meta(mut ctx, actor)
             ctx.world_name = xb_api.own_str(world_name)
         }
+        apply_actor_permission_flags(mut mgr, i, actor)
         let ret = HotLoader.invoke_on_event(on_event_fn, ctx_handle)
+        let owner = mgr.entries[i].name
         std.hot.with_box_mut<xb_api.HotPluginContext, ()>(ctx_handle) { mut ctx =>
             if ret >= 0i32 {
-                drain_actions(mut ctx, mut out_actions)
+                drain_actions_for_owner(owner, mut ctx, mut out_actions)
+            } else {
+                restore_ctx_owner(owner, mut ctx)
             }
             clear_transient_fields(mut ctx)
         }
+        clear_entry_permission_flags(mut mgr, i)
         let _ = record_invoke_outcome(mut mgr, i, tick, ret)
     }
 }
@@ -723,10 +799,14 @@ pub fn HotPluginManager.dispatch_player_chat_with_meta(
             ctx.world_name = xb_api.own_str(world_name)
             ctx.text_arg = xb_api.own_str(effective_msg)
         }
+        apply_actor_permission_flags(mut mgr, i, actor)
         let ret = HotLoader.invoke_on_event(on_event_fn, ctx_handle)
+        let owner = mgr.entries[i].name
         let (is_cancel, reason_str, reply_str) = std.hot.with_box_mut<xb_api.HotPluginContext, (bool, str, str)>(ctx_handle) { mut ctx =>
             if ret >= 0i32 {
-                drain_actions(mut ctx, mut out_actions)
+                drain_actions_for_owner(owner, mut ctx, mut out_actions)
+            } else {
+                restore_ctx_owner(owner, mut ctx)
             }
             let c = ret == xb_api.HOT_RET_CANCEL || (ret >= 0i32 && ctx.cancel_event)
             let r = if ctx.cancel_reason.is_empty() { "" } else { xb_api.own_str(ctx.cancel_reason) }
@@ -734,6 +814,7 @@ pub fn HotPluginManager.dispatch_player_chat_with_meta(
             clear_transient_fields(mut ctx)
             (c, r, rp)
         }
+        clear_entry_permission_flags(mut mgr, i)
         let _ = record_invoke_outcome(mut mgr, i, tick, ret)
         if is_cancel {
             let reason_opt: Option<str> = if reason_str.is_empty() { .None } else { .Some(reason_str) }
@@ -754,11 +835,15 @@ pub fn HotPluginManager.dispatch_server_start(
     mut out_actions: Vec<xb_api.PluginAction>,
 ) needs { HotLoader } {
     if mgr.entries.is_empty() { return }
+    let declared_count = refresh_all_declared_games(mut mgr)
     for i in 0..mgr.entries.len() {
         if mgr.entries[i].quarantined { continue }
+        apply_dedicated_flag_for_entry(mut mgr, i, declared_count)
+        let prev_declared = mgr.entries[i].declared_game
         let on_event_fn = mgr.entries[i].on_event_fn
         let ctx_handle = mgr.entries[i].ctx_handle
         let ret = invoke_entry_simple_ret(
+            mgr.entries[i].name,
             on_event_fn,
             ctx_handle,
             xb_api.HOT_EVENT_SERVER_START,
@@ -769,6 +854,10 @@ pub fn HotPluginManager.dispatch_server_start(
             "",
             mut out_actions,
         )
+        refresh_entry_declared_game(mut mgr, i)
+        if mgr.entries[i].declared_game != prev_declared {
+            declared_count = count_declared_games(mgr)
+        }
         let _ = record_invoke_outcome(mut mgr, i, tick, ret)
     }
 }
@@ -797,10 +886,13 @@ pub fn HotPluginManager.dispatch_perm_check(
             ctx.text_arg = xb_api.own_str(node)
         }
         let ret = HotLoader.invoke_on_event(on_event_fn, ctx_handle)
+        let owner = mgr.entries[i].name
         let perm_out = std.hot.with_box_mut<xb_api.HotPluginContext, i8>(ctx_handle) { mut ctx =>
             discard.clear()
             if ret >= 0i32 {
-                drain_actions(mut ctx, mut discard)
+                drain_actions_for_owner(owner, mut ctx, mut discard)
+            } else {
+                restore_ctx_owner(owner, mut ctx)
             }
             let pr = if ret >= 0i32 { ctx.perm_result } else { xb_api.PERM_UNSET }
             clear_transient_fields(mut ctx)
@@ -837,10 +929,14 @@ pub fn HotPluginManager.dispatch_chat_format(
             apply_actor_meta(mut ctx, actor)
             ctx.text_arg = xb_api.own_str(effective)
         }
+        apply_actor_permission_flags(mut mgr, i, actor)
         let ret = HotLoader.invoke_on_event(on_event_fn, ctx_handle)
+        let owner = mgr.entries[i].name
         let (is_cancel, reason_str, reply_str) = std.hot.with_box_mut<xb_api.HotPluginContext, (bool, str, str)>(ctx_handle) { mut ctx =>
             if ret >= 0i32 {
-                drain_actions(mut ctx, mut out_actions)
+                drain_actions_for_owner(owner, mut ctx, mut out_actions)
+            } else {
+                restore_ctx_owner(owner, mut ctx)
             }
             let c = ret == xb_api.HOT_RET_CANCEL || (ret >= 0i32 && ctx.cancel_event)
             let r = if ctx.cancel_reason.is_empty() { "" } else { xb_api.own_str(ctx.cancel_reason) }
@@ -848,6 +944,7 @@ pub fn HotPluginManager.dispatch_chat_format(
             clear_transient_fields(mut ctx)
             (c, r, rp)
         }
+        clear_entry_permission_flags(mut mgr, i)
         let _ = record_invoke_outcome(mut mgr, i, tick, ret)
         if is_cancel {
             let reason_opt: Option<str> = if reason_str.is_empty() { .None } else { .Some(reason_str) }
@@ -881,10 +978,14 @@ pub fn HotPluginManager.dispatch_anvil_rename(
             apply_actor_meta(mut ctx, actor)
             ctx.text_arg = xb_api.own_str(effective)
         }
+        apply_actor_permission_flags(mut mgr, i, actor)
         let ret = HotLoader.invoke_on_event(on_event_fn, ctx_handle)
+        let owner = mgr.entries[i].name
         let (is_cancel, reason_str, reply_str) = std.hot.with_box_mut<xb_api.HotPluginContext, (bool, str, str)>(ctx_handle) { mut ctx =>
             if ret >= 0i32 {
-                drain_actions(mut ctx, mut out_actions)
+                drain_actions_for_owner(owner, mut ctx, mut out_actions)
+            } else {
+                restore_ctx_owner(owner, mut ctx)
             }
             let c = ret == xb_api.HOT_RET_CANCEL || (ret >= 0i32 && ctx.cancel_event)
             let r = if ctx.cancel_reason.is_empty() { "" } else { xb_api.own_str(ctx.cancel_reason) }
@@ -892,6 +993,7 @@ pub fn HotPluginManager.dispatch_anvil_rename(
             clear_transient_fields(mut ctx)
             (c, r, rp)
         }
+        clear_entry_permission_flags(mut mgr, i)
         let _ = record_invoke_outcome(mut mgr, i, tick, ret)
         if is_cancel {
             let reason_opt: Option<str> = if reason_str.is_empty() { .None } else { .Some(reason_str) }
@@ -935,10 +1037,12 @@ pub fn HotPluginManager.dispatch_tab_complete(
                 ctx.suggestions.push(xb_api.own_str(current[j]))
             }
         }
+        apply_actor_permission_flags(mut mgr, i, actor)
         let ret = HotLoader.invoke_on_event(on_event_fn, ctx_handle)
+        let owner = mgr.entries[i].name
         std.hot.with_box_mut<xb_api.HotPluginContext, ()>(ctx_handle) { mut ctx =>
             if ret >= 0i32 {
-                drain_actions(mut ctx, mut out_actions)
+                drain_actions_for_owner(owner, mut ctx, mut out_actions)
                 let next: Vec<str> = Vec.with_capacity(ctx.suggestions.len())
                 for j in 0..ctx.suggestions.len() {
                     let s = xb_api.own_str(ctx.suggestions[j])
@@ -947,9 +1051,12 @@ pub fn HotPluginManager.dispatch_tab_complete(
                     }
                 }
                 current = move next
+            } else {
+                restore_ctx_owner(owner, mut ctx)
             }
             clear_transient_fields(mut ctx)
         }
+        clear_entry_permission_flags(mut mgr, i)
         let _ = record_invoke_outcome(mut mgr, i, tick, ret)
     }
     current
@@ -978,10 +1085,14 @@ pub fn HotPluginManager.dispatch_plugin_message(
                 ctx.payload.push_bytes(payload)
             }
         }
+        apply_actor_permission_flags(mut mgr, i, actor)
         let ret = HotLoader.invoke_on_event(on_event_fn, ctx_handle)
+        let owner = mgr.entries[i].name
         let decision = std.hot.with_box_mut<xb_api.HotPluginContext, xb_api.EventDecision>(ctx_handle) { mut ctx =>
             if ret >= 0i32 {
-                drain_actions(mut ctx, mut out_actions)
+                drain_actions_for_owner(owner, mut ctx, mut out_actions)
+            } else {
+                restore_ctx_owner(owner, mut ctx)
             }
             let d: xb_api.EventDecision = if ret == xb_api.HOT_RET_CANCEL || (ret >= 0i32 && ctx.cancel_event) {
                 let r: Option<str> = if ctx.cancel_reason.is_empty() { .None } else { .Some(xb_api.own_str(ctx.cancel_reason)) }
@@ -992,6 +1103,7 @@ pub fn HotPluginManager.dispatch_plugin_message(
             clear_transient_fields(mut ctx)
             d
         }
+        clear_entry_permission_flags(mut mgr, i)
         let _ = record_invoke_outcome(mut mgr, i, tick, ret)
         if decision is .Cancel { .. } {
             return decision
@@ -1032,6 +1144,7 @@ pub fn HotPluginManager.dispatch_block_event_with_detail(
 ) -> xb_api.EventDecision needs { HotLoader } {
     if mgr.entries.is_empty() { return .Allow }
     let world_name = mgr.player_world_of(actor.actor_id)
+    let effective_level = int_arg
     for i in 0..mgr.entries.len() {
         if mgr.entries[i].quarantined { continue }
         let on_event_fn = mgr.entries[i].on_event_fn
@@ -1053,28 +1166,39 @@ pub fn HotPluginManager.dispatch_block_event_with_detail(
             if !channel.is_empty() {
                 ctx.channel = xb_api.own_str(channel)
             }
-            ctx.int_arg = int_arg
+            ctx.int_arg = effective_level
         }
+        apply_actor_permission_flags(mut mgr, i, actor)
         let ret = HotLoader.invoke_on_event(on_event_fn, ctx_handle)
+        let owner = mgr.entries[i].name
         let decision = std.hot.with_box_mut<xb_api.HotPluginContext, xb_api.EventDecision>(ctx_handle) { mut ctx =>
             if ret >= 0i32 {
-                drain_actions(mut ctx, mut out_actions)
+                drain_actions_for_owner(owner, mut ctx, mut out_actions)
+            } else {
+                restore_ctx_owner(owner, mut ctx)
             }
             let d: xb_api.EventDecision = if ret == xb_api.HOT_RET_CANCEL || (ret >= 0i32 && ctx.cancel_event) {
                 let r: Option<str> = if ctx.cancel_reason.is_empty() { .None } else { .Some(xb_api.own_str(ctx.cancel_reason)) }
                 .Cancel { reason: r }
+            } else if event_kind == xb_api.HOT_EVENT_ANVIL_RESULT && ret >= 0i32 && !ctx.reply_text.is_empty() {
+                .ModifyChat { message: xb_api.own_str(ctx.reply_text) }
             } else {
                 .Allow
             }
             clear_transient_fields(mut ctx)
             d
         }
+        clear_entry_permission_flags(mut mgr, i)
         let _ = record_invoke_outcome(mut mgr, i, tick, ret)
         if decision is .Cancel { .. } {
             return decision
         }
+        if decision is .ModifyChat { message } {
+            let level = std.num.parse_u64(message) ?? 256u64
+            if level <= 255u64 { effective_level = level.to_i64() }
+        }
     }
-    .Allow
+    if effective_level != int_arg { .ModifyChat { message: "$effective_level" } } else { .Allow }
 }
 
 pub fn HotPluginManager.dispatch_combat_event(
@@ -1089,7 +1213,51 @@ pub fn HotPluginManager.dispatch_combat_event(
     detail: str,
     mut out_actions: Vec<xb_api.PluginAction>,
 ) -> xb_api.EventDecision needs { HotLoader } {
-    if mgr.entries.is_empty() { return .Allow }
+    let (decision, _) = mgr.dispatch_combat_event_detailed(
+        event_kind, tick, players_online, actor, target_id, target_name, amount, detail, "", mut out_actions,
+    )
+    decision
+}
+
+/// Pass successful damage edits to subsequent listeners and the caller before mitigation.
+pub fn HotPluginManager.dispatch_combat_event_detailed(
+    mut mgr: HotPluginManager,
+    event_kind: u32,
+    tick: u64,
+    players_online: u64,
+    actor: HotActorMeta,
+    target_id: u64,
+    target_name: str,
+    amount: f64,
+    detail: str,
+    weapon: str,
+    mut out_actions: Vec<xb_api.PluginAction>,
+) -> (xb_api.EventDecision, f64) needs { HotLoader } {
+    mgr.dispatch_combat_event_with_direct(
+        event_kind, tick, players_online, actor, target_id, target_name,
+        amount, detail, weapon, "", 0, mut out_actions,
+    )
+}
+
+/// Dispatches a cancellable combat event carrying direct source kind (`entity_kind`)
+/// and entity id (`entity_id`) before mitigation or side effects.
+pub fn HotPluginManager.dispatch_combat_event_with_direct(
+    mut mgr: HotPluginManager,
+    event_kind: u32,
+    tick: u64,
+    players_online: u64,
+    actor: HotActorMeta,
+    target_id: u64,
+    target_name: str,
+    amount: f64,
+    detail: str,
+    weapon: str,
+    direct_kind: str,
+    direct_eid: i32,
+    mut out_actions: Vec<xb_api.PluginAction>,
+) -> (xb_api.EventDecision, f64) needs { HotLoader } {
+    if mgr.entries.is_empty() { return (.Allow, amount) }
+    let current = amount
     let world_name = mgr.player_world_of(actor.actor_id)
     for i in 0..mgr.entries.len() {
         if mgr.entries[i].quarantined { continue }
@@ -1101,13 +1269,20 @@ pub fn HotPluginManager.dispatch_combat_event(
             ctx.world_name = xb_api.own_str(world_name)
             ctx.target_id = target_id
             ctx.target_name = xb_api.own_str(target_name)
-            ctx.float_arg = amount
+            ctx.channel = xb_api.own_str(weapon)
+            ctx.entity_kind = xb_api.own_str(direct_kind)
+            ctx.entity_id = if direct_eid >= 0 { direct_eid } else { 0 }
+            ctx.float_arg = current
             ctx.text_arg = xb_api.own_str(detail)
         }
+        apply_actor_permission_flags(mut mgr, i, actor)
         let ret = HotLoader.invoke_on_event(on_event_fn, ctx_handle)
-        let decision = std.hot.with_box_mut<xb_api.HotPluginContext, xb_api.EventDecision>(ctx_handle) { mut ctx =>
+        let owner = mgr.entries[i].name
+        let (decision, edited) = std.hot.with_box_mut<xb_api.HotPluginContext, (xb_api.EventDecision, f64)>(ctx_handle) { mut ctx =>
             if ret >= 0i32 {
-                drain_actions(mut ctx, mut out_actions)
+                drain_actions_for_owner(owner, mut ctx, mut out_actions)
+            } else {
+                restore_ctx_owner(owner, mut ctx)
             }
             let d: xb_api.EventDecision = if ret == xb_api.HOT_RET_CANCEL || (ret >= 0i32 && ctx.cancel_event) {
                 let r: Option<str> = if ctx.cancel_reason.is_empty() { .None } else { .Some(xb_api.own_str(ctx.cancel_reason)) }
@@ -1115,15 +1290,20 @@ pub fn HotPluginManager.dispatch_combat_event(
             } else {
                 .Allow
             }
+            let edited = ctx.float_arg
             clear_transient_fields(mut ctx)
-            d
+            (d, edited)
         }
+        clear_entry_permission_flags(mut mgr, i)
         let _ = record_invoke_outcome(mut mgr, i, tick, ret)
         if decision is .Cancel { .. } {
-            return decision
+            return (decision, current)
+        }
+        if event_kind == xb_api.HOT_EVENT_PLAYER_DAMAGE && ret >= 0i32 && std.f64.is_finite(edited) {
+            current = if edited > 0.0 { edited } else { 0.0 }
         }
     }
-    .Allow
+    (.Allow, current)
 }
 
 pub fn HotPluginManager.dispatch_container_event(
@@ -1148,8 +1328,77 @@ pub fn HotPluginManager.dispatch_container_event(
         0,
         "",
         title,
+        "",
+        "",
         mut out_actions,
     )
+}
+
+priv fn invoke_container_entry(
+    mut mgr: HotPluginManager,
+    idx: u64,
+    event_kind: u32,
+    tick: u64,
+    players_online: u64,
+    actor: HotActorMeta,
+    world_name: str,
+    container_id: i64,
+    slot: i64,
+    click_button: i32,
+    click_mode: i32,
+    menu_id: str,
+    title: str,
+    menu_contents: str,
+    block_x: i32,
+    block_y: i32,
+    block_z: i32,
+    block_state_id: u32,
+    channel: str,
+    mut out_actions: Vec<xb_api.PluginAction>,
+) -> (i32, xb_api.EventDecision) needs { HotLoader } {
+    let on_event_fn = mgr.entries[idx].on_event_fn
+    let ctx_handle = mgr.entries[idx].ctx_handle
+    let owner = xb_api.own_str(mgr.entries[idx].name)
+    std.hot.with_box_mut<xb_api.HotPluginContext, ()>(ctx_handle) { mut ctx =>
+        restore_ctx_owner(owner, mut ctx)
+        ctx.prepare_event(event_kind, tick, players_online)
+        apply_actor_meta(mut ctx, actor)
+        ctx.world_name = xb_api.own_str(world_name)
+        ctx.int_arg = slot
+        ctx.target_id = container_id.cast_unsigned()
+        ctx.click_button = click_button
+        ctx.click_mode = click_mode
+        ctx.menu_id = xb_api.own_str(menu_id)
+        ctx.text_arg = xb_api.own_str(title)
+        ctx.menu_contents = if menu_contents.is_empty() { "" } else { xb_api.own_str(menu_contents) }
+        if !channel.is_empty() {
+            ctx.block_x = block_x
+            ctx.block_y = block_y
+            ctx.block_z = block_z
+            ctx.block_state_id = block_state_id
+            ctx.channel = xb_api.own_str(channel)
+        }
+    }
+    apply_actor_permission_flags(mut mgr, idx, actor)
+    let ret = HotLoader.invoke_on_event(on_event_fn, ctx_handle)
+    let decision = std.hot.with_box_mut<xb_api.HotPluginContext, xb_api.EventDecision>(ctx_handle) { mut ctx =>
+        if ret >= 0i32 {
+            drain_actions_for_owner(owner, mut ctx, mut out_actions)
+        } else {
+            restore_ctx_owner(owner, mut ctx)
+        }
+        let d: xb_api.EventDecision = if ret == xb_api.HOT_RET_CANCEL || (ret >= 0i32 && ctx.cancel_event) {
+            let r: Option<str> = if ctx.cancel_reason.is_empty() { .None } else { .Some(xb_api.own_str(ctx.cancel_reason)) }
+            .Cancel { reason: r }
+        } else {
+            .Allow
+        }
+        clear_transient_fields(mut ctx)
+        d
+    }
+    clear_entry_permission_flags(mut mgr, idx)
+    let _ = record_invoke_outcome(mut mgr, idx, tick, ret)
+    (ret, decision)
 }
 
 pub fn HotPluginManager.dispatch_container_event_detailed(
@@ -1164,6 +1413,143 @@ pub fn HotPluginManager.dispatch_container_event_detailed(
     click_mode: i32,
     menu_id: str,
     title: str,
+    editor_owner: str,
+    menu_contents: str,
+    mut out_actions: Vec<xb_api.PluginAction>,
+) -> xb_api.EventDecision needs { HotLoader } {
+    if !editor_owner.is_empty() {
+        let .Some(idx) = find_plugin_index(mgr, editor_owner) else {
+            return .Cancel { reason: .Some(xb_api.own_str("editor owner unavailable")) }
+        }
+        if mgr.entries[idx].quarantined {
+            return .Cancel { reason: .Some(xb_api.own_str("editor owner quarantined")) }
+        }
+        let world_name = mgr.player_world_of(actor.actor_id)
+        let (ret, decision) = invoke_container_entry(
+            mut mgr,
+            idx,
+            event_kind,
+            tick,
+            players_online,
+            actor,
+            world_name,
+            container_id,
+            slot,
+            click_button,
+            click_mode,
+            menu_id,
+            title,
+            menu_contents,
+            0,
+            0,
+            0,
+            0u32,
+            "",
+            mut out_actions,
+        )
+        if ret < 0i32 {
+            return .Cancel { reason: .Some(xb_api.own_str("editor owner error")) }
+        }
+        return decision
+    }
+    if mgr.entries.is_empty() { return .Allow }
+    let world_name = mgr.player_world_of(actor.actor_id)
+    for i in 0..mgr.entries.len() {
+        if mgr.entries[i].quarantined { continue }
+        let (_, decision) = invoke_container_entry(
+            mut mgr,
+            i,
+            event_kind,
+            tick,
+            players_online,
+            actor,
+            world_name,
+            container_id,
+            slot,
+            click_button,
+            click_mode,
+            menu_id,
+            title,
+            "",
+            0,
+            0,
+            0,
+            0u32,
+            "",
+            mut out_actions,
+        )
+        if decision is .Cancel { .. } {
+            return decision
+        }
+    }
+    .Allow
+}
+
+/// Dispatches post-commit `HOT_EVENT_CONTAINER_OPEN` for a newly opened native
+/// physical block container to every non-quarantined plugin without mutating
+/// `player_worlds` or allowing an earlier plugin to suppress later observers.
+pub fn HotPluginManager.dispatch_block_container_open(
+    mut mgr: HotPluginManager,
+    tick: u64,
+    players_online: u64,
+    actor: HotActorMeta,
+    world_name: str,
+    container_id: i64,
+    block_x: i32,
+    block_y: i32,
+    block_z: i32,
+    block_state_id: u32,
+    block_id: str,
+    title: str,
+    mut out_actions: Vec<xb_api.PluginAction>,
+) needs { HotLoader } {
+    if mgr.entries.is_empty() { return }
+    let eff_world = if world_name.is_empty() {
+        mgr.player_world_of(actor.actor_id)
+    } else {
+        xb_api.own_str(world_name)
+    }
+    for i in 0..mgr.entries.len() {
+        if mgr.entries[i].quarantined { continue }
+        let _ = invoke_container_entry(
+            mut mgr,
+            i,
+            xb_api.HOT_EVENT_CONTAINER_OPEN,
+            tick,
+            players_online,
+            actor,
+            eff_world,
+            container_id,
+            -1i64,
+            0,
+            0,
+            "",
+            title,
+            "",
+            block_x,
+            block_y,
+            block_z,
+            block_state_id,
+            block_id,
+            mut out_actions,
+        )
+    }
+}
+
+pub fn HotPluginManager.dispatch_entity_interact_targeted(
+    mut mgr: HotPluginManager,
+    tick: u64,
+    players_online: u64,
+    actor: HotActorMeta,
+    entity_id: i32,
+    entity_key: str,
+    entity_kind: str,
+    target_id: u64,
+    target_name: str,
+    hand: i64,
+    x: f64,
+    y: f64,
+    z: f64,
     mut out_actions: Vec<xb_api.PluginAction>,
 ) -> xb_api.EventDecision needs { HotLoader } {
     if mgr.entries.is_empty() { return .Allow }
@@ -1173,20 +1559,27 @@ pub fn HotPluginManager.dispatch_container_event_detailed(
         let on_event_fn = mgr.entries[i].on_event_fn
         let ctx_handle = mgr.entries[i].ctx_handle
         std.hot.with_box_mut<xb_api.HotPluginContext, ()>(ctx_handle) { mut ctx =>
-            ctx.prepare_event(event_kind, tick, players_online)
+            ctx.prepare_event(xb_api.HOT_EVENT_ENTITY_INTERACT, tick, players_online)
             apply_actor_meta(mut ctx, actor)
             ctx.world_name = xb_api.own_str(world_name)
-            ctx.int_arg = slot
-            ctx.target_id = container_id.cast_unsigned()
-            ctx.click_button = click_button
-            ctx.click_mode = click_mode
-            ctx.menu_id = xb_api.own_str(menu_id)
-            ctx.text_arg = xb_api.own_str(title)
+            ctx.entity_id = entity_id
+            ctx.entity_kind = xb_api.own_str(entity_kind)
+            ctx.target_id = target_id
+            ctx.target_name = xb_api.own_str(target_name)
+            ctx.text_arg = xb_api.own_str(entity_key)
+            ctx.int_arg = hand
+            ctx.pos_x = x
+            ctx.pos_y = y
+            ctx.pos_z = z
         }
+        apply_actor_permission_flags(mut mgr, i, actor)
         let ret = HotLoader.invoke_on_event(on_event_fn, ctx_handle)
+        let owner = mgr.entries[i].name
         let decision = std.hot.with_box_mut<xb_api.HotPluginContext, xb_api.EventDecision>(ctx_handle) { mut ctx =>
             if ret >= 0i32 {
-                drain_actions(mut ctx, mut out_actions)
+                drain_actions_for_owner(owner, mut ctx, mut out_actions)
+            } else {
+                restore_ctx_owner(owner, mut ctx)
             }
             let d: xb_api.EventDecision = if ret == xb_api.HOT_RET_CANCEL || (ret >= 0i32 && ctx.cancel_event) {
                 let r: Option<str> = if ctx.cancel_reason.is_empty() { .None } else { .Some(xb_api.own_str(ctx.cancel_reason)) }
@@ -1197,6 +1590,7 @@ pub fn HotPluginManager.dispatch_container_event_detailed(
             clear_transient_fields(mut ctx)
             d
         }
+        clear_entry_permission_flags(mut mgr, i)
         let _ = record_invoke_outcome(mut mgr, i, tick, ret)
         if decision is .Cancel { .. } {
             return decision
@@ -1219,44 +1613,21 @@ pub fn HotPluginManager.dispatch_entity_interact(
     z: f64,
     mut out_actions: Vec<xb_api.PluginAction>,
 ) -> xb_api.EventDecision needs { HotLoader } {
-    if mgr.entries.is_empty() { return .Allow }
-    let world_name = mgr.player_world_of(actor.actor_id)
-    for i in 0..mgr.entries.len() {
-        if mgr.entries[i].quarantined { continue }
-        let on_event_fn = mgr.entries[i].on_event_fn
-        let ctx_handle = mgr.entries[i].ctx_handle
-        std.hot.with_box_mut<xb_api.HotPluginContext, ()>(ctx_handle) { mut ctx =>
-            ctx.prepare_event(xb_api.HOT_EVENT_ENTITY_INTERACT, tick, players_online)
-            apply_actor_meta(mut ctx, actor)
-            ctx.world_name = xb_api.own_str(world_name)
-            ctx.entity_id = entity_id
-            ctx.entity_kind = xb_api.own_str(entity_kind)
-            ctx.text_arg = xb_api.own_str(entity_key)
-            ctx.int_arg = hand
-            ctx.pos_x = x
-            ctx.pos_y = y
-            ctx.pos_z = z
-        }
-        let ret = HotLoader.invoke_on_event(on_event_fn, ctx_handle)
-        let decision = std.hot.with_box_mut<xb_api.HotPluginContext, xb_api.EventDecision>(ctx_handle) { mut ctx =>
-            if ret >= 0i32 {
-                drain_actions(mut ctx, mut out_actions)
-            }
-            let d: xb_api.EventDecision = if ret == xb_api.HOT_RET_CANCEL || (ret >= 0i32 && ctx.cancel_event) {
-                let r: Option<str> = if ctx.cancel_reason.is_empty() { .None } else { .Some(xb_api.own_str(ctx.cancel_reason)) }
-                .Cancel { reason: r }
-            } else {
-                .Allow
-            }
-            clear_transient_fields(mut ctx)
-            d
-        }
-        let _ = record_invoke_outcome(mut mgr, i, tick, ret)
-        if decision is .Cancel { .. } {
-            return decision
-        }
-    }
-    .Allow
+    mgr.dispatch_entity_interact_targeted(
+        tick,
+        players_online,
+        actor,
+        entity_id,
+        entity_key,
+        entity_kind,
+        0u64,
+        "",
+        hand,
+        x,
+        y,
+        z,
+        mut out_actions,
+    )
 }
 
 pub fn HotPluginManager.dispatch_mob_damage(
@@ -1287,10 +1658,14 @@ pub fn HotPluginManager.dispatch_mob_damage(
             ctx.float_arg = damage
             ctx.post_hit_hp = post_hit_hp
         }
+        apply_actor_permission_flags(mut mgr, i, actor)
         let ret = HotLoader.invoke_on_event(on_event_fn, ctx_handle)
+        let owner = mgr.entries[i].name
         let decision = std.hot.with_box_mut<xb_api.HotPluginContext, xb_api.EventDecision>(ctx_handle) { mut ctx =>
             if ret >= 0i32 {
-                drain_actions(mut ctx, mut out_actions)
+                drain_actions_for_owner(owner, mut ctx, mut out_actions)
+            } else {
+                restore_ctx_owner(owner, mut ctx)
             }
             let d: xb_api.EventDecision = if ret == xb_api.HOT_RET_CANCEL || (ret >= 0i32 && ctx.cancel_event) {
                 let r: Option<str> = if ctx.cancel_reason.is_empty() { .None } else { .Some(xb_api.own_str(ctx.cancel_reason)) }
@@ -1301,6 +1676,7 @@ pub fn HotPluginManager.dispatch_mob_damage(
             clear_transient_fields(mut ctx)
             d
         }
+        clear_entry_permission_flags(mut mgr, i)
         let _ = record_invoke_outcome(mut mgr, i, tick, ret)
         if decision is .Cancel { .. } {
             return decision
@@ -1336,10 +1712,14 @@ pub fn HotPluginManager.dispatch_item_craft(
             ctx.int_arg = count
             ctx.menu_id = xb_api.own_str(grid_kind)
         }
+        apply_actor_permission_flags(mut mgr, i, actor)
         let ret = HotLoader.invoke_on_event(on_event_fn, ctx_handle)
+        let owner = mgr.entries[i].name
         let (decision, reply) = std.hot.with_box_mut<xb_api.HotPluginContext, (xb_api.EventDecision, str)>(ctx_handle) { mut ctx =>
             if ret >= 0i32 {
-                drain_actions(mut ctx, mut out_actions)
+                drain_actions_for_owner(owner, mut ctx, mut out_actions)
+            } else {
+                restore_ctx_owner(owner, mut ctx)
             }
             let d: xb_api.EventDecision = if ret == xb_api.HOT_RET_CANCEL || (ret >= 0i32 && ctx.cancel_event) {
                 let r: Option<str> = if ctx.cancel_reason.is_empty() { .None } else { .Some(xb_api.own_str(ctx.cancel_reason)) }
@@ -1351,6 +1731,7 @@ pub fn HotPluginManager.dispatch_item_craft(
             clear_transient_fields(mut ctx)
             (d, rep)
         }
+        clear_entry_permission_flags(mut mgr, i)
         let _ = record_invoke_outcome(mut mgr, i, tick, ret)
         if decision is .Cancel { .. } {
             return (decision, "")
@@ -1372,40 +1753,17 @@ pub fn HotPluginManager.dispatch_item_consume(
     count: i64,
     mut out_actions: Vec<xb_api.PluginAction>,
 ) -> xb_api.EventDecision needs { HotLoader } {
-    if mgr.entries.is_empty() { return .Allow }
-    let world_name = mgr.player_world_of(actor.actor_id)
-    for i in 0..mgr.entries.len() {
-        if mgr.entries[i].quarantined { continue }
-        let on_event_fn = mgr.entries[i].on_event_fn
-        let ctx_handle = mgr.entries[i].ctx_handle
-        std.hot.with_box_mut<xb_api.HotPluginContext, ()>(ctx_handle) { mut ctx =>
-            ctx.prepare_event(xb_api.HOT_EVENT_ITEM_CONSUME, tick, players_online)
-            apply_actor_meta(mut ctx, actor)
-            ctx.world_name = xb_api.own_str(world_name)
-            ctx.target_id = item_id.to_u64()
-            ctx.text_arg = xb_api.own_str(item_name)
-            ctx.int_arg = count
-        }
-        let ret = HotLoader.invoke_on_event(on_event_fn, ctx_handle)
-        let decision = std.hot.with_box_mut<xb_api.HotPluginContext, xb_api.EventDecision>(ctx_handle) { mut ctx =>
-            if ret >= 0i32 {
-                drain_actions(mut ctx, mut out_actions)
-            }
-            let d: xb_api.EventDecision = if ret == xb_api.HOT_RET_CANCEL || (ret >= 0i32 && ctx.cancel_event) {
-                let r: Option<str> = if ctx.cancel_reason.is_empty() { .None } else { .Some(xb_api.own_str(ctx.cancel_reason)) }
-                .Cancel { reason: r }
-            } else {
-                .Allow
-            }
-            clear_transient_fields(mut ctx)
-            d
-        }
-        let _ = record_invoke_outcome(mut mgr, i, tick, ret)
-        if decision is .Cancel { .. } {
-            return decision
-        }
-    }
-    .Allow
+    dispatch_item_veto_event(
+        mut mgr,
+        xb_api.HOT_EVENT_ITEM_CONSUME,
+        tick,
+        players_online,
+        actor,
+        item_id,
+        item_name,
+        count,
+        mut out_actions,
+    )
 }
 
 pub fn HotPluginManager.dispatch_villager_trade(
@@ -1436,10 +1794,14 @@ pub fn HotPluginManager.dispatch_villager_trade(
             ctx.text_arg = xb_api.own_str(result_item_name)
             ctx.int_arg = result_count
         }
+        apply_actor_permission_flags(mut mgr, i, actor)
         let ret = HotLoader.invoke_on_event(on_event_fn, ctx_handle)
+        let owner = mgr.entries[i].name
         let decision = std.hot.with_box_mut<xb_api.HotPluginContext, xb_api.EventDecision>(ctx_handle) { mut ctx =>
             if ret >= 0i32 {
-                drain_actions(mut ctx, mut out_actions)
+                drain_actions_for_owner(owner, mut ctx, mut out_actions)
+            } else {
+                restore_ctx_owner(owner, mut ctx)
             }
             let d: xb_api.EventDecision = if ret == xb_api.HOT_RET_CANCEL || (ret >= 0i32 && ctx.cancel_event) {
                 let r: Option<str> = if ctx.cancel_reason.is_empty() { .None } else { .Some(xb_api.own_str(ctx.cancel_reason)) }
@@ -1450,6 +1812,7 @@ pub fn HotPluginManager.dispatch_villager_trade(
             clear_transient_fields(mut ctx)
             d
         }
+        clear_entry_permission_flags(mut mgr, i)
         let _ = record_invoke_outcome(mut mgr, i, tick, ret)
         if decision is .Cancel { .. } {
             return decision
@@ -1471,6 +1834,7 @@ pub fn HotPluginManager.dispatch_task(
         let on_event_fn = mgr.entries[i].on_event_fn
         let ctx_handle = mgr.entries[i].ctx_handle
         let ret = invoke_entry_simple_ret(
+            mgr.entries[i].name,
             on_event_fn,
             ctx_handle,
             xb_api.HOT_EVENT_TASK,
@@ -1500,6 +1864,7 @@ pub fn HotPluginManager.dispatch_mod_register_for(
     let on_event_fn = mgr.entries[idx].on_event_fn
     let ctx_handle = mgr.entries[idx].ctx_handle
     let ret = invoke_entry_lifecycle_ret(
+        name,
         on_event_fn,
         ctx_handle,
         xb_api.HOT_EVENT_MOD_REGISTER,
@@ -1527,9 +1892,12 @@ pub fn HotPluginManager.dispatch_mod_frozen(
             ctx.int_arg = fingerprint.cast_signed()
         }
         let ret = HotLoader.invoke_on_event(on_event_fn, ctx_handle)
+        let owner = mgr.entries[i].name
         std.hot.with_box_mut<xb_api.HotPluginContext, ()>(ctx_handle) { mut ctx =>
             if ret >= 0i32 {
-                drain_actions(mut ctx, mut out_actions)
+                drain_actions_for_owner(owner, mut ctx, mut out_actions)
+            } else {
+                restore_ctx_owner(owner, mut ctx)
             }
             clear_transient_fields(mut ctx)
         }
@@ -1537,51 +1905,82 @@ pub fn HotPluginManager.dispatch_mod_frozen(
     }
 }
 
-pub fn HotPluginManager.dispatch_mod_item_event(
+/// Dispatches a custom-item event (`HOT_EVENT_MOD_ITEM_USE`, `HOT_EVENT_MOD_ITEM_SWING`, or
+/// `HOT_EVENT_MOD_ITEM_ATTACK`) strictly to the single loaded, non-quarantined `owner`
+/// plugin. Rejects empty/unknown/quarantined owners, invalid hands, and unsupported event
+/// kinds without broadcasting to other plugins. Populates `ctx.int_arg` with `hand`
+/// (`0` = mainhand, `1` = offhand), `ctx.actor_yaw`/`ctx.actor_pitch` with finite
+/// authoritative player rotation (else `0.0f32`), preserves `drain_actions_for_owner`,
+/// permission flags, and fault/quarantine accounting.
+pub fn HotPluginManager.dispatch_mod_item_for_owner(
     mut mgr: HotPluginManager,
+    owner: str,
     event_kind: u32,
     tick: u64,
     players_online: u64,
     actor: HotActorMeta,
     custom_item_id: str,
+    hand: i32,
+    yaw: f32,
+    pitch: f32,
     target_id: u64,
     target_name: str,
     mut out_actions: Vec<xb_api.PluginAction>,
 ) -> xb_api.EventDecision needs { HotLoader } {
-    if mgr.entries.is_empty() { return .Allow }
-    let world_name = mgr.player_world_of(actor.actor_id)
-    for i in 0..mgr.entries.len() {
-        if mgr.entries[i].quarantined { continue }
-        let on_event_fn = mgr.entries[i].on_event_fn
-        let ctx_handle = mgr.entries[i].ctx_handle
-        std.hot.with_box_mut<xb_api.HotPluginContext, ()>(ctx_handle) { mut ctx =>
-            ctx.prepare_event(event_kind, tick, players_online)
-            apply_actor_meta(mut ctx, actor)
-            ctx.world_name = xb_api.own_str(world_name)
-            ctx.channel = xb_api.own_str(custom_item_id)
-            ctx.target_id = target_id
-            ctx.target_name = xb_api.own_str(target_name)
-        }
-        let ret = HotLoader.invoke_on_event(on_event_fn, ctx_handle)
-        let decision = std.hot.with_box_mut<xb_api.HotPluginContext, xb_api.EventDecision>(ctx_handle) { mut ctx =>
-            if ret >= 0i32 {
-                drain_actions(mut ctx, mut out_actions)
-            }
-            let d: xb_api.EventDecision = if ret == xb_api.HOT_RET_CANCEL || (ret >= 0i32 && ctx.cancel_event) {
-                let r: Option<str> = if ctx.cancel_reason.is_empty() { .None } else { .Some(xb_api.own_str(ctx.cancel_reason)) }
-                .Cancel { reason: r }
-            } else {
-                .Allow
-            }
-            clear_transient_fields(mut ctx)
-            d
-        }
-        let _ = record_invoke_outcome(mut mgr, i, tick, ret)
-        if decision is .Cancel { .. } {
-            return decision
-        }
+    if event_kind != xb_api.HOT_EVENT_MOD_ITEM_USE
+        && event_kind != xb_api.HOT_EVENT_MOD_ITEM_SWING
+        && event_kind != xb_api.HOT_EVENT_MOD_ITEM_ATTACK
+    {
+        return .Allow
     }
-    .Allow
+    if mgr.entries.is_empty() || owner.is_empty() || custom_item_id.is_empty() || (hand != 0 && hand != 1) {
+        return .Allow
+    }
+    let .Some(idx) = find_plugin_index(mgr, owner) else {
+        return .Allow
+    }
+    if mgr.entries[idx].quarantined {
+        return .Allow
+    }
+    let eff_yaw = if std.f32.is_finite(yaw) { yaw } else { 0.0f32 }
+    let eff_pitch = if std.f32.is_finite(pitch) { pitch } else { 0.0f32 }
+    let world_name = mgr.player_world_of(actor.actor_id)
+    let on_event_fn = mgr.entries[idx].on_event_fn
+    let ctx_handle = mgr.entries[idx].ctx_handle
+    let slot_owner = xb_api.own_str(mgr.entries[idx].name)
+    std.hot.with_box_mut<xb_api.HotPluginContext, ()>(ctx_handle) { mut ctx =>
+        restore_ctx_owner(slot_owner, mut ctx)
+        ctx.prepare_event(event_kind, tick, players_online)
+        apply_actor_meta(mut ctx, actor)
+        ctx.world_name = xb_api.own_str(world_name)
+        ctx.channel = xb_api.own_str(custom_item_id)
+        ctx.int_arg = hand.to_i64()
+        ctx.event_hand = hand
+        ctx.actor_yaw = eff_yaw
+        ctx.actor_pitch = eff_pitch
+        ctx.target_id = target_id
+        ctx.target_name = xb_api.own_str(target_name)
+    }
+    apply_actor_permission_flags(mut mgr, idx, actor)
+    let ret = HotLoader.invoke_on_event(on_event_fn, ctx_handle)
+    let decision = std.hot.with_box_mut<xb_api.HotPluginContext, xb_api.EventDecision>(ctx_handle) { mut ctx =>
+        if ret >= 0i32 {
+            drain_actions_for_owner(slot_owner, mut ctx, mut out_actions)
+        } else {
+            restore_ctx_owner(slot_owner, mut ctx)
+        }
+        let d: xb_api.EventDecision = if ret == xb_api.HOT_RET_CANCEL || (ret >= 0i32 && ctx.cancel_event) {
+            let r: Option<str> = if ctx.cancel_reason.is_empty() { .None } else { .Some(xb_api.own_str(ctx.cancel_reason)) }
+            .Cancel { reason: r }
+        } else {
+            .Allow
+        }
+        clear_transient_fields(mut ctx)
+        d
+    }
+    clear_entry_permission_flags(mut mgr, idx)
+    let _ = record_invoke_outcome(mut mgr, idx, tick, ret)
+    decision
 }
 
 pub fn HotPluginManager.dispatch_mod_block_event(
@@ -1616,10 +2015,14 @@ pub fn HotPluginManager.dispatch_mod_block_event(
             ctx.pos_y = y.to_f64()
             ctx.pos_z = z.to_f64()
         }
+        apply_actor_permission_flags(mut mgr, i, actor)
         let ret = HotLoader.invoke_on_event(on_event_fn, ctx_handle)
+        let owner = mgr.entries[i].name
         let decision = std.hot.with_box_mut<xb_api.HotPluginContext, xb_api.EventDecision>(ctx_handle) { mut ctx =>
             if ret >= 0i32 {
-                drain_actions(mut ctx, mut out_actions)
+                drain_actions_for_owner(owner, mut ctx, mut out_actions)
+            } else {
+                restore_ctx_owner(owner, mut ctx)
             }
             let d: xb_api.EventDecision = if ret == xb_api.HOT_RET_CANCEL || (ret >= 0i32 && ctx.cancel_event) {
                 let r: Option<str> = if ctx.cancel_reason.is_empty() { .None } else { .Some(xb_api.own_str(ctx.cancel_reason)) }
@@ -1630,6 +2033,7 @@ pub fn HotPluginManager.dispatch_mod_block_event(
             clear_transient_fields(mut ctx)
             d
         }
+        clear_entry_permission_flags(mut mgr, i)
         let _ = record_invoke_outcome(mut mgr, i, tick, ret)
         if decision is .Cancel { .. } {
             return decision
@@ -1669,10 +2073,14 @@ pub fn HotPluginManager.dispatch_mod_entity_event(
             ctx.pos_y = y
             ctx.pos_z = z
         }
+        apply_actor_permission_flags(mut mgr, i, actor)
         let ret = HotLoader.invoke_on_event(on_event_fn, ctx_handle)
+        let owner = mgr.entries[i].name
         let decision = std.hot.with_box_mut<xb_api.HotPluginContext, xb_api.EventDecision>(ctx_handle) { mut ctx =>
             if ret >= 0i32 {
-                drain_actions(mut ctx, mut out_actions)
+                drain_actions_for_owner(owner, mut ctx, mut out_actions)
+            } else {
+                restore_ctx_owner(owner, mut ctx)
             }
             let d: xb_api.EventDecision = if ret == xb_api.HOT_RET_CANCEL || (ret >= 0i32 && ctx.cancel_event) {
                 let r: Option<str> = if ctx.cancel_reason.is_empty() { .None } else { .Some(xb_api.own_str(ctx.cancel_reason)) }
@@ -1683,6 +2091,7 @@ pub fn HotPluginManager.dispatch_mod_entity_event(
             clear_transient_fields(mut ctx)
             d
         }
+        clear_entry_permission_flags(mut mgr, i)
         let _ = record_invoke_outcome(mut mgr, i, tick, ret)
         if decision is .Cancel { .. } {
             return decision
@@ -1716,10 +2125,14 @@ pub fn HotPluginManager.dispatch_mod_payload(
                 ctx.payload.push_bytes(payload)
             }
         }
+        apply_actor_permission_flags(mut mgr, i, actor)
         let ret = HotLoader.invoke_on_event(on_event_fn, ctx_handle)
+        let owner = mgr.entries[i].name
         let decision = std.hot.with_box_mut<xb_api.HotPluginContext, xb_api.EventDecision>(ctx_handle) { mut ctx =>
             if ret >= 0i32 {
-                drain_actions(mut ctx, mut out_actions)
+                drain_actions_for_owner(owner, mut ctx, mut out_actions)
+            } else {
+                restore_ctx_owner(owner, mut ctx)
             }
             let d: xb_api.EventDecision = if ret == xb_api.HOT_RET_CANCEL || (ret >= 0i32 && ctx.cancel_event) {
                 let r: Option<str> = if ctx.cancel_reason.is_empty() { .None } else { .Some(xb_api.own_str(ctx.cancel_reason)) }
@@ -1730,6 +2143,7 @@ pub fn HotPluginManager.dispatch_mod_payload(
             clear_transient_fields(mut ctx)
             d
         }
+        clear_entry_permission_flags(mut mgr, i)
         let _ = record_invoke_outcome(mut mgr, i, tick, ret)
         if decision is .Cancel { .. } {
             return decision
@@ -1738,7 +2152,166 @@ pub fn HotPluginManager.dispatch_mod_payload(
     .Allow
 }
 
-pub fn HotPluginManager.close_all(mut mgr: HotPluginManager) needs { HotLoader } {
+/// Dispatches a bounded, one-way targeted event (`HOT_EVENT_GUEST_MESSAGE` or
+/// `HOT_EVENT_DIALOG_RESPONSE`) to the exact loaded, non-quarantined `recipient`.
+/// Rejects unsupported kinds, missing online actor, empty recipient, empty sender
+/// for guest messages, and oversize `channel`/`text`. Never broadcasts, preserves
+/// fault/quarantine accounting, allows at most one properly owned reverse
+/// `GuestMessage` reply (`recipient == sender`, same `actor_id`, `sender != owner`,
+/// bounded payload) from `HOT_EVENT_GUEST_MESSAGE` only, and drops all
+/// `GuestMessage` actions from `HOT_EVENT_DIALOG_RESPONSE`.
+pub fn HotPluginManager.dispatch_targeted_event(
+    mut mgr: HotPluginManager,
+    tick: u64,
+    players_online: u64,
+    actor: HotActorMeta,
+    recipient: str,
+    kind: u32,
+    sender: str,
+    channel: str,
+    text: str,
+    mut out_actions: Vec<xb_api.PluginAction>,
+) -> bool needs { HotLoader } {
+    if kind != xb_api.HOT_EVENT_GUEST_MESSAGE && kind != xb_api.HOT_EVENT_DIALOG_RESPONSE {
+        return false
+    }
+    if actor.actor_id == 0u64 || recipient.is_empty() {
+        return false
+    }
+    if kind == xb_api.HOT_EVENT_GUEST_MESSAGE && sender.is_empty() {
+        return false
+    }
+    if channel.len() > MAX_TARGETED_CHANNEL_BYTES || text.len() > MAX_TARGETED_TEXT_BYTES {
+        return false
+    }
+    if mgr.entries.is_empty() {
+        return false
+    }
+    let .Some(idx) = find_plugin_index(mgr, recipient) else {
+        return false
+    }
+    if mgr.entries[idx].quarantined {
+        return false
+    }
+    let world_name = mgr.player_world_of(actor.actor_id)
+    let on_event_fn = mgr.entries[idx].on_event_fn
+    let ctx_handle = mgr.entries[idx].ctx_handle
+    let owner = xb_api.own_str(mgr.entries[idx].name)
+    let reply_to = if kind == xb_api.HOT_EVENT_GUEST_MESSAGE {
+        xb_api.own_str(sender)
+    } else {
+        ""
+    }
+    let reply_actor_id = if kind == xb_api.HOT_EVENT_GUEST_MESSAGE {
+        actor.actor_id
+    } else {
+        0u64
+    }
+    std.hot.with_box_mut<xb_api.HotPluginContext, ()>(ctx_handle) { mut ctx =>
+        restore_ctx_owner(owner, mut ctx)
+        ctx.prepare_event(kind, tick, players_online)
+        apply_actor_meta(mut ctx, actor)
+        ctx.world_name = xb_api.own_str(world_name)
+        if kind == xb_api.HOT_EVENT_GUEST_MESSAGE {
+            ctx.target_name = xb_api.own_str(sender)
+        }
+        ctx.channel = xb_api.own_str(channel)
+        ctx.text_arg = xb_api.own_str(text)
+    }
+    apply_actor_permission_flags(mut mgr, idx, actor)
+    let ret = HotLoader.invoke_on_event(on_event_fn, ctx_handle)
+    std.hot.with_box_mut<xb_api.HotPluginContext, ()>(ctx_handle) { mut ctx =>
+        if ret >= 0i32 {
+            drain_targeted_actions_for_owner(owner, reply_to, reply_actor_id, mut ctx, mut out_actions)
+        } else {
+            restore_ctx_owner(owner, mut ctx)
+        }
+        clear_transient_fields(mut ctx)
+    }
+    clear_entry_permission_flags(mut mgr, idx)
+    let _ = record_invoke_outcome(mut mgr, idx, tick, ret)
+    ret >= 0i32
+}
+
+priv fn is_virtual_query_event(kind: u32) -> bool {
+    kind == xb_api.HOT_EVENT_VIRTUAL_QUERY_COMBAT
+        || kind == xb_api.HOT_EVENT_VIRTUAL_QUERY_ENTITIES
+        || kind == xb_api.HOT_EVENT_VIRTUAL_QUERY_RAYCAST
+        || kind == xb_api.HOT_EVENT_VIRTUAL_QUERY_PATH
+        || kind == xb_api.HOT_EVENT_VIRTUAL_QUERY_EXPLOSION
+        || kind == xb_api.HOT_EVENT_VIRTUAL_QUERY_IS_BOT
+        || kind == xb_api.HOT_EVENT_VIRTUAL_QUERY_HAS_EFFECT
+        || kind == xb_api.HOT_EVENT_VIRTUAL_QUERY_INVENTORY
+}
+
+/// Dispatches an actorless, owner-only virtual query event (`75..=81`, `85`) to the
+/// exact loaded, non-quarantined `owner` via `HotLoader.invoke_on_event`.
+/// Preserves typed `int_arg`/`float_arg`, decimal `request` ID in `channel`,
+/// `world_name`, and `text_arg`, keeps fault/quarantine accounting, restores
+/// `ctx.plugin_name`, and drops all `GuestMessage` actions.
+pub fn HotPluginManager.dispatch_virtual_query_event(
+    mut mgr: HotPluginManager,
+    tick: u64,
+    players_online: u64,
+    owner: str,
+    kind: u32,
+    request: u64,
+    world_name: str,
+    text_arg: str,
+    int_arg: i64,
+    float_arg: f64,
+    mut out_actions: Vec<xb_api.PluginAction>,
+) -> bool needs { HotLoader } {
+    if !is_virtual_query_event(kind) || owner.is_empty() {
+        return false
+    }
+    if text_arg.len() > MAX_TARGETED_TEXT_BYTES {
+        return false
+    }
+    if mgr.entries.is_empty() {
+        return false
+    }
+    let .Some(idx) = find_plugin_index(mgr, owner) else {
+        return false
+    }
+    if mgr.entries[idx].quarantined {
+        return false
+    }
+    let on_event_fn = mgr.entries[idx].on_event_fn
+    let ctx_handle = mgr.entries[idx].ctx_handle
+    let exact_owner = xb_api.own_str(mgr.entries[idx].name)
+    let req_str = "$request"
+    std.hot.with_box_mut<xb_api.HotPluginContext, ()>(ctx_handle) { mut ctx =>
+        restore_ctx_owner(exact_owner, mut ctx)
+        ctx.prepare_event(kind, tick, players_online)
+        ctx.world_name = xb_api.own_str(world_name)
+        ctx.channel = xb_api.own_str(req_str)
+        ctx.text_arg = xb_api.own_str(text_arg)
+        ctx.int_arg = int_arg
+        ctx.float_arg = float_arg
+    }
+    let ret = HotLoader.invoke_on_event(on_event_fn, ctx_handle)
+    std.hot.with_box_mut<xb_api.HotPluginContext, ()>(ctx_handle) { mut ctx =>
+        if ret >= 0i32 {
+            drain_targeted_actions_for_owner(exact_owner, "", 0u64, mut ctx, mut out_actions)
+        } else {
+            restore_ctx_owner(exact_owner, mut ctx)
+        }
+        clear_transient_fields(mut ctx)
+    }
+    let _ = record_invoke_outcome(mut mgr, idx, tick, ret)
+    ret >= 0i32
+}
+
+/// Shuts down all loaded plugins, resetting observation flags and stopping any
+/// loopback pack HTTP server, while collecting owner-attributed durable UNLOAD
+/// actions into `out`.
+pub fn HotPluginManager.close_all_collect(
+    mut mgr: HotPluginManager,
+    mut out: Vec<xb_api.PluginAction>,
+) needs { HotLoader } {
+    mgr.observing_commits = false
+    mgr.observing_damage = false
     if mgr.mod_runtime.pack_http_started && mgr.mod_runtime.pack_http_handle != 0u64 {
         let _ = HotLoader.close(mgr.mod_runtime.pack_http_handle)
         mgr.mod_runtime.pack_http_handle = 0u64
@@ -1747,18 +2320,17 @@ pub fn HotPluginManager.close_all(mut mgr: HotPluginManager) needs { HotLoader }
     }
     if mgr.entries.is_empty() { return }
     let old = std.mem.replace(mut mgr.entries, [])
-    let discard: Vec<xb_api.PluginAction> = []
     for entry in move old {
-        discard.clear()
         if !entry.quarantined {
             invoke_entry_lifecycle(
+                entry.name,
                 entry.on_event_fn,
                 entry.ctx_handle,
                 xb_api.HOT_EVENT_UNLOAD,
                 0u64,
                 0u64,
                 false,
-                mut discard,
+                mut out,
             )
         }
         let to_close: Vec<u64> = []
@@ -1777,4 +2349,9 @@ pub fn HotPluginManager.close_all(mut mgr: HotPluginManager) needs { HotLoader }
         }
         let _dropped = std.hot.box_into_inner<xb_api.HotPluginContext>(entry.ctx_handle)
     }
+}
+
+pub fn HotPluginManager.close_all(mut mgr: HotPluginManager) needs { HotLoader } {
+    let discard: Vec<xb_api.PluginAction> = []
+    mgr.close_all_collect(mut discard)
 }

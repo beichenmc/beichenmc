@@ -1,0 +1,305 @@
+/// Hot-plugin portal event helpers (`HOT_EVENT_PLAYER_PORTAL` and
+/// `HOT_EVENT_PORTAL_CREATE`) using `HotPluginManager.dispatch_block_event_with_detail`.
+///
+/// Guarantees:
+/// - Zero work when no hot plugins are loaded (`srv.hot_plugins.is_empty()`).
+/// - Exact entry world name synced for dispatch without leaving stale metadata.
+/// - Gateway elytra list scanned only on actual `end_gateway` entry dispatch,
+///   strictly restricted to living players in the source world with valid
+///   non-empty `minecraft:elytra` stacks.
+/// - Custom managed dimensions resolve their environment (`normal`/`nether`/`end`)
+///   and outer End platforms build inside the target dimension without leaking
+///   into vanilla `.TheEnd`.
+namespace xb_server
+
+priv fn pe_dim_env_is(srv: ServerState, dim: xb_survival.SurvivalDim, want: str) -> bool {
+    match dim {
+        .Overworld => want == "normal",
+        .Nether => want == "nether",
+        .TheEnd => want == "end",
+        .Custom(code) => {
+            if !ml_is_valid_slot_code(code) {
+                return false
+            }
+            match srv.stage10.managed.get_view(code) {
+                .Some(ml) => ml.env == want,
+                .None => false,
+            }
+        },
+    }
+}
+
+priv fn pe_dim_is_nether(srv: ServerState, dim: xb_survival.SurvivalDim) -> bool {
+    pe_dim_env_is(srv, dim, "nether")
+}
+
+priv fn pe_dim_is_end(srv: ServerState, dim: xb_survival.SurvivalDim) -> bool {
+    pe_dim_env_is(srv, dim, "end")
+}
+
+priv fn pe_dim_is_normal(srv: ServerState, dim: xb_survival.SurvivalDim) -> bool {
+    pe_dim_env_is(srv, dim, "normal")
+}
+
+priv fn pe_block_name_for_portal_state(
+    srv: ServerState,
+    state_id: u32,
+    kind_hint: u8,
+) -> str {
+    if state_id != 0u32 {
+        let name = s6_block_name_for_state(srv, state_id)
+        if !name.is_empty() && name != "minecraft:air" {
+            return name
+        }
+    }
+    if srv.stage10.end_gateway_state_id != std.u32.MAX && state_id == srv.stage10.end_gateway_state_id {
+        return "minecraft:end_gateway"
+    }
+    if srv.stage10.end_portal_state_id != std.u32.MAX && state_id == srv.stage10.end_portal_state_id {
+        return "minecraft:end_portal"
+    }
+    if srv.stage10.nether_portal_state_id != std.u32.MAX && state_id == srv.stage10.nether_portal_state_id {
+        return "minecraft:nether_portal"
+    }
+    match kind_hint {
+        2u8 => "minecraft:end_portal",
+        3u8 => "minecraft:end_gateway",
+        _ => "minecraft:nether_portal",
+    }
+}
+
+priv fn pe_stack_is_valid_elytra(st: xb_menu.ItemStack, elytra_id: u32) -> bool {
+    elytra_id != 0u32 && !xb_menu.is_empty(st) && st.item_id == elytra_id
+}
+
+priv fn pe_player_has_elytra(s: Session, elytra_id: u32) -> bool {
+    if elytra_id == 0u32 {
+        return false
+    }
+    if pe_stack_is_valid_elytra(s.inventory.cursor, elytra_id) {
+        return true
+    }
+    let len = s.inventory.slots.len()
+    let start = xb_menu.SLOT_ARMOR_START
+    let end = if xb_menu.SLOT_OFFHAND < len { xb_menu.SLOT_OFFHAND } else if len > 0u64 { len - 1u64 } else { return false }
+    if start > end {
+        return false
+    }
+    for i in start..=end {
+        if pe_stack_is_valid_elytra(s.inventory.slots[i], elytra_id) {
+            return true
+        }
+    }
+    false
+}
+
+/// Comma-separated connection IDs of living players in `source_dim` wearing or
+/// carrying a valid `minecraft:elytra` stack.
+priv fn pe_collect_gateway_elytra_players(
+    srv: ServerState,
+    source_dim: xb_survival.SurvivalDim,
+) -> str {
+    if srv.play_conns.is_empty() {
+        return ""
+    }
+    let .Some(elytra_id) = resolve_item_id(srv, "minecraft:elytra") else {
+        return ""
+    }
+    if elytra_id == 0u32 {
+        return ""
+    }
+    let buf = std.bytes.Bytes.new()
+    let count: u64 = 0u64
+    let ids = srv.play_conns.items_view()
+    for i in 0..ids.len() {
+        let cid = ids[i]
+        if stage10_player_dim(srv.stage10, cid) != source_dim {
+            continue
+        }
+        let .Some(s) = srv.sessions.get_view(cid) else {
+            continue
+        }
+        if s.vitals.dead || !(s.vitals.health > 0.0f32) {
+            continue
+        }
+        if !pe_player_has_elytra(s, elytra_id) {
+            continue
+        }
+        if count > 0u64 {
+            buf.push_byte(44u8)
+        }
+        buf.push_u64(cid)
+        count += 1u64
+    }
+    if count == 0u64 {
+        ""
+    } else {
+        buf.into_str_lossy()
+    }
+}
+
+priv fn pe_entry_block_info(
+    srv: ServerState,
+    entry_dim: xb_survival.SurvivalDim,
+    entry_pos: xb_math.BlockPos,
+    to_dim: xb_survival.SurvivalDim,
+    via_end_exit: bool,
+    gateway_outer: bool,
+) -> (u32, str, bool) {
+    let entry_state = dim_get_block(srv, ml_dim_code(entry_dim), entry_pos)
+    let is_gateway = gateway_outer
+        || (srv.stage10.end_gateway_state_id != std.u32.MAX && entry_state == srv.stage10.end_gateway_state_id)
+        || (entry_state != 0u32 && s6_state_name_is(srv, entry_state, "minecraft:end_gateway"))
+    let kind_hint: u8 = if is_gateway {
+        3u8
+    } else if via_end_exit
+        || to_dim == .TheEnd
+        || (srv.stage10.end_portal_state_id != std.u32.MAX && entry_state == srv.stage10.end_portal_state_id)
+        || (entry_state != 0u32 && s6_state_name_is(srv, entry_state, "minecraft:end_portal"))
+    {
+        2u8
+    } else {
+        1u8
+    }
+    let block_name = pe_block_name_for_portal_state(srv, entry_state, kind_hint)
+    (entry_state, block_name, is_gateway)
+}
+
+priv fn pe_set_player_world_for_dim(
+    mut srv: ServerState,
+    actor_id: u64,
+    dim: xb_survival.SurvivalDim,
+) {
+    if actor_id == 0u64 {
+        return
+    }
+    let name = canonical_player_world_for_srv_dim(srv, dim)
+    if name.is_empty() {
+        let _ = srv.hot_plugins.player_worlds.remove(actor_id)
+    } else {
+        srv.hot_plugins.player_worlds.insert(actor_id, xb_api.own_str(name))
+    }
+}
+
+/// Builds the 5x3 End outer island platform inside `dim` without leaking to
+/// vanilla `.TheEnd` when `dim` is a managed custom End world.
+priv fn pe_build_end_platform_in_dim(
+    mut srv: ServerState,
+    dim: xb_survival.SurvivalDim,
+    cx: i32,
+    cy: i32,
+    cz: i32,
+) needs { std.sys.Fs } {
+    if dim == .TheEnd {
+        s10_build_end_platform_at(mut srv, cx, cy, cz)
+        return
+    }
+    let code = ml_dim_code(dim)
+    if code < MANAGED_SLOT_MIN || !srv.stage10.managed.contains(code) {
+        return
+    }
+    let floor_y = cy - 1
+    let stone_id = srv.stage10.end_stone_state_id
+    let air_id = srv.stage6.blocks.ids.air
+    let resume = dim_suspend(mut srv)
+    if dim_enter(mut srv, dim) {
+        for dx_i in -2i32..=2i32 {
+            for dz_i in -2i32..=2i32 {
+                let p = xb_math.BlockPos.new(cx + dx_i, floor_y, cz + dz_i)
+                dim_ensure_chunk(mut srv, code, p.chunk_pos())
+                let _ = srv.world.set_block(p, stone_id)
+                for dy in 0i32..=2i32 {
+                    let cp = xb_math.BlockPos.new(cx + dx_i, cy + dy, cz + dz_i)
+                    let _ = srv.world.set_block(cp, air_id)
+                }
+            }
+        }
+        dim_leave(mut srv)
+    }
+    dim_resume(mut srv, resume)
+}
+
+/// Dispatches `HOT_EVENT_PLAYER_PORTAL` via `dispatch_block_event_with_detail`,
+/// keeps `player_worlds` strictly accurate with zero stale metadata, and applies
+/// all emitted plugin actions regardless of allow vs cancel.
+priv fn pe_dispatch_player_portal(
+    mut srv: ServerState,
+    conn_raw: u64,
+    entry_dim: xb_survival.SurvivalDim,
+    entry_pos: xb_math.BlockPos,
+    entry_state_id: u32,
+    block_name: str,
+    is_gateway: bool,
+) -> xb_api.EventDecision needs { xb_net.NetTransport, xb_plugins.HotLoader } {
+    if srv.hot_plugins.is_empty() {
+        return .Allow
+    }
+    refresh_plugin_actor_if_loaded(mut srv, conn_raw)
+    let actor = match build_actor_meta_by_conn(srv, conn_raw) {
+        .Some(m) => m,
+        .None => xb_plugins.HotActorMeta.empty(),
+    }
+    let actor_dim = stage10_player_dim(srv.stage10, conn_raw)
+    let channel = if is_gateway {
+        pe_collect_gateway_elytra_players(srv, entry_dim)
+    } else {
+        ""
+    }
+    pe_set_player_world_for_dim(mut srv, actor.actor_id, entry_dim)
+    let actions = take_actions_buf(mut srv)
+    let dec = srv.hot_plugins.dispatch_block_event_with_detail(
+        xb_api.HOT_EVENT_PLAYER_PORTAL,
+        srv.tick,
+        srv.play_conns.len(),
+        actor,
+        entry_pos.x,
+        entry_pos.y,
+        entry_pos.z,
+        entry_state_id,
+        block_name,
+        channel,
+        0i64,
+        mut actions,
+    )
+    // Restore the actor's real world before applying actions so any `TeleportWorld`
+    // emitted by a listener takes precedence and cross-world pearls leave no stale world.
+    if actor_dim != entry_dim {
+        pe_set_player_world_for_dim(mut srv, actor.actor_id, actor_dim)
+    }
+    apply_and_restore_actions(mut srv, move actions)
+    dec
+}
+
+/// Dispatches `HOT_EVENT_PORTAL_CREATE` after frame validation and before any
+/// portal block is placed. `channel` carries the source world name, `text_arg`
+/// carries the portal block ID, and block coordinates carry the ignition point.
+priv fn pe_dispatch_portal_create(
+    mut srv: ServerState,
+    source_dim: xb_survival.SurvivalDim,
+    ignition_pos: xb_math.BlockPos,
+    portal_state_id: u32,
+    portal_block_name: str,
+) -> xb_api.EventDecision needs { xb_net.NetTransport, xb_plugins.HotLoader } {
+    if srv.hot_plugins.is_empty() {
+        return .Allow
+    }
+    let source_world = canonical_player_world_for_srv_dim(srv, source_dim)
+    let actor = xb_plugins.HotActorMeta.empty()
+    let actions = take_actions_buf(mut srv)
+    let dec = srv.hot_plugins.dispatch_block_event_with_detail(
+        xb_api.HOT_EVENT_PORTAL_CREATE,
+        srv.tick,
+        srv.play_conns.len(),
+        actor,
+        ignition_pos.x,
+        ignition_pos.y,
+        ignition_pos.z,
+        portal_state_id,
+        portal_block_name,
+        source_world,
+        0i64,
+        mut actions,
+    )
+    apply_and_restore_actions(mut srv, move actions)
+    dec
+}

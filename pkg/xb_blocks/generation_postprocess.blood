@@ -1,0 +1,103 @@
+/// Deferred generation post-processing replay matching Rust `beichen-world/src/postprocess.rs`
+/// and scheduled generation tick export for dedicated pregen levels.
+/// Zero host capabilities (`caps: []`) and zero allocation on idle or unready chunks.
+namespace xb_blocks
+
+/// `UPDATE_INVISIBLE (4) | UPDATE_KNOWN_SHAPE (16) | UPDATE_SKIP_BLOCK_ENTITY_SIDEEFFECTS (256)`.
+priv const OBU_POST_PROCESS_FLAGS: u32 = 276u32
+
+/// One scheduled block or fluid tick drained from a dedicated generation `ObuLevel`.
+pub struct ObuGenerationTick {
+    pub pos: xb_math.BlockPos,
+    pub name: str,
+    pub delay: i32,
+    pub priority: i32,
+}
+
+/// Offline generation must not depend on tile traversal or worker count.
+/// Preserve the level clock and ordering of ticks already scheduled.
+@overflow(wrap)
+pub fn obu_reseed_generation(mut l: ObuLevel, pos: xb_math.ChunkPos) {
+    let seed = (l.world_seed.cast_unsigned() * 0x9E3779B97F4A7C15u64)
+        ^ (pos.x.cast_unsigned().to_u64() * 0xBF58476D1CE4E5B9u64)
+        ^ (pos.z.cast_unsigned().to_u64() * 0x94D049BB133111EBu64)
+    l.rng.set_seed(seed.cast_signed())
+}
+
+priv fn obu_update_from_neighbour_shapes(
+    mut l: ObuLevel,
+    facts: ObuFacts,
+    x: i32,
+    y: i32,
+    z: i32,
+    state: u32,
+) -> u32 {
+    if obu_is_air(facts, state) {
+        return state
+    }
+    let next = state
+    for oi in 0..6u32 {
+        let dir_idx = obu_shape_order_at(oi)
+        // Marked cells use the same shape routes as live neighbour updates.
+        let (dx, dy, dz) = obu_dir_step(dir_idx)
+        let neighbour = l.get_block(x + dx, y + dy, z + dz)
+        next = oplp_update_shape(mut l, facts, x, y, z, next, dir_idx,
+            x + dx, y + dy, z + dz, neighbour)
+        if obu_is_air(facts, next) {
+            return next
+        }
+    }
+    next
+}
+
+/// Consume markers only on a resident 3x3. Re-read each marked block after
+/// earlier updates; liquid and shape dispatch use its pre-fluid-tick state.
+pub fn obu_post_process_generation(
+    mut l: ObuLevel, facts: ObuFacts, pos: xb_math.ChunkPos,
+) -> bool {
+    if !l.live { return false }
+    let .Some((min_y, marks)) = l.world.take_generation_marks(pos) else { return false }
+    for section in 0..marks.len() {
+        for i in 0..marks[section].len() {
+            let bp = xb_world_core.unpack_post_processing_pos(pos, min_y, section, marks[section][i])
+            let state = l.get_block_at(bp)
+            if obu_is_air(facts, state) { continue }
+            if obu_fluid_cell(facts, state) is .Some(cell) {
+                obu_fluid_tick(mut l, facts, bp.x, bp.y, bp.z, obu_fluid_name_of_kind(cell.kind))
+            }
+            if obu_is_liquid_name(obu_state_name(facts, state)) {
+                obu_liquid_block_tick(mut l, facts, bp.x, bp.y, bp.z, state)
+            } else {
+                let next = obu_update_from_neighbour_shapes(mut l, facts, bp.x, bp.y, bp.z, state)
+                if next != state {
+                    let _ = obu_set_block(mut l, facts, bp.x, bp.y, bp.z, next, OBU_POST_PROCESS_FLAGS)
+                }
+            }
+        }
+    }
+    true
+}
+
+priv fn obu_pending_to_generation_ticks(
+    move queue: Vec<ObuPendingTick>, now: i64,
+) -> Vec<ObuGenerationTick> {
+    let out: Vec<ObuGenerationTick> = Vec.with_capacity(queue.len())
+    for t in move queue {
+        out.push(ObuGenerationTick {
+            pos: xb_math.BlockPos.new(t.x, t.y, t.z),
+            name: move t.name,
+            delay: (t.trigger - now).to_i32(),
+            priority: t.priority,
+        })
+    }
+    out
+}
+
+/// Drain a dedicated generation level, leaving live tick queues untouched.
+pub fn obu_take_generation_ticks(
+    mut l: ObuLevel,
+) -> (Vec<ObuGenerationTick>, Vec<ObuGenerationTick>) {
+    let bt = std.mem.replace(mut l.bt, [])
+    let ft = std.mem.replace(mut l.ft, [])
+    (obu_pending_to_generation_ticks(move bt, l.time), obu_pending_to_generation_ticks(move ft, l.time))
+}

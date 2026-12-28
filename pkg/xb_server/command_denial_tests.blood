@@ -1,0 +1,657 @@
+/// Regression tests for denied hidden plugin literal routing (`B-CMD-FALLBACK-075`),
+/// opt-in literal `denied` declarations (op-only, compound, named, sub), leading-slash
+/// denial parity, completion/tree leak prevention, and generic permission pruning
+/// (`D5-HIDE-01` / `D5-ROOTS-01`).
+namespace xb_server
+
+priv const CDT_SCHEMA: str = """
+{
+    "permissions": {
+        "cdt.open": "true",
+        "cdt.secret": { "default": "op", "denied": "Denied secret" },
+        "cdt.hidden": "op",
+        "cdt.cmp_a": "op",
+        "cdt.cmp_b": "op"
+    },
+    "command-permissions": {
+        "cdt": "cdt.open",
+        "cdt secret": "cdt.secret",
+        "cdt hidden": "cdt.hidden",
+        "cdt subdeny": "cdt.hidden",
+        "guard": "cdt.secret",
+        "cmpdeny": ["cdt.cmp_a", "cdt.cmp_b"],
+        "cmpplain": ["cdt.cmp_a", "cdt.cmp_b"]
+    },
+    "commands": {
+        "cdt": {
+            "sub": [
+                { "path": "open" },
+                { "path": "secret" },
+                { "path": "hidden" },
+                { "path": "subdeny", "denied": "Sub denied" }
+            ]
+        },
+        "guard": {
+            "sub": [
+                { "path": "run" }
+            ]
+        },
+        "opdeny": {
+            "op": 2,
+            "denied": "Op only",
+            "sub": [
+                { "path": "run" }
+            ]
+        },
+        "opplain": {
+            "op": 2,
+            "sub": [
+                { "path": "run" }
+            ]
+        },
+        "cmpdeny": {
+            "denied": "Compound denied",
+            "sub": [
+                { "path": "run" }
+            ]
+        },
+        "cmpplain": {
+            "sub": [
+                { "path": "run" }
+            ]
+        }
+    }
+}
+"""
+
+priv fn cdt_mock_dispatch(fn_ptr: u64, ctx_handle: u64) -> i32 {
+    std.hot.with_box_mut<xb_api.HotPluginContext, i32>(ctx_handle) { mut ctx =>
+        if fn_ptr == 201u64 {
+            if ctx.event_kind == xb_api.HOT_EVENT_LOAD || ctx.event_kind == xb_api.HOT_EVENT_RELOAD {
+                ctx.register_command_schema(CDT_SCHEMA)
+                return xb_api.HOT_RET_ALLOW
+            }
+            if ctx.event_kind == xb_api.HOT_EVENT_COMMAND {
+                ctx.flags.insert(xb_api.own_str("executed"), true)
+                ctx.handled_command = true
+                ctx.reply_text = xb_api.own_str("ok")
+                return xb_api.HOT_RET_ALLOW
+            }
+        }
+        xb_api.HOT_RET_ALLOW
+    }
+}
+
+layer HotLoader.CdtMock: xb_plugins.HotLoader {
+    fn open(path: str) -> u64 {
+        if path == "sim://cdt.so" { 201u64 } else { 0u64 }
+    }
+    fn abi_version(lib: u64) -> u32 {
+        if lib == 201u64 { xb_api.HOT_ABI_VERSION } else { 0u32 }
+    }
+    fn resolve_on_event(lib: u64) -> u64 { lib }
+    fn invoke_on_event(fn_ptr: u64, ctx_handle: u64) -> i32 { cdt_mock_dispatch(fn_ptr, ctx_handle) }
+    fn invoke_unguarded(fn_ptr: u64, ctx_handle: u64) -> i32 { cdt_mock_dispatch(fn_ptr, ctx_handle) }
+    fn close(_lib: u64) -> i32 { 0i32 }
+    fn last_error() -> str { "" }
+}
+
+test "B-CMD-FALLBACK-075 literal denied covers op-only, named, compound, and sub without executing or leaking" {
+    let srv = cpr_test_server("/case-cdt-fallback")
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), HotLoader.CdtMock } {
+        let _ = srv.hot_plugins.load_plugin("cdt", "sim://cdt.so", 1u64, 0u64)
+        let _ = perm_sync_command_registry(mut srv)
+        let (alice, _) = cpr_test_attach(mut srv, hub, "127.0.0.1:46061", "Alice", 601, 0u8)
+        let (admin, admin_id) = cpr_test_attach(mut srv, hub, "127.0.0.1:46062", "Admin", 602, 4u8)
+        let _ = access_op_add(mut srv, admin_id.to_dashed_str(), "Admin", 4u8)
+
+        // Single named permission denial (bare and leading slash).
+        assert hot_player_command_route(mut srv, alice, "guard run") == .Rejected
+        assert hot_player_command_route(mut srv, alice, "/guard run") == .Rejected
+        assert hot_player_command_route(mut srv, alice, "cdt secret") == .Rejected
+        assert hot_player_command_route(mut srv, alice, "/cdt secret") == .Rejected
+
+        // Explicit op-only literal denial returns static message; op-only without denied stays unknown.
+        assert hot_player_command_route(mut srv, alice, "opdeny run") == .Rejected
+        assert hot_player_command_route(mut srv, alice, "/opdeny run") == .Rejected
+        assert hot_player_command_route(mut srv, alice, "opplain run") == .Rejected
+
+        // Explicit compound-rule literal denial returns static message; compound without denied stays unknown.
+        assert hot_player_command_route(mut srv, alice, "cmpdeny run") == .Rejected
+        assert hot_player_command_route(mut srv, alice, "/cmpdeny run") == .Rejected
+        assert hot_player_command_route(mut srv, alice, "cmpplain run") == .Rejected
+
+        // Explicit sub-literal denial returns static message; plain hidden sub stays unknown.
+        assert hot_player_command_route(mut srv, alice, "cdt subdeny") == .Rejected
+        assert hot_player_command_route(mut srv, alice, "/cdt subdeny") == .Rejected
+        assert hot_player_command_route(mut srv, alice, "cdt hidden") == .Rejected
+
+        let msgs = ch_test_drain_syschat(hub, alice)
+        let unknown = rt_format_permission_error(false)
+        assert msgs.len() == 16u64
+        assert msgs[0].text == "Denied secret"
+        assert msgs[1].text == "Denied secret"
+        assert msgs[2].text == "Denied secret"
+        assert msgs[3].text == "Denied secret"
+        assert msgs[4].text == "Op only"
+        assert msgs[5].text == "Op only"
+        assert msgs[6].text.contains(unknown)
+        assert msgs[7].text.contains("opplain run")
+        assert msgs[8].text == "Compound denied"
+        assert msgs[9].text == "Compound denied"
+        assert msgs[10].text.contains(unknown)
+        assert msgs[11].text.contains("cmpplain run")
+        assert msgs[12].text == "Sub denied"
+        assert msgs[13].text == "Sub denied"
+        assert msgs[14].text.contains(unknown)
+        assert msgs[15].text.contains("cdt hidden")
+
+        // Ensure unauthorized dispatch never invoked the plugin command handler.
+        let found_cdt = false
+        let exec_before = false
+        for i in 0u64..srv.hot_plugins.entries.len() {
+            if srv.hot_plugins.entries[i].name == "cdt" {
+                found_cdt = true
+                exec_before = std.hot.with_box<xb_api.HotPluginContext, bool>(srv.hot_plugins.entries[i].ctx_handle) { ctx =>
+                    ctx.flags.lookup("executed") is .Some(true)
+                }
+                break
+            }
+        }
+        assert found_cdt && !exec_before
+
+        // Authorized routes continue to dispatch to plugins.
+        assert hot_player_command_route(mut srv, alice, "cdt open") == .Plugins
+        assert hot_player_command_route(mut srv, admin, "guard run") == .Plugins
+        assert hot_player_command_route(mut srv, admin, "opdeny run") == .Plugins
+        assert hot_player_command_route(mut srv, admin, "cmpdeny run") == .Plugins
+        assert hot_player_command_route(mut srv, admin, "cdt subdeny") == .Plugins
+        assert hot_player_command_route(mut srv, admin, "cdt secret") == .Plugins
+        assert hot_player_command_route(mut srv, admin, "cdt hidden") == .Plugins
+
+        // Completion filtering never leaks denied literals or sub-arguments to ordinary viewers.
+        let empty_perms: Map<str, bool> = Map.new()
+        let lits = suggest_hot_command_literals_from_registry(
+            srv.hot_command_registry,
+            "/cdt ",
+            0u8,
+            "Alice",
+            "",
+            empty_perms,
+            [],
+        )
+        assert lits.suggestions.contains("open")
+        assert !lits.suggestions.contains("secret")
+        assert !lits.suggestions.contains("hidden")
+        assert !lits.suggestions.contains("subdeny")
+
+        let blocked_guard = filter_hot_suggestions_from_registry(
+            srv.hot_command_registry,
+            "/guard ",
+            ["run"],
+            0u8,
+            "Alice",
+            "",
+            empty_perms,
+            [],
+        )
+        let blocked_op = filter_hot_suggestions_from_registry(
+            srv.hot_command_registry,
+            "/opdeny ",
+            ["run"],
+            0u8,
+            "Alice",
+            "",
+            empty_perms,
+            [],
+        )
+        let blocked_cmp = filter_hot_suggestions_from_registry(
+            srv.hot_command_registry,
+            "/cmpdeny ",
+            ["run"],
+            0u8,
+            "Alice",
+            "",
+            empty_perms,
+            [],
+        )
+        assert blocked_guard.suggestions.is_empty()
+        assert blocked_op.suggestions.is_empty()
+        assert blocked_cmp.suggestions.is_empty()
+
+        let admin_lits = suggest_hot_command_literals_from_registry(
+            srv.hot_command_registry,
+            "/cdt ",
+            4u8,
+            "Admin",
+            "",
+            empty_perms,
+            [],
+        )
+        assert admin_lits.suggestions.contains("open")
+        assert admin_lits.suggestions.contains("secret")
+        assert admin_lits.suggestions.contains("hidden")
+        assert admin_lits.suggestions.contains("subdeny")
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "D5-HIDE-01 D5-ROOTS-01 generic permission pruning filters roots and children symmetrically" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    let srv = ServerState.minimal(ServerConfig.default())
+    provide { xb_net.NetTransport.Loopback(hub_lay), HotLoader.CdtMock } {
+        let _ = srv.hot_plugins.load_plugin("cdt", "sim://cdt.so", 1u64, 0u64)
+        let reg = build_hot_command_registry(srv.hot_plugins)
+        let empty_perms: Map<str, bool> = Map.new()
+
+        let tree_ord = test_make_builtin_tree()
+        append_hot_command_nodes_from_registry(mut tree_ord, reg, 0u8, "Ord", "", empty_perms, [])
+        let ord_root = tree_ord.root_index
+        assert test_wire_child_idx(tree_ord, ord_root, "guard", xb_proto.CmdNodeKind.Literal).is_none()
+        assert test_wire_child_idx(tree_ord, ord_root, "opdeny", xb_proto.CmdNodeKind.Literal).is_none()
+        assert test_wire_child_idx(tree_ord, ord_root, "cmpdeny", xb_proto.CmdNodeKind.Literal).is_none()
+        let .Some(cdt_ord) = test_wire_child_idx(tree_ord, ord_root, "cdt", xb_proto.CmdNodeKind.Literal) else { assert false; return }
+        assert test_wire_child_idx(tree_ord, cdt_ord, "open", xb_proto.CmdNodeKind.Literal).is_some()
+        assert test_wire_child_idx(tree_ord, cdt_ord, "secret", xb_proto.CmdNodeKind.Literal).is_none()
+        assert test_wire_child_idx(tree_ord, cdt_ord, "hidden", xb_proto.CmdNodeKind.Literal).is_none()
+        assert test_wire_child_idx(tree_ord, cdt_ord, "subdeny", xb_proto.CmdNodeKind.Literal).is_none()
+
+        let tree_op = test_make_builtin_tree()
+        append_hot_command_nodes_from_registry(mut tree_op, reg, 4u8, "Admin", "", empty_perms, ["cdt hidden"])
+        let op_root = tree_op.root_index
+        assert test_wire_child_idx(tree_op, op_root, "guard", xb_proto.CmdNodeKind.Literal).is_some()
+        assert test_wire_child_idx(tree_op, op_root, "opdeny", xb_proto.CmdNodeKind.Literal).is_some()
+        assert test_wire_child_idx(tree_op, op_root, "cmpdeny", xb_proto.CmdNodeKind.Literal).is_some()
+        let .Some(cdt_op) = test_wire_child_idx(tree_op, op_root, "cdt", xb_proto.CmdNodeKind.Literal) else { assert false; return }
+        assert test_wire_child_idx(tree_op, cdt_op, "open", xb_proto.CmdNodeKind.Literal).is_some()
+        assert test_wire_child_idx(tree_op, cdt_op, "secret", xb_proto.CmdNodeKind.Literal).is_some()
+        assert test_wire_child_idx(tree_op, cdt_op, "subdeny", xb_proto.CmdNodeKind.Literal).is_some()
+        assert test_wire_child_idx(tree_op, cdt_op, "hidden", xb_proto.CmdNodeKind.Literal).is_none()
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+priv const CDT_TAIL_SCHEMA: str = """
+{
+    "permissions": {
+        "tool.open": "true",
+        "tool.mode": "op",
+        "tool.explicit": { "default": "op", "denied": "Explicit denied" },
+        "tool.cfg": { "default": "op", "denied": "Cfg denied" },
+        "tool.root": "op"
+    },
+    "command-permissions": {
+        "tool": "tool.open",
+        "tool mode": "tool.mode",
+        "tool explicit": "tool.explicit",
+        "tool litdeny": "tool.mode",
+        "tool cfg": "tool.cfg",
+        "toolroot": "tool.root"
+    },
+    "commands": {
+        "tool": {
+            "sub": [
+                { "path": "open" },
+                { "path": "mode" },
+                { "path": "explicit" },
+                { "path": "litdeny", "denied": "Lit denied" },
+                { "path": "cfg" },
+                { "path": "cfg set", "exec": false, "args": [{ "name": "amount", "type": "integer" }] }
+            ]
+        },
+        "optool": {
+            "op": 2,
+            "sub": [
+                { "path": "mode" }
+            ]
+        },
+        "toolroot": {
+            "sub": [
+                { "path": "run" }
+            ]
+        }
+    }
+}
+"""
+
+priv fn cdt_tail_mock_dispatch(fn_ptr: u64, ctx_handle: u64) -> i32 {
+    std.hot.with_box_mut<xb_api.HotPluginContext, i32>(ctx_handle) { mut ctx =>
+        if fn_ptr == 202u64 {
+            if ctx.event_kind == xb_api.HOT_EVENT_LOAD || ctx.event_kind == xb_api.HOT_EVENT_RELOAD {
+                ctx.register_command_schema(CDT_TAIL_SCHEMA)
+                return xb_api.HOT_RET_ALLOW
+            }
+            if ctx.event_kind == xb_api.HOT_EVENT_COMMAND {
+                ctx.flags.insert(xb_api.own_str("executed"), true)
+                ctx.handled_command = true
+                ctx.reply_text = xb_api.own_str("ok")
+                return xb_api.HOT_RET_ALLOW
+            }
+        }
+        xb_api.HOT_RET_ALLOW
+    }
+}
+
+layer HotLoader.CdtTailMock: xb_plugins.HotLoader {
+    fn open(path: str) -> u64 {
+        if path == "sim://cdt_tail.so" { 202u64 } else { 0u64 }
+    }
+    fn abi_version(lib: u64) -> u32 {
+        if lib == 202u64 { xb_api.HOT_ABI_VERSION } else { 0u32 }
+    }
+    fn resolve_on_event(lib: u64) -> u64 { lib }
+    fn invoke_on_event(fn_ptr: u64, ctx_handle: u64) -> i32 { cdt_tail_mock_dispatch(fn_ptr, ctx_handle) }
+    fn invoke_unguarded(fn_ptr: u64, ctx_handle: u64) -> i32 { cdt_tail_mock_dispatch(fn_ptr, ctx_handle) }
+    fn close(_lib: u64) -> i32 { 0i32 }
+    fn last_error() -> str { "" }
+}
+
+test "D5-UHC-BOOK-INPUT unreachable tail reports syntax before denial without leaking hidden literals or granting privilege" {
+    let srv = cpr_test_server("/case-cdt-tail")
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), HotLoader.CdtTailMock } {
+        let _ = srv.hot_plugins.load_plugin("tool", "sim://cdt_tail.so", 1u64, 0u64)
+        let _ = perm_sync_command_registry(mut srv)
+        let (alice, _) = cpr_test_attach(mut srv, hub, "127.0.0.1:46071", "Alice", 701, 0u8)
+        let (admin, admin_id) = cpr_test_attach(mut srv, hub, "127.0.0.1:46072", "Admin", 702, 4u8)
+        let _ = access_op_add(mut srv, admin_id.to_dashed_str(), "Admin", 4u8)
+
+        let unknown = rt_format_permission_error(false)
+
+        // Malformed unreachable tail on permission-gated non-root literal reports
+        // generic incorrect argument before denial without leaking sibling/op nodes.
+        assert hot_player_command_route(mut srv, alice, "tool mode apply sample") == .Rejected
+        // Reachable hidden leaf without trailing tail retains generic unknown-command denial.
+        assert hot_player_command_route(mut srv, alice, "tool mode") == .Rejected
+        // Explicit permission-level and literal-level denied messages still yield
+        // generic incorrect argument for unreachable tails, while valid hidden leaves stay denied.
+        assert hot_player_command_route(mut srv, alice, "tool explicit apply sample") == .Rejected
+        assert hot_player_command_route(mut srv, alice, "/tool explicit apply sample") == .Rejected
+        assert hot_player_command_route(mut srv, alice, "tool explicit") == .Rejected
+        assert hot_player_command_route(mut srv, alice, "tool litdeny apply sample") == .Rejected
+        assert hot_player_command_route(mut srv, alice, "tool litdeny") == .Rejected
+        // Nested typed execution control: unreachable tail reports syntax before denial,
+        // while valid and invalid typed tails stay denied without disclosing arg syntax.
+        assert hot_player_command_route(mut srv, alice, "tool cfg bogus tail") == .Rejected
+        assert hot_player_command_route(mut srv, alice, "tool cfg set 5") == .Rejected
+        assert hot_player_command_route(mut srv, alice, "tool cfg set abc") == .Rejected
+        // Op-gated hidden command with trailing tail stays denied as unknown (no op elevation).
+        assert hot_player_command_route(mut srv, alice, "optool mode apply sample") == .Rejected
+        // Denied root with trailing tail stays denied as unknown (no root leak).
+        assert hot_player_command_route(mut srv, alice, "toolroot apply sample") == .Rejected
+
+        let msgs = ch_test_drain_syschat(hub, alice)
+        assert msgs.len() == 20u64
+        assert msgs[0].text.contains("Incorrect argument for command")
+        assert msgs[1].text.contains("apply sample")
+        assert msgs[2].text.contains(unknown)
+        assert msgs[3].text.contains("tool mode")
+        assert msgs[4].text.contains("Incorrect argument for command")
+        assert msgs[5].text.contains("apply sample")
+        assert msgs[6].text.contains("Incorrect argument for command")
+        assert msgs[7].text.contains("apply sample")
+        assert msgs[8].text == "Explicit denied"
+        assert msgs[9].text.contains("Incorrect argument for command")
+        assert msgs[10].text.contains("apply sample")
+        assert msgs[11].text == "Lit denied"
+        assert msgs[12].text.contains("Incorrect argument for command")
+        assert msgs[13].text.contains("bogus tail")
+        assert msgs[14].text == "Cfg denied"
+        assert msgs[15].text == "Cfg denied"
+        assert msgs[16].text.contains(unknown)
+        assert msgs[17].text.contains("optool mode apply sample")
+        assert msgs[18].text.contains(unknown)
+        assert msgs[19].text.contains("toolroot apply sample")
+
+        // No mutation / plugin command handler never ran for any rejected route.
+        let found_tool = false
+        let executed_by_alice = false
+        for i in 0u64..srv.hot_plugins.entries.len() {
+            if srv.hot_plugins.entries[i].name == "tool" {
+                found_tool = true
+                executed_by_alice = std.hot.with_box<xb_api.HotPluginContext, bool>(srv.hot_plugins.entries[i].ctx_handle) { ctx =>
+                    ctx.flags.lookup("executed") is .Some(true)
+                }
+                break
+            }
+        }
+        assert found_tool && !executed_by_alice
+
+        // Op routes succeed for valid paths and reject the same unreachable tail as invalid.
+        assert hot_player_command_route(mut srv, alice, "tool open") == .Plugins
+        assert hot_player_command_route(mut srv, admin, "tool mode") == .Plugins
+        assert hot_player_command_route(mut srv, admin, "tool explicit") == .Plugins
+        assert hot_player_command_route(mut srv, admin, "tool litdeny") == .Plugins
+        assert hot_player_command_route(mut srv, admin, "tool cfg set 5") == .Plugins
+        assert hot_player_command_route(mut srv, admin, "optool mode") == .Plugins
+        assert hot_player_command_route(mut srv, admin, "toolroot") == .Plugins
+        assert hot_player_command_route(mut srv, admin, "tool mode apply sample") == .Rejected
+        assert hot_player_command_route(mut srv, admin, "tool explicit apply sample") == .Rejected
+        let admin_msgs = ch_test_drain_syschat(hub, admin)
+        assert admin_msgs.len() == 4u64
+        assert admin_msgs[0].text.contains("Incorrect argument for command")
+        assert admin_msgs[1].text.contains("apply sample")
+        assert admin_msgs[2].text.contains("Incorrect argument for command")
+        assert admin_msgs[3].text.contains("apply sample")
+
+        // Command tree and completions keep hidden literals pruned for ordinary viewers.
+        let empty_perms: Map<str, bool> = Map.new()
+        let tree_ord = test_make_builtin_tree()
+        append_hot_command_nodes_from_registry(mut tree_ord, srv.hot_command_registry, 0u8, "Alice", "", empty_perms, [])
+        let ord_root = tree_ord.root_index
+        assert test_wire_child_idx(tree_ord, ord_root, "toolroot", xb_proto.CmdNodeKind.Literal).is_none()
+        assert test_wire_child_idx(tree_ord, ord_root, "optool", xb_proto.CmdNodeKind.Literal).is_none()
+        let .Some(tool_ord) = test_wire_child_idx(tree_ord, ord_root, "tool", xb_proto.CmdNodeKind.Literal) else { assert false; return }
+        assert test_wire_child_idx(tree_ord, tool_ord, "open", xb_proto.CmdNodeKind.Literal).is_some()
+        assert test_wire_child_idx(tree_ord, tool_ord, "mode", xb_proto.CmdNodeKind.Literal).is_none()
+        assert test_wire_child_idx(tree_ord, tool_ord, "explicit", xb_proto.CmdNodeKind.Literal).is_none()
+        assert test_wire_child_idx(tree_ord, tool_ord, "litdeny", xb_proto.CmdNodeKind.Literal).is_none()
+        assert test_wire_child_idx(tree_ord, tool_ord, "cfg", xb_proto.CmdNodeKind.Literal).is_none()
+
+        let lits_ord = suggest_hot_command_literals_from_registry(
+            srv.hot_command_registry,
+            "/tool ",
+            0u8,
+            "Alice",
+            "",
+            empty_perms,
+            [],
+        )
+        assert lits_ord.suggestions.contains("open")
+        assert !lits_ord.suggestions.contains("mode")
+        assert !lits_ord.suggestions.contains("explicit")
+        assert !lits_ord.suggestions.contains("litdeny")
+        assert !lits_ord.suggestions.contains("cfg")
+
+        let tree_op = test_make_builtin_tree()
+        append_hot_command_nodes_from_registry(mut tree_op, srv.hot_command_registry, 4u8, "Admin", "", empty_perms, [])
+        let op_root = tree_op.root_index
+        assert test_wire_child_idx(tree_op, op_root, "toolroot", xb_proto.CmdNodeKind.Literal).is_some()
+        assert test_wire_child_idx(tree_op, op_root, "optool", xb_proto.CmdNodeKind.Literal).is_some()
+        let .Some(tool_op) = test_wire_child_idx(tree_op, op_root, "tool", xb_proto.CmdNodeKind.Literal) else { assert false; return }
+        assert test_wire_child_idx(tree_op, tool_op, "open", xb_proto.CmdNodeKind.Literal).is_some()
+        assert test_wire_child_idx(tree_op, tool_op, "mode", xb_proto.CmdNodeKind.Literal).is_some()
+        assert test_wire_child_idx(tree_op, tool_op, "explicit", xb_proto.CmdNodeKind.Literal).is_some()
+        assert test_wire_child_idx(tree_op, tool_op, "litdeny", xb_proto.CmdNodeKind.Literal).is_some()
+        assert test_wire_child_idx(tree_op, tool_op, "cfg", xb_proto.CmdNodeKind.Literal).is_some()
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+priv const CDT_FRESH_SCHEMA: str = """
+{
+    "permissions": {
+        "group.admin": { "default": "op", "denied": "Denied by policy" },
+        "group.delegate": "op"
+    },
+    "command-permissions": {
+        "grp list": ["group.admin", "group.delegate"],
+        "grp alpha": ["group.admin", "group.delegate"],
+        "grp beta": "group.admin"
+    },
+    "commands": {
+        "grp": {
+            "sub": [
+                { "path": "open" },
+                { "path": "list", "denied": "Denied by policy" },
+                { "path": "alpha", "denied": "Denied by policy" },
+                { "path": "beta", "denied": "Denied by policy" }
+            ]
+        }
+    }
+}
+"""
+
+priv fn cdt_fresh_mock_dispatch(fn_ptr: u64, ctx_handle: u64) -> i32 {
+    std.hot.with_box_mut<xb_api.HotPluginContext, i32>(ctx_handle) { mut ctx =>
+        if fn_ptr == 203u64 {
+            if ctx.event_kind == xb_api.HOT_EVENT_LOAD || ctx.event_kind == xb_api.HOT_EVENT_RELOAD {
+                ctx.register_command_schema(CDT_FRESH_SCHEMA)
+                return xb_api.HOT_RET_ALLOW
+            }
+            if ctx.event_kind == xb_api.HOT_EVENT_COMMAND {
+                ctx.flags.insert(xb_api.own_str("executed"), true)
+                ctx.flags.insert(xb_api.own_str("screen_opened"), true)
+                ctx.handled_command = true
+                ctx.reply_text = xb_api.own_str("ok")
+                return xb_api.HOT_RET_ALLOW
+            }
+        }
+        xb_api.HOT_RET_ALLOW
+    }
+}
+
+layer HotLoader.CdtFreshMock: xb_plugins.HotLoader {
+    fn open(path: str) -> u64 {
+        if path == "sim://cdt_fresh.so" { 203u64 } else { 0u64 }
+    }
+    fn abi_version(lib: u64) -> u32 {
+        if lib == 203u64 { xb_api.HOT_ABI_VERSION } else { 0u32 }
+    }
+    fn resolve_on_event(lib: u64) -> u64 { lib }
+    fn invoke_on_event(fn_ptr: u64, ctx_handle: u64) -> i32 { cdt_fresh_mock_dispatch(fn_ptr, ctx_handle) }
+    fn invoke_unguarded(fn_ptr: u64, ctx_handle: u64) -> i32 { cdt_fresh_mock_dispatch(fn_ptr, ctx_handle) }
+    fn close(_lib: u64) -> i32 { 0i32 }
+    fn last_error() -> str { "" }
+}
+
+test "D5-UHC-FRESH-DISPATCH active and spectator ordinary hidden siblings return explicit denial without callback or leak" {
+    let srv = cpr_test_server("/case-cdt-fresh")
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), HotLoader.CdtFreshMock } {
+        let _ = srv.hot_plugins.load_plugin("grp", "sim://cdt_fresh.so", 1u64, 0u64)
+        let _ = perm_sync_command_registry(mut srv)
+        let (alice, _) = cpr_test_attach(mut srv, hub, "127.0.0.1:46081", "Alice", 801, 0u8)
+        let (admin, admin_id) = cpr_test_attach(mut srv, hub, "127.0.0.1:46082", "Admin", 802, 4u8)
+        let _ = access_op_add(mut srv, admin_id.to_dashed_str(), "Admin", 4u8)
+
+        // Active ordinary player (Adventure) hitting hidden sibling child literals
+        // with explicit denial receives the explicit message; malformed tails retain syntax.
+        if srv.sessions.remove(alice.raw) is .Some(s) {
+            set_session_game_mode(mut srv, mut s, .Adventure)
+            srv.sessions.insert(alice.raw, move s)
+        } else {
+            assert false
+        }
+        assert hot_player_command_route(mut srv, alice, "grp alpha") == .Rejected
+        assert hot_player_command_route(mut srv, alice, "grp beta") == .Rejected
+        assert hot_player_command_route(mut srv, alice, "/grp alpha") == .Rejected
+        assert hot_player_command_route(mut srv, alice, "/grp beta") == .Rejected
+        assert hot_player_command_route(mut srv, alice, "grp alpha extra tail") == .Rejected
+        assert hot_player_command_route(mut srv, alice, "grp beta extra tail") == .Rejected
+
+        // Spectator ordinary player receives the exact same denials and syntax errors.
+        if srv.sessions.remove(alice.raw) is .Some(s) {
+            set_session_game_mode(mut srv, mut s, .Spectator)
+            srv.sessions.insert(alice.raw, move s)
+        } else {
+            assert false
+        }
+        assert hot_player_command_route(mut srv, alice, "grp alpha") == .Rejected
+        assert hot_player_command_route(mut srv, alice, "grp beta") == .Rejected
+        assert hot_player_command_route(mut srv, alice, "grp alpha extra tail") == .Rejected
+        assert hot_player_command_route(mut srv, alice, "grp beta extra tail") == .Rejected
+
+        let msgs = ch_test_drain_syschat(hub, alice)
+        assert msgs.len() == 14u64
+        assert msgs[0].text == "Denied by policy"
+        assert msgs[1].text == "Denied by policy"
+        assert msgs[2].text == "Denied by policy"
+        assert msgs[3].text == "Denied by policy"
+        assert msgs[4].text.contains("Incorrect argument for command")
+        assert msgs[5].text.contains("extra tail")
+        assert msgs[6].text.contains("Incorrect argument for command")
+        assert msgs[7].text.contains("extra tail")
+        assert msgs[8].text == "Denied by policy"
+        assert msgs[9].text == "Denied by policy"
+        assert msgs[10].text.contains("Incorrect argument for command")
+        assert msgs[11].text.contains("extra tail")
+        assert msgs[12].text.contains("Incorrect argument for command")
+        assert msgs[13].text.contains("extra tail")
+
+        // No plugin callback or screen opened for any denied or malformed route.
+        let found_grp = false
+        let executed_by_alice = false
+        let screen_opened = false
+        for i in 0u64..srv.hot_plugins.entries.len() {
+            if srv.hot_plugins.entries[i].name == "grp" {
+                found_grp = true
+                let (ex, sc) = std.hot.with_box<xb_api.HotPluginContext, (bool, bool)>(srv.hot_plugins.entries[i].ctx_handle) { ctx =>
+                    (ctx.flags.lookup("executed") is .Some(true), ctx.flags.lookup("screen_opened") is .Some(true))
+                }
+                executed_by_alice = ex
+                screen_opened = sc
+                break
+            }
+        }
+        assert found_grp && !executed_by_alice && !screen_opened
+
+        // Command tree and completions keep hidden sibling literals pruned for ordinary viewers.
+        let empty_perms: Map<str, bool> = Map.new()
+        let tree_ord = test_make_builtin_tree()
+        append_hot_command_nodes_from_registry(mut tree_ord, srv.hot_command_registry, 0u8, "Alice", "", empty_perms, [])
+        let ord_root = tree_ord.root_index
+        let .Some(grp_ord) = test_wire_child_idx(tree_ord, ord_root, "grp", xb_proto.CmdNodeKind.Literal) else { assert false; return }
+        assert test_wire_child_idx(tree_ord, grp_ord, "open", xb_proto.CmdNodeKind.Literal).is_some()
+        assert test_wire_child_idx(tree_ord, grp_ord, "list", xb_proto.CmdNodeKind.Literal).is_none()
+        assert test_wire_child_idx(tree_ord, grp_ord, "alpha", xb_proto.CmdNodeKind.Literal).is_none()
+        assert test_wire_child_idx(tree_ord, grp_ord, "beta", xb_proto.CmdNodeKind.Literal).is_none()
+
+        let lits_ord = suggest_hot_command_literals_from_registry(
+            srv.hot_command_registry,
+            "/grp ",
+            0u8,
+            "Alice",
+            "",
+            empty_perms,
+            [],
+        )
+        assert lits_ord.suggestions.contains("open")
+        assert !lits_ord.suggestions.contains("list")
+        assert !lits_ord.suggestions.contains("alpha")
+        assert !lits_ord.suggestions.contains("beta")
+
+        // Authorized routes continue to dispatch and remain visible in the operator tree.
+        assert hot_player_command_route(mut srv, alice, "grp open") == .Plugins
+        assert hot_player_command_route(mut srv, admin, "grp alpha") == .Plugins
+        assert hot_player_command_route(mut srv, admin, "grp beta") == .Plugins
+        let tree_op = test_make_builtin_tree()
+        append_hot_command_nodes_from_registry(mut tree_op, srv.hot_command_registry, 4u8, "Admin", "", empty_perms, [])
+        let op_root = tree_op.root_index
+        let .Some(grp_op) = test_wire_child_idx(tree_op, op_root, "grp", xb_proto.CmdNodeKind.Literal) else { assert false; return }
+        assert test_wire_child_idx(tree_op, grp_op, "open", xb_proto.CmdNodeKind.Literal).is_some()
+        assert test_wire_child_idx(tree_op, grp_op, "list", xb_proto.CmdNodeKind.Literal).is_some()
+        assert test_wire_child_idx(tree_op, grp_op, "alpha", xb_proto.CmdNodeKind.Literal).is_some()
+        assert test_wire_child_idx(tree_op, grp_op, "beta", xb_proto.CmdNodeKind.Literal).is_some()
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}

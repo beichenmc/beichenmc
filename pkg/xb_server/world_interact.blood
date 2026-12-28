@@ -76,41 +76,7 @@ priv fn wi_held_slot_index(s: Session, hand: i32) -> u64 {
     }
 }
 
-/// Resolves a held item name into a placeable block state, excluding non-block items.
-priv fn wi_placeable_state(srv: ServerState, item_name: str) -> Option<u32> {
-    let n = strip_mc_prefix(item_name)
-    if n.is_empty() {
-        return .None
-    }
-    if n.ends_with("_sword") || n.ends_with("_pickaxe") || n.ends_with("_axe")
-        || n.ends_with("_shovel") || n.ends_with("_hoe") || n.ends_with("_helmet")
-        || n.ends_with("_chestplate") || n.ends_with("_leggings") || n.ends_with("_boots")
-        || n == "shield" || n == "bow" || n == "crossbow" || n == "arrow" || n == "spectral_arrow"
-        || n == "ender_pearl" || n == "splash_potion" || n == "potion" || n == "lingering_potion"
-        || n == "trident" || n == "totem_of_undying" || n == "bucket" || n == "water_bucket"
-        || n == "lava_bucket" || n == "milk_bucket" || n == "apple" || n == "bread"
-        || n == "golden_apple" || n == "enchanted_golden_apple" || n == "stick" || n == "diamond"
-        || n == "iron_ingot" || n == "gold_ingot" || n == "coal" || n == "raw_iron"
-        || n == "string" || n == "flint" || n == "feather" || n == "gunpowder" || n == "book"
-        || n == "wheat_seeds"
-    {
-        return .None
-    }
-    if srv.block_registry is .Some(reg) {
-        if reg.default_state_id(item_name) is .Some(sid) {
-            if sid != 0u32 {
-                return .Some(sid)
-            }
-        }
-        return .None
-    }
-    if s6_resolve_block_state(srv, item_name) is .Some((_, sid)) {
-        if sid != 0u32 {
-            return .Some(sid)
-        }
-    }
-    .None
-}
+// `wi_placeable_state` moved to `use_on_bucket.blood`.
 
 // ---------------------------------------------------------------------------
 // Harvest / digging helpers
@@ -253,6 +219,10 @@ priv fn wi_dig_drop_and_tool_wear(
     be_nbt: Option<xb_nbt.NbtCompound>,
 ) needs { xb_net.NetTransport } {
     let mined_name0 = s6_block_name_for_state(srv, old_state)
+    let unstable = mined_name0 == "minecraft:tnt" && s6_prop_value(srv, old_state, "unstable") is .Some("true")
+    if unstable {
+        let _ = s8_prime_tnt(mut srv, pos, -1, GE_PRIME_FUSE)
+    }
     if mined_name0 == "minecraft:bee_nest" || mined_name0 == "minecraft:beehive" {
         let be_clone: Option<xb_nbt.NbtCompound> = match be_nbt {
             .Some(c) => .Some(xb_nbt.clone_compound(c)),
@@ -263,13 +233,30 @@ priv fn wi_dig_drop_and_tool_wear(
     if srv.stage7.gamerules.do_tile_drops
         && xb_blocks.can_harvest_drops(meta, tool.kind, tool.tier)
     {
-        let mined_name = s6_block_name_for_state(srv, old_state)
-        let path = if mined_name.starts_with("minecraft:") {
-            mined_name[10..mined_name.len()].clone()
-        } else {
-            mined_name.clone()
+        // The block is already gone. Use the saved state for both the table and
+        // its predicates, including the carried state of a moving piston.
+        let loot_name = s6_block_name_for_state(srv, drop_state)
+        let tool_slot = xb_menu.selected_slot_index(s.inventory)
+        if xb_menu.level_of(s.inventory.slots[tool_slot], "minecraft:silk_touch") == 0 {
+            let (low, high): (i32, i32) = match loot_name {
+                "minecraft:coal_ore" | "minecraft:deepslate_coal_ore" => (0, 2),
+                "minecraft:diamond_ore" | "minecraft:deepslate_diamond_ore"
+                | "minecraft:emerald_ore" | "minecraft:deepslate_emerald_ore" => (3, 7),
+                "minecraft:lapis_ore" | "minecraft:deepslate_lapis_ore" | "minecraft:nether_quartz_ore" => (2, 5),
+                "minecraft:redstone_ore" | "minecraft:deepslate_redstone_ore" => (1, 5),
+                "minecraft:nether_gold_ore" => (0, 1),
+                _ => (0, 0),
+            }
+            if high > 0 {
+                let xp = low + srv.stage8.rng.next_int_bounded(high - low + 1)
+                spawn_xp_orbs(mut srv, pos.x.to_f64() + 0.5, pos.y.to_f64() + 0.5, pos.z.to_f64() + 0.5, xp)
+            }
         }
-        let table_id = "minecraft:blocks/$path"
+        let table_id = if loot_name.starts_with("minecraft:") {
+            "minecraft:blocks/${loot_name[10..loot_name.len()]}"
+        } else {
+            "minecraft:blocks/$loot_name"
+        }
         if srv.stage7.loot_reg.get_view(table_id).is_some() {
             let sel0 = xb_menu.selected_slot_index(s.inventory)
             let tool_stack = if sel0 < s.inventory.slots.len() {
@@ -293,7 +280,10 @@ priv fn wi_dig_drop_and_tool_wear(
                 on_fire: false,
                 explosion_radius: 0.0f32,
                 tool_name,
-                block_props: [],
+                block_props: match srv.block_registry {
+                    .Some(reg) => reg.state_props(drop_state) ?? [],
+                    .None => [],
+                },
                 additional_cost_component_allowed: false,
                 block_entity: be_nbt.clone(),
             }
@@ -322,7 +312,7 @@ priv fn wi_dig_drop_and_tool_wear(
                     )
                 }
             }
-        } else {
+        } else if !unstable {
             let drop_name = srv.stage6.blocks.drop_item_name(drop_state)
             if !drop_name.is_empty() && drop_name != "minecraft:air" {
                 if new_item_stack_by_name(srv, drop_name, 1u8) is .Some(st) {
@@ -337,26 +327,40 @@ priv fn wi_dig_drop_and_tool_wear(
             }
         }
     }
-    let mined_name = s6_block_name_for_state(srv, old_state)
+    wi_mined_stats_and_wear(mut srv, mut s, mined_name0, meta, tool)
+}
+
+priv fn wi_mined_stats_and_wear(
+    mut srv: ServerState,
+    mut s: Session,
+    mined_name: str,
+    meta: xb_blocks.BlockMeta,
+    tool: xb_blocks.ToolSpec,
+) needs { xb_net.NetTransport } {
     award_block_mined_holder(mut srv, s.name, mined_name)
-    if s.vitals.gamemode == .Survival {
+    let wear_block = meta.hardness != 0.0f32
+        || (tool.kind == xb_blocks.ToolKind.Shears && dp_is_shears_zero_hardness_block(mined_name))
+    if s.vitals.gamemode == .Survival && wear_block {
         let sel = xb_menu.selected_slot_index(s.inventory)
         if sel < s.inventory.slots.len() && s.inventory.slots[sel].max_damage > 0u16 {
-            let tool_name = item_name_by_id(srv, s.inventory.slots[sel].item_id)
-            let broke = cf_damage_item_slot_session(mut srv, mut s, sel, 1u16)
-            if broke {
-                award_item_broken_holder(mut srv, s.name, tool_name)
+            let dmg_amt = dp_tool_damage_per_block(srv, s.inventory.slots[sel])
+            if dmg_amt > 0u16 {
+                let tool_name = item_name_by_id(srv, s.inventory.slots[sel].item_id)
+                let broke = cf_damage_item_slot_session(mut srv, mut s, sel, dmg_amt)
+                if broke {
+                    award_item_broken_holder(mut srv, s.name, tool_name)
+                }
+                let _ = xb_menu.next_state_id(mut s.inventory)
+                let rem = xb_menu.clone_stack(s.inventory.slots[sel])
+                let _ = send_container_slot(
+                    mut srv,
+                    s.conn_id,
+                    s.inventory.state_id,
+                    sel.to_i16(),
+                    rem,
+                )
+                broadcast_player_equipment(mut srv, s, false)
             }
-            let _ = xb_menu.next_state_id(mut s.inventory)
-            let rem = xb_menu.clone_stack(s.inventory.slots[sel])
-            let _ = send_container_slot(
-                mut srv,
-                s.conn_id,
-                s.inventory.state_id,
-                sel.to_i16(),
-                rem,
-            )
-            broadcast_player_equipment(mut srv, s, false)
         }
     }
 }
@@ -664,7 +668,7 @@ priv fn wi_count_bookshelves(srv: ServerState, pos: xb_math.BlockPos) -> u8 {
                 // `#minecraft:enchantment_power_provider` in 26.4 is the plain
                 // bookshelf; chiseled bookshelves do not count.
                 let is_shelf = shelf_name == "minecraft:bookshelf"
-                let is_air = mid_name == "minecraft:air"
+                let is_air = mid_name == "minecraft:air" || mid_name == "minecraft:cave_air" || mid_name == "minecraft:void_air"
                 if is_shelf && is_air {
                     count += 1
                 }
@@ -768,11 +772,7 @@ priv fn wi_send_open_content(
         let has_result = !xb_menu.is_empty(top[2])
         let name_slot: i32 = if !rename.is_empty() && has_result { 2 } else { -1 }
         let slot_name = if name_slot == 2 { rename.clone() } else { "" }
-        let carried_name = if !rename.is_empty() && !xb_menu.is_empty(cursor) {
-            rename.clone()
-        } else {
-            ""
-        }
+        let carried_name = ""
         return wi_send_content_cached(
             mut srv,
             mut s,
@@ -1589,6 +1589,24 @@ pub fn wi_menu_click_ctx_levels(
 // Per-container click handlers
 // ---------------------------------------------------------------------------
 
+priv fn wi_craft_fits(dst: xb_menu.ItemStack, result: xb_menu.ItemStack) -> bool {
+    xb_menu.is_empty(dst) || (xb_menu.can_stack_with(dst, result)
+        && dst.count.to_u32() + result.count.to_u32() <= dst.max_stack.to_u32())
+}
+
+priv fn wi_craft_has_room(inv: xb_menu.PlayerInventory, result: xb_menu.ItemStack) -> bool {
+    let room = 0u32
+    for i in xb_menu.SLOT_MAIN_START..=xb_menu.SLOT_HOTBAR_END {
+        let dst = inv.slots[i]
+        if xb_menu.is_empty(dst) { return true }
+        if dst.count < dst.max_stack && xb_menu.can_stack_with(dst, result) {
+            room += (dst.max_stack - dst.count).to_u32()
+            if room >= result.count.to_u32() { return true }
+        }
+    }
+    false
+}
+
 priv fn wi_click_crafting(
     mut srv: ServerState,
     mut s: Session,
@@ -1603,95 +1621,51 @@ priv fn wi_click_crafting(
         return
     }
     let drops: Vec<xb_menu.GroundDrop> = []
-    let matched_id = if cc.slot_num == 0i16 {
-        xb_menu.match_crafting_id(srv.recipes, 3, 3, ct.grid.view_of()) ?? ""
-    } else {
-        ""
-    }
     if cc.slot_num == 0i16 {
-        let preview = xb_menu.clone_stack(ct.result)
-        let adv_recipe = adv_crafting_recipe_id(srv, ct.grid.view_of(), 3u64, 3u64)
-        if !xb_menu.is_empty(preview) {
-            match mode {
-                .Pickup => {
-                    let can_fit = xb_menu.is_empty(s.inventory.cursor)
-                        || (xb_menu.can_stack_with(s.inventory.cursor, preview)
-                            && s.inventory.cursor.count.to_u32() + preview.count.to_u32()
-                                <= xb_menu.max_stack_size(s.inventory.cursor).to_u32())
-                    if can_fit {
-                        if xb_menu.craft_take_result_with_remainders(srv.recipes, 3, 3, mut ct.grid) is .Some(tup) {
-                            let (crafted, crafted_rid, rem_overflow) = tup
-                            let avail = crafted.count
-                            award_item_crafted_holder(mut srv, s.name, item_name_by_id(srv, crafted.item_id), avail.to_i32())
-                            let _ = xb_menu.merge_stack_into(mut s.inventory.cursor, mut crafted, avail)
-                            for oi in 0..rem_overflow.len() {
-                                let rem_st = xb_menu.clone_stack(rem_overflow[oi])
-                                let left = xb_menu.give_item(mut s.inventory, move rem_st)
-                                if !xb_menu.is_empty(left) {
-                                    drops.push(xb_menu.GroundDrop { stack: left })
-                                }
-                            }
-                            xb_menu.update_crafting_table(mut ct, srv.recipes)
-                            let _ = xb_menu.next_state_id(mut s.inventory)
-                            let use_id = if !crafted_rid.is_empty() { crafted_rid } else { matched_id.clone() }
-                            if !use_id.is_empty() {
-                                let _ = unlock_recipes_session(mut srv, mut s, [use_id.clone()], true)
-                                menu_recipe_book_queue_crafted(mut s.inventory, use_id)
-                            }
-                            if !adv_recipe.is_empty() {
-                                adv_on_recipe_crafted_session(mut srv, s, adv_recipe, ct.grid.view_of(), false)
-                            }
-                        }
-                    }
-                },
-                .QuickMove => {
-                    let target_item_id = preview.item_id
-                    let matched_ids: Vec<str> = if matched_id.is_empty() { [] } else { [move matched_id] }
-                    let iter: u64 = 0u64
-                    loop () {
-                        if iter >= 64u64 || xb_menu.is_empty(ct.result) || ct.result.item_id != target_item_id {
-                            break
-                        }
-                        let cur_adv = adv_crafting_recipe_id(srv, ct.grid.view_of(), 3u64, 3u64)
-                        let .Some(tup) = xb_menu.craft_take_result_with_remainders(srv.recipes, 3, 3, mut ct.grid) else {
-                            break
-                        }
-                        let (crafted, crafted_rid, rem_overflow) = tup
-                        award_item_crafted_holder(mut srv, s.name, item_name_by_id(srv, crafted.item_id), crafted.count.to_i32())
-                        let rem = xb_menu.insert_stack_backwards(mut s.inventory, move crafted)
-                        let full = !xb_menu.is_empty(rem)
-                        if full {
-                            drops.push(xb_menu.GroundDrop { stack: rem })
-                        }
-                        for oi in 0..rem_overflow.len() {
-                            let rem_st = xb_menu.clone_stack(rem_overflow[oi])
-                            let left = xb_menu.give_item(mut s.inventory, move rem_st)
-                            if !xb_menu.is_empty(left) {
-                                drops.push(xb_menu.GroundDrop { stack: left })
-                            }
-                        }
-                        xb_menu.update_crafting_table(mut ct, srv.recipes)
-                        let _ = xb_menu.next_state_id(mut s.inventory)
-                        if !crafted_rid.is_empty() {
-                            let rid_arr: Vec<str> = [move crafted_rid]
-                            let _ = unlock_recipes_session(mut srv, mut s, rid_arr.view_of(), true)
-                            menu_recipe_book_queue_crafted(mut s.inventory, rid_arr[0])
-                        } else if !matched_ids.is_empty() {
-                            let _ = unlock_recipes_session(mut srv, mut s, matched_ids.view_of(), true)
-                            menu_recipe_book_queue_crafted(mut s.inventory, matched_ids[0])
-                        }
-                        if !cur_adv.is_empty() {
-                            adv_on_recipe_crafted_session(mut srv, s, cur_adv, ct.grid.view_of(), false)
-                        }
-                        if full {
-                            break
-                        }
-                        iter += 1u64
-                        continue()
-                    }
-                },
-                _ => {},
+        let target = if cc.button_num == 40i8 { xb_menu.SLOT_OFFHAND }
+            else if cc.button_num >= 0i8 && cc.button_num < 9i8 { xb_menu.SLOT_HOTBAR_START + cc.button_num.to_u64() }
+            else { xb_menu.INV_SLOT_COUNT }
+        let button_ok = cc.button_num == 0i8 || cc.button_num == 1i8
+        let repeat = mode == .QuickMove || (mode == .Throw && cc.button_num == 1i8)
+        let first = ct.result.item_id
+        for _ in 0..99 {
+            if xb_menu.is_empty(ct.result) || ct.result.item_id != first { break }
+            // Commit a recipe only after its complete output has a destination.
+            let accepts = match mode {
+                .Pickup => button_ok && wi_craft_fits(s.inventory.cursor, ct.result),
+                .QuickMove => button_ok && wi_craft_has_room(s.inventory, ct.result),
+                .Swap => target < xb_menu.INV_SLOT_COUNT && xb_menu.is_empty(s.inventory.slots[target]),
+                .Throw => button_ok && xb_menu.is_empty(s.inventory.cursor),
+                _ => false,
             }
+            if !accepts { break }
+            let recipe = adv_crafting_recipe_id(srv, ct.grid.view_of(), 3u64, 3u64)
+            let .Some(taken) = xb_menu.craft_take_result_with_remainders(srv.recipes, 3, 3, mut ct.grid) else { break }
+            let (crafted, rid, overflow) = taken
+            let count = crafted.count
+            award_item_crafted_holder(mut srv, s.name, item_name_by_id(srv, crafted.item_id), count.to_i32())
+            match mode {
+                .QuickMove => {
+                    let rem = xb_menu.insert_stack_backwards(mut s.inventory, move crafted)
+                    if !xb_menu.is_empty(rem) { drops.push(xb_menu.GroundDrop { stack: rem }) }
+                },
+                .Pickup => { let _ = xb_menu.merge_stack_into(mut s.inventory.cursor, mut crafted, count) },
+                .Swap => { s.inventory.slots[target] = move crafted },
+                _ => { drops.push(xb_menu.GroundDrop { stack: crafted }) },
+            }
+            for elem in mut overflow {
+                let st = std.mem.replace(mut elem, xb_menu.ItemStack.empty())
+                let rem = xb_menu.give_item(mut s.inventory, move st)
+                if !xb_menu.is_empty(rem) { drops.push(xb_menu.GroundDrop { stack: rem }) }
+            }
+            xb_menu.update_crafting_table(mut ct, srv.recipes)
+            let _ = xb_menu.next_state_id(mut s.inventory)
+            if !rid.is_empty() {
+                let _ = unlock_recipes_session(mut srv, mut s, [rid.clone()], true)
+                menu_recipe_book_queue_crafted(mut s.inventory, rid)
+            }
+            if !recipe.is_empty() { adv_on_recipe_crafted_session(mut srv, s, recipe, ct.grid.view_of(), false) }
+            if !repeat { break }
         }
     } else {
         let menu: Vec<xb_menu.ItemStack> = Vec.with_capacity(46)
@@ -1844,48 +1818,56 @@ priv fn wi_click_chest(
     let _ = wi_send_cursor(mut srv, s.conn_id, s.inventory.cursor, "")
 }
 
+// Each recipe rounds and splits its own reward. Dispatch after the clicker's
+// session is back in the tracker, before a pickup can consume a newly born orb.
+priv fn wi_pop_furnace_xp(
+    mut srv: ServerState,
+    conn_raw: u64,
+    rewards: [f32],
+) needs { xb_net.NetTransport } {
+    let .Some(s) = srv.sessions.get_view(conn_raw) else { return }
+    let (x, y, z) = (s.x, s.y, s.z)
+    let previous_dim = srv.stage8.pending_dim
+    srv.stage8.pending_dim = s8_dim_to_u8(stage10_player_dim(srv.stage10, conn_raw))
+    for i in 0..rewards.len() {
+        let whole = rewards[i].floor()
+        let fraction = rewards[i] - whole
+        let amount = whole.to_i32()
+        if fraction > 0.0f32 && srv.stage8.rng.next_float() < fraction {
+            amount += 1
+        }
+        spawn_xp_orbs(mut srv, x, y, z, amount)
+    }
+    srv.stage8.pending_dim = previous_dim
+}
+
 priv fn wi_click_furnace(
     mut srv: ServerState,
     mut s: Session,
     cc: xb_proto.ContainerClick,
     mode: xb_menu.ClickMode,
     is_creative: bool,
-) needs { xb_net.NetTransport } {
+) -> Vec<f32> needs { xb_net.NetTransport } {
     let cid = s.open_container_id
     let pkey = xb_math.BlockPos.unpack_long(s.open_container_pos)
+    let .Some(.Furnace(f)) = srv.stage6.block_entities.get_view(pkey) else {
+        wi_close_open_container(mut srv, mut s, true)
+        return []
+    }
+    let furnace_rule = match f.variant {
+        .Blast => WI_RULE_FURNACE_BLAST,
+        .Smoker => WI_RULE_FURNACE_SMOKER,
+        .Regular => WI_RULE_FURNACE,
+    }
     let menu: Vec<xb_menu.ItemStack> = Vec.with_capacity(39)
-    let furnace_rule: u8 = if srv.stage6.block_entities.get_view(pkey) is .Some(be) {
-        match be {
-            .Furnace(f) => match f.variant {
-                .Blast => WI_RULE_FURNACE_BLAST,
-                .Smoker => WI_RULE_FURNACE_SMOKER,
-                _ => WI_RULE_FURNACE,
-            },
-            _ => WI_RULE_FURNACE,
-        }
-    } else {
-        WI_RULE_FURNACE
-    }
-    if srv.stage6.block_entities.get_view(pkey) is .Some(be) {
-        match be {
-            .Furnace(f) => {
-                menu.push(xb_menu.clone_stack(f.input))
-                menu.push(xb_menu.clone_stack(f.fuel))
-                menu.push(xb_menu.clone_stack(f.output))
-            },
-            _ => {
-                let _ = wi_send_open_content(mut srv, mut s)
-                return
-            },
-        }
-    } else {
-        let _ = wi_send_open_content(mut srv, mut s)
-        return
-    }
+    menu.push(xb_menu.clone_stack(f.input))
+    menu.push(xb_menu.clone_stack(f.fuel))
+    menu.push(xb_menu.clone_stack(f.output))
     for i in 0..36u64 {
         menu.push(xb_menu.clone_stack(s.inventory.slots[9u64 + i]))
     }
-    let before_out = xb_menu.clone_stack(menu[2])
+    let before_count = menu[2].count
+    let result_id = menu[2].item_id
     let drops = wi_menu_click(
         mut s.inventory,
         mut menu,
@@ -1898,37 +1880,41 @@ priv fn wi_click_furnace(
         mut srv,
         furnace_rule,
     )
+    let rewards: Vec<f32> = []
     if srv.stage6.block_entities.remove(pkey) is .Some(owned) {
         match move owned {
             .Furnace(f) => {
+                if menu[2].count < before_count {
+                    // Hotbar swaps take the result but do not increment removeCount.
+                    if mode != .Swap {
+                        let count = (before_count - menu[2].count).to_i32()
+                        award_item_crafted_holder(mut srv, s.name, item_name_by_id(srv, result_id), count)
+                    }
+                    let ids: Vec<str> = []
+                    if f.extra.get_compound("RecipesUsed") is .Some(used) {
+                        let keys = used.keys_view()
+                        for i in 0..keys.len() {
+                            let count = used.get_int(keys[i]) ?? 0
+                            if count <= 0 { continue }
+                            if xb_menu.lookup_cooking_by_id(srv.recipes, keys[i]) is .Some(recipe) {
+                                ids.push(keys[i].clone())
+                                rewards.push(count.to_f32() * recipe.experience)
+                            }
+                        }
+                    }
+                    xb_block_entities.furnace_clear_recipes_used(mut f)
+                    if !ids.is_empty() {
+                        let _ = unlock_recipes_session(mut srv, mut s, ids.view_of(), true)
+                        let slots = menu.view_of()
+                        for i in 0..ids.len() {
+                            adv_on_recipe_crafted_session(mut srv, s, ids[i], slots[0..3], false)
+                        }
+                    }
+                }
                 let new_input = std.mem.replace(mut menu[0], xb_menu.ItemStack.empty())
                 xb_block_entities.furnace_set_input(mut f, mut new_input)
                 f.fuel = std.mem.replace(mut menu[1], xb_menu.ItemStack.empty())
                 f.output = std.mem.replace(mut menu[2], xb_menu.ItemStack.empty())
-                // `FurnaceResultSlot.checkTakeAchievements`: taking output pays
-                // the accumulated recipe XP and clears `RecipesUsed`.
-                let taken = !xb_menu.is_empty(before_out)
-                    && (xb_menu.is_empty(f.output)
-                        || before_out.item_id != f.output.item_id
-                        || f.output.count < before_out.count)
-                if taken {
-                    let awards = xb_block_entities.furnace_recipes_used_awards(f, srv.recipes)
-                    let xp = awards.0
-                    let used_ids = awards.1
-                    if !used_ids.is_empty() {
-                        let _ = unlock_recipes_session(mut srv, mut s, used_ids.view_of(), true)
-                        for ui in 0..used_ids.len() {
-                            menu_recipe_book_queue_crafted(mut s.inventory, used_ids[ui].clone())
-                        }
-                    }
-                    let px = s.x
-                    let py = s.y
-                    let pz = s.z
-                    if xp > 0 {
-                        spawn_xp_orbs(mut srv, px, py + 0.5, pz, xp)
-                    }
-                    xb_block_entities.furnace_clear_recipes_used(mut f)
-                }
                 srv.stage6.block_entities.insert(pkey, xb_block_entities.BlockEntity.Furnace(move f))
             },
             other => {
@@ -1943,14 +1929,17 @@ priv fn wi_click_furnace(
     let _ = wi_send_open_content(mut srv, mut s)
     let _ = wi_send_cursor(mut srv, s.conn_id, s.inventory.cursor, "")
     wi_send_furnace_data_at(mut srv, s.conn_id, cid, pkey)
+    move rewards
 }
 
 priv fn wi_recompute_anvil(
     mut an: xb_menu.AnvilSession,
     srv: ServerState,
-    rename_name: str,
+    requested_name: str,
     creative: bool,
 ) {
+    let rename_name = if !requested_name.is_empty() && !an.left.components.contains("minecraft:custom_name") && !xb_menu.is_empty(an.left)
+        && requested_name == s7_item_display_name(srv, an.left) { "" } else { requested_name.clone() }
     if srv.item_registry is .Some(items) {
         if srv.tags is .Some(tags) {
             xb_menu.recompute_anvil_with_registries(
@@ -1984,7 +1973,8 @@ priv fn wi_click_anvil(
     cc: xb_proto.ContainerClick,
     mode: xb_menu.ClickMode,
     is_creative: bool,
-) needs { xb_net.NetTransport } {
+    mut actions: Vec<xb_api.PluginAction>,
+) needs { xb_net.NetTransport, xb_plugins.HotLoader } {
     let conn_raw = s.conn_id.raw
     let cid = s.open_container_id
     let .Some(an) = srv.anvils.remove(conn_raw) else {
@@ -2011,6 +2001,7 @@ priv fn wi_click_anvil(
                     if can_fit {
                         let lvls: u32 = if is_creative { 4294967295u32 } else { s.xp_level.to_u32() }
                         if xb_menu.take_anvil_result(mut an, mut lvls) is .Some(taken) {
+                            anvil_used(mut srv, xb_math.BlockPos.unpack_long(s.open_container_pos), is_creative)
                             if !is_creative {
                                 s.xp_level = lvls.to_i32()
                                 let _ = send_set_experience(mut srv, s.conn_id, s.xp_progress, s.xp_level, s.xp_total)
@@ -2027,6 +2018,7 @@ priv fn wi_click_anvil(
                 if !xb_menu.is_empty(preview) {
                     let lvls: u32 = if is_creative { 4294967295u32 } else { s.xp_level.to_u32() }
                     if xb_menu.take_anvil_result(mut an, mut lvls) is .Some(taken) {
+                        anvil_used(mut srv, xb_math.BlockPos.unpack_long(s.open_container_pos), is_creative)
                         if !is_creative {
                             s.xp_level = lvls.to_i32()
                             let _ = send_set_experience(mut srv, s.conn_id, s.xp_progress, s.xp_level, s.xp_total)
@@ -2059,18 +2051,16 @@ priv fn wi_click_anvil(
             0i64,
             s.xp_level,
         )
-        an.left = std.mem.replace(mut menu[0], xb_menu.ItemStack.empty())
-        an.right = std.mem.replace(mut menu[1], xb_menu.ItemStack.empty())
     }
-    wi_recompute_anvil(
-        mut an,
-        srv,
-        s.last_anvil_rename,
-        is_creative,
-    )
     for i in 0..36u64 {
         s.inventory.slots[9u64 + i] = std.mem.replace(mut menu[3u64 + i], xb_menu.ItemStack.empty())
     }
+    if cc.slot_num != 2i16 && (!xb_menu.stacks_match(an.left, menu[0]) || !xb_menu.stacks_match(an.right, menu[1])) {
+        an.left = std.mem.replace(mut menu[0], xb_menu.ItemStack.empty())
+        an.right = std.mem.replace(mut menu[1], xb_menu.ItemStack.empty())
+    }
+    wi_recompute_anvil(mut an, srv, s.last_anvil_rename, is_creative)
+    dispatch_plugin_anvil_result(mut srv, s, mut an, mut actions)
     wi_spawn_click_drops(mut srv, s, mut drops)
     let state_id = s.inventory.state_id
     let items: Vec<xb_menu.ItemStack> = Vec.with_capacity(39)
@@ -2083,11 +2073,7 @@ priv fn wi_click_anvil(
     let rename = s.last_anvil_rename.clone()
     let name_slot: i32 = if !rename.is_empty() && !xb_menu.is_empty(an.result) { 2 } else { -1 }
     let slot_name = if name_slot == 2 { rename.clone() } else { "" }
-    let carried_name = if !rename.is_empty() && !xb_menu.is_empty(s.inventory.cursor) {
-        rename.clone()
-    } else {
-        ""
-    }
+    let carried_name = ""
     srv.anvils.insert(conn_raw, move an)
     let _ = wi_send_content(
         mut srv,
@@ -2102,6 +2088,16 @@ priv fn wi_click_anvil(
     )
     wi_send_anvil_data_conn(mut srv, conn_raw, s.conn_id, cid)
     let _ = wi_send_cursor(mut srv, s.conn_id, s.inventory.cursor, carried_name)
+}
+
+priv fn sync_bottle_flags(mut srv: ServerState, pos: xb_math.BlockPos) needs { xb_net.NetTransport } {
+    let .Some(.BrewingStand(bs)) = srv.stage6.block_entities.entries.get_view(pos.pack_long()) else { return }
+    let state = srv.world.get_block(pos)
+    for i in 0..3u64 {
+        let value = if xb_menu.is_empty(bs.bottles[i]) { "false" } else { "true" }
+        state = s6_state_with_prop(srv, state, "has_bottle_$i", value) ?? state
+    }
+    wi_set_block_state(mut srv, pos, state)
 }
 
 priv fn wi_click_brewing(
@@ -2171,6 +2167,7 @@ priv fn wi_click_brewing(
     }
     wi_send_brewing_data(mut srv, s.conn_id, cid, mut bs)
     srv.stage6.block_entities.insert(pkey, xb_block_entities.BlockEntity.BrewingStand(move bs))
+    sync_bottle_flags(mut srv, pkey)
     let _ = wi_send_content(
         mut srv,
         s.conn_id,
@@ -2396,6 +2393,7 @@ priv fn wi_click_grindstone(
                     if can_fit {
                         let xp = wi_grindstone_xp(srv, gs.top, gs.bottom)
                         if xb_menu.take_grindstone_result(mut gs) is .Some(taken) {
+                            broadcast_level_event(mut srv, 1042, pos, 0, false, .None)
                             if xp > 0 {
                                 spawn_xp_orbs(mut srv, pos.x.to_f64() + 0.5, pos.y.to_f64() + 0.5, pos.z.to_f64() + 0.5, xp)
                             }
@@ -2411,6 +2409,7 @@ priv fn wi_click_grindstone(
                 if !xb_menu.is_empty(preview) {
                     let xp = wi_grindstone_xp(srv, gs.top, gs.bottom)
                     if xb_menu.take_grindstone_result(mut gs) is .Some(taken) {
+                        broadcast_level_event(mut srv, 1042, pos, 0, false, .None)
                         if xp > 0 {
                             spawn_xp_orbs(mut srv, pos.x.to_f64() + 0.5, pos.y.to_f64() + 0.5, pos.z.to_f64() + 0.5, xp)
                         }
@@ -2505,6 +2504,9 @@ priv fn wi_open_workstation(
     block_name: str,
     pos: xb_math.BlockPos,
 ) -> bool needs { xb_net.NetTransport } {
+    if s.vitals.dead || s.vitals.gamemode == .Spectator {
+        return false
+    }
     let kind: u8 = OPEN_CONT_NONE
     let menu_type: i32 = 0
     let title: str = ""
@@ -2783,7 +2785,8 @@ priv fn wi_close_open_container(
     let conn_raw = s.conn_id.raw
     let known_to_client = menu_content_hash(0, s.inventory.slots.view_of(), s.inventory.cursor, -1, "", "")
     let closing_cid = s.open_container_id
-    if kind == OPEN_CONT_CHEST || kind == OPEN_CONT_ENDER || kind == OPEN_CONT_SHULKER {
+    let is_spectator = s.vitals.gamemode == .Spectator
+    if !is_spectator && (kind == OPEN_CONT_CHEST || kind == OPEN_CONT_ENDER || kind == OPEN_CONT_SHULKER) {
         if s.open_container_pos != 0i64 {
             let lpos = xb_math.BlockPos.unpack_long(s.open_container_pos)
             wi_container_lid_change(mut srv, lpos, false)
@@ -2793,7 +2796,7 @@ priv fn wi_close_open_container(
             }
         }
     }
-    if kind != OPEN_CONT_VEHICLE && kind != OPEN_CONT_MOUNT && kind != OPEN_CONT_TRADING && s.open_container_pos != 0i64 {
+    if !is_spectator && kind != OPEN_CONT_VEHICLE && kind != OPEN_CONT_MOUNT && kind != OPEN_CONT_TRADING && s.open_container_pos != 0i64 {
         let cpos = xb_math.BlockPos.unpack_long(s.open_container_pos)
         let cdim = s8_dim_to_u8(stage10_player_dim(srv.stage10, conn_raw))
         game_event_dispatch(mut srv, cdim, GE_CONTAINER_CLOSE, cpos.x.to_f64() + 0.5, cpos.y.to_f64() + 0.5, cpos.z.to_f64() + 0.5, s.entity_id)
@@ -2883,11 +2886,14 @@ priv fn wi_close_open_container(
     s.open_container_content_revision = 0u64
     s.open_container_kind = OPEN_CONT_NONE
     s.open_container_pos = 0i64
+    s.inventory.open_aux_pos = 0i64
     menu_remote_clear(mut srv, conn_raw)
-    let overflow = xb_menu.return_cursor_and_craft_grid_or_drop(mut s.inventory)
-    for elem in mut overflow {
-        let st = std.mem.replace(mut elem, xb_menu.ItemStack.empty())
-        wi_spawn_drop_from_player(mut srv, s, move st)
+    if !is_spectator {
+        let overflow = xb_menu.return_cursor_and_craft_grid_or_drop(mut s.inventory)
+        for elem in mut overflow {
+            let st = std.mem.replace(mut elem, xb_menu.ItemStack.empty())
+            wi_spawn_drop_from_player(mut srv, s, move st)
+        }
     }
     if send_packets && closing_cid != 0 {
         let _ = send_container_close(mut srv, s.conn_id, closing_cid)
@@ -2904,13 +2910,25 @@ pub fn handle_open_container_click(
     mut srv: ServerState,
     conn_raw: u64,
     cc: xb_proto.ContainerClick,
-) -> bool needs { xb_net.NetTransport } {
+) -> bool needs { xb_net.NetTransport, xb_plugins.HotLoader } {
     let .Some(s) = srv.sessions.remove(conn_raw) else { return false }
-    if s.vitals.dead || s.vitals.gamemode == .Spectator {
+    if s.vitals.dead {
         srv.sessions.insert(conn_raw, move s)
         return false
     }
     if cc.container_id == 0 || s.open_container_id != cc.container_id {
+        srv.sessions.insert(conn_raw, move s)
+        return false
+    }
+    if s.vitals.gamemode == .Spectator {
+        if !menu_still_valid(srv, s) {
+            wi_close_open_container(mut srv, mut s, true)
+        } else {
+            menu_remote_clear(mut srv, conn_raw)
+            s.open_container_content_hash = 0u64
+            let _ = wi_send_open_content(mut srv, mut s)
+            let _ = wi_send_cursor(mut srv, s.conn_id, s.inventory.cursor, "")
+        }
         srv.sessions.insert(conn_raw, move s)
         return false
     }
@@ -2934,6 +2952,8 @@ pub fn handle_open_container_click(
     }
     let kind = s.open_container_kind
     let is_creative = s.vitals.gamemode == .Creative
+    let furnace_rewards: Vec<f32> = []
+    let anvil_actions: Vec<xb_api.PluginAction> = []
     if menu_is_extra_kind(kind) {
         let _ = menu_click_extra(mut srv, mut s, cc, mode, is_creative)
     } else if kind == OPEN_CONT_CRAFTING {
@@ -2943,9 +2963,9 @@ pub fn handle_open_container_click(
     } else if kind == OPEN_CONT_ENDER {
         wi_click_chest(mut srv, mut s, cc, mode, is_creative, true)
     } else if kind == OPEN_CONT_FURNACE {
-        wi_click_furnace(mut srv, mut s, cc, mode, is_creative)
+        furnace_rewards = wi_click_furnace(mut srv, mut s, cc, mode, is_creative)
     } else if kind == OPEN_CONT_ANVIL {
-        wi_click_anvil(mut srv, mut s, cc, mode, is_creative)
+        wi_click_anvil(mut srv, mut s, cc, mode, is_creative, mut anvil_actions)
     } else if kind == OPEN_CONT_BREWING {
         wi_click_brewing(mut srv, mut s, cc, mode, is_creative)
     } else if kind == OPEN_CONT_ENCHANT {
@@ -2961,12 +2981,18 @@ pub fn handle_open_container_click(
     } else {
         let _ = wi_send_open_content(mut srv, mut s)
     }
-    if state_mismatch && kind != OPEN_CONT_TRADING && srv.menu_remote.get_view(conn_raw).is_none() {
+    if state_mismatch && s.open_container_id != 0 && kind != OPEN_CONT_TRADING && srv.menu_remote.get_view(conn_raw).is_none() {
         let _ = wi_send_open_content(mut srv, mut s)
         let _ = wi_send_cursor(mut srv, s.conn_id, s.inventory.cursor, "")
     }
     menu_flush_bundle_sounds(mut srv, mut s)
     srv.sessions.insert(conn_raw, move s)
+    if !anvil_actions.is_empty() {
+        apply_plugin_actions(mut srv, anvil_actions.view_of())
+    }
+    if !furnace_rewards.is_empty() {
+        wi_pop_furnace_xp(mut srv, conn_raw, furnace_rewards.view_of())
+    }
     adv_on_inventory_changed(mut srv, conn_raw, -1i64)
     true
 }
@@ -3030,6 +3056,11 @@ pub fn handle_container_button_click_pkt(
         srv.sessions.insert(conn_raw, move s)
         return
     }
+    if !menu_still_valid(srv, s) {
+        wi_close_open_container(mut srv, mut s, true)
+        srv.sessions.insert(conn_raw, move s)
+        return
+    }
     let cid = s.open_container_id
     let kind = s.open_container_kind
     if menu_is_extra_kind(kind) {
@@ -3049,8 +3080,12 @@ pub fn handle_container_button_click_pkt(
                     srv.stage7.loot_reg.enchantments,
                     slot,
                     mut lvls,
+                    s.vitals.gamemode == .Creative,
                 ) {
                     s.xp_level = lvls.to_i32()
+                    let pos = xb_math.BlockPos.unpack_long(s.open_container_pos)
+                    broadcast_sound(mut srv, "minecraft:block.enchantment_table.use", xb_proto.SOUND_SRC_BLOCKS,
+                        pos.x.to_f64() + 0.5, pos.y.to_f64() + 0.5, pos.z.to_f64() + 0.5, 1.0f32, 1.0f32, .None)
                     award_custom_holder(mut srv, s.name, "minecraft:enchant_item")
                     adv_on_enchanted_item_session(mut srv, s, xb_menu.clone_stack(es.item), real_cost)
                     s.xp_seed = es.seed.to_i32()
@@ -3105,180 +3140,7 @@ pub fn handle_container_close_pkt(
 // UseItemOn: workstations, buckets, block placement, item fallback
 // ---------------------------------------------------------------------------
 
-priv fn wi_consume_filled_bucket(
-    mut srv: ServerState,
-    mut s: Session,
-    slot_idx: u64,
-) needs { xb_net.NetTransport } {
-    if s.vitals.gamemode == .Creative || slot_idx >= s.inventory.slots.len() {
-        return
-    }
-    let count = s.inventory.slots[slot_idx].count
-    if count <= 1u8 {
-        if new_item_stack_by_name(srv, "minecraft:bucket", 1u8) is .Some(eb) {
-            s.inventory.slots[slot_idx] = move eb
-        } else {
-            xb_menu.clear_stack(mut s.inventory.slots[slot_idx])
-        }
-    } else {
-        s.inventory.slots[slot_idx].count -= 1u8
-        if new_item_stack_by_name(srv, "minecraft:bucket", 1u8) is .Some(eb) {
-            let rem = xb_menu.give_item(mut s.inventory, move eb)
-            if !xb_menu.is_empty(rem) {
-                wi_spawn_drop_from_player(mut srv, s, move rem)
-            }
-        }
-    }
-    let _ = xb_menu.next_state_id(mut s.inventory)
-    let _ = send_container_content(mut srv, s.conn_id, s.inventory)
-    broadcast_player_equipment(mut srv, s, false)
-}
-
-priv fn wi_refill_empty_bucket(
-    mut srv: ServerState,
-    mut s: Session,
-    slot_idx: u64,
-    is_lava: bool,
-) needs { xb_net.NetTransport } {
-    if s.vitals.gamemode == .Creative || slot_idx >= s.inventory.slots.len() {
-        return
-    }
-    let target_name = if is_lava { "minecraft:lava_bucket" } else { "minecraft:water_bucket" }
-    let count = s.inventory.slots[slot_idx].count
-    if count <= 1u8 {
-        if new_item_stack_by_name(srv, target_name, 1u8) is .Some(nb) {
-            s.inventory.slots[slot_idx] = move nb
-        } else {
-            xb_menu.clear_stack(mut s.inventory.slots[slot_idx])
-        }
-    } else {
-        s.inventory.slots[slot_idx].count -= 1u8
-        if new_item_stack_by_name(srv, target_name, 1u8) is .Some(nb) {
-            let rem = xb_menu.give_item(mut s.inventory, move nb)
-            if !xb_menu.is_empty(rem) {
-                wi_spawn_drop_from_player(mut srv, s, move rem)
-            }
-        }
-    }
-    let _ = xb_menu.next_state_id(mut s.inventory)
-    let _ = send_container_content(mut srv, s.conn_id, s.inventory)
-    broadcast_player_equipment(mut srv, s, false)
-    if slot_idx < s.inventory.slots.len() {
-        let bucket_stack = xb_menu.clone_stack(s.inventory.slots[slot_idx])
-        adv_on_filled_bucket_session(mut srv, s, bucket_stack)
-    }
-}
-
-priv fn wi_use_filled_bucket(
-    mut srv: ServerState,
-    mut s: Session,
-    uio: xb_proto.UseItemOn,
-    slot_idx: u64,
-    is_lava: bool,
-) needs { std.sys.Fs, xb_net.NetTransport } {
-    let face_dir = wi_face_direction(uio.block_hit.direction)
-    let clicked_state = srv.world.get_block(uio.block_hit.pos)
-    let clicked_name = s6_block_name_for_state(srv, clicked_state)
-    let target = if wi_is_replaceable(srv, clicked_state) {
-        uio.block_hit.pos
-    } else {
-        uio.block_hit.pos.offset_dir(face_dir, 1)
-    }
-    ensure_chunk_loaded(mut srv, target.chunk_pos())
-    let target_state = srv.world.get_block(target)
-    let target_name = s6_block_name_for_state(srv, target_state)
-    if wi_is_end_portal_name(clicked_name) || wi_is_end_portal_name(target_name) {
-        return
-    }
-    if !wi_is_replaceable(srv, target_state) {
-        return
-    }
-    let fluid_kind = if is_lava {
-        xb_fluids.FluidKind.Lava
-    } else {
-        xb_fluids.FluidKind.Water
-    }
-    let new_state = srv.stage6.fluids.table.state_for_fluid(xb_fluids.FluidState.source(fluid_kind))
-    let old_state = srv.world.get_block(target)
-    if set_block_and_propagate(mut srv, target, new_state) {
-        stage6_on_block_mutated(mut srv, target, old_state, new_state)
-        wi_consume_filled_bucket(mut srv, mut s, slot_idx)
-        let bdim = s8_dim_to_u8(stage10_player_dim(srv.stage10, s.conn_id.raw))
-        game_event_dispatch(mut srv, bdim, GE_FLUID_PLACE, target.x.to_f64() + 0.5, target.y.to_f64() + 0.5, target.z.to_f64() + 0.5, s.entity_id)
-        let _ = broadcast_sound(
-            mut srv,
-            "minecraft:item.bucket.empty",
-            xb_proto.SOUND_SRC_BLOCKS,
-            target.x.to_f64() + 0.5,
-            target.y.to_f64() + 0.5,
-            target.z.to_f64() + 0.5,
-            1.0f32,
-            1.0f32,
-            .None,
-        )
-    }
-}
-
-priv fn wi_use_empty_bucket(
-    mut srv: ServerState,
-    mut s: Session,
-    uio: xb_proto.UseItemOn,
-    slot_idx: u64,
-) needs { xb_net.NetTransport } {
-    let face_dir = wi_face_direction(uio.block_hit.direction)
-    let clicked_state = srv.world.get_block(uio.block_hit.pos)
-    let fluid_pos = uio.block_hit.pos
-    let fs = srv.stage6.fluids.table.fluid_of(clicked_state)
-    if fs.is_empty() || !fs.is_source() {
-        let target = uio.block_hit.pos.offset_dir(face_dir, 1)
-        let target_state = srv.world.get_block(target)
-        let tfs = srv.stage6.fluids.table.fluid_of(target_state)
-        if !tfs.is_empty() && tfs.is_source() {
-            fluid_pos = target
-            fs = tfs
-        } else {
-            return
-        }
-    }
-    if fs.kind != xb_fluids.FluidKind.Water && fs.kind != xb_fluids.FluidKind.Lava {
-        return
-    }
-    let is_lava = fs.kind == xb_fluids.FluidKind.Lava
-    let old_state = srv.world.get_block(fluid_pos)
-    if set_block_and_propagate(mut srv, fluid_pos, 0u32) {
-        stage6_on_block_mutated(mut srv, fluid_pos, old_state, 0u32)
-        wi_refill_empty_bucket(mut srv, mut s, slot_idx, is_lava)
-        let bdim = s8_dim_to_u8(stage10_player_dim(srv.stage10, s.conn_id.raw))
-        game_event_dispatch(mut srv, bdim, GE_FLUID_PICKUP, fluid_pos.x.to_f64() + 0.5, fluid_pos.y.to_f64() + 0.5, fluid_pos.z.to_f64() + 0.5, s.entity_id)
-        let _ = broadcast_sound(
-            mut srv,
-            "minecraft:item.bucket.fill",
-            xb_proto.SOUND_SRC_BLOCKS,
-            fluid_pos.x.to_f64() + 0.5,
-            fluid_pos.y.to_f64() + 0.5,
-            fluid_pos.z.to_f64() + 0.5,
-            1.0f32,
-            1.0f32,
-            .None,
-        )
-    }
-}
-
-priv fn wi_place_block_item(
-    mut srv: ServerState,
-    mut s: Session,
-    uio: xb_proto.UseItemOn,
-    slot_idx: u64,
-    place_state: u32,
-) needs { std.sys.Fs, xb_net.NetTransport } {
-    let _ = place_state
-    let item_name = if slot_idx < s.inventory.slots.len() {
-        item_name_by_id(srv, s.inventory.slots[slot_idx].item_id)
-    } else {
-        ""
-    }
-    let _ = pr_place_block_live(mut srv, mut s, uio, slot_idx, item_name, true)
-}
+// Bucket and `wi_place_block_item` helpers moved to `use_on_bucket.blood`.
 
 // ---------------------------------------------------------------------------
 // Cauldron / campfire / bed interaction helpers
@@ -3807,7 +3669,7 @@ pub fn wi_bed_stand_pos(
     pos: xb_math.BlockPos,
     facing: xb_math.Direction,
     yaw: f32,
-) -> (f64, f64, f64) {
+) -> Option<(f64, f64, f64)> {
     let right0 = wi_dir_clockwise(facing)
     let rx = yaw * xb_math.DEG_TO_RAD
     let ldx = -xb_math.sin_f32(rx).to_f64()
@@ -3830,22 +3692,11 @@ pub fn wi_bed_stand_pos(
         (fx, fz),
         (sx + fx, sz + fz),
     ];
-    for i in 0..offs.len() {
-        let cx = pos.x + offs[i].0
-        let cz = pos.z + offs[i].1
-        let cell = srv.world.get_block(xb_math.BlockPos.new(cx, pos.y, cz))
-        let below = srv.world.get_block(xb_math.BlockPos.new(cx, pos.y - 1, cz))
-        let cell_meta = srv.stage6.blocks.meta(cell)
-        let below_meta = srv.stage6.blocks.meta(below)
-        if !cell_meta.occludes && below_meta.occludes {
-            return (cx.to_f64() + 0.5, pos.y.to_f64(), cz.to_f64() + 0.5)
-        }
+    for i in 0..12u64 {
+        let p = if i < 10u64 { pos.offset(offs[i].0, 0, offs[i].1) } else if i == 10u64 { pos } else { pos.offset(-fx, 0, -fz) }
+        if dt_safe_stand(srv, 0u8, p, true) is .Some(stand) { return .Some(stand) }
     }
-    let above = srv.world.get_block(xb_math.BlockPos.new(pos.x, pos.y + 1, pos.z))
-    if !srv.stage6.blocks.meta(above).occludes {
-        return (pos.x.to_f64() + 0.5, pos.y.to_f64() + 1.0, pos.z.to_f64() + 0.5)
-    }
-    (pos.x.to_f64() + 0.5, pos.y.to_f64() + 1.1, pos.z.to_f64() + 0.5)
+    .None
 }
 
 /// `ServerPlayer.stopSleepInBed`: wake animation, release the bed, stand up, teleport.
@@ -3879,13 +3730,14 @@ priv fn wi_stop_sleeping(
                     wi_set_block_state(mut srv, foot, new_foot_st)
                 }
             }
-            let stand = wi_bed_stand_pos(srv, bed, facing, s.yaw)
-            s.x = stand.0
-            s.y = stand.1
-            s.z = stand.2
-            s.last_tick_x = stand.0
-            s.last_tick_y = stand.1
-            s.last_tick_z = stand.2
+            if wi_bed_stand_pos(srv, bed, facing, s.yaw) is .Some(stand) {
+                s.x = stand.0
+                s.y = stand.1
+                s.z = stand.2
+                s.last_tick_x = stand.0
+                s.last_tick_y = stand.1
+                s.last_tick_z = stand.2
+            }
         }
         s.inventory.sleeping = false
         s.inventory.sleep_x = 0
@@ -3947,7 +3799,7 @@ priv fn wi_use_bed(
     mut srv: ServerState,
     mut s: Session,
     clicked: xb_math.BlockPos,
-) -> bool needs { xb_net.NetTransport } {
+) -> bool needs { xb_net.NetTransport, xb_plugins.HotLoader } {
     let state0 = srv.world.get_block(clicked)
     let bed_name = s6_block_name_for_state(srv, state0)
     if !bed_name.ends_with("_bed") {
@@ -3990,6 +3842,7 @@ priv fn wi_use_bed(
         blast.causes_fire = true
         blast.drop_all = bed_drop_all
         blast.death_message = "was killed by [Intentional Game Design]"
+        blast.direct_kind = "bed"
         let _ = explode(mut srv, blast)
         return true
     }
@@ -4134,9 +3987,25 @@ priv fn wi_count_sleep_status(
 
 priv fn wi_use_item_on_inner(
     mut srv: ServerState,
+    move s: Session,
+    uio: xb_proto.UseItemOn,
+) -> bool needs { std.sys.Fs, xb_net.NetTransport, xb_plugins.HotLoader } {
+    let placement: Option<(u64, str)> = .None
+    let delegate = wi_use_before_placement(mut srv, mut s, uio, mut placement)
+    if placement is .Some((slot, item)) {
+        return wi_place_block_item(mut srv, move s, uio, slot, item)
+    }
+    let cid = s.conn_id.raw
+    srv.sessions.insert(cid, move s)
+    delegate
+}
+
+priv fn wi_use_before_placement(
+    mut srv: ServerState,
     mut s: Session,
     uio: xb_proto.UseItemOn,
-) -> bool needs { std.sys.Fs, xb_net.NetTransport } {
+    mut placement: Option<(u64, str)>,
+) -> bool needs { std.sys.Fs, xb_net.NetTransport, xb_plugins.HotLoader } {
     let clicked_state = srv.world.get_block(uio.block_hit.pos)
     let clicked_name = s6_block_name_for_state(srv, clicked_state)
     if uio.hand != 0 && uio.hand != 1 {
@@ -4158,11 +4027,62 @@ priv fn wi_use_item_on_inner(
             }
         }
         if wi_use_block_interact(mut srv, mut s, uio, slot_idx, "") {
+            observer_swing(mut srv, s.entity_id, uio.hand)
             return false
         }
         return true
     }
     let item_name = item_name_by_id(srv, held_id)
+    let held_stack = xb_menu.clone_stack(s.inventory.slots[slot_idx])
+    let suppress_block = s.sneaking && dp_has_any_hand_item(s)
+    if clicked_name == "minecraft:composter" && !suppress_block {
+        if wi_use_composter(mut srv, mut s, uio.block_hit.pos, clicked_state, slot_idx, item_name) {
+            return false
+        }
+    }
+    if clicked_name.ends_with("cauldron") && !suppress_block {
+        if wi_use_cauldron(mut srv, mut s, uio.block_hit.pos, slot_idx) {
+            return false
+        }
+    }
+    if clicked_name.ends_with("campfire") && !suppress_block {
+        if wi_use_campfire(mut srv, mut s, uio.block_hit.pos, slot_idx) {
+            return false
+        }
+    }
+    if clicked_name.ends_with("_bed") && !suppress_block && wi_placeable_state(srv, item_name) is .None {
+        let _ = wi_use_bed(mut srv, mut s, uio.block_hit.pos)
+        return false
+    }
+    if item_name == "minecraft:water_bucket" || item_name == "minecraft:lava_bucket"
+        || item_name == "minecraft:bucket" {
+        // Vanilla `BucketItem.useOn` returns PASS without acting: the client then
+        // sends `UseItem`, whose POV raycast performs the scoop/place.
+        return false
+    }
+    if !suppress_block && wi_use_block_interact(mut srv, mut s, uio, slot_idx, item_name) {
+        observer_swing(mut srv, s.entity_id, uio.hand)
+        if slot_idx < s.inventory.slots.len() {
+            let used_stack = xb_menu.clone_stack(s.inventory.slots[slot_idx])
+            adv_on_block_use_session(mut srv, s, uio.block_hit.pos, used_stack, item_name != "", item_name == "")
+            adv_on_item_used_on_block_session(mut srv, s, uio.block_hit.pos, used_stack)
+        }
+        return false
+    }
+    if !dp_may_use_item_at(srv, s, held_stack, uio.block_hit.pos, clicked_state) {
+        return false
+    }
+    if item_name == "minecraft:firework_rocket" {
+        let h = uio.block_hit
+        let step = h.pos.offset_dir(wi_face_direction(h.direction), 1)
+        let x = h.pos.x.to_f64() + h.cursor_x.to_f64() + (step.x - h.pos.x).to_f64() * 0.15
+        let y = h.pos.y.to_f64() + h.cursor_y.to_f64() + (step.y - h.pos.y).to_f64() * 0.15
+        let z = h.pos.z.to_f64() + h.cursor_z.to_f64() + (step.z - h.pos.z).to_f64() * 0.15
+        if launch_held_firework(mut srv, mut s, slot_idx, held_stack, x, y, z, false) {
+            observer_swing(mut srv, s.entity_id, uio.hand)
+        }
+        return false
+    }
     if item_name.ends_with("_spawn_egg") {
         let bare = s8_strip_mc_prefix(item_name)
         let mob_name = bare[0..(bare.len() - 10u64)].clone()
@@ -4171,6 +4091,9 @@ priv fn wi_use_item_on_inner(
             uio.block_hit.pos
         } else {
             uio.block_hit.pos.offset_dir(face_dir, 1)
+        }
+        if !dp_world_border_contains_block(srv, target) {
+            return false
         }
         let sx = target.x.to_f64() + 0.5
         let sy = target.y.to_f64()
@@ -4186,6 +4109,7 @@ priv fn wi_use_item_on_inner(
                     s8_finalize_spawn(mut srv, eid, k, sdim, sx, sy, sz, .SpawnEgg)
                 }
                 s8_announce_summoned(mut srv, eid)
+                observer_swing(mut srv, s.entity_id, uio.hand)
                 adv_on_summoned_entity_session(mut srv, s, eid.cast_signed())
                 if srv.stage8.mobs.kind_of(eid) is .Some(k2) {
                     s8_spawn_jockey_for(mut srv, eid, k2, sdim, sx, sy, sz)
@@ -4206,48 +4130,31 @@ priv fn wi_use_item_on_inner(
         }
         return false
     }
-    if clicked_name == "minecraft:composter" {
-        if wi_use_composter(mut srv, mut s, uio.block_hit.pos, clicked_state, slot_idx, item_name) {
-            return false
-        }
-    }
-    if clicked_name.ends_with("cauldron") {
-        if wi_use_cauldron(mut srv, mut s, uio.block_hit.pos, slot_idx) {
-            return false
-        }
-    }
-    if clicked_name.ends_with("campfire") {
-        if wi_use_campfire(mut srv, mut s, uio.block_hit.pos, slot_idx) {
-            return false
-        }
-    }
-    if clicked_name.ends_with("_bed") && wi_placeable_state(srv, item_name) is .None {
-        let _ = wi_use_bed(mut srv, mut s, uio.block_hit.pos)
-        return false
-    }
-    if item_name == "minecraft:water_bucket" || item_name == "minecraft:lava_bucket"
-        || item_name == "minecraft:bucket" {
-        // Vanilla `BucketItem.useOn` returns PASS without acting: the client then
-        // sends `UseItem`, whose POV raycast performs the scoop/place.
-        return false
-    }
-    if !s.sneaking && wi_use_block_interact(mut srv, mut s, uio, slot_idx, item_name) {
-        if slot_idx < s.inventory.slots.len() {
-            let used_stack = xb_menu.clone_stack(s.inventory.slots[slot_idx])
-            adv_on_block_use_session(mut srv, s, uio.block_hit.pos, used_stack, item_name != "", item_name == "")
-            adv_on_item_used_on_block_session(mut srv, s, uio.block_hit.pos, used_stack)
-        }
-        return false
-    }
     if wi_use_on_item(mut srv, mut s, uio, slot_idx, item_name) {
+        observer_swing(mut srv, s.entity_id, uio.hand)
         if slot_idx < s.inventory.slots.len() {
             let used_stack = xb_menu.clone_stack(s.inventory.slots[slot_idx])
             adv_on_item_used_on_block_session(mut srv, s, uio.block_hit.pos, used_stack)
         }
         return false
     }
-    if wi_placeable_state(srv, item_name) is .Some(place_state) {
-        wi_place_block_item(mut srv, mut s, uio, slot_idx, place_state)
+    if wi_placeable_state(srv, item_name).is_some() {
+        let face_dir = wi_face_direction(uio.block_hit.direction)
+        let target = if wi_is_replaceable(srv, clicked_state) {
+            uio.block_hit.pos
+        } else {
+            uio.block_hit.pos.offset_dir(face_dir, 1)
+        }
+        if !dp_world_border_contains_block(srv, target) {
+            return false
+        }
+        if item_name.ends_with("_bed") {
+            let bed_head = target.offset_dir(wi_yaw_direction(s.yaw), 1)
+            if !dp_world_border_contains_block(srv, bed_head) {
+                return false
+            }
+        }
+        placement = .Some((slot_idx, move item_name))
         return false
     }
     true
@@ -4259,57 +4166,88 @@ priv fn wi_send_use_confirm_block_updates(
     clicked_pos: xb_math.BlockPos,
     direction: i32,
 ) needs { xb_net.NetTransport } {
-    if srv.world.get_chunk_view(clicked_pos.chunk_pos()).is_some() {
-        let st = srv.world.get_block(clicked_pos)
-        srv.writer.clear()
-        xb_proto.BlockUpdate { pos: clicked_pos, state_id: st }.encode(mut srv.writer)
-        let _ = send_packet_from_writer(mut srv, conn_id, xb_proto.PLAY_CB_BLOCK_UPDATE)
-    }
-    let adj_pos = clicked_pos.offset_dir(wi_face_direction(direction), 1)
-    if srv.world.get_chunk_view(adj_pos.chunk_pos()).is_some() {
-        let st = srv.world.get_block(adj_pos)
-        srv.writer.clear()
-        xb_proto.BlockUpdate { pos: adj_pos, state_id: st }.encode(mut srv.writer)
-        let _ = send_packet_from_writer(mut srv, conn_id, xb_proto.PLAY_CB_BLOCK_UPDATE)
-    }
+    dp_send_block_update_to(mut srv, conn_id, clicked_pos)
+    dp_send_block_update_to(mut srv, conn_id, clicked_pos.offset_dir(wi_face_direction(direction), 1))
 }
 
 pub fn handle_use_item_on_vanilla(
     mut srv: ServerState,
     conn_raw: u64,
     uio: xb_proto.UseItemOn,
-) needs { std.sys.Fs, xb_net.NetTransport } {
-    let .Some(s) = srv.sessions.remove(conn_raw) else { return }
+) needs { std.sys.Fs, xb_net.NetTransport, xb_plugins.HotLoader } {
+    wi_resolve_use_on(mut srv, conn_raw, uio, false)
+}
+
+priv fn wi_resolve_use_on(
+    mut srv: ServerState,
+    conn_raw: u64,
+    uio: xb_proto.UseItemOn,
+    cancelled: bool,
+) needs { std.sys.Fs, xb_net.NetTransport, xb_plugins.HotLoader } {
+    let .Some(s) = srv.sessions.get_view(conn_raw) else { return }
     let conn_id = s.conn_id
-    if s.vitals.dead || s.vitals.gamemode == .Spectator {
-        let _ = send_block_changed_ack(mut srv, conn_id, uio.sequence)
+    // Rust queues the sequence on entry but only emits it after prediction corrections.
+    defer { dp_ack_if_nonneg(mut srv, conn_id, uio.sequence) }
+    if s.vitals.dead { return }
+    let reach = ir_reach_for_session(srv, s)
+    if !ir_within_block_range(
+        reach.eye,
+        reach.block,
+        uio.block_hit.pos,
+        BLOCK_INTERACTION_DISTANCE_VERIFICATION_BUFFER,
+    ) || !dp_valid_hit_location(uio.block_hit) {
+        return
+    }
+    if !cancelled && dp_world_border_contains_block(srv, uio.block_hit.pos) {
+        wi_apply_use_on(mut srv, conn_raw, uio)
+    }
+    wi_send_use_confirm_block_updates(mut srv, conn_id, uio.block_hit.pos, uio.block_hit.direction)
+}
+
+priv fn wi_apply_use_on(
+    mut srv: ServerState,
+    conn_raw: u64,
+    uio: xb_proto.UseItemOn,
+) needs { std.sys.Fs, xb_net.NetTransport, xb_plugins.HotLoader } {
+    let .Some(s) = srv.sessions.remove(conn_raw) else { return }
+    if s.vitals.gamemode == .Spectator {
+        let mstate = srv.world.get_block(uio.block_hit.pos)
+        let _ = viewer_open_for_block(mut srv, mut s, uio.block_hit.pos, mstate)
         srv.sessions.insert(conn_raw, move s)
         return
     }
+    let suppress_block = s.sneaking && dp_has_any_hand_item(s)
     srv.sessions.insert(conn_raw, move s)
-    if s10_try_use_block(mut srv, conn_raw, uio.block_hit.pos) {
-        wi_send_use_confirm_block_updates(mut srv, conn_id, uio.block_hit.pos, uio.block_hit.direction)
-        let _ = send_block_changed_ack(mut srv, conn_id, uio.sequence)
-        return
+    // Keep the actor registered for immediate entity tracking and for
+    // explosion damage (including lethal self-hits and totem saves).
+    let dim = s8_dim_to_u8(stage10_player_dim(srv.stage10, conn_raw))
+    let state = dim_get_block(srv, dim, uio.block_hit.pos)
+    if s6_state_name_is(srv, state, "minecraft:obsidian") || s6_state_name_is(srv, state, "minecraft:bedrock") {
+        if try_player_crystal(mut srv, conn_raw, uio, dim, state) {
+            return
+        }
     }
-    let mstate = srv.world.get_block(uio.block_hit.pos)
-    if menu_open_for_block(
-        mut srv,
-        conn_raw,
-        uio.block_hit.pos,
-        mstate,
-    ) {
-        wi_send_use_confirm_block_updates(mut srv, conn_id, uio.block_hit.pos, uio.block_hit.direction)
-        let _ = send_block_changed_ack(mut srv, conn_id, uio.sequence)
-        return
+    if !suppress_block {
+        if s6_state_name_is(srv, state, "minecraft:respawn_anchor") && try_player_anchor(mut srv, conn_raw, uio, dim, state) {
+            return
+        }
+        if s10_try_use_block(mut srv, conn_raw, uio.block_hit.pos) {
+            return
+        }
+        let mstate = srv.world.get_block(uio.block_hit.pos)
+        if menu_open_for_block(
+            mut srv,
+            conn_raw,
+            uio.block_hit.pos,
+            mstate,
+        ) {
+            return
+        }
     }
     let .Some(s2) = srv.sessions.remove(conn_raw) else { return }
     let yaw = s2.yaw
     let pitch = s2.pitch
-    let delegate = wi_use_item_on_inner(mut srv, mut s2, uio)
-    srv.sessions.insert(conn_raw, move s2)
-    wi_send_use_confirm_block_updates(mut srv, conn_id, uio.block_hit.pos, uio.block_hit.direction)
-    let _ = send_block_changed_ack(mut srv, conn_id, uio.sequence)
+    let delegate = wi_use_item_on_inner(mut srv, move s2, uio)
     if delegate {
         handle_use_item_pkt(mut srv, conn_raw, uio.hand, yaw, pitch)
     }
@@ -4388,13 +4326,32 @@ priv fn wi_raycast_block(
         let solid = !wi_is_replaceable(srv, state)
         let fs = srv.stage6.fluids.table.fluid_of(state)
         let fluid_src = hit_fluids && !fs.is_empty() && fs.is_source()
-        if solid || fluid_src {
-            let hx = ox + dx * t
-            let hy = oy + dy * t
-            let hz = oz + dz * t
+        let powder = hit_fluids && s6_block_name_for_state(srv, state) == "minecraft:powder_snow"
+        let nearest = std.f64.INFINITY
+        let side = face
+        if solid && srv.block_registry is .Some(reg) {
+            let boxes = reg.collision_boxes(state)
+            let (off_x, off_z) = reg.shape_offset_delta(state, x, z)
+            for i in 0..boxes.len() {
+                let b = boxes[i]
+                if wi_ray_aabb_hit(ox - x.to_f64() - off_x, oy - y.to_f64(), oz - z.to_f64() - off_z,
+                    dx, dy, dz, max_dist, b.min_x, b.min_y, b.min_z, b.max_x, b.max_y, b.max_z, face) is .Some(pair)
+                    && pair.0 < nearest {
+                    nearest = pair.0
+                    side = pair.1
+                }
+            }
+            if boxes.is_empty() && fs.is_empty() { nearest = t }
+        } else if solid && fs.is_empty() { nearest = t }
+        if powder || (fluid_src && t < nearest) { nearest = t
+            side = face }
+        if nearest <= max_dist {
+            let hx = ox + dx * nearest
+            let hy = oy + dy * nearest
+            let hz = oz + dz * nearest
             hit = .Some(xb_proto.BlockHitResult {
                 pos: pos,
-                direction: face,
+                direction: side,
                 cursor_x: (hx - x.to_f64()).to_f32(),
                 cursor_y: (hy - y.to_f64()).to_f32(),
                 cursor_z: (hz - z.to_f64()).to_f32(),
@@ -4444,11 +4401,11 @@ pub fn handle_use_item_vanilla(
     sequence: i32,
     y_rot: f32,
     x_rot: f32,
-) needs { std.sys.Fs, xb_net.NetTransport } {
+) needs { std.sys.Fs, xb_net.NetTransport, xb_plugins.HotLoader } {
     let .Some(s) = srv.sessions.remove(conn_raw) else { return }
-    if sequence >= 0 {
-        let _ = send_block_changed_ack(mut srv, s.conn_id, sequence)
-    }
+    let conn_id = s.conn_id
+    // Emit BlockChangedAck after prediction corrections/resync updates.
+    defer { dp_ack_if_nonneg(mut srv, conn_id, sequence) }
     if s.vitals.dead || s.vitals.gamemode == .Spectator || (hand != 0 && hand != 1) {
         srv.sessions.insert(conn_raw, move s)
         return
@@ -4467,15 +4424,20 @@ pub fn handle_use_item_vanilla(
     let is_boat = item_name == "minecraft:boat" || item_name == "minecraft:raft"
         || item_name.ends_with("_boat") || item_name.ends_with("_raft")
     if is_boat {
-        let eye_h = if s.sneaking { 1.27 } else { 1.62 }
+        let eye_h = dp_eye_height(srv, s)
         let (dx, dy, dz) = wi_view_vector(s.yaw, s.pitch)
-        let reach = if s.vitals.gamemode == .Creative { 5.0 } else { 4.5 }
+        let reach = dp_block_interaction_range(srv, s)
         if wi_raycast_block(srv, s.x, s.y + eye_h, s.z, dx, dy, dz, reach, true) is .Some(hit) {
+            if !dp_world_border_contains_block(srv, hit.pos) {
+                srv.sessions.insert(conn_raw, move s)
+                return
+            }
             let hx = hit.pos.x.to_f64() + hit.cursor_x.to_f64()
             let hy = hit.pos.y.to_f64() + hit.cursor_y.to_f64()
             let hz = hit.pos.z.to_f64() + hit.cursor_z.to_f64()
             let sy = hy
             if summon_mob_with_rotation(mut srv, item_name, hx, sy, hz, s.yaw, 0.0f32) is .Ok(_) {
+                observer_swing(mut srv, s.entity_id, hand)
                 if s.vitals.gamemode != .Creative && slot_idx < s.inventory.slots.len() {
                     let _ = xb_menu.consume_from_slot(mut s.inventory, slot_idx, 1u8)
                     let _ = xb_menu.next_state_id(mut s.inventory)
@@ -4490,12 +4452,17 @@ pub fn handle_use_item_vanilla(
     let is_bucket = item_name == "minecraft:bucket"
         || item_name == "minecraft:water_bucket"
         || item_name == "minecraft:lava_bucket"
+    let is_empty_bucket = item_name == "minecraft:bucket"
     let is_placeable = wi_placeable_state(srv, item_name).is_some()
     if is_bucket || is_placeable {
-        let eye_h = if s.sneaking { 1.27 } else { 1.62 }
+        let eye_h = dp_eye_height(srv, s)
         let (dx, dy, dz) = wi_view_vector(s.yaw, s.pitch)
-        let reach = if s.vitals.gamemode == .Creative { 5.0 } else { 4.5 }
-        if wi_raycast_block(srv, s.x, s.y + eye_h, s.z, dx, dy, dz, reach, is_bucket) is .Some(hit) {
+        let reach = dp_block_interaction_range(srv, s)
+        if wi_raycast_block(srv, s.x, s.y + eye_h, s.z, dx, dy, dz, reach, is_empty_bucket) is .Some(hit) {
+            if !dp_world_border_contains_block(srv, hit.pos) {
+                srv.sessions.insert(conn_raw, move s)
+                return
+            }
             let uio = xb_proto.UseItemOn {
                 hand: hand,
                 block_hit: hit,
@@ -4508,6 +4475,12 @@ pub fn handle_use_item_vanilla(
             let .Some(s2) = srv.sessions.remove(conn_raw) else { return }
             s = move s2
             if is_bucket {
+                let clicked_st = srv.world.get_block(uio.block_hit.pos)
+                if !dp_may_use_item_at(srv, s, s.inventory.slots[slot_idx], uio.block_hit.pos, clicked_st) {
+                    dp_send_block_update_to(mut srv, s.conn_id, uio.block_hit.pos)
+                    srv.sessions.insert(conn_raw, move s)
+                    return
+                }
                 if item_name == "minecraft:water_bucket" || item_name == "minecraft:lava_bucket" {
                     wi_use_filled_bucket(mut srv, mut s, uio, slot_idx, item_name == "minecraft:lava_bucket")
                 } else {
@@ -4516,10 +4489,9 @@ pub fn handle_use_item_vanilla(
                 srv.sessions.insert(conn_raw, move s)
                 return
             }
-            let delegate = wi_use_item_on_inner(mut srv, mut s, uio)
             let yaw = s.yaw
             let pitch = s.pitch
-            srv.sessions.insert(conn_raw, move s)
+            let delegate = wi_use_item_on_inner(mut srv, move s, uio)
             if delegate {
                 handle_use_item_pkt(mut srv, conn_raw, hand, yaw, pitch)
             }
@@ -4568,16 +4540,9 @@ pub fn projectile_hit_block(
         return
     }
     if name == "minecraft:tnt" && on_fire {
-        let nbt = xb_nbt.NbtCompound.new()
-        nbt.put_int("fuse", 80)
-        let _ = s8_summon_extra(
-            mut srv,
-            "minecraft:tnt",
-            pos.x.to_f64() + 0.5,
-            pos.y.to_f64(),
-            pos.z.to_f64() + 0.5,
-            .Some(move nbt),
-        )
+        if !s8_prime_tnt(mut srv, pos, -1, GE_PRIME_FUSE) {
+            return
+        }
         let air = srv.stage6.blocks.ids.air
         if set_block_and_propagate(mut srv, pos, air) {
             stage6_on_block_mutated(mut srv, pos, st, air)
@@ -4682,53 +4647,6 @@ priv fn wi_drop_at_pos(
     }
 }
 
-priv fn wi_close_viewers_at(
-    mut srv: ServerState,
-    pos: xb_math.BlockPos,
-    kind: u8,
-) needs { xb_net.NetTransport } {
-    let pkey = pos.pack_long()
-    let ids = snapshot_play_conns(srv)
-    for i in 0..ids.len() {
-        let cid_raw = ids[i]
-        if srv.sessions.get_view(cid_raw) is .Some(sv) {
-            if sv.open_container_id == 0 || sv.open_container_kind != kind || sv.open_container_pos != pkey {
-                continue
-            }
-        } else {
-            continue
-        }
-        let .Some(vs) = srv.sessions.remove(cid_raw) else { continue }
-        wi_close_open_container(mut srv, mut vs, true)
-        srv.sessions.insert(cid_raw, move vs)
-    }
-}
-
-priv fn wi_on_block_broken(
-    mut srv: ServerState,
-    pos: xb_math.BlockPos,
-    block_name: str,
-) needs { xb_net.NetTransport } {
-    if block_name == "minecraft:brewing_stand" {
-        wi_close_viewers_at(mut srv, pos, OPEN_CONT_BREWING)
-    } else if block_name == "minecraft:chest" || block_name == "minecraft:trapped_chest"
-        || block_name == "minecraft:barrel"
-    {
-        wi_close_viewers_at(mut srv, pos, OPEN_CONT_CHEST)
-    } else if block_name == "minecraft:furnace" || block_name == "minecraft:blast_furnace"
-        || block_name == "minecraft:smoker"
-    {
-        wi_close_viewers_at(mut srv, pos, OPEN_CONT_FURNACE)
-    } else if block_name == "minecraft:enchanting_table" {
-        wi_close_viewers_at(mut srv, pos, OPEN_CONT_ENCHANT)
-    } else if block_name == "minecraft:stonecutter" {
-        wi_close_viewers_at(mut srv, pos, OPEN_CONT_STONECUTTER)
-    } else if block_name == "minecraft:grindstone" {
-        wi_close_viewers_at(mut srv, pos, OPEN_CONT_GRINDSTONE)
-    }
-    menu_block_disappeared(mut srv, pos, block_name)
-}
-
 priv fn wi_check_plugin_block_break(
     mut srv: ServerState,
     move s: Session,
@@ -4759,8 +4677,11 @@ priv fn wi_check_plugin_block_break(
     if !cancelled && want_native {
         cancelled = dispatch_native_block_break(mut srv, conn_raw, pos, old_state)
     }
+    if !cancelled {
+        mod_on_block_event(mut srv, xb_api.HOT_EVENT_BLOCK_BREAK, conn_raw, pos.x, pos.y, pos.z, old_state)
+    }
     if cancelled {
-        stage6_broadcast_block_update_for_sender(mut srv, conn_raw, pos, old_state)
+        dp_send_block_update_to(mut srv, xb_net.ConnId { raw: conn_raw }, pos)
     }
     let s_back = srv.sessions.remove(conn_raw)
     (move s_back, !cancelled)
@@ -4768,41 +4689,12 @@ priv fn wi_check_plugin_block_break(
 
 /// Removes the cracks the other players see at the block being mined.
 priv fn wi_clear_dig_cracks(mut srv: ServerState, mut s: Session) needs { xb_net.NetTransport } {
-    if s.dig_stage < 0 {
-        return
-    }
-    s.dig_stage = -1
-    broadcast_block_destruction(
-        mut srv, s.entity_id, xb_math.BlockPos.new(s.dig_x, s.dig_y, s.dig_z), 255u8, .Some(s.conn_id.raw),
-    )
+    dp_clear_dig_cracks(mut srv, mut s)
 }
 
-/// Every tick of a running dig: hit particles for everyone near (with sound on every fourth
-/// tick) and the crack stage for the other players.
+/// Every tick of a running dig or pending delayed destroy (delegated to `dig_progress.blood`).
 pub fn wi_tick_dig(mut srv: ServerState, mut s: Session) needs { xb_net.NetTransport } {
-    if !s.dig_active {
-        wi_clear_dig_cracks(mut srv, mut s)
-        return
-    }
-    let pos = xb_math.BlockPos.new(s.dig_x, s.dig_y, s.dig_z)
-    if srv.world.get_block(pos) == 0u32 {
-        s.dig_active = false
-        wi_clear_dig_cracks(mut srv, mut s)
-        return
-    }
-    let ticks = srv.tick.saturating_sub(s.dig_start_tick).to_i64()
-    let stage = if s.dig_expected_ticks > 0 {
-        let raw = (ticks + 1) * 10 / s.dig_expected_ticks.to_i64()
-        if raw > 9 { 9 } else { raw.to_i32() }
-    } else {
-        9
-    }
-    if stage != s.dig_stage {
-        s.dig_stage = stage
-        broadcast_block_destruction(mut srv, s.entity_id, pos, stage.to_u8(), .Some(s.conn_id.raw))
-    }
-    let event = if ticks % 4 == 0 { 2020 } else { 2019 }
-    broadcast_level_event(mut srv, event, pos, s.dig_face.to_i32(), false, .None)
+    dp_tick_dig(mut srv, mut s)
 }
 
 pub fn handle_player_dig_action(
@@ -4810,210 +4702,7 @@ pub fn handle_player_dig_action(
     conn_raw: u64,
     pa: xb_proto.PlayerAction,
 ) needs { std.sys.Fs, xb_net.NetTransport, xb_plugins.HotLoader } {
-    let .Some(s) = srv.sessions.remove(conn_raw) else { return }
-    let _ = send_block_changed_ack(mut srv, s.conn_id, pa.sequence)
-    if s.vitals.dead || s.vitals.gamemode == .Spectator {
-        srv.sessions.insert(conn_raw, move s)
-        return
-    }
-    let action = pa.action
-    if action == xb_proto.PLAYER_ACTION_START_DESTROY_BLOCK {
-        let old_state = es_tripwire_dig_state(mut srv, s, pa.pos)
-        if old_state == 0u32 {
-            s.dig_active = false
-        } else {
-            let block_name = s6_block_name_for_state(srv, old_state)
-            if s.vitals.gamemode == .Creative {
-                let (s_opt, allowed) = wi_check_plugin_block_break(mut srv, move s, conn_raw, pa.pos, old_state)
-                let .Some(s2) = s_opt else { return }
-                s = move s2
-                if allowed {
-                    ensure_chunk_loaded(mut srv, pa.pos.chunk_pos())
-                    let _pre_drop = wi_piston_prepare_break(mut srv, pa.pos, old_state)
-                    if block_name.ends_with("_shulker_box") || block_name == "minecraft:shulker_box" {
-                        s6_break_shulker_box(mut srv, pa.pos, old_state, true)
-                    }
-                    if set_block_and_propagate(mut srv, pa.pos, 0u32) {
-                        stage6_on_block_mutated(mut srv, pa.pos, old_state, 0u32)
-                        game_event_dispatch(
-                            mut srv,
-                            srv.active_dim,
-                            GE_BLOCK_DESTROY,
-                            pa.pos.x.to_f64() + 0.5,
-                            pa.pos.y.to_f64() + 0.5,
-                            pa.pos.z.to_f64() + 0.5,
-                            s.entity_id,
-                        )
-                        broadcast_level_event(
-                            mut srv,
-                            2001,
-                            pa.pos,
-                            old_state.cast_signed(),
-                            false,
-                            .Some(s.conn_id.raw),
-                        )
-                        wi_on_block_broken(mut srv, pa.pos, block_name)
-                    }
-                }
-                s.dig_active = false
-            } else if wi_is_unbreakable_name(block_name) {
-                s.dig_active = false
-            } else {
-                uo_attack_block(mut srv, s, pa.pos, old_state, uo_strip_mc(block_name))
-                let sel = xb_menu.selected_slot_index(s.inventory)
-                let held_stack = if sel < s.inventory.slots.len() {
-                    xb_menu.clone_stack(s.inventory.slots[sel])
-                } else {
-                    xb_menu.ItemStack.empty()
-                }
-                let held_name = if xb_menu.is_empty(held_stack) {
-                    ""
-                } else {
-                    item_name_by_id(srv, held_stack.item_id)
-                }
-                let tool = wi_tool_spec(held_name, held_stack)
-                let meta = srv.stage6.blocks.meta(old_state)
-                let env = wi_mining_env(srv, s)
-                let expected_opt = xb_blocks.break_ticks_required(meta, tool, 0u8, 0u8, env)
-                if expected_opt is .Some(expected_u32) {
-                    let expected = expected_u32.to_i32()
-                    if expected <= 1 {
-                        let (s_opt, allowed) = wi_check_plugin_block_break(mut srv, move s, conn_raw, pa.pos, old_state)
-                        let .Some(s2) = s_opt else { return }
-                        s = move s2
-                        if allowed {
-                            ensure_chunk_loaded(mut srv, pa.pos.chunk_pos())
-                            let drop_state = wi_piston_prepare_break(mut srv, pa.pos, old_state)
-                            let be_nbt = s6_capture_be_nbt(srv, pa.pos)
-                            if set_block_and_propagate(mut srv, pa.pos, 0u32) {
-                                stage6_on_block_mutated(mut srv, pa.pos, old_state, 0u32)
-                                game_event_dispatch(
-                                    mut srv,
-                                    srv.active_dim,
-                                    GE_BLOCK_DESTROY,
-                                    pa.pos.x.to_f64() + 0.5,
-                                    pa.pos.y.to_f64() + 0.5,
-                                    pa.pos.z.to_f64() + 0.5,
-                                    s.entity_id,
-                                )
-                                broadcast_level_event(
-                                    mut srv,
-                                    2001,
-                                    pa.pos,
-                                    old_state.cast_signed(),
-                                    false,
-                                    .Some(s.conn_id.raw),
-                                )
-                                wi_on_block_broken(mut srv, pa.pos, block_name)
-                                wi_dig_drop_and_tool_wear(mut srv, mut s, pa.pos, old_state, drop_state, meta, tool, be_nbt)
-                            }
-                        }
-                        s.dig_active = false
-                    } else {
-                        s.dig_active = true
-                        s.dig_face = pa.direction
-                        s.dig_stage = -1
-                        s.dig_x = pa.pos.x
-                        s.dig_y = pa.pos.y
-                        s.dig_z = pa.pos.z
-                        s.dig_start_tick = srv.tick
-                        s.dig_expected_ticks = expected
-                        if block_name == "minecraft:fire" {
-                            broadcast_level_event(mut srv, 1009, pa.pos, 0, false, .None)
-                        }
-                    }
-                } else {
-                    s.dig_active = false
-                }
-            }
-        }
-    } else if action == xb_proto.PLAYER_ACTION_ABORT_DESTROY_BLOCK {
-        s.dig_active = false
-        wi_clear_dig_cracks(mut srv, mut s)
-    } else if action == xb_proto.PLAYER_ACTION_STOP_DESTROY_BLOCK {
-        let old_state = srv.world.get_block(pa.pos)
-        if old_state == 0u32 {
-            s.dig_active = false
-        } else {
-            let block_name = s6_block_name_for_state(srv, old_state)
-            let meta = srv.stage6.blocks.meta(old_state)
-            if wi_is_unbreakable_name(block_name) || meta.hardness < 0.0f32 {
-                s.dig_active = false
-            } else {
-                let sel = xb_menu.selected_slot_index(s.inventory)
-                let held_stack = if sel < s.inventory.slots.len() {
-                    xb_menu.clone_stack(s.inventory.slots[sel])
-                } else {
-                    xb_menu.ItemStack.empty()
-                }
-                let held_name = if xb_menu.is_empty(held_stack) {
-                    ""
-                } else {
-                    item_name_by_id(srv, held_stack.item_id)
-                }
-                let tool = wi_tool_spec(held_name, held_stack)
-                let expected_ticks: i32 = if s.dig_active {
-                    s.dig_expected_ticks
-                } else {
-                    let env = wi_mining_env(srv, s)
-                    match xb_blocks.break_ticks_required(meta, tool, 0u8, 0u8, env) {
-                        .Some(v) => v.to_i32(),
-                        .None => 0,
-                    }
-                }
-                let elapsed: i64 = if srv.tick >= s.dig_start_tick {
-                    (srv.tick - s.dig_start_tick).to_i64()
-                } else {
-                    0i64
-                }
-                let same_pos = s.dig_active
-                    && s.dig_x == pa.pos.x
-                    && s.dig_y == pa.pos.y
-                    && s.dig_z == pa.pos.z
-                let can_break = if !s.dig_active {
-                    expected_ticks <= 1 || s.vitals.gamemode == .Creative
-                } else {
-                    expected_ticks <= 1
-                        || !same_pos
-                        || elapsed + 2i64 >= (expected_ticks / 2).to_i64()
-                }
-                if can_break {
-                    let (s_opt, allowed) = wi_check_plugin_block_break(mut srv, move s, conn_raw, pa.pos, old_state)
-                    let .Some(s2) = s_opt else { return }
-                    s = move s2
-                    if allowed {
-                        ensure_chunk_loaded(mut srv, pa.pos.chunk_pos())
-                        let drop_state = wi_piston_prepare_break(mut srv, pa.pos, old_state)
-                        let be_nbt = s6_capture_be_nbt(srv, pa.pos)
-                        if set_block_and_propagate(mut srv, pa.pos, 0u32) {
-                            stage6_on_block_mutated(mut srv, pa.pos, old_state, 0u32)
-                            game_event_dispatch(
-                                mut srv,
-                                srv.active_dim,
-                                GE_BLOCK_DESTROY,
-                                pa.pos.x.to_f64() + 0.5,
-                                pa.pos.y.to_f64() + 0.5,
-                                pa.pos.z.to_f64() + 0.5,
-                                s.entity_id,
-                            )
-                            broadcast_level_event(
-                                mut srv,
-                                2001,
-                                pa.pos,
-                                old_state.cast_signed(),
-                                false,
-                                .Some(s.conn_id.raw),
-                            )
-                            wi_on_block_broken(mut srv, pa.pos, block_name)
-                            wi_dig_drop_and_tool_wear(mut srv, mut s, pa.pos, old_state, drop_state, meta, tool, be_nbt)
-                        }
-                    }
-                }
-                s.dig_active = false
-            }
-        }
-    }
-    srv.sessions.insert(conn_raw, move s)
+    dp_handle_player_dig_action(mut srv, conn_raw, pa)
 }
 
 // ---------------------------------------------------------------------------
@@ -5040,12 +4729,21 @@ pub fn handle_interact_entity_pkt(
     srv.sessions.insert(conn_raw, move s)
 }
 
-pub fn handle_punch_pkt(mut srv: ServerState, conn_raw: u64) needs { xb_net.NetTransport } {
+pub fn handle_punch_pkt(mut srv: ServerState, conn_raw: u64) needs { xb_net.NetTransport, xb_plugins.HotLoader } {
     let .Some(s) = srv.sessions.remove(conn_raw) else { return }
-    if !s.vitals.dead && s.vitals.gamemode != .Spectator {
-        broadcast_swing(mut srv, s.entity_id, 0, .Some(conn_raw))
-    }
+    let can_swing = !s.vitals.dead && s.vitals.gamemode != .Spectator
+    let entity_id = s.entity_id
+    let paired = s.attack_swing_tick == .Some(srv.tick)
+    s.attack_swing_tick = .None
     srv.sessions.insert(conn_raw, move s)
+    if !can_swing {
+        return
+    }
+    if !paired { observer_swing(mut srv, entity_id, 0) }
+    if !srv.hot_plugins.is_empty() {
+        refresh_plugin_actor_if_loaded(mut srv, conn_raw)
+        let _ = mod_dispatch_item_swing(mut srv, conn_raw, 0)
+    }
 }
 
 pub fn handle_creative_slot_pkt(
@@ -5064,7 +4762,14 @@ pub fn handle_creative_slot_pkt(
         if xb_proto.WireItemStack.is_empty(sc.stack) {
             xb_menu.clear_stack(mut s.inventory.slots[idx])
         } else {
-            s.inventory.slots[idx] = item_stack_from_wire(srv, sc.stack)
+            let st = item_stack_from_wire(srv, sc.stack)
+            if !dp_validate_creative_stack(srv, s, mut st) {
+                let _ = send_container_content(mut srv, s.conn_id, s.inventory)
+                let _ = send_set_cursor_item(mut srv, s.conn_id, s.inventory.cursor)
+                srv.sessions.insert(conn_raw, move s)
+                return
+            }
+            s.inventory.slots[idx] = move st
         }
         let _ = xb_menu.next_state_id(mut s.inventory)
         let _ = send_container_content(mut srv, s.conn_id, s.inventory)
@@ -5091,20 +4796,6 @@ pub fn tick_open_containers(mut srv: ServerState) needs { xb_net.NetTransport } 
                 continue
             }
             menu_tick_extra(mut srv, s)
-            if s.open_container_kind == OPEN_CONT_ANVIL {
-                let rename = s.last_anvil_rename.clone()
-                let creative = s.vitals.gamemode == .Creative
-                if srv.anvils.remove(cid_raw) is .Some(an) {
-                    wi_recompute_anvil(
-                        mut an,
-                        srv,
-                        rename,
-                        creative,
-                    )
-                    wi_send_anvil_data(mut srv, s.conn_id, s.open_container_id, mut an)
-                    srv.anvils.insert(cid_raw, move an)
-                }
-            }
             let rev_now = srv.stage6.block_entities.content_revision
             let content_changed = s.inventory.state_id != s.open_container_content_state_id
                 || rev_now != s.open_container_content_revision

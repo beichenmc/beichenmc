@@ -1,0 +1,194 @@
+/// Minecraft Java wire codec primitives (VarInt/VarLong/UTF strings/UUIDs/hex).
+namespace xb_proxy_core
+
+pub const MAX_FRAME_LEN: u64 = 2_097_151
+pub const MAX_UNCOMPRESSED_BYTES: u64 = 8_388_608
+
+@derive(Copy, Eq, Show)
+pub enum VarRead {
+    NeedMore
+    Invalid
+    Value { v: u32, next: u64 }
+}
+
+pub fn var_read(buf: [u8], at: u64) -> VarRead {
+    if at >= buf.len() {
+        return VarRead.NeedMore
+    }
+    let rem = buf.len() - at
+    loop (i: u64 = 0, shift: u32 = 0, acc: u32 = 0) {
+        if i >= 5 {
+            break VarRead.Invalid
+        }
+        if i >= rem {
+            break VarRead.NeedMore
+        }
+        let pos = at + i
+        let b = buf[pos]
+        if i == 4 && (b & 128) != 0 {
+            break VarRead.Invalid
+        }
+        let payload = (b & 127).to_u32()
+        let next_acc = acc | (payload << shift)
+        if (b & 128) == 0 {
+            break VarRead.Value { v: next_acc, next: pos + 1 }
+        }
+        continue(i + 1, shift + 7u32, next_acc)
+    }
+}
+
+pub fn read_varint(buf: [u8], at: u64) -> Option<(i32, u64)> {
+    match var_read(buf, at) {
+        .Value { v, next } => .Some((v.cast_signed(), next)),
+        _ => .None,
+    }
+}
+
+pub fn write_varint(mut out: std.bytes.Bytes, v: i32) {
+    let u = v.cast_unsigned()
+    loop (x: u32 = u) {
+        let low = (x & 127).to_u8()
+        let rest = x >> 7u32
+        if rest == 0 {
+            out.push_byte(low)
+            break
+        }
+        out.push_byte(low | 128u8)
+        continue(rest)
+    }
+}
+
+pub fn write_string(mut out: std.bytes.Bytes, s: str) {
+    write_varint(mut out, s.len().to_i32())
+    out.push_str(s)
+}
+
+pub fn read_string(buf: [u8], at: u64, max: u64) -> Option<(str, u64)> {
+    let .Some((len_i, p)) = read_varint(buf, at) else { return .None }
+    if len_i < 0 {
+        return .None
+    }
+    let len = len_i.to_u64()
+    if len > max || len > buf.len() - p {
+        return .None
+    }
+    let s = std.text.from_utf8_slice(buf[p..p + len]) catch { std.Malformed { .. } => return .None }
+    .Some((s, p + len))
+}
+
+pub fn write_u16_be(mut out: std.bytes.Bytes, v: u16) {
+    out.push_byte(((v >> 8) & 255).to_u8())
+    out.push_byte((v & 255).to_u8())
+}
+
+pub fn read_u16_be(buf: [u8], at: u64) -> Option<(u16, u64)> {
+    if at > buf.len() || buf.len() - at < 2 {
+        return .None
+    }
+    let v = ((buf[at].to_u32() << 8u32) | buf[at + 1].to_u32()).to_u16()
+    .Some((v, at + 2))
+}
+
+pub fn write_i64_be(mut out: std.bytes.Bytes, v: i64) {
+    let u = v.cast_unsigned()
+    out.push_byte(((u >> 56) & 255).to_u8())
+    out.push_byte(((u >> 48) & 255).to_u8())
+    out.push_byte(((u >> 40) & 255).to_u8())
+    out.push_byte(((u >> 32) & 255).to_u8())
+    out.push_byte(((u >> 24) & 255).to_u8())
+    out.push_byte(((u >> 16) & 255).to_u8())
+    out.push_byte(((u >> 8) & 255).to_u8())
+    out.push_byte((u & 255).to_u8())
+}
+
+pub fn read_i64_be(buf: [u8], at: u64) -> Option<(i64, u64)> {
+    if at > buf.len() || buf.len() - at < 8 {
+        return .None
+    }
+    let acc = 0u64
+    for i in 0..8 {
+        acc = (acc << 8u64) | buf[at + i].to_u64()
+    }
+    .Some((acc.cast_signed(), at + 8))
+}
+
+pub fn write_uuid(mut out: std.bytes.Bytes, uuid: [u8]) -> bool {
+    if uuid.len() != 16 {
+        return false
+    }
+    out.push_bytes(uuid)
+    true
+}
+
+pub fn read_uuid(buf: [u8], at: u64) -> Option<(Vec<u8>, u64)> {
+    if at > buf.len() || buf.len() - at < 16 {
+        return .None
+    }
+    let out: Vec<u8> = Vec.with_capacity(16)
+    for i in 0..16 {
+        out.push(buf[at + i])
+    }
+    .Some((out, at + 16))
+}
+
+priv const HEX_DIGITS: str = "0123456789abcdef"
+
+pub fn hex_of(bytes: [u8]) -> str {
+    let out = ""
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        let hi = ((b >> 4) & 15).to_u64()
+        let lo = (b & 15).to_u64()
+        out.push_byte(HEX_DIGITS.byte(hi) & 127)
+        out.push_byte(HEX_DIGITS.byte(lo) & 127)
+    }
+    out
+}
+
+pub fn hex_nibble(c: u8) -> Option<u8> {
+    if c >= '0' && c <= '9' {
+        return .Some(c - '0')
+    }
+    if c >= 'a' && c <= 'f' {
+        return .Some(c - 'a' + 10u8)
+    }
+    if c >= 'A' && c <= 'F' {
+        return .Some(c - 'A' + 10u8)
+    }
+    .None
+}
+
+pub fn uuid_from_hex(hex: str) -> Option<Vec<u8>> {
+    let out: Vec<u8> = Vec.with_capacity(16)
+    let bytes = std.bytes.of_str(hex)
+    let i = 0u64
+    while i < bytes.len() {
+        let c = bytes[i]
+        if c == '-' {
+            i += 1
+            continue
+        }
+        if i + 1 >= bytes.len() {
+            return .None
+        }
+        let .Some(hi) = hex_nibble(c) else { return .None }
+        let .Some(lo) = hex_nibble(bytes[i + 1]) else { return .None }
+        out.push((hi << 4u8) | lo)
+        i += 2
+    }
+    if out.len() != 16 {
+        return .None
+    }
+    .Some(out)
+}
+
+pub fn uuid_nodash(uuid: [u8]) -> str {
+    hex_of(uuid)
+}
+
+pub fn packet_id_of(payload: [u8]) -> Option<(i32, u64)> {
+    if payload.len() == 0 {
+        return .None
+    }
+    read_varint(payload, 0)
+}

@@ -1,0 +1,442 @@
+/// Self-contained deterministic tests for `StateProviderArena` execution:
+/// nested `rotated` (26.3 and legacy 26.2), `noise`, `noise_threshold`,
+/// `dual_noise`, `random_block` (single vs list vs tag), `randomized_int`,
+/// `rule_based` (static + live `Region3x3`), holder deduplication, draw counts,
+/// property preservation, and zero-alloc sampling.
+namespace xb_worldgen
+
+priv fn sp_test_assert(cond: bool, msg: str) {
+    if !cond {
+        let _ = dbg(msg.clone())
+        assert(false)
+    }
+}
+
+priv fn sp_test_push_state_row(mut out: std.bytes.Bytes, comma: bool, solid: bool, air: bool) {
+    if comma {
+        out.push_str(",")
+    }
+    out.push_str("[0,0,0,0,")
+    out.push_str(if solid { "true" } else { "false" })
+    out.push_str(",")
+    out.push_str(if solid { "true" } else { "false" })
+    out.push_str(",")
+    out.push_str(if solid { "true" } else { "false" })
+    out.push_str(",false,")
+    out.push_str(if air { "true" } else { "false" })
+    out.push_str(",")
+    out.push_str(if air { "true" } else { "false" })
+    out.push_str(",false]")
+}
+
+priv fn sp_test_push_block(
+    mut out: std.bytes.Bytes,
+    comma: bool,
+    id: u64,
+    name: str,
+    state_min: u64,
+    state_count: u64,
+    default_off: u64,
+    keys_json: str,
+    vals_json: str,
+) {
+    if comma {
+        out.push_str(",")
+    }
+    out.push_str("{\"id\":")
+    out.push_u64(id)
+    out.push_str(",\"name\":\"")
+    out.push_str(name)
+    out.push_str("\",\"default_state\":")
+    out.push_u64(state_min + default_off)
+    out.push_str(",\"state_min\":")
+    out.push_u64(state_min)
+    out.push_str(",\"state_max\":")
+    out.push_u64(state_min + state_count - 1u64)
+    out.push_str(",\"property_keys\":")
+    out.push_str(keys_json)
+    out.push_str(",\"property_values\":")
+    out.push_str(vals_json)
+    out.push_str("}")
+}
+
+/// Builds an in-memory `xb_data.BlockRegistry` with zero disk I/O covering:
+/// 0 air (1), 1 stone (1), 2 dirt (1), 3 sand (1), 4 sandstone (1),
+/// 5 oak_log (axis: x/y/z, def y), 6 observer (facing 6 x powered 2, def south/false),
+/// 7 chest (facing 4 x waterlogged 2, def north/false),
+/// 8 oak_leaves (distance 1..7 x persistent 2, def 7/false),
+/// 9 multi_rot (axis 3 x facing 6 x horizontal_facing 4 x waterlogged 2, def y/north/north/false),
+/// 10 dandelion (1), 11 poppy (1), 12 cornflower (1), 13 oxeye_daisy (1),
+/// 14 allium (1), 15 azure_bluet (1), 16 orange_tulip (1), 17 red_tulip (1).
+priv fn sp_test_build_registry() -> xb_data.BlockRegistry fails { xb_data.DataError } {
+    let b = std.bytes.Bytes.with_capacity(4096)
+    b.push_str("{\"state_fields\":[\"destroy_speed\",\"explosion_resistance\",\"light\",\"light_damp\",\"occludes\",\"solid\",\"blocks_motion\",\"random_tick\",\"air\",\"replaceable\",\"liquid\"],\"blocks\":[")
+    let sid: u64 = 0u64
+    // 0: air
+    sp_test_push_block(mut b, false, 0u64, "minecraft:air", sid, 1u64, 0u64, "[]", "[]")
+    sid += 1u64
+    // 1: stone
+    sp_test_push_block(mut b, true, 1u64, "minecraft:stone", sid, 1u64, 0u64, "[]", "[]")
+    sid += 1u64
+    // 2: dirt
+    sp_test_push_block(mut b, true, 2u64, "minecraft:dirt", sid, 1u64, 0u64, "[]", "[]")
+    sid += 1u64
+    // 3: sand
+    sp_test_push_block(mut b, true, 3u64, "minecraft:sand", sid, 1u64, 0u64, "[]", "[]")
+    sid += 1u64
+    // 4: sandstone
+    sp_test_push_block(mut b, true, 4u64, "minecraft:sandstone", sid, 1u64, 0u64, "[]", "[]")
+    sid += 1u64
+    // 5: oak_log (3 states: x=0, y=1, z=2; def=1)
+    sp_test_push_block(mut b, true, 5u64, "minecraft:oak_log", sid, 3u64, 1u64, "[\"axis\"]", "[[\"x\",\"y\",\"z\"]]")
+    sid += 3u64
+    // 6: observer (12 states: facing[north,east,south,west,up,down] x powered[true,false]; def=south/false=5)
+    sp_test_push_block(mut b, true, 6u64, "minecraft:observer", sid, 12u64, 5u64, "[\"facing\",\"powered\"]", "[[\"north\",\"east\",\"south\",\"west\",\"up\",\"down\"],[\"true\",\"false\"]]")
+    sid += 12u64
+    // 7: chest (8 states: facing[north,south,west,east] x waterlogged[true,false]; def=north/false=1)
+    sp_test_push_block(mut b, true, 7u64, "minecraft:chest", sid, 8u64, 1u64, "[\"facing\",\"waterlogged\"]", "[[\"north\",\"south\",\"west\",\"east\"],[\"true\",\"false\"]]")
+    sid += 8u64
+    // 8: oak_leaves (14 states: distance[1..7] x persistent[true,false]; def=7/false=13)
+    sp_test_push_block(mut b, true, 8u64, "minecraft:oak_leaves", sid, 14u64, 13u64, "[\"distance\",\"persistent\"]", "[[\"1\",\"2\",\"3\",\"4\",\"5\",\"6\",\"7\"],[\"true\",\"false\"]]")
+    sid += 14u64
+    // 9: multi_rot (144 states: axis 3 x facing 6 x horizontal_facing 4 x waterlogged 2; def=y/north/north/false=49)
+    sp_test_push_block(mut b, true, 9u64, "minecraft:multi_rot", sid, 144u64, 49u64, "[\"axis\",\"facing\",\"horizontal_facing\",\"waterlogged\"]", "[[\"x\",\"y\",\"z\"],[\"north\",\"east\",\"south\",\"west\",\"up\",\"down\"],[\"north\",\"east\",\"south\",\"west\"],[\"true\",\"false\"]]")
+    sid += 144u64
+    // 10..17: flowers
+    sp_test_push_block(mut b, true, 10u64, "minecraft:dandelion", sid, 1u64, 0u64, "[]", "[]")
+    sid += 1u64
+    sp_test_push_block(mut b, true, 11u64, "minecraft:poppy", sid, 1u64, 0u64, "[]", "[]")
+    sid += 1u64
+    sp_test_push_block(mut b, true, 12u64, "minecraft:cornflower", sid, 1u64, 0u64, "[]", "[]")
+    sid += 1u64
+    sp_test_push_block(mut b, true, 13u64, "minecraft:oxeye_daisy", sid, 1u64, 0u64, "[]", "[]")
+    sid += 1u64
+    sp_test_push_block(mut b, true, 14u64, "minecraft:allium", sid, 1u64, 0u64, "[]", "[]")
+    sid += 1u64
+    sp_test_push_block(mut b, true, 15u64, "minecraft:azure_bluet", sid, 1u64, 0u64, "[]", "[]")
+    sid += 1u64
+    sp_test_push_block(mut b, true, 16u64, "minecraft:orange_tulip", sid, 1u64, 0u64, "[]", "[]")
+    sid += 1u64
+    sp_test_push_block(mut b, true, 17u64, "minecraft:red_tulip", sid, 1u64, 0u64, "[]", "[]")
+    sid += 1u64
+
+    b.push_str("],\"states\":[")
+    for i in 0u64..sid {
+        sp_test_push_state_row(mut b, i > 0u64, i > 0u64, i == 0u64)
+    }
+    b.push_str("]}")
+
+    xb_data.BlockRegistry.parse(b.view_of(), "synthetic:blocks.json")?
+}
+
+priv fn sp_test_parse_in_pack(json: str, mut pack: FeatureDataPack, resolver: BlockStateResolver) -> u32 {
+    let raw = std.bytes.of_str(json)
+    let c = std.json.Cursor.new(raw.view_of())
+    ft_parse_state_provider_in_pack(c, mut pack, resolver, 0)
+}
+
+priv fn sp_test_prop(reg: xb_data.BlockRegistry, state: u32, key: str) -> str {
+    if reg.state_props(state) is .Some(props) {
+        for i in 0u64..props.len() {
+            if props[i].0 == key {
+                return props[i].1.clone()
+            }
+        }
+    }
+    ""
+}
+
+test "rotated provider preserves properties and matches rust draw order" {
+    let reg = sp_test_build_registry()?
+    let resolver = BlockStateResolver.from_registry(reg.clone())
+    let pack = FeatureDataPack.empty(resolver)
+
+    // 1. Explicit direction on chest (horizontal-only facing): up keeps facing=south and waterlogged=true.
+    let chest_up = sp_test_parse_in_pack(
+        "{\"type\":\"minecraft:rotated\",\"direction\":\"up\",\"state\":{\"id\":\"minecraft:chest\",\"properties\":{\"facing\":\"south\",\"waterlogged\":\"true\"}}}",
+        mut pack, resolver,
+    )
+    let rng = xb_rng.WorldgenRandom.new(xb_rng.RandomSource.legacy(99))
+    let got_up_r = pack.state_arena.get_state_with_resolver(chest_up, resolver, mut rng, 0, 64, 0)
+    let got_up_nr = pack.state_arena.get_state(chest_up, mut rng, 0, 64, 0)
+    sp_test_assert(rng.count == 0, "explicit direction must draw 0 RNG")
+    sp_test_assert(got_up_r == got_up_nr, "resolver and no-resolver rotated must agree")
+    sp_test_assert(sp_test_prop(reg, got_up_r, "facing") == "south", "up must not overwrite horizontal-only facing")
+    sp_test_assert(sp_test_prop(reg, got_up_r, "waterlogged") == "true", "waterlogged must be preserved")
+
+    // 2. Explicit horizontal direction updates axis, facing, horizontal_facing, preserves waterlogged.
+    let multi_west = sp_test_parse_in_pack(
+        "{\"type\":\"minecraft:rotated\",\"direction\":\"west\",\"state\":{\"id\":\"minecraft:multi_rot\",\"properties\":{\"axis\":\"y\",\"facing\":\"up\",\"horizontal_facing\":\"south\",\"waterlogged\":\"true\"}}}",
+        mut pack, resolver,
+    )
+    let got_mw = pack.state_arena.get_state_with_resolver(multi_west, resolver, mut rng, 1, 64, 1)
+    sp_test_assert(rng.count == 0, "explicit direction must still draw 0")
+    sp_test_assert(sp_test_prop(reg, got_mw, "axis") == "x", "west must set axis=x")
+    sp_test_assert(sp_test_prop(reg, got_mw, "facing") == "west", "west must set facing=west")
+    sp_test_assert(sp_test_prop(reg, got_mw, "horizontal_facing") == "west", "west must set horizontal_facing=west")
+    sp_test_assert(sp_test_prop(reg, got_mw, "waterlogged") == "true", "multi_rot waterlogged preserved")
+
+    // 3. Nested rotated(weighted): direction draw (bound 6) precedes weighted draw.
+    let rot_w = sp_test_parse_in_pack(
+        "{\"type\":\"minecraft:rotated\",\"state\":{\"type\":\"minecraft:weighted\",\"entries\":[{\"weight\":2,\"data\":{\"id\":\"minecraft:observer\",\"properties\":{\"powered\":\"true\"}}},{\"weight\":1,\"data\":\"minecraft:oak_log\"}]}}",
+        mut pack, resolver,
+    )
+    let rng_a = xb_rng.WorldgenRandom.new(xb_rng.RandomSource.legacy(1234))
+    let ctrl = xb_rng.WorldgenRandom.new(xb_rng.RandomSource.legacy(1234))
+    let dir_draw = ctrl.next_int_bounded(6)
+    let w_draw = ctrl.next_int_bounded(3)
+    let got_rw = pack.state_arena.get_state_with_resolver(rot_w, resolver, mut rng_a, 0, 64, 0)
+    sp_test_assert(rng_a.count == ctrl.count, "rotated(weighted) draw count mismatch")
+    let dir_name = sp_dir_name(dir_draw.to_u8())
+    if w_draw < 2 {
+        sp_test_assert(sp_test_prop(reg, got_rw, "facing") == dir_name, "observer facing must match first draw")
+        sp_test_assert(sp_test_prop(reg, got_rw, "powered") == "true", "observer powered must be preserved")
+    } else {
+        sp_test_assert(sp_test_prop(reg, got_rw, "axis") == sp_dir_axis_name(dir_draw.to_u8()), "oak_log axis must match first draw")
+    }
+
+    // 4. Legacy 26.2 rotated (state.Name): draws bound 3 over [x, y, z].
+    let leg = sp_test_parse_in_pack(
+        "{\"type\":\"minecraft:rotated_block_provider\",\"state\":{\"Name\":\"minecraft:oak_log\",\"Properties\":{\"axis\":\"z\"}}}",
+        mut pack, resolver,
+    )
+    let rng_l = xb_rng.WorldgenRandom.new(xb_rng.RandomSource.legacy(77))
+    let ctrl_l = xb_rng.WorldgenRandom.new(xb_rng.RandomSource.legacy(77))
+    let ax_draw = ctrl_l.next_int_bounded(3)
+    let got_leg = pack.state_arena.get_state(leg, mut rng_l, 0, 64, 0)
+    sp_test_assert(rng_l.count == ctrl_l.count, "legacy rotated draw count mismatch")
+    let want_ax = match ax_draw { 0 => "x", 1 => "y", _ => "z" }
+    sp_test_assert(sp_test_prop(reg, got_leg, "axis") == want_ax, "legacy axis must match nextInt(3)")
+}
+
+test "noise threshold and dual noise match reference math and draws" {
+    let reg = sp_test_build_registry()?
+    let resolver = BlockStateResolver.from_registry(reg.clone())
+    let pack = FeatureDataPack.empty(resolver)
+
+    // 1. NoiseProvider: scale truncated to f32, widened to f64, 0 RNG draws.
+    let noise_json = "{\"type\":\"minecraft:noise\",\"noise\":{\"base_amplitude\":0.955388882960065,\"base_octave\":0},\"scale\":0.020833334,\"seed\":2345,\"states\":[\"minecraft:dandelion\",\"minecraft:poppy\",\"minecraft:cornflower\",\"minecraft:oxeye_daisy\"]}"
+    let n_idx = sp_test_parse_in_pack(noise_json, mut pack, resolver)
+    let nn_params = xb_worldgen_noise.NoiseParameters263 {
+        base_amplitude: 0.955388882960065,
+        base_octave: 0,
+        octave_count: 1,
+        normalize: .Enabled,
+        amplitude_modifiers: [],
+    }
+    let ref_rng = xb_rng.RandomSource.legacy(2345)
+    let ref_stack = xb_worldgen_noise.NormalNoise263.new(move nn_params).create(mut ref_rng)
+    let scale_f32: f32 = 0.020833334f32
+    let scale_d = scale_f32.to_f64()
+    let flower_ids = [
+        resolver.resolve("minecraft:dandelion"),
+        resolver.resolve("minecraft:poppy"),
+        resolver.resolve("minecraft:cornflower"),
+        resolver.resolve("minecraft:oxeye_daisy"),
+    ]
+    let rng = xb_rng.WorldgenRandom.new(xb_rng.RandomSource.legacy(5))
+    for i in 0i32..16i32 {
+        let px = i * 7 - 20
+        let pz = i * 11 - 15
+        let nv = ref_stack.get(px.to_f64() * scale_d, 64.0 * scale_d, pz.to_f64() * scale_d)
+        let pv = xb_worldgen_noise.clamp_f32_263((1.0f32 + nv) / 2.0f32, 0.0f32, 0.9999f32)
+        let want = flower_ids[(pv * 4.0f32).to_u64()]
+        let got = pack.state_arena.get_state(n_idx, mut rng, px, 64, pz)
+        sp_test_assert(got == want, "noise state mismatch at $i")
+    }
+    sp_test_assert(rng.count == 0, "noise provider must draw 0 RNG")
+
+    // 2. NoiseThresholdProvider: exact scale, threshold, high_chance, and draw counts.
+    let nt_json = "{\"type\":\"minecraft:noise_threshold\",\"default_state\":\"minecraft:dandelion\",\"high_chance\":0.33333334,\"high_states\":[\"minecraft:poppy\",\"minecraft:cornflower\"],\"low_states\":[\"minecraft:orange_tulip\",\"minecraft:red_tulip\"],\"noise\":{\"base_amplitude\":0.955388882960065,\"base_octave\":0},\"scale\":0.005,\"seed\":2345,\"threshold\":-0.8}"
+    let nt_idx = sp_test_parse_in_pack(nt_json, mut pack, resolver)
+    let nt_scale_d = (0.005f32).to_f64()
+    let nt_thresh_d = (-0.8f32).to_f64()
+    let nt_high = 0.33333334f32
+    let low_ids = [resolver.resolve("minecraft:orange_tulip"), resolver.resolve("minecraft:red_tulip")]
+    let high_ids = [resolver.resolve("minecraft:poppy"), resolver.resolve("minecraft:cornflower")]
+    let def_id = resolver.resolve("minecraft:dandelion")
+    for i in 0i32..24i32 {
+        let px = i * 37
+        let pz = i * -29
+        let rng_t = xb_rng.WorldgenRandom.new(xb_rng.RandomSource.legacy(1000 + i.to_i64()))
+        let ctrl_t = xb_rng.WorldgenRandom.new(xb_rng.RandomSource.legacy(1000 + i.to_i64()))
+        let lv = ref_stack.get(px.to_f64() * nt_scale_d, 64.0 * nt_scale_d, pz.to_f64() * nt_scale_d).to_f64()
+        let want_t = if lv < nt_thresh_d {
+            low_ids[ctrl_t.next_int_bounded(2).to_u64()]
+        } else if ctrl_t.next_float() < nt_high {
+            high_ids[ctrl_t.next_int_bounded(2).to_u64()]
+        } else {
+            def_id
+        }
+        let got_t = pack.state_arena.get_state(nt_idx, mut rng_t, px, 64, pz)
+        sp_test_assert(got_t == want_t, "noise_threshold state mismatch at $i")
+        sp_test_assert(rng_t.count == ctrl_t.count, "noise_threshold draw count mismatch at $i")
+    }
+
+    // 3. DualNoiseProvider: exact f32 slow coords, clamped_map truncation, 54545/34234 offsets, 0 draws.
+    let dn_json = "{\"type\":\"minecraft:dual_noise\",\"noise\":{\"base_amplitude\":0.955388882960065,\"base_octave\":-3},\"scale\":1,\"seed\":2345,\"slow_noise\":{\"base_amplitude\":0.955388882960065,\"base_octave\":-10},\"slow_scale\":1,\"states\":[\"minecraft:dandelion\",\"minecraft:poppy\",\"minecraft:allium\",\"minecraft:azure_bluet\",\"minecraft:cornflower\",\"minecraft:oxeye_daisy\"],\"variety\":[1,3]}"
+    let dn_idx = sp_test_parse_in_pack(dn_json, mut pack, resolver)
+    let base_p = xb_worldgen_noise.NoiseParameters263 {
+        base_amplitude: 0.955388882960065,
+        base_octave: -3,
+        octave_count: 1,
+        normalize: .Enabled,
+        amplitude_modifiers: [],
+    }
+    let slow_p = xb_worldgen_noise.NoiseParameters263 {
+        base_amplitude: 0.955388882960065,
+        base_octave: -10,
+        octave_count: 1,
+        normalize: .Enabled,
+        amplitude_modifiers: [],
+    }
+    let r_b = xb_rng.RandomSource.legacy(2345)
+    let r_s = xb_rng.RandomSource.legacy(2345)
+    let base_st = xb_worldgen_noise.NormalNoise263.new(move base_p).create(mut r_b)
+    let slow_st = xb_worldgen_noise.NormalNoise263.new(move slow_p).create(mut r_s)
+    let dn_states = [
+        resolver.resolve("minecraft:dandelion"),
+        resolver.resolve("minecraft:poppy"),
+        resolver.resolve("minecraft:allium"),
+        resolver.resolve("minecraft:azure_bluet"),
+        resolver.resolve("minecraft:cornflower"),
+        resolver.resolve("minecraft:oxeye_daisy"),
+    ]
+    let rng_dn = xb_rng.WorldgenRandom.new(xb_rng.RandomSource.legacy(7))
+    for i in 0i32..16i32 {
+        let px = i * 43 - 100
+        let py = 64 + i
+        let pz = i * -31 + 50
+        let vn = slow_st.get(px.to_f32().to_f64(), py.to_f32().to_f64(), pz.to_f32().to_f64())
+        let factor = (vn.to_f64() + 1.0) / 2.0
+        let mapped = if factor < 0.0 { 1.0 } else if factor > 1.0 { 4.0 } else { 1.0 + factor * 3.0 }
+        let local_var = mapped.to_i32_sat()
+        let bv = base_st.get(px.to_f64(), py.to_f64(), pz.to_f64())
+        let pv = xb_worldgen_noise.clamp_f32_263((1.0f32 + bv) / 2.0f32, 0.0f32, 0.9999f32)
+        let pick = (pv * local_var.to_f32()).to_i32_sat()
+        let ox = px + pick * 54545
+        let oz = pz + pick * 34234
+        let sv = slow_st.get(ox.to_f32().to_f64(), py.to_f32().to_f64(), oz.to_f32().to_f64())
+        let spv = xb_worldgen_noise.clamp_f32_263((1.0f32 + sv) / 2.0f32, 0.0f32, 0.9999f32)
+        let want_dn = dn_states[(spv * 6.0f32).to_u64()]
+        let got_dn = pack.state_arena.get_state(dn_idx, mut rng_dn, px, py, pz)
+        sp_test_assert(got_dn == want_dn, "dual_noise mismatch at $i")
+    }
+    sp_test_assert(rng_dn.count == 0, "dual_noise must draw 0 RNG")
+}
+
+test "random block rule based holder dedup and randomized int" {
+    let reg = sp_test_build_registry()?
+    let resolver = BlockStateResolver.from_registry(reg.clone())
+    let pack = FeatureDataPack.empty(resolver)
+
+    // Populate tag with multi-state block oak_log (3 states) + stone (1 state).
+    let log_rec_min = reg.block_by_name("minecraft:oak_log")
+    let log_min: u32 = if log_rec_min is .Some(rec) { rec.min_state_id } else { 0u32 }
+    let stone_id = resolver.resolve("minecraft:stone")
+    let log_def = resolver.resolve("minecraft:oak_log")
+    let _ = pack.tags.add_tag("minecraft:test_mix", mut [log_min, log_min + 1u32, log_min + 2u32, stone_id])
+    let _ = pack.tags.add_tag("minecraft:test_one", mut [log_min, log_min + 1u32, log_min + 2u32])
+
+    // Single string and 1-element list draw 0 RNG; 1-block tag draws 1 RNG; mix tag uses unique default states.
+    let rb_single = sp_test_parse_in_pack("{\"type\":\"minecraft:random_block\",\"blocks\":\"minecraft:stone\"}", mut pack, resolver)
+    let rb_one_list = sp_test_parse_in_pack("{\"type\":\"minecraft:random_block\",\"blocks\":[\"minecraft:stone\"]}", mut pack, resolver)
+    let rb_one_tag = sp_test_parse_in_pack("{\"type\":\"minecraft:random_block\",\"blocks\":\"#minecraft:test_one\"}", mut pack, resolver)
+    let rb_mix_tag = sp_test_parse_in_pack("{\"type\":\"minecraft:random_block\",\"blocks\":\"#minecraft:test_mix\"}", mut pack, resolver)
+    let rng = xb_rng.WorldgenRandom.new(xb_rng.RandomSource.legacy(42))
+    sp_test_assert(pack.state_arena.get_state(rb_single, mut rng, 0, 64, 0) == stone_id, "single random_block state")
+    sp_test_assert(pack.state_arena.get_state(rb_one_list, mut rng, 0, 64, 0) == stone_id, "one-elem list random_block state")
+    sp_test_assert(rng.count == 0, "single random_block must draw 0 RNG")
+    sp_test_assert(pack.state_arena.get_state(rb_one_tag, mut rng, 0, 64, 0) == log_def, "one-block tag must return default state")
+    sp_test_assert(rng.count == 1, "one-block tag must still draw 1 RNG")
+    let ctrl = xb_rng.WorldgenRandom.new(xb_rng.RandomSource.legacy(42))
+    let _ = ctrl.next_int_bounded(1)
+    let pick_mix = ctrl.next_int_bounded(2)
+    let want_mix = if pick_mix == 0 { stone_id } else { log_def }
+    sp_test_assert(pack.state_arena.get_state(rb_mix_tag, mut rng, 0, 64, 0) == want_mix, "mix tag must pick unique ascending block default states")
+    sp_test_assert(rng.count == ctrl.count, "mix tag draw count mismatch")
+
+    // Holder deduplication reuses node and compiled NoiseStack263.
+    pack.block_state_provider_json.insert(
+        "minecraft:test_holder",
+        "{\"type\":\"minecraft:noise\",\"noise\":{\"base_amplitude\":0.955388882960065,\"base_octave\":0},\"scale\":0.1,\"seed\":77,\"states\":[\"minecraft:dandelion\",\"minecraft:poppy\"]}",
+    )
+    let stacks_before = pack.state_arena.noise_stacks.len()
+    let h1 = sp_test_parse_in_pack("\"minecraft:test_holder\"", mut pack, resolver)
+    let h2 = sp_test_parse_in_pack("\"minecraft:test_holder\"", mut pack, resolver)
+    sp_test_assert(h1 == h2, "holder lookup must deduplicate node")
+    sp_test_assert(pack.state_arena.noise_stacks.len() == stacks_before + 1u64, "holder must build one NoiseStack263")
+
+    // Nested rotated(randomized_int(oak_leaves)) and randomized_int(rotated(multi_rot)):
+    // oak_leaves has distance (1..7) and persistent (true/false), no axis/facing.
+    let ri_leaf = sp_test_parse_in_pack(
+        "{\"type\":\"minecraft:rotated\",\"direction\":\"east\",\"state\":{\"type\":\"minecraft:randomized_int\",\"property\":\"distance\",\"values\":3,\"source\":{\"id\":\"minecraft:oak_leaves\",\"properties\":{\"distance\":\"7\",\"persistent\":\"true\"}}}}",
+        mut pack, resolver,
+    )
+    let rng_ri = xb_rng.WorldgenRandom.new(xb_rng.RandomSource.legacy(12))
+    let got_ri_r = pack.state_arena.get_state_with_resolver(ri_leaf, resolver, mut rng_ri, 0, 64, 0)
+    let got_ri_nr = pack.state_arena.get_state(ri_leaf, mut rng_ri, 0, 64, 0)
+    sp_test_assert(got_ri_r == got_ri_nr, "nested randomized_int agrees with and without resolver")
+    sp_test_assert(sp_test_prop(reg, got_ri_r, "distance") == "3", "distance must become 3")
+    sp_test_assert(sp_test_prop(reg, got_ri_r, "persistent") == "true", "persistent must be preserved")
+
+    // randomized_int on block without property must draw 0 RNG.
+    let ri_absent = sp_test_parse_in_pack(
+        "{\"type\":\"minecraft:randomized_int\",\"property\":\"distance\",\"values\":{\"type\":\"minecraft:uniform\",\"min_inclusive\":1,\"max_inclusive\":7},\"source\":\"minecraft:stone\"}",
+        mut pack, resolver,
+    )
+    let rng_ab = xb_rng.WorldgenRandom.new(xb_rng.RandomSource.legacy(12))
+    sp_test_assert(pack.state_arena.get_state_with_resolver(ri_absent, resolver, mut rng_ab, 0, 64, 0) == stone_id, "absent int prop keeps state")
+    sp_test_assert(rng_ab.count == 0, "absent int prop must draw 0 RNG")
+
+    // RuleBased with live Region3x3: nested rotated in `then`, nested rotated in `fallback`,
+    // and unmatched inner rule returns r.get_block without falling through.
+    let rb_idx = sp_test_parse_in_pack(
+        "{\"type\":\"minecraft:rule_based\",\"fallback\":{\"type\":\"minecraft:rotated\",\"direction\":\"west\",\"state\":\"minecraft:oak_log\"},\"rules\":[{\"if_true\":{\"type\":\"minecraft:matching_blocks\",\"blocks\":\"minecraft:air\",\"offset\":[0,-1,0]},\"then\":{\"type\":\"minecraft:rotated\",\"direction\":\"north\",\"state\":\"minecraft:oak_log\"}},{\"if_true\":{\"type\":\"minecraft:matching_blocks\",\"blocks\":\"minecraft:stone\",\"offset\":[0,-1,0]},\"then\":{\"type\":\"minecraft:random_block\",\"blocks\":[]}}]}",
+        mut pack, resolver,
+    )
+    let air_id = resolver.resolve("minecraft:air")
+    let dirt_id = resolver.resolve("minecraft:dirt")
+    let sand_id = resolver.resolve("minecraft:sand")
+    let test_world = Region3x3.empty(0, 0, .Overworld, BIOME_PLAINS, move resolver)
+    let _ = test_world.set_block(4, 63, 4, air_id)
+    let _ = test_world.set_block(5, 63, 5, stone_id)
+    let _ = test_world.set_block(5, 64, 5, dirt_id)
+    let _ = test_world.set_block(6, 63, 6, sand_id)
+    let rng_rb = xb_rng.WorldgenRandom.new(xb_rng.RandomSource.legacy(1))
+    let s_air = pack.state_arena.get_state_in_region(rb_idx, pack.pred_arena, pack.tags, test_world, mut rng_rb, 4, 64, 4)
+    let s_stone = pack.state_arena.get_state_in_region(rb_idx, pack.pred_arena, pack.tags, test_world, mut rng_rb, 5, 64, 5)
+    let s_sand = pack.state_arena.get_state_in_region(rb_idx, pack.pred_arena, pack.tags, test_world, mut rng_rb, 6, 64, 6)
+    let s_fb_nr = pack.state_arena.get_state(rb_idx, mut rng_rb, 6, 64, 6)
+    sp_test_assert(sp_test_prop(reg, s_air, "axis") == "z", "rule 0 matched air below -> oak_log[axis=z]")
+    sp_test_assert(s_stone == dirt_id, "rule 1 empty RandomBlock must yield live block without falling through")
+    sp_test_assert(sp_test_prop(reg, s_sand, "axis") == "x", "fallback nested rotated -> oak_log[axis=x]")
+    sp_test_assert(sp_test_prop(reg, s_fb_nr, "axis") == "x", "no-region fallback still executes nested rotated")
+
+    // Zero-alloc hot loop across all provider kinds.
+    let hits = sp_hot_probe(pack.state_arena, pack.pred_arena, pack.tags, test_world, test_world.resolver, ri_leaf, rb_idx, h1)
+    sp_test_assert(hits == 256u64, "zero-alloc probe completes")
+}
+
+@budget(max_heap_allocs: 0)
+priv fn sp_hot_probe(
+    a: StateProviderArena,
+    pred_arena: BlockPredicateArena,
+    tags: BlockTagTable,
+    r: Region3x3,
+    resolver: BlockStateResolver,
+    rot_ri_idx: u32,
+    rule_idx: u32,
+    noise_idx: u32,
+) -> u64 {
+    let rng = xb_rng.WorldgenRandom.new(xb_rng.RandomSource.legacy(9))
+    let hits: u64 = 0u64
+    for i in 0u64..256u64 {
+        let px = i.to_i32()
+        let _ = a.get_state(noise_idx, mut rng, px, 64, px)
+        let _ = a.get_state_with_resolver(rot_ri_idx, resolver, mut rng, px, 64, px)
+        let _ = a.get_state_in_region(rule_idx, pred_arena, tags, r, mut rng, 4, 64, 4)
+        hits += 1u64
+    }
+    hits
+}

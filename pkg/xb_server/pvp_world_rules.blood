@@ -1,0 +1,120 @@
+/// Per-world PvP, natural regeneration, keepInventory, death-message, and death
+/// drop/XP helpers extracted from `pvp_bridge.blood` so that grandfathered file
+/// stays non-growing and every call site reads the same canonical world key.
+namespace xb_server
+
+/// Canonical `managed_worlds` key for `dim` (`"world"`, `"the_nether"`, `"the_end"`,
+/// or the managed world's short name), matching `apply_plugin_set_world_gamerule`.
+priv fn pvp_world_key_for_dim(srv: ServerState, dim: xb_survival.SurvivalDim) -> str {
+    let canon = managed_name(srv, dim)
+    if canon.is_empty() { "world" } else { canon }
+}
+
+/// Reads a per-world boolean gamerule override for `dim`, falling back to `fallback`
+/// when unset or invalid. Also honors direct `"natural_regeneration"` map entries.
+priv fn pvp_world_gamerule_bool(
+    srv: ServerState,
+    dim: xb_survival.SurvivalDim,
+    rule: str,
+    fallback: bool,
+) -> bool {
+    let world_key = pvp_world_key_for_dim(srv, dim)
+    if srv.hot_plugins.world_gamerule_override(world_key, rule).is_some() {
+        return srv.hot_plugins.world_gamerule_bool(world_key, rule, fallback)
+    }
+    if rule == "naturalRegeneration" {
+        return srv.hot_plugins.world_gamerule_bool(world_key, "natural_regeneration", fallback)
+    }
+    fallback
+}
+
+priv fn pvp_world_keep_inventory(srv: ServerState, dim: xb_survival.SurvivalDim) -> bool {
+    pvp_world_gamerule_bool(srv, dim, "keepInventory", srv.stage7.gamerules.keep_inventory)
+}
+
+priv fn pvp_world_natural_regen(srv: ServerState, dim: xb_survival.SurvivalDim) -> bool {
+    pvp_world_gamerule_bool(srv, dim, "naturalRegeneration", srv.stage7.gamerules.natural_regeneration)
+}
+
+priv fn pvp_world_show_death_messages(srv: ServerState, dim: xb_survival.SurvivalDim) -> bool {
+    pvp_world_gamerule_bool(srv, dim, "showDeathMessages", srv.stage7.gamerules.show_death_messages)
+}
+
+priv fn pvp_world_pvp_enabled(srv: ServerState, dim: xb_survival.SurvivalDim) -> bool {
+    pvp_world_gamerule_bool(srv, dim, "pvp", srv.stage7.gamerules.pvp)
+}
+
+/// True when PvP is enabled in both the attacker's and target's authoritative worlds.
+priv fn pvp_players_can_fight(
+    srv: ServerState,
+    attacker_conn_raw: u64,
+    target_conn_raw: u64,
+) -> bool {
+    let att_dim = stage10_player_dim(srv.stage10, attacker_conn_raw)
+    let tgt_dim = stage10_player_dim(srv.stage10, target_conn_raw)
+    pvp_world_pvp_enabled(srv, att_dim) && pvp_world_pvp_enabled(srv, tgt_dim)
+}
+
+priv fn pvp_death_xp_reward(
+    keep_inv: bool,
+    gamemode: xb_player.GameMode,
+    xp_level: i32,
+) -> i32 {
+    if keep_inv || gamemode == .Spectator {
+        0
+    } else if xp_level >= 15 {
+        100
+    } else {
+        xp_level * 7
+    }
+}
+
+/// Commit carried inventory and experience once, under the death-world rule.
+/// The menu owns the cursor and input grid until its removal on respawn.
+priv fn pvp_apply_death_drops_and_xp(
+    mut srv: ServerState,
+    mut s: Session,
+    death_dim: u8,
+    keep_inv: bool,
+) needs { xb_net.NetTransport } {
+    let prev_pending_dim = srv.stage8.pending_dim
+    srv.stage8.pending_dim = death_dim
+    if !keep_inv && s.vitals.gamemode != .Spectator {
+        let pending: Vec<xb_menu.ItemStack> = []
+        for i in xb_menu.SLOT_ARMOR_START..s.inventory.slots.len() {
+            if xb_menu.is_empty(s.inventory.slots[i]) { continue }
+            let stack = std.mem.replace(mut s.inventory.slots[i], xb_menu.ItemStack.empty())
+            // Enchanted books materialize their stored list into the same typed
+            // vector as active enchantments. Stored curses have no gameplay effect.
+            if item_name_by_id(srv, stack.item_id) != "minecraft:enchanted_book"
+                && !stack.components.contains("minecraft:stored_enchantments")
+                && xb_menu.level_of(stack, "minecraft:vanishing_curse") > 0 { continue }
+            if srv.hot_plugins.is_empty() {
+                let _ = scatter_item(mut srv, s, move stack)
+            } else {
+                pending.push(move stack)
+            }
+        }
+        let _ = xb_menu.bump_state(mut s.inventory)
+        if !srv.hot_plugins.is_empty() {
+            srv.pending_death_items.insert(s.conn_id.raw, PendingDeathLoot {
+                items: move pending, x: s.x, y: drop_hand_y(s), z: s.z, dim: death_dim,
+            })
+        }
+    }
+    let reward = pvp_death_xp_reward(keep_inv, s.vitals.gamemode, s.xp_level)
+    if !keep_inv && s.vitals.gamemode != .Spectator {
+        s.xp_level = 0
+        s.xp_progress = 0.0f32
+        s.xp_total = 0
+        s.score = 0
+        let _ = send_set_experience(mut srv, s.conn_id, 0.0f32, 0, 0)
+    }
+    srv.stage8.dying_player_xp = reward
+    let eaten = game_event_dispatch_death(mut srv, death_dim, GE_ENTITY_DIE, s.x, s.y, s.z, s.entity_id)
+    srv.stage8.dying_player_xp = 0
+    if !eaten {
+        spawn_xp_orbs(mut srv, s.x, s.y, s.z, reward)
+    }
+    srv.stage8.pending_dim = prev_pending_dim
+}

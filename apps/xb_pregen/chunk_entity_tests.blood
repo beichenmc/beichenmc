@@ -1,0 +1,162 @@
+namespace xb_pregen
+
+priv fn exported_entities(col: xb_world_core.ChunkColumn) -> xb_nbt.NbtList {
+    let tbl = build_fast_nbt_table(.None, [])
+    let scratch = new_fast_encode_scratch(0, 0)
+    let light = empty_chunk_light_layers(col.sections.len())
+    encode_chunk_fast_nbt(col, light, .None, .None, tbl, mut scratch)
+    let decoded = xb_nbt.decode_named(scratch.raw.view_of()) catch {
+        err => {
+            dbg(err)
+            assert false
+            return xb_nbt.NbtList.new()
+        }
+    }
+    let .Some(entities) = decoded.root.get_list("block_entities") else {
+        assert false
+        return xb_nbt.NbtList.new()
+    }
+    entities
+}
+
+test "bonus chest survives a neighbor handoff with the original roll and no stale entity after replacement" {
+    let resolver = xb_worldgen.BlockStateResolver.from_fallback(xb_worldgen.WorldgenBlocks.default_fallback())
+    let r = xb_worldgen.Region3x3.empty(0, 0, .Overworld, 0, move resolver)
+    for x in -16i32..0i32 {
+        for z in -16i32..0i32 {
+            let _ = r.set_block(x, -19, z, r.resolver.blocks.stone)
+        }
+    }
+    let rng = xb_rng.WorldgenRandom.new(xb_rng.RandomSource.xoroshiro(91))
+    let expected = rng
+    for _ in 0..2 {
+        for i in 0i32..15i32 { let _ = expected.next_int_bounded(16 - i) }
+    }
+    let seed = expected.next_long()
+    assert xb_worldgen.place_bonus_chest_feature(mut r, xb_math.BlockPos.new(-1, 0, -1), mut rng)
+    assert rng.next_long() == expected.next_long()
+    let entities = exported_entities(r.chunks[0])
+    assert entities.len() == 1
+    let .Some(tag) = entities.get_compound(0) else { assert false; return }
+    assert tag.get_str("id") == .Some("minecraft:chest")
+    assert tag.get_str("LootTable") == .Some("minecraft:chests/spawn_bonus_chest")
+    assert tag.get_long("LootTableSeed") == .Some(seed)
+    let .Some(x) = tag.get_int("x") else { assert false; return }
+    let .Some(z) = tag.get_int("z") else { assert false; return }
+    assert x >= -16 && x < 0 && z >= -16 && z < 0
+    assert tag.get_int("y") == .Some(-18)
+    assert r.get_block(x, -18, z) == r.resolver.blocks.chest
+    assert exported_entities(r.chunks[4]).is_empty()
+    assert r.set_block(x, -18, z, r.resolver.blocks.stone)
+    assert exported_entities(r.chunks[0]).is_empty()
+}
+
+test "a dungeon spanning the origin exports the configured mob and spawner short fields" {
+    let resolver = xb_worldgen.BlockStateResolver.from_fallback(xb_worldgen.WorldgenBlocks.default_fallback())
+    let r = xb_worldgen.Region3x3.empty(0, 0, .Overworld, 0, move resolver)
+    let pos = xb_math.BlockPos.new(-1, -8, 1)
+    for dx in -4i32..5i32 {
+        for dz in -4i32..5i32 {
+            for dy in -2i32..5i32 {
+                if dx >= 3 && dz == 0 && (dy == 0 || dy == 1) { continue }
+                let _ = r.set_block(pos.x + dx, pos.y + dy, pos.z + dz, r.resolver.blocks.stone)
+            }
+        }
+    }
+    let rng = xb_rng.WorldgenRandom.new(xb_rng.RandomSource.xoroshiro(73))
+    assert xb_worldgen.up_place_monster_room_core(mut r, pos, mut rng)
+    let entities = exported_entities(r.chunks[3])
+    for i in 0..entities.len() {
+        let .Some(tag) = entities.get_compound(i) else { assert false; return }
+        if tag.get_str("id") != .Some("minecraft:mob_spawner") { continue }
+        assert tag.get_int("x") == .Some(pos.x)
+        assert tag.get_int("y") == .Some(pos.y)
+        assert tag.get_int("z") == .Some(pos.z)
+        assert tag.get_short("Delay") == .Some(20)
+        assert tag.get_short("MaxSpawnDelay") == .Some(800)
+        let .Some(data) = tag.get_compound("SpawnData") else { assert false; return }
+        let .Some(entity) = data.get_compound("entity") else { assert false; return }
+        let .Some(mob) = entity.get_str("id") else { assert false; return }
+        assert mob == "minecraft:skeleton" || mob == "minecraft:zombie" || mob == "minecraft:spider"
+        return
+    }
+    assert false
+}
+
+priv fn make_test_mineshaft_start(cx: i32, cz: i32) -> xb_worldgen.StructureStart264 {
+    let bb = xb_worldgen.BoundingBox.new(-128, 0, -128, 128, 16, 128)
+    xb_worldgen.StructureStart264 {
+        structure_id: "minecraft:mineshaft",
+        set_id: "minecraft:mineshafts",
+        structure_type: xb_worldgen.StructureType.Mineshaft,
+        origin_cx: cx,
+        origin_cz: cz,
+        bbox: bb,
+        pieces: [xb_worldgen.StructurePiece.new_procedural(xb_worldgen.StructurePieceKind.MineshaftRoom, bb, xb_worldgen.Rotation.None, 0)],
+        terrain_adaptation: xb_worldgen.TerrainAdaptation.None,
+        liquid_settings: xb_worldgen.LiquidSettings.ApplyWaterlogging,
+    }
+}
+
+test "structure_metadata orders References by x-outer z-inner scan and LongOpenHashSet order" {
+    let rect = xb_worldgen.PregenRect.new(-1, -1, -1, -1)
+    let k0 = xb_worldgen.pack_chunk_pos(-5, 3)
+    let k1 = xb_worldgen.pack_chunk_pos(0, -3)
+    let k2 = xb_worldgen.pack_chunk_pos(5, -3)
+    let expected = ce_long_open_hash_set_order([k0, k1, k2])
+
+    let starts_zx: Vec<xb_worldgen.StructureStart264> = [
+        make_test_mineshaft_start(0, -3),
+        make_test_mineshaft_start(5, -3),
+        make_test_mineshaft_start(-5, 3),
+    ]
+    let starts_rev: Vec<xb_worldgen.StructureStart264> = [
+        make_test_mineshaft_start(5, -3),
+        make_test_mineshaft_start(-5, 3),
+        make_test_mineshaft_start(0, -3),
+    ]
+    let metas_zx = structure_metadata(rect, starts_zx.view_of())
+    let metas_rev = structure_metadata(rect, starts_rev.view_of())
+    let .Some(m_zx) = metas_zx[0] else { assert false; return }
+    let .Some(m_rev) = metas_rev[0] else { assert false; return }
+    assert m_zx.refs_ids.len() == 1u64
+    assert m_zx.refs_ids[0] == "minecraft:mineshaft"
+    assert m_zx.refs_packed[0].len() == 3u64
+    for i in 0u64..3u64 {
+        assert m_zx.refs_packed[0][i] == expected[i]
+        assert m_rev.refs_packed[0][i] == expected[i]
+    }
+
+    let col = xb_world_core.ChunkColumn.empty(xb_math.ChunkPos.new(-1, -1), -64, 1u64, 0u32)
+    let tbl = build_fast_nbt_table(.None, [])
+    let sc = new_fast_encode_scratch(0u64, 0u64)
+    let light = empty_chunk_light_layers(1u64)
+    encode_chunk_fast_nbt(col, light, .Some(m_zx), .None, tbl, mut sc)
+    let decoded = xb_nbt.decode_named(sc.raw.view_of()) catch {
+        err => {
+            dbg(err)
+            assert false
+            return
+        }
+    }
+    let .Some(st) = decoded.root.get_compound("structures") else { assert false; return }
+    let .Some(refs) = st.get_compound("References") else { assert false; return }
+    let .Some(arr) = refs.get_long_array("minecraft:mineshaft") else { assert false; return }
+    assert arr.len() == 3u64
+    for i in 0u64..3u64 {
+        assert arr[i] == expected[i]
+    }
+}
+
+test "structure_metadata keeps null chunk key first matching fastutil LongOpenHashSet" {
+    let rect = xb_worldgen.PregenRect.new(0, 0, 0, 0)
+    let starts: Vec<xb_worldgen.StructureStart264> = [
+        make_test_mineshaft_start(-1, 0),
+        make_test_mineshaft_start(0, 0),
+    ]
+    let metas = structure_metadata(rect, starts.view_of())
+    let .Some(m) = metas[0] else { assert false; return }
+    assert m.refs_packed[0].len() == 2u64
+    assert m.refs_packed[0][0] == 0i64
+    assert m.refs_packed[0][1] == xb_worldgen.pack_chunk_pos(-1, 0)
+}

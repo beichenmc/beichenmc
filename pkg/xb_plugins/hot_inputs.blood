@@ -1,0 +1,1443 @@
+/// Generic host-input flag helpers for Tier-B hot-reload plugins.
+///
+/// Supplies:
+/// - `host.dedicated`: set `true` only when a single game profile plugin is
+///   active (alongside any number of support or commands-only plugins) and the
+///   host is not configured as shared. Commands-only plugins never mark a server
+///   as dedicated.
+/// - `host.permission.<node>`: published strictly from real host grants,
+///   capability-gated permission snapshots, and active RBAC plugin state, and
+///   cleared after each dispatch so grants never leak across actors or persist
+///   as stale plugin state.
+namespace xb_plugins
+
+priv const MAX_PERM_ACTOR_CACHE: u64 = 512u64
+priv const MAX_PERM_NODE_LEN: u64 = 256u64
+
+priv fn hi_ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b >= 65u8 && b <= 90u8 {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.into_str_lossy()
+}
+
+priv fn hi_is_hex(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8)
+        || (b >= 97u8 && b <= 102u8)
+        || (b >= 65u8 && b <= 70u8)
+}
+
+/// Returns a 32-char lowercase hex UUID without dashes, or `""` if not a valid UUID.
+pub fn hi_norm_uuid_compact(raw: str) -> str {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return ""
+    }
+    let out = std.bytes.Bytes.with_capacity(32u64)
+    for i in 0u64..trimmed.len() {
+        let b = trimmed.byte(i)
+        if b == 45u8 {
+            continue
+        }
+        if !hi_is_hex(b) {
+            return ""
+        }
+        if b >= 65u8 && b <= 90u8 {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    if out.len() != 32u64 {
+        return ""
+    }
+    out.into_str_lossy()
+}
+
+priv fn hi_norm_uuid_dashed(raw: str) -> str {
+    let compact = hi_norm_uuid_compact(raw)
+    if compact.len() == 32u64 {
+        return xb_api.own_str("${compact[0u64..8u64]}-${compact[8u64..12u64]}-${compact[12u64..16u64]}-${compact[16u64..20u64]}-${compact[20u64..32u64]}")
+    }
+    hi_ascii_lower(raw.trim())
+}
+
+priv fn hi_norm_perm_node(raw: str) -> Option<str> {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() || trimmed.len() > MAX_PERM_NODE_LEN {
+        return .None
+    }
+    for i in 0u64..trimmed.len() {
+        let b = trimmed.byte(i)
+        if b <= 32u8 || b == 127u8 {
+            return .None
+        }
+    }
+    .Some(hi_ascii_lower(trimmed))
+}
+
+priv fn hi_norm_field_strip_pipe(raw: str) -> str {
+    let trimmed = raw.trim()
+    let b = std.bytes.Bytes.with_capacity(trimmed.len())
+    for i in 0u64..trimmed.len() {
+        let ch = trimmed.byte(i)
+        if ch != 124u8 {
+            let out = if ch >= 65u8 && ch <= 90u8 { ch + 32u8 } else { ch }
+            b.push_byte(out)
+        }
+    }
+    b.into_str_lossy()
+}
+
+@overflow(wrap)
+priv fn hi_fnv1a(s: str) -> u64 {
+    let h: u64 = 0xCBF29CE484222325u64
+    let n = s.len()
+    for i in 0u64..n {
+        h = (h ^ s.byte(i).to_u64()) * 0x00000100000001B3u64
+    }
+    h
+}
+
+@overflow(wrap)
+priv fn hi_mix_u64(acc: u64, v: u64) -> u64 {
+    (acc ^ v) * 0x00000100000001B3u64
+}
+
+/// Deterministic order-independent fingerprint matching Rust `PermSnapshot::fingerprint`.
+@overflow(wrap)
+pub fn perm_map_fingerprint(nodes: Map<str, bool>) -> u64 {
+    let xor_acc: u64 = 0u64
+    let sum_acc: u64 = 0u64
+    let keys = nodes.keys_view()
+    for i in 0u64..keys.len() {
+        let k = keys[i]
+        if nodes.lookup(k) is .Some(v) {
+            let eh = hi_mix_u64(hi_fnv1a(k), if v { 1u64 } else { 0u64 })
+            xor_acc = xor_acc ^ eh
+            sum_acc = sum_acc + eh
+        }
+    }
+    let h: u64 = 0xCBF29CE484222325u64
+    h = hi_mix_u64(h, nodes.len())
+    h = hi_mix_u64(h, xor_acc)
+    hi_mix_u64(h, sum_acc)
+}
+
+/// Exact node, then `a.b.*` -> `a.*` -> `*` / `'*'` (matches Rust `PermSnapshot::has`).
+pub fn lookup_wildcard_perm(nodes: Map<str, bool>, node: str) -> Option<bool> {
+    if nodes.is_empty() {
+        return .None
+    }
+    let target = hi_ascii_lower(node.trim())
+    if target.is_empty() {
+        return .None
+    }
+    if nodes.lookup(target) is .Some(v) {
+        return .Some(v)
+    }
+    let pos = target.len()
+    while pos > 0u64 {
+        let idx = pos - 1u64
+        if target.byte(idx) == 46u8 {
+            if idx > 0u64 {
+                let pat = "${target[0u64..idx]}.*"
+                if nodes.lookup(pat) is .Some(wv) {
+                    return .Some(wv)
+                }
+            }
+        }
+        pos = idx
+    }
+    if nodes.lookup("*") is .Some(g) {
+        return .Some(g)
+    }
+    nodes.lookup("'*'")
+}
+
+priv fn min_future_expiry(cur: u64, candidate: u64, now_tick: u64) -> u64 {
+    if candidate == 0u64 || (now_tick > 0u64 && candidate <= now_tick) {
+        return cur
+    }
+    if cur == 0u64 || candidate < cur {
+        candidate
+    } else {
+        cur
+    }
+}
+
+priv fn is_rbac_node_active(n: RbacPermNode, now_tick: u64) -> bool {
+    n.expiry_tick == 0u64 || now_tick == 0u64 || now_tick < n.expiry_tick
+}
+
+priv fn rbac_context_matches(node_ctx: str, query_ctx: str) -> bool {
+    let nc = hi_norm_perm_context(node_ctx)
+    if nc.is_empty() {
+        return true
+    }
+    nc == hi_norm_perm_context(query_ctx)
+}
+
+/// Invalidates cached per-actor resolved permissions after any grant/role/schema change.
+pub fn HotPluginManager.bump_perm_epoch(mut mgr: HotPluginManager) {
+    mgr.perm_epoch += 1u64
+    mgr.perm_actor_cache.clear()
+}
+
+/// Clears runtime permission/schema caches (safe on shutdown).
+pub fn HotPluginManager.clear_perm_caches(mut mgr: HotPluginManager) {
+    mgr.perm_actor_cache.clear()
+    mgr.viewer_perm_fps.clear()
+    mgr.schema_game_cache.clear()
+    mgr.perm_next_expiry_tick = 0u64
+    mgr.rbac_was_present = false
+    mgr.rbac_last_fp = 0u64
+    mgr.perm_epoch += 1u64
+}
+
+/// Grants or revokes a plugin's host capability to publish permission snapshots.
+pub fn HotPluginManager.set_perm_snapshot_writer(
+    mut mgr: HotPluginManager,
+    plugin_name: str,
+    allowed: bool,
+) {
+    let trimmed = plugin_name.trim()
+    if trimmed.is_empty() {
+        return
+    }
+    if allowed {
+        let _ = mgr.perm_snapshot_writers.insert(xb_api.own_str(trimmed))
+        let _ = mgr.perm_writer_warned.remove(trimmed)
+    } else {
+        let _ = mgr.perm_snapshot_writers.remove(trimmed)
+        if mgr.perm_snapshot_writers.is_empty() && !mgr.player_perm_snapshots.is_empty() {
+            mgr.player_perm_snapshots.clear()
+            mgr.bump_perm_epoch()
+        }
+    }
+}
+
+/// Returns true when `plugin_name` holds the host `allow-permission-snapshots` capability.
+pub fn HotPluginManager.can_publish_perm_snapshots(
+    mgr: HotPluginManager,
+    plugin_name: str,
+) -> bool {
+    mgr.perm_snapshot_writers.contains(plugin_name.trim())
+}
+
+/// Updates the host list of declared permission nodes used for wildcard expansion
+/// into `host.permission.<node>`. Bumps `perm_epoch` only when the list changes.
+pub fn HotPluginManager.set_declared_perm_nodes(mut mgr: HotPluginManager, nodes: [str]) {
+    let clean: Vec<str> = Vec.with_capacity(nodes.len())
+    let seen: Set<str> = Set.new()
+    for i in 0u64..nodes.len() {
+        if hi_norm_perm_node(nodes[i]) is .Some(n) {
+            if seen.insert(n.clone()) {
+                clean.push(move n)
+            }
+        }
+    }
+    clean.sort()
+    let same = clean.len() == mgr.declared_perm_nodes.len()
+    if same {
+        for i in 0u64..clean.len() {
+            if clean[i] != mgr.declared_perm_nodes[i] {
+                same = false
+                break
+            }
+        }
+    }
+    if !same {
+        mgr.declared_perm_nodes = move clean
+        mgr.bump_perm_epoch()
+    }
+}
+
+/// Configures an explicit generic boot option naming the dedicated plugin.
+/// Even when set, `host.dedicated` stays `false` if the target is not a game
+/// profile plugin or if any other loaded plugin is also a game profile.
+pub fn HotPluginManager.set_dedicated_plugin(mut mgr: HotPluginManager, plugin_name: str) {
+    let trimmed = plugin_name.trim()
+    mgr.dedicated_plugin = if trimmed.is_empty() {
+        ""
+    } else {
+        xb_api.own_str(trimmed)
+    }
+    if !mgr.entries.is_empty() {
+        mgr.refresh_dedicated_flags()
+    }
+}
+
+/// Optional explicit boot override. `.Some(false)` forces `host.dedicated = false`
+/// for all plugins (shared/multi-mode host); `.None` uses sole-game-profile detection.
+pub fn HotPluginManager.set_dedicated_override(
+    mut mgr: HotPluginManager,
+    override_opt: Option<bool>,
+) {
+    mgr.dedicated_override = override_opt
+    if !mgr.entries.is_empty() {
+        mgr.refresh_dedicated_flags()
+    }
+}
+
+/// Explicitly registers `plugin_name` as a game profile plugin for `host.dedicated`.
+pub fn HotPluginManager.register_game_plugin(mut mgr: HotPluginManager, plugin_name: str) {
+    let trimmed = plugin_name.trim()
+    if trimmed.is_empty() {
+        return
+    }
+    let _ = mgr.support_plugins.remove(trimmed)
+    let _ = mgr.game_plugins.insert(xb_api.own_str(trimmed))
+    if !mgr.entries.is_empty() {
+        mgr.refresh_dedicated_flags()
+    }
+}
+
+/// Explicitly registers `plugin_name` as a support plugin (never marks the server dedicated).
+pub fn HotPluginManager.register_support_plugin(mut mgr: HotPluginManager, plugin_name: str) {
+    let trimmed = plugin_name.trim()
+    if trimmed.is_empty() {
+        return
+    }
+    let _ = mgr.game_plugins.remove(trimmed)
+    let _ = mgr.support_plugins.insert(xb_api.own_str(trimmed))
+    if !mgr.entries.is_empty() {
+        mgr.refresh_dedicated_flags()
+    }
+}
+
+/// Clears any explicit game/support role assignment for `plugin_name`.
+pub fn HotPluginManager.clear_plugin_role(mut mgr: HotPluginManager, plugin_name: str) {
+    let trimmed = plugin_name.trim()
+    if trimmed.is_empty() {
+        return
+    }
+    let _ = mgr.game_plugins.remove(trimmed)
+    let _ = mgr.support_plugins.remove(trimmed)
+    if !mgr.entries.is_empty() {
+        mgr.refresh_dedicated_flags()
+    }
+}
+
+/// Records a real host permission grant for `subject` (player name, UUID, or `"*"`).
+pub fn HotPluginManager.set_permission_grant(
+    mut mgr: HotPluginManager,
+    subject: str,
+    node: str,
+    allowed: bool,
+) {
+    let subj = subject.trim()
+    if subj.is_empty() {
+        return
+    }
+    let .Some(norm_node) = hi_norm_perm_node(node) else {
+        return
+    }
+    let bucket: Map<str, bool> = match mgr.permission_grants.remove(subj) {
+        .Some(m) => move m,
+        .None => Map.new(),
+    }
+    let prev = bucket.lookup(norm_node)
+    bucket.insert(move norm_node, allowed)
+    mgr.permission_grants.insert(xb_api.own_str(subj), move bucket)
+    if prev != .Some(allowed) {
+        mgr.bump_perm_epoch()
+    }
+}
+
+/// Removes a single host permission grant for `subject`.
+pub fn HotPluginManager.remove_permission_grant(
+    mut mgr: HotPluginManager,
+    subject: str,
+    node: str,
+) {
+    let subj = subject.trim()
+    if subj.is_empty() {
+        return
+    }
+    let .Some(norm_node) = hi_norm_perm_node(node) else {
+        return
+    }
+    if mgr.permission_grants.remove(subj) is .Some(bucket) {
+        let removed = bucket.remove(norm_node).is_some()
+        if !bucket.is_empty() {
+            mgr.permission_grants.insert(xb_api.own_str(subj), move bucket)
+        }
+        if removed {
+            mgr.bump_perm_epoch()
+        }
+    }
+}
+
+/// Removes all host permission grants for `subject`.
+pub fn HotPluginManager.clear_permission_grants(mut mgr: HotPluginManager, subject: str) {
+    let subj = subject.trim()
+    if subj.is_empty() {
+        return
+    }
+    if mgr.permission_grants.remove(subj).is_some() {
+        mgr.bump_perm_epoch()
+    }
+}
+
+/// Replaces the full host permission grant map for `subject`.
+/// Passing an empty map removes `subject` so no fabricated grants remain.
+pub fn HotPluginManager.replace_subject_permissions(
+    mut mgr: HotPluginManager,
+    subject: str,
+    move grants: Map<str, bool>,
+) {
+    let subj = subject.trim()
+    if subj.is_empty() {
+        return
+    }
+    if grants.is_empty() {
+        if mgr.permission_grants.remove(subj).is_some() {
+            mgr.bump_perm_epoch()
+        }
+        return
+    }
+    let owned: Map<str, bool> = Map.new()
+    let keys = grants.keys_view()
+    for i in 0u64..keys.len() {
+        let raw_node = keys[i]
+        if hi_norm_perm_node(raw_node) is .Some(norm_node) {
+            if grants.lookup(raw_node) is .Some(allowed) {
+                owned.insert(move norm_node, allowed)
+            }
+        }
+    }
+    if owned.is_empty() {
+        let _ = mgr.permission_grants.remove(subj)
+    } else {
+        mgr.permission_grants.insert(xb_api.own_str(subj), move owned)
+    }
+    mgr.bump_perm_epoch()
+}
+
+/// Looks up a host permission grant using canonical UUID -> name -> `"*"` precedence
+/// and exact -> `a.b.*` -> `a.*` -> `*` / `'*'` wildcard resolution.
+pub fn HotPluginManager.lookup_permission_grant(
+    mgr: HotPluginManager,
+    actor_name: str,
+    actor_uuid: str,
+    node: str,
+) -> Option<bool> {
+    if mgr.permission_grants.is_empty() {
+        return .None
+    }
+    let .Some(norm_node) = hi_norm_perm_node(node) else {
+        return .None
+    }
+    let uuid_raw = actor_uuid.trim()
+    let uuid_dashed = hi_norm_uuid_dashed(uuid_raw)
+    let uuid_compact = hi_norm_uuid_compact(uuid_raw)
+    if !uuid_raw.is_empty() {
+        if mgr.permission_grants.get_view(uuid_raw) is .Some(b) {
+            if lookup_wildcard_perm(b, norm_node) is .Some(v) {
+                return .Some(v)
+            }
+        }
+    }
+    if !uuid_dashed.is_empty() && uuid_dashed != uuid_raw {
+        if mgr.permission_grants.get_view(uuid_dashed) is .Some(b) {
+            if lookup_wildcard_perm(b, norm_node) is .Some(v) {
+                return .Some(v)
+            }
+        }
+    }
+    if !uuid_compact.is_empty() && uuid_compact != uuid_raw && uuid_compact != uuid_dashed {
+        if mgr.permission_grants.get_view(uuid_compact) is .Some(b) {
+            if lookup_wildcard_perm(b, norm_node) is .Some(v) {
+                return .Some(v)
+            }
+        }
+    }
+    let name_raw = actor_name.trim()
+    let name_lower = hi_ascii_lower(name_raw)
+    if !name_raw.is_empty() {
+        if mgr.permission_grants.get_view(name_raw) is .Some(b) {
+            if lookup_wildcard_perm(b, norm_node) is .Some(v) {
+                return .Some(v)
+            }
+        }
+    }
+    if !name_lower.is_empty() && name_lower != name_raw {
+        if mgr.permission_grants.get_view(name_lower) is .Some(b) {
+            if lookup_wildcard_perm(b, norm_node) is .Some(v) {
+                return .Some(v)
+            }
+        }
+    }
+    if mgr.permission_grants.get_view("*") is .Some(b) {
+        return lookup_wildcard_perm(b, norm_node)
+    }
+    .None
+}
+
+/// Looks up the storage key of a capability-gated published snapshot for `(actor_name, actor_uuid)`.
+pub fn HotPluginManager.find_player_snapshot_key(
+    mgr: HotPluginManager,
+    actor_name: str,
+    actor_uuid: str,
+) -> Option<str> {
+    if mgr.player_perm_snapshots.is_empty() {
+        return .None
+    }
+    let compact = hi_norm_uuid_compact(actor_uuid)
+    if !compact.is_empty() && mgr.player_perm_snapshots.contains(compact) {
+        return .Some(move compact)
+    }
+    let dashed = hi_norm_uuid_dashed(actor_uuid)
+    if !dashed.is_empty() && dashed != compact && mgr.player_perm_snapshots.contains(dashed) {
+        return .Some(move dashed)
+    }
+    let uuid_raw = hi_ascii_lower(actor_uuid.trim())
+    if !uuid_raw.is_empty() && uuid_raw != compact && uuid_raw != dashed && mgr.player_perm_snapshots.contains(uuid_raw) {
+        return .Some(move uuid_raw)
+    }
+    let name_key = hi_ascii_lower(actor_name.trim())
+    if !name_key.is_empty() && mgr.player_perm_snapshots.contains(name_key) {
+        return .Some(move name_key)
+    }
+    .None
+}
+
+/// Checks a published snapshot for `node` using wildcard semantics.
+pub fn HotPluginManager.lookup_player_snapshot(
+    mgr: HotPluginManager,
+    actor_name: str,
+    actor_uuid: str,
+    node: str,
+) -> Option<bool> {
+    let .Some(skey) = mgr.find_player_snapshot_key(actor_name, actor_uuid) else {
+        return .None
+    }
+    let .Some(snap) = mgr.player_perm_snapshots.get_view(skey) else {
+        return .None
+    }
+    lookup_wildcard_perm(snap.nodes, node)
+}
+
+priv fn json_nonempty_collection(doc: view std.json.Value, key: str) -> bool {
+    let .Some(v) = doc.get_view(key) else {
+        return false
+    }
+    match v {
+        .Object { keys, .. } => keys.len() > 0u64,
+        .List { items } => items.len() > 0u64,
+        _ => false,
+    }
+}
+
+priv fn json_bool_field(doc: view std.json.Value, key: str) -> Option<bool> {
+    let .Some(v) = doc.get_view(key) else {
+        return .None
+    }
+    match v {
+        .Bool { value } => .Some(value),
+        _ => .None,
+    }
+}
+
+priv fn json_role_is_game(role_raw: str) -> Option<bool> {
+    let r = hi_ascii_lower(role_raw.trim())
+    if r == "game" || r == "gamemode" || r == "mode" || r == "minigame" {
+        return .Some(true)
+    }
+    if r == "support"
+        || r == "utility"
+        || r == "commands"
+        || r == "commands-only"
+        || r == "command"
+        || r == "library"
+        || r == "addon"
+        || r == "perms"
+        || r == "permissions"
+        || r == "chat"
+        || r == "moderation"
+    {
+        return .Some(false)
+    }
+    .None
+}
+
+/// Classifies a plugin's JSON command schema as a game profile vs commands-only/support.
+/// Commands-only schemas (missing a non-empty `permissions` + `command-permissions` pair
+/// and lacking an explicit game role marker) return `false`.
+priv fn schema_json_is_game_profile(schema_json: str) -> bool {
+    let trimmed = schema_json.trim()
+    if trimmed.is_empty() {
+        return false
+    }
+    let doc_opt: Option<std.json.Value> = try {
+        .Some(std.json.Value.parse(trimmed)?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    let .Some(doc) = doc_opt else {
+        return false
+    }
+    if !doc.is_object() {
+        return false
+    }
+    if json_bool_field(doc, "dedicated") is .Some(b) {
+        return b
+    }
+    if json_bool_field(doc, "game") is .Some(b) {
+        return b
+    }
+    for key in ["role", "profile", "kind"] {
+        if doc.get_view(key) is .Some(rv) {
+            if rv.as_str() is .Some(rs) {
+                if json_role_is_game(rs) is .Some(b) {
+                    return b
+                }
+            }
+        }
+    }
+    let has_cmds = json_nonempty_collection(doc, "commands") || json_nonempty_collection(doc, "command")
+    if !has_cmds {
+        return false
+    }
+    let has_perms = json_nonempty_collection(doc, "permissions")
+    let has_cmd_perms = json_nonempty_collection(doc, "command-permissions")
+        || json_nonempty_collection(doc, "command_permissions")
+    has_perms && has_cmd_perms
+}
+
+priv fn entry_has_declared_schema(ctx_handle: u64) -> bool {
+    if ctx_handle == 0u64 {
+        return false
+    }
+    std.hot.with_box<xb_api.HotPluginContext, bool>(ctx_handle) { ctx =>
+        match ctx.kv.get_view(xb_api.COMMAND_SCHEMA_KV_KEY) {
+            .Some(raw) => schema_json_is_game_profile(raw),
+            .None => false,
+        }
+    }
+}
+
+priv fn entry_is_game_profile(mut mgr: HotPluginManager, idx: u64) -> bool {
+    let name = xb_api.own_str(mgr.entries[idx].name)
+    if mgr.support_plugins.contains(name) {
+        return false
+    }
+    if mgr.game_plugins.contains(name) {
+        return true
+    }
+    let ctx_handle = mgr.entries[idx].ctx_handle
+    if ctx_handle == 0u64 {
+        let _ = mgr.schema_game_cache.remove(name)
+        return false
+    }
+    let (present, len, hash) = std.hot.with_box<xb_api.HotPluginContext, (bool, u64, u64)>(ctx_handle) { ctx =>
+        match ctx.kv.get_view(xb_api.COMMAND_SCHEMA_KV_KEY) {
+            .Some(raw) => {
+                if raw.is_empty() {
+                    (false, 0u64, 0u64)
+                } else {
+                    (true, raw.len(), hi_fnv1a(raw))
+                }
+            },
+            .None => (false, 0u64, 0u64),
+        }
+    }
+    if !present {
+        let _ = mgr.schema_game_cache.remove(name)
+        return false
+    }
+    if mgr.schema_game_cache.lookup(name) is .Some(cached) {
+        let (c_len, c_hash, c_is_game) = cached
+        if c_len == len && c_hash == hash {
+            return c_is_game
+        }
+    }
+    let is_game = entry_has_declared_schema(ctx_handle)
+    mgr.schema_game_cache.insert(name, (len, hash, is_game))
+    is_game
+}
+
+priv fn refresh_entry_declared_game(mut mgr: HotPluginManager, idx: u64) {
+    mgr.entries[idx].declared_game = entry_is_game_profile(mut mgr, idx)
+}
+
+priv fn count_declared_games(mgr: HotPluginManager) -> u64 {
+    let count: u64 = 0u64
+    for i in 0u64..mgr.entries.len() {
+        if mgr.entries[i].declared_game {
+            count += 1u64
+        }
+    }
+    count
+}
+
+priv fn refresh_all_declared_games(mut mgr: HotPluginManager) -> u64 {
+    let count: u64 = 0u64
+    for i in 0u64..mgr.entries.len() {
+        let is_game = entry_is_game_profile(mut mgr, i)
+        mgr.entries[i].declared_game = is_game
+        if is_game {
+            count += 1u64
+        }
+    }
+    count
+}
+
+priv fn compute_dedicated_flag(mgr: HotPluginManager, idx: u64, declared_count: u64) -> bool {
+    if mgr.dedicated_override is .Some(forced) && !forced {
+        return false
+    }
+    if !mgr.entries[idx].declared_game {
+        return false
+    }
+    if !mgr.dedicated_plugin.is_empty() {
+        let is_target = mgr.entries[idx].name == mgr.dedicated_plugin
+        let other_declared = if declared_count > 0u64 {
+            declared_count - 1u64
+        } else {
+            0u64
+        }
+        return is_target && other_declared == 0u64
+    }
+    declared_count == 1u64
+}
+
+/// Refreshes `declared_game` classification and immediately writes `host.dedicated`
+/// onto every loaded plugin context.
+pub fn HotPluginManager.refresh_dedicated_flags(mut mgr: HotPluginManager) {
+    let declared_count = refresh_all_declared_games(mut mgr)
+    for i in 0u64..mgr.entries.len() {
+        apply_dedicated_flag_for_entry(mut mgr, i, declared_count)
+    }
+}
+
+/// Returns whether `name` currently qualifies as the sole game profile plugin.
+pub fn HotPluginManager.is_plugin_dedicated(mgr: HotPluginManager, name: str) -> bool {
+    let .Some(idx) = find_plugin_index(mgr, name) else {
+        return false
+    }
+    let declared_count = count_declared_games(mgr)
+    compute_dedicated_flag(mgr, idx, declared_count)
+}
+
+priv fn apply_initial_dedicated_false(ctx_handle: u64) {
+    std.hot.with_box_mut<xb_api.HotPluginContext, ()>(ctx_handle) { mut ctx =>
+        ctx.flags.insert(xb_api.own_str(xb_api.HOST_FLAG_DEDICATED), false)
+    }
+}
+
+priv fn apply_dedicated_flag_for_entry(
+    mut mgr: HotPluginManager,
+    idx: u64,
+    declared_count: u64,
+) {
+    let is_dedicated = compute_dedicated_flag(mgr, idx, declared_count)
+    let ctx_handle = mgr.entries[idx].ctx_handle
+    std.hot.with_box_mut<xb_api.HotPluginContext, ()>(ctx_handle) { mut ctx =>
+        ctx.flags.insert(xb_api.own_str(xb_api.HOST_FLAG_DEDICATED), is_dedicated)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Active RBAC plugin context reader (exact `xb_perms` KV/list layout)
+// ---------------------------------------------------------------------------
+
+priv fn ctx_is_rbac_store(ctx: xb_api.HotPluginContext) -> bool {
+    if ctx.flags.lookup("seeded") is .Some(done) && done {
+        return ctx.lists.contains("groups") && ctx.lists.contains("users")
+    }
+    false
+}
+
+priv fn decode_rbac_node(raw: str) -> Option<RbacPermNode> {
+    let p1 = raw.find("|") catch { NotFound { .. } => { return .None } }
+    let p2 = raw.find_from("|", p1 + 1u64) catch { NotFound { .. } => { return .None } }
+    let p3 = raw.find_from("|", p2 + 1u64) catch { NotFound { .. } => { return .None } }
+    let val_s = raw[0u64..p1]
+    let exp_s = raw[(p1 + 1u64)..p2]
+    let ctx_s = raw[(p2 + 1u64)..p3]
+    let node_s = raw[(p3 + 1u64)..raw.len()]
+    if val_s != "1" && val_s != "0" && val_s != "true" && val_s != "false" {
+        return .None
+    }
+    let .Some(norm_node) = hi_norm_perm_node(node_s) else {
+        return .None
+    }
+    let expiry = std.num.parse_u64(exp_s) catch {
+        Malformed { .. } => 0u64,
+        std.Overflow { .. } => 0u64,
+    }
+    .Some(RbacPermNode {
+        node: norm_node,
+        value: val_s == "1" || val_s == "true",
+        context: hi_norm_field_strip_pipe(ctx_s),
+        expiry_tick: expiry,
+    })
+}
+
+priv fn read_ctx_str_list(ctx: xb_api.HotPluginContext, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if ctx.lists.get_view(key) is .Some(items) {
+        for i in 0u64..items.len() {
+            let v = hi_ascii_lower(items[i].trim())
+            if !v.is_empty() {
+                out.push(move v)
+            }
+        }
+    }
+    out
+}
+
+priv fn read_ctx_rbac_nodes(ctx: xb_api.HotPluginContext, key: str) -> Vec<RbacPermNode> {
+    let out: Vec<RbacPermNode> = []
+    if ctx.lists.get_view(key) is .Some(items) {
+        for i in 0u64..items.len() {
+            if decode_rbac_node(items[i]) is .Some(n) {
+                out.push(move n)
+            }
+        }
+    }
+    out
+}
+
+@overflow(wrap)
+priv fn mix_rbac_str_list(acc: u64, ctx: xb_api.HotPluginContext, key: str) -> u64 {
+    let h = hi_mix_u64(acc, hi_fnv1a(key))
+    if ctx.lists.get_view(key) is .Some(items) {
+        h = hi_mix_u64(h, items.len())
+        for i in 0u64..items.len() {
+            h = hi_mix_u64(h, hi_fnv1a(items[i]))
+        }
+    } else {
+        h = hi_mix_u64(h, 0u64)
+    }
+    h
+}
+
+@overflow(wrap)
+priv fn compute_ctx_rbac_fingerprint(name: str, rev: u64, ctx: xb_api.HotPluginContext) -> u64 {
+    let h: u64 = 0xCBF29CE484222325u64
+    h = hi_mix_u64(h, hi_fnv1a(name))
+    h = hi_mix_u64(h, rev)
+    h = mix_rbac_str_list(h, ctx, "groups")
+    if ctx.lists.get_view("groups") is .Some(gs) {
+        for i in 0u64..gs.len() {
+            let g = hi_ascii_lower(gs[i].trim())
+            h = hi_mix_u64(h, hi_fnv1a(g))
+            if ctx.kv.get_view("g:$g:weight") is .Some(w) {
+                h = hi_mix_u64(h, hi_fnv1a(w))
+            }
+            h = mix_rbac_str_list(h, ctx, "g:$g:parents")
+            h = mix_rbac_str_list(h, ctx, "g:$g:nodes")
+        }
+    }
+    h = mix_rbac_str_list(h, ctx, "users")
+    if ctx.lists.get_view("users") is .Some(us) {
+        for i in 0u64..us.len() {
+            let u = hi_ascii_lower(us[i].trim())
+            h = hi_mix_u64(h, hi_fnv1a(u))
+            if ctx.kv.get_view("u:$u:primary") is .Some(p) {
+                h = hi_mix_u64(h, hi_fnv1a(p))
+            }
+            h = mix_rbac_str_list(h, ctx, "u:$u:parents")
+            h = mix_rbac_str_list(h, ctx, "u:$u:nodes")
+        }
+    }
+    let kv_keys = ctx.kv.keys_view()
+    let alias_xor: u64 = 0u64
+    let alias_sum: u64 = 0u64
+    let alias_cnt: u64 = 0u64
+    for i in 0u64..kv_keys.len() {
+        let k = kv_keys[i]
+        if k.starts_with("u_uuid:") {
+            alias_cnt += 1u64
+            let v = ctx.kv.lookup(k) ?? ""
+            let eh = hi_mix_u64(hi_fnv1a(k), hi_fnv1a(v))
+            alias_xor = alias_xor ^ eh
+            alias_sum = alias_sum + eh
+        }
+    }
+    h = hi_mix_u64(h, alias_cnt)
+    h = hi_mix_u64(h, alias_xor)
+    hi_mix_u64(h, alias_sum)
+}
+
+/// Lightweight fingerprint of the first active (non-quarantined) RBAC plugin store.
+/// Returns `(false, 0)` when no RBAC plugin is active.
+pub fn HotPluginManager.rbac_state_fingerprint(mgr: HotPluginManager) -> (bool, u64) {
+    for i in 0u64..mgr.entries.len() {
+        if mgr.entries[i].quarantined {
+            continue
+        }
+        let ctx_handle = mgr.entries[i].ctx_handle
+        if ctx_handle == 0u64 {
+            continue
+        }
+        let name = mgr.entries[i].name
+        let rev = mgr.entries[i].revision
+        let res = std.hot.with_box<xb_api.HotPluginContext, (bool, u64)>(ctx_handle) { ctx =>
+            if !ctx_is_rbac_store(ctx) {
+                (false, 0u64)
+            } else {
+                (true, compute_ctx_rbac_fingerprint(name, rev, ctx))
+            }
+        }
+        if res.0 {
+            return res
+        }
+    }
+    (false, 0u64)
+}
+
+/// Extracts an owned O(G + P) snapshot of the first active (non-quarantined) RBAC plugin.
+pub fn HotPluginManager.extract_rbac_snapshot(mgr: HotPluginManager) -> Option<RbacSnapshot> {
+    for i in 0u64..mgr.entries.len() {
+        if mgr.entries[i].quarantined {
+            continue
+        }
+        let ctx_handle = mgr.entries[i].ctx_handle
+        if ctx_handle == 0u64 {
+            continue
+        }
+        let pname = xb_api.own_str(mgr.entries[i].name)
+        let rev = mgr.entries[i].revision
+        let snap_opt = std.hot.with_box<xb_api.HotPluginContext, Option<RbacSnapshot>>(ctx_handle) { ctx =>
+            if !ctx_is_rbac_store(ctx) {
+                .None
+            } else {
+                let fp = compute_ctx_rbac_fingerprint(pname, rev, ctx)
+                let groups: Map<str, RbacGroup> = Map.new()
+                let gnames = read_ctx_str_list(ctx, "groups")
+                for gi in 0u64..gnames.len() {
+                    let g = gnames[gi]
+                    let weight: i32 = match ctx.kv.get_view("g:$g:weight") {
+                        .Some(raw) => {
+                            let parsed = std.num.parse_i64(raw) catch {
+                                Malformed { .. } => 0i64,
+                                std.Overflow { .. } => 0i64,
+                            }
+                            parsed.to_i32()
+                        },
+                        .None => 0i32,
+                    }
+                    let parents = read_ctx_str_list(ctx, "g:$g:parents")
+                    let nodes = read_ctx_rbac_nodes(ctx, "g:$g:nodes")
+                    groups.insert(xb_api.own_str(g), RbacGroup {
+                        name: xb_api.own_str(g),
+                        weight,
+                        parents: move parents,
+                        nodes: move nodes,
+                    })
+                }
+
+                let users_nodes: Map<str, Vec<RbacPermNode>> = Map.new()
+                let users_parents: Map<str, Vec<str>> = Map.new()
+                let users_primary: Map<str, str> = Map.new()
+                let unames = read_ctx_str_list(ctx, "users")
+                for ui in 0u64..unames.len() {
+                    let u = unames[ui]
+                    let un = read_ctx_rbac_nodes(ctx, "u:$u:nodes")
+                    if !un.is_empty() {
+                        users_nodes.insert(xb_api.own_str(u), move un)
+                    }
+                    let up = read_ctx_str_list(ctx, "u:$u:parents")
+                    if !up.is_empty() {
+                        users_parents.insert(xb_api.own_str(u), move up)
+                    }
+                    if ctx.kv.get_view("u:$u:primary") is .Some(prim) {
+                        let p = hi_ascii_lower(prim.trim())
+                        if !p.is_empty() {
+                            users_primary.insert(xb_api.own_str(u), move p)
+                        }
+                    }
+                }
+
+                let uuid_aliases: Map<str, str> = Map.new()
+                let kv_keys = ctx.kv.keys_view()
+                for ki in 0u64..kv_keys.len() {
+                    let k = kv_keys[ki]
+                    if k.starts_with("u_uuid:") {
+                        let id_part = hi_ascii_lower(k[7u64..k.len()].trim())
+                        if !id_part.is_empty() {
+                            if ctx.kv.get_view(k) is .Some(alias) {
+                                let a = hi_ascii_lower(alias.trim())
+                                if !a.is_empty() {
+                                    uuid_aliases.insert(id_part, move a)
+                                }
+                            }
+                        }
+                    }
+                }
+
+                .Some(RbacSnapshot {
+                    plugin_name: xb_api.own_str(pname),
+                    groups: move groups,
+                    users_nodes: move users_nodes,
+                    users_parents: move users_parents,
+                    users_primary: move users_primary,
+                    uuid_aliases: move uuid_aliases,
+                    fingerprint: fp,
+                    last_tick: ctx.arena_ticks_left,
+                })
+            }
+        }
+        if snap_opt is .Some(s) {
+            return .Some(move s)
+        }
+    }
+    .None
+}
+
+priv struct RbacRankedGroup {
+    name: str,
+    weight: i32,
+    order: u64,
+}
+
+priv fn eval_rbac_subject_nodes(
+    nodes: [RbacPermNode],
+    qctx: str,
+    now_tick: u64,
+    mut out_map: Map<str, bool>,
+    mut min_expiry: u64,
+) {
+    let has_specific = !qctx.is_empty() && qctx != "global"
+    let exact_found: Map<str, bool> = Map.new()
+    let global_found: Map<str, bool> = Map.new()
+    for i in 0u64..nodes.len() {
+        let n = nodes[i]
+        if !is_rbac_node_active(n, now_tick) {
+            continue
+        }
+        min_expiry = min_future_expiry(min_expiry, n.expiry_tick, now_tick)
+        if !rbac_context_matches(n.context, qctx) {
+            continue
+        }
+        if has_specific && n.context == qctx {
+            match exact_found.lookup(n.node) {
+                .Some(prev) => {
+                    if prev && !n.value {
+                        exact_found.insert(xb_api.own_str(n.node), false)
+                    }
+                },
+                .None => {
+                    exact_found.insert(xb_api.own_str(n.node), n.value)
+                },
+            }
+        } else {
+            match global_found.lookup(n.node) {
+                .Some(prev) => {
+                    if prev && !n.value {
+                        global_found.insert(xb_api.own_str(n.node), false)
+                    }
+                },
+                .None => {
+                    global_found.insert(xb_api.own_str(n.node), n.value)
+                },
+            }
+        }
+    }
+    let gkeys = global_found.keys_view()
+    for i in 0u64..gkeys.len() {
+        let k = gkeys[i]
+        if !out_map.contains(k) {
+            if global_found.lookup(k) is .Some(v) {
+                out_map.insert(xb_api.own_str(k), v)
+            }
+        }
+    }
+    let ekeys = exact_found.keys_view()
+    for i in 0u64..ekeys.len() {
+        let k = ekeys[i]
+        if exact_found.lookup(k) is .Some(v) {
+            out_map.insert(xb_api.own_str(k), v)
+        }
+    }
+}
+
+priv fn collect_rbac_group_chain(
+    snap: RbacSnapshot,
+    seeds: [str],
+) -> Vec<str> {
+    let visited: Set<str> = Set.new()
+    let queue: Vec<str> = []
+    let ranked: Vec<RbacRankedGroup> = []
+    let order: u64 = 0u64
+    for i in 0u64..seeds.len() {
+        let g = hi_ascii_lower(seeds[i].trim())
+        if !g.is_empty() && !visited.contains(g) {
+            let _ = visited.insert(xb_api.own_str(g))
+            queue.push(move g)
+        }
+    }
+    let head: u64 = 0u64
+    while head < queue.len() {
+        let cur = xb_api.own_str(queue[head])
+        head += 1u64
+        if snap.groups.get_view(cur) is .Some(gd) {
+            ranked.push(RbacRankedGroup {
+                name: xb_api.own_str(cur),
+                weight: gd.weight,
+                order,
+            })
+            order += 1u64
+            for pi in 0u64..gd.parents.len() {
+                let p = gd.parents[pi]
+                if !p.is_empty() && !visited.contains(p) {
+                    let _ = visited.insert(xb_api.own_str(p))
+                    queue.push(xb_api.own_str(p))
+                }
+            }
+        }
+    }
+    ranked.sort_by { a, b =>
+        if a.weight > b.weight {
+            .Less
+        } else if a.weight < b.weight {
+            .Greater
+        } else if a.order < b.order {
+            .Less
+        } else if a.order > b.order {
+            .Greater
+        } else {
+            .Equal
+        }
+    }
+    let out: Vec<str> = Vec.with_capacity(ranked.len())
+    for i in 0u64..ranked.len() {
+        out.push(xb_api.own_str(ranked[i].name))
+    }
+    out
+}
+
+priv fn push_unique_str(mut out: Vec<str>, s: str) {
+    if s.is_empty() {
+        return
+    }
+    for i in 0u64..out.len() {
+        if out[i] == s {
+            return
+        }
+    }
+    out.push(xb_api.own_str(s))
+}
+
+priv fn chain_cache_entry_active(
+    entry: (Vec<Map<str, bool>>, Map<str, bool>, u64),
+    now_tick: u64,
+) -> (bool, u64) {
+    let cexp = entry.2
+    if cexp > 0u64 && now_tick > 0u64 && now_tick >= cexp {
+        (false, 0u64)
+    } else {
+        (true, cexp)
+    }
+}
+
+priv fn build_rbac_output(
+    group_tiers: [Map<str, bool>],
+    group_flat: Map<str, bool>,
+    direct_tiers: [Map<str, bool>],
+    declared_nodes: [str],
+) -> Map<str, bool> {
+    let out: Map<str, bool> = Map.new()
+    if !group_tiers.is_empty() {
+        let gi = group_tiers.len()
+        while gi > 0u64 {
+            gi -= 1u64
+            perm_overlay_higher_over_lower(mut out, group_tiers[gi])
+        }
+    } else {
+        copy_grants_into(group_flat, mut out)
+    }
+    // Direct user nodes overlay group nodes (lowest priority first, highest last)
+    // with wildcard shadowing so direct wildcards outrank inherited exact entries.
+    let ti = direct_tiers.len()
+    while ti > 0u64 {
+        ti -= 1u64
+        perm_overlay_higher_over_lower(mut out, direct_tiers[ti])
+    }
+    // Expand wildcards for declared command/permission nodes (never fabricating `false`).
+    perm_expand_declared_wildcards(mut out, declared_nodes)
+    out
+}
+
+priv fn build_rbac_from_chain_entry(
+    entry: (Vec<Map<str, bool>>, Map<str, bool>, u64),
+    direct_tiers: [Map<str, bool>],
+    declared_nodes: [str],
+) -> Map<str, bool> {
+    build_rbac_output(entry.0.view_of(), entry.1, direct_tiers, declared_nodes)
+}
+
+/// Resolves an actor's effective RBAC permissions (including `default` fallback,
+/// weight-ordered cycle-safe inheritance, expiry filtering, context filtering,
+/// and wildcard expansion over `declared_nodes`) matching `xb_perms` semantics.
+/// Returns `(resolved_map, earliest_future_expiry_tick)`.
+pub fn resolve_rbac_for_actor(
+    snap: RbacSnapshot,
+    actor_name: str,
+    actor_uuid: str,
+    context: str,
+    now_tick: u64,
+    declared_nodes: [str],
+    mut chain_cache: Map<str, (Vec<Map<str, bool>>, Map<str, bool>, u64)>,
+) -> (Map<str, bool>, u64) {
+    let qctx = hi_norm_perm_context(context)
+    let keys: Vec<str> = []
+    let u = hi_ascii_lower(actor_name.trim())
+    push_unique_str(mut keys, u)
+    let id = hi_ascii_lower(actor_uuid.trim())
+    if !id.is_empty() {
+        push_unique_str(mut keys, id)
+        if snap.uuid_aliases.get_view(id) is .Some(alias) {
+            push_unique_str(mut keys, alias)
+        }
+    }
+    let dashed = hi_norm_uuid_dashed(actor_uuid)
+    if !dashed.is_empty() && dashed != id {
+        push_unique_str(mut keys, dashed)
+        if snap.uuid_aliases.get_view(dashed) is .Some(alias_d) {
+            push_unique_str(mut keys, alias_d)
+        }
+    }
+    let compact = hi_norm_uuid_compact(actor_uuid)
+    if !compact.is_empty() && compact != id && compact != dashed {
+        push_unique_str(mut keys, compact)
+        if snap.uuid_aliases.get_view(compact) is .Some(alias2) {
+            push_unique_str(mut keys, alias2)
+        }
+    }
+
+    let min_expiry: u64 = 0u64
+    let direct_tiers: Vec<Map<str, bool>> = []
+    let seeds: Vec<str> = []
+    for i in 0u64..keys.len() {
+        let k = keys[i]
+        if snap.users_nodes.get_view(k) is .Some(un) {
+            if !un.is_empty() {
+                let tier: Map<str, bool> = Map.new()
+                eval_rbac_subject_nodes(un.view_of(), qctx, now_tick, mut tier, mut min_expiry)
+                if !tier.is_empty() {
+                    direct_tiers.push(move tier)
+                }
+            }
+        }
+        if snap.users_parents.get_view(k) is .Some(up) {
+            for j in 0u64..up.len() {
+                push_unique_str(mut seeds, up[j])
+            }
+        }
+        if snap.users_primary.get_view(k) is .Some(prim) {
+            push_unique_str(mut seeds, prim)
+        }
+    }
+
+    seeds.sort()
+    let chain_key = perm_chain_cache_key(qctx, seeds.view_of())
+    if chain_cache.get_view(chain_key) is .Some(entry) {
+        let (active, cexp) = chain_cache_entry_active(entry, now_tick)
+        if active {
+            let next_expiry = min_future_expiry(min_expiry, cexp, now_tick)
+            let out = build_rbac_from_chain_entry(
+                entry,
+                direct_tiers.view_of(),
+                declared_nodes,
+            )
+            return (out, next_expiry)
+        }
+    }
+    let group_tiers: Vec<Map<str, bool>> = []
+    let group_flat: Map<str, bool> = Map.new()
+    let group_expiry: u64 = 0u64
+    let chain = collect_rbac_group_chain(snap, seeds.view_of())
+    let seen_default = false
+    for gi in 0u64..chain.len() {
+        let g = chain[gi]
+        if g == "default" {
+            seen_default = true
+        }
+        if snap.groups.get_view(g) is .Some(gd) {
+            if !gd.nodes.is_empty() {
+                let gtier: Map<str, bool> = Map.new()
+                eval_rbac_subject_nodes(gd.nodes.view_of(), qctx, now_tick, mut gtier, mut group_expiry)
+                if !gtier.is_empty() {
+                    group_tiers.push(move gtier)
+                }
+            }
+        }
+    }
+    if !seen_default && snap.groups.contains("default") {
+        let def_chain = collect_rbac_group_chain(snap, ["default"])
+        for di in 0u64..def_chain.len() {
+            let dg = def_chain[di]
+            if snap.groups.get_view(dg) is .Some(dgd) {
+                if !dgd.nodes.is_empty() {
+                    let dtier: Map<str, bool> = Map.new()
+                    eval_rbac_subject_nodes(dgd.nodes.view_of(), qctx, now_tick, mut dtier, mut group_expiry)
+                    if !dtier.is_empty() {
+                        group_tiers.push(move dtier)
+                    }
+                }
+            }
+        }
+    }
+    let g_idx = group_tiers.len()
+    while g_idx > 0u64 {
+        g_idx -= 1u64
+        perm_overlay_higher_over_lower(mut group_flat, group_tiers[g_idx])
+    }
+    let out = build_rbac_output(
+        group_tiers.view_of(),
+        group_flat,
+        direct_tiers.view_of(),
+        declared_nodes,
+    )
+    chain_cache.insert(move chain_key, (move group_tiers, move group_flat, group_expiry))
+    let total_expiry = min_future_expiry(min_expiry, group_expiry, now_tick)
+    (out, total_expiry)
+}
+
+priv fn copy_grants_into(src: Map<str, bool>, mut dest: Map<str, bool>) {
+    let keys = src.keys_view()
+    for i in 0u64..keys.len() {
+        let node = keys[i]
+        if !node.is_empty() {
+            if src.lookup(node) is .Some(allowed) {
+                dest.insert(xb_api.own_str(node), allowed)
+            }
+        }
+    }
+}
+
+priv fn clear_entry_permission_flags(mut mgr: HotPluginManager, idx: u64) {
+    if mgr.entries[idx].injected_perm_keys.is_empty() {
+        return
+    }
+    let keys = std.mem.replace(mut mgr.entries[idx].injected_perm_keys, [])
+    let ctx_handle = mgr.entries[idx].ctx_handle
+    std.hot.with_box_mut<xb_api.HotPluginContext, ()>(ctx_handle) { mut ctx =>
+        for i in 0u64..keys.len() {
+            let _ = ctx.flags.remove(keys[i])
+        }
+    }
+}
+
+priv fn inject_perm_flags_from_map(
+    perms: Map<str, bool>,
+    ctx_handle: u64,
+) -> Vec<str> {
+    if perms.is_empty() {
+        return []
+    }
+    let recorded: Vec<str> = Vec.with_capacity(perms.len())
+    std.hot.with_box_mut<xb_api.HotPluginContext, ()>(ctx_handle) { mut ctx =>
+        let keys = perms.keys_view()
+        for i in 0u64..keys.len() {
+            let node = keys[i]
+            if !node.is_empty() {
+                if perms.lookup(node) is .Some(allowed) {
+                    let flag_key = xb_api.own_str("${xb_api.HOST_PERM_FLAG_PREFIX}$node")
+                    recorded.push(xb_api.own_str(flag_key))
+                    ctx.flags.insert(move flag_key, allowed)
+                }
+            }
+        }
+    }
+    recorded
+}
+
+/// Refresh the shared per-actor projection used by command gates and guest flags.
+/// The result is a cache key for this epoch, not a second map of grants.
+pub fn HotPluginManager.resolve_actor_grants(
+    mut mgr: HotPluginManager,
+    actor_id: u64,
+    actor_name: str,
+    actor_uuid: str,
+) -> Option<str> {
+    let has_host = !mgr.permission_grants.is_empty()
+    let has_snaps = !mgr.player_perm_snapshots.is_empty()
+    let (has_rbac, rbac_fp) = mgr.rbac_state_fingerprint()
+    if has_rbac != mgr.rbac_was_present || rbac_fp != mgr.rbac_last_fp {
+        mgr.rbac_was_present = has_rbac
+        mgr.rbac_last_fp = rbac_fp
+        if !has_rbac {
+            mgr.perm_next_expiry_tick = 0u64
+        }
+        mgr.bump_perm_epoch()
+    }
+    if !has_host && !has_snaps && !has_rbac {
+        return .None
+    }
+    let now_tick = mgr.perm_last_tick
+    if mgr.perm_next_expiry_tick > 0u64 && now_tick >= mgr.perm_next_expiry_tick {
+        mgr.perm_next_expiry_tick = 0u64
+        mgr.bump_perm_epoch()
+    }
+    let qctx = mgr.actor_perm_context(actor_id)
+    let cache_key = perm_actor_cache_key(actor_name, actor_uuid, qctx)
+    let perm_epoch = mgr.perm_epoch
+    if mgr.perm_actor_cache.get_view(cache_key) is .Some(entry) {
+        if entry.0 == perm_epoch && (entry.1 == 0u64 || now_tick < entry.1) {
+            return .Some(move cache_key)
+        }
+    }
+    let merged: Map<str, bool> = Map.new()
+    let min_expiry: u64 = 0u64
+    perm_overlay_subject_scoped(mgr.permission_grants, actor_name, actor_uuid, mut merged)
+    let eff_now_tick = now_tick
+    if has_rbac {
+        if mgr.extract_rbac_snapshot() is .Some(snap) {
+            let eff_tick = if now_tick > 0u64 { now_tick } else { snap.last_tick }
+            eff_now_tick = eff_tick
+            let chain_cache: Map<str, (Vec<Map<str, bool>>, Map<str, bool>, u64)> = Map.new()
+            let (rbac_map, rexp) = resolve_rbac_for_actor(
+                snap,
+                actor_name,
+                actor_uuid,
+                qctx,
+                eff_tick,
+                mgr.declared_perm_nodes.view_of(),
+                mut chain_cache,
+            )
+            perm_overlay_higher_over_lower(mut merged, rbac_map)
+            min_expiry = min_future_expiry(min_expiry, rexp, eff_tick)
+        }
+    }
+    if mgr.find_player_snapshot_key(actor_name, actor_uuid) is .Some(skey) {
+        if mgr.player_perm_snapshots.get_view(skey) is .Some(psnap) {
+            perm_overlay_higher_over_lower(mut merged, psnap.nodes)
+        }
+    }
+    perm_expand_declared_wildcards(mut merged, mgr.declared_perm_nodes.view_of())
+    if min_expiry > 0u64 {
+        mgr.perm_next_expiry_tick = min_future_expiry(mgr.perm_next_expiry_tick, min_expiry, eff_now_tick)
+    }
+    if mgr.perm_actor_cache.len() >= MAX_PERM_ACTOR_CACHE {
+        mgr.perm_actor_cache.clear()
+    }
+    mgr.perm_actor_cache.insert(cache_key.clone(), (perm_epoch, min_expiry, move merged))
+    .Some(move cache_key)
+}
+
+priv fn apply_actor_permission_flags(
+    mut mgr: HotPluginManager,
+    idx: u64,
+    actor: HotActorMeta,
+) {
+    clear_entry_permission_flags(mut mgr, idx)
+    let .Some(key) = mgr.resolve_actor_grants(actor.actor_id, actor.actor_name, actor.actor_uuid) else { return }
+    if mgr.perm_actor_cache.get_view(key) is .Some(entry) {
+        let recorded = inject_perm_flags_from_map(entry.2, mgr.entries[idx].ctx_handle)
+        if !recorded.is_empty() {
+            mgr.entries[idx].injected_perm_keys = move recorded
+        }
+    }
+}

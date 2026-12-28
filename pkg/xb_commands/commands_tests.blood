@@ -671,7 +671,10 @@ test "execute chains time weather gamemode effect and utility commands" {
         .Say(msg) => assert msg == "Hello world!",
         _ => assert false,
     }
-    assert must_parse("/list") is .List
+    match must_parse("/list") {
+        .List { uuids } => assert !uuids,
+        _ => assert false,
+    }
     assert must_parse("/stop") is .Stop
     assert must_parse("/save-all") is .SaveAll
 
@@ -792,7 +795,8 @@ test "parse /place structure and /place template" {
 
     let p3 = parse_command("place template igloo/top 10 64 -20 clockwise_90 left_right 0.75 -42") catch { _ => { assert false; return } }
     match p3 {
-        .Place(.Template { id, pos, rotation, mirror, integrity, seed }) => {
+        .Place(.Template { id, pos, rotation, mirror, integrity, seed, strict }) => {
+            assert !strict
             assert id == "minecraft:igloo/top"
             assert pos is .Some(_)
             assert rotation == "clockwise_90"
@@ -843,4 +847,219 @@ test "parse /forceload with negative, relative, range, and remove all" {
 
     let bad_local: bool = try { let _ = parse_command("forceload add ^ ^")?; false } catch { ParseError { .. } => true }
     assert bad_local
+}
+
+test "scoreboard displayName, team slots, wildcard score holders only, and strict bounds" {
+    // Scoreboard display slots including sidebar.team.<color> (16 formatting colors only).
+    let valid_slots: [str; 5] = ["list", "sidebar", "below_name", "sidebar.team.red", "sidebar.team.dark_aqua"]
+    for i in 0..valid_slots.len() {
+        match must_parse("/scoreboard objectives setdisplay ${valid_slots[i]} kills") {
+            .Scoreboard(.ObjectivesSetDisplay { slot, objective }) => {
+                assert slot == valid_slots[i]
+                assert objective == .Some("kills")
+            },
+            _ => assert false,
+        }
+    }
+    assert_parse_err("/scoreboard objectives setdisplay sidebar.team.reset kills")
+    assert_parse_err("/scoreboard objectives setdisplay sidebar.team. kills")
+    assert_parse_err("/scoreboard objectives setdisplay sidebar.team.bogus kills")
+    assert_parse_err("/scoreboard objectives setdisplay belowName kills")
+
+    // Omitted numberformat argument clears/resets format; literal "reset" is rejected.
+    match must_parse("/scoreboard objectives modify kills numberformat") {
+        .Scoreboard(.ObjectivesModifyNumberFormat { name, kind, value }) => {
+            assert name == "kills" && kind == "reset" && value == ""
+        },
+        _ => assert false,
+    }
+    assert_parse_err("/scoreboard objectives modify kills numberformat reset")
+
+    // Team displayName option/modify branch reaches the server handler.
+    match must_parse("/team modify red displayName {text:\"Red\",color:\"red\"}") {
+        .Team(.Option { team, key, value }) => {
+            assert team == "red" && key == "displayName" && value == "{text:\"Red\",color:\"red\"}"
+        },
+        _ => assert false,
+    }
+    match must_parse("/team option red displayName Red Team") {
+        .Team(.Option { team, key, value }) => {
+            assert team == "red" && key == "displayName" && value == "Red Team"
+        },
+        _ => assert false,
+    }
+
+    // Wildcard '*' is accepted ONLY as a score holder (never as an entity selector).
+    match must_parse("/scoreboard players add * kills 1") {
+        .Scoreboard(.PlayersAdd { target, delta, .. }) => {
+            assert target.kind == SelectorKind.PlayerName && target.target_name == "*" && delta == 1
+        },
+        _ => assert false,
+    }
+    match must_parse("/scoreboard players set * kills 0") {
+        .Scoreboard(.PlayersSet { target, .. }) => {
+            assert target.kind == SelectorKind.PlayerName && target.target_name == "*"
+        },
+        _ => assert false,
+    }
+    match must_parse("/scoreboard players remove * kills 2") {
+        .Scoreboard(.PlayersRemove { target, delta, .. }) => {
+            assert target.kind == SelectorKind.PlayerName && target.target_name == "*" && delta == 2
+        },
+        _ => assert false,
+    }
+    match must_parse("/scoreboard players reset * kills") {
+        .Scoreboard(.PlayersReset { target, .. }) => {
+            assert target.kind == SelectorKind.PlayerName && target.target_name == "*"
+        },
+        _ => assert false,
+    }
+    match must_parse("/scoreboard players enable * trig") {
+        .Scoreboard(.PlayersEnable { target, .. }) => {
+            assert target.kind == SelectorKind.PlayerName && target.target_name == "*"
+        },
+        _ => assert false,
+    }
+    match must_parse("/scoreboard players operation * a = * b") {
+        .Scoreboard(.PlayersOperation { target, src, .. }) => {
+            assert target.kind == SelectorKind.PlayerName && target.target_name == "*"
+            assert src.kind == SelectorKind.PlayerName && src.target_name == "*"
+        },
+        _ => assert false,
+    }
+    match must_parse("/scoreboard players get * kills") {
+        .Scoreboard(.PlayersGet { target, .. }) => {
+            assert target.kind == SelectorKind.PlayerName && target.target_name == "*"
+        },
+        _ => assert false,
+    }
+    match must_parse("/scoreboard players list *") {
+        .Scoreboard(.PlayersList { target }) => {
+            let .Some(sel) = target else { assert false; return }
+            assert sel.kind == SelectorKind.PlayerName && sel.target_name == "*"
+        },
+        _ => assert false,
+    }
+    match must_parse("/scoreboard players list #global") {
+        .Scoreboard(.PlayersList { target }) => {
+            let .Some(sel) = target else { assert false; return }
+            assert sel.kind == SelectorKind.PlayerName && sel.target_name == "#global"
+        },
+        _ => assert false,
+    }
+    match must_parse("/team join red *") {
+        .Team(.Join { targets, .. }) => {
+            assert targets.kind == SelectorKind.PlayerName && targets.target_name == "*"
+        },
+        _ => assert false,
+    }
+    match must_parse("/team leave #global") {
+        .Team(.Leave(targets)) => {
+            assert targets.kind == SelectorKind.PlayerName && targets.target_name == "#global"
+        },
+        _ => assert false,
+    }
+
+    // Wildcard '*' remains strictly rejected on entity selectors and malformed tokens.
+    assert_sel_err("*")
+    assert_parse_err("/scoreboard players add *foo kills 1")
+    assert_parse_err("/scoreboard players add ** kills 1")
+    assert_parse_err("/give * diamond")
+    assert_parse_err("/tp * 0 64 0")
+    assert_parse_err("/kill *")
+    assert_parse_err("/tag * add x")
+    assert_parse_err("/clear *")
+    assert_parse_err("/execute as * run seed")
+    assert_parse_err("/execute if score * a = @s b run seed")
+    assert_parse_err("/execute store result score * a run seed")
+
+    // Strict argument bounds and required tokens.
+    assert_parse_err("/scoreboard players add @s kills -1")
+    assert_parse_err("/scoreboard players remove @s kills -1")
+    assert_parse_err("/clear @s diamond -1")
+    assert_parse_err("/effect give @s speed 1000001")
+    assert must_parse("/effect give @s speed 1000000") is .EffectGive { .. }
+    assert_parse_err("/experience query @s 5 points")
+    assert_parse_err("/experience set @s -1 points")
+    assert must_parse("/experience add @s -1 points") is .Experience { .. }
+    assert_parse_err("/clone 0 0 0 1 1 1 2 2 2 filtered")
+    assert_parse_err("/execute store result bossbar b:one bogus run seed")
+    assert must_parse("/execute store result bossbar b:one max run seed") is .Execute(_)
+
+    // Reader time suffix boundary and balanced brace check in component brackets.
+    let rt_bad = CmdReader.new("20tx")
+    assert (try { let _ = rt_bad.read_time_ticks()?; false } catch { ParseError { .. } => true })
+    let rb_ok = CmdReader.new("[custom_data={a:[1,2]}]")
+    assert (try { rb_ok.read_bracket_block()? == "[custom_data={a:[1,2]}]" } catch { ParseError { .. } => false })
+    let rb_bad = CmdReader.new("[custom_data={a:1]")
+    assert (try { let _ = rb_bad.read_bracket_block()?; false } catch { ParseError { .. } => true })
+}
+
+test "list and list uuids parsing tab completion and exec model" {
+    match must_parse("/list") {
+        .List { uuids } => assert !uuids,
+        _ => assert false,
+    }
+    match must_parse("list") {
+        .List { uuids } => assert !uuids,
+        _ => assert false,
+    }
+    match must_parse("/list   ") {
+        .List { uuids } => assert !uuids,
+        _ => assert false,
+    }
+    match must_parse("/list uuids") {
+        .List { uuids } => assert uuids,
+        _ => assert false,
+    }
+    match must_parse("list uuids") {
+        .List { uuids } => assert uuids,
+        _ => assert false,
+    }
+    match must_parse("/execute as @a run list") {
+        .Execute(chain) => assert chain.run_raw == .Some("list"),
+        _ => assert false,
+    }
+    match must_parse("/execute as @a run list uuids") {
+        .Execute(chain) => assert chain.run_raw == .Some("list uuids"),
+        _ => assert false,
+    }
+
+    // Exact optional literal only; reject wrong case, quotes, unknown args, and trailing input.
+    assert_parse_err("/list UUIDS")
+    assert_parse_err("/list Uuids")
+    assert_parse_err("/list uuid")
+    assert_parse_err("/list \"uuids\"")
+    assert_parse_err("/list extra")
+    assert_parse_err("/list uuids extra")
+    assert_parse_err("/list uuids uuids")
+    assert_parse_err("/listuuids")
+    assert_parse_err("/execute as @a run list UUIDS")
+    assert_parse_err("/execute as @a run list uuids extra")
+
+    // Tab completion and permission level match list / list uuids.
+    assert command_root_level("list") == 0u8
+    let s_list = suggest_completions("/list ")
+    assert s_list.len() == 1u64 && s_list.contains("uuids")
+    let s_u = suggest_completions("/list u")
+    assert s_u.len() == 1u64 && s_u.contains("uuids")
+    assert suggest_completions("/list uuids").is_empty()
+    assert suggest_completions("/list uuids ").is_empty()
+    assert suggest_completions("/list x").is_empty()
+
+    // Pure test execution model never fabricates a player list result or UUID.
+    let st = ocm_exec_state_new()
+    let ocm_tree = ocm_fallback_tree()
+    let regs = ocm_empty_regs()
+    let lang = ocm_empty_lang()
+    let s_op0 = suggest_completions_with(ocm_tree, regs, lang, "/list ", 0u8)
+    assert s_op0.len() == 1u64 && s_op0.contains("uuids")
+    let (ok_list, val_list, msgs_list) = ocm_exec_command(mut st, "list", ocm_tree, regs, lang)
+    assert !ok_list && val_list == 0 && msgs_list.is_empty()
+    let (ok_uuids, val_uuids, msgs_uuids) = ocm_exec_command(mut st, "list uuids", ocm_tree, regs, lang)
+    assert !ok_uuids && val_uuids == 0 && msgs_uuids.is_empty()
+    let (ok_case, val_case, _) = ocm_exec_command(mut st, "list UUIDS", ocm_tree, regs, lang)
+    assert !ok_case && val_case == 0
+    let (ok_extra, val_extra, _) = ocm_exec_command(mut st, "list uuids extra", ocm_tree, regs, lang)
+    assert !ok_extra && val_extra == 0
 }

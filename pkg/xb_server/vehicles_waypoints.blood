@@ -57,16 +57,30 @@ priv fn s8_veh_is_tnt(srv: ServerState, ueid: u32) -> bool {
 }
 
 priv fn s8_veh_container_slots(srv: ServerState, ueid: u32) -> u64 {
-    if s8_veh_is_hopper(srv, ueid) {
+    let .Some(kind) = srv.stage8.vehicle_kinds.get_view(ueid) else { return 0u64 }
+    if kind == "minecraft:hopper_minecart" {
         5u64
-    } else if s8_veh_is_chest(srv, ueid) {
+    } else if kind == "minecraft:chest_minecart" || kind.ends_with("_chest_boat") || kind.ends_with("_chest_raft") {
         27u64
     } else {
         0u64
     }
 }
 
-/// Copies a container minecart's authoritative slots (`stage6.cart_items`) into
+priv fn s8_vehicle_items_nbt(srv: ServerState, items: [xb_menu.ItemStack]) -> xb_nbt.NbtList {
+    let list = xb_nbt.NbtList.new()
+    for i in 0..items.len() {
+        if xb_menu.is_empty(items[i]) {
+            continue
+        }
+        let ic = s7_item_stack_compound(srv, items[i])
+        ic.put_byte("Slot", i.to_i8())
+        list.push(.Compound(move ic))
+    }
+    list
+}
+
+/// Copies a vehicle's authoritative slots (`stage6.cart_items`) into
 /// `vehicle_items` and the entity NBT mirror so `/data get` and persistence see them.
 priv fn s8_veh_sync_container(mut srv: ServerState, ueid: u32) {
     let slots = s8_veh_container_slots(srv, ueid)
@@ -77,60 +91,40 @@ priv fn s8_veh_sync_container(mut srv: ServerState, ueid: u32) {
     if !srv.stage6.cart_items.contains(eid) {
         s6_cart_ensure(mut srv, eid, slots)
     }
-    let copy: Vec<xb_menu.ItemStack> = Vec.with_capacity(slots)
-    if srv.stage6.cart_items.get_view(eid) is .Some(items) {
-        for i in 0..items.len() {
-            if i < slots {
-                copy.push(xb_menu.clone_stack(items[i]))
-            }
-        }
-    }
-    while copy.len() < slots {
-        copy.push(xb_menu.ItemStack.empty())
-    }
-    let items_for_extra: Vec<xb_menu.ItemStack> = Vec.with_capacity(copy.len())
-    for i in 0..copy.len() {
-        items_for_extra.push(xb_menu.clone_stack(copy[i]))
-    }
+    let copy = menu_vehicle_items_list(srv, eid, slots)
+    let list = s8_vehicle_items_nbt(srv, copy.view_of())
     srv.stage8.vehicle_items.insert(ueid, move copy)
-    let list = xb_nbt.NbtList.new()
-    for i in 0..items_for_extra.len() {
-        if xb_menu.is_empty(items_for_extra[i]) {
-            continue
-        }
-        let st = xb_menu.clone_stack(items_for_extra[i])
-        let ic = s7_item_stack_compound(srv, st)
-        ic.put_byte("Slot", i.to_i8())
-        list.push(.Compound(ic))
-    }
-    let merged = xb_nbt.NbtCompound.new()
-    if srv.stage8.mob_nbt_extra.remove(ueid) is .Some(old) {
-        let ok = old.keys_view()
-        for i in 0..ok.len() {
-            if ok[i] == "Items" {
-                continue
-            }
-            if old.get_cloned(ok[i]) is .Some(tag) {
-                merged.insert(ok[i].clone(), move tag)
-            }
-        }
+    let merged = match srv.stage8.mob_nbt_extra.remove(ueid) {
+        .Some(old) => old,
+        .None => xb_nbt.NbtCompound.new(),
     }
     merged.put_list("Items", move list)
     srv.stage8.mob_nbt_extra.insert(ueid, move merged)
 }
 
-/// `VehicleEntity.destroy` + `AbstractMinecartContainer.remove`: drops the cart's
-/// own item and spills its container contents, then clears the vehicle side state.
-pub fn s8_cart_destroy_drops(mut srv: ServerState, ueid: u32, x: f64, y: f64, z: f64) needs { xb_net.NetTransport } {
+/// `VehicleEntity.destroy` + `AbstractMinecartContainer.remove` / `AbstractChestBoat.remove`:
+/// gates only the vehicle item on `do_entity_drops`, spills container contents
+/// unconditionally, then clears the vehicle side state.
+pub fn s8_cart_destroy_drops(mut srv: ServerState, ueid: u32, x: f64, y: f64, z: f64, creative: bool) needs { xb_net.NetTransport } {
     let eid = ueid.cast_signed()
-    let vname = match srv.stage8.vehicle_kinds.lookup(ueid) {
-        .Some(v) => v.clone(),
-        .None => "minecraft:minecart",
-    }
-    if new_item_stack_by_name(srv, vname, 1u8) is .Some(vs) {
-        let vlist: Vec<xb_menu.ItemStack> = Vec.new()
-        vlist.push(vs)
-        let _ = s8_spawn_mob_drops(mut srv, x, y, z, vlist.view_of())
+    if !creative && srv.stage7.gamerules.do_entity_drops {
+        let vname = match srv.stage8.vehicle_kinds.lookup(ueid) {
+            .Some(v) => if v == "minecraft:command_block_minecart" || v == "minecraft:spawner_minecart" {
+                "minecraft:minecart"
+            } else {
+                v.clone()
+            },
+            .None => if srv.stage8.mobs.kind_of(ueid) == .Some(.Boat) {
+                "minecraft:oak_boat"
+            } else {
+                "minecraft:minecart"
+            },
+        }
+        if new_item_stack_by_name(srv, vname, 1u8) is .Some(vs) {
+            let vlist: Vec<xb_menu.ItemStack> = Vec.new()
+            vlist.push(vs)
+            let _ = s8_spawn_mob_drops(mut srv, x, y, z, vlist.view_of())
+        }
     }
     if srv.stage6.cart_items.remove(eid) is .Some(slots) {
         let drops: Vec<xb_menu.ItemStack> = Vec.new()
@@ -143,14 +137,19 @@ pub fn s8_cart_destroy_drops(mut srv: ServerState, ueid: u32, x: f64, y: f64, z:
             let _ = s8_spawn_mob_drops(mut srv, x, y, z, drops.view_of())
         }
     }
+    let had_passengers = srv.stage8.vehicle_passengers.contains(ueid)
+    s8_detach_for_removal(mut srv, eid, true)
+    if had_passengers {
+        tr_note_relationship_change(mut srv, eid)
+    }
     let _ = srv.stage8.vehicle_state.remove(ueid)
-    let _ = srv.stage8.vehicle_passengers.remove(ueid)
     let _ = srv.stage8.vehicle_kinds.remove(ueid)
     let _ = srv.stage8.vehicle_items.remove(ueid)
     let _ = srv.stage8.vehicle_fuel.remove(ueid)
     let _ = srv.stage8.vehicle_push.remove(ueid)
     let _ = srv.stage8.vehicle_tnt_fuse.remove(ueid)
     let _ = srv.stage8.vehicle_enabled.remove(ueid)
+    let _ = srv.stage8.vehicle_fuel_meta.remove(ueid)
 }
 
 /// Returns `(menu_type, title, slots)` for a chest or hopper minecart's container
@@ -158,7 +157,7 @@ pub fn s8_cart_destroy_drops(mut srv: ServerState, ueid: u32, x: f64, y: f64, z:
 /// `2` = `minecraft:generic_9x3`, `17` = `minecraft:hopper`.
 pub fn s8_vehicle_menu_items(srv: ServerState, entity_id: i32) -> Option<(i32, str, Vec<xb_menu.ItemStack>)> {
     let ueid = entity_id.cast_unsigned()
-    if !srv.stage8.mobs.contains(ueid) {
+    if !ir_mob_alive(srv, ueid) {
         return .None
     }
     let vname = s8_veh_kind_name(srv, ueid)
@@ -190,7 +189,7 @@ pub fn s8_vehicle_menu_items(srv: ServerState, entity_id: i32) -> Option<(i32, s
 /// Writes a container minecart's menu slots back to its authoritative inventory.
 pub fn s8_vehicle_menu_apply(mut srv: ServerState, entity_id: i32, slots: [xb_menu.ItemStack]) {
     let ueid = entity_id.cast_unsigned()
-    if !srv.stage8.mobs.contains(ueid) {
+    if !ir_mob_alive(srv, ueid) {
         return
     }
     let count = s8_veh_container_slots(srv, ueid)
@@ -223,6 +222,9 @@ priv fn s8_veh_default_state(kind: xb_mobs.MobKind) -> S8VehicleState {
         paddle_left: false,
         paddle_right: false,
         fall_distance: 0.0,
+        hurt_time: 0i32,
+        hurt_dir: 1i32,
+        hurt_damage: 0.0f32,
     }
 }
 
@@ -231,6 +233,39 @@ priv fn s8_veh_state(srv: ServerState, ueid: u32, kind: xb_mobs.MobKind) -> S8Ve
         .Some(st) => st,
         .None => s8_veh_default_state(kind),
     }
+}
+
+/// Applies `VehicleEntity.hurtServer` state updates to a live boat or minecart,
+/// emits synchronized metadata (8/9/10), and returns whether to destroy it.
+pub fn s8_vehicle_apply_hit(
+    mut srv: ServerState,
+    ueid: u32,
+    kind: xb_mobs.MobKind,
+    amount: f32,
+    creative: bool,
+) -> bool needs { xb_net.NetTransport } {
+    if kind != .Boat && kind != .Minecart {
+        return false
+    }
+    if !ir_mob_alive(srv, ueid) {
+        return false
+    }
+    if srv.stage8.mobs.kind_of(ueid) != .Some(kind) {
+        return false
+    }
+    let st = s8_veh_state(srv, ueid, kind)
+    st.hurt_dir = if st.hurt_dir == 0i32 { -1i32 } else { -st.hurt_dir }
+    st.hurt_time = 10i32
+    let dmg_add = if std.f32.is_finite(amount) && amount > 0.0f32 {
+        amount * 10.0f32
+    } else {
+        0.0f32
+    }
+    st.hurt_damage = st.hurt_damage + dmg_add
+    let destroy = creative || st.hurt_damage > 40.0f32
+    srv.stage8.vehicle_state.insert(ueid, st)
+    s8_sync_mob_metadata(mut srv, ueid)
+    destroy
 }
 
 priv fn s8_boat_is_underwater(srv: ServerState, aabb: xb_math.Aabb) -> i32 {
@@ -251,7 +286,8 @@ priv fn s8_boat_is_underwater(srv: ServerState, aabb: xb_math.Aabb) -> i32 {
                 let fs = s8_fluid_at(srv, bx, by, bz)
                 if s8_is_water_state(fs) {
                     let fh = s8_fluid_height_at(srv, bx, by, bz)
-                    let height = by.to_f64() + fh
+                    // Vanilla `AbstractBoat.isUnderwater`: `y + fluidState.getHeight(...)` is a float sum.
+                    let height = (by.to_f32() + fh.to_f32()).to_f64()
                     if max_y < height {
                         if !fs.is_source() {
                             return 4i32
@@ -276,7 +312,7 @@ priv fn s8_boat_check_water(srv: ServerState, aabb: xb_math.Aabb) -> (bool, f64)
     let z0 = xb_math.floor_f64(aabb.min_z)
     let z1 = xb_math.ceil_f64(aabb.max_z)
     let in_water = false
-    let water_level = -1000000.0
+    let water_level = -1.7976931348623157e308
     let bx = x0
     while bx < x1 {
         let by = y0
@@ -286,7 +322,8 @@ priv fn s8_boat_check_water(srv: ServerState, aabb: xb_math.Aabb) -> (bool, f64)
                 let fs = s8_fluid_at(srv, bx, by, bz)
                 if s8_is_water_state(fs) {
                     let fh = s8_fluid_height_at(srv, bx, by, bz)
-                    let height = by.to_f64() + fh
+                    // Vanilla `AbstractBoat.checkInWater`: `float height = y + fluidState.getHeight(...)`.
+                    let height = (by.to_f32() + fh.to_f32()).to_f64()
                     if height > water_level {
                         water_level = height
                     }
@@ -334,11 +371,12 @@ priv fn s8_boat_water_level_above(srv: ServerState, aabb: xb_math.Aabb, last_yd:
             bx += 1
         }
         if !skip && block_height < 1.0f32 {
-            return by.to_f64() + block_height.to_f64()
+            // Vanilla `AbstractBoat.getWaterLevelAbove` returns `float`, widened to `f64`.
+            return (by.to_f32() + block_height).to_f64()
         }
         by += 1
     }
-    (max_y + 1).to_f64()
+    (max_y + 1).to_f32().to_f64()
 }
 
 priv fn s8_boat_ground_friction(srv: ServerState, aabb: xb_math.Aabb) -> f32 {
@@ -362,17 +400,34 @@ priv fn s8_boat_ground_friction(srv: ServerState, aabb: xb_math.Aabb) -> f32 {
                 let by = y0
                 while by < y1 {
                     if edges <= 0 || (by != y0 && by != y1 - 1) {
-                        if s8_block_at_solid(srv, bx, by, bz) {
+                        if s8_block_record_name(srv, bx, by, bz) == "minecraft:lily_pad" {
+                            by += 1
+                            continue
+                        }
+                        let hit = false
+                        if srv.block_registry is .Some(reg) {
+                            let st = s8_phys_block(srv, xb_math.BlockPos.new(bx, by, bz))
+                            if st != 0u32 {
+                                let boxes = reg.shapes.boxes(st)
+                                let (odx, odz) = reg.shapes.offset_delta(st, bx, bz)
+                                for bi in 0..boxes.len() {
+                                    let obs = s8_blockbox_world(boxes[bi], bx.to_f64() + odx, by.to_f64(), bz.to_f64() + odz)
+                                    if s8_aabb_intersects(slab, obs) {
+                                        hit = true
+                                        break
+                                    }
+                                }
+                            }
+                        } else if s8_block_at_solid(srv, bx, by, bz) {
                             let obs = xb_math.Aabb.new(
                                 bx.to_f64(), by.to_f64(), bz.to_f64(),
                                 bx.to_f64() + 1.0, by.to_f64() + 1.0, bz.to_f64() + 1.0,
                             )
-                            if obs.min_x < slab.max_x && obs.max_x > slab.min_x
-                                && obs.min_y < slab.max_y && obs.max_y > slab.min_y
-                                && obs.min_z < slab.max_z && obs.max_z > slab.min_z {
-                                friction += s8_block_friction(srv, bx, by, bz)
-                                count += 1
-                            }
+                            hit = s8_aabb_intersects(slab, obs)
+                        }
+                        if hit {
+                            friction += s8_block_friction(srv, bx, by, bz)
+                            count += 1
                         }
                     }
                     by += 1
@@ -486,9 +541,73 @@ priv fn s8_is_redstone_conductor(srv: ServerState, bx: i32, by: i32, bz: i32) ->
     s8_block_at_solid(srv, bx, by, bz)
 }
 
+/// Returns true when `eid` has a live, reciprocal passenger link to an alive vehicle.
+priv fn s8_is_actively_riding(srv: ServerState, eid: i32) -> bool {
+    let .Some(vid) = srv.stage8.rider_vehicle.lookup(eid) else {
+        return false
+    }
+    if !s8_entity_alive(srv, vid.cast_signed()) {
+        return false
+    }
+    if srv.stage8.vehicle_passengers.get_view(vid) is .Some(list) {
+        for i in 0..list.len() {
+            if list[i] == eid {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Returns true when `peid` is a live, non-spectator, reciprocally linked passenger of `ueid`.
+priv fn s8_veh_passenger_live(srv: ServerState, ueid: u32, peid: i32) -> bool {
+    if peid <= 0i32 || srv.stage8.rider_vehicle.lookup(peid) != .Some(ueid) {
+        return false
+    }
+    if !s8_entity_alive(srv, peid) {
+        return false
+    }
+    if find_conn_by_entity_id(srv, peid) is .Some(pc) {
+        if srv.spectate_targets.contains(pc) {
+            return false
+        }
+        if srv.sessions.get_view(pc) is .Some(ps) {
+            if ps.vitals.dead || ps.vitals.gamemode == .Spectator {
+                return false
+            }
+        }
+        let pdim = s8_dim_to_u8(stage10_player_dim(srv.stage10, pc))
+        let vdim = s8_entity_dim_u8(srv, ueid.cast_signed())
+        if pdim != vdim {
+            return false
+        }
+    }
+    true
+}
+
+priv fn s8_veh_live_passenger_count(srv: ServerState, ueid: u32) -> u64 {
+    let n: u64 = 0u64
+    if srv.stage8.vehicle_passengers.get_view(ueid) is .Some(list) {
+        for i in 0..list.len() {
+            if s8_veh_passenger_live(srv, ueid, list[i]) {
+                n += 1u64
+            }
+        }
+    }
+    n
+}
+
 priv fn s8_veh_first_passenger(srv: ServerState, ueid: u32) -> i32 {
-    match srv.stage8.vehicle_passengers.lookup(ueid) {
-        .Some(list) => if list.len() > 0u64 { list[0] } else { 0i32 },
+    match srv.stage8.vehicle_passengers.get_view(ueid) {
+        .Some(list) => {
+            for i in 0..list.len() {
+                let peid = list[i]
+                if s8_veh_passenger_live(srv, ueid, peid) {
+                    return peid
+                }
+            }
+            0i32
+        },
         .None => 0i32,
     }
 }
@@ -499,6 +618,27 @@ priv fn s8_boat_controlling_player(srv: ServerState, ueid: u32) -> i32 {
         return 0i32
     }
     if find_conn_by_entity_id(srv, first).is_some() { first } else { 0i32 }
+}
+
+priv fn s8_eject_passengers(mut srv: ServerState, ueid: u32) needs { xb_net.NetTransport } {
+    let plist = match srv.stage8.vehicle_passengers.lookup(ueid) {
+        .Some(l) => s8_copy_i32_vec(l.view_of()),
+        .None => [],
+    }
+    let ejected = false
+    let pi: u64 = plist.len()
+    while pi > 0u64 {
+        pi -= 1u64
+        let pid = plist[pi]
+        if s8_veh_passenger_live(srv, ueid, pid) {
+            if s8_dismount_entity(mut srv, pid, true, true) {
+                ejected = true
+            }
+        }
+    }
+    if ejected {
+        tr_note_relationship_change(mut srv, ueid.cast_signed())
+    }
 }
 
 priv fn s8_tick_boat(
@@ -541,15 +681,7 @@ priv fn s8_tick_boat(
         st.out_of_control_ticks = 0.0
     }
     if st.out_of_control_ticks >= 60.0 {
-        let plist = match srv.stage8.vehicle_passengers.lookup(ueid) {
-            .Some(l) => s8_copy_i32_vec(l.view_of()),
-            .None => [],
-        }
-        for i in 0..plist.len() {
-            if find_conn_by_entity_id(srv, plist[i]) is .Some(pc) {
-                let _ = s8_dismount_player(mut srv, pc, plist[i])
-            }
-        }
+        s8_eject_passengers(mut srv, ueid)
     }
     let controlling = s8_boat_controlling_player(srv, ueid)
     let on_ground = false
@@ -564,7 +696,8 @@ priv fn s8_tick_boat(
         if st.boat_old_status == 0 && st.boat_status != 0 && st.boat_status != 1 {
             st.water_level = feet + 1.0
             let wla = s8_boat_water_level_above(srv, aabb, st.last_yd)
-            let target_y = (wla - height) + 0.101
+            // Vanilla `AbstractBoat.floatBoat`: `(float) getWaterLevelAbove() - getBbHeight()` widened + `0.101`.
+            let target_y = (wla.to_f32() - height.to_f32()).to_f64() + 0.101
             let moved = xb_math.Aabb.new(aabb.min_x, aabb.min_y + (target_y - feet), aabb.min_z, aabb.max_x, aabb.max_y + (target_y - feet), aabb.max_z)
             if !s8_box_collides(srv, moved) {
                 feet = target_y
@@ -593,7 +726,10 @@ priv fn s8_tick_boat(
             vz = vz * f
             st.delta_rotation = st.delta_rotation * f
             if buoyancy > 0.0 {
-                vy = (vy + buoyancy * 0.06153846153846154) * 0.75
+                // Match Vanilla/Rust `GRAVITY_BUOYANCY_RATIO = 0.04 / 0.65` (IEEE-754 f64 div).
+                let ratio = 0.04 / 0.65
+                let lift = buoyancy * ratio
+                vy = (vy + lift) * 0.75
             }
         }
         let aabb2 = s8_veh_aabb(.Boat, x, feet, z)
@@ -604,11 +740,11 @@ priv fn s8_tick_boat(
             z += mv.z
         }
         let og = mv.on_ground
+        st.last_yd = vy
         let rest = s8_restitute_move(srv, feet, x, z, vx, vy, vz, mv.x, mv.y, mv.z, 0.04, 1.0, false)
         vx = rest.0
         vy = rest.1
         vz = rest.2
-        st.last_yd = vy
         let below_fs = s8_fluid_at(srv, xb_math.floor_f64(x), xb_math.floor_f64(feet) - 1, xb_math.floor_f64(z))
         let below_water = s8_is_water_state(below_fs)
         if og || below_water {
@@ -759,11 +895,15 @@ priv fn s8_tick_minecart(
                         if fwd != back || left != right {
                             let left_i: f64 = if left == right { 0.0 } else if left { 1.0 } else { -1.0 }
                             let fwd_i: f64 = if fwd == back { 0.0 } else if fwd { 1.0 } else { -1.0 }
+                            let len_sqr = left_i * left_i + fwd_i * fwd_i
+                            let s = if len_sqr > 1.0 { 1.0 / len_sqr.sqrt() } else { 1.0 }
+                            let sx_in = left_i * s
+                            let sz_in = fwd_i * s
                             let rad = ps.yaw * 0.017453292f32
                             let sn = xb_math.sin_f32(rad).to_f64()
                             let cs = xb_math.cos_f32(rad).to_f64()
-                            let ix = left_i * cs - fwd_i * sn
-                            let iz = fwd_i * cs + left_i * sn
+                            let ix = sx_in * cs - sz_in * sn
+                            let iz = sz_in * cs + sx_in * sn
                             let own_dist = vx * vx + vz * vz
                             if own_dist < 0.01 {
                                 vx += ix * 0.001
@@ -806,12 +946,9 @@ priv fn s8_tick_minecart(
         x = x0 + xd2 * progress
         z = z0 + zd2 * progress
         feet = y
-        let plist_n = match srv.stage8.vehicle_passengers.lookup(ueid) {
-            .Some(l) => l.len(),
-            .None => 0u64,
-        };
+        let plist_n = s8_veh_live_passenger_count(srv, ueid)
         let scale = if plist_n > 0u64 { 0.75 } else { 1.0 }
-        let max_speed = if in_water { 0.2 } else { 0.4 }
+        let max_speed = (if in_water { 0.2 } else { 0.4 }) * (if is_furnace { 0.5 } else { 1.0 })
         let dx = scale * vx
         let dz = scale * vz
         if dx > max_speed { dx = max_speed } else if dx < -max_speed { dx = -max_speed }
@@ -855,12 +992,14 @@ priv fn s8_tick_minecart(
                 .Some(slots) => xb_block_entities.comparator_signal_from_slots(slots.view_of()).to_i32(),
                 .None => 0i32,
             }
-            let keep: f64 = 0.98 + (15 - signal).to_f64() * 0.001
+            // Vanilla `AbstractMinecartContainer.applyNaturalSlowdown`: `keep` is computed in `f32`.
+            let keep_f: f32 = 0.98f32 + (15 - signal).to_f32() * 0.001f32
             if in_water {
-                keep = keep * 0.949999988079071
+                keep_f = keep_f * 0.95f32
             }
+            let keep = keep_f.to_f64()
             sx = vx * keep
-            sy = 0.0
+            sy = vy * 0.0
             sz = vz * keep
         } else if is_furnace {
             let (push_x, push_z) = srv.stage8.vehicle_push.lookup(ueid) ?? (0.0, 0.0)
@@ -895,6 +1034,7 @@ priv fn s8_tick_minecart(
                 sz = sz * 0.98
             }
             sx = sx * factor
+            sy = vy * 0.0
             sz = sz * factor
             if in_water {
                 sx = sx * 0.949999988079071
@@ -903,6 +1043,7 @@ priv fn s8_tick_minecart(
             }
         } else {
             sx = sx * factor
+            sy = vy * 0.0
             sz = sz * factor
             if in_water {
                 sx = sx * 0.949999988079071
@@ -960,7 +1101,7 @@ priv fn s8_tick_minecart(
         }
         st.fall_distance = 0.0
     } else {
-        let max_speed = if in_water { 0.2 } else { 0.4 }
+        let max_speed = (if in_water { 0.2 } else { 0.4 }) * (if is_furnace { 0.5 } else { 1.0 })
         if vx > max_speed { vx = max_speed } else if vx < -max_speed { vx = -max_speed }
         if vz > max_speed { vz = max_speed } else if vz < -max_speed { vz = -max_speed }
         if on_ground {
@@ -996,17 +1137,16 @@ priv fn s8_tick_minecart(
             st.fall_distance = 0.0
         }
     }
+    if is_activator_rail && powered && srv.stage8.vehicle_passengers.contains(ueid) {
+        s8_eject_passengers(mut srv, ueid)
+    }
     if is_activator_rail {
         if s8_veh_is_hopper(srv, ueid) {
             srv.stage8.vehicle_enabled.insert(ueid, !powered)
         }
-        if s8_veh_is_tnt(srv, ueid) {
-            if powered {
-                let cur = srv.stage8.vehicle_tnt_fuse.lookup(ueid) ?? -1i32
-                if cur < 0 {
-                    srv.stage8.vehicle_tnt_fuse.insert(ueid, 80i32)
-                }
-            }
+        if is_tnt && powered && (srv.stage8.vehicle_tnt_fuse.lookup(ueid) ?? -1i32) == -1i32
+            && effective_world_tnt_explodes(srv) {
+            srv.stage8.vehicle_tnt_fuse.insert(ueid, 80i32)
         }
     }
     if is_tnt {
@@ -1021,9 +1161,9 @@ priv fn s8_tick_minecart(
         }
         // `MinecartTNT.hurtServer`: fire/explosion ignites a short fuse
         // (`rand(20) + rand(20)`).
-        if (srv.stage8.vehicle_tnt_fuse.lookup(ueid) ?? -1i32) < 0 {
+        if fuse == -1i32 {
             let bname = s8_block_record_name(srv, floor_to_i32(x), floor_to_i32(feet + 0.1), floor_to_i32(z))
-            if bname == "minecraft:fire" || bname == "minecraft:lava" {
+            if (bname == "minecraft:fire" || bname == "minecraft:lava") && effective_world_tnt_explodes(srv) {
                 let f = srv.stage8.rng.next_int_bounded(20) + srv.stage8.rng.next_int_bounded(20)
                 srv.stage8.vehicle_tnt_fuse.insert(ueid, f)
             }
@@ -1119,6 +1259,7 @@ priv fn s8_hopper_cart_pickup_area(mut srv: ServerState, ueid: u32, area: xb_mat
             if !srv.play_conns.is_empty() {
                 tr_remove_entity(mut srv, ieid)
             }
+            tr_forget_item(mut srv, ieid)
             moved = true
         }
     }
@@ -1234,11 +1375,15 @@ priv fn s8_boat_player_push(mut srv: ServerState, ueid: u32, x: f64, feet: f64, 
     let box = s8_veh_aabb(.Boat, x, feet, z)
     let ax: f64 = 0.0
     let az: f64 = 0.0
-    let vdim = srv.stage8.entity_dims.lookup(ueid.cast_signed()) ?? 0u8
+    let vdim = s8_entity_dim_u8(srv, ueid.cast_signed())
+    let has_riders = !srv.stage8.rider_vehicle.is_empty()
     let skeys = srv.sessions.keys_view()
     for i in 0..skeys.len() {
         if srv.sessions.get_view(skeys[i]) is .Some(ps) {
-            if ps.vitals.dead || ps.vitals.gamemode == .Spectator {
+            if ps.vitals.dead || ps.vitals.gamemode == .Spectator || srv.spectate_targets.contains(skeys[i]) {
+                continue
+            }
+            if has_riders && s8_is_actively_riding(srv, ps.entity_id) {
                 continue
             }
             if s8_dim_to_u8(stage10_player_dim(srv.stage10, skeys[i])) != vdim {
@@ -1280,7 +1425,8 @@ priv fn s8_veh_push_entities(mut srv: ServerState, ueid: u32, x: f64, feet: f64,
     let push_all = rideable && speed_sqr >= 0.01
     let add_x: f64 = 0.0
     let add_z: f64 = 0.0
-    let vdim = srv.stage8.entity_dims.lookup(ueid.cast_signed()) ?? 0u8
+    let vdim = s8_entity_dim_u8(srv, ueid.cast_signed())
+    let has_riders = !srv.stage8.rider_vehicle.is_empty()
     let n = srv.stage8.mobs.hot.len()
     let hits: Vec<u32> = Vec.new()
     {
@@ -1291,6 +1437,9 @@ priv fn s8_veh_push_entities(mut srv: ServerState, ueid: u32, x: f64, feet: f64,
             }
             let other = v.entity_id[i]
             if other == ueid {
+                continue
+            }
+            if has_riders && s8_is_actively_riding(srv, other.cast_signed()) {
                 continue
             }
             let ed = srv.stage8.entity_dims.lookup(other.cast_signed()) ?? 0u8
@@ -1380,8 +1529,12 @@ priv fn s8_veh_push_entities(mut srv: ServerState, ueid: u32, x: f64, feet: f64,
         let py: f64 = 0.0
         let pz: f64 = 0.0
         if srv.sessions.get_view(conn) is .Some(ps) {
-            let pdim = srv.stage10.player_dims.lookup(conn) ?? xb_survival.SurvivalDim.Overworld
-            if s8_dim_to_u8(pdim) == vdim && !ps.vitals.dead {
+            let pdim = stage10_player_dim(srv.stage10, conn)
+            if s8_dim_to_u8(pdim) == vdim
+                && !ps.vitals.dead
+                && ps.vitals.gamemode != .Spectator
+                && !srv.spectate_targets.contains(conn)
+                && (!has_riders || !s8_is_actively_riding(srv, ps.entity_id)) {
                 px = ps.x
                 py = ps.y
                 pz = ps.z
@@ -1421,7 +1574,29 @@ priv fn s8_veh_push_entities(mut srv: ServerState, ueid: u32, x: f64, feet: f64,
     (add_x, add_z)
 }
 
-priv fn s8_tick_vehicles(mut srv: ServerState) needs { xb_net.NetTransport } {
+priv fn s8_boat_board_entities(mut srv: ServerState, boat: u32, x: f64, feet: f64, z: f64) needs { xb_net.NetTransport } {
+    if s8_boat_controlling_player(srv, boat) > 0 { return }
+    let area = s8_veh_aabb(.Boat, x, feet, z).inflate(0.2, -0.01, 0.2)
+    let dim = s8_entity_dim_u8(srv, boat.cast_signed())
+    let hits: Vec<i32> = []
+    {
+        let v = srv.stage8.mobs.hot.view_of()
+        for i in 0..srv.stage8.mobs.hot.len() {
+            let id = v.entity_id[i].cast_signed()
+            if !v.alive[i] || id == boat.cast_signed() || (v.x[i] - x).abs() > 2.0 || (v.z[i] - z).abs() > 2.0 { continue }
+            let .Some(kind) = xb_mobs.MobKind.from_id(v.kind_id[i]) else { continue }
+            if is_vehicle_kind(kind) || s8_entity_dim_u8(srv, id) != dim || s8_is_actively_riding(srv, id) { continue }
+            let spec = xb_mobs.mob_spec(kind)
+            if spec.width >= area.max_x - area.min_x - 0.4 { continue }
+            let r = spec.width * 0.5
+            if v.x[i] + r > area.min_x && v.x[i] - r < area.max_x && v.y[i] + spec.height > area.min_y
+                && v.y[i] < area.max_y && v.z[i] + r > area.min_z && v.z[i] - r < area.max_z { hits.push(id) }
+        }
+    }
+    for i in 0..hits.len() { let _ = s8_mount_entity(mut srv, hits[i], boat.cast_signed()) }
+}
+
+priv fn s8_tick_vehicles(mut srv: ServerState) needs { xb_net.NetTransport, xb_plugins.HotLoader } {
     let n = srv.stage8.mobs.hot.len()
     if n == 0u64 {
         return
@@ -1468,12 +1643,21 @@ priv fn s8_tick_vehicles(mut srv: ServerState) needs { xb_net.NetTransport } {
             start_x = x
             start_z = z
         }
-        let vdim = srv.stage8.entity_dims.lookup(eid_u32.cast_signed()) ?? 0u8
-        srv.stage8.phys_dim = vdim
+        let vdim = s8_entity_dim_u8(srv, eid_u32.cast_signed())
+        let (dim_swapped, prev_active, prev_phys) = s8_veh_dim_enter(mut srv, vdim)
         if kind == .Minecart {
             s8_veh_sync_container(mut srv, eid_u32)
         }
         let st = s8_veh_state(srv, eid_u32, kind)
+        let hurt_changed = false
+        if st.hurt_time > 0i32 {
+            st.hurt_time -= 1i32
+            hurt_changed = true
+        }
+        if st.hurt_damage > 0.0f32 {
+            st.hurt_damage -= 1.0f32
+            hurt_changed = true
+        }
         let res = if kind == .Boat {
             s8_tick_boat(mut srv, eid_u32, mut x, mut feet, mut z, mut vx, mut vy, mut vz, st)
         } else {
@@ -1491,9 +1675,7 @@ priv fn s8_tick_vehicles(mut srv: ServerState) needs { xb_net.NetTransport } {
                 s8_hopper_cart_suck(mut srv, eid_u32, res.0, res.1, res.2)
             }
             if s8_veh_is_tnt(srv, eid_u32) && (srv.stage8.vehicle_tnt_fuse.lookup(eid_u32) ?? -1i32) == -2i32 {
-                let speed_sqr = (srv.stage8.vehicle_push.lookup(eid_u32) ?? (0.0, 0.0)).0
                 pending_tnt.push((eid_u32, res.0, res.1, res.2, vdim))
-                let _ = speed_sqr
                 srv.stage8.vehicle_tnt_fuse.insert(eid_u32, -3i32)
             }
         }
@@ -1515,11 +1697,19 @@ priv fn s8_tick_vehicles(mut srv: ServerState) needs { xb_net.NetTransport } {
             }
         }
         if kind == .Boat {
+            s8_boat_board_entities(mut srv, eid_u32, res.0, res.1, res.2)
             let (bpx, bpz) = s8_boat_player_push(mut srv, eid_u32, res.0, res.1, res.2)
             push_dx = bpx
             push_dz = bpz
         }
+        s8_veh_dim_leave(mut srv, dim_swapped, prev_active, prev_phys)
+        if !srv.stage8.mobs.contains(eid_u32) {
+            continue
+        }
         srv.stage8.vehicle_state.insert(eid_u32, new_st)
+        if hurt_changed {
+            s8_sync_mob_metadata(mut srv, eid_u32)
+        }
         if kind == .Minecart && (srv.stage8.vehicle_tnt_fuse.lookup(eid_u32) ?? -1i32) == -3i32 {
             continue
         }
@@ -1536,34 +1726,23 @@ priv fn s8_tick_vehicles(mut srv: ServerState) needs { xb_net.NetTransport } {
             v.pitch[i] = pitch
         }
     }
-    srv.stage8.phys_dim = 0u8
     for ti in 0..pending_tnt.len() {
         let (ueid, tx, ty, tz, tdim) = pending_tnt[ti]
         let speed_sqr = (srv.stage8.vehicle_push.lookup(ueid) ?? (0.0, 0.0)).0
-        let rnd = srv.stage8.rng.next_double()
-        let speed = std.f64.min(speed_sqr.sqrt(), 5.0)
-        let power = 4.0f32 + (rnd * 1.5 * speed).to_f32()
-        let eid_signed = ueid.cast_signed()
-        s8_broadcast_mob_remove_at(mut srv, ueid, tx, tz)
-        let _ = srv.stage8.last_sent_pos.remove(ueid)
-        let _ = srv.stage8.last_sent_on_fire.remove(ueid)
-        s8_cleanup_entity_state(mut srv, eid_signed)
-        let _ = srv.stage8.mobs.despawn_mob(ueid)
-        let cart_tnt_drop_all = !srv.stage7.gamerules.tnt_explosion_drop_decay
-        let blast = Blast.normal(tdim, tx, ty, tz, power)
-        blast.source = eid_signed
-        blast.drop_all = cart_tnt_drop_all
-        let _ = explode(mut srv, blast)
+        pe_explode_tnt_minecart(mut srv, ueid, tdim, tx, ty, tz, speed_sqr, -1)
     }
 }
 
 
-/// Right-click on a boat or minecart. Returns true when the interaction was consumed.
+/// Right-click on a boat or minecart, checking the packet's `using_secondary_action`
+/// flag independently of the session's last `PlayerInput` shift state.
+/// Returns true when the interaction was consumed.
 pub fn s8_vehicle_interact(
     mut srv: ServerState,
     conn_raw: u64,
     entity_id: i32,
     sneaking: bool,
+    using_secondary_action: bool,
 ) -> bool needs { xb_net.NetTransport } {
     if entity_id <= 0 {
         return false
@@ -1585,6 +1764,9 @@ pub fn s8_vehicle_interact(
     if !alive {
         return false
     }
+    if !ir_can_interact_mob(srv, conn_raw, entity_id) {
+        return false
+    }
     let peid: i32 = 0
     let ok = false
     if srv.sessions.get_view(conn_raw) is .Some(s) {
@@ -1599,7 +1781,9 @@ pub fn s8_vehicle_interact(
     if srv.stage8.rider_vehicle.lookup(peid) is .Some(v) {
         if v == ueid {
             if sneaking {
-                let _ = s8_dismount_player(mut srv, conn_raw, peid)
+                if s8_dismount_player(mut srv, conn_raw, peid) {
+                    tr_note_relationship_change(mut srv, entity_id)
+                }
             }
             return true
         }
@@ -1646,18 +1830,48 @@ pub fn s8_vehicle_interact(
     if vname == "minecraft:tnt_minecart" {
         return false
     }
-    if sneaking {
+    if sneaking || using_secondary_action {
         return false
     }
     let cap: u64 = s8_vehicle_max_passengers(srv, ueid)
-    let cur = match srv.stage8.vehicle_passengers.lookup(ueid) {
-        .Some(l) => l.len(),
-        .None => 0u64,
+    let pruned = false
+    let pruned_count: u64 = 0u64
+    let last_pruned: i32 = 0i32
+    if srv.stage8.vehicle_passengers.remove(ueid) is .Some(old_list) {
+        let live_list: Vec<i32> = Vec.with_capacity(old_list.len())
+        for i in 0..old_list.len() {
+            let pid = old_list[i]
+            if s8_veh_passenger_live(srv, ueid, pid) {
+                live_list.push(pid)
+            } else {
+                pruned = true
+                pruned_count += 1u64
+                last_pruned = pid
+                if srv.stage8.rider_vehicle.lookup(pid) == .Some(ueid) {
+                    let _ = srv.stage8.rider_vehicle.remove(pid)
+                    let _ = xb_mobs.dismount_vehicle(mut srv.stage8.mobs, pid.cast_unsigned())
+                    let _ = srv.stage8.player_vehicle_last_good.remove(pid)
+                }
+            }
+        }
+        if !live_list.is_empty() {
+            srv.stage8.vehicle_passengers.insert(ueid, move live_list)
+        }
     }
+    if pruned {
+        let notify_eid = if pruned_count == 1u64 { last_pruned } else { 0i32 }
+        s8_send_vehicle_metadata_passengers_for(mut srv, ueid, notify_eid)
+        tr_note_relationship_change(mut srv, entity_id)
+    }
+    let cur = s8_veh_live_passenger_count(srv, ueid)
     if cur >= cap {
         return false
     }
-    s8_mount_player(mut srv, conn_raw, peid, ueid, kind)
+    let mounted = s8_mount_player(mut srv, conn_raw, peid, ueid, kind)
+    if mounted {
+        tr_note_relationship_change(mut srv, entity_id)
+    }
+    mounted
 }
 
 /// Player input flags hook: sneak dismounts a ridden vehicle, and flags feed cart shove.
@@ -1667,9 +1881,11 @@ pub fn handle_vehicle_input(
     flags: u8,
 ) needs { xb_net.NetTransport } {
     let peid: i32 = 0
+    let can_drive = false
     let have = false
     if srv.sessions.get_view(conn_raw) is .Some(s) {
         peid = s.entity_id
+        can_drive = !s.vitals.dead && s.vitals.gamemode != .Spectator && !srv.spectate_targets.contains(conn_raw)
         have = true
     }
     if !have {
@@ -1677,7 +1893,18 @@ pub fn handle_vehicle_input(
     }
     let shift = (flags & xb_proto.INPUT_SHIFT) != 0u8
     if shift && srv.stage8.rider_vehicle.lookup(peid).is_some() {
-        let _ = s8_dismount_player(mut srv, conn_raw, peid)
+        if s8_is_actively_riding(srv, peid) {
+            if s8_dismount_player(mut srv, conn_raw, peid) {
+                tr_note_relationship_change(mut srv, peid)
+            }
+        } else {
+            let _ = srv.stage8.rider_vehicle.remove(peid)
+            let _ = srv.stage8.player_vehicle_last_good.remove(peid)
+        }
+        let _ = srv.stage8.player_input.remove(peid)
+        return
+    }
+    if !can_drive {
         let _ = srv.stage8.player_input.remove(peid)
         return
     }
@@ -1693,8 +1920,10 @@ pub fn handle_paddle_boat_pkt(
     let peid: i32 = 0
     let have = false
     if srv.sessions.get_view(conn_raw) is .Some(s) {
-        peid = s.entity_id
-        have = true
+        if !s.vitals.dead && s.vitals.gamemode != .Spectator && !srv.spectate_targets.contains(conn_raw) {
+            peid = s.entity_id
+            have = true
+        }
     }
     if !have {
         return
@@ -1702,6 +1931,9 @@ pub fn handle_paddle_boat_pkt(
     let .Some(ueid) = srv.stage8.rider_vehicle.lookup(peid) else { return }
     let .Some(kind) = srv.stage8.mobs.kind_of(ueid) else { return }
     if kind != .Boat {
+        return
+    }
+    if s8_boat_controlling_player(srv, ueid) != peid {
         return
     }
     let st = s8_veh_state(srv, ueid, kind)
@@ -1732,11 +1964,15 @@ pub fn handle_move_vehicle_pkt(
     mv: xb_proto.MoveVehicleSb,
 ) needs { xb_net.NetTransport } {
     let .Some(s) = srv.sessions.remove(conn_raw) else { return }
-    if std.f64.is_nan(mv.x) || std.f64.is_nan(mv.y) || std.f64.is_nan(mv.z)
+    if !std.f64.is_finite(mv.x) || !std.f64.is_finite(mv.y) || !std.f64.is_finite(mv.z)
         || !std.f32.is_finite(mv.y_rot) || !std.f32.is_finite(mv.x_rot) {
         let cid = s.conn_id
         srv.sessions.insert(conn_raw, move s)
         xb_net.NetTransport.disconnect(cid, "multiplayer.disconnect.invalid_vehicle_movement")
+        return
+    }
+    if s.vitals.dead || s.vitals.gamemode == .Spectator || srv.spectate_targets.contains(conn_raw) {
+        srv.sessions.insert(conn_raw, move s)
         return
     }
     let peid = s.entity_id
@@ -1744,12 +1980,17 @@ pub fn handle_move_vehicle_pkt(
         srv.sessions.insert(conn_raw, move s)
         return
     }
+    if !ir_mob_alive(srv, ueid) {
+        srv.sessions.insert(conn_raw, move s)
+        return
+    }
     let .Some(kind) = srv.stage8.mobs.kind_of(ueid) else {
         srv.sessions.insert(conn_raw, move s)
         return
     }
+    let is_root = s8_root_vehicle_of(srv, peid) == .Some(ueid.cast_signed())
     let first_p = s8_veh_first_passenger(srv, ueid)
-    let controlled = kind == .Boat && first_p == peid
+    let controlled = is_root && kind == .Boat && first_p == peid
     if !controlled {
         let far = match srv.stage8.mobs.pos_of(ueid) {
             .Some((fx, fy, fz)) => {
@@ -1798,12 +2039,14 @@ pub fn handle_move_vehicle_pkt(
     let vel_y: f64 = 0.0
     let vel_z: f64 = 0.0
     let old_yaw: f32 = 0.0f32
+    let old_pitch: f32 = 0.0f32
     if row < srv.stage8.mobs.hot.len() {
         let v = srv.stage8.mobs.hot.view_of()
         vel_x = v.vx[row]
         vel_y = v.vy[row]
         vel_z = v.vz[row]
         old_yaw = v.yaw[row]
+        old_pitch = v.pitch[row]
     }
     let first_x = vx
     let first_y = feet
@@ -1815,7 +2058,7 @@ pub fn handle_move_vehicle_pkt(
     let expected_dist = vel_x * vel_x + vel_y * vel_y + vel_z * vel_z
     let moved_dist = x_dist * x_dist + y_dist * y_dist + z_dist * z_dist
     if moved_dist - expected_dist > 100.0 {
-        s8_send_move_vehicle_cb(mut srv, s.conn_id, vx, feet, vz, old_yaw, target_xrot)
+        s8_send_move_vehicle_cb(mut srv, s.conn_id, vx, feet, vz, old_yaw, old_pitch)
         srv.stage8.player_vehicle_last_reset.insert(peid, srv.tick)
         srv.sessions.insert(conn_raw, move s)
         return
@@ -1823,6 +2066,8 @@ pub fn handle_move_vehicle_pkt(
     let delta_x = target_x - last_good.0
     let delta_y = target_y - last_good.1
     let delta_z = target_z - last_good.2
+    let vdim = s8_entity_dim_u8(srv, ueid.cast_signed())
+    let (dim_swapped, prev_active, prev_phys) = s8_veh_dim_enter(mut srv, vdim)
     let old_box = s8_veh_aabb(.Boat, vx, feet, vz)
     let box = s8_veh_aabb(.Boat, vx, feet, vz)
     let mvres = s8_sweep_aabb_ctx(srv, box, delta_x, delta_y, delta_z, s8_ctx_moving(feet))
@@ -1831,7 +2076,7 @@ pub fn handle_move_vehicle_pkt(
     let new_z = vz + mvres.z
     let x_dist2 = target_x - new_x
     let y_dist2 = target_y - new_feet
-    if y_dist2 > -0.5 || y_dist2 < 0.5 {
+    if y_dist2 > -0.5 && y_dist2 < 0.5 {
         y_dist2 = 0.0
     }
     let z_dist2 = target_z - new_z
@@ -1840,16 +2085,9 @@ pub fn handle_move_vehicle_pkt(
     let snap_back = (fail && !s8_box_collides(srv, old_box))
         || (s8_box_collides(srv, target_box) && !s8_box_collides(srv, old_box))
     if snap_back {
-        if row < srv.stage8.mobs.hot.len() {
-            let v = srv.stage8.mobs.hot.view_of_mut()
-            v.x[row] = vx
-            v.y[row] = feet
-            v.z[row] = vz
-            v.yaw[row] = target_yaw
-            v.pitch[row] = target_xrot
-        }
+        s8_veh_dim_leave(mut srv, dim_swapped, prev_active, prev_phys)
         let _ = srv.stage8.last_sent_pos.remove(ueid)
-        s8_send_move_vehicle_cb(mut srv, s.conn_id, vx, feet, vz, target_yaw, target_xrot)
+        s8_send_move_vehicle_cb(mut srv, s.conn_id, vx, feet, vz, old_yaw, old_pitch)
         srv.stage8.player_vehicle_last_reset.insert(peid, srv.tick)
         srv.sessions.insert(conn_raw, move s)
         return
@@ -1869,6 +2107,7 @@ pub fn handle_move_vehicle_pkt(
     let in_water = s8_is_water_state(feet_fs)
     let below_fs = s8_fluid_at(srv, xb_math.floor_f64(target_x), xb_math.floor_f64(target_y) - 1, xb_math.floor_f64(target_z))
     let below_water = s8_is_water_state(below_fs)
+    s8_veh_dim_leave(mut srv, dim_swapped, prev_active, prev_phys)
     st.last_yd = client_dy
     if mv.on_ground || in_water {
         st.fall_distance = 0.0
@@ -1919,19 +2158,38 @@ pub fn s8_on_session_closed(
     }
     let _ = srv.stage8.conn_entity.remove(conn_raw)
     if have {
-        if srv.stage8.rider_vehicle.lookup(peid).is_some() {
-            let handled = false
-            let root_opt = s8_root_vehicle_of(srv, peid)
-            if root_opt is .Some(root_e) {
-                if s8_tree_has_one_player(srv, root_e.cast_unsigned()) {
-                    persistence_cache_root_vehicle(mut srv, peid)
-                    s8_remove_entity_tree(mut srv, root_e.cast_unsigned())
-                    handled = true
+        let peid_u = peid.cast_unsigned()
+        if srv.stage8.vehicle_passengers.get_view(peid_u) is .Some(raw_plist) {
+            let plist: Vec<i32> = Vec.with_capacity(raw_plist.len())
+            for i in 0..raw_plist.len() {
+                plist.push(raw_plist[i])
+            }
+            let pi: u64 = plist.len()
+            while pi > 0u64 {
+                pi -= 1u64
+                let pid = plist[pi]
+                if srv.stage8.rider_vehicle.lookup(pid) == .Some(peid_u) {
+                    let _ = s8_dismount_entity(mut srv, pid, false, true)
                 }
             }
-            if !handled {
-                let _ = s8_dismount_entity(mut srv, peid, false, true)
+            let _ = srv.stage8.vehicle_passengers.remove(peid_u)
+            tr_note_relationship_change(mut srv, peid)
+        }
+        if srv.stage8.rider_vehicle.lookup(peid).is_some() {
+            let unload_root_u: u32 = 0u32
+            if s8_root_vehicle_of(srv, peid) is .Some(root_e) {
+                if root_e > 0i32 && s8_tree_has_one_player(srv, root_e.cast_unsigned()) {
+                    persistence_cache_root_vehicle(mut srv, peid)
+                    unload_root_u = root_e.cast_unsigned()
+                }
             }
+            // Match Rust `PlayerList.remove`: detach and broadcast SetPassengers
+            // before unloading the vehicle tree so viewers never see implicit clears.
+            let _ = s8_dismount_entity(mut srv, peid, false, true)
+            if unload_root_u != 0u32 {
+                s8_remove_entity_tree(mut srv, unload_root_u)
+            }
+            tr_note_relationship_change(mut srv, peid)
         }
         s8_waypoint_remove_player(mut srv, peid)
         let _ = srv.stage8.player_input.remove(peid)
@@ -2121,681 +2379,5 @@ let tab: Vec<f64> = [
         theta = -theta
     }
     theta
-}
-
-
-priv fn s8_chunk_visible(recv_x: f64, recv_z: f64, view_dist: i32, cx: i32, cz: i32) -> bool {
-    let rcx = xb_math.floor_f64(recv_x) >> 4
-    let rcz = xb_math.floor_f64(recv_z) >> 4
-    let dx = (cx - rcx).abs().to_i64() - 1i64
-    let dz = (cz - rcz).abs().to_i64() - 1i64
-    if dx < 0i64 { dx = 0i64 }
-    if dz < 0i64 { dz = 0i64 }
-    let vd = view_dist.to_i64()
-    dx * dx + dz * dz < vd * vd
-}
-
-priv fn s8_waypoint_attr_range(srv: ServerState, eid: i32, attr: str) -> f64 {
-    let key = s7_attr_key(eid, attr)
-    match srv.stage7.player_attributes.lookup(key) {
-        .Some(v) => v,
-        .None => S8_WAYPOINT_TRANSMIT_RANGE,
-    }
-}
-
-/// Current locator icon of a waypoint source (`style`, `has_color`, `rgb`).
-pub fn s8_waypoint_icon_of(srv: ServerState, source_eid: i32) -> (str, bool, i32) {
-    if source_eid > 0i32 {
-        if srv.stage8.waypoint_icons.get_view(source_eid) is .Some(ic) {
-            return (ic.style.clone(), ic.has_color, ic.color)
-        }
-    }
-    ("minecraft:default", false, 0i32)
-}
-
-/// Changes a source's waypoint icon and re-tracks it on every receiver.
-pub fn s8_waypoint_set_icon(
-    mut srv: ServerState,
-    source_eid: i32,
-    style: str,
-    has_color: bool,
-    color: i32,
-) needs { xb_net.NetTransport } {
-    if style == "minecraft:default" && !has_color {
-        let _ = srv.stage8.waypoint_icons.remove(source_eid)
-    } else {
-        srv.stage8.waypoint_icons.insert(
-            source_eid,
-            S8WaypointIcon { style: style.clone(), has_color, color },
-        )
-    }
-    let rkeys: Vec<i32> = []
-    {
-        let keys = srv.stage8.waypoint_rows.keys_view()
-        for i in 0..keys.len() {
-            rkeys.push(keys[i])
-        }
-    }
-    for ki in 0..rkeys.len() {
-        let recv_eid = rkeys[ki]
-        let rows_opt = srv.stage8.waypoint_rows.remove(recv_eid)
-        if rows_opt is .Some(rows) {
-            let kept: Vec<S8WaypointConn> = Vec.with_capacity(rows.len())
-            let had = false
-            for i in 0..rows.len() {
-                let r = rows[i]
-                if r.source_eid == source_eid {
-                    had = true
-                    if find_conn_by_entity_id(srv, recv_eid) is .Some(rc) {
-                        s8_waypoint_send(
-                            mut srv, rc, xb_proto.WAYPOINT_OP_UNTRACK,
-                            r.uuid_most, r.uuid_least, r.source_eid,
-                            xb_proto.WAYPOINT_KIND_EMPTY, 0, 0, 0, 0.0f32,
-                        )
-                    }
-                } else {
-                    kept.push(r)
-                }
-            }
-            if !kept.is_empty() {
-                srv.stage8.waypoint_rows.insert(recv_eid, move kept)
-            }
-            if had {
-                let _ = srv.stage8.waypoint_dirty.insert(recv_eid)
-            }
-        }
-    }
-}
-
-priv fn s8_team_color_rgb(name: str) -> Option<u32> {
-    match name {
-        "black" => .Some(0x000000u32),
-        "dark_blue" => .Some(0x0000AAu32),
-        "dark_green" => .Some(0x00AA00u32),
-        "dark_aqua" => .Some(0x00AAAAu32),
-        "dark_red" => .Some(0xAA0000u32),
-        "dark_purple" => .Some(0xAA00AAu32),
-        "gold" => .Some(0xFFAA00u32),
-        "gray" => .Some(0xAAAAAAu32),
-        "dark_gray" => .Some(0x555555u32),
-        "blue" => .Some(0x5555FFu32),
-        "green" => .Some(0x55FF55u32),
-        "aqua" => .Some(0x55FFFFu32),
-        "red" => .Some(0xFF5555u32),
-        "light_purple" => .Some(0xFF55FFu32),
-        "yellow" => .Some(0xFFFF55u32),
-        "white" => .Some(0xFFFFFFu32),
-        _ => .None,
-    }
-}
-
-/// Marks a player's waypoint source dirty after team colour/prefix/icon changes.
-pub fn s8_waypoint_mark_name_dirty(mut srv: ServerState, name: str) {
-    let conns = snapshot_play_conns(srv)
-    for i in 0..conns.len() {
-        if srv.sessions.get_view(conns[i]) is .Some(s) {
-            if s.name == name {
-                let _ = srv.stage8.waypoint_dirty.insert(s.entity_id)
-            }
-        }
-    }
-}
-
-priv fn s8_waypoint_send(
-    mut srv: ServerState,
-    conn_raw: u64,
-    op: u8,
-    id_most: u64,
-    id_least: u64,
-    source_eid: i32,
-    kind: u8,
-    x: i32,
-    y: i32,
-    z: i32,
-    azimuth: f32,
-) needs { xb_net.NetTransport } {
-    let style = "minecraft:default"
-    let color: Option<u32> = .None
-    if op != xb_proto.WAYPOINT_OP_UNTRACK && source_eid > 0i32 {
-        if srv.stage8.waypoint_icons.get_view(source_eid) is .Some(ic) {
-            style = ic.style.clone()
-            if ic.has_color {
-                color = .Some(ic.color.to_u32() & 16777215u32)
-            }
-        }
-        if color is .None {
-            if find_conn_by_entity_id(srv, source_eid) is .Some(psc) {
-                let pname = match srv.sessions.get_view(psc) {
-                    .Some(ps) => ps.name.clone(),
-                    .None => "",
-                }
-                if !pname.is_empty() {
-                    if srv.stage7.scoreboard.team_of(pname) is .Some(tn) {
-                        if srv.stage7.scoreboard.get_team_view(tn) is .Some(tv) {
-                            if !tv.color.is_empty() && tv.color != "reset" {
-                                color = s8_team_color_rgb(tv.color.clone())
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-    srv.writer.clear()
-    xb_proto.WaypointPacket {
-        operation: op,
-        id_most,
-        id_least,
-        style: style.clone(),
-        color,
-        kind,
-        x,
-        y,
-        z,
-        azimuth,
-    }.encode(mut srv.writer)
-    let _ = send_packet_from_writer(mut srv, xb_net.ConnId { raw: conn_raw }, xb_proto.PLAY_CB_WAYPOINT)
-}
-
-priv fn s8_waypoint_eval_receiver(
-    mut srv: ServerState,
-    conn_raw: u64,
-    receiver_eid: i32,
-) needs { xb_net.NetTransport } {
-    let rx: f64 = 0.0
-    let ry: f64 = 0.0
-    let rz: f64 = 0.0
-    let recv_spectator = false
-    let have_recv = false
-    if srv.sessions.get_view(conn_raw) is .Some(s) {
-        if s.entity_id == receiver_eid {
-            rx = s.x
-            ry = s.y
-            rz = s.z
-            recv_spectator = s.vitals.gamemode == .Spectator
-            have_recv = true
-        }
-    }
-    if !have_recv {
-        return
-    }
-    if !srv.stage7.gamerules.locator_bar {
-        if srv.stage8.waypoint_rows.remove(receiver_eid) is .Some(old_rows) {
-            for i in 0..old_rows.len() {
-                s8_waypoint_send(
-                    mut srv,
-                    conn_raw,
-                    xb_proto.WAYPOINT_OP_UNTRACK,
-                    old_rows[i].uuid_most,
-                    old_rows[i].uuid_least,
-                    old_rows[i].source_eid,
-                    xb_proto.WAYPOINT_KIND_EMPTY,
-                    0,
-                    0,
-                    0,
-                    0.0f32,
-                )
-            }
-        }
-        let _ = srv.stage8.waypoint_last_pos.remove(receiver_eid)
-        return
-    }
-    let view_dist = srv.config.clamped_view_distance().to_i32()
-    let recv_receive = s8_waypoint_attr_range(srv, receiver_eid, "waypoint_receive_range")
-    let old_rows: Vec<S8WaypointConn> = match srv.stage8.waypoint_rows.remove(receiver_eid) {
-        .Some(r) => move r,
-        .None => [],
-    }
-    let new_rows: Vec<S8WaypointConn> = Vec.with_capacity(old_rows.len() + 4u64)
-    let matched: Vec<bool> = Vec.with_capacity(old_rows.len())
-    for _ in 0..old_rows.len() {
-        matched.push(false)
-    }
-    let conns = s8_take_conn_ids(mut srv)
-    for si in 0..conns.len() {
-        let sc = conns[si]
-        let seid: i32 = 0
-        let sx: f64 = 0.0
-        let sy: f64 = 0.0
-        let sz: f64 = 0.0
-        let src_spectator = false
-        let s_uuid_hi: u64 = 0
-        let s_uuid_lo: u64 = 0
-        let ok = false
-        if srv.sessions.get_view(sc) is .Some(src) {
-            if src.entity_id != receiver_eid {
-                seid = src.entity_id
-                sx = src.x
-                sy = src.y
-                sz = src.z
-                src_spectator = src.vitals.gamemode == .Spectator
-                s_uuid_hi = src.uuid.hi
-                s_uuid_lo = src.uuid.lo
-                ok = true
-            }
-        }
-        if !ok {
-            continue
-        }
-        let dx = (sx - rx).to_f32()
-        let dy = (sy - ry).to_f32()
-        let dz = (sz - rz).to_f32()
-        let d2 = dx * dx + dy * dy + dz * dz
-        let dist = d2.sqrt()
-        let really_far = dist > S8_WAYPOINT_REALLY_FAR
-        let sbc_x = xb_math.floor_f64(sx)
-        let sbc_y = xb_math.floor_f64(sy)
-        let sbc_z = xb_math.floor_f64(sz)
-        let scx = sbc_x >> 4
-        let scz = sbc_z >> 4
-        let chunk_vis = s8_chunk_visible(rx, rz, view_dist, scx, scz)
-        // doesSourceIgnoreReceiver
-        let ignored = false
-        if !recv_spectator {
-            if !src_spectator {
-                let tx = s8_waypoint_attr_range(srv, seid, "waypoint_transmit_range")
-                let broadcast = if tx < recv_receive { tx } else { recv_receive }
-                if dist.to_f64() >= broadcast {
-                    ignored = true
-                }
-            } else {
-                ignored = true
-            }
-        }
-        // find existing row
-        let row_idx: i64 = -1i64
-        for ri in 0..old_rows.len() {
-            if old_rows[ri].source_eid == seid {
-                row_idx = ri.to_i64()
-            }
-        }
-        if ignored {
-            if row_idx >= 0i64 {
-                let r = old_rows[row_idx.to_u64()]
-                matched[row_idx.to_u64()] = true
-                s8_waypoint_send(
-                    mut srv, conn_raw, xb_proto.WAYPOINT_OP_UNTRACK,
-                    r.uuid_most, r.uuid_least, r.source_eid,
-                    xb_proto.WAYPOINT_KIND_EMPTY, 0, 0, 0, 0.0f32,
-                )
-            }
-            continue
-        }
-        if row_idx >= 0i64 {
-            matched[row_idx.to_u64()] = true
-            let row = old_rows[row_idx.to_u64()]
-            if row.kind == xb_proto.WAYPOINT_KIND_AZIMUTH && really_far {
-                {
-                    let cur = s8_atan2(sx - rx, -(sz - rz)).to_f32()
-                    let diff = cur - row.last_azimuth
-                    if diff < 0.0f32 { diff = -diff }
-                    if diff > S8_WAYPOINT_AZIMUTH_STEP {
-                        let nr = S8WaypointConn {
-                            source_eid: row.source_eid,
-                            uuid_most: row.uuid_most,
-                            uuid_least: row.uuid_least,
-                            kind: row.kind,
-                            last_x: row.last_x,
-                            last_y: row.last_y,
-                            last_z: row.last_z,
-                            last_azimuth: cur,
-                        }
-                        s8_waypoint_send(
-                            mut srv, conn_raw, xb_proto.WAYPOINT_OP_UPDATE,
-                            nr.uuid_most, nr.uuid_least, nr.source_eid,
-                            nr.kind, 0, 0, 0, cur,
-                        )
-                        new_rows.push(nr)
-                    } else {
-                        new_rows.push(row)
-                    }
-                    continue
-                }
-            } else if row.kind == xb_proto.WAYPOINT_KIND_VEC3I && !really_far && chunk_vis {
-                let diff = (row.last_x - sbc_x).abs() + (row.last_y - sbc_y).abs() + (row.last_z - sbc_z).abs()
-                {
-                    if diff > 0i32 {
-                        let nr = S8WaypointConn {
-                            source_eid: row.source_eid,
-                            uuid_most: row.uuid_most,
-                            uuid_least: row.uuid_least,
-                            kind: row.kind,
-                            last_x: sbc_x,
-                            last_y: sbc_y,
-                            last_z: sbc_z,
-                            last_azimuth: row.last_azimuth,
-                        }
-                        s8_waypoint_send(
-                            mut srv, conn_raw, xb_proto.WAYPOINT_OP_UPDATE,
-                            nr.uuid_most, nr.uuid_least, nr.source_eid,
-                            nr.kind, sbc_x, sbc_y, sbc_z, 0.0f32,
-                        )
-                        new_rows.push(nr)
-                    } else {
-                        new_rows.push(row)
-                    }
-                    continue
-                }
-            } else if row.kind == xb_proto.WAYPOINT_KIND_CHUNK && !really_far && !chunk_vis {
-                let ddx = (row.last_x - scx).abs()
-                let ddz = (row.last_z - scz).abs()
-                let diff = if ddx > ddz { ddx } else { ddz }
-                let last_vis = s8_chunk_visible(rx, rz, view_dist, row.last_x, row.last_z)
-                if diff <= 1i32 && !last_vis {
-                    if diff > 0i32 {
-                        let nr = S8WaypointConn {
-                            source_eid: row.source_eid,
-                            uuid_most: row.uuid_most,
-                            uuid_least: row.uuid_least,
-                            kind: row.kind,
-                            last_x: scx,
-                            last_y: 0i32,
-                            last_z: scz,
-                            last_azimuth: row.last_azimuth,
-                        }
-                        s8_waypoint_send(
-                            mut srv, conn_raw, xb_proto.WAYPOINT_OP_UPDATE,
-                            nr.uuid_most, nr.uuid_least, nr.source_eid,
-                            nr.kind, scx, 0, scz, 0.0f32,
-                        )
-                        new_rows.push(nr)
-                    } else {
-                        new_rows.push(row)
-                    }
-                    continue
-                }
-            }
-            // Fall through: re-track with the desired representation.
-            let nr = s8_waypoint_desired_row(seid, s_uuid_hi, s_uuid_lo, sx, sy, sz, rx, rz, really_far, chunk_vis, sbc_x, sbc_y, sbc_z, scx, scz)
-            s8_waypoint_send(
-                mut srv, conn_raw, xb_proto.WAYPOINT_OP_TRACK,
-                nr.uuid_most, nr.uuid_least, nr.source_eid,
-                nr.kind, nr.last_x, nr.last_y, nr.last_z, nr.last_azimuth,
-            )
-            new_rows.push(nr)
-        } else {
-            let nr = s8_waypoint_desired_row(seid, s_uuid_hi, s_uuid_lo, sx, sy, sz, rx, rz, really_far, chunk_vis, sbc_x, sbc_y, sbc_z, scx, scz)
-            s8_waypoint_send(
-                mut srv, conn_raw, xb_proto.WAYPOINT_OP_TRACK,
-                nr.uuid_most, nr.uuid_least, nr.source_eid,
-                nr.kind, nr.last_x, nr.last_y, nr.last_z, nr.last_azimuth,
-            )
-            new_rows.push(nr)
-        }
-    }
-    // Rows whose source vanished (or was ignored): untrack.
-    for ri in 0..old_rows.len() {
-        if !matched[ri] {
-            let r = old_rows[ri]
-            s8_waypoint_send(
-                mut srv, conn_raw, xb_proto.WAYPOINT_OP_UNTRACK,
-                r.uuid_most, r.uuid_least, r.source_eid,
-                xb_proto.WAYPOINT_KIND_EMPTY, 0, 0, 0, 0.0f32,
-            )
-        }
-    }
-    if !new_rows.is_empty() {
-        srv.stage8.waypoint_rows.insert(receiver_eid, move new_rows)
-    }
-    srv.stage8.conn_ids_buf = move conns
-}
-
-priv fn s8_waypoint_desired_row(
-    source_eid: i32,
-    uuid_hi: u64,
-    uuid_lo: u64,
-    sx: f64,
-    sy: f64,
-    sz: f64,
-    rx: f64,
-    rz: f64,
-    really_far: bool,
-    chunk_vis: bool,
-    bx: i32,
-    by: i32,
-    bz: i32,
-    cx: i32,
-    cz: i32,
-) -> S8WaypointConn {
-    if really_far {
-        let az = s8_atan2(sx - rx, -(sz - rz)).to_f32()
-        return S8WaypointConn {
-            source_eid,
-            uuid_most: uuid_hi,
-            uuid_least: uuid_lo,
-            kind: xb_proto.WAYPOINT_KIND_AZIMUTH,
-            last_x: 0i32,
-            last_y: 0i32,
-            last_z: 0i32,
-            last_azimuth: az,
-        }
-    }
-    if !chunk_vis {
-        return S8WaypointConn {
-            source_eid,
-            uuid_most: uuid_hi,
-            uuid_least: uuid_lo,
-            kind: xb_proto.WAYPOINT_KIND_CHUNK,
-            last_x: cx,
-            last_y: 0i32,
-            last_z: cz,
-            last_azimuth: 0.0f32,
-        }
-    }
-    S8WaypointConn {
-        source_eid,
-        uuid_most: uuid_hi,
-        uuid_least: uuid_lo,
-        kind: xb_proto.WAYPOINT_KIND_VEC3I,
-        last_x: bx,
-        last_y: by,
-        last_z: bz,
-        last_azimuth: 0.0f32,
-    }
-}
-
-/// Join hook for waypoint receive/transmit sync (also records the conn -> entity mapping).
-pub fn s8_on_session_joined(
-    mut srv: ServerState,
-    conn_raw: u64,
-) needs { xb_net.NetTransport } {
-    let eid: i32 = 0
-    let jx: i32 = 0
-    let jy: i32 = 0
-    let jz: i32 = 0
-    let have = false
-    if srv.sessions.get_view(conn_raw) is .Some(s) {
-        eid = s.entity_id
-        jx = xb_math.floor_f64(s.x)
-        jy = xb_math.floor_f64(s.y)
-        jz = xb_math.floor_f64(s.z)
-        have = true
-    }
-    if !have {
-        return
-    }
-    srv.stage8.conn_entity.insert(conn_raw, eid)
-    srv.stage8.waypoint_last_pos.insert(eid, (jx, jy, jz))
-    if !srv.stage8.waypoint_rows.contains(eid) {
-        let empty: Vec<S8WaypointConn> = []
-        srv.stage8.waypoint_rows.insert(eid, move empty)
-    }
-    s8_waypoint_eval_receiver(mut srv, conn_raw, eid)
-    s8_finish_pending_root_mount(mut srv, conn_raw, eid)
-    // Existing receivers pick up the new source.
-    let conns = s8_take_conn_ids(mut srv)
-    let others: Vec<u64> = Vec.with_capacity(conns.len())
-    for i in 0..conns.len() {
-        if conns[i] != conn_raw {
-            others.push(conns[i])
-        }
-    }
-    srv.stage8.conn_ids_buf = move conns
-    for i in 0..others.len() {
-        let oc = others[i]
-        let oeid: i32 = 0
-        let ok = false
-        if srv.sessions.get_view(oc) is .Some(os) {
-            oeid = os.entity_id
-            ok = true
-        }
-        if ok {
-            s8_waypoint_eval_receiver(mut srv, oc, oeid)
-        }
-    }
-}
-
-priv fn s8_waypoint_remove_player(
-    mut srv: ServerState,
-    peid: i32,
-) needs { xb_net.NetTransport } {
-    if srv.stage8.waypoint_rows.remove(peid) is .Some(rows) {
-        if find_conn_by_entity_id(srv, peid) is .Some(pc) {
-            for i in 0..rows.len() {
-                let r = rows[i]
-                s8_waypoint_send(
-                    mut srv, pc, xb_proto.WAYPOINT_OP_UNTRACK,
-                    r.uuid_most, r.uuid_least, r.source_eid,
-                    xb_proto.WAYPOINT_KIND_EMPTY, 0, 0, 0, 0.0f32,
-                )
-            }
-        }
-    }
-    let keys: Vec<i32> = []
-    let rkeys = srv.stage8.waypoint_rows.keys_view()
-    for i in 0..rkeys.len() {
-        keys.push(rkeys[i])
-    }
-    for ki in 0..keys.len() {
-        let recv_eid = keys[ki]
-        let rows_opt = srv.stage8.waypoint_rows.remove(recv_eid)
-        if rows_opt is .Some(rows) {
-            let kept: Vec<S8WaypointConn> = []
-            for i in 0..rows.len() {
-                let r = rows[i]
-                if r.source_eid == peid {
-                    if find_conn_by_entity_id(srv, recv_eid) is .Some(rc) {
-                        s8_waypoint_send(
-                            mut srv, rc, xb_proto.WAYPOINT_OP_UNTRACK,
-                            r.uuid_most, r.uuid_least, r.source_eid,
-                            xb_proto.WAYPOINT_KIND_EMPTY, 0, 0, 0, 0.0f32,
-                        )
-                    }
-                } else {
-                    kept.push(r)
-                }
-            }
-            if !kept.is_empty() {
-                srv.stage8.waypoint_rows.insert(recv_eid, move kept)
-            }
-        }
-    }
-    let _ = srv.stage8.waypoint_last_pos.remove(peid)
-    let _ = srv.stage8.waypoint_dirty.remove(peid)
-}
-
-priv fn s8_waypoint_resend_receiver(
-    mut srv: ServerState,
-    conn_raw: u64,
-    receiver_eid: i32,
-) needs { xb_net.NetTransport } {
-    if srv.stage8.waypoint_rows.get_view(receiver_eid) is .Some(rows) {
-        for i in 0..rows.len() {
-            let r = rows[i]
-            s8_waypoint_send(
-                mut srv,
-                conn_raw,
-                xb_proto.WAYPOINT_OP_UPDATE,
-                r.uuid_most,
-                r.uuid_least,
-                r.source_eid,
-                r.kind,
-                r.last_x,
-                r.last_y,
-                r.last_z,
-                r.last_azimuth,
-            )
-        }
-    }
-}
-
-priv fn s8_tick_waypoints(mut srv: ServerState) needs { xb_net.NetTransport } {
-    if srv.play_conns.is_empty() {
-        return
-    }
-    if !srv.stage7.gamerules.locator_bar && srv.stage8.waypoint_rows.is_empty() && srv.stage8.waypoint_dirty.len() == 0u64 {
-        return
-    }
-    let conns = std.mem.replace(mut srv.stage8.waypoint_conns_buf, [])
-    conns.clear()
-    {
-        let pv = srv.play_conns.items_view()
-        for i in 0..pv.len() {
-            conns.push(pv[i])
-        }
-    }
-    let moved_sources: Vec<i32> = []
-    for i in 0..conns.len() {
-        let cid = conns[i]
-        let eid: i32 = 0
-        let bx: i32 = 0
-        let by: i32 = 0
-        let bz: i32 = 0
-        let ok = false
-        if srv.sessions.get_view(cid) is .Some(s) {
-            eid = s.entity_id
-            bx = xb_math.floor_f64(s.x)
-            by = xb_math.floor_f64(s.y)
-            bz = xb_math.floor_f64(s.z)
-            ok = true
-        }
-        if !ok {
-            continue
-        }
-        if srv.stage8.conn_entity.lookup(cid) != .Some(eid) {
-            srv.stage8.conn_entity.insert(cid, eid)
-        }
-        let changed = false
-        match srv.stage8.waypoint_last_pos.lookup(eid) {
-            .Some((lx, ly, lz)) => {
-                if lx != bx || ly != by || lz != bz {
-                    changed = true
-                }
-            },
-            .None => changed = true,
-        }
-        if changed {
-            srv.stage8.waypoint_last_pos.insert(eid, (bx, by, bz))
-            moved_sources.push(eid)
-        }
-    }
-    if !moved_sources.is_empty() {
-        for i in 0..conns.len() {
-            if srv.sessions.get_view(conns[i]) is .Some(s) {
-                if !moved_sources.contains(s.entity_id) {
-                    let _ = srv.stage8.waypoint_dirty.insert(s.entity_id)
-                }
-            }
-        }
-    }
-    if srv.stage8.waypoint_dirty.len() == 0u64 {
-        conns.clear()
-        srv.stage8.waypoint_conns_buf = move conns
-        return
-    }
-    let dirty: Vec<i32> = []
-    let dv = srv.stage8.waypoint_dirty.items_view()
-    for i in 0..dv.len() {
-        dirty.push(dv[i])
-    }
-    conns.clear()
-    srv.stage8.waypoint_conns_buf = move conns
-    for i in 0..dirty.len() {
-        let eid = dirty[i]
-        let _ = srv.stage8.waypoint_dirty.remove(eid)
-        if find_conn_by_entity_id(srv, eid) is .Some(c) {
-            s8_waypoint_eval_receiver(mut srv, c, eid)
-        }
-    }
 }
 

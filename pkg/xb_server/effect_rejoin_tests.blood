@@ -1,0 +1,182 @@
+/// Regression tests for D5-UHC-EFFECT-REJOIN: cold-login delivery of
+/// persisted active mob effects on initial Play entry.
+namespace xb_server
+
+priv fn er_decode_update_mob_effect_pkts(pkts: [(i32, Vec<u8>)]) -> Vec<xb_proto.UpdateMobEffect> {
+    let out: Vec<xb_proto.UpdateMobEffect> = []
+    for i in 0u64..pkts.len() {
+        let (pid, payload) = pkts[i]
+        if pid == xb_proto.PLAY_CB_UPDATE_MOB_EFFECT {
+            let dec: Option<xb_proto.UpdateMobEffect> = try {
+                let r = xb_proto.PacketReader.new(payload.view_of())
+                .Some(xb_proto.UpdateMobEffect.decode(mut r)?)
+            } catch {
+                xb_proto.ProtoError.UnexpectedEof | xb_proto.ProtoError.VarIntTooLong
+                    | xb_proto.ProtoError.StringTooLong | xb_proto.ProtoError.InvalidUtf8
+                    | xb_proto.ProtoError.InvalidPacketId(_) | xb_proto.ProtoError.PacketTooLarge
+                    | xb_proto.ProtoError.DecompressError | xb_proto.ProtoError.InvalidForwarding
+                    | xb_proto.ProtoError.Nbt(_) | xb_proto.ProtoError.InvalidData(_) => .None,
+            }
+            if dec is .Some(pkt) {
+                out.push(pkt)
+            }
+        }
+    }
+    out
+}
+
+priv fn er_find_effect(
+    pkts: [xb_proto.UpdateMobEffect],
+    kind: xb_player.EffectKind,
+) -> Option<xb_proto.UpdateMobEffect> {
+    let want = kind.to_mc_id().cast_signed()
+    for i in 0u64..pkts.len() {
+        if pkts[i].effect_id == want {
+            return .Some(pkts[i])
+        }
+    }
+    .None
+}
+
+test "cold login sends persisted active effects once with exact flags, duration, amp, and self entity id" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(lay), xb_plugins.HotLoader.Noop } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        let uuid_str = xb_proto.Uuid.offline_player("Rejoiner").to_dashed_str()
+        let root = xb_nbt.NbtCompound.new()
+        let effs = xb_nbt.NbtList.new()
+
+        let luck = xb_nbt.NbtCompound.new()
+        luck.put_str("id", "minecraft:luck")
+        luck.put_int("duration", 5777)
+        luck.put_byte("show_particles", 0i8)
+        luck.put_byte("show_icon", 0i8)
+        effs.push(.Compound(move luck))
+
+        let res = xb_nbt.NbtCompound.new()
+        res.put_str("id", "minecraft:resistance")
+        res.put_byte("amplifier", -1i8)
+        res.put_int("duration", 847)
+        res.put_byte("ambient", 1i8)
+        res.put_byte("show_particles", 0i8)
+        res.put_byte("show_icon", 1i8)
+        effs.push(.Compound(move res))
+
+        root.put_list("active_effects", move effs)
+        srv.player_data_memory.insert(uuid_str, move root)
+
+        let cid = join_offline_player(mut srv, hub, "Rejoiner")
+        let .Some(s) = srv.sessions.get_view(cid.raw) else {
+            assert false
+            return
+        }
+        let self_eid = s.entity_id
+        let pkts = er_decode_update_mob_effect_pkts(test_drain_packets(hub, cid).view_of())
+        assert pkts.len() == 2u64
+
+        let .Some(luck_pkt) = er_find_effect(pkts.view_of(), .Luck) else {
+            assert false
+            return
+        }
+        assert luck_pkt.entity_id == self_eid
+        assert luck_pkt.amplifier == 0
+        assert luck_pkt.duration_ticks == 5777
+        assert luck_pkt.flags == 0u8
+
+        let .Some(res_pkt) = er_find_effect(pkts.view_of(), .Resistance) else {
+            assert false
+            return
+        }
+        assert res_pkt.entity_id == self_eid
+        assert res_pkt.amplifier == 255
+        assert res_pkt.duration_ticks == 847
+        assert res_pkt.flags == (xb_proto.MOB_EFFECT_AMBIENT | xb_proto.MOB_EFFECT_SHOW_ICON)
+    }
+    std.sync.Shared.release_mutex(move lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "rejoin after disconnect preserves hidden effects and remaps self entity id" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(lay), xb_plugins.HotLoader.Noop } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        let c1 = join_offline_player(mut srv, hub, "ActorA")
+        let .Some(s1_view) = srv.sessions.get_view(c1.raw) else {
+            assert false
+            return
+        }
+        let first_eid = s1_view.entity_id
+        let _ = test_drain_packets(hub, c1)
+
+        if srv.sessions.remove(c1.raw) is .Some(s1) {
+            xb_player.apply(mut s1.vitals.effects, xb_player.EffectInstance {
+                kind: .Luck,
+                amplifier: 0u8,
+                duration_ticks: 5967,
+                ambient: false,
+                show_particles: false,
+                show_icon: false,
+            })
+            xb_player.apply(mut s1.vitals.effects, xb_player.EffectInstance {
+                kind: .NightVision,
+                amplifier: 1u8,
+                duration_ticks: 5778,
+                ambient: false,
+                show_particles: false,
+                show_icon: false,
+            })
+            srv.sessions.insert(c1.raw, move s1)
+        } else {
+            assert false
+        }
+
+        remove_session(mut srv, c1.raw)
+        persistence_flush_departed(mut srv)
+
+        let c2 = join_offline_player(mut srv, hub, "ActorA")
+        let .Some(s2) = srv.sessions.get_view(c2.raw) else {
+            assert false
+            return
+        }
+        let second_eid = s2.entity_id
+        assert second_eid != first_eid
+
+        let pkts = er_decode_update_mob_effect_pkts(test_drain_packets(hub, c2).view_of())
+        assert pkts.len() == 2u64
+
+        let .Some(luck_pkt) = er_find_effect(pkts.view_of(), .Luck) else {
+            assert false
+            return
+        }
+        assert luck_pkt.entity_id == second_eid
+        assert luck_pkt.amplifier == 0
+        assert luck_pkt.duration_ticks == 5967
+        assert luck_pkt.flags == 0u8
+
+        let .Some(nv_pkt) = er_find_effect(pkts.view_of(), .NightVision) else {
+            assert false
+            return
+        }
+        assert nv_pkt.entity_id == second_eid
+        assert nv_pkt.amplifier == 1
+        assert nv_pkt.duration_ticks == 5778
+        assert nv_pkt.flags == 0u8
+    }
+    std.sync.Shared.release_mutex(move lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "cold login with no active effects sends zero UpdateMobEffect packets" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(lay), xb_plugins.HotLoader.Noop } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        let cid = join_offline_player(mut srv, hub, "Clean")
+        let pkts = er_decode_update_mob_effect_pkts(test_drain_packets(hub, cid).view_of())
+        assert pkts.is_empty()
+    }
+    std.sync.Shared.release_mutex(move lay)
+    std.sync.Shared.release_mutex(move hub)
+}

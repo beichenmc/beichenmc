@@ -1,0 +1,247 @@
+/// Regression tests for cold-restart vanish restoration before initial `PlayerInfoUpdate`.
+/// Covers both login orders (observer-first and actor-first), deopped vs still-op actors,
+/// authorized viewer visibility, zero CB72/CB71 disclosure to non-seers, mask preservation,
+/// and unvanished / plugin-absent controls.
+namespace xb_server
+
+priv layer VanishInitialLoader: xb_plugins.HotLoader {
+    fn open(path: str) -> u64 {
+        if path == "sim://xb_vanish.so" { 201u64 } else { 0u64 }
+    }
+    fn abi_version(_lib: u64) -> u32 { xb_api.HOT_ABI_VERSION }
+    fn resolve_on_event(lib: u64) -> u64 { lib }
+    fn invoke_on_event(_fn_ptr: u64, ctx_handle: u64) -> i32 {
+        std.hot.with_box_mut<xb_api.HotPluginContext, i32>(ctx_handle) { mut ctx =>
+            if ctx.event_kind == xb_api.HOT_EVENT_LOAD || ctx.event_kind == xb_api.HOT_EVENT_RELOAD {
+                let pkeys = ctx.persisted_data.keys_view()
+                for i in 0u64..pkeys.len() {
+                    let k = pkeys[i]
+                    if k.starts_with("vanished:") {
+                        if ctx.persisted_data.lookup(k) is .Some(v) && (v == "1" || v == "true") {
+                            ctx.flags.insert(xb_api.own_str(k), true)
+                        }
+                    }
+                }
+            } else if ctx.event_kind == xb_api.HOT_EVENT_PLAYER_JOIN {
+                let lower = hot_ascii_lower_str(ctx.actor_name)
+                if !lower.is_empty() && (ctx.flags.lookup("vanished:$lower") ?? false) && ctx.actor_id != 0u64 {
+                    ctx.emit_set_vanished(ctx.actor_id, true, 2u8)
+                }
+            }
+            xb_api.HOT_RET_ALLOW
+        }
+    }
+    fn invoke_unguarded(_fn_ptr: u64, _ctx_handle: u64) -> i32 { xb_api.HOT_RET_ALLOW }
+    fn close(_lib: u64) -> i32 { 0i32 }
+    fn last_error() -> str { "" }
+}
+
+priv fn vi_setup_cold_server(
+    dir: str,
+    actor_name: str,
+    actor_is_op: bool,
+    load_vanish_plugin: bool,
+    persist_vanished: bool,
+) -> ServerState needs { std.sys.Fs, xb_plugins.HotLoader } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(dir)?
+    std.sys.write_text("$dir/server.properties", "op-permission-level=2\n")?
+    let mod_u = xb_proto.Uuid.offline_player("StaffMod")
+    let actor_u = xb_proto.Uuid.offline_player(actor_name)
+    let ops_json = if actor_is_op {
+        "[\n  {\"uuid\":\"${mod_u.to_dashed_str()}\",\"name\":\"StaffMod\",\"level\":2,\"bypassesPlayerLimit\":false},\n  {\"uuid\":\"${actor_u.to_dashed_str()}\",\"name\":\"$actor_name\",\"level\":2,\"bypassesPlayerLimit\":false}\n]\n"
+    } else {
+        "[\n  {\"uuid\":\"${mod_u.to_dashed_str()}\",\"name\":\"StaffMod\",\"level\":2,\"bypassesPlayerLimit\":false}\n]\n"
+    }
+    std.sys.write_text("$dir/ops.json", ops_json)?
+    let cfg = ServerConfig.default()
+    cfg.work_dir = xb_api.own_str(dir)
+    cfg.world_dir = .None
+    cfg.compression_threshold = -1
+    cfg.view_distance = 1u8
+    let srv = ServerState.minimal(move cfg)
+    srv.unix_millis = 1766620800i64 * 1000i64
+    if persist_vanished {
+        let seed: Map<str, str> = Map.new()
+        let lower = hot_ascii_lower_str(actor_name)
+        seed.insert(xb_api.own_str("vanished:$lower"), xb_api.own_str("1"))
+        seed.insert(xb_api.own_str("display:$lower"), xb_api.own_str(actor_name))
+        srv.hot_plugins.preload_plugin_data("xb_vanish", move seed)
+    }
+    if load_vanish_plugin {
+        assert srv.hot_plugins.load_plugin("xb_vanish", "sim://xb_vanish.so", 1u64, 0u64) is .Ok(_)
+    }
+    srv
+}
+
+priv fn vi_run_cold_case(
+    dir: str,
+    actor_is_op: bool,
+    observer_first: bool,
+    with_mask: bool,
+) {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    let err_seen = false
+    provide {
+        std.tasks.Tasks.Deterministic,
+        std.sys.MemFs,
+        xb_net.NetTransport.Loopback(hub_lay),
+        VanishInitialLoader,
+    } {
+        try {
+            let srv = vi_setup_cold_server(dir, "HiddenActor", actor_is_op, true, true)?
+            let actor_uuid = xb_proto.Uuid.offline_player("HiddenActor")
+            let actor_norm = normalize_uuid_key(actor_uuid.to_dashed_str())
+
+            if observer_first {
+                let viewer = join_offline_player(mut srv, hub, "PlainViewer")
+                let staff = join_offline_player(mut srv, hub, "StaffMod")
+                let _ = drain_s2c(hub, viewer)
+                let _ = drain_s2c(hub, staff)
+
+                if with_mask {
+                    apply_plugin_actions(mut srv, [
+                        .SetViewerProfileMask {
+                            viewer: staff.raw,
+                            target_uuid: actor_uuid.to_dashed_str(),
+                            display_name: "StaffAlias",
+                            skin_value: "",
+                            skin_signature: "",
+                        },
+                    ])
+                    let _ = drain_s2c(hub, staff)
+                }
+
+                let actor = join_offline_player(mut srv, hub, "HiddenActor")
+                assert srv.vanished_players.lookup(actor.raw) is .Some(lvl) && lvl == 2u8
+
+                let v_info = pv_scan_player_info(drain_s2c(hub, viewer).view_of(), actor_uuid, false)?
+                assert v_info.add_count == 0u64
+                assert v_info.remove_count == 0u64
+                assert !v_info.present
+
+                let s_info = pv_scan_player_info(drain_s2c(hub, staff).view_of(), actor_uuid, false)?
+                assert s_info.add_count == 1u64
+                assert s_info.remove_count == 0u64
+                assert s_info.present
+                if with_mask {
+                    assert s_info.last_name == "StaffAlias"
+                    assert s_info.last_has_display
+                    assert s_info.last_display_plain == "StaffAlias"
+                } else {
+                    assert s_info.last_name == "HiddenActor"
+                }
+
+                let a_info = pv_scan_player_info(drain_s2c(hub, actor).view_of(), actor_uuid, false)?
+                assert a_info.add_count == 1u64
+                assert a_info.present
+                assert tab_map_has_tag(srv, viewer.raw, tab_hidden_key(actor_norm), "${actor.raw}")
+            } else {
+                let actor = join_offline_player(mut srv, hub, "HiddenActor")
+                assert srv.vanished_players.lookup(actor.raw) is .Some(lvl) && lvl == 2u8
+                let a_info = pv_scan_player_info(drain_s2c(hub, actor).view_of(), actor_uuid, false)?
+                assert a_info.add_count == 1u64
+                assert a_info.present
+
+                let viewer = join_offline_player(mut srv, hub, "PlainViewer")
+                let v_info = pv_scan_player_info(drain_s2c(hub, viewer).view_of(), actor_uuid, false)?
+                assert v_info.add_count == 0u64
+                assert v_info.remove_count == 0u64
+                assert !v_info.present
+                assert tab_map_has_tag(srv, viewer.raw, tab_hidden_key(actor_norm), "${actor.raw}")
+
+                let staff = join_offline_player(mut srv, hub, "StaffMod")
+                let s_info = pv_scan_player_info(drain_s2c(hub, staff).view_of(), actor_uuid, false)?
+                assert s_info.add_count == 1u64
+                assert s_info.remove_count == 0u64
+                assert s_info.present
+                assert s_info.last_name == "HiddenActor"
+
+                if with_mask {
+                    apply_plugin_actions(mut srv, [
+                        .SetViewerProfileMask {
+                            viewer: staff.raw,
+                            target_uuid: actor_uuid.to_dashed_str(),
+                            display_name: "StaffAlias",
+                            skin_value: "",
+                            skin_signature: "",
+                        },
+                    ])
+                    let masked_staff = pv_scan_player_info(drain_s2c(hub, staff).view_of(), actor_uuid, true)?
+                    assert masked_staff.add_count == 1u64
+                    assert masked_staff.last_name == "StaffAlias"
+                    assert masked_staff.last_has_display
+                    assert masked_staff.last_display_plain == "StaffAlias"
+
+                    let v_after_mask = pv_scan_player_info(drain_s2c(hub, viewer).view_of(), actor_uuid, false)?
+                    assert v_after_mask.add_count == 0u64
+                    assert v_after_mask.remove_count == 0u64
+                }
+            }
+        } catch {
+            err => { let _ = err; err_seen = true },
+        }
+    }
+    assert !err_seen
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "cold restart vanish with deop hides initial CB72/CB71 from nonsee in observer-first order" {
+    vi_run_cold_case("/vi_deop_obs_first", false, true, false)
+}
+
+test "cold restart vanish without deop hides initial CB72/CB71 from nonsee in observer-first order" {
+    vi_run_cold_case("/vi_op_obs_first", true, true, false)
+}
+
+test "cold restart vanish with deop hides initial CB72/CB71 from nonsee in actor-first order" {
+    vi_run_cold_case("/vi_deop_act_first", false, false, false)
+}
+
+test "cold restart vanish without deop hides initial CB72/CB71 from nonsee in actor-first order" {
+    vi_run_cold_case("/vi_op_act_first", true, false, false)
+}
+
+test "cold restart vanish preserves authorized viewer profile mask on initial CB72" {
+    vi_run_cold_case("/vi_mask_obs_first", false, true, true)
+    vi_run_cold_case("/vi_mask_act_first", true, false, true)
+}
+
+test "cold restart without persisted vanish or without vanish plugin shows normal initial CB72" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    let err_seen = false
+    provide {
+        std.tasks.Tasks.Deterministic,
+        std.sys.MemFs,
+        xb_net.NetTransport.Loopback(hub_lay),
+        VanishInitialLoader,
+    } {
+        try {
+            let srv_unvanished = vi_setup_cold_server("/vi_ctrl_unvanished", "HiddenActor", false, true, false)?
+            let actor_uuid = xb_proto.Uuid.offline_player("HiddenActor")
+            let v1 = join_offline_player(mut srv_unvanished, hub, "PlainViewer")
+            let _ = drain_s2c(hub, v1)
+            let a1 = join_offline_player(mut srv_unvanished, hub, "HiddenActor")
+            assert !srv_unvanished.vanished_players.contains(a1.raw)
+            let v1_info = pv_scan_player_info(drain_s2c(hub, v1).view_of(), actor_uuid, false)?
+            assert v1_info.add_count == 1u64
+            assert v1_info.present
+
+            let srv_no_plugin = vi_setup_cold_server("/vi_ctrl_no_plugin", "HiddenActor", false, false, true)?
+            let v2 = join_offline_player(mut srv_no_plugin, hub, "PlainViewer")
+            let _ = drain_s2c(hub, v2)
+            let a2 = join_offline_player(mut srv_no_plugin, hub, "HiddenActor")
+            assert !srv_no_plugin.vanished_players.contains(a2.raw)
+            let v2_info = pv_scan_player_info(drain_s2c(hub, v2).view_of(), actor_uuid, false)?
+            assert v2_info.add_count == 1u64
+            assert v2_info.present
+        } catch {
+            err => { let _ = err; err_seen = true },
+        }
+    }
+    assert !err_seen
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}

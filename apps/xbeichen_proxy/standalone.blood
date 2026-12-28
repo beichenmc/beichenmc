@@ -1,0 +1,533 @@
+/// Standalone handshake validation for `xbeichen_proxy`: enforces the
+/// all-or-none `BEICHEN_STANDALONE_*` environment contract against the loaded
+/// proxy configuration and forwarding secret file without leaking secrets.
+namespace xbeichen_proxy
+
+priv const ENV_STANDALONE_BIND: str = "BEICHEN_STANDALONE_BIND"
+priv const ENV_STANDALONE_BACKEND: str = "BEICHEN_STANDALONE_BACKEND"
+priv const ENV_STANDALONE_SECRET_FILE: str = "BEICHEN_STANDALONE_SECRET_FILE"
+priv const ENV_STANDALONE_ONLINE: str = "BEICHEN_STANDALONE_ONLINE"
+
+priv const STANDALONE_MIN_SECRET_BYTES: u64 = 16u64
+priv const SECRET_PLACEHOLDER: str = "__SET_ON_DEPLOY__"
+
+pub struct StandaloneEnv {
+    pub bind: str
+    pub backend: str
+    pub secret_file: str
+    pub online: str
+}
+
+@derive(Copy, Eq)
+priv struct StandaloneAddr {
+    is_localhost: bool
+    is_v6: bool
+    w0: u32
+    w1: u32
+    w2: u32
+    w3: u32
+    port: u16
+}
+
+priv fn has_control_byte(s: str) -> bool {
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b < 0x20u8 || b == 0x7fu8 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_ascii_digits(s: str) -> bool {
+    if s.is_empty() {
+        return false
+    }
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b < '0' || b > '9' {
+            return false
+        }
+    }
+    true
+}
+
+priv fn is_valid_secret_file_path(path: str) -> bool {
+    if path.trim().is_empty() || has_control_byte(path) {
+        return false
+    }
+    if path == "." || path == ".." || path.ends_with("/") || path.ends_with("/.") || path.ends_with("/..") {
+        return false
+    }
+    true
+}
+
+priv fn trim_eol(s: str) -> str {
+    let n: u64 = s.len()
+    while n > 0u64 {
+        let b = s.byte(n - 1u64)
+        if b != '\r' && b != '\n' {
+            break
+        }
+        n -= 1u64
+    }
+    if n == s.len() {
+        s.clone()
+    } else {
+        let v: view str = s[0u64..n]
+        v.to_owned()
+    }
+}
+
+priv fn ct_eq_str(a: str, b: str) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let diff: u8 = 0u8
+    for i in 0u64..a.len() {
+        diff = diff | (a.byte(i) ^ b.byte(i))
+    }
+    diff == 0u8
+}
+
+priv fn parse_hex_u32(seg: str) -> Option<u32> {
+    if seg.is_empty() || seg.len() > 4u64 {
+        return .None
+    }
+    let acc: u32 = 0u32
+    for i in 0u64..seg.len() {
+        let b = seg.byte(i)
+        let d: u32 = if b >= '0' && b <= '9' {
+            (b - '0').to_u32()
+        } else if b >= 'a' && b <= 'f' {
+            (b - 'a').to_u32() + 10u32
+        } else if b >= 'A' && b <= 'F' {
+            (b - 'A').to_u32() + 10u32
+        } else {
+            return .None
+        }
+        acc = (acc << 4u32) | d
+    }
+    .Some(acc)
+}
+
+priv fn parse_ipv4_strict(s: str) -> Option<u32> {
+    let parts = s.split(".")
+    if parts.len() != 4u64 {
+        return .None
+    }
+    let acc: u32 = 0u32
+    for i in 0u64..4u64 {
+        let seg = parts[i]
+        if seg.is_empty() || seg.len() > 3u64 || !is_ascii_digits(seg) {
+            return .None
+        }
+        if seg.len() > 1u64 && seg.byte(0u64) == '0' {
+            return .None
+        }
+        let val_opt: Option<u64> = try {
+            .Some(std.num.parse_u64(seg)?)
+        } catch {
+            std.Malformed { .. } => .None,
+            std.Overflow { .. } => .None,
+        }
+        let .Some(val) = val_opt else { return .None }
+        if val > 255u64 {
+            return .None
+        }
+        acc = (acc << 8u32) | val.to_u32()
+    }
+    .Some(acc)
+}
+
+priv fn parse_v6_side(s: str, allow_v4_tail: bool) -> Option<Vec<u32>> {
+    let out: Vec<u32> = []
+    if s.is_empty() {
+        return .Some(out)
+    }
+    let parts = s.split(":")
+    let last_idx = parts.len() - 1u64
+    for i in 0u64..parts.len() {
+        let seg = parts[i]
+        if seg.is_empty() {
+            return .None
+        }
+        if seg.contains(".") {
+            if !allow_v4_tail || i != last_idx {
+                return .None
+            }
+            let .Some(v4) = parse_ipv4_strict(seg) else { return .None }
+            out.push((v4 >> 16u32) & 0xffffu32)
+            out.push(v4 & 0xffffu32)
+        } else {
+            let .Some(word) = parse_hex_u32(seg) else { return .None }
+            out.push(word)
+        }
+    }
+    .Some(out)
+}
+
+priv fn parse_ipv6_strict(s: str) -> Option<(u32, u32, u32, u32)> {
+    if s.is_empty() || s.len() > 45u64 || s.contains("%") || s.contains("[") || s.contains("]") {
+        return .None
+    }
+    let halves = s.split("::")
+    let full: Vec<u32> = []
+    if halves.len() == 1u64 {
+        let .Some(groups) = parse_v6_side(s, true) else { return .None }
+        if groups.len() != 8u64 {
+            return .None
+        }
+        for i in 0u64..8u64 {
+            full.push(groups[i])
+        }
+    } else if halves.len() == 2u64 {
+        let .Some(left) = parse_v6_side(halves[0u64], false) else { return .None }
+        let .Some(right) = parse_v6_side(halves[1u64], true) else { return .None }
+        if left.len() + right.len() >= 8u64 {
+            return .None
+        }
+        let zeros = 8u64 - left.len() - right.len()
+        for i in 0u64..left.len() {
+            full.push(left[i])
+        }
+        for _z in 0u64..zeros {
+            full.push(0u32)
+        }
+        for i in 0u64..right.len() {
+            full.push(right[i])
+        }
+    } else {
+        return .None
+    }
+    if full.len() != 8u64 {
+        return .None
+    }
+    let w0 = (full[0u64] << 16u32) | full[1u64]
+    let w1 = (full[2u64] << 16u32) | full[3u64]
+    let w2 = (full[4u64] << 16u32) | full[5u64]
+    let w3 = (full[6u64] << 16u32) | full[7u64]
+    .Some((w0, w1, w2, w3))
+}
+
+priv fn strip_trailing_dots(s: str) -> str {
+    let end: u64 = s.len()
+    while end > 0u64 && s.byte(end - 1u64) == '.' {
+        end -= 1u64
+    }
+    if end == s.len() {
+        s.clone()
+    } else {
+        let v: view str = s[0u64..end]
+        v.to_owned()
+    }
+}
+
+priv fn parse_standalone_addr(addr: str, allow_zero_port: bool, allow_localhost: bool, label: str) -> Result<StandaloneAddr, str> {
+    let raw = addr.trim()
+    if raw.is_empty() || has_control_byte(raw) {
+        return .Err("$label must be a valid host:port address")
+    }
+    let colon: u64 = raw.len()
+    for i in 0u64..raw.len() {
+        if raw.byte(i) == ':' {
+            colon = i
+        }
+    }
+    if colon == raw.len() || colon == 0u64 || colon + 1u64 >= raw.len() {
+        return .Err("$label must be host:port with an explicit port")
+    }
+    let host_v: view str = raw[0u64..colon]
+    let host_raw = host_v.to_owned()
+    let port_v: view str = raw[colon + 1u64..raw.len()]
+    let port_str = port_v.to_owned()
+    if port_str.len() > 5u64 || !is_ascii_digits(port_str) {
+        return .Err("$label has an invalid port")
+    }
+    if port_str.len() > 1u64 && port_str.byte(0u64) == '0' {
+        return .Err("$label has an invalid port")
+    }
+    let port_opt: Option<u64> = try {
+        .Some(std.num.parse_u64(port_str)?)
+    } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow { .. } => .None,
+    }
+    let .Some(port_u) = port_opt else {
+        return .Err("$label has an invalid port")
+    }
+    if port_u > 65535u64 {
+        return .Err("$label has an invalid port")
+    }
+    if !allow_zero_port && port_u == 0u64 {
+        return .Err("$label must use a nonzero port")
+    }
+    let port = port_u.to_u16()
+
+    if host_raw.starts_with("[") {
+        if !host_raw.ends_with("]") || host_raw.len() < 4u64 {
+            return .Err("$label has an invalid bracketed IPv6 host")
+        }
+        let inner_v: view str = host_raw[1u64..host_raw.len() - 1u64]
+        let inner = inner_v.to_owned()
+        let .Some((w0, w1, w2, w3)) = parse_ipv6_strict(inner) else {
+            return .Err("$label has an invalid IPv6 address")
+        }
+        return .Ok(StandaloneAddr {
+            is_localhost: false,
+            is_v6: true,
+            w0: w0,
+            w1: w1,
+            w2: w2,
+            w3: w3,
+            port: port,
+        })
+    }
+
+    if host_raw.contains(":") || host_raw.contains("[") || host_raw.contains("]") {
+        return .Err("$label must bracket IPv6 literals as [addr]:port")
+    }
+    if allow_localhost && std.text.ascii_lower_str(strip_trailing_dots(host_raw)) == "localhost" {
+        return .Ok(StandaloneAddr {
+            is_localhost: true,
+            is_v6: false,
+            w0: 0u32,
+            w1: 0u32,
+            w2: 0u32,
+            w3: 0u32,
+            port: port,
+        })
+    }
+    let .Some(v4) = parse_ipv4_strict(host_raw) else {
+        if allow_localhost {
+            return .Err("$label must be a loopback IP literal (127.x.x.x or [::1]) or localhost")
+        }
+        return .Err("$label must be an IP:port or [IPv6]:port literal")
+    }
+    .Ok(StandaloneAddr {
+        is_localhost: false,
+        is_v6: false,
+        w0: 0u32,
+        w1: 0u32,
+        w2: 0u32,
+        w3: v4,
+        port: port,
+    })
+}
+
+priv fn addr_is_wildcard_v4(a: StandaloneAddr) -> bool {
+    !a.is_localhost && !a.is_v6 && a.w3 == 0u32
+}
+
+priv fn addr_is_wildcard_v6(a: StandaloneAddr) -> bool {
+    !a.is_localhost && a.is_v6 && a.w0 == 0u32 && a.w1 == 0u32 && a.w2 == 0u32 && a.w3 == 0u32
+}
+
+priv fn addr_is_mapped_v4(a: StandaloneAddr) -> bool {
+    !a.is_localhost && a.is_v6 && a.w0 == 0u32 && a.w1 == 0u32 && a.w2 == 0xffffu32
+}
+
+priv fn addr_is_loopback(a: StandaloneAddr) -> bool {
+    if a.is_localhost {
+        return true
+    }
+    if !a.is_v6 {
+        (a.w3 >> 24u32) == 127u32
+    } else {
+        // IPv4-mapped IPv6 literals are intentionally rejected as loopback.
+        a.w0 == 0u32 && a.w1 == 0u32 && a.w2 == 0u32 && a.w3 == 1u32
+    }
+}
+
+priv fn addrs_overlap(bind: StandaloneAddr, backend: StandaloneAddr) -> bool {
+    if bind.port != backend.port {
+        return false
+    }
+    if addr_is_wildcard_v6(bind) {
+        return true
+    }
+    if addr_is_wildcard_v4(bind) {
+        return !backend.is_v6 || backend.is_localhost || addr_is_mapped_v4(backend)
+    }
+    if backend.is_localhost {
+        return addr_is_loopback(bind)
+    }
+    bind == backend
+}
+
+priv fn parse_standalone_online(raw: str) -> Result<bool, str> {
+    let low = std.text.ascii_lower_str(raw.trim())
+    if low == "true" || low == "1" || low == "yes" {
+        .Ok(true)
+    } else if low == "false" || low == "0" || low == "no" {
+        .Ok(false)
+    } else {
+        .Err("$ENV_STANDALONE_ONLINE must be true or false")
+    }
+}
+
+priv fn validate_secret_value(raw: str, label: str) -> Result<str, str> {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return .Err("$label is empty")
+    }
+    if std.text.eq_ignore_ascii_case(trimmed, SECRET_PLACEHOLDER) {
+        return .Err("$label must not use placeholder value")
+    }
+    let sec = trim_eol(raw)
+    if sec.len() < STANDALONE_MIN_SECRET_BYTES {
+        return .Err("$label is too short (minimum $STANDALONE_MIN_SECRET_BYTES bytes required)")
+    }
+    .Ok(sec)
+}
+
+priv fn read_secret_file_bounded(path: str) -> Result<str, str> needs { std.sys.Fs } {
+    if !is_valid_secret_file_path(path) {
+        return .Err("$ENV_STANDALONE_SECRET_FILE must name a file without control characters")
+    }
+    let bytes_res: Result<std.bytes.Bytes, str> = try {
+        .Ok(std.sys.Fs.read_regular_bounded(path, xb_proxy_core.MAX_SECRET_FILE_BYTES)?)
+    } catch {
+        std.sys.IoError { .. } => .Err("$ENV_STANDALONE_SECRET_FILE cannot be read as a regular file (maximum ${xb_proxy_core.MAX_SECRET_FILE_BYTES} bytes)"),
+    }
+    let bytes = bytes_res?
+    let text_res: Result<str, str> = try {
+        .Ok(std.text.from_utf8_slice(bytes.view_of())?)
+    } catch {
+        std.Malformed { .. } => .Err("$ENV_STANDALONE_SECRET_FILE is not valid UTF-8"),
+    }
+    let text = text_res?
+    validate_secret_value(text, ENV_STANDALONE_SECRET_FILE)
+}
+
+/// Validates all-or-none presence and basic shape of the four
+/// `BEICHEN_STANDALONE_*` environment variables. Returns `.Ok(.None)` when none
+/// are set so independent proxy runs remain unaffected.
+priv fn classify_standalone_env(
+    bind_opt: Option<str>,
+    backend_opt: Option<str>,
+    secret_file_opt: Option<str>,
+    online_opt: Option<str>,
+) -> Result<Option<StandaloneEnv>, str> {
+    let missing: Vec<str> = []
+    if bind_opt.is_none() {
+        missing.push("$ENV_STANDALONE_BIND")
+    }
+    if backend_opt.is_none() {
+        missing.push("$ENV_STANDALONE_BACKEND")
+    }
+    if secret_file_opt.is_none() {
+        missing.push("$ENV_STANDALONE_SECRET_FILE")
+    }
+    if online_opt.is_none() {
+        missing.push("$ENV_STANDALONE_ONLINE")
+    }
+    if missing.len() == 4u64 {
+        return .Ok(.None)
+    }
+    if missing.len() > 0u64 {
+        let joined = std.text.join(missing, ", ")
+        return .Err("incomplete standalone environment: missing $joined (set all four BEICHEN_STANDALONE_* variables or none)")
+    }
+    let .Some(raw_bind) = bind_opt else { return .Err("missing $ENV_STANDALONE_BIND") }
+    let .Some(raw_backend) = backend_opt else { return .Err("missing $ENV_STANDALONE_BACKEND") }
+    let .Some(raw_secret_file) = secret_file_opt else { return .Err("missing $ENV_STANDALONE_SECRET_FILE") }
+    let .Some(raw_online) = online_opt else { return .Err("missing $ENV_STANDALONE_ONLINE") }
+
+    if raw_bind.trim().is_empty() || has_control_byte(raw_bind) {
+        return .Err("$ENV_STANDALONE_BIND must be non-empty without control characters")
+    }
+    if raw_backend.trim().is_empty() || has_control_byte(raw_backend) {
+        return .Err("$ENV_STANDALONE_BACKEND must be non-empty without control characters")
+    }
+    if !is_valid_secret_file_path(raw_secret_file) {
+        return .Err("$ENV_STANDALONE_SECRET_FILE must name a file without control characters")
+    }
+    if raw_online.trim().is_empty() || has_control_byte(raw_online) {
+        return .Err("$ENV_STANDALONE_ONLINE must be non-empty without control characters")
+    }
+
+    .Ok(.Some(StandaloneEnv {
+        bind: raw_bind.trim().clone(),
+        backend: raw_backend.trim().clone(),
+        secret_file: raw_secret_file.clone(),
+        online: raw_online.trim().clone(),
+    }))
+}
+
+priv fn read_standalone_env() -> Result<Option<StandaloneEnv>, str> needs { std.sys.Env } {
+    let bind_opt = std.sys.Env.var(ENV_STANDALONE_BIND)
+    let backend_opt = std.sys.Env.var(ENV_STANDALONE_BACKEND)
+    let secret_file_opt = std.sys.Env.var(ENV_STANDALONE_SECRET_FILE)
+    let online_opt = std.sys.Env.var(ENV_STANDALONE_ONLINE)
+    classify_standalone_env(bind_opt, backend_opt, secret_file_opt, online_opt)
+}
+
+/// Validates a loaded proxy `Config` against the four `BEICHEN_STANDALONE_*`
+/// handshake values and standalone safety rules (modern forwarding, matching
+/// secret file contents, loopback-only backend, no self-loop, online mode on
+/// non-loopback binds). Never includes secret values in error messages.
+priv fn validate_standalone_config(cfg: xb_proxy_core.Config, env: StandaloneEnv) -> Result<(), str> needs { std.sys.Fs } {
+    if !cfg.legacy_bridge_error.is_empty() {
+        return .Err(cfg.legacy_bridge_error.clone())
+    }
+    if cfg.forwarding_mode != "modern" {
+        return .Err("standalone mode requires player-info-forwarding-mode = \"modern\"")
+    }
+
+    let env_bind = parse_standalone_addr(env.bind, true, false, ENV_STANDALONE_BIND)?
+    let cfg_bind = parse_standalone_addr(cfg.bind, true, false, "proxy config bind")?
+    if env_bind != cfg_bind {
+        return .Err("proxy config bind does not match $ENV_STANDALONE_BIND")
+    }
+
+    let env_backend = parse_standalone_addr(env.backend, false, true, ENV_STANDALONE_BACKEND)?
+    if !addr_is_loopback(env_backend) {
+        return .Err("$ENV_STANDALONE_BACKEND must use a loopback address (127.x.x.x, localhost, or [::1])")
+    }
+    let cfg_backend = parse_standalone_addr(cfg.backend, false, true, "proxy config primary backend")?
+    if !addr_is_loopback(cfg_backend) {
+        return .Err("proxy config primary backend must use a loopback address (127.x.x.x, localhost, or [::1])")
+    }
+    if env_backend != cfg_backend {
+        return .Err("proxy config primary backend does not match $ENV_STANDALONE_BACKEND")
+    }
+    let srv_keys = cfg.backends.keys_view()
+    for i in 0u64..srv_keys.len() {
+        let sk = srv_keys[i]
+        if cfg.backends.get_view(sk) is .Some(addr_v) {
+            let entry_addr = parse_standalone_addr(addr_v.to_owned(), false, true, "proxy config backend")?
+            if entry_addr != env_backend {
+                return .Err("proxy config backend entry does not match $ENV_STANDALONE_BACKEND")
+            }
+        }
+    }
+    if addrs_overlap(env_bind, env_backend) {
+        return .Err("$ENV_STANDALONE_BACKEND overlaps $ENV_STANDALONE_BIND (self-loop)")
+    }
+
+    let env_online = parse_standalone_online(env.online)?
+    if cfg.online_mode != env_online {
+        return .Err("proxy config online-mode does not match $ENV_STANDALONE_ONLINE")
+    }
+    if !addr_is_loopback(env_bind) && !env_online {
+        return .Err("standalone mode requires online-mode = true when binding a non-loopback address")
+    }
+
+    let cfg_secret = validate_secret_value(cfg.secret, "proxy config forwarding secret")?
+    let env_secret = read_secret_file_bounded(env.secret_file)?
+    if !ct_eq_str(cfg_secret, env_secret) {
+        return .Err("proxy config forwarding secret does not match $ENV_STANDALONE_SECRET_FILE")
+    }
+    .Ok(())
+}
+
+/// Reads optional `BEICHEN_STANDALONE_*` variables and validates the already
+/// loaded `cfg` before `--check-config` succeeds or any listener is opened.
+pub fn validate_standalone_from_env(cfg: xb_proxy_core.Config) -> Result<(), str> needs { std.sys.Env, std.sys.Fs } {
+    let env_opt = read_standalone_env()?
+    let .Some(env) = env_opt else {
+        return .Ok(())
+    }
+    validate_standalone_config(cfg, env)
+}

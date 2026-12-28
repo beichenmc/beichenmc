@@ -285,14 +285,53 @@ priv fn encode_heightmap_as(h: Heightmap, kind: u32, mut out: std.bytes.Bytes) {
 // ChunkColumn (16 x (section_count * 16) x 16)
 // ---------------------------------------------------------------------------
 
+/// Sparse worldgen metadata travels with the column through region handoffs.
+pub struct GeneratedBlockEntity {
+    pub pos: xb_math.BlockPos,
+    pub tag: xb_nbt.NbtCompound,
+}
+
+/// Scheduled block or fluid tick produced during world generation
+/// (serializes as Anvil `block_ticks` / `fluid_ticks` entries).
+@derive(Eq, Show)
+pub struct GeneratedTick {
+    pub id: str,
+    pub x: i32,
+    pub y: i32,
+    pub z: i32,
+    pub delay: i32,
+    pub priority: i32,
+    /// Optional rootless network-encoded `xb_nbt.NbtCompound` carrying unknown per-tick keys (e.g. `dp_keep`).
+    pub extra_nbt: Option<Vec<u8>> = .None,
+}
+
+pub fn GeneratedTick.new(
+    move id: str,
+    x: i32,
+    y: i32,
+    z: i32,
+    delay: i32,
+    priority: i32,
+) -> GeneratedTick {
+    GeneratedTick { id, x, y, z, delay, priority, extra_nbt: .None }
+}
+
 /// A full vertical chunk column with sections, heightmaps, and dirty flag.
 pub struct ChunkColumn {
     pub pos: xb_math.ChunkPos,
     pub min_y: i32,
     pub sections: Vec<ChunkSection>,
     pub world_surface: Heightmap,
+    pub ocean_floor: Heightmap,
     pub motion_blocking: Heightmap,
     pub motion_blocking_no_leaves: Heightmap,
+    pub generated_entities: Vec<GeneratedBlockEntity> = [],
+    pub pregen_entities: Vec<xb_nbt.NbtCompound> = [],
+    pub block_ticks: Vec<GeneratedTick> = [],
+    pub fluid_ticks: Vec<GeneratedTick> = [],
+    // Empty unless a deferred generation update exists. Otherwise one list
+    // per content section, preserving insertion order and repeated positions.
+    pub post_processing: Vec<Vec<u16>> = [],
     pub dirty: bool,
 }
 
@@ -312,9 +351,25 @@ pub fn ChunkColumn.empty(
         min_y,
         sections,
         world_surface: Heightmap.new(HEIGHTMAP_TYPE_WORLD_SURFACE, min_y, height),
+        ocean_floor: Heightmap.new(HEIGHTMAP_TYPE_OCEAN_FLOOR, min_y, height),
         motion_blocking: Heightmap.new(HEIGHTMAP_TYPE_MOTION_BLOCKING, min_y, height),
         motion_blocking_no_leaves: Heightmap.new(HEIGHTMAP_TYPE_MOTION_BLOCKING_NO_LEAVES, min_y, height),
         dirty: false,
+    }
+}
+
+pub fn ChunkColumn.generated_entity_index(c: ChunkColumn, pos: xb_math.BlockPos) -> Option<u64> {
+    for i in 0..c.generated_entities.len() {
+        if c.generated_entities[i].pos == pos { return .Some(i) }
+    }
+    .None
+}
+
+pub fn ChunkColumn.remove_generated_entity(mut c: ChunkColumn, pos: xb_math.BlockPos) {
+    let .Some(idx) = c.generated_entity_index(pos) else { return }
+    let last = c.generated_entities.pop() catch { NotFound => return }
+    if idx < c.generated_entities.len() {
+        c.generated_entities[idx] = move last
     }
 }
 
@@ -340,6 +395,72 @@ pub fn ChunkColumn.section_index(c: ChunkColumn, world_y: i32) -> Option<u64> {
     }
     let rel = (world_y - c.min_y).to_u64()
     .Some(rel >> 4)
+}
+
+pub fn ChunkColumn.has_post_processing(c: ChunkColumn) -> bool {
+    for i in 0..c.post_processing.len() {
+        if !c.post_processing[i].is_empty() { return true }
+    }
+    false
+}
+
+pub fn ChunkColumn.has_generated_ticks(c: ChunkColumn) -> bool {
+    !c.block_ticks.is_empty() || !c.fluid_ticks.is_empty()
+}
+
+pub fn ChunkColumn.schedule_block_tick(
+    mut c: ChunkColumn,
+    move id: str,
+    x: i32,
+    y: i32,
+    z: i32,
+    delay: i32,
+    priority: i32,
+) {
+    c.block_ticks.push(GeneratedTick.new(move id, x, y, z, delay, priority))
+}
+
+pub fn ChunkColumn.schedule_fluid_tick(
+    mut c: ChunkColumn,
+    move id: str,
+    x: i32,
+    y: i32,
+    z: i32,
+    delay: i32,
+    priority: i32,
+) {
+    c.fluid_ticks.push(GeneratedTick.new(move id, x, y, z, delay, priority))
+}
+
+/// Defer a shape or liquid tick until the full neighborhood is available.
+/// Anvil section offsets are X/Y/Z nibbles, unlike a block palette index.
+pub fn ChunkColumn.mark_post_processing_local(
+    mut c: ChunkColumn, local_x: u64, world_y: i32, local_z: u64,
+) {
+    let .Some(si) = c.section_index(world_y) else { return }
+    if c.post_processing.is_empty() {
+        c.post_processing = Vec.with_capacity(c.sections.len())
+        for _ in 0..c.sections.len() { c.post_processing.push([]) }
+    }
+    let ly = (world_y - c.min_y).to_u64() & 15u64
+    let offset = (local_x & 15u64) | (ly << 4u64) | ((local_z & 15u64) << 8u64)
+    c.post_processing[si].push(offset.to_u16())
+}
+
+pub fn ChunkColumn.mark_post_processing(mut c: ChunkColumn, pos: xb_math.BlockPos) {
+    if (pos.x >> 4) != c.pos.x || (pos.z >> 4) != c.pos.z { return }
+    c.mark_post_processing_local((pos.x & 15).to_u64(), pos.y, (pos.z & 15).to_u64())
+}
+
+pub fn unpack_post_processing_pos(
+    chunk: xb_math.ChunkPos, min_y: i32, section: u64, offset: u16,
+) -> xb_math.BlockPos {
+    let packed = offset.to_i32()
+    xb_math.BlockPos.new(
+        chunk.x * 16 + (packed & 15),
+        min_y + section.to_i32() * 16 + ((packed >> 4) & 15),
+        chunk.z * 16 + ((packed >> 8) & 15),
+    )
 }
 
 /// Reads block state at chunk-local `(local_x, world_y, local_z)`. Returns `0` if out of Y bounds.
@@ -406,6 +527,7 @@ pub fn ChunkColumn.set_block(
     }
     c.dirty = true
     let cur_ws = c.world_surface.get_offset(lx, lz).to_u64()
+    let cur_of = c.ocean_floor.get_offset(lx, lz).to_u64()
     let cur_mb = c.motion_blocking.get_offset(lx, lz).to_u64()
     let cur_nl = c.motion_blocking_no_leaves.get_offset(lx, lz).to_u64()
     if state != 0u32 {
@@ -413,16 +535,22 @@ pub fn ChunkColumn.set_block(
         if rel_y + 1 > cur_ws {
             c.world_surface.set_offset(lx, lz, candidate)
         }
+        if rel_y + 1 > cur_of {
+            c.ocean_floor.set_offset(lx, lz, candidate)
+        }
         if rel_y + 1 > cur_mb {
             c.motion_blocking.set_offset(lx, lz, candidate)
         }
         if rel_y + 1 > cur_nl {
             c.motion_blocking_no_leaves.set_offset(lx, lz, candidate)
         }
-    } else if rel_y + 1 == cur_ws || rel_y + 1 == cur_mb || rel_y + 1 == cur_nl {
+    } else if rel_y + 1 == cur_ws || rel_y + 1 == cur_of || rel_y + 1 == cur_mb || rel_y + 1 == cur_nl {
         let top = scan_column_top_offset(c, lx, lz)
         if rel_y + 1 == cur_ws {
             c.world_surface.set_offset(lx, lz, top)
+        }
+        if rel_y + 1 == cur_of {
+            c.ocean_floor.set_offset(lx, lz, top)
         }
         if rel_y + 1 == cur_mb {
             c.motion_blocking.set_offset(lx, lz, top)
@@ -434,12 +562,13 @@ pub fn ChunkColumn.set_block(
     prev
 }
 
-/// Recomputes `world_surface` and `motion_blocking` heightmaps from scratch across all 256 columns.
+/// Recomputes `world_surface`, `ocean_floor`, `motion_blocking`, and `motion_blocking_no_leaves` heightmaps from scratch across all 256 columns.
 pub fn ChunkColumn.recompute_heightmaps(mut c: ChunkColumn) {
     for z in 0..16 {
         for x in 0..16 {
             let top = scan_column_top_offset(c, x, z)
             c.world_surface.set_offset(x, z, top)
+            c.ocean_floor.set_offset(x, z, top)
             c.motion_blocking.set_offset(x, z, top)
             c.motion_blocking_no_leaves.set_offset(x, z, top)
         }
@@ -813,13 +942,16 @@ priv fn encode_chunk_block_entities_wire(
 }
 
 /// Full `level_chunk_with_light` data body with a block-entity list and light.
+/// Light masks are clamped to `chunk.sections.len() + 2` so encoded light bits
+/// never exceed the column's declared dimension height.
 pub fn encode_level_chunk_with_light_data_with_light_bes(
     chunk: ChunkColumn,
     light: ChunkLightData,
     bes: [ChunkBlockEntityWire],
     mut out: std.bytes.Bytes,
 ) {
-    let (sm, bm, esm, ebm, sc, bc) = compute_light_masks(light, std.u64.MAX, std.u64.MAX)
+    let valid_mask = full_light_mask(chunk.sections.len() + 2)
+    let (sm, bm, esm, ebm, sc, bc) = compute_light_masks(light, valid_mask, valid_mask)
     let nsec = chunk.sections.len()
     let uniform_st: [i64; 32] = [-1i64; 32]
     let sections_len: u64 = 0

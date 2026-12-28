@@ -1,0 +1,466 @@
+/// BCAR v7 arena snapshot types, dimension slots, bit-packed section codec,
+/// and raw `.bcarena` encoder/decoder.
+namespace xb_replay
+
+pub const BC_ARENA_MAGIC: [u8; 4] = [0x42, 0x43, 0x41, 0x52] // "BCAR"
+pub const BC_ARENA_VERSION: u16 = 7
+pub const BC_SECTION_VOXELS: u64 = 4096
+
+pub const BC_DIM_OVERWORLD: u8 = 0
+pub const BC_DIM_NETHER: u8 = 1
+pub const BC_DIM_END: u8 = 2
+pub const BC_DIM_LOBBY: u8 = 3
+
+const BC_MAX_ARENA_CHUNKS: u64 = 1_048_576
+const BC_ARENA_SECTION_BUDGET: u64 = 268_435_456 // 256 MiB expanded ceiling
+const BC_ARENA_SECTION_META_BYTES: u64 = 56
+
+pub fn bc_dim_clamp(dim: u8) -> u8 {
+    if dim <= BC_DIM_LOBBY { dim } else { BC_DIM_OVERWORLD }
+}
+
+pub fn bc_dim_name(dim: u8) -> str {
+    match dim {
+        BC_DIM_NETHER => "nether",
+        BC_DIM_END => "end",
+        BC_DIM_LOBBY => "lobby",
+        _ => "overworld",
+    }
+}
+
+priv fn bc_lowercase_ascii(bs: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(bs.len())
+    let i: u64 = 0
+    while i < bs.len() {
+        let ch = bs[i]
+        let lower = if ch >= 'A' && ch <= 'Z' { ch + 32u8 } else { ch }
+        out.push(lower)
+        i += 1
+    }
+    out
+}
+
+pub fn bc_dim_from_name(raw: str) -> u8 {
+    let trimmed = raw.trim()
+    let lowered = bc_lowercase_ascii(trimmed)
+    let full = lowered.view_of()
+    let s: [u8] = if bc_bytes_starts_with(full, b"minecraft:") {
+        full[10..]
+    } else {
+        full
+    }
+    if bc_bytes_eq(s, b"the_nether") || bc_bytes_eq(s, b"nether") || bc_bytes_ends_with(s, b"_nether") {
+        BC_DIM_NETHER
+    } else if bc_bytes_eq(s, b"the_end") || bc_bytes_eq(s, b"end") || bc_bytes_ends_with(s, b"_the_end") || bc_bytes_ends_with(s, b"_end") {
+        BC_DIM_END
+    } else if bc_bytes_eq(s, b"lobby") {
+        BC_DIM_LOBBY
+    } else {
+        BC_DIM_OVERWORLD
+    }
+}
+
+/// Power-of-two palette bit width (`0`, `1`, `2`, `4`, `8`, or `16`) for v7 BCAR sections.
+pub fn bc_arena_bits_per_entry(pal_len: u64) -> u8 {
+    if pal_len <= 1 {
+        0u8
+    } else if pal_len == 2 {
+        1u8
+    } else if pal_len <= 4 {
+        2u8
+    } else if pal_len <= 16 {
+        4u8
+    } else if pal_len <= 256 {
+        8u8
+    } else {
+        16u8
+    }
+}
+
+pub struct BcArenaSection {
+    pub sy: i8,
+    pub palette: Vec<u16>,
+    pub indices: Vec<u16>,
+}
+
+/// Builds a paletted YZX section from 4096 block state IDs; returns `.None` if all air or wrong length.
+pub fn BcArenaSection.from_voxels(sy: i8, voxels: [u16]) -> Option<BcArenaSection> {
+    if voxels.len() != BC_SECTION_VOXELS {
+        return .None
+    }
+    let first = voxels[0]
+    let all_air = first == 0u16
+    let uniform = true
+    let i: u64 = 1
+    while i < BC_SECTION_VOXELS {
+        let v = voxels[i]
+        if v != 0u16 {
+            all_air = false
+        }
+        if v != first {
+            uniform = false
+        }
+        i += 1
+    }
+    if all_air {
+        return .None
+    }
+    if uniform {
+        let palette: Vec<u16> = Vec.with_capacity(1)
+        palette.push(first)
+        return .Some(BcArenaSection { sy, palette, indices: [] })
+    }
+    let palette: Vec<u16> = Vec.with_capacity(16)
+    let id_by_state: Map<u32, u16> = Map.new()
+    let indices: Vec<u16> = Vec.with_capacity(BC_SECTION_VOXELS)
+    let j: u64 = 0
+    while j < BC_SECTION_VOXELS {
+        let st = voxels[j]
+        let key = st.to_u32()
+        let idx: u16 = if id_by_state.lookup(key) is .Some(existing) {
+            existing
+        } else {
+            let next = palette.len().to_u16()
+            palette.push(st)
+            id_by_state.insert(key, next)
+            next
+        }
+        indices.push(idx)
+        j += 1
+    }
+    .Some(BcArenaSection { sy, palette, indices })
+}
+
+/// Expands a paletted section into 4096 block state IDs in YZX order.
+pub fn BcArenaSection.to_voxels(sec: BcArenaSection) -> Vec<u16> {
+    let out: Vec<u16> = Vec.with_capacity(BC_SECTION_VOXELS)
+    if sec.palette.is_empty() {
+        let i: u64 = 0
+        while i < BC_SECTION_VOXELS {
+            out.push(0u16)
+            i += 1
+        }
+        return out
+    }
+    if sec.palette.len() == 1 {
+        let fill = sec.palette[0]
+        let i: u64 = 0
+        while i < BC_SECTION_VOXELS {
+            out.push(fill)
+            i += 1
+        }
+        return out
+    }
+    let i: u64 = 0
+    while i < BC_SECTION_VOXELS {
+        let st: u16 = if i < sec.indices.len() {
+            let pi = sec.indices[i].to_u64()
+            if pi < sec.palette.len() { sec.palette[pi] } else { 0u16 }
+        } else {
+            0u16
+        }
+        out.push(st)
+        i += 1
+    }
+    out
+}
+
+pub struct BcArenaChunk {
+    pub dim: u8,
+    pub cx: i32,
+    pub cz: i32,
+    pub biomes_4x4: [u16; 16],
+    pub sections: Vec<BcArenaSection>,
+}
+
+pub struct BcArenaSnapshot {
+    pub mc_data_version: u32,
+    pub origin_x: i32,
+    pub origin_z: i32,
+    pub min_cx: i32,
+    pub max_cx: i32,
+    pub min_cz: i32,
+    pub max_cz: i32,
+    pub chunks: Vec<BcArenaChunk>,
+}
+
+pub fn BcArenaSnapshot.new() -> BcArenaSnapshot {
+    BcArenaSnapshot {
+        mc_data_version: 0,
+        origin_x: 0,
+        origin_z: 0,
+        min_cx: 0,
+        max_cx: 0,
+        min_cz: 0,
+        max_cz: 0,
+        chunks: [],
+    }
+}
+
+priv fn bc_index_or_zero(indices: [u16], i: u64) -> u16 {
+    if i < indices.len() { indices[i] } else { 0u16 }
+}
+
+priv fn bc_write_section_indices(mut out: std.bytes.Bytes, indices: [u16], bits: u8) {
+    match bits {
+        0 => {},
+        1 => {
+            let i: u64 = 0
+            while i < BC_SECTION_VOXELS {
+                let byte: u8 = 0u8
+                let bit: u64 = 0
+                while bit < 8 {
+                    let v = bc_index_or_zero(indices, i + bit).to_u8() & 1u8
+                    byte = byte | (v << bit.to_u8())
+                    bit += 1
+                }
+                out.push_byte(byte)
+                i += 8
+            }
+        }
+        2 => {
+            let i: u64 = 0
+            while i < BC_SECTION_VOXELS {
+                let i0 = bc_index_or_zero(indices, i).to_u8() & 3u8
+                let i1 = bc_index_or_zero(indices, i + 1).to_u8() & 3u8
+                let i2 = bc_index_or_zero(indices, i + 2).to_u8() & 3u8
+                let i3 = bc_index_or_zero(indices, i + 3).to_u8() & 3u8
+                out.push_byte(i0 | (i1 << 2u8) | (i2 << 4u8) | (i3 << 6u8))
+                i += 4
+            }
+        }
+        4 => {
+            let i: u64 = 0
+            while i < BC_SECTION_VOXELS {
+                let lo = bc_index_or_zero(indices, i).to_u8() & 0x0Fu8
+                let hi = bc_index_or_zero(indices, i + 1).to_u8() & 0x0Fu8
+                out.push_byte(lo | (hi << 4u8))
+                i += 2
+            }
+        }
+        8 => {
+            let i: u64 = 0
+            while i < BC_SECTION_VOXELS {
+                out.push_byte(bc_index_or_zero(indices, i).to_u8())
+                i += 1
+            }
+        }
+        _ => {
+            let i: u64 = 0
+            while i < BC_SECTION_VOXELS {
+                out.push_u16_le(bc_index_or_zero(indices, i))
+                i += 1
+            }
+        }
+    }
+}
+
+priv fn bc_read_section_indices(
+    data: [u8],
+    mut pos: u64,
+    ver: u16,
+    pal_len: u64,
+) -> Vec<u16> fails { ReplayError } {
+    if pal_len <= 1 {
+        return []
+    }
+    let out: Vec<u16> = Vec.with_capacity(BC_SECTION_VOXELS)
+    let bits: u8 = if ver >= 7u16 {
+        bc_arena_bits_per_entry(pal_len)
+    } else if pal_len <= 256 {
+        8
+    } else {
+        16
+    }
+    match bits {
+        0 => {},
+        1 => {
+            let raw = read_bytes_slice(data, mut pos, BC_SECTION_VOXELS / 8)?
+            let i: u64 = 0
+            while i < raw.len() {
+                let byte = raw[i]
+                let bit: u64 = 0
+                while bit < 8 {
+                    out.push(((byte >> bit.to_u8()) & 1u8).to_u16())
+                    bit += 1
+                }
+                i += 1
+            }
+        }
+        2 => {
+            let raw = read_bytes_slice(data, mut pos, BC_SECTION_VOXELS / 4)?
+            let i: u64 = 0
+            while i < raw.len() {
+                let byte = raw[i]
+                out.push((byte & 3u8).to_u16())
+                out.push(((byte >> 2u8) & 3u8).to_u16())
+                out.push(((byte >> 4u8) & 3u8).to_u16())
+                out.push(((byte >> 6u8) & 3u8).to_u16())
+                i += 1
+            }
+        }
+        4 => {
+            let raw = read_bytes_slice(data, mut pos, BC_SECTION_VOXELS / 2)?
+            let i: u64 = 0
+            while i < raw.len() {
+                let byte = raw[i]
+                out.push((byte & 0x0Fu8).to_u16())
+                out.push(((byte >> 4u8) & 0x0Fu8).to_u16())
+                i += 1
+            }
+        }
+        8 => {
+            let raw = read_bytes_slice(data, mut pos, BC_SECTION_VOXELS)?
+            let i: u64 = 0
+            while i < raw.len() {
+                out.push(raw[i].to_u16())
+                i += 1
+            }
+        }
+        _ => {
+            let i: u64 = 0
+            while i < BC_SECTION_VOXELS {
+                out.push(read_u16_le(data, mut pos)?)
+                i += 1
+            }
+        }
+    }
+    out
+}
+
+/// Encodes a `BcArenaSnapshot` into raw uncompressed BCAR v7 bytes.
+pub fn bc_encode_arena_raw(a: BcArenaSnapshot) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(a.chunks.len() * 4096 + 34)
+    push_magic4(mut out, BC_ARENA_MAGIC)
+    out.push_u16_le(BC_ARENA_VERSION)
+    out.push_u32_le(a.mc_data_version)
+    push_i32_le(mut out, a.origin_x)
+    push_i32_le(mut out, a.origin_z)
+    push_i32_le(mut out, a.min_cx)
+    push_i32_le(mut out, a.max_cx)
+    push_i32_le(mut out, a.min_cz)
+    push_i32_le(mut out, a.max_cz)
+    out.push_u32_le(a.chunks.len().to_u32())
+    let ci: u64 = 0
+    while ci < a.chunks.len() {
+        let chunk = a.chunks[ci]
+        out.push_byte(chunk.dim)
+        push_i32_le(mut out, chunk.cx)
+        push_i32_le(mut out, chunk.cz)
+        let bi: u64 = 0
+        while bi < 16 {
+            out.push_u16_le(chunk.biomes_4x4[bi])
+            bi += 1
+        }
+        let sec_count = if chunk.sections.len() > 255 { 255 } else { chunk.sections.len() }
+        out.push_byte(sec_count.to_u8())
+        let si: u64 = 0
+        while si < sec_count {
+            let sec = chunk.sections[si]
+            bc_push_i8(mut out, sec.sy)
+            let pal_len = if sec.palette.len() > 65535 { 65535 } else { sec.palette.len() }
+            out.push_u16_le(pal_len.to_u16())
+            let pi: u64 = 0
+            while pi < pal_len {
+                out.push_u16_le(sec.palette[pi])
+                pi += 1
+            }
+            let bits = bc_arena_bits_per_entry(pal_len)
+            bc_write_section_indices(mut out, sec.indices.view_of(), bits)
+            si += 1
+        }
+        ci += 1
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Decodes raw uncompressed BCAR v1..=v7 bytes into a `BcArenaSnapshot`.
+pub fn bc_decode_arena_raw(data: [u8]) -> BcArenaSnapshot fails { ReplayError } {
+    let pos: u64 = 0
+    match_magic4(data, mut pos, BC_ARENA_MAGIC)?
+    let ver = read_u16_le(data, mut pos)?
+    if ver < 1u16 || ver > BC_ARENA_VERSION {
+        fail .UnsupportedVersion(ver)
+    }
+    let mc_data_version = read_u32_le(data, mut pos)?
+    let origin_x = read_i32_le(data, mut pos)?
+    let origin_z = read_i32_le(data, mut pos)?
+    let min_cx = read_i32_le(data, mut pos)?
+    let max_cx = read_i32_le(data, mut pos)?
+    let min_cz = read_i32_le(data, mut pos)?
+    let max_cz = read_i32_le(data, mut pos)?
+    let chunk_count = bc_read_count(data, mut pos, 41, BC_MAX_ARENA_CHUNKS)?
+    let cap = clamp_cap_hint(chunk_count, 41, data.len() - pos)
+    let chunks: Vec<BcArenaChunk> = Vec.with_capacity(cap)
+    let section_budget: u64 = BC_ARENA_SECTION_BUDGET
+    let ci: u64 = 0
+    while ci < chunk_count {
+        let dim: u8 = if ver >= 5u16 {
+            bc_dim_clamp(read_u8(data, mut pos)?)
+        } else {
+            BC_DIM_OVERWORLD
+        }
+        let cx = read_i32_le(data, mut pos)?
+        let cz = read_i32_le(data, mut pos)?
+        let b0 = read_u16_le(data, mut pos)?
+        let b1 = read_u16_le(data, mut pos)?
+        let b2 = read_u16_le(data, mut pos)?
+        let b3 = read_u16_le(data, mut pos)?
+        let b4 = read_u16_le(data, mut pos)?
+        let b5 = read_u16_le(data, mut pos)?
+        let b6 = read_u16_le(data, mut pos)?
+        let b7 = read_u16_le(data, mut pos)?
+        let b8 = read_u16_le(data, mut pos)?
+        let b9 = read_u16_le(data, mut pos)?
+        let b10 = read_u16_le(data, mut pos)?
+        let b11 = read_u16_le(data, mut pos)?
+        let b12 = read_u16_le(data, mut pos)?
+        let b13 = read_u16_le(data, mut pos)?
+        let b14 = read_u16_le(data, mut pos)?
+        let b15 = read_u16_le(data, mut pos)?
+        let biomes_4x4: [u16; 16] = [
+            b0, b1, b2, b3, b4, b5, b6, b7,
+            b8, b9, b10, b11, b12, b13, b14, b15,
+        ]
+        let sec_count = read_u8(data, mut pos)?.to_u64()
+        let meta_cost = sec_count * BC_ARENA_SECTION_META_BYTES
+        if meta_cost > section_budget {
+            fail .InvalidLength
+        }
+        section_budget -= meta_cost
+        let sections: Vec<BcArenaSection> = Vec.with_capacity(sec_count)
+        let si: u64 = 0
+        while si < sec_count {
+            let sy = bc_read_i8(data, mut pos)?
+            let pal_len = read_u16_le(data, mut pos)?.to_u64()
+            let index_len: u64 = if pal_len <= 1 { 0 } else { BC_SECTION_VOXELS }
+            let data_cost = (pal_len + index_len) * 2
+            if data_cost > section_budget {
+                fail .InvalidLength
+            }
+            section_budget -= data_cost
+            let pal_cap = clamp_cap_hint(pal_len, 2, data.len() - pos)
+            let palette: Vec<u16> = Vec.with_capacity(pal_cap)
+            let pi: u64 = 0
+            while pi < pal_len {
+                palette.push(read_u16_le(data, mut pos)?)
+                pi += 1
+            }
+            let indices = bc_read_section_indices(data, mut pos, ver, pal_len)?
+            sections.push(BcArenaSection { sy, palette, indices })
+            si += 1
+        }
+        chunks.push(BcArenaChunk { dim, cx, cz, biomes_4x4, sections })
+        ci += 1
+    }
+    BcArenaSnapshot {
+        mc_data_version,
+        origin_x,
+        origin_z,
+        min_cx,
+        max_cx,
+        min_cz,
+        max_cz,
+        chunks,
+    }
+}

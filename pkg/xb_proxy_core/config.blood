@@ -1,0 +1,2205 @@
+/// Velocity-compatible configuration loader (`velocity.toml` / `proxy.toml`).
+/// Supports the standard Velocity keys plus the XBeichen `[via]`, `[auth]`,
+/// `[antibot]`, `[limbo]`, `[skins]`, `[luckperms]`, `[plhide]`, and
+/// `[telemetry]` sections. Fails closed on unsupported auth/bans modes and on
+/// enabled or conflicting legacy `[geyser]`/`[bedrock]` bridge stanzas
+/// (directing migration to official GeyserMC); disabled stanzas with
+/// `enabled = false` are tolerated.
+namespace xb_proxy_core
+
+pub const DEFAULT_EULA_TXT: str = "# By changing the setting below to TRUE you are indicating your agreement to the Minecraft EULA (https://aka.ms/MinecraftEULA).\n# XBeichen Proxy is an independent, unofficial Minecraft proxy implementation and is not affiliated with Mojang AB or Microsoft.\neula=false\n"
+
+pub const MAX_CONFIG_FILE_BYTES: u64 = 1_048_576u64
+pub const MAX_SECRET_FILE_BYTES: u64 = 4_096u64
+priv const MIN_MODERN_FORWARDING_SECRET_BYTES: u64 = 16u64
+
+pub const USAGE: str = "XBeichen Proxy\nUSAGE:\n  xbeichen_proxy [--config <proxy.toml|velocity.toml>] [--data-dir <dir>] [--accept-eula] [--check-config] [nogui]\n\nOptions:\n  --config, -c <path>   Configuration file (default: proxy.toml, then velocity.toml)\n  --config=<path>       Same as --config <path>\n  --data-dir <dir>      Runtime data directory (default: $$BEICHEN_DATA_DIR or vanilla-data)\n  --data-dir=<dir>      Same as --data-dir <dir>\n  --accept-eula         Accept the Minecraft EULA for this run\n  --check-config        Validate the configuration and exit (no EULA prompt or file writes)\n  nogui, --nogui        Accepted and ignored for launcher compatibility\n  --help, -h            Show this help\n"
+
+pub struct CliArgs {
+    pub config_path: str
+    pub data_dir: str
+    pub accept_eula: bool
+    pub check_only: bool
+    pub show_help: bool
+}
+
+pub struct Config {
+    pub config_path: str = ""
+    pub brand_prefix: str = "[XBeichen]"
+    pub backend: str
+    pub secret: str
+    pub data_dir: str
+    pub legacy_bridge_error: str = ""
+
+    pub bind: str
+    pub motd: str
+    pub max_players: u64
+    pub sample_players_in_ping: bool
+    pub online_mode: bool
+    pub force_key_authentication: bool
+    pub forwarding_mode: str
+    pub compression_threshold: i32
+    pub compression_level: u8
+    pub login_ratelimit_ms: u64
+    pub connection_timeout_ms: u64
+    pub read_timeout_ms: u64
+    pub haproxy_protocol: bool
+    pub haproxy_trusted: Vec<str>
+    pub accepts_transfers: bool
+    pub strip_chat_signing: bool
+    pub bungee_plugin_message_channel: bool
+    pub failover_on_unexpected_server_disconnect: bool
+
+    pub via_enabled: bool
+    pub via_min_protocol: u32
+    pub via_max_protocol: u32
+    pub via_default_backend_protocol: u32
+    pub via_backend_protocols: Map<str, u32>
+
+    pub backends: Map<str, str>
+    pub try_order: Vec<str>
+    pub server_name: str
+    pub forced_hosts: Map<str, str>
+    pub forced_host_routes: Map<str, Vec<str>>
+    pub forced_host_motds: Map<str, str>
+    pub config_dir: str
+    pub favicon_path: str
+    pub secret_file: str
+
+    pub auth_mode: str
+    pub auth: LoginPolicy
+    pub auth_error: str
+    pub bans_enabled: bool
+    pub bans_file: str
+
+    pub antibot_enabled: bool
+    pub antibot_max_per_ip: u64
+    pub antibot_max_global: u64
+    pub antibot_connections_per_minute: u64
+    pub antibot_ping_before_join: bool
+    pub antibot_ping_ttl_secs: u64
+    pub antibot_blocked_ips: Vec<str>
+
+    pub limbo_enabled: bool
+    pub limbo_reconnect: bool
+    pub limbo_verify_timeout_secs: u64
+    pub limbo_verify_cache_ttl_secs: u64
+    pub limbo_reconnect_max_wait_secs: u64
+    pub limbo_brand: str
+
+    pub skins_enabled: bool
+    pub luckperms_enabled: bool
+    pub luckperms_default_group: str
+    pub luckperms_groups: Map<str, Vec<str>>
+    pub luckperms_users: Map<str, Vec<str>>
+    pub explicit_groups: bool
+    pub explicit_users: bool
+    pub plhide_enabled: bool
+    pub plhide_mode: str
+    pub plhide_commands: Vec<str>
+    pub plhide_bypass_permission: str
+    pub plhide_groups: Map<str, xb_proxy_addons.PlHideGroupRule>
+    pub telemetry_tcp_info_enabled: bool
+    pub telemetry_channel: str
+    pub telemetry_tcp_info_interval_ms: u64
+    pub telemetry_metrics_bind: str
+}
+
+pub fn Config.defaults() -> Config {
+    Config {
+        config_path: "",
+        brand_prefix: "[XBeichen]",
+        backend: "",
+        secret: "",
+        data_dir: "vanilla-data",
+        legacy_bridge_error: "",
+
+        bind: "0.0.0.0:25577",
+        motd: "<#e14b5a>XBeichen <#ffffff>Proxy",
+        max_players: 500,
+        sample_players_in_ping: false,
+        online_mode: false,
+        force_key_authentication: false,
+        forwarding_mode: "modern",
+        compression_threshold: 256,
+        compression_level: 2u8,
+        login_ratelimit_ms: 3000,
+        connection_timeout_ms: 5000,
+        read_timeout_ms: 30000,
+        haproxy_protocol: false,
+        haproxy_trusted: [],
+        accepts_transfers: false,
+        strip_chat_signing: false,
+        bungee_plugin_message_channel: true,
+        failover_on_unexpected_server_disconnect: true,
+
+        via_enabled: true,
+        via_min_protocol: 763,
+        via_max_protocol: 779,
+        via_default_backend_protocol: 778,
+        via_backend_protocols: Map.new(),
+
+        backends: Map.new(),
+        try_order: [],
+        server_name: "",
+        forced_hosts: Map.new(),
+        forced_host_routes: Map.new(),
+        forced_host_motds: Map.new(),
+        config_dir: ".",
+        favicon_path: "",
+        secret_file: "forwarding.secret",
+
+        auth_mode: "disabled",
+        auth: LoginPolicy.new(),
+        auth_error: "",
+        bans_enabled: false,
+        bans_file: "punishments.json",
+
+        antibot_enabled: false,
+        antibot_max_per_ip: 16,
+        antibot_max_global: 2000,
+        antibot_connections_per_minute: 30,
+        antibot_ping_before_join: false,
+        antibot_ping_ttl_secs: 120,
+        antibot_blocked_ips: [],
+
+        limbo_enabled: false,
+        limbo_reconnect: true,
+        limbo_verify_timeout_secs: 60,
+        limbo_verify_cache_ttl_secs: 3600,
+        limbo_reconnect_max_wait_secs: 180,
+        limbo_brand: "XBeichen Proxy",
+
+        skins_enabled: false,
+        luckperms_enabled: true,
+        luckperms_default_group: "default",
+        luckperms_groups: Map.new(),
+        luckperms_users: Map.new(),
+        explicit_groups: false,
+        explicit_users: false,
+        plhide_enabled: false,
+        plhide_mode: "blacklist",
+        plhide_commands: [],
+        plhide_bypass_permission: "beichen.plhide.bypass",
+        plhide_groups: Map.new(),
+        telemetry_tcp_info_enabled: true,
+        telemetry_channel: TCP_INFO_DEFAULT_CHANNEL,
+        telemetry_tcp_info_interval_ms: DEFAULT_TCP_INFO_INTERVAL_MS,
+        telemetry_metrics_bind: "",
+    }
+}
+
+pub fn parent_dir(path: str) -> str {
+    let bytes = std.bytes.of_str(path)
+    let cut = bytes.len()
+    for i in 0..bytes.len() {
+        if bytes[i] == '/' {
+            cut = i
+        }
+    }
+    if cut == bytes.len() {
+        return "."
+    }
+    if cut == 0 {
+        return "/"
+    }
+    path[0..cut].clone()
+}
+
+pub fn join_path(dir: str, name: str) -> str {
+    if name.starts_with("/") {
+        return name.clone()
+    }
+    if dir.is_empty() || dir == "." {
+        return name.clone()
+    }
+    if dir.ends_with("/") {
+        return "$dir$name"
+    }
+    "$dir/$name"
+}
+
+priv fn strip_comment(line: str) -> str {
+    let bytes = std.bytes.of_str(line)
+    let in_quote = false
+    let in_single = false
+    let escaped = false
+    let cut = bytes.len()
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        if in_quote {
+            if escaped {
+                escaped = false
+            } else if b == '\\' {
+                escaped = true
+            } else if b == '"' {
+                in_quote = false
+            }
+        } else if in_single {
+            if b == 0x27u8 {
+                in_single = false
+            }
+        } else if b == '"' {
+            in_quote = true
+        } else if b == 0x27u8 {
+            in_single = true
+        } else if b == '#' {
+            cut = i
+            break
+        }
+    }
+    line[0..cut].trim().clone()
+}
+
+pub fn unquote(s: str) -> str {
+    let t = s.trim()
+    if t.len() >= 2 && t.starts_with("'") && t.ends_with("'") {
+        return t[1..t.len() - 1].clone()
+    }
+    if t.len() >= 2 && t.starts_with("\"") && t.ends_with("\"") {
+        let inner = t[1..t.len() - 1]
+        let out = ""
+        let i = 0u64
+        while i < inner.len() {
+            let b = inner.byte(i)
+            if b == '\\' && i + 1 < inner.len() {
+                let n = inner.byte(i + 1)
+                if n < 128 {
+                    if n == 'n' {
+                        out.push("\n")
+                    } else if n == 't' {
+                        out.push("\t")
+                    } else if n == 'r' {
+                        out.push("\r")
+                    } else {
+                        out.push(inner[i + 1..i + 2])
+                    }
+                    i += 2
+                    continue
+                }
+                out.push("\\")
+                i += 1
+                continue
+            }
+            let d = std.text.decode_char(inner, i)
+            out.push_char(d.c)
+            i += d.len
+        }
+        return out
+    }
+    t.clone()
+}
+
+priv fn parse_i64(s: str, fallback: i64) -> i64 {
+    let t = s.trim()
+    try {
+        std.num.parse_i64(t)?
+    } catch {
+        std.Malformed { .. } => fallback,
+        std.Overflow { .. } => fallback,
+    }
+}
+
+priv fn parse_u64(s: str, fallback: u64) -> u64 {
+    let t = s.trim()
+    try {
+        std.num.parse_u64(t)?
+    } catch {
+        std.Malformed { .. } => fallback,
+        std.Overflow { .. } => fallback,
+    }
+}
+
+priv fn parse_bool(s: str, fallback: bool) -> bool {
+    let t = std.text.ascii_lower_str(s.trim())
+    if t == "true" || t == "1" || t == "yes" {
+        true
+    } else if t == "false" || t == "0" || t == "no" {
+        false
+    } else {
+        fallback
+    }
+}
+
+priv fn array_is_closed(s: str) -> bool {
+    let in_quote = false
+    let in_single = false
+    let escaped = false
+    let depth = 0i64
+    let saw_open = false
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if in_quote {
+            if escaped {
+                escaped = false
+            } else if b == '\\' {
+                escaped = true
+            } else if b == '"' {
+                in_quote = false
+            }
+        } else if in_single {
+            if b == 0x27u8 {
+                in_single = false
+            }
+        } else if b == '"' {
+            in_quote = true
+        } else if b == 0x27u8 {
+            in_single = true
+        } else if b == '[' {
+            saw_open = true
+            depth += 1i64
+        } else if b == ']' {
+            depth -= 1i64
+            if saw_open && depth == 0i64 {
+                return true
+            }
+        }
+    }
+    false
+}
+
+pub fn parse_string_array(s: str) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(4)
+    let t = s.trim()
+    if !t.starts_with("[") || !t.ends_with("]") {
+        return out
+    }
+    let inner = t[1..t.len() - 1].trim()
+    if inner.is_empty() {
+        return out
+    }
+    let in_quote = false
+    let in_single = false
+    let escaped = false
+    let start = 0u64
+    for i in 0u64..inner.len() {
+        let b = inner.byte(i)
+        if in_quote {
+            if escaped {
+                escaped = false
+            } else if b == '\\' {
+                escaped = true
+            } else if b == '"' {
+                in_quote = false
+            }
+        } else if in_single {
+            if b == 0x27u8 {
+                in_single = false
+            }
+        } else if b == '"' {
+            in_quote = true
+        } else if b == 0x27u8 {
+            in_single = true
+        } else if b == ',' {
+            let p = inner[start..i].trim()
+            if !p.is_empty() {
+                out.push(unquote(p))
+            }
+            start = i + 1u64
+        }
+    }
+    let tail = inner[start..inner.len()].trim()
+    if !tail.is_empty() {
+        out.push(unquote(tail))
+    }
+    out
+}
+
+pub fn normalize_handshake_host(host: str) -> str {
+    let parts0 = host.split("\0")
+    let no_nul = if parts0.len() > 0 { parts0[0].clone() } else { host.clone() }
+    let parts1 = no_nul.split("///")
+    let no_slash = if parts1.len() > 0 { parts1[0].clone() } else { no_nul.clone() }
+    let parts2 = no_slash.split("?")
+    let clean = if parts2.len() > 0 { parts2[0].clone() } else { no_slash.clone() }
+    let trimmed = clean.trim().clone()
+    let stripped = if trimmed.starts_with("[") {
+        let end_bracket = try {
+            trimmed.find("]")?
+        } catch {
+            std.NotFound {} => trimmed.len(),
+        }
+        if end_bracket < trimmed.len() {
+            trimmed[1..end_bracket].clone()
+        } else {
+            trimmed
+        }
+    } else {
+        let colon_count = 0u64
+        let last_colon = trimmed.len()
+        for i in 0..trimmed.len() {
+            if trimmed.byte(i) == ':' {
+                colon_count += 1
+                last_colon = i
+            }
+        }
+        if colon_count == 1 && last_colon + 1 < trimmed.len() {
+            let all_digits = true
+            let p_start = last_colon + 1
+            for i in p_start..trimmed.len() {
+                let b = trimmed.byte(i)
+                if b < '0' || b > '9' {
+                    all_digits = false
+                    break
+                }
+            }
+            if all_digits {
+                trimmed[0..last_colon].clone()
+            } else {
+                trimmed
+            }
+        } else {
+            trimmed
+        }
+    }
+    let end = stripped.len()
+    while end > 0 && stripped.byte(end - 1) == '.' {
+        end -= 1
+    }
+    std.text.ascii_lower_str(stripped[0..end].clone())
+}
+
+priv fn unquote_toml_segments(raw: str) -> str {
+    let t = raw.trim()
+    let out = ""
+    let i = 0u64
+    while i < t.len() {
+        let b = t.byte(i)
+        if b == '"' {
+            let j = i + 1
+            let closed = false
+            while j < t.len() {
+                let c = t.byte(j)
+                if c == '\\' && j + 1 < t.len() {
+                    j += 2
+                    continue
+                }
+                if c == '"' {
+                    closed = true
+                    break
+                }
+                j += 1
+            }
+            if closed {
+                out.push(unquote(t[i..j + 1]))
+                i = j + 1
+                continue
+            }
+        } else if b == 0x27u8 {
+            let j = i + 1
+            let closed = false
+            while j < t.len() {
+                if t.byte(j) == 0x27u8 {
+                    closed = true
+                    break
+                }
+                j += 1
+            }
+            if closed {
+                out.push(t[i + 1..j])
+                i = j + 1
+                continue
+            }
+        }
+        let d = std.text.decode_char(t, i)
+        out.push_char(d.c)
+        i += d.len
+    }
+    out
+}
+
+priv fn unquote_toml_key(raw: str) -> str {
+    std.text.ascii_lower_str(unquote_toml_segments(raw).trim().clone())
+}
+
+priv fn unquote_forced_host_key(raw: str) -> str {
+    normalize_handshake_host(unquote_toml_segments(raw))
+}
+
+priv fn clone_str_vec(xs: [str]) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(xs.len())
+    for i in 0u64..xs.len() {
+        out.push(xs[i].clone())
+    }
+    out
+}
+
+priv fn non_empty_trimmed_vec(xs: [str]) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(xs.len())
+    for i in 0u64..xs.len() {
+        let t = xs[i].trim()
+        if !t.is_empty() {
+            out.push(t.clone())
+        }
+    }
+    out
+}
+
+/// Return the configured forced-host backend list if `host` matches an entry in
+/// `[forced-hosts]` (exact normalized key lookup, then normalized scan, with
+/// fallback to legacy single-target `forced_hosts`).
+pub fn forced_route_for_host(cfg: Config, host: str) -> Option<Vec<str>> {
+    let clean = normalize_handshake_host(host)
+    if clean.is_empty() {
+        return .None
+    }
+    if cfg.forced_host_routes.get_view(clean) is .Some(list) {
+        let cleaned = non_empty_trimmed_vec(list.view_of())
+        if cleaned.len() > 0u64 {
+            return .Some(move cleaned)
+        }
+    }
+    let route_keys = cfg.forced_host_routes.keys_view()
+    for i in 0u64..route_keys.len() {
+        let k = route_keys[i]
+        if normalize_handshake_host(k) == clean {
+            if cfg.forced_host_routes.get_view(k) is .Some(list) {
+                let cleaned = non_empty_trimmed_vec(list.view_of())
+                if cleaned.len() > 0u64 {
+                    return .Some(move cleaned)
+                }
+            }
+        }
+    }
+    if cfg.forced_hosts.get_view(clean) is .Some(target) {
+        let t = target.trim()
+        if !t.is_empty() {
+            let single: Vec<str> = Vec.with_capacity(1u64)
+            single.push(t.clone())
+            return .Some(move single)
+        }
+    }
+    let host_keys = cfg.forced_hosts.keys_view()
+    for i in 0u64..host_keys.len() {
+        let k = host_keys[i]
+        if normalize_handshake_host(k) == clean {
+            if cfg.forced_hosts.get_view(k) is .Some(target) {
+                let t = target.trim()
+                if !t.is_empty() {
+                    let single: Vec<str> = Vec.with_capacity(1u64)
+                    single.push(t.clone())
+                    return .Some(move single)
+                }
+            }
+        }
+    }
+    .None
+}
+
+/// Resolve the fallback MOTD for an incoming handshake hostname. Returns the
+/// matching non-empty `[forced-host-motds]` entry when present, else `cfg.motd`.
+pub fn motd_for_host(cfg: Config, host: str) -> str {
+    let clean = normalize_handshake_host(host)
+    if !clean.is_empty() {
+        if cfg.forced_host_motds.get_view(clean) is .Some(m) {
+            if !m.is_empty() {
+                return m.to_owned()
+            }
+        }
+        let keys = cfg.forced_host_motds.keys_view()
+        for i in 0u64..keys.len() {
+            let k = keys[i]
+            if normalize_handshake_host(k) == clean {
+                if cfg.forced_host_motds.get_view(k) is .Some(m) {
+                    if !m.is_empty() {
+                        return m.to_owned()
+                    }
+                }
+            }
+        }
+    }
+    cfg.motd.clone()
+}
+
+/// Look up a backend address by server name (exact match, then case-insensitive fallback).
+pub fn backend_addr(cfg: Config, server_name: str) -> Option<str> {
+    if cfg.backends.get_view(server_name) is .Some(addr) {
+        return .Some(addr.to_owned())
+    }
+    let target = server_name.trim()
+    if cfg.backends.get_view(target) is .Some(addr) {
+        return .Some(addr.to_owned())
+    }
+    let keys = cfg.backends.keys_view()
+    for i in 0u64..keys.len() {
+        let k = keys[i]
+        if std.text.eq_ignore_ascii_case(k.trim(), target) {
+            if cfg.backends.get_view(k) is .Some(addr) {
+                return .Some(addr.to_owned())
+            }
+        }
+    }
+    .None
+}
+
+/// Resolve the ordered list of candidate backend server names for an incoming hostname.
+pub fn route_for_host(cfg: Config, host: str) -> Vec<str> {
+    if forced_route_for_host(cfg, host) is .Some(list) {
+        return list
+    }
+    if cfg.try_order.len() > 0u64 {
+        return clone_str_vec(cfg.try_order.view_of())
+    }
+    clone_str_vec(cfg.backends.keys_view())
+}
+
+priv fn split_toml_key_segments_strict(raw: str) -> Result<Vec<str>, str> {
+    let t = raw.trim()
+    if t.is_empty() {
+        return .Err("empty key")
+    }
+    let out: Vec<str> = Vec.with_capacity(3u64)
+    let i = 0u64
+    while i < t.len() {
+        while i < t.len() && (t.byte(i) == ' ' || t.byte(i) == '\t') {
+            i += 1u64
+        }
+        if i >= t.len() {
+            return .Err("trailing dot in key")
+        }
+        let b = t.byte(i)
+        if b == '"' || b == 0x27u8 {
+            let (seg, next_i) = scan_toml_string(t, i)?
+            out.push(seg)
+            i = next_i
+        } else {
+            let start = i
+            while i < t.len() && is_bare_key_byte(t.byte(i), false) {
+                i += 1u64
+            }
+            if i == start {
+                return .Err("invalid character in key")
+            }
+            let seg: view str = t[start..i]
+            out.push(seg.to_owned())
+        }
+        while i < t.len() && (t.byte(i) == ' ' || t.byte(i) == '\t') {
+            i += 1u64
+        }
+        if i == t.len() {
+            break
+        }
+        if t.byte(i) != '.' {
+            return .Err("unexpected character in key")
+        }
+        i += 1u64
+        if i == t.len() {
+            return .Err("trailing dot in key")
+        }
+    }
+    if out.len() == 0u64 {
+        return .Err("empty key")
+    }
+    .Ok(out)
+}
+
+priv fn normalize_plhide_group_key(raw: str) -> Result<str, str> {
+    let key = std.text.ascii_lower_str(raw.trim().clone())
+    if key.is_empty() {
+        return .Err("empty group name under [plhide.groups]")
+    }
+    .Ok(key)
+}
+
+priv fn find_inline_eq(s: str, start: u64) -> Result<u64, str> {
+    let in_double = false
+    let in_single = false
+    let escaped = false
+    let i = start
+    while i < s.len() {
+        let ch = s.byte(i)
+        if in_double {
+            if escaped {
+                escaped = false
+            } else if ch == '\\' {
+                escaped = true
+            } else if ch == '"' {
+                in_double = false
+            }
+        } else if in_single {
+            if ch == 0x27u8 {
+                in_single = false
+            }
+        } else if ch == '"' {
+            in_double = true
+        } else if ch == 0x27u8 {
+            in_single = true
+        } else if ch == '=' {
+            return .Ok(i)
+        } else if ch == ',' {
+            return .Err("expected key = value in inline table")
+        }
+        i += 1u64
+    }
+    .Err("expected key = value in inline table")
+}
+
+priv fn parse_plhide_group_mode_strict(group_key: str, val: str) -> Result<str, str> {
+    let mode = std.text.ascii_lower_str(parse_toml_string_strict(val)?)
+    if mode != "blacklist" && mode != "whitelist" {
+        return .Err("unsupported [plhide.groups.$group_key].mode `$mode` (expected blacklist or whitelist)")
+    }
+    .Ok(mode)
+}
+
+priv fn parse_plhide_group_rule_inline(group_key: str, val: str) -> Result<xb_proxy_addons.PlHideGroupRule, str> {
+    let t = val.trim()
+    if t.len() < 2u64 || t.byte(0u64) != '{' || t.byte(t.len() - 1u64) != '}' {
+        return .Err("expected inline table for [plhide.groups.$group_key]")
+    }
+    let inner_v: view str = t[1u64..t.len() - 1u64]
+    let inner = inner_v.to_owned()
+    let mode = "blacklist"
+    let commands: Vec<str> = []
+    let seen_mode = false
+    let seen_commands = false
+    let i = 0u64
+    let expect_entry = false
+    while i < inner.len() {
+        while i < inner.len() && is_ascii_ws(inner.byte(i)) {
+            i += 1u64
+        }
+        if i == inner.len() {
+            if expect_entry {
+                return .Err("trailing comma in inline table for [plhide.groups.$group_key]")
+            }
+            break
+        }
+        let eq = find_inline_eq(inner, i)?
+        let k_view: view str = inner[i..eq]
+        let segs = split_toml_key_segments_strict(k_view.to_owned())?
+        if segs.len() != 1u64 {
+            return .Err("unsupported nested key in [plhide.groups.$group_key]")
+        }
+        let field = std.text.ascii_lower_str(segs[0u64].clone())
+        let v_start = eq + 1u64
+        while v_start < inner.len() && is_ascii_ws(inner.byte(v_start)) {
+            v_start += 1u64
+        }
+        let v_end = scan_value_end(inner, v_start)?
+        let v_view: view str = inner[v_start..v_end]
+        let v_str = v_view.to_owned()
+        if field == "mode" {
+            if seen_mode {
+                return .Err("duplicate key `mode` in [plhide.groups.$group_key]")
+            }
+            seen_mode = true
+            mode = parse_plhide_group_mode_strict(group_key, v_str)?
+        } else if field == "commands" {
+            if seen_commands {
+                return .Err("duplicate key `commands` in [plhide.groups.$group_key]")
+            }
+            seen_commands = true
+            commands = parse_string_array_strict(v_str)?
+        } else {
+            validate_any_toml_value_syntax(v_str)?
+        }
+        i = v_end
+        while i < inner.len() && is_ascii_ws(inner.byte(i)) {
+            i += 1u64
+        }
+        if i == inner.len() {
+            break
+        }
+        if inner.byte(i) != ',' {
+            return .Err("expected ',' in inline table for [plhide.groups.$group_key]")
+        }
+        i += 1u64
+        expect_entry = true
+    }
+    .Ok(xb_proxy_addons.PlHideGroupRule {
+        mode: mode,
+        commands: commands,
+    })
+}
+
+priv fn set_plhide_group_field(
+    mut groups: Map<str, xb_proxy_addons.PlHideGroupRule>,
+    group_key: str,
+    field: str,
+    val: str,
+) -> Result<(), str> {
+    let mode = "blacklist"
+    let commands: Vec<str> = []
+    if field == "mode" {
+        mode = parse_plhide_group_mode_strict(group_key, val)?
+        if groups.get_view(group_key) is .Some(rule) {
+            commands = clone_str_vec(rule.commands.view_of())
+        }
+    } else if field == "commands" {
+        commands = parse_string_array_strict(val)?
+        if groups.get_view(group_key) is .Some(rule) {
+            mode = rule.mode.clone()
+        }
+    } else {
+        validate_any_toml_value_syntax(val)?
+        if groups.get_view(group_key) is .Some(_) {
+            return .Ok(())
+        }
+    }
+    groups.insert(group_key.clone(), xb_proxy_addons.PlHideGroupRule {
+        mode: mode,
+        commands: commands,
+    })
+    .Ok(())
+}
+
+priv fn parse_plhide_groups_inline_map(mut cfg: Config, val: str) -> Result<(), str> {
+    let t = val.trim()
+    if t.len() < 2u64 || t.byte(0u64) != '{' || t.byte(t.len() - 1u64) != '}' {
+        return .Err("expected inline table for [plhide].groups")
+    }
+    let inner_v: view str = t[1u64..t.len() - 1u64]
+    let inner = inner_v.to_owned()
+    let staging: Map<str, xb_proxy_addons.PlHideGroupRule> = Map.new()
+    let seen_inline: Set<str> = Set.new()
+    let seen_dotted: Set<str> = Set.new()
+    let seen_dotted_fields: Set<str> = Set.new()
+    let i = 0u64
+    let expect_entry = false
+    while i < inner.len() {
+        while i < inner.len() && is_ascii_ws(inner.byte(i)) {
+            i += 1u64
+        }
+        if i == inner.len() {
+            if expect_entry {
+                return .Err("trailing comma in [plhide].groups inline table")
+            }
+            break
+        }
+        let eq = find_inline_eq(inner, i)?
+        let k_view: view str = inner[i..eq]
+        let segs = split_toml_key_segments_strict(k_view.to_owned())?
+        if segs.len() == 0u64 || segs.len() > 2u64 {
+            return .Err("invalid key in [plhide].groups inline table")
+        }
+        let group_key = normalize_plhide_group_key(segs[0u64])?
+        let v_start = eq + 1u64
+        while v_start < inner.len() && is_ascii_ws(inner.byte(v_start)) {
+            v_start += 1u64
+        }
+        let v_end = scan_value_end(inner, v_start)?
+        let v_view: view str = inner[v_start..v_end]
+        let v_str = v_view.to_owned()
+        if segs.len() == 1u64 {
+            if seen_dotted.contains(group_key) {
+                return .Err("conflicting inline and dotted definitions for group `$group_key` in [plhide].groups")
+            }
+            if !seen_inline.insert(group_key.clone()) {
+                return .Err("duplicate group `$group_key` in [plhide].groups inline table")
+            }
+            let rule = parse_plhide_group_rule_inline(group_key, v_str)?
+            staging.insert(group_key, move rule)
+        } else {
+            if seen_inline.contains(group_key) {
+                return .Err("conflicting inline and dotted definitions for group `$group_key` in [plhide].groups")
+            }
+            let _ = seen_dotted.insert(group_key.clone())
+            let field = std.text.ascii_lower_str(segs[1u64].clone())
+            let field_key = "$group_key\0$field"
+            if !seen_dotted_fields.insert(field_key) {
+                return .Err("duplicate key `$field` for group `$group_key` in [plhide].groups inline table")
+            }
+            set_plhide_group_field(mut staging, group_key, field, v_str)?
+        }
+        i = v_end
+        while i < inner.len() && is_ascii_ws(inner.byte(i)) {
+            i += 1u64
+        }
+        if i == inner.len() {
+            break
+        }
+        if inner.byte(i) != ',' {
+            return .Err("expected ',' in [plhide].groups inline table")
+        }
+        i += 1u64
+        expect_entry = true
+    }
+    let skeys = staging.keys_view()
+    for idx in 0u64..skeys.len() {
+        let gk = skeys[idx]
+        if staging.get_view(gk) is .Some(rule) {
+            cfg.plhide_groups.insert(gk.clone(), xb_proxy_addons.PlHideGroupRule {
+                mode: rule.mode.clone(),
+                commands: clone_str_vec(rule.commands.view_of()),
+            })
+        }
+    }
+    .Ok(())
+}
+
+/// Parses a `[plhide.groups.<name>]` table header, returning `Ok(Some(lowercased_key))`
+/// for a group rule table, `Ok(None)` for `[plhide.groups]` or unrelated sections,
+/// or `Err(msg)` for empty group names or deeper nested tables under `plhide.groups`.
+pub fn parse_plhide_group_section(section: str) -> Result<Option<str>, str> {
+    if !std.text.ascii_lower_str(section.clone()).contains("plhide") {
+        return .Ok(.None)
+    }
+    let segs = split_toml_key_segments_strict(section)?
+    if segs.len() < 2u64 {
+        return .Ok(.None)
+    }
+    if std.text.ascii_lower_str(segs[0u64].clone()) != "plhide" || std.text.ascii_lower_str(segs[1u64].clone()) != "groups" {
+        return .Ok(.None)
+    }
+    if segs.len() == 2u64 {
+        return .Ok(.None)
+    }
+    if segs.len() == 3u64 {
+        let group_key = normalize_plhide_group_key(segs[2u64])?
+        return .Ok(.Some(group_key))
+    }
+    .Err("nested tables under [plhide.groups.<name>] are not supported")
+}
+
+/// Ensures `group_key` (lowercased) exists in `cfg.plhide_groups` with Rust defaults
+/// (`mode = "blacklist"`, `commands = []`).
+pub fn ensure_plhide_group(mut cfg: Config, group_key: str) {
+    if !cfg.plhide_groups.contains(group_key) {
+        cfg.plhide_groups.insert(group_key.clone(), xb_proxy_addons.PlHideGroupRule {
+            mode: "blacklist",
+            commands: [],
+        })
+    }
+}
+
+/// Applies one entry targeting `[plhide].groups`, `[plhide.groups]`,
+/// `[plhide.groups.<name>]`, or top-level `plhide.groups.*` into `cfg.plhide_groups`
+/// using strict TOML parsing (reusable by both startup and reload parsers).
+/// Returns `Ok(true)` if handled, `Ok(false)` if unrelated, or `Err(msg)` on error.
+pub fn apply_plhide_groups_entry(mut cfg: Config, section: str, raw_key: str, val: str) -> Result<bool, str> {
+    if section == "" {
+        let segs = match split_toml_key_segments_strict(raw_key) {
+            .Ok(s) => s,
+            .Err(_) => return .Ok(false),
+        }
+        if segs.len() >= 2u64
+            && std.text.ascii_lower_str(segs[0u64].clone()) == "plhide"
+            && std.text.ascii_lower_str(segs[1u64].clone()) == "groups"
+        {
+            if segs.len() == 2u64 {
+                parse_plhide_groups_inline_map(mut cfg, val)?
+                return .Ok(true)
+            }
+            if segs.len() == 3u64 {
+                let group_key = normalize_plhide_group_key(segs[2u64])?
+                let rule = parse_plhide_group_rule_inline(group_key, val)?
+                cfg.plhide_groups.insert(group_key, move rule)
+                return .Ok(true)
+            }
+            if segs.len() == 4u64 {
+                let group_key = normalize_plhide_group_key(segs[2u64])?
+                let field = std.text.ascii_lower_str(segs[3u64].clone())
+                set_plhide_group_field(mut cfg.plhide_groups, group_key, field, val)?
+                return .Ok(true)
+            }
+            return .Err("unsupported nested key under plhide.groups")
+        }
+        return .Ok(false)
+    }
+    if !std.text.ascii_lower_str(section.clone()).contains("plhide") {
+        return .Ok(false)
+    }
+    let sec_segs = split_toml_key_segments_strict(section)?
+    if sec_segs.len() == 0u64 || std.text.ascii_lower_str(sec_segs[0u64].clone()) != "plhide" {
+        return .Ok(false)
+    }
+    if sec_segs.len() == 1u64 {
+        let segs = split_toml_key_segments_strict(raw_key)?
+        if segs.len() == 0u64 || std.text.ascii_lower_str(segs[0u64].clone()) != "groups" {
+            return .Ok(false)
+        }
+        if segs.len() == 1u64 {
+            parse_plhide_groups_inline_map(mut cfg, val)?
+            return .Ok(true)
+        }
+        if segs.len() == 2u64 {
+            let group_key = normalize_plhide_group_key(segs[1u64])?
+            let rule = parse_plhide_group_rule_inline(group_key, val)?
+            cfg.plhide_groups.insert(group_key, move rule)
+            return .Ok(true)
+        }
+        if segs.len() == 3u64 {
+            let group_key = normalize_plhide_group_key(segs[1u64])?
+            let field = std.text.ascii_lower_str(segs[2u64].clone())
+            set_plhide_group_field(mut cfg.plhide_groups, group_key, field, val)?
+            return .Ok(true)
+        }
+        return .Err("unsupported nested key under [plhide].groups")
+    }
+    if std.text.ascii_lower_str(sec_segs[1u64].clone()) != "groups" {
+        return .Ok(false)
+    }
+    if sec_segs.len() == 2u64 {
+        let segs = split_toml_key_segments_strict(raw_key)?
+        if segs.len() == 0u64 {
+            return .Err("empty key under [plhide.groups]")
+        }
+        let group_key = normalize_plhide_group_key(segs[0u64])?
+        if segs.len() == 1u64 {
+            let rule = parse_plhide_group_rule_inline(group_key, val)?
+            cfg.plhide_groups.insert(group_key, move rule)
+            return .Ok(true)
+        }
+        if segs.len() == 2u64 {
+            let field = std.text.ascii_lower_str(segs[1u64].clone())
+            set_plhide_group_field(mut cfg.plhide_groups, group_key, field, val)?
+            return .Ok(true)
+        }
+        return .Err("unsupported nested key under [plhide.groups]")
+    }
+    if sec_segs.len() == 3u64 {
+        let group_key = normalize_plhide_group_key(sec_segs[2u64])?
+        let segs = split_toml_key_segments_strict(raw_key)?
+        if segs.len() != 1u64 {
+            return .Err("unsupported nested key under [plhide.groups.$group_key]")
+        }
+        let field = std.text.ascii_lower_str(segs[0u64].clone())
+        set_plhide_group_field(mut cfg.plhide_groups, group_key, field, val)?
+        return .Ok(true)
+    }
+    .Err("nested tables under [plhide.groups.<name>] are not supported")
+}
+
+priv fn apply_config_entry(mut cfg: Config, section: str, raw_key: str, key: str, val: str) {
+    if section == "" {
+        if key == "bind" {
+            cfg.bind = unquote(val)
+        } else if key == "motd" {
+            cfg.motd = unquote(val)
+        } else if key == "brand-prefix" {
+            cfg.brand_prefix = unquote(val)
+        } else if key == "show-max-players" {
+            cfg.max_players = parse_u64(val, cfg.max_players)
+        } else if key == "sample-players-in-ping" {
+            cfg.sample_players_in_ping = parse_bool(val, cfg.sample_players_in_ping)
+        } else if key == "online-mode" {
+            cfg.online_mode = parse_bool(val, cfg.online_mode)
+        } else if key == "force-key-authentication" {
+            cfg.force_key_authentication = parse_bool(val, cfg.force_key_authentication)
+        } else if key == "player-info-forwarding-mode" {
+            cfg.forwarding_mode = std.text.ascii_lower_str(unquote(val))
+        } else if key == "forwarding-secret" {
+            cfg.secret = unquote(val)
+        } else if key == "forwarding-secret-file" {
+            cfg.secret_file = unquote(val)
+        } else {
+            let _ = apply_plhide_groups_entry(mut cfg, section, raw_key, val)
+        }
+    } else if section == "servers" {
+        let srv_key = unquote_toml_key(raw_key)
+        if srv_key == "try" {
+            cfg.try_order = parse_string_array(val)
+        } else if !srv_key.is_empty() {
+            cfg.backends.insert(srv_key, unquote(val))
+        }
+    } else if section == "forced-hosts" {
+        let routes = parse_string_array(val)
+        let host_key = unquote_forced_host_key(raw_key)
+        if !host_key.is_empty() {
+            let cleaned: Vec<str> = Vec.with_capacity(routes.len())
+            for ri in 0u64..routes.len() {
+                let route = std.text.ascii_lower_str(routes[ri].trim().clone())
+                if !route.is_empty() {
+                    cleaned.push(route)
+                }
+            }
+            if cleaned.len() > 0u64 {
+                cfg.forced_hosts.insert(host_key.clone(), cleaned[0].clone())
+                cfg.forced_host_routes.insert(host_key, move cleaned)
+            } else {
+                let _ = cfg.forced_hosts.remove(host_key)
+                let _ = cfg.forced_host_routes.remove(host_key)
+            }
+        }
+    } else if section == "forced-host-motds" {
+        let host_key = unquote_forced_host_key(raw_key)
+        if !host_key.is_empty() {
+            cfg.forced_host_motds.insert(host_key, unquote(val))
+        }
+    } else if section == "advanced" {
+        if key == "compression-threshold" {
+            cfg.compression_threshold = parse_i64(val, cfg.compression_threshold.to_i64()).to_i32()
+        } else if key == "compression-level" {
+            let lvl = parse_u64(val, cfg.compression_level.to_u64())
+            cfg.compression_level = if lvl > 9 { 9u8 } else { lvl.to_u8() }
+        } else if key == "login-ratelimit" {
+            cfg.login_ratelimit_ms = parse_u64(val, cfg.login_ratelimit_ms)
+        } else if key == "connection-timeout" {
+            cfg.connection_timeout_ms = parse_u64(val, cfg.connection_timeout_ms)
+        } else if key == "read-timeout" {
+            cfg.read_timeout_ms = parse_u64(val, cfg.read_timeout_ms)
+        } else if key == "haproxy-protocol" {
+            cfg.haproxy_protocol = parse_bool(val, cfg.haproxy_protocol)
+        } else if key == "haproxy-trusted-proxies" {
+            cfg.haproxy_trusted = parse_string_array(val)
+        } else if key == "accepts-transfers" {
+            cfg.accepts_transfers = parse_bool(val, cfg.accepts_transfers)
+        } else if key == "strip-chat-signing" {
+            cfg.strip_chat_signing = parse_bool(val, cfg.strip_chat_signing)
+        } else if key == "bungee-plugin-message-channel" {
+            cfg.bungee_plugin_message_channel = parse_bool(val, cfg.bungee_plugin_message_channel)
+        } else if key == "failover-on-unexpected-server-disconnect" {
+            cfg.failover_on_unexpected_server_disconnect = parse_bool(val, cfg.failover_on_unexpected_server_disconnect)
+        }
+    } else if section == "via" {
+        if key == "enabled" {
+            cfg.via_enabled = parse_bool(val, cfg.via_enabled)
+        } else if key == "min-protocol" {
+            cfg.via_min_protocol = parse_u64(val, cfg.via_min_protocol.to_u64()).to_u32()
+        } else if key == "max-protocol" {
+            cfg.via_max_protocol = parse_u64(val, cfg.via_max_protocol.to_u64()).to_u32()
+        } else if key == "default-backend-protocol" {
+            cfg.via_default_backend_protocol = parse_u64(val, cfg.via_default_backend_protocol.to_u64()).to_u32()
+        }
+    } else if section == "via.backend-protocols" {
+        let srv_key = unquote_toml_key(raw_key)
+        if !srv_key.is_empty() {
+            cfg.via_backend_protocols.insert(srv_key, parse_u64(val, cfg.via_default_backend_protocol.to_u64()).to_u32())
+        }
+    } else if section == "auth" {
+        apply_auth_entry(mut cfg, key, val)
+    } else if section == "auth.restricted-users" {
+        apply_auth_entry(mut cfg, "restricted-users.$key", val)
+    } else if section == "bans" {
+        if key == "enabled" {
+            cfg.bans_enabled = parse_bool(val, cfg.bans_enabled)
+        } else if key == "file" {
+            let f = unquote(val)
+            if f.len() > 0 && f.len() <= 256 {
+                cfg.bans_file = f
+            }
+        }
+    } else if section == "geyser" || section == "bedrock" {
+        // Legacy native bridge stanzas are validated separately; disabled stanzas are ignored.
+    } else if section == "antibot" || section == "anti-bot" {
+        if key == "enabled" {
+            cfg.antibot_enabled = parse_bool(val, cfg.antibot_enabled)
+        } else if key == "max-connections-per-ip" {
+            cfg.antibot_max_per_ip = parse_u64(val, cfg.antibot_max_per_ip)
+        } else if key == "max-global-connections" {
+            cfg.antibot_max_global = parse_u64(val, cfg.antibot_max_global)
+        } else if key == "connections-per-ip-per-minute" {
+            cfg.antibot_connections_per_minute = parse_u64(val, cfg.antibot_connections_per_minute)
+        } else if key == "ping-before-join" {
+            cfg.antibot_ping_before_join = parse_bool(val, cfg.antibot_ping_before_join)
+        } else if key == "ping-ttl-secs" {
+            cfg.antibot_ping_ttl_secs = parse_u64(val, cfg.antibot_ping_ttl_secs)
+        } else if key == "blocked-ips" {
+            cfg.antibot_blocked_ips = parse_string_array(val)
+        }
+    } else if section == "limbo" {
+        if key == "enabled" {
+            cfg.limbo_enabled = parse_bool(val, cfg.limbo_enabled)
+        } else if key == "reconnect-on-backend-drop" {
+            cfg.limbo_reconnect = parse_bool(val, cfg.limbo_reconnect)
+        } else if key == "verify-timeout-secs" {
+            cfg.limbo_verify_timeout_secs = parse_u64(val, cfg.limbo_verify_timeout_secs)
+        } else if key == "verify-cache-ttl-secs" {
+            cfg.limbo_verify_cache_ttl_secs = parse_u64(val, cfg.limbo_verify_cache_ttl_secs)
+        } else if key == "reconnect-max-wait-secs" {
+            cfg.limbo_reconnect_max_wait_secs = parse_u64(val, cfg.limbo_reconnect_max_wait_secs)
+        } else if key == "brand" {
+            cfg.limbo_brand = unquote(val)
+        }
+    } else if section == "skins" {
+        if key == "enabled" {
+            cfg.skins_enabled = parse_bool(val, cfg.skins_enabled)
+        }
+    } else if section == "luckperms" {
+        if key == "enabled" {
+            cfg.luckperms_enabled = parse_bool(val, cfg.luckperms_enabled)
+        } else if key == "default-group" {
+            cfg.luckperms_default_group = unquote(val)
+        }
+    } else if section == "luckperms.groups" {
+        cfg.luckperms_groups.insert(unquote(raw_key), parse_string_array(val))
+    } else if section == "luckperms.users" {
+        cfg.luckperms_users.insert(unquote(raw_key), parse_string_array(val))
+    } else if section == "plhide" {
+        if key == "enabled" {
+            cfg.plhide_enabled = parse_bool(val, cfg.plhide_enabled)
+        } else if key == "mode" {
+            cfg.plhide_mode = std.text.ascii_lower_str(unquote(val))
+        } else if key == "commands" {
+            cfg.plhide_commands = parse_string_array(val)
+        } else if key == "bypass-permission" {
+            cfg.plhide_bypass_permission = unquote(val)
+        } else {
+            let _ = apply_plhide_groups_entry(mut cfg, section, raw_key, val)
+        }
+    } else if section == "telemetry" {
+        if key == "tcp-info-enabled" {
+            cfg.telemetry_tcp_info_enabled = parse_bool(val, cfg.telemetry_tcp_info_enabled)
+        } else if key == "tcp-info-channel" {
+            cfg.telemetry_channel = effective_tcp_info_channel(unquote(val))
+        } else if key == "tcp-info-interval-ms" {
+            let iv = parse_u64(val, cfg.telemetry_tcp_info_interval_ms)
+            cfg.telemetry_tcp_info_interval_ms = if iv < MIN_TCP_INFO_INTERVAL_MS { MIN_TCP_INFO_INTERVAL_MS } else { iv }
+        } else if key == "metrics-bind" {
+            cfg.telemetry_metrics_bind = unquote(val)
+        }
+    } else {
+        let _ = apply_plhide_groups_entry(mut cfg, section, raw_key, val)
+    }
+}
+
+/// Use the same effective nodes for discovery, execution and notification.
+/// A configured table replaces the implicit groups; do not merge hidden
+/// defaults or a stale file back into an explicit allowlist.
+pub fn configured_permissions(cfg: Config, stored: str) -> xb_proxy_addons.PermissionStore {
+    if !cfg.luckperms_enabled {
+        return xb_proxy_addons.PermissionStore.empty(false, cfg.luckperms_default_group)
+    }
+    if !cfg.explicit_groups && !cfg.explicit_users && !stored.trim().is_empty() {
+        return xb_proxy_addons.PermissionStore.from_json(true, stored)
+    }
+    let perms = if cfg.explicit_groups {
+        xb_proxy_addons.PermissionStore.empty(true, cfg.luckperms_default_group)
+    } else {
+        xb_proxy_addons.PermissionStore.new(true, cfg.luckperms_default_group)
+    }
+    let groups = cfg.luckperms_groups.keys_view()
+    for i in 0u64..groups.len() {
+        if cfg.luckperms_groups.get_view(groups[i]) is .Some(nodes) {
+            perms.add_group(groups[i], nodes)
+        }
+    }
+    let users = cfg.luckperms_users.keys_view()
+    for i in 0u64..users.len() {
+        if cfg.luckperms_users.get_view(users[i]) is .Some(nodes) {
+            perms.add_user(users[i], nodes)
+        }
+    }
+    move perms
+}
+
+priv struct LegacyBridgeStanza {
+    seen: bool
+    enabled_true: bool
+    enabled_false: bool
+    conflict_reason: str
+}
+
+priv fn LegacyBridgeStanza.new() -> LegacyBridgeStanza {
+    LegacyBridgeStanza {
+        seen: false,
+        enabled_true: false,
+        enabled_false: false,
+        conflict_reason: "",
+    }
+}
+
+priv fn legacy_bridge_error_msg(section: str, reason: str) -> str {
+    "[$section] built-in native Bedrock bridge was removed from this Java-only server ($reason). Remove [$section] or keep only [$section] with enabled = false, and migrate Bedrock support to official GeyserMC (https://geysermc.org/) running externally against the Java listener."
+}
+
+priv fn set_legacy_bridge_conflict(mut st: LegacyBridgeStanza, reason: str) {
+    st.seen = true
+    if st.conflict_reason.is_empty() {
+        st.conflict_reason = reason.clone()
+    }
+}
+
+priv fn record_legacy_bridge_enabled(mut st: LegacyBridgeStanza, val: str) {
+    st.seen = true
+    match parse_toml_bool_strict(val) {
+        .Ok(enabled) => {
+            if enabled {
+                if st.enabled_false {
+                    set_legacy_bridge_conflict(mut st, "conflicting enabled = false and enabled = true")
+                } else if st.enabled_true {
+                    set_legacy_bridge_conflict(mut st, "duplicate enabled key")
+                }
+                st.enabled_true = true
+            } else {
+                if st.enabled_true {
+                    set_legacy_bridge_conflict(mut st, "conflicting enabled = true and enabled = false")
+                } else if st.enabled_false {
+                    set_legacy_bridge_conflict(mut st, "duplicate enabled key")
+                }
+                st.enabled_false = true
+            }
+        },
+        .Err(_) => {
+            set_legacy_bridge_conflict(mut st, "invalid enabled value; expected boolean false")
+        },
+    }
+}
+
+priv fn record_legacy_bridge_sub_enabled(mut st: LegacyBridgeStanza, val: str) {
+    st.seen = true
+    match parse_toml_bool_strict(val) {
+        .Ok(enabled) => {
+            if enabled {
+                set_legacy_bridge_conflict(mut st, "conflicting enabled = true in nested stanza")
+            }
+        },
+        .Err(_) => {
+            set_legacy_bridge_conflict(mut st, "invalid enabled value in nested stanza; expected boolean false")
+        },
+    }
+}
+
+priv fn record_legacy_bridge_inline(mut st: LegacyBridgeStanza, val: str, is_root: bool, depth: u64) {
+    st.seen = true
+    if depth >= MAX_TOML_DEPTH {
+        set_legacy_bridge_conflict(mut st, "inline table nesting depth exceeded")
+        return
+    }
+    let t = val.trim()
+    if t.len() < 2u64 || t.byte(0u64) != '{' || t.byte(t.len() - 1u64) != '}' {
+        if is_root {
+            set_legacy_bridge_conflict(mut st, "expected table with enabled = false")
+        } else {
+            set_legacy_bridge_conflict(mut st, "invalid inline table")
+        }
+        return
+    }
+    let inner_v: view str = t[1u64..t.len() - 1u64]
+    let inner = inner_v.to_owned()
+    let i = 0u64
+    let expect_entry = false
+    while i < inner.len() {
+        while i < inner.len() && is_ascii_ws(inner.byte(i)) {
+            i += 1u64
+        }
+        if i == inner.len() {
+            if expect_entry {
+                set_legacy_bridge_conflict(mut st, "invalid inline table")
+            }
+            break
+        }
+        let eq = match find_inline_eq(inner, i) {
+            .Ok(pos) => pos,
+            .Err(_) => {
+                set_legacy_bridge_conflict(mut st, "invalid inline table")
+                return
+            },
+        }
+        let k_view: view str = inner[i..eq]
+        let segs = match split_toml_key_segments_strict(k_view.to_owned()) {
+            .Ok(s) => s,
+            .Err(_) => {
+                set_legacy_bridge_conflict(mut st, "invalid inline table key")
+                return
+            },
+        }
+        let v_start = eq + 1u64
+        while v_start < inner.len() && is_ascii_ws(inner.byte(v_start)) {
+            v_start += 1u64
+        }
+        let v_end = match scan_value_end(inner, v_start) {
+            .Ok(pos) => pos,
+            .Err(_) => {
+                set_legacy_bridge_conflict(mut st, "invalid inline table value")
+                return
+            },
+        }
+        let v_view: view str = inner[v_start..v_end]
+        let v_str = v_view.to_owned()
+        let first = std.text.ascii_lower_str(segs[0u64].clone())
+        let last = std.text.ascii_lower_str(segs[segs.len() - 1u64].clone())
+        if is_root && segs.len() == 1u64 && first == "enabled" {
+            record_legacy_bridge_enabled(mut st, v_str)
+        } else if is_root && segs.len() > 1u64 && first == "enabled" {
+            set_legacy_bridge_conflict(mut st, "conflicting nested enabled key")
+        } else if last == "enabled" {
+            record_legacy_bridge_sub_enabled(mut st, v_str)
+        } else if v_str.trim().starts_with("{") {
+            record_legacy_bridge_inline(mut st, v_str, false, depth + 1u64)
+        }
+        i = v_end
+        while i < inner.len() && is_ascii_ws(inner.byte(i)) {
+            i += 1u64
+        }
+        if i == inner.len() {
+            break
+        }
+        if inner.byte(i) != ',' {
+            set_legacy_bridge_conflict(mut st, "invalid inline table")
+            return
+        }
+        i += 1u64
+        expect_entry = true
+    }
+}
+
+priv fn record_legacy_bridge_full(mut st: LegacyBridgeStanza, full: [str], val: str) {
+    st.seen = true
+    if full.len() == 1u64 {
+        record_legacy_bridge_inline(mut st, val, true, 0u64)
+        return
+    }
+    if full.len() == 2u64 {
+        let key = std.text.ascii_lower_str(full[1u64].clone())
+        if key == "enabled" {
+            record_legacy_bridge_enabled(mut st, val)
+        } else if val.trim().starts_with("{") {
+            record_legacy_bridge_inline(mut st, val, false, 1u64)
+        }
+        return
+    }
+    let second = std.text.ascii_lower_str(full[1u64].clone())
+    let last = std.text.ascii_lower_str(full[full.len() - 1u64].clone())
+    if second == "enabled" {
+        set_legacy_bridge_conflict(mut st, "conflicting nested enabled key")
+    } else if last == "enabled" {
+        record_legacy_bridge_sub_enabled(mut st, val)
+    } else if val.trim().starts_with("{") {
+        record_legacy_bridge_inline(mut st, val, false, 1u64)
+    }
+}
+
+priv fn record_legacy_bridge_section(mut geyser: LegacyBridgeStanza, mut bedrock: LegacyBridgeStanza, segs: [str]) {
+    if segs.len() == 0u64 {
+        return
+    }
+    let root = std.text.ascii_lower_str(segs[0u64].clone())
+    if root == "geyser" {
+        geyser.seen = true
+    } else if root == "bedrock" {
+        bedrock.seen = true
+    }
+}
+
+priv fn record_legacy_bridge_entry(
+    mut geyser: LegacyBridgeStanza,
+    mut bedrock: LegacyBridgeStanza,
+    section_segs: [str],
+    key_segs: [str],
+    val: str,
+) {
+    let full: Vec<str> = Vec.with_capacity(section_segs.len() + key_segs.len())
+    for i in 0u64..section_segs.len() {
+        full.push(section_segs[i].clone())
+    }
+    for i in 0u64..key_segs.len() {
+        full.push(key_segs[i].clone())
+    }
+    if full.len() == 0u64 {
+        return
+    }
+    let root = std.text.ascii_lower_str(full[0u64].clone())
+    if root == "geyser" {
+        record_legacy_bridge_full(mut geyser, full.view_of(), val)
+    } else if root == "bedrock" {
+        record_legacy_bridge_full(mut bedrock, full.view_of(), val)
+    }
+}
+
+priv fn legacy_bridge_check_one(name: str, st: LegacyBridgeStanza) -> str {
+    if !st.seen {
+        return ""
+    }
+    if !st.conflict_reason.is_empty() {
+        return legacy_bridge_error_msg(name, st.conflict_reason)
+    }
+    if st.enabled_true {
+        return legacy_bridge_error_msg(name, "enabled = true")
+    }
+    if !st.enabled_false {
+        return legacy_bridge_error_msg(name, "missing enabled = false")
+    }
+    ""
+}
+
+priv fn finalize_legacy_bridge_error(geyser: LegacyBridgeStanza, bedrock: LegacyBridgeStanza) -> str {
+    let g_err = legacy_bridge_check_one("geyser", geyser)
+    if !g_err.is_empty() {
+        return g_err
+    }
+    legacy_bridge_check_one("bedrock", bedrock)
+}
+
+/// Validates legacy `[geyser]` and `[bedrock]` bridge stanzas in raw TOML text.
+/// Returns `""` when absent or explicitly disabled with `enabled = false` (no
+/// native ports or mappings required), or migration guidance to official
+/// GeyserMC when enabled, missing `enabled = false`, invalid, or conflicting.
+pub fn validate_legacy_bridge_stanzas(text: str) -> str {
+    let geyser = LegacyBridgeStanza.new()
+    let bedrock = LegacyBridgeStanza.new()
+    let section_segs: Vec<str> = []
+    let in_array = false
+    let arr_depth = 0i64
+    for line in text.lines() {
+        let clean = match strip_comment_strict(line) {
+            .Ok(s) => s,
+            .Err(_) => continue,
+        }
+        if in_array {
+            if !clean.is_empty() {
+                match scan_array_line(clean, arr_depth) {
+                    .Ok((next_depth, closed)) => {
+                        arr_depth = next_depth
+                        if closed {
+                            in_array = false
+                            arr_depth = 0i64
+                        }
+                    },
+                    .Err(_) => {
+                        in_array = false
+                        arr_depth = 0i64
+                    },
+                }
+            }
+            continue
+        }
+        if clean.is_empty() {
+            continue
+        }
+        if clean.starts_with("[") {
+            match parse_section_segments_strict(clean) {
+                .Ok(segs) => {
+                    record_legacy_bridge_section(mut geyser, mut bedrock, segs.view_of())
+                    section_segs = segs
+                },
+                .Err(_) => {
+                    section_segs = []
+                },
+            }
+            continue
+        }
+        let eq = match find_eq_outside_quotes(clean) {
+            .Ok(pos) => pos,
+            .Err(_) => continue,
+        }
+        let raw_key = clean[0u64..eq].trim()
+        let val = clean[eq + 1u64..clean.len()].trim()
+        match split_toml_key_segments_strict(raw_key) {
+            .Ok(ksegs) => {
+                record_legacy_bridge_entry(mut geyser, mut bedrock, section_segs.view_of(), ksegs.view_of(), val)
+            },
+            .Err(_) => {},
+        }
+        if val.starts_with("[") {
+            match scan_array_line(val, 0i64) {
+                .Ok((next_depth, closed)) => {
+                    if !closed {
+                        in_array = true
+                        arr_depth = next_depth
+                    }
+                },
+                .Err(_) => {},
+            }
+        }
+    }
+    finalize_legacy_bridge_error(geyser, bedrock)
+}
+
+/// Parses TOML text into a `Config` without touching the filesystem.
+pub fn parse_config_text(text: str, config_dir: str) -> Config {
+    let cfg = Config.defaults()
+    cfg.config_dir = config_dir.clone()
+    let section = ""
+    let section_segs: Vec<str> = []
+    let geyser_st = LegacyBridgeStanza.new()
+    let bedrock_st = LegacyBridgeStanza.new()
+    let in_array = false
+    let arr_section = ""
+    let arr_section_segs: Vec<str> = []
+    let arr_raw_key = ""
+    let arr_key = ""
+    let arr_buf = ""
+    for line in text.lines() {
+        let clean = strip_comment(line)
+        if in_array {
+            if !clean.is_empty() {
+                arr_buf.push(" ")
+                arr_buf.push(clean)
+            }
+            if array_is_closed(arr_buf) {
+                match split_toml_key_segments_strict(arr_raw_key) {
+                    .Ok(ksegs) => {
+                        record_legacy_bridge_entry(mut geyser_st, mut bedrock_st, arr_section_segs.view_of(), ksegs.view_of(), arr_buf)
+                    },
+                    .Err(_) => {},
+                }
+                apply_config_entry(mut cfg, arr_section, arr_raw_key, arr_key, arr_buf)
+                in_array = false
+                arr_section = ""
+                arr_section_segs = []
+                arr_raw_key = ""
+                arr_key = ""
+                arr_buf = ""
+            }
+            continue
+        }
+        if clean.is_empty() {
+            continue
+        }
+        if clean.len() >= 2u64 && clean.starts_with("[") && clean.ends_with("]") {
+            let inner = clean[1u64..clean.len() - 1u64].trim()
+            section = std.text.ascii_lower_str(inner)
+            section_segs = match split_toml_key_segments_strict(inner) {
+                .Ok(segs) => segs,
+                .Err(_) => [],
+            }
+            record_legacy_bridge_section(mut geyser_st, mut bedrock_st, section_segs.view_of())
+            // An empty table is semantically different from an omitted one.
+            if section == "luckperms.groups" { cfg.explicit_groups = true }
+            if section == "luckperms.users" { cfg.explicit_users = true }
+            match parse_plhide_group_section(section) {
+                .Ok(maybe_g) => {
+                    if maybe_g is .Some(gk) {
+                        ensure_plhide_group(mut cfg, gk)
+                    }
+                },
+                .Err(_) => {},
+            }
+            continue
+        }
+        let eq = match find_eq_outside_quotes(clean) {
+            .Ok(pos) => pos,
+            .Err(_) => continue,
+        }
+        let raw_key = clean[0..eq].trim()
+        let key = std.text.ascii_lower_str(raw_key)
+        let val = clean[eq + 1..clean.len()].trim()
+        if val.starts_with("[") && !array_is_closed(val) {
+            in_array = true
+            arr_section = section.clone()
+            arr_section_segs = clone_str_vec(section_segs.view_of())
+            arr_raw_key = raw_key.clone()
+            arr_key = key
+            arr_buf = val.clone()
+            continue
+        }
+        match split_toml_key_segments_strict(raw_key) {
+            .Ok(ksegs) => {
+                record_legacy_bridge_entry(mut geyser_st, mut bedrock_st, section_segs.view_of(), ksegs.view_of(), val)
+            },
+            .Err(_) => {},
+        }
+        apply_config_entry(mut cfg, section, raw_key, key, val)
+    }
+    cfg.legacy_bridge_error = finalize_legacy_bridge_error(geyser_st, bedrock_st)
+    cfg
+}
+
+priv fn fs_exists(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+priv fn is_truthy_env(v: str) -> bool {
+    let t = std.text.ascii_lower_str(v.trim())
+    t == "1" || t == "true" || t == "yes"
+}
+
+priv fn eula_accepted_file(config_dir: str) -> bool needs { std.sys.Fs } {
+    let path = join_path(config_dir, "eula.txt")
+    let text_opt: Option<str> = try {
+        .Some(std.sys.Fs.read_text(path)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+    let .Some(text) = text_opt else { return false }
+    for line in text.lines() {
+        let t = line.trim()
+        if t.starts_with("eula=") {
+            let v = std.text.ascii_lower_str(t[5..t.len()].trim())
+            if v == "true" {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Parses CLI arguments matching Rust proxy flags (`--config`, `-c`,
+/// `--config=`, `--data-dir`, `--data-dir=`, `nogui`/`--nogui`/`-nogui`,
+/// `--accept-eula`, `--check-config`, `--help`, `-h`).
+pub fn parse_cli_args(args: Vec<str>) -> Result<CliArgs, str> {
+    let config_path = ""
+    let data_dir_arg = ""
+    let accept_eula_arg = false
+    let check_only = false
+    let show_help = false
+    let start = if args.len() > 0u64 && !args[0u64].starts_with("-") && args[0u64] != "nogui" { 1u64 } else { 0u64 }
+    let i = start
+    while i < args.len() {
+        let a = args[i]
+        if a == "--config" || a == "-c" {
+            if i + 1u64 >= args.len() || args[i + 1u64].is_empty() {
+                return .Err("--config requires a file path")
+            }
+            config_path = args[i + 1u64].clone()
+            i += 2u64
+            continue
+        }
+        if a.starts_with("--config=") {
+            let v: view str = a[9u64..a.len()]
+            if v.is_empty() {
+                return .Err("--config requires a file path")
+            }
+            config_path = v.to_owned()
+            i += 1u64
+            continue
+        }
+        if a == "--data-dir" {
+            if i + 1u64 >= args.len() || args[i + 1u64].is_empty() {
+                return .Err("--data-dir requires a directory path")
+            }
+            data_dir_arg = args[i + 1u64].clone()
+            i += 2u64
+            continue
+        }
+        if a.starts_with("--data-dir=") {
+            let v: view str = a[11u64..a.len()]
+            if v.is_empty() {
+                return .Err("--data-dir requires a directory path")
+            }
+            data_dir_arg = v.to_owned()
+            i += 1u64
+            continue
+        }
+        if a == "nogui" || a == "--nogui" || a == "-nogui" {
+            i += 1u64
+            continue
+        }
+        if a == "--accept-eula" {
+            accept_eula_arg = true
+            i += 1u64
+            continue
+        }
+        if a == "--check-config" {
+            check_only = true
+            i += 1u64
+            continue
+        }
+        if a == "--help" || a == "-h" {
+            show_help = true
+            i += 1u64
+            continue
+        }
+        return .Err("unknown argument: $a")
+    }
+    .Ok(CliArgs {
+        config_path: config_path,
+        data_dir: data_dir_arg,
+        accept_eula: accept_eula_arg,
+        check_only: check_only,
+        show_help: show_help,
+    })
+}
+
+/// Validates a `host:port` string syntactically (supports bracketed IPv6)
+/// without performing DNS or network I/O.
+pub fn is_valid_host_port(addr: str, allow_zero_port: bool) -> bool {
+    if addr.is_empty() {
+        return false
+    }
+    for i in 0u64..addr.len() {
+        let b = addr.byte(i)
+        if b <= 0x20u8 || b == 0x7fu8 {
+            return false
+        }
+    }
+    let host_start = 0u64
+    let host_end = 0u64
+    let port_start = 0u64
+    if addr.byte(0u64) == '[' {
+        let close_opt: Option<u64> = try {
+            .Some(addr.find("]")?)
+        } catch {
+            std.NotFound {} => .None,
+        }
+        let .Some(close) = close_opt else { return false }
+        if close <= 1u64 || close + 1u64 >= addr.len() || addr.byte(close + 1u64) != ':' {
+            return false
+        }
+        host_start = 1u64
+        host_end = close
+        port_start = close + 2u64
+    } else {
+        let colon_count = 0u64
+        let last_colon = addr.len()
+        for i in 0u64..addr.len() {
+            if addr.byte(i) == ':' {
+                colon_count += 1u64
+                last_colon = i
+            }
+        }
+        if colon_count != 1u64 || last_colon == 0u64 || last_colon + 1u64 >= addr.len() {
+            return false
+        }
+        host_start = 0u64
+        host_end = last_colon
+        port_start = last_colon + 1u64
+    }
+    if host_end <= host_start || port_start >= addr.len() {
+        return false
+    }
+    let port_len = addr.len() - port_start
+    if port_len > 5u64 {
+        return false
+    }
+    for i in port_start..addr.len() {
+        let b = addr.byte(i)
+        if b < '0' || b > '9' {
+            return false
+        }
+    }
+    let port_str: view str = addr[port_start..addr.len()]
+    let port_opt: Option<u64> = try {
+        .Some(std.num.parse_u64(port_str.to_owned())?)
+    } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow { .. } => .None,
+    }
+    let .Some(port) = port_opt else { return false }
+    if port > 65535u64 {
+        return false
+    }
+    if !allow_zero_port && port == 0u64 {
+        return false
+    }
+    true
+}
+
+priv fn cfg_has_control_byte(s: str) -> bool {
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b < 0x20u8 || b == 0x7fu8 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_valid_ip_or_cidr_or_wild(entry: str) -> bool {
+    let t = entry.trim()
+    if t == "*" {
+        return true
+    }
+    !xb_proxy_addons.canonical_ip_or_cidr(t).is_empty()
+}
+
+// Only line endings are removed from file credentials. Spaces are key bytes.
+priv fn forwarding_secret_len(secret: str) -> u64 {
+    let n = secret.len()
+    while n > 0u64 {
+        let b = secret.byte(n - 1u64)
+        if b != '\r' && b != '\n' {
+            break
+        }
+        n -= 1u64
+    }
+    n
+}
+
+/// Resolves `forwarding-secret-file` relative to `cfg.config_dir` when inline
+/// `forwarding-secret` is omitted. Returns `""` on success or a safe diagnostic
+/// without ever echoing secret contents.
+pub fn resolve_forwarding_secret(mut cfg: Config) -> str needs { std.sys.Fs } {
+    if cfg.secret.is_empty() && cfg.secret_file.trim().len() > 0u64 {
+        let secret_path = join_path(cfg.config_dir, cfg.secret_file)
+        let secret_opt: Option<str> = try {
+            .Some(std.sys.Fs.read_text(secret_path.clone())?)
+        } catch {
+            std.sys.IoError { .. } => .None,
+            std.Malformed { .. } => .None,
+        }
+        match secret_opt {
+            .Some(secret_text) => {
+                if secret_text.len() > MAX_SECRET_FILE_BYTES {
+                    return "forwarding secret file exceeds maximum size (${MAX_SECRET_FILE_BYTES} bytes): $secret_path"
+                }
+                let n = forwarding_secret_len(secret_text)
+                cfg.secret = if n == secret_text.len() { secret_text } else { secret_text[0..n].clone() }
+            },
+            .None => {
+                if cfg.forwarding_mode == "modern" || cfg.forwarding_mode == "legacy" {
+                    return "forwarding secret file not found or unreadable: $secret_path"
+                }
+            },
+        }
+    }
+    ""
+}
+
+/// Shared security, protocol, addressing, and addon validation reused by both
+/// `load_config` and `parse_reload_config`. Never echoes secret values or DSNs.
+pub fn validate_config_common(cfg: Config) -> str {
+    if !is_valid_host_port(cfg.bind, true) {
+        return "invalid bind address (expected host:port)"
+    }
+    if cfg.forwarding_mode != "modern" && cfg.forwarding_mode != "legacy" && cfg.forwarding_mode != "none" {
+        return "unsupported player-info-forwarding-mode `${cfg.forwarding_mode}`"
+    }
+    if cfg.forwarding_mode == "modern" {
+        let sec = cfg.secret.trim()
+        if sec.len() == 0u64 {
+            return "modern forwarding requires forwarding-secret or forwarding-secret-file"
+        }
+        if std.text.eq_ignore_ascii_case(sec, "__SET_ON_DEPLOY__") {
+            return "forwarding secret must not use placeholder value"
+        }
+        let n = forwarding_secret_len(cfg.secret)
+        if n < MIN_MODERN_FORWARDING_SECRET_BYTES {
+            return "forwarding secret is too short ($n bytes; minimum $MIN_MODERN_FORWARDING_SECRET_BYTES bytes required for modern forwarding)"
+        }
+    }
+    if !cfg.auth_error.is_empty() {
+        return cfg.auth_error.clone()
+    }
+    let auth_err = validate_auth_config(cfg)
+    if !auth_err.is_empty() {
+        return auth_err
+    }
+    if cfg.bans_enabled {
+        if cfg.bans_file.trim().is_empty() || cfg.bans_file.len() > 256u64 || cfg_has_control_byte(cfg.bans_file) {
+            return "bans.file must be 1..=256 bytes without control characters when bans.enabled = true"
+        }
+    }
+    if cfg.haproxy_protocol {
+        if cfg.haproxy_trusted.len() == 0u64 {
+            return "advanced.haproxy-protocol requires non-empty haproxy-trusted-proxies (fail closed against IP spoofing)"
+        }
+        for i in 0u64..cfg.haproxy_trusted.len() {
+            if !is_valid_ip_or_cidr_or_wild(cfg.haproxy_trusted[i]) {
+                return "invalid entry in advanced.haproxy-trusted-proxies"
+            }
+        }
+    }
+    if cfg.compression_threshold < -1 {
+        return "advanced.compression-threshold must be >= -1"
+    }
+    if cfg.compression_level > 9u8 {
+        return "advanced.compression-level must be 0..=9"
+    }
+    if cfg.via_min_protocol < 763u32 || cfg.via_min_protocol > 779u32 {
+        return "via.min-protocol must be within 763..=779"
+    }
+    if cfg.via_max_protocol < 763u32 || cfg.via_max_protocol > 779u32 {
+        return "via.max-protocol must be within 763..=779"
+    }
+    if cfg.via_min_protocol > cfg.via_max_protocol {
+        return "via.min-protocol must be <= via.max-protocol"
+    }
+    if cfg.via_default_backend_protocol != 0u32 && (cfg.via_default_backend_protocol < 763u32 || cfg.via_default_backend_protocol > 779u32) {
+        return "via.default-backend-protocol must be 0 or within 763..=779"
+    }
+    let vp_keys = cfg.via_backend_protocols.keys_view()
+    for i in 0u64..vp_keys.len() {
+        let vk = vp_keys[i]
+        if cfg.via_backend_protocols.lookup(vk) is .Some(vp) {
+            if vp < 763u32 || vp > 779u32 {
+                return "via.backend-protocols.$vk must be within 763..=779"
+            }
+        }
+    }
+    if !cfg.legacy_bridge_error.is_empty() {
+        return cfg.legacy_bridge_error.clone()
+    }
+    for i in 0u64..cfg.antibot_blocked_ips.len() {
+        if !is_valid_ip_or_cidr_or_wild(cfg.antibot_blocked_ips[i]) {
+            return "invalid entry in antibot.blocked-ips"
+        }
+    }
+    if cfg.luckperms_enabled && cfg.luckperms_default_group.trim().is_empty() {
+        return "luckperms.default-group cannot be empty when luckperms.enabled = true"
+    }
+    if cfg.plhide_mode != "blacklist" && cfg.plhide_mode != "whitelist" {
+        return "unsupported [plhide].mode `${cfg.plhide_mode}` (expected blacklist or whitelist)"
+    }
+    let pg_keys = cfg.plhide_groups.keys_view()
+    for i in 0u64..pg_keys.len() {
+        let gk = pg_keys[i]
+        if gk.trim().is_empty() {
+            return "empty group name in [plhide.groups]"
+        }
+        if cfg.plhide_groups.get_view(gk) is .Some(rule) {
+            if rule.mode != "blacklist" && rule.mode != "whitelist" {
+                return "unsupported [plhide.groups.$gk].mode `${rule.mode}` (expected blacklist or whitelist)"
+            }
+        }
+    }
+    if cfg.telemetry_tcp_info_interval_ms < MIN_TCP_INFO_INTERVAL_MS {
+        return "telemetry.tcp-info-interval-ms must be >= $MIN_TCP_INFO_INTERVAL_MS"
+    }
+    if !cfg.telemetry_metrics_bind.trim().is_empty() && !is_valid_host_port(cfg.telemetry_metrics_bind, true) {
+        return "invalid telemetry.metrics-bind address (expected host:port)"
+    }
+    let srv_keys = cfg.backends.keys_view()
+    for i in 0u64..srv_keys.len() {
+        let sk = srv_keys[i]
+        if cfg.backends.get_view(sk) is .Some(addr) {
+            if !is_valid_host_port(addr, false) {
+                return "invalid backend address for [servers].$sk (expected host:port with port 1..=65535)"
+            }
+        }
+    }
+    ""
+}
+
+/// Selects the primary backend from `try` order or the first configured server.
+pub fn select_primary_backend(mut cfg: Config) -> str {
+    cfg.server_name = ""
+    cfg.backend = ""
+    if cfg.try_order.len() > 0u64 {
+        for i in 0u64..cfg.try_order.len() {
+            let name = std.text.ascii_lower_str(cfg.try_order[i].trim().clone())
+            if name.is_empty() {
+                continue
+            }
+            if cfg.backends.lookup(name.clone()) is .Some(addr) {
+                if addr.trim().len() > 0u64 {
+                    cfg.server_name = name
+                    cfg.backend = addr.clone()
+                    break
+                }
+            }
+        }
+    } else if cfg.backends.len() > 0u64 {
+        let keys = cfg.backends.keys_view()
+        for i in 0u64..keys.len() {
+            let name = keys[i].clone()
+            if cfg.backends.lookup(name.clone()) is .Some(addr) {
+                if addr.trim().len() > 0u64 {
+                    cfg.server_name = name
+                    cfg.backend = addr.clone()
+                    break
+                }
+            }
+        }
+    }
+    if cfg.backend.trim().len() == 0u64 {
+        return "no backend server configured under [servers]"
+    }
+    ""
+}
+
+/// Resolves an optional `server-icon.png` next to the config file or in `data_dir`.
+pub fn resolve_favicon_path(cfg: Config) -> str needs { std.sys.Fs } {
+    let icon_a = join_path(cfg.config_dir, "server-icon.png")
+    let icon_b = join_path(cfg.data_dir, "server-icon.png")
+    if fs_exists(icon_a.clone()) {
+        icon_a
+    } else if fs_exists(icon_b.clone()) {
+        icon_b
+    } else {
+        ""
+    }
+}
+
+/// Loads configuration from CLI args (`--config`, `-c`, `--config=`, `--data-dir`,
+/// `--data-dir=`, `nogui`/`--nogui`/`-nogui`, `--accept-eula`, `--check-config`,
+/// `--help`). Returns `None` after printing a diagnostic on any missing/invalid
+/// file, syntax/type error, refused EULA, or unsupported security configuration.
+pub fn load_config(args: Vec<str>) -> Option<Config> needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
+    let cli = match parse_cli_args(args) {
+        .Ok(c) => c,
+        .Err(err) => {
+            std.sys.Stdio.eprintln("error: $err")
+            return .None
+        },
+    }
+    if cli.show_help {
+        let _ = try { std.sys.Stdio.write_out(USAGE)? } catch {
+            std.sys.IoError { .. } => { std.sys.Stdio.eprintln("error: failed to write usage to stdout") },
+        }
+        return .None
+    }
+
+    let path = if cli.config_path.len() > 0u64 {
+        cli.config_path
+    } else if fs_exists("proxy.toml") {
+        "proxy.toml"
+    } else if fs_exists("velocity.toml") {
+        "velocity.toml"
+    } else {
+        std.sys.Stdio.eprintln("error: config file proxy.toml/velocity.toml not found (use --config <path>)")
+        return .None
+    }
+    let text_opt: Option<str> = try {
+        .Some(std.sys.Fs.read_text(path.clone())?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+    let .Some(text) = text_opt else {
+        std.sys.Stdio.eprintln("error: failed to read config file $path")
+        return .None
+    }
+    if text.len() > MAX_CONFIG_FILE_BYTES {
+        std.sys.Stdio.eprintln("error: config file exceeds maximum size (${MAX_CONFIG_FILE_BYTES} bytes): $path")
+        return .None
+    }
+    let config_dir = parent_dir(path.clone())
+    let cfg = match parse_config_text_strict(text, config_dir) {
+        .Ok(parsed) => parsed,
+        .Err(err) => {
+            std.sys.Stdio.eprintln("error: $err")
+            return .None
+        },
+    }
+    let bridge_err = validate_legacy_bridge_stanzas(text)
+    if !bridge_err.is_empty() {
+        std.sys.Stdio.eprintln("error: $bridge_err")
+        return .None
+    }
+    cfg.config_path = path.clone()
+
+    let data_dir = if cli.data_dir.len() > 0u64 {
+        cli.data_dir
+    } else {
+        let env_data = std.sys.Env.var("BEICHEN_DATA_DIR") ?? ""
+        if env_data.trim().len() > 0u64 {
+            env_data.trim().clone()
+        } else {
+            join_path(cfg.config_dir, "vanilla-data")
+        }
+    }
+    cfg.data_dir = data_dir
+
+    if cli.check_only {
+        let sec_err = resolve_forwarding_secret(mut cfg)
+        if !sec_err.is_empty() {
+            std.sys.Stdio.eprintln("error: $sec_err")
+            return .None
+        }
+        match validate_config_for_check(text, cfg) {
+            .Ok(checked) => return .Some(checked),
+            .Err(err) => {
+                std.sys.Stdio.eprintln("error: $err")
+                return .None
+            },
+        }
+    }
+
+    let env_eula = std.sys.Env.var("BEICHEN_ACCEPT_EULA") ?? ""
+    let accepted = cli.accept_eula || is_truthy_env(env_eula) || eula_accepted_file(cfg.config_dir)
+    if !accepted {
+        let eula_path = join_path(cfg.config_dir, "eula.txt")
+        if !fs_exists(eula_path.clone()) {
+            let _ = try { std.sys.Fs.write(eula_path.clone(), std.bytes.of_str(DEFAULT_EULA_TXT))?; true } catch { std.sys.IoError { .. } => false }
+        }
+        std.sys.Stdio.eprintln("You need to agree to the Minecraft EULA (https://aka.ms/MinecraftEULA) in order to run XBeichen Proxy.")
+        std.sys.Stdio.eprintln("Edit $eula_path and set `eula=true` (or pass --accept-eula / BEICHEN_ACCEPT_EULA=1).")
+        return .None
+    }
+
+    let sec_err = resolve_forwarding_secret(mut cfg)
+    if !sec_err.is_empty() {
+        std.sys.Stdio.eprintln("error: $sec_err")
+        return .None
+    }
+    let val_err = validate_config_common(cfg)
+    if !val_err.is_empty() {
+        std.sys.Stdio.eprintln("error: $val_err")
+        return .None
+    }
+    let srv_err = select_primary_backend(mut cfg)
+    if !srv_err.is_empty() {
+        std.sys.Stdio.eprintln("error: $srv_err")
+        return .None
+    }
+    cfg.favicon_path = resolve_favicon_path(cfg)
+    .Some(cfg)
+}

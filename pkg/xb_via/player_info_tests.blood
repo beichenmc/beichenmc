@@ -1,0 +1,746 @@
+/// Wire and semantic tests for `PlayerInfoUpdate` translation across
+/// 1.20.x (763..766), exact cutovers (767/768/769/770), multi-entry omission,
+/// late `UPDATE_LISTED`, action-only no-ops, malformed input, and modern
+/// zero-rewrite preservation.
+namespace xb_via
+
+priv fn pi_test_uuid(seed: u8) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(16u64)
+    for i in 0u64..16u64 {
+        out.push(seed + i.to_u8())
+    }
+    out
+}
+
+priv fn pi_test_long_str(n: u64) -> str {
+    let s = ""
+    for _ in 0u64..n {
+        s.push("a")
+    }
+    s
+}
+
+priv fn pi_test_push_nbt_kv_str(mut out: std.bytes.Bytes, k: str, v: str) {
+    out.push_byte(8u8)
+    out.push_u16_be(k.len().to_u16())
+    out.push_str(k)
+    out.push_u16_be(v.len().to_u16())
+    out.push_str(v)
+}
+
+priv fn pi_test_push_nbt_tag_hdr(mut out: std.bytes.Bytes, tag: u8, k: str) {
+    out.push_byte(tag)
+    out.push_u16_be(k.len().to_u16())
+    out.push_str(k)
+}
+
+priv fn pi_test_build_779_display_nbt() -> Vec<u8> {
+    let nbt = std.bytes.Bytes.with_capacity(192u64)
+    nbt.push_byte(10u8)
+    pi_test_push_nbt_kv_str(mut nbt, "text", "Steve")
+    pi_test_push_nbt_tag_hdr(mut nbt, 1u8, "bold")
+    nbt.push_byte(1u8)
+    pi_test_push_nbt_tag_hdr(mut nbt, 3u8, "shadow_color")
+    push_i32(mut nbt, 0x11223344i32)
+    pi_test_push_nbt_tag_hdr(mut nbt, 10u8, "hover_event")
+    pi_test_push_nbt_kv_str(mut nbt, "action", "show_text")
+    pi_test_push_nbt_kv_str(mut nbt, "value", "tip")
+    nbt.push_byte(0u8)
+    pi_test_push_nbt_tag_hdr(mut nbt, 9u8, "extra")
+    nbt.push_byte(10u8)
+    push_i32(mut nbt, 1i32)
+    pi_test_push_nbt_kv_str(mut nbt, "type", "object")
+    pi_test_push_nbt_tag_hdr(mut nbt, 10u8, "player")
+    pi_test_push_nbt_kv_str(mut nbt, "name", "P")
+    nbt.push_byte(0u8)
+    pi_test_push_nbt_tag_hdr(mut nbt, 1u8, "hat")
+    nbt.push_byte(1u8)
+    pi_test_push_nbt_kv_str(mut nbt, "fallback", "fb")
+    nbt.push_byte(0u8)
+    nbt.push_byte(0u8)
+    finish(move nbt)
+}
+
+priv fn pi_test_build_nbt_string(s: str) -> Vec<u8> {
+    let nbt = std.bytes.Bytes.with_capacity(s.len() + 3u64)
+    nbt.push_byte(8u8)
+    nbt.push_u16_be(s.len().to_u16())
+    nbt.push_str(s)
+    finish(move nbt)
+}
+
+priv fn pi_test_build_full_779_entry_body(display_nbt: [u8]) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(256u64)
+    b.push_byte(0xFFu8)
+    push_varint(mut b, 1i32)
+    let uuid = pi_test_uuid(0x10u8)
+    b.push_bytes(uuid.view_of())
+    push_str(mut b, "Steve")
+    push_varint(mut b, 1i32)
+    push_str(mut b, "textures")
+    push_str(mut b, "tex-val")
+    push_bool(mut b, true)
+    push_str(mut b, "tex-sig")
+    push_bool(mut b, true)
+    let sid = pi_test_uuid(0x40u8)
+    b.push_bytes(sid.view_of())
+    push_i64(mut b, 1_700_000_000i64)
+    push_byte_array(mut b, [0x01u8, 0x02u8])
+    push_byte_array(mut b, [0x0Au8, 0x0Bu8, 0x0Cu8])
+    push_varint(mut b, 1i32)
+    push_bool(mut b, true)
+    push_varint(mut b, 42i32)
+    push_bool(mut b, true)
+    b.push_bytes(display_nbt)
+    push_varint(mut b, 7i32)
+    push_bool(mut b, true)
+    finish(move b)
+}
+
+priv fn pi_test_raw_id(proto: u32) -> u16 {
+    (40u64 + (proto - 763u32).to_u64()).to_u16()
+}
+
+priv fn pi_test_build_dispatcher_mappings() -> Option<Mappings> {
+    let out = std.bytes.Bytes.with_capacity(4096u64)
+    out.push_bytes(std.bytes.of_str("BVIA0002").view_of())
+    out.push_u32_le(17u32)
+    out.push_u32_le(6u32)
+    for t in 0u64..6u64 {
+        out.push_u32_le(77u32)
+        for vi in 0u64..17u64 {
+            for ci in 0u64..77u64 {
+                if t == 4u64 && ci == 76u64 {
+                    out.push_u16_le(pi_test_raw_id((763u64 + vi).to_u32()))
+                } else {
+                    out.push_u16_le(0xFFFFu16)
+                }
+            }
+        }
+    }
+    for _ in 0u64..16u64 {
+        out.push_u32_le(0u32)
+        out.push_u32_le(0u32)
+    }
+    out.push_u32_le(REGISTRY_COUNT.to_u32())
+    for _ in 0u64..REGISTRY_COUNT {
+        for _ in 0u64..16u64 {
+            out.push_u32_le(0u32)
+            out.push_u32_le(0u32)
+        }
+    }
+    out.push_u32_le(0u32)
+    out.push_u32_le(0u32)
+    for _ in 0u64..17u64 {
+        out.push_u32_le(0u32)
+    }
+    parse_archive(finish(move out))
+}
+
+test "player_info_action_mask_cutovers" {
+    let pre: [u32; 5] = [763u32, 764u32, 765u32, 766u32, 767u32]
+    for i in 0u64..pre.len() {
+        assert player_info_action_mask(pre[i]) == 0x3Fu8
+    }
+    assert player_info_action_mask(768u32) == 0x7Fu8
+    let modern: [u32; 11] = [769u32, 770u32, 771u32, 772u32, 773u32, 774u32, 775u32, 776u32, 777u32, 778u32, 779u32]
+    for i in 0u64..modern.len() {
+        assert player_info_action_mask(modern[i]) == 0xFFu8
+    }
+}
+
+test "player_info_779_to_1_20_x_strips_list_order_and_hat_and_rewrites_display_name" {
+    let display = pi_test_build_779_display_nbt()
+    let body = pi_test_build_full_779_entry_body(display.view_of())
+    let dsts: [u32; 5] = [763u32, 764u32, 765u32, 766u32, 767u32]
+    for di in 0u64..dsts.len() {
+        let dst = dsts[di]
+        let .Some(pkts) = translate_player_info_update(72i32, body.view_of(), 779u32, dst) else {
+            assert false
+            return
+        }
+        assert pkts.len() == 1u64
+        let r = Reader.new(pkts[0].view_of())
+        assert (r.read_varint() ?? -1i32) == 72i32
+        let mask = r.read_u8() ?? 0u8
+        assert mask == 0x3Fu8
+        assert (mask & 0xC0u8) == 0u8
+        assert (r.read_varint() ?? -1i32) == 1i32
+        let uuid = r.read_uuid_bytes() ?? []
+        assert uuid.len() == 16u64 && uuid[0] == 0x10u8 && uuid[15] == 0x1Fu8
+        assert (r.read_str(16u64) ?? "") == "Steve"
+        assert (r.read_varint() ?? -1i32) == 1i32
+        assert (r.read_str(64u64) ?? "") == "textures"
+        assert (r.read_str(32_767u64) ?? "") == "tex-val"
+        assert (r.read_u8() ?? 2u8) == 1u8
+        assert (r.read_str(1_024u64) ?? "") == "tex-sig"
+        assert (r.read_u8() ?? 2u8) == 1u8
+        let sid = r.read_uuid_bytes() ?? []
+        assert sid.len() == 16u64 && sid[0] == 0x40u8
+        assert (r.read_i64() ?? 0i64) == 1_700_000_000i64
+        let pk = r.read_byte_array(512u64) ?? []
+        assert pk.len() == 2u64 && pk[0] == 0x01u8 && pk[1] == 0x02u8
+        let ksig = r.read_byte_array(4096u64) ?? []
+        assert ksig.len() == 3u64 && ksig[0] == 0x0Au8 && ksig[2] == 0x0Cu8
+        assert (r.read_varint() ?? -1i32) == 1i32
+        assert (r.read_u8() ?? 2u8) == 1u8
+        assert (r.read_varint() ?? -1i32) == 42i32
+        assert (r.read_u8() ?? 2u8) == 1u8
+        if dst <= 764u32 {
+            let js = r.read_str(MAX_JSON_TEXT_CHARS) ?? ""
+            assert parse_json_text(js) is .Some(_)
+            assert js.contains("\"text\":\"Steve\"")
+            assert js.contains("\"bold\":true")
+            assert js.contains("\"hoverEvent\"")
+            assert !js.contains("\"hover_event\"")
+            assert !js.contains("\"shadow_color\"")
+            assert !js.contains("\"player\"")
+            assert js.contains("\"fb\"")
+        } else {
+            let .Some(tv) = parse_text_nbt(mut r, dst) else {
+                assert false
+                return
+            }
+            assert comp_get(tv.clone(), "hoverEvent") is .Some(_)
+            assert comp_get(tv.clone(), "hover_event") is .None
+            assert comp_get(tv.clone(), "shadow_color") is .None
+            let .Some(.List(extra)) = comp_get(tv, "extra") else {
+                assert false
+                return
+            }
+            assert extra.len() == 1u64
+            assert comp_get(extra[0].clone(), "player") is .None
+            assert comp_get(extra[0].clone(), "hat") is .None
+            assert comp_get(extra[0].clone(), "text") is .Some(.Str("fb"))
+        }
+        assert r.is_empty()
+    }
+}
+
+test "player_info_transitions_768_769_770_and_upgrade_763_to_779" {
+    let display = pi_test_build_779_display_nbt()
+    let body = pi_test_build_full_779_entry_body(display.view_of())
+
+    // 779 -> 768 keeps LIST_ORDER (0x40), omits HAT (0x80).
+    let .Some(b768) = translate_player_info_update_body(body.view_of(), 779u32, 768u32) else {
+        assert false
+        return
+    }
+    assert b768[0] == 0x7Fu8
+    let .Some(m768) = decode_player_info_update(b768.view_of(), 768u32) else {
+        assert false
+        return
+    }
+    assert m768.entries.len() == 1u64
+    assert m768.entries[0].list_order is .Some(7i32)
+    assert m768.entries[0].show_hat is .None
+    let .Some(.Some(tv768)) = m768.entries[0].display_name else {
+        assert false
+        return
+    }
+    assert comp_get(tv768.clone(), "hoverEvent") is .Some(_)
+    assert comp_get(tv768, "shadow_color") is .None
+
+    // 779 -> 769 keeps both 0x40 and 0x80, rewrites hover_event -> hoverEvent.
+    let .Some(b769) = translate_player_info_update_body(body.view_of(), 779u32, 769u32) else {
+        assert false
+        return
+    }
+    assert b769[0] == 0xFFu8
+    let .Some(m769) = decode_player_info_update(b769.view_of(), 769u32) else {
+        assert false
+        return
+    }
+    assert m769.entries[0].list_order is .Some(7i32)
+    assert m769.entries[0].show_hat is .Some(true)
+    let .Some(.Some(tv769)) = m769.entries[0].display_name else {
+        assert false
+        return
+    }
+    assert comp_get(tv769.clone(), "hoverEvent") is .Some(_)
+    assert comp_get(tv769, "hover_event") is .None
+
+    // 779 -> 770 keeps 0xFF and snake_case hover_event, strips 1.21.9+ object/player/hat.
+    let .Some(b770) = translate_player_info_update_body(body.view_of(), 779u32, 770u32) else {
+        assert false
+        return
+    }
+    assert b770[0] == 0xFFu8
+    let .Some(m770) = decode_player_info_update(b770.view_of(), 770u32) else {
+        assert false
+        return
+    }
+    let .Some(.Some(tv770)) = m770.entries[0].display_name else {
+        assert false
+        return
+    }
+    assert comp_get(tv770.clone(), "hover_event") is .Some(_)
+    let .Some(.List(ex770)) = comp_get(tv770, "extra") else {
+        assert false
+        return
+    }
+    assert comp_get(ex770[0].clone(), "player") is .None
+    assert comp_get(ex770[0].clone(), "text") is .Some(.Str("fb"))
+
+    // 768 -> 767 (LISTED | LIST_ORDER -> LISTED only)
+    let b_lo = std.bytes.Bytes.with_capacity(32u64)
+    b_lo.push_byte(0x48u8)
+    push_varint(mut b_lo, 1i32)
+    b_lo.push_bytes(pi_test_uuid(0x20u8).view_of())
+    push_bool(mut b_lo, false)
+    push_varint(mut b_lo, 9i32)
+    let .Some(out_lo) = translate_player_info_update_body(b_lo.view_of(), 768u32, 767u32) else {
+        assert false
+        return
+    }
+    assert out_lo.len() == 19u64
+    assert out_lo[0] == 0x08u8
+    assert out_lo[1] == 1u8
+    assert out_lo[18] == 0u8
+
+    // 763 -> 779 upgrade converts JSON display name to anonymous Network NBT.
+    let b_up = std.bytes.Bytes.with_capacity(64u64)
+    b_up.push_byte(0x20u8)
+    push_varint(mut b_up, 1i32)
+    b_up.push_bytes(pi_test_uuid(0x30u8).view_of())
+    push_bool(mut b_up, true)
+    push_str(mut b_up, "{\"text\":\"Legacy\"}")
+    let .Some(out_up) = translate_player_info_update_body(b_up.view_of(), 763u32, 779u32) else {
+        assert false
+        return
+    }
+    let ru = Reader.new(out_up.view_of())
+    assert (ru.read_u8() ?? 0u8) == 0x20u8
+    assert (ru.read_varint() ?? -1i32) == 1i32
+    let _ = ru.read_uuid_bytes()
+    assert (ru.read_u8() ?? 2u8) == 1u8
+    let .Some(up_tv) = parse_text_nbt(mut ru, 779u32) else {
+        assert false
+        return
+    }
+    assert comp_get(up_tv, "text") is .Some(.Str("Legacy"))
+    assert ru.is_empty()
+}
+
+test "player_info_multi_entry_omits_unsupported_fields_and_handles_late_listed" {
+    let b = std.bytes.Bytes.with_capacity(256u64)
+    // ADD_PLAYER | UPDATE_LISTED | UPDATE_DISPLAY_NAME | UPDATE_LIST_ORDER | UPDATE_HAT
+    b.push_byte(0xE9u8)
+    push_varint(mut b, 3i32)
+    // Entry 0: Alice (signed prop, listed=true, NBT compound display)
+    b.push_bytes(pi_test_uuid(0x10u8).view_of())
+    push_str(mut b, "Alice")
+    push_varint(mut b, 1i32)
+    push_str(mut b, "textures")
+    push_str(mut b, "v0")
+    push_bool(mut b, true)
+    push_str(mut b, "s0")
+    push_bool(mut b, true)
+    push_bool(mut b, true)
+    b.push_bytes(pi_test_build_779_display_nbt().view_of())
+    push_varint(mut b, 1i32)
+    push_bool(mut b, true)
+    // Entry 1: Bob (0 props, listed=false, no display name)
+    b.push_bytes(pi_test_uuid(0x20u8).view_of())
+    push_str(mut b, "Bob")
+    push_varint(mut b, 0i32)
+    push_bool(mut b, false)
+    push_bool(mut b, false)
+    push_varint(mut b, 2i32)
+    push_bool(mut b, false)
+    // Entry 2: Carol (1 unsigned custom prop, listed=true, TAG_String display)
+    b.push_bytes(pi_test_uuid(0x30u8).view_of())
+    push_str(mut b, "Carol")
+    push_varint(mut b, 1i32)
+    push_str(mut b, "custom")
+    push_str(mut b, "cv")
+    push_bool(mut b, false)
+    push_bool(mut b, true)
+    push_bool(mut b, true)
+    b.push_bytes(pi_test_build_nbt_string("Carol").view_of())
+    push_varint(mut b, 3i32)
+    push_bool(mut b, true)
+
+    let targets: [u32; 3] = [763u32, 766u32, 768u32]
+    for ti in 0u64..targets.len() {
+        let dst = targets[ti]
+        let .Some(out) = translate_player_info_update_body(b.view_of(), 779u32, dst) else {
+            assert false
+            return
+        }
+        let expected_mask = if dst <= 767u32 { 0x29u8 } else { 0x69u8 }
+        assert out[0] == expected_mask
+        let .Some(parsed) = decode_player_info_update(out.view_of(), dst) else {
+            assert false
+            return
+        }
+        assert parsed.entries.len() == 3u64
+        let e0 = parsed.entries[0].clone()
+        let e1 = parsed.entries[1].clone()
+        let e2 = parsed.entries[2].clone()
+        assert e0.listed is .Some(true)
+        assert e1.listed is .Some(false)
+        assert e2.listed is .Some(true)
+        let .Some(p0) = e0.profile else { assert false; return }
+        let .Some(p1) = e1.profile else { assert false; return }
+        let .Some(p2) = e2.profile else { assert false; return }
+        assert p0.name == "Alice" && p0.properties.len() == 1u64
+        assert p1.name == "Bob" && p1.properties.len() == 0u64
+        assert p2.name == "Carol" && p2.properties.len() == 1u64 && p2.properties[0].signature is .None
+        assert e0.display_name is .Some(.Some(_))
+        assert e1.display_name is .Some(.None)
+        assert e2.display_name is .Some(.Some(_))
+        assert e0.show_hat is .None && e1.show_hat is .None && e2.show_hat is .None
+        if dst <= 767u32 {
+            assert e0.list_order is .None && e1.list_order is .None && e2.list_order is .None
+        } else {
+            assert e0.list_order is .Some(1i32) && e1.list_order is .Some(2i32) && e2.list_order is .Some(3i32)
+        }
+    }
+
+    // Late UPDATE_LISTED combined with LIST_ORDER | HAT (0xC8).
+    let late = std.bytes.Bytes.with_capacity(64u64)
+    late.push_byte(0xC8u8)
+    push_varint(mut late, 2i32)
+    late.push_bytes(pi_test_uuid(0x50u8).view_of())
+    push_bool(mut late, false)
+    push_varint(mut late, 4i32)
+    push_bool(mut late, true)
+    late.push_bytes(pi_test_uuid(0x60u8).view_of())
+    push_bool(mut late, true)
+    push_varint(mut late, 5i32)
+    push_bool(mut late, false)
+
+    let .Some(late763) = translate_player_info_update_body(late.view_of(), 779u32, 763u32) else {
+        assert false
+        return
+    }
+    assert late763.len() == 36u64
+    assert late763[0] == 0x08u8
+    assert late763[1] == 2u8
+    assert late763[18] == 0u8
+    assert late763[35] == 1u8
+
+    let .Some(late768) = translate_player_info_update_body(late.view_of(), 779u32, 768u32) else {
+        assert false
+        return
+    }
+    assert late768[0] == 0x48u8
+    let .Some(parsed_late) = decode_player_info_update(late768.view_of(), 768u32) else {
+        assert false
+        return
+    }
+    assert parsed_late.entries[0].list_order is .Some(4i32)
+    assert parsed_late.entries[1].list_order is .Some(5i32)
+    assert parsed_late.entries[0].show_hat is .None
+    assert parsed_late.entries[1].show_hat is .None
+}
+
+test "player_info_action_only_no_op_and_empty_entries" {
+    // 0xC0 (LIST_ORDER | HAT) -> dropped no-op for 763..767.
+    let only_new = std.bytes.Bytes.with_capacity(48u64)
+    only_new.push_byte(0xC0u8)
+    push_varint(mut only_new, 2i32)
+    only_new.push_bytes(pi_test_uuid(0x10u8).view_of())
+    push_varint(mut only_new, 1i32)
+    push_bool(mut only_new, true)
+    only_new.push_bytes(pi_test_uuid(0x20u8).view_of())
+    push_varint(mut only_new, 2i32)
+    push_bool(mut only_new, false)
+    let .Some(dropped763) = translate_player_info_update(72i32, only_new.view_of(), 779u32, 763u32) else {
+        assert false
+        return
+    }
+    assert dropped763.len() == 0u64
+
+    // 0x80 (HAT only) -> dropped no-op for 768.
+    let only_hat = std.bytes.Bytes.with_capacity(32u64)
+    only_hat.push_byte(0x80u8)
+    push_varint(mut only_hat, 1i32)
+    only_hat.push_bytes(pi_test_uuid(0x10u8).view_of())
+    push_bool(mut only_hat, true)
+    let .Some(dropped768) = translate_player_info_update(72i32, only_hat.view_of(), 779u32, 768u32) else {
+        assert false
+        return
+    }
+    assert dropped768.len() == 0u64
+
+    // 0x00 action-only no-op (0 entries and 1 valid UUID entry).
+    let .Some(noop0) = translate_player_info_update(72i32, [0x00u8, 0x00u8], 779u32, 763u32) else {
+        assert false
+        return
+    }
+    assert noop0.len() == 0u64
+    let noop1_b = std.bytes.Bytes.with_capacity(20u64)
+    noop1_b.push_byte(0x00u8)
+    push_varint(mut noop1_b, 1i32)
+    noop1_b.push_bytes(pi_test_uuid(0x10u8).view_of())
+    let .Some(noop1) = translate_player_info_update(72i32, noop1_b.view_of(), 779u32, 763u32) else {
+        assert false
+        return
+    }
+    assert noop1.len() == 0u64
+
+    // 0x09 with 0 entries stays a valid empty packet.
+    let .Some(empty_ok) = translate_player_info_update_body([0x09u8, 0x00u8], 779u32, 763u32) else {
+        assert false
+        return
+    }
+    assert empty_ok.len() == 2u64 && empty_ok[0] == 0x09u8 && empty_ok[1] == 0x00u8
+}
+
+test "player_info_rejects_malformed_and_over_limit_payloads" {
+    let empty: [u8; 0] = []
+    assert translate_player_info_update(72i32, empty, 779u32, 763u32) is .None
+
+    // Unsupported bits for the declared source protocol.
+    assert translate_player_info_update(72i32, [0x40u8, 0x00u8], 763u32, 763u32) is .None
+    assert translate_player_info_update(72i32, [0x80u8, 0x00u8], 768u32, 763u32) is .None
+
+    // Truncated dropped-action packet (0xC0) and truncated 0x00 no-op packet.
+    assert translate_player_info_update(72i32, [0xC0u8, 0x01u8, 1u8, 2u8, 3u8], 779u32, 763u32) is .None
+    assert translate_player_info_update(72i32, [0x00u8, 0x01u8, 1u8], 779u32, 763u32) is .None
+
+    // Non-boolean byte (2) for listed.
+    let bad_bool = std.bytes.Bytes.with_capacity(24u64)
+    bad_bool.push_byte(0x08u8)
+    push_varint(mut bad_bool, 1i32)
+    bad_bool.push_bytes(pi_test_uuid(0x10u8).view_of())
+    bad_bool.push_byte(2u8)
+    assert decode_player_info_update(bad_bool.view_of(), 779u32) is .None
+
+    // Trailing garbage byte after valid packet (both kept and dropped).
+    let trailing = std.bytes.Bytes.with_capacity(24u64)
+    trailing.push_byte(0xC0u8)
+    push_varint(mut trailing, 1i32)
+    trailing.push_bytes(pi_test_uuid(0x10u8).view_of())
+    push_varint(mut trailing, 1i32)
+    push_bool(mut trailing, true)
+    trailing.push_byte(0x99u8)
+    assert translate_player_info_update(72i32, trailing.view_of(), 779u32, 763u32) is .None
+
+    // Truncated second entry in a multi-entry packet.
+    let trunc2 = std.bytes.Bytes.with_capacity(32u64)
+    trunc2.push_byte(0x48u8)
+    push_varint(mut trunc2, 2i32)
+    trunc2.push_bytes(pi_test_uuid(0x10u8).view_of())
+    push_bool(mut trunc2, true)
+    push_varint(mut trunc2, 1i32)
+    trunc2.push_bytes(pi_test_uuid(0x20u8).view_of())
+    assert translate_player_info_update(72i32, trunc2.view_of(), 779u32, 763u32) is .None
+
+    // Over-limit entry count (4097).
+    let big_n = std.bytes.Bytes.with_capacity(8u64)
+    big_n.push_byte(0x08u8)
+    push_varint(mut big_n, 4097i32)
+    assert decode_player_info_update(big_n.view_of(), 779u32) is .None
+
+    // Over-limit username (17 chars).
+    let big_name = std.bytes.Bytes.with_capacity(48u64)
+    big_name.push_byte(0x01u8)
+    push_varint(mut big_name, 1i32)
+    big_name.push_bytes(pi_test_uuid(0x10u8).view_of())
+    push_str(mut big_name, pi_test_long_str(17u64))
+    push_varint(mut big_name, 0i32)
+    assert decode_player_info_update(big_name.view_of(), 779u32) is .None
+
+    // Over-limit property name (65 chars).
+    let big_prop = std.bytes.Bytes.with_capacity(96u64)
+    big_prop.push_byte(0x01u8)
+    push_varint(mut big_prop, 1i32)
+    big_prop.push_bytes(pi_test_uuid(0x10u8).view_of())
+    push_str(mut big_prop, "Alex")
+    push_varint(mut big_prop, 1i32)
+    push_str(mut big_prop, pi_test_long_str(65u64))
+    push_str(mut big_prop, "v")
+    push_bool(mut big_prop, false)
+    assert decode_player_info_update(big_prop.view_of(), 779u32) is .None
+
+    // Over-limit chat public key (513 bytes).
+    let big_pk = std.bytes.Bytes.with_capacity(560u64)
+    big_pk.push_byte(0x02u8)
+    push_varint(mut big_pk, 1i32)
+    big_pk.push_bytes(pi_test_uuid(0x10u8).view_of())
+    push_bool(mut big_pk, true)
+    big_pk.push_bytes(pi_test_uuid(0x20u8).view_of())
+    push_i64(mut big_pk, 0i64)
+    push_varint(mut big_pk, 513i32)
+    for _ in 0u64..513u64 {
+        big_pk.push_byte(0u8)
+    }
+    push_varint(mut big_pk, 0i32)
+    assert decode_player_info_update(big_pk.view_of(), 779u32) is .None
+
+    // Semantic encode rejects missing field required by action mask.
+    let bad_msg = PlayerInfoUpdate {
+        actions: PI_UPDATE_LISTED,
+        entries: [
+            PlayerInfoEntry {
+                uuid: pi_test_uuid(0x10u8),
+                profile: .None,
+                chat_session: .None,
+                game_mode: .None,
+                listed: .None,
+                latency: .None,
+                display_name: .None,
+                list_order: .None,
+                show_hat: .None,
+            },
+        ],
+    }
+    assert encode_player_info_update(bad_msg, 779u32, 763u32) is .None
+}
+
+test "player_info_modern_preservation_and_zero_rewrite_fast_path" {
+    let display = pi_test_build_779_display_nbt()
+    let body = pi_test_build_full_779_entry_body(display.view_of())
+
+    // Same version never rewrites.
+    assert !player_info_needs_rewrite(0xFFu8, 779u32, 779u32)
+    let .Some(same) = translate_player_info_update(72i32, body.view_of(), 779u32, 779u32) else {
+        assert false
+        return
+    }
+    assert same.len() == 1u64
+    let expected = wrap_packet(72i32, body.view_of())
+    assert same[0].len() == expected.len()
+    for i in 0u64..expected.len() {
+        assert same[0][i] == expected[i]
+    }
+
+    // 779 -> 775 without DISPLAY_NAME (0xDF) skips decode/rewrite entirely.
+    assert !player_info_needs_rewrite(0xDFu8, 779u32, 775u32)
+    assert !player_info_needs_rewrite(0x09u8, 779u32, 775u32)
+    assert player_info_needs_rewrite(0xFFu8, 779u32, 775u32)
+    assert player_info_needs_rewrite(0x40u8, 779u32, 766u32)
+    assert player_info_needs_rewrite(0x80u8, 779u32, 768u32)
+
+    // 775 -> 779 with full 0xFF preserves modern bytes verbatim.
+    assert !player_info_needs_rewrite(0xFFu8, 775u32, 779u32)
+    let .Some(fwd) = translate_player_info_update(72i32, body.view_of(), 775u32, 779u32) else {
+        assert false
+        return
+    }
+    assert fwd.len() == 1u64
+    assert fwd[0].len() == expected.len()
+    for i in 0u64..expected.len() {
+        assert fwd[0][i] == expected[i]
+    }
+
+    // 779 -> 775 with bare TAG_String display name preserves 0xFF and all fields.
+    let sbody = pi_test_build_full_779_entry_body(pi_test_build_nbt_string("Steve").view_of())
+    let .Some(out775) = translate_player_info_update_body(sbody.view_of(), 779u32, 775u32) else {
+        assert false
+        return
+    }
+    assert out775.len() == sbody.len()
+    for i in 0u64..sbody.len() {
+        assert out775[i] == sbody[i]
+    }
+}
+
+test "player_info_session_dispatcher_routes_rewrites_and_maps_ids" {
+    let .Some(maps) = pi_test_build_dispatcher_mappings() else { assert false; return }
+    let display = pi_test_build_779_display_nbt()
+    let body = pi_test_build_full_779_entry_body(display.view_of())
+    let payload = wrap_packet(pi_test_raw_id(779u32).to_i32(), body.view_of())
+    let dsts: [u32; 7] = [763u32, 764u32, 765u32, 766u32, 767u32, 768u32, 769u32]
+    for di in 0u64..dsts.len() {
+        let dst = dsts[di]
+        let sess = ViaSession.new(dst, 779u32)
+        let out_opt = translate(mut sess, maps, true, 2u8, payload.view_of())
+        let .Some(pkts) = out_opt else {
+            assert false
+            return
+        }
+        assert pkts.len() == 1u64
+        let r = Reader.new(pkts[0].view_of())
+        assert (r.read_varint() ?? -1i32) == pi_test_raw_id(dst).to_i32()
+        let out_body = r.rest()
+        let expected_mask = if dst <= 767u32 {
+            0x3Fu8
+        } else if dst == 768u32 {
+            0x7Fu8
+        } else {
+            0xFFu8
+        }
+        assert out_body[0] == expected_mask
+        if dst <= 766u32 {
+            assert (out_body[0] & 0xC0u8) == 0u8
+        }
+        let .Some(parsed) = decode_player_info_update(out_body, dst) else {
+            assert false
+            return
+        }
+        assert parsed.entries.len() == 1u64
+        let e0 = parsed.entries[0].clone()
+        if dst >= 768u32 {
+            assert e0.list_order is .Some(7i32)
+        } else {
+            assert e0.list_order is .None
+        }
+        if dst >= 769u32 {
+            assert e0.show_hat is .Some(true)
+        } else {
+            assert e0.show_hat is .None
+        }
+        let .Some(.Some(tv)) = e0.display_name else {
+            assert false
+            return
+        }
+        assert comp_get(tv.clone(), "hoverEvent") is .Some(_)
+        assert comp_get(tv.clone(), "hover_event") is .None
+        if dst < 769u32 {
+            assert comp_get(tv.clone(), "shadow_color") is .None
+        } else {
+            assert comp_get(tv.clone(), "shadow_color") is .Some(_)
+        }
+        if dst <= 764u32 {
+            // 763/764 output carries the downgraded display component as JSON.
+            let has_json_brace = false
+            for i in 0u64..out_body.len() {
+                if out_body[i] == 123u8 {
+                    has_json_brace = true
+                }
+            }
+            assert has_json_brace
+        }
+    }
+}
+
+test "player_info_dispatch_preserves_noop_id_and_rejects_malformed" {
+    let .Some(maps) = pi_test_build_dispatcher_mappings() else { assert false; return }
+    let noop_body: [u8; 2] = [0x00u8, 0x00u8]
+    let up_payload = wrap_packet(pi_test_raw_id(775u32).to_i32(), noop_body)
+    let s_up = ViaSession.new(779u32, 775u32)
+    let .Some(up) = translate(mut s_up, maps, true, 2u8, up_payload.view_of()) else {
+        assert false
+        return
+    }
+    assert up.len() == 1u64
+    let ru = Reader.new(up[0].view_of())
+    assert (ru.read_varint() ?? -1i32) == pi_test_raw_id(779u32).to_i32()
+    let noop_out = ru.rest()
+    assert noop_out.len() == 2u64 && noop_out[0] == 0u8 && noop_out[1] == 0u8
+
+    let .Some(direct_noop) = translate_player_info_update(77i32, noop_body, 775u32, 779u32) else {
+        assert false
+        return
+    }
+    assert direct_noop.len() == 1u64
+    let rn = Reader.new(direct_noop[0].view_of())
+    assert (rn.read_varint() ?? -1i32) == 77i32
+    let direct_body = rn.rest()
+    assert direct_body.len() == 2u64 && direct_body[0] == 0u8 && direct_body[1] == 0u8
+    assert translate_player_info_update(77i32, [0x00u8, 0x01u8, 1u8], 775u32, 779u32) is .None
+    assert translate_player_info_update_body([0x00u8, 0x01u8, 1u8], 775u32, 779u32) is .None
+
+    let bad = std.bytes.Bytes.with_capacity(24u64)
+    bad.push_byte(0x08u8)
+    push_varint(mut bad, 1i32)
+    bad.push_bytes(pi_test_uuid(0x10u8).view_of())
+    bad.push_byte(2u8)
+    let bad_payload = wrap_packet(pi_test_raw_id(779u32).to_i32(), bad.view_of())
+    let s_down = ViaSession.new(766u32, 779u32)
+    assert translate(mut s_down, maps, true, 2u8, bad_payload.view_of()) is .None
+}

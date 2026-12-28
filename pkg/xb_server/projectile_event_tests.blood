@@ -1,0 +1,342 @@
+/// Focused regression tests for arrow DamageEvent direct/cause ids,
+/// absent raw source_position, dimension/owner/occlusion shield scoping,
+/// and incoming-velocity shield direction on grazing hits.
+namespace xb_server
+
+priv fn pev_test_raise_shield(mut srv: ServerState, conn_raw: u64, yaw: f32) {
+    if srv.sessions.remove(conn_raw) is .Some(s) {
+        s.yaw = yaw
+        s.pitch = 0.0f32
+        s.vitals.health = 20.0f32
+        s.vitals.absorption = 0.0f32
+        s.hurt_invuln_ticks = 0u8
+        s.last_hurt_raw = 0.0f32
+        s.inventory.slots[xb_menu.SLOT_OFFHAND] = xb_menu.ItemStack.new_tool(xb_menu.FALLBACK_SHIELD, 336u16)
+        s.is_using_item = true
+        s.shield_blocking = true
+        s.shield_cooldown_ticks = 0u16
+        s.use_item_hand = 1
+        s.use_item_slot = xb_menu.SLOT_OFFHAND.to_u8()
+        s.use_item_elapsed = 6
+        srv.sessions.insert(conn_raw, move s)
+    }
+}
+
+priv fn pev_test_drain_damage_event(
+    hub: std.sync.Shared<std.sync.Mutex<xb_net.LoopbackHub>>,
+    conn: xb_net.ConnId,
+    want_eid: i32,
+) -> Option<xb_proto.DamageEvent> {
+    let found: Option<xb_proto.DamageEvent> = .None
+    loop {
+        let .Some(frame) = xb_net.client_recv_frame(hub, conn) else { break }
+        let r = xb_proto.PacketReader.new(frame.view_of())
+        if pe_test_read_varint(mut r) == xb_proto.PLAY_CB_DAMAGE_EVENT {
+            if pe_test_decode_damage_event(mut r) is .Some(ev) && ev.entity_id == want_eid {
+                found = .Some(ev)
+            }
+        }
+    }
+    found
+}
+
+test "arrow player hit sends direct_eid, launcher cause_eid, and empty source_position" {
+    let cfg = ServerConfig.default()
+    let srv = ServerState.minimal(move cfg)
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_plugins.HotLoader.Noop, xb_net.NetTransport.Loopback(hub_lay) } {
+        let shooter = xb_net.client_connect(hub, "127.0.0.1:45101")
+        let victim = xb_net.client_connect(hub, "127.0.0.1:45102")
+        ir_test_attach_player(mut srv, shooter, "PevShooter", 11, -6.5, 64.0, 0.5, .Survival)
+        ir_test_attach_player(mut srv, victim, "PevVictim", 12, 0.5, 64.0, 0.5, .Survival)
+        pe_test_mark_chunk_sent(mut srv, victim.raw, 0, 0)
+        tr_reconcile_all_now(mut srv)
+
+        let (h1, c1, _) = pe_arrow_entity_leg(
+            mut srv, 901, S8_EXTRA_ARROW, 0u8,
+            -0.5, 64.25, 0.5,
+            3.0, 0.0, 0.0,
+            3.0, 0.0, 0.0,
+            6.0f32, 11i32, false, 0u8, 0u8,
+        )
+        assert h1 && c1
+        let ev1 = pev_test_drain_damage_event(hub, victim, 12)
+        if ev1 is .Some(d1) {
+            assert d1.source_cause_id == 11
+            assert d1.source_direct_id == 901
+            assert d1.source_position.is_none()
+        } else {
+            assert false
+        }
+
+        if srv.sessions.remove(victim.raw) is .Some(s) {
+            s.vitals.health = 20.0f32
+            s.hurt_invuln_ticks = 0u8
+            s.last_hurt_raw = 0.0f32
+            srv.sessions.insert(victim.raw, move s)
+        }
+        let (h2, c2, _) = pe_arrow_entity_leg(
+            mut srv, 902, S8_EXTRA_ARROW, 0u8,
+            -0.5, 64.25, 0.5,
+            3.0, 0.0, 0.0,
+            3.0, 0.0, 0.0,
+            6.0f32, -1i32, false, 0u8, 0u8,
+        )
+        assert h2 && c2
+        let ev2 = pev_test_drain_damage_event(hub, victim, 12)
+        if ev2 is .Some(d2) {
+            assert d2.source_cause_id == 902
+            assert d2.source_direct_id == 902
+            assert d2.source_position.is_none()
+        } else {
+            assert false
+        }
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "arrow shield respects dimension, owner, target ordering, and incoming flight vector" {
+    let cfg = ServerConfig.default()
+    let srv = ServerState.minimal(move cfg)
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_plugins.HotLoader.Noop, xb_net.NetTransport.Loopback(hub_lay) } {
+        let obs = xb_net.client_connect(hub, "127.0.0.1:45103")
+        let nether_sh = xb_net.client_connect(hub, "127.0.0.1:45104")
+        let rear_sh = xb_net.client_connect(hub, "127.0.0.1:45105")
+        ir_test_attach_player(mut srv, obs, "PevObs", 21, -1.0, 64.0, 0.5, .Survival)
+        ir_test_attach_player(mut srv, nether_sh, "PevNether", 22, 0.5, 64.0, 0.5, .Survival)
+        ir_test_attach_player(mut srv, rear_sh, "PevRear", 23, 2.5, 64.0, 0.5, .Survival)
+        srv.stage10.player_dims.insert(nether_sh.raw, .Nether)
+        // All three raise shields facing West (-X).
+        pev_test_raise_shield(mut srv, obs.raw, 90.0f32)
+        pev_test_raise_shield(mut srv, nether_sh.raw, 90.0f32)
+        pev_test_raise_shield(mut srv, rear_sh.raw, 90.0f32)
+        pe_test_mark_chunk_sent(mut srv, obs.raw, 0, 0)
+        match summon_mob_raw(mut srv, "minecraft:zombie", 0.5, 64.0, 0.5) {
+            .Ok(zpair) => {
+                let z_eid = zpair.1.cast_signed()
+                tr_reconcile_all_now(mut srv)
+                // Shooter shield at -1.0, Nether shield at 0.5, and rear shield at 2.5 must not intercept.
+                let (h1, c1, _) = pe_arrow_entity_leg(
+                    mut srv, 903, S8_EXTRA_ARROW, 0u8,
+                    -2.0, 64.25, 0.5,
+                    5.0, 0.0, 0.0,
+                    5.0, 0.0, 0.0,
+                    6.0f32, 21i32, false, 0u8, 0u8,
+                )
+                assert h1 && c1
+                let ev_z = pev_test_drain_damage_event(hub, obs, z_eid)
+                if ev_z is .Some(dz) {
+                    assert dz.source_cause_id == 21
+                    assert dz.source_direct_id == 903
+                    assert dz.source_position.is_none()
+                } else {
+                    assert false
+                }
+                if srv.sessions.get_view(nether_sh.raw) is .Some(ns) {
+                    assert ns.vitals.health == 20.0f32
+                    assert ns.inventory.slots[xb_menu.SLOT_OFFHAND].damage == 0u16
+                } else {
+                    assert false
+                }
+                if srv.sessions.get_view(obs.raw) is .Some(os) {
+                    assert os.vitals.health == 20.0f32
+                    assert os.inventory.slots[xb_menu.SLOT_OFFHAND].damage == 0u16
+                } else {
+                    assert false
+                }
+                if srv.sessions.get_view(rear_sh.raw) is .Some(rs) {
+                    assert rs.vitals.health == 20.0f32
+                    assert rs.inventory.slots[xb_menu.SLOT_OFFHAND].damage == 0u16
+                } else {
+                    assert false
+                }
+
+                // Grazing arrow enters north face past x=2.5 (origin x=2.6) moving east (+0.3, +1.2).
+                // Incoming velocity direction (-0.3, -1.2) faces the West-oriented shield and blocks.
+                let (h2, c2, _) = pe_arrow_entity_leg(
+                    mut srv, 904, S8_EXTRA_ARROW, 0u8,
+                    2.6, 64.25, -0.5,
+                    0.3, 0.0, 1.2,
+                    0.3, 0.0, 1.2,
+                    6.0f32, 21i32, false, 0u8, 0u8,
+                )
+                assert !h2 && c2
+                let ev_r = pev_test_drain_damage_event(hub, rear_sh, 23)
+                assert ev_r.is_none()
+                if srv.sessions.get_view(rear_sh.raw) is .Some(rs2) {
+                    assert rs2.vitals.health == 20.0f32
+                    assert rs2.inventory.slots[xb_menu.SLOT_OFFHAND].damage > 0u16
+                } else {
+                    assert false
+                }
+            },
+            .Err(_) => assert false,
+        }
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+priv fn pev_graze(
+    mut srv: ServerState, snapshot: PdHitboxSnapshot, kind: xb_combat.ProjectileKind,
+    age: u32, x: f64, y: f64, dim: u8,
+) -> xb_combat.ProjectileHit {
+    let proj = xb_combat.spawn_projectile(kind, 0, x, y, 0.5, 0.0f32, 0.0f32, 4.0, 0u8, 0u8, false, 0u8)
+    // Keep this margin test horizontal even for pre-motion gravity.
+    if kind == .EnderPearl { proj.vy = kind.gravity() }
+    proj.age_ticks = age
+    pd_step_projectile_in_world(mut srv, mut proj, snapshot, dim)
+}
+
+test "projectile grazes widen on tick three and cap on tick eight without crossing blocks or worlds" {
+    let srv = ServerState.minimal(ServerConfig.default())
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let victim = xb_net.client_connect(hub, "127.0.0.1:45104")
+    ir_test_attach_player(mut srv, victim, "Runner", 21, 0.5, 64.0, 3.5, .Survival)
+    let snapshot = pd_snapshot_world_hitboxes(srv)
+    // Each segment uses the same bare snapshot. X offsets from the side
+    // are 0.04, 0.26 and 0.31; the pearl clears the head by 0.057.
+    assert pev_graze(mut srv, snapshot, .Arrow, 1u32, 0.84, 65.0, 0u8).kind == .None
+    assert pev_graze(mut srv, snapshot, .Arrow, 2u32, 0.84, 65.0, 0u8).entity_id == 21
+    assert pev_graze(mut srv, snapshot, .EnderPearl, 2u32, 0.5, 65.857, 0u8).kind == .None
+    assert pev_graze(mut srv, snapshot, .EnderPearl, 3u32, 0.5, 65.857, 0u8).entity_id == 21
+    assert pev_graze(mut srv, snapshot, .Trident, 6u32, 1.06, 65.0, 0u8).kind == .None
+    assert pev_graze(mut srv, snapshot, .Trident, 7u32, 1.06, 65.0, 0u8).entity_id == 21
+    assert pev_graze(mut srv, snapshot, .Snowball, 40u32, 1.11, 65.0, 0u8).kind == .None
+    assert pev_graze(mut srv, snapshot, .SplashPotion, 40u32, 1.06, 65.0, 1u8).kind == .None
+    srv.world.insert_chunk(xb_world_core.ChunkColumn.empty(xb_math.ChunkPos.new(0, 0), -64, 24u64, 0u32))
+    let _ = srv.world.set_block(xb_math.BlockPos.new(0, 65, 1), DEFAULT_STONE_STATE_ID)
+    assert pev_graze(mut srv, snapshot, .Arrow, 8u32, 0.84, 65.25, 0u8).kind == .Block
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "live arrow age admits a grazing player only on an unobstructed segment" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        let victim = xb_net.client_connect(hub, "127.0.0.1:45105")
+        ir_test_attach_player(mut srv, victim, "Runner", 21, 0.5, 64.0, 3.5, .Survival)
+        let fresh = ir_test_extra(43, S8_EXTRA_ARROW, 0u8, 0.94, 65.0, 0.5, 1)
+        fresh.vz = 4.0
+        let aged = fresh
+        aged.age = 7u32
+        let blocked = aged
+        let (miss, _) = s8_tick_arrow_like(mut srv, mut fresh)
+        assert miss.alive && !miss.in_ground
+        srv.world.insert_chunk(xb_world_core.ChunkColumn.empty(xb_math.ChunkPos.new(0, 0), -64, 24u64, 0u32))
+        let wall = xb_math.BlockPos.new(0, 65, 1)
+        let _ = srv.world.set_block(wall, DEFAULT_STONE_STATE_ID)
+        let (stuck, _) = s8_tick_arrow_like(mut srv, mut blocked)
+        assert stuck.in_ground
+        assert tr_player_hp(srv, victim.raw) == 20.0f32
+        let _ = srv.world.set_block(wall, 0u32)
+        let (hit, _) = s8_tick_arrow_like(mut srv, mut aged)
+        assert !hit.alive
+        assert tr_player_hp(srv, victim.raw) < 20.0f32
+        if pev_test_drain_damage_event(hub, victim, 21) is .Some(ev) {
+            assert ev.source_direct_id == 43
+            assert ev.source_type == damage_type_wire_id(srv, .Arrow)
+        } else { assert false }
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "virtual targets take grazing tridents and intercept aged thrown items but not fresh misses" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), HotLoader.VirtualPlayerMock } {
+        let (ok, srv) = wet_setup_server()
+        assert ok
+        assert srv.hot_plugins.load_plugin("vp1", "sim://vp1.so", srv.tick, srv.play_conns.len()) is .Ok(_)
+        virtual_apply(mut srv, "vp1", .Spawn {
+            key: "runner", name: "Runner", world: "world",
+            x: 0.5, y: 64.0, z: 3.5, yaw: 0.0f32, pitch: 0.0f32, health: 20.0f32, listed: false,
+        })
+        if vp_entity_id_for(srv, "vp1", "runner") is .Some(eid) {
+            let snapshot = pd_snapshot_world_hitboxes(srv)
+            assert pev_graze(mut srv, snapshot, .EnderPearl, 1u32, 0.5, 65.857, 0u8).kind == .None
+            assert pev_graze(mut srv, snapshot, .EnderPearl, 12u32, 0.5, 65.857, 0u8).entity_id == eid
+            let fresh = ir_test_extra(51, S8_EXTRA_SNOWBALL, 0u8, 1.05, 65.0, 0.5, 1)
+            fresh.vz = 4.0
+            let aged = fresh
+            aged.age = 8u32
+            assert s8_tick_throwable_like(mut srv, mut fresh).alive
+            let impact = s8_tick_throwable_like(mut srv, mut aged)
+            assert !impact.alive && pe_test_near(impact.z, 2.9)
+            let shot = xb_combat.spawn_projectile(.Trident, 0, 1.05, 65.0, 0.5, 0.0f32, 0.0f32, 4.0, 0u8, 0u8, false, 0u8)
+            shot.age_ticks = 8u32
+            srv.projectiles.push(move shot)
+            step_projectiles_tick(mut srv)
+            if srv.virtual_players.entries.get_view(eid) is .Some(vp) {
+                assert vp.health == 12.0f32
+            } else { assert false }
+        } else { assert false }
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "step_projectiles_tick filters cross-world hitboxes and keeps firing-world launch dim" {
+    let cfg = ServerConfig.default()
+    let srv = ServerState.minimal(move cfg)
+    srv.stage7.gamerules.do_mob_spawning = false
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_plugins.HotLoader.Noop, xb_net.NetTransport.Loopback(hub_lay) } {
+        let alice = join_offline_player(mut srv, hub, "Alice")
+        let bob = join_offline_player(mut srv, hub, "Bob")
+        let carol = join_offline_player(mut srv, hub, "Carol")
+        pwr_move_native_dim(mut srv, carol.raw, .Nether)
+        pwr_prepare_player(mut srv, alice.raw, 0.5, 64.0, 0.5, 20.0f32)
+        pwr_prepare_player(mut srv, bob.raw, 0.5, 64.0, 2.5, 20.0f32)
+        pwr_prepare_player(mut srv, carol.raw, 0.5, 64.0, 1.5, 20.0f32)
+        pe_test_mark_chunk_sent(mut srv, alice.raw, 0, 0)
+        pe_test_mark_chunk_sent(mut srv, bob.raw, 0, 0)
+        pe_test_mark_chunk_sent(mut srv, carol.raw, 0, 0)
+        let z_eid = match summon_mob_raw(mut srv, "minecraft:zombie", 0.5, 64.0, 1.5) {
+            .Ok(zpair) => {
+                let ze = zpair.1.cast_signed()
+                srv.stage8.entity_dims.insert(ze, 1u8)
+                ze
+            },
+            .Err(_) => -1i32,
+        }
+        assert z_eid > 0i32
+        tr_reconcile_all_now(mut srv)
+
+        let alice_eid = pwr_eid_of(srv, alice.raw)
+        let arrow = xb_combat.spawn_projectile(.Arrow, alice_eid, 0.5, 64.25, 1.8, 0.0f32, 0.0f32, 1.5, 0u8, 0u8, false, 0u8)
+        arrow.vx = 0.0
+        arrow.vy = 0.0
+        arrow.vz = 1.5
+        srv.projectiles.push(move arrow)
+        step_projectiles_tick(mut srv)
+        assert pwr_health_of(srv, bob.raw) < 20.0f32
+        assert pwr_health_of(srv, carol.raw) == 20.0f32
+
+        pwr_move_native_dim(mut srv, alice.raw, .Nether)
+        pwr_move_native_dim(mut srv, bob.raw, .Nether)
+        pwr_move_native_dim(mut srv, carol.raw, .Overworld)
+        let _ = srv.stage8.entity_dims.remove(z_eid)
+        pwr_prepare_player(mut srv, alice.raw, 0.5, 64.0, 0.5, 20.0f32)
+        pwr_prepare_player(mut srv, bob.raw, 0.5, 64.0, 2.5, 20.0f32)
+        pwr_prepare_player(mut srv, carol.raw, 0.5, 64.0, 1.5, 20.0f32)
+        let fired = xb_combat.spawn_projectile(.Arrow, alice_eid, 0.5, 64.25, 1.8, 0.0f32, 0.0f32, 1.5, 0u8, 0u8, false, 0u8)
+        fired.vx = 0.0
+        fired.vy = 0.0
+        fired.vz = 1.5
+        launch_projectile_wire(mut srv, move fired, DEFAULT_ARROW_ENTITY_TYPE_ID)
+        pwr_move_native_dim(mut srv, alice.raw, .Overworld)
+        step_projectiles_tick(mut srv)
+        assert pwr_health_of(srv, bob.raw) < 20.0f32
+        assert pwr_health_of(srv, carol.raw) == 20.0f32
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}

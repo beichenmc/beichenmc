@@ -1,0 +1,369 @@
+/// Contract tests for the pure dragon flight integrator `dragon_steer`.
+namespace xb_mobs
+
+priv fn spawn_dragon_row(
+    mut mobs: MobWorld,
+    x: f64,
+    y: f64,
+    z: f64,
+    vx: f64,
+    vy: f64,
+    vz: f64,
+    yaw: f32,
+) -> u64 {
+    let eid = mobs.spawn_mob(.EnderDragon, x, y, z)
+    let row = mobs.row_of(eid) ?? 0u64
+    let v = mobs.hot.view_of_mut()
+    v.vx[row] = vx
+    v.vy[row] = vy
+    v.vz[row] = vz
+    v.yaw[row] = yaw
+    v.on_ground[row] = true
+    row
+}
+
+test "dragon steer straight flight accelerates drags and reports actual movement deltas" {
+    let mobs = MobWorld.new()
+    let pig = mobs.spawn_mob(.Pig, 3.0, 64.0, 3.0)
+    let pig_row = mobs.row_of(pig) ?? 0u64
+    let row = spawn_dragon_row(mut mobs, 0.0, 66.0, 0.0, 0.0, 0.0, 0.0, 0.0f32)
+    let state = DragonState.new()
+    state.has_target = true
+    state.tx = 0.0
+    state.ty = 66.0
+    state.tz = -10.0
+
+    let yaw_a = dragon_steer(mut mobs, row, state, 0u8)
+    assert std.f32.abs(yaw_a) < 1.0e-3f32
+    {
+        let v = mobs.hot.view_of()
+        assert std.f64.abs(v.x[row]) < 1.0e-6
+        assert std.f64.abs(v.y[row] - 66.0) < 1.0e-9
+        assert std.f64.abs(v.z[row] + 0.06) < 1.0e-5
+        assert std.f64.abs(v.vx[row]) < 1.0e-6
+        assert std.f64.abs(v.vz[row] + 0.057) < 1.0e-5
+        assert std.f64.abs(v.last_dx[row]) < 1.0e-6
+        assert std.f64.abs(v.last_dy[row]) < 1.0e-9
+        assert std.f64.abs(v.last_dz[row] + 0.06) < 1.0e-5
+        assert std.f32.abs(v.yaw[row]) < 1.0e-3f32
+        assert !v.on_ground[row]
+        // A different entity in the same SoA table is untouched.
+        assert std.f64.abs(v.x[pig_row] - 3.0) < 1.0e-9
+        assert std.f64.abs(v.y[pig_row] - 64.0) < 1.0e-9
+        assert std.f64.abs(v.z[pig_row] - 3.0) < 1.0e-9
+        assert std.f64.abs(v.vx[pig_row]) < 1.0e-9
+        assert std.f64.abs(v.last_dz[pig_row]) < 1.0e-9
+    }
+
+    // Second tick: momentum adds to input and the drag factor applies again.
+    let _ = dragon_steer(mut mobs, row, state, 0u8)
+    {
+        let v = mobs.hot.view_of()
+        assert std.f64.abs(v.z[row] + 0.177) < 1.0e-3
+        assert std.f64.abs(v.last_dz[row] + 0.117) < 1.0e-4
+        assert std.f64.abs(v.vz[row] + 0.11115) < 1.0e-4
+    }
+}
+
+test "dragon steer drag scales with facing alignment and keeps residual momentum" {
+    let mobs = MobWorld.new()
+    let row = spawn_dragon_row(mut mobs, 0.0, 66.0, 0.0, 0.0, 0.0, 1.0, 0.0f32)
+    let state = DragonState.new()
+    state.has_target = true
+    state.tx = 0.0
+    state.ty = 66.0
+    state.tz = -10.0
+
+    let yaw_a = dragon_steer(mut mobs, row, state, 0u8)
+    assert std.f32.abs(yaw_a) < 1.0e-2f32
+    let v = mobs.hot.view_of()
+    assert std.f64.abs(v.z[row] - 0.94) < 1.0e-5
+    assert std.f64.abs(v.last_dz[row] - 0.94) < 1.0e-5
+    assert std.f64.abs(v.vz[row] - 0.752) < 1.0e-5
+    assert std.f64.abs(v.vz[row] / v.last_dz[row] - 0.8) < 1.0e-5
+}
+
+test "dragon steer turns toward signed targets and clamps yaw acceleration" {
+    // Target to +X turns positive.
+    let mobs = MobWorld.new()
+    let row = spawn_dragon_row(mut mobs, 0.0, 66.0, 0.0, 0.0, 0.0, 0.0, 0.0f32)
+    let state = DragonState.new()
+    state.has_target = true
+    state.tx = 10.0
+    state.ty = 66.0
+    state.tz = 0.0
+    let yaw_a = dragon_steer(mut mobs, row, state, 0u8)
+    assert std.f32.abs(yaw_a - 35.0f32) < 0.05f32
+    {
+        let v = mobs.hot.view_of()
+        assert std.f32.abs(v.yaw[row] - 3.5f32) < 0.02f32
+        assert v.last_dx[row] > 0.0
+        assert v.last_dz[row] < -0.05
+        assert v.vx[row] > 0.0
+        assert v.vz[row] < -0.04
+        assert v.vz[row] / v.last_dz[row] > 0.94
+        assert v.vz[row] / v.last_dz[row] < 0.96
+    }
+
+    // Target to -X turns negative.
+    let mobs2 = MobWorld.new()
+    let row2 = spawn_dragon_row(mut mobs2, 0.0, 66.0, 0.0, 0.0, 0.0, 0.0, 0.0f32)
+    let state2 = DragonState.new()
+    state2.has_target = true
+    state2.tx = -10.0
+    state2.ty = 66.0
+    state2.tz = 0.0
+    let yaw_a2 = dragon_steer(mut mobs2, row2, state2, 0u8)
+    assert std.f32.abs(yaw_a2 + 35.0f32) < 0.05f32
+    {
+        let v2 = mobs2.hot.view_of()
+        assert std.f32.abs(v2.yaw[row2] + 3.5f32) < 0.02f32
+        assert v2.last_dx[row2] < 0.0
+        assert v2.last_dz[row2] < -0.05
+        assert v2.vx[row2] < 0.0
+    }
+
+    // Target directly behind wraps 180 degrees into the negative clamp.
+    let mobs3 = MobWorld.new()
+    let row3 = spawn_dragon_row(mut mobs3, 0.0, 66.0, 0.0, 0.0, 0.0, 0.0, 0.0f32)
+    let state3 = DragonState.new()
+    state3.has_target = true
+    state3.tx = 0.0
+    state3.ty = 66.0
+    state3.tz = 10.0
+    let yaw_a3 = dragon_steer(mut mobs3, row3, state3, 0u8)
+    assert std.f32.abs(yaw_a3 + 35.0f32) < 0.05f32
+    let v3 = mobs3.hot.view_of()
+    assert std.f32.abs(v3.yaw[row3] + 3.5f32) < 0.02f32
+}
+
+test "dragon steer decays yaw acceleration and applies landing and capped turn denominators" {
+    // Landing (phase 3) turn speed at rest is 1.0; initial yaw_accel decays by 0.8.
+    let mobs = MobWorld.new()
+    let row = spawn_dragon_row(mut mobs, 0.0, 66.0, 0.0, 0.0, 0.0, 0.0, 0.0f32)
+    let landing = DragonState.new()
+    landing.has_target = true
+    landing.tx = 10.0
+    landing.ty = 66.0
+    landing.tz = 0.0
+    landing.yaw_accel = 10.0f32
+    let yaw_a = dragon_steer(mut mobs, row, landing, 3u8)
+    assert std.f32.abs(yaw_a - 58.0f32) < 0.1f32
+    {
+        let v = mobs.hot.view_of()
+        assert std.f32.abs(v.yaw[row] - 5.8f32) < 0.02f32
+    }
+
+    // Non-landing turn speed at rest is 0.7.
+    let mobs2 = MobWorld.new()
+    let row2 = spawn_dragon_row(mut mobs2, 0.0, 66.0, 0.0, 0.0, 0.0, 0.0, 0.0f32)
+    let holding = DragonState.new()
+    holding.has_target = true
+    holding.tx = 10.0
+    holding.ty = 66.0
+    holding.tz = 0.0
+    holding.yaw_accel = 10.0f32
+    let yaw_a2 = dragon_steer(mut mobs2, row2, holding, 0u8)
+    assert std.f32.abs(yaw_a2 - 43.0f32) < 0.1f32
+    {
+        let v2 = mobs2.hot.view_of()
+        assert std.f32.abs(v2.yaw[row2] - 4.3f32) < 0.02f32
+    }
+
+    // High horizontal speed clamps the turn denominator at 40.
+    let mobs3 = MobWorld.new()
+    let row3 = spawn_dragon_row(mut mobs3, 0.0, 66.0, 0.0, 50.0, 0.0, 0.0, 0.0f32)
+    let landing_fast = DragonState.new()
+    landing_fast.has_target = true
+    landing_fast.tx = 0.0
+    landing_fast.ty = 66.0
+    landing_fast.tz = 10.0
+    let yaw_a3 = dragon_steer(mut mobs3, row3, landing_fast, 3u8)
+    assert std.f32.abs(yaw_a3 + 39.215686f32) < 0.1f32
+
+    let mobs4 = MobWorld.new()
+    let row4 = spawn_dragon_row(mut mobs4, 0.0, 66.0, 0.0, 50.0, 0.0, 0.0, 0.0f32)
+    let holding_fast = DragonState.new()
+    holding_fast.has_target = true
+    holding_fast.tx = 0.0
+    holding_fast.ty = 66.0
+    holding_fast.tz = 10.0
+    let yaw_a4 = dragon_steer(mut mobs4, row4, holding_fast, 0u8)
+    assert std.f32.abs(yaw_a4 + 0.017156863f32) < 1.0e-4f32
+}
+
+test "dragon steer applies differing phase vertical speed ceilings" {
+    let phases = [2u8, 3u8, 4u8, 8u8, 9u8, 99u8]
+    let expected_dy = [0.006f64, 0.015, 0.006, 0.03, 0.03, 0.006]
+    let expected_vy = [0.00546f64, 0.01365, 0.00546, 0.0273, 0.0273, 0.00546]
+    for idx in 0..phases.len() {
+        let mobs = MobWorld.new()
+        let row = spawn_dragon_row(mut mobs, 0.0, 66.0, 0.0, 0.0, 0.0, 0.0, 0.0f32)
+        let state = DragonState.new()
+        state.has_target = true
+        state.tx = 10.0
+        // A 4:1 slope exceeds every ceiling, including charging and dying.
+        state.ty = 106.0
+        state.tz = 0.0
+        let _ = dragon_steer(mut mobs, row, state, phases[idx])
+        let v = mobs.hot.view_of()
+        assert std.f64.abs(v.last_dy[row] - expected_dy[idx]) < 1.0e-5
+        assert std.f64.abs(v.vy[row] - expected_vy[idx]) < 1.0e-5
+    }
+}
+
+test "dragon steer takeoff and approach over the same column use unclamped vertical error" {
+    // Takeoff from the fountain position toward a point directly above.
+    let mobs = MobWorld.new()
+    let row = spawn_dragon_row(mut mobs, 0.0, 66.0, 0.0, 0.0, 0.0, 0.0, 0.0f32)
+    let takeoff = DragonState.new()
+    takeoff.has_target = true
+    takeoff.tx = 0.0
+    takeoff.ty = 86.0
+    takeoff.tz = 0.0
+    let yaw_a = dragon_steer(mut mobs, row, takeoff, 4u8)
+    assert std.f32.abs(yaw_a) < 1.0e-3f32
+    {
+        let v = mobs.hot.view_of()
+        assert std.f64.abs(v.y[row] - 66.2) < 1.0e-5
+        assert std.f64.abs(v.last_dy[row] - 0.2) < 1.0e-6
+        assert std.f64.abs(v.vy[row] - 0.182) < 1.0e-6
+        assert std.f64.is_finite(v.x[row])
+        assert std.f64.is_finite(v.z[row])
+        assert std.f64.is_finite(v.vx[row])
+        assert std.f64.is_finite(v.vz[row])
+    }
+
+    // Approach toward a point directly below descends with the same rule.
+    let mobs2 = MobWorld.new()
+    let row2 = spawn_dragon_row(mut mobs2, 0.0, 66.0, 0.0, 0.0, 0.0, 0.0, 0.0f32)
+    let approach = DragonState.new()
+    approach.has_target = true
+    approach.tx = 0.0
+    approach.ty = 50.0
+    approach.tz = 0.0
+    let _ = dragon_steer(mut mobs2, row2, approach, 2u8)
+    let v2 = mobs2.hot.view_of()
+    assert std.f64.abs(v2.y[row2] - 65.84) < 1.0e-5
+    assert std.f64.abs(v2.last_dy[row2] + 0.16) < 1.0e-6
+    assert std.f64.abs(v2.vy[row2] + 0.1456) < 1.0e-6
+}
+
+test "dragon steer wall damping scales movement without changing stored velocity" {
+    let mobs = MobWorld.new()
+    let row = spawn_dragon_row(mut mobs, 0.0, 66.0, 0.0, 0.0, 0.0, 0.0, 0.0f32)
+    let state = DragonState.new()
+    state.has_target = true
+    state.tx = 0.0
+    state.ty = 66.0
+    state.tz = -10.0
+    state.in_wall = true
+    let yaw_a = dragon_steer(mut mobs, row, state, 0u8)
+    assert std.f32.abs(yaw_a) < 1.0e-3f32
+    let v = mobs.hot.view_of()
+    assert std.f64.abs(v.z[row] + 0.048) < 1.0e-5
+    assert std.f64.abs(v.last_dz[row] + 0.048) < 1.0e-5
+    assert std.f64.abs(v.vz[row] + 0.057) < 1.0e-5
+}
+
+test "dragon steer holds sitting and targetless dragons with zero deltas" {
+    let sit_phases = [5u8, 6u8, 7u8, 10u8]
+    for idx in 0..sit_phases.len() {
+        let mobs = MobWorld.new()
+        let row = spawn_dragon_row(
+            mut mobs, 10.5, 66.0, 5.5, 1.5, -2.0, 3.0, 45.0f32,
+        )
+        let state = DragonState.new()
+        state.has_target = true
+        state.tx = 0.0
+        state.ty = 66.0
+        state.tz = -10.0
+        state.in_wall = true
+        state.yaw_accel = 7.25f32
+        let yaw_a = dragon_steer(mut mobs, row, state, sit_phases[idx])
+        assert std.f32.abs(yaw_a - 7.25f32) < 1.0e-6f32
+        let v = mobs.hot.view_of()
+        assert std.f64.abs(v.x[row] - 10.5) < 1.0e-9
+        assert std.f64.abs(v.y[row] - 66.0) < 1.0e-9
+        assert std.f64.abs(v.z[row] - 5.5) < 1.0e-9
+        assert v.vx[row] == 0.0
+        assert v.vy[row] == 0.0
+        assert v.vz[row] == 0.0
+        assert v.last_dx[row] == 0.0
+        assert v.last_dy[row] == 0.0
+        assert v.last_dz[row] == 0.0
+        assert std.f32.abs(v.yaw[row] - 45.0f32) < 1.0e-9f32
+        assert !v.on_ground[row]
+    }
+
+    // A non-sitting dragon without a target keeps its motion but reports no movement.
+    let mobs2 = MobWorld.new()
+    let row2 = spawn_dragon_row(
+        mut mobs2, 10.5, 66.0, 5.5, 1.0, 2.0, 3.0, 30.0f32,
+    )
+    let idle = DragonState.new()
+    idle.yaw_accel = 7.25f32
+    let yaw_a2 = dragon_steer(mut mobs2, row2, idle, 0u8)
+    assert std.f32.abs(yaw_a2 - 7.25f32) < 1.0e-6f32
+    let v2 = mobs2.hot.view_of()
+    assert std.f64.abs(v2.x[row2] - 10.5) < 1.0e-9
+    assert std.f64.abs(v2.y[row2] - 66.0) < 1.0e-9
+    assert std.f64.abs(v2.z[row2] - 5.5) < 1.0e-9
+    assert std.f64.abs(v2.vx[row2] - 1.0) < 1.0e-9
+    assert std.f64.abs(v2.vy[row2] - 2.0) < 1.0e-9
+    assert std.f64.abs(v2.vz[row2] - 3.0) < 1.0e-9
+    assert v2.last_dx[row2] == 0.0
+    assert v2.last_dy[row2] == 0.0
+    assert v2.last_dz[row2] == 0.0
+    assert std.f32.abs(v2.yaw[row2] - 30.0f32) < 1.0e-9f32
+    assert !v2.on_ground[row2]
+}
+
+test "dragon steer stays finite at zero velocity and zero horizontal target offset" {
+    // Target coincides with the dragon and velocity is zero.
+    let mobs = MobWorld.new()
+    let row = spawn_dragon_row(mut mobs, 5.0, 66.0, 5.0, 0.0, 0.0, 0.0, 37.0f32)
+    let same_point = DragonState.new()
+    same_point.has_target = true
+    same_point.tx = 5.0
+    same_point.ty = 66.0
+    same_point.tz = 5.0
+    let yaw_a = dragon_steer(mut mobs, row, same_point, 0u8)
+    assert std.f32.is_finite(yaw_a)
+    assert std.f32.abs(yaw_a) < 1.0e-6f32
+    {
+        let v = mobs.hot.view_of()
+        assert std.f64.is_finite(v.x[row])
+        assert std.f64.is_finite(v.y[row])
+        assert std.f64.is_finite(v.z[row])
+        assert std.f64.is_finite(v.vx[row])
+        assert std.f64.is_finite(v.vy[row])
+        assert std.f64.is_finite(v.vz[row])
+        assert std.f64.is_finite(v.last_dx[row])
+        assert std.f64.is_finite(v.last_dy[row])
+        assert std.f64.is_finite(v.last_dz[row])
+        assert std.f32.is_finite(v.yaw[row])
+    }
+
+    // Same XZ as the target but above it: vertical acceleration is unclamped.
+    let mobs2 = MobWorld.new()
+    let row2 = spawn_dragon_row(mut mobs2, 5.0, 66.0, 5.0, 0.0, 0.0, 0.0, 0.0f32)
+    let above = DragonState.new()
+    above.has_target = true
+    above.tx = 5.0
+    above.ty = 80.0
+    above.tz = 5.0
+    let yaw_a2 = dragon_steer(mut mobs2, row2, above, 4u8)
+    assert std.f32.is_finite(yaw_a2)
+    let v2 = mobs2.hot.view_of()
+    assert std.f64.is_finite(v2.x[row2])
+    assert std.f64.is_finite(v2.y[row2])
+    assert std.f64.is_finite(v2.z[row2])
+    assert std.f64.is_finite(v2.vx[row2])
+    assert std.f64.is_finite(v2.vy[row2])
+    assert std.f64.is_finite(v2.vz[row2])
+    assert std.f64.abs(v2.y[row2] - 66.14) < 1.0e-5
+    assert std.f64.abs(v2.last_dy[row2] - 0.14) < 1.0e-6
+    assert std.f64.abs(v2.vy[row2] - 0.1274) < 1.0e-6
+    assert std.f32.is_finite(v2.yaw[row2])
+}

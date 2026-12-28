@@ -8,6 +8,8 @@ namespace xb_worldgen
 /// Reusable zero-allocation scratch buffers shared across chunks on a worker thread.
 pub struct NoiseChunkScratch {
     pub cell_corners: Vec<f32>,
+    pub density_cell: Vec<f32>,
+    pub vein_cell: Vec<f32>,
     pub noodle_corners: Vec<f32>,
     pub noodle_valid: Vec<bool>,
     pub vein_corners: Vec<f32>,
@@ -52,6 +54,8 @@ pub fn NoiseChunkScratch.new(
     }
     NoiseChunkScratch {
         cell_corners: corners,
+        density_cell: [],
+        vein_cell: [],
         noodle_corners: n_corners,
         noodle_valid: n_valid,
         vein_corners: v_corners,
@@ -150,11 +154,54 @@ pub struct OreVeinBlocks {
 pub fn OreVeinBlocks.from_worldgen(blocks: WorldgenBlocks) -> OreVeinBlocks {
     OreVeinBlocks {
         copper_ore: blocks.copper_ore,
-        raw_copper_block: blocks.copper_ore,
-        granite: blocks.stone,
-        iron_ore: blocks.iron_ore,
-        raw_iron_block: blocks.iron_ore,
-        tuff: blocks.deepslate,
+        raw_copper_block: blocks.raw_copper_block,
+        granite: blocks.granite,
+        iron_ore: blocks.deepslate_iron_ore,
+        raw_iron_block: blocks.raw_iron_block,
+        tuff: blocks.tuff,
+    }
+}
+
+@inline(always)
+priv fn da_vein_in_y_band(is_copper: bool, by: i32) -> bool {
+    if is_copper {
+        by >= 0 && by < 50
+    } else {
+        by >= -60 && by < -8
+    }
+}
+
+@inline(always)
+priv fn da_vein_toggle_score(is_copper: bool, toggle: f32, by: i32) -> f32 {
+    let dist_from_edge = if is_copper {
+        let a = 50 - by
+        let b = by
+        if a < b { a } else { b }
+    } else {
+        let a = -8 - by
+        let b = by - (-60)
+        if a < b { a } else { b }
+    }
+    let edge_roundoff = xb_math.clamp_f32(dist_from_edge.to_f32(), 0.0f32, 20.0f32) * 0.01f32
+    let signed_toggle = if is_copper { toggle } else { -toggle }
+    (signed_toggle - 0.4f32) + (edge_roundoff - 0.2f32)
+}
+
+@inline(always)
+priv fn da_vein_select_block(
+    is_copper: bool,
+    is_ore: bool,
+    is_raw: bool,
+    vein_blocks: OreVeinBlocks,
+) -> u32 {
+    if is_ore {
+        if is_copper {
+            if is_raw { vein_blocks.raw_copper_block } else { vein_blocks.copper_ore }
+        } else {
+            if is_raw { vein_blocks.raw_iron_block } else { vein_blocks.iron_ore }
+        }
+    } else {
+        if is_copper { vein_blocks.granite } else { vein_blocks.tuff }
     }
 }
 
@@ -171,30 +218,10 @@ pub fn ore_veinifier_block(
     }
     let toggle = rs.eval_ore_vein_field("vein_toggle", bx, by, bz)
     let is_copper = toggle > 0.0f32
-    if is_copper {
-        if by < 0 || by > 50 { return .None }
-    } else {
-        if by < -60 || by > -8 { return .None }
-    }
-    let abs_toggle = std.f32.abs(toggle)
-    let dist_from_edge = if is_copper {
-        let a = 50 - by
-        let b = by - 0
-        if a < b { a } else { b }
-    } else {
-        let a = -8 - by
-        let b = by - (-60)
-        if a < b { a } else { b }
-    }
-    if dist_from_edge < 0 {
+    if !da_vein_in_y_band(is_copper, by) {
         return .None
     }
-    let edge_roundoff = xb_math.clamp_f32(dist_from_edge.to_f32(), 0.0f32, 20.0f32) * 0.01f32
-    if abs_toggle - 0.4f32 + (edge_roundoff - 0.2f32) < 0.0f32 {
-        return .None
-    }
-    let rng = rs.ore_random.at(bx, by, bz)
-    if rng.next_float() > 0.7f32 {
+    if !(da_vein_toggle_score(is_copper, toggle, by) >= 0.0f32) {
         return .None
     }
     let density = if is_copper {
@@ -202,21 +229,22 @@ pub fn ore_veinifier_block(
     } else {
         rs.eval_ore_vein_field("vein_iron_density", bx, by, bz)
     }
-    if density <= 0.0f32 {
+    if !(density > 0.0f32) {
+        return .None
+    }
+    let rng = rs.ore_random.at(bx, by, bz)
+    if rng.next_float() > density {
         return .None
     }
     let richness = rs.eval_ore_vein_field("vein_richness", bx, by, bz)
-    let gap = rs.eval_ore_vein_field("vein_gap", bx, by, bz)
-    if richness > rng.next_float() && gap > -0.3f32 {
-        let raw_chance = rng.next_float() < 0.02f32
-        if is_copper {
-            if raw_chance { .Some(vein_blocks.raw_copper_block) } else { .Some(vein_blocks.copper_ore) }
-        } else {
-            if raw_chance { .Some(vein_blocks.raw_iron_block) } else { .Some(vein_blocks.iron_ore) }
+    if rng.next_float() < richness {
+        let gap = rs.eval_ore_vein_field("vein_gap", bx, by, bz)
+        if gap < 0.0f32 {
+            let is_raw = rng.next_float() < 0.02f32
+            return .Some(da_vein_select_block(is_copper, true, is_raw, vein_blocks))
         }
-    } else {
-        if is_copper { .Some(vein_blocks.granite) } else { .Some(vein_blocks.tuff) }
     }
+    .Some(da_vein_select_block(is_copper, false, false, vein_blocks))
 }
 
 /// Chunk-scoped Vanilla MC 26.4.1 `NoiseChunk264` state (`cell_width=4, cell_height=8`).
@@ -265,19 +293,23 @@ pub fn NoiseChunk264.flat_cache_prelim(
     bx: i32,
     bz: i32,
 ) -> i32 {
-    let ix = ((bx - nc.min_bx) / nc.cell_width).to_u64()
-    let iz = ((bz - nc.min_bz) / nc.cell_width).to_u64()
-    if ix < 5 && iz < 5 {
-        let slot = ix * 5 + iz
-        if sc.prelim_valid[slot] {
-            return sc.prelim_cache[slot]
+    let dx = bx - nc.min_bx
+    let dz = bz - nc.min_bz
+    if dx >= 0 && dz >= 0 && (dx % nc.cell_width) == 0 && (dz % nc.cell_width) == 0 {
+        let ix = (dx / nc.cell_width).to_u64()
+        let iz = (dz / nc.cell_width).to_u64()
+        if ix < 5 && iz < 5 {
+            let slot = ix * 5 + iz
+            if sc.prelim_valid[slot] {
+                return sc.prelim_cache[slot]
+            }
+            let wx = nc.min_bx + ix.to_i32() * nc.cell_width
+            let wz = nc.min_bz + iz.to_i32() * nc.cell_width
+            let v = rs.preliminary_surface_level(wx, wz)
+            sc.prelim_cache[slot] = v
+            sc.prelim_valid[slot] = true
+            return v
         }
-        let wx = nc.min_bx + ix.to_i32() * nc.cell_width
-        let wz = nc.min_bz + iz.to_i32() * nc.cell_width
-        let v = rs.preliminary_surface_level(wx, wz)
-        sc.prelim_cache[slot] = v
-        sc.prelim_valid[slot] = true
-        return v
     }
     rs.preliminary_surface_level(bx, bz)
 }
@@ -401,9 +433,11 @@ pub fn NoiseChunk264.interpolated_density(
     let cx = lx / cw
     let cy = ly / ch
     let cz = lz / cw
-    let rx = (lx % cw).to_f32() / cw.to_f32()
-    let ry = (ly % ch).to_f32() / ch.to_f32()
-    let rz = (lz % cw).to_f32() / cw.to_f32()
+    let in_x = lx % cw
+    let in_y = ly % ch
+    let in_z = lz % cw
+    let xz_inv = 1.0f32 / cw.to_f32()
+    let y_inv = 1.0f32 / ch.to_f32()
     let ny = nc.corners_y
     let row = nc.corners_xz * ny
     let base = (cx * nc.corners_xz + cz) * ny + cy
@@ -415,7 +449,53 @@ pub fn NoiseChunk264.interpolated_density(
     let d101 = sc.cell_corners[base + row + ny]
     let d011 = sc.cell_corners[base + ny + 1]
     let d111 = sc.cell_corners[base + row + ny + 1]
-    xb_worldgen_noise.lerp3_f32_263(rx, ry, rz, d000, d100, d010, d110, d001, d101, d011, d111)
+    let az = in_z.to_f32() * xz_inv
+    let v00 = xb_worldgen_noise.lerp_f32_263(az, d000, d001)
+    let v01 = xb_worldgen_noise.lerp_f32_263(az, d010, d011)
+    let v10 = xb_worldgen_noise.lerp_f32_263(az, d100, d101)
+    let v11 = xb_worldgen_noise.lerp_f32_263(az, d110, d111)
+    let ax = in_x.to_f32() * xz_inv
+    let v_0 = xb_worldgen_noise.lerp_f32_263(ax, v00, v10)
+    let v_1 = xb_worldgen_noise.lerp_f32_263(ax, v01, v11)
+    let step = (v_1 - v_0) * y_inv
+    let value = v_0 + step * 0.0f32
+    for _ in 0..in_y {
+        value += step
+    }
+    value
+}
+
+/// NoiseInterpolator fills a column Z then X, advancing Y by rounded additions.
+/// A direct Y lerp can reverse the density sign at a cave boundary.
+priv fn fill_density_cell(
+    mut buf: Vec<f32>, width: u64, height: u64,
+    d000: f32, d100: f32, d010: f32, d110: f32,
+    d001: f32, d101: f32, d011: f32, d111: f32,
+) {
+    let stride = width * width
+    for _ in buf.len()..(stride * height) { buf.push(0.0f32) }
+    let xz_inv = 1.0f32 / width.to_f32()
+    let y_inv = 1.0f32 / height.to_f32()
+    for z in 0..width {
+        let az = z.to_f32() * xz_inv
+        let v00 = d000 + az * (d001 - d000)
+        let v01 = d010 + az * (d011 - d010)
+        let v10 = d100 + az * (d101 - d100)
+        let v11 = d110 + az * (d111 - d110)
+        for x in 0..width {
+            let ax = x.to_f32() * xz_inv
+            let low = v00 + ax * (v10 - v00)
+            let high = v01 + ax * (v11 - v01)
+            let step = (high - low) * y_inv
+            let value = low + step * 0.0f32
+            let i = x * width + z
+            for _ in 0..height {
+                buf[i] = value
+                value += step
+                i += stride
+            }
+        }
+    }
 }
 
 /// Exact Vanilla MC 26.4.1 `NoiseBasedChunkGenerator.getBaseHeight` for a single column `(bx, bz)`.
@@ -436,9 +516,39 @@ pub fn get_base_height_264(
     let max_y = min_y + rs.height
     let picker = FluidPicker.new(rs.sea_level, default_fluid, water, lava, air)
     let use_aq = rs.aquifers_enabled
-    let prelim_at_col = if use_aq { rs.preliminary_surface_level(bx, bz) } else { min_y }
     if use_aq {
-        sc.aquifer.reset(SampleVolume.column(bx, bz, min_y, rs.height), rs.aquifer_random, picker, prelim_at_col)
+        let vol = SampleVolume.column(bx, bz, min_y, rs.height)
+        let grid = vol.aquifer_grid()
+        let opt_aq_surface: Option<view xb_worldgen_noise.CompiledDensity264> = match rs.aquifer_fields.get_view("surface_level") {
+            .Some(df) => .Some(df),
+            .None => rs.router_fields.get_view("chunk_surface_level"),
+        }
+        let scan_x0 = grid.min_x << 4
+        let scan_x1 = (grid.max_x << 4) + 9
+        let scan_z0 = grid.min_z << 4
+        let scan_z1 = (grid.max_z << 4) + 9
+        let have_max = false
+        let max_prelim = min_y
+        sc.aquifer.prelim_df_cache.reset_graph()
+        let wz = scan_z0
+        while wz <= scan_z1 {
+            let wx = scan_x0
+            while wx <= scan_x1 {
+                let p = match opt_aq_surface {
+                    .Some(df) => xb_worldgen_noise.floor_263_f32(
+                        df.compute_cached(wx, 0, wz, 0.0f32, mut sc.aquifer.prelim_df_cache),
+                    ),
+                    .None => rs.sea_level,
+                }
+                if !have_max || p > max_prelim {
+                    max_prelim = p
+                    have_max = true
+                }
+                wx += 4
+            }
+            wz += 4
+        }
+        sc.aquifer.reset(vol, rs.aquifer_random, picker, max_prelim)
     }
     sc.df_cache.reset_graph()
     let wy = max_y - 1
@@ -511,30 +621,12 @@ priv fn da_ore_veinifier_with_toggle(
     mut gap_cache: xb_worldgen_noise.DfEvalCache264,
 ) -> Option<u32> {
     let is_copper = toggle > 0.0f32
-    if is_copper {
-        if by < 0 || by > 50 { return .None }
-    } else {
-        if by < -60 || by > -8 { return .None }
-    }
-    let abs_toggle = std.f32.abs(toggle)
-    let dist_from_edge = if is_copper {
-        let a = 50 - by
-        let b = by
-        if a < b { a } else { b }
-    } else {
-        let a = -8 - by
-        let b = by - (-60)
-        if a < b { a } else { b }
-    }
-    if dist_from_edge < 0 {
+    if !da_vein_in_y_band(is_copper, by) {
         return .None
     }
-    let edge_roundoff = xb_math.clamp_f32(dist_from_edge.to_f32(), 0.0f32, 20.0f32) * 0.01f32
-    if abs_toggle - 0.4f32 + (edge_roundoff - 0.2f32) < 0.0f32 {
-        return .None
-    }
-    let rng = rs.ore_random.at(bx, by, bz)
-    if rng.next_float() > 0.7f32 {
+    // Allow 1e-5f32 slack because `toggle` may come from step-accumulated 4x8x4 interpolation;
+    // `copper_df`/`iron_df` below applies the exact `lerp3_f32_263` predicate.
+    if !(da_vein_toggle_score(is_copper, toggle, by) >= -1.0e-5f32) {
         return .None
     }
     let density = if is_copper {
@@ -542,21 +634,100 @@ priv fn da_ore_veinifier_with_toggle(
     } else {
         iron_df.compute_cached(bx, by, bz, 0.0f32, mut iron_cache)
     }
-    if density <= 0.0f32 {
+    if !(density > 0.0f32) {
+        return .None
+    }
+    let rng = rs.ore_random.at(bx, by, bz)
+    if rng.next_float() > density {
         return .None
     }
     let richness = rich_df.compute_cached(bx, by, bz, 0.0f32, mut rich_cache)
-    let gap = gap_df.compute_cached(bx, by, bz, 0.0f32, mut gap_cache)
-    if richness > rng.next_float() && gap > -0.3f32 {
-        let raw_chance = rng.next_float() < 0.02f32
-        if is_copper {
-            if raw_chance { .Some(vein_blocks.raw_copper_block) } else { .Some(vein_blocks.copper_ore) }
-        } else {
-            if raw_chance { .Some(vein_blocks.raw_iron_block) } else { .Some(vein_blocks.iron_ore) }
+    if rng.next_float() < richness {
+        let gap = gap_df.compute_cached(bx, by, bz, 0.0f32, mut gap_cache)
+        if gap < 0.0f32 {
+            let is_raw = rng.next_float() < 0.02f32
+            return .Some(da_vein_select_block(is_copper, true, is_raw, vein_blocks))
         }
-    } else {
-        if is_copper { .Some(vein_blocks.granite) } else { .Some(vein_blocks.tuff) }
     }
+    .Some(da_vein_select_block(is_copper, false, false, vein_blocks))
+}
+
+/// Initializes `sc.aquifer` and the chunk's 5x5 `sc.prelim_cache` using the full
+/// `SampleVolume.aquifer_grid()` surface scan bounds (matching `maxPreliminarySurfaceLevel`).
+@overflow(wrap)
+pub fn init_chunk_aquifer_264(
+    rs: xb_worldgen_noise.RandomState264,
+    cx: i32,
+    cz: i32,
+    default_fluid: u32,
+    water: u32,
+    lava: u32,
+    air: u32,
+    mut sc: NoiseChunkScratch,
+) -> FluidPicker {
+    let nc = NoiseChunk264.for_chunk(cx, cz, rs)
+    let picker = FluidPicker.new(rs.sea_level, default_fluid, water, lava, air)
+    if !rs.aquifers_enabled {
+        return picker
+    }
+    let opt_aq_surface: Option<view xb_worldgen_noise.CompiledDensity264> = match rs.aquifer_fields.get_view("surface_level") {
+        .Some(df) => .Some(df),
+        .None => rs.router_fields.get_view("chunk_surface_level"),
+    }
+    let vol = SampleVolume.chunk(cx, cz, rs.min_y, rs.height)
+    let grid = vol.aquifer_grid()
+    let scan_x0 = grid.min_x << 4
+    let scan_x1 = (grid.max_x << 4) + 9
+    let scan_z0 = grid.min_z << 4
+    let scan_z1 = (grid.max_z << 4) + 9
+    let cw_i = nc.cell_width
+    let have_max = false
+    let max_prelim = rs.min_y
+    sc.aquifer.prelim_df_cache.reset_graph()
+    let wz = scan_z0
+    while wz <= scan_z1 {
+        let wx = scan_x0
+        while wx <= scan_x1 {
+            let p = match opt_aq_surface {
+                .Some(df) => xb_worldgen_noise.floor_263_f32(
+                    df.compute_cached(wx, 0, wz, 0.0f32, mut sc.aquifer.prelim_df_cache),
+                ),
+                .None => rs.sea_level,
+            }
+            if !have_max || p > max_prelim {
+                max_prelim = p
+                have_max = true
+            }
+            if cw_i == 4 && wx >= nc.min_bx && wx <= nc.min_bx + 16 && wz >= nc.min_bz && wz <= nc.min_bz + 16 {
+                let gx = (wx - nc.min_bx) >> 2
+                let gz = (wz - nc.min_bz) >> 2
+                let slot = (gx * 5 + gz).to_u64()
+                sc.prelim_cache[slot] = p
+                sc.prelim_valid[slot] = true
+            }
+            wx += 4
+        }
+        wz += 4
+    }
+    if cw_i != 4 {
+        for gx in 0i32..5i32 {
+            for gz in 0i32..5i32 {
+                let slot = (gx * 5 + gz).to_u64()
+                let wx = nc.min_bx + gx * cw_i
+                let wz = nc.min_bz + gz * cw_i
+                let p = match opt_aq_surface {
+                    .Some(df) => xb_worldgen_noise.floor_263_f32(
+                        df.compute_cached(wx, 0, wz, 0.0f32, mut sc.aquifer.prelim_df_cache),
+                    ),
+                    .None => rs.sea_level,
+                }
+                sc.prelim_cache[slot] = p
+                sc.prelim_valid[slot] = true
+            }
+        }
+    }
+    sc.aquifer.reset(vol, rs.aquifer_random, picker, max_prelim)
+    picker
 }
 
 /// Fills a `ChunkColumn` using Vanilla MC 26.4.1 `NoiseChunk264` + `NoiseAquifer` + `OreVeinifier`.
@@ -628,28 +799,7 @@ pub fn fill_chunk_vanilla_264(
         .None => rs.router_fields.get_view("chunk_surface_level"),
     }
 
-    let picker = FluidPicker.new(rs.sea_level, default_fluid, water, lava, air)
-    let max_prelim = rs.min_y
-    if rs.aquifers_enabled {
-        sc.aquifer.prelim_df_cache.reset_graph()
-        for gx in 0i32..5i32 {
-            for gz in 0i32..5i32 {
-                let slot = (gx * 5 + gz).to_u64()
-                let wx = nc.min_bx + gx * nc.cell_width
-                let wz = nc.min_bz + gz * nc.cell_width
-                let p = match opt_aq_surface {
-                    .Some(df) => xb_worldgen_noise.floor_263_f32(
-                        df.compute_cached(wx, 0, wz, 0.0f32, mut sc.aquifer.prelim_df_cache),
-                    ),
-                    .None => rs.sea_level,
-                }
-                sc.prelim_cache[slot] = p
-                sc.prelim_valid[slot] = true
-                if p > max_prelim { max_prelim = p }
-            }
-        }
-        sc.aquifer.reset(SampleVolume.chunk(cx, cz, rs.min_y, rs.height), rs.aquifer_random, picker, max_prelim)
-    }
+    let picker = init_chunk_aquifer_264(rs, cx, cz, default_fluid, water, lava, air, mut sc)
     let use_aq = rs.aquifers_enabled
     let use_vein = rs.ore_veins_enabled
         && opt_vt.is_some()
@@ -675,13 +825,14 @@ pub fn fill_chunk_vanilla_264(
         for cell_z in 0..nc.cells_xz {
             let lz_base = cell_z * cw
             let wz0 = nc.min_bz + lz_base.to_i32()
-            for cy in 0..nc.cells_y {
+            for cy_rev in 0..nc.cells_y {
+                let cy = nc.cells_y - 1u64 - cy_rev
                 let base_wy = rs.min_y + (cy * ch).to_i32()
                 let top_wy = base_wy + ch_i - 1
                 let si = ((base_wy - rs.min_y) >> 4).to_u64()
                 let ly_base = ((base_wy - rs.min_y) & 15).to_u64()
                 let cell_above_water = base_wy >= sea_level && (!use_aq || base_wy > aq_skip_y)
-                let cell_in_vein_y = use_vein && ((top_wy >= -60 && base_wy <= -8) || (top_wy >= 0 && base_wy <= 50))
+                let cell_in_vein_y = use_vein && ((top_wy >= -60 && base_wy < -8) || (top_wy >= 0 && base_wy < 50))
                 let base = (cell_x * nc.corners_xz + cell_z) * ny + cy
                 let d000 = sc.cell_corners[base]
                 let d100 = sc.cell_corners[base + row]
@@ -713,15 +864,22 @@ pub fn fill_chunk_vanilla_264(
                 let uniform_aq: Option<UniformCellStatus> = .None
                 if !use_beard && max_d <= 0.0f32 {
                     if cell_above_water {
+                        if use_aq {
+                            sc.aquifer.clear_should_schedule()
+                        }
                         continue
                     }
                     if can_bulk_fill {
                         if use_aq && top_wy < deep_cap {
                             chunk.sections[si].fill_cell_4x8x4(lx_base, ly_base, lz_base, lava)
+                            sc.aquifer.clear_should_schedule()
                             continue
                         }
                         if (!use_aq || base_wy > aq_skip_y) && top_wy < sea_level && base_wy >= deep_cap && default_fluid != air {
                             chunk.sections[si].fill_cell_4x8x4(lx_base, ly_base, lz_base, default_fluid)
+                            if use_aq {
+                                sc.aquifer.clear_should_schedule()
+                            }
                             continue
                         }
                         if use_aq {
@@ -731,10 +889,12 @@ pub fn fill_chunk_vanilla_264(
                             )
                             if uniform_aq is .Some(.Uniform(us)) {
                                 if us.fluid_level <= base_wy || us.fluid_type == air {
+                                    sc.aquifer.clear_should_schedule()
                                     continue
                                 }
                                 if us.fluid_level > top_wy {
                                     chunk.sections[si].fill_cell_4x8x4(lx_base, ly_base, lz_base, us.fluid_type)
+                                    sc.aquifer.clear_should_schedule()
                                     continue
                                 }
                             }
@@ -773,7 +933,9 @@ pub fn fill_chunk_vanilla_264(
                                 if t011 > tmax { tmax = t011 }
                                 if t111 > tmax { tmax = t111 }
                                 // Strict margin keeps IEEE-754 trilinear rounding strictly inside [min_inc, max_exc).
-                                if tmin >= ns.min_inc && tmax < ns.max_exc && std.f32.is_finite(tmin) && std.f32.is_finite(tmax) {
+                                let safe_min = ns.min_inc + 1.0e-4f32
+                                let safe_max = ns.max_exc - 1.0e-4f32
+                                if std.f32.is_finite(tmin) && std.f32.is_finite(tmax) && tmin >= safe_min && tmax <= safe_max {
                                     cell_noodle_inactive = true
                                 }
                             }
@@ -792,7 +954,7 @@ pub fn fill_chunk_vanilla_264(
                 let v101: f32 = 0.0f32
                 let v011: f32 = 0.0f32
                 let v111: f32 = 0.0f32
-                if use_aq && cell_in_vein_y && max_d > 0.0f32 {
+                if cell_in_vein_y && (max_d > 0.0f32 || use_beard || use_aq) {
                     if vein_inner_opt is .Some(v_inner) {
                         if opt_vt is .Some(vt) {
                             v000 = da_ensure_corner(vt, v_inner, wx0, base_wy, wz0, base, mut sc.vein_corners, mut sc.vein_valid, mut sc.vein_toggle_cache)
@@ -820,8 +982,8 @@ pub fn fill_chunk_vanilla_264(
                             if v101 > vmax { vmax = v101 }
                             if v011 > vmax { vmax = v011 }
                             if v111 > vmax { vmax = v111 }
-                            // Skip cell iff |toggle| < 0.4 guaranteed across all 128 blocks.
-                            if !(vmin > -0.399999f32 && vmax < 0.399999f32) {
+                            // Skip cell iff |toggle| < 0.399 guaranteed across all 128 blocks.
+                            if !(vmin > -0.399f32 && vmax < 0.399f32) {
                                 cell_vein_active = true
                             }
                         } else {
@@ -836,6 +998,9 @@ pub fn fill_chunk_vanilla_264(
                 let cell_all_solid = !use_beard && min_d > 1.0e-6f32 && (!use_split || cell_noodle_inactive)
                 if can_bulk_fill && cell_all_solid && !cell_vein_active {
                     chunk.sections[si].fill_cell_4x8x4(lx_base, ly_base, lz_base, default_block)
+                    if use_aq {
+                        sc.aquifer.clear_should_schedule()
+                    }
                     continue
                 }
 
@@ -847,25 +1012,18 @@ pub fn fill_chunk_vanilla_264(
                     )
                 }
 
-                for dy in 0..ch {
+                fill_density_cell(mut sc.density_cell, cw, ch, d000, d100, d010, d110, d001, d101, d011, d111)
+                let has_vein_grid = cell_vein_active && have_vein_corners
+                if has_vein_grid {
+                    fill_density_cell(mut sc.vein_cell, cw, ch, v000, v100, v010, v110, v001, v101, v011, v111)
+                }
+                // Match Rust `noise_chunk.rs` inner iteration order: Y descending, X ascending, Z ascending.
+                loop (dy_i: u64 = ch) {
+                    if dy_i == 0u64 { break }
+                    let dy = dy_i - 1u64
                     let wy = base_wy + dy.to_i32()
                     let ly = ly_base + dy
-                    let ry = dy.to_f32() / ch.to_f32()
-                    let c00 = xb_worldgen_noise.lerp_f32_263(ry, d000, d010)
-                    let c10 = xb_worldgen_noise.lerp_f32_263(ry, d100, d110)
-                    let c01 = xb_worldgen_noise.lerp_f32_263(ry, d001, d011)
-                    let c11 = xb_worldgen_noise.lerp_f32_263(ry, d101, d111)
-                    let vt00: f32 = 0.0f32
-                    let vt10: f32 = 0.0f32
-                    let vt01: f32 = 0.0f32
-                    let vt11: f32 = 0.0f32
-                    let vein_y_ok = cell_vein_active && ((wy >= -60 && wy <= -8) || (wy >= 0 && wy <= 50))
-                    if vein_y_ok && have_vein_corners {
-                        vt00 = xb_worldgen_noise.lerp_f32_263(ry, v000, v010)
-                        vt10 = xb_worldgen_noise.lerp_f32_263(ry, v100, v110)
-                        vt01 = xb_worldgen_noise.lerp_f32_263(ry, v001, v011)
-                        vt11 = xb_worldgen_noise.lerp_f32_263(ry, v101, v111)
-                    }
+                    let vein_y_ok = cell_vein_active && ((wy >= -60 && wy < -8) || (wy >= 0 && wy < 50))
                     let y_uniform_fluid: u32 = air
                     let has_y_uniform = false
                     if uniform_aq is .Some(ua) {
@@ -879,26 +1037,19 @@ pub fn fill_chunk_vanilla_264(
                     for dx in 0..cw {
                         let lx = lx_base + dx
                         let wx = nc.min_bx + lx.to_i32()
-                        let rx = dx.to_f32() / cw.to_f32()
-                        let c0 = xb_worldgen_noise.lerp_f32_263(rx, c00, c10)
-                        let c1 = xb_worldgen_noise.lerp_f32_263(rx, c01, c11)
-                        let vt0: f32 = 0.0f32
-                        let vt1: f32 = 0.0f32
-                        if vein_y_ok && have_vein_corners {
-                            vt0 = xb_worldgen_noise.lerp_f32_263(rx, vt00, vt10)
-                            vt1 = xb_worldgen_noise.lerp_f32_263(rx, vt01, vt11)
-                        }
+                        let row_start = (dy * cw + dx) * cw
                         for dz in 0..cw {
                             let lz = lz_base + dz
                             let wz = nc.min_bz + lz.to_i32()
-                            let rz = dz.to_f32() / cw.to_f32()
-                            let raw_d = xb_worldgen_noise.lerp_f32_263(rz, c0, c1)
+                            let raw_d = sc.density_cell[row_start + dz]
+                            let vt_val = if has_vein_grid { sc.vein_cell[row_start + dz] } else { 0.0f32 }
                             let beard_v = if use_beard { beard.at(wx, wy, wz) } else { 0.0f32 }
+                            let need_aq_pressure = use_aq && !has_y_uniform && wy <= aq_skip_y && wy >= deep_cap
                             let dens: f32 = if use_split {
                                 let sq = xb_worldgen_noise.squeeze_f32_264(raw_d)
                                 if cell_noodle_inactive {
                                     sq
-                                } else if sq > 0.0f32 || beard_v != 0.0f32 {
+                                } else if sq > 0.0f32 || beard_v != 0.0f32 || need_aq_pressure {
                                     let noodle = match opt_final_df {
                                         .Some(fdf) => fdf.eval_at_node_cached(noodle_node, wx, wy, wz, 0.0f32, mut sc.df_cache),
                                         .None => 64.0f32,
@@ -911,51 +1062,18 @@ pub fn fill_chunk_vanilla_264(
                             } else {
                                 raw_d + beard_v
                             }
+                            let schedule_fluid = false
                             let state = if dens > 0.0f32 {
-                                if vein_y_ok {
-                                    let res: Option<u32> = match opt_vg {
-                                        .Some(vg) => match opt_vr {
-                                            .Some(vr) => match opt_vc {
-                                                .Some(vc) => match opt_vi {
-                                                    .Some(vi) => {
-                                                        let toggle = if have_vein_corners {
-                                                            xb_worldgen_noise.lerp_f32_263(rz, vt0, vt1)
-                                                        } else {
-                                                            match opt_vt {
-                                                                .Some(vt) => vt.compute_cached(wx, wy, wz, 0.0f32, mut sc.vein_toggle_cache),
-                                                                .None => 0.0f32,
-                                                            }
-                                                        }
-                                                        da_ore_veinifier_with_toggle(
-                                                            rs, toggle, vg, vr, vc, vi, vein_blocks, wx, wy, wz,
-                                                            mut sc.vein_copper_cache,
-                                                            mut sc.vein_iron_cache,
-                                                            mut sc.vein_rich_cache,
-                                                            mut sc.vein_gap_cache,
-                                                        )
-                                                    },
-                                                    .None => .None,
-                                                },
-                                                .None => .None,
-                                            },
-                                            .None => .None,
-                                        },
-                                        .None => .None,
-                                    }
-                                    match res {
-                                        .Some(vb) => vb,
-                                        .None => default_block,
-                                    }
-                                } else {
-                                    default_block
-                                }
+                                default_block
                             } else if has_y_uniform {
                                 y_uniform_fluid
                             } else if use_aq {
-                                match sc.aquifer.compute_substance_resolved(
+                                let aq_opt = sc.aquifer.compute_substance_resolved(
                                     wx, wy, wz, dens.to_f64(),
                                     opt_aq_barrier, opt_aq_flooded, opt_aq_spread, opt_aq_lava, opt_aq_excl, opt_aq_surface,
-                                ) {
+                                )
+                                schedule_fluid = sc.aquifer.should_schedule_fluid_update()
+                                match aq_opt {
                                     .Some(fluid) => fluid,
                                     .None => default_block,
                                 }
@@ -965,11 +1083,49 @@ pub fn fill_chunk_vanilla_264(
                                     .None => default_block,
                                 }
                             }
+                            if state == default_block && vein_y_ok {
+                                let res: Option<u32> = match opt_vg {
+                                    .Some(vg) => match opt_vr {
+                                        .Some(vr) => match opt_vc {
+                                            .Some(vc) => match opt_vi {
+                                                .Some(vi) => {
+                                                    let toggle = if have_vein_corners {
+                                                        vt_val
+                                                    } else {
+                                                        match opt_vt {
+                                                            .Some(vt) => vt.compute_cached(wx, wy, wz, 0.0f32, mut sc.vein_toggle_cache),
+                                                            .None => 0.0f32,
+                                                        }
+                                                    }
+                                                    da_ore_veinifier_with_toggle(
+                                                        rs, toggle, vg, vr, vc, vi, vein_blocks, wx, wy, wz,
+                                                        mut sc.vein_copper_cache,
+                                                        mut sc.vein_iron_cache,
+                                                        mut sc.vein_rich_cache,
+                                                        mut sc.vein_gap_cache,
+                                                    )
+                                                },
+                                                .None => .None,
+                                            },
+                                            .None => .None,
+                                        },
+                                        .None => .None,
+                                    },
+                                    .None => .None,
+                                }
+                                if res is .Some(vb) {
+                                    state = vb
+                                }
+                            }
                             if state != air {
                                 let _ = chunk.sections[si].set_block(lx, ly, lz, state)
+                                if schedule_fluid && (state == water || state == lava) {
+                                    chunk.mark_post_processing_local(lx, wy, lz)
+                                }
                             }
                         }
                     }
+                    continue(dy_i - 1u64)
                 }
             }
         }

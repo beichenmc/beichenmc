@@ -1,0 +1,318 @@
+/// Deterministic `MemFs` unit tests for `plugin_files.blood`.
+/// Note: Tests are intentionally not executed in this edit-only assignment.
+namespace xb_server
+
+priv fn pf_test_server(work_dir: str) -> ServerState {
+    let cfg = ServerConfig.default()
+    cfg.work_dir = xb_api.own_str(work_dir)
+    ServerState.minimal(move cfg)
+}
+
+priv fn pf_test_repeat(ch: str, count: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(ch.len() * count)
+    for _ in 0u64..count {
+        out.push_str(ch)
+    }
+    out.into_str_lossy()
+}
+
+priv fn pf_test_bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0u64..a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn pf_test_assert_clean_err(res: Result<str, str>, forbidden_root: str) {
+    assert res is .Err(msg)
+        && !msg.is_empty()
+        && !msg.starts_with("error:")
+        && !msg.starts_with("ok:")
+        && !msg.contains(forbidden_root)
+}
+
+test "plugin_files roundtrips multi-component UTF-8 write, read, append, rename, list, and remove" {
+    provide { std.sys.MemFs } {
+        let srv = pf_test_server("/pf_rt")
+        let p_note = "nested/sub/notes.txt"
+        let p_final = "archive/deep/final.txt"
+        let utf8_body = "hola ñ 日本語\nline2\t✓"
+
+        // Empty file write, read, and append create owner and nested dirs atomically.
+        assert dispatch_plugin_file_action(mut srv, "alpha", 1u64, "write", p_note, "") is .Ok(w0) && w0 == ""
+        assert dispatch_plugin_file_action(mut srv, "alpha", 2u64, "read", p_note, "") is .Ok(r0) && r0 == ""
+        assert dispatch_plugin_file_action(mut srv, "alpha", 3u64, "append", p_note, utf8_body) is .Ok(a0) && a0 == ""
+        assert dispatch_plugin_file_action(mut srv, "alpha", 4u64, "append", p_note, "\nend") is .Ok(a1) && a1 == ""
+        assert dispatch_plugin_file_action(mut srv, "alpha", 5u64, "read", p_note, "") is .Ok(r1) && r1 == "${utf8_body}\nend"
+
+        // Overwrite replaces atomically and preserves literal ok:/error: payloads verbatim.
+        assert dispatch_plugin_file_action(mut srv, "alpha", 6u64, "write", p_note, "ok:literal") is .Ok(w1) && w1 == ""
+        assert dispatch_plugin_file_action(mut srv, "alpha", 7u64, "read", p_note, "") is .Ok(r2) && r2 == "ok:literal"
+        assert dispatch_plugin_file_action(mut srv, "alpha", 8u64, "write", p_note, "error:literal") is .Ok(w2) && w2 == ""
+        assert dispatch_plugin_file_action(mut srv, "alpha", 9u64, "read", p_note, "") is .Ok(r3) && r3 == "error:literal"
+
+        // Append creates a nonexistent file cleanly and supports @ variant filenames.
+        let p_variant = "pve/layout@2.json"
+        assert dispatch_plugin_file_action(mut srv, "alpha", 10u64, "append", p_variant, "{\"ok\":true}") is .Ok(a2) && a2 == ""
+        assert dispatch_plugin_file_action(mut srv, "alpha", 11u64, "read", p_variant, "") is .Ok(r4) && r4 == "{\"ok\":true}"
+
+        // Rename across multi-component subdirs creates missing destination parent and replaces existing target.
+        assert dispatch_plugin_file_action(mut srv, "alpha", 12u64, "write", p_final, "old") is .Ok(w3) && w3 == ""
+        assert dispatch_plugin_file_action(mut srv, "alpha", 13u64, "rename", p_note, p_final) is .Ok(rn0) && rn0 == ""
+        pf_test_assert_clean_err(dispatch_plugin_file_action(mut srv, "alpha", 14u64, "read", p_note, ""), "/pf_rt")
+        assert dispatch_plugin_file_action(mut srv, "alpha", 15u64, "read", p_final, "") is .Ok(r5) && r5 == "error:literal"
+
+        // Same-path rename succeeds when source is a confined regular file.
+        assert dispatch_plugin_file_action(mut srv, "alpha", 16u64, "rename", p_final, p_final) is .Ok(rn1) && rn1 == ""
+
+        // Root list supports "" and ".", sorts deterministically, and omits internal staging dirs and symlinks.
+        std.sys.Fs.make_dir_all("/pf_rt/plugins/alpha/.pf.xb-stage-stale")?
+        std.sys.Fs.symlink("/pf_rt/plugins/alpha/pve/layout@2.json", "/pf_rt/plugins/alpha/link_entry.json")?
+        assert dispatch_plugin_file_action(mut srv, "alpha", 17u64, "list", "", "") is .Ok(l0) && l0 == "archive\nnested\npve"
+        assert dispatch_plugin_file_action(mut srv, "alpha", 18u64, "list", ".", "") is .Ok(l1) && l1 == "archive\nnested\npve"
+        assert dispatch_plugin_file_action(mut srv, "alpha", 19u64, "list", "archive/deep", "") is .Ok(l2) && l2 == "final.txt"
+        assert dispatch_plugin_file_action(mut srv, "alpha", 20u64, "list", "nested/sub", "") is .Ok(l3) && l3 == ""
+
+        // Remove deletes regular target only and leaves sibling files intact.
+        assert dispatch_plugin_file_action(mut srv, "alpha", 21u64, "remove", p_final, "") is .Ok(rm0) && rm0 == ""
+        pf_test_assert_clean_err(dispatch_plugin_file_action(mut srv, "alpha", 22u64, "read", p_final, ""), "/pf_rt")
+        assert dispatch_plugin_file_action(mut srv, "alpha", 23u64, "read", p_variant, "") is .Ok(r6) && r6 == "{\"ok\":true}"
+
+        // No stray staging directory remains inside archive/deep or nested/sub.
+        let deep_listing = std.sys.Fs.list_lossless("/pf_rt/plugins/alpha/archive/deep")?
+        assert deep_listing.entries.is_empty()
+        let sub_listing = std.sys.Fs.list_lossless("/pf_rt/plugins/alpha/nested/sub")?
+        assert sub_listing.entries.is_empty()
+        assert srv.logs.len() == 0u64
+    }
+}
+
+test "plugin_files scopes operations strictly per owner and honors plugin_dir" {
+    provide { std.sys.MemFs } {
+        let cfg = ServerConfig.default()
+        cfg.work_dir = "/pf_unused_work"
+        cfg.plugin_dir = .Some("/pf_custom_plugins")
+        let srv = ServerState.minimal(move cfg)
+
+        assert dispatch_plugin_file_action(mut srv, "alpha", 1u64, "write", "data/state.json", "{\"owner\":\"alpha\"}") is .Ok(_)
+        assert dispatch_plugin_file_action(mut srv, "alpha", 2u64, "write", "config.yml", "mode: alpha\n") is .Ok(_)
+        assert dispatch_plugin_file_action(mut srv, "beta", 3u64, "write", "data/state.json", "{\"owner\":\"beta\"}") is .Ok(_)
+        assert !(std.sys.Fs.exists("/pf_unused_work/plugins")?)
+
+        // Beta cannot read, traverse, rename, remove, or read-config alpha's files.
+        pf_test_assert_clean_err(dispatch_plugin_file_action(mut srv, "beta", 4u64, "read", "../alpha/data/state.json", ""), "/pf_custom_plugins")
+        pf_test_assert_clean_err(dispatch_plugin_file_action(mut srv, "beta", 5u64, "list", "../alpha", ""), "/pf_custom_plugins")
+        pf_test_assert_clean_err(dispatch_plugin_file_action(mut srv, "beta", 6u64, "rename", "../alpha/data/state.json", "stolen.json"), "/pf_custom_plugins")
+        pf_test_assert_clean_err(dispatch_plugin_file_action(mut srv, "beta", 7u64, "rename", "data/state.json", "../alpha/data/state.json"), "/pf_custom_plugins")
+        pf_test_assert_clean_err(dispatch_plugin_file_action(mut srv, "beta", 8u64, "remove", "../alpha/data/state.json", ""), "/pf_custom_plugins")
+        pf_test_assert_clean_err(dispatch_plugin_file_action(mut srv, "beta", 9u64, "read-config", "config.yml", "alpha"), "/pf_custom_plugins")
+        assert dispatch_plugin_file_action(mut srv, "beta", 10u64, "read", "data/state.json", "") is .Ok(bv) && bv == "{\"owner\":\"beta\"}"
+        assert dispatch_plugin_file_action(mut srv, "alpha", 11u64, "read", "data/state.json", "") is .Ok(av) && av == "{\"owner\":\"alpha\"}"
+
+        // Read-only and non-creating operations do not materialize a missing owner directory.
+        pf_test_assert_clean_err(dispatch_plugin_file_action(mut srv, "ghost", 12u64, "read", "a.txt", ""), "/pf_custom_plugins")
+        pf_test_assert_clean_err(dispatch_plugin_file_action(mut srv, "ghost", 13u64, "list", "", ""), "/pf_custom_plugins")
+        pf_test_assert_clean_err(dispatch_plugin_file_action(mut srv, "ghost", 14u64, "rename", "a.txt", "b.txt"), "/pf_custom_plugins")
+        pf_test_assert_clean_err(dispatch_plugin_file_action(mut srv, "ghost", 15u64, "remove", "a.txt", ""), "/pf_custom_plugins")
+        pf_test_assert_clean_err(dispatch_plugin_file_action(mut srv, "ghost", 16u64, "read-config", "config.yml", ""), "/pf_custom_plugins")
+        assert !(std.sys.Fs.exists("/pf_custom_plugins/ghost")?)
+        assert srv.logs.len() == 0u64
+    }
+}
+
+test "plugin_files read-config reads only owner config.yml, config.toml, config.json, or lang.yml" {
+    provide { std.sys.MemFs } {
+        let srv = pf_test_server("/pf_cfg")
+        let pdir = "/pf_cfg/plugins/sample_plugin"
+        std.sys.Fs.make_dir_all("$pdir/nested")?
+        std.sys.Fs.make_dir_all("/pf_cfg/plugins/other")?
+        std.sys.Fs.write("$pdir/config.yml", std.bytes.of_str("enabled: true\n"))?
+        std.sys.Fs.write("$pdir/config.toml", std.bytes.of_str("name = \"demo\"\n"))?
+        std.sys.Fs.write("$pdir/config.json", std.bytes.of_str("{\"ok\":true}"))?
+        std.sys.Fs.write("$pdir/lang.yml", std.bytes.of_str("greeting: hello\n"))?
+        std.sys.Fs.write("$pdir/nested/config.yml", std.bytes.of_str("nested: true\n"))?
+        std.sys.Fs.write("$pdir/nested/lang.yml", std.bytes.of_str("nested_lang: true\n"))?
+        std.sys.Fs.write("$pdir/config.yaml", std.bytes.of_str("alt: true\n"))?
+        std.sys.Fs.write("$pdir/data.json", std.bytes.of_str("{\"data\":1}"))?
+        std.sys.Fs.write("$pdir/secret.env", std.bytes.of_str("KEY=value"))?
+        std.sys.Fs.write("/pf_cfg/plugins/other/config.yml", std.bytes.of_str("other: true\n"))?
+        std.sys.Fs.write("/pf_cfg/plugins/other/lang.yml", std.bytes.of_str("other_lang: true\n"))?
+
+        assert dispatch_plugin_file_action(mut srv, "sample_plugin", 1u64, "read-config", "config.yml", "") is .Ok(cy) && cy == "enabled: true\n"
+        assert dispatch_plugin_file_action(mut srv, "sample_plugin", 2u64, "read-config", "config.toml", "") is .Ok(ct) && ct == "name = \"demo\"\n"
+        assert dispatch_plugin_file_action(mut srv, "sample_plugin", 3u64, "read-config", "config.json", "") is .Ok(cj) && cj == "{\"ok\":true}"
+        assert dispatch_plugin_file_action(mut srv, "sample_plugin", 4u64, "read-config", "lang.yml", "") is .Ok(cl) && cl == "greeting: hello\n"
+
+        pf_test_assert_clean_err(dispatch_plugin_file_action(mut srv, "sample_plugin", 5u64, "read-config", "", ""), "/pf_cfg")
+        pf_test_assert_clean_err(dispatch_plugin_file_action(mut srv, "sample_plugin", 6u64, "read-config", "nested/config.yml", ""), "/pf_cfg")
+        pf_test_assert_clean_err(dispatch_plugin_file_action(mut srv, "sample_plugin", 7u64, "read-config", "nested/lang.yml", ""), "/pf_cfg")
+        pf_test_assert_clean_err(dispatch_plugin_file_action(mut srv, "sample_plugin", 8u64, "read-config", "config.yaml", ""), "/pf_cfg")
+        pf_test_assert_clean_err(dispatch_plugin_file_action(mut srv, "sample_plugin", 9u64, "read-config", "data.json", ""), "/pf_cfg")
+        pf_test_assert_clean_err(dispatch_plugin_file_action(mut srv, "sample_plugin", 10u64, "read-config", "secret.env", ""), "/pf_cfg")
+        pf_test_assert_clean_err(dispatch_plugin_file_action(mut srv, "sample_plugin", 11u64, "read-config", "../other/config.yml", ""), "/pf_cfg")
+        pf_test_assert_clean_err(dispatch_plugin_file_action(mut srv, "sample_plugin", 12u64, "read-config", "../other/lang.yml", ""), "/pf_cfg")
+        pf_test_assert_clean_err(dispatch_plugin_file_action(mut srv, "sample_plugin", 13u64, "read-config", "$pdir/config.yml", ""), "/pf_cfg")
+        pf_test_assert_clean_err(dispatch_plugin_file_action(mut srv, "sample_plugin", 14u64, "read-config", "file:///etc/hosts", ""), "/pf_cfg")
+        pf_test_assert_clean_err(dispatch_plugin_file_action(mut srv, "other", 15u64, "read-config", "../sample_plugin/lang.yml", ""), "/pf_cfg")
+
+        // Oversized config/lang files are rejected.
+        let over_cfg = pf_test_repeat("c", PF_MAX_CONFIG_BYTES + 1u64)
+        std.sys.Fs.write("$pdir/config.yml", std.bytes.of_str(over_cfg))?
+        pf_test_assert_clean_err(dispatch_plugin_file_action(mut srv, "sample_plugin", 16u64, "read-config", "config.yml", ""), "/pf_cfg")
+        std.sys.Fs.write("$pdir/lang.yml", std.bytes.of_str(over_cfg))?
+        pf_test_assert_clean_err(dispatch_plugin_file_action(mut srv, "sample_plugin", 17u64, "read-config", "lang.yml", ""), "/pf_cfg")
+        assert srv.logs.len() == 0u64
+    }
+}
+
+test "plugin_files rejects invalid paths, nonlocal inputs, bad ops, bad owners, and size limits" {
+    provide { std.sys.MemFs } {
+        let srv = pf_test_server("/pf_deny")
+        std.sys.Fs.make_dir_all("/pf_deny/plugins/alpha")?
+
+        // Unsafe owners and unsupported operations
+        pf_test_assert_clean_err(dispatch_plugin_file_action(mut srv, "", 1u64, "list", "", ""), "/pf_deny")
+        pf_test_assert_clean_err(dispatch_plugin_file_action(mut srv, "../bad", 2u64, "list", "", ""), "/pf_deny")
+        pf_test_assert_clean_err(dispatch_plugin_file_action(mut srv, "a/b", 3u64, "list", "", ""), "/pf_deny")
+        pf_test_assert_clean_err(dispatch_plugin_file_action(mut srv, "a.b", 4u64, "list", "", ""), "/pf_deny")
+        pf_test_assert_clean_err(dispatch_plugin_file_action(mut srv, "alpha", 5u64, "delete", "a.txt", ""), "/pf_deny")
+        pf_test_assert_clean_err(dispatch_plugin_file_action(mut srv, "alpha", 6u64, "READ", "a.txt", ""), "/pf_deny")
+        pf_test_assert_clean_err(dispatch_plugin_file_action(mut srv, "alpha", 7u64, "read_config", "config.yml", ""), "/pf_deny")
+        pf_test_assert_clean_err(dispatch_plugin_file_action(mut srv, "alpha", 8u64, "", "a.txt", ""), "/pf_deny")
+
+        // Relative, absolute, nonlocal, traversal, reserved staging, and control path denials
+        let bad_paths: Vec<str> = [
+            "",
+            ".",
+            "..",
+            "a/../b.txt",
+            "./a.txt",
+            "a//b.txt",
+            "a/b/",
+            "/etc/passwd",
+            "C:/windows/win.ini",
+            "a\\b.txt",
+            "file:///etc/hosts",
+            "https://example.invalid/item",
+            "\\\\server\\share\\file.txt",
+            "a\u{0000}b.txt",
+            "a\nb.txt",
+            ".pf.xb-stage-1/tmp.txt",
+            "has space.txt",
+            "d/d/d/d/d/d/d/d/d/d/d/d/d/d/d/d/too_deep.txt",
+            pf_test_repeat("p", WIMP_MAX_REL_PATH_LEN + 1u64),
+        ]
+        for i in 0u64..bad_paths.len() {
+            let bp = bad_paths[i]
+            pf_test_assert_clean_err(dispatch_plugin_file_action(mut srv, "alpha", 10u64 + i, "write", bp, "x"), "/pf_deny")
+            pf_test_assert_clean_err(dispatch_plugin_file_action(mut srv, "alpha", 50u64 + i, "read", bp, ""), "/pf_deny")
+            pf_test_assert_clean_err(dispatch_plugin_file_action(mut srv, "alpha", 90u64 + i, "remove", bp, ""), "/pf_deny")
+        }
+        pf_test_assert_clean_err(dispatch_plugin_file_action(mut srv, "alpha", 130u64, "list", "a/../b", ""), "/pf_deny")
+        pf_test_assert_clean_err(dispatch_plugin_file_action(mut srv, "alpha", 131u64, "list", "/pf_deny/plugins/alpha", ""), "/pf_deny")
+        pf_test_assert_clean_err(dispatch_plugin_file_action(mut srv, "alpha", 132u64, "list", "file:///etc", ""), "/pf_deny")
+
+        // Rename destination validation and missing-source non-creation
+        pf_test_assert_clean_err(dispatch_plugin_file_action(mut srv, "alpha", 133u64, "rename", "missing.txt", "created_parent/dst.txt"), "/pf_deny")
+        assert !(std.sys.Fs.exists("/pf_deny/plugins/alpha/created_parent")?)
+        assert dispatch_plugin_file_action(mut srv, "alpha", 134u64, "write", "src.txt", "keep") is .Ok(_)
+        pf_test_assert_clean_err(dispatch_plugin_file_action(mut srv, "alpha", 135u64, "rename", "src.txt", "../escape.txt"), "/pf_deny")
+        pf_test_assert_clean_err(dispatch_plugin_file_action(mut srv, "alpha", 136u64, "rename", "src.txt", ""), "/pf_deny")
+        assert dispatch_plugin_file_action(mut srv, "alpha", 137u64, "read", "src.txt", "") is .Ok(sv) && sv == "keep"
+
+        // NUL content and bounded write/append/read enforcement
+        pf_test_assert_clean_err(dispatch_plugin_file_action(mut srv, "alpha", 138u64, "write", "nul.txt", "a\u{0000}b"), "/pf_deny")
+        let full_payload = pf_test_repeat("z", PF_MAX_FILE_BYTES)
+        assert dispatch_plugin_file_action(mut srv, "alpha", 139u64, "write", "full.txt", full_payload) is .Ok(_)
+        pf_test_assert_clean_err(dispatch_plugin_file_action(mut srv, "alpha", 140u64, "append", "full.txt", "!"), "/pf_deny")
+        let full_stat = std.sys.Fs.lstat("/pf_deny/plugins/alpha/full.txt")?
+        assert full_stat.len == PF_MAX_FILE_BYTES
+        let over_payload = pf_test_repeat("w", PF_MAX_FILE_BYTES + 1u64)
+        pf_test_assert_clean_err(dispatch_plugin_file_action(mut srv, "alpha", 141u64, "write", "over.txt", over_payload), "/pf_deny")
+        assert !(std.sys.Fs.exists("/pf_deny/plugins/alpha/over.txt")?)
+        std.sys.Fs.write("/pf_deny/plugins/alpha/disk_over.txt", std.bytes.of_str(over_payload))?
+        pf_test_assert_clean_err(dispatch_plugin_file_action(mut srv, "alpha", 142u64, "read", "disk_over.txt", ""), "/pf_deny")
+
+        // Invalid UTF-8 on disk rejected on read, read-config, and append without overwriting
+        let bad_utf8: Vec<u8> = [0xFFu8, 0xFEu8, 0x41u8]
+        std.sys.Fs.write("/pf_deny/plugins/alpha/bad_utf8.txt", bad_utf8.clone())?
+        std.sys.Fs.write("/pf_deny/plugins/alpha/config.json", bad_utf8.clone())?
+        pf_test_assert_clean_err(dispatch_plugin_file_action(mut srv, "alpha", 143u64, "read", "bad_utf8.txt", ""), "/pf_deny")
+        pf_test_assert_clean_err(dispatch_plugin_file_action(mut srv, "alpha", 144u64, "append", "bad_utf8.txt", "tail"), "/pf_deny")
+        pf_test_assert_clean_err(dispatch_plugin_file_action(mut srv, "alpha", 145u64, "read-config", "config.json", ""), "/pf_deny")
+        assert pf_test_bytes_eq(std.sys.Fs.read("/pf_deny/plugins/alpha/bad_utf8.txt")?.view_of(), bad_utf8.view_of())
+
+        // Bounded listing enforcement
+        std.sys.Fs.make_dir_all("/pf_deny/plugins/alpha/many")?
+        for i in 0u64..(PF_MAX_LIST_ENTRIES + 1u64) {
+            std.sys.Fs.write("/pf_deny/plugins/alpha/many/f$i", [])?
+        }
+        pf_test_assert_clean_err(dispatch_plugin_file_action(mut srv, "alpha", 146u64, "list", "many", ""), "/pf_deny")
+        pf_test_assert_clean_err(dispatch_plugin_file_action(mut srv, "alpha", 147u64, "remove", "many", ""), "/pf_deny")
+        pf_test_assert_clean_err(dispatch_plugin_file_action(mut srv, "alpha", 148u64, "remove", "missing.txt", ""), "/pf_deny")
+        pf_test_assert_clean_err(dispatch_plugin_file_action(mut srv, "alpha", 149u64, "list", "src.txt", ""), "/pf_deny")
+        assert srv.logs.len() == 0u64
+    }
+}
+
+test "plugin_files refuses symlinks and non-regular targets across all operations" {
+    provide { std.sys.MemFs } {
+        let srv = pf_test_server("/pf_sym")
+        let pdir = "/pf_sym/plugins/alpha"
+        std.sys.Fs.make_dir_all("$pdir/real_dir")?
+        std.sys.Fs.make_dir_all("/pf_sym/outside/sub")?
+        let keep = std.bytes.of_str("OUTSIDE-KEEP")
+        std.sys.Fs.write("/pf_sym/outside/secret.txt", keep.clone())?
+        std.sys.Fs.write("/pf_sym/outside/sub/item.txt", keep.clone())?
+        std.sys.Fs.write("$pdir/regular.txt", std.bytes.of_str("SAFE"))?
+
+        std.sys.Fs.symlink("/pf_sym/outside/secret.txt", "$pdir/link_file.txt")?
+        std.sys.Fs.symlink("/pf_sym/outside/secret.txt", "$pdir/config.yml")?
+        std.sys.Fs.symlink("/pf_sym/outside/secret.txt", "$pdir/lang.yml")?
+        std.sys.Fs.symlink("/pf_sym/outside", "$pdir/link_dir")?
+        std.sys.Fs.symlink("/pf_sym/outside", "/pf_sym/plugins/sym_owner")?
+
+        // Symlinked owner directory
+        pf_test_assert_clean_err(dispatch_plugin_file_action(mut srv, "sym_owner", 1u64, "read", "secret.txt", ""), "/pf_sym")
+        pf_test_assert_clean_err(dispatch_plugin_file_action(mut srv, "sym_owner", 2u64, "write", "new.txt", "x"), "/pf_sym")
+        pf_test_assert_clean_err(dispatch_plugin_file_action(mut srv, "sym_owner", 3u64, "list", "", ""), "/pf_sym")
+
+        // Symlinked leaf file and config
+        pf_test_assert_clean_err(dispatch_plugin_file_action(mut srv, "alpha", 4u64, "read", "link_file.txt", ""), "/pf_sym")
+        pf_test_assert_clean_err(dispatch_plugin_file_action(mut srv, "alpha", 5u64, "write", "link_file.txt", "bad"), "/pf_sym")
+        pf_test_assert_clean_err(dispatch_plugin_file_action(mut srv, "alpha", 6u64, "append", "link_file.txt", "bad"), "/pf_sym")
+        pf_test_assert_clean_err(dispatch_plugin_file_action(mut srv, "alpha", 7u64, "rename", "link_file.txt", "renamed.txt"), "/pf_sym")
+        pf_test_assert_clean_err(dispatch_plugin_file_action(mut srv, "alpha", 8u64, "rename", "regular.txt", "link_file.txt"), "/pf_sym")
+        pf_test_assert_clean_err(dispatch_plugin_file_action(mut srv, "alpha", 9u64, "remove", "link_file.txt", ""), "/pf_sym")
+        pf_test_assert_clean_err(dispatch_plugin_file_action(mut srv, "alpha", 10u64, "read-config", "config.yml", ""), "/pf_sym")
+        pf_test_assert_clean_err(dispatch_plugin_file_action(mut srv, "alpha", 11u64, "read-config", "lang.yml", ""), "/pf_sym")
+
+        // Symlinked intermediate directory
+        pf_test_assert_clean_err(dispatch_plugin_file_action(mut srv, "alpha", 11u64, "read", "link_dir/secret.txt", ""), "/pf_sym")
+        pf_test_assert_clean_err(dispatch_plugin_file_action(mut srv, "alpha", 12u64, "write", "link_dir/new.txt", "bad"), "/pf_sym")
+        pf_test_assert_clean_err(dispatch_plugin_file_action(mut srv, "alpha", 13u64, "append", "link_dir/secret.txt", "bad"), "/pf_sym")
+        pf_test_assert_clean_err(dispatch_plugin_file_action(mut srv, "alpha", 14u64, "rename", "link_dir/secret.txt", "out.txt"), "/pf_sym")
+        pf_test_assert_clean_err(dispatch_plugin_file_action(mut srv, "alpha", 15u64, "rename", "regular.txt", "link_dir/new.txt"), "/pf_sym")
+        pf_test_assert_clean_err(dispatch_plugin_file_action(mut srv, "alpha", 16u64, "list", "link_dir", ""), "/pf_sym")
+        pf_test_assert_clean_err(dispatch_plugin_file_action(mut srv, "alpha", 17u64, "list", "link_dir/sub", ""), "/pf_sym")
+        pf_test_assert_clean_err(dispatch_plugin_file_action(mut srv, "alpha", 18u64, "remove", "link_dir/secret.txt", ""), "/pf_sym")
+
+        // Directory in place of regular file
+        pf_test_assert_clean_err(dispatch_plugin_file_action(mut srv, "alpha", 19u64, "read", "real_dir", ""), "/pf_sym")
+        pf_test_assert_clean_err(dispatch_plugin_file_action(mut srv, "alpha", 20u64, "write", "real_dir", "bad"), "/pf_sym")
+        pf_test_assert_clean_err(dispatch_plugin_file_action(mut srv, "alpha", 21u64, "append", "real_dir", "bad"), "/pf_sym")
+        pf_test_assert_clean_err(dispatch_plugin_file_action(mut srv, "alpha", 22u64, "rename", "real_dir", "moved_dir"), "/pf_sym")
+        pf_test_assert_clean_err(dispatch_plugin_file_action(mut srv, "alpha", 23u64, "rename", "regular.txt", "real_dir"), "/pf_sym")
+
+        // Outside data and alpha's regular file must remain intact.
+        assert pf_test_bytes_eq(std.sys.Fs.read("/pf_sym/outside/secret.txt")?.view_of(), keep.view_of())
+        assert !(std.sys.Fs.exists("/pf_sym/outside/new.txt")?)
+        assert std.sys.Fs.read_text("$pdir/regular.txt")? == "SAFE"
+        assert srv.logs.len() == 0u64
+    }
+}

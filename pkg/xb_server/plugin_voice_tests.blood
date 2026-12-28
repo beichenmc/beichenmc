@@ -1,0 +1,398 @@
+/// Unit tests for Simple Voice Chat control-plane session handling.
+namespace xb_server
+
+struct VoiceMockState {
+    registers: u64,
+    forgets: u64,
+    last_forgot: u64,
+    polls: u64,
+    shutdowns: u64,
+    cfg_updates: u64,
+    pos_updates: u64,
+    last_pos_actor: u64,
+    last_pos_world: str,
+    last_pos_x: f64,
+    last_pos_y: f64,
+    last_pos_z: f64,
+    last_pos_spec: bool,
+    state_updates: u64,
+    last_state_actor: u64,
+    last_state_disabled: bool,
+    group_updates: u64,
+    last_group_actor: u64,
+    last_group_len: u64,
+    last_group_type: u8,
+    last_port: i32,
+    last_bind_ip: str,
+    next_rc: i32,
+}
+
+fn VoiceMockState.new() -> VoiceMockState {
+    VoiceMockState {
+        registers: 0u64,
+        forgets: 0u64,
+        last_forgot: 0u64,
+        polls: 0u64,
+        shutdowns: 0u64,
+        cfg_updates: 0u64,
+        pos_updates: 0u64,
+        last_pos_actor: 0u64,
+        last_pos_world: "",
+        last_pos_x: 0.0,
+        last_pos_y: 0.0,
+        last_pos_z: 0.0,
+        last_pos_spec: false,
+        state_updates: 0u64,
+        last_state_actor: 0u64,
+        last_state_disabled: false,
+        group_updates: 0u64,
+        last_group_actor: 0u64,
+        last_group_len: 0u64,
+        last_group_type: 0u8,
+        last_port: 0,
+        last_bind_ip: "",
+        next_rc: 1i32,
+    }
+}
+
+priv fn mock_read_f64_le(data: [u8], off: u64) -> f64 {
+    let lo = data[off].to_u64()
+        | (data[off + 1u64].to_u64() << 8)
+        | (data[off + 2u64].to_u64() << 16)
+        | (data[off + 3u64].to_u64() << 24)
+    let hi = data[off + 4u64].to_u64()
+        | (data[off + 5u64].to_u64() << 8)
+        | (data[off + 6u64].to_u64() << 16)
+        | (data[off + 7u64].to_u64() << 24)
+    std.f64.from_bits((hi << 32) | lo)
+}
+
+priv layer HotLoader.VoiceMock(
+    st: std.sync.Shared<std.sync.Mutex<VoiceMockState>>,
+): xb_plugins.HotLoader {
+    fn open(_path: str) -> u64 { 0u64 }
+    fn abi_version(_lib: u64) -> u32 { 0u32 }
+    fn resolve_on_event(_lib: u64) -> u64 { 0u64 }
+    fn invoke_on_event(fn_ptr: u64, ctx_handle: u64) -> i32 {
+        if fn_ptr == xb_plugins.VOICE_POLL_FN_PTR {
+            std.sync.Shared.with_mutex(st) { mut m => m.polls += 1u64 }
+            return 0i32
+        }
+        if fn_ptr == xb_plugins.VOICE_SHUTDOWN_FN_PTR {
+            std.sync.Shared.with_mutex(st) { mut m => m.shutdowns += 1u64 }
+            return 0i32
+        }
+        if fn_ptr == xb_plugins.VOICE_FORGET_FN_PTR {
+            std.sync.Shared.with_mutex(st) { mut m =>
+                m.forgets += 1u64
+                m.last_forgot = ctx_handle
+            }
+            return 0i32
+        }
+        if fn_ptr == xb_plugins.VOICE_CONTROL_FN_PTR {
+            return std.hot.with_box_mut<xb_plugins.VoiceControlBox, i32>(ctx_handle) { mut req =>
+                let data = req.data.view_of()
+                std.sync.Shared.with_mutex(st) { mut m =>
+                    if req.op == xb_plugins.VOICE_OP_SET_CONFIG {
+                        m.cfg_updates += 1u64
+                    } else if req.op == xb_plugins.VOICE_OP_SET_POS && data.len() >= 26u64 {
+                        m.pos_updates += 1u64
+                        m.last_pos_actor = req.actor
+                        m.last_pos_x = mock_read_f64_le(data, 0u64)
+                        m.last_pos_y = mock_read_f64_le(data, 8u64)
+                        m.last_pos_z = mock_read_f64_le(data, 16u64)
+                        m.last_pos_spec = data[24] != 0u8
+                        let wlen = data[25].to_u64()
+                        if data.len() >= 26u64 + wlen {
+                            m.last_pos_world = std.text.from_utf8_slice(data[26u64..(26u64 + wlen)]) catch {
+                                std.Malformed { .. } => { assert false; "" },
+                            }
+                        }
+                    } else if req.op == xb_plugins.VOICE_OP_SET_STATE && data.len() >= 4u64 {
+                        m.state_updates += 1u64
+                        m.last_state_actor = req.actor
+                        m.last_state_disabled = data[0] != 0u8
+                    } else if req.op == xb_plugins.VOICE_OP_SET_GROUP {
+                        m.group_updates += 1u64
+                        m.last_group_actor = req.actor
+                        m.last_group_len = data.len()
+                        m.last_group_type = if data.len() >= 17u64 { data[16] } else { 0u8 }
+                    }
+                }
+                1i32
+            }
+        }
+        if fn_ptr == xb_plugins.VOICE_REGISTER_FN_PTR {
+            let rc = std.sync.Shared.with_mutex(st) { mut m =>
+                m.registers += 1u64
+                m.next_rc
+            }
+            std.hot.with_box_mut<xb_plugins.VoiceRegisterBox, i32>(ctx_handle) { mut req =>
+                std.sync.Shared.with_mutex(st) { mut m =>
+                    m.last_port = req.port
+                    m.last_bind_ip = xb_api.own_str(req.bind_ip)
+                }
+                if rc == 1i32 {
+                    req.secret_out = xb_plugins.VoiceBytes16 {
+                        data: [
+                            0x11u8, 0x22u8, 0x33u8, 0x44u8,
+                            0x55u8, 0x66u8, 0x77u8, 0x88u8,
+                            0x99u8, 0xAAu8, 0xBBu8, 0xCCu8,
+                            0xDDu8, 0xEEu8, 0xFFu8, 0x01u8,
+                        ],
+                    }
+                }
+                rc
+            }
+        } else {
+            xb_api.HOT_RET_ALLOW
+        }
+    }
+    fn invoke_unguarded(_fn_ptr: u64, _ctx_handle: u64) -> i32 { xb_api.HOT_RET_ALLOW }
+    fn close(_lib: u64) -> i32 { 0i32 }
+    fn last_error() -> str { "voice mock" }
+}
+
+priv fn voice_test_uuid_vec(u: xb_proto.Uuid) -> Vec<u8> {
+    let arr = xb_proto.Uuid.to_bytes(u)
+    let out: Vec<u8> = Vec.with_capacity(16u64)
+    for i in 0u64..16u64 {
+        out.push(arr[i])
+    }
+    out
+}
+
+priv fn voice_test_template() -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(20u64)
+    for _ in 0u64..16u64 {
+        out.push(0u8)
+    }
+    out.push(0x6Bu8)
+    out.push(0xC6u8)
+    out.push(0xDEu8)
+    out.push(0xADu8)
+    out
+}
+
+test "voice session enforces owner, uuid identity, bounds, secret redaction, and lifecycle" {
+    let cfg = ServerConfig.default()
+    cfg.compression_threshold = -1
+    let srv = ServerState.minimal(move cfg)
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    let st = std.sync.Shared.new_mutex(VoiceMockState.new())
+    let st_lay = st.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), HotLoader.VoiceMock(st_lay) } {
+        let player = peq_join(mut srv, hub, "VoiceUser")
+        let _ = drain_s2c(hub, player)
+        let session_uuid = match srv.sessions.get_view(player.raw) {
+            .Some(s) => s.uuid,
+            .None => xb_proto.Uuid.nil(),
+        }
+        let good_uuid = voice_test_uuid_vec(session_uuid)
+        let wrong_uuid = voice_test_uuid_vec(xb_proto.Uuid.new(session_uuid.hi ^ 1u64, session_uuid.lo))
+        let tmpl = voice_test_template()
+
+        // Non-xb_voice owner rejected
+        assert !voice_session_action(mut srv, "other_plugin", player.raw, good_uuid.view_of(), "127.0.0.1", 27590, tmpl.view_of())
+        // UUID mismatch rejected
+        assert !voice_session_action(mut srv, VOICE_OWNER_NAME, player.raw, wrong_uuid.view_of(), "127.0.0.1", 27590, tmpl.view_of())
+        // Short template rejected
+        assert !voice_session_action(mut srv, VOICE_OWNER_NAME, player.raw, good_uuid.view_of(), "127.0.0.1", 27590, tmpl.view_of()[0..15])
+        // Invalid port rejected
+        assert !voice_session_action(mut srv, VOICE_OWNER_NAME, player.raw, good_uuid.view_of(), "127.0.0.1", 0, tmpl.view_of())
+        assert srv.hot_plugins.voice_active_actors.is_empty()
+        std.sync.Shared.with_mutex(st) { mut m =>
+            assert m.registers == 0u64
+        }
+
+        // Valid registration emits voicechat:secret without touching plugin_out_messages
+        assert voice_session_action(mut srv, VOICE_OWNER_NAME, player.raw, good_uuid.view_of(), "127.0.0.1", 27590, tmpl.view_of())
+        assert srv.hot_plugins.voice_active_actors.contains(player.raw)
+        assert srv.plugin_out_messages.is_empty()
+        let wire = drain_s2c(hub, player)
+        assert s5_count_pkt(wire.view_of(), PLAY_CB_CUSTOM_PAYLOAD_ID) == 1u64
+
+        // Tick polls once active
+        voice_on_tick(mut srv)
+        // Reload/unload of unrelated owner does not clear xb_voice
+        voice_forget_owner(mut srv, "other_plugin")
+        assert srv.hot_plugins.voice_active_actors.contains(player.raw)
+        // Quit forgets actor
+        voice_on_player_quit(mut srv, player.raw)
+        assert srv.hot_plugins.voice_active_actors.is_empty()
+
+        // Re-register and clear via owner reload
+        assert voice_session_action(mut srv, VOICE_OWNER_NAME, player.raw, good_uuid.view_of(), "127.0.0.1", 27590, tmpl.view_of())
+        voice_forget_owner(mut srv, VOICE_OWNER_NAME)
+        assert srv.hot_plugins.voice_active_actors.is_empty()
+
+        // Re-register and clear via shutdown
+        assert voice_session_action(mut srv, VOICE_OWNER_NAME, player.raw, good_uuid.view_of(), "127.0.0.1", 27590, tmpl.view_of())
+        voice_on_shutdown(mut srv)
+        assert srv.hot_plugins.voice_active_actors.is_empty()
+
+        std.sync.Shared.with_mutex(st) { mut m =>
+            assert m.registers == 3u64
+            assert m.polls == 1u64
+            assert m.forgets == 1u64
+            assert m.last_forgot == player.raw
+            assert m.shutdowns == 2u64
+            assert m.pos_updates == 4u64
+            assert m.last_pos_actor == player.raw
+            assert m.last_port == 27590
+            assert m.last_bind_ip == "127.0.0.1"
+        }
+    }
+    std.sync.Shared.release_mutex(move st_lay)
+    std.sync.Shared.release_mutex(move st)
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+priv fn voice_test_state_payload(
+    disabled: bool,
+    disconnected: bool,
+    has_group: bool,
+    group_type: u8,
+    group_byte: u8,
+    max_dist: f64,
+    whisper_dist: f64,
+    broadcast_range: f64,
+    keep_alive_ms: i32,
+    spectator_interaction: bool,
+    allow_pings: bool,
+) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(VOICE_CTRL_STATE_LEN)
+    b.push_byte(0x58u8)
+    b.push_byte(0x42u8)
+    b.push_byte(0x56u8)
+    b.push_byte(0x31u8)
+    b.push_byte(VOICE_CTRL_STATE_VERSION)
+    let flags: u8 = 0u8
+    if disabled { flags = flags | VOICE_CTRL_FLAG_DISABLED }
+    if disconnected { flags = flags | VOICE_CTRL_FLAG_DISCONNECTED }
+    if has_group { flags = flags | VOICE_CTRL_FLAG_HAS_GROUP }
+    if spectator_interaction { flags = flags | VOICE_CTRL_FLAG_SPECTATOR_INTERACTION }
+    if allow_pings { flags = flags | VOICE_CTRL_FLAG_ALLOW_PINGS }
+    b.push_byte(flags)
+    b.push_byte(group_type)
+    b.push_byte(0u8)
+    for _ in 0u64..16u64 {
+        b.push_byte(if has_group { group_byte } else { 0u8 })
+    }
+    b.push_u64_be(std.f64.to_bits(max_dist))
+    b.push_u64_be(std.f64.to_bits(whisper_dist))
+    b.push_u64_be(std.f64.to_bits(broadcast_range))
+    b.push_u32_be(keep_alive_ms.cast_unsigned())
+    std.bytes.Bytes.into_vec(move b)
+}
+
+test "voice delivery pushes authoritative pos/world/spectator and the UDP transport control ops" {
+    let cfg = ServerConfig.default()
+    cfg.compression_threshold = -1
+    let srv = ServerState.minimal(move cfg)
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    let st = std.sync.Shared.new_mutex(VoiceMockState.new())
+    let st_lay = st.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), HotLoader.VoiceMock(st_lay) } {
+        let player = peq_join(mut srv, hub, "VoiceRouted")
+        let _ = drain_s2c(hub, player)
+        let session_uuid = match srv.sessions.get_view(player.raw) {
+            .Some(s) => s.uuid,
+            .None => xb_proto.Uuid.nil(),
+        }
+        let good_uuid = voice_test_uuid_vec(session_uuid)
+        let wrong_uuid = voice_test_uuid_vec(xb_proto.Uuid.new(session_uuid.hi ^ 1u64, session_uuid.lo))
+        let tmpl = voice_test_template()
+        let grp_state = voice_test_state_payload(
+            true, false, true, xb_plugins.VOICE_GROUP_ISOLATED, 0xABu8,
+            60.0, 18.0, -1.0, 1000, false, true,
+        )
+
+        // State update before registration is rejected.
+        assert !voice_session_action(mut srv, VOICE_OWNER_NAME, player.raw, good_uuid.view_of(), VOICE_CTRL_STATE_IP, 0, grp_state.view_of())
+
+        // Register session -> initial authoritative position pushed.
+        assert voice_session_action(mut srv, VOICE_OWNER_NAME, player.raw, good_uuid.view_of(), "127.0.0.1", 27590, tmpl.view_of())
+        let _ = drain_s2c(hub, player)
+
+        // Wrong owner, wrong UUID, non-zero port, short payload, bad distance rejected with no packet emitted.
+        assert !voice_session_action(mut srv, "evil_plugin", player.raw, good_uuid.view_of(), VOICE_CTRL_STATE_IP, 0, grp_state.view_of())
+        assert !voice_session_action(mut srv, VOICE_OWNER_NAME, player.raw, wrong_uuid.view_of(), VOICE_CTRL_STATE_IP, 0, grp_state.view_of())
+        assert !voice_session_action(mut srv, VOICE_OWNER_NAME, player.raw, good_uuid.view_of(), VOICE_CTRL_STATE_IP, 27590, grp_state.view_of())
+        assert !voice_session_action(mut srv, VOICE_OWNER_NAME, player.raw, good_uuid.view_of(), VOICE_CTRL_STATE_IP, 0, grp_state.view_of()[0..16])
+        let bad_dist = voice_test_state_payload(
+            false, false, false, xb_plugins.VOICE_GROUP_NORMAL, 0u8,
+            0.0, 24.0, -1.0, 1000, false, true,
+        )
+        assert !voice_session_action(mut srv, VOICE_OWNER_NAME, player.raw, good_uuid.view_of(), VOICE_CTRL_STATE_IP, 0, bad_dist.view_of())
+        std.sync.Shared.with_mutex(st) { mut m =>
+            assert m.cfg_updates == 0u64
+            assert m.state_updates == 0u64
+            assert m.group_updates == 0u64
+        }
+
+        // Valid state update dispatches config + state + group and emits NO custom payload.
+        assert voice_session_action(mut srv, VOICE_OWNER_NAME, player.raw, good_uuid.view_of(), VOICE_CTRL_STATE_IP, 0, grp_state.view_of())
+        let after_state_wire = drain_s2c(hub, player)
+        assert after_state_wire.is_empty()
+        std.sync.Shared.with_mutex(st) { mut m =>
+            assert m.cfg_updates == 1u64
+            assert m.state_updates == 1u64
+            assert m.last_state_actor == player.raw
+            assert m.last_state_disabled
+            assert m.group_updates == 1u64
+            assert m.last_group_actor == player.raw
+            assert m.last_group_len == 17u64
+            assert m.last_group_type == xb_plugins.VOICE_GROUP_ISOLATED
+        }
+
+        // Clearing group sends empty payload to VOICE_OP_SET_GROUP.
+        let clear_grp = voice_test_state_payload(
+            false, false, false, xb_plugins.VOICE_GROUP_NORMAL, 0u8,
+            48.0, 24.0, -1.0, 1000, false, true,
+        )
+        assert voice_session_action(mut srv, VOICE_OWNER_NAME, player.raw, good_uuid.view_of(), VOICE_CTRL_STATE_IP, 0, clear_grp.view_of())
+        std.sync.Shared.with_mutex(st) { mut m =>
+            assert m.group_updates == 2u64
+            assert m.last_group_len == 0u64
+            assert !m.last_state_disabled
+        }
+
+        // Update authoritative session position and gamemode, then tick.
+        if srv.sessions.remove(player.raw) is .Some(s) {
+            s.x = 12.5
+            s.y = 64.0
+            s.z = -3.25
+            s.vitals.gamemode = .Spectator
+            srv.sessions.insert(player.raw, move s)
+        }
+        voice_on_tick(mut srv)
+        std.sync.Shared.with_mutex(st) { mut m =>
+            assert m.pos_updates == 2u64
+            assert m.last_pos_actor == player.raw
+            assert m.last_pos_world == "world"
+            assert m.last_pos_x == 12.5
+            assert m.last_pos_y == 64.0
+            assert m.last_pos_z == -3.25
+            assert m.last_pos_spec
+            assert m.polls == 1u64
+        }
+
+        // Dropping actor from play_conns causes tick to prune and forget without polling empty set.
+        let _ = srv.play_conns.remove(player.raw)
+        voice_on_tick(mut srv)
+        assert srv.hot_plugins.voice_active_actors.is_empty()
+        std.sync.Shared.with_mutex(st) { mut m =>
+            assert m.forgets == 1u64
+            assert m.last_forgot == player.raw
+            assert m.polls == 1u64
+        }
+    }
+    std.sync.Shared.release_mutex(move st_lay)
+    std.sync.Shared.release_mutex(move st)
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}

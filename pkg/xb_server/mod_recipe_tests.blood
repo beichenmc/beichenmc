@@ -1,0 +1,591 @@
+/// Regression tests for live custom recipe registration, component-aware matching,
+/// recipe book resynchronization, disabled-recipe gating, and 2x2 / 3x3 / empty controls.
+namespace xb_server
+
+priv fn mr_test_item_rec(id: u32, name: str, max_stack: u8) -> xb_data.ItemRecord {
+    xb_data.ItemRecord {
+        id,
+        name: xb_api.own_str(name),
+        max_stack_size: max_stack,
+        block_id: .None,
+        components: "",
+    }
+}
+
+priv fn mr_test_attach_items(mut srv: ServerState) {
+    let items: Vec<xb_data.ItemRecord> = [
+        mr_test_item_rec(xb_menu.FALLBACK_OAK_LOG, "minecraft:oak_log", 64u8),
+        mr_test_item_rec(xb_menu.FALLBACK_OAK_PLANKS, "minecraft:oak_planks", 64u8),
+        mr_test_item_rec(xb_menu.FALLBACK_STICK, "minecraft:stick", 64u8),
+        mr_test_item_rec(xb_menu.FALLBACK_CRAFTING_TABLE, "minecraft:crafting_table", 64u8),
+        mr_test_item_rec(xb_menu.FALLBACK_COBBLESTONE, "minecraft:cobblestone", 64u8),
+        mr_test_item_rec(xb_menu.FALLBACK_IRON_INGOT, "minecraft:iron_ingot", 64u8),
+        mr_test_item_rec(xb_menu.FALLBACK_GOLD_INGOT, "minecraft:gold_ingot", 64u8),
+        mr_test_item_rec(xb_menu.FALLBACK_DIAMOND, "minecraft:diamond", 64u8),
+        mr_test_item_rec(xb_menu.FALLBACK_APPLE, "minecraft:apple", 64u8),
+        mr_test_item_rec(xb_menu.FALLBACK_GOLDEN_APPLE, "minecraft:golden_apple", 64u8),
+        mr_test_item_rec(xb_menu.FALLBACK_STONE, "minecraft:stone", 64u8),
+        mr_test_item_rec(xb_menu.FALLBACK_GLISTERING_MELON, "minecraft:glistering_melon_slice", 64u8),
+        mr_test_item_rec(200u32, "minecraft:player_head", 64u8),
+        mr_test_item_rec(201u32, "minecraft:gold_block", 64u8),
+        mr_test_item_rec(202u32, "minecraft:melon_slice", 64u8),
+    ]
+    let by_name: Map<str, u32> = Map.new()
+    for i in 0..items.len() {
+        by_name.insert(xb_api.own_str(items[i].name), items[i].id)
+    }
+    srv.item_registry = .Some(xb_data.ItemRegistry { items, by_name })
+}
+
+priv fn mr_test_attach_blocks(mut srv: ServerState) {
+    let json = """
+    {"state_fields":["props","destroy_speed","explosion_resistance","light","light_damp","occludes","solid","blocks_motion","random_tick","air","replaceable","liquid","extra"],"shapes":[],"blocks":[{"name":"minecraft:air","id":0,"friction":0.6,"speed_factor":1.0,"jump_factor":1.0,"explosion_resistance":0.0,"bounce_restitution":0.0,"property_keys":[],"property_values":[],"state_min":0,"state_max":0,"default_state":0,"has_block_entity":false},{"name":"minecraft:crafting_table","id":1,"item":"minecraft:crafting_table","friction":0.6,"speed_factor":1.0,"jump_factor":1.0,"explosion_resistance":2.5,"bounce_restitution":0.0,"property_keys":[],"property_values":[],"state_min":1,"state_max":1,"default_state":1,"has_block_entity":false}],"states":[[[],0.0,0.0,0,0,false,false,false,false,true,true,false,0],[[],2.5,2.5,0,0,false,true,true,false,false,false,false,0]]}
+    """
+    let reg_opt: Option<xb_data.BlockRegistry> = try {
+        .Some(xb_data.BlockRegistry.parse(std.bytes.of_str(json).view_of(), "mem:mr_blocks.json")?)
+    } catch {
+        err => { let _ = err; .None },
+    }
+    assert reg_opt.is_some()
+    srv.block_registry = move reg_opt
+}
+
+priv fn mr_test_custom_id(stack: xb_menu.ItemStack) -> Option<str> {
+    if xb_menu.is_empty(stack) {
+        return .None
+    }
+    let .Some(.Compound(data)) = stack.components.get_view("minecraft:custom_data") else {
+        return .None
+    }
+    data.get_str("beichen:item_id")
+}
+
+priv fn mr_test_make_custom_stack(srv: ServerState, id: str, count: u8) -> xb_menu.ItemStack {
+    let .Some(reg) = srv.hot_plugins.mod_runtime.registry.get_item(id) else {
+        return xb_menu.ItemStack.empty()
+    }
+    mod_build_custom_item_stack(srv, reg, count) ?? xb_menu.ItemStack.empty()
+}
+
+test "mod_recipes 2x2 gold_block plus melon_slice registers live, preserves components, consumes exact grid" {
+    let srv = ServerState.minimal(ServerConfig.default())
+    mr_test_attach_items(mut srv)
+    let melon_def = xb_api.CustomItemDef.new("demo:gold_melon", "minecraft:glistering_melon_slice", "Gold Melon")
+    let recipe_def = xb_api.CustomRecipeDef {
+        id: "demo:recipe_gold_melon",
+        kind: "shapeless",
+        pattern: [],
+        ingredients: ["minecraft:gold_block", "minecraft:melon_slice"],
+        result_item: "demo:gold_melon",
+        result_count: 1u8,
+        experience: 0.0f32,
+        cooking_ticks: 0u32,
+    }
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let cid = join_offline_player(mut srv, hub, "Craft2x2")
+        let _ = drain_s2c(hub, cid)
+        let acts: Vec<xb_api.PluginAction> = [
+            .ModRegisterItem { def: melon_def },
+            .ModRegisterRecipe { def: recipe_def },
+        ]
+        apply_plugin_actions(mut srv, acts.view_of())
+        let frames = drain_s2c(hub, cid)
+        assert s5_count_pkt(frames.view_of(), RB_PKT_UPDATE_RECIPES) >= 1u64
+        assert srv.recipes.display_by_recipe.contains("demo:recipe_gold_melon")
+        assert srv.hot_plugins.mod_runtime.registry.get_recipe("demo:recipe_gold_melon").is_some()
+
+        // Put 2 gold blocks in slot 1 and 2 melon slices in slot 2 of the 2x2 inventory grid.
+        if srv.sessions.remove(cid.raw) is .Some(s) {
+            s.inventory.slots[1] = xb_menu.ItemStack.new(201u32, 2u8, 64u8)
+            s.inventory.slots[2] = xb_menu.ItemStack.new(202u32, 2u8, 64u8)
+            srv.sessions.insert(cid.raw, move s)
+        }
+        let g2: Vec<xb_menu.ItemStack> = [
+            xb_menu.ItemStack.new(201u32, 2u8, 64u8),
+            xb_menu.ItemStack.new(202u32, 2u8, 64u8),
+            xb_menu.ItemStack.empty(),
+            xb_menu.ItemStack.empty(),
+        ]
+        if xb_menu.match_crafting_grid(srv.recipes, 2u64, 2u64, g2.view_of()) is .Some(prev) {
+            assert prev.item_id == xb_menu.FALLBACK_GLISTERING_MELON
+            assert prev.count == 1u8
+            assert mr_test_custom_id(prev) == .Some("demo:gold_melon")
+        } else {
+            assert false
+        }
+
+        // Ordinary Pickup click consumes exactly 1 of each ingredient and puts tagged item on cursor.
+        handle_container_click_pkt(mut srv, cid.raw, xb_proto.ContainerClick {
+            container_id: 0, state_id: 0, slot_num: 0i16, button_num: 0i8, container_input: 0,
+            changed_slots: [], carried_item: .Empty,
+        })
+        if srv.sessions.get_view(cid.raw) is .Some(s) {
+            assert s.inventory.cursor.item_id == xb_menu.FALLBACK_GLISTERING_MELON
+            assert s.inventory.cursor.count == 1u8
+            assert mr_test_custom_id(s.inventory.cursor) == .Some("demo:gold_melon")
+            assert s.inventory.slots[1].count == 1u8
+            assert s.inventory.slots[2].count == 1u8
+        } else {
+            assert false
+        }
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "mod_recipes 3x3 tagged golden head preview, pickup, and shift-click consume all ingredients" {
+    let srv = ServerState.minimal(ServerConfig.default())
+    mr_test_attach_items(mut srv)
+    let head_def = xb_api.CustomItemDef.new("demo:golden_head", "minecraft:golden_apple", "Golden Head")
+    head_def.enchantment_glint = true
+    let recipe_def = xb_api.CustomRecipeDef {
+        id: "demo:recipe_golden_head",
+        kind: "shaped",
+        pattern: ["GGG", "GHG", "GGG"],
+        ingredients: ["G=minecraft:gold_ingot", "H=minecraft:player_head"],
+        result_item: "demo:golden_head",
+        result_count: 1u8,
+        experience: 0.0f32,
+        cooking_ticks: 0u32,
+    }
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let cid = join_offline_player(mut srv, hub, "HeadCrafter")
+        let _ = drain_s2c(hub, cid)
+        let acts: Vec<xb_api.PluginAction> = [
+            .ModRegisterItem { def: head_def },
+            .ModRegisterRecipe { def: recipe_def },
+        ]
+        apply_plugin_actions(mut srv, acts.view_of())
+
+        // A player joining after registration receives the shaped golden head display
+        // WITH its output component patch in the initial PLAY_CB_RECIPE_BOOK_ADD packet.
+        let joiner = join_offline_player(mut srv, hub, "JoinBook")
+        let join_frames = drain_s2c(hub, joiner)
+        assert s5_count_pkt(join_frames.view_of(), xb_proto.PLAY_CB_RECIPE_BOOK_ADD) >= 1u64
+        let id_needle = std.bytes.of_str("demo:golden_head")
+        let saw_head_comp = false
+        for fi in 0..join_frames.len() {
+            let pid_opt: Option<i32> = try {
+                let (pid, _) = read_pkt_id(join_frames[fi].view_of())?
+                .Some(pid)
+            } catch {
+                err => { let _ = err; .None },
+            }
+            if pid_opt == .Some(xb_proto.PLAY_CB_RECIPE_BOOK_ADD) {
+                if mod_test_bytes_contains(join_frames[fi].view_of(), id_needle.view_of()) {
+                    saw_head_comp = true
+                    break
+                }
+            }
+        }
+        assert saw_head_comp
+
+        // Open a live 3x3 crafting table session backed by a real table block, with 2 sets of ingredients.
+        mr_test_attach_blocks(mut srv)
+        let tpos = xb_math.BlockPos.new(0, 64, 0)
+        ensure_chunk_loaded(mut srv, tpos.chunk_pos())
+        let _ = srv.world.set_block(tpos, 1u32)
+        let ct = xb_menu.CraftingTableSession.new()
+        for gi in 0u64..9u64 {
+            if gi == 4u64 {
+                ct.grid[gi] = xb_menu.ItemStack.new(200u32, 2u8, 64u8)
+            } else {
+                ct.grid[gi] = xb_menu.ItemStack.new(xb_menu.FALLBACK_GOLD_INGOT, 2u8, 64u8)
+            }
+        }
+        xb_menu.update_crafting_table(mut ct, srv.recipes)
+        assert ct.result.item_id == xb_menu.FALLBACK_GOLDEN_APPLE
+        assert ct.result.count == 1u8
+        assert mr_test_custom_id(ct.result) == .Some("demo:golden_head")
+        srv.craft_tables.insert(cid.raw, move ct)
+        if srv.sessions.remove(cid.raw) is .Some(s) {
+            s.x = 0.5
+            s.y = 64.0
+            s.z = 0.5
+            s.open_container_id = 1
+            s.open_container_kind = OPEN_CONT_CRAFTING
+            s.open_container_pos = tpos.pack_long()
+            srv.sessions.insert(cid.raw, move s)
+        }
+
+        // Shift-click (QuickMove, container_input = 1) crafts both golden heads and consumes all 18 items.
+        handle_container_click_pkt(mut srv, cid.raw, xb_proto.ContainerClick {
+            container_id: 1, state_id: 0, slot_num: 0i16, button_num: 0i8, container_input: 1,
+            changed_slots: [], carried_item: .Empty,
+        })
+        if srv.craft_tables.get_view(cid.raw) is .Some(ct_after) {
+            for gi in 0u64..9u64 {
+                assert xb_menu.is_empty(ct_after.grid[gi])
+            }
+            assert xb_menu.is_empty(ct_after.result)
+        } else {
+            assert false
+        }
+        if srv.sessions.get_view(cid.raw) is .Some(s) {
+            let total_heads: u32 = 0u32
+            for si in 9u64..45u64 {
+                let st = s.inventory.slots[si]
+                if !xb_menu.is_empty(st) && st.item_id == xb_menu.FALLBACK_GOLDEN_APPLE {
+                    assert mr_test_custom_id(st) == .Some("demo:golden_head")
+                    total_heads += st.count.to_u32()
+                }
+            }
+            assert total_heads == 2u32
+        } else {
+            assert false
+        }
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "mod_recipes component tag denial, disabled vanilla gate, empty hotbar control, and invalid defs" {
+    let srv = ServerState.minimal(ServerConfig.default())
+    mr_test_attach_items(mut srv)
+    let tagged_a = xb_api.CustomItemDef.new("demo:relic_a", "minecraft:apple", "Relic A")
+    let tagged_b = xb_api.CustomItemDef.new("demo:relic_b", "minecraft:apple", "Relic B")
+    let reward = xb_api.CustomItemDef.new("demo:relic_core", "minecraft:diamond", "Relic Core")
+    let req_tagged_a = xb_api.CustomRecipeDef {
+        id: "demo:recipe_requires_a",
+        kind: "shapeless",
+        pattern: [],
+        ingredients: ["demo:relic_a", "minecraft:gold_ingot"],
+        result_item: "demo:relic_core",
+        result_count: 1u8,
+        experience: 0.0f32,
+        cooking_ticks: 0u32,
+    }
+    let req_vanilla_head = xb_api.CustomRecipeDef {
+        id: "demo:recipe_vanilla_apple_only",
+        kind: "shapeless",
+        pattern: [],
+        ingredients: ["vanilla:minecraft:apple", "minecraft:stick"],
+        result_item: "minecraft:emerald",
+        result_count: 1u8,
+        experience: 0.0f32,
+        cooking_ticks: 0u32,
+    }
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let cid = join_offline_player(mut srv, hub, "GateCheck")
+        let _ = drain_s2c(hub, cid)
+        let acts: Vec<xb_api.PluginAction> = [
+            .ModRegisterItem { def: tagged_a },
+            .ModRegisterItem { def: tagged_b },
+            .ModRegisterItem { def: reward },
+            .ModRegisterRecipe { def: req_tagged_a },
+        ]
+        apply_plugin_actions(mut srv, acts.view_of())
+
+        // Same base material (vanilla apple) or different tag (demo:relic_b) must be DENIED.
+        let vanilla_grid: Vec<xb_menu.ItemStack> = [
+            xb_menu.ItemStack.new(xb_menu.FALLBACK_APPLE, 1u8, 64u8),
+            xb_menu.ItemStack.new(xb_menu.FALLBACK_GOLD_INGOT, 1u8, 64u8),
+            xb_menu.ItemStack.empty(),
+            xb_menu.ItemStack.empty(),
+        ]
+        assert xb_menu.match_crafting_grid(srv.recipes, 2u64, 2u64, vanilla_grid.view_of()).is_none()
+
+        let wrong_tag_grid: Vec<xb_menu.ItemStack> = [
+            mr_test_make_custom_stack(srv, "demo:relic_b", 1u8),
+            xb_menu.ItemStack.new(xb_menu.FALLBACK_GOLD_INGOT, 1u8, 64u8),
+            xb_menu.ItemStack.empty(),
+            xb_menu.ItemStack.empty(),
+        ]
+        assert xb_menu.match_crafting_grid(srv.recipes, 2u64, 2u64, wrong_tag_grid.view_of()).is_none()
+
+        let right_tag_grid: Vec<xb_menu.ItemStack> = [
+            mr_test_make_custom_stack(srv, "demo:relic_a", 1u8),
+            xb_menu.ItemStack.new(xb_menu.FALLBACK_GOLD_INGOT, 1u8, 64u8),
+            xb_menu.ItemStack.empty(),
+            xb_menu.ItemStack.empty(),
+        ]
+        let matched = xb_menu.match_crafting_grid(srv.recipes, 2u64, 2u64, right_tag_grid.view_of())
+        assert matched.is_some()
+        if matched is .Some(out) {
+            assert mr_test_custom_id(out) == .Some("demo:relic_core")
+        }
+
+        // Invalid definitions must be rejected with no vanilla replacement.
+        let invalid_missing_res = xb_api.CustomRecipeDef {
+            id: "demo:bad_missing_result",
+            kind: "shapeless",
+            pattern: [],
+            ingredients: ["minecraft:oak_log"],
+            result_item: "demo:does_not_exist",
+            result_count: 1u8,
+            experience: 0.0f32,
+            cooking_ticks: 0u32,
+        }
+        assert !mod_register_custom_recipe(mut srv, "demo", invalid_missing_res)
+        assert srv.hot_plugins.mod_runtime.registry.get_recipe("demo:bad_missing_result").is_none()
+        assert !srv.recipes.display_by_recipe.contains("demo:bad_missing_result")
+        assert !mod_register_custom_recipe(mut srv, "demo", req_vanilla_head)
+
+        // Ordinary empty result with ingredients in hotbar must do nothing (no hotbar fallback).
+        if srv.sessions.remove(cid.raw) is .Some(s) {
+            s.inventory.slots[36] = xb_menu.ItemStack.new(xb_menu.FALLBACK_OAK_LOG, 4u8, 64u8)
+            srv.sessions.insert(cid.raw, move s)
+        }
+        handle_container_click_pkt(mut srv, cid.raw, xb_proto.ContainerClick {
+            container_id: 0, state_id: 0, slot_num: 0i16, button_num: 0i8, container_input: 0,
+            changed_slots: [], carried_item: .Empty,
+        })
+        if srv.sessions.get_view(cid.raw) is .Some(s) {
+            assert xb_menu.is_empty(s.inventory.cursor)
+            assert s.inventory.slots[36].count == 4u8
+        } else {
+            assert false
+        }
+
+        // Vanilla recipe works when enabled, blocked when disabled, restored when re-enabled.
+        let log_grid: Vec<xb_menu.ItemStack> = [
+            xb_menu.ItemStack.new(xb_menu.FALLBACK_OAK_LOG, 1u8, 64u8),
+            xb_menu.ItemStack.empty(),
+            xb_menu.ItemStack.empty(),
+            xb_menu.ItemStack.empty(),
+        ]
+        assert xb_menu.match_crafting_grid(srv.recipes, 2u64, 2u64, log_grid.view_of()).is_some()
+        assert mod_set_recipe_enabled(mut srv, "fallback:oak_planks", false)
+        assert xb_menu.match_crafting_grid(srv.recipes, 2u64, 2u64, log_grid.view_of()).is_none()
+        assert !srv.recipes.display_by_recipe.contains("fallback:oak_planks")
+        assert mod_set_recipe_enabled(mut srv, "fallback:oak_planks", true)
+        assert xb_menu.match_crafting_grid(srv.recipes, 2u64, 2u64, log_grid.view_of()).is_some()
+
+        // Live reload replaces entry and bumps generation; remove/unload cleans both tables.
+        let gen_before = srv.recipes.generation
+        let updated = xb_api.CustomRecipeDef {
+            id: "demo:recipe_requires_a",
+            kind: "shapeless",
+            pattern: [],
+            ingredients: ["demo:relic_a", "minecraft:gold_ingot"],
+            result_item: "demo:relic_core",
+            result_count: 2u8,
+            experience: 0.0f32,
+            cooking_ticks: 0u32,
+        }
+        assert mod_register_custom_recipe(mut srv, "demo", updated)
+        assert srv.recipes.generation > gen_before
+        if xb_menu.match_crafting_grid(srv.recipes, 2u64, 2u64, right_tag_grid.view_of()) is .Some(out2) {
+            assert out2.count == 2u8
+            assert mr_test_custom_id(out2) == .Some("demo:relic_core")
+        } else {
+            assert false
+        }
+        assert mod_remove_custom_recipe(mut srv, "demo:recipe_requires_a")
+        assert srv.hot_plugins.mod_runtime.registry.get_recipe("demo:recipe_requires_a").is_none()
+        assert !srv.recipes.display_by_recipe.contains("demo:recipe_requires_a")
+        assert xb_menu.match_crafting_grid(srv.recipes, 2u64, 2u64, right_tag_grid.view_of()).is_none()
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "mod_recipes sdk live remove, owner-safe reload, cross-owner denial, and scoped vanilla suppression" {
+    let srv = ServerState.minimal(ServerConfig.default())
+    mr_test_attach_items(mut srv)
+    let alpha_item = xb_api.CustomItemDef.new("alpha:gem", "minecraft:emerald", "Alpha Gem")
+    let alpha_recipe = xb_api.CustomRecipeDef {
+        id: "alpha:gem_craft",
+        kind: "shapeless",
+        pattern: [],
+        ingredients: ["minecraft:oak_log", "minecraft:stick"],
+        result_item: "alpha:gem",
+        result_count: 1u8,
+        experience: 0.0f32,
+        cooking_ticks: 0u32,
+    }
+    let alpha_bad_reload = xb_api.CustomRecipeDef {
+        id: "alpha:gem_craft",
+        kind: "shapeless",
+        pattern: [],
+        ingredients: ["minecraft:oak_log"],
+        result_item: "alpha:missing_item",
+        result_count: 1u8,
+        experience: 0.0f32,
+        cooking_ticks: 0u32,
+    }
+    let beta_hijack = xb_api.CustomRecipeDef {
+        id: "alpha:gem_craft",
+        kind: "shapeless",
+        pattern: [],
+        ingredients: ["minecraft:stick"],
+        result_item: "minecraft:diamond",
+        result_count: 4u8,
+        experience: 0.0f32,
+        cooking_ticks: 0u32,
+    }
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let cid = join_offline_player(mut srv, hub, "OwnerCheck")
+        let _ = drain_s2c(hub, cid)
+
+        // Register alpha item + recipe through production owner-attributed dispatch.
+        let alpha_reg_acts: Vec<xb_api.PluginAction> = [
+            .ModRegisterItem { def: alpha_item },
+            .ModRegisterRecipe { def: alpha_recipe },
+        ]
+        mod_apply_actions_for_owner(mut srv, "alpha", move alpha_reg_acts)
+        let gem_grid: Vec<xb_menu.ItemStack> = [
+            xb_menu.ItemStack.new(xb_menu.FALLBACK_OAK_LOG, 1u8, 64u8),
+            xb_menu.ItemStack.new(xb_menu.FALLBACK_STICK, 1u8, 64u8),
+            xb_menu.ItemStack.empty(),
+            xb_menu.ItemStack.empty(),
+        ]
+        assert xb_menu.match_crafting_grid(srv.recipes, 2u64, 2u64, gem_grid.view_of()).is_some()
+        assert srv.hot_plugins.mod_runtime.registry.get_recipe("alpha:gem_craft").is_some()
+
+        // Invalid reload through production path must NOT delete alpha's existing valid recipe.
+        assert mod_apply_action_for_owner(mut srv, "alpha", .ModRegisterRecipe { def: alpha_bad_reload })
+        assert srv.hot_plugins.mod_runtime.registry.get_recipe("alpha:gem_craft").is_some()
+        assert xb_menu.match_crafting_grid(srv.recipes, 2u64, 2u64, gem_grid.view_of()).is_some()
+
+        // Cross-owner overwrite, disable, and remove by beta must be blocked.
+        assert mod_apply_action_for_owner(mut srv, "beta", .ModRegisterRecipe { def: beta_hijack })
+        if srv.hot_plugins.mod_runtime.registry.get_recipe("alpha:gem_craft") is .Some(rc) {
+            assert rc.mod_id == "alpha"
+            assert rc.def.result_item == "alpha:gem"
+        } else {
+            assert false
+        }
+        let beta_ctx = xb_api.HotPluginContext.new("beta")
+        beta_ctx.set_recipe_enabled("alpha:gem_craft", false)
+        beta_ctx.remove_custom_recipe("alpha:gem_craft")
+        mod_apply_actions_for_owner(mut srv, "beta", move beta_ctx.actions)
+        assert xb_menu.match_crafting_grid(srv.recipes, 2u64, 2u64, gem_grid.view_of()).is_some()
+        assert srv.hot_plugins.mod_runtime.registry.get_recipe("alpha:gem_craft").is_some()
+
+        // Scoped vanilla suppression: alpha and beta both suppress fallback:oak_planks;
+        // beta lifting its suppression or unloading must keep alpha's suppression active.
+        let log_grid: Vec<xb_menu.ItemStack> = [
+            xb_menu.ItemStack.new(xb_menu.FALLBACK_OAK_LOG, 1u8, 64u8),
+            xb_menu.ItemStack.empty(),
+            xb_menu.ItemStack.empty(),
+            xb_menu.ItemStack.empty(),
+        ]
+        assert xb_menu.match_crafting_grid(srv.recipes, 2u64, 2u64, log_grid.view_of()).is_some()
+        let alpha_dis = xb_api.HotPluginContext.new("alpha")
+        alpha_dis.set_recipe_enabled("fallback:oak_planks", false)
+        mod_apply_actions_for_owner(mut srv, "alpha", move alpha_dis.actions)
+        assert xb_menu.match_crafting_grid(srv.recipes, 2u64, 2u64, log_grid.view_of()).is_none()
+
+        let beta_ctx2 = xb_api.HotPluginContext.new("beta")
+        beta_ctx2.set_recipe_enabled("fallback:oak_planks", true)
+        mod_apply_actions_for_owner(mut srv, "beta", move beta_ctx2.actions)
+        assert xb_menu.match_crafting_grid(srv.recipes, 2u64, 2u64, log_grid.view_of()).is_none()
+
+        let beta_dis = xb_api.HotPluginContext.new("beta")
+        beta_dis.set_recipe_enabled("fallback:oak_planks", false)
+        mod_apply_actions_for_owner(mut srv, "beta", move beta_dis.actions)
+        let _ = mod_remove_owner_recipes(mut srv, "beta")
+        assert xb_menu.match_crafting_grid(srv.recipes, 2u64, 2u64, log_grid.view_of()).is_none()
+
+        // Unloading alpha releases alpha's custom recipe and vanilla suppression.
+        let _ = mod_remove_owner_recipes(mut srv, "alpha")
+        assert srv.hot_plugins.mod_runtime.registry.get_recipe("alpha:gem_craft").is_none()
+        assert xb_menu.match_crafting_grid(srv.recipes, 2u64, 2u64, gem_grid.view_of()).is_none()
+        assert xb_menu.match_crafting_grid(srv.recipes, 2u64, 2u64, log_grid.view_of()).is_some()
+        // Non-crafting registration (alpha:gem item) is preserved across recipe removal.
+        assert srv.hot_plugins.mod_runtime.registry.get_item("alpha:gem").is_some()
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "cold bootstrap loads static vanilla recipes before plugin registrations and survives world open" {
+    let srv = ServerState.minimal(ServerConfig.default())
+    mr_test_attach_items(mut srv)
+    mr_test_attach_blocks(mut srv)
+    srv.config.vanilla_data_dir = .Some("vd")
+    srv.config.world_dir = .None
+    let recipes_json = """
+    [{"_id":"minecraft:test_oak_planks","type":"minecraft:crafting_shapeless","ingredients":["minecraft:oak_log"],"result":{"id":"minecraft:oak_planks","count":4}},{"_id":"minecraft:test_vanilla_melon","type":"minecraft:crafting_shapeless","ingredients":["minecraft:gold_ingot","minecraft:melon_slice"],"result":{"id":"minecraft:glistering_melon_slice","count":1}}]
+    """
+    let custom_item = xb_api.CustomItemDef.new("mod_boot:relic", "minecraft:golden_apple", "Boot Relic")
+    let custom_recipe = xb_api.CustomRecipeDef {
+        id: "mod_boot:relic_craft",
+        kind: "shaped",
+        pattern: ["GGG", "GHG", "GGG"],
+        ingredients: ["G=minecraft:gold_ingot", "H=minecraft:player_head"],
+        result_item: "mod_boot:relic",
+        result_count: 1u8,
+        experience: 0.0f32,
+        cooking_ticks: 0u32,
+    }
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let _ = try {
+            std.sys.Fs.create_dir("vd")?
+            std.sys.Fs.create_dir("vd/menu")?
+            std.sys.Fs.write("vd/menu/recipes.json", std.bytes.of_str(recipes_json))?
+            true
+        } catch {
+            std.sys.IoError { .. } => { assert false; false },
+        }
+
+        // Cold boot path: `load_startup_plugins` must load static vanilla recipes once BEFORE plugin actions.
+        assert !srv.static_data_loaded
+        assert load_startup_plugins(mut srv) is .Ok(())
+        assert srv.static_data_loaded
+        assert srv.recipes.meta.contains("minecraft:test_oak_planks")
+        assert srv.recipes.meta.contains("minecraft:test_vanilla_melon")
+
+        // Plugin registers custom item + custom recipe and disables vanilla melon recipe.
+        let reg_acts: Vec<xb_api.PluginAction> = [
+            .ModRegisterItem { def: custom_item },
+            .ModRegisterRecipe { def: custom_recipe },
+        ]
+        mod_apply_actions_for_owner(mut srv, "mod_boot", move reg_acts)
+        let dis_ctx = xb_api.HotPluginContext.new("mod_boot")
+        dis_ctx.set_recipe_enabled("minecraft:test_vanilla_melon", false)
+        mod_apply_actions_for_owner(mut srv, "mod_boot", move dis_ctx.actions)
+
+        // Guarded persistence open and repeated `load_static_data` must NOT overwrite `srv.recipes`.
+        assert open_world_persistence_prepare(mut srv) is .Ok(_)
+        load_static_data(mut srv)
+
+        // Custom recipe display, vanilla disable, and actual crafting grids must all survive.
+        assert srv.recipes.display_by_recipe.contains("mod_boot:relic_craft")
+        assert srv.recipes.is_recipe_disabled("minecraft:test_vanilla_melon")
+
+        let relic_grid: Vec<xb_menu.ItemStack> = [
+            xb_menu.ItemStack.new(xb_menu.FALLBACK_GOLD_INGOT, 1u8, 64u8),
+            xb_menu.ItemStack.new(xb_menu.FALLBACK_GOLD_INGOT, 1u8, 64u8),
+            xb_menu.ItemStack.new(xb_menu.FALLBACK_GOLD_INGOT, 1u8, 64u8),
+            xb_menu.ItemStack.new(xb_menu.FALLBACK_GOLD_INGOT, 1u8, 64u8),
+            xb_menu.ItemStack.new(200u32, 1u8, 64u8),
+            xb_menu.ItemStack.new(xb_menu.FALLBACK_GOLD_INGOT, 1u8, 64u8),
+            xb_menu.ItemStack.new(xb_menu.FALLBACK_GOLD_INGOT, 1u8, 64u8),
+            xb_menu.ItemStack.new(xb_menu.FALLBACK_GOLD_INGOT, 1u8, 64u8),
+            xb_menu.ItemStack.new(xb_menu.FALLBACK_GOLD_INGOT, 1u8, 64u8),
+        ]
+        let relic_res = xb_menu.match_crafting_grid(srv.recipes, 3u64, 3u64, relic_grid.view_of())
+        assert relic_res is .Some(st) && mr_test_custom_id(st) == .Some("mod_boot:relic")
+
+        let melon_grid: Vec<xb_menu.ItemStack> = [
+            xb_menu.ItemStack.new(xb_menu.FALLBACK_GOLD_INGOT, 1u8, 64u8),
+            xb_menu.ItemStack.new(202u32, 1u8, 64u8),
+            xb_menu.ItemStack.empty(),
+            xb_menu.ItemStack.empty(),
+        ]
+        assert xb_menu.match_crafting_grid(srv.recipes, 2u64, 2u64, melon_grid.view_of()).is_none()
+
+        let planks_grid: Vec<xb_menu.ItemStack> = [
+            xb_menu.ItemStack.new(xb_menu.FALLBACK_OAK_LOG, 1u8, 64u8),
+            xb_menu.ItemStack.empty(),
+            xb_menu.ItemStack.empty(),
+            xb_menu.ItemStack.empty(),
+        ]
+        let planks_res = xb_menu.match_crafting_grid(srv.recipes, 2u64, 2u64, planks_grid.view_of())
+        assert planks_res is .Some(ps) && ps.item_id == xb_menu.FALLBACK_OAK_PLANKS && ps.count == 4u8
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}

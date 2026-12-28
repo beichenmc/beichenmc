@@ -1,0 +1,120 @@
+/// Focused behavioral tests for `login_change_password`: schema eligibility,
+/// strict input boundaries, stale-hash mismatch guards, remember-me retirement,
+/// and literal-only SQL encoding (no live database queries).
+namespace xb_proxy_core
+
+priv fn acct_test_policy() -> LoginPolicy {
+    let p = LoginPolicy.new()
+    p.database = "mysql://user:pass@127.0.0.1:3306/authme_db"
+    p.authme_table = "authme"
+    p.fastlogin_table = "premium"
+    p.schema = "authme_fastlogin"
+    p
+}
+
+test "login_change_password builds atomic self-only AuthMe update and retires remember-me" {
+    let p = acct_test_policy()
+    let .Some(sql) = login_store_build_change_password_sql(p, "Alice", "Ab", "Cd") else { assert false; return }
+    assert sql.starts_with("START TRANSACTION;")
+    assert sql.ends_with("COMMIT; SELECT @ok")
+    assert sql.contains("FROM `authme` WHERE `username` = _utf8mb4 X'616c696365' FOR UPDATE;")
+    assert sql.contains("AND CAST(`password` AS BINARY) = X'4162' FOR UPDATE;")
+    assert sql.contains("SET @ok := IF(@a_cnt = 1 AND @a_ok = 1, 1, 0);")
+    assert sql.contains("UPDATE `authme` SET `password` = _utf8mb4 X'4364', `hasSession` = 0 WHERE @ok = 1 AND `username` = _utf8mb4 X'616c696365' AND CAST(`password` AS BINARY) = X'4162';")
+    assert sql.contains("SET @ok := IF(@ok = 1 AND ROW_COUNT() = 1, 1, 0);")
+    // Only AuthMe is touched; FastLogin and unrelated account fields stay intact.
+    assert !sql.contains("`premium`")
+    assert !sql.contains("`isLogged`")
+    assert !sql.contains("`ip`")
+    assert !sql.contains("`lastlogin`")
+    assert !sql.contains("`totp`")
+    assert !sql.contains("`realname`")
+}
+
+test "login_change_password requires AuthMe schema and validated table identifiers" {
+    let am = acct_test_policy()
+    am.schema = "authme"
+    let .Some(am_sql) = login_store_build_change_password_sql(am, "Alice", "Ab", "Cd") else { assert false; return }
+    assert am_sql.contains("FROM `authme`") && !am_sql.contains("premium")
+
+    let fl = acct_test_policy()
+    fl.schema = "fastlogin"
+    assert login_store_build_change_password_sql(fl, "Alice", "Ab", "Cd") is .None
+
+    let limbo = acct_test_policy()
+    limbo.schema = "limboauth"
+    assert login_store_build_change_password_sql(limbo, "Alice", "Ab", "Cd") is .None
+
+    let bad_table = acct_test_policy()
+    bad_table.authme_table = "authme; DROP TABLE premium"
+    assert login_store_build_change_password_sql(bad_table, "Alice", "Ab", "Cd") is .None
+
+    let backtick_table = acct_test_policy()
+    backtick_table.authme_table = "authme`"
+    assert login_store_build_change_password_sql(backtick_table, "Alice", "Ab", "Cd") is .None
+}
+
+test "login_change_password enforces input boundaries for names and hashes" {
+    let p = acct_test_policy()
+    assert login_store_build_change_password_sql(p, "", "Ab", "Cd") is .None
+    assert login_store_build_change_password_sql(p, "Alice Smith", "Ab", "Cd") is .None
+    assert login_store_build_change_password_sql(p, "Alice' OR '1'='1", "Ab", "Cd") is .None
+    assert login_store_build_change_password_sql(p, "Alice", "", "Cd") is .None
+    assert login_store_build_change_password_sql(p, "Alice", "Ab", "") is .None
+    assert login_store_build_change_password_sql(p, "Alice", "bad\nhash", "Cd") is .None
+    assert login_store_build_change_password_sql(p, "Alice", "Ab", "bad\nhash") is .None
+
+    let max_hash = ""
+    for _i in 0..255u64 {
+        max_hash.push("a")
+    }
+    assert login_store_build_change_password_sql(p, "Alice", max_hash, "Cd").is_some()
+    let too_long = ""
+    for _i in 0..256u64 {
+        too_long.push("a")
+    }
+    assert login_store_build_change_password_sql(p, "Alice", too_long, "Cd") is .None
+    assert login_store_build_change_password_sql(p, "Alice", "Ab", too_long) is .None
+}
+
+test "login_change_password compares stale hashes byte-exact and never inlines material" {
+    let p = acct_test_policy()
+    let old = r"$SHA$oldsalt$old'hash"
+    let new = r"$SHA$newsalt$new'hash"
+    let .Some(sql) = login_store_build_change_password_sql(p, "Alice", old, new) else { assert false; return }
+    let old_bin = login_store_sql_hex_bin(old)
+    let new_hex = login_store_sql_hex_str(new)
+    assert old_bin.starts_with("X'")
+    assert sql.contains("CAST(`password` AS BINARY) = $old_bin FOR UPDATE;")
+    assert sql.contains("AND CAST(`password` AS BINARY) = $old_bin;")
+    assert sql.contains("`password` = $new_hex,")
+    assert !sql.contains(old) && !sql.contains(new)
+    assert !sql.contains(r"$SHA$") && !sql.contains("Alice")
+    assert sql.contains("_utf8mb4 X'616c696365'")
+}
+
+test "login_change_password fails closed before any query on invalid options or inputs" {
+    provide { xb_ossl.Ossl } {
+        let no_dsn = acct_test_policy()
+        no_dsn.database = ""
+        assert !login_change_password(no_dsn, "Alice", "Ab", "Cd")
+
+        let sqlite = acct_test_policy()
+        sqlite.database = "sqlite:auth.db"
+        assert !login_change_password(sqlite, "Alice", "Ab", "Cd")
+
+        let p = acct_test_policy()
+        assert !login_change_password(p, "", "Ab", "Cd")
+        assert !login_change_password(p, "Alice", "", "Cd")
+        assert !login_change_password(p, "Alice", "Ab", "")
+        assert !login_change_password(p, "Alice", "bad\nhash", "Cd")
+
+        let fl = acct_test_policy()
+        fl.schema = "fastlogin"
+        assert !login_change_password(fl, "Alice", "Ab", "Cd")
+
+        let bad_table = acct_test_policy()
+        bad_table.authme_table = "authme; DROP TABLE premium"
+        assert !login_change_password(bad_table, "Alice", "Ab", "Cd")
+    }
+}

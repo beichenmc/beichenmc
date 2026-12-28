@@ -1,0 +1,429 @@
+/// Per-tick host observation sampling for subscribed hot-plugin contexts.
+///
+/// Only touches watched players and blocks; inactive subscriptions return
+/// immediately with zero work. Preserves guest-owned `group` tokens verbatim,
+/// suppresses allocations when observed fields are unchanged, and never loads
+/// or generates chunks or worlds.
+namespace xb_server
+
+
+// Compare slot contents rather than inventory.state_id: corrected clicks may
+// restore that wire revision after an accepted inventory mutation.
+@overflow(wrap)
+priv fn obs_inventory_fingerprint(inv: xb_menu.PlayerInventory) -> u64 {
+    let h = 0xCBF29CE484222325u64 ^ inv.selected.to_u64()
+    for slot in 0u64..inv.slots.len() {
+        let st = inv.slots[slot]
+        if !xb_menu.is_empty(st) {
+            let item = (st.item_id.to_u64() << 32u64) | (st.count.to_u64() << 16u64) | slot
+            let damage = (st.damage.to_u64() << 32u64) | st.max_damage.to_u64()
+            h = (h ^ item) * 0x100000001B3u64
+            h = (h ^ damage) * 0x100000001B3u64
+        }
+    }
+    if h == 0u64 { 1u64 } else { h }
+}
+
+
+
+priv fn obs_clear_player(mut player: xb_api.ObservedPlayer) {
+    player.available = false
+    if !player.world.is_empty() {
+        player.world = ""
+    }
+    player.health = 0.0f32
+    player.gamemode = 0u8
+    if !player.inventory.is_empty() {
+        player.inventory = ""
+    }
+    if !player.effects.is_empty() {
+        player.effects.clear()
+    }
+    if !player.effect_details.is_empty() {
+        player.effect_details.clear()
+    }
+    player.effects_revision = 0u64
+    player.effects_cleared = false
+    player.pose = 0
+    player.in_water = false
+    player.inventory_revision = 0u64
+}
+
+priv fn obs_sync_player_world(
+    srv: ServerState,
+    dim: xb_survival.SurvivalDim,
+    mut player: xb_api.ObservedPlayer,
+) {
+    match dim {
+        .Overworld => {
+            if player.world != "world" {
+                player.world = "world"
+            }
+        },
+        .Nether => {
+            if player.world != "minecraft:the_nether" {
+                player.world = "minecraft:the_nether"
+            }
+        },
+        .TheEnd => {
+            if player.world != "minecraft:the_end" {
+                player.world = "minecraft:the_end"
+            }
+        },
+        .Custom(code) => {
+            if ml_is_valid_slot_code(code) {
+                if srv.stage10.managed.get_view(code) is .Some(ml) {
+                    if player.world != ml.name {
+                        player.world = xb_api.own_str(ml.name)
+                    }
+                    return
+                }
+            }
+            if !player.world.is_empty() {
+                player.world = ""
+            }
+        },
+    }
+}
+
+priv fn obs_sync_effects(effects: xb_player.EffectSet, mut player: xb_api.ObservedPlayer) {
+    let kinds: Vec<xb_player.EffectKind> = []
+    xb_player.active_kinds(effects, mut kinds)
+    let count = kinds.len()
+    let unchanged = count == player.effect_details.len() && count == player.effects.len()
+    if unchanged {
+        for i in 0u64..count {
+            let kind = kinds[i]
+            let .Some(inst) = xb_player.get_effect(effects, kind) else {
+                unchanged = false
+                break
+            }
+            let d = player.effect_details[i]
+            let eid = s7_effect_name(kind)
+            if d.id != eid
+                || d.amplifier != inst.amplifier
+                || d.duration_ticks != inst.duration_ticks
+                || d.infinite != (inst.duration_ticks == -1)
+                || d.ambient != inst.ambient
+                || d.show_particles != inst.show_particles
+                || d.show_icon != inst.show_icon
+            {
+                unchanged = false
+                break
+            }
+        }
+        if unchanged {
+            return
+        }
+    }
+    let had_any = !player.effects.is_empty() || !player.effect_details.is_empty()
+    player.effects.clear()
+    player.effect_details.clear()
+    for i in 0u64..count {
+        let kind = kinds[i]
+        let eid = s7_effect_name(kind)
+        player.effects.push(eid.clone())
+        if xb_player.get_effect(effects, kind) is .Some(inst) {
+            player.effect_details.push(xb_api.ObservedEffect {
+                id: eid,
+                amplifier: inst.amplifier,
+                duration_ticks: inst.duration_ticks,
+                infinite: inst.duration_ticks == -1,
+                ambient: inst.ambient,
+                show_particles: inst.show_particles,
+                show_icon: inst.show_icon,
+            })
+        }
+    }
+    player.effects_revision += 1u64
+    player.effects_cleared = had_any && count == 0u64
+}
+
+priv fn obs_clear_entity(mut entity: xb_api.ObservedEntity) {
+    entity.available = false
+    entity.entity_id = 0
+    if !entity.entity_kind.is_empty() {
+        entity.entity_kind = ""
+    }
+    entity.health = 0.0f32
+    entity.max_health = 0.0f32
+    entity.x = 0.0
+    entity.y = 0.0
+    entity.z = 0.0
+}
+
+priv fn obs_sample_entity(srv: ServerState, mut entity: xb_api.ObservedEntity) {
+    let trimmed_world = entity.world.trim()
+    if trimmed_world.is_empty() || entity.tag.is_empty() {
+        obs_clear_entity(mut entity)
+        return
+    }
+    let .Some(dim) = obs_resolve_block_dim(srv, trimmed_world) else {
+        obs_clear_entity(mut entity)
+        return
+    }
+    if srv.stage8.mobs.is_empty() || srv.stage7.entity_tags.is_empty() {
+        obs_clear_entity(mut entity)
+        return
+    }
+    let dim_u8 = s8_dim_to_u8(dim)
+    let has_dims = !srv.stage8.entity_dims.is_empty()
+    let v = srv.stage8.mobs.hot.view_of()
+    let n = srv.stage8.mobs.hot.len()
+    for i in 0u64..n {
+        if !v.alive[i] {
+            continue
+        }
+        let ueid = v.entity_id[i]
+        let seid = ueid.cast_signed()
+        let mob_dim = if has_dims { srv.stage8.entity_dims.lookup(seid) ?? 0u8 } else { 0u8 }
+        if mob_dim != dim_u8 {
+            continue
+        }
+        let has_tag = match srv.stage7.entity_tags.get_view(seid) {
+            .Some(tset) => tset.contains(entity.tag),
+            .None => false,
+        }
+        if !has_tag {
+            continue
+        }
+        let kind_name = match xb_mobs.MobKind.from_id(v.kind_id[i]) {
+            .Some(kind) => xb_api.own_str(xb_mobs.mob_spec(kind).registry_name),
+            .None => "",
+        }
+        entity.available = true
+        entity.entity_id = seid
+        if entity.entity_kind != kind_name {
+            entity.entity_kind = move kind_name
+        }
+        entity.health = v.hp[i]
+        entity.max_health = v.max_hp[i]
+        entity.x = v.x[i]
+        entity.y = v.y[i]
+        entity.z = v.z[i]
+        return
+    }
+    obs_clear_entity(mut entity)
+}
+
+
+
+priv fn obs_clear_block(mut block: xb_api.ObservedBlock) {
+    block.available = false
+    block.state_id = 0u32
+    if !block.block.is_empty() {
+        block.block = ""
+    }
+    if !block.properties.is_empty() {
+        block.properties = ""
+    }
+}
+
+priv fn obs_resolve_block_dim(srv: ServerState, world: str) -> Option<xb_survival.SurvivalDim> {
+    if world.is_empty() {
+        return .None
+    }
+    if world == "world" || world == "overworld" || world == "minecraft:overworld" {
+        return .Some(.Overworld)
+    }
+    if world == "minecraft:the_nether" || world == "the_nether" || world == "world_nether" {
+        return .Some(.Nether)
+    }
+    if world == "minecraft:the_end" || world == "the_end" || world == "world_the_end" {
+        return .Some(.TheEnd)
+    }
+    if srv.stage10.managed_names.lookup(world) is .Some(code) {
+        if ml_is_valid_slot_code(code) && srv.stage10.managed.contains(code) {
+            return .Some(.Custom(code))
+        }
+        return .None
+    }
+    managed_resolve(srv, world)
+}
+
+priv fn obs_dim_has_loaded_block(srv: ServerState, code: u8, pos: xb_math.BlockPos) -> bool {
+    let cp = pos.chunk_pos()
+    if code == srv.active_dim {
+        return match srv.world.get_chunk_view(cp) {
+            .Some(c) => c.contains_y(pos.y),
+            .None => false,
+        }
+    }
+    let slot = if code == 0u8 { srv.active_dim } else { code }
+    if slot == 1u8 {
+        match srv.stage10.nether_world.get_chunk_view(cp) {
+            .Some(c) => c.contains_y(pos.y),
+            .None => false,
+        }
+    } else if slot == 2u8 {
+        match srv.stage10.end_world.get_chunk_view(cp) {
+            .Some(c) => c.contains_y(pos.y),
+            .None => false,
+        }
+    } else if slot >= MANAGED_SLOT_MIN {
+        match srv.stage10.managed.get_view(slot) {
+            .Some(ml) => match ml.world.get_chunk_view(cp) {
+                .Some(c) => c.contains_y(pos.y),
+                .None => false,
+            },
+            .None => false,
+        }
+    } else {
+        false
+    }
+}
+
+priv fn obs_resolve_block_identity(srv: ServerState, state_id: u32) -> (str, str) {
+    if srv.block_registry is .Some(reg) {
+        if reg.state_by_id(state_id) is .Some(st) {
+            if reg.block_by_id(st.block_id) is .Some(rec) {
+                let props_str = if rec.property_keys.is_empty() {
+                    ""
+                } else {
+                    match reg.state_props(state_id) {
+                        .Some(pairs) => {
+                            let out = std.bytes.Bytes.new()
+                            for i in 0..pairs.len() {
+                                if i > 0u64 {
+                                    out.push_byte(44u8)
+                                }
+                                out.push_str(pairs[i].0)
+                                out.push_byte(61u8)
+                                out.push_str(pairs[i].1)
+                            }
+                            out.into_str_lossy()
+                        },
+                        .None => "",
+                    }
+                }
+                return (xb_api.own_str(rec.name), props_str)
+            }
+        }
+        return ("", "")
+    }
+    if state_id == 0u32 {
+        ("minecraft:air", "")
+    } else {
+        ("", "")
+    }
+}
+
+priv fn obs_dim_get_block_if_loaded(srv: ServerState, code: u8, pos: xb_math.BlockPos) -> u32 {
+    if !obs_dim_has_loaded_block(srv, code, pos) {
+        return 0u32
+    }
+    dim_get_block(srv, code, pos)
+}
+
+priv fn obs_box_in_water(srv: ServerState, code: u8, box: xb_math.Aabb) -> bool {
+    let min_x = box.min_x + FP_FLUID_EPS
+    let min_y = box.min_y + FP_FLUID_EPS
+    let min_z = box.min_z + FP_FLUID_EPS
+    let max_x = box.max_x - FP_FLUID_EPS
+    let max_y = box.max_y - FP_FLUID_EPS
+    let max_z = box.max_z - FP_FLUID_EPS
+    let x0 = xb_math.floor_f64(min_x)
+    let y0 = xb_math.floor_f64(min_y)
+    let z0 = xb_math.floor_f64(min_z)
+    let x1 = xb_math.ceil_f64(max_x) - 1i32
+    let y1 = xb_math.ceil_f64(max_y) - 1i32
+    let z1 = xb_math.ceil_f64(max_z) - 1i32
+    let bx = x0
+    while bx <= x1 {
+        let by = y0
+        while by <= y1 {
+            let bz = z0
+            while bz <= z1 {
+                let st = obs_dim_get_block_if_loaded(srv, code, xb_math.BlockPos.new(bx, by, bz))
+                if st != 0u32 {
+                    let fs = fp_fluid_of_state(srv, st)
+                    if fs.kind == xb_fluids.FluidKind.Water || fs.waterlogged {
+                        let h: f64 = if fs.kind == xb_fluids.FluidKind.Empty && !fs.waterlogged {
+                            0.0
+                        } else {
+                            let above_st = obs_dim_get_block_if_loaded(srv, code, xb_math.BlockPos.new(bx, by + 1i32, bz))
+                            let above = fp_fluid_of_state(srv, above_st)
+                            if (above.kind == fs.kind && fs.kind != xb_fluids.FluidKind.Empty)
+                                || (fs.waterlogged && above.kind == xb_fluids.FluidKind.Water)
+                            {
+                                1.0
+                            } else {
+                                fs.own_height().to_f64()
+                            }
+                        }
+                        if by.to_f64() + h >= min_y {
+                            return true
+                        }
+                    }
+                }
+                bz += 1i32
+            }
+            by += 1i32
+        }
+        bx += 1i32
+    }
+    false
+}
+
+/// Polls watched players, blocks, and tagged entities into `obs` before a subscribed plugin's tick callback.
+priv fn sample_plugin_observations(srv: ServerState, mut obs: xb_api.GameplayObservations) {
+    if obs.players.is_empty() && obs.blocks.is_empty() && obs.entities.is_empty() {
+        return
+    }
+    obs.tick = srv.tick
+
+    for player in mut obs.players {
+        if !srv.play_conns.contains(player.id) {
+            obs_clear_player(mut player)
+            continue
+        }
+        let .Some(s) = srv.sessions.get_view(player.id) else {
+            obs_clear_player(mut player)
+            continue
+        }
+        if s.phase != .Play {
+            obs_clear_player(mut player)
+            continue
+        }
+        let was_available = player.available
+        player.available = true
+        let pdim = stage10_player_dim(srv.stage10, player.id)
+        obs_sync_player_world(srv, pdim, mut player)
+        player.health = s.vitals.health
+        player.gamemode = s.vitals.gamemode.to_wire_u8()
+        player.pose = compute_session_pose(s)
+        player.in_water = obs_box_in_water(srv, ml_dim_code(pdim), fp_player_box(s))
+        obs_sync_effects(s.vitals.effects, mut player)
+        let fp = obs_inventory_fingerprint(s.inventory)
+        if !was_available || player.inventory_revision == 0u64 || player.inventory_revision != fp || player.inventory.is_empty() {
+            player.inventory = serialize_inventory_snap(srv, s.inventory)
+            player.inventory_revision = fp
+        }
+    }
+
+    for entity in mut obs.entities {
+        obs_sample_entity(srv, mut entity)
+    }
+
+    for block in mut obs.blocks {
+        let .Some(dim) = obs_resolve_block_dim(srv, block.world) else {
+            obs_clear_block(mut block)
+            continue
+        }
+        let code = ml_dim_code(dim)
+        let pos = xb_math.BlockPos.new(block.x, block.y, block.z)
+        if !obs_dim_has_loaded_block(srv, code, pos) {
+            obs_clear_block(mut block)
+            continue
+        }
+        let state_id = dim_get_block(srv, code, pos)
+        if block.available && block.state_id == state_id && !block.block.is_empty() {
+            continue
+        }
+        let (block_name, props_str) = obs_resolve_block_identity(srv, state_id)
+        block.available = !block_name.is_empty()
+        block.state_id = state_id
+        block.block = block_name
+        block.properties = props_str
+    }
+}

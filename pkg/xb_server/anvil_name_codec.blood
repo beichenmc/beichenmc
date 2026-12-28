@@ -1,0 +1,91 @@
+/// Helpers for persisting and wire-encoding structured anvil rename text components.
+///
+/// Plugin-returned JSON components (`{"text":...,"color":...,"italic":...}`) are
+/// parsed into real `xb_nbt.NbtTag.Compound` tags so they survive inventory storage,
+/// world reload, and wire sync without degrading into plain strings.
+/// Untrusted user input starting with `{` or `[` is wrapped as literal
+/// `{"text":"<escaped>"}` so downstream SNBT decoders never execute user markup.
+namespace xb_server
+
+priv fn anvil_hex_lower(nibble: u8) -> u8 {
+    if nibble < 10u8 { 0x30u8 + nibble } else { 0x61u8 + (nibble - 10u8) }
+}
+
+priv fn anvil_escape_json_text(raw: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw.len() + 16u64)
+    out.push_str("{\"text\":\"")
+    for i in 0u64..raw.len() {
+        let b = raw.byte(i)
+        if b == 0x22u8 {
+            out.push_str("\\\"")
+        } else if b == 0x5Cu8 {
+            out.push_str("\\\\")
+        } else if b == 0x08u8 {
+            out.push_str("\\b")
+        } else if b == 0x0Cu8 {
+            out.push_str("\\f")
+        } else if b == 0x0Au8 {
+            out.push_str("\\n")
+        } else if b == 0x0Du8 {
+            out.push_str("\\r")
+        } else if b == 0x09u8 {
+            out.push_str("\\t")
+        } else if b < 0x20u8 {
+            out.push_str("\\u00")
+            out.push_byte(anvil_hex_lower((b >> 4u8) & 0x0Fu8))
+            out.push_byte(anvil_hex_lower(b & 0x0Fu8))
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.push_str("\"}")
+    out.into_str_lossy()
+}
+
+/// Normalizes an anvil rename string for storage on `Session.last_anvil_rename`.
+/// Untrusted player input starting with `{` or `[` is wrapped in a literal JSON
+/// text object so it can never be interpreted as a structured NBT component.
+pub fn anvil_safe_rename_str(raw: str, trusted_plugin: bool) -> str {
+    if trusted_plugin {
+        return raw.clone()
+    }
+    let trimmed = raw.trim()
+    if trimmed.starts_with("{") || trimmed.starts_with("[") {
+        return anvil_escape_json_text(raw)
+    }
+    raw.clone()
+}
+
+/// Parses a structured JSON text component string into its NBT tag form;
+/// falls back to a literal `.String` tag for plain names.
+pub fn anvil_wire_custom_name_tag(name: str) -> xb_nbt.NbtTag {
+    let trimmed = name.trim()
+    if trimmed.starts_with("{") || trimmed.starts_with("[") {
+        let parsed: Option<xb_nbt.NbtTag> = try {
+            .Some(xb_nbt.parse_snbt(trimmed)?)
+        } catch {
+            err => {
+                let _ = err
+                .None
+            }
+        }
+        if parsed is .Some(tag) {
+            match tag {
+                .Compound(c) => return .Compound(xb_nbt.clone_compound(c)),
+                .List(l) => return .List(l.clone()),
+                _ => {},
+            }
+        }
+    }
+    .String(name.clone())
+}
+
+/// Stores the resolved anvil custom name on a result `ItemStack` as a real NBT
+/// component (`.Compound` for structured JSON components, `.String` for literal).
+pub fn anvil_apply_result_custom_name(mut st: xb_menu.ItemStack, name: str) {
+    if xb_menu.is_empty(st) || name.is_empty() {
+        return
+    }
+    let tag = anvil_wire_custom_name_tag(name)
+    ip_set_component(mut st.components, "minecraft:custom_name", move tag)
+}

@@ -1,0 +1,703 @@
+/// Validation, dimension-bounds resolution, palette/biome resolution, block-entity
+/// normalization, memory accounting, and chunk re-stream helpers for schematic templates.
+namespace xb_server
+
+pub const SC_MAX_FOOTPRINT_CHUNKS: i64 = 16384i64
+pub const SC_MAX_SECTIONS: u64 = 62u64
+priv const SC_BLOCK_SECTION_OVERHEAD_BYTES: u64 = 96u64
+priv const SC_CHUNK_OVERHEAD_BYTES: u64 = 256u64
+priv const SC_LIGHT_SLOT_OVERHEAD_BYTES: u64 = 32u64
+priv const SC_NBT_ENTRY_OVERHEAD_BYTES: u64 = 48u64
+priv const SC_MAX_NBT_ESTIMATE_DEPTH: u32 = 512u32
+
+/// Resolved vertical bounds and default biome for a concrete target dimension.
+priv struct ScDimBounds {
+    code: u8,
+    min_y: i32,
+    section_count: u64,
+    has_skylight: bool,
+    default_biome: u32,
+}
+
+/// One resolved block palette entry with registry air/fluid flags.
+@derive(Copy)
+priv struct ScPaletteEntry {
+    state_id: u32,
+    flags: xb_world_core.BlockFlags,
+}
+
+/// Validated template footprint and biome storage layout.
+@derive(Copy)
+priv struct ScTemplateShape {
+    width: i32,
+    height: i32,
+    length: i32,
+    width_chunks: i32,
+    depth_chunks: i32,
+    base_y: i32,
+    wl_u64: u64,
+    biome_mode: u8,
+}
+
+priv fn sc_min_i32(a: i32, b: i32) -> i32 {
+    if a < b { a } else { b }
+}
+
+priv fn sc_max_i32(a: i32, b: i32) -> i32 {
+    if a > b { a } else { b }
+}
+
+priv fn sc_clamp_i32(v: i32, lo: i32, hi: i32) -> i32 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+priv fn sc_parked_overworld_light(srv: ServerState) -> Option<(i32, u64, bool)> {
+    if srv.active_dim == 1u8 {
+        match srv.stage10.nether_light {
+            .Some(l) => .Some((l.min_y(), l.section_count(), l.has_skylight())),
+            .None => .None,
+        }
+    } else if srv.active_dim == 2u8 {
+        match srv.stage10.end_light {
+            .Some(l) => .Some((l.min_y(), l.section_count(), l.has_skylight())),
+            .None => .None,
+        }
+    } else if srv.active_dim >= MANAGED_SLOT_MIN {
+        match srv.stage10.managed.get_view(srv.active_dim) {
+            .Some(ml) => match ml.light {
+                .Some(l) => .Some((l.min_y(), l.section_count(), l.has_skylight())),
+                .None => .None,
+            },
+            .None => .None,
+        }
+    } else {
+        .None
+    }
+}
+
+priv fn sc_validate_dim_bounds(min_y: i32, section_count: u64) -> Result<(), str> {
+    if section_count == 0u64 || section_count > SC_MAX_SECTIONS {
+        return .Err("dimension section count $section_count out of supported range")
+    }
+    if (min_y & 15i32) != 0i32 {
+        return .Err("dimension min_y $min_y is not section-aligned")
+    }
+    if min_y.to_i64() + (section_count * 16u64).to_i64() > 2147483647i64 {
+        return .Err("dimension height range overflows i32")
+    }
+    .Ok(())
+}
+
+/// Resolves exact vertical bounds, skylight presence, and default biome for `dim`
+/// without mutating `srv` or aliasing invalid `.Custom` slots to Overworld.
+priv fn sc_dim_bounds(srv: ServerState, dim: xb_survival.SurvivalDim) -> Result<ScDimBounds, str> {
+    match dim {
+        .Overworld => {
+            let (min_y, section_count, has_skylight) = if srv.active_dim == 0u8 {
+                (srv.light.min_y(), srv.light.section_count(), srv.light.has_skylight())
+            } else {
+                match sc_parked_overworld_light(srv) {
+                    .Some(b) => b,
+                    .None => (srv.flat_spec.min_y, srv.flat_spec.section_count, true),
+                }
+            }
+            sc_validate_dim_bounds(min_y, section_count)?
+            .Ok(ScDimBounds {
+                code: 0u8,
+                min_y,
+                section_count,
+                has_skylight,
+                default_biome: srv.plains_biome_id,
+            })
+        },
+        .Nether => {
+            let (min_y, section_count, has_skylight) = if srv.active_dim == 1u8 {
+                (srv.light.min_y(), srv.light.section_count(), srv.light.has_skylight())
+            } else {
+                match srv.stage10.nether_light {
+                    .Some(l) => (l.min_y(), l.section_count(), l.has_skylight()),
+                    .None => (S10_NETHER_MIN_Y, S10_NETHER_SECTIONS, false),
+                }
+            }
+            sc_validate_dim_bounds(min_y, section_count)?
+            .Ok(ScDimBounds {
+                code: 1u8,
+                min_y,
+                section_count,
+                has_skylight,
+                default_biome: srv.stage10.nether_wastes_biome_id,
+            })
+        },
+        .TheEnd => {
+            let (min_y, section_count, has_skylight) = if srv.active_dim == 2u8 {
+                (srv.light.min_y(), srv.light.section_count(), srv.light.has_skylight())
+            } else {
+                match srv.stage10.end_light {
+                    .Some(l) => (l.min_y(), l.section_count(), l.has_skylight()),
+                    .None => (S10_END_MIN_Y, S10_END_SECTIONS, true),
+                }
+            }
+            sc_validate_dim_bounds(min_y, section_count)?
+            .Ok(ScDimBounds {
+                code: 2u8,
+                min_y,
+                section_count,
+                has_skylight,
+                default_biome: srv.stage10.the_end_biome_id,
+            })
+        },
+        .Custom(code) => {
+            if code < MANAGED_SLOT_MIN || code > MANAGED_SLOT_MAX {
+                return .Err("invalid custom world slot $code")
+            }
+            let .Some(ml) = srv.stage10.managed.get_view(code) else {
+                return .Err("unknown custom world slot $code")
+            }
+            let (env_min_y, env_sections, env_has_sky, env_biome) = ml_env_bounds(srv, ml.env)
+            let (min_y, section_count, has_skylight) = if srv.active_dim == code {
+                (srv.light.min_y(), srv.light.section_count(), srv.light.has_skylight())
+            } else {
+                match ml.light {
+                    .Some(l) => (l.min_y(), l.section_count(), l.has_skylight()),
+                    .None => (env_min_y, env_sections, env_has_sky),
+                }
+            }
+            sc_validate_dim_bounds(min_y, section_count)?
+            .Ok(ScDimBounds {
+                code,
+                min_y,
+                section_count,
+                has_skylight,
+                default_biome: env_biome,
+            })
+        },
+    }
+}
+
+priv fn sc_validate_source_shape(
+    source: TemplateSource,
+    base_y: i32,
+    bounds: ScDimBounds,
+) -> Result<ScTemplateShape, str> {
+    let w = source.width
+    let h = source.height
+    let l = source.length
+    if w <= 0i32 || h <= 0i32 || l <= 0i32 {
+        return .Err("empty or negative schematic dimensions")
+    }
+    let width_chunks = (w.to_i64() + 15i64) >> 4i64
+    let depth_chunks = (l.to_i64() + 15i64) >> 4i64
+    if width_chunks <= 0i64 || depth_chunks <= 0i64
+        || width_chunks > SC_MAX_FOOTPRINT_CHUNKS
+        || depth_chunks > SC_MAX_FOOTPRINT_CHUNKS
+        || width_chunks * depth_chunks > SC_MAX_FOOTPRINT_CHUNKS
+    {
+        return .Err("schematic chunk footprint ${width_chunks}x${depth_chunks} exceeds cap $SC_MAX_FOOTPRINT_CHUNKS")
+    }
+
+    let min_y_64 = bounds.min_y.to_i64()
+    let max_y_64 = min_y_64 + (bounds.section_count * 16u64).to_i64()
+    let base_y_64 = base_y.to_i64()
+    if base_y_64 < min_y_64 || base_y_64 + h.to_i64() > max_y_64 {
+        return .Err("schematic Y range (${base_y}..${base_y_64 + h.to_i64()}) outside dimension bounds (${bounds.min_y}..${max_y_64})")
+    }
+
+    let w_u64 = w.to_u64()
+    let h_u64 = h.to_u64()
+    let l_u64 = l.to_u64()
+    let wl_u64 = w_u64 * l_u64
+    let blocks_len = source.blocks.len()
+    if wl_u64 == 0u64 || blocks_len % wl_u64 != 0u64 || blocks_len / wl_u64 != h_u64 {
+        return .Err("schematic blocks length $blocks_len does not match ${w}x${h}x${l}")
+    }
+    if source.palette.is_empty() {
+        return .Err("schematic block palette is empty")
+    }
+
+    let biomes_len = source.biomes.len()
+    let biome_mode: u8 = if biomes_len == 0u64 {
+        0u8
+    } else if biomes_len == wl_u64 {
+        if source.biome_palette.is_empty() {
+            return .Err("schematic has XZ biomes with empty biome_palette")
+        }
+        1u8
+    } else if biomes_len == blocks_len {
+        if source.biome_palette.is_empty() {
+            return .Err("schematic has YZX biomes with empty biome_palette")
+        }
+        2u8
+    } else {
+        return .Err("schematic biomes length $biomes_len must be 0, $wl_u64, or $blocks_len")
+    }
+
+    .Ok(ScTemplateShape {
+        width: w,
+        height: h,
+        length: l,
+        width_chunks: width_chunks.to_i32(),
+        depth_chunks: depth_chunks.to_i32(),
+        base_y,
+        wl_u64,
+        biome_mode,
+    })
+}
+
+priv fn sc_block_direct_bits(srv: ServerState) -> u8 {
+    match srv.block_registry {
+        .Some(reg) => xb_world_core.block_direct_bits(reg.state_count()),
+        .None => xb_world_core.DEFAULT_BLOCK_DIRECT_BITS,
+    }
+}
+
+priv fn sc_block_flags(srv: ServerState, state_id: u32) -> xb_world_core.BlockFlags {
+    let fs = srv.stage6.fluids.table.fluid_of(state_id)
+    let fluid_present = fs.waterlogged || !fs.is_empty()
+    match srv.block_registry {
+        .Some(reg) => match reg.state_by_id(state_id) {
+            .Some(srec) => xb_world_core.BlockFlags {
+                is_air: srec.is_air,
+                has_fluid: srec.liquid || fluid_present,
+            },
+            .None => xb_world_core.BlockFlags {
+                is_air: state_id == 0u32,
+                has_fluid: fluid_present,
+            },
+        },
+        .None => xb_world_core.BlockFlags {
+            is_air: state_id == 0u32,
+            has_fluid: fluid_present,
+        },
+    }
+}
+
+/// Strictly resolves every schematic block palette entry without air/default fallbacks.
+priv fn sc_resolve_block_palette(
+    srv: ServerState,
+    palette: [str],
+) -> Result<Vec<ScPaletteEntry>, str> {
+    let out: Vec<ScPaletteEntry> = Vec.with_capacity(palette.len())
+    for i in 0u64..palette.len() {
+        let (_, state_id) = we_parse_block_spec(srv, palette[i])?
+        let flags = sc_block_flags(srv, state_id)
+        out.push(ScPaletteEntry { state_id, flags })
+    }
+    .Ok(move out)
+}
+
+priv fn sc_normalize_biome_name(raw: str) -> Result<str, str> {
+    let trimmed: view str = raw.trim_view()
+    if trimmed.is_empty() {
+        return .Err("empty biome name")
+    }
+    if we_find_byte(trimmed, 58u8, 0u64) is .Some(colon_idx) {
+        if we_find_byte(trimmed, 58u8, colon_idx + 1u64).is_some() {
+            return .Err("invalid biome id '$trimmed'")
+        }
+        let ns: view str = trimmed[0u64..colon_idx]
+        let path: view str = trimmed[(colon_idx + 1u64)..trimmed.len()]
+        if !we_validate_ns(ns) || !we_validate_path(path) {
+            return .Err("invalid biome id '$trimmed'")
+        }
+        .Ok(trimmed.to_owned())
+    } else {
+        if !we_validate_path(trimmed) {
+            return .Err("invalid biome id '$trimmed'")
+        }
+        .Ok("minecraft:$trimmed")
+    }
+}
+
+/// Strictly resolves every schematic biome palette entry against `srv.biome_names`.
+priv fn sc_resolve_biome_palette(
+    biome_names: [str],
+    palette: [str],
+) -> Result<Vec<u32>, str> {
+    let lookup: Map<str, u32> = Map.new()
+    for i in 0u64..biome_names.len() {
+        lookup.insert(biome_names[i].clone(), i.to_u32())
+    }
+    let out: Vec<u32> = Vec.with_capacity(palette.len())
+    for i in 0u64..palette.len() {
+        let full = sc_normalize_biome_name(palette[i])?
+        let .Some(bid) = lookup.lookup(full) else {
+            return .Err("unknown biome '$full'")
+        }
+        out.push(bid)
+    }
+    .Ok(move out)
+}
+
+priv fn sc_validate_block_indices(blocks: [u32], pal_len: u64) -> Result<(), str> {
+    for i in 0u64..blocks.len() {
+        if blocks[i].to_u64() >= pal_len {
+            return .Err("schematic block index ${blocks[i]} out of palette bounds $pal_len")
+        }
+    }
+    .Ok(())
+}
+
+priv fn sc_validate_biome_indices(biomes: [u32], pal_len: u64) -> Result<(), str> {
+    for i in 0u64..biomes.len() {
+        if biomes[i].to_u64() >= pal_len {
+            return .Err("schematic biome index ${biomes[i]} out of palette bounds $pal_len")
+        }
+    }
+    .Ok(())
+}
+
+/// Validates one canonical block-entity compound and returns its chunk index and
+/// chunk-local normalized compound (`x`, `z` in `0..16`, `y` in world coordinates).
+priv fn sc_normalize_block_entity(
+    tag: xb_nbt.NbtCompound,
+    shape: ScTemplateShape,
+) -> Result<(u64, i64, xb_nbt.NbtCompound), str> {
+    let .Some(be_id) = tag.get_str("id") else {
+        return .Err("schematic block entity missing string 'id'")
+    }
+    if be_id.trim().is_empty() {
+        return .Err("schematic block entity has empty 'id'")
+    }
+    let .Some(rx) = tag.get_int("x") else {
+        return .Err("schematic block entity '$be_id' missing int 'x'")
+    }
+    let .Some(ry) = tag.get_int("y") else {
+        return .Err("schematic block entity '$be_id' missing int 'y'")
+    }
+    let .Some(rz) = tag.get_int("z") else {
+        return .Err("schematic block entity '$be_id' missing int 'z'")
+    }
+    if rx < 0i32 || rx >= shape.width || ry < 0i32 || ry >= shape.height || rz < 0i32 || rz >= shape.length {
+        return .Err("schematic block entity '$be_id' position ($rx,$ry,$rz) out of template bounds")
+    }
+    let rel_cx = rx >> 4i32
+    let rel_cz = rz >> 4i32
+    let chunk_idx = (rel_cz.to_i64() * shape.width_chunks.to_i64() + rel_cx.to_i64()).to_u64()
+    let lx = rx & 15i32
+    let wy = shape.base_y + ry
+    let lz = rz & 15i32
+    let local_key = xb_math.BlockPos.new(lx, wy, lz).pack_long()
+    let normalized = xb_nbt.clone_compound(tag)
+    normalized.put_int("x", lx)
+    normalized.put_int("y", wy)
+    normalized.put_int("z", lz)
+    .Ok((chunk_idx, local_key, move normalized))
+}
+
+priv fn sc_check_stamp_coords(
+    width_chunks: i32,
+    depth_chunks: i32,
+    x: i32,
+    z: i32,
+) -> Result<(i32, i32), str> {
+    if (x & 15i32) != 0i32 || (z & 15i32) != 0i32 {
+        return .Err("stamp origin ($x,$z) must be chunk-aligned")
+    }
+    let min_x = x.to_i64()
+    let min_z = z.to_i64()
+    let max_x = min_x + width_chunks.to_i64() * 16i64 - 1i64
+    let max_z = min_z + depth_chunks.to_i64() * 16i64 - 1i64
+    let limit = MAX_WORLD_COORD.to_i64()
+    if min_x < -limit || min_z < -limit || max_x > limit || max_z > limit {
+        return .Err("stamp footprint ($min_x..$max_x, $min_z..$max_z) exceeds world bounds")
+    }
+    .Ok((x >> 4i32, z >> 4i32))
+}
+
+priv fn sc_add_sat(a: u64, b: u64) -> u64 {
+    if a > std.u64.MAX - b {
+        std.u64.MAX
+    } else {
+        a + b
+    }
+}
+
+priv fn sc_estimate_tag_bytes(tag: view xb_nbt.NbtTag, depth: u32) -> u64 {
+    if depth > SC_MAX_NBT_ESTIMATE_DEPTH {
+        return 16u64
+    }
+    match tag {
+        xb_nbt.NbtTag.End => 1u64,
+        xb_nbt.NbtTag.Byte(_) => 1u64,
+        xb_nbt.NbtTag.Short(_) => 2u64,
+        xb_nbt.NbtTag.Int(_) => 4u64,
+        xb_nbt.NbtTag.Long(_) => 8u64,
+        xb_nbt.NbtTag.Float(_) => 4u64,
+        xb_nbt.NbtTag.Double(_) => 8u64,
+        xb_nbt.NbtTag.ByteArray(arr) => sc_add_sat(24u64, arr.len()),
+        xb_nbt.NbtTag.String(s) => sc_add_sat(24u64, s.len()),
+        xb_nbt.NbtTag.IntArray(arr) => sc_add_sat(24u64, arr.len() * 4u64),
+        xb_nbt.NbtTag.LongArray(arr) => sc_add_sat(24u64, arr.len() * 8u64),
+        xb_nbt.NbtTag.List(list) => {
+            let total: u64 = 24u64
+            let n = list.len()
+            for i in 0u64..n {
+                total = sc_add_sat(total, 16u64)
+                if list.get_view(i) is .Some(elem) {
+                    total = sc_add_sat(total, sc_estimate_tag_bytes(elem, depth + 1u32))
+                }
+            }
+            total
+        },
+        xb_nbt.NbtTag.Compound(comp) => sc_estimate_compound_bytes(comp, depth + 1u32),
+    }
+}
+
+priv fn sc_estimate_compound_bytes(comp: xb_nbt.NbtCompound, depth: u32) -> u64 {
+    if depth > SC_MAX_NBT_ESTIMATE_DEPTH {
+        return 32u64
+    }
+    let total: u64 = 32u64
+    let keys = comp.entries.keys_view()
+    for i in 0u64..keys.len() {
+        let k = keys[i]
+        total = sc_add_sat(total, sc_add_sat(SC_NBT_ENTRY_OVERHEAD_BYTES, k.len()))
+        if comp.entries.get_view(k) is .Some(val) {
+            total = sc_add_sat(total, sc_estimate_tag_bytes(val, depth + 1u32))
+        }
+    }
+    total
+}
+
+priv fn sc_estimate_block_palette_bytes(p: xb_world_core.BlockPalette) -> u64 {
+    match p {
+        .SingleValue { .. } => 0u64,
+        .Indirect { palette, data, .. } => sc_add_sat(palette.len() * 4u64, data.len() * 8u64),
+        .Direct { data, .. } => data.len() * 8u64,
+    }
+}
+
+priv fn sc_estimate_biome_palette_bytes(p: xb_world_core.BiomePalette) -> u64 {
+    match p {
+        .SingleValue { .. } => 0u64,
+        .Indirect { palette, data, .. } => sc_add_sat(palette.len() * 4u64, data.len() * 8u64),
+        .Direct { data, .. } => data.len() * 8u64,
+    }
+}
+
+priv fn sc_estimate_light_bytes(ld: xb_world_core.ChunkLightData) -> u64 {
+    let total = sc_add_sat(
+        ld.sky.len() * SC_LIGHT_SLOT_OVERHEAD_BYTES,
+        ld.block.len() * SC_LIGHT_SLOT_OVERHEAD_BYTES,
+    )
+    for i in 0u64..ld.sky.len() {
+        if ld.sky[i] is .Some(arr) {
+            total = sc_add_sat(total, arr.len())
+        }
+    }
+    for i in 0u64..ld.block.len() {
+        if ld.block[i] is .Some(arr) {
+            total = sc_add_sat(total, arr.len())
+        }
+    }
+    total
+}
+
+priv fn sc_estimate_chunk_bytes(
+    col: xb_world_core.ChunkColumn,
+    light: xb_world_core.ChunkLightData,
+    block_entities: [xb_nbt.NbtCompound],
+) -> u64 {
+    let total = SC_CHUNK_OVERHEAD_BYTES
+    for i in 0u64..col.sections.len() {
+        let sec = col.sections[i]
+        total = sc_add_sat(total, SC_BLOCK_SECTION_OVERHEAD_BYTES)
+        total = sc_add_sat(total, sc_estimate_block_palette_bytes(sec.blocks))
+        total = sc_add_sat(total, sc_estimate_biome_palette_bytes(sec.biomes))
+    }
+    total = sc_add_sat(total, col.world_surface.data.len() * 8u64)
+    total = sc_add_sat(total, col.motion_blocking.data.len() * 8u64)
+    total = sc_add_sat(total, col.motion_blocking_no_leaves.data.len() * 8u64)
+    total = sc_add_sat(total, sc_estimate_light_bytes(light))
+    for i in 0u64..block_entities.len() {
+        total = sc_add_sat(total, sc_estimate_compound_bytes(block_entities[i], 0u32))
+    }
+    total
+}
+
+/// Closes open block-container menus for players in the active dimension whose
+/// open container (or paired chest half) falls inside chunk `cpos`.
+priv fn sc_close_dim_menus_in_chunk(
+    mut srv: ServerState,
+    cpos: xb_math.ChunkPos,
+) needs { xb_net.NetTransport } {
+    let ids = snapshot_play_conns(srv)
+    for i in 0u64..ids.len() {
+        let conn_raw = ids[i]
+        if !player_in_active_dim(srv, conn_raw) {
+            continue
+        }
+        let should_close = false
+        let open_pos: i64 = 0i64
+        let aux_pos: i64 = 0i64
+        if srv.sessions.get_view(conn_raw) is .Some(sv) {
+            if sv.open_container_id != 0 {
+                let kind = sv.open_container_kind
+                let is_block = (menu_is_extra_kind(kind) && kind != OPEN_CONT_VEHICLE && kind != OPEN_CONT_MOUNT) || kind == OPEN_CONT_CRAFTING
+                    || kind == OPEN_CONT_ENDER || kind == OPEN_CONT_FURNACE || kind == OPEN_CONT_ANVIL
+                    || kind == OPEN_CONT_BREWING || kind == OPEN_CONT_ENCHANT || kind == OPEN_CONT_STONECUTTER
+                    || kind == OPEN_CONT_GRINDSTONE
+                if is_block {
+                    let hit_main = xb_math.BlockPos.unpack_long(sv.open_container_pos).chunk_pos() == cpos
+                    let hit_aux = kind == OPEN_CONT_CHEST
+                        && sv.inventory.open_aux_pos != 0i64
+                        && xb_math.BlockPos.unpack_long(sv.inventory.open_aux_pos).chunk_pos() == cpos
+                    if hit_main || hit_aux {
+                        should_close = true
+                        open_pos = sv.open_container_pos
+                        aux_pos = sv.inventory.open_aux_pos
+                    }
+                }
+            }
+        }
+        if !should_close {
+            continue
+        }
+        let _ = srv.stage6.lid_counts.remove(open_pos)
+        let _ = srv.stage6.lid_recheck.remove(open_pos)
+        if aux_pos != 0i64 {
+            let _ = srv.stage6.lid_counts.remove(aux_pos)
+            let _ = srv.stage6.lid_recheck.remove(aux_pos)
+        }
+        let .Some(sv) = srv.sessions.remove(conn_raw) else { continue }
+        wi_close_open_container(mut srv, mut sv, true)
+        srv.sessions.insert(conn_raw, move sv)
+    }
+}
+
+priv fn sc_purge_pos_u64_map(mut m: Map<i64, u64>, cpos: xb_math.ChunkPos) {
+    if m.is_empty() {
+        return
+    }
+    let to_drop: Vec<i64> = []
+    let keys = m.keys_view()
+    for i in 0u64..keys.len() {
+        let pkey = keys[i]
+        if xb_math.BlockPos.unpack_long(pkey).chunk_pos() == cpos {
+            to_drop.push(pkey)
+        }
+    }
+    for i in 0u64..to_drop.len() {
+        let _ = m.remove(to_drop[i])
+    }
+}
+
+priv fn sc_purge_pos_u32_map(mut m: Map<i64, u32>, cpos: xb_math.ChunkPos) {
+    if m.is_empty() {
+        return
+    }
+    let to_drop: Vec<i64> = []
+    let keys = m.keys_view()
+    for i in 0u64..keys.len() {
+        let pkey = keys[i]
+        if xb_math.BlockPos.unpack_long(pkey).chunk_pos() == cpos {
+            to_drop.push(pkey)
+        }
+    }
+    for i in 0u64..to_drop.len() {
+        let _ = m.remove(to_drop[i])
+    }
+}
+
+priv fn sc_purge_pos_u8_map(mut m: Map<i64, u8>, cpos: xb_math.ChunkPos) {
+    if m.is_empty() {
+        return
+    }
+    let to_drop: Vec<i64> = []
+    let keys = m.keys_view()
+    for i in 0u64..keys.len() {
+        let pkey = keys[i]
+        if xb_math.BlockPos.unpack_long(pkey).chunk_pos() == cpos {
+            to_drop.push(pkey)
+        }
+    }
+    for i in 0u64..to_drop.len() {
+        let _ = m.remove(to_drop[i])
+    }
+}
+
+priv fn sc_purge_bell_resonations(mut m: Map<i64, S6BellRes>, cpos: xb_math.ChunkPos) {
+    if m.is_empty() {
+        return
+    }
+    let to_drop: Vec<i64> = []
+    let keys = m.keys_view()
+    for i in 0u64..keys.len() {
+        let pkey = keys[i]
+        if xb_math.BlockPos.unpack_long(pkey).chunk_pos() == cpos {
+            to_drop.push(pkey)
+        }
+    }
+    for i in 0u64..to_drop.len() {
+        let _ = m.remove(to_drop[i])
+    }
+}
+
+priv fn sc_purge_pos_vec(mut vec: Vec<i64>, cpos: xb_math.ChunkPos) {
+    if vec.is_empty() {
+        return
+    }
+    let write_idx: u64 = 0u64
+    let n = vec.len()
+    for i in 0u64..n {
+        let pkey = vec[i]
+        if xb_math.BlockPos.unpack_long(pkey).chunk_pos() != cpos {
+            vec[write_idx] = pkey
+            write_idx += 1u64
+        }
+    }
+    vec.truncate(write_idx)
+}
+
+priv fn sc_purge_pending_be_broadcasts(mut st: Stage6State, cpos: xb_math.ChunkPos) {
+    if st.pending_be_broadcasts.is_empty() && st.pending_be_set.is_empty() {
+        return
+    }
+    sc_purge_pos_vec(mut st.pending_be_broadcasts, cpos)
+    let to_drop: Vec<i64> = []
+    let keys = st.pending_be_set.items_view()
+    for i in 0u64..keys.len() {
+        let pkey = keys[i]
+        if xb_math.BlockPos.unpack_long(pkey).chunk_pos() == cpos {
+            to_drop.push(pkey)
+        }
+    }
+    for i in 0u64..to_drop.len() {
+        let _ = st.pending_be_set.remove(to_drop[i])
+    }
+}
+
+priv fn sc_purge_poi_chunk(mut st: Stage6State, cpos: xb_math.ChunkPos) {
+    let ckey = cpos.pack_long()
+    let _ = st.poi_dirty_chunks.remove(ckey)
+    let _ = st.poi_loaded_chunks.remove(ckey)
+    if st.poi_records.remove(ckey) is .Some(map) {
+        let pkeys = map.keys_view()
+        for i in 0u64..pkeys.len() {
+            let _ = st.poi_tickets.remove(pkeys[i])
+        }
+    }
+}
+
+/// Sends an authoritative full `LevelChunkWithLight` replacement packet (blocks,
+/// biomes, heightmaps, block entities, and light) to every active viewer of `cpos`.
+priv fn sc_restream_chunk_to_viewers(
+    mut srv: ServerState,
+    cpos: xb_math.ChunkPos,
+) needs { xb_net.NetTransport } {
+    let viewers = std.mem.replace(mut srv.viewers_buf, [])
+    viewers.clear()
+    active_block_viewers(srv, cpos, mut viewers)
+    if !viewers.is_empty() {
+        let buf = std.mem.replace(mut srv.tx_buf, std.bytes.Bytes.new())
+        let encoded = encode_chunk_packet_into(srv, cpos, mut buf)
+        if encoded {
+            for i in 0u64..viewers.len() {
+                let _ = send_raw_packet(mut srv, xb_net.ConnId { raw: viewers[i] }, buf.view_of())
+            }
+        }
+        srv.tx_buf = move buf
+    }
+    viewers.clear()
+    srv.viewers_buf = move viewers
+}

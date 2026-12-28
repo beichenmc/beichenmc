@@ -1,0 +1,107 @@
+namespace xb_server
+
+priv fn difficulty_reset_target(mut srv: ServerState, cid: u64) -> i32 {
+    let .Some(s) = srv.sessions.remove(cid) else { return -1i32 }
+    let eid = s.entity_id
+    s.vitals.health = 20.0f32
+    s.hurt_invuln_ticks = 0u8
+    s.last_hurt_raw = 0.0f32
+    srv.sessions.insert(cid, move s)
+    eid
+}
+
+test "player damage uses the causing entity, not the projectile or the damage kind" {
+    let srv = ServerState.minimal(ServerConfig.default())
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let lay = hub.share()
+    provide { std.sys.MemFs, xb_plugins.HotLoader.Noop, xb_net.NetTransport.Loopback(lay) } {
+        let victim = join_offline_player(mut srv, hub, "Target")
+        let shooter = join_offline_player(mut srv, hub, "Archer")
+        let _ = handle_rcon_command(mut srv, "xgamemode Target survival")
+        let player = difficulty_reset_target(mut srv, shooter.raw)
+        assert player > 0i32
+        let mob = set_test_spawn_mob(mut srv, .Zombie, 0.5, 64.0, 0.5).cast_signed()
+        for (mode, melee, blast) in [
+            ("peaceful", 0.0f32, 0.0f32), ("easy", 2.5f32, 5.0f32),
+            ("normal", 3.0f32, 8.0f32), ("hard", 4.5f32, 12.0f32),
+        ] {
+            let _ = handle_rcon_command(mut srv, "difficulty $mode")
+            let target = difficulty_reset_target(mut srv, victim.raw)
+            let hit = s8_mob_melee_player(mut srv, target, 3.0f32, mob, .None, "was slain")
+            assert hit == (melee > 0.0f32)
+            assert srv.sessions.get_view(victim.raw) is .Some(m) && m.vitals.health == 20.0f32 - melee
+            for owner in [player, mob, -1i32] {
+                let _ = difficulty_reset_target(mut srv, victim.raw)
+                let arrow = s8_apply_mob_damage_to_player_direct_kind(
+                    mut srv, target, 3.0f32, .Arrow, owner, 809, .None, false, false, "was shot", "arrow",
+                )
+                let expected = if owner == mob { melee } else { 3.0f32 }
+                assert arrow == (expected > 0.0f32)
+                assert srv.sessions.get_view(victim.raw) is .Some(a) && a.vitals.health == 20.0f32 - expected
+                let _ = difficulty_reset_target(mut srv, victim.raw)
+                let tnt = s8_apply_mob_damage_to_player_direct_kind(
+                    mut srv, target, 8.0f32, .Explosion, owner, 810, .None, false, false, "was blown up", "tnt",
+                )
+                assert tnt == (blast > 0.0f32)
+                assert srv.sessions.get_view(victim.raw) is .Some(b) && b.vitals.health == 20.0f32 - blast
+            }
+            let _ = difficulty_reset_target(mut srv, victim.raw)
+            let _ = handle_rcon_command(mut srv, "damage Target 3 minecraft:player_attack by Archer")
+            assert srv.sessions.get_view(victim.raw) is .Some(p) && p.vitals.health == 17.0f32
+            let _ = difficulty_reset_target(mut srv, victim.raw)
+            let _ = handle_rcon_command(mut srv, "damage Target 3 minecraft:fall")
+            assert srv.sessions.get_view(victim.raw) is .Some(f) && f.vitals.health == 17.0f32
+        }
+        assert s8_source_player_damage(srv, 8.0f32, .Explosion, player, "firework_rocket") == 8.0f32
+        assert s8_source_player_damage(srv, 8.0f32, .Explosion, mob, "firework_rocket") == 12.0f32
+        assert s8_scale_player_damage(1.0f32, 1u8) == 1.0f32
+    }
+    std.sync.Shared.release_mutex(move lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "managed world damage uses configured difficulty before armor and compares scaled iframe amounts" {
+    let cfg = ServerConfig.default()
+    cfg.difficulty = 3u8
+    cfg.compression_threshold = -1
+    let srv = ServerState.minimal(move cfg)
+    let mob_type = srv.synced_registries.upsert_entry_nbt("minecraft:damage_type", "minecraft:mob_attack", .None)?.cast_signed()
+    assert managed_create(mut srv, "arena", "normal", "void", 101i64)
+    let dim = managed_resolve(srv, "arena") ?? .Overworld
+    assert ml_dim_code(dim) >= MANAGED_SLOT_MIN
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let lay = hub.share()
+    provide { std.sys.MemFs, xb_plugins.HotLoader.Noop, xb_net.NetTransport.Loopback(lay) } {
+        let victim = join_offline_player(mut srv, hub, "Target")
+        srv.stage10.player_dims.insert(victim.raw, dim)
+        let _ = handle_rcon_command(mut srv, "xgamemode Target survival")
+        let _ = handle_rcon_command(mut srv, "xequip Target diamond_armor")
+        let target = difficulty_reset_target(mut srv, victim.raw)
+        let bot = set_test_spawn_vp(mut srv, "arena", ml_dim_code(dim), 1.5, 64.0, 0.5)
+        let mob = set_test_spawn_mob(mut srv, .Zombie, 0.5, 64.0, 0.5).cast_signed()
+        srv.stage8.entity_dims.insert(mob, ml_dim_code(dim))
+        assert pe_hit_virtual(mut srv, bot, mob, 812, "arrow", .Arrow, 3.0f32, false, 1.5, 64.0, 0.5, 1.0, 0.0)
+        assert srv.virtual_players.entries.get_view(bot) is .Some(v) && v.health == 15.5f32
+        assert s8_mob_melee_player(mut srv, target, 8.0f32, mob, .Some(xb_proto.WireVec3 { x: 0.5, y: 64.0, z: 0.5 }), "was slain")
+        assert srv.sessions.get_view(victim.raw) is .Some(m) && m.vitals.health > 16.159f32 && m.vitals.health < 16.161f32
+        assert pev_test_drain_damage_event(hub, victim, target) is .Some(ev) && ev.source_type == mob_type
+            && ev.source_cause_id == mob && ev.source_direct_id == mob && ev.source_position.is_none()
+        let _ = difficulty_reset_target(mut srv, victim.raw)
+        assert s8_apply_mob_damage_to_player_direct_kind(
+            mut srv, target, 8.0f32, .Explosion, -1, 811, .None, false, false, "was blown up", "tnt",
+        )
+        // 12 raw, 20 armor, 8 toughness: 17 effective armor, 3.84 damage.
+        assert srv.sessions.get_view(victim.raw) is .Some(a) && a.last_hurt_raw == 12.0f32
+            && a.vitals.health > 16.159f32 && a.vitals.health < 16.161f32
+        let _ = handle_rcon_command(mut srv, "difficulty easy")
+        assert !s7_damage_player(mut srv, victim.raw, 14.0f32, "explosion", .Explosion, 0u64, -1, -1)
+        let _ = difficulty_reset_target(mut srv, victim.raw)
+        assert s7_damage_player(mut srv, victim.raw, 14.0f32, "sonic_boom", .Generic, 0u64, -1, -1)
+        assert srv.sessions.get_view(victim.raw) is .Some(b) && b.last_hurt_raw == 8.0f32
+        let _ = difficulty_reset_target(mut srv, victim.raw)
+        let _ = handle_rcon_command(mut srv, "xdamage Target 14 minecraft:bad_respawn_point")
+        assert srv.sessions.get_view(victim.raw) is .Some(c) && c.last_hurt_raw == 8.0f32
+    }
+    std.sync.Shared.release_mutex(move lay)
+    std.sync.Shared.release_mutex(move hub)
+}

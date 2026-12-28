@@ -4,6 +4,10 @@
 /// and cached per plugin so hot-path event dispatch performs zero `dlsym` calls.
 namespace xb_plugins
 
+/// Runtime KV keys carrying the host wall clock sampled from server wall time.
+pub const HOST_WALL_CLOCK_EPOCH_KEY: str = "host.clock.epoch"
+pub const HOST_WALL_CLOCK_UNIX_MS_KEY: str = "host.time.unix_ms"
+
 pub extern service HotDl {
     fn open(path: std.ffi.CStr) -> u64 = "xb_hot_open";
     fn abi_version(lib: u64) -> u32 = "xb_hot_abi_version";
@@ -14,6 +18,22 @@ pub extern service HotDl {
     fn last_error(mut buf: [u8]) -> u64 = "xb_hot_last_error";
     fn pack_http_start(pack_dir: std.ffi.CStr, sha1_hex: std.ffi.CStr, port: u16) -> u64 = "xb_hot_pack_http_start";
     fn pack_http_stop(handle: u64) -> i32 = "xb_hot_pack_http_stop";
+    fn voice_register(
+        actor: u64,
+        uuid: [u8],
+        bind_ip: std.ffi.CStr,
+        port: i32,
+        mut secret_out: [u8],
+    ) -> i32 = "xb_hot_voice_register";
+    fn voice_control(
+        op: u32,
+        actor: u64,
+        data: [u8],
+        mut out: [u8],
+    ) -> i32 = "xb_hot_voice_control";
+    fn voice_forget(actor: u64) = "xb_hot_voice_forget";
+    fn voice_poll() = "xb_hot_voice_poll";
+    fn voice_shutdown() = "xb_hot_voice_shutdown";
 }
 
 /// Tag bit (`1 << 62`) distinguishing loopback pack HTTP server handles from `dlopen` handles.
@@ -32,6 +52,10 @@ pub const MAX_SAFETY_NOTICES: u64 = 128u64
 pub const DEFAULT_VERIFY_WINDOW_TICKS: u64 = 100u64
 /// Default threshold for warning about live/total `dlopen` churn.
 pub const DEFAULT_DLOPEN_BUDGET_WARN_AT: u64 = 64u64
+/// Maximum byte length allowed for `dispatch_targeted_event` channel strings.
+pub const MAX_TARGETED_CHANNEL_BYTES: u64 = 128u64
+/// Maximum byte length allowed for `dispatch_targeted_event` text payloads.
+pub const MAX_TARGETED_TEXT_BYTES: u64 = 65536u64
 
 priv fn hex_nibble_lower(n: u8) -> u8 {
     if n < 10u8 { '0' + n } else { 'a' + (n - 10u8) }
@@ -180,6 +204,68 @@ pub layer HotLoader.Native: HotLoader needs { HotDl } {
     fn abi_version(lib: u64) -> u32 { HotDl.abi_version(lib) }
     fn resolve_on_event(lib: u64) -> u64 { HotDl.resolve_on_event(lib) }
     fn invoke_on_event(fn_ptr: u64, ctx_handle: u64) -> i32 {
+        if fn_ptr == VOICE_POLL_FN_PTR {
+            HotDl.voice_poll()
+            return 0i32
+        }
+        if fn_ptr == VOICE_SHUTDOWN_FN_PTR {
+            HotDl.voice_shutdown()
+            return 0i32
+        }
+        if fn_ptr == VOICE_FORGET_FN_PTR {
+            HotDl.voice_forget(ctx_handle)
+            return 0i32
+        }
+        if fn_ptr == VOICE_CONTROL_FN_PTR {
+            return std.hot.with_box_mut<VoiceControlBox, i32>(ctx_handle) { mut req =>
+                let out_len = req.out.len()
+                HotDl.voice_control(
+                    req.op,
+                    req.actor,
+                    req.data.view_of(),
+                    mut req.out.items.slice_mut(0u64, out_len),
+                )
+            }
+        }
+        if fn_ptr == VOICE_REGISTER_FN_PTR {
+            return provide { std.mem.Arena } {
+                std.hot.with_box_mut<VoiceRegisterBox, i32>(ctx_handle) { mut req =>
+                    let cip = try {
+                        std.ffi.CStr.from_str(req.bind_ip)?
+                    } catch {
+                        std.Malformed { .. } => return 0i32,
+                    }
+                    let uuid_buf = std.bytes.Bytes.with_capacity(VOICE_UUID_LEN)
+                    for i in 0u64..VOICE_UUID_LEN {
+                        uuid_buf.push_byte(req.uuid.data[i])
+                    }
+                    let sec_buf = std.bytes.Bytes.zeroed(VOICE_SECRET_LEN)
+                    let rc = HotDl.voice_register(
+                        req.actor,
+                        uuid_buf.view_of(),
+                        cip,
+                        req.port,
+                        mut sec_buf.slice_mut(0u64, VOICE_SECRET_LEN),
+                    )
+                    if rc == 1i32 {
+                        let s = sec_buf.view_of()
+                        req.secret_out = VoiceBytes16 {
+                            data: [
+                                s[0], s[1], s[2], s[3],
+                                s[4], s[5], s[6], s[7],
+                                s[8], s[9], s[10], s[11],
+                                s[12], s[13], s[14], s[15],
+                            ],
+                        }
+                    }
+                    let z = sec_buf.slice_mut(0u64, VOICE_SECRET_LEN)
+                    for i in 0u64..VOICE_SECRET_LEN {
+                        z[i] = 0u8
+                    }
+                    rc
+                }
+            }
+        }
         HotDl.invoke_on_event(fn_ptr, ctx_handle)
     }
     fn invoke_unguarded(fn_ptr: u64, ctx_handle: u64) -> i32 {
@@ -236,6 +322,12 @@ pub struct HotActorMeta {
     pub meta_chat_color: str,
     pub actor_inventory_snap: str,
     pub online_players: Vec<str>,
+    pub actor_yaw: f32 = 0.0f32,
+    pub actor_pitch: f32 = 0.0f32,
+    pub actor_sneaking: bool = false,
+    pub held_custom_id: str = "",
+    pub event_stack: str = "",
+    pub event_hand: i32 = -1i32,
 }
 
 pub fn HotActorMeta.empty() -> HotActorMeta {
@@ -254,6 +346,12 @@ pub fn HotActorMeta.empty() -> HotActorMeta {
         meta_chat_color: "",
         actor_inventory_snap: "",
         online_players: [],
+        actor_yaw: 0.0f32,
+        actor_pitch: 0.0f32,
+        actor_sneaking: false,
+        held_custom_id: "",
+        event_stack: "",
+        event_hand: -1i32,
     }
 }
 
@@ -273,6 +371,12 @@ pub fn HotActorMeta.basic(actor_id: u64, actor_name: str) -> HotActorMeta {
         meta_chat_color: "",
         actor_inventory_snap: "",
         online_players: [],
+        actor_yaw: 0.0f32,
+        actor_pitch: 0.0f32,
+        actor_sneaking: false,
+        held_custom_id: "",
+        event_stack: "",
+        event_hand: -1i32,
     }
 }
 
@@ -367,10 +471,24 @@ priv fn clone_u64_vec(src: [u64]) -> Vec<u64> {
     out
 }
 
+priv fn clone_str_bool_map_no_host_perms(src: Map<str, bool>) -> Map<str, bool> {
+    let out: Map<str, bool> = Map.new()
+    let keys = src.keys_view()
+    for i in 0..keys.len() {
+        let k = keys[i]
+        if !k.starts_with(xb_api.HOST_PERM_FLAG_PREFIX) {
+            if src.lookup(k) is .Some(v) {
+                out.insert(xb_api.own_str(k), v)
+            }
+        }
+    }
+    out
+}
+
 pub fn snapshot_context_state(ctx: xb_api.HotPluginContext) -> ContextStateSnapshot {
     ContextStateSnapshot {
         counters: clone_str_i64_map(ctx.counters),
-        flags: clone_str_bool_map(ctx.flags),
+        flags: clone_str_bool_map_no_host_perms(ctx.flags),
         kv: clone_str_str_map(ctx.kv),
         persisted_data: clone_str_str_map(ctx.persisted_data),
         scores: clone_str_i64_map(ctx.scores),
@@ -385,7 +503,7 @@ pub fn snapshot_context_state(ctx: xb_api.HotPluginContext) -> ContextStateSnaps
 
 pub fn restore_context_state(mut ctx: xb_api.HotPluginContext, snap: ContextStateSnapshot) {
     ctx.counters = clone_str_i64_map(snap.counters)
-    ctx.flags = clone_str_bool_map(snap.flags)
+    ctx.flags = clone_str_bool_map_no_host_perms(snap.flags)
     ctx.kv = clone_str_str_map(snap.kv)
     ctx.persisted_data = clone_str_str_map(snap.persisted_data)
     ctx.scores = clone_str_i64_map(snap.scores)
@@ -424,6 +542,8 @@ struct HotPluginEntry {
     verify_until_tick: u64,
     schema_verified: bool,
     is_mod: bool,
+    declared_game: bool,
+    injected_perm_keys: Vec<str>,
 }
 
 /// Host-tracked item entry in a plugin-opened chest GUI menu.
@@ -464,6 +584,7 @@ pub struct HostTeamMeta {
     pub suffix: str,
     pub color: u8,
     pub nametag_vis: u8,
+    pub friendly_flags: u8,
     pub members: Vec<str>,
 }
 
@@ -507,6 +628,9 @@ pub struct HostHttpRequest {
     pub json_body: str,
     pub auth_header: str,
     pub has_auth: bool,
+    pub delivery_owner: str = "",
+    pub delivery_request: u64 = 0u64,
+    pub delivery_revision: u64 = 0u64,
 }
 
 /// Bounded redacted audit record for allowlisted and rejected HTTP egress attempts.
@@ -541,14 +665,54 @@ pub struct PendingStructurePlace {
     pub rotation: str,
 }
 
+/// Host-stored resolved permission snapshot published by a capability-gated writer.
+pub struct PlayerPermSnapshot {
+    pub nodes: Map<str, bool>,
+    pub primary_group: str,
+    pub prefix: Option<str>,
+    pub suffix: Option<str>,
+    pub weight: i32,
+    pub fingerprint: u64,
+}
+
+/// Active RBAC plugin node decoded from `HotPluginContext.lists`.
+pub struct RbacPermNode {
+    pub node: str,
+    pub value: bool,
+    pub context: str,
+    pub expiry_tick: u64,
+}
+
+/// Active RBAC plugin group metadata decoded from `HotPluginContext`.
+pub struct RbacGroup {
+    pub name: str,
+    pub weight: i32,
+    pub parents: Vec<str>,
+    pub nodes: Vec<RbacPermNode>,
+}
+
+/// Owned snapshot of an active RBAC plugin's state for O(G + P + U) resolution.
+pub struct RbacSnapshot {
+    pub plugin_name: str,
+    pub groups: Map<str, RbacGroup>,
+    pub users_nodes: Map<str, Vec<RbacPermNode>>,
+    pub users_parents: Map<str, Vec<str>>,
+    pub users_primary: Map<str, str>,
+    pub uuid_aliases: Map<str, str>,
+    pub fingerprint: u64,
+    pub last_tick: u64,
+}
+
 pub struct HotPluginManager {
     entries: Vec<HotPluginEntry>,
+    /// Immutable connection limit supplied to each guest at creation.
+    pub server_capacity: u32 = 0u32,
     pub persisted_store: Map<str, Map<str, str>>,
     pub dirty_persisted_plugins: Set<str>,
     pub open_menus: Map<u64, HostOpenMenu>,
     pub tab_headers: Map<u64, (str, str)>,
     pub bossbars: Map<str, HostBossBar>,
-    pub sidebars: Map<u64, (str, Vec<str>)>,
+    pub sidebars: Map<u64, (str, Vec<str>, Vec<i32>)>,
     pub sidebar_has_obj: Set<u64>,
     pub team_metas: Map<str, HostTeamMeta>,
     pub team_sent: Set<str>,
@@ -562,6 +726,9 @@ pub struct HotPluginManager {
     pub suppressed_death_drops: Set<u64>,
     pub death_loot_transfers: Map<u64, (i32, i32, i32)>,
     pub viewer_profile_masks: Map<u64, Map<str, HostViewerProfileMask>>,
+    /// Persistent per-viewer player-list visibility overrides independent of entity hide
+    /// (`viewer_cid -> target_cid -> forced_listed`; `viewer_cid == 0` is global default).
+    pub viewer_list_overrides: Map<u64, Map<u64, bool>>,
     pub pending_structures: Vec<PendingStructurePlace>,
     pub mod_runtime: xb_mod.ModRuntime,
     pub safety_notices: Vec<str>,
@@ -571,6 +738,31 @@ pub struct HotPluginManager {
     pub dlopen_budget_warn_at: u64,
     pub dlopen_budget_warned: bool,
     pub require_schema_hash: bool,
+    pub dedicated_plugin: str,
+    pub dedicated_override: Option<bool>,
+    pub game_plugins: Set<str>,
+    pub support_plugins: Set<str>,
+    pub schema_game_cache: Map<str, (u64, u64, bool)>,
+    pub permission_grants: Map<str, Map<str, bool>>,
+    pub player_perm_snapshots: Map<str, PlayerPermSnapshot>,
+    pub perm_snapshot_writers: Set<str>,
+    pub perm_writer_warned: Set<str>,
+    pub declared_perm_nodes: Vec<str>,
+    pub perm_epoch: u64,
+    pub perm_last_tick: u64,
+    pub perm_next_expiry_tick: u64,
+    pub rbac_was_present: bool,
+    pub rbac_last_fp: u64,
+    pub perm_actor_cache: Map<str, (u64, u64, Map<str, bool>)>,
+    pub viewer_perm_fps: Map<u64, (u64, u8, u64)>,
+    pub wall_clock_synced: bool,
+    pub wall_clock_sample_ms: i64,
+    pub wall_clock_valid: bool,
+    pub wall_clock_epoch: i64,
+    pub wall_clock_owners: u64,
+    pub observing_commits: bool = false,
+    pub observing_damage: bool = false,
+    pub voice_active_actors: Set<u64>,
 }
 
 /// Validates that `name` is a safe single-segment plugin identifier for on-disk KV files.
@@ -961,7 +1153,12 @@ priv fn perform_rollback_entry(
     std.hot.with_box_mut<xb_api.HotPluginContext, ()>(ctx_handle) { mut ctx =>
         restore_context_state(mut ctx, prev.state_snapshot)
         clear_transient_fields(mut ctx)
+        if ctx.plugin_name != name {
+            ctx.plugin_name = xb_api.own_str(name)
+        }
     }
+    clear_entry_permission_flags(mut mgr, idx)
+    refresh_entry_declared_game(mut mgr, idx)
 
     if bad_handle != 0u64 && bad_handle != prev.lib_handle {
         close_handle_if_unused(mut mgr, idx, bad_handle)
@@ -1060,6 +1257,32 @@ priv fn own_plugin_action(action: xb_api.PluginAction) -> xb_api.PluginAction {
         .Teleport { target, x, y, z, yaw, pitch } => .Teleport { target, x, y, z, yaw, pitch },
         .SetGamemode { target, gamemode } => .SetGamemode { target, gamemode },
         .SetHealth { target, health, food } => .SetHealth { target, health, food },
+        .HealPlayer { target, amount } => .HealPlayer { target, amount },
+        .SetFireTicks { target, ticks } => .SetFireTicks { target, ticks },
+        .TargetTaggedMob { world, tag, target } => .TargetTaggedMob {
+            world: xb_api.own_str(world),
+            tag: xb_api.own_str(tag),
+            target,
+        },
+        .Explode { world, x, y, z, power, causes_fire, breaks_blocks } => .Explode {
+            world: xb_api.own_str(world),
+            x,
+            y,
+            z,
+            power,
+            causes_fire,
+            breaks_blocks,
+        },
+        .AddEffect { target, effect, duration_ticks, amplifier, ambient, particles, icon } => .AddEffect {
+            target,
+            effect: xb_api.own_str(effect),
+            duration_ticks,
+            amplifier,
+            ambient,
+            particles,
+            icon,
+        },
+        .SetFood { target, food, saturation } => .SetFood { target, food, saturation },
         .GiveItem { target, item_name, count } => .GiveItem {
             target,
             item_name: xb_api.own_str(item_name),
@@ -1070,7 +1293,8 @@ priv fn own_plugin_action(action: xb_api.PluginAction) -> xb_api.PluginAction {
             target,
             serialized: xb_api.own_str(serialized),
         },
-        .SetWorldBorder { size, center_x, center_z, lerp_ticks } => .SetWorldBorder {
+        .SetWorldBorder { world, size, center_x, center_z, lerp_ticks } => .SetWorldBorder {
+            world: xb_api.own_str(world),
             size,
             center_x,
             center_z,
@@ -1081,6 +1305,14 @@ priv fn own_plugin_action(action: xb_api.PluginAction) -> xb_api.PluginAction {
             target,
             title: xb_api.own_str(title),
             subtitle: xb_api.own_str(subtitle),
+        },
+        .VoiceSession { owner, target, uuid, bind_ip, port, payload } => .VoiceSession {
+            owner: xb_api.own_str(owner),
+            target,
+            uuid: xb_api.own_bytes(uuid.view_of()),
+            bind_ip: xb_api.own_str(bind_ip),
+            port,
+            payload: xb_api.own_bytes(payload.view_of()),
         },
         .SendPluginMessage { target, channel, payload } => .SendPluginMessage {
             target,
@@ -1105,6 +1337,7 @@ priv fn own_plugin_action(action: xb_api.PluginAction) -> xb_api.PluginAction {
         },
         .MountSeat { target, x, y, z, pose } => .MountSeat { target, x, y, z, pose },
         .DismountSeat { target } => .DismountSeat { target },
+        .MountPlayerStack { passenger, carrier } => .MountPlayerStack { passenger, carrier },
         .LogTelemetry { stream, json_line } => .LogTelemetry {
             stream: xb_api.own_str(stream),
             json_line: xb_api.own_str(json_line),
@@ -1123,6 +1356,32 @@ priv fn own_plugin_action(action: xb_api.PluginAction) -> xb_api.PluginAction {
             menu_id: xb_api.own_str(menu_id),
             title: xb_api.own_str(title),
             rows,
+        },
+        .OpenEditableChestMenu { owner, target, menu_id, title, rows, locked_slots, action_tag } => .OpenEditableChestMenu {
+            owner: xb_api.own_str(owner),
+            target,
+            menu_id: xb_api.own_str(menu_id),
+            title: xb_api.own_str(title),
+            rows,
+            locked_slots,
+            action_tag: xb_api.own_str(action_tag),
+        },
+        .SetMenuStack { owner, target, menu_id, slot, encoded } => .SetMenuStack {
+            owner: xb_api.own_str(owner),
+            target,
+            menu_id: xb_api.own_str(menu_id),
+            slot,
+            encoded: xb_api.own_str(encoded),
+        },
+        .GiveStack { target, encoded } => .GiveStack {
+            target,
+            encoded: xb_api.own_str(encoded),
+        },
+        .SetVelocity { target, vx, vy, vz } => .SetVelocity {
+            target,
+            vx,
+            vy,
+            vz,
         },
         .SetMenuSlot { target, menu_id, slot, item_name, count, display_name, lore } => .SetMenuSlot {
             target,
@@ -1156,14 +1415,24 @@ priv fn own_plugin_action(action: xb_api.PluginAction) -> xb_api.PluginAction {
             title: xb_api.own_str(title),
             lines: xb_api.own_str_vec(lines.view_of()),
         },
-        .SetTeamMeta { team_name, display_name, prefix, suffix, color, nametag_vis, members } => .SetTeamMeta {
+        .SetScoredSidebar { target, title, lines, scores } => .SetScoredSidebar {
+            target,
+            title: xb_api.own_str(title),
+            lines: xb_api.own_str_vec(lines.view_of()),
+            scores: xb_api.own_i32_vec(scores.view_of()),
+        },
+        .SetTeamMeta { team_name, display_name, prefix, suffix, color, nametag_vis, friendly_flags, members } => .SetTeamMeta {
             team_name: xb_api.own_str(team_name),
             display_name: xb_api.own_str(display_name),
             prefix: xb_api.own_str(prefix),
             suffix: xb_api.own_str(suffix),
             color,
             nametag_vis,
+            friendly_flags,
             members: xb_api.own_str_vec(members.view_of()),
+        },
+        .RemoveTeam { team_name } => .RemoveTeam {
+            team_name: xb_api.own_str(team_name),
         },
         .SpawnDisplayEntity { entity_key, entity_kind, world, x, y, z, yaw, pitch, text, scale, billboard, glowing } => .SpawnDisplayEntity {
             entity_key: xb_api.own_str(entity_key),
@@ -1219,6 +1488,14 @@ priv fn own_plugin_action(action: xb_api.PluginAction) -> xb_api.PluginAction {
             world: xb_api.own_str(world),
             x,
             y,
+            z,
+            yaw,
+            pitch,
+        },
+        .TeleportSurface { target, world, x, z, yaw, pitch } => .TeleportSurface {
+            target,
+            world: xb_api.own_str(world),
+            x,
             z,
             yaw,
             pitch,
@@ -1332,20 +1609,376 @@ priv fn own_plugin_action(action: xb_api.PluginAction) -> xb_api.PluginAction {
             forced,
             prompt: xb_api.own_str(prompt),
         },
+        .SetTabDisplayName { viewer, target, text } => .SetTabDisplayName {
+            viewer,
+            target,
+            text: xb_api.own_str(text),
+        },
+        .VirtualPlayer { owner, op } => .VirtualPlayer {
+            owner: xb_api.own_str(owner),
+            op: xb_api.VirtualPlayerOp.owned(op),
+        },
+        .WorldEdit { owner, op } => .WorldEdit {
+            owner: xb_api.own_str(owner),
+            op: xb_api.WorldEditOp.owned(op),
+        },
+        .ShowDialog { owner, target, json } => .ShowDialog {
+            owner: xb_api.own_str(owner),
+            target,
+            json: xb_api.own_str(json),
+        },
+        .TrackedHttpPost { owner, request, url, json_body, auth_header } => .TrackedHttpPost {
+            owner: xb_api.own_str(owner), request, url: xb_api.own_str(url),
+            json_body: xb_api.own_str(json_body), auth_header: xb_api.own_str(auth_header),
+        },
+        .ServiceRequest { owner, request, service, method, path, json_body, timeout_ms } => .ServiceRequest {
+            owner: xb_api.own_str(owner),
+            request,
+            service: xb_api.own_str(service),
+            method: xb_api.own_str(method),
+            path: xb_api.own_str(path),
+            json_body: xb_api.own_str(json_body),
+            timeout_ms,
+        },
+        .AppendEvent { owner, kind, payload_json } => .AppendEvent {
+            owner: xb_api.own_str(owner), kind: xb_api.own_str(kind), payload_json: xb_api.own_str(payload_json),
+        },
+        .RecordMatch { owner, op } => .RecordMatch {
+            owner: xb_api.own_str(owner),
+            op: xb_api.MatchRecordOp.owned(op),
+        },
+        .TimedGamemode { owner, target, ticks, allowed_items } => .TimedGamemode {
+            owner: xb_api.own_str(owner),
+            target,
+            ticks,
+            allowed_items: xb_api.own_str_vec(allowed_items.view_of()),
+        },
+        .GuestMessage { owner, recipient, actor, channel, text } => .GuestMessage {
+            owner: xb_api.own_str(owner),
+            recipient: xb_api.own_str(recipient),
+            actor,
+            channel: xb_api.own_str(channel),
+            text: xb_api.own_str(text),
+        },
+        .PlaySound { target, world, sound_id, source, x, y, z, volume, pitch } => .PlaySound {
+            target,
+            world: xb_api.own_str(world),
+            sound_id: xb_api.own_str(sound_id),
+            source,
+            x,
+            y,
+            z,
+            volume,
+            pitch,
+        },
+        .SetViewerListVisibility { viewer, target, listed } => .SetViewerListVisibility {
+            viewer,
+            target,
+            listed,
+        },
+        .ClearViewerListVisibility { viewer, target } => .ClearViewerListVisibility {
+            viewer,
+            target,
+        },
+        .AddAttributeModifier { target, attribute, modifier_id, amount, operation } => .AddAttributeModifier {
+            target,
+            attribute: xb_api.own_str(attribute),
+            modifier_id: xb_api.own_str(modifier_id),
+            amount,
+            operation,
+        },
+        .RemoveAttributeModifier { target, attribute, modifier_id } => .RemoveAttributeModifier {
+            target,
+            attribute: xb_api.own_str(attribute),
+            modifier_id: xb_api.own_str(modifier_id),
+        },
+        .SpawnFirework {
+            world,
+            x,
+            y,
+            z,
+            flight_duration,
+            lifetime_ticks,
+            shape,
+            colors,
+            fade_colors,
+            has_trail,
+            has_twinkle,
+        } => .SpawnFirework {
+            world: xb_api.own_str(world),
+            x,
+            y,
+            z,
+            flight_duration,
+            lifetime_ticks,
+            shape: xb_api.own_str(shape),
+            colors: xb_api.own_i32_vec(colors.view_of()),
+            fade_colors: xb_api.own_i32_vec(fade_colors.view_of()),
+            has_trail,
+            has_twinkle,
+        },
+        .SetHealthObjectives {
+            viewer,
+            tab_objective,
+            tab_render,
+            tab_display_name,
+            tab_number_color,
+            below_objective,
+            below_render,
+            below_display_name,
+        } => .SetHealthObjectives {
+            viewer,
+            tab_objective: xb_api.own_str(tab_objective),
+            tab_render,
+            tab_display_name: xb_api.own_str(tab_display_name),
+            tab_number_color: xb_api.own_str(tab_number_color),
+            below_objective: xb_api.own_str(below_objective),
+            below_render,
+            below_display_name: xb_api.own_str(below_display_name),
+        },
     }
 }
 
-priv fn drain_actions(
+priv fn resolve_verified_owner(actual_owner: str, submitted_owner: str) -> Option<str> {
+    if actual_owner.is_empty() {
+        return .None
+    }
+    if !submitted_owner.is_empty() && submitted_owner != actual_owner {
+        return .None
+    }
+    .Some(xb_api.own_str(actual_owner))
+}
+
+priv fn own_plugin_action_for_owner(
+    actual_owner: str,
+    action: xb_api.PluginAction,
+) -> Option<xb_api.PluginAction> {
+    if actual_owner.is_empty() {
+        return .None
+    }
+    match action {
+        .VoiceSession { owner, target, uuid, bind_ip, port, payload } => {
+            let .Some(verified) = resolve_verified_owner(actual_owner, owner) else { return .None }
+            .Some(.VoiceSession {
+                owner: move verified, target, uuid: xb_api.own_bytes(uuid.view_of()),
+                bind_ip: xb_api.own_str(bind_ip), port, payload: xb_api.own_bytes(payload.view_of()),
+            })
+        },
+        .SavePluginData { plugin_name, key, value } => {
+            let .Some(owner) = resolve_verified_owner(actual_owner, plugin_name) else {
+                return .None
+            }
+            .Some(.SavePluginData {
+                plugin_name: move owner,
+                key: xb_api.own_str(key),
+                value: xb_api.own_str(value),
+            })
+        },
+        .DeletePluginData { plugin_name, key } => {
+            let .Some(owner) = resolve_verified_owner(actual_owner, plugin_name) else {
+                return .None
+            }
+            .Some(.DeletePluginData {
+                plugin_name: move owner,
+                key: xb_api.own_str(key),
+            })
+        },
+        .VirtualPlayer { owner, op } => {
+            let .Some(verified) = resolve_verified_owner(actual_owner, owner) else {
+                return .None
+            }
+            .Some(.VirtualPlayer {
+                owner: move verified,
+                op: xb_api.VirtualPlayerOp.owned(op),
+            })
+        },
+        .WorldEdit { owner, op } => {
+            let .Some(verified) = resolve_verified_owner(actual_owner, owner) else {
+                return .None
+            }
+            .Some(.WorldEdit {
+                owner: move verified,
+                op: xb_api.WorldEditOp.owned(op),
+            })
+        },
+        .TrackedHttpPost { owner, request, url, json_body, auth_header } => {
+            let .Some(verified) = resolve_verified_owner(actual_owner, owner) else { return .None }
+            .Some(.TrackedHttpPost {
+                owner: move verified, request, url: xb_api.own_str(url),
+                json_body: xb_api.own_str(json_body), auth_header: xb_api.own_str(auth_header),
+            })
+        },
+        .ServiceRequest { owner, request, service, method, path, json_body, timeout_ms } => {
+            let .Some(verified) = resolve_verified_owner(actual_owner, owner) else { return .None }
+            .Some(.ServiceRequest {
+                owner: move verified,
+                request,
+                service: xb_api.own_str(service),
+                method: xb_api.own_str(method),
+                path: xb_api.own_str(path),
+                json_body: xb_api.own_str(json_body),
+                timeout_ms,
+            })
+        },
+        .AppendEvent { owner, kind, payload_json } => {
+            let .Some(verified) = resolve_verified_owner(actual_owner, owner) else { return .None }
+            .Some(.AppendEvent {
+                owner: move verified, kind: xb_api.own_str(kind), payload_json: xb_api.own_str(payload_json),
+            })
+        },
+        .RecordMatch { owner, op } => {
+            let .Some(verified) = resolve_verified_owner(actual_owner, owner) else {
+                return .None
+            }
+            .Some(.RecordMatch {
+                owner: move verified,
+                op: xb_api.MatchRecordOp.owned(op),
+            })
+        },
+        .ShowDialog { owner, target, json } => {
+            let .Some(verified) = resolve_verified_owner(actual_owner, owner) else {
+                return .None
+            }
+            .Some(.ShowDialog {
+                owner: move verified,
+                target,
+                json: xb_api.own_str(json),
+            })
+        },
+        .TimedGamemode { owner, target, ticks, allowed_items } => {
+            let .Some(verified) = resolve_verified_owner(actual_owner, owner) else {
+                return .None
+            }
+            .Some(.TimedGamemode {
+                owner: move verified,
+                target,
+                ticks,
+                allowed_items: xb_api.own_str_vec(allowed_items.view_of()),
+            })
+        },
+        .GuestMessage { owner, recipient, actor, channel, text } => {
+            let .Some(verified) = resolve_verified_owner(actual_owner, owner) else {
+                return .None
+            }
+            .Some(.GuestMessage {
+                owner: move verified,
+                recipient: xb_api.own_str(recipient),
+                actor,
+                channel: xb_api.own_str(channel),
+                text: xb_api.own_str(text),
+            })
+        },
+        .OpenEditableChestMenu { owner, target, menu_id, title, rows, locked_slots, action_tag } => {
+            let .Some(verified) = resolve_verified_owner(actual_owner, owner) else {
+                return .None
+            }
+            .Some(.OpenEditableChestMenu {
+                owner: move verified,
+                target,
+                menu_id: xb_api.own_str(menu_id),
+                title: xb_api.own_str(title),
+                rows,
+                locked_slots,
+                action_tag: xb_api.own_str(action_tag),
+            })
+        },
+        .SetMenuStack { owner, target, menu_id, slot, encoded } => {
+            let .Some(verified) = resolve_verified_owner(actual_owner, owner) else {
+                return .None
+            }
+            .Some(.SetMenuStack {
+                owner: move verified,
+                target,
+                menu_id: xb_api.own_str(menu_id),
+                slot,
+                encoded: xb_api.own_str(encoded),
+            })
+        },
+        .ModRegisterRecipe { def } => {
+            let (base_kind, submitted_owner) = xb_api.split_custom_recipe_owner_kind(def.kind)
+            let .Some(verified) = resolve_verified_owner(actual_owner, submitted_owner) else {
+                return .None
+            }
+            let owned = xb_api.CustomRecipeDef.own(def)
+            owned.kind = xb_api.encode_custom_recipe_owner_kind(base_kind, verified)
+            .Some(.ModRegisterRecipe { def: owned })
+        },
+        other => .Some(own_plugin_action(other)),
+    }
+}
+
+priv fn restore_ctx_owner(owner: str, mut ctx: xb_api.HotPluginContext) {
+    if !owner.is_empty() && ctx.plugin_name != owner {
+        ctx.plugin_name = xb_api.own_str(owner)
+    }
+}
+
+priv fn drain_actions_for_owner_mode(
+    owner: str,
+    allow_guest_message: bool,
+    reply_to: str,
+    reply_actor_id: u64,
     mut ctx: xb_api.HotPluginContext,
     mut out_actions: Vec<xb_api.PluginAction>,
 ) {
+    if owner.is_empty() {
+        ctx.actions.clear()
+        return
+    }
+    restore_ctx_owner(owner, mut ctx)
     if ctx.actions.is_empty() { return }
     let drained = std.mem.replace(mut ctx.actions, [])
+    let reply_allowed = !allow_guest_message && !reply_to.is_empty() && reply_to != owner && reply_actor_id != 0u64
+    let reply_emitted = false
     for action in move drained {
-        // Defense-in-depth: deep-own every string and byte slice at the host boundary so
-        // no `.rodata` slice from a Tier-B `.so` can ever survive `dlclose`.
-        out_actions.push(own_plugin_action(action))
+        if !allow_guest_message {
+            if action is .GuestMessage { .. } {
+                if !reply_allowed || reply_emitted {
+                    continue
+                }
+                let is_valid_reply = match action {
+                    .GuestMessage { recipient, actor, channel, text, .. } => {
+                        recipient == reply_to
+                            && actor == reply_actor_id
+                            && channel.len() <= MAX_TARGETED_CHANNEL_BYTES
+                            && text.len() <= MAX_TARGETED_TEXT_BYTES
+                    },
+                    _ => false,
+                }
+                if is_valid_reply {
+                    if own_plugin_action_for_owner(owner, action) is .Some(owned) {
+                        reply_emitted = true
+                        out_actions.push(move owned)
+                    }
+                }
+                continue
+            }
+        }
+        // Defense-in-depth: verify originating owner (no guest owner substitution)
+        // and deep-own every string, vec, and byte slice so no `.rodata` slice from
+        // a Tier-B `.so` can ever survive `dlclose`.
+        if own_plugin_action_for_owner(owner, action) is .Some(owned) {
+            out_actions.push(move owned)
+        }
     }
+}
+
+priv fn drain_actions_for_owner(
+    owner: str,
+    mut ctx: xb_api.HotPluginContext,
+    mut out_actions: Vec<xb_api.PluginAction>,
+) {
+    drain_actions_for_owner_mode(owner, true, "", 0u64, mut ctx, mut out_actions)
+}
+
+priv fn drain_targeted_actions_for_owner(
+    owner: str,
+    reply_to: str,
+    reply_actor_id: u64,
+    mut ctx: xb_api.HotPluginContext,
+    mut out_actions: Vec<xb_api.PluginAction>,
+) {
+    drain_actions_for_owner_mode(owner, false, reply_to, reply_actor_id, mut ctx, mut out_actions)
 }
 
 priv fn apply_actor_meta(mut ctx: xb_api.HotPluginContext, actor: HotActorMeta) {
@@ -1358,6 +1991,12 @@ priv fn apply_actor_meta(mut ctx: xb_api.HotPluginContext, actor: HotActorMeta) 
     ctx.pos_x = actor.pos_x
     ctx.pos_y = actor.pos_y
     ctx.pos_z = actor.pos_z
+    ctx.actor_yaw = if std.f32.is_finite(actor.actor_yaw) { actor.actor_yaw } else { 0.0f32 }
+    ctx.actor_pitch = if std.f32.is_finite(actor.actor_pitch) { actor.actor_pitch } else { 0.0f32 }
+    ctx.actor_sneaking = actor.actor_sneaking
+    ctx.held_custom_id = xb_api.own_str(actor.held_custom_id)
+    ctx.event_stack = xb_api.own_str(actor.event_stack)
+    ctx.event_hand = actor.event_hand
     ctx.meta_prefix = xb_api.own_str(actor.meta_prefix)
     ctx.meta_suffix = xb_api.own_str(actor.meta_suffix)
     ctx.meta_chat_color = xb_api.own_str(actor.meta_chat_color)
@@ -1395,6 +2034,7 @@ priv fn clear_transient_fields(mut ctx: xb_api.HotPluginContext) {
     ctx.actor_inventory_snap = ""
     ctx.online_players.clear()
     ctx.menu_id = ""
+    ctx.menu_contents = ""
     ctx.click_button = 0
     ctx.click_mode = 0
     ctx.entity_id = 0
@@ -1408,9 +2048,17 @@ priv fn clear_transient_fields(mut ctx: xb_api.HotPluginContext) {
     ctx.handled_command = false
     ctx.actions.clear()
     ctx.post_hit_hp = 0.0f32
+    ctx.actor_yaw = 0.0f32
+    ctx.actor_pitch = 0.0f32
+    ctx.actor_sneaking = false
+    ctx.damage_absorbed = 0.0f32
+    ctx.held_custom_id = ""
+    ctx.event_stack = ""
+    ctx.event_hand = -1i32
 }
 
 priv fn invoke_entry_lifecycle_ret(
+    owner: str,
     on_event_fn: u64,
     ctx_handle: u64,
     event_kind: u32,
@@ -1420,6 +2068,7 @@ priv fn invoke_entry_lifecycle_ret(
     mut out_actions: Vec<xb_api.PluginAction>,
 ) -> i32 needs { HotLoader } {
     std.hot.with_box_mut<xb_api.HotPluginContext, ()>(ctx_handle) { mut ctx =>
+        restore_ctx_owner(owner, mut ctx)
         if bump_reload {
             ctx.reload_count += 1u64
         }
@@ -1428,7 +2077,9 @@ priv fn invoke_entry_lifecycle_ret(
     let ret = HotLoader.invoke_on_event(on_event_fn, ctx_handle)
     std.hot.with_box_mut<xb_api.HotPluginContext, ()>(ctx_handle) { mut ctx =>
         if ret >= 0i32 {
-            drain_actions(mut ctx, mut out_actions)
+            drain_actions_for_owner(owner, mut ctx, mut out_actions)
+        } else {
+            restore_ctx_owner(owner, mut ctx)
         }
         clear_transient_fields(mut ctx)
     }
@@ -1436,6 +2087,7 @@ priv fn invoke_entry_lifecycle_ret(
 }
 
 priv fn invoke_entry_lifecycle(
+    owner: str,
     on_event_fn: u64,
     ctx_handle: u64,
     event_kind: u32,
@@ -1445,6 +2097,7 @@ priv fn invoke_entry_lifecycle(
     mut out_actions: Vec<xb_api.PluginAction>,
 ) needs { HotLoader } {
     let _ = invoke_entry_lifecycle_ret(
+        owner,
         on_event_fn,
         ctx_handle,
         event_kind,
@@ -1455,7 +2108,44 @@ priv fn invoke_entry_lifecycle(
     )
 }
 
+priv fn invoke_entry_simple_with_players_ret(
+    owner: str,
+    on_event_fn: u64,
+    ctx_handle: u64,
+    event_kind: u32,
+    tick: u64,
+    players_online: u64,
+    actor_id: u64,
+    actor_name: str,
+    text_arg: str,
+    online_players: [str],
+    mut out_actions: Vec<xb_api.PluginAction>,
+) -> i32 needs { HotLoader } {
+    std.hot.with_box_mut<xb_api.HotPluginContext, ()>(ctx_handle) { mut ctx =>
+        restore_ctx_owner(owner, mut ctx)
+        ctx.prepare_event(event_kind, tick, players_online)
+        ctx.actor_id = actor_id
+        ctx.actor_name = actor_name.clone()
+        ctx.text_arg = text_arg.clone()
+        ctx.online_players.clear()
+        for i in 0..online_players.len() {
+            ctx.online_players.push(xb_api.own_str(online_players[i]))
+        }
+    }
+    let ret = HotLoader.invoke_on_event(on_event_fn, ctx_handle)
+    std.hot.with_box_mut<xb_api.HotPluginContext, ()>(ctx_handle) { mut ctx =>
+        if ret >= 0i32 {
+            drain_actions_for_owner(owner, mut ctx, mut out_actions)
+        } else {
+            restore_ctx_owner(owner, mut ctx)
+        }
+        clear_transient_fields(mut ctx)
+    }
+    ret
+}
+
 priv fn invoke_entry_simple_ret(
+    owner: str,
     on_event_fn: u64,
     ctx_handle: u64,
     event_kind: u32,
@@ -1466,23 +2156,24 @@ priv fn invoke_entry_simple_ret(
     text_arg: str,
     mut out_actions: Vec<xb_api.PluginAction>,
 ) -> i32 needs { HotLoader } {
-    std.hot.with_box_mut<xb_api.HotPluginContext, ()>(ctx_handle) { mut ctx =>
-        ctx.prepare_event(event_kind, tick, players_online)
-        ctx.actor_id = actor_id
-        ctx.actor_name = actor_name.clone()
-        ctx.text_arg = text_arg.clone()
-    }
-    let ret = HotLoader.invoke_on_event(on_event_fn, ctx_handle)
-    std.hot.with_box_mut<xb_api.HotPluginContext, ()>(ctx_handle) { mut ctx =>
-        if ret >= 0i32 {
-            drain_actions(mut ctx, mut out_actions)
-        }
-        clear_transient_fields(mut ctx)
-    }
-    ret
+    let empty: Vec<str> = []
+    invoke_entry_simple_with_players_ret(
+        owner,
+        on_event_fn,
+        ctx_handle,
+        event_kind,
+        tick,
+        players_online,
+        actor_id,
+        actor_name,
+        text_arg,
+        empty.view_of(),
+        mut out_actions,
+    )
 }
 
 priv fn invoke_entry_cancellable_ret(
+    owner: str,
     on_event_fn: u64,
     ctx_handle: u64,
     event_kind: u32,
@@ -1497,6 +2188,7 @@ priv fn invoke_entry_cancellable_ret(
     mut out_actions: Vec<xb_api.PluginAction>,
 ) -> (i32, xb_api.EventDecision) needs { HotLoader } {
     std.hot.with_box_mut<xb_api.HotPluginContext, ()>(ctx_handle) { mut ctx =>
+        restore_ctx_owner(owner, mut ctx)
         ctx.prepare_event(event_kind, tick, players_online)
         ctx.actor_id = actor_id
         ctx.actor_name = actor_name.clone()
@@ -1508,7 +2200,9 @@ priv fn invoke_entry_cancellable_ret(
     let ret = HotLoader.invoke_on_event(on_event_fn, ctx_handle)
     let decision = std.hot.with_box_mut<xb_api.HotPluginContext, xb_api.EventDecision>(ctx_handle) { mut ctx =>
         if ret >= 0i32 {
-            drain_actions(mut ctx, mut out_actions)
+            drain_actions_for_owner(owner, mut ctx, mut out_actions)
+        } else {
+            restore_ctx_owner(owner, mut ctx)
         }
         let d: xb_api.EventDecision = if ret == xb_api.HOT_RET_CANCEL || (ret >= 0i32 && ctx.cancel_event) {
             let reason: Option<str> = if ctx.cancel_reason.is_empty() {
@@ -1566,6 +2260,7 @@ pub fn HotPluginManager.new() -> HotPluginManager {
         suppressed_death_drops: Set.new(),
         death_loot_transfers: Map.new(),
         viewer_profile_masks: Map.new(),
+        viewer_list_overrides: Map.new(),
         pending_structures: [],
         mod_runtime: xb_mod.ModRuntime.new(),
         safety_notices: [],
@@ -1575,7 +2270,105 @@ pub fn HotPluginManager.new() -> HotPluginManager {
         dlopen_budget_warn_at: DEFAULT_DLOPEN_BUDGET_WARN_AT,
         dlopen_budget_warned: false,
         require_schema_hash: false,
+        dedicated_plugin: "",
+        dedicated_override: .None,
+        game_plugins: Set.new(),
+        support_plugins: Set.new(),
+        schema_game_cache: Map.new(),
+        permission_grants: Map.new(),
+        player_perm_snapshots: Map.new(),
+        perm_snapshot_writers: Set.new(),
+        perm_writer_warned: Set.new(),
+        declared_perm_nodes: [],
+        perm_epoch: 1u64,
+        perm_last_tick: 0u64,
+        perm_next_expiry_tick: 0u64,
+        rbac_was_present: false,
+        rbac_last_fp: 0u64,
+        perm_actor_cache: Map.new(),
+        viewer_perm_fps: Map.new(),
+        wall_clock_synced: false,
+        wall_clock_sample_ms: 0i64,
+        wall_clock_valid: false,
+        wall_clock_epoch: 0i64,
+        wall_clock_owners: 0u64,
+        voice_active_actors: Set.new(),
     }
+}
+
+priv fn wall_clock_format_positive(v: i64) -> str {
+    let b = std.bytes.Bytes.with_capacity(20u64)
+    b.push_u64(v.to_u64())
+    b.into_str_lossy()
+}
+
+/// Forces publication of the host wall clock to every active runtime owner.
+/// Positive wall time yields exact epoch seconds and milliseconds; nonpositive
+/// wall time removes both runtime inputs so plugins observe them as unknown.
+pub fn HotPluginManager.publish_wall_clock(
+    mut mgr: HotPluginManager,
+    unix_millis: i64,
+) {
+    let count = mgr.entries.len()
+    mgr.wall_clock_synced = true
+    mgr.wall_clock_sample_ms = unix_millis
+    mgr.wall_clock_owners = count
+    if unix_millis <= 0i64 {
+        mgr.wall_clock_valid = false
+        mgr.wall_clock_epoch = 0i64
+        if count > 0u64 {
+            mgr.remove_runtime_input("", HOST_WALL_CLOCK_EPOCH_KEY)
+            mgr.remove_runtime_input("", HOST_WALL_CLOCK_UNIX_MS_KEY)
+        }
+        return
+    }
+    let epoch = unix_millis / 1000i64
+    mgr.wall_clock_valid = true
+    mgr.wall_clock_epoch = epoch
+    if count == 0u64 {
+        return
+    }
+    mgr.set_runtime_input("", HOST_WALL_CLOCK_EPOCH_KEY, wall_clock_format_positive(epoch))
+    mgr.set_runtime_input("", HOST_WALL_CLOCK_UNIX_MS_KEY, wall_clock_format_positive(unix_millis))
+}
+
+/// Publishes the host wall clock only when the sampled server time or the set
+/// of active owner entries changed, so repeated events in one tick do no copies.
+pub fn HotPluginManager.sync_wall_clock(
+    mut mgr: HotPluginManager,
+    unix_millis: i64,
+) {
+    let count = mgr.entries.len()
+    let force = !mgr.wall_clock_synced || mgr.wall_clock_owners != count
+    if force {
+        mgr.publish_wall_clock(unix_millis)
+        return
+    }
+    if mgr.wall_clock_sample_ms == unix_millis {
+        return
+    }
+    let was_valid = mgr.wall_clock_valid
+    let prev_epoch = mgr.wall_clock_epoch
+    mgr.wall_clock_sample_ms = unix_millis
+    if unix_millis <= 0i64 {
+        mgr.wall_clock_valid = false
+        mgr.wall_clock_epoch = 0i64
+        if was_valid && count > 0u64 {
+            mgr.remove_runtime_input("", HOST_WALL_CLOCK_EPOCH_KEY)
+            mgr.remove_runtime_input("", HOST_WALL_CLOCK_UNIX_MS_KEY)
+        }
+        return
+    }
+    let epoch = unix_millis / 1000i64
+    mgr.wall_clock_valid = true
+    mgr.wall_clock_epoch = epoch
+    if count == 0u64 {
+        return
+    }
+    if !was_valid || prev_epoch != epoch {
+        mgr.set_runtime_input("", HOST_WALL_CLOCK_EPOCH_KEY, wall_clock_format_positive(epoch))
+    }
+    mgr.set_runtime_input("", HOST_WALL_CLOCK_UNIX_MS_KEY, wall_clock_format_positive(unix_millis))
 }
 
 priv fn gamerule_alias(rule: str) -> str {
@@ -1606,6 +2399,8 @@ priv fn gamerule_alias(rule: str) -> str {
         "entity_drops" => "doEntityDrops",
         "mobGriefing" => "mob_griefing",
         "mob_griefing" => "mobGriefing",
+        "doMobLoot" => "mob_drops",
+        "mob_drops" => "doMobLoot",
         _ => "",
     }
 }

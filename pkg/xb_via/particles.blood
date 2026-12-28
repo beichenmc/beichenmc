@@ -1,0 +1,399 @@
+/// Version-parameterized Particle wire translator for 763..779.
+namespace xb_via
+
+fn short_name(name: str) -> str {
+    std.text.strip_prefix(name, "minecraft:") catch {
+        std.NotFound { .. } => name.clone(),
+    }
+}
+
+enum ParticleExtra {
+    None
+    BlockState(i32)
+    Dust(i32, f32)
+    DustTransition(i32, i32, f32)
+    Color(i32)
+    FloatVal(f32)
+    VarIntVal(i32)
+    Item(Vec<u8>)
+    Vibration(i32, i64, i32, f32, i32)
+    Trail(Vec<u8>, i32, i32)
+    SpellEffect(i32, f32)
+    Geyser(i32, f32)
+}
+
+pub fn translate_particle(
+    maps: Mappings,
+    body: [u8],
+    src: u32,
+    dst: u32,
+) -> Option<Vec<u8>> {
+    translate_particle_with_cfg(maps, body, src, dst, ConfigState.new())
+}
+
+pub fn translate_particle_with_cfg(
+    maps: Mappings,
+    body: [u8],
+    src: u32,
+    dst: u32,
+    state: ConfigState,
+) -> Option<Vec<u8>> {
+    let r = Reader.new(body)
+    let src_id = r.read_varint()?
+    let (dst_id, extra) = translate_particle_split_with_cfg(maps, src_id, mut r, src, dst, state)?
+    let out = std.bytes.Bytes.with_capacity(extra.len() + 8u64)
+    push_varint(mut out, dst_id)
+    out.push_bytes(extra.view_of())
+    .Some(finish(move out))
+}
+
+fn particle_fallback_id(maps: Mappings, dst: u32) -> i32 {
+    if maps.registry_id_by_name(REG_PARTICLE_TYPE, dst, "minecraft:cloud") is .Some(id) {
+        id
+    } else if maps.registry_id_by_name(REG_PARTICLE_TYPE, dst, "minecraft:poof") is .Some(id) {
+        id
+    } else {
+        0
+    }
+}
+
+fn particle_default_id(maps: Mappings, dst: u32, name: str) -> Option<i32> {
+    maps.registry_id_by_name(REG_PARTICLE_TYPE, dst, name)
+}
+
+pub fn translate_particle_split(
+    maps: Mappings,
+    src_id: i32,
+    mut r: Reader,
+    src: u32,
+    dst: u32,
+) -> Option<(i32, Vec<u8>)> {
+    translate_particle_split_with_cfg(maps, src_id, mut r, src, dst, ConfigState.new())
+}
+
+pub fn translate_particle_split_with_cfg(
+    maps: Mappings,
+    src_id: i32,
+    mut r: Reader,
+    src: u32,
+    dst: u32,
+    state: ConfigState,
+) -> Option<(i32, Vec<u8>)> {
+    let name_opt = maps.registry_name(REG_PARTICLE_TYPE, src, src_id)
+    let src_name = if name_opt is .Some(n) { n } else { "minecraft:cloud" }
+    let sshort = short_name(src_name)
+
+    let poplar_color: i32 = if src >= P_26_3 && dst < P_26_3 {
+        if sshort == "red_poplar_leaves" {
+            0xFFC83828u32.to_i32()
+        } else if sshort == "orange_poplar_leaves" {
+            0xFFE07820u32.to_i32()
+        } else if sshort == "yellow_poplar_leaves" {
+            0xFFE8C830u32.to_i32()
+        } else {
+            -1i32
+        }
+    } else {
+        -1i32
+    }
+    let has_poplar = poplar_color != -1i32
+
+    let dst_id_opt = if has_poplar {
+        let fallback_name = if dst >= P_1_21_5 { "minecraft:tinted_leaves" } else { "minecraft:cherry_leaves" }
+        if particle_default_id(maps, dst, fallback_name) is .Some(id) {
+            Option.Some(id)
+        } else if maps.map_registry(REG_PARTICLE_TYPE, src, dst, src_id) is .Some(id) {
+            Option.Some(id)
+        } else {
+            Option.Some(particle_fallback_id(maps, dst))
+        }
+    } else if maps.map_registry(REG_PARTICLE_TYPE, src, dst, src_id) is .Some(id) {
+        Option.Some(id)
+    } else {
+        Option.Some(particle_fallback_id(maps, dst))
+    }
+    let dst_id = dst_id_opt ?? particle_fallback_id(maps, dst)
+    let dst_name_opt = maps.registry_name(REG_PARTICLE_TYPE, dst, dst_id)
+    let dst_name = if dst_name_opt is .Some(n) { n } else { "minecraft:cloud" }
+    let dshort = short_name(dst_name)
+
+    let extra = if sshort == "block" || sshort == "block_marker" || sshort == "falling_dust"
+        || sshort == "dust_pillar" || sshort == "block_crumble" {
+        let st = r.read_varint()?
+        ParticleExtra.BlockState(maps.map_block_state(src, dst, st))
+    } else if sshort == "dust" {
+        if src <= P_1_21 {
+            let cr = r.read_f32()?
+            let cg = r.read_f32()?
+            let cb = r.read_f32()?
+            let scale = r.read_f32()?
+            ParticleExtra.Dust(pack_rgb_i32(cr, cg, cb), scale)
+        } else {
+            let color = r.read_i32()?
+            let scale = r.read_f32()?
+            ParticleExtra.Dust(color, scale)
+        }
+    } else if sshort == "dust_color_transition" {
+        if src <= P_1_20_3 {
+            let fr = r.read_f32()?
+            let fg = r.read_f32()?
+            let fb = r.read_f32()?
+            let scale = r.read_f32()?
+            let tr = r.read_f32()?
+            let tg = r.read_f32()?
+            let tb = r.read_f32()?
+            ParticleExtra.DustTransition(pack_rgb_i32(fr, fg, fb), pack_rgb_i32(tr, tg, tb), scale)
+        } else if src <= P_1_21 {
+            let fr = r.read_f32()?
+            let fg = r.read_f32()?
+            let fb = r.read_f32()?
+            let tr = r.read_f32()?
+            let tg = r.read_f32()?
+            let tb = r.read_f32()?
+            let scale = r.read_f32()?
+            ParticleExtra.DustTransition(pack_rgb_i32(fr, fg, fb), pack_rgb_i32(tr, tg, tb), scale)
+        } else {
+            let from = r.read_i32()?
+            let to = r.read_i32()?
+            let scale = r.read_f32()?
+            ParticleExtra.DustTransition(from, to, scale)
+        }
+    } else if sshort == "entity_effect" && src >= P_1_20_5 {
+        ParticleExtra.Color(r.read_i32()?)
+    } else if sshort == "tinted_leaves" && src >= P_1_21_5 {
+        ParticleExtra.Color(r.read_i32()?)
+    } else if sshort == "flash" && src >= P_1_21_9 {
+        ParticleExtra.Color(r.read_i32()?)
+    } else if sshort == "dragon_breath" && src >= P_1_21_11 {
+        ParticleExtra.FloatVal(r.read_f32()?)
+    } else if (sshort == "effect" || sshort == "instant_effect") && src >= P_1_21_11 {
+        let color = r.read_i32()?
+        let power = r.read_f32()?
+        ParticleExtra.SpellEffect(color, power)
+    } else if sshort == "sculk_charge" {
+        ParticleExtra.FloatVal(r.read_f32()?)
+    } else if sshort == "shriek" {
+        ParticleExtra.VarIntVal(r.read_varint()?)
+    } else if sshort == "item" {
+        let item_out = translate_particle_item(maps, mut r, src, dst, state)?
+        ParticleExtra.Item(item_out)
+    } else if sshort == "vibration" {
+        let pos_type = if src <= P_1_20_3 {
+            let s = r.read_str(32767u64)?
+            let sn = short_name(s)
+            if sn == "entity" { 1i32 } else { 0i32 }
+        } else {
+            r.read_varint()?
+        }
+        let block_pos = 0i64
+        let entity_id = 0i32
+        let eye_height = 0.0f32
+        if pos_type == 0i32 {
+            block_pos = r.read_i64()?
+        } else if pos_type == 1i32 {
+            entity_id = r.read_varint()?
+            eye_height = r.read_f32()?
+        } else {
+            return .None
+        }
+        let ticks = r.read_varint()?
+        ParticleExtra.Vibration(pos_type, block_pos, entity_id, eye_height, ticks)
+    } else if sshort == "trail" {
+        let target_raw = r.read_bytes(24u64)?
+        let target: Vec<u8> = Vec.with_capacity(24u64)
+        target.push_bytes(target_raw)
+        let color = r.read_i32()?
+        let duration = if src >= P_1_21_4 { r.read_varint()? } else { 20i32 }
+        ParticleExtra.Trail(target, color, duration)
+    } else if (sshort == "geyser" || sshort == "geyser_plume") && src >= P_26_2 {
+        ParticleExtra.Geyser(r.read_i32()?, 0.0f32)
+    } else if (sshort == "geyser_base" || sshort == "geyser_poof") && src >= P_26_2 {
+        let wb = r.read_i32()?
+        let bi = r.read_f32()?
+        ParticleExtra.Geyser(wb, bi)
+    } else {
+        ParticleExtra.None
+    }
+
+    let out = std.bytes.Bytes.with_capacity(32u64)
+    if dshort == "block" || dshort == "block_marker" || dshort == "falling_dust"
+        || dshort == "dust_pillar" || dshort == "block_crumble" {
+        let st = if extra is .BlockState(s) { s } else { 1i32 }
+        push_varint(mut out, st)
+    } else if dshort == "dust" {
+        let color = if extra is .Dust(c, _) { c } else { 0x00FF0000i32 }
+        let scale = if extra is .Dust(_, s) { s } else { 1.0f32 }
+        if dst <= P_1_21 {
+            push_f32(mut out, unpack_r(color))
+            push_f32(mut out, unpack_g(color))
+            push_f32(mut out, unpack_b(color))
+            push_f32(mut out, scale)
+        } else {
+            push_i32(mut out, color)
+            push_f32(mut out, scale)
+        }
+    } else if dshort == "dust_color_transition" {
+        let from = if extra is .DustTransition(f, _, _) { f } else { 0x00FF0000i32 }
+        let to = if extra is .DustTransition(_, t, _) { t } else { 0x00FFFFFFi32 }
+        let scale = if extra is .DustTransition(_, _, s) { s } else { 1.0f32 }
+        if dst <= P_1_20_3 {
+            push_f32(mut out, unpack_r(from))
+            push_f32(mut out, unpack_g(from))
+            push_f32(mut out, unpack_b(from))
+            push_f32(mut out, scale)
+            push_f32(mut out, unpack_r(to))
+            push_f32(mut out, unpack_g(to))
+            push_f32(mut out, unpack_b(to))
+        } else if dst <= P_1_21 {
+            push_f32(mut out, unpack_r(from))
+            push_f32(mut out, unpack_g(from))
+            push_f32(mut out, unpack_b(from))
+            push_f32(mut out, unpack_r(to))
+            push_f32(mut out, unpack_g(to))
+            push_f32(mut out, unpack_b(to))
+            push_f32(mut out, scale)
+        } else {
+            push_i32(mut out, from)
+            push_i32(mut out, to)
+            push_f32(mut out, scale)
+        }
+    } else if dshort == "entity_effect" && dst >= P_1_20_5 {
+        let c = if extra is .Color(v) { v } else { -1i32 }
+        push_i32(mut out, c)
+    } else if dshort == "tinted_leaves" && dst >= P_1_21_5 {
+        let c = if extra is .Color(v) { v } else { poplar_color }
+        push_i32(mut out, c)
+    } else if dshort == "flash" && dst >= P_1_21_9 {
+        let c = if extra is .Color(v) { v } else { -1i32 }
+        push_i32(mut out, c)
+    } else if dshort == "dragon_breath" && dst >= P_1_21_11 {
+        let p = if extra is .FloatVal(v) { v } else { 1.0f32 }
+        push_f32(mut out, p)
+    } else if (dshort == "effect" || dshort == "instant_effect") && dst >= P_1_21_11 {
+        let c = if extra is .SpellEffect(col, _) { col } else { -1i32 }
+        let p = if extra is .SpellEffect(_, pw) { pw } else { 1.0f32 }
+        push_i32(mut out, c)
+        push_f32(mut out, p)
+    } else if dshort == "sculk_charge" {
+        let roll = if extra is .FloatVal(v) { v } else { 0.0f32 }
+        push_f32(mut out, roll)
+    } else if dshort == "shriek" {
+        let delay = if extra is .VarIntVal(v) { v } else { 0i32 }
+        push_varint(mut out, delay)
+    } else if dshort == "item" {
+        if extra is .Item(bytes) {
+            out.push_bytes(bytes.view_of())
+        } else if dst <= P_1_20_3 {
+            push_bool(mut out, true)
+            push_varint(mut out, 1)
+            push_i8(mut out, 1i8)
+            out.push_byte(0u8)
+        } else if dst >= P_26_1 {
+            push_varint(mut out, 1)
+            push_varint(mut out, 1)
+            push_varint(mut out, 0)
+            push_varint(mut out, 0)
+        } else {
+            push_varint(mut out, 1)
+            push_varint(mut out, 1)
+            push_varint(mut out, 0)
+            push_varint(mut out, 0)
+        }
+    } else if dshort == "vibration" {
+        if extra is .Vibration(pt, bp, eid, eh, ticks) {
+            if dst <= P_1_20_3 {
+                push_str(mut out, if pt == 1i32 { "minecraft:entity" } else { "minecraft:block" })
+            } else {
+                push_varint(mut out, pt)
+            }
+            if pt == 0i32 {
+                push_i64(mut out, bp)
+            } else {
+                push_varint(mut out, eid)
+                push_f32(mut out, eh)
+            }
+            push_varint(mut out, ticks)
+        } else {
+            if dst <= P_1_20_3 {
+                push_str(mut out, "minecraft:block")
+            } else {
+                push_varint(mut out, 0)
+            }
+            push_i64(mut out, 0i64)
+            push_varint(mut out, 1)
+        }
+    } else if dshort == "trail" {
+        if extra is .Trail(target, color, duration) {
+            out.push_bytes(target.view_of())
+            push_i32(mut out, color)
+            if dst >= P_1_21_4 {
+                push_varint(mut out, duration)
+            }
+        } else {
+            for _ in 0..24u64 {
+                out.push_byte(0u8)
+            }
+            push_i32(mut out, -1)
+            if dst >= P_1_21_4 {
+                push_varint(mut out, 1)
+            }
+        }
+    } else if (dshort == "geyser" || dshort == "geyser_plume") && dst >= P_26_2 {
+        let wb = if extra is .Geyser(w, _) { w } else { 1i32 }
+        push_i32(mut out, wb)
+    } else if (dshort == "geyser_base" || dshort == "geyser_poof") && dst >= P_26_2 {
+        let wb = if extra is .Geyser(w, _) { w } else { 1i32 }
+        let bi = if extra is .Geyser(_, b) { b } else { 0.0f32 }
+        push_i32(mut out, wb)
+        push_f32(mut out, bi)
+    }
+    .Some((dst_id, finish(move out)))
+}
+
+fn translate_particle_item(
+    maps: Mappings,
+    mut r: Reader,
+    src: u32,
+    dst: u32,
+    state: ConfigState,
+) -> Option<Vec<u8>> {
+    let out = std.bytes.Bytes.with_capacity(32u64)
+    translate_item_template_or_slot_stream(
+        maps, mut r, mut out, src, dst, src >= P_26_1, dst >= P_26_1, false, 0u64, state, false,
+    )?
+    .Some(finish(move out))
+}
+
+fn pack_rgb_i32(r: f32, g: f32, b: f32) -> i32 {
+    let rr = clamp255(r)
+    let gg = clamp255(g)
+    let bb = clamp255(b)
+    let v: u32 = (rr << 16u32) | (gg << 8u32) | bb
+    v.to_i32()
+}
+
+fn clamp255(x: f32) -> u32 {
+    if !std.f32.is_finite(x) {
+        return 0u32
+    }
+    let y = std.f32.round(x * 255.0f32)
+    if y < 0.0f32 {
+        0u32
+    } else if y > 255.0f32 {
+        255u32
+    } else {
+        y.to_i32().to_u32()
+    }
+}
+
+fn unpack_r(c: i32) -> f32 {
+    ((c.cast_unsigned() >> 16u32) & 0xFFu32).to_f32() / 255.0f32
+}
+
+fn unpack_g(c: i32) -> f32 {
+    ((c.cast_unsigned() >> 8u32) & 0xFFu32).to_f32() / 255.0f32
+}
+
+fn unpack_b(c: i32) -> f32 {
+    (c.cast_unsigned() & 0xFFu32).to_f32() / 255.0f32
+}

@@ -1,0 +1,595 @@
+/// Tests for opt-in beta incident intake: sanitization, UUID cooldown boundaries,
+/// queue cap 32 & FIFO take, non-consuming status, tick-window ring (<10s & wrap),
+/// O(sections) chunk summaries, dimension-swap safety, op-4 permissions,
+/// protocol-779 structured feedback, and command-tree registration.
+namespace xb_server
+
+priv fn bug_test_set_op(mut srv: ServerState, conn_raw: u64, level: u8) {
+    let (uuid, name) = match srv.sessions.get_view(conn_raw) {
+        .Some(s) => (s.uuid.to_dashed_str(), s.name.clone()),
+        .None => return,
+    }
+    srv.access.ops.push(AcOpEntry {
+        raw: "",
+        uuid,
+        name,
+        level,
+        bypasses_player_limit: false,
+    })
+}
+
+priv fn bug_test_drain_chats(
+    hub: std.sync.Shared<std.sync.Mutex<xb_net.LoopbackHub>>,
+    id: xb_net.ConnId,
+) -> Vec<xb_proto.TextComponent> {
+    let out: Vec<xb_proto.TextComponent> = []
+    loop {
+        let .Some(frame) = xb_net.client_recv_frame(hub, id) else { break }
+        let r = xb_proto.PacketReader.new(frame.view_of())
+        let pid_opt: Option<i32> = try {
+            .Some(r.read_varint()?)
+        } catch {
+            err => {
+                let _ = err
+                .None
+            },
+        }
+        let .Some(pid) = pid_opt else { continue }
+        if pid != xb_proto.PLAY_CB_SYSTEM_CHAT {
+            continue
+        }
+        let decoded: Option<xb_proto.SystemChat> = try {
+            .Some(xb_proto.SystemChat.decode(mut r)?)
+        } catch {
+            err => {
+                let _ = err
+                .None
+            },
+        }
+        if decoded is .Some(pkt) {
+            out.push(pkt.content.clone())
+        }
+    }
+    out
+}
+
+priv fn bug_test_flat_text(comp: xb_proto.TextComponent) -> str {
+    let out = std.text.Builder.with_capacity(64u64)
+    out.push_str(comp.text)
+    for i in 0..comp.extra.len() {
+        out.push_str(bug_test_flat_text(comp.extra[i]))
+    }
+    out.finish()
+}
+
+priv fn bug_test_json_u64(v: view std.json.Value, key: str) -> Option<u64> {
+    let .Some(fv) = v.get_view(key) else { return .None }
+    let .Some(n) = hot_json_i64_strict(fv) else { return .None }
+    if n < 0i64 { .None } else { .Some(n.to_u64()) }
+}
+
+test "bug_sanitize_note strips controls, trims unicode ws, rejects empty, caps at 280 scalars" {
+    assert bug_sanitize_note("  hello\u{0001} world  ") == .Some("hello world")
+    assert bug_sanitize_note("   ") == .None
+    assert bug_sanitize_note("\t\n\r\u{0085}") == .None
+    assert bug_sanitize_note("\u{00A0}hi\u{3000}") == .Some("hi")
+    assert bug_sanitize_note("line1\nline2") == .Some("line1line2")
+
+    let many_a = std.text.Builder.with_capacity(500u64)
+    for _ in 0..500u64 {
+        many_a.push_str("x")
+    }
+    let .Some(capped_a) = bug_sanitize_note(many_a.finish()) else {
+        assert false
+        return
+    }
+    assert rt_count_utf8_chars(capped_a) == BUG_MAX_NOTE_CHARS
+
+    let many_emoji = std.text.Builder.with_capacity(1200u64)
+    for _ in 0..300u64 {
+        many_emoji.push_str("\u{1F41B}")
+    }
+    let .Some(capped_e) = bug_sanitize_note(many_emoji.finish()) else {
+        assert false
+        return
+    }
+    assert rt_count_utf8_chars(capped_e) == BUG_MAX_NOTE_CHARS
+    assert capped_e.len() == BUG_MAX_NOTE_CHARS * 4u64
+
+    let wide_gap = std.text.Builder.with_capacity(512u64)
+    wide_gap.push_str("a")
+    for _ in 0..500u64 {
+        wide_gap.push_str(" ")
+    }
+    wide_gap.push_str("b")
+    let .Some(gap_out) = bug_sanitize_note(wide_gap.finish()) else {
+        assert false
+        return
+    }
+    assert rt_count_utf8_chars(gap_out) == BUG_MAX_NOTE_CHARS
+    assert gap_out.starts_with("a")
+
+    let trailing_gap = std.text.Builder.with_capacity(512u64)
+    trailing_gap.push_str("a")
+    for _ in 0..500u64 {
+        trailing_gap.push_str(" ")
+    }
+    assert bug_sanitize_note(trailing_gap.finish()) == .Some("a")
+}
+
+test "BetaBugs enforces 60s UUID cooldown boundaries, queue cap 32, FIFO take, and id stamping" {
+    let store = BetaBugs.new()
+    let u1 = xb_proto.Uuid.offline_player("One").to_dashed_str()
+    let u2 = xb_proto.Uuid.offline_player("Two").to_dashed_str()
+    let t0 = 1_000_000u64
+
+    assert store.commit(u1, t0, "{}") == .Ok(1u64)
+    assert store.check(u1, t0) == .Err(.Cooldown { secs: 60u64 })
+    assert store.check(u1, t0 + 10_000u64) == .Err(.Cooldown { secs: 50u64 })
+    assert store.check(u1, t0 + 59_999u64) == .Err(.Cooldown { secs: 1u64 })
+    assert store.commit(u1, t0 + 59_999u64, "{}") == .Err(.Cooldown { secs: 1u64 })
+    assert store.dropped == 0u64
+    // Backward clock jump stays rate-limited instead of overflowing.
+    assert store.check(u1, t0 - 500u64) == .Err(.Cooldown { secs: 60u64 })
+
+    assert store.commit(u2, t0, "{\"note\":\"second\"}") == .Ok(2u64)
+    assert store.commit(u1, t0 + 60_000u64, "{\"note\":\"third\"}") == .Ok(3u64)
+
+    let drained = store.take_all()
+    assert drained.len() == 3u64
+    assert drained[0] == "{\"id\":1}"
+    assert drained[1] == "{\"id\":2,\"note\":\"second\"}"
+    assert drained[2] == "{\"id\":3,\"note\":\"third\"}"
+    assert store.take_all().is_empty()
+
+    let full = BetaBugs.new()
+    for i in 0..BUG_QUEUE_CAP {
+        let uid = xb_proto.Uuid.new(0u64, i + 1u64).to_dashed_str()
+        assert full.commit(uid, t0, "{}") == .Ok(i + 1u64)
+    }
+    let overflow_uid = xb_proto.Uuid.new(0u64, 999u64).to_dashed_str()
+    assert full.commit(overflow_uid, t0, "{}") == .Err(.QueueFull)
+    assert full.dropped == 1u64
+}
+
+test "BetaBugs tick ring handles empty, under-10s fallback, exact 200-tick window, and 256 wrap" {
+    let store = BetaBugs.new()
+    assert store.tick_window(5u64, 500u64) == .None
+
+    // Fewer than 200 ticks recorded (under 10s window) falls back to oldest sample.
+    for t in 10u64..40u64 {
+        store.record_tick(t, t * 50u64)
+    }
+    let .Some((tw1, ft1, fm1, tm1)) = store.tick_window(39u64, 2000u64) else {
+        assert false
+        return
+    }
+    assert tw1 == 200u64
+    assert ft1 == 10u64
+    assert fm1 == 500u64
+    assert tm1 == 2000u64
+
+    // Recording past 256 entries evicts oldest and matches exact current_tick - 200.
+    let ring = BetaBugs.new()
+    for t in 10_000u64..10_300u64 {
+        ring.record_tick(t, t * 50u64)
+    }
+    assert ring.tick_len == BUG_TICK_RING_CAP
+    let .Some((tw2, ft2, fm2, tm2)) = ring.tick_window(10_299u64, 42u64) else {
+        assert false
+        return
+    }
+    assert tw2 == 200u64
+    assert ft2 == 10_099u64
+    assert fm2 == 10_099u64 * 50u64
+    assert tm2 == 42u64
+}
+
+test "bug_chunk_summary_from_column reads cached section counters and uniform SingleValue only" {
+    let cfg = ServerConfig.default()
+    let srv = ServerState.minimal(move cfg)
+    let cp = xb_math.ChunkPos.new(3, -2)
+    let col = xb_world_core.ChunkColumn.empty(cp, -64i32, 24u64, 0u32)
+
+    let empty_sum = bug_chunk_summary_from_column(srv, cp, col)
+    assert empty_sum.loaded
+    assert empty_sum.cx == 3i32
+    assert empty_sum.cz == -2i32
+    assert empty_sum.non_empty_total == 0u32
+    assert empty_sum.fluid_total == 0u32
+    assert empty_sum.sections.is_empty()
+
+    col.sections[0] = xb_world_core.ChunkSection.uniform_with_flags(
+        DEFAULT_STONE_STATE_ID,
+        xb_world_core.BlockFlags { is_air: false, has_fluid: false },
+        0u32,
+    )
+    col.sections[1] = xb_world_core.ChunkSection.uniform_with_flags(
+        DEFAULT_DIRT_STATE_ID,
+        xb_world_core.BlockFlags { is_air: false, has_fluid: true },
+        0u32,
+    )
+    let filled = bug_chunk_summary_from_column(srv, cp, col)
+    assert filled.sections.len() == 2u64
+    assert filled.non_empty_total == 8192u32
+    assert filled.fluid_total == 4096u32
+    assert filled.sections[0].y == -64
+    assert filled.sections[0].uniform_block == .Some(bug_block_name(srv, DEFAULT_STONE_STATE_ID))
+    assert filled.sections[1].y == -48
+    assert filled.sections[1].fluid == 4096u16
+
+    // Negative block coordinate helpers use arithmetic shift and Euclidean mod 16.
+    assert bug_chunk_coord(-1i32) == -1i32
+    assert bug_chunk_coord(-16i32) == -1i32
+    assert bug_chunk_coord(-17i32) == -2i32
+    assert bug_rem_euclid_16(-1i32) == 15u64
+    assert bug_rem_euclid_16(-16i32) == 0u64
+    assert bug_rem_euclid_16(-17i32) == 15u64
+}
+
+test "beta_bug_append_commands gates bugreports to op 4 and avoids duplicates" {
+    let entries: Vec<xb_proto.CmdWireNode> = [xb_proto.CmdWireNode.new_root()]
+    let user_tree = xb_proto.CommandsCb { entries, root_index: 0i32 }
+    beta_bug_append_commands(mut user_tree, 0u8)
+    beta_bug_append_commands(mut user_tree, 0u8)
+    assert cwt_has_root(user_tree, "bug")
+    assert !cwt_has_root(user_tree, "bugreports")
+    assert user_tree.entries[0].children.len() == 1u64
+    let bug_idx = cwt_find_root_index(user_tree, "bug").to_u64()
+    assert !user_tree.entries[bug_idx].executable
+    assert user_tree.entries[bug_idx].children.len() == 1u64
+    let note_idx = user_tree.entries[bug_idx].children[0].to_u64()
+    assert user_tree.entries[note_idx].kind == xb_proto.CmdNodeKind.Argument
+    assert user_tree.entries[note_idx].name == "note"
+    assert user_tree.entries[note_idx].parser_id == xb_proto.command_argument_type_id("minecraft:greedy_string")
+    assert user_tree.entries[note_idx].executable
+
+    let op3_entries: Vec<xb_proto.CmdWireNode> = [xb_proto.CmdWireNode.new_root()]
+    let op3_tree = xb_proto.CommandsCb { entries: move op3_entries, root_index: 0i32 }
+    beta_bug_append_commands(mut op3_tree, 3u8)
+    assert cwt_has_root(op3_tree, "bug")
+    assert !cwt_has_root(op3_tree, "bugreports")
+
+    let admin_entries: Vec<xb_proto.CmdWireNode> = [xb_proto.CmdWireNode.new_root()]
+    let admin_tree = xb_proto.CommandsCb { entries: move admin_entries, root_index: 0i32 }
+    beta_bug_append_commands(mut admin_tree, 4u8)
+    beta_bug_append_commands(mut admin_tree, 4u8)
+    assert cwt_has_root(admin_tree, "bug")
+    assert cwt_has_root(admin_tree, "bugreports")
+    assert admin_tree.entries[0].children.len() == 2u64
+    let rep_idx = cwt_find_root_index(admin_tree, "bugreports").to_u64()
+    assert admin_tree.entries[rep_idx].restricted
+    assert !admin_tree.entries[rep_idx].executable
+    assert admin_tree.entries[rep_idx].children.len() == 2u64
+}
+
+test "beta_bug_command respects disabled gate, permissions, structured 779 output, status, and take" {
+    let cfg_off = ServerConfig.default()
+    cfg_off.compression_threshold = -1
+    cfg_off.view_distance = 1u8
+    let srv_off = ServerState.minimal(move cfg_off)
+    let hub_off = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let lay_off = hub_off.share()
+    provide { std.sys.MemFs, xb_plugins.HotLoader.Noop, xb_net.NetTransport.Loopback(lay_off) } {
+        beta_bug_tick(mut srv_off)
+        assert srv_off.beta_bugs.tick_len == 0u64
+        assert beta_bug_command(mut srv_off, .None, "bugreports status") == .None
+        assert beta_bug_command(mut srv_off, .None, "bug hello") == .None
+    }
+    std.sync.Shared.release_mutex(move lay_off)
+    std.sync.Shared.release_mutex(move hub_off)
+
+    let cfg = ServerConfig.default()
+    cfg.compression_threshold = -1
+    cfg.view_distance = 1u8
+    cfg.enable_bug_reports = true
+    let srv = ServerState.minimal(move cfg)
+    srv.unix_millis = 1_700_000_000_000i64
+    srv.tick = 12u64
+    beta_bug_tick(mut srv)
+
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let lay = hub.share()
+    provide { std.sys.MemFs, xb_plugins.HotLoader.Noop, xb_net.NetTransport.Loopback(lay) } {
+        let alice = chunk_pacing_join(mut srv, hub, "Alice")
+        let mod_p = chunk_pacing_join(mut srv, hub, "Mod")
+        let admin = chunk_pacing_join(mut srv, hub, "Admin")
+        bug_test_set_op(mut srv, mod_p.raw, 3u8)
+        bug_test_set_op(mut srv, admin.raw, 4u8)
+        let _ = bug_test_drain_chats(hub, alice)
+        let _ = bug_test_drain_chats(hub, mod_p)
+        let _ = bug_test_drain_chats(hub, admin)
+
+        // Unrelated command returns .None without sending packets.
+        assert beta_bug_command(mut srv, .Some(alice.raw), "help") == .None
+        assert beta_bug_command(mut srv, .None, "list") == .None
+
+        // Console cannot submit /bug; empty take never emits a BUGREPORT line.
+        assert beta_bug_command(mut srv, .None, "bug from console") == .Some("Only players can file a bug report.")
+        assert beta_bug_command(mut srv, .None, "bugreports status") == .Some("BUGREPORTS queued=0 dropped=0")
+        assert beta_bug_command(mut srv, .None, "bugreports take") == .Some("BUGREPORTS queued=0")
+
+        // Strict single ASCII space required after /bugreports with no extra args.
+        let .Some(dbl_sp) = beta_bug_command(mut srv, .None, "bugreports  status") else {
+            assert false
+            return
+        }
+        assert dbl_sp.starts_with("Expected literal status or take")
+        let .Some(tab_sp) = beta_bug_command(mut srv, .None, "bugreports\tstatus") else {
+            assert false
+            return
+        }
+        assert tab_sp.starts_with("Expected literal status or take")
+        let .Some(extra_arg) = beta_bug_command(mut srv, .None, "bugreports status extra") else {
+            assert false
+            return
+        }
+        assert extra_arg.starts_with("Unexpected trailing arguments")
+        let .Some(bad_sub) = beta_bug_command(mut srv, .None, "bugreports statusfoo") else {
+            assert false
+            return
+        }
+        assert bad_sub.starts_with("Expected literal status or take")
+
+        // Empty/control-only note is rejected in red without consuming cooldown.
+        assert beta_bug_command(mut srv, .Some(alice.raw), "bug \t\u{0001}  ") == .Some("")
+        let empty_chats = bug_test_drain_chats(hub, alice)
+        assert empty_chats.len() == 1u64
+        assert !empty_chats[0].is_plain()
+        assert empty_chats[0].color == .Some("red")
+        assert empty_chats[0].italic == .Some(false)
+        assert bug_test_flat_text(empty_chats[0]) == "Bug note is empty."
+
+        // Valid note keeps literal @a and quotes escaped, sends structured 779 components.
+        assert beta_bug_command(mut srv, .Some(alice.raw), "bug @a saw \"ghost\"\\chunk") == .Some("")
+        let ok_chats = bug_test_drain_chats(hub, alice)
+        assert ok_chats.len() == 1u64
+        assert ok_chats[0].color == .Some("gold")
+        assert ok_chats[0].extra.len() == 3u64
+        assert ok_chats[0].extra[1].color == .Some("aqua")
+        assert ok_chats[0].extra[1].text == "#1"
+        assert bug_test_flat_text(ok_chats[0]) == "[Bug] Report #1 queued - thank you. Quote this number to staff."
+
+        // Second submission inside 60s returns structured cooldown notice.
+        srv.unix_millis += 10_000i64
+        assert beta_bug_command(mut srv, .Some(alice.raw), "bug again") == .Some("")
+        let cd_chats = bug_test_drain_chats(hub, alice)
+        assert cd_chats.len() == 1u64
+        assert cd_chats[0].extra.len() == 3u64
+        assert cd_chats[0].extra[1].text == "50s"
+
+        // Non-op and op-3 players cannot inspect or drain /bugreports (masked unknown command).
+        assert beta_bug_command(mut srv, .Some(alice.raw), "bugreports status") == .Some("")
+        let deny_chats = bug_test_drain_chats(hub, alice)
+        assert deny_chats.len() == 1u64
+        assert !deny_chats[0].is_plain()
+        assert deny_chats[0].color == .Some("red")
+        assert deny_chats[0].italic == .Some(false)
+        assert bug_test_flat_text(deny_chats[0]).starts_with("Unknown or incomplete command")
+        assert beta_bug_command(mut srv, .Some(mod_p.raw), "bugreports status") == .Some("")
+        let mod_deny = bug_test_drain_chats(hub, mod_p)
+        assert mod_deny.len() == 1u64
+        assert !mod_deny[0].is_plain()
+        assert mod_deny[0].color == .Some("red")
+        assert mod_deny[0].italic == .Some(false)
+        assert bug_test_flat_text(mod_deny[0]).starts_with("Unknown or incomplete command")
+        assert srv.beta_bugs.queue.len() == 1u64
+
+        // Non-consuming status keeps the report queued and sends a structured styled component.
+        assert beta_bug_command(mut srv, .Some(admin.raw), "bugreports status") == .Some("")
+        let st_chats = bug_test_drain_chats(hub, admin)
+        assert st_chats.len() == 1u64
+        assert !st_chats[0].is_plain()
+        assert st_chats[0].color == .Some("gray")
+        assert st_chats[0].italic == .Some(false)
+        assert bug_test_flat_text(st_chats[0]) == "BUGREPORTS queued=1 dropped=0"
+        assert srv.beta_bugs.queue.len() == 1u64
+
+        // Op-4 player also gets structured red error for non-single-space /bugreports.
+        assert beta_bug_command(mut srv, .Some(admin.raw), "bugreports  status") == .Some("")
+        let adm_bad = bug_test_drain_chats(hub, admin)
+        assert adm_bad.len() == 1u64
+        assert !adm_bad[0].is_plain()
+        assert adm_bad[0].color == .Some("red")
+        assert adm_bad[0].italic == .Some(false)
+        assert bug_test_flat_text(adm_bad[0]).starts_with("Expected literal status or take")
+
+        // Dimension swap while Alice is in Overworld must still report Overworld chunks.
+        let _ = dim_enter(mut srv, .Nether)
+        let snap_ow = bug_resolve_player(srv, alice.raw)
+        assert snap_ow is .Some(_)
+        if snap_ow is .Some(pctx) {
+            assert pctx.dim_code == 0u8
+            assert pctx.dim_name == "minecraft:overworld"
+            let wsnap = bug_capture_world_snapshot(srv, pctx.dim_code, 0i32, -60i32, 0i32)
+            assert wsnap.chunks.len() == 9u64
+            assert wsnap.chunks[4].loaded
+        }
+        dim_leave(mut srv)
+
+        // Console take drains FIFO and returns valid schema-1 JSON.
+        let .Some(taken) = beta_bug_command(mut srv, .None, "bugreports take") else {
+            assert false
+            return
+        }
+        assert taken.starts_with("BUGREPORT ")
+        let json_str = taken[10u64..taken.len()].clone()
+        let parsed = std.json.Value.parse(json_str) catch {
+            err => {
+                let _ = err
+                assert false
+                return
+            },
+        }
+        assert bug_test_json_u64(parsed, "schema") == .Some(1u64)
+        assert bug_test_json_u64(parsed, "id") == .Some(1u64)
+        assert parsed.get_view("note") is .Some(nv) && nv.as_str() == .Some("@a saw \"ghost\"\\chunk")
+        assert parsed.get_view("dimension") is .Some(dv) && dv.as_str() == .Some("minecraft:overworld")
+        assert parsed.get_view("chunks") is .Some(cv) && (match cv { .List { items } => items.len() == 9u64, _ => false })
+        assert parsed.get_view("tick_window") is .Some(twv) && twv.is_object()
+        assert parsed.get_view("blocks") is .Some(bv) && bv.is_object()
+        assert parsed.get_view("player") is .Some(pv) && pv.is_object()
+
+        // Subsequent take on empty queue returns queued=0 with no BUGREPORT line.
+        assert beta_bug_command(mut srv, .None, "bugreports take") == .Some("BUGREPORTS queued=0")
+        assert beta_bug_command(mut srv, .Some(admin.raw), "bugreports take") == .Some("")
+        let adm_empty = bug_test_drain_chats(hub, admin)
+        assert adm_empty.len() == 1u64
+        assert !adm_empty[0].is_plain()
+        assert adm_empty[0].color == .Some("gray")
+        assert adm_empty[0].italic == .Some(false)
+        assert bug_test_flat_text(adm_empty[0]) == "BUGREPORTS queued=0"
+    }
+
+    std.sync.Shared.release_mutex(move lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "bug report captures registry block names, heightmap, negative coords, unloaded chunks, and managed-world swap" {
+    let cfg = ServerConfig.default()
+    cfg.compression_threshold = -1
+    cfg.view_distance = 1u8
+    cfg.enable_bug_reports = true
+    let srv = ServerState.minimal(move cfg)
+    let blocks_json = """
+    {"state_fields":["props","destroy_speed","explosion_resistance","light","light_damp","occludes","solid","blocks_motion","random_tick","air","replaceable","liquid","extra"],"shapes":[],"blocks":[{"name":"minecraft:air","id":0,"friction":0.6,"speed_factor":1.0,"jump_factor":1.0,"explosion_resistance":0.0,"bounce_restitution":0.0,"property_keys":[],"property_values":[],"state_min":0,"state_max":0,"default_state":0,"has_block_entity":false},{"name":"minecraft:stone","id":1,"item":"minecraft:stone","friction":0.6,"speed_factor":1.0,"jump_factor":1.0,"explosion_resistance":6.0,"bounce_restitution":0.0,"property_keys":[],"property_values":[],"state_min":1,"state_max":1,"default_state":1,"has_block_entity":false},{"name":"minecraft:glowstone","id":2,"item":"minecraft:glowstone","friction":0.6,"speed_factor":1.0,"jump_factor":1.0,"explosion_resistance":0.3,"bounce_restitution":0.0,"property_keys":[],"property_values":[],"state_min":2,"state_max":2,"default_state":2,"has_block_entity":false},{"name":"minecraft:chest","id":3,"item":"minecraft:chest","friction":0.6,"speed_factor":1.0,"jump_factor":1.0,"explosion_resistance":2.5,"bounce_restitution":0.0,"property_keys":[],"property_values":[],"state_min":3,"state_max":3,"default_state":3,"has_block_entity":true},{"name":"minecraft:oak_stairs","id":4,"item":"minecraft:oak_stairs","friction":0.6,"speed_factor":1.0,"jump_factor":1.0,"explosion_resistance":3.0,"bounce_restitution":0.0,"property_keys":["facing","half"],"property_values":[["north","south","east","west"],["bottom","top"]],"state_min":4,"state_max":11,"default_state":4,"has_block_entity":false}],"states":[[[],0.0,0.0,0,0,false,false,false,false,true,true,false,0],[[],1.5,6.0,0,15,true,true,true,false,false,false,false,1],[[],0.3,0.3,15,15,true,true,true,false,false,false,false,2],[[],2.5,2.5,0,0,false,true,true,false,false,false,false,3],[["north","bottom"],2.0,3.0,0,0,false,true,true,false,false,false,false,4],[["north","top"],2.0,3.0,0,0,false,true,true,false,false,false,false,4],[["south","bottom"],2.0,3.0,0,0,false,true,true,false,false,false,false,4],[["south","top"],2.0,3.0,0,0,false,true,true,false,false,false,false,4],[["east","bottom"],2.0,3.0,0,0,false,true,true,false,false,false,false,4],[["east","top"],2.0,3.0,0,0,false,true,true,false,false,false,false,4],[["west","bottom"],2.0,3.0,0,0,false,true,true,false,false,false,false,4],[["west","top"],2.0,3.0,0,0,false,true,true,false,false,false,false,4]]}
+    """
+    let breg_opt: Option<xb_data.BlockRegistry> = try {
+        .Some(xb_data.BlockRegistry.parse(std.bytes.of_str(blocks_json).view_of(), "mem:bug_blocks.json")?)
+    } catch {
+        err => {
+            let _ = err
+            .None
+        },
+    }
+    let .Some(breg) = move breg_opt else {
+        assert false
+        return
+    }
+    let breg_view: Option<view xb_data.BlockRegistry> = .Some(breg)
+    let opacity = build_light_opacity(breg_view, 1u32, 1u32, 1u32)
+    srv.light = xb_light.LightEngine.new(srv.flat_spec.min_y, srv.flat_spec.section_count, true, move opacity)
+    srv.stage6 = Stage6State.new_seeded(breg_view, 0i64)
+    srv.block_registry = .Some(move breg)
+    srv.unix_millis = 1_700_000_000_000i64
+    srv.tick = 12u64
+    beta_bug_tick(mut srv)
+
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let lay = hub.share()
+    provide { std.sys.MemFs, xb_plugins.HotLoader.Noop, xb_net.NetTransport.Loopback(lay) } {
+        let alice = chunk_pacing_join(mut srv, hub, "Alice")
+        let _ = bug_test_drain_chats(hub, alice)
+
+        assert managed_create(mut srv, "custom_arena", "normal", "void", 77i64)
+        let .Some(custom_dim) = managed_resolve(srv, "custom_arena") else {
+            assert false
+            return
+        }
+        let code = ml_dim_code(custom_dim)
+        let below_pos = xb_math.BlockPos.new(-17, -61, -1)
+        let feet_pos = xb_math.BlockPos.new(-17, -60, -1)
+        let head_pos = xb_math.BlockPos.new(-17, -59, -1)
+        let cp = below_pos.chunk_pos()
+        assert cp.x == -2i32 && cp.z == -1i32
+
+        // Distinct block in Overworld catches any accidental active-world leak.
+        ensure_chunk_loaded(mut srv, cp)
+        let _ = srv.world.set_block(below_pos, 1u32)
+        let _ = srv.world.set_block(feet_pos, 0u32)
+        let _ = srv.world.set_block(head_pos, 0u32)
+
+        // Managed world holds glowstone below and non-default oak_stairs (state 7) at feet.
+        dim_ensure_chunk(mut srv, code, cp)
+        assert dim_enter(mut srv, custom_dim)
+        let _ = srv.world.set_block(below_pos, 2u32)
+        let _ = srv.world.set_block(feet_pos, 7u32)
+        let _ = srv.world.set_block(head_pos, 0u32)
+        dim_leave(mut srv)
+
+        let (custom_below, _) = handle_rcon_command(mut srv, "xgetblock -17 -61 -1 custom_arena")
+        let (primary_below, _) = handle_rcon_command(mut srv, "xgetblock -17 -61 -1")
+        let (missing, _) = handle_rcon_command(mut srv, "xgetblock -17 -61 -1 missing_world")
+        let (unloaded, _) = handle_rcon_command(mut srv, "xgetblock 10000 -61 -1 custom_arena")
+        assert custom_below.contains("state=2") && primary_below.contains("state=1")
+        assert missing == "Unknown dimension" && unloaded == "That position is not loaded"
+
+        let .Some(s) = srv.sessions.remove(alice.raw) else {
+            assert false
+            return
+        }
+        s.x = -16.5
+        s.y = -60.0
+        s.z = -0.5
+        srv.sessions.insert(alice.raw, move s)
+        srv.stage10.player_dims.insert(alice.raw, custom_dim)
+
+        assert beta_bug_command(mut srv, .Some(alice.raw), "bug neg coords") == .Some("")
+        let _ = bug_test_drain_chats(hub, alice)
+        let .Some(taken) = beta_bug_command(mut srv, .None, "bugreports take") else {
+            assert false
+            return
+        }
+        assert taken.starts_with("BUGREPORT ")
+        let json_str = taken[10u64..taken.len()].clone()
+        let parsed = std.json.Value.parse(json_str) catch {
+            err => {
+                let _ = err
+                assert false
+                return
+            },
+        }
+        assert parsed.get_view("dimension") is .Some(dv) && dv.as_str() == .Some("minecraft:custom_arena")
+        assert parsed.get_view("motion_blocking_height") is .Some(mbv) && hot_json_i64_strict(mbv) == .Some(-59i64)
+        let blocks_ok = match parsed.get_view("blocks") {
+            .Some(bv) => (bv.get_view("below") is .Some(blv) && blv.as_str() == .Some("minecraft:glowstone"))
+                && (bv.get_view("feet") is .Some(fv) && fv.as_str() == .Some("minecraft:oak_stairs"))
+                && (bv.get_view("head") is .Some(hv) && hv.as_str() == .Some("minecraft:air")),
+            .None => false,
+        }
+        assert blocks_ok
+        let center_ok = match parsed.get_view("chunks") {
+            .Some(cv) => match cv {
+                .List { items } => items.len() == 9u64
+                    && (items[4].get_view("cx") is .Some(cxv) && hot_json_i64_strict(cxv) == .Some(-2i64))
+                    && (items[4].get_view("cz") is .Some(czv) && hot_json_i64_strict(czv) == .Some(-1i64)),
+                _ => false,
+            },
+            .None => false,
+        }
+        assert center_ok
+
+        // Swapped active_dim still isolates managed and Overworld snapshots cleanly.
+        assert dim_enter(mut srv, custom_dim)
+        let snap_managed = bug_capture_world_snapshot(srv, code, -17i32, -60i32, -1i32)
+        assert snap_managed.block_below == "minecraft:glowstone"
+        assert snap_managed.block_feet == "minecraft:oak_stairs"
+        assert snap_managed.block_head == "minecraft:air"
+        assert snap_managed.motion_blocking_height == .Some(-59i32)
+        assert snap_managed.chunks[4].loaded
+        assert !snap_managed.chunks[0].loaded
+        let snap_ow = bug_capture_world_snapshot(srv, 0u8, -17i32, -60i32, -1i32)
+        assert snap_ow.block_below == "minecraft:stone"
+        dim_leave(mut srv)
+
+        // Unloaded chunk and unregistered custom slot never synthesize chunks or read Overworld.
+        let unloaded_cp = xb_math.ChunkPos.new(20, 20)
+        assert !dim_has_chunk(srv, code, unloaded_cp)
+        let snap_unloaded = bug_capture_world_snapshot(srv, code, 320i32, 10i32, 320i32)
+        assert snap_unloaded.block_below == "minecraft:air"
+        assert snap_unloaded.block_feet == "minecraft:air"
+        assert snap_unloaded.block_head == "minecraft:air"
+        assert snap_unloaded.motion_blocking_height.is_none()
+        assert !snap_unloaded.chunks[4].loaded
+        assert !dim_has_chunk(srv, code, unloaded_cp)
+
+        assert bug_dim_name(srv, .Custom(250u8)) == "minecraft:custom_250"
+        let snap_missing = bug_capture_world_snapshot(srv, 250u8, -17i32, -60i32, -1i32)
+        assert snap_missing.block_below == "minecraft:air"
+        assert snap_missing.motion_blocking_height.is_none()
+        assert !snap_missing.chunks[4].loaded
+    }
+
+    std.sync.Shared.release_mutex(move lay)
+    std.sync.Shared.release_mutex(move hub)
+}

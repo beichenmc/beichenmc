@@ -958,6 +958,7 @@ pub struct ObuLevel {
     block_events: Vec<str>,
     pending_events: Vec<ObuQueuedEvent>,
     containers: Map<i64, Vec<ObuStack>>,
+    pub piston_bounds: Option<(f64, f64, f64, f64)>,
     comparator_outputs: Map<i64, i32>,
     torch_toggles: Vec<(i64, i64)>,
     bt: Vec<ObuPendingTick>,
@@ -1009,6 +1010,7 @@ pub fn obu_level_new(
         block_events: Vec.with_capacity(8u64),
         pending_events: Vec.with_capacity(8u64),
         containers: Map.new(),
+        piston_bounds: .None,
         comparator_outputs: Map.new(),
         torch_toggles: Vec.with_capacity(16u64),
         bt: Vec.with_capacity(16u64),
@@ -1064,6 +1066,7 @@ pub fn obu_level_new_live(
         block_events: [],
         pending_events: [],
         containers: Map.new(),
+        piston_bounds: .None,
         comparator_outputs: Map.new(),
         torch_toggles: [],
         bt: [],
@@ -1869,7 +1872,6 @@ priv fn obu_is_vegetation_name(name: str) -> bool {
     if name == "minecraft:sunflower" || name == "minecraft:lilac" || name == "minecraft:rose_bush" || name == "minecraft:peony" || name == "minecraft:pitcher_plant" { return true }
     if name == "minecraft:big_dripleaf" || name == "minecraft:big_dripleaf_stem" || name == "minecraft:small_dripleaf"
         || name == "minecraft:azalea" || name == "minecraft:flowering_azalea" || name == "minecraft:mangrove_propagule"
-        || name == "minecraft:pink_petals" || name == "minecraft:wildflowers" || name == "minecraft:leaf_litter"
         || name == "minecraft:bush" || name == "minecraft:firefly_bush" || name == "minecraft:cactus_flower"
         || name == "minecraft:sweet_berry_bush" || name == "minecraft:nether_sprouts" || name == "minecraft:crimson_roots"
         || name == "minecraft:warped_roots" || name == "minecraft:crimson_fungus" || name == "minecraft:warped_fungus"
@@ -2177,13 +2179,18 @@ priv fn obu_support_ok(facts: ObuFacts, l: ObuLevel, state: u32, x: i32, y: i32,
         }
         return obu_tag_has(facts.block_tags, "minecraft:supports_mangrove_propagule", below_name, 0u32)
     }
+    // A later disk can replace the original soil. Segmentable ground cover
+    // checks the support face on neighbor updates, not the placement tag.
+    if name == "minecraft:leaf_litter" || name == "minecraft:pink_petals" || name == "minecraft:wildflowers" {
+        return obu_sturdy_at(facts, l, below, x, y - 1i32, z, 1i32)
+    }
     if obu_is_vegetation_name(name) {
         if name.contains("tall_") || name.contains("large_") || name == "minecraft:sunflower" || name == "minecraft:lilac"
             || name == "minecraft:rose_bush" || name == "minecraft:peony" || name == "minecraft:pitcher_plant"
             || name == "minecraft:big_dripleaf" || name == "minecraft:big_dripleaf_stem" {
             match obu_prop(facts, state, "half") {
                 .Some(h) => {
-                    if h == "upper" { return below_name == name }
+                    if h == "upper" { return below_name == name && obu_prop_eq(facts, below, "half", "lower") }
                 },
                 .None => {},
             }
@@ -3059,7 +3066,8 @@ priv fn obu_signal_of(facts: ObuFacts, l: ObuLevel, x: i32, y: i32, z: i32, dir_
     if obu_is_air(facts, state) { return 0i32 }
     let name = obu_state_name(facts, state)
     if name == "minecraft:redstone_block" { return 15i32 }
-    if name == "minecraft:trapped_chest" || name == "minecraft:jukebox" { return 0i32 }
+    if name == "minecraft:trapped_chest" { return 0i32 }
+    if name == "minecraft:jukebox" { return if obu_prop_bool(facts, state, "has_record", false) { 15i32 } else { 0i32 } }
     if name == "minecraft:redstone_torch" {
         if obu_prop_bool(facts, state, "lit", false) && dir_idx != 0i32 { return 15i32 }
         return 0i32
@@ -3880,7 +3888,7 @@ pub fn obu_update_shape(
         return state
     }
     if name == "minecraft:tall_grass" || name == "minecraft:large_fern" || name == "minecraft:sunflower"
-        || name == "minecraft:lilac" || name == "minecraft:rose_bush" || name == "minecraft:peony" {
+        || name == "minecraft:lilac" || name == "minecraft:rose_bush" || name == "minecraft:peony" || name == "minecraft:pitcher_plant" {
         let half_upper = match obu_prop(facts, state, "half") { .Some(v) => v == "upper", .None => false }
         let toward_pair = dir_idx == if half_upper { 0i32 } else { 1i32 }
         if toward_pair {
@@ -3890,6 +3898,7 @@ pub fn obu_update_shape(
             let paired = obu_state_name(facts, nb) == name && nb_upper != half_upper
             if !paired { return 0u32 }
         }
+        return if obu_support_ok(facts, l, state, x, y, z) { state } else { 0u32 }
     }
     if name == "minecraft:sugar_cane" {
         if !obu_sugar_cane_survives(facts, l, x, y, z) {
@@ -4864,16 +4873,12 @@ priv fn obu_nq_exec_shape(
     nstate: u32,
     flags: u32,
 ) {
-    let _ = nx
-    let _ = ny
-    let _ = nz
-    let _ = nstate
     let current = l.get_block(x, y, z)
     if (flags & OBU_FLAG_SKIP_SHAPE_ON_WIRE) != 0u32 && obu_state_name(facts, current) == "minecraft:redstone_wire" {
         return
     }
     if obu_is_air(facts, current) { return }
-    let next = obu_update_shape(mut l, facts, x, y, z, current, dir_idx)
+    let next = oplp_update_shape(mut l, facts, x, y, z, current, dir_idx, nx, ny, nz, nstate)
     if next == current { return }
     if obu_is_air(facts, next) {
         let _ = obu_destroy_block(mut l, facts, x, y, z, (flags & OBU_FLAG_SUPPRESS_DROPS) == 0u32, 0u32)
@@ -5277,11 +5282,7 @@ priv fn obu_nq_changed_body(
         return
     }
     if name == "minecraft:tnt" {
-        if obu_has_neighbor_signal(facts, l, x, y, z) {
-            let _ = l.rng.next_double()
-            l.spawn_entity_at(x, y, z, "minecraft:tnt", 0u32)
-            l.sound_at(x, y, z, "minecraft:entity.tnt.primed")
-            l.game_event(x, y, z, "minecraft:prime_fuse")
+        if obu_prime_powered_tnt(mut l, facts, x, y, z) {
             let _ = obu_set_block_depth(mut l, facts, x, y, z, 0u32, 11u32, depth + 1u32)
         }
         return
@@ -5409,6 +5410,8 @@ priv fn obu_destroy_block(
     let state = l.get_block(x, y, z)
     if obu_is_air(facts, state) { return false }
     let name = obu_state_name(facts, state)
+    // Match Rust/vanilla 26.4 (`Level.destroyBlock` + `Block.spawnDestroyParticles`):
+    // emit 2001 (2014 for straw_bed) on support loss/fluid breaks including fire and soul_fire; never 1009.
     let event = if name == "minecraft:straw_bed" { 2014i32 } else { 2001i32 }
     l.level_event(event, x, y, z, state.to_i32())
     if drop && !obu_is_liquid_name(name) {
@@ -5621,11 +5624,7 @@ priv fn obu_on_place(
             obu_target_on_place(mut l, facts, x, y, z, state)
         }
     } else if name == "minecraft:tnt" {
-        if obu_has_neighbor_signal(facts, l, x, y, z) {
-            let _ = l.rng.next_double()
-            l.spawn_entity_at(x, y, z, "minecraft:tnt", 0u32)
-            l.sound_at(x, y, z, "minecraft:entity.tnt.primed")
-            l.game_event(x, y, z, "minecraft:prime_fuse")
+        if obu_prime_powered_tnt(mut l, facts, x, y, z) {
             let _ = obu_set_block_depth(mut l, facts, x, y, z, 0u32, 11u32, 1u32)
         }
     } else if name.ends_with("copper_bulb") {
@@ -7565,7 +7564,8 @@ priv fn obu_dispatch_block_tick(
     depth: u32,
 ) -> Result<(), str> {
     if name == "minecraft:water" || name == "minecraft:lava" {
-        obu_liquid_block_tick(mut l, facts, x, y, z)
+        let state = l.get_block(x, y, z)
+        obu_liquid_block_tick(mut l, facts, x, y, z, state)
         return .Ok(())
     }
     if name == "minecraft:bubble_column" {
@@ -8025,6 +8025,11 @@ priv fn obu_piston_offset_n(x: i32, y: i32, z: i32, d: i32, n: i32) -> (i32, i32
     (x + dx * n, y + dy * n, z + dz * n)
 }
 
+priv fn piston_within_border(l: ObuLevel, x: i32, z: i32) -> bool {
+    let .Some(bounds) = l.piston_bounds else { return true }
+    x.to_f64() >= bounds.0 && x.to_f64() < bounds.1 && z.to_f64() >= bounds.2 && z.to_f64() < bounds.3
+}
+
 priv fn obu_piston_is_pushable(
     facts: ObuFacts,
     l: ObuLevel,
@@ -8036,6 +8041,7 @@ priv fn obu_piston_is_pushable(
     allow_destroy: bool,
     connection: i32,
 ) -> bool {
+    if !piston_within_border(l, x, z) { return false }
     if y < -64i32 || y >= 320i32 { return false }
     if obu_is_air(facts, state) { return true }
     if movement == 0i32 && y == -64i32 { return false }
@@ -8178,6 +8184,7 @@ priv fn obu_resolver_add_line(
             }
             return true
         }
+        if !piston_within_border(l, px, pz) { return false }
         next = l.get_block(px, py, pz)
         if obu_is_air(facts, next) { return true }
         if !obu_piston_is_pushable(facts, l, next, px, py, pz, push_dir, true, push_dir)
@@ -8207,6 +8214,7 @@ priv fn obu_piston_resolve(
     let push_dir = if extending { piston_dir } else { obu_opposite_idx(piston_dir) }
     let n = if extending { 1i32 } else { 2i32 }
     let (sx, sy, sz) = obu_piston_offset_n(piston_x, piston_y, piston_z, piston_dir, n)
+    if !piston_within_border(l, sx, sz) { return .None }
     let to_push: Vec<(i32, i32, i32)> = Vec.with_capacity(16u64)
     let to_destroy: Vec<(i32, i32, i32)> = Vec.with_capacity(4u64)
     let next = l.get_block(sx, sy, sz)

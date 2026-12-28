@@ -1,0 +1,415 @@
+/// Focused deterministic edge-case tests for authoritative player-death killer
+/// attribution across deferred `HOT_EVENT_PLAYER_DEATH` dispatch, projectiles,
+/// explosions, owner death, self-kills, environmental deaths, and mob credit.
+namespace xb_server
+
+priv struct DeathRecord {
+    victim_id: u64,
+    victim_name: str,
+    killer_id: u64,
+    killer_name: str,
+    detail: str,
+}
+
+priv layer HotLoader.DeathCapture(
+    log: std.sync.Shared<std.sync.Mutex<Vec<DeathRecord>>>,
+): xb_plugins.HotLoader {
+    fn open(_path: str) -> u64 { 701u64 }
+    fn abi_version(_lib: u64) -> u32 { xb_api.HOT_ABI_VERSION }
+    fn resolve_on_event(_lib: u64) -> u64 { 701u64 }
+    fn invoke_on_event(_fn_ptr: u64, ctx_handle: u64) -> i32 {
+        std.hot.with_box_mut<xb_api.HotPluginContext, i32>(ctx_handle) { mut ctx =>
+            if ctx.event_kind == xb_api.HOT_EVENT_PLAYER_DEATH {
+                let rec = DeathRecord {
+                    victim_id: ctx.actor_id,
+                    victim_name: xb_api.own_str(ctx.actor_name),
+                    killer_id: ctx.target_id,
+                    killer_name: xb_api.own_str(ctx.target_name),
+                    detail: xb_api.own_str(ctx.text_arg),
+                }
+                std.sync.Shared.with_mutex(log) { mut rows =>
+                    rows.push(move rec)
+                }
+            }
+            xb_api.HOT_RET_ALLOW
+        }
+    }
+    fn invoke_unguarded(_fn_ptr: u64, _ctx_handle: u64) -> i32 { xb_api.HOT_RET_ALLOW }
+    fn close(_lib: u64) -> i32 { 0i32 }
+    fn last_error() -> str { "" }
+}
+
+priv fn dk_prepare_survival(mut srv: ServerState, conn_raw: u64, x: f64, y: f64, z: f64, hp: f32) {
+    if srv.sessions.remove(conn_raw) is .Some(s) {
+        s.x = x
+        s.y = y
+        s.z = z
+        s.vitals.gamemode = .Survival
+        s.vitals.dead = false
+        s.vitals.health = hp
+        s.vitals.absorption = 0.0f32
+        s.hurt_invuln_ticks = 0u8
+        s.shield_blocking = false
+        srv.sessions.insert(conn_raw, move s)
+    }
+}
+
+priv fn dk_eid_of(srv: ServerState, conn_raw: u64) -> i32 {
+    match srv.sessions.get_view(conn_raw) {
+        .Some(s) => s.entity_id,
+        .None => -1i32,
+    }
+}
+
+priv fn dk_uuid_of(srv: ServerState, conn_raw: u64) -> (u64, u64) {
+    match srv.sessions.get_view(conn_raw) {
+        .Some(s) => (s.uuid.hi, s.uuid.lo),
+        .None => (0u64, 0u64),
+    }
+}
+
+priv fn dk_take_records(log: std.sync.Shared<std.sync.Mutex<Vec<DeathRecord>>>) -> Vec<DeathRecord> {
+    std.sync.Shared.with_mutex(log) { mut rows =>
+        std.mem.replace(mut rows, [])
+    }
+}
+
+priv fn dk_set_death_visibility(mut srv: ServerState, team: str, vis: i32) {
+    if srv.stage7.scoreboard.teams.remove(team) is .Some(t) {
+        t.death_message_visibility = vis
+        srv.stage7.scoreboard.teams.insert(xb_api.own_str(team), move t)
+    }
+}
+
+test "death message audience: cross-world positive, team privacy, vanished victim" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        srv.stage7.gamerules.do_mob_spawning = false
+        let alice = join_offline_player(mut srv, hub, "Alice")
+        let bob = join_offline_player(mut srv, hub, "Bob")
+        let carol = join_offline_player(mut srv, hub, "Carol")
+        pwr_move_native_dim(mut srv, bob.raw, .Nether)
+        let _ = test_drain_packets(hub, alice)
+        let _ = test_drain_packets(hub, bob)
+        let _ = test_drain_packets(hub, carol)
+
+        // Same-world and cross-world players, plus the victim, all see a public death line.
+        broadcast_death_message(mut srv, alice.raw, "Alice", xb_proto.TextComponent.plain("Alice died"))
+        let a = pwr_decode_system_chats(test_drain_packets(hub, alice))
+        let b = pwr_decode_system_chats(test_drain_packets(hub, bob))
+        let c = pwr_decode_system_chats(test_drain_packets(hub, carol))
+        assert a.len() == 1u64 && a[0] == "Alice died"
+        assert b.len() == 1u64 && b[0] == "Alice died"
+        assert c.len() == 1u64 && c[0] == "Alice died"
+
+        assert srv.stage7.scoreboard.add_team("red")
+        assert srv.stage7.scoreboard.add_team("blue")
+        assert srv.stage7.scoreboard.add_team_member("red", "Alice")
+        assert srv.stage7.scoreboard.add_team_member("red", "Bob")
+        assert srv.stage7.scoreboard.add_team_member("blue", "Carol")
+
+        dk_set_death_visibility(mut srv, "red", 1i32)
+        broadcast_death_message(mut srv, alice.raw, "Alice", xb_proto.TextComponent.plain("Alice never"))
+        assert pwr_decode_system_chats(test_drain_packets(hub, alice)).is_empty()
+        assert pwr_decode_system_chats(test_drain_packets(hub, bob)).is_empty()
+        assert pwr_decode_system_chats(test_drain_packets(hub, carol)).is_empty()
+
+        dk_set_death_visibility(mut srv, "red", 2i32)
+        broadcast_death_message(mut srv, alice.raw, "Alice", xb_proto.TextComponent.plain("Alice team"))
+        assert pwr_decode_system_chats(test_drain_packets(hub, alice)).is_empty()
+        let bt = pwr_decode_system_chats(test_drain_packets(hub, bob))
+        assert bt.len() == 1u64 && bt[0] == "Alice team"
+        assert pwr_decode_system_chats(test_drain_packets(hub, carol)).is_empty()
+
+        dk_set_death_visibility(mut srv, "red", 3i32)
+        broadcast_death_message(mut srv, alice.raw, "Alice", xb_proto.TextComponent.plain("Alice other"))
+        assert pwr_decode_system_chats(test_drain_packets(hub, alice)).is_empty()
+        assert pwr_decode_system_chats(test_drain_packets(hub, bob)).is_empty()
+        let co = pwr_decode_system_chats(test_drain_packets(hub, carol))
+        assert co.len() == 1u64 && co[0] == "Alice other"
+        dk_set_death_visibility(mut srv, "red", 0i32)
+
+        // A vanished victim stays out of ordinary viewers' chat but reaches staff who can see them.
+        srv.vanished_players.insert(alice.raw, 2u8)
+        srv.access.loaded = false
+        if srv.sessions.remove(bob.raw) is .Some(bs) {
+            bs.op_level = 2u8
+            srv.sessions.insert(bob.raw, move bs)
+        }
+        // The fatal hit runs while Alice is checked out of the session table.
+        dk_prepare_survival(mut srv, alice.raw, 0.5, -60.0, 0.5, 1.0f32)
+        assert s7_damage_player(mut srv, alice.raw, 100.0f32, "generic", .Generic, 0u64, -1i32, -1i32)
+        let av = pwr_decode_system_chats(test_drain_packets(hub, alice))
+        let bv = pwr_decode_system_chats(test_drain_packets(hub, bob))
+        let cv = pwr_decode_system_chats(test_drain_packets(hub, carol))
+        assert av.len() == 1u64 && av[0] == "death.attack.generic:Alice"
+        assert bv.len() == 1u64 && bv[0] == "death.attack.generic:Alice"
+        assert cv.is_empty()
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "death killer: arrow credits living and dead shooter without parsing death text" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    let log = std.sync.Shared.new_mutex(Vec.new<DeathRecord>())
+    let log_lay = log.share()
+    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs, HotLoader.DeathCapture(log_lay), xb_net.NetTransport.Loopback(hub_lay) } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        srv.stage7.gamerules.do_mob_spawning = false
+        let (ld, _) = handle_rcon_command(mut srv, "xload dk sim://dk.so")
+        assert ld == "Loaded plugin dk from sim://dk.so"
+
+        let alice = join_offline_player(mut srv, hub, "Alice")
+        let bob = join_offline_player(mut srv, hub, "Bob")
+        let alice_eid = dk_eid_of(srv, alice.raw)
+        let (alice_hi, alice_lo) = dk_uuid_of(srv, alice.raw)
+
+        // Arrow hits Bob while Alice is alive; death text contains no killer name.
+        dk_prepare_survival(mut srv, bob.raw, 0.5, -60.0, 2.5, 1.0f32)
+        let arrow_eid = srv.next_entity_id
+        srv.next_entity_id += 1
+        let meta = s8_extra_meta_default(S8_EXTRA_ARROW)
+        meta.owner_eid = alice_eid
+        meta.owner_hi = alice_hi
+        meta.owner_lo = alice_lo
+        s8_extra_meta_put(mut srv, arrow_eid, meta)
+        let owner_eid = s8_extra_owner_eid(srv, arrow_eid, S8_EXTRA_ARROW)
+        assert s8_extra_hit_players(mut srv, 0.5, -59.5, 1.5, 0.0, 0.0, 2.0, 20.0f32, .Arrow, owner_eid)
+        flush_pending_plugin_events(mut srv)
+        let r1 = dk_take_records(log)
+        assert r1.len() == 1u64
+        assert r1[0].victim_id == bob.raw
+        assert r1[0].killer_id == alice.raw
+        assert r1[0].killer_name == "Alice"
+
+        // Owner dies before a second arrow kills Bob; credit still goes to Alice.
+        let _ = handle_rcon_command(mut srv, "xdamage Alice 50.0 void")
+        flush_pending_plugin_events(mut srv)
+        let r_alice = dk_take_records(log)
+        assert r_alice.len() == 1u64
+        assert r_alice[0].victim_id == alice.raw
+        assert r_alice[0].killer_id == 0u64
+        assert r_alice[0].killer_name == ""
+
+        dk_prepare_survival(mut srv, bob.raw, 0.5, -60.0, 2.5, 1.0f32)
+        let owner_after = s8_extra_owner_eid(srv, arrow_eid, S8_EXTRA_ARROW)
+        assert owner_after == alice_eid
+        assert s8_extra_hit_players(mut srv, 0.5, -59.5, 1.5, 0.0, 0.0, 2.0, 20.0f32, .Arrow, owner_after)
+        flush_pending_plugin_events(mut srv)
+        let r2 = dk_take_records(log)
+        assert r2.len() == 1u64
+        assert r2[0].victim_id == bob.raw
+        assert r2[0].killer_id == alice.raw
+        assert r2[0].killer_name == "Alice"
+
+        shutdown_plugins(mut srv)
+    }
+    std.sync.Shared.release_mutex(move log_lay)
+    std.sync.Shared.release_mutex(move log)
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "death killer: tnt credits owner, resolves blast source, rejects self and ownerless" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    let log = std.sync.Shared.new_mutex(Vec.new<DeathRecord>())
+    let log_lay = log.share()
+    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs, HotLoader.DeathCapture(log_lay), xb_net.NetTransport.Loopback(hub_lay) } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        srv.stage7.gamerules.do_mob_spawning = false
+        let (ld, _) = handle_rcon_command(mut srv, "xload dk sim://dk.so")
+        assert ld == "Loaded plugin dk from sim://dk.so"
+
+        let alice = join_offline_player(mut srv, hub, "Alice")
+        let bob = join_offline_player(mut srv, hub, "Bob")
+        let alice_eid = dk_eid_of(srv, alice.raw)
+        let (alice_hi, alice_lo) = dk_uuid_of(srv, alice.raw)
+
+        // Register a player-owned primed TNT entity; blast leaves attacker=-1 so explode resolves via source.
+        let tnt_eid = srv.next_entity_id
+        srv.next_entity_id += 1
+        let tmeta = s8_extra_meta_default(S8_EXTRA_TNT)
+        tmeta.owner_eid = alice_eid
+        tmeta.owner_hi = alice_hi
+        tmeta.owner_lo = alice_lo
+        s8_extra_meta_put(mut srv, tnt_eid, tmeta)
+
+        dk_prepare_survival(mut srv, alice.raw, 0.5, -60.0, 0.5, 1.0f32)
+        dk_prepare_survival(mut srv, bob.raw, 0.5, -60.0, 1.5, 1.0f32)
+        let blast = Blast.normal(0u8, 0.5, -60.0, 1.0, 4.0f32)
+        blast.source = tnt_eid
+        blast.attacker = -1i32
+        blast.breaks_blocks = false
+        let _ = explode(mut srv, blast)
+        flush_pending_plugin_events(mut srv)
+        let rows = dk_take_records(log)
+        assert rows.len() == 2u64
+        let saw_alice = false
+        let saw_bob = false
+        for i in 0..rows.len() {
+            if rows[i].victim_id == alice.raw {
+                // Self-kill from own TNT must not self-credit.
+                assert rows[i].killer_id == 0u64
+                assert rows[i].killer_name == ""
+                saw_alice = true
+            } else if rows[i].victim_id == bob.raw {
+                // Bob killed by Alice's TNT credits Alice even though Alice died in the same blast.
+                assert rows[i].killer_id == alice.raw
+                assert rows[i].killer_name == "Alice"
+                saw_bob = true
+            }
+        }
+        assert saw_alice && saw_bob
+
+        // Ownerless TNT explosion emits empty killer identity.
+        let wild_tnt_eid = srv.next_entity_id
+        srv.next_entity_id += 1
+        s8_extra_meta_put(mut srv, wild_tnt_eid, s8_extra_meta_default(S8_EXTRA_TNT))
+        dk_prepare_survival(mut srv, bob.raw, 0.5, -60.0, 1.0, 1.0f32)
+        let wild_blast = Blast.normal(0u8, 0.5, -60.0, 1.0, 4.0f32)
+        wild_blast.source = wild_tnt_eid
+        wild_blast.attacker = s8_extra_meta_owner_eid(srv, wild_tnt_eid)
+        wild_blast.breaks_blocks = false
+        assert wild_blast.attacker == -1i32
+        let _ = explode(mut srv, wild_blast)
+        flush_pending_plugin_events(mut srv)
+        let r_wild = dk_take_records(log)
+        assert r_wild.len() == 1u64
+        assert r_wild[0].victim_id == bob.raw
+        assert r_wild[0].killer_id == 0u64
+        assert r_wild[0].killer_name == ""
+
+        shutdown_plugins(mut srv)
+    }
+    std.sync.Shared.release_mutex(move log_lay)
+    std.sync.Shared.release_mutex(move log)
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "death killer: firework credits owner and disconnected or invalid killer clears target" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    let log = std.sync.Shared.new_mutex(Vec.new<DeathRecord>())
+    let log_lay = log.share()
+    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs, HotLoader.DeathCapture(log_lay), xb_net.NetTransport.Loopback(hub_lay) } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        srv.stage7.gamerules.do_mob_spawning = false
+        let (ld, _) = handle_rcon_command(mut srv, "xload dk sim://dk.so")
+        assert ld == "Loaded plugin dk from sim://dk.so"
+
+        let alice = join_offline_player(mut srv, hub, "Alice")
+        let bob = join_offline_player(mut srv, hub, "Bob")
+        let alice_eid = dk_eid_of(srv, alice.raw)
+        let (alice_hi, alice_lo) = dk_uuid_of(srv, alice.raw)
+
+        let fw_eid = srv.next_entity_id
+        srv.next_entity_id += 1
+        let fmeta = s8_extra_meta_default(S8_EXTRA_FIREWORK)
+        fmeta.owner_eid = alice_eid
+        fmeta.owner_hi = alice_hi
+        fmeta.owner_lo = alice_lo
+        s8_extra_meta_put(mut srv, fw_eid, fmeta)
+
+        let fw_nbt = xb_nbt.NbtCompound.new()
+        let item_nbt = xb_nbt.NbtCompound.new()
+        let comp_nbt = xb_nbt.NbtCompound.new()
+        let fw_comp = xb_nbt.NbtCompound.new()
+        let exps = xb_nbt.NbtList.new()
+        exps.push(.Compound(xb_nbt.NbtCompound.new()))
+        fw_comp.put_list("explosions", move exps)
+        comp_nbt.put_compound("minecraft:fireworks", move fw_comp)
+        item_nbt.put_compound("components", move comp_nbt)
+        fw_nbt.put_compound("item", move item_nbt)
+        srv.stage7.extra_summon_nbt.insert(fw_eid.cast_unsigned(), move fw_nbt)
+
+        let fw_ent = S8ExtraEntity {
+            entity_id: fw_eid,
+            kind: S8_EXTRA_FIREWORK,
+            dim: 0u8,
+            x: 0.5, y: -60.0, z: 0.5,
+            vx: 0.0, vy: 0.0, vz: 0.0,
+            yaw: 0.0f32, pitch: 0.0f32,
+            on_ground: false,
+            age: 1u32, fuse: 0, size: 0,
+            no_ai: false, in_ground: false, alive: true,
+        }
+
+        // Bob dies to Alice's firework rocket -> credits Alice.
+        dk_prepare_survival(mut srv, alice.raw, 20.5, -60.0, 20.5, 20.0f32)
+        dk_prepare_survival(mut srv, bob.raw, 0.5, -60.0, 0.5, 1.0f32)
+        s8_firework_explode(mut srv, fw_ent)
+        flush_pending_plugin_events(mut srv)
+        let r_fw = dk_take_records(log)
+        assert r_fw.len() == 1u64
+        assert r_fw[0].victim_id == bob.raw
+        assert r_fw[0].killer_id == alice.raw
+        assert r_fw[0].killer_name == "Alice"
+
+        // Owner disconnects: stale owner_eid must not miscredit anyone.
+        remove_session(mut srv, alice.raw)
+        dk_prepare_survival(mut srv, bob.raw, 0.5, -60.0, 0.5, 1.0f32)
+        s8_firework_explode(mut srv, fw_ent)
+        flush_pending_plugin_events(mut srv)
+        let r_disc = dk_take_records(log)
+        assert r_disc.len() == 1u64
+        assert r_disc[0].victim_id == bob.raw
+        assert r_disc[0].killer_id == 0u64
+        assert r_disc[0].killer_name == ""
+
+        // Deferred death sanitization drops self-kill and empty-name tuples.
+        srv.pending_plugin_events.push(.PlayerDeath {
+            conn_raw: bob.raw,
+            name: "Bob",
+            uuid: "",
+            screen: .None,
+            detail: "Bob was slain by Alice",
+            inv_snap: "",
+            killer_conn: bob.raw,
+            killer_name: "Bob",
+        })
+        srv.pending_plugin_events.push(.PlayerDeath {
+            conn_raw: bob.raw,
+            name: "Bob",
+            uuid: "",
+            screen: .None,
+            detail: "Bob was slain by Ghost",
+            inv_snap: "",
+            killer_conn: 999u64,
+            killer_name: "",
+        })
+        flush_pending_plugin_events(mut srv)
+        let r_san = dk_take_records(log)
+        assert r_san.len() == 2u64
+        assert r_san[0].killer_id == 0u64 && r_san[0].killer_name == ""
+        assert r_san[1].killer_id == 0u64 && r_san[1].killer_name == ""
+
+        // Mob damage with attacker=-1 and direct=player-owned extra credits the owner.
+        let carol = join_offline_player(mut srv, hub, "Carol")
+        let carol_eid = dk_eid_of(srv, carol.raw)
+        let (carol_hi, carol_lo) = dk_uuid_of(srv, carol.raw)
+        let mob_fw_eid = srv.next_entity_id
+        srv.next_entity_id += 1
+        let mmeta = s8_extra_meta_default(S8_EXTRA_FIREWORK)
+        mmeta.owner_eid = carol_eid
+        mmeta.owner_hi = carol_hi
+        mmeta.owner_lo = carol_lo
+        s8_extra_meta_put(mut srv, mob_fw_eid, mmeta)
+        let cow_eid = srv.stage8.mobs.spawn_mob(.Cow, 0.5, -60.0, 0.5)
+        let _ = hurt_mob(mut srv, cow_eid, MobHit {
+            amount: 2.0f32, kind: .Explosion, attacker: -1i32, direct: mob_fw_eid, from_x: 0.5, from_z: 0.5,
+        })
+        assert mob_kill_credit(srv, cow_eid) is .Some(cc) && cc == carol.raw
+
+        shutdown_plugins(mut srv)
+    }
+    std.sync.Shared.release_mutex(move log_lay)
+    std.sync.Shared.release_mutex(move log)
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}

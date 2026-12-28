@@ -1,0 +1,645 @@
+/// Rust-parity player fire, lava, campfire, powder-snow, cauldron, rain, and
+/// swimming-pose contact rules for `xb_server`.
+/// Matches `beichen-combat/src/health/vitals.rs`, `damage.rs`,
+/// `beichen-gameplay-world/src/cauldron.rs`, `physics/src/fluid.rs`, and
+/// `beichen-world/src/weather.rs`.
+namespace xb_server
+
+priv const FP_FIRE_IMMUNE_TICKS: i32 = 20
+priv const FP_FIRE_IGNITE_TICKS: i32 = 160
+priv const FP_LAVA_IGNITE_TICKS: i32 = 300
+priv const FP_FIRE_DAMAGE: f32 = 1.0f32
+priv const FP_LAVA_DAMAGE: f32 = 4.0f32
+priv const FP_CAMPFIRE_DAMAGE: f32 = 1.0f32
+priv const FP_SOUL_CAMPFIRE_DAMAGE: f32 = 2.0f32
+priv const FP_LAVA_EXHAUSTION: f32 = 0.1f32
+priv const FP_BURN_SOUND_VOL: f32 = 0.4f32
+priv const FP_EXTINGUISH_SOUND_VOL: f32 = 0.7f32
+priv const FP_SLEEPING_HALF_WIDTH: f64 = 0.1
+priv const FP_SLEEPING_HEIGHT: f64 = 0.2
+priv const FP_SWIM_HEIGHT: f64 = 0.6
+priv const FP_SWIM_EYE_HEIGHT: f64 = 0.4
+priv const FP_CROUCH_EYE_HEIGHT: f64 = 1.27
+priv const FP_STANDING_EYE_HEIGHT: f64 = 1.62
+priv const FP_BOX_EPS: f64 = 1.0e-5
+priv const FP_FLUID_EPS: f64 = 0.001
+
+// ---------------------------------------------------------------------------
+// Pose / hitbox / fluid surface helpers
+// ---------------------------------------------------------------------------
+
+priv fn fp_has_swimming_meta(s: Session) -> bool {
+    s.last_sent_pose == xb_proto.POSE_SWIMMING
+        || (s.last_sent_entity_flags & xb_proto.ENTITY_FLAG_SWIMMING) != 0u8
+}
+
+priv fn fp_session_is_swimming(s: Session) -> bool {
+    if s.vitals.dead || s.vitals.gamemode == .Spectator || s.inventory.sleeping {
+        return false
+    }
+    fp_has_swimming_meta(s)
+}
+
+priv fn fp_player_half_width(s: Session) -> f64 {
+    if s.inventory.sleeping {
+        FP_SLEEPING_HALF_WIDTH
+    } else {
+        xb_player.PLAYER_HALF_WIDTH
+    }
+}
+
+priv fn fp_player_height(s: Session) -> f64 {
+    if s.vitals.dead {
+        xb_player.PLAYER_HEIGHT
+    } else if s.inventory.sleeping {
+        FP_SLEEPING_HEIGHT
+    } else if fp_session_is_swimming(s) {
+        FP_SWIM_HEIGHT
+    } else if s.sneaking {
+        xb_player.PLAYER_SNEAK_HEIGHT
+    } else {
+        xb_player.PLAYER_HEIGHT
+    }
+}
+
+priv fn fp_player_eye_height(s: Session) -> f64 {
+    if s.inventory.sleeping {
+        FP_SLEEPING_HEIGHT
+    } else if fp_session_is_swimming(s) {
+        FP_SWIM_EYE_HEIGHT
+    } else if s.sneaking {
+        FP_CROUCH_EYE_HEIGHT
+    } else {
+        FP_STANDING_EYE_HEIGHT
+    }
+}
+
+priv fn fp_player_box(s: Session) -> xb_math.Aabb {
+    let hw = fp_player_half_width(s)
+    let h = fp_player_height(s)
+    xb_math.Aabb.new(s.x - hw, s.y, s.z - hw, s.x + hw, s.y + h, s.z + hw)
+}
+
+priv fn fp_fluid_of_state(srv: ServerState, st: u32) -> xb_fluids.FluidState {
+    srv.stage6.fluids.table.fluid_of(st)
+}
+
+priv fn fp_fluid_surface_height(
+    srv: ServerState,
+    bx: i32,
+    by: i32,
+    bz: i32,
+    fs: xb_fluids.FluidState,
+) -> f64 {
+    if fs.kind == xb_fluids.FluidKind.Empty && !fs.waterlogged {
+        return 0.0
+    }
+    let above_st = srv.world.get_block(xb_math.BlockPos.new(bx, by + 1i32, bz))
+    let above = fp_fluid_of_state(srv, above_st)
+    if above.kind == fs.kind && fs.kind != xb_fluids.FluidKind.Empty {
+        return 1.0
+    }
+    if fs.waterlogged && above.kind == xb_fluids.FluidKind.Water {
+        return 1.0
+    }
+    fs.own_height().to_f64()
+}
+
+/// Exact match to `mc_physics::touches_fluid_dyn(aabb, getter, Some(Water))`:
+/// deflated by `0.001`, cell fluid top `y + surface_height >= shrunk.min_y`.
+priv fn fp_box_in_water(srv: ServerState, box: xb_math.Aabb) -> bool {
+    let min_x = box.min_x + FP_FLUID_EPS
+    let min_y = box.min_y + FP_FLUID_EPS
+    let min_z = box.min_z + FP_FLUID_EPS
+    let max_x = box.max_x - FP_FLUID_EPS
+    let max_y = box.max_y - FP_FLUID_EPS
+    let max_z = box.max_z - FP_FLUID_EPS
+    let x0 = xb_math.floor_f64(min_x)
+    let y0 = xb_math.floor_f64(min_y)
+    let z0 = xb_math.floor_f64(min_z)
+    let x1 = xb_math.ceil_f64(max_x) - 1i32
+    let y1 = xb_math.ceil_f64(max_y) - 1i32
+    let z1 = xb_math.ceil_f64(max_z) - 1i32
+    let bx = x0
+    while bx <= x1 {
+        let by = y0
+        while by <= y1 {
+            let bz = z0
+            while bz <= z1 {
+                let st = srv.world.get_block(xb_math.BlockPos.new(bx, by, bz))
+                if st != 0u32 {
+                    let fs = fp_fluid_of_state(srv, st)
+                    if fs.kind == xb_fluids.FluidKind.Water || fs.waterlogged {
+                        let h = fp_fluid_surface_height(srv, bx, by, bz, fs)
+                        if by.to_f64() + h >= min_y {
+                            return true
+                        }
+                    }
+                }
+                bz += 1i32
+            }
+            by += 1i32
+        }
+        bx += 1i32
+    }
+    false
+}
+
+/// Exact match to `Entity.updateFluidOnEyes`: eye Y strictly below the water
+/// surface height inside the eye block (excluding `minecraft:bubble_column`).
+priv fn fp_eye_in_water(srv: ServerState, ex: f64, ey: f64, ez: f64) -> bool {
+    let bx = xb_math.floor_f64(ex)
+    let by = xb_math.floor_f64(ey)
+    let bz = xb_math.floor_f64(ez)
+    let st = srv.world.get_block(xb_math.BlockPos.new(bx, by, bz))
+    if st == 0u32 {
+        return false
+    }
+    let fs = fp_fluid_of_state(srv, st)
+    if fs.kind != xb_fluids.FluidKind.Water && !fs.waterlogged {
+        return false
+    }
+    if s6_state_name_is(srv, st, "minecraft:bubble_column") {
+        return false
+    }
+    let h = fp_fluid_surface_height(srv, bx, by, bz, fs)
+    ey < by.to_f64() + h
+}
+
+// ---------------------------------------------------------------------------
+// Hitbox scan, ramp, cauldron, rain, damage, sounds, metadata
+// ---------------------------------------------------------------------------
+
+priv fn fp_scan_box_contact(
+    srv: ServerState,
+    box: xb_math.Aabb,
+    spectator: bool,
+    mut powder_cells: Vec<xb_math.BlockPos>,
+) -> (bool, bool, f32) {
+    let in_fire = false
+    let in_lava = false
+    let campfire_damage = 0.0f32
+    let x0 = xb_math.floor_f64(box.min_x + FP_BOX_EPS)
+    let x1 = xb_math.floor_f64(box.max_x - FP_BOX_EPS)
+    let y0 = xb_math.floor_f64(box.min_y + FP_BOX_EPS)
+    let y1 = xb_math.floor_f64(box.max_y - FP_BOX_EPS)
+    let z0 = xb_math.floor_f64(box.min_z + FP_BOX_EPS)
+    let z1 = xb_math.floor_f64(box.max_z - FP_BOX_EPS)
+    let bx = x0
+    while bx <= x1 {
+        let by = y0
+        while by <= y1 {
+            let bz = z0
+            while bz <= z1 {
+                let pos = xb_math.BlockPos.new(bx, by, bz)
+                let st = srv.world.get_block(pos)
+                if st != 0u32 {
+                    if !in_lava {
+                        let fs = fp_fluid_of_state(srv, st)
+                        if fs.kind == xb_fluids.FluidKind.Lava {
+                            let surface = by.to_f64() + fp_fluid_surface_height(srv, bx, by, bz, fs)
+                            if surface > box.min_y {
+                                in_lava = true
+                            }
+                        }
+                    }
+                    if !in_fire {
+                        if srv.stage6.blocks.meta(st).kind == xb_blocks.BlockKind.Fire
+                            || s6_state_name_is(srv, st, "minecraft:fire")
+                            || s6_state_name_is(srv, st, "minecraft:soul_fire")
+                        {
+                            in_fire = true
+                        }
+                    }
+                    let mask = es_mask(srv, st)
+                    if (mask & xb_blocks.SENSOR_POWDER_SNOW) != 0u32
+                        || s6_state_name_is(srv, st, "minecraft:powder_snow")
+                    {
+                        powder_cells.push(pos)
+                    }
+                    if !spectator {
+                        let is_soul_camp = (mask & xb_blocks.SENSOR_SOUL_CAMPFIRE) != 0u32
+                            || s6_state_name_is(srv, st, "minecraft:soul_campfire")
+                        let is_camp = (mask & xb_blocks.SENSOR_CAMPFIRE) != 0u32
+                            || s6_state_name_is(srv, st, "minecraft:campfire")
+                        if (is_soul_camp || is_camp) && s6_prop_bool(srv, st, "lit") {
+                            let d = if is_soul_camp { FP_SOUL_CAMPFIRE_DAMAGE } else { FP_CAMPFIRE_DAMAGE }
+                            if d > campfire_damage {
+                                campfire_damage = d
+                            }
+                        }
+                    }
+                }
+                bz += 1i32
+            }
+            by += 1i32
+        }
+        bx += 1i32
+    }
+    (in_fire, in_lava, campfire_damage)
+}
+
+/// Exact match to `player_fire_ignite` (`vitals.rs`):
+/// - while `fire_ticks < 0`, climb by exactly `+1` per contact tick
+/// - once `fire_ticks >= 0`, climb by `nextInt(1, 3)` (`1` or `2`)
+/// - whenever `fire_ticks >= 0`, enforce `max(fire_ticks, 160)` (8 s)
+/// No gamemode gate: creative players ramp and ignite too.
+priv fn fp_player_fire_ignite(mut srv: ServerState, mut s: Session) {
+    if s.vitals.fire_ticks < 0 {
+        s.vitals.fire_ticks = s.vitals.fire_ticks + 1
+    } else {
+        let rng = srv.stage6.random_tick_rng
+        let ramp = rng.next_int_bounded(2) + 1
+        srv.stage6.random_tick_rng = rng
+        s.vitals.fire_ticks = s.vitals.fire_ticks + ramp
+    }
+    if s.vitals.fire_ticks >= 0 && s.vitals.fire_ticks < FP_FIRE_IGNITE_TICKS {
+        s.vitals.fire_ticks = FP_FIRE_IGNITE_TICKS
+    }
+}
+
+/// Exact match to `cauldron::layered_cauldron_inside` (`cauldron.rs`):
+/// checks every water or powder-snow cauldron cell reached by `box`, with
+/// fill column height `(6 + 3 * fill) / 16`. When `burning`, lowers each
+/// touched cell by 1 (powder-snow becomes `water_cauldron` at `fill - 1`,
+/// level 0 becomes empty `minecraft:cauldron`), broadcasts `PLAY_CB_BLOCK_UPDATE`
+/// immediately so visual level stays client-observable, and emits `GE_BLOCK_CHANGE`.
+priv fn fp_layered_cauldron_inside(
+    mut srv: ServerState,
+    box: xb_math.Aabb,
+    burning: bool,
+) -> bool needs { xb_net.NetTransport } {
+    let touched = false
+    let x0 = xb_math.floor_f64(box.min_x)
+    let x1 = xb_math.ceil_f64(box.max_x)
+    let y0 = xb_math.floor_f64(box.min_y)
+    let y1 = xb_math.ceil_f64(box.max_y)
+    let z0 = xb_math.floor_f64(box.min_z)
+    let z1 = xb_math.ceil_f64(box.max_z)
+    let bx = x0
+    while bx < x1 {
+        let by = y0
+        while by < y1 {
+            let bz = z0
+            while bz < z1 {
+                let pos = xb_math.BlockPos.new(bx, by, bz)
+                let st = srv.world.get_block(pos)
+                if st != 0u32 {
+                    let is_water_c = s6_state_name_is(srv, st, "minecraft:water_cauldron")
+                    let is_snow_c = s6_state_name_is(srv, st, "minecraft:powder_snow_cauldron")
+                    if is_water_c || is_snow_c {
+                        let fill = s6_prop_i32(srv, st, "level")
+                        if fill > 0 {
+                            let top = (6.0 + 3.0 * fill.to_f64()) / 16.0
+                            if box.min_y < by.to_f64() + top && box.max_y > by.to_f64() {
+                                touched = true
+                                if burning {
+                                    let next = fill - 1
+                                    let new_st_opt: Option<u32> = if next <= 0 {
+                                        wi_cauldron_state(srv, "minecraft:cauldron", 0)
+                                    } else {
+                                        wi_cauldron_state(srv, "minecraft:water_cauldron", next)
+                                    }
+                                    if new_st_opt is .Some(new_st) {
+                                        wi_set_block_state(mut srv, pos, new_st)
+                                        s6_send_block_update(mut srv, pos, new_st)
+                                        game_event_dispatch(
+                                            mut srv,
+                                            srv.active_dim,
+                                            GE_BLOCK_CHANGE,
+                                            bx.to_f64() + 0.5,
+                                            by.to_f64() + 0.5,
+                                            bz.to_f64() + 0.5,
+                                            -1i32,
+                                        )
+                                        srv.block_mutation_epoch += 1u64
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                bz += 1i32
+            }
+            by += 1i32
+        }
+        bx += 1i32
+    }
+    touched
+}
+
+priv fn fp_biome_has_climate_nbt(srv: ServerState, biome_id: u32) -> bool {
+    let bi = biome_id.to_u64()
+    for i in 0..srv.synced_registries.registries.len() {
+        let reg = srv.synced_registries.registries[i]
+        if reg.registry_id == "minecraft:worldgen/biome" {
+            if bi < reg.entries.len() {
+                return reg.entries[bi].nbt_bytes.is_some()
+            }
+            return false
+        }
+    }
+    false
+}
+
+priv fn fp_is_raining_at(mut srv: ServerState, pos: xb_math.BlockPos) -> bool {
+    if srv.light.sky_light_at(pos) < 15u8 {
+        return false
+    }
+    if srv.world.get_chunk_view(pos.chunk_pos()) is .Some(col) {
+        let lx = (pos.x & 15).to_u64()
+        let lz = (pos.z & 15).to_u64()
+        if col.motion_blocking.first_available(lx, lz) > pos.y {
+            return false
+        }
+    }
+    let biome_id = s6_biome_at(srv, pos)
+    if fp_biome_has_climate_nbt(srv, biome_id) {
+        let sea = s10_dim_sea_level(srv, .Overworld)
+        return s6_precip_kind(mut srv, biome_id, pos.x, pos.y, pos.z, sea) == 1u8
+    }
+    let biome = s7_biome_at(srv, s8_u8_to_dim(srv.active_dim), pos)
+    s6_fire_is_rain_biome(biome)
+}
+
+/// Exact match to `player_in_rain` (`vitals.rs`): checks `isRainingAt` at the
+/// feet block and at the top cell of the active bounding box.
+priv fn fp_player_in_rain(mut srv: ServerState, s: Session, height: f64) -> bool {
+    if !srv.stage7.weather.raining || srv.active_dim != 0u8 {
+        return false
+    }
+    let fx = xb_math.floor_f64(s.x)
+    let fy = xb_math.floor_f64(s.y)
+    let fz = xb_math.floor_f64(s.z)
+    let feet = xb_math.BlockPos.new(fx, fy, fz)
+    if fp_is_raining_at(mut srv, feet) {
+        return true
+    }
+    let ty = xb_math.floor_f64(s.y + height)
+    if ty != fy {
+        return fp_is_raining_at(mut srv, xb_math.BlockPos.new(fx, ty, fz))
+    }
+    false
+}
+
+/// False only when a damage listener removed the player.
+priv fn fp_hurt_player_fire(
+    mut srv: ServerState,
+    mut s: Session,
+    amount: f32,
+    kind: xb_combat.DamageKind,
+    cause: str,
+    death_msg: str,
+) -> bool needs { xb_net.NetTransport, xb_plugins.HotLoader } {
+    let .Some(damage) = environmental_damage_amount(mut srv, mut s, kind, cause, amount) else { return false }
+    if damage <= 0.0f32 { return true }
+    let hurt = session_hurt_state(srv, s)
+    let armor = armor_profile_for_damage(srv, s, kind)
+    let res = xb_combat.apply_hurt_with_iframes(hurt, damage, kind, armor, .None)
+    if res.applied {
+        game_event_dispatch(mut srv, srv.active_dim, GE_ENTITY_DAMAGE, s.x, s.y, s.z, s.entity_id)
+        if !res.died && !res.totem_triggered {
+            broadcast_sound(
+                mut srv,
+                "minecraft:entity.player.hurt_on_fire",
+                xb_proto.SOUND_SRC_PLAYERS,
+                s.x,
+                s.y,
+                s.z,
+                1.0f32,
+                1.0f32,
+                .Some(s.conn_id.raw),
+            )
+        }
+        if kind == .Lava && res.final_damage > 0.0f32 && !s.vitals.gamemode.is_invulnerable() {
+            xb_player.add_exhaustion(mut s.vitals.food, FP_LAVA_EXHAUSTION)
+        }
+        let pname = s.name.clone()
+        apply_hurt_resolution_to_session(
+            mut srv,
+            mut s,
+            res,
+            kind,
+            -1,
+            -1,
+            .None,
+            0.0f32,
+            "$pname $death_msg",
+        )
+        if kind == .Lava { fp_play_lava_burn_sound(mut srv, s) }
+    }
+    true
+}
+
+priv fn fp_play_lava_burn_sound(
+    mut srv: ServerState,
+    s: Session,
+) needs { xb_net.NetTransport } {
+    let rng = srv.stage6.random_tick_rng
+    let pitch = 2.0f32 + rng.next_float() * 0.4f32
+    srv.stage6.random_tick_rng = rng
+    broadcast_sound(
+        mut srv,
+        "minecraft:entity.generic.burn",
+        xb_proto.SOUND_SRC_PLAYERS,
+        s.x,
+        s.y,
+        s.z,
+        FP_BURN_SOUND_VOL,
+        pitch,
+        .None,
+    )
+}
+
+priv fn fp_play_extinguish_sound(
+    mut srv: ServerState,
+    s: Session,
+) needs { xb_net.NetTransport } {
+    let rng = srv.stage6.random_tick_rng
+    let r1 = rng.next_float()
+    let r2 = rng.next_float()
+    srv.stage6.random_tick_rng = rng
+    let pitch = 1.6f32 + (r1 - r2) * 0.4f32
+    broadcast_sound(
+        mut srv,
+        "minecraft:entity.generic.extinguish_fire",
+        xb_proto.SOUND_SRC_PLAYERS,
+        s.x,
+        s.y,
+        s.z,
+        FP_EXTINGUISH_SOUND_VOL,
+        pitch,
+        .None,
+    )
+}
+
+priv fn fp_sync_player_meta(
+    mut srv: ServerState,
+    mut s: Session,
+    swimming: bool,
+) needs { xb_net.NetTransport } {
+    let flags = compute_session_entity_flags_for(s, swimming)
+    let pose = compute_session_pose_for(s, swimming)
+    let flags_dirty = flags != s.last_sent_entity_flags
+    let pose_dirty = pose != s.last_sent_pose
+    if !flags_dirty && !pose_dirty {
+        return
+    }
+    let b = xb_proto.EntityDataBuilder.new()
+    if flags_dirty {
+        b.push_byte(xb_proto.META_ENTITY_FLAGS, flags)
+    }
+    if pose_dirty {
+        b.push_pose(xb_proto.META_POSE, pose)
+    }
+    srv.writer.clear()
+    b.finish(s.entity_id).encode(mut srv.writer)
+    tr_broadcast_to_trackers_and_conn(mut srv, s.entity_id, s.conn_id.raw, xb_proto.PLAY_CB_SET_ENTITY_DATA)
+    s.last_sent_entity_flags = flags
+    s.last_sent_pose = pose
+}
+
+// ---------------------------------------------------------------------------
+// Per-player and per-tick entry points
+// ---------------------------------------------------------------------------
+
+/// Runs one tick of Rust-parity fire/lava/campfire/powder-snow/cauldron/rain
+/// contact, burn counter decrement, and swimming-pose sync for `s`.
+/// Returns false if a listener disconnected the player.
+pub fn fp_tick_player(
+    mut srv: ServerState,
+    mut s: Session,
+) -> bool needs { xb_net.NetTransport, xb_plugins.HotLoader } {
+    if s.vitals.dead {
+        return true
+    }
+    if s.vitals.gamemode == .Spectator {
+        if fp_has_swimming_meta(s) {
+            fp_sync_player_meta(mut srv, mut s, false)
+        }
+        return true
+    }
+
+    let was_on_fire = s.vitals.fire_ticks > 0
+    let creative = s.vitals.gamemode == .Creative
+    let box = fp_player_box(s)
+    let h = box.max_y - box.min_y
+    let eye_y = s.y + fp_player_eye_height(s)
+    let was_swimming = fp_session_is_swimming(s)
+
+    let powder_cells: Vec<xb_math.BlockPos> = []
+    let (in_fire, in_lava, campfire_damage) = fp_scan_box_contact(srv, box, false, mut powder_cells)
+    let in_water_body = fp_box_in_water(srv, box)
+    let in_water_eyes = fp_eye_in_water(srv, s.x, eye_y, s.z)
+
+    // Powder snow destroys overlapped cells when burning and clears fire_ticks.
+    if !powder_cells.is_empty() {
+        if s.vitals.fire_ticks > 0 {
+            let air = srv.stage6.blocks.ids.air
+            for pi in 0..powder_cells.len() {
+                let ppos = powder_cells[pi]
+                wi_set_block_state(mut srv, ppos, air)
+                s6_send_block_update(mut srv, ppos, air)
+            }
+            s.blk_cache_valid = false
+        }
+        s.vitals.fire_ticks = 0
+    }
+
+    // Lit campfire / soul campfire contact.
+    if campfire_damage > 0.0f32 && !s.vitals.dead {
+        fp_player_fire_ignite(mut srv, mut s)
+        if !fp_hurt_player_fire(mut srv, mut s, campfire_damage, .Fire, "campfire", "went up in flames") { return false }
+    }
+
+    // Lava and fire block contact (no creative gate on ignition).
+    if in_lava && !s.vitals.dead {
+        if s.fall_distance != 0.0 {
+            s.fall_distance = s.fall_distance * 0.5
+        }
+        if s.vitals.fire_ticks < FP_LAVA_IGNITE_TICKS {
+            s.vitals.fire_ticks = FP_LAVA_IGNITE_TICKS
+        }
+        if !fp_hurt_player_fire(mut srv, mut s, FP_LAVA_DAMAGE, .Lava, "lava", "tried to swim in lava") { return false }
+    } else if in_fire && !s.vitals.dead {
+        fp_player_fire_ignite(mut srv, mut s)
+        if !fp_hurt_player_fire(mut srv, mut s, FP_FIRE_DAMAGE, .Fire, "fire", "went up in flames") { return false }
+    }
+
+    // Extinguish pass after lava/fire ignites (matches InsideBlockEffectType order).
+    if s.vitals.fire_ticks > 0 {
+        let in_cauldron = fp_layered_cauldron_inside(mut srv, box, true)
+        if in_cauldron {
+            s.blk_cache_valid = false
+        }
+        if in_cauldron || in_water_body {
+            if s.vitals.fire_ticks > 0 {
+                s.vitals.fire_ticks = 0
+            }
+        }
+    }
+    if s.vitals.fire_ticks > 0 && fp_player_in_rain(mut srv, s, h) {
+        s.vitals.fire_ticks = 0
+    }
+    if was_on_fire && s.vitals.fire_ticks <= 0 {
+        fp_play_extinguish_sound(mut srv, s)
+    }
+
+    // Re-arm the -20 ignition immunity window outside heat contact.
+    let in_any_heat = in_fire || in_lava || campfire_damage > 0.0f32
+    if !in_any_heat && s.vitals.fire_ticks <= 0 {
+        s.vitals.fire_ticks = -FP_FIRE_IMMUNE_TICKS
+    }
+
+    // Burn countdown and periodic `on_fire` damage (1.0 every 20 ticks while not in lava).
+    let burn_now = false
+    if s.vitals.fire_ticks > 0 {
+        if !creative && !in_lava && (s.vitals.fire_ticks % 20 == 0) {
+            burn_now = true
+        }
+        s.vitals.fire_ticks = s.vitals.fire_ticks - 1
+    }
+    if burn_now && !s.vitals.dead {
+        if !fp_hurt_player_fire(mut srv, mut s, FP_FIRE_DAMAGE, .OnFire, "fire_tick", "burned to death") { return false }
+    }
+
+    if s.vitals.dead {
+        return true
+    }
+
+    // Swimming pose transition (`Entity.updateSwimming`).
+    let is_passenger = srv.stage8.rider_vehicle.contains(s.entity_id)
+    let can_swim = !s.inventory.sleeping && !s.flying && !is_passenger
+    let next_swimming = if was_swimming {
+        can_swim && s.sprinting && in_water_body
+    } else {
+        can_swim && s.sprinting && in_water_eyes && in_water_body
+    }
+
+    sync_session_to_entity_table(mut srv, s)
+    fp_sync_player_meta(mut srv, mut s, next_swimming)
+    true
+}
+
+/// Runs `fp_tick_player` for every player in `srv.active_dim`.
+/// Zero heap allocations when no players are connected (and reuses `play_cids_buf`).
+pub fn fp_tick_players(mut srv: ServerState) needs { xb_net.NetTransport, xb_plugins.HotLoader } {
+    if srv.play_conns.is_empty() {
+        return
+    }
+    let ids = std.mem.replace(mut srv.play_cids_buf, [])
+    fill_play_conns_buf(srv.play_conns, mut ids)
+    for i in 0..ids.len() {
+        let cid = ids[i]
+        if s8_dim_to_u8(stage10_player_dim(srv.stage10, cid)) != srv.active_dim {
+            continue
+        }
+        if srv.sessions.remove(cid) is .Some(s) {
+            if fp_tick_player(mut srv, mut s) {
+                srv.sessions.insert(cid, move s)
+            }
+        }
+    }
+    ids.clear()
+    srv.play_cids_buf = move ids
+}

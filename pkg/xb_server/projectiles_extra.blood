@@ -158,23 +158,41 @@ priv fn s8_segment_hits_box(
     dx: f64, dy: f64, dz: f64,
     b: xb_math.Aabb,
 ) -> bool {
-    let r0 = s8_segment_axis(ox, dx, b.min_x, b.max_x, 0.0, 1.0)
-    if r0 is .None {
-        return false
+    pe_segment_box_entry_t(ox, oy, oz, dx, dy, dz, b).is_some()
+}
+
+priv fn s8_projectile_push(
+    mut srv: ServerState, eid: u32, extra: Option<u64>,
+    dx: f64, dy: f64, dz: f64, knockback: f64,
+) {
+    if knockback <= 0.0 { return }
+    let len = (dx * dx + dy * dy + dz * dz).sqrt()
+    if len <= 1.0e-6 { return }
+    let kx = dx / len * knockback
+    let kz = dz / len * knockback
+    if extra is .Some(i) {
+        let v = srv.stage8.extras[i]
+        v.vx += kx
+        v.vz += kz
+        if v.on_ground {
+            v.vy = 0.3
+            v.on_ground = false
+        }
+        srv.stage8.extras[i] = v
+    } else if srv.stage8.mobs.row_of(eid) is .Some(row) {
+        let v = srv.stage8.mobs.hot.view_of_mut()
+        v.vx[row] += kx
+        v.vz[row] += kz
+        if v.on_ground[row] {
+            v.vy[row] = 0.3
+            v.on_ground[row] = false
+        }
     }
-    let t0 = r0 ?? (0.0, 1.0)
-    let r1 = s8_segment_axis(oy, dy, b.min_y, b.max_y, t0.0, t0.1)
-    if r1 is .None {
-        return false
-    }
-    let t1 = r1 ?? (0.0, 1.0)
-    let r2 = s8_segment_axis(oz, dz, b.min_z, b.max_z, t1.0, t1.1)
-    r2 is .Some(_)
 }
 
 /// Ray-tests a projectile segment against living mobs in `dim`; damages and knocks back
-/// the first mob hit. Returns `true` when a mob was struck.
-priv fn s8_extra_hit_mobs(
+/// the first mob hit. Returns `(hit, target_eid, target_kind)`.
+priv fn s8_extra_hit_mobs_target(
     mut srv: ServerState,
     dim: u8,
     ox: f64, oy: f64, oz: f64,
@@ -184,7 +202,7 @@ priv fn s8_extra_hit_mobs(
     owner_eid: i32,
     knockback: f64,
     impaling: u8,
-) -> bool needs { xb_net.NetTransport } {
+) -> (bool, i32, str) needs { xb_net.NetTransport } {
     let n = srv.stage8.mobs.hot.len()
     for i in 0..n {
         let eid: u32 = 0u32
@@ -213,40 +231,33 @@ priv fn s8_extra_hit_mobs(
         let spec = xb_mobs.mob_spec(mk)
         let hw = spec.width * 0.5
         let box = xb_math.Aabb.new(mx - hw, my, mz - hw, mx + hw, my + spec.height, mz + hw)
-        if !s8_segment_hits_box(ox, oy, oz, dx, dy, dz, box) {
+        let .Some(hit_t) = pe_segment_box_entry_t(ox, oy, oz, dx, dy, dz, box) else {
             continue
         }
-        if knockback > 0.0 {
-            let len = (dx * dx + dy * dy + dz * dz).sqrt()
-            if len > 1.0e-6 {
-                let kx = dx / len * knockback
-                let kz = dz / len * knockback
-                if srv.stage8.mobs.row_of(eid) is .Some(row) {
-                    if row < srv.stage8.mobs.hot.len() {
-                        let v = srv.stage8.mobs.hot.view_of_mut()
-                        v.vx[row] += kx
-                        v.vz[row] += kz
-                        if v.on_ground[row] {
-                            v.vy[row] = 0.3
-                            v.on_ground[row] = false
-                        }
-                    }
-                }
-            }
+        if mk != .EnderDragon {
+            s8_projectile_push(mut srv, eid, .None, dx, dy, dz, knockback)
         }
         if damage > 0.0f32 {
             let mut_imp = damage
             if impaling > 0u8 && is_aquatic_mob(mk) {
                 mut_imp = mut_imp + 2.5f32 * impaling.to_f32()
             }
-            let outcome = hurt_mob(mut srv, eid, MobHit {
-                amount: mut_imp, kind, attacker: owner_eid, from_x: ox, from_z: oz,
-            })
+            let cause_eid = if owner_eid > 0i32 { owner_eid } else { -1i32 }
+            let outcome = if mk == .EnderDragon {
+                let hx = ox + dx * hit_t
+                let hy = oy + dy * hit_t
+                let hz = oz + dz * hit_t
+                hurt_dragon_at_point(mut srv, eid, hx, hy, hz, mut_imp, kind, cause_eid, cause_eid).hit
+            } else {
+                hurt_mob(mut srv, eid, MobHit {
+                    amount: mut_imp, kind, attacker: cause_eid, from_x: ox, from_z: oz,
+                })
+            }
             if outcome.applied && !outcome.died {
                 s8_broadcast_mob_hurt(mut srv, eid, mk, mx, my, mz, outcome.remaining_hp, false)
             }
         }
-        return true
+        return (true, eid.cast_signed(), spec.registry_name)
     }
     // Slime and magma cube extras are hit by the same projectile sweep.
     for i in 0..srv.stage8.extras.len() {
@@ -264,48 +275,58 @@ priv fn s8_extra_hit_mobs(
         if !s8_segment_hits_box(ox, oy, oz, dx, dy, dz, box) {
             continue
         }
-        if knockback > 0.0 {
-            let len = (dx * dx + dy * dy + dz * dz).sqrt()
-            if len > 1.0e-6 {
-                let kx = dx / len * knockback
-                let kz = dz / len * knockback
-                let v = srv.stage8.extras[i]
-                v.vx += kx
-                v.vz += kz
-                if v.on_ground {
-                    v.vy = 0.3
-                    v.on_ground = false
-                }
-                srv.stage8.extras[i] = v
-            }
-        }
+        s8_projectile_push(mut srv, ex.entity_id.cast_unsigned(), .Some(i), dx, dy, dz, knockback)
         if damage > 0.0f32 {
-            let _ = s8_damage_extra_entity(mut srv, ex.entity_id, damage, kind, 0u64, owner_eid)
+            let cause_eid = if owner_eid > 0i32 { owner_eid } else { -1i32 }
+            let att_conn = if cause_eid > 0i32 { find_conn_by_entity_id(srv, cause_eid) ?? 0u64 } else { 0u64 }
+            let _ = s8_damage_extra_entity(mut srv, ex.entity_id, damage, kind, att_conn, cause_eid)
         }
-        return true
+        return (true, ex.entity_id, s8_extra_registry_name(ex.kind))
     }
-    false
+    (false, 0i32, "")
 }
 
-priv fn s8_extra_hit_players(
+/// Ray-tests a projectile segment against living mobs in `dim`; damages and knocks back
+/// the first mob hit. Returns `true` when a mob was struck.
+priv fn s8_extra_hit_mobs(
+    mut srv: ServerState,
+    dim: u8,
+    ox: f64, oy: f64, oz: f64,
+    dx: f64, dy: f64, dz: f64,
+    damage: f32,
+    kind: xb_combat.DamageKind,
+    owner_eid: i32,
+    knockback: f64,
+    impaling: u8,
+) -> bool needs { xb_net.NetTransport } {
+    let (hit, _, _) = s8_extra_hit_mobs_target(mut srv, dim, ox, oy, oz, dx, dy, dz, damage, kind, owner_eid, knockback, impaling)
+    hit
+}
+
+priv fn s8_extra_hit_players_target(
     mut srv: ServerState,
     ox: f64, oy: f64, oz: f64,
     dx: f64, dy: f64, dz: f64,
     damage: f32,
     kind: xb_combat.DamageKind,
     owner_eid: i32,
-) -> bool needs { xb_net.NetTransport } {
+) -> (bool, u64, str, i32) needs { xb_net.NetTransport, xb_plugins.HotLoader } {
     let ids = s8_take_conn_ids(mut srv)
     let hit = false
+    let hit_cid: u64 = 0u64
+    let hit_name: str = ""
+    let hit_eid: i32 = 0i32
     for i in 0..ids.len() {
         let cid = ids[i]
         let pbox = xb_math.Aabb.new(0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
         let peid = 0
+        let pname: str = ""
         let ok = false
         if srv.sessions.get_view(cid) is .Some(p) {
             if !p.vitals.dead && p.vitals.gamemode != .Spectator {
                 peid = p.entity_id
                 if peid != owner_eid {
+                    pname = p.name.clone()
                     pbox = xb_math.Aabb.new(
                         p.x - xb_player.PLAYER_HALF_WIDTH,
                         p.y,
@@ -320,23 +341,134 @@ priv fn s8_extra_hit_players(
         }
         if ok && s8_segment_hits_box(ox, oy, oz, dx, dy, dz, pbox) {
             if damage > 0.0f32 {
+                let cause_eid = if owner_eid > 0i32 { owner_eid } else { -1i32 }
                 s8_apply_mob_damage_to_player(
                     mut srv,
                     peid,
                     damage,
                     kind,
-                    owner_eid,
+                    cause_eid,
                     .Some(xb_proto.WireVec3 { x: ox, y: oy, z: oz }),
                     false,
                     false,
                     "was shot",
                 )
             }
-            hit = true
+            if !hit {
+                hit = true
+                hit_cid = cid
+                hit_name = move pname
+                hit_eid = peid
+            }
         }
     }
     srv.stage8.conn_ids_buf = move ids
+    (hit, hit_cid, move hit_name, hit_eid)
+}
+
+priv fn s8_extra_hit_players(
+    mut srv: ServerState,
+    ox: f64, oy: f64, oz: f64,
+    dx: f64, dy: f64, dz: f64,
+    damage: f32,
+    kind: xb_combat.DamageKind,
+    owner_eid: i32,
+) -> bool needs { xb_net.NetTransport, xb_plugins.HotLoader } {
+    let (hit, _, _, _) = s8_extra_hit_players_target(mut srv, ox, oy, oz, dx, dy, dz, damage, kind, owner_eid)
     hit
+}
+
+priv fn s8_projectile_hit_block(
+    mut srv: ServerState,
+    e: S8ExtraEntity,
+    pos: xb_math.BlockPos,
+    face: xb_math.Direction,
+    on_fire: bool,
+) needs { xb_net.NetTransport } {
+    let (swapped, prev, phys) = s8_veh_dim_enter(mut srv, e.dim)
+    projectile_hit_block(mut srv, pos, face, s8_extra_registry_name(e.kind), on_fire)
+    s8_veh_dim_leave(mut srv, swapped, prev, phys)
+}
+
+/// The caller has already accepted the prime and drawn the launch angle.
+priv fn s8_spawn_primed_tnt(
+    mut srv: ServerState,
+    pos: xb_math.BlockPos,
+    angle: f64,
+    fuse: i32,
+    owner: i32,
+) needs { xb_net.NetTransport } {
+    let eid = srv.next_entity_id
+    srv.next_entity_id += 1
+    let rot = angle * 6.2831854820251465
+    let e = S8ExtraEntity {
+        entity_id: eid, kind: S8_EXTRA_TNT, dim: srv.active_dim,
+        x: pos.x.to_f64() + 0.5, y: pos.y.to_f64(), z: pos.z.to_f64() + 0.5,
+        vx: -xb_math.sin(rot).to_f64() * 0.02,
+        vy: 0.2f32.to_f64(),
+        vz: -xb_math.cos(rot).to_f64() * 0.02,
+        yaw: 0.0f32, pitch: 0.0f32, on_ground: false, age: 0u32,
+        fuse, size: 1, no_ai: false, in_ground: false, alive: true,
+    }
+    let meta = s8_extra_meta_default(S8_EXTRA_TNT)
+    meta.owner_eid = owner
+    s8_extra_meta_put(mut srv, eid, meta)
+    if e.dim != 0u8 {
+        srv.stage8.entity_dims.insert(eid, e.dim)
+    }
+    srv.stage8.extras.push(e)
+    let _ = srv.stage8.sent_extra_add.insert(eid)
+    s8_broadcast_extra_add(mut srv, e)
+}
+
+priv fn s8_prime_tnt(
+    mut srv: ServerState,
+    pos: xb_math.BlockPos,
+    owner: i32,
+    event: u8,
+) -> bool needs { xb_net.NetTransport } {
+    if !effective_world_tnt_explodes(srv) {
+        return false
+    }
+    let angle = srv.stage6.random_tick_rng.next_double()
+    s8_spawn_primed_tnt(mut srv, pos, angle, 80, owner)
+    let x = pos.x.to_f64() + 0.5
+    let y = pos.y.to_f64()
+    let z = pos.z.to_f64() + 0.5
+    broadcast_sound(mut srv, "minecraft:entity.tnt.primed", xb_proto.SOUND_SRC_BLOCKS, x, y, z, 1.0f32, 1.0f32, .None)
+    game_event_dispatch(mut srv, srv.active_dim, event, x, y + 0.5, z, owner)
+    true
+}
+
+priv fn crystal_invulnerable(srv: ServerState, eid: i32) -> bool {
+    let .Some(nbt) = srv.stage7.extra_summon_nbt.get_view(eid.cast_unsigned()) else { return false }
+    nbt.get_bool("Invulnerable") ?? false
+}
+
+// A crystal hit by another explosion is removed but never detonates again.
+priv fn discard_end_crystal(mut srv: ServerState, idx: u64) needs { xb_net.NetTransport } {
+    let e = srv.stage8.extras[idx]
+    let eid = e.entity_id
+    let dim = ir_extra_dim_u8(srv, e)
+    srv.stage8.extras[idx].alive = false
+    let _ = srv.stage8.sent_extra_add.remove(eid)
+    let _ = srv.stage8.last_sent_extra_pos.remove(eid)
+    let _ = srv.stage8.extra_meta.remove(eid)
+    let _ = srv.stage7.extra_summon_nbt.remove(eid.cast_unsigned())
+    s8_broadcast_extra_remove(mut srv, eid, dim, e.x, e.z)
+    let _ = srv.stage8.entity_dims.remove(eid)
+}
+
+priv fn break_end_crystal(mut srv: ServerState, idx: u64, attacker: i32) -> Blast needs { xb_net.NetTransport } {
+    let e = srv.stage8.extras[idx]
+    let dim = ir_extra_dim_u8(srv, e)
+    let blast = Blast.normal(dim, e.x, e.y, e.z, 6.0f32)
+    blast.attacker = attacker
+    blast.source = e.entity_id
+    blast.drop_all = !vp_blast_world_drop_decay(srv, dim)
+    blast.direct_kind = "end_crystal"
+    discard_end_crystal(mut srv, idx)
+    blast
 }
 
 /// Places one end crystal extra entity in `dim` at `(x, y, z)`.
@@ -368,7 +500,11 @@ pub fn s8_spawn_end_crystal(
     if dim != 0u8 {
         srv.stage8.entity_dims.insert(eid, dim)
     }
+    let nbt = xb_nbt.NbtCompound.new()
+    nbt.put_bool("ShowBottom", false)
+    srv.stage7.extra_summon_nbt.insert(eid.cast_unsigned(), move nbt)
     srv.stage8.extras.push(e)
+    let _ = srv.stage8.sent_extra_add.insert(eid)
     s8_broadcast_extra_add(mut srv, e)
     eid
 }
@@ -455,6 +591,11 @@ priv fn s8_load_extra_nbt_ex(
         }
         if comp.get_int("User") is .Some(uid) {
             meta.owner_eid = uid
+        }
+        if meta.owner_eid <= 0i32 && comp.get_int("FireworkOwner") is .Some(fw_uid) {
+            if fw_uid > 0i32 {
+                meta.owner_eid = fw_uid
+            }
         }
         if comp.get_int("potion_id") is .Some(pid) {
             if pid > 0 && pid <= 255 {
@@ -617,7 +758,7 @@ priv fn s8_load_extra_nbt_ex(
         if nbt_opt is .Some(comp) {
             srv.stage7.extra_summon_nbt.insert(eid.cast_unsigned(), comp.clone())
         }
-    } else if decor_is_kind(kind) {
+    } else if decor_is_kind(kind) || kind == S8_EXTRA_END_CRYSTAL {
         if nbt_opt is .Some(comp) {
             srv.stage7.extra_summon_nbt.insert(eid.cast_unsigned(), comp.clone())
         }
@@ -678,46 +819,6 @@ pub fn s8_summon_extra(
         },
         .Err(err) => .Err(err),
     }
-}
-
-priv fn s8_arrow_shield_check(
-    mut srv: ServerState,
-    ox: f64, oy: f64, oz: f64,
-    dx: f64, dy: f64, dz: f64,
-    damage: f32,
-    from_x: f64,
-    from_z: f64,
-) -> bool needs { xb_net.NetTransport } {
-    let ids = s8_take_conn_ids(mut srv)
-    for i in 0..ids.len() {
-        let cid = ids[i]
-        let peid: i32 = 0
-        let pbox = xb_math.Aabb.new(0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
-        let ok = false
-        if srv.sessions.get_view(cid) is .Some(p) {
-            if !p.vitals.dead && p.vitals.gamemode != .Spectator {
-                peid = p.entity_id
-                pbox = xb_math.Aabb.new(
-                    p.x - xb_player.PLAYER_HALF_WIDTH,
-                    p.y,
-                    p.z - xb_player.PLAYER_HALF_WIDTH,
-                    p.x + xb_player.PLAYER_HALF_WIDTH,
-                    p.y + xb_player.PLAYER_HEIGHT,
-                    p.z + xb_player.PLAYER_HALF_WIDTH,
-                )
-                ok = true
-            }
-        }
-        if ok && s8_segment_hits_box(ox, oy, oz, dx, dy, dz, pbox) {
-            if try_block_projectile(mut srv, cid, damage, from_x, from_z) {
-                srv.stage8.conn_ids_buf = move ids
-                return true
-            }
-            let _ = peid
-        }
-    }
-    srv.stage8.conn_ids_buf = move ids
-    false
 }
 
 priv fn s8_extra_meta_default(kind: u8) -> S8ExtraMeta {
@@ -792,11 +893,14 @@ pub fn s8_note_player_hurt(mut srv: ServerState, mob_eid: u32, conn_raw: u64) {
     }
 }
 
-/// Resolves the projectile's owner entity id, falling back to the saved Owner UUID
-/// across reconnects (a frozen pearl's owner may have logged out and back in).
-priv fn s8_extra_owner_eid(srv: ServerState, eid: i32, kind: u8) -> i32 {
-    let m = s8_extra_meta_of(srv, eid, kind)
-    if m.owner_eid != 0i32 && find_conn_by_entity_id(srv, m.owner_eid) is .Some(_) {
+/// Resolves the owner entity ID for an extra entity (returning `-1` when absent or unset),
+/// falling back to the saved Owner UUID across reconnects.
+priv fn s8_extra_meta_owner_eid(srv: ServerState, eid: i32) -> i32 {
+    if eid <= 0i32 {
+        return -1i32
+    }
+    let .Some(m) = srv.stage8.extra_meta.lookup(eid) else { return -1i32 }
+    if m.owner_eid > 0i32 && find_conn_by_entity_id(srv, m.owner_eid) is .Some(_) {
         return m.owner_eid
     }
     if m.owner_hi != 0u64 || m.owner_lo != 0u64 {
@@ -809,7 +913,65 @@ priv fn s8_extra_owner_eid(srv: ServerState, eid: i32, kind: u8) -> i32 {
             }
         }
     }
-    m.owner_eid
+    if m.owner_eid > 0i32 { m.owner_eid } else { -1i32 }
+}
+
+/// Resolves an attacker entity ID to its owning entity ID when `attacker_eid` (or
+/// `direct_eid` when `attacker_eid <= 0`) refers to a player- or mob-owned extra entity.
+/// Preserves non-extra entity IDs verbatim and returns `-1` when no source is present.
+priv fn s8_resolve_attacker_eid(srv: ServerState, attacker_eid: i32, direct_eid: i32) -> i32 {
+    if attacker_eid > 0i32 {
+        if find_conn_by_entity_id(srv, attacker_eid).is_some() {
+            return attacker_eid
+        }
+        let owner = s8_extra_meta_owner_eid(srv, attacker_eid)
+        if owner > 0i32 {
+            return owner
+        }
+        return attacker_eid
+    }
+    if direct_eid > 0i32 {
+        if find_conn_by_entity_id(srv, direct_eid).is_some() {
+            return direct_eid
+        }
+        let owner = s8_extra_meta_owner_eid(srv, direct_eid)
+        if owner > 0i32 {
+            return owner
+        }
+    }
+    -1i32
+}
+
+/// Resolves an authoritative `(killer_conn, killer_name)` for a player death from
+/// `cause_eid` / `direct_eid` and extra-entity owner metadata (never parses death text).
+/// Returns `(0u64, "")` for environmental, non-player, disconnected, unknown, or self deaths.
+priv fn resolve_player_killer(
+    srv: ServerState,
+    victim_conn: u64,
+    victim_eid: i32,
+    cause_eid: i32,
+    direct_eid: i32,
+) -> (u64, str) {
+    let eff = s8_resolve_attacker_eid(srv, cause_eid, direct_eid)
+    if eff <= 0i32 || eff == victim_eid {
+        return (0u64, "")
+    }
+    let .Some(kc) = find_conn_by_entity_id(srv, eff) else { return (0u64, "") }
+    if kc == 0u64 || kc == victim_conn {
+        return (0u64, "")
+    }
+    let .Some(ks) = srv.sessions.get_view(kc) else { return (0u64, "") }
+    if ks.name.is_empty() {
+        return (0u64, "")
+    }
+    (kc, ks.name.clone())
+}
+
+/// Resolves the projectile's owner entity id, falling back to the saved Owner UUID
+/// across reconnects (a frozen pearl's owner may have logged out and back in).
+priv fn s8_extra_owner_eid(srv: ServerState, eid: i32, _kind: u8) -> i32 {
+    let oid = s8_extra_meta_owner_eid(srv, eid)
+    if oid > 0i32 { oid } else { 0i32 }
 }
 
 /// `BubbleColumnBlock.entityInside` velocity rewrite for a projectile inside a column.
@@ -929,6 +1091,29 @@ priv fn s8_trapdoor_clip(srv: ServerState, ox: f64, oy: f64, oz: f64, dx: f64, d
     .Some((hx, hy, hz, face))
 }
 
+priv fn s8_pearl_find_owner_conn(mut srv: ServerState, e: S8ExtraEntity) -> Option<u64> {
+    let m = s8_extra_meta_of(srv, e.entity_id, e.kind)
+    if m.owner_eid != 0i32 {
+        if find_conn_by_entity_id(srv, m.owner_eid) is .Some(c) {
+            return .Some(c)
+        }
+    }
+    if m.owner_hi != 0u64 || m.owner_lo != 0u64 {
+        let ids = s8_take_conn_ids(mut srv)
+        let found: Option<u64> = .None
+        for i in 0..ids.len() {
+            if srv.sessions.get_view(ids[i]) is .Some(ps) {
+                if ps.uuid.hi == m.owner_hi && ps.uuid.lo == m.owner_lo {
+                    found = .Some(ids[i])
+                }
+            }
+        }
+        srv.stage8.conn_ids_buf = move ids
+        return found
+    }
+    .None
+}
+
 /// `ThrownEnderpearl.onHit`: teleports the owner (found by EID or saved Owner UUID)
 /// to the pearl's start-of-tick position, resets fall distance, and deals 5 fall damage.
 priv fn s8_pearl_teleport_owner(
@@ -938,47 +1123,17 @@ priv fn s8_pearl_teleport_owner(
     dest_y: f64,
     dest_z: f64,
 ) needs { xb_net.NetTransport } {
-    let m = s8_extra_meta_of(srv, e.entity_id, e.kind)
-    let conn_opt: Option<u64> = .None
-    let found_conn = conn_opt
-    if m.owner_eid != 0i32 {
-        if find_conn_by_entity_id(srv, m.owner_eid) is .Some(c) {
-            found_conn = .Some(c)
-        }
-    }
-    if found_conn is .None && (m.owner_hi != 0u64 || m.owner_lo != 0u64) {
-        let ids = s8_take_conn_ids(mut srv)
-        for i in 0..ids.len() {
-            if srv.sessions.get_view(ids[i]) is .Some(ps) {
-                if ps.uuid.hi == m.owner_hi && ps.uuid.lo == m.owner_lo {
-                    found_conn = .Some(ids[i])
-                }
-            }
-        }
-        srv.stage8.conn_ids_buf = move ids
-    }
-    let .Some(conn) = found_conn else { return }
+    let .Some(conn) = s8_pearl_find_owner_conn(mut srv, e) else { return }
     if srv.sessions.remove(conn) is .Some(s) {
         if s.vitals.dead || s.vitals.gamemode == .Spectator {
             srv.sessions.insert(conn, move s)
             return
         }
-        let owner_eid = s.entity_id
         let yaw = s.yaw
         let pitch = s.pitch
         s8_teleport_session(mut srv, mut s, dest_x, dest_y, dest_z, yaw, pitch, 0)
         srv.sessions.insert(conn, move s)
-        s8_apply_mob_damage_to_player(
-            mut srv,
-            owner_eid,
-            5.0f32,
-            .Fall,
-            -1,
-            .None,
-            false,
-            false,
-            "fell from a high place",
-        )
+        dt_apply_pearl_landing_effects(mut srv, conn)
     }
 }
 
@@ -1063,9 +1218,12 @@ priv fn s8_player_pos_owned(srv: ServerState, entity_id: i32) -> Option<(f64, f6
     }
 }
 
-priv fn s8_tick_arrow_like(mut srv: ServerState, mut e: S8ExtraEntity) -> S8ExtraEntity needs { xb_net.NetTransport } {
+priv fn s8_tick_arrow_like(mut srv: ServerState, mut e: S8ExtraEntity) -> (S8ExtraEntity, str) needs { xb_net.NetTransport, xb_plugins.HotLoader } {
     let m0 = s8_extra_meta_of(srv, e.entity_id, e.kind)
     let m = m0
+    let remove_cause = ""
+    let was_lit = m.fire_ticks > 0i32
+    let on_fire_this_tick = was_lit
     if m.fire_ticks > 0i32 {
         m.fire_ticks -= 1
     }
@@ -1082,6 +1240,7 @@ priv fn s8_tick_arrow_like(mut srv: ServerState, mut e: S8ExtraEntity) -> S8Extr
             m.life += 1
             if m.life >= 1200 {
                 e.alive = false
+                remove_cause = "despawn"
             }
         } else {
             // Loyalty: start returning to the owner.
@@ -1102,22 +1261,36 @@ priv fn s8_tick_arrow_like(mut srv: ServerState, mut e: S8ExtraEntity) -> S8Extr
                 e.in_ground = false
                 s8_extra_meta_put(mut srv, e.entity_id, m)
                 e.age += 1u32
-                return e
+                return (e, "")
             } else {
                 if new_item_stack_by_name(srv, "minecraft:trident", 1u8) is .Some(st) {
                     let _ = spawn_ground_item(mut srv, e.x, e.y, e.z, 0.0, 0.0, 0.0, move st, 0u16)
                 }
                 e.alive = false
                 s8_extra_meta_put(mut srv, e.entity_id, m)
-                return e
+                return (e, "discarded")
+            }
+        }
+        if e.alive {
+            let abox = s8_extra_aabb(e)
+            if s8_item_fluid_height(srv, abox, false) > 0.0 && m.fire_ticks < 300i32 {
+                m.fire_ticks = 300i32
+            }
+            if m.fire_ticks > 0i32 && s8_item_fluid_height(srv, abox, true) > 0.0 {
+                m.fire_ticks = 0i32
+            }
+            let now_lit = m.fire_ticks > 0i32
+            if (now_lit != was_lit || (e.age == 0u32 && now_lit)) && srv.stage8.sent_extra_add.contains(e.entity_id) {
+                pe_send_on_fire_flag(mut srv, e.entity_id, now_lit)
             }
         }
         s8_extra_meta_put(mut srv, e.entity_id, m)
         if e.alive && s8_arrow_try_pickup(mut srv, mut e, m) {
             e.alive = false
+            remove_cause = "pickup"
         }
         e.age += 1u32
-        return e
+        return (e, remove_cause)
     }
     if e.kind == S8_EXTRA_TRIDENT && m.loyalty_returning {
         let owner_eid = s8_extra_owner_eid(srv, e.entity_id, e.kind)
@@ -1131,12 +1304,14 @@ priv fn s8_tick_arrow_like(mut srv: ServerState, mut e: S8ExtraEntity) -> S8Extr
                 let picked = s8_arrow_try_pickup(mut srv, mut e, m)
                 if picked {
                     e.alive = false
+                    remove_cause = "pickup"
                 } else if dist < 0.4 {
                     e.alive = false
+                    remove_cause = "discarded"
                 }
                 s8_extra_meta_put(mut srv, e.entity_id, m)
                 e.age += 1u32
-                return e
+                return (e, remove_cause)
             }
             let loyalty_lvl = srv.stage8.trident_loyalty.lookup(e.entity_id) ?? 1u8
             let speed = std.f64.min(2.0, 0.6 + loyalty_lvl.to_f64() * 0.2)
@@ -1150,14 +1325,14 @@ priv fn s8_tick_arrow_like(mut srv: ServerState, mut e: S8ExtraEntity) -> S8Extr
             e.z += e.vz
             e.age += 1u32
             s8_extra_meta_put(mut srv, e.entity_id, m)
-            return e
+            return (e, "")
         } else {
             if new_item_stack_by_name(srv, "minecraft:trident", 1u8) is .Some(st) {
                 let _ = spawn_ground_item(mut srv, e.x, e.y, e.z, 0.0, 0.0, 0.0, move st, 0u16)
             }
             e.alive = false
             s8_extra_meta_put(mut srv, e.entity_id, m)
-            return e
+            return (e, "discarded")
         }
     }
     let dx = e.vx
@@ -1167,9 +1342,72 @@ priv fn s8_tick_arrow_like(mut srv: ServerState, mut e: S8ExtraEntity) -> S8Extr
     // first tick, then the box's water state at the tick's starting position.
     let in_water = e.age > 0u32 && s8_is_water_at_pos(srv, e.x, e.y, e.z)
     let hit = s8_ray_clip(srv, e.x, e.y, e.z, dx, dy, dz)
-    let consumed = false
-    let hit_entity = false
-    if hit is .Some(h) {
+    let seg_dx = dx
+    let seg_dy = dy
+    let seg_dz = dz
+    if hit is .Some(bh) {
+        seg_dx = bh.0 - e.x
+        seg_dy = bh.1 - e.y
+        seg_dz = bh.2 - e.z
+    }
+    // ThrownTrident.onHitEntity uses a fixed eight points before Impaling.
+    let dmg_i = if e.kind == S8_EXTRA_TRIDENT {
+        8i32
+    } else {
+        let speed = (dx * dx + dy * dy + dz * dz).sqrt()
+        let base_dmg = if m.damage > 0.0 { m.damage } else { 2.0 }
+        (speed.to_f32().to_f64() * base_dmg).ceil().to_i32()
+    }
+    if m.crit && e.kind != S8_EXTRA_TRIDENT {
+        let cap = dmg_i / 2 + 2
+        if cap > 0 {
+            dmg_i += srv.stage8.rng.next_int_bounded(cap)
+        }
+    }
+    let arrow_dmg = dmg_i.to_f32()
+    let owner_eid = s8_extra_owner_eid(srv, e.entity_id, e.kind)
+    let (hit_entity, consumed, next_pierce) = pe_arrow_segment(
+        mut srv,
+        e.entity_id,
+        e.kind,
+        e.dim,
+        e.age,
+        e.x, e.y, e.z,
+        seg_dx, seg_dy, seg_dz,
+        dx, dy, dz,
+        arrow_dmg,
+        owner_eid,
+        on_fire_this_tick,
+        if e.kind == S8_EXTRA_TRIDENT { m.impaling } else { 0u8 },
+        m.pierce,
+    )
+    m.pierce = next_pierce
+    if hit_entity || consumed {
+        if hit_entity && e.kind == S8_EXTRA_TRIDENT && m.channeling && srv.stage7.weather.raining {
+            srv.stage7.lightning_bolts.push(S7LightningBolt {
+                dim: s8_u8_to_dim(e.dim),
+                x: e.x,
+                y: e.y,
+                z: e.z,
+                cause: owner_eid,
+                visual_only: false,
+            })
+            game_event_dispatch(mut srv, e.dim, GE_LIGHTNING_STRIKE, e.x, e.y, e.z, e.entity_id)
+        }
+        if !consumed {
+            e.x += dx
+            e.y += dy
+            e.z += dz
+            let drag = if in_water {
+                if e.kind == S8_EXTRA_TRIDENT { 0.9900000095367432 } else { 0.6000000238418579 }
+            } else {
+                0.9900000095367432
+            }
+            e.vx = dx * drag
+            e.vy = dy * drag - 0.05
+            e.vz = dz * drag
+        }
+    } else if hit is .Some(h) {
         let (hx, hy, hz, face) = h
         let ox = s8_java_signum(dx) * 0.05000000074505806
         let oy = s8_java_signum(dy) * 0.05000000074505806
@@ -1190,13 +1428,7 @@ priv fn s8_tick_arrow_like(mut srv: ServerState, mut e: S8ExtraEntity) -> S8Extr
             e.entity_id,
             e.kind,
         )
-        projectile_hit_block(
-            mut srv,
-            bpos,
-            face,
-            s8_extra_registry_name(e.kind),
-            m.fire_ticks > 0i32,
-        )
+        s8_projectile_hit_block(mut srv, e, bpos, face, on_fire_this_tick)
         es_big_dripleaf_projectile_tilt(mut srv, bpos)
         e.x = hx - ox
         e.y = hy - oy
@@ -1211,59 +1443,6 @@ priv fn s8_tick_arrow_like(mut srv: ServerState, mut e: S8ExtraEntity) -> S8Extr
             srv.stage8.trident_dealt.insert(e.entity_id, true)
         }
     } else {
-        let speed = (dx * dx + dy * dy + dz * dz).sqrt()
-        let base_dmg = if m.damage > 0.0 { m.damage } else if e.kind == S8_EXTRA_TRIDENT { 8.0 } else { 2.0 }
-        let pow = speed.to_f32().to_f64()
-        let dmg_i = (pow * base_dmg).ceil().to_i32()
-        if m.crit {
-            let cap = dmg_i / 2 + 2
-            if cap > 0 {
-                dmg_i += srv.stage8.rng.next_int_bounded(cap)
-            }
-        }
-        let arrow_dmg = dmg_i.to_f32()
-        let owner_eid = s8_extra_owner_eid(srv, e.entity_id, e.kind)
-        if s8_arrow_shield_check(mut srv, e.x, e.y, e.z, dx, dy, dz, arrow_dmg, e.x, e.z) {
-            consumed = true
-        } else if s8_extra_hit_players(
-            mut srv,
-            e.x, e.y, e.z,
-            dx, dy, dz,
-            arrow_dmg,
-            if e.kind == S8_EXTRA_TRIDENT { .Trident } else { .Arrow },
-            owner_eid,
-        ) {
-            consumed = true
-            hit_entity = true
-        } else if s8_extra_hit_mobs(
-            mut srv,
-            e.dim,
-            e.x, e.y, e.z,
-            dx, dy, dz,
-            arrow_dmg,
-            if e.kind == S8_EXTRA_TRIDENT { .Trident } else { .Arrow },
-            owner_eid,
-            0.0,
-            if e.kind == S8_EXTRA_TRIDENT { m.impaling } else { 0u8 },
-        ) {
-            hit_entity = true
-            if m.pierce > 0u8 {
-                m.pierce -= 1u8
-            } else {
-                consumed = true
-            }
-        }
-        if hit_entity && e.kind == S8_EXTRA_TRIDENT && m.channeling && srv.stage7.weather.raining {
-            srv.stage7.lightning_bolts.push(S7LightningBolt {
-                dim: s8_u8_to_dim(e.dim),
-                x: e.x,
-                y: e.y,
-                z: e.z,
-                cause: owner_eid,
-                visual_only: false,
-            })
-            game_event_dispatch(mut srv, e.dim, GE_LIGHTNING_STRIKE, e.x, e.y, e.z, e.entity_id)
-        }
         e.x += dx
         e.y += dy
         e.z += dz
@@ -1281,10 +1460,23 @@ priv fn s8_tick_arrow_like(mut srv: ServerState, mut e: S8ExtraEntity) -> S8Extr
             srv.stage8.trident_dealt.insert(e.entity_id, true)
         }
         e.alive = false
+        remove_cause = "impact"
+    } else {
+        let abox = s8_extra_aabb(e)
+        if s8_item_fluid_height(srv, abox, false) > 0.0 && m.fire_ticks < 300i32 {
+            m.fire_ticks = 300i32
+        }
+        if m.fire_ticks > 0i32 && (in_water || s8_item_fluid_height(srv, abox, true) > 0.0) {
+            m.fire_ticks = 0i32
+        }
+        let now_lit = m.fire_ticks > 0i32
+        if (now_lit != was_lit || (e.age == 0u32 && now_lit)) && srv.stage8.sent_extra_add.contains(e.entity_id) {
+            pe_send_on_fire_flag(mut srv, e.entity_id, now_lit)
+        }
     }
     e.age += 1u32
     s8_extra_meta_put(mut srv, e.entity_id, m)
-    e
+    (e, remove_cause)
 }
 
 priv fn s8_eye_update_movement(old_x: f64, old_y: f64, old_z: f64, old_vx: f64, old_vy: f64, old_vz: f64, target_x: f64, target_y: f64, target_z: f64) -> (f64, f64, f64) {
@@ -1363,7 +1555,7 @@ pub fn s8_stack_from_template(srv: ServerState, ic: xb_nbt.NbtCompound) -> Optio
     .Some(stack)
 }
 
-priv fn s8_firework_explode(mut srv: ServerState, e: S8ExtraEntity) needs { xb_net.NetTransport } {
+priv fn s8_firework_explode(mut srv: ServerState, e: S8ExtraEntity) needs { xb_net.NetTransport, xb_plugins.HotLoader } {
     let nb_opt = srv.stage7.extra_summon_nbt.get_cloned(e.entity_id.cast_unsigned())
     let .Some(nb) = nb_opt else { return }
     let .Some(ic) = nb.get_compound("item") else { return }
@@ -1374,10 +1566,12 @@ priv fn s8_firework_explode(mut srv: ServerState, e: S8ExtraEntity) needs { xb_n
         return
     }
     let amount = 5.0f32 + count.to_f32() * 2.0f32
+    let cause_eid = s8_extra_meta_owner_eid(srv, e.entity_id)
     let radius2 = 25.0f64
     let ids = snapshot_play_conns(srv)
     for ii in 0..ids.len() {
         let cid = ids[ii]
+        let target_eid = -1i32
         let in_range = false
         if srv.sessions.get_view(cid) is .Some(p) {
             let pdim = s8_dim_to_u8(stage10_player_dim(srv.stage10, cid))
@@ -1385,18 +1579,26 @@ priv fn s8_firework_explode(mut srv: ServerState, e: S8ExtraEntity) needs { xb_n
                 let dx = p.x - e.x
                 let dy = p.y - e.y
                 let dz = p.z - e.z
-                in_range = dx * dx + dy * dy + dz * dz <= radius2
+                if dx * dx + dy * dy + dz * dz <= radius2 {
+                    target_eid = p.entity_id
+                    in_range = true
+                }
             }
         }
         if in_range {
-            if srv.sessions.remove(cid) is .Some(ps) {
-                let hurt = session_hurt_state(srv, ps)
-                let armor = armor_profile_for_damage(srv, ps, .Explosion)
-                let res = xb_combat.apply_hurt_with_iframes_blocks(hurt, amount, .Explosion, armor, xb_combat.BlocksAttacks.default(), .None)
-                let pname = ps.name.clone()
-                apply_hurt_resolution_to_session(mut srv, mut ps, res, .Explosion, -1, -1, .None, 0.0f32, "$pname was blown up")
-                srv.sessions.insert(cid, move ps)
-            }
+            let _ = s8_apply_mob_damage_to_player_direct_kind_checked(
+                mut srv,
+                target_eid,
+                amount,
+                .Explosion,
+                cause_eid,
+                e.entity_id,
+                .None,
+                false,
+                false,
+                "was blown up",
+                "firework_rocket",
+            )
         }
     }
     let mob_hits: Vec<u32> = []
@@ -1419,18 +1621,33 @@ priv fn s8_firework_explode(mut srv: ServerState, e: S8ExtraEntity) needs { xb_n
     for ii in 0..mob_hits.len() {
         let meid = mob_hits[ii]
         if srv.stage8.mobs.contains(meid) {
-            let _ = hurt_mob(mut srv, meid, MobHit { amount, kind: .Explosion, direct: e.entity_id, from_x: e.x, from_z: e.z })
+            let _ = hurt_mob(mut srv, meid, MobHit { amount, kind: .Explosion, attacker: cause_eid, direct: e.entity_id, from_x: e.x, from_z: e.z })
         }
     }
 }
 
-priv fn s8_tick_firework(mut srv: ServerState, mut e: S8ExtraEntity) -> S8ExtraEntity needs { xb_net.NetTransport } {
+priv fn s8_tick_firework(mut srv: ServerState, mut e: S8ExtraEntity) -> S8ExtraEntity needs { xb_net.NetTransport, xb_plugins.HotLoader } {
     let m = s8_extra_meta_of(srv, e.entity_id, e.kind)
     m.life += 1
     let life_limit = if m.life_time > 0 { m.life_time } else { 20 }
-    if m.life >= life_limit {
+    // Plugin rockets specify an exact detonation tick and a blast only.
+    let fixed = srv.stage7.extra_summon_nbt.get_view(e.entity_id.cast_unsigned()) is .Some(data)
+        && (data.get_bool("FixedLifetime") ?? false)
+    if !fixed && m.life == 1 && !s8_mob_is_silent(srv, e.entity_id.cast_unsigned()) {
+        let previous = srv.stage8.pending_dim
+        srv.stage8.pending_dim = e.dim
+        broadcast_sound(mut srv, "minecraft:entity.firework_rocket.launch", xb_proto.SOUND_SRC_AMBIENT, e.x, e.y, e.z, 3.0f32, 1.0f32, .None)
+        srv.stage8.pending_dim = previous
+    }
+    if m.life > life_limit || (fixed && m.life == life_limit) {
+        srv.writer.clear()
+        xb_proto.EntityEvent { entity_id: e.entity_id, event_id: 17i8 }.encode(mut srv.writer)
+        s8_broadcast_to_viewers_dim_type(mut srv, e.dim, e.x, e.z, xb_proto.PLAY_CB_ENTITY_EVENT, s8_extra_type_id(e.kind))
         s8_firework_explode(mut srv, e)
+        let prev_dim = srv.stage8.pending_dim
+        srv.stage8.pending_dim = e.dim
         broadcast_sound(mut srv, "minecraft:entity.firework_rocket.blast", xb_proto.SOUND_SRC_NEUTRAL, e.x, e.y, e.z, 1.0f32, 1.0f32, .None)
+        srv.stage8.pending_dim = prev_dim
         e.alive = false
         s8_extra_meta_put(mut srv, e.entity_id, m)
         return e
@@ -1438,9 +1655,13 @@ priv fn s8_tick_firework(mut srv: ServerState, mut e: S8ExtraEntity) -> S8ExtraE
     e.x += e.vx
     e.y += e.vy
     e.z += e.vz
-    e.vx *= 0.99
-    e.vy = e.vy * 0.99 - 0.04
-    e.vz *= 0.99
+    let angled = srv.stage7.extra_summon_nbt.get_view(e.entity_id.cast_unsigned()) is .Some(tag)
+        && (tag.get_bool("ShotAtAngle") ?? false)
+    if !angled {
+        e.vx *= 1.15
+        e.vy += 0.04
+        e.vz *= 1.15
+    }
     e.age += 1u32
     s8_extra_meta_put(mut srv, e.entity_id, m)
     e
@@ -1468,7 +1689,7 @@ priv fn s8_egg_maybe_chicken(mut srv: ServerState, dim: u8, x: f64, y: f64, z: f
     srv.stage8.pending_dim = prev_dim
 }
 
-priv fn s8_tick_throwable_like(mut srv: ServerState, mut e: S8ExtraEntity) -> S8ExtraEntity needs { xb_net.NetTransport } {
+priv fn s8_tick_throwable_like(mut srv: ServerState, mut e: S8ExtraEntity) -> S8ExtraEntity needs { std.sys.Fs, xb_net.NetTransport, xb_plugins.HotLoader } {
     let m0 = s8_extra_meta_of(srv, e.entity_id, e.kind)
     let m = m0
     if m.fire_ticks > 0i32 {
@@ -1495,37 +1716,90 @@ priv fn s8_tick_throwable_like(mut srv: ServerState, mut e: S8ExtraEntity) -> S8
         .Some(h) => .Some(h),
         .None => s8_trapdoor_clip(srv, e.x, e.y, e.z, dx, dy, dz),
     }
-    if hit_opt is .Some(h) {
-        let (hx, hy, hz, face) = h
-        let bpos = s8_struck_block(hx, hy, hz, face)
-        let _ = es_target_block_hit(
-            mut srv,
-            bpos,
-            face,
-            hx,
-            hy,
-            hz,
-            e.kind == S8_EXTRA_ARROW || e.kind == S8_EXTRA_TRIDENT,
-            e.entity_id,
-            e.kind,
-        )
-        projectile_hit_block(
-            mut srv,
-            bpos,
-            face,
-            s8_extra_registry_name(e.kind),
-            m.fire_ticks > 0i32,
-        )
-        es_big_dripleaf_projectile_tilt(mut srv, bpos)
+    if e.kind == S8_EXTRA_ENDER_PEARL {
+        let end_x = e.x + dx
+        let end_y = e.y + dy
+        let end_z = e.z + dz
+        let hit_block: Option<xb_math.BlockPos> = .None
+        if hit_opt is .Some(h) {
+            let (hx, hy, hz, _) = h
+            end_x = hx
+            end_y = hy
+            end_z = hz
+        }
+        if hit is .Some(h) {
+            let (hx, hy, hz, face) = h
+            hit_block = .Some(s8_struck_block(hx, hy, hz, face))
+        }
+        if s10_pearl_portal_hit_with_entry(srv, e.dim, ox, oy, oz, end_x, end_y, end_z, hit_block) is .Some(phit) {
+            if s8_pearl_find_owner_conn(mut srv, e) is .Some(conn) {
+                let ptarget = (phit.0, phit.1, phit.2)
+                pvp_pearl_land_through_portal_at(mut srv, conn, ptarget, dim_of_code(e.dim), .Some(phit.3))
+            }
+            e.alive = false
+            s8_extra_meta_put(mut srv, e.entity_id, m)
+            return e
+        }
+    }
+    let owner_eid = s8_extra_owner_eid(srv, e.entity_id, e.kind)
+    let (sx, sy, sz) = match hit_opt {
+        .Some(h) => (h.0 - ox, h.1 - oy, h.2 - oz),
+        .None => (dx, dy, dz),
+    }
+    let (target, t, eid, cid, idx, _, _, _, mk) =
+        pe_nearest_target(mut srv, e.entity_id, e.dim, e.age, owner_eid, ox, oy, oz, sx, sy, sz, false)
+    if target != 0u8 || hit_opt.is_some() {
+        let (hx, hy, hz) = (ox + sx, oy + sy, oz + sz)
+        if target != 0u8 {
+            hx = ox + sx * t
+            hy = oy + sy * t
+            hz = oz + sz * t
+            let target_kind = if target == 2u8 {
+                xb_mobs.mob_spec(mk).registry_name
+            } else if target == 3u8 {
+                s8_extra_registry_name(srv.stage8.extras[idx].kind)
+            } else { "player" }
+            let player_conn = if target == 1u8 { cid } else { 0u64 }
+            let name = if target == 1u8 {
+                match srv.sessions.get_view(cid) {
+                    .Some(p) => p.name.clone(),
+                    .None => "",
+                }
+            } else if target == 5u8 {
+                match srv.virtual_players.entries.get_view(eid) {
+                    .Some(vp) => vp.profile_name.clone(),
+                    .None => "",
+                }
+            } else { "" }
+            if e.kind != S8_EXTRA_ENDER_PEARL {
+                if target == 2u8 && mk != .EnderDragon {
+                    s8_projectile_push(mut srv, eid.cast_unsigned(), .None, dx, dy, dz, 0.1)
+                } else if target == 3u8 {
+                    s8_projectile_push(mut srv, eid.cast_unsigned(), .Some(idx), dx, dy, dz, 0.1)
+                }
+            }
+            queue_plugin_extra_projectile_hit(
+                mut srv, e.dim, e.entity_id, s8_extra_registry_name(e.kind), owner_eid,
+                player_conn, name, eid, target_kind, hx, hy, hz,
+            )
+        } else if hit_opt is .Some(h) {
+            let face = h.3
+            let bpos = s8_struck_block(hx, hy, hz, face)
+            let _ = es_target_block_hit(mut srv, bpos, face, hx, hy, hz, false, e.entity_id, e.kind)
+            s8_projectile_hit_block(mut srv, e, bpos, face, m.fire_ticks > 0i32)
+            es_big_dripleaf_projectile_tilt(mut srv, bpos)
+        }
         if e.kind == S8_EXTRA_ENDER_PEARL {
             s8_pearl_teleport_owner(mut srv, e, ox, oy, oz)
         } else if e.kind == S8_EXTRA_XP_BOTTLE {
             s8_xp_bottle_break(mut srv, hx, hy, hz)
         } else if e.kind == S8_EXTRA_LINGERING_POTION {
             et_bottle_shatters(mut srv, hx, hy, hz, m.potion_id)
-            let _ = et_spawn_lingering(mut srv, e.dim, hx, hy, hz, m.potion_id, s8_extra_owner_eid(srv, e.entity_id, e.kind))
+            let _ = et_spawn_lingering(mut srv, e.dim, hx, hy, hz, m.potion_id, owner_eid)
         } else if e.kind == S8_EXTRA_SPLASH_POTION {
             s10_apply_splash_at(mut srv, e.dim, hx, hy, hz, m.potion_id)
+        } else if e.kind == S8_EXTRA_EGG && target != 0u8 {
+            s8_egg_maybe_chicken(mut srv, e.dim, hx, hy, hz)
         }
         e.x = hx
         e.y = hy
@@ -1533,48 +1807,6 @@ priv fn s8_tick_throwable_like(mut srv: ServerState, mut e: S8ExtraEntity) -> S8
         e.alive = false
         s8_extra_meta_put(mut srv, e.entity_id, m)
         return e
-    }
-    let owner_eid = s8_extra_owner_eid(srv, e.entity_id, e.kind)
-    if s8_extra_hit_players(mut srv, e.x, e.y + 0.1, e.z, dx, dy, dz, 0.0f32, .Generic, owner_eid) {
-        if e.kind == S8_EXTRA_ENDER_PEARL {
-            s8_pearl_teleport_owner(mut srv, e, ox, oy, oz)
-        } else if e.kind == S8_EXTRA_XP_BOTTLE {
-            s8_xp_bottle_break(mut srv, e.x, e.y, e.z)
-        } else if e.kind == S8_EXTRA_LINGERING_POTION {
-            et_bottle_shatters(mut srv, e.x, e.y, e.z, m.potion_id)
-            let _ = et_spawn_lingering(mut srv, e.dim, e.x, e.y, e.z, m.potion_id, owner_eid)
-        } else if e.kind == S8_EXTRA_SPLASH_POTION {
-            s10_apply_splash_at(mut srv, e.dim, e.x, e.y, e.z, m.potion_id)
-        } else if e.kind == S8_EXTRA_EGG {
-            s8_egg_maybe_chicken(mut srv, e.dim, e.x, e.y, e.z)
-        }
-        e.alive = false
-        s8_extra_meta_put(mut srv, e.entity_id, m)
-        return e
-    }
-    if e.kind == S8_EXTRA_SNOWBALL || e.kind == S8_EXTRA_EGG || e.kind == S8_EXTRA_XP_BOTTLE || e.kind == S8_EXTRA_LINGERING_POTION || e.kind == S8_EXTRA_SPLASH_POTION {
-        if s8_extra_hit_mobs(mut srv, e.dim, e.x, e.y, e.z, dx, dy, dz, 0.0f32, .Generic, owner_eid, 0.1, 0u8) {
-            if e.kind == S8_EXTRA_XP_BOTTLE {
-                s8_xp_bottle_break(mut srv, e.x, e.y, e.z)
-            } else if e.kind == S8_EXTRA_LINGERING_POTION {
-                et_bottle_shatters(mut srv, e.x, e.y, e.z, m.potion_id)
-                let _ = et_spawn_lingering(mut srv, e.dim, e.x, e.y, e.z, m.potion_id, owner_eid)
-            } else if e.kind == S8_EXTRA_SPLASH_POTION {
-                s10_apply_splash_at(mut srv, e.dim, e.x, e.y, e.z, m.potion_id)
-            } else if e.kind == S8_EXTRA_EGG {
-                s8_egg_maybe_chicken(mut srv, e.dim, e.x, e.y, e.z)
-            }
-            e.alive = false
-            s8_extra_meta_put(mut srv, e.entity_id, m)
-            return e
-        }
-    } else if e.kind == S8_EXTRA_ENDER_PEARL {
-        if s8_extra_hit_mobs(mut srv, e.dim, e.x, e.y, e.z, dx, dy, dz, 0.0f32, .Generic, owner_eid, 0.0, 0u8) {
-            s8_pearl_teleport_owner(mut srv, e, ox, oy, oz)
-            e.alive = false
-            s8_extra_meta_put(mut srv, e.entity_id, m)
-            return e
-        }
     }
     e.x += dx
     e.y += dy
@@ -1594,7 +1826,7 @@ priv fn s8_fireball_hit_players(
     dx: f64, dy: f64, dz: f64,
     owner_eid: i32,
     small: bool,
-) -> bool needs { xb_net.NetTransport } {
+) -> bool needs { xb_net.NetTransport, xb_plugins.HotLoader } {
     let ids = s8_take_conn_ids(mut srv)
     let hit = false
     for i in 0..ids.len() {
@@ -1672,15 +1904,21 @@ priv fn s8_fireball_hit_mobs(
 }
 
 /// A small fireball sets the block in front of the one it hit on fire.
-priv fn s8_place_fireball_fire(mut srv: ServerState, dim: u8, pos: xb_math.BlockPos) needs { xb_net.NetTransport } {
-    if !srv.stage7.gamerules.mob_griefing || !srv.stage6.blocks.meta(s8_dim_block(srv, dim, pos)).is_air {
+/// Only mob-owned fireballs obey `mob_griefing`; ominous-spawner and dispensed
+/// fire charges still ignite blocks when `mob_griefing` is disabled.
+priv fn s8_place_fireball_fire(mut srv: ServerState, dim: u8, pos: xb_math.BlockPos, owner_eid: i32) needs { xb_net.NetTransport } {
+    let owner_is_mob = owner_eid > 0i32 && srv.stage8.mobs.contains(owner_eid.cast_unsigned())
+    if (owner_is_mob && !srv.stage7.gamerules.mob_griefing) || !srv.stage6.blocks.meta(s8_dim_block(srv, dim, pos)).is_air {
         return
     }
     let below = s8_dim_block(srv, dim, pos.offset(0, -1, 0))
     let on_soul = srv.stage6.blocks.state_name_is(below, "minecraft:soul_sand") || srv.stage6.blocks.state_name_is(below, "minecraft:soul_soil")
     let fire = srv.stage6.blocks.default_state_of(if on_soul { "minecraft:soul_fire" } else { "minecraft:fire" })
     let .Some(plain) = fire else { return }
-    let st = xb_blocks.update_shape(er_world(srv, dim), srv.stage6.blocks, pos, plain, .Down, below)
+    let st = match er_world(srv, dim) {
+        .Some(world) => xb_blocks.update_shape(world, srv.stage6.blocks, pos, plain, .Down, below),
+        .None => return,
+    }
     if st != srv.stage6.blocks.ids.air {
         let _ = smp_set_block_dim(mut srv, dim, pos, st)
     }
@@ -1688,31 +1926,33 @@ priv fn s8_place_fireball_fire(mut srv: ServerState, dim: u8, pos: xb_math.Block
 
 /// Direct hit: small fireballs deal 5 and burn for five seconds, large ones deal 6.
 priv fn s8_fireball_strike_mob(mut srv: ServerState, ueid: u32, owner_eid: i32, x: f64, z: f64, small: bool) needs { xb_net.NetTransport } {
-    let hit = MobHit { amount: if small { 5.0f32 } else { 6.0f32 }, kind: .Fire, attacker: owner_eid, from_x: x, from_z: z }
+    let cause_eid = if owner_eid > 0i32 { owner_eid } else { -1i32 }
+    let hit = MobHit { amount: if small { 5.0f32 } else { 6.0f32 }, kind: .Fire, attacker: cause_eid, from_x: x, from_z: z }
     let res = hurt_mob(mut srv, ueid, hit)
     if res.applied && !res.died && small {
         s8_ignite_entity(mut srv, ueid.cast_signed(), 100)
     }
 }
 
-priv fn s8_fireball_strike_player(mut srv: ServerState, peid: i32, owner_eid: i32, x: f64, y: f64, z: f64, small: bool) needs { xb_net.NetTransport } {
-    s8_apply_mob_damage_to_player(
+priv fn s8_fireball_strike_player(mut srv: ServerState, peid: i32, owner_eid: i32, x: f64, y: f64, z: f64, small: bool) needs { xb_net.NetTransport, xb_plugins.HotLoader } {
+    let cause_eid = if owner_eid > 0i32 { owner_eid } else { -1i32 }
+    let applied = s8_apply_mob_damage_to_player_ex(
         mut srv,
         peid,
         if small { 5.0f32 } else { 6.0f32 },
         .Fire,
-        owner_eid,
+        cause_eid,
         .Some(xb_proto.WireVec3 { x, y, z }),
         false,
         false,
         "was fireballed",
     )
-    if small {
+    if applied && small {
         s8_ignite_entity(mut srv, peid, 100)
     }
 }
 
-priv fn s8_tick_fireball(mut srv: ServerState, mut e: S8ExtraEntity) -> S8ExtraEntity needs { xb_net.NetTransport } {
+priv fn s8_tick_fireball(mut srv: ServerState, mut e: S8ExtraEntity) -> S8ExtraEntity needs { xb_net.NetTransport, xb_plugins.HotLoader } {
     let meta = s8_extra_meta_of(srv, e.entity_id, e.kind)
     let vx0 = e.vx
     let vy0 = e.vy
@@ -1754,13 +1994,7 @@ priv fn s8_tick_fireball(mut srv: ServerState, mut e: S8ExtraEntity) -> S8ExtraE
             e.entity_id,
             e.kind,
         )
-        projectile_hit_block(
-            mut srv,
-            bpos,
-            face,
-            s8_extra_registry_name(e.kind),
-            meta.fire_ticks > 0i32,
-        )
+        s8_projectile_hit_block(mut srv, e, bpos, face, meta.fire_ticks > 0i32)
         es_big_dripleaf_projectile_tilt(mut srv, bpos)
         e.x = hx
         e.y = hy
@@ -1786,13 +2020,14 @@ priv fn s8_tick_fireball(mut srv: ServerState, mut e: S8ExtraEntity) -> S8ExtraE
             let fireball_drop_all = !srv.stage7.gamerules.mob_explosion_drop_decay
             let blast = Blast.normal(e.dim, e.x, e.y, e.z, power.to_f32())
             blast.source = e.entity_id
-            blast.attacker = owner_eid
+            blast.attacker = if owner_eid > 0i32 { owner_eid } else { -1i32 }
             blast.causes_fire = griefing
             blast.breaks_blocks = griefing
             blast.drop_all = fireball_drop_all
+            blast.direct_kind = "fireball"
             let _ = explode(mut srv, blast)
         } else if fire_at is .Some(fp) {
-            s8_place_fireball_fire(mut srv, e.dim, fp)
+            s8_place_fireball_fire(mut srv, e.dim, fp, owner_eid)
         }
         e.alive = false
     }
@@ -1800,11 +2035,40 @@ priv fn s8_tick_fireball(mut srv: ServerState, mut e: S8ExtraEntity) -> S8ExtraE
     e
 }
 
-priv fn s8_burst_wind_charge(mut srv: ServerState, e: S8ExtraEntity) needs { xb_net.NetTransport } {
+priv fn s8_burst_wind_charge(mut srv: ServerState, e: S8ExtraEntity) needs { xb_net.NetTransport, xb_plugins.HotLoader } {
     wind_burst(mut srv, e.dim, e.x, e.y, e.z, 1.2f32, e.entity_id, 1.2200000286102295, .WindSmall)
 }
 
-priv fn s8_tick_wind_charge(mut srv: ServerState, mut e: S8ExtraEntity) -> S8ExtraEntity needs { xb_net.NetTransport } {
+priv fn s8_extra_hit_virtual_players(
+    srv: ServerState,
+    dim: u8,
+    ox: f64, oy: f64, oz: f64,
+    dx: f64, dy: f64, dz: f64,
+    owner_eid: i32,
+) -> bool {
+    let eids = srv.virtual_players.entries.keys_view()
+    for i in 0..eids.len() {
+        let .Some(vp) = srv.virtual_players.entries.get_view(eids[i]) else { continue }
+        if vp.dim != dim || vp.dead || vp.health <= 0.0f32 || vp.entity_id == owner_eid {
+            continue
+        }
+        let height = if vp.crouching { 1.5 } else { DEFAULT_PLAYER_HEIGHT }
+        let pbox = xb_math.Aabb.new(
+            vp.x - DEFAULT_PLAYER_HALF_WIDTH,
+            vp.y,
+            vp.z - DEFAULT_PLAYER_HALF_WIDTH,
+            vp.x + DEFAULT_PLAYER_HALF_WIDTH,
+            vp.y + height,
+            vp.z + DEFAULT_PLAYER_HALF_WIDTH,
+        )
+        if s8_segment_hits_box(ox, oy, oz, dx, dy, dz, pbox) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn s8_tick_wind_charge(mut srv: ServerState, mut e: S8ExtraEntity) -> S8ExtraEntity needs { xb_net.NetTransport, xb_plugins.HotLoader } {
     let m0 = s8_extra_meta_of(srv, e.entity_id, e.kind)
     let m = m0
     if m.fire_ticks > 0i32 {
@@ -1849,13 +2113,7 @@ priv fn s8_tick_wind_charge(mut srv: ServerState, mut e: S8ExtraEntity) -> S8Ext
             e.entity_id,
             e.kind,
         )
-        projectile_hit_block(
-            mut srv,
-            bpos,
-            face,
-            s8_extra_registry_name(e.kind),
-            m.fire_ticks > 0i32,
-        )
+        s8_projectile_hit_block(mut srv, e, bpos, face, m.fire_ticks > 0i32)
         es_big_dripleaf_projectile_tilt(mut srv, bpos)
         e.x = hx + face.step_x().to_f64() * 0.25
         e.y = hy + face.step_y().to_f64() * 0.25
@@ -1867,6 +2125,12 @@ priv fn s8_tick_wind_charge(mut srv: ServerState, mut e: S8ExtraEntity) -> S8Ext
     }
     let owner_eid = s8_extra_owner_eid(srv, e.entity_id, e.kind)
     if s8_extra_hit_players(mut srv, e.x, e.y, e.z, mvx, mvy, mvz, 0.0f32, .Generic, owner_eid) {
+        e.alive = false
+        s8_burst_wind_charge(mut srv, e)
+        s8_extra_meta_put(mut srv, e.entity_id, m)
+        return e
+    }
+    if s8_extra_hit_virtual_players(srv, e.dim, e.x, e.y, e.z, mvx, mvy, mvz, owner_eid) {
         e.alive = false
         s8_burst_wind_charge(mut srv, e)
         s8_extra_meta_put(mut srv, e.entity_id, m)
@@ -1890,7 +2154,7 @@ priv fn s8_tick_wind_charge(mut srv: ServerState, mut e: S8ExtraEntity) -> S8Ext
     e
 }
 
-priv fn s8_tick_tnt(mut srv: ServerState, mut e: S8ExtraEntity) -> S8ExtraEntity needs { xb_net.NetTransport } {
+priv fn s8_tick_tnt(mut srv: ServerState, mut e: S8ExtraEntity) -> S8ExtraEntity needs { xb_net.NetTransport, xb_plugins.HotLoader } {
     let box = s8_extra_aabb(e)
     let vy = e.vy - 0.04
     let mv = s8_sweep_aabb(srv, box, e.vx, vy, e.vz)
@@ -1917,12 +2181,17 @@ priv fn s8_tick_tnt(mut srv: ServerState, mut e: S8ExtraEntity) -> S8ExtraEntity
     e.fuse -= 1
     e.age += 1u32
     if e.fuse <= 0 {
-        let tnt_drop_all = !srv.stage7.gamerules.tnt_explosion_drop_decay
-        let blast = Blast.normal(e.dim, e.x, e.y + 0.0625, e.z, 4.0f32)
-        blast.source = e.entity_id
-        blast.attacker = s8_extra_owner_eid(srv, e.entity_id, e.kind)
-        blast.drop_all = tnt_drop_all
-        let _ = explode(mut srv, blast)
+        let (swapped, prev, phys) = s8_veh_dim_enter(mut srv, e.dim)
+        if effective_world_tnt_explodes(srv) {
+            let tnt_drop_all = !srv.stage7.gamerules.tnt_explosion_drop_decay
+            let blast = Blast.normal(e.dim, e.x, e.y + 0.98 * 0.0625, e.z, 4.0f32)
+            blast.source = e.entity_id
+            blast.attacker = s8_extra_meta_owner_eid(srv, e.entity_id)
+            blast.drop_all = tnt_drop_all
+            blast.direct_kind = "tnt"
+            let _ = explode(mut srv, blast)
+        }
+        s8_veh_dim_leave(mut srv, swapped, prev, phys)
         e.alive = false
     } else {
         let push = s8_current_at(srv, e.dim, e.x, e.y, e.z, 0.49, 0.98, e.vx, e.vz)
@@ -1969,7 +2238,7 @@ priv fn s8_extra_send_slime_meta(mut srv: ServerState, e: S8ExtraEntity) needs {
 }
 
 priv fn s8_extra_slime_drop(mut srv: ServerState, e: S8ExtraEntity) needs { xb_net.NetTransport } {
-    if e.kind != S8_EXTRA_SLIME && e.kind != S8_EXTRA_MAGMA_CUBE {
+    if !srv.stage7.gamerules.do_mob_loot || (e.kind != S8_EXTRA_SLIME && e.kind != S8_EXTRA_MAGMA_CUBE) {
         return
     }
     if e.size > 1 {
@@ -2031,9 +2300,7 @@ pub fn s8_damage_extra_entity(
     let _ = srv.stage8.last_sent_extra_pos.remove(eid)
     let _ = srv.stage8.extra_meta.remove(eid)
     let _ = srv.stage7.entity_tags.remove(eid)
-    s8_broadcast_extra_remove(mut srv, eid, e.dim, e.x, e.z)
-    s8_extra_slime_drop(mut srv, e)
-    s8_slime_split(mut srv, e)
+    tr_start_slime_death(mut srv, e)
     let _ = attacker_conn
     let _ = attacker_eid
     true
@@ -2086,7 +2353,6 @@ pub fn s8_extra_melee_attack(mut srv: ServerState, attacker_conn_raw: u64, targe
     }
     let dmg = base_pre_scale * (0.2f32 + scale * scale * 0.8f32) + sharp_bonus
     let att_eid = att_s.entity_id
-    combat_send_enter_if_started(mut srv, att_s.conn_id, att_s)
     att_s.ticks_since_attack = 0u32
     srv.sessions.insert(attacker_conn_raw, move att_s)
     let _ = s8_damage_extra_entity(mut srv, target_eid, dmg, .PlayerAttack, attacker_conn_raw, att_eid)
@@ -2100,6 +2366,7 @@ priv fn s8_tick_slime(mut srv: ServerState, mut e: S8ExtraEntity) -> S8ExtraEnti
         e.age += 1u32
         return e
     }
+    let started_grounded = e.on_ground
     // LivingEntity.travelInAir with zero input (NoAI slime): zero tiny velocities,
     // move first, then apply gravity and drag; bounciness comes from the block below.
     let vx = e.vx
@@ -2166,7 +2433,7 @@ priv fn s8_tick_slime(mut srv: ServerState, mut e: S8ExtraEntity) -> S8ExtraEnti
         after_y = (ry - 0.08) * 0.9800000190734863
         after_z = rz * fr
     }
-    let slime_landed = y_coll && pre_y < 0.0
+    let slime_landed = y_coll && pre_y < 0.0 && !started_grounded
     e.vx = after_x
     e.vy = after_y
     e.vz = after_z
@@ -2176,7 +2443,7 @@ priv fn s8_tick_slime(mut srv: ServerState, mut e: S8ExtraEntity) -> S8ExtraEnti
             if !s8_mob_is_silent(srv, e.entity_id.cast_unsigned()) {
                 tr_broadcast_sound(mut srv, e.entity_id, "$sname.squish", xb_proto.SOUND_SRC_HOSTILE, e.x, e.y + e.size.to_f64() * 0.5, e.z, 1.6f32, 0.9f32)
             }
-        } else if (e.age % 10u32) == 0u32 && e.vy.abs() < 0.01 {
+        } else if (e.age % 10u32) == 0u32 {
             let jump = 0.42f64 + e.size.to_f64() * 0.1f64
             e.vy = jump
             let yaw_s = xb_math.sin_f32(e.yaw * xb_math.DEG_TO_RAD).to_f64()
@@ -2184,7 +2451,6 @@ priv fn s8_tick_slime(mut srv: ServerState, mut e: S8ExtraEntity) -> S8ExtraEnti
             e.vx = -yaw_s * 0.35
             e.vz = yaw_c * 0.35
             if !s8_mob_is_silent(srv, e.entity_id.cast_unsigned()) {
-                tr_broadcast_sound(mut srv, e.entity_id, "$sname.squish", xb_proto.SOUND_SRC_HOSTILE, e.x, e.y + e.size.to_f64() * 0.5, e.z, 1.6f32, 1.0f32)
                 tr_broadcast_sound(mut srv, e.entity_id, "$sname.jump", xb_proto.SOUND_SRC_HOSTILE, e.x, e.y + e.size.to_f64() * 0.5, e.z, 1.6f32, 0.9f32)
             }
         }
@@ -2271,7 +2537,7 @@ priv fn s8_tick_armor_stand(mut srv: ServerState, mut e: S8ExtraEntity) -> S8Ext
     e
 }
 
-priv fn s8_tick_extras(mut srv: ServerState) needs { std.sys.Fs, xb_net.NetTransport } {
+priv fn s8_tick_extras(mut srv: ServerState) needs { std.sys.Fs, xb_net.NetTransport, xb_plugins.HotLoader } {
     if srv.stage8.extras.is_empty() {
         return
     }
@@ -2289,11 +2555,16 @@ priv fn s8_tick_extras(mut srv: ServerState) needs { std.sys.Fs, xb_net.NetTrans
             }
         }
         srv.stage8.phys_dim = e0.dim
+        let remove_cause = ""
         let e = if srv.stage8.rider_vehicle.contains(e0.entity_id) {
             e0
         } else {
             match e0.kind {
-                S8_EXTRA_ARROW | S8_EXTRA_TRIDENT => s8_tick_arrow_like(mut srv, mut e0),
+                S8_EXTRA_ARROW | S8_EXTRA_TRIDENT => {
+                    let (e_next, rc) = s8_tick_arrow_like(mut srv, mut e0)
+                    remove_cause = rc
+                    e_next
+                },
                 S8_EXTRA_ENDER_PEARL | S8_EXTRA_SNOWBALL | S8_EXTRA_EGG
                     | S8_EXTRA_XP_BOTTLE | S8_EXTRA_LINGERING_POTION
                     | S8_EXTRA_SPLASH_POTION => s8_tick_throwable_like(mut srv, mut e0),
@@ -2331,12 +2602,28 @@ priv fn s8_tick_extras(mut srv: ServerState) needs { std.sys.Fs, xb_net.NetTrans
                 if e0.kind == S8_EXTRA_ARROW {
                     tr_broadcast_sound(mut srv, e.entity_id, "minecraft:entity.arrow.hit", xb_proto.SOUND_SRC_NEUTRAL, e.x, e.y, e.z, 1.0f32, 1.0f32)
                 } else if e0.kind == S8_EXTRA_TRIDENT {
-                    tr_broadcast_sound(mut srv, e.entity_id, "minecraft:item.trident.hit_ground", xb_proto.SOUND_SRC_NEUTRAL, e.x, e.y, e.z, 1.0f32, 1.0f32)
+                    tr_broadcast_sound(mut srv, e.entity_id, "minecraft:item.trident.hit", xb_proto.SOUND_SRC_NEUTRAL, e.x, e.y, e.z, 1.0f32, 1.0f32)
                 }
             }
-            if (e0.kind == S8_EXTRA_SLIME || e0.kind == S8_EXTRA_MAGMA_CUBE) && !s8_mob_is_silent(srv, e.entity_id.cast_unsigned()) {
-                let sd = if e0.kind == S8_EXTRA_SLIME { "minecraft:entity.slime.death" } else { "minecraft:entity.magma_cube.death" }
-                tr_broadcast_sound(mut srv, e.entity_id, sd, xb_proto.SOUND_SRC_HOSTILE, e.x, e.y + e.size.to_f64() * 0.5, e.z, 1.6f32, 1.0f32)
+            if tr_mob_dying(srv, e.entity_id.cast_unsigned()) { continue }
+            if !remove_cause.is_empty() {
+                let r_ueid = if e.entity_id >= 0 { e.entity_id.cast_unsigned() } else { 0u32 }
+                let r_tags = if srv.hot_plugins.observing_commits || srv.hot_plugins.observing_damage {
+                    snapshot_entity_tags_csv(srv, r_ueid)
+                } else {
+                    ""
+                }
+                queue_plugin_entity_removed(
+                    mut srv,
+                    e.dim,
+                    r_ueid,
+                    s8_extra_registry_name(e0.kind),
+                    e.x,
+                    e.y,
+                    e.z,
+                    remove_cause,
+                    r_tags,
+                )
             }
             let _ = srv.stage8.last_sent_extra_pos.remove(e.entity_id)
             let _ = srv.stage8.extra_meta.remove(e.entity_id)
@@ -2347,6 +2634,11 @@ priv fn s8_tick_extras(mut srv: ServerState) needs { std.sys.Fs, xb_net.NetTrans
             let _ = srv.stage8.sent_extra_add.insert(e.entity_id)
             s8_broadcast_extra_add(mut srv, e)
             srv.stage8.last_sent_extra_pos.insert(e.entity_id, (e.x, e.y, e.z))
+            if (e.kind == S8_EXTRA_ARROW || e.kind == S8_EXTRA_TRIDENT)
+                && s8_extra_meta_of(srv, e.entity_id, e.kind).fire_ticks > 0i32
+            {
+                pe_send_on_fire_flag(mut srv, e.entity_id, true)
+            }
             if decor_is_kind(e.kind) {
                 decor_on_extra_announced(mut srv, e.entity_id)
             }
@@ -2448,7 +2740,7 @@ priv fn s8_slime_split(mut srv: ServerState, e: S8ExtraEntity) needs { xb_net.Ne
             age: 0u32,
             fuse: 0,
             size: half,
-            no_ai: false,
+            no_ai: e.no_ai,
             in_ground: false,
             alive: true,
         }
@@ -2459,6 +2751,7 @@ priv fn s8_slime_split(mut srv: ServerState, e: S8ExtraEntity) needs { xb_net.Ne
         cm.hp = (half * half).to_f32()
         s8_extra_meta_put(mut srv, ceid, cm)
         srv.stage8.extras.push(child)
+        let _ = srv.stage8.sent_extra_add.insert(ceid)
         s8_broadcast_extra_add(mut srv, child)
     }
 }
@@ -2470,12 +2763,29 @@ pub fn s8_kill_extra_by_eid(mut srv: ServerState, eid: i32) -> bool needs { xb_n
         if srv.stage8.extras[i].entity_id == eid && srv.stage8.extras[i].alive {
             let e = srv.stage8.extras[i]
             srv.stage8.extras[i].alive = false
-            s8_extra_slime_drop(mut srv, e)
-            s8_slime_split(mut srv, e)
+            let splitting = e.kind == S8_EXTRA_SLIME || e.kind == S8_EXTRA_MAGMA_CUBE
+            if splitting { tr_start_slime_death(mut srv, e) }
+            let r_ueid = if eid >= 0 { eid.cast_unsigned() } else { 0u32 }
+            let r_tags = if srv.hot_plugins.observing_commits || srv.hot_plugins.observing_damage {
+                snapshot_entity_tags_csv(srv, r_ueid)
+            } else {
+                ""
+            }
+            queue_plugin_entity_removed(
+                mut srv,
+                e.dim,
+                r_ueid,
+                s8_extra_registry_name(e.kind),
+                e.x,
+                e.y,
+                e.z,
+                "killed",
+                r_tags,
+            )
             let _ = srv.stage8.last_sent_extra_pos.remove(eid)
             let _ = srv.stage8.extra_meta.remove(eid)
             let _ = srv.stage7.entity_tags.remove(eid)
-            if !srv.play_conns.is_empty() {
+            if !splitting && !srv.play_conns.is_empty() {
                 tr_remove_entity(mut srv, eid)
             }
             return true

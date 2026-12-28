@@ -499,6 +499,17 @@ pub fn player_state(ctx: xb_api.HotPluginContext, actor_id: u64) -> str {
     ctx.kv.lookup(player_kv_key(pid_key, "state")) ?? ""
 }
 
+pub fn record_rejected(
+    mut ctx: xb_api.HotPluginContext,
+    actor_id: u64,
+    actor_name: str,
+) {
+    let pid_key = player_id_key(actor_id)
+    ensure_player_listed(mut ctx, pid_key)
+    ctx.kv.insert(player_kv_key(pid_key, "name"), xb_api.own_str(actor_name))
+    ctx.kv.insert(player_kv_key(pid_key, "state"), xb_api.own_str("rejected"))
+}
+
 pub fn record_handshake(
     mut ctx: xb_api.HotPluginContext,
     actor_id: u64,
@@ -550,6 +561,7 @@ pub fn remove_player(mut ctx: xb_api.HotPluginContext, actor_id: u64) {
     let _ = ctx.kv.remove(player_kv_key(pid_key, "version"))
     let _ = ctx.kv.remove(player_kv_key(pid_key, "platform"))
     let _ = ctx.kv.remove(player_kv_key(pid_key, "state"))
+    let _ = ctx.kv.remove(player_kv_key(pid_key, "world"))
     let _ = ctx.lists.remove(player_mods_key(pid_key))
 }
 
@@ -641,6 +653,9 @@ pub fn set_miss_penalty(mut ctx: xb_api.HotPluginContext, enabled: bool) {
 }
 
 pub fn get_configured_activity(ctx: xb_api.HotPluginContext) -> Option<DiscordActivity> {
+    if ctx.kv.lookup(KEY_ACTIVITY_ENABLED) is .Some(flag) && flag == "false" {
+        return .None
+    }
     let image = ctx.kv.lookup(KEY_ACTIVITY_IMAGE)
     let image_text = ctx.kv.lookup(KEY_ACTIVITY_IMAGE_TEXT)
     let state = ctx.kv.lookup(KEY_ACTIVITY_STATE)
@@ -660,11 +675,49 @@ pub fn get_configured_activity(ctx: xb_api.HotPluginContext) -> Option<DiscordAc
     })
 }
 
+/// Resolves a player's current canonical dimension key from `ctx.world_name`,
+/// falling back to live `ctx.observations.players` snapshots and cached
+/// `feather:p:<id>:world`.
+pub fn resolve_player_world(ctx: xb_api.HotPluginContext, target: u64) -> str {
+    let from_ctx = canonical_dimension_key(ctx.world_name)
+    if !from_ctx.is_empty() {
+        return xb_api.own_str(from_ctx)
+    }
+    for i in 0u64..ctx.observations.players.len() {
+        let p = ctx.observations.players[i]
+        if p.id == target && p.available {
+            let from_obs = canonical_dimension_key(p.world)
+            if !from_obs.is_empty() {
+                return xb_api.own_str(from_obs)
+            }
+        }
+    }
+    let pid_key = player_id_key(target)
+    let cached = ctx.kv.lookup(player_kv_key(pid_key, "world")) ?? ""
+    let from_kv = canonical_dimension_key(cached)
+    if from_kv.is_empty() {
+        ""
+    } else {
+        xb_api.own_str(from_kv)
+    }
+}
+
 /// Sends initial or refreshed Feather Server API v6 sync packets to `target`.
 pub fn push_client_sync(mut ctx: xb_api.HotPluginContext, target: u64, send_hello: bool) {
     if send_hello {
         let hello = encode_server_hello()
         let _ = emit_packet(mut ctx, target, hello.view_of())
+    }
+    if get_configured_activity(ctx) is .Some(activity) {
+        let pkt = encode_discord_activity(activity)
+        let _ = emit_packet(mut ctx, target, pkt.view_of())
+    }
+    let world = resolve_player_world(ctx, target)
+    if !world.is_empty() {
+        let pid_key = player_id_key(target)
+        ctx.kv.insert(player_kv_key(pid_key, "world"), xb_api.own_str(world))
+        let wpkt = encode_world_change(world)
+        let _ = emit_packet(mut ctx, target, wpkt.view_of())
     }
     let blocked = get_mod_list(ctx, KEY_BLOCKED_MODS)
     if !blocked.is_empty() {
@@ -678,10 +731,6 @@ pub fn push_client_sync(mut ctx: xb_api.HotPluginContext, target: u64, send_hell
     }
     if get_miss_penalty(ctx) is .Some(enabled) {
         let pkt = encode_set_miss_penalty(enabled)
-        let _ = emit_packet(mut ctx, target, pkt.view_of())
-    }
-    if get_configured_activity(ctx) is .Some(activity) {
-        let pkt = encode_discord_activity(activity)
         let _ = emit_packet(mut ctx, target, pkt.view_of())
     }
 }

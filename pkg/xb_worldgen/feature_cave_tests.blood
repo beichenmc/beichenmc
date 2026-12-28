@@ -1,0 +1,206 @@
+/// Unit tests for exact Vanilla MC 26.4.1 dripstone / speleothem semantics:
+/// `Column.scan`, state-ID encoding, `dripstone_replaceable_blocks`, cluster
+/// layer thickness & probability, and large dual-direction speleothem geometry.
+namespace xb_worldgen
+
+priv fn fct_make_stone_region() -> Region3x3 {
+    let resolver = BlockStateResolver.from_fallback(move WorldgenBlocks.default_fallback())
+    let r = Region3x3.empty(0, 0, .Overworld, BIOME_DRIPSTONE_CAVES, move resolver)
+    for ci in 0..r.chunks.len() {
+        for si in 0..r.chunks[ci].sections.len() {
+            let base_y = r.min_y + (si * 16).to_i32()
+            for ly in 0..16 {
+                let wy = base_y + ly.to_i32()
+                let st = if wy == r.min_y {
+                    r.resolver.blocks.bedrock
+                } else if wy <= 80 {
+                    r.resolver.blocks.stone
+                } else {
+                    r.resolver.blocks.air
+                }
+                if st == r.resolver.blocks.air { continue }
+                for lz in 0..16 {
+                    for lx in 0..16 {
+                        let _ = r.chunks[ci].sections[si].set_block(lx, ly, lz, st)
+                    }
+                }
+            }
+        }
+        r.chunks[ci].recompute_heightmaps()
+    }
+    r
+}
+
+priv fn fct_carve_box(mut r: Region3x3, x0: i32, y0: i32, z0: i32, x1: i32, y1: i32, z1: i32) {
+    loop (wy: i32 = y0) {
+        if wy > y1 { break }
+        loop (wz: i32 = z0) {
+            if wz > z1 { break }
+            loop (wx: i32 = x0) {
+                if wx > x1 { break }
+                let _ = r.set_block(wx, wy, wz, r.resolver.blocks.air)
+                continue(wx + 1)
+            }
+            continue(wz + 1)
+        }
+        continue(wy + 1)
+    }
+}
+
+priv fn fct_make_mc264_stripped_region() -> Region3x3 {
+    let blocks = WorldgenBlocks.default_fallback()
+    blocks.stone = 1u32
+    blocks.water = 89u32
+    blocks.lava = 105u32
+    blocks.deepslate = 35891u32
+    let res = BlockStateResolver.from_fallback(move blocks)
+    res.dripstone_block = 35642u32
+    res.pointed_dripstone = 35688u32
+    res.granite = 2u32
+    res.diorite = 4u32
+    res.andesite = 6u32
+    res.tuff = 27650u32
+    res.calcite = 31358u32
+    Region3x3.empty(0, 0, .Overworld, BIOME_DRIPSTONE_CAVES, move res)
+}
+
+test "speleothem pointed state ids match mc264 layout" {
+    let r = fct_make_mc264_stripped_region()
+    let pd = r.resolver.pointed_dripstone
+    assert(ds_pointed_state(r, pd, true, 0u32, true, false) == 35683u32)
+    assert(ds_pointed_state(r, pd, true, 0u32, false, false) == 35684u32)
+    assert(ds_pointed_state(r, pd, false, 0u32, true, false) == 35685u32)
+    assert(ds_pointed_state(r, pd, false, 0u32, false, false) == 35686u32)
+    assert(ds_pointed_state(r, pd, true, 1u32, false, false) == 35688u32)
+    assert(ds_pointed_state(r, pd, false, 1u32, true, false) == 35689u32)
+    assert(ds_pointed_state(r, pd, false, 1u32, false, false) == 35690u32)
+    assert(ds_pointed_state(r, pd, false, 2u32, false, false) == 35694u32)
+    assert(ds_pointed_state(r, pd, false, 3u32, false, false) == 35698u32)
+    assert(ds_pointed_state(r, pd, false, 4u32, false, false) == 35702u32)
+    assert(ds_is_water_fluid(r, 35689u32))
+    assert(!ds_is_water_fluid(r, 35690u32))
+    assert(ds_is_water_block(r, 89u32))
+    assert(ds_is_water_block(r, 104u32))
+    assert(!ds_is_water_block(r, 105u32))
+    assert(ds_is_base_stone_overworld(r, 35890u32))
+    assert(!ds_is_base_stone_overworld(r, 31358u32))
+}
+
+test "dripstone cluster replaces multi layer base and skips calcite and bedrock" {
+    let r = fct_make_stone_region()
+    fct_carve_box(mut r, 0, 20, 0, 15, 29, 15)
+    // Paint ceiling above x=8,z=8 with calcite (must not be replaced).
+    let _ = r.set_block(8, 30, 8, r.resolver.calcite)
+    let int_a = IntProviderArena.new()
+    let cfg = SpeleothemConfigDef {
+        base_block: r.resolver.dripstone_block,
+        pointed_block: r.resolver.pointed_dripstone,
+        radius_ip: int_a.push_uniform(2, 6),
+        height_ip: int_a.push_uniform(3, 6),
+        floor_to_ceiling_search_range: 12,
+    }
+    let rng = xb_rng.WorldgenRandom.new(xb_rng.RandomSource.xoroshiro(20260930))
+    assert(place_speleothem_cluster_feature(mut r, xb_math.BlockPos.new(8, 25, 8), cfg, int_a, mut rng))
+    assert(r.get_block(8, 30, 8) == r.resolver.calcite)
+
+    let deep_base: u64 = 0u64
+    let pointed: u64 = 0u64
+    loop (wz: i32 = 0) {
+        if wz > 15 { break }
+        loop (wx: i32 = 0) {
+            if wx > 15 { break }
+            if r.get_block(wx, 31, wz) == r.resolver.dripstone_block || r.get_block(wx, 18, wz) == r.resolver.dripstone_block {
+                deep_base += 1u64
+            }
+            loop (wy: i32 = 20) {
+                if wy > 29 { break }
+                if r.get_block(wx, wy, wz) == r.resolver.pointed_dripstone {
+                    pointed += 1u64
+                }
+                continue(wy + 1)
+            }
+            continue(wx + 1)
+        }
+        continue(wz + 1)
+    }
+    assert(deep_base > 0u64)
+    assert(pointed > 0u64)
+}
+
+test "large speleothem rejects short cave and calcite host and grows both directions" {
+    let r = fct_make_stone_region()
+    // Short cave (height 3 < 4) must fail.
+    fct_carve_box(mut r, 2, 10, 2, 14, 12, 14)
+    let int_a = IntProviderArena.new()
+    let raw_rad = int_a.push_uniform(3, 19)
+    let clamped_rad = int_a.push_node(.Clamped(raw_rad, 3, 16))
+    let cfg = SpeleothemConfigDef {
+        base_block: r.resolver.dripstone_block,
+        pointed_block: r.resolver.pointed_dripstone,
+        radius_ip: clamped_rad,
+        height_ip: int_a.push_const(1),
+        floor_to_ceiling_search_range: 30,
+    }
+    let rng = xb_rng.WorldgenRandom.new(xb_rng.RandomSource.xoroshiro(42))
+    assert(!place_large_speleothem_feature(mut r, xb_math.BlockPos.new(8, 11, 8), cfg, int_a, mut rng))
+
+    // Tall cave with calcite ceiling/floor directly at origin must fail Column.scan.
+    fct_carve_box(mut r, 0, 20, 0, 15, 55, 15)
+    let _ = r.set_block(8, 56, 8, r.resolver.calcite)
+    let _ = r.set_block(8, 19, 8, r.resolver.calcite)
+    assert(!place_large_speleothem_feature(mut r, xb_math.BlockPos.new(8, 36, 8), cfg, int_a, mut rng))
+
+    // Restore stone hosts and expect both stalactite and stalagmite dripstone blocks.
+    let _ = r.set_block(8, 56, 8, r.resolver.blocks.stone)
+    let _ = r.set_block(8, 19, 8, r.resolver.blocks.stone)
+    assert(place_large_speleothem_feature(mut r, xb_math.BlockPos.new(8, 36, 8), cfg, int_a, mut rng))
+    assert(ds_get_speleothem_height(0.5, 6.0, 1.2, 0.5) > ds_get_speleothem_height(3.0, 6.0, 1.2, 0.5))
+    let top_drip: u64 = 0u64
+    let bot_drip: u64 = 0u64
+    loop (wz: i32 = 0) {
+        if wz > 15 { break }
+        loop (wx: i32 = 0) {
+            if wx > 15 { break }
+            loop (wy: i32 = 40) {
+                if wy > 55 { break }
+                if r.get_block(wx, wy, wz) == r.resolver.dripstone_block {
+                    top_drip += 1u64
+                }
+                continue(wy + 1)
+            }
+            loop (wy: i32 = 20) {
+                if wy > 35 { break }
+                if r.get_block(wx, wy, wz) == r.resolver.dripstone_block {
+                    bot_drip += 1u64
+                }
+                continue(wy + 1)
+            }
+            continue(wx + 1)
+        }
+        continue(wz + 1)
+    }
+    assert(top_drip > 0u64)
+    assert(bot_drip > 0u64)
+}
+
+test "speleothem clamped radius intersects inner source bounds" {
+    let int_a = IntProviderArena.new()
+    let inner = int_a.push_uniform(3, 5)
+    let clamped = int_a.push_node(.Clamped(inner, 1, 16))
+    let (lo, hi) = ds_int_provider_bounds_depth(int_a, clamped, 0)
+    assert(lo == 3 && hi == 5)
+    let tight = int_a.push_node(.Clamped(inner, 4, 16))
+    let (tlo, thi) = ds_int_provider_bounds_depth(int_a, tight, 0)
+    assert(tlo == 4 && thi == 5)
+}
+
+test "underwater magma returns true when valid position already holds magma" {
+    let r = fct_make_stone_region()
+    let magma = r.resolver.magma_block
+    let _ = r.set_block(8, 31, 8, r.resolver.blocks.water)
+    let _ = r.set_block(8, 30, 8, magma)
+    let rng = xb_rng.WorldgenRandom.new(xb_rng.RandomSource.xoroshiro(7))
+    assert(place_underwater_magma_feature(mut r, xb_math.BlockPos.new(8, 31, 8), 5, 0, 1.0f32, mut rng))
+    assert(rng.count == 1)
+    assert(r.get_block(8, 30, 8) == magma)
+}

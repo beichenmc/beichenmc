@@ -1,0 +1,153 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+fail() {
+    printf 'beichenmc-geyser: %s\n' "$1" >&2
+    exit 2
+}
+
+usage='Usage: ./beichenmc-geyser --work-dir DIR [--java /path/to/java]'
+work_dir=
+java=
+while (($#)); do
+    case $1 in
+        -h|--help)
+            printf '%s\n' "$usage" \
+                'Run optional Geyser Standalone with Java 21+ (default: java on PATH).' \
+                'Supply regular, non-symlink Geyser-Standalone.jar (PK0304 magic) and config.yml (nonempty YAML mapping) in DIR.' \
+                'Requires Python 3 with PyYAML at /usr/bin/python3 or /usr/local/bin/python3 (isolated mode; PATH is not searched for python3).' \
+                'Nothing is downloaded.'
+            exit 0 ;;
+        --work-dir|--java)
+            [[ -n ${2-} && $2 != -* ]] || fail "$usage"
+            if [[ $1 == --work-dir ]]; then
+                [[ -z $work_dir ]] || fail 'duplicate --work-dir'
+                work_dir=$2
+            else
+                [[ -z $java ]] || fail 'duplicate --java'
+                java=$2
+            fi
+            shift 2 ;;
+        *) fail "$usage" ;;
+    esac
+done
+[[ -n $work_dir ]] || fail "$usage"
+
+# Resolve Java before changing directory, including relative PATH entries.
+java=$(type -P -- "${java:-java}") || fail 'Java not found; supply --java /path/to/java'
+[[ $java == /* ]] || java=$PWD/$java
+[[ -f $java && -x $java ]] || fail 'Java is not executable'
+
+unset CDPATH
+check_work_dir=$work_dir
+while [[ $check_work_dir != / && $check_work_dir == */ ]]; do
+    check_work_dir=${check_work_dir%/}
+done
+[[ ! -L $check_work_dir && -d $check_work_dir ]] || fail 'cannot enter --work-dir'
+cd -P -- "$work_dir" || fail 'cannot enter --work-dir'
+for file in Geyser-Standalone.jar config.yml; do
+    [[ ! -L $file ]] || fail "$file must not be a symlink"
+    [[ -f $file && -r $file && -s $file ]] || fail "supply a readable, nonempty $file in --work-dir"
+done
+
+python=
+for candidate in /usr/bin/python3 /usr/local/bin/python3; do
+    if [[ -f $candidate && -x $candidate ]]; then
+        python=$candidate
+        break
+    fi
+done
+[[ -n $python ]] || fail 'Python 3 with PyYAML is required at /usr/bin/python3 or /usr/local/bin/python3 to validate inputs'
+
+read -r -d '' validator <<'PY' || true
+import os, stat, sys
+
+try:
+    import yaml
+except Exception:
+    sys.stderr.write("PyYAML is required to validate config.yml\n")
+    sys.exit(2)
+
+REPARSE_POINT = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+
+def open_regular(name):
+    try:
+        st_l = os.lstat(name)
+    except OSError:
+        return None
+    if stat.S_ISLNK(st_l.st_mode):
+        return None
+    if getattr(st_l, "st_file_attributes", 0) & REPARSE_POINT:
+        return None
+    if not stat.S_ISREG(st_l.st_mode) or st_l.st_size <= 0:
+        return None
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(name, flags)
+    except OSError:
+        return None
+    try:
+        st_f = os.fstat(fd)
+        if not stat.S_ISREG(st_f.st_mode) or st_f.st_size <= 0:
+            os.close(fd)
+            return None
+        if st_f.st_dev != st_l.st_dev or st_f.st_ino != st_l.st_ino:
+            os.close(fd)
+            return None
+        return fd
+    except Exception:
+        os.close(fd)
+        return None
+
+jar_fd = open_regular(sys.argv[1])
+if jar_fd is None:
+    sys.stderr.write("Geyser-Standalone.jar must be a readable, nonempty regular file\n")
+    sys.exit(2)
+try:
+    magic = os.read(jar_fd, 4)
+finally:
+    os.close(jar_fd)
+if magic != b"PK\x03\x04":
+    sys.stderr.write("Geyser-Standalone.jar is not a valid JAR (missing PK0304 magic)\n")
+    sys.exit(2)
+
+cfg_fd = open_regular(sys.argv[2])
+if cfg_fd is None:
+    sys.stderr.write("config.yml must be a readable, nonempty regular file\n")
+    sys.exit(2)
+try:
+    chunks = []
+    while True:
+        chunk = os.read(cfg_fd, 65536)
+        if not chunk:
+            break
+        chunks.append(chunk)
+    raw = b"".join(chunks)
+finally:
+    os.close(cfg_fd)
+
+try:
+    text = raw.decode("utf-8")
+except UnicodeDecodeError:
+    sys.stderr.write("config.yml must be valid UTF-8 YAML\n")
+    sys.exit(2)
+
+try:
+    doc = yaml.safe_load(text)
+except Exception:
+    sys.stderr.write("config.yml is not valid YAML\n")
+    sys.exit(2)
+
+if not isinstance(doc, dict) or len(doc) == 0:
+    sys.stderr.write("config.yml must parse to a nonempty YAML mapping\n")
+    sys.exit(2)
+PY
+
+val_err=
+if ! val_err=$("$python" -I -c "$validator" Geyser-Standalone.jar config.yml 2>&1); then
+    val_err=${val_err//$'\r'/}
+    val_err=${val_err%%$'\n'*}
+    fail "${val_err:-input validation failed}"
+fi
+
+exec "$java" -jar Geyser-Standalone.jar

@@ -1,0 +1,41 @@
+namespace xb_server
+
+test "splash effects: cancel only the matching detached recipient and effect" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs, HotLoader.DamageRules, xb_net.NetTransport.Loopback(hub_lay) } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        let (loaded, _) = handle_rcon_command(mut srv, "xload rules sim://rules.so")
+        assert loaded.contains("Loaded")
+        let alice = join_offline_player(mut srv, hub, "Alice")
+        let bob = join_offline_player(mut srv, hub, "Bob")
+        let potion = xb_menu.ItemStack.new(1u32, 1u8, 1u8)
+        let contents = xb_nbt.NbtCompound.new()
+        let effects = xb_nbt.NbtList.new()
+        for name in ["minecraft:weakness", "minecraft:speed"] {
+            let effect = xb_nbt.NbtCompound.new()
+            effect.put_str("id", name.clone())
+            effect.put_int("amplifier", 1)
+            effect.put_int("duration", 200)
+            effects.push(.Compound(move effect))
+        }
+        contents.insert("custom_effects", .List(move effects))
+        potion.components.put_compound("minecraft:potion_contents", move contents)
+        for conn in [alice, bob] {
+            let _ = drain_s2c(hub, conn)
+            if srv.sessions.remove(conn.raw) is .Some(s) {
+                apply_potion_contents_to_session(mut srv, mut s, potion, 0.5f32, true)
+                assert xb_player.has(s.vitals.effects, .Weakness) == (conn.raw == alice.raw)
+                assert xb_player.get_effect(s.vitals.effects, .Speed) is .Some(speed) && speed.duration_ticks == 100
+                srv.sessions.insert(conn.raw, move s)
+            } else {
+                assert false
+            }
+            let frames = drain_s2c(hub, conn)
+            let expected = if conn.raw == alice.raw { 2u64 } else { 1u64 }
+            assert ou_count_pkt(frames.view_of(), xb_proto.PLAY_CB_UPDATE_MOB_EFFECT) == expected
+        }
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}

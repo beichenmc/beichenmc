@@ -1,0 +1,247 @@
+/// Selector authorization and vanish-aware visibility adapter matching Rust
+/// `beichen-commands` (`may_use_selectors`, `source_hides`).
+namespace xb_server
+
+/// Returns `true` when the caller may use `@` entity selectors (`@a`, `@e`,
+/// `@p`, `@r`, `@s`): console, live OP >= 2, or an explicit plugin grant for
+/// `minecraft.command.selector` (never trusting stale `Session.op_level`).
+pub fn cmd_actor_may_use_selectors(
+    mut srv: ServerState,
+    caller_conn: Option<u64>,
+) -> bool needs { xb_plugins.HotLoader } {
+    let cid = match caller_conn {
+        .None => return true,
+        .Some(c) => c,
+    }
+    if cid == 0u64 {
+        return false
+    }
+    let .Some(actor) = rt_player_actor(srv, cid, true) else {
+        return false
+    }
+    if actor.op_level >= 2u8 {
+        return true
+    }
+    match rt_plugin_node_override(mut srv, actor, "minecraft.command.selector") {
+        .Some(allowed) => allowed,
+        .None => false,
+    }
+}
+
+/// Returns `true` for `@`-prefixed selectors that require selector permission.
+pub fn cmd_selector_uses_at(sel: xb_commands.EntitySelector) -> bool {
+    match sel.kind {
+        .PlayerName | .EntityUuid => false,
+        _ => true,
+    }
+}
+
+/// Returns `true` when `target_conn` is visible to `caller_conn`.
+/// Console sees every player; players always see themselves (`cid == target_conn`)
+/// and otherwise check live vanish/spectator visibility via `tr_player_visible_to_conn`.
+pub fn cmd_selector_is_visible(
+    srv: ServerState,
+    caller_conn: Option<u64>,
+    target_conn: u64,
+) -> bool {
+    match caller_conn {
+        .None => true,
+        .Some(cid) => {
+            if cid == target_conn {
+                true
+            } else {
+                tr_player_visible_to_conn(srv, cid, target_conn)
+            }
+        },
+    }
+}
+
+/// Filters resolved player connections down to those visible to `caller_conn`,
+/// preserving order so hidden/vanished targets cannot leak existence.
+pub fn cmd_filter_visible_conns(
+    srv: ServerState,
+    caller_conn: Option<u64>,
+    conns: [u64],
+) -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity(conns.len())
+    for i in 0..conns.len() {
+        let cid = conns[i]
+        if cmd_selector_is_visible(srv, caller_conn, cid) {
+            out.push(cid)
+        }
+    }
+    out
+}
+
+priv fn cmd_build_selector_ctx(
+    srv: ServerState,
+    caller_conn: Option<u64>,
+    player_name: str,
+    px: f64,
+    py: f64,
+    pz: f64,
+    yaw: f32,
+    pitch: f32,
+) -> Option<CmdExecCtx> {
+    let _ = player_name
+    let _ = px
+    let _ = py
+    let _ = pz
+    let _ = yaw
+    let _ = pitch
+    match caller_conn {
+        .None => {
+            let c = make_rcon_ctx(srv)
+            c.dim = dim_of_code(srv.active_dim)
+            .Some(move c)
+        },
+        .Some(cid) => {
+            if cid == 0u64 {
+                return .None
+            }
+            let .Some(s) = srv.sessions.get_view(cid) else {
+                return .None
+            }
+            let live_op = ac_op_level(srv, s)
+            let live_dim = stage10_player_dim(srv.stage10, cid)
+            .Some(CmdExecCtx {
+                origin_id: s.entity_id,
+                origin_name: s.name.clone(),
+                ox: s.x,
+                oy: s.y,
+                oz: s.z,
+                yaw: s.yaw,
+                pitch: s.pitch,
+                is_rcon: false,
+                op_level: live_op,
+                depth: 0u32,
+                dim: live_dim,
+            })
+        },
+    }
+}
+
+/// True when positional/distance/volume options limit the search to the source level.
+priv fn cmd_selector_world_limited(sel: xb_commands.EntitySelector) -> bool {
+    sel.distance is .Some(_) || sel.x is .Some(_) || sel.y is .Some(_)
+        || sel.z is .Some(_) || sel.dx is .Some(_) || sel.dy is .Some(_) || sel.dz is .Some(_)
+}
+
+/// A global selector may see every loaded level, never stale rows from an unloaded world.
+priv fn cmd_selector_in_scope(
+    srv: ServerState,
+    source: xb_survival.SurvivalDim,
+    global: bool,
+    candidate: xb_survival.SurvivalDim,
+) -> bool {
+    if global { exec_dim_is_loaded(srv, candidate) } else { candidate == source }
+}
+
+/// Resolves an entity selector for live mob/item/player NBT commands.
+priv fn cmd_resolve_live_selector_entities(
+    mut srv: ServerState,
+    sel: xb_commands.EntitySelector,
+    ctx: CmdExecCtx,
+) -> Vec<i32> {
+    cmd_select_entities(mut srv, sel, ctx, 0x53375F4C495645u64, false)
+}
+
+priv fn cmd_select_entities(
+    mut srv: ServerState,
+    sel: xb_commands.EntitySelector,
+    ctx: CmdExecCtx,
+    seed_tag: u64,
+    connections_only: bool,
+) -> Vec<i32> {
+    let global = !cmd_selector_world_limited(sel)
+    let (cands, uuids) = if connections_only || sel.kind is .PlayerName || sel.kind is .NearestPlayer
+        || sel.kind is .AllPlayers || sel.kind is .RandomPlayer {
+        build_selector_candidates_with_uuids(srv, ctx.dim, global)
+    } else {
+        build_all_selector_candidates_with_uuids(srv, ctx.dim, global)
+    }
+    if sel.kind is .EntityUuid {
+        for i in 0..cands.len() {
+            if uuids[i].is_empty() {
+                let eid = cands[i].entity_id
+                uuids[i] = match srv.virtual_players.entries.get_view(eid) {
+                    .Some(vp) => vp.uuid.to_dashed_str(),
+                    .None => entity_uuid(srv, eid.cast_unsigned()).to_dashed_str(),
+                }
+            }
+        }
+    }
+    let seed = s7_next_selector_seed(mut srv, seed_tag)
+    let expected_opt = sel.nbt.clone()
+    if expected_opt is .None {
+        return xb_commands.resolve_selector_with_uuids(
+            sel,
+            ctx.origin_id,
+            ctx.ox,
+            ctx.oy,
+            ctx.oz,
+            cands.view_of(),
+            uuids.view_of(),
+            seed,
+        )
+    }
+    let base = xb_commands.EntitySelector.copy_without_nbt_and_limit(sel)
+    let ids = xb_commands.resolve_selector_with_uuids(
+        base,
+        ctx.origin_id,
+        ctx.ox,
+        ctx.oy,
+        ctx.oz,
+        cands.view_of(),
+        uuids.view_of(),
+        seed,
+    )
+    let .Some(expected) = expected_opt else { return [] }
+    let filtered: Vec<i32> = []
+    for i in 0..ids.len() {
+        let comp = s7_data_entity_compound(srv, ids[i])
+        let actual = xb_nbt.NbtTag.Compound(comp)
+        if xb_nbt.compare_nbt(.Compound(xb_nbt.clone_compound(expected)), .Some(actual)) {
+            filtered.push(ids[i])
+        }
+    }
+    let lim_opt = xb_commands.EntitySelector.effective_limit(sel)
+    if lim_opt is .Some(lim) {
+        let lu = lim.to_u64()
+        if filtered.len() > lu {
+            let out: Vec<i32> = Vec.with_capacity(lu)
+            for i in 0..lu {
+                out.push(filtered[i])
+            }
+            return out
+        }
+    }
+    filtered
+}
+
+/// Resolves player selector targets using live actor identity, selector
+/// permission gating, and vanish-aware visibility filtering.
+pub fn cmd_resolve_visible_player_targets(
+    mut srv: ServerState,
+    caller_conn: Option<u64>,
+    sel: xb_commands.EntitySelector,
+    player_name: str,
+    px: f64,
+    py: f64,
+    pz: f64,
+    yaw: f32,
+    pitch: f32,
+) -> Result<Vec<u64>, str> needs { xb_plugins.HotLoader } {
+    if cmd_selector_uses_at(sel) && !cmd_actor_may_use_selectors(mut srv, caller_conn) {
+        return .Err("Selector not allowed")
+    }
+    let .Some(ctx) = cmd_build_selector_ctx(srv, caller_conn, player_name, px, py, pz, yaw, pitch) else {
+        return .Err("No player was found")
+    }
+    let raw_conns = resolve_target_conns(mut srv, sel, ctx)
+    let visible = cmd_filter_visible_conns(srv, caller_conn, raw_conns.view_of())
+    if visible.is_empty() {
+        return .Err("No player was found")
+    }
+    .Ok(move visible)
+}

@@ -1,0 +1,378 @@
+/// Focused regression tests for per-target Restart-Limbo policy parsing,
+/// disconnect classification, `beichen:restart_limbo` control messages,
+/// protocol 779 limbo entry/progress/ready/exit UI, permission gating,
+/// timeout cleanup, and ordinary failover preservation.
+namespace xb_proxy_core
+
+priv fn rl_test_drain_outbox(mut c: ClientConn) -> Vec<(i32, Vec<u8>)> {
+    let out: Vec<(i32, Vec<u8>)> = []
+    loop {
+        let frame_opt = take_frame(mut c.outbox, c.compression)
+        let .Some(payload) = frame_opt else { break }
+        let .Some((id, at)) = packet_id_of(payload.view_of()) else {
+            assert false
+            break
+        }
+        out.push((id, copy_bytes(payload[at..payload.len()])))
+    }
+    out
+}
+
+priv fn rl_test_close_state(mut state: ServerState) needs { std.sys.Poll } {
+    std.sys.Poll.close(mut state.poll) ?? ()
+}
+
+priv fn rl_test_packet_has_text(body: [u8], needle: str) -> bool {
+    let text = std.text.from_utf8_lossy(body)
+    std.text.ascii_lower_str(text).contains(std.text.ascii_lower_str(needle))
+}
+
+priv fn rl_test_make_state(cfg: Config) -> Option<ServerState> needs { std.sys.Poll } {
+    let poll = try {
+        std.sys.Poll.open()?
+    } catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    let limbo_cfg = xb_proxy_addons.LimboConfig {
+        enabled: cfg.limbo_enabled,
+        reconnect_on_backend_drop: cfg.limbo_reconnect,
+        verify_timeout_secs: cfg.limbo_verify_timeout_secs,
+        verify_cache_ttl_secs: cfg.limbo_verify_cache_ttl_secs,
+        reconnect_max_wait_secs: cfg.limbo_reconnect_max_wait_secs,
+        brand: cfg.limbo_brand.clone(),
+    }
+    let ab = xb_proxy_addons.AntiBotConfig {
+        enabled: false,
+        max_per_ip: 16,
+        max_global: 100,
+        connections_per_ip_per_minute: 60,
+        ping_before_join: false,
+        ping_ttl_secs: 60,
+        blocked_ips: [],
+    }
+    let plhide = xb_proxy_addons.PlHideConfig {
+        enabled: cfg.plhide_enabled,
+        mode: cfg.plhide_mode.clone(),
+        commands: cfg.plhide_commands.clone(),
+        bypass_permission: cfg.plhide_bypass_permission.clone(),
+    }
+    .Some(ServerState {
+        auth_next: 0u64,
+        auth_pending: Map.new(),
+        auth_registry: [],
+        listener_fd: -1,
+        poll: move poll,
+        conns: Map.new(),
+        backend_to_client: Map.new(),
+        maps: .None,
+        firewall: xb_proxy_addons.AntiBotFirewall.new(ab),
+        perms: xb_proxy_addons.PermissionStore.empty(cfg.luckperms_enabled, cfg.luckperms_default_group),
+        skins: xb_proxy_addons.SkinService.from_json(false, ""),
+        limbo: xb_proxy_addons.LimboGate.new(limbo_cfg),
+        plhide: plhide,
+        metrics: xb_proxy_addons.ProxyMetrics.new(),
+        favicon_b64: "",
+        ready: [],
+        console: ConsoleBuffer.new(),
+        console_watched: false,
+        stop: false,
+        metrics_fd: -1,
+        metrics_conns: Map.new(),
+        started_ms: 0u64,
+        seen_bus_version: 0u64,
+        pending_reloads: [],
+        reload_epoch: 0u64,
+        policy_generation: 1u64,
+        refreshed_generation: 1u64,
+        metrics_started: Map.new(),
+    })
+}
+
+priv fn rl_test_make_cfg(limbo_on: bool) -> Config {
+    let cfg = Config.defaults()
+    cfg.backends.insert("hub", "127.0.0.1:34101")
+    cfg.backends.insert("game", "127.0.0.1:34103")
+    cfg.try_order.push("hub")
+    cfg.try_order.push("game")
+    let fh: Vec<str> = []
+    fh.push("game")
+    fh.push("hub")
+    cfg.forced_hosts.insert("game.bp26.local", "game")
+    cfg.forced_host_routes.insert("game.bp26.local", move fh)
+    cfg.failover_on_unexpected_server_disconnect = true
+    cfg.limbo_enabled = limbo_on
+    cfg.limbo_reconnect = limbo_on
+    cfg.limbo_reconnect_max_wait_secs = 30u64
+    cfg.luckperms_enabled = false
+    cfg
+}
+
+test "parse_restart_policy_text parses limbo keys only and ignores credentials" {
+    let text = "forwarding-secret = \"never-read-this\"\n[auth]\nmode = \"offline\"\n[limbo]\nenabled = true\nreconnect-on-backend-drop = true\nrestart-servers = [\n  \"Game\",\n  \"arena\",\n]\nrestart-world = \"void\"\nreconnect-on-initial-offline = false\nreconnect-poll-ms = 50\nreconnect-min-wait-ms = 3000\nreconnect-ready-delay-ms = 1200\nreconnect-batch-size = 0\nreconnect-batch-interval-ms = 400\n[limbo.restart-titles]\n\"Game\" = \"&e&lMantenimiento...\"\n"
+    let p = parse_restart_policy_text(text, 7u64, "/tmp/proxy.toml")
+    assert p.loaded && p.epoch == 7u64
+    assert is_restart_server(p, "game")
+    assert is_restart_server(p, "ARENA")
+    assert !is_restart_server(p, "hub")
+    assert p.restart_world == "void"
+    assert !p.reconnect_on_initial_offline
+    assert p.reconnect_poll_ms == 100u64
+    assert p.reconnect_min_wait_ms == 3000u64
+    assert p.reconnect_ready_delay_ms == 1200u64
+    assert p.reconnect_batch_size == 1u64
+    assert p.reconnect_batch_interval_ms == 400u64
+    assert title_for_restart(p, "game", "") == "&e&lMantenimiento..."
+    assert title_for_restart(p, "game", "&cOverride") == "&cOverride"
+    assert title_for_restart(p, "uhc", "") == "&c&lReiniciando servidor UHC..."
+    assert title_for_restart(p, "main", "") == "&c&lReiniciando servidor UHC..."
+    assert title_for_restart(p, "other", "") == "&c&lReiniciando servidor..."
+}
+
+test "restart disconnect, connect error, and still-starting status classifiers match Rust" {
+    assert is_restart_disconnect_reason("multiplayer.disconnect.server_shutdown")
+    assert is_restart_disconnect_reason("Server closed")
+    assert is_restart_disconnect_reason("Server is restarting")
+    assert is_restart_disconnect_reason("Reiniciando servidor...")
+    assert is_restart_disconnect_reason("")
+    assert is_restart_disconnect_reason("disconnected")
+    assert !is_restart_disconnect_reason("You have been banned from this server.")
+    assert !is_restart_disconnect_reason("You are not whitelisted on this server!")
+    assert !is_restart_disconnect_reason("Kicked by operator token_123")
+
+    assert is_retriable_connect_error("Connection refused")
+    assert is_retriable_connect_error("backend `game` rejected login: {\"text\":\"Server is still starting!\"}")
+    assert !is_retriable_connect_error("backend `game` rejected login: {\"text\":\"You are not whitelisted!\"}")
+    assert !is_retriable_connect_error("backend `game` has online-mode=true")
+    assert !is_retriable_connect_error("unknown server `missing`")
+
+    assert status_json_is_still_starting("{\"description\":{\"text\":\"Server is still starting!\"}}")
+    assert status_json_is_still_starting("{\"description\":{\"text\":\"\",\"extra\":[{\"text\":\"Reiniciando\"}]}}")
+    assert !status_json_is_still_starting("{\"description\":{\"text\":\"A Minecraft Server\"}}")
+    assert !status_json_is_still_starting("{bad json")
+}
+
+test "restart_build_end_chunk_264 emits 16 empty sections and 18-bit light masks" {
+    let chunk = restart_build_end_chunk_264(0, 0, 2)
+    let .Some((hm_cnt, p2)) = read_varint(chunk.view_of(), 8u64) else { assert false; return }
+    assert hm_cnt == 0
+    let .Some((sec_len, p3)) = read_varint(chunk.view_of(), p2) else { assert false; return }
+    assert sec_len == 128
+    let after_sec = p3 + sec_len.to_u64()
+    let .Some((be_cnt, p4)) = read_varint(chunk.view_of(), after_sec) else { assert false; return }
+    assert be_cnt == 0
+    let .Some((sky_len, p5)) = read_varint(chunk.view_of(), p4) else { assert false; return }
+    let .Some((blk_len, p6)) = read_varint(chunk.view_of(), p5) else { assert false; return }
+    let .Some((esky_len, p7)) = read_varint(chunk.view_of(), p6) else { assert false; return }
+    assert sky_len == 0 && blk_len == 0 && esky_len == 3
+    assert chunk[p7] == 0xFFu8 && chunk[p7 + 1] == 0xFFu8 && chunk[p7 + 2] == 0x03u8
+    let .Some((eblk_len, p8)) = read_varint(chunk.view_of(), p7 + 3u64) else { assert false; return }
+    assert eblk_len == 3
+    assert chunk[p8] == 0xFFu8 && chunk[p8 + 1] == 0xFFu8 && chunk[p8 + 2] == 0x03u8
+    let .Some((sky_arr, p9)) = read_varint(chunk.view_of(), p8 + 3u64) else { assert false; return }
+    let .Some((blk_arr, p10)) = read_varint(chunk.view_of(), p9) else { assert false; return }
+    assert sky_arr == 0 && blk_arr == 0 && p10 == chunk.len()
+}
+
+test "announced restart on proto 779 emits limbo config, play, title, chat, progress, ready, and exit" {
+    provide { std.sys.Host, xb_ossl.Ossl } {
+        let cfg = rl_test_make_cfg(true)
+        let .Some(state) = rl_test_make_state(cfg) else { assert false; return }
+        defer rl_test_close_state(mut state)
+
+        let c = ClientConn.new(-1, 1000u64)
+        c.proto = 779
+        c.backend_proto = 779
+        c.username = "RestartBot"
+        c.host = "game.bp26.local"
+        c.server_name = "game"
+        c.phase = Phase.Play
+        c.play_entered = true
+        c.restart_policy = parse_restart_policy_text("[limbo]\nrestart-servers = [\"game\"]\n", 0u64, "")
+
+        assert should_prefer_restart_limbo(c, cfg, "game")
+        assert !should_prefer_restart_limbo(c, cfg, "hub")
+
+        begin_reconnect(mut state, mut c, cfg, 1000u64)
+        assert c.reconnecting
+        assert c.awaiting_config_ack
+        assert c.restart_phase == RestartLimboPhase.AwaitEnterConfigAck
+        assert c.restart_target == "game"
+        assert state.metrics.limbo_reconnect_catches == 1u64
+        let start_pkts = rl_test_drain_outbox(mut c)
+        assert start_pkts.len() == 1u64 && start_pkts[0].0 == 121
+
+        assert restart_limbo_enter_config(mut state, mut c, cfg, 1050u64)
+        assert c.phase == Phase.Config && c.restart_phase == RestartLimboPhase.InConfig
+        let cfg_pkts = rl_test_drain_outbox(mut c)
+        assert cfg_pkts.len() == 3u64 && cfg_pkts[2].0 == 3
+
+        assert restart_limbo_config_frame(mut state, mut c, cfg, 3, 1100u64)
+        assert c.phase == Phase.Play && c.restart_phase == RestartLimboPhase.InPlay
+        let play_pkts = rl_test_drain_outbox(mut c)
+        let saw_login = false
+        let saw_title = false
+        let saw_subtitle = false
+        let saw_boss = false
+        let saw_notice = false
+        for i in 0u64..play_pkts.len() {
+            let pid = play_pkts[i].0
+            if pid == 51 {
+                saw_login = true
+            } else if pid == 117 && rl_test_packet_has_text(play_pkts[i].1.view_of(), "reiniciando servidor") {
+                saw_title = true
+            } else if pid == 115 && rl_test_packet_has_text(play_pkts[i].1.view_of(), "esperando reconexi") {
+                saw_subtitle = true
+            } else if pid == 10 {
+                saw_boss = true
+            } else if pid == 125 && rl_test_packet_has_text(play_pkts[i].1.view_of(), "game") && rl_test_packet_has_text(play_pkts[i].1.view_of(), "reiniciando") {
+                saw_notice = true
+            }
+        }
+        assert saw_login && saw_title && saw_subtitle && saw_boss && saw_notice
+
+        assert restart_limbo_emit_progress_with(state.maps, mut c, 1u64, 2100u64)
+        let prog_pkts = rl_test_drain_outbox(mut c)
+        assert prog_pkts.len() == 3u64 && prog_pkts[0].0 == 115
+        assert rl_test_packet_has_text(prog_pkts[0].1.view_of(), "reconectando")
+        assert rl_test_packet_has_text(prog_pkts[0].1.view_of(), "(1s)")
+
+        assert restart_limbo_begin_exit(mut state, mut c, cfg, 4100u64)
+        assert c.awaiting_config_ack && c.restart_phase == RestartLimboPhase.AwaitExitConfigAck
+        assert c.pending_server == "game"
+        let exit_pkts = rl_test_drain_outbox(mut c)
+        let saw_ready_sub = false
+        let saw_ready_chat = false
+        let saw_clear = false
+        let saw_start_cfg = false
+        for i in 0u64..exit_pkts.len() {
+            let pid = exit_pkts[i].0
+            if pid == 115 && rl_test_packet_has_text(exit_pkts[i].1.view_of(), "servidor listo") {
+                saw_ready_sub = true
+            } else if pid == 125 && rl_test_packet_has_text(exit_pkts[i].1.view_of(), "en l") {
+                saw_ready_chat = true
+            } else if pid == 15 {
+                saw_clear = true
+            } else if pid == 121 {
+                saw_start_cfg = true
+            }
+        }
+        assert saw_ready_sub && saw_ready_chat && saw_clear && saw_start_cfg
+    }
+}
+
+test "beichen:restart_limbo ARM, DISARM, and ENTER update armed state without leaking" {
+    provide { std.sys.Host, xb_ossl.Ossl } {
+        let cfg = rl_test_make_cfg(true)
+        let .Some(state) = rl_test_make_state(cfg) else { assert false; return }
+        defer rl_test_close_state(mut state)
+
+        let c = ClientConn.new(-1, 1000u64)
+        c.proto = 779
+        c.server_name = "custom"
+        c.username = "ArmedBot"
+        c.phase = Phase.Play
+        c.play_entered = true
+
+        let arm_bytes = std.bytes.of_str("ARM|&c&lCustom Restart")
+        handle_restart_limbo_plugin_message(mut state, mut c, cfg, arm_bytes.view_of(), 1000u64)
+        assert c.armed_restart_server == "custom"
+        assert c.armed_restart_title == "&c&lCustom Restart"
+        assert should_prefer_restart_limbo(c, cfg, "custom")
+        assert c.outbox.len() == 0u64
+
+        let disarm_bytes = std.bytes.of_str("DISARM")
+        handle_restart_limbo_plugin_message(mut state, mut c, cfg, disarm_bytes.view_of(), 1010u64)
+        assert c.armed_restart_server == ""
+        assert !should_prefer_restart_limbo(c, cfg, "custom")
+
+        let enter_bytes = std.bytes.of_str("ENTER|&c&lReiniciando servidor...")
+        handle_restart_limbo_plugin_message(mut state, mut c, cfg, enter_bytes.view_of(), 1020u64)
+        assert c.reconnecting && c.restart_phase == RestartLimboPhase.AwaitEnterConfigAck
+        assert c.restart_target == "custom"
+    }
+}
+
+test "ordinary failover stays untouched when limbo is off or server is not listed" {
+    provide { std.sys.Host, xb_ossl.Ossl } {
+        let cfg_off = rl_test_make_cfg(false)
+        let .Some(state_off) = rl_test_make_state(cfg_off) else { assert false; return }
+        defer rl_test_close_state(mut state_off)
+
+        let .Some((off_peer, off_fd)) = bc_make_pair() else { assert false; return }
+        defer close_raw_fd(off_fd)
+        defer close_raw_fd(off_peer)
+        let c_off = ClientConn.new(off_fd, 1000u64)
+        c_off.proto = 779
+        c_off.username = "FailoverBot"
+        c_off.host = "game.bp26.local"
+        c_off.server_name = "game"
+        c_off.phase = Phase.Play
+        c_off.play_entered = true
+        let tried1: Vec<str> = []
+        handle_backend_failure_with_tried(mut state_off, mut c_off, cfg_off, 1000u64, "Backend connection closed.", mut tried1)
+        assert !c_off.reconnecting
+        assert c_off.awaiting_config_ack
+        assert c_off.pending_server == "hub"
+
+        let cfg_on = rl_test_make_cfg(true)
+        let .Some(state_on) = rl_test_make_state(cfg_on) else { assert false; return }
+        defer rl_test_close_state(mut state_on)
+
+        let .Some((hub_peer, hub_fd)) = bc_make_pair() else { assert false; return }
+        defer close_raw_fd(hub_fd)
+        defer close_raw_fd(hub_peer)
+        let c_hub = ClientConn.new(hub_fd, 1000u64)
+        c_hub.proto = 779
+        c_hub.username = "HubBot"
+        c_hub.host = "hub.bp26.local"
+        c_hub.server_name = "hub"
+        c_hub.phase = Phase.Play
+        c_hub.play_entered = true
+        c_hub.restart_policy = parse_restart_policy_text("[limbo]\nrestart-servers = [\"game\"]\n", 0u64, "")
+        let tried2: Vec<str> = []
+        handle_backend_failure_with_tried(mut state_on, mut c_hub, cfg_on, 1000u64, "Backend connection closed.", mut tried2)
+        assert !c_hub.reconnecting
+        assert c_hub.awaiting_config_ack
+        assert c_hub.pending_server == "game"
+    }
+}
+
+test "restart limbo enforces command permissions and timeout cleanup" {
+    provide { std.sys.Host, xb_ossl.Ossl } {
+        let cfg = rl_test_make_cfg(true)
+        let .Some(state) = rl_test_make_state(cfg) else { assert false; return }
+        defer rl_test_close_state(mut state)
+
+        let c = ClientConn.new(-1, 1000u64)
+        c.proto = 779
+        c.username = "UnprivBot"
+        c.server_name = "game"
+        c.restart_target = "game"
+        c.reconnecting = true
+        c.restart_phase = RestartLimboPhase.InPlay
+        c.phase = Phase.Play
+        c.reconnect_deadline_ms = 5000u64
+        c.restart_entered_ms = 1000u64
+        let _ = state.limbo.park("UnprivBot", 1000u64)
+
+        let hub_cmd = std.bytes.Bytes.with_capacity(16u64)
+        write_string(mut hub_cmd, "hub")
+        let hub_vec = std.bytes.Bytes.into_vec(move hub_cmd)
+        assert restart_limbo_play_frame(mut state, mut c, cfg, 7, hub_vec.view_of(), 1200u64)
+        assert c.reconnecting && c.restart_phase == RestartLimboPhase.InPlay
+        let denied_pkts = rl_test_drain_outbox(mut c)
+        assert denied_pkts.len() == 1u64 && denied_pkts[0].0 == 125
+        assert rl_test_packet_has_text(denied_pkts[0].1.view_of(), "no tienes permiso")
+
+        assert restart_limbo_tick(mut state, mut c, cfg, 5000u64)
+        assert c.closing
+        let disc_pkts = rl_test_drain_outbox(mut c)
+        let saw_disc = false
+        for i in 0u64..disc_pkts.len() {
+            if disc_pkts[i].0 == 33 && rl_test_packet_has_text(disc_pkts[i].1.view_of(), "demasiado") {
+                saw_disc = true
+            }
+        }
+        assert saw_disc
+    }
+}

@@ -38,10 +38,10 @@ Before the host ever dereferences `HotPluginContext` inside a Tier-B `.so`, it p
 
 | Constant | Value | Purpose |
 |---|---|---|
-| `HOT_ABI_VERSION` | `0x5842_0002` | Base v2 ABI constant |
+| `HOT_ABI_VERSION` | `0x5842_0002` | Context version only; not accepted as a guest entry point |
 | `HOT_ABI_VERSION_V1` | `0x5842_0001` | Legacy v1 constant (superseded) |
 | `HOT_ABI_VERSION_SCHEMA` | `0x5842_0102` | Required ABI constant for schema-verified plugins/mods |
-| `ABI_SCHEMA_HASH` | `0x93C4A7457C255BC0` | Canonical 64-bit layout hash covering `HotPluginContext` and `Custom*Def` types |
+| `ABI_SCHEMA_HASH` | From the matching `xb_api` SDK | Canonical 64-bit layout hash; rebuild plugins if it changes |
 
 | Sentinel Probe | `ctx_handle` | Return Value |
 |---|---|---|
@@ -80,9 +80,22 @@ Whenever storing strings, byte slices, or string lists into `HotPluginContext` (
 
 - **Return codes:** `HOT_RET_ALLOW` (`0`), `HOT_RET_CANCEL` (`1`), `HOT_RET_ERROR` (`-2`), `HOT_RET_TRAP_BASE` (`-100`; signal trap returns `-100 - sig`).
 - **Lifecycle events:** `HOT_EVENT_LOAD` (`0`), `HOT_EVENT_RELOAD` (`1`), `HOT_EVENT_UNLOAD` (`2`), `HOT_EVENT_HEALTH_CHECK` (`40`).
+- **Portals:** `HOT_EVENT_PLAYER_PORTAL` (`45`) carries the source world, entry block coordinates and portal block ID in `text_arg`. For End gateways, `channel` contains comma-separated IDs of living players carrying an elytra in that world. `HOT_EVENT_PORTAL_CREATE` (`46`) carries the validated ignition position and source world in `channel`. Cancel before transfer or frame fill.
 - **Server/world events:** `HOT_EVENT_TICK` (`3`), `HOT_EVENT_TASK` (`9`), `HOT_EVENT_SERVER_START` (`23`).
 - **Player/gameplay events (`4..=30`):** join, quit, chat, move, command, block break/place, player interact/damage/death/respawn, anvil rename, tab complete, plugin message, container open/click/close, perm check, chat format, entity kill/interact, mob damage, item craft/consume, villager trade.
 - **Mod SDK events (`31..=39`):** mod register, mod frozen, item use/attack, block place/break/interact, entity interact, typed payload. See [MODDING_GUIDE.md](MODDING_GUIDE.md).
+
+### Editable inventories and motion
+
+Use `ctx.emit_open_editable_chest_menu(target, menu_id, title, rows, locked_slots, action_tag)` for a chest with ordinary inventory clicks. Choose a fresh `menu_id` on each open. Bit `n` of `locked_slots` reserves top slot `n` for a button set with `emit_set_menu_slot`. Use a plugin-specific `action_tag` key: even a copied button carrying this key in `minecraft:custom_data` is excluded from storage.
+
+Load an unlocked cell with `ctx.emit_set_menu_stack(target, menu_id, slot, encoded)`; `""` clears it. The owning plugin receives `ctx.menu_contents` on a protected click or close. Read it during the event:
+
+- `v1;0|minecraft:apple|4|;7|minecraft:stone|1|` lists occupied top slots in ascending order. Each entry is `slot|item|count|hex`, with an empty final field for a plain stack. Component data is the hex encoding of a network NBT compound.
+- `v1;` means the inventory is empty. `""` means no usable snapshot; **do not overwrite saved data**.
+- To return a captured item with its components, pass the part after the first `|` to `ctx.emit_give_stack(target, encoded)`. The host checks the item, component data and effective stack size.
+
+`ctx.emit_set_velocity(target, vx, vy, vz)` sets a living player's velocity in blocks per tick. The host ignores non-finite values and sends changes to the player and current viewers only.
 
 ---
 
@@ -118,6 +131,17 @@ Load at startup with `--plugin <name=path.so>` or `--plugin-dir <dir>`, or manag
 
 > **Tip:** Always write updated builds to a **new versioned filename** (e.g., `my_plugin_v2.so`) before calling `xreload` so glibc does not return a cached handle for an overwritten inode.
 
+### Release Bundling & Platforms
+
+- **Linux (`linux-x86_64` and `linux-arm64`):** `tools/stage_release.sh` (`--arch linux-x86_64` or `--arch linux-arm64`; `linux-aarch64` is canonicalized to `linux-arm64`) defaults to `--plugin-set full` (all **27** MIT `.so` plugins, **0** deferred). Pass `--plugin-set priority` to ship only the **14** Tier-1 `.so` plugins (**13** deferred, not shipped).
+- **Windows (`windows-x86_64`, unverified):** `tools/stage_release.ps1` defaults to `-PluginSet priority` (**14** Tier-1 `.dll` plugins, **13** deferred, not shipped) and accepts `-PluginSet full` (**27** `.dll` plugins). Both bundlers prepend an accurate plugin-set manifest header to the staged archive copy of `README.md` so the archive never misstates how many plugins are shipped.
+- **Windows native (unverified):** Experimental on Windows 10/11 x86-64-v3 with PowerShell 7, Clang 16+, `lld-link`, MSVC C++ Build Tools, Windows SDK (plus OpenSSL 3 for `xbeichen_proxy`). Native Windows `.dll` building and hot-reload are **unverified**; no native Windows success is claimed:
+
+```powershell
+blood build --release --export-rt xbeichen.main -o .\dist\xbeichen.exe
+blood build --release --emit dylib --state-type xb_api.HotPluginContext xb_demo_hot.on_event -o .\dist\plugins\xb_demo_hot_v1.dll
+```
+
 ---
 
 ## 5. Runtime Safety: `sigsetjmp`, Quarantine & 8-Rev Auto-Rollback
@@ -141,7 +165,12 @@ In `pkg/xb_plugins/dl_host.c` and `pkg/xb_plugins/hot_host.blood`, every Tier-B 
 
 All 30 packages under `plugins/` declare `caps: []` and are MIT-licensed.
 
-### 27 Built-In MIT Server Plugins
+### 27 Built-In MIT Server Plugins (Full 27 vs Priority 14 / 13 Deferred)
+
+Source checkouts include all **27** built-in MIT plugins below. Linux `tools/stage_release.sh` defaults to `--plugin-set full` (**27** plugins), while Windows `tools/stage_release.ps1` defaults to `-PluginSet priority` (**14** Tier-1 plugins, **13** deferred and not shipped). Either bundler accepts `full` or `priority` and records the exact shipped/deferred counts at the top of the archive's `README.md`:
+
+- **Priority release shipped (`14`, `--plugin-set priority`):** `xb_perms`, `xb_cmdhide`, `xb_vanish`, `xb_invwatch`, `xb_invrollback`, `xb_blocklog`, `xb_builder`, `xb_voice`, `xb_chat`, `xb_chatcolor`, `xb_anvilcolors`, `xb_startcommands`, `xb_feather`, `xb_sit`.
+- **Deferred in priority release (`13`, not shipped with `--plugin-set priority`):** `xb_basics`, `xb_teams`, `xb_tab`, `xb_worlds`, `xb_npcs`, `xb_menus`, `xb_customcmd`, `xb_combattag`, `xb_regions`, `xb_claims`, `xb_holograms`, `xb_graves`, `xb_discordbridge`.
 
 The server bundles each plugin from its own repository. For a single plugin, use the links below to download a matching native release or report a problem. Do not load a second copy of a plugin already in your server directory. Native libraries execute in-process; only load trusted builds.
 

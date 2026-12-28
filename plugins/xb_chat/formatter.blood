@@ -4,6 +4,19 @@
 /// All byte scans preserve valid UTF-8 and avoid O(players * message) blowup.
 namespace xb_chat
 
+/// Host command manifest registering `chat` and `autoteamchat:chat` at op level 2
+/// with `minecraft.command.teammsg` permission bindings (no subcommand literals,
+/// matching the Rust command tree).
+pub const COMMAND_SCHEMA_JSON: str = "{\"command-permission-op\":2,\"command-permissions\":{\"chat\":\"minecraft.command.teammsg\",\"autoteamchat:chat\":\"minecraft.command.teammsg\"},\"commands\":{\"chat\":{\"op\":2},\"autoteamchat:chat\":{\"op\":2}}}"
+
+pub const PERM_TEAMMSG_NODE: str = "minecraft.command.teammsg"
+pub const NO_PERMISSION_MSG: str = "§cI'm sorry, but you do not have permission to perform this command. Please contact the server administrators if you believe that this is in error."
+pub const TEAM_NOT_ON_TEAM_REVERT_MSG: str = "§eYou're not on a team. You've been moved to §bALL§e chat."
+pub const TEAM_NOT_ON_TEAM_JOIN_MSG: str = "§cYou're not on a team! Join a team before using team chat."
+pub const TEAM_NOT_ON_TEAM_SEND_MSG: str = "§cYou are not on a team!"
+pub const TEAM_EMPTY_MSG: str = "§cIncorrect argument for command"
+pub const KEY_HOST_TEAM_PREFIX: str = "host.team:"
+
 pub const DEFAULT_FORMAT: str = "{prefix}{name}{suffix}: {color}{message}"
 pub const DEFAULT_TEAM_PREFIX: str = "@"
 pub const DEFAULT_TEAM_TAG: str = "[Team] "
@@ -26,6 +39,9 @@ pub const FLAG_COLOR_IN_CHAT: str = "color_in_chat"
 /// Outcome of formatting a single incoming chat line.
 pub enum FormatOutcome {
     Formatted { text: str, team_mode: bool }
+    TeamRoute { body: str }
+    TeamReverted { text: str }
+    TeamNoTeam
     EmptyTeamMessage
 }
 
@@ -363,6 +379,44 @@ pub fn resolve_cooldown_ticks(ctx: xb_api.HotPluginContext) -> i64 {
     }
 }
 
+/// Checks explicit-deny-wins permission verdict for `node` on `ctx`.
+/// An explicit `false` under `host.permission.<node>` always denies even for op >= 2.
+pub fn has_host_perm(ctx: xb_api.HotPluginContext, node: str, default_op: bool) -> bool {
+    let key = "${xb_api.HOST_PERM_FLAG_PREFIX}$node"
+    match ctx.flags.lookup(key) {
+        .Some(false) => false,
+        .Some(true) => true,
+        .None => if default_op { ctx.actor_op_level >= 2u8 } else { false },
+    }
+}
+
+/// Returns whether the sender is permitted to use `/chat` (`minecraft.command.teammsg`).
+/// Requires an explicit host permission grant; never falls back to implicit op level.
+pub fn can_use_teammsg_cmd(ctx: xb_api.HotPluginContext) -> bool {
+    has_host_perm(ctx, PERM_TEAMMSG_NODE, false)
+}
+
+/// Looks up the sender's host-provided team name, if the host populated `host.team:<lower>`.
+/// Returns `.None` when the host explicitly recorded an empty string (not on a team),
+/// `.Some(team)` when on a team, or `.None` when unknown.
+pub fn player_team_name(ctx: xb_api.HotPluginContext, player_name: str) -> Option<str> {
+    let key = prefixed_lower_key(KEY_HOST_TEAM_PREFIX, player_name)
+    match ctx.kv.lookup(key) {
+        .Some(t) => {
+            let trimmed = t.trim()
+            if trimmed.is_empty() { .None } else { .Some(trimmed) }
+        },
+        .None => .None,
+    }
+}
+
+/// Returns `true` when the host explicitly published team state for `player_name`
+/// (including empty string meaning "confirmed not on any team").
+pub fn has_known_team_state(ctx: xb_api.HotPluginContext, player_name: str) -> bool {
+    let key = prefixed_lower_key(KEY_HOST_TEAM_PREFIX, player_name)
+    ctx.kv.contains(key)
+}
+
 /// Returns whether the sender is permitted to use legacy/hex chat color codes.
 pub fn can_use_chat_colors(ctx: xb_api.HotPluginContext) -> bool {
     if ctx.actor_op_level >= 2u8 {
@@ -457,6 +511,51 @@ pub fn format_chat_message(ctx: xb_api.HotPluginContext, raw_message: str) -> Fo
         return .EmptyTeamMessage
     }
 
+    // D5-TEAM-CHAT-01 / 02 & xb_chat.02 / 04:
+    // Never leak team-routed or team-mode messages to the public broadcast channel.
+    if team_mode {
+        let team_known = has_known_team_state(ctx, ctx.actor_name)
+        let on_team = player_team_name(ctx, ctx.actor_name).is_some()
+        if team_known && !on_team {
+            if toggled_team && !has_prefix_route {
+                let template = translate_color_codes(resolve_template(ctx))
+                let prefix = translate_color_codes(ctx.meta_prefix)
+                let suffix = translate_color_codes(ctx.meta_suffix)
+                let use_rainbow = is_rainbow_meta(ctx.meta_chat_color)
+                let color = if use_rainbow { "" } else { translate_color_codes(ctx.meta_chat_color) }
+                let allow_colors = can_use_chat_colors(ctx)
+                let colored_body = normalize_message_colors(body, allow_colors)
+                let mention_color = resolve_mention_color(ctx)
+                let highlighted_body = highlight_mentions(
+                    colored_body,
+                    ctx.online_players.view_of(),
+                    mention_color,
+                    color,
+                )
+                let final_body = if use_rainbow {
+                    let mods = if ctx.meta_chat_color.starts_with("rainbow§") {
+                        ctx.meta_chat_color[7u64..ctx.meta_chat_color.len()]
+                    } else {
+                        ""
+                    }
+                    apply_rainbow_skip_section(highlighted_body, mods)
+                } else {
+                    highlighted_body
+                }
+                let fields = TemplateFields {
+                    prefix,
+                    name: ctx.actor_name.clone(),
+                    suffix,
+                    color,
+                    message: final_body,
+                }
+                return .TeamReverted { text: apply_template(template, fields) }
+            }
+            return .TeamNoTeam
+        }
+        return .TeamRoute { body }
+    }
+
     let template = translate_color_codes(resolve_template(ctx))
     let prefix = translate_color_codes(ctx.meta_prefix)
     let suffix = translate_color_codes(ctx.meta_suffix)
@@ -490,13 +589,5 @@ pub fn format_chat_message(ctx: xb_api.HotPluginContext, raw_message: str) -> Fo
         message: final_body,
     }
     let rendered = apply_template(template, fields)
-    if team_mode {
-        let tag = resolve_team_tag(ctx)
-        let full = std.bytes.Bytes.with_capacity(tag.len() + rendered.len())
-        full.push_str(tag)
-        full.push_str(rendered)
-        .Formatted { text: full.into_str_lossy(), team_mode: true }
-    } else {
-        .Formatted { text: rendered, team_mode: false }
-    }
+    .Formatted { text: rendered, team_mode: false }
 }

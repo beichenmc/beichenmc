@@ -1,0 +1,335 @@
+/// Framing, compression level, threshold boundary, bundle delivery, and
+/// budget-guard tests for `xb_proxy_core` wire codec and frame helpers.
+namespace xb_proxy_core
+
+priv fn fd_bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn fd_make_packet(id: i32, total_len: u64, seed: u8) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(total_len)
+    write_varint(mut out, id)
+    let body_len = if total_len > out.len() { total_len - out.len() } else { 0u64 }
+    for i in 0..body_len {
+        out.push_byte(((i + seed.to_u64()) % 251u64).to_u8())
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn fd_make_compressible(total_len: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(total_len)
+    write_varint(mut out, 0x2A)
+    let body_len = if total_len > out.len() { total_len - out.len() } else { 0u64 }
+    for i in 0..body_len {
+        out.push_byte((i % 16u64).to_u8())
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn fd_make_incompressible(total_len: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(total_len)
+    write_varint(mut out, 0x2B)
+    let body_len = if total_len > out.len() { total_len - out.len() } else { 0u64 }
+    let state: u64 = 0x9E37_79B9_7F4A_7C15u64
+    for i in 0..body_len {
+        let _ = i
+        state = state ^ (state << 13u64)
+        state = state ^ (state >> 7u64)
+        state = state ^ (state << 17u64)
+        out.push_byte((state & 255u64).to_u8())
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn fd_roundtrip_exact(payload: [u8], threshold: i32, expected_id: i32) -> bool {
+    let .Some(wire) = encode_frame(payload, threshold) else { return false }
+    let inbox = std.bytes.Bytes.with_capacity(wire.len())
+    inbox.push_bytes(wire.view_of())
+    let .Some(got) = take_frame(mut inbox, threshold) else { return false }
+    if inbox.len() != 0u64 {
+        return false
+    }
+    if !fd_bytes_eq(got.view_of(), payload) {
+        return false
+    }
+    let .Some((id, next)) = packet_id_of(got.view_of()) else { return false }
+    id == expected_id && next == varint_size(expected_id)
+}
+
+priv fn fd_header_data_len(wire: [u8]) -> Option<(i32, i32, u64)> {
+    let .Some((frame_len, p1)) = read_varint(wire, 0) else { return .None }
+    let .Some((data_len, p2)) = read_varint(wire, p1) else { return .None }
+    .Some((frame_len, data_len, p2))
+}
+
+priv fn fd_check_bundle_stream(threshold: i32, step: u64) -> bool {
+    let expected: Vec<Vec<u8>> = Vec.new()
+    let ids: Vec<i32> = Vec.new()
+    let wire = std.bytes.Bytes.with_capacity(24_576u64)
+
+    // Two balanced BundleDelimiter pairs enclosing small, threshold-edge, and multi-byte VarInt packets.
+    let sizes: Vec<u64> = Vec.new()
+    sizes.push(1u64)
+    sizes.push(12u64)
+    sizes.push(126u64)
+    sizes.push(127u64)
+    sizes.push(128u64)
+    sizes.push(255u64)
+    sizes.push(256u64)
+    sizes.push(1u64)
+    sizes.push(1u64)
+    sizes.push(1024u64)
+    sizes.push(16_384u64)
+    sizes.push(1u64)
+
+    for i in 0..sizes.len() {
+        let sz = sizes[i]
+        let id = if sz == 1u64 { 0 } else if i == 9 { 128 } else { (i + 1).to_i32() }
+        let pkt = fd_make_packet(id, sz, (i * 7).to_u8())
+        let .Some(frame) = encode_frame(pkt.view_of(), threshold) else { return false }
+        wire.push_bytes(frame.view_of())
+        ids.push(id)
+        expected.push(pkt)
+    }
+
+    let raw = wire.view_of()
+    let inbox = std.bytes.Bytes.with_capacity(raw.len())
+    let decoded: Vec<Vec<u8>> = Vec.new()
+    let pos: u64 = 0u64
+    while pos < raw.len() {
+        let end = if pos + step < raw.len() { pos + step } else { raw.len() }
+        inbox.push_bytes(raw[pos..end])
+        pos = end
+        loop {
+            let frame_opt = take_frame(mut inbox, threshold)
+            let .Some(payload) = frame_opt else { break }
+            if payload.len() == 0u64 {
+                return false
+            }
+            decoded.push(payload)
+        }
+    }
+    if inbox.len() != 0u64 || decoded.len() != expected.len() {
+        return false
+    }
+    let bundle_events: u64 = 0u64
+    for i in 0..decoded.len() {
+        if !fd_bytes_eq(decoded[i].view_of(), expected[i].view_of()) {
+            return false
+        }
+        let .Some((got_id, _)) = packet_id_of(decoded[i].view_of()) else { return false }
+        if got_id != ids[i] {
+            return false
+        }
+        if got_id == 0 && decoded[i].len() == 1u64 {
+            bundle_events += 1u64
+        }
+    }
+    bundle_events == 4u64
+}
+
+test "frame_delivery handles legitimate small packets and threshold boundaries" {
+    // 1-byte BundleDelimiter [0x00] across uncompressed, threshold=0, threshold=1, and threshold=256.
+    let delim = fd_make_packet(0, 1u64, 0u8)
+    assert delim.len() == 1u64 && delim[0] == 0u8
+    assert fd_roundtrip_exact(delim.view_of(), -1, 0)
+    assert fd_roundtrip_exact(delim.view_of(), 0, 0)
+    assert fd_roundtrip_exact(delim.view_of(), 1, 0)
+    assert fd_roundtrip_exact(delim.view_of(), 256, 0)
+
+    let .Some(d_wire_0) = encode_frame(delim.view_of(), 0) else { assert false; return }
+    let .Some((_, d_len_0, _)) = fd_header_data_len(d_wire_0.view_of()) else { assert false; return }
+    assert d_len_0 == 1
+
+    let .Some(d_wire_256) = encode_frame(delim.view_of(), 256) else { assert false; return }
+    let .Some((d_fl_256, d_len_256, _)) = fd_header_data_len(d_wire_256.view_of()) else { assert false; return }
+    assert d_fl_256 == 2 && d_len_256 == 0
+
+    // Outer VarInt length crossing 127 -> 128 bytes at threshold=128 and threshold=256.
+    let p126 = fd_make_packet(128, 126u64, 1u8)
+    let p127 = fd_make_packet(128, 127u64, 2u8)
+    let p128 = fd_make_packet(128, 128u64, 3u8)
+    assert fd_roundtrip_exact(p126.view_of(), 128, 128)
+    assert fd_roundtrip_exact(p127.view_of(), 128, 128)
+    assert fd_roundtrip_exact(p128.view_of(), 128, 128)
+
+    let .Some(w126) = encode_frame(p126.view_of(), 128) else { assert false; return }
+    let .Some((fl126, dl126, p126_off)) = fd_header_data_len(w126.view_of()) else { assert false; return }
+    assert fl126 == 127 && dl126 == 0 && p126_off == 2u64
+
+    let .Some(w127) = encode_frame(p127.view_of(), 128) else { assert false; return }
+    let .Some((fl127, dl127, p127_off)) = fd_header_data_len(w127.view_of()) else { assert false; return }
+    assert fl127 == 128 && dl127 == 0 && p127_off == 3u64
+
+    let .Some(w128) = encode_frame(p128.view_of(), 128) else { assert false; return }
+    let .Some((_, dl128, _)) = fd_header_data_len(w128.view_of()) else { assert false; return }
+    assert dl128 == 128
+
+    // Threshold 256 boundary: 254 and 255 stay uncompressed (data_len=0); 256 and 257 compress.
+    let p254 = fd_make_packet(5, 254u64, 4u8)
+    let p255 = fd_make_packet(5, 255u64, 5u8)
+    let p256 = fd_make_packet(5, 256u64, 6u8)
+    let p257 = fd_make_packet(5, 257u64, 7u8)
+    assert fd_roundtrip_exact(p254.view_of(), 256, 5)
+    assert fd_roundtrip_exact(p255.view_of(), 256, 5)
+    assert fd_roundtrip_exact(p256.view_of(), 256, 5)
+    assert fd_roundtrip_exact(p257.view_of(), 256, 5)
+
+    let .Some(w255) = encode_frame(p255.view_of(), 256) else { assert false; return }
+    let .Some((fl255, dl255, _)) = fd_header_data_len(w255.view_of()) else { assert false; return }
+    assert fl255 == 256 && dl255 == 0
+
+    let .Some(w256) = encode_frame(p256.view_of(), 256) else { assert false; return }
+    let .Some((_, dl256, _)) = fd_header_data_len(w256.view_of()) else { assert false; return }
+    assert dl256 == 256
+
+    // Legitimate uncompressed passthrough (`data_len == 0`) at/above threshold decodes cleanly.
+    let passthrough = std.bytes.Bytes.with_capacity(264u64)
+    write_varint(mut passthrough, 257)
+    passthrough.push_byte(0u8)
+    passthrough.push_bytes(p256.view_of())
+    let .Some(pt_got) = take_frame(mut passthrough, 256) else { assert false; return }
+    assert passthrough.len() == 0u64 && fd_bytes_eq(pt_got.view_of(), p256.view_of())
+}
+
+test "frame_delivery uses Rust-matching default zlib level 2 and explicit levels" {
+    assert DEFAULT_WIRE_ZLIB_LEVEL == 2u8
+    let payload = fd_make_compressible(4096u64)
+    let .Some(def_wire) = encode_frame(payload.view_of(), 256) else { assert false; return }
+    let .Some(lvl2) = encode_frame_with_level(payload.view_of(), 256, 2u8) else { assert false; return }
+    let .Some(lvl0) = encode_frame_with_level(payload.view_of(), 256, 0u8) else { assert false; return }
+    let .Some(lvl9) = encode_frame_with_level(payload.view_of(), 256, 9u8) else { assert false; return }
+    let .Some(lvl15) = encode_frame_with_level(payload.view_of(), 256, 15u8) else { assert false; return }
+    assert fd_bytes_eq(def_wire.view_of(), lvl2.view_of())
+    assert fd_bytes_eq(lvl15.view_of(), lvl9.view_of())
+    assert lvl2.len() < lvl0.len() && lvl9.len() < lvl0.len()
+
+    let b0 = std.bytes.Bytes.with_capacity(lvl0.len())
+    b0.push_bytes(lvl0.view_of())
+    let .Some(g0) = take_frame(mut b0, 256) else { assert false; return }
+    assert fd_bytes_eq(g0.view_of(), payload.view_of())
+
+    let b2 = std.bytes.Bytes.with_capacity(lvl2.len())
+    b2.push_bytes(lvl2.view_of())
+    let .Some(g2) = take_frame(mut b2, 256) else { assert false; return }
+    assert fd_bytes_eq(g2.view_of(), payload.view_of())
+
+    let b9 = std.bytes.Bytes.with_capacity(lvl9.len())
+    b9.push_bytes(lvl9.view_of())
+    let .Some(g9) = take_frame(mut b9, 256) else { assert false; return }
+    assert fd_bytes_eq(g9.view_of(), payload.view_of())
+
+    // Incompressible payloads at and above threshold still compress and round-trip.
+    let rand256 = fd_make_incompressible(256u64)
+    let rand512 = fd_make_incompressible(512u64)
+    assert fd_roundtrip_exact(rand256.view_of(), 256, 0x2B)
+    assert fd_roundtrip_exact(rand512.view_of(), 256, 0x2B)
+}
+
+test "frame_delivery delivers variable-length bundles across byte-wise segmentation" {
+    let steps: Vec<u64> = Vec.new()
+    steps.push(1u64)
+    steps.push(3u64)
+    steps.push(17u64)
+    for i in 0..steps.len() {
+        let step = steps[i]
+        assert fd_check_bundle_stream(-1, step)
+        assert fd_check_bundle_stream(0, step)
+        assert fd_check_bundle_stream(256, step)
+    }
+}
+
+test "frame_delivery preserves budget guards and rejects trailing zlib bytes" {
+    // Trailing garbage bytes after a valid zlib stream must be rejected.
+    let payload = fd_make_compressible(320u64)
+    let comp = std.compress.deflate.deflate_zlib_level(payload.view_of(), DEFAULT_WIRE_ZLIB_LEVEL)
+    let trailing = std.bytes.Bytes.with_capacity(comp.len() + 16u64)
+    let body_len = varint_size(payload.len().to_i32()) + comp.len() + 2u64
+    write_varint(mut trailing, body_len.to_i32())
+    write_varint(mut trailing, payload.len().to_i32())
+    trailing.push_bytes(comp.view_of())
+    trailing.push_byte(0xDEu8)
+    trailing.push_byte(0xADu8)
+    let .Some(bad_trail) = take_frame(mut trailing, 256) else { assert false; return }
+    assert bad_trail.len() == 0u64
+
+    // Declared uncompressed length below active threshold must be rejected.
+    let below = std.bytes.Bytes.with_capacity(32u64)
+    let small = fd_make_packet(1, 16u64, 9u8)
+    let small_comp = std.compress.deflate.deflate_zlib_level(small.view_of(), DEFAULT_WIRE_ZLIB_LEVEL)
+    write_varint(mut below, (1u64 + small_comp.len()).to_i32())
+    write_varint(mut below, 16)
+    below.push_bytes(small_comp.view_of())
+    let .Some(bad_below) = take_frame(mut below, 256) else { assert false; return }
+    assert bad_below.len() == 0u64
+
+    // Empty uncompressed body (`data_len = 0` with no payload), negative `data_len`, and > 8 MiB `data_len`.
+    let empty_body = std.bytes.Bytes.new()
+    empty_body.push_byte(1u8)
+    empty_body.push_byte(0u8)
+    let .Some(bad_empty) = take_frame(mut empty_body, 256) else { assert false; return }
+    assert bad_empty.len() == 0u64
+
+    let neg_dl = std.bytes.Bytes.new()
+    write_varint(mut neg_dl, 6)
+    write_varint(mut neg_dl, -1)
+    neg_dl.push_byte(0u8)
+    let .Some(bad_neg) = take_frame(mut neg_dl, 0) else { assert false; return }
+    assert bad_neg.len() == 0u64
+
+    let huge_dl = std.bytes.Bytes.new()
+    write_varint(mut huge_dl, 5)
+    write_varint(mut huge_dl, (MAX_UNCOMPRESSED_BYTES + 1u64).to_i32())
+    huge_dl.push_byte(0x78u8)
+    let .Some(bad_huge) = take_frame(mut huge_dl, 0) else { assert false; return }
+    assert bad_huge.len() == 0u64
+
+    // Non-canonical zero frame length, 3-byte overlong, 4-byte length prefix leave tail untouched.
+    let zero2 = std.bytes.Bytes.new()
+    zero2.push_byte(0x80u8)
+    zero2.push_byte(0x00u8)
+    zero2.push_byte(0x01u8)
+    let .Some(bad_z2) = take_frame(mut zero2, -1) else { assert false; return }
+    assert bad_z2.len() == 0u64 && zero2.len() == 3u64
+
+    let four_b = std.bytes.Bytes.new()
+    four_b.push_byte(0x80u8)
+    four_b.push_byte(0x80u8)
+    four_b.push_byte(0x80u8)
+    four_b.push_byte(0x01u8)
+    let .Some(bad_4b) = take_frame(mut four_b, -1) else { assert false; return }
+    assert bad_4b.len() == 0u64 && four_b.len() == 4u64
+
+    // Largest legal 3-byte frame length (`MAX_FRAME_LEN = 2_097_151`) waits for body bytes.
+    let max_hdr = std.bytes.Bytes.new()
+    max_hdr.push_byte(0xFFu8)
+    max_hdr.push_byte(0xFFu8)
+    max_hdr.push_byte(0x7Fu8)
+    assert take_frame(mut max_hdr, -1) is .None && max_hdr.len() == 3u64
+
+    // Encoder rejects empty and oversized payloads.
+    assert encode_frame([], -1) is .None
+    let too_big_uncomp = std.bytes.Bytes.zeroed(MAX_FRAME_LEN + 1u64)
+    assert encode_frame(too_big_uncomp.view_of(), -1) is .None
+    let too_big_below = std.bytes.Bytes.zeroed(MAX_FRAME_LEN)
+    assert encode_frame(too_big_below.view_of(), (MAX_FRAME_LEN + 1u64).to_i32()) is .None
+    let too_big_raw = std.bytes.Bytes.zeroed(MAX_UNCOMPRESSED_BYTES + 1u64)
+    assert encode_frame(too_big_raw.view_of(), 256) is .None
+
+    // Overflow-safe codec bounds checks with `std.u64.MAX`.
+    let tiny = std.bytes.Bytes.new()
+    tiny.push_byte(0x05u8)
+    assert var_read(tiny.view_of(), std.u64.MAX) is .NeedMore
+    assert read_string(tiny.view_of(), 0u64, std.u64.MAX) is .None
+    assert read_u16_be(tiny.view_of(), std.u64.MAX) is .None
+    assert read_i64_be(tiny.view_of(), std.u64.MAX) is .None
+    assert read_uuid(tiny.view_of(), std.u64.MAX) is .None
+}

@@ -1,0 +1,925 @@
+/// Targeted regression tests for turret projectile launch/hit receipts and
+/// entity removal cause events (`B-TURRET-072`).
+namespace xb_server
+
+priv struct TrRecord {
+    actor: u64,
+    kind: u32,
+    world_name: str,
+    entity_id: u64,
+    entity_kind: str,
+    tags: str,
+    count: i64,
+    target_id: u64,
+    target_name: str,
+    projectile_shooter: i32,
+    projectile_target: i32,
+    removal_cause: str,
+    event_entity: i32,
+}
+
+priv fn tr_take_committed(mut srv: ServerState) -> Vec<TrRecord> {
+    let queued = std.mem.replace(mut srv.pending_plugin_events, [])
+    let out: Vec<TrRecord> = []
+    for i in 0..queued.len() {
+        match queued[i] {
+            .Committed { actor, event } => {
+                out.push(TrRecord {
+                    actor,
+                    kind: event.kind,
+                    world_name: event.world_name.clone(),
+                    entity_id: event.entity_id,
+                    entity_kind: event.entity_kind.clone(),
+                    tags: event.tags.clone(),
+                    count: event.count,
+                    target_id: event.target_id,
+                    target_name: event.target_name.clone(),
+                    projectile_shooter: event.projectile_shooter,
+                    projectile_target: event.projectile_target,
+                    removal_cause: event.removal_cause.clone(),
+                    event_entity: event.event_entity,
+                })
+            },
+            _ => {},
+        }
+    }
+    move out
+}
+
+test "turret_receipts: et_fire_mob_projectile emits launch with real shooter and target" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        srv.stage7.gamerules.do_mob_spawning = false
+        srv.hot_plugins.observing_commits = true
+
+        let target = join_offline_player(mut srv, hub, "TargetPlayer")
+        let target_eid = dk_eid_of(srv, target.raw).cast_unsigned()
+        let shulker = srv.stage8.mobs.spawn_mob(.Shulker, 0.5, 64.0, 0.5)
+        srv.stage8.entity_dims.insert(shulker.cast_signed(), 2u8)
+        let breeze = srv.stage8.mobs.spawn_mob(.Breeze, 4.5, 64.0, 0.5)
+        srv.stage8.entity_dims.insert(breeze.cast_signed(), 0u8)
+        let llama = srv.stage8.mobs.spawn_mob(.Llama, 8.5, 64.0, 0.5)
+        srv.stage8.entity_dims.insert(llama.cast_signed(), 1u8)
+
+        assert et_fire_mob_projectile(mut srv, shulker, target_eid, .Shulker, (0.5, 64.5, 0.5), (0.5, 64.5, 5.5))
+        assert et_fire_mob_projectile(mut srv, breeze, target_eid, .Breeze, (4.5, 64.5, 0.5), (4.5, 64.5, 5.5))
+        assert et_fire_mob_projectile(mut srv, llama, target_eid, .Llama, (8.5, 64.5, 0.5), (8.5, 64.5, 5.5))
+
+        let events = tr_take_committed(mut srv)
+        assert events.len() == 3u64
+
+        assert events[0].kind == xb_api.HOT_EVENT_PROJECTILE_LAUNCH
+        assert events[0].entity_kind == "minecraft:shulker_bullet"
+        assert events[0].world_name == "minecraft:the_end"
+        assert events[0].projectile_shooter == shulker.cast_signed()
+        assert events[0].projectile_target == target_eid.cast_signed()
+        assert events[0].event_entity > 0i32
+        assert events[0].target_id == target.raw
+        assert events[0].target_name == "TargetPlayer"
+
+        assert events[1].kind == xb_api.HOT_EVENT_PROJECTILE_LAUNCH
+        assert events[1].entity_kind == "minecraft:breeze_wind_charge"
+        assert events[1].world_name == "world"
+        assert events[1].projectile_shooter == breeze.cast_signed()
+        assert events[1].projectile_target == target_eid.cast_signed()
+        assert events[1].event_entity > 0i32
+
+        assert events[2].kind == xb_api.HOT_EVENT_PROJECTILE_LAUNCH
+        assert events[2].entity_kind == "minecraft:llama_spit"
+        assert events[2].world_name == "minecraft:the_nether"
+        assert events[2].projectile_shooter == llama.cast_signed()
+        assert events[2].projectile_target == target_eid.cast_signed()
+        assert events[2].event_entity > 0i32
+
+        shutdown_plugins(mut srv)
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "turret_receipts: mob removal receipts preserve real causes and skip unknown" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        srv.stage7.gamerules.do_mob_spawning = false
+        srv.hot_plugins.observing_commits = true
+
+        let m_dist = srv.stage8.mobs.spawn_mob(.Zombie, 10.0, 64.0, 10.0)
+        srv.stage8.entity_dims.insert(m_dist.cast_signed(), 0u8)
+        let tags: Set<str> = Set.new()
+        let _ = tags.insert("turret_mob")
+        srv.stage7.entity_tags.insert(m_dist.cast_signed(), move tags)
+        s8_remove_live_mob_with_cause(mut srv, m_dist, 10.0, 10.0, "distance")
+
+        let m_rand = srv.stage8.mobs.spawn_mob(.Skeleton, 20.0, 64.0, 20.0)
+        srv.stage8.entity_dims.insert(m_rand.cast_signed(), 1u8)
+        s8_remove_live_mob_with_cause(mut srv, m_rand, 20.0, 20.0, "random")
+
+        let m_unknown = srv.stage8.mobs.spawn_mob(.Cow, 30.0, 64.0, 30.0)
+        s8_remove_live_mob(mut srv, m_unknown, 30.0, 30.0)
+
+        let m_peace = srv.stage8.mobs.spawn_mob(.Creeper, 40.0, 64.0, 40.0)
+        srv.stage8.entity_dims.insert(m_peace.cast_signed(), 2u8)
+        srv.difficulty = 0u8
+        srv.stage8.difficulty = 0u8
+        s8_despawn_hostiles_if_peaceful(mut srv)
+
+        let events = tr_take_committed(mut srv)
+        assert events.len() == 3u64
+
+        assert events[0].kind == xb_api.HOT_EVENT_ENTITY_REMOVED
+        assert events[0].event_entity == m_dist.cast_signed()
+        assert events[0].entity_kind == "minecraft:zombie"
+        assert events[0].world_name == "world"
+        assert events[0].removal_cause == "distance"
+        assert events[0].tags == "turret_mob"
+
+        assert events[1].kind == xb_api.HOT_EVENT_ENTITY_REMOVED
+        assert events[1].event_entity == m_rand.cast_signed()
+        assert events[1].entity_kind == "minecraft:skeleton"
+        assert events[1].world_name == "minecraft:the_nether"
+        assert events[1].removal_cause == "random"
+
+        assert events[2].kind == xb_api.HOT_EVENT_ENTITY_REMOVED
+        assert events[2].event_entity == m_peace.cast_signed()
+        assert events[2].entity_kind == "minecraft:creeper"
+        assert events[2].world_name == "minecraft:the_end"
+        assert events[2].removal_cause == "peaceful"
+
+        shutdown_plugins(mut srv)
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "turret_receipts: extra projectile hit carries shooter and target without damage watch" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        srv.hot_plugins.observing_commits = true
+        srv.hot_plugins.observing_damage = false
+
+        queue_plugin_extra_projectile_hit(
+            mut srv, 1u8, 501i32, "minecraft:shulker_bullet", 123i32,
+            77u64, "Scout", 456i32, "player", 1.0, 65.0, 2.0,
+        )
+        let events = tr_take_committed(mut srv)
+        assert events.len() == 1u64
+        assert events[0].kind == xb_api.HOT_EVENT_PROJECTILE_HIT
+        assert events[0].world_name == "minecraft:the_nether"
+        assert events[0].event_entity == 501i32
+        assert events[0].entity_kind == "minecraft:shulker_bullet"
+        assert events[0].projectile_shooter == 123i32
+        assert events[0].projectile_target == 456i32
+        assert events[0].target_id == 77u64
+        assert events[0].target_name == "Scout"
+        assert events[0].tags == "player"
+        assert events[0].count == 456i64
+
+        shutdown_plugins(mut srv)
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+priv struct TrLaunchMockState {
+    calls: u64,
+    last_event: u32,
+    last_world: str,
+    last_entity_id: i32,
+    last_event_entity: i32,
+    last_entity_kind: str,
+    last_shooter: i32,
+    last_target: i32,
+    last_target_id: u64,
+    last_target_name: str,
+    cancel_next: bool,
+}
+
+priv fn tr_new_launch_mock_state() -> TrLaunchMockState {
+    TrLaunchMockState {
+        calls: 0u64,
+        last_event: 0u32,
+        last_world: "",
+        last_entity_id: 0i32,
+        last_event_entity: 0i32,
+        last_entity_kind: "",
+        last_shooter: 0i32,
+        last_target: 0i32,
+        last_target_id: 0u64,
+        last_target_name: "",
+        cancel_next: false,
+    }
+}
+
+priv layer HotLoader.TrLaunchMock(
+    st: std.sync.Shared<std.sync.Mutex<TrLaunchMockState>>,
+): xb_plugins.HotLoader {
+    fn open(_path: str) -> u64 { 986u64 }
+    fn abi_version(_lib: u64) -> u32 { xb_api.HOT_ABI_VERSION }
+    fn resolve_on_event(_lib: u64) -> u64 { 986u64 }
+    fn invoke_on_event(_fn_ptr: u64, ctx_handle: u64) -> i32 {
+        std.hot.with_box_mut<xb_api.HotPluginContext, i32>(ctx_handle) { mut ctx =>
+            if ctx.event_kind == xb_api.HOT_EVENT_PROJECTILE_LAUNCH {
+                let do_cancel = std.sync.Shared.with_mutex(st) { mut m =>
+                    m.calls += 1u64
+                    m.last_event = ctx.event_kind
+                    m.last_world = xb_api.own_str(ctx.world_name)
+                    m.last_entity_id = ctx.entity_id
+                    m.last_event_entity = ctx.event_entity
+                    m.last_entity_kind = xb_api.own_str(ctx.entity_kind)
+                    m.last_shooter = ctx.projectile_shooter
+                    m.last_target = ctx.projectile_target
+                    m.last_target_id = ctx.target_id
+                    m.last_target_name = xb_api.own_str(ctx.target_name)
+                    m.cancel_next
+                }
+                if do_cancel {
+                    ctx.cancel_event = true
+                    ctx.cancel_reason = xb_api.own_str("vetoed")
+                    return xb_api.HOT_RET_CANCEL
+                }
+            }
+            xb_api.HOT_RET_ALLOW
+        }
+    }
+    fn invoke_unguarded(_fn_ptr: u64, _ctx_handle: u64) -> i32 { xb_api.HOT_RET_ALLOW }
+    fn close(_lib: u64) -> i32 { 0i32 }
+    fn last_error() -> str { "" }
+}
+
+priv fn tr_count_add_entity(
+    hub: std.sync.Shared<std.sync.Mutex<xb_net.LoopbackHub>>,
+    id: xb_net.ConnId,
+) -> u64 fails { xb_proto.ProtoError } {
+    let frames = drain_s2c(hub, id)
+    let count = 0u64
+    for i in 0..frames.len() {
+        let (pid, _r) = read_pkt_id(frames[i].view_of())?
+        if pid == xb_proto.PLAY_CB_ADD_ENTITY {
+            count += 1u64
+        }
+    }
+    count
+}
+
+priv fn tr_add_entity_data_for_eid(
+    hub: std.sync.Shared<std.sync.Mutex<xb_net.LoopbackHub>>,
+    id: xb_net.ConnId,
+    target_eid: i32,
+) -> Option<i32> fails { xb_proto.ProtoError } {
+    let frames = drain_s2c(hub, id)
+    for i in 0..frames.len() {
+        let (pid, r) = read_pkt_id(frames[i].view_of())?
+        if pid == xb_proto.PLAY_CB_ADD_ENTITY {
+            let add = xb_proto.AddEntity.decode(mut r)?
+            if add.id == target_eid {
+                return .Some(add.data)
+            }
+        }
+    }
+    .None
+}
+
+priv fn tr_spawn_mob_unique(
+    mut srv: ServerState,
+    kind: xb_mobs.MobKind,
+    x: f64,
+    y: f64,
+    z: f64,
+    dim: u8,
+) -> u32 {
+    let eid_i32 = srv.next_entity_id
+    srv.next_entity_id += 1
+    srv.stage8.mobs.next_entity_id = eid_i32.cast_unsigned()
+    let eid = srv.stage8.mobs.spawn_mob(kind, x, y, z)
+    srv.stage8.entity_dims.insert(eid.cast_signed(), dim)
+    eid
+}
+
+priv fn tr_read_add_entity_owner(
+    hub: std.sync.Shared<std.sync.Mutex<xb_net.LoopbackHub>>,
+    id: xb_net.ConnId,
+    target_eid: i32,
+) -> i32 {
+    let res: Result<Option<i32>, xb_proto.ProtoError> = try {
+        .Ok(tr_add_entity_data_for_eid(hub, id, target_eid)?)
+    } catch {
+        err => .Err(err),
+    }
+    match res {
+        .Err(_) => -2i32,
+        .Ok(.None) => -1i32,
+        .Ok(.Some(actual_data)) => actual_data,
+    }
+}
+
+priv fn tr_count_remove_entities(
+    hub: std.sync.Shared<std.sync.Mutex<xb_net.LoopbackHub>>,
+    id: xb_net.ConnId,
+) -> u64 fails { xb_proto.ProtoError } {
+    let frames = drain_s2c(hub, id)
+    let count = 0u64
+    for i in 0..frames.len() {
+        let (pid, _r) = read_pkt_id(frames[i].view_of())?
+        if pid == xb_proto.PLAY_CB_REMOVE_ENTITIES {
+            count += 1u64
+        }
+    }
+    count
+}
+
+priv fn tr_place_player(
+    mut srv: ServerState,
+    conn_raw: u64,
+    x: f64,
+    y: f64,
+    z: f64,
+    gm: xb_player.GameMode,
+) {
+    if srv.sessions.remove(conn_raw) is .Some(s) {
+        s.x = x
+        s.y = y
+        s.z = z
+        s.vitals.gamemode = gm
+        s.vitals.dead = false
+        srv.sessions.insert(conn_raw, move s)
+    }
+}
+
+priv fn tr_player_hp(srv: ServerState, conn_raw: u64) -> f32 {
+    match srv.sessions.get_view(conn_raw) {
+        .Some(s) => s.vitals.health,
+        .None => -1.0f32,
+    }
+}
+
+test "turret_receipts: skeleton ranged shot veto blocks spawn, broadcast, and damage" {
+    let cfg = ServerConfig.default()
+    cfg.compression_threshold = -1
+    cfg.view_distance = 2u8
+    let srv = ServerState.minimal(move cfg)
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    let st = std.sync.Shared.new_mutex(tr_new_launch_mock_state())
+    let st_lay = st.share()
+
+    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs, HotLoader.TrLaunchMock(st_lay), xb_net.NetTransport.Loopback(hub_lay) } {
+        srv.stage7.gamerules.do_mob_spawning = false
+        srv.hot_plugins.observing_commits = true
+        let (ld, _) = handle_rcon_command(mut srv, "xload tr_veto sim://tr_veto.so")
+        assert ld == "Loaded plugin tr_veto from sim://tr_veto.so"
+
+        let target = join_offline_player(mut srv, hub, "TargetPlayer")
+        let obs = join_offline_player(mut srv, hub, "Observer")
+        send_c2s_empty(hub, target, xb_proto.PLAY_SB_PLAYER_LOADED)
+        send_c2s_empty(hub, obs, xb_proto.PLAY_SB_PLAYER_LOADED)
+        step_tick(mut srv, .Some(0u64))
+
+        tr_place_player(mut srv, target.raw, 10.5, 64.0, 0.5, .Survival)
+        tr_place_player(mut srv, obs.raw, 4.5, 64.0, 4.5, .Survival)
+        let target_eid = dk_eid_of(srv, target.raw).cast_unsigned()
+        let skel = tr_spawn_mob_unique(mut srv, .Skeleton, 0.5, 64.0, 0.5, 0u8)
+        let _ = tr_take_committed(mut srv)
+        let _ = drain_s2c(hub, obs)
+
+        let hp_before = tr_player_hp(srv, target.raw)
+        let next_id_before = srv.next_entity_id
+        std.sync.Shared.with_mutex(st) { mut m =>
+            m.cancel_next = true
+        }
+
+        let (launched, handled) = et_fire_skeleton_arrow(
+            mut srv, skel, target_eid, (0.5, 65.5, 0.5), (10.5, 65.0, 0.5),
+        )
+        assert !launched
+        assert handled
+
+        std.sync.Shared.with_mutex(st) { mut m =>
+            assert m.calls == 1u64
+            assert m.last_event == xb_api.HOT_EVENT_PROJECTILE_LAUNCH
+            assert m.last_world == "world"
+            assert m.last_entity_id == next_id_before
+            assert m.last_event_entity == next_id_before
+            assert m.last_entity_kind == "minecraft:arrow"
+            assert m.last_shooter == skel.cast_signed()
+            assert m.last_target == target_eid.cast_signed()
+            assert m.last_target_id == target.raw
+            assert m.last_target_name == "TargetPlayer"
+        }
+
+        assert srv.stage8.extras.is_empty()
+        assert srv.next_entity_id == next_id_before
+        assert tr_player_hp(srv, target.raw) == hp_before
+        let adds = try { tr_count_add_entity(hub, obs)? } catch { err => { let _ = err; 99u64 } }
+        assert adds == 0u64
+        assert tr_take_committed(mut srv).is_empty()
+
+        shutdown_plugins(mut srv)
+    }
+    std.sync.Shared.release_mutex(move st_lay)
+    std.sync.Shared.release_mutex(move st)
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "turret_receipts: skeleton ranged shot spawns attributable arrow, broadcasts, impacts later, and emits removal 83" {
+    let cfg = ServerConfig.default()
+    cfg.compression_threshold = -1
+    cfg.view_distance = 2u8
+    let srv = ServerState.minimal(move cfg)
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    let st = std.sync.Shared.new_mutex(tr_new_launch_mock_state())
+    let st_lay = st.share()
+
+    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs, HotLoader.TrLaunchMock(st_lay), xb_net.NetTransport.Loopback(hub_lay) } {
+        srv.stage7.gamerules.do_mob_spawning = false
+        srv.stage8.difficulty = 3u8
+        srv.hot_plugins.observing_commits = true
+        let (ld, _) = handle_rcon_command(mut srv, "xload tr_allow sim://tr_allow.so")
+        assert ld == "Loaded plugin tr_allow from sim://tr_allow.so"
+
+        let target = join_offline_player(mut srv, hub, "TargetPlayer")
+        let obs = join_offline_player(mut srv, hub, "Observer")
+        send_c2s_empty(hub, target, xb_proto.PLAY_SB_PLAYER_LOADED)
+        send_c2s_empty(hub, obs, xb_proto.PLAY_SB_PLAYER_LOADED)
+        step_tick(mut srv, .Some(0u64))
+
+        tr_place_player(mut srv, target.raw, 6.5, 64.0, 0.5, .Survival)
+        tr_place_player(mut srv, obs.raw, 3.5, 64.0, 4.5, .Survival)
+        let target_eid = dk_eid_of(srv, target.raw).cast_unsigned()
+        let skel = tr_spawn_mob_unique(mut srv, .Skeleton, 0.5, 64.0, 0.5, 0u8)
+        let _ = tr_take_committed(mut srv)
+        let _ = drain_s2c(hub, obs)
+
+        let hp_before = tr_player_hp(srv, target.raw)
+        let expected_arrow_eid = srv.next_entity_id
+        std.sync.Shared.with_mutex(st) { mut m =>
+            m.cancel_next = false
+        }
+
+        let (launched, handled) = et_fire_skeleton_arrow(
+            mut srv, skel, target_eid, (0.5, 65.5, 0.5), (6.5, 65.0, 0.5),
+        )
+        assert launched
+        assert handled
+
+        std.sync.Shared.with_mutex(st) { mut m =>
+            assert m.calls == 1u64
+            assert m.last_event == xb_api.HOT_EVENT_PROJECTILE_LAUNCH
+            assert m.last_event_entity == expected_arrow_eid
+            assert m.last_entity_kind == "minecraft:arrow"
+            assert m.last_shooter == skel.cast_signed()
+            assert m.last_target == target_eid.cast_signed()
+            assert m.last_target_id == target.raw
+            assert m.last_target_name == "TargetPlayer"
+        }
+
+        // Launch tick must spawn and broadcast an attributable arrow, not deal direct damage.
+        assert tr_player_hp(srv, target.raw) == hp_before
+        assert srv.stage8.extras.len() == 1u64
+        let arrow = srv.stage8.extras[0]
+        assert arrow.kind == S8_EXTRA_ARROW
+        assert arrow.entity_id == expected_arrow_eid
+        assert s8_extra_owner_eid(srv, arrow.entity_id, S8_EXTRA_ARROW) == skel.cast_signed()
+        assert srv.stage8.sent_extra_add.contains(arrow.entity_id)
+        let actual_arrow_data = tr_read_add_entity_owner(hub, obs, expected_arrow_eid)
+        assert actual_arrow_data == skel.cast_signed()
+
+        // Place the arrow cleanly along the target flight path and step ticks to verify delayed impact + removal 83.
+        srv.stage8.extras[0].x = 2.5
+        srv.stage8.extras[0].y = 65.0
+        srv.stage8.extras[0].z = 0.5
+        srv.stage8.extras[0].vx = 1.5
+        srv.stage8.extras[0].vy = 0.0
+        srv.stage8.extras[0].vz = 0.0
+        let _ = tr_take_committed(mut srv)
+
+        for _step in 0..10u64 {
+            if srv.stage8.extras.is_empty() {
+                break
+            }
+            s8_tick_extras(mut srv)
+        }
+
+        assert srv.stage8.extras.is_empty()
+        assert tr_player_hp(srv, target.raw) < hp_before
+
+        let events = tr_take_committed(mut srv)
+        let saw_hit = false
+        let saw_removed = false
+        for i in 0..events.len() {
+            if events[i].kind == xb_api.HOT_EVENT_PROJECTILE_HIT {
+                saw_hit = true
+                assert events[i].event_entity == expected_arrow_eid
+                assert events[i].projectile_shooter == skel.cast_signed()
+                assert events[i].projectile_target == target_eid.cast_signed()
+                assert events[i].target_id == target.raw
+                assert events[i].target_name == "TargetPlayer"
+            }
+            if events[i].kind == xb_api.HOT_EVENT_ENTITY_REMOVED {
+                saw_removed = true
+                assert events[i].event_entity == expected_arrow_eid
+                assert events[i].entity_kind == "minecraft:arrow"
+                assert events[i].removal_cause == "impact"
+            }
+        }
+        assert saw_hit
+        assert saw_removed
+
+        shutdown_plugins(mut srv)
+    }
+    std.sync.Shared.release_mutex(move st_lay)
+    std.sync.Shared.release_mutex(move st)
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "turret_receipts: mob projectiles carry shooter owner on initial wire add, late observer, and viewer untrack omits removal 83" {
+    let cfg = ServerConfig.default()
+    cfg.compression_threshold = -1
+    cfg.view_distance = 2u8
+    let srv = ServerState.minimal(move cfg)
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+
+    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        srv.stage7.gamerules.do_mob_spawning = false
+        srv.hot_plugins.observing_commits = true
+
+        let target = join_offline_player(mut srv, hub, "TargetPlayer")
+        let obs = join_offline_player(mut srv, hub, "Observer")
+        send_c2s_empty(hub, target, xb_proto.PLAY_SB_PLAYER_LOADED)
+        send_c2s_empty(hub, obs, xb_proto.PLAY_SB_PLAYER_LOADED)
+        step_tick(mut srv, .Some(0u64))
+
+        tr_place_player(mut srv, target.raw, 6.5, 64.0, 0.5, .Survival)
+        tr_place_player(mut srv, obs.raw, 3.5, 64.0, 4.5, .Survival)
+        let late = join_offline_player(mut srv, hub, "LateObs")
+        send_c2s_empty(hub, late, xb_proto.PLAY_SB_PLAYER_LOADED)
+        step_tick(mut srv, .Some(0u64))
+        tr_place_player(mut srv, late.raw, 500.5, 64.0, 500.5, .Survival)
+        let target_eid = dk_eid_of(srv, target.raw).cast_unsigned()
+        let skel = tr_spawn_mob_unique(mut srv, .Skeleton, 0.5, 64.0, 0.5, 0u8)
+        let shulker = tr_spawn_mob_unique(mut srv, .Shulker, 1.5, 64.0, 0.5, 0u8)
+        let breeze = tr_spawn_mob_unique(mut srv, .Breeze, 2.5, 64.0, 0.5, 0u8)
+        let llama = tr_spawn_mob_unique(mut srv, .Llama, 3.5, 64.0, 0.5, 0u8)
+        let dragon = tr_spawn_mob_unique(mut srv, .EnderDragon, 4.5, 64.0, 0.5, 0u8)
+
+        let _ = tr_take_committed(mut srv)
+        let _ = drain_s2c(hub, obs)
+
+        let arrow_eid = srv.next_entity_id
+        let (launched, handled) = et_fire_skeleton_arrow(
+            mut srv, skel, target_eid, (0.5, 65.5, 0.5), (6.5, 65.0, 0.5),
+        )
+        assert launched
+        assert handled
+        let actual_arrow = tr_read_add_entity_owner(hub, obs, arrow_eid)
+        assert actual_arrow == skel.cast_signed()
+
+        let bullet_eid = srv.next_entity_id
+        assert et_fire_mob_projectile(mut srv, shulker, target_eid, .Shulker, (1.5, 64.5, 0.5), (6.5, 65.0, 0.5))
+        let actual_bullet = tr_read_add_entity_owner(hub, obs, bullet_eid)
+        assert actual_bullet == shulker.cast_signed()
+
+        let charge_eid = srv.next_entity_id
+        assert et_fire_mob_projectile(mut srv, breeze, target_eid, .Breeze, (2.5, 64.5, 0.5), (6.5, 65.0, 0.5))
+        let actual_charge = tr_read_add_entity_owner(hub, obs, charge_eid)
+        assert actual_charge == breeze.cast_signed()
+
+        let spit_eid = srv.next_entity_id
+        assert et_fire_mob_projectile(mut srv, llama, target_eid, .Llama, (3.5, 64.5, 0.5), (6.5, 65.0, 0.5))
+        let actual_spit = tr_read_add_entity_owner(hub, obs, spit_eid)
+        assert actual_spit == llama.cast_signed()
+
+        let dfb_eid = srv.next_entity_id
+        et_spawn_dragon_fireball(mut srv, dragon, (4.5, 64.5, 0.5), (6.5, 65.0, 0.5))
+        let actual_dfb = tr_read_add_entity_owner(hub, obs, dfb_eid)
+        assert actual_dfb == dragon.cast_signed()
+
+        // Enter range without advancing the simulation past the arrow's impact.
+        assert tr_read_add_entity_owner(hub, late, arrow_eid) == -1i32
+        tr_place_player(mut srv, late.raw, 3.5, 64.0, 4.5, .Survival)
+        tr_reconcile_conn_now(mut srv, late.raw)
+        let late_arrow = tr_read_add_entity_owner(hub, late, arrow_eid)
+        assert late_arrow == skel.cast_signed()
+
+        // Moving the observer out of range untracks on wire without emitting removal event 83.
+        let _ = tr_take_committed(mut srv)
+        let _ = drain_s2c(hub, obs)
+        tr_place_player(mut srv, obs.raw, 500.5, 64.0, 500.5, .Survival)
+        tr_reconcile_conn_now(mut srv, obs.raw)
+        let rem_pkts = try { tr_count_remove_entities(hub, obs)? } catch { err => { let _ = err; 0u64 } }
+        assert rem_pkts >= 1u64
+        let rem_events = tr_take_committed(mut srv)
+        for i in 0..rem_events.len() {
+            assert rem_events[i].kind != xb_api.HOT_EVENT_ENTITY_REMOVED
+        }
+        assert !srv.stage8.extras.is_empty()
+
+        shutdown_plugins(mut srv)
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "turret_receipts: arrow removal 83 reports despawn, pickup, and killed causes" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        srv.stage7.gamerules.do_mob_spawning = false
+        srv.hot_plugins.observing_commits = true
+
+        let collector = join_offline_player(mut srv, hub, "Collector")
+        tr_place_player(mut srv, collector.raw, 50.5, 64.0, 50.5, .Survival)
+
+        // 1. Ground lifetime despawn.
+        let e_despawn = S8ExtraEntity {
+            entity_id: 9101i32, kind: S8_EXTRA_ARROW, dim: 0u8,
+            x: 0.5, y: 64.0, z: 0.5, vx: 0.0, vy: 0.0, vz: 0.0,
+            yaw: 0.0f32, pitch: 0.0f32, on_ground: true, age: 1u32,
+            fuse: 0, size: 1, no_ai: false, in_ground: true, alive: true,
+        }
+        let m_despawn = s8_extra_meta_default(S8_EXTRA_ARROW)
+        m_despawn.life = 1199
+        s8_extra_meta_put(mut srv, 9101i32, m_despawn)
+        srv.stage8.extras.push(e_despawn)
+
+        // 2. Ground pickup by survival player.
+        let e_pickup = S8ExtraEntity {
+            entity_id: 9102i32, kind: S8_EXTRA_ARROW, dim: 0u8,
+            x: 50.5, y: 64.0, z: 50.5, vx: 0.0, vy: 0.0, vz: 0.0,
+            yaw: 0.0f32, pitch: 0.0f32, on_ground: true, age: 1u32,
+            fuse: 0, size: 1, no_ai: false, in_ground: true, alive: true,
+        }
+        let m_pickup = s8_extra_meta_default(S8_EXTRA_ARROW)
+        m_pickup.pickup = 1u8
+        s8_extra_meta_put(mut srv, 9102i32, m_pickup)
+        srv.stage8.extras.push(e_pickup)
+
+        // 3. Explicit kill.
+        let e_kill = S8ExtraEntity {
+            entity_id: 9103i32, kind: S8_EXTRA_ARROW, dim: 0u8,
+            x: 10.5, y: 64.0, z: 10.5, vx: 0.0, vy: 0.0, vz: 0.0,
+            yaw: 0.0f32, pitch: 0.0f32, on_ground: false, age: 1u32,
+            fuse: 0, size: 1, no_ai: false, in_ground: false, alive: true,
+        }
+        s8_extra_meta_put(mut srv, 9103i32, s8_extra_meta_default(S8_EXTRA_ARROW))
+        srv.stage8.extras.push(e_kill)
+
+        s8_tick_extras(mut srv)
+        assert s8_kill_extra_by_eid(mut srv, 9103i32)
+
+        let events = tr_take_committed(mut srv)
+        let saw_despawn = false
+        let saw_pickup = false
+        let saw_killed = false
+        for i in 0..events.len() {
+            if events[i].kind == xb_api.HOT_EVENT_ENTITY_REMOVED {
+                if events[i].event_entity == 9101i32 {
+                    assert events[i].entity_kind == "minecraft:arrow"
+                    assert events[i].removal_cause == "despawn"
+                    saw_despawn = true
+                } else if events[i].event_entity == 9102i32 {
+                    assert events[i].entity_kind == "minecraft:arrow"
+                    assert events[i].removal_cause == "pickup"
+                    saw_pickup = true
+                } else if events[i].event_entity == 9103i32 {
+                    assert events[i].entity_kind == "minecraft:arrow"
+                    assert events[i].removal_cause == "killed"
+                    saw_killed = true
+                }
+            }
+        }
+        assert saw_despawn
+        assert saw_pickup
+        assert saw_killed
+
+        shutdown_plugins(mut srv)
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "turret_receipts: execute summon SNBT equips bow/helmet, suppresses target 0, retargets rival, fires arrow, and cleans up" {
+    let cfg = ServerConfig.default()
+    cfg.compression_threshold = -1
+    cfg.view_distance = 2u8
+    let srv = ServerState.minimal(move cfg)
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    let st = std.sync.Shared.new_mutex(tr_new_launch_mock_state())
+    let st_lay = st.share()
+
+    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs, HotLoader.TrLaunchMock(st_lay), xb_net.NetTransport.Loopback(hub_lay) } {
+        srv.stage7.gamerules.do_mob_spawning = false
+        srv.stage8.difficulty = 2u8
+        srv.hot_plugins.observing_commits = true
+        let (ld, _) = handle_rcon_command(mut srv, "xload tr_summon sim://tr_summon.so")
+        assert ld == "Loaded plugin tr_summon from sim://tr_summon.so"
+
+        let owner = join_offline_player(mut srv, hub, "BuilderOne")
+        let rival = join_offline_player(mut srv, hub, "RivalTwo")
+        send_c2s_empty(hub, owner, xb_proto.PLAY_SB_PLAYER_LOADED)
+        send_c2s_empty(hub, rival, xb_proto.PLAY_SB_PLAYER_LOADED)
+        step_tick(mut srv, .Some(0u64))
+
+        tr_place_player(mut srv, owner.raw, 0.5, 64.0, 0.5, .Survival)
+        tr_place_player(mut srv, rival.raw, 8.5, 64.0, 0.5, .Survival)
+        let rival_eid = dk_eid_of(srv, rival.raw).cast_unsigned()
+
+        let tag = "unit_turret_1"
+        let cmd = "execute as BuilderOne at @s run summon minecraft:skeleton ~2.000 ~0.000 ~0.000 {CustomName:\"Turret\",Tags:[\"$tag\"],equipment:{mainhand:{id:\"minecraft:bow\",count:1},head:{id:\"minecraft:iron_helmet\",count:1}}}"
+        let (reply, _) = handle_rcon_command(mut srv, cmd)
+        assert reply.contains("Summoned new")
+
+        let skel_eid: u32 = 0u32
+        let skel_row: u64 = 0u64
+        {
+            let v = srv.stage8.mobs.hot.view_of()
+            for i in 0u64..srv.stage8.mobs.hot.len() {
+                if v.alive[i] && v.kind_id[i] == xb_mobs.MobKind.Skeleton.to_id() {
+                    let seid = v.entity_id[i].cast_signed()
+                    let tagged = match srv.stage7.entity_tags.get_view(seid) {
+                        .Some(tset) => tset.contains(tag),
+                        .None => false,
+                    }
+                    if tagged {
+                        skel_eid = v.entity_id[i]
+                        skel_row = i
+                        break
+                    }
+                }
+            }
+        }
+        assert skel_eid != 0u32
+
+        let eq_extra = srv.stage8.mob_nbt_extra.get_view(skel_eid)
+        assert eq_extra is .Some(_)
+        if eq_extra is .Some(extra) {
+            let eq_opt = extra.get_compound("equipment")
+            assert eq_opt is .Some(_)
+            if eq_opt is .Some(eq) {
+                assert sf_item_name(srv, eq, "mainhand") == "minecraft:bow"
+                assert sf_item_name(srv, eq, "head") == "minecraft:iron_helmet"
+            }
+        }
+        assert srv.stage8.mobs.equipment_ranged.lookup(skel_eid) == .Some(true)
+
+        // 1. Explicit target 0 suppresses autonomous reacquisition even from initial target 0.
+        plugin_target_tagged_mob(mut srv, "world", tag, 0u64)
+        assert srv.plugin_target_suppressed.contains(skel_eid)
+
+        let _ = tr_take_committed(mut srv)
+
+        // Ordinary unsuppressed skeleton with bow stays unaffected.
+        let (plain_reply, _) = handle_rcon_command(mut srv, "execute as BuilderOne at @s run summon minecraft:skeleton ~2.000 ~0.000 ~4.000 {equipment:{mainhand:{id:\"minecraft:bow\",count:1}}}")
+        assert plain_reply.contains("Summoned new")
+        let plain_eid: u32 = 0u32
+        {
+            let v = srv.stage8.mobs.hot.view_of()
+            for i in 0u64..srv.stage8.mobs.hot.len() {
+                if v.alive[i] && v.kind_id[i] == xb_mobs.MobKind.Skeleton.to_id() && v.entity_id[i] != skel_eid {
+                    plain_eid = v.entity_id[i]
+                    break
+                }
+            }
+        }
+        assert plain_eid != 0u32
+        assert !srv.plugin_target_suppressed.contains(plain_eid)
+
+        let plain_fired = false
+        for _step in 0u64..40u64 {
+            {
+                let v = srv.stage8.mobs.hot.view_of_mut()
+                // The ordinary control must stand for a full bow draw too, not fall into the void.
+                for i in 0u64..v.entity_id.len() {
+                    if v.entity_id[i] == plain_eid {
+                        v.y[i] = 64.0
+                        v.vy[i] = 0.0
+                        v.on_ground[i] = true
+                    }
+                }
+                v.y[skel_row] = 64.0
+                v.vy[skel_row] = 0.0
+                v.on_ground[skel_row] = true
+            }
+            step_stage8_tick(mut srv)
+            {
+                let v = srv.stage8.mobs.hot.view_of()
+                assert v.target_entity_id[skel_row] == 0u32
+            }
+            for j in 0u64..srv.stage8.extras.len() {
+                let ex = srv.stage8.extras[j]
+                if ex.kind == S8_EXTRA_ARROW {
+                    let ow = s8_extra_owner_eid(srv, ex.entity_id, S8_EXTRA_ARROW)
+                    assert ow != skel_eid.cast_signed()
+                    if ow == plain_eid.cast_signed() {
+                        plain_fired = true
+                    }
+                }
+            }
+        }
+        assert plain_fired
+
+        // Remove the ordinary skeleton and clear arrows before checking the tagged turret's retarget launch.
+        s8_remove_live_mob(mut srv, plain_eid, 2.5, 4.5)
+        srv.stage8.extras.clear()
+        {
+            let v = srv.stage8.mobs.hot.view_of_mut()
+            v.y[skel_row] = 64.0
+            v.vy[skel_row] = 0.0
+            v.on_ground[skel_row] = true
+        }
+        let owner_hp_mid = tr_player_hp(srv, owner.raw)
+        let rival_hp_mid = tr_player_hp(srv, rival.raw)
+
+        // 2. Explicit positive retarget lifts suppression and fires a real arrow at rival.
+        std.sync.Shared.with_mutex(st) { mut m =>
+            m.calls = 0u64
+            m.last_shooter = 0i32
+            m.last_target = 0i32
+            m.last_target_id = 0u64
+        }
+        plugin_target_tagged_mob(mut srv, "world", tag, rival.raw)
+        assert !srv.plugin_target_suppressed.contains(skel_eid)
+        {
+            let v = srv.stage8.mobs.hot.view_of()
+            assert v.target_entity_id[skel_row] == rival_eid
+        }
+
+        let saw_arrow = false
+        for _step in 0u64..40u64 {
+            {
+                let v = srv.stage8.mobs.hot.view_of_mut()
+                v.y[skel_row] = 64.0
+                v.vy[skel_row] = 0.0
+                v.on_ground[skel_row] = true
+            }
+            step_stage8_tick(mut srv)
+            for j in 0u64..srv.stage8.extras.len() {
+                let ex = srv.stage8.extras[j]
+                if ex.kind == S8_EXTRA_ARROW && s8_extra_owner_eid(srv, ex.entity_id, S8_EXTRA_ARROW) == skel_eid.cast_signed() {
+                    saw_arrow = true
+                    break
+                }
+            }
+            if saw_arrow {
+                break
+            }
+        }
+        assert saw_arrow
+        assert tr_player_hp(srv, owner.raw) == owner_hp_mid
+        assert tr_player_hp(srv, rival.raw) == rival_hp_mid
+        std.sync.Shared.with_mutex(st) { mut m =>
+            assert m.calls >= 1u64
+            assert m.last_event == xb_api.HOT_EVENT_PROJECTILE_LAUNCH
+            assert m.last_entity_kind == "minecraft:arrow"
+            assert m.last_shooter == skel_eid.cast_signed()
+            assert m.last_target == rival_eid.cast_signed()
+            assert m.last_target_id == rival.raw
+        }
+
+        // 3. Clearing back to target 0 suppresses again across subsequent AI cycles.
+        srv.stage8.extras.clear()
+        plugin_target_tagged_mob(mut srv, "world", tag, 0u64)
+        assert srv.plugin_target_suppressed.contains(skel_eid)
+        for _step in 0u64..30u64 {
+            {
+                let v = srv.stage8.mobs.hot.view_of_mut()
+                v.y[skel_row] = 64.0
+                v.vy[skel_row] = 0.0
+                v.on_ground[skel_row] = true
+            }
+            step_stage8_tick(mut srv)
+            {
+                let v = srv.stage8.mobs.hot.view_of()
+                assert v.target_entity_id[skel_row] == 0u32
+            }
+            for j in 0u64..srv.stage8.extras.len() {
+                let ex = srv.stage8.extras[j]
+                if ex.kind == S8_EXTRA_ARROW {
+                    assert s8_extra_owner_eid(srv, ex.entity_id, S8_EXTRA_ARROW) != skel_eid.cast_signed()
+                }
+            }
+        }
+
+        // 4. Removal prunes the suppressed id cleanly on the next tick.
+        s8_remove_live_mob(mut srv, skel_eid, 2.5, 0.5)
+        step_stage8_tick(mut srv)
+        assert !srv.plugin_target_suppressed.contains(skel_eid)
+
+        shutdown_plugins(mut srv)
+    }
+    std.sync.Shared.release_mutex(move st_lay)
+    std.sync.Shared.release_mutex(move st)
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}

@@ -1,0 +1,162 @@
+namespace xb_server
+
+priv fn assert_trial_cage(tag: xb_nbt.NbtCompound, deadline: Option<i64>) {
+    assert(tag.get_long("next_mob_spawns_at") == deadline)
+    assert(!tag.contains("normal_config"))
+    assert(!tag.contains("registered_players"))
+    let .Some(data) = tag.get_compound("spawn_data") else {
+        assert(false)
+        return
+    }
+    let .Some(entity) = data.get_compound("entity") else {
+        assert(false)
+        return
+    }
+    assert(entity.get_str("id") == .Some("minecraft:zombie"))
+    assert(entity.get_byte("PersistenceRequired") == .Some(1i8))
+}
+
+test "trial placement, activation and deactivation send only local cage updates" {
+    let (ok, srv) = mtt_setup_server()
+    assert(ok)
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let pos = xb_math.BlockPos.new(8, 20, 8)
+        assert(managed_create(mut srv, "other", "normal", "void", 101i64))
+        let other = managed_resolve(srv, "other") ?? .Overworld
+        let actor = join_offline_player(mut srv, hub, "Actor")
+        let viewer = join_offline_player(mut srv, hub, "Viewer")
+        let remote = join_offline_player(mut srv, hub, "Remote")
+        assert(managed_transfer(mut srv, remote.raw, other, 8.5, 20.0, 8.5, 0.0f32, 0.0f32))
+        if srv.sessions.remove(actor.raw) is .Some(s) {
+            s.x = 8.5
+            s.y = 20.0
+            s.z = 8.5
+            s.vitals.gamemode = .Survival
+            srv.sessions.insert(actor.raw, move s)
+        }
+        let _ = drain_s2c(hub, actor)
+        let _ = drain_s2c(hub, viewer)
+        let _ = drain_s2c(hub, remote)
+        // Resolve through the installed chamber registry and apply the same
+        // block-entity merge as setblock, checking both placement steps.
+        let (block, config) = s7_split_block_spec(
+            "minecraft:trial_spawner[ominous=false,trial_spawner_state=waiting_for_players]{normal_config:{spawn_potentials:[{weight:1,data:{entity:{id:\"minecraft:zombie\",PersistenceRequired:1b}}}]}}",
+        )
+        let cells: Vec<xb_api.WorldEditBlock> = [xb_api.WorldEditBlock {
+            x: pos.x,
+            y: pos.y,
+            z: pos.z,
+            block,
+        }]
+        assert(we_apply_batch(mut srv, .Overworld, cells.view_of()) == .Ok(1u64))
+        assert(mtt_trial_state_name(srv, 0u8, pos) == "waiting_for_players")
+        if config is .Some(tag) {
+            assert(s7_merge_block_entity_nbt(mut srv, .Overworld, pos, tag))
+        } else {
+            assert(false)
+        }
+        // Force detection on the placement tick, before the ordinary end-of-tick flush.
+        let offset = (pos.pack_long().cast_unsigned() + srv.tick) % 20u64
+        srv.tick += 20u64 - offset
+        s10_tick_trial_spawners(mut srv)
+        stage6_flush_be_broadcasts(mut srv)
+        assert(mtt_trial_state_name(srv, 0u8, pos) == "active")
+        let deadline = srv.tick.cast_signed() + 40i64
+        srv.tick += 1u64
+        s10_tick_trial_spawners(mut srv)
+        srv.stage7.gamerules.do_mob_spawning = false
+        srv.tick += 1u64
+        s10_tick_trial_spawners(mut srv)
+        assert(mtt_trial_state_name(srv, 0u8, pos) == "waiting_for_players")
+        let local = [actor, viewer]
+        for i in 0..local.len() {
+            let packets = ph_decode_be_packets(drain_s2c(hub, local[i]).view_of())
+            assert(packets.len() == 3u64)
+            for j in 0..packets.len() {
+                assert(packets[j].0 == pos)
+                assert(packets[j].1 == 43i32)
+            }
+            assert(!packets[0].2.contains("spawn_data"))
+            assert(!packets[0].2.contains("next_mob_spawns_at"))
+            assert_trial_cage(packets[1].2, .Some(deadline))
+            assert_trial_cage(packets[2].2, .None)
+        }
+        assert(ph_decode_be_packets(drain_s2c(hub, remote).view_of()).is_empty())
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "trial waits for the last dying mob's removal before starting rewards" {
+    let (ok, srv) = mtt_setup_server()
+    assert(ok)
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let player = join_offline_player(mut srv, hub, "Fighter")
+        rr_set_pos(mut srv, player.raw, 8.5, 20.0, 8.5)
+        rr_mark_chunk(mut srv, player.raw, 0, 0)
+        let pos = xb_math.BlockPos.new(8, 20, 8)
+        let cells: Vec<xb_api.WorldEditBlock> = [xb_api.WorldEditBlock {
+            x: pos.x,
+            y: pos.y,
+            z: pos.z,
+            block: "minecraft:trial_spawner[ominous=false,trial_spawner_state=active]",
+        }]
+        assert(we_apply_batch(mut srv, .Overworld, cells.view_of()) == .Ok(1u64))
+        let config = xb_nbt.NbtCompound.new()
+        config.put_float("total_mobs", 1.0f32)
+        let spawn = xb_nbt.NbtCompound.new()
+        spawn.put_compound("entity", set_test_suspended_nbt("minecraft:zombie", 10.5, 20.0, 8.5))
+        let tag = xb_nbt.NbtCompound.new()
+        tag.put_compound("normal_config", move config)
+        tag.put_compound("spawn_data", move spawn)
+        assert(s10_trial_apply_nbt_ex(mut srv, pos, tag, false))
+        // Spawn between player scans so the first detection cannot defer the spawn.
+        if (pos.pack_long() + srv.tick.cast_signed()) % 20i64 == 0i64 {
+            srv.tick += 1u64
+        }
+        s10_tick_trial_spawners(mut srv)
+        let key = s10_dim_key(srv, pos)
+        let mob = match srv.stage10.trial_data.get_view(key) {
+            .Some(d) => d.current_mobs.get_cloned(0u64) ?? 0u32,
+            .None => 0u32,
+        }
+        assert(mob != 0u32)
+        tr_reconcile_all_now(mut srv)
+        assert(tr_is_tracked(srv, player.raw, mob.cast_signed()))
+        let _ = drain_s2c(hub, player)
+        let attacker = match srv.sessions.get_view(player.raw) {
+            .Some(s) => s.entity_id,
+            .None => 0i32,
+        }
+        let lethal = hurt_mob(mut srv, mob, MobHit {
+            amount: 100.0f32, kind: .PlayerAttack, attacker, from_x: 8.5, from_z: 8.5,
+        })
+        assert(lethal.died && !srv.stage8.mobs.contains(mob))
+        for _ in 0..19 {
+            s10_tick_trial_spawners(mut srv)
+            assert(mtt_trial_state_name(srv, 0u8, pos) == "active")
+            srv.tick += 1u64
+            entity_tracking_tick(mut srv)
+        }
+        let frames = drain_s2c(hub, player)
+        let events = mob_death_sequence(frames.view_of(), mob.cast_signed()) catch {
+            err => {
+                let _ = err
+                assert(false)
+                Vec.new<i8>()
+            },
+        }
+        assert(events.len() == 3 && events[0] == 3i8 && events[1] == 60i8 && events[2] == -1i8)
+        s10_tick_trial_spawners(mut srv)
+        assert(mtt_trial_state_name(srv, 0u8, pos) == "waiting_for_reward_ejection")
+        let updates = ph_decode_be_packets(drain_s2c(hub, player).view_of())
+        assert(updates.len() == 1 && updates[0].0 == pos && updates[0].1 == 43i32)
+        assert(!updates[0].2.contains("next_mob_spawns_at"))
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}

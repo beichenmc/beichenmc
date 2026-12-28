@@ -1,0 +1,235 @@
+/// Regression tests for B-MENU-079 wired viewer stacks: owner checks on
+/// read-only menus and locked editor top slots, typed profile and armor dye
+/// preservation on the real wire, SetMenuSlot/SetMenuStack last-write-wins,
+/// locked-slot immutability, and same-menu mid-open role transitions with
+/// atomic revocation and wire refresh.
+namespace xb_server
+
+priv fn vs_test_server() -> (bool, ServerState) {
+    let srv = ServerState.minimal(ServerConfig.default())
+    let items_json = """
+    {"items":[{"id":0,"name":"minecraft:air","class":"AirItem","max_stack_size":64,"components":"{}"},{"id":1,"name":"minecraft:stone","class":"BlockItem","max_stack_size":64,"components":"{}"},{"id":2,"name":"minecraft:dirt","class":"BlockItem","max_stack_size":64,"components":"{}"},{"id":3,"name":"minecraft:leather_chestplate","class":"ArmorItem","max_stack_size":1,"components":"{}"},{"id":4,"name":"minecraft:player_head","class":"PlayerHeadItem","max_stack_size":64,"components":"{}"}]}
+    """
+    let ireg_opt: Option<xb_data.ItemRegistry> = try {
+        .Some(xb_data.ItemRegistry.parse(std.bytes.of_str(items_json).view_of(), "mem:vs_items.json")?)
+    } catch {
+        err => { let _ = err; .None },
+    }
+    let .Some(ireg) = move ireg_opt else { return (false, move srv) }
+    srv.item_components = load_item_components(ireg)
+    srv.item_registry = .Some(move ireg)
+    (true, move srv)
+}
+
+priv fn vs_encoded_dyed_tunic(srv: ServerState, rgb: i32) -> str {
+    let .Some(id) = resolve_item_id(srv, "minecraft:leather_chestplate") else {
+        assert false
+        return ""
+    }
+    let st = menu_make_stack(srv, id, 1u8)
+    st.components.put_int("minecraft:dyed_color", rgb)
+    match plugin_stack_encode(srv, st) {
+        .Some(enc) => enc,
+        .None => {
+            assert false
+            ""
+        },
+    }
+}
+
+priv fn vs_encoded_profile_head(srv: ServerState, name: str) -> str {
+    let .Some(id) = resolve_item_id(srv, "minecraft:player_head") else {
+        assert false
+        return ""
+    }
+    let st = menu_make_stack(srv, id, 1u8)
+    let prof = xb_nbt.NbtCompound.new()
+    prof.put_str("name", xb_api.own_str(name))
+    st.components.put_compound("minecraft:profile", move prof)
+    match plugin_stack_encode(srv, st) {
+        .Some(enc) => enc,
+        .None => {
+            assert false
+            ""
+        },
+    }
+}
+
+test "read-only SetMenuStack enforces owner check and preserves typed profile and dyed_color on wire" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let layer_hub = hub.share()
+    provide { xb_net.NetTransport.Loopback(layer_hub) } {
+        let (ok, srv) = vs_test_server()
+        assert ok
+        let p = xb_net.client_connect(hub, "127.0.0.1:41951")
+        pmw_insert_session(mut srv, p, "Alice")
+
+        let batch = plugin_menu_batch_new()
+        plugin_menu_action_open(mut srv, mut batch, p.raw, "viewer/1", "Viewer", 1u8)
+        let dyed = vs_encoded_dyed_tunic(srv, 0x336699i32)
+        let head = vs_encoded_profile_head(srv, "Notch")
+
+        plugin_editor_action_stack(mut srv, mut batch, "owner_a", p.raw, "viewer/1", 0u8, dyed)
+        plugin_editor_action_stack(mut srv, mut batch, "owner_a", p.raw, "viewer/1", 1u8, head)
+        assert !srv.plugin_editors.contains(p.raw)
+
+        // Foreign owner, wrong menu id, empty owner, and out-of-range slot fail.
+        assert !viewer_stack_set(mut srv, mut batch, "owner_b", p.raw, "viewer/1", 0u8, "")
+        assert !viewer_stack_set(mut srv, mut batch, "owner_a", p.raw, "viewer/other", 0u8, dyed)
+        assert !viewer_stack_set(mut srv, mut batch, "", p.raw, "viewer/1", 0u8, dyed)
+        assert !viewer_stack_set(mut srv, mut batch, "owner_a", p.raw, "viewer/1", 9u8, dyed)
+
+        plugin_menu_batch_flush(mut srv, batch)
+        let initial = test_drain_packets(hub, p)
+        if pmw_content(initial.view_of()) is .Some(content) {
+            assert content.state_id == 1 && content.items.len() == 45u64
+            assert pmw_component_bytes(content.items[0], xb_proto.COMP_DYED_COLOR).is_some()
+            assert pmw_component_bytes(content.items[1], xb_proto.COMP_PROFILE).is_some()
+            assert !viewer_stack_role_is_editable(srv, p.raw, content.container_id, 0u64)
+        } else {
+            assert false
+        }
+
+        // SetMenuSlot on slot 0 overwrites the prior SetMenuStack (no stale shadow).
+        let over = plugin_menu_batch_new()
+        plugin_menu_action_slot(mut srv, mut over, p.raw, "viewer/1", 0u8, "minecraft:stone", 1u8, "Plain", "")
+        plugin_menu_batch_flush(mut srv, over)
+        let over_pkts = test_drain_packets(hub, p)
+        let over_slots = pmw_slots(over_pkts.view_of())
+        assert over_slots.len() == 1u64 && over_slots[0].slot == 0i16
+        assert pmw_component_bytes(over_slots[0].stack, xb_proto.COMP_DYED_COLOR).is_none()
+        assert pmw_name_matches(over_slots[0].stack, xb_proto.COMP_CUSTOM_NAME, "Plain")
+
+        // Owner can clear read-only slot 1 back to empty via SetMenuStack "".
+        let clear_b = plugin_menu_batch_new()
+        plugin_editor_action_stack(mut srv, mut clear_b, "owner_a", p.raw, "viewer/1", 1u8, "")
+        plugin_menu_batch_flush(mut srv, clear_b)
+        let clear_pkts = test_drain_packets(hub, p)
+        let clear_slots = pmw_slots(clear_pkts.view_of())
+        assert clear_slots.len() == 1u64 && clear_slots[0].slot == 1i16
+        assert xb_proto.WireItemStack.is_empty(clear_slots[0].stack)
+    }
+    std.sync.Shared.release_mutex(move layer_hub)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "SetMenuStack writes locked editor top without unlocking or mutating editor.top" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let layer_hub = hub.share()
+    provide { xb_net.NetTransport.Loopback(layer_hub) } {
+        let (ok, srv) = vs_test_server()
+        assert ok
+        let p = xb_net.client_connect(hub, "127.0.0.1:41952")
+        pmw_insert_session(mut srv, p, "Bob")
+        pew_open(mut srv, p.raw)
+        let _ = test_drain_packets(hub, p)
+
+        let batch = plugin_menu_batch_new()
+        let dyed = vs_encoded_dyed_tunic(srv, 0x11aa22i32)
+
+        // Slot 1 is locked in pew_open; slot 2 is unlocked.
+        assert !viewer_stack_set(mut srv, mut batch, "other", p.raw, "edit/1", 1u8, dyed)
+        assert viewer_stack_set(mut srv, mut batch, "owner", p.raw, "edit/1", 1u8, dyed)
+
+        // Control-tagged payload must be rejected on locked slot.
+        let fake = menu_make_stack(srv, 1u32, 1u8)
+        let tag_data = xb_nbt.NbtCompound.new()
+        tag_data.put_byte("action", 1i8)
+        fake.components.put_compound("minecraft:custom_data", move tag_data)
+        if plugin_stack_encode(srv, fake) is .Some(enc_fake) {
+            assert !viewer_stack_set(mut srv, mut batch, "owner", p.raw, "edit/1", 1u8, enc_fake)
+        } else {
+            assert false
+        }
+
+        plugin_menu_batch_flush(mut srv, batch)
+        let pkts = test_drain_packets(hub, p)
+        let slots = pmw_slots(pkts.view_of())
+        assert slots.len() == 1u64 && slots[0].slot == 1i16
+        assert pmw_component_bytes(slots[0].stack, xb_proto.COMP_DYED_COLOR).is_some()
+        assert pmw_component_bytes(slots[0].stack, xb_proto.COMP_CUSTOM_DATA).is_some()
+
+        if srv.plugin_editors.get_view(p.raw) is .Some(editor) {
+            assert plugin_editor_locked(editor.locked_slots, 1u64)
+            assert xb_menu.is_empty(editor.top[1])
+            assert plugin_editor_snapshot(srv, editor) == "v1;2|minecraft:stone|3|"
+        } else {
+            assert false
+        }
+
+        // Unlocked slot still updates real editor.top cargo.
+        let edit_b = plugin_menu_batch_new()
+        plugin_editor_action_stack(mut srv, mut edit_b, "owner", p.raw, "edit/1", 2u8, "minecraft:stone|5|")
+        plugin_menu_batch_flush(mut srv, edit_b)
+        if srv.plugin_editors.get_view(p.raw) is .Some(editor) {
+            assert editor.top[2].count == 5u8
+        } else {
+            assert false
+        }
+    }
+    std.sync.Shared.release_mutex(move layer_hub)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "same-menu mid-open role transition atomically revokes edits and refreshes wire" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let layer_hub = hub.share()
+    provide { xb_net.NetTransport.Loopback(layer_hub) } {
+        let (ok, srv) = vs_test_server()
+        assert ok
+        let p = xb_net.client_connect(hub, "127.0.0.1:41953")
+        pmw_insert_session(mut srv, p, "Cara")
+        pew_open(mut srv, p.raw)
+        let _ = test_drain_packets(hub, p)
+
+        let cid = match srv.hot_plugins.open_menus.get_view(p.raw) {
+            .Some(m) => m.container_id,
+            .None => 0i32,
+        }
+        assert cid > 0i32
+        let head = vs_encoded_profile_head(srv, "Alex")
+        let setup_b = plugin_menu_batch_new()
+        assert viewer_stack_set(mut srv, mut setup_b, "owner", p.raw, "edit/1", 1u8, head)
+        plugin_menu_batch_flush(mut srv, setup_b)
+        let _ = test_drain_packets(hub, p)
+
+        // Foreign owner cannot revoke the live editor.
+        assert !plugin_menu_revoke_editor_same_window(mut srv, p.raw, "edit/1", "other")
+        assert srv.plugin_editors.contains(p.raw)
+
+        // Legitimate owner revokes same-window editability mid-open.
+        assert plugin_menu_revoke_editor_same_window(mut srv, p.raw, "edit/1", "owner")
+        assert !srv.plugin_editors.contains(p.raw)
+        assert !viewer_stack_role_is_editable(srv, p.raw, cid, 2u64)
+
+        let refreshed = test_drain_packets(hub, p)
+        if pmw_content(refreshed.view_of()) is .Some(content) {
+            assert content.container_id == cid
+            assert content.state_id > 2
+            // Neither the old locked viewer stack nor editor.top cargo leaks.
+            assert xb_proto.WireItemStack.is_empty(content.items[1])
+            assert xb_proto.WireItemStack.is_empty(content.items[2])
+        } else {
+            assert false
+        }
+
+        // Replacing with a new menu also clears prior viewer stacks.
+        let reopen_b = plugin_menu_batch_new()
+        plugin_menu_action_open(mut srv, mut reopen_b, p.raw, "edit/2", "Edit2", 1u8)
+        let cid2 = match srv.hot_plugins.open_menus.get_view(p.raw) {
+            .Some(m) => m.container_id,
+            .None => 0i32,
+        }
+        assert cid2 != cid
+        plugin_menu_batch_flush(mut srv, reopen_b)
+        let reopen_pkts = test_drain_packets(hub, p)
+        if pmw_content(reopen_pkts.view_of()) is .Some(content2) {
+            assert xb_proto.WireItemStack.is_empty(content2.items[1])
+            assert !viewer_stack_role_is_editable(srv, p.raw, cid2, 1u64)
+        } else {
+            assert false
+        }
+    }
+    std.sync.Shared.release_mutex(move layer_hub)
+    std.sync.Shared.release_mutex(move hub)
+}

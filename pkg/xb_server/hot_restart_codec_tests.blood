@@ -1,0 +1,391 @@
+/// Hot-restart gamerule trailers and compatibility with earlier stage 7 streams.
+namespace xb_server
+
+test "stage7 hot codec roundtrips tnt_explodes and spectators_generate_chunks with legacy fallback" {
+    let srv = ServerState.minimal(ServerConfig.default())
+    srv.stage7.gamerules.tnt_explodes = false
+    srv.stage7.gamerules.spectators_generate_chunks = false
+    srv.stage7.gamerules.allow_entering_nether_using_portals = false
+    srv.stage7.gamerules.do_mob_loot = false
+    srv.stage9.stream_cursor = 11u64
+
+    let s7_buf = std.bytes.Bytes.new()
+    let enc_ok = try {
+        put_stage7(mut s7_buf, srv)?
+        true
+    } catch {
+        err => { let _ = err; false },
+    }
+    assert(enc_ok)
+
+    // Current stream: [core][S7_GR_EXT2 (15B)][S7_GR_EXT (13B)][stage9]
+    let full_buf = std.bytes.Bytes.new()
+    full_buf.push_bytes(s7_buf.view_of())
+    put_stage9(mut full_buf, srv)
+    let full_view = full_buf.view_of()
+    let fr = hr_new(full_view)
+    let srv2 = ServerState.minimal(ServerConfig.default())
+    let dec_ok = try {
+        read_stage7(mut fr, mut srv2)?
+        read_stage9(mut fr, mut srv2)?
+        true
+    } catch {
+        err => { let _ = err; false },
+    }
+    assert(dec_ok)
+    assert(!srv2.stage7.gamerules.tnt_explodes)
+    assert(!srv2.stage7.gamerules.spectators_generate_chunks)
+    assert(!srv2.stage7.gamerules.allow_entering_nether_using_portals)
+    assert(!srv2.stage7.gamerules.do_mob_loot)
+    assert(srv2.stage9.stream_cursor == 11u64)
+
+    // Pre-trailer schema-8 stream: omit both trailers.
+    assert(s7_buf.len() >= 28u64)
+    let core_len = s7_buf.len() - 28u64
+    let legacy_buf = std.bytes.Bytes.new()
+    legacy_buf.push_bytes(s7_buf.view_of()[0u64..core_len])
+    put_stage9(mut legacy_buf, srv)
+    let legacy_view = legacy_buf.view_of()
+    let lr = hr_new(legacy_view)
+    let srv3 = ServerState.minimal(ServerConfig.default())
+    let leg_ok = try {
+        read_stage7(mut lr, mut srv3)?
+        read_stage9(mut lr, mut srv3)?
+        true
+    } catch {
+        err => { let _ = err; false },
+    }
+    assert(leg_ok)
+    assert(srv3.stage7.gamerules.tnt_explodes)
+    assert(srv3.stage7.gamerules.spectators_generate_chunks)
+    assert(srv3.stage7.gamerules.allow_entering_nether_using_portals)
+    assert(srv3.stage7.gamerules.do_mob_loot)
+    assert(srv3.stage9.stream_cursor == 11u64)
+
+    // Prior S7_GR_EXT-only stream: retain the final mob loot trailer.
+    let ext1_start = s7_buf.len() - 13u64
+    let v1_buf = std.bytes.Bytes.new()
+    v1_buf.push_bytes(s7_buf.view_of()[0u64..core_len])
+    v1_buf.push_bytes(s7_buf.view_of()[ext1_start..s7_buf.len()])
+    put_stage9(mut v1_buf, srv)
+    let v1_view = v1_buf.view_of()
+    let v1r = hr_new(v1_view)
+    let srv4 = ServerState.minimal(ServerConfig.default())
+    let v1_ok = try {
+        read_stage7(mut v1r, mut srv4)?
+        read_stage9(mut v1r, mut srv4)?
+        true
+    } catch {
+        err => { let _ = err; false },
+    }
+    assert(v1_ok)
+    assert(srv4.stage7.gamerules.tnt_explodes)
+    assert(srv4.stage7.gamerules.spectators_generate_chunks)
+    assert(!srv4.stage7.gamerules.do_mob_loot)
+    assert(srv4.stage9.stream_cursor == 11u64)
+
+    // Version 1 of the second extension has no portal flag.
+    let old = std.bytes.Bytes.new()
+    old.push_bytes(s7_buf.view_of()[0u64..core_len])
+    put_u32(mut old, S7_GR_EXT2_MAGIC_LO)
+    put_u32(mut old, S7_GR_EXT2_MAGIC_HI)
+    put_u32(mut old, 1u32)
+    put_bool(mut old, true)
+    put_bool(mut old, false)
+    old.push_bytes(s7_buf.view_of()[ext1_start..s7_buf.len()])
+    put_stage9(mut old, srv)
+    let old_view = old.view_of()
+    let old_reader = hr_new(old_view)
+    read_stage7(mut old_reader, mut srv2)?
+    read_stage9(mut old_reader, mut srv2)?
+    assert(srv2.stage7.gamerules.tnt_explodes)
+    assert(!srv2.stage7.gamerules.spectators_generate_chunks)
+    assert(srv2.stage7.gamerules.allow_entering_nether_using_portals)
+    assert(!srv2.stage7.gamerules.do_mob_loot)
+    assert(srv2.stage9.stream_cursor == 11u64)
+
+    // Unsupported S7_GR_EXT2 version must fail with BadVersion.
+    let bad_ver_buf = std.bytes.Bytes.new()
+    bad_ver_buf.push_bytes(s7_buf.view_of()[0u64..core_len])
+    put_u32(mut bad_ver_buf, S7_GR_EXT2_MAGIC_LO)
+    put_u32(mut bad_ver_buf, S7_GR_EXT2_MAGIC_HI)
+    put_u32(mut bad_ver_buf, 99u32)
+    put_bool(mut bad_ver_buf, false)
+    put_bool(mut bad_ver_buf, false)
+    let bad_ver_view = bad_ver_buf.view_of()
+    let bvr = hr_new(bad_ver_view)
+    let srv5 = ServerState.minimal(ServerConfig.default())
+    let bad_ver_res: Result<(), HotBridgeError> = try {
+        read_stage7(mut bvr, mut srv5)?
+        .Ok(())
+    } catch {
+        e => .Err(e),
+    }
+    assert(bad_ver_res == .Err(.BadVersion))
+
+    // Version 1 requires both flags; version 2 additionally requires the portal flag.
+    let trunc_buf = std.bytes.Bytes.new()
+    trunc_buf.push_bytes(s7_buf.view_of()[0u64..core_len])
+    put_u32(mut trunc_buf, S7_GR_EXT2_MAGIC_LO)
+    put_u32(mut trunc_buf, S7_GR_EXT2_MAGIC_HI)
+    put_u32(mut trunc_buf, 1u32)
+    put_bool(mut trunc_buf, false)
+    let trunc_view = trunc_buf.view_of()
+    let tr = hr_new(trunc_view)
+    let srv6 = ServerState.minimal(ServerConfig.default())
+    let trunc_res: Result<(), HotBridgeError> = try {
+        read_stage7(mut tr, mut srv6)?
+        .Ok(())
+    } catch {
+        e => .Err(e),
+    }
+    assert(trunc_res == .Err(.Truncated))
+
+    let missing_portal = s7_buf.view_of()[0u64..(ext1_start - 1u64)]
+    let pr = hr_new(missing_portal)
+    let portal_res: Result<(), HotBridgeError> = try {
+        read_stage7(mut pr, mut srv6)?
+        .Ok(())
+    } catch {
+        e => .Err(e),
+    }
+    assert(portal_res == .Err(.Truncated))
+}
+
+priv fn put_test_wb_entry(
+    mut b: std.bytes.Bytes,
+    dim_key: str,
+    wb: xb_rules.WorldBorder,
+) {
+    put_str(mut b, dim_key)
+    put_f64(mut b, wb.center_x)
+    put_f64(mut b, wb.center_z)
+    put_f64(mut b, wb.size)
+    put_f64(mut b, wb.target_size)
+    put_u64(mut b, wb.lerp_start_tick)
+    put_u64(mut b, wb.lerp_duration_ticks)
+    put_f64(mut b, wb.damage_per_block)
+    put_f64(mut b, wb.damage_safe_zone)
+    put_i32(mut b, wb.warning_blocks)
+    put_i32(mut b, wb.warning_time)
+}
+
+test "stage10 hot codec roundtrips per-dimension world borders with legacy and absent safety" {
+    provide { std.sys.MemFs } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        srv.tick = 60u64
+        srv.stage7.world_border.set_size(800.0)
+        srv.stage7.world_border.warning_time = 240i32
+        assert(managed_create(mut srv, "arena", "normal", "void", 7i64))
+        let .Some(arena_dim) = managed_resolve(srv, "arena") else {
+            assert(false)
+            return
+        }
+        let arena_code: u8 = match arena_dim {
+            .Custom(c) => c,
+            _ => {
+                assert(false)
+                return
+            },
+        }
+        let nether_wb = xb_rules.WorldBorder.with_center_and_size(-5.0, 15.0, 1000.0)
+        nether_wb.start_lerp(200.0, 100u64, 10u64)
+        nether_wb.damage_per_block = 0.5
+        nether_wb.damage_safe_zone = 3.0
+        nether_wb.warning_blocks = 9i32
+        nether_wb.warning_time = 180i32
+        srv.stage7.world_borders.insert(1u8, move nether_wb)
+
+        let end_wb = xb_rules.WorldBorder.with_center_and_size(0.0, 0.0, 350.0)
+        end_wb.warning_time = 300i32
+        srv.stage7.world_borders.insert(2u8, move end_wb)
+
+        let arena_wb = xb_rules.WorldBorder.with_center_and_size(42.0, -42.0, 120.0)
+        arena_wb.start_lerp(220.0, 50u64, 40u64)
+        arena_wb.warning_time = 120i32
+        srv.stage7.world_borders.insert(arena_code, move arena_wb)
+        srv.stage6.bell_resonations.insert(123i64, S6BellRes { ring_tick: 77u64, stage: 2u8 })
+
+        // Current stream: [stage10 incl. MLV1][WBD1][DTR1][stage6]
+        let s10_buf = std.bytes.Bytes.new()
+        let enc_ok = try {
+            put_stage10(mut s10_buf, srv)?
+            put_stage6(mut s10_buf, srv)?
+            true
+        } catch {
+            err => { let _ = err; false },
+        }
+        assert(enc_ok)
+
+        let srv2 = ServerState.minimal(ServerConfig.default())
+        srv2.tick = 60u64
+        srv2.stage7.world_border.set_size(900.0)
+        srv2.stage7.world_border.warning_time = 300i32
+        let full_view = s10_buf.view_of()
+        let r = hr_new(full_view)
+        let dec_ok = try {
+            let _ = read_stage10(mut r, mut srv2)?
+            read_stage6(mut r, mut srv2)?
+            true
+        } catch {
+            err => { let _ = err; false },
+        }
+        assert(dec_ok)
+        assert(srv2.stage7.world_border.size == 900.0)
+        assert(srv2.stage7.world_border.warning_time == 300i32)
+        assert(!srv2.stage7.world_borders.contains(0u8))
+        assert(srv2.stage7.world_borders.len() == 3u64)
+        if srv2.stage7.world_borders.get_view(1u8) is .Some(nwb) {
+            assert(nwb.center_x == -5.0)
+            assert(nwb.center_z == 15.0)
+            assert(nwb.current_size(60u64) == 600.0)
+            assert(nwb.target_size == 200.0)
+            assert(nwb.lerp_start_tick == 10u64)
+            assert(nwb.lerp_duration_ticks == 100u64)
+            assert(nwb.damage_per_block == 0.5)
+            assert(nwb.damage_safe_zone == 3.0)
+            assert(nwb.warning_blocks == 9i32)
+            assert(nwb.warning_time == 180i32)
+        } else {
+            assert(false)
+        }
+        if srv2.stage7.world_borders.get_view(2u8) is .Some(ewb) {
+            assert(ewb.size == 350.0)
+            assert(ewb.target_size == 350.0)
+            assert(ewb.lerp_duration_ticks == 0u64)
+            assert(ewb.warning_time == 300i32)
+        } else {
+            assert(false)
+        }
+        if srv2.stage7.world_borders.get_view(arena_code) is .Some(awb) {
+            assert(awb.center_x == 42.0)
+            assert(awb.center_z == -42.0)
+            assert(awb.current_size(60u64) == 160.0)
+            assert(awb.target_size == 220.0)
+            assert(awb.lerp_start_tick == 40u64)
+            assert(awb.lerp_duration_ticks == 50u64)
+            assert(awb.warning_time == 120i32)
+        } else {
+            assert(false)
+        }
+        if srv2.stage6.bell_resonations.get_view(123i64) is .Some(br) {
+            assert(br.ring_tick == 77u64)
+            assert(br.stage == 2u8)
+        } else {
+            assert(false)
+        }
+
+        // Empty WBD1 trailer clears pre-existing disk-loaded entries.
+        let empty_srv = ServerState.minimal(ServerConfig.default())
+        let empty_buf = std.bytes.Bytes.new()
+        let empty_enc_ok = try {
+            put_stage10(mut empty_buf, empty_srv)?
+            put_stage6(mut empty_buf, srv)?
+            true
+        } catch {
+            err => { let _ = err; false },
+        }
+        assert(empty_enc_ok)
+        let empty_view = empty_buf.view_of()
+        let er = hr_new(empty_view)
+        let empty_dec_ok = try {
+            let _ = read_stage10(mut er, mut srv2)?
+            read_stage6(mut er, mut srv2)?
+            true
+        } catch {
+            err => { let _ = err; false },
+        }
+        assert(empty_dec_ok)
+        assert(srv2.stage7.world_borders.is_empty())
+
+        // Absent custom world is skipped safely; pre-WBD1 stream leaves existing borders intact.
+        let custom_wb = xb_rules.WorldBorder.with_center_and_size(1.0, 2.0, 500.0)
+        custom_wb.warning_time = 200i32
+        let absent_buf = std.bytes.Bytes.new()
+        put_u32(mut absent_buf, S7_WB_EXT_MAGIC_LO)
+        put_u32(mut absent_buf, S7_WB_EXT_MAGIC_HI)
+        put_u32(mut absent_buf, S7_WB_EXT_VERSION)
+        put_u32(mut absent_buf, 2u32)
+        put_test_wb_entry(mut absent_buf, "minecraft:missing", custom_wb)
+        put_test_wb_entry(mut absent_buf, "minecraft:the_nether", custom_wb)
+        let srv3 = ServerState.minimal(ServerConfig.default())
+        let absent_view = absent_buf.view_of()
+        let ar = hr_new(absent_view)
+        let absent_ok = try {
+            read_s7_wb_ext(mut ar, mut srv3)?
+            true
+        } catch {
+            err => { let _ = err; false },
+        }
+        assert(absent_ok)
+        assert(srv3.stage7.world_borders.len() == 1u64)
+        assert(srv3.stage7.world_borders.get_view(1u8).is_some())
+
+        // Pre-WBD1 stream (no magic) leaves existing world_borders untouched.
+        let legacy_buf = std.bytes.Bytes.new()
+        let legacy_enc_ok = try {
+            put_stage6(mut legacy_buf, srv)?
+            true
+        } catch {
+            err => { let _ = err; false },
+        }
+        assert(legacy_enc_ok)
+        let legacy_view = legacy_buf.view_of()
+        let lr = hr_new(legacy_view)
+        let legacy_ok = try {
+            read_s7_wb_ext(mut lr, mut srv3)?
+            read_stage6(mut lr, mut srv3)?
+            true
+        } catch {
+            err => { let _ = err; false },
+        }
+        assert(legacy_ok)
+        assert(srv3.stage7.world_borders.len() == 1u64)
+
+        // Unsupported version fails with BadVersion without clobbering existing state.
+        let bad_ver = std.bytes.Bytes.new()
+        put_u32(mut bad_ver, S7_WB_EXT_MAGIC_LO)
+        put_u32(mut bad_ver, S7_WB_EXT_MAGIC_HI)
+        put_u32(mut bad_ver, 99u32)
+        let bad_ver_view = bad_ver.view_of()
+        let bvr = hr_new(bad_ver_view)
+        let bv_res: Result<(), HotBridgeError> = try {
+            read_s7_wb_ext(mut bvr, mut srv3)?
+            .Ok(())
+        } catch {
+            e => .Err(e),
+        }
+        assert(bv_res == .Err(.BadVersion))
+        assert(srv3.stage7.world_borders.len() == 1u64)
+
+        // Overworld key inside WBD1 fails with BadValue without clobbering existing state.
+        let ow_buf = std.bytes.Bytes.new()
+        put_u32(mut ow_buf, S7_WB_EXT_MAGIC_LO)
+        put_u32(mut ow_buf, S7_WB_EXT_MAGIC_HI)
+        put_u32(mut ow_buf, S7_WB_EXT_VERSION)
+        put_u32(mut ow_buf, 1u32)
+        put_test_wb_entry(mut ow_buf, "minecraft:overworld", custom_wb)
+        let ow_view = ow_buf.view_of()
+        let owr = hr_new(ow_view)
+        let ow_res: Result<(), HotBridgeError> = try {
+            read_s7_wb_ext(mut owr, mut srv3)?
+            .Ok(())
+        } catch {
+            e => .Err(e),
+        }
+        assert(ow_res == .Err(.BadValue))
+        assert(srv3.stage7.world_borders.len() == 1u64)
+
+        // Truncated WBD1 entry fails with Truncated without clobbering existing state.
+        let trunc_view = absent_buf.view_of()[0u64..(absent_buf.len() - 1u64)]
+        let tr = hr_new(trunc_view)
+        let tr_res: Result<(), HotBridgeError> = try {
+            read_s7_wb_ext(mut tr, mut srv3)?
+            .Ok(())
+        } catch {
+            e => .Err(e),
+        }
+        assert(tr_res == .Err(.Truncated))
+        assert(srv3.stage7.world_borders.len() == 1u64)
+    }
+}

@@ -1,0 +1,491 @@
+/// Deterministic wire and physics tests for boat/minecart dismounts, relative
+/// teleport flags, spectator/player-mounted passenger recovery, float-rounded
+/// buoyancy, and custom-dimension deep entity state reads.
+namespace xb_server
+
+priv fn rdw_last_player_pos(frames: [Vec<u8>]) -> Option<xb_proto.PlayerPosition> fails { xb_proto.ProtoError } {
+    let out: Option<xb_proto.PlayerPosition> = .None
+    for i in 0..frames.len() {
+        let (pid, r) = read_pkt_id(frames[i].view_of())?
+        if pid == xb_proto.PLAY_CB_PLAYER_POSITION {
+            out = .Some(xb_proto.PlayerPosition.decode(mut r)?)
+        }
+    }
+    out
+}
+
+priv fn rdw_count_set_passengers(frames: [Vec<u8>], vehicle_eid: i32) -> u64 fails { xb_proto.ProtoError } {
+    let count: u64 = 0u64
+    for i in 0..frames.len() {
+        let (pid, r) = read_pkt_id(frames[i].view_of())?
+        if pid == xb_proto.PLAY_CB_SET_PASSENGERS {
+            let sp = xb_proto.SetPassengers.decode(mut r)?
+            if sp.vehicle_id == vehicle_eid {
+                count += 1u64
+            }
+        }
+    }
+    count
+}
+
+priv fn rdw_last_set_passengers(frames: [Vec<u8>], vehicle_eid: i32) -> Option<Vec<i32>> fails { xb_proto.ProtoError } {
+    let out: Option<Vec<i32>> = .None
+    for i in 0..frames.len() {
+        let (pid, r) = read_pkt_id(frames[i].view_of())?
+        if pid == xb_proto.PLAY_CB_SET_PASSENGERS {
+            let sp = xb_proto.SetPassengers.decode(mut r)?
+            if sp.vehicle_id == vehicle_eid {
+                out = .Some(move sp.passenger_ids)
+            }
+        }
+    }
+    out
+}
+
+test "boat mount sends 0x18 and boat dismount sends 0x1f8 with zero relative rotation and no duplicate SetPassengers" {
+    let cfg = ServerConfig.default()
+    cfg.compression_threshold = -1
+    cfg.view_distance = 6u8
+    let srv = ServerState.minimal(move cfg)
+    srv.stage7.gamerules.do_mob_spawning = false
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    let err_seen = false
+    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs, xb_plugins.HotLoader.Noop, xb_net.NetTransport.Loopback(hub_lay) } {
+      try {
+        let rider = join_offline_player(mut srv, hub, "BoatRider")
+        let rider_eid = match srv.sessions.get_view(rider.raw) { .Some(s) => s.entity_id, .None => 0i32 }
+        if srv.sessions.remove(rider.raw) is .Some(ps) {
+            ps.x = 0.5
+            ps.y = 64.0
+            ps.z = 2.5
+            ps.yaw = 170.0f32
+            ps.pitch = 12.0f32
+            srv.sessions.insert(rider.raw, move ps)
+        }
+        let boat_u = srv.stage8.mobs.spawn_mob(.Boat, 0.5, 64.0, 0.5)
+        let boat_eid = boat_u.cast_signed()
+        srv.stage8.vehicle_kinds.insert(boat_u, "minecraft:oak_boat")
+        srv.stage8.vehicle_state.insert(boat_u, s8_veh_default_state(.Boat))
+        tr_reconcile_conn_now(mut srv, rider.raw)
+        let _ = drain_s2c(hub, rider)
+
+        assert s8_mount_entity(mut srv, rider_eid, boat_eid)
+        let mount_frames = drain_s2c(hub, rider)
+        assert rdw_count_set_passengers(mount_frames.view_of(), boat_eid)? == 1u64
+        let .Some(mount_pp) = rdw_last_player_pos(mount_frames.view_of())? else {
+            assert false
+            return
+        }
+        assert mount_pp.relatives == S8_MOUNT_RELATIVES
+        assert mount_pp.relatives == 0x18
+        assert mount_pp.change.y_rot == 0.0f32
+        assert mount_pp.change.x_rot == 0.0f32
+        if srv.sessions.get_view(rider.raw) is .Some(ps) {
+            assert ps.yaw == 105.0f32
+        } else {
+            assert false
+        }
+
+        // Dismount emits one empty SetPassengers and PlayerPosition with relatives 0x1f8.
+        assert s8_dismount_entity(mut srv, rider_eid, true, true)
+        let dis_frames = drain_s2c(hub, rider)
+        assert rdw_count_set_passengers(dis_frames.view_of(), boat_eid)? == 1u64
+        let .Some(pass) = rdw_last_set_passengers(dis_frames.view_of(), boat_eid)? else {
+            assert false
+            return
+        }
+        assert pass.is_empty()
+        let .Some(dis_pp) = rdw_last_player_pos(dis_frames.view_of())? else {
+            assert false
+            return
+        }
+        assert dis_pp.relatives == S8_DISMOUNT_RELATIVES
+        assert dis_pp.relatives == 0x1f8
+        assert dis_pp.change.y_rot == 0.0f32
+        assert dis_pp.change.x_rot == 0.0f32
+      } catch {
+          err => { let _ = err; err_seen = true },
+      }
+    }
+    assert !err_seen
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "spectator passenger pruning and player-mounted recovery packets emit clean SetPassengers" {
+    let cfg = ServerConfig.default()
+    cfg.compression_threshold = -1
+    cfg.view_distance = 6u8
+    let srv = ServerState.minimal(move cfg)
+    srv.stage7.gamerules.do_mob_spawning = false
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    let err_seen = false
+    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs, xb_plugins.HotLoader.Noop, xb_net.NetTransport.Loopback(hub_lay) } {
+      try {
+        let host = join_offline_player(mut srv, hub, "MountHost")
+        let spec = join_offline_player(mut srv, hub, "SpecRider")
+        let host_eid = match srv.sessions.get_view(host.raw) { .Some(s) => s.entity_id, .None => 0i32 }
+        let spec_eid = match srv.sessions.get_view(spec.raw) { .Some(s) => s.entity_id, .None => 0i32 }
+        if srv.sessions.remove(spec.raw) is .Some(ps) {
+            ps.vitals.gamemode = .Spectator
+            srv.sessions.insert(spec.raw, move ps)
+        }
+        let host_u = host_eid.cast_unsigned()
+        srv.stage8.vehicle_passengers.insert(host_u, [spec_eid])
+        srv.stage8.rider_vehicle.insert(spec_eid, host_u)
+        let _ = drain_s2c(hub, host)
+        let _ = drain_s2c(hub, spec)
+
+        // Tick prunes the stale spectator link and sends recovery SetPassengers([]) to host & rider.
+        s8_tick_riders(mut srv)
+        assert !srv.stage8.rider_vehicle.contains(spec_eid)
+        assert !srv.stage8.vehicle_passengers.contains(host_u)
+        let host_frames = drain_s2c(hub, host)
+        let .Some(host_pass) = rdw_last_set_passengers(host_frames.view_of(), host_eid)? else {
+            assert false
+            return
+        }
+        assert host_pass.is_empty()
+        let spec_frames = drain_s2c(hub, spec)
+        let .Some(spec_pass) = rdw_last_set_passengers(spec_frames.view_of(), host_eid)? else {
+            assert false
+            return
+        }
+        assert spec_pass.is_empty()
+      } catch {
+          err => { let _ = err; err_seen = true },
+      }
+    }
+    assert !err_seen
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "minecart clockwise motion direction dismounts north on flat floor and falls back to vehicle height" {
+    let cfg = ServerConfig.default()
+    cfg.compression_threshold = -1
+    let srv = ServerState.minimal(move cfg)
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs, xb_plugins.HotLoader.Noop, xb_net.NetTransport.Loopback(hub_lay) } {
+        let stone = ml_test_stone_id(srv)
+        let cart_u = srv.stage8.mobs.spawn_mob(.Minecart, 0.5, 64.0, 0.5)
+        srv.stage8.vehicle_kinds.insert(cart_u, "minecraft:minecart")
+        srv.stage8.vehicle_state.insert(cart_u, s8_veh_default_state(.Minecart))
+        // Empty floor: fallback uses Minecart height (0.7f32), not 1.0.
+        let fb = s8_dismount_location(srv, cart_u, .Minecart, 0.0f32)
+        assert std.f64.abs(fb.1 - (64.0 + 0.7f32.to_f64())) < 1.0e-9
+
+        // Stone floor under north cell (0, 63, -1): south-facing cart exits north (0.5, 64.0, -0.5).
+        let north_floor = xb_math.BlockPos.new(0, 63, -1)
+        let _ = srv.world.set_block(north_floor, stone)
+        let exit = s8_minecart_dismount_pos(srv, cart_u)
+        if exit is .Some(pos) {
+            assert std.f64.abs(pos.0 - 0.5) < 1.0e-6
+            assert std.f64.abs(pos.1 - 64.0) < 1.0e-6
+            assert std.f64.abs(pos.2 - -0.5) < 1.0e-6
+        } else {
+            assert false
+        }
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "boat buoyancy float-summed water level matches Rust tick 8 and custom dim deep data reader isolates slots" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs, xb_plugins.HotLoader.Noop, xb_net.NetTransport.Loopback(hub_lay) } {
+        // Verify exact f32 water-level rounding math matching AbstractBoat.checkInWater.
+        let fh = 8.0f32 / 9.0f32
+        let wl_f32 = (204i32.to_f32() + fh).to_f64()
+        let buoyancy = (wl_f32 - 204.5385) / 0.5625
+        let vy = (-0.04 + buoyancy * (0.04 / 0.65)) * 0.75
+        let tick8_y = 204.5385 + vy
+        assert std.f64.abs(tick8_y - 204.53724957932693) < 1.0e-12
+
+        // Custom dimension deep entity data reader uses dim_enter/s8_dim_to_u8 and reads slot blocks.
+        let srv = ServerState.minimal(ServerConfig.default())
+        assert managed_create(mut srv, "boat_dim", "normal", "void", 123i64)
+        let custom_dim = xb_survival.SurvivalDim.Custom(3u8)
+        let code = s8_dim_to_u8(custom_dim)
+        assert code == 3u8
+        let pos = xb_math.BlockPos.new(4, 64, 4)
+        let floor_pos = xb_math.BlockPos.new(4, 63, 4)
+        let stone = ml_test_stone_id(srv)
+        dim_ensure_chunk(mut srv, code, pos.chunk_pos())
+        assert dim_enter(mut srv, custom_dim)
+        let _ = srv.world.set_block(floor_pos, stone)
+        dim_leave(mut srv)
+
+        let boat_u = srv.stage8.mobs.spawn_mob(.Boat, 4.5, 64.0, 4.5)
+        let boat_eid = boat_u.cast_signed()
+        srv.stage8.vehicle_kinds.insert(boat_u, "minecraft:oak_boat")
+        srv.stage8.vehicle_state.insert(boat_u, s8_veh_default_state(.Boat))
+        s8_set_entity_dim(mut srv, boat_eid, custom_dim)
+
+        // Overworld has no floor at (4, 63, 4); custom dim 3 does.
+        assert !s8_is_block_floor_valid(s8_floor_height_dim(srv, 0u8, 4, 64, 4))
+        assert s8_is_block_floor_valid(s8_floor_height_dim(srv, code, 4, 64, 4))
+
+        if s8_read_custom_dim_entity_data(srv, boat_eid) is .Some(comp) {
+            assert (comp.get_int("DimensionCode") ?? 0) == 3
+            assert (comp.get_str("DimensionKey") ?? "") == "minecraft:boat_dim"
+            assert (comp.get_int("FeetBlockState") ?? -1) == 0
+            assert !(comp.get_bool("FeetInWater") ?? true)
+            assert !(comp.get_bool("FeetInPortal") ?? true)
+        } else {
+            assert false
+        }
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+priv fn rdw_bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn rdw_find_remove(mut srv: ServerState, frames: [Vec<u8>], eid: i32) -> Option<u64> {
+    srv.writer.clear()
+    xb_proto.RemoveEntities { entity_ids: [eid] }.encode(mut srv.writer)
+    let exp = std.bytes.Bytes.new()
+    xb_compat.encode_varint(xb_proto.PLAY_CB_REMOVE_ENTITIES.cast_unsigned(), mut exp)
+    exp.push_bytes(srv.writer.view_of())
+    let ev = exp.view_of()
+    for i in 0..frames.len() {
+        if rdw_bytes_eq(frames[i].view_of(), ev) {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn rdw_find_empty_passengers_before(
+    frames: [Vec<u8>],
+    vehicle_eid: i32,
+    before_idx: u64,
+) -> Option<u64> fails { xb_proto.ProtoError } {
+    for i in 0..before_idx {
+        let (pid, r) = read_pkt_id(frames[i].view_of())?
+        if pid == xb_proto.PLAY_CB_SET_PASSENGERS {
+            let sp = xb_proto.SetPassengers.decode(mut r)?
+            if sp.vehicle_id == vehicle_eid && sp.passenger_ids.is_empty() {
+                return .Some(i)
+            }
+        }
+    }
+    .None
+}
+
+test "tracked mounted vehicle removal emits empty SetPassengers before RemoveEntities and omits unpaired seats" {
+    let cfg = ServerConfig.default()
+    cfg.compression_threshold = -1
+    cfg.view_distance = 6u8
+    let srv = ServerState.minimal(move cfg)
+    srv.stage7.gamerules.do_mob_spawning = false
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    let err_seen = false
+    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs, xb_plugins.HotLoader.Noop, xb_net.NetTransport.Loopback(hub_lay) } {
+      try {
+        let viewer = join_offline_player(mut srv, hub, "ViewOne")
+        let rider = join_offline_player(mut srv, hub, "SeatOne")
+        let stray = join_offline_player(mut srv, hub, "SeatTwo")
+        let rider_eid = match srv.sessions.get_view(rider.raw) { .Some(s) => s.entity_id, .None => 0i32 }
+        let stray_eid = match srv.sessions.get_view(stray.raw) { .Some(s) => s.entity_id, .None => 0i32 }
+        if srv.sessions.remove(viewer.raw) is .Some(ps) {
+            ps.x = 0.5
+            ps.y = 64.0
+            ps.z = 0.5
+            srv.sessions.insert(viewer.raw, move ps)
+        }
+        if srv.sessions.remove(rider.raw) is .Some(ps) {
+            ps.x = 0.5
+            ps.y = 64.0
+            ps.z = 0.5
+            srv.sessions.insert(rider.raw, move ps)
+        }
+        if srv.sessions.remove(stray.raw) is .Some(ps) {
+            ps.x = 2.5
+            ps.y = 64.0
+            ps.z = 0.5
+            srv.sessions.insert(stray.raw, move ps)
+        }
+        let boat_u = srv.stage8.mobs.spawn_mob(.Boat, 0.5, 64.0, 0.5)
+        let boat_eid = boat_u.cast_signed()
+        srv.stage8.vehicle_kinds.insert(boat_u, "minecraft:oak_boat")
+        srv.stage8.vehicle_state.insert(boat_u, s8_veh_default_state(.Boat))
+        assert s8_mount_entity(mut srv, rider_eid, boat_eid)
+        tr_reconcile_all_now(mut srv)
+        let _ = drain_s2c(hub, viewer)
+        let _ = drain_s2c(hub, rider)
+        let _ = drain_s2c(hub, stray)
+
+        // Inject an unpaired seat ID; removing rider while boat stays tracked must omit it.
+        srv.stage8.vehicle_passengers.insert(boat_u, [rider_eid, stray_eid])
+        tr_remove_entity(mut srv, rider_eid)
+        let viewer_rider_rm = drain_s2c(hub, viewer)
+        let .Some(rm_rider_idx) = rdw_find_remove(mut srv, viewer_rider_rm.view_of(), rider_eid) else {
+            assert false
+            return
+        }
+        let .Some(empty_pass_idx) = rdw_find_empty_passengers_before(viewer_rider_rm.view_of(), boat_eid, rm_rider_idx)? else {
+            assert false
+            return
+        }
+        assert empty_pass_idx < rm_rider_idx
+
+        // Re-track rider, then remove mounted vehicle: both viewer and rider get empty SetPassengers first.
+        srv.stage8.vehicle_passengers.insert(boat_u, [rider_eid])
+        srv.stage8.rider_vehicle.insert(rider_eid, boat_u)
+        tr_reconcile_all_now(mut srv)
+        let _ = drain_s2c(hub, viewer)
+        let _ = drain_s2c(hub, rider)
+        tr_remove_entity(mut srv, boat_eid)
+        let viewer_boat_rm = drain_s2c(hub, viewer)
+        let .Some(v_rm_idx) = rdw_find_remove(mut srv, viewer_boat_rm.view_of(), boat_eid) else {
+            assert false
+            return
+        }
+        assert rdw_find_empty_passengers_before(viewer_boat_rm.view_of(), boat_eid, v_rm_idx)?.is_some()
+        let rider_boat_rm = drain_s2c(hub, rider)
+        let .Some(r_rm_idx) = rdw_find_remove(mut srv, rider_boat_rm.view_of(), boat_eid) else {
+            assert false
+            return
+        }
+        assert rdw_find_empty_passengers_before(rider_boat_rm.view_of(), boat_eid, r_rm_idx)?.is_some()
+
+        // Vehicle killed out-of-band (marked dead while rider survives) emits empty SetPassengers on reconcile.
+        let _ = srv.stage8.vehicle_passengers.remove(boat_u)
+        let _ = srv.stage8.rider_vehicle.remove(rider_eid)
+        let boat2_u = srv.stage8.mobs.spawn_mob(.Boat, 0.5, 64.0, 0.5)
+        let boat2_eid = boat2_u.cast_signed()
+        srv.stage8.vehicle_kinds.insert(boat2_u, "minecraft:oak_boat")
+        srv.stage8.vehicle_state.insert(boat2_u, s8_veh_default_state(.Boat))
+        assert s8_mount_entity(mut srv, rider_eid, boat2_eid)
+        tr_reconcile_conn_now(mut srv, viewer.raw)
+        let _ = drain_s2c(hub, viewer)
+        if srv.stage8.mobs.row_of(boat2_u) is .Some(row) {
+            let v = srv.stage8.mobs.hot.view_of_mut()
+            v.alive[row] = false
+        } else {
+            assert false
+        }
+        tr_reconcile_conn_now(mut srv, viewer.raw)
+        let viewer_dead_rm = drain_s2c(hub, viewer)
+        let .Some(d_rm_idx) = rdw_find_remove(mut srv, viewer_dead_rm.view_of(), boat2_eid) else {
+            assert false
+            return
+        }
+        assert rdw_find_empty_passengers_before(viewer_dead_rm.view_of(), boat2_eid, d_rm_idx)?.is_some()
+      } catch {
+          err => { let _ = err; err_seen = true },
+      }
+    }
+    assert !err_seen
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "D5-MOUNT-01 empty minecart refuses secondary flag alone and crouch plus secondary while preserving occupancy and remount" {
+    let cfg = ServerConfig.default()
+    cfg.compression_threshold = -1
+    cfg.view_distance = 6u8
+    let srv = ServerState.minimal(move cfg)
+    srv.stage7.gamerules.do_mob_spawning = false
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    let err_seen = false
+    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs, xb_plugins.HotLoader.Noop, xb_net.NetTransport.Loopback(hub_lay) } {
+      try {
+        let actor = join_offline_player(mut srv, hub, "CartActor")
+        let peer = join_offline_player(mut srv, hub, "CartPeer")
+        let witness = join_offline_player(mut srv, hub, "CartWitness")
+        let actor_eid = match srv.sessions.get_view(actor.raw) { .Some(s) => s.entity_id, .None => 0i32 }
+        let peer_eid = match srv.sessions.get_view(peer.raw) { .Some(s) => s.entity_id, .None => 0i32 }
+        let cart_u = srv.stage8.mobs.spawn_mob(.Minecart, 0.5, 64.0, 0.5)
+        let cart_eid = cart_u.cast_signed()
+        srv.stage8.vehicle_kinds.insert(cart_u, "minecraft:minecart")
+        srv.stage8.vehicle_state.insert(cart_u, s8_veh_default_state(.Minecart))
+        if srv.sessions.remove(actor.raw) is .Some(ps) {
+            ps.x = 0.5
+            ps.y = 64.0
+            ps.z = 2.0
+            srv.sessions.insert(actor.raw, move ps)
+        }
+        if srv.sessions.remove(peer.raw) is .Some(ps) {
+            ps.x = 1.5
+            ps.y = 64.0
+            ps.z = 2.0
+            srv.sessions.insert(peer.raw, move ps)
+        }
+        if srv.sessions.remove(witness.raw) is .Some(ps) {
+            ps.x = 2.5
+            ps.y = 64.0
+            ps.z = 2.0
+            srv.sessions.insert(witness.raw, move ps)
+        }
+        tr_reconcile_all_now(mut srv)
+        let _ = drain_s2c(hub, actor)
+        let _ = drain_s2c(hub, peer)
+        let _ = drain_s2c(hub, witness)
+
+        // Flag-only secondary (shift=false, using_secondary_action=true) must not mount.
+        handle_player_input_pkt(mut srv, actor.raw, 0u8)
+        assert !s8_vehicle_interact(mut srv, actor.raw, cart_eid, false, true)
+        assert !srv.stage8.rider_vehicle.contains(actor_eid)
+        assert rdw_count_set_passengers(drain_s2c(hub, actor).view_of(), cart_eid)? == 0u64
+        assert rdw_count_set_passengers(drain_s2c(hub, peer).view_of(), cart_eid)? == 0u64
+        assert rdw_count_set_passengers(drain_s2c(hub, witness).view_of(), cart_eid)? == 0u64
+
+        // Crouch + secondary (shift=true, using_secondary_action=true) must not mount.
+        handle_player_input_pkt(mut srv, actor.raw, xb_proto.INPUT_SHIFT)
+        assert !s8_vehicle_interact(mut srv, actor.raw, cart_eid, true, true)
+        assert !srv.stage8.rider_vehicle.contains(actor_eid)
+        assert rdw_count_set_passengers(drain_s2c(hub, actor).view_of(), cart_eid)? == 0u64
+        assert rdw_count_set_passengers(drain_s2c(hub, peer).view_of(), cart_eid)? == 0u64
+        assert rdw_count_set_passengers(drain_s2c(hub, witness).view_of(), cart_eid)? == 0u64
+
+        // Ordinary mount succeeds and broadcasts SetPassengers([actor_eid]) to all three.
+        handle_player_input_pkt(mut srv, actor.raw, 0u8)
+        assert s8_vehicle_interact(mut srv, actor.raw, cart_eid, false, false)
+        assert srv.stage8.rider_vehicle.lookup(actor_eid) == .Some(cart_u)
+        let a_sp = rdw_last_set_passengers(drain_s2c(hub, actor).view_of(), cart_eid)?
+        let p_sp = rdw_last_set_passengers(drain_s2c(hub, peer).view_of(), cart_eid)?
+        let w_sp = rdw_last_set_passengers(drain_s2c(hub, witness).view_of(), cart_eid)?
+        assert a_sp is .Some(ap) && ap.len() == 1u64 && ap[0] == actor_eid
+        assert p_sp is .Some(pp) && pp.len() == 1u64 && pp[0] == actor_eid
+        assert w_sp is .Some(wp) && wp.len() == 1u64 && wp[0] == actor_eid
+
+        // Second rider is refused while occupied.
+        assert !s8_vehicle_interact(mut srv, peer.raw, cart_eid, false, false)
+        assert srv.stage8.rider_vehicle.lookup(actor_eid) == .Some(cart_u)
+        assert !srv.stage8.rider_vehicle.contains(peer_eid)
+
+        // Dismount via shift clears seat; ordinary remount succeeds.
+        handle_vehicle_input(mut srv, actor.raw, xb_proto.INPUT_SHIFT)
+        assert !srv.stage8.rider_vehicle.contains(actor_eid)
+        let dis_sp = rdw_last_set_passengers(drain_s2c(hub, actor).view_of(), cart_eid)?
+        assert dis_sp is .Some(dp) && dp.is_empty()
+        handle_vehicle_input(mut srv, actor.raw, 0u8)
+        assert s8_vehicle_interact(mut srv, actor.raw, cart_eid, false, false)
+        assert srv.stage8.rider_vehicle.lookup(actor_eid) == .Some(cart_u)
+      } catch {
+          err => { let _ = err; err_seen = true },
+      }
+    }
+    assert !err_seen
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}

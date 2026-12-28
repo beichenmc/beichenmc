@@ -189,6 +189,9 @@ test "status effect registry ids replacement rules and multipliers" {
     assert EffectKind.WaterBreathing.to_mc_id() == 12u32
     assert EffectKind.MiningFatigue.to_mc_id() == 3u32
     assert EffectKind.Glowing.to_mc_id() == 23u32
+    assert EffectKind.DolphinGrace.registry_name() == "dolphins_grace"
+    assert EffectKind.from_name("minecraft:dolphins_grace") == .Some(.DolphinGrace)
+    assert EffectKind.DolphinGrace.to_mc_id() == 29u32
     assert EffectKind.BadOmen.to_mc_id() == 30u32
     assert EffectKind.HeroOfTheVillage.to_mc_id() == 31u32
     assert EffectKind.Darkness.to_mc_id() == 32u32
@@ -254,6 +257,10 @@ test "status effect tick intervals expiration and poison vs wither lethality" {
     assert (d1.exhaustion_add - 0.01f32).abs() < 1.0e-6f32
     assert d1.food_add == 1
     assert (d1.sat_add - 2.0f32).abs() < 1.0e-6f32
+    let final_pulse = tick_effects(mut set, mut expired)
+    assert final_pulse.food_add == 1 && final_pulse.sat_add == 2.0f32
+    assert !has(set, .Saturation)
+    assert tick_effects(mut set, mut expired).food_add == 0
 
     // Poison II (amp 1): interval 12, non-lethal floor 1.0 HP
     let vp = PlayerVitals.new(GameMode.Survival)
@@ -310,8 +317,11 @@ test "food exhaustion fast regen normal regen starvation and golden apple" {
     assert f.exhaustion == 40.0f32
     let o0 = tick_food(mut f, 20.0f32, 20.0f32, DIFFICULTY_NORMAL, true)
     assert o0.changed
-    assert f.saturation == 0.0f32
-    assert f.food == 15
+    assert f.saturation == 4.0f32 && f.food == 20 && f.exhaustion == 36.0f32
+    for _ in 0..8 { let _ = tick_food(mut f, 20.0f32, 20.0f32, DIFFICULTY_NORMAL, true) }
+    assert f.saturation == 0.0f32 && f.food == 16 && f.exhaustion == 4.0f32
+    let no_drain = tick_food(mut f, 20.0f32, 20.0f32, DIFFICULTY_NORMAL, true)
+    assert !no_drain.changed && f.food == 16
 
 
     // Fast regen: food == 20 && sat > 0 -> every 10 ticks
@@ -593,6 +603,43 @@ test "vitals absorption fire drowning death and respawn reset" {
     assert body.fall_distance == 0.0 && body.vx == 0.0
 }
 
+test "respawn preserves valid max_health and resets health to effective max" {
+    let body = PlayerBody.new(0.5, 64.0, 0.5)
+
+    // Custom 40 HP max_health survives respawn and refills health to 40 HP.
+    let v40 = PlayerVitals.new(GameMode.Survival)
+    v40.max_health = 40.0f32
+    v40.health = 0.0f32
+    v40.absorption = 4.0f32
+    v40.dead = true
+    apply(mut v40.effects, EffectInstance.new(EffectKind.Poison, 0u8, 80))
+    respawn(mut v40, mut body, 1.5, 65.0, 2.5)
+    assert !v40.dead
+    assert v40.max_health == 40.0f32 && v40.health == 40.0f32
+    assert v40.absorption == 0.0f32 && v40.effects.is_empty()
+
+    // Default 20 HP remains 20 HP.
+    let v20 = PlayerVitals.new(GameMode.Survival)
+    v20.health = 0.0f32
+    v20.dead = true
+    respawn(mut v20, mut body, 1.5, 65.0, 2.5)
+    assert !v20.dead
+    assert v20.max_health == DEFAULT_MAX_HEALTH && v20.health == DEFAULT_MAX_HEALTH
+
+    // Non-positive or NaN max_health falls back to DEFAULT_MAX_HEALTH.
+    let v_zero = PlayerVitals.new(GameMode.Survival)
+    v_zero.max_health = 0.0f32
+    v_zero.dead = true
+    respawn(mut v_zero, mut body, 1.5, 65.0, 2.5)
+    assert v_zero.max_health == DEFAULT_MAX_HEALTH && v_zero.health == DEFAULT_MAX_HEALTH
+
+    let v_nan = PlayerVitals.new(GameMode.Survival)
+    v_nan.max_health = 0.0f32 / 0.0f32
+    v_nan.dead = true
+    respawn(mut v_nan, mut body, 1.5, 65.0, 2.5)
+    assert v_nan.max_health == DEFAULT_MAX_HEALTH && v_nan.health == DEFAULT_MAX_HEALTH
+}
+
 @budget(max_heap_allocs: 0)
 priv fn guarded_steady_tick(
     mut body: PlayerBody,
@@ -693,4 +740,103 @@ test "fuzz random player physics foods and effects invariants" (seed: u64, mut r
         assert v.food.food >= 0 && v.food.food <= MAX_FOOD_LEVEL
         assert !std.f32.is_nan(v.absorption) && v.absorption >= 0.0f32
     }
+}
+
+test "poison resistance absorption floor non-finite and fire tick timing edges" {
+    let expired: Vec<EffectKind> = Vec.with_capacity(16)
+
+    // Non-finite poison inputs are rejected without touching health.
+    let vn = PlayerVitals.new(GameMode.Survival)
+    vn.health = 5.0f32
+    assert !apply_poison_tick_damage(mut vn, std.f32.INFINITY)
+    assert !apply_poison_tick_damage(mut vn, std.f32.NAN)
+    assert vn.health == 5.0f32
+
+    // Resistance V negates poison damage; Resistance II scales 1.0 -> 0.6.
+    let vr5 = PlayerVitals.new(GameMode.Survival)
+    apply(mut vr5.effects, EffectInstance.new(EffectKind.Resistance, 4u8, 100))
+    assert !apply_poison_tick_damage(mut vr5, 1.0f32)
+    assert vr5.health == 20.0f32
+
+    let vr2 = PlayerVitals.new(GameMode.Survival)
+    apply(mut vr2.effects, EffectInstance.new(EffectKind.Resistance, 1u8, 100))
+    assert apply_poison_tick_damage(mut vr2, 1.0f32)
+    assert (vr2.health - 19.4f32).abs() < 1.0e-5f32
+
+    // Absorption is consumed before health while keeping the 1.0 HP non-lethal floor.
+    let va = PlayerVitals.new(GameMode.Survival)
+    va.health = 1.5f32
+    va.absorption = 0.5f32
+    assert apply_poison_tick_damage(mut va, 1.0f32)
+    assert va.absorption == 0.0f32 && va.health == 1.0f32 && !va.dead
+    // At 1.0 HP with remaining absorption, poison still refuses to tick.
+    va.absorption = 4.0f32
+    assert !apply_poison_tick_damage(mut va, 1.0f32)
+    assert va.absorption == 4.0f32 && va.health == 1.0f32
+
+    // Fire tick timing checks % 20 == 0 before decrementing (vanilla Entity.baseTick).
+    let vf1 = PlayerVitals.new(GameMode.Survival)
+    vf1.fire_ticks = 1
+    let o1 = tick_vitals(mut vf1, VitalsTickInput { in_water_eyes: false, difficulty: DIFFICULTY_NORMAL, natural_regen: false }, mut expired)
+    assert o1.damage_taken == 0.0f32 && vf1.fire_ticks == 0 && vf1.health == 20.0f32
+
+    let vf20 = PlayerVitals.new(GameMode.Survival)
+    vf20.fire_ticks = 20
+    let o20 = tick_vitals(mut vf20, VitalsTickInput { in_water_eyes: false, difficulty: DIFFICULTY_NORMAL, natural_regen: false }, mut expired)
+    assert o20.damage_taken == 1.0f32 && vf20.fire_ticks == 19 && vf20.health == 19.0f32
+}
+
+test "blindness blocks survival sprint but not creative sprint" {
+    let tbl = test_block_table()
+    let w = build_flat_world(BLK_STONE)
+    let food = FoodStats.new()
+    let eff = EffectSet.new()
+    apply(mut eff, EffectInstance.new(EffectKind.Blindness, 0u8, 200))
+    let in_sprint = MoveInput { forward: 1.0f32, strafe: 0.0f32, jump: false, sneak: false, sprint: true, yaw: 0.0f32, pitch: 0.0f32, elytra_active: false }
+
+    let bs = PlayerBody.new(0.5, 1.0, 0.5)
+    settle_on_ground(mut bs, eff, food, w, tbl)
+    let _ = step_player_physics(mut bs, in_sprint, eff, food, GameMode.Survival, w, tbl)
+    assert !bs.sprinting
+
+    let bc = PlayerBody.new(0.5, 1.0, 0.5)
+    settle_on_ground(mut bc, eff, food, w, tbl)
+    let _ = step_player_physics(mut bc, in_sprint, eff, food, GameMode.Creative, w, tbl)
+    assert bc.sprinting
+}
+
+test "effect_particle_color encodes ambient alpha and filters hidden particles" {
+    let reg = EffectInstance.new(EffectKind.Speed, 0u8, 200)
+    let amb = EffectInstance {
+        kind: EffectKind.Haste,
+        amplifier: 0u8,
+        duration_ticks: 200,
+        ambient: true,
+        show_particles: true,
+        show_icon: true,
+    }
+    let hid = EffectInstance {
+        kind: EffectKind.Regeneration,
+        amplifier: 0u8,
+        duration_ticks: 200,
+        ambient: false,
+        show_particles: false,
+        show_icon: true,
+    }
+    let c_reg = effect_particle_color(reg).cast_unsigned()
+    let c_amb = effect_particle_color(amb).cast_unsigned()
+    assert (c_reg >> 24u32) == 255u32
+    assert (c_amb >> 24u32) == 38u32
+    assert (c_reg & 0x00FFFFFFu32) == effect_particle_rgb(EffectKind.Speed)
+    assert (c_amb & 0x00FFFFFFu32) == effect_particle_rgb(EffectKind.Haste)
+
+    let set = EffectSet.new()
+    apply(mut set, reg)
+    apply(mut set, amb)
+    apply(mut set, hid)
+    let out: Vec<i32> = []
+    visible_effect_particle_colors(set, mut out)
+    assert out.len() == 2u64
+    assert out[0] == effect_particle_color(reg)
+    assert out[1] == effect_particle_color(amb)
 }

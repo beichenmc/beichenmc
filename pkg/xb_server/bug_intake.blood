@@ -1,0 +1,260 @@
+/// Opt-in bounded beta incident intake queue, per-player UUID cooldown table,
+/// note sanitization, and tick-start ring buffer stored on `ServerState.beta_bugs`.
+///
+/// Registration and recording are gated by `srv.config.enable_bug_reports`
+/// (environment variable `BEICHEN_BUG_REPORTS=1|true|TRUE|yes|YES`, default false).
+/// Storage is strictly memory-only with zero disk or network I/O.
+namespace xb_server
+
+pub const BUG_OP_ADMIN: u8 = 4u8
+pub const BUG_MAX_NOTE_CHARS: u64 = 280u64
+pub const BUG_COOLDOWN_SECS: u64 = 60u64
+pub const BUG_COOLDOWN_MS: u64 = 60_000u64
+pub const BUG_QUEUE_CAP: u64 = 32u64
+pub const BUG_PLAYER_MAP_CAP: u64 = 4096u64
+pub const BUG_TICK_RING_CAP: u64 = 256u64
+pub const BUG_TICK_WINDOW: u64 = 200u64
+
+/// Reason a report submission was rejected by `BetaBugs`.
+@derive(Copy, Eq, Show)
+pub enum BugReject {
+    Cooldown { secs: u64 }
+    QueueFull
+}
+
+/// One recorded server tick start `(tick, unix_ms)` in the bounded history ring.
+@derive(Copy)
+pub struct BugTickSample {
+    pub tick: u64,
+    pub unix_ms: u64,
+}
+
+/// Memory-only incident queue: bounded FIFO, UUID cooldown map, and tick ring.
+pub struct BetaBugs {
+    pub next_id: u64,
+    pub queue: Vec<str>,
+    pub last_by_player: Map<str, u64>,
+    pub dropped: u64,
+    pub tick_ring: Vec<BugTickSample>,
+    pub tick_head: u64,
+    pub tick_len: u64,
+}
+
+pub fn BetaBugs.new() -> BetaBugs {
+    BetaBugs {
+        next_id: 0u64,
+        queue: [],
+        last_by_player: Map.new(),
+        dropped: 0u64,
+        tick_ring: [],
+        tick_head: 0u64,
+        tick_len: 0u64,
+    }
+}
+
+/// Current server epoch milliseconds clamped to non-negative `u64`.
+pub fn bug_now_unix_ms(srv: ServerState) -> u64 {
+    if srv.unix_millis > 0i64 {
+        srv.unix_millis.to_u64()
+    } else {
+        0u64
+    }
+}
+
+priv fn bug_is_control(cp: u32) -> bool {
+    cp <= 0x1Fu32 || (cp >= 0x7Fu32 && cp <= 0x9Fu32)
+}
+
+/// Sanitizes a player note: strips Unicode control characters, trims leading
+/// and trailing Unicode whitespace, rejects empty results, and truncates to
+/// `BUG_MAX_NOTE_CHARS` Unicode scalar values without splitting UTF-8.
+/// Buffers at most `BUG_MAX_NOTE_CHARS` scalars even on oversized inputs.
+pub fn bug_sanitize_note(raw: str) -> Option<str> {
+    let out = std.text.Builder.with_capacity(if raw.len() < BUG_MAX_NOTE_CHARS { raw.len() } else { BUG_MAX_NOTE_CHARS })
+    let pending_ws: Vec<std.text.Char> = []
+    let count: u64 = 0u64
+    let started = false
+    let offset = 0u64
+    while offset < raw.len() {
+        let scalar = std.text.decode_char(raw, offset)
+        offset += scalar.len
+        let c = scalar.c
+        if bug_is_control(c) {
+            continue
+        }
+        if hot_is_unicode_whitespace(c) {
+            if started && count + pending_ws.len() < BUG_MAX_NOTE_CHARS {
+                pending_ws.push(c)
+            }
+            continue
+        }
+        if !pending_ws.is_empty() {
+            for wi in 0..pending_ws.len() {
+                if count >= BUG_MAX_NOTE_CHARS {
+                    break
+                }
+                let _ = out.push_scalar(pending_ws[wi])
+                count += 1u64
+            }
+            pending_ws.clear()
+        }
+        if count >= BUG_MAX_NOTE_CHARS {
+            break
+        }
+        started = true
+        let _ = out.push_scalar(c)
+        count += 1u64
+    }
+    if count == 0u64 {
+        .None
+    } else {
+        .Some(out.finish())
+    }
+}
+
+priv fn bug_elapsed_secs(now_ms: u64, last_ms: u64) -> u64 {
+    if now_ms <= last_ms {
+        0u64
+    } else {
+        (now_ms - last_ms) / 1000u64
+    }
+}
+
+priv fn bug_prune_cooldowns(mut store: BetaBugs, now_ms: u64) {
+    let expired: Vec<str> = []
+    let keys = store.last_by_player.keys_view()
+    for i in 0..keys.len() {
+        let key = keys[i]
+        if store.last_by_player.lookup(key) is .Some(last_ms) {
+            let expired_forward = now_ms >= last_ms && (now_ms - last_ms) / 1000u64 >= BUG_COOLDOWN_SECS
+            let jumped_back_far = last_ms > now_ms && last_ms - now_ms > BUG_COOLDOWN_MS
+            if expired_forward || jumped_back_far {
+                expired.push(key.clone())
+            }
+        }
+    }
+    for i in 0..expired.len() {
+        let _ = store.last_by_player.remove(expired[i])
+    }
+}
+
+/// Checks admissibility before building a chunk snapshot so rejected callers
+/// cost one lookup. Prunes expired cooldown entries at `BUG_PLAYER_MAP_CAP` and
+/// increments `dropped` only when the queue or player-cooldown table is full.
+pub fn BetaBugs.check(
+    mut store: BetaBugs,
+    player_uuid: str,
+    now_ms: u64,
+) -> Result<(), BugReject> {
+    if store.last_by_player.len() >= BUG_PLAYER_MAP_CAP {
+        bug_prune_cooldowns(mut store, now_ms)
+    }
+    if store.last_by_player.lookup(player_uuid) is .Some(last_ms) {
+        let elapsed = bug_elapsed_secs(now_ms, last_ms)
+        if elapsed < BUG_COOLDOWN_SECS {
+            return .Err(.Cooldown { secs: BUG_COOLDOWN_SECS - elapsed })
+        }
+    }
+    if store.queue.len() >= BUG_QUEUE_CAP || store.last_by_player.len() >= BUG_PLAYER_MAP_CAP {
+        store.dropped += 1u64
+        return .Err(.QueueFull)
+    }
+    .Ok(())
+}
+
+priv fn bug_stamp_report_id(report_json: str, id: u64) -> str {
+    let trimmed = report_json.trim()
+    let out = std.bytes.Bytes.with_capacity(trimmed.len() + 32u64)
+    if trimmed.len() >= 2u64 && trimmed.starts_with("{") && trimmed.ends_with("}") {
+        let inner = trimmed[1u64..(trimmed.len() - 1u64)].trim()
+        out.push_str("{\"id\":")
+        out.push_u64(id)
+        if !inner.is_empty() {
+            out.push_byte(',')
+            out.push_str(inner)
+        }
+        out.push_byte('}')
+    } else {
+        out.push_str("{\"id\":")
+        out.push_u64(id)
+        out.push_byte('}')
+    }
+    out.into_str_lossy()
+}
+
+/// Re-checks admissibility, assigns the next monotonic report ID, stamps `"id"`
+/// into the JSON object, records the player UUID cooldown timestamp, and pushes
+/// the serialized report onto the FIFO queue.
+pub fn BetaBugs.commit(
+    mut store: BetaBugs,
+    player_uuid: str,
+    now_ms: u64,
+    report_json: str,
+) -> Result<u64, BugReject> {
+    match store.check(player_uuid, now_ms) {
+        .Ok(()) => {},
+        .Err(reject) => return .Err(reject),
+    }
+    store.next_id += 1u64
+    let id = store.next_id
+    let stamped = bug_stamp_report_id(report_json, id)
+    store.last_by_player.insert(player_uuid.clone(), now_ms)
+    store.queue.push(move stamped)
+    .Ok(id)
+}
+
+/// Drains all queued report JSON strings in FIFO order without touching `dropped`.
+pub fn BetaBugs.take_all(mut store: BetaBugs) -> Vec<str> {
+    std.mem.replace(mut store.queue, [])
+}
+
+/// Records one `(tick, unix_ms)` entry in the bounded `BUG_TICK_RING_CAP` ring in O(1).
+pub fn BetaBugs.record_tick(mut store: BetaBugs, tick: u64, unix_ms: u64) {
+    let sample = BugTickSample { tick, unix_ms }
+    if store.tick_ring.len() < BUG_TICK_RING_CAP {
+        store.tick_ring.push(sample)
+        store.tick_len = store.tick_ring.len()
+    } else {
+        store.tick_ring[store.tick_head] = sample
+        store.tick_head = (store.tick_head + 1u64) % BUG_TICK_RING_CAP
+        store.tick_len = BUG_TICK_RING_CAP
+    }
+}
+
+/// Returns `(ticks, from_tick, from_unix_ms, to_unix_ms)` for the
+/// `BUG_TICK_WINDOW`-tick window ending at `now_unix_ms`, picking the exact
+/// `current_tick - BUG_TICK_WINDOW` entry or the oldest retained sample when
+/// fewer ticks are present. Returns `.None` only when no tick has been recorded.
+pub fn BetaBugs.tick_window(
+    store: BetaBugs,
+    current_tick: u64,
+    now_unix_ms: u64,
+) -> Option<(u64, u64, u64, u64)> {
+    let ring_len = store.tick_ring.len()
+    if store.tick_len == 0u64 || ring_len == 0u64 {
+        return .None
+    }
+    let count = if store.tick_len < ring_len { store.tick_len } else { ring_len }
+    let head = store.tick_head % ring_len
+    let target = if current_tick > BUG_TICK_WINDOW {
+        current_tick - BUG_TICK_WINDOW
+    } else {
+        0u64
+    }
+    for i in 0..count {
+        let s = store.tick_ring[(head + i) % ring_len]
+        if s.tick == target {
+            return .Some((BUG_TICK_WINDOW, s.tick, s.unix_ms, now_unix_ms))
+        }
+    }
+    let oldest = store.tick_ring[head]
+    .Some((BUG_TICK_WINDOW, oldest.tick, oldest.unix_ms, now_unix_ms))
+}
+
+/// Records the current tick start once per `step_tick`; no-op when disabled.
+pub fn beta_bug_tick(mut srv: ServerState) {
+    if !srv.config.enable_bug_reports {
+        return
+    }
+    srv.beta_bugs.record_tick(srv.tick, bug_now_unix_ms(srv))
+}

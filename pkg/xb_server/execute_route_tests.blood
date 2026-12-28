@@ -1,0 +1,473 @@
+/// Tests for `/execute` custom-dimension routing (`SurvivalDim.Custom(u8)`),
+/// active-dimension isolation, extended grammar clauses (`anchored`, `positioned over`,
+/// `facing entity ... [eyes|feet]`, `summon`, `on`, `store block|bossbar value|max`,
+/// `if slots|stopwatch|predicate`), permission-aware selectors, and run aliases.
+namespace xb_server
+
+test "exec_resolve_dim uses managed_resolve and never falls back to overworld" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        assert(managed_create(mut srv, "arena_a", "normal", "flat", 10i64))
+        assert(managed_create(mut srv, "nether_b", "nether", "void", 20i64))
+
+        assert(exec_resolve_dim(srv, "minecraft:overworld") is .Some(.Overworld))
+        assert(exec_resolve_dim(srv, "minecraft:the_nether") is .Some(.Nether))
+        assert(exec_resolve_dim(srv, "minecraft:the_end") is .Some(.TheEnd))
+        assert(exec_resolve_dim(srv, "arena_a") is .Some(.Custom(3u8)))
+        assert(exec_resolve_dim(srv, "minecraft:arena_a") is .Some(.Custom(3u8)))
+        assert(exec_resolve_dim(srv, "nether_b") is .Some(.Custom(4u8)))
+        assert(exec_resolve_dim(srv, "").is_none())
+        assert(exec_resolve_dim(srv, "   ").is_none())
+        assert(exec_resolve_dim(srv, "missing_dim").is_none())
+        assert(exec_resolve_dim(srv, "minecraft:missing_dim").is_none())
+        assert(s7_parse_dim_arg(srv, "minecraft:arena_a") is .Some(.Custom(3u8)))
+        assert(s7_parse_dim_arg(srv, "no_such_dim").is_none())
+        assert(!exec_dim_is_loaded(srv, .Custom(99u8)))
+        assert(exec_dim_key(srv, .Custom(3u8)) == .Some("minecraft:arena_a"))
+        assert(exec_dim_key(srv, .Custom(99u8)).is_none())
+
+        assert(exec_dim_teleport_scale(srv, .Overworld, .Nether) == .Some(0.125))
+        assert(exec_dim_teleport_scale(srv, .Nether, .Overworld) == .Some(8.0))
+        assert(exec_dim_teleport_scale(srv, .Overworld, .Custom(4u8)) == .Some(0.125))
+        assert(exec_dim_teleport_scale(srv, .Custom(4u8), .Overworld) == .Some(8.0))
+        assert(exec_dim_teleport_scale(srv, .Nether, .Custom(4u8)) == .Some(1.0))
+        assert(exec_dim_teleport_scale(srv, .Custom(3u8), .Overworld) == .Some(1.0))
+        assert(exec_dim_teleport_scale(srv, .Overworld, .Custom(99u8)).is_none())
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "execute in custom_dim and if/unless dimension enforce isolation and scaling" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        assert(managed_create(mut srv, "realm_a", "normal", "flat", 31i64))
+        assert(managed_create(mut srv, "realm_b", "nether", "void", 42i64))
+        let pos = xb_math.BlockPos.new(4, 10, 4)
+        dim_ensure_chunk(mut srv, 3u8, pos.chunk_pos())
+        dim_ensure_chunk(mut srv, 4u8, pos.chunk_pos())
+
+        let .Some((ok_a, _)) = handle_stage7_command(mut srv, "execute in minecraft:realm_a if dimension minecraft:realm_a", .None) else {
+            assert(false)
+            return
+        }
+        assert(ok_a == "Test passed")
+
+        let .Some((bad_b, _)) = handle_stage7_command(mut srv, "execute in minecraft:realm_a if dimension minecraft:realm_b", .None) else {
+            assert(false)
+            return
+        }
+        assert(bad_b == "Test failed")
+
+        let .Some((unk_in, _)) = handle_stage7_command(mut srv, "execute in minecraft:missing if dimension minecraft:overworld", .None) else {
+            assert(false)
+            return
+        }
+        assert(unk_in.starts_with("Unknown dimension"))
+
+        let .Some((unk_unless, _)) = handle_stage7_command(mut srv, "execute unless dimension minecraft:missing", .None) else {
+            assert(false)
+            return
+        }
+        assert(unk_unless.starts_with("Unknown dimension"))
+
+        // Placing in realm_a must leave overworld and realm_b untouched.
+        let stone = srv.stage6.blocks.ids.stone
+        let ow_before = dim_get_block(srv, 0u8, pos)
+        let _ = handle_stage7_command(mut srv, "execute in minecraft:realm_a run setblock 4 10 4 minecraft:stone", .None)
+        assert(dim_get_block(srv, 3u8, pos) == stone)
+        assert(dim_get_block(srv, 4u8, pos) == 0u32)
+        assert(dim_get_block(srv, 0u8, pos) == ow_before)
+
+        // Coordinate scaling inside `in minecraft:realm_b` (nether env = 8.0 scale).
+        let _ = handle_stage7_command(mut srv, "execute positioned 80 10 16 in minecraft:realm_b run setblock ~ ~ ~ minecraft:stone", .None)
+        assert(dim_get_block(srv, 4u8, xb_math.BlockPos.new(10, 10, 2)) == stone)
+        assert(dim_get_block(srv, 0u8, xb_math.BlockPos.new(10, 10, 2)) != stone)
+        assert(srv.active_dim == 0u8)
+
+        // Calling with srv.active_dim == 3u8 must swap cleanly to overworld/realm_b and restore 3u8.
+        assert(dim_enter(mut srv, .Custom(3u8)))
+        let .Some((from_custom, _)) = handle_stage7_command(mut srv, "execute if dimension minecraft:realm_a", .None) else {
+            assert(false)
+            return
+        }
+        assert(from_custom == "Test passed")
+        assert(srv.active_dim == 3u8)
+        let .Some((cross_ok, _)) = handle_stage7_command(mut srv, "execute in minecraft:realm_b if block 10 10 2 minecraft:stone", .None) else {
+            assert(false)
+            return
+        }
+        assert(cross_ok == "Test passed")
+        assert(srv.active_dim == 3u8)
+        dim_leave(mut srv)
+        assert(srv.active_dim == 0u8)
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "execute store score wildcard bossbar value max and float scale" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        let _ = join_offline_player(mut srv, hub, "Alice")
+        let _ = join_offline_player(mut srv, hub, "Bob")
+        let _ = srv.stage7.scoreboard.add_objective("cnt", "dummy", "cnt")
+        let _ = srv.stage7.scoreboard.set_score("cnt", "Alice", 0)
+        let _ = srv.stage7.scoreboard.set_score("cnt", "Bob", 0)
+        let _ = srv.stage7.scoreboard.add_bossbar("minecraft:bar", "Bar")
+
+        // Store writes to ALL matched holders (`@a`).
+        let _ = handle_stage7_command(mut srv, "execute store result score @a cnt if entity @a", .None)
+        assert(srv.stage7.scoreboard.get_score("cnt", "Alice") == .Some(2))
+        assert(srv.stage7.scoreboard.get_score("cnt", "Bob") == .Some(2))
+
+        // Wildcard `*` updates every tracked holder.
+        let _ = handle_stage7_command(mut srv, "execute store success score * cnt if entity @a[name=Alice]", .None)
+        assert(srv.stage7.scoreboard.get_score("cnt", "Alice") == .Some(1))
+        assert(srv.stage7.scoreboard.get_score("cnt", "Bob") == .Some(1))
+
+        // Bossbar value and max are distinct; unknown bossbar errors.
+        let _ = handle_stage7_command(mut srv, "execute store result bossbar minecraft:bar max if entity @a", .None)
+        let _ = handle_stage7_command(mut srv, "execute store success bossbar minecraft:bar value if entity @a", .None)
+        if srv.stage7.scoreboard.get_bossbar_view("minecraft:bar") is .Some(b) {
+            assert(b.max == 2)
+            assert(b.value == 1)
+        } else {
+            assert(false)
+        }
+        let .Some((bb_err, _)) = handle_stage7_command(mut srv, "execute store result bossbar minecraft:missing value if entity @a", .None) else {
+            assert(false)
+            return
+        }
+        assert(bb_err.starts_with("Unknown bossbar"))
+
+        // Double scale preserves fractional value instead of truncating to int.
+        let _ = handle_stage7_command(mut srv, "execute store result storage minecraft:test k double 1.5 if entity @a", .None)
+        if srv.stage7.scoreboard.get_storage_view("minecraft:test") is .Some(comp) {
+            assert(comp.get_double("k") == .Some(3.0))
+        } else {
+            assert(false)
+        }
+        let _ = handle_stage7_command(mut srv, "execute store result storage minecraft:test frac double 0.25 if entity @a[name=Alice]", .None)
+        if srv.stage7.scoreboard.get_storage_view("minecraft:test") is .Some(comp2) {
+            assert(comp2.get_double("frac") == .Some(0.25))
+        } else {
+            assert(false)
+        }
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "execute anchored facing entity positioned over stopwatch predicate and permissions" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        let alice = join_offline_player(mut srv, hub, "Alice")
+        let _ = srv.stage7.scoreboard.add_objective("p", "dummy", "p")
+
+        // Anchored eyes changes look-at pitch compared to feet; yaw matches
+        // Rust `Dispatcher::look_at` / Vanilla `Entity.lookAt` float constant.
+        let (fy, fp) = exec_look_at_angles(0.0, 64.0, 0.0, 0.0, 64.0, 10.0)
+        let (_, ep) = exec_look_at_angles(0.0, 65.62, 0.0, 0.0, 64.0, 10.0)
+        let want_fy = xb_math.wrap_degrees_f32((1.5707963267948966f64 * 57.2957763671875 - 90.0).to_f32())
+        assert(fy == want_fy && fp == 0.0f32)
+        assert(ep > fp)
+
+        let .Some((anc_ok, _)) = handle_stage7_command(mut srv, "execute as Alice at @s anchored eyes facing entity @s feet if entity @s", .None) else {
+            assert(false)
+            return
+        }
+        assert(anc_ok.starts_with("Test passed"))
+
+        // Stopwatch missing errors; created stopwatch evaluates elapsed seconds.
+        let .Some((sw_err, _)) = handle_stage7_command(mut srv, "execute if stopwatch minecraft:timer 0..10", .None) else {
+            assert(false)
+            return
+        }
+        assert(sw_err.contains("does not exist"))
+        srv.unix_millis = 5000i64
+        srv.extra.stopwatches.insert("minecraft:timer", 2000i64)
+        let .Some((sw_ok, _)) = handle_stage7_command(mut srv, "execute if stopwatch minecraft:timer 2..4", .None) else {
+            assert(false)
+            return
+        }
+        assert(sw_ok == "Test passed")
+
+        // Predicate fails honestly when registry is absent.
+        let .Some((pred_err, _)) = handle_stage7_command(mut srv, "execute if predicate minecraft:missing", .None) else {
+            assert(false)
+            return
+        }
+        assert(pred_err.contains("not available"))
+
+        // Permission-aware selectors: op < 2 rejected on `@a`, allowed on bare player name.
+        let low_ctx = CmdExecCtx {
+            origin_id: -1,
+            origin_name: "low",
+            ox: 0.0,
+            oy: 64.0,
+            oz: 0.0,
+            yaw: 0.0f32,
+            pitch: 0.0f32,
+            is_rcon: false,
+            op_level: 1u8,
+            depth: 0u32,
+            dim: .Overworld,
+        }
+        assert(exec_resolve_selector(mut srv, xb_commands.EntitySelector.empty(.AllPlayers, ""), low_ctx) is .Err(_))
+        assert(exec_resolve_selector(mut srv, xb_commands.EntitySelector.empty(.PlayerName, "Alice"), low_ctx) is .Ok(_))
+
+        // Execute denied for op < 2; teleport alias and unloaded dim refusal verified for RCON.
+        let .Some((deny_exec, _)) = handle_stage7_command(mut srv, "execute as @s if entity @s", .Some(alice.raw)) else {
+            assert(false)
+            return
+        }
+        assert(deny_exec.contains("permission denied"))
+
+        let _ = managed_create(mut srv, "tp_dim", "normal", "flat", 99i64)
+        dim_ensure_chunk(mut srv, 3u8, xb_math.ChunkPos.new(0, 0))
+        let .Some((tp_ok, _)) = handle_stage7_command(mut srv, "execute in minecraft:tp_dim run teleport Alice 1 65 1", .None) else {
+            assert(false)
+            return
+        }
+        assert(tp_ok.contains("Teleported"))
+        assert(stage10_player_dim(srv.stage10, alice.raw) == .Custom(3u8))
+        assert(exec_dim_key(srv, stage10_player_dim(srv.stage10, alice.raw)) == .Some("minecraft:tp_dim"))
+
+        // Unloaded custom slot is refused cleanly (no teleport or fallback).
+        assert(s7_exec_command_with_ctx(mut srv, "tp Alice 0 65 0", .Custom(88u8), -1, "Server", 0.0, 65.0, 0.0, 0.0f32, 0.0f32) == "Unknown dimension")
+        assert(stage10_player_dim(srv.stage10, alice.raw) == .Custom(3u8))
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "execute abandoned fork silent errors invalid dims and numeric tail stores" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        let alice = join_offline_player(mut srv, hub, "Alice")
+        let bob = join_offline_player(mut srv, hub, "Bob")
+        assert(managed_create(mut srv, "realm_a", "normal", "flat", 11i64))
+        assert(managed_create(mut srv, "realm_b", "normal", "flat", 12i64))
+        let pos = xb_math.BlockPos.new(4, 10, 4)
+        dim_ensure_chunk(mut srv, 3u8, pos.chunk_pos())
+        dim_ensure_chunk(mut srv, 4u8, pos.chunk_pos())
+        let _ = srv.stage7.scoreboard.add_objective("rv", "dummy", "rv")
+        let _ = srv.stage7.scoreboard.set_score("rv", "Tally", 7)
+        let _ = srv.stage7.scoreboard.set_score("rv", "Alice", 5)
+
+        // Abandoned fork leaves outer store untouched and produces no tail side effects.
+        let _ = handle_stage7_command(mut srv, "execute store result score Tally rv if entity @a[name=Nobody] run scoreboard players set Mark rv 9", .None)
+        assert(srv.stage7.scoreboard.get_score("rv", "Tally") == .Some(7))
+        assert(srv.stage7.scoreboard.get_score("rv", "Mark").is_none())
+
+        // Non-terminal unloaded condition drops silently; terminal reports unloaded.
+        let .Some((nt_unloaded, _)) = handle_stage7_command(mut srv, "execute if block 99999 10 0 minecraft:stone run say hi", .None) else {
+            assert(false)
+            return
+        }
+        assert(nt_unloaded == "")
+        let .Some((term_unloaded, _)) = handle_stage7_command(mut srv, "execute if block 99999 10 0 minecraft:stone", .None) else {
+            assert(false)
+            return
+        }
+        assert(term_unloaded == "That position is not loaded")
+
+        // Terminal failure inside a fork stays silent and writes zero to store.
+        let _ = srv.stage7.scoreboard.set_score("rv", "Bob", 7)
+        let .Some((fork_fail, _)) = handle_stage7_command(mut srv, "execute as @a if entity @s[name=Nobody]", .None) else {
+            assert(false)
+            return
+        }
+        assert(fork_fail == "")
+        let _ = handle_stage7_command(mut srv, "execute as @a store success score @s rv if entity @s[name=Alice]", .None)
+        assert(srv.stage7.scoreboard.get_score("rv", "Alice") == .Some(1))
+        assert(srv.stage7.scoreboard.get_score("rv", "Bob") == .Some(0))
+
+        // Invalid `in` dimension fails even after a fork.
+        let .Some((bad_dim, _)) = handle_stage7_command(mut srv, "execute as @a in minecraft:missing run say hi", .None) else {
+            assert(false)
+            return
+        }
+        assert(bad_dim.starts_with("Unknown dimension"))
+
+        // Bare world aliases resolve cleanly while `minecraft:world` stays rejected.
+        assert(exec_resolve_dim(srv, "world") is .Some(.Overworld))
+        assert(exec_resolve_dim(srv, "world_nether") is .Some(.Nether))
+        assert(exec_resolve_dim(srv, "world_the_end") is .Some(.TheEnd))
+        assert(exec_resolve_dim(srv, "minecraft:world").is_none())
+        let chain_opt: Option<ExecChainExt> = try {
+            .Some(exec_parse_chain("execute in world if dimension world", 0u32)?)
+        } catch {
+            xb_commands.ParseError { .. } => .None,
+        }
+        let .Some(parsed_chain) = chain_opt else {
+            assert(false)
+            return
+        }
+        let budget = 64u32
+        let forks = EXEC_MAX_FORKS
+        let (_, _, ok_alias, _) = exec_run_chain_step(mut srv, parsed_chain.subcommands.view_of(), 0u64, parsed_chain.run_raw, exec_ctx_ext_for_caller(srv, make_rcon_ctx(srv)), mut budget, mut forks)
+        assert(ok_alias)
+
+        // Numeric tail results propagate through `store result`.
+        let _ = srv.stage7.scoreboard.set_score("rv", "Src", 12)
+        let _ = handle_stage7_command(mut srv, "execute store result score Out rv run scoreboard players get Src rv", .None)
+        assert(srv.stage7.scoreboard.get_score("rv", "Out") == .Some(12))
+        let _ = handle_stage7_command(mut srv, "execute store result score Out rv run scoreboard players add Src rv 8", .None)
+        assert(srv.stage7.scoreboard.get_score("rv", "Out") == .Some(20))
+        let _ = handle_stage7_command(mut srv, "execute store result score Out rv run scoreboard players set @a rv 3", .None)
+        assert(srv.stage7.scoreboard.get_score("rv", "Out") == .Some(6))
+
+        // Nested `execute` inherits outer store and keeps the leaf command's own value.
+        let _ = handle_stage7_command(mut srv, "execute store result score Nested rv run execute as @a run scoreboard players add @s rv 2", .None)
+        assert(srv.stage7.scoreboard.get_score("rv", "Nested") == .Some(5))
+
+        // `execute ... run return` preserves value/failure/tail semantics in branch context.
+        let _ = srv.stage7.scoreboard.set_score("rv", "RetFail", 99)
+        let _ = srv.stage7.scoreboard.set_score("rv", "RetFailOk", 99)
+        let _ = handle_stage7_command(mut srv, "execute store result score RetVal rv run return 7", .None)
+        let _ = handle_stage7_command(mut srv, "execute store success score RetValOk rv run return 7", .None)
+        let _ = handle_stage7_command(mut srv, "execute store result score RetFail rv run return fail", .None)
+        let _ = handle_stage7_command(mut srv, "execute store success score RetFailOk rv run return fail", .None)
+        let _ = handle_stage7_command(mut srv, "execute store result score RetRun rv run return run execute if entity @a", .None)
+        assert(srv.stage7.scoreboard.get_score("rv", "RetVal") == .Some(7))
+        assert(srv.stage7.scoreboard.get_score("rv", "RetValOk") == .Some(1))
+        assert(srv.stage7.scoreboard.get_score("rv", "RetFail") == .Some(0))
+        assert(srv.stage7.scoreboard.get_score("rv", "RetFailOk") == .Some(0))
+        assert(srv.stage7.scoreboard.get_score("rv", "RetRun") == .Some(2))
+
+        // `return run` executes the final command for the first surviving source only,
+        // empty gated `return run` stores 0 without running tail, and missing objectives error.
+        let _ = srv.stage7.scoreboard.set_score("rv", "Alice", 13)
+        let _ = srv.stage7.scoreboard.set_score("rv", "Bob", 29)
+        let _ = srv.stage7.scoreboard.set_score("rv", "RetEmpty", 99)
+        let _ = handle_stage7_command(mut srv, "execute store result score RetRunFirst rv run return run execute as @a run scoreboard players get @s rv", .None)
+        let ret_first = srv.stage7.scoreboard.get_score("rv", "RetRunFirst")
+        assert(ret_first == .Some(13) || ret_first == .Some(29))
+        let _ = handle_stage7_command(mut srv, "execute store result score RetEmpty rv run return run execute if entity @a[name=Nobody] run scoreboard players set MarkRet rv 9", .None)
+        assert(srv.stage7.scoreboard.get_score("rv", "RetEmpty") == .Some(0))
+        assert(srv.stage7.scoreboard.get_score("rv", "MarkRet").is_none())
+        let .Some((miss_obj, _)) = handle_stage7_command(mut srv, "execute if score Alice missing_obj matches 1", .None) else {
+            assert(false)
+            return
+        }
+        assert(miss_obj.starts_with("Unknown scoreboard objective"))
+
+        // Intermediate pass + terminal fail stores 0 only on surviving filtered branch.
+        let _ = handle_stage7_command(mut srv, "execute as @a store result score @s rv if entity @s[name=Alice] if entity @a[name=Nobody]", .None)
+        assert(srv.stage7.scoreboard.get_score("rv", "Alice") == .Some(0))
+        assert(srv.stage7.scoreboard.get_score("rv", "Bob") == .Some(29))
+
+        // Calling while `srv.active_dim == 3u8` writes `setblock` to `realm_b` without leaking into `realm_a`.
+        let stone = srv.stage6.blocks.ids.stone
+        assert(dim_enter(mut srv, .Custom(3u8)))
+        let _ = handle_stage7_command(mut srv, "execute in minecraft:realm_b run setblock 4 10 4 minecraft:stone", .None)
+        assert(srv.active_dim == 3u8)
+        assert(dim_get_block(srv, 4u8, pos) == stone)
+        assert(dim_get_block(srv, 3u8, pos) == 0u32)
+        dim_leave(mut srv)
+
+        // Cross-dim `tp` to an entity moves caller to destination entity's dimension.
+        let _ = handle_stage7_command(mut srv, "execute in minecraft:realm_b run teleport Bob 4 11 4", .None)
+        let _ = handle_stage7_command(mut srv, "tp Alice Bob", .None)
+        assert(stage10_player_dim(srv.stage10, bob.raw) == .Custom(4u8))
+        assert(stage10_player_dim(srv.stage10, alice.raw) == .Custom(4u8))
+
+        // Preserving `caller_conn` prevents privilege escalation when `origin_id` is a non-player entity.
+        let non_op_ctx = CmdExecCtx {
+            origin_id: 999999i32,
+            origin_name: "mob",
+            ox: 0.0,
+            oy: 64.0,
+            oz: 0.0,
+            yaw: 0.0f32,
+            pitch: 0.0f32,
+            is_rcon: false,
+            op_level: 2u8,
+            depth: 0u32,
+            dim: .Overworld,
+        }
+        let ext_non_op = exec_ctx_ext_for_caller(srv, non_op_ctx)
+        assert(ext_non_op.caller_conn == 0u64)
+        let b2 = 16u32
+        let f2 = EXEC_MAX_FORKS
+        let (esc_reply, _, esc_ok, _) = exec_run_tail(mut srv, "ban Bob griefing", ext_non_op, mut b2, mut f2)
+        assert(!esc_ok)
+        assert(esc_reply.contains("permission denied"))
+
+        // Function fallthrough returns 0 (fails `if function`, passes `unless function`).
+        srv.extra.packs_scanned = true
+        srv.extra.funcs.insert("test:fall", ["scoreboard objectives add body_ft dummy"])
+        let b3 = 16u32
+        let f3 = EXEC_MAX_FORKS
+        let ft_opt: Option<ExecChainExt> = try {
+            .Some(exec_parse_chain("execute if function test:fall run scoreboard objectives add if_ft dummy", 0u32)?)
+        } catch {
+            xb_commands.ParseError { .. } => .None,
+        }
+        let .Some(ft_chain) = ft_opt else {
+            assert(false)
+            return
+        }
+        let (_, _, ft_ok, _) = exec_run_chain_step(mut srv, ft_chain.subcommands.view_of(), 0u64, ft_chain.run_raw, exec_ctx_ext_for_caller(srv, make_rcon_ctx(srv)), mut b3, mut f3)
+        assert(!ft_ok)
+        assert(srv.stage7.scoreboard.get_objective_view("body_ft").is_some())
+        assert(srv.stage7.scoreboard.get_objective_view("if_ft").is_none())
+
+        // Fallback validation preserves rejection of invalid tails, ranges, and earlier clauses.
+        let .Some((bad_sw_tail, _)) = handle_stage7_command(mut srv, "execute if stopwatch minecraft:timer 0..10 run bogus_cmd", .None) else {
+            assert(false)
+            return
+        }
+        assert(bad_sw_tail.contains("<--[HERE]"))
+        let .Some((bad_sw_rng, _)) = handle_stage7_command(mut srv, "execute if stopwatch minecraft:timer 5..1", .None) else {
+            assert(false)
+            return
+        }
+        assert(bad_sw_rng.contains("<--[HERE]"))
+
+        // Nested `return run execute` tries later branches when an earlier branch runs nothing.
+        let _ = srv.stage7.scoreboard.set_score("rv", "Alice", 13)
+        let _ = srv.stage7.scoreboard.set_score("rv", "RetNested", 99)
+        let _ = handle_stage7_command(mut srv, "execute store result score RetNested rv run return run execute as @a run return run execute if entity @s[name=Alice] run scoreboard players get @s rv", .None)
+        assert(srv.stage7.scoreboard.get_score("rv", "RetNested") == .Some(13))
+
+        // Extra command permission levels follow shared `command_root_level` (matches Rust access_cmds OP=3).
+        assert(exec_extra_required_op("ban") == 3u8)
+        assert(exec_extra_required_op("banlist") == 3u8)
+        assert(exec_extra_required_op("version") == 2u8)
+        assert(exec_extra_required_op("save-on") == 4u8)
+        assert(exec_extra_required_op("random") == 0u8)
+
+        // With `send_command_feedback=false`, parse errors still reach the player while success is suppressed.
+        let _ = handle_rcon_command(mut srv, "op Alice")
+        let _ = drain_s2c(hub, alice)
+        srv.stage7.gamerules.send_command_feedback = false
+        let .Some((ok_silent, _)) = handle_stage7_command(mut srv, "seed", .Some(alice.raw)) else {
+            assert(false)
+            return
+        }
+        assert(ok_silent == "")
+        assert(!has_packet_id(drain_s2c(hub, alice).view_of(), xb_proto.PLAY_CB_SYSTEM_CHAT))
+        let .Some((err_sent, _)) = handle_stage7_command(mut srv, "seed extra_arg", .Some(alice.raw)) else {
+            assert(false)
+            return
+        }
+        assert(err_sent == "")
+        assert(has_packet_id(drain_s2c(hub, alice).view_of(), xb_proto.PLAY_CB_SYSTEM_CHAT))
+        srv.stage7.gamerules.send_command_feedback = true
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}

@@ -1,0 +1,267 @@
+/// Server-side dragon runtime integration: authoritative phase metadata,
+/// fight-dragon spawn/flight/no-AI isolation, and DragonBreath cloud lifecycle.
+namespace xb_server
+
+priv fn dr_meta_phase(meta: xb_proto.SetEntityData) -> Option<i32> fails { xb_proto.ProtoError } {
+    let r = xb_proto.PacketReader.new(meta.raw_entries.view_of())
+    while !r.is_empty() {
+        let idx = r.read_u8()?
+        let ser = r.read_varint()?
+        if idx == 16u8 && ser == 1i32 {
+            return .Some(r.read_varint()?)
+        }
+        let (cont, _, _) = s8_meta_skip_and_is_default(.EnderDragon, idx, ser, mut r)?
+        if !cont {
+            break
+        }
+    }
+    .None
+}
+
+priv fn dr_phase_in_frames(frames: [Vec<u8>], eid: i32) -> Option<i32> fails { xb_proto.ProtoError } {
+    let .Some(md) = tv_first_meta_for(frames, eid)? else {
+        return .None
+    }
+    dr_meta_phase(md)?
+}
+
+priv fn dr_count_dragons(srv: ServerState) -> u64 {
+    let k = xb_mobs.MobKind.EnderDragon.to_id()
+    let n: u64 = 0u64
+    let len = srv.stage8.mobs.hot.len()
+    let v = srv.stage8.mobs.hot.view_of()
+    for i in 0..len {
+        if v.alive[i] && v.kind_id[i] == k {
+            n += 1u64
+        }
+    }
+    n
+}
+
+priv fn dr_mob_hp(srv: ServerState, eid: u32) -> f32 {
+    let .Some(row) = srv.stage8.mobs.row_of(eid) else {
+        return 0.0f32
+    }
+    srv.stage8.mobs.hot.view_of().hp[row]
+}
+
+priv fn dr_cloud_for(srv: ServerState, owner_eid: i32) -> i32 {
+    let n = srv.stage8.extras.len()
+    for i in 0..n {
+        let e = srv.stage8.extras[i]
+        if !e.alive || e.kind != S8_EXTRA_AREA_EFFECT_CLOUD {
+            continue
+        }
+        let m = s8_extra_meta_of(srv, e.entity_id, e.kind)
+        if m.owner_eid == owner_eid && m.cloud_dragon_particle {
+            return e.entity_id
+        }
+    }
+    -1i32
+}
+
+test "dragon_phase_metadata_is_uncollapsed_for_new_trackers_and_camera_viewers" {
+    let cfg = ServerConfig.default()
+    cfg.compression_threshold = -1
+    cfg.view_distance = 4u8
+    let srv = ServerState.minimal(move cfg)
+    srv.stage7.gamerules.do_mob_spawning = false
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    let err_seen = false
+    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs, xb_plugins.HotLoader.Noop, xb_net.NetTransport.Loopback(hub_lay) } {
+        try {
+            let viewer = join_offline_player(mut srv, hub, "DragonView")
+            let cam = join_offline_player(mut srv, hub, "DragonCam")
+            let cross = join_offline_player(mut srv, hub, "DragonCross")
+            let far = join_offline_player(mut srv, hub, "DragonFar")
+            let _ = drain_s2c(hub, viewer)
+            let _ = drain_s2c(hub, cam)
+            let _ = drain_s2c(hub, cross)
+            let _ = drain_s2c(hub, far)
+            tv_set_mode_and_op(mut srv, viewer.raw, .Survival, 0u8)
+            tv_set_mode_and_op(mut srv, cam.raw, .Spectator, 0u8)
+            tv_set_mode_and_op(mut srv, cross.raw, .Spectator, 0u8)
+            tv_set_pos(mut srv, viewer.raw, 0.5, -60.0, 0.5)
+            tv_set_pos(mut srv, cam.raw, 0.5, -60.0, 0.5)
+            tv_set_pos(mut srv, cross.raw, 0.5, -60.0, 0.5)
+            tv_set_pos(mut srv, far.raw, 0.5, -60.0, 0.5)
+            srv.stage10.player_dims.insert(cross.raw, .TheEnd)
+            srv.stage10.player_dims.insert(far.raw, .TheEnd)
+
+            let du = srv.stage8.mobs.spawn_mob(.EnderDragon, 2.5, -60.0, 0.5)
+            let deid = du.cast_signed()
+            srv.stage8.mobs.dragon_phase.insert(du, 8u8)
+            // Same-dimension camera viewer tracks normally; the cross-dimension
+            // camera receives phase updates through the camera forwarding path.
+            srv.spectate_targets.insert(cam.raw, deid)
+            srv.spectate_targets.insert(cross.raw, deid)
+            tr_reconcile_all_now(mut srv)
+            let vf = drain_s2c(hub, viewer)
+            let cf = drain_s2c(hub, cam)
+            let _ = drain_s2c(hub, cross)
+            let ff = drain_s2c(hub, far)
+            assert dr_phase_in_frames(vf.view_of(), deid)? == .Some(8i32)
+            assert dr_phase_in_frames(cf.view_of(), deid)? == .Some(8i32)
+            assert dr_phase_in_frames(ff.view_of(), deid)?.is_none()
+
+            for p in [0u8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8] {
+                srv.stage8.mobs.dragon_phase.insert(du, p)
+                dragon_sync_phase_metadata(mut srv, du)
+                let vf2 = drain_s2c(hub, viewer)
+                let cf2 = drain_s2c(hub, cam)
+                let xf2 = drain_s2c(hub, cross)
+                let ff2 = drain_s2c(hub, far)
+                assert dr_phase_in_frames(vf2.view_of(), deid)? == .Some(p.to_i32())
+                assert dr_phase_in_frames(cf2.view_of(), deid)? == .Some(p.to_i32())
+                assert dr_phase_in_frames(xf2.view_of(), deid)? == .Some(p.to_i32())
+                assert ff2.is_empty()
+            }
+
+            // Leaving and re-entering range delivers the current authoritative phase.
+            srv.stage8.mobs.dragon_phase.insert(du, 10u8)
+            tv_set_pos(mut srv, viewer.raw, 500.5, -60.0, 0.5)
+            tr_reconcile_conn_now(mut srv, viewer.raw)
+            let _ = drain_s2c(hub, viewer)
+            tv_set_pos(mut srv, viewer.raw, 0.5, -60.0, 0.5)
+            tr_reconcile_conn_now(mut srv, viewer.raw)
+            let back = drain_s2c(hub, viewer)
+            assert dr_phase_in_frames(back.view_of(), deid)? == .Some(10i32)
+        } catch {
+            err => {
+                let _ = err
+                err_seen = true
+            },
+        }
+    }
+    assert !err_seen
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "fight_dragon_spawns_at_rust_altitude_flies_and_syncs_crystals" {
+    let cfg = ServerConfig.default()
+    cfg.compression_threshold = -1
+    cfg.view_distance = 4u8
+    let srv = ServerState.minimal(move cfg)
+    srv.stage7.gamerules.do_mob_spawning = false
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs, xb_plugins.HotLoader.Noop, xb_net.NetTransport.Loopback(hub_lay) } {
+        let alice = join_offline_player(mut srv, hub, "EndRider")
+        let _ = drain_s2c(hub, alice)
+        srv.stage10.player_dims.insert(alice.raw, .TheEnd)
+        if srv.sessions.remove(alice.raw) is .Some(s) {
+            s.x = 0.5
+            s.y = 64.0
+            s.z = 0.5
+            srv.sessions.insert(alice.raw, move s)
+        }
+        step_stage10_tick(mut srv)
+        let deid = srv.stage10.end_dragon_eid
+        assert deid > 0i32
+        let du = deid.cast_unsigned()
+        let pos0 = srv.stage8.mobs.pos_of(du) ?? (0.0, 0.0, 0.0)
+        assert pos0.1 == 128.0
+        let fight0 = match srv.stage8.mobs.dragon_state.get_view(du) {
+            .Some(st) => st.fight,
+            .None => false,
+        }
+        let podium0 = match srv.stage8.mobs.dragon_state.get_view(du) {
+            .Some(st) => st.podium_y,
+            .None => 0i32,
+        }
+        let expected_podium = s10_end_origin_y(mut srv) + 4i32
+        assert fight0
+        assert podium0 == expected_podium
+        assert dr_count_dragons(srv) == 1u64
+
+        // A second fight tick adopts the live dragon instead of duplicating it.
+        step_stage10_tick(mut srv)
+        assert srv.stage10.end_dragon_eid == deid
+        assert dr_count_dragons(srv) == 1u64
+
+        step_stage8_tick(mut srv)
+        let pos1 = srv.stage8.mobs.pos_of(du) ?? (0.0, 0.0, 0.0)
+        assert(pos1.0 != pos0.0 || pos1.1 != pos0.1 || pos1.2 != pos0.2)
+
+        let _ = s8_spawn_end_crystal(mut srv, 2u8, 0.5, 64.0, 0.5)
+        let _ = s8_spawn_end_crystal(mut srv, 2u8, 3.5, 64.0, 0.5)
+        step_stage10_tick(mut srv)
+        let crystals1 = match srv.stage8.mobs.dragon_state.get_view(du) {
+            .Some(st) => st.crystal_count,
+            .None => -1i32,
+        }
+        assert crystals1 == 2i32
+
+        // NoAI filters only this entity; removing it resumes the same dragon.
+        srv.stage7.entity_no_ai.insert(deid)
+        let p2 = srv.stage8.mobs.pos_of(du) ?? (0.0, 0.0, 0.0)
+        step_stage8_tick(mut srv)
+        let p3 = srv.stage8.mobs.pos_of(du) ?? (0.0, 0.0, 0.0)
+        assert p3.0 == p2.0 && p3.1 == p2.1 && p3.2 == p2.2
+        let _ = srv.stage7.entity_no_ai.remove(deid)
+        step_stage8_tick(mut srv)
+        let p4 = srv.stage8.mobs.pos_of(du) ?? (0.0, 0.0, 0.0)
+        assert(p4.0 != p3.0 || p4.1 != p3.1 || p4.2 != p3.2)
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "dragon_breath_events_create_hazardous_cloud_and_remove_only_the_owner" {
+    let srv = ServerState.minimal(ServerConfig.default())
+    srv.stage7.gamerules.do_mob_spawning = false
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_plugins.HotLoader.Noop, xb_net.NetTransport.Loopback(hub_lay) } {
+        let dragon_a = srv.stage8.mobs.spawn_mob(.EnderDragon, 0.0, 80.0, 0.0)
+        let dragon_b = srv.stage8.mobs.spawn_mob(.EnderDragon, 40.0, 80.0, 0.0)
+        let a = dragon_a.cast_signed()
+        let b = dragon_b.cast_signed()
+        srv.stage8.mobs.dragon_phase.insert(dragon_a, 5u8)
+        let sa = xb_mobs.DragonState.new()
+        sa.ticks = 9u32
+        srv.stage8.mobs.dragon_state.insert(dragon_a, move sa)
+        srv.stage8.mobs.dragon_phase.insert(dragon_b, 0u8)
+
+        // Tick 10 of sitting-flaming emits DragonBreath(start) through the real event path.
+        step_stage8_tick(mut srv)
+        let ca = dr_cloud_for(srv, a)
+        assert ca > 0i32
+        let ma = s8_extra_meta_of(srv, ca, S8_EXTRA_AREA_EFFECT_CLOUD)
+        assert ma.cloud_dragon_particle && ma.cloud_has_effects
+        assert ma.owner_eid == a
+        assert ma.cloud_radius > 4.9f32 && ma.cloud_radius <= 5.0f32
+        assert ma.cloud_duration == 200
+        let cy = srv.stage8.extras[0].y
+        let cb = dragon_cloud_spawn(mut srv, dragon_b, (40.5, cy, 0.5))
+        assert cb > 0i32
+        assert cb != ca
+
+        // The breath cloud hurts a non-undead mob standing inside it.
+        let ce = srv.stage8.extras[0]
+        let sheep = srv.stage8.mobs.spawn_mob(.Sheep, ce.x, ce.y - 0.5, ce.z)
+        let hp0 = dr_mob_hp(srv, sheep)
+        for _ in 0..5u64 {
+            s8_tick_extras(mut srv)
+        }
+        let hp1 = dr_mob_hp(srv, sheep)
+        assert hp1 < hp0
+
+        // Ending the flame phase removes only dragon A's cloud.
+        let st = match srv.stage8.mobs.dragon_state.remove(dragon_a) {
+            .Some(s) => s,
+            .None => xb_mobs.DragonState.new(),
+        }
+        st.ticks = 199u32
+        srv.stage8.mobs.dragon_state.insert(dragon_a, move st)
+        step_stage8_tick(mut srv)
+        assert dr_cloud_for(srv, a) < 0i32
+        assert dr_cloud_for(srv, b) == cb
+        let _ = dragon_cloud_remove(mut srv, dragon_b)
+        assert dr_cloud_for(srv, b) < 0i32
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}

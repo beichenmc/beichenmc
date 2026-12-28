@@ -1,0 +1,140 @@
+/// Typed match-recording operations for `PluginAction.RecordMatch` (`caps: []`).
+///
+/// The host manages concurrent per-owner recordings keyed by `id` across an ordered
+/// set of gameplay `worlds` (excluding lobby worlds, rejecting conflicting IDs and
+/// ambiguous dimension slots instead of silently discarding active recordings), applies
+/// recording lifecycle transitions and file deletion against real server state, and
+/// publishes completion receipts in `ctx.kv["host.replay.<id>.result"]`.
+namespace xb_api
+
+/// Deferred match-recording action scoped to the emitting plugin owner.
+@derive(Show)
+pub enum MatchRecordOp {
+    Begin { id: str, worlds: Vec<str>, mode: str, origin_x: i32, origin_z: i32, half_size: u16, meta_json: str }
+    Marker { id: str, kind: str, label: str }
+    Finish { id: str, meta_json: str }
+    Discard { id: str }
+    Delete { id: str }
+}
+
+/// Returns a host-heap-owned deep copy of `op` so no borrowed `.rodata` slice is retained.
+pub fn MatchRecordOp.owned(op: MatchRecordOp) -> MatchRecordOp {
+    match op {
+        .Begin { id, worlds, mode, origin_x, origin_z, half_size, meta_json } => .Begin {
+            id: own_str(id),
+            worlds: own_str_vec(worlds.view_of()),
+            mode: own_str(mode),
+            origin_x,
+            origin_z,
+            half_size,
+            meta_json: own_str(meta_json),
+        },
+        .Marker { id, kind, label } => .Marker {
+            id: own_str(id),
+            kind: own_str(kind),
+            label: own_str(label),
+        },
+        .Finish { id, meta_json } => .Finish {
+            id: own_str(id),
+            meta_json: own_str(meta_json),
+        },
+        .Discard { id } => .Discard {
+            id: own_str(id),
+        },
+        .Delete { id } => .Delete {
+            id: own_str(id),
+        },
+    }
+}
+
+/// Typed completion receipt parsed from `ctx.kv["host.replay.<id>.result"]`.
+@derive(Show)
+pub enum MatchRecordReceipt {
+    Saved { path: str }
+    Deleted { path: str }
+    Rejected { reason: str }
+}
+
+/// Parses a `host.replay.<id>.result` value (`ok:<path>`, `deleted:<path>`, or `error:<reason>`).
+/// Returns `.None` for unknown prefixes or empty payloads.
+pub fn MatchRecordReceipt.parse(raw: str) -> Option<MatchRecordReceipt> {
+    if raw.starts_with("ok:") {
+        let path = own_str(raw[3u64..raw.len()])
+        if path.is_empty() { .None } else { .Some(.Saved { path }) }
+    } else if raw.starts_with("deleted:") {
+        let path = own_str(raw[8u64..raw.len()])
+        if path.is_empty() { .None } else { .Some(.Deleted { path }) }
+    } else if raw.starts_with("error:") {
+        let reason = own_str(raw[6u64..raw.len()])
+        if reason.is_empty() { .None } else { .Some(.Rejected { reason }) }
+    } else {
+        .None
+    }
+}
+
+/// Reads and parses the typed match-recording receipt for `id` from `ctx.kv`.
+pub fn HotPluginContext.match_record_receipt(ctx: HotPluginContext, id: str) -> Option<MatchRecordReceipt> {
+    if id.is_empty() {
+        return .None
+    }
+    let .Some(raw) = ctx.kv.lookup("host.replay.$id.result") else {
+        return .None
+    }
+    MatchRecordReceipt.parse(raw)
+}
+
+/// Queues a typed `RecordMatch` action owned by `ctx.plugin_name` with all retained data owned.
+pub fn HotPluginContext.emit_record_match(mut ctx: HotPluginContext, move op: MatchRecordOp) {
+    ctx.actions.push(.RecordMatch {
+        owner: own_str(ctx.plugin_name),
+        op: MatchRecordOp.owned(op),
+    })
+}
+
+test "match_record_receipt parses typed receipts and rejects invalid or empty entries" {
+    let ctx = HotPluginContext.new("arena")
+    assert ctx.match_record_receipt("").is_none()
+    assert ctx.match_record_receipt("m1").is_none()
+
+    ctx.kv.insert(own_str("host.replay.m1.result"), own_str("ok:replays/arena/duel/m1.bcreplay"))
+    assert ctx.match_record_receipt("m1") is .Some(.Saved { path })
+        && path == "replays/arena/duel/m1.bcreplay"
+
+    ctx.kv.insert(own_str("host.replay.m2.result"), own_str("deleted:replays/arena/duel/m2.bcreplay"))
+    assert ctx.match_record_receipt("m2") is .Some(.Deleted { path })
+        && path == "replays/arena/duel/m2.bcreplay"
+
+    ctx.kv.insert(own_str("host.replay.m3.result"), own_str("error:conflict"))
+    assert ctx.match_record_receipt("m3") is .Some(.Rejected { reason })
+        && reason == "conflict"
+
+    ctx.kv.insert(own_str("host.replay.e1.result"), own_str("ok:"))
+    ctx.kv.insert(own_str("host.replay.e2.result"), own_str("deleted:"))
+    ctx.kv.insert(own_str("host.replay.e3.result"), own_str("error:"))
+    ctx.kv.insert(own_str("host.replay.e4.result"), own_str("unknown:foo"))
+    ctx.kv.insert(own_str("host.replay.e5.result"), own_str(""))
+    assert ctx.match_record_receipt("e1").is_none()
+    assert ctx.match_record_receipt("e2").is_none()
+    assert ctx.match_record_receipt("e3").is_none()
+    assert ctx.match_record_receipt("e4").is_none()
+    assert ctx.match_record_receipt("e5").is_none()
+}
+
+test "match_record_op owned preserves ordered worlds" {
+    let op: MatchRecordOp = .Begin {
+        id: "m-multi",
+        worlds: ["world", "the_nether", "the_end"],
+        mode: "uhc",
+        origin_x: 0,
+        origin_z: 0,
+        half_size: 64u16,
+        meta_json: "{}",
+    }
+    let copied = MatchRecordOp.owned(op)
+    assert copied is .Begin { id, worlds, .. }
+        && id == "m-multi"
+        && worlds.len() == 3u64
+        && worlds[0u64] == "world"
+        && worlds[1u64] == "the_nether"
+        && worlds[2u64] == "the_end"
+}

@@ -1,0 +1,614 @@
+/// Serialized wire-packet tests verifying chat, raw JSON, formatted proxy notices,
+/// disconnect notices, and translated 763/777/778/779 packets never double-encode
+/// JSON text inside `TAG_String`.
+namespace xb_proxy_core
+
+priv fn cf_parse_json(raw: str) -> Option<std.json.Value> {
+    try {
+        .Some(std.json.Value.parse(raw)?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+}
+
+priv fn cf_decode_json_text_obj(raw: str) -> Option<str> {
+    let val = cf_parse_json(raw)?
+    if val is .Object { keys: _, values: _ } {
+        if val.get_view("text") is .Some(tv) {
+            return tv.as_str()
+        }
+    }
+    .None
+}
+
+priv fn cf_decode_wire_component_plain(body: [u8], proto: i32, has_overlay: bool) -> Option<str> {
+    let expect_rem = if has_overlay { 1u64 } else { 0u64 }
+    if proto >= 765 {
+        let r = xb_via.Reader.new(body)
+        let tag = xb_via.nbt_read(mut r, true)?
+        if r.remaining() != expect_rem {
+            return .None
+        }
+        if has_overlay && body[body.len() - 1u64] != 0u8 {
+            return .None
+        }
+        let out = ""
+        flatten_nbt_text(tag, mut out, 0u64)
+        .Some(out)
+    } else {
+        let (raw, end) = read_string(body, 0u64, 262144u64)?
+        if body.len() != end + expect_rem {
+            return .None
+        }
+        if has_overlay && body[end] != 0u8 {
+            return .None
+        }
+        .Some(extract_plain_text_from_json(raw))
+    }
+}
+
+priv fn cf_assert_plain_system_chat_body(body: [u8], proto: i32, expected: str) {
+    if proto >= 765 {
+        let r = xb_via.Reader.new(body)
+        let .Some(tag) = xb_via.nbt_read(mut r, true) else {
+            assert false
+            return
+        }
+        assert r.remaining() == 1u64
+        assert body[body.len() - 1u64] == 0u8
+        assert xb_via.nbt_tag(tag) == 8u8
+        let .Some(txt) = xb_via.nbt_as_str(tag) else {
+            assert false
+            return
+        }
+        assert txt == expected
+    } else {
+        let .Some((raw, end)) = read_string(body, 0u64, 262144u64) else {
+            assert false
+            return
+        }
+        assert end + 1u64 == body.len()
+        assert body[end] == 0u8
+        let .Some(txt) = cf_decode_json_text_obj(raw) else {
+            assert false
+            return
+        }
+        assert txt == expected
+    }
+}
+
+priv fn cf_assert_plain_disconnect_body(body: [u8], proto: i32, expected: str) {
+    if proto >= 765 {
+        let r = xb_via.Reader.new(body)
+        let .Some(tag) = xb_via.nbt_read(mut r, true) else {
+            assert false
+            return
+        }
+        assert r.remaining() == 0u64
+        assert xb_via.nbt_tag(tag) == 8u8
+        let .Some(txt) = xb_via.nbt_as_str(tag) else {
+            assert false
+            return
+        }
+        assert txt == expected
+    } else {
+        let .Some((raw, end)) = read_string(body, 0u64, 262144u64) else {
+            assert false
+            return
+        }
+        assert end == body.len()
+        let .Some(txt) = cf_decode_json_text_obj(raw) else {
+            assert false
+            return
+        }
+        assert txt == expected
+    }
+}
+
+priv fn cf_translate_single(state: ServerState, src: i32, dst: i32, phase: u8, pkt_id: i32, body: [u8]) -> Option<(i32, Vec<u8>)> {
+    let wire = std.bytes.Bytes.with_capacity(body.len() + 8u64)
+    write_varint(mut wire, pkt_id)
+    wire.push_bytes(body)
+    let raw_payload = std.bytes.Bytes.into_vec(move wire)
+    let via = xb_via.ViaSession.new(dst.to_u32(), src.to_u32())
+    let out_opt: Option<Vec<Vec<u8>>> = match state.maps {
+        .Some(m) => xb_via.translate(mut via, m, true, phase, raw_payload.view_of()),
+        .None => .None,
+    }
+    let out_pkts = out_opt?
+    if out_pkts.len() != 1u64 {
+        return .None
+    }
+    let (dst_id, at) = packet_id_of(out_pkts[0].view_of())?
+    .Some((dst_id, copy_bytes(out_pkts[0][at..out_pkts[0].len()])))
+}
+
+priv fn cf_system_chat_id(proto: i32) -> i32 {
+    if proto == 763 {
+        100
+    } else if proto == 777 {
+        124
+    } else {
+        125
+    }
+}
+
+priv fn cf_play_disconnect_id(proto: i32) -> i32 {
+    if proto == 763 {
+        26
+    } else if proto == 777 {
+        32
+    } else {
+        33
+    }
+}
+
+priv fn cf_config_disconnect_id(proto: i32) -> i32 {
+    if proto == 763 {
+        26
+    } else {
+        2
+    }
+}
+
+test "serialized SystemChat and /server notices avoid double encoding on 763/777/778/779" {
+    provide { std.sys.Host, xb_ossl.Ossl } {
+        let .Some(maps) = rej_build_mappings(true) else {
+            assert false
+            return
+        }
+        let .Some(state) = rej_make_state(.Some(move maps)) else {
+            assert false
+            return
+        }
+        let cfg = parse_config_text("bind = \"127.0.0.1:25577\"\n[servers]\nlobby = \"127.0.0.1:25566\"\n", "/tmp")
+        let protos: Vec<i32> = [763, 777, 778, 779]
+        let msgs: Vec<str> = [
+            "Unknown server: lobby",
+            "Say \"hi\" \\ line\n¡Hola! 北辰 Привет مرحبا 🚀",
+            "{\"text\":\"literal json\"}",
+        ]
+        for pi in 0u64..protos.len() {
+            let proto = protos[pi]
+            let want_id = cf_system_chat_id(proto)
+            for mi in 0u64..msgs.len() {
+                let c = ClientConn.new(10 + pi.to_i32(), 1000u64)
+                c.proto = proto
+                c.phase = Phase.Play
+                assert send_system_chat_mapped(state, mut c, msgs[mi])
+                let pkts = rej_drain_frames(mut c.outbox)
+                assert pkts.len() == 1u64
+                assert pkts[0].0 == want_id
+                cf_assert_plain_system_chat_body(pkts[0].1.view_of(), proto, msgs[mi])
+            }
+
+            let sw = ClientConn.new(20 + pi.to_i32(), 1000u64)
+            sw.proto = proto
+            sw.phase = Phase.Play
+            assert !request_switch(mut state, mut sw, cfg, "missing_\"srv\"_北辰", 1000u64)
+            let sw_pkts = rej_drain_frames(mut sw.outbox)
+            assert sw_pkts.len() == 1u64
+            assert sw_pkts[0].0 == want_id
+            cf_assert_plain_system_chat_body(sw_pkts[0].1.view_of(), proto, "Unknown server: missing_\"srv\"_北辰")
+
+            let already = ClientConn.new(30 + pi.to_i32(), 1000u64)
+            already.proto = proto
+            already.phase = Phase.Play
+            already.server_name = "lobby"
+            assert request_switch(mut state, mut already, cfg, "lobby", 1000u64)
+            let al_pkts = rej_drain_frames(mut already.outbox)
+            assert al_pkts.len() == 1u64
+            assert al_pkts[0].0 == want_id
+            cf_assert_plain_system_chat_body(al_pkts[0].1.view_of(), proto, "You are already connected to lobby.")
+        }
+
+        let unmapped_protos: Vec<i32> = [778, 779]
+        let quoted_ml = "Unmapped \"chat\" — ¡Adiós! 北辰 🚀"
+        for i in 0u64..unmapped_protos.len() {
+            let cu = ClientConn.new(40 + i.to_i32(), 1000u64)
+            cu.proto = unmapped_protos[i]
+            cu.phase = Phase.Play
+            assert send_system_chat(mut cu, quoted_ml)
+            let pkts = rej_drain_frames(mut cu.outbox)
+            assert pkts.len() == 1u64
+            assert pkts[0].0 == PLAY_CB_SYSTEM_CHAT
+            cf_assert_plain_system_chat_body(pkts[0].1.view_of(), unmapped_protos[i], quoted_ml)
+        }
+
+        rej_close_state(mut state)
+    }
+}
+
+test "serialized raw JSON and formatted proxy chat decode cleanly across 763/777/778/779" {
+    provide { std.sys.Host, xb_ossl.Ossl } {
+        let .Some(maps) = rej_build_mappings(true) else {
+            assert false
+            return
+        }
+        let .Some(state) = rej_make_state(.Some(move maps)) else {
+            assert false
+            return
+        }
+        let protos: Vec<i32> = [763, 777, 778, 779]
+        let styled_json = "{\"text\":\"Say \\\"hi\\\" \\\\ ¡Hola! 北辰 🚀\",\"color\":\"red\",\"extra\":[\"a\",{\"text\":\"b \\\"c\\\"\"}]}"
+        let styled_plain = "Say \"hi\" \\ ¡Hola! 北辰 🚀ab \"c\""
+        let plain_obj_json = "{\"text\":\"Only \\\"text\\\" 北辰\"}"
+        let plain_obj_text = "Only \"text\" 北辰"
+        let json_str_lit = "\"Quoted \\\"str\\\" 北辰\""
+        let json_str_text = "Quoted \"str\" 北辰"
+        let fallbacks: Vec<str> = [
+            "not json \"hi\" 北辰",
+            "42",
+            "true",
+            "null",
+        ]
+        let formatted_in = "&c[北辰] &7No tienes permiso para &e\"hub\"&7."
+        let formatted_plain = "[北辰] No tienes permiso para \"hub\"."
+
+        for pi in 0u64..protos.len() {
+            let proto = protos[pi]
+            let want_id = cf_system_chat_id(proto)
+
+            let cs = ClientConn.new(50 + pi.to_i32(), 1000u64)
+            cs.proto = proto
+            cs.phase = Phase.Play
+            assert send_raw_json_chat_mapped(state, mut cs, styled_json)
+            let ps = rej_drain_frames(mut cs.outbox)
+            assert ps.len() == 1u64
+            assert ps[0].0 == want_id
+            if proto >= 765 {
+                let r = xb_via.Reader.new(ps[0].1.view_of())
+                let .Some(tag) = xb_via.nbt_read(mut r, true) else {
+                    rej_close_state(mut state)
+                    assert false
+                    return
+                }
+                assert r.remaining() == 1u64
+                assert ps[0].1[ps[0].1.len() - 1u64] == 0u8
+                assert xb_via.nbt_tag(tag) == 10u8
+                assert xb_via.nbt_as_str(xb_via.nbt_comp_lookup(tag, "color") ?? xb_via.NbtVal.End) is .Some("red")
+                let .Some(extra) = xb_via.nbt_list_items(xb_via.nbt_comp_lookup(tag, "extra") ?? xb_via.NbtVal.End) else {
+                    rej_close_state(mut state)
+                    assert false
+                    return
+                }
+                assert extra.len() == 2u64
+                assert xb_via.nbt_tag(extra[0]) == 10u8 && xb_via.nbt_tag(extra[1]) == 10u8
+            }
+            let .Some(sp) = cf_decode_wire_component_plain(ps[0].1.view_of(), proto, true) else {
+                rej_close_state(mut state)
+                assert false
+                return
+            }
+            assert sp == styled_plain
+
+            let co = ClientConn.new(60 + pi.to_i32(), 1000u64)
+            co.proto = proto
+            co.phase = Phase.Play
+            assert send_raw_json_chat_mapped(state, mut co, plain_obj_json)
+            let po = rej_drain_frames(mut co.outbox)
+            assert po.len() == 1u64
+            assert po[0].0 == want_id
+            if proto >= 765 {
+                let r = xb_via.Reader.new(po[0].1.view_of())
+                let .Some(tag) = xb_via.nbt_read(mut r, true) else {
+                    rej_close_state(mut state)
+                    assert false
+                    return
+                }
+                assert r.remaining() == 1u64
+                assert po[0].1[po[0].1.len() - 1u64] == 0u8
+                assert xb_via.nbt_tag(tag) == 10u8
+                assert (xb_via.nbt_as_str(xb_via.nbt_comp_lookup(tag, "text") ?? xb_via.NbtVal.End) ?? "") == plain_obj_text
+            } else {
+                let .Some((raw, end)) = read_string(po[0].1.view_of(), 0u64, 262144u64) else {
+                    rej_close_state(mut state)
+                    assert false
+                    return
+                }
+                assert end + 1u64 == po[0].1.len()
+                assert po[0].1[end] == 0u8
+                assert (cf_decode_json_text_obj(raw) ?? "") == plain_obj_text
+            }
+
+            let cj = ClientConn.new(70 + pi.to_i32(), 1000u64)
+            cj.proto = proto
+            cj.phase = Phase.Play
+            assert send_raw_json_chat_mapped(state, mut cj, json_str_lit)
+            let pj = rej_drain_frames(mut cj.outbox)
+            assert pj.len() == 1u64
+            assert pj[0].0 == want_id
+            if proto >= 765 {
+                let r = xb_via.Reader.new(pj[0].1.view_of())
+                let .Some(tag) = xb_via.nbt_read(mut r, true) else {
+                    rej_close_state(mut state)
+                    assert false
+                    return
+                }
+                assert r.remaining() == 1u64
+                assert pj[0].1[pj[0].1.len() - 1u64] == 0u8
+                assert xb_via.nbt_tag(tag) == 8u8
+                assert (xb_via.nbt_as_str(tag) ?? "") == json_str_text
+            } else {
+                let .Some(jp) = cf_decode_wire_component_plain(pj[0].1.view_of(), proto, true) else {
+                    rej_close_state(mut state)
+                    assert false
+                    return
+                }
+                assert jp == json_str_text
+            }
+
+            for fi in 0u64..fallbacks.len() {
+                let cf = ClientConn.new(80 + fi.to_i32(), 1000u64)
+                cf.proto = proto
+                cf.phase = Phase.Play
+                assert send_raw_json_chat_mapped(state, mut cf, fallbacks[fi])
+                let pf = rej_drain_frames(mut cf.outbox)
+                assert pf.len() == 1u64
+                assert pf[0].0 == want_id
+                cf_assert_plain_system_chat_body(pf[0].1.view_of(), proto, fallbacks[fi])
+            }
+
+            let cp = ClientConn.new(90 + pi.to_i32(), 1000u64)
+            cp.proto = proto
+            cp.phase = Phase.Play
+            assert send_proxy_formatted_chat(state, mut cp, formatted_in)
+            let pp = rej_drain_frames(mut cp.outbox)
+            assert pp.len() == 1u64
+            assert pp[0].0 == want_id
+            if proto >= 765 {
+                let r = xb_via.Reader.new(pp[0].1.view_of())
+                let .Some(tag) = xb_via.nbt_read(mut r, true) else {
+                    rej_close_state(mut state)
+                    assert false
+                    return
+                }
+                assert xb_via.nbt_tag(tag) == 10u8
+            }
+            let .Some(fp) = cf_decode_wire_component_plain(pp[0].1.view_of(), proto, true) else {
+                rej_close_state(mut state)
+                assert false
+                return
+            }
+            assert fp == formatted_plain
+        }
+
+        rej_close_state(mut state)
+    }
+}
+
+test "serialized Play, Config, and Login disconnect notices avoid double encoding" {
+    provide { std.sys.Host, xb_ossl.Ossl } {
+        let .Some(maps) = rej_build_mappings(true) else {
+            assert false
+            return
+        }
+        let .Some(state) = rej_make_state(.Some(move maps)) else {
+            assert false
+            return
+        }
+        let protos: Vec<i32> = [763, 777, 778, 779]
+        let reason = "Kicked: \"reason\" \\ ¡Adiós! 北辰 Привет 🚀"
+
+        for pi in 0u64..protos.len() {
+            let proto = protos[pi]
+
+            let pl = ClientConn.new(100 + pi.to_i32(), 1000u64)
+            pl.proto = proto
+            pl.phase = Phase.Play
+            assert send_disconnect_mapped(state, mut pl, reason)
+            let ppl = rej_drain_frames(mut pl.outbox)
+            assert ppl.len() == 1u64
+            assert ppl[0].0 == cf_play_disconnect_id(proto)
+            cf_assert_plain_disconnect_body(ppl[0].1.view_of(), proto, reason)
+            assert extract_disconnect_reason(ppl[0].1.view_of(), proto) == reason
+
+            let cf = ClientConn.new(110 + pi.to_i32(), 1000u64)
+            cf.proto = proto
+            cf.phase = Phase.Config
+            assert send_disconnect_mapped(state, mut cf, reason)
+            let pcf = rej_drain_frames(mut cf.outbox)
+            assert pcf.len() == 1u64
+            assert pcf[0].0 == cf_config_disconnect_id(proto)
+            cf_assert_plain_disconnect_body(pcf[0].1.view_of(), proto, reason)
+            assert extract_disconnect_reason(pcf[0].1.view_of(), proto) == reason
+
+            let lg = ClientConn.new(120 + pi.to_i32(), 1000u64)
+            lg.proto = proto
+            lg.phase = Phase.Login
+            assert send_disconnect_mapped(state, mut lg, reason)
+            let plg = rej_drain_frames(mut lg.outbox)
+            assert plg.len() == 1u64
+            assert plg[0].0 == 0
+            let .Some((lraw, lend)) = read_string(plg[0].1.view_of(), 0u64, 262144u64) else {
+                rej_close_state(mut state)
+                assert false
+                return
+            }
+            assert lend == plg[0].1.len()
+            assert (cf_decode_json_text_obj(lraw) ?? "") == reason
+
+            let helper_body = text_component_for(proto, reason_json(reason))
+            cf_assert_plain_disconnect_body(helper_body.view_of(), proto, reason)
+        }
+
+        let unmapped_protos: Vec<i32> = [778, 779]
+        for i in 0u64..unmapped_protos.len() {
+            let p = ClientConn.new(130 + i.to_i32(), 1000u64)
+            p.proto = unmapped_protos[i]
+            p.phase = Phase.Play
+            assert send_disconnect(mut p, reason)
+            let pp = rej_drain_frames(mut p.outbox)
+            assert pp.len() == 1u64
+            assert pp[0].0 == 33
+            cf_assert_plain_disconnect_body(pp[0].1.view_of(), unmapped_protos[i], reason)
+
+            let cfg_c = ClientConn.new(140 + i.to_i32(), 1000u64)
+            cfg_c.proto = unmapped_protos[i]
+            cfg_c.phase = Phase.Config
+            assert send_disconnect(mut cfg_c, reason)
+            let pcfg = rej_drain_frames(mut cfg_c.outbox)
+            assert pcfg.len() == 1u64
+            assert pcfg[0].0 == 2
+            cf_assert_plain_disconnect_body(pcfg[0].1.view_of(), unmapped_protos[i], reason)
+        }
+
+        let nbt_helper = nbt_string_component(reason_json(reason))
+        cf_assert_plain_disconnect_body(nbt_helper.view_of(), 779, reason)
+
+        let huge = ""
+        for _ in 0u64..22000u64 {
+            huge.push("北")
+        }
+        let capped = encode_plain_text_component(779, huge)
+        let hr = xb_via.Reader.new(capped.view_of())
+        let .Some(htag) = xb_via.nbt_read(mut hr, true) else {
+            rej_close_state(mut state)
+            assert false
+            return
+        }
+        assert hr.remaining() == 0u64
+        assert xb_via.nbt_tag(htag) == 8u8
+        let .Some(hstr) = xb_via.nbt_as_str(htag) else {
+            rej_close_state(mut state)
+            assert false
+            return
+        }
+        assert hstr.len() == 65535u64
+
+        rej_close_state(mut state)
+    }
+}
+
+test "translated SystemChat, raw JSON, and Disconnect roundtrip across 763/777/778/779" {
+    provide { std.sys.Host, xb_ossl.Ossl } {
+        let .Some(maps) = rej_build_mappings(true) else {
+            assert false
+            return
+        }
+        let .Some(state) = rej_make_state(.Some(move maps)) else {
+            assert false
+            return
+        }
+        let msg = "Unknown server: \"hub\" — 北辰 Привет مرحبا 🚀"
+        let styled_json = "{\"text\":\"Alert \\\"now\\\" 北辰\",\"color\":\"red\"}"
+        let styled_plain = "Alert \"now\" 北辰"
+        let srcs: Vec<i32> = [779, 778, 777, 763, 763, 763, 779, 777]
+        let dsts: Vec<i32> = [763, 763, 763, 777, 778, 779, 777, 779]
+
+        for i in 0u64..srcs.len() {
+            let src = srcs[i]
+            let dst = dsts[i]
+
+            let sc = ClientConn.new(200 + i.to_i32(), 1000u64)
+            sc.proto = src
+            sc.phase = Phase.Play
+            assert send_system_chat_mapped(state, mut sc, msg)
+            let spkts = rej_drain_frames(mut sc.outbox)
+            assert spkts.len() == 1u64
+            let .Some((dst_sid, dst_sbody)) = cf_translate_single(state, src, dst, 2u8, spkts[0].0, spkts[0].1.view_of()) else {
+                rej_close_state(mut state)
+                assert false
+                return
+            }
+            assert dst_sid == cf_system_chat_id(dst)
+            let .Some(splain) = cf_decode_wire_component_plain(dst_sbody.view_of(), dst, true) else {
+                rej_close_state(mut state)
+                assert false
+                return
+            }
+            assert splain == msg
+
+            let rc = ClientConn.new(210 + i.to_i32(), 1000u64)
+            rc.proto = src
+            rc.phase = Phase.Play
+            assert send_raw_json_chat_mapped(state, mut rc, styled_json)
+            let rpkts = rej_drain_frames(mut rc.outbox)
+            assert rpkts.len() == 1u64
+            let .Some((dst_rid, dst_rbody)) = cf_translate_single(state, src, dst, 2u8, rpkts[0].0, rpkts[0].1.view_of()) else {
+                rej_close_state(mut state)
+                assert false
+                return
+            }
+            assert dst_rid == cf_system_chat_id(dst)
+            if dst >= 765 {
+                let r = xb_via.Reader.new(dst_rbody.view_of())
+                let .Some(tag) = xb_via.nbt_read(mut r, true) else {
+                    rej_close_state(mut state)
+                    assert false
+                    return
+                }
+                assert xb_via.nbt_tag(tag) == 10u8
+                assert xb_via.nbt_as_str(xb_via.nbt_comp_lookup(tag, "color") ?? xb_via.NbtVal.End) is .Some("red")
+            } else {
+                let .Some((jraw, jend)) = read_string(dst_rbody.view_of(), 0u64, 262144u64) else {
+                    rej_close_state(mut state)
+                    assert false
+                    return
+                }
+                assert jend + 1u64 == dst_rbody.len()
+                let .Some(jval) = cf_parse_json(jraw) else {
+                    rej_close_state(mut state)
+                    assert false
+                    return
+                }
+                if jval.get_view("color") is .Some(cv) {
+                    assert cv.as_str() is .Some("red")
+                } else {
+                    rej_close_state(mut state)
+                    assert false
+                    return
+                }
+            }
+            let .Some(rplain) = cf_decode_wire_component_plain(dst_rbody.view_of(), dst, true) else {
+                rej_close_state(mut state)
+                assert false
+                return
+            }
+            assert rplain == styled_plain
+
+            let dc = ClientConn.new(220 + i.to_i32(), 1000u64)
+            dc.proto = src
+            dc.phase = Phase.Play
+            assert send_disconnect_mapped(state, mut dc, msg)
+            let dpkts = rej_drain_frames(mut dc.outbox)
+            assert dpkts.len() == 1u64
+            let .Some((dst_did, dst_dbody)) = cf_translate_single(state, src, dst, 2u8, dpkts[0].0, dpkts[0].1.view_of()) else {
+                rej_close_state(mut state)
+                assert false
+                return
+            }
+            assert dst_did == cf_play_disconnect_id(dst)
+            let .Some(dplain) = cf_decode_wire_component_plain(dst_dbody.view_of(), dst, false) else {
+                rej_close_state(mut state)
+                assert false
+                return
+            }
+            assert dplain == msg
+            assert extract_disconnect_reason(dst_dbody.view_of(), dst) == msg
+        }
+
+        let cfg_srcs: Vec<i32> = [777, 779, 778]
+        let cfg_dsts: Vec<i32> = [779, 777, 779]
+        for i in 0u64..cfg_srcs.len() {
+            let src = cfg_srcs[i]
+            let dst = cfg_dsts[i]
+            let cc = ClientConn.new(230 + i.to_i32(), 1000u64)
+            cc.proto = src
+            cc.phase = Phase.Config
+            assert send_disconnect_mapped(state, mut cc, msg)
+            let cpkts = rej_drain_frames(mut cc.outbox)
+            assert cpkts.len() == 1u64
+            let .Some((dst_cid, dst_cbody)) = cf_translate_single(state, src, dst, 1u8, cpkts[0].0, cpkts[0].1.view_of()) else {
+                rej_close_state(mut state)
+                assert false
+                return
+            }
+            assert dst_cid == cf_config_disconnect_id(dst)
+            cf_assert_plain_disconnect_body(dst_cbody.view_of(), dst, msg)
+            assert extract_disconnect_reason(dst_cbody.view_of(), dst) == msg
+        }
+
+        rej_close_state(mut state)
+    }
+}

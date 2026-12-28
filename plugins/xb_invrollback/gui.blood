@@ -1,0 +1,528 @@
+/// Chest-GUI backup selector and click-binding state for `xb_invrollback`.
+///
+/// Screens mirror the Rust reference flow:
+/// - `players` (6 rows): online + known players (bound in `ir:ui:<uid>:shown`)
+/// - `player` (3 rows / `generic_9x3`): category chooser (death, join, quit, force)
+/// - `list` (6 rows): snapshots for `(target, category)`, newest first (bound IDs)
+/// - `backup` (6 rows): single snapshot view with restore, teleport, and health buttons
+///
+/// Every open allocates a fresh `menu_id` from `ir:menu_seq`. Incoming
+/// `HOT_EVENT_CONTAINER_CLICK` and `HOT_EVENT_CONTAINER_CLOSE` events are ignored
+/// (left uncancelled) unless their `menu_id` matches the viewer's exact active menu.
+namespace xb_invrollback
+
+pub const COUNTER_MENU_SEQ: str = "ir:menu_seq"
+pub const CLICK_MODE_SHIFT: i32 = 1i32
+pub const MENU_PAGE_SIZE: u64 = 45u64
+
+pub const SCREEN_PLAYERS: str = "players"
+pub const SCREEN_PLAYER: str = "player"
+pub const SCREEN_LIST: str = "list"
+pub const SCREEN_BACKUP: str = "backup"
+
+priv const SLOT_BACK_PLAYER: u64 = 22u64
+priv const SLOT_PREV_PAGE: u64 = 45u64
+priv const SLOT_LIST_BACK: u64 = 49u64
+priv const SLOT_NEXT_PAGE: u64 = 53u64
+
+priv const SLOT_BACKUP_BACK: u64 = 45u64
+priv const SLOT_BACKUP_RESTORE: u64 = 47u64
+priv const SLOT_BACKUP_TELEPORT: u64 = 48u64
+priv const SLOT_BACKUP_INFO: u64 = 49u64
+priv const SLOT_BACKUP_HEALTH: u64 = 50u64
+
+priv fn ui_key(viewer_id: u64, field: str) -> str {
+    xb_api.own_str("ir:ui:$viewer_id:$field")
+}
+
+priv fn alloc_menu_id(mut ctx: xb_api.HotPluginContext, viewer_id: u64, screen: str) -> str {
+    let cur = ctx.counters.lookup(COUNTER_MENU_SEQ) ?? 1i64
+    let seq = if cur > 0i64 { cur.cast_unsigned() } else { 1u64 }
+    ctx.counters.insert(xb_api.own_str(COUNTER_MENU_SEQ), (seq + 1u64).cast_signed())
+    xb_api.own_str("ir:v$viewer_id:s$seq:$screen")
+}
+
+priv fn active_menu_id(ctx: xb_api.HotPluginContext, viewer_id: u64) -> Option<str> {
+    match ctx.kv.get_view("ir:ui:$viewer_id:menu_id") {
+        .Some(v) => {
+            if v.is_empty() { .None } else { .Some(xb_api.own_str(v)) }
+        },
+        .None => .None,
+    }
+}
+
+priv fn ui_get_str(ctx: xb_api.HotPluginContext, viewer_id: u64, field: str) -> str {
+    match ctx.kv.get_view("ir:ui:$viewer_id:$field") {
+        .Some(v) => xb_api.own_str(v),
+        .None => xb_api.own_str(""),
+    }
+}
+
+priv fn ui_get_u64(ctx: xb_api.HotPluginContext, viewer_id: u64, field: str) -> u64 {
+    let raw = ui_get_str(ctx, viewer_id, field)
+    try {
+        std.num.parse_u64(raw)?
+    } catch {
+        std.Malformed { .. } => 0u64,
+        std.Overflow { .. } => 0u64,
+    }
+}
+
+priv fn record_open_ui(
+    mut ctx: xb_api.HotPluginContext,
+    viewer_id: u64,
+    menu_id: str,
+    screen: str,
+    target: str,
+    cat: str,
+    snap_id: u64,
+    page: u64,
+    move shown: Vec<str>,
+) {
+    ctx.kv.insert(ui_key(viewer_id, "menu_id"), xb_api.own_str(menu_id))
+    ctx.kv.insert(ui_key(viewer_id, "screen"), xb_api.own_str(screen))
+    ctx.kv.insert(ui_key(viewer_id, "target"), xb_api.own_str(target))
+    ctx.kv.insert(ui_key(viewer_id, "cat"), xb_api.own_str(cat))
+    ctx.kv.insert(ui_key(viewer_id, "snap_id"), xb_api.own_str("$snap_id"))
+    ctx.kv.insert(ui_key(viewer_id, "page"), xb_api.own_str("$page"))
+    ctx.lists.insert(ui_key(viewer_id, "shown"), move shown)
+}
+
+/// Drops any open rollback UI session state for `viewer_id`.
+pub fn clear_ui(mut ctx: xb_api.HotPluginContext, viewer_id: u64) {
+    let _ = ctx.kv.remove("ir:ui:$viewer_id:menu_id")
+    let _ = ctx.kv.remove("ir:ui:$viewer_id:screen")
+    let _ = ctx.kv.remove("ir:ui:$viewer_id:target")
+    let _ = ctx.kv.remove("ir:ui:$viewer_id:cat")
+    let _ = ctx.kv.remove("ir:ui:$viewer_id:snap_id")
+    let _ = ctx.kv.remove("ir:ui:$viewer_id:page")
+    let _ = ctx.lists.remove("ir:ui:$viewer_id:shown")
+}
+
+priv fn cat_icon_item(cat: str) -> str {
+    if cat == CAT_DEATH {
+        xb_api.own_str("minecraft:skeleton_skull")
+    } else if cat == CAT_JOIN {
+        xb_api.own_str("minecraft:emerald")
+    } else if cat == CAT_QUIT {
+        xb_api.own_str("minecraft:redstone")
+    } else if cat == CAT_WORLD_CHANGE {
+        xb_api.own_str("minecraft:ender_pearl")
+    } else {
+        xb_api.own_str("minecraft:diamond")
+    }
+}
+
+priv fn cat_label(cat: str) -> str {
+    if cat == CAT_DEATH {
+        xb_api.own_str("Deaths")
+    } else if cat == CAT_JOIN {
+        xb_api.own_str("Joins")
+    } else if cat == CAT_QUIT {
+        xb_api.own_str("Quits")
+    } else if cat == CAT_WORLD_CHANGE {
+        xb_api.own_str("World changes")
+    } else {
+        xb_api.own_str("Forced backups")
+    }
+}
+
+priv fn cat_at_player_slot(slot: u64) -> Option<str> {
+    if slot == 11u64 {
+        .Some(xb_api.own_str(CAT_DEATH))
+    } else if slot == 12u64 {
+        .Some(xb_api.own_str(CAT_JOIN))
+    } else if slot == 13u64 {
+        .Some(xb_api.own_str(CAT_QUIT))
+    } else if slot == 14u64 {
+        .Some(xb_api.own_str(CAT_WORLD_CHANGE))
+    } else if slot == 15u64 {
+        .Some(xb_api.own_str(CAT_FORCE))
+    } else {
+        .None
+    }
+}
+
+priv fn collect_player_rows(ctx: xb_api.HotPluginContext) -> Vec<str> {
+    let rows: Vec<str> = []
+    let seen: Vec<str> = []
+    for i in 0..ctx.online_players.len() {
+        let name = ctx.online_players[i]
+        if !name.is_empty() {
+            let lower = to_lower_ascii(name)
+            if !seen.contains(lower) {
+                seen.push(move lower)
+                rows.push(xb_api.own_str(name))
+            }
+        }
+    }
+    if ctx.lists.get_view(LIST_KNOWN_PLAYERS) is .Some(known) {
+        for i in 0..known.len() {
+            let lower = known[i]
+            if !lower.is_empty() && !seen.contains(lower) {
+                seen.push(xb_api.own_str(lower))
+                rows.push(display_name_for(ctx, lower))
+            }
+        }
+    }
+    rows.sort_by { a, b =>
+        let la = to_lower_ascii(a)
+        let lb = to_lower_ascii(b)
+        if la < lb {
+            Ordering.Less
+        } else if la > lb {
+            Ordering.Greater
+        } else {
+            Ordering.Equal
+        }
+    }
+    rows
+}
+
+priv fn restored_lore(ctx: xb_api.HotPluginContext, snap_id: u64) -> str {
+    let mark = last_restore_mark(ctx, snap_id)
+    if mark.is_empty() {
+        xb_api.own_str("§7Click to restore")
+    } else {
+        xb_api.own_str("§eAlready restored ($mark): shift-click to do it again")
+    }
+}
+
+/// Opens the 6-row player chooser menu for `viewer_id`.
+pub fn open_players_menu(mut ctx: xb_api.HotPluginContext, viewer_id: u64, page: u64) {
+    let rows = collect_player_rows(ctx)
+    let total = rows.len()
+    let pages = if total == 0u64 { 1u64 } else { (total + MENU_PAGE_SIZE - 1u64) / MENU_PAGE_SIZE }
+    let eff_page = if page >= pages { pages - 1u64 } else { page }
+    let start = eff_page * MENU_PAGE_SIZE
+    let end = if start + MENU_PAGE_SIZE < total { start + MENU_PAGE_SIZE } else { total }
+
+    let menu_id = alloc_menu_id(mut ctx, viewer_id, SCREEN_PLAYERS)
+    ctx.emit_open_chest_menu(viewer_id, menu_id, "Inventory Rollback", 6u8)
+
+    let shown: Vec<str> = []
+    for i in start..end {
+        let slot = (i - start).to_u8()
+        let name = xb_api.own_str(rows[i])
+        ctx.emit_set_menu_slot(
+            viewer_id,
+            menu_id,
+            slot,
+            "minecraft:player_head",
+            1u8,
+            "§b$name",
+            "§7Click to see the backups",
+        )
+        shown.push(move name)
+    }
+    if eff_page > 0u64 {
+        ctx.emit_set_menu_slot(viewer_id, menu_id, SLOT_PREV_PAGE.to_u8(), "minecraft:arrow", 1u8, "§ePrevious page", "")
+    }
+    if end < total {
+        ctx.emit_set_menu_slot(viewer_id, menu_id, SLOT_NEXT_PAGE.to_u8(), "minecraft:arrow", 1u8, "§eNext page", "")
+    }
+    record_open_ui(mut ctx, viewer_id, menu_id, SCREEN_PLAYERS, "", "", 0u64, eff_page, move shown)
+}
+
+/// Opens the 3-row (`generic_9x3`) backup-category chooser for `target_name`.
+pub fn open_player_menu(mut ctx: xb_api.HotPluginContext, viewer_id: u64, target_name: str) {
+    let display = display_name_for(ctx, target_name)
+    let menu_id = alloc_menu_id(mut ctx, viewer_id, SCREEN_PLAYER)
+    ctx.emit_open_chest_menu(viewer_id, menu_id, "$display's backups", 3u8)
+
+    let cats = all_categories()
+    for i in 0..cats.len() {
+        let cat = cats[i]
+        let count = ring_ids(ctx, display, cat).len()
+        let slot = (11u64 + i).to_u8()
+        ctx.emit_set_menu_slot(
+            viewer_id,
+            menu_id,
+            slot,
+            cat_icon_item(cat),
+            1u8,
+            "§b${cat_label(cat)}",
+            "§7Backups: §f$count",
+        )
+    }
+    ctx.emit_set_menu_slot(viewer_id, menu_id, SLOT_BACK_PLAYER.to_u8(), "minecraft:barrier", 1u8, "§cBack", "")
+    record_open_ui(mut ctx, viewer_id, menu_id, SCREEN_PLAYER, display, "", 0u64, 0u64, [])
+}
+
+/// Opens the 6-row backup list for `(target_name, category)`, newest first.
+pub fn open_list_menu(
+    mut ctx: xb_api.HotPluginContext,
+    viewer_id: u64,
+    target_name: str,
+    cat: str,
+    page: u64,
+) {
+    let display = display_name_for(ctx, target_name)
+    let snaps = list_snapshots(ctx, display, .Some(xb_api.own_str(cat)))
+    let total = snaps.len()
+    let pages = if total == 0u64 { 1u64 } else { (total + MENU_PAGE_SIZE - 1u64) / MENU_PAGE_SIZE }
+    let eff_page = if page >= pages { pages - 1u64 } else { page }
+    let start = eff_page * MENU_PAGE_SIZE
+    let end = if start + MENU_PAGE_SIZE < total { start + MENU_PAGE_SIZE } else { total }
+
+    let menu_id = alloc_menu_id(mut ctx, viewer_id, SCREEN_LIST)
+    ctx.emit_open_chest_menu(viewer_id, menu_id, "$display - ${cat_label(cat)}", 6u8)
+
+    let shown: Vec<str> = []
+    for i in start..end {
+        let snap = snaps[i]
+        let slot = (i - start).to_u8()
+        let r_lore = restored_lore(ctx, snap.id)
+        let lore = "§7#${snap.id} tick=${snap.tick} reason=${snap.reason} | $r_lore"
+        ctx.emit_set_menu_slot(
+            viewer_id,
+            menu_id,
+            slot,
+            "minecraft:chest",
+            1u8,
+            "§f#${snap.id} [${snap.category}]",
+            lore,
+        )
+        shown.push(xb_api.own_str("${snap.id}"))
+    }
+    if eff_page > 0u64 {
+        ctx.emit_set_menu_slot(viewer_id, menu_id, SLOT_PREV_PAGE.to_u8(), "minecraft:arrow", 1u8, "§ePrevious page", "")
+    }
+    ctx.emit_set_menu_slot(viewer_id, menu_id, SLOT_LIST_BACK.to_u8(), "minecraft:barrier", 1u8, "§cBack", "")
+    if end < total {
+        ctx.emit_set_menu_slot(viewer_id, menu_id, SLOT_NEXT_PAGE.to_u8(), "minecraft:arrow", 1u8, "§eNext page", "")
+    }
+    record_open_ui(mut ctx, viewer_id, menu_id, SCREEN_LIST, display, cat, 0u64, eff_page, move shown)
+}
+
+/// Opens the 6-row backup detail menu for `snap_id` with explicit restore/teleport/health buttons.
+pub fn open_backup_menu(
+    mut ctx: xb_api.HotPluginContext,
+    viewer_id: u64,
+    target_name: str,
+    cat: str,
+    snap_id: u64,
+) {
+    let .Some(snap) = load_snapshot(ctx, snap_id) else {
+        open_list_menu(mut ctx, viewer_id, target_name, cat, 0u64)
+        return
+    }
+    let display = display_name_for(ctx, target_name)
+    let menu_id = alloc_menu_id(mut ctx, viewer_id, SCREEN_BACKUP)
+    ctx.emit_open_chest_menu(viewer_id, menu_id, "$display #${snap.id}", 6u8)
+
+    let r_lore = restored_lore(ctx, snap.id)
+    let hp_int = snap.health.to_i64()
+    ctx.emit_set_menu_slot(viewer_id, menu_id, SLOT_BACKUP_BACK.to_u8(), "minecraft:barrier", 1u8, "§cBack", "")
+    ctx.emit_set_menu_slot(
+        viewer_id,
+        menu_id,
+        SLOT_BACKUP_RESTORE.to_u8(),
+        "minecraft:nether_star",
+        1u8,
+        "§aRestore the whole inventory",
+        r_lore,
+    )
+    ctx.emit_set_menu_slot(
+        viewer_id,
+        menu_id,
+        SLOT_BACKUP_TELEPORT.to_u8(),
+        "minecraft:ender_pearl",
+        1u8,
+        "§bTeleport",
+        "§7To where the backup was taken",
+    )
+    ctx.emit_set_menu_slot(
+        viewer_id,
+        menu_id,
+        SLOT_BACKUP_INFO.to_u8(),
+        "minecraft:paper",
+        1u8,
+        "§f#${snap.id} [${snap.category}]",
+        "§7tick=${snap.tick} hp=$hp_int reason=${snap.reason}",
+    )
+    ctx.emit_set_menu_slot(
+        viewer_id,
+        menu_id,
+        SLOT_BACKUP_HEALTH.to_u8(),
+        "minecraft:glistering_melon_slice",
+        1u8,
+        "§cHealth: §f$hp_int",
+        "§7Click to restore",
+    )
+    record_open_ui(mut ctx, viewer_id, menu_id, SCREEN_BACKUP, display, snap.category, snap.id, 0u64, [])
+}
+
+priv fn reply_and_send(mut ctx: xb_api.HotPluginContext, viewer_id: u64, message: str) {
+    set_reply(mut ctx, message)
+    if viewer_id != 0u64 {
+        ctx.emit_message(viewer_id, message)
+    }
+}
+
+priv fn perform_gui_restore(
+    mut ctx: xb_api.HotPluginContext,
+    viewer_id: u64,
+    target_name: str,
+    cat: str,
+    snap: BackupSnapshot,
+    shift: bool,
+) {
+    let existing = last_restore_mark(ctx, snap.id)
+    if !existing.is_empty() && !shift {
+        reply_and_send(
+            mut ctx,
+            viewer_id,
+            "§e[IR] Backup #${snap.id} was already restored ($existing). Shift-click to restore again.",
+        )
+        return
+    }
+    let target_id = resolve_player_id(ctx, target_name)
+    if target_id == 0u64 {
+        reply_and_send(
+            mut ctx,
+            viewer_id,
+            "§c[IR] Player $target_name is not available (no known session ID).",
+        )
+        return
+    }
+    // Pre-restore safety backup so a restore is itself undoable.
+    let _ = force_backup_player(mut ctx, target_name)
+
+    let id = snap.id
+    let display = display_name_for(ctx, target_name)
+    emit_restore_actions(mut ctx, target_id, snap, false)
+    let by = if ctx.actor_name.is_empty() { xb_api.own_str("staff") } else { xb_api.own_str(ctx.actor_name) }
+    mark_restored(mut ctx, id, by, ctx.tick, "inventory")
+    reply_and_send(mut ctx, viewer_id, "§a[IR] Restored backup #$id ($cat) for $display.")
+    open_backup_menu(mut ctx, viewer_id, display, cat, id)
+}
+
+/// Handles `HOT_EVENT_CONTAINER_CLICK`. Foreign menus are left completely untouched.
+pub fn handle_container_click(mut ctx: xb_api.HotPluginContext) -> i32 {
+    let viewer_id = ctx.actor_id
+    let .Some(expected_menu) = active_menu_id(ctx, viewer_id) else {
+        return xb_api.HOT_RET_ALLOW
+    }
+    if ctx.menu_id.is_empty() || ctx.menu_id != expected_menu {
+        return xb_api.HOT_RET_ALLOW
+    }
+
+    ctx.cancel_event = true
+
+    if ctx.actor_op_level < MIN_OP_LEVEL {
+        clear_ui(mut ctx, viewer_id)
+        ctx.emit_close_menu(viewer_id)
+        reply_and_send(mut ctx, viewer_id, "§cYou do not have permission to use inventory rollback.")
+        return xb_api.HOT_RET_CANCEL
+    }
+
+    if ctx.int_arg < 0i64 {
+        return xb_api.HOT_RET_CANCEL
+    }
+    let slot = ctx.int_arg.cast_unsigned()
+    let shift = ctx.click_mode == CLICK_MODE_SHIFT
+    let screen = ui_get_str(ctx, viewer_id, "screen")
+    let target = ui_get_str(ctx, viewer_id, "target")
+    let cat = ui_get_str(ctx, viewer_id, "cat")
+    let page = ui_get_u64(ctx, viewer_id, "page")
+
+    if screen == SCREEN_PLAYERS {
+        if slot == SLOT_PREV_PAGE && page > 0u64 {
+            open_players_menu(mut ctx, viewer_id, page - 1u64)
+        } else if slot == SLOT_NEXT_PAGE {
+            open_players_menu(mut ctx, viewer_id, page + 1u64)
+        } else if slot < MENU_PAGE_SIZE {
+            if ctx.lists.get_view("ir:ui:$viewer_id:shown") is .Some(shown) {
+                if slot < shown.len() {
+                    let chosen = xb_api.own_str(shown[slot])
+                    open_player_menu(mut ctx, viewer_id, chosen)
+                }
+            }
+        }
+        return xb_api.HOT_RET_CANCEL
+    }
+
+    if screen == SCREEN_PLAYER {
+        if slot == SLOT_BACK_PLAYER {
+            open_players_menu(mut ctx, viewer_id, 0u64)
+        } else if cat_at_player_slot(slot) is .Some(chosen_cat) {
+            open_list_menu(mut ctx, viewer_id, target, chosen_cat, 0u64)
+        }
+        return xb_api.HOT_RET_CANCEL
+    }
+
+    if screen == SCREEN_LIST {
+        if slot == SLOT_PREV_PAGE && page > 0u64 {
+            open_list_menu(mut ctx, viewer_id, target, cat, page - 1u64)
+        } else if slot == SLOT_LIST_BACK {
+            open_player_menu(mut ctx, viewer_id, target)
+        } else if slot == SLOT_NEXT_PAGE {
+            open_list_menu(mut ctx, viewer_id, target, cat, page + 1u64)
+        } else if slot < MENU_PAGE_SIZE {
+            let bound_id_opt: Option<u64> = match ctx.lists.get_view("ir:ui:$viewer_id:shown") {
+                .Some(shown) => {
+                    if slot < shown.len() {
+                        parse_u64_opt(shown[slot])
+                    } else {
+                        .None
+                    }
+                },
+                .None => .None,
+            }
+            if bound_id_opt is .Some(bound_id) {
+                if load_snapshot(ctx, bound_id) is .Some(snap) {
+                    if to_lower_ascii(snap.player) == to_lower_ascii(target) {
+                        open_backup_menu(mut ctx, viewer_id, target, cat, bound_id)
+                    } else {
+                        open_list_menu(mut ctx, viewer_id, target, cat, page)
+                    }
+                } else {
+                    // Bound backup was evicted/removed since render: refresh instead of shifting.
+                    open_list_menu(mut ctx, viewer_id, target, cat, page)
+                }
+            }
+        }
+        return xb_api.HOT_RET_CANCEL
+    }
+
+    if screen == SCREEN_BACKUP {
+        let snap_id = ui_get_u64(ctx, viewer_id, "snap_id")
+        let .Some(snap) = load_snapshot(ctx, snap_id) else {
+            open_list_menu(mut ctx, viewer_id, target, cat, 0u64)
+            return xb_api.HOT_RET_CANCEL
+        }
+        if slot == SLOT_BACKUP_BACK {
+            open_list_menu(mut ctx, viewer_id, target, cat, 0u64)
+        } else if slot == SLOT_BACKUP_RESTORE {
+            perform_gui_restore(mut ctx, viewer_id, target, cat, snap, shift)
+        } else if slot == SLOT_BACKUP_TELEPORT {
+            ctx.emit_teleport(viewer_id, snap.x, snap.y, snap.z, 0.0f32, 0.0f32)
+            reply_and_send(mut ctx, viewer_id, "§a[IR] Teleported to backup #${snap.id}.")
+        } else if slot == SLOT_BACKUP_HEALTH {
+            let target_id = resolve_player_id(ctx, target)
+            if target_id == 0u64 {
+                reply_and_send(mut ctx, viewer_id, "§c[IR] Player $target is not available (no known session ID).")
+            } else {
+                let by = if ctx.actor_name.is_empty() { xb_api.own_str("staff") } else { xb_api.own_str(ctx.actor_name) }
+                ctx.emit_set_health(target_id, snap.health, DEFAULT_FOOD_LEVEL)
+                mark_restored(mut ctx, snap.id, by, ctx.tick, "health")
+                reply_and_send(mut ctx, viewer_id, "§a[IR] Restored health from backup #${snap.id} for $target.")
+            }
+        }
+        return xb_api.HOT_RET_CANCEL
+    }
+
+    xb_api.HOT_RET_CANCEL
+}
+
+/// Handles `HOT_EVENT_CONTAINER_CLOSE`. Stale closes for superseded or foreign menus are ignored.
+pub fn handle_container_close(mut ctx: xb_api.HotPluginContext) -> i32 {
+    let viewer_id = ctx.actor_id
+    if active_menu_id(ctx, viewer_id) is .Some(expected_menu) {
+        if !ctx.menu_id.is_empty() && ctx.menu_id == expected_menu {
+            clear_ui(mut ctx, viewer_id)
+        }
+    }
+    xb_api.HOT_RET_ALLOW
+}

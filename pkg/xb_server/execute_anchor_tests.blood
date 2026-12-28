@@ -1,0 +1,126 @@
+/// Tests for `/execute` anchor propagation (`anchored eyes|feet`), per-branch
+/// fork isolation (`as`, `at`, `positioned as`, `rotated as`, `facing entity`, `on`),
+/// one-shot `align` / `in` scaling, and bounded fork fan-out.
+namespace xb_server
+
+test "anchored eyes raises local coords for player crouch and resets on positioned" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        let alice = join_offline_player(mut srv, hub, "Alice")
+        assert(managed_create(mut srv, "anc_dim", "normal", "flat", 55i64))
+        dim_ensure_chunk(mut srv, 3u8, xb_math.ChunkPos.new(0, 0))
+        let _ = handle_stage7_command(mut srv, "execute in minecraft:anc_dim run teleport Alice 2.5 10 2.5", .None)
+
+        // Standing player eye height (1.62): 10.0 + 1.62 -> block y 11.
+        let stone = srv.stage6.blocks.ids.stone
+        let _ = handle_stage7_command(mut srv, "execute as Alice at @s anchored eyes run setblock ^ ^ ^ minecraft:stone", .None)
+        assert(dim_get_block(srv, 3u8, xb_math.BlockPos.new(2, 11, 2)) == stone)
+        assert(dim_get_block(srv, 3u8, xb_math.BlockPos.new(2, 10, 2)) == 0u32)
+
+        // `positioned ~ ~ ~` resets anchor back to feet (block y 10).
+        let _ = handle_stage7_command(mut srv, "execute as Alice at @s anchored eyes positioned ~ ~ ~ run setblock ^ ^ ^ minecraft:stone", .None)
+        assert(dim_get_block(srv, 3u8, xb_math.BlockPos.new(2, 10, 2)) == stone)
+
+        // Crouching player uses 1.27 eye height instead of 1.62 (10.0 + 1.27 -> 11, 10.0 + 1.27 + 0.5 -> 11 vs 12).
+        if srv.sessions.remove(alice.raw) is .Some(s) {
+            s.sneaking = true
+            let aid = s.entity_id
+            srv.sessions.insert(alice.raw, move s)
+            assert(exec_entity_eye_height(srv, aid) == .Some(1.27))
+        } else {
+            assert(false)
+        }
+        let .Some((eyes_if_ok, _)) = handle_stage7_command(mut srv, "execute as Alice at @s anchored eyes if block ^ ^ ^ minecraft:stone", .None) else {
+            assert(false)
+            return
+        }
+        assert(eyes_if_ok == "Test passed")
+        let .Some((crouch_above, _)) = handle_stage7_command(mut srv, "execute as Alice at @s anchored eyes if block ^ ^0.5 ^ minecraft:stone", .None) else {
+            assert(false)
+            return
+        }
+        assert(crouch_above == "Test passed")
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "as and at isolate entity and transform while store plans per branch" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        let alice = join_offline_player(mut srv, hub, "Alice")
+        let bob = join_offline_player(mut srv, hub, "Bob")
+        let _ = srv.stage7.scoreboard.add_objective("idx", "dummy", "idx")
+        let _ = srv.stage7.scoreboard.add_objective("out", "dummy", "out")
+        let _ = srv.stage7.scoreboard.set_score("idx", "Alice", 3)
+        let _ = srv.stage7.scoreboard.set_score("idx", "Bob", 9)
+
+        // `at` leaves executor unset from RCON, so `@s` tags nobody.
+        let _ = handle_stage7_command(mut srv, "execute at @a run tag @s add at_only", .None)
+        let .Some((no_tag, _)) = handle_stage7_command(mut srv, "execute if entity @a[tag=at_only]", .None) else {
+            assert(false)
+            return
+        }
+        assert(no_tag == "Test failed")
+
+        // `as` sets `@s` per branch and `store result score @s` writes each branch's own result.
+        let _ = handle_stage7_command(mut srv, "execute as @a at @s store result score @s out run scoreboard players get @s idx", .None)
+        assert(srv.stage7.scoreboard.get_score("out", "Alice") == .Some(3))
+        assert(srv.stage7.scoreboard.get_score("out", "Bob") == .Some(9))
+
+        // `as <player>` changes `say` sender without losing RCON silence.
+        let (say_reply, _) = handle_rcon_command(mut srv, "execute as Alice run say hello")
+        assert(say_reply == "")
+        let bob_chats = drain_system_chats(hub, bob)
+        assert bob_chats.contains("[Alice] hello")
+        let _ = drain_s2c(hub, alice)
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "align floors once in scales only current pos and runaway forks cap silently" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        let _ = join_offline_player(mut srv, hub, "Alice")
+        let _ = join_offline_player(mut srv, hub, "Bob")
+        assert(managed_create(mut srv, "scale_n", "nether", "void", 77i64))
+        dim_ensure_chunk(mut srv, 3u8, xb_math.ChunkPos.new(5, 5))
+        dim_ensure_chunk(mut srv, 3u8, xb_math.ChunkPos.new(50, 50))
+        let stone = srv.stage6.blocks.ids.stone
+
+        // `positioned 800 10 800` after `in nether` stays at (800, 10, 800), not (100, 10, 100).
+        let _ = handle_stage7_command(mut srv, "execute in minecraft:scale_n positioned 800 10 800 run setblock ~ ~ ~ minecraft:stone", .None)
+        assert(dim_get_block(srv, 3u8, xb_math.BlockPos.new(800, 10, 800)) == stone)
+        assert(dim_get_block(srv, 3u8, xb_math.BlockPos.new(100, 10, 100)) == 0u32)
+
+        // `positioned` before `in` scales once.
+        let _ = handle_stage7_command(mut srv, "execute positioned 720 12 720 in minecraft:scale_n run setblock ~ ~ ~ minecraft:stone", .None)
+        assert(dim_get_block(srv, 3u8, xb_math.BlockPos.new(90, 12, 90)) == stone)
+
+        // Runaway non-`run` and `run` fork chains cap silently under `EXEC_MAX_FORKS` with no partial writes.
+        let many = "execute as @a as @a as @a as @a as @a as @a as @a as @a as @a as @a as @a as @a as @a as @a as @a as @a as @a as @a if entity @a"
+        let .Some((capped, _)) = handle_stage7_command(mut srv, many, .None) else {
+            assert(false)
+            return
+        }
+        assert(capped == "")
+
+        let _ = srv.stage7.scoreboard.add_objective("cap_check", "dummy", "cap_check")
+        let many_run = "execute as @a as @a as @a as @a as @a as @a as @a as @a as @a as @a as @a as @a as @a as @a as @a as @a as @a as @a run scoreboard players add Tally cap_check 1"
+        let .Some((capped_run, _)) = handle_stage7_command(mut srv, many_run, .None) else {
+            assert(false)
+            return
+        }
+        assert(capped_run == "")
+        assert(srv.stage7.scoreboard.get_score("cap_check", "Tally").is_none())
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}

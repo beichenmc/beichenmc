@@ -1,0 +1,471 @@
+/// Cross-worker play-state presence tracking built on `ProxyHub`.
+/// Maintains exact per-`(worker_id, fd)` membership, backend-move counts,
+/// vanish hiding, unverified filtering, and deduplication across reconnects
+/// and reused fds.
+namespace xb_proxy_core
+
+pub const PRESENCE_SAMPLE_CAP: u64 = 12u64
+
+priv struct PresenceSample {
+    lower_name: str
+    name: str
+    uuid: str
+}
+
+priv fn presence_fd_key(worker_id: u64, fd: i32) -> str {
+    "$worker_id:$fd"
+}
+
+priv fn adjust_backend_count(mut counts: Map<str, u64>, server: str, add: bool) {
+    if server.is_empty() {
+        return
+    }
+    let cur = counts.lookup(server) ?? 0u64
+    if add {
+        counts.insert(server.clone(), cur + 1u64)
+    } else if cur <= 1u64 {
+        let _ = counts.remove(server)
+    } else {
+        counts.insert(server.clone(), cur - 1u64)
+    }
+}
+
+priv fn is_index_tail(index: Map<str, Vec<str>>, key: str, fd_key: str) -> bool {
+    if index.get_view(key) is .Some(list) {
+        if list.len() > 0u64 {
+            return list[list.len() - 1u64] == fd_key
+        }
+    }
+    false
+}
+
+priv fn presence_index_push(mut index: Map<str, Vec<str>>, key: str, fd_key: str) -> Option<str> {
+    let prev_tail: Option<str> = .None
+    let list: Vec<str> = match index.remove(key) {
+        .Some(existing) => {
+            if existing.len() > 0u64 {
+                prev_tail = .Some(existing[existing.len() - 1u64].clone())
+            }
+            existing
+        },
+        .None => Vec.with_capacity(1u64),
+    }
+    let found = false
+    for i in 0..list.len() {
+        if list[i] == fd_key {
+            found = true
+            break
+        }
+    }
+    if found {
+        let kept: Vec<str> = Vec.with_capacity(list.len())
+        for i in 0..list.len() {
+            if list[i] != fd_key {
+                kept.push(list[i].clone())
+            }
+        }
+        kept.push(fd_key.clone())
+        index.insert(key.clone(), move kept)
+    } else {
+        list.push(fd_key.clone())
+        index.insert(key.clone(), move list)
+    }
+    prev_tail
+}
+
+priv fn presence_index_remove(mut index: Map<str, Vec<str>>, key: str, fd_key: str) -> Option<str> {
+    let held = index.remove(key)
+    let .Some(list) = held else { return .None }
+    if list.len() == 1u64 && list[0] == fd_key {
+        return .None
+    }
+    let kept: Vec<str> = Vec.with_capacity(list.len())
+    for i in 0..list.len() {
+        if list[i] != fd_key {
+            kept.push(list[i].clone())
+        }
+    }
+    if kept.len() == 0u64 {
+        return .None
+    }
+    let new_tail = kept[kept.len() - 1u64].clone()
+    index.insert(key.clone(), move kept)
+    .Some(new_tail)
+}
+
+priv fn sync_presence_entry(mut h: ProxyHub, fd_key: str) {
+    let held = h.presence.remove(fd_key)
+    let .Some(entry) = held else { return }
+    let active = is_index_tail(h.name_to_fds, entry.lower_name, fd_key)
+        && is_index_tail(h.uuid_to_fds, entry.uuid, fd_key)
+    let want_server = if active && !entry.vanished {
+        entry.lower_server.clone()
+    } else {
+        ""
+    }
+    if want_server != entry.counted_server {
+        if !entry.counted_server.is_empty() {
+            adjust_backend_count(mut h.backend_counts, entry.counted_server, false)
+            if h.global_count > 0u64 {
+                h.global_count -= 1u64
+            }
+        }
+        if !want_server.is_empty() {
+            adjust_backend_count(mut h.backend_counts, want_server, true)
+            h.global_count += 1u64
+        }
+        entry.counted_server = want_server
+    }
+    h.presence.insert(fd_key.clone(), move entry)
+}
+
+priv fn remove_presence_by_key(mut h: ProxyHub, fd_key: str) {
+    let held = h.presence.remove(fd_key)
+    let .Some(entry) = held else { return }
+    if !entry.counted_server.is_empty() {
+        adjust_backend_count(mut h.backend_counts, entry.counted_server, false)
+        if h.global_count > 0u64 {
+            h.global_count -= 1u64
+        }
+    }
+    let name_tail = presence_index_remove(mut h.name_to_fds, entry.lower_name, fd_key)
+    let uuid_tail = presence_index_remove(mut h.uuid_to_fds, entry.uuid, fd_key)
+    let synced_name = ""
+    if name_tail is .Some(nt) {
+        synced_name = nt.clone()
+        sync_presence_entry(mut h, nt)
+    }
+    if uuid_tail is .Some(ut) {
+        if ut != synced_name {
+            sync_presence_entry(mut h, ut)
+        }
+    }
+}
+
+priv fn cmp_sample_keys(
+    a_lower: str,
+    a_uuid: str,
+    a_name: str,
+    b_lower: str,
+    b_uuid: str,
+    b_name: str,
+) -> Ordering {
+    match std.text.cmp(a_lower, b_lower) {
+        .Equal => match std.text.cmp(a_uuid, b_uuid) {
+            .Equal => std.text.cmp(a_name, b_name),
+            other => other,
+        },
+        other => other,
+    }
+}
+
+priv fn is_publishable_play_client(c: ClientConn) -> bool {
+    if c.closing || c.phase != Phase.Play || !c.hub_registered {
+        return false
+    }
+    if c.reconnecting || c.awaiting_config_ack {
+        return false
+    }
+    if !c.auth.prompt.is_empty() {
+        return false
+    }
+    if c.auth.connection != 0u64 && !c.auth.admitted {
+        return false
+    }
+    if c.auth.token != 0u64 && !c.auth.admitted {
+        return false
+    }
+    if c.username.trim().is_empty() || c.server_name.trim().is_empty() {
+        return false
+    }
+    c.uuid.len() == 16u64
+}
+
+pub fn ProxyHub.remove_presence(mut h: ProxyHub, worker_id: u64, fd: i32) {
+    let fd_key = presence_fd_key(worker_id, fd)
+    remove_presence_by_key(mut h, fd_key)
+    let _ = h.hidden_by_fd.remove(fd_key)
+}
+
+pub fn ProxyHub.set_presence(
+    mut h: ProxyHub,
+    worker_id: u64,
+    fd: i32,
+    name: str,
+    uuid_raw: str,
+    server: str,
+) {
+    let fd_key = presence_fd_key(worker_id, fd)
+    let clean_name = name.trim().clone()
+    let lower_name = std.text.ascii_lower_str(clean_name)
+    let clean_server = server.trim().clone()
+    let lower_server = std.text.ascii_lower_str(clean_server)
+    let .Some(canon_uuid) = login_store_uuid_dashed(uuid_raw) else {
+        remove_presence_by_key(mut h, fd_key)
+        let _ = h.hidden_by_fd.remove(fd_key)
+        return
+    }
+    if lower_name.is_empty() || lower_server.is_empty() {
+        remove_presence_by_key(mut h, fd_key)
+        let _ = h.hidden_by_fd.remove(fd_key)
+        return
+    }
+    // Reject a stale connection whose fd was reassigned to a different registered name.
+    if h.session_names.get_view(fd_key) is .Some(reg_name) {
+        if reg_name != lower_name {
+            return
+        }
+    }
+    let vanished = false
+    let drop_hidden = false
+    if h.hidden_by_fd.get_view(fd_key) is .Some(hidden_uuid) {
+        if hidden_uuid == canon_uuid {
+            vanished = true
+        } else {
+            drop_hidden = true
+        }
+    }
+    if drop_hidden {
+        let _ = h.hidden_by_fd.remove(fd_key)
+    }
+    let unchanged = false
+    if h.presence.get_view(fd_key) is .Some(cur) {
+        if cur.name == clean_name && cur.uuid == canon_uuid && cur.lower_server == lower_server && cur.vanished == vanished {
+            if is_index_tail(h.name_to_fds, lower_name, fd_key) && is_index_tail(h.uuid_to_fds, canon_uuid, fd_key) {
+                unchanged = true
+            }
+        }
+    }
+    if unchanged {
+        return
+    }
+    remove_presence_by_key(mut h, fd_key)
+    h.presence_seq += 1u64
+    let entry = PlayPresence {
+        worker_id: worker_id,
+        fd: fd,
+        name: clean_name,
+        lower_name: lower_name.clone(),
+        uuid: canon_uuid.clone(),
+        server: clean_server,
+        lower_server: lower_server,
+        counted_server: "",
+        vanished: vanished,
+        seq: h.presence_seq,
+    }
+    h.presence.insert(fd_key.clone(), move entry)
+    let prev_name_tail = presence_index_push(mut h.name_to_fds, lower_name, fd_key)
+    let prev_uuid_tail = presence_index_push(mut h.uuid_to_fds, canon_uuid, fd_key)
+    let synced_prev = ""
+    if prev_name_tail is .Some(pn) {
+        if pn != fd_key {
+            synced_prev = pn.clone()
+            sync_presence_entry(mut h, pn)
+        }
+    }
+    if prev_uuid_tail is .Some(pu) {
+        if pu != fd_key && pu != synced_prev {
+            sync_presence_entry(mut h, pu)
+        }
+    }
+    sync_presence_entry(mut h, fd_key)
+}
+
+pub fn ProxyHub.set_presence_vanished(
+    mut h: ProxyHub,
+    worker_id: u64,
+    fd: i32,
+    uuid_raw: str,
+    vanished: bool,
+) -> bool {
+    let .Some(canon_uuid) = login_store_uuid_dashed(uuid_raw) else { return false }
+    let fd_key = presence_fd_key(worker_id, fd)
+    let mismatch = false
+    if h.presence.get_view(fd_key) is .Some(entry) {
+        if entry.uuid != canon_uuid {
+            mismatch = true
+        }
+    }
+    if mismatch {
+        return false
+    }
+    if vanished {
+        h.hidden_by_fd.insert(fd_key.clone(), canon_uuid)
+    } else {
+        let hidden_mismatch = false
+        if h.hidden_by_fd.get_view(fd_key) is .Some(hu) {
+            if hu != canon_uuid {
+                hidden_mismatch = true
+            }
+        }
+        if hidden_mismatch {
+            return false
+        }
+        let _ = h.hidden_by_fd.remove(fd_key)
+    }
+    let has_entry = false
+    let changed = false
+    if h.presence.get_view(fd_key) is .Some(entry) {
+        has_entry = true
+        if entry.vanished != vanished {
+            changed = true
+        }
+    }
+    if has_entry && changed {
+        let .Some(entry) = h.presence.remove(fd_key) else { return true }
+        entry.vanished = vanished
+        h.presence.insert(fd_key.clone(), move entry)
+        sync_presence_entry(mut h, fd_key)
+    }
+    true
+}
+
+pub fn ProxyHub.scoped_presence_snapshot_with_sample(
+    h: ProxyHub,
+    routes: [str],
+    include_sample: bool,
+) -> (u64, Vec<(str, str)>) {
+    let is_global = routes.len() == 0u64
+    let count = 0u64
+    let single_route = ""
+    let use_single = false
+    let wanted: Map<str, bool> = Map.new()
+    if is_global {
+        count = h.global_count
+    } else if routes.len() == 1u64 {
+        let norm = std.text.ascii_lower_str(routes[0].trim())
+        if !norm.is_empty() {
+            count = h.backend_counts.lookup(norm) ?? 0u64
+            if include_sample && count > 0u64 {
+                single_route = norm
+                use_single = true
+            }
+        }
+    } else {
+        for i in 0..routes.len() {
+            let norm = std.text.ascii_lower_str(routes[i].trim())
+            if !norm.is_empty() && !wanted.contains_str(norm) {
+                count += h.backend_counts.lookup(norm) ?? 0u64
+                wanted.insert(norm, true)
+            }
+        }
+    }
+    if count == 0u64 || !include_sample {
+        return (count, [])
+    }
+    let top_cap = if count < PRESENCE_SAMPLE_CAP { count + 1u64 } else { PRESENCE_SAMPLE_CAP + 1u64 }
+    let top: Vec<PresenceSample> = Vec.with_capacity(top_cap)
+    let keys = h.presence.keys_view()
+    for i in 0..keys.len() {
+        if h.presence.get_view(keys[i]) is .Some(entry) {
+            if !entry.counted_server.is_empty() {
+                let in_scope = if is_global {
+                    true
+                } else if use_single {
+                    entry.counted_server == single_route
+                } else {
+                    wanted.contains_str(entry.counted_server)
+                }
+                if in_scope {
+                    let skip = false
+                    if top.len() >= PRESENCE_SAMPLE_CAP {
+                        let tail = top[PRESENCE_SAMPLE_CAP - 1u64]
+                        skip = match cmp_sample_keys(
+                            entry.lower_name,
+                            entry.uuid,
+                            entry.name,
+                            tail.lower_name,
+                            tail.uuid,
+                            tail.name,
+                        ) {
+                            .Less => false,
+                            _ => true,
+                        }
+                    }
+                    if !skip {
+                        top.push(PresenceSample {
+                            lower_name: entry.lower_name.clone(),
+                            name: entry.name.clone(),
+                            uuid: entry.uuid.clone(),
+                        })
+                        if top.len() > 1u64 {
+                            top.sort_by { a, b =>
+                                cmp_sample_keys(a.lower_name, a.uuid, a.name, b.lower_name, b.uuid, b.name)
+                            }
+                        }
+                        if top.len() > PRESENCE_SAMPLE_CAP {
+                            top.truncate(PRESENCE_SAMPLE_CAP)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let out: Vec<(str, str)> = Vec.with_capacity(top.len())
+    for i in 0..top.len() {
+        out.push((top[i].name.clone(), top[i].uuid.clone()))
+    }
+    (count, out)
+}
+
+pub fn ProxyHub.scoped_presence_snapshot(h: ProxyHub, routes: [str]) -> (u64, Vec<(str, str)>) {
+    h.scoped_presence_snapshot_with_sample(routes, true)
+}
+
+/// Publishes the calling worker's play-state membership entry in `rt.hub`.
+/// Call once per `enter_play` after successful registration; unverified,
+/// closing, non-play, or incomplete connections are omitted and cleared.
+pub fn publish_play_presence(rt: SharedRuntime, c: ClientConn) {
+    if !is_publishable_play_client(c) {
+        std.sync.Shared.with_mutex(rt.hub) { h =>
+            h.remove_presence(rt.worker_id, c.fd)
+        }
+        return
+    }
+    let .Some(canon_uuid) = login_store_uuid_dashed(hex_of(c.uuid.view_of())) else {
+        std.sync.Shared.with_mutex(rt.hub) { h =>
+            h.remove_presence(rt.worker_id, c.fd)
+        }
+        return
+    }
+    std.sync.Shared.with_mutex(rt.hub) { h =>
+        h.set_presence(rt.worker_id, c.fd, c.username, canon_uuid, c.server_name)
+    }
+}
+
+/// Updates backend-reported vanish visibility for `(rt.worker_id, c.fd)` bound
+/// to `c.uuid` (16 bytes). Returns `false` for malformed or mismatched UUIDs.
+pub fn set_play_presence_vanished(rt: SharedRuntime, c: ClientConn, vanished: bool) -> bool {
+    if c.uuid.len() != 16u64 {
+        return false
+    }
+    let .Some(canon_uuid) = login_store_uuid_dashed(hex_of(c.uuid.view_of())) else {
+        return false
+    }
+    std.sync.Shared.with_mutex(rt.hub) { h =>
+        h.set_presence_vanished(rt.worker_id, c.fd, canon_uuid, vanished)
+    }
+}
+
+/// Returns `(online_count, sample)` across `rt.hub`.
+/// Empty `routes` selects global visible play membership; non-empty `routes`
+/// scopes case-insensitively to matching backend names. When `include_sample`
+/// is `false`, returns `(online_count, [])` without scanning `presence` or
+/// sorting a top-12 sample.
+pub fn scoped_presence_with_sample(
+    rt: SharedRuntime,
+    routes: [str],
+    include_sample: bool,
+) -> (u64, Vec<(str, str)>) {
+    std.sync.Shared.with_mutex(rt.hub) { h =>
+        h.scoped_presence_snapshot_with_sample(routes, include_sample)
+    }
+}
+
+/// Returns `(online_count, sample)` across `rt.hub` with sampling enabled.
+/// Empty `routes` selects global visible play membership; non-empty `routes`
+/// scopes case-insensitively to matching backend names. Sample is ordered by
+/// `(lower_name, canonical_uuid, name)` and capped at 12 entries.
+pub fn scoped_presence(rt: SharedRuntime, routes: [str]) -> (u64, Vec<(str, str)>) {
+    scoped_presence_with_sample(rt, routes, true)
+}

@@ -1,0 +1,74 @@
+namespace xb_server
+
+layer HotLoader.DamageRules: xb_plugins.HotLoader {
+    fn open(_path: str) -> u64 { 1u64 }
+    fn abi_version(_lib: u64) -> u32 { xb_api.HOT_ABI_VERSION }
+    fn resolve_on_event(_lib: u64) -> u64 { 1u64 }
+    fn invoke_on_event(_fn_ptr: u64, ctx_handle: u64) -> i32 {
+        std.hot.with_box_mut<xb_api.HotPluginContext, i32>(ctx_handle) { mut ctx =>
+            if ctx.event_kind == xb_api.HOT_EVENT_PLAYER_EFFECT && ctx.actor_name == "Bob"
+                && ctx.text_arg == "minecraft:weakness" && ctx.float_arg == 1.0 {
+                ctx.cancel_event = true
+            }
+            if ctx.event_kind == xb_api.HOT_EVENT_PLAYER_DAMAGE {
+                if ctx.text_arg == "fall" && ctx.target_id == 0u64 && ctx.target_name.is_empty() && ctx.channel.is_empty() {
+                    ctx.cancel_event = true
+                }
+                if ctx.text_arg == "player_attack" && ctx.channel == "minecraft:diamond_sword"
+                    && ctx.actor_name == "Bob" && ctx.target_name == "Alice" && ctx.target_id != ctx.actor_id {
+                    ctx.cancel_event = true
+                }
+                if ctx.text_arg == "generic" {
+                    ctx.emit_set_health(ctx.actor_id, 16.0f32, 20)
+                    ctx.float_arg *= 0.5
+                }
+            }
+            xb_api.HOT_RET_ALLOW
+        }
+    }
+    fn invoke_unguarded(_fn_ptr: u64, _ctx_handle: u64) -> i32 { xb_api.HOT_RET_ALLOW }
+    fn close(_lib: u64) -> i32 { 0i32 }
+    fn last_error() -> str { "" }
+}
+
+test "command damage: cancelled causes leave no hit, edits apply against post-listener health" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs, HotLoader.DamageRules, xb_net.NetTransport.Loopback(hub_lay) } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        let (loaded, _) = handle_rcon_command(mut srv, "xload rules sim://rules.so")
+        assert loaded.contains("Loaded")
+        let alice = join_offline_player(mut srv, hub, "Alice")
+        let bob = join_offline_player(mut srv, hub, "Bob")
+        let _ = handle_rcon_command(mut srv, "xgamemode Bob survival")
+        let _ = handle_rcon_command(mut srv, "xgive Alice minecraft:diamond_sword 1 36")
+        let _ = drain_s2c(hub, alice)
+        let _ = drain_s2c(hub, bob)
+        let _ = handle_rcon_command(mut srv, "effect give @a minecraft:weakness 30 1")
+        let effects_alice = drain_s2c(hub, alice)
+        let effects_bob = drain_s2c(hub, bob)
+        assert srv.sessions.get_view(alice.raw) is .Some(accepted) && xb_player.has(accepted.vitals.effects, .Weakness)
+        assert srv.sessions.get_view(bob.raw) is .Some(denied) && !xb_player.has(denied.vitals.effects, .Weakness)
+        assert has_packet_id(effects_alice.view_of(), xb_proto.PLAY_CB_UPDATE_MOB_EFFECT)
+        assert !has_packet_id(effects_bob.view_of(), xb_proto.PLAY_CB_UPDATE_MOB_EFFECT)
+        let (swing, _) = handle_rcon_command(mut srv, "damage Bob 4 minecraft:player_attack by Bob from Alice")
+        let (fall, _) = handle_rcon_command(mut srv, "damage Bob 4 minecraft:fall")
+        assert swing == "Target is invulnerable to the given damage type"
+        assert fall == "Target is invulnerable to the given damage type"
+        let victim = drain_s2c(hub, bob)
+        let observer = drain_s2c(hub, alice)
+        assert !has_packet_id(victim.view_of(), xb_proto.PLAY_CB_SET_HEALTH)
+        assert !has_packet_id(victim.view_of(), xb_proto.PLAY_CB_DAMAGE_EVENT)
+        assert !has_packet_id(observer.view_of(), xb_proto.PLAY_CB_DAMAGE_EVENT)
+        assert srv.sessions.get_view(bob.raw) is .Some(before) && before.hurt_invuln_ticks == 0u8 && before.vitals.health == 20.0f32
+        let (hit, _) = handle_rcon_command(mut srv, "damage Bob 4")
+        assert hit == "Applied 4.0 damage to Bob"
+        assert srv.sessions.get_view(bob.raw) is .Some(after) && after.vitals.health == 14.0f32 && after.last_hurt_raw == 2.0f32
+        let (blocked, _) = handle_rcon_command(mut srv, "damage Bob 2")
+        assert blocked == "Target is invulnerable to the given damage type"
+        assert srv.sessions.get_view(bob.raw) is .Some(last) && last.vitals.health == 14.0f32
+        shutdown_plugins(mut srv)
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}

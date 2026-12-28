@@ -1,0 +1,123 @@
+namespace xb_server
+
+priv fn item_test_run(mut srv: ServerState, line: str) -> (str, i32) needs { std.sys.Fs, xb_net.NetTransport, xb_plugins.HotLoader } {
+    let cmd = xb_commands.parse_command(line) catch { _ => { assert false; return ("", 0i32) } }
+    let ctx = make_rcon_ctx(srv)
+    let budget = s7_initial_execute_budget(srv)
+    let (reply, _, success, result) = exec_s7_parsed_result(mut srv, move cmd, ctx, mut budget)
+    assert success == (result > 0i32)
+    (reply, result)
+}
+
+test "item providers restart per target, count accepted slots and snapshot overlapping sources" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let layer = hub.share()
+    provide { std.sys.MemFs, xb_plugins.HotLoader.Noop, xb_net.NetTransport.Loopback(layer) } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        let a = join_offline_player(mut srv, hub, "First")
+        let b = join_offline_player(mut srv, hub, "Second")
+        let (_, filled) = item_test_run(mut srv, "item fill entity @a hotbar.* with minecraft:arrow 4")
+        assert filled == 18i32
+        let (_, replaced) = item_test_run(mut srv, "item replace entity @a hotbar.* with minecraft:stone 2")
+        assert replaced == 2i32
+        let (_, cycled) = item_test_run(mut srv, "item fill entity Second inventory.* from entity First hotbar.*")
+        assert cycled == 27i32
+        if srv.sessions.get_view(b.raw) is .Some(s) {
+            for i in 0u64..27u64 {
+                let expected = if i % 9u64 == 0u64 { 2u8 } else { 4u8 }
+                assert s.inventory.slots[xb_menu.SLOT_MAIN_START + i].count == expected
+            }
+        } else { assert false }
+        let (_, copied) = item_test_run(mut srv, "item override entity @a hotbar.* from entity First hotbar.1 {type: 'minecraft:set_count', count: 2, add: true}")
+        assert copied == 18i32
+        for cid in [a.raw, b.raw] {
+            if srv.sessions.get_view(cid) is .Some(s) {
+                assert s.inventory.slots[36].item_id == xb_menu.FALLBACK_ARROW
+                assert s.inventory.slots[36].count == 6u8
+                for i in 37u64..45u64 { assert xb_menu.is_empty(s.inventory.slots[i]) }
+            } else { assert false }
+        }
+        let (_, modified) = item_test_run(mut srv, "item modify entity @a hotbar.* [{type:'set_count',count:3},{type:'set_count',count:100,add:true}]")
+        assert modified == 2i32
+        let (bad, failed) = item_test_run(mut srv, "item replace entity First hotbar.0 from entity Second hotbar.0 2")
+        assert failed == 0i32 && bad.contains("minecraft:item_modifier")
+        let (_, rejected) = item_test_run(mut srv, "item replace entity First hotbar.0 with minecraft:diamond_sword 2")
+        assert rejected == 0i32
+        if srv.sessions.get_view(a.raw) is .Some(s) {
+            assert s.inventory.slots[36].count == 64u8
+        } else { assert false }
+    }
+    std.sync.Shared.release_mutex(move layer)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "item block and player copies preserve source stacks and reject invalid modifier sequences" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let layer = hub.share()
+    provide { std.sys.MemFs, xb_plugins.HotLoader.Noop, xb_net.NetTransport.Loopback(layer) } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        let player = join_offline_player(mut srv, hub, "Holder")
+        let pos = xb_math.BlockPos.new(1, 64, 1)
+        cmd_ensure_chunk_loaded(mut srv, .Overworld, pos.chunk_pos())
+        srv.stage6.block_entities.insert(pos, .Chest(xb_block_entities.ContainerBe.new()))
+        let (_, filled) = item_test_run(mut srv, "item fill block 1 64 1 container.* with minecraft:arrow 3")
+        assert filled == 27i32
+        let (_, copied) = item_test_run(mut srv, "item replace entity Holder hotbar.1 from block 1 64 1 container.26 {type:'set_count',count:7}")
+        assert copied == 1i32
+        let dir = "/packs/sample/data/example/item_modifier"
+        std.sys.Fs.make_dir_all(dir) catch { _ => { assert false } }
+        std.sys.write_text("$dir/adjust.json", r#"{"function":"minecraft:set_count","add":true,"count":3}"#) catch { _ => { assert false } }
+        srv.extra.packs.push(ExtraPack { id: "file/sample", path: "/packs/sample", enabled: true, is_builtin: false })
+        let (written, _) = handle_rcon_command(mut srv, "item replace block 1 64 1 container.0 from entity Holder hotbar.1 example:adjust")
+        assert written == "Replaced 1 slot(s) at 1, 64, 1"
+        let (error, failed) = item_test_run(mut srv, "item modify block 1 64 1 container.* [{type:'set_count',count:1},{count:4}]")
+        assert failed == 0i32 && error.contains("Failed to parse structure")
+        if srv.stage6.block_entities.get_view(pos) is .Some(.Chest(chest)) {
+            assert chest.slots[0].count == 10u8 && chest.slots[26].count == 3u8
+        } else { assert false }
+        if srv.sessions.get_view(player.raw) is .Some(s) {
+            assert s.inventory.slots[37].count == 7u8
+        } else { assert false }
+    }
+    std.sync.Shared.release_mutex(move layer)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "give over-limit preserves occupied inventory and honors namespaced stack overrides" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let layer = hub.share()
+    provide { std.sys.MemFs, xb_plugins.HotLoader.Noop, xb_net.NetTransport.Loopback(layer) } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        let items_json = """
+        {"items":[{"id":0,"name":"minecraft:air","class":"AirItem","max_stack_size":64,"components":"{}"},{"id":1,"name":"minecraft:stone","class":"BlockItem","max_stack_size":64,"components":"{}"},{"id":2,"name":"minecraft:white_bed","class":"BedItem","max_stack_size":1,"components":"{}"}]}
+        """
+        let ireg_opt: Option<xb_data.ItemRegistry> = try {
+            .Some(xb_data.ItemRegistry.parse(std.bytes.of_str(items_json).view_of(), "mem:items.json")?)
+        } catch {
+            err => { let _ = err; .None },
+        }
+        let .Some(ireg) = move ireg_opt else { assert false; return }
+        srv.item_components = load_item_components(ireg)
+        srv.item_registry = .Some(move ireg)
+
+        let player = join_offline_player(mut srv, hub, "Tester")
+        if srv.sessions.remove(player.raw) is .Some(s) {
+            s.inventory.slots[36] = xb_menu.ItemStack.new(1u32, 3u8, 64u8)
+            srv.sessions.insert(player.raw, move s)
+        } else { assert false }
+
+        let (rej1, r1) = item_test_run(mut srv, "give Tester minecraft:white_bed 101")
+        assert r1 == 0i32 && rej1.contains("100")
+        let (rej2, r2) = item_test_run(mut srv, "give Tester white_bed[max_stack_size=2] 201")
+        assert r2 == 0i32 && rej2.contains("200")
+        let (rej3, r3) = item_test_run(mut srv, "give Tester minecraft:white_bed[minecraft:max_stack_size=9] 901")
+        assert r3 == 0i32 && rej3.contains("900")
+        assert srv.ground_stacks.is_empty()
+        if srv.sessions.get_view(player.raw) is .Some(s) {
+            assert s.inventory.slots[36].item_id == 1u32 && s.inventory.slots[36].count == 3u8
+            assert xb_menu.is_empty(s.inventory.slots[37])
+        } else { assert false }
+    }
+    std.sync.Shared.release_mutex(move layer)
+    std.sync.Shared.release_mutex(move hub)
+}

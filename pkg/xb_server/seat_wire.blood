@@ -1,0 +1,439 @@
+/// Wire helpers for `xb_sit` seats, forced poses, and actor-only crawl barriers.
+///
+/// Replaces teleport-only `.MountSeat` handling with:
+/// - Invisible, no-gravity, marker armor-stand `AddEntity` + `SetEntityData` + `SetPassengers`
+///   for `SEAT_POSE_SIT`, replayed to newly tracked viewers.
+/// - `META_POSE` updates (`POSE_SLEEPING` for lay, `POSE_SWIMMING` for bellyflop/crawl).
+/// - Actor-only fake `minecraft:barrier` `PLAY_CB_BLOCK_UPDATE` for crawl, with real-block
+///   restore when moving columns or dismounting (never sent to other viewers).
+/// - Clean teardown on dismount, spectator transition, dimension transition, and quit.
+namespace xb_server
+
+pub const SEAT_POSE_NONE: u8 = 0u8
+pub const SEAT_POSE_SIT: u8 = 1u8
+pub const SEAT_POSE_LAY: u8 = 2u8
+pub const SEAT_POSE_BELLYFLOP: u8 = 3u8
+pub const SEAT_POSE_CRAWL: u8 = 4u8
+
+pub const SEAT_META_ARMOR_STAND_FLAGS: u8 = 15u8
+pub const SEAT_ARMOR_STAND_MARKER: u8 = 16u8
+
+/// Per-server runtime state for synthetic seat armor stands, forced poses, and crawl barriers.
+pub struct SeatWireState {
+    pub stand_eids: Map<u64, i32>,
+    pub stand_pos: Map<u64, (f64, f64, f64)>,
+    pub stand_dim: Map<u64, u8>,
+    pub poses: Map<u64, u8>,
+    pub crawl_barriers: Map<u64, xb_math.BlockPos>,
+    pub barrier_real_state: Map<u64, u32>,
+}
+
+pub fn SeatWireState.new() -> SeatWireState {
+    SeatWireState {
+        stand_eids: Map.new(),
+        stand_pos: Map.new(),
+        stand_dim: Map.new(),
+        poses: Map.new(),
+        crawl_barriers: Map.new(),
+        barrier_real_state: Map.new(),
+    }
+}
+
+/// Allocates a fresh entity ID from `srv.next_entity_id` for a synthetic seat armor stand.
+priv fn seat_wire_alloc_eid(mut srv: ServerState) -> i32 {
+    let eid = srv.next_entity_id
+    srv.next_entity_id += 1
+    if srv.next_entity_id <= 0 {
+        srv.next_entity_id = 1
+    }
+    eid
+}
+
+/// Returns the MC 26.4 `META_POSE` override for `conn_raw`'s active seat pose, if any.
+pub fn seat_wire_pose_override(srv: ServerState, conn_raw: u64) -> Option<i32> {
+    match srv.seat_wire.poses.lookup(conn_raw) {
+        .Some(p) => {
+            if p == SEAT_POSE_LAY {
+                .Some(xb_proto.POSE_SLEEPING)
+            } else if p == SEAT_POSE_BELLYFLOP || p == SEAT_POSE_CRAWL {
+                .Some(xb_proto.POSE_SWIMMING)
+            } else {
+                .None
+            }
+        },
+        .None => .None,
+    }
+}
+
+/// Resolves the `minecraft:barrier` block state ID from `srv.block_registry`.
+pub fn seat_wire_barrier_state_id(srv: ServerState) -> Option<u32> {
+    if srv.block_registry is .Some(reg) {
+        return reg.default_state_id("minecraft:barrier")
+    }
+    .None
+}
+
+/// Computes the head-cell block position directly above a crawling actor's feet.
+pub fn seat_wire_head_cell(x: f64, y: f64, z: f64) -> xb_math.BlockPos {
+    xb_math.BlockPos.new(
+        xb_math.floor_f64(x),
+        xb_math.floor_f64(y) + 1,
+        xb_math.floor_f64(z),
+    )
+}
+
+/// Sends a single `PLAY_CB_BLOCK_UPDATE` strictly to `conn_raw` (actor-only fake barrier).
+priv fn seat_wire_send_block_to(
+    mut srv: ServerState,
+    conn_raw: u64,
+    pos: xb_math.BlockPos,
+    state_id: u32,
+) needs { xb_net.NetTransport } {
+    srv.writer.clear()
+    xb_proto.BlockUpdate { pos, state_id }.encode(mut srv.writer)
+    let _ = send_packet_from_writer(mut srv, xb_net.ConnId { raw: conn_raw }, xb_proto.PLAY_CB_BLOCK_UPDATE)
+}
+
+/// Encodes and sends `AddEntity` + invisible/no-gravity/marker `SetEntityData` + `SetPassengers`
+/// for a seat armor stand strictly to `viewer_conn`.
+priv fn seat_wire_send_stand_to(
+    mut srv: ServerState,
+    viewer_conn: u64,
+    stand_eid: i32,
+    rider_eid: i32,
+    x: f64,
+    y: f64,
+    z: f64,
+) needs { xb_net.NetTransport } {
+    let cid = xb_net.ConnId { raw: viewer_conn }
+    let uuid = xb_proto.Uuid.offline_player("xb_seat_$stand_eid")
+    let etid = resolve_display_entity_type_id(srv, "minecraft:armor_stand")
+
+    srv.writer.clear()
+    xb_proto.AddEntity {
+        id: stand_eid,
+        uuid,
+        entity_type: etid,
+        x,
+        y,
+        z,
+        vx: 0.0,
+        vy: 0.0,
+        vz: 0.0,
+        x_rot: 0u8,
+        y_rot: 0u8,
+        y_head_rot: 0u8,
+        data: 0i32,
+    }.encode(mut srv.writer)
+    let _ = send_packet_from_writer(mut srv, cid, xb_proto.PLAY_CB_ADD_ENTITY)
+
+    let b = xb_proto.EntityDataBuilder.new()
+    b.push_byte(xb_proto.META_ENTITY_FLAGS, xb_proto.ENTITY_FLAG_INVISIBLE)
+    b.push_bool(xb_proto.META_NO_GRAVITY, true)
+    b.push_byte(SEAT_META_ARMOR_STAND_FLAGS, SEAT_ARMOR_STAND_MARKER)
+    srv.writer.clear()
+    b.finish(stand_eid).encode(mut srv.writer)
+    let _ = send_packet_from_writer(mut srv, cid, xb_proto.PLAY_CB_SET_ENTITY_DATA)
+
+    srv.writer.clear()
+    xb_proto.SetPassengers {
+        vehicle_id: stand_eid,
+        passenger_ids: [rider_eid],
+    }.encode(mut srv.writer)
+    let _ = send_packet_from_writer(mut srv, cid, xb_proto.PLAY_CB_SET_PASSENGERS)
+}
+
+/// Sends `SetPassengers([])` and `RemoveEntities([stand_eid])` strictly to `viewer_conn`.
+priv fn seat_wire_send_stand_remove_to(
+    mut srv: ServerState,
+    viewer_conn: u64,
+    stand_eid: i32,
+) needs { xb_net.NetTransport } {
+    let cid = xb_net.ConnId { raw: viewer_conn }
+    srv.writer.clear()
+    xb_proto.SetPassengers {
+        vehicle_id: stand_eid,
+        passenger_ids: [],
+    }.encode(mut srv.writer)
+    let _ = send_packet_from_writer(mut srv, cid, xb_proto.PLAY_CB_SET_PASSENGERS)
+
+    srv.writer.clear()
+    xb_proto.RemoveEntities {
+        entity_ids: [stand_eid],
+    }.encode(mut srv.writer)
+    let _ = send_packet_from_writer(mut srv, cid, xb_proto.PLAY_CB_REMOVE_ENTITIES)
+}
+
+/// Sends a single `META_POSE` `SetEntityData` packet to `target_conn` and its trackers.
+priv fn seat_wire_broadcast_pose(
+    mut srv: ServerState,
+    target_conn: u64,
+    rider_eid: i32,
+    pose: i32,
+) needs { xb_net.NetTransport } {
+    let b = xb_proto.EntityDataBuilder.new()
+    b.push_pose(xb_proto.META_POSE, pose)
+    srv.writer.clear()
+    b.finish(rider_eid).encode(mut srv.writer)
+    tr_broadcast_to_trackers_and_conn(mut srv, rider_eid, target_conn, xb_proto.PLAY_CB_SET_ENTITY_DATA)
+}
+
+/// Replays an active seat armor stand + passenger sequence or forced pose to a newly tracked viewer.
+/// Never sends the actor-only crawl barrier to other viewers.
+pub fn seat_wire_replay_to_viewer(
+    mut srv: ServerState,
+    viewer_conn: u64,
+    target_conn: u64,
+    target_eid: i32,
+) needs { xb_net.NetTransport } {
+    if viewer_conn == target_conn {
+        return
+    }
+    if srv.seat_wire.stand_eids.lookup(target_conn) is .Some(stand_eid) {
+        if srv.seat_wire.stand_pos.lookup(target_conn) is .Some((sx, sy, sz)) {
+            seat_wire_send_stand_to(mut srv, viewer_conn, stand_eid, target_eid, sx, sy, sz)
+        }
+    }
+    if seat_wire_pose_override(srv, target_conn) is .Some(wire_pose) {
+        let b = xb_proto.EntityDataBuilder.new()
+        b.push_pose(xb_proto.META_POSE, wire_pose)
+        srv.writer.clear()
+        b.finish(target_eid).encode(mut srv.writer)
+        let _ = send_packet_from_writer(mut srv, xb_net.ConnId { raw: viewer_conn }, xb_proto.PLAY_CB_SET_ENTITY_DATA)
+    }
+}
+
+/// Restores the crawling actor's fake barrier cell back to the real world block, if one was sent.
+priv fn seat_wire_restore_barrier(mut srv: ServerState, target_conn: u64) needs { xb_net.NetTransport } {
+    if srv.seat_wire.crawl_barriers.remove(target_conn) is .Some(cell) {
+        let real_state = srv.seat_wire.barrier_real_state.remove(target_conn) ?? 0u32
+        seat_wire_send_block_to(mut srv, target_conn, cell, real_state)
+    } else {
+        let _ = srv.seat_wire.barrier_real_state.remove(target_conn)
+    }
+}
+
+/// Sends an actor-only fake `minecraft:barrier` at `head_cell` when the real block there is air.
+priv fn seat_wire_apply_crawl_barrier(
+    mut srv: ServerState,
+    target_conn: u64,
+    dim_code: u8,
+    x: f64,
+    y: f64,
+    z: f64,
+) needs { xb_net.NetTransport } {
+    let cell = seat_wire_head_cell(x, y, z)
+    let real_state = dim_get_block(srv, dim_code, cell)
+    if real_state != 0u32 {
+        return
+    }
+    if seat_wire_barrier_state_id(srv) is .Some(barrier_id) {
+        seat_wire_send_block_to(mut srv, target_conn, cell, barrier_id)
+        srv.seat_wire.crawl_barriers.insert(target_conn, cell)
+        srv.seat_wire.barrier_real_state.insert(target_conn, real_state)
+    }
+}
+
+/// Updates the actor-only crawl barrier when a crawling player moves across block columns.
+pub fn seat_wire_on_player_move(
+    mut srv: ServerState,
+    target_conn: u64,
+    x: f64,
+    y: f64,
+    z: f64,
+) needs { xb_net.NetTransport } {
+    let pose = srv.seat_wire.poses.lookup(target_conn) ?? SEAT_POSE_NONE
+    if pose != SEAT_POSE_CRAWL {
+        return
+    }
+    let next_cell = seat_wire_head_cell(x, y, z)
+    if srv.seat_wire.crawl_barriers.lookup(target_conn) is .Some(prev) {
+        if prev.x == next_cell.x && prev.y == next_cell.y && prev.z == next_cell.z {
+            return
+        }
+        seat_wire_restore_barrier(mut srv, target_conn)
+    }
+    let dim_code = s8_dim_to_u8(stage10_player_dim(srv.stage10, target_conn))
+    seat_wire_apply_crawl_barrier(mut srv, target_conn, dim_code, x, y, z)
+}
+
+/// Clears any seat stand, forced pose, and actor-only crawl barrier for `target_conn`.
+pub fn seat_wire_clear_for_conn(mut srv: ServerState, target_conn: u64) needs { xb_net.NetTransport } {
+    let _ = srv.mounted_seats.remove(target_conn)
+    let had_pose = srv.seat_wire.poses.remove(target_conn)
+    let stand_opt = srv.seat_wire.stand_eids.remove(target_conn)
+    let _ = srv.seat_wire.stand_pos.remove(target_conn)
+    let stand_dim_opt = srv.seat_wire.stand_dim.remove(target_conn)
+
+    let rider_eid = match srv.sessions.get_view(target_conn) {
+        .Some(s) => s.entity_id,
+        .None => -1i32,
+    }
+
+    if stand_opt is .Some(stand_eid) {
+        let dim_code = stand_dim_opt ?? s8_dim_to_u8(stage10_player_dim(srv.stage10, target_conn))
+        let conns = std.mem.replace(mut srv.stage8.tracking.conn_buf, [])
+        conns.clear()
+        {
+            let pv = srv.play_conns.items_view()
+            for i in 0..pv.len() {
+                conns.push(pv[i])
+            }
+        }
+        for i in 0..conns.len() {
+            let cid = conns[i]
+            if cid == target_conn || (rider_eid > 0 && tr_is_tracked(srv, cid, rider_eid)
+                && s8_dim_to_u8(stage10_player_dim(srv.stage10, cid)) == dim_code)
+            {
+                seat_wire_send_stand_remove_to(mut srv, cid, stand_eid)
+            }
+        }
+        srv.stage8.tracking.conn_buf = move conns
+    }
+
+    seat_wire_restore_barrier(mut srv, target_conn)
+
+    if had_pose is .Some(prev_pose) && prev_pose != SEAT_POSE_SIT && prev_pose != SEAT_POSE_NONE {
+        if rider_eid > 0 {
+            let base_pose = match srv.sessions.get_view(target_conn) {
+                .Some(s) => compute_session_pose(s),
+                .None => xb_proto.POSE_STANDING,
+            }
+            seat_wire_broadcast_pose(mut srv, target_conn, rider_eid, base_pose)
+        }
+    }
+}
+
+/// Handles `PluginAction.MountSeat` with full armor-stand + passenger sequence for sitting,
+/// forced pose metadata for lay/bellyflop/crawl, and actor-only barrier for crawl.
+pub fn seat_wire_mount(
+    mut srv: ServerState,
+    target_conn: u64,
+    x: f64,
+    y: f64,
+    z: f64,
+    pose: u8,
+) needs { xb_net.NetTransport } {
+    seat_wire_clear_for_conn(mut srv, target_conn)
+    srv.mounted_seats.insert(target_conn, (x, y, z, pose))
+
+    let (rider_eid, is_spectator) = match srv.sessions.get_view(target_conn) {
+        .Some(s) => (s.entity_id, s.vitals.gamemode == .Spectator),
+        .None => (-1i32, false),
+    }
+    if rider_eid <= 0 || is_spectator {
+        let _ = srv.mounted_seats.remove(target_conn)
+        return
+    }
+
+    let dim_code = s8_dim_to_u8(stage10_player_dim(srv.stage10, target_conn))
+    srv.seat_wire.poses.insert(target_conn, pose)
+
+    if pose == SEAT_POSE_SIT {
+        let stand_eid = seat_wire_alloc_eid(mut srv)
+        srv.seat_wire.stand_eids.insert(target_conn, stand_eid)
+        srv.seat_wire.stand_pos.insert(target_conn, (x, y, z))
+        srv.seat_wire.stand_dim.insert(target_conn, dim_code)
+        teleport_player_raw(mut srv, target_conn, x, y, z, 0.0f32, 0.0f32)
+
+        let conns = std.mem.replace(mut srv.stage8.tracking.conn_buf, [])
+        conns.clear()
+        {
+            let pv = srv.play_conns.items_view()
+            for i in 0..pv.len() {
+                conns.push(pv[i])
+            }
+        }
+        for i in 0..conns.len() {
+            let cid = conns[i]
+            if cid == target_conn || (tr_is_tracked(srv, cid, rider_eid)
+                && s8_dim_to_u8(stage10_player_dim(srv.stage10, cid)) == dim_code)
+            {
+                seat_wire_send_stand_to(mut srv, cid, stand_eid, rider_eid, x, y, z)
+            }
+        }
+        srv.stage8.tracking.conn_buf = move conns
+    } else if pose == SEAT_POSE_LAY {
+        seat_wire_broadcast_pose(mut srv, target_conn, rider_eid, xb_proto.POSE_SLEEPING)
+    } else if pose == SEAT_POSE_BELLYFLOP {
+        seat_wire_broadcast_pose(mut srv, target_conn, rider_eid, xb_proto.POSE_SWIMMING)
+    } else if pose == SEAT_POSE_CRAWL {
+        seat_wire_broadcast_pose(mut srv, target_conn, rider_eid, xb_proto.POSE_SWIMMING)
+        seat_wire_apply_crawl_barrier(mut srv, target_conn, dim_code, x, y, z)
+    }
+}
+
+/// Handles `PluginAction.DismountSeat`.
+pub fn seat_wire_dismount(mut srv: ServerState, target_conn: u64) needs { xb_net.NetTransport } {
+    seat_wire_clear_for_conn(mut srv, target_conn)
+}
+
+pub const SEAT_PLAYER_STACK_MAX: u64 = 16u64
+
+/// Mounts `passenger_conn` on top of `carrier_conn`'s player passenger stack.
+/// Never mounts spectators, dead, vanished, cross-dimension, or already-riding players.
+pub fn seat_wire_mount_player_stack(
+    mut srv: ServerState,
+    passenger_conn: u64,
+    carrier_conn: u64,
+) needs { xb_net.NetTransport } {
+    if passenger_conn == 0u64 || carrier_conn == 0u64 || passenger_conn == carrier_conn {
+        return
+    }
+    let (p_eid, p_ok, p_op) = match srv.sessions.get_view(passenger_conn) {
+        .Some(s) => (
+            s.entity_id,
+            !s.vitals.dead && s.vitals.gamemode != .Spectator && !srv.spectate_targets.contains(passenger_conn),
+            ac_op_level(srv, s),
+        ),
+        .None => (-1i32, false, 0u8),
+    }
+    let (c_eid, c_ok) = match srv.sessions.get_view(carrier_conn) {
+        .Some(s) => (
+            s.entity_id,
+            !s.vitals.dead && s.vitals.gamemode != .Spectator,
+        ),
+        .None => (-1i32, false),
+    }
+    if !p_ok || !c_ok || p_eid <= 0 || c_eid <= 0 || p_eid == c_eid {
+        return
+    }
+    let not_vanished = match srv.vanished_players.lookup(carrier_conn) {
+        .Some(see_level) => p_op >= see_level,
+        .None => true,
+    }
+    if !not_vanished {
+        return
+    }
+    let p_dim = s8_dim_to_u8(stage10_player_dim(srv.stage10, passenger_conn))
+    let c_dim = s8_dim_to_u8(stage10_player_dim(srv.stage10, carrier_conn))
+    if p_dim != c_dim {
+        return
+    }
+    if srv.mounted_seats.contains(passenger_conn) || srv.stage8.rider_vehicle.lookup(p_eid).is_some() {
+        return
+    }
+    let top_eid = c_eid
+    let steps: u64 = 0u64
+    while steps < SEAT_PLAYER_STACK_MAX {
+        let next_opt: Option<i32> = match srv.stage8.vehicle_passengers.get_view(top_eid.cast_unsigned()) {
+            .Some(list) => if !list.is_empty() { .Some(list[0]) } else { .None },
+            .None => .None,
+        }
+        if next_opt is .Some(next_eid) {
+            if next_eid == p_eid || next_eid == top_eid {
+                return
+            }
+            top_eid = next_eid
+            steps += 1u64
+        } else {
+            break
+        }
+    }
+    if srv.stage8.vehicle_passengers.get_view(top_eid.cast_unsigned()) is .Some(rem) {
+        if !rem.is_empty() {
+            return
+        }
+    }
+    let _ = s8_mount_entity(mut srv, p_eid, top_eid)
+}

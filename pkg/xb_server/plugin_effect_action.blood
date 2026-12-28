@@ -1,0 +1,540 @@
+/// Generic host action for applying status effects to live Play-phase players.
+///
+/// Lifecycle invariants:
+/// - Resolves `effect` strictly through `xb_player.EffectKind.from_name` (no silent
+///   fallback to console commands).
+/// - Accepts `duration_ticks == -1` (infinite) or positive durations (`>= 1`); rejects
+///   `0`, `< -1`, `target == 0`, unknown effects, and missing/non-Play/dead sessions.
+/// - Dispatches `HOT_EVENT_PLAYER_EFFECT` preflight before any mutation when hot plugins
+///   are loaded, bounded by `srv.console_cmd_depth` / `MAX_CONSOLE_CMD_DEPTH` to prevent
+///   recursive guest reaction loops. Re-validates the session after preflight actions run.
+/// - Applies effects additively via `xb_player.apply`, preserves independent `ambient`,
+///   `show_particles`, and `show_icon` flags, and signals the *active merged* instance via
+///   `PLAY_CB_UPDATE_MOB_EFFECT` only when the visible active instance actually changed.
+namespace xb_server
+
+priv fn emit_effect_result_receipt(
+    mut srv: ServerState,
+    target: u64,
+    effect_name: str,
+    status: str,
+    duration_ticks: i32,
+    amplifier: u8,
+) needs { xb_net.NetTransport, xb_plugins.HotLoader } {
+    if srv.hot_plugins.is_empty() || srv.console_cmd_depth >= MAX_CONSOLE_CMD_DEPTH {
+        return
+    }
+    let meta = xb_plugins.HotActorMeta.empty()
+    meta.actor_id = target
+    if target != 0u64 && srv.sessions.get_view(target) is .Some(ts) {
+        meta.actor_name = ts.name.clone()
+        meta.actor_uuid = ts.uuid.to_dashed_str()
+        meta.actor_health = ts.vitals.health
+        meta.actor_op_level = ac_op_level(srv, ts)
+        meta.actor_gamemode = ts.vitals.gamemode.to_wire_u8()
+        meta.pos_x = ts.x
+        meta.pos_y = ts.y
+        meta.pos_z = ts.z
+    }
+    let ev = xb_plugins.CommittedEvent {
+        kind: xb_api.HOT_EVENT_PLAYER_EFFECT_RESULT,
+        world_name: "",
+        entity_id: 0u64,
+        text: xb_api.own_str(effect_name),
+        count: duration_ticks.to_i64(),
+        tags: xb_api.own_str(status),
+        amount: amplifier.to_f64(),
+    }
+    srv.console_cmd_depth += 1u32
+    let actions = take_actions_buf(mut srv)
+    srv.hot_plugins.dispatch_committed_event(
+        srv.tick,
+        srv.play_conns.len(),
+        meta,
+        ev,
+        mut actions,
+    )
+    srv.console_cmd_depth -= 1u32
+    apply_and_restore_actions(mut srv, move actions)
+}
+
+/// Applies one status effect instance to a live Play-phase player.
+///
+/// `duration_ticks == -1` denotes infinite duration. `ambient`, `particles`, and `icon`
+/// are independent flags. Uses additive merge semantics via `xb_player.apply`, sets
+/// `MOB_EFFECT_BLEND` on initial application only (omitted on repeated update deltas),
+/// broadcasts updated entity ambience metadata to trackers, and emits an
+/// `HOT_EVENT_PLAYER_EFFECT_RESULT` receipt when hot plugins are loaded.
+priv fn plugin_add_effect(
+    mut srv: ServerState,
+    target: u64,
+    effect: str,
+    duration_ticks: i32,
+    amplifier: u8,
+    ambient: bool,
+    particles: bool,
+    icon: bool,
+) needs { xb_net.NetTransport, xb_plugins.HotLoader } {
+    if target == 0u64 || duration_ticks == 0 || duration_ticks < -1 {
+        emit_effect_result_receipt(mut srv, target, effect, "rejected", 0, amplifier)
+        return
+    }
+    let .Some(kind) = xb_player.EffectKind.from_name(effect) else {
+        emit_effect_result_receipt(mut srv, target, effect, "rejected", 0, amplifier)
+        return
+    }
+    let eff_name = s7_effect_name(kind)
+    if !srv.play_conns.contains(target) {
+        emit_effect_result_receipt(mut srv, target, eff_name, "rejected", 0, amplifier)
+        return
+    }
+    let .Some(pre) = srv.sessions.get_view(target) else {
+        emit_effect_result_receipt(mut srv, target, eff_name, "rejected", 0, amplifier)
+        return
+    }
+    if pre.conn_id.raw != target || !(pre.phase is .Play) || pre.vitals.dead {
+        emit_effect_result_receipt(mut srv, target, eff_name, "rejected", 0, amplifier)
+        return
+    }
+    if !srv.hot_plugins.is_empty() {
+        if srv.console_cmd_depth >= MAX_CONSOLE_CMD_DEPTH {
+            srv.log_line("plugin effect recursion limit (${MAX_CONSOLE_CMD_DEPTH}) reached; dropping effect")
+            return
+        }
+        srv.console_cmd_depth += 1u32
+        let decision = dispatch_plugin_combat_event(
+            mut srv,
+            xb_api.HOT_EVENT_PLAYER_EFFECT,
+            target,
+            0u64,
+            "",
+            amplifier.to_f64(),
+            eff_name,
+        )
+        srv.console_cmd_depth -= 1u32
+        if decision is .Cancel { .. } {
+            emit_effect_result_receipt(mut srv, target, eff_name, "cancelled", 0, amplifier)
+            return
+        }
+    }
+    if !srv.play_conns.contains(target) {
+        emit_effect_result_receipt(mut srv, target, eff_name, "rejected", 0, amplifier)
+        return
+    }
+    let .Some(s) = srv.sessions.remove(target) else {
+        emit_effect_result_receipt(mut srv, target, eff_name, "rejected", 0, amplifier)
+        return
+    }
+    if s.conn_id.raw != target || !(s.phase is .Play) || s.vitals.dead {
+        srv.sessions.insert(target, move s)
+        emit_effect_result_receipt(mut srv, target, eff_name, "rejected", 0, amplifier)
+        return
+    }
+    let prev = xb_player.get_effect(s.vitals.effects, kind)
+    let is_initial = prev.is_none()
+    let inst = xb_player.EffectInstance {
+        kind,
+        amplifier,
+        duration_ticks,
+        ambient,
+        show_particles: particles,
+        show_icon: icon,
+    }
+    xb_player.apply(mut s.vitals.effects, inst)
+    let .Some(after) = xb_player.get_effect(s.vitals.effects, kind) else {
+        srv.sessions.insert(target, move s)
+        emit_effect_result_receipt(mut srv, target, eff_name, "rejected", 0, amplifier)
+        return
+    }
+    let changed = match prev {
+        .None => true,
+        .Some(before) => after != before,
+    }
+    let absorption_changed = false
+    if kind == xb_player.EffectKind.Absorption {
+        let grant = xb_player.absorption_for_amplifier(after.amplifier.to_i32())
+        if grant > s.vitals.absorption {
+            s.vitals.absorption = grant
+            absorption_changed = true
+        }
+    }
+    if changed {
+        let _ = send_update_mob_effect_with_blend(mut srv, s.conn_id, s.entity_id, after, is_initial)
+        sync_session_to_entity_table(mut srv, s)
+        if absorption_changed {
+            let _ = send_set_health(mut srv, s.conn_id, s.vitals)
+        }
+        if kind == .Speed || kind == .Slowness {
+            sync_player_attributes_if_changed(mut srv, mut s)
+        }
+        flush_player_metadata_if_dirty(mut srv, mut s)
+        adv_on_effects_changed_session(mut srv, s, -1i32)
+    } else if absorption_changed {
+        sync_session_to_entity_table(mut srv, s)
+        let _ = send_set_health(mut srv, s.conn_id, s.vitals)
+    }
+    srv.sessions.insert(target, move s)
+    if changed || absorption_changed {
+        refresh_plugin_actor_if_loaded(mut srv, target)
+    }
+    let status = if changed { "applied" } else { "unchanged" }
+    emit_effect_result_receipt(mut srv, target, eff_name, status, after.duration_ticks, after.amplifier)
+}
+
+/// Dispatches a positional or broadcast sound event (`target == 0` broadcasts to all
+/// connected Play viewers, filtered to `world` when non-empty and loaded).
+priv fn plugin_play_sound(
+    mut srv: ServerState,
+    target: u64,
+    world: str,
+    sound_id: str,
+    source: i32,
+    x: f64,
+    y: f64,
+    z: f64,
+    volume: f32,
+    requested_pitch: f32,
+) needs { xb_net.NetTransport } {
+    let trimmed = sound_id.trim()
+    if trimmed.is_empty()
+        || !std.f64.is_finite(x)
+        || !std.f64.is_finite(y)
+        || !std.f64.is_finite(z)
+        || !std.f32.is_finite(volume)
+        || !std.f32.is_finite(requested_pitch)
+        || volume <= 0.0f32
+    {
+        return
+    }
+    let pitch = if requested_pitch < 0.5f32 { 0.5f32 } else if requested_pitch > 2.0f32 { 2.0f32 } else { requested_pitch }
+    let sid = if trimmed.starts_with("minecraft:") {
+        trimmed.clone()
+    } else {
+        "minecraft:$trimmed"
+    }
+    if target != 0u64 {
+        if srv.play_conns.contains(target) {
+            let _ = send_sound_to(mut srv, xb_net.ConnId { raw: target }, sid, source, x, y, z, volume, pitch)
+        }
+        return
+    }
+    let filter_dim: Option<xb_survival.SurvivalDim> = if world.trim().is_empty() {
+        .None
+    } else {
+        let .Some(d) = managed_resolve(srv, world.trim()) else {
+            return
+        }
+        .Some(d)
+    }
+    let conns = snapshot_play_conns(srv)
+    for i in 0u64..conns.len() {
+        let cid = conns[i]
+        if filter_dim is .Some(d) {
+            if stage10_player_dim(srv.stage10, cid) != d {
+                continue
+            }
+        }
+        let _ = send_sound_to(mut srv, xb_net.ConnId { raw: cid }, sid, source, x, y, z, volume, pitch)
+    }
+}
+
+priv fn plugin_attr_op_name(operation: i32) -> Option<str> {
+    if operation == 0i32 {
+        .Some("add_value")
+    } else if operation == 1i32 {
+        .Some("add_multiplied_base")
+    } else if operation == 2i32 {
+        .Some("add_multiplied_total")
+    } else {
+        .None
+    }
+}
+
+/// Adds or replaces a named attribute modifier on a live Play-phase player and sends
+/// `PLAY_CB_UPDATE_ATTRIBUTES` via `attr_finish_synced_mutation` when changed.
+priv fn plugin_add_attribute_modifier(
+    mut srv: ServerState,
+    target: u64,
+    attribute: str,
+    modifier_id: str,
+    amount: f64,
+    operation: i32,
+) needs { xb_net.NetTransport } {
+    if target == 0u64 || !std.f64.is_finite(amount) || !srv.play_conns.contains(target) {
+        return
+    }
+    let .Some(op_name) = plugin_attr_op_name(operation) else {
+        return
+    }
+    let a = s7_normalize_attr(attribute)
+    if a.is_empty() || !s7_attr_known(srv, a) {
+        return
+    }
+    let mid = s7_norm_id(modifier_id)
+    if mid.is_empty() {
+        return
+    }
+    let eid_opt: Option<i32> = match srv.sessions.get_view(target) {
+        .Some(s) => if s.phase is .Play { .Some(s.entity_id) } else { .None },
+        .None => .None,
+    }
+    let .Some(eid) = eid_opt else {
+        return
+    }
+    let sync_spec = attr_sync_spec(a)
+    let mkey = s7_attr_modifier_key(eid, a, mid)
+    let before = attr_begin_synced_mutation(srv, eid, a, sync_spec)
+    srv.stage7.attr_modifiers.insert(mkey, (xb_api.own_str(op_name), attr_norm_f64(amount)))
+    attr_finish_synced_mutation(mut srv, eid, a, sync_spec, before)
+}
+
+/// Removes a named attribute modifier from a live Play-phase player and sends
+/// `PLAY_CB_UPDATE_ATTRIBUTES` via `attr_finish_synced_mutation` when changed.
+priv fn plugin_remove_attribute_modifier(
+    mut srv: ServerState,
+    target: u64,
+    attribute: str,
+    modifier_id: str,
+) needs { xb_net.NetTransport } {
+    if target == 0u64 || !srv.play_conns.contains(target) {
+        return
+    }
+    let a = s7_normalize_attr(attribute)
+    if a.is_empty() || !s7_attr_known(srv, a) {
+        return
+    }
+    let mid = s7_norm_id(modifier_id)
+    if mid.is_empty() {
+        return
+    }
+    let eid_opt: Option<i32> = match srv.sessions.get_view(target) {
+        .Some(s) => if s.phase is .Play { .Some(s.entity_id) } else { .None },
+        .None => .None,
+    }
+    let .Some(eid) = eid_opt else {
+        return
+    }
+    let mkey = s7_attr_modifier_key(eid, a, mid)
+    if !srv.stage7.attr_modifiers.contains(mkey) {
+        return
+    }
+    let sync_spec = attr_sync_spec(a)
+    let before = attr_begin_synced_mutation(srv, eid, a, sync_spec)
+    let _ = srv.stage7.attr_modifiers.remove(mkey)
+    attr_finish_synced_mutation(mut srv, eid, a, sync_spec, before)
+}
+
+/// Parses a queued console command for ordering checks without executing or elevating it.
+/// Returns `(as_player_conn, execute_rebound_ctx, head_idx, tokens)`.
+priv fn unwrap_pending_cmd_tokens(raw_cmd: str) -> (Option<u64>, bool, u64, Vec<str>) {
+    let as_player: Option<u64> = .None
+    let body = xb_api.own_str(raw_cmd.trim())
+    if body.starts_with("__xb_as_player__:") {
+        let rest = body[17u64..body.len()]
+        let sep = rest.find(":") catch { NotFound { .. } => std.u64.MAX }
+        if sep == std.u64.MAX {
+            return (.None, false, 0u64, [])
+        }
+        let cid_opt: Option<u64> = try {
+            .Some(std.num.parse_u64(rest[0u64..sep])?)
+        } catch {
+            std.Malformed { .. } | std.Overflow { .. } => .None,
+        }
+        let .Some(cid) = cid_opt else {
+            return (.None, false, 0u64, [])
+        }
+        as_player = .Some(cid)
+        body = xb_api.own_str(rest[(sep + 1u64)..rest.len()].trim())
+    }
+    if body.starts_with("/") {
+        body = xb_api.own_str(body[1u64..body.len()].trim())
+    }
+    let toks = split_ws_tokens(body)
+    let idx: u64 = 0u64
+    let rebound = false
+    while idx < toks.len() {
+        let head_raw = ascii_lower_str(toks[idx])
+        let start = if head_raw.starts_with("minecraft:") { 10u64 } else { 0u64 }
+        let head = head_raw[start..head_raw.len()]
+        if head != "execute" {
+            break
+        }
+        rebound = true
+        let found_run = false
+        let scan = idx + 1u64
+        while scan < toks.len() {
+            if ascii_lower_str(toks[scan]) == "run" {
+                idx = scan + 1u64
+                found_run = true
+                break
+            }
+            scan += 1u64
+        }
+        if !found_run {
+            return (as_player, rebound, toks.len(), move toks)
+        }
+    }
+    (as_player, rebound, idx, move toks)
+}
+
+priv fn pending_cmd_head(tok: str) -> str {
+    let low = ascii_lower_str(tok)
+    if low.starts_with("minecraft:") {
+        xb_api.own_str(low[10u64..low.len()])
+    } else {
+        low
+    }
+}
+
+priv fn pending_target_may_match(
+    srv: ServerState,
+    target: u64,
+    as_player: Option<u64>,
+    rebound: bool,
+    targ_tok: str,
+) -> bool {
+    if targ_tok.is_empty() {
+        if rebound {
+            return true
+        }
+        return match as_player {
+            .Some(cid) => cid == target,
+            .None => false,
+        }
+    }
+    if targ_tok.starts_with("@s") {
+        if rebound {
+            return true
+        }
+        return match as_player {
+            .Some(cid) => cid == target,
+            .None => false,
+        }
+    }
+    if targ_tok.starts_with("@") {
+        return true
+    }
+    let want = ascii_lower_str(targ_tok)
+    match srv.sessions.get_view(target) {
+        .Some(s) => ascii_lower_str(s.name) == want || ascii_lower_str(s.uuid.to_dashed_str()) == want,
+        .None => false,
+    }
+}
+
+priv fn pending_cmd_affects_player_effects(srv: ServerState, raw_cmd: str, target: u64) -> bool {
+    let (as_player, rebound, idx, toks) = unwrap_pending_cmd_tokens(raw_cmd)
+    if idx >= toks.len() {
+        return false
+    }
+    let head = pending_cmd_head(toks[idx])
+    if head != "effect" {
+        return false
+    }
+    if idx + 1u64 >= toks.len() {
+        return false
+    }
+    let sub = ascii_lower_str(toks[idx + 1u64])
+    if sub != "clear" && sub != "give" {
+        return false
+    }
+    let targ_tok = if idx + 2u64 < toks.len() { toks[idx + 2u64].clone() } else { "" }
+    pending_target_may_match(srv, target, as_player, rebound, targ_tok)
+}
+
+/// Returns `true` when `AddEffect` for `target` must be appended behind already-queued
+/// console commands or deferred effects to preserve strict FIFO action order.
+priv fn plugin_should_defer_add_effect(srv: ServerState, target: u64) -> bool {
+    if srv.pending_console_cmds.is_empty() || target == 0u64 {
+        return false
+    }
+    for i in 0u64..srv.pending_console_cmds.len() {
+        match srv.pending_console_cmds[i] {
+            .Command(cmd) => {
+                if pending_cmd_affects_player_effects(srv, cmd, target) {
+                    return true
+                }
+            },
+            .AddEffect { target: queued_target, .. } => {
+                if queued_target == target {
+                    return true
+                }
+            },
+            _ => {},
+        }
+    }
+    false
+}
+
+/// Queues a typed `AddEffect` behind pending commands/effects on `srv.pending_console_cmds`.
+priv fn queue_pending_add_effect(
+    mut srv: ServerState,
+    target: u64,
+    effect: str,
+    duration_ticks: i32,
+    amplifier: u8,
+    ambient: bool,
+    particles: bool,
+    icon: bool,
+) {
+    if srv.pending_console_cmds.len() >= MAX_PENDING_CONSOLE_CMDS {
+        srv.log_line("plugin pending queue limit (${MAX_PENDING_CONSOLE_CMDS}) reached; dropping deferred effect '$effect'")
+        return
+    }
+    srv.pending_console_cmds.push(.AddEffect {
+        target,
+        effect: xb_api.own_str(effect),
+        duration_ticks,
+        amplifier,
+        ambient,
+        particles,
+        icon,
+    })
+}
+
+/// Returns `true` when `SetWorldTimeWeather` must be appended behind already-queued
+/// `time`/`weather` commands or deferred time/weather updates for the same world.
+priv fn plugin_should_defer_time_weather(srv: ServerState, world: str) -> bool {
+    if srv.pending_console_cmds.is_empty() {
+        return false
+    }
+    for i in 0u64..srv.pending_console_cmds.len() {
+        match srv.pending_console_cmds[i] {
+            .Command(cmd) => {
+                let (_, _, idx, toks) = unwrap_pending_cmd_tokens(cmd)
+                if idx < toks.len() {
+                    let head = pending_cmd_head(toks[idx])
+                    if head == "time" || head == "weather" {
+                        return true
+                    }
+                }
+            },
+            .SetWorldTimeWeather { world: qw, .. } => {
+                if qw == world || qw.is_empty() || world.is_empty() {
+                    return true
+                }
+            },
+            _ => {},
+        }
+    }
+    false
+}
+
+/// Queues a typed `SetWorldTimeWeather` behind pending time/weather operations.
+priv fn queue_pending_time_weather(
+    mut srv: ServerState,
+    world: str,
+    day_time: i64,
+    weather: str,
+    duration_ticks: i32,
+) {
+    if srv.pending_console_cmds.len() >= MAX_PENDING_CONSOLE_CMDS {
+        srv.log_line("plugin pending queue limit (${MAX_PENDING_CONSOLE_CMDS}) reached; dropping deferred time/weather update")
+        return
+    }
+    srv.pending_console_cmds.push(.SetWorldTimeWeather {
+        world: xb_api.own_str(world),
+        day_time,
+        weather: xb_api.own_str(weather),
+        duration_ticks,
+    })
+}
